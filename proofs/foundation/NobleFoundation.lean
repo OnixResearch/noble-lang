@@ -63,6 +63,7 @@ import NobleFoundation.NetI64PlanClassify
 import NobleFoundation.BeltTarget
 import NobleFoundation.BeltTargetCorpus
 import NobleFoundation.GraphRewrite
+import NobleFoundation.GraphRewriteAlgebra
 import NobleFoundation.Specialize
 import NobleFoundation.SpecializeResidual
 import NobleFoundation.PartialStatic

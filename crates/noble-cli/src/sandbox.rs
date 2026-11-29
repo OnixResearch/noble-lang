@@ -3,6 +3,7 @@
 mod launch;
 pub(crate) mod process;
 mod runtime;
+pub(crate) mod worker;
 
 pub const PIN: &str = "leanprover/lean4:v4.35.0";
 pub const COMMIT: &str = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc";

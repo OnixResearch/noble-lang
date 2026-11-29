@@ -71,6 +71,10 @@ extern crate std;
 pub mod batch;
 pub mod belt;
 pub mod cert;
+#[path = "cert/algebra.rs"]
+pub mod cert_algebra;
+#[path = "cert/bridge.rs"]
+pub mod cert_bridge;
 #[path = "cert/scoped.rs"]
 pub mod cert_scoped;
 pub mod check;

@@ -1,0 +1,337 @@
+mod egg_p1;
+mod ngraph_opt;
+mod protocol;
+mod wire_opt;
+
+use std::io::Read as _;
+
+use protocol::{ProducerStats, Request, Response};
+
+fn dispatch(req: &Request) -> Response {
+    match req {
+        Request::EggP1(r) => egg_p1::handle(r),
+        Request::NgraphOpt(r) => ngraph_opt::handle(r),
+        Request::WireOpt(r) => wire_opt::handle(r),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let input = if args.len() == 3 && args[1] == "--request" {
+        match std::fs::read_to_string(&args[2]) {
+            Ok(s) => s,
+            Err(err) => {
+                let resp = Response::unknown(
+                    "producer-internal",
+                    format!("failed reading request file: {err}"),
+                    ProducerStats::default(),
+                );
+                println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+                std::process::exit(2);
+            }
+        }
+    } else if args.len() == 2 && args[1] == "--version" {
+        println!("noble-egglog-worker 0.1.0 (egglog 3.0.0)");
+        return;
+    } else {
+        let mut buf = String::new();
+        if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
+            let resp = Response::unknown(
+                "producer-internal",
+                format!("failed reading stdin: {err}"),
+                ProducerStats::default(),
+            );
+            println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+            std::process::exit(2);
+        }
+        buf
+    };
+
+    let req: Request = match serde_json::from_str(&input) {
+        Ok(r) => r,
+        Err(err) => {
+            let resp = Response::unknown(
+                "producer-internal",
+                format!("invalid JSON request: {err}"),
+                ProducerStats::default(),
+            );
+            println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+            std::process::exit(2);
+        }
+    };
+
+    let resp = dispatch(&req);
+    println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::*;
+
+    fn var(s: &str) -> Expr {
+        Expr::Var {
+            name: s.to_string(),
+        }
+    }
+    fn add(l: Expr, r: Expr) -> Expr {
+        Expr::Add {
+            left: Box::new(l),
+            right: Box::new(r),
+        }
+    }
+    fn mul(l: Expr, r: Expr) -> Expr {
+        Expr::Mul {
+            left: Box::new(l),
+            right: Box::new(r),
+        }
+    }
+
+    #[test]
+    fn egg_case_04_mc1_and_preuse_bitvec_bridge() {
+        // ((a + b) * c) = (c * b + c * a)
+        let lhs = mul(add(var("a"), var("b")), var("c"));
+        let rhs = add(mul(var("c"), var("b")), mul(var("c"), var("a")));
+        let mc1_resp = dispatch(&Request::EggP1(EggP1Request {
+            target: "mc1".to_string(),
+            vars: vec!["a".into(), "b".into(), "c".into()],
+            goal: ProofGoal::Eq {
+                lhs: lhs.clone(),
+                rhs: rhs.clone(),
+            },
+            hypotheses: vec![],
+            lemma_module: None,
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(mc1_resp.status, "ok", "mc1 resp: {mc1_resp:?}");
+        assert!(mc1_resp.lean_theorem.is_some());
+
+        let preuse_resp = dispatch(&Request::EggP1(EggP1Request {
+            target: "preuse-r3".to_string(),
+            vars: vec!["a".into(), "b".into(), "c".into()],
+            goal: ProofGoal::Eq { lhs, rhs },
+            hypotheses: vec![],
+            lemma_module: Some("bv64-algebra@1".to_string()),
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(preuse_resp.status, "ok", "preuse resp: {preuse_resp:?}");
+        let term = preuse_resp.preuse_term.unwrap();
+        assert!(term.contains("bv64-algebra@1") || term.contains("bv-add-comm"));
+    }
+
+    #[test]
+    fn egg_case_04_contextual_facts_and_lt_le_datalog() {
+        // Given h0: y = a + b, h1: x < b + a, h2: y <= z, prove x < z
+        let resp = dispatch(&Request::EggP1(EggP1Request {
+            target: "mc1".to_string(),
+            vars: vec!["a".into(), "b".into(), "x".into(), "y".into(), "z".into()],
+            goal: ProofGoal::Lt {
+                lhs: var("x"),
+                rhs: var("z"),
+            },
+            hypotheses: vec![
+                Hypothesis::Eq {
+                    name: "h0".into(),
+                    lhs: var("y"),
+                    rhs: add(var("a"), var("b")),
+                },
+                Hypothesis::Lt {
+                    name: "h1".into(),
+                    lhs: var("x"),
+                    rhs: add(var("b"), var("a")),
+                },
+                Hypothesis::Le {
+                    name: "h2".into(),
+                    lhs: var("y"),
+                    rhs: var("z"),
+                },
+            ],
+            lemma_module: None,
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(resp.status, "ok", "contextual lt resp: {resp:?}");
+        let thm = resp.lean_theorem.unwrap();
+        assert!(thm.contains("Int.lt_of_lt_of_le"));
+    }
+
+    #[test]
+    fn egg_case_02_producer_exhaustion() {
+        let lhs = mul(add(var("a"), var("b")), var("c"));
+        let rhs = add(mul(var("c"), var("b")), mul(var("c"), var("a")));
+        let resp = dispatch(&Request::EggP1(EggP1Request {
+            target: "mc1".to_string(),
+            vars: vec!["a".into(), "b".into(), "c".into()],
+            goal: ProofGoal::Eq { lhs, rhs },
+            hypotheses: vec![],
+            lemma_module: None,
+            budgets: Budgets {
+                max_iterations: 0,
+                max_enodes: 100,
+                max_steps: 10,
+            },
+        }));
+        assert_eq!(resp.status, "unknown");
+        assert_eq!(resp.category, "producer-exhausted");
+    }
+
+    #[test]
+    fn egg_case_05_outside_profile_refusals() {
+        let resp = dispatch(&Request::EggP1(EggP1Request {
+            target: "preuse-r3".to_string(),
+            vars: vec!["a".into()],
+            goal: ProofGoal::Eq {
+                lhs: Expr::Effect {
+                    name: "test.emit".into(),
+                },
+                rhs: var("a"),
+            },
+            hypotheses: vec![],
+            lemma_module: None,
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(resp.status, "unsupported");
+        assert_eq!(resp.category, "outside-profile");
+
+        let f32_resp = dispatch(&Request::NgraphOpt(NgraphOptRequest {
+            profile: "ngraph-f32/0".to_string(),
+            nodes: vec![NgraphNode::F32Op {
+                name: "f32.add".into(),
+            }],
+            outputs: vec![0],
+            input_facts: vec![],
+            cost_model: CostModel::Nodes,
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(f32_resp.status, "unsupported");
+        assert_eq!(f32_resp.category, "outside-profile");
+    }
+
+    #[test]
+    fn egg_case_06_and_07_ngraph_algebra_and_guarded_datalog() {
+        // EGG-CASE-06: ((x * 2) + (x * 2)) + 0 under u32-pair cost model
+        let resp = dispatch(&Request::NgraphOpt(NgraphOptRequest {
+            profile: "ngraph-i64/0".to_string(),
+            nodes: vec![
+                NgraphNode::Input { slot: 0 },
+                NgraphNode::Const { value: 2 },
+                NgraphNode::I64Mul { a: 0, b: 1 },
+                NgraphNode::I64Mul { a: 0, b: 1 },
+                NgraphNode::I64Add { a: 2, b: 3 },
+                NgraphNode::Const { value: 0 },
+                NgraphNode::I64Add { a: 4, b: 5 },
+            ],
+            outputs: vec![6],
+            input_facts: vec![],
+            cost_model: CostModel::U32Pair,
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(resp.status, "ok");
+        let steps = resp.ngraph_cert_steps.unwrap();
+        assert!(steps.iter().any(|s| s.rule_token == 15)); // ShareDuplicate CSE
+        assert!(steps.iter().any(|s| s.rule_token == 5)); // NeutralAddRight
+        assert!(steps.iter().any(|s| s.rule_token == 13)); // MulTwoToAdd under u32-pair
+        let cs = resp.cost_summary.unwrap();
+        assert!(cs.opt_model_cost < cs.orig_model_cost);
+
+        // EGG-CASE-07a: (a / b) * 0 refuses mul_zero erasure
+        let div_resp = dispatch(&Request::NgraphOpt(NgraphOptRequest {
+            profile: "ngraph-i64/0".to_string(),
+            nodes: vec![
+                NgraphNode::Input { slot: 0 },
+                NgraphNode::Input { slot: 1 },
+                NgraphNode::I64Div { a: 0, b: 1 },
+                NgraphNode::Const { value: 0 },
+                NgraphNode::I64Mul { a: 2, b: 3 },
+            ],
+            outputs: vec![4],
+            input_facts: vec![],
+            cost_model: CostModel::Nodes,
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(div_resp.status, "unsupported");
+
+        // EGG-CASE-07b: guard_dominates Datalog folds ONLY nodes AFTER the guard
+        let guarded_resp = dispatch(&Request::NgraphOpt(NgraphOptRequest {
+            profile: "ngraph-i64/0".to_string(),
+            nodes: vec![
+                NgraphNode::Input { slot: 0 },
+                NgraphNode::Const { value: 10 },
+                NgraphNode::I64Add { a: 0, b: 1 }, // node 2 BEFORE guard 3 -> MUST NOT fold!
+                NgraphNode::GuardExact {
+                    value_node: 0,
+                    exact: 5,
+                },
+                NgraphNode::I64Add { a: 0, b: 1 }, // node 4 AFTER guard 3 -> folds to 15!
+            ],
+            outputs: vec![2, 4],
+            input_facts: vec![],
+            cost_model: CostModel::Nodes,
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(guarded_resp.status, "ok");
+        let scoped = guarded_resp.scoped_cert_steps.unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].node, 4);
+        assert_eq!(scoped[0].claimed, 15);
+    }
+
+    #[test]
+    fn egg_case_09_wire_flattening_and_reflect_and_resource_guards() {
+        // Build 64-deep left-nested pure compose chain (O11-2 cliff!)
+        let mut chain = WireExpr::Atom {
+            name: "inc".into(),
+            has_effect: false,
+            trapping: false,
+            is_data: true,
+            alloc_cost: 0,
+            step_cost: 1,
+        };
+        for _ in 0..63 {
+            chain = WireExpr::Compose {
+                left: Box::new(chain),
+                right: Box::new(WireExpr::Atom {
+                    name: "inc".into(),
+                    has_effect: false,
+                    trapping: false,
+                    is_data: true,
+                    alloc_cost: 0,
+                    step_cost: 1,
+                }),
+            };
+        }
+        let resp = dispatch(&Request::WireOpt(WireOptRequest {
+            expr: chain,
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(resp.status, "ok");
+        let cs = resp.cost_summary.unwrap();
+        assert_eq!(cs.orig_depth, 63);
+        assert_eq!(cs.opt_depth, 6); // log2(64) = 6!
+        assert!(cs.opt_alloc_cost <= cs.orig_alloc_cost);
+        assert!(cs.opt_step_cost <= cs.orig_step_cost);
+
+        // Reflected compose tree MUST stay byte-for-byte unchanged
+        let reflected = WireExpr::Reflect {
+            body: Box::new(WireExpr::Compose {
+                left: Box::new(WireExpr::Id),
+                right: Box::new(WireExpr::Swap),
+            }),
+        };
+        let rresp = dispatch(&Request::WireOpt(WireOptRequest {
+            expr: reflected.clone(),
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(rresp.optimized_wire.unwrap(), reflected);
+
+        // Non-Data (linear Resource) dup;drop MUST NOT be rewritten
+        let linear = WireExpr::Compose {
+            left: Box::new(WireExpr::Dup { is_data: false }),
+            right: Box::new(WireExpr::Drop { is_data: false }),
+        };
+        let lresp = dispatch(&Request::WireOpt(WireOptRequest {
+            expr: linear.clone(),
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(lresp.optimized_wire.unwrap(), linear);
+    }
+}

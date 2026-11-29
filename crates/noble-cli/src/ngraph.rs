@@ -14,6 +14,7 @@ mod files;
 mod literals;
 mod net;
 mod nickel;
+mod optimize;
 mod report;
 
 use crate::workflow::encoding::{string, Json};
@@ -150,9 +151,12 @@ pub(crate) fn run(arguments: &[std::ffi::OsString]) -> std::process::ExitCode {
         Some("extract") => extract(rest),
         Some("specialize") => specialize(rest),
         Some("eval") => eval(rest, &mut observed),
+        Some("optimize") => optimize::run(rest),
         Some("train") => train(rest, &mut observed),
         Some("verify") => verify(rest, &mut observed),
-        _ => usage("expected check, import, export, extract, specialize, eval, train or verify"),
+        _ => usage(
+            "expected check, import, export, extract, specialize, eval, optimize, train or verify",
+        ),
     };
     let lines = match result {
         Ok(lines) => lines,

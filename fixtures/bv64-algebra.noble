@@ -1,0 +1,41 @@
+module bv64_algebra@1 [
+  export add_comm
+  export add_assoc
+  export mul_add
+  export add_comm_assoc
+  export mul_add_comm
+
+  proof 1 add_comm : [
+    (Pi (a I64) (Pi (b I64) (Eq I64 (add a b) (add b a))))
+  ] [
+    (intro (a I64) (intro (b I64) (bv-add-comm a b)))
+  ]
+
+  proof 1 add_assoc : [
+    (Pi (a I64) (Pi (b I64) (Pi (c I64) (Eq I64 (add (add a b) c) (add a (add b c))))))
+  ] [
+    (intro (a I64) (intro (b I64) (intro (c I64) (bv-add-assoc a b c))))
+  ]
+
+  proof 1 mul_add : [
+    (Pi (a I64) (Pi (b I64) (Pi (c I64) (Eq I64 (mul a (add b c)) (add (mul a b) (mul a c))))))
+  ] [
+    (intro (a I64) (intro (b I64) (intro (c I64) (bv-mul-add a b c))))
+  ]
+
+  proof 1 add_comm_assoc : [
+    (Pi (a I64) (Pi (b I64) (Pi (c I64) (Eq I64 (add (add a b) c) (add c (add a b))))))
+  ] [
+    (intro (a I64) (intro (b I64) (intro (c I64) (bv-add-comm (add a b) c))))
+  ]
+
+  proof 1 mul_add_comm : [
+    (Pi (a I64) (Pi (b I64) (Pi (c I64) (Eq I64 (mul a (add b c)) (add (mul a c) (mul a b))))))
+  ] [
+    (intro (a I64) (intro (b I64) (intro (c I64)
+      (subst
+        (motive (v I64) (Eq I64 (mul a (add b c)) v))
+        (bv-add-comm (mul a b) (mul a c))
+        (bv-mul-add a b c)))))
+  ]
+]
