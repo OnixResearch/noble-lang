@@ -1,13 +1,19 @@
 //! Real JSON-RPC 2.0 / LSP 3.17 Language Server (`noble-lsp`) for `.nssa` modules
-//! plus unified `noble-gpu-lower check <FILE.nssa> [--verify-alive2]` CLI UX (`GPU-HW-37`).
+//! plus unified `noble-gpu-lower check <FILE.nssa> [--verify-alive2]` CLI UX (`GPU-HW-37` + `GPU-HW-40`).
 //!
 //! Pure safe Rust (`#![forbid(unsafe_code)]`) with zero external LSP dependencies:
 //! - Standard `Content-Length: N\r\n\r\n` stdio JSON-RPC 2.0 framing
-//! - Lifecycle: `initialize`, `initialized`, `shutdown`, `exit`
+//! - Lifecycle: `initialize` (with optional workspace root `.nssa` scan), `initialized`, `shutdown`, `exit`
 //! - Live diagnostics (`textDocument/didOpen`, `didChange`, `didSave`, `didClose`
 //!   -> `textDocument/publishDiagnostics`) backed by `nssa_module::lower_nssa_module_to_llvm`
-//! - `textDocument/hover` on `fn` names, `struct` names, SSA `%var`s, and struct fields
-//! - `textDocument/definition` on `call` sites, `struct.new`, type annotations, and `%var` uses
+//!   with workspace-wide cross-file symbol & `#<hash>` resolution
+//! - Workspace-wide content-addressed `hash_index` (`alpha_blake3` -> `(uri, FnDefLocation)`)
+//! - Zero-Hash-Churn Instant Rename (`textDocument/prepareRename` + `textDocument/rename`)
+//!   for SSA `%var`, `fn`, `struct`, and `enum` across all workspace documents with `E_SSA_REDEF` refusal
+//! - `textDocument/hover` on `fn` names, `call #<hash>`, `struct`/`enum` names, SSA `%var`s, and fields
+//! - `textDocument/definition` on `call` sites, cross-file `call #<hash>`, `struct.new`, `enum.new`,
+//!   `match` arms, type annotations, and `%var` uses
+//! - `textDocument/references` across all workspace documents (finding both human-name AND `#<hash>` callers)
 //! - `textDocument/codeAction` + `workspace/executeCommand` (`noble.verifyAlive2`) running
 //!   pinned LLVM 21 `opt -passes=default<O3>` + live Alive2 v21.0 `alive-tv`.
 
@@ -39,7 +45,7 @@ pub struct LspPosition {
     pub character: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub struct LspRange {
     pub start: LspPosition,
     pub end: LspPosition,
@@ -59,10 +65,30 @@ impl LspRange {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub struct LspLocation {
     pub uri: String,
     pub range: LspRange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct LspTextEdit {
+    pub range: LspRange,
+    #[serde(rename = "newText")]
+    pub new_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FnDefLocation {
+    pub fn_name: String,
+    pub name_range: LspRange,
+    pub decl_range: LspRange,
+    pub decl_line1: u32,
+    pub signature: String,
+    pub alpha_blake3: String,
+    pub buf_params_len: usize,
+    pub zero_alloca_verified: Option<bool>,
+    pub noalias_verified: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -123,7 +149,30 @@ fn byte_offset_to_utf16_col(line: &str, byte_idx: usize) -> u32 {
 
 fn strip_comment(raw_line: &str) -> &str {
     let s = raw_line.split("//").next().unwrap_or(raw_line);
-    s.split('#').next().unwrap_or(s)
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            // Preserve content-addressed `#<hex>` references (e.g. `call #a1b2c3d4(...)`)
+            // while still treating leading `# ...` or non-hash `# ...` as comments.
+            let has_code_before = !s[..i].trim().is_empty();
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            let hex_len = j - (i + 1);
+            let delim_after = j == bytes.len()
+                || bytes[j].is_ascii_whitespace()
+                || matches!(bytes[j], b'(' | b')' | b',' | b';' | b'}');
+            if has_code_before && hex_len >= 4 && delim_after {
+                i = j;
+                continue;
+            }
+            return &s[..i];
+        }
+        i += 1;
+    }
+    s
 }
 
 fn tokenize_with_spans(src: &str) -> Vec<SpanTok> {
@@ -139,7 +188,9 @@ fn tokenize_with_spans(src: &str) -> Vec<SpanTok> {
                 i += 1;
                 continue;
             }
-            if i + 1 < bytes.len() && (&code[i..i + 2] == "->" || &code[i..i + 2] == "=>") {
+            if i + 1 < bytes.len()
+                && (&code[i..i + 2] == "->" || &code[i..i + 2] == "=>" || &code[i..i + 2] == "::")
+            {
                 let start_col = byte_offset_to_utf16_col(code, i);
                 let end_col = byte_offset_to_utf16_col(code, i + 2);
                 toks.push(SpanTok {
@@ -171,7 +222,11 @@ fn tokenize_with_spans(src: &str) -> Vec<SpanTok> {
                 {
                     break;
                 }
-                if i + 1 < bytes.len() && (&code[i..i + 2] == "->" || &code[i..i + 2] == "=>") {
+                if i + 1 < bytes.len()
+                    && (&code[i..i + 2] == "->"
+                        || &code[i..i + 2] == "=>"
+                        || &code[i..i + 2] == "::")
+                {
                     break;
                 }
                 i += 1;
@@ -193,12 +248,68 @@ fn tokenize_with_spans(src: &str) -> Vec<SpanTok> {
 // Alpha-Normalization & Symbol Table / Semantic Index
 // ---------------------------------------------------------------------------
 
-/// Computes an alpha-invariant BLAKE3 digest over a token slice by normalizing
-/// every `%var` identifier in first-appearance order into `%0`, `%1`, `%2`, ...
+/// Computes a zero-hash-churn, alpha-invariant BLAKE3 digest over a token slice by:
+/// - Anonymizing the function's own human nickname (`fn <name>` and self-calls `call <name>`) to `@self`
+/// - Normalizing every `%var` identifier in first-appearance order into `%0`, `%1`, `%2`, ...
 pub fn alpha_blake3_tokens(toks: &[&str]) -> String {
+    canonical_fn_alpha_blake3(
+        toks,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+    )
+}
+
+/// Computes a workspace-canonical Merkle `alpha_blake3` digest for a function:
+/// - Invariant under `%var` renaming (`%0`, `%1`, ...)
+/// - Invariant under `fn` nickname renaming (`fn @self`, self-calls `call @self`)
+/// - Invariant under callee `fn` renaming (`call <callee>` and `call #<prefix>` both normalize to `#<full_64_hex>`)
+/// - Invariant under `struct` / `enum` renaming (normalized to structural type signatures)
+fn canonical_fn_alpha_blake3(
+    toks: &[&str],
+    struct_canon_sigs: &BTreeMap<String, String>,
+    enum_canon_sigs: &BTreeMap<String, String>,
+    callee_hashes: &BTreeMap<String, String>,
+    known_hashes: &BTreeSet<String>,
+) -> String {
+    let self_fn_name = if toks.len() >= 2 && toks[0] == "fn" {
+        Some(toks[1])
+    } else {
+        None
+    };
+
     let mut map: BTreeMap<&str, String> = BTreeMap::new();
     let mut normalized = Vec::with_capacity(toks.len());
-    for &t in toks {
+
+    for (idx, &t) in toks.iter().enumerate() {
+        let prev = idx.checked_sub(1).and_then(|p| toks.get(p)).copied();
+        let next = toks.get(idx + 1).copied();
+
+        if idx == 1 && prev == Some("fn") {
+            normalized.push("@self".to_string());
+            continue;
+        }
+
+        if prev == Some("call") {
+            if let Some(hex_prefix) = t.strip_prefix('#') {
+                let lower = hex_prefix.to_ascii_lowercase();
+                let mut matches = known_hashes.iter().filter(|h| h.starts_with(&lower));
+                if let (Some(first), None) = (matches.next(), matches.next()) {
+                    normalized.push(format!("#{first}"));
+                } else {
+                    normalized.push(format!("#{lower}"));
+                }
+            } else if Some(t) == self_fn_name {
+                normalized.push("@self".to_string());
+            } else if let Some(callee_hash) = callee_hashes.get(t) {
+                normalized.push(format!("#{callee_hash}"));
+            } else {
+                normalized.push(t.to_string());
+            }
+            continue;
+        }
+
         if t.starts_with('%') {
             let next_id = map.len();
             let norm = map
@@ -206,10 +317,27 @@ pub fn alpha_blake3_tokens(toks: &[&str]) -> String {
                 .or_insert_with(|| format!("%{next_id}"))
                 .clone();
             normalized.push(norm);
-        } else {
-            normalized.push(t.to_string());
+            continue;
         }
+
+        let in_type_position = matches!(
+            prev,
+            Some(":") | Some("->") | Some("struct.new") | Some("enum.new")
+        ) || next == Some("::");
+        if in_type_position {
+            if let Some(sig) = struct_canon_sigs.get(t) {
+                normalized.push(sig.clone());
+                continue;
+            }
+            if let Some(sig) = enum_canon_sigs.get(t) {
+                normalized.push(sig.clone());
+                continue;
+            }
+        }
+
+        normalized.push(t.to_string());
     }
+
     blake3_domain("noble-nssa-alpha/v1", normalized.join(" ").as_bytes())
 }
 
@@ -224,8 +352,26 @@ struct StructFieldInfo {
 struct StructInfo {
     name: String,
     name_range: LspRange,
+    decl_range: LspRange,
     decl_line1: u32,
     fields: Vec<StructFieldInfo>,
+    llvm_layout: String,
+}
+
+#[derive(Clone, Debug)]
+struct EnumVariantInfo {
+    name: String,
+    payload_ty: Option<String>,
+    range: LspRange,
+}
+
+#[derive(Clone, Debug)]
+struct EnumInfo {
+    name: String,
+    name_range: LspRange,
+    decl_range: LspRange,
+    decl_line1: u32,
+    variants: Vec<EnumVariantInfo>,
     llvm_layout: String,
 }
 
@@ -248,16 +394,20 @@ struct FnInfo {
     value_params: Vec<(String, String)>,
     ret_ty: String,
     signature: String,
+    raw_tokens: Vec<String>,
     alpha_blake3: String,
     has_loop: bool,
     has_calls: bool,
     vars: BTreeMap<String, VarInfo>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum RefTarget {
     Function(String),
+    HashCall(String),
     Struct(String),
+    Enum(String),
+    NamedType(String),
     Var {
         fn_name: String,
         var_name: String,
@@ -265,6 +415,10 @@ enum RefTarget {
     StructField {
         struct_name: String,
         field_name: String,
+    },
+    EnumVariant {
+        enum_name: String,
+        variant_name: String,
     },
 }
 
@@ -279,6 +433,8 @@ struct DocumentAnalysis {
     source: String,
     structs: Vec<StructInfo>,
     struct_map: BTreeMap<String, usize>,
+    enums: Vec<EnumInfo>,
+    enum_map: BTreeMap<String, usize>,
     functions: Vec<FnInfo>,
     fn_map: BTreeMap<String, usize>,
     refs: Vec<SymbolRef>,
@@ -287,22 +443,78 @@ struct DocumentAnalysis {
     artifacts: Option<NssaModuleArtifacts>,
 }
 
-fn format_value_ty(raw_ty: &str, known_structs: &BTreeSet<String>) -> String {
+fn format_value_ty(
+    raw_ty: &str,
+    known_structs: &BTreeSet<String>,
+    known_enums: &BTreeSet<String>,
+) -> String {
     match raw_ty {
         "i64" => "i64".to_string(),
         "f64" => "f64".to_string(),
         other if known_structs.contains(other) => format!("struct {other}"),
+        other if known_enums.contains(other) => format!("enum {other}"),
         other => other.to_string(),
     }
 }
 
-fn raw_llvm_ty(ty: &str, known_structs: &BTreeSet<String>) -> String {
+fn raw_llvm_ty(
+    ty: &str,
+    known_structs: &BTreeSet<String>,
+    known_enums: &BTreeSet<String>,
+) -> String {
     match ty {
         "i64" => "i64".to_string(),
         "f64" => "double".to_string(),
         other if known_structs.contains(other) => format!("%struct.{other}"),
+        other if known_enums.contains(other) => format!("%enum.{other}"),
         other => other.to_string(),
     }
+}
+
+fn build_canonical_type_sigs(
+    structs: &BTreeMap<String, StructInfo>,
+    enums: &BTreeMap<String, EnumInfo>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    fn expand_ty(
+        ty: &str,
+        structs: &BTreeMap<String, StructInfo>,
+        enums: &BTreeMap<String, EnumInfo>,
+        depth: usize,
+    ) -> String {
+        if depth > 16 {
+            return ty.to_string();
+        }
+        if let Some(s) = structs.get(ty) {
+            let fields: Vec<String> = s
+                .fields
+                .iter()
+                .map(|f| format!("{}:{}", f.name, expand_ty(&f.ty, structs, enums, depth + 1)))
+                .collect();
+            return format!("@struct{{{}}}", fields.join(","));
+        }
+        if let Some(e) = enums.get(ty) {
+            let vars: Vec<String> = e
+                .variants
+                .iter()
+                .map(|v| match &v.payload_ty {
+                    Some(pt) => format!("{}({})", v.name, expand_ty(pt, structs, enums, depth + 1)),
+                    None => v.name.clone(),
+                })
+                .collect();
+            return format!("@enum{{{}}}", vars.join(","));
+        }
+        ty.to_string()
+    }
+
+    let mut s_sigs = BTreeMap::new();
+    for name in structs.keys() {
+        s_sigs.insert(name.clone(), expand_ty(name, structs, enums, 0));
+    }
+    let mut e_sigs = BTreeMap::new();
+    for name in enums.keys() {
+        e_sigs.insert(name.clone(), expand_ty(name, structs, enums, 0));
+    }
+    (s_sigs, e_sigs)
 }
 
 fn infer_operand_ty(tok: &str, vars: &BTreeMap<String, VarInfo>) -> String {
@@ -321,22 +533,76 @@ fn infer_operand_ty(tok: &str, vars: &BTreeMap<String, VarInfo>) -> String {
     "unknown".to_string()
 }
 
-fn index_nssa_document(src: &str) -> DocumentAnalysis {
+fn type_ref_target(
+    ty_name: &str,
+    known_structs: &BTreeSet<String>,
+    known_enums: &BTreeSet<String>,
+) -> Option<RefTarget> {
+    if matches!(ty_name, "i64" | "f64" | "sum") || ty_name.starts_with('%') {
+        return None;
+    }
+    if known_structs.contains(ty_name) {
+        Some(RefTarget::Struct(ty_name.to_string()))
+    } else if known_enums.contains(ty_name) {
+        Some(RefTarget::Enum(ty_name.to_string()))
+    } else {
+        Some(RefTarget::NamedType(ty_name.to_string()))
+    }
+}
+
+fn compute_module_alpha_blake3(
+    src: &str,
+    structs: &[StructInfo],
+    enums: &[EnumInfo],
+    functions: &[FnInfo],
+    struct_canon_sigs: &BTreeMap<String, String>,
+    enum_canon_sigs: &BTreeMap<String, String>,
+) -> String {
+    let mut mod_parts = Vec::new();
+    for s in structs {
+        let sig = struct_canon_sigs
+            .get(&s.name)
+            .cloned()
+            .unwrap_or_else(|| s.llvm_layout.clone());
+        mod_parts.push(format!("struct:{sig}"));
+    }
+    for e in enums {
+        let sig = enum_canon_sigs
+            .get(&e.name)
+            .cloned()
+            .unwrap_or_else(|| e.llvm_layout.clone());
+        mod_parts.push(format!("enum:{sig}"));
+    }
+    for f in functions {
+        mod_parts.push(format!("fn:{}", f.alpha_blake3));
+    }
+    if mod_parts.is_empty() {
+        blake3_domain("noble-nssa-module-alpha/v1", src.as_bytes())
+    } else {
+        blake3_domain("noble-nssa-module-alpha/v1", mod_parts.join("|").as_bytes())
+    }
+}
+
+fn parse_nssa_structure(src: &str) -> DocumentAnalysis {
     let toks = tokenize_with_spans(src);
     let mut structs: Vec<StructInfo> = Vec::new();
     let mut struct_map: BTreeMap<String, usize> = BTreeMap::new();
     let mut known_structs: BTreeSet<String> = BTreeSet::new();
+    let mut enums: Vec<EnumInfo> = Vec::new();
+    let mut enum_map: BTreeMap<String, usize> = BTreeMap::new();
+    let mut known_enums: BTreeSet<String> = BTreeSet::new();
     let mut functions: Vec<FnInfo> = Vec::new();
     let mut fn_map: BTreeMap<String, usize> = BTreeMap::new();
     let mut refs: Vec<SymbolRef> = Vec::new();
 
-    // Pass 1: Collect struct definitions and function signatures/ranges first so
+    // Pass 1: Collect struct/enum definitions and function signatures/ranges first so
     // forward references and cross-function calls resolve cleanly during body indexing.
     let mut fn_body_spans: Vec<(usize, usize, usize)> = Vec::new(); // (fn_idx, body_start_tok, body_end_tok)
 
     let mut i = 0usize;
     while i < toks.len() {
         if toks[i].text == "struct" && i + 1 < toks.len() {
+            let decl_start_pos = toks[i].range().start;
             let decl_line1 = toks[i].line1();
             let name_tok = &toks[i + 1];
             let sname = name_tok.text.clone();
@@ -349,6 +615,7 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
 
             let mut fields = Vec::new();
             let mut j = i + 2;
+            let mut decl_end_pos = name_range.end;
             if j < toks.len() && toks[j].text == "{" {
                 j += 1;
                 while j < toks.len() && toks[j].text != "}" {
@@ -362,10 +629,12 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
                                 field_name: fname_tok.text.clone(),
                             },
                         });
-                        if known_structs.contains(&fty_tok.text) {
+                        if let Some(target) =
+                            type_ref_target(&fty_tok.text, &known_structs, &known_enums)
+                        {
                             refs.push(SymbolRef {
                                 range: fty_tok.range(),
-                                target: RefTarget::Struct(fty_tok.text.clone()),
+                                target,
                             });
                         }
                         fields.push(StructFieldInfo {
@@ -382,12 +651,13 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
                     }
                 }
                 if j < toks.len() && toks[j].text == "}" {
+                    decl_end_pos = toks[j].range().end;
                     j += 1;
                 }
             }
             let llvm_fields: Vec<String> = fields
                 .iter()
-                .map(|f| raw_llvm_ty(&f.ty, &known_structs))
+                .map(|f| raw_llvm_ty(&f.ty, &known_structs, &known_enums))
                 .collect();
             let llvm_layout = format!("%struct.{sname} = type {{ {} }}", llvm_fields.join(", "));
             let idx = structs.len();
@@ -395,11 +665,107 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
             structs.push(StructInfo {
                 name: sname,
                 name_range,
+                decl_range: LspRange {
+                    start: decl_start_pos,
+                    end: decl_end_pos,
+                },
                 decl_line1,
                 fields,
                 llvm_layout,
             });
-            i = j;
+            i = j.max(i + 1);
+            continue;
+        }
+
+        if toks[i].text == "enum" && i + 1 < toks.len() {
+            let decl_start_pos = toks[i].range().start;
+            let decl_line1 = toks[i].line1();
+            let name_tok = &toks[i + 1];
+            let ename = name_tok.text.clone();
+            let name_range = name_tok.range();
+            refs.push(SymbolRef {
+                range: name_range,
+                target: RefTarget::Enum(ename.clone()),
+            });
+            known_enums.insert(ename.clone());
+
+            let mut variants = Vec::new();
+            let mut j = i + 2;
+            let mut decl_end_pos = name_range.end;
+            if j < toks.len() && toks[j].text == "{" {
+                j += 1;
+                while j < toks.len() && toks[j].text != "}" {
+                    let vtok = &toks[j];
+                    if vtok.text == "," || vtok.text == ";" {
+                        j += 1;
+                        continue;
+                    }
+                    let vname = vtok.text.clone();
+                    let vrange = vtok.range();
+                    refs.push(SymbolRef {
+                        range: vrange,
+                        target: RefTarget::EnumVariant {
+                            enum_name: ename.clone(),
+                            variant_name: vname.clone(),
+                        },
+                    });
+                    j += 1;
+                    let mut payload_ty = None;
+                    if j < toks.len() && toks[j].text == "(" {
+                        j += 1;
+                        if j < toks.len() && toks[j].text == ")" {
+                            j += 1;
+                        } else if j < toks.len() {
+                            let pty_tok = &toks[j];
+                            payload_ty = Some(pty_tok.text.clone());
+                            if let Some(target) =
+                                type_ref_target(&pty_tok.text, &known_structs, &known_enums)
+                            {
+                                refs.push(SymbolRef {
+                                    range: pty_tok.range(),
+                                    target,
+                                });
+                            }
+                            j += 1;
+                            if j < toks.len() && toks[j].text == ")" {
+                                j += 1;
+                            }
+                        }
+                    }
+                    variants.push(EnumVariantInfo {
+                        name: vname,
+                        payload_ty,
+                        range: vrange,
+                    });
+                    if j < toks.len() && toks[j].text == "," {
+                        j += 1;
+                    }
+                }
+                if j < toks.len() && toks[j].text == "}" {
+                    decl_end_pos = toks[j].range().end;
+                    j += 1;
+                }
+            }
+            let has_payload = variants.iter().any(|v| v.payload_ty.is_some());
+            let llvm_layout = if has_payload {
+                format!("%enum.{ename} = type {{ i64, i64 }}")
+            } else {
+                format!("%enum.{ename} = type {{ i64 }}")
+            };
+            let idx = enums.len();
+            enum_map.entry(ename.clone()).or_insert(idx);
+            enums.push(EnumInfo {
+                name: ename,
+                name_range,
+                decl_range: LspRange {
+                    start: decl_start_pos,
+                    end: decl_end_pos,
+                },
+                decl_line1,
+                variants,
+                llvm_layout,
+            });
+            i = j.max(i + 1);
             continue;
         }
 
@@ -424,13 +790,18 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
             if j < toks.len() && toks[j].text == "(" {
                 j += 1;
                 while j < toks.len() && toks[j].text != ")" {
-                    if toks[j].text == "buf" && j + 1 < toks.len() {
+                    if (toks[j].text == "buf" || toks[j].text == "buf.u8") && j + 1 < toks.len() {
+                        let bkind = &toks[j].text;
                         let btok = &toks[j + 1];
                         buf_params.push(btok.text.clone());
-                        sig_parts.push(format!("buf {}", btok.text));
+                        sig_parts.push(format!("{bkind} {}", btok.text));
                         vars.entry(btok.text.clone()).or_insert(VarInfo {
                             name: btok.text.clone(),
-                            ty: "Buffer".to_string(),
+                            ty: if bkind == "buf.u8" {
+                                "Buffer<u8>".to_string()
+                            } else {
+                                "Buffer".to_string()
+                            },
                             def_line1: btok.line1(),
                             def_range: btok.range(),
                             kind_note: "linear `noalias` buffer parameter".to_string(),
@@ -449,7 +820,7 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
                     {
                         let ptok = &toks[j];
                         let ttok = &toks[j + 2];
-                        let disp_ty = format_value_ty(&ttok.text, &known_structs);
+                        let disp_ty = format_value_ty(&ttok.text, &known_structs, &known_enums);
                         value_params.push((ptok.text.clone(), ttok.text.clone()));
                         sig_parts.push(format!("{}: {}", ptok.text, ttok.text));
                         vars.entry(ptok.text.clone()).or_insert(VarInfo {
@@ -466,10 +837,12 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
                                 var_name: ptok.text.clone(),
                             },
                         });
-                        if known_structs.contains(&ttok.text) {
+                        if let Some(target) =
+                            type_ref_target(&ttok.text, &known_structs, &known_enums)
+                        {
                             refs.push(SymbolRef {
                                 range: ttok.range(),
-                                target: RefTarget::Struct(ttok.text.clone()),
+                                target,
                             });
                         }
                         j += 3;
@@ -489,10 +862,10 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
             if j + 1 < toks.len() && toks[j].text == "->" {
                 let rtok = &toks[j + 1];
                 ret_ty = rtok.text.clone();
-                if known_structs.contains(&ret_ty) {
+                if let Some(target) = type_ref_target(&ret_ty, &known_structs, &known_enums) {
                     refs.push(SymbolRef {
                         range: rtok.range(),
-                        target: RefTarget::Struct(ret_ty.clone()),
+                        target,
                     });
                 }
                 j += 2;
@@ -522,10 +895,11 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
                 body_end = j;
             }
 
-            let fn_tok_strs: Vec<&str> = toks[fn_start_tok..body_end.min(toks.len())]
+            let raw_tokens: Vec<String> = toks[fn_start_tok..body_end.min(toks.len())]
                 .iter()
-                .map(|t| t.text.as_str())
+                .map(|t| t.text.clone())
                 .collect();
+            let fn_tok_strs: Vec<&str> = raw_tokens.iter().map(String::as_str).collect();
             let alpha_blake3 = alpha_blake3_tokens(&fn_tok_strs);
             let signature = format!("fn {fname}({}) -> {ret_ty}", sig_parts.join(", "));
             let fn_idx = functions.len();
@@ -542,6 +916,7 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
                 value_params,
                 ret_ty,
                 signature,
+                raw_tokens,
                 alpha_blake3,
                 has_loop: false,
                 has_calls: false,
@@ -558,7 +933,12 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
     // Build callee return type map for inferring `%x = call foo(...)`
     let fn_ret_types: BTreeMap<String, String> = functions
         .iter()
-        .map(|f| (f.name.clone(), format_value_ty(&f.ret_ty, &known_structs)))
+        .map(|f| {
+            (
+                f.name.clone(),
+                format_value_ty(&f.ret_ty, &known_structs, &known_enums),
+            )
+        })
         .collect();
 
     // Build struct field lookup map for inferring `%x = struct.get %s, field`
@@ -567,13 +947,17 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
         .flat_map(|s| {
             let sname = s.name.clone();
             let ks = &known_structs;
-            s.fields
-                .iter()
-                .map(move |f| ((sname.clone(), f.name.clone()), format_value_ty(&f.ty, ks)))
+            let ke = &known_enums;
+            s.fields.iter().map(move |f| {
+                (
+                    (sname.clone(), f.name.clone()),
+                    format_value_ty(&f.ty, ks, ke),
+                )
+            })
         })
         .collect();
 
-    // Pass 2: Walk each function body to infer `%var` types and collect call/struct/var references.
+    // Pass 2: Walk each function body to infer `%var` types and collect call/struct/enum/var references.
     for (fn_idx, body_start, body_end) in fn_body_spans {
         let fname = functions[fn_idx].name.clone();
         let mut vars = std::mem::take(&mut functions[fn_idx].vars);
@@ -695,15 +1079,26 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
                             var_name: dst_tok.text.clone(),
                         },
                     });
+                    let mut advance = 2usize;
                     let (inferred_ty, note) = match rhs_tok.text.as_str() {
                         "call" => {
                             has_calls = true;
                             let callee = toks.get(k + 3).map(|c| c.text.as_str()).unwrap_or("");
                             if let Some(ctok) = toks.get(k + 3) {
-                                refs.push(SymbolRef {
-                                    range: ctok.range(),
-                                    target: RefTarget::Function(ctok.text.clone()),
-                                });
+                                if let Some(hash_prefix) = ctok.text.strip_prefix('#') {
+                                    refs.push(SymbolRef {
+                                        range: ctok.range(),
+                                        target: RefTarget::HashCall(
+                                            hash_prefix.to_ascii_lowercase(),
+                                        ),
+                                    });
+                                } else {
+                                    refs.push(SymbolRef {
+                                        range: ctok.range(),
+                                        target: RefTarget::Function(ctok.text.clone()),
+                                    });
+                                }
+                                advance = 4;
                             }
                             let ty = fn_ret_types
                                 .get(callee)
@@ -718,6 +1113,7 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
                                     range: stok.range(),
                                     target: RefTarget::Struct(stok.text.clone()),
                                 });
+                                advance = 4;
                             }
                             // Also record struct field refs inside `{ field: val, ... }`
                             if k + 4 < end && toks[k + 4].text == "{" {
@@ -745,10 +1141,29 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
                         "struct.get" => {
                             let src_var = toks.get(k + 3).map(|c| c.text.as_str()).unwrap_or("");
                             let field_tok = toks.get(k + 5);
-                            let src_struct_name = vars
-                                .get(src_var)
-                                .and_then(|v| v.ty.strip_prefix("struct "))
-                                .map(ToString::to_string);
+                            let src_struct_name = vars.get(src_var).and_then(|v| {
+                                v.ty.strip_prefix("struct ")
+                                    .map(ToString::to_string)
+                                    .or_else(|| {
+                                        if !matches!(
+                                            v.ty.as_str(),
+                                            "i64"
+                                                | "f64"
+                                                | "Buffer"
+                                                | "Buffer<u8>"
+                                                | "Slice"
+                                                | "Slice<u8>"
+                                                | "sum"
+                                                | "unknown"
+                                        ) && !v.ty.starts_with("enum ")
+                                            && !v.ty.starts_with("pair(")
+                                        {
+                                            Some(v.ty.clone())
+                                        } else {
+                                            None
+                                        }
+                                    })
+                            });
                             let ty = match (&src_struct_name, field_tok) {
                                 (Some(sn), Some(ft)) => {
                                     refs.push(SymbolRef {
@@ -765,13 +1180,27 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
                                 }
                                 _ => "i64".to_string(),
                             };
+                            advance = 3;
                             (ty, "extracted struct field value".to_string())
+                        }
+                        "enum.new" => {
+                            let ename = toks.get(k + 3).map(|c| c.text.as_str()).unwrap_or("");
+                            advance = 3;
+                            (
+                                format!("enum {ename}"),
+                                format!("flat zero-`alloca` value of `enum {ename}`"),
+                            )
                         }
                         "slice.view" => (
                             "Slice".to_string(),
                             "bounds-checked linear slice view".to_string(),
                         ),
-                        "slice.load" | "buf.load" | "slice.len" | "f64.to_i64" => {
+                        "slice.view.u8" => (
+                            "Slice<u8>".to_string(),
+                            "bounds-checked linear byte slice view".to_string(),
+                        ),
+                        "slice.load" | "slice.load.u8" | "buf.load" | "buf.load.u8"
+                        | "slice.len" | "slice.len.u8" | "f64.to_i64" => {
                             ("i64".to_string(), "SSA scalar `i64` binding".to_string())
                         }
                         "fslice.load" | "fbuf.load" | "i64.to_f64" => {
@@ -794,8 +1223,7 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
                             let acc_ty = find_iterate_acc_init_ty(&toks[k + 2..end], &vars);
                             (acc_ty, "SSA loop accumulator result".to_string())
                         }
-                        "if" | "case" => {
-                            // Infer from first `yield <op>` inside the construct if possible, else i64
+                        "if" | "case" | "match" => {
                             let yty = infer_branch_yield_ty(&toks[k + 2..end], &vars);
                             (yty, format!("SSA `{}` merge value", rhs_tok.text))
                         }
@@ -815,7 +1243,48 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
                         def_range: dst_tok.range(),
                         kind_note: note,
                     });
-                    k += 2;
+                    k += advance;
+                }
+                s if !s.starts_with('%') && k + 2 < end && toks[k + 1].text == "::" => {
+                    let ename = toks[k].text.clone();
+                    let vname = toks[k + 2].text.clone();
+                    refs.push(SymbolRef {
+                        range: toks[k].range(),
+                        target: RefTarget::Enum(ename.clone()),
+                    });
+                    refs.push(SymbolRef {
+                        range: toks[k + 2].range(),
+                        target: RefTarget::EnumVariant {
+                            enum_name: ename,
+                            variant_name: vname,
+                        },
+                    });
+                    // Match arm binding: `EnumName::Variant(%bind) =>`
+                    if k + 6 < end
+                        && toks[k + 3].text == "("
+                        && toks[k + 4].text.starts_with('%')
+                        && toks[k + 5].text == ")"
+                        && toks[k + 6].text == "=>"
+                    {
+                        let btok = &toks[k + 4];
+                        vars.entry(btok.text.clone()).or_insert(VarInfo {
+                            name: btok.text.clone(),
+                            ty: "i64".to_string(),
+                            def_line1: btok.line1(),
+                            def_range: btok.range(),
+                            kind_note: "enum match arm binding".to_string(),
+                        });
+                        refs.push(SymbolRef {
+                            range: btok.range(),
+                            target: RefTarget::Var {
+                                fn_name: fname.clone(),
+                                var_name: btok.text.clone(),
+                            },
+                        });
+                        k += 7;
+                    } else {
+                        k += 3;
+                    }
                 }
                 s if s.starts_with('%') => {
                     refs.push(SymbolRef {
@@ -838,42 +1307,89 @@ fn index_nssa_document(src: &str) -> DocumentAnalysis {
         functions[fn_idx].has_calls = has_calls;
     }
 
-    // Compute module-level alpha_blake3 combining struct layouts and per-fn alpha hashes.
-    let mut mod_parts = Vec::new();
-    for s in &structs {
-        mod_parts.push(format!("struct:{}:{}", s.name, s.llvm_layout));
-    }
-    for f in &functions {
-        mod_parts.push(format!("fn:{}:{}", f.name, f.alpha_blake3));
-    }
-    let module_alpha_blake3 = if mod_parts.is_empty() {
-        blake3_domain("noble-nssa-module-alpha/v1", src.as_bytes())
-    } else {
-        blake3_domain("noble-nssa-module-alpha/v1", mod_parts.join("|").as_bytes())
-    };
+    let struct_by_name: BTreeMap<String, StructInfo> = structs
+        .iter()
+        .map(|s| (s.name.clone(), s.clone()))
+        .collect();
+    let enum_by_name: BTreeMap<String, EnumInfo> =
+        enums.iter().map(|e| (e.name.clone(), e.clone())).collect();
+    let (struct_canon_sigs, enum_canon_sigs) =
+        build_canonical_type_sigs(&struct_by_name, &enum_by_name);
 
-    // Authoritative lowering & verification via `nssa_module::lower_nssa_module_to_llvm`.
-    let entry_name = functions.last().map(|f| f.name.as_str()).unwrap_or("main");
-    let (diagnostics, artifacts) =
-        match lower_nssa_module_to_llvm(src, entry_name, "document.nssa", ".", false) {
-            Ok(art) => (Vec::new(), Some(art)),
-            Err(err_msg) => {
-                let diag = parse_error_to_diagnostic(src, &err_msg, &functions);
-                (vec![diag], None)
+    // Local fixed-point convergence of canonical Merkle hashes across functions in this doc.
+    let mut callee_hashes: BTreeMap<String, String> = BTreeMap::new();
+    let mut known_hashes: BTreeSet<String> = BTreeSet::new();
+    for _ in 0..=functions.len().min(8) {
+        let mut changed = false;
+        for f in &mut functions {
+            let tok_refs: Vec<&str> = f.raw_tokens.iter().map(String::as_str).collect();
+            let h = canonical_fn_alpha_blake3(
+                &tok_refs,
+                &struct_canon_sigs,
+                &enum_canon_sigs,
+                &callee_hashes,
+                &known_hashes,
+            );
+            if f.alpha_blake3 != h {
+                f.alpha_blake3 = h;
+                changed = true;
             }
-        };
+        }
+        callee_hashes.clear();
+        known_hashes.clear();
+        for f in &functions {
+            callee_hashes.insert(f.name.clone(), f.alpha_blake3.clone());
+            known_hashes.insert(f.alpha_blake3.clone());
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let module_alpha_blake3 = compute_module_alpha_blake3(
+        src,
+        &structs,
+        &enums,
+        &functions,
+        &struct_canon_sigs,
+        &enum_canon_sigs,
+    );
 
     DocumentAnalysis {
         source: src.to_string(),
         structs,
         struct_map,
+        enums,
+        enum_map,
         functions,
         fn_map,
         refs,
         module_alpha_blake3,
-        diagnostics,
-        artifacts,
+        diagnostics: Vec::new(),
+        artifacts: None,
     }
+}
+
+fn index_nssa_document(src: &str) -> DocumentAnalysis {
+    let mut analysis = parse_nssa_structure(src);
+
+    // Authoritative lowering & verification via `nssa_module::lower_nssa_module_to_llvm`.
+    let entry_name = analysis
+        .functions
+        .last()
+        .map(|f| f.name.as_str())
+        .unwrap_or("main");
+    let (diagnostics, artifacts) =
+        match lower_nssa_module_to_llvm(src, entry_name, "document.nssa", ".", false) {
+            Ok(art) => (Vec::new(), Some(art)),
+            Err(err_msg) => {
+                let diag = parse_error_to_diagnostic(src, &err_msg, &analysis.functions);
+                (vec![diag], None)
+            }
+        };
+    analysis.diagnostics = diagnostics;
+    analysis.artifacts = artifacts;
+    analysis
 }
 
 fn split_pair_ty(ty: &str) -> (String, String) {
@@ -1057,8 +1573,179 @@ fn find_fallback_line(lines: &[&str], backticked: &[&str], functions: &[FnInfo])
 }
 
 // ---------------------------------------------------------------------------
-// Hover, Go-to-Definition, Code Actions
+// Hover, Go-to-Definition, Code Actions, & Source Range Utilities
 // ---------------------------------------------------------------------------
+
+fn utf16_col_to_byte_offset(line: &str, utf16_col: u32) -> usize {
+    let mut u16_seen = 0u32;
+    for (byte_idx, ch) in line.char_indices() {
+        if u16_seen >= utf16_col {
+            return byte_idx;
+        }
+        u16_seen += ch.len_utf16() as u32;
+    }
+    line.len()
+}
+
+fn slice_source_range(src: &str, range: LspRange) -> String {
+    let mut line_starts: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    for segment in src.split('\n') {
+        let end = pos + segment.len();
+        line_starts.push((pos, end));
+        pos = end + 1;
+    }
+    if line_starts.is_empty() {
+        return String::new();
+    }
+    let s_line = (range.start.line as usize).min(line_starts.len() - 1);
+    let e_line = (range.end.line as usize).min(line_starts.len() - 1);
+    let (sl_start, sl_end) = line_starts[s_line];
+    let (el_start, el_end) = line_starts[e_line];
+    let start_byte =
+        sl_start + utf16_col_to_byte_offset(&src[sl_start..sl_end], range.start.character);
+    let end_byte = el_start + utf16_col_to_byte_offset(&src[el_start..el_end], range.end.character);
+    if start_byte <= end_byte && end_byte <= src.len() {
+        src[start_byte..end_byte].to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn format_provenance_status(
+    zero_alloca: Option<bool>,
+    noalias: Option<bool>,
+) -> (&'static str, &'static str) {
+    let za = match zero_alloca {
+        Some(true) => "verified (0 `alloca`)",
+        Some(false) => "unverified",
+        None => "pending (module has diagnostics)",
+    };
+    let na = match noalias {
+        Some(true) => "proven disjoint (`noalias` LLVM audit passed)",
+        Some(false) => "unverified",
+        None => "pending",
+    };
+    (za, na)
+}
+
+fn format_fn_hover_markdown(uri: &str, def: &FnDefLocation) -> String {
+    let (zero_alloca_str, noalias_str) =
+        format_provenance_status(def.zero_alloca_verified, def.noalias_verified);
+    let short_hash = &def.alpha_blake3[..def.alpha_blake3.len().min(16)];
+    format!(
+        "```nssa\n{}\n```\n\n- **nickname**: `{}` (`#{}`)\n- **alpha_blake3**: `{}`\n- **defined**: `{}` line {}\n- **zero_alloca**: {}\n- **noalias provenance**: {}\n- **buffers**: {}",
+        def.signature,
+        def.fn_name,
+        short_hash,
+        def.alpha_blake3,
+        uri,
+        def.decl_line1,
+        zero_alloca_str,
+        noalias_str,
+        def.buf_params_len,
+    )
+}
+
+fn format_struct_hover_markdown(uri: &str, s: &StructInfo) -> String {
+    let fields_block: Vec<String> = s
+        .fields
+        .iter()
+        .map(|f| format!("  {}: {},", f.name, f.ty))
+        .collect();
+    format!(
+        "```nssa\nstruct {} {{\n{}\n}}\n```\n\n- **Flat zero-`alloca` layout**: `{}`\n- **Fields**: {} | **defined**: `{}` line {}",
+        s.name,
+        fields_block.join("\n"),
+        s.llvm_layout,
+        s.fields.len(),
+        uri,
+        s.decl_line1
+    )
+}
+
+fn format_enum_hover_markdown(uri: &str, e: &EnumInfo) -> String {
+    let variants_block: Vec<String> = e
+        .variants
+        .iter()
+        .map(|v| match &v.payload_ty {
+            Some(pt) => format!("  {}({pt}),", v.name),
+            None => format!("  {},", v.name),
+        })
+        .collect();
+    format!(
+        "```nssa\nenum {} {{\n{}\n}}\n```\n\n- **Flat zero-`alloca` layout**: `{}`\n- **Variants**: {} | **defined**: `{}` line {}",
+        e.name,
+        variants_block.join("\n"),
+        e.llvm_layout,
+        e.variants.len(),
+        uri,
+        e.decl_line1
+    )
+}
+
+fn is_valid_ssa_var_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('%') else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_valid_nssa_ident(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return false;
+    }
+    !matches!(
+        name,
+        "fn" | "struct"
+            | "enum"
+            | "buf"
+            | "ret"
+            | "yield"
+            | "call"
+            | "if"
+            | "else"
+            | "iterate"
+            | "match"
+            | "case"
+            | "inl"
+            | "inr"
+            | "pair"
+            | "unpair"
+            | "i64"
+            | "f64"
+            | "sum"
+    )
+}
+
+fn adjust_error_line_offset(err: &str, prefix_lines: u32) -> String {
+    if prefix_lines == 0 {
+        return err.to_string();
+    }
+    let marker = "(line ";
+    if let Some(idx) = err.find(marker) {
+        let rest = &err[idx + marker.len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(line_no) = digits.parse::<u32>() {
+            if line_no > prefix_lines {
+                let adj = line_no - prefix_lines;
+                let after = &rest[digits.len()..];
+                return format!("{}{}{}{}", &err[..idx], marker, adj, after);
+            }
+        }
+    }
+    err.to_string()
+}
 
 impl DocumentAnalysis {
     fn ref_at(&self, pos: LspPosition) -> Option<&SymbolRef> {
@@ -1068,122 +1755,37 @@ impl DocumentAnalysis {
             .or_else(|| self.refs.iter().find(|r| r.range.contains_inclusive(pos)))
     }
 
-    fn hover_at(&self, pos: LspPosition) -> Option<Value> {
-        let sym = self.ref_at(pos)?;
-        let markdown = match &sym.target {
-            RefTarget::Function(fn_name) => {
-                let f = self.fn_map.get(fn_name).map(|&idx| &self.functions[idx])?;
-                let (zero_alloca_str, noalias_str) = match &self.artifacts {
-                    Some(art) => (
-                        if art.zero_alloca_verified {
-                            "verified (0 `alloca`)"
-                        } else {
-                            "unverified"
-                        },
-                        if art.affine_cert.proven_disjoint_buffers && art.llvm_audit.passed {
-                            "proven disjoint (`noalias` LLVM audit passed)"
-                        } else {
-                            "unverified"
-                        },
-                    ),
-                    None => ("pending (module has diagnostics)", "pending"),
-                };
-                format!(
-                    "```nssa\n{}\n```\n\n- **alpha_blake3**: `{}`\n- **zero_alloca**: {}\n- **noalias provenance**: {}\n- **buffers**: {} | **defined**: line {}",
-                    f.signature,
-                    f.alpha_blake3,
-                    zero_alloca_str,
-                    noalias_str,
-                    f.buf_params.len(),
-                    f.decl_line1
-                )
-            }
-            RefTarget::Struct(struct_name) => {
-                let s = self
-                    .struct_map
-                    .get(struct_name)
-                    .map(|&idx| &self.structs[idx])?;
-                let fields_block: Vec<String> = s
-                    .fields
-                    .iter()
-                    .map(|f| format!("  {}: {},", f.name, f.ty))
-                    .collect();
-                format!(
-                    "```nssa\nstruct {} {{\n{}\n}}\n```\n\n- **Flat zero-`alloca` layout**: `{}`\n- **Fields**: {} | **defined**: line {}",
-                    s.name,
-                    fields_block.join("\n"),
-                    s.llvm_layout,
-                    s.fields.len(),
-                    s.decl_line1
-                )
-            }
-            RefTarget::Var { fn_name, var_name } => {
-                let f = self.fn_map.get(fn_name).map(|&idx| &self.functions[idx])?;
-                let v = f.vars.get(var_name)?;
-                format!(
-                    "```nssa\n{}: {}\n```\n\n- **Type**: `{}`\n- **Defined at**: line {} (in `{}`)\n- **Kind**: {}",
-                    v.name, v.ty, v.ty, v.def_line1, f.name, v.kind_note
-                )
-            }
-            RefTarget::StructField {
-                struct_name,
-                field_name,
-            } => {
-                let s = self
-                    .struct_map
-                    .get(struct_name)
-                    .map(|&idx| &self.structs[idx])?;
-                let fld = s.fields.iter().find(|f| f.name == *field_name)?;
-                format!(
-                    "```nssa\n{}.{}: {}\n```\n\n- **Struct**: `{}` (line {})\n- **Field defined at**: line {}",
-                    s.name,
-                    fld.name,
-                    fld.ty,
-                    s.name,
-                    s.decl_line1,
-                    fld.range.start.line + 1
-                )
-            }
+    fn fn_def_location(&self, f: &FnInfo) -> FnDefLocation {
+        let (zero_alloca_verified, noalias_verified) = match &self.artifacts {
+            Some(art) => (
+                Some(art.zero_alloca_verified),
+                Some(art.affine_cert.proven_disjoint_buffers && art.llvm_audit.passed),
+            ),
+            None => (None, None),
         };
-
-        Some(json!({
-            "contents": {
-                "kind": "markdown",
-                "value": markdown,
-            },
-            "range": sym.range,
-        }))
+        FnDefLocation {
+            fn_name: f.name.clone(),
+            name_range: f.name_range,
+            decl_range: f.decl_range,
+            decl_line1: f.decl_line1,
+            signature: f.signature.clone(),
+            alpha_blake3: f.alpha_blake3.clone(),
+            buf_params_len: f.buf_params.len(),
+            zero_alloca_verified,
+            noalias_verified,
+        }
     }
 
-    fn definition_at(&self, uri: &str, pos: LspPosition) -> Option<LspLocation> {
-        let sym = self.ref_at(pos)?;
-        let range = match &sym.target {
-            RefTarget::Function(fn_name) => self
-                .fn_map
-                .get(fn_name)
-                .map(|&idx| self.functions[idx].name_range)?,
-            RefTarget::Struct(struct_name) => self
-                .struct_map
-                .get(struct_name)
-                .map(|&idx| self.structs[idx].name_range)?,
-            RefTarget::Var { fn_name, var_name } => {
-                let f = self.fn_map.get(fn_name).map(|&idx| &self.functions[idx])?;
-                f.vars.get(var_name)?.def_range
+    fn has_cross_file_or_hash_deps(&self) -> bool {
+        self.refs.iter().any(|r| match &r.target {
+            RefTarget::HashCall(_) => true,
+            RefTarget::Function(name) => !self.fn_map.contains_key(name),
+            RefTarget::Struct(name) => !self.struct_map.contains_key(name),
+            RefTarget::Enum(name) => !self.enum_map.contains_key(name),
+            RefTarget::NamedType(name) => {
+                !self.struct_map.contains_key(name) && !self.enum_map.contains_key(name)
             }
-            RefTarget::StructField {
-                struct_name,
-                field_name,
-            } => {
-                let s = self
-                    .struct_map
-                    .get(struct_name)
-                    .map(|&idx| &self.structs[idx])?;
-                s.fields.iter().find(|f| f.name == *field_name)?.range
-            }
-        };
-        Some(LspLocation {
-            uri: uri.to_string(),
-            range,
+            _ => false,
         })
     }
 
@@ -1589,8 +2191,60 @@ struct OpenDocument {
     analysis: DocumentAnalysis,
 }
 
+enum HashLookupResult {
+    NotFound,
+    Unique(String, Vec<(String, FnDefLocation)>),
+    Ambiguous(Vec<String>),
+}
+
+/// Applies non-overlapping LSP `TextEdit`s to a document string in reverse order.
+pub fn apply_text_edits(src: &str, edits: &[LspTextEdit]) -> String {
+    if edits.is_empty() {
+        return src.to_string();
+    }
+    let mut line_starts: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    for segment in src.split('\n') {
+        let end = pos + segment.len();
+        line_starts.push((pos, end));
+        pos = end + 1;
+    }
+    if line_starts.is_empty() {
+        return src.to_string();
+    }
+
+    let pos_to_byte = |p: LspPosition| -> usize {
+        let line_idx = (p.line as usize).min(line_starts.len() - 1);
+        let (ls, le) = line_starts[line_idx];
+        ls + utf16_col_to_byte_offset(&src[ls..le], p.character)
+    };
+
+    let mut byte_edits: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|e| {
+            (
+                pos_to_byte(e.range.start),
+                pos_to_byte(e.range.end),
+                e.new_text.as_str(),
+            )
+        })
+        .collect();
+    byte_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut out = src.to_string();
+    for (start, end, replacement) in byte_edits {
+        if start <= end && end <= out.len() {
+            out.replace_range(start..end, replacement);
+        }
+    }
+    out
+}
+
 pub struct LspServer {
+    root_uri: Option<String>,
     documents: BTreeMap<String, OpenDocument>,
+    workspace_files: BTreeMap<String, DocumentAnalysis>,
+    hash_index: BTreeMap<String, Vec<(String, FnDefLocation)>>,
     initialized: bool,
     shutdown_requested: bool,
 }
@@ -1604,9 +2258,611 @@ impl Default for LspServer {
 impl LspServer {
     pub fn new() -> Self {
         Self {
+            root_uri: None,
             documents: BTreeMap::new(),
+            workspace_files: BTreeMap::new(),
+            hash_index: BTreeMap::new(),
             initialized: false,
             shutdown_requested: false,
+        }
+    }
+
+    /// Exposes the live workspace content-addressed `hash_index` for inspection/testing.
+    pub fn hash_index(&self) -> &BTreeMap<String, Vec<(String, FnDefLocation)>> {
+        &self.hash_index
+    }
+
+    fn all_doc_uris(&self) -> Vec<String> {
+        let mut uris: BTreeSet<String> = self.documents.keys().cloned().collect();
+        for u in self.workspace_files.keys() {
+            uris.insert(u.clone());
+        }
+        uris.into_iter().collect()
+    }
+
+    fn get_doc_analysis(&self, uri: &str) -> Option<&DocumentAnalysis> {
+        self.documents
+            .get(uri)
+            .map(|d| &d.analysis)
+            .or_else(|| self.workspace_files.get(uri))
+    }
+
+    fn lookup_hash_prefix(&self, prefix: &str) -> HashLookupResult {
+        let lower = prefix.trim_start_matches('#').to_ascii_lowercase();
+        if lower.is_empty() || !lower.chars().all(|c| c.is_ascii_hexdigit()) {
+            return HashLookupResult::NotFound;
+        }
+        let matches: Vec<(&String, &Vec<(String, FnDefLocation)>)> = self
+            .hash_index
+            .iter()
+            .filter(|(full_hash, _)| full_hash.starts_with(&lower))
+            .collect();
+        match matches.len() {
+            0 => HashLookupResult::NotFound,
+            1 => HashLookupResult::Unique(matches[0].0.clone(), matches[0].1.clone()),
+            _ => HashLookupResult::Ambiguous(matches.into_iter().map(|(h, _)| h.clone()).collect()),
+        }
+    }
+
+    fn find_fn_in_workspace(
+        &self,
+        preferred_uri: &str,
+        fn_name: &str,
+    ) -> Option<(String, FnDefLocation)> {
+        if let Some(doc) = self.get_doc_analysis(preferred_uri) {
+            if let Some(&idx) = doc.fn_map.get(fn_name) {
+                return Some((
+                    preferred_uri.to_string(),
+                    doc.fn_def_location(&doc.functions[idx]),
+                ));
+            }
+        }
+        for uri in self.all_doc_uris() {
+            if uri == preferred_uri {
+                continue;
+            }
+            if let Some(doc) = self.get_doc_analysis(&uri) {
+                if let Some(&idx) = doc.fn_map.get(fn_name) {
+                    return Some((uri, doc.fn_def_location(&doc.functions[idx])));
+                }
+            }
+        }
+        None
+    }
+
+    fn find_struct_in_workspace(
+        &self,
+        preferred_uri: &str,
+        struct_name: &str,
+    ) -> Option<(String, &StructInfo)> {
+        if let Some(doc) = self.get_doc_analysis(preferred_uri) {
+            if let Some(&idx) = doc.struct_map.get(struct_name) {
+                return Some((preferred_uri.to_string(), &doc.structs[idx]));
+            }
+        }
+        for uri in self.all_doc_uris() {
+            if uri == preferred_uri {
+                continue;
+            }
+            if let Some(doc) = self.get_doc_analysis(&uri) {
+                if let Some(&idx) = doc.struct_map.get(struct_name) {
+                    return Some((uri, &doc.structs[idx]));
+                }
+            }
+        }
+        None
+    }
+
+    fn find_enum_in_workspace(
+        &self,
+        preferred_uri: &str,
+        enum_name: &str,
+    ) -> Option<(String, &EnumInfo)> {
+        if let Some(doc) = self.get_doc_analysis(preferred_uri) {
+            if let Some(&idx) = doc.enum_map.get(enum_name) {
+                return Some((preferred_uri.to_string(), &doc.enums[idx]));
+            }
+        }
+        for uri in self.all_doc_uris() {
+            if uri == preferred_uri {
+                continue;
+            }
+            if let Some(doc) = self.get_doc_analysis(&uri) {
+                if let Some(&idx) = doc.enum_map.get(enum_name) {
+                    return Some((uri, &doc.enums[idx]));
+                }
+            }
+        }
+        None
+    }
+
+    fn scan_workspace_root(&mut self, root_path: &Path) {
+        if !root_path.is_dir() {
+            return;
+        }
+        let mut found = Vec::new();
+        collect_nssa_files(root_path, 0, 3, 256, &mut found);
+        for path in found {
+            if let Ok(src) = std::fs::read_to_string(&path) {
+                let uri = format!("file://{}", path.display());
+                if !self.documents.contains_key(&uri) {
+                    let analysis = parse_nssa_structure(&src);
+                    self.workspace_files.insert(uri, analysis);
+                }
+            }
+        }
+        self.rebuild_workspace_index(None);
+    }
+
+    fn rebuild_workspace_index(&mut self, primary_uri: Option<&str>) {
+        // 1. Collect merged workspace structs & enums for canonical type normalization.
+        let uris = self.all_doc_uris();
+        let mut all_structs: BTreeMap<String, StructInfo> = BTreeMap::new();
+        let mut all_enums: BTreeMap<String, EnumInfo> = BTreeMap::new();
+        let mut total_fns = 0usize;
+
+        for uri in &uris {
+            if let Some(doc) = self.get_doc_analysis(uri) {
+                for s in &doc.structs {
+                    all_structs
+                        .entry(s.name.clone())
+                        .or_insert_with(|| s.clone());
+                }
+                for e in &doc.enums {
+                    all_enums.entry(e.name.clone()).or_insert_with(|| e.clone());
+                }
+                total_fns += doc.functions.len();
+            }
+        }
+        let (struct_canon_sigs, enum_canon_sigs) =
+            build_canonical_type_sigs(&all_structs, &all_enums);
+
+        // 2. Converge canonical workspace-wide Merkle `alpha_blake3` hashes across all docs.
+        let mut callee_hashes: BTreeMap<String, String> = BTreeMap::new();
+        let mut known_hashes: BTreeSet<String> = BTreeSet::new();
+        for uri in &uris {
+            if let Some(doc) = self.get_doc_analysis(uri) {
+                for f in &doc.functions {
+                    callee_hashes
+                        .entry(f.name.clone())
+                        .or_insert_with(|| f.alpha_blake3.clone());
+                    known_hashes.insert(f.alpha_blake3.clone());
+                }
+            }
+        }
+
+        let max_iters = (total_fns + 2).min(16);
+        for _ in 0..max_iters {
+            let mut changed = false;
+            for uri in &uris {
+                let doc_opt = if let Some(od) = self.documents.get_mut(uri) {
+                    Some(&mut od.analysis)
+                } else {
+                    self.workspace_files.get_mut(uri)
+                };
+                if let Some(doc) = doc_opt {
+                    for f in &mut doc.functions {
+                        let tok_refs: Vec<&str> = f.raw_tokens.iter().map(String::as_str).collect();
+                        let h = canonical_fn_alpha_blake3(
+                            &tok_refs,
+                            &struct_canon_sigs,
+                            &enum_canon_sigs,
+                            &callee_hashes,
+                            &known_hashes,
+                        );
+                        if f.alpha_blake3 != h {
+                            f.alpha_blake3 = h;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            callee_hashes.clear();
+            known_hashes.clear();
+            for uri in &uris {
+                if let Some(doc) = self.get_doc_analysis(uri) {
+                    for f in &doc.functions {
+                        callee_hashes
+                            .entry(f.name.clone())
+                            .or_insert_with(|| f.alpha_blake3.clone());
+                        known_hashes.insert(f.alpha_blake3.clone());
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Update module_alpha_blake3 on all docs.
+        for uri in &uris {
+            let doc_opt = if let Some(od) = self.documents.get_mut(uri) {
+                Some(&mut od.analysis)
+            } else {
+                self.workspace_files.get_mut(uri)
+            };
+            if let Some(doc) = doc_opt {
+                doc.module_alpha_blake3 = compute_module_alpha_blake3(
+                    &doc.source,
+                    &doc.structs,
+                    &doc.enums,
+                    &doc.functions,
+                    &struct_canon_sigs,
+                    &enum_canon_sigs,
+                );
+            }
+        }
+
+        // 3. Populate `hash_index` before lowering so hash-call resolution sees fresh hashes.
+        self.populate_hash_index(&uris);
+
+        // 4. Lower primary document + any open cross-file docs + newly scanned workspace files.
+        let mut to_lower: Vec<String> = Vec::new();
+        if let Some(pu) = primary_uri {
+            if self.documents.contains_key(pu) {
+                to_lower.push(pu.to_string());
+            }
+        }
+        for (uri, od) in &self.documents {
+            if primary_uri == Some(uri.as_str()) {
+                continue;
+            }
+            if od.analysis.has_cross_file_or_hash_deps() || od.analysis.artifacts.is_none() {
+                to_lower.push(uri.clone());
+            }
+        }
+        for (uri, doc) in &self.workspace_files {
+            if self.documents.contains_key(uri) {
+                continue;
+            }
+            if doc.artifacts.is_none() && doc.diagnostics.is_empty() {
+                to_lower.push(uri.clone());
+            }
+        }
+
+        for uri in to_lower {
+            let (diags, art) = self.lower_document_in_workspace(&uri);
+            if let Some(od) = self.documents.get_mut(&uri) {
+                od.analysis.diagnostics = diags;
+                od.analysis.artifacts = art;
+            } else if let Some(wf) = self.workspace_files.get_mut(&uri) {
+                wf.diagnostics = diags;
+                wf.artifacts = art;
+            }
+        }
+
+        // 5. Refresh `hash_index` with up-to-date `zero_alloca` / `noalias` provenance.
+        self.populate_hash_index(&uris);
+    }
+
+    fn populate_hash_index(&mut self, uris: &[String]) {
+        let mut idx: BTreeMap<String, Vec<(String, FnDefLocation)>> = BTreeMap::new();
+        for uri in uris {
+            if let Some(doc) = self.get_doc_analysis(uri) {
+                for f in &doc.functions {
+                    idx.entry(f.alpha_blake3.clone())
+                        .or_default()
+                        .push((uri.clone(), doc.fn_def_location(f)));
+                }
+            }
+        }
+        for entries in idx.values_mut() {
+            entries.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.decl_line1.cmp(&b.1.decl_line1))
+            });
+        }
+        self.hash_index = idx;
+    }
+
+    fn lower_document_in_workspace(
+        &self,
+        uri: &str,
+    ) -> (Vec<LspDiagnostic>, Option<NssaModuleArtifacts>) {
+        let Some(doc) = self.get_doc_analysis(uri) else {
+            return (Vec::new(), None);
+        };
+
+        // Fast path: self-contained single file with no cross-file deps or `#<hash>` calls.
+        if !doc.has_cross_file_or_hash_deps() {
+            let entry_name = doc
+                .functions
+                .last()
+                .map(|f| f.name.as_str())
+                .unwrap_or("main");
+            return match lower_nssa_module_to_llvm(
+                &doc.source,
+                entry_name,
+                "document.nssa",
+                ".",
+                false,
+            ) {
+                Ok(art) => (Vec::new(), Some(art)),
+                Err(err_msg) => {
+                    let diag = parse_error_to_diagnostic(&doc.source, &err_msg, &doc.functions);
+                    (vec![diag], None)
+                }
+            };
+        }
+
+        // Resolve `#<hash>` calls in this document and collect diagnostics for missing/ambiguous hashes.
+        let mut hash_diags: Vec<LspDiagnostic> = Vec::new();
+        let mut hash_edits: Vec<LspTextEdit> = Vec::new();
+        let local_fn_names: BTreeSet<String> = doc.fn_map.keys().cloned().collect();
+        let local_struct_names: BTreeSet<String> = doc.struct_map.keys().cloned().collect();
+        let local_enum_names: BTreeSet<String> = doc.enum_map.keys().cloned().collect();
+
+        // Track external symbols to synthesize into the combined lowering buffer.
+        // Keyed by (source_uri, fn_name, emitted_name) to avoid duplicates.
+        let mut needed_fns: Vec<(String, String, String)> = Vec::new();
+        let mut seen_fn_emitted: BTreeSet<String> = local_fn_names.clone();
+        let mut needed_structs: BTreeMap<String, String> = BTreeMap::new();
+        let mut needed_enums: BTreeMap<String, String> = BTreeMap::new();
+
+        for r in &doc.refs {
+            match &r.target {
+                RefTarget::HashCall(prefix) => match self.lookup_hash_prefix(prefix) {
+                    HashLookupResult::NotFound => {
+                        hash_diags.push(LspDiagnostic {
+                            range: r.range,
+                            severity: 1,
+                            code: "E_HASH_NOT_FOUND".to_string(),
+                            source: "noble-lsp".to_string(),
+                            message: format!(
+                                "E_HASH_NOT_FOUND: no function in workspace matches content hash `#{prefix}`"
+                            ),
+                        });
+                    }
+                    HashLookupResult::Ambiguous(candidates) => {
+                        hash_diags.push(LspDiagnostic {
+                            range: r.range,
+                            severity: 1,
+                            code: "E_HASH_AMBIGUOUS".to_string(),
+                            source: "noble-lsp".to_string(),
+                            message: format!(
+                                "E_HASH_AMBIGUOUS: hash prefix `#{prefix}` matches {} distinct functions ({})",
+                                candidates.len(),
+                                candidates
+                                    .iter()
+                                    .map(|h| format!("#{}", &h[..h.len().min(12)]))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        });
+                    }
+                    HashLookupResult::Unique(full_hash, defs) => {
+                        if let Some((def_uri, def_loc)) = defs.first() {
+                            let emitted_name = if def_uri == uri {
+                                def_loc.fn_name.clone()
+                            } else if local_fn_names.contains(&def_loc.fn_name) {
+                                format!("__noble_h_{}", &full_hash[..full_hash.len().min(16)])
+                            } else {
+                                def_loc.fn_name.clone()
+                            };
+                            hash_edits.push(LspTextEdit {
+                                range: r.range,
+                                new_text: emitted_name.clone(),
+                            });
+                            if def_uri != uri && seen_fn_emitted.insert(emitted_name.clone()) {
+                                needed_fns.push((
+                                    def_uri.clone(),
+                                    def_loc.fn_name.clone(),
+                                    emitted_name,
+                                ));
+                            }
+                        }
+                    }
+                },
+                RefTarget::Function(fn_name)
+                    if !local_fn_names.contains(fn_name) && !seen_fn_emitted.contains(fn_name) =>
+                {
+                    if let Some((def_uri, def_loc)) = self.find_fn_in_workspace(uri, fn_name) {
+                        seen_fn_emitted.insert(def_loc.fn_name.clone());
+                        needed_fns.push((def_uri, def_loc.fn_name.clone(), def_loc.fn_name));
+                    }
+                }
+                RefTarget::Struct(sname)
+                    if !local_struct_names.contains(sname)
+                        && !needed_structs.contains_key(sname) =>
+                {
+                    if let Some((def_uri, sinfo)) = self.find_struct_in_workspace(uri, sname) {
+                        if let Some(def_doc) = self.get_doc_analysis(&def_uri) {
+                            needed_structs.insert(
+                                sname.clone(),
+                                slice_source_range(&def_doc.source, sinfo.decl_range),
+                            );
+                        }
+                    }
+                }
+                RefTarget::Enum(ename)
+                    if !local_enum_names.contains(ename) && !needed_enums.contains_key(ename) =>
+                {
+                    if let Some((def_uri, einfo)) = self.find_enum_in_workspace(uri, ename) {
+                        if let Some(def_doc) = self.get_doc_analysis(&def_uri) {
+                            needed_enums.insert(
+                                ename.clone(),
+                                slice_source_range(&def_doc.source, einfo.decl_range),
+                            );
+                        }
+                    }
+                }
+                RefTarget::NamedType(tname)
+                    if !local_struct_names.contains(tname)
+                        && !local_enum_names.contains(tname)
+                        && !needed_structs.contains_key(tname)
+                        && !needed_enums.contains_key(tname) =>
+                {
+                    if let Some((def_uri, sinfo)) = self.find_struct_in_workspace(uri, tname) {
+                        if let Some(def_doc) = self.get_doc_analysis(&def_uri) {
+                            needed_structs.insert(
+                                tname.clone(),
+                                slice_source_range(&def_doc.source, sinfo.decl_range),
+                            );
+                        }
+                    } else if let Some((def_uri, einfo)) = self.find_enum_in_workspace(uri, tname) {
+                        if let Some(def_doc) = self.get_doc_analysis(&def_uri) {
+                            needed_enums.insert(
+                                tname.clone(),
+                                slice_source_range(&def_doc.source, einfo.decl_range),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !hash_diags.is_empty() {
+            return (hash_diags, None);
+        }
+
+        // Transitively collect any struct/enum/fn dependencies referenced by imported functions.
+        let mut cursor = 0usize;
+        let mut imported_fn_sources: Vec<String> = Vec::new();
+        while cursor < needed_fns.len() {
+            let (def_uri, orig_name, emitted_name) = needed_fns[cursor].clone();
+            cursor += 1;
+            let Some(def_doc) = self.get_doc_analysis(&def_uri) else {
+                continue;
+            };
+            let Some(&fidx) = def_doc.fn_map.get(&orig_name) else {
+                continue;
+            };
+            let finfo = &def_doc.functions[fidx];
+            let mut fn_edits: Vec<LspTextEdit> = Vec::new();
+            if emitted_name != orig_name {
+                fn_edits.push(LspTextEdit {
+                    range: finfo.name_range,
+                    new_text: emitted_name.clone(),
+                });
+            }
+            for r in &def_doc.refs {
+                if !finfo.decl_range.overlaps(r.range) {
+                    continue;
+                }
+                match &r.target {
+                    RefTarget::HashCall(prefix) => {
+                        if let HashLookupResult::Unique(fh, defs) = self.lookup_hash_prefix(prefix)
+                        {
+                            if let Some((t_uri, t_loc)) = defs.first() {
+                                let t_emit =
+                                    if local_fn_names.contains(&t_loc.fn_name) && t_uri != uri {
+                                        format!("__noble_h_{}", &fh[..fh.len().min(16)])
+                                    } else {
+                                        t_loc.fn_name.clone()
+                                    };
+                                fn_edits.push(LspTextEdit {
+                                    range: r.range,
+                                    new_text: t_emit.clone(),
+                                });
+                                if t_uri != uri && seen_fn_emitted.insert(t_emit.clone()) {
+                                    needed_fns.push((t_uri.clone(), t_loc.fn_name.clone(), t_emit));
+                                }
+                            }
+                        }
+                    }
+                    RefTarget::Function(callee)
+                        if callee != &orig_name && !seen_fn_emitted.contains(callee) =>
+                    {
+                        if let Some((t_uri, t_loc)) = self.find_fn_in_workspace(&def_uri, callee) {
+                            seen_fn_emitted.insert(t_loc.fn_name.clone());
+                            needed_fns.push((t_uri, t_loc.fn_name.clone(), t_loc.fn_name));
+                        }
+                    }
+                    RefTarget::Struct(sn) | RefTarget::NamedType(sn) => {
+                        if !local_struct_names.contains(sn) && !needed_structs.contains_key(sn) {
+                            if let Some((s_uri, sinfo)) =
+                                self.find_struct_in_workspace(&def_uri, sn)
+                            {
+                                if let Some(s_doc) = self.get_doc_analysis(&s_uri) {
+                                    needed_structs.insert(
+                                        sn.clone(),
+                                        slice_source_range(&s_doc.source, sinfo.decl_range),
+                                    );
+                                }
+                            }
+                        }
+                        if !local_enum_names.contains(sn) && !needed_enums.contains_key(sn) {
+                            if let Some((e_uri, einfo)) = self.find_enum_in_workspace(&def_uri, sn)
+                            {
+                                if let Some(e_doc) = self.get_doc_analysis(&e_uri) {
+                                    needed_enums.insert(
+                                        sn.clone(),
+                                        slice_source_range(&e_doc.source, einfo.decl_range),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    RefTarget::Enum(en)
+                        if !local_enum_names.contains(en) && !needed_enums.contains_key(en) =>
+                    {
+                        if let Some((e_uri, einfo)) = self.find_enum_in_workspace(&def_uri, en) {
+                            if let Some(e_doc) = self.get_doc_analysis(&e_uri) {
+                                needed_enums.insert(
+                                    en.clone(),
+                                    slice_source_range(&e_doc.source, einfo.decl_range),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let rewritten_def_doc = apply_text_edits(&def_doc.source, &fn_edits);
+            let fn_slice = if fn_edits.is_empty() {
+                slice_source_range(&def_doc.source, finfo.decl_range)
+            } else {
+                // Re-parse range if edits shifted columns on the same lines.
+                let reparsed = parse_nssa_structure(&rewritten_def_doc);
+                reparsed
+                    .fn_map
+                    .get(&emitted_name)
+                    .map(|&idx| {
+                        slice_source_range(&rewritten_def_doc, reparsed.functions[idx].decl_range)
+                    })
+                    .unwrap_or_else(|| slice_source_range(&def_doc.source, finfo.decl_range))
+            };
+            imported_fn_sources.push(fn_slice);
+        }
+
+        // Build combined buffer: external structs/enums prefix + line-preserving body + external fns suffix.
+        let mut prefix = String::new();
+        for s_src in needed_structs.values() {
+            prefix.push_str(s_src);
+            prefix.push('\n');
+        }
+        for e_src in needed_enums.values() {
+            prefix.push_str(e_src);
+            prefix.push('\n');
+        }
+        let prefix_lines = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+
+        let rewritten_body = apply_text_edits(&doc.source, &hash_edits);
+        let mut combined = String::with_capacity(prefix.len() + rewritten_body.len() + 256);
+        combined.push_str(&prefix);
+        combined.push_str(&rewritten_body);
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        for fn_src in imported_fn_sources {
+            combined.push('\n');
+            combined.push_str(&fn_src);
+            combined.push('\n');
+        }
+
+        let entry_name = doc
+            .functions
+            .last()
+            .map(|f| f.name.as_str())
+            .unwrap_or("main");
+        match lower_nssa_module_to_llvm(&combined, entry_name, "document.nssa", ".", false) {
+            Ok(art) => (Vec::new(), Some(art)),
+            Err(err_msg) => {
+                let adj_err = adjust_error_line_offset(&err_msg, prefix_lines);
+                let diag = parse_error_to_diagnostic(&doc.source, &adj_err, &doc.functions);
+                (vec![diag], None)
+            }
         }
     }
 
@@ -1619,11 +2875,34 @@ impl LspServer {
 
         match method {
             "initialize" => {
+                let root_uri = params
+                    .get("rootUri")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        params
+                            .get("workspaceFolders")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.first())
+                            .and_then(|f| f.get("uri"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    });
+                self.root_uri = root_uri.clone();
+                if let Some(ref uri) = root_uri {
+                    if let Some(root_path) = uri_to_path(uri) {
+                        self.scan_workspace_root(&root_path);
+                    }
+                }
                 let result = json!({
                     "capabilities": {
                         "textDocumentSync": 1,
                         "hoverProvider": true,
                         "definitionProvider": true,
+                        "referencesProvider": true,
+                        "renameProvider": {
+                            "prepareProvider": true
+                        },
                         "codeActionProvider": true,
                         "executeCommandProvider": {
                             "commands": ["noble.verifyAlive2"]
@@ -1631,7 +2910,7 @@ impl LspServer {
                     },
                     "serverInfo": {
                         "name": "noble-lsp",
-                        "version": "0.1.0"
+                        "version": "0.2.0"
                     }
                 });
                 (vec![ok_response(id, result)], None)
@@ -1671,6 +2950,24 @@ impl LspServer {
             "textDocument/definition" => {
                 let res = self.on_definition(&params);
                 (vec![ok_response(id, res)], None)
+            }
+            "textDocument/references" => {
+                let res = self.on_references(&params);
+                (vec![ok_response(id, res)], None)
+            }
+            "textDocument/prepareRename" => {
+                let resp = match self.on_prepare_rename(&params) {
+                    Ok(val) => ok_response(id, val),
+                    Err((code, message)) => err_response(id, code, &message),
+                };
+                (vec![resp], None)
+            }
+            "textDocument/rename" => {
+                let resp = match self.on_rename(&params) {
+                    Ok(val) => ok_response(id, val),
+                    Err((code, message)) => err_response(id, code, &message),
+                };
+                (vec![resp], None)
             }
             "textDocument/codeAction" => {
                 let res = self.on_code_action(&params);
@@ -1733,11 +3030,18 @@ impl LspServer {
         };
         let text = td.get("text").and_then(Value::as_str).unwrap_or("");
         let version = td.get("version").and_then(Value::as_i64);
-        let analysis = index_nssa_document(text);
-        let notif = Self::publish_diagnostics_notification(&uri, version, &analysis.diagnostics);
+        let analysis = parse_nssa_structure(text);
         self.documents
-            .insert(uri, OpenDocument { version, analysis });
-        vec![notif]
+            .insert(uri.clone(), OpenDocument { version, analysis });
+        self.rebuild_workspace_index(Some(&uri));
+        let diags = self
+            .documents
+            .get(&uri)
+            .map(|d| d.analysis.diagnostics.clone())
+            .unwrap_or_default();
+        vec![Self::publish_diagnostics_notification(
+            &uri, version, &diags,
+        )]
     }
 
     fn on_did_change(&mut self, params: &Value) -> Vec<Value> {
@@ -1760,11 +3064,18 @@ impl LspServer {
             Some(t) => t,
             None => return Vec::new(),
         };
-        let analysis = index_nssa_document(text);
-        let notif = Self::publish_diagnostics_notification(&uri, version, &analysis.diagnostics);
+        let analysis = parse_nssa_structure(text);
         self.documents
-            .insert(uri, OpenDocument { version, analysis });
-        vec![notif]
+            .insert(uri.clone(), OpenDocument { version, analysis });
+        self.rebuild_workspace_index(Some(&uri));
+        let diags = self
+            .documents
+            .get(&uri)
+            .map(|d| d.analysis.diagnostics.clone())
+            .unwrap_or_default();
+        vec![Self::publish_diagnostics_notification(
+            &uri, version, &diags,
+        )]
     }
 
     fn on_did_save(&mut self, params: &Value) -> Vec<Value> {
@@ -1778,12 +3089,18 @@ impl LspServer {
         };
         if let Some(text) = params.get("text").and_then(Value::as_str) {
             let version = self.documents.get(&uri).and_then(|d| d.version);
-            let analysis = index_nssa_document(text);
-            let notif =
-                Self::publish_diagnostics_notification(&uri, version, &analysis.diagnostics);
+            let analysis = parse_nssa_structure(text);
             self.documents
-                .insert(uri, OpenDocument { version, analysis });
-            return vec![notif];
+                .insert(uri.clone(), OpenDocument { version, analysis });
+            self.rebuild_workspace_index(Some(&uri));
+            let diags = self
+                .documents
+                .get(&uri)
+                .map(|d| d.analysis.diagnostics.clone())
+                .unwrap_or_default();
+            return vec![Self::publish_diagnostics_notification(
+                &uri, version, &diags,
+            )];
         }
         if let Some(doc) = self.documents.get(&uri) {
             return vec![Self::publish_diagnostics_notification(
@@ -1805,6 +3122,19 @@ impl LspServer {
             None => return Vec::new(),
         };
         self.documents.remove(&uri);
+        if let Some(ref root) = self.root_uri {
+            if uri.starts_with(root.as_str()) {
+                if let Some(path) = uri_to_path(&uri) {
+                    if let Ok(src) = std::fs::read_to_string(&path) {
+                        self.workspace_files
+                            .insert(uri.clone(), parse_nssa_structure(&src));
+                    } else {
+                        self.workspace_files.remove(&uri);
+                    }
+                }
+            }
+        }
+        self.rebuild_workspace_index(None);
         vec![Self::publish_diagnostics_notification(&uri, None, &[])]
     }
 
@@ -1813,10 +3143,111 @@ impl LspServer {
             Some(v) => v,
             None => return Value::Null,
         };
-        self.documents
-            .get(&uri)
-            .and_then(|doc| doc.analysis.hover_at(pos))
-            .unwrap_or(Value::Null)
+        let Some(doc) = self.get_doc_analysis(&uri) else {
+            return Value::Null;
+        };
+        let Some(sym) = doc.ref_at(pos) else {
+            return Value::Null;
+        };
+
+        let markdown: Option<String> = match &sym.target {
+            RefTarget::Function(fn_name) => self
+                .find_fn_in_workspace(&uri, fn_name)
+                .map(|(def_uri, def_loc)| format_fn_hover_markdown(&def_uri, &def_loc)),
+            RefTarget::HashCall(prefix) => match self.lookup_hash_prefix(prefix) {
+                HashLookupResult::Unique(_, defs) => defs
+                    .first()
+                    .map(|(def_uri, def_loc)| format_fn_hover_markdown(def_uri, def_loc)),
+                HashLookupResult::Ambiguous(hashes) => Some(format!(
+                    "**Ambiguous content hash** `#{prefix}` matches {} functions:\n{}",
+                    hashes.len(),
+                    hashes
+                        .iter()
+                        .map(|h| format!("- `#{}`", &h[..h.len().min(16)]))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )),
+                HashLookupResult::NotFound => Some(format!(
+                    "**Unresolved content hash** `#{prefix}` (not found in workspace hash index)"
+                )),
+            },
+            RefTarget::Struct(struct_name) => self
+                .find_struct_in_workspace(&uri, struct_name)
+                .map(|(def_uri, s)| format_struct_hover_markdown(&def_uri, s)),
+            RefTarget::Enum(enum_name) => self
+                .find_enum_in_workspace(&uri, enum_name)
+                .map(|(def_uri, e)| format_enum_hover_markdown(&def_uri, e)),
+            RefTarget::NamedType(type_name) => {
+                if let Some((def_uri, s)) = self.find_struct_in_workspace(&uri, type_name) {
+                    Some(format_struct_hover_markdown(&def_uri, s))
+                } else {
+                    self.find_enum_in_workspace(&uri, type_name)
+                        .map(|(def_uri, e)| format_enum_hover_markdown(&def_uri, e))
+                }
+            }
+            RefTarget::Var { fn_name, var_name } => {
+                doc.fn_map.get(fn_name).and_then(|&idx| {
+                    let f = &doc.functions[idx];
+                    let v = f.vars.get(var_name)?;
+                    Some(format!(
+                        "```nssa\n{}: {}\n```\n\n- **Type**: `{}`\n- **Defined at**: line {} (in `{}`)\n- **Kind**: {}",
+                        v.name, v.ty, v.ty, v.def_line1, f.name, v.kind_note
+                    ))
+                })
+            }
+            RefTarget::StructField {
+                struct_name,
+                field_name,
+            } => self
+                .find_struct_in_workspace(&uri, struct_name)
+                .and_then(|(def_uri, s)| {
+                    let fld = s.fields.iter().find(|f| f.name == *field_name)?;
+                    Some(format!(
+                        "```nssa\n{}.{}: {}\n```\n\n- **Struct**: `{}` (`{}` line {})\n- **Field defined at**: line {}",
+                        s.name,
+                        fld.name,
+                        fld.ty,
+                        s.name,
+                        def_uri,
+                        s.decl_line1,
+                        fld.range.start.line + 1
+                    ))
+                }),
+            RefTarget::EnumVariant {
+                enum_name,
+                variant_name,
+            } => self
+                .find_enum_in_workspace(&uri, enum_name)
+                .and_then(|(def_uri, e)| {
+                    let var = e.variants.iter().find(|v| v.name == *variant_name)?;
+                    let payload = var
+                        .payload_ty
+                        .as_deref()
+                        .map(|t| format!("({t})"))
+                        .unwrap_or_default();
+                    Some(format!(
+                        "```nssa\n{}::{}{}\n```\n\n- **Enum**: `{}` (`{}` line {})\n- **Variant defined at**: line {}",
+                        e.name,
+                        var.name,
+                        payload,
+                        e.name,
+                        def_uri,
+                        e.decl_line1,
+                        var.range.start.line + 1
+                    ))
+                }),
+        };
+
+        match markdown {
+            Some(md) => json!({
+                "contents": {
+                    "kind": "markdown",
+                    "value": md,
+                },
+                "range": sym.range,
+            }),
+            None => Value::Null,
+        }
     }
 
     fn on_definition(&self, params: &Value) -> Value {
@@ -1824,11 +3255,653 @@ impl LspServer {
             Some(v) => v,
             None => return Value::Null,
         };
-        self.documents
-            .get(&uri)
-            .and_then(|doc| doc.analysis.definition_at(&uri, pos))
-            .map(|loc| json!(loc))
-            .unwrap_or(Value::Null)
+        let Some(doc) = self.get_doc_analysis(&uri) else {
+            return Value::Null;
+        };
+        let Some(sym) = doc.ref_at(pos) else {
+            return Value::Null;
+        };
+
+        let loc: Option<LspLocation> = match &sym.target {
+            RefTarget::HashCall(prefix) => match self.lookup_hash_prefix(prefix) {
+                HashLookupResult::Unique(_, defs) => {
+                    defs.first().map(|(def_uri, def_loc)| LspLocation {
+                        uri: def_uri.clone(),
+                        range: def_loc.name_range,
+                    })
+                }
+                _ => None,
+            },
+            RefTarget::Function(fn_name) => {
+                self.find_fn_in_workspace(&uri, fn_name)
+                    .map(|(def_uri, def_loc)| LspLocation {
+                        uri: def_uri,
+                        range: def_loc.name_range,
+                    })
+            }
+            RefTarget::Struct(struct_name) => {
+                self.find_struct_in_workspace(&uri, struct_name)
+                    .map(|(def_uri, s)| LspLocation {
+                        uri: def_uri,
+                        range: s.name_range,
+                    })
+            }
+            RefTarget::Enum(enum_name) => {
+                self.find_enum_in_workspace(&uri, enum_name)
+                    .map(|(def_uri, e)| LspLocation {
+                        uri: def_uri,
+                        range: e.name_range,
+                    })
+            }
+            RefTarget::NamedType(type_name) => {
+                if let Some((def_uri, s)) = self.find_struct_in_workspace(&uri, type_name) {
+                    Some(LspLocation {
+                        uri: def_uri,
+                        range: s.name_range,
+                    })
+                } else {
+                    self.find_enum_in_workspace(&uri, type_name)
+                        .map(|(def_uri, e)| LspLocation {
+                            uri: def_uri,
+                            range: e.name_range,
+                        })
+                }
+            }
+            RefTarget::Var { fn_name, var_name } => doc.fn_map.get(fn_name).and_then(|&idx| {
+                let def_range = doc.functions[idx].vars.get(var_name)?.def_range;
+                Some(LspLocation {
+                    uri: uri.clone(),
+                    range: def_range,
+                })
+            }),
+            RefTarget::StructField {
+                struct_name,
+                field_name,
+            } => self
+                .find_struct_in_workspace(&uri, struct_name)
+                .and_then(|(def_uri, s)| {
+                    let fld = s.fields.iter().find(|f| f.name == *field_name)?;
+                    Some(LspLocation {
+                        uri: def_uri,
+                        range: fld.range,
+                    })
+                }),
+            RefTarget::EnumVariant {
+                enum_name,
+                variant_name,
+            } => self
+                .find_enum_in_workspace(&uri, enum_name)
+                .and_then(|(def_uri, e)| {
+                    let var = e.variants.iter().find(|v| v.name == *variant_name)?;
+                    Some(LspLocation {
+                        uri: def_uri,
+                        range: var.range,
+                    })
+                }),
+        };
+
+        loc.map(|l| json!(l)).unwrap_or(Value::Null)
+    }
+
+    fn on_references(&self, params: &Value) -> Value {
+        let (uri, pos) = match extract_text_doc_position(params) {
+            Some(v) => v,
+            None => return json!([]),
+        };
+        let include_decl = params
+            .get("context")
+            .and_then(|c| c.get("includeDeclaration"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let Some(doc) = self.get_doc_analysis(&uri) else {
+            return json!([]);
+        };
+        let Some(sym) = doc.ref_at(pos) else {
+            return json!([]);
+        };
+
+        let mut locs: BTreeSet<LspLocation> = BTreeSet::new();
+        let all_uris = self.all_doc_uris();
+
+        match &sym.target {
+            RefTarget::Function(fn_name) => {
+                let def_info = self.find_fn_in_workspace(&uri, fn_name);
+                let target_hash = def_info.as_ref().map(|(_, d)| d.alpha_blake3.clone());
+                let def_loc = def_info.map(|(du, d)| (du, d.name_range));
+
+                for doc_uri in &all_uris {
+                    let Some(d) = self.get_doc_analysis(doc_uri) else {
+                        continue;
+                    };
+                    for r in &d.refs {
+                        match &r.target {
+                            RefTarget::Function(n) if n == fn_name => {
+                                let is_decl = def_loc
+                                    .as_ref()
+                                    .is_some_and(|(du, dr)| du == doc_uri && *dr == r.range);
+                                if include_decl || !is_decl {
+                                    locs.insert(LspLocation {
+                                        uri: doc_uri.clone(),
+                                        range: r.range,
+                                    });
+                                }
+                            }
+                            RefTarget::HashCall(prefix) => {
+                                if let Some(ref th) = target_hash {
+                                    if let HashLookupResult::Unique(full, _) =
+                                        self.lookup_hash_prefix(prefix)
+                                    {
+                                        if &full == th {
+                                            locs.insert(LspLocation {
+                                                uri: doc_uri.clone(),
+                                                range: r.range,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            RefTarget::HashCall(prefix) => {
+                if let HashLookupResult::Unique(target_hash, defs) = self.lookup_hash_prefix(prefix)
+                {
+                    let target_names: BTreeSet<String> =
+                        defs.iter().map(|(_, d)| d.fn_name.clone()).collect();
+                    let decl_set: BTreeSet<(String, LspRange)> = defs
+                        .iter()
+                        .map(|(u, d)| (u.clone(), d.name_range))
+                        .collect();
+
+                    for doc_uri in &all_uris {
+                        let Some(d) = self.get_doc_analysis(doc_uri) else {
+                            continue;
+                        };
+                        for r in &d.refs {
+                            match &r.target {
+                                RefTarget::Function(n) if target_names.contains(n) => {
+                                    let is_decl = decl_set.contains(&(doc_uri.clone(), r.range));
+                                    if include_decl || !is_decl {
+                                        locs.insert(LspLocation {
+                                            uri: doc_uri.clone(),
+                                            range: r.range,
+                                        });
+                                    }
+                                }
+                                RefTarget::HashCall(p) => {
+                                    if let HashLookupResult::Unique(full, _) =
+                                        self.lookup_hash_prefix(p)
+                                    {
+                                        if full == target_hash {
+                                            locs.insert(LspLocation {
+                                                uri: doc_uri.clone(),
+                                                range: r.range,
+                                            });
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            RefTarget::Struct(sname) => {
+                let def_loc = self
+                    .find_struct_in_workspace(&uri, sname)
+                    .map(|(du, s)| (du, s.name_range));
+                for doc_uri in &all_uris {
+                    let Some(d) = self.get_doc_analysis(doc_uri) else {
+                        continue;
+                    };
+                    for r in &d.refs {
+                        let matches = matches!(
+                            &r.target,
+                            RefTarget::Struct(n) | RefTarget::NamedType(n) if n == sname
+                        );
+                        if matches {
+                            let is_decl = def_loc
+                                .as_ref()
+                                .is_some_and(|(du, dr)| du == doc_uri && *dr == r.range);
+                            if include_decl || !is_decl {
+                                locs.insert(LspLocation {
+                                    uri: doc_uri.clone(),
+                                    range: r.range,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            RefTarget::Enum(ename) => {
+                let def_loc = self
+                    .find_enum_in_workspace(&uri, ename)
+                    .map(|(du, e)| (du, e.name_range));
+                for doc_uri in &all_uris {
+                    let Some(d) = self.get_doc_analysis(doc_uri) else {
+                        continue;
+                    };
+                    for r in &d.refs {
+                        let matches = matches!(
+                            &r.target,
+                            RefTarget::Enum(n) | RefTarget::NamedType(n) if n == ename
+                        );
+                        if matches {
+                            let is_decl = def_loc
+                                .as_ref()
+                                .is_some_and(|(du, dr)| du == doc_uri && *dr == r.range);
+                            if include_decl || !is_decl {
+                                locs.insert(LspLocation {
+                                    uri: doc_uri.clone(),
+                                    range: r.range,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            RefTarget::NamedType(tname) => {
+                let def_loc = self
+                    .find_struct_in_workspace(&uri, tname)
+                    .map(|(du, s)| (du, s.name_range))
+                    .or_else(|| {
+                        self.find_enum_in_workspace(&uri, tname)
+                            .map(|(du, e)| (du, e.name_range))
+                    });
+                for doc_uri in &all_uris {
+                    let Some(d) = self.get_doc_analysis(doc_uri) else {
+                        continue;
+                    };
+                    for r in &d.refs {
+                        let matches = matches!(
+                            &r.target,
+                            RefTarget::Struct(n) | RefTarget::Enum(n) | RefTarget::NamedType(n)
+                                if n == tname
+                        );
+                        if matches {
+                            let is_decl = def_loc
+                                .as_ref()
+                                .is_some_and(|(du, dr)| du == doc_uri && *dr == r.range);
+                            if include_decl || !is_decl {
+                                locs.insert(LspLocation {
+                                    uri: doc_uri.clone(),
+                                    range: r.range,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            RefTarget::Var { fn_name, var_name } => {
+                let def_range = doc
+                    .fn_map
+                    .get(fn_name)
+                    .and_then(|&idx| doc.functions[idx].vars.get(var_name))
+                    .map(|v| v.def_range);
+                for r in &doc.refs {
+                    if let RefTarget::Var {
+                        fn_name: rf,
+                        var_name: rv,
+                    } = &r.target
+                    {
+                        if rf == fn_name && rv == var_name {
+                            let is_decl = def_range.is_some_and(|dr| dr == r.range);
+                            if include_decl || !is_decl {
+                                locs.insert(LspLocation {
+                                    uri: uri.clone(),
+                                    range: r.range,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            RefTarget::StructField {
+                struct_name,
+                field_name,
+            } => {
+                let def_loc =
+                    self.find_struct_in_workspace(&uri, struct_name)
+                        .and_then(|(du, s)| {
+                            s.fields
+                                .iter()
+                                .find(|f| f.name == *field_name)
+                                .map(|f| (du, f.range))
+                        });
+                for doc_uri in &all_uris {
+                    let Some(d) = self.get_doc_analysis(doc_uri) else {
+                        continue;
+                    };
+                    for r in &d.refs {
+                        if let RefTarget::StructField {
+                            struct_name: rs,
+                            field_name: rf,
+                        } = &r.target
+                        {
+                            if rs == struct_name && rf == field_name {
+                                let is_decl = def_loc
+                                    .as_ref()
+                                    .is_some_and(|(du, dr)| du == doc_uri && *dr == r.range);
+                                if include_decl || !is_decl {
+                                    locs.insert(LspLocation {
+                                        uri: doc_uri.clone(),
+                                        range: r.range,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            RefTarget::EnumVariant {
+                enum_name,
+                variant_name,
+            } => {
+                let def_loc = self
+                    .find_enum_in_workspace(&uri, enum_name)
+                    .and_then(|(du, e)| {
+                        e.variants
+                            .iter()
+                            .find(|v| v.name == *variant_name)
+                            .map(|v| (du, v.range))
+                    });
+                for doc_uri in &all_uris {
+                    let Some(d) = self.get_doc_analysis(doc_uri) else {
+                        continue;
+                    };
+                    for r in &d.refs {
+                        if let RefTarget::EnumVariant {
+                            enum_name: re,
+                            variant_name: rv,
+                        } = &r.target
+                        {
+                            if re == enum_name && rv == variant_name {
+                                let is_decl = def_loc
+                                    .as_ref()
+                                    .is_some_and(|(du, dr)| du == doc_uri && *dr == r.range);
+                                if include_decl || !is_decl {
+                                    locs.insert(LspLocation {
+                                        uri: doc_uri.clone(),
+                                        range: r.range,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let ordered: Vec<LspLocation> = locs.into_iter().collect();
+        json!(ordered)
+    }
+
+    fn on_prepare_rename(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let (uri, pos) = extract_text_doc_position(params).ok_or((
+            -32602,
+            "missing textDocument/position in prepareRename".to_string(),
+        ))?;
+        let Some(doc) = self.get_doc_analysis(&uri) else {
+            return Ok(Value::Null);
+        };
+        let Some(sym) = doc.ref_at(pos) else {
+            return Ok(Value::Null);
+        };
+
+        let placeholder = match &sym.target {
+            RefTarget::Var { var_name, .. } => var_name.clone(),
+            RefTarget::Function(fn_name) => fn_name.clone(),
+            RefTarget::Struct(sname) => sname.clone(),
+            RefTarget::Enum(ename) => ename.clone(),
+            RefTarget::NamedType(tname) => tname.clone(),
+            RefTarget::HashCall(prefix) => {
+                return Err((
+                    -32602,
+                    format!(
+                        "E_RENAME_IMMUTABLE_HASH: content-addressed hash `#{prefix}` is immutable; rename the function nickname instead"
+                    ),
+                ));
+            }
+            RefTarget::StructField { .. } | RefTarget::EnumVariant { .. } => {
+                return Ok(Value::Null);
+            }
+        };
+
+        Ok(json!({
+            "range": sym.range,
+            "placeholder": placeholder,
+        }))
+    }
+
+    fn on_rename(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let (uri, pos) = extract_text_doc_position(params).ok_or((
+            -32602,
+            "missing textDocument/position in rename".to_string(),
+        ))?;
+        let new_name = params.get("newName").and_then(Value::as_str).ok_or((
+            -32602,
+            "missing `newName` in textDocument/rename".to_string(),
+        ))?;
+
+        let doc = self
+            .get_doc_analysis(&uri)
+            .ok_or((-32602, format!("document `{uri}` is not open")))?;
+        let sym = doc.ref_at(pos).ok_or((
+            -32602,
+            "E_RENAME_NO_SYMBOL: no renameable symbol at cursor".to_string(),
+        ))?;
+
+        let mut changes: BTreeMap<String, Vec<LspTextEdit>> = BTreeMap::new();
+        let all_uris = self.all_doc_uris();
+
+        match &sym.target {
+            RefTarget::Var { fn_name, var_name } => {
+                if !is_valid_ssa_var_name(new_name) {
+                    return Err((
+                        -32602,
+                        format!(
+                            "E_PARSE_SSA_NAME: invalid SSA variable name `{new_name}` (must match `%[A-Za-z0-9_]+`)"
+                        ),
+                    ));
+                }
+                let fidx = doc
+                    .fn_map
+                    .get(fn_name)
+                    .copied()
+                    .ok_or((-32602, format!("enclosing function `{fn_name}` not found")))?;
+                let finfo = &doc.functions[fidx];
+                if new_name != var_name && finfo.vars.contains_key(new_name) {
+                    return Err((
+                        -32602,
+                        format!(
+                            "E_SSA_REDEF: SSA value `{new_name}` is already defined in function `{fn_name}` (single assignment only — no shadowing or mutation!)"
+                        ),
+                    ));
+                }
+
+                let mut ranges: BTreeSet<LspRange> = BTreeSet::new();
+                for r in &doc.refs {
+                    if let RefTarget::Var {
+                        fn_name: rf,
+                        var_name: rv,
+                    } = &r.target
+                    {
+                        if rf == fn_name && rv == var_name {
+                            ranges.insert(r.range);
+                        }
+                    }
+                }
+                let edits: Vec<LspTextEdit> = ranges
+                    .into_iter()
+                    .map(|range| LspTextEdit {
+                        range,
+                        new_text: new_name.to_string(),
+                    })
+                    .collect();
+                if !edits.is_empty() {
+                    changes.insert(uri, edits);
+                }
+            }
+            RefTarget::Function(old_name) => {
+                if !is_valid_nssa_ident(new_name) {
+                    return Err((
+                        -32602,
+                        format!("E_RENAME_INVALID_IDENT: invalid function identifier `{new_name}`"),
+                    ));
+                }
+                if new_name != old_name {
+                    for doc_uri in &all_uris {
+                        if let Some(d) = self.get_doc_analysis(doc_uri) {
+                            if d.fn_map.contains_key(new_name) {
+                                return Err((
+                                    -32602,
+                                    format!(
+                                        "E_FN_REDEF: function `{new_name}` is already defined in `{doc_uri}`"
+                                    ),
+                                ));
+                            }
+                            if d.struct_map.contains_key(new_name)
+                                || d.enum_map.contains_key(new_name)
+                            {
+                                return Err((
+                                    -32602,
+                                    format!(
+                                        "E_FN_REDEF: symbol `{new_name}` conflicts with type in `{doc_uri}`"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                for doc_uri in &all_uris {
+                    let Some(d) = self.get_doc_analysis(doc_uri) else {
+                        continue;
+                    };
+                    let mut ranges: BTreeSet<LspRange> = BTreeSet::new();
+                    for r in &d.refs {
+                        if let RefTarget::Function(n) = &r.target {
+                            if n == old_name {
+                                ranges.insert(r.range);
+                            }
+                        }
+                    }
+                    if !ranges.is_empty() {
+                        changes.insert(
+                            doc_uri.clone(),
+                            ranges
+                                .into_iter()
+                                .map(|range| LspTextEdit {
+                                    range,
+                                    new_text: new_name.to_string(),
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            RefTarget::Struct(old_name)
+            | RefTarget::Enum(old_name)
+            | RefTarget::NamedType(old_name) => {
+                if !is_valid_nssa_ident(new_name) {
+                    return Err((
+                        -32602,
+                        format!("E_RENAME_INVALID_IDENT: invalid type identifier `{new_name}`"),
+                    ));
+                }
+                let is_enum = matches!(&sym.target, RefTarget::Enum(_))
+                    || (matches!(&sym.target, RefTarget::NamedType(_))
+                        && self.find_enum_in_workspace(&uri, old_name).is_some());
+                let is_struct = matches!(&sym.target, RefTarget::Struct(_))
+                    || (!is_enum && self.find_struct_in_workspace(&uri, old_name).is_some());
+
+                if !is_struct && !is_enum {
+                    return Err((
+                        -32602,
+                        format!("E_STRUCT_UNKNOWN: unknown type `{old_name}`"),
+                    ));
+                }
+
+                if new_name != old_name {
+                    for doc_uri in &all_uris {
+                        if let Some(d) = self.get_doc_analysis(doc_uri) {
+                            if d.struct_map.contains_key(new_name)
+                                || d.enum_map.contains_key(new_name)
+                                || d.fn_map.contains_key(new_name)
+                            {
+                                let code = if is_enum {
+                                    "E_ENUM_REDEF"
+                                } else {
+                                    "E_STRUCT_REDEF"
+                                };
+                                return Err((
+                                    -32602,
+                                    format!(
+                                        "{code}: symbol `{new_name}` already exists in `{doc_uri}`"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                for doc_uri in &all_uris {
+                    let Some(d) = self.get_doc_analysis(doc_uri) else {
+                        continue;
+                    };
+                    let mut ranges: BTreeSet<LspRange> = BTreeSet::new();
+                    for r in &d.refs {
+                        let matches = if is_enum {
+                            matches!(
+                                &r.target,
+                                RefTarget::Enum(n) | RefTarget::NamedType(n) if n == old_name
+                            )
+                        } else {
+                            matches!(
+                                &r.target,
+                                RefTarget::Struct(n) | RefTarget::NamedType(n) if n == old_name
+                            )
+                        };
+                        if matches {
+                            ranges.insert(r.range);
+                        }
+                    }
+                    if !ranges.is_empty() {
+                        changes.insert(
+                            doc_uri.clone(),
+                            ranges
+                                .into_iter()
+                                .map(|range| LspTextEdit {
+                                    range,
+                                    new_text: new_name.to_string(),
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            RefTarget::HashCall(prefix) => {
+                return Err((
+                    -32602,
+                    format!(
+                        "E_RENAME_IMMUTABLE_HASH: cannot rename content-addressed hash `#{prefix}`; rename the function's human nickname instead"
+                    ),
+                ));
+            }
+            RefTarget::StructField { .. } | RefTarget::EnumVariant { .. } => {
+                return Err((
+                    -32602,
+                    "E_RENAME_UNSUPPORTED: renaming fields/variants is not supported".to_string(),
+                ));
+            }
+        }
+
+        Ok(json!({
+            "changes": changes,
+        }))
     }
 
     fn on_code_action(&self, params: &Value) -> Value {
@@ -1844,9 +3917,8 @@ impl LspServer {
             .get("range")
             .and_then(|r| serde_json::from_value(r.clone()).ok());
         let actions = self
-            .documents
-            .get(uri)
-            .map(|doc| doc.analysis.code_actions_for(uri, range))
+            .get_doc_analysis(uri)
+            .map(|doc| doc.code_actions_for(uri, range))
             .unwrap_or_default();
         json!(actions)
     }
@@ -1899,8 +3971,8 @@ impl LspServer {
                 -32602,
                 "noble.verifyAlive2 requires `{ uri, fn_name }` argument".to_string(),
             ))?;
-            if let Some(doc) = self.documents.get(&doc_uri) {
-                &doc.analysis
+            if let Some(doc) = self.get_doc_analysis(&doc_uri) {
+                doc
             } else if let Some(fs_path) = uri_to_path(&doc_uri) {
                 let src = std::fs::read_to_string(&fs_path)
                     .map_err(|e| (-32602, format!("failed reading {}: {e}", fs_path.display())))?;
@@ -1923,6 +3995,39 @@ impl LspServer {
             .ok_or((-32602, "no functions found in document".to_string()))?;
 
         verify_nssa_fn_with_alive2(analysis, &target_fn).map_err(|e| (-32603, e))
+    }
+}
+
+fn collect_nssa_files(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    max_files: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > max_depth || out.len() >= max_files {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if out.len() >= max_files {
+            break;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_dir() {
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                continue;
+            }
+            collect_nssa_files(&path, depth + 1, max_depth, max_files, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("nssa") {
+            out.push(path);
+        }
     }
 }
 
@@ -2318,5 +4423,502 @@ fn broken(%x: i64) -> i64 {
         assert_eq!(d4.len(), 1);
         assert!(d4[0].code.starts_with("E_PARSE"));
         assert_eq!(d4[0].range.start.line, 1);
+    }
+
+    #[test]
+    fn alpha_blake3_zero_hash_churn_under_var_fn_struct_and_enum_rename() {
+        let src1 = "\
+struct Pair {
+  x: i64,
+  y: i64,
+}
+enum Mode {
+  Add,
+  Scale(i64),
+}
+fn eval_pair(%p: Pair, %m: Mode) -> i64 {
+  %a = struct.get %p, x
+  %b = struct.get %p, y
+  %out = match %m {
+    Mode::Add => {
+      %s = i64.add %a, %b
+      yield %s
+    },
+    Mode::Scale(%k) => {
+      %t = i64.mul %a, %k
+      %u = i64.add %t, %b
+      yield %u
+    }
+  }
+  ret %out
+}
+";
+        let src2 = "\
+struct Vec2 {
+  x: i64,
+  y: i64,
+}
+enum OpKind {
+  Add,
+  Scale(i64),
+}
+fn compute_vec(%vec: Vec2, %op: OpKind) -> i64 {
+  %lhs = struct.get %vec, x
+  %rhs = struct.get %vec, y
+  %res = match %op {
+    OpKind::Add => {
+      %sum = i64.add %lhs, %rhs
+      yield %sum
+    },
+    OpKind::Scale(%factor) => {
+      %prod = i64.mul %lhs, %factor
+      %acc = i64.add %prod, %rhs
+      yield %acc
+    }
+  }
+  ret %res
+}
+";
+        let a1 = index_nssa_document(src1);
+        let a2 = index_nssa_document(src2);
+        assert!(a1.diagnostics.is_empty(), "{:?}", a1.diagnostics);
+        assert!(a2.diagnostics.is_empty(), "{:?}", a2.diagnostics);
+        assert_eq!(a1.functions[0].alpha_blake3, a2.functions[0].alpha_blake3);
+        assert_eq!(a1.module_alpha_blake3, a2.module_alpha_blake3);
+    }
+
+    fn apply_workspace_edit_map(docs: &mut BTreeMap<String, String>, ws_edit: &Value) {
+        let changes = ws_edit["changes"]
+            .as_object()
+            .expect("WorkspaceEdit.changes");
+        for (uri, edits_val) in changes {
+            let edits: Vec<LspTextEdit> =
+                serde_json::from_value(edits_val.clone()).expect("TextEdit[]");
+            let cur = docs.get(uri).expect("doc exists");
+            let updated = apply_text_edits(cur, &edits);
+            docs.insert(uri.clone(), updated);
+        }
+    }
+
+    fn find_token_pos(src: &str, line_match: &str, needle: &str) -> LspPosition {
+        let (line_idx, line_str) = src
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains(line_match))
+            .unwrap_or_else(|| panic!("line matching `{line_match}` not found in:\n{src}"));
+        let col = line_str
+            .find(needle)
+            .unwrap_or_else(|| panic!("needle `{needle}` not found on line `{line_str}`"));
+        LspPosition {
+            line: line_idx as u32,
+            character: byte_offset_to_utf16_col(line_str, col),
+        }
+    }
+
+    #[test]
+    fn workspace_hash_index_cross_file_hover_definition_references_and_rename() {
+        let lib_uri = "file:///ws/lib_math.nssa".to_string();
+        let app_uri = "file:///ws/app_main.nssa".to_string();
+
+        let lib_src = "\
+struct Pair {
+  x: i64,
+  y: i64,
+}
+
+enum Op {
+  Add,
+  Mul(i64),
+}
+
+fn poly_mix(%a: i64, %b: i64) -> i64 {
+  %t0 = i64.mul %a, %a
+  %t1 = i64.add %t0, %b
+  ret %t1
+}
+
+fn pair_apply(%p: Pair, %op: Op) -> i64 {
+  %px = struct.get %p, x
+  %py = struct.get %p, y
+  %r = match %op {
+    Op::Add => {
+      %s = i64.add %px, %py
+      yield %s
+    },
+    Op::Mul(%k) => {
+      %m = i64.mul %px, %k
+      %s2 = i64.add %m, %py
+      yield %s2
+    }
+  }
+  ret %r
+}
+"
+        .to_string();
+
+        let mut server = LspServer::new();
+        let (init_out, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "processId": null, "rootUri": null, "capabilities": {} }
+        }));
+        assert_eq!(
+            init_out[0]["result"]["capabilities"]["renameProvider"]["prepareProvider"],
+            true
+        );
+        assert_eq!(
+            init_out[0]["result"]["capabilities"]["referencesProvider"],
+            true
+        );
+
+        // Open lib_math.nssa
+        let (open_lib, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": { "uri": lib_uri, "languageId": "nssa", "version": 1, "text": lib_src }
+            }
+        }));
+        assert_eq!(open_lib[0]["params"]["diagnostics"], json!([]));
+
+        // Discover poly_mix's canonical alpha_blake3 via hover
+        let poly_pos = find_token_pos(&lib_src, "fn poly_mix(", "poly_mix");
+        let (hover_poly, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": lib_uri }, "position": poly_pos }
+        }));
+        let hover_md = hover_poly[0]["result"]["contents"]["value"]
+            .as_str()
+            .unwrap();
+        assert!(hover_md.contains("`poly_mix`"));
+        assert!(hover_md.contains(&lib_uri));
+        assert!(hover_md.contains("zero_alloca"));
+        assert!(hover_md.contains("noalias"));
+        let poly_hash = server.documents.get(&lib_uri).unwrap().analysis.functions[0]
+            .alpha_blake3
+            .clone();
+        let short_hash = &poly_hash[..16];
+        assert!(hover_md.contains(&format!("#{short_hash}")));
+        assert!(hover_md.contains(&poly_hash));
+        assert!(server.hash_index().contains_key(&poly_hash));
+
+        // Open app_main.nssa calling BOTH `poly_mix` and `#<short_hash>`, plus `Pair` and `Op`
+        let app_src = format!(
+            "\
+fn run_all(%u: i64, %v: i64) -> i64 {{
+  %p = struct.new Pair {{ x: %u, y: %v }}
+  %o = enum.new Op::Mul(3)
+  %r0 = call pair_apply(%p, %o)
+  %r1 = call poly_mix(%u, %v)
+  %r2 = call #{short_hash}(%u, %v)
+  %s1 = i64.add %r0, %r1
+  %s2 = i64.add %s1, %r2
+  ret %s2
+}}
+"
+        );
+        let (open_app, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": { "uri": app_uri, "languageId": "nssa", "version": 1, "text": app_src }
+            }
+        }));
+        assert_eq!(
+            open_app[0]["params"]["diagnostics"],
+            json!([]),
+            "app_main should lower cleanly across files: {:?}",
+            open_app[0]
+        );
+        let run_all_hash_before = server.documents.get(&app_uri).unwrap().analysis.functions[0]
+            .alpha_blake3
+            .clone();
+
+        // Cross-file hover on `call #<short_hash>`
+        let hash_call_pos = find_token_pos(
+            &app_src,
+            &format!("call #{short_hash}"),
+            &format!("#{short_hash}"),
+        );
+        let (hover_hash, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": app_uri }, "position": hash_call_pos }
+        }));
+        let hh_md = hover_hash[0]["result"]["contents"]["value"]
+            .as_str()
+            .unwrap();
+        assert!(hh_md.contains("`poly_mix`"));
+        assert!(hh_md.contains(&poly_hash));
+        assert!(hh_md.contains(&lib_uri));
+        assert!(hh_md.contains("zero_alloca"));
+
+        // Cross-file definition on `call #<short_hash>` jumps to lib_math.nssa exact line/col
+        let (def_hash, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/definition",
+            "params": { "textDocument": { "uri": app_uri }, "position": hash_call_pos }
+        }));
+        assert_eq!(def_hash[0]["result"]["uri"], lib_uri);
+        assert_eq!(
+            def_hash[0]["result"]["range"]["start"]["line"],
+            poly_pos.line
+        );
+        assert_eq!(
+            def_hash[0]["result"]["range"]["start"]["character"],
+            poly_pos.character
+        );
+
+        // Cross-file references on `fn poly_mix` finds decl + human-name caller + `#<hash>` caller
+        let (refs_out, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "textDocument/references",
+            "params": {
+                "textDocument": { "uri": lib_uri },
+                "position": poly_pos,
+                "context": { "includeDeclaration": true }
+            }
+        }));
+        let ref_locs: Vec<LspLocation> =
+            serde_json::from_value(refs_out[0]["result"].clone()).unwrap();
+        assert_eq!(
+            ref_locs.len(),
+            3,
+            "expected decl + name call + hash call: {ref_locs:?}"
+        );
+        assert!(ref_locs
+            .iter()
+            .any(|l| l.uri == lib_uri && l.range.start == poly_pos));
+        assert!(ref_locs
+            .iter()
+            .any(|l| l.uri == app_uri && l.range.start == hash_call_pos));
+
+        // Refusal: renaming `%t0` to already-bound `%a` returns E_SSA_REDEF error
+        let t0_pos = find_token_pos(&lib_src, "%t0 = i64.mul", "%t0");
+        let (redef_err, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": lib_uri }, "position": t0_pos, "newName": "%a" }
+        }));
+        assert!(
+            redef_err[0]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("E_SSA_REDEF"),
+            "expected E_SSA_REDEF refusal: {:?}",
+            redef_err[0]
+        );
+
+        // Refusal: renaming immutable `#<hash>` fails cleanly
+        let (hash_rename_err, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": app_uri }, "position": hash_call_pos, "newName": "other" }
+        }));
+        assert!(hash_rename_err[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("E_RENAME_IMMUTABLE_HASH"));
+
+        let mut docs = BTreeMap::from([(lib_uri.clone(), lib_src), (app_uri.clone(), app_src)]);
+
+        // 1) prepareRename + rename `%t0` -> `%sq` (zero hash churn!)
+        let (prep_var, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "textDocument/prepareRename",
+            "params": { "textDocument": { "uri": lib_uri }, "position": t0_pos }
+        }));
+        assert_eq!(prep_var[0]["result"]["placeholder"], "%t0");
+
+        let (ren_var, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": lib_uri }, "position": t0_pos, "newName": "%sq" }
+        }));
+        apply_workspace_edit_map(&mut docs, &ren_var[0]["result"]);
+        assert!(docs[&lib_uri].contains("%sq = i64.mul %a, %a"));
+        assert!(docs[&lib_uri].contains("%t1 = i64.add %sq, %b"));
+        let (ch_lib1, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": lib_uri, "version": 2 },
+                "contentChanges": [{ "text": docs[&lib_uri] }]
+            }
+        }));
+        assert_eq!(ch_lib1[0]["params"]["diagnostics"], json!([]));
+        assert_eq!(
+            server.documents.get(&lib_uri).unwrap().analysis.functions[0].alpha_blake3,
+            poly_hash
+        );
+
+        // 2) Cross-file rename `fn poly_mix` -> `fn poly_kernel` (zero hash churn in BOTH files!)
+        let (ren_fn, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": lib_uri }, "position": poly_pos, "newName": "poly_kernel" }
+        }));
+        apply_workspace_edit_map(&mut docs, &ren_fn[0]["result"]);
+        assert!(docs[&lib_uri].contains("fn poly_kernel("));
+        assert!(docs[&app_uri].contains("call poly_kernel(%u, %v)"));
+        assert!(docs[&app_uri].contains(&format!("call #{short_hash}(%u, %v)")));
+        let (ch_lib2, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": lib_uri, "version": 3 },
+                "contentChanges": [{ "text": docs[&lib_uri] }]
+            }
+        }));
+        let (ch_app2, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": app_uri, "version": 2 },
+                "contentChanges": [{ "text": docs[&app_uri] }]
+            }
+        }));
+        assert_eq!(ch_lib2[0]["params"]["diagnostics"], json!([]));
+        assert_eq!(ch_app2[0]["params"]["diagnostics"], json!([]));
+        assert_eq!(
+            server.documents.get(&lib_uri).unwrap().analysis.functions[0].alpha_blake3,
+            poly_hash
+        );
+        assert_eq!(
+            server.documents.get(&app_uri).unwrap().analysis.functions[0].alpha_blake3,
+            run_all_hash_before
+        );
+
+        // 3) Cross-file rename `struct Pair` -> `struct Vec2` and `enum Op` -> `enum Action`
+        let pair_pos = find_token_pos(&docs[&lib_uri], "struct Pair {", "Pair");
+        let (ren_struct, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": lib_uri }, "position": pair_pos, "newName": "Vec2" }
+        }));
+        apply_workspace_edit_map(&mut docs, &ren_struct[0]["result"]);
+        assert!(docs[&lib_uri].contains("struct Vec2 {"));
+        assert!(docs[&lib_uri].contains("fn pair_apply(%p: Vec2, %op: Op)"));
+        assert!(docs[&app_uri].contains("struct.new Vec2 {"));
+
+        server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": lib_uri, "version": 4 },
+                "contentChanges": [{ "text": docs[&lib_uri] }]
+            }
+        }));
+        server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": app_uri, "version": 3 },
+                "contentChanges": [{ "text": docs[&app_uri] }]
+            }
+        }));
+
+        let op_pos = find_token_pos(&docs[&lib_uri], "enum Op {", "Op");
+        let (ren_enum, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": lib_uri }, "position": op_pos, "newName": "Action" }
+        }));
+        apply_workspace_edit_map(&mut docs, &ren_enum[0]["result"]);
+        assert!(docs[&lib_uri].contains("enum Action {"));
+        assert!(docs[&lib_uri].contains("Action::Add =>"));
+        assert!(docs[&lib_uri].contains("Action::Mul(%k) =>"));
+        assert!(docs[&app_uri].contains("enum.new Action::Mul(3)"));
+
+        let (ch_lib3, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": lib_uri, "version": 5 },
+                "contentChanges": [{ "text": docs[&lib_uri] }]
+            }
+        }));
+        let (ch_app3, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": app_uri, "version": 4 },
+                "contentChanges": [{ "text": docs[&app_uri] }]
+            }
+        }));
+        assert_eq!(ch_lib3[0]["params"]["diagnostics"], json!([]));
+        assert_eq!(ch_app3[0]["params"]["diagnostics"], json!([]));
+        assert_eq!(
+            server.documents.get(&app_uri).unwrap().analysis.functions[0].alpha_blake3,
+            run_all_hash_before
+        );
+    }
+
+    #[test]
+    fn workspace_root_scan_on_initialize_resolves_unopened_hash_target() {
+        let tmp = TempDirGuard::new("noble_lsp_root_scan").unwrap();
+        let lib_path = tmp.path.join("lib_unopened.nssa");
+        let lib_src = "fn cube(%x: i64) -> i64 {\n  %sq = i64.mul %x, %x\n  %c = i64.mul %sq, %x\n  ret %c\n}\n";
+        std::fs::write(&lib_path, lib_src).unwrap();
+
+        let cube_hash = index_nssa_document(lib_src).functions[0]
+            .alpha_blake3
+            .clone();
+        let short_hash = &cube_hash[..16];
+
+        let mut server = LspServer::new();
+        let root_uri = format!("file://{}", tmp.path.display());
+        server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "processId": null, "rootUri": root_uri, "capabilities": {} }
+        }));
+        assert!(server.hash_index().contains_key(&cube_hash));
+
+        // Open ONLY caller.nssa — lib_unopened.nssa was NEVER opened via didOpen!
+        let caller_uri = format!("file://{}/caller.nssa", tmp.path.display());
+        let caller_src = format!(
+            "fn call_cube(%n: i64) -> i64 {{\n  %r = call #{short_hash}(%n)\n  ret %r\n}}\n"
+        );
+        let (open_out, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": { "uri": caller_uri, "languageId": "nssa", "version": 1, "text": caller_src }
+            }
+        }));
+        assert_eq!(open_out[0]["params"]["diagnostics"], json!([]));
+
+        let pos = find_token_pos(
+            &caller_src,
+            &format!("#{short_hash}"),
+            &format!("#{short_hash}"),
+        );
+        let (def_out, _) = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/definition",
+            "params": { "textDocument": { "uri": caller_uri }, "position": pos }
+        }));
+        assert_eq!(
+            def_out[0]["result"]["uri"],
+            format!("file://{}", lib_path.display())
+        );
+        assert_eq!(def_out[0]["result"]["range"]["start"]["line"], 0);
+        assert_eq!(def_out[0]["result"]["range"]["start"]["character"], 3);
     }
 }
