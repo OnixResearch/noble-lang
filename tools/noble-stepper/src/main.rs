@@ -68,6 +68,8 @@ enum StepperRequest {
         max_steps: usize,
         #[serde(default)]
         iterate_idx: Option<String>,
+        #[serde(default)]
+        force_ret_before_budget: bool,
     },
     BenchSsa2048 {
         #[serde(default = "default_batch")]
@@ -269,6 +271,7 @@ fn dispatch(req: StepperRequest) -> Result<serde_json::Value, String> {
             vocab,
             max_steps,
             iterate_idx,
+            force_ret_before_budget,
         } => {
             let mut agents = Vec::with_capacity(prefixes.len());
             let mut prefix_errors = Vec::new();
@@ -281,7 +284,8 @@ fn dispatch(req: StepperRequest) -> Result<serde_json::Value, String> {
                         max_steps,
                     ),
                     None => SsaPrefixStepper::new(params.clone(), return_ty, max_steps),
-                };
+                }
+                .with_force_ret_before_budget(force_ret_before_budget);
                 let mut err = None;
                 for tok in pref {
                     if let Err(e) = st.step(tok) {
@@ -400,5 +404,38 @@ fn main() {
             println!("{}", serde_json::json!({"status": "error", "error": e}));
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_ssa_batch_honors_force_ret_before_budget_flag_and_default() {
+        let vocab = vec!["%t1", "ret", "%t0", "<EOS>"];
+        let base_json = serde_json::json!({
+            "mode": "mask-ssa-batch",
+            "params": [["%a", "i64"], ["%b", "i64"]],
+            "return_ty": "i64",
+            "max_steps": 7,
+            "prefixes": [["%t0", "=", "i64.add", "%a", "%b"]],
+            "vocab": vocab,
+        });
+        let req_default: StepperRequest = serde_json::from_value(base_json.clone()).unwrap();
+        let resp_default = dispatch(req_default).unwrap();
+        assert_eq!(
+            resp_default["masks"][0],
+            serde_json::json!([true, true, false, false])
+        );
+
+        let mut forced_json = base_json;
+        forced_json["force_ret_before_budget"] = serde_json::json!(true);
+        let req_forced: StepperRequest = serde_json::from_value(forced_json).unwrap();
+        let resp_forced = dispatch(req_forced).unwrap();
+        assert_eq!(
+            resp_forced["masks"][0],
+            serde_json::json!([false, true, false, false])
+        );
     }
 }

@@ -7,6 +7,7 @@
 pub mod affine_check;
 pub mod build_ffi;
 pub mod certify;
+pub mod crossover_search;
 pub mod equiv;
 pub mod ir;
 pub mod lower_cuda_hip;

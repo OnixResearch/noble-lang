@@ -10,6 +10,10 @@ use noble_gpu_lower::build_ffi::{run_build_ffi, BuildFfiArgs};
 use noble_gpu_lower::certify::{
     run_build_native, run_certify_kernel, run_unified_certify, BuildNativeArgs, CertifyArgs,
 };
+use noble_gpu_lower::crossover_search::{
+    default_budget_ms, default_fn_name, default_max_depth, default_max_heap, default_max_nodes,
+    default_ops, run_crossover_search, CrossoverSearchRequest, SearchMode, SearchPrior,
+};
 use noble_gpu_lower::equiv::{
     build_f32_hardware_case, build_tier0_egg_p1_request, certify_f32_error_bound,
     compute_reference_checksum_i64, generate_compiler_lab_128_vectors, CompilerLabCaseBundle,
@@ -42,6 +46,36 @@ use noble_gpu_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact
 use noble_gpu_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
 use noble_gpu_lower::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
 use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct CrossoverSearchPayload {
+    #[serde(default)]
+    request: Option<CrossoverSearchRequest>,
+    #[serde(default = "default_fn_name")]
+    fn_name: String,
+    #[serde(default)]
+    param_names: Vec<String>,
+    #[serde(default)]
+    test_inputs: Vec<Vec<i64>>,
+    #[serde(default)]
+    expected_outputs: Vec<i64>,
+    #[serde(default)]
+    constants: Vec<i64>,
+    #[serde(default)]
+    ops: Option<Vec<String>>,
+    #[serde(default)]
+    search_mode: Option<SearchMode>,
+    #[serde(default)]
+    budget_ms: Option<u64>,
+    #[serde(default)]
+    max_nodes: Option<usize>,
+    #[serde(default)]
+    max_depth: Option<usize>,
+    #[serde(default)]
+    max_heap: Option<usize>,
+    #[serde(default)]
+    prior: Option<SearchPrior>,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
@@ -133,6 +167,7 @@ enum LowerRequest {
         expected_exec_hash: Option<String>,
     },
     EmitRwkv7TensorSuperopt,
+    CrossoverSearch(Box<CrossoverSearchPayload>),
 }
 
 const fn default_seed() -> u64 {
@@ -403,6 +438,39 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
         LowerRequest::EmitRwkv7TensorSuperopt => {
             let art = build_rwkv7_tensor_superopt_artifact();
             serde_json::to_value(art).map_err(|e| e.to_string())
+        }
+        LowerRequest::CrossoverSearch(payload) => {
+            let CrossoverSearchPayload {
+                request,
+                fn_name,
+                param_names,
+                test_inputs,
+                expected_outputs,
+                constants,
+                ops,
+                search_mode,
+                budget_ms,
+                max_nodes,
+                max_depth,
+                max_heap,
+                prior,
+            } = *payload;
+            let req = request.unwrap_or_else(|| CrossoverSearchRequest {
+                fn_name,
+                param_names,
+                test_inputs,
+                expected_outputs,
+                constants,
+                ops: ops.unwrap_or_else(default_ops),
+                mode: search_mode.unwrap_or(SearchMode::Unguided),
+                budget_ms: budget_ms.unwrap_or_else(default_budget_ms),
+                max_nodes: max_nodes.unwrap_or_else(default_max_nodes),
+                max_depth: max_depth.unwrap_or_else(default_max_depth),
+                max_heap: max_heap.unwrap_or_else(default_max_heap),
+                prior,
+            });
+            let res = run_crossover_search(&req)?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
         }
     }
 }
@@ -1149,6 +1217,55 @@ fn main() {
         }
         return;
     }
+    if args.get(1).map(String::as_str) == Some("crossover-search") {
+        let rest = &args[2..];
+        let input = if let Some(req_path) = cli_arg_val(rest, "--request") {
+            match std::fs::read_to_string(&req_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status": "error", "error": format!("failed reading {req_path}: {e}")})
+                    );
+                    std::process::exit(2);
+                }
+            }
+        } else if cli_has_flag(rest, "--request") {
+            println!(
+                "{}",
+                serde_json::json!({"status": "error", "error": "crossover-search --request requires <REQ.json>"})
+            );
+            std::process::exit(2);
+        } else {
+            let mut buf = String::new();
+            if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "error": e.to_string()})
+                );
+                std::process::exit(2);
+            }
+            buf
+        };
+        let req: CrossoverSearchRequest = match serde_json::from_str(&input) {
+            Ok(r) => r,
+            Err(e) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "error": format!("invalid crossover-search request: {e}")})
+                );
+                std::process::exit(2);
+            }
+        };
+        match run_crossover_search(&req) {
+            Ok(res) => println!("{}", serde_json::to_string(&res).unwrap_or_default()),
+            Err(e) => {
+                println!("{}", serde_json::json!({"status": "error", "error": e}));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let input = if args.len() == 3 && args[1] == "--request" {
         match std::fs::read_to_string(&args[2]) {
             Ok(s) => s,
@@ -1291,5 +1408,30 @@ out %1
             }]
         )
         .is_err());
+    }
+
+    #[test]
+    fn dispatch_crossover_search_json_mode_works() {
+        let req_json = serde_json::json!({
+            "mode": "crossover-search",
+            "request": {
+                "fn_name": "add_ab",
+                "param_names": ["%a", "%b"],
+                "test_inputs": [[0, 0], [1, 2], [-3, 5], [7, -4]],
+                "expected_outputs": [0, 3, 2, 3],
+                "constants": [0, 1],
+                "ops": ["i64.add", "i64.sub", "i64.mul"],
+                "mode": "unguided",
+                "budget_ms": 1000,
+                "max_nodes": 5000,
+                "max_depth": 4
+            }
+        });
+        let req: LowerRequest = serde_json::from_value(req_json).unwrap();
+        let val = dispatch(req).unwrap();
+        assert_eq!(val["status"], "ok");
+        assert_eq!(val["solved"], true);
+        let ssa = val["ssa_source"].as_str().unwrap();
+        lower_noble_ssa_to_native_llvm(ssa).unwrap();
     }
 }

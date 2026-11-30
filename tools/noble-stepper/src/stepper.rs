@@ -441,6 +441,13 @@ pub struct SsaPrefixStepper {
     pub finished: bool,
     #[serde(default)]
     pub in_iterate: bool,
+    /// Opt-in budget-aware termination forcing (`GPU-HW-43A`): when `true` and
+    /// `can_return_now()` holds at `ExpectStmtStart` with `< 6` steps remaining
+    /// (not enough to emit a 4- or 5-step statement plus a 2-step `ret <val>`),
+    /// masks out all new statements so only `"ret"` is legal, and allows the
+    /// closing `ret <val>` + `<EOS>` to complete cleanly.
+    #[serde(default)]
+    pub force_ret_before_budget: bool,
 }
 
 impl SsaPrefixStepper {
@@ -464,7 +471,13 @@ impl SsaPrefixStepper {
             steps_taken: 0,
             finished: false,
             in_iterate: false,
+            force_ret_before_budget: false,
         }
+    }
+
+    pub fn with_force_ret_before_budget(mut self, enabled: bool) -> Self {
+        self.force_ret_before_budget = enabled;
+        self
     }
 
     /// Creates an `SSA-MASK-01` stepper positioned inside an `iterate %n (<idx_var>) { ... }` loop
@@ -532,12 +545,31 @@ impl SsaPrefixStepper {
             return matches!(self.phase, SsaDecodePhase::Done);
         }
         if self.steps_taken >= self.max_steps {
-            return false;
+            if !self.force_ret_before_budget {
+                return false;
+            }
+            // When budget-aware termination forcing is enabled, permit completing the closing
+            // `ret <val>` sequence so a 5-step binary statement started at 6 steps remaining
+            // can still terminate cleanly with `ret <val>` + `<EOS>`.
+            let closing_ret_allowed = match &self.phase {
+                SsaDecodePhase::ExpectStmtStart => token == "ret" && self.can_return_now(),
+                SsaDecodePhase::ExpectRetArg => true,
+                _ => false,
+            };
+            if !closing_ret_allowed {
+                return false;
+            }
         }
         match &self.phase {
             SsaDecodePhase::ExpectStmtStart => {
                 if token == "ret" {
                     return self.can_return_now();
+                }
+                if self.force_ret_before_budget && self.can_return_now() {
+                    let remaining_steps = self.max_steps.saturating_sub(self.steps_taken);
+                    if remaining_steps < 6 {
+                        return false;
+                    }
                 }
                 if token == "buf.store" {
                     return self.live_count(SsaSlotTy::Buffer) >= 1;
@@ -958,5 +990,86 @@ mod tests {
         assert!(s.can_accept("<EOS>"));
         s.step("<EOS>").unwrap();
         assert!(s.finished);
+    }
+
+    #[test]
+    fn ssa_stepper_force_ret_before_budget_masks_new_vars_and_guarantees_termination() {
+        let mut s = SsaPrefixStepper::new(
+            vec![("%a".into(), SsaSlotTy::I64), ("%b".into(), SsaSlotTy::I64)],
+            SsaSlotTy::I64,
+            7,
+        )
+        .with_force_ret_before_budget(true);
+
+        // At 0/7 steps taken (remaining = 7 >= 6), starting a new statement is legal.
+        assert!(s.can_accept("%t0"));
+        assert!(s.can_accept("ret"));
+        for tok in ["%t0", "=", "i64.add", "%a", "%b"] {
+            s.step(tok).unwrap();
+        }
+        assert_eq!(s.steps_taken, 5);
+        // Only 2 steps remain (< 6): ALL new `%var` bindings must be masked out; ONLY `"ret"` is legal!
+        assert!(!s.can_accept("%t1"));
+        assert!(!s.can_accept("%t2"));
+        assert!(!s.can_accept("buf.store"));
+        assert!(!s.can_accept("<EOS>"));
+        assert!(s.can_accept("ret"));
+
+        s.step("ret").unwrap();
+        assert_eq!(s.steps_taken, 6);
+        assert!(s.can_accept("%t0"));
+        assert!(s.can_accept("%a"));
+        assert!(!s.can_accept("ret"));
+        s.step("%t0").unwrap();
+        assert_eq!(s.steps_taken, 7);
+        assert_eq!(s.phase, SsaDecodePhase::Done);
+        assert!(s.can_accept("<EOS>"));
+        s.step("<EOS>").unwrap();
+        assert!(s.finished);
+    }
+
+    #[test]
+    fn ssa_stepper_force_ret_before_budget_completes_even_after_binary_at_6_remaining() {
+        // 11 steps total: after 1 binary stmt (5 steps), remaining == 6, so a second binary stmt
+        // (5 steps -> 10 taken, 1 remaining) is legal. Force-ret must still allow `ret %t1 <EOS>`
+        // without deadlocking at `steps_taken == max_steps`.
+        let mut s = SsaPrefixStepper::new(
+            vec![("%a".into(), SsaSlotTy::I64), ("%b".into(), SsaSlotTy::I64)],
+            SsaSlotTy::I64,
+            11,
+        )
+        .with_force_ret_before_budget(true);
+
+        for tok in [
+            "%t0", "=", "i64.add", "%a", "%b", "%t1", "=", "i64.mul", "%t0", "2",
+        ] {
+            s.step(tok).unwrap();
+        }
+        assert_eq!(s.steps_taken, 10);
+        assert!(!s.can_accept("%t2"));
+        assert!(s.can_accept("ret"));
+        s.step("ret").unwrap();
+        assert_eq!(s.steps_taken, 11);
+        assert!(s.can_accept("%t1"));
+        s.step("%t1").unwrap();
+        assert!(s.can_accept("<EOS>"));
+        s.step("<EOS>").unwrap();
+        assert!(s.finished);
+    }
+
+    #[test]
+    fn ssa_stepper_force_ret_disabled_preserves_legacy_behavior() {
+        let mut s = SsaPrefixStepper::new(
+            vec![("%a".into(), SsaSlotTy::I64), ("%b".into(), SsaSlotTy::I64)],
+            SsaSlotTy::I64,
+            7,
+        );
+        assert!(!s.force_ret_before_budget);
+        for tok in ["%t0", "=", "i64.add", "%a", "%b"] {
+            s.step(tok).unwrap();
+        }
+        // With force_ret_before_budget == false, `%t1` remains legal even with only 2 steps left.
+        assert!(s.can_accept("%t1"));
+        assert!(s.can_accept("ret"));
     }
 }
