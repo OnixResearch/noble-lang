@@ -8,7 +8,9 @@ use noble_stepper::rwkv_plane::{
     make_wave_s2_state_desc, verify_linear_cuda_plan, ControlOp, DType, IndexWidth, RwkvModelPlan,
     TensorDesc,
 };
-use noble_stepper::stepper::{BatchStepper, CustomWord, PrefixStepper, StackTy};
+use noble_stepper::stepper::{
+    BatchStepper, CustomWord, PrefixStepper, SsaBatchStepper, SsaPrefixStepper, SsaSlotTy, StackTy,
+};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -57,6 +59,22 @@ enum StepperRequest {
         dim: usize,
         probes: Vec<Vec<i64>>,
     },
+    MaskSsaBatch {
+        params: Vec<(String, SsaSlotTy)>,
+        return_ty: SsaSlotTy,
+        prefixes: Vec<Vec<String>>,
+        vocab: Vec<String>,
+        #[serde(default = "default_ssa_steps")]
+        max_steps: usize,
+    },
+    BenchSsa2048 {
+        #[serde(default = "default_batch")]
+        batch_size: usize,
+    },
+}
+
+const fn default_ssa_steps() -> usize {
+    128
 }
 
 const fn default_batch() -> usize {
@@ -240,6 +258,90 @@ fn dispatch(req: StepperRequest) -> Result<serde_json::Value, String> {
                 "before_output_blake3": before_scan.output_blake3,
                 "after_output_blake3": after_scan.output_blake3,
                 "surgery_report": report,
+            }))
+        }
+        StepperRequest::MaskSsaBatch {
+            params,
+            return_ty,
+            prefixes,
+            vocab,
+            max_steps,
+        } => {
+            let mut agents = Vec::with_capacity(prefixes.len());
+            let mut prefix_errors = Vec::new();
+            for (idx, pref) in prefixes.iter().enumerate() {
+                let mut st = SsaPrefixStepper::new(params.clone(), return_ty, max_steps);
+                let mut err = None;
+                for tok in pref {
+                    if let Err(e) = st.step(tok) {
+                        err = Some(e);
+                        break;
+                    }
+                }
+                prefix_errors.push(serde_json::json!({ "agent": idx, "error": err }));
+                agents.push(st);
+            }
+            let batch = SsaBatchStepper::from_agents(agents);
+            let masks = batch.mask_batch(&vocab);
+            let bitmasks = batch.mask_batch_bits(&vocab);
+            Ok(serde_json::json!({
+                "status": "ok",
+                "batch_size": prefixes.len(),
+                "vocab": vocab,
+                "prefix_errors": prefix_errors,
+                "masks": masks,
+                "bitmasks": bitmasks,
+            }))
+        }
+        StepperRequest::BenchSsa2048 { batch_size } => {
+            let vocab: Vec<String> = vec![
+                "%x", "%y", "%b0", "%b1", "%t0", "%t1", "%b2", "=", "add.i64", "mul.i64",
+                "add.f64", "buf.pair", "buf.map", "buf.free", "ret", "1", "7", "2.5", "<EOS>",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let proto = SsaPrefixStepper::new(
+                vec![
+                    ("%x".into(), SsaSlotTy::I64),
+                    ("%y".into(), SsaSlotTy::F64),
+                    ("%b0".into(), SsaSlotTy::Buffer),
+                    ("%b1".into(), SsaSlotTy::Buffer),
+                ],
+                SsaSlotTy::Buffer,
+                64,
+            );
+            let mut agents = vec![proto; batch_size];
+            let script = [
+                "%t0", "=", "add.i64", "%x", "7", "%b2", "=", "buf.pair", "%b0", "%b1", "ret",
+                "%b2",
+            ];
+            let t0 = Instant::now();
+            let mut total_masks = 0usize;
+            for tok in &script {
+                for a in &mut agents {
+                    let _ = a.mask_vocab_bits(&vocab);
+                    total_masks += 1;
+                    a.step(tok)?;
+                }
+            }
+            let eos_legal_count = agents.iter().filter(|a| a.can_accept("<EOS>")).count();
+            total_masks += agents.len();
+            let elapsed_us = t0.elapsed().as_micros() as u64;
+            let masks_per_sec = if elapsed_us > 0 {
+                (total_masks as u128 * 1_000_000) / elapsed_us as u128
+            } else {
+                total_masks as u128 * 1_000_000
+            };
+            Ok(serde_json::json!({
+                "status": "ok",
+                "batch_size": batch_size,
+                "steps": script.len(),
+                "vocab_size": vocab.len(),
+                "total_agent_masks": total_masks,
+                "elapsed_us": elapsed_us,
+                "agent_masks_per_sec": masks_per_sec,
+                "eos_legal_count": eos_legal_count,
             }))
         }
     }

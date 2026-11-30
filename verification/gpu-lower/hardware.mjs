@@ -1671,6 +1671,38 @@ void check_wkv7(int64_t B, int64_t T, const float* s0, const float* w, const flo
       results['GPU-HW-25'] = saa.GPU_HW_25;
     }
 
+    // ── GPU-HW-26..29: Live 1.5B RWKV-7 on GB10 + SSA-MASK-01 + Lean 4.35 Meta-Theorems + Zero-Libc Static ELF & 1M-Frame Systems Bench ──
+    {
+      const mOut = path.join(tmp, 'milestone_26_29.json');
+      const mRes = runCmd(
+        'bun',
+        [
+          path.join(repoRoot, 'verification/gpu-lower/milestone-26-29.mjs'),
+          '--skip-live-ab',
+          '--out',
+          mOut,
+        ],
+        {
+          env: {
+            ...baseEnv,
+            NOBLE_COMPILER_LAB_BIN: compilerLabBin,
+            NOBLE_ALIVE2_BIN: aliveTvBin,
+          },
+        }
+      );
+      assert.equal(
+        mRes.status,
+        0,
+        `milestone-26-29.mjs failed:\n${mRes.stdout}\n${mRes.stderr}`
+      );
+      const m = JSON.parse(fs.readFileSync(mOut, 'utf8'));
+      assert.equal(m.status, 'pass');
+      results['GPU-HW-26'] = m.gpu_hw_26;
+      results['GPU-HW-27'] = m.gpu_hw_27;
+      results['GPU-HW-28'] = m.gpu_hw_28;
+      results['GPU-HW-29'] = m.gpu_hw_29;
+    }
+
     console.log(JSON.stringify({ schema: 'noble-gpu-hw-verification/v1', status: 'passed', cases: results }, null, 2));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

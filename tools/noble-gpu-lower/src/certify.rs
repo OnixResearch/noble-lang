@@ -1231,6 +1231,7 @@ pub struct BuildNativeArgs {
     pub entry_name: String,
     pub out_dir: PathBuf,
     pub link_exe: bool,
+    pub no_libc: bool,
     pub workspace: PathBuf,
 }
 
@@ -1352,6 +1353,155 @@ pub fn run_build_native(args: &BuildNativeArgs) -> Result<serde_json::Value, Str
     let arm_bytes = std::fs::read(&arm_obj).map_err(|e| e.to_string())?;
 
     let mut exe_path_str: Option<String> = None;
+    let mut no_libc_exe_str: Option<String> = None;
+    let mut no_libc_exe_bytes: Option<usize> = None;
+    let mut no_libc_exe_blake3: Option<String> = None;
+
+    if args.no_libc {
+        let lld_bin = env_or(
+            "NOBLE_LLD_BIN",
+            "/nix/store/3naz0qnnfax2pdvwlgmjd3j57axrass4-lld-21.1.8/bin/ld.lld",
+        );
+        let entry_sig = mod_art
+            .functions
+            .iter()
+            .find(|f| f.name == args.entry_name)
+            .ok_or("entry signature missing")?;
+        if entry_sig.num_buffers != 0 {
+            return Err("--no-libc standalone static ELF currently expects 0 buffers".into());
+        }
+        if entry_sig.output != ScalarTy::I64 || entry_sig.inputs.iter().any(|&t| t != ScalarTy::I64)
+        {
+            return Err(
+                "--no-libc standalone static ELF currently expects I64 inputs & output".into(),
+            );
+        }
+        let decl_args: Vec<&str> = vec!["int64_t"; entry_sig.inputs.len()];
+        let mut parse_lines = String::new();
+        let mut call_vars = Vec::new();
+        for idx in 0..entry_sig.inputs.len() {
+            parse_lines.push_str(&format!(
+                "    int64_t a{idx} = (argc > {}) ? noble_parse_i64(argv[{}]) : 0;\n",
+                idx + 1,
+                idx + 1
+            ));
+            call_vars.push(format!("a{idx}"));
+        }
+        let start_c = args.out_dir.join(format!("{}_start.c", args.entry_name));
+        let start_obj = args.out_dir.join(format!("{}_start.o", args.entry_name));
+        let exe_p = args.out_dir.join(format!("{}_nolibc", args.entry_name));
+        std::fs::write(
+            &start_c,
+            format!(
+                "typedef long int64_t;\n\
+typedef unsigned long uint64_t;\n\
+extern int64_t {}({});\n\
+static inline long noble_sys_write(int fd, const void* buf, uint64_t len) {{\n\
+    long ret;\n\
+    __asm__ volatile(\"syscall\" : \"=a\"(ret) : \"a\"(1L), \"D\"((long)fd), \"S\"(buf), \"d\"(len) : \"rcx\", \"r11\", \"memory\");\n\
+    return ret;\n\
+}}\n\
+static inline __attribute__((noreturn)) void noble_sys_exit(int code) {{\n\
+    __asm__ volatile(\"syscall\" : : \"a\"(60L), \"D\"((long)code) : \"rcx\", \"r11\", \"memory\");\n\
+    __builtin_unreachable();\n\
+}}\n\
+static int64_t noble_parse_i64(const char* s) {{\n\
+    if (!s || !*s) return 0;\n\
+    int neg = 0;\n\
+    if (*s == '-') {{ neg = 1; ++s; }}\n\
+    uint64_t v = 0;\n\
+    while (*s >= '0' && *s <= '9') {{\n\
+        v = v * 10u + (uint64_t)(*s - '0');\n\
+        ++s;\n\
+    }}\n\
+    return neg ? -(int64_t)v : (int64_t)v;\n\
+}}\n\
+static void noble_print_i64(int64_t x) {{\n\
+    char buf[32];\n\
+    int pos = 31;\n\
+    buf[pos--] = '\\n';\n\
+    uint64_t u = (x < 0) ? (uint64_t)(-(x + 1)) + 1u : (uint64_t)x;\n\
+    if (u == 0) {{\n\
+        buf[pos--] = '0';\n\
+    }} else {{\n\
+        while (u > 0) {{\n\
+            buf[pos--] = (char)('0' + (u % 10u));\n\
+            u /= 10u;\n\
+        }}\n\
+    }}\n\
+    if (x < 0) buf[pos--] = '-';\n\
+    noble_sys_write(1, &buf[pos + 1], (uint64_t)(31 - pos));\n\
+}}\n\
+__attribute__((used)) void noble_rt_start(long argc, char** argv) {{\n\
+{parse_lines}    int64_t res = {}({});\n\
+    noble_print_i64(res);\n\
+    noble_sys_exit(0);\n\
+}}\n\
+__asm__(\n\
+    \".text\\n\"\n\
+    \".globl _start\\n\"\n\
+    \".type _start, @function\\n\"\n\
+    \"_start:\\n\"\n\
+    \"  xor %rbp, %rbp\\n\"\n\
+    \"  mov (%rsp), %rdi\\n\"\n\
+    \"  lea 8(%rsp), %rsi\\n\"\n\
+    \"  and $-16, %rsp\\n\"\n\
+    \"  call noble_rt_start\\n\"\n\
+);\n",
+                entry_sig.name,
+                decl_args.join(", "),
+                entry_sig.name,
+                call_vars.join(", "),
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (crc, _, cerr) = run_cmd_capture(
+            &clang_bin,
+            &[
+                "-O3",
+                "-ffreestanding",
+                "-fno-stack-protector",
+                "-fno-builtin",
+                "-fno-asynchronous-unwind-tables",
+                "-ffunction-sections",
+                "-fdata-sections",
+                "-c",
+                start_c.to_str().unwrap_or_default(),
+                "-o",
+                start_obj.to_str().unwrap_or_default(),
+            ],
+            None,
+            None,
+        )?;
+        if crc != 0 {
+            return Err(format!("freestanding _start compile failed: {cerr}"));
+        }
+        let (lrc, _, lerr) = run_cmd_capture(
+            &lld_bin,
+            &[
+                "--gc-sections",
+                "--build-id=none",
+                "-static",
+                "-e",
+                "_start",
+                start_obj.to_str().unwrap_or_default(),
+                x86_obj.to_str().unwrap_or_default(),
+                "-o",
+                exe_p.to_str().unwrap_or_default(),
+            ],
+            None,
+            None,
+        )?;
+        if lrc != 0 {
+            return Err(format!("ld.lld --no-libc static link failed: {lerr}"));
+        }
+        let bin_bytes = std::fs::read(&exe_p).map_err(|e| e.to_string())?;
+        no_libc_exe_bytes = Some(bin_bytes.len());
+        no_libc_exe_blake3 = Some(blake3_domain("noble-nolibc-elf/v1", &bin_bytes));
+        no_libc_exe_str = Some(exe_p.display().to_string());
+    }
+
     if args.link_exe {
         let entry_sig = mod_art
             .functions
@@ -1445,6 +1595,9 @@ int main(int argc, char** argv) {{\n{parse_lines}  {ret_c} res = {}({});\n{print
         "arm64_macho_obj_bytes": arm_bytes.len(),
         "arm64_macho_obj_blake3": blake3_domain("noble-macho-obj/v1", &arm_bytes),
         "standalone_exe": exe_path_str,
+        "no_libc_exe": no_libc_exe_str,
+        "no_libc_exe_bytes": no_libc_exe_bytes,
+        "no_libc_exe_blake3": no_libc_exe_blake3,
         "elapsed_ms": t0.elapsed().as_millis() as u64,
     }))
 }

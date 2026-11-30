@@ -14,6 +14,7 @@ pub mod lower_llvm_gpu;
 pub mod lower_mlir;
 pub mod lower_mlx;
 pub mod lower_noble_native;
+pub mod lower_rwkv7_1b5;
 pub mod lower_rwkv7_layer;
 pub mod lower_wkv7_scan;
 pub mod ssa_surface;

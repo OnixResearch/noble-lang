@@ -23,6 +23,7 @@ use noble_gpu_lower::lower_mlx::{emit_mlx, parse_mlx_metal_to_egg_expr, parse_ml
 use noble_gpu_lower::lower_noble_native::{
     lower_noble_module_to_native_llvm, lower_noble_to_native_llvm_with_buffers, parse_noble_module,
 };
+use noble_gpu_lower::lower_rwkv7_1b5::build_rwkv7_1b5_artifact;
 use noble_gpu_lower::lower_rwkv7_layer::{emit_rwkv7_layer_bundle, Rwkv7LayerConfig};
 use noble_gpu_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
 use noble_gpu_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
@@ -94,6 +95,7 @@ enum LowerRequest {
         #[serde(default)]
         upstream_cert: Option<AffineProofCertificate>,
     },
+    LowerRwkv71b5,
 }
 
 const fn default_seed() -> u64 {
@@ -307,6 +309,10 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
             let audit = audit_lowered_llvm_provenance(&llvm_ir, upstream_cert.as_ref())?;
             serde_json::to_value(audit).map_err(|e| e.to_string())
         }
+        LowerRequest::LowerRwkv71b5 => {
+            let art = build_rwkv7_1b5_artifact();
+            serde_json::to_value(art).map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -412,6 +418,7 @@ fn main() {
         let workspace =
             PathBuf::from(cli_arg_val(rest, "--workspace").unwrap_or_else(|| ".".to_string()));
         let link_exe = cli_has_flag(rest, "--link-exe");
+        let no_libc = cli_has_flag(rest, "--no-libc");
         let bargs = BuildNativeArgs {
             noble_path,
             from_codebase_db,
@@ -419,6 +426,7 @@ fn main() {
             entry_name,
             out_dir,
             link_exe,
+            no_libc,
             workspace,
         };
         match run_build_native(&bargs) {
@@ -428,6 +436,60 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("lower-rwkv7-1b5") {
+        let rest = &args[2..];
+        let out_dir = match cli_arg_val(rest, "--out-dir") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error":"lower-rwkv7-1b5 requires --out-dir <DIR>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            println!(
+                "{}",
+                serde_json::json!({"status":"error","error": e.to_string()})
+            );
+            std::process::exit(1);
+        }
+        let art = build_rwkv7_1b5_artifact();
+        let ptx_path = out_dir.join("rwkv7_1b5_noble.ptx");
+        let runner_path = out_dir.join("rwkv7_1b5_runner.c");
+        let plan_path = out_dir.join("rwkv7_1b5_async_plan.json");
+        if let Err(e) = std::fs::write(&ptx_path, &art.ptx_source)
+            .and_then(|()| std::fs::write(&runner_path, &art.runner_c_source))
+            .and_then(|()| std::fs::write(&plan_path, &art.async_plan_json))
+        {
+            println!(
+                "{}",
+                serde_json::json!({"status":"error","error": e.to_string()})
+            );
+            std::process::exit(1);
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "ok",
+                "model_name": art.model_name,
+                "num_layers": art.num_layers,
+                "hidden_size": art.hidden_size,
+                "num_heads": art.num_heads,
+                "head_dim": art.head_dim,
+                "ffn_size": art.ffn_size,
+                "vocab_size": art.vocab_size,
+                "ptx_path": ptx_path.display().to_string(),
+                "runner_c_path": runner_path.display().to_string(),
+                "async_plan_path": plan_path.display().to_string(),
+                "ptx_blake3": art.ptx_blake3,
+                "kernel_names": art.kernel_names,
+            }))
+            .unwrap_or_default()
+        );
         return;
     }
     let input = if args.len() == 3 && args[1] == "--request" {

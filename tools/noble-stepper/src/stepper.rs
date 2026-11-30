@@ -310,6 +310,349 @@ impl BatchStepper {
     }
 }
 
+/// Typed SSA value kind tracked during constrained `noble-ssa/0` decoding (`SSA-MASK-01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SsaSlotTy {
+    I64,
+    F64,
+    Bool,
+    Sum,
+    Buffer,
+}
+
+impl SsaSlotTy {
+    pub const fn is_copy(self) -> bool {
+        !matches!(self, Self::Buffer)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SsaBinding {
+    pub ty: SsaSlotTy,
+    pub consumed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum SsaDecodePhase {
+    ExpectStmtStart,
+    ExpectEq {
+        lhs: String,
+    },
+    ExpectOp {
+        lhs: String,
+    },
+    ExpectArg {
+        lhs: String,
+        op: String,
+        expected: Vec<SsaSlotTy>,
+        chosen: Vec<String>,
+        result_ty: SsaSlotTy,
+    },
+    ExpectRetArg,
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SsaOpSig {
+    args: Vec<SsaSlotTy>,
+    ret: SsaSlotTy,
+}
+
+fn ssa_op_signature(op: &str) -> Option<SsaOpSig> {
+    use SsaSlotTy::{Bool, Buffer, Sum, F64, I64};
+    let (args, ret) = match op {
+        "const.i64" => (vec![I64], I64),
+        "const.f64" => (vec![F64], F64),
+        "neg.i64" => (vec![I64], I64),
+        "neg.f64" => (vec![F64], F64),
+        "add.i64" | "sub.i64" | "mul.i64" | "sdiv.i64" | "and.i64" | "or.i64" | "xor.i64" => {
+            (vec![I64, I64], I64)
+        }
+        "eq.i64" | "lt.i64" | "le.i64" | "gt.i64" | "ge.i64" => (vec![I64, I64], Bool),
+        "add.f64" | "sub.f64" | "mul.f64" | "div.f64" => (vec![F64, F64], F64),
+        "inl" | "inr" => (vec![I64], Sum),
+        "sum.tag" => (vec![Sum], I64),
+        "buf.alloc" => (vec![], Buffer),
+        "buf.map" | "buf.store" => (vec![Buffer, I64], Buffer),
+        "buf.pair" => (vec![Buffer, Buffer], Buffer),
+        "buf.free" => (vec![Buffer], I64),
+        _ => return None,
+    };
+    Some(SsaOpSig { args, ret })
+}
+
+fn is_valid_ssa_ident(tok: &str) -> bool {
+    let Some(rest) = tok.strip_prefix('%') else {
+        return false;
+    };
+    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_scalar_literal_for(tok: &str, ty: SsaSlotTy) -> bool {
+    match ty {
+        SsaSlotTy::I64 => tok.parse::<i64>().is_ok(),
+        SsaSlotTy::F64 => {
+            (tok.contains('.') || tok.contains('e') || tok.contains('E'))
+                && tok.parse::<f64>().is_ok()
+        }
+        SsaSlotTy::Bool => tok == "true" || tok == "false",
+        SsaSlotTy::Sum | SsaSlotTy::Buffer => false,
+    }
+}
+
+/// Scope-, type-, and linearity-aware constrained decoder for `noble-ssa/0` (`SSA-MASK-01`).
+///
+/// Makes four bug classes unrepresentable at decode time:
+/// 1. `E_SSA_REDEF` — re-defining an already-bound `%name` is masked out.
+/// 2. `E_UNDEF_VAR` — referencing out-of-scope `%var`s is masked out.
+/// 3. `E_TYPE_MISMATCH` — wrong-type operands or return values are masked out.
+/// 4. `E_LINEAR_VIOLATION` — reusing a moved `Buffer`, self-aliasing `buf.pair %b, %b`,
+///    or returning while leaking unconsumed linear `Buffer`s are all masked out.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SsaPrefixStepper {
+    pub bindings: BTreeMap<String, SsaBinding>,
+    pub return_ty: SsaSlotTy,
+    pub phase: SsaDecodePhase,
+    pub max_steps: usize,
+    pub steps_taken: usize,
+    pub finished: bool,
+}
+
+impl SsaPrefixStepper {
+    pub fn new(params: Vec<(String, SsaSlotTy)>, return_ty: SsaSlotTy, max_steps: usize) -> Self {
+        let mut bindings = BTreeMap::new();
+        for (name, ty) in params {
+            bindings.insert(
+                name,
+                SsaBinding {
+                    ty,
+                    consumed: false,
+                },
+            );
+        }
+        Self {
+            bindings,
+            return_ty,
+            phase: SsaDecodePhase::ExpectStmtStart,
+            max_steps,
+            steps_taken: 0,
+            finished: false,
+        }
+    }
+
+    fn live_count(&self, ty: SsaSlotTy) -> usize {
+        self.bindings
+            .values()
+            .filter(|b| !b.consumed && b.ty == ty)
+            .count()
+    }
+
+    fn can_satisfy_op(&self, sig: &SsaOpSig) -> bool {
+        let needed_bufs = sig.args.iter().filter(|&&t| t == SsaSlotTy::Buffer).count();
+        if self.live_count(SsaSlotTy::Buffer) < needed_bufs {
+            return false;
+        }
+        if sig.args.contains(&SsaSlotTy::Sum) && self.live_count(SsaSlotTy::Sum) == 0 {
+            return false;
+        }
+        true
+    }
+
+    fn can_return_now(&self) -> bool {
+        let live_bufs = self.live_count(SsaSlotTy::Buffer);
+        if self.return_ty == SsaSlotTy::Buffer {
+            live_bufs == 1
+        } else {
+            live_bufs == 0 && self.live_count(self.return_ty) >= 1
+        }
+    }
+
+    pub fn can_accept(&self, token: &str) -> bool {
+        if self.finished {
+            return false;
+        }
+        if token == "<EOS>" {
+            return matches!(self.phase, SsaDecodePhase::Done);
+        }
+        if self.steps_taken >= self.max_steps {
+            return false;
+        }
+        match &self.phase {
+            SsaDecodePhase::ExpectStmtStart => {
+                if token == "ret" {
+                    return self.can_return_now();
+                }
+                is_valid_ssa_ident(token) && !self.bindings.contains_key(token)
+            }
+            SsaDecodePhase::ExpectEq { .. } => token == "=",
+            SsaDecodePhase::ExpectOp { .. } => {
+                ssa_op_signature(token).is_some_and(|sig| self.can_satisfy_op(&sig))
+            }
+            SsaDecodePhase::ExpectArg {
+                expected, chosen, ..
+            } => {
+                let idx = chosen.len();
+                let Some(&req_ty) = expected.get(idx) else {
+                    return false;
+                };
+                if let Some(binding) = self.bindings.get(token) {
+                    if binding.consumed || binding.ty != req_ty {
+                        return false;
+                    }
+                    if !req_ty.is_copy() && chosen.iter().any(|c| c == token) {
+                        return false;
+                    }
+                    true
+                } else {
+                    is_scalar_literal_for(token, req_ty)
+                }
+            }
+            SsaDecodePhase::ExpectRetArg => {
+                if let Some(binding) = self.bindings.get(token) {
+                    !binding.consumed && binding.ty == self.return_ty
+                } else {
+                    false
+                }
+            }
+            SsaDecodePhase::Done => false,
+        }
+    }
+
+    pub fn mask_vocab(&self, vocab: &[String]) -> Vec<bool> {
+        vocab.iter().map(|t| self.can_accept(t)).collect()
+    }
+
+    pub fn mask_vocab_bits(&self, vocab: &[String]) -> Vec<u64> {
+        let words = vocab.len().div_ceil(64);
+        let mut bits = vec![0u64; words];
+        for (idx, tok) in vocab.iter().enumerate() {
+            if self.can_accept(tok) {
+                bits[idx / 64] |= 1u64 << (idx % 64);
+            }
+        }
+        bits
+    }
+
+    pub fn step(&mut self, token: &str) -> Result<(), String> {
+        if !self.can_accept(token) {
+            return Err(format!(
+                "ssa-mask refusal for token `{token}` in phase {:?}",
+                self.phase
+            ));
+        }
+        if token == "<EOS>" {
+            self.finished = true;
+            return Ok(());
+        }
+        self.steps_taken += 1;
+        let current = self.phase.clone();
+        match current {
+            SsaDecodePhase::ExpectStmtStart => {
+                if token == "ret" {
+                    self.phase = SsaDecodePhase::ExpectRetArg;
+                } else {
+                    self.phase = SsaDecodePhase::ExpectEq {
+                        lhs: token.to_string(),
+                    };
+                }
+            }
+            SsaDecodePhase::ExpectEq { lhs } => {
+                self.phase = SsaDecodePhase::ExpectOp { lhs };
+            }
+            SsaDecodePhase::ExpectOp { lhs } => {
+                let sig = ssa_op_signature(token).ok_or_else(|| format!("unknown op `{token}`"))?;
+                if sig.args.is_empty() {
+                    self.bindings.insert(
+                        lhs,
+                        SsaBinding {
+                            ty: sig.ret,
+                            consumed: false,
+                        },
+                    );
+                    self.phase = SsaDecodePhase::ExpectStmtStart;
+                } else {
+                    self.phase = SsaDecodePhase::ExpectArg {
+                        lhs,
+                        op: token.to_string(),
+                        expected: sig.args,
+                        chosen: Vec::new(),
+                        result_ty: sig.ret,
+                    };
+                }
+            }
+            SsaDecodePhase::ExpectArg {
+                lhs,
+                op,
+                expected,
+                mut chosen,
+                result_ty,
+            } => {
+                chosen.push(token.to_string());
+                if chosen.len() == expected.len() {
+                    for (arg, ty) in chosen.iter().zip(expected.iter()) {
+                        if !ty.is_copy() {
+                            if let Some(binding) = self.bindings.get_mut(arg) {
+                                binding.consumed = true;
+                            }
+                        }
+                    }
+                    self.bindings.insert(
+                        lhs,
+                        SsaBinding {
+                            ty: result_ty,
+                            consumed: false,
+                        },
+                    );
+                    self.phase = SsaDecodePhase::ExpectStmtStart;
+                } else {
+                    self.phase = SsaDecodePhase::ExpectArg {
+                        lhs,
+                        op,
+                        expected,
+                        chosen,
+                        result_ty,
+                    };
+                }
+            }
+            SsaDecodePhase::ExpectRetArg => {
+                if !self.return_ty.is_copy() {
+                    if let Some(binding) = self.bindings.get_mut(token) {
+                        binding.consumed = true;
+                    }
+                }
+                self.phase = SsaDecodePhase::Done;
+            }
+            SsaDecodePhase::Done => {
+                return Err("already completed".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Batched scope- & type-aware `noble-ssa/0` constrained decoder.
+pub struct SsaBatchStepper {
+    pub agents: Vec<SsaPrefixStepper>,
+}
+
+impl SsaBatchStepper {
+    pub fn from_agents(agents: Vec<SsaPrefixStepper>) -> Self {
+        Self { agents }
+    }
+
+    pub fn mask_batch(&self, vocab: &[String]) -> Vec<Vec<bool>> {
+        self.agents.iter().map(|a| a.mask_vocab(vocab)).collect()
+    }
+
+    pub fn mask_batch_bits(&self, vocab: &[String]) -> Vec<Vec<u64>> {
+        self.agents
+            .iter()
+            .map(|a| a.mask_vocab_bits(vocab))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +719,81 @@ mod tests {
         assert!(res1.iter().all(Result::is_ok));
         let eos_masks = batch.mask_batch(&vocab);
         assert!(eos_masks.iter().all(|m| *m.last().unwrap()));
+    }
+
+    #[test]
+    fn ssa_stepper_masks_redef_undef_type_and_linear_violations() {
+        let mut s = SsaPrefixStepper::new(
+            vec![
+                ("%x".into(), SsaSlotTy::I64),
+                ("%y".into(), SsaSlotTy::F64),
+                ("%b0".into(), SsaSlotTy::Buffer),
+                ("%b1".into(), SsaSlotTy::Buffer),
+            ],
+            SsaSlotTy::Buffer,
+            64,
+        );
+        // 1. E_SSA_REDEF: already-bound %x / %b0 masked out at stmt start.
+        assert!(!s.can_accept("%x"));
+        assert!(!s.can_accept("%b0"));
+        assert!(s.can_accept("%b2"));
+        // 2. Linear buffer leak prevention: 2 live buffers, so `ret` is masked out!
+        assert!(!s.can_accept("ret"));
+
+        // Pair %b0 and %b1 -> %b2
+        s.step("%b2").unwrap();
+        assert!(s.can_accept("="));
+        assert!(!s.can_accept("buf.pair"));
+        s.step("=").unwrap();
+        assert!(s.can_accept("buf.pair"));
+        assert!(!s.can_accept("sum.tag"), "no Sum in scope");
+        s.step("buf.pair").unwrap();
+
+        // 3. E_TYPE_MISMATCH & E_UNDEF_VAR: only live Buffers legal for buf.pair arg0.
+        assert!(!s.can_accept("%x"), "I64 must be masked for Buffer slot");
+        assert!(!s.can_accept("%y"), "F64 must be masked for Buffer slot");
+        assert!(!s.can_accept("%ghost"), "undefined var must be masked out");
+        assert!(s.can_accept("%b0"));
+        assert!(s.can_accept("%b1"));
+        s.step("%b0").unwrap();
+
+        // 4. Self-aliasing prevention: %b0 already picked as arg0 -> masked for arg1!
+        assert!(
+            !s.can_accept("%b0"),
+            "self-aliasing buf.pair %b0 %b0 must be masked"
+        );
+        assert!(s.can_accept("%b1"));
+        s.step("%b1").unwrap();
+
+        // Now %b0 and %b1 are consumed, only %b2 is live!
+        // 5. E_LINEAR_VIOLATION (use-after-move): start %b3 = buf.map ...
+        s.step("%b3").unwrap();
+        s.step("=").unwrap();
+        // buf.pair needs 2 live buffers, only 1 (%b2) is live -> masked out!
+        assert!(!s.can_accept("buf.pair"));
+        assert!(s.can_accept("buf.map"));
+        s.step("buf.map").unwrap();
+        assert!(!s.can_accept("%b0"), "consumed %b0 must be masked");
+        assert!(!s.can_accept("%b1"), "consumed %b1 must be masked");
+        assert!(s.can_accept("%b2"));
+        s.step("%b2").unwrap();
+        // arg1 of buf.map is I64 -> %x and literal 7 legal, %y (F64) and %b2 masked!
+        assert!(s.can_accept("%x"));
+        assert!(s.can_accept("7"));
+        assert!(!s.can_accept("%y"));
+        assert!(!s.can_accept("%b2"));
+        s.step("%x").unwrap();
+
+        // Only %b3 live -> ret is now legal!
+        assert!(s.can_accept("ret"));
+        assert!(!s.can_accept("<EOS>"));
+        s.step("ret").unwrap();
+        assert!(!s.can_accept("%x"));
+        assert!(!s.can_accept("%b2"), "consumed %b2 cannot be returned");
+        assert!(s.can_accept("%b3"));
+        s.step("%b3").unwrap();
+        assert!(s.can_accept("<EOS>"));
+        s.step("<EOS>").unwrap();
+        assert!(s.finished);
     }
 }
