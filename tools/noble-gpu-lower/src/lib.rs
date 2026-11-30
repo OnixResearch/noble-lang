@@ -11,4 +11,5 @@ pub mod lower_cuda_hip;
 pub mod lower_llvm_gpu;
 pub mod lower_mlir;
 pub mod lower_mlx;
+pub mod lower_noble_native;
 pub mod lower_wkv7_scan;

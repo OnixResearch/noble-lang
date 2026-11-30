@@ -1606,6 +1606,20 @@ void check_wkv7(int64_t B, int64_t T, const float* s0, const float* w, const flo
       };
     }
 
+    // ── GPU-HW-14: Direct Concatenative Noble -> Native Machine Code vs `clang -O3` C vs `rustc -O3` Rust (`compiler-lab` + `llvm-mca`) ──
+    {
+      const natRes = runCmd('bun', [path.join(repoRoot, 'verification/gpu-lower/native-parity.mjs')], {
+        env: { ...baseEnv, COMPILER_LAB_BIN: compilerLabBin, ALIVE_TV_BIN: aliveTvBin },
+      });
+      assert.equal(natRes.status, 0, `native-parity.mjs failed:\n${natRes.stdout}\n${natRes.stderr}`);
+      const nat = JSON.parse(natRes.stdout.trim());
+      assert.equal(nat.status, 'passed');
+      results['GPU-HW-14'] = {
+        status: 'passed',
+        cases: nat.cases,
+      };
+    }
+
     console.log(JSON.stringify({ schema: 'noble-gpu-hw-verification/v1', status: 'passed', cases: results }, null, 2));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

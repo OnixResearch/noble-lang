@@ -14,6 +14,7 @@ use noble_gpu_lower::lower_cuda_hip::{emit_cuda_hip_and_c11, parse_cuda_hip_scal
 use noble_gpu_lower::lower_llvm_gpu::{build_compiler_lab_llvm_pair_request, emit_all_llvm_gpu};
 use noble_gpu_lower::lower_mlir::{emit_mlir, parse_mlir_scalar_to_egg_expr};
 use noble_gpu_lower::lower_mlx::{emit_mlx, parse_mlx_metal_to_egg_expr, parse_mlx_py_to_egg_expr};
+use noble_gpu_lower::lower_noble_native::lower_noble_to_native_llvm;
 use noble_gpu_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
 use serde::Deserialize;
 
@@ -41,6 +42,11 @@ enum LowerRequest {
         seed: u64,
         input_relation: Option<InputRelation>,
         bounds: Wkv7ScanBounds,
+    },
+    LowerNobleNative {
+        fn_name: String,
+        num_inputs: usize,
+        noble_source: String,
     },
 }
 
@@ -190,6 +196,14 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
         } => {
             let bundle = emit_wkv7_scan_bundle(batch_lanes, steps, seed, input_relation, &bounds)?;
             serde_json::to_value(bundle).map_err(|e| e.to_string())
+        }
+        LowerRequest::LowerNobleNative {
+            fn_name,
+            num_inputs,
+            noble_source,
+        } => {
+            let art = lower_noble_to_native_llvm(&fn_name, num_inputs, &noble_source)?;
+            serde_json::to_value(art).map_err(|e| e.to_string())
         }
     }
 }
