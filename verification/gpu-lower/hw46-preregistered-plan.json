@@ -1,0 +1,166 @@
+{
+  "schema": "noble-hw46-preregistered-plan/v1",
+  "milestone": "GPU-HW-46",
+  "title": "Scale, Architecture & Formal CEGIS Adaptation: RWKV7-{1.5B,2.9B,7.2B} vs Matched-Scale Qwen3-8B Transformer on Formally Verified noble-ssa/0 Synthesis",
+  "preregistered_utc": "2026-11-30T20:40:00Z",
+  "motivation": "Follows the decisive GPU-HW-44 verdict (KILL_BUY_WEIGHTS_USE_CODEGEN_CEGIS: Arm 4 direct codegen + Alive2 CEGIS 150/150 vs Arm 3b weights 66/150 vs Arm K regex 62/150 vs Arm O oracle 75/150) and directly tests the scale, adaptation, and recurrent-state recall hypotheses raised by independent peer reviewers Fable 5.2 and Astra 6.2: (1) does scaling RWKV-7 from 1.5B -> 2.9B -> 7.2B with 0%-overlap formal LoRA SFT + Alive2 CEGIS close the gap to frontier codegen locally on GB10?, (2) does constant-state recurrent RWKV-7 suffer a >10 pp length/live-variable recall cliff against a matched-scale KV-cache Transformer (Qwen3-8B) at 13-20 ops and 4-8 live variables?, and (3) does RWKV-7's O(1)-state batched B=64 Tensor-Core state-forking yield superior verified solves per wall-second?",
+  "corpora": {
+    "dev_train": {
+      "path": "verification/gpu-lower/hw46-dev-corpus-300.json",
+      "tasks": 300,
+      "tiers": "T1..T6 (50 per tier; T6 = 13-20 ops, 5-8 peak live vars, 9-22 max def-use distance)",
+      "cegis_repair_traces": 100,
+      "cegis_trace_source": "Real Alive2 v21.0 counterexamples from 1-op (56) and 1-constant (44) mutations",
+      "prompt_field": "spec_english_dev",
+      "sha256": "a9074df8d5719871fe46755663209bc701c1188f019eb5d840e9b238a96c5ef9",
+      "bytes": 1118688,
+      "formal_verification": "300/300 noble-gpu-lower + opt -O3 + Alive2 v21.0 SOUND + 3,600/3,600 native x86_64 bit-exact",
+      "eval_overlap_count": 0
+    },
+    "eval_split_a_frozen": {
+      "path": "verification/gpu-lower/crossover-corpus-100.json",
+      "tasks": 100,
+      "tiers": "T1..T5 (20 per tier)",
+      "prompt_field": "spec_english",
+      "sha256": "f26b61bc28e5a3f92e923da46afe0f3779112070c437f3862ff457688bda964e",
+      "bytes": 153330
+    },
+    "eval_split_b_heldout": {
+      "path": "verification/gpu-lower/hw44-heldout-paraphrased-50.json",
+      "tasks": 50,
+      "families": "F01..F10 (10 independent semantic families x 5 tasks/family, 1 per tier T1..T5)",
+      "prompt_field": "spec_english_paraphrase",
+      "sha256": "13b2e7c2e00d6e246342f951cb4d91b87b67e9d08b53b5dd85afdaccfc7dd71b",
+      "bytes": 89907
+    }
+  },
+  "shared_grammar": {
+    "ops": [
+      "i64.add",
+      "i64.sub",
+      "i64.mul",
+      "i64.neg",
+      "i64.xor",
+      "i64.and",
+      "i64.or",
+      "i64.shl",
+      "i64.shr",
+      "i64.lt",
+      "i64.eq",
+      "if"
+    ],
+    "constants": [0, 1, 2, 3, 4, 5, 7, 8, 11, 13, 16, 26, 31, 64, 255, 1024, 65536],
+    "semantics_note": "Total poison-free 64-bit wrapping two's-complement arithmetic; i64.shl and logical unsigned i64.shr mask shift amount by (b & 63)."
+  },
+  "experimental_matrix": {
+    "models": [
+      {
+        "id": "rwkv7-1.5b",
+        "hf_id": "fla-hub/RWKV7-G1j-1.5B-20260831",
+        "architecture": "recurrent_rwkv7_wkv",
+        "params_b": 1.5,
+        "kv_cache": "none_constant_state",
+        "n_layer": 24,
+        "n_embd": 2048,
+        "head_dim": 64
+      },
+      {
+        "id": "rwkv7-2.9b",
+        "hf_id": "fla-hub/RWKV7-G1j-2.9B-20260831",
+        "architecture": "recurrent_rwkv7_wkv",
+        "params_b": 2.9,
+        "kv_cache": "none_constant_state",
+        "n_layer": 32,
+        "n_embd": 2560,
+        "head_dim": 64
+      },
+      {
+        "id": "rwkv7-7.2b",
+        "hf_id": "fla-hub/RWKV7-G1j-7.2B-20260831",
+        "architecture": "recurrent_rwkv7_wkv",
+        "params_b": 7.2,
+        "kv_cache": "none_constant_state",
+        "n_layer": 32,
+        "n_embd": 4096,
+        "head_dim": 64
+      },
+      {
+        "id": "qwen3-8b",
+        "hf_id": "Qwen/Qwen3-8B",
+        "architecture": "transformer_gqa_kv_cache",
+        "params_b": 8.2,
+        "kv_cache": "linear_o_b_l",
+        "role": "matched_scale_transformer_control"
+      }
+    ],
+    "regimes": [
+      {
+        "id": "frozen",
+        "description": "Zero-shot / base weights with Best-of-N + Alive2 CEGIS within 120s equal wall-clock budget."
+      },
+      {
+        "id": "lora_sft",
+        "description": "Matched-hyperparameter LoRA SFT (r=16, alpha=32, dropout=0.05, 3 epochs, cosine LR=2e-4, bf16, seed=46) trained strictly on hw46-dev-corpus-300.json (300 direct codegen + 100 real Alive2 CEGIS repair traces = 400 examples, 0% overlap with eval splits) + Best-of-N + Alive2 CEGIS within 120s."
+      },
+      {
+        "id": "lora_sft_plus_cegis_ei",
+        "description": "LoRA SFT followed by 1-2 rounds of Expert Iteration (EI) strictly on DEV-only Alive2-verified rollouts & CEGIS repairs (zero eval-split leakage) + Best-of-N + Alive2 CEGIS within 120s."
+      }
+    ],
+    "reference_baselines_hw44": {
+      "receipt_path": "verification/gpu-lower/receipts/hw44-dominance-receipt.json",
+      "arm1_unguided_cegis": { "solved": 42, "total": 150, "pct": 28.0 },
+      "armK_keyword_cegis": { "solved": 62, "total": 150, "pct": 41.33 },
+      "arm3b_frontier_weights_cegis": { "solved": 66, "total": 150, "pct": 44.0 },
+      "armO_oracle_cegis": { "solved": 75, "total": 150, "pct": 50.0 },
+      "arm4_frontier_codegen_cegis": {
+        "model": "underclass/gpt-6.2-astra",
+        "solved": 150,
+        "total": 150,
+        "pct": 100.0,
+        "median_wall_ms": 38887.03,
+        "mean_wall_ms": 40204.1
+      }
+    }
+  },
+  "evaluation_protocol": {
+    "common_total_wall_budget_ms": 120000,
+    "clock_accounting": "Every model x regime charges total_wall_ms = infer_ms + verify_ms across ALL Best-of-N samples and ALL CEGIS repair rounds (lowering, LLVM 21 opt -O3, Alive2 v21.0, llc -O2, clang -O2, native execution). Post-hoc llvm-mca -mcpu=znver4 is outside synthesis budget.",
+    "anytime_deadlines_ms": [2000, 30000, 120000],
+    "primary_endpoint": "verified_coverage_at_120000ms",
+    "secondary_endpoints": [
+      "verified_solves_per_wall_sec",
+      "split_b_heldout_family_clustered_coverage",
+      "stratified_accuracy_by_op_count",
+      "stratified_accuracy_by_peak_live_vars",
+      "t6_13_20_ops_length_cliff_delta_pp",
+      "llvm_mca_znver4_code_quality"
+    ],
+    "best_of_n_default": 8,
+    "max_cegis_rounds": 3,
+    "stratification_buckets": {
+      "op_count": ["1-2_ops", "3-4_ops", "5-6_ops", "7-8_ops", "9-12_ops", "13-20_ops"],
+      "peak_live_vars": ["1-2_live", "3_live", "4-5_live", "6-8_live"]
+    },
+    "statistical_tests": {
+      "paired_comparisons": "Exact two-sided McNemar test on matched task pairs at 120s primary endpoint.",
+      "split_b_clustered_ci": "Deterministic seeded (0x48573436) 10,000-resample family_id-clustered bootstrap 95% CIs on Split B (10 families x 5 tasks).",
+      "overall_ci": "Wilson 95% binomial CIs on combined 150-task eval and per-bucket stratifications."
+    }
+  },
+  "preregistered_decision_rules": {
+    "h1_scaling_curve_rwkv7": {
+      "hypothesis": "Scaling RWKV-7 from 1.5B -> 2.9B -> 7.2B under identical 0%-overlap LoRA SFT + Alive2 CEGIS yields monotonic coverage gains and cleanly surpasses non-frontier baselines (Arm K regex 62/150 and Arm O oracle 75/150).",
+      "pass_rule": "RWKV7-7.2B >= RWKV7-2.9B > RWKV7-1.5B on 150-task verified coverage @ 120s, AND RWKV7-7.2B beats Arm K (62/150) and Arm O (75/150) with McNemar p < 0.01, achieving >= 80.0% (>= 120/150) combined coverage and >= 70.0% (>= 35/50) Split B paraphrased coverage.",
+      "kill_rule": "Kill the local RWKV-7 scale-up claim if RWKV7-7.2B (lora_sft_plus_cegis_ei) fails to exceed 75/150 (50.0%, Arm O oracle ceiling) OR shows < 5 pp gain from 1.5B to 7.2B."
+    },
+    "h2_architecture_length_cliff_rwkv7_vs_qwen3": {
+      "hypothesis": "Fable 5.2 & Astra 6.2 recurrent-state recall test: compare RWKV7-7.2B (fixed WKV state) against matched-scale Qwen3-8B (full KV-cache Transformer) stratified by op count (1-2 .. 13-20 ops) and peak live-value count (1-2 .. 6-8 live vars) under identical LoRA SFT and equal 120s wall-clock budget.",
+      "kill_rule_length_cliff": "KILL the recurrent-architecture parity claim if Qwen3-8B exceeds RWKV7-7.2B by > 10.0 percentage points (> 10 pp) on 13-20 op tasks (T6) OR on 6-8 peak-live-variable tasks under identical lora_sft adaptation and 120s wall-clock budget.",
+      "pass_rule_parity_or_throughput": "PASS if RWKV7-7.2B stays within <= 10.0 pp of Qwen3-8B on 13-20 op tasks AND achieves either (a) non-inferiority (within <= 3.33 pp / <= 5 tasks) or superiority on 150-task verified coverage @ 120s, OR (b) >= 1.5x higher verified_solves_per_wall_sec via constant-memory batched B=64 state-forking without losing > 5.0 pp overall verified coverage."
+    },
+    "h3_zero_leakage_integrity_gate": {
+      "rule": "Any training or evaluation run with SHA-256 mismatch on dev_train / eval_split_a_frozen / eval_split_b_heldout, or with > 0 behavioral overlap between train and eval splits, is automatically INVALIDATED."
+    }
+  }
+}
