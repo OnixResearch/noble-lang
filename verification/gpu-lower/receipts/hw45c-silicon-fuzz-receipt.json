@@ -1,7 +1,7 @@
 {
   "schema": "noble-hw45c-silicon-fuzz-receipt/v1",
   "milestone": "GPU-HW-45C-1",
-  "generated_at_utc": "2026-11-30T21:41:19.011Z",
+  "generated_at_utc": "2026-11-30T21:52:20.605Z",
   "status": "PASS",
   "host_silicon": {
     "arch": "x64",
@@ -13,22 +13,22 @@
     "clang": "clang version 21.1.8",
     "llvm_objdump": "LLVM (http://llvm.org/):   LLVM version 21.1.8",
     "lean": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
-    "x86_64_sem_sha256": "2935906e56188679c13a975c82fe390d512e0ec77002c9bd460e40a47cd92d56",
+    "x86_64_sem_sha256": "1772c3c37382c72f4a88059ce0fd618b481f4ac2acf3cd995bcb9abc5239c0ea",
     "noble_ssa_sem_sha256": "fb8cb7cb1a2aa7feb2f3f97e2b85c2b7b1da33b6c301164b8fd714236ec0347b"
   },
   "summary": {
     "total_silicon_vs_lean_checks": 16020,
     "unique_machine_code_snippets": 353,
     "mismatches": 0,
-    "defined_flag_bit_checks": 59437,
+    "defined_flag_bit_checks": 60157,
     "poison_flags_verified": {
-      "zf": 552,
-      "sf": 552,
-      "of": 3221,
+      "zf": 360,
+      "sf": 360,
+      "of": 2885,
       "cf": 318
     },
     "llvm_objdump_decoded_snippets": 353,
-    "llvm_objdump_decoded_instructions": 1229,
+    "llvm_objdump_decoded_instructions": 1327,
     "llvm_objdump_decode_length_mismatches": 0,
     "crossover_corpus_o3_functions_tested": 45,
     "crossover_corpus_expected_output_checks": 540,
@@ -94,7 +94,7 @@
       "unique_snippets": 45,
       "checks": 2160,
       "mismatches": 0,
-      "poison_flags_observed": 720
+      "poison_flags_observed": 0
     }
   },
   "llvm_o3_crossover_tasks_tested": [
@@ -222,10 +222,10 @@
     }
   ],
   "timings_ms": {
-    "olean_compile_ms": 5218,
-    "silicon_c_compile_and_exec_ms": 125,
-    "lean_eval_oracle_ms": 2534,
-    "total_ms": 8853
+    "olean_compile_ms": 5086,
+    "silicon_c_compile_and_exec_ms": 124,
+    "lean_eval_oracle_ms": 2523,
+    "total_ms": 8721
   },
   "sample_mismatches": [],
   "sample_decode_mismatches": []

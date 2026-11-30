@@ -3578,6 +3578,7 @@ mod tests {
         elf
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_phdr(
         out: &mut Vec<u8>,
         p_type: u32,
