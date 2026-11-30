@@ -1,27 +1,39 @@
 import Lean
 import Std.Tactic.BVDecide
+import NobleSsaSem
 
 /-!
-# Formal x86_64 Machine-Byte Decoder & System V AMD64 Semantics (`GPU-HW-45A`)
+# Formal x86_64 Machine-Byte Decoder & System V AMD64 Semantics (`GPU-HW-45C`)
 
 Real raw x86_64 `.text` machine-byte decoder (`decodeAll`, `decodeProgram`) and
-total `BitVec 64` System V AMD64 execution semantics (`execInstr`, `execX86Bytes`)
-for end-to-end Binary Translation Validation (BTV) via Lean 4.35 `bv_decide`.
+fail-closed `BitVec 64` System V AMD64 execution semantics (`execInstr`, `execX86Abi`,
+`abiRefines`, `execX86Bytes`) for end-to-end Binary Translation Validation (BTV) via
+Lean 4.35 `bv_decide`.
 
-## Calling Convention (System V AMD64)
-- Arguments: `RDI = a`, `RSI = b`, `RDX = c`, `RCX = d`
-- Return value: `RAX` upon executing `ret` (`0xC3`)
-- Registers tracked: all 16 64-bit GPRs (`RAX..R15`), plus 8-bit high-byte
-  subregisters (`AH, CH, DH, BH`) when no REX prefix is present.
-- Flags tracked: `ZF, SF, OF, CF : Bool` with exact Intel SDM semantics.
-- Fail-closed decoder: any unmodeled opcode, addressing mode, parity condition
-  code, or out-of-bounds jump target returns `none`.
-
-## Reduction Architecture
-All decoder/executor branching uses `Bool.cond` (and `match` on `Bool`) with pure
-`Nat` byte decoding (`UInt8.toNat`) and zero `Decidable` `ite` instances, so
-`dsimp` reduces `execX86Bytes` on any concrete `.text` byte sequence via zero-overhead
-definitional reduction directly to a pure `BitVec 64` term ready for `bv_decide`!
+## Hardened Calling Convention & Poison Semantics (System V AMD64)
+- **Full quantified initial state (`AbiInitState`)**: quantifies over ALL non-constant
+  ABI inputs: arguments (`RDI, RSI, RDX, RCX`), arbitrary caller-saved garbage
+  (`RAX, R8..R11`), callee-saved registers (`RBX, RBP, R12..R15`), caller stack pointer
+  & return address (`RSP, retAddr`), and arbitrary initial flags (`ZF, SF, OF, CF : Option Bool`).
+- **Intel SDM poison flags (`Option Bool`)**: architecturally undefined flags (`none`)
+  are propagated strictly:
+  - Shifts (`shl`, `shr`, `sar`) & rotates (`rol`, `ror`): count == `0` preserves all flags;
+    count == `1` defines `OF := some ...`; count > `1` poisons **`OF := none`** (and 16-bit
+    shifts with count > `16` poison **`CF := none`**).
+  - `imul` (2-op `0F AF`, 3-op `6B`/`69`): poisons **`ZF := none`**, **`SF := none`**,
+    defines `CF := some ov`, `OF := some ov`.
+  - `inc`/`dec`: preserves `CF` unchanged, defines `ZF/SF/OF := some ...`.
+  - Fail-closed poison read: if `cmovcc`, `setcc`, or `jcc` reads any `none` flag,
+    execution returns `none`.
+- **Exact callee-save stack frames & `ret` discipline**:
+  - `push` decrements `RSP` by 8 and pushes onto the frame stack (fails closed if depth >= 64
+    or `RSP` was corrupted).
+  - `pop` fails closed on empty frame stack (forbidding caller-stack underflow); otherwise
+    pops into `dst` and increments `RSP` by 8.
+  - `ret` (`0xC3`) succeeds ONLY if the frame stack is empty and `RSP` is uncorrupted,
+    popping `retAddr` cleanly into `retPc` and advancing `RSP' := RSP + 8`.
+- **Fail-closed decoder**: any unmodeled opcode, prefix, addressing mode, parity
+  condition code, or out-of-bounds jump target returns `none`.
 -/
 
 namespace X86_64Sem
@@ -112,7 +124,7 @@ inductive X86Instr where
   | movzx8   (dst : Reg) (src : Reg8)
   | movzx16  (dst src : Reg)
   | movsx8   (sz : OpSize) (dst : Reg) (src : Reg8)
-  | movsx16  (sz : OpSize) (dst src : Reg)
+  | movsx16  (sz : OpSize) (dst : Reg) (src : Reg)
   | movsxd   (dst src : Reg)
   | lea      (sz : OpSize) (dst : Reg) (ea : LeaAddr)
   | aluRR    (sz : OpSize) (op : AluOp) (dst src : Reg)
@@ -149,44 +161,101 @@ structure DecodedInstr where
   instr  : X86Instr
   deriving Repr, DecidableEq
 
-/-- Architectural condition flags (`ZF`, `SF`, `OF`, `CF`). -/
+/-- Architectural condition flags (`ZF`, `SF`, `OF`, `CF`).
+`none` represents an architecturally undefined (poison) flag per Intel SDM; reading
+a `none` flag in `cmovcc`, `setcc`, or `jcc` fails closed (`none`). -/
 structure Flags where
-  zf : Bool
-  sf : Bool
-  of : Bool
-  cf : Bool
+  zf : Option Bool
+  sf : Option Bool
+  of : Option Bool
+  cf : Option Bool
   deriving Repr, DecidableEq
 
-/-- Architectural machine state for register/flag/callee-save-stack execution. -/
-structure State where
+/-- Universally quantified System V AMD64 calling-convention initial state.
+Quantifies over ALL non-constant ABI inputs with zero convenient zero-initialization. -/
+structure AbiInitState where
+  rdi     : BitVec 64
+  rsi     : BitVec 64
+  rdx     : BitVec 64
+  rcx     : BitVec 64
+  rax0    : BitVec 64
+  r8_0    : BitVec 64
+  r9_0    : BitVec 64
+  r10_0   : BitVec 64
+  r11_0   : BitVec 64
+  rbx0    : BitVec 64
+  rbp0    : BitVec 64
+  r12_0   : BitVec 64
+  r13_0   : BitVec 64
+  r14_0   : BitVec 64
+  r15_0   : BitVec 64
+  rsp0    : BitVec 64
+  retAddr : BitVec 64
+  zf0     : Option Bool
+  sf0     : Option Bool
+  of0     : Option Bool
+  cf0     : Option Bool
+  deriving Repr, DecidableEq
+
+/-- Observable System V AMD64 post-execution state upon cleanly returning via `ret` (`0xC3`). -/
+structure AbiPostState where
   rax   : BitVec 64
-  rcx   : BitVec 64
-  rdx   : BitVec 64
   rbx   : BitVec 64
-  rsp   : BitVec 64
   rbp   : BitVec 64
-  rsi   : BitVec 64
-  rdi   : BitVec 64
-  r8    : BitVec 64
-  r9    : BitVec 64
-  r10   : BitVec 64
-  r11   : BitVec 64
   r12   : BitVec 64
   r13   : BitVec 64
   r14   : BitVec 64
   r15   : BitVec 64
+  rsp   : BitVec 64
+  retPc : BitVec 64
   flags : Flags
-  stack : List (BitVec 64)
   deriving Repr, DecidableEq
 
-/-- System V AMD64 initial machine state: `RDI=a, RSI=b, RDX=c, RCX=d`. -/
+/-- Architectural machine state for register/flag/callee-save-stack execution. -/
+structure State where
+  rax      : BitVec 64
+  rcx      : BitVec 64
+  rdx      : BitVec 64
+  rbx      : BitVec 64
+  rsp      : BitVec 64
+  rbp      : BitVec 64
+  rsi      : BitVec 64
+  rdi      : BitVec 64
+  r8       : BitVec 64
+  r9       : BitVec 64
+  r10      : BitVec 64
+  r11      : BitVec 64
+  r12      : BitVec 64
+  r13      : BitVec 64
+  r14      : BitVec 64
+  r15      : BitVec 64
+  flags    : Flags
+  stack    : List (BitVec 64)
+  rspDirty : Bool
+  deriving Repr, DecidableEq
+
+/-- Initialize architectural `State` from a universally quantified `AbiInitState`. -/
+@[simp] def initStateFromAbi (init : AbiInitState) : State :=
+  { rax := init.rax0, rcx := init.rcx, rdx := init.rdx, rbx := init.rbx0,
+    rsp := init.rsp0, rbp := init.rbp0, rsi := init.rsi, rdi := init.rdi,
+    r8  := init.r8_0, r9  := init.r9_0, r10 := init.r10_0, r11 := init.r11_0,
+    r12 := init.r12_0, r13 := init.r13_0, r14 := init.r14_0, r15 := init.r15_0,
+    flags := { zf := init.zf0, sf := init.sf0, of := init.of0, cf := init.cf0 },
+    stack := [],
+    rspDirty := false }
+
+/-- Convenience concrete `AbiInitState` with zeroed non-argument registers and `none`
+(poison) initial flags; used by legacy 4-argument `execX86Bytes`. -/
+@[simp] def defaultAbiInit (a b c d : BitVec 64) : AbiInitState :=
+  { rdi := a, rsi := b, rdx := c, rcx := d,
+    rax0 := 0#64, r8_0 := 0#64, r9_0 := 0#64, r10_0 := 0#64, r11_0 := 0#64,
+    rbx0 := 0#64, rbp0 := 0#64, r12_0 := 0#64, r13_0 := 0#64, r14_0 := 0#64, r15_0 := 0#64,
+    rsp0 := 0#64, retAddr := 0#64,
+    zf0 := none, sf0 := none, of0 := none, cf0 := none }
+
+/-- Legacy System V AMD64 initial machine state: `RDI=a, RSI=b, RDX=c, RCX=d`, poison flags. -/
 @[simp] def initState (a b c d : BitVec 64) : State :=
-  { rax := 0#64, rcx := d, rdx := c, rbx := 0#64,
-    rsp := 0#64, rbp := 0#64, rsi := b, rdi := a,
-    r8  := 0#64, r9  := 0#64, r10 := 0#64, r11 := 0#64,
-    r12 := 0#64, r13 := 0#64, r14 := 0#64, r15 := 0#64,
-    flags := { zf := false, sf := false, of := false, cf := false },
-    stack := [] }
+  initStateFromAbi (defaultAbiInit a b c d)
 
 /-! ## Register Accessors (64-bit, 32-bit zero-extending, 16-bit, 8-bit lo/hi) -/
 
@@ -196,11 +265,14 @@ structure State where
   | .r8  => st.r8  | .r9  => st.r9  | .r10 => st.r10 | .r11 => st.r11
   | .r12 => st.r12 | .r13 => st.r13 | .r14 => st.r14 | .r15 => st.r15
 
+/-- Write a 64-bit GPR. Direct writes to `RSP` outside balanced `push`/`pop` mark
+`rspDirty := true` so subsequent stack ops / `ret` fail closed. -/
 @[simp] def setReg64 (st : State) (r : Reg) (v : BitVec 64) : State :=
   match r with
   | .rax => { st with rax := v } | .rcx => { st with rcx := v }
   | .rdx => { st with rdx := v } | .rbx => { st with rbx := v }
-  | .rsp => { st with rsp := v } | .rbp => { st with rbp := v }
+  | .rsp => { st with rsp := v, rspDirty := true }
+  | .rbp => { st with rbp := v }
   | .rsi => { st with rsi := v } | .rdi => { st with rdi := v }
   | .r8  => { st with r8  := v } | .r9  => { st with r9  := v }
   | .r10 => { st with r10 := v } | .r11 => { st with r11 := v }
@@ -233,44 +305,52 @@ structure State where
   | .hi reg =>
       setReg64 st reg ((getReg64 st reg &&& 0xFFFFFFFFFFFF00FF#64) ||| (BitVec.zeroExtend 64 v <<< 8#64))
 
-/-! ## Flag & Condition-Code Semantics -/
+/-! ## Flag & Condition-Code Semantics (Fail-Closed on Poison `none`) -/
 
-@[simp] def evalCond (cc : CondCode) (f : Flags) : Bool :=
+/-- Conditional select on `Option`, keeping `some` outermost whenever both branches are defined. -/
+@[simp] def optCond {α : Type} (c : Bool) (t e : Option α) : Option α :=
+  match t, e with
+  | some a, some b => some (cond c a b)
+  | _, _ => cond c t e
+
+/-- Evaluate an x86_64 condition code against `Flags`.
+Fails closed returning `none` if ANY flag inspected by `cc` is `none` (poison). -/
+@[simp] def evalCond (cc : CondCode) (f : Flags) : Option Bool :=
   match cc with
   | .o  => f.of
-  | .no => !f.of
+  | .no => match f.of with | some v => some (!v) | none => none
   | .b  => f.cf
-  | .ae => !f.cf
+  | .ae => match f.cf with | some v => some (!v) | none => none
   | .e  => f.zf
-  | .ne => !f.zf
-  | .be => f.cf || f.zf
-  | .a  => !f.cf && !f.zf
+  | .ne => match f.zf with | some v => some (!v) | none => none
+  | .be => match f.cf, f.zf with | some c, some z => some (c || z) | _, _ => none
+  | .a  => match f.cf, f.zf with | some c, some z => some (!c && !z) | _, _ => none
   | .s  => f.sf
-  | .ns => !f.sf
-  | .l  => f.sf != f.of
-  | .ge => f.sf == f.of
-  | .le => f.zf || (f.sf != f.of)
-  | .g  => !f.zf && (f.sf == f.of)
+  | .ns => match f.sf with | some v => some (!v) | none => none
+  | .l  => match f.sf, f.of with | some s, some o => some (s != o) | _, _ => none
+  | .ge => match f.sf, f.of with | some s, some o => some (s == o) | _, _ => none
+  | .le => match f.zf, f.sf, f.of with | some z, some s, some o => some (z || (s != o)) | _, _, _ => none
+  | .g  => match f.zf, f.sf, f.of with | some z, some s, some o => some (!z && (s == o)) | _, _, _ => none
 
 @[simp] def addFlags {w : Nat} (a b : BitVec w) : Flags :=
   let res := a + b
-  { zf := res == 0#w
-    sf := res.msb
-    of := (a.msb == b.msb) && (res.msb != a.msb)
-    cf := BitVec.ult res a }
+  { zf := some (res == 0#w)
+    sf := some res.msb
+    of := some ((a.msb == b.msb) && (res.msb != a.msb))
+    cf := some (BitVec.ult res a) }
 
 @[simp] def subFlags {w : Nat} (a b : BitVec w) : Flags :=
   let res := a - b
-  { zf := res == 0#w
-    sf := res.msb
-    of := (a.msb != b.msb) && (res.msb != a.msb)
-    cf := BitVec.ult a b }
+  { zf := some (res == 0#w)
+    sf := some res.msb
+    of := some ((a.msb != b.msb) && (res.msb != a.msb))
+    cf := some (BitVec.ult a b) }
 
 @[simp] def logicFlags {w : Nat} (res : BitVec w) : Flags :=
-  { zf := res == 0#w
-    sf := res.msb
-    of := false
-    cf := false }
+  { zf := some (res == 0#w)
+    sf := some res.msb
+    of := some false
+    cf := some false }
 
 @[simp] def aluEval {w : Nat} (op : AluOp) (a b : BitVec w) : BitVec w × Flags :=
   match op with
@@ -303,265 +383,470 @@ structure State where
       | none   => 0#64
       | some d => d
 
-/-! ## Shift / Rotate Semantics -/
+/-! ## Shift / Rotate Semantics (Intel SDM Exact Poison Rules) -/
 
 @[simp] def execShift64 (op : ShiftOp) (v : BitVec 64) (cnt : ShiftCount) (st : State) :
     BitVec 64 × Flags :=
-  let c : BitVec 64 := match cnt with
-    | .imm k => BitVec.ofNat 64 (Nat.mod k 64)
-    | .cl    => getReg64 st .rcx &&& 63#64
-  match op with
-  | .shl =>
-      let r := v <<< c
-      let cf := (v >>> (64#64 - c)).getLsbD 0
-      let of := cond (c == 1#64) (r.msb != cf) st.flags.of
-      let fl := cond (c == 0#64) st.flags { zf := r == 0#64, sf := r.msb, of := of, cf := cf }
-      (r, fl)
-  | .shr =>
-      let r := v >>> c
-      let cf := (v >>> (c - 1#64)).getLsbD 0
-      let of := cond (c == 1#64) v.msb st.flags.of
-      let fl := cond (c == 0#64) st.flags { zf := r == 0#64, sf := r.msb, of := of, cf := cf }
-      (r, fl)
-  | .sar =>
-      let r := BitVec.sshiftRight' v c
-      let cf := (v >>> (c - 1#64)).getLsbD 0
-      let of := cond (c == 1#64) false st.flags.of
-      let fl := cond (c == 0#64) st.flags { zf := r == 0#64, sf := r.msb, of := of, cf := cf }
-      (r, fl)
-  | .rol =>
-      let r := match cnt with
-        | .imm k => BitVec.rotateLeft v (Nat.mod k 64)
-        | .cl    => cond (c == 0#64) v ((v <<< c) ||| (v >>> (64#64 - c)))
-      let cf := r.getLsbD 0
-      let of := cond (c == 1#64) (r.msb != cf) st.flags.of
-      let fl := cond (c == 0#64) st.flags { st.flags with of := of, cf := cf }
-      (r, fl)
-  | .ror =>
-      let r := match cnt with
-        | .imm k => BitVec.rotateRight v (Nat.mod k 64)
-        | .cl    => cond (c == 0#64) v ((v >>> c) ||| (v <<< (64#64 - c)))
-      let cf := r.msb
-      let of := cond (c == 1#64) (r.msb != r.getLsbD 62) st.flags.of
-      let fl := cond (c == 0#64) st.flags { st.flags with of := of, cf := cf }
-      (r, fl)
+  match cnt with
+  | .imm k =>
+      let m := Nat.mod k 64
+      match m with
+      | 0 => (v, st.flags)
+      | 1 =>
+          match op with
+          | .shl =>
+              let r := v <<< 1#64
+              let cf := v.msb
+              (r, { zf := some (r == 0#64), sf := some r.msb, of := some (r.msb != cf), cf := some cf })
+          | .shr =>
+              let r := v >>> 1#64
+              let cf := v.getLsbD 0
+              (r, { zf := some (r == 0#64), sf := some r.msb, of := some v.msb, cf := some cf })
+          | .sar =>
+              let r := BitVec.sshiftRight' v 1#64
+              let cf := v.getLsbD 0
+              (r, { zf := some (r == 0#64), sf := some r.msb, of := some false, cf := some cf })
+          | .rol =>
+              let r := BitVec.rotateLeft v 1
+              let cf := r.getLsbD 0
+              (r, { st.flags with of := some (r.msb != cf), cf := some cf })
+          | .ror =>
+              let r := BitVec.rotateRight v 1
+              let cf := r.msb
+              (r, { st.flags with of := some (r.msb != r.getLsbD 62), cf := some cf })
+      | _ =>
+          let c := BitVec.ofNat 64 m
+          match op with
+          | .shl =>
+              let r := v <<< c
+              let cf := (v >>> (64#64 - c)).getLsbD 0
+              (r, { zf := some (r == 0#64), sf := some r.msb, of := none, cf := some cf })
+          | .shr =>
+              let r := v >>> c
+              let cf := (v >>> (c - 1#64)).getLsbD 0
+              (r, { zf := some (r == 0#64), sf := some r.msb, of := none, cf := some cf })
+          | .sar =>
+              let r := BitVec.sshiftRight' v c
+              let cf := (v >>> (c - 1#64)).getLsbD 0
+              (r, { zf := some (r == 0#64), sf := some r.msb, of := none, cf := some cf })
+          | .rol =>
+              let r := BitVec.rotateLeft v m
+              let cf := r.getLsbD 0
+              (r, { st.flags with of := none, cf := some cf })
+          | .ror =>
+              let r := BitVec.rotateRight v m
+              let cf := r.msb
+              (r, { st.flags with of := none, cf := some cf })
+  | .cl =>
+      let c : BitVec 64 := getReg64 st .rcx &&& 63#64
+      let isZero := c == 0#64
+      let isOne := c == 1#64
+      match op with
+      | .shl =>
+          let r := v <<< c
+          let cfBit := (v >>> (64#64 - c)).getLsbD 0
+          let of1 := r.msb != cfBit
+          let fl : Flags :=
+            { zf := optCond isZero st.flags.zf (some (r == 0#64))
+              sf := optCond isZero st.flags.sf (some r.msb)
+              of := optCond isZero st.flags.of (cond isOne (some of1) none)
+              cf := optCond isZero st.flags.cf (some cfBit) }
+          (r, fl)
+      | .shr =>
+          let r := v >>> c
+          let cfBit := (v >>> (c - 1#64)).getLsbD 0
+          let fl : Flags :=
+            { zf := optCond isZero st.flags.zf (some (r == 0#64))
+              sf := optCond isZero st.flags.sf (some r.msb)
+              of := optCond isZero st.flags.of (cond isOne (some v.msb) none)
+              cf := optCond isZero st.flags.cf (some cfBit) }
+          (r, fl)
+      | .sar =>
+          let r := BitVec.sshiftRight' v c
+          let cfBit := (v >>> (c - 1#64)).getLsbD 0
+          let fl : Flags :=
+            { zf := optCond isZero st.flags.zf (some (r == 0#64))
+              sf := optCond isZero st.flags.sf (some r.msb)
+              of := optCond isZero st.flags.of (cond isOne (some false) none)
+              cf := optCond isZero st.flags.cf (some cfBit) }
+          (r, fl)
+      | .rol =>
+          let r := cond isZero v ((v <<< c) ||| (v >>> (64#64 - c)))
+          let cfBit := r.getLsbD 0
+          let fl : Flags :=
+            { zf := st.flags.zf
+              sf := st.flags.sf
+              of := optCond isZero st.flags.of (cond isOne (some (r.msb != cfBit)) none)
+              cf := optCond isZero st.flags.cf (some cfBit) }
+          (r, fl)
+      | .ror =>
+          let r := cond isZero v ((v >>> c) ||| (v <<< (64#64 - c)))
+          let cfBit := r.msb
+          let fl : Flags :=
+            { zf := st.flags.zf
+              sf := st.flags.sf
+              of := optCond isZero st.flags.of (cond isOne (some (r.msb != r.getLsbD 62)) none)
+              cf := optCond isZero st.flags.cf (some cfBit) }
+          (r, fl)
 
 @[simp] def execShift32 (op : ShiftOp) (v : BitVec 32) (cnt : ShiftCount) (st : State) :
     BitVec 32 × Flags :=
-  let c : BitVec 32 := match cnt with
-    | .imm k => BitVec.ofNat 32 (Nat.mod k 32)
-    | .cl    => getReg32 st .rcx &&& 31#32
-  match op with
-  | .shl =>
-      let r := v <<< c
-      let cf := (v >>> (32#32 - c)).getLsbD 0
-      let of := cond (c == 1#32) (r.msb != cf) st.flags.of
-      let fl := cond (c == 0#32) st.flags { zf := r == 0#32, sf := r.msb, of := of, cf := cf }
-      (r, fl)
-  | .shr =>
-      let r := v >>> c
-      let cf := (v >>> (c - 1#32)).getLsbD 0
-      let of := cond (c == 1#32) v.msb st.flags.of
-      let fl := cond (c == 0#32) st.flags { zf := r == 0#32, sf := r.msb, of := of, cf := cf }
-      (r, fl)
-  | .sar =>
-      let r := BitVec.sshiftRight' v c
-      let cf := (v >>> (c - 1#32)).getLsbD 0
-      let of := cond (c == 1#32) false st.flags.of
-      let fl := cond (c == 0#32) st.flags { zf := r == 0#32, sf := r.msb, of := of, cf := cf }
-      (r, fl)
-  | .rol =>
-      let r := match cnt with
-        | .imm k => BitVec.rotateLeft v (Nat.mod k 32)
-        | .cl    => cond (c == 0#32) v ((v <<< c) ||| (v >>> (32#32 - c)))
-      let cf := r.getLsbD 0
-      let of := cond (c == 1#32) (r.msb != cf) st.flags.of
-      let fl := cond (c == 0#32) st.flags { st.flags with of := of, cf := cf }
-      (r, fl)
-  | .ror =>
-      let r := match cnt with
-        | .imm k => BitVec.rotateRight v (Nat.mod k 32)
-        | .cl    => cond (c == 0#32) v ((v >>> c) ||| (v <<< (32#32 - c)))
-      let cf := r.msb
-      let of := cond (c == 1#32) (r.msb != r.getLsbD 30) st.flags.of
-      let fl := cond (c == 0#32) st.flags { st.flags with of := of, cf := cf }
-      (r, fl)
+  match cnt with
+  | .imm k =>
+      let m := Nat.mod k 32
+      match m with
+      | 0 => (v, st.flags)
+      | 1 =>
+          match op with
+          | .shl =>
+              let r := v <<< 1#32
+              let cf := v.msb
+              (r, { zf := some (r == 0#32), sf := some r.msb, of := some (r.msb != cf), cf := some cf })
+          | .shr =>
+              let r := v >>> 1#32
+              let cf := v.getLsbD 0
+              (r, { zf := some (r == 0#32), sf := some r.msb, of := some v.msb, cf := some cf })
+          | .sar =>
+              let r := BitVec.sshiftRight' v 1#32
+              let cf := v.getLsbD 0
+              (r, { zf := some (r == 0#32), sf := some r.msb, of := some false, cf := some cf })
+          | .rol =>
+              let r := BitVec.rotateLeft v 1
+              let cf := r.getLsbD 0
+              (r, { st.flags with of := some (r.msb != cf), cf := some cf })
+          | .ror =>
+              let r := BitVec.rotateRight v 1
+              let cf := r.msb
+              (r, { st.flags with of := some (r.msb != r.getLsbD 30), cf := some cf })
+      | _ =>
+          let c := BitVec.ofNat 32 m
+          match op with
+          | .shl =>
+              let r := v <<< c
+              let cf := (v >>> (32#32 - c)).getLsbD 0
+              (r, { zf := some (r == 0#32), sf := some r.msb, of := none, cf := some cf })
+          | .shr =>
+              let r := v >>> c
+              let cf := (v >>> (c - 1#32)).getLsbD 0
+              (r, { zf := some (r == 0#32), sf := some r.msb, of := none, cf := some cf })
+          | .sar =>
+              let r := BitVec.sshiftRight' v c
+              let cf := (v >>> (c - 1#32)).getLsbD 0
+              (r, { zf := some (r == 0#32), sf := some r.msb, of := none, cf := some cf })
+          | .rol =>
+              let r := BitVec.rotateLeft v m
+              let cf := r.getLsbD 0
+              (r, { st.flags with of := none, cf := some cf })
+          | .ror =>
+              let r := BitVec.rotateRight v m
+              let cf := r.msb
+              (r, { st.flags with of := none, cf := some cf })
+  | .cl =>
+      let c : BitVec 32 := getReg32 st .rcx &&& 31#32
+      let isZero := c == 0#32
+      let isOne := c == 1#32
+      match op with
+      | .shl =>
+          let r := v <<< c
+          let cfBit := (v >>> (32#32 - c)).getLsbD 0
+          let of1 := r.msb != cfBit
+          let fl : Flags :=
+            { zf := optCond isZero st.flags.zf (some (r == 0#32))
+              sf := optCond isZero st.flags.sf (some r.msb)
+              of := optCond isZero st.flags.of (cond isOne (some of1) none)
+              cf := optCond isZero st.flags.cf (some cfBit) }
+          (r, fl)
+      | .shr =>
+          let r := v >>> c
+          let cfBit := (v >>> (c - 1#32)).getLsbD 0
+          let fl : Flags :=
+            { zf := optCond isZero st.flags.zf (some (r == 0#32))
+              sf := optCond isZero st.flags.sf (some r.msb)
+              of := optCond isZero st.flags.of (cond isOne (some v.msb) none)
+              cf := optCond isZero st.flags.cf (some cfBit) }
+          (r, fl)
+      | .sar =>
+          let r := BitVec.sshiftRight' v c
+          let cfBit := (v >>> (c - 1#32)).getLsbD 0
+          let fl : Flags :=
+            { zf := optCond isZero st.flags.zf (some (r == 0#32))
+              sf := optCond isZero st.flags.sf (some r.msb)
+              of := optCond isZero st.flags.of (cond isOne (some false) none)
+              cf := optCond isZero st.flags.cf (some cfBit) }
+          (r, fl)
+      | .rol =>
+          let r := cond isZero v ((v <<< c) ||| (v >>> (32#32 - c)))
+          let cfBit := r.getLsbD 0
+          let fl : Flags :=
+            { zf := st.flags.zf
+              sf := st.flags.sf
+              of := optCond isZero st.flags.of (cond isOne (some (r.msb != cfBit)) none)
+              cf := optCond isZero st.flags.cf (some cfBit) }
+          (r, fl)
+      | .ror =>
+          let r := cond isZero v ((v >>> c) ||| (v <<< (32#32 - c)))
+          let cfBit := r.msb
+          let fl : Flags :=
+            { zf := st.flags.zf
+              sf := st.flags.sf
+              of := optCond isZero st.flags.of (cond isOne (some (r.msb != r.getLsbD 30)) none)
+              cf := optCond isZero st.flags.cf (some cfBit) }
+          (r, fl)
 
 @[simp] def execShift16 (op : ShiftOp) (v : BitVec 16) (cnt : ShiftCount) (st : State) :
     BitVec 16 × Flags :=
-  let c : BitVec 16 := match cnt with
-    | .imm k => BitVec.ofNat 16 (Nat.mod k 32)
-    | .cl    => BitVec.extractLsb' 0 16 (getReg64 st .rcx) &&& 31#16
-  match op with
-  | .shl =>
-      let r := v <<< c
-      let cf := (v >>> (16#16 - c)).getLsbD 0
-      let of := cond (c == 1#16) (r.msb != cf) st.flags.of
-      let fl := cond (c == 0#16) st.flags { zf := r == 0#16, sf := r.msb, of := of, cf := cf }
-      (r, fl)
-  | .shr =>
-      let r := v >>> c
-      let cf := (v >>> (c - 1#16)).getLsbD 0
-      let of := cond (c == 1#16) v.msb st.flags.of
-      let fl := cond (c == 0#16) st.flags { zf := r == 0#16, sf := r.msb, of := of, cf := cf }
-      (r, fl)
-  | .sar =>
-      let r := BitVec.sshiftRight' v c
-      let cf := (v >>> (c - 1#16)).getLsbD 0
-      let of := cond (c == 1#16) false st.flags.of
-      let fl := cond (c == 0#16) st.flags { zf := r == 0#16, sf := r.msb, of := of, cf := cf }
-      (r, fl)
-  | .rol =>
-      let c16 := c &&& 15#16
-      let r := match cnt with
-        | .imm k => BitVec.rotateLeft v (Nat.mod k 16)
-        | .cl    => cond (c16 == 0#16) v ((v <<< c16) ||| (v >>> (16#16 - c16)))
-      let cf := r.getLsbD 0
-      let of := cond (c == 1#16) (r.msb != cf) st.flags.of
-      let fl := cond (c == 0#16) st.flags { st.flags with of := of, cf := cf }
-      (r, fl)
-  | .ror =>
-      let c16 := c &&& 15#16
-      let r := match cnt with
-        | .imm k => BitVec.rotateRight v (Nat.mod k 16)
-        | .cl    => cond (c16 == 0#16) v ((v >>> c16) ||| (v <<< (16#16 - c16)))
-      let cf := r.msb
-      let of := cond (c == 1#16) (r.msb != r.getLsbD 14) st.flags.of
-      let fl := cond (c == 0#16) st.flags { st.flags with of := of, cf := cf }
-      (r, fl)
+  match cnt with
+  | .imm k =>
+      let m := Nat.mod k 32
+      match m with
+      | 0 => (v, st.flags)
+      | 1 =>
+          match op with
+          | .shl =>
+              let r := v <<< 1#16
+              let cf := v.msb
+              (r, { zf := some (r == 0#16), sf := some r.msb, of := some (r.msb != cf), cf := some cf })
+          | .shr =>
+              let r := v >>> 1#16
+              let cf := v.getLsbD 0
+              (r, { zf := some (r == 0#16), sf := some r.msb, of := some v.msb, cf := some cf })
+          | .sar =>
+              let r := BitVec.sshiftRight' v 1#16
+              let cf := v.getLsbD 0
+              (r, { zf := some (r == 0#16), sf := some r.msb, of := some false, cf := some cf })
+          | .rol =>
+              let r := BitVec.rotateLeft v 1
+              let cf := r.getLsbD 0
+              (r, { st.flags with of := some (r.msb != cf), cf := some cf })
+          | .ror =>
+              let r := BitVec.rotateRight v 1
+              let cf := r.msb
+              (r, { st.flags with of := some (r.msb != r.getLsbD 14), cf := some cf })
+      | _ =>
+          let c := BitVec.ofNat 16 m
+          match op with
+          | .shl =>
+              let r := v <<< c
+              let cfOpt := if Nat.ble m 16 then some ((v >>> (16#16 - c)).getLsbD 0) else none
+              (r, { zf := some (r == 0#16), sf := some r.msb, of := none, cf := cfOpt })
+          | .shr =>
+              let r := v >>> c
+              let cfOpt := if Nat.ble m 16 then some ((v >>> (c - 1#16)).getLsbD 0) else none
+              (r, { zf := some (r == 0#16), sf := some r.msb, of := none, cf := cfOpt })
+          | .sar =>
+              let r := BitVec.sshiftRight' v c
+              let cfOpt := if Nat.ble m 16 then some ((v >>> (c - 1#16)).getLsbD 0) else none
+              (r, { zf := some (r == 0#16), sf := some r.msb, of := none, cf := cfOpt })
+          | .rol =>
+              let r := BitVec.rotateLeft v (Nat.mod m 16)
+              let cf := r.getLsbD 0
+              (r, { st.flags with of := none, cf := some cf })
+          | .ror =>
+              let r := BitVec.rotateRight v (Nat.mod m 16)
+              let cf := r.msb
+              (r, { st.flags with of := none, cf := some cf })
+  | .cl =>
+      let c : BitVec 16 := BitVec.extractLsb' 0 16 (getReg64 st .rcx) &&& 31#16
+      let isZero := c == 0#16
+      let isOne := c == 1#16
+      match op with
+      | .shl =>
+          let r := v <<< c
+          let cfBit := (v >>> (16#16 - c)).getLsbD 0
+          let of1 := r.msb != cfBit
+          let cfDef := cond (BitVec.ule c 16#16) (some cfBit) none
+          let fl : Flags :=
+            { zf := optCond isZero st.flags.zf (some (r == 0#16))
+              sf := optCond isZero st.flags.sf (some r.msb)
+              of := optCond isZero st.flags.of (cond isOne (some of1) none)
+              cf := optCond isZero st.flags.cf cfDef }
+          (r, fl)
+      | .shr =>
+          let r := v >>> c
+          let cfBit := (v >>> (c - 1#16)).getLsbD 0
+          let cfDef := cond (BitVec.ule c 16#16) (some cfBit) none
+          let fl : Flags :=
+            { zf := optCond isZero st.flags.zf (some (r == 0#16))
+              sf := optCond isZero st.flags.sf (some r.msb)
+              of := optCond isZero st.flags.of (cond isOne (some v.msb) none)
+              cf := optCond isZero st.flags.cf cfDef }
+          (r, fl)
+      | .sar =>
+          let r := BitVec.sshiftRight' v c
+          let cfBit := (v >>> (c - 1#16)).getLsbD 0
+          let cfDef := cond (BitVec.ule c 16#16) (some cfBit) none
+          let fl : Flags :=
+            { zf := optCond isZero st.flags.zf (some (r == 0#16))
+              sf := optCond isZero st.flags.sf (some r.msb)
+              of := optCond isZero st.flags.of (cond isOne (some false) none)
+              cf := optCond isZero st.flags.cf cfDef }
+          (r, fl)
+      | .rol =>
+          let c16 := c &&& 15#16
+          let r := cond (c16 == 0#16) v ((v <<< c16) ||| (v >>> (16#16 - c16)))
+          let cfBit := r.getLsbD 0
+          let fl : Flags :=
+            { zf := st.flags.zf
+              sf := st.flags.sf
+              of := optCond isZero st.flags.of (cond isOne (some (r.msb != cfBit)) none)
+              cf := optCond isZero st.flags.cf (some cfBit) }
+          (r, fl)
+      | .ror =>
+          let c16 := c &&& 15#16
+          let r := cond (c16 == 0#16) v ((v >>> c16) ||| (v <<< (16#16 - c16)))
+          let cfBit := r.msb
+          let fl : Flags :=
+            { zf := st.flags.zf
+              sf := st.flags.sf
+              of := optCond isZero st.flags.of (cond isOne (some (r.msb != r.getLsbD 14)) none)
+              cf := optCond isZero st.flags.cf (some cfBit) }
+          (r, fl)
 
-/-! ## Single-Instruction Execution Semantics -/
+/-! ## Single-Instruction Execution Semantics (Fail-Closed on Poison / Stack Faults) -/
 
-/-- Execute one non-control-flow instruction, returning the updated `State`. -/
-@[simp] def execInstr (st : State) (ins : X86Instr) : State :=
+/-- Execute one non-control-flow instruction, failing closed (`none`) if a conditional
+instruction reads a poison (`none`) flag or if a stack push/pop overflows/underflows. -/
+@[simp] def execInstr (st : State) (ins : X86Instr) : Option State :=
   match ins with
-  | .movRR .w64 dst src => setReg64 st dst (getReg64 st src)
-  | .movRR .w32 dst src => setReg32 st dst (getReg32 st src)
-  | .movImm .w64 dst imm => setReg64 st dst imm
-  | .movImm .w32 dst imm => setReg32 st dst (BitVec.extractLsb' 0 32 imm)
-  | .mov8RR dst src => setReg8 st dst (getReg8 st src)
-  | .mov8Imm dst imm => setReg8 st dst imm
-  | .movzx8 dst src => setReg64 st dst (BitVec.zeroExtend 64 (getReg8 st src))
-  | .movzx16 dst src => setReg64 st dst (BitVec.zeroExtend 64 (getReg16 st src))
-  | .movsx8 .w64 dst src => setReg64 st dst (BitVec.signExtend 64 (getReg8 st src))
-  | .movsx8 .w32 dst src => setReg32 st dst (BitVec.signExtend 32 (getReg8 st src))
-  | .movsx16 .w64 dst src => setReg64 st dst (BitVec.signExtend 64 (getReg16 st src))
-  | .movsx16 .w32 dst src => setReg32 st dst (BitVec.signExtend 32 (getReg16 st src))
-  | .movsxd dst src => setReg64 st dst (BitVec.signExtend 64 (getReg32 st src))
-  | .lea .w64 dst ea => setReg64 st dst (evalLeaAddr st ea)
-  | .lea .w32 dst ea => setReg32 st dst (BitVec.extractLsb' 0 32 (evalLeaAddr st ea))
+  | .movRR .w64 dst src => some (setReg64 st dst (getReg64 st src))
+  | .movRR .w32 dst src => some (setReg32 st dst (getReg32 st src))
+  | .movImm .w64 dst imm => some (setReg64 st dst imm)
+  | .movImm .w32 dst imm => some (setReg32 st dst (BitVec.extractLsb' 0 32 imm))
+  | .mov8RR dst src => some (setReg8 st dst (getReg8 st src))
+  | .mov8Imm dst imm => some (setReg8 st dst imm)
+  | .movzx8 dst src => some (setReg64 st dst (BitVec.zeroExtend 64 (getReg8 st src)))
+  | .movzx16 dst src => some (setReg64 st dst (BitVec.zeroExtend 64 (getReg16 st src)))
+  | .movsx8 .w64 dst src => some (setReg64 st dst (BitVec.signExtend 64 (getReg8 st src)))
+  | .movsx8 .w32 dst src => some (setReg32 st dst (BitVec.signExtend 32 (getReg8 st src)))
+  | .movsx16 .w64 dst src => some (setReg64 st dst (BitVec.signExtend 64 (getReg16 st src)))
+  | .movsx16 .w32 dst src => some (setReg32 st dst (BitVec.signExtend 32 (getReg16 st src)))
+  | .movsxd dst src => some (setReg64 st dst (BitVec.signExtend 64 (getReg32 st src)))
+  | .lea .w64 dst ea => some (setReg64 st dst (evalLeaAddr st ea))
+  | .lea .w32 dst ea => some (setReg32 st dst (BitVec.extractLsb' 0 32 (evalLeaAddr st ea)))
   | .aluRR .w64 op dst src =>
       let (r, fl) := aluEval op (getReg64 st dst) (getReg64 st src)
       let st' := match op with | .cmp => st | _ => setReg64 st dst r
-      { st' with flags := fl }
+      some { st' with flags := fl }
   | .aluRR .w32 op dst src =>
       let (r, fl) := aluEval op (getReg32 st dst) (getReg32 st src)
       let st' := match op with | .cmp => st | _ => setReg32 st dst r
-      { st' with flags := fl }
+      some { st' with flags := fl }
   | .aluRI .w64 op dst imm =>
       let (r, fl) := aluEval op (getReg64 st dst) imm
       let st' := match op with | .cmp => st | _ => setReg64 st dst r
-      { st' with flags := fl }
+      some { st' with flags := fl }
   | .aluRI .w32 op dst imm =>
       let (r, fl) := aluEval op (getReg32 st dst) (BitVec.extractLsb' 0 32 imm)
       let st' := match op with | .cmp => st | _ => setReg32 st dst r
-      { st' with flags := fl }
+      some { st' with flags := fl }
   | .alu8RR op dst src =>
       let (r, fl) := aluEval op (getReg8 st dst) (getReg8 st src)
       let st' := match op with | .cmp => st | _ => setReg8 st dst r
-      { st' with flags := fl }
+      some { st' with flags := fl }
   | .alu8RI op dst imm =>
       let (r, fl) := aluEval op (getReg8 st dst) imm
       let st' := match op with | .cmp => st | _ => setReg8 st dst r
-      { st' with flags := fl }
+      some { st' with flags := fl }
   | .testRR .w64 lhs rhs =>
-      { st with flags := logicFlags (getReg64 st lhs &&& getReg64 st rhs) }
+      some { st with flags := logicFlags (getReg64 st lhs &&& getReg64 st rhs) }
   | .testRR .w32 lhs rhs =>
-      { st with flags := logicFlags (getReg32 st lhs &&& getReg32 st rhs) }
+      some { st with flags := logicFlags (getReg32 st lhs &&& getReg32 st rhs) }
   | .testRI .w64 lhs imm =>
-      { st with flags := logicFlags (getReg64 st lhs &&& imm) }
+      some { st with flags := logicFlags (getReg64 st lhs &&& imm) }
   | .testRI .w32 lhs imm =>
-      { st with flags := logicFlags (getReg32 st lhs &&& BitVec.extractLsb' 0 32 imm) }
+      some { st with flags := logicFlags (getReg32 st lhs &&& BitVec.extractLsb' 0 32 imm) }
   | .test8RR lhs rhs =>
-      { st with flags := logicFlags (getReg8 st lhs &&& getReg8 st rhs) }
+      some { st with flags := logicFlags (getReg8 st lhs &&& getReg8 st rhs) }
   | .test8RI lhs imm =>
-      { st with flags := logicFlags (getReg8 st lhs &&& imm) }
+      some { st with flags := logicFlags (getReg8 st lhs &&& imm) }
   | .imul2 .w64 dst src =>
       let a := getReg64 st dst
       let b := getReg64 st src
       let r := a * b
       let ov := BitVec.signExtend 128 a * BitVec.signExtend 128 b != BitVec.signExtend 128 r
-      { setReg64 st dst r with flags := { st.flags with of := ov, cf := ov } }
+      some { setReg64 st dst r with flags := { zf := none, sf := none, of := some ov, cf := some ov } }
   | .imul2 .w32 dst src =>
       let a := getReg32 st dst
       let b := getReg32 st src
       let r := a * b
       let ov := BitVec.signExtend 64 a * BitVec.signExtend 64 b != BitVec.signExtend 64 r
-      { setReg32 st dst r with flags := { st.flags with of := ov, cf := ov } }
+      some { setReg32 st dst r with flags := { zf := none, sf := none, of := some ov, cf := some ov } }
   | .imul3 .w64 dst src imm =>
       let a := getReg64 st src
       let r := a * imm
       let ov := BitVec.signExtend 128 a * BitVec.signExtend 128 imm != BitVec.signExtend 128 r
-      { setReg64 st dst r with flags := { st.flags with of := ov, cf := ov } }
+      some { setReg64 st dst r with flags := { zf := none, sf := none, of := some ov, cf := some ov } }
   | .imul3 .w32 dst src imm =>
       let a := getReg32 st src
       let b := BitVec.extractLsb' 0 32 imm
       let r := a * b
       let ov := BitVec.signExtend 64 a * BitVec.signExtend 64 b != BitVec.signExtend 64 r
-      { setReg32 st dst r with flags := { st.flags with of := ov, cf := ov } }
+      some { setReg32 st dst r with flags := { zf := none, sf := none, of := some ov, cf := some ov } }
   | .neg .w64 dst =>
       let a := getReg64 st dst
-      { setReg64 st dst (0#64 - a) with flags := subFlags 0#64 a }
+      some { setReg64 st dst (0#64 - a) with flags := subFlags 0#64 a }
   | .neg .w32 dst =>
       let a := getReg32 st dst
-      { setReg32 st dst (0#32 - a) with flags := subFlags 0#32 a }
+      some { setReg32 st dst (0#32 - a) with flags := subFlags 0#32 a }
   | .neg8 dst =>
       let a := getReg8 st dst
-      { setReg8 st dst (0#8 - a) with flags := subFlags 0#8 a }
-  | .not .w64 dst => setReg64 st dst (~~~getReg64 st dst)
-  | .not .w32 dst => setReg32 st dst (~~~getReg32 st dst)
-  | .not8 dst => setReg8 st dst (~~~getReg8 st dst)
+      some { setReg8 st dst (0#8 - a) with flags := subFlags 0#8 a }
+  | .not .w64 dst => some (setReg64 st dst (~~~getReg64 st dst))
+  | .not .w32 dst => some (setReg32 st dst (~~~getReg32 st dst))
+  | .not8 dst => some (setReg8 st dst (~~~getReg8 st dst))
   | .inc .w64 dst =>
       let a := getReg64 st dst
       let fl := addFlags a 1#64
-      { setReg64 st dst (a + 1#64) with flags := { fl with cf := st.flags.cf } }
+      some { setReg64 st dst (a + 1#64) with flags := { fl with cf := st.flags.cf } }
   | .inc .w32 dst =>
       let a := getReg32 st dst
       let fl := addFlags a 1#32
-      { setReg32 st dst (a + 1#32) with flags := { fl with cf := st.flags.cf } }
+      some { setReg32 st dst (a + 1#32) with flags := { fl with cf := st.flags.cf } }
   | .dec .w64 dst =>
       let a := getReg64 st dst
       let fl := subFlags a 1#64
-      { setReg64 st dst (a - 1#64) with flags := { fl with cf := st.flags.cf } }
+      some { setReg64 st dst (a - 1#64) with flags := { fl with cf := st.flags.cf } }
   | .dec .w32 dst =>
       let a := getReg32 st dst
       let fl := subFlags a 1#32
-      { setReg32 st dst (a - 1#32) with flags := { fl with cf := st.flags.cf } }
+      some { setReg32 st dst (a - 1#32) with flags := { fl with cf := st.flags.cf } }
   | .shift .w64 op dst cnt =>
       let (r, fl) := execShift64 op (getReg64 st dst) cnt st
-      { setReg64 st dst r with flags := fl }
+      some { setReg64 st dst r with flags := fl }
   | .shift .w32 op dst cnt =>
       let (r, fl) := execShift32 op (getReg32 st dst) cnt st
-      { setReg32 st dst r with flags := fl }
+      some { setReg32 st dst r with flags := fl }
   | .shift .w16 op dst cnt =>
       let (r, fl) := execShift16 op (getReg16 st dst) cnt st
-      { setReg16 st dst r with flags := fl }
+      some { setReg16 st dst r with flags := fl }
   | .cmov .w64 cc dst src =>
-      setReg64 st dst (cond (evalCond cc st.flags) (getReg64 st src) (getReg64 st dst))
+      match evalCond cc st.flags with
+      | some b => some (setReg64 st dst (cond b (getReg64 st src) (getReg64 st dst)))
+      | none => none
   | .cmov .w32 cc dst src =>
       -- Intel SDM: 32-bit CMOVcc zero-extends upper 32 bits even when condition is false!
-      setReg32 st dst (cond (evalCond cc st.flags) (getReg32 st src) (getReg32 st dst))
+      match evalCond cc st.flags with
+      | some b => some (setReg32 st dst (cond b (getReg32 st src) (getReg32 st dst)))
+      | none => none
   | .setcc cc dst =>
-      setReg8 st dst (cond (evalCond cc st.flags) 1#8 0#8)
-  | .push src => { st with stack := getReg64 st src :: st.stack }
+      match evalCond cc st.flags with
+      | some b => some (setReg8 st dst (cond b 1#8 0#8))
+      | none => none
+  | .push src =>
+      match st.rspDirty, Nat.ble 64 st.stack.length with
+      | false, false =>
+          some { st with rsp := st.rsp - 8#64, stack := getReg64 st src :: st.stack }
+      | _, _ => none
   | .pop dst =>
-      match st.stack with
-      | v :: rest => { setReg64 st dst v with stack := rest }
-      | [] => st
-  | .nop => st
-  | .jcc _ _ => st
-  | .jmp _   => st
-  | .ret     => st
+      match st.rspDirty, st.stack with
+      | false, v :: rest =>
+          let st1 := { st with rsp := st.rsp + 8#64, stack := rest }
+          some (setReg64 st1 dst v)
+      | _, _ => none
+  | .nop => some st
+  | .jcc _ _ => some st
+  | .jmp _   => some st
+  | .ret     => some st
 
 /-! ## Raw x86_64 Machine-Byte Decoder (Pure `Nat` + `Bool.cond` for Zero-Overhead Reduction) -/
 
@@ -819,26 +1104,31 @@ structure State where
           let op2 := op2B.toNat
           match op2 with
           | 0xAF =>
+              if has66 then none else
               match decodeRegModRM rexR rexB afterOp2 with
               | some (reg, rm, _, r) => mk (.imul2 sz reg rm) r
               | none => none
           | 0xB6 =>
+              if has66 && !rexW then none else
               match decodeReg8ModRM hasRex rexR rexB afterOp2 with
               | some (_, rm8, reg3, r) =>
                   let dst := regOfNat ((if rexR then 8 else 0) + reg3)
                   mk (.movzx8 dst rm8) r
               | none => none
           | 0xB7 =>
+              if has66 && !rexW then none else
               match decodeRegModRM rexR rexB afterOp2 with
               | some (reg, rm, _, r) => mk (.movzx16 reg rm) r
               | none => none
           | 0xBE =>
+              if has66 && !rexW then none else
               match decodeReg8ModRM hasRex rexR rexB afterOp2 with
               | some (_, rm8, reg3, r) =>
                   let dst := regOfNat ((if rexR then 8 else 0) + reg3)
                   mk (.movsx8 sz dst rm8) r
               | none => none
           | 0xBF =>
+              if has66 && !rexW then none else
               match decodeRegModRM rexR rexB afterOp2 with
               | some (reg, rm, _, r) => mk (.movsx16 sz reg rm) r
               | none => none
@@ -848,6 +1138,7 @@ structure State where
               | none => none
           | _ =>
               if 0x40 <= op2 && op2 <= 0x4F then
+                if has66 && !rexW then none else
                 match condCodeOfNat (op2 - 0x40), decodeRegModRM rexR rexB afterOp2 with
                 | some cc, some (reg, rm, _, r) => mk (.cmov sz cc reg rm) r
                 | _, _ => none
@@ -856,6 +1147,7 @@ structure State where
                 | some cc, some (_, rm, _, r) => mk (.setcc cc rm) r
                 | _, _ => none
               else if 0x80 <= op2 && op2 <= 0x8F then
+                if has66 then none else
                 match condCodeOfNat (op2 - 0x80), readU32 afterOp2 with
                 | some cc, some (d32, r) =>
                     let nextPc := pc + (bs.length - r.length)
@@ -864,9 +1156,11 @@ structure State where
                     | none => none
                 | _, _ => none
               else none
-    | 0xC3 => mk .ret afterOp
+    | 0xC3 =>
+        if has66 then none else mk .ret afterOp
     | 0x90 => mk .nop afterOp
     | 0xEB =>
+        if has66 then none else
         match afterOp with
         | relB :: r =>
             let nextPc := pc + (bs.length - r.length)
@@ -875,6 +1169,7 @@ structure State where
             | none => none
         | [] => none
     | 0xE9 =>
+        if has66 then none else
         match readU32 afterOp with
         | some (d32, r) =>
             let nextPc := pc + (bs.length - r.length)
@@ -1048,10 +1343,13 @@ structure State where
         | none => none
     | _ =>
         if 0x50 <= op && op <= 0x57 then
+          if has66 then none else
           mk (.push (regOfNat ((if rexB then 8 else 0) + (op - 0x50)))) afterOp
         else if 0x58 <= op && op <= 0x5F then
+          if has66 then none else
           mk (.pop (regOfNat ((if rexB then 8 else 0) + (op - 0x58)))) afterOp
         else if 0x70 <= op && op <= 0x7F then
+          if has66 then none else
           match condCodeOfNat (op - 0x70), afterOp with
           | some cc, relB :: r =>
               let nextPc := pc + (bs.length - r.length)
@@ -1101,7 +1399,7 @@ structure State where
   | none => none
   | some prog => some (prog.map DecodedInstr.instr)
 
-/-! ## Control-Flow Program Execution & Top-Level Entrypoint -/
+/-! ## Control-Flow Program Execution & Top-Level System V ABI Entrypoints -/
 
 @[simp] def findInstr (prog : List DecodedInstr) (pc : Nat) : Option DecodedInstr :=
   match prog with
@@ -1111,9 +1409,11 @@ structure State where
       | true  => some di
       | false => findInstr rest pc
 
-/-- Execute a decoded program from byte offset `pc` with bounded step fuel, returning `RAX` on `ret`. -/
-@[simp] def execLoop (fuel : Nat) (prog : List DecodedInstr) (pc : Nat) (st : State) :
-    Option (BitVec 64) :=
+/-- Execute a decoded program from byte offset `pc` with bounded step fuel.
+Returns `some AbiPostState` ONLY when `ret` (`0xC3`) is reached with an empty
+callee-save frame stack and uncorrupted `RSP`, and no instruction read a poison flag. -/
+@[simp] def execLoop (fuel : Nat) (prog : List DecodedInstr) (pc : Nat)
+    (retAddr : BitVec 64) (st : State) : Option AbiPostState :=
   match fuel with
   | 0 => none
   | f + 1 =>
@@ -1121,45 +1421,108 @@ structure State where
       | none => none
       | some di =>
           match di.instr with
-          | .ret => some st.rax
-          | .jmp target => execLoop f prog target st
+          | .ret =>
+              match st.rspDirty, st.stack with
+              | false, [] =>
+                  some {
+                    rax   := st.rax
+                    rbx   := st.rbx
+                    rbp   := st.rbp
+                    r12   := st.r12
+                    r13   := st.r13
+                    r14   := st.r14
+                    r15   := st.r15
+                    rsp   := st.rsp + 8#64
+                    retPc := retAddr
+                    flags := st.flags
+                  }
+              | _, _ => none
+          | .jmp target => execLoop f prog target retAddr st
           | .jcc cc target =>
-              cond (evalCond cc st.flags)
-                (execLoop f prog target st)
-                (execLoop f prog di.nextPc st)
-          | .pop dst =>
-              match st.stack with
-              | v :: rest => execLoop f prog di.nextPc { setReg64 st dst v with stack := rest }
-              | [] => none
+              match evalCond cc st.flags with
+              | none => none
+              | some b =>
+                  cond b
+                    (execLoop f prog target retAddr st)
+                    (execLoop f prog di.nextPc retAddr st)
           | other =>
-              execLoop f prog di.nextPc (execInstr st other)
+              match execInstr st other with
+              | none => none
+              | some st' => execLoop f prog di.nextPc retAddr st'
 
 @[simp] def fuelOfProg : List DecodedInstr → Nat
   | [] => Nat.succ (Nat.succ (Nat.succ (Nat.succ Nat.zero)))
   | _ :: xs => Nat.succ (Nat.succ (fuelOfProg xs))
 
-/-- Execute a decoded `Option (List DecodedInstr)` (prevents symbolic fuel unfolding before decode finishes). -/
-@[simp] def execDecoded : Option (List DecodedInstr) → State → Option (BitVec 64)
+/-- Execute a decoded `Option (List DecodedInstr)` against a full `AbiInitState`. -/
+@[simp] def execDecodedAbi : Option (List DecodedInstr) → AbiInitState → Option AbiPostState
   | none, _ => none
-  | some prog, st => execLoop (fuelOfProg prog) prog 0 st
+  | some prog, init => execLoop (fuelOfProg prog) prog 0 init.retAddr (initStateFromAbi init)
 
-/-- Pull `Option.some` out of `Bool.cond` branches so `btv_reduce; simp only [cond_some_some, Option.some.injEq]`
-yields a pure `BitVec 64` equality for `bv_decide`. -/
+/-- Top-level System V AMD64 execution semantics on raw `.text` machine bytes against
+a universally quantified `AbiInitState`. -/
+@[simp] def execX86Abi (bytes : List UInt8) (init : AbiInitState) : Option AbiPostState :=
+  execDecodedAbi (decodeProgram bytes) init
+
+/-- Full System V AMD64 ABI refinement specification: asserts that executing `bytes` from
+`init` terminates cleanly at `ret` with:
+- `RAX` matching `NobleSsaSem.evalProgram prog [init.rdi, init.rsi, init.rdx, init.rcx]`,
+- all 6 callee-saved GPRs (`RBX, RBP, R12..R15`) preserved bit-for-bit,
+- balanced caller stack (`RSP' = rsp0 + 8`) and unmodified return target (`retPc = retAddr`),
+- zero poison flag reads and zero stack overflow/underflow. -/
+@[simp] def abiRefines (bytes : List UInt8) (prog : NobleSsaSem.Program) (init : AbiInitState) : Prop :=
+  ∃ post, execX86Abi bytes init = some post ∧
+    post.rax = NobleSsaSem.evalProgram prog [init.rdi, init.rsi, init.rdx, init.rcx] ∧
+    post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+    post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+    post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+    post.rsp = init.rsp0 + 8#64 ∧
+    post.retPc = init.retAddr
+
+/-- Helper for `execX86Bytes` so `btv_reduce` can substitute ground `decodeProgram bytes` cleanly. -/
+@[simp] def execDecodedBytes (dec : Option (List DecodedInstr)) (a b c d : BitVec 64) :
+    Option (BitVec 64) :=
+  match execDecodedAbi dec (defaultAbiInit a b c d) with
+  | some post => some post.rax
+  | none => none
+
+/-- Legacy 4-argument execution entrypoint delegating directly to `execX86Abi`
+(with poison initial flags and strict stack-balance enforcement). -/
+@[simp] def execX86Bytes (bytes : List UInt8) (a b c d : BitVec 64) : Option (BitVec 64) :=
+  execDecodedBytes (decodeProgram bytes) a b c d
+
+/-! ## Zero-Axiom Branch Normalization Lemmas -/
+
 @[simp] theorem cond_some_some {α : Type} (c : Bool) (x y : α) :
     cond c (some x) (some y) = some (cond c x y) := by
   cases c <;> rfl
 
-/-- Helper simp lemma for `ite` branches returning `some`. -/
 @[simp] theorem ite_some_some {α : Type} (c : Prop) [Decidable c] (x y : α) :
     (if c then some x else some y) = some (if c then x else y) := by
   split <;> rfl
 
-/-- Top-level System V AMD64 execution semantics on raw `.text` machine bytes.
-Decodes `bytes` from offset 0 (failing closed on any unknown/invalid opcode), initializes
-`RDI=a, RSI=b, RDX=c, RCX=d`, executes up to `4 + prog.length * 2` instructions, and returns
-`some RAX` when `ret` (`0xC3`) is reached. -/
-@[simp] def execX86Bytes (bytes : List UInt8) (a b c d : BitVec 64) : Option (BitVec 64) :=
-  execDecoded (decodeProgram bytes) (initState a b c d)
+@[simp] theorem cond_same {α : Type} (c : Bool) (x : α) :
+    cond c x x = x := by
+  cases c <;> rfl
+
+@[simp] theorem cond_abiPost_rax (c : Bool) (x y : AbiPostState) :
+    (cond c x y).rax = cond c x.rax y.rax := by cases c <;> rfl
+@[simp] theorem cond_abiPost_rbx (c : Bool) (x y : AbiPostState) :
+    (cond c x y).rbx = cond c x.rbx y.rbx := by cases c <;> rfl
+@[simp] theorem cond_abiPost_rbp (c : Bool) (x y : AbiPostState) :
+    (cond c x y).rbp = cond c x.rbp y.rbp := by cases c <;> rfl
+@[simp] theorem cond_abiPost_r12 (c : Bool) (x y : AbiPostState) :
+    (cond c x y).r12 = cond c x.r12 y.r12 := by cases c <;> rfl
+@[simp] theorem cond_abiPost_r13 (c : Bool) (x y : AbiPostState) :
+    (cond c x y).r13 = cond c x.r13 y.r13 := by cases c <;> rfl
+@[simp] theorem cond_abiPost_r14 (c : Bool) (x y : AbiPostState) :
+    (cond c x y).r14 = cond c x.r14 y.r14 := by cases c <;> rfl
+@[simp] theorem cond_abiPost_r15 (c : Bool) (x y : AbiPostState) :
+    (cond c x y).r15 = cond c x.r15 y.r15 := by cases c <;> rfl
+@[simp] theorem cond_abiPost_rsp (c : Bool) (x y : AbiPostState) :
+    (cond c x y).rsp = cond c x.rsp y.rsp := by cases c <;> rfl
+@[simp] theorem cond_abiPost_retPc (c : Bool) (x y : AbiPostState) :
+    (cond c x y).retPc = cond c x.retPc y.retPc := by cases c <;> rfl
 
 /-! ## Fast Zero-Axiom Definitional Reduction Tactic (`btv_reduce`) -/
 
@@ -1175,7 +1538,8 @@ private def isAllowedBtvStep (c : ConstantInfo) : Bool :=
           n == ``HShiftLeft.hShiftLeft || n == ``HShiftRight.hShiftRight ||
           n == ``Complement.complement || n == ``Neg.neg ||
           n == ``BEq.beq || n == ``bne || n == ``cond ||
-          n == ``X86_64Sem.cond_some_some || n == ``X86_64Sem.ite_some_some then false
+          n == ``X86_64Sem.cond_some_some || n == ``X86_64Sem.ite_some_some ||
+          n == ``X86_64Sem.cond_same then false
   else true
 
 /-- Normalize `BitVec.ofFin (Fin.mk n _)` back into canonical `BitVec.ofNat w n` for `bv_decide`. -/
@@ -1212,6 +1576,13 @@ private partial def reduceBtvTree (e : Expr) : MetaM Expr := do
   let args := e.getAppArgs
   if args.isEmpty then
     return e
+  -- Reduce concrete `cond true/false` branches directly.
+  if fn.constName? == some ``cond && args.size == 4 then
+    let c' ← reduceBtvTree args[1]!
+    if c'.isConstOf ``Bool.true then
+      return ← reduceBtvTree args[2]!
+    else if c'.isConstOf ``Bool.false then
+      return ← reduceBtvTree args[3]!
   -- If `fn` is a Lean matcher (e.g. `match execInstr ...`), reduce its discriminants first and re-dispatch!
   if let some fnName := fn.constName? then
     if let some info ← getMatcherInfo? fnName then
@@ -1239,34 +1610,136 @@ private partial def reduceBtvTree (e : Expr) : MetaM Expr := do
         changed := true
   return if changed then mkAppN fn newArgs else e
 
+private def reduceExecAbi (bytesExpr initExpr : Expr) : MetaM Expr := do
+  let decCall := mkApp (mkConst ``X86_64Sem.decodeProgram) bytesExpr
+  let decVal ← Meta.reduce decCall (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+  let execCall := mkApp2 (mkConst ``X86_64Sem.execDecodedAbi) decVal initExpr
+  reduceBtvTree execCall
+
 private def reduceBtvSide (e : Expr) : MetaM Expr := do
   -- Stage 1: Fully reduce ground `decodeProgram bytes` (zero free variables).
   let e ←
-    if e.isAppOfArity ``X86_64Sem.execX86Bytes 5 then
+    if e.isAppOfArity ``X86_64Sem.execX86Abi 2 then
+      let args := e.getAppArgs
+      return ← reduceExecAbi args[0]! args[1]!
+    else if e.isAppOfArity ``X86_64Sem.execX86Bytes 5 then
       let args := e.getAppArgs
       let decCall := mkApp (mkConst ``X86_64Sem.decodeProgram) args[0]!
       let decVal ← Meta.reduce decCall (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-      let initCall := mkApp4 (mkConst ``X86_64Sem.initState) args[1]! args[2]! args[3]! args[4]!
-      pure (mkApp2 (mkConst ``X86_64Sem.execDecoded) decVal initCall)
+      pure (mkApp5 (mkConst ``X86_64Sem.execDecodedBytes) decVal args[1]! args[2]! args[3]! args[4]!)
     else
       pure e
   -- Stage 2: Head-only WHNF stopping at BitVec/Bool/cond primitives.
   reduceBtvTree e
 
-/-- Definitional reduction tactic for BTV goals `X86_64Sem.execX86Bytes [...] a b c d = some (NobleSsaSem.evalProgram ... [a, b, c, d])`.
-Emits zero extra axioms (pure definitional equality via `replaceTargetDefEq`), pulls `Option.some`
-out of conditional branches, and leaves a clean pure `BitVec 64` equality for `bv_decide` (or `grind`). -/
+/-- Definitional reduction tactic for both:
+1. Full quantified System V ABI goals: `X86_64Sem.abiRefines [...] prog init`
+   (or `∀ init, X86_64Sem.abiRefines [...] prog init`)
+2. Equality goals: `X86_64Sem.execX86Abi [...] init = ...` or `X86_64Sem.execX86Bytes [...] a b c d = ...`
+
+Emits zero extra axioms (pure definitional equality via `replaceTargetDefEq`), splits `AbiInitState`
+into bare `BitVec 64` / `Option Bool` variables, pulls `Option.some` out of conditional branches,
+discharges trivial preserved-register `rfl` subgoals, and leaves pure `BitVec 64` equalities for
+`all_goals bv_decide`. -/
 elab "btv_reduce" : tactic => do
-  let g ← getMainGoal
-  g.withContext do
-    let target ← g.getType
-    let some (_, lhs, rhs) := target.eq? | throwError "btv_reduce expects an equality goal"
-    let lhs' ← reduceBtvSide lhs
-    let rhs' ← reduceBtvSide rhs
-    let newTarget ← mkEq lhs' rhs'
-    let g' ← g.replaceTargetDefEq newTarget
-    replaceMainGoal [g']
-  evalTactic (← `(tactic| try simp only [X86_64Sem.cond_some_some, X86_64Sem.ite_some_some, Option.some.injEq]))
+  -- If goal starts with `∀ (init : AbiInitState), ...`, introduce it.
+  let g0 ← getMainGoal
+  let ty0 ← g0.withContext g0.getType
+  if ty0.isForall then
+    let dom := ty0.bindingDomain!
+    if dom.isConstOf ``X86_64Sem.AbiInitState then
+      evalTactic (← `(tactic| intro init))
+
+  let g1 ← getMainGoal
+  let isAbiRefines ← g1.withContext do
+    let t ← g1.getType
+    pure (t.isAppOfArity ``X86_64Sem.abiRefines 3)
+
+  if isAbiRefines then
+    -- Destruct `init : AbiInitState` if it is a free variable so `bv_decide` sees bare `BitVec 64` fvars.
+    let fvarOpt? ← g1.withContext do
+      let t ← g1.getType
+      let initE := t.getAppArgs[2]!
+      pure initE.fvarId?
+    if let some fv := fvarOpt? then
+      let subgoals ← g1.cases fv
+      replaceMainGoal (subgoals.toList.map (·.mvarId))
+
+    let g ← getMainGoal
+    g.withContext do
+      let target ← g.getType
+      let args := target.getAppArgs
+      let bytesE := args[0]!
+      let progE := args[1]!
+      let initE := args[2]!
+      let execRed ← reduceExecAbi bytesE initE
+      let rdiE ← reduceBtvTree (mkProj ``X86_64Sem.AbiInitState 0 initE)
+      let rsiE ← reduceBtvTree (mkProj ``X86_64Sem.AbiInitState 1 initE)
+      let rdxE ← reduceBtvTree (mkProj ``X86_64Sem.AbiInitState 2 initE)
+      let rcxE ← reduceBtvTree (mkProj ``X86_64Sem.AbiInitState 3 initE)
+      let rbx0E ← reduceBtvTree (mkProj ``X86_64Sem.AbiInitState 9 initE)
+      let rbp0E ← reduceBtvTree (mkProj ``X86_64Sem.AbiInitState 10 initE)
+      let r12_0E ← reduceBtvTree (mkProj ``X86_64Sem.AbiInitState 11 initE)
+      let r13_0E ← reduceBtvTree (mkProj ``X86_64Sem.AbiInitState 12 initE)
+      let r14_0E ← reduceBtvTree (mkProj ``X86_64Sem.AbiInitState 13 initE)
+      let r15_0E ← reduceBtvTree (mkProj ``X86_64Sem.AbiInitState 14 initE)
+      let rsp0E ← reduceBtvTree (mkProj ``X86_64Sem.AbiInitState 15 initE)
+      let retAddrE ← reduceBtvTree (mkProj ``X86_64Sem.AbiInitState 16 initE)
+      let bv64 := mkApp (mkConst ``BitVec) (mkNatLit 64)
+      let nilBv := mkApp (mkConst ``List.nil [0]) bv64
+      let argList :=
+        mkApp3 (mkConst ``List.cons [0]) bv64 rdiE
+          (mkApp3 (mkConst ``List.cons [0]) bv64 rsiE
+            (mkApp3 (mkConst ``List.cons [0]) bv64 rdxE
+              (mkApp3 (mkConst ``List.cons [0]) bv64 rcxE nilBv)))
+      let specRed ← reduceBtvTree (mkApp2 (mkConst ``NobleSsaSem.evalProgram) progE argList)
+      let postTy := mkConst ``X86_64Sem.AbiPostState
+      let eightBv := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 8)
+      let rspExp ← mkAppM ``HAdd.hAdd #[rsp0E, eightBv]
+      let body ← withLocalDeclD `post postTy fun post => do
+        let somePost := mkApp2 (mkConst ``Option.some [0]) postTy post
+        let c0 ← mkEq execRed somePost
+        let c1 ← mkEq (mkProj ``X86_64Sem.AbiPostState 0 post) specRed
+        let c2 ← mkEq (mkProj ``X86_64Sem.AbiPostState 1 post) rbx0E
+        let c3 ← mkEq (mkProj ``X86_64Sem.AbiPostState 2 post) rbp0E
+        let c4 ← mkEq (mkProj ``X86_64Sem.AbiPostState 3 post) r12_0E
+        let c5 ← mkEq (mkProj ``X86_64Sem.AbiPostState 4 post) r13_0E
+        let c6 ← mkEq (mkProj ``X86_64Sem.AbiPostState 5 post) r14_0E
+        let c7 ← mkEq (mkProj ``X86_64Sem.AbiPostState 6 post) r15_0E
+        let c8 ← mkEq (mkProj ``X86_64Sem.AbiPostState 7 post) rspExp
+        let c9 ← mkEq (mkProj ``X86_64Sem.AbiPostState 8 post) retAddrE
+        let conj :=
+          mkAnd c0 (mkAnd c1 (mkAnd c2 (mkAnd c3 (mkAnd c4 (mkAnd c5 (mkAnd c6 (mkAnd c7 (mkAnd c8 c9))))))))
+        mkLambdaFVars #[post] conj
+      let newTarget := mkApp2 (mkConst ``Exists [1]) postTy body
+      let g' ← g.replaceTargetDefEq newTarget
+      replaceMainGoal [g']
+
+    evalTactic (← `(tactic|
+      try simp only [X86_64Sem.cond_some_some, X86_64Sem.ite_some_some]))
+    evalTactic (← `(tactic|
+      try refine ⟨_, rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩))
+    evalTactic (← `(tactic|
+      all_goals (try simp only [
+        X86_64Sem.cond_abiPost_rax, X86_64Sem.cond_abiPost_rbx,
+        X86_64Sem.cond_abiPost_rbp, X86_64Sem.cond_abiPost_r12,
+        X86_64Sem.cond_abiPost_r13, X86_64Sem.cond_abiPost_r14,
+        X86_64Sem.cond_abiPost_r15, X86_64Sem.cond_abiPost_rsp,
+        X86_64Sem.cond_abiPost_retPc, X86_64Sem.cond_same])))
+    evalTactic (← `(tactic| all_goals (try rfl)))
+  else
+    let g ← getMainGoal
+    g.withContext do
+      let target ← g.getType
+      let some (_, lhs, rhs) := target.eq?
+        | throwError "btv_reduce expects an `abiRefines` or equality goal"
+      let lhs' ← reduceBtvSide lhs
+      let rhs' ← reduceBtvSide rhs
+      let newTarget ← mkEq lhs' rhs'
+      let g' ← g.replaceTargetDefEq newTarget
+      replaceMainGoal [g']
+    evalTactic (← `(tactic|
+      try simp only [X86_64Sem.cond_some_some, X86_64Sem.ite_some_some, Option.some.injEq]))
 
 /-- One-line end-to-end BTV proof tactic: reduces machine bytes & SSA AST definitionally (`btv_reduce`),
 then discharges via `rfl`, fast LRAT-checked `bv_decide`, `grind` (for 64-bit polynomial factoring),
@@ -1276,35 +1749,112 @@ macro "btv_prove" : tactic =>
 
 end BtvTactic
 
-/-! ## Core x86_64 Flag & Architecture Soundness Theorems -/
+/-! ## Core x86_64 Flag, Poison & System V ABI Soundness Theorems -/
 
 /-- `CMP a, b` sets `SF != OF` iff `a <s b` (signed 64-bit less-than). -/
 theorem cmp64_l_iff_slt (a b : BitVec 64) :
-    evalCond .l (subFlags a b) = BitVec.slt a b := by
+    evalCond .l (subFlags a b) = some (BitVec.slt a b) := by
   dsimp
+  congr 1
   bv_decide
 
 /-- `CMP a, b` sets `CF` iff `a <u b` (unsigned 64-bit less-than). -/
 theorem cmp64_b_iff_ult (a b : BitVec 64) :
-    evalCond .b (subFlags a b) = BitVec.ult a b := by
+    evalCond .b (subFlags a b) = some (BitVec.ult a b) := by
   rfl
 
 /-- `CMP a, b` sets `!ZF && (SF == OF)` iff `b <s a` (signed 64-bit greater-than). -/
 theorem cmp64_g_iff_sgt (a b : BitVec 64) :
-    evalCond .g (subFlags a b) = BitVec.slt b a := by
+    evalCond .g (subFlags a b) = some (BitVec.slt b a) := by
   dsimp
+  congr 1
   bv_decide
 
 /-- `TEST a, a` sets `SF` iff `a <s 0`. -/
 theorem test64_self_s_iff_slt_zero (a : BitVec 64) :
-    evalCond .s (logicFlags (a &&& a)) = BitVec.slt a 0#64 := by
+    evalCond .s (logicFlags (a &&& a)) = some (BitVec.slt a 0#64) := by
   dsimp
+  congr 1
   bv_decide
 
-/-- 32-bit `xorl %eax, %eax` zero-extends to `0#64` in `RAX`. -/
+/-- 32-bit `xorl %eax, %eax` zero-extends to `0#64` in `RAX` (legacy entrypoint). -/
 theorem xorl_eax_eax_zeroes_rax (a b c d : BitVec 64) :
     execX86Bytes [0x31, 0xC0, 0xC3] a b c d = some 0#64 := by
   btv_reduce
   decide
+
+/-- Full System V ABI proof: `xorl %eax, %eax; ret` refines `return 0` for all `AbiInitState`. -/
+theorem xorl_eax_eax_abiRefines (init : AbiInitState) :
+    abiRefines [0x31, 0xC0, 0xC3] ({ stmts := [], ret := .imm 0#64 } : NobleSsaSem.Program) init := by
+  btv_reduce
+  all_goals bv_decide
+
+/-- Full System V ABI proof with callee-save `push %rbx; ...; pop %rbx; ret`. -/
+theorem callee_save_push_pop_abiRefines (init : AbiInitState) :
+    -- push %rbx (53); mov %rdi, %rbx (48 89 FB); add %rsi, %rbx (48 01 F3);
+    -- mov %rbx, %rax (48 89 D8); pop %rbx (5B); ret (C3)
+    abiRefines
+      [0x53, 0x48, 0x89, 0xFB, 0x48, 0x01, 0xF3, 0x48, 0x89, 0xD8, 0x5B, 0xC3]
+      ({ stmts := [.bin 4 .add (.var 0) (.var 1)], ret := .var 4 } : NobleSsaSem.Program)
+      init := by
+  btv_reduce
+  all_goals bv_decide
+
+/-! ## Negative Soundness Theorems (Hostile ABI & Poison-Flag Patterns Refuted) -/
+
+/-- Negative (a): clobbering callee-saved `%rbx` (`mov $42, %ebx; mov %rdi, %rax; ret`)
+is refuted under universally quantified `AbiInitState`. -/
+theorem neg_rbx_clobber_refuted :
+    ¬ (∀ init : AbiInitState,
+        abiRefines
+          [0xBB, 0x2A, 0x00, 0x00, 0x00, 0x48, 0x89, 0xF8, 0xC3]
+          ({ stmts := [], ret := .var 0 } : NobleSsaSem.Program)
+          init) := by
+  intro h
+  have h0 := h (defaultAbiInit 0#64 0#64 0#64 0#64)
+  rcases h0 with ⟨post, hexec, _, hrbx, _⟩
+  simp [execX86Abi, defaultAbiInit] at hexec
+  rw [← hexec] at hrbx
+  exact absurd hrbx (by decide)
+
+/-- Negative (b): unbalanced `push %rbx; ret` fails closed (`execX86Abi = none`). -/
+theorem neg_unbalanced_push_ret_refuted :
+    ¬ (∀ init : AbiInitState,
+        abiRefines
+          [0x53, 0x48, 0x89, 0xF8, 0xC3]
+          ({ stmts := [], ret := .var 0 } : NobleSsaSem.Program)
+          init) := by
+  intro h
+  have h0 := h (defaultAbiInit 0#64 0#64 0#64 0#64)
+  rcases h0 with ⟨post, hexec, _⟩
+  simp [execX86Abi, defaultAbiInit] at hexec
+
+/-- Negative (c): reading uninitialized caller-saved `%r8` (`add %r8, %rdi; mov %rdi, %rax; ret`)
+is refuted under universally quantified `AbiInitState`. -/
+theorem neg_uninit_r8_read_refuted :
+    ¬ (∀ init : AbiInitState,
+        abiRefines
+          [0x4C, 0x01, 0xC7, 0x48, 0x89, 0xF8, 0xC3]
+          ({ stmts := [], ret := .var 0 } : NobleSsaSem.Program)
+          init) := by
+  intro h
+  have h0 := h { defaultAbiInit 0#64 0#64 0#64 0#64 with r8_0 := 1#64 }
+  rcases h0 with ⟨post, hexec, hrax, _⟩
+  simp [execX86Abi, defaultAbiInit] at hexec
+  rw [← hexec] at hrax
+  exact absurd hrax (by decide)
+
+/-- Negative (d): reading poison `OF` after `shl $2, %rdi; cmovo %rsi, %rax; ret`
+fails closed (`execX86Abi = none`). -/
+theorem neg_poison_of_read_refuted :
+    ¬ (∀ init : AbiInitState,
+        abiRefines
+          [0x48, 0xC1, 0xE7, 0x02, 0x48, 0x89, 0xF8, 0x48, 0x0F, 0x40, 0xC6, 0xC3]
+          ({ stmts := [.bin 4 .shl (.var 0) (.imm 2#64)], ret := .var 4 } : NobleSsaSem.Program)
+          init) := by
+  intro h
+  have h0 := h (defaultAbiInit 0#64 0#64 0#64 0#64)
+  rcases h0 with ⟨post, hexec, _⟩
+  simp [execX86Abi, defaultAbiInit] at hexec
 
 end X86_64Sem

@@ -1,0 +1,232 @@
+{
+  "schema": "noble-hw45c-silicon-fuzz-receipt/v1",
+  "milestone": "GPU-HW-45C-1",
+  "generated_at_utc": "2026-11-30T21:41:19.011Z",
+  "status": "PASS",
+  "host_silicon": {
+    "arch": "x64",
+    "platform": "linux",
+    "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "execution_mode": "mmap(PROT_READ|PROT_WRITE|PROT_EXEC) + inline-asm System V trampoline"
+  },
+  "toolchains": {
+    "clang": "clang version 21.1.8",
+    "llvm_objdump": "LLVM (http://llvm.org/):   LLVM version 21.1.8",
+    "lean": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+    "x86_64_sem_sha256": "2935906e56188679c13a975c82fe390d512e0ec77002c9bd460e40a47cd92d56",
+    "noble_ssa_sem_sha256": "fb8cb7cb1a2aa7feb2f3f97e2b85c2b7b1da33b6c301164b8fd714236ec0347b"
+  },
+  "summary": {
+    "total_silicon_vs_lean_checks": 16020,
+    "unique_machine_code_snippets": 353,
+    "mismatches": 0,
+    "defined_flag_bit_checks": 59437,
+    "poison_flags_verified": {
+      "zf": 552,
+      "sf": 552,
+      "of": 3221,
+      "cf": 318
+    },
+    "llvm_objdump_decoded_snippets": 353,
+    "llvm_objdump_decoded_instructions": 1229,
+    "llvm_objdump_decode_length_mismatches": 0,
+    "crossover_corpus_o3_functions_tested": 45,
+    "crossover_corpus_expected_output_checks": 540,
+    "negative_fail_closed_checks": 15,
+    "negative_fail_closed_rejected": 15
+  },
+  "instruction_classes": {
+    "lea_32_64_sib_disp": {
+      "unique_snippets": 17,
+      "checks": 765,
+      "mismatches": 0,
+      "poison_flags_observed": 0
+    },
+    "mov_movzx_movsx_movsxd": {
+      "unique_snippets": 20,
+      "checks": 900,
+      "mismatches": 0,
+      "poison_flags_observed": 0
+    },
+    "alu_add_sub_xor_and_or_cmp": {
+      "unique_snippets": 52,
+      "checks": 2340,
+      "mismatches": 0,
+      "poison_flags_observed": 0
+    },
+    "unary_neg_not_inc_dec": {
+      "unique_snippets": 12,
+      "checks": 540,
+      "mismatches": 0,
+      "poison_flags_observed": 0
+    },
+    "imul_2op_imm8_imm32": {
+      "unique_snippets": 8,
+      "checks": 360,
+      "mismatches": 0,
+      "poison_flags_observed": 720
+    },
+    "shift_rotate_64_32_16_imm_cl": {
+      "unique_snippets": 125,
+      "checks": 5625,
+      "mismatches": 0,
+      "poison_flags_observed": 3203
+    },
+    "cmp_test_cmovcc_setcc_jcc_jmp": {
+      "unique_snippets": 63,
+      "checks": 2835,
+      "mismatches": 0,
+      "poison_flags_observed": 0
+    },
+    "rex_and_high_byte_regs": {
+      "unique_snippets": 8,
+      "checks": 360,
+      "mismatches": 0,
+      "poison_flags_observed": 0
+    },
+    "push_pop_callee_save_nop": {
+      "unique_snippets": 3,
+      "checks": 135,
+      "mismatches": 0,
+      "poison_flags_observed": 0
+    },
+    "llvm_o3_crossover_corpus": {
+      "unique_snippets": 45,
+      "checks": 2160,
+      "mismatches": 0,
+      "poison_flags_observed": 720
+    }
+  },
+  "llvm_o3_crossover_tasks_tested": [
+    "T1_01",
+    "T1_02",
+    "T1_03",
+    "T1_04",
+    "T1_05",
+    "T1_06",
+    "T1_07",
+    "T1_08",
+    "T1_09",
+    "T1_10",
+    "T1_11",
+    "T1_12",
+    "T1_13",
+    "T1_14",
+    "T1_15",
+    "T1_16",
+    "T1_17",
+    "T1_18",
+    "T1_19",
+    "T1_20",
+    "T2_01",
+    "T2_02",
+    "T2_03",
+    "T2_04",
+    "T2_05",
+    "T2_06",
+    "T2_07",
+    "T2_08",
+    "T2_09",
+    "T2_10",
+    "T2_11",
+    "T2_12",
+    "T2_13",
+    "T2_14",
+    "T2_15",
+    "T2_16",
+    "T2_17",
+    "T2_18",
+    "T2_19",
+    "T2_20",
+    "T3_01",
+    "T3_02",
+    "T3_03",
+    "T3_04",
+    "T3_05"
+  ],
+  "negative_fail_closed_results": [
+    {
+      "name": "poison_shl2_cmovo",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    },
+    {
+      "name": "poison_shr2_cmovl",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    },
+    {
+      "name": "poison_sar2_cmovg",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    },
+    {
+      "name": "poison_rol2_cmovo",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    },
+    {
+      "name": "poison_ror2_cmovno",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    },
+    {
+      "name": "poison_imul_cmove",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    },
+    {
+      "name": "poison_imul_cmovs",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    },
+    {
+      "name": "poison_imul_setne",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    },
+    {
+      "name": "poison_shl16_17_cmovb",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    },
+    {
+      "name": "poison_init_flag_jcc",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    },
+    {
+      "name": "unbalanced_push_ret",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    },
+    {
+      "name": "underflow_pop_ret",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    },
+    {
+      "name": "corrupted_rsp_add_ret",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    },
+    {
+      "name": "unmodeled_66_imul",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    },
+    {
+      "name": "unmodeled_ud2",
+      "status": "REJECTED_NONE",
+      "rejected": true
+    }
+  ],
+  "timings_ms": {
+    "olean_compile_ms": 5218,
+    "silicon_c_compile_and_exec_ms": 125,
+    "lean_eval_oracle_ms": 2534,
+    "total_ms": 8853
+  },
+  "sample_mismatches": [],
+  "sample_decode_mismatches": []
+}
