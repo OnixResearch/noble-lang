@@ -3,7 +3,12 @@
 use std::io::Read as _;
 use std::path::PathBuf;
 
-use noble_gpu_lower::certify::{run_certify_kernel, CertifyArgs};
+use noble_gpu_lower::affine_check::{
+    audit_lowered_llvm_provenance, check_noble_buffer_linearity, AffineProofCertificate,
+};
+use noble_gpu_lower::certify::{
+    run_build_native, run_certify_kernel, run_unified_certify, BuildNativeArgs, CertifyArgs,
+};
 use noble_gpu_lower::equiv::{
     build_f32_hardware_case, build_tier0_egg_p1_request, certify_f32_error_bound,
     compute_reference_checksum_i64, generate_compiler_lab_128_vectors, CompilerLabCaseBundle,
@@ -15,8 +20,12 @@ use noble_gpu_lower::lower_gemm_tiled::emit_tiled_gemm_bundle;
 use noble_gpu_lower::lower_llvm_gpu::{build_compiler_lab_llvm_pair_request, emit_all_llvm_gpu};
 use noble_gpu_lower::lower_mlir::{emit_mlir, parse_mlir_scalar_to_egg_expr};
 use noble_gpu_lower::lower_mlx::{emit_mlx, parse_mlx_metal_to_egg_expr, parse_mlx_py_to_egg_expr};
-use noble_gpu_lower::lower_noble_native::lower_noble_to_native_llvm_with_buffers;
+use noble_gpu_lower::lower_noble_native::{
+    lower_noble_module_to_native_llvm, lower_noble_to_native_llvm_with_buffers, parse_noble_module,
+};
+use noble_gpu_lower::lower_rwkv7_layer::{emit_rwkv7_layer_bundle, Rwkv7LayerConfig};
 use noble_gpu_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
+use noble_gpu_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -60,6 +69,30 @@ enum LowerRequest {
         input_relation: Option<InputRelation>,
         max_abs_a: f64,
         max_abs_b: f64,
+    },
+    LowerRwkv7Layer {
+        config: Rwkv7LayerConfig,
+        #[serde(default = "default_seed")]
+        seed: u64,
+        input_relation: Option<InputRelation>,
+    },
+    LowerNobleModule {
+        entry_name: String,
+        noble_source: String,
+    },
+    LowerNobleSsa {
+        ssa_source: String,
+    },
+    CheckAffineLinearity {
+        fn_name: String,
+        num_buffers: usize,
+        num_inputs: usize,
+        noble_source: String,
+    },
+    AuditLlvmProvenance {
+        llvm_ir: String,
+        #[serde(default)]
+        upstream_cert: Option<AffineProofCertificate>,
     },
 }
 
@@ -237,11 +270,52 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
                 emit_tiled_gemm_bundle(m, k, n, seed, input_relation, max_abs_a, max_abs_b)?;
             serde_json::to_value(bundle).map_err(|e| e.to_string())
         }
+        LowerRequest::LowerRwkv7Layer {
+            config,
+            seed,
+            input_relation,
+        } => {
+            let bundle = emit_rwkv7_layer_bundle(config, seed, input_relation)?;
+            serde_json::to_value(bundle).map_err(|e| e.to_string())
+        }
+        LowerRequest::LowerNobleModule {
+            entry_name,
+            noble_source,
+        } => {
+            let defs = parse_noble_module(&noble_source)?;
+            let art = lower_noble_module_to_native_llvm(&defs, &entry_name)?;
+            serde_json::to_value(art).map_err(|e| e.to_string())
+        }
+        LowerRequest::LowerNobleSsa { ssa_source } => {
+            let art = lower_noble_ssa_to_native_llvm(&ssa_source)?;
+            serde_json::to_value(art).map_err(|e| e.to_string())
+        }
+        LowerRequest::CheckAffineLinearity {
+            fn_name,
+            num_buffers,
+            num_inputs,
+            noble_source,
+        } => {
+            let cert =
+                check_noble_buffer_linearity(&fn_name, num_buffers, num_inputs, &noble_source)?;
+            serde_json::to_value(cert).map_err(|e| e.to_string())
+        }
+        LowerRequest::AuditLlvmProvenance {
+            llvm_ir,
+            upstream_cert,
+        } => {
+            let audit = audit_lowered_llvm_provenance(&llvm_ir, upstream_cert.as_ref())?;
+            serde_json::to_value(audit).map_err(|e| e.to_string())
+        }
     }
 }
 
 fn cli_arg_val(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn cli_has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
 }
 
 fn main() {
@@ -250,14 +324,18 @@ fn main() {
         println!("noble-gpu-lower 0.1.0");
         return;
     }
-    if args.get(1).map(String::as_str) == Some("certify-kernel") {
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("certify-kernel" | "unified-certify")
+    ) {
+        let is_unified = args[1] == "unified-certify";
         let rest = &args[2..];
         let ngraph_path = match rest.first() {
             Some(p) => PathBuf::from(p),
             None => {
                 println!(
                     "{}",
-                    serde_json::json!({"status":"error","error":"certify-kernel requires <KERNEL.ngraph>"})
+                    serde_json::json!({"status":"error","error": format!("{} requires <KERNEL.ngraph>", args[1])})
                 );
                 std::process::exit(2);
             }
@@ -267,7 +345,7 @@ fn main() {
             None => {
                 println!(
                     "{}",
-                    serde_json::json!({"status":"error","error":"certify-kernel requires --db <PATH>"})
+                    serde_json::json!({"status":"error","error": format!("{} requires --db <PATH>", args[1])})
                 );
                 std::process::exit(2);
             }
@@ -295,7 +373,55 @@ fn main() {
             f32_min,
             f32_max,
         };
-        match run_certify_kernel(&cargs) {
+        let res = if is_unified {
+            run_unified_certify(&cargs)
+        } else {
+            run_certify_kernel(&cargs)
+        };
+        match res {
+            Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+            Err(e) => {
+                println!("{}", serde_json::json!({"status": "error", "error": e}));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("build-native") {
+        let rest = &args[2..];
+        let from_codebase_db = cli_arg_val(rest, "--from-codebase").map(PathBuf::from);
+        let noble_path = if from_codebase_db.is_none() {
+            rest.first()
+                .filter(|s| !s.starts_with("--"))
+                .map(PathBuf::from)
+        } else {
+            None
+        };
+        let entry_name = cli_arg_val(rest, "--entry").unwrap_or_else(|| "noble_main".to_string());
+        let out_dir = match cli_arg_val(rest, "--out-dir") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error":"build-native requires --out-dir <DIR>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let backend = cli_arg_val(rest, "--backend").unwrap_or_else(|| "redb".to_string());
+        let workspace =
+            PathBuf::from(cli_arg_val(rest, "--workspace").unwrap_or_else(|| ".".to_string()));
+        let link_exe = cli_has_flag(rest, "--link-exe");
+        let bargs = BuildNativeArgs {
+            noble_path,
+            from_codebase_db,
+            backend,
+            entry_name,
+            out_dir,
+            link_exe,
+            workspace,
+        };
+        match run_build_native(&bargs) {
             Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
             Err(e) => {
                 println!("{}", serde_json::json!({"status": "error", "error": e}));

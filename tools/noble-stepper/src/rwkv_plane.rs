@@ -189,6 +189,26 @@ pub enum ControlOp {
     },
     /// Forbidden ambient GPU dispatch without passing a linear `CudaHandle` (must fail closed).
     AmbientDispatch { op: CudaOp },
+    /// Allocate a linear device buffer with verified `TensorDesc` bounds (`RWKV-ASYNC-01`).
+    AllocBuffer { buf_id: String, desc: TensorDesc },
+    /// Asynchronous GPU kernel launch: consumes `in_handle` -> `out_handle`, acquires shared
+    /// read borrows on `read_bufs` and exclusive write borrows on `write_bufs`, and mints a
+    /// move-only linear completion capability `fence_id` that MUST be awaited before conflicting
+    /// access or reclamation (`RWKV-ASYNC-01`).
+    LaunchAsync {
+        in_handle: String,
+        out_handle: String,
+        fence_id: String,
+        op: CudaOp,
+        read_bufs: Vec<String>,
+        write_bufs: Vec<String>,
+    },
+    /// Consume a linear `GpuFence` completion capability, releasing all in-flight device borrows.
+    AwaitFence { fence_id: String },
+    /// Host read of a GPU buffer: forbidden while an unawaited GPU write is in flight.
+    HostReadBuffer { buf_id: String },
+    /// Reclaim a linear GPU buffer: forbidden while ANY unawaited GPU read or write is in flight.
+    FreeBuffer { buf_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -197,23 +217,43 @@ pub struct LinearityReceipt {
     pub verified: bool,
     pub ops_checked: usize,
     pub dispatches_checked: usize,
+    pub async_launches_checked: usize,
+    pub fences_awaited: usize,
     pub host_leaf_receipt_blake3: String,
 }
 
-/// Verifies strict linear ownership of `CudaHandle` tokens and `TensorDesc` bounds across
-/// every host-leaf dispatch:
+#[derive(Clone, Debug)]
+struct BufferState {
+    layout_blake3: String,
+    inflight_reads: usize,
+    inflight_writer: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct FenceRecord {
+    read_bufs: Vec<String>,
+    write_bufs: Vec<String>,
+}
+
+/// Verifies strict linear ownership of `CudaHandle` tokens, `TensorDesc` bounds, AND
+/// asynchronous GPU launch completion capabilities (`RWKV-ASYNC-01`):
 /// - Forbids `DupHandle` (non-`Data` linear resource).
 /// - Forbids `AmbientDispatch` (no hidden/ambient GPU access).
-/// - Forbids use-after-move / double-release.
-/// - Forbids silent drop (every acquired handle MUST be consumed before plan exit).
+/// - Forbids use-after-move / double-release / silent drop of handles, buffers, or fences.
+/// - Forbids concurrent write-write or read-write data races across unawaited GPU launches.
+/// - Forbids host reads during in-flight GPU writes and buffer reclamation during any in-flight GPU use.
 pub fn verify_linear_cuda_plan(
     ops: &[ControlOp],
     index_width: IndexWidth,
 ) -> Result<LinearityReceipt, String> {
     let mut live_handles: BTreeMap<String, String> = BTreeMap::new();
+    let mut live_buffers: BTreeMap<String, BufferState> = BTreeMap::new();
+    let mut live_fences: BTreeMap<String, FenceRecord> = BTreeMap::new();
     let mut dispatches_checked = 0usize;
+    let mut async_launches_checked = 0usize;
+    let mut fences_awaited = 0usize;
     let mut h = blake3::Hasher::new();
-    h.update(b"noble-rwkv-host-leaf-plan/v1\0");
+    h.update(b"noble-rwkv-host-leaf-plan/v2\0");
 
     for (pc, op) in ops.iter().enumerate() {
         match op {
@@ -275,9 +315,186 @@ pub fn verify_linear_cuda_plan(
                     "pc {pc}: ambient GPU refusal: `{cuda_op:?}` requires an explicit linear CudaHandle capability token"
                 ));
             }
+            ControlOp::AllocBuffer { buf_id, desc } => {
+                if live_buffers.contains_key(buf_id) {
+                    return Err(format!("pc {pc}: duplicate live GPU buffer `{buf_id}`"));
+                }
+                let proof = desc.verify_bounds(index_width)?;
+                h.update(b"alloc:");
+                h.update(buf_id.as_bytes());
+                h.update(b":");
+                h.update(proof.layout_blake3.as_bytes());
+                h.update(b"\n");
+                live_buffers.insert(
+                    buf_id.clone(),
+                    BufferState {
+                        layout_blake3: proof.layout_blake3,
+                        inflight_reads: 0,
+                        inflight_writer: None,
+                    },
+                );
+            }
+            ControlOp::LaunchAsync {
+                in_handle,
+                out_handle,
+                fence_id,
+                op: cuda_op,
+                read_bufs,
+                write_bufs,
+            } => {
+                let device = live_handles.remove(in_handle).ok_or_else(|| {
+                    format!("pc {pc}: async launch linearity violation: CudaHandle `{in_handle}` is not live")
+                })?;
+                if live_handles.contains_key(out_handle) {
+                    return Err(format!(
+                        "pc {pc}: output CudaHandle `{out_handle}` shadows an unconsumed live handle"
+                    ));
+                }
+                if live_fences.contains_key(fence_id) {
+                    return Err(format!(
+                        "pc {pc}: duplicate unawaited GpuFence `{fence_id}` (silent drop forbidden)"
+                    ));
+                }
+                // Check intra-launch aliasing (write_bufs must be disjoint from each other and from read_bufs)
+                let mut write_set = std::collections::BTreeSet::new();
+                for wb in write_bufs {
+                    if !write_set.insert(wb.as_str()) {
+                        return Err(format!(
+                            "pc {pc}: async GPU aliasing hazard: buffer `{wb}` listed twice in write_bufs of fence `{fence_id}`"
+                        ));
+                    }
+                    if read_bufs.iter().any(|rb| rb == wb) {
+                        return Err(format!(
+                            "pc {pc}: async GPU aliasing hazard: buffer `{wb}` is both read and written in launch `{fence_id}`"
+                        ));
+                    }
+                }
+                // Validate cross-launch hazards BEFORE mutating state
+                for rb in read_bufs {
+                    let st = live_buffers.get(rb).ok_or_else(|| {
+                        format!("pc {pc}: async GPU launch `{fence_id}` references non-live read buffer `{rb}`")
+                    })?;
+                    if let Some(writer) = &st.inflight_writer {
+                        return Err(format!(
+                            "pc {pc}: async GPU read-after-write hazard on `{rb}`: unawaited writer fence `{writer}` still in flight"
+                        ));
+                    }
+                }
+                for wb in write_bufs {
+                    let st = live_buffers.get(wb).ok_or_else(|| {
+                        format!("pc {pc}: async GPU launch `{fence_id}` references non-live write buffer `{wb}`")
+                    })?;
+                    if let Some(writer) = &st.inflight_writer {
+                        return Err(format!(
+                            "pc {pc}: async GPU write-after-write hazard on `{wb}`: unawaited writer fence `{writer}` still in flight"
+                        ));
+                    }
+                    if st.inflight_reads > 0 {
+                        return Err(format!(
+                            "pc {pc}: async GPU write-after-read hazard on `{wb}`: {} unawaited reader launch(es) still in flight",
+                            st.inflight_reads
+                        ));
+                    }
+                }
+                // Acquire borrows atomically and mint linear GpuFence capability
+                h.update(b"launch-async:");
+                h.update(fence_id.as_bytes());
+                h.update(b":");
+                h.update(format!("{cuda_op:?}").as_bytes());
+                for rb in read_bufs {
+                    let st = live_buffers.get_mut(rb).unwrap();
+                    st.inflight_reads += 1;
+                    h.update(b":r=");
+                    h.update(st.layout_blake3.as_bytes());
+                }
+                for wb in write_bufs {
+                    let st = live_buffers.get_mut(wb).unwrap();
+                    st.inflight_writer = Some(fence_id.clone());
+                    h.update(b":w=");
+                    h.update(st.layout_blake3.as_bytes());
+                }
+                h.update(b"\n");
+                live_fences.insert(
+                    fence_id.clone(),
+                    FenceRecord {
+                        read_bufs: read_bufs.clone(),
+                        write_bufs: write_bufs.clone(),
+                    },
+                );
+                live_handles.insert(out_handle.clone(), device);
+                async_launches_checked += 1;
+            }
+            ControlOp::AwaitFence { fence_id } => {
+                let rec = live_fences.remove(fence_id).ok_or_else(|| {
+                    format!(
+                        "pc {pc}: async GPU fence linearity violation: GpuFence `{fence_id}` is missing or already awaited"
+                    )
+                })?;
+                for rb in &rec.read_bufs {
+                    if let Some(st) = live_buffers.get_mut(rb) {
+                        st.inflight_reads = st.inflight_reads.saturating_sub(1);
+                    }
+                }
+                for wb in &rec.write_bufs {
+                    if let Some(st) = live_buffers.get_mut(wb) {
+                        st.inflight_writer = None;
+                    }
+                }
+                h.update(b"await:");
+                h.update(fence_id.as_bytes());
+                h.update(b"\n");
+                fences_awaited += 1;
+            }
+            ControlOp::HostReadBuffer { buf_id } => {
+                let st = live_buffers.get(buf_id).ok_or_else(|| {
+                    format!("pc {pc}: host read on non-live GPU buffer `{buf_id}`")
+                })?;
+                if let Some(writer) = &st.inflight_writer {
+                    return Err(format!(
+                        "pc {pc}: async GPU host-read hazard on `{buf_id}`: must await fence `{writer}` before host read"
+                    ));
+                }
+                h.update(b"host-read:");
+                h.update(buf_id.as_bytes());
+                h.update(b"\n");
+            }
+            ControlOp::FreeBuffer { buf_id } => {
+                let st = live_buffers.get(buf_id).ok_or_else(|| {
+                    format!("pc {pc}: double-free or unknown GPU buffer `{buf_id}`")
+                })?;
+                if let Some(writer) = &st.inflight_writer {
+                    return Err(format!(
+                        "pc {pc}: async GPU use-after-free hazard on `{buf_id}`: unawaited writer fence `{writer}` still in flight"
+                    ));
+                }
+                if st.inflight_reads > 0 {
+                    return Err(format!(
+                        "pc {pc}: async GPU use-after-free hazard on `{buf_id}`: {} unawaited reader launch(es) still in flight",
+                        st.inflight_reads
+                    ));
+                }
+                live_buffers.remove(buf_id);
+                h.update(b"free:");
+                h.update(buf_id.as_bytes());
+                h.update(b"\n");
+            }
         }
     }
 
+    if !live_fences.is_empty() {
+        let leaked: Vec<String> = live_fences.keys().cloned().collect();
+        return Err(format!(
+            "async GPU linearity refusal: unawaited GpuFence completion capability(s): {}",
+            leaked.join(", ")
+        ));
+    }
+    if !live_buffers.is_empty() {
+        let leaked: Vec<String> = live_buffers.keys().cloned().collect();
+        return Err(format!(
+            "async GPU linearity refusal: unfreed GPU buffer(s): {}",
+            leaked.join(", ")
+        ));
+    }
     if !live_handles.is_empty() {
         let leaked: Vec<String> = live_handles.keys().cloned().collect();
         return Err(format!(
@@ -291,6 +508,8 @@ pub fn verify_linear_cuda_plan(
         verified: true,
         ops_checked: ops.len(),
         dispatches_checked,
+        async_launches_checked,
+        fences_awaited,
         host_leaf_receipt_blake3: h.finalize().to_hex().to_string(),
     })
 }
@@ -616,5 +835,133 @@ mod tests {
         assert!(rep.exact_zero_drift);
         assert_eq!(rep.max_abs_birth_drift, 0);
         assert!(rep.reflect_recipe_source.contains("(alpha_res 0)"));
+    }
+
+    #[test]
+    fn async_gpu_completion_capabilities_prevent_hazards() {
+        let mk_buf = |name: &str| TensorDesc {
+            name: name.into(),
+            dtype: DType::F32,
+            shape: vec![32, 256],
+            strides: vec![256, 1],
+            byte_offset: 0,
+            max_bytes: 32 * 256 * 4,
+            align_bytes: 16,
+        };
+        // Valid concurrent multi-stream shared reads + disjoint writes + await + host read + free
+        let good = vec![
+            ControlOp::AcquireHandle {
+                handle_id: "s0".into(),
+                device: "spark-gb10:0".into(),
+            },
+            ControlOp::AllocBuffer {
+                buf_id: "weights".into(),
+                desc: mk_buf("weights"),
+            },
+            ControlOp::AllocBuffer {
+                buf_id: "out_a".into(),
+                desc: mk_buf("out_a"),
+            },
+            ControlOp::AllocBuffer {
+                buf_id: "out_b".into(),
+                desc: mk_buf("out_b"),
+            },
+            ControlOp::LaunchAsync {
+                in_handle: "s0".into(),
+                out_handle: "s1".into(),
+                fence_id: "f_a".into(),
+                op: CudaOp::Wkv7Step,
+                read_bufs: vec!["weights".into()],
+                write_bufs: vec!["out_a".into()],
+            },
+            // Concurrent read of `weights` into disjoint `out_b` is LEGAL!
+            ControlOp::LaunchAsync {
+                in_handle: "s1".into(),
+                out_handle: "s2".into(),
+                fence_id: "f_b".into(),
+                op: CudaOp::ChannelMix,
+                read_bufs: vec!["weights".into()],
+                write_bufs: vec!["out_b".into()],
+            },
+            ControlOp::AwaitFence {
+                fence_id: "f_a".into(),
+            },
+            ControlOp::HostReadBuffer {
+                buf_id: "out_a".into(),
+            },
+            ControlOp::AwaitFence {
+                fence_id: "f_b".into(),
+            },
+            ControlOp::HostReadBuffer {
+                buf_id: "out_b".into(),
+            },
+            ControlOp::FreeBuffer {
+                buf_id: "out_a".into(),
+            },
+            ControlOp::FreeBuffer {
+                buf_id: "out_b".into(),
+            },
+            ControlOp::FreeBuffer {
+                buf_id: "weights".into(),
+            },
+            ControlOp::ReleaseHandle {
+                handle_id: "s2".into(),
+            },
+        ];
+        let rec = verify_linear_cuda_plan(&good, IndexWidth::I64).unwrap();
+        assert_eq!(rec.async_launches_checked, 2);
+        assert_eq!(rec.fences_awaited, 2);
+
+        // Hazard 1: Host read before awaiting writer fence
+        let mut bad_host_read = good.clone();
+        bad_host_read.insert(
+            5,
+            ControlOp::HostReadBuffer {
+                buf_id: "out_a".into(),
+            },
+        );
+        assert!(verify_linear_cuda_plan(&bad_host_read, IndexWidth::I64)
+            .unwrap_err()
+            .contains("host-read hazard"));
+
+        // Hazard 2: Freeing buffer while GPU read is still in flight (async UAF!)
+        let mut bad_free = good.clone();
+        bad_free.insert(
+            6,
+            ControlOp::FreeBuffer {
+                buf_id: "weights".into(),
+            },
+        );
+        assert!(verify_linear_cuda_plan(&bad_free, IndexWidth::I64)
+            .unwrap_err()
+            .contains("use-after-free hazard"));
+
+        // Hazard 3: Read-after-write hazard across unawaited launches
+        let mut bad_raw = good.clone();
+        bad_raw[5] = ControlOp::LaunchAsync {
+            in_handle: "s1".into(),
+            out_handle: "s2".into(),
+            fence_id: "f_b".into(),
+            op: CudaOp::ChannelMix,
+            read_bufs: vec!["out_a".into()],
+            write_bufs: vec!["out_b".into()],
+        };
+        assert!(verify_linear_cuda_plan(&bad_raw, IndexWidth::I64)
+            .unwrap_err()
+            .contains("read-after-write hazard"));
+
+        // Hazard 4: Write-after-write hazard across unawaited launches
+        let mut bad_waw = good.clone();
+        bad_waw[5] = ControlOp::LaunchAsync {
+            in_handle: "s1".into(),
+            out_handle: "s2".into(),
+            fence_id: "f_b".into(),
+            op: CudaOp::ChannelMix,
+            read_bufs: vec!["weights".into()],
+            write_bufs: vec!["out_a".into()],
+        };
+        assert!(verify_linear_cuda_plan(&bad_waw, IndexWidth::I64)
+            .unwrap_err()
+            .contains("write-after-write hazard"));
     }
 }

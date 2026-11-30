@@ -1633,6 +1633,44 @@ void check_wkv7(int64_t B, int64_t T, const float* s0, const float* w, const flo
       results['GPU-HW-17'] = fr.cases['GPU-HW-17'];
     }
 
+    // ── GPU-HW-18..21: Unified 4-Pillar Loop + Real `.noble` Native Compiler + Certified RWKV-7 Layer + Matrix-Unit GEMM & AVX-512 SIMD ──
+    {
+      const ufRes = runCmd('bun', [path.join(repoRoot, 'verification/gpu-lower/unified-frontier.mjs')], {
+        env: { ...baseEnv, COMPILER_LAB_BIN: compilerLabBin, ALIVE_TV_BIN: aliveTvBin },
+      });
+      assert.equal(ufRes.status, 0, `unified-frontier.mjs failed:\n${ufRes.stdout}\n${ufRes.stderr}`);
+      const uf = JSON.parse(ufRes.stdout.trim());
+      assert.equal(uf.status, 'ok');
+      results['GPU-HW-18'] = uf.GPU_HW_18;
+      results['GPU-HW-19'] = uf.GPU_HW_19;
+      results['GPU-HW-20'] = uf.GPU_HW_20;
+      results['GPU-HW-21'] = uf.GPU_HW_21;
+    }
+
+    // ── GPU-HW-22: Host-Free Local CI Regression Gate + Mach-O ARM64 Binary Facts Verification ──
+    {
+      const ciRes = runCmd('bun', [path.join(repoRoot, 'verification/gpu-lower/ci-gate.mjs')], {
+        env: { ...baseEnv, COMPILER_LAB_BIN: compilerLabBin, ALIVE_TV_BIN: aliveTvBin },
+      });
+      assert.equal(ciRes.status, 0, `ci-gate.mjs failed:\n${ciRes.stdout}\n${ciRes.stderr}`);
+      const ci = JSON.parse(ciRes.stdout.trim());
+      assert.equal(ci.status, 'ok');
+      results['GPU-HW-22'] = ci;
+    }
+
+    // ── GPU-HW-23..25: Upstream Linear Affine Typing + Explicit `noble-ssa/0` View + Async GPU Completion Capabilities ──
+    {
+      const saaRes = runCmd('bun', [path.join(repoRoot, 'verification/gpu-lower/ssa-affine-async.mjs')], {
+        env: { ...baseEnv, COMPILER_LAB_BIN: compilerLabBin, ALIVE_TV_BIN: aliveTvBin },
+      });
+      assert.equal(saaRes.status, 0, `ssa-affine-async.mjs failed:\n${saaRes.stdout}\n${saaRes.stderr}`);
+      const saa = JSON.parse(saaRes.stdout.trim());
+      assert.equal(saa.status, 'ok');
+      results['GPU-HW-23'] = saa.GPU_HW_23;
+      results['GPU-HW-24'] = saa.GPU_HW_24;
+      results['GPU-HW-25'] = saa.GPU_HW_25;
+    }
+
     console.log(JSON.stringify({ schema: 'noble-gpu-hw-verification/v1', status: 'passed', cases: results }, null, 2));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
