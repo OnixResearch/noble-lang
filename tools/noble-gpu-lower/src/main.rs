@@ -18,7 +18,9 @@ use noble_gpu_lower::equiv::{
 use noble_gpu_lower::ir::{blake3_domain, parse_ngraph, sanitize_ident, GraphProfile};
 use noble_gpu_lower::lower_cuda_hip::{emit_cuda_hip_and_c11, parse_cuda_hip_scalar_to_egg_expr};
 use noble_gpu_lower::lower_gemm_tiled::emit_tiled_gemm_bundle;
-use noble_gpu_lower::lower_llvm_gpu::{build_compiler_lab_llvm_pair_request, emit_all_llvm_gpu};
+use noble_gpu_lower::lower_llvm_gpu::{
+    build_compiler_lab_llvm_pair_request, emit_all_llvm_gpu, X86_64_TRIPLE,
+};
 use noble_gpu_lower::lower_mlir::{emit_mlir, parse_mlir_scalar_to_egg_expr};
 use noble_gpu_lower::lower_mlx::{emit_mlx, parse_mlx_metal_to_egg_expr, parse_mlx_py_to_egg_expr};
 use noble_gpu_lower::lower_noble_native::{
@@ -30,6 +32,10 @@ use noble_gpu_lower::lower_rwkv7_layer::{emit_rwkv7_layer_bundle, Rwkv7LayerConf
 use noble_gpu_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
 use noble_gpu_lower::lsp_server::{run_check_cli, run_lsp_stdio, CheckCliArgs};
 use noble_gpu_lower::nssa_module::{lower_nssa_module_to_llvm, run_build_nssa, BuildNssaArgs};
+use noble_gpu_lower::refinement_store::{
+    run_propagate_hash, run_register_refinement, run_resolve_pinned, PropagateHashArgs,
+    RegisterRefinementArgs, ResolvePinnedArgs, DEFAULT_TARGET_CPU,
+};
 use noble_gpu_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_gpu_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
 use noble_gpu_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
@@ -881,6 +887,180 @@ fn main() {
             }))
             .unwrap_or_default()
         );
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("register-refinement") {
+        let rest = &args[2..];
+        let store_path = match cli_arg_val(rest, "--store") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"register-refinement requires --store <STORE.json>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let ref_path = match cli_arg_val(rest, "--ref") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"register-refinement requires --ref <REF.nssa>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let impl_path = match cli_arg_val(rest, "--impl") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"register-refinement requires --impl <FAST.nssa>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let fn_name = match cli_arg_val(rest, "--fn") {
+            Some(n) => n,
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"register-refinement requires --fn <NAME>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let target_cpu =
+            cli_arg_val(rest, "--target-cpu").unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
+        let target_triple =
+            cli_arg_val(rest, "--target-triple").unwrap_or_else(|| X86_64_TRIPLE.to_string());
+        let rargs = RegisterRefinementArgs {
+            store_path,
+            ref_path,
+            impl_path,
+            fn_name,
+            target_cpu,
+            target_triple,
+        };
+        match run_register_refinement(&rargs) {
+            Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("resolve-pinned") {
+        let rest = &args[2..];
+        let store_path = match cli_arg_val(rest, "--store") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"resolve-pinned requires --store <STORE.json>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let ref_hash = match cli_arg_val(rest, "--ref-hash") {
+            Some(h) => h,
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"resolve-pinned requires --ref-hash <H_REF>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let pin = cli_arg_val(rest, "--pin");
+        let target_cpu =
+            cli_arg_val(rest, "--target-cpu").unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
+        let target_triple =
+            cli_arg_val(rest, "--target-triple").unwrap_or_else(|| X86_64_TRIPLE.to_string());
+        let pargs = ResolvePinnedArgs {
+            store_path,
+            ref_hash,
+            pin,
+            target_cpu,
+            target_triple,
+        };
+        match run_resolve_pinned(&pargs) {
+            Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("propagate-hash") {
+        let rest = &args[2..];
+        let ns_path = match cli_arg_val(rest, "--ns") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"propagate-hash requires --ns <NS.json>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let from_hash = match cli_arg_val(rest, "--from") {
+            Some(h) => h,
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"propagate-hash requires --from <H_OLD>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let to_hash = match cli_arg_val(rest, "--to") {
+            Some(h) => h,
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"propagate-hash requires --to <H_NEW>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let dir_path = match cli_arg_val(rest, "--dir") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"propagate-hash requires --dir <DIR>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let apply = cli_has_flag(rest, "--apply");
+        let pargs = PropagateHashArgs {
+            ns_path,
+            from_hash,
+            to_hash,
+            dir_path,
+            apply,
+        };
+        match run_propagate_hash(&pargs) {
+            Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
         return;
     }
     let input = if args.len() == 3 && args[1] == "--request" {
