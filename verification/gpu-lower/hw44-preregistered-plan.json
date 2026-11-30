@@ -1,0 +1,98 @@
+{
+  "schema": "noble-hw44-preregistered-plan/v1",
+  "milestone": "GPU-HW-44",
+  "title": "Buy Weights or Buy Code? Pre-Registered 150-Task x 5-Arm Dominance, Lexical/Oracle Control, Alive2 CEGIS, and llvm-mca Superoptimization Trial",
+  "preregistered_utc": "2026-11-30T18:45:00Z",
+  "motivation": "Directly addresses every methodological critique raised in independent peer reviews of GPU-HW-43 by underclass/claude-fable-5-2 and underclass/gpt-6.2-astra: (1) missing same-frontier-model direct codegen Arm 4 baseline, (2) missing cheap lexical/keyword prior control, (3) missing oracle unigram ceiling control, (4) unequal wall-clock budgets between arms, (5) incomplete CEGIS loop on Alive2 counterexamples (T3_04), (6) lexical leakage in crossover-corpus-100.json (94.5% verbatim ops/constants), and (7) superoptimization cost comparison via llvm-mca.",
+  "corpora": {
+    "split_a_frozen": {
+      "path": "verification/gpu-lower/crossover-corpus-100.json",
+      "tasks": 100,
+      "tiers": "T1..T5 (20 per tier)",
+      "prompt_field": "spec_english",
+      "sha256": "f26b61bc28e5a3f92e923da46afe0f3779112070c437f3862ff457688bda964e",
+      "lexical_leakage_verbatim_pct": 94.5
+    },
+    "split_b_heldout": {
+      "path": "verification/gpu-lower/hw44-heldout-paraphrased-50.json",
+      "tasks": 50,
+      "families": "F01..F10 (10 independent semantic families x 5 tasks/family, 1 per tier T1..T5)",
+      "prompt_field": "spec_english_paraphrase",
+      "sha256": "13b2e7c2e00d6e246342f951cb4d91b87b67e9d08b53b5dd85afdaccfc7dd71b",
+      "lexical_leakage_verbatim_pct": 0.0
+    }
+  },
+  "shared_grammar": {
+    "ops": [
+      "i64.add",
+      "i64.sub",
+      "i64.mul",
+      "i64.neg",
+      "i64.xor",
+      "i64.and",
+      "i64.or",
+      "i64.shl",
+      "i64.shr",
+      "i64.lt",
+      "i64.eq",
+      "if"
+    ],
+    "constants": [0, 1, 2, 3, 4, 5, 7, 8, 11, 13, 16, 26, 31, 64, 255, 1024, 65536],
+    "semantics_note": "Total poison-free 64-bit wrapping two's-complement arithmetic; i64.shl and logical i64.shr explicitly mask shift amount via (b & 63) in noble-gpu-lower before LLVM shl/lshr."
+  },
+  "budget_and_deadlines": {
+    "common_total_wall_budget_ms": 120000,
+    "clock_accounting": "Every arm charges total_wall_ms = infer_ms + search_ms + verify_ms (including API queueing, retries, CEGIS rounds, lowering, LLVM opt -O3, Alive2 v21.0, and native execution). Post-hoc llvm-mca measurement is strictly outside synthesis budget.",
+    "anytime_deadlines_ms": [2000, 30000, 120000],
+    "primary_endpoint": "verified_coverage_at_120000ms",
+    "search_limits": {
+      "max_nodes": 10000000,
+      "max_heap": 1500000,
+      "max_depth": 9,
+      "max_cegis_rounds_enum": 5,
+      "max_cegis_rounds_codegen": 3
+    }
+  },
+  "arms": [
+    {
+      "id": "arm1_unguided_cegis",
+      "description": "Uniform unguided OE bottom-up best-first search (cost=1.0) + Alive2 CEGIS loop up to 120s total wall-clock."
+    },
+    {
+      "id": "armK_keyword_cegis",
+      "description": "Zero-LLM deterministic lexical/keyword/word-numeral prior extracted from English spec + OE + Alive2 CEGIS loop up to 120s."
+    },
+    {
+      "id": "armO_oracle_cegis",
+      "description": "Diagnostic upper-bound control: exact bag-of-symbols indicator prior extracted from reference_ssa + OE + Alive2 CEGIS loop up to 120s."
+    },
+    {
+      "id": "arm3b_frontier_weights_cegis",
+      "description": "underclass/gpt-6.2-astra (omp --thinking=low) flat JSON per-symbol relevance weights (NO code generated) + OE + Alive2 CEGIS loop, charging exact infer_ms out of 120s."
+    },
+    {
+      "id": "arm4_frontier_codegen_cegis",
+      "description": "Same underclass/gpt-6.2-astra (omp --thinking=low) emitting noble-ssa/0 directly (exact same 12-op grammar including if), verified by identical Alive2 + native pipeline, up to 3 CEGIS repair rounds feeding compiler errors / failing vectors / Alive2 counterexamples within 120s."
+    }
+  ],
+  "superoptimization_metrics": {
+    "target_cpu": "znver4",
+    "metrics": [
+      "noble_ssa_op_count",
+      "llvm_o3_ir_inst_count",
+      "x86_inst_count",
+      "llvm_mca_uops",
+      "llvm_mca_cycles",
+      "llvm_mca_rthroughput"
+    ]
+  },
+  "statistical_plan": {
+    "paired_tests": "Exact two-sided McNemar test on all key arm pairs at 120s primary endpoint.",
+    "clustered_ci": "Deterministic seeded (0x48573434) 10,000-resample family_id-clustered bootstrap 95% CIs on Split B (10 families x 5 tasks)."
+  },
+  "decision_rules": {
+    "kill_llm_weights_as_synthesizer": "Kill if (a) armK_keyword_cegis lands within 5 tasks (<=3.33 pp combined or <=5 tasks on frozen split) of arm3b_frontier_weights_cegis, OR (b) arm4_frontier_codegen_cegis beats arm3b_frontier_weights_cegis at 120s with McNemar p < 0.01 AND arm3b uniquely solves < 8 tasks AND arm3b fails to beat arm4 strictly in superopt cost on >= 20% of joint solves.",
+    "pass_llm_weights_as_synthesizer": "Pass only if arm3b_frontier_weights_cegis beats EVERY baseline (arm1, armK, arm4) by >= 10 percentage points at 120s with Split B family-clustered 95% CI lower bound > 0.",
+    "pass_superoptimizer_pivot": "Validate the superoptimizer pivot if arm4_frontier_codegen_cegis dominates raw synthesis coverage while enumerative search (arm3b/armO/armK/arm1) finds strictly cheaper verified programs (noble_ssa_op_count OR llvm_mca_rthroughput OR x86_inst_count) than arm4 or reference_ssa on >= 20% of jointly solved tasks."
+  }
+}

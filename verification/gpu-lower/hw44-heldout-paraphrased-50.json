@@ -1,0 +1,4079 @@
+{
+  "schema": "noble-hw44-heldout-corpus/1",
+  "description": "GPU-HW-44 family-held-out paraphrased 50-task benchmark corpus (10 independent semantic families x 5 tiers) with deliberately paraphrased unambiguous English specifications designed to defeat naive lexical/keyword matchers.",
+  "grammar": {
+    "ops": [
+      "i64.add",
+      "i64.sub",
+      "i64.mul",
+      "i64.neg",
+      "i64.xor",
+      "i64.and",
+      "i64.or",
+      "i64.shl",
+      "i64.shr",
+      "i64.lt",
+      "i64.eq",
+      "if"
+    ],
+    "constants": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      7,
+      8,
+      11,
+      13,
+      16,
+      26,
+      31,
+      64,
+      255,
+      1024,
+      65536
+    ]
+  },
+  "tiers": [
+    {
+      "tier": 1,
+      "count": 10,
+      "op_count_range": [
+        1,
+        2
+      ],
+      "depth_range": [
+        1,
+        2
+      ],
+      "description": "Tier 1: Trivial (1-2 ops, depth 1-2, 1-2 vars)"
+    },
+    {
+      "tier": 2,
+      "count": 10,
+      "op_count_range": [
+        3,
+        4
+      ],
+      "depth_range": [
+        2,
+        3
+      ],
+      "description": "Tier 2: Shallow (3-4 ops, depth 2-3, 1-3 vars)"
+    },
+    {
+      "tier": 3,
+      "count": 10,
+      "op_count_range": [
+        5,
+        6
+      ],
+      "depth_range": [
+        3,
+        4
+      ],
+      "description": "Tier 3: Medium (5-6 ops, depth 3-4, 1-4 vars + reuse/branches)"
+    },
+    {
+      "tier": 4,
+      "count": 10,
+      "op_count_range": [
+        7,
+        8
+      ],
+      "depth_range": [
+        4,
+        5
+      ],
+      "description": "Tier 4: Complex (7-8 ops, depth 4-5, 1-4 vars + deeper reuse/conditionals)"
+    },
+    {
+      "tier": 5,
+      "count": 10,
+      "op_count_range": [
+        9,
+        12
+      ],
+      "depth_range": [
+        5,
+        7
+      ],
+      "description": "Tier 5: Deep (9-12 ops, depth 5-7, 1-4 vars + heavy multi-use & nested conditionals)"
+    }
+  ],
+  "families": [
+    {
+      "family_id": "F01",
+      "family_name": "Bitfield Extraction & Masking",
+      "count": 5,
+      "description": "Extracting, isolating, and combining unsigned sub-word bitfields via logical right shifts and bitmasks."
+    },
+    {
+      "family_id": "F02",
+      "family_name": "Clamping, Thresholds & Saturation",
+      "count": 5,
+      "description": "Signed threshold indicators, fixed and dynamic interval clamping, and symmetric saturation."
+    },
+    {
+      "family_id": "F03",
+      "family_name": "Sign, Magnitude & Selection",
+      "count": 5,
+      "description": "Bitwise complement, rectification, three-way signum, magnitude comparison, and sign-modulated blends."
+    },
+    {
+      "family_id": "F04",
+      "family_name": "Polynomial & Affine Scaling",
+      "count": 5,
+      "description": "Univariate and multivariate polynomials, Chebyshev cubics, and Horner-factored affine transforms."
+    },
+    {
+      "family_id": "F05",
+      "family_name": "Bitwise Mixing & Hashing",
+      "count": 5,
+      "description": "Xorshift folds, multiply-xorshift avalanches, and multi-word hash/sponge mixing rounds."
+    },
+    {
+      "family_id": "F06",
+      "family_name": "Modular Alignment & Power-of-Two Rounding",
+      "count": 5,
+      "description": "Non-negative power-of-two remainders, ceiling/floor boundary alignment, padding calculations, and alignment-guarded rules."
+    },
+    {
+      "family_id": "F07",
+      "family_name": "Difference, Midpoint & Ordering Metrics",
+      "count": 5,
+      "description": "Point reflection, monus truncated excess, pairwise maxima, median-of-three, and three-element span."
+    },
+    {
+      "family_id": "F08",
+      "family_name": "Shift-Pack & Byte/Nybble Assembly",
+      "count": 5,
+      "description": "Bit-field packing, descriptor assembly, and 16-bit/24-bit byte-order (endianness) reversal."
+    },
+    {
+      "family_id": "F09",
+      "family_name": "Piecewise Linear & Step Functions",
+      "count": 5,
+      "description": "Kronecker delta step, two-slope leaky ramps, tiered rate schedules, and three-band piecewise linear rules."
+    },
+    {
+      "family_id": "F10",
+      "family_name": "Parity, Toggle & Bit-Flip Transforms",
+      "count": 5,
+      "description": "Even-parity detection, reflected binary Gray code, masked bit multiplexing, 4-bit nybble parity, and parity-guarded flips."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "H1_01",
+      "tier": 1,
+      "family_id": "F01",
+      "family_name": "Bitfield Extraction & Masking",
+      "fn_name": "h1_01_extract_octet1",
+      "params": [
+        "%w"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer w, isolate its second-lowest octet (bits eight through fifteen) by logically displacing w toward the least-significant end by one octet (eight bit positions, filling vacated upper bits with zeros) and retaining only the lowest eight bits.",
+      "reference_ssa": "fn h1_01_extract_octet1(%w: i64) -> i64 {\n  %t0 = i64.shr %w, 8\n  %out = i64.and %t0, 255\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 52,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          -1
+        ],
+        [
+          15
+        ],
+        [
+          16
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          4660
+        ],
+        [
+          65535
+        ],
+        [
+          65536
+        ],
+        [
+          1193046
+        ],
+        [
+          16909060
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        0,
+        255,
+        0,
+        0,
+        0,
+        1,
+        18,
+        255,
+        0,
+        52,
+        3
+      ]
+    },
+    {
+      "id": "H1_02",
+      "tier": 1,
+      "family_id": "F02",
+      "family_name": "Clamping, Thresholds & Saturation",
+      "fn_name": "h1_02_exceeds_byte_max",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer x, produce unity whenever x strictly exceeds an unsigned byte ceiling (two hundred fifty-five), and zero otherwise.",
+      "reference_ssa": "fn h1_02_exceeds_byte_max(%x: i64) -> i64 {\n  %out = i64.lt 255, %x\n  ret %out\n}\n",
+      "ref_op_count": 1,
+      "ref_depth": 1,
+      "ref_bpe_tokens_est": 41,
+      "test_inputs": [
+        [
+          -500
+        ],
+        [
+          -256
+        ],
+        [
+          -255
+        ],
+        [
+          -1
+        ],
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          254
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          100000
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1
+      ]
+    },
+    {
+      "id": "H1_03",
+      "tier": 1,
+      "family_id": "F03",
+      "family_name": "Sign, Magnitude & Selection",
+      "fn_name": "h1_03_ones_complement",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer x, form its bitwise one's complement by taking its sixty-four-bit wrapping additive inverse and decreasing the result by unity.",
+      "reference_ssa": "fn h1_03_ones_complement(%x: i64) -> i64 {\n  %t0 = i64.neg %x\n  %out = i64.sub %t0, 1\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 50,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          -1
+        ],
+        [
+          7
+        ],
+        [
+          8
+        ],
+        [
+          16
+        ],
+        [
+          64
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          -255
+        ],
+        [
+          65536
+        ],
+        [
+          11259375
+        ]
+      ],
+      "expected_outputs": [
+        -1,
+        -2,
+        0,
+        -8,
+        -9,
+        -17,
+        -65,
+        -256,
+        -257,
+        254,
+        -65537,
+        -11259376
+      ]
+    },
+    {
+      "id": "H1_04",
+      "tier": 1,
+      "family_id": "F04",
+      "family_name": "Polynomial & Affine Scaling",
+      "fn_name": "h1_04_fivefold_minus_three",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer x, form its fivefold multiple and decrease the result by three using sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h1_04_fivefold_minus_three(%x: i64) -> i64 {\n  %t0 = i64.mul %x, 5\n  %out = i64.sub %t0, 3\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 54,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          -1
+        ],
+        [
+          2
+        ],
+        [
+          -2
+        ],
+        [
+          5
+        ],
+        [
+          -7
+        ],
+        [
+          13
+        ],
+        [
+          -16
+        ],
+        [
+          64
+        ],
+        [
+          -100
+        ],
+        [
+          1024
+        ]
+      ],
+      "expected_outputs": [
+        -3,
+        2,
+        -8,
+        7,
+        -13,
+        22,
+        -38,
+        62,
+        -83,
+        317,
+        -503,
+        5117
+      ]
+    },
+    {
+      "id": "H1_05",
+      "tier": 1,
+      "family_id": "F05",
+      "family_name": "Bitwise Mixing & Hashing",
+      "fn_name": "h1_05_xorshift_fold16",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer x, logically displace x toward the least-significant end by two bytes (sixteen bit positions, filling vacated upper bits with zeros) and form the bitwise exclusive disjunction of x with that displaced copy.",
+      "reference_ssa": "fn h1_05_xorshift_fold16(%x: i64) -> i64 {\n  %s0 = i64.shr %x, 16\n  %out = i64.xor %x, %s0\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 52,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          -1
+        ],
+        [
+          15
+        ],
+        [
+          16
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          4660
+        ],
+        [
+          65535
+        ],
+        [
+          65536
+        ],
+        [
+          1193046
+        ],
+        [
+          16909060
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        1,
+        -281474976710656,
+        15,
+        16,
+        255,
+        256,
+        4660,
+        65535,
+        65537,
+        1193028,
+        16908806
+      ]
+    },
+    {
+      "id": "H1_06",
+      "tier": 1,
+      "family_id": "F06",
+      "family_name": "Modular Alignment & Power-of-Two Rounding",
+      "fn_name": "h1_06_mod_eight",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer x, determine its non-negative remainder modulo eight by retaining only its lowest three bits.",
+      "reference_ssa": "fn h1_06_mod_eight(%x: i64) -> i64 {\n  %out = i64.and %x, 7\n  ret %out\n}\n",
+      "ref_op_count": 1,
+      "ref_depth": 1,
+      "ref_bpe_tokens_est": 37,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          -1
+        ],
+        [
+          7
+        ],
+        [
+          8
+        ],
+        [
+          16
+        ],
+        [
+          64
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          -255
+        ],
+        [
+          65536
+        ],
+        [
+          11259375
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        1,
+        7,
+        7,
+        0,
+        0,
+        0,
+        7,
+        0,
+        1,
+        0,
+        7
+      ]
+    },
+    {
+      "id": "H1_07",
+      "tier": 1,
+      "family_id": "F07",
+      "family_name": "Difference, Midpoint & Ordering Metrics",
+      "fn_name": "h1_07_reflect_across_center",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers a and b, compute the mirror reflection of a across the center b (twice b decreased by a) using sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h1_07_reflect_across_center(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.add %b, %b\n  %out = i64.sub %t0, %a\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 60,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          -1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          -5,
+          -5
+        ],
+        [
+          -10,
+          5
+        ],
+        [
+          5,
+          -10
+        ],
+        [
+          8,
+          64
+        ],
+        [
+          65,
+          13
+        ],
+        [
+          255,
+          255
+        ],
+        [
+          -256,
+          255
+        ],
+        [
+          1024,
+          -1024
+        ],
+        [
+          65536,
+          31
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        -3,
+        3,
+        -5,
+        20,
+        -25,
+        120,
+        -39,
+        255,
+        766,
+        -3072,
+        -65474
+      ]
+    },
+    {
+      "id": "H1_08",
+      "tier": 1,
+      "family_id": "F08",
+      "family_name": "Shift-Pack & Byte/Nybble Assembly",
+      "fn_name": "h1_08_pack_high_halfword",
+      "params": [
+        "%hi",
+        "%lo"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers hi and lo, displace hi toward the most-significant end by two bytes (sixteen bit positions, filling vacated low bits with zeros) and form the bitwise union of that displaced value with lo.",
+      "reference_ssa": "fn h1_08_pack_high_halfword(%hi: i64, %lo: i64) -> i64 {\n  %s0 = i64.shl %hi, 16\n  %out = i64.or %s0, %lo\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 60,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          7,
+          7
+        ],
+        [
+          -13,
+          25
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          16
+        ],
+        [
+          -64,
+          -255
+        ],
+        [
+          1024,
+          513
+        ],
+        [
+          65536,
+          -128
+        ],
+        [
+          1193046,
+          4660
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        65536,
+        1,
+        -65535,
+        458759,
+        -851943,
+        4194369,
+        16711696,
+        -255,
+        67109377,
+        -128,
+        78187467316
+      ]
+    },
+    {
+      "id": "H1_09",
+      "tier": 1,
+      "family_id": "F09",
+      "family_name": "Piecewise Linear & Step Functions",
+      "fn_name": "h1_09_kronecker_origin",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer x, evaluate the Kronecker delta at the origin: produce unity whenever x coincides with zero, and zero otherwise.",
+      "reference_ssa": "fn h1_09_kronecker_origin(%x: i64) -> i64 {\n  %out = i64.eq %x, 0\n  ret %out\n}\n",
+      "ref_op_count": 1,
+      "ref_depth": 1,
+      "ref_bpe_tokens_est": 40,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          -1
+        ],
+        [
+          7
+        ],
+        [
+          8
+        ],
+        [
+          16
+        ],
+        [
+          64
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          -255
+        ],
+        [
+          65536
+        ],
+        [
+          11259375
+        ]
+      ],
+      "expected_outputs": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "id": "H1_10",
+      "tier": 1,
+      "family_id": "F10",
+      "family_name": "Parity, Toggle & Bit-Flip Transforms",
+      "fn_name": "h1_10_even_indicator",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer x, determine whether x is even by isolating its least-significant bit and flipping that single bit, producing unity for even integers and zero for odd integers.",
+      "reference_ssa": "fn h1_10_even_indicator(%x: i64) -> i64 {\n  %b0 = i64.and %x, 1\n  %out = i64.xor %b0, 1\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 51,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          -1
+        ],
+        [
+          7
+        ],
+        [
+          8
+        ],
+        [
+          16
+        ],
+        [
+          64
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          -255
+        ],
+        [
+          65536
+        ],
+        [
+          11259375
+        ]
+      ],
+      "expected_outputs": [
+        1,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0
+      ]
+    },
+    {
+      "id": "H2_01",
+      "tier": 2,
+      "family_id": "F01",
+      "family_name": "Bitfield Extraction & Masking",
+      "fn_name": "h2_01_octet1_low5_flag64",
+      "params": [
+        "%w"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer w, logically displace its bits toward the least-significant end by one octet (eight bit positions, filling vacated upper bits with zeros), retain only the lowest five bits of the displaced value, and force bit six (representing sixty-four) to be set via bitwise union.",
+      "reference_ssa": "fn h2_01_octet1_low5_flag64(%w: i64) -> i64 {\n  %t0 = i64.shr %w, 8\n  %t1 = i64.and %t0, 31\n  %out = i64.or %t1, 64\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 65,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          -1
+        ],
+        [
+          15
+        ],
+        [
+          16
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          4660
+        ],
+        [
+          65535
+        ],
+        [
+          65536
+        ],
+        [
+          1193046
+        ],
+        [
+          16909060
+        ]
+      ],
+      "expected_outputs": [
+        64,
+        64,
+        95,
+        64,
+        64,
+        64,
+        65,
+        82,
+        95,
+        64,
+        84,
+        67
+      ]
+    },
+    {
+      "id": "H2_02",
+      "tier": 2,
+      "family_id": "F02",
+      "family_name": "Clamping, Thresholds & Saturation",
+      "fn_name": "h2_02_clamp_unsigned_byte",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Saturate a sixty-four-bit signed integer x to the closed unsigned-byte interval from zero through two hundred fifty-five: produce zero whenever x falls strictly below zero, produce two hundred fifty-five whenever x strictly exceeds two hundred fifty-five, and produce x unchanged otherwise.",
+      "reference_ssa": "fn h2_02_clamp_unsigned_byte(%x: i64) -> i64 {\n  %c0 = i64.lt %x, 0\n  %out = if %c0 {\n    yield 0\n  } else {\n    %c1 = i64.lt 255, %x\n    %in0 = if %c1 {\n      yield 255\n    } else {\n      yield %x\n    }\n    yield %in0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 4,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 118,
+      "test_inputs": [
+        [
+          -500
+        ],
+        [
+          -256
+        ],
+        [
+          -255
+        ],
+        [
+          -1
+        ],
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          254
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          100000
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        63,
+        64,
+        254,
+        255,
+        255,
+        255
+      ]
+    },
+    {
+      "id": "H2_03",
+      "tier": 2,
+      "family_id": "F03",
+      "family_name": "Sign, Magnitude & Selection",
+      "fn_name": "h2_03_rectified_triple",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer x, apply rectification at zero (replacing any strictly negative value with zero while keeping non-negative values unchanged) and triple the rectified result using sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h2_03_rectified_triple(%x: i64) -> i64 {\n  %c0 = i64.lt %x, 0\n  %r0 = if %c0 {\n    yield 0\n  } else {\n    yield %x\n  }\n  %out = i64.mul %r0, 3\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 80,
+      "test_inputs": [
+        [
+          -500
+        ],
+        [
+          -256
+        ],
+        [
+          -255
+        ],
+        [
+          -1
+        ],
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          254
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          100000
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        3,
+        189,
+        192,
+        762,
+        765,
+        768,
+        300000
+      ]
+    },
+    {
+      "id": "H2_04",
+      "tier": 2,
+      "family_id": "F04",
+      "family_name": "Polynomial & Affine Scaling",
+      "fn_name": "h2_04_cube_plus_eleven",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer x, raise x to the third power and increase the result by eleven using sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h2_04_cube_plus_eleven(%x: i64) -> i64 {\n  %sq = i64.mul %x, %x\n  %cb = i64.mul %sq, %x\n  %out = i64.add %cb, 11\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 65,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          -1
+        ],
+        [
+          2
+        ],
+        [
+          -2
+        ],
+        [
+          5
+        ],
+        [
+          -7
+        ],
+        [
+          13
+        ],
+        [
+          -16
+        ],
+        [
+          64
+        ],
+        [
+          -100
+        ],
+        [
+          1024
+        ]
+      ],
+      "expected_outputs": [
+        11,
+        12,
+        10,
+        19,
+        3,
+        136,
+        -332,
+        2208,
+        -4085,
+        262155,
+        -999989,
+        1073741835
+      ]
+    },
+    {
+      "id": "H2_05",
+      "tier": 2,
+      "family_id": "F05",
+      "family_name": "Bitwise Mixing & Hashing",
+      "fn_name": "h2_05_fold16_scale31",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer x, logically displace x toward the least-significant end by two bytes (sixteen bit positions, filling vacated upper bits with zeros), combine x with that displaced copy by bitwise exclusive disjunction, and scale the resulting sixty-four-bit integer by thirty-one using wrapping arithmetic.",
+      "reference_ssa": "fn h2_05_fold16_scale31(%x: i64) -> i64 {\n  %s0 = i64.shr %x, 16\n  %m0 = i64.xor %x, %s0\n  %out = i64.mul %m0, 31\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 64,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          -1
+        ],
+        [
+          15
+        ],
+        [
+          16
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          4660
+        ],
+        [
+          65535
+        ],
+        [
+          65536
+        ],
+        [
+          1193046
+        ],
+        [
+          16909060
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        31,
+        -8725724278030336,
+        465,
+        496,
+        7905,
+        7936,
+        144460,
+        2031585,
+        2031647,
+        36983868,
+        524172986
+      ]
+    },
+    {
+      "id": "H2_06",
+      "tier": 2,
+      "family_id": "F06",
+      "family_name": "Modular Alignment & Power-of-Two Rounding",
+      "fn_name": "h2_06_align_up_eight",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Round a sixty-four-bit signed integer x upward to the nearest multiple of eight (an eight-byte alignment boundary) in sixty-four-bit wrapping arithmetic, by increasing x by seven and clearing the lowest three bits of that sum.",
+      "reference_ssa": "fn h2_06_align_up_eight(%x: i64) -> i64 {\n  %t0 = i64.add %x, 7\n  %r0 = i64.and %t0, 7\n  %out = i64.sub %t0, %r0\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 63,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          -1
+        ],
+        [
+          7
+        ],
+        [
+          8
+        ],
+        [
+          16
+        ],
+        [
+          64
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          -255
+        ],
+        [
+          65536
+        ],
+        [
+          11259375
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        8,
+        0,
+        8,
+        8,
+        16,
+        64,
+        256,
+        256,
+        -248,
+        65536,
+        11259376
+      ]
+    },
+    {
+      "id": "H2_07",
+      "tier": 2,
+      "family_id": "F07",
+      "family_name": "Difference, Midpoint & Ordering Metrics",
+      "fn_name": "h2_07_monus_excess",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english_paraphrase": "Compute the truncated non-negative excess of a sixty-four-bit signed integer a over b: produce zero whenever a is strictly smaller than b, and otherwise produce the sixty-four-bit wrapping difference of a decreased by b.",
+      "reference_ssa": "fn h2_07_monus_excess(%a: i64, %b: i64) -> i64 {\n  %c0 = i64.lt %a, %b\n  %out = if %c0 {\n    yield 0\n  } else {\n    %d0 = i64.sub %a, %b\n    yield %d0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 84,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          -1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          -5,
+          -5
+        ],
+        [
+          -10,
+          5
+        ],
+        [
+          5,
+          -10
+        ],
+        [
+          8,
+          64
+        ],
+        [
+          65,
+          13
+        ],
+        [
+          255,
+          255
+        ],
+        [
+          -256,
+          255
+        ],
+        [
+          1024,
+          -1024
+        ],
+        [
+          65536,
+          31
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        2,
+        0,
+        0,
+        0,
+        15,
+        0,
+        52,
+        0,
+        0,
+        2048,
+        65505
+      ]
+    },
+    {
+      "id": "H2_08",
+      "tier": 2,
+      "family_id": "F08",
+      "family_name": "Shift-Pack & Byte/Nybble Assembly",
+      "fn_name": "h2_08_pack_3bit_5bit",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english_paraphrase": "Assemble an eight-bit code from sixty-four-bit signed integers a and b by placing the lowest three bits of a into bit positions five through seven (displacing them toward the most-significant end by five bit positions with zero-fill) and placing the lowest five bits of b into bit positions zero through four via bitwise union.",
+      "reference_ssa": "fn h2_08_pack_3bit_5bit(%a: i64, %b: i64) -> i64 {\n  %a0 = i64.and %a, 7\n  %hi = i64.shl %a0, 5\n  %b0 = i64.and %b, 31\n  %out = i64.or %hi, %b0\n  ret %out\n}\n",
+      "ref_op_count": 4,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 79,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          7,
+          7
+        ],
+        [
+          -13,
+          25
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          16
+        ],
+        [
+          -64,
+          -255
+        ],
+        [
+          1024,
+          513
+        ],
+        [
+          65536,
+          -128
+        ],
+        [
+          1193046,
+          4660
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        32,
+        1,
+        225,
+        231,
+        121,
+        1,
+        240,
+        1,
+        1,
+        0,
+        212
+      ]
+    },
+    {
+      "id": "H2_09",
+      "tier": 2,
+      "family_id": "F09",
+      "family_name": "Piecewise Linear & Step Functions",
+      "fn_name": "h2_09_leaky_offset_ramp",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer x, produce fourfold x whenever x is strictly negative, and produce x increased by sixteen whenever x is non-negative, using sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h2_09_leaky_offset_ramp(%x: i64) -> i64 {\n  %c0 = i64.lt %x, 0\n  %out = if %c0 {\n    %t0 = i64.mul %x, 4\n    yield %t0\n  } else {\n    %t1 = i64.add %x, 16\n    yield %t1\n  }\n  ret %out\n}\n",
+      "ref_op_count": 4,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 95,
+      "test_inputs": [
+        [
+          -500
+        ],
+        [
+          -256
+        ],
+        [
+          -255
+        ],
+        [
+          -1
+        ],
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          254
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          100000
+        ]
+      ],
+      "expected_outputs": [
+        -2000,
+        -1024,
+        -1020,
+        -4,
+        16,
+        17,
+        79,
+        80,
+        270,
+        271,
+        272,
+        100016
+      ]
+    },
+    {
+      "id": "H2_10",
+      "tier": 2,
+      "family_id": "F10",
+      "family_name": "Parity, Toggle & Bit-Flip Transforms",
+      "fn_name": "h2_10_byte_gray_code",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer x, take its lowest octet (the bottom eight bits) and convert that unsigned byte to its reflected binary Gray code by combining the octet via bitwise exclusive disjunction with the same octet logically displaced toward the least-significant end by one bit position (filling the vacated high bit with zero).",
+      "reference_ssa": "fn h2_10_byte_gray_code(%x: i64) -> i64 {\n  %lo = i64.and %x, 255\n  %sh = i64.shr %lo, 1\n  %out = i64.xor %lo, %sh\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 64,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          -1
+        ],
+        [
+          15
+        ],
+        [
+          16
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          4660
+        ],
+        [
+          65535
+        ],
+        [
+          65536
+        ],
+        [
+          1193046
+        ],
+        [
+          16909060
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        1,
+        128,
+        8,
+        24,
+        128,
+        0,
+        46,
+        128,
+        0,
+        125,
+        6
+      ]
+    },
+    {
+      "id": "H3_01",
+      "tier": 3,
+      "family_id": "F01",
+      "family_name": "Bitfield Extraction & Masking",
+      "fn_name": "h3_01_octet1_scale11_low5",
+      "params": [
+        "%w",
+        "%k"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers w and k, isolate the second-lowest octet of w (logically displacing w toward the least-significant end by eight bit positions with zero-fill and retaining only the lowest eight bits), scale that octet by eleven, and increase the result by the lowest five bits of k using sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h3_01_octet1_scale11_low5(%w: i64, %k: i64) -> i64 {\n  %b1 = i64.shr %w, 8\n  %m1 = i64.and %b1, 255\n  %p0 = i64.mul %m1, 11\n  %k0 = i64.and %k, 31\n  %out = i64.add %p0, %k0\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 95,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          7,
+          7
+        ],
+        [
+          -13,
+          25
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          16
+        ],
+        [
+          -64,
+          -255
+        ],
+        [
+          1024,
+          513
+        ],
+        [
+          65536,
+          -128
+        ],
+        [
+          1193046,
+          4660
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        0,
+        1,
+        2806,
+        7,
+        2830,
+        1,
+        16,
+        2806,
+        45,
+        0,
+        592
+      ]
+    },
+    {
+      "id": "H3_02",
+      "tier": 3,
+      "family_id": "F02",
+      "family_name": "Clamping, Thresholds & Saturation",
+      "fn_name": "h3_02_clamp_window64",
+      "params": [
+        "%x",
+        "%lo"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers x and lo, let the upper endpoint be the sixty-four-bit wrapping sum of lo and sixty-four. Clip x into the closed interval from lo through that upper endpoint: produce lo whenever x falls strictly below lo, produce the upper endpoint whenever x strictly exceeds that upper endpoint, and produce x unchanged otherwise.",
+      "reference_ssa": "fn h3_02_clamp_window64(%x: i64, %lo: i64) -> i64 {\n  %hi = i64.add %lo, 64\n  %c0 = i64.lt %x, %lo\n  %out = if %c0 {\n    yield %lo\n  } else {\n    %c1 = i64.lt %hi, %x\n    %in0 = if %c1 {\n      yield %hi\n    } else {\n      yield %x\n    }\n    yield %in0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 135,
+      "test_inputs": [
+        [
+          -10,
+          0
+        ],
+        [
+          0,
+          0
+        ],
+        [
+          32,
+          0
+        ],
+        [
+          64,
+          0
+        ],
+        [
+          100,
+          0
+        ],
+        [
+          -100,
+          -50
+        ],
+        [
+          -50,
+          -50
+        ],
+        [
+          0,
+          -50
+        ],
+        [
+          14,
+          -50
+        ],
+        [
+          20,
+          -50
+        ],
+        [
+          300,
+          200
+        ],
+        [
+          250,
+          200
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        0,
+        32,
+        64,
+        64,
+        -50,
+        -50,
+        0,
+        14,
+        14,
+        264,
+        250
+      ]
+    },
+    {
+      "id": "H3_03",
+      "tier": 3,
+      "family_id": "F03",
+      "family_name": "Sign, Magnitude & Selection",
+      "fn_name": "h3_03_three_way_signum",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Evaluate the mathematical sign function of a sixty-four-bit signed integer x: produce the additive inverse of unity whenever x is strictly negative, produce zero whenever x coincides with zero, and produce unity whenever x is strictly positive.",
+      "reference_ssa": "fn h3_03_three_way_signum(%x: i64) -> i64 {\n  %c0 = i64.lt %x, 0\n  %out = if %c0 {\n    %m1 = i64.neg 1\n    yield %m1\n  } else {\n    %c1 = i64.eq %x, 0\n    %in0 = if %c1 {\n      yield 0\n    } else {\n      yield 1\n    }\n    yield %in0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 125,
+      "test_inputs": [
+        [
+          -500
+        ],
+        [
+          -256
+        ],
+        [
+          -255
+        ],
+        [
+          -1
+        ],
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          254
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          100000
+        ]
+      ],
+      "expected_outputs": [
+        -1,
+        -1,
+        -1,
+        -1,
+        0,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "id": "H3_04",
+      "tier": 3,
+      "family_id": "F04",
+      "family_name": "Polynomial & Affine Scaling",
+      "fn_name": "h3_04_quad_minus_seveny_p26",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers x and y, double the square of x, decrease that value by seven times y, and increase the result by twenty-six using sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h3_04_quad_minus_seveny_p26(%x: i64, %y: i64) -> i64 {\n  %sq = i64.mul %x, %x\n  %t0 = i64.mul %sq, 2\n  %t1 = i64.mul %y, 7\n  %t2 = i64.sub %t0, %t1\n  %out = i64.add %t2, 26\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 95,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          -1,
+          2
+        ],
+        [
+          2,
+          -3
+        ],
+        [
+          -3,
+          -5
+        ],
+        [
+          5,
+          7
+        ],
+        [
+          -7,
+          11
+        ],
+        [
+          13,
+          -13
+        ],
+        [
+          16,
+          26
+        ],
+        [
+          -20,
+          64
+        ],
+        [
+          64,
+          -100
+        ],
+        [
+          100,
+          255
+        ]
+      ],
+      "expected_outputs": [
+        26,
+        21,
+        14,
+        55,
+        79,
+        27,
+        47,
+        455,
+        356,
+        378,
+        8918,
+        18241
+      ]
+    },
+    {
+      "id": "H3_05",
+      "tier": 3,
+      "family_id": "F05",
+      "family_name": "Bitwise Mixing & Hashing",
+      "fn_name": "h3_05_two_word_mix",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers a and b, take thirty-one times a and take b displaced toward the most-significant end by five bit positions (filling vacated low bits with zeros); combine them by bitwise exclusive disjunction, then increase that value by the logical unsigned displacement of a toward the least-significant end by sixteen bit positions (filling upper bits with zeros), all in sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h3_05_two_word_mix(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.mul %a, 31\n  %t1 = i64.shl %b, 5\n  %t2 = i64.xor %t0, %t1\n  %t3 = i64.shr %a, 16\n  %out = i64.add %t2, %t3\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 91,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          7,
+          7
+        ],
+        [
+          -13,
+          25
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          16
+        ],
+        [
+          -64,
+          -255
+        ],
+        [
+          1024,
+          513
+        ],
+        [
+          65536,
+          -128
+        ],
+        [
+          1193046,
+          4660
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        31,
+        32,
+        281474976710592,
+        57,
+        281474976709964,
+        4064,
+        7393,
+        281474976716895,
+        15392,
+        -2035711,
+        37097724
+      ]
+    },
+    {
+      "id": "H3_06",
+      "tier": 3,
+      "family_id": "F06",
+      "family_name": "Modular Alignment & Power-of-Two Rounding",
+      "fn_name": "h3_06_align_up32_down8_sum",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers x and y, round x upward to the nearest multiple of thirty-two (increasing x by thirty-one and clearing the lowest five bits) and round y downward to the nearest multiple of eight (clearing the lowest three bits of y); produce the sixty-four-bit wrapping total of those two aligned values.",
+      "reference_ssa": "fn h3_06_align_up32_down8_sum(%x: i64, %y: i64) -> i64 {\n  %t0 = i64.add %x, 31\n  %s0 = i64.shr %t0, 5\n  %ax = i64.shl %s0, 5\n  %s1 = i64.shr %y, 3\n  %ay = i64.shl %s1, 3\n  %out = i64.add %ax, %ay\n  ret %out\n}\n",
+      "ref_op_count": 6,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 105,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          7,
+          7
+        ],
+        [
+          8,
+          8
+        ],
+        [
+          9,
+          31
+        ],
+        [
+          16,
+          32
+        ],
+        [
+          24,
+          255
+        ],
+        [
+          31,
+          256
+        ],
+        [
+          -8,
+          -1
+        ],
+        [
+          -1,
+          -32
+        ],
+        [
+          64,
+          1024
+        ],
+        [
+          1025,
+          -257
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        32,
+        32,
+        40,
+        56,
+        64,
+        280,
+        288,
+        -8,
+        -32,
+        1088,
+        792
+      ]
+    },
+    {
+      "id": "H3_07",
+      "tier": 3,
+      "family_id": "F07",
+      "family_name": "Difference, Midpoint & Ordering Metrics",
+      "fn_name": "h3_07_sum_adjacent_maxima",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers a, b, and c, take the larger of a and b together with the larger of b and c, and produce their sixty-four-bit wrapping sum.",
+      "reference_ssa": "fn h3_07_sum_adjacent_maxima(%a: i64, %b: i64, %c: i64) -> i64 {\n  %c0 = i64.lt %a, %b\n  %m0 = if %c0 {\n    yield %b\n  } else {\n    yield %a\n  }\n  %c1 = i64.lt %b, %c\n  %m1 = if %c1 {\n    yield %c\n  } else {\n    yield %b\n  }\n  %out = i64.add %m0, %m1\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 132,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          3,
+          2,
+          1
+        ],
+        [
+          2,
+          3,
+          1
+        ],
+        [
+          1,
+          3,
+          2
+        ],
+        [
+          3,
+          1,
+          2
+        ],
+        [
+          -5,
+          0,
+          5
+        ],
+        [
+          -10,
+          -20,
+          -1
+        ],
+        [
+          64,
+          16,
+          255
+        ],
+        [
+          256,
+          -7,
+          13
+        ],
+        [
+          1024,
+          512,
+          2048
+        ],
+        [
+          -1,
+          255,
+          65536
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        5,
+        5,
+        6,
+        6,
+        5,
+        5,
+        -11,
+        319,
+        269,
+        3072,
+        65791
+      ]
+    },
+    {
+      "id": "H3_08",
+      "tier": 3,
+      "family_id": "F08",
+      "family_name": "Shift-Pack & Byte/Nybble Assembly",
+      "fn_name": "h3_08_bswap16_low",
+      "params": [
+        "%w"
+      ],
+      "spec_english_paraphrase": "Given a sixty-four-bit signed integer w, reverse the byte order of its lowest two octets while zeroing all higher bits: place the lowest octet of w into bit positions eight through fifteen, and place the second-lowest octet of w (bits eight through fifteen) into bit positions zero through seven, combined by bitwise union.",
+      "reference_ssa": "fn h3_08_bswap16_low(%w: i64) -> i64 {\n  %b0 = i64.and %w, 255\n  %hi = i64.shl %b0, 8\n  %s1 = i64.shr %w, 8\n  %b1 = i64.and %s1, 255\n  %out = i64.or %hi, %b1\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 86,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          -1
+        ],
+        [
+          15
+        ],
+        [
+          16
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          4660
+        ],
+        [
+          65535
+        ],
+        [
+          65536
+        ],
+        [
+          1193046
+        ],
+        [
+          16909060
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        256,
+        65535,
+        3840,
+        4096,
+        65280,
+        1,
+        13330,
+        65535,
+        0,
+        22068,
+        1027
+      ]
+    },
+    {
+      "id": "H3_09",
+      "tier": 3,
+      "family_id": "F09",
+      "family_name": "Piecewise Linear & Step Functions",
+      "fn_name": "h3_09_tiered_rate_sixteen",
+      "params": [
+        "%x",
+        "%k"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers x and k, whenever x is strictly below sixteen produce the wrapping sum of k and twice x; otherwise produce the wrapping sum of k and five times x.",
+      "reference_ssa": "fn h3_09_tiered_rate_sixteen(%x: i64, %k: i64) -> i64 {\n  %c0 = i64.lt %x, 16\n  %out = if %c0 {\n    %a0 = i64.mul %x, 2\n    %r0 = i64.add %k, %a0\n    yield %r0\n  } else {\n    %a1 = i64.mul %x, 5\n    %r1 = i64.add %k, %a1\n    yield %r1\n  }\n  ret %out\n}\n",
+      "ref_op_count": 6,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 126,
+      "test_inputs": [
+        [
+          -10,
+          5
+        ],
+        [
+          -1,
+          -7
+        ],
+        [
+          0,
+          3
+        ],
+        [
+          7,
+          11
+        ],
+        [
+          8,
+          11
+        ],
+        [
+          15,
+          2
+        ],
+        [
+          16,
+          2
+        ],
+        [
+          64,
+          -4
+        ],
+        [
+          65,
+          9
+        ],
+        [
+          255,
+          1
+        ],
+        [
+          256,
+          -100
+        ],
+        [
+          1024,
+          42
+        ]
+      ],
+      "expected_outputs": [
+        -15,
+        -9,
+        3,
+        25,
+        27,
+        32,
+        82,
+        316,
+        334,
+        1276,
+        1180,
+        5162
+      ]
+    },
+    {
+      "id": "H3_10",
+      "tier": 3,
+      "family_id": "F10",
+      "family_name": "Parity, Toggle & Bit-Flip Transforms",
+      "fn_name": "h3_10_masked_byte_mux_flip10",
+      "params": [
+        "%a",
+        "%b",
+        "%m"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers a, b, and m, form a bitmask from the lowest eight bits of m. Produce a sixty-four-bit value that selects each bit from b wherever that bitmask has a set bit and from a elsewhere, and finally flip bit ten (representing one thousand twenty-four) of the merged result.",
+      "reference_ssa": "fn h3_10_masked_byte_mux_flip10(%a: i64, %b: i64, %m: i64) -> i64 {\n  %mk = i64.and %m, 255\n  %df = i64.xor %a, %b\n  %sl = i64.and %df, %mk\n  %mg = i64.xor %a, %sl\n  %out = i64.xor %mg, 1024\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 102,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          1,
+          1
+        ],
+        [
+          -1,
+          -1,
+          -1
+        ],
+        [
+          255,
+          16,
+          7
+        ],
+        [
+          65536,
+          255,
+          31
+        ],
+        [
+          1193046,
+          4660,
+          13
+        ],
+        [
+          16909060,
+          -7,
+          255
+        ],
+        [
+          1024,
+          1024,
+          64
+        ],
+        [
+          -64,
+          31,
+          5
+        ],
+        [
+          31,
+          255,
+          7
+        ],
+        [
+          16,
+          128,
+          3
+        ],
+        [
+          11259375,
+          513,
+          -13
+        ]
+      ],
+      "expected_outputs": [
+        1024,
+        1025,
+        -1025,
+        1272,
+        66591,
+        1192022,
+        16910329,
+        0,
+        -1083,
+        1055,
+        1040,
+        11258125
+      ]
+    },
+    {
+      "id": "H4_01",
+      "tier": 4,
+      "family_id": "F01",
+      "family_name": "Bitfield Extraction & Masking",
+      "fn_name": "h4_01_octet_shift_xor_plus_v2",
+      "params": [
+        "%w",
+        "%v"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers w and v, extract the lowest octet of w (bits zero through seven), the second-lowest octet of w (logically displacing w toward the least-significant end by eight bit positions with zero-fill and keeping its bottom eight bits), and the third-lowest octet of v (logically displacing v toward the least-significant end by sixteen bit positions with zero-fill and keeping its bottom eight bits). Displace the lowest octet of w toward the most-significant end by one nybble (four bit positions, zero-filled), combine it by bitwise exclusive disjunction with the second-lowest octet of w, and increase that result by the third-lowest octet of v using sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h4_01_octet_shift_xor_plus_v2(%w: i64, %v: i64) -> i64 {\n  %b0 = i64.and %w, 255\n  %s0 = i64.shl %b0, 4\n  %w1 = i64.shr %w, 8\n  %b1 = i64.and %w1, 255\n  %x0 = i64.xor %s0, %b1\n  %v2 = i64.shr %v, 16\n  %b2 = i64.and %v2, 255\n  %out = i64.add %x0, %b2\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 133,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          7,
+          7
+        ],
+        [
+          -13,
+          25
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          16
+        ],
+        [
+          -64,
+          -255
+        ],
+        [
+          1024,
+          513
+        ],
+        [
+          65536,
+          -128
+        ],
+        [
+          1193046,
+          4660
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        16,
+        0,
+        3855,
+        112,
+        4047,
+        1024,
+        4080,
+        3582,
+        4,
+        255,
+        1364
+      ]
+    },
+    {
+      "id": "H4_02",
+      "tier": 4,
+      "family_id": "F02",
+      "family_name": "Clamping, Thresholds & Saturation",
+      "fn_name": "h4_02_symmetric_byte_clamp_affine",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers x and y, symmetrically saturate x to the closed interval from the additive inverse of two hundred fifty-five through positive two hundred fifty-five; triple that saturated value and increase it by y using sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h4_02_symmetric_byte_clamp_affine(%x: i64, %y: i64) -> i64 {\n  %lo = i64.neg 255\n  %c0 = i64.lt %x, %lo\n  %cl = if %c0 {\n    yield %lo\n  } else {\n    %c1 = i64.lt 255, %x\n    %in0 = if %c1 {\n      yield 255\n    } else {\n      yield %x\n    }\n    yield %in0\n  }\n  %p0 = i64.mul %cl, 3\n  %out = i64.add %p0, %y\n  ret %out\n}\n",
+      "ref_op_count": 7,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 162,
+      "test_inputs": [
+        [
+          -500,
+          7
+        ],
+        [
+          -256,
+          -3
+        ],
+        [
+          -255,
+          11
+        ],
+        [
+          -100,
+          5
+        ],
+        [
+          -1,
+          0
+        ],
+        [
+          0,
+          13
+        ],
+        [
+          1,
+          -7
+        ],
+        [
+          100,
+          2
+        ],
+        [
+          255,
+          -10
+        ],
+        [
+          256,
+          4
+        ],
+        [
+          1024,
+          25
+        ],
+        [
+          -1024,
+          -25
+        ]
+      ],
+      "expected_outputs": [
+        -758,
+        -768,
+        -754,
+        -295,
+        -3,
+        13,
+        -4,
+        302,
+        755,
+        769,
+        790,
+        -790
+      ]
+    },
+    {
+      "id": "H4_03",
+      "tier": 4,
+      "family_id": "F03",
+      "family_name": "Sign, Magnitude & Selection",
+      "fn_name": "h4_03_smaller_magnitude_select",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers a and b, determine each argument's wrapping magnitude (its sixty-four-bit additive inverse when strictly negative, or itself otherwise). Whenever the signed magnitude of a is strictly smaller than the signed magnitude of b, produce a; otherwise produce b.",
+      "reference_ssa": "fn h4_03_smaller_magnitude_select(%a: i64, %b: i64) -> i64 {\n  %ca = i64.lt %a, 0\n  %ma = if %ca {\n    %na = i64.neg %a\n    yield %na\n  } else {\n    yield %a\n  }\n  %cb = i64.lt %b, 0\n  %mb = if %cb {\n    %nb = i64.neg %b\n    yield %nb\n  } else {\n    yield %b\n  }\n  %cmp = i64.lt %ma, %mb\n  %out = if %cmp {\n    yield %a\n  } else {\n    yield %b\n  }\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 181,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          -1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          -5,
+          -5
+        ],
+        [
+          -10,
+          5
+        ],
+        [
+          5,
+          -10
+        ],
+        [
+          8,
+          64
+        ],
+        [
+          65,
+          13
+        ],
+        [
+          255,
+          255
+        ],
+        [
+          -256,
+          255
+        ],
+        [
+          1024,
+          -1024
+        ],
+        [
+          65536,
+          31
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        -1,
+        1,
+        -5,
+        5,
+        5,
+        8,
+        13,
+        255,
+        255,
+        -1024,
+        31
+      ]
+    },
+    {
+      "id": "H4_04",
+      "tier": 4,
+      "family_id": "F04",
+      "family_name": "Polynomial & Affine Scaling",
+      "fn_name": "h4_04_chebyshev_t3_stride",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers x and y, evaluate the third Chebyshev polynomial of x (four times the cube of x decreased by three times x) and increase it by sixty-five thousand five hundred thirty-six times y using sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h4_04_chebyshev_t3_stride(%x: i64, %y: i64) -> i64 {\n  %sq = i64.mul %x, %x\n  %cb = i64.mul %sq, %x\n  %t0 = i64.mul %cb, 4\n  %t1 = i64.mul %x, 3\n  %t2 = i64.sub %t0, %t1\n  %t3 = i64.mul %y, 65536\n  %out = i64.add %t2, %t3\n  ret %out\n}\n",
+      "ref_op_count": 7,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 119,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          -1,
+          2
+        ],
+        [
+          2,
+          -3
+        ],
+        [
+          -3,
+          -5
+        ],
+        [
+          5,
+          7
+        ],
+        [
+          -7,
+          11
+        ],
+        [
+          13,
+          -13
+        ],
+        [
+          16,
+          26
+        ],
+        [
+          -20,
+          64
+        ],
+        [
+          64,
+          -100
+        ],
+        [
+          100,
+          255
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        65537,
+        131071,
+        -196582,
+        -327779,
+        459237,
+        719545,
+        -843219,
+        1720272,
+        4162364,
+        -5505216,
+        20711380
+      ]
+    },
+    {
+      "id": "H4_05",
+      "tier": 4,
+      "family_id": "F05",
+      "family_name": "Bitwise Mixing & Hashing",
+      "fn_name": "h4_05_three_word_jenkins_step",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers a, b, and c, take the wrapping difference of a decreased by b and combine it by bitwise exclusive disjunction with c logically displaced toward the least-significant end by sixteen bit positions (filling upper bits with zeros). Scale that result by thirteen, combine it by bitwise exclusive disjunction with b displaced toward the most-significant end by three bit positions (filling low bits with zeros), and increase the whole by c using sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h4_05_three_word_jenkins_step(%a: i64, %b: i64, %c: i64) -> i64 {\n  %d0 = i64.sub %a, %b\n  %r0 = i64.shr %c, 16\n  %x0 = i64.xor %d0, %r0\n  %m0 = i64.mul %x0, 13\n  %l0 = i64.shl %b, 3\n  %x1 = i64.xor %m0, %l0\n  %out = i64.add %x1, %c\n  ret %out\n}\n",
+      "ref_op_count": 7,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 125,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          1,
+          1
+        ],
+        [
+          -1,
+          -1,
+          -1
+        ],
+        [
+          255,
+          16,
+          7
+        ],
+        [
+          65536,
+          255,
+          31
+        ],
+        [
+          1193046,
+          4660,
+          13
+        ],
+        [
+          16909060,
+          -7,
+          255
+        ],
+        [
+          1024,
+          1024,
+          64
+        ],
+        [
+          -64,
+          31,
+          5
+        ],
+        [
+          31,
+          255,
+          7
+        ],
+        [
+          16,
+          128,
+          3
+        ],
+        [
+          11259375,
+          513,
+          -13
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        9,
+        -3659174697238518,
+        3242,
+        849172,
+        15411751,
+        -219817658,
+        8256,
+        -1062,
+        -3233,
+        -429,
+        3659174550877384
+      ]
+    },
+    {
+      "id": "H4_06",
+      "tier": 4,
+      "family_id": "F06",
+      "family_name": "Modular Alignment & Power-of-Two Rounding",
+      "fn_name": "h4_06_pad256_plus_align32",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers x and y, first compute the non-negative padding (between zero and two hundred fifty-five inclusive) required to round x upward to the next multiple of two hundred fifty-six (equivalently, the wrapping difference between x rounded upward to a multiple of two hundred fifty-six and x itself). Separately round y upward to the next multiple of thirty-two, and produce the sixty-four-bit wrapping total of that padding and the aligned value of y.",
+      "reference_ssa": "fn h4_06_pad256_plus_align32(%x: i64, %y: i64) -> i64 {\n  %tx = i64.add %x, 255\n  %sx = i64.shr %tx, 8\n  %ax = i64.shl %sx, 8\n  %px = i64.sub %ax, %x\n  %ty = i64.add %y, 31\n  %sy = i64.shr %ty, 5\n  %ay = i64.shl %sy, 5\n  %out = i64.add %px, %ay\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 129,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          7,
+          7
+        ],
+        [
+          8,
+          8
+        ],
+        [
+          9,
+          31
+        ],
+        [
+          16,
+          32
+        ],
+        [
+          24,
+          255
+        ],
+        [
+          31,
+          256
+        ],
+        [
+          -8,
+          -1
+        ],
+        [
+          -1,
+          -32
+        ],
+        [
+          64,
+          1024
+        ],
+        [
+          1025,
+          -257
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        287,
+        281,
+        280,
+        279,
+        272,
+        488,
+        481,
+        8,
+        -31,
+        1216,
+        -1
+      ]
+    },
+    {
+      "id": "H4_07",
+      "tier": 4,
+      "family_id": "F07",
+      "family_name": "Difference, Midpoint & Ordering Metrics",
+      "fn_name": "h4_07_median_of_three",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english_paraphrase": "Given three sixty-four-bit signed integers a, b, and c, produce their median (the middle value when the three integers are sorted in non-decreasing signed order).",
+      "reference_ssa": "fn h4_07_median_of_three(%a: i64, %b: i64, %c: i64) -> i64 {\n  %c0 = i64.lt %a, %b\n  %lo = if %c0 {\n    yield %a\n  } else {\n    yield %b\n  }\n  %hi = if %c0 {\n    yield %b\n  } else {\n    yield %a\n  }\n  %c1 = i64.lt %c, %lo\n  %out = if %c1 {\n    yield %lo\n  } else {\n    %c2 = i64.lt %hi, %c\n    %in0 = if %c2 {\n      yield %hi\n    } else {\n      yield %c\n    }\n    yield %in0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 7,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 196,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          3,
+          2,
+          1
+        ],
+        [
+          2,
+          3,
+          1
+        ],
+        [
+          1,
+          3,
+          2
+        ],
+        [
+          3,
+          1,
+          2
+        ],
+        [
+          -5,
+          0,
+          5
+        ],
+        [
+          -10,
+          -20,
+          -1
+        ],
+        [
+          64,
+          16,
+          255
+        ],
+        [
+          256,
+          -7,
+          13
+        ],
+        [
+          1024,
+          512,
+          2048
+        ],
+        [
+          -1,
+          255,
+          65536
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        2,
+        2,
+        2,
+        2,
+        2,
+        0,
+        -10,
+        64,
+        13,
+        1024,
+        255
+      ]
+    },
+    {
+      "id": "H4_08",
+      "tier": 4,
+      "family_id": "F08",
+      "family_name": "Shift-Pack & Byte/Nybble Assembly",
+      "fn_name": "h4_08_pack_5_8_3_descriptor",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english_paraphrase": "Pack a sixteen-bit descriptor from sixty-four-bit signed integers a, b, and c using bitwise union (with all bits above bit position fifteen cleared): place the lowest five bits of a into bit positions eleven through fifteen, the lowest eight bits of b into bit positions three through ten, and the lowest three bits of c into bit positions zero through two.",
+      "reference_ssa": "fn h4_08_pack_5_8_3_descriptor(%a: i64, %b: i64, %c: i64) -> i64 {\n  %f0 = i64.and %a, 31\n  %s0 = i64.shl %f0, 11\n  %f1 = i64.and %b, 255\n  %s1 = i64.shl %f1, 3\n  %p0 = i64.or %s0, %s1\n  %f2 = i64.and %c, 7\n  %out = i64.or %p0, %f2\n  ret %out\n}\n",
+      "ref_op_count": 7,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 123,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          1,
+          1
+        ],
+        [
+          -1,
+          -1,
+          -1
+        ],
+        [
+          255,
+          16,
+          7
+        ],
+        [
+          65536,
+          255,
+          31
+        ],
+        [
+          1193046,
+          4660,
+          13
+        ],
+        [
+          16909060,
+          -7,
+          255
+        ],
+        [
+          1024,
+          1024,
+          64
+        ],
+        [
+          -64,
+          31,
+          5
+        ],
+        [
+          31,
+          255,
+          7
+        ],
+        [
+          16,
+          128,
+          3
+        ],
+        [
+          11259375,
+          513,
+          -13
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        2057,
+        65535,
+        63623,
+        2047,
+        45477,
+        10191,
+        0,
+        253,
+        65535,
+        33795,
+        30731
+      ]
+    },
+    {
+      "id": "H4_09",
+      "tier": 4,
+      "family_id": "F09",
+      "family_name": "Piecewise Linear & Step Functions",
+      "fn_name": "h4_09_three_band_tariff",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers x and y, evaluate a three-band piecewise rule using sixty-four-bit wrapping arithmetic: whenever x falls strictly below eight, produce y increased by unity; whenever x strictly exceeds sixty-four, produce seven times y increased by twenty-six; and for x from eight through sixty-four inclusive, produce three times y.",
+      "reference_ssa": "fn h4_09_three_band_tariff(%x: i64, %y: i64) -> i64 {\n  %c0 = i64.lt %x, 8\n  %out = if %c0 {\n    %r0 = i64.add %y, 1\n    yield %r0\n  } else {\n    %c1 = i64.lt 64, %x\n    %in0 = if %c1 {\n      %a1 = i64.mul %y, 7\n      %r1 = i64.add %a1, 26\n      yield %r1\n    } else {\n      %a2 = i64.mul %y, 3\n      yield %a2\n    }\n    yield %in0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 175,
+      "test_inputs": [
+        [
+          -10,
+          5
+        ],
+        [
+          -1,
+          -7
+        ],
+        [
+          0,
+          3
+        ],
+        [
+          7,
+          11
+        ],
+        [
+          8,
+          11
+        ],
+        [
+          15,
+          2
+        ],
+        [
+          16,
+          2
+        ],
+        [
+          64,
+          -4
+        ],
+        [
+          65,
+          9
+        ],
+        [
+          255,
+          1
+        ],
+        [
+          256,
+          -100
+        ],
+        [
+          1024,
+          42
+        ]
+      ],
+      "expected_outputs": [
+        6,
+        -6,
+        4,
+        12,
+        33,
+        6,
+        6,
+        -12,
+        89,
+        33,
+        -674,
+        320
+      ]
+    },
+    {
+      "id": "H4_10",
+      "tier": 4,
+      "family_id": "F10",
+      "family_name": "Parity, Toggle & Bit-Flip Transforms",
+      "fn_name": "h4_10_nybble_odd_parity",
+      "params": [
+        "%x"
+      ],
+      "spec_english_paraphrase": "Compute the parity of the lowest nybble (bits zero through three) of a sixty-four-bit signed integer x: produce unity whenever an odd number of those four bits are set, and produce zero whenever an even number of those four bits are set.",
+      "reference_ssa": "fn h4_10_nybble_odd_parity(%x: i64) -> i64 {\n  %s1 = i64.shr %x, 1\n  %s2 = i64.shr %x, 2\n  %s3 = i64.shr %x, 3\n  %p0 = i64.xor %x, %s1\n  %p1 = i64.xor %s2, %s3\n  %p2 = i64.xor %p0, %p1\n  %out = i64.and %p2, 1\n  ret %out\n}\n",
+      "ref_op_count": 7,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 111,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          3
+        ],
+        [
+          4
+        ],
+        [
+          7
+        ],
+        [
+          8
+        ],
+        [
+          15
+        ],
+        [
+          -1
+        ],
+        [
+          -2
+        ],
+        [
+          255
+        ],
+        [
+          11259375
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        1,
+        1,
+        0,
+        1,
+        1,
+        1,
+        0,
+        0,
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "id": "H5_01",
+      "tier": 5,
+      "family_id": "F01",
+      "family_name": "Bitfield Extraction & Masking",
+      "fn_name": "h5_01_three_field_weighted_xor11",
+      "params": [
+        "%w",
+        "%a",
+        "%b"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers w, a, and b, extract three unsigned bitfields from w using logical zero-filling displacement toward the least-significant end: the lowest three bits as the first field, the five bits starting at bit position three as the second field, and the third-lowest octet (eight bits starting at bit position sixteen) as the third field. Compute the sixty-four-bit wrapping total of the first field times a, the second field times b, and four times the third field, then combine that total by bitwise exclusive disjunction with eleven.",
+      "reference_ssa": "fn h5_01_three_field_weighted_xor11(%w: i64, %a: i64, %b: i64) -> i64 {\n  %f0 = i64.and %w, 7\n  %s1 = i64.shr %w, 3\n  %f1 = i64.and %s1, 31\n  %s2 = i64.shr %w, 16\n  %f2 = i64.and %s2, 255\n  %p0 = i64.mul %f0, %a\n  %p1 = i64.mul %f1, %b\n  %sm = i64.add %p0, %p1\n  %q2 = i64.shl %f2, 2\n  %t0 = i64.add %sm, %q2\n  %out = i64.xor %t0, 11\n  ret %out\n}\n",
+      "ref_op_count": 11,
+      "ref_depth": 6,
+      "ref_bpe_tokens_est": 174,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          1,
+          1
+        ],
+        [
+          -1,
+          -1,
+          -1
+        ],
+        [
+          255,
+          16,
+          7
+        ],
+        [
+          65536,
+          255,
+          31
+        ],
+        [
+          1193046,
+          4660,
+          13
+        ],
+        [
+          16909060,
+          -7,
+          255
+        ],
+        [
+          1024,
+          1024,
+          64
+        ],
+        [
+          -64,
+          31,
+          5
+        ],
+        [
+          31,
+          255,
+          7
+        ],
+        [
+          16,
+          128,
+          3
+        ],
+        [
+          11259375,
+          513,
+          -13
+        ]
+      ],
+      "expected_outputs": [
+        11,
+        10,
+        989,
+        322,
+        15,
+        28169,
+        -25,
+        11,
+        1151,
+        1797,
+        13,
+        3889
+      ]
+    },
+    {
+      "id": "H5_02",
+      "tier": 5,
+      "family_id": "F02",
+      "family_name": "Clamping, Thresholds & Saturation",
+      "fn_name": "h5_02_unordered_clamp_double_p11",
+      "params": [
+        "%x",
+        "%lo",
+        "%hi"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers x, lo, and hi, take the lower endpoint to be the smaller of lo and hi and the upper endpoint to be the larger of lo and hi. Clip x into the closed interval between that lower endpoint and that upper endpoint, double the clipped value, and increase it by eleven using sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h5_02_unordered_clamp_double_p11(%x: i64, %lo: i64, %hi: i64) -> i64 {\n  %ord = i64.lt %lo, %hi\n  %mn = if %ord {\n    yield %lo\n  } else {\n    yield %hi\n  }\n  %mx = if %ord {\n    yield %hi\n  } else {\n    yield %lo\n  }\n  %c0 = i64.lt %x, %mn\n  %cl = if %c0 {\n    yield %mn\n  } else {\n    %c1 = i64.lt %mx, %x\n    %in0 = if %c1 {\n      yield %mx\n    } else {\n      yield %x\n    }\n    yield %in0\n  }\n  %sc = i64.mul %cl, 2\n  %out = i64.add %sc, 11\n  ret %out\n}\n",
+      "ref_op_count": 9,
+      "ref_depth": 7,
+      "ref_bpe_tokens_est": 231,
+      "test_inputs": [
+        [
+          -10,
+          0,
+          64
+        ],
+        [
+          0,
+          0,
+          64
+        ],
+        [
+          32,
+          0,
+          64
+        ],
+        [
+          64,
+          0,
+          64
+        ],
+        [
+          100,
+          0,
+          64
+        ],
+        [
+          5,
+          20,
+          -5
+        ],
+        [
+          -20,
+          20,
+          -5
+        ],
+        [
+          50,
+          20,
+          -5
+        ],
+        [
+          256,
+          -10,
+          255
+        ],
+        [
+          -1,
+          -1,
+          -1
+        ],
+        [
+          16,
+          16,
+          32
+        ],
+        [
+          1024,
+          64,
+          512
+        ]
+      ],
+      "expected_outputs": [
+        11,
+        11,
+        75,
+        139,
+        139,
+        21,
+        1,
+        51,
+        521,
+        9,
+        43,
+        1035
+      ]
+    },
+    {
+      "id": "H5_03",
+      "tier": 5,
+      "family_id": "F03",
+      "family_name": "Sign, Magnitude & Selection",
+      "fn_name": "h5_03_sign_gated_magnitude",
+      "params": [
+        "%x",
+        "%a",
+        "%b"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers x, a, and b, first form the wrapping magnitude of a (its sixty-four-bit additive inverse when strictly negative, or itself otherwise). Whenever x is strictly negative, produce the sixty-four-bit additive inverse of that magnitude decreased by b; whenever x coincides with zero, produce the wrapping total of that magnitude, b, and sixteen; and whenever x is strictly positive, produce four times that magnitude (displaced toward the most-significant end by two bit positions with zero-fill), all in sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h5_03_sign_gated_magnitude(%x: i64, %a: i64, %b: i64) -> i64 {\n  %c0 = i64.lt %a, 0\n  %mg = if %c0 {\n    %na = i64.neg %a\n    yield %na\n  } else {\n    yield %a\n  }\n  %c1 = i64.lt %x, 0\n  %out = if %c1 {\n    %nm = i64.neg %mg\n    %r0 = i64.sub %nm, %b\n    yield %r0\n  } else {\n    %c2 = i64.eq %x, 0\n    %in0 = if %c2 {\n      %s0 = i64.add %mg, %b\n      %r1 = i64.add %s0, 16\n      yield %r1\n    } else {\n      %r2 = i64.shl %mg, 2\n      yield %r2\n    }\n    yield %in0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 12,
+      "ref_depth": 6,
+      "ref_bpe_tokens_est": 244,
+      "test_inputs": [
+        [
+          -100,
+          7,
+          11
+        ],
+        [
+          -1,
+          -3,
+          5
+        ],
+        [
+          0,
+          10,
+          20
+        ],
+        [
+          1,
+          -5,
+          13
+        ],
+        [
+          64,
+          3,
+          -7
+        ],
+        [
+          255,
+          8,
+          16
+        ],
+        [
+          256,
+          2,
+          9
+        ],
+        [
+          300,
+          -11,
+          25
+        ],
+        [
+          1024,
+          100,
+          -50
+        ],
+        [
+          -255,
+          0,
+          1
+        ],
+        [
+          128,
+          16,
+          32
+        ],
+        [
+          512,
+          -1,
+          -1
+        ]
+      ],
+      "expected_outputs": [
+        -18,
+        -8,
+        46,
+        20,
+        12,
+        32,
+        8,
+        44,
+        400,
+        -1,
+        64,
+        4
+      ]
+    },
+    {
+      "id": "H5_04",
+      "tier": 5,
+      "family_id": "F04",
+      "family_name": "Polynomial & Affine Scaling",
+      "fn_name": "h5_04_shifted_horner_cubic_z",
+      "params": [
+        "%x",
+        "%y",
+        "%z"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers x, y, and z, let u be x decreased by twice y. Evaluate the cubic polynomial formed by the cube of u, three times the square of u, and five times u; then increase that polynomial by thirteen times z and by sixty-four using sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h5_04_shifted_horner_cubic_z(%x: i64, %y: i64, %z: i64) -> i64 {\n  %y2 = i64.mul %y, 2\n  %u = i64.sub %x, %y2\n  %p0 = i64.add %u, 3\n  %p1 = i64.mul %u, %p0\n  %p2 = i64.add %p1, 5\n  %p3 = i64.mul %u, %p2\n  %z1 = i64.mul %z, 13\n  %z2 = i64.add %z1, 64\n  %out = i64.add %p3, %z2\n  ret %out\n}\n",
+      "ref_op_count": 9,
+      "ref_depth": 7,
+      "ref_bpe_tokens_est": 146,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          0,
+          1
+        ],
+        [
+          2,
+          1,
+          -1
+        ],
+        [
+          -1,
+          2,
+          3
+        ],
+        [
+          5,
+          1,
+          -4
+        ],
+        [
+          -3,
+          -2,
+          7
+        ],
+        [
+          10,
+          3,
+          2
+        ],
+        [
+          -8,
+          -5,
+          -10
+        ],
+        [
+          16,
+          4,
+          11
+        ],
+        [
+          25,
+          10,
+          -20
+        ],
+        [
+          64,
+          30,
+          5
+        ],
+        [
+          -50,
+          -20,
+          13
+        ]
+      ],
+      "expected_outputs": [
+        64,
+        86,
+        51,
+        28,
+        81,
+        164,
+        222,
+        -36,
+        951,
+        29,
+        261,
+        -517
+      ]
+    },
+    {
+      "id": "H5_05",
+      "tier": 5,
+      "family_id": "F05",
+      "family_name": "Bitwise Mixing & Hashing",
+      "fn_name": "h5_05_four_word_sponge_round",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers a, b, c, and d, first form an intermediate state by taking twenty-six times a, combining it by bitwise exclusive disjunction with b, and increasing that by c logically displaced toward the least-significant end by sixteen bit positions (filling upper bits with zeros). Next, scale that intermediate state by eleven, combine it by bitwise exclusive disjunction with d displaced toward the most-significant end by four bit positions (filling low bits with zeros), and increase the result by the bitwise exclusive disjunction of a and d. Finally, combine that result by bitwise exclusive disjunction with the lowest eight bits of the intermediate state, all in sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h5_05_four_word_sponge_round(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %t0 = i64.mul %a, 26\n  %t1 = i64.xor %t0, %b\n  %t2 = i64.shr %c, 16\n  %h1 = i64.add %t1, %t2\n  %t3 = i64.mul %h1, 11\n  %t4 = i64.shl %d, 4\n  %t5 = i64.xor %t3, %t4\n  %t6 = i64.xor %a, %d\n  %h2 = i64.add %t5, %t6\n  %m0 = i64.and %h1, 255\n  %out = i64.xor %h2, %m0\n  ret %out\n}\n",
+      "ref_op_count": 11,
+      "ref_depth": 7,
+      "ref_bpe_tokens_est": 178,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          1,
+          -2,
+          2
+        ],
+        [
+          7,
+          11,
+          13,
+          16
+        ],
+        [
+          -13,
+          26,
+          -31,
+          64
+        ],
+        [
+          64,
+          128,
+          255,
+          512
+        ],
+        [
+          255,
+          -255,
+          1024,
+          -1024
+        ],
+        [
+          65536,
+          31,
+          7,
+          5
+        ],
+        [
+          1193046,
+          4660,
+          255,
+          13
+        ],
+        [
+          -65536,
+          -128,
+          65535,
+          1
+        ],
+        [
+          1024,
+          0,
+          -1,
+          16
+        ],
+        [
+          513,
+          257,
+          129,
+          65
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        341,
+        3096224743816793,
+        2443,
+        3096224743814615,
+        25664,
+        75787,
+        18809109,
+        342364139,
+        18676241,
+        3096224744111098,
+        151138
+      ]
+    },
+    {
+      "id": "H5_06",
+      "tier": 5,
+      "family_id": "F06",
+      "family_name": "Modular Alignment & Power-of-Two Rounding",
+      "fn_name": "h5_06_alignment_guarded_round",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers x and y, test whether x is an exact multiple of eight (its lowest three bits are all zero). Whenever it is, round y upward to the next multiple of two hundred fifty-six and increase that aligned value by x; otherwise, form the wrapping total of x and y, round that total upward to the next multiple of thirty-two, and increase it by sixty-four, all in sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h5_06_alignment_guarded_round(%x: i64, %y: i64) -> i64 {\n  %r0 = i64.and %x, 7\n  %c0 = i64.eq %r0, 0\n  %out = if %c0 {\n    %ty = i64.add %y, 255\n    %sy = i64.shr %ty, 8\n    %ay = i64.shl %sy, 8\n    %s0 = i64.add %ay, %x\n    yield %s0\n  } else {\n    %xy = i64.add %x, %y\n    %tz = i64.add %xy, 31\n    %sz = i64.shr %tz, 5\n    %az = i64.shl %sz, 5\n    %s1 = i64.add %az, 64\n    yield %s1\n  }\n  ret %out\n}\n",
+      "ref_op_count": 12,
+      "ref_depth": 6,
+      "ref_bpe_tokens_est": 204,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          7,
+          7
+        ],
+        [
+          8,
+          8
+        ],
+        [
+          9,
+          31
+        ],
+        [
+          16,
+          32
+        ],
+        [
+          24,
+          255
+        ],
+        [
+          31,
+          256
+        ],
+        [
+          -8,
+          -1
+        ],
+        [
+          -1,
+          -32
+        ],
+        [
+          64,
+          1024
+        ],
+        [
+          1025,
+          -257
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        96,
+        96,
+        264,
+        128,
+        272,
+        280,
+        352,
+        -8,
+        32,
+        1088,
+        832
+      ]
+    },
+    {
+      "id": "H5_07",
+      "tier": 5,
+      "family_id": "F07",
+      "family_name": "Difference, Midpoint & Ordering Metrics",
+      "fn_name": "h5_07_double_triple_span",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english_paraphrase": "Given three sixty-four-bit signed integers a, b, and c, determine the span between the largest of the three and the smallest of the three (their sixty-four-bit wrapping difference), and double that span using sixty-four-bit wrapping arithmetic.",
+      "reference_ssa": "fn h5_07_double_triple_span(%a: i64, %b: i64, %c: i64) -> i64 {\n  %c0 = i64.lt %a, %b\n  %lo0 = if %c0 {\n    yield %a\n  } else {\n    yield %b\n  }\n  %hi0 = if %c0 {\n    yield %b\n  } else {\n    yield %a\n  }\n  %c1 = i64.lt %c, %lo0\n  %mn = if %c1 {\n    yield %c\n  } else {\n    yield %lo0\n  }\n  %c2 = i64.lt %hi0, %c\n  %mx = if %c2 {\n    yield %c\n  } else {\n    yield %hi0\n  }\n  %sp = i64.sub %mx, %mn\n  %out = i64.mul %sp, 2\n  ret %out\n}\n",
+      "ref_op_count": 9,
+      "ref_depth": 6,
+      "ref_bpe_tokens_est": 217,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          3,
+          2,
+          1
+        ],
+        [
+          2,
+          3,
+          1
+        ],
+        [
+          1,
+          3,
+          2
+        ],
+        [
+          3,
+          1,
+          2
+        ],
+        [
+          -5,
+          0,
+          5
+        ],
+        [
+          -10,
+          -20,
+          -1
+        ],
+        [
+          64,
+          16,
+          255
+        ],
+        [
+          256,
+          -7,
+          13
+        ],
+        [
+          1024,
+          512,
+          2048
+        ],
+        [
+          -1,
+          255,
+          65536
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        4,
+        4,
+        4,
+        4,
+        4,
+        20,
+        38,
+        478,
+        526,
+        3072,
+        131074
+      ]
+    },
+    {
+      "id": "H5_08",
+      "tier": 5,
+      "family_id": "F08",
+      "family_name": "Shift-Pack & Byte/Nybble Assembly",
+      "fn_name": "h5_08_bswap24_low",
+      "params": [
+        "%w"
+      ],
+      "spec_english_paraphrase": "Reverse the byte order of the lowest three octets of a sixty-four-bit signed integer w while clearing all bits at or above bit position twenty-four: move the lowest octet (bits zero through seven) into bit positions sixteen through twenty-three, keep the second-lowest octet (bits eight through fifteen) in bit positions eight through fifteen, and move the third-lowest octet (bits sixteen through twenty-three) into bit positions zero through seven, combining all three octets by bitwise union.",
+      "reference_ssa": "fn h5_08_bswap24_low(%w: i64) -> i64 {\n  %b0 = i64.and %w, 255\n  %p0 = i64.shl %b0, 16\n  %s1 = i64.shr %w, 8\n  %b1 = i64.and %s1, 255\n  %p1 = i64.shl %b1, 8\n  %s2 = i64.shr %w, 16\n  %b2 = i64.and %s2, 255\n  %m0 = i64.or %p0, %p1\n  %out = i64.or %m0, %b2\n  ret %out\n}\n",
+      "ref_op_count": 9,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 134,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          -1
+        ],
+        [
+          15
+        ],
+        [
+          16
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          4660
+        ],
+        [
+          65535
+        ],
+        [
+          65536
+        ],
+        [
+          1193046
+        ],
+        [
+          16909060
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        65536,
+        16777215,
+        983040,
+        1048576,
+        16711680,
+        256,
+        3412480,
+        16776960,
+        1,
+        5649426,
+        262914
+      ]
+    },
+    {
+      "id": "H5_09",
+      "tier": 5,
+      "family_id": "F09",
+      "family_name": "Piecewise Linear & Step Functions",
+      "fn_name": "h5_09_three_region_byte_knot",
+      "params": [
+        "%x",
+        "%a",
+        "%b"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers x, a, and b, evaluate a three-region piecewise rule using sixty-four-bit wrapping arithmetic: whenever x is strictly negative, produce a decreased by twice x; whenever x strictly exceeds two hundred fifty-five, take the excess of x over two hundred fifty-five, scale it by eleven, and increase the result by b; otherwise, for x from zero through two hundred fifty-five inclusive, produce fourfold x increased by a.",
+      "reference_ssa": "fn h5_09_three_region_byte_knot(%x: i64, %a: i64, %b: i64) -> i64 {\n  %c0 = i64.lt %x, 0\n  %out = if %c0 {\n    %t0 = i64.mul %x, 2\n    %r0 = i64.sub %a, %t0\n    yield %r0\n  } else {\n    %c1 = i64.lt 255, %x\n    %in0 = if %c1 {\n      %d1 = i64.sub %x, 255\n      %m1 = i64.mul %d1, 11\n      %r1 = i64.add %m1, %b\n      yield %r1\n    } else {\n      %m2 = i64.mul %x, 4\n      %r2 = i64.add %m2, %a\n      yield %r2\n    }\n    yield %in0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 11,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 224,
+      "test_inputs": [
+        [
+          -100,
+          7,
+          11
+        ],
+        [
+          -1,
+          -3,
+          5
+        ],
+        [
+          0,
+          10,
+          20
+        ],
+        [
+          1,
+          -5,
+          13
+        ],
+        [
+          64,
+          3,
+          -7
+        ],
+        [
+          255,
+          8,
+          16
+        ],
+        [
+          256,
+          2,
+          9
+        ],
+        [
+          300,
+          -11,
+          25
+        ],
+        [
+          1024,
+          100,
+          -50
+        ],
+        [
+          -255,
+          0,
+          1
+        ],
+        [
+          128,
+          16,
+          32
+        ],
+        [
+          512,
+          -1,
+          -1
+        ]
+      ],
+      "expected_outputs": [
+        207,
+        -1,
+        10,
+        -1,
+        259,
+        1028,
+        20,
+        520,
+        8409,
+        510,
+        528,
+        2826
+      ]
+    },
+    {
+      "id": "H5_10",
+      "tier": 5,
+      "family_id": "F10",
+      "family_name": "Parity, Toggle & Bit-Flip Transforms",
+      "fn_name": "h5_10_parity_guarded_bitflip",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english_paraphrase": "Given sixty-four-bit signed integers x and y, test the parity of the lowest nybble (bits zero through three) of x. Whenever an odd number of those four bits are set, invert the lowest eight bits of y (combining y via bitwise exclusive disjunction with two hundred fifty-five) and increase the result by thirteen using sixty-four-bit wrapping arithmetic; otherwise flip only bit ten (representing one thousand twenty-four) of y.",
+      "reference_ssa": "fn h5_10_parity_guarded_bitflip(%x: i64, %y: i64) -> i64 {\n  %s1 = i64.shr %x, 1\n  %s2 = i64.shr %x, 2\n  %s3 = i64.shr %x, 3\n  %p0 = i64.xor %x, %s1\n  %p1 = i64.xor %s2, %s3\n  %p2 = i64.xor %p0, %p1\n  %par = i64.and %p2, 1\n  %odd = i64.eq %par, 1\n  %out = if %odd {\n    %f0 = i64.xor %y, 255\n    %r0 = i64.add %f0, 13\n    yield %r0\n  } else {\n    %f1 = i64.xor %y, 1024\n    yield %f1\n  }\n  ret %out\n}\n",
+      "ref_op_count": 12,
+      "ref_depth": 6,
+      "ref_bpe_tokens_est": 201,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          2,
+          255
+        ],
+        [
+          3,
+          255
+        ],
+        [
+          4,
+          1024
+        ],
+        [
+          7,
+          -1
+        ],
+        [
+          8,
+          16
+        ],
+        [
+          15,
+          -256
+        ],
+        [
+          -1,
+          64
+        ],
+        [
+          -2,
+          65536
+        ],
+        [
+          255,
+          1193046
+        ],
+        [
+          11259375,
+          -13
+        ]
+      ],
+      "expected_outputs": [
+        1024,
+        268,
+        13,
+        1279,
+        1292,
+        -243,
+        252,
+        -1280,
+        1088,
+        65804,
+        1192022,
+        -1037
+      ]
+    }
+  ]
+}
