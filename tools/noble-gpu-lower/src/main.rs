@@ -40,7 +40,7 @@ use noble_gpu_lower::refinement_store::{
 use noble_gpu_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_gpu_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
 use noble_gpu_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
-use noble_gpu_lower::verify_elf::verify_elf_file;
+use noble_gpu_lower::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -127,6 +127,10 @@ enum LowerRequest {
     LowerRwkv71b5Fast,
     VerifyElf {
         path: String,
+        #[serde(default)]
+        expected_cert: Option<String>,
+        #[serde(default)]
+        expected_exec_hash: Option<String>,
     },
     EmitRwkv7TensorSuperopt,
 }
@@ -382,10 +386,20 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
             let art = build_rwkv7_1b5_fast_artifact();
             serde_json::to_value(art).map_err(|e| e.to_string())
         }
-        LowerRequest::VerifyElf { path } => match verify_elf_file(std::path::Path::new(&path)) {
-            Ok(report) => serde_json::to_value(report).map_err(|e| e.to_string()),
-            Err(err) => Ok(err.to_json(Some(&path))),
-        },
+        LowerRequest::VerifyElf {
+            path,
+            expected_cert,
+            expected_exec_hash,
+        } => {
+            let expectations = VerifyElfExpectations {
+                expected_cert_blake3: expected_cert,
+                expected_exec_sections_blake3: expected_exec_hash,
+            };
+            match verify_elf_file_with_expectations(std::path::Path::new(&path), &expectations) {
+                Ok(report) => serde_json::to_value(report).map_err(|e| e.to_string()),
+                Err(err) => Ok(err.to_json(Some(&path))),
+            }
+        }
         LowerRequest::EmitRwkv7TensorSuperopt => {
             let art = build_rwkv7_tensor_superopt_artifact();
             serde_json::to_value(art).map_err(|e| e.to_string())
@@ -559,13 +573,41 @@ fn main() {
             None => {
                 println!(
                     "{}",
-                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"verify-elf requires <PATH_TO_SO_OR_ELF>"})
+                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"verify-elf requires <PATH_TO_SO_OR_ELF> [--expected-cert <CERT_BLAKE3>] [--expected-exec-hash <EXEC_BLAKE3>]"})
                 );
                 std::process::exit(2);
             }
         };
+        let expected_cert = cli_arg_val(rest, "--expected-cert");
+        if cli_has_flag(rest, "--expected-cert")
+            && expected_cert
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty() || v.starts_with("--"))
+        {
+            println!(
+                "{}",
+                serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"verify-elf --expected-cert requires <CERT_BLAKE3>"})
+            );
+            std::process::exit(2);
+        }
+        let expected_exec_hash = cli_arg_val(rest, "--expected-exec-hash");
+        if cli_has_flag(rest, "--expected-exec-hash")
+            && expected_exec_hash
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty() || v.starts_with("--"))
+        {
+            println!(
+                "{}",
+                serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"verify-elf --expected-exec-hash requires <EXEC_BLAKE3>"})
+            );
+            std::process::exit(2);
+        }
+        let expectations = VerifyElfExpectations {
+            expected_cert_blake3: expected_cert,
+            expected_exec_sections_blake3: expected_exec_hash,
+        };
         let path_str = elf_path.display().to_string();
-        match verify_elf_file(&elf_path) {
+        match verify_elf_file_with_expectations(&elf_path, &expectations) {
             Ok(report) => {
                 println!(
                     "{}",

@@ -9,7 +9,9 @@ use crate::ir::{blake3_domain, sanitize_ident};
 use crate::lower_llvm_gpu::{X86_64_DATALAYOUT, X86_64_TRIPLE};
 use crate::ssa_surface::{lower_noble_ssa_to_native_llvm, NobleSsaArtifacts};
 use crate::verify_elf::{
-    extract_elf64_section, hash_elf_text_bytes, verify_elf_bytes, ELF_TEXT_SECTION,
+    collect_exec_sections, extract_elf64_section, hash_elf_text_bytes,
+    verify_elf_bytes_with_expectations, SectionDigest, VerifyElfExpectations, ELF_RECEIPT_KIND,
+    ELF_TEXT_SECTION,
 };
 
 pub const LEAN_NOALIAS_THEOREM: &str = "NobleAffineNoAlias.bufPairKernel_noalias_sound";
@@ -71,6 +73,16 @@ impl FfiScalarTy {
 pub struct FfiBufParam {
     pub name: String,
     pub elem_ty: FfiScalarTy,
+    /// Minimum constant length (`max(K) + 1`) required by static constant-index accesses, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_required_len: Option<u64>,
+    /// Indices into `scalar_params` for `iterate %n (%i)` bounds proven on this buffer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounded_by_length_params: Vec<usize>,
+    /// True if any access on this buffer uses a dynamic index not bounded by a checked length
+    /// parameter, or a negative constant index.
+    #[serde(default)]
+    pub has_unguarded_index: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -87,35 +99,58 @@ pub struct FfiFnSignature {
     pub ret_ty: FfiScalarTy,
     pub length_scalar_idx: Option<usize>,
     pub has_loop: bool,
+    /// True only when EVERY buffer access is statically proven bounded by checked slice lengths
+    /// or constant `min_required_len` checks. When false, Rust emits `pub unsafe fn`.
+    pub rust_wrapper_safe: bool,
+    /// Explanation of unchecked index obligations when `rust_wrapper_safe == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsafe_reason: Option<String>,
 }
 
+/// Canonical payload of the tamper-evident ELF `.note.noble.cert` integrity receipt.
+///
+/// NOTE: `.note.noble.cert` is a tamper-evident integrity receipt binding execution-relevant ELF
+/// sections and build-time proof metadata. Against full binary + receipt replacement, consumers
+/// must pin `--expected-cert` or `--expected-exec-hash` from an externally trusted record.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NobleFfiCertPayload {
     pub schema: String,
+    pub receipt_kind: String,
     pub lib_name: String,
     pub functions: Vec<String>,
     pub text_blake3: String,
     pub text_size_bytes: u64,
+    pub exec_sections: BTreeMap<String, SectionDigest>,
+    pub exec_sections_blake3: String,
     pub alpha_blake3: String,
     pub affine_proven_disjoint: bool,
     pub llvm_audit_passed: bool,
+    pub alive2_scope: String,
     pub alive2_outcome: String,
+    pub alive2_per_function: BTreeMap<String, String>,
     pub alive2_verified_functions: Vec<String>,
     pub alive2_skipped_loop_functions: Vec<String>,
     pub lean_theorem: String,
 }
 
+/// Tamper-evident ELF `.note.noble.cert` integrity receipt (not standalone adversarial semantic
+/// proof without external commitment pinning).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NobleFfiCert {
     pub schema: String,
+    pub receipt_kind: String,
     pub lib_name: String,
     pub functions: Vec<String>,
     pub text_blake3: String,
     pub text_size_bytes: u64,
+    pub exec_sections: BTreeMap<String, SectionDigest>,
+    pub exec_sections_blake3: String,
     pub alpha_blake3: String,
     pub affine_proven_disjoint: bool,
     pub llvm_audit_passed: bool,
+    pub alive2_scope: String,
     pub alive2_outcome: String,
+    pub alive2_per_function: BTreeMap<String, String>,
     pub alive2_verified_functions: Vec<String>,
     pub alive2_skipped_loop_functions: Vec<String>,
     pub lean_theorem: String,
@@ -123,18 +158,23 @@ pub struct NobleFfiCert {
 }
 
 impl NobleFfiCert {
-    /// Serializes the canonical certificate payload (all fields except `cert_blake3`) in fixed field order.
+    /// Serializes the canonical integrity receipt payload (all fields except `cert_blake3`) in fixed field order.
     pub fn canonical_payload_json(&self) -> Result<String, String> {
         let payload = NobleFfiCertPayload {
             schema: self.schema.clone(),
+            receipt_kind: self.receipt_kind.clone(),
             lib_name: self.lib_name.clone(),
             functions: self.functions.clone(),
             text_blake3: self.text_blake3.clone(),
             text_size_bytes: self.text_size_bytes,
+            exec_sections: self.exec_sections.clone(),
+            exec_sections_blake3: self.exec_sections_blake3.clone(),
             alpha_blake3: self.alpha_blake3.clone(),
             affine_proven_disjoint: self.affine_proven_disjoint,
             llvm_audit_passed: self.llvm_audit_passed,
+            alive2_scope: self.alive2_scope.clone(),
             alive2_outcome: self.alive2_outcome.clone(),
+            alive2_per_function: self.alive2_per_function.clone(),
             alive2_verified_functions: self.alive2_verified_functions.clone(),
             alive2_skipped_loop_functions: self.alive2_skipped_loop_functions.clone(),
             lean_theorem: self.lean_theorem.clone(),
@@ -142,7 +182,8 @@ impl NobleFfiCert {
         serde_json::to_string(&payload).map_err(|e| e.to_string())
     }
 
-    /// Computes `blake3_domain("noble-ffi-cert/v1", &canonical_payload_json)` committing to `.text` + proofs.
+    /// Computes `blake3_domain("noble-ffi-cert/v1", &canonical_payload_json)` committing to all
+    /// execution-relevant ELF sections and build-time proof metadata.
     pub fn compute_cert_blake3(&self) -> Result<String, String> {
         let payload_json = self.canonical_payload_json()?;
         Ok(blake3_domain("noble-ffi-cert/v1", payload_json.as_bytes()))
@@ -327,7 +368,15 @@ fn tokenize_ssa_simple(src: &str) -> Vec<String> {
     toks
 }
 
-/// Parses exact FFI signature metadata from a single `noble-ssa/0` function definition.
+fn parse_i64_literal(tok: &str) -> Option<i64> {
+    if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).ok().map(|u| u as i64);
+    }
+    tok.parse::<i64>().ok()
+}
+
+/// Parses exact FFI signature metadata and performs conservative static buffer-access bounds
+/// analysis on a single `noble-ssa/0` function definition.
 pub fn parse_ffi_signature(fn_src: &str) -> Result<FfiFnSignature, String> {
     let toks = tokenize_ssa_simple(fn_src);
     let mut pos = 0usize;
@@ -381,30 +430,133 @@ pub fn parse_ffi_signature(fn_src: &str) -> Result<FfiFnSignature, String> {
     let ret_ty_tok = next_tok(&mut pos)?;
     let ret_ty = parse_ty(&ret_ty_tok)?;
 
-    // Scan body tokens to infer buffer element types (`buf.*` vs `fbuf.*`), loop presence,
-    // and whether a single i64 scalar parameter serves as the counted `iterate` length.
+    // Scan body tokens structurally to infer buffer element types (`buf.*` vs `fbuf.*`),
+    // enclosing counted `iterate` loop scopes, static constant-index bounds (`min_required_len`),
+    // and any unguarded dynamic or negative indices requiring `pub unsafe fn` in Rust.
     let body_toks = &toks[pos..];
     let mut buf_is_f64: BTreeMap<String, bool> = BTreeMap::new();
+    let mut buf_min_len: BTreeMap<String, u64> = BTreeMap::new();
+    let mut buf_len_params: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut buf_unguarded_reasons: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut has_loop = false;
-    let mut iterate_counts: BTreeSet<String> = BTreeSet::new();
+    let mut brace_depth = 0usize;
+    let mut loop_scopes: Vec<(usize, String, String)> = Vec::new();
+    let mut pending_iterate: Option<(String, String)> = None;
 
     for idx in 0..body_toks.len() {
         match body_toks[idx].as_str() {
-            "fbuf.load" | "fbuf.store" => {
-                if let Some(b) = body_toks.get(idx + 1) {
-                    buf_is_f64.insert(b.clone(), true);
+            "{" => {
+                brace_depth += 1;
+                if let Some((cnt_tok, idx_var)) = pending_iterate.take() {
+                    loop_scopes.push((brace_depth, cnt_tok, idx_var));
                 }
             }
-            "buf.load" | "buf.store" => {
-                if let Some(b) = body_toks.get(idx + 1) {
-                    buf_is_f64.entry(b.clone()).or_insert(false);
-                }
+            "}" => {
+                loop_scopes.retain(|(d, _, _)| *d != brace_depth);
+                brace_depth = brace_depth.saturating_sub(1);
             }
             "iterate" => {
                 has_loop = true;
-                if let Some(cnt) = body_toks.get(idx + 1) {
-                    if cnt.starts_with('%') {
-                        iterate_counts.insert(cnt.clone());
+                if let (Some(cnt_tok), Some(lparen), Some(idx_var)) = (
+                    body_toks.get(idx + 1),
+                    body_toks.get(idx + 2),
+                    body_toks.get(idx + 3),
+                ) {
+                    if lparen == "(" && idx_var.starts_with('%') {
+                        pending_iterate = Some((cnt_tok.clone(), idx_var.clone()));
+                    }
+                }
+            }
+            "fbuf.load" | "fbuf.store" | "buf.load" | "buf.store" => {
+                let is_f64 = matches!(body_toks[idx].as_str(), "fbuf.load" | "fbuf.store");
+                if let Some(b) = body_toks.get(idx + 1) {
+                    if is_f64 {
+                        buf_is_f64.insert(b.clone(), true);
+                    } else {
+                        buf_is_f64.entry(b.clone()).or_insert(false);
+                    }
+                    let idx_tok = if body_toks.get(idx + 2).map(String::as_str) == Some(",") {
+                        body_toks.get(idx + 3).map(String::as_str)
+                    } else {
+                        None
+                    };
+                    match idx_tok {
+                        Some(tok) => {
+                            if let Some(k) = parse_i64_literal(tok) {
+                                if k >= 0 {
+                                    if let Some(req) =
+                                        u64::try_from(k).ok().and_then(|v| v.checked_add(1))
+                                    {
+                                        buf_min_len
+                                            .entry(b.clone())
+                                            .and_modify(|m| *m = (*m).max(req))
+                                            .or_insert(req);
+                                    } else {
+                                        buf_unguarded_reasons.entry(b.clone()).or_default().push(
+                                            format!("buffer `{}` constant index `{k}` overflows length bound", sanitize_param_ident(b)),
+                                        );
+                                    }
+                                } else {
+                                    buf_unguarded_reasons.entry(b.clone()).or_default().push(
+                                        format!(
+                                            "buffer `{}` has negative constant index `{k}`",
+                                            sanitize_param_ident(b)
+                                        ),
+                                    );
+                                }
+                            } else if tok.starts_with('%') {
+                                if let Some((_, cnt_tok, _)) =
+                                    loop_scopes.iter().rev().find(|(_, _, iv)| iv == tok)
+                                {
+                                    if let Some(s_idx) = raw_scalar_params
+                                        .iter()
+                                        .position(|(p, ty)| p == cnt_tok && *ty == FfiScalarTy::I64)
+                                    {
+                                        buf_len_params.entry(b.clone()).or_default().insert(s_idx);
+                                    } else if let Some(c) = parse_i64_literal(cnt_tok) {
+                                        if c > 0 {
+                                            let req = c as u64;
+                                            buf_min_len
+                                                .entry(b.clone())
+                                                .and_modify(|m| *m = (*m).max(req))
+                                                .or_insert(req);
+                                        }
+                                        // c <= 0 executes 0 loop iterations -> no buffer access
+                                    } else {
+                                        buf_unguarded_reasons.entry(b.clone()).or_default().push(
+                                            format!(
+                                                "buffer `{}` loop index `{tok}` uses non-parameter bound `{cnt_tok}`",
+                                                sanitize_param_ident(b)
+                                            ),
+                                        );
+                                    }
+                                } else {
+                                    buf_unguarded_reasons.entry(b.clone()).or_default().push(
+                                        format!(
+                                            "buffer `{}` has unguarded dynamic index `{tok}` not provably bounded by a checked length parameter",
+                                            sanitize_param_ident(b)
+                                        ),
+                                    );
+                                }
+                            } else {
+                                buf_unguarded_reasons
+                                    .entry(b.clone())
+                                    .or_default()
+                                    .push(format!(
+                                        "buffer `{}` has unrecognized index operand `{tok}`",
+                                        sanitize_param_ident(b)
+                                    ));
+                            }
+                        }
+                        None => {
+                            buf_unguarded_reasons
+                                .entry(b.clone())
+                                .or_default()
+                                .push(format!(
+                                    "buffer `{}` access missing index operand",
+                                    sanitize_param_ident(b)
+                                ));
+                        }
                     }
                 }
             }
@@ -412,26 +564,66 @@ pub fn parse_ffi_signature(fn_src: &str) -> Result<FfiFnSignature, String> {
         }
     }
 
-    let length_scalar_idx = if !raw_buf_names.is_empty() && iterate_counts.len() == 1 {
-        let cnt_var = iterate_counts.iter().next().unwrap();
-        raw_scalar_params
-            .iter()
-            .position(|(pname, ty)| pname == cnt_var && *ty == FfiScalarTy::I64)
+    let mut all_unsafe_reasons: Vec<String> = Vec::new();
+    let buf_params: Vec<FfiBufParam> = raw_buf_names
+        .iter()
+        .map(|b| {
+            let bounded_by_length_params: Vec<usize> = buf_len_params
+                .get(b)
+                .map(|set| set.iter().copied().collect())
+                .unwrap_or_default();
+            let reasons = buf_unguarded_reasons.get(b).cloned().unwrap_or_default();
+            let has_unguarded_index = !reasons.is_empty();
+            all_unsafe_reasons.extend(reasons);
+            FfiBufParam {
+                name: sanitize_param_ident(b),
+                elem_ty: if buf_is_f64.get(b).copied().unwrap_or(false) {
+                    FfiScalarTy::F64
+                } else {
+                    FfiScalarTy::I64
+                },
+                min_required_len: buf_min_len.get(b).copied(),
+                bounded_by_length_params,
+                has_unguarded_index,
+            }
+        })
+        .collect();
+
+    let rust_wrapper_safe = buf_params.iter().all(|b| !b.has_unguarded_index);
+    let unsafe_reason = if rust_wrapper_safe {
+        None
+    } else {
+        Some(all_unsafe_reasons.join("; "))
+    };
+
+    // Only elide a scalar length parameter into the slice `.len()` when every buffer parameter is
+    // bounded exclusively by that exact same length parameter and has no unguarded dynamic index.
+    let length_scalar_idx = if !buf_params.is_empty() && rust_wrapper_safe {
+        let mut shared_len_param: Option<usize> = None;
+        let mut all_match = true;
+        for b in &buf_params {
+            if b.bounded_by_length_params.len() != 1 {
+                all_match = false;
+                break;
+            }
+            let p = b.bounded_by_length_params[0];
+            match shared_len_param {
+                None => shared_len_param = Some(p),
+                Some(prev) if prev == p => {}
+                Some(_) => {
+                    all_match = false;
+                    break;
+                }
+            }
+        }
+        if all_match {
+            shared_len_param
+        } else {
+            None
+        }
     } else {
         None
     };
-
-    let buf_params = raw_buf_names
-        .iter()
-        .map(|b| FfiBufParam {
-            name: sanitize_param_ident(b),
-            elem_ty: if buf_is_f64.get(b).copied().unwrap_or(false) {
-                FfiScalarTy::F64
-            } else {
-                FfiScalarTy::I64
-            },
-        })
-        .collect();
 
     let scalar_params = raw_scalar_params
         .iter()
@@ -448,6 +640,8 @@ pub fn parse_ffi_signature(fn_src: &str) -> Result<FfiFnSignature, String> {
         ret_ty,
         length_scalar_idx,
         has_loop,
+        rust_wrapper_safe,
+        unsafe_reason,
     })
 }
 
@@ -530,19 +724,22 @@ pub fn combine_ssa_llvm_modules(
     Ok(out)
 }
 
-/// Renders an assembly file embedding the JSON proof receipt in a standard ELF SHT_NOTE section
-/// `.note.noble.cert` (valid `Elf64_Nhdr` with owner `"NOBLE"` and type `0x4e424c31`, readable
-/// cleanly by `readelf -S`, `readelf -n`, `readelf -p .note.noble.cert`, and `objcopy`).
+/// Renders an assembly file embedding the JSON tamper-evident integrity receipt in a standard ELF
+/// SHT_NOTE section `.note.noble.cert` (valid `Elf64_Nhdr` with owner `"NOBLE"` and type
+/// `0x4e424c31`, readable cleanly by `readelf -S`, `readelf -n`, `readelf -p .note.noble.cert`,
+/// and `objcopy`).
 pub fn render_elf_note_cert_asm(cert_json: &str) -> Result<String, String> {
     if cert_json
         .bytes()
         .any(|b| b == 0 || b == b'\n' || b == b'\r')
     {
-        return Err("certificate JSON must be compact single-line UTF-8 without NUL bytes".into());
+        return Err(
+            "integrity receipt JSON must be compact single-line UTF-8 without NUL bytes".into(),
+        );
     }
     let escaped = cert_json.replace('\\', "\\\\").replace('"', "\\\"");
     Ok(format!(
-        "/* Auto-generated ELF .note.noble.cert proof receipt */\n\
+        "/* Auto-generated ELF .note.noble.cert tamper-evident integrity receipt */\n\
          .section .note.noble.cert,\"a\",@note\n\
          .p2align 2\n\
          .long 1f - 0f\n\
@@ -561,21 +758,23 @@ pub fn render_elf_note_cert_asm(cert_json: &str) -> Result<String, String> {
 }
 
 /// Generates a C/C++ header (`<lib_name>.h`) with `__restrict` on proven-disjoint linear buffers
-/// and a fail-closed `noble_dlopen_verified()` loader that verifies `.note.noble.cert` + `.text`
-/// before calling `dlopen()`.
+/// and fail-closed `noble_dlopen_verified()` / `noble_dlopen_verified_expected()` loaders that
+/// verify `.note.noble.cert`, `.text`, all execution-relevant ELF sections, and the header-pinned
+/// expected receipt hash before calling `dlopen()`.
 pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiCert) -> String {
     let guard = sanitize_ident(lib_name).to_ascii_uppercase();
     let mut out = format!(
         "/*\n\
          * Auto-generated zero-copy C FFI header by `noble-gpu-lower build-ffi`\n\
-         * Schema: {schema}\n\
+         * Schema: {schema} (tamper-evident integrity receipt; pin CERT_BLAKE3 against full-binary replacement)\n\
          * Library: lib{lib_name}.so / lib{lib_name}.a\n\
-         * Certificate BLAKE3: {cert_b3}\n\
+         * Integrity Receipt BLAKE3: {cert_b3}\n\
          * ELF .text BLAKE3: {text_b3} ({text_size} bytes)\n\
+         * ELF Exec-Sections BLAKE3: {exec_b3}\n\
          * Alpha-Normalized BLAKE3: {alpha_b3}\n\
          * Affine Disjointness Proof: {lean_thm}\n\
          * LLVM Provenance Audit: {audit} (linear buffers proven disjoint -> `__restrict`)\n\
-         * Alive2 v21.0 Self-Refinement: {alive2}\n\
+         * Alive2 v21.0 Self-Refinement: {alive2} (scope={alive2_scope})\n\
          */\n\
          #ifndef NOBLE_FFI_{guard}_H\n\
          #define NOBLE_FFI_{guard}_H\n\n\
@@ -586,11 +785,15 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
          #define {guard}_CERT_BLAKE3 \"{cert_b3}\"\n\
          #define {guard}_TEXT_BLAKE3 \"{text_b3}\"\n\
          #define {guard}_TEXT_SIZE_BYTES {text_size}ULL\n\
-         #define {guard}_ALPHA_BLAKE3 \"{alpha_b3}\"\n\n",
+         #define {guard}_EXEC_SECTIONS_BLAKE3 \"{exec_b3}\"\n\
+         #define {guard}_ALPHA_BLAKE3 \"{alpha_b3}\"\n\
+         #define {guard}_ALIVE2_SCOPE \"{alive2_scope}\"\n\
+         #define {guard}_ALIVE2_OUTCOME \"{alive2}\"\n\n",
         schema = cert.schema,
         cert_b3 = cert.cert_blake3,
         text_b3 = cert.text_blake3,
         text_size = cert.text_size_bytes,
+        exec_b3 = cert.exec_sections_blake3,
         alpha_b3 = cert.alpha_blake3,
         lean_thm = cert.lean_theorem,
         audit = if cert.llvm_audit_passed {
@@ -599,6 +802,7 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
             "FAILED"
         },
         alive2 = cert.alive2_outcome,
+        alive2_scope = cert.alive2_scope,
     );
 
     for sig in sigs {
@@ -616,7 +820,7 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
         };
         if !sig.buf_params.is_empty() {
             out.push_str(&format!(
-                "/* Linear buffers proven disjoint by {} (cert: {}) */\n",
+                "/* Linear buffers proven disjoint by {} (receipt: {}) */\n",
                 cert.lean_theorem, cert.cert_blake3
             ));
         }
@@ -636,16 +840,18 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
          #include <sys/wait.h>\n\
          #include <unistd.h>\n\n\
          /*\n\
-          * Fail-closed verified dlopen gate (`GPU-HW-36`):\n\
-          * Runs `<verifier_bin> verify-elf <so_path>` BEFORE calling `dlopen()`.\n\
-          * Returns NULL and NEVER maps `<so_path>` if `.note.noble.cert` or `.text` fails verification.\n\
+          * Fail-closed externally pinned dlopen gate (`GPU-HW-36` / `GPU-HW-42B`):\n\
+          * Runs `<verifier_bin> verify-elf <so_path> --expected-cert <expected_cert_blake3>` BEFORE `dlopen()`.\n\
+          * Returns NULL and NEVER maps `<so_path>` if `.note.noble.cert`, `.text`, any execution-relevant\n\
+          * section, or the expected integrity receipt commitment fails verification.\n\
           */\n\
-         static inline void* noble_dlopen_verified(\n\
+         static inline void* noble_dlopen_verified_expected(\n\
              const char* verifier_bin,\n\
              const char* so_path,\n\
+             const char* expected_cert_blake3,\n\
              int dlopen_flags\n\
          ) {{\n\
-             if (!verifier_bin || !so_path) {{\n\
+             if (!verifier_bin || !so_path || !expected_cert_blake3) {{\n\
                  return (void*)0;\n\
              }}\n\
              pid_t pid = fork();\n\
@@ -661,10 +867,12 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
                          close(devnull);\n\
                      }}\n\
                  }}\n\
-                 char* const argv[4] = {{\n\
+                 char* const argv[6] = {{\n\
                      (char*)verifier_bin,\n\
                      (char*)\"verify-elf\",\n\
                      (char*)so_path,\n\
+                     (char*)\"--expected-cert\",\n\
+                     (char*)expected_cert_blake3,\n\
                      (char*)0\n\
                  }};\n\
                  execv(verifier_bin, argv);\n\
@@ -678,6 +886,22 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
                  return (void*)0;\n\
              }}\n\
              return dlopen(so_path, dlopen_flags);\n\
+         }}\n\n\
+         /*\n\
+          * Fail-closed header-pinned dlopen gate:\n\
+          * Verifies `<so_path>` against this header's compile-time `{guard}_CERT_BLAKE3` receipt hash.\n\
+          */\n\
+         static inline void* noble_dlopen_verified(\n\
+             const char* verifier_bin,\n\
+             const char* so_path,\n\
+             int dlopen_flags\n\
+         ) {{\n\
+             return noble_dlopen_verified_expected(\n\
+                 verifier_bin,\n\
+                 so_path,\n\
+                 {guard}_CERT_BLAKE3,\n\
+                 dlopen_flags\n\
+             );\n\
          }}\n\
          #endif /* defined(__linux__) && !defined(__STRICT_ANSI__) */\n\
          \n#ifdef __cplusplus\n\
@@ -688,22 +912,31 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
     out
 }
 
-/// Generates a 100% safe public Rust wrapper (`<lib_name>.rs`) taking `&mut [i64]` / `&mut [f64]`.
-/// Callers write zero `unsafe`: disjointness is enforced by Rust `&mut` references and equal slice
-/// lengths are checked before calling the private `extern "C"` symbol.
+/// Generates a zero-copy Rust FFI wrapper (`<lib_name>.rs`) taking `&mut [i64]` / `&mut [f64]`.
+/// - Loop-bounded and constant-indexed functions emit safe `pub fn` with explicit length /
+///   `E_FFI_SLICE_OOB` runtime bounds checks before entering FFI.
+/// - Functions with any unguarded dynamic or negative constant index NEVER lie with a safe
+///   signature: they emit `pub unsafe fn` with explicit `/// # Safety` documentation.
 pub fn render_rust_wrapper(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiCert) -> String {
+    let all_safe = sigs.iter().all(|s| s.rust_wrapper_safe);
+    let safety_summary = if all_safe {
+        "All public entry points have statically checked buffer bounds — callers write ZERO `unsafe`."
+    } else {
+        "Entry points with statically proven buffer bounds are safe `pub fn`; entry points with unguarded dynamic or negative indices are explicitly marked `pub unsafe fn`."
+    };
     let mut out = format!(
         concat!(
-            "//! Auto-generated safe zero-copy Rust FFI wrapper by `noble-gpu-lower build-ffi`.\n",
+            "//! Auto-generated zero-copy Rust FFI wrapper by `noble-gpu-lower build-ffi`.\n",
             "//!\n",
-            "//! - Schema: `{schema}`\n",
+            "//! - Schema: `{schema}` (tamper-evident integrity receipt)\n",
             "//! - Library: `lib{lib_name}.a` / `lib{lib_name}.so`\n",
-            "//! - Certificate BLAKE3: `{cert_b3}`\n",
+            "//! - Integrity Receipt BLAKE3: `{cert_b3}`\n",
+            "//! - ELF Exec-Sections BLAKE3: `{exec_b3}`\n",
             "//! - Alpha-Normalized BLAKE3: `{alpha_b3}`\n",
             "//! - Affine Disjointness Proof: `{lean_thm}`\n",
-            "//! - Alive2 v21.0 Self-Refinement: `{alive2}`\n",
+            "//! - Alive2 v21.0 Self-Refinement: `{alive2}` (`scope={alive2_scope}`)\n",
             "//!\n",
-            "//! All public entry points are 100% safe Rust — callers write ZERO `unsafe`.\n\n",
+            "//! {safety_summary}\n\n",
             "#[allow(dead_code)]\n",
             "pub const CERT_BLAKE3: &str = \"{cert_b3}\";\n",
             "#[allow(dead_code)]\n",
@@ -711,9 +944,15 @@ pub fn render_rust_wrapper(lib_name: &str, sigs: &[FfiFnSignature], cert: &Noble
             "#[allow(dead_code)]\n",
             "pub const TEXT_SIZE_BYTES: u64 = {text_size};\n",
             "#[allow(dead_code)]\n",
+            "pub const EXEC_SECTIONS_BLAKE3: &str = \"{exec_b3}\";\n",
+            "#[allow(dead_code)]\n",
             "pub const ALPHA_BLAKE3: &str = \"{alpha_b3}\";\n",
             "#[allow(dead_code)]\n",
-            "pub const LEAN_THEOREM: &str = \"{lean_thm}\";\n\n",
+            "pub const LEAN_THEOREM: &str = \"{lean_thm}\";\n",
+            "#[allow(dead_code)]\n",
+            "pub const ALIVE2_SCOPE: &str = \"{alive2_scope}\";\n",
+            "#[allow(dead_code)]\n",
+            "pub const ALIVE2_OUTCOME: &str = \"{alive2}\";\n\n",
             "mod ffi {{\n",
             "    #[allow(dead_code)]\n",
             "    extern \"C\" {{\n",
@@ -723,9 +962,12 @@ pub fn render_rust_wrapper(lib_name: &str, sigs: &[FfiFnSignature], cert: &Noble
         cert_b3 = cert.cert_blake3,
         text_b3 = cert.text_blake3,
         text_size = cert.text_size_bytes,
+        exec_b3 = cert.exec_sections_blake3,
         alpha_b3 = cert.alpha_blake3,
         lean_thm = cert.lean_theorem,
         alive2 = cert.alive2_outcome,
+        alive2_scope = cert.alive2_scope,
+        safety_summary = safety_summary,
     );
 
     for sig in sigs {
@@ -762,38 +1004,62 @@ pub fn render_rust_wrapper(lib_name: &str, sigs: &[FfiFnSignature], cert: &Noble
             }
         }
 
-        if sig.buf_params.is_empty() {
+        if !sig.rust_wrapper_safe {
+            let reason = sig
+                .unsafe_reason
+                .as_deref()
+                .unwrap_or("buffer index is not statically provable within slice bounds");
             out.push_str(&format!(
-                "/// Safe wrapper for pure scalar Noble function `{}` (cert: `{}`).\n",
-                sig.name, cert.cert_blake3
+                "/// Unsafe zero-copy wrapper for `{fn_name}` (receipt: `{cert_b3}`).\n\
+                 ///\n\
+                 /// # Safety\n\
+                 ///\n\
+                 /// Static bounds analysis could not prove all buffer indices stay within slice\n\
+                 /// bounds: {reason}.\n\
+                 /// The caller MUST ensure every dynamic/unchecked index accessed by `{fn_name}`\n\
+                 /// is strictly in-bounds (`0 <= index < slice.len()`) for the corresponding slice.\n\
+                 #[allow(dead_code, unused_unsafe)]\n\
+                 #[inline]\n\
+                 pub unsafe fn {fn_name}({params}) -> {ret_ty} {{\n",
+                fn_name = sig.name,
+                cert_b3 = cert.cert_blake3,
+                reason = reason,
+                params = pub_params.join(", "),
+                ret_ty = sig.ret_ty.rust_type(),
             ));
         } else {
+            if sig.buf_params.is_empty() {
+                out.push_str(&format!(
+                    "/// Safe wrapper for pure scalar Noble function `{}` (receipt: `{}`).\n",
+                    sig.name, cert.cert_blake3
+                ));
+            } else {
+                out.push_str(&format!(
+                    "/// Safe zero-copy wrapper for `{}`.\n\
+                     ///\n\
+                     /// Rust `&mut` slice exclusivity statically enforces linear buffer disjointness\n\
+                     /// (`{}`), and all buffer length bounds are checked before calling native code.\n",
+                    sig.name, cert.lean_theorem
+                ));
+            }
             out.push_str(&format!(
-                "/// Safe zero-copy wrapper for `{}`.\n\
-                 ///\n\
-                 /// Rust `&mut` slice exclusivity statically enforces linear buffer disjointness\n\
-                 /// (`{}`), and equal slice lengths are checked before calling into native code.\n",
-                sig.name, cert.lean_theorem
+                "#[allow(dead_code)]\n\
+                 #[inline]\n\
+                 pub fn {}({}) -> {} {{\n",
+                sig.name,
+                pub_params.join(", "),
+                sig.ret_ty.rust_type()
             ));
         }
 
-        out.push_str(&format!(
-            "#[allow(dead_code)]\n\
-             #[inline]\n\
-             pub fn {}({}) -> {} {{\n",
-            sig.name,
-            pub_params.join(", "),
-            sig.ret_ty.rust_type()
-        ));
-
-        if sig.buf_params.len() >= 2 {
+        if sig.length_scalar_idx.is_some() && sig.buf_params.len() >= 2 {
             let first = &sig.buf_params[0].name;
             for other in &sig.buf_params[1..] {
                 out.push_str(&format!(
                     "    assert_eq!(\n\
                          {pad}{first}.len(),\n\
                          {pad}{other_name}.len(),\n\
-                         {pad}\"noble FFI `{fn_name}`: linear buffer slices `{first}` and `{other_name}` must have equal length\"\n\
+                         {pad}\"E_FFI_SLICE_OOB: noble FFI `{fn_name}`: linear buffer slices `{first}` and `{other_name}` must have equal length\"\n\
                      );\n",
                     pad = "        ",
                     other_name = other.name,
@@ -802,35 +1068,84 @@ pub fn render_rust_wrapper(lib_name: &str, sigs: &[FfiFnSignature], cert: &Noble
             }
         }
 
+        for b in &sig.buf_params {
+            if let Some(min_len) = b.min_required_len {
+                out.push_str(&format!(
+                    "    assert!(\n\
+                         {pad}{bname}.len() >= {min_len},\n\
+                         {pad}\"E_FFI_SLICE_OOB: noble FFI `{fn_name}`: buffer `{bname}` requires length >= {min_len}, got {{}}\",\n\
+                         {pad}{bname}.len()\n\
+                     );\n",
+                    pad = "        ",
+                    bname = b.name,
+                    fn_name = sig.name,
+                ));
+            }
+            if sig.length_scalar_idx.is_none() {
+                for &s_idx in &b.bounded_by_length_params {
+                    let len_param = &sig.scalar_params[s_idx].name;
+                    out.push_str(&format!(
+                        "    if {len_param} > 0 {{\n\
+                             {pad}assert!(\n\
+                             {pad2}({bname}.len() as u128) >= ({len_param} as u128),\n\
+                             {pad2}\"E_FFI_SLICE_OOB: noble FFI `{fn_name}`: buffer `{bname}` length {{}} < loop bound `{len_param}` ({{}})\",\n\
+                             {pad2}{bname}.len(),\n\
+                             {pad2}{len_param}\n\
+                             {pad});\n\
+                         }}\n",
+                        pad = "        ",
+                        pad2 = "            ",
+                        bname = b.name,
+                        fn_name = sig.name,
+                    ));
+                }
+            }
+        }
+
         if sig.length_scalar_idx.is_some() {
             let first = &sig.buf_params[0].name;
             out.push_str(&format!(
                 concat!(
                     "    let __noble_len = i64::try_from({first}.len())\n",
-                    "        .expect(\"noble FFI `{fn_name}`: slice length exceeds i64::MAX\");\n",
+                    "        .expect(\"E_FFI_SLICE_OOB: noble FFI `{fn_name}`: slice length exceeds i64::MAX\");\n",
                 ),
                 first = first,
                 fn_name = sig.name
             ));
         }
 
-        out.push_str(&format!(
-            concat!(
-                "    // SAFETY: Disjoint `&mut` slices satisfy `noalias` (`{lean}`), and lengths are checked above.\n",
-                "    unsafe {{ ffi::{fn_name}({args}) }}\n",
-                "}}\n\n",
-            ),
-            lean = cert.lean_theorem,
-            fn_name = sig.name,
-            args = call_args.join(", ")
-        ));
+        if sig.rust_wrapper_safe {
+            out.push_str(&format!(
+                concat!(
+                    "    // SAFETY: Disjoint `&mut` slices satisfy `noalias` (`{lean}`), and all bounds are checked above.\n",
+                    "    unsafe {{ ffi::{fn_name}({args}) }}\n",
+                    "}}\n\n",
+                ),
+                lean = cert.lean_theorem,
+                fn_name = sig.name,
+                args = call_args.join(", ")
+            ));
+        } else {
+            out.push_str(&format!(
+                concat!(
+                    "    // SAFETY: Caller upholds the `# Safety` index-bounds contract; disjoint `&mut` slices satisfy `noalias` (`{lean}`).\n",
+                    "    unsafe {{ ffi::{fn_name}({args}) }}\n",
+                    "}}\n\n",
+                ),
+                lean = cert.lean_theorem,
+                fn_name = sig.name,
+                args = call_args.join(", ")
+            ));
+        }
     }
 
     out
 }
 
-/// Generates a Python `ctypes.CDLL` wrapper (`<lib_name>.py`) with exact `argtypes`/`restype`
-/// and zero-copy buffer protocol helpers (`ctypes.Array`, `array.array`, `memoryview`, `list`).
+/// Generates a Python `ctypes.CDLL` wrapper (`<lib_name>.py`) with exact `argtypes`/`restype`,
+/// zero-copy buffer protocol helpers (`ctypes.Array`, `array.array`, `memoryview`, `list`),
+/// full byte-interval overlap detection (`E_FFI_ALIAS_OVERLAP`), and static buffer bounds checks
+/// (`E_FFI_SLICE_OOB`).
 pub fn render_python_wrapper(
     lib_name: &str,
     sigs: &[FfiFnSignature],
@@ -840,12 +1155,13 @@ pub fn render_python_wrapper(
     let mut out = format!(
         concat!(
             "\"\"\"Auto-generated zero-copy Python ctypes FFI wrapper by `noble-gpu-lower build-ffi`.\n\n",
-            "Schema: {schema}\n",
+            "Schema: {schema} (tamper-evident integrity receipt)\n",
             "Library: lib{lib_name}.so\n",
-            "Certificate BLAKE3: {cert_b3}\n",
+            "Integrity Receipt BLAKE3: {cert_b3}\n",
+            "ELF Exec-Sections BLAKE3: {exec_b3}\n",
             "Alpha-Normalized BLAKE3: {alpha_b3}\n",
             "Affine Disjointness Proof: {lean_thm}\n",
-            "Alive2 v21.0 Self-Refinement: {alive2}\n",
+            "Alive2 v21.0 Self-Refinement: {alive2} (scope={alive2_scope})\n",
             "\"\"\"\n",
             "from __future__ import annotations\n\n",
             "import ctypes\n",
@@ -854,35 +1170,64 @@ pub fn render_python_wrapper(
             "CERT_BLAKE3 = \"{cert_b3}\"\n",
             "TEXT_BLAKE3 = \"{text_b3}\"\n",
             "TEXT_SIZE_BYTES = {text_size}\n",
+            "EXEC_SECTIONS_BLAKE3 = \"{exec_b3}\"\n",
             "ALPHA_BLAKE3 = \"{alpha_b3}\"\n",
             "LEAN_THEOREM = \"{lean_thm}\"\n",
+            "ALIVE2_SCOPE = \"{alive2_scope}\"\n",
+            "ALIVE2_OUTCOME = \"{alive2}\"\n",
             "_DEFAULT_LIB_PATH = Path(__file__).resolve().parent / \"lib{lib_name}.so\"\n\n\n",
-            "def _as_i64_buf(obj: Any) -> tuple[ctypes.Array, int]:\n",
-            "    \"\"\"Return a zero-copy ctypes i64 buffer for ctypes arrays, array.array('q'), or memoryviews.\"\"\"\n",
+            "def _as_i64_buf(obj: Any) -> tuple[ctypes.Array, int, int, int]:\n",
+            "    \"\"\"Return (ctypes_array, elem_len, byte_start, byte_end) for zero-copy i64 buffers.\"\"\"\n",
             "    if isinstance(obj, ctypes.Array) and obj._type_ is ctypes.c_int64:\n",
-            "        return obj, len(obj)\n",
+            "        n = len(obj)\n",
+            "        if n == 0:\n",
+            "            return obj, 0, 0, 0\n",
+            "        start = ctypes.addressof(obj)\n",
+            "        return obj, n, start, start + ctypes.sizeof(obj)\n",
             "    try:\n",
             "        mv = memoryview(obj)\n",
             "        if mv.itemsize == 8 and mv.format in (\"q\", \"l\"):\n",
             "            n = len(mv)\n",
-            "            return (ctypes.c_int64 * n).from_buffer(obj), n\n",
+            "            arr = (ctypes.c_int64 * n).from_buffer(mv)\n",
+            "            if n == 0:\n",
+            "                return arr, 0, 0, 0\n",
+            "            start = ctypes.addressof(ctypes.c_char.from_buffer(mv))\n",
+            "            return arr, n, start, start + mv.nbytes\n",
             "    except TypeError:\n",
             "        pass\n",
             "    seq = list(obj)\n",
-            "    return (ctypes.c_int64 * len(seq))(*seq), len(seq)\n\n\n",
-            "def _as_f64_buf(obj: Any) -> tuple[ctypes.Array, int]:\n",
-            "    \"\"\"Return a zero-copy ctypes f64 buffer for ctypes arrays, array.array('d'), or memoryviews.\"\"\"\n",
+            "    n = len(seq)\n",
+            "    arr = (ctypes.c_int64 * n)(*seq)\n",
+            "    if n == 0:\n",
+            "        return arr, 0, 0, 0\n",
+            "    start = ctypes.addressof(arr)\n",
+            "    return arr, n, start, start + ctypes.sizeof(arr)\n\n\n",
+            "def _as_f64_buf(obj: Any) -> tuple[ctypes.Array, int, int, int]:\n",
+            "    \"\"\"Return (ctypes_array, elem_len, byte_start, byte_end) for zero-copy f64 buffers.\"\"\"\n",
             "    if isinstance(obj, ctypes.Array) and obj._type_ is ctypes.c_double:\n",
-            "        return obj, len(obj)\n",
+            "        n = len(obj)\n",
+            "        if n == 0:\n",
+            "            return obj, 0, 0, 0\n",
+            "        start = ctypes.addressof(obj)\n",
+            "        return obj, n, start, start + ctypes.sizeof(obj)\n",
             "    try:\n",
             "        mv = memoryview(obj)\n",
             "        if mv.itemsize == 8 and mv.format == \"d\":\n",
             "            n = len(mv)\n",
-            "            return (ctypes.c_double * n).from_buffer(obj), n\n",
+            "            arr = (ctypes.c_double * n).from_buffer(mv)\n",
+            "            if n == 0:\n",
+            "                return arr, 0, 0, 0\n",
+            "            start = ctypes.addressof(ctypes.c_char.from_buffer(mv))\n",
+            "            return arr, n, start, start + mv.nbytes\n",
             "    except TypeError:\n",
             "        pass\n",
             "    seq = list(obj)\n",
-            "    return (ctypes.c_double * len(seq))(*seq), len(seq)\n\n\n",
+            "    n = len(seq)\n",
+            "    arr = (ctypes.c_double * n)(*seq)\n",
+            "    if n == 0:\n",
+            "        return arr, 0, 0, 0\n",
+            "    start = ctypes.addressof(arr)\n",
+            "    return arr, n, start, start + ctypes.sizeof(arr)\n\n\n",
             "class {class_name}:\n",
             "    def __init__(self, lib_path: str | Path = _DEFAULT_LIB_PATH) -> None:\n",
             "        self.lib_path = Path(lib_path)\n",
@@ -894,9 +1239,11 @@ pub fn render_python_wrapper(
         cert_b3 = cert.cert_blake3,
         text_b3 = cert.text_blake3,
         text_size = cert.text_size_bytes,
+        exec_b3 = cert.exec_sections_blake3,
         alpha_b3 = cert.alpha_blake3,
         lean_thm = cert.lean_theorem,
         alive2 = cert.alive2_outcome,
+        alive2_scope = cert.alive2_scope,
     );
 
     for sig in sigs {
@@ -946,29 +1293,56 @@ pub fn render_python_wrapper(
                 FfiScalarTy::F64 => "_as_f64_buf",
             };
             out.push_str(&format!(
-                "        _buf_{name}, _len_{name} = {helper}({name})\n",
+                "        _buf_{name}, _len_{name}, _start_{name}, _end_{name} = {helper}({name})\n",
                 name = b.name
             ));
         }
 
-        if sig.buf_params.len() >= 2 {
+        if sig.length_scalar_idx.is_some() && sig.buf_params.len() >= 2 {
             let first = &sig.buf_params[0].name;
             for other in &sig.buf_params[1..] {
                 out.push_str(&format!(
                     "        if _len_{first} != _len_{on}:\n\
-                     {pad}raise ValueError(f\"noble FFI `{fn_name}`: linear buffer lengths must match ({first}={{_len_{first}}}, {on}={{_len_{on}}})\")\n",
+                     {pad}raise ValueError(f\"E_FFI_SLICE_OOB: noble FFI `{fn_name}`: linear buffer lengths must match ({first}={{_len_{first}}}, {on}={{_len_{on}}})\")\n",
                     on = other.name,
                     pad = "            ",
                     fn_name = sig.name,
                 ));
             }
+        }
+
+        if sig.buf_params.len() >= 2 {
             for i in 0..sig.buf_params.len() {
                 for j in (i + 1)..sig.buf_params.len() {
                     let a = &sig.buf_params[i].name;
                     let b = &sig.buf_params[j].name;
                     out.push_str(&format!(
-                        "        if _len_{a} > 0 and ctypes.addressof(_buf_{a}) == ctypes.addressof(_buf_{b}):\n\
-                         {pad}raise ValueError(\"noble FFI `{fn_name}`: linear buffers `{a}` and `{b}` must not alias\")\n",
+                        "        if _start_{a} < _end_{b} and _start_{b} < _end_{a}:\n\
+                         {pad}raise ValueError(f\"E_FFI_ALIAS_OVERLAP: noble FFI `{fn_name}`: linear buffers `{a}` ([{{_start_{a}:#x}}, {{_end_{a}:#x}})) and `{b}` ([{{_start_{b}:#x}}, {{_end_{b}:#x}})) overlap in memory\")\n",
+                        pad = "            ",
+                        fn_name = sig.name,
+                    ));
+                }
+            }
+        }
+
+        for b in &sig.buf_params {
+            if let Some(min_len) = b.min_required_len {
+                out.push_str(&format!(
+                    "        if _len_{bname} < {min_len}:\n\
+                     {pad}raise ValueError(f\"E_FFI_SLICE_OOB: noble FFI `{fn_name}`: buffer `{bname}` requires length >= {min_len}, got {{_len_{bname}}}\")\n",
+                    bname = b.name,
+                    pad = "            ",
+                    fn_name = sig.name,
+                ));
+            }
+            if sig.length_scalar_idx.is_none() {
+                for &s_idx in &b.bounded_by_length_params {
+                    let len_name = &sig.scalar_params[s_idx].name;
+                    out.push_str(&format!(
+                        "        if int({len_name}) > 0 and _len_{bname} < int({len_name}):\n\
+                         {pad}raise ValueError(f\"E_FFI_SLICE_OOB: noble FFI `{fn_name}`: buffer `{bname}` length {{_len_{bname}}} < loop bound `{len_name}` ({{int({len_name})}})\")\n",
+                        bname = b.name,
                         pad = "            ",
                         fn_name = sig.name,
                     ));
@@ -982,7 +1356,7 @@ pub fn render_python_wrapper(
             out.push_str(&format!(
                 "        _count_{len_name} = _len_{first} if {len_name} is None else int({len_name})\n\
                  {pad}if _count_{len_name} < 0 or _count_{len_name} > _len_{first}:\n\
-                 {pad2}raise ValueError(f\"noble FFI `{fn_name}`: count {{_count_{len_name}}} out of bounds for length {{_len_{first}}}\")\n",
+                 {pad2}raise ValueError(f\"E_FFI_SLICE_OOB: noble FFI `{fn_name}`: count {{_count_{len_name}}} out of bounds for length {{_len_{first}}}\")\n",
                 pad = "        ",
                 pad2 = "            ",
                 fn_name = sig.name,
@@ -1154,12 +1528,22 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
         return Err(format!("opt -O3 failed: {opt_err}"));
     }
 
-    // 3. Run pinned Alive2 v21.0 self-refinement check (`raw.ll` vs `o3.ll`) on pure/acyclic fns.
+    // 3. Run pinned Alive2 v21.0 self-refinement check (`raw.ll` vs `o3.ll`) on pure/acyclic fns,
+    //    recording explicit per-function status and honest module-wide scope.
+    let mut alive2_per_function: BTreeMap<String, String> = BTreeMap::new();
     let mut alive2_verified_functions = Vec::new();
     let mut alive2_skipped_loop_functions = Vec::new();
     for sig in &sigs {
         if sig.has_loop {
+            alive2_per_function.insert(sig.name.clone(), "skipped_loop".to_string());
             alive2_skipped_loop_functions.push(sig.name.clone());
+            continue;
+        }
+        if !sig.buf_params.is_empty() {
+            // Alive2 v21.0 cannot translate LLVM `noalias` pointer parameter attributes;
+            // record honestly as `skipped_noalias_attr` rather than stripping attributes or
+            // overclaiming module-wide soundness.
+            alive2_per_function.insert(sig.name.clone(), "skipped_noalias_attr".to_string());
             continue;
         }
         let func_flag = format!("--func={}", sig.name);
@@ -1182,12 +1566,17 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
                 sig.name
             ));
         }
+        alive2_per_function.insert(sig.name.clone(), "sound".to_string());
         alive2_verified_functions.push(sig.name.clone());
     }
-    let alive2_outcome = if !alive2_verified_functions.is_empty() {
-        "sound".to_string()
+    let (alive2_scope, alive2_outcome) = if alive2_verified_functions.len() == sigs.len() {
+        ("complete".to_string(), "sound".to_string())
+    } else if !alive2_verified_functions.is_empty() {
+        ("partial".to_string(), "partial_sound".to_string())
+    } else if alive2_skipped_loop_functions.len() == sigs.len() {
+        ("none".to_string(), "skipped_loops_only".to_string())
     } else {
-        "skipped_loops_only".to_string()
+        ("none".to_string(), "skipped_unverified".to_string())
     };
 
     // 4. Emit PIC native object via `llc -O3 -mcpu=native -relocation-model=pic -filetype=obj`.
@@ -1207,13 +1596,14 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
         return Err(format!("llc PIC object emission failed: {llc_err}"));
     }
 
-    // 5. Two-pass tamper-evident ELF `.note.noble.cert` attestation & shared library link (`GPU-HW-36`):
-    //    Pass 1 links `lib<name>.so` with a placeholder `.note.noble.cert` so we can extract the EXACT
-    //    linked `.text` section bytes and compute `text_blake3` + `text_size_bytes`.
-    //    Pass 2 embeds the real `text_blake3` + `text_size_bytes` + `cert_blake3` and re-links.
-    //    If the note section byte length shifted any linker-emitted RIP-relative offset in `.text`
-    //    (e.g. `text_size_bytes` digit-count growth), one fixed-point pass converges with identical note length.
-    //    Finally we assert `final_text_blake3 == cert.text_blake3` and run `verify_elf_bytes()` fail-closed!
+    // 5. Multi-pass fixed-point tamper-evident ELF `.note.noble.cert` integrity receipt & shared
+    //    library link (`GPU-HW-36` / `GPU-HW-42B`):
+    //    Pass 1 links `lib<name>.so` with a placeholder `.note.noble.cert` so we can extract the
+    //    EXACT linked `.text` AND all execution-relevant ELF sections (`exec_sections` + combined
+    //    `exec_sections_blake3`).
+    //    Subsequent fixed-point passes embed the exact digests and re-link until ALL section sizes
+    //    and digests stabilize identically (usually 2–3 passes).
+    //    Finally we run `verify_elf_bytes_with_expectations()` fail-closed!
     let fn_names: Vec<String> = sigs.iter().map(|s| s.name.clone()).collect();
     let cert_json_path = args.out_dir.join(format!("{lib_name}.cert.json"));
     let cert_asm_path = args.out_dir.join(format!("{lib_name}.cert.s"));
@@ -1221,17 +1611,26 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
     let so_path = args.out_dir.join(format!("lib{lib_name}.so"));
     let a_path = args.out_dir.join(format!("lib{lib_name}.a"));
 
-    let make_cert = |text_blake3: String, text_size_bytes: u64| -> Result<NobleFfiCert, String> {
+    let make_cert = |text_blake3: String,
+                     text_size_bytes: u64,
+                     exec_sections: BTreeMap<String, SectionDigest>,
+                     exec_sections_blake3: String|
+     -> Result<NobleFfiCert, String> {
         let mut c = NobleFfiCert {
             schema: "noble-ffi-cert/v1".to_string(),
+            receipt_kind: ELF_RECEIPT_KIND.to_string(),
             lib_name: lib_name.clone(),
             functions: fn_names.clone(),
             text_blake3,
             text_size_bytes,
+            exec_sections,
+            exec_sections_blake3,
             alpha_blake3: alpha_blake3.clone(),
             affine_proven_disjoint,
             llvm_audit_passed,
+            alive2_scope: alive2_scope.clone(),
             alive2_outcome: alive2_outcome.clone(),
+            alive2_per_function: alive2_per_function.clone(),
             alive2_verified_functions: alive2_verified_functions.clone(),
             alive2_skipped_loop_functions: alive2_skipped_loop_functions.clone(),
             lean_theorem: LEAN_NOALIAS_THEOREM.to_string(),
@@ -1280,57 +1679,89 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
         std::fs::read(&so_path).map_err(|e| e.to_string())
     };
 
-    // Pass 1: link with same-width 64-hex placeholder hashes to measure exact linked `.text`.
-    let placeholder_cert = make_cert("0".repeat(64), 0)?;
+    // Pass 1: link with placeholder receipt to measure exact linked `.text` & all execution-relevant sections.
+    let placeholder_cert = make_cert("0".repeat(64), 0, BTreeMap::new(), "0".repeat(64))?;
     let _ = assemble_cert_note(&placeholder_cert, &cert_asm_path, &cert_obj_path)?;
     let pass1_so_bytes = link_shared(&cert_obj_path)?;
     let pass1_text = extract_elf64_section(&pass1_so_bytes, ELF_TEXT_SECTION)
         .map_err(|e| format!("Pass 1 ELF .text extraction failed: {e}"))?;
     let mut target_text_size = pass1_text.data.len() as u64;
     let mut target_text_blake3 = hash_elf_text_bytes(pass1_text.data);
+    let (mut target_exec_sections, mut target_exec_blake3) = collect_exec_sections(&pass1_so_bytes)
+        .map_err(|e| format!("Pass 1 ELF exec-sections extraction failed: {e}"))?;
 
-    // Pass 2 (and fixed-point Pass 3 only if `text_size_bytes` digit width shifted linker `.text`).
-    let mut cert = make_cert(target_text_blake3.clone(), target_text_size)?;
+    // Pass 2 (+ bounded fixed-point stabilization when note length shifts section offsets).
+    let mut cert = make_cert(
+        target_text_blake3.clone(),
+        target_text_size,
+        target_exec_sections.clone(),
+        target_exec_blake3.clone(),
+    )?;
     let mut cert_json = assemble_cert_note(&cert, &cert_asm_path, &cert_obj_path)?;
     let mut so_bytes = link_shared(&cert_obj_path)?;
     let mut link_passes: u32 = 2;
 
-    for _ in 0..2 {
+    for _ in 0..4 {
         let cur_text = extract_elf64_section(&so_bytes, ELF_TEXT_SECTION)
             .map_err(|e| format!("Pass {link_passes} ELF .text extraction failed: {e}"))?;
         let cur_size = cur_text.data.len() as u64;
         let cur_blake3 = hash_elf_text_bytes(cur_text.data);
-        if cur_size == cert.text_size_bytes && cur_blake3 == cert.text_blake3 {
+        let (cur_exec_sections, cur_exec_blake3) = collect_exec_sections(&so_bytes)
+            .map_err(|e| format!("Pass {link_passes} ELF exec-sections extraction failed: {e}"))?;
+        if cur_size == cert.text_size_bytes
+            && cur_blake3 == cert.text_blake3
+            && cur_exec_sections == cert.exec_sections
+            && cur_exec_blake3 == cert.exec_sections_blake3
+        {
             break;
         }
         target_text_size = cur_size;
         target_text_blake3 = cur_blake3;
-        cert = make_cert(target_text_blake3.clone(), target_text_size)?;
+        target_exec_sections = cur_exec_sections;
+        target_exec_blake3 = cur_exec_blake3;
+        cert = make_cert(
+            target_text_blake3.clone(),
+            target_text_size,
+            target_exec_sections.clone(),
+            target_exec_blake3.clone(),
+        )?;
         cert_json = assemble_cert_note(&cert, &cert_asm_path, &cert_obj_path)?;
         so_bytes = link_shared(&cert_obj_path)?;
         link_passes += 1;
     }
 
-    // Mathematical guarantee: verify final `lib<name>.so` fail-closed before writing receipt/archive.
+    // Fail-closed self-verification of final `lib<name>.so` covering `.text`, ALL execution-relevant
+    // sections, per-function Alive2 scope consistency, and expected receipt/exec hashes!
     let final_text = extract_elf64_section(&so_bytes, ELF_TEXT_SECTION)
         .map_err(|e| format!("final ELF .text extraction failed: {e}"))?;
     let final_text_blake3 = hash_elf_text_bytes(final_text.data);
     let final_text_size = final_text.data.len() as u64;
-    if final_text_blake3 != cert.text_blake3 || final_text_size != cert.text_size_bytes {
+    let (final_exec_sections, final_exec_blake3) = collect_exec_sections(&so_bytes)
+        .map_err(|e| format!("final ELF exec-sections extraction failed: {e}"))?;
+    if final_text_blake3 != cert.text_blake3
+        || final_text_size != cert.text_size_bytes
+        || final_exec_sections != cert.exec_sections
+        || final_exec_blake3 != cert.exec_sections_blake3
+    {
         return Err(format!(
-            "two-pass .text commitment did not converge: expected ({} bytes, {}), got ({} bytes, {})",
-            cert.text_size_bytes, cert.text_blake3, final_text_size, final_text_blake3
+            "multi-pass ELF integrity receipt did not converge after {link_passes} passes: expected exec {}, got {}",
+            cert.exec_sections_blake3, final_exec_blake3
         ));
     }
-    if cert.alive2_outcome == "sound" {
-        verify_elf_bytes(&so_bytes, Some(so_path.to_str().unwrap_or_default()))
-            .map_err(|e| format!("self-verification of linked lib{lib_name}.so failed: {e}"))?;
-    }
+    verify_elf_bytes_with_expectations(
+        &so_bytes,
+        Some(so_path.to_str().unwrap_or_default()),
+        &VerifyElfExpectations {
+            expected_cert_blake3: Some(cert.cert_blake3.clone()),
+            expected_exec_sections_blake3: Some(cert.exec_sections_blake3.clone()),
+        },
+    )
+    .map_err(|e| format!("self-verification of linked lib{lib_name}.so failed: {e}"))?;
     std::fs::write(&cert_json_path, &cert_json).map_err(|e| e.to_string())?;
 
-    // 6. Build certified relocatable object `<name>.certified.o` via 2-pass relocatable link
-    //    committing to the EXACT `.text` section bytes of `<name>.certified.o` (accounting for
-    //    linker alignment padding) and archive it into `lib<name>.a`!
+    // 6. Build certified relocatable object `<name>.certified.o` via fixed-point relocatable link
+    //    committing to the EXACT `.text` and all execution-relevant sections of `<name>.certified.o`
+    //    and archive it into `lib<name>.a`!
     let obj_cert_asm_path = args.out_dir.join(format!("{lib_name}.obj_cert.s"));
     let obj_cert_obj_path = args.out_dir.join(format!("{lib_name}.obj_cert.o"));
     let certified_obj_path = args.out_dir.join(format!("{lib_name}.certified.o"));
@@ -1353,41 +1784,63 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
         std::fs::read(&certified_obj_path).map_err(|e| e.to_string())
     };
 
-    // Pass 1 relocatable link with placeholder cert -> extract exact `.text` of `<name>.certified.o`.
+    // Pass 1 relocatable link with placeholder receipt -> extract exact sections of `<name>.certified.o`.
     let _ = assemble_cert_note(&placeholder_cert, &obj_cert_asm_path, &obj_cert_obj_path)?;
     let pass1_obj_bytes = link_relocatable(&obj_cert_obj_path)?;
     let pass1_obj_text = extract_elf64_section(&pass1_obj_bytes, ELF_TEXT_SECTION)
         .map_err(|e| format!("Pass 1 certified .o .text extraction failed: {e}"))?;
     let mut obj_text_size = pass1_obj_text.data.len() as u64;
     let mut obj_text_blake3 = hash_elf_text_bytes(pass1_obj_text.data);
+    let (mut obj_exec_sections, mut obj_exec_blake3) = collect_exec_sections(&pass1_obj_bytes)
+        .map_err(|e| format!("Pass 1 certified .o exec-sections extraction failed: {e}"))?;
 
-    // Pass 2 relocatable link with exact `obj_text_blake3` + `obj_text_size` (and fixed-point guard).
-    let mut obj_cert = make_cert(obj_text_blake3.clone(), obj_text_size)?;
+    // Pass 2 relocatable link (+ fixed-point stabilization).
+    let mut obj_cert = make_cert(
+        obj_text_blake3.clone(),
+        obj_text_size,
+        obj_exec_sections.clone(),
+        obj_exec_blake3.clone(),
+    )?;
     let _ = assemble_cert_note(&obj_cert, &obj_cert_asm_path, &obj_cert_obj_path)?;
     let mut certified_obj_bytes = link_relocatable(&obj_cert_obj_path)?;
 
-    for _ in 0..2 {
+    for _ in 0..4 {
         let cur_text = extract_elf64_section(&certified_obj_bytes, ELF_TEXT_SECTION)
             .map_err(|e| format!("certified .o .text extraction failed: {e}"))?;
         let cur_size = cur_text.data.len() as u64;
         let cur_blake3 = hash_elf_text_bytes(cur_text.data);
-        if cur_size == obj_cert.text_size_bytes && cur_blake3 == obj_cert.text_blake3 {
+        let (cur_exec_sections, cur_exec_blake3) = collect_exec_sections(&certified_obj_bytes)
+            .map_err(|e| format!("certified .o exec-sections extraction failed: {e}"))?;
+        if cur_size == obj_cert.text_size_bytes
+            && cur_blake3 == obj_cert.text_blake3
+            && cur_exec_sections == obj_cert.exec_sections
+            && cur_exec_blake3 == obj_cert.exec_sections_blake3
+        {
             break;
         }
         obj_text_size = cur_size;
         obj_text_blake3 = cur_blake3;
-        obj_cert = make_cert(obj_text_blake3.clone(), obj_text_size)?;
+        obj_exec_sections = cur_exec_sections;
+        obj_exec_blake3 = cur_exec_blake3;
+        obj_cert = make_cert(
+            obj_text_blake3.clone(),
+            obj_text_size,
+            obj_exec_sections.clone(),
+            obj_exec_blake3.clone(),
+        )?;
         let _ = assemble_cert_note(&obj_cert, &obj_cert_asm_path, &obj_cert_obj_path)?;
         certified_obj_bytes = link_relocatable(&obj_cert_obj_path)?;
     }
 
-    if obj_cert.alive2_outcome == "sound" {
-        verify_elf_bytes(
-            &certified_obj_bytes,
-            Some(certified_obj_path.to_str().unwrap_or_default()),
-        )
-        .map_err(|e| format!("self-verification of {lib_name}.certified.o failed: {e}"))?;
-    }
+    verify_elf_bytes_with_expectations(
+        &certified_obj_bytes,
+        Some(certified_obj_path.to_str().unwrap_or_default()),
+        &VerifyElfExpectations {
+            expected_cert_blake3: Some(obj_cert.cert_blake3.clone()),
+            expected_exec_sections_blake3: Some(obj_cert.exec_sections_blake3.clone()),
+        },
+    )
+    .map_err(|e| format!("self-verification of {lib_name}.certified.o failed: {e}"))?;
 
     if a_path.exists() {
         let _ = std::fs::remove_file(&a_path);
@@ -1404,7 +1857,7 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
         return Err(format!("llvm-ar rcs failed: {ar_err}"));
     }
 
-    // 7. Auto-generate C header (`<name>.h`), safe Rust wrapper (`<name>.rs`), and Python ctypes (`<name>.py`).
+    // 7. Auto-generate C header (`<name>.h`), Rust wrapper (`<name>.rs`), and Python ctypes (`<name>.py`).
     let header_path = args.out_dir.join(format!("{lib_name}.h"));
     let rust_path = args.out_dir.join(format!("{lib_name}.rs"));
     let py_path = args.out_dir.join(format!("{lib_name}.py"));
@@ -1434,6 +1887,7 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
             "certified_obj": certified_obj_path.display().to_string(),
             "obj_text_blake3": obj_text_blake3,
             "obj_text_size_bytes": obj_text_size,
+            "obj_exec_sections_blake3": obj_exec_blake3,
             "cert_asm": cert_asm_path.display().to_string(),
             "cert_obj": cert_obj_path.display().to_string(),
             "cert_json": cert_json_path.display().to_string(),
@@ -1533,16 +1987,32 @@ fn wire_frame_validate_batch(buf %frames, buf %out_tags, %n: i64) -> i64 {
         assert_eq!(combined.matches("target triple =").count(), 1);
         assert_eq!(combined.matches("!0 = distinct").count(), 1);
 
+        let mut exec_sections = BTreeMap::new();
+        exec_sections.insert(
+            ".text".into(),
+            SectionDigest {
+                size: 512,
+                blake3: "text789".into(),
+            },
+        );
+        let mut alive2_per_function = BTreeMap::new();
+        alive2_per_function.insert("wire_frame_step".into(), "sound".into());
+        alive2_per_function.insert("wire_frame_validate_batch".into(), "skipped_loop".into());
         let mut cert = NobleFfiCert {
             schema: "noble-ffi-cert/v1".into(),
+            receipt_kind: ELF_RECEIPT_KIND.into(),
             lib_name: "noble_wire".into(),
             functions: vec![sig0.name.clone(), sig1.name.clone()],
             text_blake3: "text789".into(),
             text_size_bytes: 512,
+            exec_sections,
+            exec_sections_blake3: "exec456".into(),
             alpha_blake3: "alpha123".into(),
             affine_proven_disjoint: true,
             llvm_audit_passed: true,
-            alive2_outcome: "sound".into(),
+            alive2_scope: "partial".into(),
+            alive2_outcome: "partial_sound".into(),
+            alive2_per_function,
             alive2_verified_functions: vec!["wire_frame_step".into()],
             alive2_skipped_loop_functions: vec!["wire_frame_validate_batch".into()],
             lean_theorem: LEAN_NOALIAS_THEOREM.into(),
@@ -1556,7 +2026,9 @@ fn wire_frame_validate_batch(buf %frames, buf %out_tags, %n: i64) -> i64 {
         );
         assert!(c_hdr.contains(&cert.cert_blake3));
         assert!(c_hdr.contains("NOBLE_WIRE_TEXT_BLAKE3 \"text789\""));
+        assert!(c_hdr.contains("NOBLE_WIRE_EXEC_SECTIONS_BLAKE3 \"exec456\""));
         assert!(c_hdr.contains("noble_dlopen_verified"));
+        assert!(c_hdr.contains("--expected-cert"));
         assert!(c_hdr.contains(LEAN_NOALIAS_THEOREM));
 
         let rs = render_rust_wrapper("noble_wire", &[sig0.clone(), sig1.clone()], &cert);
@@ -1565,16 +2037,90 @@ fn wire_frame_validate_batch(buf %frames, buf %out_tags, %n: i64) -> i64 {
         ));
         assert!(rs.contains("assert_eq!"));
         assert!(rs.contains("pub fn wire_frame_step(w: i64) -> i64"));
+        assert!(!rs.contains("pub unsafe fn"));
 
         let py = render_python_wrapper("noble_wire", &[sig0, sig1], &cert);
         assert!(py.contains("ctypes.CDLL"));
         assert!(py.contains("self._lib.wire_frame_validate_batch.argtypes"));
         assert!(py.contains("self._lib.wire_frame_step.restype = ctypes.c_int64"));
+        assert!(py.contains("E_FFI_ALIAS_OVERLAP"));
+        assert!(py.contains("ctypes.c_char.from_buffer(mv)"));
 
         let cert_json = serde_json::to_string(&cert).unwrap();
         let asm = render_elf_note_cert_asm(&cert_json).unwrap();
         assert!(asm.contains(".section .note.noble.cert,\"a\",@note"));
         assert!(asm.contains("noble-ffi-cert/v1"));
+    }
+
+    #[test]
+    fn bounds_analysis_guards_const_index_and_marks_dynamic_unsafe() {
+        let peek_src = "fn peek(buf %b) -> i64 {\n  %x = buf.load %b, 0\n  ret %x\n}\n";
+        let peek_sig = parse_ffi_signature(peek_src).unwrap();
+        assert!(peek_sig.rust_wrapper_safe);
+        assert_eq!(peek_sig.length_scalar_idx, None);
+        assert_eq!(peek_sig.buf_params[0].min_required_len, Some(1));
+        assert!(!peek_sig.buf_params[0].has_unguarded_index);
+
+        let peek4_src = "fn peek4(buf %b) -> i64 {\n  %x = buf.load %b, 4\n  ret %x\n}\n";
+        let peek4_sig = parse_ffi_signature(peek4_src).unwrap();
+        assert!(peek4_sig.rust_wrapper_safe);
+        assert_eq!(peek4_sig.buf_params[0].min_required_len, Some(5));
+
+        let dyn_src =
+            "fn dyn_peek(buf %b, %idx: i64) -> i64 {\n  %x = buf.load %b, %idx\n  ret %x\n}\n";
+        let dyn_sig = parse_ffi_signature(dyn_src).unwrap();
+        assert!(!dyn_sig.rust_wrapper_safe);
+        assert!(dyn_sig.buf_params[0].has_unguarded_index);
+        assert!(dyn_sig
+            .unsafe_reason
+            .as_deref()
+            .unwrap()
+            .contains("unguarded dynamic index `%idx`"));
+
+        let neg_src = "fn neg_peek(buf %b) -> i64 {\n  %x = buf.load %b, -1\n  ret %x\n}\n";
+        let neg_sig = parse_ffi_signature(neg_src).unwrap();
+        assert!(!neg_sig.rust_wrapper_safe);
+        assert!(neg_sig.buf_params[0].has_unguarded_index);
+
+        let shift_loop_src = "fn shift_sum(buf %b, %n: i64) -> i64 {\n  %s = iterate %n (%i, %a = 0) {\n    %j = i64.add %i, 1\n    %x = buf.load %b, %j\n    %a2 = i64.add %a, %x\n    yield %a2\n  }\n  ret %s\n}\n";
+        let shift_sig = parse_ffi_signature(shift_loop_src).unwrap();
+        assert!(!shift_sig.rust_wrapper_safe);
+
+        let mut cert = NobleFfiCert {
+            schema: "noble-ffi-cert/v1".into(),
+            receipt_kind: ELF_RECEIPT_KIND.into(),
+            lib_name: "peek_lib".into(),
+            functions: vec!["peek".into(), "dyn_peek".into()],
+            text_blake3: "t".into(),
+            text_size_bytes: 64,
+            exec_sections: BTreeMap::new(),
+            exec_sections_blake3: "e".into(),
+            alpha_blake3: "a".into(),
+            affine_proven_disjoint: true,
+            llvm_audit_passed: true,
+            alive2_scope: "complete".into(),
+            alive2_outcome: "sound".into(),
+            alive2_per_function: BTreeMap::from([
+                ("peek".into(), "sound".into()),
+                ("dyn_peek".into(), "sound".into()),
+            ]),
+            alive2_verified_functions: vec!["peek".into(), "dyn_peek".into()],
+            alive2_skipped_loop_functions: vec![],
+            lean_theorem: LEAN_NOALIAS_THEOREM.into(),
+            cert_blake3: String::new(),
+        };
+        cert.cert_blake3 = cert.compute_cert_blake3().unwrap();
+
+        let rs = render_rust_wrapper("peek_lib", &[peek_sig.clone(), dyn_sig.clone()], &cert);
+        assert!(rs.contains("pub fn peek(b: &mut [i64]) -> i64"));
+        assert!(rs.contains("b.len() >= 1"));
+        assert!(rs.contains("E_FFI_SLICE_OOB"));
+        assert!(rs.contains("pub unsafe fn dyn_peek(b: &mut [i64], idx: i64) -> i64"));
+        assert!(rs.contains("/// # Safety"));
+
+        let py = render_python_wrapper("peek_lib", &[peek_sig, dyn_sig], &cert);
+        assert!(py.contains("if _len_b < 1:"));
+        assert!(py.contains("E_FFI_SLICE_OOB"));
     }
 
     #[test]

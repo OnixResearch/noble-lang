@@ -179,7 +179,23 @@ try {
   assert(bfJson.certificate.schema === 'noble-ffi-cert/v1', 'wrong cert schema');
   assert(bfJson.certificate.affine_proven_disjoint === true, 'affine_proven_disjoint must be true');
   assert(bfJson.certificate.llvm_audit_passed === true, 'llvm_audit_passed must be true');
-  assert(bfJson.certificate.alive2_outcome === 'sound', 'alive2_outcome must be sound');
+  assert(
+    bfJson.certificate.alive2_outcome === 'partial_sound',
+    `alive2_outcome must be partial_sound, got ${bfJson.certificate.alive2_outcome}`
+  );
+  assert(
+    bfJson.certificate.alive2_scope === 'partial',
+    `alive2_scope must be partial, got ${bfJson.certificate.alive2_scope}`
+  );
+  assert(
+    bfJson.certificate.alive2_per_function.wire_frame_step === 'sound' &&
+      bfJson.certificate.alive2_per_function.wire_frame_validate_batch === 'skipped_loop',
+    'alive2_per_function must distinguish sound vs skipped_loop'
+  );
+  assert(
+    bfJson.certificate.receipt_kind === 'integrity_receipt',
+    'receipt_kind must be integrity_receipt'
+  );
   assert(
     bfJson.certificate.lean_theorem === 'NobleAffineNoAlias.bufPairKernel_noalias_sound',
     'wrong lean_theorem'

@@ -383,7 +383,12 @@ pub extern "C" fn rwkv7_offset_poly(a: i64, b: i64) -> i64 {
   assert.equal(bfJson.certificate.schema, 'noble-ffi-cert/v1');
   assert.equal(bfJson.certificate.affine_proven_disjoint, true);
   assert.equal(bfJson.certificate.llvm_audit_passed, true);
-  assert.equal(bfJson.certificate.alive2_outcome, 'sound');
+  assert.equal(bfJson.certificate.alive2_outcome, 'partial_sound');
+  assert.equal(bfJson.certificate.alive2_scope, 'partial');
+  assert.deepEqual(bfJson.certificate.alive2_per_function, {
+    wire_frame_step: 'sound',
+    wire_frame_validate_batch: 'skipped_loop',
+  });
   assert.ok(bfJson.certificate.text_blake3 && bfJson.certificate.text_blake3.length === 64);
   assert.ok(bfJson.certificate.text_size_bytes > 0);
   const soPath = bfJson.artifacts.shared_lib;
