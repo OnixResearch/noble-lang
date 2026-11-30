@@ -3,8 +3,9 @@
 use std::io::Read as _;
 
 use noble_gpu_lower::equiv::{
-    build_tier0_egg_p1_request, certify_f32_error_bound, compute_reference_checksum_i64,
-    generate_compiler_lab_128_vectors, CompilerLabCaseBundle, F32InputBound, InputRelation,
+    build_f32_hardware_case, build_tier0_egg_p1_request, certify_f32_error_bound,
+    compute_reference_checksum_i64, generate_compiler_lab_128_vectors, CompilerLabCaseBundle,
+    F32InputBound, InputRelation,
 };
 use noble_gpu_lower::ir::{blake3_domain, parse_ngraph, sanitize_ident, GraphProfile};
 use noble_gpu_lower::lower_cuda_hip::{emit_cuda_hip_and_c11, parse_cuda_hip_scalar_to_egg_expr};
@@ -22,6 +23,8 @@ enum LowerRequest {
         seed: u64,
         #[serde(default)]
         name_override: Option<String>,
+        #[serde(default)]
+        f32_input_bounds: Option<Vec<F32InputBound>>,
     },
     VerifyF32Cert {
         ngraph_source: String,
@@ -40,6 +43,7 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
             ngraph_source,
             seed,
             name_override,
+            f32_input_bounds,
         } => {
             let mut graph = parse_ngraph(&ngraph_source)?;
             if let Some(ov) = name_override {
@@ -105,8 +109,14 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
                 (None, None)
             };
 
-            let llvm_gpu = if graph.profile == GraphProfile::NgraphI64 && graph.outputs.len() == 1 {
-                Some(emit_all_llvm_gpu(&graph)?)
+            let llvm_gpu = if graph.outputs.len() == 1 {
+                emit_all_llvm_gpu(&graph).ok()
+            } else {
+                None
+            };
+            let f32_case = if graph.profile == GraphProfile::NgraphF32 && graph.outputs.len() == 1 {
+                let bounds = f32_input_bounds.unwrap_or_default();
+                Some(build_f32_hardware_case(&graph, &bounds, seed)?)
             } else {
                 None
             };
@@ -135,6 +145,7 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
                 "llvm_pair_template": llvm_pair_template,
                 "tier0_egg_p1_requests": tier0_requests,
                 "compiler_lab_case": compiler_lab_case,
+                "f32_case": f32_case,
             }))
         }
         LowerRequest::VerifyF32Cert {

@@ -214,6 +214,7 @@ fn ensure_valid_proof_text(proof_lean: &str, proof_blake3: &str) -> Result<(), S
 
 /// Promotes a Lean-verified artifact into Tier 0 (`core.proven.*`).
 /// Refuses unverified, forged, or `sorry`-containing proofs fail-closed.
+#[allow(clippy::too_many_arguments)]
 pub fn promote_tier0(
     store: &mut dyn CodebaseStore,
     name: &str,
@@ -272,6 +273,7 @@ pub struct Tier1PromotionOutcome {
 /// 2. Strict remaining-alpha budget check.
 /// 3. Irreversible alpha spending on EVERY valid attempt — including failed attempts!
 /// 4. Admission ONLY if `safety_bounds_verified == true` and `e_value >= 1.0 / alpha_cost`.
+#[allow(clippy::too_many_arguments)]
 pub fn promote_tier1_sgm(
     store: &mut dyn CodebaseStore,
     name: &str,

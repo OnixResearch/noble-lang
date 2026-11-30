@@ -253,3 +253,127 @@ pub struct CompilerLabCaseBundle {
     pub artifact_digests: serde_json::Value,
     pub bundle_blake3: String,
 }
+
+/// Deterministic 128-vector `ngraph-f32/0` hardware differential & `NGRAPH-ERR-01` validation bundle.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct F32HardwareCaseBundle {
+    pub schema: String,
+    pub graph_name: String,
+    pub source_blake3: String,
+    pub seed: u64,
+    pub vector_count: usize,
+    pub num_inputs: usize,
+    /// Exact IEEE-754 binary32 input bit patterns (zero decimal-formatting drift across C/GPU/MLX).
+    pub vectors_u32_bits: Vec<Vec<u32>>,
+    /// Exact IEEE-754 binary32 reference output bit patterns.
+    pub ref_f32_bits: Vec<u32>,
+    /// Exact double-precision oracle values over the exact dyadic binary32 inputs.
+    pub exact_f64_outputs: Vec<f64>,
+    /// FNV-1a 64-bit checksum over canonical `ref_f32_bits` (with `-0.0` canonicalized to `+0.0`).
+    pub ref_bits_checksum_str: String,
+    pub ref_max_abs_err_vs_f64: f64,
+}
+
+pub fn generate_f32_128_vectors(
+    num_inputs: usize,
+    bounds: &[F32InputBound],
+    seed: u64,
+) -> Vec<Vec<f32>> {
+    let mut state = seed ^ 0x243f_6a88_85a3_08d3;
+    let mut next_unit = || -> f64 {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let u = (z ^ (z >> 31)) >> 11;
+        (u as f64) / ((1u64 << 53) as f64)
+    };
+
+    let mut rows = Vec::with_capacity(128);
+    for idx in 0..128usize {
+        let mut row = Vec::with_capacity(num_inputs);
+        for slot in 0..num_inputs {
+            let (lo, hi) = bounds
+                .iter()
+                .find(|b| b.slot == slot)
+                .map(|b| (b.min_val, b.max_val))
+                .unwrap_or((-4.0, 4.0));
+            let val_f64 = match idx {
+                0 => lo,
+                1 => hi,
+                2 => 0.0_f64.clamp(lo, hi),
+                3 => 0.5 * (lo + hi),
+                4 => lo + 0.25 * (hi - lo),
+                5 => lo + 0.75 * (hi - lo),
+                _ => lo + next_unit() * (hi - lo),
+            };
+            // Cast to f32 once so the binary32 value is an exact dyadic input.
+            let mut v = val_f64 as f32;
+            if f64::from(v) < lo {
+                v = lo as f32;
+            }
+            if f64::from(v) > hi {
+                v = hi as f32;
+            }
+            row.push(v);
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0
+    } else {
+        v.to_bits()
+    }
+}
+
+pub fn build_f32_hardware_case(
+    graph: &NGraph,
+    bounds: &[F32InputBound],
+    seed: u64,
+) -> Result<F32HardwareCaseBundle, String> {
+    if graph.profile != GraphProfile::NgraphF32 {
+        return Err("build_f32_hardware_case requires ngraph-f32/0".to_string());
+    }
+    if graph.outputs.len() != 1 {
+        return Err("build_f32_hardware_case requires single scalar output".to_string());
+    }
+    let vectors = generate_f32_128_vectors(graph.num_inputs, bounds, seed);
+    let mut vectors_u32_bits = Vec::with_capacity(vectors.len());
+    let mut ref_f32_bits = Vec::with_capacity(vectors.len());
+    let mut exact_f64_outputs = Vec::with_capacity(vectors.len());
+    let mut checksum: u64 = 0xcbf29ce484222325;
+    let mut max_err: f64 = 0.0;
+
+    for row in &vectors {
+        vectors_u32_bits.push(row.iter().map(|v| v.to_bits()).collect());
+        let out_f32 = graph.eval_f32(row)?[0];
+        let out_f64 = graph.eval_f64_exact(row)?[0];
+        let bits = canonical_f32_bits(out_f32);
+        ref_f32_bits.push(bits);
+        exact_f64_outputs.push(out_f64);
+        checksum ^= u64::from(bits);
+        checksum = checksum.wrapping_mul(0x100000001b3);
+        let err = (f64::from(out_f32) - out_f64).abs();
+        if err > max_err {
+            max_err = err;
+        }
+    }
+
+    Ok(F32HardwareCaseBundle {
+        schema: "noble-f32-hw-case/v1".to_string(),
+        graph_name: graph.name.clone(),
+        source_blake3: graph.source_blake3.clone(),
+        seed,
+        vector_count: vectors.len(),
+        num_inputs: graph.num_inputs,
+        vectors_u32_bits,
+        ref_f32_bits,
+        exact_f64_outputs,
+        ref_bits_checksum_str: checksum.to_string(),
+        ref_max_abs_err_vs_f64: max_err,
+    })
+}

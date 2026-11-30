@@ -401,6 +401,37 @@ impl NGraph {
         Ok(self.outputs.iter().map(|&id| vals[id]).collect())
     }
 
+    /// Reference double-precision (`f64`) exact-dyadic evaluation for `NGRAPH-ERR-01` hardware
+    /// rounding-error validation (`|gpu_f32 - exact_f64| <= cert.max_abs_rounding_error`).
+    pub fn eval_f64_exact(&self, inputs: &[f32]) -> Result<Vec<f64>, String> {
+        if self.profile != GraphProfile::NgraphF32 {
+            return Err("eval_f64_exact requires ngraph-f32/0".to_string());
+        }
+        if inputs.len() < self.num_inputs {
+            return Err(format!(
+                "expected {} inputs, got {}",
+                self.num_inputs,
+                inputs.len()
+            ));
+        }
+        let mut vals: Vec<f64> = Vec::with_capacity(self.nodes.len());
+        for op in &self.nodes {
+            let v = match *op {
+                NodeOp::Input { slot } => f64::from(inputs[slot]),
+                NodeOp::ConstF32 { value } => f64::from(value),
+                NodeOp::F32Add { a, b } => vals[a] + vals[b],
+                NodeOp::F32Sub { a, b } => vals[a] - vals[b],
+                NodeOp::F32Mul { a, b } => vals[a] * vals[b],
+                NodeOp::F32Div { a, b } => vals[a] / vals[b],
+                NodeOp::F32Relu { a } => vals[a].max(0.0),
+                NodeOp::AffineFold { a, b } => vals[a] + vals[b],
+                _ => return Err("non-f32 op in f32 graph".to_string()),
+            };
+            vals.push(v);
+        }
+        Ok(self.outputs.iter().map(|&id| vals[id]).collect())
+    }
+
     /// Extracts symbolic `EggExpr` for output index `out_idx` (for Tier 0 `egglog` + Lean 4.35 proof).
     pub fn to_egg_expr(&self, out_idx: usize) -> Result<EggExpr, String> {
         if self.profile != GraphProfile::NgraphI64 {

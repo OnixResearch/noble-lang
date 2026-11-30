@@ -1,5 +1,6 @@
 mod effects;
 mod evidence;
+mod gpu_cache;
 mod identity;
 mod impact;
 mod mobility;
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use effects::{run_effect_test, run_watches, EffectTestSpec};
 use evidence::verify_cached;
+use gpu_cache::{get_and_verify_gpu_bundle, load_gpu_cache, put_gpu_bundle, GpuCachePutSpec};
 use identity::scan_workspace;
 use impact::analyze_impact;
 use mobility::{admit_bundle, bundle_closure, AspenClosureBundle};
@@ -439,6 +441,48 @@ fn run_cli(args: &[String]) -> Result<serde_json::Value, String> {
                 "corpus": corpus,
                 "sgm_ledger": ledger,
                 "eq_pointers": eq_pointers,
+            }))
+        }
+        "gpu-cache-put" => {
+            let kernel = rest.first().ok_or("gpu-cache-put requires <KERNEL_NAME>")?;
+            let spec_path = PathBuf::from(
+                arg_val(rest, "--spec").ok_or("gpu-cache-put requires --spec <SPEC_JSON>")?,
+            );
+            let db = db_path.ok_or("gpu-cache-put requires --db <PATH>")?;
+            let text = std::fs::read_to_string(&spec_path)
+                .map_err(|e| format!("failed reading gpu-cache spec: {e}"))?;
+            let spec: GpuCachePutSpec = serde_json::from_str(&text)
+                .map_err(|e| format!("malformed gpu-cache spec: {e}"))?;
+            let mut st = open_store(&backend, &db)?;
+            let bundle = put_gpu_bundle(st.as_mut(), kernel, &spec)?;
+            Ok(serde_json::json!({
+                "status": "ok",
+                "backend": st.backend_name(),
+                "bundle": bundle,
+            }))
+        }
+        "gpu-cache-get" => {
+            let kernel = rest.first().ok_or("gpu-cache-get requires <KERNEL_NAME>")?;
+            let export_dir = arg_val(rest, "--export-dir").map(PathBuf::from);
+            let db = db_path.ok_or("gpu-cache-get requires --db <PATH>")?;
+            let st = open_store(&backend, &db)?;
+            let report = get_and_verify_gpu_bundle(st.as_ref(), kernel, export_dir.as_deref())?;
+            Ok(serde_json::json!({
+                "status": "ok",
+                "backend": st.backend_name(),
+                "verified": true,
+                "report": report,
+            }))
+        }
+        "gpu-cache-list" => {
+            let db = db_path.ok_or("gpu-cache-list requires --db <PATH>")?;
+            let st = open_store(&backend, &db)?;
+            let bundles = load_gpu_cache(st.as_ref())?;
+            Ok(serde_json::json!({
+                "status": "ok",
+                "backend": st.backend_name(),
+                "count": bundles.len(),
+                "bundles": bundles,
             }))
         }
         other => Err(format!("unknown subcommand `{other}`")),

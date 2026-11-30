@@ -1,10 +1,14 @@
 #!/usr/bin/env bun
-// Real Hardware Compilation & `compiler-lab` Equivalence Suite (`GPU-HW-01`..`GPU-HW-05`):
+// Real Hardware Compilation & `compiler-lab` Equivalence Suite (`GPU-HW-01`..`GPU-HW-09`):
 // - GPU-HW-01: Real `mlir-opt` -> `mlir-translate --mlir-to-llvmir` -> `llc` -> `clang` x86_64 execution (128/128 parity)
 // - GPU-HW-02: Real `llc -march=nvptx64 -mcpu=sm_80` -> LIVE NVIDIA GB10 GPU execution on `spark-e442` via `libcuda.so` (128/128 parity + injected-bug detection)
 // - GPU-HW-03: Real `llc -march=amdgcn -mcpu=gfx90a` AMDGPU CDNA2 ISA compilation
 // - GPU-HW-04: Real `compiler-lab validate llvm-pair` + Alive2 (`alive-tv`) equivalence proof (unopt vs `ngraph-cert/3` opt) + hostile refutation + replay
 // - GPU-HW-05: 4-kernel x 128-vector (512 total) cross-stack parity: Noble Ref == MLIR->LLVM x86_64 == Live NVIDIA GB10 GPU == Lean 4.35 `[propext]`
+// - GPU-HW-06: Live FP32 (`ngraph-f32/0`) NGRAPH-ERR-01 hardware bounds on MLIR x86_64 + Live NVIDIA GB10 + AMDGPU ISA + Live Apple M4 Metal (+ hostile FP32 bug)
+// - GPU-HW-07: Live Apple Silicon M4 Metal (`cproof-brittonr`, MLX 0.32.2) 4-kernel x 128-vector (512 total) 6-way parity (+ hostile bug caught)
+// - GPU-HW-08: Real MLIR `--canonicalize --cse` + LLVM `opt -O3` SIMD vectorization/unrolling proved sound by Alive2 v21.0 (+ hostile mis-vectorization refuted)
+// - GPU-HW-09: Content-addressed certified GPU artifact cache in `tools/noble-codebase` (`redb` <-> `AspenSnapshot` <-> `sqlite`) + PTX replay + tamper/uncertified refusals
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -16,6 +20,7 @@ const targetRoot = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target
 const nobleBin = process.env.NOBLE_BIN || path.join(targetRoot, 'debug', 'noble');
 const workerBin = process.env.NOBLE_EGGLOG_WORKER || path.join(targetRoot, 'release', 'noble-egglog-worker');
 const gpuLowerBin = process.env.NOBLE_GPU_LOWER_BIN || path.join(targetRoot, 'release', 'noble-gpu-lower');
+const codebaseBin = process.env.NOBLE_CODEBASE_BIN || path.join(targetRoot, 'release', 'noble-codebase');
 const leanBin = process.env.NOBLE_LEAN || '/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean';
 const bwrapBin = process.env.NOBLE_BWRAP || '/nix/store/3hqwbwxij9lxhyrf2amsm2xg24xszmmx-bubblewrap-0.12.0/bin/bwrap';
 const prlimitBin = process.env.NOBLE_PRLIMIT || '/run/current-system/sw/bin/prlimit';
@@ -28,11 +33,14 @@ const clangBin = process.env.NOBLE_CLANG_BIN || '/nix/store/2msw5nclhpsm80z65dqm
 const mlirOptBin = path.join(mlirBinDir, 'mlir-opt');
 const mlirTranslateBin = path.join(mlirBinDir, 'mlir-translate');
 const llc21Bin = path.join(llvm21BinDir, 'llc');
+const opt21Bin = path.join(llvm21BinDir, 'opt');
 
 const compilerLabBin = process.env.COMPILER_LAB_BIN || '';
 const aliveTvBin = process.env.ALIVE_TV_BIN || '';
 const sparkHost = process.env.NOBLE_SPARK_HOST || 'spark-e442';
 const sparkGcc = process.env.NOBLE_SPARK_GCC || '/nix/store/z2qkl46kv87zcs2sfwfjgc75nq0hbzhf-gcc-wrapper-15.3.0/bin/gcc';
+const macHost = process.env.NOBLE_MAC_HOST || 'cproof-brittonr';
+const macMlxPython = process.env.NOBLE_MAC_MLX_PYTHON || '/Users/brittonr/.local/share/laya-mlx/venv/bin/python';
 
 const baseEnv = {
   ...process.env,
@@ -161,14 +169,156 @@ function checkLeanStrict(tmpDir, tag, leanTheorem) {
   return out;
 }
 
+function u32BitsToF32(u32) {
+  const buf = new ArrayBuffer(4);
+  const view = new DataView(buf);
+  view.setUint32(0, u32 >>> 0, true);
+  return view.getFloat32(0, true);
+}
+
+function runMlirNativeX86F32(tmpDir, tag, lowered) {
+  const { llPath } = mlirToLlvmIr(tmpDir, `${tag}_f32`, lowered.mlir.scalar_mlir_source, true);
+  const objPath = path.join(tmpDir, `${tag}_f32_mlir.o`);
+  const drvPath = path.join(tmpDir, `${tag}_f32_drv.c`);
+  const binPath = path.join(tmpDir, `${tag}_f32_bin`);
+
+  const llcRes = runCmd(llc21Bin, ['-filetype=obj', '-O2', '--fp-contract=off', llPath, '-o', objPath]);
+  assert.equal(llcRes.status, 0, `llc x86_64 f32 failed:\n${llcRes.stderr}`);
+
+  fs.writeFileSync(drvPath, lowered.llvm_gpu.mlir_host_driver_c);
+  const ccRes = runCmd(clangBin, ['-O2', '-ffp-contract=off', drvPath, objPath, '-o', binPath]);
+  assert.equal(ccRes.status, 0, `clang f32 link failed:\n${ccRes.stderr}`);
+
+  const vecStdin = formatVectorsStdin(lowered.f32_case.vectors_u32_bits.map((r) => r.map(String)));
+  const execRes = runCmd(binPath, [], { input: vecStdin });
+  assert.equal(execRes.status, 0, `native MLIR f32 binary failed:\n${execRes.stderr}`);
+  return execRes.stdout.trim();
+}
+
+function runLiveSparkGpuPtxF32(tmpDir, tag, lowered, overridePtxIr = null) {
+  const llPath = path.join(tmpDir, `${tag}_nvptx_f32.ll`);
+  const ptxPath = path.join(tmpDir, `${tag}_f32.ptx`);
+  const runnerPath = path.join(tmpDir, `${tag}_f32_runner.c`);
+  fs.writeFileSync(llPath, overridePtxIr || lowered.llvm_gpu.nvptx_kernel_ir);
+
+  const llcRes = runCmd(llc21Bin, ['-march=nvptx64', '-mcpu=sm_80', '-O2', '--fp-contract=off', llPath, '-o', ptxPath]);
+  assert.equal(llcRes.status, 0, `llc nvptx64 f32 failed:\n${llcRes.stderr}`);
+  const ptxText = fs.readFileSync(ptxPath, 'utf8');
+  assert.ok(ptxText.includes('.visible .entry '), 'F32 PTX missing .visible .entry');
+
+  fs.writeFileSync(runnerPath, lowered.llvm_gpu.cuda_driver_runner_c);
+  const remoteBase = `/tmp/noble_gpu_hw_f32_${process.pid}_${tag}`;
+  const scpRes = runCmd('scp', ['-q', ptxPath, runnerPath, `${sparkHost}:/tmp/`]);
+  assert.equal(scpRes.status, 0, `scp f32 to ${sparkHost} failed:\n${scpRes.stderr}`);
+
+  const remotePtx = `/tmp/${path.basename(ptxPath)}`;
+  const remoteRunner = `/tmp/${path.basename(runnerPath)}`;
+  const vecStdin = formatVectorsStdin(lowered.f32_case.vectors_u32_bits.map((r) => r.map(String)));
+  const sshCmd = `${sparkGcc} -O2 ${remoteRunner} -ldl -o ${remoteBase} && ${remoteBase} ${remotePtx}; rc=$?; rm -f ${remoteBase} ${remoteRunner} ${remotePtx}; exit $rc`;
+  const sshRes = runCmd('ssh', ['-o', 'BatchMode=yes', sparkHost, sshCmd], { input: vecStdin });
+  assert.equal(sshRes.status, 0, `live Spark GPU f32 execution failed:\n${sshRes.stdout}\n${sshRes.stderr}`);
+  const gpuOut = JSON.parse(sshRes.stdout.trim());
+  return { ...gpuOut, ptx_bytes: ptxText.length, ptx_path: ptxPath };
+}
+
+function runLiveAppleMlxI64(lowered, overridePySource = null) {
+  const fnName = `noble_mlx_${lowered.graph_name}`;
+  const pySrc = overridePySource || lowered.mlx.mlx_py_source;
+  const payload = JSON.stringify({
+    py_src: pySrc,
+    fn_name: fnName,
+    vectors_str: lowered.compiler_lab_case.vectors_str,
+  });
+  const driver = [
+    'import json, sys, time',
+    'import mlx.core as mx',
+    'req = json.load(sys.stdin)',
+    'ns = {}',
+    'exec(req["py_src"], ns)',
+    'fn = ns[req["fn_name"]]',
+    'rows = req["vectors_str"]',
+    'k = len(rows[0])',
+    'cols = [mx.array([int(r[i]) for r in rows], dtype=mx.int64) for i in range(k)]',
+    't0 = time.perf_counter_ns()',
+    'out = fn(*cols)',
+    'mx.eval(out)',
+    'elapsed_us = (time.perf_counter_ns() - t0) // 1000',
+    'vals = out.tolist()',
+    'csum = 0xcbf29ce484222325',
+    'mask = 0xffffffffffffffff',
+    'for v in vals:',
+    '    csum = ((csum ^ (v & mask)) * 0x100000001b3) & mask',
+    'print(json.dumps({"device": str(mx.default_device()), "mlx_version": mx.__version__, "vectors": len(vals), "checksum_str": str(csum), "kernel_us": int(elapsed_us)}))',
+  ].join('\n');
+  const b64 = Buffer.from(driver, 'utf8').toString('base64');
+  const res = runCmd(
+    'ssh',
+    ['-o', 'BatchMode=yes', macHost, `${macMlxPython} -c "import base64; exec(base64.b64decode('${b64}').decode())"`],
+    { input: payload },
+  );
+  assert.equal(res.status, 0, `live Apple M4 MLX i64 failed:\n${res.stdout}\n${res.stderr}`);
+  return JSON.parse(res.stdout.trim());
+}
+
+function runLiveAppleMlxF32(lowered) {
+  const fnName = `noble_mlx_${lowered.graph_name}`;
+  const payload = JSON.stringify({
+    py_src: lowered.mlx.mlx_py_source,
+    fn_name: fnName,
+    vectors_u32_bits: lowered.f32_case.vectors_u32_bits,
+  });
+  const driver = [
+    'import json, struct, sys, time',
+    'import mlx.core as mx',
+    'req = json.load(sys.stdin)',
+    'ns = {}',
+    'exec(req["py_src"], ns)',
+    'fn = ns[req["fn_name"]]',
+    'rows = req["vectors_u32_bits"]',
+    'k = len(rows[0])',
+    'def u2f(u): return struct.unpack("<f", struct.pack("<I", u))[0]',
+    'def f2u(f): return 0 if f == 0.0 else struct.unpack("<I", struct.pack("<f", f))[0]',
+    'cols = [mx.array([u2f(r[i]) for r in rows], dtype=mx.float32) for i in range(k)]',
+    't0 = time.perf_counter_ns()',
+    'out = fn(*cols)',
+    'mx.eval(out)',
+    'elapsed_us = (time.perf_counter_ns() - t0) // 1000',
+    'vals = out.tolist()',
+    'bits = [f2u(v) for v in vals]',
+    'csum = 0xcbf29ce484222325',
+    'mask = 0xffffffffffffffff',
+    'for b in bits:',
+    '    csum = ((csum ^ b) * 0x100000001b3) & mask',
+    'print(json.dumps({"device": str(mx.default_device()), "mlx_version": mx.__version__, "vectors": len(bits), "checksum_str": str(csum), "kernel_us": int(elapsed_us), "outputs_u32_bits": bits}))',
+  ].join('\n');
+  const b64 = Buffer.from(driver, 'utf8').toString('base64');
+  const res = runCmd(
+    'ssh',
+    ['-o', 'BatchMode=yes', macHost, `${macMlxPython} -c "import base64; exec(base64.b64decode('${b64}').decode())"`],
+    { input: payload },
+  );
+  assert.equal(res.status, 0, `live Apple M4 MLX f32 failed:\n${res.stdout}\n${res.stderr}`);
+  return JSON.parse(res.stdout.trim());
+}
+
+function runCodebaseJson(args, expectOk = true) {
+  const res = runCmd(codebaseBin, args);
+  if (expectOk) {
+    assert.equal(res.status, 0, `noble-codebase ${args.join(' ')} failed:\n${res.stdout}\n${res.stderr}`);
+  }
+  return { status: res.status, json: JSON.parse(res.stdout.trim()) };
+}
+
 function main() {
   for (const [label, p] of [
     ['noble', nobleBin],
     ['egglog-worker', workerBin],
     ['noble-gpu-lower', gpuLowerBin],
+    ['noble-codebase', codebaseBin],
     ['mlir-opt', mlirOptBin],
     ['mlir-translate', mlirTranslateBin],
     ['llc-21', llc21Bin],
+    ['opt-21', opt21Bin],
     ['clang-21', clangBin],
   ]) {
     assert.ok(fs.existsSync(p), `missing required tool ${label} at ${p}`);
@@ -441,6 +591,505 @@ function main() {
         status: 'passed',
         total_vectors_verified: rows.length * 128,
         kernels: rows,
+      };
+    }
+
+    // ── GPU-HW-06: Live FP32 (`ngraph-f32/0`) NGRAPH-ERR-01 Bounds on MLIR x86_64 + Live NVIDIA GB10 + AMDGPU ISA + Live Apple M4 Metal ──
+    let f32CacheArtifacts = null;
+    {
+      const f32Graph = [
+        'ngraph-ir/0 ngraph-f32/0',
+        'subject authored-name rwkv7_f32_gate_mix',
+        'slot input f32',
+        'slot input f32',
+        'slot input f32',
+        '%0 = input 0',
+        '%1 = input 1',
+        '%2 = input 2',
+        '%3 = const f32 0.875',
+        '%4 = f32.mul %0 %3',
+        '%5 = const f32 0.125',
+        '%6 = f32.mul %1 %5',
+        '%7 = f32.add %4 %6',
+        '%8 = f32.mul %7 %2',
+        '%9 = const f32 0.0625',
+        '%10 = f32.sub %8 %9',
+        'out %10',
+      ].join('\n') + '\n';
+      const f32Bounds = [
+        { slot: 0, min_val: -4.0, max_val: 4.0 },
+        { slot: 1, min_val: -4.0, max_val: 4.0 },
+        { slot: 2, min_val: -4.0, max_val: 4.0 },
+      ];
+
+      const f32CertRes = callJson(gpuLowerBin, {
+        mode: 'verify-f32-cert',
+        ngraph_source: f32Graph,
+        input_relation: { kind: 'exact-dyadic' },
+        input_bounds: f32Bounds,
+      });
+      assert.equal(f32CertRes.certified, true, `NGRAPH-ERR-01 cert failed: ${JSON.stringify(f32CertRes)}`);
+      const maxAllowedErr = f32CertRes.certificate.max_abs_rounding_error;
+
+      const f32Low = callJson(gpuLowerBin, {
+        mode: 'lower-all',
+        ngraph_source: f32Graph,
+        seed: 77,
+        f32_input_bounds: f32Bounds,
+      });
+      const f32RefSum = f32Low.f32_case.ref_bits_checksum_str;
+      const exactF64 = f32Low.f32_case.exact_f64_outputs;
+
+      // 1. Real MLIR `arith.*f` -> LLVM -> x86_64 execution
+      const x86F32Sum = runMlirNativeX86F32(tmp, 'hw06', f32Low);
+      assert.equal(x86F32Sum, f32RefSum, `MLIR x86_64 f32 checksum ${x86F32Sum} != ref ${f32RefSum}`);
+
+      // 2. Real NVPTX64 -> LIVE NVIDIA GB10 GPU on spark-e442
+      const gb10F32 = runLiveSparkGpuPtxF32(tmp, 'hw06', f32Low);
+      assert.equal(gb10F32.outputs_u32_bits.length, 128);
+      let gb10MaxErr = 0;
+      for (let i = 0; i < 128; i++) {
+        const err = Math.abs(u32BitsToF32(gb10F32.outputs_u32_bits[i]) - exactF64[i]);
+        if (err > gb10MaxErr) gb10MaxErr = err;
+      }
+      assert.ok(
+        gb10MaxErr <= maxAllowedErr,
+        `NVIDIA GB10 f32 error ${gb10MaxErr} exceeded NGRAPH-ERR-01 bound ${maxAllowedErr}`,
+      );
+      assert.equal(gb10F32.checksum_str, f32RefSum, `NVIDIA GB10 f32 checksum mismatch`);
+
+      // Hostile FP32 negative control on LIVE GB10: corrupt `fsub float` -> `fadd float`
+      const badF32Ir = f32Low.llvm_gpu.nvptx_kernel_ir.replace('fsub float', 'fadd float');
+      assert.notEqual(badF32Ir, f32Low.llvm_gpu.nvptx_kernel_ir);
+      const gb10Bad = runLiveSparkGpuPtxF32(tmp, 'hw06_bad', f32Low, badF32Ir);
+      let badMaxErr = 0;
+      for (let i = 0; i < 128; i++) {
+        const err = Math.abs(u32BitsToF32(gb10Bad.outputs_u32_bits[i]) - exactF64[i]);
+        if (err > badMaxErr) badMaxErr = err;
+      }
+      assert.ok(
+        badMaxErr > maxAllowedErr,
+        `Hostile FP32 bug (${badMaxErr}) was NOT caught by NGRAPH-ERR-01 bound (${maxAllowedErr})`,
+      );
+
+      // 3. Real AMDGPU CDNA2 (`gfx90a`) FP32 ISA compilation
+      const amdF32Ll = path.join(tmp, 'hw06_amdgpu_f32.ll');
+      const amdF32Asm = path.join(tmp, 'hw06_amdgpu_f32.s');
+      fs.writeFileSync(amdF32Ll, f32Low.llvm_gpu.amdgpu_kernel_ir);
+      const amdF32Res = runCmd(llc21Bin, ['-march=amdgcn', '-mcpu=gfx90a', '-O2', '--fp-contract=off', amdF32Ll, '-o', amdF32Asm]);
+      assert.equal(amdF32Res.status, 0, `llc amdgcn f32 failed:\n${amdF32Res.stderr}`);
+      const amdF32Isa = fs.readFileSync(amdF32Asm, 'utf8');
+      assert.ok(amdF32Isa.includes('s_endpgm') && amdF32Isa.includes('noble_amdgpu_rwkv7_f32_gate_mix'));
+
+      // 4. Real Apple M4 Metal GPU (`cproof-brittonr`, MLX 0.32.2) FP32 execution
+      const m4F32 = runLiveAppleMlxF32(f32Low);
+      assert.equal(m4F32.outputs_u32_bits.length, 128);
+      let m4MaxErr = 0;
+      for (let i = 0; i < 128; i++) {
+        const err = Math.abs(u32BitsToF32(m4F32.outputs_u32_bits[i]) - exactF64[i]);
+        if (err > m4MaxErr) m4MaxErr = err;
+      }
+      assert.ok(
+        m4MaxErr <= maxAllowedErr,
+        `Apple M4 Metal f32 error ${m4MaxErr} exceeded NGRAPH-ERR-01 bound ${maxAllowedErr}`,
+      );
+
+      const f32MlirPath = path.join(tmp, 'hw06_f32.mlir');
+      const f32MlxPath = path.join(tmp, 'hw06_f32.mlx.py');
+      const f32CertPath = path.join(tmp, 'hw06_err01_cert.json');
+      fs.writeFileSync(f32MlirPath, f32Low.mlir.mlir_source);
+      fs.writeFileSync(f32MlxPath, f32Low.mlx.mlx_py_source);
+      fs.writeFileSync(f32CertPath, JSON.stringify(f32CertRes.certificate, null, 2));
+      f32CacheArtifacts = {
+        source_blake3: f32Low.source_blake3,
+        ptx_path: gb10F32.ptx_path,
+        amdgpu_path: amdF32Asm,
+        mlir_path: f32MlirPath,
+        mlx_path: f32MlxPath,
+        cert_path: f32CertPath,
+        gb10_max_err: gb10MaxErr,
+        m4_max_err: m4MaxErr,
+        bound: maxAllowedErr,
+      };
+
+      results['GPU-HW-06'] = {
+        status: 'passed',
+        vectors_checked: 128,
+        ngraph_err01_bound: maxAllowedErr,
+        mlir_x86_bit_exact: true,
+        nvidia_gb10_gpu: gb10F32.gpu,
+        nvidia_gb10_kernel_us: gb10F32.kernel_us,
+        nvidia_gb10_max_abs_err: gb10MaxErr,
+        nvidia_gb10_bit_exact: gb10F32.checksum_str === f32RefSum,
+        nvidia_gb10_injected_bug_err: badMaxErr,
+        nvidia_gb10_injected_bug_caught: true,
+        amdgpu_gfx90a_f32_isa_bytes: amdF32Isa.length,
+        apple_m4_device: m4F32.device,
+        apple_m4_mlx_version: m4F32.mlx_version,
+        apple_m4_kernel_us: m4F32.kernel_us,
+        apple_m4_max_abs_err: m4MaxErr,
+        apple_m4_bit_exact: m4F32.checksum_str === f32RefSum,
+      };
+    }
+
+    // ── GPU-HW-07: Live Apple M4 Metal (`cproof-brittonr`, MLX 0.32.2) 4-Kernel x 128-Vector (512 Vectors) 6-Way Parity ──
+    {
+      const m4Kernels = [
+        { name: 'rwkv7_state_offset', src: rwkvOffsetGraph },
+        {
+          name: 'zero_drift_gate',
+          src: [
+            'ngraph-ir/0 ngraph-i64/0',
+            'subject authored-name zero_drift_gate',
+            'slot input i64',
+            'slot input i64',
+            '%0 = input 0',
+            '%1 = input 1',
+            '%2 = const i64 0',
+            '%3 = i64.mul %1 %2',
+            '%4 = i64.add %0 %3',
+            'out %4',
+          ].join('\n') + '\n',
+        },
+        {
+          name: 'telepathy_wire_bytes',
+          src: [
+            'ngraph-ir/0 ngraph-i64/0',
+            'subject authored-name telepathy_wire_bytes',
+            'slot input i64',
+            '%0 = input 0',
+            '%1 = const i64 256',
+            '%2 = i64.mul %0 %1',
+            'out %2',
+          ].join('\n') + '\n',
+        },
+        {
+          name: 'ring_poly_mix',
+          src: [
+            'ngraph-ir/0 ngraph-i64/0',
+            'subject authored-name ring_poly_mix',
+            'slot input i64',
+            'slot input i64',
+            '%0 = input 0',
+            '%1 = input 1',
+            '%2 = i64.add %0 %1',
+            '%3 = i64.sub %0 %1',
+            '%4 = i64.mul %2 %3',
+            '%5 = const i64 7',
+            '%6 = i64.add %4 %5',
+            'out %6',
+          ].join('\n') + '\n',
+        },
+      ];
+      const m4Rows = [];
+      let mlxDevice = '';
+      let mlxVer = '';
+      for (const k of m4Kernels) {
+        const low = callJson(gpuLowerBin, { mode: 'lower-all', ngraph_source: k.src, seed: 101 });
+        const ref = low.compiler_lab_case.reference_checksum_str;
+        const m4 = runLiveAppleMlxI64(low);
+        assert.equal(m4.checksum_str, ref, `Apple M4 MLX ${k.name} mismatch: ${m4.checksum_str} != ${ref}`);
+        mlxDevice = m4.device;
+        mlxVer = m4.mlx_version;
+        m4Rows.push({
+          kernel: k.name,
+          vectors: m4.vectors,
+          checksum: ref,
+          apple_m4_match: true,
+          apple_m4_kernel_us: m4.kernel_us,
+        });
+      }
+      // Hostile negative control on live Apple M4 Metal
+      const badMlxPy = lowered.mlx.mlx_py_source.replace('return v6', 'return mx.add(v6, mx.array(1, dtype=mx.int64))');
+      assert.notEqual(badMlxPy, lowered.mlx.mlx_py_source);
+      const m4Bad = runLiveAppleMlxI64(lowered, badMlxPy);
+      assert.notEqual(m4Bad.checksum_str, refSum, 'Apple M4 MLX failed to catch injected +1 bug');
+
+      results['GPU-HW-07'] = {
+        status: 'passed',
+        host: macHost,
+        device: mlxDevice,
+        mlx_version: mlxVer,
+        total_vectors_verified: m4Rows.length * 128,
+        injected_bug_caught_on_m4: true,
+        kernels: m4Rows,
+      };
+    }
+
+    // ── GPU-HW-08: Real MLIR `--canonicalize --cse` + LLVM `opt -O3` SIMD Vectorization/Unrolling Proved by Alive2 v21.0 ──
+    {
+      const polyGraph = [
+        'ngraph-ir/0 ngraph-i64/0',
+        'subject authored-name mlir_o3_simd_kernel',
+        'slot input i64',
+        'slot input i64',
+        '%0 = input 0',
+        '%1 = input 1',
+        '%2 = i64.add %0 %1',
+        '%3 = i64.sub %0 %1',
+        '%4 = i64.mul %2 %3',
+        '%5 = i64.mul %1 %1',
+        '%6 = i64.add %4 %5',
+        '%7 = i64.mul %0 %0',
+        '%8 = i64.sub %6 %7',
+        '%9 = const i64 3',
+        '%10 = i64.mul %0 %9',
+        '%11 = i64.add %8 %10',
+        '%12 = const i64 5',
+        '%13 = i64.mul %1 %12',
+        '%14 = i64.add %11 %13',
+        'out %14',
+      ].join('\n') + '\n';
+      const polyLow = callJson(gpuLowerBin, { mode: 'lower-all', ngraph_source: polyGraph, seed: 55 });
+      const polyRef = polyLow.compiler_lab_case.reference_checksum_str;
+
+      // 1. Scalar MLIR -> unopt LLVM IR vs MLIR `--canonicalize --cse` + LLVM `opt -passes=default<O3>`
+      const unoptScalar = mlirToLlvmIr(tmp, 'hw08_unopt_scalar', polyLow.mlir.scalar_mlir_source, true);
+      const canonMlirPath = path.join(tmp, 'hw08_canon.mlir');
+      const canonInPath = path.join(tmp, 'hw08_canon_in.mlir');
+      fs.writeFileSync(canonInPath, polyLow.mlir.scalar_mlir_source);
+      const mlirCanonRes = runCmd(mlirOptBin, [canonInPath, '--canonicalize', '--cse', '-o', canonMlirPath]);
+      assert.equal(mlirCanonRes.status, 0, `mlir-opt --canonicalize --cse failed:\n${mlirCanonRes.stderr}`);
+      const canonLl = mlirToLlvmIr(tmp, 'hw08_canon_scalar', fs.readFileSync(canonMlirPath, 'utf8'), true);
+
+      const o3ScalarPath = path.join(tmp, 'hw08_o3_scalar.ll');
+      const optScalarRes = runCmd(opt21Bin, ['-passes=default<O3>', '-S', canonLl.llPath, '-o', o3ScalarPath]);
+      assert.equal(optScalarRes.status, 0, `opt -O3 scalar failed:\n${optScalarRes.stderr}`);
+
+      // Verify BOTH directions with pinned Alive2 v21.0 (`alive-tv`)!
+      const aliveScalarFwd = runCmd(aliveTvBin, ['--disable-undef-input', unoptScalar.llPath, o3ScalarPath]);
+      assert.equal(aliveScalarFwd.status, 0, `alive-tv scalar fwd failed:\n${aliveScalarFwd.stdout}\n${aliveScalarFwd.stderr}`);
+      assert.ok(aliveScalarFwd.stdout.includes('1 correct transformations'), aliveScalarFwd.stdout);
+      assert.ok(aliveScalarFwd.stdout.includes('0 incorrect transformations'), aliveScalarFwd.stdout);
+
+      const aliveScalarRev = runCmd(aliveTvBin, ['--disable-undef-input', o3ScalarPath, unoptScalar.llPath]);
+      assert.equal(aliveScalarRev.status, 0, `alive-tv scalar rev failed:\n${aliveScalarRev.stdout}\n${aliveScalarRev.stderr}`);
+      assert.ok(aliveScalarRev.stdout.includes('1 correct transformations'), aliveScalarRev.stdout);
+      assert.ok(aliveScalarRev.stdout.includes('0 incorrect transformations'), aliveScalarRev.stdout);
+
+      // Verify O3 scalar compiles & matches 128/128 vectors on x86_64!
+      const o3Obj = path.join(tmp, 'hw08_o3_scalar.o');
+      const o3Drv = path.join(tmp, 'hw08_o3_drv.c');
+      const o3Bin = path.join(tmp, 'hw08_o3_bin');
+      assert.equal(runCmd(llc21Bin, ['-filetype=obj', '-O3', o3ScalarPath, '-o', o3Obj]).status, 0);
+      fs.writeFileSync(o3Drv, polyLow.llvm_gpu.mlir_host_driver_c);
+      assert.equal(runCmd(clangBin, ['-O3', o3Drv, o3Obj, '-o', o3Bin]).status, 0);
+      const o3Exec = runCmd(o3Bin, [], { input: formatVectorsStdin(polyLow.compiler_lab_case.vectors_str) });
+      assert.equal(o3Exec.status, 0);
+      assert.equal(o3Exec.stdout.trim(), polyRef, 'O3 scalar x86_64 mismatch');
+
+      // 2. Bounded 4-lane batch loop -> LLVM `opt -passes=default<O3>` SIMD vectorization/unrolling -> Alive2 v21.0 proof!
+      const batchSrcPath = path.join(tmp, 'hw08_batch4_src.ll');
+      const batchO3Path = path.join(tmp, 'hw08_batch4_o3.ll');
+      fs.writeFileSync(batchSrcPath, polyLow.llvm_gpu.llvm_batch4_ir);
+      const optBatchRes = runCmd(opt21Bin, ['-passes=default<O3>', '-S', batchSrcPath, '-o', batchO3Path]);
+      assert.equal(optBatchRes.status, 0, `opt -O3 batch4 failed:\n${optBatchRes.stderr}`);
+      const batchO3Ir = fs.readFileSync(batchO3Path, 'utf8');
+      const vectorizedOrUnrolled =
+        batchO3Ir.includes('<4 x i64>') || batchO3Ir.includes('<2 x i64>') || !batchO3Ir.includes('phi i64');
+      assert.ok(vectorizedOrUnrolled, `expected opt -O3 to vectorize or unroll batch4 loop:\n${batchO3Ir}`);
+
+      const aliveBatchFwd = runCmd(aliveTvBin, ['--disable-undef-input', '--src-unroll=4', '--tgt-unroll=4', batchSrcPath, batchO3Path]);
+      assert.equal(aliveBatchFwd.status, 0, `alive-tv batch4 fwd failed:\n${aliveBatchFwd.stdout}\n${aliveBatchFwd.stderr}`);
+      assert.ok(aliveBatchFwd.stdout.includes('1 correct transformations'), aliveBatchFwd.stdout);
+      assert.ok(aliveBatchFwd.stdout.includes('0 incorrect transformations'), aliveBatchFwd.stdout);
+
+      const aliveBatchRev = runCmd(aliveTvBin, ['--disable-undef-input', '--src-unroll=4', '--tgt-unroll=4', batchO3Path, batchSrcPath]);
+      assert.equal(aliveBatchRev.status, 0, `alive-tv batch4 rev failed:\n${aliveBatchRev.stdout}\n${aliveBatchRev.stderr}`);
+      assert.ok(aliveBatchRev.stdout.includes('1 correct transformations'), aliveBatchRev.stdout);
+      assert.ok(aliveBatchRev.stdout.includes('0 incorrect transformations'), aliveBatchRev.stdout);
+
+      // Hostile mis-vectorization negative control: flip `add` -> `sub` in O3 batch4 IR -> Alive2 MUST refute!
+      const badBatchO3Path = path.join(tmp, 'hw08_batch4_bad.ll');
+      const badBatchIr = batchO3Ir.replace(/add (?:<4 x i64>|<2 x i64>|i64)/, (m) => m.replace('add', 'sub'));
+      assert.notEqual(badBatchIr, batchO3Ir, 'failed to mutate batch4 O3 IR for negative control');
+      fs.writeFileSync(badBatchO3Path, badBatchIr);
+      const aliveBatchBad = runCmd(aliveTvBin, ['--disable-undef-input', '--src-unroll=4', '--tgt-unroll=4', batchSrcPath, badBatchO3Path]);
+      assert.ok(
+        aliveBatchBad.stdout.includes('1 incorrect transformations') && aliveBatchBad.stdout.includes("Transformation doesn't verify!"),
+        `Alive2 failed to refute hostile batch4 mutation:\n${aliveBatchBad.stdout}\n${aliveBatchBad.stderr}`,
+      );
+
+      // 3. 2-lane scalar IR (`rwkv7_state_offset`) -> LLVM `opt -O3` SLP `<2 x i64>` SIMD vectorization + `shl` strength reduction -> Alive2 v21.0 proof!
+      const simdSrcPath = path.join(tmp, 'hw08_simd2_src.ll');
+      const simdO3Path = path.join(tmp, 'hw08_simd2_o3.ll');
+      fs.writeFileSync(simdSrcPath, lowered.llvm_gpu.llvm_simd2_slp_ir);
+      const optSimdRes = runCmd(opt21Bin, ['-passes=default<O3>', '-S', simdSrcPath, '-o', simdO3Path]);
+      assert.equal(optSimdRes.status, 0, `opt -O3 simd2 failed:\n${optSimdRes.stderr}`);
+      const simdO3Ir = fs.readFileSync(simdO3Path, 'utf8');
+      assert.ok(simdO3Ir.includes('mul <2 x i64>') && simdO3Ir.includes('shl <2 x i64>'), `expected SLP <2 x i64> SIMD + shl in O3 IR:\n${simdO3Ir}`);
+
+      const aliveSimdFwd = runCmd(aliveTvBin, ['--disable-undef-input', simdSrcPath, simdO3Path]);
+      assert.equal(aliveSimdFwd.status, 0, `alive-tv simd2 fwd failed:\n${aliveSimdFwd.stdout}\n${aliveSimdFwd.stderr}`);
+      assert.ok(aliveSimdFwd.stdout.includes('1 correct transformations'), aliveSimdFwd.stdout);
+
+      const aliveSimdRev = runCmd(aliveTvBin, ['--disable-undef-input', simdO3Path, simdSrcPath]);
+      assert.equal(aliveSimdRev.status, 0, `alive-tv simd2 rev failed:\n${aliveSimdRev.stdout}\n${aliveSimdRev.stderr}`);
+      assert.ok(aliveSimdRev.stdout.includes('1 correct transformations'), aliveSimdRev.stdout);
+
+      const badSimdPath = path.join(tmp, 'hw08_simd2_bad.ll');
+      fs.writeFileSync(badSimdPath, simdO3Ir.replace('splat (i64 16)', 'splat (i64 15)'));
+      const aliveSimdBad = runCmd(aliveTvBin, ['--disable-undef-input', simdSrcPath, badSimdPath]);
+      assert.ok(aliveSimdBad.stdout.includes('1 incorrect transformations'), `Alive2 failed to refute hostile SIMD shift bug:\n${aliveSimdBad.stdout}`);
+
+      results['GPU-HW-08'] = {
+        status: 'passed',
+        scalar_mlir_canon_o3_alive2_both_dirs: 'sound',
+        scalar_o3_x86_128_match: true,
+        batch4_o3_loop_unrolled: !batchO3Ir.includes('phi i64'),
+        batch4_alive2_both_dirs: 'sound',
+        hostile_batch4_mutation_refuted_by_alive2: true,
+        slp_simd2_vectorized_mul_shl: true,
+        slp_simd2_alive2_both_dirs: 'sound',
+        hostile_simd2_shift_bug_refuted_by_alive2: true,
+      };
+    }
+
+    // ── GPU-HW-09: Content-Addressed Certified GPU Artifact Cache (`tools/noble-codebase`: `redb` <-> `AspenSnapshot` <-> `sqlite`) ──
+    {
+      const redbPath = path.join(tmp, 'hw09_gpu_cache.redb');
+      const sqlitePath = path.join(tmp, 'hw09_gpu_cache.sqlite');
+      const snapPath = path.join(tmp, 'hw09_aspen_snapshot.json');
+      const exportDir = path.join(tmp, 'hw09_sqlite_replay_export');
+
+      // 1. Live TcbManifest from workspace
+      const tcb = runCodebaseJson(['tcb-manifest', '--workspace', repoRoot]).json;
+      assert.equal(tcb.status, 'ok');
+      const tcbBlake3 = tcb.manifest.manifest_blake3;
+      assert.ok(tcbBlake3 && tcbBlake3.length === 64, 'missing manifest_blake3');
+
+      // Materialize real live artifacts & certificates for `rwkv7_state_offset`
+      const ptxPath = path.join(tmp, 'hw02_good.ptx');
+      const amdPath = path.join(tmp, 'hw03_amdgpu.s');
+      const mlirPath = path.join(tmp, 'hw09_rwkv7.mlir');
+      const mlxPath = path.join(tmp, 'hw09_rwkv7.mlx.py');
+      const leanCertPath = path.join(tmp, 'hw05_rwkv7_state_offset.lean');
+      const aliveCertPath = path.join(tmp, 'hw04_out_pass', 'report.json');
+      fs.writeFileSync(mlirPath, lowered.mlir.mlir_source);
+      fs.writeFileSync(mlxPath, lowered.mlx.mlx_py_source);
+
+      // 2. Fail-closed control: uncertified bundle (empty certificate_files) MUST be refused!
+      const uncertSpecPath = path.join(tmp, 'hw09_uncert_spec.json');
+      fs.writeFileSync(
+        uncertSpecPath,
+        JSON.stringify({
+          profile: 'ngraph-i64/0',
+          source_blake3: lowered.source_blake3,
+          tcb_manifest_blake3: tcbBlake3,
+          target_files: { nvptx_ptx: ptxPath },
+          certificate_files: {},
+        }),
+      );
+      const uncertRes = runCodebaseJson(
+        ['--backend', 'redb', '--db', redbPath, 'gpu-cache-put', 'uncertified_kernel', '--spec', uncertSpecPath],
+        false,
+      );
+      assert.notEqual(uncertRes.status, 0, 'uncertified GPU bundle should have been refused');
+      assert.equal(uncertRes.json.status, 'error');
+
+      // 3. Ingest certified i64 kernel (`rwkv7_state_offset`) + certified f32 kernel (`rwkv7_f32_gate_mix`) into `redb`
+      const i64SpecPath = path.join(tmp, 'hw09_i64_spec.json');
+      fs.writeFileSync(
+        i64SpecPath,
+        JSON.stringify({
+          profile: 'ngraph-i64/0',
+          source_blake3: lowered.source_blake3,
+          tcb_manifest_blake3: tcbBlake3,
+          target_files: {
+            nvptx_ptx: ptxPath,
+            amdgpu_isa: amdPath,
+            mlir: mlirPath,
+            mlx_py: mlxPath,
+          },
+          certificate_files: {
+            lean_4_35_proof: leanCertPath,
+            alive2_v21_report: aliveCertPath,
+          },
+          hardware_verdicts: {
+            nvidia_gb10: '128/128 exact match',
+            apple_m4_mlx: '128/128 exact match',
+            mlir_x86_64: '128/128 exact match',
+            lean_4_35: '[propext]',
+          },
+        }),
+      );
+      const putI64 = runCodebaseJson([
+        '--backend', 'redb', '--db', redbPath, 'gpu-cache-put', 'rwkv7_state_offset', '--spec', i64SpecPath,
+      ]).json;
+      assert.equal(putI64.status, 'ok');
+
+      const f32SpecPath = path.join(tmp, 'hw09_f32_spec.json');
+      fs.writeFileSync(
+        f32SpecPath,
+        JSON.stringify({
+          profile: 'ngraph-f32/0',
+          source_blake3: f32CacheArtifacts.source_blake3,
+          tcb_manifest_blake3: tcbBlake3,
+          target_files: {
+            nvptx_ptx: f32CacheArtifacts.ptx_path,
+            amdgpu_isa: f32CacheArtifacts.amdgpu_path,
+            mlir: f32CacheArtifacts.mlir_path,
+            mlx_py: f32CacheArtifacts.mlx_path,
+          },
+          certificate_files: {
+            ngraph_err01_cert: f32CacheArtifacts.cert_path,
+          },
+          hardware_verdicts: {
+            nvidia_gb10_f32: `max_err=${f32CacheArtifacts.gb10_max_err} <= ${f32CacheArtifacts.bound}`,
+            apple_m4_f32: `max_err=${f32CacheArtifacts.m4_max_err} <= ${f32CacheArtifacts.bound}`,
+          },
+        }),
+      );
+      const putF32 = runCodebaseJson([
+        '--backend', 'redb', '--db', redbPath, 'gpu-cache-put', 'rwkv7_f32_gate_mix', '--spec', f32SpecPath,
+      ]).json;
+      assert.equal(putF32.status, 'ok');
+
+      // 4. Export BLAKE3-verified AspenSnapshot from `redb` -> import losslessly into `sqlite`!
+      const snapExp = runCodebaseJson(['--backend', 'redb', '--db', redbPath, 'snapshot-export', '--out', snapPath]).json;
+      assert.equal(snapExp.status, 'ok');
+      const snapImp = runCodebaseJson(['--backend', 'sqlite', '--db', sqlitePath, 'snapshot-import', snapPath]).json;
+      assert.equal(snapImp.status, 'ok');
+      assert.equal(snapImp.root_blake3, snapExp.root_blake3);
+
+      // 5. Verify & materialize cached bundle from `sqlite` and assert byte-for-byte PTX replay parity!
+      const getI64 = runCodebaseJson([
+        '--backend', 'sqlite', '--db', sqlitePath, 'gpu-cache-get', 'rwkv7_state_offset', '--export-dir', exportDir,
+      ]).json;
+      assert.equal(getI64.verified, true);
+      assert.equal(getI64.report.bundle.bundle_blake3, putI64.bundle.bundle_blake3);
+      const exportedPtxBytes = fs.readFileSync(getI64.report.exported_files['target:nvptx_ptx']);
+      assert.deepEqual(exportedPtxBytes, fs.readFileSync(ptxPath), 'exported sqlite PTX bytes diverged from live GB10 PTX');
+
+      const getF32 = runCodebaseJson([
+        '--backend', 'sqlite', '--db', sqlitePath, 'gpu-cache-get', 'rwkv7_f32_gate_mix',
+      ]).json;
+      assert.equal(getF32.verified, true);
+      assert.equal(getF32.report.bundle.bundle_blake3, putF32.bundle.bundle_blake3);
+
+      // 6. Tamper detection control: flip 1 hex char in snapshot -> sqlite import MUST refuse!
+      const tamperedSnap = JSON.parse(fs.readFileSync(snapPath, 'utf8'));
+      const firstChunkKey = Object.keys(tamperedSnap.chunks_hex)[0];
+      const origHex = tamperedSnap.chunks_hex[firstChunkKey];
+      tamperedSnap.chunks_hex[firstChunkKey] = (origHex[0] === '0' ? '1' : '0') + origHex.slice(1);
+      const tamperedPath = path.join(tmp, 'hw09_tampered_snapshot.json');
+      fs.writeFileSync(tamperedPath, JSON.stringify(tamperedSnap));
+      const badImp = runCodebaseJson(
+        ['--backend', 'sqlite', '--db', path.join(tmp, 'hw09_bad.sqlite'), 'snapshot-import', tamperedPath],
+        false,
+      );
+      assert.notEqual(badImp.status, 0, 'tampered AspenSnapshot chunk should have been refused');
+
+      results['GPU-HW-09'] = {
+        status: 'passed',
+        tcb_manifest_blake3: tcbBlake3.slice(0, 16),
+        i64_bundle_blake3: putI64.bundle.bundle_blake3.slice(0, 16),
+        f32_bundle_blake3: putF32.bundle.bundle_blake3.slice(0, 16),
+        aspen_snapshot_root_blake3: snapExp.root_blake3.slice(0, 16),
+        redb_to_sqlite_chunks_verified: getI64.report.chunks_verified + getF32.report.chunks_verified,
+        sqlite_ptx_byte_exact_replay: true,
+        uncertified_bundle_refused: true,
+        tampered_snapshot_refused: true,
       };
     }
 

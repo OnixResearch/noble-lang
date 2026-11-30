@@ -74,7 +74,7 @@ pub fn emit_mlir(graph: &NGraph) -> Result<MlirArtifact, String> {
                 ));
             }
             NodeOp::ConstF32 { value } => {
-                s.push_str(&format!("    {name} = arith.constant {value:.8e} : f32\n"));
+                s.push_str(&format!("    {name} = arith.constant {value:.9e} : f32\n"));
             }
             NodeOp::F32Add { a, b } => {
                 s.push_str(&format!(
