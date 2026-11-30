@@ -13,13 +13,15 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import readline from 'node:readline';
 
 const WORKSPACE = path.resolve(import.meta.dir, '../..');
-const TARGET_DIR = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target-hw34';
+const TARGET_DIR = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target';
 const LOWER_BIN = `${TARGET_DIR}/release/noble-gpu-lower`;
 const STEPPER_BIN = `${TARGET_DIR}/release/noble-stepper`;
 
@@ -435,6 +437,8 @@ async function runBatchedB16Superopt(session, tokenizer) {
   ];
   const probeVocab = [...grammarVocab, '%ghost'];
 
+  const b16WallStartMs = performance.now();
+
   // 1. ONE batched B=16 prefill on GB10
   const prefillLines = [`B16_PREFILL ${maxLen}`];
   for (const ag of agents) {
@@ -460,6 +464,7 @@ async function runBatchedB16Superopt(session, tokenizer) {
   let totalBpeSteps = 0;
   let totalGpuMaskUs = 0;
   let totalStepMs = 0;
+  let totalHostStepperMs = 0;
   let totalOverrides = 0;
   const maxBpeSteps = 128;
 
@@ -469,6 +474,7 @@ async function runBatchedB16Superopt(session, tokenizer) {
       if (!st.done && st.trieNode === null) needStepper.push(st);
     }
     if (needStepper.length > 0) {
+      const hostT0 = performance.now();
       const maskResp = runJson(STEPPER_BIN, {
         mode: 'mask-ssa-batch',
         params,
@@ -498,6 +504,7 @@ async function runBatchedB16Superopt(session, tokenizer) {
           st.trieNode = buildBpePrefixTrie(phase, legalGrammar, tokenizer);
         }
       }
+      totalHostStepperMs += performance.now() - hostT0;
     }
 
     if (states.every((s) => s.done)) break;
@@ -542,6 +549,8 @@ async function runBatchedB16Superopt(session, tokenizer) {
     }
   }
 
+  const decodeWallMs = performance.now() - b16WallStartMs;
+
   assert(
     states.every((s) => s.done),
     `not all 16 agents reached Done within ${maxBpeSteps} BPE steps`
@@ -555,17 +564,44 @@ async function runBatchedB16Superopt(session, tokenizer) {
     );
   }
 
+  const totalUsefulBpeTokens = states.reduce((acc, s) => acc + s.bpeIds.length, 0);
+  const totalPaddedLaneSlots = totalBpeSteps * 16;
+  const paddingSlots = totalPaddedLaneSlots - totalUsefulBpeTokens;
+  const gpuLaneStepTokS = Number(
+    ((totalPaddedLaneSlots * 1000) / Math.max(1e-3, totalStepMs)).toFixed(2)
+  );
+  const usefulCodeTokS = Number(
+    ((totalUsefulBpeTokens * 1000) / Math.max(1e-3, totalStepMs)).toFixed(2)
+  );
+  const usefulCodeTokSWall = Number(
+    ((totalUsefulBpeTokens * 1000) / Math.max(1e-3, decodeWallMs)).toFixed(2)
+  );
+
   return {
     batch_size: 16,
     prompt_len_aligned: maxLen,
     prefill_ms: preResp.prefill_ms,
+    gpu_decode_step_ms: Number(totalStepMs.toFixed(2)),
+    host_stepper_and_trie_ms: Number(totalHostStepperMs.toFixed(2)),
+    decode_wall_ms: Number(decodeWallMs.toFixed(2)),
     total_lockstep_bpe_steps: totalBpeSteps,
-    total_generated_bpe_tokens: states.reduce((acc, s) => acc + s.bpeIds.length, 0),
+    total_padded_lane_slots: totalPaddedLaneSlots,
+    total_generated_bpe_tokens: totalUsefulBpeTokens,
+    padding_lane_slots: paddingSlots,
+    lane_utilization_pct: Number(
+      ((totalUsefulBpeTokens / Math.max(1, totalPaddedLaneSlots)) * 100).toFixed(2)
+    ),
     total_mask_overrides: totalOverrides,
     avg_batched_gpu_mask_us: Number((totalGpuMaskUs / Math.max(1, totalBpeSteps)).toFixed(1)),
-    aggregate_constrained_tok_s: Number(
-      (((totalBpeSteps * 16) * 1000) / Math.max(1e-3, totalStepMs)).toFixed(2)
-    ),
+    gpu_lane_step_tok_s: gpuLaneStepTokS,
+    gpu_lane_step_tok_s_note:
+      'GPU kernel lockstep lane throughput (includes dummy padding tokens on finished lanes; excludes host masking/IPC and verification)',
+    useful_code_tok_s: usefulCodeTokS,
+    useful_code_tok_s_note:
+      'Non-padding generated code BPE tokens divided by GPU decode step time only',
+    useful_code_tok_s_wall: usefulCodeTokSWall,
+    useful_code_tok_s_wall_note:
+      'Non-padding generated code BPE tokens divided by full decode wall-clock time (prefill + host SSA-MASK-01 + SSH IPC + GPU decode)',
     candidates: states.map((st) => ({
       agent_id: st.agent_id,
       name: st.name,
@@ -720,7 +756,7 @@ function verifyAndBenchmarkCandidates(tmpDir, b16Result) {
         const mcaRes = runCmd(`${LLVM21_BIN}/llvm-mca`, ['-mcpu=native', asmPath]);
         const mcaInfo = parseAsmAndMca(asmText, mcaRes.status === 0 ? mcaRes.stdout : '');
 
-        // Live x86_64 execution timing + exact vector parity
+        // Live x86_64 execution timing (repeated trials for median + IQR) + exact vector parity
         fs.writeFileSync(
           cPath,
           `#define _POSIX_C_SOURCE 200809L
@@ -748,18 +784,25 @@ int main(void) {
       return 3;
     }
   }
-  const int64_t ITERS = 40000000LL;
+  const int TRIALS = 5;
+  const int64_t ITERS = 20000000LL;
   int64_t acc = 0;
   // Warmup
   for (int64_t i = 0; i < 1000000LL; ++i) acc ^= fn(i, i + 3);
-  uint64_t t0 = now_ns();
-  for (int64_t i = 0; i < ITERS; ++i) {
-    acc ^= fn(i, acc & 1023);
+  double trial_ns[5];
+  double total_ms = 0.0;
+  for (int tr = 0; tr < TRIALS; ++tr) {
+    uint64_t t0 = now_ns();
+    for (int64_t i = 0; i < ITERS; ++i) {
+      acc ^= fn(i, acc & 1023);
+    }
+    uint64_t dt_ns = now_ns() - t0;
+    trial_ns[tr] = (double)dt_ns / (double)ITERS;
+    total_ms += (double)dt_ns / 1e6;
   }
-  uint64_t dt_ns = now_ns() - t0;
-  double ns_per_call = (double)dt_ns / (double)ITERS;
-  printf("{\\"ns_per_call\\":%.4f,\\"total_ms\\":%.2f,\\"checksum\\":%lld}\\n",
-         ns_per_call, (double)dt_ns / 1e6, (long long)acc);
+  printf("{\\"trials_ns_per_call\\":[%.4f,%.4f,%.4f,%.4f,%.4f],\\"total_ms\\":%.2f,\\"checksum\\":%lld}\\n",
+         trial_ns[0], trial_ns[1], trial_ns[2], trial_ns[3], trial_ns[4],
+         total_ms, (long long)acc);
   return 0;
 }
 `
@@ -774,12 +817,20 @@ int main(void) {
           `native benchmark failed on cand ${cand.agent_id}: ${execRes.stderr}`
         );
         const timing = JSON.parse(execRes.stdout.trim());
+        const stats = computeTrialStats(timing.trials_ns_per_call);
 
         bench = {
           o3_ir_ops: countLlvmIrOps(fs.readFileSync(o3Ll, 'utf8')),
           elf_obj_bytes: fs.statSync(objPath).size,
           ...mcaInfo,
-          live_ns_per_call: timing.ns_per_call,
+          trials_ns_per_call: timing.trials_ns_per_call,
+          median_ns_per_call: stats.median,
+          p25_ns_per_call: stats.p25,
+          p75_ns_per_call: stats.p75,
+          iqr_ns_per_call: stats.iqr,
+          min_ns_per_call: stats.min,
+          max_ns_per_call: stats.max,
+          live_ns_per_call: stats.median,
           live_bench_ms: timing.total_ms,
           live_exec_verified: true,
         };
@@ -810,54 +861,63 @@ int main(void) {
     `expected >= 3 distinct algebraic Alive2-verified forms, got ${uniqueVerifiedHashes.size}`
   );
 
-  // Select fastest Alive2-verified winner (primary: live_ns_per_call, tie-break: mca_block_rthroughput, asm_inst_count, raw_ir_ops)
-  const ranked = [...verified].sort((a, b) => {
-    if (a.benchmark.asm_inst_count !== b.benchmark.asm_inst_count) {
-      return a.benchmark.asm_inst_count - b.benchmark.asm_inst_count;
-    }
-    const ra = a.benchmark.mca_block_rthroughput ?? 999;
-    const rb = b.benchmark.mca_block_rthroughput ?? 999;
-    if (ra !== rb) return ra - rb;
-    if (a.benchmark.live_ns_per_call !== b.benchmark.live_ns_per_call) {
-      return a.benchmark.live_ns_per_call - b.benchmark.live_ns_per_call;
-    }
-    return a.raw_ir_ops - b.raw_ir_ops;
+  // Separate explicit winner selections:
+  // 1. fastest_runtime_winner: strictly measured median ns/call first (1% noise tie-break by MCA -> asm insts -> raw IR ops)
+  // 2. fewest_insts_winner: static x86_64 instruction count first
+  // 3. best_mca_winner: static llvm-mca Block RThroughput first
+  const fastestRuntime = selectFastestVerifiedCandidate(verified, 1.0);
+  const fewestInsts = selectFewestInstsCandidate(verified);
+  const bestMca = selectBestMcaCandidate(verified);
+
+  const formatWinner = (w) => ({
+    agent_id: w.agent_id,
+    name: w.name,
+    alpha_normalized_blake3: w.alpha_normalized_blake3,
+    raw_ir_ops: w.raw_ir_ops,
+    ssa_source: w.ssa_source,
+    benchmark: w.benchmark,
   });
 
-  const winner = ranked[0];
   const refCandidate = evaluated.find(
     (c) => c.alpha_normalized_blake3 === refArt.alpha_normalized_blake3
   );
   const baselineVsWinner = refCandidate?.benchmark
     ? {
         ref_asm_inst_count: refCandidate.benchmark.asm_inst_count,
-        winner_asm_inst_count: winner.benchmark.asm_inst_count,
-        asm_inst_reduction_pct: Number(
+        fastest_runtime_winner_asm_inst_count: fastestRuntime.benchmark.asm_inst_count,
+        fewest_insts_winner_asm_inst_count: fewestInsts.benchmark.asm_inst_count,
+        fewest_insts_reduction_pct: Number(
           (
-            ((refCandidate.benchmark.asm_inst_count - winner.benchmark.asm_inst_count) /
+            ((refCandidate.benchmark.asm_inst_count - fewestInsts.benchmark.asm_inst_count) /
               refCandidate.benchmark.asm_inst_count) *
             100
           ).toFixed(1)
         ),
         ref_mca_cycles_100: refCandidate.benchmark.mca_total_cycles_100_iters,
-        winner_mca_cycles_100: winner.benchmark.mca_total_cycles_100_iters,
-        mca_cycle_speedup: Number(
+        fastest_runtime_winner_mca_cycles_100: fastestRuntime.benchmark.mca_total_cycles_100_iters,
+        best_mca_winner_cycles_100: bestMca.benchmark.mca_total_cycles_100_iters,
+        best_mca_cycle_speedup: Number(
           (
             refCandidate.benchmark.mca_total_cycles_100_iters /
-            winner.benchmark.mca_total_cycles_100_iters
+            bestMca.benchmark.mca_total_cycles_100_iters
           ).toFixed(3)
         ),
-        ref_live_ns_per_call: refCandidate.benchmark.live_ns_per_call,
-        winner_live_ns_per_call: winner.benchmark.live_ns_per_call,
+        ref_median_ns_per_call: refCandidate.benchmark.median_ns_per_call,
+        ref_iqr_ns_per_call: refCandidate.benchmark.iqr_ns_per_call,
+        fastest_runtime_winner_median_ns_per_call: fastestRuntime.benchmark.median_ns_per_call,
+        fastest_runtime_winner_iqr_ns_per_call: fastestRuntime.benchmark.iqr_ns_per_call,
         live_speedup_vs_ref_o3: Number(
-          (refCandidate.benchmark.live_ns_per_call / winner.benchmark.live_ns_per_call).toFixed(3)
+          (
+            refCandidate.benchmark.median_ns_per_call /
+            fastestRuntime.benchmark.median_ns_per_call
+          ).toFixed(3)
         ),
       }
     : null;
   if (baselineVsWinner) {
     assert(
-      baselineVsWinner.winner_asm_inst_count < baselineVsWinner.ref_asm_inst_count,
-      `winner (${baselineVsWinner.winner_asm_inst_count} insts) did not beat reference spec (${baselineVsWinner.ref_asm_inst_count} insts)`
+      baselineVsWinner.fewest_insts_winner_asm_inst_count < baselineVsWinner.ref_asm_inst_count,
+      `fewest_insts_winner (${baselineVsWinner.fewest_insts_winner_asm_inst_count} insts) did not beat reference spec (${baselineVsWinner.ref_asm_inst_count} insts)`
     );
   }
   return {
@@ -867,16 +927,220 @@ int main(void) {
     alive2_verified_count: verified.length,
     alive2_rejected_count: rejected.length,
     unique_verified_algebraic_forms: uniqueVerifiedHashes.size,
-    baseline_vs_winner: baselineVsWinner,
-    winner: {
-      agent_id: winner.agent_id,
-      name: winner.name,
-      alpha_normalized_blake3: winner.alpha_normalized_blake3,
-      raw_ir_ops: winner.raw_ir_ops,
-      ssa_source: winner.ssa_source,
-      benchmark: winner.benchmark,
+    winner_selection_policy: {
+      primary_metric: 'median_ns_per_call (5 repeated trials x 20M calls)',
+      noise_tie_break_band_pct: 1.0,
+      tie_breakers: ['mca_block_rthroughput', 'asm_inst_count', 'raw_ir_ops', 'median_ns_per_call'],
     },
+    baseline_vs_winner: baselineVsWinner,
+    fastest_runtime_winner: formatWinner(fastestRuntime),
+    fewest_insts_winner: formatWinner(fewestInsts),
+    best_mca_winner: formatWinner(bestMca),
+    winner: formatWinner(fastestRuntime),
     candidates: evaluated,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Measured-Runtime Winner Ranking Helpers + Explicit Audit Self-Check
+// ---------------------------------------------------------------------------
+function computeTrialStats(trials) {
+  const sorted = [...trials].sort((a, b) => a - b);
+  const n = sorted.length;
+  const median =
+    n % 2 === 1 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+  const p25 = sorted[Math.floor((n - 1) * 0.25)];
+  const p75 = sorted[Math.ceil((n - 1) * 0.75)];
+  return {
+    median: Number(median.toFixed(4)),
+    p25: Number(p25.toFixed(4)),
+    p75: Number(p75.toFixed(4)),
+    iqr: Number((p75 - p25).toFixed(4)),
+    min: Number(sorted[0].toFixed(4)),
+    max: Number(sorted[n - 1].toFixed(4)),
+  };
+}
+
+function getMedianNs(cand) {
+  const ns = cand?.benchmark?.median_ns_per_call ?? cand?.benchmark?.live_ns_per_call;
+  assert(typeof ns === 'number' && Number.isFinite(ns) && ns > 0, `invalid median_ns_per_call on ${cand?.name}`);
+  return ns;
+}
+
+function selectFastestVerifiedCandidate(candidates, noiseBandPct = 1.0) {
+  assert(Array.isArray(candidates) && candidates.length > 0, 'selectFastestVerifiedCandidate requires >= 1 candidate');
+  const minMedianNs = Math.min(...candidates.map(getMedianNs));
+  const threshold = minMedianNs * (1 + noiseBandPct / 100);
+  const withinNoiseBand = candidates.filter((c) => getMedianNs(c) <= threshold);
+  const sorted = [...withinNoiseBand].sort((a, b) => {
+    const ra = a.benchmark.mca_block_rthroughput ?? 999;
+    const rb = b.benchmark.mca_block_rthroughput ?? 999;
+    if (ra !== rb) return ra - rb;
+    if (a.benchmark.asm_inst_count !== b.benchmark.asm_inst_count) {
+      return a.benchmark.asm_inst_count - b.benchmark.asm_inst_count;
+    }
+    const rawA = a.raw_ir_ops ?? 999;
+    const rawB = b.raw_ir_ops ?? 999;
+    if (rawA !== rawB) return rawA - rawB;
+    return getMedianNs(a) - getMedianNs(b);
+  });
+  return sorted[0];
+}
+
+function selectFewestInstsCandidate(candidates) {
+  assert(Array.isArray(candidates) && candidates.length > 0, 'selectFewestInstsCandidate requires >= 1 candidate');
+  return [...candidates].sort((a, b) => {
+    if (a.benchmark.asm_inst_count !== b.benchmark.asm_inst_count) {
+      return a.benchmark.asm_inst_count - b.benchmark.asm_inst_count;
+    }
+    const ra = a.benchmark.mca_block_rthroughput ?? 999;
+    const rb = b.benchmark.mca_block_rthroughput ?? 999;
+    if (ra !== rb) return ra - rb;
+    const nsDiff = getMedianNs(a) - getMedianNs(b);
+    if (nsDiff !== 0) return nsDiff;
+    return (a.raw_ir_ops ?? 999) - (b.raw_ir_ops ?? 999);
+  })[0];
+}
+
+function selectBestMcaCandidate(candidates) {
+  assert(Array.isArray(candidates) && candidates.length > 0, 'selectBestMcaCandidate requires >= 1 candidate');
+  return [...candidates].sort((a, b) => {
+    const ra = a.benchmark.mca_block_rthroughput ?? 999;
+    const rb = b.benchmark.mca_block_rthroughput ?? 999;
+    if (ra !== rb) return ra - rb;
+    const ca = a.benchmark.mca_total_cycles_100_iters ?? 999999;
+    const cb = b.benchmark.mca_total_cycles_100_iters ?? 999999;
+    if (ca !== cb) return ca - cb;
+    const nsDiff = getMedianNs(a) - getMedianNs(b);
+    if (nsDiff !== 0) return nsDiff;
+    return a.benchmark.asm_inst_count - b.benchmark.asm_inst_count;
+  })[0];
+}
+
+function verifyWinnerSelectorSelfCheck() {
+  // Exact audit counterexample: A(4 insts, 10 ns) vs B(6 insts, 1 ns) -> B MUST win!
+  const candA = {
+    name: 'A_4insts_10ns',
+    raw_ir_ops: 3,
+    benchmark: { asm_inst_count: 4, mca_block_rthroughput: 1.0, median_ns_per_call: 10.0 },
+  };
+  const candB = {
+    name: 'B_6insts_1ns',
+    raw_ir_ops: 5,
+    benchmark: { asm_inst_count: 6, mca_block_rthroughput: 2.0, median_ns_per_call: 1.0 },
+  };
+  const winAB = selectFastestVerifiedCandidate([candA, candB], 1.0);
+  const winBA = selectFastestVerifiedCandidate([candB, candA], 1.0);
+  assert(
+    winAB.name === 'B_6insts_1ns' && winBA.name === 'B_6insts_1ns',
+    `audit counterexample failed: expected B_6insts_1ns, got ${winAB.name} / ${winBA.name}`
+  );
+
+  // Within 1% noise band: tie-breaker prefers better MCA / fewer insts
+  const candC = {
+    name: 'C_6insts_1.000ns',
+    raw_ir_ops: 5,
+    benchmark: { asm_inst_count: 6, mca_block_rthroughput: 2.0, median_ns_per_call: 1.0 },
+  };
+  const candD = {
+    name: 'D_4insts_1.005ns',
+    raw_ir_ops: 3,
+    benchmark: { asm_inst_count: 4, mca_block_rthroughput: 1.0, median_ns_per_call: 1.005 },
+  };
+  const winCD = selectFastestVerifiedCandidate([candC, candD], 1.0);
+  assert(
+    winCD.name === 'D_4insts_1.005ns',
+    `1% noise-band tie-break failed: expected D_4insts_1.005ns, got ${winCD.name}`
+  );
+
+  // Outside 1% noise band: strictly faster runtime wins despite more insts
+  const candE = {
+    name: 'E_4insts_1.025ns',
+    raw_ir_ops: 3,
+    benchmark: { asm_inst_count: 4, mca_block_rthroughput: 1.0, median_ns_per_call: 1.025 },
+  };
+  const winCE = selectFastestVerifiedCandidate([candC, candE], 1.0);
+  assert(
+    winCE.name === 'C_6insts_1.000ns',
+    `outside-noise runtime check failed: expected C_6insts_1.000ns, got ${winCE.name}`
+  );
+
+  return {
+    passed: true,
+    audit_counterexample_A_4inst_10ns_vs_B_6inst_1ns: winAB.name,
+    within_1pct_tiebreak_winner: winCD.name,
+    outside_1pct_faster_runtime_winner: winCE.name,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Immutable Provenance Collection (Local Tools + Remote GB10 Model Digests)
+// ---------------------------------------------------------------------------
+function sha256File(filePath) {
+  const hash = crypto.createHash('sha256');
+  const buf = fs.readFileSync(filePath);
+  hash.update(buf);
+  return { sha256: hash.digest('hex'), bytes: buf.length };
+}
+
+function versionLine(cmd, args) {
+  const r = runCmd(cmd, args);
+  const lines = (r.stdout || r.stderr || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return lines.find((l) => /version/i.test(l)) || lines[0] || 'unknown';
+}
+
+function collectProvenance(localTokPath, emitJson, ready) {
+  const tokDigest = sha256File(localTokPath);
+  const lowerDigest = sha256File(LOWER_BIN);
+  const stepperDigest = sha256File(STEPPER_BIN);
+  const gitRev = versionLine('git', ['-C', WORKSPACE, 'rev-parse', 'HEAD']);
+
+  // Compute exact model.safetensors size, full SHA-256, safetensors JSON header SHA-256, and remote GCC version
+  const remoteScript = `python3 -c '
+import hashlib, json, os, struct
+p = "${MODEL_DIR}/model.safetensors"
+st = os.stat(p)
+with open(p, "rb") as f:
+    hdr_len = struct.unpack("<Q", f.read(8))[0]
+    hdr_bytes = f.read(hdr_len)
+hdr_sha = hashlib.sha256(hdr_bytes).hexdigest()
+h = hashlib.sha256()
+with open(p, "rb") as f:
+    for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+        h.update(chunk)
+print(json.dumps({"bytes": st.st_size, "header_bytes": hdr_len, "header_sha256": hdr_sha, "full_sha256": h.hexdigest()}))
+'`;
+  const remoteModelRes = runCmd('ssh', [SPARK_HOST, remoteScript]);
+  assert(
+    remoteModelRes.status === 0,
+    `failed to collect remote model provenance on ${SPARK_HOST}: ${remoteModelRes.stderr}`
+  );
+  const modelDigest = JSON.parse(remoteModelRes.stdout.trim());
+  const sparkGccVer = versionLine('ssh', [SPARK_HOST, `${SPARK_GCC} --version`]);
+
+  return {
+    recorded_at_utc: new Date().toISOString(),
+    git_commit: gitRev,
+    host_cpu: os.cpus()[0]?.model || 'unknown',
+    host_arch: `${os.platform()}-${os.arch()}`,
+    gpu_host: SPARK_HOST,
+    gpu_device: ready.device,
+    model_dir: MODEL_DIR,
+    model_name: emitJson.model_name,
+    tokenizer_json: tokDigest,
+    model_safetensors: modelDigest,
+    tools: {
+      noble_gpu_lower: { path: LOWER_BIN, ...lowerDigest },
+      noble_stepper: { path: STEPPER_BIN, ...stepperDigest },
+      llvm_opt: versionLine(`${LLVM21_BIN}/opt`, ['--version']),
+      llvm_llc: versionLine(`${LLVM21_BIN}/llc`, ['--version']),
+      clang: versionLine(CLANG_BIN, ['--version']),
+      alive_tv: `${path.basename(path.dirname(path.dirname(ALIVE2_BIN)))} (${versionLine(ALIVE2_BIN, ['--version'])})`,
+      spark_gcc: sparkGccVer,
+    },
   };
 }
 
@@ -889,6 +1153,12 @@ async function main() {
   try {
     console.log(
       '=== GPU-HW-34: Hardware Tensor-Core BF16 mma.sync (B=64) + Batched B=16 Constrained Neural Superoptimization ==='
+    );
+
+    // 0. Audit self-check on measured-runtime winner selector (reproduces A(4 insts, 10 ns) vs B(6 insts, 1 ns))
+    const winnerSelfCheck = verifyWinnerSelectorSelfCheck();
+    console.log(
+      `  [0/5] Winner-selector self-check PASS (A(4 insts, 10ns) vs B(6 insts, 1ns) -> ${winnerSelfCheck.audit_counterexample_A_4inst_10ns_vs_B_6inst_1ns})`
     );
 
     // 1. Emit 20 PTX kernels + unified C runner via CLI subcommand (and check JSON mode!)
@@ -1026,16 +1296,32 @@ async function main() {
     );
 
     // 5. Part B: Batched B=16 Constrained SSA-MASK-01 Neural Superoptimization on GB10
+    const partBWallStartMs = performance.now();
     const b16Gen = await runBatchedB16Superopt(session, tokenizer);
     await session.close();
     session = null;
 
+    const verifyStartMs = performance.now();
     const superopt = verifyAndBenchmarkCandidates(tmpDir, b16Gen);
+    const verifyAndBenchMs = performance.now() - verifyStartMs;
+    const e2ePartBWallMs = performance.now() - partBWallStartMs;
+    const e2eVerifiedCandidatesPerSec = Number(
+      ((superopt.alive2_verified_count * 1000) / Math.max(1e-3, e2ePartBWallMs)).toFixed(3)
+    );
+
+    const provenance = collectProvenance(localTokPath, emitJson, ready);
+
     console.log(
       `  [5/5] Part B (Batched B=16 Constrained SSA-MASK-01 Neural Superoptimization):`
     );
     console.log(
-      `        GB10 B=16 batched decode:     ${b16Gen.total_lockstep_bpe_steps} lockstep steps, avg 1-launch 2D GPU mask=${b16Gen.avg_batched_gpu_mask_us}us, ${b16Gen.aggregate_constrained_tok_s} agg tok/s`
+      `        GPU kernel padded lanes:      ${b16Gen.gpu_lane_step_tok_s} tok/s (${b16Gen.total_lockstep_bpe_steps} lockstep steps x 16 = ${b16Gen.total_padded_lane_slots} slots, ${b16Gen.padding_lane_slots} padding, ${b16Gen.lane_utilization_pct}% util, avg mask=${b16Gen.avg_batched_gpu_mask_us}us)`
+    );
+    console.log(
+      `        Useful code tok/s:            ${b16Gen.useful_code_tok_s} tok/s (GPU step time only) | ${b16Gen.useful_code_tok_s_wall} tok/s (full decode wall=${b16Gen.decode_wall_ms}ms incl. host mask + SSH IPC)`
+    );
+    console.log(
+      `        E2E verified candidates/sec:  ${e2eVerifiedCandidatesPerSec} cand/s (${superopt.alive2_verified_count} Alive2-verified / ${(e2ePartBWallMs / 1000).toFixed(2)}s total wall incl. lowering, Alive2, & benchmarking)`
     );
     console.log(
       `        1st-try compilation:          ${superopt.compiled_first_try_count}/${superopt.total_candidates} passed lower-noble-ssa (100%)`
@@ -1044,21 +1330,49 @@ async function main() {
       `        Alive2 v21.0 formal equiv:    ${superopt.alive2_verified_count}/${superopt.total_candidates} PROVED equivalent (${superopt.unique_verified_algebraic_forms} distinct algebraic forms), ${superopt.alive2_rejected_count} rejected`
     );
     console.log(
-      `        Fastest verified winner:      ${superopt.winner.name} (${superopt.winner.benchmark.asm_inst_count} x86_64 insts, mca RThroughput=${superopt.winner.benchmark.mca_block_rthroughput}, live=${superopt.winner.benchmark.live_ns_per_call} ns/call)`
+      `        Fastest runtime winner:       ${superopt.fastest_runtime_winner.name} (median=${superopt.fastest_runtime_winner.benchmark.median_ns_per_call} ns/call, IQR=${superopt.fastest_runtime_winner.benchmark.iqr_ns_per_call} ns, ${superopt.fastest_runtime_winner.benchmark.asm_inst_count} insts, mca RThroughput=${superopt.fastest_runtime_winner.benchmark.mca_block_rthroughput})`
+    );
+    console.log(
+      `        Fewest x86_64 insts winner:   ${superopt.fewest_insts_winner.name} (${superopt.fewest_insts_winner.benchmark.asm_inst_count} insts, median=${superopt.fewest_insts_winner.benchmark.median_ns_per_call} ns/call, mca RThroughput=${superopt.fewest_insts_winner.benchmark.mca_block_rthroughput})`
+    );
+    console.log(
+      `        Best llvm-mca winner:         ${superopt.best_mca_winner.name} (mca RThroughput=${superopt.best_mca_winner.benchmark.mca_block_rthroughput}, cycles/100=${superopt.best_mca_winner.benchmark.mca_total_cycles_100_iters}, median=${superopt.best_mca_winner.benchmark.median_ns_per_call} ns/call)`
     );
     if (superopt.baseline_vs_winner) {
       const bv = superopt.baseline_vs_winner;
       console.log(
-        `        Superopt gain vs ref -O3:     ${bv.ref_asm_inst_count}->${bv.winner_asm_inst_count} insts (-${bv.asm_inst_reduction_pct}%), mca cycles ${bv.ref_mca_cycles_100}->${bv.winner_mca_cycles_100} (${bv.mca_cycle_speedup}x), live ${bv.ref_live_ns_per_call}->${bv.winner_live_ns_per_call} ns/call (${bv.live_speedup_vs_ref_o3}x)`
+        `        Ref -O3 vs winners:           insts ${bv.ref_asm_inst_count}->${bv.fewest_insts_winner_asm_inst_count} (-${bv.fewest_insts_reduction_pct}% fewest-insts), mca cycles ${bv.ref_mca_cycles_100}->${bv.best_mca_winner_cycles_100} (${bv.best_mca_cycle_speedup}x best-mca), live median ${bv.ref_median_ns_per_call}->${bv.fastest_runtime_winner_median_ns_per_call} ns/call (${bv.live_speedup_vs_ref_o3}x fastest-runtime)`
       );
     }
     console.log(
-      `        Winner noble-ssa/0:\n${superopt.winner.ssa_source.split('\n').map((l) => '          ' + l).join('\n')}`
+      `        Fastest-runtime noble-ssa/0:\n${superopt.fastest_runtime_winner.ssa_source.split('\n').map((l) => '          ' + l).join('\n')}`
     );
 
     const report = {
-      schema: 'noble-milestone-34/v1',
+      schema: 'noble-milestone-34/v2',
       status: 'pass',
+      provenance,
+      evidence_classification: {
+        proved: [
+          'Alive2 v21.0 bounded refinement (with --disable-poison-input --disable-undef-input) between lowered reference spec LLVM IR and each Alive2-verified acyclic candidate IR',
+          'Static affine buffer disjointness certificate (affine_check) and LLVM provenance audit on every lowered candidate',
+        ],
+        empirically_checked: [
+          'Winner-selector self-check reproducing A(4 insts, 10 ns) vs B(6 insts, 1 ns) -> selects B',
+          'Live x86_64 execution on 5 test vectors + 5 repeated timing trials (20M calls/trial, median & IQR) per distinct verified algebraic form',
+          'On-GPU SELFTEST_MMA and SELFTEST_MASK_BATCH unit checks on NVIDIA GB10',
+          'Part A B=64 Tensor-Core BF16 mma.sync vs B=1 20/20 token parity on streams 0 & 1 and step-0 65,536-logit cosine similarity vs CPU FP32',
+        ],
+        assumed: [
+          'Linux kernel, CUDA Driver API (libcuda.so), NVIDIA GB10 GPU microcode, and SSH transport integrity',
+          'LLVM 21 opt/llc x86_64 codegen soundness, Clang 21 linking, GCC 15.3 remote runner compilation, and CLOCK_MONOTONIC stability',
+        ],
+        untested: [
+          'Non-hinted zero-shot generalization (Part B prompts here explicitly suggest algebraic forms to test batched superopt ranking; see hw42c-neutral-ablation-receipt.json for strictly non-hinted unseen-task evaluation)',
+          'Long-horizon thermal throttling or multi-socket NUMA variance on x86_64 host timing',
+        ],
+      },
+      winner_selector_self_check: winnerSelfCheck,
       model_name: emitJson.model_name,
       device: ready.device,
       weights_bytes: ready.weights_bytes,
@@ -1072,15 +1386,36 @@ async function main() {
       },
       part_a_tensor_core_b64: partA,
       part_b_batched_superopt: {
+        prompting_disclosure:
+          'Part B uses 14 strategy-guided prompts + 2 open prompts for rwkv_poly to stress-test batched B=16 constrained superopt diversity and winner ranking. For strictly non-hinted generalization, see hw42c-neutral-ablation-receipt.json.',
         gpu_generation: {
           batch_size: b16Gen.batch_size,
           prompt_len_aligned: b16Gen.prompt_len_aligned,
           prefill_ms: b16Gen.prefill_ms,
+          gpu_decode_step_ms: b16Gen.gpu_decode_step_ms,
+          host_stepper_and_trie_ms: b16Gen.host_stepper_and_trie_ms,
+          decode_wall_ms: b16Gen.decode_wall_ms,
           total_lockstep_bpe_steps: b16Gen.total_lockstep_bpe_steps,
+          total_padded_lane_slots: b16Gen.total_padded_lane_slots,
           total_generated_bpe_tokens: b16Gen.total_generated_bpe_tokens,
+          padding_lane_slots: b16Gen.padding_lane_slots,
+          lane_utilization_pct: b16Gen.lane_utilization_pct,
           total_mask_overrides: b16Gen.total_mask_overrides,
           avg_batched_gpu_mask_us: b16Gen.avg_batched_gpu_mask_us,
-          aggregate_constrained_tok_s: b16Gen.aggregate_constrained_tok_s,
+          gpu_lane_step_tok_s: b16Gen.gpu_lane_step_tok_s,
+          gpu_lane_step_tok_s_note: b16Gen.gpu_lane_step_tok_s_note,
+          useful_code_tok_s: b16Gen.useful_code_tok_s,
+          useful_code_tok_s_note: b16Gen.useful_code_tok_s_note,
+          useful_code_tok_s_wall: b16Gen.useful_code_tok_s_wall,
+          useful_code_tok_s_wall_note: b16Gen.useful_code_tok_s_wall_note,
+        },
+        end_to_end_throughput: {
+          verify_and_bench_ms: Number(verifyAndBenchMs.toFixed(2)),
+          e2e_wall_ms: Number(e2ePartBWallMs.toFixed(2)),
+          alive2_verified_candidates: superopt.alive2_verified_count,
+          e2e_verified_candidates_per_sec: e2eVerifiedCandidatesPerSec,
+          e2e_verified_candidates_per_sec_note:
+            'Alive2-verified candidates divided by full wall-clock time (prefill + host SSA-MASK-01 + SSH IPC + GPU decode + lowering + Alive2 + opt/llc/mca + native x86_64 trials)',
         },
         superoptimization: superopt,
       },
@@ -1088,7 +1423,9 @@ async function main() {
 
     const outArgIdx = process.argv.indexOf('--out');
     if (outArgIdx >= 0 && process.argv[outArgIdx + 1]) {
-      fs.writeFileSync(process.argv[outArgIdx + 1], JSON.stringify(report, null, 2));
+      const outPath = process.argv[outArgIdx + 1];
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, JSON.stringify(report, null, 2) + '\n');
     }
     console.log('\n=== MILESTONE GPU-HW-34 PASSED ===');
     console.log(JSON.stringify(report, null, 2));

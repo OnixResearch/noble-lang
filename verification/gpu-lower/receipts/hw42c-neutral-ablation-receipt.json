@@ -1,0 +1,951 @@
+{
+  "schema": "noble-hw42c-neutral-ablation/v1",
+  "status": "pass",
+  "provenance": {
+    "recorded_at_utc": "2026-11-30T16:36:26.530Z",
+    "git_commit": "0684717989f006070e328a19510e4727f393ad03",
+    "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "host_arch": "linux-x64",
+    "gpu_host": "spark-e442",
+    "gpu_device": "NVIDIA GB10",
+    "model_dir": "/home/brittonr/rwkv-clm-data/models/hf/fla-hub/RWKV7-G1j-1.5B-20260831",
+    "model_name": "RWKV7-G1j-1.5B-20260831",
+    "tokenizer_json": {
+      "sha256": "1c0bc8e5f355de60a4587a1e9abb9aa4ef65508ff59641344e7f9f10f76feacf",
+      "bytes": 1580973
+    },
+    "model_safetensors": {
+      "bytes": 3054894936,
+      "header_bytes": 85840,
+      "header_sha256": "47aeb1b1c84dd43df029ec3189f4c8051b7cd6619a6937e5eb08cef76d678be4",
+      "full_sha256": "40b0d5b8be0c3f84d69881d3ac1ae7f33efea779400bb0fc14f4ea8f1d91ab82"
+    },
+    "tools": {
+      "noble_gpu_lower": {
+        "path": "/home/brittonr/.cargo-target/release/noble-gpu-lower",
+        "sha256": "1efe3f7510cf8286aad22577af5df5eb0fa0892478be386549f351b6e4c9a257",
+        "bytes": 4670656
+      },
+      "noble_stepper": {
+        "path": "/home/brittonr/.cargo-target/release/noble-stepper",
+        "sha256": "dbecc68788800f3de939cbef87fbbf38b00666c6e8236f9b35806365f2be527a",
+        "bytes": 1506808
+      },
+      "llvm_opt": "LLVM version 21.1.8",
+      "llvm_llc": "LLVM version 21.1.8",
+      "clang": "clang version 21.1.8",
+      "alive_tv": "cmd2szycwm1v9y3fd5qb9xbyzzjcq18a-compiler-lab-alive2-llvm21-913e1556032ee70a9ebf147b5a0c7e10086b7490 (LLVM version 21.1.8)",
+      "spark_gcc": "gcc (GCC) 15.3.0"
+    }
+  },
+  "methodology": {
+    "bpe_token_budget": 64,
+    "prompting_policy": "Strictly neutral mathematical specification ONLY. Zero algebraic rewrite hints, zero step-by-step instructions, zero solution templates. Identical prompt across all 3 LLM conditions.",
+    "loop_header_disclosure": "For loop tasks t4_bounded_sum and t5_buf_scale_bias, fnHeader opens the `iterate` block because `noble-stepper` SsaPrefixStepper operates inside a single straight-line or loop-body scope. All 4 conditions receive the exact same fnHeader and synthesize the body without hints.",
+    "constant_pool_policy": "Grammar constant pool per task is strictly {0, 1, 2} union {numeric literals literally appearing in the mathematical specification}. Zero algebraic-rewrite constants injected.",
+    "no_forced_failure_policy": "Unconstrained 1.5B RWKV-7 is evaluated identically and NEVER asserted to fail; every attempt, success, failure, and error class is retained verbatim."
+  },
+  "evidence_classification": {
+    "proved": [
+      "Alive2 v21.0 exact refinement (--disable-poison-input --disable-undef-input) on acyclic tasks t1_affine_shift, t2_diff_sq, t3_piecewise_abs, t6_poly_quad",
+      "Alive2 v21.0 bounded loop-unrolled refinement (--src-unroll=4 --tgt-unroll=4 on t4_bounded_sum; --src-unroll=2 --tgt-unroll=2 with noalias stripped + affine_check certificate on t5_buf_scale_bias)",
+      "Static affine disjointness certificate (affine_check) and LLVM provenance audit on every compiled candidate"
+    ],
+    "empirically_checked": [
+      "On-GPU SELFTEST_MASK unit test on NVIDIA GB10",
+      "Live x86_64 native execution parity on concrete test vectors for every compiled candidate",
+      "Wall-clock end-to-end timing and useful non-padding BPE token throughput on live GB10 and host x86_64"
+    ],
+    "assumed": [
+      "Linux kernel, CUDA Driver API (libcuda.so), NVIDIA GB10 microcode, SSH transport, GCC 15.3 remote runner build, LLVM 21 / Clang 21 backend soundness outside Alive2 scope"
+    ],
+    "untested": [
+      "Fine-tuned / RL-trained RWKV-7 models on noble-ssa/0 (this experiment evaluates pretrained zero-shot RWKV7-G1j-1.5B-20260831 with greedy argmax decoding only)",
+      "Sampling / best-of-N / search-guided neural decoding (each LLM condition runs single-sample greedy B=1 decoding under a 64-BPE-token budget)",
+      "Unbounded loop equivalence beyond Alive2 unroll bounds (unroll=4 on t4, unroll=2 on t5)"
+    ]
+  },
+  "selftest_mask": {
+    "event": "selftest_mask",
+    "passed": true,
+    "unmasked_id": 12345,
+    "unmasked_logit": 99,
+    "masked_id": 42,
+    "masked_logit": 5,
+    "disallowed_logit": -1e+30
+  },
+  "tasks": [
+    {
+      "id": "t1_affine_shift",
+      "fn_name": "t1_affine_shift",
+      "spec": "Compute (a + b * 12) * 1024 for 64-bit signed integers a, b.",
+      "fn_header": "fn t1_affine_shift(%a: i64, %b: i64) -> i64 {\n",
+      "prompt": "Language: noble-ssa/0\nSpecification: Compute (a + b * 12) * 1024 for 64-bit signed integers a, b.\nfn t1_affine_shift(%a: i64, %b: i64) -> i64 {\n",
+      "constants": [
+        "0",
+        "1",
+        "2",
+        "12",
+        "1024"
+      ],
+      "alive_flags": [],
+      "reference_ssa": "fn t1_affine_shift(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.mul %b, 12\n  %t1 = i64.add %a, %t0\n  %out = i64.mul %t1, 1024\n  ret %out\n}"
+    },
+    {
+      "id": "t2_diff_sq",
+      "fn_name": "t2_diff_sq",
+      "spec": "Compute (a + b) * (a - b) for 64-bit signed integers a, b.",
+      "fn_header": "fn t2_diff_sq(%a: i64, %b: i64) -> i64 {\n",
+      "prompt": "Language: noble-ssa/0\nSpecification: Compute (a + b) * (a - b) for 64-bit signed integers a, b.\nfn t2_diff_sq(%a: i64, %b: i64) -> i64 {\n",
+      "constants": [
+        "0",
+        "1",
+        "2"
+      ],
+      "alive_flags": [],
+      "reference_ssa": "fn t2_diff_sq(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.add %a, %b\n  %t1 = i64.sub %a, %b\n  %out = i64.mul %t0, %t1\n  ret %out\n}"
+    },
+    {
+      "id": "t3_piecewise_abs",
+      "fn_name": "t3_piecewise_abs",
+      "spec": "Compute if x < 0 then -x else x for 64-bit signed integer x.",
+      "fn_header": "fn t3_piecewise_abs(%x: i64) -> i64 {\n",
+      "prompt": "Language: noble-ssa/0\nSpecification: Compute if x < 0 then -x else x for 64-bit signed integer x.\nfn t3_piecewise_abs(%x: i64) -> i64 {\n",
+      "constants": [
+        "0",
+        "1",
+        "2"
+      ],
+      "alive_flags": [],
+      "reference_ssa": "fn t3_piecewise_abs(%x: i64) -> i64 {\n  %c = i64.lt %x, 0\n  %out = if %c {\n    %nx = i64.neg %x\n    yield %nx\n  } else {\n    yield %x\n  }\n  ret %out\n}"
+    },
+    {
+      "id": "t4_bounded_sum",
+      "fn_name": "t4_bounded_sum",
+      "spec": "Compute sum_{i=0}^{n-1} (i * 3 + 1) for 64-bit signed integer n.",
+      "fn_header": "fn t4_bounded_sum(%n: i64) -> i64 {\n  %out = iterate %n (%i, %acc = 0) {\n",
+      "prompt": "Language: noble-ssa/0\nSpecification: Compute sum_{i=0}^{n-1} (i * 3 + 1) for 64-bit signed integer n.\nfn t4_bounded_sum(%n: i64) -> i64 {\n  %out = iterate %n (%i, %acc = 0) {\n",
+      "constants": [
+        "0",
+        "1",
+        "2",
+        "3"
+      ],
+      "alive_flags": [
+        "--src-unroll=4",
+        "--tgt-unroll=4"
+      ],
+      "reference_ssa": "fn t4_bounded_sum(%n: i64) -> i64 {\n  %out = iterate %n (%i, %acc = 0) {\n    %t0 = i64.mul %i, 3\n    %t1 = i64.add %t0, 1\n    %next = i64.add %acc, %t1\n    yield %next\n  }\n  ret %out\n}"
+    },
+    {
+      "id": "t5_buf_scale_bias",
+      "fn_name": "t5_buf_scale_bias",
+      "spec": "For i in 0..n, update b0[i] = b0[i] * 5 + 3, then return n.",
+      "fn_header": "fn t5_buf_scale_bias(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n",
+      "prompt": "Language: noble-ssa/0\nSpecification: For i in 0..n, update b0[i] = b0[i] * 5 + 3, then return n.\nfn t5_buf_scale_bias(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n",
+      "constants": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "5"
+      ],
+      "alive_flags": [
+        "--src-unroll=2",
+        "--tgt-unroll=2"
+      ],
+      "reference_ssa": "fn t5_buf_scale_bias(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n    %x = buf.load %b0, %i\n    %t0 = i64.mul %x, 5\n    %t1 = i64.add %t0, 3\n    buf.store %b0, %i, %t1\n  }\n  ret %n\n}"
+    },
+    {
+      "id": "t6_poly_quad",
+      "fn_name": "t6_poly_quad",
+      "spec": "Compute x * x + 4 * x + 4 for 64-bit signed integer x.",
+      "fn_header": "fn t6_poly_quad(%x: i64) -> i64 {\n",
+      "prompt": "Language: noble-ssa/0\nSpecification: Compute x * x + 4 * x + 4 for 64-bit signed integer x.\nfn t6_poly_quad(%x: i64) -> i64 {\n",
+      "constants": [
+        "0",
+        "1",
+        "2",
+        "4"
+      ],
+      "alive_flags": [],
+      "reference_ssa": "fn t6_poly_quad(%x: i64) -> i64 {\n  %t0 = i64.mul %x, %x\n  %t1 = i64.mul %x, 4\n  %t2 = i64.add %t0, %t1\n  %out = i64.add %t2, 4\n  ret %out\n}"
+    }
+  ],
+  "condition_summaries": {
+    "unconstrained_rwkv7_1b5": {
+      "condition": "unconstrained_rwkv7_1b5",
+      "tasks_total": 6,
+      "compiled_ok_count": 0,
+      "compiled_ok_pct": 0,
+      "alive2_verified_count": 0,
+      "alive2_verified_pct": 0,
+      "fully_verified_count": 0,
+      "fully_verified_pct": 0,
+      "budget_exhausted_count": 4,
+      "error_class_counts": {
+        "E_BUDGET_EXHAUSTED_INCOMPLETE": 1,
+        "E_PARSE_SYNTAX": 4,
+        "E_SSA_REDEF": 1
+      },
+      "total_useful_bpe_tokens": 316,
+      "total_mask_overrides": 0,
+      "total_gpu_step_ms": 4958.86,
+      "useful_code_tok_s": 63.72,
+      "total_e2e_wall_ms": 11282.53,
+      "e2e_verified_programs_per_sec": 0
+    },
+    "syntax_only_rwkv7_1b5": {
+      "condition": "syntax_only_rwkv7_1b5",
+      "tasks_total": 6,
+      "compiled_ok_count": 0,
+      "compiled_ok_pct": 0,
+      "alive2_verified_count": 0,
+      "alive2_verified_pct": 0,
+      "fully_verified_count": 0,
+      "fully_verified_pct": 0,
+      "budget_exhausted_count": 5,
+      "error_class_counts": {
+        "E_SSA_REDEF": 5,
+        "E_TYPE_MISMATCH": 1
+      },
+      "total_useful_bpe_tokens": 342,
+      "total_mask_overrides": 61,
+      "total_gpu_step_ms": 5388.88,
+      "useful_code_tok_s": 63.46,
+      "total_e2e_wall_ms": 11851.74,
+      "e2e_verified_programs_per_sec": 0
+    },
+    "ssa_mask_01_rwkv7_1b5": {
+      "condition": "ssa_mask_01_rwkv7_1b5",
+      "tasks_total": 6,
+      "compiled_ok_count": 1,
+      "compiled_ok_pct": 16.7,
+      "alive2_verified_count": 0,
+      "alive2_verified_pct": 0,
+      "fully_verified_count": 0,
+      "fully_verified_pct": 0,
+      "budget_exhausted_count": 5,
+      "error_class_counts": {
+        "E_BUDGET_EXHAUSTED_INCOMPLETE": 5,
+        "E_SEMANTIC_MISMATCH": 1
+      },
+      "total_useful_bpe_tokens": 342,
+      "total_mask_overrides": 65,
+      "total_gpu_step_ms": 5381.54,
+      "useful_code_tok_s": 63.55,
+      "total_e2e_wall_ms": 23123.87,
+      "e2e_verified_programs_per_sec": 0
+    },
+    "enumerative_baseline": {
+      "condition": "enumerative_baseline",
+      "tasks_total": 6,
+      "compiled_ok_count": 6,
+      "compiled_ok_pct": 100,
+      "alive2_verified_count": 6,
+      "alive2_verified_pct": 100,
+      "fully_verified_count": 6,
+      "fully_verified_pct": 100,
+      "budget_exhausted_count": 0,
+      "error_class_counts": {
+        "NONE": 6
+      },
+      "total_useful_bpe_tokens": 0,
+      "total_mask_overrides": 0,
+      "total_gpu_step_ms": 0,
+      "useful_code_tok_s": null,
+      "total_e2e_wall_ms": 4972.99,
+      "e2e_verified_programs_per_sec": 1.207
+    }
+  },
+  "attempts": {
+    "unconstrained_rwkv7_1b5": [
+      {
+        "task_id": "t1_affine_shift",
+        "prompt_bpe_tokens": 57,
+        "generation": {
+          "condition": "unconstrained_rwkv7_1b5",
+          "prefill_ms": 828.75,
+          "gpu_step_ms": 1004.11,
+          "decode_wall_ms": 2069.77,
+          "bpe_token_count": 64,
+          "budget_exhausted": true,
+          "mask_overrides": 0,
+          "avg_gpu_mask_us": 0,
+          "useful_code_tok_s": 63.74,
+          "generated_body": "%tmp_0 = mul %a, %b\n%tmp_1 = add %tmp_0, %a\n%tmp_2 = mul %tmp_1, %b\n%tmp_3 = add %tmp_2, %a\n%tmp_4 = mul %tmp_3",
+          "full_ssa_source": "fn t1_affine_shift(%a: i64, %b: i64) -> i64 {\n%tmp_0 = mul %a, %b\n%tmp_1 = add %tmp_0, %a\n%tmp_2 = mul %tmp_1, %b\n%tmp_3 = add %tmp_2, %a\n%tmp_4 = mul %tmp_3"
+        },
+        "verification": {
+          "verify_ms": 4.53,
+          "compiled_ok": false,
+          "lower_error": "unexpected token in noble-ssa/0 block: None",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_BUDGET_EXHAUSTED_INCOMPLETE"
+        },
+        "e2e_wall_ms": 2074.3
+      },
+      {
+        "task_id": "t2_diff_sq",
+        "prompt_bpe_tokens": 58,
+        "generation": {
+          "condition": "unconstrained_rwkv7_1b5",
+          "prefill_ms": 840.37,
+          "gpu_step_ms": 549.18,
+          "decode_wall_ms": 1512.16,
+          "bpe_token_count": 35,
+          "budget_exhausted": false,
+          "mask_overrides": 0,
+          "avg_gpu_mask_us": 0,
+          "useful_code_tok_s": 63.73,
+          "generated_body": "let a = %a;\nlet b = %b;\nlet diff = a - b;\nlet sq = diff * diff;\nreturn sq;\n}",
+          "full_ssa_source": "fn t2_diff_sq(%a: i64, %b: i64) -> i64 {\nlet a = %a;\nlet b = %b;\nlet diff = a - b;\nlet sq = diff * diff;\nreturn sq;\n}"
+        },
+        "verification": {
+          "verify_ms": 5.11,
+          "compiled_ok": false,
+          "lower_error": "unexpected token in noble-ssa/0 block: Some(\"let\")",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_PARSE_SYNTAX"
+        },
+        "e2e_wall_ms": 1517.27
+      },
+      {
+        "task_id": "t3_piecewise_abs",
+        "prompt_bpe_tokens": 49,
+        "generation": {
+          "condition": "unconstrained_rwkv7_1b5",
+          "prefill_ms": 711.28,
+          "gpu_step_ms": 393.19,
+          "decode_wall_ms": 1194.78,
+          "bpe_token_count": 25,
+          "budget_exhausted": false,
+          "mask_overrides": 0,
+          "avg_gpu_mask_us": 0,
+          "useful_code_tok_s": 63.58,
+          "generated_body": "if %x < 0 {\nreturn -%x;\n} else {\nreturn %x;\n}\n}",
+          "full_ssa_source": "fn t3_piecewise_abs(%x: i64) -> i64 {\nif %x < 0 {\nreturn -%x;\n} else {\nreturn %x;\n}\n}"
+        },
+        "verification": {
+          "verify_ms": 4.8,
+          "compiled_ok": false,
+          "lower_error": "unexpected token in noble-ssa/0 block: Some(\"if\")",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_PARSE_SYNTAX"
+        },
+        "e2e_wall_ms": 1199.58
+      },
+      {
+        "task_id": "t4_bounded_sum",
+        "prompt_bpe_tokens": 72,
+        "generation": {
+          "condition": "unconstrained_rwkv7_1b5",
+          "prefill_ms": 1051.39,
+          "gpu_step_ms": 1005.14,
+          "decode_wall_ms": 2283.94,
+          "bpe_token_count": 64,
+          "budget_exhausted": true,
+          "mask_overrides": 0,
+          "avg_gpu_mask_us": 0,
+          "useful_code_tok_s": 63.67,
+          "generated_body": "%acc = add %acc, %i * 3 + 1;\n%i = add %i, 1;\n%n = sub %n, 1;\n%i = icmp eq %i, %n;\n%acc = icmp eq %acc, %n;\n%out =",
+          "full_ssa_source": "fn t4_bounded_sum(%n: i64) -> i64 {\n  %out = iterate %n (%i, %acc = 0) {\n%acc = add %acc, %i * 3 + 1;\n%i = add %i, 1;\n%n = sub %n, 1;\n%i = icmp eq %i, %n;\n%acc = icmp eq %acc, %n;\n%out ="
+        },
+        "verification": {
+          "verify_ms": 6.87,
+          "compiled_ok": false,
+          "lower_error": "E_SSA_REDEF: SSA value `%acc` already defined (single assignment only — no shadowing or mutation!)",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_SSA_REDEF"
+        },
+        "e2e_wall_ms": 2290.81
+      },
+      {
+        "task_id": "t5_buf_scale_bias",
+        "prompt_bpe_tokens": 74,
+        "generation": {
+          "condition": "unconstrained_rwkv7_1b5",
+          "prefill_ms": 1070.78,
+          "gpu_step_ms": 1003.54,
+          "decode_wall_ms": 2293.15,
+          "bpe_token_count": 64,
+          "budget_exhausted": true,
+          "mask_overrides": 0,
+          "avg_gpu_mask_us": 0,
+          "useful_code_tok_s": 63.77,
+          "generated_body": "#   if %i == 0\n#     %b0[%i] = %b0[%i] * 5 + 3\n#   else\n#     %b0[%i] = %b0[%i] * 5 + 3\n#   endif\n# }\n  return",
+          "full_ssa_source": "fn t5_buf_scale_bias(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n#   if %i == 0\n#     %b0[%i] = %b0[%i] * 5 + 3\n#   else\n#     %b0[%i] = %b0[%i] * 5 + 3\n#   endif\n# }\n  return"
+        },
+        "verification": {
+          "verify_ms": 5.15,
+          "compiled_ok": false,
+          "lower_error": "unexpected token in noble-ssa/0 block: Some(\"return\")",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_PARSE_SYNTAX"
+        },
+        "e2e_wall_ms": 2298.3
+      },
+      {
+        "task_id": "t6_poly_quad",
+        "prompt_bpe_tokens": 48,
+        "generation": {
+          "condition": "unconstrained_rwkv7_1b5",
+          "prefill_ms": 696.44,
+          "gpu_step_ms": 1003.7,
+          "decode_wall_ms": 1897.12,
+          "bpe_token_count": 64,
+          "budget_exhausted": true,
+          "mask_overrides": 0,
+          "avg_gpu_mask_us": 0,
+          "useful_code_tok_s": 63.76,
+          "generated_body": "let mut result = 0;\nresult = result + 4 * x;\nresult = result + 4 * x;\nresult = result + 4 * x;\nresult = result + 4 * x;\nresult = result + 4 * x;\nresult = result + 4 * x;\nresult = result",
+          "full_ssa_source": "fn t6_poly_quad(%x: i64) -> i64 {\nlet mut result = 0;\nresult = result + 4 * x;\nresult = result + 4 * x;\nresult = result + 4 * x;\nresult = result + 4 * x;\nresult = result + 4 * x;\nresult = result + 4 * x;\nresult = result"
+        },
+        "verification": {
+          "verify_ms": 5.15,
+          "compiled_ok": false,
+          "lower_error": "unexpected token in noble-ssa/0 block: Some(\"let\")",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_PARSE_SYNTAX"
+        },
+        "e2e_wall_ms": 1902.27
+      }
+    ],
+    "syntax_only_rwkv7_1b5": [
+      {
+        "task_id": "t1_affine_shift",
+        "prompt_bpe_tokens": 57,
+        "generation": {
+          "condition": "syntax_only_rwkv7_1b5",
+          "prefill_ms": 823.52,
+          "gpu_step_ms": 1006.26,
+          "decode_wall_ms": 2063.33,
+          "bpe_token_count": 64,
+          "grammar_token_count": 20,
+          "budget_exhausted": true,
+          "mask_overrides": 8,
+          "avg_gpu_mask_us": 45.2,
+          "useful_code_tok_s": 63.6,
+          "generated_body": "  %t1 = i64.mul %a, %b\n  %t2 = i64.add %t1, %a\n  %t3 = i64.mul %t2, %b\n  %t3 = i64.add %t3, %a\n  ",
+          "full_ssa_source": "fn t1_affine_shift(%a: i64, %b: i64) -> i64 {\n  %t1 = i64.mul %a, %b\n  %t2 = i64.add %t1, %a\n  %t3 = i64.mul %t2, %b\n  %t3 = i64.add %t3, %a\n  "
+        },
+        "verification": {
+          "verify_ms": 4.8,
+          "compiled_ok": false,
+          "lower_error": "E_SSA_REDEF: SSA value `%t3` already defined (single assignment only — no shadowing or mutation!)",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_SSA_REDEF"
+        },
+        "e2e_wall_ms": 2068.13
+      },
+      {
+        "task_id": "t2_diff_sq",
+        "prompt_bpe_tokens": 58,
+        "generation": {
+          "condition": "syntax_only_rwkv7_1b5",
+          "prefill_ms": 838.33,
+          "gpu_step_ms": 1013.7,
+          "decode_wall_ms": 2071.33,
+          "bpe_token_count": 64,
+          "grammar_token_count": 19,
+          "budget_exhausted": true,
+          "mask_overrides": 10,
+          "avg_gpu_mask_us": 46,
+          "useful_code_tok_s": 63.14,
+          "generated_body": "  %t1 = i64.sub %a, %b\n  %t2 = i64.mul %t1, %t1\n  %t3 = i64.neg %t2\n  %t3 = i64.add %t3, %t2\n  %",
+          "full_ssa_source": "fn t2_diff_sq(%a: i64, %b: i64) -> i64 {\n  %t1 = i64.sub %a, %b\n  %t2 = i64.mul %t1, %t1\n  %t3 = i64.neg %t2\n  %t3 = i64.add %t3, %t2\n  %"
+        },
+        "verification": {
+          "verify_ms": 5.37,
+          "compiled_ok": false,
+          "lower_error": "E_SSA_REDEF: SSA value `%t3` already defined (single assignment only — no shadowing or mutation!)",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_SSA_REDEF"
+        },
+        "e2e_wall_ms": 2076.7
+      },
+      {
+        "task_id": "t3_piecewise_abs",
+        "prompt_bpe_tokens": 49,
+        "generation": {
+          "condition": "syntax_only_rwkv7_1b5",
+          "prefill_ms": 708.51,
+          "gpu_step_ms": 1007.87,
+          "decode_wall_ms": 1976.92,
+          "bpe_token_count": 64,
+          "grammar_token_count": 20,
+          "budget_exhausted": true,
+          "mask_overrides": 15,
+          "avg_gpu_mask_us": 47.9,
+          "useful_code_tok_s": 63.5,
+          "generated_body": "  %t1 = i64.neg %x\n  %t2 = i64.add %t1, %x\n  %t3 = i64.neg %t2\n  %t3 = i64.add %t3, %x\n  %t3 = i64",
+          "full_ssa_source": "fn t3_piecewise_abs(%x: i64) -> i64 {\n  %t1 = i64.neg %x\n  %t2 = i64.add %t1, %x\n  %t3 = i64.neg %t2\n  %t3 = i64.add %t3, %x\n  %t3 = i64"
+        },
+        "verification": {
+          "verify_ms": 5.71,
+          "compiled_ok": false,
+          "lower_error": "E_SSA_REDEF: SSA value `%t3` already defined (single assignment only — no shadowing or mutation!)",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_SSA_REDEF"
+        },
+        "e2e_wall_ms": 1982.63
+      },
+      {
+        "task_id": "t4_bounded_sum",
+        "prompt_bpe_tokens": 72,
+        "generation": {
+          "condition": "syntax_only_rwkv7_1b5",
+          "prefill_ms": 1039.38,
+          "gpu_step_ms": 1006.35,
+          "decode_wall_ms": 2275.76,
+          "bpe_token_count": 64,
+          "grammar_token_count": 23,
+          "budget_exhausted": true,
+          "mask_overrides": 9,
+          "avg_gpu_mask_us": 45.2,
+          "useful_code_tok_s": 63.6,
+          "generated_body": "    %i = i64.add %i, 1\n    %acc = i64.add %acc, %i\n    %i = i64.add %i, 1\n    %acc = i64.add %acc, %i\n    %i = i64.add %i",
+          "full_ssa_source": "fn t4_bounded_sum(%n: i64) -> i64 {\n  %out = iterate %n (%i, %acc = 0) {\n    %i = i64.add %i, 1\n    %acc = i64.add %acc, %i\n    %i = i64.add %i, 1\n    %acc = i64.add %acc, %i\n    %i = i64.add %i"
+        },
+        "verification": {
+          "verify_ms": 5.13,
+          "compiled_ok": false,
+          "lower_error": "E_SSA_REDEF: SSA value `%i` already defined (single assignment only — no shadowing or mutation!)",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_SSA_REDEF"
+        },
+        "e2e_wall_ms": 2280.89
+      },
+      {
+        "task_id": "t5_buf_scale_bias",
+        "prompt_bpe_tokens": 74,
+        "generation": {
+          "condition": "syntax_only_rwkv7_1b5",
+          "prefill_ms": 1069.56,
+          "gpu_step_ms": 346.83,
+          "decode_wall_ms": 1495.28,
+          "bpe_token_count": 22,
+          "grammar_token_count": 6,
+          "budget_exhausted": false,
+          "mask_overrides": 8,
+          "avg_gpu_mask_us": 45,
+          "useful_code_tok_s": 63.43,
+          "generated_body": "    buf.store %i, %b0, %i\n  }\n  ret %n\n}",
+          "full_ssa_source": "fn t5_buf_scale_bias(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n    buf.store %i, %b0, %i\n  }\n  ret %n\n}\n"
+        },
+        "verification": {
+          "verify_ms": 5.49,
+          "compiled_ok": false,
+          "lower_error": "unknown buffer `%i`",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_TYPE_MISMATCH"
+        },
+        "e2e_wall_ms": 1500.77
+      },
+      {
+        "task_id": "t6_poly_quad",
+        "prompt_bpe_tokens": 48,
+        "generation": {
+          "condition": "syntax_only_rwkv7_1b5",
+          "prefill_ms": 694.2,
+          "gpu_step_ms": 1007.87,
+          "decode_wall_ms": 1937.45,
+          "bpe_token_count": 64,
+          "grammar_token_count": 20,
+          "budget_exhausted": true,
+          "mask_overrides": 11,
+          "avg_gpu_mask_us": 45.4,
+          "useful_code_tok_s": 63.5,
+          "generated_body": "  %t1 = i64.mul %x, %x\n  %t2 = i64.add %t1, %x\n  %t3 = i64.add %t2, 4\n  %t3 = i64.add %t3, 4\n  %t",
+          "full_ssa_source": "fn t6_poly_quad(%x: i64) -> i64 {\n  %t1 = i64.mul %x, %x\n  %t2 = i64.add %t1, %x\n  %t3 = i64.add %t2, 4\n  %t3 = i64.add %t3, 4\n  %t"
+        },
+        "verification": {
+          "verify_ms": 5.17,
+          "compiled_ok": false,
+          "lower_error": "E_SSA_REDEF: SSA value `%t3` already defined (single assignment only — no shadowing or mutation!)",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_SSA_REDEF"
+        },
+        "e2e_wall_ms": 1942.62
+      }
+    ],
+    "ssa_mask_01_rwkv7_1b5": [
+      {
+        "task_id": "t1_affine_shift",
+        "prompt_bpe_tokens": 57,
+        "generation": {
+          "condition": "ssa_mask_01_rwkv7_1b5",
+          "prefill_ms": 823.69,
+          "gpu_step_ms": 1006.2,
+          "host_stepper_ms": 90.99,
+          "decode_wall_ms": 2161.71,
+          "bpe_token_count": 64,
+          "grammar_token_count": 20,
+          "budget_exhausted": true,
+          "mask_overrides": 8,
+          "avg_gpu_mask_us": 46,
+          "useful_code_tok_s": 63.61,
+          "generated_body": "  %t1 = i64.mul %a, %b\n  %t2 = i64.add %t1, %a\n  %t3 = i64.mul %t2, %b\n  %t0 = i64.add %t3, %t2\n",
+          "full_ssa_source": "fn t1_affine_shift(%a: i64, %b: i64) -> i64 {\n  %t1 = i64.mul %a, %b\n  %t2 = i64.add %t1, %a\n  %t3 = i64.mul %t2, %b\n  %t0 = i64.add %t3, %t2\n"
+        },
+        "verification": {
+          "verify_ms": 4.76,
+          "compiled_ok": false,
+          "lower_error": "unexpected token in noble-ssa/0 block: None",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_BUDGET_EXHAUSTED_INCOMPLETE"
+        },
+        "e2e_wall_ms": 2166.47
+      },
+      {
+        "task_id": "t2_diff_sq",
+        "prompt_bpe_tokens": 58,
+        "generation": {
+          "condition": "ssa_mask_01_rwkv7_1b5",
+          "prefill_ms": 840.41,
+          "gpu_step_ms": 1007.49,
+          "host_stepper_ms": 88.6,
+          "decode_wall_ms": 2168.02,
+          "bpe_token_count": 64,
+          "grammar_token_count": 19,
+          "budget_exhausted": true,
+          "mask_overrides": 11,
+          "avg_gpu_mask_us": 45.7,
+          "useful_code_tok_s": 63.52,
+          "generated_body": "  %t1 = i64.sub %a, %b\n  %t2 = i64.mul %t1, %t1\n  %t3 = i64.neg %t2\n  %t0 = i64.add %t3, %t2\n  %",
+          "full_ssa_source": "fn t2_diff_sq(%a: i64, %b: i64) -> i64 {\n  %t1 = i64.sub %a, %b\n  %t2 = i64.mul %t1, %t1\n  %t3 = i64.neg %t2\n  %t0 = i64.add %t3, %t2\n  %"
+        },
+        "verification": {
+          "verify_ms": 4.74,
+          "compiled_ok": false,
+          "lower_error": "unexpected end of noble-ssa/0 input",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_BUDGET_EXHAUSTED_INCOMPLETE"
+        },
+        "e2e_wall_ms": 2172.76
+      },
+      {
+        "task_id": "t3_piecewise_abs",
+        "prompt_bpe_tokens": 49,
+        "generation": {
+          "condition": "ssa_mask_01_rwkv7_1b5",
+          "prefill_ms": 709.19,
+          "gpu_step_ms": 1006.39,
+          "host_stepper_ms": 96.7,
+          "decode_wall_ms": 2031.07,
+          "bpe_token_count": 64,
+          "grammar_token_count": 20,
+          "budget_exhausted": true,
+          "mask_overrides": 15,
+          "avg_gpu_mask_us": 45.8,
+          "useful_code_tok_s": 63.59,
+          "generated_body": "  %t1 = i64.neg %x\n  %t2 = i64.add %t1, %x\n  %t3 = i64.neg %t2\n  %t0 = i64.add %t3, %x\n  %out = i64.",
+          "full_ssa_source": "fn t3_piecewise_abs(%x: i64) -> i64 {\n  %t1 = i64.neg %x\n  %t2 = i64.add %t1, %x\n  %t3 = i64.neg %t2\n  %t0 = i64.add %t3, %x\n  %out = i64."
+        },
+        "verification": {
+          "verify_ms": 5.39,
+          "compiled_ok": false,
+          "lower_error": "unexpected end of noble-ssa/0 input",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_BUDGET_EXHAUSTED_INCOMPLETE"
+        },
+        "e2e_wall_ms": 2036.46
+      },
+      {
+        "task_id": "t4_bounded_sum",
+        "prompt_bpe_tokens": 72,
+        "generation": {
+          "condition": "ssa_mask_01_rwkv7_1b5",
+          "prefill_ms": 1039.55,
+          "gpu_step_ms": 1008.19,
+          "host_stepper_ms": 95.01,
+          "decode_wall_ms": 2366.39,
+          "bpe_token_count": 64,
+          "grammar_token_count": 21,
+          "budget_exhausted": true,
+          "mask_overrides": 9,
+          "avg_gpu_mask_us": 45.2,
+          "useful_code_tok_s": 63.48,
+          "generated_body": "    %t1 = i64.add %acc, %i\n    %t2 = i64.mul %i, 3\n    %t3 = i64.add %t2, 1\n    %t0 = i64.add %t1, %t3\n    %next",
+          "full_ssa_source": "fn t4_bounded_sum(%n: i64) -> i64 {\n  %out = iterate %n (%i, %acc = 0) {\n    %t1 = i64.add %acc, %i\n    %t2 = i64.mul %i, 3\n    %t3 = i64.add %t2, 1\n    %t0 = i64.add %t1, %t3\n    %next"
+        },
+        "verification": {
+          "verify_ms": 4.4,
+          "compiled_ok": false,
+          "lower_error": "unexpected end of noble-ssa/0 input",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_BUDGET_EXHAUSTED_INCOMPLETE"
+        },
+        "e2e_wall_ms": 2370.79
+      },
+      {
+        "task_id": "t5_buf_scale_bias",
+        "prompt_bpe_tokens": 74,
+        "generation": {
+          "condition": "ssa_mask_01_rwkv7_1b5",
+          "prefill_ms": 1070.01,
+          "gpu_step_ms": 347.19,
+          "host_stepper_ms": 30.11,
+          "decode_wall_ms": 1526.03,
+          "bpe_token_count": 22,
+          "grammar_token_count": 6,
+          "budget_exhausted": false,
+          "mask_overrides": 10,
+          "avg_gpu_mask_us": 45.3,
+          "useful_code_tok_s": 63.37,
+          "generated_body": "    buf.store %b0, %i, %i\n  }\n  ret %n\n}",
+          "full_ssa_source": "fn t5_buf_scale_bias(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n    buf.store %b0, %i, %i\n  }\n  ret %n\n}\n"
+        },
+        "verification": {
+          "verify_ms": 10834.28,
+          "compiled_ok": true,
+          "lower_error": null,
+          "alpha_normalized_blake3": "65ac6afd76226eed2e27c814c00fb60942344afc35cb9994b238c281d39ef6fb",
+          "affine_ok": true,
+          "llvm_audit_ok": true,
+          "alive2_verdict": "failed_or_timeout: ----------------------------------------\ndefine i64 @t5_buf_scale_bias(ptr noundef align(8) %buf_0, i64 %in_0) {\nentry:\n  br label %iter_hdr",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "native_error": "buf mismatch 1[0]: got=0 exp=3\n",
+          "error_class": "E_SEMANTIC_MISMATCH"
+        },
+        "e2e_wall_ms": 12360.31
+      },
+      {
+        "task_id": "t6_poly_quad",
+        "prompt_bpe_tokens": 48,
+        "generation": {
+          "condition": "ssa_mask_01_rwkv7_1b5",
+          "prefill_ms": 693.52,
+          "gpu_step_ms": 1006.08,
+          "host_stepper_ms": 90.45,
+          "decode_wall_ms": 2012.47,
+          "bpe_token_count": 64,
+          "grammar_token_count": 21,
+          "budget_exhausted": true,
+          "mask_overrides": 12,
+          "avg_gpu_mask_us": 44.9,
+          "useful_code_tok_s": 63.61,
+          "generated_body": "  %t1 = i64.mul %x, %x\n  %t2 = i64.add %t1, %x\n  %t3 = i64.add %t2, 4\n  %t0 = i64.add %t3, 4\n  %out",
+          "full_ssa_source": "fn t6_poly_quad(%x: i64) -> i64 {\n  %t1 = i64.mul %x, %x\n  %t2 = i64.add %t1, %x\n  %t3 = i64.add %t2, 4\n  %t0 = i64.add %t3, 4\n  %out"
+        },
+        "verification": {
+          "verify_ms": 4.61,
+          "compiled_ok": false,
+          "lower_error": "unexpected end of noble-ssa/0 input",
+          "affine_ok": false,
+          "llvm_audit_ok": false,
+          "alive2_verdict": "not_run_compile_failed",
+          "alive2_equivalent": false,
+          "native_exec_verified": false,
+          "error_class": "E_BUDGET_EXHAUSTED_INCOMPLETE"
+        },
+        "e2e_wall_ms": 2017.08
+      }
+    ],
+    "enumerative_baseline": [
+      {
+        "task_id": "t1_affine_shift",
+        "enumeration": {
+          "expressions_enumerated": 83892,
+          "unique_oe_classes": 35325,
+          "alive2_checks": 1,
+          "full_ssa_source": "fn t1_affine_shift(%a: i64, %b: i64) -> i64 {\n  %e0 = i64.mul %b, 12\n  %e1 = i64.add %a, %e0\n  %e2 = i64.mul 1024, %e1\n  ret %e2\n}\n"
+        },
+        "verification": {
+          "verify_ms": 543.55,
+          "compiled_ok": true,
+          "lower_error": null,
+          "alpha_normalized_blake3": "93f12ff77abc2a01b6c48b56f9a9682013f20819816b422fa96d3806ec0b95b7",
+          "affine_ok": true,
+          "llvm_audit_ok": true,
+          "alive2_verdict": "proved_exact_acyclic",
+          "alive2_equivalent": true,
+          "native_exec_verified": true,
+          "native_error": null,
+          "error_class": "NONE"
+        },
+        "e2e_wall_ms": 1054.74
+      },
+      {
+        "task_id": "t2_diff_sq",
+        "enumeration": {
+          "expressions_enumerated": 30463,
+          "unique_oe_classes": 12322,
+          "alive2_checks": 1,
+          "full_ssa_source": "fn t2_diff_sq(%a: i64, %b: i64) -> i64 {\n  %e0 = i64.mul %a, %a\n  %e1 = i64.mul %b, %b\n  %e2 = i64.sub %e0, %e1\n  ret %e2\n}\n"
+        },
+        "verification": {
+          "verify_ms": 547.66,
+          "compiled_ok": true,
+          "lower_error": null,
+          "alpha_normalized_blake3": "9afe6286328fa5395939c2602b1fa57f8ea495428563630c26798754f6e7af15",
+          "affine_ok": true,
+          "llvm_audit_ok": true,
+          "alive2_verdict": "proved_exact_acyclic",
+          "alive2_equivalent": true,
+          "native_exec_verified": true,
+          "native_error": null,
+          "error_class": "NONE"
+        },
+        "e2e_wall_ms": 710.9
+      },
+      {
+        "task_id": "t3_piecewise_abs",
+        "enumeration": {
+          "expressions_enumerated": 23526,
+          "unique_oe_classes": 9727,
+          "alive2_checks": 1,
+          "full_ssa_source": "fn t3_piecewise_abs(%x: i64) -> i64 {\n  %e0 = i64.lt %x, 0\n  %e1 = i64.mul 2, %e0\n  %e2 = i64.mul %x, %e1\n  %e3 = i64.sub %x, %e2\n  ret %e3\n}\n"
+        },
+        "verification": {
+          "verify_ms": 676.62,
+          "compiled_ok": true,
+          "lower_error": null,
+          "alpha_normalized_blake3": "8b2082d87d52535624f3a7264fda77c3e1b50afee17e35fea3abffcc33d19b7b",
+          "affine_ok": true,
+          "llvm_audit_ok": true,
+          "alive2_verdict": "proved_exact_acyclic",
+          "alive2_equivalent": true,
+          "native_exec_verified": true,
+          "native_error": null,
+          "error_class": "NONE"
+        },
+        "e2e_wall_ms": 860.84
+      },
+      {
+        "task_id": "t4_bounded_sum",
+        "enumeration": {
+          "expressions_enumerated": 51063,
+          "unique_oe_classes": 30132,
+          "alive2_checks": 1,
+          "full_ssa_source": "fn t4_bounded_sum(%n: i64) -> i64 {\n  %out = iterate %n (%i, %acc = 0) {\n    %e0 = i64.mul %i, 3\n    %e1 = i64.add 1, %e0\n    %e2 = i64.add %acc, %e1\n    yield %e2\n  }\n  ret %out\n}\n"
+        },
+        "verification": {
+          "verify_ms": 664.1,
+          "compiled_ok": true,
+          "lower_error": null,
+          "alpha_normalized_blake3": "c23cdbf8f02e6e317ace8e01bcc5acfd9c31c7839fcd7e78c7e0803e1683948b",
+          "affine_ok": true,
+          "llvm_audit_ok": true,
+          "alive2_verdict": "proved_bounded_unroll",
+          "alive2_equivalent": true,
+          "native_exec_verified": true,
+          "native_error": null,
+          "error_class": "NONE"
+        },
+        "e2e_wall_ms": 987.81
+      },
+      {
+        "task_id": "t5_buf_scale_bias",
+        "enumeration": {
+          "expressions_enumerated": 5038,
+          "unique_oe_classes": 2462,
+          "alive2_checks": 1,
+          "full_ssa_source": "fn t5_buf_scale_bias(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n    %x = buf.load %b0, %i\n    %e0 = i64.mul %x, 5\n    %e1 = i64.add 3, %e0\n    buf.store %b0, %i, %e1\n  }\n  ret %n\n}\n"
+        },
+        "verification": {
+          "verify_ms": 740.25,
+          "compiled_ok": true,
+          "lower_error": null,
+          "alpha_normalized_blake3": "5aed7595c6bb841ddce112b6ee24588358d6b331ca6b2492a5e31518f3218699",
+          "affine_ok": true,
+          "llvm_audit_ok": true,
+          "alive2_verdict": "proved_bounded_unroll",
+          "alive2_equivalent": true,
+          "native_exec_verified": true,
+          "native_error": null,
+          "error_class": "NONE"
+        },
+        "e2e_wall_ms": 774.68
+      },
+      {
+        "task_id": "t6_poly_quad",
+        "enumeration": {
+          "expressions_enumerated": 14384,
+          "unique_oe_classes": 5482,
+          "alive2_checks": 1,
+          "full_ssa_source": "fn t6_poly_quad(%x: i64) -> i64 {\n  %e0 = i64.add %x, 4\n  %e1 = i64.mul %x, %e0\n  %e2 = i64.add 4, %e1\n  ret %e2\n}\n"
+        },
+        "verification": {
+          "verify_ms": 508.08,
+          "compiled_ok": true,
+          "lower_error": null,
+          "alpha_normalized_blake3": "04d32bb18cdfd7f85dca15f448334283037488e938b3bd5cc3e285d10375b6f2",
+          "affine_ok": true,
+          "llvm_audit_ok": true,
+          "alive2_verdict": "proved_exact_acyclic",
+          "alive2_equivalent": true,
+          "native_exec_verified": true,
+          "native_error": null,
+          "error_class": "NONE"
+        },
+        "e2e_wall_ms": 584.02
+      }
+    ]
+  }
+}
