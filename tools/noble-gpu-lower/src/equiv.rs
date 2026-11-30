@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{blake3_domain, EggExpr, GraphProfile, NGraph, NodeOp};
@@ -13,7 +15,7 @@ pub enum InputRelation {
     BoundedInputError { max_input_abs_error: f64 },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct F32InputBound {
     pub slot: usize,
     pub min_val: f64,
@@ -26,9 +28,187 @@ pub struct F32ErrorCertificate {
     pub graph_name: String,
     pub source_blake3: String,
     pub input_relation: InputRelation,
+    pub input_bounds: Vec<F32InputBound>,
     pub max_output_magnitude: f64,
+    pub max_output_magnitude_f64_hex: String,
     pub max_abs_rounding_error: f64,
+    pub max_abs_rounding_error_f64_hex: String,
     pub certificate_blake3: String,
+}
+
+fn canonical_f64(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+fn canonical_f64_bits(v: f64) -> u64 {
+    canonical_f64(v).to_bits()
+}
+
+/// Validates and canonicalizes input bounds (sorted by `slot`, `-0.0` normalized to `+0.0`,
+/// rejecting non-finite, inverted, or duplicate slot bounds).
+pub fn canonicalize_f32_input_bounds(
+    bounds: &[F32InputBound],
+) -> Result<Vec<F32InputBound>, String> {
+    let mut by_slot: BTreeMap<usize, F32InputBound> = BTreeMap::new();
+    for b in bounds {
+        if !b.min_val.is_finite() || !b.max_val.is_finite() || b.min_val > b.max_val {
+            return Err(format!(
+                "NGRAPH-ERR-01 refusal: invalid bound on input {}",
+                b.slot
+            ));
+        }
+        let canon = F32InputBound {
+            slot: b.slot,
+            min_val: canonical_f64(b.min_val),
+            max_val: canonical_f64(b.max_val),
+        };
+        if by_slot.insert(b.slot, canon).is_some() {
+            return Err(format!(
+                "NGRAPH-ERR-01 refusal: duplicate bound for input {}",
+                b.slot
+            ));
+        }
+    }
+    Ok(by_slot.into_values().collect())
+}
+
+fn encode_input_relation_canonical(rel: &InputRelation) -> Result<String, String> {
+    match *rel {
+        InputRelation::ExactDyadic => Ok("exact-dyadic".to_string()),
+        InputRelation::BoundedInputError {
+            max_input_abs_error,
+        } => {
+            if !(max_input_abs_error >= 0.0 && max_input_abs_error.is_finite()) {
+                return Err("NGRAPH-ERR-01 refusal: invalid max_input_abs_error".to_string());
+            }
+            Ok(format!(
+                "bounded-input-error:{:016x}",
+                canonical_f64_bits(max_input_abs_error)
+            ))
+        }
+    }
+}
+
+fn encode_bounds_canonical(bounds: &[F32InputBound]) -> String {
+    bounds
+        .iter()
+        .map(|b| {
+            format!(
+                "{}:{:016x}:{:016x}",
+                b.slot,
+                canonical_f64_bits(b.min_val),
+                canonical_f64_bits(b.max_val)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Computes a canonical domain digest over `(input_relation, input_bounds)` using exact IEEE-754
+/// bit patterns (after normalizing `-0.0` to `+0.0`).
+pub fn f32_domain_blake3(
+    input_relation: &InputRelation,
+    input_bounds: &[F32InputBound],
+) -> Result<String, String> {
+    let rel_enc = encode_input_relation_canonical(input_relation)?;
+    let canon_bounds = canonicalize_f32_input_bounds(input_bounds)?;
+    let payload = format!(
+        "f32-domain/v1|{}|{}",
+        rel_enc,
+        encode_bounds_canonical(&canon_bounds)
+    );
+    Ok(blake3_domain("noble-f32-domain/v1", payload.as_bytes()))
+}
+
+pub fn compute_f32_certificate_blake3(
+    graph_name: &str,
+    source_blake3: &str,
+    input_relation: &InputRelation,
+    canonical_bounds: &[F32InputBound],
+    max_output_magnitude_f64_hex: &str,
+    max_abs_rounding_error_f64_hex: &str,
+) -> Result<String, String> {
+    let rel_enc = encode_input_relation_canonical(input_relation)?;
+    let bounds_enc = encode_bounds_canonical(canonical_bounds);
+    let payload = format!(
+        "ngraph-err-01|{}|{}|{}|{}|{}|{}",
+        graph_name,
+        source_blake3,
+        rel_enc,
+        bounds_enc,
+        max_output_magnitude_f64_hex,
+        max_abs_rounding_error_f64_hex
+    );
+    Ok(blake3_domain("noble-ngraph-err01/v1", payload.as_bytes()))
+}
+
+fn verify_f64_matches_hex_bits(label: &str, val: f64, hex: &str) -> Result<(), String> {
+    if !val.is_finite() {
+        return Err(format!("E_NONFINITE_CERT: non-finite {label}"));
+    }
+    if hex.len() != 16 {
+        return Err(format!("malformed {label}_f64_hex `{hex}`"));
+    }
+    let exact_bits = u64::from_str_radix(hex, 16)
+        .map_err(|_| format!("invalid hex in {label}_f64_hex `{hex}`"))?;
+    let exact_val = f64::from_bits(exact_bits);
+    if !exact_val.is_finite() {
+        return Err(format!("E_NONFINITE_CERT: non-finite {label}_f64_hex"));
+    }
+    let val_bits = canonical_f64_bits(val);
+    let canon_exact_bits = canonical_f64_bits(exact_val);
+    // Allow <= 2 ULP for JSON decimal parser rounding while rejecting any material tamper.
+    if (val.is_sign_negative() != exact_val.is_sign_negative() && val != 0.0)
+        || val_bits.abs_diff(canon_exact_bits) > 2
+    {
+        return Err(format!(
+            "{label} tampered: json={val:e} ({val_bits:016x}) vs hex={exact_val:e} ({hex})"
+        ));
+    }
+    Ok(())
+}
+
+impl F32ErrorCertificate {
+    /// Verifies that this certificate has finite bounds, canonical `input_bounds`, and a matching
+    /// `certificate_blake3` covering `input_relation` and `input_bounds`.
+    pub fn verify_integrity(&self) -> Result<(), String> {
+        if self.schema != "noble-ngraph-err01-cert/v1" {
+            return Err(format!("unsupported f32 cert schema `{}`", self.schema));
+        }
+        verify_f64_matches_hex_bits(
+            "max_output_magnitude",
+            self.max_output_magnitude,
+            &self.max_output_magnitude_f64_hex,
+        )?;
+        verify_f64_matches_hex_bits(
+            "max_abs_rounding_error",
+            self.max_abs_rounding_error,
+            &self.max_abs_rounding_error_f64_hex,
+        )?;
+        let canon_bounds = canonicalize_f32_input_bounds(&self.input_bounds)?;
+        if canon_bounds != self.input_bounds {
+            return Err("non-canonical input_bounds in f32 error certificate".to_string());
+        }
+        let expected = compute_f32_certificate_blake3(
+            &self.graph_name,
+            &self.source_blake3,
+            &self.input_relation,
+            &canon_bounds,
+            &self.max_output_magnitude_f64_hex,
+            &self.max_abs_rounding_error_f64_hex,
+        )?;
+        if expected != self.certificate_blake3 {
+            return Err(format!(
+                "f32 certificate_blake3 mismatch: expected {expected}, got {}",
+                self.certificate_blake3
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Checks `NGRAPH-ERR-01` numerical error-bound admissibility for a finite acyclic `ngraph-f32/0`
@@ -59,6 +239,7 @@ pub fn certify_f32_error_bound(
             max_input_abs_error
         }
     };
+    let canonical_bounds = canonicalize_f32_input_bounds(input_bounds)?;
 
     // Binary32 unit roundoff u = 2^-24 (~5.960464477539063e-8), subnormal half-ulp eta = 2^-150
     const U_F32: f64 = 5.960464477539063e-8;
@@ -71,17 +252,12 @@ pub fn certify_f32_error_bound(
     for (id, op) in graph.nodes.iter().enumerate() {
         let (m, e) = match *op {
             NodeOp::Input { slot } => {
-                let b = input_bounds
+                let b = canonical_bounds
                     .iter()
                     .find(|x| x.slot == slot)
                     .ok_or_else(|| {
                         format!("NGRAPH-ERR-01 refusal: missing finite bound for input {slot}")
                     })?;
-                if !b.min_val.is_finite() || !b.max_val.is_finite() || b.min_val > b.max_val {
-                    return Err(format!(
-                        "NGRAPH-ERR-01 refusal: invalid bound on input {slot}"
-                    ));
-                }
                 let bound_mag = b.min_val.abs().max(b.max_val.abs());
                 (bound_mag, init_err)
             }
@@ -132,6 +308,11 @@ pub fn certify_f32_error_bound(
     let mut max_out_mag = 0.0f64;
     let mut max_out_err = 0.0f64;
     for &out_id in &graph.outputs {
+        if !mag[out_id].is_finite() || !err[out_id].is_finite() {
+            return Err(format!(
+                "E_NONFINITE_CERT: NGRAPH-ERR-01 non-finite output bound at %{out_id}"
+            ));
+        }
         if mag[out_id] > max_out_mag {
             max_out_mag = mag[out_id];
         }
@@ -139,19 +320,31 @@ pub fn certify_f32_error_bound(
             max_out_err = err[out_id];
         }
     }
+    if !max_out_mag.is_finite() || !max_out_err.is_finite() {
+        return Err("E_NONFINITE_CERT: NGRAPH-ERR-01 non-finite final certificate".to_string());
+    }
 
-    let payload = format!(
-        "ngraph-err-01|{}|{}|{:?}|{:.17e}|{:.17e}",
-        graph.name, graph.source_blake3, rel, max_out_mag, max_out_err
-    );
+    let max_out_mag_hex = format!("{:016x}", canonical_f64_bits(max_out_mag));
+    let max_out_err_hex = format!("{:016x}", canonical_f64_bits(max_out_err));
+    let certificate_blake3 = compute_f32_certificate_blake3(
+        &graph.name,
+        &graph.source_blake3,
+        &rel,
+        &canonical_bounds,
+        &max_out_mag_hex,
+        &max_out_err_hex,
+    )?;
     Ok(F32ErrorCertificate {
         schema: "noble-ngraph-err01-cert/v1".to_string(),
         graph_name: graph.name.clone(),
         source_blake3: graph.source_blake3.clone(),
         input_relation: rel,
+        input_bounds: canonical_bounds,
         max_output_magnitude: max_out_mag,
+        max_output_magnitude_f64_hex: max_out_mag_hex,
         max_abs_rounding_error: max_out_err,
-        certificate_blake3: blake3_domain("noble-ngraph-err01/v1", payload.as_bytes()),
+        max_abs_rounding_error_f64_hex: max_out_err_hex,
+        certificate_blake3,
     })
 }
 
@@ -352,15 +545,23 @@ pub fn build_f32_hardware_case(
         vectors_u32_bits.push(row.iter().map(|v| v.to_bits()).collect());
         let out_f32 = graph.eval_f32(row)?[0];
         let out_f64 = graph.eval_f64_exact(row)?[0];
+        let err = (f64::from(out_f32) - out_f64).abs();
+        if !out_f32.is_finite() || !out_f64.is_finite() || !err.is_finite() {
+            return Err(format!(
+                "E_NONFINITE_OUTPUT: non-finite f32/f64 output in hardware case (got={out_f32}, ref={out_f64}, err={err})"
+            ));
+        }
         let bits = canonical_f32_bits(out_f32);
         ref_f32_bits.push(bits);
         exact_f64_outputs.push(out_f64);
         checksum ^= u64::from(bits);
         checksum = checksum.wrapping_mul(0x100000001b3);
-        let err = (f64::from(out_f32) - out_f64).abs();
         if err > max_err {
             max_err = err;
         }
+    }
+    if !max_err.is_finite() {
+        return Err("E_NONFINITE_OUTPUT: non-finite max_err in hardware case".to_string());
     }
 
     Ok(F32HardwareCaseBundle {
@@ -376,4 +577,74 @@ pub fn build_f32_hardware_case(
         ref_bits_checksum_str: checksum.to_string(),
         ref_max_abs_err_vs_f64: max_err,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::parse_ngraph;
+
+    #[test]
+    fn f32_cert_carries_input_bounds_and_hashes_domain() {
+        let g = parse_ngraph(
+            "ngraph-ir/0 ngraph-f32/0\nsubject authored-name sq\nslot input f32\n%0 = input 0\n%1 = f32.mul %0 %0\nout %1\n",
+        )
+        .unwrap();
+        let b1 = vec![F32InputBound {
+            slot: 0,
+            min_val: -1.0,
+            max_val: 1.0,
+        }];
+        let b2 = vec![F32InputBound {
+            slot: 0,
+            min_val: -2.0,
+            max_val: 2.0,
+        }];
+        let b_overflow = vec![F32InputBound {
+            slot: 0,
+            min_val: -1e30,
+            max_val: 1e30,
+        }];
+
+        let c1 = certify_f32_error_bound(&g, Some(InputRelation::ExactDyadic), &b1).unwrap();
+        let c2 = certify_f32_error_bound(&g, Some(InputRelation::ExactDyadic), &b2).unwrap();
+        let c1_rel = certify_f32_error_bound(
+            &g,
+            Some(InputRelation::BoundedInputError {
+                max_input_abs_error: 1e-6,
+            }),
+            &b1,
+        )
+        .unwrap();
+
+        assert_eq!(c1.input_bounds, b1);
+        assert_eq!(c2.input_bounds, b2);
+        assert_ne!(c1.certificate_blake3, c2.certificate_blake3);
+        assert_ne!(c1.certificate_blake3, c1_rel.certificate_blake3);
+        c1.verify_integrity().unwrap();
+        c2.verify_integrity().unwrap();
+
+        let mut tampered = c1.clone();
+        tampered.input_bounds[0].max_val = 2.0;
+        assert!(tampered.verify_integrity().is_err());
+
+        assert!(
+            certify_f32_error_bound(&g, Some(InputRelation::ExactDyadic), &b_overflow).is_err()
+        );
+    }
+
+    #[test]
+    fn build_f32_hardware_case_rejects_nan_and_inf() {
+        let g_div = parse_ngraph(
+            "ngraph-ir/0 ngraph-f32/0\nsubject authored-name zero_div\nslot input f32\n%0 = input 0\n%1 = f32.div %0 %0\nout %1\n",
+        )
+        .unwrap();
+        let bounds = vec![F32InputBound {
+            slot: 0,
+            min_val: -1.0,
+            max_val: 1.0,
+        }];
+        let err = build_f32_hardware_case(&g_div, &bounds, 1).unwrap_err();
+        assert!(err.contains("E_NONFINITE_OUTPUT"), "got: {err}");
+    }
 }

@@ -117,7 +117,12 @@ pub fn certify_wkv7_scan_error_bound(
         let (kv_m, kv_e) = fmul_b(bounds.max_abs_k, init_err, bounds.max_abs_v, init_err);
         let (ns_m, ns_e) = fadd_b(pw_m, pw_e, kv_m, kv_e);
         let (y_m, y_e) = fmul_b(bounds.max_abs_r, init_err, ns_m, ns_e);
-        if !ns_m.is_finite() || !y_m.is_finite() || ns_m > MAX_FINITE_F32 || y_m > MAX_FINITE_F32 {
+        if !ns_m.is_finite() || !y_m.is_finite() || !ns_e.is_finite() || !y_e.is_finite() {
+            return Err(format!(
+                "E_NONFINITE_CERT: WKV7 NGRAPH-ERR-01 non-finite bound at step {step}"
+            ));
+        }
+        if ns_m > MAX_FINITE_F32 || y_m > MAX_FINITE_F32 {
             return Err(format!(
                 "WKV7 NGRAPH-ERR-01 refusal: recurrence overflow at step {step} (state_mag={ns_m})"
             ));
@@ -226,7 +231,9 @@ fn eval_wkv7_reference(batch_lanes: usize, steps: usize, seed: u64) -> (u64, u64
             y_csum = y_csum.wrapping_mul(0x100000001b3);
 
             let ye = (f64::from(y32) - y64).abs();
-            if ye > max_y_err {
+            if !y32.is_finite() || !y64.is_finite() || !ye.is_finite() {
+                max_y_err = f64::NAN;
+            } else if ye > max_y_err {
                 max_y_err = ye;
             }
         }
@@ -234,7 +241,9 @@ fn eval_wkv7_reference(batch_lanes: usize, steps: usize, seed: u64) -> (u64, u64
         s_csum ^= u64::from(s_bits);
         s_csum = s_csum.wrapping_mul(0x100000001b3);
         let se = (f64::from(s_f32) - s_f64).abs();
-        if se > max_s_err {
+        if !s_f32.is_finite() || !s_f64.is_finite() || !se.is_finite() {
+            max_s_err = f64::NAN;
+        } else if se > max_s_err {
             max_s_err = se;
         }
     }
@@ -360,21 +369,37 @@ int main(void) {
 
   uint64_t y_csum = 0xcbf29ce484222325ULL, s_csum = 0xcbf29ce484222325ULL;
   double max_y_err = 0.0, max_s_err = 0.0;
+  int nonfinite_count = 0;
   for (int64_t b = 0; b < B; b++) {
     double s64 = (double)s0[b];
     for (int64_t t = 0; t < T; t++) {
       int64_t idx = b * T + t;
       s64 = (double)w[idx] * s64 + (double)k[idx] * (double)v[idx];
       double y64 = (double)r[idx] * s64;
-      y_csum ^= (uint64_t)canon_bits(y[idx]);
+      float yg = y[idx];
+      y_csum ^= (uint64_t)canon_bits(yg);
       y_csum *= 0x100000001b3ULL;
-      double ye = fabs((double)y[idx] - y64);
-      if (ye > max_y_err) max_y_err = ye;
+      double ye = fabs((double)yg - y64);
+      if (!isfinite((double)yg) || !isfinite(y64) || !isfinite(ye)) {
+        nonfinite_count++;
+      } else if (ye > max_y_err) {
+        max_y_err = ye;
+      }
     }
-    s_csum ^= (uint64_t)canon_bits(so[b]);
+    float sg = so[b];
+    s_csum ^= (uint64_t)canon_bits(sg);
     s_csum *= 0x100000001b3ULL;
-    double se = fabs((double)so[b] - s64);
-    if (se > max_s_err) max_s_err = se;
+    double se = fabs((double)sg - s64);
+    if (!isfinite((double)sg) || !isfinite(s64) || !isfinite(se)) {
+      nonfinite_count++;
+    } else if (se > max_s_err) {
+      max_s_err = se;
+    }
+  }
+  if (nonfinite_count > 0 || !isfinite(max_y_err) || !isfinite(max_s_err)) {
+    printf("{\"B\":%lld,\"T\":%lld,\"nonfinite_count\":%d,\"status\":\"failed\",\"error\":\"E_NONFINITE_OUTPUT\"}\n",
+           (long long)B, (long long)T, nonfinite_count);
+    return 1;
   }
   printf("{\"y_checksum_str\":\"%llu\",\"s_checksum_str\":\"%llu\",\"max_y_err\":%.17e,\"max_s_err\":%.17e,\"avg_us\":%llu}\n",
          (unsigned long long)y_csum, (unsigned long long)s_csum, max_y_err, max_s_err, (unsigned long long)avg_us);
@@ -647,21 +672,37 @@ int main(int argc, char** argv) {
 
   uint64_t y_csum = 0xcbf29ce484222325ULL, s_csum = 0xcbf29ce484222325ULL;
   double max_y_err = 0.0, max_s_err = 0.0;
+  int nonfinite_count = 0;
   for (int64_t b = 0; b < B; b++) {
     double s64 = (double)s0[b];
     for (int64_t t = 0; t < T; t++) {
       int64_t idx = b * T + t;
       s64 = (double)w[idx] * s64 + (double)k[idx] * (double)v[idx];
       double y64 = (double)r[idx] * s64;
-      y_csum ^= (uint64_t)canon_bits(y[idx]);
+      float yg = y[idx];
+      y_csum ^= (uint64_t)canon_bits(yg);
       y_csum *= 0x100000001b3ULL;
-      double ye = fabs((double)y[idx] - y64);
-      if (ye > max_y_err) max_y_err = ye;
+      double ye = fabs((double)yg - y64);
+      if (!isfinite((double)yg) || !isfinite(y64) || !isfinite(ye)) {
+        nonfinite_count++;
+      } else if (ye > max_y_err) {
+        max_y_err = ye;
+      }
     }
-    s_csum ^= (uint64_t)canon_bits(so[b]);
+    float sg = so[b];
+    s_csum ^= (uint64_t)canon_bits(sg);
     s_csum *= 0x100000001b3ULL;
-    double se = fabs((double)so[b] - s64);
-    if (se > max_s_err) max_s_err = se;
+    double se = fabs((double)sg - s64);
+    if (!isfinite((double)sg) || !isfinite(s64) || !isfinite(se)) {
+      nonfinite_count++;
+    } else if (se > max_s_err) {
+      max_s_err = se;
+    }
+  }
+  if (nonfinite_count > 0 || !isfinite(max_y_err) || !isfinite(max_s_err)) {
+    printf("{\"gpu\":\"%s\",\"B\":%lld,\"T\":%lld,\"nonfinite_count\":%d,\"status\":\"failed\",\"error\":\"E_NONFINITE_OUTPUT\"}\n",
+           gpu_name, (long long)B, (long long)T, nonfinite_count);
+    return 1;
   }
   printf("{\"gpu\":\"%s\",\"B\":%lld,\"T\":%lld,\"y_checksum_str\":\"%llu\",\"s_checksum_str\":\"%llu\",\"max_y_err\":%.17e,\"max_s_err\":%.17e,\"avg_us\":%llu}\n",
          gpu_name, (long long)B, (long long)T, (unsigned long long)y_csum, (unsigned long long)s_csum, max_y_err, max_s_err, (unsigned long long)avg_us);
@@ -807,25 +848,41 @@ int main() {
 
   uint64_t y_csum = 0xcbf29ce484222325ULL, s_csum = 0xcbf29ce484222325ULL;
   double max_y_err = 0.0, max_s_err = 0.0;
+  int nonfinite_count = 0;
   for (int b = 0; b < B; ++b) {
     double s64 = static_cast<double>(s0_v[b]);
     for (int t = 0; t < T; ++t) {
       int64_t idx = static_cast<int64_t>(b) * T + t;
       s64 = static_cast<double>(w_v[idx]) * s64 + static_cast<double>(k_v[idx]) * static_cast<double>(v_v[idx]);
       double y64 = static_cast<double>(r_v[idx]) * s64;
-      y_csum ^= static_cast<uint64_t>(canon_bits(yp[idx]));
+      float yg = yp[idx];
+      y_csum ^= static_cast<uint64_t>(canon_bits(yg));
       y_csum *= 0x100000001b3ULL;
-      double ye = std::fabs(static_cast<double>(yp[idx]) - y64);
-      if (ye > max_y_err) max_y_err = ye;
+      double ye = std::fabs(static_cast<double>(yg) - y64);
+      if (!std::isfinite(static_cast<double>(yg)) || !std::isfinite(y64) || !std::isfinite(ye)) {
+        nonfinite_count++;
+      } else if (ye > max_y_err) {
+        max_y_err = ye;
+      }
     }
-    s_csum ^= static_cast<uint64_t>(canon_bits(sp[b]));
+    float sg = sp[b];
+    s_csum ^= static_cast<uint64_t>(canon_bits(sg));
     s_csum *= 0x100000001b3ULL;
-    double se = std::fabs(static_cast<double>(sp[b]) - s64);
-    if (se > max_s_err) max_s_err = se;
+    double se = std::fabs(static_cast<double>(sg) - s64);
+    if (!std::isfinite(static_cast<double>(sg)) || !std::isfinite(s64) || !std::isfinite(se)) {
+      nonfinite_count++;
+    } else if (se > max_s_err) {
+      max_s_err = se;
+    }
   }
 
   std::ostringstream dev_ss;
   dev_ss << mx::default_device();
+  if (nonfinite_count > 0 || !std::isfinite(max_y_err) || !std::isfinite(max_s_err)) {
+    std::printf("{\"device\":\"%s\",\"B\":%d,\"T\":%d,\"nonfinite_count\":%d,\"status\":\"failed\",\"error\":\"E_NONFINITE_OUTPUT\"}\n",
+                dev_ss.str().c_str(), B, T, nonfinite_count);
+    return 1;
+  }
   std::printf("{\"device\":\"%s\",\"B\":%d,\"T\":%d,\"y_checksum_str\":\"%llu\",\"s_checksum_str\":\"%llu\",\"max_y_err\":%.17e,\"max_s_err\":%.17e,\"avg_us\":%lld}\n",
               dev_ss.str().c_str(), B, T,
               static_cast<unsigned long long>(y_csum),
@@ -849,6 +906,11 @@ pub fn emit_wkv7_scan_bundle(
     }
     let error_cert = certify_wkv7_scan_error_bound(steps, input_relation, bounds)?;
     let (y_csum, s_csum, max_y_err, max_s_err) = eval_wkv7_reference(batch_lanes, steps, seed);
+    if !max_y_err.is_finite() || !max_s_err.is_finite() {
+        return Err(format!(
+            "E_NONFINITE_OUTPUT: WKV7 reference produced non-finite error ({max_y_err}, {max_s_err})"
+        ));
+    }
     if max_y_err > error_cert.max_output_abs_err || max_s_err > error_cert.max_state_abs_err {
         return Err(format!(
             "WKV7 reference error ({max_y_err}, {max_s_err}) exceeded NGRAPH-ERR-01 bound ({}, {})",

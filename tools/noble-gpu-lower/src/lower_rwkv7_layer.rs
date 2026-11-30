@@ -67,15 +67,35 @@ fn prop_add(ma: f64, ea: f64, mb: f64, eb: f64) -> (f64, f64) {
     (exact + prop + rnd, prop + rnd)
 }
 
+fn ensure_finite_bound(stage: &str, mag: f64, err: f64) -> Result<(), String> {
+    if !mag.is_finite() || !err.is_finite() {
+        return Err(format!(
+            "E_NONFINITE_CERT: RWKV7-LAYER NGRAPH-ERR-01 non-finite bound at {stage} (mag={mag}, err={err})"
+        ));
+    }
+    if mag > MAX_FINITE_F32 {
+        return Err(format!(
+            "RWKV7-LAYER NGRAPH-ERR-01 refusal: f32 overflow at {stage} (mag={mag})"
+        ));
+    }
+    Ok(())
+}
+
 fn prop_dot(k: usize, ma: f64, ea: f64, mb: f64, eb: f64) -> Result<(f64, f64), String> {
     let (pm, pe) = prop_mul(ma, ea, mb, eb);
+    ensure_finite_bound("dot_prod", pm, pe)?;
     let mut am = 0.0f64;
     let mut ae = 0.0f64;
     for step in 0..k {
         let (nm, ne) = prop_add(am, ae, pm, pe);
         am = nm;
         ae = ne;
-        if !am.is_finite() || am > MAX_FINITE_F32 {
+        if !am.is_finite() || !ae.is_finite() {
+            return Err(format!(
+                "E_NONFINITE_CERT: RWKV7-LAYER NGRAPH-ERR-01 non-finite dot bound at step {step}"
+            ));
+        }
+        if am > MAX_FINITE_F32 {
             return Err(format!(
                 "RWKV7-LAYER NGRAPH-ERR-01 refusal: f32 overflow at dot step {step}"
             ));
@@ -94,26 +114,53 @@ fn prop_rmsnorm_dot(d: usize, m_gamma: f64, h_err: f64, m_w: f64) -> Result<(f64
     let prop = df * h_err * m_w;
     let rnd = (df + 1.0) * U_F32 * (exact + prop) + df * ETA_F32;
     let mag = exact + prop + rnd;
-    if !mag.is_finite() || mag > MAX_FINITE_F32 {
-        return Err("RWKV7-LAYER NGRAPH-ERR-01 refusal: RMSNorm-GEMM overflow".to_string());
+    let err = prop + rnd;
+    ensure_finite_bound("rmsnorm_gemm", mag, err)?;
+    Ok((mag, err))
+}
+
+fn validate_eps_f32(eps: f64) -> Result<f32, String> {
+    if !(eps.is_finite() && eps > 0.0) {
+        return Err(
+            "E_EPS_INVALID: RWKV7-LAYER NGRAPH-ERR-01 refusal: eps must be > 0 and finite"
+                .to_string(),
+        );
     }
-    Ok((mag, prop + rnd))
+    let eps_f32 = eps as f32;
+    if !(eps_f32.is_finite() && eps_f32 > 0.0) {
+        return Err(format!(
+            "E_EPS_UNDERFLOW_F32: RWKV7-LAYER NGRAPH-ERR-01 refusal: eps ({eps:e}) is not strictly positive and finite in IEEE-754 binary32 (as f32 = {eps_f32:e})"
+        ));
+    }
+    let inv_sqrt_f32 = 1.0f32 / eps_f32.sqrt();
+    if !inv_sqrt_f32.is_finite() {
+        return Err(format!(
+            "E_EPS_UNDERFLOW_F32: RWKV7-LAYER NGRAPH-ERR-01 refusal: 1/sqrt(eps) overflows in IEEE-754 binary32 for eps={eps:e}"
+        ));
+    }
+    Ok(eps_f32)
 }
 
 fn prop_rmsnorm(d: usize, mx: f64, ex: f64, mgamma: f64, eps: f64) -> Result<(f64, f64), String> {
-    // inv_rms <= 1/sqrt(eps); Lipschitz sensitivity of x/sqrt(mean(x^2)+eps) wrt x is bounded by 2/sqrt(eps)
-    let inv_eps_sqrt = 1.0 / eps.sqrt();
+    let eps_f32 = validate_eps_f32(eps)?;
+    let eps_eff = eps.min(f64::from(eps_f32));
+    // inv_rms <= 1/sqrt(eps_eff); Lipschitz sensitivity of x/sqrt(mean(x^2)+eps) wrt x is bounded by 2/sqrt(eps_eff)
+    let inv_eps_sqrt = 1.0 / eps_eff.sqrt();
+    if !inv_eps_sqrt.is_finite() {
+        return Err(
+            "E_NONFINITE_CERT: RWKV7-LAYER NGRAPH-ERR-01 non-finite 1/sqrt(eps)".to_string(),
+        );
+    }
     let norm_mag = (mx * inv_eps_sqrt).min((d as f64).sqrt()) + U_F32 * (d as f64);
     let norm_err = (2.0 * inv_eps_sqrt) * ex + ((d as f64) + 6.0) * U_F32 * norm_mag + ETA_F32;
+    ensure_finite_bound("rmsnorm_inner", norm_mag, norm_err)?;
     let (out_m, out_e) = prop_mul(norm_mag, norm_err, mgamma, 0.0);
-    if !out_m.is_finite() || out_m > MAX_FINITE_F32 {
-        return Err("RWKV7-LAYER NGRAPH-ERR-01 refusal: RMSNorm overflow".to_string());
-    }
+    ensure_finite_bound("rmsnorm", out_m, out_e)?;
     Ok((out_m, out_e))
 }
 
 /// Compositional analytical `NGRAPH-ERR-01` error certifier for a complete RWKV-7 Transformer Layer.
-/// Refuses omitted `input_relation`, invalid dimensions, non-positive `eps`, or any overflow.
+/// Refuses omitted `input_relation`, invalid dimensions, non-positive/f32-underflowing `eps`, or any non-finite/overflow bound.
 pub fn certify_rwkv7_layer_error_bound(
     cfg: &Rwkv7LayerConfig,
     input_relation: Option<InputRelation>,
@@ -127,9 +174,7 @@ pub fn certify_rwkv7_layer_error_bound(
             cfg.d_model, cfg.n_heads
         ));
     }
-    if !(cfg.eps > 0.0 && cfg.eps.is_finite()) {
-        return Err("RWKV7-LAYER NGRAPH-ERR-01 refusal: eps must be > 0 and finite".to_string());
-    }
+    let _eps_f32 = validate_eps_f32(cfg.eps)?;
     if !(cfg.max_abs_x >= 0.0
         && cfg.max_abs_x.is_finite()
         && cfg.max_abs_w >= 0.0
@@ -166,6 +211,7 @@ pub fn certify_rwkv7_layer_error_bound(
         cfg.max_abs_gamma,
         cfg.eps,
     )?;
+    ensure_finite_bound("rmsnorm_1", h1_m, h1_e)?;
     stages.push(Rwkv7StageBound {
         stage: "rmsnorm_1".into(),
         max_magnitude: h1_m,
@@ -177,6 +223,8 @@ pub fn certify_rwkv7_layer_error_bound(
     // Contractive decay w = 0.5 + 0.25 * clamp(W_raw, -1, 1) in [0.25, 0.75]
     let w_mag = 0.75f64;
     let w_err = 0.25 * proj_e + 2.0 * U_F32;
+    ensure_finite_bound("timemix_proj_rwkv", proj_m, proj_e)?;
+    ensure_finite_bound("timemix_decay", w_mag, w_err)?;
     stages.push(Rwkv7StageBound {
         stage: "timemix_proj_rwkv".into(),
         max_magnitude: proj_m,
@@ -185,6 +233,7 @@ pub fn certify_rwkv7_layer_error_bound(
 
     // Stage 3: T-step Bounded-Scan WKV7 recurrence + mean readout `y_t = (1/N_head) * sum_j S_t[i,j] * r_t[j]`
     let (kv_m, kv_e) = prop_mul(proj_m, proj_e, proj_m, proj_e);
+    ensure_finite_bound("wkv7_kv", kv_m, kv_e)?;
     let mut s_m = 0.0f64;
     let mut s_e = 0.0f64;
     for step in 0..cfg.seq_len {
@@ -192,7 +241,12 @@ pub fn certify_rwkv7_layer_error_bound(
         let (ns_m, ns_e) = prop_add(ws_m, ws_e, kv_m, kv_e);
         s_m = ns_m;
         s_e = ns_e;
-        if !s_m.is_finite() || s_m > MAX_FINITE_F32 {
+        if !s_m.is_finite() || !s_e.is_finite() {
+            return Err(format!(
+                "E_NONFINITE_CERT: RWKV7-LAYER NGRAPH-ERR-01 non-finite WKV7 state at t={step}"
+            ));
+        }
+        if s_m > MAX_FINITE_F32 {
             return Err(format!(
                 "RWKV7-LAYER NGRAPH-ERR-01 refusal: WKV7 state overflow at t={step}"
             ));
@@ -201,6 +255,7 @@ pub fn certify_rwkv7_layer_error_bound(
     let (y_raw_m, y_raw_e) = prop_dot(head_dim, s_m, s_e, proj_m, proj_e)?;
     let inv_n = 1.0 / (head_dim as f64);
     let (y_m, y_e) = prop_mul(y_raw_m, y_raw_e, inv_n, 0.0);
+    ensure_finite_bound("wkv7_bounded_scan", y_m, y_e)?;
     stages.push(Rwkv7StageBound {
         stage: "wkv7_bounded_scan".into(),
         max_magnitude: y_m,
@@ -210,6 +265,7 @@ pub fn certify_rwkv7_layer_error_bound(
     // Stage 4: TimeMix OutProj (y @ W_o) + Residual (X + out)
     let (wo_m, wo_e) = prop_dot(cfg.d_model, y_m, y_e, cfg.max_abs_w, 0.0)?;
     let (x1_m, x1_e) = prop_add(cfg.max_abs_x, init_err, wo_m, wo_e);
+    ensure_finite_bound("timemix_out_resid", x1_m, x1_e)?;
     stages.push(Rwkv7StageBound {
         stage: "timemix_out_resid".into(),
         max_magnitude: x1_m,
@@ -217,16 +273,23 @@ pub fn certify_rwkv7_layer_error_bound(
     });
 
     // Stage 5: RMSNorm-2 + ChannelMix Squared-ReLU FFN (W_k_ffn -> max(0, u)^2 -> W_v_ffn) + Residual
-    let (_h2_m, h2_e) = prop_rmsnorm(cfg.d_model, x1_m, x1_e, cfg.max_abs_gamma, cfg.eps)?;
+    let (h2_m, h2_e) = prop_rmsnorm(cfg.d_model, x1_m, x1_e, cfg.max_abs_gamma, cfg.eps)?;
+    ensure_finite_bound("rmsnorm_2", h2_m, h2_e)?;
     let (u_m, u_e) = prop_rmsnorm_dot(cfg.d_model, cfg.max_abs_gamma, h2_e, cfg.max_abs_w)?;
     let (u2_m, u2_e) = prop_mul(u_m, u_e, u_m, u_e);
+    ensure_finite_bound("channelmix_sqrelu", u2_m, u2_e)?;
     let (ffn_m, ffn_e) = prop_dot(cfg.d_ffn, u2_m, u2_e, cfg.max_abs_w, 0.0)?;
     let (out_m, out_e) = prop_add(x1_m, x1_e, ffn_m, ffn_e);
+    ensure_finite_bound("channelmix_sqrelu_resid", out_m, out_e)?;
     stages.push(Rwkv7StageBound {
         stage: "channelmix_sqrelu_resid".into(),
         max_magnitude: out_m,
         max_abs_error: out_e,
     });
+
+    for s in &stages {
+        ensure_finite_bound(&s.stage, s.max_magnitude, s.max_abs_error)?;
+    }
 
     let payload = format!(
         "rwkv7-layer-err01|T={}|D={}|H={}|F={}|{rel:?}|{out_m:.17e}|{out_e:.17e}",
@@ -352,6 +415,15 @@ int main(void) {
   int T = 0, D = 0, H = 0, F = 0, iters = 1;
   double eps = 1e-4;
   if (scanf("%llu %d %d %d %d %lf %d", &seed_u, &T, &D, &H, &F, &eps, &iters) != 7) return 2;
+  if (T <= 0 || D <= 0 || H <= 0 || F <= 0 || (D % H) != 0 || iters <= 0) {
+    printf("{\"target\":\"cpu-f32\",\"status\":\"failed\",\"error\":\"E_INVALID_DIMS\"}\n");
+    return 2;
+  }
+  float eps_f = (float)eps;
+  if (!isfinite(eps) || !(eps > 0.0) || !isfinite(eps_f) || !(eps_f > 0.0f) || !isfinite(1.0f / sqrtf(eps_f))) {
+    printf("{\"target\":\"cpu-f32\",\"status\":\"failed\",\"error\":\"E_EPS_UNDERFLOW_F32\",\"eps\":%.17e,\"eps_f32\":%.9e}\n", eps, (double)eps_f);
+    return 2;
+  }
   int N = D / H;
   uint64_t st = (uint64_t)seed_u ^ 0x243f6a8885a308d3ULL;
 
@@ -515,13 +587,25 @@ int main(void) {
   uint64_t csum = 0xcbf29ce484222325ULL;
   double max_err = 0.0;
   double max_mag = 0.0;
+  int nonfinite_count = 0;
   for (int i = 0; i < T * D; i++) {
-    csum ^= (uint64_t)canon_bits(Yout[i]);
+    float got = Yout[i];
+    double ref = dYout[i];
+    csum ^= (uint64_t)canon_bits(got);
     csum *= 0x100000001b3ULL;
-    double e = fabs((double)Yout[i] - dYout[i]);
-    if (e > max_err) max_err = e;
-    double m = fabs(dYout[i]);
-    if (m > max_mag) max_mag = m;
+    double e = fabs((double)got - ref);
+    if (!isfinite((double)got) || !isfinite(ref) || !isfinite(e)) {
+      nonfinite_count++;
+    } else if (e > max_err) {
+      max_err = e;
+    }
+    double m = fabs(ref);
+    if (isfinite(m) && m > max_mag) max_mag = m;
+  }
+  if (nonfinite_count > 0 || !isfinite(max_err) || !isfinite(max_mag)) {
+    printf("{\"target\":\"cpu-f32\",\"T\":%d,\"D\":%d,\"H\":%d,\"F\":%d,\"nonfinite_count\":%d,\"status\":\"failed\",\"error\":\"E_NONFINITE_OUTPUT\"}\n",
+           T, D, H, F, nonfinite_count);
+    return 1;
   }
   double tok_s = (avg_us > 0) ? ((double)T * 1e6 / (double)avg_us) : 0.0;
   printf("{\"target\":\"cpu-f32\",\"T\":%d,\"D\":%d,\"H\":%d,\"F\":%d,\"checksum_str\":\"%llu\",\"max_err\":%.17e,\"max_mag\":%.17e,\"avg_us\":%llu,\"tokens_per_sec\":%.1f}\n",
@@ -890,9 +974,17 @@ int main(int argc, char** argv) {
   int T = 0, D = 0, H = 0, F = 0, iters = 1;
   double eps_d = 1e-4;
   if (scanf("%llu %d %d %d %d %lf %d", &seed_u, &T, &D, &H, &F, &eps_d, &iters) != 7) return 3;
+  if (T <= 0 || D <= 0 || H <= 0 || F <= 0 || (D % H) != 0 || iters <= 0) {
+    printf("{\"target\":\"cuda-f32\",\"status\":\"failed\",\"error\":\"E_INVALID_DIMS\"}\n");
+    return 2;
+  }
   uint32_t uT = (uint32_t)T, uD = (uint32_t)D, uN = (uint32_t)(D / H), uF = (uint32_t)F;
   uint32_t uTD = uT * uD, uTF = uT * uF;
   float eps = (float)eps_d;
+  if (!isfinite(eps_d) || !(eps_d > 0.0) || !isfinite(eps) || !(eps > 0.0f) || !isfinite(1.0f / sqrtf(eps))) {
+    printf("{\"target\":\"cuda-f32\",\"status\":\"failed\",\"error\":\"E_EPS_UNDERFLOW_F32\",\"eps\":%.17e,\"eps_f32\":%.9e}\n", eps_d, (double)eps);
+    return 2;
+  }
   int N = D / H;
 
   uint64_t st = (uint64_t)seed_u ^ 0x243f6a8885a308d3ULL;
@@ -1052,9 +1144,22 @@ int main(int argc, char** argv) {
 
   uint64_t csum = 0xcbf29ce484222325ULL;
   double max_err = 0.0;
+  int nonfinite_count = 0;
   for (int i = 0; i < T * D; i++) {
-    csum ^= (uint64_t)canon_bits(Yout[i]); csum *= 0x100000001b3ULL;
-    double e = fabs((double)Yout[i] - fYout[i]); if (e > max_err) max_err = e;
+    float got = Yout[i];
+    double ref = fYout[i];
+    csum ^= (uint64_t)canon_bits(got); csum *= 0x100000001b3ULL;
+    double e = fabs((double)got - ref);
+    if (!isfinite((double)got) || !isfinite(ref) || !isfinite(e)) {
+      nonfinite_count++;
+    } else if (e > max_err) {
+      max_err = e;
+    }
+  }
+  if (nonfinite_count > 0 || !isfinite(max_err)) {
+    printf("{\"gpu\":\"%s\",\"T\":%d,\"D\":%d,\"H\":%d,\"F\":%d,\"nonfinite_count\":%d,\"status\":\"failed\",\"error\":\"E_NONFINITE_OUTPUT\"}\n",
+           gpu_name, T, D, H, F, nonfinite_count);
+    return 1;
   }
   double tok_s = (avg_us > 0) ? ((double)T * 1e6 / (double)avg_us) : 0.0;
   printf("{\"gpu\":\"%s\",\"T\":%d,\"D\":%d,\"H\":%d,\"F\":%d,\"checksum_str\":\"%llu\",\"max_err\":%.17e,\"avg_us\":%llu,\"tokens_per_sec\":%.1f}\n",
@@ -1093,6 +1198,10 @@ def gen_gamma(st, n):
     return st, out
 
 seed, T, D, H, F, eps, iters = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), float(sys.argv[6]), int(sys.argv[7])
+eps_f32 = float(np.float32(eps))
+if not (math.isfinite(eps) and eps > 0.0 and math.isfinite(eps_f32) and eps_f32 > 0.0 and math.isfinite(1.0 / math.sqrt(eps_f32))):
+    print(json.dumps({"target": "mlx-f32", "status": "failed", "error": "E_EPS_UNDERFLOW_F32", "eps": eps, "eps_f32": eps_f32}))
+    sys.exit(2)
 N = D // H
 st = seed ^ 0x243f6a8885a308d3
 st, X_np = gen_arr(st, T * D, 0.5)
@@ -1196,7 +1305,28 @@ dh2 = (dX1 / np.sqrt(np.mean(dX1 * dX1, axis=-1, keepdims=True) + eps)) * dg2
 dU = np.maximum(dh2 @ Wfu_np.reshape(D, F).astype(np.float64), 0.0)
 dYout = (dX1 + (dU * dU) @ Wfd_np.reshape(F, D).astype(np.float64)).reshape(-1)
 
-max_err = float(np.max(np.abs(y_m4.astype(np.float64) - dYout)))
+diff = np.abs(y_m4.astype(np.float64) - dYout)
+nonfinite_mask = (~np.isfinite(y_m4)) | (~np.isfinite(dYout)) | (~np.isfinite(diff))
+nonfinite_count = int(np.count_nonzero(nonfinite_mask))
+if nonfinite_count > 0:
+    print(json.dumps({
+        "device": str(mx.default_device()),
+        "T": T, "D": D, "H": H, "F": F,
+        "nonfinite_count": nonfinite_count,
+        "status": "failed",
+        "error": "E_NONFINITE_OUTPUT",
+    }))
+    sys.exit(1)
+max_err = float(np.max(diff))
+if not math.isfinite(max_err):
+    print(json.dumps({
+        "device": str(mx.default_device()),
+        "T": T, "D": D, "H": H, "F": F,
+        "nonfinite_count": 1,
+        "status": "failed",
+        "error": "E_NONFINITE_OUTPUT",
+    }))
+    sys.exit(1)
 csum = 0xcbf29ce484222325
 for v in y_m4:
     bits = 0 if float(v) == 0.0 else struct.unpack("<I", struct.pack("<f", float(v)))[0]
@@ -1253,5 +1383,42 @@ mod tests {
         assert_eq!(cert.head_dim, 64);
         assert_eq!(cert.stages.len(), 5);
         assert!(cert.final_max_abs_error > 0.0 && cert.final_max_abs_error.is_finite());
+    }
+
+    #[test]
+    fn rwkv7_layer_refuses_eps_underflow_f32_and_nonfinite() {
+        let mut cfg = Rwkv7LayerConfig {
+            seq_len: 1,
+            d_model: 1,
+            n_heads: 1,
+            d_ffn: 1,
+            eps: 1e-46,
+            max_abs_x: 0.5,
+            max_abs_w: 0.00390625,
+            max_abs_gamma: 1.0,
+        };
+        let err =
+            certify_rwkv7_layer_error_bound(&cfg, Some(InputRelation::ExactDyadic)).unwrap_err();
+        assert!(
+            err.contains("E_EPS_UNDERFLOW_F32"),
+            "expected E_EPS_UNDERFLOW_F32 for eps=1e-46, got: {err}"
+        );
+
+        for bad_eps in [0.0, -1e-4, f64::NAN, f64::INFINITY] {
+            cfg.eps = bad_eps;
+            assert!(
+                certify_rwkv7_layer_error_bound(&cfg, Some(InputRelation::ExactDyadic)).is_err(),
+                "expected refusal for eps={bad_eps}"
+            );
+        }
+
+        // eps = 1e40 overflows f32 to +inf -> must also be refused with E_EPS_UNDERFLOW_F32
+        cfg.eps = 1e40;
+        let err_ovf =
+            certify_rwkv7_layer_error_bound(&cfg, Some(InputRelation::ExactDyadic)).unwrap_err();
+        assert!(
+            err_ovf.contains("E_EPS_UNDERFLOW_F32"),
+            "expected E_EPS_UNDERFLOW_F32 for eps=1e40, got: {err_ovf}"
+        );
     }
 }

@@ -1981,12 +1981,26 @@ static SingleRunResult run_b1(
             CHECK_CU(e->cuMemcpyDtoH(gpu_l, e->d_logits, (size_t)VOCAB_SIZE * 4));
             run_cpu_step0(st, prompt[0], cpu_l);
             double max_err = 0.0;
+            int nonfinite_count = 0;
             uint32_t best_c = 0;
             float best_cv = -1e30f;
             for (uint32_t i = 0; i < VOCAB_SIZE; ++i) {
-                double err = fabs((double)gpu_l[i] - (double)cpu_l[i]);
-                if (err > max_err) max_err = err;
+                double gv = (double)gpu_l[i];
+                double cv = (double)cpu_l[i];
+                double err = fabs(gv - cv);
+                if (!isfinite(gv) || !isfinite(cv) || !isfinite(err)) {
+                    nonfinite_count++;
+                } else if (err > max_err) {
+                    max_err = err;
+                }
                 if (cpu_l[i] > best_cv) { best_cv = cpu_l[i]; best_c = i; }
+            }
+            if (nonfinite_count > 0 || !isfinite(max_err)) {
+                printf("{\"status\":\"failed\",\"error\":\"E_NONFINITE_OUTPUT\",\"nonfinite_count\":%d}\n", nonfinite_count);
+                fflush(stdout);
+                free(gpu_l);
+                free(cpu_l);
+                exit(1);
             }
             res.step0_max_abs_err = max_err;
             res.step0_gpu_tok = gtok;

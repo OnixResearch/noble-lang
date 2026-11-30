@@ -1586,12 +1586,26 @@ int main(int argc, char** argv) {
                 CHECK_CU(p_cuMemcpyDtoH(gpu_l, d_logits, (size_t)VOCAB_SIZE * 4));
                 run_cpu_step0(&st, prompt[0], cpu_l);
                 double max_err = 0.0;
+                int nonfinite_count = 0;
                 uint32_t best_c = 0;
                 float best_cv = -1e30f;
                 for (uint32_t i = 0; i < VOCAB_SIZE; ++i) {
-                    double e = fabs((double)gpu_l[i] - (double)cpu_l[i]);
-                    if (e > max_err) max_err = e;
+                    double gv = (double)gpu_l[i];
+                    double cv = (double)cpu_l[i];
+                    double e = fabs(gv - cv);
+                    if (!isfinite(gv) || !isfinite(cv) || !isfinite(e)) {
+                        nonfinite_count++;
+                    } else if (e > max_err) {
+                        max_err = e;
+                    }
                     if (cpu_l[i] > best_cv) { best_cv = cpu_l[i]; best_c = i; }
+                }
+                if (nonfinite_count > 0 || !isfinite(max_err)) {
+                    printf("{\"status\":\"failed\",\"error\":\"E_NONFINITE_OUTPUT\",\"nonfinite_count\":%d}\n", nonfinite_count);
+                    fflush(stdout);
+                    free(gpu_l);
+                    free(cpu_l);
+                    exit(1);
                 }
                 step0_max_abs_err = max_err;
                 step0_gpu_tok = next_tok;

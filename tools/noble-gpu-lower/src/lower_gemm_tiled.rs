@@ -101,7 +101,12 @@ pub fn certify_gemm_error_bound(
         let round_sum = U_F32 * (exact_sum + prop_sum) + ETA_F32;
         acc_mag = exact_sum + prop_sum + round_sum;
         acc_err = prop_sum + round_sum;
-        if !acc_mag.is_finite() || acc_mag > MAX_FINITE_F32 {
+        if !acc_mag.is_finite() || !acc_err.is_finite() {
+            return Err(format!(
+                "E_NONFINITE_CERT: GEMM NGRAPH-ERR-01 non-finite bound at K-step {step} (mag={acc_mag}, err={acc_err})"
+            ));
+        }
+        if acc_mag > MAX_FINITE_F32 {
             return Err(format!(
                 "GEMM NGRAPH-ERR-01 refusal: potential f32 overflow at K-step {step} (mag={acc_mag})"
             ));
@@ -225,6 +230,7 @@ int main(void) {
 
   uint64_t csum = 0xcbf29ce484222325ULL;
   double max_err = 0.0;
+  int nonfinite_count = 0;
   for (int64_t i = 0; i < M; i++) {
     for (int64_t j = 0; j < N; j++) {
       double acc64 = 0.0;
@@ -233,8 +239,17 @@ int main(void) {
       csum ^= (uint64_t)canon_bits(cv);
       csum *= 0x100000001b3ULL;
       double e = fabs((double)cv - acc64);
-      if (e > max_err) max_err = e;
+      if (!isfinite((double)cv) || !isfinite(acc64) || !isfinite(e)) {
+        nonfinite_count++;
+      } else if (e > max_err) {
+        max_err = e;
+      }
     }
+  }
+  if (nonfinite_count > 0 || !isfinite(max_err)) {
+    printf("{\"M\":%lld,\"K\":%lld,\"N\":%lld,\"nonfinite_count\":%d,\"status\":\"failed\",\"error\":\"E_NONFINITE_OUTPUT\"}\n",
+           (long long)M, (long long)K, (long long)N, nonfinite_count);
+    return 1;
   }
   printf("{\"checksum_str\":\"%llu\",\"max_err\":%.17e,\"avg_us\":%llu}\n",
          (unsigned long long)csum, max_err, (unsigned long long)avg_us);
@@ -606,6 +621,7 @@ int main(int argc, char** argv) {
 
   uint64_t csum = 0xcbf29ce484222325ULL;
   double max_err = 0.0;
+  int nonfinite_count = 0;
   for (int64_t i = 0; i < M; i++) {
     for (int64_t j = 0; j < N; j++) {
       double acc64 = 0.0;
@@ -614,8 +630,17 @@ int main(int argc, char** argv) {
       csum ^= (uint64_t)canon_bits(cv);
       csum *= 0x100000001b3ULL;
       double e = fabs((double)cv - acc64);
-      if (e > max_err) max_err = e;
+      if (!isfinite((double)cv) || !isfinite(acc64) || !isfinite(e)) {
+        nonfinite_count++;
+      } else if (e > max_err) {
+        max_err = e;
+      }
     }
+  }
+  if (nonfinite_count > 0 || !isfinite(max_err)) {
+    printf("{\"gpu\":\"%s\",\"entry\":\"%s\",\"M\":%lld,\"K\":%lld,\"N\":%lld,\"nonfinite_count\":%d,\"status\":\"failed\",\"error\":\"E_NONFINITE_OUTPUT\"}\n",
+           gpu_name, entry_name, (long long)M, (long long)K, (long long)N, nonfinite_count);
+    return 1;
   }
   double gflops = (2.0 * (double)M * (double)K * (double)N) / ((double)(avg_us > 0 ? avg_us : 1) * 1000.0);
   printf("{\"gpu\":\"%s\",\"entry\":\"%s\",\"M\":%lld,\"K\":%lld,\"N\":%lld,\"checksum_str\":\"%llu\",\"max_err\":%.17e,\"avg_us\":%llu,\"gflops\":%.2f}\n",

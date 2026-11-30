@@ -973,6 +973,7 @@ static void run_selftest_mma(const GpuEngine* e) {
     CHECK_CU(e->cuMemcpyDtoH(h_Y, d_Y, (size_t)B * M * 4));
 
     double max_err = 0.0;
+    int nonfinite_count = 0;
     for (uint32_t b = 0; b < B; ++b) {
         for (uint32_t m = 0; m < M; ++m) {
             double ref = 0.0;
@@ -981,8 +982,13 @@ static void run_selftest_mma(const GpuEngine* e) {
                 float wb = bf16_to_f32(h_W[m * K + k]);
                 ref += (double)xb * (double)wb;
             }
-            double err = fabs((double)h_Y[b * M + m] - ref);
-            if (err > max_err) max_err = err;
+            double got = (double)h_Y[b * M + m];
+            double err = fabs(got - ref);
+            if (!isfinite(got) || !isfinite(ref) || !isfinite(err)) {
+                nonfinite_count++;
+            } else if (err > max_err) {
+                max_err = err;
+            }
         }
     }
 
@@ -991,6 +997,12 @@ static void run_selftest_mma(const GpuEngine* e) {
     CHECK_CU(e->cuMemFree(d_Y));
     free(h_X); free(h_W); free(h_Y);
 
+    if (nonfinite_count > 0 || !isfinite(max_err)) {
+        printf("{\"event\":\"selftest_mma\",\"passed\":false,\"status\":\"failed\",\"error\":\"E_NONFINITE_OUTPUT\",\"nonfinite_count\":%d,\"B\":%u,\"M\":%u,\"K\":%u}\n",
+               nonfinite_count, B, M, K);
+        fflush(stdout);
+        exit(1);
+    }
     printf("{\"event\":\"selftest_mma\",\"passed\":%s,\"B\":%u,\"M\":%u,\"K\":%u,\"max_abs_err\":%.6e}\n",
            (max_err < 1e-4) ? "true" : "false", B, M, K, max_err);
     fflush(stdout);
@@ -1141,18 +1153,29 @@ static B64Result run_b64_mode(
             CHECK_CU(e->cuMemcpyDtoH(gpu_l, e->d_logits, (size_t)VOCAB_SIZE * 4));
             run_cpu_step0(st, p0[0], cpu_l_f32, 0);
             double max_err_f32 = 0.0, sum_err_f32 = 0.0;
+            int nonfinite_count = 0;
             double dot = 0.0, ng = 0.0, nc = 0.0;
             uint32_t best_c = 0;
             float best_cv = -1e30f;
             for (uint32_t i = 0; i < VOCAB_SIZE; ++i) {
                 double gv = (double)gpu_l[i], cv = (double)cpu_l_f32[i];
                 double e1 = fabs(gv - cv);
-                if (e1 > max_err_f32) max_err_f32 = e1;
+                if (!isfinite(gv) || !isfinite(cv) || !isfinite(e1)) {
+                    nonfinite_count++;
+                } else if (e1 > max_err_f32) {
+                    max_err_f32 = e1;
+                }
                 sum_err_f32 += e1;
                 dot += gv * cv;
                 ng += gv * gv;
                 nc += cv * cv;
                 if (cpu_l_f32[i] > best_cv) { best_cv = cpu_l_f32[i]; best_c = i; }
+            }
+            if (nonfinite_count > 0 || !isfinite(max_err_f32)) {
+                printf("{\"status\":\"failed\",\"error\":\"E_NONFINITE_OUTPUT\",\"nonfinite_count\":%d}\n", nonfinite_count);
+                fflush(stdout);
+                free(gpu_l); free(cpu_l_f32);
+                exit(1);
             }
             res.step0_max_abs_err_fp32 = max_err_f32;
             res.step0_mean_abs_err_fp32 = sum_err_f32 / (double)VOCAB_SIZE;
