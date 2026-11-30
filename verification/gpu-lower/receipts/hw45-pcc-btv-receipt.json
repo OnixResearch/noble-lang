@@ -1,7 +1,7 @@
 {
   "schema": "noble-hw45-pcc-btv-receipt/v1",
   "milestone": "GPU-HW-45",
-  "generated_at_utc": "2026-11-30T21:13:37.164Z",
+  "generated_at_utc": "2026-11-30T21:16:57.014Z",
   "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
   "trust_model": {
     "trusted_computing_base": [
@@ -35,9 +35,9 @@
     "sorry_ax_count": 0,
     "red_team_attacks_total": 6,
     "red_team_attacks_rejected": 6,
-    "mean_prove_lean_ms": 633,
-    "mean_verify_lean_ms": 637,
-    "total_wall_ms": 38466,
+    "mean_prove_lean_ms": 665,
+    "mean_verify_lean_ms": 659,
+    "total_wall_ms": 44201,
     "x86_mnemonics_verified": [
       "addl",
       "addq",
@@ -89,8 +89,8 @@
         "leaq",
         "retq"
       ],
-      "prove_lean_ms": 568,
-      "verify_lean_ms": 556,
+      "prove_lean_ms": 578,
+      "verify_lean_ms": 569,
       "axioms": [
         "propext",
         "Quot.sound"
@@ -113,8 +113,8 @@
         "imulq",
         "retq"
       ],
-      "prove_lean_ms": 581,
-      "verify_lean_ms": 558,
+      "prove_lean_ms": 569,
+      "verify_lean_ms": 583,
       "axioms": [
         "propext",
         "Quot.sound"
@@ -138,8 +138,8 @@
         "addq",
         "retq"
       ],
-      "prove_lean_ms": 917,
-      "verify_lean_ms": 896,
+      "prove_lean_ms": 976,
+      "verify_lean_ms": 976,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -163,8 +163,8 @@
         "leaq",
         "retq"
       ],
-      "prove_lean_ms": 596,
-      "verify_lean_ms": 585,
+      "prove_lean_ms": 597,
+      "verify_lean_ms": 605,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -189,8 +189,8 @@
         "leaq",
         "retq"
       ],
-      "prove_lean_ms": 586,
-      "verify_lean_ms": 614,
+      "prove_lean_ms": 616,
+      "verify_lean_ms": 599,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -215,8 +215,8 @@
         "shrq",
         "retq"
       ],
-      "prove_lean_ms": 541,
-      "verify_lean_ms": 529,
+      "prove_lean_ms": 610,
+      "verify_lean_ms": 603,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -242,8 +242,8 @@
         "cmovsq",
         "retq"
       ],
-      "prove_lean_ms": 545,
-      "verify_lean_ms": 602,
+      "prove_lean_ms": 582,
+      "verify_lean_ms": 575,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -270,8 +270,8 @@
         "cmovgeq",
         "retq"
       ],
-      "prove_lean_ms": 745,
-      "verify_lean_ms": 796,
+      "prove_lean_ms": 815,
+      "verify_lean_ms": 808,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -297,8 +297,8 @@
         "addq",
         "retq"
       ],
-      "prove_lean_ms": 547,
-      "verify_lean_ms": 581,
+      "prove_lean_ms": 626,
+      "verify_lean_ms": 570,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -327,8 +327,8 @@
         "cmovlq",
         "retq"
       ],
-      "prove_lean_ms": 635,
-      "verify_lean_ms": 621,
+      "prove_lean_ms": 654,
+      "verify_lean_ms": 652,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -355,8 +355,8 @@
         "cmoveq",
         "retq"
       ],
-      "prove_lean_ms": 576,
-      "verify_lean_ms": 560,
+      "prove_lean_ms": 603,
+      "verify_lean_ms": 587,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -383,8 +383,8 @@
         "xorq",
         "retq"
       ],
-      "prove_lean_ms": 589,
-      "verify_lean_ms": 573,
+      "prove_lean_ms": 579,
+      "verify_lean_ms": 577,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -414,8 +414,8 @@
         "andl",
         "retq"
       ],
-      "prove_lean_ms": 895,
-      "verify_lean_ms": 851,
+      "prove_lean_ms": 862,
+      "verify_lean_ms": 845,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -444,8 +444,8 @@
         "leaq",
         "retq"
       ],
-      "prove_lean_ms": 985,
-      "verify_lean_ms": 977,
+      "prove_lean_ms": 932,
+      "verify_lean_ms": 955,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -475,8 +475,8 @@
         "addq",
         "retq"
       ],
-      "prove_lean_ms": 635,
-      "verify_lean_ms": 636,
+      "prove_lean_ms": 651,
+      "verify_lean_ms": 603,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -504,8 +504,8 @@
         "leaq",
         "retq"
       ],
-      "prove_lean_ms": 756,
-      "verify_lean_ms": 773,
+      "prove_lean_ms": 792,
+      "verify_lean_ms": 814,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -530,8 +530,8 @@
         "movzbl",
         "retq"
       ],
-      "prove_lean_ms": 535,
-      "verify_lean_ms": 593,
+      "prove_lean_ms": 608,
+      "verify_lean_ms": 619,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -556,8 +556,8 @@
         "notq",
         "retq"
       ],
-      "prove_lean_ms": 517,
-      "verify_lean_ms": 503,
+      "prove_lean_ms": 585,
+      "verify_lean_ms": 574,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -580,8 +580,8 @@
         "leaq",
         "retq"
       ],
-      "prove_lean_ms": 538,
-      "verify_lean_ms": 538,
+      "prove_lean_ms": 605,
+      "verify_lean_ms": 605,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -607,8 +607,8 @@
         "sete",
         "retq"
       ],
-      "prove_lean_ms": 545,
-      "verify_lean_ms": 586,
+      "prove_lean_ms": 611,
+      "verify_lean_ms": 589,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -637,8 +637,8 @@
         "cmovlq",
         "retq"
       ],
-      "prove_lean_ms": 590,
-      "verify_lean_ms": 623,
+      "prove_lean_ms": 666,
+      "verify_lean_ms": 663,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -665,8 +665,8 @@
         "leaq",
         "retq"
       ],
-      "prove_lean_ms": 649,
-      "verify_lean_ms": 637,
+      "prove_lean_ms": 710,
+      "verify_lean_ms": 650,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -692,8 +692,8 @@
         "cmovgeq",
         "retq"
       ],
-      "prove_lean_ms": 576,
-      "verify_lean_ms": 618,
+      "prove_lean_ms": 655,
+      "verify_lean_ms": 598,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -720,8 +720,8 @@
         "xorq",
         "retq"
       ],
-      "prove_lean_ms": 545,
-      "verify_lean_ms": 598,
+      "prove_lean_ms": 576,
+      "verify_lean_ms": 616,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -750,8 +750,8 @@
         "addq",
         "retq"
       ],
-      "prove_lean_ms": 631,
-      "verify_lean_ms": 565,
+      "prove_lean_ms": 612,
+      "verify_lean_ms": 664,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -779,8 +779,8 @@
         "movsbq",
         "retq"
       ],
-      "prove_lean_ms": 636,
-      "verify_lean_ms": 603,
+      "prove_lean_ms": 632,
+      "verify_lean_ms": 628,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -810,7 +810,7 @@
       "exit_code": 1,
       "error_code": "E_PCC_LEAN_FAILED",
       "error": "pinned Lean kernel rejected `noble_btv_sound` (exit Some(1))",
-      "lean_ms": 546,
+      "lean_ms": 617,
       "axioms": [],
       "has_counterexample": true
     },
@@ -821,7 +821,7 @@
       "exit_code": 1,
       "error_code": "E_PCC_LEAN_FAILED",
       "error": "pinned Lean kernel rejected `noble_btv_sound` (exit Some(1))",
-      "lean_ms": 501,
+      "lean_ms": 512,
       "axioms": [],
       "has_counterexample": false
     },
@@ -832,7 +832,7 @@
       "exit_code": 1,
       "error_code": "E_PCC_FORBIDDEN_AXIOM",
       "error": "theorem `noble_btv_sound` depends on forbidden axiom(s): [sorryAx]",
-      "lean_ms": 503,
+      "lean_ms": 509,
       "axioms": [
         "propext",
         "sorryAx",
