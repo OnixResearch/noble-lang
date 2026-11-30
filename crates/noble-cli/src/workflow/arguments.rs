@@ -16,6 +16,7 @@ pub(super) struct Options {
     pub(super) proof: Option<std::path::PathBuf>,
     pub(super) is_refutation: bool,
     pub(super) counterexample: Option<Producer>,
+    pub(super) is_egglog_producer: bool,
     pub(super) timeout_ms: u64,
 }
 
@@ -37,6 +38,7 @@ pub(super) fn parse(arguments: &[std::ffi::OsString]) -> Result<Options, super::
         proof: None,
         is_refutation: false,
         counterexample: None,
+        is_egglog_producer: false,
         timeout_ms: super::DEFAULT_TIMEOUT,
     };
     let mut has_timeout = false;
@@ -44,6 +46,15 @@ pub(super) fn parse(arguments: &[std::ffi::OsString]) -> Result<Options, super::
     while index < arguments.len() {
         if is_explanation {
             return Err(super::output::Failure::error("usage", super::USAGE.into()));
+        }
+        if arguments[index] == "--proof-producer=egglog"
+            && options.proof.is_none()
+            && options.counterexample.is_none()
+            && !options.is_egglog_producer
+        {
+            options.is_egglog_producer = true;
+            index += 1;
+            continue;
         }
         #[expect(
             tigerstyle::raw_arithmetic_overflow,
@@ -57,15 +68,32 @@ pub(super) fn parse(arguments: &[std::ffi::OsString]) -> Result<Options, super::
                 options.emit = Some(std::path::PathBuf::from(value));
             }
             Some("--proof" | "--refutation")
-                if options.proof.is_none() && options.counterexample.is_none() =>
+                if options.proof.is_none()
+                    && options.counterexample.is_none()
+                    && !options.is_egglog_producer =>
             {
                 options.is_refutation = arguments[index] == "--refutation";
                 options.proof = Some(std::path::PathBuf::from(value));
             }
             Some("--counterexample")
-                if options.proof.is_none() && options.counterexample.is_none() =>
+                if options.proof.is_none()
+                    && options.counterexample.is_none()
+                    && !options.is_egglog_producer =>
             {
                 options.counterexample = Some(attempt!(producer(value)));
+            }
+            Some("--proof-producer")
+                if options.proof.is_none()
+                    && options.counterexample.is_none()
+                    && !options.is_egglog_producer =>
+            {
+                if value != "egglog" {
+                    return Err(super::output::Failure::error(
+                        "invalid-producer",
+                        "--proof-producer takes `egglog`".into(),
+                    ));
+                }
+                options.is_egglog_producer = true;
             }
             Some("--timeout-ms") if !has_timeout => {
                 let parsed = value.to_str().and_then(|text| text.parse::<u64>().ok());

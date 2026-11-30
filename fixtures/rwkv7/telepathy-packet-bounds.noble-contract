@@ -1,0 +1,6 @@
+(contract 1 rwkv7-telepathy-packet-bounds
+  (input (pair I64))
+  (output (wire_bytes I64))
+  (program [ 256 * ])
+  (requires (and (le 0 (in pair)) (le (in pair) 1536)))
+  (ensures (and (le 0 (out wire_bytes)) (le (out wire_bytes) 393216))))

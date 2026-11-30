@@ -1,0 +1,6 @@
+(contract 1 rwkv7-state-offset-safe
+  (input (layer I64) (b I64))
+  (output (byte_offset I64))
+  (program [ 26 * + 65536 * ])
+  (requires (and (and (le 0 (in layer)) (le (in layer) 25)) (and (le 0 (in b)) (le (in b) 2047))))
+  (ensures (and (le 0 (out byte_offset)) (le (out byte_offset) 3490000000))))

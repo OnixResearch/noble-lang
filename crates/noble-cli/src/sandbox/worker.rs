@@ -7,43 +7,12 @@
 const PRODUCER_MAX_TIMEOUT_MS: u64 = 60_000;
 const MAX_STORE_ROOTS: usize = 64;
 
-const WORKER_ISOLATION_ARGUMENTS: &[&str] = &[
-    "--unshare-all",
-    "--die-with-parent",
-    "--new-session",
-    "--cap-drop",
-    "ALL",
-    "--clearenv",
-    "--proc",
-    "/proc",
-    "--dev",
-    "/dev",
-    "--size",
-    "1048576",
-    "--tmpfs",
-    "/dev/shm",
-    "--remount-ro",
-    "/dev",
-    "--size",
-    "16777216",
-    "--tmpfs",
-    "/tmp",
-    "--dir",
-    "/inputs",
-    "--dir",
-    "/worker",
-    "--chdir",
-    "/tmp",
-    "--setenv",
-    "HOME",
-    "/tmp",
-    "--setenv",
-    "TMPDIR",
-    "/tmp",
-    "--setenv",
-    "LANG",
-    "C.UTF-8",
-];
+const SYSTEMD_ARGS: &str =
+    "--user --scope --quiet --collect -p MemoryMax=268435456 -p MemorySwapMax=0 -p TasksMax=32 --";
+const PRLIMIT_ARGS: &str = "--fsize=4194304:4194304 --nofile=64:64 --core=0:0";
+const WORKER_BWRAP_ARGS: &str = "--unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv --proc /proc --dev /dev --size 1048576 --tmpfs /dev/shm --remount-ro /dev --size 16777216 --tmpfs /tmp --dir /inputs --dir /worker --chdir /tmp --setenv HOME /tmp --setenv TMPDIR /tmp --setenv LANG C.UTF-8";
+const WORKER_TAIL_ARGS: &str =
+    "--remount-ro / -- /worker/noble-egglog-worker --request /inputs/request.json";
 
 pub(crate) struct ProducerBudget {
     pub(crate) timeout_ms: u64,
@@ -137,26 +106,17 @@ pub(crate) fn run_egglog_worker(
     let worker_bin = super::runtime::executable("NOBLE_EGGLOG_WORKER", &[])?;
     let bwrap = super::runtime::executable(
         "NOBLE_BWRAP",
-        &[
-            "/run/current-system/sw/bin/bwrap",
-            "/usr/bin/bwrap",
-            "/bin/bwrap",
-        ],
+        &["/run/current-system/sw/bin/bwrap", "/usr/bin/bwrap"],
     )?;
     let prlimit = super::runtime::executable(
         "NOBLE_PRLIMIT",
-        &[
-            "/run/current-system/sw/bin/prlimit",
-            "/usr/bin/prlimit",
-            "/bin/prlimit",
-        ],
+        &["/run/current-system/sw/bin/prlimit", "/usr/bin/prlimit"],
     )?;
     let systemd_run = super::runtime::executable(
         "NOBLE_SYSTEMD_RUN",
         &[
             "/run/current-system/sw/bin/systemd-run",
             "/usr/bin/systemd-run",
-            "/bin/systemd-run",
         ],
     )?;
     let runtime_directory = super::configured_path(
@@ -184,12 +144,12 @@ pub(crate) fn run_egglog_worker(
     name.push('-');
     name.push_str(&u64_decimal(stamp));
     let temp_dir = std::env::temp_dir().join(name);
-    std::fs::create_dir_all(&temp_dir).map_err(|_| {
-        crate::workflow::output::Failure::error(
+    if std::fs::create_dir_all(&temp_dir).is_err() {
+        return Err(crate::workflow::output::Failure::error(
             "producer-internal",
             "cannot create egglog staging directory".into(),
-        )
-    })?;
+        ));
+    }
     let request_path = temp_dir.join("request.json");
     if std::fs::write(&request_path, request_json.as_bytes()).is_err() {
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -209,25 +169,13 @@ pub(crate) fn run_egglog_worker(
     command
         .env_clear()
         .env("XDG_RUNTIME_DIR", &runtime_directory)
-        .args([
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            "-p",
-            "MemoryMax=268435456",
-            "-p",
-            "MemorySwapMax=0",
-            "-p",
-            "TasksMax=32",
-            "--",
-        ])
+        .args(SYSTEMD_ARGS.split_ascii_whitespace())
         .arg(&prlimit)
-        .args(["--fsize=4194304:4194304", "--nofile=64:64", "--core=0:0"])
+        .args(PRLIMIT_ARGS.split_ascii_whitespace())
         .arg(&cpu_arg)
         .arg("--")
         .arg(&bwrap)
-        .args(WORKER_ISOLATION_ARGUMENTS);
+        .args(WORKER_BWRAP_ARGS.split_ascii_whitespace());
     for root in &roots {
         command.arg("--ro-bind").arg(root).arg(root);
     }
@@ -238,14 +186,7 @@ pub(crate) fn run_egglog_worker(
         .arg("--ro-bind")
         .arg(&request_path)
         .arg("/inputs/request.json")
-        .args([
-            "--remount-ro",
-            "/",
-            "--",
-            "/worker/noble-egglog-worker",
-            "--request",
-            "/inputs/request.json",
-        ]);
+        .args(WORKER_TAIL_ARGS.split_ascii_whitespace());
 
     let result = super::process::capture(command, deadline);
     let _ = std::fs::remove_dir_all(&temp_dir);

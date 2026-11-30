@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "noble-stepper"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Out-of-TCB batch stack-effect prefix-masking stepper (B=2048), pooled stateless batch evaluator, and split-plane self-hosted RWKV control plane for Noble + rsi-lab."
+
+[lib]
+name = "noble_stepper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-stepper"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = "1.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

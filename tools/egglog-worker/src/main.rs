@@ -1,3 +1,5 @@
+mod babble;
+mod contract_prove;
 mod egg_p1;
 mod ngraph_opt;
 mod protocol;
@@ -10,8 +12,10 @@ use protocol::{ProducerStats, Request, Response};
 fn dispatch(req: &Request) -> Response {
     match req {
         Request::EggP1(r) => egg_p1::handle(r),
+        Request::ContractProve(r) => contract_prove::handle(r),
         Request::NgraphOpt(r) => ngraph_opt::handle(r),
         Request::WireOpt(r) => wire_opt::handle(r),
+        Request::BabbleExtract(r) => babble::handle(r),
     }
 }
 
@@ -333,5 +337,145 @@ mod tests {
             budgets: Budgets::default(),
         }));
         assert_eq!(lresp.optimized_wire.unwrap(), linear);
+    }
+
+    #[test]
+    fn egg_datalog_range_bit_grid_proofs() {
+        // 1. Range interval transfer + weakening (guard elimination):
+        //    0 <= x <= 10, 0 <= y <= 20 => 5 <= (x + y) + 5 <= 35
+        let expr = add(add(var("x"), var("y")), Expr::Lit { value: 5 });
+        let rresp = dispatch(&Request::EggP1(EggP1Request {
+            target: "mc1".into(),
+            vars: vec!["x".into(), "y".into()],
+            goal: ProofGoal::InRange {
+                expr: expr.clone(),
+                lo: 0,
+                hi: 40,
+            },
+            hypotheses: vec![
+                Hypothesis::InRange {
+                    name: "hx".into(),
+                    expr: var("x"),
+                    lo: 0,
+                    hi: 10,
+                },
+                Hypothesis::InRange {
+                    name: "hy".into(),
+                    expr: var("y"),
+                    lo: 0,
+                    hi: 20,
+                },
+            ],
+            lemma_module: None,
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(rresp.status, "ok", "range resp: {rresp:?}");
+        assert!(rresp.lean_theorem.unwrap().contains("bv64_range_add"));
+
+        // 2. Exact bit theory: IsBit(a) /\ InRange(b, 0, 1) => IsBit(a * b)
+        let bresp = dispatch(&Request::EggP1(EggP1Request {
+            target: "mc1".into(),
+            vars: vec!["a".into(), "b".into()],
+            goal: ProofGoal::IsBit {
+                expr: mul(var("a"), var("b")),
+            },
+            hypotheses: vec![
+                Hypothesis::IsBit {
+                    name: "ha".into(),
+                    expr: var("a"),
+                },
+                Hypothesis::InRange {
+                    name: "hb".into(),
+                    expr: var("b"),
+                    lo: 0,
+                    hi: 1,
+                },
+            ],
+            lemma_module: None,
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(bresp.status, "ok", "bit resp: {bresp:?}");
+        assert!(bresp.lean_theorem.unwrap().contains("bv64_bit_mul"));
+
+        // 3. Power-of-2 grid alignment: 2^3 | a, 2^2 | b => 2^4 | (a * b + 16)
+        let gexpr = add(mul(var("a"), var("b")), Expr::Lit { value: 16 });
+        let gresp = dispatch(&Request::EggP1(EggP1Request {
+            target: "mc1".into(),
+            vars: vec!["a".into(), "b".into()],
+            goal: ProofGoal::OnGrid {
+                expr: gexpr,
+                log2: 4,
+            },
+            hypotheses: vec![
+                Hypothesis::OnGrid {
+                    name: "ha".into(),
+                    expr: var("a"),
+                    log2: 3,
+                },
+                Hypothesis::OnGrid {
+                    name: "hb".into(),
+                    expr: var("b"),
+                    log2: 2,
+                },
+            ],
+            lemma_module: None,
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(gresp.status, "ok", "grid resp: {gresp:?}");
+        assert!(gresp.lean_theorem.unwrap().contains("bv64_grid_add"));
+    }
+
+    #[test]
+    fn egg_contract_prove_mc1_obligation() {
+        let obl = r#"
+import NobleContracts
+import NobleContracts.Expression
+
+open NobleContracts
+namespace MC1Obligation
+
+def irRevision : Nat := 1
+def semanticRevision : Nat := 0
+def node_0 : Op := .word 4
+def node_1 : Op := .lit (.i64 (BitVec.ofInt 64 (5)))
+def node_2 : Op := .word 4
+def program : List Op := [node_0, node_1, node_2]
+
+def inputTypes : List Ty := [.i64, .i64]
+def outputTypes : List Ty := [.i64]
+def paramTypes : List Ty := []
+def expression_0 : Term := .i64 (0)
+def expression_1 : Term := .input 0
+def expression_2 : Term := .le expression_0 expression_1
+def expression_3 : Term := .i64 (10)
+def expression_4 : Term := .le expression_1 expression_3
+def expression_5 : Term := .and expression_2 expression_4
+def expression_6 : Term := .input 1
+def expression_7 : Term := .le expression_0 expression_6
+def expression_8 : Term := .i64 (20)
+def expression_9 : Term := .le expression_6 expression_8
+def expression_10 : Term := .and expression_7 expression_9
+def expression_11 : Term := .and expression_5 expression_10
+def expression_12 : Term := .i64 (5)
+def expression_13 : Term := .output 0
+def expression_14 : Term := .le expression_12 expression_13
+def expression_15 : Term := .i64 (35)
+def expression_16 : Term := .le expression_13 expression_15
+def expression_17 : Term := .and expression_14 expression_16
+def precondition : Term := expression_11
+def postcondition : Term := expression_17
+def claim : Prop := exportedClaim program inputTypes outputTypes paramTypes
+  (Holds precondition) (Holds postcondition)
+
+end MC1Obligation
+"#;
+        let resp = dispatch(&Request::ContractProve(ContractProveRequest {
+            obligation_lean: obl.to_string(),
+            budgets: Budgets::default(),
+        }));
+        assert_eq!(resp.status, "ok", "contract-prove resp: {resp:?}");
+        let lean = resp.lean_theorem.unwrap();
+        assert!(lean.contains("theorem proof : MC1Obligation.claim"));
+        assert!(lean.contains("bv64_range_add"));
     }
 }

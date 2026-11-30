@@ -3,6 +3,7 @@
 pub const USAGE: &str = "usage:
   noble verify CONTRACT [--emit DIR] [--proof FILE | --refutation FILE] [--timeout-ms N]
   noble verify CONTRACT --counterexample boundary|input:N [--emit DIR] [--timeout-ms N]
+  noble verify CONTRACT --proof-producer egglog [--emit DIR] [--timeout-ms N]
   noble explain-proof CONTRACT
   noble verify-module SOURCE [--module PREVIOUS_SOURCE ...] [--timeout-ms N]
       [--normalization-work N] [--substitution-work N] [--report-schema v1|v2]
@@ -154,6 +155,9 @@ fn execute(
     }
     if let Some(producer) = options.counterexample {
         return search(producer, &prepared, library, options.timeout_ms, report);
+    }
+    if options.is_egglog_producer {
+        return synthesize_egglog(library, options.timeout_ms, report);
     }
     let Some(path) = &options.proof else {
         report.outcome = output::Outcome::Unknown;
@@ -496,6 +500,102 @@ fn proof_request(path: &std::path::Path, is_refutation: bool) -> encoding::Json 
             }),
         ),
     ])
+}
+
+fn synthesize_egglog(
+    library: Result<rules::Library, output::Failure>,
+    timeout_ms: u64,
+    report: &mut output::Report,
+) -> Result<Option<std::string::String>, output::Failure> {
+    let Some(generated) = report.generated.clone() else {
+        return Err(output::Failure::error(
+            "export-internal",
+            "missing statement".into(),
+        ));
+    };
+    let request = encoding::object([
+        ("mode", encoding::string("contract-prove")),
+        ("obligation_lean", encoding::string(&generated)),
+        (
+            "budgets",
+            encoding::object([
+                ("max_iterations", encoding::Json::Number(16)),
+                ("max_enodes", encoding::Json::Number(50_000)),
+            ]),
+        ),
+    ])
+    .encode();
+    let budget = crate::sandbox::worker::ProducerBudget {
+        timeout_ms: timeout_ms.min(60_000),
+    };
+    let transcript = attempt!(crate::sandbox::worker::run_egglog_worker(&request, &budget));
+    if !transcript.status.success() {
+        return Err(output::Failure::error(
+            "producer-internal",
+            transcript.stderr.trim().into(),
+        ));
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(transcript.stdout.trim()) else {
+        return Err(output::Failure::error(
+            "producer-trace-invalid",
+            "malformed worker JSON".into(),
+        ));
+    };
+    let status = val
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let detail = val
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("egglog producer returned no candidate");
+    if status != "ok" {
+        if status == "unsupported" {
+            return Err(output::Failure::unsupported(
+                "outside-profile",
+                detail.into(),
+            ));
+        }
+        let code = if val.get("category").and_then(serde_json::Value::as_str)
+            == Some("producer-exhausted")
+        {
+            "producer-exhausted"
+        } else {
+            "producer-trace-invalid"
+        };
+        report.outcome = output::Outcome::Unknown;
+        report
+            .diagnostics
+            .push(output::Failure::error(code, detail.into()).json());
+        return Ok(None);
+    }
+    let Some(proof_str) = val
+        .get("lean_theorem")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| s.len() <= PROOF_LIMIT)
+    else {
+        return Err(output::Failure::error(
+            "producer-trace-invalid",
+            "missing or oversized lean_theorem".into(),
+        ));
+    };
+    let proof = proof_str.to_owned();
+    report.proof_request = encoding::object([
+        ("producer", encoding::string("egglog")),
+        (
+            "trust",
+            encoding::string("untrusted; verified by pinned Lean consumer"),
+        ),
+        ("kind", encoding::string("proof")),
+        ("theorem", encoding::string("MC1Proof.proof")),
+        ("expected_type", encoding::string("MC1Obligation.claim")),
+    ]);
+    let library = attempt!(library);
+    match verification::verify(&generated, &proof, &library, false, timeout_ms) {
+        Ok(acceptance) => record_acceptance(report, acceptance, false),
+        Err(error) => report.fail(error),
+    }
+    Ok(Some(proof))
 }
 
 fn record_acceptance(

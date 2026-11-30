@@ -27,49 +27,40 @@ fn parse_u64_flag(
     Ok(val)
 }
 
-fn j_u64(obj: &serde_json::Value, key: &str) -> Result<u64, Line> {
-    obj.get(key)
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| invalid_trace("invalid u64 field"))
+fn j_u64(obj: &serde_json::Value, key: &str) -> Option<u64> {
+    obj.get(key).and_then(serde_json::Value::as_u64)
 }
 
-fn j_u32(obj: &serde_json::Value, key: &str) -> Result<u32, Line> {
-    u32::try_from(j_u64(obj, key)?).map_err(|_| invalid_trace("u32 field overflow"))
+fn j_u32(obj: &serde_json::Value, key: &str) -> Option<u32> {
+    j_u64(obj, key).and_then(|v| u32::try_from(v).ok())
 }
 
-fn j_ops(obj: &serde_json::Value) -> Result<[u32; 2], Line> {
+fn j_ops(obj: &serde_json::Value) -> Option<[u32; 2]> {
     let arr = obj
         .get("operands")
         .and_then(serde_json::Value::as_array)
-        .filter(|a| a.len() == 2)
-        .ok_or_else(|| invalid_trace("invalid operands"))?;
-    let a = arr[0]
-        .as_u64()
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| invalid_trace("invalid op0"))?;
-    let b = arr[1]
-        .as_u64()
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| invalid_trace("invalid op1"))?;
-    Ok([a, b])
+        .filter(|a| a.len() == 2)?;
+    let a = u32::try_from(arr[0].as_u64()?).ok()?;
+    let b = u32::try_from(arr[1].as_u64()?).ok()?;
+    Some([a, b])
 }
 
 fn j_scope(
     raw: &serde_json::Value,
     scope_key: &str,
     guard_key: &str,
-) -> Result<noble_ngraph::cert_scoped::Scope, Line> {
-    match raw.get(scope_key).and_then(serde_json::Value::as_str) {
-        Some("constant") => Ok(noble_ngraph::cert_scoped::Scope::Constant),
-        Some("input-fact") => Ok(noble_ngraph::cert_scoped::Scope::InputFact),
-        Some("guard") => Ok(noble_ngraph::cert_scoped::Scope::Guard(
+) -> Option<noble_ngraph::cert_scoped::Scope> {
+    match raw.get(scope_key).and_then(serde_json::Value::as_str)? {
+        "constant" => Some(noble_ngraph::cert_scoped::Scope::Constant),
+        "input-fact" => Some(noble_ngraph::cert_scoped::Scope::InputFact),
+        "guard" => Some(noble_ngraph::cert_scoped::Scope::Guard(
             noble_ngraph::NodeId(j_u32(raw, guard_key)?),
         )),
-        _ => Err(invalid_trace("unknown scoped operand scope")),
+        _ => None,
     }
 }
 
-fn decode_algebra(raw_steps: &[serde_json::Value]) -> Result<std::vec::Vec<AlgebraStepWire>, Line> {
+fn decode_algebra(raw_steps: &[serde_json::Value]) -> Option<std::vec::Vec<AlgebraStepWire>> {
     let mut out = std::vec::Vec::with_capacity(raw_steps.len());
     for raw in raw_steps {
         out.push(AlgebraStepWire {
@@ -82,16 +73,16 @@ fn decode_algebra(raw_steps: &[serde_json::Value]) -> Result<std::vec::Vec<Algeb
             claimed: j_u64(raw, "claimed")?,
         });
     }
-    Ok(out)
+    Some(out)
 }
 
-fn decode_scoped(raw_steps: &[serde_json::Value]) -> Result<std::vec::Vec<ScopedStepWire>, Line> {
+fn decode_scoped(raw_steps: &[serde_json::Value]) -> Option<std::vec::Vec<ScopedStepWire>> {
     let mut out = std::vec::Vec::with_capacity(raw_steps.len());
     for raw in raw_steps {
-        let is_scoped = match raw.get("kind").and_then(serde_json::Value::as_str) {
-            Some("fold-scoped") => true,
-            Some("fold-preflight") => false,
-            _ => return Err(invalid_trace("unknown scoped rule")),
+        let is_scoped = match raw.get("kind").and_then(serde_json::Value::as_str)? {
+            "fold-scoped" => true,
+            "fold-preflight" => false,
+            _ => return None,
         };
         out.push(ScopedStepWire {
             is_scoped,
@@ -106,7 +97,7 @@ fn decode_scoped(raw_steps: &[serde_json::Value]) -> Result<std::vec::Vec<Scoped
             claimed: j_u64(raw, "claimed")?,
         });
     }
-    Ok(out)
+    Some(out)
 }
 
 pub(super) fn run(arguments: &[std::ffi::OsString]) -> Result<std::vec::Vec<Line>, Stop> {
@@ -225,7 +216,9 @@ pub(super) fn run(arguments: &[std::ffi::OsString]) -> Result<std::vec::Vec<Line
             .get("prune_unreachable")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        let decoded = decode_algebra(raw_steps)?;
+        let Some(decoded) = decode_algebra(raw_steps) else {
+            return Err(invalid_trace("invalid algebra trace step").into());
+        };
         let (w, cert) = cert_bridge::replay_algebra(&IDS, original, &decoded, is_prune)
             .map_err(invalid_trace)?;
         (w, cert, noble_ngraph::cert_algebra::ALGEBRA_REVISION)
@@ -233,7 +226,9 @@ pub(super) fn run(arguments: &[std::ffi::OsString]) -> Result<std::vec::Vec<Line
         .get("scoped_cert_steps")
         .and_then(serde_json::Value::as_array)
     {
-        let decoded = decode_scoped(scoped_steps)?;
+        let Some(decoded) = decode_scoped(scoped_steps) else {
+            return Err(invalid_trace("invalid scoped trace step").into());
+        };
         let (w, cert) =
             cert_bridge::replay_scoped(&IDS, original, &decoded).map_err(invalid_trace)?;
         (w, cert, noble_ngraph::cert_scoped::SCOPED_REVISION)

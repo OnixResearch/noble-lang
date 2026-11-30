@@ -1,0 +1,20 @@
+## Why
+
+Noble's [DEVELOPER-EXPERIENCE.md](../../../specs/DEVELOPER-EXPERIENCE.md) explicitly notes that *"Unison inspires identity tooling. Koka and Eff inspire effect substitution."* With `egglog-verified-rewrites` now providing sandboxed proof synthesis (`noble verify --proof-producer egglog`) and verified `ngraph-cert/3` optimization, six Unison-inspired developer-experience and storage capabilities become immediately high-leverage—provided they preserve Noble's nominal type safety (`DX-TYPE-01`/`03`), `reflect` syntax distinction (`L14`), linear resource accounting, and independent admission boundaries, **and** support experimenting with both `redb` and `sqlite` codebase databases on top of Aspen/Molten's BLAKE3 content-addressed envelope/snapshot spine:
+
+1. **Dual canonical identity**: alpha-invariant structural BLAKE3 hashes for pure definitions (making local renames zero-churn) paired with nominal `(module, version, declaration)` salts (`UserId != OrderId`) and verbatim `reflect`-visible syntax hashes (`[ 1 1 + ] != [ 2 ]`).
+2. **Pluggable `redb` and `sqlite` codebase database on top of Aspen**: an experimental `CodebaseStore` abstraction with both native Rust `redb` (matching Aspen/Molten's local ACID store) and bundled `sqlite` (WAL + SQL analytics) backends, bidirectional `.noble` Git file sync, and deterministic BLAKE3 Aspen snapshot/chunk export-import (`redb <-> AspenSnapshot <-> sqlite`).
+3. **Content-addressed proof & test evidence cache**: keys `noble verify` / `noble verify-module` / `noble ngraph optimize` results by `BLAKE3(closure_hash || dep_hashes || checker_pin)` so unchanged definitions and metadata-only renames hit verified evidence in milliseconds without weakening soundness.
+4. **Dependency-graph incremental refactoring & `impact` analysis**: distinguishes metadata-only renames (zero stale proofs) from semantic edits (exact transitive stale-proof / caller list) and supports `--auto-prove` via `noble verify --proof-producer egglog` on affected obligations only.
+5. **Type & proposition-directed search (`find`) + zero-serialization pure closure mobility (`bundle`/`admit`)**: searches exported `.noble` lemmas/definitions modulo alpha-renaming, and packages `Data`-only closures + transitive BLAKE3 dependency chunks for receiver-side independent admission.
+6. **One-shot effect-row handler substitution & runnable watch docs (`effects`/`watch`)**: validates explicit one-shot effect rows (forbidding multi-shot handlers that violate linear resource accounting), swaps host capabilities with deterministic in-memory test handlers, and runs `> watch` doc checks bound to exact definition hashes outside executable `.noble` admission.
+
+## What Changes
+
+- Define `UCB-ID-01` (dual structural/nominal/syntax BLAKE3 identity), `UCB-STORE-01` (pluggable `redb` + `sqlite` Aspen-ready codebase database with bidirectional `.noble` sync and cross-backend snapshot verification), `UCB-CACHE-01` (content-addressed proof/optimization evidence cache and rename-invariant `impact` analysis with `--auto-prove`), and `UCB-FLOW-01` (alpha-invariant `find`, `Data`-only closure mobility with receiver admission, one-shot effect-row handlers, and runnable doc watches) under `developer-experience`. r[UCB-ID-01] r[UCB-STORE-01] r[UCB-CACHE-01] r[UCB-FLOW-01]
+- Implement standalone out-of-workspace `tools/noble-codebase/` (isolated `[workspace]`, zero impact on root `Cargo.lock`, `noble-kernel`, `noble-contracts`, `policy/tool-selection.json`, or `noble-cli` Octet span budgets) linking `blake3`, `redb`, `rusqlite` (`bundled`), `serde`, and `serde_json`.
+- Add end-to-end verification suite `verification/codebase/run.mjs` (`UCB-CASE-01`..`UCB-CASE-08`) exercising both `redb` and `sqlite` backends, cross-backend Aspen snapshot transfer, real `noble verify --proof-producer egglog` caching, and all negative/fail-closed controls.
+
+## Impact
+
+Adds `.cairn/changes/unison-codebase-identity/`, standalone `tools/noble-codebase/`, and `verification/codebase/run.mjs` with zero TCB expansion and zero modifications to `noble-kernel`, `noble-contracts`, `Cargo.lock`, `flake.lock`, or `policy/tool-selection.json`.

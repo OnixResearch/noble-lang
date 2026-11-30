@@ -1,0 +1,6 @@
+(contract 1 rwkv7-zero-drift-24l-26l
+  (input (x I64) (delta I64))
+  (output (y I64))
+  (program [ 0 * + ])
+  (requires true)
+  (ensures (eq (out y) (in x))))

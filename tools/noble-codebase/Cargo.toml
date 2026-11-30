@@ -1,0 +1,16 @@
+[package]
+name = "noble-codebase"
+version = "0.1.0"
+edition = "2021"
+description = "Out-of-TCB Unison-inspired content-addressed identity, evidence cache, refactoring/impact, search, closure mobility, effect-row handlers, and pluggable redb/sqlite Aspen-ready codebase database for Noble."
+
+# Standalone out-of-workspace crate: never pulled into noble-kernel, noble-contracts,
+# or the root Cargo.lock.
+[workspace]
+
+[dependencies]
+blake3 = "1.5"
+redb = "2.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

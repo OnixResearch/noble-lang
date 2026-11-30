@@ -45,15 +45,36 @@ pub struct ProducerStats {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum Expr {
-    Var { name: String },
-    Lit { value: i64 },
-    Add { left: Box<Expr>, right: Box<Expr> },
-    Sub { left: Box<Expr>, right: Box<Expr> },
-    Mul { left: Box<Expr>, right: Box<Expr> },
+    Var {
+        name: String,
+    },
+    Lit {
+        value: i64,
+    },
+    Add {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Sub {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Mul {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
     /// Explicitly unsupported ops (trigger `outside-profile` before saturation).
-    Div { left: Box<Expr>, right: Box<Expr> },
-    Effect { name: String },
-    Pair { left: Box<Expr>, right: Box<Expr> },
+    Div {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Effect {
+        name: String,
+    },
+    Pair {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
 }
 
 /// Contextual hypothesis for `EGG-P1`.
@@ -75,15 +96,65 @@ pub enum Hypothesis {
         lhs: Expr,
         rhs: Expr,
     },
+    /// Signed 64-bit interval bound: `lo <= expr.toInt /\ expr.toInt <= hi`.
+    InRange {
+        name: String,
+        expr: Expr,
+        lo: i64,
+        hi: i64,
+    },
+    /// Exact bit fact: `expr = 0 \/ expr = 1`.
+    IsBit {
+        name: String,
+        expr: Expr,
+    },
+    /// Alignment / grid divisibility: `(2 : Int)^log2 | expr.toInt` (`0 <= log2 <= 63`).
+    OnGrid {
+        name: String,
+        expr: Expr,
+        log2: u32,
+    },
 }
 
 /// Target proof goal for `EGG-P1`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ProofGoal {
-    Eq { lhs: Expr, rhs: Expr },
-    Lt { lhs: Expr, rhs: Expr },
-    Le { lhs: Expr, rhs: Expr },
+    Eq {
+        lhs: Expr,
+        rhs: Expr,
+    },
+    Lt {
+        lhs: Expr,
+        rhs: Expr,
+    },
+    Le {
+        lhs: Expr,
+        rhs: Expr,
+    },
+    /// Signed 64-bit interval bound (e.g., guard-elimination or contract range obligation).
+    InRange {
+        expr: Expr,
+        lo: i64,
+        hi: i64,
+    },
+    /// Exact bit goal: `expr = 0 \/ expr = 1`.
+    IsBit {
+        expr: Expr,
+    },
+    /// Power-of-two grid alignment goal: `(2 : Int)^log2 | expr.toInt`.
+    OnGrid {
+        expr: Expr,
+        log2: u32,
+    },
+}
+
+/// Request to synthesize a complete `MC1Proof.lean` directly from Noble's generated `MC1Obligation`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ContractProveRequest {
+    pub obligation_lean: String,
+    #[serde(default)]
+    pub budgets: Budgets,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -105,16 +176,40 @@ pub struct EggP1Request {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum NgraphNode {
-    Input { slot: u32 },
-    Const { value: i64 },
-    I64Add { a: u32, b: u32 },
-    I64Sub { a: u32, b: u32 },
-    I64Mul { a: u32, b: u32 },
-    I64Eq { a: u32, b: u32 },
+    Input {
+        slot: u32,
+    },
+    Const {
+        value: i64,
+    },
+    I64Add {
+        a: u32,
+        b: u32,
+    },
+    I64Sub {
+        a: u32,
+        b: u32,
+    },
+    I64Mul {
+        a: u32,
+        b: u32,
+    },
+    I64Eq {
+        a: u32,
+        b: u32,
+    },
     /// Trapping / guarded / unsupported nodes.
-    I64Div { a: u32, b: u32 },
-    GuardExact { value_node: u32, exact: i64 },
-    F32Op { name: String },
+    I64Div {
+        a: u32,
+        b: u32,
+    },
+    GuardExact {
+        value_node: u32,
+        exact: i64,
+    },
+    F32Op {
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -189,8 +284,12 @@ pub struct ScopedCertStep {
 pub enum WireExpr {
     Id,
     Swap,
-    Dup { is_data: bool },
-    Drop { is_data: bool },
+    Dup {
+        is_data: bool,
+    },
+    Drop {
+        is_data: bool,
+    },
     Atom {
         name: String,
         #[serde(default)]
@@ -204,9 +303,16 @@ pub enum WireExpr {
         #[serde(default = "default_one")]
         step_cost: u64,
     },
-    Dip { body: Box<WireExpr> },
-    Compose { left: Box<WireExpr>, right: Box<WireExpr> },
-    Reflect { body: Box<WireExpr> },
+    Dip {
+        body: Box<WireExpr>,
+    },
+    Compose {
+        left: Box<WireExpr>,
+        right: Box<WireExpr>,
+    },
+    Reflect {
+        body: Box<WireExpr>,
+    },
 }
 
 const fn default_true() -> bool {
@@ -223,13 +329,75 @@ pub struct WireOptRequest {
     pub budgets: Budgets,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BabbleProgram {
+    pub name: String,
+    pub tokens: Vec<String>,
+    #[serde(default)]
+    pub has_effect: bool,
+    #[serde(default)]
+    pub trapping: bool,
+    #[serde(default = "default_true")]
+    pub is_data: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BabbleExtractRequest {
+    pub programs: Vec<BabbleProgram>,
+    #[serde(default = "default_max_defs")]
+    pub max_defs: usize,
+    #[serde(default = "default_min_occ")]
+    pub min_occurrences: usize,
+    #[serde(default)]
+    pub budgets: Budgets,
+}
+
+const fn default_max_defs() -> usize {
+    4
+}
+const fn default_min_occ() -> usize {
+    2
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ExtractedDef {
+    pub name: String,
+    pub body_tokens: Vec<String>,
+    pub stack_in_arity: usize,
+    pub stack_out_arity: usize,
+    pub occurrences: usize,
+    pub mdl_savings: usize,
+    pub equivalence_law: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RefactoredProgram {
+    pub name: String,
+    pub original_tokens: Vec<String>,
+    pub normalized_tokens: Vec<String>,
+    pub refactored_tokens: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BabbleExtractResult {
+    pub mdl_before: usize,
+    pub mdl_after: usize,
+    pub library_cost: usize,
+    pub corpus_cost_after: usize,
+    pub extracted_defs: Vec<ExtractedDef>,
+    pub refactored_programs: Vec<RefactoredProgram>,
+    pub rejected_unsafe_programs: Vec<String>,
+}
+
 /// Top-level worker request envelope.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
 pub enum Request {
     EggP1(EggP1Request),
+    ContractProve(ContractProveRequest),
     NgraphOpt(NgraphOptRequest),
     WireOpt(WireOptRequest),
+    BabbleExtract(BabbleExtractRequest),
 }
 
 /// Top-level worker response envelope matching `design.md` §5 taxonomy.
@@ -260,6 +428,8 @@ pub struct Response {
     pub wire_steps: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_summary: Option<CostSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub babble_result: Option<BabbleExtractResult>,
     pub stats: ProducerStats,
 }
 
@@ -293,6 +463,7 @@ impl Response {
             optimized_wire: None,
             wire_steps: None,
             cost_summary: None,
+            babble_result: None,
             stats: ProducerStats::default(),
         }
     }
@@ -312,6 +483,7 @@ impl Response {
             optimized_wire: None,
             wire_steps: None,
             cost_summary: None,
+            babble_result: None,
             stats,
         }
     }

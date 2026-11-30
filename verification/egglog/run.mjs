@@ -433,6 +433,174 @@ try {
     results['EGG-CASE-10'] = { status: 'passed', benchmarks: rows };
   }
 
+  // ── EGG-CASE-11: Real `noble verify --proof-producer egglog --emit` on algebraic ring contract + egglog-free replay ──
+  {
+    const cPath = path.join(tmp, 'case11-ring.noble-contract');
+    const emitDir = path.join(tmp, 'case11-emit');
+    fs.writeFileSync(cPath, [
+      '(contract 1 ring-identity',
+      '  (input (a I64) (b I64) (c I64))',
+      '  (output (y I64))',
+      '  (program [ + * ])',
+      '  (requires true)',
+      '  (ensures (eq (out y) (add (mul (in c) (in a)) (mul (in b) (in a))))))',
+    ].join('\n') + '\n');
+    const vRes = runCmd(nobleBin, ['verify', cPath, '--proof-producer', 'egglog', '--emit', emitDir]);
+    assert.equal(vRes.status, 0, `case11 verify failed:\n${vRes.stdout}\n${vRes.stderr}`);
+    const vRep = JSON.parse(vRes.stdout.trim());
+    assert.equal(vRep.outcome, 'proved');
+    assert.equal(vRep.independent_recheck, true);
+    assert.equal(vRep.proof_request.producer, 'egglog');
+
+    const replayEnv = { ...baseEnv };
+    delete replayEnv.NOBLE_EGGLOG_WORKER;
+    const rRes = runCmd(nobleBin, ['verify', cPath, '--proof', path.join(emitDir, 'MC1Proof.lean')], { env: replayEnv });
+    assert.equal(rRes.status, 0, `case11 replay without egglog failed:\n${rRes.stdout}\n${rRes.stderr}`);
+    const rRep = JSON.parse(rRes.stdout.trim());
+    assert.equal(rRep.outcome, 'proved');
+    assert.equal(rRep.independent_recheck, true);
+    results['EGG-CASE-11'] = {
+      status: 'passed',
+      outcome: vRep.outcome,
+      independent_recheck: true,
+      replay_without_egglog: true,
+    };
+  }
+
+  // ── EGG-CASE-12: Real `noble verify --proof-producer=egglog` on contextual Datalog range/interval contract ──
+  {
+    const cPath = path.join(tmp, 'case12-range.noble-contract');
+    const emitDir = path.join(tmp, 'case12-emit');
+    fs.writeFileSync(cPath, [
+      '(contract 1 range-add-five',
+      '  (input (x I64) (y I64))',
+      '  (output (z I64))',
+      '  (program [ + 5 + ])',
+      '  (requires (and (and (le 0 (in x)) (le (in x) 10)) (and (le 0 (in y)) (le (in y) 20))))',
+      '  (ensures (and (le 5 (out z)) (le (out z) 35))))',
+    ].join('\n') + '\n');
+    const vRes = runCmd(nobleBin, ['verify', cPath, '--proof-producer=egglog', '--emit', emitDir]);
+    assert.equal(vRes.status, 0, `case12 range verify failed:\n${vRes.stdout}\n${vRes.stderr}`);
+    const vRep = JSON.parse(vRes.stdout.trim());
+    assert.equal(vRep.outcome, 'proved');
+    assert.equal(vRep.independent_recheck, true);
+    results['EGG-CASE-12'] = {
+      status: 'passed',
+      outcome: vRep.outcome,
+      independent_recheck: true,
+      emitted_proof_bytes: fs.statSync(path.join(emitDir, 'MC1Proof.lean')).size,
+    };
+  }
+
+  // ── EGG-CASE-13: Datalog InRange (guard elimination), IsBit, and OnGrid Lean 4.35 kernel verification ──
+  {
+    const rangeResp = workerCall({
+      mode: 'egg-p1',
+      target: 'mc1',
+      vars: ['x', 'y'],
+      goal: {
+        kind: 'in-range',
+        expr: {
+          op: 'add',
+          left: { op: 'mul', left: { op: 'var', name: 'x' }, right: { op: 'lit', value: 2 } },
+          right: { op: 'var', name: 'y' },
+        },
+        lo: 0,
+        hi: 50,
+      },
+      hypotheses: [
+        { kind: 'in-range', name: 'hx', expr: { op: 'var', name: 'x' }, lo: 0, hi: 10 },
+        { kind: 'in-range', name: 'hy', expr: { op: 'var', name: 'y' }, lo: 0, hi: 20 },
+      ],
+    });
+    assert.equal(rangeResp.status, 'ok');
+    const rangeAxioms = checkLeanStrict(rangeResp.lean_theorem);
+
+    const bitResp = workerCall({
+      mode: 'egg-p1',
+      target: 'mc1',
+      vars: ['a', 'b'],
+      goal: {
+        kind: 'is-bit',
+        expr: { op: 'mul', left: { op: 'var', name: 'a' }, right: { op: 'var', name: 'b' } },
+      },
+      hypotheses: [
+        { kind: 'is-bit', name: 'ha', expr: { op: 'var', name: 'a' } },
+        { kind: 'in-range', name: 'hb', expr: { op: 'var', name: 'b' }, lo: 0, hi: 1 },
+      ],
+    });
+    assert.equal(bitResp.status, 'ok');
+    const bitAxioms = checkLeanStrict(bitResp.lean_theorem);
+
+    const gridResp = workerCall({
+      mode: 'egg-p1',
+      target: 'mc1',
+      vars: ['a', 'b'],
+      goal: {
+        kind: 'on-grid',
+        expr: {
+          op: 'add',
+          left: { op: 'mul', left: { op: 'var', name: 'a' }, right: { op: 'var', name: 'b' } },
+          right: { op: 'lit', value: 16 },
+        },
+        log2: 4,
+      },
+      hypotheses: [
+        { kind: 'on-grid', name: 'ha', expr: { op: 'var', name: 'a' }, log2: 3 },
+        { kind: 'on-grid', name: 'hb', expr: { op: 'var', name: 'b' }, log2: 2 },
+      ],
+    });
+    assert.equal(gridResp.status, 'ok');
+    const gridAxioms = checkLeanStrict(gridResp.lean_theorem);
+
+    results['EGG-CASE-13'] = {
+      status: 'passed',
+      in_range_axioms: rangeAxioms,
+      is_bit_axioms: bitAxioms,
+      on_grid_axioms: gridAxioms,
+    };
+  }
+
+  // ── EGG-CASE-14: Fail-closed negative controls for `noble verify --proof-producer egglog` ──
+  {
+    // 1. False contract (wrapping overflow makes x < x+1 false) MUST return unknown/producer-exhausted, NEVER proved
+    const falseRes = runCmd(nobleBin, [
+      'verify',
+      path.join(root, 'verification/mc1/monotonic.noble-contract'),
+      '--proof-producer',
+      'egglog',
+    ]);
+    assert.notEqual(falseRes.status, 0);
+    const falseRep = JSON.parse(falseRes.stdout.trim());
+    assert.equal(falseRep.outcome, 'unknown');
+    assert.equal(falseRep.independent_recheck, false);
+
+    // 2. Tampered worker returning a bogus Lean proof MUST be rejected by Lean consumer
+    const bogusSrc = path.join(tmp, 'bogus_contract_worker.rs');
+    const bogusBin = path.join(tmp, 'bogus_contract_worker');
+    fs.writeFileSync(bogusSrc, `fn main() {
+      println!(r#"{{"schema":"noble-egglog-worker/v1","status":"ok","category":"checked-candidate","lean_theorem":"import MC1Obligation\\nnamespace MC1Proof\\ntheorem proof : MC1Obligation.claim := by sorry\\nend MC1Proof\\n","stats":{{"iterations":0,"enodes":0,"elapsed_ms":0}}}}"#);
+    }\n`);
+    const rc = runCmd(rustcBin, ['-O', bogusSrc, '-o', bogusBin]);
+    assert.equal(rc.status, 0, `rustc bogus worker failed: ${rc.stderr}`);
+    const bogusRes = runCmd(
+      nobleBin,
+      ['verify', path.join(root, 'verification/mc1/increment.noble-contract'), '--proof-producer', 'egglog'],
+      { env: { ...baseEnv, NOBLE_EGGLOG_WORKER: bogusBin } },
+    );
+    assert.notEqual(bogusRes.status, 0);
+    const bogusRep = JSON.parse(bogusRes.stdout.trim());
+    assert.notEqual(bogusRep.outcome, 'proved');
+    assert.equal(bogusRep.independent_recheck, false);
+
+    results['EGG-CASE-14'] = {
+      status: 'passed',
+      false_contract_outcome: falseRep.outcome,
+      tampered_sorry_worker_rejected: true,
+      tampered_outcome: bogusRep.outcome,
+    };
+  }
+
   console.log(JSON.stringify({ schema: 'noble-egglog-e2e/v1', result: 'passed', cases: results }, null, 2));
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

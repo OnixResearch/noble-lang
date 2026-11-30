@@ -27,7 +27,10 @@ fn live_mask(nodes: &[NgraphNode], outputs: &[u32]) -> Vec<bool> {
     let mut live = vec![false; nodes.len()];
     let mut stack: Vec<u32> = outputs.to_vec();
     for (idx, node) in nodes.iter().enumerate() {
-        if matches!(node, NgraphNode::Input { .. } | NgraphNode::GuardExact { .. }) {
+        if matches!(
+            node,
+            NgraphNode::Input { .. } | NgraphNode::GuardExact { .. }
+        ) {
             stack.push(idx as u32);
         }
     }
@@ -133,9 +136,33 @@ const SCOPED_DATALOG_PROGRAM: &str = r#"
 ;   guard_id = -1 unless kind = 2
 (relation ValConst (i64 i64 i64 i64))
 
-(rule ((NodeConst n v)) ((ValConst n v 0 -1)))
-(rule ((InputFactConst n v)) ((ValConst n v 1 -1)))
-(rule ((GuardPins g n v)) ((ValConst n v 2 g)))
+; Datalog ngraph-facts/0 interval, bit, and grid transfer over guarded DAGs
+(relation NodeRange (i64 i64 i64 i64 i64))
+(relation NodeBit (i64))
+(relation NodeGrid (i64 i64))
+
+(rule ((NodeConst n v)) ((ValConst n v 0 -1) (NodeRange n v v 0 -1)))
+(rule ((InputFactConst n v)) ((ValConst n v 1 -1) (NodeRange n v v 1 -1)))
+(rule ((GuardPins g n v)) ((ValConst n v 2 g) (NodeRange n v v 2 g)))
+(rule ((NodeRange n c c k g)) ((ValConst n c k g)))
+(rule ((NodeRange n 0 1 _ _)) ((NodeBit n)))
+(rule ((NodeAdd idx a b)
+       (NodeRange a lo1 hi1 ka ga) (< ga idx)
+       (NodeRange b lo2 hi2 kb gb) (< gb idx)
+       (<= -4000000000000000000 lo1) (<= hi1 4000000000000000000)
+       (<= -4000000000000000000 lo2) (<= hi2 4000000000000000000))
+      ((NodeRange idx (+ lo1 lo2) (+ hi1 hi2) (max ka kb) (max ga gb))))
+(rule ((NodeSub idx a b)
+       (NodeRange a lo1 hi1 ka ga) (< ga idx)
+       (NodeRange b lo2 hi2 kb gb) (< gb idx)
+       (<= -4000000000000000000 lo1) (<= hi1 4000000000000000000)
+       (<= -4000000000000000000 lo2) (<= hi2 4000000000000000000))
+      ((NodeRange idx (- lo1 hi2) (- hi1 lo2) (max ka kb) (max ga gb))))
+(rule ((NodeMul idx a b) (NodeBit a) (NodeBit b)) ((NodeBit idx)))
+(rule ((NodeAdd idx a b) (NodeGrid a k) (NodeGrid b k)) ((NodeGrid idx k)))
+(rule ((NodeSub idx a b) (NodeGrid a k) (NodeGrid b k)) ((NodeGrid idx k)))
+(rule ((NodeMul idx a b) (NodeGrid a k1) (NodeGrid b k2))
+      ((NodeGrid idx (min (+ k1 k2) 63))))
 
 ; Valid scoped fold candidate at node `idx` (op_kind: 0=add, 1=sub, 2=mul):
 ; Guard dominance strictly enforced by `(< g idx)` so first-failing-guard order is preserved!
@@ -401,6 +428,7 @@ fn handle_scoped(req: &NgraphOptRequest, start: Instant) -> Response {
             orig_model_cost,
             opt_model_cost: orig_model_cost,
         }),
+        babble_result: None,
         stats: ProducerStats {
             iterations: 1,
             enodes,
@@ -683,6 +711,7 @@ pub fn handle(req: &NgraphOptRequest) -> Response {
             orig_model_cost,
             opt_model_cost,
         }),
+        babble_result: None,
         stats: ProducerStats {
             iterations,
             enodes: total_enodes,

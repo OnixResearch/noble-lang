@@ -311,7 +311,11 @@ pub fn handle(req: &WireOptRequest) -> Response {
     }
     let mut idx_tree = IndexedTree::new();
     let _root = idx_tree.emit(&req.expr);
-    let prog = format!("{}(run {})\n", idx_tree.facts, req.budgets.max_iterations.max(4));
+    let prog = format!(
+        "{}(run {})\n",
+        idx_tree.facts,
+        req.budgets.max_iterations.max(4)
+    );
     if let Err(err) = egraph.parse_and_run_program(None, &prog) {
         return Response::unknown(
             "producer-internal",
@@ -337,7 +341,13 @@ pub fn handle(req: &WireOptRequest) -> Response {
     // Step 2: Apply safety-gated rewrites
     let mut cursor = 0usize;
     let mut steps = Vec::new();
-    let candidate = optimize_node(&req.expr, &mut cursor, &unsafe_ids, &non_data_ids, &mut steps);
+    let candidate = optimize_node(
+        &req.expr,
+        &mut cursor,
+        &unsafe_ids,
+        &non_data_ids,
+        &mut steps,
+    );
 
     // Step 3: Enforce strict monotone `(alloc_cost, step_cost)` quota policy (`EGG-CASE-08`)
     let (opt_alloc, opt_step, opt_nodes, opt_depth) = wire_metrics(&candidate);
@@ -387,6 +397,7 @@ pub fn handle(req: &WireOptRequest) -> Response {
             orig_model_cost: orig_step + orig_alloc,
             opt_model_cost: f_step + f_alloc,
         }),
+        babble_result: None,
         stats: ProducerStats {
             iterations: 1,
             enodes,
