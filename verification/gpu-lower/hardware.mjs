@@ -1620,6 +1620,19 @@ void check_wkv7(int64_t B, int64_t T, const float* s0, const float* w, const flo
       };
     }
 
+    // ── GPU-HW-15..17: 2D Shared-Memory Tiled GEMM + Noble ADTs/Tuples/4M Buffers + `compiler-lab validate elf-facts` & Byte-Exact `.text` vs `rustc -O3` ──
+    {
+      const frRes = runCmd('bun', [path.join(repoRoot, 'verification/gpu-lower/frontier.mjs')], {
+        env: { ...baseEnv, COMPILER_LAB_BIN: compilerLabBin, ALIVE_TV_BIN: aliveTvBin },
+      });
+      assert.equal(frRes.status, 0, `frontier.mjs failed:\n${frRes.stdout}\n${frRes.stderr}`);
+      const fr = JSON.parse(frRes.stdout.trim());
+      assert.equal(fr.status, 'passed');
+      results['GPU-HW-15'] = fr.cases['GPU-HW-15'];
+      results['GPU-HW-16'] = fr.cases['GPU-HW-16'];
+      results['GPU-HW-17'] = fr.cases['GPU-HW-17'];
+    }
+
     console.log(JSON.stringify({ schema: 'noble-gpu-hw-verification/v1', status: 'passed', cases: results }, null, 2));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

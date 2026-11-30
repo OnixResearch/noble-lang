@@ -11,10 +11,11 @@ use noble_gpu_lower::equiv::{
 };
 use noble_gpu_lower::ir::{blake3_domain, parse_ngraph, sanitize_ident, GraphProfile};
 use noble_gpu_lower::lower_cuda_hip::{emit_cuda_hip_and_c11, parse_cuda_hip_scalar_to_egg_expr};
+use noble_gpu_lower::lower_gemm_tiled::emit_tiled_gemm_bundle;
 use noble_gpu_lower::lower_llvm_gpu::{build_compiler_lab_llvm_pair_request, emit_all_llvm_gpu};
 use noble_gpu_lower::lower_mlir::{emit_mlir, parse_mlir_scalar_to_egg_expr};
 use noble_gpu_lower::lower_mlx::{emit_mlx, parse_mlx_metal_to_egg_expr, parse_mlx_py_to_egg_expr};
-use noble_gpu_lower::lower_noble_native::lower_noble_to_native_llvm;
+use noble_gpu_lower::lower_noble_native::lower_noble_to_native_llvm_with_buffers;
 use noble_gpu_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
 use serde::Deserialize;
 
@@ -45,8 +46,20 @@ enum LowerRequest {
     },
     LowerNobleNative {
         fn_name: String,
+        #[serde(default)]
+        num_buffers: usize,
         num_inputs: usize,
         noble_source: String,
+    },
+    LowerTiledGemm {
+        m: usize,
+        k: usize,
+        n: usize,
+        #[serde(default = "default_seed")]
+        seed: u64,
+        input_relation: Option<InputRelation>,
+        max_abs_a: f64,
+        max_abs_b: f64,
     },
 }
 
@@ -199,11 +212,30 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
         }
         LowerRequest::LowerNobleNative {
             fn_name,
+            num_buffers,
             num_inputs,
             noble_source,
         } => {
-            let art = lower_noble_to_native_llvm(&fn_name, num_inputs, &noble_source)?;
+            let art = lower_noble_to_native_llvm_with_buffers(
+                &fn_name,
+                num_buffers,
+                num_inputs,
+                &noble_source,
+            )?;
             serde_json::to_value(art).map_err(|e| e.to_string())
+        }
+        LowerRequest::LowerTiledGemm {
+            m,
+            k,
+            n,
+            seed,
+            input_relation,
+            max_abs_a,
+            max_abs_b,
+        } => {
+            let bundle =
+                emit_tiled_gemm_bundle(m, k, n, seed, input_relation, max_abs_a, max_abs_b)?;
+            serde_json::to_value(bundle).map_err(|e| e.to_string())
         }
     }
 }

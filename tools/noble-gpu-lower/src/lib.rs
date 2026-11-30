@@ -8,6 +8,7 @@ pub mod certify;
 pub mod equiv;
 pub mod ir;
 pub mod lower_cuda_hip;
+pub mod lower_gemm_tiled;
 pub mod lower_llvm_gpu;
 pub mod lower_mlir;
 pub mod lower_mlx;
