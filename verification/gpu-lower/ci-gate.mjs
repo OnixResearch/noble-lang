@@ -1,12 +1,16 @@
 #!/usr/bin/env bun
-// Host-Free Local CI Regression Gate + Mach-O ARM64 Binary Facts Verification (`GPU-HW-22`):
-// Runs 100% locally on x86_64 Linux with ZERO SSH required:
-// 1. `noble-gpu-lower` unit tests & zero-warning `cargo clippy`
-// 2. MLIR -> LLVM x86_64 execution parity (128 vectors)
-// 3. Pinned `compiler-lab validate llvm-pair` + Alive2 v21.0 soundness (positive + hostile refutation)
-// 4. `llvm-mca` microarchitecture & `zero_alloca` verification
-// 5. `compiler-lab validate elf-facts` + producer-free `--replay` + 19/19 byte-exact `.text` vs `rustc -O3`
-// 6. Mach-O ARM64 (`arm64-apple-darwin` / `apple-m4`) binary facts via `llvm-readobj` + `llvm-objdump`
+// Host-Free Local CI Regression Gate (`GPU-HW-22` + `GPU-HW-28` + `GPU-HW-31` + `GPU-HW-33` + `GPU-HW-36`):
+// Runs 100% locally on x86_64 Linux with ZERO SSH required (<25s):
+//  1. `noble-gpu-lower` unit tests & zero-warning `cargo clippy`
+//  2. MLIR / native Noble lowering -> LLVM 21 x86_64 & ARM64
+//  3. Pinned Alive2 v21.0 soundness (positive + hostile refutation)
+//  4. `llvm-mca` microarchitecture & `zero_alloca` verification
+//  5. `compiler-lab validate elf-facts` + producer-free `--replay` + 19/19 byte-exact `.text` vs `rustc -O3`
+//  6. Mach-O ARM64 (`arm64-apple-darwin` / `apple-m4`) binary facts via `llvm-readobj` + `llvm-objdump`
+//  7. `GPU-HW-28`: Pinned Lean 4.35 verification of `AffineNoAliasSound.lean` & `AsyncGpuRaceFreedom.lean` (0 `sorryAx`, `[propext]`-only)
+//  8. `GPU-HW-31`: `build-ffi` (`libnoble_wire.so`, `libnoble_wire.a`, `.note.noble.cert`, C/Rust/Python bindings)
+//  9. `GPU-HW-33`: `build-nssa --no-libc --stream-io --debug-dwarf` + `llvm-dwarfdump` & streaming ELF execution
+// 10. `GPU-HW-36`: `verify-elf` positive PASS + 1-byte `.text` tamper (`E_TEXT_TAMPERED`) + 1-byte `.note.noble.cert` tamper (`E_CERT_TAMPERED`) + stripped-cert (`E_CERT_MISSING`)
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -21,7 +25,9 @@ const clangBin = process.env.NOBLE_CLANG_BIN || '/nix/store/2msw5nclhpsm80z65dqm
 const rustBinDir = process.env.NOBLE_RUST_BIN_DIR || '/nix/store/1yvh3d6y3fj3xk2dgwczrp1dj5svd92c-rust-default-1.96.0-nightly-2026-03-21/bin';
 const rustcBin = path.join(rustBinDir, 'rustc');
 const cargoBin = path.join(rustBinDir, 'cargo');
+const leanBin = process.env.NOBLE_LEAN_BIN || '/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean';
 const readelfBin = process.env.NOBLE_READELF_BIN || '/nix/store/06cd0la3gmknmkfnl3h2l2d462hl757q-binutils-wrapper-2.46/bin/readelf';
+const objcopyBin = process.env.NOBLE_OBJCOPY_BIN || '/nix/store/06cd0la3gmknmkfnl3h2l2d462hl757q-binutils-wrapper-2.46/bin/objcopy';
 const compilerLabBin = process.env.COMPILER_LAB_BIN || '/nix/store/ncb6i0xq1hnipdn4fyw9frzdav4qfjzk-compiler-lab-0.1.0/bin/compiler-lab';
 const aliveTvBin = process.env.ALIVE_TV_BIN || '/nix/store/cmd2szycwm1v9y3fd5qb9xbyzzjcq18a-compiler-lab-alive2-llvm21-913e1556032ee70a9ebf147b5a0c7e10086b7490/bin/alive-tv';
 
@@ -30,11 +36,109 @@ const llcBin = path.join(llvm21BinDir, 'llc');
 const mcaBin = path.join(llvm21BinDir, 'llvm-mca');
 const objdumpBin = path.join(llvm21BinDir, 'llvm-objdump');
 const readobjBin = path.join(llvm21BinDir, 'llvm-readobj');
+const dwarfdumpBin = path.join(llvm21BinDir, 'llvm-dwarfdump');
+
+const WIRE_FFI_NSSA = `// Multi-function noble-ssa/0 Wire-Protocol library for GPU-HW-31 & GPU-HW-36 CI gate
+fn wire_frame_step(%w: i64) -> i64 {
+  %magic_raw = i64.shr %w, 48
+  %magic = i64.and %magic_raw, 65535
+  %len_raw = i64.shr %w, 32
+  %len = i64.and %len_raw, 65535
+  %is_magic = i64.eq %magic, 20034
+  %len_ok = i64.lt %len, 4096
+  %valid = i64.and %is_magic, %len_ok
+  %tag = if %valid {
+    %x = i64.xor %w, 2654435761
+    %h = i64.mul %x, 1099511628211
+    yield %h
+  } else {
+    %err = i64.or %len, 3735879680
+    yield %err
+  }
+  ret %tag
+}
+
+fn wire_frame_validate_batch(buf %frames, buf %out_tags, %n: i64) -> i64 {
+  %digest = iterate %n (%i, %acc = 0) {
+    %w = buf.load %frames, %i
+    %magic_raw = i64.shr %w, 48
+    %magic = i64.and %magic_raw, 65535
+    %len_raw = i64.shr %w, 32
+    %len = i64.and %len_raw, 65535
+    %is_magic = i64.eq %magic, 20034
+    %len_ok = i64.lt %len, 4096
+    %valid = i64.and %is_magic, %len_ok
+    %tag = if %valid {
+      %x = i64.xor %w, 2654435761
+      %h = i64.mul %x, 1099511628211
+      yield %h
+    } else {
+      %err = i64.or %len, 3735879680
+      yield %err
+    }
+    buf.store %out_tags, %i, %tag
+    %acc_next = i64.xor %acc, %tag
+    yield %acc_next
+  }
+  ret %digest
+}
+`;
+
+const WIRE_STREAM_NSSA = `// Multi-function noble-ssa/0 streaming ELF for GPU-HW-33 CI gate
+struct FrameHdr { magic: i64, len: i64, flags: i64 }
+
+fn parse_hdr(%w: i64) -> FrameHdr {
+  %magic_raw = i64.shr %w, 48
+  %magic = i64.and %magic_raw, 65535
+  %len_raw = i64.shr %w, 32
+  %len = i64.and %len_raw, 65535
+  %flags_raw = i64.shr %w, 16
+  %flags = i64.and %flags_raw, 65535
+  %hdr = struct.new FrameHdr { magic: %magic, len: %len, flags: %flags }
+  ret %hdr
+}
+
+fn score_frame(%w: i64) -> i64 {
+  %hdr = call parse_hdr(%w)
+  %m = struct.get %hdr, magic
+  %l = struct.get %hdr, len
+  %f = struct.get %hdr, flags
+  %is_magic = i64.eq %m, 20034
+  %len_ok = i64.lt %l, 4096
+  %valid = i64.and %is_magic, %len_ok
+  %tag = if %valid {
+    %xf = i64.xor %w, %f
+    %x = i64.xor %xf, 2654435761
+    %h = i64.mul %x, 1099511628211
+    yield %h
+  } else {
+    %err = i64.or %l, 3735879680
+    yield %err
+  }
+  ret %tag
+}
+
+fn validate_stream(buf %frames, buf %out_tags, %n: i64) -> i64 {
+  %in_s = slice.view %frames, 0, %n
+  %out_s = slice.view %out_tags, 0, %n
+  %digest = iterate %n (%i, %acc = 0) {
+    %w = slice.load %in_s, %i
+    %tag = call score_frame(%w)
+    slice.store %out_s, %i, %tag
+    %acc_next = i64.xor %acc, %tag
+    yield %acc_next
+  }
+  ret %digest
+}
+`;
 
 function runCmd(bin, args, opts = {}) {
   return spawnSync(bin, args, {
-    encoding: 'utf8',
-    env: opts.env || { ...process.env, PATH: `${rustBinDir}:${llvm21BinDir}:${path.dirname(clangBin)}:${path.dirname(readelfBin)}:${process.env.PATH}` },
+    encoding: opts.encoding ?? 'utf8',
+    env: opts.env || {
+      ...process.env,
+      PATH: `${rustBinDir}:${llvm21BinDir}:${path.dirname(clangBin)}:${path.dirname(readelfBin)}:${process.env.PATH}`,
+    },
     input: opts.input,
     cwd: opts.cwd || repoRoot,
     maxBuffer: 32 * 1024 * 1024,
@@ -62,15 +166,24 @@ const t0 = Date.now();
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'noble-ci-gate-'));
 
 try {
-  // 1. Unit tests & zero-warning clippy
+  // 1. Unit tests & zero-warning clippy (+ ensure release binary exists if missing)
+  const cargoEnv = { ...process.env, CARGO_TARGET_DIR: targetRoot, PATH: `${rustBinDir}:${process.env.PATH}` };
   const testRes = runCmd(cargoBin, ['test', '--manifest-path', 'tools/noble-gpu-lower/Cargo.toml'], {
-    env: { ...process.env, CARGO_TARGET_DIR: targetRoot, PATH: `${rustBinDir}:${process.env.PATH}` },
+    env: cargoEnv,
   });
   assert.equal(testRes.status, 0, `cargo test failed:\n${testRes.stdout}\n${testRes.stderr}`);
-  const clippyRes = runCmd(cargoBin, ['clippy', '--manifest-path', 'tools/noble-gpu-lower/Cargo.toml', '--all-targets', '--', '-D', 'warnings'], {
-    env: { ...process.env, CARGO_TARGET_DIR: targetRoot, PATH: `${rustBinDir}:${process.env.PATH}` },
-  });
+  const clippyRes = runCmd(
+    cargoBin,
+    ['clippy', '--manifest-path', 'tools/noble-gpu-lower/Cargo.toml', '--all-targets', '--', '-D', 'warnings'],
+    { env: cargoEnv },
+  );
   assert.equal(clippyRes.status, 0, `cargo clippy failed:\n${clippyRes.stdout}\n${clippyRes.stderr}`);
+  if (!fs.existsSync(gpuLowerBin)) {
+    const buildRes = runCmd(cargoBin, ['build', '--release', '--manifest-path', 'tools/noble-gpu-lower/Cargo.toml'], {
+      env: cargoEnv,
+    });
+    assert.equal(buildRes.status, 0, `cargo build --release failed:\n${buildRes.stdout}\n${buildRes.stderr}`);
+  }
 
   // 2. Lower rwkv7_offset_poly & adt_sum_dispatch via Noble native compiler
   const polyArt = callJson(gpuLowerBin, {
@@ -125,7 +238,7 @@ pub extern "C" fn rwkv7_offset_poly(a: i64, b: i64) -> i64 {
   const hostileLl = path.join(tmpDir, 'poly_hostile.ll');
   fs.writeFileSync(hostileLl, fs.readFileSync(polyO3Ll, 'utf8').replace('shl i64', 'shl i64 ').replace(', 16', ', 15'));
   const aliveNeg = runCmd(aliveTvBin, ['--disable-poison-input', '--disable-undef-input', polyO3Ll, hostileLl]);
-  assert.ok(aliveNeg.stdout.includes('Transformation doesn\'t verify!'), `Hostile mutation was NOT caught:\n${aliveNeg.stdout}`);
+  assert.ok(aliveNeg.stdout.includes("Transformation doesn't verify!"), `Hostile mutation was NOT caught:\n${aliveNeg.stdout}`);
 
   // 4. llvm-mca microarchitecture & zero_alloca check
   const mcaRes = runCmd(mcaBin, [polyS]);
@@ -219,12 +332,168 @@ pub extern "C" fn rwkv7_offset_poly(a: i64, b: i64) -> i64 {
   const machoPoly = machoVerify(polyArmO, 'rwkv7_offset_poly', 'lsl');
   const machoAdt = machoVerify(adtArmO, 'adt_sum_dispatch', 'csel');
 
+  // 7. GPU-HW-28: Pinned Lean 4.35 verification of AffineNoAliasSound.lean & AsyncGpuRaceFreedom.lean
+  const leanProofPaths = [
+    path.join(repoRoot, 'verification/gpu-lower/proofs/AffineNoAliasSound.lean'),
+    path.join(repoRoot, 'verification/gpu-lower/proofs/AsyncGpuRaceFreedom.lean'),
+  ];
+  const leanProofResults = [];
+  for (const proofPath of leanProofPaths) {
+    const lt0 = Date.now();
+    const lres = runCmd(leanBin, [proofPath]);
+    const lms = Date.now() - lt0;
+    assert.equal(lres.status, 0, `Lean 4.35 failed on ${proofPath}:\n${lres.stdout}\n${lres.stderr}`);
+    assert.ok(!lres.stdout.includes('sorryAx'), `sorryAx detected in ${proofPath}:\n${lres.stdout}`);
+    assert.ok(!lres.stderr.includes('error'), `stderr error in ${proofPath}:\n${lres.stderr}`);
+    const axiomLines = lres.stdout
+      .split('\n')
+      .map((s) => s.trim())
+      .filter((s) => s.startsWith("'"));
+    assert.ok(axiomLines.length >= 5, `expected >= 5 #print axioms lines in ${proofPath}`);
+    for (const line of axiomLines) {
+      const ok =
+        line.endsWith('does not depend on any axioms') ||
+        line.endsWith('depends on axioms: [propext]');
+      assert.ok(ok, `unexpected axiom in ${proofPath}: ${line}`);
+    }
+    leanProofResults.push({
+      file: path.basename(proofPath),
+      elapsed_ms: lms,
+      theorems_verified: axiomLines.length,
+      sorry_count: 0,
+      axioms_policy: '[propext]-only',
+    });
+  }
+
+  // 8. GPU-HW-31: build-ffi (`libnoble_wire.so` + `.note.noble.cert` + bindings)
+  const ffiDir = path.join(tmpDir, 'ffi_out');
+  const wireNssaPath = path.join(tmpDir, 'noble_wire.nssa');
+  fs.writeFileSync(wireNssaPath, WIRE_FFI_NSSA);
+  const bfRes = runCmd(gpuLowerBin, [
+    'build-ffi',
+    wireNssaPath,
+    '--out-dir',
+    ffiDir,
+    '--lib-name',
+    'noble_wire',
+  ]);
+  assert.equal(bfRes.status, 0, `build-ffi failed:\n${bfRes.stdout}\n${bfRes.stderr}`);
+  const bfJson = JSON.parse(bfRes.stdout);
+  assert.equal(bfJson.status, 'ok');
+  assert.equal(bfJson.certificate.schema, 'noble-ffi-cert/v1');
+  assert.equal(bfJson.certificate.affine_proven_disjoint, true);
+  assert.equal(bfJson.certificate.llvm_audit_passed, true);
+  assert.equal(bfJson.certificate.alive2_outcome, 'sound');
+  assert.ok(bfJson.certificate.text_blake3 && bfJson.certificate.text_blake3.length === 64);
+  assert.ok(bfJson.certificate.text_size_bytes > 0);
+  const soPath = bfJson.artifacts.shared_lib;
+  const aPath = bfJson.artifacts.static_lib;
+  assert.ok(fs.existsSync(soPath) && fs.existsSync(aPath));
+  const reS = runCmd(readelfBin, ['-S', soPath]);
+  assert.equal(reS.status, 0, `readelf -S failed: ${reS.stderr}`);
+  assert.ok(/\.note\.noble\.cert\s+NOTE\b/.test(reS.stdout), '.note.noble.cert missing from libnoble_wire.so');
+  const reN = runCmd(readelfBin, ['-n', soPath]);
+  assert.equal(reN.status, 0, `readelf -n failed: ${reN.stderr}`);
+  assert.ok(reN.stdout.includes('NOBLE'), 'NOBLE ELF note owner missing');
+
+  // 9. GPU-HW-33: build-nssa --no-libc --stream-io --debug-dwarf + llvm-dwarfdump check
+  const nssaDir = path.join(tmpDir, 'nssa_out');
+  const streamNssaPath = path.join(tmpDir, 'wire_stream.nssa');
+  fs.writeFileSync(streamNssaPath, WIRE_STREAM_NSSA);
+  const bnRes = runCmd(gpuLowerBin, [
+    'build-nssa',
+    streamNssaPath,
+    '--entry',
+    'validate_stream',
+    '--out-dir',
+    nssaDir,
+    '--no-libc',
+    '--stream-io',
+    '--debug-dwarf',
+  ]);
+  assert.equal(bnRes.status, 0, `build-nssa failed:\n${bnRes.stdout}\n${bnRes.stderr}`);
+  const bnJson = JSON.parse(bnRes.stdout);
+  assert.equal(bnJson.status, 'ok');
+  assert.equal(bnJson.zero_alloca_verified, true);
+  assert.equal(bnJson.debug_dwarf, true);
+  assert.ok(bnJson.dwarf_locations_emitted >= 20);
+  const ddInfo = runCmd(dwarfdumpBin, ['--debug-info', bnJson.no_libc_exe]);
+  const ddLine = runCmd(dwarfdumpBin, ['--debug-line', bnJson.no_libc_exe]);
+  assert.equal(ddInfo.status, 0, `llvm-dwarfdump --debug-info failed: ${ddInfo.stderr}`);
+  assert.equal(ddLine.status, 0, `llvm-dwarfdump --debug-line failed: ${ddLine.stderr}`);
+  assert.ok(ddInfo.stdout.includes('wire_stream.nssa') && ddInfo.stdout.includes('DW_TAG_subprogram'));
+  assert.ok(ddLine.stdout.includes('wire_stream.nssa'));
+  // Smoke-execute the zero-libc streaming static ELF on a 2-frame binary payload
+  const w0 = (20034n << 48n) | (64n << 32n) | (1n << 16n) | 0x1234n;
+  const w1 = (0x1234n << 48n) | (128n << 32n) | 0x5678n;
+  const streamIn = Buffer.alloc(16);
+  streamIn.writeBigInt64LE(BigInt.asIntN(64, w0), 0);
+  streamIn.writeBigInt64LE(BigInt.asIntN(64, w1), 8);
+  const expTag0 = BigInt.asIntN(64, ((w0 ^ 1n) ^ 2654435761n) * 1099511628211n);
+  const expTag1 = BigInt.asIntN(64, 128n | 3735879680n);
+  const expDigest = BigInt.asIntN(64, expTag0 ^ expTag1);
+  const streamRun = runCmd(bnJson.no_libc_exe, [], { input: streamIn, encoding: 'utf8' });
+  assert.equal(streamRun.status, 0, `zero-libc streaming ELF failed (${streamRun.status}): ${streamRun.stderr}`);
+  const streamParts = streamRun.stdout.trim().split(/\s+/);
+  assert.equal(streamParts.length, 2, `unexpected streaming ELF stdout: ${streamRun.stdout}`);
+  assert.equal(Number(streamParts[0]), 2, `expected 2 frames processed, got ${streamParts[0]}`);
+  assert.equal(BigInt(streamParts[1]), expDigest, `streaming ELF digest mismatch: ${streamParts[1]} != ${expDigest}`);
+
+  // 10. GPU-HW-36: verify-elf positive PASS + 1-byte .text tamper FAIL + 1-byte .note.noble.cert tamper FAIL + missing cert FAIL
+  const vPosRes = runCmd(gpuLowerBin, ['verify-elf', soPath]);
+  assert.equal(vPosRes.status, 0, `verify-elf positive PASS failed:\n${vPosRes.stdout}\n${vPosRes.stderr}`);
+  const vPosJson = JSON.parse(vPosRes.stdout);
+  assert.equal(vPosJson.verified, true);
+  assert.equal(vPosJson.code, 'OK');
+  assert.equal(vPosJson.text_blake3, bfJson.certificate.text_blake3);
+  assert.equal(vPosJson.cert_blake3, bfJson.certificate.cert_blake3);
+
+  // 1-byte .text tamper -> E_TEXT_TAMPERED
+  const textTamperSo = path.join(tmpDir, 'libnoble_wire_text_tampered.so');
+  const soBufText = Buffer.from(fs.readFileSync(soPath));
+  soBufText[vPosJson.text_section_offset] ^= 0x01;
+  fs.writeFileSync(textTamperSo, soBufText);
+  const vTextRes = runCmd(gpuLowerBin, ['verify-elf', textTamperSo]);
+  assert.notEqual(vTextRes.status, 0, 'verify-elf MUST reject 1-byte .text tampered .so');
+  const vTextJson = JSON.parse(vTextRes.stdout);
+  assert.equal(vTextJson.verified, false);
+  assert.equal(vTextJson.code, 'E_TEXT_TAMPERED');
+
+  // 1-byte .note.noble.cert tamper -> E_CERT_TAMPERED
+  const certTamperSo = path.join(tmpDir, 'libnoble_wire_cert_tampered.so');
+  const soBufCert = Buffer.from(fs.readFileSync(soPath));
+  const noteSlice = soBufCert.subarray(
+    vPosJson.note_section_offset,
+    vPosJson.note_section_offset + vPosJson.note_size_bytes,
+  );
+  const needlePos = noteSlice.indexOf(Buffer.from('noble_wire'));
+  assert.ok(needlePos >= 0, 'expected noble_wire inside .note.noble.cert');
+  soBufCert[vPosJson.note_section_offset + needlePos] ^= 0x20; // 'n' -> 'N'
+  fs.writeFileSync(certTamperSo, soBufCert);
+  const vCertRes = runCmd(gpuLowerBin, ['verify-elf', certTamperSo]);
+  assert.notEqual(vCertRes.status, 0, 'verify-elf MUST reject 1-byte .note.noble.cert tampered .so');
+  const vCertJson = JSON.parse(vCertRes.stdout);
+  assert.equal(vCertJson.verified, false);
+  assert.equal(vCertJson.code, 'E_CERT_TAMPERED');
+
+  // Stripped .note.noble.cert -> E_CERT_MISSING
+  const missingCertSo = path.join(tmpDir, 'libnoble_wire_missing_cert.so');
+  const stripRes = runCmd(objcopyBin, ['--remove-section', '.note.noble.cert', soPath, missingCertSo]);
+  assert.equal(stripRes.status, 0, `objcopy --remove-section failed: ${stripRes.stderr}`);
+  const vMissRes = runCmd(gpuLowerBin, ['verify-elf', missingCertSo]);
+  assert.notEqual(vMissRes.status, 0, 'verify-elf MUST reject .so without .note.noble.cert');
+  const vMissJson = JSON.parse(vMissRes.stdout);
+  assert.equal(vMissJson.verified, false);
+  assert.equal(vMissJson.code, 'E_CERT_MISSING');
+
+  const elapsedMs = Date.now() - t0;
+
   console.log(
     JSON.stringify(
       {
         status: 'ok',
-        gate: 'GPU-HW-22-host-free-ci-gate',
-        elapsed_ms: Date.now() - t0,
+        gate: 'GPU-HW-22-28-31-33-36-host-free-ci-gate',
+        elapsed_ms: elapsedMs,
         host_free: true,
         unit_tests_and_clippy: 'pass',
         alive2_v21_positive: 'sound',
@@ -240,6 +509,34 @@ pub extern "C" fn rwkv7_offset_poly(a: i64, b: i64) -> i64 {
         macho_arm64_binary_facts: {
           rwkv7_offset_poly: machoPoly,
           adt_sum_dispatch: machoAdt,
+        },
+        gpu_hw_28_lean_4_35: {
+          status: 'pass',
+          proofs: leanProofResults,
+        },
+        gpu_hw_31_build_ffi: {
+          status: 'pass',
+          lib_name: bfJson.lib_name,
+          shared_lib_bytes: bfJson.artifacts.shared_lib_bytes,
+          static_lib_bytes: bfJson.artifacts.static_lib_bytes,
+          link_passes: bfJson.link_passes,
+          text_blake3: bfJson.certificate.text_blake3,
+          cert_blake3: bfJson.certificate.cert_blake3,
+        },
+        gpu_hw_33_build_nssa_dwarf_nolibc: {
+          status: 'pass',
+          no_libc_exe_bytes: bnJson.no_libc_exe_bytes,
+          dwarf_locations_emitted: bnJson.dwarf_locations_emitted,
+          dwarfdump_verified: true,
+          stream_io_smoke_frames: Number(streamParts[0]),
+          stream_io_smoke_digest: streamParts[1],
+        },
+        gpu_hw_36_verify_elf: {
+          status: 'pass',
+          positive_code: vPosJson.code,
+          text_tamper_code: vTextJson.code,
+          cert_tamper_code: vCertJson.code,
+          missing_cert_code: vMissJson.code,
         },
       },
       null,

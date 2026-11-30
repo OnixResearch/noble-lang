@@ -23,3 +23,4 @@ pub mod lsp_server;
 pub mod nssa_module;
 pub mod rwkv7_constrained_decode;
 pub mod ssa_surface;
+pub mod verify_elf;

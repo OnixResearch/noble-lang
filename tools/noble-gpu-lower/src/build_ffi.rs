@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::ir::{blake3_domain, sanitize_ident};
 use crate::lower_llvm_gpu::{X86_64_DATALAYOUT, X86_64_TRIPLE};
 use crate::ssa_surface::{lower_noble_ssa_to_native_llvm, NobleSsaArtifacts};
+use crate::verify_elf::{
+    extract_elf64_section, hash_elf_text_bytes, verify_elf_bytes, ELF_TEXT_SECTION,
+};
 
 pub const LEAN_NOALIAS_THEOREM: &str = "NobleAffineNoAlias.bufPairKernel_noalias_sound";
 const ELF_NOTE_OWNER: &str = "NOBLE";
@@ -87,10 +90,28 @@ pub struct FfiFnSignature {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct NobleFfiCertPayload {
+    pub schema: String,
+    pub lib_name: String,
+    pub functions: Vec<String>,
+    pub text_blake3: String,
+    pub text_size_bytes: u64,
+    pub alpha_blake3: String,
+    pub affine_proven_disjoint: bool,
+    pub llvm_audit_passed: bool,
+    pub alive2_outcome: String,
+    pub alive2_verified_functions: Vec<String>,
+    pub alive2_skipped_loop_functions: Vec<String>,
+    pub lean_theorem: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NobleFfiCert {
     pub schema: String,
     pub lib_name: String,
     pub functions: Vec<String>,
+    pub text_blake3: String,
+    pub text_size_bytes: u64,
     pub alpha_blake3: String,
     pub affine_proven_disjoint: bool,
     pub llvm_audit_passed: bool,
@@ -99,6 +120,33 @@ pub struct NobleFfiCert {
     pub alive2_skipped_loop_functions: Vec<String>,
     pub lean_theorem: String,
     pub cert_blake3: String,
+}
+
+impl NobleFfiCert {
+    /// Serializes the canonical certificate payload (all fields except `cert_blake3`) in fixed field order.
+    pub fn canonical_payload_json(&self) -> Result<String, String> {
+        let payload = NobleFfiCertPayload {
+            schema: self.schema.clone(),
+            lib_name: self.lib_name.clone(),
+            functions: self.functions.clone(),
+            text_blake3: self.text_blake3.clone(),
+            text_size_bytes: self.text_size_bytes,
+            alpha_blake3: self.alpha_blake3.clone(),
+            affine_proven_disjoint: self.affine_proven_disjoint,
+            llvm_audit_passed: self.llvm_audit_passed,
+            alive2_outcome: self.alive2_outcome.clone(),
+            alive2_verified_functions: self.alive2_verified_functions.clone(),
+            alive2_skipped_loop_functions: self.alive2_skipped_loop_functions.clone(),
+            lean_theorem: self.lean_theorem.clone(),
+        };
+        serde_json::to_string(&payload).map_err(|e| e.to_string())
+    }
+
+    /// Computes `blake3_domain("noble-ffi-cert/v1", &canonical_payload_json)` committing to `.text` + proofs.
+    pub fn compute_cert_blake3(&self) -> Result<String, String> {
+        let payload_json = self.canonical_payload_json()?;
+        Ok(blake3_domain("noble-ffi-cert/v1", payload_json.as_bytes()))
+    }
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -512,7 +560,9 @@ pub fn render_elf_note_cert_asm(cert_json: &str) -> Result<String, String> {
     ))
 }
 
-/// Generates a C/C++ header (`<lib_name>.h`) with `__restrict` on proven-disjoint linear buffers.
+/// Generates a C/C++ header (`<lib_name>.h`) with `__restrict` on proven-disjoint linear buffers
+/// and a fail-closed `noble_dlopen_verified()` loader that verifies `.note.noble.cert` + `.text`
+/// before calling `dlopen()`.
 pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiCert) -> String {
     let guard = sanitize_ident(lib_name).to_ascii_uppercase();
     let mut out = format!(
@@ -521,6 +571,7 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
          * Schema: {schema}\n\
          * Library: lib{lib_name}.so / lib{lib_name}.a\n\
          * Certificate BLAKE3: {cert_b3}\n\
+         * ELF .text BLAKE3: {text_b3} ({text_size} bytes)\n\
          * Alpha-Normalized BLAKE3: {alpha_b3}\n\
          * Affine Disjointness Proof: {lean_thm}\n\
          * LLVM Provenance Audit: {audit} (linear buffers proven disjoint -> `__restrict`)\n\
@@ -533,9 +584,13 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
          extern \"C\" {{\n\
          #endif\n\n\
          #define {guard}_CERT_BLAKE3 \"{cert_b3}\"\n\
+         #define {guard}_TEXT_BLAKE3 \"{text_b3}\"\n\
+         #define {guard}_TEXT_SIZE_BYTES {text_size}ULL\n\
          #define {guard}_ALPHA_BLAKE3 \"{alpha_b3}\"\n\n",
         schema = cert.schema,
         cert_b3 = cert.cert_blake3,
+        text_b3 = cert.text_blake3,
+        text_size = cert.text_size_bytes,
         alpha_b3 = cert.alpha_blake3,
         lean_thm = cert.lean_theorem,
         audit = if cert.llvm_audit_passed {
@@ -574,7 +629,58 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
     }
 
     out.push_str(&format!(
-        "\n#ifdef __cplusplus\n\
+        "\n#if defined(__linux__) && !defined(__STRICT_ANSI__)\n\
+         #include <dlfcn.h>\n\
+         #include <fcntl.h>\n\
+         #include <sys/types.h>\n\
+         #include <sys/wait.h>\n\
+         #include <unistd.h>\n\n\
+         /*\n\
+          * Fail-closed verified dlopen gate (`GPU-HW-36`):\n\
+          * Runs `<verifier_bin> verify-elf <so_path>` BEFORE calling `dlopen()`.\n\
+          * Returns NULL and NEVER maps `<so_path>` if `.note.noble.cert` or `.text` fails verification.\n\
+          */\n\
+         static inline void* noble_dlopen_verified(\n\
+             const char* verifier_bin,\n\
+             const char* so_path,\n\
+             int dlopen_flags\n\
+         ) {{\n\
+             if (!verifier_bin || !so_path) {{\n\
+                 return (void*)0;\n\
+             }}\n\
+             pid_t pid = fork();\n\
+             if (pid < 0) {{\n\
+                 return (void*)0;\n\
+             }}\n\
+             if (pid == 0) {{\n\
+                 int devnull = open(\"/dev/null\", O_WRONLY);\n\
+                 if (devnull >= 0) {{\n\
+                     (void)dup2(devnull, STDOUT_FILENO);\n\
+                     (void)dup2(devnull, STDERR_FILENO);\n\
+                     if (devnull > STDERR_FILENO) {{\n\
+                         close(devnull);\n\
+                     }}\n\
+                 }}\n\
+                 char* const argv[4] = {{\n\
+                     (char*)verifier_bin,\n\
+                     (char*)\"verify-elf\",\n\
+                     (char*)so_path,\n\
+                     (char*)0\n\
+                 }};\n\
+                 execv(verifier_bin, argv);\n\
+                 _exit(127);\n\
+             }}\n\
+             int status = 0;\n\
+             if (waitpid(pid, &status, 0) < 0) {{\n\
+                 return (void*)0;\n\
+             }}\n\
+             if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {{\n\
+                 return (void*)0;\n\
+             }}\n\
+             return dlopen(so_path, dlopen_flags);\n\
+         }}\n\
+         #endif /* defined(__linux__) && !defined(__STRICT_ANSI__) */\n\
+         \n#ifdef __cplusplus\n\
          }}\n\
          #endif\n\n\
          #endif /* NOBLE_FFI_{guard}_H */\n"
@@ -601,6 +707,10 @@ pub fn render_rust_wrapper(lib_name: &str, sigs: &[FfiFnSignature], cert: &Noble
             "#[allow(dead_code)]\n",
             "pub const CERT_BLAKE3: &str = \"{cert_b3}\";\n",
             "#[allow(dead_code)]\n",
+            "pub const TEXT_BLAKE3: &str = \"{text_b3}\";\n",
+            "#[allow(dead_code)]\n",
+            "pub const TEXT_SIZE_BYTES: u64 = {text_size};\n",
+            "#[allow(dead_code)]\n",
             "pub const ALPHA_BLAKE3: &str = \"{alpha_b3}\";\n",
             "#[allow(dead_code)]\n",
             "pub const LEAN_THEOREM: &str = \"{lean_thm}\";\n\n",
@@ -611,6 +721,8 @@ pub fn render_rust_wrapper(lib_name: &str, sigs: &[FfiFnSignature], cert: &Noble
         schema = cert.schema,
         lib_name = lib_name,
         cert_b3 = cert.cert_blake3,
+        text_b3 = cert.text_blake3,
+        text_size = cert.text_size_bytes,
         alpha_b3 = cert.alpha_blake3,
         lean_thm = cert.lean_theorem,
         alive2 = cert.alive2_outcome,
@@ -740,6 +852,8 @@ pub fn render_python_wrapper(
             "from pathlib import Path\n",
             "from typing import Any\n\n",
             "CERT_BLAKE3 = \"{cert_b3}\"\n",
+            "TEXT_BLAKE3 = \"{text_b3}\"\n",
+            "TEXT_SIZE_BYTES = {text_size}\n",
             "ALPHA_BLAKE3 = \"{alpha_b3}\"\n",
             "LEAN_THEOREM = \"{lean_thm}\"\n",
             "_DEFAULT_LIB_PATH = Path(__file__).resolve().parent / \"lib{lib_name}.so\"\n\n\n",
@@ -778,6 +892,8 @@ pub fn render_python_wrapper(
         lib_name = lib_name,
         class_name = class_name,
         cert_b3 = cert.cert_blake3,
+        text_b3 = cert.text_blake3,
+        text_size = cert.text_size_bytes,
         alpha_b3 = cert.alpha_blake3,
         lean_thm = cert.lean_theorem,
         alive2 = cert.alive2_outcome,
@@ -1091,66 +1207,186 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
         return Err(format!("llc PIC object emission failed: {llc_err}"));
     }
 
-    // 5. Build canonical certificate JSON and embed into `.note.noble.cert` ELF section.
+    // 5. Two-pass tamper-evident ELF `.note.noble.cert` attestation & shared library link (`GPU-HW-36`):
+    //    Pass 1 links `lib<name>.so` with a placeholder `.note.noble.cert` so we can extract the EXACT
+    //    linked `.text` section bytes and compute `text_blake3` + `text_size_bytes`.
+    //    Pass 2 embeds the real `text_blake3` + `text_size_bytes` + `cert_blake3` and re-links.
+    //    If the note section byte length shifted any linker-emitted RIP-relative offset in `.text`
+    //    (e.g. `text_size_bytes` digit-count growth), one fixed-point pass converges with identical note length.
+    //    Finally we assert `final_text_blake3 == cert.text_blake3` and run `verify_elf_bytes()` fail-closed!
     let fn_names: Vec<String> = sigs.iter().map(|s| s.name.clone()).collect();
-    let cert_seed = format!(
-        "noble-ffi-cert/v1|{lib_name}|{}|{alpha_blake3}|affine={affine_proven_disjoint}|audit={llvm_audit_passed}|alive2={alive2_outcome}|{LEAN_NOALIAS_THEOREM}",
-        fn_names.join(",")
-    );
-    let cert_blake3 = blake3_domain("noble-ffi-cert/v1", cert_seed.as_bytes());
-    let cert = NobleFfiCert {
-        schema: "noble-ffi-cert/v1".to_string(),
-        lib_name: lib_name.clone(),
-        functions: fn_names,
-        alpha_blake3: alpha_blake3.clone(),
-        affine_proven_disjoint,
-        llvm_audit_passed,
-        alive2_outcome,
-        alive2_verified_functions,
-        alive2_skipped_loop_functions,
-        lean_theorem: LEAN_NOALIAS_THEOREM.to_string(),
-        cert_blake3,
-    };
-    let cert_json = serde_json::to_string(&cert).map_err(|e| e.to_string())?;
     let cert_json_path = args.out_dir.join(format!("{lib_name}.cert.json"));
-    std::fs::write(&cert_json_path, &cert_json).map_err(|e| e.to_string())?;
-
     let cert_asm_path = args.out_dir.join(format!("{lib_name}.cert.s"));
     let cert_obj_path = args.out_dir.join(format!("{lib_name}.cert.o"));
-    let cert_asm = render_elf_note_cert_asm(&cert_json)?;
-    std::fs::write(&cert_asm_path, &cert_asm).map_err(|e| e.to_string())?;
-
-    let (crc, _cout, cerr) = run_cmd_capture(
-        &clang_bin,
-        &[
-            "-c",
-            "-fPIC",
-            cert_asm_path.to_str().unwrap_or_default(),
-            "-o",
-            cert_obj_path.to_str().unwrap_or_default(),
-        ],
-    )?;
-    if crc != 0 {
-        return Err(format!("assembling .note.noble.cert failed: {cerr}"));
-    }
-
-    // 6. Link BOTH `lib<name>.so` (shared library) and `lib<name>.a` (static archive).
     let so_path = args.out_dir.join(format!("lib{lib_name}.so"));
     let a_path = args.out_dir.join(format!("lib{lib_name}.a"));
 
-    let (src, _sout, serr) = run_cmd_capture(
-        &clang_bin,
-        &[
-            "-shared",
-            "-fPIC",
-            obj_path.to_str().unwrap_or_default(),
-            cert_obj_path.to_str().unwrap_or_default(),
-            "-o",
-            so_path.to_str().unwrap_or_default(),
-        ],
-    )?;
-    if src != 0 {
-        return Err(format!("clang -shared link failed: {serr}"));
+    let make_cert = |text_blake3: String, text_size_bytes: u64| -> Result<NobleFfiCert, String> {
+        let mut c = NobleFfiCert {
+            schema: "noble-ffi-cert/v1".to_string(),
+            lib_name: lib_name.clone(),
+            functions: fn_names.clone(),
+            text_blake3,
+            text_size_bytes,
+            alpha_blake3: alpha_blake3.clone(),
+            affine_proven_disjoint,
+            llvm_audit_passed,
+            alive2_outcome: alive2_outcome.clone(),
+            alive2_verified_functions: alive2_verified_functions.clone(),
+            alive2_skipped_loop_functions: alive2_skipped_loop_functions.clone(),
+            lean_theorem: LEAN_NOALIAS_THEOREM.to_string(),
+            cert_blake3: String::new(),
+        };
+        c.cert_blake3 = c.compute_cert_blake3()?;
+        Ok(c)
+    };
+
+    let assemble_cert_note =
+        |c: &NobleFfiCert, asm_p: &Path, obj_p: &Path| -> Result<String, String> {
+            let json = serde_json::to_string(c).map_err(|e| e.to_string())?;
+            let asm = render_elf_note_cert_asm(&json)?;
+            std::fs::write(asm_p, &asm).map_err(|e| e.to_string())?;
+            let (crc, _cout, cerr) = run_cmd_capture(
+                &clang_bin,
+                &[
+                    "-c",
+                    "-fPIC",
+                    asm_p.to_str().unwrap_or_default(),
+                    "-o",
+                    obj_p.to_str().unwrap_or_default(),
+                ],
+            )?;
+            if crc != 0 {
+                return Err(format!("assembling .note.noble.cert failed: {cerr}"));
+            }
+            Ok(json)
+        };
+
+    let link_shared = |note_obj: &Path| -> Result<Vec<u8>, String> {
+        let (src, _sout, serr) = run_cmd_capture(
+            &clang_bin,
+            &[
+                "-shared",
+                "-fPIC",
+                obj_path.to_str().unwrap_or_default(),
+                note_obj.to_str().unwrap_or_default(),
+                "-o",
+                so_path.to_str().unwrap_or_default(),
+            ],
+        )?;
+        if src != 0 {
+            return Err(format!("clang -shared link failed: {serr}"));
+        }
+        std::fs::read(&so_path).map_err(|e| e.to_string())
+    };
+
+    // Pass 1: link with same-width 64-hex placeholder hashes to measure exact linked `.text`.
+    let placeholder_cert = make_cert("0".repeat(64), 0)?;
+    let _ = assemble_cert_note(&placeholder_cert, &cert_asm_path, &cert_obj_path)?;
+    let pass1_so_bytes = link_shared(&cert_obj_path)?;
+    let pass1_text = extract_elf64_section(&pass1_so_bytes, ELF_TEXT_SECTION)
+        .map_err(|e| format!("Pass 1 ELF .text extraction failed: {e}"))?;
+    let mut target_text_size = pass1_text.data.len() as u64;
+    let mut target_text_blake3 = hash_elf_text_bytes(pass1_text.data);
+
+    // Pass 2 (and fixed-point Pass 3 only if `text_size_bytes` digit width shifted linker `.text`).
+    let mut cert = make_cert(target_text_blake3.clone(), target_text_size)?;
+    let mut cert_json = assemble_cert_note(&cert, &cert_asm_path, &cert_obj_path)?;
+    let mut so_bytes = link_shared(&cert_obj_path)?;
+    let mut link_passes: u32 = 2;
+
+    for _ in 0..2 {
+        let cur_text = extract_elf64_section(&so_bytes, ELF_TEXT_SECTION)
+            .map_err(|e| format!("Pass {link_passes} ELF .text extraction failed: {e}"))?;
+        let cur_size = cur_text.data.len() as u64;
+        let cur_blake3 = hash_elf_text_bytes(cur_text.data);
+        if cur_size == cert.text_size_bytes && cur_blake3 == cert.text_blake3 {
+            break;
+        }
+        target_text_size = cur_size;
+        target_text_blake3 = cur_blake3;
+        cert = make_cert(target_text_blake3.clone(), target_text_size)?;
+        cert_json = assemble_cert_note(&cert, &cert_asm_path, &cert_obj_path)?;
+        so_bytes = link_shared(&cert_obj_path)?;
+        link_passes += 1;
+    }
+
+    // Mathematical guarantee: verify final `lib<name>.so` fail-closed before writing receipt/archive.
+    let final_text = extract_elf64_section(&so_bytes, ELF_TEXT_SECTION)
+        .map_err(|e| format!("final ELF .text extraction failed: {e}"))?;
+    let final_text_blake3 = hash_elf_text_bytes(final_text.data);
+    let final_text_size = final_text.data.len() as u64;
+    if final_text_blake3 != cert.text_blake3 || final_text_size != cert.text_size_bytes {
+        return Err(format!(
+            "two-pass .text commitment did not converge: expected ({} bytes, {}), got ({} bytes, {})",
+            cert.text_size_bytes, cert.text_blake3, final_text_size, final_text_blake3
+        ));
+    }
+    if cert.alive2_outcome == "sound" {
+        verify_elf_bytes(&so_bytes, Some(so_path.to_str().unwrap_or_default()))
+            .map_err(|e| format!("self-verification of linked lib{lib_name}.so failed: {e}"))?;
+    }
+    std::fs::write(&cert_json_path, &cert_json).map_err(|e| e.to_string())?;
+
+    // 6. Build certified relocatable object `<name>.certified.o` via 2-pass relocatable link
+    //    committing to the EXACT `.text` section bytes of `<name>.certified.o` (accounting for
+    //    linker alignment padding) and archive it into `lib<name>.a`!
+    let obj_cert_asm_path = args.out_dir.join(format!("{lib_name}.obj_cert.s"));
+    let obj_cert_obj_path = args.out_dir.join(format!("{lib_name}.obj_cert.o"));
+    let certified_obj_path = args.out_dir.join(format!("{lib_name}.certified.o"));
+
+    let link_relocatable = |note_obj: &Path| -> Result<Vec<u8>, String> {
+        let (r_rc, _r_out, r_err) = run_cmd_capture(
+            &clang_bin,
+            &[
+                "-r",
+                "-nostdlib",
+                obj_path.to_str().unwrap_or_default(),
+                note_obj.to_str().unwrap_or_default(),
+                "-o",
+                certified_obj_path.to_str().unwrap_or_default(),
+            ],
+        )?;
+        if r_rc != 0 {
+            return Err(format!("relocatable link for certified .o failed: {r_err}"));
+        }
+        std::fs::read(&certified_obj_path).map_err(|e| e.to_string())
+    };
+
+    // Pass 1 relocatable link with placeholder cert -> extract exact `.text` of `<name>.certified.o`.
+    let _ = assemble_cert_note(&placeholder_cert, &obj_cert_asm_path, &obj_cert_obj_path)?;
+    let pass1_obj_bytes = link_relocatable(&obj_cert_obj_path)?;
+    let pass1_obj_text = extract_elf64_section(&pass1_obj_bytes, ELF_TEXT_SECTION)
+        .map_err(|e| format!("Pass 1 certified .o .text extraction failed: {e}"))?;
+    let mut obj_text_size = pass1_obj_text.data.len() as u64;
+    let mut obj_text_blake3 = hash_elf_text_bytes(pass1_obj_text.data);
+
+    // Pass 2 relocatable link with exact `obj_text_blake3` + `obj_text_size` (and fixed-point guard).
+    let mut obj_cert = make_cert(obj_text_blake3.clone(), obj_text_size)?;
+    let _ = assemble_cert_note(&obj_cert, &obj_cert_asm_path, &obj_cert_obj_path)?;
+    let mut certified_obj_bytes = link_relocatable(&obj_cert_obj_path)?;
+
+    for _ in 0..2 {
+        let cur_text = extract_elf64_section(&certified_obj_bytes, ELF_TEXT_SECTION)
+            .map_err(|e| format!("certified .o .text extraction failed: {e}"))?;
+        let cur_size = cur_text.data.len() as u64;
+        let cur_blake3 = hash_elf_text_bytes(cur_text.data);
+        if cur_size == obj_cert.text_size_bytes && cur_blake3 == obj_cert.text_blake3 {
+            break;
+        }
+        obj_text_size = cur_size;
+        obj_text_blake3 = cur_blake3;
+        obj_cert = make_cert(obj_text_blake3.clone(), obj_text_size)?;
+        let _ = assemble_cert_note(&obj_cert, &obj_cert_asm_path, &obj_cert_obj_path)?;
+        certified_obj_bytes = link_relocatable(&obj_cert_obj_path)?;
+    }
+
+    if obj_cert.alive2_outcome == "sound" {
+        verify_elf_bytes(
+            &certified_obj_bytes,
+            Some(certified_obj_path.to_str().unwrap_or_default()),
+        )
+        .map_err(|e| format!("self-verification of {lib_name}.certified.o failed: {e}"))?;
     }
 
     if a_path.exists() {
@@ -1161,8 +1397,7 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
         &[
             "rcs",
             a_path.to_str().unwrap_or_default(),
-            obj_path.to_str().unwrap_or_default(),
-            cert_obj_path.to_str().unwrap_or_default(),
+            certified_obj_path.to_str().unwrap_or_default(),
         ],
     )?;
     if ar_rc != 0 {
@@ -1181,7 +1416,6 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
     std::fs::write(&py_path, render_python_wrapper(&lib_name, &sigs, &cert))
         .map_err(|e| e.to_string())?;
 
-    let so_bytes = std::fs::read(&so_path).map_err(|e| e.to_string())?;
     let a_bytes = std::fs::read(&a_path).map_err(|e| e.to_string())?;
 
     Ok(serde_json::json!({
@@ -1192,10 +1426,14 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
         "out_dir": args.out_dir.display().to_string(),
         "functions": sigs,
         "certificate": cert,
+        "link_passes": link_passes,
         "artifacts": {
             "raw_ll": raw_ll_path.display().to_string(),
             "o3_ll": o3_ll_path.display().to_string(),
             "pic_obj": obj_path.display().to_string(),
+            "certified_obj": certified_obj_path.display().to_string(),
+            "obj_text_blake3": obj_text_blake3,
+            "obj_text_size_bytes": obj_text_size,
             "cert_asm": cert_asm_path.display().to_string(),
             "cert_obj": cert_obj_path.display().to_string(),
             "cert_json": cert_json_path.display().to_string(),
@@ -1295,10 +1533,12 @@ fn wire_frame_validate_batch(buf %frames, buf %out_tags, %n: i64) -> i64 {
         assert_eq!(combined.matches("target triple =").count(), 1);
         assert_eq!(combined.matches("!0 = distinct").count(), 1);
 
-        let cert = NobleFfiCert {
+        let mut cert = NobleFfiCert {
             schema: "noble-ffi-cert/v1".into(),
             lib_name: "noble_wire".into(),
             functions: vec![sig0.name.clone(), sig1.name.clone()],
+            text_blake3: "text789".into(),
+            text_size_bytes: 512,
             alpha_blake3: "alpha123".into(),
             affine_proven_disjoint: true,
             llvm_audit_passed: true,
@@ -1306,14 +1546,17 @@ fn wire_frame_validate_batch(buf %frames, buf %out_tags, %n: i64) -> i64 {
             alive2_verified_functions: vec!["wire_frame_step".into()],
             alive2_skipped_loop_functions: vec!["wire_frame_validate_batch".into()],
             lean_theorem: LEAN_NOALIAS_THEOREM.into(),
-            cert_blake3: "cert456".into(),
+            cert_blake3: String::new(),
         };
+        cert.cert_blake3 = cert.compute_cert_blake3().unwrap();
 
         let c_hdr = render_c_header("noble_wire", &[sig0.clone(), sig1.clone()], &cert);
         assert!(
             c_hdr.contains("int64_t* __restrict frames, int64_t* __restrict out_tags, int64_t n")
         );
-        assert!(c_hdr.contains("cert456"));
+        assert!(c_hdr.contains(&cert.cert_blake3));
+        assert!(c_hdr.contains("NOBLE_WIRE_TEXT_BLAKE3 \"text789\""));
+        assert!(c_hdr.contains("noble_dlopen_verified"));
         assert!(c_hdr.contains(LEAN_NOALIAS_THEOREM));
 
         let rs = render_rust_wrapper("noble_wire", &[sig0.clone(), sig1.clone()], &cert);

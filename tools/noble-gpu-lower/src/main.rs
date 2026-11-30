@@ -32,6 +32,7 @@ use noble_gpu_lower::lsp_server::{run_check_cli, run_lsp_stdio, CheckCliArgs};
 use noble_gpu_lower::nssa_module::{lower_nssa_module_to_llvm, run_build_nssa, BuildNssaArgs};
 use noble_gpu_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_gpu_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
+use noble_gpu_lower::verify_elf::verify_elf_file;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -113,6 +114,9 @@ enum LowerRequest {
     LowerRwkv71b5,
     EmitRwkv7Constrained,
     LowerRwkv71b5Fast,
+    VerifyElf {
+        path: String,
+    },
 }
 
 const fn default_seed() -> u64 {
@@ -362,6 +366,10 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
             let art = build_rwkv7_1b5_fast_artifact();
             serde_json::to_value(art).map_err(|e| e.to_string())
         }
+        LowerRequest::VerifyElf { path } => match verify_elf_file(std::path::Path::new(&path)) {
+            Ok(report) => serde_json::to_value(report).map_err(|e| e.to_string()),
+            Err(err) => Ok(err.to_json(Some(&path))),
+        },
     }
 }
 
@@ -519,6 +527,36 @@ fn main() {
             Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
             Err(e) => {
                 println!("{}", serde_json::json!({"status": "error", "error": e}));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("verify-elf") {
+        let rest = &args[2..];
+        let elf_path = match rest.first().filter(|s| !s.starts_with("--")) {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"verify-elf requires <PATH_TO_SO_OR_ELF>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let path_str = elf_path.display().to_string();
+        match verify_elf_file(&elf_path) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&err.to_json(Some(&path_str))).unwrap_or_default()
+                );
                 std::process::exit(1);
             }
         }
