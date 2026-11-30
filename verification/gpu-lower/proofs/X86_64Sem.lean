@@ -1726,7 +1726,7 @@ elab "btv_reduce" : tactic => do
         X86_64Sem.cond_abiPost_r13, X86_64Sem.cond_abiPost_r14,
         X86_64Sem.cond_abiPost_r15, X86_64Sem.cond_abiPost_rsp,
         X86_64Sem.cond_abiPost_retPc, X86_64Sem.cond_same])))
-    evalTactic (← `(tactic| all_goals (try rfl)))
+    evalTactic (← `(tactic| all_goals (try with_reducible rfl)))
   else
     let g ← getMainGoal
     g.withContext do
@@ -1745,7 +1745,7 @@ elab "btv_reduce" : tactic => do
 then discharges via `rfl`, fast LRAT-checked `bv_decide`, `grind` (for 64-bit polynomial factoring),
 or full `bv_decide`. Uses ONLY standard axioms + `bv_decide` LRAT axiom. -/
 macro "btv_prove" : tactic =>
-  `(tactic| (btv_reduce; all_goals (first | rfl | decide | bv_decide (config := { timeout := 2 }) | grind | bv_decide)))
+  `(tactic| (btv_reduce; all_goals (first | (with_reducible rfl) | decide | bv_decide (config := { timeout := 2 }) | grind | bv_decide)))
 
 end BtvTactic
 
