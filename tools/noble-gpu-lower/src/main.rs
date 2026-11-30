@@ -27,6 +27,7 @@ use noble_gpu_lower::lower_noble_native::{
 use noble_gpu_lower::lower_rwkv7_1b5::build_rwkv7_1b5_artifact;
 use noble_gpu_lower::lower_rwkv7_layer::{emit_rwkv7_layer_bundle, Rwkv7LayerConfig};
 use noble_gpu_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
+use noble_gpu_lower::nssa_module::{lower_nssa_module_to_llvm, run_build_nssa, BuildNssaArgs};
 use noble_gpu_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
 use serde::Deserialize;
 
@@ -85,6 +86,16 @@ enum LowerRequest {
     LowerNobleSsa {
         ssa_source: String,
     },
+    LowerNssaModule {
+        nssa_source: String,
+        entry_name: String,
+        #[serde(default = "default_nssa_filename")]
+        source_filename: String,
+        #[serde(default = "default_nssa_dir")]
+        source_dir: String,
+        #[serde(default)]
+        debug_dwarf: bool,
+    },
     CheckAffineLinearity {
         fn_name: String,
         num_buffers: usize,
@@ -101,6 +112,14 @@ enum LowerRequest {
 
 const fn default_seed() -> u64 {
     1
+}
+
+fn default_nssa_filename() -> String {
+    "module.nssa".to_string()
+}
+
+fn default_nssa_dir() -> String {
+    ".".to_string()
 }
 
 fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
@@ -293,6 +312,22 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
             let art = lower_noble_ssa_to_native_llvm(&ssa_source)?;
             serde_json::to_value(art).map_err(|e| e.to_string())
         }
+        LowerRequest::LowerNssaModule {
+            nssa_source,
+            entry_name,
+            source_filename,
+            source_dir,
+            debug_dwarf,
+        } => {
+            let art = lower_nssa_module_to_llvm(
+                &nssa_source,
+                &entry_name,
+                &source_filename,
+                &source_dir,
+                debug_dwarf,
+            )?;
+            serde_json::to_value(art).map_err(|e| e.to_string())
+        }
         LowerRequest::CheckAffineLinearity {
             fn_name,
             num_buffers,
@@ -468,6 +503,58 @@ fn main() {
             lib_name,
         };
         match run_build_ffi(&fargs) {
+            Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+            Err(e) => {
+                println!("{}", serde_json::json!({"status": "error", "error": e}));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("build-nssa") {
+        let rest = &args[2..];
+        let nssa_path = match rest.first().filter(|s| !s.starts_with("--")) {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error":"build-nssa requires <FILE.nssa>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let entry_name = match cli_arg_val(rest, "--entry") {
+            Some(e) => e,
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error":"build-nssa requires --entry <FN>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let out_dir = match cli_arg_val(rest, "--out-dir") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error":"build-nssa requires --out-dir <DIR>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let no_libc = cli_has_flag(rest, "--no-libc");
+        let stream_io = cli_has_flag(rest, "--stream-io");
+        let debug_dwarf = cli_has_flag(rest, "--debug-dwarf");
+        let nargs = BuildNssaArgs {
+            nssa_path,
+            entry_name,
+            out_dir,
+            no_libc,
+            stream_io,
+            debug_dwarf,
+        };
+        match run_build_nssa(&nargs) {
             Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
             Err(e) => {
                 println!("{}", serde_json::json!({"status": "error", "error": e}));
