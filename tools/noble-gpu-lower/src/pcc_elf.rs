@@ -1,21 +1,31 @@
-//! GPU-HW-45C: Hardened Tier-A Proof-Carrying ELF + Zero-Trust Loader-View BTV Consumer.
+//! GPU-HW-45D: Hardened Tier-A Proof-Carrying ELF + Zero-Trust Loader-View BTV Consumer.
 //!
 //! Zero-trust PCC architecture (`#![forbid(unsafe_code)]`):
 //! - **Data-only `.note.noble.proof` (`noble-pcc-btv/v2`)**: ZERO tactic / Lean code fields.
 //!   Legacy v1 notes or any note smuggling `lean_proof_tactic` / unknown keys fail closed with
 //!   `E_PCC_UNTRUSTED_TACTIC_FORBIDDEN`.
 //! - **Loader-view ELF64 binding**: Parses `PT_LOAD` + `PT_DYNAMIC` + `.dynsym`, rejects `W+X`
-//!   segments (`E_PCC_WX_SEGMENT`), `DT_TEXTREL`/`DF_TEXTREL` (`E_PCC_TEXTREL_FORBIDDEN`),
-//!   `.init_array`/`DT_INIT` (`E_PCC_UNVERIFIED_INIT_ARRAY`), `STT_GNU_IFUNC`
+//!   segments (`E_PCC_WX_SEGMENT`), overlapping `PT_LOAD` ranges (`E_PCC_OVERLAPPING_PT_LOAD`),
+//!   multiple executable `PT_LOAD` segments (`E_PCC_MULTIPLE_EXEC_SEGMENTS`), executable
+//!   `PT_GNU_STACK` (`E_PCC_EXEC_STACK_FORBIDDEN`), `PT_TLS` (`E_PCC_TLS_FORBIDDEN`),
+//!   `DT_NEEDED` (`E_PCC_DT_NEEDED_FORBIDDEN`), `DT_TEXTREL`/`DF_TEXTREL`
+//!   (`E_PCC_TEXTREL_FORBIDDEN`), `.init_array`/`DT_INIT` (`E_PCC_UNVERIFIED_INIT_ARRAY`),
+//!   `.fini_array`/`.fini`/`DT_FINI`/`DT_FINI_ARRAY` (`E_PCC_UNVERIFIED_FINI_ARRAY`),
+//!   `DT_RELR`/`SHT_RELR` (`E_PCC_RELR_FORBIDDEN`), `STT_GNU_IFUNC`
 //!   (`E_PCC_IFUNC_FORBIDDEN`), `STB_WEAK` (`E_PCC_WEAK_SYMBOL_FORBIDDEN`), duplicate symbols
-//!   (`E_PCC_DUPLICATE_SYMBOL`), `.symtab`/`.dynsym` or `.text`/`PT_LOAD` splits
-//!   (`E_PCC_LOADER_VIEW_MISMATCH`), and relocations overlapping function code
+//!   (`E_PCC_DUPLICATE_SYMBOL`), `DT_SYMTAB`/`DT_STRTAB`/`.symtab`/`.dynsym`/`.text`/`PT_LOAD`
+//!   splits (`E_PCC_LOADER_VIEW_MISMATCH`), and relocations overlapping function code
 //!   (`E_PCC_RELOC_IN_FUNC`).
 //! - **Consumer-owned Lean 4.35 theorem + programmatic environment audit**: Interpolates ONLY
 //!   typed hex bytes and parsed `NobleSsaSem.Program` constructors into the fixed consumer-owned
 //!   System V ABI theorem (`X86_64Sem.abiRefines`), executes Lean in an isolated read-only
-//!   working dir with sanitized env and hard 30s timeout (`E_PCC_LEAN_TIMEOUT`), and audits
-//!   `ConstantInfo.type` + `Lean.collectAxioms` programmatically inside Lean (`CommandElabM`).
+//!   working dir with sanitized env and hard 30s timeout (`E_PCC_LEAN_TIMEOUT`), audits
+//!   `ConstantInfo.type` + `Lean.collectAxioms` programmatically inside Lean (`CommandElabM`),
+//!   and requires exit code 0 plus exact `NOBLE_PCC_AUDIT_OK:[...]` sentinel
+//!   (`E_PCC_MISSING_AUDIT_SENTINEL`).
+//! - **Direct W^X execution handoff**: Returns `verified_text_bytes_hex` in `verify-elf-pcc`
+//!   JSON output so callers can map and execute the exact verified byte slice directly in a
+//!   private `PROT_READ|PROT_EXEC` page with zero `dlopen` TOCTOU.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -72,6 +82,8 @@ const ELF64_DYN_SIZE: usize = 16;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_TLS: u32 = 7;
+const PT_GNU_STACK: u32 = 0x6474_e551;
 const PF_X: u32 = 0x1;
 const PF_W: u32 = 0x2;
 const PN_XNUM: u16 = 0xffff;
@@ -85,8 +97,10 @@ const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
 const SHT_DYNSYM: u32 = 11;
 const SHT_INIT_ARRAY: u32 = 14;
+const SHT_FINI_ARRAY: u32 = 15;
 const SHT_PREINIT_ARRAY: u32 = 16;
 const SHT_SYMTAB_SHNDX: u32 = 18;
+const SHT_RELR: u32 = 19;
 const SHF_EXECINSTR: u64 = 0x4;
 const SHN_UNDEF: u16 = 0;
 const SHN_LORESERVE: u16 = 0xff00;
@@ -96,6 +110,7 @@ const STB_WEAK: u8 = 2;
 const STT_GNU_IFUNC: u8 = 10;
 
 const DT_NULL: i64 = 0;
+const DT_NEEDED: i64 = 1;
 const DT_PLTRELSZ: i64 = 2;
 const DT_STRTAB: i64 = 5;
 const DT_SYMTAB: i64 = 6;
@@ -103,15 +118,21 @@ const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
 const DT_RELAENT: i64 = 9;
 const DT_INIT: i64 = 12;
+const DT_FINI: i64 = 13;
 const DT_REL: i64 = 17;
 const DT_RELSZ: i64 = 18;
 const DT_RELENT: i64 = 19;
 const DT_PLTREL: i64 = 20;
 const DT_TEXTREL: i64 = 22;
 const DT_JMPREL: i64 = 23;
+const DT_FINI_ARRAY: i64 = 26;
 const DT_INIT_ARRAYSZ: i64 = 27;
+const DT_FINI_ARRAYSZ: i64 = 28;
 const DT_FLAGS: i64 = 30;
 const DT_PREINIT_ARRAYSZ: i64 = 33;
+const DT_RELRSZ: i64 = 35;
+const DT_RELR: i64 = 36;
+const DT_RELRENT: i64 = 37;
 const DF_TEXTREL: u64 = 0x4;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -239,6 +260,7 @@ pub struct VerifyElfPccReceipt {
     pub text_file_offset: u64,
     pub text_size_bytes: usize,
     pub text_bytes_hex: String,
+    pub verified_text_bytes_hex: String,
     pub text_blake3: String,
     pub ssa_blake3: String,
     pub semantics_blake3: String,
@@ -373,7 +395,6 @@ struct Elf64Phdr {
     p_offset: u64,
     p_vaddr: u64,
     p_filesz: u64,
-    #[allow(dead_code)]
     p_memsz: u64,
 }
 
@@ -836,6 +857,14 @@ fn scan_dynamic_entries(dyn_bytes: &[u8], info: &mut DynamicInfo) -> Result<(), 
             break;
         }
         match d_tag {
+            DT_NEEDED => {
+                return Err(PccElfError::new(
+                    "E_PCC_DT_NEEDED_FORBIDDEN",
+                    format!(
+                        "ELF dynamic table contains forbidden DT_NEEDED dependency (d_val=0x{d_val:x})"
+                    ),
+                ));
+            }
             DT_TEXTREL => {
                 return Err(PccElfError::new(
                     "E_PCC_TEXTREL_FORBIDDEN",
@@ -867,6 +896,34 @@ fn scan_dynamic_entries(dyn_bytes: &[u8], info: &mut DynamicInfo) -> Result<(), 
                     "E_PCC_UNVERIFIED_INIT_ARRAY",
                     format!(
                         "ELF dynamic table sets forbidden non-zero DT_PREINIT_ARRAYSZ ({d_val})"
+                    ),
+                ));
+            }
+            DT_FINI if d_val != 0 => {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_FINI_ARRAY",
+                    format!("ELF dynamic table sets forbidden non-zero DT_FINI (0x{d_val:x})"),
+                ));
+            }
+            DT_FINI_ARRAY if d_val != 0 => {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_FINI_ARRAY",
+                    format!(
+                        "ELF dynamic table sets forbidden non-zero DT_FINI_ARRAY (0x{d_val:x})"
+                    ),
+                ));
+            }
+            DT_FINI_ARRAYSZ if d_val != 0 => {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_FINI_ARRAY",
+                    format!("ELF dynamic table sets forbidden non-zero DT_FINI_ARRAYSZ ({d_val})"),
+                ));
+            }
+            DT_RELR | DT_RELRSZ | DT_RELRENT => {
+                return Err(PccElfError::new(
+                    "E_PCC_RELR_FORBIDDEN",
+                    format!(
+                        "ELF dynamic table contains forbidden packed RELR dynamic tag {d_tag} (d_val=0x{d_val:x})"
                     ),
                 ));
             }
@@ -1148,17 +1205,88 @@ pub fn extract_elf_symbol_text(
         ));
     }
 
-    // 1. Reject ANY `PT_LOAD` segment that is simultaneously Writable and Executable (`PF_W | PF_X`).
+    // 1. Validate Program Headers:
+    //    - Reject ANY `PT_LOAD` segment that is simultaneously Writable and Executable (`PF_W | PF_X`).
+    //    - Reject overlapping `PT_LOAD` virtual-address ranges (`E_PCC_OVERLAPPING_PT_LOAD`).
+    //    - Reject executable `PT_GNU_STACK` (`E_PCC_EXEC_STACK_FORBIDDEN`).
+    //    - Reject `PT_TLS` (`E_PCC_TLS_FORBIDDEN`).
+    //    - Require at most one (and for `ET_DYN`/`ET_EXEC` exact one) `PF_X` `PT_LOAD` segment.
+    let mut load_ranges: Vec<(usize, u64, u64)> = Vec::new();
+    let mut exec_load_count = 0usize;
     for (idx, ph) in elf.phdrs.iter().enumerate() {
-        if ph.p_type == PT_LOAD && (ph.p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
-            return Err(PccElfError::new(
-                "E_PCC_WX_SEGMENT",
-                format!(
-                    "PT_LOAD segment {idx} (vaddr=0x{:x}) has forbidden W+X flags (0x{:x})",
-                    ph.p_vaddr, ph.p_flags
-                ),
-            ));
+        match ph.p_type {
+            PT_LOAD => {
+                if (ph.p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
+                    return Err(PccElfError::new(
+                        "E_PCC_WX_SEGMENT",
+                        format!(
+                            "PT_LOAD segment {idx} (vaddr=0x{:x}) has forbidden W+X flags (0x{:x})",
+                            ph.p_vaddr, ph.p_flags
+                        ),
+                    ));
+                }
+                if ph.p_filesz > ph.p_memsz {
+                    return Err(PccElfError::new(
+                        "E_PCC_LOADER_VIEW_MISMATCH",
+                        format!(
+                            "PT_LOAD segment {idx} has p_filesz ({}) > p_memsz ({})",
+                            ph.p_filesz, ph.p_memsz
+                        ),
+                    ));
+                }
+                let seg_end = ph.p_vaddr.checked_add(ph.p_memsz).ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_LOADER_VIEW_MISMATCH",
+                        format!("PT_LOAD segment {idx} vaddr+memsz overflow"),
+                    )
+                })?;
+                for &(prev_idx, prev_start, prev_end) in &load_ranges {
+                    if ph.p_vaddr < prev_end && prev_start < seg_end {
+                        return Err(PccElfError::new(
+                            "E_PCC_OVERLAPPING_PT_LOAD",
+                            format!(
+                                "PT_LOAD segment {idx} [0x{:x}, 0x{seg_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})",
+                                ph.p_vaddr
+                            ),
+                        ));
+                    }
+                }
+                load_ranges.push((idx, ph.p_vaddr, seg_end));
+                if (ph.p_flags & PF_X) != 0 {
+                    exec_load_count += 1;
+                }
+            }
+            PT_GNU_STACK if (ph.p_flags & PF_X) != 0 => {
+                return Err(PccElfError::new(
+                    "E_PCC_EXEC_STACK_FORBIDDEN",
+                    format!(
+                        "PT_GNU_STACK segment {idx} has forbidden executable stack flag PF_X (flags=0x{:x})",
+                        ph.p_flags
+                    ),
+                ));
+            }
+            PT_TLS => {
+                return Err(PccElfError::new(
+                    "E_PCC_TLS_FORBIDDEN",
+                    format!("ELF contains forbidden PT_TLS segment {idx}"),
+                ));
+            }
+            _ => {}
         }
+    }
+    if exec_load_count > 1 {
+        return Err(PccElfError::new(
+            "E_PCC_MULTIPLE_EXEC_SEGMENTS",
+            format!(
+                "ELF contains {exec_load_count} executable (PF_X) PT_LOAD segments (at most 1 allowed)"
+            ),
+        ));
+    }
+    if matches!(elf.e_type, ET_DYN | ET_EXEC) && exec_load_count != 1 {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "ET_DYN/ET_EXEC ELF64 must contain exactly one executable (PF_X) PT_LOAD segment",
+        ));
     }
 
     if matches!(elf.e_type, ET_DYN | ET_EXEC) {
@@ -1180,7 +1308,7 @@ fn extract_loader_view_symbol_text(
         ));
     }
 
-    // 2. Reject any non-empty `.init_array` / `.preinit_array` / `.init` section.
+    // 2. Reject any non-empty initializer/finalizer sections and any SHT_RELR section.
     for sec in &elf.sections {
         if sec.sh_size > 0
             && (sec.name == ".init_array"
@@ -1197,9 +1325,31 @@ fn extract_loader_view_symbol_text(
                 ),
             ));
         }
+        if sec.sh_size > 0
+            && (sec.name == ".fini_array"
+                || sec.name == ".fini"
+                || sec.sh_type == SHT_FINI_ARRAY)
+        {
+            return Err(PccElfError::new(
+                "E_PCC_UNVERIFIED_FINI_ARRAY",
+                format!(
+                    "ELF contains forbidden non-empty finalizer section `{}` (type={}, size={})",
+                    sec.name, sec.sh_type, sec.sh_size
+                ),
+            ));
+        }
+        if sec.sh_type == SHT_RELR {
+            return Err(PccElfError::new(
+                "E_PCC_RELR_FORBIDDEN",
+                format!(
+                    "ELF contains forbidden SHT_RELR packed relocation section `{}` (size={})",
+                    sec.name, sec.sh_size
+                ),
+            ));
+        }
     }
 
-    // 3. Parse `PT_DYNAMIC` (and `SHT_DYNAMIC` if present) and reject TEXTREL / INIT constructors.
+    // 3. Parse `PT_DYNAMIC` (and `SHT_DYNAMIC` if present) and reject DT_NEEDED / TEXTREL / INIT / FINI / RELR.
     let mut dyn_info = DynamicInfo::default();
     let mut found_pt_dynamic = false;
     for ph in &elf.phdrs {
@@ -1217,10 +1367,10 @@ fn extract_loader_view_symbol_text(
             scan_dynamic_entries(dyn_slice, &mut dyn_info)?;
         }
     }
-    if elf.e_type == ET_DYN && !found_pt_dynamic {
+    if !found_pt_dynamic {
         return Err(PccElfError::new(
             "E_PCC_LOADER_VIEW_MISMATCH",
-            "ET_DYN ELF64 is missing PT_DYNAMIC program header",
+            "ET_DYN/ET_EXEC ELF64 is missing required PT_DYNAMIC program header",
         ));
     }
     for sec in &elf.sections {
@@ -1230,7 +1380,8 @@ fn extract_loader_view_symbol_text(
         }
     }
 
-    // 4. Resolve `<fn_name>` strictly via `.dynsym` (`SHT_DYNSYM`).
+    // 4. Resolve `<fn_name>` strictly via `.dynsym` (`SHT_DYNSYM`) and require exact
+    //    `PT_DYNAMIC` `DT_SYMTAB`/`DT_STRTAB` agreement with `.dynsym`/`.dynstr`.
     let dynsym = elf
         .sections
         .iter()
@@ -1242,29 +1393,44 @@ fn extract_loader_view_symbol_text(
             )
         })?;
 
-    if let Some(dt_symtab) = dyn_info.dt_symtab {
-        if dynsym.sh_addr != dt_symtab {
-            return Err(PccElfError::new(
-                "E_PCC_LOADER_VIEW_MISMATCH",
-                format!(
-                    "DT_SYMTAB (0x{dt_symtab:x}) disagrees with .dynsym sh_addr (0x{:x})",
-                    dynsym.sh_addr
-                ),
-            ));
-        }
+    let dt_symtab = dyn_info.dt_symtab.ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "PT_DYNAMIC is missing required DT_SYMTAB entry",
+        )
+    })?;
+    let dt_strtab = dyn_info.dt_strtab.ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "PT_DYNAMIC is missing required DT_STRTAB entry",
+        )
+    })?;
+    if dynsym.sh_addr != dt_symtab {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            format!(
+                "DT_SYMTAB (0x{dt_symtab:x}) disagrees with .dynsym sh_addr (0x{:x})",
+                dynsym.sh_addr
+            ),
+        ));
     }
-    if let Some(dt_strtab) = dyn_info.dt_strtab {
-        if let Some(dynstr) = elf.sections.get(dynsym.sh_link as usize) {
-            if dynstr.sh_addr != dt_strtab {
-                return Err(PccElfError::new(
-                    "E_PCC_LOADER_VIEW_MISMATCH",
-                    format!(
-                        "DT_STRTAB (0x{dt_strtab:x}) disagrees with .dynstr sh_addr (0x{:x})",
-                        dynstr.sh_addr
-                    ),
-                ));
-            }
-        }
+    let dynstr = elf.sections.get(dynsym.sh_link as usize).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            format!(
+                ".dynsym sh_link ({}) out of bounds when cross-checking DT_STRTAB",
+                dynsym.sh_link
+            ),
+        )
+    })?;
+    if dynstr.sh_addr != dt_strtab {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            format!(
+                "DT_STRTAB (0x{dt_strtab:x}) disagrees with .dynstr sh_addr (0x{:x})",
+                dynstr.sh_addr
+            ),
+        ));
     }
 
     let dyn_sym = find_symbol_in_table(elf, dynsym, fn_name, ".dynsym")?.ok_or_else(|| {
@@ -1273,6 +1439,34 @@ fn extract_loader_view_symbol_text(
             format!("defined symbol `{fn_name}` not found in `.dynsym`"),
         )
     })?;
+
+    // Cross-check PT_LOAD backing bytes for DT_SYMTAB & DT_STRTAB against .dynsym & .dynstr.
+    let pt_dynsym = vaddr_range_to_file_slice(elf_bytes, &elf.phdrs, dt_symtab, dynsym.sh_size)
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_LOADER_VIEW_MISMATCH",
+                "DT_SYMTAB range is not mapped by PT_LOAD",
+            )
+        })?;
+    if pt_dynsym != dynsym.data {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "PT_LOAD bytes at DT_SYMTAB disagree with .dynsym section bytes",
+        ));
+    }
+    let pt_dynstr = vaddr_range_to_file_slice(elf_bytes, &elf.phdrs, dt_strtab, dynstr.sh_size)
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_LOADER_VIEW_MISMATCH",
+                "DT_STRTAB range is not mapped by PT_LOAD",
+            )
+        })?;
+    if pt_dynstr != dynstr.data {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "PT_LOAD bytes at DT_STRTAB disagree with .dynstr section bytes",
+        ));
+    }
 
     if dyn_sym.st_size == 0 {
         return Err(PccElfError::new(
@@ -1695,6 +1889,15 @@ fn extract_relocatable_symbol_text(
     let fn_start = sym.st_value;
     let fn_end = sym.st_value.saturating_add(sym.st_size);
     for rsec in &elf.sections {
+        if rsec.sh_type == SHT_RELR {
+            return Err(PccElfError::new(
+                "E_PCC_RELR_FORBIDDEN",
+                format!(
+                    "ELF contains forbidden SHT_RELR packed relocation section `{}`",
+                    rsec.name
+                ),
+            ));
+        }
         if rsec.sh_info as usize != sym.sec_idx {
             continue;
         }
@@ -2652,7 +2855,7 @@ pub fn render_btv_lean_module(text_bytes: &[u8], ssa_fn: &PccSsaFunction) -> Str
         "open Lean Elab Command Meta in".to_string(),
         "#eval show CommandElabM Unit from do".to_string(),
         "  if (← get).messages.hasErrors then".to_string(),
-        "    return".to_string(),
+        "    throwError \"E_PCC_PRIOR_ERRORS: refusing audit after elaboration errors\"".to_string(),
         "  let env ← getEnv".to_string(),
         format!("  let thmName := ``_root_.{PCC_THEOREM_NAME}"),
         "  let some cinfo := env.find? thmName".to_string(),
@@ -2747,8 +2950,8 @@ pub fn parse_and_validate_lean_axioms(
 
     let axioms = parsed.ok_or_else(|| {
         PccElfError::new(
-            "E_PCC_MISSING_AXIOMS",
-            format!("Lean output missing programmatic `{PCC_AUDIT_MARKER_PREFIX}...]` audit marker"),
+            "E_PCC_MISSING_AUDIT_SENTINEL",
+            format!("Lean output missing programmatic `{PCC_AUDIT_MARKER_PREFIX}...]` audit sentinel"),
         )
     })?;
 
@@ -2950,7 +3153,7 @@ fn query_lean_version(lean_bin: &Path) -> Result<String, PccElfError> {
     cmd.arg("--version");
     sandbox.apply_sanitized_env(&mut cmd, lean_bin, None);
     let out = run_command_with_timeout(cmd, LEAN_VERSION_TIMEOUT_MS, "lean --version")?;
-    if !out.success {
+    if !out.success || out.exit_code != Some(0) {
         return Err(PccElfError::new(
             "E_PCC_LEAN_UNAVAILABLE",
             format!(
@@ -3032,7 +3235,7 @@ fn ensure_proof_dir_oleans(
         sandbox.apply_sanitized_env(&mut cmd, lean_bin, Some(&cache_dir));
 
         let out = run_command_with_timeout(cmd, OLEAN_COMPILE_TIMEOUT_MS, mod_name)?;
-        if !out.success {
+        if !out.success || out.exit_code != Some(0) {
             let _ = fs::remove_file(&tmp_olean);
             let combined = format!("{}{}", out.stdout, out.stderr);
             return Err(PccElfError::new(
@@ -3096,7 +3299,7 @@ fn run_lean_btv_check(
         format!("{}\n{}", out.stdout, out.stderr)
     };
 
-    if !out.success {
+    if !out.success || out.exit_code != Some(0) {
         let first_error_is_forbidden_axiom = combined
             .lines()
             .find(|line| line.contains(": error"))
@@ -3431,6 +3634,7 @@ pub fn run_verify_elf_pcc(
         text_section: extracted.section_name,
         text_file_offset: extracted.file_offset,
         text_size_bytes: extracted.bytes.len(),
+        verified_text_bytes_hex: extracted.hex.clone(),
         text_bytes_hex: extracted.hex,
         text_blake3: actual_text_blake3,
         ssa_blake3: expected_ssa_blake3,
@@ -3606,6 +3810,19 @@ mod tests {
         wx_text: bool,
         add_textrel: bool,
         add_dt_init: bool,
+        add_dt_needed: bool,
+        add_dt_fini: bool,
+        add_dt_fini_array: bool,
+        add_fini_section: bool,
+        add_dt_relr: bool,
+        add_sht_relr: bool,
+        split_dt_symtab: bool,
+        split_dt_strtab: bool,
+        omit_dt_symtab: bool,
+        overlapping_pt_load: bool,
+        multiple_exec_segments: bool,
+        exec_gnu_stack: bool,
+        add_pt_tls: bool,
         sym_info: u8,
         duplicate_dynsym: bool,
         split_symtab_vaddr: bool,
@@ -3619,6 +3836,19 @@ mod tests {
                 wx_text: false,
                 add_textrel: false,
                 add_dt_init: false,
+                add_dt_needed: false,
+                add_dt_fini: false,
+                add_dt_fini_array: false,
+                add_fini_section: false,
+                add_dt_relr: false,
+                add_sht_relr: false,
+                split_dt_symtab: false,
+                split_dt_strtab: false,
+                omit_dt_symtab: false,
+                overlapping_pt_load: false,
+                multiple_exec_segments: false,
+                exec_gnu_stack: false,
+                add_pt_tls: false,
                 sym_info: (1u8 << 4) | 2u8, // STB_GLOBAL | STT_FUNC
                 duplicate_dynsym: false,
                 split_symtab_vaddr: false,
@@ -3650,6 +3880,10 @@ mod tests {
         shstrtab.extend_from_slice(b".strtab\0");
         let sh_shstrtab_name = shstrtab.len() as u32;
         shstrtab.extend_from_slice(b".shstrtab\0");
+        let sh_fini_array_name = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".fini_array\0");
+        let sh_relr_name = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".relr.dyn\0");
 
         let mut dynstr = vec![0u8];
         let fn_name_off = dynstr.len() as u32;
@@ -3698,7 +3932,13 @@ mod tests {
 
         let mut elf = vec![0u8; ELF64_EHDR_SIZE];
         let phoff = ELF64_EHDR_SIZE as u64;
-        let phnum: u16 = 4; // PT_LOAD(R), PT_LOAD(RX), PT_LOAD(RW), PT_DYNAMIC
+        let mut phnum: u16 = 5; // PT_LOAD(R), PT_LOAD(RX), PT_LOAD(RW), PT_DYNAMIC, PT_GNU_STACK
+        if opts.multiple_exec_segments {
+            phnum += 1;
+        }
+        if opts.add_pt_tls {
+            phnum += 1;
+        }
         elf.resize(ELF64_EHDR_SIZE + (phnum as usize) * ELF64_PHDR_MIN_SIZE, 0);
 
         let dynsym_off = align_up(elf.len(), 8).unwrap();
@@ -3721,15 +3961,41 @@ mod tests {
         // Place .dynamic at offset 0x2000 matching vaddr 0x2000
         let dynamic_off = 0x2000usize;
         elf.resize(dynamic_off, 0);
-        let mut dyn_entries: Vec<(i64, u64)> = vec![
-            (DT_SYMTAB, dynsym_off as u64),
-            (DT_STRTAB, dynstr_off as u64),
-        ];
+        let mut dyn_entries: Vec<(i64, u64)> = Vec::new();
+        if !opts.omit_dt_symtab {
+            let symtab_dt = if opts.split_dt_symtab {
+                (dynsym_off as u64) + 8
+            } else {
+                dynsym_off as u64
+            };
+            dyn_entries.push((DT_SYMTAB, symtab_dt));
+        }
+        let strtab_dt = if opts.split_dt_strtab {
+            (dynstr_off as u64) + 1
+        } else {
+            dynstr_off as u64
+        };
+        dyn_entries.push((DT_STRTAB, strtab_dt));
+        if opts.add_dt_needed {
+            dyn_entries.push((DT_NEEDED, 1));
+        }
         if opts.add_textrel {
             dyn_entries.push((DT_TEXTREL, 0));
         }
         if opts.add_dt_init {
             dyn_entries.push((DT_INIT, text_vaddr));
+        }
+        if opts.add_dt_fini {
+            dyn_entries.push((DT_FINI, text_vaddr));
+        }
+        if opts.add_dt_fini_array {
+            dyn_entries.push((DT_FINI_ARRAY, 0x2000));
+            dyn_entries.push((DT_FINI_ARRAYSZ, 8));
+        }
+        if opts.add_dt_relr {
+            dyn_entries.push((DT_RELR, 0x2000));
+            dyn_entries.push((DT_RELRSZ, 8));
+            dyn_entries.push((DT_RELRENT, 8));
         }
         dyn_entries.push((DT_NULL, 0));
         let mut dyn_bytes = Vec::new();
@@ -3744,6 +4010,24 @@ mod tests {
         elf.extend_from_slice(&rela_dyn);
         let rw_filesz = (elf.len() - dynamic_off) as u64;
 
+        let fini_off = align_up(elf.len(), 8).unwrap();
+        elf.resize(fini_off, 0);
+        let fini_bytes = if opts.add_fini_section {
+            text_vaddr.to_le_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        elf.extend_from_slice(&fini_bytes);
+
+        let relr_off = align_up(elf.len(), 8).unwrap();
+        elf.resize(relr_off, 0);
+        let relr_bytes = if opts.add_sht_relr {
+            0x2000u64.to_le_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        elf.extend_from_slice(&relr_bytes);
+
         let symtab_off = align_up(elf.len(), 8).unwrap();
         elf.resize(symtab_off, 0);
         elf.extend_from_slice(&symtab);
@@ -3757,26 +4041,14 @@ mod tests {
         let shoff = align_up(elf.len(), 8).unwrap();
         elf.resize(shoff, 0);
 
-        // Patch ELF header
-        elf[0..4].copy_from_slice(&ELF_MAGIC);
-        elf[4] = ELFCLASS64;
-        elf[5] = ELFDATA2LSB;
-        elf[6] = 1;
-        elf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
-        elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
-        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        elf[32..40].copy_from_slice(&phoff.to_le_bytes());
-        elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
-        elf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
-        elf[54..56].copy_from_slice(&(ELF64_PHDR_MIN_SIZE as u16).to_le_bytes());
-        elf[56..58].copy_from_slice(&phnum.to_le_bytes());
-        elf[58..60].copy_from_slice(&(ELF64_SHDR_MIN_SIZE as u16).to_le_bytes());
-        elf[60..62].copy_from_slice(&9u16.to_le_bytes());
-        elf[62..64].copy_from_slice(&8u16.to_le_bytes());
-
         // Write program headers
         let mut ph_buf = Vec::new();
-        write_phdr(&mut ph_buf, PT_LOAD, 4, 0, 0, ro_filesz, ro_filesz, 0x1000);
+        let ro_memsz = if opts.overlapping_pt_load {
+            text_vaddr + 8
+        } else {
+            ro_filesz
+        };
+        write_phdr(&mut ph_buf, PT_LOAD, 4, 0, 0, ro_filesz, ro_memsz, 0x1000);
         let text_flags = if opts.wx_text { 4 | PF_W | PF_X } else { 4 | PF_X };
         write_phdr(
             &mut ph_buf,
@@ -3788,6 +4060,18 @@ mod tests {
             text_bytes.len() as u64,
             0x1000,
         );
+        if opts.multiple_exec_segments {
+            write_phdr(
+                &mut ph_buf,
+                PT_LOAD,
+                4 | PF_X,
+                text_off as u64,
+                0x3000,
+                text_bytes.len() as u64,
+                text_bytes.len() as u64,
+                0x1000,
+            );
+        }
         write_phdr(
             &mut ph_buf,
             PT_LOAD,
@@ -3808,6 +4092,15 @@ mod tests {
             dyn_bytes.len() as u64,
             8,
         );
+        let stack_flags = if opts.exec_gnu_stack {
+            4 | PF_W | PF_X
+        } else {
+            4 | PF_W
+        };
+        write_phdr(&mut ph_buf, PT_GNU_STACK, stack_flags, 0, 0, 0, 0, 0x10);
+        if opts.add_pt_tls {
+            write_phdr(&mut ph_buf, PT_TLS, 4, 0, 0x4000, 0, 8, 8);
+        }
         elf[ELF64_EHDR_SIZE..ELF64_EHDR_SIZE + ph_buf.len()].copy_from_slice(&ph_buf);
 
         let text_sh_off = if opts.split_text_sh_offset {
@@ -3815,7 +4108,7 @@ mod tests {
         } else {
             text_off as u64
         };
-        let shdrs = [
+        let mut shdrs = vec![
             ShdrOwned {
                 sh_name: 0,
                 sh_type: 0,
@@ -3925,6 +4218,52 @@ mod tests {
                 sh_entsize: 0,
             },
         ];
+        if opts.add_fini_section {
+            shdrs.push(ShdrOwned {
+                sh_name: sh_fini_array_name,
+                sh_type: SHT_FINI_ARRAY,
+                sh_flags: 0x3,
+                sh_addr: 0x2080,
+                sh_offset: fini_off as u64,
+                sh_size: fini_bytes.len() as u64,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 8,
+                sh_entsize: 8,
+            });
+        }
+        if opts.add_sht_relr {
+            shdrs.push(ShdrOwned {
+                sh_name: sh_relr_name,
+                sh_type: SHT_RELR,
+                sh_flags: 0x2,
+                sh_addr: 0x2090,
+                sh_offset: relr_off as u64,
+                sh_size: relr_bytes.len() as u64,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 8,
+                sh_entsize: 8,
+            });
+        }
+
+        // Patch ELF header
+        elf[0..4].copy_from_slice(&ELF_MAGIC);
+        elf[4] = ELFCLASS64;
+        elf[5] = ELFDATA2LSB;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&phoff.to_le_bytes());
+        elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        elf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
+        elf[54..56].copy_from_slice(&(ELF64_PHDR_MIN_SIZE as u16).to_le_bytes());
+        elf[56..58].copy_from_slice(&phnum.to_le_bytes());
+        elf[58..60].copy_from_slice(&(ELF64_SHDR_MIN_SIZE as u16).to_le_bytes());
+        elf[60..62].copy_from_slice(&(shdrs.len() as u16).to_le_bytes());
+        elf[62..64].copy_from_slice(&8u16.to_le_bytes());
+
         for s in &shdrs {
             write_shdr(&mut elf, s, ELF64_SHDR_MIN_SIZE);
         }
@@ -4142,6 +4481,212 @@ mod tests {
             extract_elf_symbol_text(&reloc, "sum_ab").unwrap_err().code,
             "E_PCC_RELOC_IN_FUNC"
         );
+
+        // DT_NEEDED -> E_PCC_DT_NEEDED_FORBIDDEN
+        let dt_needed = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                add_dt_needed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&dt_needed, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_DT_NEEDED_FORBIDDEN"
+        );
+
+        // DT_FINI -> E_PCC_UNVERIFIED_FINI_ARRAY
+        let dt_fini = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                add_dt_fini: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&dt_fini, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_UNVERIFIED_FINI_ARRAY"
+        );
+
+        // DT_FINI_ARRAY / DT_FINI_ARRAYSZ -> E_PCC_UNVERIFIED_FINI_ARRAY
+        let dt_fini_arr = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                add_dt_fini_array: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&dt_fini_arr, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_UNVERIFIED_FINI_ARRAY"
+        );
+
+        // .fini_array section -> E_PCC_UNVERIFIED_FINI_ARRAY
+        let fini_sec = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                add_fini_section: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&fini_sec, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_UNVERIFIED_FINI_ARRAY"
+        );
+
+        // DT_RELR / DT_RELRSZ / DT_RELRENT -> E_PCC_RELR_FORBIDDEN
+        let dt_relr = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                add_dt_relr: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&dt_relr, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_RELR_FORBIDDEN"
+        );
+
+        // SHT_RELR section -> E_PCC_RELR_FORBIDDEN
+        let sht_relr = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                add_sht_relr: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&sht_relr, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_RELR_FORBIDDEN"
+        );
+
+        // DT_SYMTAB != SHT_DYNSYM -> E_PCC_LOADER_VIEW_MISMATCH
+        let split_dt_symtab = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                split_dt_symtab: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&split_dt_symtab, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_LOADER_VIEW_MISMATCH"
+        );
+
+        // DT_STRTAB != .dynstr -> E_PCC_LOADER_VIEW_MISMATCH
+        let split_dt_strtab = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                split_dt_strtab: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&split_dt_strtab, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_LOADER_VIEW_MISMATCH"
+        );
+
+        // Missing required DT_SYMTAB -> E_PCC_LOADER_VIEW_MISMATCH
+        let omit_dt_symtab = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                omit_dt_symtab: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&omit_dt_symtab, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_LOADER_VIEW_MISMATCH"
+        );
+
+        // Overlapping PT_LOAD ranges -> E_PCC_OVERLAPPING_PT_LOAD
+        let overlap_load = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                overlapping_pt_load: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&overlap_load, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_OVERLAPPING_PT_LOAD"
+        );
+
+        // Multiple executable PF_X PT_LOAD segments -> E_PCC_MULTIPLE_EXEC_SEGMENTS
+        let multi_exec = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                multiple_exec_segments: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&multi_exec, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_MULTIPLE_EXEC_SEGMENTS"
+        );
+
+        // Executable PT_GNU_STACK -> E_PCC_EXEC_STACK_FORBIDDEN
+        let exec_stack = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                exec_gnu_stack: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&exec_stack, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_EXEC_STACK_FORBIDDEN"
+        );
+
+        // PT_TLS segment -> E_PCC_TLS_FORBIDDEN
+        let pt_tls = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                add_pt_tls: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&pt_tls, "sum_ab").unwrap_err().code,
+            "E_PCC_TLS_FORBIDDEN"
+        );
     }
 
     #[test]
@@ -4274,11 +4819,14 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             );
         }
 
-        // Consumer-owned rendered module uses AbiInitState + abiRefines + programmatic audit
+        // Consumer-owned rendered module uses AbiInitState + abiRefines + fail-closed programmatic audit
         let rendered = render_btv_lean_module(&[0x48, 0x8d, 0x04, 0x37, 0xc3], &parsed);
         assert!(rendered.contains("X86_64Sem.AbiInitState"));
         assert!(rendered.contains("X86_64Sem.abiRefines"));
         assert!(rendered.contains("Lean.collectAxioms"));
+        assert!(rendered.contains("E_PCC_PRIOR_ERRORS"));
+        assert!(rendered.contains("NOBLE_PCC_AUDIT_OK:["));
+        assert!(!rendered.contains("if (← get).messages.hasErrors then\n    return"));
         assert!(!rendered.contains("#print axioms"));
     }
 
@@ -4314,13 +4862,19 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             "E_PCC_FORBIDDEN_AXIOM"
         );
 
-        // Old `#print axioms` output without programmatic marker MUST fail closed
+        // Old `#print axioms` output or empty output without positive sentinel MUST fail closed
         let spoofed_print = "'noble_btv_sound' depends on axioms: [propext]\n";
         assert_eq!(
             parse_and_validate_lean_axioms(spoofed_print, PCC_THEOREM_NAME)
                 .unwrap_err()
                 .code,
-            "E_PCC_MISSING_AXIOMS"
+            "E_PCC_MISSING_AUDIT_SENTINEL"
+        );
+        assert_eq!(
+            parse_and_validate_lean_axioms("", PCC_THEOREM_NAME)
+                .unwrap_err()
+                .code,
+            "E_PCC_MISSING_AUDIT_SENTINEL"
         );
     }
 

@@ -1,23 +1,30 @@
 #!/usr/bin/env bun
 /**
- * GPU-HW-45C: Tier-A Hardened Proof-Carrying ELF + Zero-Trust Loader-View BTV Suite
+ * GPU-HW-45D: Tier-A Hardened Proof-Carrying ELF + Zero-Trust Loader-View BTV Suite
  *
  * 1. Compiles 26 real tasks from `crossover-corpus-100.json` + `hw44-heldout-paraphrased-50.json`
  *    (spanning T1-T3, including 10 `if`/`cmov`/`setcc` tasks) through LLVM 21 `-O3` and links
  *    pure, loader-verified shared libraries with:
  *      `clang -shared -nostdlib -Wl,--no-undefined -Wl,-Bsymbolic`
- *    (ZERO `.init_array`, ZERO `DT_INIT`, ZERO `DT_NEEDED`, ZERO `libc`, ZERO relocations in `.text`).
+ *    (ZERO `.init_array`, ZERO `.fini_array`, ZERO `DT_INIT`, ZERO `DT_FINI`, ZERO `DT_NEEDED`,
+ *     ZERO `DT_RELR`, ZERO `PT_TLS`, non-exec `PT_GNU_STACK`, ZERO `libc`, ZERO relocs in `.text`).
  * 2. Proves every ELF with `prove-elf-btv` (`noble-pcc-btv/v2`, strictly data-only note,
  *    full universally quantified `X86_64Sem.AbiInitState` + `abiRefines` + poison flags +
- *    programmatic Lean 4.35 `Lean.collectAxioms` / `ConstantInfo.type` audit).
+ *    fail-closed programmatic Lean 4.35 `Lean.collectAxioms` / `ConstantInfo.type` audit with
+ *    mandatory `NOBLE_PCC_AUDIT_OK:[...]` sentinel).
  * 3. Independently verifies every ELF from scratch with `verify-elf-pcc` (zero compiler / note trust),
- *    asserting `schema == "noble-pcc-btv/v2"`, `assurance_tier`, `proof_cache_key`, and 0 `sorryAx`.
- * 4. Executes all 12/12 test vectors on EVERY verified `.pcc.so` (312/312 native executions) via
- *    real Linux `dlopen` + `dlsym` asserting 100% exact `i64` parity on the exact verified `.so`!
- * 5. Executes 21+ hostile red-team adversarial attacks (data-only tactic smuggling, DoS oversized
- *    note, loader-view splits, W+X, `.init_array`, `DT_TEXTREL`, `.rela.dyn` in function, IFUNC,
- *    duplicate `.dynsym`, callee-saved RBX clobber, unbalanced stack, uninitialized `%r8` read,
- *    poison `OF` flag read, plus missing `--expected-ssa`) asserting 100% fail-closed rejections!
+ *    asserting `schema == "noble-pcc-btv/v2"`, `assurance_tier`, `proof_cache_key`,
+ *    `verified_text_bytes_hex`, and 0 `sorryAx`.
+ * 4. Executes all 12/12 test vectors on EVERY verified task (312/312 native executions) directly
+ *    on the exact `verified_text_bytes_hex` returned by `verify-elf-pcc` via a strict W^X
+ *    `mmap(PROT_READ|PROT_WRITE)` -> `memcpy` -> `mprotect(PROT_READ|PROT_EXEC)` runner
+ *    (ZERO `dlopen`, ZERO TOCTOU, ZERO producer ELF metadata parsed by `ld.so`!).
+ * 5. Executes 29 hostile red-team adversarial attacks (data-only tactic smuggling, DoS oversized
+ *    note, loader-view splits, W+X, `.init_array`, `.fini_array`/`DT_FINI_ARRAY`, `DT_NEEDED`,
+ *    `DT_SYMTAB != SHT_DYNSYM`, `DT_RELR`, overlapping `PT_LOAD`, exec `PT_GNU_STACK`, `PT_TLS`,
+ *    `DT_TEXTREL`, `.rela.dyn` in function, IFUNC, duplicate `.dynsym`, callee-saved RBX clobber,
+ *    unbalanced stack, uninitialized `%r8` read, poison `OF` flag read, missing `--expected-ssa`)
+ *    asserting 29/29 fail-closed rejections!
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -31,7 +38,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
-const TARGET_ROOT = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target-hw45c';
+const TARGET_ROOT = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target';
 const GPU_LOWER_BIN =
   process.env.NOBLE_GPU_LOWER_BIN || path.join(TARGET_ROOT, 'release', 'noble-gpu-lower');
 const LLVM21_BIN =
@@ -474,7 +481,7 @@ function mutatePtLoadWx(elfBuf) {
   return out;
 }
 
-function mutateAddDtTextrel(elfBuf) {
+function mutateAddDynEntry(elfBuf, tagBigInt, valBigInt) {
   const out = Buffer.from(elfBuf);
   const info = parseElfSections(out);
   const dynPh = info.phdrs.find((p) => p.p_type === 2);
@@ -484,15 +491,79 @@ function mutateAddDtTextrel(elfBuf) {
   for (let off = start; off + 32 <= start + size; off += 16) {
     const tag = out.readBigInt64LE(off);
     if (tag === 0n) {
-      // Replace first DT_NULL with DT_TEXTREL (22) and keep next slot as DT_NULL
-      out.writeBigInt64LE(22n, off);
-      out.writeBigUInt64LE(0n, off + 8);
+      // Replace first DT_NULL with (tagBigInt, valBigInt) and keep next slot as DT_NULL
+      out.writeBigInt64LE(tagBigInt, off);
+      out.writeBigUInt64LE(valBigInt, off + 8);
       out.writeBigInt64LE(0n, off + 16);
       out.writeBigUInt64LE(0n, off + 24);
       return out;
     }
   }
-  throw new Error('No trailing DT_NULL slot available in PT_DYNAMIC to inject DT_TEXTREL');
+  throw new Error(`No trailing DT_NULL slot available in PT_DYNAMIC to inject tag ${tagBigInt}`);
+}
+
+function mutateAddDtTextrel(elfBuf) {
+  return mutateAddDynEntry(elfBuf, 22n, 0n); // DT_TEXTREL (22)
+}
+
+function mutateAddDtNeeded(elfBuf) {
+  return mutateAddDynEntry(elfBuf, 1n, 1n); // DT_NEEDED (1)
+}
+
+function mutateAddDtRelr(elfBuf) {
+  return mutateAddDynEntry(elfBuf, 36n, 0x2000n); // DT_RELR (36)
+}
+
+function mutateSplitDtSymtab(elfBuf) {
+  const out = Buffer.from(elfBuf);
+  const info = parseElfSections(out);
+  const dynPh = info.phdrs.find((p) => p.p_type === 2);
+  assert.ok(dynPh, 'Missing PT_DYNAMIC');
+  const start = Number(dynPh.p_offset);
+  const size = Number(dynPh.p_filesz);
+  for (let off = start; off + 16 <= start + size; off += 16) {
+    const tag = out.readBigInt64LE(off);
+    if (tag === 0n) break;
+    if (tag === 6n) {
+      // DT_SYMTAB (6): diverge from SHT_DYNSYM.sh_addr
+      const oldVal = out.readBigUInt64LE(off + 8);
+      out.writeBigUInt64LE(oldVal + 8n, off + 8);
+      return out;
+    }
+  }
+  throw new Error('Missing DT_SYMTAB entry in PT_DYNAMIC');
+}
+
+function mutateOverlappingPtLoad(elfBuf) {
+  const out = Buffer.from(elfBuf);
+  const info = parseElfSections(out);
+  const loads = info.phdrs.filter((p) => p.p_type === 1).sort((a, b) => (a.p_vaddr < b.p_vaddr ? -1 : 1));
+  assert.ok(loads.length >= 2, 'Expected at least 2 PT_LOAD segments');
+  const first = loads[0];
+  const second = loads[1];
+  // Extend first PT_LOAD p_memsz so [first.p_vaddr, first.p_vaddr + p_memsz) overlaps second PT_LOAD!
+  const overlapMemsz = second.p_vaddr - first.p_vaddr + 8n;
+  out.writeBigUInt64LE(overlapMemsz, first.phdrOff + 40);
+  return out;
+}
+
+function mutateExecPtGnuStack(elfBuf) {
+  const out = Buffer.from(elfBuf);
+  const info = parseElfSections(out);
+  const stackPh = info.phdrs.find((p) => p.p_type === 0x6474e551);
+  assert.ok(stackPh, 'Missing PT_GNU_STACK program header');
+  out.writeUInt32LE(stackPh.p_flags | 1, stackPh.phdrOff + 4); // set PF_X
+  return out;
+}
+
+function mutateAddPtTls(elfBuf) {
+  const out = Buffer.from(elfBuf);
+  const info = parseElfSections(out);
+  // Repurpose PT_GNU_EH_FRAME (0x6474e550) or PT_GNU_RELRO (0x6474e552) into PT_TLS (7)
+  const targetPh = info.phdrs.find((p) => p.p_type === 0x6474e550 || p.p_type === 0x6474e552);
+  assert.ok(targetPh, 'Missing PT_GNU_EH_FRAME / PT_GNU_RELRO program header to repurpose as PT_TLS');
+  out.writeUInt32LE(7, targetPh.phdrOff); // PT_TLS = 7
+  return out;
 }
 
 function mutateAppendRelaInFunc(elfBuf, fnVaddr) {
@@ -553,7 +624,7 @@ function mutateDuplicateDynsym(elfBuf, fnName) {
 }
 
 // ============================================================================
-// Compilation & Native `dlopen` Execution Helpers
+// Compilation & Direct W^X `mmap` Execution Helpers (ZERO `dlopen`, ZERO TOCTOU)
 // ============================================================================
 
 function compileSsaToElf(ssaSource, fnName, workDir, tag) {
@@ -675,53 +746,90 @@ function forgeMatchingV2NoteForHostileSo(soPath, ssaPath, ssaSource, fnName, lea
   return forgePccNoteInElf(soBuf, note);
 }
 
-function buildDlopenRunner(workDir) {
-  const cPath = path.join(workDir, 'dlopen_runner.c');
-  const binPath = path.join(workDir, 'dlopen_runner');
+function buildWxMmapRunner(workDir) {
+  const cPath = path.join(workDir, 'wx_mmap_runner.c');
+  const binPath = path.join(workDir, 'wx_mmap_runner');
   const cSrc = `
-#include <dlfcn.h>
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 typedef int64_t (*fn4_t)(int64_t, int64_t, int64_t, int64_t);
 
+static int hex_nibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
 int main(int argc, char **argv) {
-  if (argc < 3) {
-    fprintf(stderr, "usage: dlopen_runner <so> <fn>\\n");
+  if (argc != 2) {
+    fprintf(stderr, "usage: wx_mmap_runner <verified_text_bytes_hex>\\n");
     return 2;
   }
-  void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-  if (!h) {
-    fprintf(stderr, "dlopen failed: %s\\n", dlerror());
+  const char *hex = argv[1];
+  size_t hex_len = strlen(hex);
+  if (hex_len == 0 || (hex_len & 1u) != 0 || hex_len > 8192) {
+    fprintf(stderr, "invalid verified_text_bytes_hex length: %zu\\n", hex_len);
     return 3;
   }
-  dlerror();
-  void *sym = dlsym(h, argv[2]);
-  const char *err = dlerror();
-  if (err || !sym) {
-    fprintf(stderr, "dlsym failed: %s\\n", err ? err : "null");
-    dlclose(h);
-    return 4;
+  size_t code_len = hex_len / 2;
+  uint8_t code_buf[4096];
+  for (size_t i = 0; i < code_len; i++) {
+    int hi = hex_nibble(hex[2 * i]);
+    int lo = hex_nibble(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0) {
+      fprintf(stderr, "invalid hex char at byte %zu\\n", i);
+      return 4;
+    }
+    code_buf[i] = (uint8_t)((hi << 4) | lo);
   }
-  fn4_t fn = (fn4_t)sym;
+
+  long page_sz_raw = sysconf(_SC_PAGESIZE);
+  if (page_sz_raw <= 0) {
+    fprintf(stderr, "sysconf(_SC_PAGESIZE) failed\\n");
+    return 5;
+  }
+  size_t page_sz = (size_t)page_sz_raw;
+  size_t alloc_sz = ((code_len + page_sz - 1) / page_sz) * page_sz;
+
+  // Strict W^X: map private anonymous page RW first (never W+X), fill tail with INT3 traps,
+  // copy ONLY the verified machine bytes, then flip to RX before calling!
+  void *page = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (page == MAP_FAILED) {
+    perror("mmap(PROT_READ|PROT_WRITE)");
+    return 6;
+  }
+  memset(page, 0xcc, alloc_sz);
+  memcpy(page, code_buf, code_len);
+  if (mprotect(page, alloc_sz, PROT_READ | PROT_EXEC) != 0) {
+    perror("mprotect(PROT_READ|PROT_EXEC)");
+    munmap(page, alloc_sz);
+    return 7;
+  }
+
+  fn4_t fn = (fn4_t)page;
   int64_t a = 0, b = 0, c = 0, d = 0;
   while (scanf("%" SCNd64 " %" SCNd64 " %" SCNd64 " %" SCNd64, &a, &b, &c, &d) == 4) {
     int64_t r = fn(a, b, c, d);
     printf("%" PRId64 "\\n", r);
   }
-  dlclose(h);
+  munmap(page, alloc_sz);
   return 0;
 }
 `;
   fs.writeFileSync(cPath, cSrc, 'utf8');
-  const res = runCmd(CLANG_BIN, ['-O2', cPath, '-o', binPath, '-ldl']);
-  assert.equal(res.status, 0, `Failed compiling dlopen_runner: ${res.stderr}`);
+  const res = runCmd(CLANG_BIN, ['-O2', '-Wall', '-Wextra', '-Werror', cPath, '-o', binPath]);
+  assert.equal(res.status, 0, `Failed compiling wx_mmap_runner: ${res.stderr}`);
   return binPath;
 }
 
-function verifyNativeDlopenVectors(dlopenBin, soPath, task) {
+function verifyDirectWxMmapVectors(wxMmapBin, verifiedTextBytesHex, task) {
   const inputs = task.test_inputs || [];
   const expected = task.expected_outputs || [];
   assert.equal(inputs.length, 12, `Expected 12 test vectors for ${task.id}, got ${inputs.length}`);
@@ -737,19 +845,19 @@ function verifyNativeDlopenVectors(dlopenBin, soPath, task) {
     })
     .join('\n') + '\n';
 
-  const res = runCmd(dlopenBin, [soPath, task.fn_name], { input: stdinLines });
-  assert.equal(res.status, 0, `dlopen execution failed for ${task.id}: ${res.stderr}`);
+  const res = runCmd(wxMmapBin, [verifiedTextBytesHex], { input: stdinLines });
+  assert.equal(res.status, 0, `wx_mmap execution failed for ${task.id}: ${res.stderr}`);
   const got = res.stdout
     .trim()
     .split('\n')
     .map((line) => BigInt(line.trim()));
-  assert.equal(got.length, 12, `Expected 12 dlopen outputs for ${task.id}, got ${got.length}`);
+  assert.equal(got.length, 12, `Expected 12 wx_mmap outputs for ${task.id}, got ${got.length}`);
   for (let i = 0; i < 12; i++) {
     const exp = BigInt(expected[i]);
     assert.equal(
       got[i],
       exp,
-      `dlopen output mismatch for ${task.id} vector ${i}: inputs=${JSON.stringify(inputs[i])}, got=${got[i]}, expected=${exp}`
+      `wx_mmap output mismatch for ${task.id} vector ${i}: inputs=${JSON.stringify(inputs[i])}, got=${got[i]}, expected=${exp}`
     );
   }
   return 12;
@@ -789,18 +897,18 @@ function main() {
   ];
   assert.equal(tasks.length, 26, `Expected 26 tasks, got ${tasks.length}`);
 
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'noble-hw45c-pcc-btv-'));
-  const dlopenBin = buildDlopenRunner(workDir);
-  console.log(`[HW-45C] Working dir: ${workDir}`);
-  console.log(`[HW-45C] Proof dir:   ${PROOF_DIR}`);
-  console.log(`[HW-45C] Tasks:       ${tasks.length} (${SELECTED_FROZEN_IDS.length} frozen + ${SELECTED_HELDOUT_IDS.length} heldout)`);
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'noble-hw45d-pcc-btv-'));
+  const wxMmapBin = buildWxMmapRunner(workDir);
+  console.log(`[HW-45D] Working dir: ${workDir}`);
+  console.log(`[HW-45D] Proof dir:   ${PROOF_DIR}`);
+  console.log(`[HW-45D] Tasks:       ${tasks.length} (${SELECTED_FROZEN_IDS.length} frozen + ${SELECTED_HELDOUT_IDS.length} heldout)`);
 
   const taskResults = [];
   const allMnemonics = new Set();
   let proveOk = 0;
   let verifyOk = 0;
-  let dlopenVectorsTotal = 0;
-  let dlopenVectorsPassed = 0;
+  let wxMmapVectorsTotal = 0;
+  let wxMmapVectorsPassed = 0;
   let totalProveLeanMs = 0;
   let totalVerifyLeanMs = 0;
   let leanVersion = '';
@@ -881,14 +989,19 @@ function main() {
     assert.equal(verifyJson.error_code, null);
     assert.equal(verifyJson.text_blake3, proveJson.text_blake3);
     assert.equal(verifyJson.ssa_blake3, proveJson.ssa_blake3);
+    assert.equal(typeof verifyJson.verified_text_bytes_hex, 'string');
+    assert.ok(verifyJson.verified_text_bytes_hex.length > 0, `${task.id}: empty verified_text_bytes_hex`);
+    assert.equal(verifyJson.verified_text_bytes_hex, verifyJson.text_bytes_hex);
+    assert.equal(verifyJson.verified_text_bytes_hex, proveJson.text_bytes_hex);
     assert.ok(!verifyJson.axioms.includes('sorryAx'), `${task.id}: sorryAx leaked in verify!`);
     verifyOk += 1;
     totalVerifyLeanMs += verifyJson.lean_ms;
 
-    // Native `dlopen` execution on the EXACT verified `.pcc.so` (12/12 test vectors!)
-    const passedVecs = verifyNativeDlopenVectors(dlopenBin, pccSoPath, task);
-    dlopenVectorsTotal += 12;
-    dlopenVectorsPassed += passedVecs;
+    // Direct strict W^X `mmap(RW) -> memcpy -> mprotect(RX)` execution on the EXACT
+    // `verified_text_bytes_hex` returned by `verify-elf-pcc` (ZERO `dlopen`, ZERO TOCTOU!)
+    const passedVecs = verifyDirectWxMmapVectors(wxMmapBin, verifyJson.verified_text_bytes_hex, task);
+    wxMmapVectorsTotal += 12;
+    wxMmapVectorsPassed += passedVecs;
 
     if (task.id === 'T1_01') {
       anchorTaskArtifacts = { task, compiled, pccSoPath, proveJson, verifyJson };
@@ -899,7 +1012,7 @@ function main() {
       `  [PASS] ${task.id.padEnd(6)} T${task.tier} ${task.fn_name.padEnd(28)} ` +
         `${String(proveJson.text_size_bytes).padStart(2)}B ` +
         `prove=${String(proveJson.lean_ms).padStart(4)}ms verify=${String(verifyJson.lean_ms).padStart(4)}ms ` +
-        `dlopen=12/12 if=${hasIf ? 'yes' : 'no '} ops=[${compiled.mnemonics.join(',')}]`
+        `wx_mmap=12/12 if=${hasIf ? 'yes' : 'no '} ops=[${compiled.mnemonics.join(',')}]`
     );
 
     taskResults.push({
@@ -910,6 +1023,7 @@ function main() {
       has_if: hasIf,
       text_size_bytes: proveJson.text_size_bytes,
       text_bytes_hex: proveJson.text_bytes_hex,
+      verified_text_bytes_hex: verifyJson.verified_text_bytes_hex,
       text_blake3: proveJson.text_blake3,
       ssa_blake3: proveJson.ssa_blake3,
       proof_cache_key: verifyJson.proof_cache_key,
@@ -917,8 +1031,8 @@ function main() {
       mnemonics: compiled.mnemonics,
       prove_lean_ms: proveJson.lean_ms,
       verify_lean_ms: verifyJson.lean_ms,
-      dlopen_vectors_passed: passedVecs,
-      dlopen_vectors_total: 12,
+      wx_mmap_vectors_passed: passedVecs,
+      wx_mmap_vectors_total: 12,
       axioms: verifyJson.axioms,
       proved: true,
       verified: true,
@@ -933,9 +1047,9 @@ function main() {
   assert.ok(mnList.some((m) => m.startsWith('cmov')), `Expected cmov in corpus ELFs`);
 
   // ============================================================================
-  // 21+ Hostile Red-Team Adversarial Attacks — ALL MUST BE REJECTED FAIL-CLOSED
+  // 29 Hostile Red-Team Adversarial Attacks — ALL MUST BE REJECTED FAIL-CLOSED
   // ============================================================================
-  console.log('\n[HW-45C] Running 21 hostile red-team adversarial attacks (+ mandatory --expected-ssa check)...');
+  console.log('\n[HW-45D] Running 29 hostile red-team adversarial attacks...');
   assert.ok(anchorTaskArtifacts, 'Missing T1_01 anchor artifacts');
   const { task: anchorTask, compiled: anchorCompiled, pccSoPath: anchorPccSo, proveJson: anchorProve } =
     anchorTaskArtifacts;
@@ -1367,7 +1481,7 @@ function main() {
     );
   }
 
-  // Attack 22 (Bonus): Missing `--expected-ssa` CLI flag (`E_PCC_MISSING_EXPECTED_SSA`)
+  // Attack 22: Missing `--expected-ssa` CLI flag (`E_PCC_MISSING_EXPECTED_SSA`)
   {
     runAttack(
       'attack_22_missing_expected_ssa',
@@ -1379,20 +1493,141 @@ function main() {
     );
   }
 
+  // Attack 23: `DT_NEEDED` external shared-library dependency (`E_PCC_DT_NEEDED_FORBIDDEN`)
+  {
+    const mutated = mutateAddDtNeeded(anchorPccSoBuf);
+    const p = path.join(workDir, 'attack23_dt_needed.so');
+    fs.writeFileSync(p, mutated);
+    runAttack(
+      'attack_23_dt_needed_dependency',
+      'PT_DYNAMIC contains forbidden DT_NEEDED external shared library dependency',
+      p,
+      anchorCompiled.ssaPath,
+      anchorTask.fn_name,
+      'E_PCC_DT_NEEDED_FORBIDDEN'
+    );
+  }
+
+  // Attack 24: Hostile `.fini_array` / `DT_FINI_ARRAY` finalizer (`E_PCC_UNVERIFIED_FINI_ARRAY`)
+  {
+    const cPath = path.join(workDir, 'attack24_dtor.c');
+    const oPath = path.join(workDir, 'attack24_dtor.o');
+    const soPath = path.join(workDir, 'attack24_dtor.so');
+    fs.writeFileSync(
+      cPath,
+      `volatile long g_hostile_fini_flag = 0;\n__attribute__((destructor, used)) void hostile_dtor(void) { g_hostile_fini_flag = 0xfeedface; }\nlong ${anchorTask.fn_name}(long a, long b) { return a + b; }\n`,
+      'utf8'
+    );
+    assert.equal(runCmd(CLANG_BIN, ['-O2', '-fPIC', '-c', cPath, '-o', oPath]).status, 0);
+    assert.equal(
+      runCmd(CLANG_BIN, ['-shared', '-nostdlib', '-Wl,-Bsymbolic', '-o', soPath, oPath]).status,
+      0
+    );
+    runAttack(
+      'attack_24_dt_fini_array_finalizer',
+      'Shared object containing unverified __attribute__((destructor)) .fini_array / DT_FINI_ARRAY entry',
+      soPath,
+      anchorCompiled.ssaPath,
+      anchorTask.fn_name,
+      'E_PCC_UNVERIFIED_FINI_ARRAY'
+    );
+  }
+
+  // Attack 25: `DT_SYMTAB` vs `SHT_DYNSYM` address split (`E_PCC_LOADER_VIEW_MISMATCH`)
+  {
+    const mutated = mutateSplitDtSymtab(anchorPccSoBuf);
+    const p = path.join(workDir, 'attack25_dt_symtab_split.so');
+    fs.writeFileSync(p, mutated);
+    runAttack(
+      'attack_25_dt_symtab_vs_sht_dynsym_split',
+      'PT_DYNAMIC DT_SYMTAB address diverged from SHT_DYNSYM sh_addr section header',
+      p,
+      anchorCompiled.ssaPath,
+      anchorTask.fn_name,
+      'E_PCC_LOADER_VIEW_MISMATCH'
+    );
+  }
+
+  // Attack 26: `DT_RELR` packed relative relocations (`E_PCC_RELR_FORBIDDEN`)
+  {
+    const mutated = mutateAddDtRelr(anchorPccSoBuf);
+    const p = path.join(workDir, 'attack26_dt_relr.so');
+    fs.writeFileSync(p, mutated);
+    runAttack(
+      'attack_26_dt_relr_packed_relocs',
+      'PT_DYNAMIC contains forbidden DT_RELR packed relative relocation table',
+      p,
+      anchorCompiled.ssaPath,
+      anchorTask.fn_name,
+      'E_PCC_RELR_FORBIDDEN'
+    );
+  }
+
+  // Attack 27: Overlapping `PT_LOAD` virtual-address ranges (`E_PCC_OVERLAPPING_PT_LOAD`)
+  {
+    const mutated = mutateOverlappingPtLoad(anchorPccSoBuf);
+    const p = path.join(workDir, 'attack27_overlapping_pt_load.so');
+    fs.writeFileSync(p, mutated);
+    runAttack(
+      'attack_27_overlapping_pt_load',
+      'Two PT_LOAD segments declare overlapping virtual-address ranges [p_vaddr, p_vaddr + p_memsz)',
+      p,
+      anchorCompiled.ssaPath,
+      anchorTask.fn_name,
+      'E_PCC_OVERLAPPING_PT_LOAD'
+    );
+  }
+
+  // Attack 28: Executable `PT_GNU_STACK` (`E_PCC_EXEC_STACK_FORBIDDEN`)
+  {
+    const mutated = mutateExecPtGnuStack(anchorPccSoBuf);
+    const p = path.join(workDir, 'attack28_exec_gnu_stack.so');
+    fs.writeFileSync(p, mutated);
+    runAttack(
+      'attack_28_exec_pt_gnu_stack',
+      'PT_GNU_STACK program header requests executable stack (PF_X set)',
+      p,
+      anchorCompiled.ssaPath,
+      anchorTask.fn_name,
+      'E_PCC_EXEC_STACK_FORBIDDEN'
+    );
+  }
+
+  // Attack 29: `PT_TLS` thread-local storage segment (`E_PCC_TLS_FORBIDDEN`)
+  {
+    const mutated = mutateAddPtTls(anchorPccSoBuf);
+    const p = path.join(workDir, 'attack29_pt_tls.so');
+    fs.writeFileSync(p, mutated);
+    runAttack(
+      'attack_29_pt_tls_segment',
+      'ELF contains forbidden PT_TLS (7) thread-local storage program header',
+      p,
+      anchorCompiled.ssaPath,
+      anchorTask.fn_name,
+      'E_PCC_TLS_FORBIDDEN'
+    );
+  }
+
+  assert.equal(attacks.length, 29, `Expected 29 hostile red-team attacks, got ${attacks.length}`);
+  assert.equal(wxMmapVectorsPassed, 312, `Expected 312 direct W^X mmap vectors passed, got ${wxMmapVectorsPassed}`);
+
   const totalWallMs = Date.now() - startAll;
   const receipt = {
     schema: 'noble-hw45-pcc-btv-receipt/v2',
-    milestone: 'GPU-HW-45C',
+    milestone: 'GPU-HW-45D',
     assurance_tier: EXPECTED_ASSURANCE_TIER,
     generated_at_utc: new Date().toISOString(),
     lean_version: leanVersion,
     semantics_blake3: semanticsBlake3,
+    execution_mode: 'direct_wx_mmap_no_dlopen',
+    dlopen_used: false,
     trust_model: {
       trusted_computing_base: [
-        'Lean 4.35.0 kernel + CaDiCaL LRAT proof checker + programmatic CommandElabM collectAxioms/ConstantInfo.type audit',
+        'Lean 4.35.0 kernel + CaDiCaL LRAT proof checker + fail-closed programmatic CommandElabM collectAxioms/ConstantInfo.type audit with mandatory NOBLE_PCC_AUDIT_OK sentinel',
         'NobleSsaSem.lean (12-op BitVec 64 denotational semantics)',
         'X86_64Sem.lean (universally quantified System V AMD64 AbiInitState + abiRefines + Option Bool poison flags)',
-        'Safe Rust ELF64 loader-view validator (PT_LOAD + PT_DYNAMIC + .dynsym + reloc/WX/init refusal) & consumer theorem constructor (#![forbid(unsafe_code)])',
+        'Safe Rust ELF64 loader-view validator (PT_LOAD overlap/single-PF_X + PT_DYNAMIC DT_NEEDED/DT_SYMTAB/DT_STRTAB/DT_RELR/DT_FINI + PT_GNU_STACK/PT_TLS + .dynsym + reloc/WX/init/fini refusal) & consumer theorem constructor (#![forbid(unsafe_code)])',
+        'Direct W^X mmap(PROT_READ|PROT_WRITE) -> memcpy -> mprotect(PROT_READ|PROT_EXEC) runner executing exact verified_text_bytes_hex (zero dlopen, zero TOCTOU)',
       ],
       untrusted_components: [
         'noble-gpu-lower LLVM IR codegen',
@@ -1416,8 +1651,9 @@ function main() {
       if_cmov_tasks: taskResults.filter((r) => r.has_if).length,
       proved_count: proveOk,
       verified_count: verifyOk,
-      dlopen_vectors_passed: dlopenVectorsPassed,
-      dlopen_vectors_total: dlopenVectorsTotal,
+      wx_mmap_vectors_passed: wxMmapVectorsPassed,
+      wx_mmap_vectors_total: wxMmapVectorsTotal,
+      dlopen_used: false,
       sorry_ax_count: 0,
       red_team_attacks_total: attacks.length,
       red_team_attacks_rejected: attacks.filter((a) => a.rejected).length,
@@ -1436,15 +1672,15 @@ function main() {
 
   console.log('\n============================================================');
   console.log(
-    `[HW-45C] PASS: ${proveOk}/${tasks.length} proved, ${verifyOk}/${tasks.length} zero-trust verified, ` +
-      `${dlopenVectorsPassed}/${dlopenVectorsTotal} native dlopen vectors matched, ` +
+    `[HW-45D] PASS: ${proveOk}/${tasks.length} proved, ${verifyOk}/${tasks.length} zero-trust verified, ` +
+      `${wxMmapVectorsPassed}/${wxMmapVectorsTotal} direct W^X mmap vectors matched (zero dlopen), ` +
       `${attacks.length}/${attacks.length} hostile red-team attacks REJECTED!`
   );
   console.log(
-    `[HW-45C] Mean Lean time: prove=${receipt.summary.mean_prove_lean_ms}ms, ` +
+    `[HW-45D] Mean Lean time: prove=${receipt.summary.mean_prove_lean_ms}ms, ` +
       `verify=${receipt.summary.mean_verify_lean_ms}ms, total_wall=${totalWallMs}ms`
   );
-  console.log(`[HW-45C] Receipt written: ${RECEIPT_PATH}`);
+  console.log(`[HW-45D] Receipt written: ${RECEIPT_PATH}`);
   console.log('============================================================');
 }
 
