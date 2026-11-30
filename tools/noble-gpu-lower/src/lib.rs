@@ -4,9 +4,11 @@
 //! - Tier 0 `NGRAPH-ERR-01` numerical error-bound certificates (`F32`, fail-closed on unsupported ops / omitted input relation)
 //! - Tier 1 `compiler-lab` 128-vector differential replay bundles & live C11 `-O0`/`-O2` parity verification.
 
+pub mod certify;
 pub mod equiv;
 pub mod ir;
 pub mod lower_cuda_hip;
 pub mod lower_llvm_gpu;
 pub mod lower_mlir;
 pub mod lower_mlx;
+pub mod lower_wkv7_scan;

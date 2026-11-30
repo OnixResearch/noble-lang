@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 use std::io::Read as _;
+use std::path::PathBuf;
 
+use noble_gpu_lower::certify::{run_certify_kernel, CertifyArgs};
 use noble_gpu_lower::equiv::{
     build_f32_hardware_case, build_tier0_egg_p1_request, certify_f32_error_bound,
     compute_reference_checksum_i64, generate_compiler_lab_128_vectors, CompilerLabCaseBundle,
@@ -12,6 +14,7 @@ use noble_gpu_lower::lower_cuda_hip::{emit_cuda_hip_and_c11, parse_cuda_hip_scal
 use noble_gpu_lower::lower_llvm_gpu::{build_compiler_lab_llvm_pair_request, emit_all_llvm_gpu};
 use noble_gpu_lower::lower_mlir::{emit_mlir, parse_mlir_scalar_to_egg_expr};
 use noble_gpu_lower::lower_mlx::{emit_mlx, parse_mlx_metal_to_egg_expr, parse_mlx_py_to_egg_expr};
+use noble_gpu_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -30,6 +33,14 @@ enum LowerRequest {
         ngraph_source: String,
         input_relation: Option<InputRelation>,
         input_bounds: Vec<F32InputBound>,
+    },
+    LowerWkv7Scan {
+        batch_lanes: usize,
+        steps: usize,
+        #[serde(default = "default_seed")]
+        seed: u64,
+        input_relation: Option<InputRelation>,
+        bounds: Wkv7ScanBounds,
     },
 }
 
@@ -170,13 +181,81 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
                 })),
             }
         }
+        LowerRequest::LowerWkv7Scan {
+            batch_lanes,
+            steps,
+            seed,
+            input_relation,
+            bounds,
+        } => {
+            let bundle = emit_wkv7_scan_bundle(batch_lanes, steps, seed, input_relation, &bounds)?;
+            serde_json::to_value(bundle).map_err(|e| e.to_string())
+        }
     }
+}
+
+fn cli_arg_val(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--version" {
         println!("noble-gpu-lower 0.1.0");
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("certify-kernel") {
+        let rest = &args[2..];
+        let ngraph_path = match rest.first() {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error":"certify-kernel requires <KERNEL.ngraph>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let db_path = match cli_arg_val(rest, "--db") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error":"certify-kernel requires --db <PATH>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let backend = cli_arg_val(rest, "--backend").unwrap_or_else(|| "redb".to_string());
+        let workspace =
+            PathBuf::from(cli_arg_val(rest, "--workspace").unwrap_or_else(|| ".".to_string()));
+        let export_dir = cli_arg_val(rest, "--export-dir").map(PathBuf::from);
+        let (f32_min, f32_max) = match cli_arg_val(rest, "--f32-bound") {
+            Some(s) => match s.split_once(':') {
+                Some((lo, hi)) => (
+                    lo.parse::<f64>().unwrap_or(-4.0),
+                    hi.parse::<f64>().unwrap_or(4.0),
+                ),
+                None => (-4.0, 4.0),
+            },
+            None => (-4.0, 4.0),
+        };
+        let cargs = CertifyArgs {
+            ngraph_path,
+            db_path,
+            backend,
+            workspace,
+            export_dir,
+            f32_min,
+            f32_max,
+        };
+        match run_certify_kernel(&cargs) {
+            Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+            Err(e) => {
+                println!("{}", serde_json::json!({"status": "error", "error": e}));
+                std::process::exit(1);
+            }
+        }
         return;
     }
     let input = if args.len() == 3 && args[1] == "--request" {

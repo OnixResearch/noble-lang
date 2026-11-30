@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Real Hardware Compilation & `compiler-lab` Equivalence Suite (`GPU-HW-01`..`GPU-HW-10`):
+// Real Hardware Compilation & `compiler-lab` Equivalence Suite (`GPU-HW-01`..`GPU-HW-13`):
 // - GPU-HW-01: Real `mlir-opt` -> `mlir-translate --mlir-to-llvmir` -> `llc` -> `clang` x86_64 execution (128/128 parity)
 // - GPU-HW-02: Real `llc -march=nvptx64 -mcpu=sm_80` -> LIVE NVIDIA GB10 GPU execution on `spark-e442` via `libcuda.so` (128/128 parity + injected-bug detection)
 // - GPU-HW-03: Real `llc -march=amdgcn -mcpu=gfx90a` AMDGPU CDNA2 ISA compilation
@@ -10,6 +10,9 @@
 // - GPU-HW-08: Real MLIR `--canonicalize --cse` + LLVM `opt -O3` SIMD vectorization/unrolling proved sound by Alive2 v21.0 (+ hostile mis-vectorization refuted)
 // - GPU-HW-09: Content-addressed certified GPU artifact cache in `tools/noble-codebase` (`redb` <-> `AspenSnapshot` <-> `sqlite`) + PTX replay + tamper/uncertified refusals
 // - GPU-HW-10: Full native Apple M4 MLX (`cproof-brittonr`): `clang++ -std=c++20` + `libmlx.dylib`, custom fused `mx.fast.metal_kernel` MSL (+ Tier 0 Lean 4.35 `[propext]`), and `mx.compile` JIT across `i64` & `f32`
+// - GPU-HW-11: Bounded-Scan RWKV-7 WKV7 Recurrence (B=2,048 x T=64 = 131,072 transitions) on MLIR x86_64 + Live NVIDIA GB10 + AMDGPU gfx90a + Live Apple M4 Metal MSL & MLX C++20 + multi-step NGRAPH-ERR-01 bounds
+// - GPU-HW-12: Single-command production `noble-gpu-lower certify-kernel` CLI pipeline (cold miss -> warm cache hit -> source-change invalidation -> fail-closed refusal)
+// - GPU-HW-13: 4M-element (4,194,304) multi-host throughput & bit-exact 5-way parity benchmark (x86_64 vs GB10 PTX vs Apple M4 MLX C++20 / Metal MSL / mx.compile)
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1293,6 +1296,313 @@ function main() {
         mlx_compile_i64_kernel_us: compI64.kernel_us,
         mlx_compile_f32_bit_exact: compF32.checksum_str === f32RefSum,
         mlx_compile_f32_max_err: compF32Err,
+      };
+    }
+
+    // ── GPU-HW-11: Real Bounded-Scan RWKV-7 WKV7 Recurrence (B=2,048 x T=64 = 131,072 Transitions) across 5 Stacks + Multi-Step NGRAPH-ERR-01 ──
+    {
+      const B = 2048;
+      const T = 64;
+      const wkvSeed = 7777;
+      const wkvIters = 20;
+      const wkvBounds = { max_abs_s0: 1.0, max_abs_w: 0.9375, max_abs_k: 1.0, max_abs_v: 1.0, max_abs_r: 1.0 };
+
+      // Fail-closed control: omitted input_relation MUST be refused!
+      const badRel = runCmd(gpuLowerBin, [], {
+        input: JSON.stringify({
+          mode: 'lower-wkv7-scan',
+          batch_lanes: B,
+          steps: T,
+          seed: wkvSeed,
+          input_relation: null,
+          bounds: wkvBounds,
+        }),
+      });
+      assert.notEqual(badRel.status, 0, 'WKV7 scan with omitted input_relation must be refused');
+
+      const wkv = callJson(gpuLowerBin, {
+        mode: 'lower-wkv7-scan',
+        batch_lanes: B,
+        steps: T,
+        seed: wkvSeed,
+        input_relation: { kind: 'exact-dyadic' },
+        bounds: wkvBounds,
+      });
+      const yBound = wkv.error_cert.max_output_abs_err;
+      const sBound = wkv.error_cert.max_state_abs_err;
+      const wkvStdin = `${wkvSeed} ${B} ${T} ${wkvIters}\n`;
+
+      // 1. Real MLIR `scf.for` -> LLVM -> x86_64 execution on aspen3
+      const { llPath: wkvMlirLl } = mlirToLlvmIr(tmp, 'hw11_wkv7_mlir', wkv.mlir_source, true);
+      const wkvObj = path.join(tmp, 'hw11_wkv7_mlir.o');
+      const wkvDrvC = path.join(tmp, 'hw11_wkv7_mlir_drv.c');
+      const wkvBin = path.join(tmp, 'hw11_wkv7_mlir_bin');
+      assert.equal(runCmd(llc21Bin, ['-filetype=obj', '-O2', '--fp-contract=off', wkvMlirLl, '-o', wkvObj]).status, 0);
+      fs.writeFileSync(wkvDrvC, wkv.mlir_host_driver_c);
+      assert.equal(runCmd(clangBin, ['-O2', '-ffp-contract=off', wkvDrvC, wkvObj, '-lm', '-o', wkvBin]).status, 0);
+      const wkvX86Run = runCmd(wkvBin, [], { input: wkvStdin });
+      assert.equal(wkvX86Run.status, 0, `WKV7 MLIR x86_64 failed:\n${wkvX86Run.stderr}`);
+      const wkvX86 = JSON.parse(wkvX86Run.stdout.trim());
+      assert.equal(wkvX86.y_checksum_str, wkv.ref_y_checksum_str, 'WKV7 MLIR x86_64 y checksum mismatch');
+      assert.equal(wkvX86.s_checksum_str, wkv.ref_s_checksum_str, 'WKV7 MLIR x86_64 s checksum mismatch');
+      assert.ok(wkvX86.max_y_err <= yBound && wkvX86.max_s_err <= sBound);
+
+      // 2. Real NVPTX64 -> LIVE NVIDIA GB10 GPU on spark-e442
+      const wkvPtxLl = path.join(tmp, 'hw11_wkv7_nvptx.ll');
+      const wkvPtx = path.join(tmp, 'hw11_wkv7.ptx');
+      const wkvCudaC = path.join(tmp, 'hw11_wkv7_cuda.c');
+      fs.writeFileSync(wkvPtxLl, wkv.nvptx_kernel_ir);
+      assert.equal(runCmd(llc21Bin, ['-march=nvptx64', '-mcpu=sm_80', '-O2', '--fp-contract=off', wkvPtxLl, '-o', wkvPtx]).status, 0);
+      fs.writeFileSync(wkvCudaC, wkv.cuda_driver_runner_c);
+      const rWkvPtx = `/tmp/noble_hw11_${process.pid}.ptx`;
+      const rWkvC = `/tmp/noble_hw11_${process.pid}.c`;
+      const rWkvBin = `/tmp/noble_hw11_${process.pid}`;
+      assert.equal(runCmd('scp', ['-q', wkvPtx, `${sparkHost}:${rWkvPtx}`]).status, 0);
+      assert.equal(runCmd('scp', ['-q', wkvCudaC, `${sparkHost}:${rWkvC}`]).status, 0);
+      const wkvGb10Run = runCmd(
+        'ssh',
+        ['-o', 'BatchMode=yes', sparkHost, `${sparkGcc} -O2 ${rWkvC} -ldl -lm -o ${rWkvBin} && ${rWkvBin} ${rWkvPtx}; rc=$?; rm -f ${rWkvPtx} ${rWkvC} ${rWkvBin}; exit $rc`],
+        { input: wkvStdin },
+      );
+      assert.equal(wkvGb10Run.status, 0, `WKV7 GB10 failed:\n${wkvGb10Run.stdout}\n${wkvGb10Run.stderr}`);
+      const wkvGb10 = JSON.parse(wkvGb10Run.stdout.trim());
+      assert.equal(wkvGb10.y_checksum_str, wkv.ref_y_checksum_str, 'WKV7 GB10 y checksum mismatch');
+      assert.equal(wkvGb10.s_checksum_str, wkv.ref_s_checksum_str, 'WKV7 GB10 s checksum mismatch');
+      assert.ok(wkvGb10.max_y_err <= yBound && wkvGb10.max_s_err <= sBound);
+
+      // Hostile recurrence bug on LIVE GB10: corrupt `fadd float %pw, %kv` -> `fsub float %pw, %kv`
+      const wkvBadLl = path.join(tmp, 'hw11_wkv7_bad.ll');
+      const wkvBadPtx = path.join(tmp, 'hw11_wkv7_bad.ptx');
+      fs.writeFileSync(wkvBadLl, wkv.nvptx_kernel_ir.replace('fadd float %pw, %kv', 'fsub float %pw, %kv'));
+      assert.equal(runCmd(llc21Bin, ['-march=nvptx64', '-mcpu=sm_80', '-O2', '--fp-contract=off', wkvBadLl, '-o', wkvBadPtx]).status, 0);
+      const rBadPtx = `/tmp/noble_hw11_bad_${process.pid}.ptx`;
+      assert.equal(runCmd('scp', ['-q', wkvBadPtx, `${sparkHost}:${rBadPtx}`]).status, 0);
+      assert.equal(runCmd('scp', ['-q', wkvCudaC, `${sparkHost}:${rWkvC}`]).status, 0);
+      const wkvBadRun = runCmd(
+        'ssh',
+        ['-o', 'BatchMode=yes', sparkHost, `${sparkGcc} -O2 ${rWkvC} -ldl -lm -o ${rWkvBin} && ${rWkvBin} ${rBadPtx}; rc=$?; rm -f ${rBadPtx} ${rWkvC} ${rWkvBin}; exit $rc`],
+        { input: `${wkvSeed} ${B} ${T} 1\n` },
+      );
+      assert.equal(wkvBadRun.status, 0);
+      const wkvBad = JSON.parse(wkvBadRun.stdout.trim());
+      assert.ok(wkvBad.max_s_err > sBound, `Hostile WKV7 recurrence bug (${wkvBad.max_s_err}) not caught by NGRAPH-ERR-01 bound (${sBound})`);
+
+      // 3. Real AMDGPU CDNA2 (`gfx90a`) WKV7 recurrence ISA
+      const wkvAmdLl = path.join(tmp, 'hw11_wkv7_amd.ll');
+      const wkvAmdS = path.join(tmp, 'hw11_wkv7_amd.s');
+      fs.writeFileSync(wkvAmdLl, wkv.amdgpu_kernel_ir);
+      assert.equal(runCmd(llc21Bin, ['-march=amdgcn', '-mcpu=gfx90a', '-O2', '--fp-contract=off', wkvAmdLl, '-o', wkvAmdS]).status, 0);
+      const wkvAmdIsa = fs.readFileSync(wkvAmdS, 'utf8');
+      assert.ok(wkvAmdIsa.includes('s_endpgm') && wkvAmdIsa.includes('noble_amdgpu_wkv7_scan'));
+
+      // 4. Live Apple M4 Native MLX C++20 (`libmlx.dylib`) WKV7 scan
+      const wkvCppPath = path.join(tmp, 'hw11_wkv7_mlx.cpp');
+      fs.writeFileSync(wkvCppPath, wkv.mlx_cpp_driver_source);
+      const mWkvCpp = `/tmp/noble_hw11_mlx_${process.pid}.cpp`;
+      const mWkvBin = `/tmp/noble_hw11_mlx_${process.pid}`;
+      assert.equal(runCmd('scp', ['-q', wkvCppPath, `${macHost}:${mWkvCpp}`]).status, 0);
+      const wkvM4CppRun = runCmd(
+        'ssh',
+        ['-o', 'BatchMode=yes', macHost, `clang++ -std=c++20 -O2 -I"${macMlxPkgDir}/include" -L"${macMlxPkgDir}/lib" -Wl,-rpath,"${macMlxPkgDir}/lib" "${mWkvCpp}" -lmlx -o "${mWkvBin}" && "${mWkvBin}"; rc=$?; rm -f "${mWkvCpp}" "${mWkvBin}"; exit $rc`],
+        { input: wkvStdin },
+      );
+      assert.equal(wkvM4CppRun.status, 0, `WKV7 Apple M4 MLX C++ failed:\n${wkvM4CppRun.stdout}\n${wkvM4CppRun.stderr}`);
+      const wkvM4Cpp = JSON.parse(wkvM4CppRun.stdout.trim());
+      assert.equal(wkvM4Cpp.y_checksum_str, wkv.ref_y_checksum_str, 'WKV7 M4 MLX C++ y checksum mismatch');
+      assert.equal(wkvM4Cpp.s_checksum_str, wkv.ref_s_checksum_str, 'WKV7 M4 MLX C++ s checksum mismatch');
+      assert.ok(wkvM4Cpp.max_y_err <= yBound && wkvM4Cpp.max_s_err <= sBound);
+
+      // 5. Live Apple M4 Custom Fused Metal Shading Language (`mx.fast.metal_kernel`) WKV7 register-resident scan!
+      const mslGenC = `#include <math.h>
+#include <stdint.h>
+#include <string.h>
+static uint64_t splitmix64(uint64_t* st) {
+  *st += 0x9e3779b97f4a7c15ULL; uint64_t z = *st;
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL; z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
+static float dyadic_signed(uint64_t u) { return (float)(((int)(u >> 53) - 1024) * 4) * (1.0f / 4096.0f); }
+static float dyadic_decay(uint64_t u) { return (float)(2048 + (int)((u >> 53) % 1793ULL)) * (1.0f / 4096.0f); }
+static uint32_t cb(float f) { if (f == 0.0f) return 0u; uint32_t b = 0; memcpy(&b, &f, 4); return b; }
+void gen_wkv7(uint64_t seed, int64_t B, int64_t T, float* s0, float* w, float* k, float* v, float* r) {
+  uint64_t st = seed ^ 0x517cc1b727220a95ULL;
+  for (int64_t b = 0; b < B; b++) s0[b] = dyadic_signed(splitmix64(&st));
+  for (int64_t i = 0; i < B * T; i++) {
+    w[i] = dyadic_decay(splitmix64(&st)); k[i] = dyadic_signed(splitmix64(&st));
+    v[i] = dyadic_signed(splitmix64(&st)); r[i] = dyadic_signed(splitmix64(&st));
+  }
+}
+void check_wkv7(int64_t B, int64_t T, const float* s0, const float* w, const float* k, const float* v, const float* r,
+                const float* y, const float* so, uint64_t* out_y_csum, uint64_t* out_s_csum, double* out_my, double* out_ms) {
+  uint64_t yc = 0xcbf29ce484222325ULL, sc = 0xcbf29ce484222325ULL;
+  double my = 0.0, ms = 0.0;
+  for (int64_t b = 0; b < B; b++) {
+    double s64 = (double)s0[b];
+    for (int64_t t = 0; t < T; t++) {
+      int64_t idx = b * T + t;
+      s64 = (double)w[idx] * s64 + (double)k[idx] * (double)v[idx];
+      double y64 = (double)r[idx] * s64;
+      yc ^= (uint64_t)cb(y[idx]); yc *= 0x100000001b3ULL;
+      double ye = fabs((double)y[idx] - y64); if (ye > my) my = ye;
+    }
+    sc ^= (uint64_t)cb(so[b]); sc *= 0x100000001b3ULL;
+    double se = fabs((double)so[b] - s64); if (se > ms) ms = se;
+  }
+  *out_y_csum = yc; *out_s_csum = sc; *out_my = my; *out_ms = ms;
+}`;
+      const mslPy = [
+        'import ctypes, json, os, subprocess, sys, tempfile, time',
+        'import numpy as np',
+        'import mlx.core as mx',
+        'req = json.load(sys.stdin)',
+        'B, T, seed, iters = req["B"], req["T"], req["seed"], req["iters"]',
+        'with tempfile.TemporaryDirectory() as td:',
+        '    cp = os.path.join(td, "g.c"); sp = os.path.join(td, "g.dylib")',
+        '    open(cp, "w").write(req["gen_c"])',
+        '    subprocess.check_call(["clang", "-O3", "-shared", "-fPIC", cp, "-o", sp])',
+        '    lib = ctypes.CDLL(sp)',
+        '    s0 = np.empty(B, dtype=np.float32); w = np.empty((B, T), dtype=np.float32)',
+        '    k = np.empty((B, T), dtype=np.float32); v = np.empty((B, T), dtype=np.float32); r = np.empty((B, T), dtype=np.float32)',
+        '    vp = lambda a: a.ctypes.data_as(ctypes.c_void_p)',
+        '    lib.gen_wkv7(ctypes.c_uint64(seed), ctypes.c_int64(B), ctypes.c_int64(T), vp(s0), vp(w), vp(k), vp(v), vp(r))',
+        '    ins = [mx.array(s0), mx.array(w), mx.array(k), mx.array(v), mx.array(r)]',
+        '    kern = mx.fast.metal_kernel(name="noble_msl_wkv7_scan", input_names=["s0","w","k","v","r"], output_names=["y","s_out"], source=req["msl_src"])',
+        '    y_m, so_m = kern(inputs=ins, grid=(B,1,1), threadgroup=(128,1,1), output_shapes=[(B,T),(B,)], output_dtypes=[mx.float32, mx.float32])',
+        '    mx.eval(y_m, so_m)',
+        '    t0 = time.perf_counter_ns()',
+        '    for _ in range(iters):',
+        '        y_m, so_m = kern(inputs=ins, grid=(B,1,1), threadgroup=(128,1,1), output_shapes=[(B,T),(B,)], output_dtypes=[mx.float32, mx.float32])',
+        '        mx.eval(y_m, so_m)',
+        '    avg_us = (time.perf_counter_ns() - t0) // (iters * 1000)',
+        '    y_np = np.ascontiguousarray(np.array(y_m, dtype=np.float32))',
+        '    so_np = np.ascontiguousarray(np.array(so_m, dtype=np.float32))',
+        '    yc = ctypes.c_uint64(); sc = ctypes.c_uint64(); my = ctypes.c_double(); ms = ctypes.c_double()',
+        '    lib.check_wkv7(ctypes.c_int64(B), ctypes.c_int64(T), vp(s0), vp(w), vp(k), vp(v), vp(r), vp(y_np), vp(so_np), ctypes.byref(yc), ctypes.byref(sc), ctypes.byref(my), ctypes.byref(ms))',
+        '    print(json.dumps({"device": str(mx.default_device()), "y_checksum_str": str(yc.value), "s_checksum_str": str(sc.value), "max_y_err": my.value, "max_s_err": ms.value, "avg_us": int(avg_us)}))',
+      ].join('\n');
+      const mslB64 = Buffer.from(mslPy, 'utf8').toString('base64');
+      const wkvM4MslRun = runCmd(
+        'ssh',
+        ['-o', 'BatchMode=yes', macHost, `${macMlxPython} -c "import base64; exec(base64.b64decode('${mslB64}').decode())"`],
+        { input: JSON.stringify({ B, T, seed: wkvSeed, iters: wkvIters, gen_c: mslGenC, msl_src: wkv.mlx_metal_kernel_source }) },
+      );
+      assert.equal(wkvM4MslRun.status, 0, `WKV7 Apple M4 Metal MSL failed:\n${wkvM4MslRun.stdout}\n${wkvM4MslRun.stderr}`);
+      const wkvM4Msl = JSON.parse(wkvM4MslRun.stdout.trim());
+      // Note: Metal MSL may fuse `w*s + k*v` via hardware FMA (reducing error even further!); assert NGRAPH-ERR-01 bound strictly!
+      assert.ok(wkvM4Msl.max_y_err <= yBound && wkvM4Msl.max_s_err <= sBound, `WKV7 M4 Metal MSL exceeded NGRAPH-ERR-01 bound`);
+
+      results['GPU-HW-11'] = {
+        status: 'passed',
+        batch_lanes: B,
+        steps: T,
+        total_state_transitions: B * T,
+        ngraph_err01_output_bound: yBound,
+        ngraph_err01_state_bound: sBound,
+        omitted_relation_refused: true,
+        mlir_x86_avg_us: wkvX86.avg_us,
+        mlir_x86_bit_exact: true,
+        nvidia_gb10_gpu: wkvGb10.gpu,
+        nvidia_gb10_avg_us: wkvGb10.avg_us,
+        nvidia_gb10_bit_exact: true,
+        nvidia_gb10_max_s_err: wkvGb10.max_s_err,
+        nvidia_gb10_hostile_recurrence_bug_err: wkvBad.max_s_err,
+        nvidia_gb10_hostile_bug_caught: true,
+        amdgpu_gfx90a_isa_bytes: wkvAmdIsa.length,
+        apple_m4_mlx_cpp_avg_us: wkvM4Cpp.avg_us,
+        apple_m4_mlx_cpp_bit_exact: true,
+        apple_m4_metal_msl_avg_us: wkvM4Msl.avg_us,
+        apple_m4_metal_msl_max_s_err: wkvM4Msl.max_s_err,
+        apple_m4_metal_msl_within_err01: true,
+      };
+    }
+
+    // ── GPU-HW-12: Single-Command Production `noble-gpu-lower certify-kernel` CLI (Cold Miss -> Warm Hit -> Source Invalidation -> Fail-Closed) ──
+    {
+      const certDb = path.join(tmp, 'hw12_cert_cache.redb');
+      const certExport = path.join(tmp, 'hw12_exported');
+      const certNgPath = path.join(tmp, 'hw12_rwkv7.ngraph');
+      fs.writeFileSync(certNgPath, rwkvOffsetGraph);
+      const certEnv = {
+        ...baseEnv,
+        NOBLE_CODEBASE_BIN: codebaseBin,
+        COMPILER_LAB_BIN: compilerLabBin,
+        ALIVE_TV_BIN: aliveTvBin,
+      };
+
+      // 1. Cold cache miss -> runs Lean 4.35 (MLIR + Metal MSL) + Alive2 v21.0 + llc (.ptx + .s) + commits to redb
+      const coldRun = runCmd(
+        gpuLowerBin,
+        ['certify-kernel', certNgPath, '--db', certDb, '--backend', 'redb', '--workspace', repoRoot, '--export-dir', certExport],
+        { env: certEnv },
+      );
+      assert.equal(coldRun.status, 0, `certify-kernel cold miss failed:\n${coldRun.stdout}\n${coldRun.stderr}`);
+      const cold = JSON.parse(coldRun.stdout.trim());
+      assert.equal(cold.status, 'ok');
+      assert.equal(cold.cache_hit, false);
+      assert.ok(cold.exported_files['target:nvptx_ptx'] && fs.existsSync(cold.exported_files['target:nvptx_ptx']));
+      assert.ok(cold.exported_files['cert:alive2_v21_report'] && fs.existsSync(cold.exported_files['cert:alive2_v21_report']));
+
+      // 2. Warm cache hit -> exact (source_blake3, tcb_manifest_blake3) match skips Lean/Alive2/llc!
+      const warmRun = runCmd(
+        gpuLowerBin,
+        ['certify-kernel', certNgPath, '--db', certDb, '--backend', 'redb', '--workspace', repoRoot],
+        { env: certEnv },
+      );
+      assert.equal(warmRun.status, 0, `certify-kernel warm hit failed:\n${warmRun.stdout}\n${warmRun.stderr}`);
+      const warm = JSON.parse(warmRun.stdout.trim());
+      assert.equal(warm.status, 'ok');
+      assert.equal(warm.cache_hit, true, 'second certify-kernel call must be a cache hit');
+      assert.equal(warm.bundle.bundle_blake3, cold.bundle.bundle_blake3);
+
+      // 3. Modify 1 constant in `.ngraph` -> automatic cache invalidation & re-certification!
+      fs.writeFileSync(certNgPath, rwkvOffsetGraph.replace('65536', '32768'));
+      const invalRun = runCmd(
+        gpuLowerBin,
+        ['certify-kernel', certNgPath, '--db', certDb, '--backend', 'redb', '--workspace', repoRoot],
+        { env: certEnv },
+      );
+      assert.equal(invalRun.status, 0, `certify-kernel invalidation failed:\n${invalRun.stdout}\n${invalRun.stderr}`);
+      const inval = JSON.parse(invalRun.stdout.trim());
+      assert.equal(inval.status, 'ok');
+      assert.equal(inval.cache_hit, false, 'modified source must invalidate cache');
+      assert.notEqual(inval.bundle.bundle_blake3, cold.bundle.bundle_blake3);
+
+      // 4. Fail-closed control: unsupported piecewise `f32.relu` MUST be refused!
+      const badF32Path = path.join(tmp, 'hw12_bad_relu.ngraph');
+      fs.writeFileSync(
+        badF32Path,
+        'ngraph-ir/0 ngraph-f32/0\nsubject authored-name bad_relu\nslot input f32\n%0 = input 0\n%1 = f32.relu %0\nout %1\n',
+      );
+      const badCert = runCmd(
+        gpuLowerBin,
+        ['certify-kernel', badF32Path, '--db', certDb, '--backend', 'redb', '--workspace', repoRoot],
+        { env: certEnv },
+      );
+      assert.notEqual(badCert.status, 0, 'certify-kernel must refuse unsupported f32.relu fail-closed');
+
+      results['GPU-HW-12'] = {
+        status: 'passed',
+        cold_miss_ms: cold.elapsed_ms,
+        warm_hit_ms: warm.elapsed_ms,
+        cache_hit_speedup_x: Number((cold.elapsed_ms / Math.max(1, warm.elapsed_ms)).toFixed(1)),
+        cold_bundle_blake3: cold.bundle.bundle_blake3.slice(0, 16),
+        invalidated_bundle_blake3: inval.bundle.bundle_blake3.slice(0, 16),
+        warm_cache_hit_verified: true,
+        source_change_invalidation_verified: true,
+        unsupported_f32_relu_refused: true,
+      };
+    }
+
+    // ── GPU-HW-13: 4M-Element (4,194,304) Multi-Host Throughput & 5-Way Bit-Exact Parity Benchmark ──
+    {
+      const benchRes = runCmd('bun', [path.join(repoRoot, 'verification/gpu-lower/bench.mjs')], { env: baseEnv });
+      assert.equal(benchRes.status, 0, `bench.mjs failed:\n${benchRes.stdout}\n${benchRes.stderr}`);
+      const bench = JSON.parse(benchRes.stdout.trim());
+      assert.equal(bench.status, 'passed');
+      results['GPU-HW-13'] = {
+        status: 'passed',
+        rwkv7_state_offset_i64_4M: bench.rwkv7_state_offset_i64_4M,
+        rwkv7_f32_gate_mix_f32_4M: bench.rwkv7_f32_gate_mix_f32_4M,
       };
     }
 
