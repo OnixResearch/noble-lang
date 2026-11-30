@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Real Hardware Compilation & `compiler-lab` Equivalence Suite (`GPU-HW-01`..`GPU-HW-09`):
+// Real Hardware Compilation & `compiler-lab` Equivalence Suite (`GPU-HW-01`..`GPU-HW-10`):
 // - GPU-HW-01: Real `mlir-opt` -> `mlir-translate --mlir-to-llvmir` -> `llc` -> `clang` x86_64 execution (128/128 parity)
 // - GPU-HW-02: Real `llc -march=nvptx64 -mcpu=sm_80` -> LIVE NVIDIA GB10 GPU execution on `spark-e442` via `libcuda.so` (128/128 parity + injected-bug detection)
 // - GPU-HW-03: Real `llc -march=amdgcn -mcpu=gfx90a` AMDGPU CDNA2 ISA compilation
@@ -9,6 +9,7 @@
 // - GPU-HW-07: Live Apple Silicon M4 Metal (`cproof-brittonr`, MLX 0.32.2) 4-kernel x 128-vector (512 total) 6-way parity (+ hostile bug caught)
 // - GPU-HW-08: Real MLIR `--canonicalize --cse` + LLVM `opt -O3` SIMD vectorization/unrolling proved sound by Alive2 v21.0 (+ hostile mis-vectorization refuted)
 // - GPU-HW-09: Content-addressed certified GPU artifact cache in `tools/noble-codebase` (`redb` <-> `AspenSnapshot` <-> `sqlite`) + PTX replay + tamper/uncertified refusals
+// - GPU-HW-10: Full native Apple M4 MLX (`cproof-brittonr`): `clang++ -std=c++20` + `libmlx.dylib`, custom fused `mx.fast.metal_kernel` MSL (+ Tier 0 Lean 4.35 `[propext]`), and `mx.compile` JIT across `i64` & `f32`
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -41,6 +42,7 @@ const sparkHost = process.env.NOBLE_SPARK_HOST || 'spark-e442';
 const sparkGcc = process.env.NOBLE_SPARK_GCC || '/nix/store/z2qkl46kv87zcs2sfwfjgc75nq0hbzhf-gcc-wrapper-15.3.0/bin/gcc';
 const macHost = process.env.NOBLE_MAC_HOST || 'cproof-brittonr';
 const macMlxPython = process.env.NOBLE_MAC_MLX_PYTHON || '/Users/brittonr/.local/share/laya-mlx/venv/bin/python';
+const macMlxPkgDir = process.env.NOBLE_MAC_MLX_PKG_DIR || '/Users/brittonr/.local/share/laya-mlx/venv/lib/python3.13/site-packages/mlx';
 
 const baseEnv = {
   ...process.env,
@@ -307,6 +309,126 @@ function runCodebaseJson(args, expectOk = true) {
     assert.equal(res.status, 0, `noble-codebase ${args.join(' ')} failed:\n${res.stdout}\n${res.stderr}`);
   }
   return { status: res.status, json: JSON.parse(res.stdout.trim()) };
+}
+
+function runLiveAppleMlxCpp(tmpDir, tag, lowered, isF32, overrideCppDriver = null) {
+  const cppPath = path.join(tmpDir, `${tag}_mlx.cpp`);
+  fs.writeFileSync(cppPath, overrideCppDriver || lowered.mlx.mlx_cpp_driver_source);
+  const remoteCpp = `/tmp/noble_mlx_cpp_${process.pid}_${tag}.cpp`;
+  const remoteBin = `/tmp/noble_mlx_cpp_${process.pid}_${tag}`;
+  const scpRes = runCmd('scp', ['-q', cppPath, `${macHost}:${remoteCpp}`]);
+  assert.equal(scpRes.status, 0, `scp MLX C++ to ${macHost} failed:\n${scpRes.stderr}`);
+
+  const vecStdin = isF32
+    ? formatVectorsStdin(lowered.f32_case.vectors_u32_bits.map((r) => r.map(String)))
+    : formatVectorsStdin(lowered.compiler_lab_case.vectors_str);
+  const sshCmd = [
+    `clang++ -std=c++20 -O2 -I"${macMlxPkgDir}/include" -L"${macMlxPkgDir}/lib" -Wl,-rpath,"${macMlxPkgDir}/lib" "${remoteCpp}" -lmlx -o "${remoteBin}"`,
+    `"${remoteBin}"`,
+  ].join(' && ') + `; rc=$?; rm -f "${remoteCpp}" "${remoteBin}"; exit $rc`;
+  const res = runCmd('ssh', ['-o', 'BatchMode=yes', macHost, sshCmd], { input: vecStdin });
+  assert.equal(res.status, 0, `live Apple M4 MLX C++ failed:\n${res.stdout}\n${res.stderr}`);
+  return JSON.parse(res.stdout.trim());
+}
+
+function runLiveAppleMlxMetalKernel(lowered, isF32, overrideMslSource = null) {
+  const mslSrc = overrideMslSource || lowered.mlx.mlx_metal_kernel_source;
+  const payload = JSON.stringify({
+    name: `noble_msl_${lowered.graph_name}`,
+    msl_src: mslSrc,
+    is_f32: isF32,
+    vectors: isF32 ? lowered.f32_case.vectors_u32_bits : lowered.compiler_lab_case.vectors_str,
+  });
+  const driver = [
+    'import json, struct, sys, time',
+    'import mlx.core as mx',
+    'req = json.load(sys.stdin)',
+    'rows = req["vectors"]',
+    'n = len(rows)',
+    'k = len(rows[0])',
+    'is_f32 = req["is_f32"]',
+    'def u2f(u): return struct.unpack("<f", struct.pack("<I", u))[0]',
+    'def f2u(f): return 0 if f == 0.0 else struct.unpack("<I", struct.pack("<f", f))[0]',
+    'if is_f32:',
+    '    cols = [mx.array([u2f(r[i]) for r in rows], dtype=mx.float32) for i in range(k)]',
+    '    out_dtype = mx.float32',
+    'else:',
+    '    cols = [mx.array([int(r[i]) for r in rows], dtype=mx.int64) for i in range(k)]',
+    '    out_dtype = mx.int64',
+    'kernel = mx.fast.metal_kernel(',
+    '    name=req["name"],',
+    '    input_names=[f"in_{i}" for i in range(k)],',
+    '    output_names=["out_0"],',
+    '    source=req["msl_src"],',
+    ')',
+    't0 = time.perf_counter_ns()',
+    '(out,) = kernel(inputs=cols, grid=(n, 1, 1), threadgroup=(min(n, 128), 1, 1), output_shapes=[(n,)], output_dtypes=[out_dtype])',
+    'mx.eval(out)',
+    'elapsed_us = (time.perf_counter_ns() - t0) // 1000',
+    'vals = out.tolist()',
+    'csum = 0xcbf29ce484222325',
+    'mask = 0xffffffffffffffff',
+    'if is_f32:',
+    '    bits = [f2u(v) for v in vals]',
+    '    for b in bits: csum = ((csum ^ b) * 0x100000001b3) & mask',
+    '    print(json.dumps({"device": str(mx.default_device()), "vectors": n, "checksum_str": str(csum), "kernel_us": int(elapsed_us), "outputs_u32_bits": bits}))',
+    'else:',
+    '    for v in vals: csum = ((csum ^ (v & mask)) * 0x100000001b3) & mask',
+    '    print(json.dumps({"device": str(mx.default_device()), "vectors": n, "checksum_str": str(csum), "kernel_us": int(elapsed_us)}))',
+  ].join('\n');
+  const b64 = Buffer.from(driver, 'utf8').toString('base64');
+  const res = runCmd(
+    'ssh',
+    ['-o', 'BatchMode=yes', macHost, `${macMlxPython} -c "import base64; exec(base64.b64decode('${b64}').decode())"`],
+    { input: payload },
+  );
+  assert.equal(res.status, 0, `live Apple M4 mx.fast.metal_kernel failed:\n${res.stdout}\n${res.stderr}`);
+  return JSON.parse(res.stdout.trim());
+}
+
+function runLiveAppleMlxCompiled(lowered, isF32) {
+  const payload = JSON.stringify({
+    py_src: lowered.mlx.mlx_py_source,
+    fn_name: `noble_mlx_${lowered.graph_name}`,
+    is_f32: isF32,
+    vectors: isF32 ? lowered.f32_case.vectors_u32_bits : lowered.compiler_lab_case.vectors_str,
+  });
+  const driver = [
+    'import json, struct, sys, time',
+    'import mlx.core as mx',
+    'req = json.load(sys.stdin)',
+    'ns = {}',
+    'exec(req["py_src"], ns)',
+    'compiled_fn = mx.compile(ns[req["fn_name"]])',
+    'rows = req["vectors"]',
+    'k = len(rows[0])',
+    'is_f32 = req["is_f32"]',
+    'def u2f(u): return struct.unpack("<f", struct.pack("<I", u))[0]',
+    'def f2u(f): return 0 if f == 0.0 else struct.unpack("<I", struct.pack("<f", f))[0]',
+    'cols = [mx.array([u2f(r[i]) for r in rows], dtype=mx.float32) if is_f32 else mx.array([int(r[i]) for r in rows], dtype=mx.int64) for i in range(k)]',
+    't0 = time.perf_counter_ns()',
+    'out = compiled_fn(*cols)',
+    'mx.eval(out)',
+    'elapsed_us = (time.perf_counter_ns() - t0) // 1000',
+    'vals = out.tolist()',
+    'csum = 0xcbf29ce484222325',
+    'mask = 0xffffffffffffffff',
+    'if is_f32:',
+    '    bits = [f2u(v) for v in vals]',
+    '    for b in bits: csum = ((csum ^ b) * 0x100000001b3) & mask',
+    '    print(json.dumps({"device": str(mx.default_device()), "vectors": len(bits), "checksum_str": str(csum), "kernel_us": int(elapsed_us), "outputs_u32_bits": bits}))',
+    'else:',
+    '    for v in vals: csum = ((csum ^ (v & mask)) * 0x100000001b3) & mask',
+    '    print(json.dumps({"device": str(mx.default_device()), "vectors": len(vals), "checksum_str": str(csum), "kernel_us": int(elapsed_us)}))',
+  ].join('\n');
+  const b64 = Buffer.from(driver, 'utf8').toString('base64');
+  const res = runCmd(
+    'ssh',
+    ['-o', 'BatchMode=yes', macHost, `${macMlxPython} -c "import base64; exec(base64.b64decode('${b64}').decode())"`],
+    { input: payload },
+  );
+  assert.equal(res.status, 0, `live Apple M4 mx.compile failed:\n${res.stdout}\n${res.stderr}`);
+  return JSON.parse(res.stdout.trim());
 }
 
 function main() {
@@ -701,6 +823,7 @@ function main() {
       fs.writeFileSync(f32MlxPath, f32Low.mlx.mlx_py_source);
       fs.writeFileSync(f32CertPath, JSON.stringify(f32CertRes.certificate, null, 2));
       f32CacheArtifacts = {
+        lowered: f32Low,
         source_blake3: f32Low.source_blake3,
         ptx_path: gb10F32.ptx_path,
         amdgpu_path: amdF32Asm,
@@ -1090,6 +1213,86 @@ function main() {
         sqlite_ptx_byte_exact_replay: true,
         uncertified_bundle_refused: true,
         tampered_snapshot_refused: true,
+      };
+    }
+
+    // ── GPU-HW-10: Full Native Apple M4 MLX (`cproof-brittonr`): `clang++` + `libmlx.dylib` C++20, `mx.fast.metal_kernel` MSL (+ Lean 4.35), & `mx.compile` JIT ──
+    {
+      const f32Low = f32CacheArtifacts.lowered;
+      const f32RefSum = f32Low.f32_case.ref_bits_checksum_str;
+      const exactF64 = f32Low.f32_case.exact_f64_outputs;
+      const f32Bound = f32CacheArtifacts.bound;
+
+      const maxF32Err = (bitsArr) => {
+        let m = 0;
+        for (let i = 0; i < bitsArr.length; i++) {
+          const e = Math.abs(u32BitsToF32(bitsArr[i]) - exactF64[i]);
+          if (e > m) m = e;
+        }
+        return m;
+      };
+
+      // 1. Native `clang++ -std=c++20 -O2` linked against `libmlx.dylib` on live Apple M4 GPU!
+      const cppI64 = runLiveAppleMlxCpp(tmp, 'hw10_i64', lowered, false);
+      assert.equal(cppI64.checksum_str, refSum, `Apple M4 MLX C++ i64 mismatch: ${cppI64.checksum_str} != ${refSum}`);
+      const cppI64Bad = runLiveAppleMlxCpp(
+        tmp,
+        'hw10_i64_bad',
+        lowered,
+        false,
+        lowered.mlx.mlx_cpp_driver_source.replace('65536LL', '65535LL'),
+      );
+      assert.notEqual(cppI64Bad.checksum_str, refSum, 'Apple M4 MLX C++ failed to catch injected 65535 bug');
+
+      const cppF32 = runLiveAppleMlxCpp(tmp, 'hw10_f32', f32Low, true);
+      const cppF32Err = maxF32Err(cppF32.outputs_u32_bits);
+      assert.ok(cppF32Err <= f32Bound, `Apple M4 MLX C++ f32 error ${cppF32Err} > bound ${f32Bound}`);
+      assert.equal(cppF32.checksum_str, f32RefSum, 'Apple M4 MLX C++ f32 checksum mismatch');
+
+      // 2. Custom Fused Metal Shading Language (`MSL`) GPU kernel via `mx.fast.metal_kernel` + Tier 0 Lean 4.35 `[propext]` proof!
+      const mslEgg = callJson(workerBin, lowered.tier0_egg_p1_requests.mlx_metal);
+      assert.equal(mslEgg.status, 'ok');
+      const mslLeanAxioms = checkLeanStrict(tmp, 'hw10_msl_i64', mslEgg.lean_theorem);
+
+      const mslI64 = runLiveAppleMlxMetalKernel(lowered, false);
+      assert.equal(mslI64.checksum_str, refSum, `Apple M4 Metal MSL i64 mismatch: ${mslI64.checksum_str} != ${refSum}`);
+      const mslI64Bad = runLiveAppleMlxMetalKernel(
+        lowered,
+        false,
+        lowered.mlx.mlx_metal_kernel_source.replace('65536LL', '65535LL'),
+      );
+      assert.notEqual(mslI64Bad.checksum_str, refSum, 'Apple M4 Metal MSL failed to catch injected 65535 bug');
+
+      const mslF32 = runLiveAppleMlxMetalKernel(f32Low, true);
+      const mslF32Err = maxF32Err(mslF32.outputs_u32_bits);
+      assert.ok(mslF32Err <= f32Bound, `Apple M4 Metal MSL f32 error ${mslF32Err} > bound ${f32Bound}`);
+
+      // 3. JIT-Fused `mx.compile(noble_mlx_*)` on live Apple M4 GPU!
+      const compI64 = runLiveAppleMlxCompiled(lowered, false);
+      assert.equal(compI64.checksum_str, refSum, `Apple M4 mx.compile i64 mismatch`);
+      const compF32 = runLiveAppleMlxCompiled(f32Low, true);
+      const compF32Err = maxF32Err(compF32.outputs_u32_bits);
+      assert.ok(compF32Err <= f32Bound, `Apple M4 mx.compile f32 error ${compF32Err} > bound ${f32Bound}`);
+
+      results['GPU-HW-10'] = {
+        status: 'passed',
+        host: macHost,
+        device: cppI64.device,
+        mlx_cpp_i64_match: true,
+        mlx_cpp_i64_kernel_us: cppI64.kernel_us,
+        mlx_cpp_i64_bug_caught: true,
+        mlx_cpp_f32_bit_exact: cppF32.checksum_str === f32RefSum,
+        mlx_cpp_f32_max_err: cppF32Err,
+        mlx_metal_msl_lean_axioms: mslLeanAxioms,
+        mlx_metal_msl_i64_match: true,
+        mlx_metal_msl_i64_kernel_us: mslI64.kernel_us,
+        mlx_metal_msl_i64_bug_caught: true,
+        mlx_metal_msl_f32_bit_exact: mslF32.checksum_str === f32RefSum,
+        mlx_metal_msl_f32_max_err: mslF32Err,
+        mlx_compile_i64_match: true,
+        mlx_compile_i64_kernel_us: compI64.kernel_us,
+        mlx_compile_f32_bit_exact: compF32.checksum_str === f32RefSum,
+        mlx_compile_f32_max_err: compF32Err,
       };
     }
 

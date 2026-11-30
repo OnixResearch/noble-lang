@@ -11,7 +11,7 @@ use noble_gpu_lower::ir::{blake3_domain, parse_ngraph, sanitize_ident, GraphProf
 use noble_gpu_lower::lower_cuda_hip::{emit_cuda_hip_and_c11, parse_cuda_hip_scalar_to_egg_expr};
 use noble_gpu_lower::lower_llvm_gpu::{build_compiler_lab_llvm_pair_request, emit_all_llvm_gpu};
 use noble_gpu_lower::lower_mlir::{emit_mlir, parse_mlir_scalar_to_egg_expr};
-use noble_gpu_lower::lower_mlx::{emit_mlx, parse_mlx_py_to_egg_expr};
+use noble_gpu_lower::lower_mlx::{emit_mlx, parse_mlx_metal_to_egg_expr, parse_mlx_py_to_egg_expr};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -61,12 +61,14 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
                 let cuda_expr = parse_cuda_hip_scalar_to_egg_expr(&cuda_hip.cuda_source)?;
                 let hip_expr = parse_cuda_hip_scalar_to_egg_expr(&cuda_hip.hip_source)?;
                 let mlx_expr = parse_mlx_py_to_egg_expr(&mlx.mlx_py_source)?;
+                let mlx_metal_expr = parse_mlx_metal_to_egg_expr(&mlx.mlx_metal_kernel_source)?;
 
                 let t0 = serde_json::json!({
                     "mlir": build_tier0_egg_p1_request(graph.num_inputs, src_expr.clone(), mlir_expr),
                     "cuda": build_tier0_egg_p1_request(graph.num_inputs, src_expr.clone(), cuda_expr),
                     "hip": build_tier0_egg_p1_request(graph.num_inputs, src_expr.clone(), hip_expr),
-                    "mlx": build_tier0_egg_p1_request(graph.num_inputs, src_expr, mlx_expr),
+                    "mlx": build_tier0_egg_p1_request(graph.num_inputs, src_expr.clone(), mlx_expr),
+                    "mlx_metal": build_tier0_egg_p1_request(graph.num_inputs, src_expr, mlx_metal_expr),
                 });
 
                 let vectors = generate_compiler_lab_128_vectors(graph.num_inputs, seed);
@@ -77,6 +79,7 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
                     "hip_blake3": cuda_hip.hip_blake3,
                     "mlx_cpp_blake3": mlx.mlx_cpp_blake3,
                     "mlx_py_blake3": mlx.mlx_py_blake3,
+                    "mlx_metal_blake3": mlx.mlx_metal_kernel_blake3,
                     "c11_diff_blake3": cuda_hip.c11_diff_blake3,
                 });
                 let bundle_seed = format!(
@@ -258,6 +261,10 @@ out %6
             parse_cuda_hip_scalar_to_egg_expr(&ch.hip_source).unwrap()
         );
         assert_eq!(e_src, parse_mlx_py_to_egg_expr(&mlx.mlx_py_source).unwrap());
+        assert_eq!(
+            e_src,
+            parse_mlx_metal_to_egg_expr(&mlx.mlx_metal_kernel_source).unwrap()
+        );
 
         // F32 NGRAPH-ERR-01 positive & negative controls
         let f32_ok = "\
