@@ -28,6 +28,7 @@ use noble_gpu_lower::lower_rwkv7_1b5::build_rwkv7_1b5_artifact;
 use noble_gpu_lower::lower_rwkv7_1b5_fast::build_rwkv7_1b5_fast_artifact;
 use noble_gpu_lower::lower_rwkv7_layer::{emit_rwkv7_layer_bundle, Rwkv7LayerConfig};
 use noble_gpu_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
+use noble_gpu_lower::lsp_server::{run_check_cli, run_lsp_stdio, CheckCliArgs};
 use noble_gpu_lower::nssa_module::{lower_nssa_module_to_llvm, run_build_nssa, BuildNssaArgs};
 use noble_gpu_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_gpu_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
@@ -568,6 +569,48 @@ fn main() {
         };
         match run_build_nssa(&nargs) {
             Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+            Err(e) => {
+                println!("{}", serde_json::json!({"status": "error", "error": e}));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("lsp") {
+        match run_lsp_stdio() {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("noble-lsp error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.get(1).map(String::as_str) == Some("check") {
+        let rest = &args[2..];
+        let nssa_path = match rest.first().filter(|s| !s.starts_with("--")) {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error":"check requires <FILE.nssa> [--verify-alive2]"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let verify_alive2 = cli_has_flag(rest, "--verify-alive2");
+        let fn_filter = cli_arg_val(rest, "--fn");
+        let cargs = CheckCliArgs {
+            nssa_path,
+            verify_alive2,
+            fn_filter,
+        };
+        match run_check_cli(&cargs) {
+            Ok((val, ok)) => {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                if !ok {
+                    std::process::exit(1);
+                }
+            }
             Err(e) => {
                 println!("{}", serde_json::json!({"status": "error", "error": e}));
                 std::process::exit(1);
