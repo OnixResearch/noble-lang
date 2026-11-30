@@ -1,0 +1,8649 @@
+{
+  "schema": "noble-crossover-corpus/1",
+  "description": "Pre-registered frozen stratified 100-task held-out benchmark corpus for the Noble Enumeration Crossover experiment (GPU-HW-43B).",
+  "grammar": {
+    "ops": [
+      "i64.add",
+      "i64.sub",
+      "i64.mul",
+      "i64.neg",
+      "i64.xor",
+      "i64.and",
+      "i64.or",
+      "i64.shl",
+      "i64.shr",
+      "i64.lt",
+      "i64.eq",
+      "if"
+    ],
+    "constants": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      7,
+      8,
+      11,
+      13,
+      16,
+      26,
+      31,
+      64,
+      255,
+      1024,
+      65536
+    ]
+  },
+  "tiers": [
+    {
+      "tier": 1,
+      "count": 20,
+      "op_count_range": [
+        1,
+        2
+      ],
+      "depth_range": [
+        1,
+        2
+      ],
+      "description": "Tier 1: Trivial (1-2 ops, depth 1-2, 1-2 vars)"
+    },
+    {
+      "tier": 2,
+      "count": 20,
+      "op_count_range": [
+        3,
+        4
+      ],
+      "depth_range": [
+        2,
+        3
+      ],
+      "description": "Tier 2: Shallow (3-4 ops, depth 2-3, 1-3 vars)"
+    },
+    {
+      "tier": 3,
+      "count": 20,
+      "op_count_range": [
+        5,
+        6
+      ],
+      "depth_range": [
+        3,
+        4
+      ],
+      "description": "Tier 3: Medium (5-6 ops, depth 3-4, 1-4 vars + reuse/branches)"
+    },
+    {
+      "tier": 4,
+      "count": 20,
+      "op_count_range": [
+        7,
+        8
+      ],
+      "depth_range": [
+        4,
+        5
+      ],
+      "description": "Tier 4: Complex (7-8 ops, depth 4-5, 2-4 vars + deeper reuse/conditionals)"
+    },
+    {
+      "tier": 5,
+      "count": 20,
+      "op_count_range": [
+        9,
+        12
+      ],
+      "depth_range": [
+        5,
+        7
+      ],
+      "description": "Tier 5: Deep (9-12 ops, depth 5-7, 1-4 vars + heavy multi-use & nested conditionals)"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "T1_01",
+      "tier": 1,
+      "fn_name": "t1_01_sum_ab",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute the 64-bit signed integer sum a + b.",
+      "reference_ssa": "fn t1_01_sum_ab(%a: i64, %b: i64) -> i64 {\n  %out = i64.add %a, %b\n  ret %out\n}\n",
+      "ref_op_count": 1,
+      "ref_depth": 1,
+      "ref_bpe_tokens_est": 51,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        1,
+        1,
+        0,
+        6,
+        -20,
+        127,
+        129,
+        509,
+        191,
+        128,
+        1537
+      ]
+    },
+    {
+      "id": "T1_02",
+      "tier": 1,
+      "fn_name": "t1_02_diff_ab",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute the 64-bit signed integer difference a - b.",
+      "reference_ssa": "fn t1_02_diff_ab(%a: i64, %b: i64) -> i64 {\n  %out = i64.sub %a, %b\n  ret %out\n}\n",
+      "ref_op_count": 1,
+      "ref_depth": 1,
+      "ref_bpe_tokens_est": 51,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        1,
+        -1,
+        -2,
+        0,
+        6,
+        -1,
+        -1,
+        1,
+        -319,
+        384,
+        511
+      ]
+    },
+    {
+      "id": "T1_03",
+      "tier": 1,
+      "fn_name": "t1_03_prod_ab",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute the 64-bit signed wrapping product a * b.",
+      "reference_ssa": "fn t1_03_prod_ab(%a: i64, %b: i64) -> i64 {\n  %out = i64.mul %a, %b\n  ret %out\n}\n",
+      "ref_op_count": 1,
+      "ref_depth": 1,
+      "ref_bpe_tokens_est": 51,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        0,
+        0,
+        -1,
+        9,
+        91,
+        4032,
+        4160,
+        64770,
+        -16320,
+        -32768,
+        525312
+      ]
+    },
+    {
+      "id": "T1_04",
+      "tier": 1,
+      "fn_name": "t1_04_scale_26",
+      "params": [
+        "%a"
+      ],
+      "spec_english": "Compute the 64-bit signed integer 26 * a.",
+      "reference_ssa": "fn t1_04_scale_26(%a: i64) -> i64 {\n  %out = i64.mul %a, 26\n  ret %out\n}\n",
+      "ref_op_count": 1,
+      "ref_depth": 1,
+      "ref_bpe_tokens_est": 43,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          -1
+        ],
+        [
+          1
+        ],
+        [
+          -7
+        ],
+        [
+          13
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          65
+        ],
+        [
+          254
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          65536
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        -26,
+        26,
+        -182,
+        338,
+        1638,
+        1664,
+        1690,
+        6604,
+        6630,
+        6656,
+        1703936
+      ]
+    },
+    {
+      "id": "T1_05",
+      "tier": 1,
+      "fn_name": "t1_05_linear_3x_p1",
+      "params": [
+        "%x"
+      ],
+      "spec_english": "Compute the 64-bit signed integer 3 * x + 1.",
+      "reference_ssa": "fn t1_05_linear_3x_p1(%x: i64) -> i64 {\n  %t0 = i64.mul %x, 3\n  %out = i64.add %t0, 1\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 60,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          -1
+        ],
+        [
+          1
+        ],
+        [
+          -7
+        ],
+        [
+          13
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          65
+        ],
+        [
+          254
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          65536
+        ]
+      ],
+      "expected_outputs": [
+        1,
+        -2,
+        4,
+        -20,
+        40,
+        190,
+        193,
+        196,
+        763,
+        766,
+        769,
+        196609
+      ]
+    },
+    {
+      "id": "T1_06",
+      "tier": 1,
+      "fn_name": "t1_06_xor_mask_255",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute the bitwise expression (a XOR b) AND 255 for 64-bit signed integers a and b.",
+      "reference_ssa": "fn t1_06_xor_mask_255(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.xor %a, %b\n  %out = i64.and %t0, 255\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 68,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        1,
+        1,
+        254,
+        0,
+        10,
+        127,
+        1,
+        1,
+        63,
+        128,
+        1
+      ]
+    },
+    {
+      "id": "T1_07",
+      "tier": 1,
+      "fn_name": "t1_07_shl4_or7",
+      "params": [
+        "%x"
+      ],
+      "spec_english": "Shift the 64-bit signed integer x left by 4 bits and bitwise-OR the result with 7.",
+      "reference_ssa": "fn t1_07_shl4_or7(%x: i64) -> i64 {\n  %t0 = i64.shl %x, 4\n  %out = i64.or %t0, 7\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 59,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          -1
+        ],
+        [
+          1
+        ],
+        [
+          -7
+        ],
+        [
+          13
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          65
+        ],
+        [
+          254
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          65536
+        ]
+      ],
+      "expected_outputs": [
+        7,
+        -9,
+        23,
+        -105,
+        215,
+        1015,
+        1031,
+        1047,
+        4071,
+        4087,
+        4103,
+        1048583
+      ]
+    },
+    {
+      "id": "T1_08",
+      "tier": 1,
+      "fn_name": "t1_08_neg_p11",
+      "params": [
+        "%x"
+      ],
+      "spec_english": "Compute the 64-bit signed integer -x + 11.",
+      "reference_ssa": "fn t1_08_neg_p11(%x: i64) -> i64 {\n  %t0 = i64.neg %x\n  %out = i64.add %t0, 11\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 56,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          -1
+        ],
+        [
+          1
+        ],
+        [
+          -7
+        ],
+        [
+          13
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          65
+        ],
+        [
+          254
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          65536
+        ]
+      ],
+      "expected_outputs": [
+        11,
+        12,
+        10,
+        18,
+        -2,
+        -52,
+        -53,
+        -54,
+        -243,
+        -244,
+        -245,
+        -65525
+      ]
+    },
+    {
+      "id": "T1_09",
+      "tier": 1,
+      "fn_name": "t1_09_shr16_mask255",
+      "params": [
+        "%w"
+      ],
+      "spec_english": "Logically shift the 64-bit integer w right by 16 bits and mask with 255 (extract byte 2).",
+      "reference_ssa": "fn t1_09_shr16_mask255(%w: i64) -> i64 {\n  %t0 = i64.shr %w, 16\n  %out = i64.and %t0, 255\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 60,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          -1
+        ],
+        [
+          1
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          65
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          -255
+        ],
+        [
+          4096
+        ],
+        [
+          65536
+        ],
+        [
+          1000000
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        255,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        255,
+        0,
+        1,
+        15
+      ]
+    },
+    {
+      "id": "T1_10",
+      "tier": 1,
+      "fn_name": "t1_10_square_p5",
+      "params": [
+        "%x"
+      ],
+      "spec_english": "Compute the 64-bit signed integer x^2 + 5.",
+      "reference_ssa": "fn t1_10_square_p5(%x: i64) -> i64 {\n  %t0 = i64.mul %x, %x\n  %out = i64.add %t0, 5\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 60,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          -1
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          -7
+        ],
+        [
+          13
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          65
+        ],
+        [
+          255
+        ],
+        [
+          -256
+        ],
+        [
+          1024
+        ]
+      ],
+      "expected_outputs": [
+        5,
+        6,
+        6,
+        9,
+        54,
+        174,
+        3974,
+        4101,
+        4230,
+        65030,
+        65541,
+        1048581
+      ]
+    },
+    {
+      "id": "T1_11",
+      "tier": 1,
+      "fn_name": "t1_11_affine_sub13",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute the 64-bit signed integer 13 * a - b.",
+      "reference_ssa": "fn t1_11_affine_sub13(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.mul %a, 13\n  %out = i64.sub %t0, %b\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 68,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        13,
+        -1,
+        -14,
+        36,
+        -78,
+        755,
+        767,
+        3061,
+        -1087,
+        3456,
+        12799
+      ]
+    },
+    {
+      "id": "T1_12",
+      "tier": 1,
+      "fn_name": "t1_12_sum_shl3",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute the 64-bit signed integer (a + b) shifted left by 3 bits.",
+      "reference_ssa": "fn t1_12_sum_shl3(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.add %a, %b\n  %out = i64.shl %t0, 3\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 67,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        8,
+        8,
+        0,
+        48,
+        -160,
+        1016,
+        1032,
+        4072,
+        1528,
+        1024,
+        12296
+      ]
+    },
+    {
+      "id": "T1_13",
+      "tier": 1,
+      "fn_name": "t1_13_xor_add_31",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute (a XOR b) + 31 for 64-bit signed integers a and b.",
+      "reference_ssa": "fn t1_13_xor_add_31(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.xor %a, %b\n  %out = i64.add %t0, 31\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 68,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        31,
+        32,
+        32,
+        29,
+        31,
+        41,
+        158,
+        32,
+        32,
+        -162,
+        -353,
+        1568
+      ]
+    },
+    {
+      "id": "T1_14",
+      "tier": 1,
+      "fn_name": "t1_14_and_or_64",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute the bitwise expression (a AND b) OR 64 for 64-bit signed integers a and b.",
+      "reference_ssa": "fn t1_14_and_or_64(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.and %a, %b\n  %out = i64.or %t0, 64\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 67,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        64,
+        64,
+        64,
+        65,
+        67,
+        -15,
+        64,
+        64,
+        254,
+        192,
+        320,
+        64
+      ]
+    },
+    {
+      "id": "T1_15",
+      "tier": 1,
+      "fn_name": "t1_15_lt_zero_flag",
+      "params": [
+        "%x"
+      ],
+      "spec_english": "Return 1 if the 64-bit signed integer x is strictly less than 0, and 0 otherwise.",
+      "reference_ssa": "fn t1_15_lt_zero_flag(%x: i64) -> i64 {\n  %out = i64.lt %x, 0\n  ret %out\n}\n",
+      "ref_op_count": 1,
+      "ref_depth": 1,
+      "ref_bpe_tokens_est": 44,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          -1
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          -7
+        ],
+        [
+          13
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          65
+        ],
+        [
+          255
+        ],
+        [
+          -256
+        ],
+        [
+          1024
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        1,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0
+      ]
+    },
+    {
+      "id": "T1_16",
+      "tier": 1,
+      "fn_name": "t1_16_eq_flag",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Return 1 if 64-bit signed integers a and b are equal, and 0 otherwise.",
+      "reference_ssa": "fn t1_16_eq_flag(%a: i64, %b: i64) -> i64 {\n  %out = i64.eq %a, %b\n  ret %out\n}\n",
+      "ref_op_count": 1,
+      "ref_depth": 1,
+      "ref_bpe_tokens_est": 51,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          17
+        ],
+        [
+          7,
+          7
+        ],
+        [
+          -1,
+          -1
+        ],
+        [
+          64,
+          64
+        ],
+        [
+          255,
+          255
+        ],
+        [
+          -7,
+          13
+        ],
+        [
+          63,
+          65
+        ],
+        [
+          254,
+          256
+        ],
+        [
+          -255,
+          64
+        ],
+        [
+          1024,
+          513
+        ],
+        [
+          0,
+          -1024
+        ]
+      ],
+      "expected_outputs": [
+        1,
+        0,
+        1,
+        1,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "id": "T1_17",
+      "tier": 1,
+      "fn_name": "t1_17_mul_65536_p8",
+      "params": [
+        "%x"
+      ],
+      "spec_english": "Compute the 64-bit signed integer 65536 * x + 8.",
+      "reference_ssa": "fn t1_17_mul_65536_p8(%x: i64) -> i64 {\n  %t0 = i64.mul %x, 65536\n  %out = i64.add %t0, 8\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 61,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          -1
+        ],
+        [
+          1
+        ],
+        [
+          -7
+        ],
+        [
+          13
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          65
+        ],
+        [
+          254
+        ],
+        [
+          255
+        ],
+        [
+          256
+        ],
+        [
+          65536
+        ]
+      ],
+      "expected_outputs": [
+        8,
+        -65528,
+        65544,
+        -458744,
+        851976,
+        4128776,
+        4194312,
+        4259848,
+        16646152,
+        16711688,
+        16777224,
+        4294967304
+      ]
+    },
+    {
+      "id": "T1_18",
+      "tier": 1,
+      "fn_name": "t1_18_diff_mul7",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute the 64-bit signed integer 7 * (a - b).",
+      "reference_ssa": "fn t1_18_diff_mul7(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.sub %a, %b\n  %out = i64.mul %t0, 7\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 67,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        7,
+        -7,
+        -14,
+        0,
+        42,
+        -7,
+        -7,
+        7,
+        -2233,
+        2688,
+        3577
+      ]
+    },
+    {
+      "id": "T1_19",
+      "tier": 1,
+      "fn_name": "t1_19_shr16_xor_b",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Logically shift 64-bit integer a right by 16 bits and bitwise-XOR the result with b.",
+      "reference_ssa": "fn t1_19_shr16_xor_b(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.shr %a, 16\n  %out = i64.xor %t0, %b\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 68,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          -1,
+          255
+        ],
+        [
+          255,
+          0
+        ],
+        [
+          64,
+          64
+        ],
+        [
+          63,
+          65
+        ],
+        [
+          254,
+          256
+        ],
+        [
+          -256,
+          17
+        ],
+        [
+          65536,
+          13
+        ],
+        [
+          131072,
+          -5
+        ],
+        [
+          1048575,
+          42
+        ],
+        [
+          123456,
+          789
+        ],
+        [
+          -1024,
+          511
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        281474976710400,
+        0,
+        64,
+        65,
+        256,
+        281474976710638,
+        12,
+        -7,
+        37,
+        788,
+        281474976710144
+      ]
+    },
+    {
+      "id": "T1_20",
+      "tier": 1,
+      "fn_name": "t1_20_and1024_add",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute (a AND 1024) + b for 64-bit signed integers a and b.",
+      "reference_ssa": "fn t1_20_and1024_add(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.and %a, 1024\n  %out = i64.add %t0, %b\n  ret %out\n}\n",
+      "ref_op_count": 2,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 69,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        0,
+        1,
+        1025,
+        3,
+        1011,
+        64,
+        65,
+        254,
+        1279,
+        -128,
+        1537
+      ]
+    },
+    {
+      "id": "T2_01",
+      "tier": 2,
+      "fn_name": "t2_01_diff_of_squares",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute (a + b) * (a - b) for 64-bit signed integers a and b.",
+      "reference_ssa": "fn t2_01_diff_of_squares(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.add %a, %b\n  %t1 = i64.sub %a, %b\n  %out = i64.mul %t0, %t1\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 87,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        1,
+        -1,
+        0,
+        0,
+        -120,
+        -127,
+        -129,
+        509,
+        -60929,
+        49152,
+        785407
+      ]
+    },
+    {
+      "id": "T2_02",
+      "tier": 2,
+      "fn_name": "t2_02_quad_x2_2x_1",
+      "params": [
+        "%x"
+      ],
+      "spec_english": "Compute the 64-bit signed integer x^2 + 2*x + 1.",
+      "reference_ssa": "fn t2_02_quad_x2_2x_1(%x: i64) -> i64 {\n  %t0 = i64.mul %x, %x\n  %t1 = i64.mul %x, 2\n  %t2 = i64.add %t0, %t1\n  %out = i64.add %t2, 1\n  ret %out\n}\n",
+      "ref_op_count": 4,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 94,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          -1
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          -7
+        ],
+        [
+          13
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          65
+        ],
+        [
+          255
+        ],
+        [
+          -256
+        ],
+        [
+          1024
+        ]
+      ],
+      "expected_outputs": [
+        1,
+        0,
+        4,
+        9,
+        36,
+        196,
+        4096,
+        4225,
+        4356,
+        65536,
+        65025,
+        1050625
+      ]
+    },
+    {
+      "id": "T2_03",
+      "tier": 2,
+      "fn_name": "t2_03_shl3_xor_p7",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute ((a << 3) XOR b) + 7 for 64-bit signed integers a and b.",
+      "reference_ssa": "fn t2_03_shl3_xor_p7(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.shl %a, 3\n  %t1 = i64.xor %t0, %b\n  %out = i64.add %t1, 7\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 84,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        7,
+        15,
+        8,
+        0,
+        34,
+        66,
+        447,
+        584,
+        1805,
+        -250,
+        -2169,
+        8712
+      ]
+    },
+    {
+      "id": "T2_04",
+      "tier": 2,
+      "fn_name": "t2_04_abs_x",
+      "params": [
+        "%x"
+      ],
+      "spec_english": "Compute the absolute value |x| for a 64-bit signed integer x (wrapping on INT64_MIN).",
+      "reference_ssa": "fn t2_04_abs_x(%x: i64) -> i64 {\n  %c0 = i64.lt %x, 0\n  %out = if %c0 {\n    %n0 = i64.neg %x\n    yield %n0\n  } else {\n    yield %x\n  }\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 91,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          -1
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          -7
+        ],
+        [
+          13
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          65
+        ],
+        [
+          255
+        ],
+        [
+          -256
+        ],
+        [
+          1024
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        1,
+        1,
+        2,
+        7,
+        13,
+        63,
+        64,
+        65,
+        255,
+        256,
+        1024
+      ]
+    },
+    {
+      "id": "T2_05",
+      "tier": 2,
+      "fn_name": "t2_05_abs_diff_ab",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute the absolute difference |a - b| for 64-bit signed integers a and b.",
+      "reference_ssa": "fn t2_05_abs_diff_ab(%a: i64, %b: i64) -> i64 {\n  %c0 = i64.lt %a, %b\n  %out = if %c0 {\n    %d0 = i64.sub %b, %a\n    yield %d0\n  } else {\n    %d1 = i64.sub %a, %b\n    yield %d1\n  }\n  ret %out\n}\n",
+      "ref_op_count": 4,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 121,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        1,
+        1,
+        2,
+        0,
+        6,
+        1,
+        1,
+        1,
+        319,
+        384,
+        511
+      ]
+    },
+    {
+      "id": "T2_06",
+      "tier": 2,
+      "fn_name": "t2_06_mul26_mul65536",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute (a + 26 * b) * 65536 for 64-bit signed integers a and b.",
+      "reference_ssa": "fn t2_06_mul26_mul65536(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.mul %b, 26\n  %t1 = i64.add %a, %t0\n  %out = i64.mul %t1, 65536\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 85,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        65536,
+        1703936,
+        1638400,
+        5308416,
+        -22609920,
+        113180672,
+        114950144,
+        449511424,
+        430309376,
+        -201326592,
+        941228032
+      ]
+    },
+    {
+      "id": "T2_07",
+      "tier": 2,
+      "fn_name": "t2_07_byte2_plus_b",
+      "params": [
+        "%w",
+        "%b"
+      ],
+      "spec_english": "Extract byte 2 of 64-bit integer w via logical right shift by 16 bits masked with 255, then add b.",
+      "reference_ssa": "fn t2_07_byte2_plus_b(%w: i64, %b: i64) -> i64 {\n  %t0 = i64.shr %w, 16\n  %t1 = i64.and %t0, 255\n  %out = i64.add %t1, %b\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 84,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          -1,
+          255
+        ],
+        [
+          255,
+          0
+        ],
+        [
+          64,
+          64
+        ],
+        [
+          63,
+          65
+        ],
+        [
+          254,
+          256
+        ],
+        [
+          -256,
+          17
+        ],
+        [
+          65536,
+          13
+        ],
+        [
+          131072,
+          -5
+        ],
+        [
+          1048575,
+          42
+        ],
+        [
+          123456,
+          789
+        ],
+        [
+          -1024,
+          511
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        510,
+        0,
+        64,
+        65,
+        256,
+        272,
+        14,
+        -3,
+        57,
+        790,
+        766
+      ]
+    },
+    {
+      "id": "T2_08",
+      "tier": 2,
+      "fn_name": "t2_08_weighted_sum3",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute the 64-bit signed integer 3 * a + 5 * b + c.",
+      "reference_ssa": "fn t2_08_weighted_sum3(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.mul %a, 3\n  %t1 = i64.mul %b, 5\n  %t2 = i64.add %t0, %t1\n  %out = i64.add %t2, %c\n  ret %out\n}\n",
+      "ref_op_count": 4,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 108,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        16,
+        -3,
+        41,
+        574,
+        512,
+        440,
+        2291,
+        917,
+        -103,
+        969,
+        4640
+      ]
+    },
+    {
+      "id": "T2_09",
+      "tier": 2,
+      "fn_name": "t2_09_mix_xor_mul31",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute 31 * (a XOR b) + c for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t2_09_mix_xor_mul31(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.xor %a, %b\n  %t1 = i64.mul %t0, 31\n  %out = i64.add %t1, %c\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 92,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        96,
+        5,
+        -375,
+        4002,
+        0,
+        -1760,
+        287,
+        -433,
+        -255,
+        -19767,
+        41970
+      ]
+    },
+    {
+      "id": "T2_10",
+      "tier": 2,
+      "fn_name": "t2_10_clamp_0_64",
+      "params": [
+        "%x"
+      ],
+      "spec_english": "Clamp the 64-bit signed integer x to the closed interval [0, 64]: return 0 if x < 0, 64 if x > 64, else x.",
+      "reference_ssa": "fn t2_10_clamp_0_64(%x: i64) -> i64 {\n  %c0 = i64.lt %x, 0\n  %out = if %c0 {\n    yield 0\n  } else {\n    %c1 = i64.lt 64, %x\n    %in0 = if %c1 {\n      yield 64\n    } else {\n      yield %x\n    }\n    yield %in0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 4,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 128,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          -1
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          -7
+        ],
+        [
+          13
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          65
+        ],
+        [
+          255
+        ],
+        [
+          -256
+        ],
+        [
+          1024
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        0,
+        1,
+        2,
+        0,
+        13,
+        63,
+        64,
+        64,
+        64,
+        0,
+        64
+      ]
+    },
+    {
+      "id": "T2_11",
+      "tier": 2,
+      "fn_name": "t2_11_eq_select_add",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "For 64-bit signed integers a, b, c: return c + 11 if a == b, otherwise return c - 11.",
+      "reference_ssa": "fn t2_11_eq_select_add(%a: i64, %b: i64, %c: i64) -> i64 {\n  %c0 = i64.eq %a, %b\n  %out = if %c0 {\n    %t0 = i64.add %c, 11\n    yield %t0\n  } else {\n    %t1 = i64.sub %c, 11\n    yield %t1\n  }\n  ret %out\n}\n",
+      "ref_op_count": 4,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 126,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        11,
+        -8,
+        16,
+        -14,
+        54,
+        11,
+        244,
+        245,
+        1013,
+        -244,
+        62,
+        -108
+      ]
+    },
+    {
+      "id": "T2_12",
+      "tier": 2,
+      "fn_name": "t2_12_pack_bytes",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Pack the low 8 bits of a into bits 8..15 and the low 8 bits of b into bits 0..7: ((a AND 255) << 8) OR (b AND 255).",
+      "reference_ssa": "fn t2_12_pack_bytes(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.and %a, 255\n  %t1 = i64.shl %t0, 8\n  %t2 = i64.and %b, 255\n  %out = i64.or %t1, %t2\n  ret %out\n}\n",
+      "ref_op_count": 4,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 100,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          -1,
+          255
+        ],
+        [
+          255,
+          0
+        ],
+        [
+          64,
+          64
+        ],
+        [
+          63,
+          65
+        ],
+        [
+          254,
+          256
+        ],
+        [
+          -256,
+          17
+        ],
+        [
+          65536,
+          13
+        ],
+        [
+          131072,
+          -5
+        ],
+        [
+          1048575,
+          42
+        ],
+        [
+          123456,
+          789
+        ],
+        [
+          -1024,
+          511
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        65535,
+        65280,
+        16448,
+        16193,
+        65024,
+        17,
+        13,
+        251,
+        65322,
+        16405,
+        255
+      ]
+    },
+    {
+      "id": "T2_13",
+      "tier": 2,
+      "fn_name": "t2_13_dot_pair",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute a * c + b * c - 7 for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t2_13_dot_pair(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.mul %a, %c\n  %t1 = i64.mul %b, %c\n  %t2 = i64.add %t0, %t1\n  %out = i64.sub %t2, 7\n  ret %out\n}\n",
+      "ref_op_count": 4,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 108,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        -7,
+        2,
+        -17,
+        -25,
+        8248,
+        -7,
+        16058,
+        130297,
+        -48135,
+        -9697,
+        28025,
+        -131636
+      ]
+    },
+    {
+      "id": "T2_14",
+      "tier": 2,
+      "fn_name": "t2_14_max_scale5",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute 5 * max(a, b) for 64-bit signed integers a and b.",
+      "reference_ssa": "fn t2_14_max_scale5(%a: i64, %b: i64) -> i64 {\n  %c0 = i64.lt %a, %b\n  %m0 = if %c0 {\n    yield %b\n  } else {\n    yield %a\n  }\n  %out = i64.mul %m0, 5\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 103,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        5,
+        5,
+        5,
+        15,
+        -35,
+        320,
+        325,
+        1275,
+        1275,
+        1280,
+        5120
+      ]
+    },
+    {
+      "id": "T2_15",
+      "tier": 2,
+      "fn_name": "t2_15_min_plus_c",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute min(a, b) + c for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t2_15_min_plus_c(%a: i64, %b: i64, %c: i64) -> i64 {\n  %c0 = i64.lt %a, %b\n  %m0 = if %c0 {\n    yield %a\n  } else {\n    yield %b\n  }\n  %out = i64.add %m0, %c\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 111,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        4,
+        4,
+        -10,
+        128,
+        64,
+        253,
+        510,
+        960,
+        -236,
+        -55,
+        236
+      ]
+    },
+    {
+      "id": "T2_16",
+      "tier": 2,
+      "fn_name": "t2_16_bit_fold",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute (a logically shifted right by 16 bits) XOR (b shifted left by 4 bits) XOR 13.",
+      "reference_ssa": "fn t2_16_bit_fold(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.shr %a, 16\n  %t1 = i64.shl %b, 4\n  %t2 = i64.xor %t0, %t1\n  %out = i64.xor %t2, 13\n  ret %out\n}\n",
+      "ref_op_count": 4,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 99,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          -1,
+          255
+        ],
+        [
+          255,
+          0
+        ],
+        [
+          64,
+          64
+        ],
+        [
+          63,
+          65
+        ],
+        [
+          254,
+          256
+        ],
+        [
+          -256,
+          17
+        ],
+        [
+          65536,
+          13
+        ],
+        [
+          131072,
+          -5
+        ],
+        [
+          1048575,
+          42
+        ],
+        [
+          123456,
+          789
+        ],
+        [
+          -1024,
+          511
+        ]
+      ],
+      "expected_outputs": [
+        13,
+        281474976706562,
+        13,
+        1037,
+        1053,
+        4109,
+        281474976710370,
+        220,
+        -65,
+        674,
+        12636,
+        281474976702466
+      ]
+    },
+    {
+      "id": "T2_17",
+      "tier": 2,
+      "fn_name": "t2_17_sum_prod3",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute (a + b) * (c + 3) for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t2_17_sum_prod3(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.add %a, %b\n  %t1 = i64.add %c, 3\n  %out = i64.mul %t0, %t1\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 91,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        18,
+        -16,
+        0,
+        8636,
+        384,
+        16254,
+        131831,
+        -48269,
+        -9576,
+        29184,
+        -127558
+      ]
+    },
+    {
+      "id": "T2_18",
+      "tier": 2,
+      "fn_name": "t2_18_masked_linear",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute ((a + b) AND 1024) XOR (11 * c) for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t2_18_masked_linear(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.add %a, %b\n  %t1 = i64.and %t0, 1024\n  %t2 = i64.mul %c, 11\n  %out = i64.xor %t1, %t2\n  ret %out\n}\n",
+      "ref_op_count": 4,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 109,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        33,
+        1079,
+        -33,
+        715,
+        0,
+        2805,
+        2816,
+        10240,
+        -2805,
+        803,
+        -43
+      ]
+    },
+    {
+      "id": "T2_19",
+      "tier": 2,
+      "fn_name": "t2_19_shift_diff_mask",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute ((a - b) << 2) AND 255 for 64-bit signed integers a and b.",
+      "reference_ssa": "fn t2_19_shift_diff_mask(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.sub %a, %b\n  %t1 = i64.shl %t0, 2\n  %out = i64.and %t1, 255\n  ret %out\n}\n",
+      "ref_op_count": 3,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 85,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        4,
+        252,
+        248,
+        0,
+        24,
+        252,
+        252,
+        4,
+        4,
+        0,
+        252
+      ]
+    },
+    {
+      "id": "T2_20",
+      "tier": 2,
+      "fn_name": "t2_20_eq_zero_branch",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "For 64-bit signed integers a and b: return 16 * b if a == 0, otherwise return a + b.",
+      "reference_ssa": "fn t2_20_eq_zero_branch(%a: i64, %b: i64) -> i64 {\n  %c0 = i64.eq %a, 0\n  %out = if %c0 {\n    %t0 = i64.mul %b, 16\n    yield %t0\n  } else {\n    %t1 = i64.add %a, %b\n    yield %t1\n  }\n  ret %out\n}\n",
+      "ref_op_count": 4,
+      "ref_depth": 2,
+      "ref_bpe_tokens_est": 119,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          17
+        ],
+        [
+          7,
+          7
+        ],
+        [
+          -1,
+          -1
+        ],
+        [
+          64,
+          64
+        ],
+        [
+          255,
+          255
+        ],
+        [
+          -7,
+          13
+        ],
+        [
+          63,
+          65
+        ],
+        [
+          254,
+          256
+        ],
+        [
+          -255,
+          64
+        ],
+        [
+          1024,
+          513
+        ],
+        [
+          0,
+          -1024
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        272,
+        14,
+        -2,
+        128,
+        510,
+        6,
+        128,
+        510,
+        -191,
+        1537,
+        -16384
+      ]
+    },
+    {
+      "id": "T3_01",
+      "tier": 3,
+      "fn_name": "t3_01_horner_quad_y",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english": "Compute 3 * x^2 + 5 * x + y + 7 for 64-bit signed integers x and y.",
+      "reference_ssa": "fn t3_01_horner_quad_y(%x: i64, %y: i64) -> i64 {\n  %t0 = i64.mul %x, 3\n  %t1 = i64.add %t0, 5\n  %t2 = i64.mul %t1, %x\n  %t3 = i64.add %y, 7\n  %out = i64.add %t2, %t3\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 117,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        7,
+        15,
+        8,
+        6,
+        52,
+        106,
+        12293,
+        12680,
+        196611,
+        12230,
+        197767,
+        3151368
+      ]
+    },
+    {
+      "id": "T3_02",
+      "tier": 3,
+      "fn_name": "t3_02_piecewise_neg_affine",
+      "params": [
+        "%x"
+      ],
+      "spec_english": "For a 64-bit signed integer x, return (-x) * 3 if x < 0, otherwise return 2 * x + 5.",
+      "reference_ssa": "fn t3_02_piecewise_neg_affine(%x: i64) -> i64 {\n  %c0 = i64.lt %x, 0\n  %out = if %c0 {\n    %n0 = i64.neg %x\n    %t0 = i64.mul %n0, 3\n    yield %t0\n  } else {\n    %t1 = i64.mul %x, 2\n    %t2 = i64.add %t1, 5\n    yield %t2\n  }\n  ret %out\n}\n",
+      "ref_op_count": 6,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 142,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          -1
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          -7
+        ],
+        [
+          13
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          65
+        ],
+        [
+          255
+        ],
+        [
+          -256
+        ],
+        [
+          1024
+        ]
+      ],
+      "expected_outputs": [
+        5,
+        3,
+        7,
+        9,
+        21,
+        31,
+        131,
+        133,
+        135,
+        515,
+        768,
+        2053
+      ]
+    },
+    {
+      "id": "T3_03",
+      "tier": 3,
+      "fn_name": "t3_03_pairwise_prod3",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute the symmetric sum of pairwise products a * b + b * c + c * a for 64-bit signed integers a, b, c.",
+      "reference_ssa": "fn t3_03_pairwise_prod3(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.mul %a, %b\n  %t1 = i64.mul %b, %c\n  %t2 = i64.mul %c, %a\n  %t3 = i64.add %t0, %t1\n  %out = i64.add %t3, %t2\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 127,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        11,
+        -9,
+        -109,
+        12287,
+        4096,
+        15935,
+        195074,
+        -49216,
+        -9329,
+        -37504,
+        209363
+      ]
+    },
+    {
+      "id": "T3_04",
+      "tier": 3,
+      "fn_name": "t3_04_xor_mul31_mask1024",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute (31 * (a XOR b) + 13 * c) AND 1024 for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t3_04_xor_mul31_mask1024(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.xor %a, %b\n  %t1 = i64.mul %t0, 31\n  %t2 = i64.mul %c, 13\n  %t3 = i64.add %t1, %t2\n  %out = i64.and %t3, 1024\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 126,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        0,
+        0,
+        1024,
+        0,
+        0,
+        1024,
+        1024,
+        1024,
+        0,
+        1024,
+        1024
+      ]
+    },
+    {
+      "id": "T3_05",
+      "tier": 3,
+      "fn_name": "t3_05_branch_linear_ab",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "For 64-bit signed integers a and b: return 3 * b - a if a < b, otherwise return 2 * a + b.",
+      "reference_ssa": "fn t3_05_branch_linear_ab(%a: i64, %b: i64) -> i64 {\n  %c0 = i64.lt %a, %b\n  %out = if %c0 {\n    %t0 = i64.mul %b, 3\n    %t1 = i64.sub %t0, %a\n    yield %t1\n  } else {\n    %t2 = i64.mul %a, 2\n    %t3 = i64.add %t2, %b\n    yield %t3\n  }\n  ret %out\n}\n",
+      "ref_op_count": 6,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 154,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        2,
+        3,
+        4,
+        9,
+        -27,
+        129,
+        131,
+        764,
+        829,
+        384,
+        2561
+      ]
+    },
+    {
+      "id": "T3_06",
+      "tier": 3,
+      "fn_name": "t3_06_bilinear_plus_xor",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "Compute (a + b) * (c + d) + (a XOR c) for 64-bit signed integers a, b, c, d.",
+      "reference_ssa": "fn t3_06_bilinear_plus_xor(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %t0 = i64.add %a, %b\n  %t1 = i64.add %c, %d\n  %t2 = i64.mul %t0, %t1\n  %t3 = i64.xor %a, %c\n  %out = i64.add %t2, %t3\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 135,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        23,
+        -30,
+        106,
+        98,
+        16255,
+        32959,
+        1020,
+        863,
+        -544,
+        369666,
+        59070
+      ]
+    },
+    {
+      "id": "T3_07",
+      "tier": 3,
+      "fn_name": "t3_07_quad_shift_xor",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english": "Compute ((x + 7) * (x - 3)) XOR (y << 4) for 64-bit signed integers x and y.",
+      "reference_ssa": "fn t3_07_quad_shift_xor(%x: i64, %y: i64) -> i64 {\n  %t0 = i64.add %x, 7\n  %t1 = i64.sub %x, 3\n  %t2 = i64.mul %t0, %t1\n  %t3 = i64.shl %y, 4\n  %out = i64.xor %t2, %t3\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 117,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        -21,
+        -16,
+        -5,
+        -8,
+        48,
+        -208,
+        5224,
+        5371,
+        69128,
+        283,
+        -66581,
+        1060859
+      ]
+    },
+    {
+      "id": "T3_08",
+      "tier": 3,
+      "fn_name": "t3_08_det2x2_scaled",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "Compute 16 * (a * d - b * c) + 11 for 64-bit signed integers a, b, c, d.",
+      "reference_ssa": "fn t3_08_det2x2_scaled(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %t0 = i64.mul %a, %d\n  %t1 = i64.mul %b, %c\n  %t2 = i64.sub %t0, %t1\n  %t3 = i64.mul %t2, 16\n  %out = i64.add %t3, 11\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 132,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        11,
+        -21,
+        -21,
+        1579,
+        -53,
+        -4053,
+        -260085,
+        -2080773,
+        -46069,
+        31147,
+        4324347,
+        1089099
+      ]
+    },
+    {
+      "id": "T3_09",
+      "tier": 3,
+      "fn_name": "t3_09_max_minus_min_p7",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute max(a, b) - min(b, c) + 7 for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t3_09_max_minus_min_p7(%a: i64, %b: i64, %c: i64) -> i64 {\n  %c0 = i64.lt %a, %b\n  %m0 = if %c0 {\n    yield %b\n  } else {\n    yield %a\n  }\n  %c1 = i64.lt %b, %c\n  %m1 = if %c1 {\n    yield %b\n  } else {\n    yield %c\n  }\n  %t0 = i64.sub %m0, %m1\n  %out = i64.add %t0, 7\n  ret %out\n}\n",
+      "ref_op_count": 6,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 180,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        7,
+        7,
+        7,
+        23,
+        7,
+        71,
+        74,
+        8,
+        7,
+        281,
+        647,
+        1128
+      ]
+    },
+    {
+      "id": "T3_10",
+      "tier": 3,
+      "fn_name": "t3_10_bitfield_combine",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute 13 * ((a logically shifted right by 16 bits) AND 255) + ((b AND 255) << 4).",
+      "reference_ssa": "fn t3_10_bitfield_combine(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.shr %a, 16\n  %t1 = i64.and %t0, 255\n  %t2 = i64.mul %t1, 13\n  %t3 = i64.and %b, 255\n  %t4 = i64.shl %t3, 4\n  %out = i64.add %t2, %t4\n  ret %out\n}\n",
+      "ref_op_count": 6,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 133,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          -1,
+          255
+        ],
+        [
+          255,
+          0
+        ],
+        [
+          64,
+          64
+        ],
+        [
+          63,
+          65
+        ],
+        [
+          254,
+          256
+        ],
+        [
+          -256,
+          17
+        ],
+        [
+          65536,
+          13
+        ],
+        [
+          131072,
+          -5
+        ],
+        [
+          1048575,
+          42
+        ],
+        [
+          123456,
+          789
+        ],
+        [
+          -1024,
+          511
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        7395,
+        0,
+        1024,
+        1040,
+        0,
+        3587,
+        221,
+        4042,
+        867,
+        349,
+        7395
+      ]
+    },
+    {
+      "id": "T3_11",
+      "tier": 3,
+      "fn_name": "t3_11_hash_step3",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute ((31 * a + b) XOR (13 * c)) + 11 for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t3_11_hash_step3(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.mul %a, 31\n  %t1 = i64.add %t0, %b\n  %t2 = i64.mul %c, 13\n  %t3 = i64.xor %t1, %t2\n  %out = i64.add %t3, 11\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 124,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        11,
+        17,
+        -84,
+        248,
+        1207,
+        2059,
+        2873,
+        4842,
+        -13220,
+        -3720,
+        15936,
+        -31127
+      ]
+    },
+    {
+      "id": "T3_12",
+      "tier": 3,
+      "fn_name": "t3_12_branch_eq_quad",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "For 64-bit signed integers a and b: return a^2 + 7 if a == b, otherwise return 5 * (a + b).",
+      "reference_ssa": "fn t3_12_branch_eq_quad(%a: i64, %b: i64) -> i64 {\n  %c0 = i64.eq %a, %b\n  %out = if %c0 {\n    %t0 = i64.mul %a, %a\n    %t1 = i64.add %t0, 7\n    yield %t1\n  } else {\n    %t2 = i64.add %a, %b\n    %t3 = i64.mul %t2, 5\n    yield %t3\n  }\n  ret %out\n}\n",
+      "ref_op_count": 6,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 153,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          17
+        ],
+        [
+          7,
+          7
+        ],
+        [
+          -1,
+          -1
+        ],
+        [
+          64,
+          64
+        ],
+        [
+          255,
+          255
+        ],
+        [
+          -7,
+          13
+        ],
+        [
+          63,
+          65
+        ],
+        [
+          254,
+          256
+        ],
+        [
+          -255,
+          64
+        ],
+        [
+          1024,
+          513
+        ],
+        [
+          0,
+          -1024
+        ]
+      ],
+      "expected_outputs": [
+        7,
+        85,
+        56,
+        8,
+        4103,
+        65032,
+        30,
+        640,
+        2550,
+        -955,
+        7685,
+        -5120
+      ]
+    },
+    {
+      "id": "T3_13",
+      "tier": 3,
+      "fn_name": "t3_13_cube_minus_lin",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english": "Compute x^3 - 13 * y + 4 for 64-bit signed integers x and y.",
+      "reference_ssa": "fn t3_13_cube_minus_lin(%x: i64, %y: i64) -> i64 {\n  %t0 = i64.mul %x, %x\n  %t1 = i64.mul %t0, %x\n  %t2 = i64.mul %y, 13\n  %t3 = i64.sub %t1, %t2\n  %out = i64.add %t3, 4\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 118,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        4,
+        5,
+        -9,
+        -10,
+        -8,
+        -170,
+        249219,
+        261303,
+        16578077,
+        -265455,
+        16778884,
+        1073735159
+      ]
+    },
+    {
+      "id": "T3_14",
+      "tier": 3,
+      "fn_name": "t3_14_abs_diff_scale",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Compute (|a - b| << 3) + 16 for 64-bit signed integers a and b.",
+      "reference_ssa": "fn t3_14_abs_diff_scale(%a: i64, %b: i64) -> i64 {\n  %c0 = i64.lt %a, %b\n  %d0 = if %c0 {\n    %t0 = i64.sub %b, %a\n    yield %t0\n  } else {\n    %t1 = i64.sub %a, %b\n    yield %t1\n  }\n  %t2 = i64.shl %d0, 3\n  %out = i64.add %t2, 16\n  ret %out\n}\n",
+      "ref_op_count": 6,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 153,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        16,
+        24,
+        24,
+        32,
+        16,
+        64,
+        24,
+        24,
+        24,
+        2568,
+        3088,
+        4104
+      ]
+    },
+    {
+      "id": "T3_15",
+      "tier": 3,
+      "fn_name": "t3_15_sum_of_squares3",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute the sum of squares a^2 + b^2 + c^2 for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t3_15_sum_of_squares3(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.mul %a, %a\n  %t1 = i64.mul %b, %b\n  %t2 = i64.mul %c, %c\n  %t3 = i64.add %t0, %t1\n  %out = i64.add %t3, %t2\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 128,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        14,
+        27,
+        227,
+        12290,
+        8192,
+        69254,
+        195077,
+        1052961,
+        65747,
+        283857,
+        1168874
+      ]
+    },
+    {
+      "id": "T3_16",
+      "tier": 3,
+      "fn_name": "t3_16_reuse_sq_xor",
+      "params": [
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Let s = a + b; compute (s^2) XOR ((s << 4) + 11) for 64-bit signed integers a and b.",
+      "reference_ssa": "fn t3_16_reuse_sq_xor(%a: i64, %b: i64) -> i64 {\n  %s0 = i64.add %a, %b\n  %t0 = i64.mul %s0, %s0\n  %t1 = i64.shl %s0, 4\n  %t2 = i64.add %t1, 11\n  %out = i64.xor %t0, %t2\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 118,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        11,
+        26,
+        26,
+        11,
+        79,
+        -165,
+        14586,
+        18714,
+        256978,
+        34170,
+        18443,
+        2386970
+      ]
+    },
+    {
+      "id": "T3_17",
+      "tier": 3,
+      "fn_name": "t3_17_piecewise_threshold64",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english": "For 64-bit signed integers x and y: return (x << 2) + y if x < 64, otherwise return 3 * (x - 64).",
+      "reference_ssa": "fn t3_17_piecewise_threshold64(%x: i64, %y: i64) -> i64 {\n  %c0 = i64.lt %x, 64\n  %out = if %c0 {\n    %t0 = i64.shl %x, 2\n    %t1 = i64.add %t0, %y\n    yield %t1\n  } else {\n    %t2 = i64.sub %x, 64\n    %t3 = i64.mul %t2, 3\n    yield %t3\n  }\n  ret %out\n}\n",
+      "ref_op_count": 6,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 153,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        4,
+        1,
+        -3,
+        15,
+        -41,
+        316,
+        0,
+        573,
+        -1,
+        576,
+        2880
+      ]
+    },
+    {
+      "id": "T3_18",
+      "tier": 3,
+      "fn_name": "t3_18_weighted_xor_or",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute ((a AND 255) OR (b << 8)) + 26 * c for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t3_18_weighted_xor_or(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.and %a, 255\n  %t1 = i64.shl %b, 8\n  %t2 = i64.or %t0, %t1\n  %t3 = i64.mul %c, 26\n  %out = i64.add %t2, %t3\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 125,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        591,
+        129,
+        3499,
+        18137,
+        16448,
+        6183,
+        71935,
+        31168,
+        -1747,
+        -30870,
+        82726
+      ]
+    },
+    {
+      "id": "T3_19",
+      "tier": 3,
+      "fn_name": "t3_19_affine_chain3",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute (7 * (5 * a + b)) XOR (c + 31) for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t3_19_affine_chain3(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.mul %a, 5\n  %t1 = i64.add %t0, %b\n  %t2 = i64.mul %t1, 7\n  %t3 = i64.add %c, 31\n  %out = i64.xor %t2, %t3\n  ret %out\n}\n",
+      "ref_op_count": 5,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 124,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        31,
+        19,
+        -14,
+        -134,
+        2621,
+        2719,
+        2507,
+        10448,
+        -3160,
+        -962,
+        17128,
+        -38235
+      ]
+    },
+    {
+      "id": "T3_20",
+      "tier": 3,
+      "fn_name": "t3_20_neg_select_mix",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "For 64-bit signed integers a, b, c: return -a + b if c < 0, otherwise return 11 * a - b.",
+      "reference_ssa": "fn t3_20_neg_select_mix(%a: i64, %b: i64, %c: i64) -> i64 {\n  %c0 = i64.lt %c, 0\n  %out = if %c0 {\n    %n0 = i64.neg %a\n    %t0 = i64.add %n0, %b\n    yield %t0\n  } else {\n    %t1 = i64.mul %a, 11\n    %t2 = i64.sub %t1, %b\n    yield %t2\n  }\n  ret %out\n}\n",
+      "ref_op_count": 6,
+      "ref_depth": 3,
+      "ref_bpe_tokens_est": 156,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        9,
+        -10,
+        20,
+        629,
+        640,
+        717,
+        2551,
+        -721,
+        0,
+        5760,
+        -691
+      ]
+    },
+    {
+      "id": "T4_01",
+      "tier": 4,
+      "fn_name": "t4_01_cubic_estrin_y",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english": "Compute (3 * x^3 + 5 * x^2 + 7 * x + 11) XOR y for 64-bit signed integers x and y.",
+      "reference_ssa": "fn t4_01_cubic_estrin_y(%x: i64, %y: i64) -> i64 {\n  %t0 = i64.mul %x, 3\n  %t1 = i64.add %t0, 5\n  %x2 = i64.mul %x, %x\n  %t2 = i64.mul %t1, %x2\n  %t3 = i64.mul %x, 7\n  %t4 = i64.add %t3, 11\n  %t5 = i64.add %t2, %t4\n  %out = i64.xor %t5, %y\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 167,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        11,
+        26,
+        10,
+        7,
+        157,
+        825,
+        770502,
+        807306,
+        50071288,
+        -766284,
+        -50661237,
+        3226476042
+      ]
+    },
+    {
+      "id": "T4_02",
+      "tier": 4,
+      "fn_name": "t4_02_bilinear_det_sum",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "Compute ((a * d - b * c) + (a + d) * (b + c)) XOR 255 for 64-bit signed integers a, b, c, d.",
+      "reference_ssa": "fn t4_02_bilinear_det_sum(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %t0 = i64.mul %a, %d\n  %t1 = i64.mul %b, %c\n  %t2 = i64.sub %t0, %t1\n  %t3 = i64.add %a, %d\n  %t4 = i64.add %b, %c\n  %t5 = i64.mul %t3, %t4\n  %t6 = i64.add %t2, %t5\n  %out = i64.xor %t6, 255\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 185,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        255,
+        232,
+        233,
+        85,
+        175,
+        15616,
+        4480,
+        -130304,
+        -15730,
+        3085,
+        354624,
+        31975
+      ]
+    },
+    {
+      "id": "T4_03",
+      "tier": 4,
+      "fn_name": "t4_03_clamp_affine3",
+      "params": [
+        "%x",
+        "%a",
+        "%b"
+      ],
+      "spec_english": "For 64-bit signed integers x, a, b: return 2 * a if x < 0, return b + 64 if x > 64, and otherwise return 3 * x + a.",
+      "reference_ssa": "fn t4_03_clamp_affine3(%x: i64, %a: i64, %b: i64) -> i64 {\n  %c0 = i64.lt %x, 0\n  %out = if %c0 {\n    %t0 = i64.mul %a, 2\n    yield %t0\n  } else {\n    %c1 = i64.lt 64, %x\n    %in0 = if %c1 {\n      %t1 = i64.add %b, 64\n      yield %t1\n    } else {\n      %t2 = i64.mul %x, 3\n      %t3 = i64.add %t2, %a\n      yield %t3\n    }\n    yield %in0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 209,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        5,
+        -2,
+        26,
+        253,
+        256,
+        319,
+        320,
+        34,
+        76,
+        137,
+        -33
+      ]
+    },
+    {
+      "id": "T4_04",
+      "tier": 4,
+      "fn_name": "t4_04_fnv_mix3",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute (13 * (a XOR 31) + 11 * (b XOR 7)) XOR (c << 4) for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t4_04_fnv_mix3(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.xor %a, 31\n  %t1 = i64.mul %t0, 13\n  %t2 = i64.xor %b, 7\n  %t3 = i64.mul %t2, 11\n  %t4 = i64.add %t1, %t3\n  %t5 = i64.shl %c, 4\n  %out = i64.xor %t4, %t5\n  ret %out\n}\n",
+      "ref_op_count": 7,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 155,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        480,
+        397,
+        -424,
+        204,
+        189,
+        2016,
+        2953,
+        1555,
+        -16571,
+        -3736,
+        4848,
+        -17871
+      ]
+    },
+    {
+      "id": "T4_05",
+      "tier": 4,
+      "fn_name": "t4_05_bitfield_score",
+      "params": [
+        "%w",
+        "%a",
+        "%b"
+      ],
+      "spec_english": "Extract byte 2 ((w logically shifted right by 16) AND 255) and byte 1 ((w logically shifted right by 8) AND 255) of w, and return byte2 * a + byte1 * b.",
+      "reference_ssa": "fn t4_05_bitfield_score(%w: i64, %a: i64, %b: i64) -> i64 {\n  %t0 = i64.shr %w, 16\n  %t1 = i64.and %t0, 255\n  %t2 = i64.mul %t1, %a\n  %t3 = i64.shr %w, 8\n  %t4 = i64.and %t3, 255\n  %t5 = i64.mul %t4, %b\n  %out = i64.add %t2, %t5\n  ret %out\n}\n",
+      "ref_op_count": 7,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 157,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          65536,
+          3,
+          5
+        ],
+        [
+          131329,
+          7,
+          11
+        ],
+        [
+          -1,
+          2,
+          3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          255,
+          0,
+          17
+        ],
+        [
+          256,
+          255,
+          -13
+        ],
+        [
+          16777215,
+          5,
+          -7
+        ],
+        [
+          197121,
+          -4,
+          9
+        ],
+        [
+          4210752,
+          13,
+          21
+        ],
+        [
+          -65536,
+          64,
+          255
+        ],
+        [
+          1048831,
+          19,
+          -31
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        3,
+        25,
+        1275,
+        0,
+        0,
+        -13,
+        -510,
+        6,
+        2176,
+        16320,
+        304
+      ]
+    },
+    {
+      "id": "T4_06",
+      "tier": 4,
+      "fn_name": "t4_06_piecewise_quad",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english": "For 64-bit signed integers x and y: return 3 * (-x) + y if x < 0, otherwise return x^2 + 2 * y.",
+      "reference_ssa": "fn t4_06_piecewise_quad(%x: i64, %y: i64) -> i64 {\n  %c0 = i64.lt %x, 0\n  %out = if %c0 {\n    %n0 = i64.neg %x\n    %t0 = i64.mul %n0, 3\n    %t1 = i64.add %t0, %y\n    yield %t1\n  } else {\n    %t2 = i64.mul %x, %x\n    %t3 = i64.mul %y, 2\n    %t4 = i64.add %t2, %t3\n    yield %t4\n  }\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 182,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        1,
+        2,
+        4,
+        15,
+        8,
+        4097,
+        4226,
+        65533,
+        447,
+        65280,
+        1049602
+      ]
+    },
+    {
+      "id": "T4_07",
+      "tier": 4,
+      "fn_name": "t4_07_quad_form4",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "Compute (a^2 + b^2) * (c - d) + a * c for 64-bit signed integers a, b, c, d.",
+      "reference_ssa": "fn t4_07_quad_form4(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %t0 = i64.mul %a, %a\n  %t1 = i64.mul %b, %b\n  %t2 = i64.add %t0, %t1\n  %t3 = i64.sub %c, %d\n  %t4 = i64.mul %t2, %t3\n  %t5 = i64.mul %a, %c\n  %out = i64.add %t4, %t5\n  ret %out\n}\n",
+      "ref_op_count": 7,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 168,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        -2,
+        -9,
+        -1393,
+        -5009,
+        28290,
+        2097088,
+        66260731,
+        981056,
+        -14027,
+        -89342527,
+        50797555
+      ]
+    },
+    {
+      "id": "T4_08",
+      "tier": 4,
+      "fn_name": "t4_08_weighted_hash4",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "Compute ((31 * (a + b)) XOR (13 * (c - d))) + ((a AND 255) << 4) for 64-bit signed integers a, b, c, d.",
+      "reference_ssa": "fn t4_08_weighted_hash4(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %t0 = i64.add %a, %b\n  %t1 = i64.mul %t0, 31\n  %t2 = i64.sub %c, %d\n  %t3 = i64.mul %t2, 13\n  %t4 = i64.xor %t1, %t3\n  %t5 = i64.and %a, 255\n  %t6 = i64.shl %t5, 4\n  %out = i64.add %t4, %t6\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 181,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        -66,
+        4116,
+        -152,
+        3590,
+        4918,
+        1894,
+        13376,
+        4528,
+        352,
+        -6574,
+        6370
+      ]
+    },
+    {
+      "id": "T4_09",
+      "tier": 4,
+      "fn_name": "t4_09_median_scale_add",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute 7 * (a + b + c - max(a, b)) + (a XOR c) for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t4_09_median_scale_add(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.add %a, %b\n  %t1 = i64.add %t0, %c\n  %c0 = i64.lt %a, %b\n  %m0 = if %c0 {\n    yield %b\n  } else {\n    yield %a\n  }\n  %t2 = i64.sub %t1, %m0\n  %t3 = i64.mul %t2, 7\n  %t4 = i64.xor %a, %c\n  %out = i64.add %t3, %t4\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 196,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        30,
+        22,
+        -66,
+        1022,
+        512,
+        1961,
+        4081,
+        5632,
+        -1890,
+        200,
+        531
+      ]
+    },
+    {
+      "id": "T4_10",
+      "tier": 4,
+      "fn_name": "t4_10_two_stage_feistel",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute (((13 * (a XOR b)) AND 1024) + c) XOR (7 * a + b) for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t4_10_two_stage_feistel(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.xor %a, %b\n  %t1 = i64.mul %t0, 13\n  %t2 = i64.and %t1, 1024\n  %t3 = i64.add %t2, %c\n  %t4 = i64.mul %a, 7\n  %t5 = i64.add %t4, %b\n  %out = i64.xor %t3, %t5\n  ret %out\n}\n",
+      "ref_op_count": 7,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 160,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        10,
+        -3,
+        -991,
+        1464,
+        512,
+        1338,
+        1783,
+        -2479,
+        -103,
+        2505,
+        7890
+      ]
+    },
+    {
+      "id": "T4_11",
+      "tier": 4,
+      "fn_name": "t4_11_branch_eq_bilinear",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "For 64-bit signed integers a, b, c: return 11 * (a + c) if a == b, otherwise return (a - b) * c + 5.",
+      "reference_ssa": "fn t4_11_branch_eq_bilinear(%a: i64, %b: i64, %c: i64) -> i64 {\n  %c0 = i64.eq %a, %b\n  %out = if %c0 {\n    %t0 = i64.add %a, %c\n    %t1 = i64.mul %t0, 11\n    yield %t1\n  } else {\n    %t2 = i64.sub %a, %b\n    %t3 = i64.mul %t2, %c\n    %t4 = i64.add %t3, 5\n    yield %t4\n  }\n  ret %out\n}\n",
+      "ref_op_count": 7,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 178,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        2,
+        44,
+        65,
+        -60,
+        704,
+        17090,
+        261,
+        -82939,
+        -2596,
+        46725,
+        -67022
+      ]
+    },
+    {
+      "id": "T4_12",
+      "tier": 4,
+      "fn_name": "t4_12_reuse_dag_poly",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Let u = a + 3 * b; compute u^2 - (u << 2) + 5 * c for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t4_12_reuse_dag_poly(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.mul %b, 3\n  %u0 = i64.add %a, %t0\n  %t1 = i64.mul %u0, %u0\n  %t2 = i64.shl %u0, 2\n  %t3 = i64.sub %t1, %t2\n  %t4 = i64.mul %c, 5\n  %out = i64.add %t3, %t4\n  ret %out\n}\n",
+      "ref_op_count": 7,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 158,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        36,
+        57,
+        881,
+        64330,
+        64512,
+        4520,
+        1031501,
+        5341,
+        4197,
+        16237,
+        4083952
+      ]
+    },
+    {
+      "id": "T4_13",
+      "tier": 4,
+      "fn_name": "t4_13_byte_pack3",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Pack the low 8 bits of a, b, and c into a 24-bit integer: ((a AND 255) << 16) OR ((b AND 255) << 8) OR (c AND 255).",
+      "reference_ssa": "fn t4_13_byte_pack3(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.and %a, 255\n  %t1 = i64.shl %t0, 16\n  %t2 = i64.and %b, 255\n  %t3 = i64.shl %t2, 8\n  %t4 = i64.or %t1, %t3\n  %t5 = i64.and %c, 255\n  %out = i64.or %t4, %t5\n  ret %out\n}\n",
+      "ref_op_count": 7,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 156,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        66051,
+        16776965,
+        16322045,
+        4145217,
+        4210688,
+        4325119,
+        16776704,
+        12587264,
+        1250049,
+        32841,
+        19871
+      ]
+    },
+    {
+      "id": "T4_14",
+      "tier": 4,
+      "fn_name": "t4_14_nested_min3_sum",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute min(a, b, c) + 2 * (a + b + c) for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t4_14_nested_min3_sum(%a: i64, %b: i64, %c: i64) -> i64 {\n  %c0 = i64.lt %b, %c\n  %m0 = if %c0 {\n    yield %b\n  } else {\n    yield %c\n  }\n  %c1 = i64.lt %a, %m0\n  %m1 = if %c1 {\n    yield %a\n  } else {\n    yield %m0\n  }\n  %t0 = i64.add %a, %b\n  %t1 = i64.add %t0, %c\n  %t2 = i64.mul %t1, 2\n  %out = i64.add %m1, %t2\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 214,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        13,
+        5,
+        -1,
+        447,
+        256,
+        634,
+        1784,
+        1890,
+        -689,
+        786,
+        2423
+      ]
+    },
+    {
+      "id": "T4_15",
+      "tier": 4,
+      "fn_name": "t4_15_cross_diff_prod",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "Compute (a - b) * (c - d) + 26 * (a XOR d) + (b OR 64) for 64-bit signed integers a, b, c, d.",
+      "reference_ssa": "fn t4_15_cross_diff_prod(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %t0 = i64.sub %a, %b\n  %t1 = i64.sub %c, %d\n  %t2 = i64.mul %t0, %t1\n  %t3 = i64.xor %a, %d\n  %t4 = i64.mul %t3, 26\n  %t5 = i64.add %t2, %t4\n  %t6 = i64.or %b, 64\n  %out = i64.add %t5, %t6\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 184,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        64,
+        197,
+        -209,
+        383,
+        -79,
+        87,
+        1754,
+        713,
+        -7802,
+        349,
+        -104576,
+        132571
+      ]
+    },
+    {
+      "id": "T4_16",
+      "tier": 4,
+      "fn_name": "t4_16_piecewise_abs_mix",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "For 64-bit signed integers a, b, c: return 13 * (b - a) + c if a < b, otherwise return 7 * (a - b) - c.",
+      "reference_ssa": "fn t4_16_piecewise_abs_mix(%a: i64, %b: i64, %c: i64) -> i64 {\n  %c0 = i64.lt %a, %b\n  %out = if %c0 {\n    %t0 = i64.sub %b, %a\n    %t1 = i64.mul %t0, 13\n    %t2 = i64.add %t1, %c\n    yield %t2\n  } else {\n    %t3 = i64.sub %a, %b\n    %t4 = i64.mul %t3, 7\n    %t5 = i64.sub %t4, %c\n    yield %t5\n  }\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 195,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        16,
+        -5,
+        257,
+        78,
+        0,
+        214,
+        -249,
+        2077,
+        255,
+        4407,
+        4934
+      ]
+    },
+    {
+      "id": "T4_17",
+      "tier": 4,
+      "fn_name": "t4_17_poly_bivar",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english": "Compute (x^2 + 3 * y) * (x + 5) - y^2 for 64-bit signed integers x and y.",
+      "reference_ssa": "fn t4_17_poly_bivar(%x: i64, %y: i64) -> i64 {\n  %t0 = i64.mul %x, %x\n  %t1 = i64.mul %y, 3\n  %t2 = i64.add %t0, %t1\n  %t3 = i64.add %x, 5\n  %t4 = i64.mul %t2, %t3\n  %t5 = i64.mul %y, %y\n  %out = i64.sub %t4, %t5\n  ret %out\n}\n",
+      "ref_op_count": 7,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 152,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        6,
+        14,
+        15,
+        135,
+        -189,
+        278852,
+        291854,
+        17040104,
+        -351824,
+        16988288,
+        1080305166
+      ]
+    },
+    {
+      "id": "T4_18",
+      "tier": 4,
+      "fn_name": "t4_18_shift_add_crc_step",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute ((((a << 4) XOR (b logically shifted right by 16)) + 31 * c) AND 1024) + (a AND 255).",
+      "reference_ssa": "fn t4_18_shift_add_crc_step(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.shl %a, 4\n  %t1 = i64.shr %b, 16\n  %t2 = i64.xor %t0, %t1\n  %t3 = i64.mul %c, 31\n  %t4 = i64.add %t2, %t3\n  %t5 = i64.and %t4, 1024\n  %t6 = i64.and %a, 255\n  %out = i64.add %t5, %t6\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 175,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          65536,
+          3,
+          5
+        ],
+        [
+          131329,
+          7,
+          11
+        ],
+        [
+          -1,
+          2,
+          3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          255,
+          0,
+          17
+        ],
+        [
+          256,
+          255,
+          -13
+        ],
+        [
+          16777215,
+          5,
+          -7
+        ],
+        [
+          197121,
+          -4,
+          9
+        ],
+        [
+          4210752,
+          13,
+          21
+        ],
+        [
+          -65536,
+          64,
+          255
+        ],
+        [
+          1048831,
+          19,
+          -31
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        0,
+        1,
+        255,
+        63,
+        255,
+        1024,
+        1279,
+        1,
+        1088,
+        1024,
+        1279
+      ]
+    },
+    {
+      "id": "T4_19",
+      "tier": 4,
+      "fn_name": "t4_19_affine_select_4var",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "For 64-bit signed integers a, b, c, d: return 11 * (b + d) - a if a < c, otherwise return 5 * (b XOR d) + 64.",
+      "reference_ssa": "fn t4_19_affine_select_4var(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %c0 = i64.lt %a, %c\n  %out = if %c0 {\n    %t0 = i64.add %b, %d\n    %t1 = i64.mul %t0, 11\n    %t2 = i64.sub %t1, %a\n    yield %t2\n  } else {\n    %t3 = i64.xor %b, %d\n    %t4 = i64.mul %t3, 5\n    %t5 = i64.add %t4, 64\n    yield %t5\n  }\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 201,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        64,
+        65,
+        67,
+        124,
+        214,
+        1323,
+        651,
+        -266,
+        1285,
+        379,
+        5829,
+        -1406
+      ]
+    },
+    {
+      "id": "T4_20",
+      "tier": 4,
+      "fn_name": "t4_20_weighted_norm4",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "Compute 3 * (a^2 + b^2) + (c^2 + d^2) for 64-bit signed integers a, b, c, d.",
+      "reference_ssa": "fn t4_20_weighted_norm4(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %t0 = i64.mul %a, %a\n  %t1 = i64.mul %b, %b\n  %t2 = i64.add %t0, %t1\n  %t3 = i64.mul %t2, 3\n  %t4 = i64.mul %c, %c\n  %t5 = i64.mul %d, %d\n  %t6 = i64.add %t4, %t5\n  %out = i64.add %t3, %t6\n  ret %out\n}\n",
+      "ref_op_count": 8,
+      "ref_depth": 4,
+      "ref_bpe_tokens_est": 184,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        40,
+        80,
+        424,
+        992,
+        32264,
+        89602,
+        519184,
+        62690,
+        7616,
+        1299076,
+        1025504
+      ]
+    },
+    {
+      "id": "T5_01",
+      "tier": 5,
+      "fn_name": "t5_01_det_xor_mix4",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "Compute (16 * (a * d - b * c) + 31 * ((a XOR d) + (b XOR c))) XOR (a + b) for 64-bit signed integers a, b, c, d.",
+      "reference_ssa": "fn t5_01_det_xor_mix4(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %t0 = i64.mul %a, %d\n  %t1 = i64.mul %b, %c\n  %t2 = i64.sub %t0, %t1\n  %t3 = i64.mul %t2, 16\n  %t4 = i64.xor %a, %d\n  %t5 = i64.xor %b, %c\n  %t6 = i64.add %t4, %t5\n  %t7 = i64.mul %t6, 31\n  %t8 = i64.add %t3, %t7\n  %t9 = i64.add %a, %b\n  %out = i64.xor %t8, %t9\n  ret %out\n}\n",
+      "ref_op_count": 11,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 234,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        153,
+        464,
+        1748,
+        -1172,
+        -4063,
+        -252032,
+        -2065271,
+        -39758,
+        -30452,
+        4357681,
+        1092444
+      ]
+    },
+    {
+      "id": "T5_02",
+      "tier": 5,
+      "fn_name": "t5_02_piecewise_3region",
+      "params": [
+        "%x",
+        "%a",
+        "%b"
+      ],
+      "spec_english": "For 64-bit signed integers x, a, b: return 5 * (-x) + a if x < 0, return 7 * (x - 64) + b if x > 64, and otherwise return 3 * x + a.",
+      "reference_ssa": "fn t5_02_piecewise_3region(%x: i64, %a: i64, %b: i64) -> i64 {\n  %c0 = i64.lt %x, 0\n  %out = if %c0 {\n    %n0 = i64.neg %x\n    %t0 = i64.mul %n0, 5\n    %r0 = i64.add %t0, %a\n    yield %r0\n  } else {\n    %c1 = i64.lt 64, %x\n    %in0 = if %c1 {\n      %t1 = i64.sub %x, 64\n      %t2 = i64.mul %t1, 7\n      %r1 = i64.add %t2, %b\n      yield %r1\n    } else {\n      %t3 = i64.mul %x, 3\n      %r2 = i64.add %t3, %a\n      yield %r2\n    }\n    yield %in0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 12,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 273,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        5,
+        4,
+        48,
+        253,
+        256,
+        262,
+        1593,
+        337,
+        76,
+        3209,
+        6623
+      ]
+    },
+    {
+      "id": "T5_03",
+      "tier": 5,
+      "fn_name": "t5_03_horner_quartic",
+      "params": [
+        "%x"
+      ],
+      "spec_english": "Compute the degree-4 polynomial 2 * x^4 + 3 * x^3 + 5 * x^2 + 7 * x + 11 for a 64-bit signed integer x.",
+      "reference_ssa": "fn t5_03_horner_quartic(%x: i64) -> i64 {\n  %x2 = i64.mul %x, %x\n  %p0 = i64.mul %x, 2\n  %p1 = i64.add %p0, 3\n  %q0 = i64.mul %x, 5\n  %q1 = i64.add %q0, 7\n  %h0 = i64.mul %p1, %x2\n  %h1 = i64.add %h0, %q1\n  %h2 = i64.mul %h1, %x\n  %out = i64.add %h2, 11\n  ret %out\n}\n",
+      "ref_op_count": 9,
+      "ref_depth": 6,
+      "ref_bpe_tokens_est": 176,
+      "test_inputs": [
+        [
+          0
+        ],
+        [
+          -1
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          -7
+        ],
+        [
+          13
+        ],
+        [
+          63
+        ],
+        [
+          64
+        ],
+        [
+          65
+        ],
+        [
+          255
+        ],
+        [
+          -256
+        ],
+        [
+          1024
+        ]
+      ],
+      "expected_outputs": [
+        11,
+        8,
+        28,
+        101,
+        3980,
+        64660,
+        32276360,
+        34361803,
+        36546716,
+        8506572296,
+        8539928843,
+        2202249731083
+      ]
+    },
+    {
+      "id": "T5_04",
+      "tier": 5,
+      "fn_name": "t5_04_multistage_bitmixer4",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "Let s = (((a XOR b) * 31) logically shifted right by 16) AND 255 and t = ((d AND 255) * 13) << 4; compute (11 * s + t) XOR (c XOR a).",
+      "reference_ssa": "fn t5_04_multistage_bitmixer4(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %t0 = i64.xor %a, %b\n  %t1 = i64.mul %t0, 31\n  %t2 = i64.shr %t1, 16\n  %s0 = i64.and %t2, 255\n  %t3 = i64.mul %s0, 11\n  %t4 = i64.and %d, 255\n  %t5 = i64.mul %t4, 13\n  %t6 = i64.shl %t5, 4\n  %t7 = i64.add %t3, %t6\n  %t8 = i64.xor %c, %a\n  %out = i64.xor %t7, %t8\n  ret %out\n}\n",
+      "ref_op_count": 11,
+      "ref_depth": 7,
+      "ref_bpe_tokens_est": 231,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          65536,
+          1,
+          2,
+          3
+        ],
+        [
+          197121,
+          5,
+          7,
+          11
+        ],
+        [
+          -1,
+          3,
+          5,
+          7
+        ],
+        [
+          63,
+          64,
+          65,
+          255
+        ],
+        [
+          255,
+          -1,
+          13,
+          17
+        ],
+        [
+          65793,
+          -7,
+          19,
+          -23
+        ],
+        [
+          16777215,
+          2,
+          3,
+          4
+        ],
+        [
+          4210752,
+          11,
+          -13,
+          29
+        ],
+        [
+          1048576,
+          64,
+          63,
+          65
+        ],
+        [
+          -65536,
+          255,
+          254,
+          256
+        ],
+        [
+          9876543,
+          -31,
+          47,
+          1024
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        66503,
+        200425,
+        -4257,
+        53070,
+        6199,
+        116706,
+        16773577,
+        -4218962,
+        1064735,
+        -63147,
+        9878608
+      ]
+    },
+    {
+      "id": "T5_05",
+      "tier": 5,
+      "fn_name": "t5_05_cubic_bivar_reuse",
+      "params": [
+        "%x",
+        "%y",
+        "%z"
+      ],
+      "spec_english": "Let u = 3 * x + y; compute ((u^2 + 5 * z) * (u + 7)) XOR (z << 4) for 64-bit signed integers x, y, and z.",
+      "reference_ssa": "fn t5_05_cubic_bivar_reuse(%x: i64, %y: i64, %z: i64) -> i64 {\n  %t0 = i64.mul %x, 3\n  %u0 = i64.add %t0, %y\n  %t1 = i64.mul %u0, %u0\n  %t2 = i64.mul %z, 5\n  %v0 = i64.add %t1, %t2\n  %t3 = i64.add %u0, 7\n  %t4 = i64.mul %v0, %t3\n  %t5 = i64.shl %z, 4\n  %out = i64.xor %t4, %t5\n  ret %out\n}\n",
+      "ref_op_count": 9,
+      "ref_depth": 6,
+      "ref_bpe_tokens_est": 192,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        464,
+        43,
+        31,
+        16727848,
+        17235968,
+        7708432,
+        1066667570,
+        -6021544,
+        -375969,
+        2805704171,
+        -39557156960
+      ]
+    },
+    {
+      "id": "T5_06",
+      "tier": 5,
+      "fn_name": "t5_06_mat2_disc_mix",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "For the 2x2 integer matrix [[a, b], [c, d]], compute its characteristic discriminant (a + d)^2 - 4 * (a * d - b * c) plus 7 * (b + c).",
+      "reference_ssa": "fn t5_06_mat2_disc_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %tr = i64.add %a, %d\n  %t0 = i64.mul %tr, %tr\n  %t1 = i64.mul %a, %d\n  %t2 = i64.mul %b, %c\n  %dt = i64.sub %t1, %t2\n  %t3 = i64.mul %dt, 4\n  %t4 = i64.sub %t0, %t3\n  %t5 = i64.add %b, %c\n  %t6 = i64.mul %t5, 7\n  %out = i64.add %t4, %t6\n  ret %out\n}\n",
+      "ref_op_count": 10,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 217,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        68,
+        72,
+        -40,
+        254,
+        17544,
+        71482,
+        523766,
+        19194,
+        -1882,
+        557778,
+        29766
+      ]
+    },
+    {
+      "id": "T5_07",
+      "tier": 5,
+      "fn_name": "t5_07_clamp_quad_mix",
+      "params": [
+        "%x",
+        "%y",
+        "%z"
+      ],
+      "spec_english": "For 64-bit signed integers x, y, z: return (-x) * y + z if x < 0, return (x - 64) * z + y if x > 64, and otherwise return (x * y) XOR z.",
+      "reference_ssa": "fn t5_07_clamp_quad_mix(%x: i64, %y: i64, %z: i64) -> i64 {\n  %c0 = i64.lt %x, 0\n  %out = if %c0 {\n    %n0 = i64.neg %x\n    %t0 = i64.mul %n0, %y\n    %r0 = i64.add %t0, %z\n    yield %r0\n  } else {\n    %c1 = i64.lt 64, %x\n    %in0 = if %c1 {\n      %t1 = i64.sub %x, 64\n      %t2 = i64.mul %t1, %z\n      %r1 = i64.add %t2, %y\n      yield %r1\n    } else {\n      %t3 = i64.mul %x, %y\n      %r2 = i64.xor %t3, %z\n      yield %r2\n    }\n    yield %in0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 12,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 275,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        1,
+        4,
+        88,
+        3969,
+        4096,
+        253,
+        49150,
+        2112,
+        -408,
+        32576,
+        -92787
+      ]
+    },
+    {
+      "id": "T5_08",
+      "tier": 5,
+      "fn_name": "t5_08_nested_eq_lt_dispatch",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "For 64-bit signed integers a, b, c, d: return 13 * (c + d) if a == b, return (b - a) * c + d if a < b, and otherwise return (a - b) * d + c.",
+      "reference_ssa": "fn t5_08_nested_eq_lt_dispatch(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %c0 = i64.eq %a, %b\n  %out = if %c0 {\n    %t0 = i64.add %c, %d\n    %r0 = i64.mul %t0, 13\n    yield %r0\n  } else {\n    %c1 = i64.lt %a, %b\n    %in0 = if %c1 {\n      %t1 = i64.sub %b, %a\n      %t2 = i64.mul %t1, %c\n      %r1 = i64.add %t2, %d\n      yield %r1\n    } else {\n      %t3 = i64.sub %a, %b\n      %t4 = i64.mul %t3, %d\n      %r2 = i64.add %t4, %c\n      yield %r2\n    }\n    yield %in0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 12,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 290,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        7,
+        156,
+        104,
+        -107,
+        127,
+        3328,
+        1,
+        5935,
+        2401,
+        129985,
+        28681
+      ]
+    },
+    {
+      "id": "T5_09",
+      "tier": 5,
+      "fn_name": "t5_09_bit_unpack_weighted4",
+      "params": [
+        "%w",
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Extract bytes b0 = w AND 255, b1 = (w logically shifted right by 8) AND 255, b2 = (w logically shifted right by 16) AND 255; compute (b0 * a + b1 * b + b2 * c) XOR (b0 << 4).",
+      "reference_ssa": "fn t5_09_bit_unpack_weighted4(%w: i64, %a: i64, %b: i64, %c: i64) -> i64 {\n  %b0 = i64.and %w, 255\n  %s1 = i64.shr %w, 8\n  %b1 = i64.and %s1, 255\n  %s2 = i64.shr %w, 16\n  %b2 = i64.and %s2, 255\n  %p0 = i64.mul %b0, %a\n  %p1 = i64.mul %b1, %b\n  %t0 = i64.add %p0, %p1\n  %p2 = i64.mul %b2, %c\n  %t1 = i64.add %t0, %p2\n  %t2 = i64.shl %b0, 4\n  %out = i64.xor %t1, %t2\n  ret %out\n}\n",
+      "ref_op_count": 12,
+      "ref_depth": 6,
+      "ref_bpe_tokens_est": 249,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          65536,
+          1,
+          2,
+          3
+        ],
+        [
+          197121,
+          5,
+          7,
+          11
+        ],
+        [
+          -1,
+          3,
+          5,
+          7
+        ],
+        [
+          63,
+          64,
+          65,
+          255
+        ],
+        [
+          255,
+          -1,
+          13,
+          17
+        ],
+        [
+          65793,
+          -7,
+          19,
+          -23
+        ],
+        [
+          16777215,
+          2,
+          3,
+          4
+        ],
+        [
+          4210752,
+          11,
+          -13,
+          29
+        ],
+        [
+          1048576,
+          64,
+          63,
+          65
+        ],
+        [
+          -65536,
+          255,
+          254,
+          256
+        ],
+        [
+          9876543,
+          -31,
+          47,
+          1024
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        3,
+        36,
+        257,
+        3120,
+        -3855,
+        -27,
+        1799,
+        704,
+        1040,
+        65280,
+        160411
+      ]
+    },
+    {
+      "id": "T5_10",
+      "tier": 5,
+      "fn_name": "t5_10_feistel_2round4",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "Let r1 = (b + ((13 * (a XOR 31)) AND 1024)) XOR c and k2 = 11 * (d AND 255) + 16; compute (r1 + k2) XOR (5 * a).",
+      "reference_ssa": "fn t5_10_feistel_2round4(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %t0 = i64.xor %a, 31\n  %t1 = i64.mul %t0, 13\n  %k1 = i64.and %t1, 1024\n  %t2 = i64.add %b, %k1\n  %r1 = i64.xor %t2, %c\n  %t3 = i64.and %d, 255\n  %t4 = i64.mul %t3, 11\n  %k2 = i64.add %t4, 16\n  %t5 = i64.add %r1, %k2\n  %t6 = i64.mul %a, 5\n  %out = i64.xor %t5, %t6\n  ret %out\n}\n",
+      "ref_op_count": 11,
+      "ref_depth": 7,
+      "ref_bpe_tokens_est": 231,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        16,
+        56,
+        -1108,
+        160,
+        818,
+        896,
+        1434,
+        1762,
+        -4044,
+        524,
+        -432,
+        -2590
+      ]
+    },
+    {
+      "id": "T5_11",
+      "tier": 5,
+      "fn_name": "t5_11_poly_dag_reuse3",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Let s = a + b, d = a - b, and p = s * d; compute (((p + 3 * c) * (s + 5)) - d * c) XOR (p AND 255).",
+      "reference_ssa": "fn t5_11_poly_dag_reuse3(%a: i64, %b: i64, %c: i64) -> i64 {\n  %s0 = i64.add %a, %b\n  %d0 = i64.sub %a, %b\n  %p0 = i64.mul %s0, %d0\n  %t0 = i64.mul %c, 3\n  %t1 = i64.add %p0, %t0\n  %t2 = i64.add %s0, 5\n  %q0 = i64.mul %t1, %t2\n  %t3 = i64.mul %d0, %c\n  %t4 = i64.sub %q0, %t3\n  %t5 = i64.and %p0, 255\n  %out = i64.xor %t4, %t5\n  ret %out\n}\n",
+      "ref_op_count": 11,
+      "ref_depth": 6,
+      "ref_bpe_tokens_est": 227,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        206,
+        45,
+        -1359,
+        9168,
+        0,
+        322006,
+        655879,
+        -205899,
+        -32895,
+        95639111,
+        1276800428
+      ]
+    },
+    {
+      "id": "T5_12",
+      "tier": 5,
+      "fn_name": "t5_12_abs_sum_branch3",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Compute (5 * (|a - b| + |b - c|)) XOR (a + c) for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t5_12_abs_sum_branch3(%a: i64, %b: i64, %c: i64) -> i64 {\n  %c0 = i64.lt %a, %b\n  %m0 = if %c0 {\n    %d0 = i64.sub %b, %a\n    yield %d0\n  } else {\n    %d1 = i64.sub %a, %b\n    yield %d1\n  }\n  %c1 = i64.lt %b, %c\n  %m1 = if %c1 {\n    %d2 = i64.sub %c, %b\n    yield %d2\n  } else {\n    %d3 = i64.sub %b, %c\n    yield %d3\n  }\n  %t0 = i64.add %m0, %m1\n  %t1 = i64.mul %t0, 5\n  %t2 = i64.add %a, %c\n  %out = i64.xor %t1, %t2\n  ret %out\n}\n",
+      "ref_op_count": 12,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 282,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        14,
+        26,
+        -190,
+        138,
+        256,
+        1812,
+        496,
+        5760,
+        -1458,
+        4644,
+        5754
+      ]
+    },
+    {
+      "id": "T5_13",
+      "tier": 5,
+      "fn_name": "t5_13_clamp_then_poly",
+      "params": [
+        "%x",
+        "%y"
+      ],
+      "spec_english": "Let t be x clamped to [0, 64]; compute (t^2 + 7 * t + 3 * y) XOR 255 for 64-bit signed integers x and y.",
+      "reference_ssa": "fn t5_13_clamp_then_poly(%x: i64, %y: i64) -> i64 {\n  %c0 = i64.lt %x, 0\n  %cl = if %c0 {\n    yield 0\n  } else {\n    %c1 = i64.lt 64, %x\n    %in0 = if %c1 {\n      yield 64\n    } else {\n      yield %x\n    }\n    yield %in0\n  }\n  %t0 = i64.mul %cl, %cl\n  %t1 = i64.mul %cl, 7\n  %t2 = i64.add %t0, %t1\n  %t3 = i64.mul %y, 3\n  %t4 = i64.add %t2, %t3\n  %out = i64.xor %t4, 255\n  ret %out\n}\n",
+      "ref_op_count": 10,
+      "ref_depth": 7,
+      "ref_bpe_tokens_est": 235,
+      "test_inputs": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          -7,
+          -13
+        ],
+        [
+          63,
+          64
+        ],
+        [
+          64,
+          65
+        ],
+        [
+          255,
+          254
+        ],
+        [
+          -64,
+          255
+        ],
+        [
+          256,
+          -128
+        ],
+        [
+          1024,
+          513
+        ]
+      ],
+      "expected_outputs": [
+        255,
+        247,
+        252,
+        252,
+        216,
+        -218,
+        4357,
+        4732,
+        5189,
+        514,
+        4287,
+        5948
+      ]
+    },
+    {
+      "id": "T5_14",
+      "tier": 5,
+      "fn_name": "t5_14_affine_hash_chain4",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "Let h1 = (31 * a) XOR b and h2 = (13 * h1 + c) XOR (d << 3); compute (h2 AND 1024) + 7 * (h1 AND 255) + (d AND 255).",
+      "reference_ssa": "fn t5_14_affine_hash_chain4(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %t0 = i64.mul %a, 31\n  %h1 = i64.xor %t0, %b\n  %t1 = i64.mul %h1, 13\n  %t2 = i64.add %t1, %c\n  %t3 = i64.shl %d, 3\n  %h2 = i64.xor %t2, %t3\n  %m2 = i64.and %h2, 1024\n  %m1 = i64.and %h1, 255\n  %p1 = i64.mul %m1, 7\n  %md = i64.and %d, 255\n  %s1 = i64.add %p1, %md\n  %out = i64.add %m2, %s1\n  ret %out\n}\n",
+      "ref_op_count": 12,
+      "ref_depth": 7,
+      "ref_bpe_tokens_est": 248,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        207,
+        217,
+        1565,
+        747,
+        2661,
+        897,
+        218,
+        2607,
+        2693,
+        903,
+        2629
+      ]
+    },
+    {
+      "id": "T5_15",
+      "tier": 5,
+      "fn_name": "t5_15_trichotomy_affine3",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "For 64-bit signed integers a, b, c: return ((b - a) << 3) + c if a < b, return (11 * a) XOR c if a == b, and otherwise return 5 * (a - b) + c.",
+      "reference_ssa": "fn t5_15_trichotomy_affine3(%a: i64, %b: i64, %c: i64) -> i64 {\n  %c0 = i64.lt %a, %b\n  %out = if %c0 {\n    %d0 = i64.sub %b, %a\n    %s0 = i64.shl %d0, 3\n    %r0 = i64.add %s0, %c\n    yield %r0\n  } else {\n    %c1 = i64.eq %a, %b\n    %in0 = if %c1 {\n      %p1 = i64.mul %a, 11\n      %r1 = i64.xor %p1, %c\n      yield %r1\n    } else {\n      %d2 = i64.sub %a, %b\n      %p2 = i64.mul %d2, 5\n      %r2 = i64.add %p2, %c\n      yield %r2\n    }\n    yield %in0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 12,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 280,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        11,
+        -16,
+        157,
+        73,
+        704,
+        590,
+        261,
+        1672,
+        -48,
+        3273,
+        3358
+      ]
+    },
+    {
+      "id": "T5_16",
+      "tier": 5,
+      "fn_name": "t5_16_bilinear_branch4",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "Let s1 = a + b and s2 = c + d; return (s2 - s1) * (a + c) + 11 if s1 < s2, otherwise return (s1 - s2) * (b + d) - 7.",
+      "reference_ssa": "fn t5_16_bilinear_branch4(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %s1 = i64.add %a, %b\n  %s2 = i64.add %c, %d\n  %c0 = i64.lt %s1, %s2\n  %out = if %c0 {\n    %d0 = i64.sub %s2, %s1\n    %t0 = i64.add %a, %c\n    %p0 = i64.mul %d0, %t0\n    %r0 = i64.add %p0, 11\n    yield %r0\n  } else {\n    %d1 = i64.sub %s1, %s2\n    %t1 = i64.add %b, %d\n    %p1 = i64.mul %d1, %t1\n    %r1 = i64.sub %p1, 7\n    yield %r1\n  }\n  ret %out\n}\n",
+      "ref_op_count": 12,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 270,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        -7,
+        27,
+        67,
+        101,
+        -37,
+        -7,
+        40843,
+        -515,
+        5543,
+        6159,
+        111179,
+        -6167
+      ]
+    },
+    {
+      "id": "T5_17",
+      "tier": 5,
+      "fn_name": "t5_17_dot4_skew_mix",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "Let u = a * b + c * d and v = a * c - b * d; compute 3 * (u + v) + ((u XOR v) AND 255).",
+      "reference_ssa": "fn t5_17_dot4_skew_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %t0 = i64.mul %a, %b\n  %t1 = i64.mul %c, %d\n  %u0 = i64.add %t0, %t1\n  %t2 = i64.mul %a, %c\n  %t3 = i64.mul %b, %d\n  %v0 = i64.sub %t2, %t3\n  %t4 = i64.add %u0, %v0\n  %t5 = i64.mul %t4, 3\n  %t6 = i64.xor %u0, %v0\n  %t7 = i64.and %t6, 255\n  %out = i64.add %t5, %t7\n  ret %out\n}\n",
+      "ref_op_count": 11,
+      "ref_depth": 5,
+      "ref_bpe_tokens_est": 234,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        272,
+        152,
+        -104,
+        -1208,
+        24568,
+        61948,
+        388620,
+        -25532,
+        12480,
+        -539136,
+        -51720
+      ]
+    },
+    {
+      "id": "T5_18",
+      "tier": 5,
+      "fn_name": "t5_18_nested_bit_branch3",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Let m = (a XOR b) AND 255; return (m << 4) + c if m < 64, return a + b if m == 255, and otherwise return (13 * m - c) XOR 31.",
+      "reference_ssa": "fn t5_18_nested_bit_branch3(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.xor %a, %b\n  %m0 = i64.and %t0, 255\n  %c0 = i64.lt %m0, 64\n  %out = if %c0 {\n    %t1 = i64.shl %m0, 4\n    %r0 = i64.add %t1, %c\n    yield %r0\n  } else {\n    %c1 = i64.eq %m0, 255\n    %in0 = if %c1 {\n      %r1 = i64.add %a, %b\n      yield %r1\n    } else {\n      %t2 = i64.mul %m0, 13\n      %t3 = i64.sub %t2, %c\n      %r2 = i64.xor %t3, 31\n      yield %r2\n    }\n    yield %in0\n  }\n  ret %out\n}\n",
+      "ref_op_count": 12,
+      "ref_depth": 7,
+      "ref_bpe_tokens_est": 277,
+      "test_inputs": [
+        [
+          0,
+          0,
+          5
+        ],
+        [
+          10,
+          15,
+          -3
+        ],
+        [
+          64,
+          65,
+          13
+        ],
+        [
+          255,
+          0,
+          7
+        ],
+        [
+          170,
+          85,
+          -11
+        ],
+        [
+          1024,
+          1279,
+          64
+        ],
+        [
+          64,
+          0,
+          19
+        ],
+        [
+          254,
+          0,
+          -255
+        ],
+        [
+          -1,
+          64,
+          1024
+        ],
+        [
+          128,
+          3,
+          255
+        ],
+        [
+          1000,
+          300,
+          -77
+        ],
+        [
+          63,
+          255,
+          0
+        ]
+      ],
+      "expected_outputs": [
+        5,
+        77,
+        29,
+        255,
+        255,
+        2303,
+        818,
+        3578,
+        1452,
+        1463,
+        2654,
+        2527
+      ]
+    },
+    {
+      "id": "T5_19",
+      "tier": 5,
+      "fn_name": "t5_19_cubic_cross_reuse3",
+      "params": [
+        "%a",
+        "%b",
+        "%c"
+      ],
+      "spec_english": "Let s = a + b + c; compute 5 * (s^2 - a * b - b * c) + (s XOR 64) for 64-bit signed integers a, b, and c.",
+      "reference_ssa": "fn t5_19_cubic_cross_reuse3(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t0 = i64.add %a, %b\n  %s0 = i64.add %t0, %c\n  %t1 = i64.mul %a, %b\n  %t2 = i64.mul %b, %c\n  %t3 = i64.add %t1, %t2\n  %t4 = i64.mul %s0, %s0\n  %t5 = i64.sub %t4, %t3\n  %t6 = i64.mul %t5, 5\n  %t7 = i64.xor %s0, 64\n  %out = i64.add %t6, %t7\n  ret %out\n}\n",
+      "ref_op_count": 10,
+      "ref_depth": 6,
+      "ref_bpe_tokens_est": 211,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          -1,
+          -1,
+          5
+        ],
+        [
+          -7,
+          13,
+          -3
+        ],
+        [
+          63,
+          64,
+          65
+        ],
+        [
+          64,
+          64,
+          0
+        ],
+        [
+          65,
+          -2,
+          255
+        ],
+        [
+          255,
+          254,
+          256
+        ],
+        [
+          -64,
+          17,
+          1024
+        ],
+        [
+          19,
+          19,
+          -255
+        ],
+        [
+          512,
+          -128,
+          73
+        ],
+        [
+          1024,
+          333,
+          -97
+        ]
+      ],
+      "expected_outputs": [
+        64,
+        210,
+        132,
+        762,
+        143488,
+        61632,
+        509202,
+        2277856,
+        4691958,
+        257712,
+        1419038,
+        6395741
+      ]
+    },
+    {
+      "id": "T5_20",
+      "tier": 5,
+      "fn_name": "t5_20_four_var_feistel_branch",
+      "params": [
+        "%a",
+        "%b",
+        "%c",
+        "%d"
+      ],
+      "spec_english": "Let k = (11 * a + b) AND 255; return ((k << 3) + d) XOR a if c < d, otherwise return (7 * k + c) XOR b.",
+      "reference_ssa": "fn t5_20_four_var_feistel_branch(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %t0 = i64.mul %a, 11\n  %t1 = i64.add %t0, %b\n  %k0 = i64.and %t1, 255\n  %c0 = i64.lt %c, %d\n  %out = if %c0 {\n    %t2 = i64.shl %k0, 3\n    %t3 = i64.add %t2, %d\n    %r0 = i64.xor %t3, %a\n    yield %r0\n  } else {\n    %t4 = i64.mul %k0, 7\n    %t5 = i64.add %t4, %c\n    %r1 = i64.xor %t5, %b\n    yield %r1\n  }\n  ret %out\n}\n",
+      "ref_op_count": 11,
+      "ref_depth": 7,
+      "ref_bpe_tokens_est": 252,
+      "test_inputs": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          -1,
+          -1,
+          5,
+          7
+        ],
+        [
+          7,
+          7,
+          -3,
+          11
+        ],
+        [
+          -5,
+          13,
+          -7,
+          19
+        ],
+        [
+          63,
+          64,
+          65,
+          62
+        ],
+        [
+          64,
+          64,
+          255,
+          1
+        ],
+        [
+          255,
+          254,
+          256,
+          -255
+        ],
+        [
+          -64,
+          128,
+          31,
+          -17
+        ],
+        [
+          17,
+          -23,
+          41,
+          59
+        ],
+        [
+          256,
+          129,
+          -63,
+          1024
+        ],
+        [
+          513,
+          -257,
+          191,
+          37
+        ]
+      ],
+      "expected_outputs": [
+        0,
+        109,
+        -1960,
+        684,
+        -1736,
+        1716,
+        191,
+        1883,
+        1503,
+        1354,
+        2312,
+        -6
+      ]
+    }
+  ]
+}
