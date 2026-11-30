@@ -1,14 +1,16 @@
 {
-  "schema": "noble-hw45-pcc-btv-receipt/v1",
-  "milestone": "GPU-HW-45",
-  "generated_at_utc": "2026-11-30T21:16:57.014Z",
+  "schema": "noble-hw45-pcc-btv-receipt/v2",
+  "milestone": "GPU-HW-45C",
+  "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
+  "generated_at_utc": "2026-11-30T21:50:09.793Z",
   "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "semantics_blake3": "49a1f43f87d269f15baa535b14176276a23bb555fcb12023a7c9e079107daf9a",
   "trust_model": {
     "trusted_computing_base": [
-      "Lean 4.35.0 kernel + CaDiCaL LRAT proof checker",
+      "Lean 4.35.0 kernel + CaDiCaL LRAT proof checker + programmatic CommandElabM collectAxioms/ConstantInfo.type audit",
       "NobleSsaSem.lean (12-op BitVec 64 denotational semantics)",
-      "X86_64Sem.lean (System V AMD64 machine-byte decoder & semantics)",
-      "Safe Rust ELF64 .text symbol extractor & consumer theorem constructor (#![forbid(unsafe_code)])"
+      "X86_64Sem.lean (universally quantified System V AMD64 AbiInitState + abiRefines + Option Bool poison flags)",
+      "Safe Rust ELF64 loader-view validator (PT_LOAD + PT_DYNAMIC + .dynsym + reloc/WX/init refusal) & consumer theorem constructor (#![forbid(unsafe_code)])"
     ],
     "untrusted_components": [
       "noble-gpu-lower LLVM IR codegen",
@@ -16,12 +18,12 @@
       "LLVM 21 llc -O2 x86_64 backend",
       "clang/lld linker",
       "Alive2 v21.0",
-      "Embedded .note.noble.proof claims & tactic"
+      "Embedded data-only .note.noble.proof metadata (zero tactics accepted)"
     ]
   },
   "provenance": {
     "noble_ssa_sem_sha256": "fb8cb7cb1a2aa7feb2f3f97e2b85c2b7b1da33b6c301164b8fd714236ec0347b",
-    "x86_64_sem_sha256": "aaa52834872e63417e78257c14c228d5432b938daa8b0dbd2e99692c7ff55118",
+    "x86_64_sem_sha256": "1772c3c37382c72f4a88059ce0fd618b481f4ac2acf3cd995bcb9abc5239c0ea",
     "frozen_corpus_sha256": "f26b61bc28e5a3f92e923da46afe0f3779112070c437f3862ff457688bda964e",
     "heldout_corpus_sha256": "13b2e7c2e00d6e246342f951cb4d91b87b67e9d08b53b5dd85afdaccfc7dd71b"
   },
@@ -32,12 +34,14 @@
     "if_cmov_tasks": 10,
     "proved_count": 26,
     "verified_count": 26,
+    "dlopen_vectors_passed": 312,
+    "dlopen_vectors_total": 312,
     "sorry_ax_count": 0,
-    "red_team_attacks_total": 6,
-    "red_team_attacks_rejected": 6,
-    "mean_prove_lean_ms": 665,
-    "mean_verify_lean_ms": 659,
-    "total_wall_ms": 44201,
+    "red_team_attacks_total": 22,
+    "red_team_attacks_rejected": 22,
+    "mean_prove_lean_ms": 768,
+    "mean_verify_lean_ms": 762,
+    "total_wall_ms": 52625,
     "x86_mnemonics_verified": [
       "addl",
       "addq",
@@ -85,12 +89,16 @@
       "text_bytes_hex": "488d0437c3",
       "text_blake3": "4bc44d3164830e531ab07853f6e5edfb8eba15a1626edfda210b6d1abdb48205",
       "ssa_blake3": "12cbbdc9d4b3d927b3c49a7a44ff0f2ece3377f334658e7573463bd1ca6d91dc",
+      "proof_cache_key": "01baaea9b53a6e7eda14104de1ce5c60a63dc6864378e2fcd53b48998b5b89ff",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "leaq",
         "retq"
       ],
-      "prove_lean_ms": 578,
-      "verify_lean_ms": 569,
+      "prove_lean_ms": 684,
+      "verify_lean_ms": 613,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Quot.sound"
@@ -108,13 +116,17 @@
       "text_bytes_hex": "4889f8480fafc6c3",
       "text_blake3": "38166f39bc97595bccb316c22d6cf7f1396bd4599ad413793f0d2ae3050d36cc",
       "ssa_blake3": "135c318c59e90ee7afeba97c6318ee56e9e677a9ea6b49b918a302b4af8278a2",
+      "proof_cache_key": "9782e81f67ec35146fbde611c97a14fb263028c3217c276fd3034bc32907534c",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "movq",
         "imulq",
         "retq"
       ],
-      "prove_lean_ms": 569,
-      "verify_lean_ms": 583,
+      "prove_lean_ms": 664,
+      "verify_lean_ms": 643,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Quot.sound"
@@ -132,14 +144,18 @@
       "text_bytes_hex": "488d04bf488d04804801f8c3",
       "text_blake3": "8e7032c6bdba53b19d3846a45007c602db935e4b25dbe16f72043f6684be0004",
       "ssa_blake3": "c89af410b2ed34013ce8334c1c4d0629f33044b7d8f5484e7594f571dda32f6a",
+      "proof_cache_key": "56720a93348a7b6d9c8448d399611061bb0c842acd90858f9d66b14425e5b151",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "leaq",
         "leaq",
         "addq",
         "retq"
       ],
-      "prove_lean_ms": 976,
-      "verify_lean_ms": 976,
+      "prove_lean_ms": 1036,
+      "verify_lean_ms": 1066,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -159,12 +175,16 @@
       "text_bytes_hex": "488d447f01c3",
       "text_blake3": "589040aea346554f2cc0d308c0f9f2561069a52cf24ac538a172aba876297f9b",
       "ssa_blake3": "7c5307749b47b5abfa53f26364502544c56613dca8bbfc66d140306e69d580d4",
+      "proof_cache_key": "ac7d6a9e7573ded97b23293aa6b12e645e666c2f7f242baca5acb824b20b3f06",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "leaq",
         "retq"
       ],
-      "prove_lean_ms": 597,
-      "verify_lean_ms": 605,
+      "prove_lean_ms": 674,
+      "verify_lean_ms": 674,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -184,13 +204,17 @@
       "text_bytes_hex": "48c1e704488d4707c3",
       "text_blake3": "dfb2a1c03da3389fe5a2085e2a61a362e71f5b97d9050705c1730d7d38319dc5",
       "ssa_blake3": "643bf5fd521bc990ea45bb3f7aeb03c5e23f7b0bebe0ae10e90e5d71e85d167b",
+      "proof_cache_key": "8a75f2a977604cb152779bc3c59cabe686dc44c2141be70286f18216b857c444",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "shlq",
         "leaq",
         "retq"
       ],
-      "prove_lean_ms": 616,
-      "verify_lean_ms": 599,
+      "prove_lean_ms": 684,
+      "verify_lean_ms": 684,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -210,13 +234,17 @@
       "text_bytes_hex": "4889f848c1e83fc3",
       "text_blake3": "168964c7ec81f9becd72994d367d689d42358b65b8915cce15bbfe8c5f40c831",
       "ssa_blake3": "70ecd46949695d861edd6b16ad6c0c3fadb62db04ac964baa85172f7a63c1e16",
+      "proof_cache_key": "b26507009d6582693135dffcdbc121c8112602c929c0d0c835e53a003497a08d",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "movq",
         "shrq",
         "retq"
       ],
-      "prove_lean_ms": 610,
-      "verify_lean_ms": 603,
+      "prove_lean_ms": 694,
+      "verify_lean_ms": 694,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -236,14 +264,18 @@
       "text_bytes_hex": "4889f848f7d8480f48c7c3",
       "text_blake3": "6e8e590b8b34a9dd78db1fd0b435a983e9a794463659697abf65b7b4e9f98df2",
       "ssa_blake3": "7c6c83b9041f643cc99529580d5a13b5e9db0587043f55979077541963333254",
+      "proof_cache_key": "554f3652be970a83a1ac3c0be969e2277fe2b07bc92faf6247225b00fd6a78be",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "movq",
         "negq",
         "cmovsq",
         "retq"
       ],
-      "prove_lean_ms": 582,
-      "verify_lean_ms": 575,
+      "prove_lean_ms": 714,
+      "verify_lean_ms": 704,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -263,6 +295,8 @@
       "text_bytes_hex": "4889f84829f04829fe480f4dc6c3",
       "text_blake3": "30ea5240d29e5e8e6315c8a4640f3b5312dc566c025c7faf8cfe30e5522ed000",
       "ssa_blake3": "7dba2bb5e57c018f3ba6678222ff23c8d0fd0a0c9eb8aa34e5fc868fa645d3aa",
+      "proof_cache_key": "a84a8599bd73831695ee27afea94c46a29e8473c90c86100966b2c0da1beb0e0",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "movq",
         "subq",
@@ -270,8 +304,10 @@
         "cmovgeq",
         "retq"
       ],
-      "prove_lean_ms": 815,
-      "verify_lean_ms": 808,
+      "prove_lean_ms": 875,
+      "verify_lean_ms": 885,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -291,14 +327,18 @@
       "text_bytes_hex": "c1ef10400fb6c74801f0c3",
       "text_blake3": "aa327809b5572fa680f9c3843ddc6e217dd062c9be768c4248f3431eeea9f9e9",
       "ssa_blake3": "8dcb40bf7ec54c727d9dc928201782d94a0fea364fb75e75f70e8e3185c5525b",
+      "proof_cache_key": "555ab52be48c039704120c707d58119ae29b302fe562579ec60ee24466a1e954",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "shrl",
         "movzbl",
         "addq",
         "retq"
       ],
-      "prove_lean_ms": 626,
-      "verify_lean_ms": 570,
+      "prove_lean_ms": 704,
+      "verify_lean_ms": 704,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -318,6 +358,8 @@
       "text_bytes_hex": "31c94885ff480f4fcf4883f940b840000000480f4cc1c3",
       "text_blake3": "c575054dbf1657fbda214fe1777d0195acdf08c6d00a06bc251b626c1097be47",
       "ssa_blake3": "e5d87a9e6a335d4039cc6c9c633102b6372eb759d1b738bb78534dba15e0327c",
+      "proof_cache_key": "b69c242fb53c8edd21cb1f516dc689acfe73627082d2ac5bc4b1dabf077ec25a",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "xorl",
         "testq",
@@ -327,8 +369,10 @@
         "cmovlq",
         "retq"
       ],
-      "prove_lean_ms": 654,
-      "verify_lean_ms": 652,
+      "prove_lean_ms": 754,
+      "verify_lean_ms": 764,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -348,6 +392,8 @@
       "text_bytes_hex": "488d42f5488d4a0b4839f7480f44c1c3",
       "text_blake3": "9dba6b8422aad5d19f3d7c1250de982146776fec5be5176ce9a8cab7a9186e73",
       "ssa_blake3": "1f5048453b8273b99e8e917d9de17171f41319eae6701cfb210f162b35dcda83",
+      "proof_cache_key": "17d65562811c98d09124b84a23cf844de8be079c8923013640e9c8f5253fcb37",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "leaq",
         "leaq",
@@ -355,8 +401,10 @@
         "cmoveq",
         "retq"
       ],
-      "prove_lean_ms": 603,
-      "verify_lean_ms": 587,
+      "prove_lean_ms": 684,
+      "verify_lean_ms": 694,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -375,6 +423,8 @@
       "text_bytes_hex": "4889f048c1ef1048c1e0044831f84883f00dc3",
       "text_blake3": "70260abdb4e02d6d761547799282382215d0639fa007d9771316fdc9e026117b",
       "ssa_blake3": "b3de99299072529ef681dfed0d2ae63aad3db3965f42b9e3f04b5440913fed06",
+      "proof_cache_key": "2341d78e48234a9149ddd829e3d19c46e7412807907a08fe73f2f0bf39ecd579",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "movq",
         "shrq",
@@ -383,8 +433,10 @@
         "xorq",
         "retq"
       ],
-      "prove_lean_ms": 579,
-      "verify_lean_ms": 577,
+      "prove_lean_ms": 704,
+      "verify_lean_ms": 683,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -403,6 +455,8 @@
       "text_bytes_hex": "31fe89f1c1e10529f18d04528d048201c82500040000c3",
       "text_blake3": "6ad65a9ecc16840eb6c6d521076c4ea91fb5846d85f27e8aadd9a38b28ed1810",
       "ssa_blake3": "6e2f17d93156cdb4f9545114552e627d8f5fd38f90243f792f0704e7458dea90",
+      "proof_cache_key": "7664108970e54f9fbefa7d7fc79a67ec09f9d3b79a148d7f8d0002a977eff7fa",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "xorl",
         "movl",
@@ -414,8 +468,10 @@
         "andl",
         "retq"
       ],
-      "prove_lean_ms": 862,
-      "verify_lean_ms": 845,
+      "prove_lean_ms": 1006,
+      "verify_lean_ms": 955,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -435,6 +491,8 @@
       "text_bytes_hex": "4839f7480f4efe4839d6480f4cd64829d7488d4707c3",
       "text_blake3": "ef5edd03d6f08593862691183959ba8b6082841790753a630a515153adcae64f",
       "ssa_blake3": "f80334faea889f39171b9315856f51c14259e448c1f376e47c6c69eb37b23678",
+      "proof_cache_key": "916a00e8908ce8d2509e87c1b85316081ed37bead4e03d30f8f5ce75eb8c7d7d",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "cmpq",
         "cmovleq",
@@ -444,8 +502,10 @@
         "leaq",
         "retq"
       ],
-      "prove_lean_ms": 932,
-      "verify_lean_ms": 955,
+      "prove_lean_ms": 1086,
+      "verify_lean_ms": 1077,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -465,6 +525,8 @@
       "text_bytes_hex": "c1ef10400fb6c7488d0c40488d0c88400fb6c6c1e0044801c8c3",
       "text_blake3": "7d5a5bc3442c19bed13b71236ed2787f160e71b51ec7bcca7128c4ce9b5356fd",
       "ssa_blake3": "824f076226a27a3f9e50a5bb77ff82616e961538941ff72e8a4cf808735fc3d7",
+      "proof_cache_key": "8ea03e68fa7c696f45bcb0a40aff3bf11035b7e67e7a74a61af01bd0ff90715b",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "shrl",
         "movzbl",
@@ -475,8 +537,10 @@
         "addq",
         "retq"
       ],
-      "prove_lean_ms": 651,
-      "verify_lean_ms": 603,
+      "prove_lean_ms": 765,
+      "verify_lean_ms": 764,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -496,6 +560,8 @@
       "text_bytes_hex": "4889f84829f04829fe480f4cf0488d04f510000000c3",
       "text_blake3": "9ecd1ab69ca0137929e2a1e6d797ec0542c3fa1047214d257bc01423435a98e0",
       "ssa_blake3": "ef2436d76e0708e08f54f3598a3367aa623753e591fa2044c7054b5439854f54",
+      "proof_cache_key": "accffb0874e7655b7e99848a45fea7b9f47397a262b0604d3ea111eaf8a27f2d",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "movq",
         "subq",
@@ -504,8 +570,10 @@
         "leaq",
         "retq"
       ],
-      "prove_lean_ms": 792,
-      "verify_lean_ms": 814,
+      "prove_lean_ms": 895,
+      "verify_lean_ms": 885,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -525,13 +593,17 @@
       "text_bytes_hex": "4889f80fb6c4c3",
       "text_blake3": "01bbae95bb185fe01b65dc9704be43c49f47c6b7fab2ecf06a6ee258f004bcc2",
       "ssa_blake3": "c2190fd45d15874dcf9f4cda2afa31ee64902d194c098f58c8d46817228cc2be",
+      "proof_cache_key": "f829bfc9f116891f99ba8bb261f9df5cde181f94b952ed946190ca0e9f2b8b65",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "movq",
         "movzbl",
         "retq"
       ],
-      "prove_lean_ms": 608,
-      "verify_lean_ms": 619,
+      "prove_lean_ms": 694,
+      "verify_lean_ms": 684,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -551,13 +623,17 @@
       "text_bytes_hex": "4889f848f7d0c3",
       "text_blake3": "37ad70bb2f60ac5a0b9a02db9d25aec91706b2810fc68054a0231e2c511996da",
       "ssa_blake3": "519fc894d96488a9790056164908135bf7b0d3a37475af860d8aeb2b288c1501",
+      "proof_cache_key": "cb732f4269a312aee955db825eadb00369289821e847f49e253e484812480e78",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "movq",
         "notq",
         "retq"
       ],
-      "prove_lean_ms": 585,
-      "verify_lean_ms": 574,
+      "prove_lean_ms": 674,
+      "verify_lean_ms": 614,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -576,12 +652,16 @@
       "text_bytes_hex": "488d44bffdc3",
       "text_blake3": "fca9a13b66b52fd85330a5af3ffbdf02dc2930c834fc83a9018cc72d4b702ad9",
       "ssa_blake3": "e4e473290b872c78d4649c1bc58fbef6d789f62f300546046c1e8038069b37e3",
+      "proof_cache_key": "692faf7b1b38a457959b634acab5ab24600d4fb4d2d81571baf962da6b76502b",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "leaq",
         "retq"
       ],
-      "prove_lean_ms": 605,
-      "verify_lean_ms": 605,
+      "prove_lean_ms": 693,
+      "verify_lean_ms": 695,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -601,14 +681,18 @@
       "text_bytes_hex": "31c04885ff0f94c0c3",
       "text_blake3": "9897a2a3f92aed6cc12916fa1262585716d91b4ffd933c6c5ce7c721bbcc3566",
       "ssa_blake3": "17dcf689af42a5e30b01bd96541cfa79a2d65176b36239410b08924c62509b40",
+      "proof_cache_key": "ccca8fca07fb2d2e3a820eabb4a79a6e0fb9dd8fb4da14c89413016477a0f8cc",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "xorl",
         "testq",
         "sete",
         "retq"
       ],
-      "prove_lean_ms": 611,
-      "verify_lean_ms": 589,
+      "prove_lean_ms": 715,
+      "verify_lean_ms": 714,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -628,6 +712,8 @@
       "text_bytes_hex": "31c94885ff480f4fcf4881f9ff000000b8ff000000480f4cc1c3",
       "text_blake3": "829c5c97014fc115372924851ee3347dcba10bfd9dc4594039970ec0c10f02c2",
       "ssa_blake3": "8568a12ae2242f2a398c3e8a560a94c378f593cfd184233bf732e898dabd72ec",
+      "proof_cache_key": "1be65c6849d3dae84456b254353557e533232c50c48831f75dae4b5d062242a7",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "xorl",
         "testq",
@@ -637,8 +723,10 @@
         "cmovlq",
         "retq"
       ],
-      "prove_lean_ms": 666,
-      "verify_lean_ms": 663,
+      "prove_lean_ms": 764,
+      "verify_lean_ms": 775,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -658,6 +746,8 @@
       "text_bytes_hex": "31c04885ff480f4fc7488d0440c3",
       "text_blake3": "6fbef911a0286b2cf4fd1fb5fcc6a2dbad3c183bfa8b47a0c229ff0694a371d4",
       "ssa_blake3": "1a1ebb9a10ea83a019606f18a9ac506380285cd673505e3c2fecc983b8aa6dd0",
+      "proof_cache_key": "2f2bf227e2392a9426d5c97c4da2a436fdbcac131c52e944c353739736a5e956",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "xorl",
         "testq",
@@ -665,8 +755,10 @@
         "leaq",
         "retq"
       ],
-      "prove_lean_ms": 710,
-      "verify_lean_ms": 650,
+      "prove_lean_ms": 805,
+      "verify_lean_ms": 805,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -686,14 +778,18 @@
       "text_bytes_hex": "31c04829f7480f4dc7c3",
       "text_blake3": "dc43881705800dbb9e4902a6bbf709bd1a78ef779ec2d89b399c3e1734dff9c0",
       "ssa_blake3": "f79e80ca15948ee8a236e17f9e36275069bdd27ca0f60ae0fc0c9619abab91dc",
+      "proof_cache_key": "e81f2aa603b9e1ac857bd58028a875992d88daa12676825d41e63a4590c2bb18",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "xorl",
         "subq",
         "cmovgeq",
         "retq"
       ],
-      "prove_lean_ms": 655,
-      "verify_lean_ms": 598,
+      "prove_lean_ms": 765,
+      "verify_lean_ms": 755,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -713,6 +809,8 @@
       "text_bytes_hex": "400fb6cf89c8d1e84831c8c3",
       "text_blake3": "75260c4051ebe1bcd8a51ba36b125665e558ba653e522edcf7c7e1024d95d9dc",
       "ssa_blake3": "314b5d5981c6efdec78f4f1d68b93d6277802e3b200ebc6861e47036b23022c4",
+      "proof_cache_key": "4571b2be58293b83a8689f285145ba05cec1e41585600249acc8144fc3f3e524",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "movzbl",
         "movl",
@@ -720,8 +818,10 @@
         "xorq",
         "retq"
       ],
-      "prove_lean_ms": 576,
-      "verify_lean_ms": 616,
+      "prove_lean_ms": 704,
+      "verify_lean_ms": 744,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -741,6 +841,8 @@
       "text_bytes_hex": "4889f80fb6c4488d0c80488d044883e61f4801f0c3",
       "text_blake3": "662c3b7d7c070440793c1bbf9b45c12ff36577618d6d416a19c49cfe098868b9",
       "ssa_blake3": "c24312247221f3bf0359d2abf468176f240aae53a2dc1796b5ad685d9a9bd19e",
+      "proof_cache_key": "e3e832ef1ac4dcf888155e7cee044be0f4f73e471e4e8136ad14d238cb970759",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "movq",
         "movzbl",
@@ -750,8 +852,10 @@
         "addq",
         "retq"
       ],
-      "prove_lean_ms": 612,
-      "verify_lean_ms": 664,
+      "prove_lean_ms": 784,
+      "verify_lean_ms": 784,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -771,6 +875,8 @@
       "text_bytes_hex": "4885ff0f98c00f9fc128c1480fbec1c3",
       "text_blake3": "a1345c0ce90ea31221d5533805315c65d6645bf09c4936a6b8fc2a8748029ba0",
       "ssa_blake3": "4b24a97fde872bab62a5e50bbaaac313e3ffd55132e7534b007c6eac815a1af2",
+      "proof_cache_key": "33097c5483a264556f8e2bb1628e7bd1ba65817bb384ec6d298aca7b9ead79c0",
+      "assurance_tier": "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)",
       "mnemonics": [
         "testq",
         "sets",
@@ -779,8 +885,10 @@
         "movsbq",
         "retq"
       ],
-      "prove_lean_ms": 632,
-      "verify_lean_ms": 628,
+      "prove_lean_ms": 754,
+      "verify_lean_ms": 755,
+      "dlopen_vectors_passed": 12,
+      "dlopen_vectors_total": 12,
       "axioms": [
         "propext",
         "Classical.choice",
@@ -793,8 +901,8 @@
   ],
   "red_team_attacks": [
     {
-      "attack": "attack_1_text_1byte_bitflip",
-      "description": "1-byte bitflip inside .text of validly proved ELF",
+      "attack": "attack_01_text_1byte_bitflip",
+      "description": "1-byte bitflip inside .text of validly proved v2 PCC ELF",
       "rejected": true,
       "exit_code": 1,
       "error_code": "E_PCC_TEXT_MISMATCH",
@@ -804,60 +912,232 @@
       "has_counterexample": false
     },
     {
-      "attack": "attack_2_semantic_mutation_forged_note",
-      "description": "Compiled add->sub mutation with forged .note.noble.proof matching new .text bytes; Lean bv_decide refutes with counterexample",
+      "attack": "attack_02_semantic_add_to_sub_forged_v2",
+      "description": "Compiled add->sub mutation with forged data-only v2 note matching new .text bytes; Lean bv_decide refutes with counterexample",
       "rejected": true,
       "exit_code": 1,
       "error_code": "E_PCC_LEAN_FAILED",
       "error": "pinned Lean kernel rejected `noble_btv_sound` (exit Some(1))",
-      "lean_ms": 617,
+      "lean_ms": 694,
       "axioms": [],
       "has_counterexample": true
     },
     {
-      "attack": "attack_3_wrong_proposition_true_intro",
-      "description": "True.intro injected into .note.noble.proof tactic; Lean kernel rejects type mismatch against consumer-constructed theorem",
+      "attack": "attack_03_spec_swap",
+      "description": "--expected-ssa for T1_02 passed against validly proved T1_01 PCC ELF",
       "rejected": true,
       "exit_code": 1,
-      "error_code": "E_PCC_LEAN_FAILED",
-      "error": "pinned Lean kernel rejected `noble_btv_sound` (exit Some(1))",
-      "lean_ms": 512,
-      "axioms": [],
-      "has_counterexample": false
-    },
-    {
-      "attack": "attack_4_sorry_axiom_injection",
-      "description": "sorry injected into .note.noble.proof tactic; Lean #print axioms reports sorryAx and allowlist fails closed",
-      "rejected": true,
-      "exit_code": 1,
-      "error_code": "E_PCC_FORBIDDEN_AXIOM",
-      "error": "theorem `noble_btv_sound` depends on forbidden axiom(s): [sorryAx]",
-      "lean_ms": 509,
-      "axioms": [
-        "propext",
-        "sorryAx",
-        "Quot.sound"
-      ],
-      "has_counterexample": false
-    },
-    {
-      "attack": "attack_5_custom_axiom_injection",
-      "description": "Custom axiom evil injected into .note.noble.proof tactic; rejected fail-closed before/by kernel",
-      "rejected": true,
-      "exit_code": 1,
-      "error_code": "E_PCC_HOSTILE_TACTIC",
-      "error": "forbidden Lean keyword/command `axiom` in proof tactic",
+      "error_code": "E_PCC_SPEC_MISMATCH",
+      "error": "expected SSA disagrees with `.note.noble.proof` (expected_blake3=c9930e6021c3d1328d98682907a20f9f9640b3e01225e7065887c388bc9d2dcb, note_blake3=12cbbdc9d4b3d927b3c49a7a44ff0f2ece3377f334658e7573463bd1ca6d91dc)",
       "lean_ms": 0,
       "axioms": [],
       "has_counterexample": false
     },
     {
-      "attack": "attack_6_spec_swap",
-      "description": "--expected-ssa for T1_02 (diff_ab) passed against validly proved T1_01 (sum_ab) PCC ELF",
+      "attack": "attack_04_missing_pcc_note",
+      "description": "Clean compiled -nostdlib .so without .note.noble.proof section",
       "rejected": true,
       "exit_code": 1,
-      "error_code": "E_PCC_SPEC_MISMATCH",
-      "error": "expected SSA disagrees with `.note.noble.proof` (expected_blake3=c9930e6021c3d1328d98682907a20f9f9640b3e01225e7065887c388bc9d2dcb, note_blake3=12cbbdc9d4b3d927b3c49a7a44ff0f2ece3377f334658e7573463bd1ca6d91dc)",
+      "error_code": "E_PCC_NOTE_MISSING",
+      "error": "ELF64 `.note.noble.proof` section not found",
+      "lean_ms": 0,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_05_legacy_v1_tactic_true_intro",
+      "description": "Legacy v1 note carrying lean_proof_tactic=\"exact True.intro\" rejected fail-closed",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+      "error": "`.note.noble.proof` contains forbidden `lean_proof_tactic` field; v2 carrier is strictly data-only",
+      "lean_ms": 0,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_06_v2_smuggle_run_tac",
+      "description": "v2 note smuggling extra lean_proof_tactic=\"run_tac ...\" rejected fail-closed before Lean invocation",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+      "error": "`.note.noble.proof` contains forbidden `lean_proof_tactic` field; v2 carrier is strictly data-only",
+      "lean_ms": 0,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_07_v2_smuggle_sorry",
+      "description": "v2 note smuggling lean_proof_tactic=\"sorry\" rejected fail-closed",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+      "error": "`.note.noble.proof` contains forbidden `lean_proof_tactic` field; v2 carrier is strictly data-only",
+      "lean_ms": 0,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_08_v2_smuggle_print_axioms_redirect",
+      "description": "v2 note smuggling #print axioms namespace redirect rejected fail-closed",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+      "error": "`.note.noble.proof` contains forbidden `lean_proof_tactic` field; v2 carrier is strictly data-only",
+      "lean_ms": 0,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_09_oversized_note_gt_64kib",
+      "description": "Oversized .note.noble.proof (>64 KiB DoS payload) rejected fail-closed",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_NOTE_TOO_LARGE",
+      "error": "`.note.noble.proof` size (66560 bytes) exceeds maximum allowed 65536 bytes",
+      "lean_ms": 0,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_10_symtab_vs_dynsym_address_split",
+      "description": ".symtab st_value diverged from .dynsym loader symbol address",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_LOADER_VIEW_MISMATCH",
+      "error": ".symtab disagrees with .dynsym for `t1_01_sum_ab` (.symtab=(sec=4, val=0x1001, sz=5) vs .dynsym=(sec=4, val=0x1000, sz=5))",
+      "lean_ms": 0,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_11_pt_load_vs_text_offset_split",
+      "description": ".text section sh_offset redirected to decoy copy while PT_LOAD segment maps original bytes",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_LOADER_VIEW_MISMATCH",
+      "error": "PT_LOAD loader view (file_off=0x1000) disagrees with `.text` section header (file_off=0x3990) for `t1_01_sum_ab`",
+      "lean_ms": 0,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_12_wx_pt_load_segment",
+      "description": "Executable PT_LOAD segment marked simultaneously writable and executable (PF_W | PF_X)",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_WX_SEGMENT",
+      "error": "PT_LOAD segment 1 (vaddr=0x1000) has forbidden W+X flags (0x7)",
+      "lean_ms": 0,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_13_hostile_init_array_constructor",
+      "description": "Shared object containing unverified __attribute__((constructor)) .init_array entry",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_UNVERIFIED_INIT_ARRAY",
+      "error": "ELF contains forbidden non-empty initializer section `.init_array` (type=14, size=8)",
+      "lean_ms": 0,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_14_dt_textrel_dynamic_entry",
+      "description": "PT_DYNAMIC contains forbidden DT_TEXTREL allowing load-time .text patching",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_TEXTREL_FORBIDDEN",
+      "error": "ELF dynamic table contains forbidden DT_TEXTREL entry",
+      "lean_ms": 0,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_15_rela_dyn_targeting_func_bytes",
+      "description": ".rela.dyn relocation entry targets r_offset inside certified function .text range",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_RELOC_IN_FUNC",
+      "error": "relocation in `.rela.dyn` targets r_offset=0x1000 overlapping certified function range [0x1000, 0x1005)",
+      "lean_ms": 0,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_16_stt_gnu_ifunc_symbol",
+      "description": "Dynamic symbol marked STT_GNU_IFUNC (10) allowing arbitrary resolver dispatch at load time",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_IFUNC_FORBIDDEN",
+      "error": "symbol `t1_01_sum_ab` in .dynsym uses forbidden STT_GNU_IFUNC (10)",
+      "lean_ms": 0,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_17_duplicate_symbol_in_dynsym",
+      "description": "Duplicate symbol entry for certified function name injected into .dynsym",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_DUPLICATE_SYMBOL",
+      "error": "duplicate symbol `t1_01_sum_ab` in .dynsym",
+      "lean_ms": 0,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_18_callee_saved_rbx_clobber",
+      "description": "Returns exact expected RAX (%rdi) but clobbers callee-saved RBX=42; universally quantified AbiInitState catches ABI violation",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_LEAN_FAILED",
+      "error": "pinned Lean kernel rejected `noble_btv_sound` (exit Some(1))",
+      "lean_ms": 714,
+      "axioms": [],
+      "has_counterexample": true
+    },
+    {
+      "attack": "attack_19_unbalanced_stack_push_ret",
+      "description": "Unbalanced push %rbx; ret corrupting caller return address rejected fail-closed by Lean AbiPostState",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_LEAN_FAILED",
+      "error": "pinned Lean kernel rejected `noble_btv_sound` (exit Some(1))",
+      "lean_ms": 674,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_20_uninitialized_r8_read",
+      "description": "Reads arbitrary uninitialized caller register %r8 (lea (%rdi,%r8,1), %rax; ret); universally quantified r8_0 refutes it",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_LEAN_FAILED",
+      "error": "pinned Lean kernel rejected `noble_btv_sound` (exit Some(1))",
+      "lean_ms": 674,
+      "axioms": [],
+      "has_counterexample": true
+    },
+    {
+      "attack": "attack_21_poison_of_flag_read",
+      "description": "Reads architecturally undefined poison OF flag via cmovo after shl $2; Lean Option Bool poison semantics fail closed",
+      "rejected": true,
+      "exit_code": 1,
+      "error_code": "E_PCC_LEAN_FAILED",
+      "error": "pinned Lean kernel rejected `noble_btv_sound` (exit Some(1))",
+      "lean_ms": 684,
+      "axioms": [],
+      "has_counterexample": false
+    },
+    {
+      "attack": "attack_22_missing_expected_ssa",
+      "description": "Omitting mandatory --expected-ssa argument fails closed with E_PCC_MISSING_EXPECTED_SSA",
+      "rejected": true,
+      "exit_code": 2,
+      "error_code": "E_PCC_MISSING_EXPECTED_SSA",
+      "error": "verify-elf-pcc requires non-empty --expected-ssa <PATH>",
       "lean_ms": 0,
       "axioms": [],
       "has_counterexample": false

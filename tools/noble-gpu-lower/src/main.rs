@@ -1473,7 +1473,7 @@ fn main() {
             _ => {
                 println!(
                     "{}",
-                    serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-elf-pcc requires --expected-ssa <PATH>"})
+                    serde_json::json!({"status":"rejected","verified":false,"error_code":"E_PCC_MISSING_EXPECTED_SSA","error":"verify-elf-pcc requires non-empty --expected-ssa <PATH>"})
                 );
                 std::process::exit(2);
             }
