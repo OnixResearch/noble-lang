@@ -2084,10 +2084,33 @@ pub fn run_check_cli(args: &CheckCliArgs) -> Result<(Value, bool), String> {
             verified.push(res);
         }
 
+        let mut per_function = BTreeMap::new();
+        for res in &verified {
+            if let (Some(name), Some(out)) = (
+                res.get("fn_name").and_then(Value::as_str),
+                res.get("outcome").and_then(Value::as_str),
+            ) {
+                per_function.insert(name.to_string(), out.to_string());
+            }
+        }
+        for name in &skipped_loops {
+            per_function.insert(name.clone(), "skipped_loop".to_string());
+        }
+
+        let scope = if !verified.is_empty() && skipped_loops.is_empty() {
+            "complete"
+        } else if !verified.is_empty() {
+            "partial"
+        } else {
+            "none"
+        };
+
         let outcome = if !alive2_ok {
             "unsound"
-        } else if !verified.is_empty() {
+        } else if !verified.is_empty() && skipped_loops.is_empty() {
             "sound"
+        } else if !verified.is_empty() {
+            "partial_sound"
         } else {
             "skipped_loops_only"
         };
@@ -2095,6 +2118,8 @@ pub fn run_check_cli(args: &CheckCliArgs) -> Result<(Value, bool), String> {
         alive2_json = json!({
             "status": if alive2_ok { "ok" } else { "error" },
             "outcome": outcome,
+            "scope": scope,
+            "per_function": per_function,
             "verified_functions": verified,
             "skipped_loop_functions": skipped_loops,
         });

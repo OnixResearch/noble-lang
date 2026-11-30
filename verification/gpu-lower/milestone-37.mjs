@@ -577,7 +577,9 @@ fn bad_alias_caller(buf %b0) -> i64 {
     );
     assert(
       checkJson.alive2?.status === 'ok' &&
-        checkJson.alive2?.outcome === 'sound' &&
+        checkJson.alive2?.outcome === 'partial_sound' &&
+        checkJson.alive2?.scope === 'partial' &&
+        checkJson.alive2?.per_function?.validate_stream === 'skipped_loop' &&
         checkJson.alive2?.verified_functions?.length === 3 &&
         checkJson.alive2?.skipped_loop_functions?.includes('validate_stream'),
       `unexpected check --verify-alive2 payload: ${JSON.stringify(checkJson.alive2)}`

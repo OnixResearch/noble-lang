@@ -1717,6 +1717,9 @@ void check_wkv7(int64_t B, int64_t T, const float* s0, const float* w, const flo
       ['GPU-HW-39', 'verification/gpu-lower/milestone-39.mjs', []],
       ['GPU-HW-40', 'verification/gpu-lower/milestone-40.mjs', []],
       ['GPU-HW-41', 'verification/gpu-lower/milestone-41-ab30.mjs', ['--verify-refs-only']],
+      ['GPU-HW-42A', 'verification/gpu-lower/milestone-42a-cert-nan.mjs', []],
+      ['GPU-HW-42B', 'verification/gpu-lower/milestone-42b-ffi-elf.mjs', []],
+      ['GPU-HW-42C', 'verification/gpu-lower/milestone-42c-neutral-ablation.mjs', []],
     ]) {
       const mRes = runCmd('bun', [path.join(repoRoot, script), ...extraArgs], {
         env: {
