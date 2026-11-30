@@ -16,6 +16,7 @@ pub mod lower_mlir;
 pub mod lower_mlx;
 pub mod lower_noble_native;
 pub mod lower_rwkv7_1b5;
+pub mod lower_rwkv7_1b5_fast;
 pub mod lower_rwkv7_layer;
 pub mod lower_wkv7_scan;
 pub mod nssa_module;

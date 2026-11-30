@@ -25,6 +25,7 @@ use noble_gpu_lower::lower_noble_native::{
     lower_noble_module_to_native_llvm, lower_noble_to_native_llvm_with_buffers, parse_noble_module,
 };
 use noble_gpu_lower::lower_rwkv7_1b5::build_rwkv7_1b5_artifact;
+use noble_gpu_lower::lower_rwkv7_1b5_fast::build_rwkv7_1b5_fast_artifact;
 use noble_gpu_lower::lower_rwkv7_layer::{emit_rwkv7_layer_bundle, Rwkv7LayerConfig};
 use noble_gpu_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
 use noble_gpu_lower::nssa_module::{lower_nssa_module_to_llvm, run_build_nssa, BuildNssaArgs};
@@ -110,6 +111,7 @@ enum LowerRequest {
     },
     LowerRwkv71b5,
     EmitRwkv7Constrained,
+    LowerRwkv71b5Fast,
 }
 
 const fn default_seed() -> u64 {
@@ -353,6 +355,10 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
         }
         LowerRequest::EmitRwkv7Constrained => {
             let art = build_rwkv7_constrained_artifact();
+            serde_json::to_value(art).map_err(|e| e.to_string())
+        }
+        LowerRequest::LowerRwkv71b5Fast => {
+            let art = build_rwkv7_1b5_fast_artifact();
             serde_json::to_value(art).map_err(|e| e.to_string())
         }
     }
@@ -672,6 +678,65 @@ fn main() {
                 "ptx_blake3": art.ptx_blake3,
                 "runner_c_blake3": art.runner_c_blake3,
                 "kernel_names": art.kernel_names,
+            }))
+            .unwrap_or_default()
+        );
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("lower-rwkv7-1b5-fast") {
+        let rest = &args[2..];
+        let out_dir = match cli_arg_val(rest, "--out-dir") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error":"lower-rwkv7-1b5-fast requires --out-dir <DIR>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            println!(
+                "{}",
+                serde_json::json!({"status":"error","error": e.to_string()})
+            );
+            std::process::exit(1);
+        }
+        let art = build_rwkv7_1b5_fast_artifact();
+        let ptx_path = out_dir.join("rwkv7_1b5_fast_noble.ptx");
+        let runner_path = out_dir.join("rwkv7_1b5_fast_runner.c");
+        let metal_kernel_path = out_dir.join("rwkv7_1b5_kernels.metal");
+        let metal_py_path = out_dir.join("rwkv7_1b5_metal.py");
+        if let Err(e) = std::fs::write(&ptx_path, &art.ptx_source)
+            .and_then(|()| std::fs::write(&runner_path, &art.runner_c_source))
+            .and_then(|()| std::fs::write(&metal_kernel_path, &art.metal_kernel_source))
+            .and_then(|()| std::fs::write(&metal_py_path, &art.metal_py_source))
+        {
+            println!(
+                "{}",
+                serde_json::json!({"status":"error","error": e.to_string()})
+            );
+            std::process::exit(1);
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "ok",
+                "model_name": art.model_name,
+                "num_layers": art.num_layers,
+                "hidden_size": art.hidden_size,
+                "num_heads": art.num_heads,
+                "head_dim": art.head_dim,
+                "ffn_size": art.ffn_size,
+                "vocab_size": art.vocab_size,
+                "ptx_path": ptx_path.display().to_string(),
+                "runner_c_path": runner_path.display().to_string(),
+                "metal_kernel_path": metal_kernel_path.display().to_string(),
+                "metal_py_path": metal_py_path.display().to_string(),
+                "ptx_blake3": art.ptx_blake3,
+                "metal_blake3": art.metal_blake3,
+                "kernel_names": art.kernel_names,
+                "metal_kernel_names": art.metal_kernel_names,
             }))
             .unwrap_or_default()
         );
