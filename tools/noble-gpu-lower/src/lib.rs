@@ -5,6 +5,7 @@
 //! - Tier 1 `compiler-lab` 128-vector differential replay bundles & live C11 `-O0`/`-O2` parity verification.
 
 pub mod affine_check;
+pub mod build_ffi;
 pub mod certify;
 pub mod equiv;
 pub mod ir;

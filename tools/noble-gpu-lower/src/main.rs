@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use noble_gpu_lower::affine_check::{
     audit_lowered_llvm_provenance, check_noble_buffer_linearity, AffineProofCertificate,
 };
+use noble_gpu_lower::build_ffi::{run_build_ffi, BuildFfiArgs};
 use noble_gpu_lower::certify::{
     run_build_native, run_certify_kernel, run_unified_certify, BuildNativeArgs, CertifyArgs,
 };
@@ -430,6 +431,43 @@ fn main() {
             workspace,
         };
         match run_build_native(&bargs) {
+            Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+            Err(e) => {
+                println!("{}", serde_json::json!({"status": "error", "error": e}));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("build-ffi") {
+        let rest = &args[2..];
+        let nssa_path = match rest.first().filter(|s| !s.starts_with("--")) {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error":"build-ffi requires <INPUT.nssa>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let out_dir = match cli_arg_val(rest, "--out-dir") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error":"build-ffi requires --out-dir <DIR>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let lib_name = cli_arg_val(rest, "--lib-name");
+        let fargs = BuildFfiArgs {
+            nssa_path,
+            out_dir,
+            lib_name,
+        };
+        match run_build_ffi(&fargs) {
             Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
             Err(e) => {
                 println!("{}", serde_json::json!({"status": "error", "error": e}));
