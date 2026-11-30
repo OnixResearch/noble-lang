@@ -32,6 +32,13 @@ pub struct NssaStructSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct NssaEnumSummary {
+    pub name: String,
+    pub variants: Vec<(String, Option<String>)>,
+    pub line: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NssaFunctionSummary {
     pub name: String,
     pub num_buffers: usize,
@@ -47,6 +54,8 @@ pub struct NssaModuleArtifacts {
     pub source_filename: String,
     pub entry_name: String,
     pub structs: Vec<NssaStructSummary>,
+    #[serde(default)]
+    pub enums: Vec<NssaEnumSummary>,
     pub functions: Vec<NssaFunctionSummary>,
     pub raw_source_blake3: String,
     pub debug_dwarf: bool,
@@ -102,6 +111,15 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
                 i += 2;
                 continue;
             }
+            if i + 1 < bytes.len() && &code[i..i + 2] == "::" {
+                toks.push(Tok {
+                    text: "::".into(),
+                    line: line_no,
+                    col,
+                });
+                i += 2;
+                continue;
+            }
             if matches!(ch, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';') {
                 toks.push(Tok {
                     text: ch.to_string(),
@@ -138,6 +156,28 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
 // AST
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufKind {
+    Word64,
+    Byte8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElemKind {
+    I64,
+    F64,
+    U8,
+}
+
+impl ElemKind {
+    fn buf_kind(self) -> BufKind {
+        match self {
+            ElemKind::I64 | ElemKind::F64 => BufKind::Word64,
+            ElemKind::U8 => BufKind::Byte8,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NssaTy {
     I64,
@@ -145,6 +185,7 @@ enum NssaTy {
     Sum,
     Pair(Box<NssaTy>, Box<NssaTy>),
     Struct(String),
+    Enum(String),
 }
 
 impl NssaTy {
@@ -155,6 +196,7 @@ impl NssaTy {
             NssaTy::Sum => "sum".into(),
             NssaTy::Pair(a, b) => format!("pair({},{})", a.display_name(), b.display_name()),
             NssaTy::Struct(s) => s.clone(),
+            NssaTy::Enum(e) => e.clone(),
         }
     }
 
@@ -163,6 +205,7 @@ impl NssaTy {
             NssaTy::I64 => Ok("i64".into()),
             NssaTy::F64 => Ok("double".into()),
             NssaTy::Struct(name) => Ok(format!("%struct.{name}")),
+            NssaTy::Enum(name) => Ok(format!("%enum.{name}")),
             other => Err(format!(
                 "E_TYPE_MISMATCH: type `{}` cannot be passed directly in LLVM ABI",
                 other.display_name()
@@ -176,6 +219,30 @@ struct StructDef {
     name: String,
     fields: Vec<(String, NssaTy)>,
     line: u32,
+}
+
+#[derive(Clone, Debug)]
+struct EnumVariantDef {
+    name: String,
+    tag: i64,
+    payload_ty: Option<NssaTy>,
+}
+
+#[derive(Clone, Debug)]
+struct EnumDef {
+    name: String,
+    variants: Vec<EnumVariantDef>,
+    line: u32,
+}
+
+#[derive(Clone, Debug)]
+struct MatchArm {
+    loc: Loc,
+    enum_name: String,
+    variant: String,
+    bind_var: Option<String>,
+    body: Vec<SpannedStmt>,
+    yield_op: Operand,
 }
 
 #[derive(Clone, Debug)]
@@ -219,39 +286,52 @@ enum StmtKind {
         src: String,
         field: String,
     },
+    EnumNew {
+        dst: String,
+        enum_name: String,
+        variant: String,
+        payload: Option<Operand>,
+    },
+    Match {
+        dst: String,
+        scrutinee: String,
+        arms: Vec<MatchArm>,
+    },
     SliceView {
         dst: String,
         source: String,
         offset: Operand,
         len: Operand,
+        buf_kind: BufKind,
     },
     SliceLoad {
         dst: String,
         slice: String,
         idx: Operand,
-        is_f64: bool,
+        elem: ElemKind,
     },
     SliceStore {
         slice: String,
         idx: Operand,
         val: Operand,
-        is_f64: bool,
+        elem: ElemKind,
     },
     SliceLen {
         dst: String,
         slice: String,
+        buf_kind: BufKind,
     },
     BufLoad {
         dst: String,
         buf: String,
         idx: Operand,
-        is_f64: bool,
+        elem: ElemKind,
     },
     BufStore {
         buf: String,
         idx: Operand,
         val: Operand,
-        is_f64: bool,
+        elem: ElemKind,
     },
     Unpair {
         left: String,
@@ -291,7 +371,7 @@ enum StmtKind {
 struct FnDef {
     name: String,
     line: u32,
-    buf_params: Vec<String>,
+    buf_params: Vec<(String, BufKind)>,
     value_params: Vec<(String, NssaTy)>,
     ret_ty: NssaTy,
     stmts: Vec<SpannedStmt>,
@@ -301,6 +381,8 @@ struct FnDef {
 struct NssaModule {
     structs: Vec<StructDef>,
     struct_map: BTreeMap<String, StructDef>,
+    enums: Vec<EnumDef>,
+    enum_map: BTreeMap<String, EnumDef>,
     functions: Vec<FnDef>,
 }
 
@@ -313,6 +395,7 @@ struct Parser<'a> {
     pos: usize,
     all_defined_vars: BTreeSet<String>,
     known_structs: BTreeSet<String>,
+    known_enums: BTreeSet<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -386,6 +469,8 @@ impl<'a> Parser<'a> {
             other => {
                 if self.known_structs.contains(other) {
                     Ok(NssaTy::Struct(other.to_string()))
+                } else if self.known_enums.contains(other) {
+                    Ok(NssaTy::Enum(other.to_string()))
                 } else {
                     Err(format!(
                         "E_STRUCT_UNKNOWN (line {}): unknown type `{other}`",
@@ -433,7 +518,7 @@ impl<'a> Parser<'a> {
                 name_tok.line
             ));
         }
-        if !self.known_structs.insert(name.clone()) {
+        if self.known_enums.contains(&name) || !self.known_structs.insert(name.clone()) {
             return Err(format!(
                 "E_STRUCT_REDEF (line {}): struct `{name}` already defined",
                 name_tok.line
@@ -471,6 +556,84 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_enum_def(&mut self) -> Result<EnumDef, String> {
+        let kw = self.expect("enum")?;
+        let name_tok = self.next_tok()?;
+        let name = name_tok.text;
+        if name.starts_with('%') || name == "i64" || name == "f64" {
+            return Err(format!(
+                "E_PARSE_ENUM (line {}): invalid enum name `{name}`",
+                name_tok.line
+            ));
+        }
+        if self.known_structs.contains(&name) || !self.known_enums.insert(name.clone()) {
+            return Err(format!(
+                "E_ENUM_REDEF (line {}): enum `{name}` already defined",
+                name_tok.line
+            ));
+        }
+        self.expect("{")?;
+        let mut variants = Vec::new();
+        let mut seen_variants = BTreeSet::new();
+        while self.peek() != Some("}") {
+            let vtok = self.next_tok()?;
+            if vtok.text.starts_with('%') {
+                return Err(format!(
+                    "E_PARSE_ENUM (line {}): invalid variant name `{}` in enum `{name}`",
+                    vtok.line, vtok.text
+                ));
+            }
+            if !seen_variants.insert(vtok.text.clone()) {
+                return Err(format!(
+                    "E_ENUM_DUP_VARIANT (line {}): duplicate variant `{}` in enum `{name}`",
+                    vtok.line, vtok.text
+                ));
+            }
+            let payload_ty = if self.peek() == Some("(") {
+                self.next()?;
+                if self.peek() == Some(")") {
+                    self.next()?;
+                    None
+                } else {
+                    let pty = self.parse_ty()?;
+                    if pty != NssaTy::I64 {
+                        return Err(format!(
+                            "E_TYPE_MISMATCH (line {}): enum variant `{name}::{}` payload must be `i64`, got `{}`",
+                            vtok.line,
+                            vtok.text,
+                            pty.display_name()
+                        ));
+                    }
+                    self.expect(")")?;
+                    Some(pty)
+                }
+            } else {
+                None
+            };
+            let tag = variants.len() as i64;
+            variants.push(EnumVariantDef {
+                name: vtok.text,
+                tag,
+                payload_ty,
+            });
+            if self.peek() == Some(",") {
+                self.next()?;
+            }
+        }
+        self.expect("}")?;
+        if variants.is_empty() {
+            return Err(format!(
+                "E_ENUM_EMPTY (line {}): enum `{name}` must have at least one variant",
+                kw.line
+            ));
+        }
+        Ok(EnumDef {
+            name,
+            variants,
+            line: kw.line,
+        })
+    }
+
     fn parse_fn_def(&mut self) -> Result<FnDef, String> {
         self.all_defined_vars.clear();
         let kw = self.expect("fn")?;
@@ -479,11 +642,15 @@ impl<'a> Parser<'a> {
         let mut buf_params = Vec::new();
         let mut value_params = Vec::new();
         while self.peek() != Some(")") {
-            if self.peek() == Some("buf") {
-                self.next()?;
+            if self.peek() == Some("buf") || self.peek() == Some("buf.u8") {
+                let kind = if self.next()? == "buf.u8" {
+                    BufKind::Byte8
+                } else {
+                    BufKind::Word64
+                };
                 let btok = self.next_tok()?;
                 self.define_var(&btok.text, btok.line)?;
-                buf_params.push(btok.text);
+                buf_params.push((btok.text, kind));
             } else {
                 let ptok = self.next_tok()?;
                 self.define_var(&ptok.text, ptok.line)?;
@@ -539,8 +706,12 @@ impl<'a> Parser<'a> {
                         kind: StmtKind::Ret(op),
                     });
                 }
-                Some("buf.store") | Some("fbuf.store") => {
-                    let is_f64 = self.next()? == "fbuf.store";
+                Some("buf.store") | Some("fbuf.store") | Some("buf.store.u8") => {
+                    let elem = match self.next()?.as_str() {
+                        "fbuf.store" => ElemKind::F64,
+                        "buf.store.u8" => ElemKind::U8,
+                        _ => ElemKind::I64,
+                    };
                     let buf = self.next()?;
                     self.expect(",")?;
                     let idx = self.parse_operand()?;
@@ -552,12 +723,16 @@ impl<'a> Parser<'a> {
                             buf,
                             idx,
                             val,
-                            is_f64,
+                            elem,
                         },
                     });
                 }
-                Some("slice.store") | Some("fslice.store") => {
-                    let is_f64 = self.next()? == "fslice.store";
+                Some("slice.store") | Some("fslice.store") | Some("slice.store.u8") => {
+                    let elem = match self.next()?.as_str() {
+                        "fslice.store" => ElemKind::F64,
+                        "slice.store.u8" => ElemKind::U8,
+                        _ => ElemKind::I64,
+                    };
                     let slice = self.next()?;
                     self.expect(",")?;
                     let idx = self.parse_operand()?;
@@ -569,7 +744,7 @@ impl<'a> Parser<'a> {
                             slice,
                             idx,
                             val,
-                            is_f64,
+                            elem,
                         },
                     });
                 }
@@ -654,8 +829,97 @@ impl<'a> Parser<'a> {
                                 kind: StmtKind::StructGet { dst, src, field },
                             });
                         }
-                        Some("slice.view") => {
+                        Some("enum.new") => {
                             self.next()?;
+                            let enum_name = self.next()?;
+                            self.expect("::")?;
+                            let variant = self.next()?;
+                            let payload = if self.peek() == Some("(") {
+                                self.next()?;
+                                if self.peek() == Some(")") {
+                                    self.next()?;
+                                    None
+                                } else {
+                                    let p = self.parse_operand()?;
+                                    self.expect(")")?;
+                                    Some(p)
+                                }
+                            } else {
+                                None
+                            };
+                            stmts.push(SpannedStmt {
+                                loc,
+                                kind: StmtKind::EnumNew {
+                                    dst,
+                                    enum_name,
+                                    variant,
+                                    payload,
+                                },
+                            });
+                        }
+                        Some("match") => {
+                            self.next()?;
+                            let scrutinee = self.next()?;
+                            self.expect("{")?;
+                            let mut arms = Vec::new();
+                            let outer_vars = self.all_defined_vars.clone();
+                            loop {
+                                self.skip_semis();
+                                while self.peek() == Some(",") {
+                                    self.next()?;
+                                    self.skip_semis();
+                                }
+                                if self.peek() == Some("}") {
+                                    self.next()?;
+                                    break;
+                                }
+                                let arm_loc = self.peek_loc();
+                                let enum_name = self.next()?;
+                                self.expect("::")?;
+                                let variant = self.next()?;
+                                self.all_defined_vars = outer_vars.clone();
+                                let bind_var = if self.peek() == Some("(") {
+                                    self.next()?;
+                                    if self.peek() == Some(")") {
+                                        self.next()?;
+                                        None
+                                    } else {
+                                        let vtok = self.next_tok()?;
+                                        self.define_var(&vtok.text, vtok.line)?;
+                                        self.expect(")")?;
+                                        Some(vtok.text)
+                                    }
+                                } else {
+                                    None
+                                };
+                                self.expect("=>")?;
+                                let (body, y) = self.parse_block(true)?;
+                                arms.push(MatchArm {
+                                    loc: arm_loc,
+                                    enum_name,
+                                    variant,
+                                    bind_var,
+                                    body,
+                                    yield_op: y
+                                        .ok_or("E_PARSE_YIELD: missing yield in match arm")?,
+                                });
+                            }
+                            self.all_defined_vars = outer_vars;
+                            stmts.push(SpannedStmt {
+                                loc,
+                                kind: StmtKind::Match {
+                                    dst,
+                                    scrutinee,
+                                    arms,
+                                },
+                            });
+                        }
+                        Some("slice.view") | Some("slice.view.u8") => {
+                            let buf_kind = if self.next()? == "slice.view.u8" {
+                                BufKind::Byte8
+                            } else {
+                                BufKind::Word64
+                            };
                             let source = self.next()?;
                             self.expect(",")?;
                             let offset = self.parse_operand()?;
@@ -668,11 +932,16 @@ impl<'a> Parser<'a> {
                                     source,
                                     offset,
                                     len,
+                                    buf_kind,
                                 },
                             });
                         }
-                        Some("slice.load") | Some("fslice.load") => {
-                            let is_f64 = self.next()? == "fslice.load";
+                        Some("slice.load") | Some("fslice.load") | Some("slice.load.u8") => {
+                            let elem = match self.next()?.as_str() {
+                                "fslice.load" => ElemKind::F64,
+                                "slice.load.u8" => ElemKind::U8,
+                                _ => ElemKind::I64,
+                            };
                             let slice = self.next()?;
                             self.expect(",")?;
                             let idx = self.parse_operand()?;
@@ -682,20 +951,32 @@ impl<'a> Parser<'a> {
                                     dst,
                                     slice,
                                     idx,
-                                    is_f64,
+                                    elem,
                                 },
                             });
                         }
-                        Some("slice.len") => {
-                            self.next()?;
+                        Some("slice.len") | Some("slice.len.u8") => {
+                            let buf_kind = if self.next()? == "slice.len.u8" {
+                                BufKind::Byte8
+                            } else {
+                                BufKind::Word64
+                            };
                             let slice = self.next()?;
                             stmts.push(SpannedStmt {
                                 loc,
-                                kind: StmtKind::SliceLen { dst, slice },
+                                kind: StmtKind::SliceLen {
+                                    dst,
+                                    slice,
+                                    buf_kind,
+                                },
                             });
                         }
-                        Some("buf.load") | Some("fbuf.load") => {
-                            let is_f64 = self.next()? == "fbuf.load";
+                        Some("buf.load") | Some("fbuf.load") | Some("buf.load.u8") => {
+                            let elem = match self.next()?.as_str() {
+                                "fbuf.load" => ElemKind::F64,
+                                "buf.load.u8" => ElemKind::U8,
+                                _ => ElemKind::I64,
+                            };
                             let buf = self.next()?;
                             self.expect(",")?;
                             let idx = self.parse_operand()?;
@@ -705,16 +986,19 @@ impl<'a> Parser<'a> {
                                     dst,
                                     buf,
                                     idx,
-                                    is_f64,
+                                    elem,
                                 },
                             });
                         }
                         Some("if") => {
                             self.next()?;
                             let cond = self.parse_operand()?;
+                            let outer_vars = self.all_defined_vars.clone();
                             let (then_body, ty) = self.parse_block(true)?;
                             self.expect("else")?;
+                            self.all_defined_vars = outer_vars.clone();
                             let (else_body, ey) = self.parse_block(true)?;
+                            self.all_defined_vars = outer_vars;
                             stmts.push(SpannedStmt {
                                 loc,
                                 kind: StmtKind::If {
@@ -831,6 +1115,8 @@ impl<'a> Parser<'a> {
     fn parse_module(&mut self) -> Result<NssaModule, String> {
         let mut structs = Vec::new();
         let mut struct_map = BTreeMap::new();
+        let mut enums = Vec::new();
+        let mut enum_map = BTreeMap::new();
         let mut functions = Vec::new();
         let mut seen_fns = BTreeSet::new();
         loop {
@@ -841,6 +1127,11 @@ impl<'a> Parser<'a> {
                     let sdef = self.parse_struct_def()?;
                     struct_map.insert(sdef.name.clone(), sdef.clone());
                     structs.push(sdef);
+                }
+                Some("enum") => {
+                    let edef = self.parse_enum_def()?;
+                    enum_map.insert(edef.name.clone(), edef.clone());
+                    enums.push(edef);
                 }
                 Some("fn") => {
                     let fdef = self.parse_fn_def()?;
@@ -855,7 +1146,7 @@ impl<'a> Parser<'a> {
                 Some(other) => {
                     let loc = self.peek_loc();
                     return Err(format!(
-                        "E_PARSE_TOPLEVEL (line {}): expected `struct` or `fn`, got `{other}`",
+                        "E_PARSE_TOPLEVEL (line {}): expected `struct`, `enum`, or `fn`, got `{other}`",
                         loc.line
                     ));
                 }
@@ -867,6 +1158,8 @@ impl<'a> Parser<'a> {
         Ok(NssaModule {
             structs,
             struct_map,
+            enums,
+            enum_map,
             functions,
         })
     }
@@ -879,6 +1172,7 @@ fn parse_nssa_module(src: &str) -> Result<NssaModule, String> {
         pos: 0,
         all_defined_vars: BTreeSet::new(),
         known_structs: BTreeSet::new(),
+        known_enums: BTreeSet::new(),
     };
     parser.parse_module()
 }
@@ -1065,15 +1359,21 @@ enum SsaVal {
         name: String,
         reg: String,
     },
+    Enum {
+        name: String,
+        reg: String,
+    },
     Slice {
         buf_root: usize,
         base_ptr: String,
         off: String,
         len: String,
+        buf_kind: BufKind,
     },
     Buf {
         buf_root: usize,
         ptr: String,
+        buf_kind: BufKind,
     },
 }
 
@@ -1088,6 +1388,7 @@ impl SsaVal {
                 Box::new(b.value_ty()?),
             )),
             SsaVal::Struct { name, .. } => Ok(NssaTy::Struct(name.clone())),
+            SsaVal::Enum { name, .. } => Ok(NssaTy::Enum(name.clone())),
             SsaVal::Slice { .. } => {
                 Err("E_TYPE_MISMATCH: linear slice is not a copyable value".into())
             }
@@ -1102,8 +1403,9 @@ impl SsaVal {
             SsaVal::I64(r) => Ok(("i64".into(), r.clone())),
             SsaVal::F64(r) => Ok(("double".into(), r.clone())),
             SsaVal::Struct { name, reg } => Ok((format!("%struct.{name}"), reg.clone())),
+            SsaVal::Enum { name, reg } => Ok((format!("%enum.{name}"), reg.clone())),
             other => Err(format!(
-                "E_TYPE_MISMATCH: value `{other:?}` has no direct LLVM scalar/struct ABI representation"
+                "E_TYPE_MISMATCH: value `{other:?}` has no direct LLVM scalar/struct/enum ABI representation"
             )),
         }
     }
@@ -1111,13 +1413,14 @@ impl SsaVal {
 
 #[derive(Clone, Debug)]
 struct FnSig {
-    buf_count: usize,
+    buf_kinds: Vec<BufKind>,
     value_params: Vec<NssaTy>,
     ret_ty: NssaTy,
 }
 
 struct FnEmitter<'a> {
     structs: &'a BTreeMap<String, StructDef>,
+    enums: &'a BTreeMap<String, EnumDef>,
     fn_sigs: &'a BTreeMap<String, FnSig>,
     md: &'a mut MetadataPool,
     scope_id: Option<usize>,
@@ -1133,12 +1436,14 @@ struct FnEmitter<'a> {
 impl<'a> FnEmitter<'a> {
     fn new(
         structs: &'a BTreeMap<String, StructDef>,
+        enums: &'a BTreeMap<String, EnumDef>,
         fn_sigs: &'a BTreeMap<String, FnSig>,
         md: &'a mut MetadataPool,
         scope_id: Option<usize>,
     ) -> Self {
         Self {
             structs,
+            enums,
             fn_sigs,
             md,
             scope_id,
@@ -1215,55 +1520,143 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
-    fn merge_val(&mut self, a: SsaVal, b: SsaVal, ba: &str, bb: &str) -> Result<SsaVal, String> {
-        match (a, b) {
-            (SsaVal::I64(x), SsaVal::I64(y)) => {
+    fn merge_vals(&mut self, incoming: Vec<(SsaVal, String)>) -> Result<SsaVal, String> {
+        if incoming.is_empty() {
+            return Err("E_EMPTY_MERGE: cannot merge zero branches".into());
+        }
+        if incoming.len() == 1 {
+            return Ok(incoming.into_iter().next().unwrap().0);
+        }
+        match &incoming[0].0 {
+            SsaVal::I64(_) => {
+                let mut pairs = Vec::with_capacity(incoming.len());
+                for (val, blk) in incoming {
+                    match val {
+                        SsaVal::I64(r) => pairs.push(format!("[ {r}, %{blk} ]")),
+                        other => {
+                            return Err(format!(
+                                "E_TYPE_MISMATCH: branch yield type mismatch: expected i64, got {other:?}"
+                            ))
+                        }
+                    }
+                }
                 let p = self.fresh("phi_");
-                self.emit_phi(&format!("{p} = phi i64 [ {x}, %{ba} ], [ {y}, %{bb} ]"));
+                self.emit_phi(&format!("{p} = phi i64 {}", pairs.join(", ")));
                 Ok(SsaVal::I64(p))
             }
-            (SsaVal::F64(x), SsaVal::F64(y)) => {
+            SsaVal::F64(_) => {
+                let mut pairs = Vec::with_capacity(incoming.len());
+                for (val, blk) in incoming {
+                    match val {
+                        SsaVal::F64(r) => pairs.push(format!("[ {r}, %{blk} ]")),
+                        other => {
+                            return Err(format!(
+                                "E_TYPE_MISMATCH: branch yield type mismatch: expected f64, got {other:?}"
+                            ))
+                        }
+                    }
+                }
                 let p = self.fresh("fphi_");
-                self.emit_phi(&format!("{p} = phi double [ {x}, %{ba} ], [ {y}, %{bb} ]"));
+                self.emit_phi(&format!("{p} = phi double {}", pairs.join(", ")));
                 Ok(SsaVal::F64(p))
             }
-            (SsaVal::Struct { name: n1, reg: r1 }, SsaVal::Struct { name: n2, reg: r2 })
-                if n1 == n2 =>
-            {
+            SsaVal::Struct { name, .. } => {
+                let sname = name.clone();
+                let mut pairs = Vec::with_capacity(incoming.len());
+                for (val, blk) in incoming {
+                    match val {
+                        SsaVal::Struct { name: n2, reg } if n2 == sname => {
+                            pairs.push(format!("[ {reg}, %{blk} ]"));
+                        }
+                        other => {
+                            return Err(format!(
+                                "E_TYPE_MISMATCH: branch yield type mismatch: expected struct `{sname}`, got {other:?}"
+                            ))
+                        }
+                    }
+                }
                 let p = self.fresh("sphi_");
-                self.emit_phi(&format!(
-                    "{p} = phi %struct.{n1} [ {r1}, %{ba} ], [ {r2}, %{bb} ]"
-                ));
-                Ok(SsaVal::Struct { name: n1, reg: p })
+                self.emit_phi(&format!("{p} = phi %struct.{sname} {}", pairs.join(", ")));
+                Ok(SsaVal::Struct {
+                    name: sname,
+                    reg: p,
+                })
             }
-            (
-                SsaVal::Sum {
-                    tag: t1,
-                    payload: p1,
-                },
-                SsaVal::Sum {
-                    tag: t2,
-                    payload: p2,
-                },
-            ) => {
+            SsaVal::Enum { name, .. } => {
+                let ename = name.clone();
+                let mut pairs = Vec::with_capacity(incoming.len());
+                for (val, blk) in incoming {
+                    match val {
+                        SsaVal::Enum { name: n2, reg } if n2 == ename => {
+                            pairs.push(format!("[ {reg}, %{blk} ]"));
+                        }
+                        other => {
+                            return Err(format!(
+                                "E_TYPE_MISMATCH: branch yield type mismatch: expected enum `{ename}`, got {other:?}"
+                            ))
+                        }
+                    }
+                }
+                let p = self.fresh("ephi_");
+                self.emit_phi(&format!("{p} = phi %enum.{ename} {}", pairs.join(", ")));
+                Ok(SsaVal::Enum {
+                    name: ename,
+                    reg: p,
+                })
+            }
+            SsaVal::Sum { .. } => {
+                let mut tpairs = Vec::with_capacity(incoming.len());
+                let mut ppairs = Vec::with_capacity(incoming.len());
+                for (val, blk) in incoming {
+                    match val {
+                        SsaVal::Sum { tag, payload } => {
+                            tpairs.push(format!("[ {tag}, %{blk} ]"));
+                            ppairs.push(format!("[ {payload}, %{blk} ]"));
+                        }
+                        other => {
+                            return Err(format!(
+                                "E_TYPE_MISMATCH: branch yield type mismatch: expected sum, got {other:?}"
+                            ))
+                        }
+                    }
+                }
                 let tp = self.fresh("tphi_");
                 let pp = self.fresh("pphi_");
-                self.emit_phi(&format!("{tp} = phi i1 [ {t1}, %{ba} ], [ {t2}, %{bb} ]"));
-                self.emit_phi(&format!("{pp} = phi i64 [ {p1}, %{ba} ], [ {p2}, %{bb} ]"));
+                self.emit_phi(&format!("{tp} = phi i1 {}", tpairs.join(", ")));
+                self.emit_phi(&format!("{pp} = phi i64 {}", ppairs.join(", ")));
                 Ok(SsaVal::Sum {
                     tag: tp,
                     payload: pp,
                 })
             }
-            (SsaVal::Pair(a1, a2), SsaVal::Pair(b1, b2)) => {
-                let m1 = self.merge_val(*a1, *b1, ba, bb)?;
-                let m2 = self.merge_val(*a2, *b2, ba, bb)?;
+            SsaVal::Pair(_, _) => {
+                let mut lefts = Vec::with_capacity(incoming.len());
+                let mut rights = Vec::with_capacity(incoming.len());
+                for (val, blk) in incoming {
+                    match val {
+                        SsaVal::Pair(a, b) => {
+                            lefts.push((*a, blk.clone()));
+                            rights.push((*b, blk));
+                        }
+                        other => {
+                            return Err(format!(
+                                "E_TYPE_MISMATCH: branch yield type mismatch: expected pair, got {other:?}"
+                            ))
+                        }
+                    }
+                }
+                let m1 = self.merge_vals(lefts)?;
+                let m2 = self.merge_vals(rights)?;
                 Ok(SsaVal::Pair(Box::new(m1), Box::new(m2)))
             }
-            (x, y) => Err(format!(
-                "E_TYPE_MISMATCH: branch yield type mismatch: {x:?} vs {y:?}"
+            other => Err(format!(
+                "E_TYPE_MISMATCH: cannot merge non-value branch yield {other:?}"
             )),
         }
+    }
+
+    fn merge_val(&mut self, a: SsaVal, b: SsaVal, ba: &str, bb: &str) -> Result<SsaVal, String> {
+        self.merge_vals(vec![(a, ba.to_string()), (b, bb.to_string())])
     }
 
     fn emit_stmts(
@@ -1289,7 +1682,8 @@ impl<'a> FnEmitter<'a> {
                             )
                         })?
                         .clone();
-                    let expected_arity = sig.buf_count + sig.value_params.len();
+                    let buf_count = sig.buf_kinds.len();
+                    let expected_arity = buf_count + sig.value_params.len();
                     if args.len() != expected_arity {
                         return Err(format!(
                             "E_CALL_ARITY (line {}): `{callee}` expects {expected_arity} args, got {}",
@@ -1301,9 +1695,20 @@ impl<'a> FnEmitter<'a> {
                     let mut used_buf_roots = BTreeSet::new();
                     for (i, arg) in args.iter().enumerate() {
                         let v = self.eval_op(arg, env)?;
-                        if i < sig.buf_count {
+                        if i < buf_count {
+                            let exp_kind = sig.buf_kinds[i];
                             match v {
-                                SsaVal::Buf { buf_root, ptr } => {
+                                SsaVal::Buf {
+                                    buf_root,
+                                    ptr,
+                                    buf_kind,
+                                } => {
+                                    if buf_kind != exp_kind {
+                                        return Err(format!(
+                                            "E_TYPE_MISMATCH (line {}): arg {i} of `{callee}` expects `{exp_kind:?}`, got `{buf_kind:?}`",
+                                            loc.line
+                                        ));
+                                    }
                                     if !used_buf_roots.insert(buf_root) {
                                         return Err(format!(
                                             "E_AFFINE_ALIAS_VIOLATION (line {}): overlapping linear buffer root `buf_{buf_root}` passed twice to `{callee}`",
@@ -1315,13 +1720,13 @@ impl<'a> FnEmitter<'a> {
                                 }
                                 other => {
                                     return Err(format!(
-                                        "E_TYPE_MISMATCH (line {}): arg {i} of `{callee}` expects linear `buf`, got {other:?}",
+                                        "E_TYPE_MISMATCH (line {}): arg {i} of `{callee}` expects linear `buf`/`buf.u8`, got {other:?}",
                                         loc.line
                                     ));
                                 }
                             }
                         } else {
-                            let exp_ty = &sig.value_params[i - sig.buf_count];
+                            let exp_ty = &sig.value_params[i - buf_count];
                             let got_ty = v.value_ty()?;
                             if &got_ty != exp_ty {
                                 return Err(format!(
@@ -1346,6 +1751,10 @@ impl<'a> FnEmitter<'a> {
                         NssaTy::F64 => SsaVal::F64(r),
                         NssaTy::Struct(sname) => SsaVal::Struct {
                             name: sname,
+                            reg: r,
+                        },
+                        NssaTy::Enum(ename) => SsaVal::Enum {
+                            name: ename,
                             reg: r,
                         },
                         other => {
@@ -1469,6 +1878,10 @@ impl<'a> FnEmitter<'a> {
                             name: nested.clone(),
                             reg: out_reg,
                         },
+                        NssaTy::Enum(nested) => SsaVal::Enum {
+                            name: nested.clone(),
+                            reg: out_reg,
+                        },
                         other => {
                             return Err(format!(
                                 "E_TYPE_MISMATCH: unsupported struct field type `{}`",
@@ -1478,11 +1891,211 @@ impl<'a> FnEmitter<'a> {
                     };
                     env.insert(dst.clone(), out_val);
                 }
+                StmtKind::EnumNew {
+                    dst,
+                    enum_name,
+                    variant,
+                    payload,
+                } => {
+                    let edef = self
+                        .enums
+                        .get(enum_name)
+                        .ok_or_else(|| {
+                            format!(
+                                "E_ENUM_UNKNOWN (line {}): unknown enum `{enum_name}`",
+                                loc.line
+                            )
+                        })?
+                        .clone();
+                    let vdef = edef
+                        .variants
+                        .iter()
+                        .find(|v| &v.name == variant)
+                        .ok_or_else(|| {
+                            format!(
+                                "E_ENUM_UNKNOWN_VARIANT (line {}): enum `{enum_name}` has no variant `{variant}`",
+                                loc.line
+                            )
+                        })?;
+                    let payload_reg = match (&vdef.payload_ty, payload) {
+                        (Some(NssaTy::I64), Some(op)) => self.expect_i64(op, env)?,
+                        (None, None) => "0".to_string(),
+                        (Some(_), None) => {
+                            return Err(format!(
+                                "E_ENUM_PAYLOAD_MISMATCH (line {}): variant `{enum_name}::{variant}` requires an `i64` payload",
+                                loc.line
+                            ))
+                        }
+                        (None, Some(_)) => {
+                            return Err(format!(
+                                "E_ENUM_PAYLOAD_MISMATCH (line {}): unit variant `{enum_name}::{variant}` takes no payload",
+                                loc.line
+                            ))
+                        }
+                        _ => {
+                            return Err(format!(
+                                "E_TYPE_MISMATCH (line {}): unsupported enum payload type for `{enum_name}::{variant}`",
+                                loc.line
+                            ))
+                        }
+                    };
+                    let r0 = self.fresh("en0_");
+                    let r1 = self.fresh("en1_");
+                    self.emit_inst(
+                        &format!(
+                            "{r0} = insertvalue %enum.{enum_name} poison, i64 {}, 0",
+                            vdef.tag
+                        ),
+                        loc,
+                    );
+                    self.emit_inst(
+                        &format!("{r1} = insertvalue %enum.{enum_name} {r0}, i64 {payload_reg}, 1"),
+                        loc,
+                    );
+                    env.insert(
+                        dst.clone(),
+                        SsaVal::Enum {
+                            name: enum_name.clone(),
+                            reg: r1,
+                        },
+                    );
+                }
+                StmtKind::Match {
+                    dst,
+                    scrutinee,
+                    arms,
+                } => {
+                    let (enum_name, reg) = match env.get(scrutinee).cloned() {
+                        Some(SsaVal::Enum { name, reg }) => (name, reg),
+                        Some(other) => {
+                            return Err(format!(
+                                "E_ENUM_EXPECTED (line {}): `match` on `{scrutinee}` expects enum, got {other:?}",
+                                loc.line
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "E_SSA_UNDEF (line {}): undefined SSA value `{scrutinee}`",
+                                loc.line
+                            ));
+                        }
+                    };
+                    let edef = self
+                        .enums
+                        .get(&enum_name)
+                        .ok_or_else(|| format!("E_ENUM_UNKNOWN: `{enum_name}`"))?
+                        .clone();
+                    let mut seen_tags = BTreeSet::new();
+                    let mut resolved_arms: Vec<(i64, &MatchArm)> = Vec::with_capacity(arms.len());
+                    for arm in arms {
+                        if arm.enum_name != enum_name {
+                            if !self.enums.contains_key(&arm.enum_name) {
+                                return Err(format!(
+                                    "E_ENUM_UNKNOWN (line {}): unknown enum `{}` in match arm",
+                                    arm.loc.line, arm.enum_name
+                                ));
+                            }
+                            return Err(format!(
+                                "E_TYPE_MISMATCH (line {}): match arm enum `{}` does not match scrutinee enum `{enum_name}`",
+                                arm.loc.line, arm.enum_name
+                            ));
+                        }
+                        let vdef = edef
+                            .variants
+                            .iter()
+                            .find(|v| v.name == arm.variant)
+                            .ok_or_else(|| {
+                                format!(
+                                    "E_ENUM_UNKNOWN_VARIANT (line {}): enum `{enum_name}` has no variant `{}`",
+                                    arm.loc.line, arm.variant
+                                )
+                            })?;
+                        if !seen_tags.insert(vdef.tag) {
+                            return Err(format!(
+                                "E_ENUM_DUP_ARM (line {}): duplicate match arm for `{enum_name}::{}`",
+                                arm.loc.line, arm.variant
+                            ));
+                        }
+                        if vdef.payload_ty.is_none() && arm.bind_var.is_some() {
+                            return Err(format!(
+                                "E_ENUM_PAYLOAD_MISMATCH (line {}): unit variant `{enum_name}::{}` cannot bind payload",
+                                arm.loc.line, arm.variant
+                            ));
+                        }
+                        resolved_arms.push((vdef.tag, arm));
+                    }
+                    let missing: Vec<&str> = edef
+                        .variants
+                        .iter()
+                        .filter(|v| !seen_tags.contains(&v.tag))
+                        .map(|v| v.name.as_str())
+                        .collect();
+                    if !missing.is_empty() {
+                        return Err(format!(
+                            "E_ENUM_NON_EXHAUSTIVE (line {}): non-exhaustive `match` on enum `{enum_name}`; missing variant(s): {}",
+                            loc.line,
+                            missing.join(", ")
+                        ));
+                    }
+
+                    let tag_reg = self.fresh("mtag_");
+                    let pay_reg = self.fresh("mpay_");
+                    self.emit_inst(
+                        &format!("{tag_reg} = extractvalue %enum.{enum_name} {reg}, 0"),
+                        loc,
+                    );
+                    self.emit_inst(
+                        &format!("{pay_reg} = extractvalue %enum.{enum_name} {reg}, 1"),
+                        loc,
+                    );
+
+                    let arm_lbls: Vec<String> = (0..resolved_arms.len())
+                        .map(|_| self.fresh_lbl("match_arm"))
+                        .collect();
+                    let l_join = self.fresh_lbl("match_join");
+
+                    if resolved_arms.len() == 1 {
+                        self.emit_inst(&format!("br label %{}", arm_lbls[0]), loc);
+                    } else {
+                        let last = resolved_arms.len() - 1;
+                        let mut cases = Vec::with_capacity(last);
+                        for (i, (tag, _)) in resolved_arms[..last].iter().enumerate() {
+                            cases.push(format!("i64 {tag}, label %{}", arm_lbls[i]));
+                        }
+                        self.emit_inst(
+                            &format!(
+                                "switch i64 {tag_reg}, label %{} [ {} ]",
+                                arm_lbls[last],
+                                cases.join(" ")
+                            ),
+                            loc,
+                        );
+                    }
+
+                    let mut incoming = Vec::with_capacity(resolved_arms.len());
+                    for (i, (_, arm)) in resolved_arms.iter().enumerate() {
+                        let mut a_env = env.clone();
+                        if let Some(bvar) = &arm.bind_var {
+                            a_env.insert(bvar.clone(), SsaVal::I64(pay_reg.clone()));
+                        }
+                        self.emit_lbl(&arm_lbls[i]);
+                        self.emit_stmts(&arm.body, &mut a_env)?;
+                        let aval = self.eval_op(&arm.yield_op, &a_env)?;
+                        let a_end = self.cur_block.clone();
+                        self.emit_inst(&format!("br label %{l_join}"), arm.loc);
+                        incoming.push((aval, a_end));
+                    }
+
+                    self.emit_lbl(&l_join);
+                    let merged = self.merge_vals(incoming)?;
+                    env.insert(dst.clone(), merged);
+                }
                 StmtKind::SliceView {
                     dst,
                     source,
                     offset,
                     len,
+                    buf_kind: req_kind,
                 } => {
                     let req_off = self.expect_i64(offset, env)?;
                     let req_len = self.expect_i64(len, env)?;
@@ -1494,7 +2107,17 @@ impl<'a> FnEmitter<'a> {
                     })?;
                     self.linear_ops_checked += 1;
                     match src_val {
-                        SsaVal::Buf { buf_root, ptr } => {
+                        SsaVal::Buf {
+                            buf_root,
+                            ptr,
+                            buf_kind,
+                        } => {
+                            if buf_kind != *req_kind {
+                                return Err(format!(
+                                    "E_TYPE_MISMATCH (line {}): `slice.view` kind `{req_kind:?}` does not match buffer `{source}` kind `{buf_kind:?}`",
+                                    loc.line
+                                ));
+                            }
                             // Fail-closed sanitization: negative offset or negative length clamps len -> 0 (zero UB!)
                             let off_neg = self.fresh("sneg_");
                             let len_neg = self.fresh("slneg_");
@@ -1522,6 +2145,7 @@ impl<'a> FnEmitter<'a> {
                                     base_ptr: ptr,
                                     off: safe_off,
                                     len: safe_len,
+                                    buf_kind,
                                 },
                             );
                         }
@@ -1530,7 +2154,14 @@ impl<'a> FnEmitter<'a> {
                             base_ptr,
                             off: parent_off,
                             len: parent_len,
+                            buf_kind,
                         } => {
+                            if buf_kind != *req_kind {
+                                return Err(format!(
+                                    "E_TYPE_MISMATCH (line {}): `slice.view` kind `{req_kind:?}` does not match parent slice `{source}` kind `{buf_kind:?}`",
+                                    loc.line
+                                ));
+                            }
                             // Sub-slice clamped cleanly within parent slice [0, parent_len]
                             let off_neg = self.fresh("sneg_");
                             let len_neg = self.fresh("slneg_");
@@ -1587,6 +2218,7 @@ impl<'a> FnEmitter<'a> {
                                     base_ptr,
                                     off: final_off,
                                     len: final_len,
+                                    buf_kind,
                                 },
                             );
                         }
@@ -1598,8 +2230,18 @@ impl<'a> FnEmitter<'a> {
                         }
                     }
                 }
-                StmtKind::SliceLen { dst, slice } => match env.get(slice).cloned() {
-                    Some(SsaVal::Slice { len, .. }) => {
+                StmtKind::SliceLen {
+                    dst,
+                    slice,
+                    buf_kind: req_kind,
+                } => match env.get(slice).cloned() {
+                    Some(SsaVal::Slice { len, buf_kind, .. }) => {
+                        if buf_kind != *req_kind {
+                            return Err(format!(
+                                "E_TYPE_MISMATCH (line {}): `slice.len` kind `{req_kind:?}` does not match slice `{slice}` kind `{buf_kind:?}`",
+                                loc.line
+                            ));
+                        }
                         env.insert(dst.clone(), SsaVal::I64(len));
                     }
                     other => {
@@ -1613,12 +2255,16 @@ impl<'a> FnEmitter<'a> {
                     dst,
                     slice,
                     idx,
-                    is_f64,
+                    elem,
                 } => {
-                    let (base_ptr, off, len) = match env.get(slice).cloned() {
+                    let (base_ptr, off, len, buf_kind) = match env.get(slice).cloned() {
                         Some(SsaVal::Slice {
-                            base_ptr, off, len, ..
-                        }) => (base_ptr, off, len),
+                            base_ptr,
+                            off,
+                            len,
+                            buf_kind,
+                            ..
+                        }) => (base_ptr, off, len, buf_kind),
                         other => {
                             return Err(format!(
                                 "E_SLICE_EXPECTED (line {}): `slice.load` on `{slice}` expects slice, got {other:?}",
@@ -1626,6 +2272,12 @@ impl<'a> FnEmitter<'a> {
                             ));
                         }
                     };
+                    if buf_kind != elem.buf_kind() {
+                        return Err(format!(
+                            "E_TYPE_MISMATCH (line {}): `slice.load` elem `{elem:?}` incompatible with slice `{slice}` kind `{buf_kind:?}`",
+                            loc.line
+                        ));
+                    }
                     self.linear_ops_checked += 1;
                     let iv = self.expect_i64(idx, env)?;
                     let ge0 = self.fresh("sl_ge0_");
@@ -1644,13 +2296,38 @@ impl<'a> FnEmitter<'a> {
                     let abs_idx = self.fresh("sl_abs_");
                     let ptr = self.fresh("sl_gep_");
                     let ld = self.fresh("sl_ld_");
-                    let llvm_ty = if *is_f64 { "double" } else { "i64" };
                     self.emit_inst(&format!("{abs_idx} = add i64 {off}, {iv}"), loc);
-                    self.emit_inst(
-                        &format!("{ptr} = getelementptr inbounds {llvm_ty}, ptr {base_ptr}, i64 {abs_idx}"),
-                        loc,
-                    );
-                    self.emit_inst(&format!("{ld} = load {llvm_ty}, ptr {ptr}, align 8"), loc);
+                    match elem {
+                        ElemKind::U8 => {
+                            let ld8 = self.fresh("sl_b_");
+                            self.emit_inst(
+                                &format!(
+                                    "{ptr} = getelementptr inbounds i8, ptr {base_ptr}, i64 {abs_idx}"
+                                ),
+                                loc,
+                            );
+                            self.emit_inst(&format!("{ld8} = load i8, ptr {ptr}, align 1"), loc);
+                            self.emit_inst(&format!("{ld} = zext i8 {ld8} to i64"), loc);
+                        }
+                        ElemKind::F64 => {
+                            self.emit_inst(
+                                &format!(
+                                    "{ptr} = getelementptr inbounds double, ptr {base_ptr}, i64 {abs_idx}"
+                                ),
+                                loc,
+                            );
+                            self.emit_inst(&format!("{ld} = load double, ptr {ptr}, align 8"), loc);
+                        }
+                        ElemKind::I64 => {
+                            self.emit_inst(
+                                &format!(
+                                    "{ptr} = getelementptr inbounds i64, ptr {base_ptr}, i64 {abs_idx}"
+                                ),
+                                loc,
+                            );
+                            self.emit_inst(&format!("{ld} = load i64, ptr {ptr}, align 8"), loc);
+                        }
+                    }
                     self.emit_inst(&format!("br label %{l_join}"), loc);
 
                     self.emit_lbl(&l_oob);
@@ -1658,16 +2335,18 @@ impl<'a> FnEmitter<'a> {
 
                     self.emit_lbl(&l_join);
                     let out = self.fresh("sl_val_");
-                    let default_lit = if *is_f64 { "0.0" } else { "0" };
+                    let (phi_ty, default_lit) = match elem {
+                        ElemKind::F64 => ("double", "0.0"),
+                        ElemKind::I64 | ElemKind::U8 => ("i64", "0"),
+                    };
                     self.emit_phi(&format!(
-                        "{out} = phi {llvm_ty} [ {ld}, %{l_ok} ], [ {default_lit}, %{l_oob} ]"
+                        "{out} = phi {phi_ty} [ {ld}, %{l_ok} ], [ {default_lit}, %{l_oob} ]"
                     ));
                     env.insert(
                         dst.clone(),
-                        if *is_f64 {
-                            SsaVal::F64(out)
-                        } else {
-                            SsaVal::I64(out)
+                        match elem {
+                            ElemKind::F64 => SsaVal::F64(out),
+                            ElemKind::I64 | ElemKind::U8 => SsaVal::I64(out),
                         },
                     );
                 }
@@ -1675,12 +2354,16 @@ impl<'a> FnEmitter<'a> {
                     slice,
                     idx,
                     val,
-                    is_f64,
+                    elem,
                 } => {
-                    let (base_ptr, off, len) = match env.get(slice).cloned() {
+                    let (base_ptr, off, len, buf_kind) = match env.get(slice).cloned() {
                         Some(SsaVal::Slice {
-                            base_ptr, off, len, ..
-                        }) => (base_ptr, off, len),
+                            base_ptr,
+                            off,
+                            len,
+                            buf_kind,
+                            ..
+                        }) => (base_ptr, off, len, buf_kind),
                         other => {
                             return Err(format!(
                                 "E_SLICE_EXPECTED (line {}): `slice.store` on `{slice}` expects slice, got {other:?}",
@@ -1688,12 +2371,17 @@ impl<'a> FnEmitter<'a> {
                             ));
                         }
                     };
+                    if buf_kind != elem.buf_kind() {
+                        return Err(format!(
+                            "E_TYPE_MISMATCH (line {}): `slice.store` elem `{elem:?}` incompatible with slice `{slice}` kind `{buf_kind:?}`",
+                            loc.line
+                        ));
+                    }
                     self.linear_ops_checked += 1;
                     let iv = self.expect_i64(idx, env)?;
-                    let sv = if *is_f64 {
-                        self.expect_f64(val, env)?
-                    } else {
-                        self.expect_i64(val, env)?
+                    let sv = match elem {
+                        ElemKind::F64 => self.expect_f64(val, env)?,
+                        ElemKind::I64 | ElemKind::U8 => self.expect_i64(val, env)?,
                     };
                     let ge0 = self.fresh("ss_ge0_");
                     let ltl = self.fresh("ss_ltl_");
@@ -1709,13 +2397,38 @@ impl<'a> FnEmitter<'a> {
                     self.emit_lbl(&l_ok);
                     let abs_idx = self.fresh("ss_abs_");
                     let ptr = self.fresh("ss_gep_");
-                    let llvm_ty = if *is_f64 { "double" } else { "i64" };
                     self.emit_inst(&format!("{abs_idx} = add i64 {off}, {iv}"), loc);
-                    self.emit_inst(
-                        &format!("{ptr} = getelementptr inbounds {llvm_ty}, ptr {base_ptr}, i64 {abs_idx}"),
-                        loc,
-                    );
-                    self.emit_inst(&format!("store {llvm_ty} {sv}, ptr {ptr}, align 8"), loc);
+                    match elem {
+                        ElemKind::U8 => {
+                            let tr = self.fresh("ss_tr_");
+                            self.emit_inst(
+                                &format!(
+                                    "{ptr} = getelementptr inbounds i8, ptr {base_ptr}, i64 {abs_idx}"
+                                ),
+                                loc,
+                            );
+                            self.emit_inst(&format!("{tr} = trunc i64 {sv} to i8"), loc);
+                            self.emit_inst(&format!("store i8 {tr}, ptr {ptr}, align 1"), loc);
+                        }
+                        ElemKind::F64 => {
+                            self.emit_inst(
+                                &format!(
+                                    "{ptr} = getelementptr inbounds double, ptr {base_ptr}, i64 {abs_idx}"
+                                ),
+                                loc,
+                            );
+                            self.emit_inst(&format!("store double {sv}, ptr {ptr}, align 8"), loc);
+                        }
+                        ElemKind::I64 => {
+                            self.emit_inst(
+                                &format!(
+                                    "{ptr} = getelementptr inbounds i64, ptr {base_ptr}, i64 {abs_idx}"
+                                ),
+                                loc,
+                            );
+                            self.emit_inst(&format!("store i64 {sv}, ptr {ptr}, align 8"), loc);
+                        }
+                    }
                     self.emit_inst(&format!("br label %{l_join}"), loc);
 
                     self.emit_lbl(&l_join);
@@ -1724,10 +2437,10 @@ impl<'a> FnEmitter<'a> {
                     dst,
                     buf,
                     idx,
-                    is_f64,
+                    elem,
                 } => {
-                    let base_ptr = match env.get(buf).cloned() {
-                        Some(SsaVal::Buf { ptr, .. }) => ptr,
+                    let (base_ptr, buf_kind) = match env.get(buf).cloned() {
+                        Some(SsaVal::Buf { ptr, buf_kind, .. }) => (ptr, buf_kind),
                         _ => {
                             return Err(format!(
                                 "E_BUF_UNKNOWN (line {}): unknown buffer `{buf}`",
@@ -1735,33 +2448,59 @@ impl<'a> FnEmitter<'a> {
                             ));
                         }
                     };
+                    if buf_kind != elem.buf_kind() {
+                        return Err(format!(
+                            "E_TYPE_MISMATCH (line {}): `buf.load` elem `{elem:?}` incompatible with buffer `{buf}` kind `{buf_kind:?}`",
+                            loc.line
+                        ));
+                    }
                     self.linear_ops_checked += 1;
                     let iv = self.expect_i64(idx, env)?;
                     let ptr = self.fresh("gep_");
                     let ld = self.fresh("ld_");
-                    let ty = if *is_f64 { "double" } else { "i64" };
-                    self.emit_inst(
-                        &format!("{ptr} = getelementptr inbounds {ty}, ptr {base_ptr}, i64 {iv}"),
-                        loc,
-                    );
-                    self.emit_inst(&format!("{ld} = load {ty}, ptr {ptr}, align 8"), loc);
-                    env.insert(
-                        dst.clone(),
-                        if *is_f64 {
-                            SsaVal::F64(ld)
-                        } else {
-                            SsaVal::I64(ld)
-                        },
-                    );
+                    match elem {
+                        ElemKind::U8 => {
+                            let ld8 = self.fresh("ld8_");
+                            self.emit_inst(
+                                &format!(
+                                    "{ptr} = getelementptr inbounds i8, ptr {base_ptr}, i64 {iv}"
+                                ),
+                                loc,
+                            );
+                            self.emit_inst(&format!("{ld8} = load i8, ptr {ptr}, align 1"), loc);
+                            self.emit_inst(&format!("{ld} = zext i8 {ld8} to i64"), loc);
+                            env.insert(dst.clone(), SsaVal::I64(ld));
+                        }
+                        ElemKind::F64 => {
+                            self.emit_inst(
+                                &format!(
+                                    "{ptr} = getelementptr inbounds double, ptr {base_ptr}, i64 {iv}"
+                                ),
+                                loc,
+                            );
+                            self.emit_inst(&format!("{ld} = load double, ptr {ptr}, align 8"), loc);
+                            env.insert(dst.clone(), SsaVal::F64(ld));
+                        }
+                        ElemKind::I64 => {
+                            self.emit_inst(
+                                &format!(
+                                    "{ptr} = getelementptr inbounds i64, ptr {base_ptr}, i64 {iv}"
+                                ),
+                                loc,
+                            );
+                            self.emit_inst(&format!("{ld} = load i64, ptr {ptr}, align 8"), loc);
+                            env.insert(dst.clone(), SsaVal::I64(ld));
+                        }
+                    }
                 }
                 StmtKind::BufStore {
                     buf,
                     idx,
                     val,
-                    is_f64,
+                    elem,
                 } => {
-                    let base_ptr = match env.get(buf).cloned() {
-                        Some(SsaVal::Buf { ptr, .. }) => ptr,
+                    let (base_ptr, buf_kind) = match env.get(buf).cloned() {
+                        Some(SsaVal::Buf { ptr, buf_kind, .. }) => (ptr, buf_kind),
                         _ => {
                             return Err(format!(
                                 "E_BUF_UNKNOWN (line {}): unknown buffer `{buf}`",
@@ -1769,27 +2508,48 @@ impl<'a> FnEmitter<'a> {
                             ));
                         }
                     };
+                    if buf_kind != elem.buf_kind() {
+                        return Err(format!(
+                            "E_TYPE_MISMATCH (line {}): `buf.store` elem `{elem:?}` incompatible with buffer `{buf}` kind `{buf_kind:?}`",
+                            loc.line
+                        ));
+                    }
                     self.linear_ops_checked += 1;
                     let iv = self.expect_i64(idx, env)?;
                     let ptr = self.fresh("gep_");
-                    if *is_f64 {
-                        let fv = self.expect_f64(val, env)?;
-                        self.emit_inst(
-                            &format!(
-                                "{ptr} = getelementptr inbounds double, ptr {base_ptr}, i64 {iv}"
-                            ),
-                            loc,
-                        );
-                        self.emit_inst(&format!("store double {fv}, ptr {ptr}, align 8"), loc);
-                    } else {
-                        let vv = self.expect_i64(val, env)?;
-                        self.emit_inst(
-                            &format!(
-                                "{ptr} = getelementptr inbounds i64, ptr {base_ptr}, i64 {iv}"
-                            ),
-                            loc,
-                        );
-                        self.emit_inst(&format!("store i64 {vv}, ptr {ptr}, align 8"), loc);
+                    match elem {
+                        ElemKind::U8 => {
+                            let vv = self.expect_i64(val, env)?;
+                            let tr = self.fresh("tr_");
+                            self.emit_inst(
+                                &format!(
+                                    "{ptr} = getelementptr inbounds i8, ptr {base_ptr}, i64 {iv}"
+                                ),
+                                loc,
+                            );
+                            self.emit_inst(&format!("{tr} = trunc i64 {vv} to i8"), loc);
+                            self.emit_inst(&format!("store i8 {tr}, ptr {ptr}, align 1"), loc);
+                        }
+                        ElemKind::F64 => {
+                            let fv = self.expect_f64(val, env)?;
+                            self.emit_inst(
+                                &format!(
+                                    "{ptr} = getelementptr inbounds double, ptr {base_ptr}, i64 {iv}"
+                                ),
+                                loc,
+                            );
+                            self.emit_inst(&format!("store double {fv}, ptr {ptr}, align 8"), loc);
+                        }
+                        ElemKind::I64 => {
+                            let vv = self.expect_i64(val, env)?;
+                            self.emit_inst(
+                                &format!(
+                                    "{ptr} = getelementptr inbounds i64, ptr {base_ptr}, i64 {iv}"
+                                ),
+                                loc,
+                            );
+                            self.emit_inst(&format!("store i64 {vv}, ptr {ptr}, align 8"), loc);
+                        }
                     }
                 }
                 StmtKind::Unpair { left, right, src } => match env.get(src).cloned() {
@@ -1912,6 +2672,10 @@ impl<'a> FnEmitter<'a> {
                                 SsaVal::F64(_) => SsaVal::F64(ap.clone()),
                                 SsaVal::Struct { name: sn, .. } => SsaVal::Struct {
                                     name: sn.clone(),
+                                    reg: ap.clone(),
+                                },
+                                SsaVal::Enum { name: en, .. } => SsaVal::Enum {
+                                    name: en.clone(),
                                     reg: ap.clone(),
                                 },
                                 _ => {
@@ -2163,14 +2927,34 @@ pub fn lower_nssa_module_to_llvm(
         fn_sigs.insert(
             f.name.clone(),
             FnSig {
-                buf_count: f.buf_params.len(),
+                buf_kinds: f.buf_params.iter().map(|(_, k)| *k).collect(),
                 value_params: f.value_params.iter().map(|(_, t)| t.clone()).collect(),
                 ret_ty: f.ret_ty.clone(),
             },
         );
     }
 
-    let mut struct_decls = String::new();
+    let mut type_decls = String::new();
+    let mut enum_summaries = Vec::new();
+    for e in &module.enums {
+        type_decls.push_str(&format!("%enum.{} = type {{ i64, i64 }}\n", e.name));
+        let variant_pairs = e
+            .variants
+            .iter()
+            .map(|v| {
+                (
+                    v.name.clone(),
+                    v.payload_ty.as_ref().map(|t| t.display_name()),
+                )
+            })
+            .collect();
+        enum_summaries.push(NssaEnumSummary {
+            name: e.name.clone(),
+            variants: variant_pairs,
+            line: e.line,
+        });
+    }
+
     let mut struct_summaries = Vec::new();
     for s in &module.structs {
         let mut llvm_fields = Vec::with_capacity(s.fields.len());
@@ -2179,7 +2963,7 @@ pub fn lower_nssa_module_to_llvm(
             llvm_fields.push(fty.llvm_ty()?);
             field_pairs.push((fname.clone(), fty.display_name()));
         }
-        struct_decls.push_str(&format!(
+        type_decls.push_str(&format!(
             "%struct.{} = type {{ {} }}\n",
             s.name,
             llvm_fields.join(", ")
@@ -2202,18 +2986,32 @@ pub fn lower_nssa_module_to_llvm(
     for f in &module.functions {
         max_buffers = max_buffers.max(f.buf_params.len());
         let sp_id = md.add_subprogram(&f.name, f.line);
-        let mut emitter = FnEmitter::new(&module.struct_map, &fn_sigs, &mut md, sp_id);
+        let mut emitter = FnEmitter::new(
+            &module.struct_map,
+            &module.enum_map,
+            &fn_sigs,
+            &mut md,
+            sp_id,
+        );
 
         let mut env = BTreeMap::new();
         let mut llvm_params = Vec::new();
-        for (b_idx, bname) in f.buf_params.iter().enumerate() {
+        for (b_idx, (bname, bkind)) in f.buf_params.iter().enumerate() {
             let reg = format!("%buf_{b_idx}");
-            llvm_params.push(format!("ptr noalias noundef align 8 {reg}"));
+            match bkind {
+                BufKind::Word64 => {
+                    llvm_params.push(format!("ptr noalias noundef align 8 {reg}"));
+                }
+                BufKind::Byte8 => {
+                    llvm_params.push(format!("ptr noalias noundef {reg}"));
+                }
+            }
             env.insert(
                 bname.clone(),
                 SsaVal::Buf {
                     buf_root: b_idx,
                     ptr: reg,
+                    buf_kind: *bkind,
                 },
             );
         }
@@ -2226,6 +3024,10 @@ pub fn lower_nssa_module_to_llvm(
                 NssaTy::F64 => SsaVal::F64(reg),
                 NssaTy::Struct(sn) => SsaVal::Struct {
                     name: sn.clone(),
+                    reg,
+                },
+                NssaTy::Enum(en) => SsaVal::Enum {
+                    name: en.clone(),
                     reg,
                 },
                 other => {
@@ -2284,10 +3086,10 @@ pub fn lower_nssa_module_to_llvm(
         ""
     };
     let meta_str = md.render();
-    let struct_block = if struct_decls.is_empty() {
+    let struct_block = if type_decls.is_empty() {
         String::new()
     } else {
-        format!("{struct_decls}\n")
+        format!("{type_decls}\n")
     };
 
     let render = |triple: &str, dl: &str| {
@@ -2329,6 +3131,7 @@ target triple = \"{triple}\"\n\n\
         source_filename: source_filename.to_string(),
         entry_name: entry_name.to_string(),
         structs: struct_summaries,
+        enums: enum_summaries,
         functions: fn_summaries,
         raw_source_blake3: raw_b3,
         debug_dwarf,
@@ -2741,6 +3544,7 @@ pub fn run_build_nssa(args: &BuildNssaArgs) -> Result<serde_json::Value, String>
         "source_filename": art.source_filename,
         "entry_name": art.entry_name,
         "structs": art.structs,
+        "enums": art.enums,
         "functions": art.functions,
         "raw_source_blake3": art.raw_source_blake3,
         "debug_dwarf": art.debug_dwarf,
@@ -2924,6 +3728,206 @@ fn caller(buf %b0) -> i64 {
             lower_nssa_module_to_llvm(bad_alias, "caller", "bad.nssa", ".", false)
                 .unwrap_err()
                 .contains("E_AFFINE_ALIAS_VIOLATION")
+        );
+    }
+
+    #[test]
+    fn lowers_u8_slices_and_tagged_enum_match_without_alloca() {
+        let src = r#"
+enum WireTok {
+  Bulk(i64),
+  Simple(i64),
+  Integer(i64),
+  Err(i64),
+}
+
+enum Ping {
+  Empty,
+  Code(i64),
+}
+
+struct LexStats {
+  bulk: i64,
+  simple: i64,
+  ints: i64,
+  errs: i64,
+}
+
+fn classify_wire_byte(%b: i64) -> WireTok {
+  %is_bulk = i64.eq %b, 36
+  %t0 = if %is_bulk {
+    %v = enum.new WireTok::Bulk(%b)
+    yield %v
+  } else {
+    %is_simple = i64.eq %b, 43
+    %t1 = if %is_simple {
+      %v = enum.new WireTok::Simple(%b)
+      yield %v
+    } else {
+      %is_int = i64.eq %b, 58
+      %t2 = if %is_int {
+        %v = enum.new WireTok::Integer(%b)
+        yield %v
+      } else {
+        %v = enum.new WireTok::Err(%b)
+        yield %v
+      }
+      yield %t2
+    }
+    yield %t1
+  }
+  ret %t0
+}
+
+fn ping_code(%p: Ping) -> i64 {
+  %r = match %p {
+    Ping::Empty => { yield 0 }
+    Ping::Code(%c) => { yield %c }
+  }
+  ret %r
+}
+
+fn scan_bytes(buf.u8 %input, buf.u8 %scratch, %n: i64) -> i64 {
+  %in_s = slice.view.u8 %input, 0, %n
+  %out_s = slice.view.u8 %scratch, 0, %n
+  %len = slice.len.u8 %in_s
+  %p0 = enum.new Ping::Empty
+  %pc = call ping_code(%p0)
+  %init = struct.new LexStats { bulk: 0, simple: 0, ints: 0, errs: 0 }
+  %final = iterate %len (%i, %st = %init) {
+    %b = slice.load.u8 %in_s, %i
+    slice.store.u8 %out_s, %i, %b
+    %b_fast = buf.load.u8 %input, %i
+    buf.store.u8 %scratch, %i, %b_fast
+    %tok = call classify_wire_byte(%b)
+    %bulk = struct.get %st, bulk
+    %simple = struct.get %st, simple
+    %ints = struct.get %st, ints
+    %errs = struct.get %st, errs
+    %st_next = match %tok {
+      WireTok::Bulk(%v) => {
+        %nb = i64.add %bulk, 1
+        %ns = struct.new LexStats { bulk: %nb, simple: %simple, ints: %ints, errs: %errs }
+        yield %ns
+      }
+      WireTok::Simple(%v) => {
+        %np = i64.add %simple, 1
+        %ns = struct.new LexStats { bulk: %bulk, simple: %np, ints: %ints, errs: %errs }
+        yield %ns
+      }
+      WireTok::Integer(%v) => {
+        %ni = i64.add %ints, 1
+        %ns = struct.new LexStats { bulk: %bulk, simple: %simple, ints: %ni, errs: %errs }
+        yield %ns
+      }
+      WireTok::Err(%v) => {
+        %ne = i64.add %errs, 1
+        %ns = struct.new LexStats { bulk: %bulk, simple: %simple, ints: %ints, errs: %ne }
+        yield %ns
+      }
+    }
+    yield %st_next
+  }
+  %fb = struct.get %final, bulk
+  %fs = struct.get %final, simple
+  %tot = i64.add %fb, %fs
+  %res = i64.add %tot, %pc
+  ret %res
+}
+"#;
+        let art = lower_nssa_module_to_llvm(src, "scan_bytes", "wire_lexer.nssa", ".", true)
+            .expect("u8 slice + enum/match module should lower cleanly");
+        assert!(art.zero_alloca_verified);
+        assert!(art.affine_cert.proven_disjoint_buffers);
+        assert!(art.llvm_audit.passed);
+        assert_eq!(art.enums.len(), 2);
+        assert_eq!(art.structs.len(), 1);
+        assert_eq!(art.functions.len(), 3);
+        let ir = &art.llvm_x86_64_ir;
+        assert!(ir.contains("%enum.WireTok = type { i64, i64 }"));
+        assert!(ir.contains("ptr noalias noundef %buf_0, ptr noalias noundef %buf_1"));
+        assert!(ir.contains("load i8, ptr"));
+        assert!(ir.contains("zext i8"));
+        assert!(ir.contains("trunc i64"));
+        assert!(ir.contains("store i8"));
+        assert!(ir.contains("switch i64"));
+        assert!(!ir.contains("= alloca "));
+    }
+
+    #[test]
+    fn rejects_enum_non_exhaustive_unknown_variant_and_u8_alias() {
+        let non_exhaustive = r#"
+enum WireTok { Bulk(i64), Simple(i64), Integer(i64), Err(i64) }
+fn bad(%t: WireTok) -> i64 {
+  %r = match %t {
+    WireTok::Bulk(%v) => { yield %v }
+    WireTok::Simple(%v) => { yield %v }
+  }
+  ret %r
+}
+"#;
+        assert!(
+            lower_nssa_module_to_llvm(non_exhaustive, "bad", "bad.nssa", ".", false)
+                .unwrap_err()
+                .contains("E_ENUM_NON_EXHAUSTIVE")
+        );
+
+        let unknown_variant_new = r#"
+enum WireTok { Bulk(i64), Simple(i64) }
+fn bad(%x: i64) -> WireTok {
+  %t = enum.new WireTok::Bogus(%x)
+  ret %t
+}
+"#;
+        assert!(
+            lower_nssa_module_to_llvm(unknown_variant_new, "bad", "bad.nssa", ".", false)
+                .unwrap_err()
+                .contains("E_ENUM_UNKNOWN_VARIANT")
+        );
+
+        let unknown_variant_match = r#"
+enum WireTok { Bulk(i64), Simple(i64) }
+fn bad(%t: WireTok) -> i64 {
+  %r = match %t {
+    WireTok::Bulk(%v) => { yield %v }
+    WireTok::Nope(%v) => { yield %v }
+  }
+  ret %r
+}
+"#;
+        assert!(
+            lower_nssa_module_to_llvm(unknown_variant_match, "bad", "bad.nssa", ".", false)
+                .unwrap_err()
+                .contains("E_ENUM_UNKNOWN_VARIANT")
+        );
+
+        let bad_u8_alias = r#"
+fn copy_bytes(buf.u8 %a, buf.u8 %b) -> i64 {
+  %v = buf.load.u8 %a, 0
+  buf.store.u8 %b, 0, %v
+  ret %v
+}
+fn caller(buf.u8 %b0) -> i64 {
+  %r = call copy_bytes(%b0, %b0)
+  ret %r
+}
+"#;
+        assert!(
+            lower_nssa_module_to_llvm(bad_u8_alias, "caller", "bad.nssa", ".", false)
+                .unwrap_err()
+                .contains("E_AFFINE_ALIAS_VIOLATION")
+        );
+
+        let bad_kind_mix = r#"
+fn bad(buf.u8 %b0) -> i64 {
+  %v = buf.load %b0, 0
+  ret %v
+}
+"#;
+        assert!(
+            lower_nssa_module_to_llvm(bad_kind_mix, "bad", "bad.nssa", ".", false)
+                .unwrap_err()
+                .contains("E_TYPE_MISMATCH")
         );
     }
 }
