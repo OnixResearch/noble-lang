@@ -38,6 +38,10 @@ use noble_gpu_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
 use noble_gpu_lower::lsp_server::{run_check_cli, run_lsp_stdio, CheckCliArgs};
 use noble_gpu_lower::nssa_merkle::hash_nssa_source;
 use noble_gpu_lower::nssa_module::{lower_nssa_module_to_llvm, run_build_nssa, BuildNssaArgs};
+use noble_gpu_lower::pcc_elf::{
+    run_prove_elf_btv, run_verify_elf_pcc, ProveElfBtvArgs, VerifyElfPccArgs, DEFAULT_LEAN_BIN,
+    DEFAULT_PROOF_DIR,
+};
 use noble_gpu_lower::refinement_store::{
     run_propagate_hash, run_register_refinement, run_resolve_pinned, PropagateHashArgs,
     RegisterRefinementArgs, ResolvePinnedArgs, DEFAULT_TARGET_CPU,
@@ -1374,6 +1378,146 @@ fn main() {
             Ok(res) => println!("{}", serde_json::to_string(&res).unwrap_or_default()),
             Err(e) => {
                 println!("{}", serde_json::json!({"status": "error", "error": e}));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("prove-elf-btv") {
+        let rest = &args[2..];
+        let elf_path = match cli_arg_val(rest, "--elf") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","proved":false,"error_code":"E_USAGE","error":"prove-elf-btv requires --elf <PATH> --ssa <PATH> --fn <FN_NAME> [--proof-dir <DIR>] [--lean-bin <PATH>] [--out-elf <PATH>]"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let ssa_path = match cli_arg_val(rest, "--ssa") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","proved":false,"error_code":"E_USAGE","error":"prove-elf-btv requires --ssa <PATH>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let fn_name = match cli_arg_val(rest, "--fn") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","proved":false,"error_code":"E_USAGE","error":"prove-elf-btv requires --fn <FN_NAME>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let proof_dir = PathBuf::from(
+            cli_arg_val(rest, "--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+        );
+        let lean_bin = PathBuf::from(
+            cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+        );
+        let out_elf_path = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
+        let pargs = ProveElfBtvArgs {
+            elf_path,
+            ssa_path,
+            fn_name,
+            proof_dir,
+            lean_bin,
+            out_elf_path,
+        };
+        match run_prove_elf_btv(&pargs) {
+            Ok(receipt) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                );
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "rejected",
+                        "proved": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                        "lean_ms": err.lean_ms.unwrap_or(0),
+                        "axioms": err.axioms,
+                        "lean_output": err.lean_output,
+                    }))
+                    .unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("verify-elf-pcc") {
+        let rest = &args[2..];
+        let elf_path = match cli_arg_val(rest, "--elf") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-elf-pcc requires --elf <PATH> --expected-ssa <PATH> --fn <FN_NAME> [--proof-dir <DIR>] [--lean-bin <PATH>]"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let expected_ssa_path = match cli_arg_val(rest, "--expected-ssa") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-elf-pcc requires --expected-ssa <PATH>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let fn_name = match cli_arg_val(rest, "--fn") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-elf-pcc requires --fn <FN_NAME>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let proof_dir = PathBuf::from(
+            cli_arg_val(rest, "--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+        );
+        let lean_bin = PathBuf::from(
+            cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+        );
+        let vargs = VerifyElfPccArgs {
+            elf_path,
+            expected_ssa_path,
+            fn_name: fn_name.clone(),
+            proof_dir,
+            lean_bin,
+        };
+        match run_verify_elf_pcc(&vargs) {
+            Ok(receipt) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                );
+            }
+            Err(fail) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&fail.error.to_verify_json(
+                        &fn_name,
+                        fail.text_blake3.as_deref(),
+                        fail.ssa_blake3.as_deref(),
+                    ))
+                    .unwrap_or_default()
+                );
                 std::process::exit(1);
             }
         }

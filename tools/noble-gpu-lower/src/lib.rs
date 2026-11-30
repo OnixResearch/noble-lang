@@ -24,6 +24,7 @@ pub mod lower_wkv7_scan;
 pub mod lsp_server;
 pub mod nssa_merkle;
 pub mod nssa_module;
+pub mod pcc_elf;
 pub mod refinement_store;
 pub mod rwkv7_constrained_decode;
 pub mod rwkv7_tensor_superopt;
