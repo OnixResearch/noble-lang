@@ -131,8 +131,22 @@ pub fn parse_ngraph(text: &str) -> Result<NGraph, String> {
         }
         if let Some(rest) = line.strip_prefix("subject ") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
-            if let Some(last) = parts.last() {
-                name = sanitize_ident(last);
+            match parts.as_slice() {
+                ["authored-name", raw_name, ..] => {
+                    name = sanitize_ident(raw_name);
+                }
+                ["authored", hash, ..] => {
+                    let prefix: String = hash.chars().take(12).collect();
+                    name = sanitize_ident(&format!("kernel_{prefix}"));
+                }
+                [single] => {
+                    name = sanitize_ident(single);
+                }
+                _ => {
+                    if let Some(last) = parts.iter().rev().find(|tok| **tok != "-") {
+                        name = sanitize_ident(last);
+                    }
+                }
             }
             continue;
         }

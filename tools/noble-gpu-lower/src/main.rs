@@ -6,8 +6,9 @@ use noble_gpu_lower::equiv::{
     build_tier0_egg_p1_request, certify_f32_error_bound, compute_reference_checksum_i64,
     generate_compiler_lab_128_vectors, CompilerLabCaseBundle, F32InputBound, InputRelation,
 };
-use noble_gpu_lower::ir::{blake3_domain, parse_ngraph, GraphProfile};
+use noble_gpu_lower::ir::{blake3_domain, parse_ngraph, sanitize_ident, GraphProfile};
 use noble_gpu_lower::lower_cuda_hip::{emit_cuda_hip_and_c11, parse_cuda_hip_scalar_to_egg_expr};
+use noble_gpu_lower::lower_llvm_gpu::{build_compiler_lab_llvm_pair_request, emit_all_llvm_gpu};
 use noble_gpu_lower::lower_mlir::{emit_mlir, parse_mlir_scalar_to_egg_expr};
 use noble_gpu_lower::lower_mlx::{emit_mlx, parse_mlx_py_to_egg_expr};
 use serde::Deserialize;
@@ -19,6 +20,8 @@ enum LowerRequest {
         ngraph_source: String,
         #[serde(default = "default_seed")]
         seed: u64,
+        #[serde(default)]
+        name_override: Option<String>,
     },
     VerifyF32Cert {
         ngraph_source: String,
@@ -36,8 +39,14 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
         LowerRequest::LowerAll {
             ngraph_source,
             seed,
+            name_override,
         } => {
-            let graph = parse_ngraph(&ngraph_source)?;
+            let mut graph = parse_ngraph(&ngraph_source)?;
+            if let Some(ov) = name_override {
+                if !ov.trim().is_empty() {
+                    graph.name = sanitize_ident(ov.trim());
+                }
+            }
             let mlir = emit_mlir(&graph)?;
             let cuda_hip = emit_cuda_hip_and_c11(&graph);
             let mlx = emit_mlx(&graph);
@@ -96,6 +105,24 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
                 (None, None)
             };
 
+            let llvm_gpu = if graph.profile == GraphProfile::NgraphI64 && graph.outputs.len() == 1 {
+                Some(emit_all_llvm_gpu(&graph)?)
+            } else {
+                None
+            };
+            let llvm_pair_template =
+                if graph.profile == GraphProfile::NgraphI64 && graph.outputs.len() == 1 {
+                    Some(build_compiler_lab_llvm_pair_request(
+                        "source.ll",
+                        "target.ll",
+                        &format!("{}_scalar", graph.name),
+                        graph.num_inputs,
+                        None,
+                    ))
+                } else {
+                    None
+                };
+
             Ok(serde_json::json!({
                 "status": "ok",
                 "graph_name": graph.name,
@@ -104,6 +131,8 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
                 "mlir": mlir,
                 "cuda_hip": cuda_hip,
                 "mlx": mlx,
+                "llvm_gpu": llvm_gpu,
+                "llvm_pair_template": llvm_pair_template,
                 "tier0_egg_p1_requests": tier0_requests,
                 "compiler_lab_case": compiler_lab_case,
             }))

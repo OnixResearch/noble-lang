@@ -9,3 +9,4 @@
 ## Phase 3: End-to-End Equivalence Verification
 
 - [x] [serial] Execute `verification/gpu-lower/run.mjs` (`GPU-LOWER-01`..`GPU-LOWER-06`) exercising live Lean 4.35 translation validation across all 4 targets, `cc -O0`/`-O2` 128-vector `compiler-lab` differential parity, `NGRAPH-ERR-01` controls, and 3-tier Gödel corpus admission. r[GPU-LOWER-01] r[GPU-EQUIV-01]
+- [x] [serial] Execute `verification/gpu-lower/hardware.mjs` (`GPU-HW-01`..`GPU-HW-05`) exercising real `mlir-opt` -> `mlir-translate` -> `llc` x86_64/NVPTX/AMDGPU lowering, live NVIDIA GB10 GPU execution on `spark-e442` via `libcuda.so`, and real `compiler-lab validate llvm-pair` + pinned Alive2 v21.0 (`alive-tv`) equivalence & refutation. r[GPU-LOWER-01] r[GPU-EQUIV-01]

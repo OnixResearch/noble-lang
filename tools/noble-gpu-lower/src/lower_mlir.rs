@@ -8,6 +8,7 @@ use crate::ir::{blake3_domain, EggExpr, GraphProfile, NGraph, NodeOp};
 pub struct MlirArtifact {
     pub dialect_profile: String,
     pub mlir_source: String,
+    pub scalar_mlir_source: String,
     pub artifact_blake3: String,
 }
 
@@ -126,7 +127,9 @@ pub fn emit_mlir(graph: &NGraph) -> Result<MlirArtifact, String> {
         out_names.join(", "),
         rets.join(", ")
     ));
-    s.push_str("  }\n\n");
+    s.push_str("  }\n");
+    let scalar_mlir_source = format!("{s}}}\n");
+    s.push('\n');
 
     // 2. Batch memref/scf wrapper ready for `mlir-opt` -> LLVM / NVVM (CUDA) / ROCDL (HIP)
     let mut batch_args = Vec::new();
@@ -176,6 +179,7 @@ pub fn emit_mlir(graph: &NGraph) -> Result<MlirArtifact, String> {
         dialect_profile: "mlir-arith-scf-memref/v1".to_string(),
         artifact_blake3: blake3_domain("noble-mlir-artifact/v1", s.as_bytes()),
         mlir_source: s,
+        scalar_mlir_source,
     })
 }
 
