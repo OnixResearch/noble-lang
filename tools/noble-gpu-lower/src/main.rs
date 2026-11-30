@@ -31,6 +31,7 @@ use noble_gpu_lower::lower_rwkv7_1b5_fast::build_rwkv7_1b5_fast_artifact;
 use noble_gpu_lower::lower_rwkv7_layer::{emit_rwkv7_layer_bundle, Rwkv7LayerConfig};
 use noble_gpu_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
 use noble_gpu_lower::lsp_server::{run_check_cli, run_lsp_stdio, CheckCliArgs};
+use noble_gpu_lower::nssa_merkle::hash_nssa_source;
 use noble_gpu_lower::nssa_module::{lower_nssa_module_to_llvm, run_build_nssa, BuildNssaArgs};
 use noble_gpu_lower::refinement_store::{
     run_propagate_hash, run_register_refinement, run_resolve_pinned, PropagateHashArgs,
@@ -106,6 +107,9 @@ enum LowerRequest {
         source_dir: String,
         #[serde(default)]
         debug_dwarf: bool,
+    },
+    MerkleHash {
+        nssa_source: String,
     },
     CheckAffineLinearity {
         fn_name: String,
@@ -345,6 +349,10 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
             )?;
             serde_json::to_value(art).map_err(|e| e.to_string())
         }
+        LowerRequest::MerkleHash { nssa_source } => {
+            let report = hash_nssa_source(&nssa_source)?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
         LowerRequest::CheckAffineLinearity {
             fn_name,
             num_buffers,
@@ -569,6 +577,42 @@ fn main() {
                     "{}",
                     serde_json::to_string_pretty(&err.to_json(Some(&path_str))).unwrap_or_default()
                 );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("merkle-hash") {
+        let rest = &args[2..];
+        let nssa_path = match rest.first().filter(|s| !s.starts_with("--")) {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error":"merkle-hash requires <FILE.nssa>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let src = match std::fs::read_to_string(&nssa_path) {
+            Ok(s) => s,
+            Err(e) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error": format!("failed reading {}: {e}", nssa_path.display())})
+                );
+                std::process::exit(1);
+            }
+        };
+        match hash_nssa_source(&src) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            }
+            Err(e) => {
+                println!("{}", serde_json::json!({"status": "error", "error": e}));
                 std::process::exit(1);
             }
         }

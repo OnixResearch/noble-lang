@@ -28,6 +28,8 @@ pub struct BuildNssaArgs {
 pub struct NssaStructSummary {
     pub name: String,
     pub fields: Vec<(String, String)>,
+    #[serde(default)]
+    pub nominal_unique: bool,
     pub line: u32,
 }
 
@@ -35,6 +37,8 @@ pub struct NssaStructSummary {
 pub struct NssaEnumSummary {
     pub name: String,
     pub variants: Vec<(String, Option<String>)>,
+    #[serde(default)]
+    pub nominal_unique: bool,
     pub line: u32,
 }
 
@@ -44,6 +48,17 @@ pub struct NssaFunctionSummary {
     pub num_buffers: usize,
     pub value_params: Vec<String>,
     pub ret_ty: String,
+    pub line: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SliceMapInstanceSummary {
+    pub caller: String,
+    pub callee: String,
+    pub callee_merkle_hash: String,
+    pub instance_hash: String,
+    pub elem_in: String,
+    pub elem_out: String,
     pub line: u32,
 }
 
@@ -57,6 +72,8 @@ pub struct NssaModuleArtifacts {
     #[serde(default)]
     pub enums: Vec<NssaEnumSummary>,
     pub functions: Vec<NssaFunctionSummary>,
+    #[serde(default)]
+    pub slice_map_instances: Vec<SliceMapInstanceSummary>,
     pub raw_source_blake3: String,
     pub debug_dwarf: bool,
     pub dwarf_locations_emitted: usize,
@@ -82,43 +99,87 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
     let mut toks = Vec::new();
     for (line_idx, raw_line) in src.lines().enumerate() {
         let line_no = (line_idx + 1) as u32;
-        let code = raw_line.split("//").next().unwrap_or(raw_line);
-        let code = code.split('#').next().unwrap_or(code);
-        let bytes = code.as_bytes();
+        let bytes = raw_line.as_bytes();
         let mut i = 0;
+        let mut seen_non_ws = false;
         while i < bytes.len() {
             let ch = bytes[i] as char;
             if ch.is_ascii_whitespace() {
                 i += 1;
                 continue;
             }
+            if i + 1 < bytes.len() && &raw_line[i..i + 2] == "//" {
+                break;
+            }
             let col = (i + 1) as u32;
-            if i + 1 < bytes.len() && &code[i..i + 2] == "->" {
+            if ch == '"' {
+                seen_non_ws = true;
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    let c = bytes[i] as char;
+                    if c == '\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    if c == '"' {
+                        break;
+                    }
+                }
                 toks.push(Tok {
-                    text: "->".into(),
+                    text: raw_line[start..i].to_string(),
                     line: line_no,
                     col,
                 });
-                i += 2;
                 continue;
             }
-            if i + 1 < bytes.len() && &code[i..i + 2] == "=>" {
-                toks.push(Tok {
-                    text: "=>".into(),
-                    line: line_no,
-                    col,
-                });
-                i += 2;
-                continue;
+            if ch == '#' {
+                if !seen_non_ws {
+                    break;
+                }
+                let mut end = i + 1;
+                while end < bytes.len() {
+                    let c = bytes[end] as char;
+                    if c.is_ascii_whitespace()
+                        || matches!(c, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';')
+                    {
+                        break;
+                    }
+                    if end + 1 < bytes.len()
+                        && matches!(&raw_line[end..end + 2], "->" | "=>" | "|>" | "//")
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+                let hex_part = &raw_line[i + 1..end];
+                if !hex_part.is_empty() && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    toks.push(Tok {
+                        text: raw_line[i..end].to_string(),
+                        line: line_no,
+                        col,
+                    });
+                    i = end;
+                    continue;
+                }
+                // Otherwise `#` begins a line comment.
+                break;
             }
-            if i + 1 < bytes.len() && &code[i..i + 2] == "::" {
-                toks.push(Tok {
-                    text: "::".into(),
-                    line: line_no,
-                    col,
-                });
-                i += 2;
-                continue;
+            seen_non_ws = true;
+            if i + 1 < bytes.len() {
+                match &raw_line[i..i + 2] {
+                    "->" | "=>" | "::" | "|>" => {
+                        toks.push(Tok {
+                            text: raw_line[i..i + 2].to_string(),
+                            line: line_no,
+                            col,
+                        });
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             if matches!(ch, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';') {
                 toks.push(Tok {
@@ -133,17 +194,19 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
             while i < bytes.len() {
                 let c = bytes[i] as char;
                 if c.is_ascii_whitespace()
-                    || matches!(c, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';')
+                    || matches!(c, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';' | '"' | '#')
                 {
                     break;
                 }
-                if i + 1 < bytes.len() && (&code[i..i + 2] == "->" || &code[i..i + 2] == "=>") {
+                if i + 1 < bytes.len()
+                    && matches!(&raw_line[i..i + 2], "->" | "=>" | "::" | "|>" | "//")
+                {
                     break;
                 }
                 i += 1;
             }
             toks.push(Tok {
-                text: code[start..i].to_string(),
+                text: raw_line[start..i].to_string(),
                 line: line_no,
                 col,
             });
@@ -152,25 +215,58 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
     toks
 }
 
+fn unescape_quoted_str(raw: &str, line: u32) -> Result<String, String> {
+    if !(raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2) {
+        return Err(format!(
+            "E_PARSE_SYNTAX (line {line}): expected quoted string literal, got `{raw}`"
+        ));
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => {
+                    return Err(format!(
+                        "E_PARSE_SYNTAX (line {line}): unterminated escape in string literal"
+                    ))
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // AST
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BufKind {
+pub(crate) enum BufKind {
     Word64,
     Byte8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ElemKind {
+pub(crate) enum ElemKind {
     I64,
     F64,
     U8,
 }
 
 impl ElemKind {
-    fn buf_kind(self) -> BufKind {
+    pub(crate) fn buf_kind(self) -> BufKind {
         match self {
             ElemKind::I64 | ElemKind::F64 => BufKind::Word64,
             ElemKind::U8 => BufKind::Byte8,
@@ -179,7 +275,7 @@ impl ElemKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum NssaTy {
+pub(crate) enum NssaTy {
     I64,
     F64,
     Sum,
@@ -189,7 +285,7 @@ enum NssaTy {
 }
 
 impl NssaTy {
-    fn display_name(&self) -> String {
+    pub(crate) fn display_name(&self) -> String {
         match self {
             NssaTy::I64 => "i64".into(),
             NssaTy::F64 => "f64".into(),
@@ -200,7 +296,7 @@ impl NssaTy {
         }
     }
 
-    fn llvm_ty(&self) -> Result<String, String> {
+    pub(crate) fn llvm_ty(&self) -> Result<String, String> {
         match self {
             NssaTy::I64 => Ok("i64".into()),
             NssaTy::F64 => Ok("double".into()),
@@ -215,57 +311,59 @@ impl NssaTy {
 }
 
 #[derive(Clone, Debug)]
-struct StructDef {
-    name: String,
-    fields: Vec<(String, NssaTy)>,
-    line: u32,
+pub(crate) struct StructDef {
+    pub(crate) name: String,
+    pub(crate) fields: Vec<(String, NssaTy)>,
+    pub(crate) nominal_salt: Option<String>,
+    pub(crate) line: u32,
 }
 
 #[derive(Clone, Debug)]
-struct EnumVariantDef {
-    name: String,
-    tag: i64,
-    payload_ty: Option<NssaTy>,
+pub(crate) struct EnumVariantDef {
+    pub(crate) name: String,
+    pub(crate) tag: i64,
+    pub(crate) payload_ty: Option<NssaTy>,
 }
 
 #[derive(Clone, Debug)]
-struct EnumDef {
-    name: String,
-    variants: Vec<EnumVariantDef>,
-    line: u32,
+pub(crate) struct EnumDef {
+    pub(crate) name: String,
+    pub(crate) variants: Vec<EnumVariantDef>,
+    pub(crate) nominal_salt: Option<String>,
+    pub(crate) line: u32,
 }
 
 #[derive(Clone, Debug)]
-struct MatchArm {
-    loc: Loc,
-    enum_name: String,
-    variant: String,
-    bind_var: Option<String>,
-    body: Vec<SpannedStmt>,
-    yield_op: Operand,
+pub(crate) struct MatchArm {
+    pub(crate) loc: Loc,
+    pub(crate) enum_name: String,
+    pub(crate) variant: String,
+    pub(crate) bind_var: Option<String>,
+    pub(crate) body: Vec<SpannedStmt>,
+    pub(crate) yield_op: Operand,
 }
 
 #[derive(Clone, Debug)]
-enum Operand {
+pub(crate) enum Operand {
     Var(String),
     Int(i64),
     Float(f64),
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Loc {
-    line: u32,
-    col: u32,
+pub(crate) struct Loc {
+    pub(crate) line: u32,
+    pub(crate) col: u32,
 }
 
 #[derive(Clone, Debug)]
-struct SpannedStmt {
-    loc: Loc,
-    kind: StmtKind,
+pub(crate) struct SpannedStmt {
+    pub(crate) loc: Loc,
+    pub(crate) kind: StmtKind,
 }
 
 #[derive(Clone, Debug)]
-enum StmtKind {
+pub(crate) enum StmtKind {
     Assign {
         dst: String,
         op: String,
@@ -321,6 +419,12 @@ enum StmtKind {
         slice: String,
         buf_kind: BufKind,
     },
+    SliceMap {
+        dst: Option<String>,
+        callee: String,
+        in_slice: String,
+        out_slice: String,
+    },
     BufLoad {
         dst: String,
         buf: String,
@@ -368,22 +472,22 @@ enum StmtKind {
 }
 
 #[derive(Clone, Debug)]
-struct FnDef {
-    name: String,
-    line: u32,
-    buf_params: Vec<(String, BufKind)>,
-    value_params: Vec<(String, NssaTy)>,
-    ret_ty: NssaTy,
-    stmts: Vec<SpannedStmt>,
+pub(crate) struct FnDef {
+    pub(crate) name: String,
+    pub(crate) line: u32,
+    pub(crate) buf_params: Vec<(String, BufKind)>,
+    pub(crate) value_params: Vec<(String, NssaTy)>,
+    pub(crate) ret_ty: NssaTy,
+    pub(crate) stmts: Vec<SpannedStmt>,
 }
 
 #[derive(Clone, Debug)]
-struct NssaModule {
-    structs: Vec<StructDef>,
-    struct_map: BTreeMap<String, StructDef>,
-    enums: Vec<EnumDef>,
-    enum_map: BTreeMap<String, EnumDef>,
-    functions: Vec<FnDef>,
+pub(crate) struct NssaModule {
+    pub(crate) structs: Vec<StructDef>,
+    pub(crate) struct_map: BTreeMap<String, StructDef>,
+    pub(crate) enums: Vec<EnumDef>,
+    pub(crate) enum_map: BTreeMap<String, EnumDef>,
+    pub(crate) functions: Vec<FnDef>,
 }
 
 // ---------------------------------------------------------------------------
@@ -396,11 +500,26 @@ struct Parser<'a> {
     all_defined_vars: BTreeSet<String>,
     known_structs: BTreeSet<String>,
     known_enums: BTreeSet<String>,
+    pipe_tmp_counter: usize,
 }
 
 impl<'a> Parser<'a> {
     fn peek(&self) -> Option<&str> {
         self.toks.get(self.pos).map(|t| t.text.as_str())
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<&str> {
+        self.toks.get(self.pos + offset).map(|t| t.text.as_str())
+    }
+
+    fn fresh_pipe_var(&mut self) -> String {
+        loop {
+            let name = format!("%__pipe_{}", self.pipe_tmp_counter);
+            self.pipe_tmp_counter += 1;
+            if self.all_defined_vars.insert(name.clone()) {
+                return name;
+            }
+        }
     }
 
     fn peek_loc(&self) -> Loc {
@@ -508,7 +627,11 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn parse_struct_def(&mut self) -> Result<StructDef, String> {
+    fn parse_struct_def(
+        &mut self,
+        is_unique: bool,
+        explicit_salt: Option<String>,
+    ) -> Result<StructDef, String> {
         let kw = self.expect("struct")?;
         let name_tok = self.next_tok()?;
         let name = name_tok.text;
@@ -549,14 +672,24 @@ impl<'a> Parser<'a> {
                 kw.line
             ));
         }
+        let nominal_salt = if is_unique {
+            Some(explicit_salt.unwrap_or_else(|| name.clone()))
+        } else {
+            None
+        };
         Ok(StructDef {
             name,
             fields,
+            nominal_salt,
             line: kw.line,
         })
     }
 
-    fn parse_enum_def(&mut self) -> Result<EnumDef, String> {
+    fn parse_enum_def(
+        &mut self,
+        is_unique: bool,
+        explicit_salt: Option<String>,
+    ) -> Result<EnumDef, String> {
         let kw = self.expect("enum")?;
         let name_tok = self.next_tok()?;
         let name = name_tok.text;
@@ -627,15 +760,22 @@ impl<'a> Parser<'a> {
                 kw.line
             ));
         }
+        let nominal_salt = if is_unique {
+            Some(explicit_salt.unwrap_or_else(|| name.clone()))
+        } else {
+            None
+        };
         Ok(EnumDef {
             name,
             variants,
+            nominal_salt,
             line: kw.line,
         })
     }
 
     fn parse_fn_def(&mut self) -> Result<FnDef, String> {
         self.all_defined_vars.clear();
+        self.pipe_tmp_counter = 0;
         let kw = self.expect("fn")?;
         let name = self.next()?;
         self.expect("(")?;
@@ -745,6 +885,23 @@ impl<'a> Parser<'a> {
                             idx,
                             val,
                             elem,
+                        },
+                    });
+                }
+                Some("slice.map") => {
+                    self.next()?;
+                    let callee = self.next()?;
+                    self.expect(",")?;
+                    let in_slice = self.next()?;
+                    self.expect(",")?;
+                    let out_slice = self.next()?;
+                    stmts.push(SpannedStmt {
+                        loc,
+                        kind: StmtKind::SliceMap {
+                            dst: None,
+                            callee,
+                            in_slice,
+                            out_slice,
                         },
                     });
                 }
@@ -1046,9 +1203,77 @@ impl<'a> Parser<'a> {
                                 },
                             });
                         }
+                        Some("slice.map") => {
+                            self.next()?;
+                            let callee = self.next()?;
+                            self.expect(",")?;
+                            let in_slice = self.next()?;
+                            self.expect(",")?;
+                            let out_slice = self.next()?;
+                            stmts.push(SpannedStmt {
+                                loc,
+                                kind: StmtKind::SliceMap {
+                                    dst: Some(dst),
+                                    callee,
+                                    in_slice,
+                                    out_slice,
+                                },
+                            });
+                        }
                         Some("iterate") => {
                             let kind = self.parse_iterate(Some(dst))?;
                             stmts.push(SpannedStmt { loc, kind });
+                        }
+                        Some(_) if self.peek_at(1) == Some("|>") => {
+                            // Pipe sugar `|>` desugars STRICTLY into ordinary SSA `call` statements
+                            // with ZERO implicit copies!
+                            let mut cur_op = self.parse_operand()?;
+                            let mut stages: Vec<(Loc, String, Vec<Operand>)> = Vec::new();
+                            while self.peek() == Some("|>") {
+                                let stage_loc = self.peek_loc();
+                                self.next()?;
+                                let callee_tok = self.next_tok()?;
+                                if callee_tok.text.starts_with('%') {
+                                    return Err(format!(
+                                        "E_PARSE_SYNTAX (line {}): pipe stage callee `{}` cannot be an SSA value",
+                                        callee_tok.line, callee_tok.text
+                                    ));
+                                }
+                                let mut extra_args = Vec::new();
+                                if self.peek() == Some("(") {
+                                    self.next()?;
+                                    while self.peek() != Some(")") {
+                                        extra_args.push(self.parse_operand()?);
+                                        if self.peek() == Some(",") {
+                                            self.next()?;
+                                        }
+                                    }
+                                    self.expect(")")?;
+                                }
+                                stages.push((stage_loc, callee_tok.text, extra_args));
+                            }
+                            let stage_count = stages.len();
+                            for (idx, (stage_loc, callee, extra_args)) in
+                                stages.into_iter().enumerate()
+                            {
+                                let stage_dst = if idx + 1 == stage_count {
+                                    dst.clone()
+                                } else {
+                                    self.fresh_pipe_var()
+                                };
+                                let mut args = Vec::with_capacity(1 + extra_args.len());
+                                args.push(cur_op);
+                                args.extend(extra_args);
+                                stmts.push(SpannedStmt {
+                                    loc: stage_loc,
+                                    kind: StmtKind::Call {
+                                        dst: stage_dst.clone(),
+                                        callee,
+                                        args,
+                                    },
+                                });
+                                cur_op = Operand::Var(stage_dst);
+                            }
                         }
                         Some(_) => {
                             let op = self.next()?;
@@ -1123,13 +1348,45 @@ impl<'a> Parser<'a> {
             self.skip_semis();
             match self.peek() {
                 None => break,
+                Some("unique") => {
+                    self.next()?;
+                    let explicit_salt = if let Some(tok) = self.peek() {
+                        if tok.starts_with('"') {
+                            let st = self.next_tok()?;
+                            Some(unescape_quoted_str(&st.text, st.line)?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    match self.peek() {
+                        Some("struct") => {
+                            let sdef = self.parse_struct_def(true, explicit_salt)?;
+                            struct_map.insert(sdef.name.clone(), sdef.clone());
+                            structs.push(sdef);
+                        }
+                        Some("enum") => {
+                            let edef = self.parse_enum_def(true, explicit_salt)?;
+                            enum_map.insert(edef.name.clone(), edef.clone());
+                            enums.push(edef);
+                        }
+                        other => {
+                            let loc = self.peek_loc();
+                            return Err(format!(
+                                "E_PARSE_TOPLEVEL (line {}): expected `struct` or `enum` after `unique`, got `{other:?}`",
+                                loc.line
+                            ));
+                        }
+                    }
+                }
                 Some("struct") => {
-                    let sdef = self.parse_struct_def()?;
+                    let sdef = self.parse_struct_def(false, None)?;
                     struct_map.insert(sdef.name.clone(), sdef.clone());
                     structs.push(sdef);
                 }
                 Some("enum") => {
-                    let edef = self.parse_enum_def()?;
+                    let edef = self.parse_enum_def(false, None)?;
                     enum_map.insert(edef.name.clone(), edef.clone());
                     enums.push(edef);
                 }
@@ -1146,14 +1403,11 @@ impl<'a> Parser<'a> {
                 Some(other) => {
                     let loc = self.peek_loc();
                     return Err(format!(
-                        "E_PARSE_TOPLEVEL (line {}): expected `struct`, `enum`, or `fn`, got `{other}`",
+                        "E_PARSE_TOPLEVEL (line {}): expected `struct`, `enum`, `unique`, or `fn`, got `{other}`",
                         loc.line
                     ));
                 }
             }
-        }
-        if functions.is_empty() {
-            return Err("E_EMPTY_MODULE: .nssa module contains no functions".into());
         }
         Ok(NssaModule {
             structs,
@@ -1165,7 +1419,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn parse_nssa_module(src: &str) -> Result<NssaModule, String> {
+pub(crate) fn parse_nssa_module(src: &str) -> Result<NssaModule, String> {
     let toks = tokenize_nssa(src);
     let mut parser = Parser {
         toks: &toks,
@@ -1173,6 +1427,7 @@ fn parse_nssa_module(src: &str) -> Result<NssaModule, String> {
         all_defined_vars: BTreeSet::new(),
         known_structs: BTreeSet::new(),
         known_enums: BTreeSet::new(),
+        pipe_tmp_counter: 0,
     };
     parser.parse_module()
 }
@@ -1422,6 +1677,12 @@ struct FnEmitter<'a> {
     structs: &'a BTreeMap<String, StructDef>,
     enums: &'a BTreeMap<String, EnumDef>,
     fn_sigs: &'a BTreeMap<String, FnSig>,
+    fn_defs: &'a BTreeMap<String, &'a FnDef>,
+    type_hashes: &'a BTreeMap<String, String>,
+    fn_merkle_hashes: &'a BTreeMap<String, String>,
+    cur_fn_name: String,
+    inlining_stack: Vec<String>,
+    slice_map_instances: Vec<SliceMapInstanceSummary>,
     md: &'a mut MetadataPool,
     scope_id: Option<usize>,
     body: String,
@@ -1434,10 +1695,15 @@ struct FnEmitter<'a> {
 }
 
 impl<'a> FnEmitter<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         structs: &'a BTreeMap<String, StructDef>,
         enums: &'a BTreeMap<String, EnumDef>,
         fn_sigs: &'a BTreeMap<String, FnSig>,
+        fn_defs: &'a BTreeMap<String, &'a FnDef>,
+        type_hashes: &'a BTreeMap<String, String>,
+        fn_merkle_hashes: &'a BTreeMap<String, String>,
+        cur_fn_name: String,
         md: &'a mut MetadataPool,
         scope_id: Option<usize>,
     ) -> Self {
@@ -1445,6 +1711,12 @@ impl<'a> FnEmitter<'a> {
             structs,
             enums,
             fn_sigs,
+            fn_defs,
+            type_hashes,
+            fn_merkle_hashes,
+            cur_fn_name,
+            inlining_stack: Vec::new(),
+            slice_map_instances: Vec::new(),
             md,
             scope_id,
             body: String::new(),
@@ -1454,6 +1726,188 @@ impl<'a> FnEmitter<'a> {
             uses_fabs: false,
             linear_ops_checked: 0,
             dwarf_locs_emitted: 0,
+        }
+    }
+
+    fn resolve_callee(&self, callee: &str, loc: Loc) -> Result<String, String> {
+        if let Some(hex_raw) = callee.strip_prefix('#') {
+            let hex = hex_raw.to_ascii_lowercase();
+            if hex.len() < 8 || hex.len() > 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "E_HASH_PREFIX_TOO_SHORT (line {}): Merkle hash callee `{callee}` must have 8..=64 hex characters",
+                    loc.line
+                ));
+            }
+            let matches: Vec<(&String, &String)> = self
+                .fn_merkle_hashes
+                .iter()
+                .filter(|(_, h)| h.starts_with(&hex))
+                .collect();
+            let distinct_hashes: BTreeSet<&str> = matches.iter().map(|(_, h)| h.as_str()).collect();
+            match distinct_hashes.len() {
+                0 => Err(format!(
+                    "E_HASH_UNRESOLVED (line {}): no function in module matches Merkle hash `{callee}`",
+                    loc.line
+                )),
+                1 => Ok(matches[0].0.clone()),
+                _ => {
+                    let names: Vec<&str> = matches.iter().map(|(n, _)| n.as_str()).collect();
+                    Err(format!(
+                        "E_HASH_AMBIGUOUS (line {}): Merkle hash prefix `{callee}` matches multiple distinct functions: {names:?}",
+                        loc.line
+                    ))
+                }
+            }
+        } else {
+            if !self.fn_sigs.contains_key(callee) {
+                return Err(format!(
+                    "E_UNKNOWN_FN (line {}): undefined callee `{callee}`",
+                    loc.line
+                ));
+            }
+            Ok(callee.to_string())
+        }
+    }
+
+    fn types_structurally_equal(&self, a: &NssaTy, b: &NssaTy) -> bool {
+        if a == b {
+            return true;
+        }
+        match (a, b) {
+            (NssaTy::Struct(sa), NssaTy::Struct(sb)) => {
+                matches!(
+                    (self.type_hashes.get(sa), self.type_hashes.get(sb)),
+                    (Some(ha), Some(hb)) if ha == hb
+                )
+            }
+            (NssaTy::Enum(ea), NssaTy::Enum(eb)) => {
+                matches!(
+                    (self.type_hashes.get(ea), self.type_hashes.get(eb)),
+                    (Some(ha), Some(hb)) if ha == hb
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn coerce_value(
+        &mut self,
+        val: SsaVal,
+        exp_ty: &NssaTy,
+        loc: Loc,
+        ctx: &str,
+    ) -> Result<SsaVal, String> {
+        let got_ty = val.value_ty()?;
+        if &got_ty == exp_ty {
+            return Ok(val);
+        }
+        if !self.types_structurally_equal(&got_ty, exp_ty) {
+            return Err(format!(
+                "E_TYPE_MISMATCH (line {}): {ctx} expects {}, got {}",
+                loc.line,
+                exp_ty.display_name(),
+                got_ty.display_name()
+            ));
+        }
+        match (val, exp_ty) {
+            (
+                SsaVal::Struct {
+                    name: src_name,
+                    reg: src_reg,
+                },
+                NssaTy::Struct(dst_name),
+            ) => {
+                let src_def = self
+                    .structs
+                    .get(&src_name)
+                    .ok_or_else(|| format!("E_STRUCT_UNKNOWN: `{src_name}`"))?
+                    .clone();
+                let dst_def = self
+                    .structs
+                    .get(dst_name)
+                    .ok_or_else(|| format!("E_STRUCT_UNKNOWN: `{dst_name}`"))?
+                    .clone();
+                let mut cur_reg = "poison".to_string();
+                for (idx, ((_, src_fty), (_, dst_fty))) in
+                    src_def.fields.iter().zip(dst_def.fields.iter()).enumerate()
+                {
+                    let ext = self.fresh("coext_");
+                    self.emit_inst(
+                        &format!("{ext} = extractvalue %struct.{src_name} {src_reg}, {idx}"),
+                        loc,
+                    );
+                    let fval = match src_fty {
+                        NssaTy::I64 => SsaVal::I64(ext),
+                        NssaTy::F64 => SsaVal::F64(ext),
+                        NssaTy::Struct(sn) => SsaVal::Struct {
+                            name: sn.clone(),
+                            reg: ext,
+                        },
+                        NssaTy::Enum(en) => SsaVal::Enum {
+                            name: en.clone(),
+                            reg: ext,
+                        },
+                        other => {
+                            return Err(format!(
+                                "E_TYPE_MISMATCH: unsupported struct coercion field `{}`",
+                                other.display_name()
+                            ))
+                        }
+                    };
+                    let coerced = self.coerce_value(fval, dst_fty, loc, ctx)?;
+                    let (lt, freg) = coerced.llvm_reg_and_ty()?;
+                    let next_reg = self.fresh("coins_");
+                    self.emit_inst(
+                        &format!(
+                            "{next_reg} = insertvalue %struct.{dst_name} {cur_reg}, {lt} {freg}, {idx}"
+                        ),
+                        loc,
+                    );
+                    cur_reg = next_reg;
+                }
+                Ok(SsaVal::Struct {
+                    name: dst_name.clone(),
+                    reg: cur_reg,
+                })
+            }
+            (
+                SsaVal::Enum {
+                    name: src_name,
+                    reg: src_reg,
+                },
+                NssaTy::Enum(dst_name),
+            ) => {
+                let tag = self.fresh("coetag_");
+                let pay = self.fresh("coepay_");
+                let r0 = self.fresh("coe0_");
+                let r1 = self.fresh("coe1_");
+                self.emit_inst(
+                    &format!("{tag} = extractvalue %enum.{src_name} {src_reg}, 0"),
+                    loc,
+                );
+                self.emit_inst(
+                    &format!("{pay} = extractvalue %enum.{src_name} {src_reg}, 1"),
+                    loc,
+                );
+                self.emit_inst(
+                    &format!("{r0} = insertvalue %enum.{dst_name} poison, i64 {tag}, 0"),
+                    loc,
+                );
+                self.emit_inst(
+                    &format!("{r1} = insertvalue %enum.{dst_name} {r0}, i64 {pay}, 1"),
+                    loc,
+                );
+                Ok(SsaVal::Enum {
+                    name: dst_name.clone(),
+                    reg: r1,
+                })
+            }
+            _ => Err(format!(
+                "E_TYPE_MISMATCH (line {}): {ctx} expects {}, got {}",
+                loc.line,
+                exp_ty.display_name(),
+                got_ty.display_name()
+            )),
         }
     }
 
@@ -1672,9 +2126,10 @@ impl<'a> FnEmitter<'a> {
                     env.insert(dst.clone(), val);
                 }
                 StmtKind::Call { dst, callee, args } => {
+                    let resolved_callee = self.resolve_callee(callee, loc)?;
                     let sig = self
                         .fn_sigs
-                        .get(callee)
+                        .get(&resolved_callee)
                         .ok_or_else(|| {
                             format!(
                                 "E_UNKNOWN_FN (line {}): undefined callee `{callee}`",
@@ -1692,6 +2147,7 @@ impl<'a> FnEmitter<'a> {
                         ));
                     }
                     let mut llvm_args = Vec::with_capacity(args.len());
+                    let mut coerced_val_args = Vec::with_capacity(sig.value_params.len());
                     let mut used_buf_roots = BTreeSet::new();
                     for (i, arg) in args.iter().enumerate() {
                         let v = self.eval_op(arg, env)?;
@@ -1727,23 +2183,53 @@ impl<'a> FnEmitter<'a> {
                             }
                         } else {
                             let exp_ty = &sig.value_params[i - buf_count];
-                            let got_ty = v.value_ty()?;
-                            if &got_ty != exp_ty {
-                                return Err(format!(
-                                    "E_TYPE_MISMATCH (line {}): arg {i} of `{callee}` expects {}, got {}",
-                                    loc.line,
-                                    exp_ty.display_name(),
-                                    got_ty.display_name()
-                                ));
-                            }
-                            let (lt, reg) = v.llvm_reg_and_ty()?;
+                            let ctx = format!("arg {i} of `{callee}`");
+                            let coerced = self.coerce_value(v, exp_ty, loc, &ctx)?;
+                            let (lt, reg) = coerced.llvm_reg_and_ty()?;
                             llvm_args.push(format!("{lt} {reg}"));
+                            coerced_val_args.push(coerced);
+                        }
+                    }
+                    // Inside static `slice.map` monomorphization, recursively inline pure
+                    // non-recursive callees so pipelines (`|>`, `call #hash`) lower to one flat
+                    // zero-call, zero-alloca, auto-vectorizable LLVM loop!
+                    if !self.inlining_stack.is_empty()
+                        && buf_count == 0
+                        && self.inlining_stack.len() < 8
+                        && !self.inlining_stack.contains(&resolved_callee)
+                    {
+                        if let Some(&callee_def) = self.fn_defs.get(&resolved_callee) {
+                            let mut inline_env = BTreeMap::new();
+                            for ((pname, _), val) in
+                                callee_def.value_params.iter().zip(coerced_val_args)
+                            {
+                                inline_env.insert(pname.clone(), val);
+                            }
+                            self.inlining_stack.push(resolved_callee.clone());
+                            let inline_res = self.emit_stmts(&callee_def.stmts, &mut inline_env);
+                            self.inlining_stack.pop();
+                            let (ret_val, ret_loc) = inline_res?.ok_or_else(|| {
+                                format!(
+                                    "E_MISSING_RET: inlined function `{resolved_callee}` missing `ret`"
+                                )
+                            })?;
+                            let coerced_ret = self.coerce_value(
+                                ret_val,
+                                &sig.ret_ty,
+                                ret_loc,
+                                &format!("return of `{resolved_callee}`"),
+                            )?;
+                            env.insert(dst.clone(), coerced_ret);
+                            continue;
                         }
                     }
                     let ret_llvm = sig.ret_ty.llvm_ty()?;
                     let r = self.fresh("call_");
                     self.emit_inst(
-                        &format!("{r} = call {ret_llvm} @{callee}({})", llvm_args.join(", ")),
+                        &format!(
+                            "{r} = call {ret_llvm} @{resolved_callee}({})",
+                            llvm_args.join(", ")
+                        ),
                         loc,
                     );
                     let res_val = match sig.ret_ty {
@@ -1800,22 +2286,15 @@ impl<'a> FnEmitter<'a> {
                     }
                     let mut cur_reg = "poison".to_string();
                     for (idx, (fname, fty)) in sdef.fields.iter().enumerate() {
-                        let fval = provided.get(fname).ok_or_else(|| {
+                        let fval = provided.get(fname).cloned().ok_or_else(|| {
                             format!(
                                 "E_STRUCT_MISSING_FIELD (line {}): missing field `{fname}` in `struct.new {struct_name}`",
                                 loc.line
                             )
                         })?;
-                        let got_ty = fval.value_ty()?;
-                        if &got_ty != fty {
-                            return Err(format!(
-                                "E_TYPE_MISMATCH (line {}): field `{struct_name}.{fname}` expects {}, got {}",
-                                loc.line,
-                                fty.display_name(),
-                                got_ty.display_name()
-                            ));
-                        }
-                        let (lt, reg) = fval.llvm_reg_and_ty()?;
+                        let ctx = format!("field `{struct_name}.{fname}`");
+                        let coerced = self.coerce_value(fval, fty, loc, &ctx)?;
+                        let (lt, reg) = coerced.llvm_reg_and_ty()?;
                         let next_reg = self.fresh("st_");
                         self.emit_inst(
                             &format!(
@@ -2251,6 +2730,231 @@ impl<'a> FnEmitter<'a> {
                         ));
                     }
                 },
+                StmtKind::SliceMap {
+                    dst,
+                    callee,
+                    in_slice,
+                    out_slice,
+                } => {
+                    if callee.starts_with('%') {
+                        return Err(format!(
+                            "E_SLICE_MAP_CAPTURE (line {}): `slice.map` callee `{callee}` must be a capture-free top-level function or `#hash`, not an SSA value",
+                            loc.line
+                        ));
+                    }
+                    let resolved_callee = self.resolve_callee(callee, loc)?;
+                    let sig = self
+                        .fn_sigs
+                        .get(&resolved_callee)
+                        .ok_or_else(|| {
+                            format!(
+                                "E_UNKNOWN_FN (line {}): undefined `slice.map` callee `{callee}`",
+                                loc.line
+                            )
+                        })?
+                        .clone();
+                    if !sig.buf_kinds.is_empty() {
+                        return Err(format!(
+                            "E_TYPE_MISMATCH (line {}): `slice.map` callee `{resolved_callee}` must be capture-free with zero buffer params, got {} buffer param(s)",
+                            loc.line,
+                            sig.buf_kinds.len()
+                        ));
+                    }
+                    if sig.value_params != vec![NssaTy::I64] || sig.ret_ty != NssaTy::I64 {
+                        return Err(format!(
+                            "E_TYPE_MISMATCH (line {}): `slice.map` callee `{resolved_callee}` must have capture-free signature `(i64) -> i64`",
+                            loc.line
+                        ));
+                    }
+                    let (in_root, in_base, in_off, in_len, in_kind) = match env
+                        .get(in_slice)
+                        .cloned()
+                    {
+                        Some(SsaVal::Slice {
+                            buf_root,
+                            base_ptr,
+                            off,
+                            len,
+                            buf_kind,
+                        }) => (buf_root, base_ptr, off, len, buf_kind),
+                        other => {
+                            return Err(format!(
+                                    "E_SLICE_EXPECTED (line {}): `slice.map` input `{in_slice}` expects slice, got {other:?}",
+                                    loc.line
+                                ));
+                        }
+                    };
+                    let (out_root, out_base, out_off, out_len, out_kind) = match env
+                        .get(out_slice)
+                        .cloned()
+                    {
+                        Some(SsaVal::Slice {
+                            buf_root,
+                            base_ptr,
+                            off,
+                            len,
+                            buf_kind,
+                        }) => (buf_root, base_ptr, off, len, buf_kind),
+                        other => {
+                            return Err(format!(
+                                    "E_SLICE_EXPECTED (line {}): `slice.map` output `{out_slice}` expects slice, got {other:?}",
+                                    loc.line
+                                ));
+                        }
+                    };
+                    if in_kind != BufKind::Word64 || out_kind != BufKind::Word64 {
+                        return Err(format!(
+                            "E_TYPE_MISMATCH (line {}): `slice.map` requires `i64` word slices (`Word64`), got `{in_kind:?}` and `{out_kind:?}`",
+                            loc.line
+                        ));
+                    }
+                    if in_root == out_root {
+                        return Err(format!(
+                            "E_AFFINE_ALIAS_VIOLATION (line {}): `slice.map` input `{in_slice}` and output `{out_slice}` alias the same linear buffer `buf_{in_root}`",
+                            loc.line
+                        ));
+                    }
+                    self.linear_ops_checked += 2;
+
+                    let callee_hash = self
+                        .fn_merkle_hashes
+                        .get(&resolved_callee)
+                        .cloned()
+                        .unwrap_or_default();
+                    let instance_hash = crate::nssa_merkle::compute_slice_map_instance_hash(
+                        &callee_hash,
+                        "i64",
+                        "i64",
+                    );
+                    self.slice_map_instances.push(SliceMapInstanceSummary {
+                        caller: self.cur_fn_name.clone(),
+                        callee: resolved_callee.clone(),
+                        callee_merkle_hash: callee_hash,
+                        instance_hash: instance_hash.clone(),
+                        elem_in: "i64".into(),
+                        elem_out: "i64".into(),
+                        line: loc.line,
+                    });
+
+                    // Effective length = min(in_len, out_len) (both >= 0 by slice.view clamping).
+                    let lt_len = self.fresh("sm_lt_");
+                    let eff_len = self.fresh("sm_n_");
+                    self.emit_inst(&format!("{lt_len} = icmp slt i64 {in_len}, {out_len}"), loc);
+                    self.emit_inst(
+                        &format!("{eff_len} = select i1 {lt_len}, i64 {in_len}, i64 {out_len}"),
+                        loc,
+                    );
+
+                    let pre_blk = self.cur_block.clone();
+                    let l_hdr = self.fresh_lbl("smap_hdr");
+                    let l_body = self.fresh_lbl("smap_body");
+                    let l_exit = self.fresh_lbl("smap_exit");
+                    let idx_phi = self.fresh("smi_");
+                    let idx_next = self.fresh("smi_next_");
+                    let cmp = self.fresh("sm_cmp_");
+
+                    // Pre-compile monomorphized loop body into a detached buffer!
+                    let saved_body = std::mem::take(&mut self.body);
+                    let saved_blk = self.cur_block.clone();
+                    self.cur_block = l_body.clone();
+
+                    let in_abs = self.fresh("sm_in_abs_");
+                    let in_ptr = self.fresh("sm_in_ptr_");
+                    let in_val = self.fresh("sm_in_val_");
+                    self.emit_inst(&format!("{in_abs} = add i64 {in_off}, {idx_phi}"), loc);
+                    self.emit_inst(
+                        &format!(
+                            "{in_ptr} = getelementptr inbounds i64, ptr {in_base}, i64 {in_abs}"
+                        ),
+                        loc,
+                    );
+                    self.emit_inst(&format!("{in_val} = load i64, ptr {in_ptr}, align 8"), loc);
+
+                    let mapped_reg = if self.inlining_stack.len() < 8
+                        && !self.inlining_stack.contains(&resolved_callee)
+                    {
+                        if let Some(&callee_def) = self.fn_defs.get(&resolved_callee) {
+                            let mut inline_env = BTreeMap::new();
+                            inline_env
+                                .insert(callee_def.value_params[0].0.clone(), SsaVal::I64(in_val));
+                            self.inlining_stack.push(resolved_callee.clone());
+                            let inline_res = self.emit_stmts(&callee_def.stmts, &mut inline_env);
+                            self.inlining_stack.pop();
+                            let (ret_val, _) = inline_res?.ok_or_else(|| {
+                                format!(
+                                    "E_MISSING_RET: `slice.map` callee `{resolved_callee}` missing `ret`"
+                                )
+                            })?;
+                            match ret_val {
+                                SsaVal::I64(r) => r,
+                                other => {
+                                    return Err(format!(
+                                        "E_TYPE_MISMATCH (line {}): `slice.map` callee `{resolved_callee}` returned non-i64 {other:?}",
+                                        loc.line
+                                    ))
+                                }
+                            }
+                        } else {
+                            let r = self.fresh("sm_call_");
+                            self.emit_inst(
+                                &format!("{r} = call i64 @{resolved_callee}(i64 {in_val})"),
+                                loc,
+                            );
+                            r
+                        }
+                    } else {
+                        let r = self.fresh("sm_call_");
+                        self.emit_inst(
+                            &format!("{r} = call i64 @{resolved_callee}(i64 {in_val})"),
+                            loc,
+                        );
+                        r
+                    };
+
+                    let out_abs = self.fresh("sm_out_abs_");
+                    let out_ptr = self.fresh("sm_out_ptr_");
+                    self.emit_inst(&format!("{out_abs} = add i64 {out_off}, {idx_phi}"), loc);
+                    self.emit_inst(
+                        &format!(
+                            "{out_ptr} = getelementptr inbounds i64, ptr {out_base}, i64 {out_abs}"
+                        ),
+                        loc,
+                    );
+                    self.emit_inst(
+                        &format!("store i64 {mapped_reg}, ptr {out_ptr}, align 8"),
+                        loc,
+                    );
+
+                    let body_end = self.cur_block.clone();
+                    let sub_body = std::mem::replace(&mut self.body, saved_body);
+                    self.cur_block = saved_blk;
+
+                    let loop_md = self.md.ensure_loop_md();
+                    self.body.push_str(&format!(
+                        "  ; slice.map monomorphized instance={} callee=@{resolved_callee}\n",
+                        instance_hash
+                    ));
+                    self.emit_inst(&format!("br label %{l_hdr}"), loc);
+                    self.emit_lbl(&l_hdr);
+                    self.emit_phi(&format!(
+                        "{idx_phi} = phi i64 [ 0, %{pre_blk} ], [ {idx_next}, %{body_end} ]"
+                    ));
+                    self.emit_inst(&format!("{cmp} = icmp slt i64 {idx_phi}, {eff_len}"), loc);
+                    self.emit_inst(
+                        &format!("br i1 {cmp}, label %{l_body}, label %{l_exit}"),
+                        loc,
+                    );
+                    self.emit_lbl(&l_body);
+                    self.body.push_str(&sub_body);
+                    self.cur_block = body_end;
+                    self.emit_inst(&format!("{idx_next} = add nuw nsw i64 {idx_phi}, 1"), loc);
+                    self.emit_inst(&format!("br label %{l_hdr}, !llvm.loop !{loop_md}"), loc);
+                    self.emit_lbl(&l_exit);
+
+                    if let Some(d) = dst {
+                        env.insert(d.clone(), SsaVal::I64(eff_len));
+                    }
+                }
                 StmtKind::SliceLoad {
                     dst,
                     slice,
@@ -2904,6 +3608,24 @@ impl<'a> FnEmitter<'a> {
 // Module Lowering Entrypoint
 // ---------------------------------------------------------------------------
 
+fn stmts_need_merkle(stmts: &[SpannedStmt]) -> bool {
+    stmts.iter().any(|st| match &st.kind {
+        StmtKind::Call { callee, .. } => callee.starts_with('#'),
+        StmtKind::SliceMap { .. } => true,
+        StmtKind::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_need_merkle(then_body) || stmts_need_merkle(else_body),
+        StmtKind::Case {
+            inl_body, inr_body, ..
+        } => stmts_need_merkle(inl_body) || stmts_need_merkle(inr_body),
+        StmtKind::Match { arms, .. } => arms.iter().any(|a| stmts_need_merkle(&a.body)),
+        StmtKind::Iterate { body, .. } => stmts_need_merkle(body),
+        _ => false,
+    })
+}
+
 /// Parses, type-/SSA-/linearity-checks, and lowers a multi-function `.nssa` module to
 /// zero-`alloca` x86_64 and AArch64 LLVM IR with optional full DWARF debug info (`--debug-dwarf`).
 pub fn lower_nssa_module_to_llvm(
@@ -2914,6 +3636,9 @@ pub fn lower_nssa_module_to_llvm(
     debug_dwarf: bool,
 ) -> Result<NssaModuleArtifacts, String> {
     let module = parse_nssa_module(nssa_source)?;
+    if module.functions.is_empty() {
+        return Err("E_EMPTY_MODULE: .nssa module contains no functions".into());
+    }
     if !module.functions.iter().any(|f| f.name == entry_name) {
         return Err(format!(
             "E_UNKNOWN_FN: entry function `{entry_name}` not found in .nssa module"
@@ -2922,7 +3647,21 @@ pub fn lower_nssa_module_to_llvm(
 
     let raw_b3 = blake3_domain("nssa-module-raw/v1", nssa_source.as_bytes());
 
+    let type_hashes = crate::nssa_merkle::compute_module_type_hashes(&module)?;
+    let fn_merkle_hashes: BTreeMap<String, String> =
+        if module.functions.iter().any(|f| stmts_need_merkle(&f.stmts)) {
+            let report = crate::nssa_merkle::hash_parsed_module(&module)?;
+            report
+                .functions
+                .into_iter()
+                .map(|f| (f.name, f.merkle_hash))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+
     let mut fn_sigs = BTreeMap::new();
+    let mut fn_defs: BTreeMap<String, &FnDef> = BTreeMap::new();
     for f in &module.functions {
         fn_sigs.insert(
             f.name.clone(),
@@ -2932,6 +3671,7 @@ pub fn lower_nssa_module_to_llvm(
                 ret_ty: f.ret_ty.clone(),
             },
         );
+        fn_defs.insert(f.name.clone(), f);
     }
 
     let mut type_decls = String::new();
@@ -2951,6 +3691,7 @@ pub fn lower_nssa_module_to_llvm(
         enum_summaries.push(NssaEnumSummary {
             name: e.name.clone(),
             variants: variant_pairs,
+            nominal_unique: e.nominal_salt.is_some(),
             line: e.line,
         });
     }
@@ -2971,6 +3712,7 @@ pub fn lower_nssa_module_to_llvm(
         struct_summaries.push(NssaStructSummary {
             name: s.name.clone(),
             fields: field_pairs,
+            nominal_unique: s.nominal_salt.is_some(),
             line: s.line,
         });
     }
@@ -2978,6 +3720,7 @@ pub fn lower_nssa_module_to_llvm(
     let mut md = MetadataPool::new(debug_dwarf, source_filename, source_dir);
     let mut fn_defs_ir = String::new();
     let mut fn_summaries = Vec::new();
+    let mut all_slice_map_instances = Vec::new();
     let mut uses_fabs = false;
     let mut total_linear_ops = 0usize;
     let mut max_buffers = 0usize;
@@ -2990,6 +3733,10 @@ pub fn lower_nssa_module_to_llvm(
             &module.struct_map,
             &module.enum_map,
             &fn_sigs,
+            &fn_defs,
+            &type_hashes,
+            &fn_merkle_hashes,
+            f.name.clone(),
             &mut md,
             sp_id,
         );
@@ -3043,21 +3790,15 @@ pub fn lower_nssa_module_to_llvm(
         let (ret_val, ret_loc) = emitter
             .emit_stmts(&f.stmts, &mut env)?
             .ok_or_else(|| format!("E_MISSING_RET: function `{}` missing `ret`", f.name))?;
-        let got_ret_ty = ret_val.value_ty()?;
-        if got_ret_ty != f.ret_ty {
-            return Err(format!(
-                "E_TYPE_MISMATCH: function `{}` return type mismatch: expected {}, got {}",
-                f.name,
-                f.ret_ty.display_name(),
-                got_ret_ty.display_name()
-            ));
-        }
-        let (ret_llvm_ty, ret_reg) = ret_val.llvm_reg_and_ty()?;
+        let ret_ctx = format!("function `{}` return", f.name);
+        let coerced_ret = emitter.coerce_value(ret_val, &f.ret_ty, ret_loc, &ret_ctx)?;
+        let (ret_llvm_ty, ret_reg) = coerced_ret.llvm_reg_and_ty()?;
         emitter.emit_inst(&format!("ret {ret_llvm_ty} {ret_reg}"), ret_loc);
 
         uses_fabs |= emitter.uses_fabs;
         total_linear_ops += emitter.linear_ops_checked;
         total_dwarf_locs += emitter.dwarf_locs_emitted;
+        all_slice_map_instances.extend(emitter.slice_map_instances);
 
         let dbg_attr = sp_id.map(|id| format!(" !dbg !{id}")).unwrap_or_default();
         fn_defs_ir.push_str(&format!(
@@ -3133,6 +3874,7 @@ target triple = \"{triple}\"\n\n\
         structs: struct_summaries,
         enums: enum_summaries,
         functions: fn_summaries,
+        slice_map_instances: all_slice_map_instances,
         raw_source_blake3: raw_b3,
         debug_dwarf,
         dwarf_locations_emitted: total_dwarf_locs,
@@ -3546,6 +4288,7 @@ pub fn run_build_nssa(args: &BuildNssaArgs) -> Result<serde_json::Value, String>
         "structs": art.structs,
         "enums": art.enums,
         "functions": art.functions,
+        "slice_map_instances": art.slice_map_instances,
         "raw_source_blake3": art.raw_source_blake3,
         "debug_dwarf": art.debug_dwarf,
         "dwarf_locations_emitted": art.dwarf_locations_emitted,

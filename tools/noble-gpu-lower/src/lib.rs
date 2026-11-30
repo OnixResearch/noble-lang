@@ -20,6 +20,7 @@ pub mod lower_rwkv7_1b5_fast;
 pub mod lower_rwkv7_layer;
 pub mod lower_wkv7_scan;
 pub mod lsp_server;
+pub mod nssa_merkle;
 pub mod nssa_module;
 pub mod refinement_store;
 pub mod rwkv7_constrained_decode;
