@@ -1703,18 +1703,22 @@ void check_wkv7(int64_t B, int64_t T, const float* s0, const float* w, const flo
       results['GPU-HW-29'] = m.gpu_hw_29;
     }
 
-    // ── GPU-HW-30..37: Closed-Loop Constrained 1.5B RWKV-7 + Zero-Copy FFI + 128-bit/B=64/Tensor-Core GB10 & M4 Metal + Multi-Fn .nssa Modules, Self-Hosting, Cert Attestation & LSP ──
-    for (const [key, script] of [
-      ['GPU-HW-30', 'verification/gpu-lower/milestone-30.mjs'],
-      ['GPU-HW-31', 'verification/gpu-lower/milestone-31.mjs'],
-      ['GPU-HW-32', 'verification/gpu-lower/milestone-32.mjs'],
-      ['GPU-HW-33', 'verification/gpu-lower/milestone-33.mjs'],
-      ['GPU-HW-34', 'verification/gpu-lower/milestone-34.mjs'],
-      ['GPU-HW-35', 'verification/gpu-lower/milestone-35.mjs'],
-      ['GPU-HW-36', 'verification/gpu-lower/milestone-36.mjs'],
-      ['GPU-HW-37', 'verification/gpu-lower/milestone-37.mjs'],
+    // ── GPU-HW-30..41: Closed-Loop Constrained 1.5B RWKV-7 + Zero-Copy FFI + GB10/M4 + Multi-Fn .nssa + Merkle/SCC + Refinements + Hash-Backed LSP + AB30 Refs ──
+    for (const [key, script, extraArgs] of [
+      ['GPU-HW-30', 'verification/gpu-lower/milestone-30.mjs', []],
+      ['GPU-HW-31', 'verification/gpu-lower/milestone-31.mjs', []],
+      ['GPU-HW-32', 'verification/gpu-lower/milestone-32.mjs', []],
+      ['GPU-HW-33', 'verification/gpu-lower/milestone-33.mjs', []],
+      ['GPU-HW-34', 'verification/gpu-lower/milestone-34.mjs', []],
+      ['GPU-HW-35', 'verification/gpu-lower/milestone-35.mjs', []],
+      ['GPU-HW-36', 'verification/gpu-lower/milestone-36.mjs', []],
+      ['GPU-HW-37', 'verification/gpu-lower/milestone-37.mjs', []],
+      ['GPU-HW-38', 'verification/gpu-lower/milestone-38.mjs', []],
+      ['GPU-HW-39', 'verification/gpu-lower/milestone-39.mjs', []],
+      ['GPU-HW-40', 'verification/gpu-lower/milestone-40.mjs', []],
+      ['GPU-HW-41', 'verification/gpu-lower/milestone-41-ab30.mjs', ['--verify-refs-only']],
     ]) {
-      const mRes = runCmd('bun', [path.join(repoRoot, script)], {
+      const mRes = runCmd('bun', [path.join(repoRoot, script), ...extraArgs], {
         env: {
           ...baseEnv,
           NOBLE_COMPILER_LAB_BIN: compilerLabBin,
