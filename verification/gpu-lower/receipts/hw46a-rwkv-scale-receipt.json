@@ -1,0 +1,950 @@
+{
+  "schema": "noble-milestone-46a-rwkv-scale/v1",
+  "status": "pass",
+  "provenance": {
+    "recorded_at_utc": "2026-11-30T20:44:20.429Z",
+    "git_commit": "9b6a8d76c54d26d1670d9837e62edda144d29835",
+    "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "host_arch": "linux-x64",
+    "gpu_host": "spark-e442",
+    "gpu_device": "NVIDIA GB10",
+    "tokenizer_json": {
+      "sha256": "1c0bc8e5f355de60a4587a1e9abb9aa4ef65508ff59641344e7f9f10f76feacf",
+      "bytes": 1580973
+    },
+    "tools": {
+      "noble_gpu_lower": {
+        "path": "/home/brittonr/.cargo-target-rwkv-scale/release/noble-gpu-lower",
+        "sha256": "51e99c6ed03cf11487a768d5f3a7ae34df0bb37161ac3e10e2002bc92e5ebc11",
+        "bytes": 5459136
+      },
+      "spark_gcc": "gcc (GCC) 15.3.0",
+      "ptxas_cli": null,
+      "ptx_jit_backend": "libnvidia-ptxjitcompiler.so (cuModuleLoadDataEx)"
+    }
+  },
+  "ptx_verification_all_4_scales": {
+    "1.5b": {
+      "ptx_blake3": "c030947fa08964a30c12c31f81b279821b2a1f7c796c77c624aad0f46295c329",
+      "estimated_params": 1527404544,
+      "config": {
+        "a_low_rank_dim": 96,
+        "ffn_hidden_size": 8192,
+        "g_low_rank_dim": 256,
+        "head_dim": 64,
+        "hidden_size": 2048,
+        "model_name": "RWKV7-G1j-1.5B-20260831",
+        "norm_eps": 0.00001,
+        "num_heads": 32,
+        "num_layers": 24,
+        "v_low_rank_dim": 64,
+        "vocab_size": 65536,
+        "w_low_rank_dim": 96
+      },
+      "ptxas_cli_verified": null,
+      "nvidia_ptxjit_verified": true,
+      "jit_compiler_backend": "libnvidia-ptxjitcompiler.so (cuModuleLoadDataEx)",
+      "device": "NVIDIA GB10",
+      "ptx_bytes": 67640,
+      "jit_ms": 377.48,
+      "kernels_verified": 21,
+      "key_kernel_stats": {
+        "noble_bf16_mma_b16": {
+          "name": "noble_bf16_mma_b16",
+          "num_regs": 40,
+          "shared_bytes": 6400,
+          "max_threads": 1024
+        },
+        "noble_bf16_mma_b64": {
+          "name": "noble_bf16_mma_b64",
+          "num_regs": 42,
+          "shared_bytes": 10240,
+          "max_threads": 1024
+        },
+        "noble_wkv7_g1j_step_scaled": {
+          "name": "noble_wkv7_g1j_step_scaled",
+          "num_regs": 48,
+          "shared_bytes": 1536,
+          "max_threads": 1024
+        }
+      }
+    },
+    "2.9b": {
+      "ptx_blake3": "48da20e952f19590f0225a287601da77cd1e1254e2f3b3e6dffb214e89787944",
+      "estimated_params": 2947735040,
+      "config": {
+        "a_low_rank_dim": 96,
+        "ffn_hidden_size": 10240,
+        "g_low_rank_dim": 320,
+        "head_dim": 64,
+        "hidden_size": 2560,
+        "model_name": "RWKV7-G1j-2.9B-20260831",
+        "norm_eps": 0.00001,
+        "num_heads": 40,
+        "num_layers": 32,
+        "v_low_rank_dim": 64,
+        "vocab_size": 65536,
+        "w_low_rank_dim": 96
+      },
+      "ptxas_cli_verified": null,
+      "nvidia_ptxjit_verified": true,
+      "jit_compiler_backend": "libnvidia-ptxjitcompiler.so (cuModuleLoadDataEx)",
+      "device": "NVIDIA GB10",
+      "ptx_bytes": 67641,
+      "jit_ms": 284.74,
+      "kernels_verified": 21,
+      "key_kernel_stats": {
+        "noble_bf16_mma_b16": {
+          "name": "noble_bf16_mma_b16",
+          "num_regs": 40,
+          "shared_bytes": 6400,
+          "max_threads": 1024
+        },
+        "noble_bf16_mma_b64": {
+          "name": "noble_bf16_mma_b64",
+          "num_regs": 42,
+          "shared_bytes": 10240,
+          "max_threads": 1024
+        },
+        "noble_wkv7_g1j_step_scaled": {
+          "name": "noble_wkv7_g1j_step_scaled",
+          "num_regs": 48,
+          "shared_bytes": 1536,
+          "max_threads": 1024
+        }
+      }
+    },
+    "7.2b": {
+      "ptx_blake3": "10609f0c97680e74d9a4b9785b03d8ad4d36f7ffbeea819a26cc66d09f3b0c3e",
+      "estimated_params": 7199141888,
+      "config": {
+        "a_low_rank_dim": 128,
+        "ffn_hidden_size": 16384,
+        "g_low_rank_dim": 480,
+        "head_dim": 64,
+        "hidden_size": 4096,
+        "model_name": "RWKV7-G1j-7.2B-20260831",
+        "norm_eps": 0.00001,
+        "num_heads": 64,
+        "num_layers": 32,
+        "v_low_rank_dim": 96,
+        "vocab_size": 65536,
+        "w_low_rank_dim": 128
+      },
+      "ptxas_cli_verified": null,
+      "nvidia_ptxjit_verified": true,
+      "jit_compiler_backend": "libnvidia-ptxjitcompiler.so (cuModuleLoadDataEx)",
+      "device": "NVIDIA GB10",
+      "ptx_bytes": 67643,
+      "jit_ms": 278.24,
+      "kernels_verified": 21,
+      "key_kernel_stats": {
+        "noble_bf16_mma_b16": {
+          "name": "noble_bf16_mma_b16",
+          "num_regs": 40,
+          "shared_bytes": 6400,
+          "max_threads": 1024
+        },
+        "noble_bf16_mma_b64": {
+          "name": "noble_bf16_mma_b64",
+          "num_regs": 42,
+          "shared_bytes": 10240,
+          "max_threads": 1024
+        },
+        "noble_wkv7_g1j_step_scaled": {
+          "name": "noble_wkv7_g1j_step_scaled",
+          "num_regs": 48,
+          "shared_bytes": 1536,
+          "max_threads": 1024
+        }
+      }
+    },
+    "13.3b": {
+      "ptx_blake3": "7503a0856d845a0d54b7d7d446f9d2735c2e1a7b05ad65f5713a2a0dd2ba5135",
+      "estimated_params": 13237526528,
+      "config": {
+        "a_low_rank_dim": 128,
+        "ffn_hidden_size": 16384,
+        "g_low_rank_dim": 480,
+        "head_dim": 64,
+        "hidden_size": 4096,
+        "model_name": "RWKV7-G1j-13.3B-20260831",
+        "norm_eps": 0.00001,
+        "num_heads": 64,
+        "num_layers": 61,
+        "v_low_rank_dim": 96,
+        "vocab_size": 65536,
+        "w_low_rank_dim": 128
+      },
+      "ptxas_cli_verified": null,
+      "nvidia_ptxjit_verified": true,
+      "jit_compiler_backend": "libnvidia-ptxjitcompiler.so (cuModuleLoadDataEx)",
+      "device": "NVIDIA GB10",
+      "ptx_bytes": 67644,
+      "jit_ms": 277.31,
+      "kernels_verified": 21,
+      "key_kernel_stats": {
+        "noble_bf16_mma_b16": {
+          "name": "noble_bf16_mma_b16",
+          "num_regs": 40,
+          "shared_bytes": 6400,
+          "max_threads": 1024
+        },
+        "noble_bf16_mma_b64": {
+          "name": "noble_bf16_mma_b64",
+          "num_regs": 42,
+          "shared_bytes": 10240,
+          "max_threads": 1024
+        },
+        "noble_wkv7_g1j_step_scaled": {
+          "name": "noble_wkv7_g1j_step_scaled",
+          "num_regs": 48,
+          "shared_bytes": 1536,
+          "max_threads": 1024
+        }
+      }
+    }
+  },
+  "sharded_safetensors_selftest": {
+    "status": "ok",
+    "is_sharded": true,
+    "num_shards": 2,
+    "total_weights_bytes": 77952,
+    "num_layers": 1,
+    "hidden_size": 64,
+    "ffn_hidden_size": 256,
+    "g_low_rank_dim": 96,
+    "emb0": 1.5,
+    "lm_head0": -2.25
+  },
+  "scaling_summary": [
+    {
+      "scale": "1.5B",
+      "model_name": "RWKV7-G1j-1.5B-20260831",
+      "weights_gb": 3.055,
+      "num_layers": 24,
+      "hidden_size": 2048,
+      "num_heads": 32,
+      "ffn_hidden_size": 8192,
+      "g_low_rank_dim": 256,
+      "b1_decode_tok_s": 69.69,
+      "b16_mma_agg_tok_s": 576.04,
+      "b16_mma_per_stream_tok_s": 36,
+      "b64_mma_agg_tok_s": 1582.4,
+      "b64_mma_per_stream_tok_s": 24.73,
+      "b64_tc_speedup_vs_fp32": 1.327,
+      "b1_step0_top1_match": true,
+      "b1_step0_max_abs_err": 0.0001602173,
+      "b1_step0_cosine_sim": 1,
+      "b64_mma_step0_top1_match": true,
+      "b64_mma_step0_max_abs_err": 0.1176529,
+      "b64_mma_step0_cosine_sim": 0.99999701,
+      "state_fork_ms": 4.025,
+      "state_fork_passed": true
+    },
+    {
+      "scale": "2.9B",
+      "model_name": "RWKV7-G1j-2.9B-20260831",
+      "weights_gb": 5.895,
+      "num_layers": 32,
+      "hidden_size": 2560,
+      "num_heads": 40,
+      "ffn_hidden_size": 10240,
+      "g_low_rank_dim": 320,
+      "b1_decode_tok_s": 36.04,
+      "b16_mma_agg_tok_s": 322.29,
+      "b16_mma_per_stream_tok_s": 20.14,
+      "b64_mma_agg_tok_s": 905.42,
+      "b64_mma_per_stream_tok_s": 14.15,
+      "b64_tc_speedup_vs_fp32": 1.324,
+      "b1_step0_top1_match": true,
+      "b1_step0_max_abs_err": 0.0001630783,
+      "b1_step0_cosine_sim": 1,
+      "b64_mma_step0_top1_match": true,
+      "b64_mma_step0_max_abs_err": 0.2304497,
+      "b64_mma_step0_cosine_sim": 0.99997674,
+      "state_fork_ms": 5.284,
+      "state_fork_passed": true
+    },
+    {
+      "scale": "7.2B",
+      "model_name": "RWKV7-G1j-7.2B-20260831",
+      "weights_gb": 14.398,
+      "num_layers": 32,
+      "hidden_size": 4096,
+      "num_heads": 64,
+      "ffn_hidden_size": 16384,
+      "g_low_rank_dim": 480,
+      "b1_decode_tok_s": 15.71,
+      "b16_mma_agg_tok_s": 157.56,
+      "b16_mma_per_stream_tok_s": 9.85,
+      "b64_mma_agg_tok_s": 465.69,
+      "b64_mma_per_stream_tok_s": 7.28,
+      "b64_tc_speedup_vs_fp32": 1.358,
+      "b1_step0_top1_match": true,
+      "b1_step0_max_abs_err": 0.00008106232,
+      "b1_step0_cosine_sim": 1,
+      "b64_mma_step0_top1_match": true,
+      "b64_mma_step0_max_abs_err": 0.1011343,
+      "b64_mma_step0_cosine_sim": 0.99999777,
+      "state_fork_ms": 7.12,
+      "state_fork_passed": true
+    }
+  ],
+  "live_scale_benchmarks": [
+    {
+      "scale": "1.5B",
+      "model_name": "RWKV7-G1j-1.5B-20260831",
+      "model_dir": "/home/brittonr/rwkv-clm-data/models/hf/fla-hub/RWKV7-G1j-1.5B-20260831",
+      "provenance": {
+        "safetensors_bytes": 3054894936,
+        "safetensors_header_bytes": 85840,
+        "safetensors_header_sha256": "47aeb1b1c84dd43df029ec3189f4c8051b7cd6619a6937e5eb08cef76d678be4",
+        "config_sha256": "6a9e495faaf676da938fc8e5d19e211a2ae73b20446e12da67778153b627da1e",
+        "tokenizer_sha256": "1c0bc8e5f355de60a4587a1e9abb9aa4ef65508ff59641344e7f9f10f76feacf"
+      },
+      "ready": {
+        "event": "ready",
+        "device": "NVIDIA GB10",
+        "is_sharded": false,
+        "num_shards": 1,
+        "weights_bytes": 3054809088,
+        "load_ms": 13789.01,
+        "kernels": 21,
+        "inferred_config": {
+          "num_layers": 24,
+          "hidden_size": 2048,
+          "num_heads": 32,
+          "head_dim": 64,
+          "ffn_hidden_size": 8192,
+          "vocab_size": 65536,
+          "w_low_rank_dim": 96,
+          "a_low_rank_dim": 96,
+          "v_low_rank_dim": 64,
+          "g_low_rank_dim": 256,
+          "norm_eps": 0.00001
+        }
+      },
+      "selftest_mma": {
+        "event": "selftest_mma",
+        "passed": true,
+        "b16": {
+          "B": 16,
+          "M": 96,
+          "K": 64,
+          "max_abs_err": 0,
+          "nonfinite": 0
+        },
+        "b64": {
+          "B": 64,
+          "M": 96,
+          "K": 64,
+          "max_abs_err": 0,
+          "nonfinite": 0
+        }
+      },
+      "selftest_state_fork": {
+        "event": "selftest_state_fork",
+        "passed": true,
+        "B": 16,
+        "fork_ms": 4.025,
+        "parent_tok": 37138,
+        "stream0_next": 47,
+        "stream1_next": 47,
+        "stream2_alt_next": 37138,
+        "all_clones_match": true,
+        "diverged_branch_ok": true
+      },
+      "benchmark": {
+        "event": "bench_scale",
+        "gen_tokens": 20,
+        "cpu_step0_ms": 462.96,
+        "b1_vec128": {
+          "decode_ms": 286.98,
+          "p0_tok_s": 69.69,
+          "p1_tok_s": 69.58,
+          "step0_verify": {
+            "top1_match": true,
+            "gpu_top1": 38499,
+            "cpu_top1": 38499,
+            "max_abs_err": 0.0001602173,
+            "mean_abs_err": 0.00005132517,
+            "cosine_sim": 1
+          },
+          "p0_ids": [
+            37138,
+            47,
+            11,
+            6699,
+            51128,
+            4706,
+            44312,
+            4600,
+            37138,
+            47,
+            11,
+            6699,
+            51128,
+            4706,
+            44312,
+            4600,
+            37138,
+            47,
+            11,
+            6699
+          ],
+          "p1_ids": [
+            332,
+            52299,
+            46685,
+            51867,
+            32226,
+            284,
+            32227,
+            21800,
+            4692,
+            56894,
+            51510,
+            116,
+            39193,
+            32226,
+            284,
+            21265,
+            46342,
+            47,
+            19907,
+            51668
+          ]
+        },
+        "b16_mma_bf16": {
+          "batch_size": 16,
+          "decode_steps": 19,
+          "decode_ms": 527.74,
+          "aggregate_tok_s": 576.04,
+          "per_stream_tok_s": 36,
+          "stream0_matches": 20,
+          "stream1_matches": 20,
+          "step0_verify": {
+            "top1_match": true,
+            "gpu_top1": 38499,
+            "cpu_top1": 38499,
+            "max_abs_err": 0.1176529,
+            "mean_abs_err": 0.01574377,
+            "cosine_sim": 0.99999701
+          }
+        },
+        "b64_fp32_unpacked": {
+          "batch_size": 64,
+          "decode_steps": 19,
+          "decode_ms": 1019.37,
+          "aggregate_tok_s": 1192.9,
+          "per_stream_tok_s": 18.64,
+          "stream0_matches": 20,
+          "stream1_matches": 20
+        },
+        "b64_mma_bf16": {
+          "batch_size": 64,
+          "decode_steps": 19,
+          "decode_ms": 768.45,
+          "aggregate_tok_s": 1582.4,
+          "per_stream_tok_s": 24.73,
+          "speedup_vs_fp32_b64": 1.327,
+          "stream0_matches": 20,
+          "stream1_matches": 20,
+          "step0_verify": {
+            "top1_match": true,
+            "gpu_top1": 38499,
+            "cpu_top1": 38499,
+            "max_abs_err": 0.1176529,
+            "mean_abs_err": 0.01574377,
+            "cosine_sim": 0.99999701
+          },
+          "stream0_ids": [
+            37138,
+            47,
+            11,
+            6699,
+            51128,
+            4706,
+            44312,
+            4600,
+            37138,
+            47,
+            11,
+            6699,
+            51128,
+            4706,
+            44312,
+            4600,
+            37138,
+            47,
+            11,
+            6699
+          ],
+          "stream1_ids": [
+            332,
+            52299,
+            46685,
+            51867,
+            32226,
+            284,
+            32227,
+            21800,
+            4692,
+            56894,
+            51510,
+            116,
+            39193,
+            32226,
+            284,
+            21265,
+            46342,
+            47,
+            19907,
+            51668
+          ]
+        },
+        "prompt0_text": "The capital of France is",
+        "prompt0_completion": " Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe",
+        "prompt1_text": "In mathematics, a prime number is",
+        "prompt1_completion": " a natural number greater than 1 that has no positive divisors other than 1 and itself. For example"
+      }
+    },
+    {
+      "scale": "2.9B",
+      "model_name": "RWKV7-G1j-2.9B-20260831",
+      "model_dir": "/home/brittonr/rwkv-clm-data/models/hf/fla-hub/RWKV7-G1j-2.9B-20260831",
+      "provenance": {
+        "safetensors_bytes": 5895584920,
+        "safetensors_header_bytes": 114832,
+        "safetensors_header_sha256": "b3313a6ea2b78de76f430e148dacbd12973c7ceb8da27c485bf1c2c3e145c0f8",
+        "config_sha256": "eaafa490f0c18306492c59eb229690def91777030cdbf937bd9d725b23b8711d",
+        "tokenizer_sha256": "1c0bc8e5f355de60a4587a1e9abb9aa4ef65508ff59641344e7f9f10f76feacf"
+      },
+      "ready": {
+        "event": "ready",
+        "device": "NVIDIA GB10",
+        "is_sharded": false,
+        "num_shards": 1,
+        "weights_bytes": 5895470080,
+        "load_ms": 27361.9,
+        "kernels": 21,
+        "inferred_config": {
+          "num_layers": 32,
+          "hidden_size": 2560,
+          "num_heads": 40,
+          "head_dim": 64,
+          "ffn_hidden_size": 10240,
+          "vocab_size": 65536,
+          "w_low_rank_dim": 96,
+          "a_low_rank_dim": 96,
+          "v_low_rank_dim": 64,
+          "g_low_rank_dim": 320,
+          "norm_eps": 0.00001
+        }
+      },
+      "selftest_mma": {
+        "event": "selftest_mma",
+        "passed": true,
+        "b16": {
+          "B": 16,
+          "M": 96,
+          "K": 64,
+          "max_abs_err": 0,
+          "nonfinite": 0
+        },
+        "b64": {
+          "B": 64,
+          "M": 96,
+          "K": 64,
+          "max_abs_err": 0,
+          "nonfinite": 0
+        }
+      },
+      "selftest_state_fork": {
+        "event": "selftest_state_fork",
+        "passed": true,
+        "B": 16,
+        "fork_ms": 5.284,
+        "parent_tok": 37138,
+        "stream0_next": 47,
+        "stream1_next": 47,
+        "stream2_alt_next": 37138,
+        "all_clones_match": true,
+        "diverged_branch_ok": true
+      },
+      "benchmark": {
+        "event": "bench_scale",
+        "gen_tokens": 20,
+        "cpu_step0_ms": 896.51,
+        "b1_vec128": {
+          "decode_ms": 554.87,
+          "p0_tok_s": 36.04,
+          "p1_tok_s": 36.1,
+          "step0_verify": {
+            "top1_match": true,
+            "gpu_top1": 38499,
+            "cpu_top1": 38499,
+            "max_abs_err": 0.0001630783,
+            "mean_abs_err": 0.00005517043,
+            "cosine_sim": 1
+          },
+          "p0_ids": [
+            37138,
+            47,
+            11,
+            6699,
+            51128,
+            4706,
+            44312,
+            4600,
+            37138,
+            47,
+            11,
+            6699,
+            51128,
+            4706,
+            44312,
+            4600,
+            37138,
+            47,
+            11,
+            6699
+          ],
+          "p1_ids": [
+            332,
+            52299,
+            46685,
+            51867,
+            32226,
+            284,
+            32227,
+            21800,
+            4692,
+            56894,
+            51510,
+            116,
+            39193,
+            32226,
+            284,
+            21265,
+            46342,
+            47,
+            20996,
+            38499
+          ]
+        },
+        "b16_mma_bf16": {
+          "batch_size": 16,
+          "decode_steps": 19,
+          "decode_ms": 943.26,
+          "aggregate_tok_s": 322.29,
+          "per_stream_tok_s": 20.14,
+          "stream0_matches": 20,
+          "stream1_matches": 20,
+          "step0_verify": {
+            "top1_match": true,
+            "gpu_top1": 38499,
+            "cpu_top1": 38499,
+            "max_abs_err": 0.2304497,
+            "mean_abs_err": 0.05227286,
+            "cosine_sim": 0.99997674
+          }
+        },
+        "b64_fp32_unpacked": {
+          "batch_size": 64,
+          "decode_steps": 19,
+          "decode_ms": 1777.98,
+          "aggregate_tok_s": 683.92,
+          "per_stream_tok_s": 10.69,
+          "stream0_matches": 20,
+          "stream1_matches": 20
+        },
+        "b64_mma_bf16": {
+          "batch_size": 64,
+          "decode_steps": 19,
+          "decode_ms": 1343.02,
+          "aggregate_tok_s": 905.42,
+          "per_stream_tok_s": 14.15,
+          "speedup_vs_fp32_b64": 1.324,
+          "stream0_matches": 20,
+          "stream1_matches": 20,
+          "step0_verify": {
+            "top1_match": true,
+            "gpu_top1": 38499,
+            "cpu_top1": 38499,
+            "max_abs_err": 0.2304497,
+            "mean_abs_err": 0.05227286,
+            "cosine_sim": 0.99997674
+          },
+          "stream0_ids": [
+            37138,
+            47,
+            11,
+            6699,
+            51128,
+            4706,
+            44312,
+            4600,
+            37138,
+            47,
+            11,
+            6699,
+            51128,
+            4706,
+            44312,
+            4600,
+            37138,
+            47,
+            11,
+            6699
+          ],
+          "stream1_ids": [
+            332,
+            52299,
+            46685,
+            51867,
+            32226,
+            284,
+            32227,
+            21800,
+            4692,
+            56894,
+            51510,
+            116,
+            39193,
+            32226,
+            284,
+            21265,
+            46342,
+            47,
+            20996,
+            38499
+          ]
+        },
+        "prompt0_text": "The capital of France is",
+        "prompt0_completion": " Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe",
+        "prompt1_text": "In mathematics, a prime number is",
+        "prompt1_completion": " a natural number greater than 1 that has no positive divisors other than 1 and itself. The first"
+      }
+    },
+    {
+      "scale": "7.2B",
+      "model_name": "RWKV7-G1j-7.2B-20260831",
+      "model_dir": "/home/brittonr/rwkv-clm-data/models/hf/fla-hub/RWKV7-G1j-7.2B-20260831",
+      "provenance": {
+        "safetensors_bytes": 14398399560,
+        "safetensors_header_bytes": 115776,
+        "safetensors_header_sha256": "6ac9698ea1b9ce3d31651687674b6a619e29042019090030ea4fa0b1f46b2434",
+        "config_sha256": "9b65701d0dae8c0757a1831703e0fae1d78ad8cbbf61c5b024a6821dfa615f3d",
+        "tokenizer_sha256": "1c0bc8e5f355de60a4587a1e9abb9aa4ef65508ff59641344e7f9f10f76feacf"
+      },
+      "ready": {
+        "event": "ready",
+        "device": "NVIDIA GB10",
+        "is_sharded": false,
+        "num_shards": 1,
+        "weights_bytes": 14398283776,
+        "load_ms": 59731.28,
+        "kernels": 21,
+        "inferred_config": {
+          "num_layers": 32,
+          "hidden_size": 4096,
+          "num_heads": 64,
+          "head_dim": 64,
+          "ffn_hidden_size": 16384,
+          "vocab_size": 65536,
+          "w_low_rank_dim": 128,
+          "a_low_rank_dim": 128,
+          "v_low_rank_dim": 96,
+          "g_low_rank_dim": 480,
+          "norm_eps": 0.00001
+        }
+      },
+      "selftest_mma": {
+        "event": "selftest_mma",
+        "passed": true,
+        "b16": {
+          "B": 16,
+          "M": 96,
+          "K": 64,
+          "max_abs_err": 0,
+          "nonfinite": 0
+        },
+        "b64": {
+          "B": 64,
+          "M": 96,
+          "K": 64,
+          "max_abs_err": 0,
+          "nonfinite": 0
+        }
+      },
+      "selftest_state_fork": {
+        "event": "selftest_state_fork",
+        "passed": true,
+        "B": 16,
+        "fork_ms": 7.12,
+        "parent_tok": 37138,
+        "stream0_next": 47,
+        "stream1_next": 47,
+        "stream2_alt_next": 37138,
+        "all_clones_match": true,
+        "diverged_branch_ok": true
+      },
+      "benchmark": {
+        "event": "bench_scale",
+        "gen_tokens": 20,
+        "cpu_step0_ms": 2000.87,
+        "b1_vec128": {
+          "decode_ms": 1273.17,
+          "p0_tok_s": 15.71,
+          "p1_tok_s": 15.69,
+          "step0_verify": {
+            "top1_match": true,
+            "gpu_top1": 38499,
+            "cpu_top1": 38499,
+            "max_abs_err": 0.00008106232,
+            "mean_abs_err": 0.00001131312,
+            "cosine_sim": 1
+          },
+          "p0_ids": [
+            37138,
+            47,
+            11,
+            6699,
+            51128,
+            4706,
+            37373,
+            4600,
+            44537,
+            47,
+            11,
+            6699,
+            51128,
+            4706,
+            36847,
+            4600,
+            29692,
+            47,
+            11,
+            6699
+          ],
+          "p1_ids": [
+            332,
+            52299,
+            46685,
+            51867,
+            32226,
+            284,
+            32227,
+            21800,
+            4692,
+            56894,
+            51510,
+            116,
+            39193,
+            32226,
+            284,
+            21265,
+            46342,
+            47,
+            20996,
+            38499
+          ]
+        },
+        "b16_mma_bf16": {
+          "batch_size": 16,
+          "decode_steps": 19,
+          "decode_ms": 1929.41,
+          "aggregate_tok_s": 157.56,
+          "per_stream_tok_s": 9.85,
+          "stream0_matches": 20,
+          "stream1_matches": 20,
+          "step0_verify": {
+            "top1_match": true,
+            "gpu_top1": 38499,
+            "cpu_top1": 38499,
+            "max_abs_err": 0.1011343,
+            "mean_abs_err": 0.02173543,
+            "cosine_sim": 0.99999777
+          }
+        },
+        "b64_fp32_unpacked": {
+          "batch_size": 64,
+          "decode_steps": 19,
+          "decode_ms": 3547.08,
+          "aggregate_tok_s": 342.82,
+          "per_stream_tok_s": 5.36,
+          "stream0_matches": 20,
+          "stream1_matches": 20
+        },
+        "b64_mma_bf16": {
+          "batch_size": 64,
+          "decode_steps": 19,
+          "decode_ms": 2611.19,
+          "aggregate_tok_s": 465.69,
+          "per_stream_tok_s": 7.28,
+          "speedup_vs_fp32_b64": 1.358,
+          "stream0_matches": 20,
+          "stream1_matches": 20,
+          "step0_verify": {
+            "top1_match": true,
+            "gpu_top1": 38499,
+            "cpu_top1": 38499,
+            "max_abs_err": 0.1011343,
+            "mean_abs_err": 0.02173543,
+            "cosine_sim": 0.99999777
+          },
+          "stream0_ids": [
+            37138,
+            47,
+            11,
+            6699,
+            51128,
+            4706,
+            37373,
+            4600,
+            44537,
+            47,
+            11,
+            6699,
+            51128,
+            4706,
+            36847,
+            4600,
+            29692,
+            47,
+            11,
+            6699
+          ],
+          "stream1_ids": [
+            332,
+            52299,
+            46685,
+            51867,
+            32226,
+            284,
+            32227,
+            21800,
+            4692,
+            56894,
+            51510,
+            116,
+            39193,
+            32226,
+            284,
+            21265,
+            46342,
+            47,
+            20996,
+            38499
+          ]
+        },
+        "prompt0_text": "The capital of France is",
+        "prompt0_completion": " Paris.\nThe capital of Spain is Madrid.\nThe capital of Italy is Rome.\nThe",
+        "prompt1_text": "In mathematics, a prime number is",
+        "prompt1_completion": " a natural number greater than 1 that has no positive divisors other than 1 and itself. The first"
+      }
+    }
+  ]
+}

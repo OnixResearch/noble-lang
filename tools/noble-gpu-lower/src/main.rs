@@ -33,6 +33,7 @@ use noble_gpu_lower::lower_noble_native::{
 use noble_gpu_lower::lower_rwkv7_1b5::build_rwkv7_1b5_artifact;
 use noble_gpu_lower::lower_rwkv7_1b5_fast::build_rwkv7_1b5_fast_artifact;
 use noble_gpu_lower::lower_rwkv7_layer::{emit_rwkv7_layer_bundle, Rwkv7LayerConfig};
+use noble_gpu_lower::lower_rwkv7_scaled::{build_rwkv7_scaled_artifact, Rwkv7ModelConfig};
 use noble_gpu_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
 use noble_gpu_lower::lsp_server::{run_check_cli, run_lsp_stdio, CheckCliArgs};
 use noble_gpu_lower::nssa_merkle::hash_nssa_source;
@@ -167,6 +168,14 @@ enum LowerRequest {
         expected_exec_hash: Option<String>,
     },
     EmitRwkv7TensorSuperopt,
+    EmitRwkv7Scaled {
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        hf_config_json: Option<String>,
+        #[serde(default)]
+        config: Option<Rwkv7ModelConfig>,
+    },
     CrossoverSearch(Box<CrossoverSearchPayload>),
 }
 
@@ -437,6 +446,23 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
         }
         LowerRequest::EmitRwkv7TensorSuperopt => {
             let art = build_rwkv7_tensor_superopt_artifact();
+            serde_json::to_value(art).map_err(|e| e.to_string())
+        }
+        LowerRequest::EmitRwkv7Scaled {
+            preset,
+            hf_config_json,
+            config,
+        } => {
+            let cfg = if let Some(c) = config {
+                c
+            } else if let Some(js) = hf_config_json {
+                Rwkv7ModelConfig::from_hf_config_json(&js, None)?
+            } else if let Some(p) = preset {
+                Rwkv7ModelConfig::from_preset(&p)?
+            } else {
+                Rwkv7ModelConfig::preset_1b5()
+            };
+            let art = build_rwkv7_scaled_artifact(cfg)?;
             serde_json::to_value(art).map_err(|e| e.to_string())
         }
         LowerRequest::CrossoverSearch(payload) => {
@@ -1035,6 +1061,93 @@ fn main() {
                 "mask_words_u32": art.mask_words_u32,
                 "ptx_path": ptx_path.display().to_string(),
                 "runner_c_path": runner_path.display().to_string(),
+                "ptx_blake3": art.ptx_blake3,
+                "runner_c_blake3": art.runner_c_blake3,
+                "kernel_names": art.kernel_names,
+            }))
+            .unwrap_or_default()
+        );
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("emit-rwkv7-scaled") {
+        let rest = &args[2..];
+        let out_dir = match cli_arg_val(rest, "--out-dir") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error":"emit-rwkv7-scaled requires --out-dir <DIR> [--preset <1.5b|2.9b|7.2b|13.3b>] [--config <CONFIG.json>]"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let cfg = if let Some(cfg_path) = cli_arg_val(rest, "--config") {
+            let raw = match std::fs::read_to_string(&cfg_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","error": format!("failed reading {cfg_path}: {e}")})
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let name_ov = cli_arg_val(rest, "--model-name");
+            match Rwkv7ModelConfig::from_hf_config_json(&raw, name_ov.as_deref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("{}", serde_json::json!({"status":"error","error": e}));
+                    std::process::exit(1);
+                }
+            }
+        } else if let Some(preset) = cli_arg_val(rest, "--preset") {
+            match Rwkv7ModelConfig::from_preset(&preset) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("{}", serde_json::json!({"status":"error","error": e}));
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            Rwkv7ModelConfig::preset_1b5()
+        };
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            println!(
+                "{}",
+                serde_json::json!({"status":"error","error": e.to_string()})
+            );
+            std::process::exit(1);
+        }
+        let art = match build_rwkv7_scaled_artifact(cfg) {
+            Ok(a) => a,
+            Err(e) => {
+                println!("{}", serde_json::json!({"status":"error","error": e}));
+                std::process::exit(1);
+            }
+        };
+        let ptx_path = out_dir.join("rwkv7_scaled_noble.ptx");
+        let runner_path = out_dir.join("rwkv7_scaled_runner.c");
+        let config_path = out_dir.join("rwkv7_scaled_config.json");
+        if let Err(e) = std::fs::write(&ptx_path, &art.ptx_source)
+            .and_then(|()| std::fs::write(&runner_path, &art.runner_c_source))
+            .and_then(|()| std::fs::write(&config_path, &art.config_json))
+        {
+            println!(
+                "{}",
+                serde_json::json!({"status":"error","error": e.to_string()})
+            );
+            std::process::exit(1);
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "ok",
+                "schema": art.schema,
+                "config": art.config,
+                "estimated_params": art.estimated_params,
+                "ptx_path": ptx_path.display().to_string(),
+                "runner_c_path": runner_path.display().to_string(),
+                "config_path": config_path.display().to_string(),
                 "ptx_blake3": art.ptx_blake3,
                 "runner_c_blake3": art.runner_c_blake3,
                 "kernel_names": art.kernel_names,
