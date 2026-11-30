@@ -1,0 +1,2714 @@
+{
+  "schema": "noble-ab30-report/v1",
+  "milestone": "GPU-HW-41",
+  "timestamp_utc": "2026-11-30T16:10:03.974Z",
+  "elapsed_sec": 1198.3,
+  "config": {
+    "num_tasks": 30,
+    "models": [
+      "underclass/claude-fable-5-2",
+      "underclass/gpt-6.2-astra"
+    ],
+    "langs": [
+      "concat_noble",
+      "noble_ssa"
+    ],
+    "concurrency": 6,
+    "thinking": "low",
+    "binary": "/home/brittonr/.cargo-target/release/noble-gpu-lower"
+  },
+  "reference_verification": {
+    "ref_pass": 60,
+    "ref_total": 60,
+    "neg_controls_failed_as_expected": 10,
+    "elapsed_ms": 3427
+  },
+  "overall_by_lang": {
+    "concat_noble": {
+      "passed": 60,
+      "total": 60,
+      "pass_at_1_pct": 100,
+      "mean_ms": 56448.4,
+      "median_ms": 48912,
+      "mean_chars": 59.5,
+      "mean_chars_passed": 59.5,
+      "stages": {
+        "verified": 60
+      },
+      "error_classes": {}
+    },
+    "noble_ssa": {
+      "passed": 60,
+      "total": 60,
+      "pass_at_1_pct": 100,
+      "mean_ms": 54274,
+      "median_ms": 46077,
+      "mean_chars": 229.5,
+      "mean_chars_passed": 229.5,
+      "stages": {
+        "verified": 60
+      },
+      "error_classes": {}
+    }
+  },
+  "by_model_lang": {
+    "claude-fable-5-2": {
+      "concat_noble": {
+        "passed": 30,
+        "total": 30,
+        "pass_at_1_pct": 100,
+        "mean_ms": 65789.7,
+        "median_ms": 60626,
+        "mean_chars": 56,
+        "mean_chars_passed": 56,
+        "stages": {
+          "verified": 30
+        },
+        "error_classes": {}
+      },
+      "noble_ssa": {
+        "passed": 30,
+        "total": 30,
+        "pass_at_1_pct": 100,
+        "mean_ms": 64334.6,
+        "median_ms": 58664,
+        "mean_chars": 210.4,
+        "mean_chars_passed": 210.4,
+        "stages": {
+          "verified": 30
+        },
+        "error_classes": {}
+      }
+    },
+    "gpt-6.2-astra": {
+      "concat_noble": {
+        "passed": 30,
+        "total": 30,
+        "pass_at_1_pct": 100,
+        "mean_ms": 47107.2,
+        "median_ms": 44335,
+        "mean_chars": 63.1,
+        "mean_chars_passed": 63.1,
+        "stages": {
+          "verified": 30
+        },
+        "error_classes": {}
+      },
+      "noble_ssa": {
+        "passed": 30,
+        "total": 30,
+        "pass_at_1_pct": 100,
+        "mean_ms": 44213.4,
+        "median_ms": 43645,
+        "mean_chars": 248.5,
+        "mean_chars_passed": 248.5,
+        "stages": {
+          "verified": 30
+        },
+        "error_classes": {}
+      }
+    }
+  },
+  "mcnemar_paired_analysis": {
+    "overall": {
+      "pairs": 60,
+      "both_pass": 60,
+      "both_fail": 0,
+      "ssa_only_pass": 0,
+      "concat_only_pass": 0,
+      "exact_mcnemar_p": 1
+    },
+    "by_model": {
+      "claude-fable-5-2": {
+        "pairs": 30,
+        "both_pass": 30,
+        "both_fail": 0,
+        "ssa_only_pass": 0,
+        "concat_only_pass": 0,
+        "exact_mcnemar_p": 1
+      },
+      "gpt-6.2-astra": {
+        "pairs": 30,
+        "both_pass": 30,
+        "both_fail": 0,
+        "ssa_only_pass": 0,
+        "concat_only_pass": 0,
+        "exact_mcnemar_p": 1
+      }
+    }
+  },
+  "by_category": {
+    "Cat A: 1-2 Var Algebra": {
+      "combined": {
+        "concat_noble": {
+          "passed": 10,
+          "total": 10,
+          "pass_at_1_pct": 100,
+          "mean_ms": 40242.8,
+          "median_ms": 24552,
+          "mean_chars": 28.6,
+          "mean_chars_passed": 28.6,
+          "stages": {
+            "verified": 10
+          },
+          "error_classes": {}
+        },
+        "noble_ssa": {
+          "passed": 10,
+          "total": 10,
+          "pass_at_1_pct": 100,
+          "mean_ms": 37966,
+          "median_ms": 28553,
+          "mean_chars": 179.3,
+          "mean_chars_passed": 179.3,
+          "stages": {
+            "verified": 10
+          },
+          "error_classes": {}
+        }
+      },
+      "by_model": {
+        "claude-fable-5-2": {
+          "concat_noble": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 21277.2,
+            "median_ms": 20852,
+            "mean_chars": 30.2,
+            "mean_chars_passed": 30.2,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          },
+          "noble_ssa": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 21313.6,
+            "median_ms": 18752,
+            "mean_chars": 170.6,
+            "mean_chars_passed": 170.6,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          }
+        },
+        "gpt-6.2-astra": {
+          "concat_noble": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 59208.4,
+            "median_ms": 55699,
+            "mean_chars": 27,
+            "mean_chars_passed": 27,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          },
+          "noble_ssa": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 54618.4,
+            "median_ms": 52587,
+            "mean_chars": 188,
+            "mean_chars_passed": 188,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          }
+        }
+      }
+    },
+    "Cat B: 3-5 Var Multi-Use": {
+      "combined": {
+        "concat_noble": {
+          "passed": 10,
+          "total": 10,
+          "pass_at_1_pct": 100,
+          "mean_ms": 49531,
+          "median_ms": 48413,
+          "mean_chars": 80.4,
+          "mean_chars_passed": 80.4,
+          "stages": {
+            "verified": 10
+          },
+          "error_classes": {}
+        },
+        "noble_ssa": {
+          "passed": 10,
+          "total": 10,
+          "pass_at_1_pct": 100,
+          "mean_ms": 37619.5,
+          "median_ms": 36756,
+          "mean_chars": 275.2,
+          "mean_chars_passed": 275.2,
+          "stages": {
+            "verified": 10
+          },
+          "error_classes": {}
+        }
+      },
+      "by_model": {
+        "claude-fable-5-2": {
+          "concat_noble": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 50716.4,
+            "median_ms": 49300,
+            "mean_chars": 72.2,
+            "mean_chars_passed": 72.2,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          },
+          "noble_ssa": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 38570.6,
+            "median_ms": 40828,
+            "mean_chars": 263.6,
+            "mean_chars_passed": 263.6,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          }
+        },
+        "gpt-6.2-astra": {
+          "concat_noble": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 48345.6,
+            "median_ms": 47719,
+            "mean_chars": 88.6,
+            "mean_chars_passed": 88.6,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          },
+          "noble_ssa": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 36668.4,
+            "median_ms": 32606,
+            "mean_chars": 286.8,
+            "mean_chars_passed": 286.8,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          }
+        }
+      }
+    },
+    "Cat C: Loops & Accumulators": {
+      "combined": {
+        "concat_noble": {
+          "passed": 10,
+          "total": 10,
+          "pass_at_1_pct": 100,
+          "mean_ms": 50075.9,
+          "median_ms": 47779,
+          "mean_chars": 83.5,
+          "mean_chars_passed": 83.5,
+          "stages": {
+            "verified": 10
+          },
+          "error_classes": {}
+        },
+        "noble_ssa": {
+          "passed": 10,
+          "total": 10,
+          "pass_at_1_pct": 100,
+          "mean_ms": 50808,
+          "median_ms": 49948,
+          "mean_chars": 303.9,
+          "mean_chars_passed": 303.9,
+          "stages": {
+            "verified": 10
+          },
+          "error_classes": {}
+        }
+      },
+      "by_model": {
+        "claude-fable-5-2": {
+          "concat_noble": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 55681.4,
+            "median_ms": 57387,
+            "mean_chars": 72.6,
+            "mean_chars_passed": 72.6,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          },
+          "noble_ssa": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 54445.4,
+            "median_ms": 56466,
+            "mean_chars": 254.6,
+            "mean_chars_passed": 254.6,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          }
+        },
+        "gpt-6.2-astra": {
+          "concat_noble": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 44470.4,
+            "median_ms": 44579,
+            "mean_chars": 94.4,
+            "mean_chars_passed": 94.4,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          },
+          "noble_ssa": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 47170.6,
+            "median_ms": 43460,
+            "mean_chars": 353.2,
+            "mean_chars_passed": 353.2,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          }
+        }
+      }
+    },
+    "Cat D: Branching & Piecewise": {
+      "combined": {
+        "concat_noble": {
+          "passed": 10,
+          "total": 10,
+          "pass_at_1_pct": 100,
+          "mean_ms": 57788.3,
+          "median_ms": 46218,
+          "mean_chars": 46.1,
+          "mean_chars_passed": 46.1,
+          "stages": {
+            "verified": 10
+          },
+          "error_classes": {}
+        },
+        "noble_ssa": {
+          "passed": 10,
+          "total": 10,
+          "pass_at_1_pct": 100,
+          "mean_ms": 52886.4,
+          "median_ms": 42839,
+          "mean_chars": 205.5,
+          "mean_chars_passed": 205.5,
+          "stages": {
+            "verified": 10
+          },
+          "error_classes": {}
+        }
+      },
+      "by_model": {
+        "claude-fable-5-2": {
+          "concat_noble": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 73020.2,
+            "median_ms": 81774,
+            "mean_chars": 46.8,
+            "mean_chars_passed": 46.8,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          },
+          "noble_ssa": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 64398,
+            "median_ms": 78457,
+            "mean_chars": 189.2,
+            "mean_chars_passed": 189.2,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          }
+        },
+        "gpt-6.2-astra": {
+          "concat_noble": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 42556.4,
+            "median_ms": 43219,
+            "mean_chars": 45.4,
+            "mean_chars_passed": 45.4,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          },
+          "noble_ssa": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 41374.8,
+            "median_ms": 40359,
+            "mean_chars": 221.8,
+            "mean_chars_passed": 221.8,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          }
+        }
+      }
+    },
+    "Cat E: Linear In-Place Buffers": {
+      "combined": {
+        "concat_noble": {
+          "passed": 10,
+          "total": 10,
+          "pass_at_1_pct": 100,
+          "mean_ms": 72031,
+          "median_ms": 64870,
+          "mean_chars": 71.3,
+          "mean_chars_passed": 71.3,
+          "stages": {
+            "verified": 10
+          },
+          "error_classes": {}
+        },
+        "noble_ssa": {
+          "passed": 10,
+          "total": 10,
+          "pass_at_1_pct": 100,
+          "mean_ms": 79597,
+          "median_ms": 83364,
+          "mean_chars": 216.3,
+          "mean_chars_passed": 216.3,
+          "stages": {
+            "verified": 10
+          },
+          "error_classes": {}
+        }
+      },
+      "by_model": {
+        "claude-fable-5-2": {
+          "concat_noble": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 91297,
+            "median_ms": 105236,
+            "mean_chars": 69.2,
+            "mean_chars_passed": 69.2,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          },
+          "noble_ssa": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 112602.6,
+            "median_ms": 111888,
+            "mean_chars": 202.2,
+            "mean_chars_passed": 202.2,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          }
+        },
+        "gpt-6.2-astra": {
+          "concat_noble": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 52765,
+            "median_ms": 59217,
+            "mean_chars": 73.4,
+            "mean_chars_passed": 73.4,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          },
+          "noble_ssa": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 46591.4,
+            "median_ms": 48973,
+            "mean_chars": 230.4,
+            "mean_chars_passed": 230.4,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          }
+        }
+      }
+    },
+    "Cat F: Bug Repair": {
+      "combined": {
+        "concat_noble": {
+          "passed": 10,
+          "total": 10,
+          "pass_at_1_pct": 100,
+          "mean_ms": 69021.6,
+          "median_ms": 69372,
+          "mean_chars": 47.3,
+          "mean_chars_passed": 47.3,
+          "stages": {
+            "verified": 10
+          },
+          "error_classes": {}
+        },
+        "noble_ssa": {
+          "passed": 10,
+          "total": 10,
+          "pass_at_1_pct": 100,
+          "mean_ms": 66767.1,
+          "median_ms": 63475,
+          "mean_chars": 196.5,
+          "mean_chars_passed": 196.5,
+          "stages": {
+            "verified": 10
+          },
+          "error_classes": {}
+        }
+      },
+      "by_model": {
+        "claude-fable-5-2": {
+          "concat_noble": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 102745.8,
+            "median_ms": 109523,
+            "mean_chars": 44.8,
+            "mean_chars_passed": 44.8,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          },
+          "noble_ssa": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 94677.6,
+            "median_ms": 84341,
+            "mean_chars": 182,
+            "mean_chars_passed": 182,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          }
+        },
+        "gpt-6.2-astra": {
+          "concat_noble": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 35297.4,
+            "median_ms": 29601,
+            "mean_chars": 49.8,
+            "mean_chars_passed": 49.8,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          },
+          "noble_ssa": {
+            "passed": 5,
+            "total": 5,
+            "pass_at_1_pct": 100,
+            "mean_ms": 38856.6,
+            "median_ms": 40511,
+            "mean_chars": 211,
+            "mean_chars_passed": 211,
+            "stages": {
+              "verified": 5
+            },
+            "error_classes": {}
+          }
+        }
+      }
+    }
+  },
+  "per_task_matrix": [
+    {
+      "task_id": "A1_horner_cubic",
+      "category": "Cat A: 1-2 Var Algebra",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "A2_affine_mix",
+      "category": "Cat A: 1-2 Var Algebra",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "A3_diff_squares",
+      "category": "Cat A: 1-2 Var Algebra",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "A4_quad_form",
+      "category": "Cat A: 1-2 Var Algebra",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "A5_poly_combo",
+      "category": "Cat A: 1-2 Var Algebra",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "B1_bilinear_mix",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "B2_cyclic_dot",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "B3_det2x2_scaled",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "B4_weighted_5var",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "B5_pairwise_4var",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "C1_sum_squares",
+      "category": "Cat C: Loops & Accumulators",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "C2_sum_sq_poly",
+      "category": "Cat C: Loops & Accumulators",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "C3_factorial_prod",
+      "category": "Cat C: Loops & Accumulators",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "C4_arith_series",
+      "category": "Cat C: Loops & Accumulators",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "C5_weighted_loop",
+      "category": "Cat C: Loops & Accumulators",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "D1_abs_val",
+      "category": "Cat D: Branching & Piecewise",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "D2_clamp_0_100",
+      "category": "Cat D: Branching & Piecewise",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "D3_max2",
+      "category": "Cat D: Branching & Piecewise",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "D4_piecewise_score",
+      "category": "Cat D: Branching & Piecewise",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "D5_order_mix",
+      "category": "Cat D: Branching & Piecewise",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "E1_buf_scale_bias",
+      "category": "Cat E: Linear In-Place Buffers",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "E2_buf_square",
+      "category": "Cat E: Linear In-Place Buffers",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "E3_buf_relu",
+      "category": "Cat E: Linear In-Place Buffers",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "E4_buf_index_weight",
+      "category": "Cat E: Linear In-Place Buffers",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "E5_buf_poly_sum",
+      "category": "Cat E: Linear In-Place Buffers",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "F1_repair_linear_buf",
+      "category": "Cat F: Bug Repair",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "F2_repair_3var_expr",
+      "category": "Cat F: Bug Repair",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "F3_repair_loop_acc",
+      "category": "Cat F: Bug Repair",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "F4_repair_branch_cond",
+      "category": "Cat F: Bug Repair",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    },
+    {
+      "task_id": "F5_repair_structural_bug",
+      "category": "Cat F: Bug Repair",
+      "claude-fable-5-2::concat_noble": "PASS",
+      "claude-fable-5-2::noble_ssa": "PASS",
+      "gpt-6.2-astra::concat_noble": "PASS",
+      "gpt-6.2-astra::noble_ssa": "PASS"
+    }
+  ],
+  "records": [
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A1_horner_cubic",
+      "fn_name": "horner_cubic",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 18717,
+      "chars": 29,
+      "attempts": 1,
+      "code": "dup 3 * 5 + over * 7 + * 11 +"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A1_horner_cubic",
+      "fn_name": "horner_cubic",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 18752,
+      "chars": 173,
+      "attempts": 1,
+      "code": "fn horner_cubic(%x: i64) -> i64 {\n  %a = i64.mul %x, 3\n  %b = i64.add %a, 5\n  %c = i64.mul %b, %x\n  %d = i64.add %c, 7\n  %e = i64.mul %d, %x\n  %f = i64.add %e, 11\n  ret %f\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A2_affine_mix",
+      "fn_name": "affine_mix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 17714,
+      "chars": 24,
+      "attempts": 1,
+      "code": "swap 7 * swap 3 * - 11 +"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A2_affine_mix",
+      "fn_name": "affine_mix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 15634,
+      "chars": 147,
+      "attempts": 1,
+      "code": "fn affine_mix(%a: i64, %b: i64) -> i64 {\n  %t0 = i64.mul %a, 7\n  %t1 = i64.mul %b, 3\n  %t2 = i64.sub %t0, %t1\n  %out = i64.add %t2, 11\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A3_diff_squares",
+      "fn_name": "diff_squares",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 20852,
+      "chars": 23,
+      "attempts": 1,
+      "code": "over over + rot rot - *"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A3_diff_squares",
+      "fn_name": "diff_squares",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 17192,
+      "chars": 133,
+      "attempts": 1,
+      "code": "fn diff_squares(%a: i64, %b: i64) -> i64 {\n  %sum = i64.add %a, %b\n  %diff = i64.sub %a, %b\n  %out = i64.mul %sum, %diff\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A4_quad_form",
+      "fn_name": "quad_form",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 24118,
+      "chars": 40,
+      "attempts": 1,
+      "code": "over over * 3 * rot dup * + swap dup * +"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A4_quad_form",
+      "fn_name": "quad_form",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 33117,
+      "chars": 195,
+      "attempts": 1,
+      "code": "fn quad_form(%a: i64, %b: i64) -> i64 {\n  %aa = i64.mul %a, %a\n  %ab = i64.mul %a, %b\n  %ab3 = i64.mul %ab, 3\n  %bb = i64.mul %b, %b\n  %s = i64.add %aa, %ab3\n  %out = i64.add %s, %bb\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A5_poly_combo",
+      "fn_name": "poly_combo",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 24985,
+      "chars": 35,
+      "attempts": 1,
+      "code": "3 * 4 - over 2 * 1 + * swap dup * +"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A5_poly_combo",
+      "fn_name": "poly_combo",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 21873,
+      "chars": 205,
+      "attempts": 1,
+      "code": "fn poly_combo(%x: i64, %y: i64) -> i64 {\n  %a = i64.mul %x, 2\n  %b = i64.add %a, 1\n  %c = i64.mul %y, 3\n  %d = i64.sub %c, 4\n  %e = i64.mul %b, %d\n  %f = i64.mul %x, %x\n  %out = i64.add %e, %f\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B1_bilinear_mix",
+      "fn_name": "bilinear_mix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 26439,
+      "chars": 85,
+      "attempts": 1,
+      "code": "rot rot over over * rot rot + [ [ over over * rot rot + ] dip ] dip rot * rot rot - +"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B1_bilinear_mix",
+      "fn_name": "bilinear_mix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 21967,
+      "chars": 249,
+      "attempts": 1,
+      "code": "fn bilinear_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %ad = i64.mul %a, %d\n  %bc = i64.mul %b, %c\n  %diff = i64.sub %ad, %bc\n  %s1 = i64.add %a, %d\n  %s2 = i64.add %b, %c\n  %prod = i64.mul %s1, %s2\n  %out = i64.add %diff, %prod\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B2_cyclic_dot",
+      "fn_name": "cyclic_dot",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 49866,
+      "chars": 52,
+      "attempts": 1,
+      "code": "rot over over * [ + ] dip 2 * over - [ 1 - * ] dip +"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B2_cyclic_dot",
+      "fn_name": "cyclic_dot",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 52899,
+      "chars": 279,
+      "attempts": 1,
+      "code": "fn cyclic_dot(%a: i64, %b: i64, %c: i64) -> i64 {\n  %ab = i64.mul %a, %b\n  %bc = i64.mul %b, %c\n  %ca = i64.mul %c, %a\n  %ca2 = i64.mul %ca, 2\n  %s1 = i64.add %ab, %bc\n  %s2 = i64.add %s1, %ca2\n  %t1 = i64.add %a, %b\n  %t2 = i64.add %t1, %c\n  %out = i64.sub %s2, %t2\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B3_det2x2_scaled",
+      "fn_name": "det2x2_scaled",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 83344,
+      "chars": 85,
+      "attempts": 1,
+      "code": "rot rot\nover over * rot rot +\n[ [ over over * rot rot + ] dip ] dip\nrot +\n[ - ] dip\n*"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B3_det2x2_scaled",
+      "fn_name": "det2x2_scaled",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 43379,
+      "chars": 244,
+      "attempts": 1,
+      "code": "fn det2x2_scaled(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %ad = i64.mul %a, %d\n  %bc = i64.mul %b, %c\n  %det = i64.sub %ad, %bc\n  %s1 = i64.add %a, %b\n  %s2 = i64.add %s1, %c\n  %s3 = i64.add %s2, %d\n  %out = i64.mul %det, %s3\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B4_weighted_5var",
+      "fn_name": "weighted_5var",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 44633,
+      "chars": 62,
+      "attempts": 1,
+      "code": "dup [ - ] dip rot over + rot * [ dup [ + ] dip rot + * ] dip +"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B4_weighted_5var",
+      "fn_name": "weighted_5var",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 33780,
+      "chars": 301,
+      "attempts": 1,
+      "code": "fn weighted_5var(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64) -> i64 {\n  %ab = i64.mul %a, %b\n  %cd = i64.mul %c, %d\n  %amc = i64.sub %a, %c\n  %t3 = i64.mul %e, %amc\n  %bd = i64.add %b, %d\n  %t4 = i64.mul %bd, %e\n  %s1 = i64.add %ab, %cd\n  %s2 = i64.add %s1, %t3\n  %out = i64.add %s2, %t4\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B5_pairwise_4var",
+      "fn_name": "pairwise_4var",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 49300,
+      "chars": 77,
+      "attempts": 1,
+      "code": "[ [ over over * rot rot + ] dip over over * rot rot + rot rot + ] dip rot * +"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B5_pairwise_4var",
+      "fn_name": "pairwise_4var",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 40828,
+      "chars": 245,
+      "attempts": 1,
+      "code": "fn pairwise_4var(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %cd = i64.add %c, %d\n  %bcd = i64.add %b, %cd\n  %t1 = i64.mul %a, %bcd\n  %t2 = i64.mul %b, %cd\n  %t3 = i64.mul %c, %d\n  %s1 = i64.add %t1, %t2\n  %out = i64.add %s1, %t3\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C1_sum_squares",
+      "fn_name": "sum_squares",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 63865,
+      "chars": 66,
+      "attempts": 1,
+      "code": "dup 0 i64.gt [ 0 swap [ iter.idx dup * + ] iterate ] [ drop 0 ] if"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C1_sum_squares",
+      "fn_name": "sum_squares",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 60862,
+      "chars": 157,
+      "attempts": 1,
+      "code": "fn sum_squares(%n: i64) -> i64 {\n  %out = iterate %n (%i, %acc = 0) {\n    %sq = i64.mul %i, %i\n    %next = i64.add %acc, %sq\n    yield %next\n  }\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C2_sum_sq_poly",
+      "fn_name": "sum_sq_poly",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 57387,
+      "chars": 70,
+      "attempts": 1,
+      "code": "dup 0 i64.gt [ 0 swap [ iter.idx 1 + dup * + ] iterate ] [ drop 0 ] if"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C2_sum_sq_poly",
+      "fn_name": "sum_sq_poly",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 62623,
+      "chars": 180,
+      "attempts": 1,
+      "code": "fn sum_sq_poly(%n: i64) -> i64 {\n  %out = iterate %n (%i, %acc = 0) {\n    %j = i64.add %i, 1\n    %sq = i64.mul %j, %j\n    %next = i64.add %acc, %sq\n    yield %next\n  }\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C3_factorial_prod",
+      "fn_name": "factorial_prod",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 71117,
+      "chars": 33,
+      "attempts": 1,
+      "code": "1 swap [ iter.idx 1 + * ] iterate"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C3_factorial_prod",
+      "fn_name": "factorial_prod",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 56466,
+      "chars": 396,
+      "attempts": 1,
+      "code": "fn factorial_prod(%n: i64) -> i64 {\n  %pos = i64.gt %n, 0\n  %cnt = if %pos {\n    yield %n\n  } else {\n    yield 0\n  }\n  %p = iterate %cnt (%i, %acc = 0) {\n    %first = i64.eq %i, 0\n    %cur = if %first {\n      yield 1\n    } else {\n      yield %acc\n    }\n    %k = i64.add %i, 1\n    %next = i64.mul %cur, %k\n    yield %next\n  }\n  %out = if %pos {\n    yield %p\n  } else {\n    yield 1\n  }\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C4_arith_series",
+      "fn_name": "arith_series",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 46236,
+      "chars": 107,
+      "attempts": 1,
+      "code": "0 swap dup 0 i64.gt [ ] [ drop 0 ] if [ [ over over ] dip swap iter.idx * + + ] iterate swap drop swap drop"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C4_arith_series",
+      "fn_name": "arith_series",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 43178,
+      "chars": 287,
+      "attempts": 1,
+      "code": "fn arith_series(%a: i64, %d: i64, %n: i64) -> i64 {\n  %pos = i64.gt %n, 0\n  %cnt = if %pos {\n    yield %n\n  } else {\n    yield 0\n  }\n  %out = iterate %cnt (%i, %acc = 0) {\n    %t = i64.mul %i, %d\n    %term = i64.add %a, %t\n    %next = i64.add %acc, %term\n    yield %next\n  }\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C5_weighted_loop",
+      "fn_name": "weighted_loop",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 39802,
+      "chars": 87,
+      "attempts": 1,
+      "code": "dup 0 i64.gt [ ] [ drop 0 ] if\n0 swap\n[ iter.idx dup 2 * 1 + swap 3 * 2 + * + ] iterate"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C5_weighted_loop",
+      "fn_name": "weighted_loop",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 49098,
+      "chars": 253,
+      "attempts": 1,
+      "code": "fn weighted_loop(%n: i64) -> i64 {\n  %out = iterate %n (%i, %acc = 0) {\n    %t1 = i64.mul %i, 2\n    %a = i64.add %t1, 1\n    %t2 = i64.mul %i, 3\n    %b = i64.add %t2, 2\n    %p = i64.mul %a, %b\n    %next = i64.add %acc, %p\n    yield %next\n  }\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D1_abs_val",
+      "fn_name": "abs_val",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 48716,
+      "chars": 31,
+      "attempts": 1,
+      "code": "dup 0 i64.lt [ i64.neg ] [ ] if"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D1_abs_val",
+      "fn_name": "abs_val",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 41848,
+      "chars": 135,
+      "attempts": 1,
+      "code": "fn abs_val(%x: i64) -> i64 {\n  %c = i64.lt %x, 0\n  %r = if %c {\n    %n = i64.neg %x\n    yield %n\n  } else {\n    yield %x\n  }\n  ret %r\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D2_clamp_0_100",
+      "fn_name": "clamp_0_100",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 43441,
+      "chars": 65,
+      "attempts": 1,
+      "code": "dup 0 i64.lt [ drop 0 ] [ dup 100 i64.gt [ drop 100 ] [ ] if ] if"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D2_clamp_0_100",
+      "fn_name": "clamp_0_100",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 39116,
+      "chars": 225,
+      "attempts": 1,
+      "code": "fn clamp_0_100(%x: i64) -> i64 {\n  %neg = i64.lt %x, 0\n  %r = if %neg {\n    yield 0\n  } else {\n    %big = i64.gt %x, 100\n    %inner = if %big {\n      yield 100\n    } else {\n      yield %x\n    }\n    yield %inner\n  }\n  ret %r\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D3_max2",
+      "fn_name": "max2",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 84344,
+      "chars": 42,
+      "attempts": 1,
+      "code": "over over i64.lt [ swap drop ] [ drop ] if"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D3_max2",
+      "fn_name": "max2",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 83778,
+      "chars": 122,
+      "attempts": 1,
+      "code": "fn max2(%a: i64, %b: i64) -> i64 {\n  %c = i64.lt %a, %b\n  %r = if %c {\n    yield %b\n  } else {\n    yield %a\n  }\n  ret %r\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D4_piecewise_score",
+      "fn_name": "piecewise_score",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 106826,
+      "chars": 47,
+      "attempts": 1,
+      "code": "dup 0 i64.lt [ i64.neg 3 * 1 + ] [ 2 * 5 + ] if"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D4_piecewise_score",
+      "fn_name": "piecewise_score",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 78791,
+      "chars": 235,
+      "attempts": 1,
+      "code": "fn piecewise_score(%x: i64) -> i64 {\n  %c = i64.lt %x, 0\n  %r = if %c {\n    %n = i64.neg %x\n    %m = i64.mul %n, 3\n    %a = i64.add %m, 1\n    yield %a\n  } else {\n    %d = i64.mul %x, 2\n    %e = i64.add %d, 5\n    yield %e\n  }\n  ret %r\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D5_order_mix",
+      "fn_name": "order_mix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 81774,
+      "chars": 49,
+      "attempts": 1,
+      "code": "over over i64.lt [ 3 * swap - ] [ swap 2 * + ] if"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D5_order_mix",
+      "fn_name": "order_mix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 78457,
+      "chars": 229,
+      "attempts": 1,
+      "code": "fn order_mix(%a: i64, %b: i64) -> i64 {\n  %c = i64.lt %a, %b\n  %r = if %c {\n    %t1 = i64.mul %b, 3\n    %t2 = i64.sub %t1, %a\n    yield %t2\n  } else {\n    %t3 = i64.mul %a, 2\n    %t4 = i64.add %t3, %b\n    yield %t4\n  }\n  ret %r\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E1_buf_scale_bias",
+      "fn_name": "buf_scale_bias",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 34673,
+      "chars": 55,
+      "attempts": 1,
+      "code": "[ iter.idx dup buf0.load 3 * 7 + buf0.store ] iterate 0"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E1_buf_scale_bias",
+      "fn_name": "buf_scale_bias",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 111037,
+      "chars": 176,
+      "attempts": 1,
+      "code": "fn buf_scale_bias(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n    %v = buf.load %b0, %i\n    %m = i64.mul %v, 3\n    %r = i64.add %m, 7\n    buf.store %b0, %i, %r\n  }\n  ret 0\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E2_buf_square",
+      "fn_name": "buf_square",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 114368,
+      "chars": 53,
+      "attempts": 1,
+      "code": "[ iter.idx dup buf0.load dup * buf0.store ] iterate 0"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E2_buf_square",
+      "fn_name": "buf_square",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 115701,
+      "chars": 152,
+      "attempts": 1,
+      "code": "fn buf_square(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n    %v = buf.load %b0, %i\n    %sq = i64.mul %v, %v\n    buf.store %b0, %i, %sq\n  }\n  ret 0\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E3_buf_relu",
+      "fn_name": "buf_relu",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 105236,
+      "chars": 67,
+      "attempts": 2,
+      "code": "[ iter.idx iter.idx buf0.load dup 0 i64.gt * buf0.store ] iterate 0"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E3_buf_relu",
+      "fn_name": "buf_relu",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 111888,
+      "chars": 211,
+      "attempts": 1,
+      "code": "fn buf_relu(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n    %v = buf.load %b0, %i\n    %c = i64.lt %v, 0\n    %r = if %c {\n      yield 0\n    } else {\n      yield %v\n    }\n    buf.store %b0, %i, %r\n  }\n  ret 0\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E4_buf_index_weight",
+      "fn_name": "buf_index_weight",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 88699,
+      "chars": 62,
+      "attempts": 1,
+      "code": "[ iter.idx dup buf0.load iter.idx 5 * + buf0.store ] iterate 0"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E4_buf_index_weight",
+      "fn_name": "buf_index_weight",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 113299,
+      "chars": 179,
+      "attempts": 1,
+      "code": "fn buf_index_weight(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n    %v = buf.load %b0, %i\n    %w = i64.mul %i, 5\n    %s = i64.add %v, %w\n    buf.store %b0, %i, %s\n  }\n  ret 0\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E5_buf_poly_sum",
+      "fn_name": "buf_poly_sum",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 113509,
+      "chars": 109,
+      "attempts": 1,
+      "code": "dup 0 i64.gt [ ] [ drop 0 ] if\n0 swap\n[ iter.idx buf0.load 1 + dup * dup iter.idx swap buf0.store + ] iterate"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E5_buf_poly_sum",
+      "fn_name": "buf_poly_sum",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 111088,
+      "chars": 293,
+      "attempts": 1,
+      "code": "fn buf_poly_sum(buf %b0, %n: i64) -> i64 {\n  %out = iterate %n (%i, %acc = 0) {\n    %x = buf.load %b0, %i\n    %sq = i64.mul %x, %x\n    %dbl = i64.mul %x, 2\n    %t = i64.add %sq, %dbl\n    %v = i64.add %t, 1\n    buf.store %b0, %i, %v\n    %next = i64.add %acc, %v\n    yield %next\n  }\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F1_repair_linear_buf",
+      "fn_name": "buf_affine_fix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 109523,
+      "chars": 55,
+      "attempts": 1,
+      "code": "[ iter.idx dup buf0.load 4 * 3 - buf0.store ] iterate 0"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F1_repair_linear_buf",
+      "fn_name": "buf_affine_fix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 108299,
+      "chars": 176,
+      "attempts": 1,
+      "code": "fn buf_affine_fix(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n    %v = buf.load %b0, %i\n    %m = i64.mul %v, 4\n    %r = i64.sub %m, 3\n    buf.store %b0, %i, %r\n  }\n  ret 0\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F2_repair_3var_expr",
+      "fn_name": "weighted_diff",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 83486,
+      "chars": 41,
+      "attempts": 2,
+      "code": "dup 2 * [ over * ] dip swap - [ * ] dip +"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F2_repair_3var_expr",
+      "fn_name": "weighted_diff",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 84341,
+      "chars": 182,
+      "attempts": 1,
+      "code": "fn weighted_diff(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t1 = i64.mul %a, %b\n  %t2 = i64.mul %b, %c\n  %d = i64.sub %t1, %t2\n  %c2 = i64.mul 2, %c\n  %out = i64.add %d, %c2\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F3_repair_loop_acc",
+      "fn_name": "sum_cubes",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 84718,
+      "chars": 41,
+      "attempts": 1,
+      "code": "0 swap [ iter.idx dup dup * * + ] iterate"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F3_repair_loop_acc",
+      "fn_name": "sum_cubes",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 83653,
+      "chars": 185,
+      "attempts": 1,
+      "code": "fn sum_cubes(%n: i64) -> i64 {\n  %out = iterate %n (%i, %acc = 0) {\n    %sq = i64.mul %i, %i\n    %cube = i64.mul %sq, %i\n    %next = i64.add %acc, %cube\n    yield %next\n  }\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F4_repair_branch_cond",
+      "fn_name": "min_or_triple",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 116464,
+      "chars": 50,
+      "attempts": 1,
+      "code": "over over i64.lt [ drop 2 * ] [ swap drop 3 * ] if"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F4_repair_branch_cond",
+      "fn_name": "min_or_triple",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 79184,
+      "chars": 185,
+      "attempts": 2,
+      "code": "fn min_or_triple(%a: i64, %b: i64) -> i64 {\n  %c = i64.lt %a, %b\n  %out = if %c {\n    %r1 = i64.mul %a, 2\n    yield %r1\n  } else {\n    %r2 = i64.mul %b, 3\n    yield %r2\n  }\n  ret %out\n}"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "concat_noble",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F5_repair_structural_bug",
+      "fn_name": "piecewise_neg_shift",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 119538,
+      "chars": 37,
+      "attempts": 1,
+      "code": "dup 0 i64.lt [ 0 swap - ] [ 10 + ] if"
+    },
+    {
+      "model": "claude-fable-5-2",
+      "lang": "noble_ssa",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F5_repair_structural_bug",
+      "fn_name": "piecewise_neg_shift",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 117911,
+      "chars": 182,
+      "attempts": 1,
+      "code": "fn piecewise_neg_shift(%x: i64) -> i64 {\n  %c = i64.lt %x, 0\n  %out = if %c {\n    %r1 = i64.sub 0, %x\n    yield %r1\n  } else {\n    %r2 = i64.add %x, 10\n    yield %r2\n  }\n  ret %out\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A1_horner_cubic",
+      "fn_name": "horner_cubic",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 119887,
+      "chars": 28,
+      "attempts": 1,
+      "code": "dup dup 3 * 5 + * 7 + * 11 +"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A1_horner_cubic",
+      "fn_name": "horner_cubic",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 87550,
+      "chars": 183,
+      "attempts": 1,
+      "code": "fn horner_cubic(%x: i64) -> i64 {\n  %a = i64.mul %x, 3\n  %b = i64.add %a, 5\n  %c = i64.mul %b, %x\n  %d = i64.add %c, 7\n  %e = i64.mul %d, %x\n  %result = i64.add %e, 11\n  ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A2_affine_mix",
+      "fn_name": "affine_mix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 22814,
+      "chars": 20,
+      "attempts": 1,
+      "code": "-3 * swap 7 * + 11 +"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A2_affine_mix",
+      "fn_name": "affine_mix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 23988,
+      "chars": 175,
+      "attempts": 1,
+      "code": "fn affine_mix(%a: i64, %b: i64) -> i64 {\n  %scaled_a = i64.mul %a, 7\n  %scaled_b = i64.mul %b, 3\n  %diff = i64.sub %scaled_a, %scaled_b\n  %out = i64.add %diff, 11\n  ret %out\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A3_diff_squares",
+      "fn_name": "diff_squares",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 34807,
+      "chars": 23,
+      "attempts": 1,
+      "code": "over over - [ + ] dip *"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A3_diff_squares",
+      "fn_name": "diff_squares",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 52587,
+      "chars": 141,
+      "attempts": 1,
+      "code": "fn diff_squares(%a: i64, %b: i64) -> i64 {\n  %sum = i64.add %a, %b\n  %diff = i64.sub %a, %b\n  %product = i64.mul %sum, %diff\n  ret %product\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A4_quad_form",
+      "fn_name": "quad_form",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 55699,
+      "chars": 29,
+      "attempts": 1,
+      "code": "over over + dup * rot rot * +"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A4_quad_form",
+      "fn_name": "quad_form",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 52361,
+      "chars": 176,
+      "attempts": 1,
+      "code": "fn quad_form(%a: i64, %b: i64) -> i64 {\n    %sum = i64.add %a, %b\n    %square = i64.mul %sum, %sum\n    %ab = i64.mul %a, %b\n    %result = i64.add %square, %ab\n    ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A5_poly_combo",
+      "fn_name": "poly_combo",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 62835,
+      "chars": 35,
+      "attempts": 1,
+      "code": "3 * 4 - over 2 * 1 + * swap dup * +"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat A: 1-2 Var Algebra",
+      "task_id": "A5_poly_combo",
+      "fn_name": "poly_combo",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 56606,
+      "chars": 265,
+      "attempts": 1,
+      "code": "fn poly_combo(%x: i64, %y: i64) -> i64 {\n  %twice = i64.mul %x, 2\n  %left = i64.add %twice, 1\n  %triple = i64.mul %y, 3\n  %right = i64.sub %triple, 4\n  %product = i64.mul %left, %right\n  %square = i64.mul %x, %x\n  %result = i64.add %product, %square\n  ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B1_bilinear_mix",
+      "fn_name": "bilinear_mix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 59574,
+      "chars": 87,
+      "attempts": 1,
+      "code": "[ rot ] dip\nover over * [ + ] dip\n[ [ over over * [ + ] dip swap ] dip * ] dip\n+ swap -"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B1_bilinear_mix",
+      "fn_name": "bilinear_mix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 54728,
+      "chars": 271,
+      "attempts": 1,
+      "code": "fn bilinear_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %ad = i64.mul %a, %d\n  %bc = i64.mul %b, %c\n  %diff = i64.sub %ad, %bc\n  %left = i64.add %a, %d\n  %right = i64.add %b, %c\n  %product = i64.mul %left, %right\n  %result = i64.add %diff, %product\n  ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B2_cyclic_dot",
+      "fn_name": "cyclic_dot",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 44592,
+      "chars": 58,
+      "attempts": 1,
+      "code": "swap [ over over + ] dip\nover 1 - * swap -\n[ * 2 * ] dip +"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B2_cyclic_dot",
+      "fn_name": "cyclic_dot",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 32172,
+      "chars": 318,
+      "attempts": 1,
+      "code": "fn cyclic_dot(%a: i64, %b: i64, %c: i64) -> i64 {\n  %ac_sum = i64.add %a, %c\n  %outer_terms = i64.mul %b, %ac_sum\n  %ac_product = i64.mul %a, %c\n  %twice_ac = i64.add %ac_product, %ac_product\n  %products = i64.add %outer_terms, %twice_ac\n  %sum = i64.add %ac_sum, %b\n  %result = i64.sub %products, %sum\n  ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B3_det2x2_scaled",
+      "fn_name": "det2x2_scaled",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 40736,
+      "chars": 103,
+      "attempts": 1,
+      "code": "[ rot ] dip\nover over * [ + ] dip\n[ [ over over * [ + ] dip ] dip ] dip\n[ swap ] dip\nswap -\n[ + ] dip\n*"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B3_det2x2_scaled",
+      "fn_name": "det2x2_scaled",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 32606,
+      "chars": 272,
+      "attempts": 1,
+      "code": "fn det2x2_scaled(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %ad = i64.mul %a, %d\n  %bc = i64.mul %b, %c\n  %det = i64.sub %ad, %bc\n  %ab_sum = i64.add %a, %b\n  %cd_sum = i64.add %c, %d\n  %scale = i64.add %ab_sum, %cd_sum\n  %result = i64.mul %det, %scale\n  ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B4_weighted_5var",
+      "fn_name": "weighted_5var",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 47719,
+      "chars": 117,
+      "attempts": 1,
+      "code": "[\n  [\n    [ over over * [ + ] dip ] dip\n  ] dip\n  over over * [ swap - ] dip\n  [ rot + ] dip\n  rot +\n  swap\n] dip\n* +"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B4_weighted_5var",
+      "fn_name": "weighted_5var",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 24104,
+      "chars": 303,
+      "attempts": 1,
+      "code": "fn weighted_5var(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64) -> i64 {\n  %ab = i64.mul %a, %b\n  %cd = i64.mul %c, %d\n  %base = i64.add %ab, %cd\n  %delta = i64.sub %a, %c\n  %bd = i64.add %b, %d\n  %weight = i64.add %delta, %bd\n  %term = i64.mul %e, %weight\n  %result = i64.add %base, %term\n  ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B5_pairwise_4var",
+      "fn_name": "pairwise_4var",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 49107,
+      "chars": 78,
+      "attempts": 1,
+      "code": "[ [ over over * [ + ] dip swap ] dip ] dip\nover over * [ + ] dip\n[ * ] dip + +"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat B: 3-5 Var Multi-Use",
+      "task_id": "B5_pairwise_4var",
+      "fn_name": "pairwise_4var",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 39732,
+      "chars": 270,
+      "attempts": 1,
+      "code": "fn pairwise_4var(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %left = i64.add %a, %b\n  %right = i64.add %c, %d\n  %cross = i64.mul %left, %right\n  %ab = i64.mul %a, %b\n  %cd = i64.mul %c, %d\n  %within = i64.add %ab, %cd\n  %total = i64.add %cross, %within\n  ret %total\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C1_sum_squares",
+      "fn_name": "sum_squares",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 36276,
+      "chars": 66,
+      "attempts": 1,
+      "code": "dup 0 i64.gt\n[ 0 swap [ iter.idx dup * + ] iterate ]\n[ drop 0 ]\nif"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C1_sum_squares",
+      "fn_name": "sum_squares",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 42499,
+      "chars": 274,
+      "attempts": 1,
+      "code": "fn sum_squares(%n: i64) -> i64 {\n  %positive = i64.gt %n, 0\n  %result = if %positive {\n    %sum = iterate %n (%i, %acc = 0) {\n      %square = i64.mul %i, %i\n      %next = i64.add %acc, %square\n      yield %next\n    }\n    yield %sum\n  } else {\n    yield 0\n  }\n  ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C2_sum_sq_poly",
+      "fn_name": "sum_sq_poly",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 31254,
+      "chars": 70,
+      "attempts": 1,
+      "code": "dup 0 i64.gt\n[ 0 swap [ iter.idx 1 + dup * + ] iterate ]\n[ drop 0 ]\nif"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C2_sum_sq_poly",
+      "fn_name": "sum_sq_poly",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 43460,
+      "chars": 299,
+      "attempts": 1,
+      "code": "fn sum_sq_poly(%n: i64) -> i64 {\n  %positive = i64.gt %n, 0\n  %result = if %positive {\n    %sum = iterate %n (%i, %acc = 0) {\n      %k = i64.add %i, 1\n      %square = i64.mul %k, %k\n      %next = i64.add %acc, %square\n      yield %next\n    }\n    yield %sum\n  } else {\n    yield 0\n  }\n  ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C3_factorial_prod",
+      "fn_name": "factorial_prod",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 49322,
+      "chars": 102,
+      "attempts": 1,
+      "code": "dup 0 i64.gt\n[\n  dup 66 i64.lt\n  [ 1 swap [ iter.idx 1 + * ] iterate ]\n  [ drop 0 ] if\n]\n[ drop 1 ] if"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C3_factorial_prod",
+      "fn_name": "factorial_prod",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 50798,
+      "chars": 394,
+      "attempts": 1,
+      "code": "fn factorial_prod(%n: i64) -> i64 {\n  %zero_mod = i64.gt %n, 65\n  %result = if %zero_mod {\n    yield 0\n  } else {\n    %positive = i64.gt %n, 0\n    %count = if %positive {\n      yield %n\n    } else {\n      yield 0\n    }\n    %product = iterate %count (%i, %acc = 1) {\n      %factor = i64.add %i, 1\n      %next = i64.mul %acc, %factor\n      yield %next\n    }\n    yield %product\n  }\n  ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C4_arith_series",
+      "fn_name": "arith_series",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 44579,
+      "chars": 129,
+      "attempts": 1,
+      "code": "dup 0 i64.gt\n[\n  rot over *\n  [\n    dup 1 i64.shr swap\n    dup 1 i64.and 0 i64.eq -\n    * *\n  ] dip\n  +\n]\n[ drop drop drop 0 ] if"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C4_arith_series",
+      "fn_name": "arith_series",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 40901,
+      "chars": 395,
+      "attempts": 1,
+      "code": "fn arith_series(%a: i64, %d: i64, %n: i64) -> i64 {\n  %positive = i64.gt %n, 0\n  %result = if %positive {\n    %half = i64.shr %n, 1\n    %last = i64.sub %n, 1\n    %odd_factor = i64.or %last, 1\n    %index_sum = i64.mul %half, %odd_factor\n    %offset = i64.mul %index_sum, %d\n    %base = i64.mul %n, %a\n    %total = i64.add %base, %offset\n    yield %total\n  } else {\n    yield 0\n  }\n  ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C5_weighted_loop",
+      "fn_name": "weighted_loop",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 60921,
+      "chars": 105,
+      "attempts": 1,
+      "code": "dup 0 i64.gt\n[\n  0 swap\n  [\n    iter.idx 2 * 1 +\n    iter.idx 3 * 2 +\n    * +\n  ] iterate\n]\n[ drop 0 ]\nif"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat C: Loops & Accumulators",
+      "task_id": "C5_weighted_loop",
+      "fn_name": "weighted_loop",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 58195,
+      "chars": 404,
+      "attempts": 1,
+      "code": "fn weighted_loop(%n: i64) -> i64 {\n  %positive = i64.gt %n, 0\n  %result = if %positive {\n    %sum = iterate %n (%i, %acc = 0) {\n      %twice = i64.mul %i, 2\n      %left = i64.add %twice, 1\n      %thrice = i64.mul %i, 3\n      %right = i64.add %thrice, 2\n      %term = i64.mul %left, %right\n      %next = i64.add %acc, %term\n      yield %next\n    }\n    yield %sum\n  } else {\n    yield 0\n  }\n  ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D1_abs_val",
+      "fn_name": "abs_val",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 43219,
+      "chars": 31,
+      "attempts": 1,
+      "code": "dup 0 i64.lt [ i64.neg ] [ ] if"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D1_abs_val",
+      "fn_name": "abs_val",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 37324,
+      "chars": 175,
+      "attempts": 1,
+      "code": "fn abs_val(%x: i64) -> i64 {\n  %negative = i64.lt %x, 0\n  %result = if %negative {\n    %magnitude = i64.neg %x\n    yield %magnitude\n  } else {\n    yield %x\n  }\n  ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D2_clamp_0_100",
+      "fn_name": "clamp_0_100",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 40438,
+      "chars": 65,
+      "attempts": 1,
+      "code": "dup 0 i64.lt\n[ drop 0 ]\n[ dup 100 i64.gt [ drop 100 ] [ ] if ]\nif"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D2_clamp_0_100",
+      "fn_name": "clamp_0_100",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 39210,
+      "chars": 247,
+      "attempts": 1,
+      "code": "fn clamp_0_100(%x: i64) -> i64 {\n  %below = i64.lt %x, 0\n  %result = if %below {\n    yield 0\n  } else {\n    %above = i64.gt %x, 100\n    %bounded = if %above {\n      yield 100\n    } else {\n      yield %x\n    }\n    yield %bounded\n  }\n  ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D3_max2",
+      "fn_name": "max2",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 54479,
+      "chars": 42,
+      "attempts": 1,
+      "code": "over over i64.lt [ swap drop ] [ drop ] if"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D3_max2",
+      "fn_name": "max2",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 40359,
+      "chars": 132,
+      "attempts": 1,
+      "code": "fn max2(%a: i64, %b: i64) -> i64 {\n  %less = i64.lt %a, %b\n  %max = if %less {\n    yield %b\n  } else {\n    yield %a\n  }\n  ret %max\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D4_piecewise_score",
+      "fn_name": "piecewise_score",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 30926,
+      "chars": 40,
+      "attempts": 1,
+      "code": "dup 0 i64.lt\n[ -3 * 1 + ]\n[ 2 * 5 + ] if"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D4_piecewise_score",
+      "fn_name": "piecewise_score",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 43829,
+      "chars": 276,
+      "attempts": 1,
+      "code": "fn piecewise_score(%x: i64) -> i64 {\n  %negative = i64.lt %x, 0\n  %score = if %negative {\n    %tripled = i64.mul %x, -3\n    %left = i64.add %tripled, 1\n    yield %left\n  } else {\n    %doubled = i64.mul %x, 2\n    %right = i64.add %doubled, 5\n    yield %right\n  }\n  ret %score\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D5_order_mix",
+      "fn_name": "order_mix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 43720,
+      "chars": 49,
+      "attempts": 1,
+      "code": "over over i64.lt\n[ 3 * swap - ]\n[ swap 2 * + ]\nif"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat D: Branching & Piecewise",
+      "task_id": "D5_order_mix",
+      "fn_name": "order_mix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 46152,
+      "chars": 279,
+      "attempts": 1,
+      "code": "fn order_mix(%a: i64, %b: i64) -> i64 {\n  %less = i64.lt %a, %b\n  %result = if %less {\n    %triple = i64.mul %b, 3\n    %difference = i64.sub %triple, %a\n    yield %difference\n  } else {\n    %double = i64.mul %a, 2\n    %sum = i64.add %double, %b\n    yield %sum\n  }\n  ret %result\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E1_buf_scale_bias",
+      "fn_name": "buf_scale_bias",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 59217,
+      "chars": 55,
+      "attempts": 1,
+      "code": "[ iter.idx dup buf0.load 3 * 7 + buf0.store ] iterate\n0"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E1_buf_scale_bias",
+      "fn_name": "buf_scale_bias",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 52180,
+      "chars": 204,
+      "attempts": 1,
+      "code": "fn buf_scale_bias(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n    %value = buf.load %b0, %i\n    %scaled = i64.mul %value, 3\n    %biased = i64.add %scaled, 7\n    buf.store %b0, %i, %biased\n  }\n  ret 0\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E2_buf_square",
+      "fn_name": "buf_square",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 66997,
+      "chars": 53,
+      "attempts": 1,
+      "code": "[ iter.idx dup buf0.load dup * buf0.store ] iterate\n0"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E2_buf_square",
+      "fn_name": "buf_square",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 48973,
+      "chars": 160,
+      "attempts": 1,
+      "code": "fn buf_square(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n    %v = buf.load %b0, %i\n    %square = i64.mul %v, %v\n    buf.store %b0, %i, %square\n  }\n  ret 0\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E3_buf_relu",
+      "fn_name": "buf_relu",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 62742,
+      "chars": 78,
+      "attempts": 1,
+      "code": "[\n  iter.idx dup buf0.load 0 i64.lt\n  [ 0 buf0.store ] [ drop ] if\n] iterate\n0"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E3_buf_relu",
+      "fn_name": "buf_relu",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 55690,
+      "chars": 233,
+      "attempts": 1,
+      "code": "fn buf_relu(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n    %x = buf.load %b0, %i\n    %negative = i64.lt %x, 0\n    %value = if %negative {\n      yield 0\n    } else {\n      yield %x\n    }\n    buf.store %b0, %i, %value\n  }\n  ret 0\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E4_buf_index_weight",
+      "fn_name": "buf_index_weight",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 44091,
+      "chars": 58,
+      "attempts": 1,
+      "code": "[ iter.idx dup buf0.load over 5 * + buf0.store ] iterate\n0"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E4_buf_index_weight",
+      "fn_name": "buf_index_weight",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 44189,
+      "chars": 209,
+      "attempts": 1,
+      "code": "fn buf_index_weight(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n    %value = buf.load %b0, %i\n    %weight = i64.mul %i, 5\n    %updated = i64.add %value, %weight\n    buf.store %b0, %i, %updated\n  }\n  ret 0\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E5_buf_poly_sum",
+      "fn_name": "buf_poly_sum",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 30778,
+      "chars": 123,
+      "attempts": 1,
+      "code": "dup 0 i64.gt\n[\n  0 swap\n  [\n    iter.idx buf0.load 1 + dup *\n    iter.idx over buf0.store\n    +\n  ] iterate\n]\n[ drop 0 ] if"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat E: Linear In-Place Buffers",
+      "task_id": "E5_buf_poly_sum",
+      "fn_name": "buf_poly_sum",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 31925,
+      "chars": 346,
+      "attempts": 1,
+      "code": "fn buf_poly_sum(buf %b0, %n: i64) -> i64 {\n  %positive = i64.gt %n, 0\n  %count = if %positive {\n    yield %n\n  } else {\n    yield 0\n  }\n  %sum = iterate %count (%i, %acc = 0) {\n    %x = buf.load %b0, %i\n    %base = i64.add %x, 1\n    %v = i64.mul %base, %base\n    buf.store %b0, %i, %v\n    %next = i64.add %acc, %v\n    yield %next\n  }\n  ret %sum\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F1_repair_linear_buf",
+      "fn_name": "buf_affine_fix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 27753,
+      "chars": 55,
+      "attempts": 1,
+      "code": "[ iter.idx dup buf0.load 4 * 3 - buf0.store ] iterate 0"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F1_repair_linear_buf",
+      "fn_name": "buf_affine_fix",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 26674,
+      "chars": 196,
+      "attempts": 1,
+      "code": "fn buf_affine_fix(buf %b0, %n: i64) -> i64 {\n  iterate %n (%i) {\n    %v = buf.load %b0, %i\n    %scaled = i64.mul %v, 4\n    %result = i64.sub %scaled, 3\n    buf.store %b0, %i, %result\n  }\n  ret 0\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F2_repair_3var_expr",
+      "fn_name": "weighted_diff",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 55257,
+      "chars": 36,
+      "attempts": 1,
+      "code": "dup 2 * [ over * ] dip - [ * ] dip -"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F2_repair_3var_expr",
+      "fn_name": "weighted_diff",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 33332,
+      "chars": 182,
+      "attempts": 1,
+      "code": "fn weighted_diff(%a: i64, %b: i64, %c: i64) -> i64 {\n  %t1 = i64.mul %a, %b\n  %t2 = i64.mul %b, %c\n  %d = i64.sub %t1, %t2\n  %c2 = i64.mul 2, %c\n  %out = i64.add %d, %c2\n  ret %out\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F3_repair_loop_acc",
+      "fn_name": "sum_cubes",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 29601,
+      "chars": 72,
+      "attempts": 1,
+      "code": "dup 0 i64.gt\n[ 0 swap [ iter.idx dup dup * * + ] iterate ]\n[ drop 0 ]\nif"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F3_repair_loop_acc",
+      "fn_name": "sum_cubes",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 47765,
+      "chars": 290,
+      "attempts": 1,
+      "code": "fn sum_cubes(%n: i64) -> i64 {\n  %positive = i64.gt %n, 0\n  %out = if %positive {\n    %sum = iterate %n (%i, %acc = 0) {\n      %sq = i64.mul %i, %i\n      %cube = i64.mul %sq, %i\n      %next = i64.add %acc, %cube\n      yield %next\n    }\n    yield %sum\n  } else {\n    yield 0\n  }\n  ret %out\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F4_repair_branch_cond",
+      "fn_name": "min_or_triple",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 28110,
+      "chars": 50,
+      "attempts": 1,
+      "code": "over over i64.lt [ drop 2 * ] [ swap drop 3 * ] if"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F4_repair_branch_cond",
+      "fn_name": "min_or_triple",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 46001,
+      "chars": 185,
+      "attempts": 1,
+      "code": "fn min_or_triple(%a: i64, %b: i64) -> i64 {\n  %c = i64.lt %a, %b\n  %out = if %c {\n    %r1 = i64.mul %a, 2\n    yield %r1\n  } else {\n    %r2 = i64.mul %b, 3\n    yield %r2\n  }\n  ret %out\n}"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "concat_noble",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F5_repair_structural_bug",
+      "fn_name": "piecewise_neg_shift",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 35766,
+      "chars": 36,
+      "attempts": 1,
+      "code": "dup 0 i64.lt [ i64.neg ] [ 10 + ] if"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "lang": "noble_ssa",
+      "category": "Cat F: Bug Repair",
+      "task_id": "F5_repair_structural_bug",
+      "fn_name": "piecewise_neg_shift",
+      "pass": true,
+      "stage": "verified",
+      "errorClass": "none",
+      "err": null,
+      "ms": 40511,
+      "chars": 202,
+      "attempts": 1,
+      "code": "fn piecewise_neg_shift(%x: i64) -> i64 {\n  %c = i64.lt %x, 0\n  %out = if %c {\n    %negated = i64.sub 0, %x\n    yield %negated\n  } else {\n    %shifted = i64.add %x, 10\n    yield %shifted\n  }\n  ret %out\n}"
+    }
+  ]
+}
