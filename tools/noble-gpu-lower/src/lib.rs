@@ -19,4 +19,5 @@ pub mod lower_rwkv7_1b5;
 pub mod lower_rwkv7_layer;
 pub mod lower_wkv7_scan;
 pub mod nssa_module;
+pub mod rwkv7_constrained_decode;
 pub mod ssa_surface;

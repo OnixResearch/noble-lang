@@ -97,11 +97,11 @@ impl PrefixStepper {
         }
         let len = self.stack.len();
         match token {
-            "true" | "false" => len + 1 <= self.max_depth,
-            "dup" => len >= 1 && len + 1 <= self.max_depth && self.stack[len - 1].is_data(),
+            "true" | "false" => len < self.max_depth,
+            "dup" => len >= 1 && len < self.max_depth && self.stack[len - 1].is_data(),
             "drop" => len >= 1 && self.stack[len - 1].is_data(),
             "swap" => len >= 2,
-            "over" => len >= 2 && len + 1 <= self.max_depth && self.stack[len - 2].is_data(),
+            "over" => len >= 2 && len < self.max_depth && self.stack[len - 2].is_data(),
             "rot" => len >= 3,
             "nip" => len >= 2 && self.stack[len - 2].is_data(),
             "+" | "-" | "*" => {
@@ -123,12 +123,12 @@ impl PrefixStepper {
             "pair" => len >= 2,
             "unpair" => {
                 len >= 1
-                    && len + 1 <= self.max_depth
+                    && len < self.max_depth
                     && matches!(self.stack[len - 1], StackTy::Pair { .. })
             }
             _ => {
                 if token.parse::<i64>().is_ok() {
-                    return len + 1 <= self.max_depth;
+                    return len < self.max_depth;
                 }
                 if let Some(cw) = self.custom_words.get(token) {
                     if cw.effect.is_some() && !self.allow_effects {
@@ -331,6 +331,8 @@ impl SsaSlotTy {
 pub struct SsaBinding {
     pub ty: SsaSlotTy,
     pub consumed: bool,
+    #[serde(default)]
+    pub loop_local: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -348,38 +350,58 @@ pub enum SsaDecodePhase {
         expected: Vec<SsaSlotTy>,
         chosen: Vec<String>,
         result_ty: SsaSlotTy,
+        #[serde(default = "default_true")]
+        consumes_buffers: bool,
+    },
+    ExpectStmtOpArg {
+        op: String,
+        expected: Vec<SsaSlotTy>,
+        chosen: Vec<String>,
     },
     ExpectRetArg,
     Done,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SsaOpSig {
     args: Vec<SsaSlotTy>,
     ret: SsaSlotTy,
+    consumes_buffers: bool,
 }
 
 fn ssa_op_signature(op: &str) -> Option<SsaOpSig> {
     use SsaSlotTy::{Bool, Buffer, Sum, F64, I64};
-    let (args, ret) = match op {
-        "const.i64" => (vec![I64], I64),
-        "const.f64" => (vec![F64], F64),
-        "neg.i64" => (vec![I64], I64),
-        "neg.f64" => (vec![F64], F64),
-        "add.i64" | "sub.i64" | "mul.i64" | "sdiv.i64" | "and.i64" | "or.i64" | "xor.i64" => {
-            (vec![I64, I64], I64)
-        }
-        "eq.i64" | "lt.i64" | "le.i64" | "gt.i64" | "ge.i64" => (vec![I64, I64], Bool),
-        "add.f64" | "sub.f64" | "mul.f64" | "div.f64" => (vec![F64, F64], F64),
-        "inl" | "inr" => (vec![I64], Sum),
-        "sum.tag" => (vec![Sum], I64),
-        "buf.alloc" => (vec![], Buffer),
-        "buf.map" | "buf.store" => (vec![Buffer, I64], Buffer),
-        "buf.pair" => (vec![Buffer, Buffer], Buffer),
-        "buf.free" => (vec![Buffer], I64),
+    let (args, ret, consumes_buffers) = match op {
+        "const.i64" => (vec![I64], I64, true),
+        "const.f64" => (vec![F64], F64, true),
+        "neg.i64" | "i64.neg" => (vec![I64], I64, true),
+        "neg.f64" | "f64.abs" => (vec![F64], F64, true),
+        "add.i64" | "sub.i64" | "mul.i64" | "sdiv.i64" | "and.i64" | "or.i64" | "xor.i64"
+        | "i64.add" | "i64.sub" | "i64.mul" | "i64.and" | "i64.or" | "i64.xor" | "i64.shl"
+        | "i64.shr" | "i64.eq" | "i64.lt" | "i64.gt" | "i64.ult" => (vec![I64, I64], I64, true),
+        "eq.i64" | "lt.i64" | "le.i64" | "gt.i64" | "ge.i64" => (vec![I64, I64], Bool, true),
+        "add.f64" | "sub.f64" | "mul.f64" | "div.f64" | "f64.add" | "f64.sub" | "f64.mul"
+        | "f64.div" => (vec![F64, F64], F64, true),
+        "i64.to_f64" => (vec![I64], F64, true),
+        "f64.to_i64" => (vec![F64], I64, true),
+        "inl" | "inr" => (vec![I64], Sum, true),
+        "sum.tag" => (vec![Sum], I64, true),
+        "buf.alloc" => (vec![], Buffer, true),
+        "buf.load" => (vec![Buffer, I64], I64, false),
+        "buf.map" | "buf.store" => (vec![Buffer, I64], Buffer, true),
+        "buf.pair" => (vec![Buffer, Buffer], Buffer, true),
+        "buf.free" => (vec![Buffer], I64, true),
         _ => return None,
     };
-    Some(SsaOpSig { args, ret })
+    Some(SsaOpSig {
+        args,
+        ret,
+        consumes_buffers,
+    })
 }
 
 fn is_valid_ssa_ident(tok: &str) -> bool {
@@ -417,6 +439,8 @@ pub struct SsaPrefixStepper {
     pub max_steps: usize,
     pub steps_taken: usize,
     pub finished: bool,
+    #[serde(default)]
+    pub in_iterate: bool,
 }
 
 impl SsaPrefixStepper {
@@ -428,6 +452,7 @@ impl SsaPrefixStepper {
                 SsaBinding {
                     ty,
                     consumed: false,
+                    loop_local: false,
                 },
             );
         }
@@ -438,13 +463,44 @@ impl SsaPrefixStepper {
             max_steps,
             steps_taken: 0,
             finished: false,
+            in_iterate: false,
         }
+    }
+
+    /// Creates an `SSA-MASK-01` stepper positioned inside an `iterate %n (<idx_var>) { ... }` loop
+    /// body: `<idx_var>` and all bindings created inside the loop are marked `loop_local`, so they
+    /// cannot escape into the post-loop `ret` statement, while linear `Buffer` parameters must
+    /// still be linearly consumed (`buf.store`) before exiting the loop and returning.
+    pub fn new_in_iterate(
+        outer_params: Vec<(String, SsaSlotTy)>,
+        idx_var: String,
+        return_ty: SsaSlotTy,
+        max_steps: usize,
+    ) -> Self {
+        let mut s = Self::new(outer_params, return_ty, max_steps);
+        s.in_iterate = true;
+        s.bindings.insert(
+            idx_var,
+            SsaBinding {
+                ty: SsaSlotTy::I64,
+                consumed: false,
+                loop_local: true,
+            },
+        );
+        s
     }
 
     fn live_count(&self, ty: SsaSlotTy) -> usize {
         self.bindings
             .values()
             .filter(|b| !b.consumed && b.ty == ty)
+            .count()
+    }
+
+    fn live_returnable_count(&self, ty: SsaSlotTy) -> usize {
+        self.bindings
+            .values()
+            .filter(|b| !b.consumed && b.ty == ty && (!self.in_iterate || !b.loop_local))
             .count()
     }
 
@@ -464,7 +520,7 @@ impl SsaPrefixStepper {
         if self.return_ty == SsaSlotTy::Buffer {
             live_bufs == 1
         } else {
-            live_bufs == 0 && self.live_count(self.return_ty) >= 1
+            live_bufs == 0 && self.live_returnable_count(self.return_ty) >= 1
         }
     }
 
@@ -483,6 +539,9 @@ impl SsaPrefixStepper {
                 if token == "ret" {
                     return self.can_return_now();
                 }
+                if token == "buf.store" {
+                    return self.live_count(SsaSlotTy::Buffer) >= 1;
+                }
                 is_valid_ssa_ident(token) && !self.bindings.contains_key(token)
             }
             SsaDecodePhase::ExpectEq { .. } => token == "=",
@@ -490,6 +549,9 @@ impl SsaPrefixStepper {
                 ssa_op_signature(token).is_some_and(|sig| self.can_satisfy_op(&sig))
             }
             SsaDecodePhase::ExpectArg {
+                expected, chosen, ..
+            }
+            | SsaDecodePhase::ExpectStmtOpArg {
                 expected, chosen, ..
             } => {
                 let idx = chosen.len();
@@ -510,7 +572,9 @@ impl SsaPrefixStepper {
             }
             SsaDecodePhase::ExpectRetArg => {
                 if let Some(binding) = self.bindings.get(token) {
-                    !binding.consumed && binding.ty == self.return_ty
+                    !binding.consumed
+                        && binding.ty == self.return_ty
+                        && (!self.in_iterate || !binding.loop_local)
                 } else {
                     false
                 }
@@ -551,6 +615,12 @@ impl SsaPrefixStepper {
             SsaDecodePhase::ExpectStmtStart => {
                 if token == "ret" {
                     self.phase = SsaDecodePhase::ExpectRetArg;
+                } else if token == "buf.store" {
+                    self.phase = SsaDecodePhase::ExpectStmtOpArg {
+                        op: "buf.store".to_string(),
+                        expected: vec![SsaSlotTy::Buffer, SsaSlotTy::I64, SsaSlotTy::I64],
+                        chosen: Vec::new(),
+                    };
                 } else {
                     self.phase = SsaDecodePhase::ExpectEq {
                         lhs: token.to_string(),
@@ -568,6 +638,7 @@ impl SsaPrefixStepper {
                         SsaBinding {
                             ty: sig.ret,
                             consumed: false,
+                            loop_local: self.in_iterate,
                         },
                     );
                     self.phase = SsaDecodePhase::ExpectStmtStart;
@@ -578,6 +649,7 @@ impl SsaPrefixStepper {
                         expected: sig.args,
                         chosen: Vec::new(),
                         result_ty: sig.ret,
+                        consumes_buffers: sig.consumes_buffers,
                     };
                 }
             }
@@ -587,13 +659,16 @@ impl SsaPrefixStepper {
                 expected,
                 mut chosen,
                 result_ty,
+                consumes_buffers,
             } => {
                 chosen.push(token.to_string());
                 if chosen.len() == expected.len() {
-                    for (arg, ty) in chosen.iter().zip(expected.iter()) {
-                        if !ty.is_copy() {
-                            if let Some(binding) = self.bindings.get_mut(arg) {
-                                binding.consumed = true;
+                    if consumes_buffers {
+                        for (arg, ty) in chosen.iter().zip(expected.iter()) {
+                            if !ty.is_copy() {
+                                if let Some(binding) = self.bindings.get_mut(arg) {
+                                    binding.consumed = true;
+                                }
                             }
                         }
                     }
@@ -602,6 +677,7 @@ impl SsaPrefixStepper {
                         SsaBinding {
                             ty: result_ty,
                             consumed: false,
+                            loop_local: self.in_iterate,
                         },
                     );
                     self.phase = SsaDecodePhase::ExpectStmtStart;
@@ -612,6 +688,30 @@ impl SsaPrefixStepper {
                         expected,
                         chosen,
                         result_ty,
+                        consumes_buffers,
+                    };
+                }
+            }
+            SsaDecodePhase::ExpectStmtOpArg {
+                op,
+                expected,
+                mut chosen,
+            } => {
+                chosen.push(token.to_string());
+                if chosen.len() == expected.len() {
+                    for (arg, ty) in chosen.iter().zip(expected.iter()) {
+                        if !ty.is_copy() {
+                            if let Some(binding) = self.bindings.get_mut(arg) {
+                                binding.consumed = true;
+                            }
+                        }
+                    }
+                    self.phase = SsaDecodePhase::ExpectStmtStart;
+                } else {
+                    self.phase = SsaDecodePhase::ExpectStmtOpArg {
+                        op,
+                        expected,
+                        chosen,
                     };
                 }
             }
@@ -792,6 +892,69 @@ mod tests {
         assert!(!s.can_accept("%b2"), "consumed %b2 cannot be returned");
         assert!(s.can_accept("%b3"));
         s.step("%b3").unwrap();
+        assert!(s.can_accept("<EOS>"));
+        s.step("<EOS>").unwrap();
+        assert!(s.finished);
+    }
+
+    #[test]
+    fn ssa_stepper_supports_noble_ssa_surface_ops_and_iterate_buffer_linearity() {
+        let mut s = SsaPrefixStepper::new_in_iterate(
+            vec![
+                ("%b0".into(), SsaSlotTy::Buffer),
+                ("%n".into(), SsaSlotTy::I64),
+            ],
+            "%i".into(),
+            SsaSlotTy::I64,
+            64,
+        );
+        // Linear buffer %b0 is unconsumed -> ret must be masked out!
+        assert!(!s.can_accept("ret"));
+        assert!(!s.can_accept("%b0"));
+        assert!(!s.can_accept("%i"));
+        assert!(s.can_accept("%x"));
+        s.step("%x").unwrap();
+        s.step("=").unwrap();
+        assert!(s.can_accept("buf.load"));
+        s.step("buf.load").unwrap();
+        assert!(s.can_accept("%b0"));
+        assert!(!s.can_accept("%i"));
+        s.step("%b0").unwrap();
+        assert!(s.can_accept("%i"));
+        assert!(!s.can_accept("%b0"));
+        s.step("%i").unwrap();
+
+        // %x = buf.load %b0, %i borrows %b0, so %b0 is still live and ret is still masked!
+        assert!(!s.can_accept("ret"));
+        assert!(s.can_accept("buf.store"));
+        s.step("%t0").unwrap();
+        s.step("=").unwrap();
+        assert!(s.can_accept("i64.mul"));
+        s.step("i64.mul").unwrap();
+        assert!(s.can_accept("%x"));
+        assert!(!s.can_accept("%b0"));
+        s.step("%x").unwrap();
+        s.step("3").unwrap();
+
+        // Linear buf.store %b0, %i, %t0 consumes %b0!
+        s.step("buf.store").unwrap();
+        assert!(s.can_accept("%b0"));
+        assert!(!s.can_accept("%t0"));
+        s.step("%b0").unwrap();
+        s.step("%i").unwrap();
+        s.step("%t0").unwrap();
+
+        // After buf.store, %b0 is consumed -> double-store is masked out and ret is unlocked!
+        assert!(!s.can_accept("buf.store"));
+        assert!(s.can_accept("ret"));
+        s.step("ret").unwrap();
+        // Loop-local %x, %t0, %i MUST NOT escape into post-loop ret! Only outer %n is legal.
+        assert!(!s.can_accept("%x"));
+        assert!(!s.can_accept("%t0"));
+        assert!(!s.can_accept("%i"));
+        assert!(!s.can_accept("%b0"));
+        assert!(s.can_accept("%n"));
+        s.step("%n").unwrap();
         assert!(s.can_accept("<EOS>"));
         s.step("<EOS>").unwrap();
         assert!(s.finished);

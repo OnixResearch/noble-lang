@@ -73,7 +73,7 @@ impl TensorDesc {
                 self.name, self.align_bytes, self.dtype
             ));
         }
-        if self.byte_offset % self.align_bytes != 0 {
+        if !self.byte_offset.is_multiple_of(self.align_bytes) {
             return Err(format!(
                 "tensor `{}` byte_offset {} is not aligned to {} bytes",
                 self.name, self.byte_offset, self.align_bytes

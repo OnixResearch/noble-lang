@@ -66,6 +66,8 @@ enum StepperRequest {
         vocab: Vec<String>,
         #[serde(default = "default_ssa_steps")]
         max_steps: usize,
+        #[serde(default)]
+        iterate_idx: Option<String>,
     },
     BenchSsa2048 {
         #[serde(default = "default_batch")]
@@ -266,11 +268,20 @@ fn dispatch(req: StepperRequest) -> Result<serde_json::Value, String> {
             prefixes,
             vocab,
             max_steps,
+            iterate_idx,
         } => {
             let mut agents = Vec::with_capacity(prefixes.len());
             let mut prefix_errors = Vec::new();
             for (idx, pref) in prefixes.iter().enumerate() {
-                let mut st = SsaPrefixStepper::new(params.clone(), return_ty, max_steps);
+                let mut st = match &iterate_idx {
+                    Some(iv) => SsaPrefixStepper::new_in_iterate(
+                        params.clone(),
+                        iv.clone(),
+                        return_ty,
+                        max_steps,
+                    ),
+                    None => SsaPrefixStepper::new(params.clone(), return_ty, max_steps),
+                };
                 let mut err = None;
                 for tok in pref {
                     if let Err(e) = st.step(tok) {
@@ -281,6 +292,7 @@ fn dispatch(req: StepperRequest) -> Result<serde_json::Value, String> {
                 prefix_errors.push(serde_json::json!({ "agent": idx, "error": err }));
                 agents.push(st);
             }
+            let phases: Vec<_> = agents.iter().map(|a| a.phase.clone()).collect();
             let batch = SsaBatchStepper::from_agents(agents);
             let masks = batch.mask_batch(&vocab);
             let bitmasks = batch.mask_batch_bits(&vocab);
@@ -288,6 +300,7 @@ fn dispatch(req: StepperRequest) -> Result<serde_json::Value, String> {
                 "status": "ok",
                 "batch_size": prefixes.len(),
                 "vocab": vocab,
+                "phases": phases,
                 "prefix_errors": prefix_errors,
                 "masks": masks,
                 "bitmasks": bitmasks,
