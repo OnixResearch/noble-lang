@@ -1703,6 +1703,28 @@ void check_wkv7(int64_t B, int64_t T, const float* s0, const float* w, const flo
       results['GPU-HW-29'] = m.gpu_hw_29;
     }
 
+    // ── GPU-HW-30..33: Closed-Loop Constrained 1.5B RWKV-7 + Zero-Copy FFI + 128-bit/B=64 GB10 & M4 Metal + Multi-Fn .nssa Modules ──
+    for (const [key, script] of [
+      ['GPU-HW-30', 'verification/gpu-lower/milestone-30.mjs'],
+      ['GPU-HW-31', 'verification/gpu-lower/milestone-31.mjs'],
+      ['GPU-HW-32', 'verification/gpu-lower/milestone-32.mjs'],
+      ['GPU-HW-33', 'verification/gpu-lower/milestone-33.mjs'],
+    ]) {
+      const mRes = runCmd('bun', [path.join(repoRoot, script)], {
+        env: {
+          ...baseEnv,
+          NOBLE_COMPILER_LAB_BIN: compilerLabBin,
+          NOBLE_ALIVE2_BIN: aliveTvBin,
+        },
+      });
+      assert.equal(mRes.status, 0, `${script} failed:\n${mRes.stdout}\n${mRes.stderr}`);
+      const jsonIdx = mRes.stdout.lastIndexOf('\n{');
+      const rawJson = jsonIdx >= 0 ? mRes.stdout.slice(jsonIdx + 1) : mRes.stdout;
+      const parsed = JSON.parse(rawJson.trim());
+      assert.equal(parsed.status, 'pass');
+      results[key] = parsed;
+    }
+
     console.log(JSON.stringify({ schema: 'noble-gpu-hw-verification/v1', status: 'passed', cases: results }, null, 2));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
