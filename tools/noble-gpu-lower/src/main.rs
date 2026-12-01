@@ -39,16 +39,17 @@ use noble_gpu_lower::lsp_server::{run_check_cli, run_lsp_stdio, CheckCliArgs};
 use noble_gpu_lower::nssa_merkle::hash_nssa_source;
 use noble_gpu_lower::nssa_module::{lower_nssa_module_to_llvm, run_build_nssa, BuildNssaArgs};
 use noble_gpu_lower::pcc_elf::{
-    run_prove_elf_btv, run_verify_elf_pcc, ProveElfBtvArgs, VerifyElfPccArgs, DEFAULT_LEAN_BIN,
-    DEFAULT_PROOF_DIR,
+    parse_expected_olean_blake3_csv, run_prove_elf_btv, run_verify_elf_pcc, LeanTrustOptions,
+    PccElfError, ProveElfBtvArgs, VerifyElfPccArgs, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR,
 };
 use noble_gpu_lower::pcc_mem::{
     parse_bounds_csv, run_prove_mem_btv, run_verify_mem_pcc, ProofMode, ProveMemBtvArgs,
     VerifyMemPccArgs, DEFAULT_MEM_FUEL, DEFAULT_MEM_LEAN_TIMEOUT_MS, DEFAULT_MEM_UNROLL,
 };
 use noble_gpu_lower::refinement_store::{
-    run_propagate_hash, run_register_refinement, run_resolve_pinned, ProofScope, PropagateHashArgs,
-    RegisterRefinementArgs, ResolvePinnedArgs, DEFAULT_TARGET_CPU,
+    parse_u64_dec_or_hex, resolve_and_check_call, run_propagate_hash, run_register_refinement,
+    run_resolve_pinned, ProofScope, PropagateHashArgs, RegisterRefinementArgs,
+    ResolveAndCheckCallArgs, ResolvePinnedArgs, DEFAULT_CALL_STACK_BYTES, DEFAULT_TARGET_CPU,
 };
 use noble_gpu_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_gpu_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
@@ -515,6 +516,24 @@ fn cli_arg_val(args: &[String], flag: &str) -> Option<String> {
 
 fn cli_has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
+}
+
+fn parse_lean_trust_options(args: &[String]) -> Result<LeanTrustOptions, PccElfError> {
+    let expected_lean_sha256 = cli_arg_val(args, "--expected-lean-sha256");
+    let allow_unpinned_lean = cli_has_flag(args, "--allow-unpinned-lean");
+    let expected_source_closure = cli_arg_val(args, "--expected-source-closure");
+    let expected_olean_blake3 = match cli_arg_val(args, "--expected-olean-blake3") {
+        Some(raw) => parse_expected_olean_blake3_csv(&raw)?,
+        None => std::collections::BTreeMap::new(),
+    };
+    let require_pinned_oleans = cli_has_flag(args, "--require-pinned-oleans");
+    Ok(LeanTrustOptions {
+        expected_lean_sha256,
+        allow_unpinned_lean,
+        expected_source_closure,
+        expected_olean_blake3,
+        require_pinned_oleans,
+    })
 }
 
 fn main() {
@@ -1213,6 +1232,20 @@ fn main() {
         let unroll = cli_arg_val(rest, "--unroll").and_then(|s| s.parse::<u32>().ok());
         let assurance_tier = cli_arg_val(rest, "--assurance-tier");
         let pcc_proof_cache_key = cli_arg_val(rest, "--pcc-cache-key");
+        let stmt_blake3 = cli_arg_val(rest, "--stmt-blake3");
+        let required_out_bytes = match cli_arg_val(rest, "--required-out-bytes") {
+            Some(raw) => match parse_u64_dec_or_hex(&raw, "--required-out-bytes") {
+                Ok(n) => Some(n),
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => None,
+        };
         let proof_scope = match cli_arg_val(rest, "--proof-scope") {
             Some(raw) => match ProofScope::parse_cli(&raw) {
                 Ok(s) => Some(s),
@@ -1237,6 +1270,8 @@ fn main() {
             assurance_tier,
             pcc_proof_cache_key,
             proof_scope,
+            stmt_blake3,
+            required_out_bytes,
         };
         match run_register_refinement(&rargs) {
             Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
@@ -1299,6 +1334,117 @@ fn main() {
             call_len,
         };
         match run_resolve_pinned(&pargs) {
+            Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("resolve-and-check-call") {
+        let rest = &args[2..];
+        let store_path = match cli_arg_val(rest, "--store") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"resolve-and-check-call requires --store <STORE.json>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let target_hash = match cli_arg_val(rest, "--target-hash")
+            .or_else(|| cli_arg_val(rest, "--ref-hash"))
+        {
+            Some(h) => h,
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"resolve-and-check-call requires --target-hash <H_REF>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let parse_req_u64 = |flag: &str| -> u64 {
+            match cli_arg_val(rest, flag) {
+                Some(raw) => match parse_u64_dec_or_hex(&raw, flag) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
+                        );
+                        std::process::exit(2);
+                    }
+                },
+                None => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":format!("resolve-and-check-call requires {flag} <u64>")})
+                    );
+                    std::process::exit(2);
+                }
+            }
+        };
+        let rdi = parse_req_u64("--rdi");
+        let rsi = parse_req_u64("--rsi");
+        let rdx_len = parse_req_u64("--rdx-len");
+        let out_bytes = parse_req_u64("--out-bytes");
+        let rsp = parse_req_u64("--rsp");
+        let stack_bytes = match cli_arg_val(rest, "--stack-bytes") {
+            Some(raw) => match parse_u64_dec_or_hex(&raw, "--stack-bytes") {
+                Ok(v) => v,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => DEFAULT_CALL_STACK_BYTES,
+        };
+        let required_out_bytes = match cli_arg_val(rest, "--required-out-bytes") {
+            Some(raw) => match parse_u64_dec_or_hex(&raw, "--required-out-bytes") {
+                Ok(v) => Some(v),
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => None,
+        };
+        let pin = cli_arg_val(rest, "--pin");
+        let target_cpu =
+            cli_arg_val(rest, "--target-cpu").unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
+        let target_triple =
+            cli_arg_val(rest, "--target-triple").unwrap_or_else(|| X86_64_TRIPLE.to_string());
+        let expected_stmt_blake3 = cli_arg_val(rest, "--expected-stmt-blake3");
+        let expected_store_blake3 = cli_arg_val(rest, "--expected-store-blake3");
+        let cargs = ResolveAndCheckCallArgs {
+            store_path,
+            target_hash,
+            pin,
+            target_cpu,
+            target_triple,
+            rdi,
+            rsi,
+            rdx_len,
+            out_bytes,
+            required_out_bytes,
+            rsp,
+            stack_bytes,
+            expected_stmt_blake3,
+            expected_store_blake3,
+        };
+        match resolve_and_check_call(&cargs) {
             Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
             Err(err) => {
                 println!(
@@ -1460,6 +1606,16 @@ fn main() {
             cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
         );
         let out_elf_path = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
+        let trust = match parse_lean_trust_options(rest) {
+            Ok(t) => t,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"rejected","proved":false,"error_code":err.code,"error":err.message})
+                );
+                std::process::exit(2);
+            }
+        };
         let pargs = ProveElfBtvArgs {
             elf_path,
             ssa_path,
@@ -1467,6 +1623,7 @@ fn main() {
             proof_dir,
             lean_bin,
             out_elf_path,
+            trust,
         };
         match run_prove_elf_btv(&pargs) {
             Ok(receipt) => {
@@ -1532,12 +1689,23 @@ fn main() {
         let lean_bin = PathBuf::from(
             cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
         );
+        let trust = match parse_lean_trust_options(rest) {
+            Ok(t) => t,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
+                );
+                std::process::exit(2);
+            }
+        };
         let vargs = VerifyElfPccArgs {
             elf_path,
             expected_ssa_path,
             fn_name: fn_name.clone(),
             proof_dir,
             lean_bin,
+            trust,
         };
         match run_verify_elf_pcc(&vargs) {
             Ok(receipt) => {
@@ -1637,6 +1805,16 @@ fn main() {
         };
         let cold_verify =
             cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
+        let trust = match parse_lean_trust_options(rest) {
+            Ok(t) => t,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"rejected","proved":false,"error_code":err.code,"error":err.message})
+                );
+                std::process::exit(2);
+            }
+        };
         let pargs = ProveMemBtvArgs {
             elf_path,
             ssa_path,
@@ -1650,6 +1828,7 @@ fn main() {
             timeout_ms,
             proof_mode,
             cold_verify,
+            trust,
         };
         match run_prove_mem_btv(&pargs) {
             Ok(receipt) => {
@@ -1748,6 +1927,16 @@ fn main() {
         };
         let cold_verify =
             cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
+        let trust = match parse_lean_trust_options(rest) {
+            Ok(t) => t,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
+                );
+                std::process::exit(2);
+            }
+        };
         let vargs = VerifyMemPccArgs {
             elf_path,
             expected_ssa_path,
@@ -1760,6 +1949,7 @@ fn main() {
             timeout_ms,
             proof_mode,
             cold_verify,
+            trust,
         };
         match run_verify_mem_pcc(&vargs) {
             Ok(receipt) => {

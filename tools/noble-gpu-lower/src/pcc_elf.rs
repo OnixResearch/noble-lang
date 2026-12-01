@@ -58,6 +58,12 @@ pub const PCC_TCB_DISCLOSURE_SCHEMA: &str = "noble-pcc-tcb-disclosure/v1";
 pub const PCC_ASSURANCE_TIER: &str = "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)";
 pub const DEFAULT_LEAN_BIN: &str =
     "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean";
+/// Cryptographic SHA-256 of the pinned Lean 4.35.0 release executable bytes on disk.
+/// Verifiers fail closed with `E_PCC_LEAN_BINARY_MISMATCH` before spawning any `lean` binary
+/// whose SHA-256 does not match this anchor (unless explicitly overridden via
+/// `--expected-lean-sha256` or explicitly opted out via `--allow-unpinned-lean`).
+pub const PINNED_LEAN_435_BINARY_SHA256: &str =
+    "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c";
 pub const DEFAULT_PROOF_DIR: &str = "verification/gpu-lower/proofs";
 
 /// Strict DoS bounds enforced fail-closed by both producer and zero-trust consumer.
@@ -275,6 +281,27 @@ pub struct VerifyElfPccReceipt {
     pub trust_model: String,
 }
 
+/// Cryptographic trust-root options enforced before spawning Lean or trusting cached `.olean`s.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeanTrustOptions {
+    /// Optional override for the expected 64-hex SHA-256 of the `lean` executable bytes.
+    /// When `None` and `allow_unpinned_lean == false`, defaults to `PINNED_LEAN_435_BINARY_SHA256`.
+    pub expected_lean_sha256: Option<String>,
+    /// Explicit opt-in to bypass default `PINNED_LEAN_435_BINARY_SHA256` pinning (default: `false`,
+    /// strict fail-closed `E_PCC_LEAN_BINARY_MISMATCH`).
+    pub allow_unpinned_lean: bool,
+    /// Optional expected 64-hex BLAKE3 digest of the Lean semantics source closure.
+    /// Fails closed with `E_PCC_SOURCE_CLOSURE_MISMATCH` if the proof library sources differ.
+    pub expected_source_closure: Option<String>,
+    /// Optional explicit per-module `.olean` BLAKE3 pins (`mod_name -> 64-hex`).
+    /// Defeats same-UID cache co-editing of `.olean` + `manifest.json` fail-closed with
+    /// `E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED` / `E_PCC_OLEAN_CACHE_TAMPERED`.
+    pub expected_olean_blake3: BTreeMap<String, String>,
+    /// When `true`, refuses any cached `.olean` entry unless every module has an explicit
+    /// external/compiled-in BLAKE3 pin (`E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED`).
+    pub require_pinned_oleans: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProveElfBtvArgs {
     pub elf_path: PathBuf,
@@ -283,6 +310,7 @@ pub struct ProveElfBtvArgs {
     pub proof_dir: PathBuf,
     pub lean_bin: PathBuf,
     pub out_elf_path: Option<PathBuf>,
+    pub trust: LeanTrustOptions,
 }
 
 #[derive(Clone, Debug)]
@@ -292,6 +320,7 @@ pub struct VerifyElfPccArgs {
     pub fn_name: String,
     pub proof_dir: PathBuf,
     pub lean_bin: PathBuf,
+    pub trust: LeanTrustOptions,
 }
 
 /// Raw `.text` bytes extracted via the loader view (`PT_LOAD` + `.dynsym`, cross-checked
@@ -3147,6 +3176,228 @@ impl Drop for LeanSandbox {
 }
 
 // ============================================================================
+// GPU-HW-49B: Pure Safe Rust SHA-256 + Pinned Lean Binary & Anchor Verification
+// ============================================================================
+
+/// Pure safe Rust (`#![forbid(unsafe_code)]`, zero external deps) FIPS 180-4 SHA-256.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let compress = |state: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(hh);
+    };
+
+    let mut chunks = data.chunks_exact(64);
+    for chunk in &mut chunks {
+        let mut blk = [0u8; 64];
+        blk.copy_from_slice(chunk);
+        compress(&mut h, &blk);
+    }
+
+    let rem = chunks.remainder();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_tail = if rem.len() + 1 + 8 <= 64 { 64 } else { 128 };
+    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+    let mut b0 = [0u8; 64];
+    b0.copy_from_slice(&tail[0..64]);
+    compress(&mut h, &b0);
+    if total_tail == 128 {
+        let mut b1 = [0u8; 64];
+        b1.copy_from_slice(&tail[64..128]);
+        compress(&mut h, &b1);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    bytes_to_hex(&sha256_bytes(data))
+}
+
+pub fn hash_file_sha256_hex(path: &Path) -> Result<String, PccElfError> {
+    let bytes = fs::read(path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_LEAN_UNAVAILABLE",
+            format!("failed reading Lean executable `{}` for SHA-256 verification: {e}", path.display()),
+        )
+    })?;
+    Ok(sha256_hex(&bytes))
+}
+
+pub fn normalize_hash_64_hex(raw: &str, flag_name: &str) -> Result<String, PccElfError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PccElfError::new(
+            "E_USAGE",
+            format!("invalid {flag_name} `{raw}` (expected 64 lowercase/uppercase hex characters)"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Parses `--expected-olean-blake3 <ModA=hex,ModB=hex,...>` into a canonical map.
+pub fn parse_expected_olean_blake3_csv(raw: &str) -> Result<BTreeMap<String, String>, PccElfError> {
+    let mut map = BTreeMap::new();
+    for entry in raw.split(',') {
+        let item = entry.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some((mod_name, hex)) = item.split_once('=') else {
+            return Err(PccElfError::new(
+                "E_USAGE",
+                format!(
+                    "invalid --expected-olean-blake3 entry `{item}` (expected `<Module>=<64-hex>`)"
+                ),
+            ));
+        };
+        let m = mod_name.trim();
+        if m.is_empty()
+            || !m
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        {
+            return Err(PccElfError::new(
+                "E_USAGE",
+                format!("invalid module name `{m}` in --expected-olean-blake3"),
+            ));
+        }
+        let norm_hex = normalize_hash_64_hex(hex, "--expected-olean-blake3")?;
+        map.insert(m.to_string(), norm_hex);
+    }
+    if map.is_empty() {
+        return Err(PccElfError::new(
+            "E_USAGE",
+            "--expected-olean-blake3 requires at least one `<Module>=<64-hex>` pair",
+        ));
+    }
+    Ok(map)
+}
+
+fn resolve_lean_executable_path(lean_bin: &Path) -> Result<PathBuf, PccElfError> {
+    let has_separator = lean_bin.components().count() > 1 || lean_bin.is_absolute();
+    if has_separator {
+        if lean_bin.exists() {
+            return Ok(lean_bin.to_path_buf());
+        }
+        return Err(PccElfError::new(
+            "E_PCC_LEAN_UNAVAILABLE",
+            format!("Lean executable `{}` does not exist", lean_bin.display()),
+        ));
+    }
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(lean_bin);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(PccElfError::new(
+        "E_PCC_LEAN_UNAVAILABLE",
+        format!(
+            "Lean executable `{}` not found on PATH",
+            lean_bin.display()
+        ),
+    ))
+}
+
+/// Resolves the actual `lean` executable file on disk, hashes its raw bytes with SHA-256,
+/// and enforces fail-closed pinning BEFORE spawning `lean` (`E_PCC_LEAN_BINARY_MISMATCH`).
+///
+/// Defeats `PATH`-swapped fake `lean` scripts/binaries completely by default.
+pub fn resolve_and_verify_lean_binary(
+    lean_bin: &Path,
+    trust: &LeanTrustOptions,
+) -> Result<(PathBuf, String), PccElfError> {
+    let resolved = resolve_lean_executable_path(lean_bin)?;
+    let actual_sha256 = hash_file_sha256_hex(&resolved)?;
+    let expected_opt: Option<String> = if let Some(explicit) = &trust.expected_lean_sha256 {
+        Some(normalize_hash_64_hex(explicit, "--expected-lean-sha256")?)
+    } else if !trust.allow_unpinned_lean {
+        Some(PINNED_LEAN_435_BINARY_SHA256.to_string())
+    } else {
+        None
+    };
+    if let Some(expected) = expected_opt {
+        if actual_sha256 != expected {
+            return Err(PccElfError::new(
+                "E_PCC_LEAN_BINARY_MISMATCH",
+                format!(
+                    "refusing unauthenticated Lean binary `{}`: SHA-256 {} != pinned expected {} (pass --expected-lean-sha256 or --allow-unpinned-lean to override)",
+                    resolved.display(),
+                    actual_sha256,
+                    expected
+                ),
+            ));
+        }
+    }
+    Ok((resolved, actual_sha256))
+}
+
+// ============================================================================
 // GPU-HW-48B: Shared Hardened Private 0700 BLAKE3 `.olean` Cache,
 // Cryptographic Nonce, Carrier Grammar Sanitizer & TCB Disclosure Helpers
 // ============================================================================
@@ -3156,6 +3407,10 @@ impl Drop for LeanSandbox {
 pub struct TcbDisclosure {
     pub schema: String,
     pub lean_kernel: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lean_binary_sha256: String,
+    pub source_closure_anchored: bool,
+    pub olean_manifest_pinned: bool,
     pub bv_decide_native_checker: String,
     pub isa_semantics_model: String,
     pub rust_verifier_frontend: String,
@@ -3165,22 +3420,34 @@ pub struct TcbDisclosure {
 
 pub fn build_mem_tcb_disclosure(
     lean_version: &str,
+    lean_binary_sha256: &str,
+    source_closure_anchored: bool,
+    olean_manifest_pinned: bool,
     cold_verify: bool,
     unbounded: bool,
 ) -> TcbDisclosure {
     TcbDisclosure {
         schema: PCC_TCB_DISCLOSURE_SCHEMA.to_string(),
-        lean_kernel: format!("{lean_version} kernel typechecker"),
-        bv_decide_native_checker: "Lean 4.35 ofReduceBool native LRAT proof checker + Lean C/LLVM native codegen for bv_decide (audited strictly against exact enumerated theorem and library axioms)".to_string(),
+        lean_kernel: format!("{lean_version} kernel typechecker (binary SHA-256 {lean_binary_sha256})"),
+        lean_binary_sha256: lean_binary_sha256.to_string(),
+        source_closure_anchored,
+        olean_manifest_pinned,
+        bv_decide_native_checker: if unbounded {
+            "Lean 4.35 ofReduceBool native LRAT proof checker + Lean C/LLVM native codegen for consumer-theorem bv_decide ONLY (ZERO library native axioms allowed)".to_string()
+        } else {
+            "Lean 4.35 ofReduceBool native LRAT proof checker + Lean C/LLVM native codegen for bv_decide (audited strictly against exact enumerated theorem and library axioms)".to_string()
+        },
         isa_semantics_model: if unbounded {
             "NobleMemSem + X86_64MemSem + X86_64LoopInv x86_64 decoder, ISA semantics, and arbitrary-n inductive loop-invariant soundness lemmas (silicon-fuzzed against host x86_64 CPU)".to_string()
         } else {
             "NobleMemSem + X86_64MemSem x86_64 decoder and ISA semantics (silicon-fuzzed against host x86_64 CPU)".to_string()
         },
-        rust_verifier_frontend: "Pure safe Rust (#![forbid(unsafe_code)]) pcc_mem.rs + pcc_elf.rs loader-view ELF64 parser, strict carrier grammar sanitizer, SSA parser, and nonce-bound Lean audit verifier".to_string(),
+        rust_verifier_frontend: "Pure safe Rust (#![forbid(unsafe_code)]) pcc_mem.rs + pcc_elf.rs loader-view ELF64 parser, strict carrier grammar sanitizer, SSA parser, pinned Lean binary SHA-256 check, and nonce-bound Lean audit verifier".to_string(),
         host_wx_execution_harness: "Zero-dlopen strict W^X mmap(RW) -> INT3-fill -> memcpy -> mprotect(RX) host execution harness".to_string(),
         olean_cache_trust_model: if cold_verify {
             "--cold-verify: zero pre-existing .olean reuse; compiled fresh inside ephemeral 0700 directory".to_string()
+        } else if olean_manifest_pinned {
+            "Private 0700 user-owned directory with atomic publication, per-file BLAKE3 manifest authentication, AND pinned external/compiled-in .olean BLAKE3 verification (fail-closed E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED / E_PCC_OLEAN_CACHE_TAMPERED)".to_string()
         } else {
             "Private 0700 user-owned directory ($NOBLE_PCC_CACHE_DIR -> $XDG_CACHE_HOME/noble-pcc-olean -> $HOME/.cache/noble-pcc-olean) with atomic publication and mandatory per-file BLAKE3 manifest authentication (fail-closed E_PCC_OLEAN_CACHE_TAMPERED on mismatch)".to_string()
         },
@@ -3192,6 +3459,8 @@ pub fn build_mem_tcb_disclosure(
 pub struct OleanCacheManifest {
     pub schema: String,
     pub lean_version: String,
+    #[serde(default)]
+    pub lean_binary_sha256: String,
     pub source_blake3_closure: String,
     pub module_olean_blake3: BTreeMap<String, String>,
 }
@@ -3201,6 +3470,8 @@ pub struct OleanCacheManifest {
 pub struct AuthenticatedOleanDir {
     pub path: PathBuf,
     pub cache_mode: &'static str,
+    pub module_olean_blake3: BTreeMap<String, String>,
+    pub manifest_pinned: bool,
     ephemeral_cleanup: Option<PathBuf>,
 }
 
@@ -3444,16 +3715,33 @@ pub fn resolve_private_olean_cache_root() -> Result<PathBuf, PccElfError> {
 }
 
 /// Cryptographically authenticates every `.olean` in `entry_dir` against `manifest.json`
-/// via BLAKE3 + `symlink_metadata` ownership/permission checks. Fails closed with
-/// `E_PCC_OLEAN_CACHE_TAMPERED` on ANY mismatch (never silently rebuilds!).
+/// (and optional external/compiled-in `expected_olean_blake3` pins) via BLAKE3 +
+/// `symlink_metadata` ownership/permission checks.
+///
+/// Fails closed with:
+/// - `E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED` when `expected_olean_blake3` is supplied (or
+///   `require_pinned_oleans` is set) and `manifest.json` omits or disagrees with a pinned
+///   `.olean` hash (defeating a same-UID attacker who co-edits BOTH `.olean` AND `manifest.json`!)
+/// - `E_PCC_OLEAN_CACHE_TAMPERED` on any file/manifest mismatch (never silently rebuilds!).
+#[allow(clippy::too_many_arguments)]
 pub fn verify_authenticated_olean_entry(
     entry_dir: &Path,
     expected_uid: u32,
     expected_lean_version: &str,
+    expected_lean_binary_sha256: &str,
     expected_source_closure: &str,
     modules: &[(&str, PathBuf)],
-) -> Result<(), PccElfError> {
+    expected_olean_blake3: &BTreeMap<String, String>,
+    require_pinned_oleans: bool,
+) -> Result<BTreeMap<String, String>, PccElfError> {
     verify_private_cache_dir(entry_dir, expected_uid)?;
+
+    if require_pinned_oleans && expected_olean_blake3.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+            "pinned .olean verification required, but no expected .olean BLAKE3 pins were supplied",
+        ));
+    }
 
     let manifest_path = entry_dir.join("manifest.json");
     if fs::symlink_metadata(&manifest_path).is_err() {
@@ -3488,20 +3776,24 @@ pub fn verify_authenticated_olean_entry(
 
     if manifest.schema != PCC_OLEAN_MANIFEST_SCHEMA
         || manifest.lean_version != expected_lean_version
+        || manifest.lean_binary_sha256 != expected_lean_binary_sha256
         || manifest.source_blake3_closure != expected_source_closure
         || manifest.module_olean_blake3.len() != modules.len()
     {
         return Err(PccElfError::new(
             "E_PCC_OLEAN_CACHE_TAMPERED",
             format!(
-                "`.olean` cache manifest at {} failed metadata/version/closure authentication",
+                "`.olean` cache manifest at {} failed metadata/version/binary/closure authentication",
                 manifest_path.display()
             ),
         ));
     }
 
+    let has_pins = !expected_olean_blake3.is_empty();
+    let mut verified_hashes = BTreeMap::new();
+
     for (mod_name, _) in modules {
-        let Some(expected_hash) = manifest.module_olean_blake3.get(*mod_name) else {
+        let Some(manifest_hash) = manifest.module_olean_blake3.get(*mod_name) else {
             return Err(PccElfError::new(
                 "E_PCC_OLEAN_CACHE_TAMPERED",
                 format!(
@@ -3509,6 +3801,24 @@ pub fn verify_authenticated_olean_entry(
                 ),
             ));
         };
+        if has_pins {
+            let Some(pinned_hash) = expected_olean_blake3.get(*mod_name) else {
+                return Err(PccElfError::new(
+                    "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+                    format!(
+                        "pinned `.olean` table missing expected BLAKE3 for module `{mod_name}`"
+                    ),
+                ));
+            };
+            if manifest_hash != pinned_hash {
+                return Err(PccElfError::new(
+                    "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+                    format!(
+                        "`.olean` cache manifest digest for `{mod_name}` ({manifest_hash}) disagrees with pinned expected digest ({pinned_hash}); rejecting forged/unauthenticated manifest"
+                    ),
+                ));
+            }
+        }
         let olean_path = entry_dir.join(format!("{mod_name}.olean"));
         verify_private_cache_file(&olean_path, expected_uid)?;
         let bytes = fs::read(&olean_path).map_err(|e| {
@@ -3518,17 +3828,28 @@ pub fn verify_authenticated_olean_entry(
             )
         })?;
         let actual_hash = blake3::hash(&bytes).to_hex().to_string();
-        if actual_hash != *expected_hash {
+        if actual_hash != *manifest_hash {
             return Err(PccElfError::new(
                 "E_PCC_OLEAN_CACHE_TAMPERED",
                 format!(
-                    "cached `{mod_name}.olean` BLAKE3 mismatch (expected {expected_hash}, got {actual_hash}); refusing tampered .olean cache"
+                    "cached `{mod_name}.olean` BLAKE3 mismatch (expected {manifest_hash}, got {actual_hash}); refusing tampered .olean cache"
                 ),
             ));
         }
+        if let Some(pinned_hash) = expected_olean_blake3.get(*mod_name) {
+            if actual_hash != *pinned_hash {
+                return Err(PccElfError::new(
+                    "E_PCC_OLEAN_CACHE_TAMPERED",
+                    format!(
+                        "cached `{mod_name}.olean` BLAKE3 mismatch vs pinned digest (pinned {pinned_hash}, got {actual_hash})"
+                    ),
+                ));
+            }
+        }
+        verified_hashes.insert((*mod_name).to_string(), actual_hash);
     }
 
-    Ok(())
+    Ok(verified_hashes)
 }
 
 /// Request parameters for `ensure_authenticated_oleans`.
@@ -3538,7 +3859,10 @@ pub struct EnsureOleansRequest<'a> {
     pub modules: &'a [(&'a str, PathBuf)],
     pub lean_bin: &'a Path,
     pub lean_version: &'a str,
+    pub lean_binary_sha256: &'a str,
     pub source_blake3_closure: &'a str,
+    pub expected_olean_blake3: &'a BTreeMap<String, String>,
+    pub require_pinned_oleans: bool,
     pub cold_verify: bool,
     pub compile_timeout_ms: u64,
 }
@@ -3555,7 +3879,10 @@ pub fn ensure_authenticated_oleans(
         modules,
         lean_bin,
         lean_version,
+        lean_binary_sha256,
         source_blake3_closure,
+        expected_olean_blake3,
+        require_pinned_oleans,
         cold_verify,
         compile_timeout_ms,
     } = *req;
@@ -3575,6 +3902,7 @@ pub fn ensure_authenticated_oleans(
     let pid = std::process::id();
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nonce = generate_audit_nonce_hex()?;
+    let manifest_pinned = !expected_olean_blake3.is_empty();
 
     let compile_into = |target_dir: &Path| -> Result<(), PccElfError> {
         let sandbox = LeanSandbox::create("olean")?;
@@ -3612,6 +3940,7 @@ pub fn ensure_authenticated_oleans(
         let manifest = OleanCacheManifest {
             schema: PCC_OLEAN_MANIFEST_SCHEMA.to_string(),
             lean_version: lean_version.to_string(),
+            lean_binary_sha256: lean_binary_sha256.to_string(),
             source_blake3_closure: source_blake3_closure.to_string(),
             module_olean_blake3: module_hashes,
         };
@@ -3643,19 +3972,27 @@ pub fn ensure_authenticated_oleans(
             let _ = fs::remove_dir_all(&ephemeral);
             return Err(e);
         }
-        if let Err(e) = verify_authenticated_olean_entry(
+        let verified_hashes = match verify_authenticated_olean_entry(
             &ephemeral,
             uid,
             lean_version,
+            lean_binary_sha256,
             source_blake3_closure,
             modules,
+            expected_olean_blake3,
+            false,
         ) {
-            let _ = fs::remove_dir_all(&ephemeral);
-            return Err(e);
-        }
+            Ok(h) => h,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&ephemeral);
+                return Err(e);
+            }
+        };
         return Ok(AuthenticatedOleanDir {
             path: ephemeral.clone(),
             cache_mode: "cold_ephemeral",
+            module_olean_blake3: verified_hashes,
+            manifest_pinned,
             ephemeral_cleanup: Some(ephemeral),
         });
     }
@@ -3664,24 +4001,35 @@ pub fn ensure_authenticated_oleans(
     let mut key_buf = Vec::new();
     key_buf.extend_from_slice(lean_version.as_bytes());
     key_buf.push(0);
+    key_buf.extend_from_slice(lean_binary_sha256.as_bytes());
+    key_buf.push(0);
     key_buf.extend_from_slice(cache_prefix.as_bytes());
     key_buf.push(0);
     key_buf.extend_from_slice(source_blake3_closure.as_bytes());
-    let key = blake3_domain("noble-pcc-olean-cache/v3", &key_buf);
+    let key = blake3_domain("noble-pcc-olean-cache/v4", &key_buf);
     let entry_dir = cache_root.join(format!("{cache_prefix}-{}", &key[..24]));
 
     match fs::symlink_metadata(&entry_dir) {
         Ok(_) => {
-            verify_authenticated_olean_entry(
+            let verified_hashes = verify_authenticated_olean_entry(
                 &entry_dir,
                 uid,
                 lean_version,
+                lean_binary_sha256,
                 source_blake3_closure,
                 modules,
+                expected_olean_blake3,
+                require_pinned_oleans,
             )?;
             return Ok(AuthenticatedOleanDir {
                 path: entry_dir,
-                cache_mode: "private_0700_blake3_authenticated",
+                cache_mode: if manifest_pinned {
+                    "private_0700_pinned_blake3_authenticated"
+                } else {
+                    "private_0700_blake3_authenticated"
+                },
+                module_olean_blake3: verified_hashes,
+                manifest_pinned,
                 ephemeral_cleanup: None,
             });
         }
@@ -3722,17 +4070,26 @@ pub fn ensure_authenticated_oleans(
         }
     }
 
-    verify_authenticated_olean_entry(
+    let verified_hashes = verify_authenticated_olean_entry(
         &entry_dir,
         uid,
         lean_version,
+        lean_binary_sha256,
         source_blake3_closure,
         modules,
+        expected_olean_blake3,
+        require_pinned_oleans,
     )?;
 
     Ok(AuthenticatedOleanDir {
         path: entry_dir,
-        cache_mode: "private_0700_blake3_authenticated",
+        cache_mode: if manifest_pinned {
+            "private_0700_pinned_blake3_authenticated"
+        } else {
+            "private_0700_blake3_authenticated"
+        },
+        module_olean_blake3: verified_hashes,
+        manifest_pinned,
         ephemeral_cleanup: None,
     })
 }
@@ -3850,12 +4207,14 @@ fn query_lean_version(lean_bin: &Path) -> Result<String, PccElfError> {
 }
 
 /// Compiles `NobleSsaSem.lean` and `X86_64Sem.lean` into a private `0700` BLAKE3-authenticated
-/// `.olean` cache keyed by `blake3(lean_version || semantics_blake3)` (never `/tmp`!).
+/// `.olean` cache keyed by `blake3(lean_version || lean_binary_sha256 || semantics_blake3)` (never `/tmp`!).
 fn ensure_proof_dir_oleans(
     proof_dir: &Path,
     lean_bin: &Path,
     lean_version: &str,
+    lean_binary_sha256: &str,
     semantics_blake3: &str,
+    trust: &LeanTrustOptions,
 ) -> Result<AuthenticatedOleanDir, PccElfError> {
     let modules = [
         ("NobleSsaSem", proof_dir.join("NobleSsaSem.lean")),
@@ -3867,7 +4226,10 @@ fn ensure_proof_dir_oleans(
         modules: &modules,
         lean_bin,
         lean_version,
+        lean_binary_sha256,
         source_blake3_closure: semantics_blake3,
+        expected_olean_blake3: &trust.expected_olean_blake3,
+        require_pinned_oleans: trust.require_pinned_oleans,
         cold_verify: false,
         compile_timeout_ms: OLEAN_COMPILE_TIMEOUT_MS,
     })
@@ -3886,10 +4248,32 @@ fn run_lean_btv_check(
     proof_dir: &Path,
     lean_bin: &Path,
     timeout_ms: u64,
+    trust: &LeanTrustOptions,
 ) -> Result<LeanCheckResult, PccElfError> {
+    let (verified_lean_bin, lean_binary_sha256) =
+        resolve_and_verify_lean_binary(lean_bin, trust)?;
     let semantics_blake3 = compute_semantics_blake3(proof_dir)?;
-    let lean_version = query_lean_version(lean_bin)?;
-    let olean_dir = ensure_proof_dir_oleans(proof_dir, lean_bin, &lean_version, &semantics_blake3)?;
+    if let Some(expected_closure) = &trust.expected_source_closure {
+        let norm = normalize_hash_64_hex(expected_closure, "--expected-source-closure")?;
+        if semantics_blake3 != norm {
+            return Err(PccElfError::new(
+                "E_PCC_SOURCE_CLOSURE_MISMATCH",
+                format!(
+                    "Lean scalar semantics source closure {} != expected {}",
+                    semantics_blake3, norm
+                ),
+            ));
+        }
+    }
+    let lean_version = query_lean_version(&verified_lean_bin)?;
+    let olean_dir = ensure_proof_dir_oleans(
+        proof_dir,
+        &verified_lean_bin,
+        &lean_version,
+        &lean_binary_sha256,
+        &semantics_blake3,
+        trust,
+    )?;
 
     let sandbox = LeanSandbox::create("btv")?;
     let tmp_lean = sandbox.root.join("Verify.lean");
@@ -3901,9 +4285,9 @@ fn run_lean_btv_check(
     })?;
     set_mode(&tmp_lean, 0o400);
 
-    let mut cmd = Command::new(lean_bin);
+    let mut cmd = Command::new(&verified_lean_bin);
     cmd.arg(&tmp_lean);
-    sandbox.apply_sanitized_env(&mut cmd, lean_bin, Some(&olean_dir.path));
+    sandbox.apply_sanitized_env(&mut cmd, &verified_lean_bin, Some(&olean_dir.path));
 
     let out = run_command_with_timeout(cmd, timeout_ms, "lean")?;
     let lean_ms = out.elapsed_ms;
@@ -3980,6 +4364,7 @@ pub fn run_prove_elf_btv(args: &ProveElfBtvArgs) -> Result<ProveElfBtvReceipt, P
         &args.proof_dir,
         &args.lean_bin,
         DEFAULT_LEAN_TIMEOUT_MS,
+        &args.trust,
     )?;
     let proof_cache_key = compute_proof_cache_key(
         &ssa_blake3,
@@ -4225,6 +4610,7 @@ pub fn run_verify_elf_pcc(
         &args.proof_dir,
         &args.lean_bin,
         DEFAULT_LEAN_TIMEOUT_MS,
+        &args.trust,
     )
     .map_err(|e| {
         verify_fail(
@@ -5528,6 +5914,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             fn_name: "sum_ab".to_string(),
             proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
             lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            trust: LeanTrustOptions::default(),
         })
         .unwrap_err();
         assert_eq!(err.error.code, "E_PCC_MISSING_EXPECTED_SSA");
@@ -5539,6 +5926,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             fn_name: "sum_ab".to_string(),
             proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
             lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            trust: LeanTrustOptions::default(),
         })
         .unwrap_err();
         assert_eq!(err.error.code, "E_PCC_NOTE_MISSING");
@@ -5570,6 +5958,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             fn_name: "sum_ab".to_string(),
             proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
             lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            trust: LeanTrustOptions::default(),
         })
         .unwrap_err();
         assert_eq!(err.error.code, "E_PCC_TEXT_MISMATCH");
@@ -5583,9 +5972,84 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             fn_name: "sum_ab".to_string(),
             proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
             lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            trust: LeanTrustOptions::default(),
         })
         .unwrap_err();
         assert_eq!(err.error.code, "E_PCC_SPEC_MISMATCH");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sha256_fips_vectors_and_pinned_lean_binary_fail_closed() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "noble_pcc_lean_pin_{}_{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let fake_lean = tmp.join("fake_lean");
+        fs::write(&fake_lean, b"#!/bin/sh\necho 'NOBLE_PCC_AUDIT_OK:[propext]'\n").unwrap();
+
+        // Default strict policy MUST reject fake lean BEFORE spawning!
+        let err = resolve_and_verify_lean_binary(&fake_lean, &LeanTrustOptions::default())
+            .unwrap_err();
+        assert_eq!(err.code, "E_PCC_LEAN_BINARY_MISMATCH");
+
+        // Explicit --expected-lean-sha256 matching fake_lean succeeds; wrong hash fails closed!
+        let fake_sha = hash_file_sha256_hex(&fake_lean).unwrap();
+        let (resolved, got_sha) = resolve_and_verify_lean_binary(
+            &fake_lean,
+            &LeanTrustOptions {
+                expected_lean_sha256: Some(fake_sha.clone()),
+                ..LeanTrustOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved, fake_lean);
+        assert_eq!(got_sha, fake_sha);
+
+        let bad_override = resolve_and_verify_lean_binary(
+            &fake_lean,
+            &LeanTrustOptions {
+                expected_lean_sha256: Some("0".repeat(64)),
+                allow_unpinned_lean: true,
+                ..LeanTrustOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bad_override.code, "E_PCC_LEAN_BINARY_MISMATCH");
+
+        // Explicit --allow-unpinned-lean opts out of default pin
+        let (_, opt_out_sha) = resolve_and_verify_lean_binary(
+            &fake_lean,
+            &LeanTrustOptions {
+                allow_unpinned_lean: true,
+                ..LeanTrustOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(opt_out_sha, fake_sha);
+
+        // CSV parser for --expected-olean-blake3
+        let csv = format!("NobleMemSem={},X86_64LoopInv={}", "a".repeat(64), "B".repeat(64));
+        let parsed = parse_expected_olean_blake3_csv(&csv).unwrap();
+        assert_eq!(parsed.get("NobleMemSem").map(String::as_str), Some("a".repeat(64).as_str()));
+        assert_eq!(parsed.get("X86_64LoopInv").map(String::as_str), Some("b".repeat(64).as_str()));
+        assert!(parse_expected_olean_blake3_csv("NobleMemSem=short").is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

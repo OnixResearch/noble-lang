@@ -37,13 +37,40 @@ use crate::ir::blake3_domain;
 use crate::pcc_elf::{
     build_mem_tcb_disclosure, compute_proof_cache_key, emit_lean_byte_list,
     ensure_authenticated_oleans, extract_elf_symbol_text, generate_audit_nonce_hex,
-    hash_pcc_ssa_source, validate_carrier_fn_name, validate_carrier_hex_bytes,
-    validate_carrier_ssa_ident, EnsureOleansRequest, PccElfError, TcbDisclosure,
-    VerifyElfPccFailure, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, MAX_PCC_NOTE_BYTES,
-    MAX_PCC_SSA_BYTES, MAX_PCC_TEXT_BYTES, PCC_AUDIT_NONCE_PREFIX, PCC_NOTE_OWNER,
-    PCC_NOTE_SECTION, PCC_NOTE_TYPE_PROOF,
+    hash_pcc_ssa_source, normalize_hash_64_hex, resolve_and_verify_lean_binary,
+    validate_carrier_fn_name, validate_carrier_hex_bytes, validate_carrier_ssa_ident,
+    EnsureOleansRequest, LeanTrustOptions, PccElfError, TcbDisclosure, VerifyElfPccFailure,
+    DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, MAX_PCC_NOTE_BYTES, MAX_PCC_SSA_BYTES,
+    MAX_PCC_TEXT_BYTES, PCC_AUDIT_NONCE_PREFIX, PCC_NOTE_OWNER, PCC_NOTE_SECTION,
+    PCC_NOTE_TYPE_PROOF,
 };
 use crate::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
+
+/// Compiled-in BLAKE3 anchor for the frozen zero-library-axiom unbounded memory semantics source closure
+/// (`NobleMemSem.lean` = `b5816d72...`, `X86_64MemSem.lean` = `c0a4da0a...`, `X86_64LoopInv.lean` = `3235192a...`).
+/// Enforced fail-closed (`E_PCC_SOURCE_CLOSURE_MISMATCH`) in `ProofMode::Unbounded` unless overridden
+/// via `--expected-source-closure <hex>` or explicitly opted out via `--allow-unpinned-lean`.
+pub const ANCHORED_SOURCE_CLOSURE: Option<&str> =
+    Some("5482bd1ccc473caf5e1ab4b33b207c554c3469759594deea00e52c70b13463d1");
+
+/// Compiled-in deterministic, path-independent BLAKE3 `.olean` anchors for `ANCHORED_SOURCE_CLOSURE`
+/// compiled by `PINNED_LEAN_435_BINARY_SHA256`. Automatically enforced in `ProofMode::Unbounded`
+/// when `--expected-olean-blake3` is not overridden, defeating same-UID co-editing of BOTH `.olean`
+/// AND `manifest.json` fail-closed (`E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED`) by default!
+pub const ANCHORED_UNBOUNDED_OLEAN_BLAKE3: &[(&str, &str)] = &[
+    (
+        "NobleMemSem",
+        "49d451148d7b3f88cb86d7afe948f6f57ff3a2bd3a8d21c84d4da8b956aabd84",
+    ),
+    (
+        "X86_64MemSem",
+        "1c8a83c6cdcb00bb443f8e0b8fe99ffeb1f3ebda7baeb6237f95a7138816c6ea",
+    ),
+    (
+        "X86_64LoopInv",
+        "694faa5b6f1e6f20a6828246dec0e3351e60dd8b2163fa653050abccd9f6e9ed",
+    ),
+];
 
 pub const PCC_MEM_PROOF_SCHEMA: &str = "noble-pcc-mem-btv/v2";
 pub const PCC_MEM_PROOF_SCHEMA_V3: &str = "noble-pcc-mem-btv/v3";
@@ -105,6 +132,8 @@ impl ProofMode {
 pub struct UnboundedLoopSpec {
     pub loop_bound_param: String,
     pub max_admissible_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_admissible_len_str: Option<String>,
     pub writable_words: usize,
     pub invariant_kind: String,
 }
@@ -149,6 +178,8 @@ pub struct ProveMemBtvReceipt {
     pub schema: String,
     pub proof_mode: ProofMode,
     pub proof_scope: ProofScope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_admissible_len_str: Option<String>,
     pub fn_name: String,
     pub elf_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,8 +199,16 @@ pub struct ProveMemBtvReceipt {
     pub writable_buf_params: Vec<String>,
     pub frame_condition_proved: bool,
     pub lean_version: String,
+    pub lean_binary_sha256: String,
+    pub source_closure_anchored: bool,
+    pub olean_manifest_pinned: bool,
+    pub olean_module_blake3: BTreeMap<String, String>,
     pub lean_ms: u64,
     pub axioms: Vec<String>,
+    pub standard_axioms_count: usize,
+    pub consumer_native_axioms_count: usize,
+    pub library_native_axioms_count: usize,
+    pub total_axioms_count: usize,
     pub audit_nonce: String,
     pub stmt_blake3: String,
     pub olean_cache_mode: String,
@@ -185,6 +224,8 @@ pub struct VerifyMemPccReceipt {
     pub schema: String,
     pub proof_mode: ProofMode,
     pub proof_scope: ProofScope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_admissible_len_str: Option<String>,
     pub error_code: Option<String>,
     pub error: Option<String>,
     pub fn_name: String,
@@ -205,8 +246,16 @@ pub struct VerifyMemPccReceipt {
     pub writable_buf_params: Vec<String>,
     pub frame_condition_proved: bool,
     pub lean_version: String,
+    pub lean_binary_sha256: String,
+    pub source_closure_anchored: bool,
+    pub olean_manifest_pinned: bool,
+    pub olean_module_blake3: BTreeMap<String, String>,
     pub lean_ms: u64,
     pub axioms: Vec<String>,
+    pub standard_axioms_count: usize,
+    pub consumer_native_axioms_count: usize,
+    pub library_native_axioms_count: usize,
+    pub total_axioms_count: usize,
     pub audit_nonce: String,
     pub stmt_blake3: String,
     pub olean_cache_mode: String,
@@ -228,6 +277,7 @@ pub struct ProveMemBtvArgs {
     pub timeout_ms: u64,
     pub proof_mode: ProofMode,
     pub cold_verify: bool,
+    pub trust: LeanTrustOptions,
 }
 
 #[derive(Clone, Debug)]
@@ -243,6 +293,7 @@ pub struct VerifyMemPccArgs {
     pub timeout_ms: u64,
     pub proof_mode: Option<ProofMode>,
     pub cold_verify: bool,
+    pub trust: LeanTrustOptions,
 }
 
 // ============================================================================
@@ -1382,6 +1433,17 @@ pub fn validate_mem_proof_note_carrier(note: &NoblePccMemProofNote) -> Result<()
                 ),
             ));
         }
+        if let Some(s) = &spec.max_admissible_len_str {
+            if s.parse::<u64>().ok() != Some(spec.max_admissible_len) {
+                return Err(PccElfError::new(
+                    "E_PCC_INVALID_CARRIER_SYNTAX",
+                    format!(
+                        "unbounded_loop_spec.max_admissible_len_str (`{s}`) disagrees with max_admissible_len ({})",
+                        spec.max_admissible_len
+                    ),
+                ));
+            }
+        }
     }
     if let Some(ProofScope::Bounded { lengths }) = &note.proof_scope {
         if lengths.len() > MAX_MEM_UNROLL + 1
@@ -2373,22 +2435,26 @@ pub const ALLOWED_MEM_LIBRARY_AXIOMS: &[&str] = &[
 ];
 
 /// Exact enumerated allowlist of verified `bv_decide` native helper axioms from `X86_64LoopInv.lean`.
-/// Updated strictly with the verified axiom set emitted by `X86_64LoopInv.lean`.
+/// Strictly EMPTY: Unbounded `∀n` proofs require ZERO library native axioms!
 pub const ALLOWED_LOOP_INV_LIBRARY_AXIOMS: &[&str] = &[];
 
 fn emit_mem_pcc_audit_section(
     full_prop: &str,
     audit_nonce: &str,
     stmt_blake3: &str,
+    proof_mode: ProofMode,
 ) -> Vec<String> {
-    let mut quoted_lib_axioms: Vec<String> = Vec::with_capacity(
-        ALLOWED_MEM_LIBRARY_AXIOMS.len() + ALLOWED_LOOP_INV_LIBRARY_AXIOMS.len(),
-    );
-    for ax in ALLOWED_MEM_LIBRARY_AXIOMS
-        .iter()
-        .chain(ALLOWED_LOOP_INV_LIBRARY_AXIOMS.iter())
-    {
-        quoted_lib_axioms.push(format!("\"{ax}\""));
+    // In ProofMode::Unbounded, ZERO library native axioms are permitted (`exactLibAxioms := []`):
+    // ONLY the 3 standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`) plus the
+    // consumer theorem's own strict anchored `bv_decide` axiom (`^noble_mem_btv_sound\._native\.bv_decide\.ax_[0-9]+_[0-9]+$`).
+    let mut quoted_lib_axioms: Vec<String> = Vec::new();
+    if proof_mode == ProofMode::Bounded {
+        for ax in ALLOWED_MEM_LIBRARY_AXIOMS
+            .iter()
+            .chain(ALLOWED_LOOP_INV_LIBRARY_AXIOMS.iter())
+        {
+            quoted_lib_axioms.push(format!("\"{ax}\""));
+        }
     }
     let exact_list_literal = format!("[{}]", quoted_lib_axioms.join(", "));
     vec![
@@ -2510,6 +2576,7 @@ pub fn render_mem_btv_lean_module_with_nonce(
         &full_prop,
         audit_nonce,
         &stmt_blake3,
+        ProofMode::Bounded,
     ));
     (lines.join("\n"), stmt_blake3)
 }
@@ -2562,6 +2629,7 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
     Ok(UnboundedLoopSpec {
         loop_bound_param,
         max_admissible_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+        max_admissible_len_str: Some(DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN.to_string()),
         writable_words,
         invariant_kind: PCC_UNBOUNDED_INVARIANT_KIND.to_string(),
     })
@@ -2599,6 +2667,7 @@ pub fn render_unbounded_mem_btv_lean_module_with_nonce(
         &full_prop,
         audit_nonce,
         &stmt_blake3,
+        ProofMode::Unbounded,
     ));
     Ok((lines.join("\n"), stmt_blake3))
 }
@@ -2808,27 +2877,34 @@ fn query_lean_version(lean_bin: &Path) -> Result<String, PccElfError> {
     Ok(ver)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemAxiomBreakdown {
+    pub standard_axioms_count: usize,
+    pub consumer_native_axioms_count: usize,
+    pub library_native_axioms_count: usize,
+    pub total_axioms_count: usize,
+}
+
 #[derive(Clone, Debug)]
 struct LeanCheckResult {
     lean_version: String,
+    lean_binary_sha256: String,
     semantics_blake3: String,
+    source_closure_anchored: bool,
+    olean_manifest_pinned: bool,
+    olean_module_blake3: BTreeMap<String, String>,
     lean_ms: u64,
     axioms: Vec<String>,
+    axiom_breakdown: MemAxiomBreakdown,
     olean_cache_mode: String,
 }
 
-/// Strict exact-name allowlist for memory+loop BTV axioms (`GPU-HW-48B`):
-/// 1. Lean standard axioms: `propext`, `Classical.choice`, `Quot.sound`
-/// 2. Consumer theorem's own `bv_decide` native axioms strictly matching
-///    `^<theorem_name>\._native\.bv_decide\.ax_[0-9]+_[0-9]+$`
-/// 3. Exact enumerated verified `bv_decide` helper axioms in `ALLOWED_MEM_LIBRARY_AXIOMS`
-///    and `ALLOWED_LOOP_INV_LIBRARY_AXIOMS`.
-///
-/// NO loose `startsWith "NobleMemSem."` prefix matching is allowed!
-pub fn is_allowed_mem_btv_axiom(axiom: &str, theorem_name: &str) -> bool {
-    if matches!(axiom, "propext" | "Classical.choice" | "Quot.sound") {
-        return true;
-    }
+pub fn is_standard_lean_axiom(axiom: &str) -> bool {
+    matches!(axiom, "propext" | "Classical.choice" | "Quot.sound")
+}
+
+/// Strict anchored match for `^<theorem_name>\._native\.bv_decide\.ax_[0-9]+_[0-9]+$`.
+pub fn is_consumer_bv_decide_axiom(axiom: &str, theorem_name: &str) -> bool {
     let consumer_prefix = format!("{theorem_name}._native.bv_decide.ax_");
     if let Some(tail) = axiom.strip_prefix(&consumer_prefix) {
         if let Some((a, b)) = tail.split_once('_') {
@@ -2837,23 +2913,69 @@ pub fn is_allowed_mem_btv_axiom(axiom: &str, theorem_name: &str) -> bool {
                 && a.bytes().all(|c| c.is_ascii_digit())
                 && b.bytes().all(|c| c.is_ascii_digit());
         }
-        return false;
     }
-    ALLOWED_MEM_LIBRARY_AXIOMS.contains(&axiom) || ALLOWED_LOOP_INV_LIBRARY_AXIOMS.contains(&axiom)
+    false
 }
 
-/// Parses and validates the cryptographic nonce-bound Lean audit sentinel:
-/// `NOBLE_PCC_AUDIT_OK:<nonce>:<stmt_blake3>:[<axioms>]`
-///
-/// Fails closed with:
-/// - `E_PCC_MISSING_AUDIT_SENTINEL` if no audit sentinel line is present
-/// - `E_PCC_AUDIT_NONCE_MISMATCH` if nonce, statement BLAKE3, or format mismatches
-/// - `E_PCC_FORBIDDEN_AXIOM` if any collected axiom is not in the exact allowlist
-pub fn parse_and_validate_mem_lean_axioms(
+pub fn classify_mem_axioms(axioms: &[String], theorem_name: &str) -> MemAxiomBreakdown {
+    let mut standard = 0usize;
+    let mut consumer = 0usize;
+    let mut library = 0usize;
+    for ax in axioms {
+        if is_standard_lean_axiom(ax) {
+            standard += 1;
+        } else if is_consumer_bv_decide_axiom(ax, theorem_name) {
+            consumer += 1;
+        } else {
+            library += 1;
+        }
+    }
+    MemAxiomBreakdown {
+        standard_axioms_count: standard,
+        consumer_native_axioms_count: consumer,
+        library_native_axioms_count: library,
+        total_axioms_count: axioms.len(),
+    }
+}
+
+/// Mode-aware strict exact-name allowlist (`GPU-HW-49B`):
+/// - **`ProofMode::Unbounded`**:
+///   1. Standard Lean (3): `propext`, `Classical.choice`, `Quot.sound`
+///   2. Consumer theorem's own `bv_decide` strictly matching
+///      `^<theorem_name>\._native\.bv_decide\.ax_[0-9]+_[0-9]+$`
+///   3. **ZERO library native axioms** (`0` `_private.NobleMemSem.*`, `0` `NobleMemSem.*`,
+///      `0` `X86_64MemSem.*`, `0` `X86_64LoopInv.*`)!
+/// - **`ProofMode::Bounded`**:
+///   Allows the above plus the exact enumerated legacy `ALLOWED_MEM_LIBRARY_AXIOMS`.
+pub fn is_allowed_mem_btv_axiom_for_mode(
+    axiom: &str,
+    theorem_name: &str,
+    proof_mode: ProofMode,
+) -> bool {
+    if is_standard_lean_axiom(axiom) || is_consumer_bv_decide_axiom(axiom, theorem_name) {
+        return true;
+    }
+    match proof_mode {
+        ProofMode::Unbounded => false,
+        ProofMode::Bounded => {
+            ALLOWED_MEM_LIBRARY_AXIOMS.contains(&axiom)
+                || ALLOWED_LOOP_INV_LIBRARY_AXIOMS.contains(&axiom)
+        }
+    }
+}
+
+/// Legacy compatibility helper (bounded allowlist).
+pub fn is_allowed_mem_btv_axiom(axiom: &str, theorem_name: &str) -> bool {
+    is_allowed_mem_btv_axiom_for_mode(axiom, theorem_name, ProofMode::Bounded)
+}
+
+/// Parses and validates the cryptographic nonce-bound Lean audit sentinel for a specific `ProofMode`.
+pub fn parse_and_validate_mem_lean_axioms_for_mode(
     stdout: &str,
     theorem_name: &str,
     expected_nonce: &str,
     expected_stmt_blake3: &str,
+    proof_mode: ProofMode,
 ) -> Result<Vec<String>, PccElfError> {
     let mut parsed: Option<Vec<String>> = None;
     for raw_line in stdout.lines() {
@@ -2909,7 +3031,7 @@ pub fn parse_and_validate_mem_lean_axioms(
     })?;
     let forbidden: Vec<String> = axioms
         .iter()
-        .filter(|ax| !is_allowed_mem_btv_axiom(ax, theorem_name))
+        .filter(|ax| !is_allowed_mem_btv_axiom_for_mode(ax, theorem_name, proof_mode))
         .cloned()
         .collect();
     if !forbidden.is_empty() {
@@ -2926,6 +3048,22 @@ pub fn parse_and_validate_mem_lean_axioms(
     Ok(axioms)
 }
 
+/// Parses and validates the cryptographic nonce-bound Lean audit sentinel (bounded allowlist).
+pub fn parse_and_validate_mem_lean_axioms(
+    stdout: &str,
+    theorem_name: &str,
+    expected_nonce: &str,
+    expected_stmt_blake3: &str,
+) -> Result<Vec<String>, PccElfError> {
+    parse_and_validate_mem_lean_axioms_for_mode(
+        stdout,
+        theorem_name,
+        expected_nonce,
+        expected_stmt_blake3,
+        ProofMode::Bounded,
+    )
+}
+
 struct LeanMemCheckRequest<'a> {
     lean_source: &'a str,
     proof_dir: &'a Path,
@@ -2935,6 +3073,7 @@ struct LeanMemCheckRequest<'a> {
     cold_verify: bool,
     audit_nonce: &'a str,
     stmt_blake3: &'a str,
+    trust: &'a LeanTrustOptions,
 }
 
 fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResult, PccElfError> {
@@ -2947,9 +3086,38 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
         cold_verify,
         audit_nonce,
         stmt_blake3,
+        trust,
     } = *req;
+
+    // 1. Hash and verify the actual `lean` executable bytes BEFORE spawning it (`E_PCC_LEAN_BINARY_MISMATCH`).
+    let (verified_lean_bin, lean_binary_sha256) =
+        resolve_and_verify_lean_binary(lean_bin, trust)?;
+
+    // 2. Compute semantics source closure and enforce `--expected-source-closure` / compiled-in anchor.
     let semantics_blake3 = compute_mem_semantics_blake3_for_mode(proof_dir, proof_mode)?;
-    let lean_version = query_lean_version(lean_bin)?;
+    let expected_closure: Option<String> = if let Some(explicit) = &trust.expected_source_closure {
+        Some(normalize_hash_64_hex(explicit, "--expected-source-closure")?)
+    } else if proof_mode == ProofMode::Unbounded && !trust.allow_unpinned_lean {
+        ANCHORED_SOURCE_CLOSURE.map(ToString::to_string)
+    } else {
+        None
+    };
+    let source_closure_anchored = if let Some(exp) = expected_closure {
+        if semantics_blake3 != exp {
+            return Err(PccElfError::new(
+                "E_PCC_SOURCE_CLOSURE_MISMATCH",
+                format!(
+                    "Lean memory semantics source closure {} != anchored expected {}",
+                    semantics_blake3, exp
+                ),
+            ));
+        }
+        true
+    } else {
+        false
+    };
+
+    let lean_version = query_lean_version(&verified_lean_bin)?;
     let mut modules: Vec<(&str, PathBuf)> = vec![
         ("NobleMemSem", proof_dir.join("NobleMemSem.lean")),
         ("X86_64MemSem", proof_dir.join("X86_64MemSem.lean")),
@@ -2961,13 +3129,35 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
             "mem-v3-unbounded"
         }
     };
+    // Resolve effective `.olean` BLAKE3 pins: explicit CLI `--expected-olean-blake3` takes
+    // precedence; otherwise, for the compiled-in anchored unbounded closure + pinned Lean 4.35,
+    // automatically enforce `ANCHORED_UNBOUNDED_OLEAN_BLAKE3` by default!
+    let effective_olean_pins: BTreeMap<String, String> = if !trust.expected_olean_blake3.is_empty()
+    {
+        trust.expected_olean_blake3.clone()
+    } else if proof_mode == ProofMode::Unbounded
+        && !trust.allow_unpinned_lean
+        && ANCHORED_SOURCE_CLOSURE == Some(semantics_blake3.as_str())
+        && lean_binary_sha256 == crate::pcc_elf::PINNED_LEAN_435_BINARY_SHA256
+    {
+        ANCHORED_UNBOUNDED_OLEAN_BLAKE3
+            .iter()
+            .map(|(m, h)| ((*m).to_string(), (*h).to_string()))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+
     let olean_dir = ensure_authenticated_oleans(&EnsureOleansRequest {
         cache_prefix,
         proof_dir,
         modules: &modules,
-        lean_bin,
+        lean_bin: &verified_lean_bin,
         lean_version: &lean_version,
+        lean_binary_sha256: &lean_binary_sha256,
         source_blake3_closure: &semantics_blake3,
+        expected_olean_blake3: &effective_olean_pins,
+        require_pinned_oleans: trust.require_pinned_oleans || !effective_olean_pins.is_empty(),
         cold_verify,
         compile_timeout_ms: OLEAN_COMPILE_TIMEOUT_MS,
     })?;
@@ -2982,9 +3172,9 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
     })?;
     set_mode(&tmp_lean, 0o400);
 
-    let mut cmd = Command::new(lean_bin);
+    let mut cmd = Command::new(&verified_lean_bin);
     cmd.arg(&tmp_lean);
-    sandbox.apply_sanitized_env(&mut cmd, lean_bin, Some(&olean_dir.path));
+    sandbox.apply_sanitized_env(&mut cmd, &verified_lean_bin, Some(&olean_dir.path));
 
     let out = run_command_with_timeout(cmd, timeout_ms, "lean")?;
     let lean_ms = out.elapsed_ms;
@@ -3018,22 +3208,29 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
         .with_lean_details(lean_ms, Vec::new(), Some(combined)));
     }
 
-    let axioms = parse_and_validate_mem_lean_axioms(
+    let axioms = parse_and_validate_mem_lean_axioms_for_mode(
         &out.stdout,
         PCC_MEM_THEOREM_NAME,
         audit_nonce,
         stmt_blake3,
+        proof_mode,
     )
     .map_err(|err| {
         let found_axioms = err.axioms.clone();
         err.with_lean_details(lean_ms, found_axioms, Some(combined.clone()))
     })?;
+    let axiom_breakdown = classify_mem_axioms(&axioms, PCC_MEM_THEOREM_NAME);
 
     Ok(LeanCheckResult {
         lean_version,
+        lean_binary_sha256,
         semantics_blake3,
+        source_closure_anchored,
+        olean_manifest_pinned: olean_dir.manifest_pinned,
+        olean_module_blake3: olean_dir.module_olean_blake3.clone(),
         lean_ms,
         axioms,
+        axiom_breakdown,
         olean_cache_mode: olean_dir.cache_mode.to_string(),
     })
 }
@@ -3175,6 +3372,7 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
         cold_verify: args.cold_verify,
         audit_nonce: &audit_nonce,
         stmt_blake3: &stmt_blake3,
+        trust: &args.trust,
     })?;
     let proof_cache_key = compute_proof_cache_key(
         &ssa_blake3,
@@ -3184,6 +3382,9 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
     );
     let tcb_disclosure = build_mem_tcb_disclosure(
         &check.lean_version,
+        &check.lean_binary_sha256,
+        check.source_closure_anchored,
+        check.olean_manifest_pinned,
         args.cold_verify,
         args.proof_mode == ProofMode::Unbounded,
     );
@@ -3236,12 +3437,14 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
         None
     };
 
+    let max_admissible_len_str = proof_scope.max_admissible_len_str();
     Ok(ProveMemBtvReceipt {
         status: "ok".to_string(),
         proved: true,
         schema,
         proof_mode: args.proof_mode,
         proof_scope,
+        max_admissible_len_str,
         fn_name: args.fn_name.clone(),
         elf_path: args.elf_path.display().to_string(),
         out_elf_path: out_elf_path_str,
@@ -3260,8 +3463,16 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
         writable_buf_params,
         frame_condition_proved: true,
         lean_version: check.lean_version,
+        lean_binary_sha256: check.lean_binary_sha256,
+        source_closure_anchored: check.source_closure_anchored,
+        olean_manifest_pinned: check.olean_manifest_pinned,
+        olean_module_blake3: check.olean_module_blake3,
         lean_ms: check.lean_ms,
         axioms: check.axioms,
+        standard_axioms_count: check.axiom_breakdown.standard_axioms_count,
+        consumer_native_axioms_count: check.axiom_breakdown.consumer_native_axioms_count,
+        library_native_axioms_count: check.axiom_breakdown.library_native_axioms_count,
+        total_axioms_count: check.axiom_breakdown.total_axioms_count,
         audit_nonce,
         stmt_blake3,
         olean_cache_mode: check.olean_cache_mode,
@@ -3560,6 +3771,7 @@ pub fn run_verify_mem_pcc(
         cold_verify: args.cold_verify,
         audit_nonce: &audit_nonce,
         stmt_blake3: &stmt_blake3,
+        trust: &args.trust,
     })
     .map_err(|e| {
         verify_fail(
@@ -3577,9 +3789,13 @@ pub fn run_verify_mem_pcc(
     );
     let tcb_disclosure = build_mem_tcb_disclosure(
         &check.lean_version,
+        &check.lean_binary_sha256,
+        check.source_closure_anchored,
+        check.olean_manifest_pinned,
         args.cold_verify,
         effective_mode == ProofMode::Unbounded,
     );
+    let max_admissible_len_str = proof_scope.max_admissible_len_str();
 
     Ok(VerifyMemPccReceipt {
         status: "ok".to_string(),
@@ -3587,6 +3803,7 @@ pub fn run_verify_mem_pcc(
         schema: note.schema,
         proof_mode: effective_mode,
         proof_scope,
+        max_admissible_len_str,
         error_code: None,
         error: None,
         fn_name: args.fn_name.clone(),
@@ -3607,13 +3824,21 @@ pub fn run_verify_mem_pcc(
         writable_buf_params,
         frame_condition_proved: true,
         lean_version: check.lean_version,
+        lean_binary_sha256: check.lean_binary_sha256,
+        source_closure_anchored: check.source_closure_anchored,
+        olean_manifest_pinned: check.olean_manifest_pinned,
+        olean_module_blake3: check.olean_module_blake3,
         lean_ms: check.lean_ms,
         axioms: check.axioms,
+        standard_axioms_count: check.axiom_breakdown.standard_axioms_count,
+        consumer_native_axioms_count: check.axiom_breakdown.consumer_native_axioms_count,
+        library_native_axioms_count: check.axiom_breakdown.library_native_axioms_count,
+        total_axioms_count: check.axiom_breakdown.total_axioms_count,
         audit_nonce,
         stmt_blake3,
         olean_cache_mode: check.olean_cache_mode,
         tcb_disclosure,
-        trust_model: "zero-trust consumer: loader-view ELF64 + data-only v2/v3 note + private 0700 BLAKE3-authenticated .olean cache + nonce/stmt-bound exact-axiom Lean 4.35 kernel re-proof + direct W^X verified_text_bytes_hex handoff".to_string(),
+        trust_model: "zero-trust consumer: loader-view ELF64 + data-only v2/v3 note + pinned Lean binary SHA-256 + private 0700 BLAKE3-authenticated/pinned .olean cache + nonce/stmt-bound zero-library-axiom Lean 4.35 kernel re-proof + direct W^X verified_text_bytes_hex handoff".to_string(),
     })
 }
 
@@ -3754,6 +3979,7 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
         v3_note.unbounded_loop_spec = Some(UnboundedLoopSpec {
             loop_bound_param: "%n".to_string(),
             max_admissible_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+            max_admissible_len_str: Some(DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN.to_string()),
             writable_words: 1,
             invariant_kind: PCC_UNBOUNDED_INVARIANT_KIND.to_string(),
         });
@@ -3820,12 +4046,42 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
         let nonce = "aabbccddeeff00112233445566778899";
         let stmt = "11".repeat(32);
 
-        // Allowed standard + strict consumer ax_<d>_<d> + exact enumerated library axiom
-        let ok_stdout = format!(
-            "NOBLE_PCC_AUDIT_OK:{nonce}:{stmt}:[propext,Classical.choice,Quot.sound,noble_mem_btv_sound._native.bv_decide.ax_1_15,_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_40]\n"
+        // Allowed standard + strict consumer ax_<d>_<d> in Unbounded mode (ZERO library native axioms!)
+        let ok_unbounded = format!(
+            "NOBLE_PCC_AUDIT_OK:{nonce}:{stmt}:[propext,Classical.choice,Quot.sound,noble_mem_btv_sound._native.bv_decide.ax_1_5]\n"
         );
+        let axs_u = parse_and_validate_mem_lean_axioms_for_mode(
+            &ok_unbounded,
+            PCC_MEM_THEOREM_NAME,
+            nonce,
+            &stmt,
+            ProofMode::Unbounded,
+        )
+        .unwrap();
+        assert_eq!(axs_u.len(), 4);
+        let brk = classify_mem_axioms(&axs_u, PCC_MEM_THEOREM_NAME);
+        assert_eq!(brk.standard_axioms_count, 3);
+        assert_eq!(brk.consumer_native_axioms_count, 1);
+        assert_eq!(brk.library_native_axioms_count, 0);
+        assert_eq!(brk.total_axioms_count, 4);
+
+        // Library native axiom MUST be REJECTED in Unbounded mode (`E_PCC_FORBIDDEN_AXIOM`)!
+        let lib_ax_out = format!(
+            "NOBLE_PCC_AUDIT_OK:{nonce}:{stmt}:[propext,Classical.choice,Quot.sound,noble_mem_btv_sound._native.bv_decide.ax_1_5,_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_40]\n"
+        );
+        let err_lib_u = parse_and_validate_mem_lean_axioms_for_mode(
+            &lib_ax_out,
+            PCC_MEM_THEOREM_NAME,
+            nonce,
+            &stmt,
+            ProofMode::Unbounded,
+        )
+        .unwrap_err();
+        assert_eq!(err_lib_u.code, "E_PCC_FORBIDDEN_AXIOM");
+
+        // Legacy bounded compatibility still parses ALLOWED_MEM_LIBRARY_AXIOMS
         let axs = parse_and_validate_mem_lean_axioms(
-            &ok_stdout,
+            &lib_ax_out,
             PCC_MEM_THEOREM_NAME,
             nonce,
             &stmt,
@@ -3939,25 +4195,73 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
         let manifest = OleanCacheManifest {
             schema: PCC_OLEAN_MANIFEST_SCHEMA.to_string(),
             lean_version: "Lean 4.35.0".to_string(),
+            lean_binary_sha256: "bb".repeat(32),
             source_blake3_closure: "aa".repeat(32),
-            module_olean_blake3: hashes,
+            module_olean_blake3: hashes.clone(),
         };
         let manifest_path = entry.join("manifest.json");
         fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         set_mode(&manifest_path, 0o600);
 
         let mods = vec![("NobleMemSem", PathBuf::from("NobleMemSem.lean"))];
-        verify_authenticated_olean_entry(&entry, uid, "Lean 4.35.0", &"aa".repeat(32), &mods)
-            .unwrap();
+        let empty_pins = BTreeMap::new();
+        verify_authenticated_olean_entry(
+            &entry,
+            uid,
+            "Lean 4.35.0",
+            &"bb".repeat(32),
+            &"aa".repeat(32),
+            &mods,
+            &hashes,
+            true,
+        )
+        .unwrap();
 
         // Tamper 1 byte in cached .olean -> MUST fail closed with E_PCC_OLEAN_CACHE_TAMPERED!
         let mut tampered = olean_bytes.to_vec();
         tampered[0] ^= 0x01;
         fs::write(&olean_path, &tampered).unwrap();
-        let err_tamper =
-            verify_authenticated_olean_entry(&entry, uid, "Lean 4.35.0", &"aa".repeat(32), &mods)
-                .unwrap_err();
+        let err_tamper = verify_authenticated_olean_entry(
+            &entry,
+            uid,
+            "Lean 4.35.0",
+            &"bb".repeat(32),
+            &"aa".repeat(32),
+            &mods,
+            &empty_pins,
+            false,
+        )
+        .unwrap_err();
         assert_eq!(err_tamper.code, "E_PCC_OLEAN_CACHE_TAMPERED");
+
+        // Same-UID attacker co-edits BOTH .olean AND manifest.json to match -> MUST fail closed
+        // with E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED when pinned!
+        let mut forged_hashes = BTreeMap::new();
+        forged_hashes.insert(
+            "NobleMemSem".to_string(),
+            blake3::hash(&tampered).to_hex().to_string(),
+        );
+        let forged_manifest = OleanCacheManifest {
+            schema: PCC_OLEAN_MANIFEST_SCHEMA.to_string(),
+            lean_version: "Lean 4.35.0".to_string(),
+            lean_binary_sha256: "bb".repeat(32),
+            source_blake3_closure: "aa".repeat(32),
+            module_olean_blake3: forged_hashes,
+        };
+        fs::write(&manifest_path, serde_json::to_vec(&forged_manifest).unwrap()).unwrap();
+        set_mode(&manifest_path, 0o600);
+        let err_forged = verify_authenticated_olean_entry(
+            &entry,
+            uid,
+            "Lean 4.35.0",
+            &"bb".repeat(32),
+            &"aa".repeat(32),
+            &mods,
+            &hashes,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err_forged.code, "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -1,0 +1,1050 @@
+{
+  "schema": "noble-hw49-a-grade-simd/v1",
+  "milestone": "GPU-HW-49B",
+  "status": "pass",
+  "recorded_at_utc": "2026-12-01T03:22:34.990Z",
+  "host": {
+    "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "arch": "linux-x64",
+    "hostname": "aspen3"
+  },
+  "toolchain": {
+    "noble_gpu_lower": "/home/brittonr/.cargo-target-hw49/release/noble-gpu-lower",
+    "clang_bin": "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang",
+    "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+    "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+    "semantics_blake3_unbounded": "5482bd1ccc473caf5e1ab4b33b207c554c3469759594deea00e52c70b13463d1",
+    "anchored_source_closure_blake3": "5482bd1ccc473caf5e1ab4b33b207c554c3469759594deea00e52c70b13463d1",
+    "pinned_olean_module_blake3": {
+      "NobleMemSem": "49d451148d7b3f88cb86d7afe948f6f57ff3a2bd3a8d21c84d4da8b956aabd84",
+      "X86_64LoopInv": "694faa5b6f1e6f20a6828246dec0e3351e60dd8b2163fa653050abccd9f6e9ed",
+      "X86_64MemSem": "1c8a83c6cdcb00bb443f8e0b8fe99ffeb1f3ebda7baeb6237f95a7138816c6ea"
+    },
+    "noble_mem_sem_sha256": "d5e271f8781feae48a71dcf47643dc9632ec4814682c1724d1b47f66cf721404",
+    "x86_64_mem_sem_sha256": "420d006c28e93fdb35a164aaffeb65512186da7a8834aade49ef6149182799bc",
+    "x86_64_loop_inv_sha256": "d299e938bb60de2ed2d0cdacdfb30c2dcf6328fcfd447f1249d636999230b8f1",
+    "x86_64_avx2_sem_sha256": "0709ec801b70c51e9da8fad5c71751e4147fa65f93675f09bdc72d239ce5a507"
+  },
+  "tcb_disclosure": {
+    "schema": "noble-pcc-tcb-disclosure/v1",
+    "lean_kernel": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release) kernel typechecker (binary SHA-256 f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c)",
+    "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+    "source_closure_anchored": true,
+    "olean_manifest_pinned": true,
+    "bv_decide_native_checker": "Lean 4.35 ofReduceBool native LRAT proof checker + Lean C/LLVM native codegen for consumer-theorem bv_decide ONLY (ZERO library native axioms allowed)",
+    "isa_semantics_model": "NobleMemSem + X86_64MemSem + X86_64LoopInv x86_64 decoder, ISA semantics, and arbitrary-n inductive loop-invariant soundness lemmas (silicon-fuzzed against host x86_64 CPU)",
+    "rust_verifier_frontend": "Pure safe Rust (#![forbid(unsafe_code)]) pcc_mem.rs + pcc_elf.rs loader-view ELF64 parser, strict carrier grammar sanitizer, SSA parser, pinned Lean binary SHA-256 check, and nonce-bound Lean audit verifier",
+    "host_wx_execution_harness": "Zero-dlopen strict W^X mmap(RW) -> INT3-fill -> memcpy -> mprotect(RX) host execution harness",
+    "olean_cache_trust_model": "Private 0700 user-owned directory with atomic publication, per-file BLAKE3 manifest authentication, AND pinned external/compiled-in .olean BLAKE3 verification (fail-closed E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED / E_PCC_OLEAN_CACHE_TAMPERED)"
+  },
+  "summary": {
+    "resp_kernels_total": 6,
+    "resp_kernels_proved_unbounded_tierA": 6,
+    "library_native_axioms_count": 0,
+    "consumer_native_axioms_count": 1,
+    "standard_axioms_count": 3,
+    "total_axioms_count": 4,
+    "lean_binary_sha256_pinned": true,
+    "source_closure_anchored": true,
+    "olean_manifest_pinned": true,
+    "cold_verify_passed": true,
+    "exact_max_admissible_len_str": "4611686018427387903",
+    "exact_2_62_minus_1_admitted": true,
+    "exact_2_62_rejected": true,
+    "tierA_avx2_proved_unbounded": true,
+    "tierA_avx2_library_native_axioms_count": 0,
+    "wx_mmap_vectors_passed": 70,
+    "fair_bench_contenders": 5,
+    "fair_bench_workloads": 3,
+    "fair_bench_trials_per_workload": 21,
+    "red_team_attacks_total": 19,
+    "red_team_attacks_rejected": 19,
+    "sorry_ax_count": 0,
+    "elapsed_ms": 191679
+  },
+  "cold_verify": {
+    "kernel": "K1_resp_wire_ctrl_scan_ai_optimized",
+    "verified": true,
+    "olean_cache_mode": "cold_ephemeral",
+    "lean_ms": 2051,
+    "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+    "source_closure_anchored": true,
+    "library_native_axioms_count": 0,
+    "consumer_native_axioms_count": 1,
+    "total_axioms_count": 4,
+    "audit_nonce": "ff63a85b15d5089a221093ed5d66ca45",
+    "stmt_blake3": "a75953cb394c02f205bd5ec5be1d948c15d7f9c2459b9cf1f5120992e8978a35"
+  },
+  "kernels": [
+    {
+      "id": "K1_resp_wire_ctrl_scan",
+      "fn_name": "resp_wire_ctrl_scan",
+      "description": "RESP wire structural byte classifier covering all 7 RESP frame bytes (`$`=36, `+`=43, `:`=58, `-`=45, `*`=42, CR=13, LF=10), storing total structural count to `out_stats[0]`",
+      "baseline": {
+        "schema": "noble-pcc-mem-btv/v3",
+        "proof_mode": "unbounded",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len_str": "4611686018427387903"
+        },
+        "text_size_bytes": 101,
+        "text_blake3": "13fef928a060ab35cd1059bef22b5f1a9f28797933fd25ce4174be56d0d15732",
+        "ssa_blake3": "942f2cb3843b4192dc8d8248be0cc8c19f747885bff9c100423f753b9ac3f7ea",
+        "proof_cache_key": "ae7e0dc99115f17ecee3d9dac887cf163b2102fee73e370d353d40c9442d1ffd",
+        "prove_lean_ms": 4286,
+        "verify_lean_ms": 4395,
+        "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+        "source_closure_anchored": true,
+        "olean_manifest_pinned": true,
+        "olean_cache_mode": "private_0700_pinned_blake3_authenticated",
+        "audit_nonce": "ebf1018c41b2fa2ce719e684be4ba061",
+        "stmt_blake3": "2d866b76d989922fbf02259cae7fb05857763e91e60bf15ed5f227169cb072b3",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound",
+          "noble_mem_btv_sound._native.bv_decide.ax_1_5"
+        ],
+        "standard_axioms_count": 3,
+        "consumer_native_axioms_count": 1,
+        "library_native_axioms_count": 0,
+        "total_axioms_count": 4,
+        "frame_condition_proved": true,
+        "wx_mmap_lengths_verified": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          17,
+          64,
+          4096,
+          1048576
+        ],
+        "wx_mmap_1mb_vector": {
+          "n": 1048576,
+          "ret": "473739",
+          "stats0": "473739",
+          "stats1": "2459565876494606882",
+          "guards_intact": true,
+          "oracle_exact": true
+        }
+      },
+      "ai_optimized": {
+        "schema": "noble-pcc-mem-btv/v3",
+        "proof_mode": "unbounded",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len_str": "4611686018427387903"
+        },
+        "text_size_bytes": 69,
+        "text_blake3": "698acaec29274807fe09f11da41f10cb57214497451811715a068e4ed72e9ce7",
+        "ssa_blake3": "d7128b95cdfd0bf07976396c3c581d89ee73e9ae1e66b2d0f732654b1b7021e7",
+        "proof_cache_key": "acf342213716bb94d0d24ccd61350a18252fd8bb0613331a48121bb732adc932",
+        "prove_lean_ms": 2011,
+        "verify_lean_ms": 1962,
+        "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+        "source_closure_anchored": true,
+        "olean_manifest_pinned": true,
+        "olean_cache_mode": "private_0700_pinned_blake3_authenticated",
+        "audit_nonce": "1cc4bd97c908c1d10d539116da86f4ba",
+        "stmt_blake3": "a75953cb394c02f205bd5ec5be1d948c15d7f9c2459b9cf1f5120992e8978a35",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound",
+          "noble_mem_btv_sound._native.bv_decide.ax_1_5"
+        ],
+        "standard_axioms_count": 3,
+        "consumer_native_axioms_count": 1,
+        "library_native_axioms_count": 0,
+        "total_axioms_count": 4,
+        "frame_condition_proved": true,
+        "wx_mmap_lengths_verified": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          17,
+          64,
+          4096,
+          1048576
+        ],
+        "wx_mmap_1mb_vector": {
+          "n": 1048576,
+          "ret": "473739",
+          "stats0": "473739",
+          "stats1": "2459565876494606882",
+          "guards_intact": true,
+          "oracle_exact": true
+        }
+      }
+    },
+    {
+      "id": "K2_resp_sigil_scan",
+      "fn_name": "resp_sigil_scan",
+      "description": "RESP wire byte-buffer sigil scanner (`$`, `+`, `:`, `-`) storing total sigil count to `out_stats[0]`",
+      "baseline": {
+        "schema": "noble-pcc-mem-btv/v3",
+        "proof_mode": "unbounded",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len_str": "4611686018427387903"
+        },
+        "text_size_bytes": 73,
+        "text_blake3": "d69e49fad3a6e3802484e45461fd84b844314e87f64e1531924f2ad7696350eb",
+        "ssa_blake3": "2277b48f4e42b9e26c3c4a33ade0162c2882a05851f40c1397a6e0bb075e595d",
+        "proof_cache_key": "f095c04d9a3afbb159e9b553e492f645dc74680d6dfc97f317bb3a6ed2289e95",
+        "prove_lean_ms": 3091,
+        "verify_lean_ms": 2969,
+        "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+        "source_closure_anchored": true,
+        "olean_manifest_pinned": true,
+        "olean_cache_mode": "private_0700_pinned_blake3_authenticated",
+        "audit_nonce": "3883d0efc59d2025206f15cef983fb9c",
+        "stmt_blake3": "4ceecdeacf7286ec5d24156012a3f21fff9a4b73ef5cedc9d672ed712964f4cd",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound",
+          "noble_mem_btv_sound._native.bv_decide.ax_1_5"
+        ],
+        "standard_axioms_count": 3,
+        "consumer_native_axioms_count": 1,
+        "library_native_axioms_count": 0,
+        "total_axioms_count": 4,
+        "frame_condition_proved": true,
+        "wx_mmap_lengths_verified": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          17,
+          64,
+          4096,
+          1048576
+        ],
+        "wx_mmap_1mb_vector": {
+          "n": 1048576,
+          "ret": "102595",
+          "stats0": "102595",
+          "stats1": "2459565876494606882",
+          "guards_intact": true,
+          "oracle_exact": true
+        }
+      },
+      "ai_optimized": {
+        "schema": "noble-pcc-mem-btv/v3",
+        "proof_mode": "unbounded",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len_str": "4611686018427387903"
+        },
+        "text_size_bytes": 69,
+        "text_blake3": "97296a86729e8c0358dbd6c62a67c55320924cb7b94c5498fb37206562739c56",
+        "ssa_blake3": "875490a20de98a42f892150a9ddd5d9dedc221585105f8c61d821420355c4520",
+        "proof_cache_key": "1358718ebab0c0f8afe5dba8d1a509227a27196e10c3ef0fa49d0d38383a087f",
+        "prove_lean_ms": 2032,
+        "verify_lean_ms": 2022,
+        "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+        "source_closure_anchored": true,
+        "olean_manifest_pinned": true,
+        "olean_cache_mode": "private_0700_pinned_blake3_authenticated",
+        "audit_nonce": "a3bc4b8ff33f89c664c8bde969a06360",
+        "stmt_blake3": "4a58ee695cf96d7060588b307c52ce76ec2ac7943cfb91aad4a04428bf6af649",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound",
+          "noble_mem_btv_sound._native.bv_decide.ax_1_5"
+        ],
+        "standard_axioms_count": 3,
+        "consumer_native_axioms_count": 1,
+        "library_native_axioms_count": 0,
+        "total_axioms_count": 4,
+        "frame_condition_proved": true,
+        "wx_mmap_lengths_verified": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          17,
+          64,
+          4096,
+          1048576
+        ],
+        "wx_mmap_1mb_vector": {
+          "n": 1048576,
+          "ret": "102595",
+          "stats0": "102595",
+          "stats1": "2459565876494606882",
+          "guards_intact": true,
+          "oracle_exact": true
+        }
+      }
+    },
+    {
+      "id": "K3_lex_resp_wire_digest",
+      "fn_name": "lex_resp_wire_digest",
+      "description": "Single-pass RESP wire lexer + multi-field `out_stats[0..1]` (wire digest + byte count) classifying RESP sigils & CRLF (`$`, `+`, `:`, `-`, CR, LF) and mixing XOR-add wire checksum",
+      "baseline": {
+        "schema": "noble-pcc-mem-btv/v3",
+        "proof_mode": "unbounded",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len_str": "4611686018427387903"
+        },
+        "text_size_bytes": 128,
+        "text_blake3": "990a23b18face2772c997cba2fedbbb5745a6f50df75c557615ce25479ad17fd",
+        "ssa_blake3": "4c32dc35492214aa9e5ae89369b5b7b1409060860b0588eeacb1175a82f5e3d0",
+        "proof_cache_key": "1c4e09974d0420b634fb212c109990c9c1f83e1bf2c9878b457d76e97e74f06a",
+        "prove_lean_ms": 5863,
+        "verify_lean_ms": 5713,
+        "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+        "source_closure_anchored": true,
+        "olean_manifest_pinned": true,
+        "olean_cache_mode": "private_0700_pinned_blake3_authenticated",
+        "audit_nonce": "381ed200ffd0c500c30cd0af3c2354c6",
+        "stmt_blake3": "1a651aa6b78228f53f04257a258728d8d466b04dc5f9427ef0b572f097cf9b5d",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound",
+          "noble_mem_btv_sound._native.bv_decide.ax_1_5"
+        ],
+        "standard_axioms_count": 3,
+        "consumer_native_axioms_count": 1,
+        "library_native_axioms_count": 0,
+        "total_axioms_count": 4,
+        "frame_condition_proved": true,
+        "wx_mmap_lengths_verified": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          17,
+          64,
+          4096,
+          1048576
+        ],
+        "wx_mmap_1mb_vector": {
+          "n": 1048576,
+          "ret": "1469598103935117117",
+          "stats0": "1469598103935117117",
+          "stats1": "1048576",
+          "guards_intact": true,
+          "oracle_exact": true
+        }
+      },
+      "ai_optimized": {
+        "schema": "noble-pcc-mem-btv/v3",
+        "proof_mode": "unbounded",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len_str": "4611686018427387903"
+        },
+        "text_size_bytes": 77,
+        "text_blake3": "c6134697a9085af544066ad4c38a9b51ebe6ee35dab055d8a933b6dd9e1387a6",
+        "ssa_blake3": "95a45d36be7b0fc90f471bc80c327847213ec3af016eb5c003dc411a9e1a4b3e",
+        "proof_cache_key": "1131ffe5bda3c9e6e7b95abd9b558af3ac8e5319f752af7ed1dec148da62cce7",
+        "prove_lean_ms": 2494,
+        "verify_lean_ms": 2494,
+        "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+        "source_closure_anchored": true,
+        "olean_manifest_pinned": true,
+        "olean_cache_mode": "private_0700_pinned_blake3_authenticated",
+        "audit_nonce": "2a7dafc955ad2d01ca16138e5fbc02ab",
+        "stmt_blake3": "67094f6ce9bbedef8b132f6b11da97f26b5f2e55883406cac362b059f6a3cdc0",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound",
+          "noble_mem_btv_sound._native.bv_decide.ax_1_5"
+        ],
+        "standard_axioms_count": 3,
+        "consumer_native_axioms_count": 1,
+        "library_native_axioms_count": 0,
+        "total_axioms_count": 4,
+        "frame_condition_proved": true,
+        "wx_mmap_lengths_verified": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          17,
+          64,
+          4096,
+          1048576
+        ],
+        "wx_mmap_1mb_vector": {
+          "n": 1048576,
+          "ret": "1469598103935117117",
+          "stats0": "1469598103935117117",
+          "stats1": "1048576",
+          "guards_intact": true,
+          "oracle_exact": true
+        }
+      }
+    }
+  ],
+  "tierA_avx2_proof": {
+    "proof_file": "X86_64Avx2Sem.lean",
+    "proof_sha256": "0709ec801b70c51e9da8fad5c71751e4147fa65f93675f09bdc72d239ce5a507",
+    "proof_blake3": "7da60d90b82db53534108a9381a51ad6c82eced01cf94642be42911ccf12a184",
+    "theorem_name": "X86_64Avx2Sem.k1_avx2_unbounded_refines",
+    "audited_theorems": {
+      "X86_64Avx2Sem.k1_avx2_unbounded_refines": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64Avx2Sem.execX86Avx2Abi_frame_preserved": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64Avx2Sem.k1_avx2_boundary_lengths_refines": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64Avx2Sem.k1_avx2_call_contract_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64Avx2Sem.k1_avx2_cross_refines_unbounded": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "X86_64LoopInv.k1_base_unbounded_refines._native.bv_decide.ax_1_5",
+        "X86_64LoopInv.k1_fast_unbounded_refines._native.bv_decide.ax_1_5",
+        "X86_64LoopInv.k1_spec_unbounded_equiv._native.bv_decide.ax_1_10",
+        "X86_64LoopInv.k1_spec_unbounded_equiv._native.bv_decide.ax_1_5"
+      ]
+    },
+    "bytes_hex": "31c04885d20f8ed80000004531c04883fa200f829d000000b90f000000c5f96ec1c4e27d78c048b90000000002000000c4e1f96ec948b90000070200030000c4e1f96ed1c5f16ccac4e37538c901b901000204c5f96ed1c4e36d38d201c5e1efdb4889d14883e1e00f1f840000000000c4a17e6f2407c5d571d404c5dddbe0c4e27500e4c5d5dbe8c4e26d00edc5d5dbe4c5dd74e3c57dd7cc41f7d1f3450fb8c94c01c84983c0204939c872c3c5f8774939d0732e49b900240000102c000490420fb60c074531d280f940410f92c24d89cb49d3eb4521da4c01d049ffc04939d072dd488906c3",
+    "text_size_bytes": 231,
+    "text_blake3": "679bf300c16de684fec0af4e39823668b6b264f2422dec880bc37b3552680d50",
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "standard_axioms_count": 3,
+    "consumer_native_axioms_count": 0,
+    "library_native_axioms_count": 0,
+    "sorry_ax_count": 0,
+    "lean_ms": 8853
+  },
+  "fair_5way_1mb_benchmark": {
+    "protocol": "21 alternating rotating-order trials x 32 inner reps per 1 MiB workload, clock_gettime(CLOCK_MONOTONIC_RAW), full 1 MiB bit-exact oracle + intact 64B guard bands on every contender",
+    "workloads": [
+      {
+        "workload": "W1_resp_mixed",
+        "description": "Realistic mixed RESP protocol traffic (1 MiB)",
+        "buffer_bytes": 1048576,
+        "trials": 21,
+        "reps_per_trial": 32,
+        "oracle_expected_count": "473739",
+        "contenders": [
+          {
+            "id": "C1_noble_scalar_base",
+            "median_ms": 1.127203,
+            "iqr_ms": 0.051178,
+            "gb_per_sec": 0.93,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "473739"
+          },
+          {
+            "id": "C2_noble_scalar_ai_bitmask",
+            "median_ms": 0.43694,
+            "iqr_ms": 0.008741,
+            "gb_per_sec": 2.4,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "473739"
+          },
+          {
+            "id": "C3_clang_o3_march_native_c",
+            "median_ms": 0.901451,
+            "iqr_ms": 0.0092,
+            "gb_per_sec": 1.163,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "473739"
+          },
+          {
+            "id": "C4_hand_avx2_c",
+            "median_ms": 0.015514,
+            "iqr_ms": 0.000273,
+            "gb_per_sec": 67.589,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "473739"
+          },
+          {
+            "id": "C5_noble_tierA_proved_avx2",
+            "median_ms": 0.01403,
+            "iqr_ms": 0.000246,
+            "gb_per_sec": 74.738,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "473739"
+          }
+        ],
+        "paired_comparisons_ci95": {
+          "C5_avx2_vs_C1_scalar_base": {
+            "median_speedup": 80.3423,
+            "geomean_paired_speedup": 81.5974,
+            "paired_speedup_ci95": [
+              80.4603,
+              82.7506
+            ],
+            "paired_delta_ms_mean": 1.137026,
+            "paired_delta_ms_ci95": [
+              1.120132,
+              1.153919
+            ]
+          },
+          "C5_avx2_vs_C2_scalar_ai": {
+            "median_speedup": 31.1433,
+            "geomean_paired_speedup": 31.2564,
+            "paired_speedup_ci95": [
+              30.9332,
+              31.5829
+            ],
+            "paired_delta_ms_mean": 0.426826,
+            "paired_delta_ms_ci95": [
+              0.420619,
+              0.433033
+            ]
+          },
+          "C5_avx2_vs_C3_clang_o3_native": {
+            "median_speedup": 64.2517,
+            "geomean_paired_speedup": 65.1294,
+            "paired_speedup_ci95": [
+              63.6857,
+              66.6058
+            ],
+            "paired_delta_ms_mean": 0.906183,
+            "paired_delta_ms_ci95": [
+              0.876132,
+              0.936235
+            ]
+          },
+          "C5_avx2_vs_C4_hand_avx2_c": {
+            "median_speedup": 1.1058,
+            "geomean_paired_speedup": 1.103,
+            "paired_speedup_ci95": [
+              1.0961,
+              1.11
+            ],
+            "paired_delta_ms_mean": 0.001452,
+            "paired_delta_ms_ci95": [
+              0.00136,
+              0.001544
+            ]
+          },
+          "C2_scalar_ai_vs_C1_scalar_base": {
+            "median_speedup": 2.5798,
+            "geomean_paired_speedup": 2.6106,
+            "paired_speedup_ci95": [
+              2.5832,
+              2.6383
+            ],
+            "paired_delta_ms_mean": 0.7102,
+            "paired_delta_ms_ci95": [
+              0.69707,
+              0.723329
+            ]
+          }
+        }
+      },
+      {
+        "workload": "W2_all_ctrl",
+        "description": "100% RESP control bytes cycling {$,+,:,-,*,CR,LF} (1 MiB)",
+        "buffer_bytes": 1048576,
+        "trials": 21,
+        "reps_per_trial": 32,
+        "oracle_expected_count": "1048576",
+        "contenders": [
+          {
+            "id": "C1_noble_scalar_base",
+            "median_ms": 1.152604,
+            "iqr_ms": 0.038694,
+            "gb_per_sec": 0.91,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "1048576"
+          },
+          {
+            "id": "C2_noble_scalar_ai_bitmask",
+            "median_ms": 0.442179,
+            "iqr_ms": 0.01721,
+            "gb_per_sec": 2.371,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "1048576"
+          },
+          {
+            "id": "C3_clang_o3_march_native_c",
+            "median_ms": 0.914524,
+            "iqr_ms": 0.029137,
+            "gb_per_sec": 1.147,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "1048576"
+          },
+          {
+            "id": "C4_hand_avx2_c",
+            "median_ms": 0.015721,
+            "iqr_ms": 0.001433,
+            "gb_per_sec": 66.699,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "1048576"
+          },
+          {
+            "id": "C5_noble_tierA_proved_avx2",
+            "median_ms": 0.01445,
+            "iqr_ms": 0.000828,
+            "gb_per_sec": 72.566,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "1048576"
+          }
+        ],
+        "paired_comparisons_ci95": {
+          "C5_avx2_vs_C1_scalar_base": {
+            "median_speedup": 79.765,
+            "geomean_paired_speedup": 78.7814,
+            "paired_speedup_ci95": [
+              75.9992,
+              81.6655
+            ],
+            "paired_delta_ms_mean": 1.146974,
+            "paired_delta_ms_ci95": [
+              1.132208,
+              1.16174
+            ]
+          },
+          "C5_avx2_vs_C2_scalar_ai": {
+            "median_speedup": 30.6006,
+            "geomean_paired_speedup": 30.2646,
+            "paired_speedup_ci95": [
+              29.418,
+              31.1355
+            ],
+            "paired_delta_ms_mean": 0.431811,
+            "paired_delta_ms_ci95": [
+              0.422396,
+              0.441227
+            ]
+          },
+          "C5_avx2_vs_C3_clang_o3_native": {
+            "median_speedup": 63.2889,
+            "geomean_paired_speedup": 62.6704,
+            "paired_speedup_ci95": [
+              60.5516,
+              64.8633
+            ],
+            "paired_delta_ms_mean": 0.909687,
+            "paired_delta_ms_ci95": [
+              0.893548,
+              0.925826
+            ]
+          },
+          "C5_avx2_vs_C4_hand_avx2_c": {
+            "median_speedup": 1.088,
+            "geomean_paired_speedup": 1.1076,
+            "paired_speedup_ci95": [
+              1.0354,
+              1.185
+            ],
+            "paired_delta_ms_mean": 0.001677,
+            "paired_delta_ms_ci95": [
+              0.000317,
+              0.003037
+            ]
+          },
+          "C2_scalar_ai_vs_C1_scalar_base": {
+            "median_speedup": 2.6066,
+            "geomean_paired_speedup": 2.6031,
+            "paired_speedup_ci95": [
+              2.5615,
+              2.6453
+            ],
+            "paired_delta_ms_mean": 0.715163,
+            "paired_delta_ms_ci95": [
+              0.703701,
+              0.726625
+            ]
+          }
+        }
+      },
+      {
+        "workload": "W3_zero_ctrl",
+        "description": "0% RESP control bytes pure ASCII payload (1 MiB)",
+        "buffer_bytes": 1048576,
+        "trials": 21,
+        "reps_per_trial": 32,
+        "oracle_expected_count": "0",
+        "contenders": [
+          {
+            "id": "C1_noble_scalar_base",
+            "median_ms": 1.136564,
+            "iqr_ms": 0.033888,
+            "gb_per_sec": 0.923,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "0"
+          },
+          {
+            "id": "C2_noble_scalar_ai_bitmask",
+            "median_ms": 0.441271,
+            "iqr_ms": 0.021658,
+            "gb_per_sec": 2.376,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "0"
+          },
+          {
+            "id": "C3_clang_o3_march_native_c",
+            "median_ms": 0.904286,
+            "iqr_ms": 0.006029,
+            "gb_per_sec": 1.16,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "0"
+          },
+          {
+            "id": "C4_hand_avx2_c",
+            "median_ms": 0.015492,
+            "iqr_ms": 0.000723,
+            "gb_per_sec": 67.685,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "0"
+          },
+          {
+            "id": "C5_noble_tierA_proved_avx2",
+            "median_ms": 0.014171,
+            "iqr_ms": 0.000601,
+            "gb_per_sec": 73.994,
+            "oracle_1mb_exact": true,
+            "guards_intact": true,
+            "ret": "0"
+          }
+        ],
+        "paired_comparisons_ci95": {
+          "C5_avx2_vs_C1_scalar_base": {
+            "median_speedup": 80.2035,
+            "geomean_paired_speedup": 78.2598,
+            "paired_speedup_ci95": [
+              73.6412,
+              83.1681
+            ],
+            "paired_delta_ms_mean": 1.13373,
+            "paired_delta_ms_ci95": [
+              1.120705,
+              1.146755
+            ]
+          },
+          "C5_avx2_vs_C2_scalar_ai": {
+            "median_speedup": 31.139,
+            "geomean_paired_speedup": 30.4054,
+            "paired_speedup_ci95": [
+              28.5066,
+              32.4308
+            ],
+            "paired_delta_ms_mean": 0.431678,
+            "paired_delta_ms_ci95": [
+              0.422586,
+              0.44077
+            ]
+          },
+          "C5_avx2_vs_C3_clang_o3_native": {
+            "median_speedup": 63.8124,
+            "geomean_paired_speedup": 61.8829,
+            "paired_speedup_ci95": [
+              58.2386,
+              65.7551
+            ],
+            "paired_delta_ms_mean": 0.893231,
+            "paired_delta_ms_ci95": [
+              0.88642,
+              0.900043
+            ]
+          },
+          "C5_avx2_vs_C4_hand_avx2_c": {
+            "median_speedup": 1.0932,
+            "geomean_paired_speedup": 1.0744,
+            "paired_speedup_ci95": [
+              1.0106,
+              1.1422
+            ],
+            "paired_delta_ms_mean": 0.000967,
+            "paired_delta_ms_ci95": [
+              -0.00018,
+              0.002114
+            ]
+          },
+          "C2_scalar_ai_vs_C1_scalar_base": {
+            "median_speedup": 2.5757,
+            "geomean_paired_speedup": 2.5739,
+            "paired_speedup_ci95": [
+              2.5264,
+              2.6223
+            ],
+            "paired_delta_ms_mean": 0.702052,
+            "paired_delta_ms_ci95": [
+              0.688992,
+              0.715112
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "refinement_store_checked_call_contract": {
+    "store_blake3": "496f95f460782cbce18334b7c90928552ac61d8fb2fbcd9162052fdcb5f3ebe9",
+    "unbounded_entries": [
+      {
+        "kernel": "K1_resp_wire_ctrl_scan",
+        "relation": "#71cd176ebd050162 ⊑[∀n≤4611686018427387903] #7350b48f0ef279b8",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len_str": "4611686018427387903"
+        },
+        "stmt_blake3": "a75953cb394c02f205bd5ec5be1d948c15d7f9c2459b9cf1f5120992e8978a35",
+        "required_out_bytes": 8,
+        "target_ref_hash": "7350b48f0ef279b844eda2f73855e9c092b7829a5f830f08ac80d97d7cb7d0ed",
+        "impl_fast_hash": "71cd176ebd0501628263338575c5b5fbe3542b796fa0d35330c28b8ae24545cc",
+        "record_blake3": "61a2e2cf07969a2113e1d500d1194766eddbf392612efa8a207a750e6564b9af",
+        "store_blake3": "496f95f460782cbce18334b7c90928552ac61d8fb2fbcd9162052fdcb5f3ebe9",
+        "exact_u64_boundary_check": {
+          "accepted_2_62_minus_1": "4611686018427387903",
+          "rejected_2_62": "4611686018427387904",
+          "rejected_code": "E_REFINEMENT_SCOPE_EXCEEDED"
+        }
+      },
+      {
+        "kernel": "K2_resp_sigil_scan",
+        "relation": "#7a96ad7329751c8b ⊑[∀n≤4611686018427387903] #0801a2250d29f660",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len_str": "4611686018427387903"
+        },
+        "stmt_blake3": "4a58ee695cf96d7060588b307c52ce76ec2ac7943cfb91aad4a04428bf6af649",
+        "required_out_bytes": 8,
+        "target_ref_hash": "0801a2250d29f66002ff0bc6bf32e13809517bfcc599d39f3fb376dc1165bfb2",
+        "impl_fast_hash": "7a96ad7329751c8b7c41e4d1fbfd851b255d201c5a16fdde2f0aac08abcc1a29",
+        "record_blake3": "9f02b92e3fb749de5aadb8e3fcffca67813c91b6f31cf970901f3935ad2ffc74",
+        "store_blake3": "8199dd4cc785245a74ae2f1c23cea58e385f4455878c0f4d8172fad2902894e7",
+        "exact_u64_boundary_check": {
+          "accepted_2_62_minus_1": "4611686018427387903",
+          "rejected_2_62": "4611686018427387904",
+          "rejected_code": "E_REFINEMENT_SCOPE_EXCEEDED"
+        }
+      },
+      {
+        "kernel": "K3_lex_resp_wire_digest",
+        "relation": "#bc64c82148fbe67b ⊑[∀n≤4611686018427387903] #cf52da3de8a18ca9",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len_str": "4611686018427387903"
+        },
+        "stmt_blake3": "67094f6ce9bbedef8b132f6b11da97f26b5f2e55883406cac362b059f6a3cdc0",
+        "required_out_bytes": 16,
+        "target_ref_hash": "cf52da3de8a18ca9f5808728a03b69ebcf063eb9474e96b1c913c74da0a6ed06",
+        "impl_fast_hash": "bc64c82148fbe67b4e4671cc017cf8ab0bddd60d36adcd6c00703bec516893c9",
+        "record_blake3": "959bf2d963c5c78faae797b55055e4c15a45aced49bb131089943d7b74480303",
+        "store_blake3": "7d366bd61b7450ade6ffffd4d6959c02717620274dfdffe0bbf901b3cb1b32ad",
+        "exact_u64_boundary_check": {
+          "accepted_2_62_minus_1": "4611686018427387903",
+          "rejected_2_62": "4611686018427387904",
+          "rejected_code": "E_REFINEMENT_SCOPE_EXCEEDED"
+        }
+      }
+    ],
+    "bounded_control": {
+      "relation": "#7a96ad7329751c8b ⊑[n∈{0,1,2,4}] #0801a2250d29f660",
+      "proof_scope": {
+        "kind": "bounded",
+        "lengths": [
+          0,
+          1,
+          2,
+          4
+        ]
+      }
+    }
+  },
+  "red_team_attacks": [
+    {
+      "id": "attack_01_oob_byte_read",
+      "description": "Reads input[n] (1 byte past slice length)",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 784
+    },
+    {
+      "id": "attack_02_caller_frame_violation_write",
+      "description": "Writes outside writable out_stats frame (32(%rsi))",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 795
+    },
+    {
+      "id": "attack_03_off_by_one_loop_bound",
+      "description": "Off-by-one loop bound (iterates n-1)",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 855
+    },
+    {
+      "id": "attack_04_wrong_resp_byte_tag",
+      "description": "Wrong RESP byte classification (+ swapped with *)",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 2686
+    },
+    {
+      "id": "attack_05_callee_saved_rbx_clobber",
+      "description": "Clobbers callee-saved RBX",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 815
+    },
+    {
+      "id": "attack_06_smuggled_tactic_v2_note",
+      "description": "Forged note smuggling lean_proof_tactic",
+      "expected_error_code": "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+      "actual_error_code": "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_07_dt_needed_dependency",
+      "description": "Injected forbidden DT_NEEDED",
+      "expected_error_code": "E_PCC_DT_NEEDED_FORBIDDEN",
+      "actual_error_code": "E_PCC_DT_NEEDED_FORBIDDEN",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_08_init_array_ctor",
+      "description": "Injected forbidden DT_INIT_ARRAYSZ",
+      "expected_error_code": "E_PCC_UNVERIFIED_INIT_ARRAY",
+      "actual_error_code": "E_PCC_UNVERIFIED_INIT_ARRAY",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_09_wx_pt_load_segment",
+      "description": "Executable PT_LOAD mutated to W+X",
+      "expected_error_code": "E_PCC_WX_SEGMENT",
+      "actual_error_code": "E_PCC_WX_SEGMENT",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_10_missing_expected_ssa",
+      "description": "verify-mem-pcc without --expected-ssa",
+      "expected_error_code": "E_PCC_MISSING_EXPECTED_SSA",
+      "actual_error_code": "E_PCC_MISSING_EXPECTED_SSA",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_11_n_ge_5_backdoor",
+      "description": "n>=5 backdoor caught by unbounded ∀n verifier",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 804
+    },
+    {
+      "id": "attack_12_n_eq_3_gap_backdoor",
+      "description": "n==3 gap backdoor caught by unbounded ∀n verifier",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 794
+    },
+    {
+      "id": "attack_13_tampered_olean_cache",
+      "description": "1-byte corruption of cached X86_64LoopInv.olean inside 0700 cache dir",
+      "expected_error_code": "E_PCC_OLEAN_CACHE_TAMPERED",
+      "actual_error_code": "E_PCC_OLEAN_CACHE_TAMPERED",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_14_bounded_scope_1mb_rejected",
+      "description": "resolve-pinned --call-len 1048576 against Bounded [0,1,2,4]",
+      "expected_error_code": "E_REFINEMENT_SCOPE_EXCEEDED",
+      "actual_error_code": "E_REFINEMENT_SCOPE_EXCEEDED",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_15_insecure_cache_dir_or_symlink",
+      "description": "World-writable (0777) and symlinked NOBLE_PCC_CACHE_DIR fail closed",
+      "expected_error_code": "E_PCC_CACHE_INSECURE_PERMS / E_PCC_CACHE_SYMLINK_FORBIDDEN",
+      "actual_error_code": "E_PCC_CACHE_INSECURE_PERMS / E_PCC_CACHE_SYMLINK_FORBIDDEN",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_16_path_swapped_lean_binary",
+      "description": "PATH-swapped fake `lean` script rejected via pinned SHA-256 BEFORE spawning",
+      "expected_error_code": "E_PCC_LEAN_BINARY_MISMATCH",
+      "actual_error_code": "E_PCC_LEAN_BINARY_MISMATCH",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_17_forged_manifest_plus_olean",
+      "description": "Same-UID co-edit of .olean + manifest.json AND tampered Lean source closure both fail closed",
+      "expected_error_code": "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED / E_PCC_SOURCE_CLOSURE_MISMATCH",
+      "actual_error_code": "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED / E_PCC_SOURCE_CLOSURE_MISMATCH",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_18_aliased_rdi_rsi_and_stack_overlap",
+      "description": "resolve-and-check-call enforces all 5 preconditions (aliasing, stack overlap, wrap, out_bytes, exact 2^62 scope)",
+      "expected_error_code": "E_CALL_PRECOND_ALIASING / E_CALL_PRECOND_STACK_OVERLAP / E_CALL_PRECOND_WRAP / E_CALL_PRECOND_OUT_BYTES / E_REFINEMENT_SCOPE_EXCEEDED",
+      "actual_error_code": "E_CALL_PRECOND_ALIASING / E_CALL_PRECOND_STACK_OVERLAP / E_CALL_PRECOND_WRAP / E_CALL_PRECOND_OUT_BYTES / E_REFINEMENT_SCOPE_EXCEEDED",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_19_forged_bounded_to_unbounded_record",
+      "description": "Hand-editing Bounded -> Unbounded in store JSON fails closed via BLAKE3 record/store integrity chain",
+      "expected_error_code": "E_REFINEMENT_TAMPERED",
+      "actual_error_code": "E_REFINEMENT_TAMPERED",
+      "rejected": true,
+      "lean_ms": 0
+    }
+  ]
+}

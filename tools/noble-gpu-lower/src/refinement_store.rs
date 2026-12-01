@@ -42,18 +42,23 @@ pub const DEFAULT_PROVER_VERSION: &str = "21.0";
 pub const DEFAULT_PRECONDITIONS: [&str; 2] = ["--disable-poison-input", "--disable-undef-input"];
 pub const DEFAULT_TARGET_CPU: &str = "native";
 pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN: u64 = (1u64 << 62) - 1;
+pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN_STR: &str = "4611686018427387903";
+pub const DEFAULT_CALL_STACK_BYTES: u64 = 4096;
+pub const DEFAULT_REQUIRED_OUT_BYTES: u64 = 8;
 
 // ---------------------------------------------------------------------------
-// First-Class Proof Scope (`GPU-HW-48B`)
+// First-Class Proof Scope (`GPU-HW-48B` + `GPU-HW-49B` exact-u64 string serialization)
 // ---------------------------------------------------------------------------
 
 /// Machine-checked domain of validity for a proved refinement or PCC certificate.
 ///
 /// Backwards-compatible with legacy records (`proof_scope: None`). When present,
-/// `resolve-pinned --call-len <N>` enforces `admits_call_len(N)` fail-closed with
-/// `E_REFINEMENT_SCOPE_EXCEEDED`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+/// `resolve-pinned --call-len <N>` and `resolve-and-check-call` enforce `admits_call_len(N)`
+/// fail-closed with `E_REFINEMENT_SCOPE_EXCEEDED`.
+///
+/// `ProofScope::Unbounded` ALWAYS serializes exact decimal `max_admissible_len_str` alongside
+/// `max_admissible_len` to eliminate JS Float64 rounding (`2^62 - 1 -> 2^62`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProofScope {
     /// Arbitrary-`n` inductive loop-invariant proof valid for every `0 <= n <= max_admissible_len`.
     Unbounded { max_admissible_len: u64 },
@@ -63,10 +68,92 @@ pub enum ProofScope {
     LoopFree,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+enum ProofScopeWire {
+    Unbounded {
+        #[serde(default)]
+        max_admissible_len: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_admissible_len_str: Option<String>,
+    },
+    Bounded {
+        lengths: Vec<u64>,
+    },
+    LoopFree,
+}
+
+impl Serialize for ProofScope {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let wire = match self {
+            ProofScope::Unbounded { max_admissible_len } => ProofScopeWire::Unbounded {
+                max_admissible_len: Some(*max_admissible_len),
+                max_admissible_len_str: Some(max_admissible_len.to_string()),
+            },
+            ProofScope::Bounded { lengths } => ProofScopeWire::Bounded {
+                lengths: lengths.clone(),
+            },
+            ProofScope::LoopFree => ProofScopeWire::LoopFree,
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProofScope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = ProofScopeWire::deserialize(deserializer)?;
+        match wire {
+            ProofScopeWire::Unbounded {
+                max_admissible_len,
+                max_admissible_len_str,
+            } => match (max_admissible_len, max_admissible_len_str) {
+                (Some(n), Some(s)) => {
+                    let parsed = s.parse::<u64>().map_err(serde::de::Error::custom)?;
+                    if parsed != n {
+                        return Err(serde::de::Error::custom(format!(
+                            "ProofScope::Unbounded max_admissible_len ({n}) != max_admissible_len_str (`{s}`)"
+                        )));
+                    }
+                    Ok(ProofScope::Unbounded {
+                        max_admissible_len: n,
+                    })
+                }
+                (Some(n), None) => Ok(ProofScope::Unbounded {
+                    max_admissible_len: n,
+                }),
+                (None, Some(s)) => {
+                    let parsed = s.parse::<u64>().map_err(serde::de::Error::custom)?;
+                    Ok(ProofScope::Unbounded {
+                        max_admissible_len: parsed,
+                    })
+                }
+                (None, None) => Err(serde::de::Error::custom(
+                    "ProofScope::Unbounded requires max_admissible_len or max_admissible_len_str",
+                )),
+            },
+            ProofScopeWire::Bounded { lengths } => Ok(ProofScope::Bounded { lengths }),
+            ProofScopeWire::LoopFree => Ok(ProofScope::LoopFree),
+        }
+    }
+}
+
 impl ProofScope {
     pub fn default_unbounded() -> Self {
         Self::Unbounded {
             max_admissible_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+        }
+    }
+
+    pub fn max_admissible_len_str(&self) -> Option<String> {
+        match self {
+            ProofScope::Unbounded { max_admissible_len } => Some(max_admissible_len.to_string()),
+            _ => None,
         }
     }
 
@@ -231,6 +318,10 @@ pub struct RefinementRecord {
     pub pcc_proof_cache_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof_scope: Option<ProofScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stmt_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_out_bytes: Option<u64>,
     pub record_blake3: String,
 }
 
@@ -256,6 +347,10 @@ struct UnsignedRefinementRecord<'a> {
     pcc_proof_cache_key: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     proof_scope: Option<&'a ProofScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stmt_blake3: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_out_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -299,6 +394,8 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
         assurance_tier: rec.assurance_tier.as_deref(),
         pcc_proof_cache_key: rec.pcc_proof_cache_key.as_deref(),
         proof_scope: rec.proof_scope.as_ref(),
+        stmt_blake3: rec.stmt_blake3.as_deref(),
+        required_out_bytes: rec.required_out_bytes,
     };
     let bytes = serde_json::to_vec(&unsigned).unwrap_or_default();
     blake3_domain(REFINEMENT_RECORD_DOMAIN, &bytes)
@@ -446,6 +543,8 @@ pub struct RegisterRefinementArgs {
     pub assurance_tier: Option<String>,
     pub pcc_proof_cache_key: Option<String>,
     pub proof_scope: Option<ProofScope>,
+    pub stmt_blake3: Option<String>,
+    pub required_out_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -456,6 +555,25 @@ pub struct ResolvePinnedArgs {
     pub target_cpu: String,
     pub target_triple: String,
     pub call_len: Option<u64>,
+}
+
+/// Unified 5-precondition checked invocation contract arguments (`resolve-and-check-call`).
+#[derive(Clone, Debug)]
+pub struct ResolveAndCheckCallArgs {
+    pub store_path: PathBuf,
+    pub target_hash: String,
+    pub pin: Option<String>,
+    pub target_cpu: String,
+    pub target_triple: String,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx_len: u64,
+    pub out_bytes: u64,
+    pub required_out_bytes: Option<u64>,
+    pub rsp: u64,
+    pub stack_bytes: u64,
+    pub expected_stmt_blake3: Option<String>,
+    pub expected_store_blake3: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -837,6 +955,8 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
         "assurance_tier": args.assurance_tier,
         "pcc_proof_cache_key": args.pcc_proof_cache_key,
         "proof_scope": args.proof_scope,
+        "stmt_blake3": args.stmt_blake3,
+        "required_out_bytes": args.required_out_bytes,
         "alive2_stdout": alive_stdout,
     });
     let proof_bytes = serde_json::to_vec(&proof_payload).unwrap_or_default();
@@ -860,6 +980,8 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
         assurance_tier: args.assurance_tier.clone(),
         pcc_proof_cache_key: args.pcc_proof_cache_key.clone(),
         proof_scope: args.proof_scope.clone(),
+        stmt_blake3: args.stmt_blake3.clone(),
+        required_out_bytes: args.required_out_bytes,
         record_blake3: String::new(),
     };
     record.record_blake3 = compute_record_blake3(&record);
@@ -1130,7 +1252,9 @@ pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementE
             "impl_fast_short": short_hash_tag(&rec.impl_fast_hash),
             "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
             "proof_scope": rec.proof_scope,
+            "max_admissible_len_str": rec.proof_scope.as_ref().and_then(ProofScope::max_admissible_len_str),
             "call_len_checked": args.call_len,
+            "call_len_checked_str": args.call_len.map(|n| n.to_string()),
             "scope_admitted": true,
             "record": rec,
         }));
@@ -1221,8 +1345,266 @@ pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementE
         "impl_fast_short": short_hash_tag(&rec.impl_fast_hash),
         "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
         "proof_scope": rec.proof_scope,
+        "max_admissible_len_str": rec.proof_scope.as_ref().and_then(ProofScope::max_admissible_len_str),
         "call_len_checked": args.call_len,
+        "call_len_checked_str": args.call_len.map(|n| n.to_string()),
         "scope_admitted": true,
+        "record": rec,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 2b. `resolve-and-check-call` — Unified 5-Precondition Checked Invocation Contract (`GPU-HW-49B`)
+// ---------------------------------------------------------------------------
+
+pub fn parse_u64_dec_or_hex(raw: &str, flag: &str) -> Result<u64, RefinementError> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).map_err(|_| {
+            RefinementError::new(
+                "E_USAGE",
+                format!("invalid hex u64 `{raw}` for {flag}"),
+            )
+        })
+    } else {
+        trimmed.parse::<u64>().map_err(|_| {
+            RefinementError::new(
+                "E_USAGE",
+                format!("invalid u64 `{raw}` for {flag}"),
+            )
+        })
+    }
+}
+
+fn half_open_ranges_overlap(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> bool {
+    a_lo < a_hi && b_lo < b_hi && a_lo < b_hi && b_lo < a_hi
+}
+
+fn map_store_tamper_to_refinement_tampered(mut err: RefinementError) -> RefinementError {
+    if err.code == "E_STORE_TAMPERED" {
+        err.code = "E_REFINEMENT_TAMPERED".to_string();
+    }
+    err
+}
+
+/// Atomically verifies ALL 5 invocation preconditions + cryptographic store/record integrity
+/// before admitting a call to a proved refinement implementation:
+///
+/// 1. Record & store BLAKE3 integrity (`E_REFINEMENT_TAMPERED`) — catches hand-editing
+///    `Bounded -> Unbounded`, `stmt_blake3`, or any signed record/store field.
+/// 2. Exact `u64` length scope (`E_REFINEMENT_SCOPE_EXCEEDED`) — accepts `2^62 - 1`
+///    (`4611686018427387903`) and rejects `2^62` (`4611686018427387904`) and bounded gaps.
+/// 3. Output footprint `out_bytes >= required_out_bytes` (`E_CALL_PRECOND_OUT_BYTES`).
+/// 4. Non-wrapping 64-bit address spans (`rdi + rdx_len`, `rsi + out_bytes`, `rsp - stack_bytes`
+///    -> `E_CALL_PRECOND_WRAP`).
+/// 5. Pairwise disjointness: `[rdi, rdi + rdx_len)` vs `[rsi, rsi + out_bytes)`
+///    (`E_CALL_PRECOND_ALIASING`), and stack `[rsp - stack_bytes, rsp)` vs both buffers
+///    (`E_CALL_PRECOND_STACK_OVERLAP`).
+pub fn resolve_and_check_call(args: &ResolveAndCheckCallArgs) -> Result<Value, RefinementError> {
+    // Precondition 1: Store + record BLAKE3 integrity (`E_REFINEMENT_TAMPERED`)
+    let store = load_and_verify_store(&args.store_path)
+        .map_err(map_store_tamper_to_refinement_tampered)?;
+
+    if let Some(exp_store) = &args.expected_store_blake3 {
+        let norm = normalize_hex_hash(exp_store, "expected-store-blake3")?;
+        if store.store_blake3 != norm {
+            return Err(RefinementError::new(
+                "E_REFINEMENT_TAMPERED",
+                format!(
+                    "refinement store_blake3 {} != expected {}",
+                    store.store_blake3, norm
+                ),
+            ));
+        }
+    }
+
+    // Resolve the directed record via the exact same directionality/target/precondition logic,
+    // mapping any tamper error to `E_REFINEMENT_TAMPERED`.
+    let resolved_val = run_resolve_pinned(&ResolvePinnedArgs {
+        store_path: args.store_path.clone(),
+        ref_hash: args.target_hash.clone(),
+        pin: args.pin.clone(),
+        target_cpu: args.target_cpu.clone(),
+        target_triple: args.target_triple.clone(),
+        // Precondition 2: Exact u64 length scope (`E_REFINEMENT_SCOPE_EXCEEDED`)
+        call_len: Some(args.rdx_len),
+    })
+    .map_err(map_store_tamper_to_refinement_tampered)?;
+
+    let rec: RefinementRecord = serde_json::from_value(resolved_val["record"].clone())
+        .map_err(|e| {
+            RefinementError::new(
+                "E_REFINEMENT_TAMPERED",
+                format!("failed decoding resolved refinement record: {e}"),
+            )
+        })?;
+
+    if let Some(exp_stmt) = &args.expected_stmt_blake3 {
+        let norm = normalize_hex_hash(exp_stmt, "expected-stmt-blake3")?;
+        if rec.stmt_blake3.as_deref() != Some(norm.as_str()) {
+            return Err(RefinementError::new(
+                "E_REFINEMENT_TAMPERED",
+                format!(
+                    "refinement record stmt_blake3 {:?} != expected `{norm}`",
+                    rec.stmt_blake3
+                ),
+            ));
+        }
+    }
+
+    // Precondition 3: Output footprint `out_bytes >= required_out_bytes`
+    let required_out_bytes = match (rec.required_out_bytes, args.required_out_bytes) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => DEFAULT_REQUIRED_OUT_BYTES,
+    };
+    if args.out_bytes < required_out_bytes {
+        return Err(RefinementError::new(
+            "E_CALL_PRECOND_OUT_BYTES",
+            format!(
+                "output buffer footprint {} bytes < required {} bytes for `{}`",
+                args.out_bytes, required_out_bytes, rec.fn_name
+            ),
+        )
+        .with_details(json!({
+            "fn_name": rec.fn_name,
+            "out_bytes": args.out_bytes,
+            "required_out_bytes": required_out_bytes,
+        })));
+    }
+
+    // Precondition 4: Non-wrapping addresses (`rdi + rdx_len`, `rsi + out_bytes`, `rsp - stack_bytes`)
+    let in_end = args.rdi.checked_add(args.rdx_len).ok_or_else(|| {
+        RefinementError::new(
+            "E_CALL_PRECOND_WRAP",
+            format!(
+                "input buffer range [0x{:x}, 0x{:x} + {}) wraps 64-bit address space",
+                args.rdi, args.rdi, args.rdx_len
+            ),
+        )
+        .with_details(json!({
+            "buffer": "input_rdi",
+            "rdi_str": args.rdi.to_string(),
+            "rdx_len_str": args.rdx_len.to_string(),
+        }))
+    })?;
+    let out_end = args.rsi.checked_add(args.out_bytes).ok_or_else(|| {
+        RefinementError::new(
+            "E_CALL_PRECOND_WRAP",
+            format!(
+                "output buffer range [0x{:x}, 0x{:x} + {}) wraps 64-bit address space",
+                args.rsi, args.rsi, args.out_bytes
+            ),
+        )
+        .with_details(json!({
+            "buffer": "output_rsi",
+            "rsi_str": args.rsi.to_string(),
+            "out_bytes_str": args.out_bytes.to_string(),
+        }))
+    })?;
+    let stack_lo = args.rsp.checked_sub(args.stack_bytes).ok_or_else(|| {
+        RefinementError::new(
+            "E_CALL_PRECOND_WRAP",
+            format!(
+                "stack arena [0x{:x} - {}, 0x{:x}) underflows 64-bit address space",
+                args.rsp, args.stack_bytes, args.rsp
+            ),
+        )
+        .with_details(json!({
+            "buffer": "stack_rsp",
+            "rsp_str": args.rsp.to_string(),
+            "stack_bytes_str": args.stack_bytes.to_string(),
+        }))
+    })?;
+
+    // Precondition 5a: Disjointness between input `[rdi, rdi+rdx_len)` and output `[rsi, rsi+out_bytes)`
+    if half_open_ranges_overlap(args.rdi, in_end, args.rsi, out_end) {
+        return Err(RefinementError::new(
+            "E_CALL_PRECOND_ALIASING",
+            format!(
+                "input buffer [0x{:x}, 0x{:x}) aliases output buffer [0x{:x}, 0x{:x})",
+                args.rdi, in_end, args.rsi, out_end
+            ),
+        )
+        .with_details(json!({
+            "input_lo_str": args.rdi.to_string(),
+            "input_hi_str": in_end.to_string(),
+            "output_lo_str": args.rsi.to_string(),
+            "output_hi_str": out_end.to_string(),
+        })));
+    }
+
+    // Precondition 5b: Disjointness between stack arena `[rsp-stack_bytes, rsp)` and BOTH buffers
+    if half_open_ranges_overlap(stack_lo, args.rsp, args.rdi, in_end) {
+        return Err(RefinementError::new(
+            "E_CALL_PRECOND_STACK_OVERLAP",
+            format!(
+                "stack arena [0x{:x}, 0x{:x}) overlaps input buffer [0x{:x}, 0x{:x})",
+                stack_lo, args.rsp, args.rdi, in_end
+            ),
+        )
+        .with_details(json!({
+            "stack_lo_str": stack_lo.to_string(),
+            "stack_hi_str": args.rsp.to_string(),
+            "conflicting_buffer": "input_rdi",
+        })));
+    }
+    if half_open_ranges_overlap(stack_lo, args.rsp, args.rsi, out_end) {
+        return Err(RefinementError::new(
+            "E_CALL_PRECOND_STACK_OVERLAP",
+            format!(
+                "stack arena [0x{:x}, 0x{:x}) overlaps output buffer [0x{:x}, 0x{:x})",
+                stack_lo, args.rsp, args.rsi, out_end
+            ),
+        )
+        .with_details(json!({
+            "stack_lo_str": stack_lo.to_string(),
+            "stack_hi_str": args.rsp.to_string(),
+            "conflicting_buffer": "output_rsi",
+        })));
+    }
+
+    let rel_op = rec
+        .proof_scope
+        .as_ref()
+        .map(ProofScope::format_relation_op)
+        .unwrap_or_else(|| "⊑".to_string());
+    Ok(json!({
+        "status": "ok",
+        "verified": true,
+        "call_admitted": true,
+        "direction": rec.direction,
+        "store_blake3": store.store_blake3,
+        "record_blake3": rec.record_blake3,
+        "stmt_blake3": rec.stmt_blake3,
+        "target_ref_hash": rec.target_ref_hash,
+        "impl_fast_hash": rec.impl_fast_hash,
+        "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
+        "proof_scope": rec.proof_scope,
+        "max_admissible_len_str": rec.proof_scope.as_ref().and_then(ProofScope::max_admissible_len_str),
+        "preconditions_verified": {
+            "record_store_blake3_integrity": true,
+            "exact_u64_length_scope": true,
+            "out_bytes_footprint": true,
+            "non_wrapping_addresses": true,
+            "pairwise_disjoint_buffers_and_stack": true,
+        },
+        "call_contract": {
+            "rdi_str": args.rdi.to_string(),
+            "in_end_str": in_end.to_string(),
+            "rsi_str": args.rsi.to_string(),
+            "out_end_str": out_end.to_string(),
+            "rdx_len_str": args.rdx_len.to_string(),
+            "out_bytes_str": args.out_bytes.to_string(),
+            "required_out_bytes_str": required_out_bytes.to_string(),
+            "rsp_str": args.rsp.to_string(),
+            "stack_lo_str": stack_lo.to_string(),
+            "stack_bytes_str": args.stack_bytes.to_string(),
+        },
         "record": rec,
     }))
 }
@@ -1631,6 +2013,8 @@ mod tests {
             assurance_tier: None,
             pcc_proof_cache_key: None,
             proof_scope: None,
+            stmt_blake3: None,
+            required_out_bytes: None,
             record_blake3: String::new(),
         };
         rec.record_blake3 = compute_record_blake3(&rec);
@@ -1917,5 +2301,205 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
         .unwrap();
         assert_eq!(rerun["total_changes"], 0);
         assert_eq!(rerun["idempotent_noop"], true);
+    }
+
+    #[test]
+    fn proof_scope_exact_u64_string_and_resolve_and_check_call_5_preconditions() {
+        // 1. Exact decimal string serialization avoids JS Float64 rounding (2^62 - 1 -> 2^62)
+        let scope = ProofScope::default_unbounded();
+        let serialized = serde_json::to_value(&scope).unwrap();
+        assert_eq!(serialized["kind"], "unbounded");
+        assert_eq!(
+            serialized["max_admissible_len_str"],
+            "4611686018427387903"
+        );
+        let roundtrip: ProofScope = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtrip, scope);
+
+        // Mismatched float64-rounded u64 vs string MUST fail deserialization!
+        let bad_scope_json = json!({
+            "kind": "unbounded",
+            "max_admissible_len": 4611686018427387904u64,
+            "max_admissible_len_str": "4611686018427387903"
+        });
+        assert!(serde_json::from_value::<ProofScope>(bad_scope_json).is_err());
+
+        // 2. Build store with Bounded + Unbounded records (with stmt_blake3 & required_out_bytes)
+        let tmp = TempDirGuard::new("noble_call_contract_unit").unwrap();
+        let h_ref_u = "5".repeat(64);
+        let h_fast_u = "6".repeat(64);
+        let h_ref_b = "7".repeat(64);
+        let h_fast_b = "8".repeat(64);
+        let stmt_h = "9".repeat(64);
+
+        let mut rec_u = sample_scoped_record(&h_ref_u, &h_fast_u, ProofScope::default_unbounded());
+        rec_u.stmt_blake3 = Some(stmt_h.clone());
+        rec_u.required_out_bytes = Some(16);
+        rec_u.record_blake3 = compute_record_blake3(&rec_u);
+
+        let mut rec_b = sample_scoped_record(
+            &h_ref_b,
+            &h_fast_b,
+            ProofScope::Bounded {
+                lengths: vec![0, 1, 2, 4],
+            },
+        );
+        rec_b.stmt_blake3 = Some(stmt_h.clone());
+        rec_b.required_out_bytes = Some(8);
+        rec_b.record_blake3 = compute_record_blake3(&rec_b);
+
+        let store_path = write_sample_store(&tmp.path, vec![rec_u, rec_b]);
+
+        // Valid call at exact boundary rdx_len = 2^62 - 1 (4611686018427387903) MUST pass!
+        let ok_max = resolve_and_check_call(&ResolveAndCheckCallArgs {
+            store_path: store_path.clone(),
+            target_hash: h_ref_u.clone(),
+            pin: Some(h_fast_u.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            rdi: 0x1000_0000,
+            rsi: 0x5000_0000_0000_0000,
+            rdx_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+            out_bytes: 16,
+            required_out_bytes: None,
+            rsp: 0x7fff_ffff_0000_0000,
+            stack_bytes: DEFAULT_CALL_STACK_BYTES,
+            expected_stmt_blake3: Some(stmt_h.clone()),
+            expected_store_blake3: None,
+        })
+        .unwrap();
+        assert_eq!(ok_max["call_admitted"], true);
+        assert_eq!(ok_max["max_admissible_len_str"], "4611686018427387903");
+        assert_eq!(ok_max["call_contract"]["rdx_len_str"], "4611686018427387903");
+
+        // Precondition 2: rdx_len = 2^62 (4611686018427387904) MUST fail with E_REFINEMENT_SCOPE_EXCEEDED!
+        let err_2_62 = resolve_and_check_call(&ResolveAndCheckCallArgs {
+            store_path: store_path.clone(),
+            target_hash: h_ref_u.clone(),
+            pin: Some(h_fast_u.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            rdi: 0x1000_0000,
+            rsi: 0x5000_0000_0000_0000,
+            rdx_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN + 1,
+            out_bytes: 16,
+            required_out_bytes: None,
+            rsp: 0x7fff_ffff_0000_0000,
+            stack_bytes: DEFAULT_CALL_STACK_BYTES,
+            expected_stmt_blake3: None,
+            expected_store_blake3: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_2_62.code, "E_REFINEMENT_SCOPE_EXCEEDED");
+
+        // Precondition 3: out_bytes < required_out_bytes (8 < 16) -> E_CALL_PRECOND_OUT_BYTES
+        let err_out = resolve_and_check_call(&ResolveAndCheckCallArgs {
+            store_path: store_path.clone(),
+            target_hash: h_ref_u.clone(),
+            pin: Some(h_fast_u.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            rdi: 0x1000_0000,
+            rsi: 0x2000_0000,
+            rdx_len: 1024,
+            out_bytes: 8,
+            required_out_bytes: None,
+            rsp: 0x7fff_0000,
+            stack_bytes: 4096,
+            expected_stmt_blake3: None,
+            expected_store_blake3: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_out.code, "E_CALL_PRECOND_OUT_BYTES");
+
+        // Precondition 4: address wrap (rdi + rdx_len overflows u64) -> E_CALL_PRECOND_WRAP
+        let err_wrap = resolve_and_check_call(&ResolveAndCheckCallArgs {
+            store_path: store_path.clone(),
+            target_hash: h_ref_u.clone(),
+            pin: Some(h_fast_u.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            rdi: u64::MAX - 10,
+            rsi: 0x2000_0000,
+            rdx_len: 64,
+            out_bytes: 16,
+            required_out_bytes: None,
+            rsp: 0x7fff_0000,
+            stack_bytes: 4096,
+            expected_stmt_blake3: None,
+            expected_store_blake3: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_wrap.code, "E_CALL_PRECOND_WRAP");
+
+        // Precondition 5a: rdi/rsi aliasing -> E_CALL_PRECOND_ALIASING
+        let err_alias = resolve_and_check_call(&ResolveAndCheckCallArgs {
+            store_path: store_path.clone(),
+            target_hash: h_ref_u.clone(),
+            pin: Some(h_fast_u.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            rdi: 0x1000_0000,
+            rsi: 0x1000_0100,
+            rdx_len: 1024,
+            out_bytes: 16,
+            required_out_bytes: None,
+            rsp: 0x7fff_0000,
+            stack_bytes: 4096,
+            expected_stmt_blake3: None,
+            expected_store_blake3: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_alias.code, "E_CALL_PRECOND_ALIASING");
+
+        // Precondition 5b: stack overlaps output buffer -> E_CALL_PRECOND_STACK_OVERLAP
+        let err_stk = resolve_and_check_call(&ResolveAndCheckCallArgs {
+            store_path: store_path.clone(),
+            target_hash: h_ref_u.clone(),
+            pin: Some(h_fast_u.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            rdi: 0x1000_0000,
+            rsi: 0x7fff_f800,
+            rdx_len: 1024,
+            out_bytes: 16,
+            required_out_bytes: None,
+            rsp: 0x8000_0000,
+            stack_bytes: 4096,
+            expected_stmt_blake3: None,
+            expected_store_blake3: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_stk.code, "E_CALL_PRECOND_STACK_OVERLAP");
+
+        // Precondition 1: hand-editing Bounded -> Unbounded in store JSON MUST fail with E_REFINEMENT_TAMPERED!
+        let mut raw_store = std::fs::read_to_string(&store_path).unwrap();
+        let needle = "\"kind\": \"bounded\"";
+        assert!(raw_store.contains(needle));
+        raw_store = raw_store.replacen(
+            "\"kind\": \"bounded\",\n        \"lengths\": [\n          0,\n          1,\n          2,\n          4\n        ]",
+            "\"kind\": \"unbounded\",\n        \"max_admissible_len\": 4611686018427387903,\n        \"max_admissible_len_str\": \"4611686018427387903\"",
+            1,
+        );
+        let forged_store = tmp.path.join("forged_unbounded.json");
+        std::fs::write(&forged_store, raw_store).unwrap();
+        let err_tamper = resolve_and_check_call(&ResolveAndCheckCallArgs {
+            store_path: forged_store,
+            target_hash: h_ref_b,
+            pin: Some(h_fast_b),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            rdi: 0x1000_0000,
+            rsi: 0x2000_0000,
+            rdx_len: 1_048_576,
+            out_bytes: 16,
+            required_out_bytes: None,
+            rsp: 0x7fff_0000,
+            stack_bytes: 4096,
+            expected_stmt_blake3: None,
+            expected_store_blake3: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_tamper.code, "E_REFINEMENT_TAMPERED");
     }
 }
