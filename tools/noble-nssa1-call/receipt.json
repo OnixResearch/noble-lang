@@ -1,6 +1,6 @@
 {
   "schema": "noble-nssa1-call-compiler-e2e-receipt/v1",
-  "generated_at_utc": "2026-12-01T20:36:10.728Z",
+  "generated_at_utc": "2026-12-01T20:38:47.079Z",
   "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
   "status": "PASS_FULL_E2E_LEAN_NANODA_ZEN5",
   "compiled_programs": {
@@ -207,20 +207,20 @@
     "tampered_call_rel32_lean_rejected": true,
     "scaling_summary": {
       "scale_512b_bytes": 512,
-      "scale_512b_nanoda_ms": 1873.7,
+      "scale_512b_nanoda_ms": 1913.2,
       "scale_2kb_bytes": 2108,
-      "scale_2kb_nanoda_ms": 2112.3,
+      "scale_2kb_nanoda_ms": 2022.9,
       "scale_4kb_bytes": 4155,
-      "scale_4kb_nanoda_ms": 2361.5,
+      "scale_4kb_nanoda_ms": 2357.9,
       "ratio_4kb_over_512b_bytes": 8.12,
-      "ratio_4kb_over_512b_nanoda": 1.26
+      "ratio_4kb_over_512b_nanoda": 1.23
     },
     "per_program": {
       "kv_lookup_caller": {
         "caller_len": 1047,
-        "lean_ms": 1233.1,
-        "leanexport_ms": 1358.6,
-        "nanoda_8mb_ms": 1997,
+        "lean_ms": 1229.7,
+        "leanexport_ms": 1300.3,
+        "nanoda_8mb_ms": 2028.2,
         "axioms": [
           "propext",
           "Classical.choice",
@@ -231,9 +231,9 @@
       },
       "net_hdr_validate_2kb": {
         "caller_len": 7939,
-        "lean_ms": 4406.8,
-        "leanexport_ms": 1360,
-        "nanoda_8mb_ms": 2674.2,
+        "lean_ms": 4399.7,
+        "leanexport_ms": 1397.1,
+        "nanoda_8mb_ms": 2773.2,
         "axioms": [
           "propext",
           "Classical.choice",
@@ -244,9 +244,9 @@
       },
       "scale_512b": {
         "caller_len": 512,
-        "lean_ms": 969.1,
-        "leanexport_ms": 1358.5,
-        "nanoda_8mb_ms": 1873.7,
+        "lean_ms": 952.4,
+        "leanexport_ms": 1367.2,
+        "nanoda_8mb_ms": 1913.2,
         "axioms": [
           "propext",
           "Classical.choice",
@@ -257,9 +257,9 @@
       },
       "scale_2kb": {
         "caller_len": 2108,
-        "lean_ms": 1650.6,
-        "leanexport_ms": 1391.1,
-        "nanoda_8mb_ms": 2112.3,
+        "lean_ms": 1652.1,
+        "leanexport_ms": 1295,
+        "nanoda_8mb_ms": 2022.9,
         "axioms": [
           "propext",
           "Classical.choice",
@@ -270,9 +270,9 @@
       },
       "scale_4kb": {
         "caller_len": 4155,
-        "lean_ms": 2742.2,
-        "leanexport_ms": 1359.5,
-        "nanoda_8mb_ms": 2361.5,
+        "lean_ms": 2647.5,
+        "leanexport_ms": 1339.2,
+        "nanoda_8mb_ms": 2357.9,
         "axioms": [
           "propext",
           "Classical.choice",
