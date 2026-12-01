@@ -2,8 +2,8 @@
   "schema": "noble-hw50-auto-avx2-checked-exec/v1",
   "milestone": "GPU-HW-50B",
   "status": "PASS",
-  "generated_at_utc": "2026-12-01T05:47:09.672Z",
-  "elapsed_ms": 291112,
+  "generated_at_utc": "2026-12-01T05:54:09.773Z",
+  "elapsed_ms": 291380,
   "host": {
     "arch": "x64",
     "cpus": 32,
@@ -72,8 +72,8 @@
         },
         "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
         "libleanshared_sha256": "efef27df56f2197139afe12f1a2b63913a05f1aba81ce88824c44100431ed8c4",
-        "prove_lean_ms": 956,
-        "verify_lean_ms": 925,
+        "prove_lean_ms": 986,
+        "verify_lean_ms": 955,
         "axioms": [
           "propext",
           "Classical.choice",
@@ -113,8 +113,8 @@
         },
         "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
         "libleanshared_sha256": "efef27df56f2197139afe12f1a2b63913a05f1aba81ce88824c44100431ed8c4",
-        "prove_lean_ms": 906,
-        "verify_lean_ms": 915,
+        "prove_lean_ms": 895,
+        "verify_lean_ms": 935,
         "axioms": [
           "propext",
           "Classical.choice",
@@ -156,8 +156,8 @@
         },
         "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
         "libleanshared_sha256": "efef27df56f2197139afe12f1a2b63913a05f1aba81ce88824c44100431ed8c4",
-        "prove_lean_ms": 916,
-        "verify_lean_ms": 916,
+        "prove_lean_ms": 915,
+        "verify_lean_ms": 935,
         "axioms": [
           "propext",
           "Classical.choice",
@@ -180,10 +180,10 @@
       "executed": true,
       "error_code": "OK",
       "ret": "1802",
-      "live_rsp": "0x7fffffff5b30",
+      "live_rsp": "0x7fffffff5b80",
       "cpuid_avx2_popcnt_ok": true,
-      "single_call_us": 8.877,
-      "median_trampoline_overhead_us": 2.544
+      "single_call_us": 8.596,
+      "median_trampoline_overhead_us": 2.514
     },
     "all_5_astra_attacks_rejected_unexecuted": true,
     "attacks": {
@@ -206,8 +206,8 @@
         "ok": false,
         "executed": false,
         "error_code": "E_CALL_PRECOND_STACK_OVERLAP",
-        "stack_buf_addr": "0x7fffffff7430",
-        "live_rsp": "0x7fffffff5b30"
+        "stack_buf_addr": "0x7fffffff7480",
+        "live_rsp": "0x7fffffff5b80"
       },
       "attack_5a_tampered_libleanshared_so": {
         "rejected": true,
@@ -468,48 +468,48 @@
         "oracle_expected_count": "1802",
         "contenders": {
           "C1_noble_scalar_base": {
-            "median_ms": 0.004315,
-            "iqr_ms": 0.000044,
+            "median_ms": 0.004294,
+            "iqr_ms": 0.000007,
             "throughput_gb_s": 0.95,
             "ret": "1802",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C2_noble_scalar_ai_bitmask": {
-            "median_ms": 0.001649,
-            "iqr_ms": 0.000015,
-            "throughput_gb_s": 2.48,
+            "median_ms": 0.001641,
+            "iqr_ms": 0.000004,
+            "throughput_gb_s": 2.5,
             "ret": "1802",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C3a_clang_idiomatic": {
-            "median_ms": 0.000699,
-            "iqr_ms": 0.000008,
-            "throughput_gb_s": 5.86,
+            "median_ms": 0.00072,
+            "iqr_ms": 0.00001,
+            "throughput_gb_s": 5.69,
             "ret": "1802",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C3b_clang_autovec": {
-            "median_ms": 0.000189,
+            "median_ms": 0.000188,
             "iqr_ms": 0.000002,
-            "throughput_gb_s": 21.67,
+            "throughput_gb_s": 21.75,
             "ret": "1802",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C4a_hand_avx2_c": {
-            "median_ms": 0.000084,
-            "iqr_ms": 0,
-            "throughput_gb_s": 48.94,
+            "median_ms": 0.000083,
+            "iqr_ms": 0.000005,
+            "throughput_gb_s": 49.17,
             "ret": "1802",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C4b_hand_avx512_c": {
             "median_ms": 0.000027,
-            "iqr_ms": 0,
+            "iqr_ms": 0.000002,
             "throughput_gb_s": 152.27,
             "ret": "1802",
             "guards_intact": true,
@@ -517,7 +517,7 @@
           },
           "C5_noble_compiled_proved_avx2": {
             "median_ms": 0.000051,
-            "iqr_ms": 0.000001,
+            "iqr_ms": 0.000002,
             "throughput_gb_s": 79.53,
             "ret": "1802",
             "guards_intact": true,
@@ -526,51 +526,51 @@
         },
         "paired_comparisons_with_ci95": {
           "C5_vs_C1_scalar_base": {
-            "median_speedup": 83.7922,
-            "geomean_paired_speedup": 82.6793,
+            "median_speedup": 83.3767,
+            "geomean_paired_speedup": 83.2838,
             "paired_speedup_ci95": [
-              80.0857,
-              85.3568
+              82.5502,
+              84.0239
             ]
           },
           "C5_vs_C2_scalar_ai": {
-            "median_speedup": 32.0155,
-            "geomean_paired_speedup": 31.3514,
+            "median_speedup": 31.8563,
+            "geomean_paired_speedup": 31.6731,
             "paired_speedup_ci95": [
-              30.4984,
-              32.2283
+              31.4507,
+              31.8971
             ]
           },
           "C5_vs_C3a_clang_idiomatic": {
-            "median_speedup": 13.5689,
-            "geomean_paired_speedup": 13.2501,
+            "median_speedup": 13.9786,
+            "geomean_paired_speedup": 13.7703,
             "paired_speedup_ci95": [
-              12.9001,
-              13.6096
+              13.6425,
+              13.8993
             ]
           },
           "C5_vs_C3b_clang_autovec": {
-            "median_speedup": 3.6699,
-            "geomean_paired_speedup": 3.5881,
+            "median_speedup": 3.6563,
+            "geomean_paired_speedup": 3.6313,
             "paired_speedup_ci95": [
-              3.4913,
-              3.6875
+              3.6033,
+              3.6595
             ]
           },
           "C5_vs_C4a_hand_avx2_c": {
-            "median_speedup": 1.6252,
-            "geomean_paired_speedup": 1.5993,
+            "median_speedup": 1.6175,
+            "geomean_paired_speedup": 1.6339,
             "paired_speedup_ci95": [
-              1.5542,
-              1.6457
+              1.6105,
+              1.6577
             ]
           },
           "C5_vs_C4b_hand_avx512_c": {
             "median_speedup": 0.5223,
-            "geomean_paired_speedup": 0.5164,
+            "geomean_paired_speedup": 0.5208,
             "paired_speedup_ci95": [
-              0.497,
-              0.5364
+              0.5171,
+              0.5246
             ]
           }
         }
@@ -584,57 +584,57 @@
         "oracle_expected_count": "118370",
         "contenders": {
           "C1_noble_scalar_base": {
-            "median_ms": 0.275493,
-            "iqr_ms": 0.002801,
+            "median_ms": 0.275096,
+            "iqr_ms": 0.001463,
             "throughput_gb_s": 0.95,
             "ret": "118370",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C2_noble_scalar_ai_bitmask": {
-            "median_ms": 0.105261,
-            "iqr_ms": 0.001093,
-            "throughput_gb_s": 2.49,
+            "median_ms": 0.10492,
+            "iqr_ms": 0.001078,
+            "throughput_gb_s": 2.5,
             "ret": "118370",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C3a_clang_idiomatic": {
-            "median_ms": 0.046231,
-            "iqr_ms": 0.001376,
-            "throughput_gb_s": 5.67,
+            "median_ms": 0.044388,
+            "iqr_ms": 0.000251,
+            "throughput_gb_s": 5.91,
             "ret": "118370",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C3b_clang_autovec": {
-            "median_ms": 0.012068,
-            "iqr_ms": 0.000122,
-            "throughput_gb_s": 21.72,
+            "median_ms": 0.012097,
+            "iqr_ms": 0.000082,
+            "throughput_gb_s": 21.67,
             "ret": "118370",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C4a_hand_avx2_c": {
-            "median_ms": 0.004972,
-            "iqr_ms": 0.000052,
-            "throughput_gb_s": 52.73,
+            "median_ms": 0.004941,
+            "iqr_ms": 0.000057,
+            "throughput_gb_s": 53.05,
             "ret": "118370",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C4b_hand_avx512_c": {
-            "median_ms": 0.001701,
-            "iqr_ms": 0.000052,
-            "throughput_gb_s": 154.14,
+            "median_ms": 0.001693,
+            "iqr_ms": 0.00002,
+            "throughput_gb_s": 154.79,
             "ret": "118370",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C5_noble_compiled_proved_avx2": {
-            "median_ms": 0.003286,
-            "iqr_ms": 0.00005,
-            "throughput_gb_s": 79.76,
+            "median_ms": 0.003296,
+            "iqr_ms": 0.000052,
+            "throughput_gb_s": 79.53,
             "ret": "118370",
             "guards_intact": true,
             "oracle_exact": true
@@ -642,51 +642,51 @@
         },
         "paired_comparisons_with_ci95": {
           "C5_vs_C1_scalar_base": {
-            "median_speedup": 83.8256,
-            "geomean_paired_speedup": 83.7576,
+            "median_speedup": 83.4637,
+            "geomean_paired_speedup": 80.8951,
             "paired_speedup_ci95": [
-              83.2516,
-              84.2666
+              77.0486,
+              84.9336
             ]
           },
           "C5_vs_C2_scalar_ai": {
-            "median_speedup": 32.0283,
-            "geomean_paired_speedup": 32.1138,
+            "median_speedup": 31.8327,
+            "geomean_paired_speedup": 30.8632,
             "paired_speedup_ci95": [
-              31.9149,
-              32.3138
+              29.297,
+              32.5131
             ]
           },
           "C5_vs_C3a_clang_idiomatic": {
-            "median_speedup": 14.0669,
-            "geomean_paired_speedup": 13.8821,
+            "median_speedup": 13.4671,
+            "geomean_paired_speedup": 12.7558,
             "paired_speedup_ci95": [
-              13.7132,
-              14.0531
+              12.0533,
+              13.4992
             ]
           },
           "C5_vs_C3b_clang_autovec": {
-            "median_speedup": 3.6721,
-            "geomean_paired_speedup": 3.6781,
+            "median_speedup": 3.6702,
+            "geomean_paired_speedup": 3.4354,
             "paired_speedup_ci95": [
-              3.6587,
-              3.6977
+              3.2228,
+              3.662
             ]
           },
           "C5_vs_C4a_hand_avx2_c": {
-            "median_speedup": 1.5128,
-            "geomean_paired_speedup": 1.5131,
+            "median_speedup": 1.4991,
+            "geomean_paired_speedup": 1.4666,
             "paired_speedup_ci95": [
-              1.5043,
-              1.522
+              1.4204,
+              1.5144
             ]
           },
           "C5_vs_C4b_hand_avx512_c": {
-            "median_speedup": 0.5175,
-            "geomean_paired_speedup": 0.5232,
+            "median_speedup": 0.5138,
+            "geomean_paired_speedup": 0.5075,
             "paired_speedup_ci95": [
-              0.5133,
-              0.5333
+              0.4926,
+              0.5229
             ]
           }
         }
@@ -700,57 +700,57 @@
         "oracle_expected_count": "473739",
         "contenders": {
           "C1_noble_scalar_base": {
-            "median_ms": 1.098328,
-            "iqr_ms": 0.001161,
+            "median_ms": 1.099372,
+            "iqr_ms": 0.005079,
             "throughput_gb_s": 0.95,
             "ret": "473739",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C2_noble_scalar_ai_bitmask": {
-            "median_ms": 0.419427,
-            "iqr_ms": 0.000887,
+            "median_ms": 0.419681,
+            "iqr_ms": 0.003379,
             "throughput_gb_s": 2.5,
             "ret": "473739",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C3a_clang_idiomatic": {
-            "median_ms": 0.17698,
-            "iqr_ms": 0.000734,
-            "throughput_gb_s": 5.92,
+            "median_ms": 0.176849,
+            "iqr_ms": 0.001171,
+            "throughput_gb_s": 5.93,
             "ret": "473739",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C3b_clang_autovec": {
-            "median_ms": 0.048333,
-            "iqr_ms": 0.000332,
-            "throughput_gb_s": 21.7,
+            "median_ms": 0.048434,
+            "iqr_ms": 0.000499,
+            "throughput_gb_s": 21.65,
             "ret": "473739",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C4a_hand_avx2_c": {
-            "median_ms": 0.019734,
-            "iqr_ms": 0.000094,
-            "throughput_gb_s": 53.14,
+            "median_ms": 0.019725,
+            "iqr_ms": 0.000251,
+            "throughput_gb_s": 53.16,
             "ret": "473739",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C4b_hand_avx512_c": {
-            "median_ms": 0.007525,
-            "iqr_ms": 0.000126,
-            "throughput_gb_s": 139.34,
+            "median_ms": 0.007761,
+            "iqr_ms": 0.000162,
+            "throughput_gb_s": 135.11,
             "ret": "473739",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C5_noble_compiled_proved_avx2": {
-            "median_ms": 0.013373,
-            "iqr_ms": 0.000169,
-            "throughput_gb_s": 78.41,
+            "median_ms": 0.013498,
+            "iqr_ms": 0.000279,
+            "throughput_gb_s": 77.68,
             "ret": "473739",
             "guards_intact": true,
             "oracle_exact": true
@@ -758,51 +758,51 @@
         },
         "paired_comparisons_with_ci95": {
           "C5_vs_C1_scalar_base": {
-            "median_speedup": 82.1272,
-            "geomean_paired_speedup": 82.2275,
+            "median_speedup": 81.4464,
+            "geomean_paired_speedup": 81.5118,
             "paired_speedup_ci95": [
-              81.5473,
-              82.9134
+              80.8224,
+              82.2072
             ]
           },
           "C5_vs_C2_scalar_ai": {
-            "median_speedup": 31.3626,
-            "geomean_paired_speedup": 31.5505,
+            "median_speedup": 31.0919,
+            "geomean_paired_speedup": 31.0408,
             "paired_speedup_ci95": [
-              31.1566,
-              31.9495
+              30.7742,
+              31.3097
             ]
           },
           "C5_vs_C3a_clang_idiomatic": {
-            "median_speedup": 13.2336,
-            "geomean_paired_speedup": 13.3216,
+            "median_speedup": 13.1017,
+            "geomean_paired_speedup": 12.7897,
             "paired_speedup_ci95": [
-              13.1676,
-              13.4775
+              12.4686,
+              13.1191
             ]
           },
           "C5_vs_C3b_clang_autovec": {
-            "median_speedup": 3.6141,
-            "geomean_paired_speedup": 3.5121,
+            "median_speedup": 3.5882,
+            "geomean_paired_speedup": 3.4041,
             "paired_speedup_ci95": [
-              3.3766,
-              3.653
+              3.2324,
+              3.5848
             ]
           },
           "C5_vs_C4a_hand_avx2_c": {
-            "median_speedup": 1.4756,
-            "geomean_paired_speedup": 1.4729,
+            "median_speedup": 1.4613,
+            "geomean_paired_speedup": 1.4659,
             "paired_speedup_ci95": [
-              1.4673,
-              1.4785
+              1.4432,
+              1.4889
             ]
           },
           "C5_vs_C4b_hand_avx512_c": {
-            "median_speedup": 0.5627,
-            "geomean_paired_speedup": 0.5641,
+            "median_speedup": 0.575,
+            "geomean_paired_speedup": 0.587,
             "paired_speedup_ci95": [
-              0.5608,
-              0.5673
+              0.5613,
+              0.6139
             ]
           }
         }
@@ -816,57 +816,57 @@
         "oracle_expected_count": "7570408",
         "contenders": {
           "C1_noble_scalar_base": {
-            "median_ms": 17.651904,
-            "iqr_ms": 0.21201,
+            "median_ms": 17.707506,
+            "iqr_ms": 0.13037,
             "throughput_gb_s": 0.95,
             "ret": "7570408",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C2_noble_scalar_ai_bitmask": {
-            "median_ms": 6.769433,
-            "iqr_ms": 0.045691,
-            "throughput_gb_s": 2.48,
+            "median_ms": 6.797981,
+            "iqr_ms": 0.064288,
+            "throughput_gb_s": 2.47,
             "ret": "7570408",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C3a_clang_idiomatic": {
-            "median_ms": 2.866561,
-            "iqr_ms": 0.01449,
-            "throughput_gb_s": 5.85,
+            "median_ms": 2.878368,
+            "iqr_ms": 0.026585,
+            "throughput_gb_s": 5.83,
             "ret": "7570408",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C3b_clang_autovec": {
-            "median_ms": 0.790883,
-            "iqr_ms": 0.010106,
-            "throughput_gb_s": 21.21,
+            "median_ms": 0.800484,
+            "iqr_ms": 0.010545,
+            "throughput_gb_s": 20.96,
             "ret": "7570408",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C4a_hand_avx2_c": {
-            "median_ms": 0.332609,
-            "iqr_ms": 0.004796,
-            "throughput_gb_s": 50.44,
+            "median_ms": 0.338214,
+            "iqr_ms": 0.005303,
+            "throughput_gb_s": 49.61,
             "ret": "7570408",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C4b_hand_avx512_c": {
-            "median_ms": 0.158072,
-            "iqr_ms": 0.028266,
-            "throughput_gb_s": 106.14,
+            "median_ms": 0.15843,
+            "iqr_ms": 0.017633,
+            "throughput_gb_s": 105.9,
             "ret": "7570408",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C5_noble_compiled_proved_avx2": {
-            "median_ms": 0.230903,
-            "iqr_ms": 0.002617,
-            "throughput_gb_s": 72.66,
+            "median_ms": 0.233894,
+            "iqr_ms": 0.007346,
+            "throughput_gb_s": 71.73,
             "ret": "7570408",
             "guards_intact": true,
             "oracle_exact": true
@@ -874,51 +874,51 @@
         },
         "paired_comparisons_with_ci95": {
           "C5_vs_C1_scalar_base": {
-            "median_speedup": 76.4473,
-            "geomean_paired_speedup": 75.9538,
+            "median_speedup": 75.7075,
+            "geomean_paired_speedup": 74.3443,
             "paired_speedup_ci95": [
-              73.921,
-              78.0425
+              72.5002,
+              76.2354
             ]
           },
           "C5_vs_C2_scalar_ai": {
-            "median_speedup": 29.3172,
-            "geomean_paired_speedup": 28.9501,
+            "median_speedup": 29.0644,
+            "geomean_paired_speedup": 28.4379,
             "paired_speedup_ci95": [
-              28.2069,
-              29.713
+              27.7119,
+              29.1829
             ]
           },
           "C5_vs_C3a_clang_idiomatic": {
-            "median_speedup": 12.4146,
-            "geomean_paired_speedup": 12.2644,
+            "median_speedup": 12.3063,
+            "geomean_paired_speedup": 11.9255,
             "paired_speedup_ci95": [
-              11.9576,
-              12.579
+              11.6151,
+              12.2442
             ]
           },
           "C5_vs_C3b_clang_autovec": {
-            "median_speedup": 3.4252,
-            "geomean_paired_speedup": 3.3407,
+            "median_speedup": 3.4224,
+            "geomean_paired_speedup": 3.2766,
             "paired_speedup_ci95": [
-              3.2376,
-              3.4471
+              3.1595,
+              3.3981
             ]
           },
           "C5_vs_C4a_hand_avx2_c": {
-            "median_speedup": 1.4405,
-            "geomean_paired_speedup": 1.4304,
+            "median_speedup": 1.446,
+            "geomean_paired_speedup": 1.4266,
             "paired_speedup_ci95": [
-              1.4099,
-              1.4512
+              1.4027,
+              1.4509
             ]
           },
           "C5_vs_C4b_hand_avx512_c": {
-            "median_speedup": 0.6846,
-            "geomean_paired_speedup": 0.6624,
+            "median_speedup": 0.6774,
+            "geomean_paired_speedup": 0.7031,
             "paired_speedup_ci95": [
-              0.6216,
-              0.7059
+              0.6705,
+              0.7373
             ]
           }
         }
@@ -932,57 +932,57 @@
         "oracle_expected_count": "30289064",
         "contenders": {
           "C1_noble_scalar_base": {
-            "median_ms": 70.516095,
-            "iqr_ms": 0.311705,
+            "median_ms": 70.862385,
+            "iqr_ms": 0.605185,
             "throughput_gb_s": 0.95,
             "ret": "30289064",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C2_noble_scalar_ai_bitmask": {
-            "median_ms": 26.972023,
-            "iqr_ms": 0.187021,
-            "throughput_gb_s": 2.49,
+            "median_ms": 27.123507,
+            "iqr_ms": 0.201087,
+            "throughput_gb_s": 2.47,
             "ret": "30289064",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C3a_clang_idiomatic": {
-            "median_ms": 11.403947,
-            "iqr_ms": 0.432542,
-            "throughput_gb_s": 5.88,
+            "median_ms": 11.59234,
+            "iqr_ms": 0.303188,
+            "throughput_gb_s": 5.79,
             "ret": "30289064",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C3b_clang_autovec": {
-            "median_ms": 3.179002,
-            "iqr_ms": 0.01636,
-            "throughput_gb_s": 21.11,
+            "median_ms": 3.189822,
+            "iqr_ms": 0.028623,
+            "throughput_gb_s": 21.04,
             "ret": "30289064",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C4a_hand_avx2_c": {
-            "median_ms": 1.653381,
-            "iqr_ms": 0.120526,
-            "throughput_gb_s": 40.59,
+            "median_ms": 1.680271,
+            "iqr_ms": 0.08458,
+            "throughput_gb_s": 39.94,
             "ret": "30289064",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C4b_hand_avx512_c": {
-            "median_ms": 1.534308,
-            "iqr_ms": 0.087766,
-            "throughput_gb_s": 43.74,
+            "median_ms": 1.555156,
+            "iqr_ms": 0.028392,
+            "throughput_gb_s": 43.15,
             "ret": "30289064",
             "guards_intact": true,
             "oracle_exact": true
           },
           "C5_noble_compiled_proved_avx2": {
-            "median_ms": 1.613035,
-            "iqr_ms": 0.116247,
-            "throughput_gb_s": 41.6,
+            "median_ms": 1.667777,
+            "iqr_ms": 0.098003,
+            "throughput_gb_s": 40.24,
             "ret": "30289064",
             "guards_intact": true,
             "oracle_exact": true
@@ -990,51 +990,51 @@
         },
         "paired_comparisons_with_ci95": {
           "C5_vs_C1_scalar_base": {
-            "median_speedup": 43.7164,
-            "geomean_paired_speedup": 43.3214,
+            "median_speedup": 42.4891,
+            "geomean_paired_speedup": 41.774,
             "paired_speedup_ci95": [
-              42.4178,
-              44.2443
+              40.1814,
+              43.4297
             ]
           },
           "C5_vs_C2_scalar_ai": {
-            "median_speedup": 16.7213,
-            "geomean_paired_speedup": 16.5687,
+            "median_speedup": 16.2633,
+            "geomean_paired_speedup": 15.9784,
             "paired_speedup_ci95": [
-              16.2298,
-              16.9145
+              15.3728,
+              16.6078
             ]
           },
           "C5_vs_C3a_clang_idiomatic": {
-            "median_speedup": 7.0699,
-            "geomean_paired_speedup": 7.046,
+            "median_speedup": 6.9508,
+            "geomean_paired_speedup": 6.8387,
             "paired_speedup_ci95": [
-              6.8767,
-              7.2196
+              6.5587,
+              7.1307
             ]
           },
           "C5_vs_C3b_clang_autovec": {
-            "median_speedup": 1.9708,
-            "geomean_paired_speedup": 1.9331,
+            "median_speedup": 1.9126,
+            "geomean_paired_speedup": 1.8875,
             "paired_speedup_ci95": [
-              1.8726,
-              1.9955
+              1.8141,
+              1.9639
             ]
           },
           "C5_vs_C4a_hand_avx2_c": {
-            "median_speedup": 1.025,
-            "geomean_paired_speedup": 1.0201,
+            "median_speedup": 1.0075,
+            "geomean_paired_speedup": 0.9978,
             "paired_speedup_ci95": [
-              0.9985,
-              1.0422
+              0.9547,
+              1.0428
             ]
           },
           "C5_vs_C4b_hand_avx512_c": {
-            "median_speedup": 0.9512,
-            "geomean_paired_speedup": 0.9351,
+            "median_speedup": 0.9325,
+            "geomean_paired_speedup": 0.9311,
             "paired_speedup_ci95": [
-              0.9212,
-              0.9492
+              0.9185,
+              0.9439
             ]
           }
         }
