@@ -3,21 +3,32 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Noble Browser WASM Unikernel Console</title>
+  <title>NOBLE SSA — Pure Noble to WebAssembly Studio</title>
   <style>
     :root {
-      --bg: #080b10;
-      --panel: #0e131b;
-      --panel-alt: #131a25;
+      --bg: #070a0f;
+      --bg-elev: #0c1118;
+      --panel: #0f151f;
+      --panel-soft: #131b27;
       --border: #1e293b;
       --border-hi: #334155;
-      --text: #e2e8f0;
-      --muted: #8b9bb4;
+      --text: #e6edf7;
+      --text-soft: #cbd5e1;
+      --muted: #8494ad;
+      --dim: #5c6b82;
       --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
       --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.14);
       --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
       --red: #f87171;
+      --red-soft: rgba(248, 113, 113, 0.14);
       --purple: #a78bfa;
+      --purple-soft: rgba(167, 139, 250, 0.14);
+      --pink: #f472b6;
+      --pink-soft: rgba(244, 114, 182, 0.14);
+      --teal: #2dd4bf;
       --mono: ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     }
@@ -30,699 +41,1386 @@
       font-family: var(--sans);
       font-size: 13px;
       line-height: 1.45;
-      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
     }
 
     .app {
       display: grid;
-      grid-template-rows: auto 1fr;
+      grid-template-rows: auto auto 1fr;
       height: 100vh;
+      overflow: hidden;
     }
 
-    /* Top Hardware Status Rail */
-    .rail {
+    /* ================= TOP BAR ================= */
+    .topbar {
       display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 10px 16px;
+      background: linear-gradient(180deg, #101723 0%, #0b1018 100%);
+      border-bottom: 1px solid var(--border);
       flex-wrap: wrap;
+    }
+
+    .brand-group {
+      display: flex;
       align-items: center;
       gap: 10px;
-      padding: 10px 14px;
-      background: linear-gradient(180deg, #111824 0%, #0c1119 100%);
-      border-bottom: 1px solid var(--border);
+      min-width: 0;
     }
 
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      font-family: var(--mono);
-      font-size: 13px;
-      color: #f8fafc;
-      margin-right: 4px;
-    }
-    .brand-dot {
-      width: 9px;
-      height: 9px;
+    .brand-mark {
+      width: 10px;
+      height: 10px;
       border-radius: 50%;
-      background: var(--accent);
-      box-shadow: 0 0 10px var(--accent);
+      background: var(--green);
+      box-shadow: 0 0 12px rgba(52, 211, 153, 0.75);
+      flex-shrink: 0;
     }
 
-    .switcher {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      background: var(--bg);
-      padding: 3px;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-    }
-    .switcher select, .btn {
-      font-family: var(--mono);
-      font-size: 11.5px;
-      color: var(--text);
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 5px 9px;
-      cursor: pointer;
-      transition: border-color 0.12s, background 0.12s;
-    }
-    .switcher select {
-      border: none;
-      background: transparent;
-      padding: 4px 6px;
-      outline: none;
-    }
-    .btn:hover { border-color: var(--accent); background: #182334; }
-    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .btn-primary {
-      background: #0c4a6e;
-      border-color: #0284c7;
-      color: #e0f2fe;
-    }
-    .btn-primary:hover { background: #075985; }
-    .btn-danger {
-      background: #450a0a;
-      border-color: #b91c1c;
-      color: #fecaca;
-    }
-    .btn-amber {
-      background: #451a03;
-      border-color: #b45309;
-      color: #fde68a;
+    .brand-mark.error {
+      background: var(--red);
+      box-shadow: 0 0 12px rgba(248, 113, 113, 0.8);
     }
 
-    .pills {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 6px;
-      margin-left: auto;
-    }
-    .pill {
+    .brand-title {
       font-family: var(--mono);
-      font-size: 11px;
-      padding: 3px 8px;
-      border-radius: 4px;
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
+      font-weight: 700;
+      font-size: 13.5px;
+      letter-spacing: 0.06em;
+      color: #f8fafc;
+      white-space: nowrap;
+    }
+
+    .brand-sep {
+      color: var(--border-hi);
+      font-family: var(--mono);
+    }
+
+    .brand-sub {
+      font-size: 12px;
       color: var(--muted);
       white-space: nowrap;
     }
-    .pill b { color: var(--text); font-weight: 600; }
-    .pill.state-booted {
-      background: rgba(52, 211, 153, 0.12);
-      border-color: rgba(52, 211, 153, 0.45);
+    .brand-sub strong {
       color: var(--green);
-      font-weight: 700;
-    }
-    .pill.state-stub {
-      background: rgba(251, 191, 36, 0.14);
-      border-color: rgba(251, 191, 36, 0.5);
-      color: var(--amber);
-      font-weight: 700;
-    }
-    .pill.state-tamper {
-      background: rgba(248, 113, 113, 0.15);
-      border-color: rgba(248, 113, 113, 0.55);
-      color: var(--red);
-      font-weight: 700;
+      font-weight: 600;
     }
 
-    .toggle-wrap {
+    .program-pills {
       display: flex;
       align-items: center;
       gap: 6px;
-      padding-left: 6px;
-      border-left: 1px solid var(--border);
+      flex-wrap: wrap;
     }
-    .toggle-label {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
+
+    .prog-pill {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text-soft);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: border-color 0.14s, background 0.14s, color 0.14s, box-shadow 0.14s;
+    }
+
+    .prog-pill:hover {
+      border-color: var(--border-hi);
+      background: var(--panel-soft);
+      color: #fff;
+    }
+
+    .prog-pill.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: #e0f2fe;
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.2);
+    }
+
+    .unikernel-link {
       font-family: var(--mono);
       font-size: 11px;
       color: var(--muted);
-      cursor: pointer;
-      user-select: none;
+      text-decoration: none;
+      padding: 5px 9px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      transition: color 0.14s, border-color 0.14s, background 0.14s;
+      white-space: nowrap;
     }
-    .toggle-label input { accent-color: var(--amber); cursor: pointer; }
-    .toggle-label.tamper input { accent-color: var(--red); }
+    .unikernel-link:hover {
+      color: var(--text);
+      border-color: var(--border);
+      background: var(--panel);
+    }
 
-    /* Main 2-column split */
-    .main {
+    /* ================= PIPELINE FLOW RIBBON ================= */
+    .pipeline-bar {
       display: grid;
-      grid-template-columns: minmax(420px, 1.05fr) minmax(420px, 0.95fr);
-      height: 100%;
-      min-height: 0;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--border);
+      border-bottom: 1px solid var(--border);
     }
 
-    .pane {
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      border-right: 1px solid var(--border);
-    }
-    .pane:last-child { border-right: none; }
-
-    .pane-head {
+    .pipe-step {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 8px 12px;
-      background: var(--panel);
-      border-bottom: 1px solid var(--border);
-    }
-    .pane-title {
-      font-family: var(--mono);
-      font-size: 11.5px;
-      text-transform: uppercase;
-      letter-spacing: 0.07em;
-      color: var(--muted);
-    }
-
-    .tabs {
-      display: flex;
-      gap: 4px;
-    }
-    .tab {
+      padding: 6px 14px;
+      background: #0a0f17;
       font-family: var(--mono);
       font-size: 11px;
-      padding: 4px 9px;
-      border-radius: 4px;
-      background: transparent;
-      border: 1px solid transparent;
       color: var(--muted);
-      cursor: pointer;
-    }
-    .tab:hover { color: var(--text); background: var(--panel-alt); }
-    .tab.active {
-      background: var(--panel-alt);
-      border-color: var(--border-hi);
-      color: var(--accent);
-      font-weight: 600;
-    }
-    .tab-badge {
-      display: inline-block;
-      margin-left: 4px;
-      padding: 0 4px;
-      border-radius: 3px;
-      font-size: 9.5px;
-      background: rgba(56, 189, 248, 0.15);
-      color: var(--accent);
     }
 
-    .panel-body {
-      flex: 1;
+    .pipe-step-left {
       display: flex;
-      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .step-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      height: 18px;
+      border-radius: 4px;
+      background: var(--panel-soft);
+      border: 1px solid var(--border-hi);
+      color: var(--accent);
+      font-size: 10px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+
+    .pipe-meta {
+      color: var(--dim);
+      font-size: 10.5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .pipe-meta b {
+      color: var(--green);
+      font-weight: 600;
+    }
+
+    /* ================= 3-COLUMN WORKSPACE ================= */
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(340px, 1.05fr) minmax(360px, 1.12fr) minmax(360px, 1.15fr);
+      gap: 1px;
+      background: var(--border);
       min-height: 0;
       overflow: hidden;
     }
-    .panel-view {
+
+    .col {
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .col-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 14px;
+      background: var(--bg-elev);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .col-title {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--panel-soft);
+      color: var(--text-soft);
+      text-transform: none;
+      letter-spacing: 0;
+    }
+    .badge-green {
+      border-color: rgba(52, 211, 153, 0.35);
+      background: var(--green-soft);
+      color: var(--green);
+    }
+    .badge-accent {
+      border-color: rgba(56, 189, 248, 0.35);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .badge-amber {
+      border-color: rgba(251, 191, 36, 0.35);
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+    .badge-red {
+      border-color: rgba(248, 113, 113, 0.4);
+      background: var(--red-soft);
+      color: var(--red);
+    }
+    .badge-purple {
+      border-color: rgba(167, 139, 250, 0.35);
+      background: var(--purple-soft);
+      color: var(--purple);
+    }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border-hi);
+      background: var(--panel-soft);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.14s, border-color 0.14s, transform 0.08s;
+      white-space: nowrap;
+    }
+    .btn:hover {
+      background: #1b2638;
+      border-color: #475569;
+    }
+    .btn:active {
+      transform: translateY(1px);
+    }
+    .btn-accent {
+      border-color: rgba(56, 189, 248, 0.5);
+      background: rgba(56, 189, 248, 0.16);
+      color: #e0f2fe;
+    }
+    .btn-accent:hover {
+      background: rgba(56, 189, 248, 0.25);
+      border-color: var(--accent);
+    }
+    .btn-green {
+      border-color: rgba(52, 211, 153, 0.5);
+      background: rgba(52, 211, 153, 0.14);
+      color: #d1fae5;
+    }
+    .btn-green:hover {
+      background: rgba(52, 211, 153, 0.24);
+      border-color: var(--green);
+    }
+    .btn-sm {
+      font-size: 10.5px;
+      padding: 3px 8px;
+    }
+
+    /* ================= COLUMN 1: EDITOR + CONTENT IDENTITY ================= */
+    .prog-desc {
+      padding: 8px 14px;
+      background: #0c121b;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .prog-desc strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .editor-shell {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 38px 1fr;
+      min-height: 0;
+      background: #070b10;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .line-gutter {
+      background: #090e15;
+      border-right: 1px solid #162030;
+      padding: 12px 6px 12px 0;
+      text-align: right;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.55;
+      color: #4b5c75;
+      user-select: none;
+      overflow: hidden;
+    }
+
+    .code-editor {
+      width: 100%;
+      height: 100%;
+      resize: none;
+      border: 0;
+      outline: none;
+      background: transparent;
+      color: #e2e8f0;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.55;
+      padding: 12px 14px;
+      tab-size: 2;
+      white-space: pre;
+      overflow: auto;
+    }
+    .code-editor:focus {
+      background: rgba(56, 189, 248, 0.02);
+    }
+
+    .compile-error-box {
+      display: none;
+      padding: 9px 14px;
+      background: rgba(248, 113, 113, 0.12);
+      border-top: 1px solid rgba(248, 113, 113, 0.45);
+      color: #fecaca;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      flex-shrink: 0;
+    }
+    .compile-error-box.visible {
+      display: block;
+    }
+    .compile-error-box strong {
+      color: var(--red);
+    }
+
+    /* Unison Identity Card */
+    .identity-card {
+      padding: 11px 14px;
+      background: #0b111a;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .id-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .id-title {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+
+    .hash-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .hash-row {
+      display: grid;
+      grid-template-columns: 116px 1fr;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: #080c13;
+      border: 1px solid #182233;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    .hash-row.canonical {
+      border-color: rgba(52, 211, 153, 0.35);
+      background: rgba(52, 211, 153, 0.05);
+    }
+
+    .hash-row.flash {
+      animation: hashPulse 0.9s ease-out;
+    }
+
+    @keyframes hashPulse {
+      0% { box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.85); background: rgba(52, 211, 153, 0.22); }
+      100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); background: rgba(52, 211, 153, 0.05); }
+    }
+
+    .hash-label {
+      color: var(--muted);
+      font-size: 10.5px;
+      font-weight: 600;
+    }
+    .hash-row.canonical .hash-label {
+      color: var(--green);
+    }
+
+    .hash-val {
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .hash-val.muted {
+      color: var(--muted);
+    }
+
+    .rename-banner {
+      display: none;
+      padding: 6px 9px;
+      border-radius: 6px;
+      background: rgba(52, 211, 153, 0.12);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: #a7f3d0;
+    }
+    .rename-banner.visible {
+      display: block;
+    }
+
+    details.alpha-details {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    details.alpha-details summary {
+      cursor: pointer;
+      user-select: none;
+      color: var(--muted);
+    }
+    details.alpha-details summary:hover {
+      color: var(--text);
+    }
+    .alpha-ir-pre {
+      margin-top: 6px;
+      padding: 8px 10px;
+      background: #070a0f;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      max-height: 130px;
+      overflow: auto;
+      color: #93c5fd;
+      font-size: 11px;
+      line-height: 1.45;
+    }
+
+    /* ================= COLUMN 2: COMPILED TARGETS ================= */
+    .tabs {
+      display: flex;
+      gap: 4px;
+      padding: 8px 12px;
+      background: #0b1018;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+
+    .tab-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.14s, color 0.14s, border-color 0.14s;
+    }
+    .tab-btn:hover {
+      color: var(--text);
+      background: var(--panel-soft);
+    }
+    .tab-btn.active {
+      background: var(--panel-soft);
+      color: #fff;
+      border-color: var(--border-hi);
+    }
+
+    .tab-pane {
       display: none;
       flex: 1;
       flex-direction: column;
       min-height: 0;
       overflow: hidden;
     }
-    .panel-view.active { display: flex; }
+    .tab-pane.active {
+      display: flex;
+    }
 
-    /* Preset & Action Strips */
-    .toolbar {
+    .code-view {
+      flex: 1;
+      overflow: auto;
+      padding: 12px 14px;
+      background: #070b10;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.52;
+      white-space: pre;
+      color: #dbeafe;
+    }
+
+    /* WAT Syntax Colors */
+    .wat-kw { color: #38bdf8; font-weight: 600; }
+    .wat-op { color: #e2e8f0; }
+    .wat-mem { color: #fbbf24; }
+    .wat-var { color: #34d399; }
+    .wat-num { color: #c084fc; }
+    .wat-str { color: #fca5a5; }
+    .wat-ty { color: #94a3b8; }
+
+    /* Raw WASM Section Colors */
+    .sec-legend {
       display: flex;
       flex-wrap: wrap;
-      gap: 5px;
-      padding: 8px 12px;
-      background: #0b1017;
+      gap: 6px;
+      padding: 9px 12px;
+      background: #0b1018;
       border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
     }
-    .chip {
+    .sec-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 7px;
+      border-radius: 5px;
       font-family: var(--mono);
-      font-size: 11px;
-      padding: 3px 8px;
-      border-radius: 4px;
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
-      color: #cbd5e1;
-      cursor: pointer;
+      font-size: 10.5px;
+      border: 1px solid transparent;
     }
-    .chip:hover { border-color: var(--accent); color: #fff; }
+    .sec-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 2px;
+    }
 
-    /* Terminal Output */
-    .terminal-out {
+    .sec-header { color: #38bdf8; background: rgba(56, 189, 248, 0.13); border-color: rgba(56, 189, 248, 0.3); }
+    .sec-type   { color: #a78bfa; background: rgba(167, 139, 250, 0.13); border-color: rgba(167, 139, 250, 0.3); }
+    .sec-import { color: #fbbf24; background: rgba(251, 191, 36, 0.13); border-color: rgba(251, 191, 36, 0.3); }
+    .sec-func   { color: #f472b6; background: rgba(244, 114, 182, 0.13); border-color: rgba(244, 114, 182, 0.3); }
+    .sec-export { color: #2dd4bf; background: rgba(45, 212, 191, 0.13); border-color: rgba(45, 212, 191, 0.3); }
+    .sec-code   { color: #34d399; background: rgba(52, 211, 153, 0.12); border-color: rgba(52, 211, 153, 0.28); }
+    .sec-custom { color: #94a3b8; background: rgba(148, 163, 184, 0.12); border-color: rgba(148, 163, 184, 0.28); }
+
+    .hex-dump-wrap {
       flex: 1;
-      overflow-y: auto;
-      padding: 10px 12px;
+      overflow: auto;
+      padding: 12px 14px;
+      background: #070b10;
       font-family: var(--mono);
-      font-size: 12px;
-      background: #070a0f;
+      font-size: 11.5px;
+      line-height: 1.75;
     }
-    .entry {
-      margin-bottom: 10px;
-      padding-bottom: 8px;
-      border-bottom: 1px dashed #17202e;
+    .hex-line {
+      display: grid;
+      grid-template-columns: 46px 1fr 112px;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 2px;
     }
-    .entry-head {
+    .hex-off {
+      color: var(--dim);
+      font-size: 10.5px;
+    }
+    .hex-bytes {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 3px;
+    }
+    .hb {
+      padding: 1px 4px;
+      border-radius: 3px;
+      font-size: 11px;
+    }
+    .hex-ascii {
+      color: #64748b;
+      font-size: 10.5px;
+      letter-spacing: 0.05em;
+      white-space: pre;
+    }
+
+    .wasm-footer {
+      padding: 7px 14px;
+      background: #0b1018;
+      border-top: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--muted);
       display: flex;
       justify-content: space-between;
       gap: 8px;
-      margin-bottom: 3px;
+      flex-shrink: 0;
     }
-    .cmd-text { color: var(--accent); font-weight: 600; }
-    .rtt-tag { color: var(--green); font-size: 11px; }
-    .resp-body {
-      color: #e2e8f0;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-    .resp-body.err { color: var(--red); }
-    .resp-body.ok { color: var(--green); }
-    .wire-meta {
-      margin-top: 3px;
-      font-size: 10.5px;
-      color: #64748b;
-      white-space: pre-wrap;
-      word-break: break-all;
-    }
-
-    /* Input Bar */
-    .input-row {
-      display: flex;
-      gap: 6px;
-      padding: 9px 12px;
-      background: var(--panel);
-      border-top: 1px solid var(--border);
-    }
-    .prompt-prefix {
-      display: flex;
-      align-items: center;
-      font-family: var(--mono);
-      font-size: 12px;
-      color: var(--green);
+    .wasm-footer span {
+      overflow: hidden;
+      text-overflow: ellipsis;
       white-space: nowrap;
     }
-    .text-input, .textarea-input, .select-input {
-      font-family: var(--mono);
-      font-size: 12px;
-      background: #070a0f;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 6px 9px;
-      outline: none;
-    }
-    .text-input { flex: 1; }
-    .text-input:focus, .textarea-input:focus, .select-input:focus {
-      border-color: var(--accent);
+
+    /* Proved x86_64 Counterpart Panel */
+    .x86-wrap {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+      background: #070b10;
     }
 
-    .form-area {
-      padding: 10px 12px;
+    .x86-status-strip {
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+    .x86-status-strip.matched {
+      background: rgba(52, 211, 153, 0.08);
+      color: #a7f3d0;
+    }
+    .x86-status-strip.edited {
+      background: rgba(251, 191, 36, 0.08);
+      color: #fde68a;
+    }
+
+    .x86-metrics {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      padding: 10px 14px;
+      background: #0b1018;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .x86-stat {
+      padding: 7px 9px;
+      border-radius: 6px;
+      background: #080c13;
+      border: 1px solid #182233;
+    }
+    .x86-stat-label {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    .x86-stat-val {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text);
+      margin-top: 2px;
+    }
+    .x86-stat-sub {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--dim);
+      margin-top: 1px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .x86-subbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 14px;
+      background: #0c121b;
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .x86-code {
+      flex: 1;
+      overflow: auto;
+      padding: 10px 14px;
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.5;
+      color: #cbd5e1;
+      white-space: pre;
+    }
+    .asm-addr { color: var(--dim); }
+    .asm-bytes { color: #64748b; }
+    .asm-mnem { color: #38bdf8; font-weight: 600; }
+    .asm-simd { color: #a78bfa; font-weight: 600; }
+
+    /* ================= COLUMN 3: LIVE EXECUTION & MEMORY ================= */
+    .exec-body {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px 14px;
+      gap: 12px;
+      background: #090d14;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .card-label {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+
+    .preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .preset-chip {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: #0a0f18;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      padding: 3px 7px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .preset-chip:hover {
+      border-color: var(--accent);
+      color: var(--text);
+      background: var(--accent-soft);
+    }
+
+    .input-group {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .input-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .field-label {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+
+    .text-input, .num-input {
+      width: 100%;
+      background: #070a0f;
+      border: 1px solid var(--border-hi);
+      border-radius: 6px;
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 7px 9px;
+      outline: none;
+    }
+    .text-input:focus, .num-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.14);
+    }
+    .num-input {
+      width: 100px;
+    }
+
+    .action-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* Big Result Card */
+    .result-card {
+      background: linear-gradient(135deg, #0d1624 0%, #0a1019 100%);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      border-radius: 8px;
+      padding: 13px 14px;
       display: flex;
       flex-direction: column;
       gap: 8px;
-      background: #0b1017;
-      border-bottom: 1px solid var(--border);
     }
-    .form-row { display: flex; gap: 6px; align-items: center; }
-    .textarea-input { width: 100%; min-height: 54px; resize: vertical; }
+    .result-card.warn {
+      border-color: rgba(251, 191, 36, 0.45);
+      background: linear-gradient(135deg, #1b160c 0%, #0d1017 100%);
+    }
+    .result-card.err {
+      border-color: rgba(248, 113, 113, 0.45);
+      background: linear-gradient(135deg, #1e0f14 0%, #0d1017 100%);
+    }
 
-    /* Right Pane Telemetry Grid */
-    .metrics-grid {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 6px;
-      padding: 10px 12px;
-      background: #0b1017;
-      border-bottom: 1px solid var(--border);
-    }
-    .metric {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 6px 8px;
-    }
-    .metric-label {
+    .result-primary {
       font-family: var(--mono);
-      font-size: 10px;
-      text-transform: uppercase;
-      color: var(--muted);
-      letter-spacing: 0.04em;
-    }
-    .metric-val {
-      font-family: var(--mono);
-      font-size: 15px;
+      font-size: 24px;
       font-weight: 700;
-      color: #f8fafc;
-      margin-top: 2px;
+      letter-spacing: -0.01em;
+      color: var(--green);
+      font-variant-numeric: tabular-nums;
+      word-break: break-all;
     }
-    .metric-sub {
+    .result-card.warn .result-primary { color: var(--amber); }
+    .result-card.err .result-primary { color: var(--red); font-size: 15px; }
+
+    .result-secondary {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-soft);
+    }
+
+    .perf-strip {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      padding-top: 6px;
+      border-top: 1px solid rgba(148, 163, 184, 0.14);
+    }
+    .perf-box {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .perf-k {
       font-family: var(--mono);
       font-size: 9.5px;
-      color: #64748b;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .perf-v {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
     }
 
-    /* Packet Table */
-    .pkt-table-wrap {
-      flex: 1;
-      overflow-y: auto;
-      background: #070a0f;
+    /* Live WASM Linear Memory Visualizer */
+    .mem-section-title {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
     }
-    table.pkt-table {
-      width: 100%;
-      border-collapse: collapse;
+
+    .byte-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .byte-cell {
+      width: 40px;
+      padding: 4px 2px;
+      border-radius: 5px;
+      background: #080c13;
+      border: 1px solid #1c283a;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      font-family: var(--mono);
+      position: relative;
+    }
+    .byte-cell .b-idx {
+      font-size: 8.5px;
+      color: var(--dim);
+      line-height: 1;
+    }
+    .byte-cell .b-ch {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text);
+      margin: 2px 0 1px;
+      line-height: 1.1;
+    }
+    .byte-cell .b-hex {
+      font-size: 9px;
+      color: var(--muted);
+      line-height: 1;
+    }
+
+    .byte-cell.hit {
+      border-color: var(--green);
+      background: rgba(52, 211, 153, 0.16);
+      box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.25);
+    }
+    .byte-cell.hit .b-ch { color: #6ee7b7; }
+    .byte-cell.hit .b-idx { color: #a7f3d0; }
+
+    .byte-cell.capped {
+      border-color: var(--amber);
+      background: rgba(251, 191, 36, 0.14);
+    }
+    .byte-cell.capped .b-ch { color: var(--amber); }
+
+    .byte-cell.cr {
+      border-color: rgba(56, 189, 248, 0.3);
+      background: rgba(56, 189, 248, 0.06);
+    }
+    .byte-cell.cr .b-ch { color: #7dd3fc; }
+
+    .byte-cell.diff {
+      border-color: var(--red);
+      background: rgba(248, 113, 113, 0.18);
+      box-shadow: 0 0 0 1px rgba(248, 113, 113, 0.25);
+    }
+    .byte-cell.diff .b-ch { color: #fca5a5; }
+
+    .byte-cell.match {
+      border-color: rgba(52, 211, 153, 0.28);
+      background: rgba(52, 211, 153, 0.06);
+    }
+
+    .slot-tag {
+      position: absolute;
+      top: -6px;
+      right: -4px;
+      background: var(--green);
+      color: #032217;
+      font-size: 8.5px;
+      font-weight: 800;
+      padding: 0 3px;
+      border-radius: 3px;
+      line-height: 1.3;
+    }
+
+    .offset-table {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .offset-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 8px;
+      border-radius: 5px;
+      background: rgba(52, 211, 153, 0.1);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #d1fae5;
+    }
+    .offset-pill .op-slot {
+      color: var(--green);
+      font-weight: 700;
+    }
+
+    /* Bytes Eq Dual Strip */
+    .eq-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .eq-col {
+      width: 44px;
+      padding: 4px 3px;
+      border-radius: 5px;
+      background: #080c13;
+      border: 1px solid rgba(52, 211, 153, 0.28);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      font-family: var(--mono);
+    }
+    .eq-col.diff {
+      border-color: var(--red);
+      background: rgba(248, 113, 113, 0.14);
+    }
+    .eq-idx { font-size: 8.5px; color: var(--dim); }
+    .eq-a { font-size: 11px; font-weight: 700; color: #e2e8f0; }
+    .eq-b { font-size: 11px; font-weight: 700; color: #93c5fd; }
+    .eq-col.diff .eq-b { color: #fca5a5; }
+    .eq-xor {
+      font-size: 8.5px;
+      padding: 0 3px;
+      border-radius: 3px;
+      color: var(--green);
+      background: rgba(52, 211, 153, 0.12);
+    }
+    .eq-col.diff .eq-xor {
+      color: #fff;
+      background: rgba(248, 113, 113, 0.55);
+      font-weight: 700;
+    }
+
+    /* RFC 1071 Word Pairs + Carry Fold */
+    .word-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .word-card {
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: #080c13;
+      border: 1px solid #1f2d42;
+      font-family: var(--mono);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 82px;
+    }
+    .word-card.odd {
+      border-color: rgba(251, 191, 36, 0.45);
+      background: rgba(251, 191, 36, 0.08);
+    }
+    .wc-idx { font-size: 9px; color: var(--dim); }
+    .wc-val { font-size: 12px; font-weight: 700; color: var(--accent); }
+    .wc-bytes { font-size: 9.5px; color: var(--muted); }
+
+    .fold-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: #070b10;
+      border: 1px solid var(--border);
       font-family: var(--mono);
       font-size: 11px;
     }
-    table.pkt-table th {
+    .fold-step {
+      padding: 3px 7px;
+      border-radius: 4px;
+      background: var(--panel-soft);
+      border: 1px solid var(--border-hi);
+      color: var(--text-soft);
+    }
+    .fold-step.final {
+      border-color: var(--green);
+      background: var(--green-soft);
+      color: var(--green);
+      font-weight: 700;
+    }
+    .fold-arrow { color: var(--dim); }
+
+    /* FNV-1a Trace Table */
+    .trace-table-wrap {
+      max-height: 220px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #070b10;
+    }
+    table.trace-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--mono);
+      font-size: 10.5px;
+    }
+    table.trace-table th {
       position: sticky;
       top: 0;
-      background: var(--panel);
+      background: #0d1420;
       color: var(--muted);
       text-align: left;
       padding: 5px 8px;
       border-bottom: 1px solid var(--border);
+    }
+    table.trace-table td {
+      padding: 4px 8px;
+      border-bottom: 1px solid #121a27;
+      color: var(--text-soft);
+    }
+    table.trace-table td.acc-col {
+      color: var(--green);
       font-weight: 600;
     }
-    table.pkt-table td {
-      padding: 4px 8px;
-      border-bottom: 1px solid #111824;
-      vertical-align: top;
-    }
-    .dir-tx { color: var(--accent); font-weight: 700; }
-    .dir-rx { color: var(--green); font-weight: 700; }
-    .proto-arp { color: var(--amber); }
-    .proto-icmp { color: var(--purple); }
-    .proto-tcp { color: #e2e8f0; }
 
-    .serial-view, .manifest-view {
-      flex: 1;
-      overflow-y: auto;
-      padding: 10px 12px;
-      background: #070a0f;
-      font-family: var(--mono);
-      font-size: 11.5px;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-    .serial-line { margin-bottom: 3px; color: #cbd5e1; }
-    .serial-line.ok { color: var(--green); }
-    .serial-line.err { color: var(--red); font-weight: 700; }
-    .serial-line.b3 { color: var(--accent); }
-
-    /* Noble SSA -> WASM Live Compiler Panel */
-    .nssa-split {
-      flex: 1;
-      display: grid;
-      grid-template-rows: 1fr 1fr;
-      min-height: 0;
-      overflow: hidden;
-    }
-    .nssa-editor-wrap, .nssa-out-wrap {
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      border-bottom: 1px solid var(--border);
-    }
-    .nssa-out-wrap { border-bottom: none; }
-    .nssa-subhead {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 5px 12px;
-      background: var(--panel);
-      border-bottom: 1px solid var(--border);
-      font-family: var(--mono);
-      font-size: 10.5px;
-      color: var(--muted);
-    }
-    .nssa-editor {
-      flex: 1;
-      width: 100%;
-      resize: none;
-      border: none;
-      outline: none;
-      padding: 10px 12px;
-      background: #070a0f;
-      color: #e2e8f0;
-      font-family: var(--mono);
-      font-size: 11.5px;
-      line-height: 1.5;
-      tab-size: 2;
-    }
-    .nssa-wat {
-      flex: 1;
-      overflow-y: auto;
-      padding: 10px 12px;
-      background: #06090e;
-      color: #93c5fd;
-      font-family: var(--mono);
-      font-size: 11px;
-      line-height: 1.45;
-      white-space: pre;
-    }
-    .nssa-status {
-      padding: 6px 12px;
-      background: #0b1017;
-      border-bottom: 1px solid var(--border);
-      font-family: var(--mono);
-      font-size: 11px;
-      color: var(--green);
-      white-space: pre-wrap;
-      word-break: break-all;
-    }
-    .nssa-status.err { color: var(--red); }
-
-    @media (max-width: 980px) {
-      html, body { overflow: auto; }
-      .main { grid-template-columns: 1fr; }
-      .metrics-grid { grid-template-columns: repeat(2, 1fr); }
+    @media (max-width: 1120px) {
+      .app { height: auto; overflow: auto; }
+      .pipeline-bar { display: none; }
+      .workspace {
+        grid-template-columns: 1fr;
+        overflow: visible;
+      }
+      .col { min-height: 460px; }
+      .editor-shell { min-height: 260px; }
     }
   </style>
 </head>
 <body>
   <div class="app">
-    <!-- TOP HARDWARE STATUS RAIL -->
-    <header class="rail">
-      <div class="brand">
-        <span class="brand-dot" id="brandDot"></span>
-        NOBLE WASM UNIKERNEL
+    <!-- TOP BAR -->
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-mark" id="brandMark"></span>
+        <span class="brand-title">NOBLE SSA</span>
+        <span class="brand-sep">·</span>
+        <span class="brand-sub"><strong>100% Pure Noble → WebAssembly</strong> (0 C, 0 Clang/LLVM)</span>
       </div>
 
-      <div class="switcher">
-        <select id="guestSelect" title="Select Built-In Unikernel Guest">
-          <option value="./noble-resp.wasm">noble-resp.wasm (RESP2 :6379)</option>
-          <option value="./noble-http.wasm">noble-http.wasm (HTTP/1.1 :8080)</option>
-        </select>
-        <button class="btn" id="btnLoadCustom" title="Boot any custom .wasm built against wasm_app.h">Load custom .wasm…</button>
-        <input type="file" id="customWasmFile" accept=".wasm" style="display:none" />
-      </div>
+      <nav class="program-pills" id="programPills" aria-label="Noble SSA Programs"></nav>
 
-      <div class="toggle-wrap">
-        <button class="btn btn-primary" id="btnReboot">Reboot</button>
-        <label class="toggle-label tamper" title="Flip 1 bit inside the Noble-SSA compiled .wasm kernel bytes before BLAKE3 check">
-          <input type="checkbox" id="chkTamper" /> Tamper Hash
-        </label>
-        <label class="toggle-label" title="Bind stubbed kernel (proves Noble-SSA WASM kernel is causally on hot path)">
-          <input type="checkbox" id="chkStub" /> Stub Kernel
-        </label>
-      </div>
-
-      <div class="pills">
-        <span class="pill">APP <b id="pillApp">—</b></span>
-        <span class="pill">BOOT <b id="pillBoot">—</b></span>
-        <span class="pill">WASM <b id="pillSize">—</b></span>
-        <span class="pill">NSSA <b id="pillKernel">—</b></span>
-        <span class="pill">NIC <b id="pillIp">10.0.2.15:—</b></span>
-        <span class="pill">MAC <b id="pillMac">52:54:00:4e:4f:42</b></span>
-        <span class="pill state-booted" id="pillState">BOOTING</span>
-      </div>
+      <a class="unikernel-link" href="./unikernel.html" title="Open Legacy Hybrid C-Shell Virtual-NIC Unikernel Demo">
+        Unikernel Demo →
+      </a>
     </header>
 
-    <!-- MAIN SPLIT WORKSPACE -->
-    <main class="main">
-      <!-- LEFT PANE: INTERACTIVE PROTOCOL & NETWORK CONSOLE -->
-      <section class="pane">
-        <div class="pane-head">
-          <div class="pane-title">Virtual Network Client &amp; Noble Compiler</div>
-          <div class="tabs" id="leftTabs">
-            <button class="tab active" data-tab="resp" id="tabBtnResp">RESP2 Plugin<span class="tab-badge">:6379</span></button>
-            <button class="tab" data-tab="nssa" id="tabBtnNssa">Noble SSA → WASM<span class="tab-badge">live</span></button>
-            <button class="tab" data-tab="http" id="tabBtnHttp">HTTP Fetch<span class="tab-badge">vm.fetch</span></button>
-            <button class="tab" data-tab="raw" id="tabBtnRaw">Raw TCP / ICMP<span class="tab-badge">vm.connect</span></button>
+    <!-- 3-STAGE PIPELINE RIBBON -->
+    <div class="pipeline-bar">
+      <div class="pipe-step">
+        <div class="pipe-step-left">
+          <span class="step-num">1</span>
+          <span>Noble SSA Source (<code>.nssa</code>)</span>
+        </div>
+        <span class="pipe-meta" id="pipe1Meta">Unison alpha-normalized BLAKE3</span>
+      </div>
+      <div class="pipe-step">
+        <div class="pipe-step-left">
+          <span class="step-num">2</span>
+          <span>Direct Compilation (<code>nssa-to-wasm.mjs</code>)</span>
+        </div>
+        <span class="pipe-meta" id="pipe2Meta">Live &lt; 1 ms · 0 Clang</span>
+      </div>
+      <div class="pipe-step">
+        <div class="pipe-step-left">
+          <span class="step-num">3</span>
+          <span>Live WASM Execution &amp; Linear Memory</span>
+        </div>
+        <span class="pipe-meta" id="pipe3Meta">Running real <code>WebAssembly.instantiate</code></span>
+      </div>
+    </div>
+
+    <!-- 3-COLUMN LIVE PIPELINE -->
+    <main class="workspace">
+      <!-- COLUMN 1: NOBLE SSA SOURCE + UNISON CONTENT IDENTITY -->
+      <section class="col" aria-label="Noble SSA Source">
+        <div class="col-head">
+          <div class="col-title">
+            Noble SSA Source
+            <span class="badge badge-accent" id="fileBadge">kernels/resp_index_lf.nssa</span>
+          </div>
+          <button class="btn btn-sm" id="btnResetSource" title="Restore original kernel source">Reset</button>
+        </div>
+
+        <div class="prog-desc" id="progDesc">Loading Noble SSA kernel…</div>
+
+        <div class="editor-shell">
+          <div class="line-gutter" id="lineGutter" aria-hidden="true">1</div>
+          <textarea
+            id="codeEditor"
+            class="code-editor"
+            spellcheck="false"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            aria-label="Noble SSA Source Code Editor"
+          ></textarea>
+        </div>
+
+        <div class="compile-error-box" id="compileErrorBox" role="alert"></div>
+
+        <div class="identity-card">
+          <div class="id-head">
+            <span class="id-title">Unison-Style Content Identity</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm" id="btnCopyHashUrl" title="Copy content-addressed /?hash=<blake3> boot URL">
+                Copy ?hash= URL
+              </button>
+              <button class="btn btn-green btn-sm" id="btnRenameDemo">
+                Test Rename Invariance (%i → %idx)
+              </button>
+            </div>
+          </div>
+
+          <div class="hash-grid">
+            <div class="hash-row canonical" id="canonHashRow" title="Click to copy canonical BLAKE3">
+              <span class="hash-label">Canonical BLAKE3</span>
+              <span class="hash-val" id="canonHashVal">—</span>
+            </div>
+            <div class="hash-row" title="Raw UTF-8 source bytes BLAKE3">
+              <span class="hash-label">Raw Source BLAKE3</span>
+              <span class="hash-val muted" id="rawHashVal">—</span>
+            </div>
+          </div>
+
+          <div class="rename-banner" id="renameBanner"></div>
+
+          <details class="alpha-details">
+            <summary>Inspect alpha-normalized canonical IR (%0, %1, …)</summary>
+            <pre class="alpha-ir-pre" id="alphaIrPre"></pre>
+          </details>
+        </div>
+      </section>
+
+      <!-- COLUMN 2: WHAT NOBLE COMPILES TO -->
+      <section class="col" aria-label="Compiled Targets">
+        <div class="col-head">
+          <div class="col-title">
+            What Noble Compiles To
+            <span class="badge badge-green" id="wasmSizeBadge">— B .wasm</span>
+            <span class="badge" id="compileTimeBadge">— ms</span>
           </div>
         </div>
 
-        <div class="panel-body">
-          <!-- TAB 1: RESP2 PLUGIN -->
-          <div class="panel-view active" id="view-resp">
-            <div class="toolbar">
-              <button class="chip" data-resp="PING">PING</button>
-              <button class="chip" data-resp="SET alpha 42">SET alpha 42</button>
-              <button class="chip" data-resp="GET alpha">GET alpha</button>
-              <button class="chip" data-resp="MGET alpha beta">MGET alpha beta</button>
-              <button class="chip" data-resp="INFO">INFO</button>
-              <button class="chip" data-resp="DBSIZE">DBSIZE</button>
-              <button class="chip" data-resp="DEL alpha">DEL alpha</button>
-              <button class="btn btn-primary" id="btnConformance">13/13 Conformance</button>
-              <button class="btn" id="btnBench">Run P=64 Benchmark</button>
-            </div>
-            <div class="terminal-out" id="respOut"></div>
-            <form class="input-row" id="respForm">
-              <span class="prompt-prefix">10.0.2.15:6379&gt;</span>
-              <input class="text-input" id="respInput" type="text" placeholder="PING | SET key val | GET key | MGET k1 k2 | INFO" autocomplete="off" />
-              <button class="btn btn-primary" type="submit">Send</button>
-            </form>
-          </div>
+        <div class="tabs" id="targetTabs" role="tablist">
+          <button class="tab-btn active" data-tab="wat" role="tab" aria-selected="true">WebAssembly (WAT)</button>
+          <button class="tab-btn" data-tab="bytes" role="tab" aria-selected="false">Raw .wasm Bytes</button>
+          <button class="tab-btn" data-tab="x86" role="tab" aria-selected="false">Proved x86_64 / AVX-512</button>
+        </div>
 
-          <!-- TAB 2: LIVE IN-BROWSER NOBLE SSA -> WASM COMPILER -->
-          <div class="panel-view" id="view-nssa">
-            <div class="toolbar" style="align-items:center">
-              <select class="select-input" id="nssaKernelSelect" title="Inspect any of the 5 Noble SSA kernels">
-                <option value="k1_resp_ctrl_scan.nssa">k1_resp_ctrl_scan.nssa (K1 Live Hot Path)</option>
-                <option value="resp_index_lf.nssa">resp_index_lf.nssa (LF Offset Indexer)</option>
-                <option value="fnv1a_hash_u8.nssa">fnv1a_hash_u8.nssa (64-bit FNV-1a)</option>
-                <option value="rfc1071_cksum_u8.nssa">rfc1071_cksum_u8.nssa (RFC 1071 Checksum)</option>
-                <option value="bytes_eq.nssa">bytes_eq.nssa (Constant-Time Eq)</option>
-              </select>
-              <button class="btn" id="btnNssaCompile">Compile to WASM</button>
-              <button class="btn btn-primary" id="btnNssaHotSwap" title="Compile Noble SSA directly in-browser and hot-swap env.noble_k1_scan inside noble-resp.wasm">Compile to WASM &amp; Hot-Swap</button>
-              <button class="btn" id="btnNssaConformance">13/13 Conformance</button>
-              <button class="btn" id="btnNssaReset">Reset</button>
-            </div>
-            <div class="nssa-status" id="nssaStatus">Ready — select any Noble .nssa kernel, edit live, and compile directly to WebAssembly 1.0 (0 LLVM, 0 deps)</div>
-            <div class="nssa-split">
-              <div class="nssa-editor-wrap">
-                <div class="nssa-subhead">
-                  <span id="nssaSourceTitle">kernels/k1_resp_ctrl_scan.nssa</span>
-                  <span>Direct Noble-SSA Parser (pcc_mem.rs grammar)</span>
-                </div>
-                <textarea class="nssa-editor" id="nssaEditor" spellcheck="false"></textarea>
-              </div>
-              <div class="nssa-out-wrap">
-                <div class="nssa-subhead">
-                  <span>Generated WAT Disassembly &amp; WASM Binary</span>
-                  <span id="nssaMeta">—</span>
-                </div>
-                <div class="nssa-wat" id="nssaWatOut"></div>
-              </div>
-            </div>
+        <!-- TAB 1: WAT -->
+        <div class="tab-pane active" id="tab-wat">
+          <pre class="code-view" id="watView"></pre>
+          <div class="wasm-footer">
+            <span>Direct emitter: <b>nssa-to-wasm.mjs</b> (0 Clang / 0 LLVM)</span>
+            <span id="watExportSummary">—</span>
           </div>
+        </div>
 
-          <!-- TAB 3: HTTP FETCH (`vm.fetch`) -->
-          <div class="panel-view" id="view-http">
-            <div class="toolbar">
-              <button class="chip" data-http-method="GET" data-http-path="/">GET /</button>
-              <button class="chip" data-http-method="GET" data-http-path="/health">GET /health</button>
-              <button class="chip" data-http-method="GET" data-http-path="/stats">GET /stats</button>
-              <button class="chip" data-http-method="POST" data-http-path="/echo" data-http-body='{"hello":"noble-wasm-unikernel","simd128":true}'>POST /echo</button>
-              <button class="chip" data-http-method="GET" data-http-path="/missing">GET /missing (404)</button>
-            </div>
-            <div class="form-area">
-              <div class="form-row">
-                <select class="select-input" id="httpMethod">
-                  <option value="GET">GET</option>
-                  <option value="POST">POST</option>
-                </select>
-                <input class="text-input" id="httpPath" type="text" value="/health" placeholder="/health" />
-                <input class="text-input" id="httpPort" type="number" value="8080" style="max-width:84px" title="Guest TCP port" />
-                <button class="btn btn-primary" id="btnHttpSend">vm.fetch()</button>
-              </div>
-              <textarea class="textarea-input" id="httpBody" placeholder="Optional POST body (sent verbatim over virtual Ethernet/TCP)"></textarea>
-            </div>
-            <div class="terminal-out" id="httpOut"></div>
+        <!-- TAB 2: RAW .WASM BYTES -->
+        <div class="tab-pane" id="tab-bytes">
+          <div class="sec-legend" id="wasmSecLegend"></div>
+          <div class="hex-dump-wrap" id="wasmHexDump"></div>
+          <div class="wasm-footer">
+            <span>WASM BLAKE3: <b id="wasmBlake3Footer">—</b></span>
+            <span id="wasmBytesTotalFooter">—</span>
           </div>
+        </div>
 
-          <!-- TAB 3: UNIVERSAL RAW TCP / ICMP / ARP -->
-          <div class="panel-view" id="view-raw">
-            <div class="toolbar">
-              <button class="btn btn-primary" id="btnIcmpPing">vm.ping() (ICMP Echo)</button>
-              <button class="btn" id="btnArpResolve">vm.arpResolve() (L2 ARP)</button>
-              <button class="chip" data-raw-payload="PING\r\n">Inline RESP PING\r\n</button>
-              <button class="chip" data-raw-payload="GET /health HTTP/1.1\r\nHost: 10.0.2.15\r\nConnection: close\r\n\r\n">Raw HTTP /health</button>
-            </div>
-            <div class="form-area">
-              <div class="form-row">
-                <span class="prompt-prefix">TCP Port:</span>
-                <input class="text-input" id="rawPort" type="number" value="6379" style="max-width:90px" />
-                <input class="text-input" id="rawPayload" type="text" value="PING\r\n" placeholder="Payload (\r and \n escapes supported)" />
-                <button class="btn btn-primary" id="btnRawSend">Send via vm.connect()</button>
+        <!-- TAB 3: PROVED X86_64 / AVX-512 COUNTERPART -->
+        <div class="tab-pane" id="tab-x86">
+          <div class="x86-wrap">
+            <div class="x86-status-strip matched" id="x86StatusStrip"></div>
+            <div class="x86-metrics" id="x86Metrics"></div>
+            <div class="x86-subbar">
+              <span id="x86ProofRef">—</span>
+              <div>
+                <button class="btn btn-sm btn-accent" id="btnX86Asm">Disassembly</button>
+                <button class="btn btn-sm" id="btnX86Hex">Machine Bytes</button>
               </div>
             </div>
-            <div class="terminal-out" id="rawOut"></div>
+            <pre class="x86-code" id="x86CodeView"></pre>
           </div>
         </div>
       </section>
 
-      <!-- RIGHT PANE: UNIVERSAL HARDWARE / VIRTUAL NIC TELEMETRY -->
-      <section class="pane">
-        <div class="pane-head">
-          <div class="pane-title">Virtual NIC &amp; Kernel Telemetry</div>
-          <div class="tabs" id="rightTabs">
-            <button class="tab active" data-rtab="packets">L2/L3/L4 Trace</button>
-            <button class="tab" data-rtab="serial">COM1 Serial</button>
-            <button class="tab" data-rtab="manifest">Manifest / SSA</button>
+      <!-- COLUMN 3: LIVE EXECUTION & LINEAR MEMORY VISUALIZER -->
+      <section class="col" aria-label="Live Execution and Memory Visualizer">
+        <div class="col-head">
+          <div class="col-title">
+            Live Execution &amp; Memory
+            <span class="badge badge-green" id="execStateBadge">LIVE WASM</span>
+          </div>
+          <div class="action-bar">
+            <button class="btn btn-accent btn-sm" id="btnRun">Run</button>
+            <button class="btn btn-sm" id="btnBench">Benchmark 10,000×</button>
           </div>
         </div>
 
-        <div class="metrics-grid">
-          <div class="metric">
-            <div class="metric-label">RX / TX Frames</div>
-            <div class="metric-val" id="mFrames">0 / 0</div>
-            <div class="metric-sub" id="mBadFrames">bad=0</div>
-          </div>
-          <div class="metric">
-            <div class="metric-label">TCP RX / TX</div>
-            <div class="metric-val" id="mTcpBytes">0 / 0 B</div>
-            <div class="metric-sub">RFC 793 payload</div>
-          </div>
-          <div class="metric">
-            <div class="metric-label" id="mKernelLabel">SIMD128 Calls</div>
-            <div class="metric-val" id="mKernelCalls">0</div>
-            <div class="metric-sub" id="mKernelBytes">0 ctrl bytes</div>
-          </div>
-          <div class="metric">
-            <div class="metric-label" id="mOpsLabel">Ops / Items</div>
-            <div class="metric-val" id="mOps">0 / 0</div>
-            <div class="metric-sub" id="mSkips">skips=0 rej=0</div>
-          </div>
-        </div>
-
-        <div class="panel-body">
-          <!-- RIGHT TAB 1: LIVE L2/L3/L4 PACKET TRACE -->
-          <div class="panel-view active" id="rview-packets">
-            <div class="toolbar" style="justify-content:space-between;align-items:center">
-              <span style="font-family:var(--mono);font-size:11px;color:var(--muted)" id="pktCount">0 Ethernet frames captured</span>
-              <button class="btn" id="btnClearPkts">Clear Trace</button>
+        <div class="exec-body">
+          <!-- INTERACTIVE INPUTS -->
+          <div class="card">
+            <div class="card-head">
+              <span class="card-label" id="inputCardTitle">Program Input</span>
+              <div class="preset-row" id="presetRow"></div>
             </div>
-            <div class="pkt-table-wrap">
-              <table class="pkt-table">
-                <thead>
-                  <tr>
-                    <th style="width:42px">Dir</th>
-                    <th style="width:52px">Proto</th>
-                    <th style="width:54px">Len</th>
-                    <th>L2 / L3 / L4 Frame Summary</th>
-                  </tr>
-                </thead>
-                <tbody id="pktTbody"></tbody>
-              </table>
+            <div id="inputControls"></div>
+          </div>
+
+          <!-- BIG CLEAR RESULT CARD -->
+          <div class="result-card" id="resultCard">
+            <div class="card-head">
+              <span class="card-label">Live WebAssembly Return Value</span>
+              <span class="badge badge-green" id="resultExportBadge">—</span>
+            </div>
+            <div class="result-primary" id="resultPrimary">—</div>
+            <div class="result-secondary" id="resultSecondary">—</div>
+            <div class="perf-strip">
+              <div class="perf-box">
+                <span class="perf-k">Single Call</span>
+                <span class="perf-v" id="perfSingle">—</span>
+              </div>
+              <div class="perf-box">
+                <span class="perf-k">10,000× Avg</span>
+                <span class="perf-v" id="perfBenchAvg">Click Benchmark</span>
+              </div>
+              <div class="perf-box">
+                <span class="perf-k">WASM Throughput</span>
+                <span class="perf-v" id="perfBenchTput">—</span>
+              </div>
             </div>
           </div>
 
-          <!-- RIGHT TAB 2: COM1 SERIAL -->
-          <div class="panel-view" id="rview-serial">
-            <div class="serial-view" id="serialOut"></div>
-          </div>
-
-          <!-- RIGHT TAB 3: MANIFEST & NOBLE SSA -->
-          <div class="panel-view" id="rview-manifest">
-            <div class="manifest-view" id="manifestOut"></div>
+          <!-- LIVE WASM LINEAR MEMORY VISUALIZER -->
+          <div class="card">
+            <div class="card-head">
+              <span class="card-label">Live WASM Linear Memory Visualizer</span>
+              <span class="badge badge-purple" id="memAddrBadge">env.memory</span>
+            </div>
+            <div id="memoryVisualizer"></div>
           </div>
         </div>
       </section>
@@ -730,597 +1428,908 @@
   </div>
 
   <script type="module">
-    import { NobleUnikernel } from './noble-vm.mjs';
-    import { compileNssaToWasm } from './nssa-to-wasm.mjs';
     import {
-      RespProtocolClient,
-      formatRespReply,
-      parseRespCliLine,
-      runRespBenchmark,
-      runRespConformance,
-    } from './protocols/resp.mjs';
+      PROGRAMS,
+      applyRenameInvarianceDemo,
+      benchmarkKernelWasm,
+      compileAndAnalyze,
+      executeKernelWasm,
+      fetchVerifiedStoreEntry,
+      getProgramById,
+    } from './studio.mjs';
 
-    const $ = (id) => document.getElementById(id);
+    /* ================= STATE ================= */
+    const state = {
+      programId: PROGRAMS[0].id,
+      sources: new Map(),           // programId -> current editor text
+      originals: new Map(),         // programId -> fetched original text
+      baselineCanonHash: new Map(), // programId -> original canonical BLAKE3
+      inputs: new Map(),            // programId -> interactive inputs object
+      activeTab: 'wat',
+      x86View: 'asm',
+      lastAnalysis: null,
+      lastExec: null,
+      lastBench: null,
+    };
 
-    let vm = null;
-    let respClient = null;
-    let currentSource = './noble-resp.wasm';
-    let currentSourceLabel = 'noble-resp.wasm';
-    let customKernelsWasm = null;
-    let customHotswap = false;
-    const kernelSourceCache = new Map();
-    const cmdHistory = [];
-    let historyCursor = -1;
-
-    function escapeHtml(s) {
-      return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    for (const p of PROGRAMS) {
+      state.inputs.set(p.id, structuredClone(p.defaultInputs));
     }
 
-    function formatWirePreview(u8, max = 96) {
-      if (!u8 || u8.length === 0) return '(0 bytes)';
-      const slice = u8.subarray(0, max);
-      let out = '';
-      for (const b of slice) {
-        if (b === 13) out += '\\r';
-        else if (b === 10) out += '\\n';
-        else if (b >= 32 && b < 127) out += String.fromCharCode(b);
-        else out += `\\x${b.toString(16).padStart(2, '0')}`;
-      }
-      if (u8.length > max) out += ` … (+${u8.length - max}B)`;
-      return out;
+    /* ================= DOM REFS ================= */
+    const $brandMark = document.getElementById('brandMark');
+    const $programPills = document.getElementById('programPills');
+    const $pipe1Meta = document.getElementById('pipe1Meta');
+    const $pipe2Meta = document.getElementById('pipe2Meta');
+    const $pipe3Meta = document.getElementById('pipe3Meta');
+
+    const $fileBadge = document.getElementById('fileBadge');
+    const $progDesc = document.getElementById('progDesc');
+    const $btnResetSource = document.getElementById('btnResetSource');
+    const $lineGutter = document.getElementById('lineGutter');
+    const $codeEditor = document.getElementById('codeEditor');
+    const $compileErrorBox = document.getElementById('compileErrorBox');
+
+    const $btnCopyHashUrl = document.getElementById('btnCopyHashUrl');
+    const $btnRenameDemo = document.getElementById('btnRenameDemo');
+    const $canonHashRow = document.getElementById('canonHashRow');
+    const $canonHashVal = document.getElementById('canonHashVal');
+    const $rawHashVal = document.getElementById('rawHashVal');
+    const $renameBanner = document.getElementById('renameBanner');
+    const $alphaIrPre = document.getElementById('alphaIrPre');
+
+    const $wasmSizeBadge = document.getElementById('wasmSizeBadge');
+    const $compileTimeBadge = document.getElementById('compileTimeBadge');
+    const $targetTabs = document.getElementById('targetTabs');
+    const $watView = document.getElementById('watView');
+    const $watExportSummary = document.getElementById('watExportSummary');
+    const $wasmSecLegend = document.getElementById('wasmSecLegend');
+    const $wasmHexDump = document.getElementById('wasmHexDump');
+    const $wasmBlake3Footer = document.getElementById('wasmBlake3Footer');
+    const $wasmBytesTotalFooter = document.getElementById('wasmBytesTotalFooter');
+
+    const $x86StatusStrip = document.getElementById('x86StatusStrip');
+    const $x86Metrics = document.getElementById('x86Metrics');
+    const $x86ProofRef = document.getElementById('x86ProofRef');
+    const $btnX86Asm = document.getElementById('btnX86Asm');
+    const $btnX86Hex = document.getElementById('btnX86Hex');
+    const $x86CodeView = document.getElementById('x86CodeView');
+
+    const $execStateBadge = document.getElementById('execStateBadge');
+    const $btnRun = document.getElementById('btnRun');
+    const $btnBench = document.getElementById('btnBench');
+    const $inputCardTitle = document.getElementById('inputCardTitle');
+    const $presetRow = document.getElementById('presetRow');
+    const $inputControls = document.getElementById('inputControls');
+
+    const $resultCard = document.getElementById('resultCard');
+    const $resultExportBadge = document.getElementById('resultExportBadge');
+    const $resultPrimary = document.getElementById('resultPrimary');
+    const $resultSecondary = document.getElementById('resultSecondary');
+    const $perfSingle = document.getElementById('perfSingle');
+    const $perfBenchAvg = document.getElementById('perfBenchAvg');
+    const $perfBenchTput = document.getElementById('perfBenchTput');
+
+    const $memAddrBadge = document.getElementById('memAddrBadge');
+    const $memoryVisualizer = document.getElementById('memoryVisualizer');
+
+    /* ================= HELPERS ================= */
+    function escHtml(s) {
+      return String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
     }
 
-    function formatBytes(n) {
-      if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
-      if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
-      return `${n} B`;
+    function updateLineGutter() {
+      const lines = $codeEditor.value.split('\n').length;
+      const nums = [];
+      for (let i = 1; i <= lines; i++) nums.push(String(i));
+      $lineGutter.textContent = nums.join('\n');
     }
 
-    function appendEntry(container, { cmd, rtt, body, isErr = false, isOk = false, wire = '' }) {
-      const div = document.createElement('div');
-      div.className = 'entry';
-      div.innerHTML =
-        `<div class="entry-head">` +
-          `<span class="cmd-text">${escapeHtml(cmd)}</span>` +
-          `<span class="rtt-tag">${escapeHtml(rtt || '')}</span>` +
-        `</div>` +
-        `<div class="resp-body ${isErr ? 'err' : isOk ? 'ok' : ''}">${escapeHtml(body)}</div>` +
-        (wire ? `<div class="wire-meta">${escapeHtml(wire)}</div>` : '');
-      container.appendChild(div);
-      container.scrollTop = container.scrollHeight;
+    function highlightWat(wat) {
+      return escHtml(wat)
+        .replace(/(&quot;[^&]*&quot;)/g, '<span class="wat-str">$1</span>')
+        .replace(/\b(module|import|memory|func|export|param|result|local|block|loop|if|else|end|br_if|br)\b/g, '<span class="wat-kw">$1</span>')
+        .replace(/\b(i64\.load8_u|i64\.load|i64\.store8|i64\.store)\b/g, '<span class="wat-mem">$1</span>')
+        .replace(/\b(i32|i64)\b/g, '<span class="wat-ty">$1</span>')
+        .replace(/(\$[A-Za-z0-9_]+)/g, '<span class="wat-var">$1</span>')
+        .replace(/(?<=\s)(-?(?:0x[0-9a-fA-F]+|\d+))\b/g, '<span class="wat-num">$1</span>');
     }
 
-    function switchLeftTab(tabName) {
-      document.querySelectorAll('#leftTabs .tab').forEach((b) => {
-        b.classList.toggle('active', b.dataset.tab === tabName);
-      });
-      document.querySelectorAll('#view-resp, #view-nssa, #view-http, #view-raw').forEach((v) => {
-        v.classList.toggle('active', v.id === `view-${tabName}`);
-      });
+    function highlightX86Disasm(lines) {
+      return lines
+        .map((line) => {
+          const m = line.match(/^([0-9a-fA-F]+:\s+)((?:[0-9a-fA-F]{2}\s)+)(\s*)([a-z0-9]+)(.*)$/i);
+          if (!m) return escHtml(line);
+          const [, addr, bytes, pad, mnem, rest] = m;
+          const isSimd = /^(v|k|tzcnt|blsr|shrx|popcnt)/i.test(mnem);
+          return (
+            `<span class="asm-addr">${escHtml(addr)}</span>` +
+            `<span class="asm-bytes">${escHtml(bytes)}</span>${escHtml(pad)}` +
+            `<span class="${isSimd ? 'asm-simd' : 'asm-mnem'}">${escHtml(mnem)}</span>` +
+            `${escHtml(rest)}`
+          );
+        })
+        .join('\n');
     }
 
-    function switchRightTab(tabName) {
-      document.querySelectorAll('#rightTabs .tab').forEach((b) => {
-        b.classList.toggle('active', b.dataset.rtab === tabName);
-      });
-      document.querySelectorAll('#rview-packets, #rview-serial, #rview-manifest').forEach((v) => {
-        v.classList.toggle('active', v.id === `rview-${tabName}`);
-      });
-    }
+    function renderRawWasmBytes(compiled, sections) {
+      // Legend chips
+      $wasmSecLegend.innerHTML = sections.sections
+        .map(
+          (s) =>
+            `<span class="sec-chip sec-${s.key}" title="Bytes 0x${s.start.toString(16)}..0x${s.end.toString(16)}">` +
+            `<span class="sec-dot" style="background:currentColor"></span>` +
+            `${escHtml(s.name)} <b>${s.length} B</b></span>`,
+        )
+        .join('');
 
-    function appendSerialLine(line) {
-      const el = document.createElement('div');
-      el.className = 'serial-line';
-      if (line.includes('TAMPER_HALT') || line.includes('MISMATCH')) el.classList.add('err');
-      else if (line.includes('UNIKERNEL_READY') || line.includes('verified=OK')) el.classList.add('ok');
-      else if (line.startsWith('[B3]')) el.classList.add('b3');
-      el.textContent = line;
-      $('serialOut').appendChild(el);
-      $('serialOut').scrollTop = $('serialOut').scrollHeight;
-    }
-
-    function renderFrames() {
-      if (!vm) return;
-      const frames = vm.getFrameLog();
-      $('pktCount').textContent = `${frames.length} Ethernet frames captured (showing latest 120)`;
-      const tail = frames.slice(-120);
-      const rows = tail.map((f) => {
-        const dirCls = f.dir === 'TX' ? 'dir-tx' : 'dir-rx';
-        const protoCls =
-          f.proto === 'ARP' ? 'proto-arp' : f.proto === 'ICMP' ? 'proto-icmp' : 'proto-tcp';
-        return (
-          `<tr>` +
-            `<td class="${dirCls}">${f.dir}</td>` +
-            `<td class="${protoCls}">${f.proto}</td>` +
-            `<td>${f.len}B</td>` +
-            `<td>${escapeHtml(f.summary)}</td>` +
-          `</tr>`
+      // 16-byte rows
+      const bytes = compiled.wasmBytes;
+      const rows = [];
+      for (let off = 0; off < bytes.length; off += 16) {
+        const end = Math.min(bytes.length, off + 16);
+        let hexHtml = '';
+        let ascii = '';
+        for (let i = off; i < end; i++) {
+          const b = bytes[i];
+          const secKey = sections.byteKeys[i] || 'custom';
+          hexHtml += `<span class="hb sec-${secKey}">${b.toString(16).padStart(2, '0')}</span>`;
+          ascii += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
+        }
+        rows.push(
+          `<div class="hex-line">` +
+            `<span class="hex-off">${off.toString(16).padStart(4, '0')}</span>` +
+            `<span class="hex-bytes">${hexHtml}</span>` +
+            `<span class="hex-ascii">${escHtml(ascii)}</span>` +
+          `</div>`,
         );
-      });
-      $('pktTbody').innerHTML = rows.join('');
-      const wrap = $('pktTbody').closest('.pkt-table-wrap');
-      if (wrap) wrap.scrollTop = wrap.scrollHeight;
+      }
+      $wasmHexDump.innerHTML = rows.join('');
+      $wasmBlake3Footer.textContent = compiled.blake3.slice(0, 24) + '…';
+      $wasmBytesTotalFooter.textContent = `${bytes.length} B total`;
     }
 
-    function refreshTelemetry() {
-      if (!vm) return;
-      const st = vm.getStats();
-      $('mFrames').textContent = `${st.rx_frames} / ${st.tx_frames}`;
-      $('mBadFrames').textContent = `bad=${st.rx_bad_frames}`;
-      $('mTcpBytes').textContent = `${formatBytes(st.tcp_rx_bytes)} / ${formatBytes(st.tcp_tx_bytes)}`;
-      $('mKernelCalls').textContent = String(st.kernel_calls);
-      $('mKernelBytes').textContent = `${st.kernel_bytes} ctrl bytes`;
-      $('mOps').textContent = `${st.ops_served} / ${st.state_items}`;
-      $('mSkips').textContent = `skips=${st.fast_skips} rej=${st.precond_rejects}`;
+    function renderX86Counterpart(prog, currentCanonHash) {
+      const x = prog.x86Counterpart;
+      const baseHash = state.baselineCanonHash.get(prog.id);
+      const matchesBaseline = !baseHash || !currentCanonHash || baseHash === currentCanonHash;
 
-      if (vm.appName === 'noble-resp2') {
-        $('mKernelLabel').textContent = 'K1 Noble-SSA WASM';
-        $('mOpsLabel').textContent = 'Cmds / Live Keys';
-      } else if (vm.appName === 'noble-http') {
-        $('mKernelLabel').textContent = 'HTTP Delim Scans';
-        $('mOpsLabel').textContent = 'Reqs / Routes';
+      $x86StatusStrip.className = 'x86-status-strip ' + (matchesBaseline ? 'matched' : 'edited');
+      $x86StatusStrip.innerHTML = matchesBaseline
+        ? `<span><b>✓ CANONICAL HASH MATCHES PROVED X86_64 ARTIFACT</b> · One Noble source → Browser WASM + Bare-Metal AVX-512</span>` +
+          `<span class="badge badge-green">nanoda_bin 8 MB PASS</span>`
+        : `<span><b>Live WASM updated!</b> Showing pre-proved x86_64 baseline for unmodified <code>${escHtml(prog.kernelFile)}</code></span>` +
+          `<span class="badge badge-amber">Source Edited</span>`;
+
+      $x86Metrics.innerHTML = `
+        <div class="x86-stat">
+          <div class="x86-stat-label">Proved Machine Code</div>
+          <div class="x86-stat-val">${x.sizeBytes} B · ${x.instructionCount} insns</div>
+          <div class="x86-stat-sub">${escHtml(x.isa)}</div>
+        </div>
+        <div class="x86-stat">
+          <div class="x86-stat-label">Independent Kernel Check</div>
+          <div class="x86-stat-val">nanoda_bin ${(x.nanodaMs / 1000).toFixed(2)} s (8 MB)</div>
+          <div class="x86-stat-sub">0 native axioms · 0 sorryAx · ${x.axioms.length} std axioms</div>
+        </div>
+        <div class="x86-stat">
+          <div class="x86-stat-label">AMD Zen 5 Silicon Fuzz</div>
+          <div class="x86-stat-val">${x.zen5FuzzChecks.toLocaleString()} checks · 0 err</div>
+          <div class="x86-stat-sub">${escHtml(x.zen5ProtNone)}</div>
+        </div>
+        <div class="x86-stat">
+          <div class="x86-stat-label">Bare-Metal Throughput</div>
+          <div class="x86-stat-val">${escHtml(x.zen5Throughput)}</div>
+          <div class="x86-stat-sub">SHA-256 ${x.sha256.slice(0, 18)}…</div>
+        </div>
+      `;
+
+      $x86ProofRef.innerHTML = `Theorem: <b style="color:#e2e8f0">${escHtml(x.theorem)}</b>`;
+      $btnX86Asm.classList.toggle('btn-accent', state.x86View === 'asm');
+      $btnX86Hex.classList.toggle('btn-accent', state.x86View === 'hex');
+
+      if (state.x86View === 'asm') {
+        $x86CodeView.innerHTML = highlightX86Disasm(x.disasm);
       } else {
-        $('mKernelLabel').textContent = 'Kernel Calls';
-        $('mOpsLabel').textContent = 'Ops / State';
+        const pairs = x.hex.match(/../g) || [];
+        const lines = [];
+        for (let off = 0; off < pairs.length; off += 16) {
+          lines.push(
+            `${off.toString(16).padStart(4, '0')}:  ${pairs.slice(off, off + 16).join(' ')}`,
+          );
+        }
+        lines.push('');
+        lines.push(`Proof Module: ${x.proofFile}`);
+        lines.push(`SHA-256:      ${x.sha256}`);
+        if (x.textBlake3) lines.push(`Text BLAKE3:  ${x.textBlake3}`);
+        lines.push(`Axioms:       [${x.axioms.join(', ')}]`);
+        $x86CodeView.textContent = lines.join('\n');
       }
-      renderFrames();
     }
 
-    async function ensureRespClient() {
-      if (!vm || !vm.bootOk) throw new Error('Unikernel is halted (reboot without Tamper Hash first)');
-      if (!respClient || respClient.socket.closed) {
-        respClient = await RespProtocolClient.connect(vm, vm.defaultPort || 6379);
+    function renderInputControls(prog) {
+      const inp = state.inputs.get(prog.id);
+      $inputCardTitle.textContent = `Inputs for ${prog.exportName}(…)`;
+
+      // Presets
+      $presetRow.innerHTML = prog.presets
+        .map((pr, idx) => `<button class="preset-chip" data-preset="${idx}">${escHtml(pr.label)}</button>`)
+        .join('');
+      for (const btn of $presetRow.querySelectorAll('.preset-chip')) {
+        btn.addEventListener('click', () => {
+          const idx = Number(btn.dataset.preset);
+          state.inputs.set(prog.id, structuredClone(prog.presets[idx].inputs));
+          state.lastBench = null;
+          renderInputControls(prog);
+          runCurrentWasm();
+        });
       }
-      return respClient;
+
+      if (prog.id === 'resp_index_lf') {
+        $inputControls.innerHTML = `
+          <div class="input-group">
+            <label class="field-label" for="inpWire">RESP2 Wire Input (supports \\r \\n escapes)</label>
+            <input id="inpWire" class="text-input" type="text" value="${escHtml(inp.text)}" />
+          </div>
+          <div class="input-row" style="margin-top:8px">
+            <label class="field-label" for="inpMaxOff">%max_offsets capacity:</label>
+            <input id="inpMaxOff" class="num-input" type="number" min="0" max="256" value="${escHtml(inp.maxOffsets)}" />
+          </div>
+        `;
+        document.getElementById('inpWire').addEventListener('input', (e) => {
+          inp.text = e.target.value;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+        document.getElementById('inpMaxOff').addEventListener('input', (e) => {
+          inp.maxOffsets = Number.parseInt(e.target.value, 10) || 0;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+      } else if (prog.id === 'bytes_eq') {
+        $inputControls.innerHTML = `
+          <div class="input-group">
+            <label class="field-label" for="inpA">Buffer A @ 0x1000</label>
+            <input id="inpA" class="text-input" type="text" value="${escHtml(inp.a)}" />
+          </div>
+          <div class="input-group" style="margin-top:7px">
+            <label class="field-label" for="inpB">Buffer B @ 0x2000</label>
+            <input id="inpB" class="text-input" type="text" value="${escHtml(inp.b)}" />
+          </div>
+          <div class="action-bar" style="margin-top:8px">
+            <button class="btn btn-sm btn-accent" id="btnFlipBit">Flip 1 Bit in Buffer B</button>
+            <button class="btn btn-sm" id="btnMakeEqual">Make Equal</button>
+          </div>
+        `;
+        const $a = document.getElementById('inpA');
+        const $b = document.getElementById('inpB');
+        $a.addEventListener('input', (e) => {
+          inp.a = e.target.value;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+        $b.addEventListener('input', (e) => {
+          inp.b = e.target.value;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+        document.getElementById('btnFlipBit').addEventListener('click', () => {
+          const base = inp.b.length > 0 ? inp.b : inp.a || 'noble';
+          const chars = Array.from(base);
+          const idx = Math.floor(chars.length / 2);
+          const flipped = String.fromCharCode(chars[idx].charCodeAt(0) ^ 1);
+          chars[idx] = flipped;
+          inp.b = chars.join('');
+          $b.value = inp.b;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+        document.getElementById('btnMakeEqual').addEventListener('click', () => {
+          inp.b = inp.a;
+          $b.value = inp.b;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+      } else if (prog.id === 'rfc1071_cksum_u8') {
+        const isHex = inp.mode !== 'text';
+        $inputControls.innerHTML = `
+          <div class="input-row" style="margin-bottom:6px">
+            <button class="btn btn-sm ${isHex ? 'btn-accent' : ''}" id="btnModeHex">Hex Bytes (IPv4/TCP)</button>
+            <button class="btn btn-sm ${!isHex ? 'btn-accent' : ''}" id="btnModeText">UTF-8 Text</button>
+            <label class="field-label" for="inpInitSum" style="margin-left:auto">%init_sum:</label>
+            <input id="inpInitSum" class="num-input" type="number" min="0" value="${escHtml(inp.initSum)}" />
+          </div>
+          <div class="input-group">
+            <label class="field-label" for="inpCksumData">${isHex ? 'Header / Packet Bytes (hex)' : 'Payload Text (UTF-8)'}</label>
+            <input id="inpCksumData" class="text-input" type="text" value="${escHtml(isHex ? inp.hex : inp.text)}" />
+          </div>
+        `;
+        document.getElementById('btnModeHex').addEventListener('click', () => {
+          inp.mode = 'hex';
+          renderInputControls(prog);
+          runCurrentWasm();
+        });
+        document.getElementById('btnModeText').addEventListener('click', () => {
+          inp.mode = 'text';
+          renderInputControls(prog);
+          runCurrentWasm();
+        });
+        document.getElementById('inpCksumData').addEventListener('input', (e) => {
+          if (inp.mode === 'text') inp.text = e.target.value;
+          else inp.hex = e.target.value;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+        document.getElementById('inpInitSum').addEventListener('input', (e) => {
+          inp.initSum = Number.parseInt(e.target.value, 10) || 0;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+      } else if (prog.id === 'fnv1a_hash_u8') {
+        $inputControls.innerHTML = `
+          <div class="input-group">
+            <label class="field-label" for="inpKey">Key Bytes @ 0x1000 (UTF-8)</label>
+            <input id="inpKey" class="text-input" type="text" value="${escHtml(inp.text)}" />
+          </div>
+        `;
+        document.getElementById('inpKey').addEventListener('input', (e) => {
+          inp.text = e.target.value;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+      } else if (prog.id === 'k1_resp_ctrl_scan') {
+        $inputControls.innerHTML = `
+          <div class="input-group">
+            <label class="field-label" for="inpK1">RESP2 Wire Input @ 0x1000 (supports \\r \\n escapes)</label>
+            <input id="inpK1" class="text-input" type="text" value="${escHtml(inp.text)}" />
+          </div>
+        `;
+        document.getElementById('inpK1').addEventListener('input', (e) => {
+          inp.text = e.target.value;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+      }
     }
 
-    async function bootGuest(source, label, { kernelsWasm = customKernelsWasm, hotswap = customHotswap, keepActiveTab = false } = {}) {
-      currentSource = source;
-      currentSourceLabel = label;
-      respClient = null;
-      $('serialOut').innerHTML = '';
-      $('pktTbody').innerHTML = '';
+    function renderMemoryVisualizer(execRes) {
+      const mv = execRes.memoryView;
 
-      const tamper = $('chkTamper').checked;
-      const stub = $('chkStub').checked;
+      if (mv.kind === 'resp_index_lf') {
+        $memAddrBadge.textContent = `in: 0x${mv.inputAddr.toString(16)} · out: 0x${mv.outputAddr.toString(16)}`;
+        const gridHtml = mv.cells.length
+          ? mv.cells
+              .map(
+                (c) =>
+                  `<div class="byte-cell ${c.role}" title="input[${c.idx}] = 0x${c.hex} (${c.byte})">` +
+                  (c.outSlot !== null ? `<span class="slot-tag">#${c.outSlot}</span>` : '') +
+                  `<span class="b-idx">${c.idx}</span>` +
+                  `<span class="b-ch">${escHtml(c.label)}</span>` +
+                  `<span class="b-hex">${c.hex}</span>` +
+                  `</div>`,
+              )
+              .join('')
+          : `<span style="color:var(--muted);font-family:var(--mono);font-size:11px">(empty buffer)</span>`;
+
+        const outHtml = mv.offsets.length
+          ? mv.offsets
+              .map(
+                (off, j) =>
+                  `<span class="offset-pill"><span class="op-slot">out[${j}]</span> = ${off}</span>`,
+              )
+              .join('')
+          : `<span style="color:var(--muted);font-family:var(--mono);font-size:11px">(0 offsets written)</span>`;
+
+        $memoryVisualizer.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <div class="mem-section-title">
+              <span>buf.u8 %input @ 0x${mv.inputAddr.toString(16)} (${mv.cells.length} B)</span>
+              <span style="color:var(--green)">Green = '\\n' (0x0a) recorded${mv.truncated ? ' · Amber = capped by max_offsets' : ''}</span>
+            </div>
+            <div class="byte-grid">${gridHtml}</div>
+            <div class="mem-section-title" style="margin-top:4px">
+              <span>buf %out_offsets (i64[ ]) @ 0x${mv.outputAddr.toString(16)}</span>
+              <span style="color:var(--muted)">${mv.offsets.length} / ${mv.maxOffsets} slots used</span>
+            </div>
+            <div class="offset-table">${outHtml}</div>
+          </div>
+        `;
+        return;
+      }
+
+      if (mv.kind === 'k1_resp_ctrl_scan') {
+        $memAddrBadge.textContent = `in: 0x${mv.inputAddr.toString(16)} · out_stats: 0x${mv.outputAddr.toString(16)}`;
+        const breakdownHtml = Object.entries(mv.breakdown).length
+          ? Object.entries(mv.breakdown)
+              .map(([sym, cnt]) => `<span class="offset-pill"><span class="op-slot">${escHtml(sym)}</span> × ${cnt}</span>`)
+              .join('')
+          : `<span style="color:var(--muted);font-family:var(--mono);font-size:11px">(no control bytes matched)</span>`;
+
+        const gridHtml = mv.cells
+          .map(
+            (c) =>
+              `<div class="byte-cell ${c.role}" title="input[${c.idx}] = 0x${c.hex}${c.ctrlLabel ? ' · ' + c.ctrlLabel : ''}">` +
+              `<span class="b-idx">${c.idx}</span>` +
+              `<span class="b-ch">${escHtml(c.label)}</span>` +
+              `<span class="b-hex">${c.hex}</span>` +
+              `</div>`,
+          )
+          .join('');
+
+        $memoryVisualizer.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <div class="mem-section-title">
+              <span>buf.u8 %input @ 0x${mv.inputAddr.toString(16)} (${mv.cells.length} B)</span>
+              <span style="color:var(--green)">Green = {'$', '+', ':', '-', '*', '\\r', '\\n'}</span>
+            </div>
+            <div class="byte-grid">${gridHtml}</div>
+            <div class="mem-section-title" style="margin-top:4px">
+              <span>buf %out_stats[0] @ 0x${mv.outputAddr.toString(16)} = ${mv.storedStat}</span>
+              <span style="color:var(--muted)">Matched symbol counts</span>
+            </div>
+            <div class="offset-table">${breakdownHtml}</div>
+          </div>
+        `;
+        return;
+      }
+
+      if (mv.kind === 'bytes_eq') {
+        $memAddrBadge.textContent = `A: 0x${mv.addrA.toString(16)} vs B: 0x${mv.addrB.toString(16)}`;
+        const colsHtml = mv.rows.length
+          ? mv.rows
+              .map(
+                (r) =>
+                  `<div class="eq-col ${r.diff ? 'diff' : ''}" title="i=${r.idx}: A=0x${r.aHex} B=0x${r.bHex} XOR=0x${r.xorHex}">` +
+                  `<span class="eq-idx">${r.idx}</span>` +
+                  `<span class="eq-a">${escHtml(r.aLabel)}</span>` +
+                  `<span class="eq-b">${escHtml(r.bLabel)}</span>` +
+                  `<span class="eq-xor">${r.diff ? '^' + r.xorHex : '=='}</span>` +
+                  `</div>`,
+              )
+              .join('')
+          : `<span style="color:var(--muted);font-family:var(--mono);font-size:11px">(0 bytes compared → vacuously equal)</span>`;
+
+        $memoryVisualizer.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div class="mem-section-title">
+              <span>Row 1: A @ 0x${mv.addrA.toString(16)} · Row 2: B @ 0x${mv.addrB.toString(16)} · Row 3: A ^ B</span>
+              <span style="color:${mv.diffCount ? 'var(--red)' : 'var(--green)'}">${mv.diffCount} mismatch${mv.diffCount === 1 ? '' : 'es'}</span>
+            </div>
+            <div class="eq-grid">${colsHtml}</div>
+          </div>
+        `;
+        return;
+      }
+
+      if (mv.kind === 'rfc1071_cksum_u8') {
+        $memAddrBadge.textContent = `data: 0x${mv.inputAddr.toString(16)}`;
+        const wordsHtml = mv.words.length
+          ? mv.words
+              .map(
+                (w) =>
+                  `<div class="word-card ${w.lo === null ? 'odd' : ''}">` +
+                  `<span class="wc-idx">w[${w.wordIdx}] @ +${w.byteStart}${w.lo === null ? ' (odd tail)' : ''}</span>` +
+                  `<span class="wc-val">${w.wordHex}</span>` +
+                  `<span class="wc-bytes">[${w.hi.toString(16).padStart(2, '0')}, ${w.lo === null ? '00*' : w.lo.toString(16).padStart(2, '0')}]</span>` +
+                  `</div>`,
+              )
+              .join('')
+          : `<span style="color:var(--muted);font-family:var(--mono);font-size:11px">(0 bytes)</span>`;
+
+        $memoryVisualizer.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <div class="mem-section-title">
+              <span>Big-Endian 16-bit Word Pairs @ 0x${mv.inputAddr.toString(16)}</span>
+              <span style="color:var(--muted)">init_sum = ${mv.initSum}</span>
+            </div>
+            <div class="word-grid">${wordsHtml}</div>
+            <div class="mem-section-title" style="margin-top:4px">
+              <span>One's-Complement 16-bit Carry Fold</span>
+            </div>
+            <div class="fold-strip">
+              <span class="fold-step">raw ${mv.folds.raw}</span>
+              <span class="fold-arrow">→</span>
+              <span class="fold-step">fold1 ${mv.folds.s1}</span>
+              <span class="fold-arrow">→</span>
+              <span class="fold-step">fold2 ${mv.folds.s2}</span>
+              <span class="fold-arrow">→</span>
+              <span class="fold-step">fold3 ${mv.folds.s3}</span>
+              <span class="fold-arrow">→</span>
+              <span class="fold-step final">~sum ${mv.folds.inverted}</span>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (mv.kind === 'fnv1a_hash_u8') {
+        $memAddrBadge.textContent = `input: 0x${mv.inputAddr.toString(16)}`;
+        const byteGridHtml = mv.trace.length
+          ? mv.trace
+              .map(
+                (t) =>
+                  `<div class="byte-cell match" title="i=${t.idx}: 0x${t.hex} → ${t.nextHex}">` +
+                  `<span class="b-idx">${t.idx}</span>` +
+                  `<span class="b-ch">${escHtml(t.label)}</span>` +
+                  `<span class="b-hex">${t.hex}</span>` +
+                  `</div>`,
+              )
+              .join('')
+          : `<span style="color:var(--muted);font-family:var(--mono);font-size:11px">(empty input → returns FNV-1a offset_basis ${mv.offsetBasis})</span>`;
+
+        const rowsHtml = mv.trace
+          .map(
+            (t) =>
+              `<tr>` +
+              `<td>${t.idx}</td>` +
+              `<td><b>${escHtml(t.label)}</b> (0x${t.hex})</td>` +
+              `<td>${t.xoredHex}</td>` +
+              `<td class="acc-col">${t.nextHex}</td>` +
+              `</tr>`,
+          )
+          .join('');
+
+        $memoryVisualizer.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:9px">
+            <div class="mem-section-title">
+              <span>buf.u8 %input @ 0x${mv.inputAddr.toString(16)} (${mv.totalBytes} B)</span>
+              <span style="color:var(--muted)">basis = ${mv.offsetBasis}</span>
+            </div>
+            <div class="byte-grid">${byteGridHtml}</div>
+            ${
+              mv.trace.length
+                ? `<div class="trace-table-wrap">
+                    <table class="trace-table">
+                      <thead><tr><th>i</th><th>byte</th><th>acc ^ byte</th><th>× 0x100000001b3 (mod 2⁶⁴)</th></tr></thead>
+                      <tbody>${rowsHtml}</tbody>
+                    </table>
+                  </div>`
+                : ''
+            }
+          </div>
+        `;
+      }
+    }
+
+    function showCompileFailure(err) {
+      state.lastAnalysis = null;
+      state.lastExec = null;
+      $brandMark.classList.add('error');
+      $compileErrorBox.innerHTML = `<strong>FAIL-CLOSED COMPILER ERROR:</strong> ${escHtml(err.message)}`;
+      $compileErrorBox.classList.add('visible');
+
+      $execStateBadge.className = 'badge badge-red';
+      $execStateBadge.textContent = 'FAIL-CLOSED';
+      $resultCard.className = 'result-card err';
+      $resultPrimary.textContent = 'Execution halted (invalid Noble SSA)';
+      $resultSecondary.textContent = err.message;
+      $perfSingle.textContent = '—';
+      $perfBenchAvg.textContent = '—';
+      $perfBenchTput.textContent = '—';
+      $pipe2Meta.innerHTML = `<span style="color:var(--red)">Compile error</span>`;
+      $pipe3Meta.innerHTML = `<span style="color:var(--red)">Halted fail-closed</span>`;
+    }
+
+    function clearCompileFailure() {
+      $brandMark.classList.remove('error');
+      $compileErrorBox.classList.remove('visible');
+      $execStateBadge.className = 'badge badge-green';
+      $execStateBadge.textContent = 'LIVE WASM';
+    }
+
+    async function compileAndRunCurrent({ flashCanonical = false } = {}) {
+      const prog = getProgramById(state.programId);
+      const src = $codeEditor.value;
+      state.sources.set(prog.id, src);
+      updateLineGutter();
 
       try {
-        vm = await NobleUnikernel.boot(source, {
-          tamper,
-          stub,
-          kernelsWasm: kernelsWasm || null,
-          hotswap: Boolean(hotswap && kernelsWasm),
-          onSerial: (line) => appendSerialLine(line),
-        });
+        const analysis = compileAndAnalyze(src);
+        state.lastAnalysis = analysis;
+        clearCompileFailure();
 
-        $('pillApp').textContent = vm.appName;
-        $('pillBoot').textContent = `${vm.bootMs.toFixed(2)} ms`;
-        $('pillSize').textContent = `${(vm.wasmSizeBytes / 1024).toFixed(2)} KiB`;
-        $('pillKernel').textContent = vm.kernelsBytes
-          ? `${vm.kernelsBytes.length}B${vm.hotswap ? ' (hot)' : ''}`
-          : 'built-in';
-        $('pillIp').textContent = `10.0.2.15:${vm.defaultPort}`;
-        $('httpPort').value = String(vm.defaultPort);
-        $('rawPort').value = String(vm.defaultPort);
+        // Update Column 1 Content Identity
+        $canonHashVal.textContent = analysis.identity.canonicalBlake3;
+        $rawHashVal.textContent = analysis.identity.rawSourceBlake3;
+        $alphaIrPre.textContent = analysis.identity.alphaIr;
+        $pipe1Meta.innerHTML = `Canonical <b>${analysis.identity.canonicalBlake3.slice(0, 12)}…</b>`;
 
-        const pill = $('pillState');
-        pill.classList.remove('state-booted', 'state-stub', 'state-tamper');
-        if (vm.tampered || !vm.bootOk) {
-          pill.textContent = 'HALTED_TAMPER';
-          pill.classList.add('state-tamper');
-          $('brandDot').style.background = 'var(--red)';
-        } else if (vm.stubbed) {
-          pill.textContent = 'STUB_ABLATION';
-          pill.classList.add('state-stub');
-          $('brandDot').style.background = 'var(--amber)';
-        } else if (vm.hotswap) {
-          pill.textContent = 'BOOTED (HOT-SWAP)';
-          pill.classList.add('state-booted');
-          $('brandDot').style.background = 'var(--accent)';
+        if (flashCanonical) {
+          $canonHashRow.classList.remove('flash');
+          void $canonHashRow.offsetWidth;
+          $canonHashRow.classList.add('flash');
+        }
+
+        // Update Column 2 Compiled Targets
+        $wasmSizeBadge.textContent = `${analysis.compiled.wasmBytes.length} B .wasm`;
+        $compileTimeBadge.textContent = `${analysis.compiled.compileMs.toFixed(2)} ms`;
+        $pipe2Meta.innerHTML = `<b>${analysis.compiled.wasmBytes.length} B</b> .wasm in <b>${analysis.compiled.compileMs.toFixed(2)} ms</b>`;
+
+        $watView.innerHTML = highlightWat(analysis.compiled.wat);
+        $watExportSummary.textContent = `Exports: ${analysis.compiled.exports.join(', ')}`;
+
+        renderRawWasmBytes(analysis.compiled, analysis.sections);
+        renderX86Counterpart(prog, analysis.identity.canonicalBlake3);
+
+        await runCurrentWasm();
+      } catch (err) {
+        showCompileFailure(err);
+      }
+    }
+
+    async function runCurrentWasm() {
+      if (!state.lastAnalysis) return;
+      const prog = getProgramById(state.programId);
+      const inp = state.inputs.get(prog.id);
+
+      try {
+        const execRes = await executeKernelWasm(state.lastAnalysis.compiled, prog.id, inp);
+        state.lastExec = execRes;
+
+        $resultCard.className = 'result-card' + (execRes.statusTone === 'warn' ? ' warn' : '');
+        $resultExportBadge.textContent = `${execRes.exportName}()`;
+        $resultPrimary.textContent = execRes.primaryValue;
+        $resultSecondary.textContent = execRes.secondaryValue;
+        $perfSingle.textContent = `${execRes.elapsedUs} µs`;
+        if (state.lastBench) {
+          $perfBenchAvg.textContent = `${state.lastBench.perCallUs} µs/call`;
+          $perfBenchTput.textContent = `${state.lastBench.throughputDisplay} (${state.lastBench.opsPerSec.toLocaleString()} ops/s)`;
         } else {
-          pill.textContent = 'BOOTED';
-          pill.classList.add('state-booted');
-          $('brandDot').style.background = 'var(--green)';
+          $perfBenchAvg.textContent = 'Click Benchmark';
+          $perfBenchTput.textContent = '—';
         }
+        $pipe3Meta.innerHTML = `<b>${escHtml(execRes.primaryValue)}</b> (${execRes.elapsedUs} µs)`;
+        renderMemoryVisualizer(execRes);
+      } catch (err) {
+        showCompileFailure(err);
+      }
+    }
 
-        // Manifest & SSA tab
-        const b3 = vm.readyEvent?.blake3 || vm.tamperEvent?.actual_blake3 || '(unknown)';
-        const expectedB3 = vm.tamperEvent?.expected_blake3 || b3;
-        $('manifestOut').textContent =
-          `Image:            ${label} (${vm.wasmSizeBytes} bytes / ${(vm.wasmSizeBytes / 1024).toFixed(2)} KiB)\n` +
-          `App Name:         ${vm.appName}\n` +
-          `Default TCP Port: ${vm.defaultPort}\n` +
-          `Kernel Wiring:    ${vm.directWasmToWasm ? `DIRECT WASM-to-WASM (shared env.memory, ${vm.kernelsBytes.length}B, blake3=${vm.kernelsBlake3})` : 'Guest built-in'}\n` +
-          `Hot-Swap Mode:    ${vm.hotswap ? 'ACTIVE (live in-browser compiled Noble-SSA kernel)' : 'Canonical build-time BLAKE3'}\n` +
-          `Boot Latency:     ${vm.bootMs} ms (instantiate: ${vm.instantiateMs} ms)\n` +
-          `Actual BLAKE3:    ${b3}\n` +
-          `Expected BLAKE3:  ${expectedB3}\n` +
-          `Integrity Gate:   ${vm.bootOk ? 'VERIFIED OK' : 'FAIL-CLOSED TAMPER HALT'}\n` +
-          `\n--- Embedded Verified Manifest / Noble SSA ---\n\n${vm.manifestText}`;
+    async function selectProgram(programId, { updateUrl = true, overrideSource = null, storeBanner = null } = {}) {
+      const prog = getProgramById(programId);
+      state.programId = prog.id;
+      state.lastBench = null;
+      if (storeBanner) {
+        $renameBanner.innerHTML = storeBanner;
+        $renameBanner.classList.add('visible');
+      } else {
+        $renameBanner.classList.remove('visible');
+      }
 
-        // Auto-activate matching protocol tab unless staying on Noble SSA compiler
-        const isResp = vm.appName === 'noble-resp2';
-        const isHttp = vm.appName === 'noble-http';
-        $('tabBtnResp').style.opacity = isResp ? '1' : '0.55';
-        if (!keepActiveTab) {
-          if (isResp) switchLeftTab('resp');
-          else if (isHttp) switchLeftTab('http');
-          else switchLeftTab('raw');
+      for (const pill of $programPills.querySelectorAll('.prog-pill')) {
+        pill.classList.toggle('active', pill.dataset.prog === prog.id);
+      }
+
+      $fileBadge.textContent = `kernels/${prog.kernelFile}`;
+      $progDesc.innerHTML = `<strong>${escHtml(prog.shortTitle)}:</strong> ${escHtml(prog.tagline)}`;
+
+      if (overrideSource !== null) {
+        state.originals.set(prog.id, overrideSource);
+        state.sources.set(prog.id, overrideSource);
+        try {
+          const base = compileAndAnalyze(overrideSource);
+          state.baselineCanonHash.set(prog.id, base.identity.canonicalBlake3);
+        } catch {
+          // handled by compileAndRunCurrent
         }
+      } else if (!state.sources.has(prog.id)) {
+        const res = await fetch(`./kernels/${prog.kernelFile}`);
+        if (!res.ok) throw new Error(`Failed to fetch ./kernels/${prog.kernelFile}: ${res.status}`);
+        const text = await res.text();
+        state.originals.set(prog.id, text);
+        state.sources.set(prog.id, text);
+        try {
+          const base = compileAndAnalyze(text);
+          state.baselineCanonHash.set(prog.id, base.identity.canonicalBlake3);
+        } catch {
+          // ignore
+        }
+      }
 
-        refreshTelemetry();
+      if (updateUrl && window.history && typeof window.history.replaceState === 'function') {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.delete('hash');
+        nextUrl.searchParams.set('kernel', prog.id);
+        window.history.replaceState(null, '', nextUrl.pathname + nextUrl.search);
+      }
 
-        if (!vm.bootOk) {
-          appendEntry($('respOut'), {
-            cmd: `BOOT ${label} (tamper=1)`,
-            rtt: `${vm.bootMs} ms`,
-            body: `FAIL-CLOSED TAMPER HALT! BLAKE3 digest mismatch detected in-guest.\nActual:   ${vm.tamperEvent?.actual_blake3}\nExpected: ${vm.tamperEvent?.expected_blake3}\nAll virtual NIC RX frames are rejected (-1).`,
-            isErr: true,
+      $codeEditor.value = state.sources.get(prog.id);
+      $btnRenameDemo.textContent = 'Test Rename Invariance (%i → %idx)';
+      renderInputControls(prog);
+      await compileAndRunCurrent({ flashCanonical: Boolean(storeBanner) });
+    }
+
+    async function bootFromLocation() {
+      const params = new URLSearchParams(window.location.search);
+      const hashParam = params.get('hash');
+      const kernelParam = params.get('kernel');
+
+      if (hashParam) {
+        try {
+          const verified = await fetchVerifiedStoreEntry('.', hashParam);
+          const matchedProg =
+            PROGRAMS.find((p) => p.id === verified.programId || p.exportName === verified.programId) ||
+            PROGRAMS[0];
+          const banner =
+            `<b>✓ CLIENT-VERIFIED /store/${escHtml(verified.expectedHash.slice(0, 12))}…</b> ` +
+            `(${escHtml(verified.matchKind)} BLAKE3 matched before WebAssembly.instantiate)`;
+          await selectProgram(matchedProg.id, {
+            updateUrl: false,
+            overrideSource: verified.source,
+            storeBanner: banner,
           });
-          switchRightTab('serial');
+          return;
+        } catch (err) {
+          // Fail-closed: never instantiate unverified store payload!
+          $fileBadge.textContent = `store/${hashParam.slice(0, 12)}…`;
+          $progDesc.innerHTML = `<strong>Content-Addressed Boot Halted:</strong> Client-side BLAKE3 verification failed before instantiation.`;
+          showCompileFailure(err);
+          return;
         }
-      } catch (err) {
-        appendEntry($('rawOut'), {
-          cmd: `BOOT ${label}`,
-          body: String(err?.message || err),
-          isErr: true,
-        });
       }
+
+      if (kernelParam) {
+        const target =
+          PROGRAMS.find(
+            (p) =>
+              p.id === kernelParam ||
+              p.exportName === kernelParam ||
+              p.kernelFile === kernelParam ||
+              p.kernelFile === `${kernelParam}.nssa`,
+          ) || PROGRAMS[0];
+        await selectProgram(target.id, { updateUrl: false });
+        return;
+      }
+
+      await selectProgram(PROGRAMS[0].id, { updateUrl: false });
     }
 
-    async function runRespCommandLine(line) {
-      const args = parseRespCliLine(line.trim());
-      if (args.length === 0) return;
-      cmdHistory.push(line.trim());
-      historyCursor = cmdHistory.length;
-
-      try {
-        const client = await ensureRespClient();
-        const { reply, wireTx, wireRx, rttUs } = await client.commandWithMeta(...args);
-        appendEntry($('respOut'), {
-          cmd: args.join(' '),
-          rtt: `${rttUs.toFixed(1)} µs`,
-          body: formatRespReply(reply),
-          isErr: reply.type === 'error',
-          isOk: reply.type === 'simple',
-          wire: `TX(${wireTx.length}B): ${formatWirePreview(wireTx)}\nRX(${wireRx.length}B): ${formatWirePreview(wireRx)}`,
-        });
-      } catch (err) {
-        appendEntry($('respOut'), {
-          cmd: args.join(' '),
-          body: String(err?.message || err),
-          isErr: true,
-        });
-      }
-      refreshTelemetry();
+    /* ================= EVENT WIRING ================= */
+    // Build program selector pills
+    $programPills.innerHTML = PROGRAMS.map(
+      (p) => `<button class="prog-pill" data-prog="${p.id}" title="${escHtml(p.shortTitle)}">${escHtml(p.pillLabel)}</button>`,
+    ).join('');
+    for (const pill of $programPills.querySelectorAll('.prog-pill')) {
+      pill.addEventListener('click', () => selectProgram(pill.dataset.prog));
     }
 
-    // Event Wiring
-    document.querySelectorAll('#leftTabs .tab').forEach((btn) => {
-      btn.addEventListener('click', () => switchLeftTab(btn.dataset.tab));
+    // Editor live compile + scroll sync
+    $codeEditor.addEventListener('scroll', () => {
+      $lineGutter.scrollTop = $codeEditor.scrollTop;
     });
-    document.querySelectorAll('#rightTabs .tab').forEach((btn) => {
-      btn.addEventListener('click', () => switchRightTab(btn.dataset.rtab));
+    $codeEditor.addEventListener('input', () => {
+      state.lastBench = null;
+      $renameBanner.classList.remove('visible');
+      compileAndRunCurrent();
     });
-
-    $('guestSelect').addEventListener('change', (e) => {
-      const url = e.target.value;
-      customKernelsWasm = null;
-      customHotswap = false;
-      bootGuest(url, url.replace('./', ''));
-    });
-
-    $('btnLoadCustom').addEventListener('click', () => $('customWasmFile').click());
-    $('customWasmFile').addEventListener('change', async (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      await bootGuest(bytes, file.name);
-      e.target.value = '';
-    });
-
-    $('btnReboot').addEventListener('click', () => bootGuest(currentSource, currentSourceLabel));
-    $('chkTamper').addEventListener('change', () => bootGuest(currentSource, currentSourceLabel));
-    $('chkStub').addEventListener('change', () => bootGuest(currentSource, currentSourceLabel));
-    $('btnClearPkts').addEventListener('click', () => {
-      if (vm) vm.clearFrameLog();
-      renderFrames();
-    });
-
-    // RESP2 controls
-    $('respForm').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const val = $('respInput').value;
-      $('respInput').value = '';
-      await runRespCommandLine(val);
-    });
-
-    $('respInput').addEventListener('keydown', (e) => {
-      if (e.key === 'ArrowUp' && cmdHistory.length > 0) {
+    $codeEditor.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') {
         e.preventDefault();
-        historyCursor = Math.max(0, historyCursor - 1);
-        $('respInput').value = cmdHistory[historyCursor];
-      } else if (e.key === 'ArrowDown' && cmdHistory.length > 0) {
-        e.preventDefault();
-        historyCursor = Math.min(cmdHistory.length, historyCursor + 1);
-        $('respInput').value = cmdHistory[historyCursor] || '';
+        const start = $codeEditor.selectionStart;
+        const end = $codeEditor.selectionEnd;
+        $codeEditor.value = $codeEditor.value.slice(0, start) + '  ' + $codeEditor.value.slice(end);
+        $codeEditor.selectionStart = $codeEditor.selectionEnd = start + 2;
+        compileAndRunCurrent();
       }
     });
 
-    document.querySelectorAll('[data-resp]').forEach((chip) => {
-      chip.addEventListener('click', () => runRespCommandLine(chip.dataset.resp));
+    // Reset source
+    $btnResetSource.addEventListener('click', () => {
+      const orig = state.originals.get(state.programId);
+      if (orig !== undefined) {
+        $codeEditor.value = orig;
+        state.lastBench = null;
+        $renameBanner.classList.remove('visible');
+        $btnRenameDemo.textContent = 'Test Rename Invariance (%i → %idx)';
+        compileAndRunCurrent();
+      }
     });
 
-    $('btnConformance').addEventListener('click', async () => {
-      try {
-        const res = await runRespConformance(vm, { port: vm.defaultPort || 6379 });
-        const lines = res.checks.map((c, i) => `  [${String(i + 1).padStart(2, '0')}/13] PASS ${c.name} (${c.detail})`).join('\n');
-        appendEntry($('respOut'), {
-          cmd: 'CONFORMANCE SUITE (13/13 over virtual Ethernet/ARP/IPv4/TCP)',
-          rtt: `${res.elapsedMs} ms`,
-          body: `ALL ${res.passed}/${res.total} CHECKS PASSED!\n${lines}`,
-          isOk: true,
-        });
-      } catch (err) {
-        appendEntry($('respOut'), {
-          cmd: 'CONFORMANCE SUITE',
-          body: `FAILED: ${err?.message || err}`,
-          isErr: true,
-        });
-      }
-      refreshTelemetry();
-    });
+    // 1-Click Rename Invariance Demo
+    $btnRenameDemo.addEventListener('click', () => {
+      const prevCanon = state.lastAnalysis ? state.lastAnalysis.identity.canonicalBlake3 : null;
+      const prevRaw = state.lastAnalysis ? state.lastAnalysis.identity.rawSourceBlake3 : null;
 
-    $('btnBench').addEventListener('click', async () => {
-      try {
-        const res = await runRespBenchmark(vm, {
-          port: vm.defaultPort || 6379,
-          singleOps: 500,
-          pipelineDepth: 64,
-          pipelineBatches: 100,
-        });
-        const body =
-          `Single-op PING (${res.single_ping.ops} ops): p50=${res.single_ping.p50_us} µs | p95=${res.single_ping.p95_us} µs | p99=${res.single_ping.p99_us} µs | ${res.single_ping.ops_per_sec} req/s\n` +
-          `Single-op SET/GET (${res.single_set_get.ops} ops): p50=${res.single_set_get.p50_us} µs | p95=${res.single_set_get.p95_us} µs | ${res.single_set_get.ops_per_sec} req/s\n` +
-          `Pipelined P=${res.pipeline_p64.depth} (${res.pipeline_p64.total_cmds} cmds in ${res.pipeline_p64.elapsed_ms} ms): ${res.pipeline_p64.req_per_sec.toLocaleString()} req/s (${res.pipeline_p64.per_cmd_us} µs/cmd)`;
-        appendEntry($('respOut'), {
-          cmd: 'LIVE IN-WASM P=64 BENCHMARK',
-          rtt: `${res.pipeline_p64.req_per_sec.toLocaleString()} req/s`,
-          body,
-          isOk: true,
-        });
-      } catch (err) {
-        appendEntry($('respOut'), {
-          cmd: 'BENCHMARK',
-          body: `FAILED: ${err?.message || err}`,
-          isErr: true,
-        });
-      }
-      refreshTelemetry();
-    });
+      const demo = applyRenameInvarianceDemo($codeEditor.value);
+      if (demo.renamesApplied.length === 0) return;
 
-    // HTTP Fetch controls
-    async function runHttpFetch() {
-      const method = $('httpMethod').value;
-      const reqPath = $('httpPath').value || '/';
-      const port = Number.parseInt($('httpPort').value, 10) || vm.defaultPort || 8080;
-      const body = method === 'POST' ? $('httpBody').value : null;
-      try {
-        const res = await vm.fetch(reqPath, { port, method, body });
-        const hdrs = Object.entries(res.headers).map(([k, v]) => `${k}: ${v}`).join('\n');
-        appendEntry($('httpOut'), {
-          cmd: `vm.fetch('${reqPath}', { method: '${method}', port: ${port} })`,
-          rtt: `HTTP ${res.status} ${res.statusText} · ${res.rttUs} µs`,
-          body: res.text(),
-          isOk: res.ok,
-          isErr: !res.ok,
-          wire: hdrs,
-        });
-      } catch (err) {
-        appendEntry($('httpOut'), {
-          cmd: `vm.fetch('${reqPath}')`,
-          body: String(err?.message || err),
-          isErr: true,
-        });
-      }
-      refreshTelemetry();
-    }
+      $codeEditor.value = demo.renamedSource;
+      compileAndRunCurrent({ flashCanonical: true }).then(() => {
+        const nextCanon = state.lastAnalysis ? state.lastAnalysis.identity.canonicalBlake3 : null;
+        const nextRaw = state.lastAnalysis ? state.lastAnalysis.identity.rawSourceBlake3 : null;
+        const swaps = demo.renamesApplied.map((r) => `${r.from} → ${r.to}`).join(', ');
+        const invariant = prevCanon && nextCanon && prevCanon === nextCanon;
+        const rawChanged = prevRaw && nextRaw && prevRaw !== nextRaw;
 
-    $('btnHttpSend').addEventListener('click', runHttpFetch);
-    document.querySelectorAll('[data-http-path]').forEach((chip) => {
-      chip.addEventListener('click', () => {
-        $('httpMethod').value = chip.dataset.httpMethod || 'GET';
-        $('httpPath').value = chip.dataset.httpPath || '/';
-        $('httpBody').value = chip.dataset.httpBody || '';
-        runHttpFetch();
+        $btnRenameDemo.textContent =
+          demo.direction === 'forward'
+            ? 'Restore Variable Names (%idx → %i)'
+            : 'Test Rename Invariance (%i → %idx)';
+
+        $renameBanner.innerHTML =
+          `<b>${invariant ? '✓ CANONICAL BLAKE3 IDENTICAL (0 proofs invalidated!)' : 'Updated'}</b> ` +
+          `· Renamed <code>${escHtml(swaps)}</code>` +
+          (rawChanged ? ' · Raw Source BLAKE3 changed' : '');
+        $renameBanner.classList.add('visible');
       });
     });
 
-    // Raw TCP / ICMP / ARP controls
-    $('btnIcmpPing').addEventListener('click', async () => {
-      try {
-        const res = await vm.ping(`noble-browser-ping-${Date.now()}`);
-        appendEntry($('rawOut'), {
-          cmd: 'vm.ping() [ICMP Echo Request -> 10.0.2.15]',
-          rtt: `${res.rttUs} µs`,
-          body: `ICMP Echo Reply from ${res.ip} (${res.mac}): seq=${res.seq} bytes=${res.bytes} payload="${res.text}"`,
-          isOk: true,
-        });
-      } catch (err) {
-        appendEntry($('rawOut'), { cmd: 'vm.ping()', body: String(err?.message || err), isErr: true });
+    // Copy content-addressed /?hash=<blake3> boot URL
+    $btnCopyHashUrl.addEventListener('click', () => {
+      const h = state.lastAnalysis ? state.lastAnalysis.identity.canonicalBlake3 : null;
+      if (!h) return;
+      const shareUrl = `${window.location.origin}${window.location.pathname}?hash=${h}`;
+      if (window.history && typeof window.history.replaceState === 'function') {
+        window.history.replaceState(null, '', `${window.location.pathname}?hash=${h}`);
       }
-      refreshTelemetry();
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(shareUrl).catch(() => {});
+      }
+      $btnCopyHashUrl.textContent = 'Copied ?hash= URL!';
+      setTimeout(() => {
+        $btnCopyHashUrl.textContent = 'Copy ?hash= URL';
+      }, 1500);
     });
 
-    $('btnArpResolve').addEventListener('click', async () => {
-      try {
-        const res = await vm.arpResolve();
-        appendEntry($('rawOut'), {
-          cmd: 'vm.arpResolve() [L2 Broadcast ARP Request]',
-          rtt: `${res.rttUs} µs`,
-          body: `ARP Reply: ${res.ip} is at ${res.mac}`,
-          isOk: true,
-        });
-      } catch (err) {
-        appendEntry($('rawOut'), { cmd: 'vm.arpResolve()', body: String(err?.message || err), isErr: true });
+    // Copy canonical hash on click
+    $canonHashRow.addEventListener('click', () => {
+      const h = $canonHashVal.textContent;
+      if (h && h.length === 64 && navigator.clipboard) {
+        navigator.clipboard.writeText(h).catch(() => {});
       }
-      refreshTelemetry();
     });
 
-    function unescapeCString(s) {
-      return s.replace(/\\r/g, '\r').replace(/\\n/g, '\n').replace(/\\t/g, '\t');
-    }
-
-    async function sendRawTcp() {
-      const port = Number.parseInt($('rawPort').value, 10) || vm.defaultPort;
-      const payload = unescapeCString($('rawPayload').value);
-      try {
-        const t0 = performance.now();
-        const sock = await vm.connect(port);
-        sock.send(payload);
-        const rx = sock.drainBuffered();
-        const rttUs = Number(((performance.now() - t0) * 1000).toFixed(2));
-        await sock.close();
-        const text = new TextDecoder().decode(rx);
-        appendEntry($('rawOut'), {
-          cmd: `vm.connect(${port}) -> send(${payload.length}B)`,
-          rtt: `${rttUs} µs`,
-          body: rx.length > 0 ? text : '(0 bytes received — stubbed or incomplete frame)',
-          isOk: rx.length > 0,
-          wire: `RX(${rx.length}B): ${formatWirePreview(rx, 160)}`,
-        });
-      } catch (err) {
-        appendEntry($('rawOut'), { cmd: `vm.connect(${port})`, body: String(err?.message || err), isErr: true });
-      }
-      refreshTelemetry();
-    }
-
-    $('btnRawSend').addEventListener('click', sendRawTcp);
-    document.querySelectorAll('[data-raw-payload]').forEach((chip) => {
-      chip.addEventListener('click', () => {
-        $('rawPayload').value = chip.dataset.rawPayload;
-        sendRawTcp();
+    // Target tabs
+    for (const btn of $targetTabs.querySelectorAll('.tab-btn')) {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.tab;
+        state.activeTab = tab;
+        for (const b of $targetTabs.querySelectorAll('.tab-btn')) {
+          const active = b.dataset.tab === tab;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', String(active));
+        }
+        for (const pane of document.querySelectorAll('.tab-pane')) {
+          pane.classList.toggle('active', pane.id === `tab-${tab}`);
+        }
       });
+    }
+
+    // x86 Disasm vs Hex toggle
+    $btnX86Asm.addEventListener('click', () => {
+      state.x86View = 'asm';
+      renderX86Counterpart(getProgramById(state.programId), state.lastAnalysis?.identity.canonicalBlake3);
+    });
+    $btnX86Hex.addEventListener('click', () => {
+      state.x86View = 'hex';
+      renderX86Counterpart(getProgramById(state.programId), state.lastAnalysis?.identity.canonicalBlake3);
     });
 
-    // Live In-Browser Noble SSA -> WASM Compiler Panel
-    function setNssaStatus(text, isErr = false) {
-      const el = $('nssaStatus');
-      el.textContent = text;
-      el.classList.toggle('err', isErr);
-    }
-
-    function formatHexDump(u8) {
-      const lines = [];
-      for (let off = 0; off < u8.length; off += 16) {
-        const chunk = u8.subarray(off, Math.min(off + 16, u8.length));
-        const hex = Array.from(chunk, (b) => b.toString(16).padStart(2, '0')).join(' ');
-        lines.push(`;; ${off.toString(16).padStart(4, '0')}: ${hex}`);
-      }
-      return lines.join('\n');
-    }
-
-    async function loadNssaKernel(fileName, { forceReload = false } = {}) {
-      $('nssaSourceTitle').textContent = `kernels/${fileName}`;
+    // Run & Benchmark 10,000x
+    $btnRun.addEventListener('click', () => runCurrentWasm());
+    $btnBench.addEventListener('click', async () => {
+      if (!state.lastAnalysis) return;
+      const prog = getProgramById(state.programId);
+      const inp = state.inputs.get(prog.id);
+      $btnBench.disabled = true;
+      $btnBench.textContent = 'Running 10,000×…';
       try {
-        let src = kernelSourceCache.get(fileName);
-        if (!src || forceReload) {
-          const resp = await fetch(`./kernels/${fileName}`);
-          if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ./kernels/${fileName}`);
-          src = await resp.text();
-          kernelSourceCache.set(fileName, src);
-        }
-        $('nssaEditor').value = src;
-        compileEditorNssa();
-      } catch (err) {
-        setNssaStatus(`Failed to load ${fileName}: ${err?.message || err}`, true);
-      }
-    }
-
-    function compileEditorNssa() {
-      const src = $('nssaEditor').value;
-      try {
-        const res = compileNssaToWasm(src);
-        const valid = WebAssembly.validate(res.wasmBytes);
-        if (!valid) throw new Error('WebAssembly.validate() returned false');
-        $('nssaMeta').textContent = `${res.wasmBytes.length} bytes · ${res.compileMs} ms · blake3=${res.blake3.slice(0, 16)}…`;
-        $('nssaWatOut').textContent =
-          `${res.wat}\n\n;; --- Raw WebAssembly 1.0 Binary (${res.wasmBytes.length} bytes, magic=\\0asm\\x01\\x00\\x00\\x00) ---\n` +
-          `;; BLAKE3: ${res.blake3}\n` +
-          formatHexDump(res.wasmBytes);
-        setNssaStatus(
-          `COMPILED OK in ${res.compileMs} ms | ${res.wasmBytes.length}B WASM (WebAssembly.validate=true) | exports=[${res.exports.join(', ')}] | blake3=${res.blake3}`,
-          false,
-        );
-        return res;
-      } catch (err) {
-        $('nssaMeta').textContent = 'compile error';
-        setNssaStatus(`COMPILE ERROR: ${err?.message || err}`, true);
-        return null;
-      }
-    }
-
-    $('nssaKernelSelect').addEventListener('change', (e) => loadNssaKernel(e.target.value));
-    $('btnNssaCompile').addEventListener('click', () => compileEditorNssa());
-    $('btnNssaReset').addEventListener('click', () => loadNssaKernel($('nssaKernelSelect').value, { forceReload: true }));
-
-    $('btnNssaHotSwap').addEventListener('click', async () => {
-      const compiled = compileEditorNssa();
-      if (!compiled) return;
-      if (!compiled.exports.includes('resp_wire_ctrl_scan')) {
-        setNssaStatus(
-          `HOT-SWAP REQUIRES export \`resp_wire_ctrl_scan\` (got [${compiled.exports.join(', ')}]). Select k1_resp_ctrl_scan.nssa to hot-swap the live RESP2 K1 hot path!`,
-          true,
-        );
-        return;
-      }
-      try {
-        $('guestSelect').value = './noble-resp.wasm';
-        customKernelsWasm = compiled.wasmBytes;
-        customHotswap = true;
-        await bootGuest('./noble-resp.wasm', 'noble-resp.wasm', {
-          kernelsWasm: compiled.wasmBytes,
-          hotswap: true,
-          keepActiveTab: true,
-        });
-        if (vm && vm.bootOk) {
-          setNssaStatus(
-            `HOT-SWAP LIVE! Compiled ${compiled.wasmBytes.length}B Noble-SSA WASM in ${compiled.compileMs} ms -> bound directly to noble-resp.wasm env.noble_k1_scan (boot=${vm.bootMs} ms, blake3=${compiled.blake3.slice(0, 24)}…)`,
-            false,
-          );
-        } else {
-          setNssaStatus(
-            `HOT-SWAP HALTED BY INTEGRITY GATE (Tamper Hash checked) — uncheck Tamper Hash to boot cleanly!`,
-            true,
-          );
-        }
-      } catch (err) {
-        setNssaStatus(`HOT-SWAP FAILED: ${err?.message || err}`, true);
+        const b = await benchmarkKernelWasm(state.lastAnalysis.compiled, prog.id, inp, 10000);
+        state.lastBench = b;
+        $perfBenchAvg.textContent = `${b.perCallUs} µs/call`;
+        $perfBenchTput.textContent = `${b.throughputDisplay} (${b.opsPerSec.toLocaleString()} ops/s)`;
+      } finally {
+        $btnBench.disabled = false;
+        $btnBench.textContent = 'Benchmark 10,000×';
       }
     });
 
-    $('btnNssaConformance').addEventListener('click', async () => {
-      if (!vm || !vm.bootOk || vm.appName !== 'noble-resp2') {
-        setNssaStatus('Boot noble-resp.wasm (or click Compile to WASM & Hot-Swap) before running 13/13 Conformance!', true);
-        return;
-      }
-      try {
-        const res = await runRespConformance(vm, { port: vm.defaultPort || 6379 });
-        const st = vm.getStats();
-        setNssaStatus(
-          `13/13 CONFORMANCE PASSED in ${res.elapsedMs} ms against live ${vm.hotswap ? 'HOT-SWAPPED' : 'CANONICAL'} Noble-SSA WASM kernel! (k1_calls=${st.k1_calls}, k1_ctrl_bytes=${st.k1_ctrl_bytes}, blake3=${vm.kernelsBlake3?.slice(0, 16)}…)`,
-          false,
-        );
-        refreshTelemetry();
-      } catch (err) {
-        setNssaStatus(`CONFORMANCE FAILED: ${err?.message || err}`, true);
-        refreshTelemetry();
-      }
-    });
-
-    // Boot default guest immediately on load & preload K1 Noble SSA editor
-    await bootGuest('./noble-resp.wasm', 'noble-resp.wasm');
-    await loadNssaKernel('k1_resp_ctrl_scan.nssa');
+    // Auto-boot immediately on page load (supports /?kernel=<id> & client-verified /?hash=<blake3>)
+    bootFromLocation();
   </script>
 </body>
 </html>

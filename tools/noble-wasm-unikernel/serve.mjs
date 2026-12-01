@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Zero-Dependency Bun HTTP Dev Server for Noble Browser WASM Unikernel Platform
+ * Zero-Dependency Bun HTTP Dev Server for Pure Noble SSA Studio & WASM Unikernel Platform
  *
  * Usage:
  *   bun tools/noble-wasm-unikernel/serve.mjs [--port 8088] [--host 127.0.0.1] [--check]
@@ -9,6 +9,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { PROGRAMS, computeAlphaNormalizedBlake3 } from './studio.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -25,8 +27,67 @@ const MIME_TYPES = {
   '.wat': 'text/plain; charset=utf-8',
 };
 
+const COMMON_HEADERS = {
+  'Cache-Control': 'no-store',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Embedder-Policy': 'require-corp',
+};
+
+/**
+ * Build content-addressed BLAKE3 store index over `kernels/*.nssa`.
+ * Keys every kernel by BOTH its canonical alpha-normalized BLAKE3 and raw source BLAKE3.
+ */
+export function buildContentStore(rootDir = __dirname) {
+  const byHash = new Map();
+  const items = [];
+  const kernelsDir = path.join(path.resolve(rootDir), 'kernels');
+
+  for (const prog of PROGRAMS) {
+    const filePath = path.join(kernelsDir, prog.kernelFile);
+    if (!fs.existsSync(filePath)) continue;
+    const source = fs.readFileSync(filePath, 'utf8');
+    const id = computeAlphaNormalizedBlake3(source);
+    const entry = {
+      programId: prog.id,
+      kernelFile: prog.kernelFile,
+      exportName: prog.exportName,
+      canonicalBlake3: id.canonicalBlake3,
+      rawSourceBlake3: id.rawSourceBlake3,
+      source,
+    };
+    byHash.set(id.canonicalBlake3, { ...entry, matchKind: 'canonical' });
+    if (!byHash.has(id.rawSourceBlake3)) {
+      byHash.set(id.rawSourceBlake3, { ...entry, matchKind: 'raw' });
+    }
+    items.push({
+      programId: entry.programId,
+      kernelFile: entry.kernelFile,
+      exportName: entry.exportName,
+      canonicalBlake3: entry.canonicalBlake3,
+      rawSourceBlake3: entry.rawSourceBlake3,
+    });
+  }
+
+  return { byHash, items };
+}
+
+function jsonResponse(obj, status = 200, extraHeaders = {}) {
+  const body = JSON.stringify(obj, null, 2);
+  const bytes = new TextEncoder().encode(body);
+  return new Response(bytes, {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': String(bytes.byteLength),
+      ...COMMON_HEADERS,
+      ...extraHeaders,
+    },
+  });
+}
+
 export function startDevServer({ host = '127.0.0.1', port = 8088, rootDir = __dirname } = {}) {
   const resolvedRoot = path.resolve(rootDir);
+  const store = buildContentStore(resolvedRoot);
 
   const server = Bun.serve({
     hostname: host,
@@ -34,6 +95,41 @@ export function startDevServer({ host = '127.0.0.1', port = 8088, rootDir = __di
     fetch(req) {
       const url = new URL(req.url);
       let reqPath = decodeURIComponent(url.pathname);
+
+      // Content-addressed BLAKE3 store routes: `/store` and `/store/<blake3>`
+      if (reqPath === '/store' || reqPath === '/store/') {
+        return jsonResponse({
+          schema: 'noble-content-store/v1',
+          count: store.items.length,
+          items: store.items,
+        });
+      }
+      if (reqPath.startsWith('/store/')) {
+        const hash = reqPath.slice('/store/'.length).trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(hash)) {
+          return jsonResponse(
+            { error: 'Invalid BLAKE3 hash format (expected 64 lowercase hex chars)' },
+            400,
+          );
+        }
+        const entry = store.byHash.get(hash);
+        if (!entry) {
+          return jsonResponse({ error: `Hash not found in store: ${hash}` }, 404);
+        }
+        return jsonResponse(
+          {
+            schema: 'noble-content-store-entry/v1',
+            requestedHash: hash,
+            ...entry,
+          },
+          200,
+          {
+            'X-Noble-Canonical-Blake3': entry.canonicalBlake3,
+            'X-Noble-Raw-Blake3': entry.rawSourceBlake3,
+          },
+        );
+      }
+
       if (reqPath === '/') reqPath = '/index.html';
 
       // Strict path traversal guard
@@ -54,9 +150,7 @@ export function startDevServer({ host = '127.0.0.1', port = 8088, rootDir = __di
         headers: {
           'Content-Type': contentType,
           'Content-Length': String(bytes.byteLength),
-          'Cache-Control': 'no-store',
-          'Cross-Origin-Opener-Policy': 'same-origin',
-          'Cross-Origin-Embedder-Policy': 'require-corp',
+          ...COMMON_HEADERS,
         },
       });
     },
@@ -83,14 +177,20 @@ if (import.meta.main) {
 
   if (checkMode) {
     try {
+      const store = buildContentStore(__dirname);
+      const firstHash = store.items[0]?.canonicalBlake3;
       const endpoints = [
         ['/', 'text/html'],
+        ['/studio.mjs', 'text/javascript'],
+        ['/unikernel.html', 'text/html'],
         ['/noble-vm.mjs', 'text/javascript'],
         ['/nssa-to-wasm.mjs', 'text/javascript'],
         ['/protocols/resp.mjs', 'text/javascript'],
         ['/noble-kernels.wasm', 'application/wasm'],
         ['/noble-resp.wasm', 'application/wasm'],
         ['/noble-http.wasm', 'application/wasm'],
+        ['/store', 'application/json'],
+        ...(firstHash ? [[`/store/${firstHash}`, 'application/json']] : []),
         ['/kernels/k1_resp_ctrl_scan.nssa', 'text/plain'],
         ['/kernels/resp_index_lf.nssa', 'text/plain'],
         ['/kernels/fnv1a_hash_u8.nssa', 'text/plain'],
@@ -110,13 +210,16 @@ if (import.meta.main) {
       server.stop(true);
     }
   } else {
-    console.log(`Noble Browser WASM Unikernel Console serving on ${baseUrl}`);
-    console.log(`  Console:        ${baseUrl}/`);
-    console.log(`  SDK:            ${baseUrl}/noble-vm.mjs`);
-    console.log(`  NSSA Compiler:  ${baseUrl}/nssa-to-wasm.mjs`);
-    console.log(`  Noble Kernels:  ${baseUrl}/noble-kernels.wasm (5 direct Noble-SSA kernels)`);
-    console.log(`  RESP2 Plugin:   ${baseUrl}/protocols/resp.mjs`);
-    console.log(`  RESP Guest:     ${baseUrl}/noble-resp.wasm`);
-    console.log(`  HTTP Guest:     ${baseUrl}/noble-http.wasm`);
+    console.log(`Pure Noble SSA Studio & WASM Unikernel Server running on ${baseUrl}`);
+    console.log(`  Pure Noble Studio: ${baseUrl}/`);
+    console.log(`  Content Store:     ${baseUrl}/store  (or ${baseUrl}/?hash=<blake3>)`);
+    console.log(`  Unikernel Demo:    ${baseUrl}/unikernel.html`);
+    console.log(`  Studio Module:     ${baseUrl}/studio.mjs`);
+    console.log(`  NSSA Compiler:     ${baseUrl}/nssa-to-wasm.mjs`);
+    console.log(`  Noble Kernels:     ${baseUrl}/noble-kernels.wasm (5 direct Noble-SSA kernels)`);
+    console.log(`  SDK:               ${baseUrl}/noble-vm.mjs`);
+    console.log(`  RESP2 Plugin:      ${baseUrl}/protocols/resp.mjs`);
+    console.log(`  RESP Guest:        ${baseUrl}/noble-resp.wasm`);
+    console.log(`  HTTP Guest:        ${baseUrl}/noble-http.wasm`);
   }
 }
