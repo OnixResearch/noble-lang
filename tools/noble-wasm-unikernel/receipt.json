@@ -1,0 +1,250 @@
+{
+  "schema": "noble-wasm-unikernel-receipt/v1",
+  "milestone": "GPU-HW-55D",
+  "timestamp_utc": "2026-12-01T17:59:31.946Z",
+  "status": "PASS",
+  "total_wall_ms": 1462.99,
+  "architecture": {
+    "platform": "wasm_platform.c + wasm_app.h + real unikernel_net.c (RFC 793 Ethernet/ARP/IPv4/ICMP/TCP)",
+    "runtime_sdk": "noble-vm.mjs (protocol-agnostic: boot, arpResolve, ping, connect, fetch)",
+    "optional_plugins": [
+      "protocols/resp.mjs"
+    ],
+    "zero_external_deps": true,
+    "zero_libc_imports": true
+  },
+  "guests": {
+    "http": {
+      "wasm_path": "noble-http.wasm",
+      "size_bytes": 28504,
+      "size_kib": 27.84,
+      "sha256": "8aefeac4da785682c26688083c7b70e4a6c7ca3d1d32378d488f869c57e423a1",
+      "blake3": "f0a8c3515636b1205961d78242d7bdfe96535541d8a71b99a9a4b69f29ca8eb1",
+      "manifest_blake3": "34492931a612340a5855fdeffb933b3409f57d8e511dca0875a1a68dd46d03c5",
+      "imports": [
+        "env.host_serial_write",
+        "env.host_tx_eth_frame"
+      ],
+      "boot_ms": 0.306,
+      "instantiate_ms": 0.422,
+      "arp_mac": "52:54:00:4e:4f:42",
+      "icmp_ping": {
+        "ok": true,
+        "rtt_us": 47.82,
+        "bytes": 23
+      },
+      "http_checks": {
+        "root_status": 200,
+        "health_status": 200,
+        "echo_status": 200,
+        "echo_bytes_matched": 62,
+        "stats_requests_served": 4,
+        "not_found_status": 404
+      },
+      "tamper_fail_closed": {
+        "passed": true,
+        "boot_rc": -1,
+        "rx_frame_rc": -1,
+        "actual_blake3": "42f86aa61a7eb640f47e3ac9e985a70444cd1b0704d4bd6114230544feec592f",
+        "expected_blake3": "34492931a612340a5855fdeffb933b3409f57d8e511dca0875a1a68dd46d03c5"
+      },
+      "stub_ablation": {
+        "passed": true,
+        "kernel_calls": 1,
+        "kernel_bytes": 0,
+        "fast_skips": 1,
+        "ops_served": 0
+      }
+    },
+    "resp": {
+      "wasm_path": "noble-resp.wasm",
+      "size_bytes": 39352,
+      "size_kib": 38.43,
+      "sha256": "65117fbe6c8d4b671310cc539732d246d3cb39b3d2eb189a4d4cba17600c5043",
+      "blake3": "c8931bde1ffd207772cc5626ed75896eaf591e9f21c5371def18d5de16d6f5ec",
+      "manifest_blake3": "710db4595982cd6ae322ce2fe398a65d55e1e297ac22a9d5622efdaa2eef149e",
+      "imports": [
+        "env.host_serial_write",
+        "env.host_tx_eth_frame"
+      ],
+      "boot_ms": 0.107,
+      "instantiate_ms": 0.914,
+      "reset_ms": 0.107,
+      "icmp_ping": {
+        "ok": true,
+        "rtt_us": 42.27,
+        "bytes": 23
+      },
+      "conformance": {
+        "passed": 13,
+        "total": 13,
+        "elapsed_ms": 7.45,
+        "checks": [
+          {
+            "name": "ping_basic",
+            "ok": true,
+            "detail": "+PONG"
+          },
+          {
+            "name": "ping_message",
+            "ok": true,
+            "detail": "hello noble"
+          },
+          {
+            "name": "echo_binary_nul",
+            "ok": true,
+            "detail": "11B exact"
+          },
+          {
+            "name": "set_get_overwrite_missing",
+            "ok": true,
+            "detail": "exact"
+          },
+          {
+            "name": "set_get_4kb_binary",
+            "ok": true,
+            "detail": "4096B bit-exact"
+          },
+          {
+            "name": "mget_mixed",
+            "ok": true,
+            "detail": "2 hits + 2 nils"
+          },
+          {
+            "name": "del_and_dbsize",
+            "ok": true,
+            "detail": "DBSIZE 2 -> 1"
+          },
+          {
+            "name": "unknown_command_err",
+            "ok": true,
+            "detail": "-ERR unknown command"
+          },
+          {
+            "name": "inline_ping",
+            "ok": true,
+            "detail": "+PONG"
+          },
+          {
+            "name": "trickle_1byte_framing",
+            "ok": true,
+            "detail": "36 single-byte Ethernet frames -> pass"
+          },
+          {
+            "name": "pipeline_1000_set_get",
+            "ok": true,
+            "detail": "1000 SET + 1000 GET 100% parity"
+          },
+          {
+            "name": "info_noble_verified_k1",
+            "ok": true,
+            "detail": "k1_calls=126 k1_ctrl_bytes=44575 rejects=0"
+          },
+          {
+            "name": "quit_clean_close",
+            "ok": true,
+            "detail": "+OK & guest FIN+ACK closed"
+          }
+        ]
+      },
+      "benchmark": {
+        "single_ping": {
+          "ops": 500,
+          "min_us": 1.76,
+          "p50_us": 2.64,
+          "p95_us": 4.64,
+          "p99_us": 6.17,
+          "max_us": 12.33,
+          "mean_us": 2.85,
+          "ops_per_sec": 340139.3
+        },
+        "single_set_get": {
+          "ops": 1000,
+          "min_us": 2.45,
+          "p50_us": 3.54,
+          "p95_us": 5.21,
+          "p99_us": 7.33,
+          "max_us": 42.7,
+          "mean_us": 3.8,
+          "ops_per_sec": 254121.1
+        },
+        "pipeline_p64": {
+          "depth": 64,
+          "batches": 100,
+          "total_cmds": 6400,
+          "elapsed_ms": 4.68,
+          "req_per_sec": 1367637.7,
+          "batch_p50_us": 43.73,
+          "batch_p95_us": 61.57,
+          "per_cmd_us": 0.73
+        },
+        "stats_after": {
+          "rx_frames": 1767,
+          "tx_frames": 1766,
+          "tcp_rx_bytes": 260066,
+          "tcp_tx_bytes": 73138,
+          "kernel_calls": 1764,
+          "kernel_bytes": 140412,
+          "ops_served": 7964,
+          "state_items": 96,
+          "boot_ok": 1,
+          "tampered": 0,
+          "stubbed": 0,
+          "rx_bad_frames": 0,
+          "fast_skips": 0,
+          "precond_rejects": 0,
+          "default_port": 6379,
+          "shutdown_requested": 0,
+          "k1_calls": 1764,
+          "k1_ctrl_bytes": 140412,
+          "cmds_served": 7964,
+          "live_keys": 96,
+          "k1_fast_skips": 0,
+          "k1_precond_rejects": 0
+        }
+      },
+      "tamper_fail_closed": {
+        "passed": true,
+        "boot_rc": -1,
+        "rx_frame_rc": -1,
+        "actual_blake3": "7a2b37729a117afc9e1620d2cd4b2eb318579bf97b77dd6e109d41ba950279f4",
+        "expected_blake3": "710db4595982cd6ae322ce2fe398a65d55e1e297ac22a9d5622efdaa2eef149e"
+      },
+      "stub_ablation": {
+        "passed": true,
+        "k1_calls": 1,
+        "k1_ctrl_bytes": 0,
+        "k1_fast_skips": 1,
+        "cmds_served": 0
+      }
+    }
+  },
+  "dev_server": {
+    "/": {
+      "status": 200,
+      "content_type": "text/html; charset=utf-8",
+      "bytes": 38470
+    },
+    "/noble-vm.mjs": {
+      "status": 200,
+      "content_type": "text/javascript; charset=utf-8",
+      "bytes": 33193
+    },
+    "/protocols/resp.mjs": {
+      "status": 200,
+      "content_type": "text/javascript; charset=utf-8",
+      "bytes": 21755
+    },
+    "/noble-resp.wasm": {
+      "status": 200,
+      "content_type": "application/wasm",
+      "bytes": 39352
+    },
+    "/noble-http.wasm": {
+      "status": 200,
+      "content_type": "application/wasm",
+      "bytes": 28504
+    }
+  },
+  "launch_command": "bun tools/noble-wasm-unikernel/serve.mjs --port 8088"
+}

@@ -1,0 +1,1091 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Noble Browser WASM Unikernel Console</title>
+  <style>
+    :root {
+      --bg: #080b10;
+      --panel: #0e131b;
+      --panel-alt: #131a25;
+      --border: #1e293b;
+      --border-hi: #334155;
+      --text: #e2e8f0;
+      --muted: #8b9bb4;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --purple: #a78bfa;
+      --mono: ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.45;
+      overflow: hidden;
+    }
+
+    .app {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      height: 100vh;
+    }
+
+    /* Top Hardware Status Rail */
+    .rail {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 14px;
+      background: linear-gradient(180deg, #111824 0%, #0c1119 100%);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      font-family: var(--mono);
+      font-size: 13px;
+      color: #f8fafc;
+      margin-right: 4px;
+    }
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 10px var(--accent);
+    }
+
+    .switcher {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--bg);
+      padding: 3px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    .switcher select, .btn {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--text);
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 5px 9px;
+      cursor: pointer;
+      transition: border-color 0.12s, background 0.12s;
+    }
+    .switcher select {
+      border: none;
+      background: transparent;
+      padding: 4px 6px;
+      outline: none;
+    }
+    .btn:hover { border-color: var(--accent); background: #182334; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary {
+      background: #0c4a6e;
+      border-color: #0284c7;
+      color: #e0f2fe;
+    }
+    .btn-primary:hover { background: #075985; }
+    .btn-danger {
+      background: #450a0a;
+      border-color: #b91c1c;
+      color: #fecaca;
+    }
+    .btn-amber {
+      background: #451a03;
+      border-color: #b45309;
+      color: #fde68a;
+    }
+
+    .pills {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-left: auto;
+    }
+    .pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 4px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .pill b { color: var(--text); font-weight: 600; }
+    .pill.state-booted {
+      background: rgba(52, 211, 153, 0.12);
+      border-color: rgba(52, 211, 153, 0.45);
+      color: var(--green);
+      font-weight: 700;
+    }
+    .pill.state-stub {
+      background: rgba(251, 191, 36, 0.14);
+      border-color: rgba(251, 191, 36, 0.5);
+      color: var(--amber);
+      font-weight: 700;
+    }
+    .pill.state-tamper {
+      background: rgba(248, 113, 113, 0.15);
+      border-color: rgba(248, 113, 113, 0.55);
+      color: var(--red);
+      font-weight: 700;
+    }
+
+    .toggle-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding-left: 6px;
+      border-left: 1px solid var(--border);
+    }
+    .toggle-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggle-label input { accent-color: var(--amber); cursor: pointer; }
+    .toggle-label.tamper input { accent-color: var(--red); }
+
+    /* Main 2-column split */
+    .main {
+      display: grid;
+      grid-template-columns: minmax(420px, 1.05fr) minmax(420px, 0.95fr);
+      height: 100%;
+      min-height: 0;
+    }
+
+    .pane {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      border-right: 1px solid var(--border);
+    }
+    .pane:last-child { border-right: none; }
+
+    .pane-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .pane-title {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--muted);
+    }
+
+    .tabs {
+      display: flex;
+      gap: 4px;
+    }
+    .tab {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 4px 9px;
+      border-radius: 4px;
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .tab:hover { color: var(--text); background: var(--panel-alt); }
+    .tab.active {
+      background: var(--panel-alt);
+      border-color: var(--border-hi);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .tab-badge {
+      display: inline-block;
+      margin-left: 4px;
+      padding: 0 4px;
+      border-radius: 3px;
+      font-size: 9.5px;
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--accent);
+    }
+
+    .panel-body {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .panel-view {
+      display: none;
+      flex: 1;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .panel-view.active { display: flex; }
+
+    /* Preset & Action Strips */
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      padding: 8px 12px;
+      background: #0b1017;
+      border-bottom: 1px solid var(--border);
+    }
+    .chip {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 4px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: #cbd5e1;
+      cursor: pointer;
+    }
+    .chip:hover { border-color: var(--accent); color: #fff; }
+
+    /* Terminal Output */
+    .terminal-out {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      background: #070a0f;
+    }
+    .entry {
+      margin-bottom: 10px;
+      padding-bottom: 8px;
+      border-bottom: 1px dashed #17202e;
+    }
+    .entry-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 3px;
+    }
+    .cmd-text { color: var(--accent); font-weight: 600; }
+    .rtt-tag { color: var(--green); font-size: 11px; }
+    .resp-body {
+      color: #e2e8f0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .resp-body.err { color: var(--red); }
+    .resp-body.ok { color: var(--green); }
+    .wire-meta {
+      margin-top: 3px;
+      font-size: 10.5px;
+      color: #64748b;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    /* Input Bar */
+    .input-row {
+      display: flex;
+      gap: 6px;
+      padding: 9px 12px;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+    }
+    .prompt-prefix {
+      display: flex;
+      align-items: center;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--green);
+      white-space: nowrap;
+    }
+    .text-input, .textarea-input, .select-input {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: #070a0f;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 6px 9px;
+      outline: none;
+    }
+    .text-input { flex: 1; }
+    .text-input:focus, .textarea-input:focus, .select-input:focus {
+      border-color: var(--accent);
+    }
+
+    .form-area {
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: #0b1017;
+      border-bottom: 1px solid var(--border);
+    }
+    .form-row { display: flex; gap: 6px; align-items: center; }
+    .textarea-input { width: 100%; min-height: 54px; resize: vertical; }
+
+    /* Right Pane Telemetry Grid */
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      padding: 10px 12px;
+      background: #0b1017;
+      border-bottom: 1px solid var(--border);
+    }
+    .metric {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 6px 8px;
+    }
+    .metric-label {
+      font-family: var(--mono);
+      font-size: 10px;
+      text-transform: uppercase;
+      color: var(--muted);
+      letter-spacing: 0.04em;
+    }
+    .metric-val {
+      font-family: var(--mono);
+      font-size: 15px;
+      font-weight: 700;
+      color: #f8fafc;
+      margin-top: 2px;
+    }
+    .metric-sub {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      color: #64748b;
+    }
+
+    /* Packet Table */
+    .pkt-table-wrap {
+      flex: 1;
+      overflow-y: auto;
+      background: #070a0f;
+    }
+    table.pkt-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    table.pkt-table th {
+      position: sticky;
+      top: 0;
+      background: var(--panel);
+      color: var(--muted);
+      text-align: left;
+      padding: 5px 8px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+    }
+    table.pkt-table td {
+      padding: 4px 8px;
+      border-bottom: 1px solid #111824;
+      vertical-align: top;
+    }
+    .dir-tx { color: var(--accent); font-weight: 700; }
+    .dir-rx { color: var(--green); font-weight: 700; }
+    .proto-arp { color: var(--amber); }
+    .proto-icmp { color: var(--purple); }
+    .proto-tcp { color: #e2e8f0; }
+
+    .serial-view, .manifest-view {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 12px;
+      background: #070a0f;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .serial-line { margin-bottom: 3px; color: #cbd5e1; }
+    .serial-line.ok { color: var(--green); }
+    .serial-line.err { color: var(--red); font-weight: 700; }
+    .serial-line.b3 { color: var(--accent); }
+
+    @media (max-width: 980px) {
+      html, body { overflow: auto; }
+      .main { grid-template-columns: 1fr; }
+      .metrics-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <!-- TOP HARDWARE STATUS RAIL -->
+    <header class="rail">
+      <div class="brand">
+        <span class="brand-dot" id="brandDot"></span>
+        NOBLE WASM UNIKERNEL
+      </div>
+
+      <div class="switcher">
+        <select id="guestSelect" title="Select Built-In Unikernel Guest">
+          <option value="./noble-resp.wasm">noble-resp.wasm (RESP2 :6379)</option>
+          <option value="./noble-http.wasm">noble-http.wasm (HTTP/1.1 :8080)</option>
+        </select>
+        <button class="btn" id="btnLoadCustom" title="Boot any custom .wasm built against wasm_app.h">Load custom .wasm…</button>
+        <input type="file" id="customWasmFile" accept=".wasm" style="display:none" />
+      </div>
+
+      <div class="toggle-wrap">
+        <button class="btn btn-primary" id="btnReboot">Reboot</button>
+        <label class="toggle-label tamper" title="Flip 1 bit in verified manifest before BLAKE3 check">
+          <input type="checkbox" id="chkTamper" /> Tamper Hash
+        </label>
+        <label class="toggle-label" title="Bind stubbed SIMD128 kernel (proves causal hot-path ablation)">
+          <input type="checkbox" id="chkStub" /> Stub Kernel
+        </label>
+      </div>
+
+      <div class="pills">
+        <span class="pill">APP <b id="pillApp">—</b></span>
+        <span class="pill">BOOT <b id="pillBoot">—</b></span>
+        <span class="pill">WASM <b id="pillSize">—</b></span>
+        <span class="pill">NIC <b id="pillIp">10.0.2.15:—</b></span>
+        <span class="pill">MAC <b id="pillMac">52:54:00:4e:4f:42</b></span>
+        <span class="pill state-booted" id="pillState">BOOTING</span>
+      </div>
+    </header>
+
+    <!-- MAIN SPLIT WORKSPACE -->
+    <main class="main">
+      <!-- LEFT PANE: INTERACTIVE PROTOCOL & NETWORK CONSOLE -->
+      <section class="pane">
+        <div class="pane-head">
+          <div class="pane-title">Virtual Network Client</div>
+          <div class="tabs" id="leftTabs">
+            <button class="tab active" data-tab="resp" id="tabBtnResp">RESP2 Plugin<span class="tab-badge">:6379</span></button>
+            <button class="tab" data-tab="http" id="tabBtnHttp">HTTP Fetch<span class="tab-badge">vm.fetch</span></button>
+            <button class="tab" data-tab="raw" id="tabBtnRaw">Raw TCP / ICMP<span class="tab-badge">vm.connect</span></button>
+          </div>
+        </div>
+
+        <div class="panel-body">
+          <!-- TAB 1: RESP2 PLUGIN -->
+          <div class="panel-view active" id="view-resp">
+            <div class="toolbar">
+              <button class="chip" data-resp="PING">PING</button>
+              <button class="chip" data-resp="SET alpha 42">SET alpha 42</button>
+              <button class="chip" data-resp="GET alpha">GET alpha</button>
+              <button class="chip" data-resp="MGET alpha beta">MGET alpha beta</button>
+              <button class="chip" data-resp="INFO">INFO</button>
+              <button class="chip" data-resp="DBSIZE">DBSIZE</button>
+              <button class="chip" data-resp="DEL alpha">DEL alpha</button>
+              <button class="btn btn-primary" id="btnConformance">13/13 Conformance</button>
+              <button class="btn" id="btnBench">Run P=64 Benchmark</button>
+            </div>
+            <div class="terminal-out" id="respOut"></div>
+            <form class="input-row" id="respForm">
+              <span class="prompt-prefix">10.0.2.15:6379&gt;</span>
+              <input class="text-input" id="respInput" type="text" placeholder="PING | SET key val | GET key | MGET k1 k2 | INFO" autocomplete="off" />
+              <button class="btn btn-primary" type="submit">Send</button>
+            </form>
+          </div>
+
+          <!-- TAB 2: HTTP FETCH (`vm.fetch`) -->
+          <div class="panel-view" id="view-http">
+            <div class="toolbar">
+              <button class="chip" data-http-method="GET" data-http-path="/">GET /</button>
+              <button class="chip" data-http-method="GET" data-http-path="/health">GET /health</button>
+              <button class="chip" data-http-method="GET" data-http-path="/stats">GET /stats</button>
+              <button class="chip" data-http-method="POST" data-http-path="/echo" data-http-body='{"hello":"noble-wasm-unikernel","simd128":true}'>POST /echo</button>
+              <button class="chip" data-http-method="GET" data-http-path="/missing">GET /missing (404)</button>
+            </div>
+            <div class="form-area">
+              <div class="form-row">
+                <select class="select-input" id="httpMethod">
+                  <option value="GET">GET</option>
+                  <option value="POST">POST</option>
+                </select>
+                <input class="text-input" id="httpPath" type="text" value="/health" placeholder="/health" />
+                <input class="text-input" id="httpPort" type="number" value="8080" style="max-width:84px" title="Guest TCP port" />
+                <button class="btn btn-primary" id="btnHttpSend">vm.fetch()</button>
+              </div>
+              <textarea class="textarea-input" id="httpBody" placeholder="Optional POST body (sent verbatim over virtual Ethernet/TCP)"></textarea>
+            </div>
+            <div class="terminal-out" id="httpOut"></div>
+          </div>
+
+          <!-- TAB 3: UNIVERSAL RAW TCP / ICMP / ARP -->
+          <div class="panel-view" id="view-raw">
+            <div class="toolbar">
+              <button class="btn btn-primary" id="btnIcmpPing">vm.ping() (ICMP Echo)</button>
+              <button class="btn" id="btnArpResolve">vm.arpResolve() (L2 ARP)</button>
+              <button class="chip" data-raw-payload="PING\r\n">Inline RESP PING\r\n</button>
+              <button class="chip" data-raw-payload="GET /health HTTP/1.1\r\nHost: 10.0.2.15\r\nConnection: close\r\n\r\n">Raw HTTP /health</button>
+            </div>
+            <div class="form-area">
+              <div class="form-row">
+                <span class="prompt-prefix">TCP Port:</span>
+                <input class="text-input" id="rawPort" type="number" value="6379" style="max-width:90px" />
+                <input class="text-input" id="rawPayload" type="text" value="PING\r\n" placeholder="Payload (\r and \n escapes supported)" />
+                <button class="btn btn-primary" id="btnRawSend">Send via vm.connect()</button>
+              </div>
+            </div>
+            <div class="terminal-out" id="rawOut"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT PANE: UNIVERSAL HARDWARE / VIRTUAL NIC TELEMETRY -->
+      <section class="pane">
+        <div class="pane-head">
+          <div class="pane-title">Virtual NIC &amp; Kernel Telemetry</div>
+          <div class="tabs" id="rightTabs">
+            <button class="tab active" data-rtab="packets">L2/L3/L4 Trace</button>
+            <button class="tab" data-rtab="serial">COM1 Serial</button>
+            <button class="tab" data-rtab="manifest">Manifest / SSA</button>
+          </div>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric">
+            <div class="metric-label">RX / TX Frames</div>
+            <div class="metric-val" id="mFrames">0 / 0</div>
+            <div class="metric-sub" id="mBadFrames">bad=0</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">TCP RX / TX</div>
+            <div class="metric-val" id="mTcpBytes">0 / 0 B</div>
+            <div class="metric-sub">RFC 793 payload</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label" id="mKernelLabel">SIMD128 Calls</div>
+            <div class="metric-val" id="mKernelCalls">0</div>
+            <div class="metric-sub" id="mKernelBytes">0 ctrl bytes</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label" id="mOpsLabel">Ops / Items</div>
+            <div class="metric-val" id="mOps">0 / 0</div>
+            <div class="metric-sub" id="mSkips">skips=0 rej=0</div>
+          </div>
+        </div>
+
+        <div class="panel-body">
+          <!-- RIGHT TAB 1: LIVE L2/L3/L4 PACKET TRACE -->
+          <div class="panel-view active" id="rview-packets">
+            <div class="toolbar" style="justify-content:space-between;align-items:center">
+              <span style="font-family:var(--mono);font-size:11px;color:var(--muted)" id="pktCount">0 Ethernet frames captured</span>
+              <button class="btn" id="btnClearPkts">Clear Trace</button>
+            </div>
+            <div class="pkt-table-wrap">
+              <table class="pkt-table">
+                <thead>
+                  <tr>
+                    <th style="width:42px">Dir</th>
+                    <th style="width:52px">Proto</th>
+                    <th style="width:54px">Len</th>
+                    <th>L2 / L3 / L4 Frame Summary</th>
+                  </tr>
+                </thead>
+                <tbody id="pktTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- RIGHT TAB 2: COM1 SERIAL -->
+          <div class="panel-view" id="rview-serial">
+            <div class="serial-view" id="serialOut"></div>
+          </div>
+
+          <!-- RIGHT TAB 3: MANIFEST & NOBLE SSA -->
+          <div class="panel-view" id="rview-manifest">
+            <div class="manifest-view" id="manifestOut"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module">
+    import { NobleUnikernel } from './noble-vm.mjs';
+    import {
+      RespProtocolClient,
+      formatRespReply,
+      parseRespCliLine,
+      runRespBenchmark,
+      runRespConformance,
+    } from './protocols/resp.mjs';
+
+    const $ = (id) => document.getElementById(id);
+
+    let vm = null;
+    let respClient = null;
+    let currentSource = './noble-resp.wasm';
+    let currentSourceLabel = 'noble-resp.wasm';
+    const cmdHistory = [];
+    let historyCursor = -1;
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    }
+
+    function formatWirePreview(u8, max = 96) {
+      if (!u8 || u8.length === 0) return '(0 bytes)';
+      const slice = u8.subarray(0, max);
+      let out = '';
+      for (const b of slice) {
+        if (b === 13) out += '\\r';
+        else if (b === 10) out += '\\n';
+        else if (b >= 32 && b < 127) out += String.fromCharCode(b);
+        else out += `\\x${b.toString(16).padStart(2, '0')}`;
+      }
+      if (u8.length > max) out += ` … (+${u8.length - max}B)`;
+      return out;
+    }
+
+    function formatBytes(n) {
+      if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+      if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+      return `${n} B`;
+    }
+
+    function appendEntry(container, { cmd, rtt, body, isErr = false, isOk = false, wire = '' }) {
+      const div = document.createElement('div');
+      div.className = 'entry';
+      div.innerHTML =
+        `<div class="entry-head">` +
+          `<span class="cmd-text">${escapeHtml(cmd)}</span>` +
+          `<span class="rtt-tag">${escapeHtml(rtt || '')}</span>` +
+        `</div>` +
+        `<div class="resp-body ${isErr ? 'err' : isOk ? 'ok' : ''}">${escapeHtml(body)}</div>` +
+        (wire ? `<div class="wire-meta">${escapeHtml(wire)}</div>` : '');
+      container.appendChild(div);
+      container.scrollTop = container.scrollHeight;
+    }
+
+    function switchLeftTab(tabName) {
+      document.querySelectorAll('#leftTabs .tab').forEach((b) => {
+        b.classList.toggle('active', b.dataset.tab === tabName);
+      });
+      document.querySelectorAll('#view-resp, #view-http, #view-raw').forEach((v) => {
+        v.classList.toggle('active', v.id === `view-${tabName}`);
+      });
+    }
+
+    function switchRightTab(tabName) {
+      document.querySelectorAll('#rightTabs .tab').forEach((b) => {
+        b.classList.toggle('active', b.dataset.rtab === tabName);
+      });
+      document.querySelectorAll('#rview-packets, #rview-serial, #rview-manifest').forEach((v) => {
+        v.classList.toggle('active', v.id === `rview-${tabName}`);
+      });
+    }
+
+    function appendSerialLine(line) {
+      const el = document.createElement('div');
+      el.className = 'serial-line';
+      if (line.includes('TAMPER_HALT') || line.includes('MISMATCH')) el.classList.add('err');
+      else if (line.includes('UNIKERNEL_READY') || line.includes('verified=OK')) el.classList.add('ok');
+      else if (line.startsWith('[B3]')) el.classList.add('b3');
+      el.textContent = line;
+      $('serialOut').appendChild(el);
+      $('serialOut').scrollTop = $('serialOut').scrollHeight;
+    }
+
+    function renderFrames() {
+      if (!vm) return;
+      const frames = vm.getFrameLog();
+      $('pktCount').textContent = `${frames.length} Ethernet frames captured (showing latest 120)`;
+      const tail = frames.slice(-120);
+      const rows = tail.map((f) => {
+        const dirCls = f.dir === 'TX' ? 'dir-tx' : 'dir-rx';
+        const protoCls =
+          f.proto === 'ARP' ? 'proto-arp' : f.proto === 'ICMP' ? 'proto-icmp' : 'proto-tcp';
+        return (
+          `<tr>` +
+            `<td class="${dirCls}">${f.dir}</td>` +
+            `<td class="${protoCls}">${f.proto}</td>` +
+            `<td>${f.len}B</td>` +
+            `<td>${escapeHtml(f.summary)}</td>` +
+          `</tr>`
+        );
+      });
+      $('pktTbody').innerHTML = rows.join('');
+      const wrap = $('pktTbody').closest('.pkt-table-wrap');
+      if (wrap) wrap.scrollTop = wrap.scrollHeight;
+    }
+
+    function refreshTelemetry() {
+      if (!vm) return;
+      const st = vm.getStats();
+      $('mFrames').textContent = `${st.rx_frames} / ${st.tx_frames}`;
+      $('mBadFrames').textContent = `bad=${st.rx_bad_frames}`;
+      $('mTcpBytes').textContent = `${formatBytes(st.tcp_rx_bytes)} / ${formatBytes(st.tcp_tx_bytes)}`;
+      $('mKernelCalls').textContent = String(st.kernel_calls);
+      $('mKernelBytes').textContent = `${st.kernel_bytes} ctrl bytes`;
+      $('mOps').textContent = `${st.ops_served} / ${st.state_items}`;
+      $('mSkips').textContent = `skips=${st.fast_skips} rej=${st.precond_rejects}`;
+
+      if (vm.appName === 'noble-resp2') {
+        $('mKernelLabel').textContent = 'K1 SIMD128 Calls';
+        $('mOpsLabel').textContent = 'Cmds / Live Keys';
+      } else if (vm.appName === 'noble-http') {
+        $('mKernelLabel').textContent = 'HTTP Delim Scans';
+        $('mOpsLabel').textContent = 'Reqs / Routes';
+      } else {
+        $('mKernelLabel').textContent = 'Kernel Calls';
+        $('mOpsLabel').textContent = 'Ops / State';
+      }
+      renderFrames();
+    }
+
+    async function ensureRespClient() {
+      if (!vm || !vm.bootOk) throw new Error('Unikernel is halted (reboot without Tamper Hash first)');
+      if (!respClient || respClient.socket.closed) {
+        respClient = await RespProtocolClient.connect(vm, vm.defaultPort || 6379);
+      }
+      return respClient;
+    }
+
+    async function bootGuest(source, label) {
+      currentSource = source;
+      currentSourceLabel = label;
+      respClient = null;
+      $('serialOut').innerHTML = '';
+      $('pktTbody').innerHTML = '';
+
+      const tamper = $('chkTamper').checked;
+      const stub = $('chkStub').checked;
+
+      try {
+        vm = await NobleUnikernel.boot(source, {
+          tamper,
+          stub,
+          onSerial: (line) => appendSerialLine(line),
+        });
+
+        $('pillApp').textContent = vm.appName;
+        $('pillBoot').textContent = `${vm.bootMs.toFixed(2)} ms`;
+        $('pillSize').textContent = `${(vm.wasmSizeBytes / 1024).toFixed(2)} KiB`;
+        $('pillIp').textContent = `10.0.2.15:${vm.defaultPort}`;
+        $('httpPort').value = String(vm.defaultPort);
+        $('rawPort').value = String(vm.defaultPort);
+
+        const pill = $('pillState');
+        pill.classList.remove('state-booted', 'state-stub', 'state-tamper');
+        if (vm.tampered || !vm.bootOk) {
+          pill.textContent = 'HALTED_TAMPER';
+          pill.classList.add('state-tamper');
+          $('brandDot').style.background = 'var(--red)';
+        } else if (vm.stubbed) {
+          pill.textContent = 'STUB_ABLATION';
+          pill.classList.add('state-stub');
+          $('brandDot').style.background = 'var(--amber)';
+        } else {
+          pill.textContent = 'BOOTED';
+          pill.classList.add('state-booted');
+          $('brandDot').style.background = 'var(--green)';
+        }
+
+        // Manifest & SSA tab
+        const b3 = vm.readyEvent?.blake3 || vm.tamperEvent?.actual_blake3 || '(unknown)';
+        const expectedB3 = vm.tamperEvent?.expected_blake3 || b3;
+        $('manifestOut').textContent =
+          `Image:            ${label} (${vm.wasmSizeBytes} bytes / ${(vm.wasmSizeBytes / 1024).toFixed(2)} KiB)\n` +
+          `App Name:         ${vm.appName}\n` +
+          `Default TCP Port: ${vm.defaultPort}\n` +
+          `Boot Latency:     ${vm.bootMs} ms (instantiate: ${vm.instantiateMs} ms)\n` +
+          `Actual BLAKE3:    ${b3}\n` +
+          `Expected BLAKE3:  ${expectedB3}\n` +
+          `Integrity Gate:   ${vm.bootOk ? 'VERIFIED OK' : 'FAIL-CLOSED TAMPER HALT'}\n` +
+          `\n--- Embedded Verified Manifest / Noble SSA ---\n\n${vm.manifestText}`;
+
+        // Auto-activate matching protocol tab
+        const isResp = vm.appName === 'noble-resp2';
+        const isHttp = vm.appName === 'noble-http';
+        $('tabBtnResp').style.opacity = isResp ? '1' : '0.55';
+        if (isResp) switchLeftTab('resp');
+        else if (isHttp) switchLeftTab('http');
+        else switchLeftTab('raw');
+
+        refreshTelemetry();
+
+        if (!vm.bootOk) {
+          appendEntry($('respOut'), {
+            cmd: `BOOT ${label} (tamper=1)`,
+            rtt: `${vm.bootMs} ms`,
+            body: `FAIL-CLOSED TAMPER HALT! BLAKE3 digest mismatch detected in-guest.\nActual:   ${vm.tamperEvent?.actual_blake3}\nExpected: ${vm.tamperEvent?.expected_blake3}\nAll virtual NIC RX frames are rejected (-1).`,
+            isErr: true,
+          });
+          switchRightTab('serial');
+        }
+      } catch (err) {
+        appendEntry($('rawOut'), {
+          cmd: `BOOT ${label}`,
+          body: String(err?.message || err),
+          isErr: true,
+        });
+      }
+    }
+
+    async function runRespCommandLine(line) {
+      const args = parseRespCliLine(line.trim());
+      if (args.length === 0) return;
+      cmdHistory.push(line.trim());
+      historyCursor = cmdHistory.length;
+
+      try {
+        const client = await ensureRespClient();
+        const { reply, wireTx, wireRx, rttUs } = await client.commandWithMeta(...args);
+        appendEntry($('respOut'), {
+          cmd: args.join(' '),
+          rtt: `${rttUs.toFixed(1)} µs`,
+          body: formatRespReply(reply),
+          isErr: reply.type === 'error',
+          isOk: reply.type === 'simple',
+          wire: `TX(${wireTx.length}B): ${formatWirePreview(wireTx)}\nRX(${wireRx.length}B): ${formatWirePreview(wireRx)}`,
+        });
+      } catch (err) {
+        appendEntry($('respOut'), {
+          cmd: args.join(' '),
+          body: String(err?.message || err),
+          isErr: true,
+        });
+      }
+      refreshTelemetry();
+    }
+
+    // Event Wiring
+    document.querySelectorAll('#leftTabs .tab').forEach((btn) => {
+      btn.addEventListener('click', () => switchLeftTab(btn.dataset.tab));
+    });
+    document.querySelectorAll('#rightTabs .tab').forEach((btn) => {
+      btn.addEventListener('click', () => switchRightTab(btn.dataset.rtab));
+    });
+
+    $('guestSelect').addEventListener('change', (e) => {
+      const url = e.target.value;
+      bootGuest(url, url.replace('./', ''));
+    });
+
+    $('btnLoadCustom').addEventListener('click', () => $('customWasmFile').click());
+    $('customWasmFile').addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      await bootGuest(bytes, file.name);
+      e.target.value = '';
+    });
+
+    $('btnReboot').addEventListener('click', () => bootGuest(currentSource, currentSourceLabel));
+    $('chkTamper').addEventListener('change', () => bootGuest(currentSource, currentSourceLabel));
+    $('chkStub').addEventListener('change', () => bootGuest(currentSource, currentSourceLabel));
+    $('btnClearPkts').addEventListener('click', () => {
+      if (vm) vm.clearFrameLog();
+      renderFrames();
+    });
+
+    // RESP2 controls
+    $('respForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const val = $('respInput').value;
+      $('respInput').value = '';
+      await runRespCommandLine(val);
+    });
+
+    $('respInput').addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowUp' && cmdHistory.length > 0) {
+        e.preventDefault();
+        historyCursor = Math.max(0, historyCursor - 1);
+        $('respInput').value = cmdHistory[historyCursor];
+      } else if (e.key === 'ArrowDown' && cmdHistory.length > 0) {
+        e.preventDefault();
+        historyCursor = Math.min(cmdHistory.length, historyCursor + 1);
+        $('respInput').value = cmdHistory[historyCursor] || '';
+      }
+    });
+
+    document.querySelectorAll('[data-resp]').forEach((chip) => {
+      chip.addEventListener('click', () => runRespCommandLine(chip.dataset.resp));
+    });
+
+    $('btnConformance').addEventListener('click', async () => {
+      try {
+        const res = await runRespConformance(vm, { port: vm.defaultPort || 6379 });
+        const lines = res.checks.map((c, i) => `  [${String(i + 1).padStart(2, '0')}/13] PASS ${c.name} (${c.detail})`).join('\n');
+        appendEntry($('respOut'), {
+          cmd: 'CONFORMANCE SUITE (13/13 over virtual Ethernet/ARP/IPv4/TCP)',
+          rtt: `${res.elapsedMs} ms`,
+          body: `ALL ${res.passed}/${res.total} CHECKS PASSED!\n${lines}`,
+          isOk: true,
+        });
+      } catch (err) {
+        appendEntry($('respOut'), {
+          cmd: 'CONFORMANCE SUITE',
+          body: `FAILED: ${err?.message || err}`,
+          isErr: true,
+        });
+      }
+      refreshTelemetry();
+    });
+
+    $('btnBench').addEventListener('click', async () => {
+      try {
+        const res = await runRespBenchmark(vm, {
+          port: vm.defaultPort || 6379,
+          singleOps: 500,
+          pipelineDepth: 64,
+          pipelineBatches: 100,
+        });
+        const body =
+          `Single-op PING (${res.single_ping.ops} ops): p50=${res.single_ping.p50_us} µs | p95=${res.single_ping.p95_us} µs | p99=${res.single_ping.p99_us} µs | ${res.single_ping.ops_per_sec} req/s\n` +
+          `Single-op SET/GET (${res.single_set_get.ops} ops): p50=${res.single_set_get.p50_us} µs | p95=${res.single_set_get.p95_us} µs | ${res.single_set_get.ops_per_sec} req/s\n` +
+          `Pipelined P=${res.pipeline_p64.depth} (${res.pipeline_p64.total_cmds} cmds in ${res.pipeline_p64.elapsed_ms} ms): ${res.pipeline_p64.req_per_sec.toLocaleString()} req/s (${res.pipeline_p64.per_cmd_us} µs/cmd)`;
+        appendEntry($('respOut'), {
+          cmd: 'LIVE IN-WASM P=64 BENCHMARK',
+          rtt: `${res.pipeline_p64.req_per_sec.toLocaleString()} req/s`,
+          body,
+          isOk: true,
+        });
+      } catch (err) {
+        appendEntry($('respOut'), {
+          cmd: 'BENCHMARK',
+          body: `FAILED: ${err?.message || err}`,
+          isErr: true,
+        });
+      }
+      refreshTelemetry();
+    });
+
+    // HTTP Fetch controls
+    async function runHttpFetch() {
+      const method = $('httpMethod').value;
+      const reqPath = $('httpPath').value || '/';
+      const port = Number.parseInt($('httpPort').value, 10) || vm.defaultPort || 8080;
+      const body = method === 'POST' ? $('httpBody').value : null;
+      try {
+        const res = await vm.fetch(reqPath, { port, method, body });
+        const hdrs = Object.entries(res.headers).map(([k, v]) => `${k}: ${v}`).join('\n');
+        appendEntry($('httpOut'), {
+          cmd: `vm.fetch('${reqPath}', { method: '${method}', port: ${port} })`,
+          rtt: `HTTP ${res.status} ${res.statusText} · ${res.rttUs} µs`,
+          body: res.text(),
+          isOk: res.ok,
+          isErr: !res.ok,
+          wire: hdrs,
+        });
+      } catch (err) {
+        appendEntry($('httpOut'), {
+          cmd: `vm.fetch('${reqPath}')`,
+          body: String(err?.message || err),
+          isErr: true,
+        });
+      }
+      refreshTelemetry();
+    }
+
+    $('btnHttpSend').addEventListener('click', runHttpFetch);
+    document.querySelectorAll('[data-http-path]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        $('httpMethod').value = chip.dataset.httpMethod || 'GET';
+        $('httpPath').value = chip.dataset.httpPath || '/';
+        $('httpBody').value = chip.dataset.httpBody || '';
+        runHttpFetch();
+      });
+    });
+
+    // Raw TCP / ICMP / ARP controls
+    $('btnIcmpPing').addEventListener('click', async () => {
+      try {
+        const res = await vm.ping(`noble-browser-ping-${Date.now()}`);
+        appendEntry($('rawOut'), {
+          cmd: 'vm.ping() [ICMP Echo Request -> 10.0.2.15]',
+          rtt: `${res.rttUs} µs`,
+          body: `ICMP Echo Reply from ${res.ip} (${res.mac}): seq=${res.seq} bytes=${res.bytes} payload="${res.text}"`,
+          isOk: true,
+        });
+      } catch (err) {
+        appendEntry($('rawOut'), { cmd: 'vm.ping()', body: String(err?.message || err), isErr: true });
+      }
+      refreshTelemetry();
+    });
+
+    $('btnArpResolve').addEventListener('click', async () => {
+      try {
+        const res = await vm.arpResolve();
+        appendEntry($('rawOut'), {
+          cmd: 'vm.arpResolve() [L2 Broadcast ARP Request]',
+          rtt: `${res.rttUs} µs`,
+          body: `ARP Reply: ${res.ip} is at ${res.mac}`,
+          isOk: true,
+        });
+      } catch (err) {
+        appendEntry($('rawOut'), { cmd: 'vm.arpResolve()', body: String(err?.message || err), isErr: true });
+      }
+      refreshTelemetry();
+    });
+
+    function unescapeCString(s) {
+      return s.replace(/\\r/g, '\r').replace(/\\n/g, '\n').replace(/\\t/g, '\t');
+    }
+
+    async function sendRawTcp() {
+      const port = Number.parseInt($('rawPort').value, 10) || vm.defaultPort;
+      const payload = unescapeCString($('rawPayload').value);
+      try {
+        const t0 = performance.now();
+        const sock = await vm.connect(port);
+        sock.send(payload);
+        const rx = sock.drainBuffered();
+        const rttUs = Number(((performance.now() - t0) * 1000).toFixed(2));
+        await sock.close();
+        const text = new TextDecoder().decode(rx);
+        appendEntry($('rawOut'), {
+          cmd: `vm.connect(${port}) -> send(${payload.length}B)`,
+          rtt: `${rttUs} µs`,
+          body: rx.length > 0 ? text : '(0 bytes received — stubbed or incomplete frame)',
+          isOk: rx.length > 0,
+          wire: `RX(${rx.length}B): ${formatWirePreview(rx, 160)}`,
+        });
+      } catch (err) {
+        appendEntry($('rawOut'), { cmd: `vm.connect(${port})`, body: String(err?.message || err), isErr: true });
+      }
+      refreshTelemetry();
+    }
+
+    $('btnRawSend').addEventListener('click', sendRawTcp);
+    document.querySelectorAll('[data-raw-payload]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        $('rawPayload').value = chip.dataset.rawPayload;
+        sendRawTcp();
+      });
+    });
+
+    // Boot default guest immediately on load
+    await bootGuest('./noble-resp.wasm', 'noble-resp.wasm');
+  </script>
+</body>
+</html>
