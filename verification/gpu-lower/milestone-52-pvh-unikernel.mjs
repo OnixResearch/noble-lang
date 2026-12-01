@@ -633,11 +633,16 @@ async function main() {
       '--lld', LLD_BIN,
     ]);
     assert.equal(wxBuild.status, 0, `build wx-write-fault failed:\n${wxBuild.stdout}\n${wxBuild.stderr}`);
+    const wxBuildJ = parseJsonOrThrow(wxBuild.stdout, 'build wx-write-fault');
+    const wxDiagVerifiedVaddrHex =
+      wxBuildJ.verified_text_vaddr || wxBuildJ.elf_audit.verified_section_vaddr_hex;
+    const wxDiagVerifiedVaddrNum = BigInt(wxDiagVerifiedVaddrHex);
     const wxCh = bootCloudHypervisor(wxFaultElf, 'wx-write-fault');
     const wxChEv = extractEventJson(wxCh.stdout, 'HARDWARE_FAULT', 'Cloud Hypervisor wx-write-fault');
     assert.equal(wxChEv.vector, 14);
     assert.ok((wxChEv.err_code & 0x1) !== 0, 'W^X #PF must be protection violation (P=1)');
     assert.ok((wxChEv.err_code & 0x2) !== 0, 'W^X #PF must be write fault (W=1)');
+    assert.equal(BigInt(wxChEv.cr2), wxDiagVerifiedVaddrNum);
     assert.equal(wxChEv.cr2.toLowerCase(), wxChEv.noble_verified_rx_addr.toLowerCase());
     assert.equal(wxChEv.cr0_wp, 1);
     assert.equal(wxChEv.executed_verified_kernels, 0);
@@ -646,10 +651,11 @@ async function main() {
     const wxQemuEv = extractEventJson(wxQemu.stdout, 'HARDWARE_FAULT', 'QEMU wx-write-fault');
     assert.equal(wxQemuEv.vector, 14);
     assert.ok((wxQemuEv.err_code & 0x3) === 0x3);
+    assert.equal(BigInt(wxQemuEv.cr2), wxDiagVerifiedVaddrNum);
     assert.equal(wxQemuEv.cr2.toLowerCase(), wxQemuEv.noble_verified_rx_addr.toLowerCase());
     assert.equal(wxQemuEv.executed_verified_kernels, 0);
     console.log(
-      `  [PASS] Control 1 (Ring-0 W^X Write #PF): vector=${wxChEv.vector}, err_code=${wxChEv.err_code}, cr2=${wxChEv.cr2} == .text.noble_verified (CH ${wxCh.wall_ms}ms, QEMU ${wxQemu.wall_ms}ms)`
+      `  [PASS] Control 1 (Ring-0 W^X Write #PF): vector=${wxChEv.vector}, err_code=${wxChEv.err_code}, cr2=${wxChEv.cr2} == diagnostic .text.noble_verified (${wxDiagVerifiedVaddrHex}) (CH ${wxCh.wall_ms}ms, QEMU ${wxQemu.wall_ms}ms)`
     );
 
     // Control 2: Live Ring-0 Hardware P=0 Guard-Page #PF on input_guard_hi
@@ -829,6 +835,7 @@ async function main() {
       security_controls: {
         control_1_ring0_wx_write_pf: {
           passed: true,
+          diagnostic_verified_text_vaddr_hex: wxDiagVerifiedVaddrHex,
           cloud_hypervisor: { wall_ms: wxCh.wall_ms, event: wxChEv },
           qemu_kvm: { wall_ms: wxQemu.wall_ms, event: wxQemuEv },
         },

@@ -130,14 +130,18 @@ pub const PCC_MEM_SEMANTICS_DOMAIN_AVX2_UNBOUNDED: &str =
     "noble-pcc-mem-semantics/v4-avx2-unbounded";
 pub const PCC_MEM_SEMANTICS_DOMAIN_AVX512_UNBOUNDED: &str =
     "noble-pcc-mem-semantics/v5-avx512-unbounded";
+pub const PCC_MEM_SEMANTICS_DOMAIN_RESP_INDEX_AVX512: &str =
+    "noble-pcc-mem-semantics/v6-resp-index-avx512";
 pub const PCC_MEM_THEOREM_NAME: &str = "noble_mem_btv_sound";
 pub const PCC_MEM_ASSURANCE_TIER: &str = "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)";
 pub const PCC_MEM_ASSURANCE_TIER_UNBOUNDED: &str = "Tier A (memory+unbounded-loop ∀n, System V ABI + poison flags + caller-memory frame condition, inductive loop-invariant BTV via Lean 4.35 ofReduceBool)";
 pub const PCC_MEM_ASSURANCE_TIER_AVX2_UNBOUNDED: &str = "Tier A (AVX2 256-bit SIMD + POPCNT unbounded ∀n, System V ABI + poison flags + caller-memory frame condition, 100% pure Lean 4.35 kernel proofs ONLY — 0 native axioms)";
 pub const PCC_MEM_ASSURANCE_TIER_AVX512_UNBOUNDED: &str = "Tier A (AVX-512BW 512-bit ZMM + k-mask + POPCNT full-u8 0..255 unbounded ∀n, System V ABI + poison flags + caller-memory frame condition, 100% pure Lean 4.35 kernel proofs ONLY — 0 native axioms)";
+pub const PCC_MEM_ASSURANCE_TIER_RESP_INDEX_AVX512: &str = "Tier A (AVX-512BW 512-bit ZMM + BMI1/BMI2 RESP delimiter/offset indexer unbounded ∀n<2^62 ∀max_offsets<2^59, System V ABI + caller-memory frame condition, 100% pure Lean 4.35 kernel proofs ONLY — 0 native axioms)";
 pub const PCC_UNBOUNDED_INVARIANT_KIND: &str = "x86_64_loop_inv_inductive_v1";
 pub const PCC_AVX2_UNBOUNDED_INVARIANT_KIND: &str = "x86_64_avx2_nibble_lut_pure_kernel_v1";
 pub const PCC_AVX512_UNBOUNDED_INVARIANT_KIND: &str = "x86_64_avx512_nibble_lut_full_u8_pure_kernel_v1";
+pub const PCC_RESP_INDEX_AVX512_INVARIANT_KIND: &str = "x86_64_avx512_bmi_resp_index_pure_kernel_v1";
 
 pub const DEFAULT_MEM_LEAN_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS: u64 = 300_000;
@@ -171,6 +175,7 @@ pub enum ProofMode {
     Unbounded,
     Avx2Unbounded,
     Avx512Unbounded,
+    RespIndexAvx512,
 }
 
 impl ProofMode {
@@ -180,10 +185,11 @@ impl ProofMode {
             "unbounded" => Ok(Self::Unbounded),
             "avx2-unbounded" => Ok(Self::Avx2Unbounded),
             "avx512-unbounded" => Ok(Self::Avx512Unbounded),
+            "resp-index-avx512" => Ok(Self::RespIndexAvx512),
             other => Err(PccElfError::new(
                 "E_USAGE",
                 format!(
-                    "invalid --proof-mode `{other}` (expected `unbounded`, `avx2-unbounded`, `avx512-unbounded`, or `bounded`)"
+                    "invalid --proof-mode `{other}` (expected `unbounded`, `avx2-unbounded`, `avx512-unbounded`, `resp-index-avx512`, or `bounded`)"
                 ),
             )),
         }
@@ -192,7 +198,7 @@ impl ProofMode {
     pub fn is_unbounded(self) -> bool {
         matches!(
             self,
-            Self::Unbounded | Self::Avx2Unbounded | Self::Avx512Unbounded
+            Self::Unbounded | Self::Avx2Unbounded | Self::Avx512Unbounded | Self::RespIndexAvx512
         )
     }
 
@@ -201,11 +207,14 @@ impl ProofMode {
     }
 
     pub fn requires_avx512bw(self) -> bool {
-        matches!(self, Self::Avx512Unbounded)
+        matches!(self, Self::Avx512Unbounded | Self::RespIndexAvx512)
     }
 
     pub fn is_pure_kernel_simd(self) -> bool {
-        matches!(self, Self::Avx2Unbounded | Self::Avx512Unbounded)
+        matches!(
+            self,
+            Self::Avx2Unbounded | Self::Avx512Unbounded | Self::RespIndexAvx512
+        )
     }
 }
 
@@ -2538,6 +2547,39 @@ pub fn compute_mem_semantics_blake3_for_mode(
             };
             Ok(blake3_domain(domain, &buf))
         }
+        ProofMode::RespIndexAvx512 => {
+            let inv_lean_path = proof_dir.join("X86_64LoopInv.lean");
+            let inv_src = fs::read(&inv_lean_path).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_PROOF_LIB_MISSING",
+                    format!("failed reading {}: {e}", inv_lean_path.display()),
+                )
+            })?;
+            let avx2_lean_path = proof_dir.join("X86_64Avx2Sem.lean");
+            let avx2_src = fs::read(&avx2_lean_path).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_PROOF_LIB_MISSING",
+                    format!("failed reading {}: {e}", avx2_lean_path.display()),
+                )
+            })?;
+            let resp_idx_lean_path = proof_dir.join("X86_64RespIndexSem.lean");
+            let resp_idx_src = fs::read(&resp_idx_lean_path).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_PROOF_LIB_MISSING",
+                    format!("failed reading {}: {e}", resp_idx_lean_path.display()),
+                )
+            })?;
+            buf.push(0);
+            buf.extend_from_slice(&inv_src);
+            buf.push(0);
+            buf.extend_from_slice(&avx2_src);
+            buf.push(0);
+            buf.extend_from_slice(&resp_idx_src);
+            Ok(blake3_domain(
+                PCC_MEM_SEMANTICS_DOMAIN_RESP_INDEX_AVX512,
+                &buf,
+            ))
+        }
     }
 }
 
@@ -2903,6 +2945,45 @@ pub fn render_avx512_unbounded_mem_btv_lean_module_with_nonce(
         audit_nonce,
         &stmt_blake3,
         ProofMode::Avx512Unbounded,
+    ));
+    Ok((lines.join("\n"), stmt_blake3))
+}
+
+/// Constructs the 100% consumer-owned Lean 4.35 pure-kernel AVX-512BW + BMI1/BMI2 RESP
+/// delimiter/offset indexer unbounded `∀n < 2^62, ∀max_offsets < 2^59` verification module
+/// directly against `X86_64RespIndexSem.memAbiRefinesRespIndexUnboundedProg` and
+/// `resp_index_avx512_btv_prove` (ZERO `bv_decide`, ZERO native axioms!).
+pub fn render_resp_index_avx512_mem_btv_lean_module_with_nonce(
+    text_bytes: &[u8],
+    ssa_fn: &PccMemFunction,
+    audit_nonce: &str,
+) -> Result<(String, String), PccElfError> {
+    let _spec = derive_unbounded_loop_spec(ssa_fn)?;
+    let byte_list = emit_lean_byte_list(text_bytes);
+    let prog_term = emit_lean_mem_program(ssa_fn, 0);
+    let full_prop = format!(
+        "X86_64RespIndexSem.memAbiRefinesRespIndexUnboundedProg {byte_list} {prog_term} X86_64RespIndexSem.respIndexLinearFuel"
+    );
+    let stmt_blake3 = blake3::hash(full_prop.as_bytes()).to_hex().to_string();
+    let mut lines = vec![
+        "import Lean".to_string(),
+        "import NobleMemSem".to_string(),
+        "import X86_64MemSem".to_string(),
+        "import X86_64LoopInv".to_string(),
+        "import X86_64Avx2Sem".to_string(),
+        "import X86_64RespIndexSem".to_string(),
+        String::new(),
+        "set_option maxRecDepth 4000 in".to_string(),
+        "set_option maxHeartbeats 1600000 in".to_string(),
+        format!("theorem {PCC_MEM_THEOREM_NAME} :"),
+        format!("    {full_prop} := by"),
+        "  resp_index_avx512_btv_prove".to_string(),
+    ];
+    lines.extend(emit_mem_pcc_audit_section(
+        &full_prop,
+        audit_nonce,
+        &stmt_blake3,
+        ProofMode::RespIndexAvx512,
     ));
     Ok((lines.join("\n"), stmt_blake3))
 }
@@ -3505,7 +3586,7 @@ pub fn is_allowed_mem_btv_axiom_for_mode(
     }
     match proof_mode {
         // STRICT ZERO NATIVE AXIOMS: only `[propext, Classical.choice, Quot.sound]`!
-        ProofMode::Avx2Unbounded | ProofMode::Avx512Unbounded => false,
+        ProofMode::Avx2Unbounded | ProofMode::Avx512Unbounded | ProofMode::RespIndexAvx512 => false,
         ProofMode::Unbounded => is_consumer_bv_decide_axiom(axiom, theorem_name),
         ProofMode::Bounded => {
             is_consumer_bv_decide_axiom(axiom, theorem_name)
@@ -3671,7 +3752,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
             ProofMode::Unbounded => ANCHORED_SOURCE_CLOSURE.map(ToString::to_string),
             ProofMode::Avx2Unbounded => ANCHORED_AVX2_SOURCE_CLOSURE.map(ToString::to_string),
             ProofMode::Avx512Unbounded => ANCHORED_AVX512_SOURCE_CLOSURE.map(ToString::to_string),
-            ProofMode::Bounded => None,
+            ProofMode::RespIndexAvx512 | ProofMode::Bounded => None,
         }
     } else {
         None
@@ -3711,6 +3792,15 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
             modules.push(("X86_64LoopInv", proof_dir.join("X86_64LoopInv.lean")));
             modules.push(("X86_64Avx2Sem", proof_dir.join("X86_64Avx2Sem.lean")));
             "mem-v5-avx512-unbounded"
+        }
+        ProofMode::RespIndexAvx512 => {
+            modules.push(("X86_64LoopInv", proof_dir.join("X86_64LoopInv.lean")));
+            modules.push(("X86_64Avx2Sem", proof_dir.join("X86_64Avx2Sem.lean")));
+            modules.push((
+                "X86_64RespIndexSem",
+                proof_dir.join("X86_64RespIndexSem.lean"),
+            ));
+            "mem-v6-resp-index-avx512"
         }
     };
     // Resolve effective `.olean` BLAKE3 pins: explicit CLI `--expected-olean-blake3` takes
@@ -4193,6 +4283,27 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
                 sb,
             )
         }
+        ProofMode::RespIndexAvx512 => {
+            let mut spec = derive_unbounded_loop_spec(&ssa_fn)?;
+            spec.invariant_kind = PCC_RESP_INDEX_AVX512_INVARIANT_KIND.to_string();
+            let scope = ProofScope::Unbounded {
+                max_admissible_len: spec.max_admissible_len,
+            };
+            let (lm, sb) = render_resp_index_avx512_mem_btv_lean_module_with_nonce(
+                &extracted.bytes,
+                &ssa_fn,
+                &audit_nonce,
+            )?;
+            (
+                PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+                PCC_MEM_ASSURANCE_TIER_RESP_INDEX_AVX512.to_string(),
+                scope,
+                Some(spec),
+                Vec::new(),
+                lm,
+                sb,
+            )
+        }
     };
 
     let check = run_lean_mem_btv_check(&LeanMemCheckRequest {
@@ -4224,7 +4335,7 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
         args.cold_verify,
         args.proof_mode.is_unbounded(),
         args.proof_mode == ProofMode::Avx2Unbounded,
-        args.proof_mode == ProofMode::Avx512Unbounded,
+        args.proof_mode.requires_avx512bw(),
         false,
     );
     let requires_avx2_popcnt = args.proof_mode.requires_avx2_popcnt();
@@ -4506,7 +4617,13 @@ pub fn run_verify_mem_pcc(
         PCC_MEM_PROOF_SCHEMA => ProofMode::Bounded,
         PCC_MEM_PROOF_SCHEMA_V3 => match note.proof_scope {
             Some(ProofScope::Unbounded { .. }) => {
-                if note.requires_avx512bw == Some(true)
+                if note
+                    .unbounded_loop_spec
+                    .as_ref()
+                    .is_some_and(|s| s.invariant_kind == PCC_RESP_INDEX_AVX512_INVARIANT_KIND)
+                {
+                    ProofMode::RespIndexAvx512
+                } else if note.requires_avx512bw == Some(true)
                     || note
                         .unbounded_loop_spec
                         .as_ref()
@@ -4529,6 +4646,22 @@ pub fn run_verify_mem_pcc(
         _ => ProofMode::Bounded,
     };
     let effective_mode = match args.proof_mode {
+        Some(ProofMode::RespIndexAvx512) => {
+            if note_mode != ProofMode::RespIndexAvx512 {
+                return Err(verify_fail(
+                    PccElfError::new(
+                        "E_PCC_PROOF_SCOPE_MISMATCH",
+                        format!(
+                            "verify-mem-pcc requested `--proof-mode resp-index-avx512`, but embedded note `{}` does not claim AVX-512 resp-index scope",
+                            note.schema
+                        ),
+                    ),
+                    Some(actual_text_blake3),
+                    Some(expected_ssa_blake3),
+                ));
+            }
+            ProofMode::RespIndexAvx512
+        }
         Some(ProofMode::Avx512Unbounded) => {
             if note_mode != ProofMode::Avx512Unbounded {
                 return Err(verify_fail(
@@ -4726,6 +4859,36 @@ pub fn run_verify_mem_pcc(
                 sb,
             )
         }
+        ProofMode::RespIndexAvx512 => {
+            let spec = derive_unbounded_loop_spec(&ssa_fn).map_err(|e| {
+                verify_fail(
+                    e,
+                    Some(actual_text_blake3.clone()),
+                    Some(expected_ssa_blake3.clone()),
+                )
+            })?;
+            let scope = ProofScope::Unbounded {
+                max_admissible_len: spec.max_admissible_len,
+            };
+            let (lm, sb) = render_resp_index_avx512_mem_btv_lean_module_with_nonce(
+                &extracted.bytes,
+                &ssa_fn,
+                &audit_nonce,
+            )
+            .map_err(|e| {
+                verify_fail(
+                    e,
+                    Some(actual_text_blake3.clone()),
+                    Some(expected_ssa_blake3.clone()),
+                )
+            })?;
+            (
+                scope,
+                PCC_MEM_ASSURANCE_TIER_RESP_INDEX_AVX512.to_string(),
+                lm,
+                sb,
+            )
+        }
     };
 
     let check = run_lean_mem_btv_check(&LeanMemCheckRequest {
@@ -4769,7 +4932,7 @@ pub fn run_verify_mem_pcc(
         args.cold_verify,
         effective_mode.is_unbounded(),
         effective_mode == ProofMode::Avx2Unbounded,
-        effective_mode == ProofMode::Avx512Unbounded,
+        effective_mode.requires_avx512bw(),
         independent_kernel_verified,
     );
     let requires_avx2_popcnt = effective_mode.requires_avx2_popcnt();
@@ -5332,6 +5495,174 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
                 .unwrap_err()
                 .code,
             "E_PCC_INDEPENDENT_KERNEL_FAILED"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hw54_nanoda_semantic_negative_controls_reject_valid_ndjson() {
+        let lean_dir = PathBuf::from(
+            "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0",
+        );
+        let lean_bin = lean_dir.join("bin/lean");
+        let leanexport_bin = lean_dir.join("bin/leanexport");
+        if !lean_bin.exists() || !leanexport_bin.exists() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "noble_nanoda_sem_ctrl_{}_{}",
+            std::process::id(),
+            MEM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let lean_bin_dir = lean_dir.join("bin");
+        let run_lean_cmd = |bin: &Path, args: &[&str]| {
+            Command::new(bin)
+                .args(args)
+                .env("LEAN_SYSROOT", &lean_dir)
+                .env("LEAN_PATH", &tmp)
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        lean_bin_dir.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .output()
+                .expect("spawn lean tool")
+        };
+
+        // Control A: 100% syntactically valid NDJSON with an unauthorized extra axiom!
+        let ax_lean = tmp.join("AxNeg.lean");
+        let ax_olean = tmp.join("AxNeg.olean");
+        fs::write(
+            &ax_lean,
+            "axiom noble_unauthorized_backdoor : False\ntheorem noble_mem_btv_sound : 1 = 2 := False.elim noble_unauthorized_backdoor\n",
+        )
+        .unwrap();
+        let comp_a = run_lean_cmd(
+            &lean_bin,
+            &[
+                "-R",
+                tmp.to_str().unwrap(),
+                "-o",
+                ax_olean.to_str().unwrap(),
+                ax_lean.to_str().unwrap(),
+            ],
+        );
+        assert!(comp_a.status.success(), "AxNeg compile failed");
+        let exp_a = run_lean_cmd(&leanexport_bin, &["AxNeg", "--", "noble_mem_btv_sound"]);
+        assert!(exp_a.status.success(), "AxNeg export failed");
+        let ax_ndjson = tmp.join("ax_neg.ndjson");
+        fs::write(&ax_ndjson, &exp_a.stdout).unwrap();
+
+        let err_a = run_verify_nanoda_export(
+            &ax_ndjson,
+            "noble_mem_btv_sound",
+            &lean_bin,
+            30_000,
+            &LeanTrustOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err_a.code, "E_PCC_INDEPENDENT_KERNEL_FAILED");
+        assert!(
+            err_a
+                .lean_output
+                .as_deref()
+                .unwrap_or("")
+                .contains("unpermitted axiom"),
+            "expected nanoda unpermitted axiom rejection, got: {:?}",
+            err_a.lean_output
+        );
+
+        // Control B: 100% syntactically valid NDJSON with a semantic type error (proof term
+        // `True.intro : True` swapped into `theorem noble_mem_btv_sound : 1 = 1`)!
+        let ty_lean = tmp.join("TyNeg.lean");
+        let ty_olean = tmp.join("TyNeg.olean");
+        fs::write(
+            &ty_lean,
+            "theorem helper_true : True := True.intro\ntheorem noble_mem_btv_sound : 1 = 1 := rfl\n",
+        )
+        .unwrap();
+        let comp_b = run_lean_cmd(
+            &lean_bin,
+            &[
+                "-R",
+                tmp.to_str().unwrap(),
+                "-o",
+                ty_olean.to_str().unwrap(),
+                ty_lean.to_str().unwrap(),
+            ],
+        );
+        assert!(comp_b.status.success(), "TyNeg compile failed");
+        let exp_b = run_lean_cmd(
+            &leanexport_bin,
+            &["TyNeg", "--", "helper_true", "noble_mem_btv_sound"],
+        );
+        assert!(exp_b.status.success(), "TyNeg export failed");
+
+        let raw_b = String::from_utf8(exp_b.stdout).unwrap();
+        let mut names: BTreeMap<u64, String> = BTreeMap::from([(0u64, String::new())]);
+        let mut helper_val_id: Option<u64> = None;
+        let mut mutated_lines = Vec::new();
+        for line in raw_b.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut obj: serde_json::Value = serde_json::from_str(trimmed).unwrap();
+            if let Some(idx) = obj.get("in").and_then(|v| v.as_u64()) {
+                if let Some(part) = obj.get("str") {
+                    let pre_id = part.get("pre").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let tail = part.get("str").and_then(|v| v.as_str()).unwrap_or("");
+                    let prefix = names.get(&pre_id).cloned().unwrap_or_default();
+                    let full = if prefix.is_empty() {
+                        tail.to_string()
+                    } else {
+                        format!("{prefix}.{tail}")
+                    };
+                    names.insert(idx, full);
+                }
+            }
+            if let Some(thm) = obj.get_mut("thm") {
+                if let Some(nid) = thm.get("name").and_then(|v| v.as_u64()) {
+                    match names.get(&nid).map(String::as_str) {
+                        Some("helper_true") => {
+                            helper_val_id = thm.get("value").and_then(|v| v.as_u64());
+                        }
+                        Some("noble_mem_btv_sound") => {
+                            let hval = helper_val_id.expect("helper_true must precede theorem");
+                            thm["value"] = serde_json::json!(hval);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            mutated_lines.push(serde_json::to_string(&obj).unwrap());
+        }
+        let ty_ndjson = tmp.join("ty_neg.ndjson");
+        fs::write(&ty_ndjson, mutated_lines.join("\n") + "\n").unwrap();
+
+        let err_b = run_verify_nanoda_export(
+            &ty_ndjson,
+            "noble_mem_btv_sound",
+            &lean_bin,
+            30_000,
+            &LeanTrustOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err_b.code, "E_PCC_INDEPENDENT_KERNEL_FAILED");
+        assert!(
+            err_b
+                .lean_output
+                .as_deref()
+                .unwrap_or("")
+                .contains("def_eq"),
+            "expected nanoda typechecker def_eq failure, got: {:?}",
+            err_b.lean_output
         );
 
         let _ = fs::remove_dir_all(&tmp);

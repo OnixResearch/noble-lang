@@ -1,11 +1,11 @@
-//! GPU-HW-53B: Freestanding Zero-Alloc In-VM RESP2 Protocol Engine & KV Store.
+//! GPU-HW-53B / GPU-HW-54B: Freestanding Zero-Alloc In-VM RESP2 Protocol Engine & KV Store.
 //!
 //! Exports freestanding C11 header (`UNIKERNEL_RESP_H`) and implementation (`UNIKERNEL_RESP_C`)
 //! targeting `-ffreestanding -nostdlib -mno-red-zone` with zero libc, zero `malloc`, and
-//! mandatory live invocation of Noble's `nanoda`-verified AVX-512BW `K1_resp_wire_ctrl_scan`
-//! kernel (checked against all 5 Noble call-contract preconditions on every RX chunk).
+//! load-bearing consumption of Noble's `nanoda`-verified AVX-512BW `resp_index_lf_avx512`
+//! offset array (`uint64_t g_lf_offsets[4096]`), with ZERO C byte-by-byte `\n` scanning!
 
-/// Freestanding C11 integration header matching `@hw53-virtio-tcp`'s `noble_tcp_rx_cb` ABI.
+/// Freestanding C11 integration header matching `unikernel_net.rs`'s `noble_tcp_rx_cb` ABI.
 pub const UNIKERNEL_RESP_H: &str = r#"#ifndef NOBLE_UNIKERNEL_RESP_H
 #define NOBLE_UNIKERNEL_RESP_H
 
@@ -18,9 +18,24 @@ extern "C" {
 
 typedef int64_t (*noble_k1_scan_fn)(const uint8_t *input, int64_t *out_stats, int64_t n);
 
+/* Load-bearing Noble AVX-512BW LF delimiter offset indexer ABI (GPU-HW-54):
+ * Scans input[0..n) for 0x0A ('\n'), writing up to max_offsets ascending 0-based byte indices
+ * into out_offsets[0..count) (8-byte stride matching NobleMemSem.bufStore).
+ * Call-contract preconditions: 0 <= n < 2^62, 0 <= max_offsets < 2^59, non-wrapping spans,
+ * and pairwise disjointness of input, out_offsets, and live %rsp stack guard.
+ */
+typedef int64_t (*noble_resp_index_fn)(
+    const uint8_t *input,
+    uint64_t *out_offsets,
+    int64_t n,
+    int64_t max_offsets);
+
 typedef struct {
     uint64_t k1_calls;
     uint64_t k1_ctrl_bytes;
+    uint64_t index_calls;
+    uint64_t index_lf_found;
+    uint64_t index_precond_rejects;
     uint64_t rx_bytes;
     uint64_t cmds_served;
     uint64_t live_keys;
@@ -30,13 +45,19 @@ typedef struct {
     uint64_t table_rehashes;
 } noble_resp_stats_t;
 
-/* Initializes static zero-alloc KV store & binds Noble's nanoda-verified K1 AVX-512 scanner! */
-void noble_resp_engine_init(noble_k1_scan_fn k1_verified_fn);
+/* Initializes static zero-alloc KV store & binds Noble's load-bearing resp_index_lf_avx512
+ * (plus optional K1 telemetry kernel for HW-53 compatibility). */
+void noble_resp_engine_init(
+    noble_resp_index_fn resp_index_fn,
+    noble_k1_scan_fn k1_opt_fn,
+    int is_verified_indexer);
+
+/* Sets the active VirtIO transport label reported in INFO telemetry. */
+void noble_resp_set_transport(const char *transport_name);
 
 /* Called by virtio-net TCP layer on every RX chunk for `conn_id` (0..7).
- * First runs Noble's nanoda-verified AVX-512 K1 structural byte scanner over the live RX buffer
- * (updating verified telemetry: total_rx_bytes, total_verified_ctrl_bytes, total_cmds_served),
- * then parses partial/pipelined RESP2 frames and writes wire replies to `tx_buf`.
+ * Drives EVERY RESP2 line/command boundary strictly from `resp_index_fn`'s offset array
+ * (zero C byte-by-byte '\n' scanning!) and writes wire replies to `tx_buf`.
  */
 size_t noble_resp_on_rx(
     uint32_t conn_id,
@@ -89,7 +110,10 @@ pub const UNIKERNEL_RESP_C: &str = r##"#include "unikernel_resp.h"
 #define KV_SLOT_TOMBSTONE         2u
 
 #define NOBLE_K1_MAX_LEN          (1ULL << 62)
+#define NOBLE_IDX_MAX_LEN         (1ULL << 62)
+#define NOBLE_IDX_MAX_OFFSETS_CAP (1ULL << 59)
 #define NOBLE_K1_STACK_GUARD      4096ULL
+#define NOBLE_RESP_MAX_OFFSETS    4096u
 
 typedef struct {
     uint8_t rx_buf[NOBLE_RESP_CONN_RX_CAP];
@@ -126,11 +150,14 @@ static uint32_t           g_tombstones;
 static noble_resp_arg_t   g_parsed_args[NOBLE_RESP_MAX_ARGS];
 static uint8_t            g_info_scratch[1024];
 
-/* Dedicated static .bss output buffer for K1 (16 bytes >= 8 required, strictly disjoint from
- * both conn->rx_buf and the live hardware stack arena). */
-static int64_t            g_k1_out_stats[2];
-static noble_k1_scan_fn   g_k1_fn;
-static noble_resp_stats_t g_stats;
+/* Dedicated static .bss output buffers strictly disjoint from conn->rx_buf and %rsp stack. */
+static int64_t             g_k1_out_stats[2];
+static uint64_t            g_lf_offsets[NOBLE_RESP_MAX_OFFSETS] __attribute__((aligned(64)));
+static noble_k1_scan_fn    g_k1_fn;
+static noble_resp_index_fn g_resp_index_fn;
+static int                 g_is_verified_indexer;
+static const char         *g_transport_name = "unknown";
+static noble_resp_stats_t  g_stats;
 
 /* ============================================================================
  * Freestanding Memory & String Primitives (zero libc dependencies)
@@ -310,12 +337,91 @@ static int noble_invoke_verified_k1(const uint8_t *buf, size_t len, int64_t *out
     int64_t ctrl = g_k1_fn(buf, &g_k1_out_stats[0], (int64_t)n);
 
     g_stats.k1_calls++;
-    g_stats.rx_bytes += n;
     if (ctrl > 0) {
         g_stats.k1_ctrl_bytes += (uint64_t)ctrl;
     }
     if (out_ctrl != (int64_t *)0) {
         *out_ctrl = ctrl;
+    }
+    return 1;
+}
+
+__attribute__((noinline))
+static int noble_invoke_verified_resp_index(
+    const uint8_t *buf,
+    size_t len,
+    uint64_t *out_offsets,
+    size_t max_offsets,
+    size_t *out_count) {
+    if (out_count != (size_t *)0) {
+        *out_count = 0u;
+    }
+    if (g_resp_index_fn == (noble_resp_index_fn)0) {
+        g_stats.index_precond_rejects++;
+        return 0;
+    }
+
+    uint64_t n = (uint64_t)len;
+    uint64_t cap = (uint64_t)max_offsets;
+    /* Precondition 1: Exact u64 admissibility scopes: n < 2^62 and max_offsets < 2^59 */
+    if (n >= NOBLE_IDX_MAX_LEN || cap >= NOBLE_IDX_MAX_OFFSETS_CAP) {
+        g_stats.index_precond_rejects++;
+        return 0;
+    }
+
+    /* Precondition 2: Output byte footprint = 8 * max_offsets without overflow */
+    uint64_t out_bytes = cap * 8ULL;
+
+    /* Precondition 3: Non-wrapping 64-bit address spans (input, out_offsets, live %rsp stack) */
+    uint64_t live_rsp = 0ULL;
+#if defined(__x86_64__)
+    __asm__ volatile("mov %%rsp, %0" : "=r"(live_rsp));
+#else
+    volatile uint8_t stack_probe = 0u;
+    live_rsp = (uint64_t)(uintptr_t)&stack_probe;
+#endif
+    if (live_rsp < NOBLE_K1_STACK_GUARD) {
+        g_stats.index_precond_rejects++;
+        return 0;
+    }
+    uint64_t stack_lo = live_rsp - NOBLE_K1_STACK_GUARD;
+    uint64_t stack_hi = live_rsp;
+
+    uint64_t in_lo = (uint64_t)(uintptr_t)buf;
+    uint64_t out_lo = (uint64_t)(uintptr_t)out_offsets;
+    uint64_t in_hi = 0ULL;
+    uint64_t out_hi = 0ULL;
+    if (__builtin_add_overflow(in_lo, n, &in_hi) ||
+        __builtin_add_overflow(out_lo, out_bytes, &out_hi)) {
+        g_stats.index_precond_rejects++;
+        return 0;
+    }
+
+    /* Precondition 4: Input/output buffer disjointness */
+    if (noble_ranges_overlap_u64(in_lo, in_hi, out_lo, out_hi)) {
+        g_stats.index_precond_rejects++;
+        return 0;
+    }
+
+    /* Precondition 5: Live callee stack arena [rsp - stack_guard, rsp) disjoint from both buffers */
+    if (noble_ranges_overlap_u64(stack_lo, stack_hi, in_lo, in_hi) ||
+        noble_ranges_overlap_u64(stack_lo, stack_hi, out_lo, out_hi)) {
+        g_stats.index_precond_rejects++;
+        return 0;
+    }
+
+    int64_t cnt = g_resp_index_fn(buf, out_offsets, (int64_t)n, (int64_t)cap);
+    g_stats.index_calls++;
+    if (cnt < 0) {
+        return 0;
+    }
+    uint64_t ucnt = (uint64_t)cnt;
+    if (ucnt > cap) {
+        ucnt = cap;
+    }
+    g_stats.index_lf_found += ucnt;
+    if (out_count != (size_t *)0) {
+        *out_count = (size_t)ucnt;
     }
     return 1;
 }
@@ -630,41 +736,122 @@ static size_t build_info_payload(uint8_t *out, size_t cap) {
 
     (void)rw_write_cstr(&w, "# Noble Unikernel\r\n");
     (void)rw_write_cstr(&w, "noble_unikernel:pvh_x86_64\r\n");
-    (void)rw_write_cstr(&w, "verified_kernel:nanoda_avx512_k1\r\n");
-    (void)rw_write_cstr(&w, "k1_calls:");
-    (void)rw_write_u64(&w, g_stats.k1_calls);
-    (void)rw_write_cstr(&w, "\r\nk1_ctrl_bytes:");
-    (void)rw_write_u64(&w, g_stats.k1_ctrl_bytes);
-    (void)rw_write_cstr(&w, "\r\nnoble_verified_k1_calls:");
-    (void)rw_write_u64(&w, g_stats.k1_calls);
-    (void)rw_write_cstr(&w, "\r\nnoble_verified_ctrl_bytes:");
-    (void)rw_write_u64(&w, g_stats.k1_ctrl_bytes);
+    if (g_is_verified_indexer) {
+        (void)rw_write_cstr(&w, "verified_kernel:nanoda_avx512_resp_index_lf\r\n");
+        (void)rw_write_cstr(&w, "transport:");
+        (void)rw_write_cstr(&w, g_transport_name ? g_transport_name : "unknown");
+        (void)rw_write_cstr(&w, "\r\nindex_calls:");
+        (void)rw_write_u64(&w, g_stats.index_calls);
+        (void)rw_write_cstr(&w, "\r\nindex_lf_found:");
+        (void)rw_write_u64(&w, g_stats.index_lf_found);
+        (void)rw_write_cstr(&w, "\r\nindex_precond_rejects:");
+        (void)rw_write_u64(&w, g_stats.index_precond_rejects);
+        if (g_k1_fn != (noble_k1_scan_fn)0) {
+            (void)rw_write_cstr(&w, "\r\nk1_calls:");
+            (void)rw_write_u64(&w, g_stats.k1_calls);
+            (void)rw_write_cstr(&w, "\r\nk1_ctrl_bytes:");
+            (void)rw_write_u64(&w, g_stats.k1_ctrl_bytes);
+        }
+    } else {
+        (void)rw_write_cstr(&w, "verified_kernel:nanoda_avx512_k1\r\n");
+        (void)rw_write_cstr(&w, "transport:");
+        (void)rw_write_cstr(&w, g_transport_name ? g_transport_name : "unknown");
+        (void)rw_write_cstr(&w, "\r\nk1_calls:");
+        (void)rw_write_u64(&w, g_stats.k1_calls);
+        (void)rw_write_cstr(&w, "\r\nk1_ctrl_bytes:");
+        (void)rw_write_u64(&w, g_stats.k1_ctrl_bytes);
+        (void)rw_write_cstr(&w, "\r\nnoble_verified_k1_calls:");
+        (void)rw_write_u64(&w, g_stats.k1_calls);
+        (void)rw_write_cstr(&w, "\r\nnoble_verified_ctrl_bytes:");
+        (void)rw_write_u64(&w, g_stats.k1_ctrl_bytes);
+        (void)rw_write_cstr(&w, "\r\nk1_fast_skips:");
+        (void)rw_write_u64(&w, g_stats.k1_fast_skips);
+        (void)rw_write_cstr(&w, "\r\nk1_precond_rejects:");
+        (void)rw_write_u64(&w, g_stats.k1_precond_rejects);
+    }
     (void)rw_write_cstr(&w, "\r\nnoble_verified_rx_bytes:");
     (void)rw_write_u64(&w, g_stats.rx_bytes);
     (void)rw_write_cstr(&w, "\r\ncmds_served:");
     (void)rw_write_u64(&w, g_stats.cmds_served);
     (void)rw_write_cstr(&w, "\r\nlive_keys:");
     (void)rw_write_u64(&w, g_stats.live_keys);
-    (void)rw_write_cstr(&w, "\r\nk1_fast_skips:");
-    (void)rw_write_u64(&w, g_stats.k1_fast_skips);
-    (void)rw_write_cstr(&w, "\r\nk1_precond_rejects:");
-    (void)rw_write_u64(&w, g_stats.k1_precond_rejects);
     (void)rw_write_cstr(&w, "\r\n");
     return w.len;
 }
 
 /* ============================================================================
- * RESP2 Frame Parser (Multi-Bulk Array + Inline Fallback)
+ * Load-Bearing Offset-Array RESP2 Frame Parser (ZERO C '\n' Scanning!)
+ * Every single line/command boundary comes strictly from Noble's g_lf_offsets[].
  * Returns: 1 = complete frame parsed, 0 = incomplete (need more bytes), -1 = protocol error
  * ============================================================================ */
-static int resp_find_crlf(const uint8_t *buf, size_t len, size_t start, size_t *out_cr) {
-    for (size_t i = start; i + 1u < len; i++) {
-        if (buf[i] == (uint8_t)'\r' && buf[i + 1u] == (uint8_t)'\n') {
-            *out_cr = i;
-            return 1;
+typedef struct {
+    const uint8_t *buf;
+    size_t         len;
+    size_t         base_off;
+    size_t         lf_cnt;
+    size_t         lf_idx;
+    int            truncated;
+} resp_lf_cursor_t;
+
+static void resp_lf_cursor_init(resp_lf_cursor_t *c, const uint8_t *buf, size_t len) {
+    c->buf = buf;
+    c->len = len;
+    c->base_off = 0u;
+    c->lf_cnt = 0u;
+    c->lf_idx = 0u;
+    c->truncated = 0;
+    if (len == 0u) {
+        return;
+    }
+    size_t cnt = 0u;
+    if (noble_invoke_verified_resp_index(buf, len, g_lf_offsets, NOBLE_RESP_MAX_OFFSETS, &cnt)) {
+        c->lf_cnt = cnt;
+        c->truncated = (cnt == NOBLE_RESP_MAX_OFFSETS);
+    }
+}
+
+static int resp_lf_cursor_next(resp_lf_cursor_t *c, size_t min_pos, size_t *out_lf) {
+    for (;;) {
+        while (c->lf_idx < c->lf_cnt) {
+            size_t abs_pos = c->base_off + (size_t)g_lf_offsets[c->lf_idx];
+            c->lf_idx++;
+            if (abs_pos >= min_pos && abs_pos < c->len) {
+                *out_lf = abs_pos;
+                return 1;
+            }
+        }
+        if (!c->truncated) {
+            return 0;
+        }
+        size_t next_base = min_pos;
+        if (c->lf_cnt > 0u) {
+            size_t after_last = c->base_off + (size_t)g_lf_offsets[c->lf_cnt - 1u] + 1u;
+            if (after_last > next_base) {
+                next_base = after_last;
+            }
+        }
+        if (next_base >= c->len) {
+            c->truncated = 0;
+            return 0;
+        }
+        size_t cnt = 0u;
+        if (!noble_invoke_verified_resp_index(
+                c->buf + next_base,
+                c->len - next_base,
+                g_lf_offsets,
+                NOBLE_RESP_MAX_OFFSETS,
+                &cnt)) {
+            c->truncated = 0;
+            return 0;
+        }
+        c->base_off = next_base;
+        c->lf_cnt = cnt;
+        c->lf_idx = 0u;
+        c->truncated = (cnt == NOBLE_RESP_MAX_OFFSETS);
+        if (cnt == 0u) {
+            return 0;
         }
     }
-    return 0;
 }
 
 static int resp_parse_dec_u64(const uint8_t *buf, size_t start, size_t end, uint64_t *out_val) {
@@ -687,38 +874,46 @@ static int resp_parse_dec_u64(const uint8_t *buf, size_t start, size_t end, uint
     return 1;
 }
 
-static int resp_parse_frame(
-    const uint8_t *buf,
-    size_t len,
+static int resp_parse_frame_indexed(
+    resp_lf_cursor_t *lfc,
+    size_t start_pos,
     size_t *out_consumed,
     uint32_t *out_argc) {
-    if (len == 0u) {
+    const uint8_t *buf = lfc->buf;
+    size_t len = lfc->len;
+    if (start_pos >= len) {
         return 0;
     }
 
-    if (buf[0] == (uint8_t)'*') {
-        size_t cr = 0u;
-        if (!resp_find_crlf(buf, len, 1u, &cr)) {
-            if (len >= 64u) {
+    if (buf[start_pos] == (uint8_t)'*') {
+        size_t lf_pos = 0u;
+        if (!resp_lf_cursor_next(lfc, start_pos + 1u, &lf_pos)) {
+            if (len - start_pos >= 64u) {
                 return -1;
             }
             return 0;
         }
+        if (lf_pos < start_pos + 2u || buf[lf_pos - 1u] != (uint8_t)'\r') {
+            return -1;
+        }
+        size_t cr = lf_pos - 1u;
         /* Handle null array *-1\r\n cleanly as empty no-op frame */
-        if (cr == 3u && buf[1] == (uint8_t)'-' && buf[2] == (uint8_t)'1') {
-            *out_consumed = cr + 2u;
+        if (cr == start_pos + 3u &&
+            buf[start_pos + 1u] == (uint8_t)'-' &&
+            buf[start_pos + 2u] == (uint8_t)'1') {
+            *out_consumed = (lf_pos + 1u) - start_pos;
             *out_argc = 0u;
             return 1;
         }
         uint64_t argc64 = 0ULL;
-        if (!resp_parse_dec_u64(buf, 1u, cr, &argc64)) {
+        if (!resp_parse_dec_u64(buf, start_pos + 1u, cr, &argc64)) {
             return -1;
         }
         if (argc64 > (uint64_t)NOBLE_RESP_MAX_ARGS) {
             return -1;
         }
         uint32_t argc = (uint32_t)argc64;
-        size_t pos = cr + 2u;
+        size_t pos = lf_pos + 1u;
 
         for (uint32_t i = 0u; i < argc; i++) {
             if (pos >= len) {
@@ -727,13 +922,17 @@ static int resp_parse_frame(
             if (buf[pos] != (uint8_t)'$') {
                 return -1;
             }
-            size_t bcr = 0u;
-            if (!resp_find_crlf(buf, len, pos + 1u, &bcr)) {
+            size_t blf_pos = 0u;
+            if (!resp_lf_cursor_next(lfc, pos + 1u, &blf_pos)) {
                 if (len - pos >= 64u) {
                     return -1;
                 }
                 return 0;
             }
+            if (blf_pos < pos + 2u || buf[blf_pos - 1u] != (uint8_t)'\r') {
+                return -1;
+            }
+            size_t bcr = blf_pos - 1u;
             uint64_t blen64 = 0ULL;
             if (!resp_parse_dec_u64(buf, pos + 1u, bcr, &blen64)) {
                 return -1;
@@ -742,7 +941,7 @@ static int resp_parse_frame(
                 return -1;
             }
             size_t blen = (size_t)blen64;
-            size_t data_start = bcr + 2u;
+            size_t data_start = blf_pos + 1u;
             if (data_start > len || blen + 2u > len - data_start) {
                 return 0;
             }
@@ -755,35 +954,27 @@ static int resp_parse_frame(
             pos = data_start + blen + 2u;
         }
 
-        *out_consumed = pos;
+        *out_consumed = pos - start_pos;
         *out_argc = argc;
         return 1;
     }
 
-    /* Inline command fallback (e.g., `PING\r\n` from nc / telnet) */
+    /* Inline command fallback (e.g., `PING\r\n` from nc / telnet), strictly driven by g_lf_offsets! */
     size_t lf = 0u;
-    int found_lf = 0;
-    for (size_t i = 0u; i < len; i++) {
-        if (buf[i] == (uint8_t)'\n') {
-            lf = i;
-            found_lf = 1;
-            break;
-        }
-    }
-    if (!found_lf) {
-        if (len >= NOBLE_RESP_CONN_RX_CAP) {
+    if (!resp_lf_cursor_next(lfc, start_pos, &lf)) {
+        if (len - start_pos >= NOBLE_RESP_CONN_RX_CAP) {
             return -1;
         }
         return 0;
     }
 
     size_t line_end = lf;
-    if (line_end > 0u && buf[line_end - 1u] == (uint8_t)'\r') {
+    if (line_end > start_pos && buf[line_end - 1u] == (uint8_t)'\r') {
         line_end--;
     }
 
     uint32_t argc = 0u;
-    size_t pos = 0u;
+    size_t pos = start_pos;
     while (pos < line_end) {
         while (pos < line_end && (buf[pos] == (uint8_t)' ' || buf[pos] == (uint8_t)'\t')) {
             pos++;
@@ -803,7 +994,7 @@ static int resp_parse_frame(
         argc++;
     }
 
-    *out_consumed = lf + 1u;
+    *out_consumed = (lf + 1u) - start_pos;
     *out_argc = argc;
     return 1;
 }
@@ -1017,7 +1208,10 @@ static int resp_dispatch_cmd(
 /* ============================================================================
  * Public API Implementation
  * ============================================================================ */
-void noble_resp_engine_init(noble_k1_scan_fn k1_verified_fn) {
+void noble_resp_engine_init(
+    noble_resp_index_fn resp_index_fn,
+    noble_k1_scan_fn k1_opt_fn,
+    int is_verified_indexer) {
     resp_memset(g_conns, 0u, sizeof(g_conns));
     resp_memset(g_kv_table, 0u, sizeof(g_kv_table));
     g_active_space = 0u;
@@ -1026,8 +1220,14 @@ void noble_resp_engine_init(noble_k1_scan_fn k1_verified_fn) {
     g_tombstones = 0u;
     g_k1_out_stats[0] = 0;
     g_k1_out_stats[1] = 0;
-    g_k1_fn = k1_verified_fn;
+    g_resp_index_fn = resp_index_fn;
+    g_k1_fn = k1_opt_fn;
+    g_is_verified_indexer = is_verified_indexer ? 1 : 0;
     resp_memset(&g_stats, 0u, sizeof(g_stats));
+}
+
+void noble_resp_set_transport(const char *transport_name) {
+    g_transport_name = (transport_name != (const char *)0) ? transport_name : "unknown";
 }
 
 void noble_resp_on_close(uint32_t conn_id) {
@@ -1096,14 +1296,15 @@ size_t noble_resp_on_rx(
             resp_memcpy(conn->rx_buf + old_len, rx_buf + rx_off, take);
             conn->rx_len = old_len + take;
             rx_off += take;
+            g_stats.rx_bytes += (uint64_t)take;
 
-            /* Invoke Noble's nanoda-verified AVX-512 K1 structural scanner over the
-             * static .bss slice (checking all 5 Noble preconditions first). */
-            k1_ran = noble_invoke_verified_k1(conn->rx_buf + old_len, take, &ctrl_stat);
+            /* Optional K1 structural scanner telemetry (HW-53 compatibility mode). */
+            if (g_k1_fn != (noble_k1_scan_fn)0) {
+                k1_ran = noble_invoke_verified_k1(conn->rx_buf + old_len, take, &ctrl_stat);
+            }
         }
 
-        /* Verified fast-path skip: if all prior frames were drained and K1 proved 0 structural
-         * or CRLF bytes in the new chunk, no complete RESP2 frame can exist yet. */
+        /* Verified fast-path skip (when optional K1 proved 0 structural/CRLF bytes in new chunk). */
         if (conn->deferred_parse == 0u && k1_ran && ctrl_stat == 0) {
             g_stats.k1_fast_skips++;
             if (conn->rx_len >= NOBLE_RESP_CONN_RX_CAP) {
@@ -1119,10 +1320,14 @@ size_t noble_resp_on_rx(
         size_t cursor = 0u;
         int tx_full_pause = 0;
 
+        /* Load-bearing Noble AVX-512BW LF delimiter indexer populates g_lf_offsets[] */
+        resp_lf_cursor_t lfc;
+        resp_lf_cursor_init(&lfc, conn->rx_buf, conn->rx_len);
+
         while (cursor < conn->rx_len) {
             size_t consumed = 0u;
             uint32_t argc = 0u;
-            int pr = resp_parse_frame(conn->rx_buf + cursor, conn->rx_len - cursor, &consumed, &argc);
+            int pr = resp_parse_frame_indexed(&lfc, cursor, &consumed, &argc);
             if (pr == 0) {
                 break; /* Incomplete frame: retain tail bytes in conn->rx_buf */
             }
@@ -1216,9 +1421,12 @@ mod tests {
     #[test]
     fn resp_sources_are_freestanding_and_match_abi() {
         assert!(UNIKERNEL_RESP_H.contains("typedef int64_t (*noble_k1_scan_fn)"));
-        assert!(UNIKERNEL_RESP_H.contains("void noble_resp_engine_init(noble_k1_scan_fn k1_verified_fn);"));
+        assert!(UNIKERNEL_RESP_H.contains("typedef int64_t (*noble_resp_index_fn)"));
+        assert!(UNIKERNEL_RESP_H.contains("void noble_resp_engine_init("));
+        assert!(UNIKERNEL_RESP_H.contains("void noble_resp_set_transport(const char *transport_name);"));
         assert!(UNIKERNEL_RESP_H.contains("size_t noble_resp_on_rx("));
         assert!(UNIKERNEL_RESP_H.contains("void noble_resp_on_close(uint32_t conn_id);"));
+        assert!(!UNIKERNEL_RESP_C.contains("resp_find_crlf"), "C byte-by-byte CRLF scanner must be completely removed");
 
         for forbidden in [
             "<stdlib.h>",
@@ -1318,17 +1526,28 @@ mod tests {
 #include <stdlib.h>
 #include <string.h>
 
-/* Exact K1_resp_wire_ctrl_scan reference oracle: {$, +, :, -, *, \r, \n} */
-static int64_t mock_k1_scan(const uint8_t *input, int64_t *out_stats, int64_t n) {
+/* Exact resp_index_lf reference oracle: writes 0-based indices of '\n' (0x0A) into uint64_t out_offsets[] */
+static int64_t mock_resp_index_lf(
+    const uint8_t *input,
+    uint64_t *out_offsets,
+    int64_t n,
+    int64_t max_offsets) {
     int64_t cnt = 0;
     for (int64_t i = 0; i < n; i++) {
-        uint8_t b = input[i];
-        if (b == 36 || b == 43 || b == 58 || b == 45 || b == 42 || b == 13 || b == 10) {
-            cnt++;
+        if (input[i] == (uint8_t)'\n' && cnt < max_offsets) {
+            out_offsets[cnt++] = (uint64_t)i;
         }
     }
-    out_stats[0] = cnt;
     return cnt;
+}
+
+static int64_t stub_resp_index_zero(
+    const uint8_t *input,
+    uint64_t *out_offsets,
+    int64_t n,
+    int64_t max_offsets) {
+    (void)input; (void)out_offsets; (void)n; (void)max_offsets;
+    return 0;
 }
 
 static uint8_t g_tx[262144];
@@ -1339,10 +1558,25 @@ static size_t send_cstr(uint32_t cid, const char *s, int *out_close, int *out_sh
 }
 
 int main(void) {
-    noble_resp_engine_init(mock_k1_scan);
-
     int cl = 0, sh = 0;
     size_t n = 0;
+
+    /* 0. Load-bearing ablation check: stubbing the indexer to return 0 MUST break RESP parsing! */
+    noble_resp_engine_init(stub_resp_index_zero, NULL, 1);
+    noble_resp_set_transport("virtio_pci_modern_mmio");
+    n = send_cstr(0, "*1\r\n$4\r\nPING\r\n", &cl, &sh);
+    assert(n == 0);
+    n = send_cstr(1, "PING\r\n", &cl, &sh);
+    assert(n == 0);
+    noble_resp_stats_t stub_st;
+    noble_resp_get_stats(&stub_st);
+    assert(stub_st.index_calls == 2);
+    assert(stub_st.index_lf_found == 0);
+    assert(stub_st.cmds_served == 0);
+
+    /* Now bind real offset-array indexer (ZERO C '\n' scanning!) */
+    noble_resp_engine_init(mock_resp_index_lf, NULL, 1);
+    noble_resp_set_transport("virtio_pci_modern_mmio");
 
     /* 1. PING, PING msg, inline PING, case-insensitive pInG */
     n = send_cstr(0, "*1\r\n$4\r\nPING\r\n", &cl, &sh);
@@ -1521,19 +1755,19 @@ int main(void) {
     assert(n > 32 && g_tx[0] == '$');
     g_tx[n] = '\0';
     assert(strstr((char *)g_tx, "noble_unikernel:pvh_x86_64") != NULL);
-    assert(strstr((char *)g_tx, "verified_kernel:nanoda_avx512_k1") != NULL);
-    assert(strstr((char *)g_tx, "k1_calls:") != NULL);
-    assert(strstr((char *)g_tx, "k1_ctrl_bytes:") != NULL);
+    assert(strstr((char *)g_tx, "verified_kernel:nanoda_avx512_resp_index_lf") != NULL);
+    assert(strstr((char *)g_tx, "transport:virtio_pci_modern_mmio") != NULL);
+    assert(strstr((char *)g_tx, "index_calls:") != NULL);
+    assert(strstr((char *)g_tx, "index_lf_found:") != NULL);
+    assert(strstr((char *)g_tx, "index_precond_rejects:0") != NULL);
     assert(strstr((char *)g_tx, "cmds_served:") != NULL);
     assert(strstr((char *)g_tx, "live_keys:") != NULL);
-    assert(strstr((char *)g_tx, "k1_precond_rejects:0") != NULL);
 
     noble_resp_stats_t st;
     noble_resp_get_stats(&st);
-    assert(st.k1_calls > 100);
-    assert(st.k1_ctrl_bytes > 1000);
-    assert(st.k1_fast_skips > 0);
-    assert(st.k1_precond_rejects == 0);
+    assert(st.index_calls > 100);
+    assert(st.index_lf_found > 5000);
+    assert(st.index_precond_rejects == 0);
     assert(st.slab_compactions > 0);
     assert(st.table_rehashes > 0);
 
@@ -1544,10 +1778,9 @@ int main(void) {
     n = send_cstr(7, "*1\r\n$8\r\nSHUTDOWN\r\n", &cl, &sh);
     assert(n == 5 && memcmp(g_tx, "+OK\r\n", 5) == 0 && cl == 0 && sh == 1);
 
-    printf("ALL_RESP_ENGINE_TESTS_PASSED k1_calls=%llu k1_ctrl=%llu fast_skips=%llu compactions=%llu rehashes=%llu cmds=%llu live_keys=%llu\n",
-        (unsigned long long)st.k1_calls,
-        (unsigned long long)st.k1_ctrl_bytes,
-        (unsigned long long)st.k1_fast_skips,
+    printf("ALL_RESP_ENGINE_TESTS_PASSED index_calls=%llu index_lf=%llu compactions=%llu rehashes=%llu cmds=%llu live_keys=%llu\n",
+        (unsigned long long)st.index_calls,
+        (unsigned long long)st.index_lf_found,
         (unsigned long long)st.slab_compactions,
         (unsigned long long)st.table_rehashes,
         (unsigned long long)st.cmds_served,

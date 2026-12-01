@@ -41,6 +41,7 @@ typedef size_t (*noble_tcp_rx_cb)(
 
 typedef void (*noble_net_log_fn)(const char *msg);
 typedef void (*noble_tcp_close_cb)(uint32_t conn_id);
+typedef int (*noble_mmio_map_fn)(uint64_t phys_addr, size_t len);
 
 /* Default QEMU SLIRP user-net static config:
  * Guest IP = 10.0.2.15, Gateway = 10.0.2.2, Netmask = 255.255.255.0, Listen Port = 6379.
@@ -84,10 +85,17 @@ struct noble_net_state {
     noble_tcp_conn_t   conns[NOBLE_TCP_MAX_CONNS];
 };
 
-/* Initializes PCI scan + virtio-net-pci (legacy I/O BAR0, vendor 0x1AF4, device 0x1000 or 0x1041).
+/* Initializes PCI scan + virtio-net-pci (Modern VirtIO 1.0 PCI MMIO with automatic fallback
+ * to legacy I/O BAR0; vendor 0x1AF4, device 0x1041 or 0x1000).
  * Returns 0 on success (MAC written to out_mac[6]), negative error code on failure.
  */
 int noble_virtio_net_init(uint8_t out_mac[6], noble_net_log_fn log_fn);
+
+/* Returns active transport string: "virtio_pci_modern_mmio", "virtio_pci_legacy_pio", or "uninitialized". */
+const char *noble_virtio_net_transport(void);
+
+/* Optional MMIO page-table mapper callback registered by unikernel.c before noble_virtio_net_init. */
+void noble_net_register_mmio_map_cb(noble_mmio_map_fn map_fn);
 
 /* Polls virtio-net RX/TX rings & runs Ethernet/ARP/IPv4/ICMP/TCP server until
  * `*out_shutdown` is requested (returns 0) or fatal error.
@@ -142,6 +150,7 @@ typedef size_t (*noble_tcp_rx_cb)(
 
 typedef void (*noble_net_log_fn)(const char *msg);
 typedef void (*noble_tcp_close_cb)(uint32_t conn_id);
+typedef int (*noble_mmio_map_fn)(uint64_t phys_addr, size_t len);
 
 /* Default QEMU SLIRP user-net static config:
  * Guest IP = 10.0.2.15, Gateway = 10.0.2.2, Netmask = 255.255.255.0, Listen Port = 6379.
@@ -185,10 +194,17 @@ struct noble_net_state {
     noble_tcp_conn_t   conns[NOBLE_TCP_MAX_CONNS];
 };
 
-/* Initializes PCI scan + virtio-net-pci (legacy I/O BAR0, vendor 0x1AF4, device 0x1000 or 0x1041).
+/* Initializes PCI scan + virtio-net-pci (Modern VirtIO 1.0 PCI MMIO with automatic fallback
+ * to legacy I/O BAR0; vendor 0x1AF4, device 0x1041 or 0x1000).
  * Returns 0 on success (MAC written to out_mac[6]), negative error code on failure.
  */
 int noble_virtio_net_init(uint8_t out_mac[6], noble_net_log_fn log_fn);
+
+/* Returns active transport string: "virtio_pci_modern_mmio", "virtio_pci_legacy_pio", or "uninitialized". */
+const char *noble_virtio_net_transport(void);
+
+/* Optional MMIO page-table mapper callback registered by unikernel.c before noble_virtio_net_init. */
+void noble_net_register_mmio_map_cb(noble_mmio_map_fn map_fn);
 
 /* Polls virtio-net RX/TX rings & runs Ethernet/ARP/IPv4/ICMP/TCP server until
  * `*out_shutdown` is requested (returns 0) or fatal error.
@@ -1054,7 +1070,7 @@ int noble_net_process_eth_frame(
 }
 
 /* =========================================================================
- * x86_64 PCI I/O + VirtIO 0.95/1.0 Legacy PCI Polling Driver (virtio-net-pci)
+ * x86_64 PCI I/O + VirtIO 1.0 Modern MMIO / Legacy PIO Polling Driver (virtio-net-pci)
  * ========================================================================= */
 
 #define PCI_CFG_ADDR_PORT   0x0CF8u
@@ -1063,6 +1079,12 @@ int noble_net_process_eth_frame(
 #define VIRTIO_PCI_VENDOR       0x1AF4u
 #define VIRTIO_PCI_DEV_NET_LEG  0x1000u
 #define VIRTIO_PCI_DEV_NET_MOD  0x1041u
+
+#define PCI_CAP_ID_VNDR             0x09u
+#define VIRTIO_PCI_CAP_COMMON_CFG   1u
+#define VIRTIO_PCI_CAP_NOTIFY_CFG   2u
+#define VIRTIO_PCI_CAP_ISR_CFG      3u
+#define VIRTIO_PCI_CAP_DEVICE_CFG   4u
 
 /* VirtIO Legacy I/O BAR0 register offsets */
 #define VIRTIO_REG_DEV_FEATURES   0x00u
@@ -1078,14 +1100,20 @@ int noble_net_process_eth_frame(
 #define VIRTIO_STATUS_ACK         0x01u
 #define VIRTIO_STATUS_DRIVER      0x02u
 #define VIRTIO_STATUS_DRIVER_OK   0x04u
+#define VIRTIO_STATUS_FEATURES_OK 0x08u
+#define VIRTIO_STATUS_FAILED      0x80u
 
 #define VIRTIO_NET_F_MAC          (1u << 5)
+#define VIRTIO_F_VERSION_1_WORD1  (1u << 0) /* feature bit 32 */
+#define VIRTIO_MSI_NO_VECTOR      0xFFFFu
 
 #define VIRTQ_DESC_F_WRITE        0x0002u
 #define VIRTQ_AVAIL_F_NO_INT      0x0001u
 
-#define VIRTIO_NET_HDR_LEN        10u
+#define VIRTIO_NET_HDR_LEN_LEGACY 10u
+#define VIRTIO_NET_HDR_LEN_MODERN 12u
 #define NOBLE_VQ_MAX_SIZE         1024u
+#define NOBLE_VQ_MODERN_MAX_SIZE  256u
 #define NOBLE_VQ_RING_BYTES       32768u
 #define NOBLE_RX_BUFS             256u
 #define NOBLE_TX_BUFS             64u
@@ -1122,22 +1150,64 @@ typedef struct __attribute__((packed)) {
     uint16_t gso_size;
     uint16_t csum_start;
     uint16_t csum_offset;
-} noble_virtio_net_hdr_t;
+} noble_virtio_net_hdr_legacy_t;
 
-typedef char noble_assert_virtio_hdr_len[(sizeof(noble_virtio_net_hdr_t) == VIRTIO_NET_HDR_LEN) ? 1 : -1];
+typedef struct __attribute__((packed)) {
+    uint8_t  flags;
+    uint8_t  gso_type;
+    uint16_t hdr_len;
+    uint16_t gso_size;
+    uint16_t csum_start;
+    uint16_t csum_offset;
+    uint16_t num_buffers;
+} noble_virtio_net_hdr_v1_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t device_feature_select; /* 0x00 */
+    uint32_t device_feature;        /* 0x04 */
+    uint32_t driver_feature_select; /* 0x08 */
+    uint32_t driver_feature;        /* 0x0C */
+    uint16_t msix_config;           /* 0x10 */
+    uint16_t num_queues;            /* 0x12 */
+    uint8_t  device_status;         /* 0x14 */
+    uint8_t  config_generation;     /* 0x15 */
+    uint16_t queue_select;          /* 0x16 */
+    uint16_t queue_size;            /* 0x18 */
+    uint16_t queue_msix_vector;     /* 0x1A */
+    uint16_t queue_enable;          /* 0x1C */
+    uint16_t queue_notify_off;      /* 0x1E */
+    uint32_t queue_desc_lo;         /* 0x20 */
+    uint32_t queue_desc_hi;         /* 0x24 */
+    uint32_t queue_driver_lo;       /* 0x28 */
+    uint32_t queue_driver_hi;       /* 0x2C */
+    uint32_t queue_device_lo;       /* 0x30 */
+    uint32_t queue_device_hi;       /* 0x34 */
+} noble_virtio_pci_common_cfg_t;
+
+typedef char noble_assert_virtio_hdr_legacy_len[(sizeof(noble_virtio_net_hdr_legacy_t) == VIRTIO_NET_HDR_LEN_LEGACY) ? 1 : -1];
+typedef char noble_assert_virtio_hdr_v1_len[(sizeof(noble_virtio_net_hdr_v1_t) == VIRTIO_NET_HDR_LEN_MODERN) ? 1 : -1];
+typedef char noble_assert_virtio_common_cfg_len[(sizeof(noble_virtio_pci_common_cfg_t) == 56u) ? 1 : -1];
 
 typedef struct {
     volatile noble_virtq_desc_t  *desc;
     volatile noble_virtq_avail_t *avail;
     volatile noble_virtq_used_t  *used;
+    volatile uint16_t            *notify_mmio;
     uint16_t qsz;
     uint16_t last_used_idx;
     uint16_t n_bufs;
+    uint16_t notify_off;
 } noble_vq_t;
 
 typedef struct {
     int        initialized;
+    int        is_modern;
     uint16_t   io_base;
+    uint16_t   hdr_len;
+    uint64_t   common_phys;
+    uint64_t   notify_phys;
+    uint32_t   notify_off_mul;
+    uint64_t   device_phys;
     uint8_t    mac[6];
     noble_vq_t rxq;
     noble_vq_t txq;
@@ -1152,6 +1222,18 @@ static uint8_t g_tx_bufs[NOBLE_TX_BUFS][NOBLE_PKT_BUF_SIZE] __attribute__((align
 
 static noble_virtio_dev_t g_virtio;
 static noble_net_state_t  g_serve_state;
+static noble_mmio_map_fn  g_mmio_map_cb = NULL;
+
+void noble_net_register_mmio_map_cb(noble_mmio_map_fn map_fn) {
+    g_mmio_map_cb = map_fn;
+}
+
+const char *noble_virtio_net_transport(void) {
+    if (!g_virtio.initialized) {
+        return "uninitialized";
+    }
+    return g_virtio.is_modern ? "virtio_pci_modern_mmio" : "virtio_pci_legacy_pio";
+}
 
 #if defined(__x86_64__) || defined(__i386__)
 static inline void io_outb(uint16_t port, uint8_t val) {
@@ -1222,6 +1304,29 @@ static void pci_cfg_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off
     io_outl(PCI_CFG_DATA_PORT, val);
 }
 
+static uint8_t pci_cfg_read8(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
+    uint32_t v = pci_cfg_read32(bus, slot, func, (uint8_t)(offset & 0xFCu));
+    return (uint8_t)((v >> ((offset & 3u) * 8u)) & 0xFFu);
+}
+
+static uint64_t pci_read_mmio_bar(uint8_t bus, uint8_t slot, uint8_t func, uint8_t bar_idx) {
+    if (bar_idx >= 6u) {
+        return 0ULL;
+    }
+    uint8_t bar_reg = (uint8_t)(0x10u + bar_idx * 4u);
+    uint32_t bar_lo = pci_cfg_read32(bus, slot, func, bar_reg);
+    if ((bar_lo & 0x1u) != 0u) {
+        return 0ULL; /* I/O BAR, not MMIO */
+    }
+    uint32_t bar_type = (bar_lo >> 1) & 0x3u;
+    uint64_t base = (uint64_t)(bar_lo & 0xFFFFFFF0u);
+    if (bar_type == 0x2u && bar_idx < 5u) {
+        uint32_t bar_hi = pci_cfg_read32(bus, slot, func, (uint8_t)(bar_reg + 4u));
+        base |= ((uint64_t)bar_hi << 32);
+    }
+    return base;
+}
+
 static size_t vq_legacy_used_offset(uint16_t qsz) {
     size_t desc_bytes = (size_t)qsz * sizeof(noble_virtq_desc_t);
     size_t avail_bytes = 6u + (size_t)qsz * 2u;
@@ -1232,6 +1337,14 @@ static size_t vq_legacy_total_bytes(uint16_t qsz) {
     size_t used_off = vq_legacy_used_offset(qsz);
     size_t used_bytes = 6u + (size_t)qsz * sizeof(noble_virtq_used_elem_t);
     return used_off + used_bytes;
+}
+
+static inline void virtio_notify_queue(uint16_t q_index, const noble_vq_t *vq) {
+    if (g_virtio.is_modern) {
+        *(vq->notify_mmio) = q_index;
+    } else {
+        io_outw((uint16_t)(g_virtio.io_base + VIRTIO_REG_QUEUE_NOTIFY), q_index);
+    }
 }
 
 static int vq_setup_legacy(
@@ -1261,9 +1374,11 @@ static int vq_setup_legacy(
     out_vq->desc = (volatile noble_virtq_desc_t *)(void *)ring_mem;
     out_vq->avail = (volatile noble_virtq_avail_t *)(void *)(ring_mem + desc_bytes);
     out_vq->used = (volatile noble_virtq_used_t *)(void *)(ring_mem + used_off);
+    out_vq->notify_mmio = NULL;
     out_vq->qsz = qsz;
     out_vq->last_used_idx = 0u;
     out_vq->n_bufs = 0u;
+    out_vq->notify_off = 0u;
 
     /* Pure polling mode: ask host not to inject IRQs */
     out_vq->avail->flags = VIRTQ_AVAIL_F_NO_INT;
@@ -1273,7 +1388,79 @@ static int vq_setup_legacy(
     return 0;
 }
 
-static char g_log_msg[128];
+static int vq_setup_modern(
+    volatile noble_virtio_pci_common_cfg_t *common,
+    uint64_t notify_phys,
+    uint32_t notify_off_mul,
+    uint16_t q_index,
+    uint8_t *ring_mem,
+    noble_vq_t *out_vq) {
+    common->queue_select = q_index;
+    cpu_mb();
+    uint16_t max_qsz = common->queue_size;
+    if (max_qsz == 0u) {
+        return -13;
+    }
+    uint16_t qsz = max_qsz;
+    if (qsz > NOBLE_VQ_MODERN_MAX_SIZE) {
+        qsz = NOBLE_VQ_MODERN_MAX_SIZE;
+    }
+    /* Ensure qsz is a power of two (split virtqueue requirement) */
+    uint16_t p2 = 1u;
+    while ((uint16_t)(p2 << 1) != 0u && (uint16_t)(p2 << 1) <= qsz) {
+        p2 = (uint16_t)(p2 << 1);
+    }
+    qsz = p2;
+    if (vq_legacy_total_bytes(qsz) > NOBLE_VQ_RING_BYTES) {
+        return -13;
+    }
+
+    noble_net_memset(ring_mem, 0u, NOBLE_VQ_RING_BYTES);
+
+    size_t desc_bytes = (size_t)qsz * sizeof(noble_virtq_desc_t);
+    size_t used_off = vq_legacy_used_offset(qsz);
+
+    uint64_t desc_pa  = (uint64_t)(uintptr_t)ring_mem;
+    uint64_t avail_pa = desc_pa + (uint64_t)desc_bytes;
+    uint64_t used_pa  = desc_pa + (uint64_t)used_off;
+
+    out_vq->desc = (volatile noble_virtq_desc_t *)(void *)ring_mem;
+    out_vq->avail = (volatile noble_virtq_avail_t *)(void *)(ring_mem + desc_bytes);
+    out_vq->used = (volatile noble_virtq_used_t *)(void *)(ring_mem + used_off);
+    out_vq->qsz = qsz;
+    out_vq->last_used_idx = 0u;
+    out_vq->n_bufs = 0u;
+
+    /* Pure polling mode: suppress device interrupts */
+    out_vq->avail->flags = VIRTQ_AVAIL_F_NO_INT;
+    cpu_mb();
+
+    common->queue_size = qsz;
+    common->queue_msix_vector = VIRTIO_MSI_NO_VECTOR;
+    common->queue_desc_lo   = (uint32_t)(desc_pa & 0xFFFFFFFFULL);
+    common->queue_desc_hi   = (uint32_t)(desc_pa >> 32);
+    common->queue_driver_lo = (uint32_t)(avail_pa & 0xFFFFFFFFULL);
+    common->queue_driver_hi = (uint32_t)(avail_pa >> 32);
+    common->queue_device_lo = (uint32_t)(used_pa & 0xFFFFFFFFULL);
+    common->queue_device_hi = (uint32_t)(used_pa >> 32);
+    cpu_mb();
+
+    uint16_t notify_off = common->queue_notify_off;
+    uint64_t notify_addr = notify_phys + (uint64_t)notify_off * (uint64_t)notify_off_mul;
+    if (g_mmio_map_cb != NULL) {
+        if (g_mmio_map_cb(notify_addr, 4u) != 0) {
+            return -14;
+        }
+    }
+    out_vq->notify_off = notify_off;
+    out_vq->notify_mmio = (volatile uint16_t *)(uintptr_t)notify_addr;
+
+    common->queue_enable = 1u;
+    cpu_mb();
+    return 0;
+}
+
+static char g_log_msg[192];
 static size_t g_log_pos = 0u;
 
 static void log_append_str(char *buf, size_t cap, size_t *pos, const char *s) {
@@ -1291,6 +1478,239 @@ static void log_append_hex(char *buf, size_t cap, size_t *pos, uint32_t val, int
         }
     }
     buf[*pos] = '\0';
+}
+
+static void log_append_hex64(char *buf, size_t cap, size_t *pos, uint64_t val) {
+    uint32_t hi = (uint32_t)(val >> 32);
+    uint32_t lo = (uint32_t)(val & 0xFFFFFFFFULL);
+    if (hi != 0u) {
+        log_append_hex(buf, cap, pos, hi, 8);
+    }
+    log_append_hex(buf, cap, pos, lo, 8);
+}
+
+static void virtio_populate_rings(void) {
+    uint16_t n_rx = g_virtio.rxq.qsz;
+    if (n_rx > NOBLE_RX_BUFS) {
+        n_rx = NOBLE_RX_BUFS;
+    }
+    g_virtio.rxq.n_bufs = n_rx;
+    for (uint16_t i = 0u; i < n_rx; i++) {
+        g_virtio.rxq.desc[i].addr = (uint64_t)(uintptr_t)&g_rx_bufs[i][0];
+        g_virtio.rxq.desc[i].len = NOBLE_PKT_BUF_SIZE;
+        g_virtio.rxq.desc[i].flags = VIRTQ_DESC_F_WRITE;
+        g_virtio.rxq.desc[i].next = 0u;
+        g_virtio.rxq.avail->ring[i] = i;
+    }
+    cpu_mb();
+    g_virtio.rxq.avail->idx = n_rx;
+
+    uint16_t n_tx = g_virtio.txq.qsz;
+    if (n_tx > NOBLE_TX_BUFS) {
+        n_tx = NOBLE_TX_BUFS;
+    }
+    g_virtio.txq.n_bufs = n_tx;
+    g_virtio.tx_free_cnt = n_tx;
+    for (uint16_t i = 0u; i < n_tx; i++) {
+        g_virtio.tx_free[i] = (uint16_t)(n_tx - 1u - i);
+    }
+}
+
+static int virtio_init_modern(
+    uint64_t common_phys,
+    uint32_t common_len,
+    uint64_t notify_phys,
+    uint32_t notify_len,
+    uint32_t notify_off_mul,
+    uint64_t isr_phys,
+    uint32_t isr_len,
+    uint64_t device_phys,
+    uint32_t device_len,
+    noble_net_log_fn log_fn) {
+    if (g_mmio_map_cb != NULL) {
+        if (g_mmio_map_cb(common_phys, (size_t)(common_len < 64u ? 64u : common_len)) != 0 ||
+            g_mmio_map_cb(notify_phys, (size_t)(notify_len < 4u ? 4u : notify_len)) != 0 ||
+            g_mmio_map_cb(device_phys, (size_t)(device_len < 16u ? 16u : device_len)) != 0) {
+            if (log_fn != NULL) {
+                log_fn("virtio-net: modern MMIO page-table mapping failed\n");
+            }
+            return -10;
+        }
+        if (isr_phys != 0ULL) {
+            (void)g_mmio_map_cb(isr_phys, (size_t)(isr_len < 4u ? 4u : isr_len));
+        }
+    }
+
+    volatile noble_virtio_pci_common_cfg_t *common =
+        (volatile noble_virtio_pci_common_cfg_t *)(uintptr_t)common_phys;
+
+    /* 1. Reset device and poll until device_status == 0 */
+    common->device_status = 0u;
+    cpu_mb();
+    for (uint32_t spin = 0u; spin < 1000000u; spin++) {
+        if (common->device_status == 0u) {
+            break;
+        }
+        cpu_pause();
+    }
+
+    /* 2. Set ACKNOWLEDGE | DRIVER */
+    common->device_status = VIRTIO_STATUS_ACK;
+    cpu_mb();
+    common->device_status = (uint8_t)(VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
+    cpu_mb();
+
+    /* 3. Negotiate features: VIRTIO_NET_F_MAC (if offered) + mandatory VIRTIO_F_VERSION_1 */
+    common->device_feature_select = 0u;
+    cpu_mb();
+    uint32_t dev_feat0 = common->device_feature;
+
+    common->device_feature_select = 1u;
+    cpu_mb();
+    uint32_t dev_feat1 = common->device_feature;
+
+    if ((dev_feat1 & VIRTIO_F_VERSION_1_WORD1) == 0u) {
+        common->device_status = VIRTIO_STATUS_FAILED;
+        if (log_fn != NULL) {
+            log_fn("virtio-net: modern device missing VIRTIO_F_VERSION_1\n");
+        }
+        return -11;
+    }
+
+    uint32_t drv_feat0 = dev_feat0 & VIRTIO_NET_F_MAC;
+    uint32_t drv_feat1 = VIRTIO_F_VERSION_1_WORD1;
+
+    common->driver_feature_select = 0u;
+    cpu_mb();
+    common->driver_feature = drv_feat0;
+    cpu_mb();
+
+    common->driver_feature_select = 1u;
+    cpu_mb();
+    common->driver_feature = drv_feat1;
+    cpu_mb();
+
+    /* 4. Set FEATURES_OK and verify device accepted features */
+    uint8_t feat_ok_st = (uint8_t)(VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK);
+    common->device_status = feat_ok_st;
+    cpu_mb();
+    if ((common->device_status & VIRTIO_STATUS_FEATURES_OK) == 0u) {
+        common->device_status = VIRTIO_STATUS_FAILED;
+        if (log_fn != NULL) {
+            log_fn("virtio-net: modern device rejected FEATURES_OK\n");
+        }
+        return -12;
+    }
+
+    /* 5. Read MAC from device_cfg MMIO bytes 0..5 */
+    if ((drv_feat0 & VIRTIO_NET_F_MAC) != 0u) {
+        volatile const uint8_t *dev_cfg = (volatile const uint8_t *)(uintptr_t)device_phys;
+        for (uint32_t i = 0u; i < 6u; i++) {
+            g_virtio.mac[i] = dev_cfg[i];
+        }
+    } else {
+        static const uint8_t k_fallback_mac[6] = {0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x56u};
+        noble_net_memcpy(g_virtio.mac, k_fallback_mac, 6u);
+    }
+
+    /* 6. Disable config MSI-X vector (pure polling) and setup RX queue 0 + TX queue 1 */
+    common->msix_config = VIRTIO_MSI_NO_VECTOR;
+    cpu_mb();
+
+    int rc = vq_setup_modern(common, notify_phys, notify_off_mul, 0u, g_rx_vq_mem, &g_virtio.rxq);
+    if (rc != 0) {
+        common->device_status = VIRTIO_STATUS_FAILED;
+        return rc;
+    }
+    rc = vq_setup_modern(common, notify_phys, notify_off_mul, 1u, g_tx_vq_mem, &g_virtio.txq);
+    if (rc != 0) {
+        common->device_status = VIRTIO_STATUS_FAILED;
+        return rc;
+    }
+
+    virtio_populate_rings();
+
+    g_virtio.is_modern = 1;
+    g_virtio.hdr_len = VIRTIO_NET_HDR_LEN_MODERN;
+    g_virtio.common_phys = common_phys;
+    g_virtio.notify_phys = notify_phys;
+    g_virtio.notify_off_mul = notify_off_mul;
+    g_virtio.device_phys = device_phys;
+
+    /* 7. Set DRIVER_OK and ring RX doorbell via MMIO (zero PIO VM-exit!) */
+    cpu_mb();
+    common->device_status = (uint8_t)(feat_ok_st | VIRTIO_STATUS_DRIVER_OK);
+    cpu_mb();
+    virtio_notify_queue(0u, &g_virtio.rxq);
+    return 0;
+}
+
+static int virtio_init_legacy(
+    uint8_t bus,
+    uint8_t slot,
+    uint8_t func,
+    noble_net_log_fn log_fn) {
+    /* Read legacy I/O BAR0 */
+    uint32_t bar0 = pci_cfg_read32(bus, slot, func, 0x10u);
+    if ((bar0 & 0x1u) == 0u) {
+        if (log_fn != NULL) {
+            log_fn("virtio-net: BAR0 is not legacy I/O space\n");
+        }
+        return -2;
+    }
+    uint16_t io_base = (uint16_t)(bar0 & 0xFFFCu);
+    if (io_base == 0u) {
+        /* Fallback BAR0 assignment if booted without BIOS PCI enumeration */
+        pci_cfg_write32(bus, slot, func, 0x10u, 0xC001u);
+        bar0 = pci_cfg_read32(bus, slot, func, 0x10u);
+        io_base = (uint16_t)(bar0 & 0xFFFCu);
+        if (io_base == 0u) {
+            return -2;
+        }
+    }
+    g_virtio.io_base = io_base;
+    g_virtio.is_modern = 0;
+    g_virtio.hdr_len = VIRTIO_NET_HDR_LEN_LEGACY;
+
+    /* VirtIO 0.95/1.0 legacy reset & feature negotiation */
+    io_outb((uint16_t)(io_base + VIRTIO_REG_STATUS), 0u);
+    io_outb((uint16_t)(io_base + VIRTIO_REG_STATUS), VIRTIO_STATUS_ACK);
+    io_outb((uint16_t)(io_base + VIRTIO_REG_STATUS), VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
+
+    uint32_t host_features = io_inl((uint16_t)(io_base + VIRTIO_REG_DEV_FEATURES));
+    /* Negotiate ONLY VIRTIO_NET_F_MAC (no MRG_RXBUF -> 10-byte virtio_net_hdr, SW checksums) */
+    uint32_t guest_features = host_features & VIRTIO_NET_F_MAC;
+    io_outl((uint16_t)(io_base + VIRTIO_REG_DRV_FEATURES), guest_features);
+
+    if ((guest_features & VIRTIO_NET_F_MAC) != 0u) {
+        for (uint16_t i = 0u; i < 6u; i++) {
+            g_virtio.mac[i] = io_inb((uint16_t)(io_base + VIRTIO_REG_NET_MAC + i));
+        }
+    } else {
+        static const uint8_t k_fallback_mac[6] = {0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x56u};
+        noble_net_memcpy(g_virtio.mac, k_fallback_mac, 6u);
+    }
+
+    /* Setup RX queue (0) and TX queue (1) */
+    int rc = vq_setup_legacy(io_base, 0u, g_rx_vq_mem, &g_virtio.rxq);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = vq_setup_legacy(io_base, 1u, g_tx_vq_mem, &g_virtio.txq);
+    if (rc != 0) {
+        return rc;
+    }
+
+    virtio_populate_rings();
+
+    /* Mark DRIVER_OK and notify RX queue */
+    cpu_mb();
+    io_outb(
+        (uint16_t)(io_base + VIRTIO_REG_STATUS),
+        VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_DRIVER_OK);
+    cpu_mb();
+    virtio_notify_queue(0u, &g_virtio.rxq);
+    return 0;
 }
 
 int noble_virtio_net_init(uint8_t out_mac[6], noble_net_log_fn log_fn) {
@@ -1331,94 +1751,72 @@ int noble_virtio_net_init(uint8_t out_mac[6], noble_net_log_fn log_fn) {
         return -1;
     }
 
-    /* Enable PCI I/O Space (bit 0), Bus Master (bit 2), Interrupt Disable (bit 10) */
+    /* Enable PCI I/O Space (bit 0), Memory Space (bit 1), Bus Master (bit 2), Interrupt Disable (bit 10) */
     uint32_t cmd_sts = pci_cfg_read32(found_bus, found_slot, found_func, 0x04u);
-    cmd_sts = (cmd_sts & 0xFFFFu) | 0x0001u | 0x0004u | 0x0400u;
-    pci_cfg_write32(found_bus, found_slot, found_func, 0x04u, cmd_sts);
+    uint16_t pci_sts = (uint16_t)((cmd_sts >> 16) & 0xFFFFu);
+    uint32_t new_cmd = (cmd_sts & 0xFFFFu) | 0x0001u | 0x0002u | 0x0004u | 0x0400u;
+    pci_cfg_write32(found_bus, found_slot, found_func, 0x04u, new_cmd);
 
-    /* Read legacy I/O BAR0 */
-    uint32_t bar0 = pci_cfg_read32(found_bus, found_slot, found_func, 0x10u);
-    if ((bar0 & 0x1u) == 0u) {
-        if (log_fn != NULL) {
-            log_fn("virtio-net: BAR0 is not legacy I/O space\n");
+    /* Walk PCI Capability List for VirtIO 1.0 PCI MMIO structures */
+    uint64_t common_phys = 0ULL, notify_phys = 0ULL, isr_phys = 0ULL, device_phys = 0ULL;
+    uint32_t common_len = 0u, notify_len = 0u, isr_len = 0u, device_len = 0u;
+    uint32_t notify_off_mul = 0u;
+
+    if ((pci_sts & 0x0010u) != 0u) {
+        uint8_t cap_ptr = (uint8_t)(pci_cfg_read8(found_bus, found_slot, found_func, 0x34u) & 0xFCu);
+        for (uint32_t cap_iter = 0u; cap_iter < 64u && cap_ptr >= 0x40u; cap_iter++) {
+            uint8_t cap_id = pci_cfg_read8(found_bus, found_slot, found_func, cap_ptr);
+            uint8_t cap_next = (uint8_t)(pci_cfg_read8(found_bus, found_slot, found_func, (uint8_t)(cap_ptr + 1u)) & 0xFCu);
+            uint8_t cap_len = pci_cfg_read8(found_bus, found_slot, found_func, (uint8_t)(cap_ptr + 2u));
+
+            if (cap_id == PCI_CAP_ID_VNDR && cap_len >= 16u) {
+                uint8_t cfg_type = pci_cfg_read8(found_bus, found_slot, found_func, (uint8_t)(cap_ptr + 3u));
+                uint8_t bar_idx  = pci_cfg_read8(found_bus, found_slot, found_func, (uint8_t)(cap_ptr + 4u));
+                uint32_t cap_off = pci_cfg_read32(found_bus, found_slot, found_func, (uint8_t)(cap_ptr + 8u));
+                uint32_t cap_sz  = pci_cfg_read32(found_bus, found_slot, found_func, (uint8_t)(cap_ptr + 12u));
+                uint64_t bar_base = pci_read_mmio_bar(found_bus, found_slot, found_func, bar_idx);
+                if (bar_base != 0ULL) {
+                    uint64_t phys = bar_base + (uint64_t)cap_off;
+                    if (cfg_type == VIRTIO_PCI_CAP_COMMON_CFG && common_phys == 0ULL) {
+                        common_phys = phys;
+                        common_len = cap_sz;
+                    } else if (cfg_type == VIRTIO_PCI_CAP_NOTIFY_CFG && notify_phys == 0ULL) {
+                        notify_phys = phys;
+                        notify_len = cap_sz;
+                        notify_off_mul = (cap_len >= 20u)
+                            ? pci_cfg_read32(found_bus, found_slot, found_func, (uint8_t)(cap_ptr + 16u))
+                            : 0u;
+                    } else if (cfg_type == VIRTIO_PCI_CAP_ISR_CFG && isr_phys == 0ULL) {
+                        isr_phys = phys;
+                        isr_len = cap_sz;
+                    } else if (cfg_type == VIRTIO_PCI_CAP_DEVICE_CFG && device_phys == 0ULL) {
+                        device_phys = phys;
+                        device_len = cap_sz;
+                    }
+                }
+            }
+            if (cap_next == cap_ptr) {
+                break;
+            }
+            cap_ptr = cap_next;
         }
-        return -2;
     }
-    uint16_t io_base = (uint16_t)(bar0 & 0xFFFCu);
-    if (io_base == 0u) {
-        /* Fallback BAR0 assignment if booted without BIOS PCI enumeration */
-        pci_cfg_write32(found_bus, found_slot, found_func, 0x10u, 0xC001u);
-        bar0 = pci_cfg_read32(found_bus, found_slot, found_func, 0x10u);
-        io_base = (uint16_t)(bar0 & 0xFFFCu);
-        if (io_base == 0u) {
-            return -2;
-        }
-    }
-    g_virtio.io_base = io_base;
 
-    /* VirtIO 0.95/1.0 legacy reset & feature negotiation */
-    io_outb((uint16_t)(io_base + VIRTIO_REG_STATUS), 0u);
-    io_outb((uint16_t)(io_base + VIRTIO_REG_STATUS), VIRTIO_STATUS_ACK);
-    io_outb((uint16_t)(io_base + VIRTIO_REG_STATUS), VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
-
-    uint32_t host_features = io_inl((uint16_t)(io_base + VIRTIO_REG_DEV_FEATURES));
-    /* Negotiate ONLY VIRTIO_NET_F_MAC (no MRG_RXBUF -> 10-byte virtio_net_hdr, SW checksums) */
-    uint32_t guest_features = host_features & VIRTIO_NET_F_MAC;
-    io_outl((uint16_t)(io_base + VIRTIO_REG_DRV_FEATURES), guest_features);
-
-    if ((guest_features & VIRTIO_NET_F_MAC) != 0u) {
-        for (uint16_t i = 0u; i < 6u; i++) {
-            g_virtio.mac[i] = io_inb((uint16_t)(io_base + VIRTIO_REG_NET_MAC + i));
-        }
+    int rc = -1;
+    if (common_phys != 0ULL && notify_phys != 0ULL && device_phys != 0ULL) {
+        rc = virtio_init_modern(
+            common_phys, common_len,
+            notify_phys, notify_len, notify_off_mul,
+            isr_phys, isr_len,
+            device_phys, device_len,
+            log_fn);
     } else {
-        static const uint8_t k_fallback_mac[6] = {0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x56u};
-        noble_net_memcpy(g_virtio.mac, k_fallback_mac, 6u);
+        rc = virtio_init_legacy(found_bus, found_slot, found_func, log_fn);
     }
 
-    /* Setup RX queue (0) and TX queue (1) */
-    int rc = vq_setup_legacy(io_base, 0u, g_rx_vq_mem, &g_virtio.rxq);
     if (rc != 0) {
         return rc;
     }
-    rc = vq_setup_legacy(io_base, 1u, g_tx_vq_mem, &g_virtio.txq);
-    if (rc != 0) {
-        return rc;
-    }
-
-    /* Pre-populate RX virtqueue with static 2048-byte buffers */
-    uint16_t n_rx = g_virtio.rxq.qsz;
-    if (n_rx > NOBLE_RX_BUFS) {
-        n_rx = NOBLE_RX_BUFS;
-    }
-    g_virtio.rxq.n_bufs = n_rx;
-    for (uint16_t i = 0u; i < n_rx; i++) {
-        g_virtio.rxq.desc[i].addr = (uint64_t)(uintptr_t)&g_rx_bufs[i][0];
-        g_virtio.rxq.desc[i].len = NOBLE_PKT_BUF_SIZE;
-        g_virtio.rxq.desc[i].flags = VIRTQ_DESC_F_WRITE;
-        g_virtio.rxq.desc[i].next = 0u;
-        g_virtio.rxq.avail->ring[i] = i;
-    }
-    cpu_mb();
-    g_virtio.rxq.avail->idx = n_rx;
-
-    /* Initialize TX free descriptor pool */
-    uint16_t n_tx = g_virtio.txq.qsz;
-    if (n_tx > NOBLE_TX_BUFS) {
-        n_tx = NOBLE_TX_BUFS;
-    }
-    g_virtio.txq.n_bufs = n_tx;
-    g_virtio.tx_free_cnt = n_tx;
-    for (uint16_t i = 0u; i < n_tx; i++) {
-        g_virtio.tx_free[i] = (uint16_t)(n_tx - 1u - i);
-    }
-
-    /* Mark DRIVER_OK and notify RX queue */
-    cpu_mb();
-    io_outb(
-        (uint16_t)(io_base + VIRTIO_REG_STATUS),
-        VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_DRIVER_OK);
-    cpu_mb();
-    io_outw((uint16_t)(io_base + VIRTIO_REG_QUEUE_NOTIFY), 0u);
 
     g_virtio.initialized = 1;
     if (out_mac != NULL) {
@@ -1426,10 +1824,23 @@ int noble_virtio_net_init(uint8_t out_mac[6], noble_net_log_fn log_fn) {
     }
 
     if (log_fn != NULL) {
+        log_fn(g_virtio.is_modern
+            ? "NOBLE_NET_TRANSPORT:virtio_pci_modern_mmio\n"
+            : "NOBLE_NET_TRANSPORT:virtio_pci_legacy_pio\n");
+
         g_log_pos = 0u;
         g_log_msg[0] = '\0';
-        log_append_str(g_log_msg, sizeof(g_log_msg), &g_log_pos, "virtio-net: ready io=0x");
-        log_append_hex(g_log_msg, sizeof(g_log_msg), &g_log_pos, io_base, 4);
+        if (g_virtio.is_modern) {
+            log_append_str(g_log_msg, sizeof(g_log_msg), &g_log_pos, "virtio-net: modern mmio common=0x");
+            log_append_hex64(g_log_msg, sizeof(g_log_msg), &g_log_pos, g_virtio.common_phys);
+            log_append_str(g_log_msg, sizeof(g_log_msg), &g_log_pos, " notify=0x");
+            log_append_hex64(g_log_msg, sizeof(g_log_msg), &g_log_pos, g_virtio.notify_phys);
+        } else {
+            log_append_str(g_log_msg, sizeof(g_log_msg), &g_log_pos, "virtio-net: legacy io=0x");
+            log_append_hex(g_log_msg, sizeof(g_log_msg), &g_log_pos, g_virtio.io_base, 4);
+        }
+        log_append_str(g_log_msg, sizeof(g_log_msg), &g_log_pos, " hdr=");
+        log_append_hex(g_log_msg, sizeof(g_log_msg), &g_log_pos, g_virtio.hdr_len, 2);
         log_append_str(g_log_msg, sizeof(g_log_msg), &g_log_pos, " rxq=");
         log_append_hex(g_log_msg, sizeof(g_log_msg), &g_log_pos, g_virtio.rxq.qsz, 4);
         log_append_str(g_log_msg, sizeof(g_log_msg), &g_log_pos, " txq=");
@@ -1474,8 +1885,9 @@ static void virtio_tx_drain_all(void) {
 
 static void virtio_emit_frame_cb(void *ctx, const uint8_t *frame, size_t len) {
     (void)ctx;
+    size_t hdr_len = (size_t)g_virtio.hdr_len;
     if (!g_virtio.initialized || frame == NULL || len == 0u ||
-        len + VIRTIO_NET_HDR_LEN > NOBLE_PKT_BUF_SIZE) {
+        len + hdr_len > NOBLE_PKT_BUF_SIZE) {
         return;
     }
 
@@ -1488,14 +1900,14 @@ static void virtio_emit_frame_cb(void *ctx, const uint8_t *frame, size_t len) {
 
     uint16_t id = g_virtio.tx_free[--g_virtio.tx_free_cnt];
     uint8_t *buf = &g_tx_bufs[id][0];
-    /* Prepend 10-byte zero virtio_net_hdr */
-    noble_net_memset(buf, 0u, VIRTIO_NET_HDR_LEN);
-    noble_net_memcpy(buf + VIRTIO_NET_HDR_LEN, frame, len);
+    /* Prepend zeroed virtio_net_hdr (12B for Modern VirtIO 1.0, 10B for Legacy) */
+    noble_net_memset(buf, 0u, hdr_len);
+    noble_net_memcpy(buf + hdr_len, frame, len);
 
     noble_vq_t *txq = &g_virtio.txq;
     uint16_t mask = (uint16_t)(txq->qsz - 1u);
     txq->desc[id].addr = (uint64_t)(uintptr_t)buf;
-    txq->desc[id].len = (uint32_t)(VIRTIO_NET_HDR_LEN + len);
+    txq->desc[id].len = (uint32_t)(hdr_len + len);
     txq->desc[id].flags = 0u;
     txq->desc[id].next = 0u;
 
@@ -1505,7 +1917,7 @@ static void virtio_emit_frame_cb(void *ctx, const uint8_t *frame, size_t len) {
     txq->avail->idx++;
     cpu_mb();
 
-    io_outw((uint16_t)(g_virtio.io_base + VIRTIO_REG_QUEUE_NOTIFY), 1u);
+    virtio_notify_queue(1u, txq);
     /* Opportunistic immediate reclaim keeps TX latency & ring occupancy minimal */
     virtio_tx_reclaim();
 }
@@ -1523,6 +1935,7 @@ static int net_has_open_conns(const noble_net_state_t *st) {
 static int virtio_poll_rx_once(noble_net_state_t *st) {
     noble_vq_t *rxq = &g_virtio.rxq;
     uint16_t mask = (uint16_t)(rxq->qsz - 1u);
+    size_t hdr_len = (size_t)g_virtio.hdr_len;
     int shutdown_req = 0;
     int did_work = 0;
 
@@ -1535,11 +1948,11 @@ static int virtio_poll_rx_once(noble_net_state_t *st) {
         did_work = 1;
 
         if (id < rxq->n_bufs) {
-            if (total_len > VIRTIO_NET_HDR_LEN && total_len <= NOBLE_PKT_BUF_SIZE) {
+            if (total_len > hdr_len && total_len <= NOBLE_PKT_BUF_SIZE) {
                 int s = noble_net_process_eth_frame(
                     st,
-                    &g_rx_bufs[id][VIRTIO_NET_HDR_LEN],
-                    (size_t)(total_len - VIRTIO_NET_HDR_LEN),
+                    &g_rx_bufs[id][hdr_len],
+                    (size_t)total_len - hdr_len,
                     virtio_emit_frame_cb,
                     NULL);
                 if (s != 0) {
@@ -1566,7 +1979,7 @@ static int virtio_poll_rx_once(noble_net_state_t *st) {
 
     if (did_work != 0) {
         cpu_mb();
-        io_outw((uint16_t)(g_virtio.io_base + VIRTIO_REG_QUEUE_NOTIFY), 0u);
+        virtio_notify_queue(0u, rxq);
     }
     return (did_work ? 1 : 0) | (shutdown_req ? 2 : 0);
 }

@@ -2,8 +2,8 @@
   "schema": "noble-hw53-live-resp-unikernel-receipt/v1",
   "milestone": "GPU-HW-53",
   "status": "PASS",
-  "generated_at_utc": "2026-12-01T17:10:13.064Z",
-  "total_wall_ms": 395237.79,
+  "generated_at_utc": "2026-12-01T17:54:46.448Z",
+  "total_wall_ms": 401659.45,
   "host_environment": {
     "kvm_available": true,
     "qemu_version": "QEMU emulator version 11.1.2",
@@ -44,12 +44,12 @@
   },
   "unikernel_elf": {
     "mode": "resp-server",
-    "elf_size_bytes": 62880,
+    "elf_size_bytes": 75952,
     "elf_size_budget_bytes": 81920,
-    "elf_blake3": "95325dfe25d580e3aa7c3edcd5b3b961a8924b75db90ad5f621be734ef72f4f2",
+    "elf_blake3": "b75083b2e7903844d8e82d98f0b4090576f377ba0129b5d07c5f70a943e04d2a",
     "pvh_phys32_entry_hex": "0x00200000",
     "wx_segments_count": 0,
-    "verified_section_vaddr_hex": "0x0020b000",
+    "verified_section_vaddr_hex": "0x0020e000",
     "pt_load_segments": [
       {
         "index": 0,
@@ -58,55 +58,57 @@
         "p_vaddr": 2097152,
         "p_paddr": 2097152,
         "p_offset": 4096,
-        "p_filesz": 49152,
-        "p_memsz": 49152
+        "p_filesz": 61440,
+        "p_memsz": 61440
       },
       {
         "index": 1,
         "p_type": 1,
         "flags": "R",
-        "p_vaddr": 2146304,
-        "p_paddr": 2146304,
-        "p_offset": 53248,
-        "p_filesz": 1656,
-        "p_memsz": 1656
+        "p_vaddr": 2158592,
+        "p_paddr": 2158592,
+        "p_offset": 65536,
+        "p_filesz": 2136,
+        "p_memsz": 2136
       },
       {
         "index": 2,
         "p_type": 1,
         "flags": "RW",
-        "p_vaddr": 2150400,
-        "p_paddr": 2150400,
-        "p_offset": 57344,
-        "p_filesz": 0,
-        "p_memsz": 5043440
+        "p_vaddr": 2162688,
+        "p_paddr": 2162688,
+        "p_offset": 69632,
+        "p_filesz": 8,
+        "p_memsz": 5143872
       }
     ],
     "llvm_readelf_audit": {
       "pt_load_lines": [
-        "LOAD           0x001000 0x0000000000200000 0x0000000000200000 0x00c000 0x00c000 R E 0x1000",
-        "LOAD           0x00d000 0x000000000020c000 0x000000000020c000 0x000678 0x000678 R   0x1000",
-        "LOAD           0x00e000 0x000000000020d000 0x000000000020d000 0x000000 0x4cf4f0 RW  0x1000"
+        "LOAD           0x001000 0x0000000000200000 0x0000000000200000 0x00f000 0x00f000 R E 0x1000",
+        "LOAD           0x010000 0x000000000020f000 0x000000000020f000 0x000858 0x000858 R   0x1000",
+        "LOAD           0x011000 0x0000000000210000 0x0000000000210000 0x000008 0x4e7d40 RW  0x1000"
       ],
       "wx_pt_load_count": 0,
       "xen_pvh_note_confirmed": true,
-      "verified_section_line": "[ 2] .text.noble_verified PROGBITS     000000000020b000 00c000 001000 00  AX  0   0 4096"
+      "verified_section_line": "[ 2] .text.noble_verified PROGBITS     000000000020e000 00f000 001000 00  AX  0   0 4096"
     }
   },
   "live_unikernel_qemu_kvm": {
     "boot": {
-      "cold_boot_to_ready_ms": 118.996,
-      "cold_boot_to_first_pong_ms": 122.262,
+      "cold_boot_to_ready_ms": 133.676,
+      "cold_boot_to_first_pong_ms": 136.598,
       "ready_telemetry": {
         "mac": "52:54:00:12:34:56",
         "ip": "10.0.2.15",
         "port": 6379,
+        "transport": "virtio_pci_legacy_pio",
         "k1_rx_blake3": "bc79f5525136cf3f71dd5322b7091f3e6679cd502b6b273deed88f5cc38930df",
+        "verified_kernel": "nanoda_avx512_k1",
         "cr0_wp": 1,
         "efer_nxe": 1,
         "xcr0": "0xe7",
         "wx_4kb_pagetables": true,
-        "boot_cycles": 5095920
+        "boot_cycles": 8878410
       }
     },
     "conformance": {
@@ -116,15 +118,16 @@
       "info": {
         "noble_unikernel": "pvh_x86_64",
         "verified_kernel": "nanoda_avx512_k1",
+        "transport": "virtio_pci_legacy_pio",
         "k1_calls": "123",
         "k1_ctrl_bytes": "44583",
         "noble_verified_k1_calls": "123",
         "noble_verified_ctrl_bytes": "44583",
+        "k1_fast_skips": "18",
+        "k1_precond_rejects": "0",
         "noble_verified_rx_bytes": "98273",
         "cmds_served": "2042",
-        "live_keys": "0",
-        "k1_fast_skips": "18",
-        "k1_precond_rejects": "0"
+        "live_keys": "0"
       },
       "checks": [
         {
@@ -198,79 +201,83 @@
       "ok": true,
       "ping_single": {
         "ops": 500,
-        "min_us": 14.2,
-        "p50_us": 17.29,
-        "p95_us": 50.06,
-        "p99_us": 72.33,
-        "max_us": 2948.14,
-        "mean_us": 28.01,
-        "ops_per_sec": 35385.5
+        "min_us": 13.61,
+        "p50_us": 14.45,
+        "p95_us": 25.45,
+        "p99_us": 45.41,
+        "max_us": 767.92,
+        "mean_us": 17.7,
+        "ops_per_sec": 56022.5
       },
       "set_single": {
         "ops": 500,
-        "min_us": 15.03,
-        "p50_us": 23.11,
-        "p95_us": 46.64,
-        "p99_us": 58.28,
-        "max_us": 1993.9,
-        "mean_us": 28.98,
-        "ops_per_sec": 33938.2
+        "min_us": 15.39,
+        "p50_us": 17.57,
+        "p95_us": 23.16,
+        "p99_us": 27.5,
+        "max_us": 74.77,
+        "mean_us": 18.35,
+        "ops_per_sec": 53613.6
       },
       "get_single": {
         "ops": 500,
-        "min_us": 20.95,
-        "p50_us": 23.12,
-        "p95_us": 29.83,
-        "p99_us": 44.91,
-        "max_us": 720.19,
-        "mean_us": 25.65,
-        "ops_per_sec": 38346.3
+        "min_us": 13.84,
+        "p50_us": 15.44,
+        "p95_us": 18.31,
+        "p99_us": 24.73,
+        "max_us": 627.32,
+        "mean_us": 17.12,
+        "ops_per_sec": 57447.7
       },
       "set_pipe16": {
         "pipeline": 16,
         "batches": 320,
         "total_cmds": 5120,
-        "elapsed_ms": 13.36,
-        "ops_per_sec": 383327.9,
-        "batch_p50_us": 27.75,
-        "batch_p95_us": 39.42,
-        "batch_p99_us": 66.12
+        "elapsed_ms": 10.9,
+        "ops_per_sec": 469609.9,
+        "batch_p50_us": 25.04,
+        "batch_p95_us": 29.39,
+        "batch_p99_us": 33.14
       },
       "get_pipe16": {
         "pipeline": 16,
         "batches": 320,
         "total_cmds": 5120,
-        "elapsed_ms": 11.09,
-        "ops_per_sec": 461860.7,
-        "batch_p50_us": 25.55,
-        "batch_p95_us": 48.16,
-        "batch_p99_us": 75.93
+        "elapsed_ms": 9.87,
+        "ops_per_sec": 518482.3,
+        "batch_p50_us": 25.03,
+        "batch_p95_us": 30.87,
+        "batch_p99_us": 40.47
       },
       "set_pipe64": {
         "pipeline": 64,
         "batches": 100,
         "total_cmds": 6400,
-        "elapsed_ms": 8.29,
-        "ops_per_sec": 771573.9,
-        "batch_p50_us": 43.65,
-        "batch_p95_us": 69.1,
-        "batch_p99_us": 1028.68
+        "elapsed_ms": 10.21,
+        "ops_per_sec": 626771.1,
+        "batch_p50_us": 51.25,
+        "batch_p95_us": 181.15,
+        "batch_p99_us": 923.69
       },
       "get_pipe64": {
         "pipeline": 64,
         "batches": 100,
         "total_cmds": 6400,
-        "elapsed_ms": 7.3,
-        "ops_per_sec": 876920.1,
-        "batch_p50_us": 50.28,
-        "batch_p95_us": 74.32,
-        "batch_p99_us": 116.45
+        "elapsed_ms": 7.86,
+        "ops_per_sec": 813841.9,
+        "batch_p50_us": 54.44,
+        "batch_p95_us": 64.44,
+        "batch_p99_us": 99.19
       }
     },
     "clean_shutdown": {
       "qemu_exit_code": 0,
       "shutdown_telemetry": {
         "serve_rc": 0,
+        "transport": "virtio_pci_legacy_pio",
+        "index_calls": 2779,
+        "index_lf_found": 162212,
+        "index_precond_rejects": 0,
         "k1_calls": 2797,
         "k1_ctrl_bytes": 469555,
         "rx_bytes": 1023173,
@@ -288,7 +295,7 @@
       "k1_hash_match": false,
       "executed_verified_kernels": 0,
       "never_opened_network": true,
-      "wall_ms": 139.075
+      "wall_ms": 133.95
     }
   },
   "reference_native_linux_c": {
@@ -299,8 +306,8 @@
       "-march=native"
     ],
     "binary_bytes": 25848,
-    "compile_ms": 221.02,
-    "cold_start_to_first_pong_ms": 6.897,
+    "compile_ms": 221.16,
+    "cold_start_to_first_pong_ms": 4.92,
     "conformance": {
       "ok": true,
       "passed": 13,
@@ -310,97 +317,97 @@
       "ok": true,
       "ping_single": {
         "ops": 500,
-        "min_us": 7.79,
-        "p50_us": 9.03,
-        "p95_us": 14.87,
-        "p99_us": 27.05,
-        "max_us": 46.91,
-        "mean_us": 10.02,
-        "ops_per_sec": 98048.9
+        "min_us": 7.71,
+        "p50_us": 8.47,
+        "p95_us": 10.46,
+        "p99_us": 14.27,
+        "max_us": 25.24,
+        "mean_us": 8.75,
+        "ops_per_sec": 112777.5
       },
       "set_single": {
         "ops": 500,
-        "min_us": 9.19,
-        "p50_us": 10.46,
-        "p95_us": 14.33,
-        "p99_us": 25.04,
-        "max_us": 1608.91,
-        "mean_us": 14.28,
-        "ops_per_sec": 68924.4
+        "min_us": 9.06,
+        "p50_us": 10.5,
+        "p95_us": 13.6,
+        "p99_us": 19.27,
+        "max_us": 1750.97,
+        "mean_us": 14.44,
+        "ops_per_sec": 68223.7
       },
       "get_single": {
         "ops": 500,
-        "min_us": 8.64,
-        "p50_us": 10.08,
-        "p95_us": 12.91,
-        "p99_us": 16.96,
-        "max_us": 25.58,
-        "mean_us": 10.51,
-        "ops_per_sec": 92944.4
+        "min_us": 8.74,
+        "p50_us": 9.67,
+        "p95_us": 11.06,
+        "p99_us": 15.8,
+        "max_us": 27.6,
+        "mean_us": 9.91,
+        "ops_per_sec": 99243.3
       },
       "set_pipe16": {
         "pipeline": 16,
         "batches": 320,
         "total_cmds": 5120,
-        "elapsed_ms": 6.77,
-        "ops_per_sec": 756706.3,
-        "batch_p50_us": 13.24,
-        "batch_p95_us": 17.07,
-        "batch_p99_us": 27.53
+        "elapsed_ms": 7,
+        "ops_per_sec": 730990.2,
+        "batch_p50_us": 14.03,
+        "batch_p95_us": 20.11,
+        "batch_p99_us": 26.85
       },
       "get_pipe16": {
         "pipeline": 16,
         "batches": 320,
         "total_cmds": 5120,
-        "elapsed_ms": 6.88,
-        "ops_per_sec": 744425.8,
-        "batch_p50_us": 14.85,
-        "batch_p95_us": 19.69,
-        "batch_p99_us": 22.85
+        "elapsed_ms": 6.52,
+        "ops_per_sec": 785583.7,
+        "batch_p50_us": 14.63,
+        "batch_p95_us": 19.41,
+        "batch_p99_us": 25.51
       },
       "set_pipe64": {
         "pipeline": 64,
         "batches": 100,
         "total_cmds": 6400,
-        "elapsed_ms": 3.53,
-        "ops_per_sec": 1810481.1,
-        "batch_p50_us": 32.52,
-        "batch_p95_us": 43.38,
-        "batch_p99_us": 68.42
+        "elapsed_ms": 3.44,
+        "ops_per_sec": 1857860.9,
+        "batch_p50_us": 32.94,
+        "batch_p95_us": 41.03,
+        "batch_p99_us": 45.94
       },
       "get_pipe64": {
         "pipeline": 64,
         "batches": 100,
         "total_cmds": 6400,
-        "elapsed_ms": 4.33,
-        "ops_per_sec": 1478115,
-        "batch_p50_us": 35.05,
-        "batch_p95_us": 47.43,
-        "batch_p99_us": 57.63
+        "elapsed_ms": 4.1,
+        "ops_per_sec": 1561614.3,
+        "batch_p50_us": 34.23,
+        "batch_p95_us": 46.65,
+        "batch_p99_us": 67.29
       }
     }
   },
   "side_by_side_summary": {
-    "noble_unikernel_elf_bytes": 62880,
+    "noble_unikernel_elf_bytes": 75952,
     "native_linux_c_binary_bytes": 25848,
-    "noble_cold_boot_to_ready_ms": 118.996,
-    "noble_cold_boot_to_first_pong_ms": 122.262,
-    "native_cold_start_to_first_pong_ms": 6.897,
-    "noble_ping_p50_us": 17.29,
-    "noble_ping_p99_us": 72.33,
-    "native_ping_p50_us": 9.03,
-    "native_ping_p99_us": 27.05,
-    "noble_set_p50_us": 23.11,
-    "noble_get_p50_us": 23.12,
-    "native_set_p50_us": 10.46,
-    "native_get_p50_us": 10.08,
-    "noble_pipe16_set_ops_s": 383327.9,
-    "noble_pipe16_get_ops_s": 461860.7,
-    "native_pipe16_set_ops_s": 756706.3,
-    "native_pipe16_get_ops_s": 744425.8,
-    "noble_pipe64_set_ops_s": 771573.9,
-    "noble_pipe64_get_ops_s": 876920.1,
-    "native_pipe64_set_ops_s": 1810481.1,
-    "native_pipe64_get_ops_s": 1478115
+    "noble_cold_boot_to_ready_ms": 133.676,
+    "noble_cold_boot_to_first_pong_ms": 136.598,
+    "native_cold_start_to_first_pong_ms": 4.92,
+    "noble_ping_p50_us": 14.45,
+    "noble_ping_p99_us": 45.41,
+    "native_ping_p50_us": 8.47,
+    "native_ping_p99_us": 14.27,
+    "noble_set_p50_us": 17.57,
+    "noble_get_p50_us": 15.44,
+    "native_set_p50_us": 10.5,
+    "native_get_p50_us": 9.67,
+    "noble_pipe16_set_ops_s": 469609.9,
+    "noble_pipe16_get_ops_s": 518482.3,
+    "native_pipe16_set_ops_s": 730990.2,
+    "native_pipe16_get_ops_s": 785583.7,
+    "noble_pipe64_set_ops_s": 626771.1,
+    "noble_pipe64_get_ops_s": 813841.9,
+    "native_pipe64_set_ops_s": 1857860.9,
+    "native_pipe64_get_ops_s": 1561614.3
   }
 }

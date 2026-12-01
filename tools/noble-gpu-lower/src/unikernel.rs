@@ -46,6 +46,33 @@ pub const DEFAULT_LLD_BIN: &str =
 
 pub const DEFAULT_K1_FN: &str = "resp_wire_ctrl_scan";
 pub const DEFAULT_K5_FN: &str = "utf8_high_ascii_scan";
+pub const DEFAULT_RESP_INDEX_FN: &str = "resp_index_lf";
+pub const DEFAULT_GUEST_IP: [u8; 4] = [10, 0, 2, 15];
+pub const DEFAULT_GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
+
+pub fn parse_ipv4_octets(raw: &str) -> Result<[u8; 4], PccElfError> {
+    let parts: Vec<&str> = raw.trim().split('.').collect();
+    if parts.len() != 4 {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_USAGE",
+            format!("invalid IPv4 address `{raw}` (expected a.b.c.d)"),
+        ));
+    }
+    let mut out = [0u8; 4];
+    for (i, part) in parts.iter().enumerate() {
+        out[i] = part.parse::<u8>().map_err(|_| {
+            PccElfError::new(
+                "E_UNIKERNEL_USAGE",
+                format!("invalid IPv4 octet `{part}` in `{raw}`"),
+            )
+        })?;
+    }
+    Ok(out)
+}
+
+pub fn format_ipv4_octets(octets: [u8; 4]) -> String {
+    format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3])
+}
 
 pub const UNIKERNEL_MAX_ELF_BYTES: usize = 65_536;
 pub const UNIKERNEL_RESP_MAX_ELF_BYTES: usize = 81_920;
@@ -74,6 +101,7 @@ pub enum UnikernelDiagnosticMode {
     WxWriteFault,
     GuardReadFault,
     TamperRxHash,
+    StubIndexer,
 }
 
 impl UnikernelDiagnosticMode {
@@ -83,10 +111,11 @@ impl UnikernelDiagnosticMode {
             "wx-write-fault" => Ok(Self::WxWriteFault),
             "guard-read-fault" => Ok(Self::GuardReadFault),
             "tamper-rx-hash" => Ok(Self::TamperRxHash),
+            "stub-indexer" => Ok(Self::StubIndexer),
             other => Err(PccElfError::new(
                 "E_UNIKERNEL_USAGE",
                 format!(
-                    "unsupported --diagnostic-mode `{other}` (expected normal|wx-write-fault|guard-read-fault|tamper-rx-hash)"
+                    "unsupported --diagnostic-mode `{other}` (expected normal|wx-write-fault|guard-read-fault|tamper-rx-hash|stub-indexer)"
                 ),
             )),
         }
@@ -98,6 +127,7 @@ impl UnikernelDiagnosticMode {
             Self::WxWriteFault => 1,
             Self::GuardReadFault => 2,
             Self::TamperRxHash => 3,
+            Self::StubIndexer => 4,
         }
     }
 
@@ -107,6 +137,7 @@ impl UnikernelDiagnosticMode {
             Self::WxWriteFault => "wx-write-fault",
             Self::GuardReadFault => "guard-read-fault",
             Self::TamperRxHash => "tamper-rx-hash",
+            Self::StubIndexer => "stub-indexer",
         }
     }
 }
@@ -161,6 +192,11 @@ pub struct BuildUnikernelArgs {
     pub k5_pcc_path: PathBuf,
     pub k5_expected_blake3: String,
     pub k5_fn_name: String,
+    pub resp_index_pcc_path: Option<PathBuf>,
+    pub resp_index_expected_blake3: Option<String>,
+    pub resp_index_fn_name: String,
+    pub guest_ip: [u8; 4],
+    pub gateway_ip: [u8; 4],
     pub output_path: PathBuf,
     pub mode: UnikernelMode,
     pub diagnostic_mode: UnikernelDiagnosticMode,
@@ -219,6 +255,9 @@ pub struct BuildUnikernelReceipt {
     pub mode: String,
     pub diagnostic_mode: String,
     pub output_path: String,
+    pub verified_text_vaddr: String,
+    pub guest_ip: String,
+    pub gateway_ip: String,
     pub k1_fn_name: String,
     pub k1_text_bytes: usize,
     pub k1_text_blake3: String,
@@ -229,6 +268,16 @@ pub struct BuildUnikernelReceipt {
     pub k5_text_blake3: String,
     pub k5_ssa_blake3: String,
     pub k5_axioms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resp_index_fn_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resp_index_text_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resp_index_text_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resp_index_ssa_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resp_index_axioms: Option<Vec<String>>,
     pub elf_audit: UnikernelElfAudit,
 }
 
@@ -850,8 +899,37 @@ fn format_c_byte_array(bytes: &[u8; 32]) -> String {
 fn generate_verified_payload_asm(
     k1: &VerifiedKernelPayload,
     k5: &VerifiedKernelPayload,
+    resp_index: Option<&VerifiedKernelPayload>,
     diagnostic_mode: UnikernelDiagnosticMode,
 ) -> String {
+    if let Some(ri) = resp_index {
+        let mut ri_bytes = ri.text_bytes.clone();
+        if diagnostic_mode == UnikernelDiagnosticMode::TamperRxHash && !ri_bytes.is_empty() {
+            // Flip 1 single bit in the hardware-RX verified resp_index page while keeping expected
+            // BLAKE3 intact in .rodata so the live VM proves in-guest RX BLAKE3 tamper detection!
+            ri_bytes[0] ^= 0x01;
+        }
+        let ri_asm = format_asm_byte_array(&ri_bytes, UNIKERNEL_VERIFIED_SLOT_BYTES, 0xCC);
+        let k1_asm = format_asm_byte_array(&k1.text_bytes, UNIKERNEL_VERIFIED_SLOT_BYTES, 0xCC);
+        return format!(
+            r#".section .text.noble_verified, "ax", @progbits
+.p2align 12
+.globl noble_resp_index_verified_rx
+.type noble_resp_index_verified_rx, @function
+noble_resp_index_verified_rx:
+{ri_asm}
+.size noble_resp_index_verified_rx, {slot}
+
+.globl noble_k1_verified_rx
+.type noble_k1_verified_rx, @function
+noble_k1_verified_rx:
+{k1_asm}
+.size noble_k1_verified_rx, {slot}
+"#,
+            slot = UNIKERNEL_VERIFIED_SLOT_BYTES
+        );
+    }
+
     let mut k1_bytes = k1.text_bytes.clone();
     if diagnostic_mode == UnikernelDiagnosticMode::TamperRxHash && !k1_bytes.is_empty() {
         // Flip 1 single bit in the hardware-RX verified code page while keeping expected
@@ -883,11 +961,25 @@ noble_k5_verified_rx:
 fn generate_config_header(
     k1: &VerifiedKernelPayload,
     k5: &VerifiedKernelPayload,
+    resp_index: Option<&VerifiedKernelPayload>,
+    guest_ip: [u8; 4],
+    gateway_ip: [u8; 4],
     mode: UnikernelMode,
     diagnostic_mode: UnikernelDiagnosticMode,
 ) -> Result<String, PccElfError> {
     let k1_b3 = hex_to_32_bytes(&k1.text_blake3)?;
     let k5_b3 = hex_to_32_bytes(&k5.text_blake3)?;
+    let has_resp_index = u32::from(resp_index.is_some());
+    let ri_len = resp_index.map_or(0usize, |r| r.text_bytes.len());
+    let ri_fn = resp_index.map_or("", |r| r.fn_name.as_str());
+    let ri_b3 = match resp_index {
+        Some(r) => hex_to_32_bytes(&r.text_blake3)?,
+        None => [0u8; 32],
+    };
+    let guest_ip_be = u32::from_le_bytes(guest_ip);
+    let gateway_ip_be = u32::from_le_bytes(gateway_ip);
+    let guest_ip_str = format_ipv4_octets(guest_ip);
+
     Ok(format!(
         r#"#ifndef NOBLE_UNIKERNEL_CONFIG_H
 #define NOBLE_UNIKERNEL_CONFIG_H
@@ -902,30 +994,46 @@ fn generate_config_header(
 #define NOBLE_DIAG_WX_WRITE_FAULT   1u
 #define NOBLE_DIAG_GUARD_READ_FAULT 2u
 #define NOBLE_DIAG_TAMPER_RX_HASH   3u
+#define NOBLE_DIAG_STUB_INDEXER     4u
 
-#define NOBLE_DIAGNOSTIC_MODE {diag_mode}u
-#define NOBLE_K1_TEXT_LEN     {k1_len}u
-#define NOBLE_K5_TEXT_LEN     {k5_len}u
-#define NOBLE_K1_MAX_LEN      {k1_max}ULL
-#define NOBLE_K5_MAX_LEN      {k5_max}ULL
-#define NOBLE_K1_FN_NAME      "{k1_fn}"
-#define NOBLE_K5_FN_NAME      "{k5_fn}"
+#define NOBLE_DIAGNOSTIC_MODE       {diag_mode}u
+#define NOBLE_HAS_RESP_INDEX        {has_resp_index}u
+#define NOBLE_GUEST_IP_BE           0x{guest_ip_be:08x}u
+#define NOBLE_GATEWAY_IP_BE         0x{gateway_ip_be:08x}u
+#define NOBLE_GUEST_IP_STR          "{guest_ip_str}"
+
+#define NOBLE_K1_TEXT_LEN           {k1_len}u
+#define NOBLE_K5_TEXT_LEN           {k5_len}u
+#define NOBLE_RESP_INDEX_TEXT_LEN   {ri_len}u
+#define NOBLE_K1_MAX_LEN            {k1_max}ULL
+#define NOBLE_K5_MAX_LEN            {k5_max}ULL
+#define NOBLE_K1_FN_NAME            "{k1_fn}"
+#define NOBLE_K5_FN_NAME            "{k5_fn}"
+#define NOBLE_RESP_INDEX_FN_NAME    "{ri_fn}"
 
 static const uint8_t NOBLE_K1_EXPECTED_BLAKE3[32] = {{ {k1_b3_arr} }};
 static const uint8_t NOBLE_K5_EXPECTED_BLAKE3[32] = {{ {k5_b3_arr} }};
+static const uint8_t NOBLE_RESP_INDEX_EXPECTED_BLAKE3[32] = {{ {ri_b3_arr} }};
 
 #endif
 "#,
         mode_int = mode.as_c_enum_int(),
         diag_mode = diagnostic_mode.as_c_enum_int(),
+        has_resp_index = has_resp_index,
+        guest_ip_be = guest_ip_be,
+        gateway_ip_be = gateway_ip_be,
+        guest_ip_str = guest_ip_str,
         k1_len = k1.text_bytes.len(),
         k5_len = k5.text_bytes.len(),
+        ri_len = ri_len,
         k1_max = k1.max_admissible_len,
         k5_max = k5.max_admissible_len,
         k1_fn = k1.fn_name,
         k5_fn = k5.fn_name,
+        ri_fn = ri_fn,
         k1_b3_arr = format_c_byte_array(&k1_b3),
         k5_b3_arr = format_c_byte_array(&k5_b3),
+        ri_b3_arr = format_c_byte_array(&ri_b3),
     ))
 }
 
@@ -1193,6 +1301,9 @@ wx_pd:
 .globl wx_pts
 wx_pts:
   .space 16 * 4096         /* 16 page tables = 8192 x 4 KB = 32 MB fine-grained 4 KB mapping */
+.globl mmio_pt_pool
+mmio_pt_pool:
+  .space 16 * 4096         /* On-demand 2 MB uncacheable RW|NX PDPT/PD pages for PCI MMIO BARs */
 
 /* Contiguous page-aligned guarded 1 MB input, 4 KB output, and 64 KB Ring-0 stack arenas (0 bytes on disk!).
  * Stack is separated from output/input by >= 64 KB unmapped padding so [live_rsp - 64KB, live_rsp + 64KB)
@@ -1253,14 +1364,20 @@ extern uint8_t __bss_start[];
 extern uint8_t __bss_end[];
 
 extern uint8_t noble_k1_verified_rx[];
+#if NOBLE_HAS_RESP_INDEX
+extern uint8_t noble_resp_index_verified_rx[];
+#else
 extern uint8_t noble_k5_verified_rx[];
+#endif
 
 #define NOBLE_WX_PT_COUNT 16u
+#define NOBLE_MMIO_PT_POOL_COUNT 16u
 
 extern uint64_t wx_pml4[512];
 extern uint64_t wx_pdpt[512];
 extern uint64_t wx_pd[512];
 extern uint64_t wx_pts[NOBLE_WX_PT_COUNT][512];
+extern uint64_t mmio_pt_pool[NOBLE_MMIO_PT_POOL_COUNT][512];
 
 extern uint8_t stack_sep_pad[65536];
 extern uint8_t stack_guard_lo[4096];
@@ -1651,7 +1768,114 @@ void noble_exception_handler(uint64_t vector, uint64_t err_code, uint64_t rip, u
 /* ---- Strict 4-Level 4 KB Hardware W^X + P=0 Guard Page Tables (0..32 MB) ---- */
 #define PTE_P   (1ULL << 0)
 #define PTE_RW  (1ULL << 1)
+#define PTE_PWT (1ULL << 3)
+#define PTE_PCD (1ULL << 4)
+#define PTE_PS  (1ULL << 7)
 #define PTE_NX  (1ULL << 63)
+
+#if NOBLE_UNIKERNEL_MODE == NOBLE_MODE_RESP_SERVER
+static uint32_t g_mmio_pt_used = 0u;
+
+static uint64_t *mmio_alloc_pt_page(void) {
+  if (g_mmio_pt_used >= NOBLE_MMIO_PT_POOL_COUNT) {
+    return (uint64_t *)0;
+  }
+  uint64_t *pg = &mmio_pt_pool[g_mmio_pt_used++][0];
+  for (size_t i = 0u; i < 512u; i++) {
+    pg[i] = 0ULL;
+  }
+  return pg;
+}
+
+/* Dynamically identity-maps PCI MMIO BAR ranges (>= 32 MB, < 256 TB) as 2 MB uncacheable
+ * Read-Write + Non-Executable (P|RW|PWT|PCD|PS|NX) pages without disturbing the strict
+ * 0..32 MB 4 KB hardware W^X + 5x P=0 guard-page tables! Supports BOTH 32-bit QEMU BARs
+ * (e.g. 0xFE000000) and 64-bit Cloud Hypervisor BARs above 4 GB! */
+static int noble_map_mmio_region(uint64_t phys_addr, size_t len) {
+  const uint64_t min_mmio = (uint64_t)NOBLE_WX_PT_COUNT * 512ULL * 4096ULL; /* 32 MB */
+  const uint64_t max_phys = (1ULL << 48);
+  if (len == 0u) {
+    len = 4096u;
+  }
+  uint64_t end_addr = 0ULL;
+  if (__builtin_add_overflow(phys_addr, (uint64_t)len, &end_addr)) {
+    return -1;
+  }
+  if (phys_addr < min_mmio || end_addr > max_phys) {
+    return -1;
+  }
+
+  uint64_t page = phys_addr & ~0x1FFFFFULL;
+  while (page < end_addr) {
+    uint64_t pml4_idx = (page >> 39) & 0x1FFULL;
+    uint64_t pdpt_idx = (page >> 30) & 0x1FFULL;
+    uint64_t pd_idx   = (page >> 21) & 0x1FFULL;
+
+    uint64_t *pdpt = (uint64_t *)0;
+    if ((wx_pml4[pml4_idx] & PTE_P) == 0ULL) {
+      pdpt = mmio_alloc_pt_page();
+      if (pdpt == (uint64_t *)0) {
+        return -2;
+      }
+      wx_pml4[pml4_idx] = ((uint64_t)(uintptr_t)pdpt) | PTE_P | PTE_RW;
+    } else {
+      pdpt = (uint64_t *)(uintptr_t)(wx_pml4[pml4_idx] & ~0xFFFULL);
+    }
+
+    uint64_t *pd = (uint64_t *)0;
+    if ((pdpt[pdpt_idx] & PTE_P) == 0ULL) {
+      pd = mmio_alloc_pt_page();
+      if (pd == (uint64_t *)0) {
+        return -2;
+      }
+      pdpt[pdpt_idx] = ((uint64_t)(uintptr_t)pd) | PTE_P | PTE_RW;
+    } else {
+      if ((pdpt[pdpt_idx] & PTE_PS) != 0ULL) {
+        return -3;
+      }
+      pd = (uint64_t *)(uintptr_t)(pdpt[pdpt_idx] & ~0xFFFULL);
+    }
+
+    /* Never overwrite a 4 KB W^X page-table pointer */
+    if ((pd[pd_idx] & PTE_P) != 0ULL && (pd[pd_idx] & PTE_PS) == 0ULL) {
+      return -4;
+    }
+
+    pd[pd_idx] = page | PTE_P | PTE_RW | PTE_PWT | PTE_PCD | PTE_PS | PTE_NX;
+    page += 0x200000ULL;
+  }
+
+  write_cr3((uint64_t)(uintptr_t)&wx_pml4[0]);
+  return 0;
+}
+
+#if NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_STUB_INDEXER
+/* Live ablation negative control: always returns 0 offsets -> live RESP MUST fail (0/13)! */
+static int64_t stub_resp_index_zero(
+    const uint8_t *input,
+    uint64_t *out_offsets,
+    int64_t n,
+    int64_t max_offsets) {
+  (void)input; (void)out_offsets; (void)n; (void)max_offsets;
+  return 0;
+}
+#elif !NOBLE_HAS_RESP_INDEX
+/* HW-53 backward-compatibility adapter only compiled when --resp-index-pcc is NOT provided. */
+static int64_t legacy_k1_compat_lf_indexer(
+    const uint8_t *input,
+    uint64_t *out_offsets,
+    int64_t n,
+    int64_t max_offsets) {
+  int64_t cnt = 0;
+  for (int64_t i = 0; i < n; i++) {
+    if (input[i] == (uint8_t)'\n' && cnt < max_offsets) {
+      out_offsets[cnt++] = (uint64_t)i;
+    }
+  }
+  return cnt;
+}
+#endif
+#endif /* NOBLE_UNIKERNEL_MODE == NOBLE_MODE_RESP_SERVER */
 
 static void setup_strict_wx_4kb_pagetables(void) {
   uint64_t text_lo   = (uint64_t)(uintptr_t)__text_start;
@@ -2072,11 +2296,31 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
 
   /* 4. Mandatory In-Guest BLAKE3 Verification of Hardware-RX .text.noble_verified Page */
   uint8_t actual_k1_b3[32];
-  uint8_t actual_k5_b3[32];
   noble_pcc_text_blake3(noble_k1_verified_rx, NOBLE_K1_TEXT_LEN, actual_k1_b3);
-  noble_pcc_text_blake3(noble_k5_verified_rx, NOBLE_K5_TEXT_LEN, actual_k5_b3);
-
   int k1_b3_ok = b3_ct_equal(actual_k1_b3, NOBLE_K1_EXPECTED_BLAKE3);
+
+#if NOBLE_HAS_RESP_INDEX
+  uint8_t actual_ri_b3[32];
+  noble_pcc_text_blake3(noble_resp_index_verified_rx, NOBLE_RESP_INDEX_TEXT_LEN, actual_ri_b3);
+  int ri_b3_ok = b3_ct_equal(actual_ri_b3, NOBLE_RESP_INDEX_EXPECTED_BLAKE3);
+
+  if (!ri_b3_ok || !k1_b3_ok) {
+    com1_puts("\n{\"event\":\"IN_GUEST_RX_HASH_MISMATCH\",\"resp_index_hash_match\":");
+    com1_puts(ri_b3_ok ? "true" : "false");
+    com1_puts(",\"k1_hash_match\":");
+    com1_puts(k1_b3_ok ? "true" : "false");
+    com1_puts(",\"actual_resp_index_blake3\":\"");
+    com1_put_hex_bytes(actual_ri_b3, 32u);
+    com1_puts("\",\"expected_resp_index_blake3\":\"");
+    com1_put_hex_bytes(NOBLE_RESP_INDEX_EXPECTED_BLAKE3, 32u);
+    com1_puts("\",\"executed_verified_kernels\":");
+    com1_put_u64(g_executed_verified_kernels);
+    com1_puts("}\n");
+    vm_poweroff();
+  }
+#else
+  uint8_t actual_k5_b3[32];
+  noble_pcc_text_blake3(noble_k5_verified_rx, NOBLE_K5_TEXT_LEN, actual_k5_b3);
   int k5_b3_ok = b3_ct_equal(actual_k5_b3, NOBLE_K5_EXPECTED_BLAKE3);
 
   if (!k1_b3_ok || !k5_b3_ok) {
@@ -2093,6 +2337,7 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
     com1_puts("}\n");
     vm_poweroff();
   }
+#endif
 
   if (!has_popcnt || !has_osxsave || !has_avx || !has_avx2 || !has_avx512f ||
       !has_avx512bw || (xcr0 & 0xE7ULL) != 0xE7ULL) {
@@ -2105,9 +2350,22 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
   }
 
 #if NOBLE_UNIKERNEL_MODE == NOBLE_MODE_RESP_SERVER
-  /* 5. Live Bare-Metal VirtIO-Net TCP RESP2 Server (invoking nanoda-verified AVX-512 K1 on every RX chunk!) */
-  noble_resp_engine_init((noble_k1_scan_fn)(uintptr_t)noble_k1_verified_rx);
+  /* 5. Live Bare-Metal VirtIO-Net TCP RESP2 Server */
+#if NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_STUB_INDEXER
+  noble_resp_engine_init(stub_resp_index_zero, (noble_k1_scan_fn)0, 1);
+#elif NOBLE_HAS_RESP_INDEX
+  noble_resp_engine_init(
+      (noble_resp_index_fn)(uintptr_t)noble_resp_index_verified_rx,
+      (noble_k1_scan_fn)0,
+      1);
+#else
+  noble_resp_engine_init(
+      legacy_k1_compat_lf_indexer,
+      (noble_k1_scan_fn)(uintptr_t)noble_k1_verified_rx,
+      0);
+#endif
   noble_net_register_global_close_cb(noble_resp_on_close);
+  noble_net_register_mmio_map_cb(noble_map_mmio_region);
 
   uint8_t mac[6];
   k_memset(mac, 0, sizeof(mac));
@@ -2119,11 +2377,23 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
     vm_poweroff();
   }
 
+  const char *transport = noble_virtio_net_transport();
+  noble_resp_set_transport(transport);
+
   uint64_t boot_cycles = read_rdtsc_serialized() - boot_tsc_start;
   com1_puts("\nNOBLE_RESP_READY:{\"mac\":\"");
   com1_put_mac(mac);
-  com1_puts("\",\"ip\":\"10.0.2.15\",\"port\":6379,\"k1_rx_blake3\":\"");
+  com1_puts("\",\"ip\":\"" NOBLE_GUEST_IP_STR "\",\"port\":6379,\"transport\":\"");
+  com1_puts(transport);
+  com1_puts("\",\"k1_rx_blake3\":\"");
   com1_put_hex_bytes(actual_k1_b3, 32u);
+#if NOBLE_HAS_RESP_INDEX
+  com1_puts("\",\"resp_index_rx_blake3\":\"");
+  com1_put_hex_bytes(actual_ri_b3, 32u);
+  com1_puts("\",\"verified_kernel\":\"nanoda_avx512_resp_index_lf");
+#else
+  com1_puts("\",\"verified_kernel\":\"nanoda_avx512_k1");
+#endif
   com1_puts("\",\"cr0_wp\":"); com1_put_u64((final_cr0 >> 16) & 1ULL);
   com1_puts(",\"efer_nxe\":"); com1_put_u64((final_efer >> 11) & 1ULL);
   com1_puts(",\"xcr0\":\""); com1_put_hex64(xcr0);
@@ -2133,8 +2403,8 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
   com1_flush();
 
   noble_net_config_t net_cfg;
-  net_cfg.guest_ip_be   = 0x0F02000Au; /* 10.0.2.15 in network byte order */
-  net_cfg.gateway_ip_be = 0x0202000Au; /* 10.0.2.2  in network byte order */
+  net_cfg.guest_ip_be   = NOBLE_GUEST_IP_BE;
+  net_cfg.gateway_ip_be = NOBLE_GATEWAY_IP_BE;
   net_cfg.listen_port   = 6379u;
   net_cfg.on_rx         = noble_resp_on_rx;
   net_cfg.log_fn        = com1_puts;
@@ -2146,6 +2416,10 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
 
   com1_puts("\nNOBLE_RESP_SHUTDOWN:{\"serve_rc\":");
   com1_put_u64((uint64_t)(serve_rc < 0 ? -serve_rc : serve_rc));
+  com1_puts(",\"transport\":\""); com1_puts(transport);
+  com1_puts("\",\"index_calls\":"); com1_put_u64(rstats.index_calls);
+  com1_puts(",\"index_lf_found\":"); com1_put_u64(rstats.index_lf_found);
+  com1_puts(",\"index_precond_rejects\":"); com1_put_u64(rstats.index_precond_rejects);
   com1_puts(",\"k1_calls\":"); com1_put_u64(rstats.k1_calls);
   com1_puts(",\"k1_ctrl_bytes\":"); com1_put_u64(rstats.k1_ctrl_bytes);
   com1_puts(",\"rx_bytes\":"); com1_put_u64(rstats.rx_bytes);
@@ -2372,6 +2646,29 @@ pub fn run_build_unikernel(
         &args.k5_expected_blake3,
         "K5",
     )?;
+    let resp_index = match (&args.resp_index_pcc_path, &args.resp_index_expected_blake3) {
+        (Some(p), Some(expected)) => {
+            let ri_bytes = std::fs::read(p).map_err(|e| {
+                PccElfError::new(
+                    "E_UNIKERNEL_IO",
+                    format!("failed reading resp-index PCC ELF {}: {e}", p.display()),
+                )
+            })?;
+            Some(load_and_verify_pcc_kernel(
+                &ri_bytes,
+                &args.resp_index_fn_name,
+                expected,
+                "RESP_INDEX",
+            )?)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(PccElfError::new(
+                "E_UNIKERNEL_USAGE",
+                "--resp-index-pcc and --resp-index-expected-blake3 must be provided together",
+            ));
+        }
+    };
 
     let build_dir = make_private_build_dir()?;
     let res = (|| -> Result<BuildUnikernelReceipt, PccElfError> {
@@ -2391,7 +2688,7 @@ pub fn run_build_unikernel(
         })?;
         std::fs::write(
             &payload_s,
-            generate_verified_payload_asm(&k1, &k5, args.diagnostic_mode),
+            generate_verified_payload_asm(&k1, &k5, resp_index.as_ref(), args.diagnostic_mode),
         )
         .map_err(|e| {
             PccElfError::new(
@@ -2401,7 +2698,15 @@ pub fn run_build_unikernel(
         })?;
         std::fs::write(
             &cfg_h,
-            generate_config_header(&k1, &k5, args.mode, args.diagnostic_mode)?,
+            generate_config_header(
+                &k1,
+                &k5,
+                resp_index.as_ref(),
+                args.guest_ip,
+                args.gateway_ip,
+                args.mode,
+                args.diagnostic_mode,
+            )?,
         )
         .map_err(|e| {
             PccElfError::new(
@@ -2577,10 +2882,14 @@ pub fn run_build_unikernel(
         })?;
 
         // Post-link pure safe Rust ELF64 audit (PVH note, strict W^X, size cap, verified bytes!)
+        let (expected_slot0, expected_slot1) = match resp_index.as_ref() {
+            Some(ri) => (Some(ri.text_bytes.as_slice()), Some(k1.text_bytes.as_slice())),
+            None => (Some(k1.text_bytes.as_slice()), Some(k5.text_bytes.as_slice())),
+        };
         let elf_audit = validate_pvh_unikernel_elf_with_limit(
             &elf_bytes,
-            Some(&k1.text_bytes),
-            Some(&k5.text_bytes),
+            expected_slot0,
+            expected_slot1,
             args.diagnostic_mode,
             args.mode.max_elf_bytes(),
         )?;
@@ -2605,6 +2914,7 @@ pub fn run_build_unikernel(
             )
         })?;
 
+        let verified_text_vaddr = elf_audit.verified_section_vaddr_hex.clone();
         Ok(BuildUnikernelReceipt {
             status: "ok".to_string(),
             built: true,
@@ -2612,6 +2922,9 @@ pub fn run_build_unikernel(
             mode: args.mode.as_str().to_string(),
             diagnostic_mode: args.diagnostic_mode.as_str().to_string(),
             output_path: args.output_path.display().to_string(),
+            verified_text_vaddr,
+            guest_ip: format_ipv4_octets(args.guest_ip),
+            gateway_ip: format_ipv4_octets(args.gateway_ip),
             k1_fn_name: k1.fn_name,
             k1_text_bytes: k1.text_bytes.len(),
             k1_text_blake3: k1.text_blake3,
@@ -2622,6 +2935,11 @@ pub fn run_build_unikernel(
             k5_text_blake3: k5.text_blake3,
             k5_ssa_blake3: k5.ssa_blake3,
             k5_axioms: k5.verified_axioms,
+            resp_index_fn_name: resp_index.as_ref().map(|r| r.fn_name.clone()),
+            resp_index_text_bytes: resp_index.as_ref().map(|r| r.text_bytes.len()),
+            resp_index_text_blake3: resp_index.as_ref().map(|r| r.text_blake3.clone()),
+            resp_index_ssa_blake3: resp_index.as_ref().map(|r| r.ssa_blake3.clone()),
+            resp_index_axioms: resp_index.as_ref().map(|r| r.verified_axioms.clone()),
             elf_audit,
         })
     })();
@@ -2843,6 +3161,11 @@ mod tests {
             k5_pcc_path: k5_path.clone(),
             k5_expected_blake3: k5_b3.clone(),
             k5_fn_name: DEFAULT_K5_FN.to_string(),
+            resp_index_pcc_path: None,
+            resp_index_expected_blake3: None,
+            resp_index_fn_name: DEFAULT_RESP_INDEX_FN.to_string(),
+            guest_ip: DEFAULT_GUEST_IP,
+            gateway_ip: DEFAULT_GATEWAY_IP,
             output_path: out_path.clone(),
             mode: UnikernelMode::SelfTest,
             diagnostic_mode: UnikernelDiagnosticMode::Normal,
@@ -2853,6 +3176,7 @@ mod tests {
 
         assert!(receipt.built);
         assert_eq!(receipt.mode, "selftest");
+        assert_eq!(receipt.verified_text_vaddr, receipt.elf_audit.verified_section_vaddr_hex);
         assert!(receipt.elf_audit.elf_size_bytes < UNIKERNEL_MAX_ELF_BYTES);
         assert_eq!(receipt.elf_audit.wx_segments_count, 0);
         assert!(receipt.elf_audit.pt_note_found);
@@ -2870,6 +3194,11 @@ mod tests {
             k5_pcc_path: k5_path,
             k5_expected_blake3: k5_b3.clone(),
             k5_fn_name: DEFAULT_K5_FN.to_string(),
+            resp_index_pcc_path: None,
+            resp_index_expected_blake3: None,
+            resp_index_fn_name: DEFAULT_RESP_INDEX_FN.to_string(),
+            guest_ip: [172, 16, 2, 54],
+            gateway_ip: [172, 16, 2, 1],
             output_path: resp_out_path,
             mode: UnikernelMode::RespServer,
             diagnostic_mode: UnikernelDiagnosticMode::Normal,
@@ -2880,6 +3209,8 @@ mod tests {
 
         assert!(resp_receipt.built);
         assert_eq!(resp_receipt.mode, "resp-server");
+        assert_eq!(resp_receipt.guest_ip, "172.16.2.54");
+        assert_eq!(resp_receipt.gateway_ip, "172.16.2.1");
         assert!(resp_receipt.elf_audit.elf_size_bytes < UNIKERNEL_RESP_MAX_ELF_BYTES);
         assert_eq!(resp_receipt.elf_audit.wx_segments_count, 0);
         assert!(resp_receipt.elf_audit.pt_note_found);

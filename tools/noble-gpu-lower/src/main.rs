@@ -7,7 +7,8 @@ use noble_gpu_lower::affine_check::{
     audit_lowered_llvm_provenance, check_noble_buffer_linearity, AffineProofCertificate,
 };
 use noble_gpu_lower::avx2_emit::{
-    run_emit_avx2_pcc, run_emit_avx512_pcc, EmitAvx2PccArgs, EmitAvx512PccArgs,
+    run_emit_avx2_pcc, run_emit_avx512_pcc, run_emit_resp_index_pcc, EmitAvx2PccArgs,
+    EmitAvx512PccArgs, EmitRespIndexPccArgs,
 };
 use noble_gpu_lower::build_ffi::{run_build_ffi, BuildFfiArgs};
 use noble_gpu_lower::certify::{
@@ -59,8 +60,9 @@ use noble_gpu_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_gpu_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
 use noble_gpu_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
 use noble_gpu_lower::unikernel::{
-    run_build_unikernel, BuildUnikernelArgs, UnikernelDiagnosticMode, UnikernelMode,
-    DEFAULT_CLANG_BIN, DEFAULT_K1_FN, DEFAULT_K5_FN, DEFAULT_LLD_BIN,
+    parse_ipv4_octets, run_build_unikernel, BuildUnikernelArgs, UnikernelDiagnosticMode,
+    UnikernelMode, DEFAULT_CLANG_BIN, DEFAULT_GATEWAY_IP, DEFAULT_GUEST_IP, DEFAULT_K1_FN,
+    DEFAULT_K5_FN, DEFAULT_LLD_BIN, DEFAULT_RESP_INDEX_FN,
 };
 use noble_gpu_lower::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
 use serde::Deserialize;
@@ -1811,6 +1813,66 @@ fn main() {
         }
         return;
     }
+    if args.get(1).map(String::as_str) == Some("emit-resp-index-pcc") {
+        let rest = &args[2..];
+        let ssa_path = match cli_arg_val(rest, "--ssa") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-resp-index-pcc requires --ssa <PATH> --fn <FN_NAME> --out-elf <PATH>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let fn_name = match cli_arg_val(rest, "--fn") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-resp-index-pcc requires --fn <FN_NAME>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let out_elf_path = match cli_arg_val(rest, "--out-elf") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-resp-index-pcc requires --out-elf <PATH>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let eargs = EmitRespIndexPccArgs {
+            ssa_path,
+            fn_name,
+            out_elf_path,
+        };
+        match run_emit_resp_index_pcc(&eargs) {
+            Ok(receipt) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                );
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "rejected",
+                        "compiled": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                    }))
+                    .unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("emit-avx512-pcc") {
         let rest = &args[2..];
         let ssa_path = match cli_arg_val(rest, "--ssa") {
@@ -2228,6 +2290,36 @@ fn main() {
             cli_arg_val(rest, "--k1-fn").unwrap_or_else(|| DEFAULT_K1_FN.to_string());
         let k5_fn_name =
             cli_arg_val(rest, "--k5-fn").unwrap_or_else(|| DEFAULT_K5_FN.to_string());
+        let resp_index_pcc_path = cli_arg_val(rest, "--resp-index-pcc").map(PathBuf::from);
+        let resp_index_expected_blake3 = cli_arg_val(rest, "--resp-index-expected-blake3");
+        let resp_index_fn_name = cli_arg_val(rest, "--resp-index-fn")
+            .unwrap_or_else(|| DEFAULT_RESP_INDEX_FN.to_string());
+        let guest_ip = match cli_arg_val(rest, "--guest-ip") {
+            Some(raw) => match parse_ipv4_octets(&raw) {
+                Ok(ip) => ip,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => DEFAULT_GUEST_IP,
+        };
+        let gateway_ip = match cli_arg_val(rest, "--gateway-ip") {
+            Some(raw) => match parse_ipv4_octets(&raw) {
+                Ok(ip) => ip,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => DEFAULT_GATEWAY_IP,
+        };
         let mode = match cli_arg_val(rest, "--mode") {
             Some(raw) => match UnikernelMode::parse_cli(&raw) {
                 Ok(m) => m,
@@ -2271,6 +2363,11 @@ fn main() {
             k5_pcc_path,
             k5_expected_blake3,
             k5_fn_name,
+            resp_index_pcc_path,
+            resp_index_expected_blake3,
+            resp_index_fn_name,
+            guest_ip,
+            gateway_ip,
             output_path,
             mode,
             diagnostic_mode,

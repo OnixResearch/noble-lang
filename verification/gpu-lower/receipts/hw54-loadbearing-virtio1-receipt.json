@@ -1,0 +1,446 @@
+{
+  "schema": "noble-hw54-loadbearing-virtio1-receipt/v1",
+  "milestone": "GPU-HW-54",
+  "status": "PASS",
+  "generated_at_utc": "2026-12-01T19:00:48.711Z",
+  "total_wall_ms": 342690.11,
+  "host_environment": {
+    "kvm_available": true,
+    "cloud_hypervisor_version": "cloud-hypervisor v54.0.0",
+    "qemu_version": "QEMU emulator version 11.1.2",
+    "cloud_hypervisor_network": {
+      "bridge": "br-chv (172.16.2.1/24)",
+      "tap": "tap0",
+      "guest_ip": "172.16.2.54",
+      "port": 6379,
+      "zero_slirp_nat": true
+    }
+  },
+  "independent_kernel_verification": {
+    "source_program": "resp_index_lf.nssa",
+    "fn_name": "resp_index_lf",
+    "delimiter_byte": 10,
+    "text_size_bytes": 191,
+    "text_blake3": "b9121db447ad32af9bcc1e9270ea30e7ebb9cb223795439cbe85b2a77c0cc920",
+    "ssa_blake3": "59b617b121619ce2439b724f599506900ead856a5f9cf52a0c003a166e0fad25",
+    "proof_mode": "resp-index-avx512",
+    "max_admissible_len_str": "4611686018427387903",
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "native_axioms_count": 0,
+    "nanoda_passed": true,
+    "nanoda_ms": 2455,
+    "nanoda_declarations_checked": 4135,
+    "leanchecker_paranoid_passed": true,
+    "leanchecker_paranoid_ms": 137641,
+    "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+    "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+    "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
+    "semantic_ndjson_negative_controls": {
+      "unauthorized_axiom_control": {
+        "passed": true,
+        "valid_ndjson_syntax": true,
+        "error_code": "E_PCC_INDEPENDENT_KERNEL_FAILED",
+        "nanoda_ms": 10,
+        "diagnostic_excerpt": "Error: export file declares unpermitted axiom \"noble_unauthorized_backdoor\""
+      },
+      "semantic_type_error_control": {
+        "passed": true,
+        "valid_ndjson_syntax": true,
+        "error_code": "E_PCC_INDEPENDENT_KERNEL_FAILED",
+        "nanoda_ms": 10,
+        "diagnostic_excerpt": "thread 'main' (6032) panicked at src/tc.rs:955:71: | assertion failed: self.def_eq(u, v)"
+      }
+    }
+  },
+  "unikernel_elf": {
+    "cloud_hypervisor_elf_size_bytes": 75920,
+    "qemu_elf_size_bytes": 75920,
+    "elf_size_budget_bytes": 81920,
+    "wx_segments_count": 0,
+    "pvh_phys32_entry_hex": "0x00200000",
+    "verified_text_vaddr": "0x0020e000",
+    "elf_blake3": "bdab1bcd49a3a0617f95515c105494706a7b24bd9904ba47a6f0fbcae8924f06",
+    "llvm_readelf_audit": {
+      "pt_load_lines": [
+        "LOAD           0x001000 0x0000000000200000 0x0000000000200000 0x00f000 0x00f000 R E 0x1000",
+        "LOAD           0x010000 0x000000000020f000 0x000000000020f000 0x000898 0x000898 R   0x1000",
+        "LOAD           0x011000 0x0000000000210000 0x0000000000210000 0x000008 0x4e7d40 RW  0x1000"
+      ],
+      "wx_pt_load_count": 0,
+      "xen_pvh_note_confirmed": true,
+      "verified_section_line": "[ 2] .text.noble_verified PROGBITS     000000000020e000 00f000 001000 00  AX  0   0 4096"
+    }
+  },
+  "live_cloud_hypervisor_modern_virtio1": {
+    "transport": "virtio_pci_modern_mmio",
+    "boot": {
+      "cold_boot_to_ready_ms": 22.689,
+      "cold_boot_to_first_pong_ms": 26.554,
+      "ready_telemetry": {
+        "mac": "2e:de:0d:b9:db:74",
+        "ip": "172.16.2.54",
+        "port": 6379,
+        "transport": "virtio_pci_modern_mmio",
+        "k1_rx_blake3": "bc79f5525136cf3f71dd5322b7091f3e6679cd502b6b273deed88f5cc38930df",
+        "resp_index_rx_blake3": "b9121db447ad32af9bcc1e9270ea30e7ebb9cb223795439cbe85b2a77c0cc920",
+        "verified_kernel": "nanoda_avx512_resp_index_lf",
+        "cr0_wp": 1,
+        "efer_nxe": 1,
+        "xcr0": "0xe7",
+        "wx_4kb_pagetables": true,
+        "boot_cycles": 11261490
+      }
+    },
+    "conformance": {
+      "ok": true,
+      "passed": 13,
+      "total": 13,
+      "info": {
+        "noble_unikernel": "pvh_x86_64",
+        "verified_kernel": "nanoda_avx512_resp_index_lf",
+        "transport": "virtio_pci_modern_mmio",
+        "index_calls": "123",
+        "index_lf_found": "15037",
+        "index_precond_rejects": "0",
+        "noble_verified_rx_bytes": "98273",
+        "cmds_served": "2042",
+        "live_keys": "0"
+      },
+      "checks": [
+        {
+          "name": "ping_basic",
+          "ok": true,
+          "detail": "+PONG"
+        },
+        {
+          "name": "ping_message",
+          "ok": true,
+          "detail": "hello noble"
+        },
+        {
+          "name": "echo_binary_nul",
+          "ok": true,
+          "detail": "11B exact"
+        },
+        {
+          "name": "set_get_overwrite_missing",
+          "ok": true,
+          "detail": "exact"
+        },
+        {
+          "name": "set_get_4kb_binary",
+          "ok": true,
+          "detail": "4096B bit-exact"
+        },
+        {
+          "name": "mget_mixed",
+          "ok": true,
+          "detail": "2 hits + 2 nils"
+        },
+        {
+          "name": "del_and_dbsize",
+          "ok": true,
+          "detail": "DBSIZE 2 -> 1"
+        },
+        {
+          "name": "unknown_command_err",
+          "ok": true,
+          "detail": "-ERR unknown command"
+        },
+        {
+          "name": "inline_ping",
+          "ok": true,
+          "detail": "+PONG"
+        },
+        {
+          "name": "trickle_1byte_framing",
+          "ok": true,
+          "detail": "36 single-byte writes -> pass"
+        },
+        {
+          "name": "pipeline_1000_set_get",
+          "ok": true,
+          "detail": "1000 SET + 1000 GET 100% parity"
+        },
+        {
+          "name": "info_noble_verified_resp_index",
+          "ok": true,
+          "detail": "index_calls=123 index_lf_found=15037 transport=virtio_pci_modern_mmio"
+        },
+        {
+          "name": "quit_clean_close",
+          "ok": true,
+          "detail": "+OK & peer closed"
+        }
+      ]
+    },
+    "benchmark": {
+      "ok": true,
+      "ping_single": {
+        "ops": 500,
+        "min_us": 11.17,
+        "p50_us": 12.48,
+        "p95_us": 17.13,
+        "p99_us": 25.68,
+        "max_us": 1221.34,
+        "mean_us": 15.94,
+        "ops_per_sec": 62113.1
+      },
+      "set_single": {
+        "ops": 500,
+        "min_us": 13.13,
+        "p50_us": 13.98,
+        "p95_us": 16.63,
+        "p99_us": 20.99,
+        "max_us": 36.43,
+        "mean_us": 14.37,
+        "ops_per_sec": 68053.2
+      },
+      "get_single": {
+        "ops": 500,
+        "min_us": 12.39,
+        "p50_us": 13.38,
+        "p95_us": 16.67,
+        "p99_us": 22.62,
+        "max_us": 690.18,
+        "mean_us": 15.16,
+        "ops_per_sec": 64733.6
+      },
+      "set_pipe16": {
+        "pipeline": 16,
+        "batches": 320,
+        "total_cmds": 5120,
+        "elapsed_ms": 9.43,
+        "ops_per_sec": 543112.8,
+        "batch_p50_us": 20.05,
+        "batch_p95_us": 25.72,
+        "batch_p99_us": 35.75
+      },
+      "get_pipe16": {
+        "pipeline": 16,
+        "batches": 320,
+        "total_cmds": 5120,
+        "elapsed_ms": 8.54,
+        "ops_per_sec": 599408.4,
+        "batch_p50_us": 21.25,
+        "batch_p95_us": 26.18,
+        "batch_p99_us": 32.99
+      },
+      "set_pipe64": {
+        "pipeline": 64,
+        "batches": 100,
+        "total_cmds": 6400,
+        "elapsed_ms": 7.85,
+        "ops_per_sec": 815708.1,
+        "batch_p50_us": 50.92,
+        "batch_p95_us": 66.13,
+        "batch_p99_us": 152.99
+      },
+      "get_pipe64": {
+        "pipeline": 64,
+        "batches": 100,
+        "total_cmds": 6400,
+        "elapsed_ms": 8.51,
+        "ops_per_sec": 751925.7,
+        "batch_p50_us": 50.18,
+        "batch_p95_us": 63.4,
+        "batch_p99_us": 373.79
+      }
+    },
+    "clean_shutdown": {
+      "exit_code": 0,
+      "shutdown_telemetry": {
+        "serve_rc": 0,
+        "transport": "virtio_pci_modern_mmio",
+        "index_calls": 2797,
+        "index_lf_found": 162279,
+        "index_precond_rejects": 0,
+        "k1_calls": 0,
+        "k1_ctrl_bytes": 0,
+        "rx_bytes": 1023173,
+        "cmds_served": 26616,
+        "live_keys": 64,
+        "k1_fast_skips": 0,
+        "k1_precond_rejects": 0,
+        "slab_compactions": 0,
+        "table_rehashes": 0
+      }
+    }
+  },
+  "live_qemu_kvm_pure_modern_virtio1": {
+    "device_flags": "virtio-net-pci,disable-legacy=on",
+    "transport": "virtio_pci_modern_mmio",
+    "boot": {
+      "cold_boot_to_ready_ms": 118.34,
+      "cold_boot_to_first_pong_ms": 119.133,
+      "ready_telemetry": {
+        "mac": "52:54:00:12:34:56",
+        "ip": "10.0.2.15",
+        "port": 6379,
+        "transport": "virtio_pci_modern_mmio",
+        "k1_rx_blake3": "bc79f5525136cf3f71dd5322b7091f3e6679cd502b6b273deed88f5cc38930df",
+        "resp_index_rx_blake3": "b9121db447ad32af9bcc1e9270ea30e7ebb9cb223795439cbe85b2a77c0cc920",
+        "verified_kernel": "nanoda_avx512_resp_index_lf",
+        "cr0_wp": 1,
+        "efer_nxe": 1,
+        "xcr0": "0xe7",
+        "wx_4kb_pagetables": true,
+        "boot_cycles": 11329350
+      }
+    },
+    "conformance": {
+      "ok": true,
+      "passed": 13,
+      "total": 13,
+      "info": {
+        "noble_unikernel": "pvh_x86_64",
+        "verified_kernel": "nanoda_avx512_resp_index_lf",
+        "transport": "virtio_pci_modern_mmio",
+        "index_calls": "123",
+        "index_lf_found": "15037",
+        "index_precond_rejects": "0",
+        "noble_verified_rx_bytes": "98273",
+        "cmds_served": "2042",
+        "live_keys": "0"
+      }
+    },
+    "clean_shutdown": {
+      "exit_code": 0,
+      "shutdown_telemetry": {
+        "serve_rc": 0,
+        "transport": "virtio_pci_modern_mmio",
+        "index_calls": 125,
+        "index_lf_found": 15043,
+        "index_precond_rejects": 0,
+        "k1_calls": 0,
+        "k1_ctrl_bytes": 0,
+        "rx_bytes": 98305,
+        "cmds_served": 2044,
+        "live_keys": 0,
+        "k1_fast_skips": 0,
+        "k1_precond_rejects": 0,
+        "slab_compactions": 0,
+        "table_rehashes": 0
+      }
+    }
+  },
+  "live_security_and_loadbearing_controls": {
+    "loadbearing_ablation_stub_indexer": {
+      "passed": true,
+      "conformance_passed": 0,
+      "conformance_total": 13,
+      "ping_result": "TIMEOUT_NO_REPLY",
+      "detail": "Timed out waiting for RESP reply after 1000ms"
+    },
+    "in_guest_rx_blake3_tamper_control": {
+      "passed": true,
+      "hypervisor": "cloud-hypervisor",
+      "wall_ms": 34.386,
+      "event": {
+        "event": "IN_GUEST_RX_HASH_MISMATCH",
+        "resp_index_hash_match": false,
+        "k1_hash_match": true,
+        "actual_resp_index_blake3": "67ca96611f5ab0e8ceedef589efd01d062fe37544d34647d9934c954d0416fdb",
+        "expected_resp_index_blake3": "b9121db447ad32af9bcc1e9270ea30e7ebb9cb223795439cbe85b2a77c0cc920",
+        "executed_verified_kernels": 0
+      },
+      "never_opened_network": true
+    }
+  },
+  "native_linux_c_reference": {
+    "meta": {
+      "binary_bytes": 25848,
+      "compile_ms": 209.39,
+      "cold_start_to_first_pong_ms": 2.622
+    },
+    "conformance": {
+      "ok": true,
+      "passed": 13,
+      "total": 13
+    },
+    "benchmark": {
+      "ok": true,
+      "ping_single": {
+        "ops": 500,
+        "min_us": 6.4,
+        "p50_us": 7.82,
+        "p95_us": 10.7,
+        "p99_us": 16.25,
+        "max_us": 76.11,
+        "mean_us": 8.44,
+        "ops_per_sec": 116264.3
+      },
+      "set_single": {
+        "ops": 500,
+        "min_us": 7.79,
+        "p50_us": 9.56,
+        "p95_us": 13.44,
+        "p99_us": 21.8,
+        "max_us": 1269.46,
+        "mean_us": 12.67,
+        "ops_per_sec": 77051.9
+      },
+      "get_single": {
+        "ops": 500,
+        "min_us": 7.71,
+        "p50_us": 9.33,
+        "p95_us": 13.29,
+        "p99_us": 14.99,
+        "max_us": 42.56,
+        "mean_us": 9.94,
+        "ops_per_sec": 98491.9
+      },
+      "set_pipe16": {
+        "pipeline": 16,
+        "batches": 320,
+        "total_cmds": 5120,
+        "elapsed_ms": 7.35,
+        "ops_per_sec": 696141.5,
+        "batch_p50_us": 14.07,
+        "batch_p95_us": 18.93,
+        "batch_p99_us": 24.3
+      },
+      "get_pipe16": {
+        "pipeline": 16,
+        "batches": 320,
+        "total_cmds": 5120,
+        "elapsed_ms": 5.7,
+        "ops_per_sec": 898843.7,
+        "batch_p50_us": 16.2,
+        "batch_p95_us": 25.05,
+        "batch_p99_us": 32.8
+      },
+      "set_pipe64": {
+        "pipeline": 64,
+        "batches": 100,
+        "total_cmds": 6400,
+        "elapsed_ms": 3.92,
+        "ops_per_sec": 1631978.6,
+        "batch_p50_us": 29.87,
+        "batch_p95_us": 42.49,
+        "batch_p99_us": 132.94
+      },
+      "get_pipe64": {
+        "pipeline": 64,
+        "batches": 100,
+        "total_cmds": 6400,
+        "elapsed_ms": 3.65,
+        "ops_per_sec": 1755182.2,
+        "batch_p50_us": 35.13,
+        "batch_p95_us": 42.1,
+        "batch_p99_us": 60
+      }
+    }
+  },
+  "comparison_cloud_hypervisor_vs_native_c": {
+    "ping_p50_ratio_vm_over_native": 1.6,
+    "set_pipe16_pct_of_native": 78,
+    "get_pipe16_pct_of_native": 66.7,
+    "set_pipe64_pct_of_native": 50,
+    "get_pipe64_pct_of_native": 42.8
+  }
+}

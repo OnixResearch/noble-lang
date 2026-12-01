@@ -1075,6 +1075,341 @@ pub fn compile_ssa_to_avx512(
     })
 }
 
+/// Exact length of the standalone PIC x86_64 AVX-512BW + BMI1/BMI2 RESP delimiter/offset indexer
+/// (`resp_index_lf_avx512`, matching `X86_64RespIndexSem.respIndexLfAvx512Bytes` byte-for-byte!).
+pub const RESP_INDEX_AVX512_TEMPLATE_LEN: usize = 191;
+
+/// Exact byte offset of the single 8-bit delimiter immediate (`mov r8d, <delim>`) inside the
+/// 191-byte AVX-512BW + BMI1/BMI2 delimiter indexer template (`0x0A` for `'\n'`, `0x0D` for `'\r'`).
+pub const RESP_INDEX_AVX512_OFFSET_DELIM: usize = 0x16;
+
+const RESP_INDEX_AVX512_TEMPLATE_BASE: [u8; RESP_INDEX_AVX512_TEMPLATE_LEN] = [
+    0x31, 0xC0, 0x48, 0x85, 0xD2, 0x0F, 0x8E, 0xB3, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC9, 0x0F, 0x8E,
+    0xAA, 0x00, 0x00, 0x00, 0x41, 0xB8, 0x0A, 0x00, 0x00, 0x00, 0x62, 0xD2, 0x7D, 0x48, 0x7A, 0xC0,
+    0x45, 0x31, 0xC9, 0x49, 0x89, 0xD0, 0x49, 0x83, 0xE0, 0xC0, 0x74, 0x3B, 0x62, 0xB1, 0x7F, 0x48,
+    0x6F, 0x0C, 0x0F, 0x62, 0xF1, 0x75, 0x48, 0x74, 0xC8, 0xC4, 0x61, 0xFB, 0x93, 0xD1, 0x4D, 0x85,
+    0xD2, 0x74, 0x1B, 0xF3, 0x4D, 0x0F, 0xBC, 0xDA, 0x4D, 0x01, 0xCB, 0x4C, 0x89, 0x1C, 0xC6, 0x48,
+    0xFF, 0xC0, 0x48, 0x39, 0xC8, 0x74, 0x64, 0xC4, 0xC2, 0xA8, 0xF3, 0xCA, 0x75, 0xE5, 0x49, 0x83,
+    0xC1, 0x40, 0x4D, 0x39, 0xC1, 0x72, 0xC5, 0x49, 0x89, 0xD0, 0x4D, 0x29, 0xC8, 0x74, 0x4C, 0x49,
+    0xC7, 0xC2, 0xFF, 0xFF, 0xFF, 0xFF, 0x41, 0xBB, 0x40, 0x00, 0x00, 0x00, 0x4D, 0x29, 0xC3, 0xC4,
+    0x42, 0xA3, 0xF7, 0xD2, 0xC4, 0xC1, 0xFB, 0x92, 0xD2, 0x62, 0xB1, 0x7F, 0xCA, 0x6F, 0x0C, 0x0F,
+    0x62, 0xF1, 0x75, 0x4A, 0x74, 0xC8, 0xC4, 0x61, 0xFB, 0x93, 0xD1, 0x4D, 0x85, 0xD2, 0x74, 0x1B,
+    0xF3, 0x4D, 0x0F, 0xBC, 0xDA, 0x4D, 0x01, 0xCB, 0x4C, 0x89, 0x1C, 0xC6, 0x48, 0xFF, 0xC0, 0x48,
+    0x39, 0xC8, 0x74, 0x07, 0xC4, 0xC2, 0xA8, 0xF3, 0xCA, 0x75, 0xE5, 0xC5, 0xF8, 0x77, 0xC3,
+];
+
+/// Complete compiled AVX-512BW + BMI1/BMI2 delimiter/offset indexer produced from a Noble `.nssa` program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledRespIndexAvx512 {
+    pub fn_name: String,
+    pub delimiter_byte: u8,
+    pub text_bytes: Vec<u8>,
+    pub text_hex: String,
+    pub text_blake3: String,
+    pub elf_bytes: Vec<u8>,
+}
+
+/// CLI arguments for `emit-resp-index-pcc`.
+#[derive(Clone, Debug)]
+pub struct EmitRespIndexPccArgs {
+    pub ssa_path: PathBuf,
+    pub fn_name: String,
+    pub out_elf_path: PathBuf,
+}
+
+/// JSON receipt returned by `emit-resp-index-pcc`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EmitRespIndexPccReceipt {
+    pub status: String,
+    pub compiled: bool,
+    pub backend: String,
+    pub fn_name: String,
+    pub ssa_blake3: String,
+    pub out_elf_path: String,
+    pub text_size_bytes: usize,
+    pub text_bytes_hex: String,
+    pub text_blake3: String,
+    pub requires_avx512bw: bool,
+    pub delimiter_byte: u8,
+    pub delimiter_byte_hex: String,
+}
+
+/// Extracts the single target delimiter byte `d ∈ 0..=255` from a parsed Noble `.nssa`
+/// delimiter/offset indexer program (`(buf.u8 %input, buf %out_offsets, %n: i64, %max_offsets: i64) -> i64`).
+pub fn extract_delimiter_indexer_byte_from_ssa(
+    ssa_fn: &PccMemFunction,
+) -> Result<u8, PccElfError> {
+    if ssa_fn.params.len() != 4
+        || ssa_fn.params[0].kind != PccMemParamKind::BufU8
+        || ssa_fn.params[1].kind != PccMemParamKind::BufWord64
+        || ssa_fn.params[2].kind != PccMemParamKind::I64
+        || ssa_fn.params[3].kind != PccMemParamKind::I64
+    {
+        return Err(PccElfError::new(
+            "E_AVX512_UNSUPPORTED_SSA",
+            "resp-index emitter requires signature (buf.u8 %input, buf %out_offsets, %n: i64, %max_offsets: i64) -> i64",
+        ));
+    }
+    if ssa_fn.stmts.len() != 1 {
+        return Err(PccElfError::new(
+            "E_AVX512_UNSUPPORTED_SSA",
+            "resp-index emitter requires a single top-level counted iterate loop",
+        ));
+    }
+    let PccMemStmt::ForLoop {
+        iter_var,
+        bound,
+        acc_inits,
+        body,
+        acc_yields,
+        final_dsts,
+    } = &ssa_fn.stmts[0]
+    else {
+        return Err(PccElfError::new(
+            "E_AVX512_UNSUPPORTED_SSA",
+            "resp-index top-level statement must be an iterate loop",
+        ));
+    };
+    if *bound != PccMemOperand::Var(2)
+        || acc_inits.len() != 1
+        || acc_yields.len() != 1
+        || final_dsts.len() != 1
+        || acc_inits[0].1 != PccMemOperand::Imm(0)
+        || ssa_fn.ret != PccMemOperand::Var(final_dsts[0])
+    {
+        return Err(PccElfError::new(
+            "E_AVX512_UNSUPPORTED_SSA",
+            "resp-index loop must iterate %n with accumulator initialized to 0 and return final count",
+        ));
+    }
+    let acc_var = acc_inits[0].0;
+    if body.len() != 5 {
+        return Err(PccElfError::new(
+            "E_AVX512_UNSUPPORTED_SSA",
+            "resp-index loop body must contain [buf.load.u8, i64.eq, i64.lt, i64.and, if]",
+        ));
+    }
+    let byte_var = match &body[0] {
+        PccMemStmt::BufLoadU8 { dst, base, idx }
+            if *base == PccMemOperand::Var(0) && *idx == PccMemOperand::Var(*iter_var) =>
+        {
+            *dst
+        }
+        _ => {
+            return Err(PccElfError::new(
+                "E_AVX512_UNSUPPORTED_SSA",
+                "resp-index loop body must begin with `buf.load.u8 %input, %i`",
+            ));
+        }
+    };
+    let (is_delim_var, delim_val) = match &body[1] {
+        PccMemStmt::Bin {
+            dst,
+            op: PccMemBinOp::Eq,
+            lhs,
+            rhs,
+        } => {
+            if *lhs == PccMemOperand::Var(byte_var) {
+                if let PccMemOperand::Imm(v) = rhs {
+                    (*dst, *v)
+                } else {
+                    return Err(PccElfError::new(
+                        "E_AVX512_UNSUPPORTED_SSA",
+                        "resp-index delimiter comparison must compare against an immediate byte",
+                    ));
+                }
+            } else if *rhs == PccMemOperand::Var(byte_var) {
+                if let PccMemOperand::Imm(v) = lhs {
+                    (*dst, *v)
+                } else {
+                    return Err(PccElfError::new(
+                        "E_AVX512_UNSUPPORTED_SSA",
+                        "resp-index delimiter comparison must compare against an immediate byte",
+                    ));
+                }
+            } else {
+                return Err(PccElfError::new(
+                    "E_AVX512_UNSUPPORTED_SSA",
+                    "resp-index second statement must test loaded byte equality",
+                ));
+            }
+        }
+        _ => {
+            return Err(PccElfError::new(
+                "E_AVX512_UNSUPPORTED_SSA",
+                "resp-index second statement must be `i64.eq %b, <delim>`",
+            ));
+        }
+    };
+    if !(0..=255).contains(&delim_val) {
+        return Err(PccElfError::new(
+            "E_AVX512_UNSUPPORTED_SSA",
+            format!("resp-index delimiter immediate {delim_val} outside valid u8 range [0, 255]"),
+        ));
+    }
+    let has_room_var = match &body[2] {
+        PccMemStmt::Bin {
+            dst,
+            op: PccMemBinOp::Lt,
+            lhs,
+            rhs,
+        } if *lhs == PccMemOperand::Var(acc_var) && *rhs == PccMemOperand::Var(3) => *dst,
+        _ => {
+            return Err(PccElfError::new(
+                "E_AVX512_UNSUPPORTED_SSA",
+                "resp-index third statement must be `i64.lt %acc, %max_offsets`",
+            ));
+        }
+    };
+    let do_write_var = match &body[3] {
+        PccMemStmt::Bin {
+            dst,
+            op: PccMemBinOp::And,
+            lhs,
+            rhs,
+        } if (*lhs == PccMemOperand::Var(is_delim_var)
+            && *rhs == PccMemOperand::Var(has_room_var))
+            || (*lhs == PccMemOperand::Var(has_room_var)
+                && *rhs == PccMemOperand::Var(is_delim_var)) =>
+        {
+            *dst
+        }
+        _ => {
+            return Err(PccElfError::new(
+                "E_AVX512_UNSUPPORTED_SSA",
+                "resp-index fourth statement must be `i64.and %is_delim, %has_room`",
+            ));
+        }
+    };
+    match &body[4] {
+        PccMemStmt::Ite {
+            dst,
+            cond,
+            then_stmts,
+            then_yield,
+            else_stmts,
+            else_yield,
+        } if *cond == PccMemOperand::Var(do_write_var)
+            && acc_yields[0] == PccMemOperand::Var(*dst)
+            && else_stmts.is_empty()
+            && *else_yield == PccMemOperand::Var(acc_var)
+            && then_stmts.len() == 2 =>
+        {
+            let store_ok = matches!(
+                &then_stmts[0],
+                PccMemStmt::BufStore { base, idx, val }
+                    if *base == PccMemOperand::Var(1)
+                        && *idx == PccMemOperand::Var(acc_var)
+                        && *val == PccMemOperand::Var(*iter_var)
+            );
+            let inc_ok = matches!(
+                &then_stmts[1],
+                PccMemStmt::Bin {
+                    dst: inc_dst,
+                    op: PccMemBinOp::Add,
+                    lhs,
+                    rhs,
+                } if *then_yield == PccMemOperand::Var(*inc_dst)
+                    && ((*lhs == PccMemOperand::Var(acc_var) && *rhs == PccMemOperand::Imm(1))
+                        || (*rhs == PccMemOperand::Var(acc_var) && *lhs == PccMemOperand::Imm(1)))
+            );
+            if !store_ok || !inc_ok {
+                return Err(PccElfError::new(
+                    "E_AVX512_UNSUPPORTED_SSA",
+                    "resp-index if-branch must store %i into out_offsets[%acc] and yield %acc + 1",
+                ));
+            }
+        }
+        _ => {
+            return Err(PccElfError::new(
+                "E_AVX512_UNSUPPORTED_SSA",
+                "resp-index fifth statement must be guarded `if %do_write { buf.store ...; yield %acc1 } else { yield %acc }`",
+            ));
+        }
+    }
+
+    Ok(delim_val as u8)
+}
+
+/// Emits the exact 191-byte standalone PIC x86_64 AVX-512BW + BMI1/BMI2 delimiter indexer `.text`
+/// matching `X86_64RespIndexSem.buildRespIndexBytes` byte-for-byte.
+pub fn emit_resp_index_avx512_text(delimiter_byte: u8) -> Vec<u8> {
+    let mut text = RESP_INDEX_AVX512_TEMPLATE_BASE.to_vec();
+    text[RESP_INDEX_AVX512_OFFSET_DELIM] = delimiter_byte;
+    text
+}
+
+/// Compiles a parsed Noble `.nssa` delimiter/offset indexer directly to standalone 191-byte PIC
+/// x86_64 AVX-512BW + BMI1/BMI2 machine code + hardened `-nostdlib` ELF64 `.so`.
+pub fn compile_ssa_to_resp_index_avx512(
+    ssa_fn: &PccMemFunction,
+) -> Result<CompiledRespIndexAvx512, PccElfError> {
+    let delimiter_byte = extract_delimiter_indexer_byte_from_ssa(ssa_fn)?;
+    let text_bytes = emit_resp_index_avx512_text(delimiter_byte);
+    let text_hex = bytes_to_hex(&text_bytes);
+    let text_blake3 = hash_pcc_text_bytes(&text_bytes);
+    let elf_bytes = package_pic_text_as_elf64_so(&ssa_fn.name, &text_bytes)?;
+    Ok(CompiledRespIndexAvx512 {
+        fn_name: ssa_fn.name.clone(),
+        delimiter_byte,
+        text_bytes,
+        text_hex,
+        text_blake3,
+        elf_bytes,
+    })
+}
+
+/// CLI entrypoint for `noble-gpu-lower emit-resp-index-pcc --ssa <PATH> --fn <FN_NAME> --out-elf <PATH>`.
+pub fn run_emit_resp_index_pcc(
+    args: &EmitRespIndexPccArgs,
+) -> Result<EmitRespIndexPccReceipt, PccElfError> {
+    validate_carrier_fn_name(&args.fn_name)?;
+    let ssa_source = fs::read_to_string(&args.ssa_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_IO",
+            format!("failed reading SSA {}: {e}", args.ssa_path.display()),
+        )
+    })?;
+    let ssa_blake3 = hash_pcc_ssa_source(&ssa_source);
+    let ssa_fn = parse_pcc_mem_ssa_function(&ssa_source, &args.fn_name)?;
+    let compiled = compile_ssa_to_resp_index_avx512(&ssa_fn)?;
+
+    if let Some(parent) = args.out_elf_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_IO",
+                    format!("failed creating output dir {}: {e}", parent.display()),
+                )
+            })?;
+        }
+    }
+    fs::write(&args.out_elf_path, &compiled.elf_bytes).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_IO",
+            format!(
+                "failed writing compiled resp-index AVX-512BW ELF {}: {e}",
+                args.out_elf_path.display()
+            ),
+        )
+    })?;
+
+    Ok(EmitRespIndexPccReceipt {
+        status: "ok".to_string(),
+        compiled: true,
+        backend: "noble-native-avx512bw-bmi-resp-index/v1".to_string(),
+        fn_name: compiled.fn_name,
+        ssa_blake3,
+        out_elf_path: args.out_elf_path.display().to_string(),
+        text_size_bytes: compiled.text_bytes.len(),
+        text_bytes_hex: compiled.text_hex,
+        text_blake3: compiled.text_blake3,
+        requires_avx512bw: true,
+        delimiter_byte: compiled.delimiter_byte,
+        delimiter_byte_hex: format!("0x{:02x}", compiled.delimiter_byte),
+    })
+}
+
 /// CLI entrypoint for `noble-gpu-lower emit-avx512-pcc --ssa <PATH> --fn <FN_NAME> --out-elf <PATH>`.
 pub fn run_emit_avx512_pcc(args: &EmitAvx512PccArgs) -> Result<EmitAvx512PccReceipt, PccElfError> {
     validate_carrier_fn_name(&args.fn_name)?;
@@ -1426,5 +1761,44 @@ mod tests {
             synthesize_avx512_nibble_lut(&too_many_hi).unwrap_err().code,
             "E_AVX512_HIGH_NIBBLE_LIMIT"
         );
+    }
+
+    #[test]
+    fn resp_index_avx512_emits_exact_proved_191_byte_pic_elf() {
+        let lf_ssa = r#"fn resp_index_lf(buf.u8 %input, buf %out_offsets, %n: i64, %max_offsets: i64) -> i64 {
+  %count = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %is_lf = i64.eq %b, 10
+    %has_room = i64.lt %acc, %max_offsets
+    %do_write = i64.and %is_lf, %has_room
+    %next_acc = if %do_write {
+      buf.store %out_offsets, %acc, %i
+      %acc1 = i64.add %acc, 1
+      yield %acc1
+    } else {
+      yield %acc
+    }
+    yield %next_acc
+  }
+  ret %count
+}
+"#;
+        let parsed = parse_pcc_mem_ssa_function(lf_ssa, "resp_index_lf").unwrap();
+        let comp = compile_ssa_to_resp_index_avx512(&parsed).unwrap();
+        assert_eq!(comp.delimiter_byte, 0x0A);
+        assert_eq!(comp.text_bytes.len(), RESP_INDEX_AVX512_TEMPLATE_LEN);
+        assert_eq!(
+            comp.text_hex,
+            "31c04885d20f8eb30000004885c90f8eaa00000041b80a00000062d27d487ac04531c94989d04983e0c0743b62b17f486f0c0f62f1754874c8c461fb93d14d85d2741bf34d0fbcda4d01cb4c891cc648ffc04839c87464c4c2a8f3ca75e54983c1404d39c172c54989d04d29c8744c49c7c2ffffffff41bb400000004d29c3c442a3f7d2c4c1fb92d262b17fca6f0c0f62f1754a74c8c461fb93d14d85d2741bf34d0fbcda4d01cb4c891cc648ffc04839c87407c4c2a8f3ca75e5c5f877c3"
+        );
+        let ext = extract_elf_symbol_text(&comp.elf_bytes, "resp_index_lf").unwrap();
+        assert_eq!(ext.bytes, comp.text_bytes);
+
+        // Parameterized delimiter byte ('\r' = 13) patches byte 0x16 cleanly
+        let cr_ssa = lf_ssa.replace("resp_index_lf", "resp_index_cr").replace("10", "13");
+        let parsed_cr = parse_pcc_mem_ssa_function(&cr_ssa, "resp_index_cr").unwrap();
+        let comp_cr = compile_ssa_to_resp_index_avx512(&parsed_cr).unwrap();
+        assert_eq!(comp_cr.delimiter_byte, 0x0D);
+        assert_eq!(comp_cr.text_bytes[RESP_INDEX_AVX512_OFFSET_DELIM], 0x0D);
     }
 }

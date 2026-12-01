@@ -486,16 +486,30 @@ export async function runRespConformance({
     infoFields = parseInfoFields(infoText);
     const isNoble = expectNoble || infoFields.noble_unikernel !== undefined;
     if (isNoble) {
-      assert.equal(
-        infoFields.verified_kernel,
-        'nanoda_avx512_k1',
-        `expected verified_kernel:nanoda_avx512_k1 in INFO:\n${infoText}`,
-      );
-      const k1Calls = Number(infoFields.k1_calls || infoFields.noble_verified_k1_calls || 0);
-      const k1Ctrl = Number(infoFields.k1_ctrl_bytes || infoFields.noble_verified_ctrl_bytes || 0);
-      assert(k1Calls > 0, `expected k1_calls > 0, got ${k1Calls}`);
-      assert(k1Ctrl > 0, `expected k1_ctrl_bytes > 0, got ${k1Ctrl}`);
-      record('info_noble_verified_k1', true, `k1_calls=${k1Calls} k1_ctrl_bytes=${k1Ctrl}`);
+      if (infoFields.verified_kernel === 'nanoda_avx512_resp_index_lf') {
+        const indexCalls = Number(infoFields.index_calls || 0);
+        const indexLf = Number(infoFields.index_lf_found || 0);
+        const precondRejects = Number(infoFields.index_precond_rejects || 0);
+        assert(indexCalls > 0, `expected index_calls > 0, got ${indexCalls}`);
+        assert(indexLf > 0, `expected index_lf_found > 0, got ${indexLf}`);
+        assert.equal(precondRejects, 0, `expected index_precond_rejects == 0, got ${precondRejects}`);
+        record(
+          'info_noble_verified_resp_index',
+          true,
+          `index_calls=${indexCalls} index_lf_found=${indexLf} transport=${infoFields.transport || 'unknown'}`,
+        );
+      } else {
+        assert.equal(
+          infoFields.verified_kernel,
+          'nanoda_avx512_k1',
+          `expected verified_kernel:nanoda_avx512_k1 or nanoda_avx512_resp_index_lf in INFO:\n${infoText}`,
+        );
+        const k1Calls = Number(infoFields.k1_calls || infoFields.noble_verified_k1_calls || 0);
+        const k1Ctrl = Number(infoFields.k1_ctrl_bytes || infoFields.noble_verified_ctrl_bytes || 0);
+        assert(k1Calls > 0, `expected k1_calls > 0, got ${k1Calls}`);
+        assert(k1Ctrl > 0, `expected k1_ctrl_bytes > 0, got ${k1Ctrl}`);
+        record('info_noble_verified_k1', true, `k1_calls=${k1Calls} k1_ctrl_bytes=${k1Ctrl}`);
+      }
     } else {
       assert(Object.keys(infoFields).length > 0, 'INFO returned empty fields');
       record('info_telemetry', true, `server=${infoFields.server || 'generic'}`);
