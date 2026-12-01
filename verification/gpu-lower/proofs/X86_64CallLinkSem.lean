@@ -27,8 +27,295 @@ open X86_64LoopInv
 open X86_64Avx2Sem
 
 /-! ============================================================================
-    SECTION 1: Opaque Exported `CalleeContract`, `LinkEnv`, and Leaf Adapters
+    SECTION 1: Entry Extent Preconditions, Stack/Mem Disjointness,
+               Opaque Exported `CalleeContract`, `LinkEnv`, and Leaf Adapters
     ============================================================================ -/
+
+/-- Select the `i`-th System V AMD64 scalar argument (`rdi=0, rsi=1, rdx=2, rcx=3`). -/
+@[simp] def argAt4 (a0 a1 a2 a3 : BitVec 64) : Nat → BitVec 64
+  | 0 => a0
+  | 1 => a1
+  | 2 => a2
+  | 3 => a3
+  | _ => 0#64
+
+/-- Narrowed-readable span authorization: every byte in `[base, base + len)` lies inside some
+readable range of the caller, and `[base, base + len)` does not wrap 64-bit address space. -/
+def spanAuthorized (base len : BitVec 64) (ranges : List MemRange) : Prop :=
+  noWrapB (base, len) = true ∧
+  (∀ off : Nat, off < len.toNat → inAnyRangeSpanB (base + BitVec.ofNat 64 off) 1 ranges = true)
+
+/-- Contiguous single-range containment: `[base, base + len)` does not wrap 64-bit address space
+and either is empty (`len = 0`) or lies completely inside a single range in `ranges`.
+Implies BOTH `spanAuthorized` AND multi-byte `inAnyRangeSpanB (base + off) w ranges = true`
+for every sub-span `[off, off + w) ⊆ [0, len)`. -/
+def spanInRanges (base len : BitVec 64) (ranges : List MemRange) : Prop :=
+  noWrapB (base, len) = true ∧
+  (len = 0#64 ∨ inAnyRangeSpanB base len.toNat ranges = true)
+
+private theorem inAnyRangeSpanB_iff_exists (addr : BitVec 64) (w : Nat) (ranges : List MemRange) :
+    inAnyRangeSpanB addr w ranges = true ↔ ∃ r ∈ ranges, inRangeSpanB addr w r = true := by
+  induction ranges with
+  | nil => simp [inAnyRangeSpanB]
+  | cons r rs ih =>
+    simp only [inAnyRangeSpanB, Bool.or_eq_true, List.mem_cons, exists_eq_or_imp, ih]
+
+private theorem noWrapB_iff_add_lt (r : MemRange) :
+    noWrapB r = true ↔ r.2.toNat = 0 ∨ r.1.toNat + r.2.toNat ≤ 2 ^ 64 := by
+  unfold noWrapB
+  simp only [Bool.or_eq_true, beq_iff_eq, BitVec.ule, decide_eq_true_eq]
+  have h1 := r.1.isLt
+  have h2 := r.2.isLt
+  by_cases hz : r.2 = 0#64
+  · exact ⟨fun _ => Or.inl (by rw [hz]; rfl), fun _ => Or.inl hz⟩
+  · have hnz : r.2.toNat ≠ 0 := fun h => hz (BitVec.eq_of_toNat_eq (by simpa using h))
+    have hsub1 : (r.2 - 1#64).toNat = r.2.toNat - 1 := by
+      rw [BitVec.toNat_sub]; simp; omega
+    have hadd : (r.1 + (r.2 - 1#64)).toNat = (r.1.toNat + (r.2.toNat - 1)) % 2 ^ 64 := by
+      rw [BitVec.toNat_add, hsub1]
+    constructor
+    · intro h
+      rcases h with h | h
+      · exact absurd h hz
+      · right; rw [hadd] at h
+        by_cases hlt : r.1.toNat + (r.2.toNat - 1) < 2 ^ 64
+        · omega
+        · have hmod : (r.1.toNat + (r.2.toNat - 1)) % 2 ^ 64 = r.1.toNat + (r.2.toNat - 1) - 2 ^ 64 := by
+            have : r.1.toNat + (r.2.toNat - 1) < 2 * 2 ^ 64 := by omega
+            omega
+          omega
+    · intro h
+      rcases h with h | h
+      · exact absurd h hnz
+      · right; rw [hadd]
+        rw [Nat.mod_eq_of_lt (by omega)]
+        omega
+
+private theorem inRangeSpanB_subspan {base len : BitVec 64} {r : MemRange} {off w : Nat}
+    (h : inRangeSpanB base len.toNat r = true)
+    (hoff : off + w ≤ len.toNat) (hw : w < 2 ^ 64) :
+    inRangeSpanB (base + BitVec.ofNat 64 off) w r = true := by
+  unfold inRangeSpanB at h ⊢
+  simp only [Bool.and_eq_true, BitVec.ule, decide_eq_true_eq] at h ⊢
+  rcases h with ⟨hlen_le, hdiff_le⟩
+  have hlen_lt := len.isLt
+  have hr2_lt := r.2.isLt
+  have hbase_lt := base.isLt
+  have hr1_lt := r.1.isLt
+  have hlen_nat : (BitVec.ofNat 64 len.toNat).toNat = len.toNat := by
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlen_lt]
+  have hw_nat : (BitVec.ofNat 64 w).toNat = w := by
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hw]
+  rw [hlen_nat] at hlen_le
+  have hr2_sub_len : (r.2 - BitVec.ofNat 64 len.toNat).toNat = r.2.toNat - len.toNat := by
+    rw [BitVec.toNat_sub, hlen_nat]; omega
+  rw [hr2_sub_len] at hdiff_le
+  have hr2_sub_w : (r.2 - BitVec.ofNat 64 w).toNat = r.2.toNat - w := by
+    rw [BitVec.toNat_sub, hw_nat]; omega
+  have hbase_off_sub : (base + BitVec.ofNat 64 off - r.1).toNat = (base - r.1).toNat + off := by
+    have heq : base + BitVec.ofNat 64 off - r.1 = (base - r.1) + BitVec.ofNat 64 off := by
+      apply BitVec.eq_of_toNat_eq
+      simp only [BitVec.toNat_sub, BitVec.toNat_add, BitVec.toNat_ofNat]
+      have h1 : (2 ^ 64 - r.1.toNat + (base.toNat + off % 2 ^ 64) % 2 ^ 64) % 2 ^ 64 =
+                (2 ^ 64 - r.1.toNat + base.toNat + off % 2 ^ 64) % 2 ^ 64 := by
+        rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod, Nat.add_assoc]
+      have h2 : ((2 ^ 64 - r.1.toNat + base.toNat) % 2 ^ 64 + off % 2 ^ 64) % 2 ^ 64 =
+                (2 ^ 64 - r.1.toNat + base.toNat + off % 2 ^ 64) % 2 ^ 64 := by
+        rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+      rw [h1, h2]
+    rw [heq, BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    rw [Nat.mod_eq_of_lt (by omega)]
+  rw [hw_nat, hr2_sub_w, hbase_off_sub]
+  exact ⟨by omega, by omega⟩
+
+theorem spanInRanges_subspan {base len : BitVec 64} {ranges : List MemRange} {off w : Nat}
+    (h : spanInRanges base len ranges) (hoff : off + w ≤ len.toNat) (hw : 0 < w) (hw_lt : w < 2 ^ 64) :
+    inAnyRangeSpanB (base + BitVec.ofNat 64 off) w ranges = true := by
+  rcases h with ⟨_, hzero | hin⟩
+  · subst hzero; simp at hoff; omega
+  · rcases (inAnyRangeSpanB_iff_exists base len.toNat ranges).mp hin with ⟨r, hr, hspan⟩
+    exact (inAnyRangeSpanB_iff_exists _ _ ranges).mpr ⟨r, hr, inRangeSpanB_subspan hspan hoff hw_lt⟩
+
+theorem spanInRanges_slice {base len subLen : BitVec 64} {ranges : List MemRange} {off : Nat}
+    (h : spanInRanges base len ranges) (hoff : off + subLen.toNat ≤ len.toNat) :
+    spanInRanges (base + BitVec.ofNat 64 off) subLen ranges := by
+  rcases h with ⟨hwrap, hzero | hin⟩
+  · subst hzero
+    have hsub0 : subLen = 0#64 := BitVec.eq_of_toNat_eq (by simp at hoff ⊢; omega)
+    subst hsub0
+    exact ⟨by simp [noWrapB], Or.inl rfl⟩
+  · have hwrap_nat : len.toNat = 0 ∨ base.toNat + len.toNat ≤ 2 ^ 64 := by
+      simpa using (noWrapB_iff_add_lt (base, len)).mp hwrap
+    have hbase_lt := base.isLt
+    have hlen_lt := len.isLt
+    have hsub_lt := subLen.isLt
+    have hwrap_sub : noWrapB (base + BitVec.ofNat 64 off, subLen) = true := by
+      apply (noWrapB_iff_add_lt (base + BitVec.ofNat 64 off, subLen)).mpr
+      dsimp only
+      by_cases hs0 : subLen.toNat = 0
+      · exact Or.inl hs0
+      · right
+        rcases hwrap_nat with hlen0 | hsum_le
+        · omega
+        · rw [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega),
+              Nat.mod_eq_of_lt (by omega)]
+          omega
+    by_cases hs0 : subLen = 0#64
+    · exact ⟨hwrap_sub, Or.inl hs0⟩
+    · refine ⟨hwrap_sub, Or.inr ?_⟩
+      rcases (inAnyRangeSpanB_iff_exists base len.toNat ranges).mp hin with ⟨r, hr, hspan⟩
+      exact (inAnyRangeSpanB_iff_exists _ _ ranges).mpr ⟨r, hr, inRangeSpanB_subspan hspan hoff hsub_lt⟩
+
+theorem spanInRanges_to_spanAuthorized {base len : BitVec 64} {ranges : List MemRange}
+    (h : spanInRanges base len ranges) : spanAuthorized base len ranges :=
+  ⟨h.1, fun off hoff => spanInRanges_subspan h (by omega) (by omega) (by omega)⟩
+
+/-- Masked power-of-two-stride table extent specification (e.g. open-addressed KV table
+where `entry_ptr = base + ((idx & mask) << strideShift)` and optionally each entry holds
+an indirect readable buffer pointer/length pair at `+indirPtrOff` / `+indirLenOff`). -/
+structure TableExtentSpec where
+  baseArgIdx  : Nat
+  maskArgIdx  : Nat
+  strideShift : Nat
+  maxMask     : Nat
+  indirPtrOff : Option Nat := none
+  indirLenOff : Option Nat := none
+  deriving DecidableEq, Repr
+
+/-- Public entry extent precondition descriptor for a `ScalarCallProg` (consumer-owned and
+checked reflectively by `checkProgSafe`). -/
+structure EntryExtentPre where
+  readableConst  : List (Nat × Nat) := []        -- (argIdx, minBytes)
+  writableConst  : List (Nat × Nat) := []        -- (argIdx, minBytes)
+  readableSlices : List (Nat × Nat × Nat) := []  -- (ptrArgIdx, lenArgIdx, maxLen)
+  readableTables : List TableExtentSpec := []    -- masked stride tables (+ optional indirect spans)
+  argBounds      : List (Nat × Nat × Nat) := []  -- (argIdx, lo, hi)
+  deriving DecidableEq, Repr
+
+def TableExtentSat (t : TableExtentSpec) (a0 a1 a2 a3 : BitVec 64)
+    (mem : Mem) (readable : List MemRange) : Prop :=
+  let base := argAt4 a0 a1 a2 a3 t.baseArgIdx
+  let mask := argAt4 a0 a1 a2 a3 t.maskArgIdx
+  let stride := 2 ^ t.strideShift
+  t.strideShift < 30 ∧
+  mask.toNat ≤ t.maxMask ∧
+  (t.maxMask + 1) * stride < 2 ^ 62 ∧
+  spanInRanges base (BitVec.ofNat 64 ((mask.toNat + 1) * stride)) readable ∧
+  (match t.indirPtrOff, t.indirLenOff with
+   | some pOff, some lOff =>
+     ∀ idx : Nat, idx ≤ mask.toNat →
+       let ep := base + BitVec.ofNat 64 (idx * stride)
+       let epPtr := readU64 mem (ep + BitVec.ofNat 64 pOff)
+       let epLen := readU64 mem (ep + BitVec.ofNat 64 lOff)
+       epLen.toNat < 2 ^ 62 → spanInRanges epPtr epLen readable
+   | _, _ => True)
+
+/-- Semantic meaning of `EntryExtentPre` on raw System V AMD64 arguments `(a0..a3, mem, readable, writable)`. -/
+def EntryPreSatRaw (pre : EntryExtentPre)
+    (a0 a1 a2 a3 : BitVec 64) (mem : Mem) (readable writable : List MemRange) : Prop :=
+  (∀ p ∈ pre.readableConst,
+    p.2 < 2 ^ 62 ∧ spanInRanges (argAt4 a0 a1 a2 a3 p.1) (BitVec.ofNat 64 p.2) readable) ∧
+  (∀ p ∈ pre.writableConst,
+    p.2 < 2 ^ 62 ∧ noWrapB (argAt4 a0 a1 a2 a3 p.1, BitVec.ofNat 64 p.2) = true ∧
+    (argAt4 a0 a1 a2 a3 p.1, BitVec.ofNat 64 p.2) ∈ writable) ∧
+  (∀ s ∈ pre.readableSlices,
+    s.2.2 < 2 ^ 62 ∧
+    (argAt4 a0 a1 a2 a3 s.2.1).toNat ≤ s.2.2 ∧
+    spanInRanges (argAt4 a0 a1 a2 a3 s.1) (argAt4 a0 a1 a2 a3 s.2.1) readable) ∧
+  (∀ t ∈ pre.readableTables, TableExtentSat t a0 a1 a2 a3 mem readable) ∧
+  (∀ b ∈ pre.argBounds,
+    b.2.1 ≤ (argAt4 a0 a1 a2 a3 b.1).toNat ∧ (argAt4 a0 a1 a2 a3 b.1).toNat ≤ b.2.2)
+
+/-- Semantic meaning of `EntryExtentPre` on an ABI initial state `init` and `writable` ranges. -/
+def EntryPreSat (pre : EntryExtentPre) (init : MemAbiInitState) (writable : List MemRange) : Prop :=
+  EntryPreSatRaw pre init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable
+
+/-- The caller's stack byte range `[rsp0 - stackLimit, rsp0 + 8)` covering the return address slot
+and the full `stackLimit` bytes of caller+callee stack frames. -/
+def stackRange (rsp0 : BitVec 64) (stackLimit : Nat) : MemRange :=
+  (rsp0 - BitVec.ofNat 64 stackLimit, BitVec.ofNat 64 (stackLimit + 8))
+
+/-- Explicit stack/memory non-aliasing hypothesis: the stack region `[rsp0 - stackLimit, rsp0 + 8)`
+does not wrap 64-bit address space and is strictly disjoint from every readable and writable range.
+Justifies modeling `CallLinkState.stackMem` separately from `CallLinkState.mem` against unified
+x86_64 virtual memory (`stackMem_mem_unified_disjoint`). -/
+def StackMemDisjoint (rsp0 : BitVec 64) (stackLimit : Nat)
+    (readable writable : List MemRange) : Prop :=
+  stackLimit + 8 < 2 ^ 64 ∧
+  stackLimit ≤ rsp0.toNat ∧
+  noWrapB (stackRange rsp0 stackLimit) = true ∧
+  (∀ r ∈ readable, noWrapB r = true ∧ rangesDisjointB r (stackRange rsp0 stackLimit) = true) ∧
+  (∀ r ∈ writable, noWrapB r = true ∧ rangesDisjointB r (stackRange rsp0 stackLimit) = true)
+
+private theorem inRangeSpanB_disjoint_ne {r1 r2 : MemRange} {addr : BitVec 64} {w j off : Nat}
+    (hw1 : noWrapB r1 = true) (hw2 : noWrapB r2 = true)
+    (hdisj : rangesDisjointB r1 r2 = true)
+    (hin : inRangeSpanB addr w r1 = true)
+    (hj : j < w) (hw_lt : w < 2 ^ 64) (hoff : off < r2.2.toNat) :
+    addr + BitVec.ofNat 64 j ≠ r2.1 + BitVec.ofNat 64 off := by
+  have hr1_nat := (noWrapB_iff_add_lt r1).mp hw1
+  have hr2_nat := (noWrapB_iff_add_lt r2).mp hw2
+  unfold inRangeSpanB at hin
+  simp only [Bool.and_eq_true, BitVec.ule, decide_eq_true_eq] at hin
+  rcases hin with ⟨hw_le, hdiff_le⟩
+  have hw_nat : (BitVec.ofNat 64 w).toNat = w := by
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hw_lt]
+  rw [hw_nat] at hw_le
+  have hr1_pos : 0 < r1.2.toNat := by omega
+  have hr2_pos : 0 < r2.2.toNat := by omega
+  have hr1_le : r1.1.toNat + r1.2.toNat ≤ 2 ^ 64 := by rcases hr1_nat with h | h <;> omega
+  have hr2_le : r2.1.toNat + r2.2.toNat ≤ 2 ^ 64 := by rcases hr2_nat with h | h <;> omega
+  have hr1_ne0 : (r1.2 == 0#64) = false := beq_false_of_ne (fun h => by rw [h] at hr1_pos; simp at hr1_pos)
+  have hr2_ne0 : (r2.2 == 0#64) = false := beq_false_of_ne (fun h => by rw [h] at hr2_pos; simp at hr2_pos)
+  unfold rangesDisjointB at hdisj
+  simp only [hr1_ne0, hr2_ne0, Bool.false_or, Bool.or_eq_true, BitVec.ult, decide_eq_true_eq] at hdisj
+  have hend1 : (r1.1 + (r1.2 - 1#64)).toNat = r1.1.toNat + r1.2.toNat - 1 := by
+    have hs : (r1.2 - 1#64).toNat = r1.2.toNat - 1 := by rw [BitVec.toNat_sub]; simp; omega
+    rw [BitVec.toNat_add, hs, Nat.mod_eq_of_lt (by omega)]; omega
+  have hend2 : (r2.1 + (r2.2 - 1#64)).toNat = r2.1.toNat + r2.2.toNat - 1 := by
+    have hs : (r2.2 - 1#64).toNat = r2.2.toNat - 1 := by rw [BitVec.toNat_sub]; simp; omega
+    rw [BitVec.toNat_add, hs, Nat.mod_eq_of_lt (by omega)]; omega
+  rw [hend1, hend2] at hdisj
+  have hr1_sub_w : (r1.2 - BitVec.ofNat 64 w).toNat = r1.2.toNat - w := by
+    rw [BitVec.toNat_sub, hw_nat]; omega
+  rw [hr1_sub_w] at hdiff_le
+  have haddr_bounds : r1.1.toNat ≤ (addr + BitVec.ofNat 64 j).toNat ∧
+      (addr + BitVec.ofNat 64 j).toNat < r1.1.toNat + r1.2.toNat := by
+    have hsub_eq : addr = r1.1 + (addr - r1.1) := by
+      rw [BitVec.add_comm, BitVec.sub_add_cancel]
+    have hj_nat : (BitVec.ofNat 64 j).toNat = j := by
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    have hsum : (addr + BitVec.ofNat 64 j).toNat = r1.1.toNat + (addr - r1.1).toNat + j := by
+      conv => lhs; rw [hsub_eq, BitVec.add_assoc]
+      rw [BitVec.toNat_add, BitVec.toNat_add, hj_nat,
+          Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+      omega
+    omega
+  have hr2_off_nat : (r2.1 + BitVec.ofNat 64 off).toNat = r2.1.toNat + off := by
+    rw [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega),
+        Nat.mod_eq_of_lt (by omega)]
+  intro heq
+  have hnat := congrArg BitVec.toNat heq
+  rw [hr2_off_nat] at hnat
+  omega
+
+/-- Unified-memory disjointness corollary: under `StackMemDisjoint`, NO byte accessed by any
+authorized load (`inAnyRangeSpanB addr w readable = true`) can ever alias ANY byte inside
+`stackRange rsp0 stackLimit = [rsp0 - stackLimit, rsp0 + 8)`. -/
+theorem stackMem_mem_unified_disjoint
+    {rsp0 : BitVec 64} {stackLimit : Nat} {readable writable : List MemRange}
+    (hdisj : StackMemDisjoint rsp0 stackLimit readable writable)
+    {addr : BitVec 64} {w : Nat} (hw_lt : w < 2 ^ 64)
+    (hauth : inAnyRangeSpanB addr w readable = true)
+    (j : Nat) (hj : j < w) (off : Nat) (hoff : off < stackLimit + 8) :
+    addr + BitVec.ofNat 64 j ≠ (stackRange rsp0 stackLimit).1 + BitVec.ofNat 64 off := by
+  rcases hdisj with ⟨hlim_lt, _, hwrap_s, hread_disj, _⟩
+  rcases (inAnyRangeSpanB_iff_exists addr w readable).mp hauth with ⟨r, hr, hspan⟩
+  rcases hread_disj r hr with ⟨hwrap_r, hr_disj⟩
+  have hoff' : off < (stackRange rsp0 stackLimit).2.toNat := by
+    simp only [stackRange, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlim_lt]
+    exact hoff
+  exact inRangeSpanB_disjoint_ne hwrap_r hwrap_s hr_disj hspan hj hw_lt hoff'
 
 /-- Opaque exported specification of a separately certified callee kernel.
 Callers depend ONLY on `CalleeContract` — never on the callee's instruction trace. -/
@@ -52,6 +339,18 @@ structure CalleeContract where
         intro _ _ _ _ _ _ _ _ _ _ _ h0 h1 h2 h3
         repeat first | subst h0 | subst h1 | subst h2 | subst h3
         exact ⟨Iff.rfl, rfl, rfl⟩
+  entryPre         : Option EntryExtentPre := none
+  entryPre_sound   :
+    ∀ pre a0 a1 a2 a3 mem r w,
+      entryPre = some pre →
+      EntryPreSatRaw pre a0 a1 a2 a3 mem r w →
+      precond a0 a1 a2 a3 mem r w := by
+        intro _ _ _ _ _ _ _ _ h; cases h
+  readOnly         : Bool := false
+  readOnly_sound   :
+    readOnly = true →
+      ∀ a0 a1 a2 a3 mem, specMem a0 a1 a2 a3 mem = mem := by
+        intro h; cases h
 
 /-- One entry in a caller's hash-bound link table: maps a callee entry byte offset
 (relative to caller start `pc = 0`) to its exported `CalleeContract`. -/
@@ -154,12 +453,13 @@ theorem linkTableWellFormed_entry {table : List LinkEntry} {idx : Nat} {e : Link
 
 /-- Concrete callee soundness: executing the callee's exact machine bytes `bytes` under
 concrete executor `execFn` satisfies `c : CalleeContract` for EVERY ABI state satisfying
-`c.precond`, preserving all 6 callee-saved GPRs, popping the return address (`rsp = rsp0 + 8`),
-and returning to `retAddr`. -/
+System V AMD64 entry alignment (`rsp0 % 16 = 8`) and `c.precond`, preserving all 6 callee-saved
+GPRs, popping the return address (`rsp = rsp0 + 8`), and returning to `retAddr`. -/
 def CalleeSound
     (execFn : List UInt8 → List MemRange → Nat → MemAbiInitState → Option MemAbiPostState)
     (bytes : List UInt8) (c : CalleeContract) : Prop :=
   ∀ (init : MemAbiInitState) (writable : List MemRange),
+    init.rsp0.toNat % 16 = 8 →
     c.precond init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable →
     ∃ (fuel : Nat) (post : MemAbiPostState),
       execFn bytes writable fuel init = some post ∧
@@ -186,12 +486,6 @@ def bytesEqAvx512DefaultHash    : String := "1686a304de07f40a0ec2e736d7f3aeb2642
 def rfc1071CksumU8DefaultHash   : String := "19d7c52c719b4bbbb35eff4f45f5c3dd0becddec8ef57a212317e7df048f63d6"
 def respIndexLfAvx512DefaultHash : String := "1d823bea0ade3006df3d14677a16b532aabc415bcf5746f5aea131cf417a1320"
 
-/-- Narrowed-readable span authorization: every byte in `[base, base + len)` lies inside some
-readable range of the caller, and `[base, base + len)` does not wrap 64-bit address space. -/
-def spanAuthorized (base len : BitVec 64) (ranges : List MemRange) : Prop :=
-  noWrapB (base, len) = true ∧
-  (∀ off : Nat, off < len.toNat → inAnyRangeSpanB (base + BitVec.ofNat 64 off) 1 ranges = true)
-
 /-- 1. Exported contract for `fnv1a_hash_u8` (47 B x86_64, read-only, 0 callee stack). -/
 def fnv1aHashU8Contract (fnHash : String := fnv1aHashU8DefaultHash) : CalleeContract where
   fnHash := fnHash
@@ -207,6 +501,15 @@ def fnv1aHashU8Contract (fnHash : String := fnv1aHashU8DefaultHash) : CalleeCont
     intro a0 a1 a2 a3 b0 b1 b2 b3 mem r w h0 h1 _ _
     rw [h0 (by omega), h1 (by omega)]
     exact ⟨Iff.rfl, rfl, rfl⟩
+  entryPre := some { readableSlices := [(0, 1, 2 ^ 62 - 1)] }
+  entryPre_sound := by
+    intro pre a0 a1 a2 a3 mem r w heq hsat
+    injection heq with hpre; subst hpre
+    have hs := hsat.2.2.1 (0, 1, 2 ^ 62 - 1) (List.mem_cons_self ..)
+    simp only [argAt4] at hs
+    exact ⟨by omega, spanInRanges_to_spanAuthorized hs.2.2⟩
+  readOnly := true
+  readOnly_sound := fun _ _ _ _ _ _ => rfl
 
 /-- Narrowed-view executor wrapper for `fnv1a_hash_u8`: authorizes ONLY the callee's own
 subspan `[(init.rdi, init.rsi)]` (which `spanAuthorized` proves is a subset of caller `readable`). -/
@@ -218,7 +521,7 @@ def execFnv1aCallee (bytes : List UInt8) (_writable : List MemRange) (fuel : Nat
 `fnv1aHashU8Bytes` satisfies `CalleeSound execFnv1aCallee fnv1aHashU8Bytes (fnv1aHashU8Contract h)`! -/
 theorem fnv1a_hash_u8_callee_sound (fnHash : String := fnv1aHashU8DefaultHash) :
     CalleeSound execFnv1aCallee X86_64Fnv1aSem.fnv1aHashU8Bytes (fnv1aHashU8Contract fnHash) := by
-  intro init writable hpre
+  intro init writable _halign hpre
   rcases hpre with ⟨hn, hwrap, _⟩
   let init' : MemAbiInitState := { init with readable := [(init.rdi, init.rsi)] }
   have hfnvPre : X86_64Fnv1aSem.fnv1aPrecond init' init.rsi := ⟨rfl, hn, rfl, hwrap⟩
@@ -257,6 +560,16 @@ def bytesEqAvx512Contract (fnHash : String := bytesEqAvx512DefaultHash) : Callee
     intro a0 a1 a2 a3 b0 b1 b2 b3 mem r w h0 h1 h2 _
     rw [h0 (by omega), h1 (by omega), h2 (by omega)]
     exact ⟨Iff.rfl, rfl, rfl⟩
+  entryPre := some { readableSlices := [(0, 2, 2 ^ 62 - 1), (1, 2, 2 ^ 62 - 1)] }
+  entryPre_sound := by
+    intro pre a0 a1 a2 a3 mem r w heq hsat
+    injection heq with hpre; subst hpre
+    have hs0 := hsat.2.2.1 (0, 2, 2 ^ 62 - 1) (List.mem_cons_self ..)
+    have hs1 := hsat.2.2.1 (1, 2, 2 ^ 62 - 1) (List.mem_cons_of_mem _ (List.mem_cons_self ..))
+    simp only [argAt4] at hs0 hs1
+    exact ⟨by omega, spanInRanges_to_spanAuthorized hs0.2.2, spanInRanges_to_spanAuthorized hs1.2.2⟩
+  readOnly := true
+  readOnly_sound := fun _ _ _ _ _ _ => rfl
 
 private def liftAvx2PostToMemPost (p : Avx2AbiPostState) : MemAbiPostState :=
   { rax := p.rax, rbx := p.rbx, rbp := p.rbp, r12 := p.r12, r13 := p.r13,
@@ -276,7 +589,7 @@ def execBytesEqCallee (bytes : List UInt8) (writable : List MemRange) (fuel : Na
 `bytesEqAvx512Bytes` satisfies `CalleeSound execBytesEqCallee bytesEqAvx512Bytes (bytesEqAvx512Contract h)`! -/
 theorem bytes_eq_avx512_callee_sound (fnHash : String := bytesEqAvx512DefaultHash) :
     CalleeSound execBytesEqCallee X86_64MemEqSem.bytesEqAvx512Bytes (bytesEqAvx512Contract fnHash) := by
-  intro init writable hpre
+  intro init writable _halign hpre
   rcases hpre with ⟨hn, ⟨hwrapA, _⟩, ⟨hwrapB, _⟩⟩
   let init' : Avx2AbiInitState :=
     { base := { init with readable := [(init.rdi, init.rdx), (init.rsi, init.rdx)] },
@@ -326,6 +639,16 @@ def rfc1071CksumU8Contract (fnHash : String := rfc1071CksumU8DefaultHash) : Call
     intro a0 a1 a2 a3 b0 b1 b2 b3 mem r w h0 h1 h2 _
     rw [h0 (by omega), h1 (by omega), h2 (by omega)]
     exact ⟨Iff.rfl, rfl, rfl⟩
+  entryPre := some { readableSlices := [(0, 1, 2 ^ 30 - 1)], argBounds := [(2, 0, 2 ^ 32 - 1)] }
+  entryPre_sound := by
+    intro pre a0 a1 a2 a3 mem r w heq hsat
+    injection heq with hpre; subst hpre
+    have hs := hsat.2.2.1 (0, 1, 2 ^ 30 - 1) (List.mem_cons_self ..)
+    have hb := hsat.2.2.2.2 (2, 0, 2 ^ 32 - 1) (List.mem_cons_self ..)
+    simp only [argAt4] at hs hb
+    exact ⟨by omega, by omega, spanInRanges_to_spanAuthorized hs.2.2⟩
+  readOnly := true
+  readOnly_sound := fun _ _ _ _ _ _ => rfl
 
 def execCksumCallee (bytes : List UInt8) (_writable : List MemRange) (fuel : Nat)
     (init : MemAbiInitState) : Option MemAbiPostState :=
@@ -335,7 +658,7 @@ def execCksumCallee (bytes : List UInt8) (_writable : List MemRange) (fuel : Nat
 `rfc1071CksumBytes` satisfies `CalleeSound execCksumCallee rfc1071CksumBytes (rfc1071CksumU8Contract h)`! -/
 theorem rfc1071_cksum_u8_callee_sound (fnHash : String := rfc1071CksumU8DefaultHash) :
     CalleeSound execCksumCallee X86_64CksumSem.rfc1071CksumBytes (rfc1071CksumU8Contract fnHash) := by
-  intro init writable hpre
+  intro init writable _halign hpre
   rcases hpre with ⟨hn, hsum, hwrap, _⟩
   let init' : MemAbiInitState := { init with readable := [(init.rdi, init.rsi)] }
   have hckPre : X86_64CksumSem.rfc1071Precond init' init.rsi init.rdx :=
@@ -386,7 +709,7 @@ def execRespIndexCallee (bytes : List UInt8) (_writable : List MemRange) (fuel :
 
 theorem resp_index_lf_avx512_callee_sound (fnHash : String := respIndexLfAvx512DefaultHash) :
     CalleeSound execRespIndexCallee X86_64RespIndexSem.respIndexLfAvx512Bytes (respIndexLfAvx512Contract fnHash) := by
-  intro init writable hpre
+  intro init writable _halign hpre
   rcases hpre with ⟨hn, hmax, ⟨hwrapIn, _⟩, hwrapOut, hdisj, _⟩
   let init' : MemAbiInitState := { init with readable := [(init.rdi, init.rdx)] }
   have hrPre : X86_64RespIndexSem.respIndexPrecond init' init.rdx init.rcx :=
@@ -738,6 +1061,46 @@ def maxCalleeCallStack (linkTable : List LinkEntry) : ScalarCallStmt → Nat
 `8` (saved `rbx`) + `prog.frameBytes` (local slots, 16-byte aligned) + `maxCalleeCallStack`. -/
 def staticStackBound (prog : ScalarCallProg) (linkTable : List LinkEntry) : Nat :=
   8 + prog.frameBytes + maxCalleeCallStack linkTable prog.body
+
+/-- Exact instruction-step budget per binary ALU/compare core sequence (`1` for ALU, `3` for CMP). -/
+@[simp] def binOpCoreSteps : ScalarBinOp → Nat
+  | .eq | .ne | .ult | .ule | .slt | .sle => 3
+  | _ => 1
+
+/-- Exact instruction-step budget for a `forLoop` over `k` remaining iterations. -/
+def evalForStepBound (linkTable : List LinkEntry) (iterSlot : Nat) (body : ScalarCallStmt)
+    (stepFn : SlotEnv → Mem → Nat) (base : Nat) : Nat → SlotEnv → Mem → Nat
+  | 0, _, _ => 4
+  | k + 1, env, mem =>
+    let sBody := stepFn env mem
+    let (e1, m1) := evalScalarCallStmt linkTable body env mem
+    let eNext := updateSlot e1 iterSlot (BitVec.ofNat 64 base + 1#64)
+    4 + sBody + 4 + evalForStepBound linkTable iterSlot body stepFn (base + 1) k eNext m1
+
+/-- Exact instruction-step budget (bounded-step execution, `AGENTS.md §2.6`) for `ScalarCallStmt`. -/
+def evalStmtStepBound (linkTable : List LinkEntry) :
+    ScalarCallStmt → SlotEnv → Mem → Nat
+  | .nop, _, _ => 0
+  | .setConst _ _, _, _ => 2
+  | .copy _ _, _, _ => 2
+  | .binOp op _ _ _, _, _ => 2 + (binOpCoreSteps op + 1)
+  | .load _ _ _ _, _, _ => 4
+  | .call _ _ _ args, _, _ => args.length + 2
+  | .ifNz cond t e, env, mem =>
+    if env cond != 0#64 then
+      3 + (evalStmtStepBound linkTable t env mem + 1)
+    else
+      3 + evalStmtStepBound linkTable e env mem
+  | .forLoop countSlot iterSlot body, env, mem =>
+    2 + evalForStepBound linkTable iterSlot body (evalStmtStepBound linkTable body)
+          0 (env countSlot).toNat (updateSlot env iterSlot 0#64) mem
+  | .pair s1 s2, env, mem =>
+    let (e1, m1) := evalScalarCallStmt linkTable s1 env mem
+    evalStmtStepBound linkTable s1 env mem + evalStmtStepBound linkTable s2 e1 m1
+
+/-- Exact caller instruction-step budget (`6` prologue + body + `4` epilogue) for `ScalarCallProg`. -/
+def stepBound (prog : ScalarCallProg) (linkTable : List LinkEntry) (init : MemAbiInitState) : Nat :=
+  6 + (evalStmtStepBound linkTable prog.body (initSlotEnv init.rdi init.rsi init.rdx init.rcx) init.mem0 + 4)
 
 /-! ============================================================================
     SECTION 3: Real x86_64 Call + Stack-Frame Operational Semantics
@@ -1407,6 +1770,7 @@ def CallerRefinesAbstract (prog : ScalarCallProg) (linkTable : List LinkEntry)
     ∃ (steps : Nat) (post : CallLinkState),
       ExecCallLink callerBytes (mkLinkEnv linkTable) havoc steps
         (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ stepBound prog linkTable init ∧
       post.halted = true ∧
       post.rax = spec.1 ∧
       (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
@@ -1664,7 +2028,11 @@ private theorem step_lift_abstract_to_linked
         zf0 := some s0.flags.zf, sf0 := some s0.flags.sf,
         of0 := some s0.flags.of, cf0 := some s0.flags.cf,
         mem0 := s0.mem, readable := s0.readable, retAddr := BitVec.ofNat 64 (s0.pc + 5) }
-    rcases lc.sound cInit s0.writable hpre with
+    have halign_c : cInit.rsp0.toNat % 16 = 8 := by
+      have hsub : (s0.rsp - 8#64).toNat = (2 ^ 64 - 8 + s0.rsp.toNat) % 2 ^ 64 := BitVec.toNat_sub s0.rsp 8#64
+      have hpow : (2 ^ 64 : Nat) = 16 * 1152921504606846976 := rfl
+      simpa [cInit] using (by omega : ((2 ^ 64 - 8 + s0.rsp.toNat) % 2 ^ 64) % 16 = 8)
+    rcases lc.sound cInit s0.writable halign_c hpre with
       ⟨fuel, cPost, hexec, hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
     have hrsp' : cPost.rsp = s0.rsp := by
       rw [hrsp]; exact BitVec.sub_add_cancel s0.rsp 8#64
@@ -1842,6 +2210,7 @@ theorem compositional_call_link_sound
     let spec := evalScalarCallProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
     ∃ (steps : Nat) (post : CallLinkState),
       ExecLinkedBinary linkedImage callees steps (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ stepBound prog linkTable init ∧
       post.halted = true ∧
       post.rax = spec.1 ∧
       (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
@@ -1861,7 +2230,7 @@ theorem compositional_call_link_sound
       r8 := 0#64, r9 := 0#64, r10 := 0#64, r11 := 0#64,
       flags := { zf := false, sf := false, of := false, cf := false } }
   rcases hcaller init writable stackLimit defaultHavoc halign hstack hsafe with
-    ⟨steps, post, hex, hhalt, hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
+    ⟨steps, post, hex, hsteps, hhalt, hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
   have hlinked := exec_lift_abstract_to_linked hlayout hwf hex
   have hframe_spec : memFramePreserved init.mem0
       (evalScalarCallProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0).2 writable := by
@@ -1874,7 +2243,7 @@ theorem compositional_call_link_sound
     intro addr hout
     rw [hmem addr]
     exact hframe_spec addr hout
-  exact ⟨steps, post, hlinked, hhalt, hrax, hmem, hframe_post,
+  exact ⟨steps, post, hlinked, hsteps, hhalt, hrax, hmem, hframe_post,
     hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
 
 /-! ============================================================================
@@ -2567,6 +2936,7 @@ private theorem exec_binOpCore {code : List UInt8} {linkEnv : LinkEnv}
     (hb : hasBytesAt code st.pc (binOpCoreBytes op)) :
     ∃ steps st',
       ExecCallLink code linkEnv havoc steps st st' ∧
+      steps ≤ binOpCoreSteps op ∧
       st'.rax = evalScalarBinOp op st.rax st.rcx ∧
       st'.pc = st.pc + (binOpCoreBytes op).length ∧
       st'.halted = false ∧
@@ -2582,42 +2952,42 @@ private theorem exec_binOpCore {code : List UInt8} {linkEnv : LinkEnv}
   | add =>
     have hdec : decodeCallLinkAt code st.pc = some (.addRaxRcx, 3) := by
       unfold decodeCallLinkAt; rw [hb]; rfl
-    exact ⟨1, _, .single (.addRaxRcx hrun hdec), rfl, rfl, hrun,
+    exact ⟨1, _, .single (.addRaxRcx hrun hdec), Nat.le_refl _, rfl, rfl, hrun,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   | sub =>
     have hdec : decodeCallLinkAt code st.pc = some (.subRaxRcx, 3) := by
       unfold decodeCallLinkAt; rw [hb]; rfl
-    exact ⟨1, _, .single (.subRaxRcx hrun hdec), rfl, rfl, hrun,
+    exact ⟨1, _, .single (.subRaxRcx hrun hdec), Nat.le_refl _, rfl, rfl, hrun,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   | mul =>
     have hdec : decodeCallLinkAt code st.pc = some (.imulRaxRcx, 4) := by
       unfold decodeCallLinkAt; rw [hb]; rfl
-    exact ⟨1, _, .single (.imulRaxRcx hrun hdec), rfl, rfl, hrun,
+    exact ⟨1, _, .single (.imulRaxRcx hrun hdec), Nat.le_refl _, rfl, rfl, hrun,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   | band =>
     have hdec : decodeCallLinkAt code st.pc = some (.andRaxRcx, 3) := by
       unfold decodeCallLinkAt; rw [hb]; rfl
-    exact ⟨1, _, .single (.andRaxRcx hrun hdec), rfl, rfl, hrun,
+    exact ⟨1, _, .single (.andRaxRcx hrun hdec), Nat.le_refl _, rfl, rfl, hrun,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   | bor =>
     have hdec : decodeCallLinkAt code st.pc = some (.orRaxRcx, 3) := by
       unfold decodeCallLinkAt; rw [hb]; rfl
-    exact ⟨1, _, .single (.orRaxRcx hrun hdec), rfl, rfl, hrun,
+    exact ⟨1, _, .single (.orRaxRcx hrun hdec), Nat.le_refl _, rfl, rfl, hrun,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   | bxor =>
     have hdec : decodeCallLinkAt code st.pc = some (.xorRaxRcx, 3) := by
       unfold decodeCallLinkAt; rw [hb]; rfl
-    exact ⟨1, _, .single (.xorRaxRcx hrun hdec), rfl, rfl, hrun,
+    exact ⟨1, _, .single (.xorRaxRcx hrun hdec), Nat.le_refl _, rfl, rfl, hrun,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   | shl =>
     have hdec : decodeCallLinkAt code st.pc = some (.shlRaxCl, 3) := by
       unfold decodeCallLinkAt; rw [hb]; rfl
-    exact ⟨1, _, .single (.shlRaxCl hrun hdec), rfl, rfl, hrun,
+    exact ⟨1, _, .single (.shlRaxCl hrun hdec), Nat.le_refl _, rfl, rfl, hrun,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   | shr =>
     have hdec : decodeCallLinkAt code st.pc = some (.shrRaxCl, 3) := by
       unfold decodeCallLinkAt; rw [hb]; rfl
-    exact ⟨1, _, .single (.shrRaxCl hrun hdec), rfl, rfl, hrun,
+    exact ⟨1, _, .single (.shrRaxCl hrun hdec), Nat.le_refl _, rfl, rfl, hrun,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   | eq =>
     have hsplit : hasBytesAt code st.pc ([0x48, 0x39, 0xc8] ++ ([0x0f, 0x94, 0xc0] ++ [0x48, 0x0f, 0xb6, 0xc0])) := hb
@@ -2629,7 +2999,7 @@ private theorem exec_binOpCore {code : List UInt8} {linkEnv : LinkEnv}
     have hd3 : decodeCallLinkAt code (st.pc + 3 + 3) = some (.movzxRaxAl, 4) := by unfold decodeCallLinkAt; rw [hb3]; rfl
     have hstep := ExecCallLink.step (.cmpRaxRcx (linkEnv := linkEnv) (havoc := havoc) hrun hd1)
       (ExecCallLink.step (.seteAl hrun hd2) (.single (.movzxRaxAl hrun hd3)))
-    refine ⟨3, _, hstep, ?_, by simp [binOpCoreBytes], hrun,
+    refine ⟨3, _, hstep, Nat.le_refl _, ?_, by simp [binOpCoreBytes], hrun,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     simp only [evalScalarBinOp, setcc_movzx_mask, cmpFlags64_zf]
   | ne =>
@@ -2642,7 +3012,7 @@ private theorem exec_binOpCore {code : List UInt8} {linkEnv : LinkEnv}
     have hd3 : decodeCallLinkAt code (st.pc + 3 + 3) = some (.movzxRaxAl, 4) := by unfold decodeCallLinkAt; rw [hb3]; rfl
     have hstep := ExecCallLink.step (.cmpRaxRcx (linkEnv := linkEnv) (havoc := havoc) hrun hd1)
       (ExecCallLink.step (.setneAl hrun hd2) (.single (.movzxRaxAl hrun hd3)))
-    refine ⟨3, _, hstep, ?_, by simp [binOpCoreBytes], hrun,
+    refine ⟨3, _, hstep, Nat.le_refl _, ?_, by simp [binOpCoreBytes], hrun,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     simp only [evalScalarBinOp, setcc_movzx_mask, cmpFlags64_zf, bne]
   | ult =>
@@ -2655,7 +3025,7 @@ private theorem exec_binOpCore {code : List UInt8} {linkEnv : LinkEnv}
     have hd3 : decodeCallLinkAt code (st.pc + 3 + 3) = some (.movzxRaxAl, 4) := by unfold decodeCallLinkAt; rw [hb3]; rfl
     have hstep := ExecCallLink.step (.cmpRaxRcx (linkEnv := linkEnv) (havoc := havoc) hrun hd1)
       (ExecCallLink.step (.setbAl hrun hd2) (.single (.movzxRaxAl hrun hd3)))
-    refine ⟨3, _, hstep, ?_, by simp [binOpCoreBytes], hrun,
+    refine ⟨3, _, hstep, Nat.le_refl _, ?_, by simp [binOpCoreBytes], hrun,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     exact setcc_movzx_mask st.rax (BitVec.ult st.rax st.rcx)
   | ule =>
@@ -2668,7 +3038,7 @@ private theorem exec_binOpCore {code : List UInt8} {linkEnv : LinkEnv}
     have hd3 : decodeCallLinkAt code (st.pc + 3 + 3) = some (.movzxRaxAl, 4) := by unfold decodeCallLinkAt; rw [hb3]; rfl
     have hstep := ExecCallLink.step (.cmpRaxRcx (linkEnv := linkEnv) (havoc := havoc) hrun hd1)
       (ExecCallLink.step (.setbeAl hrun hd2) (.single (.movzxRaxAl hrun hd3)))
-    refine ⟨3, _, hstep, ?_, by simp [binOpCoreBytes], hrun,
+    refine ⟨3, _, hstep, Nat.le_refl _, ?_, by simp [binOpCoreBytes], hrun,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     simp only [evalScalarBinOp, setcc_movzx_mask, cmpFlags64_ule]
   | slt =>
@@ -2681,7 +3051,7 @@ private theorem exec_binOpCore {code : List UInt8} {linkEnv : LinkEnv}
     have hd3 : decodeCallLinkAt code (st.pc + 3 + 3) = some (.movzxRaxAl, 4) := by unfold decodeCallLinkAt; rw [hb3]; rfl
     have hstep := ExecCallLink.step (.cmpRaxRcx (linkEnv := linkEnv) (havoc := havoc) hrun hd1)
       (ExecCallLink.step (.setlAl hrun hd2) (.single (.movzxRaxAl hrun hd3)))
-    refine ⟨3, _, hstep, ?_, by simp [binOpCoreBytes], hrun,
+    refine ⟨3, _, hstep, Nat.le_refl _, ?_, by simp [binOpCoreBytes], hrun,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     simp only [evalScalarBinOp, setcc_movzx_mask, cmpFlags64_sf_xor_of]
   | sle =>
@@ -2694,7 +3064,7 @@ private theorem exec_binOpCore {code : List UInt8} {linkEnv : LinkEnv}
     have hd3 : decodeCallLinkAt code (st.pc + 3 + 3) = some (.movzxRaxAl, 4) := by unfold decodeCallLinkAt; rw [hb3]; rfl
     have hstep := ExecCallLink.step (.cmpRaxRcx (linkEnv := linkEnv) (havoc := havoc) hrun hd1)
       (ExecCallLink.step (.setleAl hrun hd2) (.single (.movzxRaxAl hrun hd3)))
-    refine ⟨3, _, hstep, ?_, by simp [binOpCoreBytes], hrun,
+    refine ⟨3, _, hstep, Nat.le_refl _, ?_, by simp [binOpCoreBytes], hrun,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     simp only [evalScalarBinOp, setcc_movzx_mask, cmpFlags64_le_signed]
 
@@ -2718,6 +3088,7 @@ private theorem exec_validateCallArgs {code : List UInt8} {linkEnv : LinkEnv}
       FrameMatches numSlots st.rsp st.stackMem env →
       ∃ steps st',
         ExecCallLink code linkEnv havoc steps st st' ∧
+        steps ≤ args.length ∧
         CursorMatches code curEnd restEnd pcEnd ∧
         st'.pc = pcEnd ∧ st'.halted = false ∧
         (∀ (i : Nat) (r : SlotReg) (s : Nat), regs[i]? = some r → args[i]? = some s → getSlotReg st' r = env s) ∧
@@ -2738,7 +3109,7 @@ private theorem exec_validateCallArgs {code : List UInt8} {linkEnv : LinkEnv}
     | nil =>
       simp only [validateCallArgs, ScanResPc.ok.injEq] at hv
       rcases hv with ⟨rfl, rfl, rfl⟩
-      exact ⟨0, st, .zero st, hm, hpc, hrun,
+      exact ⟨0, st, .zero st, Nat.le_refl _, hm, hpc, hrun,
         fun i r s hr => by simp at hr, fun _ _ => rfl,
         rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     | cons _ _ => simp [validateCallArgs] at hv
@@ -2748,7 +3119,7 @@ private theorem exec_validateCallArgs {code : List UInt8} {linkEnv : LinkEnv}
     | nil =>
       simp only [validateCallArgs, ScanResPc.ok.injEq] at hv
       rcases hv with ⟨rfl, rfl, rfl⟩
-      exact ⟨0, st, .zero st, hm, hpc, hrun,
+      exact ⟨0, st, .zero st, Nat.le_refl _, hm, hpc, hrun,
         fun i _ _ _ ha => by simp at ha, fun _ _ => rfl,
         rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     | cons s ss =>
@@ -2778,10 +3149,10 @@ private theorem exec_validateCallArgs {code : List UInt8} {linkEnv : LinkEnv}
           have hnodup_rs : rs.Nodup := (List.nodup_cons.mp hnodup).2
           have hr_not_rs : r ∉ rs := (List.nodup_cons.mp hnodup).1
           rcases ih ss cur1 curEnd rest1 restEnd pc1 pcEnd st1 env hnodup_rs hm1 hv hst1_run hst1_pc hst1_alloc hst1_fm with
-            ⟨steps2, st', hex2, hmEnd, hpcEnd, hrunEnd, hargs2, hpres2,
+            ⟨steps2, st', hex2, hsteps2, hmEnd, hpcEnd, hrunEnd, hargs2, hpres2,
              hmem2, hsmem2, hrbx2, hrbp2, hr12_2, hr13_2, hr14_2, hr15_2,
              hrsp2, hrsp0_2, hsd2, hsa2, hsl2, hms2, hsr2, hrd2, hwr2, hret2⟩
-          refine ⟨steps2 + 1, st', .step hstep1 hex2, hmEnd, hpcEnd, hrunEnd, ?_, ?_, ?_, ?_,
+          refine ⟨steps2 + 1, st', .step hstep1 hex2, Nat.succ_le_succ hsteps2, hmEnd, hpcEnd, hrunEnd, ?_, ?_, ?_, ?_,
             ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
           · intro i r' s' hr' hs'
             cases i with
@@ -3132,6 +3503,7 @@ private theorem validateStmt_sound
       let res := evalScalarCallStmt linkTable stmt env st.mem
       ∃ steps st',
         ExecCallLink code (mkLinkEnv linkTable) havoc steps st st' ∧
+        steps ≤ evalStmtStepBound linkTable stmt env st.mem ∧
         CursorMatches code curEnd restEnd pcEnd ∧
         StmtPostInv numSlots st st' pcEnd res.1 res.2 (maxCalleeCallStack linkTable stmt) := by
   intro stmt
@@ -3140,7 +3512,7 @@ private theorem validateStmt_sound
     intro curStart curEnd restStart restEnd pcStart pcEnd st env hm hv _ hrun hpc _ _ _ hf _
     simp only [validateStmt, ScanResPc.ok.injEq] at hv
     rcases hv with ⟨rfl, rfl, rfl⟩
-    exact ⟨0, st, .zero st, hm,
+    exact ⟨0, st, .zero st, Nat.le_refl _, hm,
       ⟨hrun, hpc, hf, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
        Nat.le_max_left _ _⟩⟩
   | setConst dst imm =>
@@ -3159,7 +3531,7 @@ private theorem validateStmt_sound
         rw [hpc, ← hlen1]; exact decode_storeSlot hb2 (by omega)
       have hstep := ExecCallLink.step (.movabsRax (linkEnv := mkLinkEnv linkTable) (havoc := havoc) hrun hd1)
         (.single (.storeSlot hrun hd2 (by simp only [halloc]; omega)))
-      refine ⟨2, _, hstep, hmEnd,
+      refine ⟨2, _, hstep, Nat.le_refl _, hmEnd,
         ⟨hrun, by simp [hpcEnd, hpc],
          frameMatches_update hf hdst (by omega), rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
          rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_max_left _ _⟩⟩
@@ -3180,7 +3552,7 @@ private theorem validateStmt_sound
       have hstep := ExecCallLink.step (.loadSlot (linkEnv := mkLinkEnv linkTable) (havoc := havoc) hrun hd1 (by omega))
         (.single (.storeSlot hrun hd2 (by simp only [setSlotReg, halloc]; omega)))
       have hval : readU64 st.stackMem (st.rsp + BitVec.ofNat 64 (8 * src)) = env src := hf src hsrc
-      refine ⟨2, _, hstep, hmEnd,
+      refine ⟨2, _, hstep, Nat.le_refl _, hmEnd,
         ⟨hrun, by simp [hpcEnd, hpc], ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
          rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_max_left _ _⟩⟩
       simp only [evalScalarCallStmt, getSlotReg, setSlotReg, hval]
@@ -3217,7 +3589,7 @@ private theorem validateStmt_sound
       have hb3' : hasBytesAt code st2.pc (binOpCoreBytes op) := by
         simpa [st2, hpc, hlen1, hlen2, Nat.add_assoc] using hb3
       rcases exec_binOpCore (linkEnv := mkLinkEnv linkTable) (havoc := havoc) (st := st2) hrun hb3' with
-        ⟨sCore, st3, hexCore, hrax3, hpc3, hrun3, hmem3, hsmem3, hrbx3, hrbp3,
+        ⟨sCore, st3, hexCore, hsCore_le, hrax3, hpc3, hrun3, hmem3, hsmem3, hrbx3, hrbp3,
          hr12_3, hr13_3, hr14_3, hr15_3, hrsp3, hrsp0_3, hsd3, hsa3, hsl3, hms3, hsr3, hrd3, hwr3, hret3⟩
       have hd4 : decodeCallLinkAt code st3.pc = some (.storeSlot .rax (8 * dst), 8) := by
         rw [hpc3]
@@ -3232,7 +3604,7 @@ private theorem validateStmt_sound
         ExecCallLink.trans (ExecCallLink.step hstep1 (.single hstep2))
           (ExecCallLink.trans hexCore (.single hstep4))
       have hlenStore : (storeSlotBytes .rax dst).length = 8 := rfl
-      refine ⟨2 + (sCore + 1), _, hexAll, hmEnd,
+      refine ⟨2 + (sCore + 1), _, hexAll, by simp only [evalStmtStepBound]; omega, hmEnd,
         ⟨hrun3, ?_, ?_, hmem3, hrbx3, hrbp3, hr12_3, hr13_3, hr14_3, hr15_3, hrsp3, hrsp0_3,
          hsd3, hsa3, hsl3, hsr3, hrd3, hwr3, hret3, by rw [hms3]; exact Nat.le_max_left _ _⟩⟩
       · simp only [hpcEnd, hpc3, st2, hpc, List.length_append, hlen1, hlen2, hlenStore]
@@ -3280,7 +3652,7 @@ private theorem validateStmt_sound
         (ExecCallLink.step (.loadSlot hrun hd2 (by simp only [setSlotReg, halloc]; omega))
           (ExecCallLink.step (.loadMem hrun hd3 hauth)
             (.single (.storeSlot hrun hd4 (by simp only [setSlotReg, halloc]; omega)))))
-      refine ⟨4, _, hstep, hmEnd,
+      refine ⟨4, _, hstep, Nat.le_refl _, hmEnd,
         ⟨hrun, ?_, ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
          rfl, Nat.le_max_left _ _⟩⟩
       · simp only [hpcEnd, hpc, List.length_append, hlen1, hlen2, hlen4]; omega
@@ -3308,7 +3680,7 @@ private theorem validateStmt_sound
               have hnodup : callArgRegs.Nodup := by decide
               rcases exec_validateCallArgs (linkEnv := mkLinkEnv linkTable) (havoc := havoc)
                   hfr_bound hfr_lt callArgRegs args curStart cur1 restStart rest1 pcStart pc1 st env hnodup hm hma hrun hpc halloc hf with
-                ⟨sArgs, st1, hexArgs, hm1, hpc1, hrun1, hargVals, _,
+                ⟨sArgs, st1, hexArgs, hsArgs_le, hm1, hpc1, hrun1, hargVals, _,
                  hmem1, hsmem1, hrbx1, hrbp1, hr12_1, hr13_1, hr14_1, hr15_1,
                  hrsp1, hrsp0_1, hsd1, hsa1, hsl1, hms1, hsr1, hrd1, hwr1, hret1⟩
               rcases cursorMatches_consumeAt hm1 hv with ⟨hbRest, hmEnd, hpcEnd, _⟩
@@ -3387,7 +3759,7 @@ private theorem validateStmt_sound
                 have hlen : ([0xe8] ++ i32le ((e.targetOff : Int) - ((pc1 + 5 : Nat) : Int)) ++
                   storeSlotBytes .rax dst).length = 13 := rfl
                 simpa [hlen] using hpcEnd
-              refine ⟨sArgs + 2, _, hexAll, hmEnd,
+              refine ⟨sArgs + 2, _, hexAll, by simp only [evalStmtStepBound]; omega, hmEnd,
                 ⟨hrun1, ?_, ?_, ?_, hrbx1, hrbp1, hr12_1, hr13_1, hr14_1, hr15_1,
                  hrsp1, hrsp0_1, hsd1, hsa1, hsl1, hsr1, hrd1, hwr1, hret1, ?_⟩⟩
               · simp only [st2, hpcEnd', hpc1]
@@ -3481,7 +3853,7 @@ private theorem validateStmt_sound
                         simpa [StmtSafe, hnz, stJ, stT, stL] using hsafe
                       have hc2_lt : pc2 < 2 ^ 31 := by omega
                       rcases iht cur1 cur2 rest1 rest2 pc1 pc2 stJ env hm1 h2 hc2_lt hrun rfl halign halloc hst_lim_t hf hsafe_t with
-                        ⟨sThen, st2, hexThen, _, hinv2⟩
+                        ⟨sThen, st2, hexThen, hsThen_le, _, hinv2⟩
                       have hdJmp : decodeCallLinkAt code st2.pc =
                           some (.jmpRel32 (BitVec.ofInt 32 (stmtByteLen elseBody : Nat)), 5) := by
                         rw [hinv2.pc_eq]; exact decode_jmpRel32 hbJmp
@@ -3492,6 +3864,7 @@ private theorem validateStmt_sound
                         .jmpRel32 hinv2.halted_false hdJmp (nextPc := pc4) (by
                           rw [hdisp_e, hinv2.pc_eq, hc4_eq, hpc3, hlenJmp]; omega)
                       refine ⟨3 + (sThen + 1), _, ExecCallLink.trans hexPre (ExecCallLink.trans hexThen (.single hstepJmp)),
+                        by simp only [evalStmtStepBound, hnz, ↓reduceIte]; exact Nat.add_le_add_left (Nat.add_le_add_right hsThen_le 1) 3,
                         hm4, ⟨hinv2.halted_false, rfl, ?_, ?_,
                          hinv2.rbx_eq, hinv2.rbp_eq, hinv2.r12_eq, hinv2.r13_eq, hinv2.r14_eq, hinv2.r15_eq,
                          hinv2.rsp_eq, hinv2.rsp0_eq, hinv2.depth_eq, hinv2.alloc_eq, hinv2.limit_eq,
@@ -3524,8 +3897,10 @@ private theorem validateStmt_sound
                       have hsafe_e : StmtSafe linkTable stJ.readable stJ.writable elseBody env stJ.mem := by
                         simpa [StmtSafe, hnz_f, stJ, stT, stL] using hsafe
                       rcases ihe cur3 cur4 rest3 rest4 pc3 pc4 stJ env hm3 h4 hpcEnd_lt hrun rfl halign halloc hst_lim_e hf hsafe_e with
-                        ⟨sElse, st4, hexElse, _, hinv4⟩
-                      refine ⟨3 + sElse, st4, ExecCallLink.trans hexPre hexElse, hm4,
+                        ⟨sElse, st4, hexElse, hsElse_le, _, hinv4⟩
+                      refine ⟨3 + sElse, st4, ExecCallLink.trans hexPre hexElse,
+                        by simp only [evalStmtStepBound, hnz_f, Bool.false_eq_true, ↓reduceIte]; exact Nat.add_le_add_left hsElse_le 3,
+                        hm4,
                         ⟨hinv4.halted_false, hinv4.pc_eq, ?_, ?_,
                          hinv4.rbx_eq, hinv4.rbp_eq, hinv4.r12_eq, hinv4.r13_eq, hinv4.r14_eq, hinv4.r15_eq,
                          hinv4.rsp_eq, hinv4.rsp0_eq, hinv4.depth_eq, hinv4.alloc_eq, hinv4.limit_eq,
@@ -3669,6 +4044,7 @@ private theorem validateStmt_sound
                     let res := evalForIter stepEval base rem curEnv curSt.mem
                     ∃ steps finSt,
                       ExecCallLink code (mkLinkEnv linkTable) havoc steps curSt finSt ∧
+                      steps ≤ evalForStepBound linkTable iterSlot body (evalStmtStepBound linkTable body) base rem curEnv curSt.mem ∧
                       StmtPostInv numSlots curSt finSt pcEnd res.1 res.2 (maxCalleeCallStack linkTable body) := by
                 intro rem
                 induction rem with
@@ -3707,6 +4083,7 @@ private theorem validateStmt_sound
                         headPc, hlenHdr, hlenLatch]
                       omega)
                   exact ⟨4, stH4, ExecCallLink.step hs1 (ExecCallLink.step hs2 (ExecCallLink.step hs3 (.single hs4))),
+                    Nat.le_refl _,
                     ⟨hrunC, rfl, hfC, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
                      rfl, rfl, rfl, rfl, Nat.le_max_left _ _⟩⟩
                 | succ k ihk =>
@@ -3745,7 +4122,7 @@ private theorem validateStmt_sound
                   have hbodySafe' : StmtSafe linkTable stH4.readable stH4.writable body curEnv stH4.mem := by
                     simp only [stH4, stH3, stH2, stH1, setSlotReg, hrdC, hwrC]; exact hbodySafe
                   rcases ihb cur1 cur2 rest1 rest2 pc1 pc2 stH4 curEnv hm1 h2 hc2_lt hrunC rfl halignC hallocC hlimC hfC hbodySafe' with
-                    ⟨sBody, stB, hexBody, _, hinvB⟩
+                    ⟨sBody, stB, hexBody, hsBody_le, _, hinvB⟩
                   -- Latch: load iter, inc rax, store iter, jmp headPc
                   let envB := (evalScalarCallStmt linkTable body curEnv curSt.mem).1
                   have hiterB : envB iterSlot = BitVec.ofNat 64 base := by
@@ -3806,9 +4183,10 @@ private theorem validateStmt_sound
                     rw [hinvB.mem_eq]; exact hremSafe
                   rcases ihk (base + 1) stL4 envNext (by omega) hinvB.halted_false rfl halignNext hallocNext
                       hlimNext hrdNext hwrNext hfmNext hiterNext hcntNext hremSafe' with
-                    ⟨sRest, finSt, hexRest, hinvF⟩
+                    ⟨sRest, finSt, hexRest, hsRest_le, hinvF⟩
                   refine ⟨4 + sBody + 4 + sRest, finSt,
                     ExecCallLink.trans (ExecCallLink.trans (ExecCallLink.trans hexHead hexBody) hexLatch) hexRest,
+                    ?_,
                     ⟨hinvF.halted_false, hinvF.pc_eq, ?_, ?_,
                      hinvF.rbx_eq.trans hinvB.rbx_eq, hinvF.rbp_eq.trans hinvB.rbp_eq,
                      hinvF.r12_eq.trans hinvB.r12_eq, hinvF.r13_eq.trans hinvB.r13_eq,
@@ -3818,6 +4196,15 @@ private theorem validateStmt_sound
                      hinvF.limit_eq.trans hinvB.limit_eq, hinvF.saved_eq.trans hinvB.saved_eq,
                      hinvF.readable_eq.trans hinvB.readable_eq, hinvF.writable_eq.trans hinvB.writable_eq,
                      hinvF.retPc_eq.trans hinvB.retPc_eq, ?_⟩⟩
+                  · simp only [evalForStepBound]
+                    have hrest' : sRest ≤ evalForStepBound linkTable iterSlot body (evalStmtStepBound linkTable body) (base + 1) k
+                        (updateSlot (evalScalarCallStmt linkTable body curEnv curSt.mem).1 iterSlot (BitVec.ofNat 64 base + 1#64))
+                        (evalScalarCallStmt linkTable body curEnv curSt.mem).2 := by
+                      change sRest ≤ evalForStepBound linkTable iterSlot body (evalStmtStepBound linkTable body) (base + 1) k envNext stB.mem at hsRest_le
+                      rw [hinvB.mem_eq] at hsRest_le
+                      exact hsRest_le
+                    dsimp only [stH4, stH3, stH2, stH1, setSlotReg] at hsBody_le
+                    omega
                   · have hfr := hinvF.frame
                     change FrameMatches numSlots finSt.rsp finSt.stackMem
                       (evalForIter stepEval (base + 1) k envNext stB.mem).1 at hfr
@@ -3836,8 +4223,10 @@ private theorem validateStmt_sound
                 exact (BitVec.eq_of_toNat_eq (by simp)).symm
               have hiter0 : env0 iterSlot = BitVec.ofNat 64 0 := by simp [env0, updateSlot]
               rcases hloop cnt 0 st0 env0 (Nat.zero_add cnt) hrun hst0_pc halign halloc hstack rfl rfl
-                  hfm0 hiter0 hcnt0 hiterSafe with ⟨sLoop, finSt, hexLoop, hinvF⟩
-              exact ⟨2 + sLoop, finSt, ExecCallLink.trans hstepInit hexLoop, hmEnd,
+                  hfm0 hiter0 hcnt0 hiterSafe with ⟨sLoop, finSt, hexLoop, hsLoop_le, hinvF⟩
+              exact ⟨2 + sLoop, finSt, ExecCallLink.trans hstepInit hexLoop,
+                by simp only [evalStmtStepBound]; exact Nat.add_le_add_left hsLoop_le 2,
+                hmEnd,
                 ⟨hinvF.halted_false, hinvF.pc_eq, hinvF.frame, hinvF.mem_eq,
                  hinvF.rbx_eq, hinvF.rbp_eq, hinvF.r12_eq, hinvF.r13_eq, hinvF.r14_eq, hinvF.r15_eq,
                  hinvF.rsp_eq, hinvF.rsp0_eq, hinvF.depth_eq, hinvF.alloc_eq, hinvF.limit_eq,
@@ -3860,7 +4249,7 @@ private theorem validateStmt_sound
         have hp2 := validateStmt_pc_exact numSlots linkTable s2 cur1 curEnd rest1 restEnd pc1 pcEnd hv
         omega
       rcases ih1 curStart cur1 restStart rest1 pcStart pc1 st env hm hv1 (by omega) hrun hpc halign halloc hst1_lim hf hs1 with
-        ⟨steps1, st1, hex1, hm1, hinv1⟩
+        ⟨steps1, st1, hex1, hsteps1_le, hm1, hinv1⟩
       have hst2_lim : st1.stackDepth + maxCalleeCallStack linkTable s2 ≤ st1.stackLimit := by
         rw [hinv1.depth_eq, hinv1.limit_eq]
         exact Nat.le_trans (Nat.add_le_add_left (Nat.le_max_right _ _) _) hstack
@@ -3871,8 +4260,8 @@ private theorem validateStmt_sound
         rw [hinv1.readable_eq, hinv1.writable_eq, hinv1.mem_eq]; exact hs2
       rcases ih2 cur1 curEnd rest1 restEnd pc1 pcEnd st1 (evalScalarCallStmt linkTable s1 env st.mem).1 hm1 hv hpcEnd_lt
           hinv1.halted_false hinv1.pc_eq halign1 halloc1 hst2_lim hinv1.frame hs2' with
-        ⟨steps2, st2, hex2, hm2, hinv2⟩
-      refine ⟨steps1 + steps2, st2, ExecCallLink.trans hex1 hex2, hm2,
+        ⟨steps2, st2, hex2, hsteps2_le, hm2, hinv2⟩
+      refine ⟨steps1 + steps2, st2, ExecCallLink.trans hex1 hex2, ?_, hm2,
         ⟨hinv2.halted_false, hinv2.pc_eq, ?_, ?_,
          hinv2.rbx_eq.trans hinv1.rbx_eq, hinv2.rbp_eq.trans hinv1.rbp_eq,
          hinv2.r12_eq.trans hinv1.r12_eq, hinv2.r13_eq.trans hinv1.r13_eq,
@@ -3882,6 +4271,9 @@ private theorem validateStmt_sound
          hinv2.limit_eq.trans hinv1.limit_eq, hinv2.saved_eq.trans hinv1.saved_eq,
          hinv2.readable_eq.trans hinv1.readable_eq, hinv2.writable_eq.trans hinv1.writable_eq,
          hinv2.retPc_eq.trans hinv1.retPc_eq, ?_⟩⟩
+      · simp only [evalStmtStepBound]
+        rw [hinv1.mem_eq] at hsteps2_le
+        omega
       · simpa [evalScalarCallStmt, hinv1.mem_eq] using hinv2.frame
       · simpa [evalScalarCallStmt, hinv1.mem_eq] using hinv2.mem_eq
       · have h1 := hinv1.maxStack_le
@@ -4048,7 +4440,7 @@ theorem validateScalarCallProg_sound
               prog.body cur1 cur2 rest1 rest2 pc1 pc2 stP6 (initSlotEnv init.rdi init.rsi init.rdx init.rcx) hm1 hbody hc2_lt
               rfl hpc_after_pro halignF (by simp [stP6, stP5, stP4, stP3, stP2])
               (by simp only [stP6, stP5, stP4, stP3, stP2, stP1, stP0, initCallLinkState]; unfold staticStackBound at hstack; omega)
-              hfm_init hsafe with ⟨sBody, stB, hexBody, _, hinvB⟩
+              hfm_init hsafe with ⟨sBody, stB, hexBody, hsBody_le, _, hinvB⟩
           -- Execute epilogue: loadSlot retSlot, add rsp, pop rbx, ret
           have hdE1 : decodeCallLinkAt code stB.pc = some (.loadSlot .rax (8 * prog.retSlot), 8) := by
             rw [hinvB.pc_eq]; exact decode_loadSlot hbE1 (by omega)
@@ -4113,7 +4505,9 @@ theorem validateScalarCallProg_sound
             simp only [stE4, stE3, stE2, stE1, setSlotReg, stP6, stP5, stP4, stP3, stP2,
               staticStackBound] at hm ⊢
             exact Nat.le_trans hm (Nat.max_le.mpr ⟨Nat.le_add_right _ _, Nat.le_refl _⟩)
-          refine ⟨6 + (sBody + 4), stE4, hexAll, rfl, hrax_final,
+          refine ⟨6 + (sBody + 4), stE4, hexAll,
+            by simp only [stepBound]; exact Nat.add_le_add_left (Nat.add_le_add_right hsBody_le 4) 6,
+            rfl, hrax_final,
             fun addr => by dsimp only [stE4, stE3, stE2, stE1, setSlotReg]; rw [hinvB.mem_eq]; rfl,
             rfl, hinvB.rbp_eq, hinvB.r12_eq, hinvB.r13_eq, hinvB.r14_eq, hinvB.r15_eq,
             hrsp_final, hinvB.retPc_eq, hmax_final⟩
@@ -4137,8 +4531,4141 @@ theorem static_stack_bound_sound
       post.maxStackUsed ≤ staticStackBound prog linkTable := by
   rcases validateScalarCallProg_sound prog linkTable codeChunks hval init writable
       (staticStackBound prog linkTable) havoc halign (Nat.le_refl _) hsafe with
-    ⟨steps, post, hex, hhalt, _, _, _, _, _, _, _, _, _, _, hmax⟩
+    ⟨steps, post, hex, _, hhalt, _, _, _, _, _, _, _, _, _, _, hmax⟩
   exact ⟨steps, post, hex, hhalt, hmax⟩
+
+/-! ============================================================================
+    SECTION 5B: Concrete Linked-Binary Reflective Validator (`validateLinkedBinary`)
+    ============================================================================ -/
+
+/-- Valid inter-function alignment padding byte (`0x90` NOP or `0xCC` INT3 trap). -/
+@[simp] def isPadByte (b : UInt8) : Bool := (b == 0x90) || (b == 0xCC)
+
+/-- Consume `n` padding bytes (`0x90`/`0xCC`) from a chunked byte stream in strict WHNF. -/
+def consumePadBytes : Nat → List UInt8 → List (List UInt8) → ScanRes
+  | 0, cur, rest => .ok cur rest
+  | n + 1, b :: bs, rest =>
+    if isPadByte b then consumePadBytes n bs rest else .err
+  | n + 1, [], rest =>
+    match popFromRest rest with
+    | .none => .err
+    | .some b bs rs => if isPadByte b then consumePadBytes n bs rs else .err
+
+def consumePadBytesAt (n : Nat) (cur : List UInt8) (rest : List (List UInt8))
+    (pc : Nat) : ScanResPc :=
+  match consumePadBytes n cur rest with
+  | .err => .err
+  | .ok cur' rest' =>
+    let pc' := pc + n
+    if pc' < 2 ^ 31 then .ok cur' rest' pc' else .err
+
+def allPadList : List UInt8 → Bool
+  | [] => true
+  | b :: bs => isPadByte b && allPadList bs
+
+def allPadChunks : List (List UInt8) → Bool
+  | [] => true
+  | ch :: rs => allPadList ch && allPadChunks rs
+
+private theorem consumePadBytes_sound (n : Nat) :
+    ∀ (cur : List UInt8) (rest : List (List UInt8)) (cur' : List UInt8) (rest' : List (List UInt8)),
+      consumePadBytes n cur rest = .ok cur' rest' →
+      ∃ pad : List UInt8, pad.length = n ∧ cur ++ rest.flatten = pad ++ (cur' ++ rest'.flatten) := by
+  induction n with
+  | zero =>
+    intro cur rest cur' rest' h
+    simp only [consumePadBytes, ScanRes.ok.injEq] at h
+    rcases h with ⟨rfl, rfl⟩
+    exact ⟨[], rfl, by simp⟩
+  | succ k ih =>
+    intro cur rest cur' rest' h
+    cases cur with
+    | cons b bs =>
+      simp only [consumePadBytes] at h
+      cases hp : isPadByte b with
+      | false => rw [hp] at h; simp at h
+      | true =>
+        rw [hp] at h; simp only [↓reduceIte] at h
+        rcases ih bs rest cur' rest' h with ⟨pad, hlen, hflat⟩
+        exact ⟨b :: pad, by simp [hlen], by simp only [List.cons_append, hflat]⟩
+    | nil =>
+      simp only [consumePadBytes] at h
+      cases hpop : popFromRest rest with
+      | none => rw [hpop] at h; cases h
+      | some b bs rs =>
+        rw [hpop] at h; dsimp only at h
+        cases hp : isPadByte b with
+        | false => rw [hp] at h; simp at h
+        | true =>
+          rw [hp] at h; simp only [↓reduceIte] at h
+          rcases ih bs rs cur' rest' h with ⟨pad, hlen, hflat⟩
+          have hpop_eq := popFromRest_sound rest b bs rs hpop
+          exact ⟨b :: pad, by simp [hlen], by simp only [List.nil_append, hpop_eq, hflat, List.cons_append]⟩
+
+private theorem cursorMatches_consumePadAt {code : List UInt8}
+    {cur cur' : List UInt8} {rest rest' : List (List UInt8)} {pc pc' n : Nat}
+    (hm : CursorMatches code cur rest pc)
+    (hcon : consumePadBytesAt n cur rest pc = .ok cur' rest' pc') :
+    CursorMatches code cur' rest' pc' ∧ pc' = pc + n ∧ pc' < 2 ^ 31 := by
+  rcases hm with ⟨hdrop, hle⟩
+  unfold consumePadBytesAt at hcon
+  cases hc : consumePadBytes n cur rest with
+  | err => rw [hc] at hcon; cases hcon
+  | ok c1 r1 =>
+    rw [hc] at hcon; dsimp only at hcon
+    split at hcon
+    · rename_i hlt
+      simp only [ScanResPc.ok.injEq] at hcon
+      rcases hcon with ⟨rfl, rfl, rfl⟩
+      rcases consumePadBytes_sound n cur rest c1 r1 hc with ⟨pad, hlen, hflat⟩
+      have hdrop_eq : code.drop pc = pad ++ (c1 ++ r1.flatten) := by rw [hdrop, hflat]
+      have hdrop' : code.drop (pc + n) = c1 ++ r1.flatten := by
+        have hd := congrArg (List.drop n) hdrop_eq
+        rw [List.drop_drop, ← hlen, List.drop_left] at hd
+        rw [← hlen]; exact hd
+      have hle' : pc + n ≤ code.length := by
+        have hlen_d := congrArg List.length hdrop_eq
+        simp only [List.length_drop, List.length_append, hlen] at hlen_d
+        omega
+      exact ⟨⟨hdrop', hle'⟩, rfl, hlt⟩
+    · cases hcon
+
+/-- 4-byte-at-a-time purely structural fast byte stream matcher accumulating `pc` directly
+(ZERO `List.length`, ZERO `WellFounded.fix`, 4x shallower `nanoda_bin` stack!). -/
+def consumeBytesFastPc : List UInt8 → List UInt8 → List (List UInt8) → Nat → ScanResPc
+  | [], cur, rest, pc => if pc < 2 ^ 31 then .ok cur rest pc else .err
+  | e0 :: e1 :: e2 :: e3 :: es, cur, rest, pc =>
+    match cur with
+    | b0 :: b1 :: b2 :: b3 :: bs =>
+      if b0 == e0 then if b1 == e1 then if b2 == e2 then if b3 == e3 then
+        consumeBytesFastPc es bs rest (pc + 4)
+      else .err else .err else .err else .err
+    | b0 :: bs =>
+      if b0 == e0 then consumeBytesFastPc (e1 :: e2 :: e3 :: es) bs rest (pc + 1) else .err
+    | [] =>
+      match popFromRest rest with
+      | .none => .err
+      | .some b0 bs rs =>
+        if b0 == e0 then consumeBytesFastPc (e1 :: e2 :: e3 :: es) bs rs (pc + 1) else .err
+  | [e0], cur, rest, pc =>
+    match cur with
+    | b0 :: bs => if b0 == e0 then consumeBytesFastPc [] bs rest (pc + 1) else .err
+    | [] =>
+      match popFromRest rest with
+      | .none => .err
+      | .some b0 bs rs => if b0 == e0 then consumeBytesFastPc [] bs rs (pc + 1) else .err
+  | [e0, e1], cur, rest, pc =>
+    match cur with
+    | b0 :: bs => if b0 == e0 then consumeBytesFastPc [e1] bs rest (pc + 1) else .err
+    | [] =>
+      match popFromRest rest with
+      | .none => .err
+      | .some b0 bs rs => if b0 == e0 then consumeBytesFastPc [e1] bs rs (pc + 1) else .err
+  | [e0, e1, e2], cur, rest, pc =>
+    match cur with
+    | b0 :: bs => if b0 == e0 then consumeBytesFastPc [e1, e2] bs rest (pc + 1) else .err
+    | [] =>
+      match popFromRest rest with
+      | .none => .err
+      | .some b0 bs rs => if b0 == e0 then consumeBytesFastPc [e1, e2] bs rs (pc + 1) else .err
+
+private theorem consumeBytesAt_cons_match {e b : UInt8} {es bs : List UInt8}
+    {rest : List (List UInt8)} {pc : Nat} :
+    consumeBytesAt (e :: es) (b :: bs) rest pc =
+      if b == e then consumeBytesAt es bs rest (pc + 1) else .err := by
+  unfold consumeBytesAt
+  conv => lhs; rw [consumeBytes]
+  cases h : (b == e) with
+  | false => rfl
+  | true =>
+    simp only [↓reduceIte, List.length_cons]
+    have hadd : pc + (es.length + 1) = (pc + 1) + es.length := by omega
+    rw [hadd]
+
+private theorem consumeBytesAt_cons_nil {e : UInt8} {es : List UInt8}
+    {rest : List (List UInt8)} {pc : Nat} :
+    consumeBytesAt (e :: es) [] rest pc =
+      match popFromRest rest with
+      | .none => .err
+      | .some b bs rs => if b == e then consumeBytesAt es bs rs (pc + 1) else .err := by
+  unfold consumeBytesAt
+  conv => lhs; rw [consumeBytes]
+  cases popFromRest rest with
+  | none => rfl
+  | some b bs rs =>
+    dsimp only
+    cases h : (b == e) with
+    | false => rfl
+    | true =>
+      simp only [↓reduceIte, List.length_cons]
+      have hadd : pc + (es.length + 1) = (pc + 1) + es.length := by omega
+      rw [hadd]
+
+private theorem consumeBytesFastPc_eq_consumeBytesAt :
+    ∀ (expected cur : List UInt8) (rest : List (List UInt8)) (pc : Nat),
+      consumeBytesFastPc expected cur rest pc = consumeBytesAt expected cur rest pc
+  | [], cur, rest, pc => by simp [consumeBytesFastPc, consumeBytesAt, consumeBytes]
+  | [e0], cur, rest, pc => by
+    unfold consumeBytesFastPc
+    cases cur with
+    | nil =>
+      dsimp only; rw [consumeBytesAt_cons_nil]; cases popFromRest rest with
+      | none => rfl
+      | some b bs rs => dsimp only; cases (b == e0) <;> first | rfl | exact consumeBytesFastPc_eq_consumeBytesAt [] bs rs (pc + 1)
+    | cons b bs =>
+      dsimp only; rw [consumeBytesAt_cons_match]; cases (b == e0) <;> first | rfl | exact consumeBytesFastPc_eq_consumeBytesAt [] bs rest (pc + 1)
+  | [e0, e1], cur, rest, pc => by
+    unfold consumeBytesFastPc
+    cases cur with
+    | nil =>
+      dsimp only; rw [consumeBytesAt_cons_nil]; cases popFromRest rest with
+      | none => rfl
+      | some b bs rs => dsimp only; cases (b == e0) <;> first | rfl | exact consumeBytesFastPc_eq_consumeBytesAt [e1] bs rs (pc + 1)
+    | cons b bs =>
+      dsimp only; rw [consumeBytesAt_cons_match]; cases (b == e0) <;> first | rfl | exact consumeBytesFastPc_eq_consumeBytesAt [e1] bs rest (pc + 1)
+  | [e0, e1, e2], cur, rest, pc => by
+    unfold consumeBytesFastPc
+    cases cur with
+    | nil =>
+      dsimp only; rw [consumeBytesAt_cons_nil]; cases popFromRest rest with
+      | none => rfl
+      | some b bs rs => dsimp only; cases (b == e0) <;> first | rfl | exact consumeBytesFastPc_eq_consumeBytesAt [e1, e2] bs rs (pc + 1)
+    | cons b bs =>
+      dsimp only; rw [consumeBytesAt_cons_match]; cases (b == e0) <;> first | rfl | exact consumeBytesFastPc_eq_consumeBytesAt [e1, e2] bs rest (pc + 1)
+  | e0 :: e1 :: e2 :: e3 :: es, cur, rest, pc => by
+    unfold consumeBytesFastPc
+    match cur with
+    | [] =>
+      dsimp only; rw [consumeBytesAt_cons_nil]; cases popFromRest rest with
+      | none => rfl
+      | some b bs rs => dsimp only; cases (b == e0) <;> first | rfl | exact consumeBytesFastPc_eq_consumeBytesAt (e1 :: e2 :: e3 :: es) bs rs (pc + 1)
+    | [b0] =>
+      dsimp only; rw [consumeBytesAt_cons_match]; cases (b0 == e0) <;> first | rfl | exact consumeBytesFastPc_eq_consumeBytesAt (e1 :: e2 :: e3 :: es) [] rest (pc + 1)
+    | [b0, b1] =>
+      dsimp only; rw [consumeBytesAt_cons_match]; cases (b0 == e0) <;> first | rfl | exact consumeBytesFastPc_eq_consumeBytesAt (e1 :: e2 :: e3 :: es) [b1] rest (pc + 1)
+    | [b0, b1, b2] =>
+      dsimp only; rw [consumeBytesAt_cons_match]; cases (b0 == e0) <;> first | rfl | exact consumeBytesFastPc_eq_consumeBytesAt (e1 :: e2 :: e3 :: es) [b1, b2] rest (pc + 1)
+    | b0 :: b1 :: b2 :: b3 :: bs =>
+      dsimp only
+      rw [consumeBytesAt_cons_match]; cases (b0 == e0); · rfl
+      simp only [↓reduceIte]; rw [consumeBytesAt_cons_match]; cases (b1 == e1); · rfl
+      simp only [↓reduceIte]; rw [consumeBytesAt_cons_match]; cases (b2 == e2); · rfl
+      simp only [↓reduceIte]; rw [consumeBytesAt_cons_match]; cases (b3 == e3); · rfl
+      simp only [↓reduceIte]
+      have h4 : pc + 4 = pc + 1 + 1 + 1 + 1 := by omega
+      rw [h4]
+      exact consumeBytesFastPc_eq_consumeBytesAt es bs rest _
+
+/-- Stream-validate all linked callees in strictly non-overlapping ascending `targetOff` order,
+requiring valid `0x90`/`0xCC` padding between caller/callees and exact `lc.calleeBytes` at `lc.targetOff`,
+plus optional trailing `0x90`/`0xCC` padding to the end of `linkedImageChunks`. -/
+def validateCalleesStream :
+    List LinkedCallee → List UInt8 → List (List UInt8) → Nat → Bool
+  | [], cur, rest, _ => allPadList cur && allPadChunks rest
+  | lc :: lcs, cur, rest, pc =>
+    if pc ≤ lc.targetOff then
+      match consumePadBytesAt (lc.targetOff - pc) cur rest pc with
+      | .err => false
+      | .ok cur1 rest1 pc1 =>
+        match consumeBytesFastPc lc.calleeBytes cur1 rest1 pc1 with
+        | .err => false
+        | .ok cur2 rest2 pc2 => validateCalleesStream lcs cur2 rest2 pc2
+    else false
+
+private theorem validateCalleesStream_sound {linkedImage : List UInt8} :
+    ∀ (callees : List LinkedCallee) (cur : List UInt8) (rest : List (List UInt8)) (pc : Nat),
+      CursorMatches linkedImage cur rest pc →
+      validateCalleesStream callees cur rest pc = true →
+      ∀ lc ∈ callees, hasBytesAt linkedImage lc.targetOff lc.calleeBytes := by
+  intro callees
+  induction callees with
+  | nil => intro _ _ _ _ _ lc hmem; cases hmem
+  | cons lc lcs ih =>
+    intro cur rest pc hm hval lc' hmem
+    simp only [validateCalleesStream] at hval
+    split at hval
+    · rename_i hle
+      cases hpad : consumePadBytesAt (lc.targetOff - pc) cur rest pc with
+      | err => rw [hpad] at hval; simp at hval
+      | ok cur1 rest1 pc1 =>
+        rw [hpad] at hval; dsimp only at hval
+        cases hcb : consumeBytesFastPc lc.calleeBytes cur1 rest1 pc1 with
+        | err => rw [hcb] at hval; simp at hval
+        | ok cur2 rest2 pc2 =>
+          rw [hcb] at hval
+          rw [consumeBytesFastPc_eq_consumeBytesAt] at hcb
+          rcases cursorMatches_consumePadAt hm hpad with ⟨hm1, hpc1, _⟩
+          have hpc1_eq : pc1 = lc.targetOff := by omega
+          rcases cursorMatches_consumeAt hm1 hcb with ⟨hbytes, hm2, _, _⟩
+          rw [hpc1_eq] at hbytes
+          rcases List.mem_cons.mp hmem with rfl | hrest
+          · exact hbytes
+          · exact ih cur2 rest2 pc2 hm2 hval lc' hrest
+    · exact Bool.noConfusion hval
+
+/-- Single-pass prefix validator for a caller inside a larger `linkedImageChunks` stream. -/
+def validateCallerPrefix (prog : ScalarCallProg) (linkTable : List LinkEntry)
+    (codeChunks : List (List UInt8)) : ScanResPc :=
+  if 4 ≤ prog.numSlots &&
+     prog.retSlot < prog.numSlots &&
+     prog.frameBytes % 16 == 0 &&
+     8 * prog.numSlots ≤ prog.frameBytes &&
+     prog.frameBytes < 2 ^ 31 &&
+     linkTableWellFormed linkTable then
+    match consumeBytesAt (prologueBytes prog.frameBytes) [] codeChunks 0 with
+    | .ok cur1 rest1 pc1 =>
+      match validateStmt prog.numSlots linkTable prog.body cur1 rest1 pc1 with
+      | .ok cur2 rest2 pc2 =>
+        consumeBytesAt (epilogueBytes prog.retSlot prog.frameBytes) cur2 rest2 pc2
+      | .err => .err
+    | .err => .err
+  else .err
+
+private theorem validateCallArgs_unique_bytes {codeA codeB : List UInt8} {numSlots : Nat} :
+    ∀ (regs : List SlotReg) (args : List Nat)
+      (cA cA' cB cB' : List UInt8) (rA rA' rB rB' : List (List UInt8)) (pc pcA' pcB' : Nat),
+      CursorMatches codeA cA rA pc →
+      CursorMatches codeB cB rB pc →
+      validateCallArgs numSlots regs args cA rA pc = .ok cA' rA' pcA' →
+      validateCallArgs numSlots regs args cB rB pc = .ok cB' rB' pcB' →
+      pcA' = pcB' ∧ ∃ bs : List UInt8, bs.length = pcA' - pc ∧
+        hasBytesAt codeA pc bs ∧ hasBytesAt codeB pc bs := by
+  intro regs
+  induction regs with
+  | nil =>
+    intro args cA cA' cB cB' rA rA' rB rB' pc pcA' pcB' _ _ hA hB
+    cases args with
+    | nil =>
+      simp only [validateCallArgs, ScanResPc.ok.injEq] at hA hB
+      rcases hA with ⟨_, _, rfl⟩; rcases hB with ⟨_, _, rfl⟩
+      exact ⟨rfl, [], by simp, hasBytesAt_nil _ _, hasBytesAt_nil _ _⟩
+    | cons _ _ => simp [validateCallArgs] at hA
+  | cons r rs ih =>
+    intro args cA cA' cB cB' rA rA' rB rB' pc pcA' pcB' hmA hmB hA hB
+    cases args with
+    | nil =>
+      simp only [validateCallArgs, ScanResPc.ok.injEq] at hA hB
+      rcases hA with ⟨_, _, rfl⟩; rcases hB with ⟨_, _, rfl⟩
+      exact ⟨rfl, [], by simp, hasBytesAt_nil _ _, hasBytesAt_nil _ _⟩
+    | cons s ss =>
+      simp only [validateCallArgs] at hA hB
+      split at hA
+      · rename_i hs
+        simp only [hs, ↓reduceIte] at hB
+        cases hcA : consumeBytesAt (loadSlotBytes r s) cA rA pc with
+        | err => rw [hcA] at hA; cases hA
+        | ok cA1 rA1 pcA1 =>
+          rw [hcA] at hA
+          cases hcB : consumeBytesAt (loadSlotBytes r s) cB rB pc with
+          | err => rw [hcB] at hB; cases hB
+          | ok cB1 rB1 pcB1 =>
+            rw [hcB] at hB
+            rcases cursorMatches_consumeAt hmA hcA with ⟨hbA1, hmA1, hpcA1, _⟩
+            rcases cursorMatches_consumeAt hmB hcB with ⟨hbB1, hmB1, hpcB1, _⟩
+            have hpc1_eq : pcA1 = pcB1 := by rw [hpcA1, hpcB1]
+            subst hpc1_eq
+            rcases ih ss cA1 cA' cB1 cB' rA1 rA' rB1 rB' pcA1 pcA' pcB' hmA1 hmB1 hA hB with
+              ⟨hpc_eq, bs2, hbs2_len, hbA2, hbB2⟩
+            refine ⟨hpc_eq, loadSlotBytes r s ++ bs2, ?_,
+              hasBytesAt_append.mpr ⟨hbA1, by rw [← hpcA1]; exact hbA2⟩,
+              hasBytesAt_append.mpr ⟨hbB1, by rw [← hpcB1]; exact hbB2⟩⟩
+            have hge : pcA1 ≤ pcA' := by
+              have := validateCallArgs_pc numSlots rs ss cA1 cA' rA1 rA' pcA1 pcA' hA; omega
+            simp only [List.length_append, hbs2_len, hpcA1]; omega
+      · cases hA
+
+private theorem validateStmt_unique_bytes {codeA codeB : List UInt8} {numSlots : Nat}
+    {linkTable : List LinkEntry} :
+    ∀ (stmt : ScalarCallStmt)
+      (cA cA' cB cB' : List UInt8) (rA rA' rB rB' : List (List UInt8)) (pc pcA' pcB' : Nat),
+      CursorMatches codeA cA rA pc →
+      CursorMatches codeB cB rB pc →
+      validateStmt numSlots linkTable stmt cA rA pc = .ok cA' rA' pcA' →
+      validateStmt numSlots linkTable stmt cB rB pc = .ok cB' rB' pcB' →
+      pcA' = pcB' ∧ ∃ bs : List UInt8, bs.length = pcA' - pc ∧
+        hasBytesAt codeA pc bs ∧ hasBytesAt codeB pc bs := by
+  intro stmt
+  induction stmt with
+  | nop =>
+    intro cA cA' cB cB' rA rA' rB rB' pc pcA' pcB' _ _ hA hB
+    simp only [validateStmt, ScanResPc.ok.injEq] at hA hB
+    rcases hA with ⟨_, _, rfl⟩; rcases hB with ⟨_, _, rfl⟩
+    exact ⟨rfl, [], by simp, hasBytesAt_nil _ _, hasBytesAt_nil _ _⟩
+  | setConst dst imm =>
+    intro cA cA' cB cB' rA rA' rB rB' pc pcA' pcB' hmA hmB hA hB
+    simp only [validateStmt] at hA hB
+    split at hA
+    · rename_i hc; simp only [hc, ↓reduceIte] at hB
+      rcases cursorMatches_consumeAt hmA hA with ⟨hbA, _, hpcA, _⟩
+      rcases cursorMatches_consumeAt hmB hB with ⟨hbB, _, hpcB, _⟩
+      exact ⟨by omega, _, by omega, hbA, hbB⟩
+    · cases hA
+  | copy dst src =>
+    intro cA cA' cB cB' rA rA' rB rB' pc pcA' pcB' hmA hmB hA hB
+    simp only [validateStmt] at hA hB
+    split at hA
+    · rename_i hc; simp only [hc, ↓reduceIte] at hB
+      rcases cursorMatches_consumeAt hmA hA with ⟨hbA, _, hpcA, _⟩
+      rcases cursorMatches_consumeAt hmB hB with ⟨hbB, _, hpcB, _⟩
+      exact ⟨by omega, _, by omega, hbA, hbB⟩
+    · cases hA
+  | binOp op dst lhs rhs =>
+    intro cA cA' cB cB' rA rA' rB rB' pc pcA' pcB' hmA hmB hA hB
+    simp only [validateStmt] at hA hB
+    split at hA
+    · rename_i hc; simp only [hc, ↓reduceIte] at hB
+      rcases cursorMatches_consumeAt hmA hA with ⟨hbA, _, hpcA, _⟩
+      rcases cursorMatches_consumeAt hmB hB with ⟨hbB, _, hpcB, _⟩
+      exact ⟨by omega, _, by omega, hbA, hbB⟩
+    · cases hA
+  | load w dst base idx =>
+    intro cA cA' cB cB' rA rA' rB rB' pc pcA' pcB' hmA hmB hA hB
+    simp only [validateStmt] at hA hB
+    split at hA
+    · rename_i hc; simp only [hc, ↓reduceIte] at hB
+      rcases cursorMatches_consumeAt hmA hA with ⟨hbA, _, hpcA, _⟩
+      rcases cursorMatches_consumeAt hmB hB with ⟨hbB, _, hpcB, _⟩
+      exact ⟨by omega, _, by omega, hbA, hbB⟩
+    · cases hA
+  | call dst calleeIdx calleeHash args =>
+    intro cA cA' cB cB' rA rA' rB rB' pc pcA' pcB' hmA hmB hA hB
+    simp only [validateStmt] at hA hB
+    split at hA
+    · rename_i hc; simp only [hc, ↓reduceIte] at hB
+      cases hget : linkTable[calleeIdx]? with
+      | none => rw [hget] at hA; simp at hA
+      | some e =>
+        rw [hget] at hA hB; simp only at hA hB
+        split at hA
+        · rename_i hhc; simp only [hhc, ↓reduceIte] at hB
+          cases hmaA : validateCallArgs numSlots callArgRegs args cA rA pc with
+          | err => rw [hmaA] at hA; simp at hA
+          | ok cA1 rA1 pcA1 =>
+            rw [hmaA] at hA; dsimp only at hA
+            cases hmaB : validateCallArgs numSlots callArgRegs args cB rB pc with
+            | err => rw [hmaB] at hB; simp at hB
+            | ok cB1 rB1 pcB1 =>
+              rw [hmaB] at hB; dsimp only at hB
+              rcases validateCallArgs_unique_bytes callArgRegs args cA cA1 cB cB1 rA rA1 rB rB1 pc pcA1 pcB1 hmA hmB hmaA hmaB with
+                ⟨hpc1_eq, bs1, hbs1_len, hbA1, hbB1⟩
+              subst hpc1_eq
+              have hmA1 : CursorMatches codeA cA1 rA1 pcA1 := by
+                have aux : ∀ regs as c0 c0' r0 r0' p0 p0', CursorMatches codeA c0 r0 p0 →
+                    validateCallArgs numSlots regs as c0 r0 p0 = .ok c0' r0' p0' → CursorMatches codeA c0' r0' p0' := by
+                  intro regs; induction regs with
+                  | nil => intro as c0 c0' r0 r0' p0 p0' hm0 h0; cases as <;> simp_all [validateCallArgs]
+                  | cons r rs ih =>
+                    intro as c0 c0' r0 r0' p0 p0' hm0 h0
+                    cases as with
+                    | nil => simp only [validateCallArgs, ScanResPc.ok.injEq] at h0; rcases h0 with ⟨rfl, rfl, rfl⟩; exact hm0
+                    | cons s ss =>
+                      simp only [validateCallArgs] at h0; split at h0
+                      · cases hc0 : consumeBytesAt _ c0 r0 p0 with
+                        | err => rw [hc0] at h0; simp at h0
+                        | ok cm rm pm => rw [hc0] at h0; exact ih ss cm c0' rm r0' pm p0' (cursorMatches_consumeAt hm0 hc0).2.1 h0
+                      · cases h0
+                exact aux callArgRegs args cA cA1 rA rA1 pc pcA1 hmA hmaA
+              have hmB1 : CursorMatches codeB cB1 rB1 pcA1 := by
+                have aux : ∀ regs as c0 c0' r0 r0' p0 p0', CursorMatches codeB c0 r0 p0 →
+                    validateCallArgs numSlots regs as c0 r0 p0 = .ok c0' r0' p0' → CursorMatches codeB c0' r0' p0' := by
+                  intro regs; induction regs with
+                  | nil => intro as c0 c0' r0 r0' p0 p0' hm0 h0; cases as <;> simp_all [validateCallArgs]
+                  | cons r rs ih =>
+                    intro as c0 c0' r0 r0' p0 p0' hm0 h0
+                    cases as with
+                    | nil => simp only [validateCallArgs, ScanResPc.ok.injEq] at h0; rcases h0 with ⟨rfl, rfl, rfl⟩; exact hm0
+                    | cons s ss =>
+                      simp only [validateCallArgs] at h0; split at h0
+                      · cases hc0 : consumeBytesAt _ c0 r0 p0 with
+                        | err => rw [hc0] at h0; simp at h0
+                        | ok cm rm pm => rw [hc0] at h0; exact ih ss cm c0' rm r0' pm p0' (cursorMatches_consumeAt hm0 hc0).2.1 h0
+                      · cases h0
+                exact aux callArgRegs args cB cB1 rB rB1 pc pcA1 hmB hmaB
+              split at hA
+              · rename_i hlt; simp only [hlt, ↓reduceIte] at hB
+                rcases cursorMatches_consumeAt hmA1 hA with ⟨hbA2, _, hpcA2, _⟩
+                rcases cursorMatches_consumeAt hmB1 hB with ⟨hbB2, _, hpcB2, _⟩
+                have hpc1_ge : pc ≤ pcA1 := by
+                  have := validateCallArgs_pc numSlots callArgRegs args cA cA1 rA rA1 pc pcA1 hmaA; omega
+                refine ⟨by omega, bs1 ++ ([0xe8] ++ i32le ((e.targetOff : Int) - ((pcA1 + 5 : Nat) : Int)) ++ storeSlotBytes .rax dst), ?_,
+                  hasBytesAt_append.mpr ⟨hbA1, by rw [hbs1_len, Nat.add_sub_cancel' hpc1_ge]; exact hbA2⟩,
+                  hasBytesAt_append.mpr ⟨hbB1, by rw [hbs1_len, Nat.add_sub_cancel' hpc1_ge]; exact hbB2⟩⟩
+                simp only [List.length_append, hbs1_len, hpcA2]; omega
+              · cases hA
+        · cases hA
+    · cases hA
+  | ifNz cond t e iht ihe =>
+    intro cA cA' cB cB' rA rA' rB rB' pc pcA' pcB' hmA hmB hA hB
+    simp only [validateStmt] at hA hB
+    split at hA
+    · rename_i hcond; simp only [hcond, ↓reduceIte] at hB
+      split at hA
+      · rename_i hlen; simp only [hlen, ↓reduceIte] at hB
+        cases h1A : consumeBytesAt _ cA rA pc with
+        | err => rw [h1A] at hA; simp at hA
+        | ok cA1 rA1 pcA1 =>
+          rw [h1A] at hA; dsimp only at hA
+          cases h1B : consumeBytesAt _ cB rB pc with
+          | err => rw [h1B] at hB; simp at hB
+          | ok cB1 rB1 pcB1 =>
+            rw [h1B] at hB; dsimp only at hB
+            rcases cursorMatches_consumeAt hmA h1A with ⟨hbA1, hmA1, hpcA1, _⟩
+            rcases cursorMatches_consumeAt hmB h1B with ⟨hbB1, hmB1, hpcB1, _⟩
+            have h1eq : pcA1 = pcB1 := by omega
+            subst h1eq
+            cases h2A : validateStmt numSlots linkTable t cA1 rA1 pcA1 with
+            | err => rw [h2A] at hA; simp at hA
+            | ok cA2 rA2 pcA2 =>
+              rw [h2A] at hA; dsimp only at hA
+              cases h2B : validateStmt numSlots linkTable t cB1 rB1 pcA1 with
+              | err => rw [h2B] at hB; simp at hB
+              | ok cB2 rB2 pcB2 =>
+                rw [h2B] at hB; dsimp only at hB
+                rcases iht cA1 cA2 cB1 cB2 rA1 rA2 rB1 rB2 pcA1 pcA2 pcB2 hmA1 hmB1 h2A h2B with
+                  ⟨h2eq, bs2, hbs2_len, hbA2, hbB2⟩
+                subst h2eq
+                have hmA2 := validateStmt_cursor_mono t cA1 cA2 rA1 rA2 pcA1 pcA2 hmA1 h2A
+                have hmB2 := validateStmt_cursor_mono t cB1 cB2 rB1 rB2 pcA1 pcA2 hmB1 h2B
+                split at hA
+                · rename_i hc2; simp only [hc2, ↓reduceIte] at hB
+                  cases h3A : consumeBytesAt _ cA2 rA2 pcA2 with
+                  | err => rw [h3A] at hA; simp at hA
+                  | ok cA3 rA3 pcA3 =>
+                    rw [h3A] at hA; dsimp only at hA
+                    cases h3B : consumeBytesAt _ cB2 rB2 pcA2 with
+                    | err => rw [h3B] at hB; simp at hB
+                    | ok cB3 rB3 pcB3 =>
+                      rw [h3B] at hB; dsimp only at hB
+                      rcases cursorMatches_consumeAt hmA2 h3A with ⟨hbA3, hmA3, hpcA3, _⟩
+                      rcases cursorMatches_consumeAt hmB2 h3B with ⟨hbB3, hmB3, hpcB3, _⟩
+                      have h3eq : pcA3 = pcB3 := by omega
+                      subst h3eq
+                      cases h4A : validateStmt numSlots linkTable e cA3 rA3 pcA3 with
+                      | err => rw [h4A] at hA; simp at hA
+                      | ok cA4 rA4 pcA4 =>
+                        rw [h4A] at hA; dsimp only at hA
+                        cases h4B : validateStmt numSlots linkTable e cB3 rB3 pcA3 with
+                        | err => rw [h4B] at hB; simp at hB
+                        | ok cB4 rB4 pcB4 =>
+                          rw [h4B] at hB; dsimp only at hB
+                          rcases ihe cA3 cA4 cB3 cB4 rA3 rA4 rB3 rB4 pcA3 pcA4 pcB4 hmA3 hmB3 h4A h4B with
+                            ⟨h4eq, bs4, hbs4_len, hbA4, hbB4⟩
+                          subst h4eq
+                          split at hA
+                          · rename_i hc4; simp only [hc4, ↓reduceIte] at hB
+                            simp only [ScanResPc.ok.injEq] at hA hB
+                            rcases hA with ⟨_, _, rfl⟩; rcases hB with ⟨_, _, rfl⟩
+                            have hge2 : pcA1 ≤ pcA2 := by
+                              have := validateStmt_pc_exact numSlots linkTable t cA1 cA2 rA1 rA2 pcA1 pcA2 h2A; omega
+                            have hge4 : pcA3 ≤ pcA4 := by
+                              have := validateStmt_pc_exact numSlots linkTable e cA3 cA4 rA3 rA4 pcA3 pcA4 h4A; omega
+                            let bs := (loadSlotBytes .rax cond ++ [0x48, 0x85, 0xc0, 0x0f, 0x84] ++ i32le (stmtByteLen t + 5 : Nat)) ++
+                                      (bs2 ++ (([0xe9] ++ i32le (stmtByteLen e : Nat)) ++ bs4))
+                            refine ⟨rfl, bs, ?_, ?_, ?_⟩
+                            · simp only [bs, List.length_append, hbs2_len, hbs4_len]
+                              have hl1 : (loadSlotBytes .rax cond ++ [0x48, 0x85, 0xc0, 0x0f, 0x84] ++ i32le (stmtByteLen t + 5 : Nat)).length = 17 := rfl
+                              have hl3 : ([0xe9] ++ i32le (stmtByteLen e : Nat)).length = 5 := rfl
+                              simp only [List.length_append] at hl1 hl3 hpcA1 hpcA3
+                              omega
+                            · apply hasBytesAt_append.mpr; refine ⟨hbA1, ?_⟩
+                              rw [← hpcA1]; apply hasBytesAt_append.mpr; refine ⟨hbA2, ?_⟩
+                              rw [hbs2_len, Nat.add_sub_cancel' hge2]; apply hasBytesAt_append.mpr; refine ⟨hbA3, ?_⟩
+                              rw [← hpcA3]; exact hbA4
+                            · apply hasBytesAt_append.mpr; refine ⟨hbB1, ?_⟩
+                              rw [← hpcB1]; apply hasBytesAt_append.mpr; refine ⟨hbB2, ?_⟩
+                              rw [hbs2_len, Nat.add_sub_cancel' hge2]; apply hasBytesAt_append.mpr; refine ⟨hbB3, ?_⟩
+                              rw [← hpcB3]; exact hbB4
+                          · cases hA
+                · cases hA
+      · cases hA
+    · cases hA
+  | forLoop countSlot iterSlot body ihb =>
+    intro cA cA' cB cB' rA rA' rB rB' pc pcA' pcB' hmA hmB hA hB
+    simp only [validateStmt] at hA hB
+    split at hA
+    · rename_i hc1; simp only [hc1, ↓reduceIte] at hB
+      split at hA
+      · rename_i hc2; simp only [hc2, ↓reduceIte] at hB
+        cases h1A : consumeBytesAt _ cA rA pc with
+        | err => rw [h1A] at hA; simp at hA
+        | ok cA1 rA1 pcA1 =>
+          rw [h1A] at hA; dsimp only at hA
+          cases h1B : consumeBytesAt _ cB rB pc with
+          | err => rw [h1B] at hB; simp at hB
+          | ok cB1 rB1 pcB1 =>
+            rw [h1B] at hB; dsimp only at hB
+            rcases cursorMatches_consumeAt hmA h1A with ⟨hbA1, hmA1, hpcA1, _⟩
+            rcases cursorMatches_consumeAt hmB h1B with ⟨hbB1, hmB1, hpcB1, _⟩
+            have h1eq : pcA1 = pcB1 := by omega
+            subst h1eq
+            cases h2A : validateStmt numSlots linkTable body cA1 rA1 pcA1 with
+            | err => rw [h2A] at hA; simp at hA
+            | ok cA2 rA2 pcA2 =>
+              rw [h2A] at hA; dsimp only at hA
+              cases h2B : validateStmt numSlots linkTable body cB1 rB1 pcA1 with
+              | err => rw [h2B] at hB; simp at hB
+              | ok cB2 rB2 pcB2 =>
+                rw [h2B] at hB; dsimp only at hB
+                rcases ihb cA1 cA2 cB1 cB2 rA1 rA2 rB1 rB2 pcA1 pcA2 pcB2 hmA1 hmB1 h2A h2B with
+                  ⟨h2eq, bs2, hbs2_len, hbA2, hbB2⟩
+                subst h2eq
+                have hmA2 := validateStmt_cursor_mono body cA1 cA2 rA1 rA2 pcA1 pcA2 hmA1 h2A
+                have hmB2 := validateStmt_cursor_mono body cB1 cB2 rB1 rB2 pcA1 pcA2 hmB1 h2B
+                split at hA
+                · rename_i hc3; simp only [hc3, ↓reduceIte] at hB
+                  rcases cursorMatches_consumeAt hmA2 hA with ⟨hbA3, _, hpcA3, _⟩
+                  rcases cursorMatches_consumeAt hmB2 hB with ⟨hbB3, _, hpcB3, _⟩
+                  have hge2 : pcA1 ≤ pcA2 := by
+                    have := validateStmt_pc_exact numSlots linkTable body cA1 cA2 rA1 rA2 pcA1 pcA2 h2A; omega
+                  let hdr := [0x31, 0xc0] ++ storeSlotBytes .rax iterSlot ++
+                             loadSlotBytes .rax iterSlot ++ loadSlotBytes .rcx countSlot ++
+                             [0x48, 0x39, 0xc8, 0x0f, 0x83] ++ i32le (stmtByteLen body + 24 : Nat)
+                  let latch := loadSlotBytes .rax iterSlot ++ [0x48, 0xff, 0xc0] ++
+                               storeSlotBytes .rax iterSlot ++ [0xe9] ++ i32le (-((stmtByteLen body + 49 : Nat) : Int))
+                  refine ⟨by omega, hdr ++ (bs2 ++ latch), ?_, ?_, ?_⟩
+                  · simp only [List.length_append, hbs2_len]
+                    have hl1 : hdr.length = 35 := rfl
+                    have hl3 : latch.length = 24 := rfl
+                    change pcA1 = pc + hdr.length at hpcA1
+                    change pcA' = pcA2 + latch.length at hpcA3
+                    omega
+                  · apply hasBytesAt_append.mpr; refine ⟨hbA1, ?_⟩
+                    rw [← hpcA1]; apply hasBytesAt_append.mpr; refine ⟨hbA2, ?_⟩
+                    rw [hbs2_len, Nat.add_sub_cancel' hge2]; exact hbA3
+                  · apply hasBytesAt_append.mpr; refine ⟨hbB1, ?_⟩
+                    rw [← hpcB1]; apply hasBytesAt_append.mpr; refine ⟨hbB2, ?_⟩
+                    rw [hbs2_len, Nat.add_sub_cancel' hge2]; exact hbB3
+                · cases hA
+      · cases hA
+    · cases hA
+  | pair s1 s2 ih1 ih2 =>
+    intro cA cA' cB cB' rA rA' rB rB' pc pcA' pcB' hmA hmB hA hB
+    simp only [validateStmt] at hA hB
+    cases h1A : validateStmt numSlots linkTable s1 cA rA pc with
+    | err => rw [h1A] at hA; cases hA
+    | ok cA1 rA1 pcA1 =>
+      rw [h1A] at hA
+      cases h1B : validateStmt numSlots linkTable s1 cB rB pc with
+      | err => rw [h1B] at hB; cases hB
+      | ok cB1 rB1 pcB1 =>
+        rw [h1B] at hB
+        rcases ih1 cA cA1 cB cB1 rA rA1 rB rB1 pc pcA1 pcB1 hmA hmB h1A h1B with
+          ⟨h1eq, bs1, hbs1_len, hbA1, hbB1⟩
+        subst h1eq
+        have hmA1 := validateStmt_cursor_mono s1 cA cA1 rA rA1 pc pcA1 hmA h1A
+        have hmB1 := validateStmt_cursor_mono s1 cB cB1 rB rB1 pc pcA1 hmB h1B
+        rcases ih2 cA1 cA' cB1 cB' rA1 rA' rB1 rB' pcA1 pcA' pcB' hmA1 hmB1 hA hB with
+          ⟨h2eq, bs2, hbs2_len, hbA2, hbB2⟩
+        have hge1 : pc ≤ pcA1 := by
+          have := validateStmt_pc_exact numSlots linkTable s1 cA cA1 rA rA1 pc pcA1 h1A; omega
+        have hge2 : pcA1 ≤ pcA' := by
+          have := validateStmt_pc_exact numSlots linkTable s2 cA1 cA' rA1 rA' pcA1 pcA' hA; omega
+        refine ⟨h2eq, bs1 ++ bs2, by simp only [List.length_append, hbs1_len, hbs2_len]; omega,
+          hasBytesAt_append.mpr ⟨hbA1, by rw [hbs1_len, Nat.add_sub_cancel' hge1]; exact hbA2⟩,
+          hasBytesAt_append.mpr ⟨hbB1, by rw [hbs1_len, Nat.add_sub_cancel' hge1]; exact hbB2⟩⟩
+
+/-- **Concrete Linked-Binary Reflective Validator (`validateLinkedBinary`)**:
+Single-pass chunked validator (zero quadratic `++`, `O(log N)` stack depth on 8 MB `nanoda_bin`)
+that simultaneously verifies:
+1. `validateScalarCallProg prog (callees.map LinkedCallee.toLinkEntry) callerChunks = true`
+   (including `linkTableWellFormed`),
+2. `linkedImageChunks.flatten` begins with the exact `callerChunks.flatten` prefix,
+3. Valid alignment padding (`0x90`/`0xCC`) separates caller and callees (and optional trailing pad),
+4. Every `lc ∈ callees` has its exact `lc.calleeBytes` mapped at `lc.targetOff` inside `linkedImageChunks`. -/
+def validateLinkedBinary
+    (prog : ScalarCallProg)
+    (callees : List LinkedCallee)
+    (callerChunks : List (List UInt8))
+    (linkedImageChunks : List (List UInt8)) : Bool :=
+  let linkTable := callees.map LinkedCallee.toLinkEntry
+  if validateScalarCallProg prog linkTable callerChunks then
+    match validateCallerPrefix prog linkTable linkedImageChunks with
+    | .err => false
+    | .ok cur3 rest3 pc3 => validateCalleesStream callees cur3 rest3 pc3
+  else false
+
+private theorem validateLinkedBinary_implies_layout
+    {prog : ScalarCallProg} {callees : List LinkedCallee}
+    {callerChunks linkedImageChunks : List (List UInt8)}
+    (hval : validateLinkedBinary prog callees callerChunks linkedImageChunks = true) :
+    validateScalarCallProg prog (callees.map LinkedCallee.toLinkEntry) callerChunks = true ∧
+    linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true ∧
+    LinkedImageLayout callerChunks.flatten linkedImageChunks.flatten callees := by
+  let linkTable := callees.map LinkedCallee.toLinkEntry
+  unfold validateLinkedBinary at hval
+  dsimp only at hval
+  cases hsc : validateScalarCallProg prog linkTable callerChunks with
+  | false => rw [hsc] at hval; simp at hval
+  | true =>
+    rw [hsc] at hval; simp only [↓reduceIte] at hval
+    cases hpref : validateCallerPrefix prog linkTable linkedImageChunks with
+    | err => rw [hpref] at hval; cases hval
+    | ok cur3B rest3B pc3B =>
+      rw [hpref] at hval
+      -- Unpack `hsc` and `hpref` to establish prefix uniqueness and `CursorMatches`
+      have hsc' := hsc
+      unfold validateScalarCallProg at hsc'
+      unfold validateCallerPrefix at hpref
+      split at hsc'
+      · rename_i hmeta
+        simp only [hmeta, ↓reduceIte] at hpref
+        simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hmeta
+        have hwf : linkTableWellFormed linkTable = true := hmeta.2
+        cases hproA : consumeBytesAt (prologueBytes prog.frameBytes) [] callerChunks 0 with
+        | err => rw [hproA] at hsc'; simp at hsc'
+        | ok cur1A rest1A pc1A =>
+          rw [hproA] at hsc'; dsimp only at hsc'
+          cases hproB : consumeBytesAt (prologueBytes prog.frameBytes) [] linkedImageChunks 0 with
+          | err => rw [hproB] at hpref; simp at hpref
+          | ok cur1B rest1B pc1B =>
+            rw [hproB] at hpref; dsimp only at hpref
+            have hm0A : CursorMatches callerChunks.flatten [] callerChunks 0 := ⟨by simp, Nat.zero_le _⟩
+            have hm0B : CursorMatches linkedImageChunks.flatten [] linkedImageChunks 0 := ⟨by simp, Nat.zero_le _⟩
+            rcases cursorMatches_consumeAt hm0A hproA with ⟨hbProA, hm1A, hpc1A, _⟩
+            rcases cursorMatches_consumeAt hm0B hproB with ⟨hbProB, hm1B, hpc1B, _⟩
+            have hpc1_eq : pc1A = pc1B := by omega
+            subst hpc1_eq
+            cases hbodyA : validateStmt prog.numSlots linkTable prog.body cur1A rest1A pc1A with
+            | err => rw [hbodyA] at hsc'; simp at hsc'
+            | ok cur2A rest2A pc2A =>
+              rw [hbodyA] at hsc'; dsimp only at hsc'
+              cases hbodyB : validateStmt prog.numSlots linkTable prog.body cur1B rest1B pc1A with
+              | err => rw [hbodyB] at hpref; simp at hpref
+              | ok cur2B rest2B pc2B =>
+                rw [hbodyB] at hpref; dsimp only at hpref
+                rcases validateStmt_unique_bytes prog.body cur1A cur2A cur1B cur2B rest1A rest2A rest1B rest2B pc1A pc2A pc2B
+                    hm1A hm1B hbodyA hbodyB with ⟨hpc2_eq, bsBody, hbsBody_len, hbBodyA, hbBodyB⟩
+                subst hpc2_eq
+                have hm2A := validateStmt_cursor_mono prog.body cur1A cur2A rest1A rest2A pc1A pc2A hm1A hbodyA
+                have hm2B := validateStmt_cursor_mono prog.body cur1B cur2B rest1B rest2B pc1A pc2A hm1B hbodyB
+                cases hepiA : consumeBytesAt (epilogueBytes prog.retSlot prog.frameBytes) cur2A rest2A pc2A with
+                | err => rw [hepiA] at hsc'; simp at hsc'
+                | ok cur3A rest3A pc3A =>
+                  rw [hepiA] at hsc'
+                  rcases cursorMatches_consumeAt hm2A hepiA with ⟨hbEpiA, hm3A, hpc3A, hpc3A_lt⟩
+                  rcases cursorMatches_consumeAt hm2B hpref with ⟨hbEpiB, hm3B, hpc3B, _⟩
+                  have hpc3_eq : pc3A = pc3B := by omega
+                  subst hpc3_eq
+                  have hge2 : pc1A ≤ pc2A := by
+                    have := validateStmt_pc_exact prog.numSlots linkTable prog.body cur1A cur2A rest1A rest2A pc1A pc2A hbodyA; omega
+                  let fullBs := prologueBytes prog.frameBytes ++ (bsBody ++ epilogueBytes prog.retSlot prog.frameBytes)
+                  have hfullA : hasBytesAt callerChunks.flatten 0 fullBs := by
+                    apply hasBytesAt_append.mpr; refine ⟨hbProA, ?_⟩
+                    rw [show 0 + (prologueBytes prog.frameBytes).length = pc1A by omega]
+                    apply hasBytesAt_append.mpr; refine ⟨hbBodyA, ?_⟩
+                    rw [hbsBody_len, Nat.add_sub_cancel' hge2]; exact hbEpiA
+                  have hfullB : hasBytesAt linkedImageChunks.flatten 0 fullBs := by
+                    apply hasBytesAt_append.mpr; refine ⟨hbProB, ?_⟩
+                    rw [show 0 + (prologueBytes prog.frameBytes).length = pc1A by omega]
+                    apply hasBytesAt_append.mpr; refine ⟨hbBodyB, ?_⟩
+                    rw [hbsBody_len, Nat.add_sub_cancel' hge2]; exact hbEpiB
+                  have hfull_len : fullBs.length = pc3A := by
+                    simp only [fullBs, List.length_append, hbsBody_len, hpc3A, hpc1A]; omega
+                  have hemptyA : cur3A ++ rest3A.flatten = [] := isEmptyChunks_sound cur3A rest3A hsc'
+                  have hcaller_eq : callerChunks.flatten = fullBs := by
+                    have hd := hfullA
+                    unfold hasBytesAt at hd
+                    rw [List.drop_zero, Nat.zero_add, hfull_len, hm3A.1, hemptyA, List.append_nil] at hd
+                    exact hd
+                  have hlinked_eq : linkedImageChunks.flatten = callerChunks.flatten ++ linkedImageChunks.flatten.drop pc3A := by
+                    have hd := hfullB
+                    unfold hasBytesAt at hd
+                    rw [List.drop_zero, Nat.zero_add, hfull_len, ← hcaller_eq] at hd
+                    exact hd
+                  have hcaller_lt : callerChunks.flatten.length < 2 ^ 31 := by
+                    rw [hcaller_eq, hfull_len]; exact hpc3A_lt
+                  have hcallees_bytes := validateCalleesStream_sound callees cur3B rest3B pc3A hm3B hval
+                  exact ⟨rfl, hwf, hcaller_lt, ⟨linkedImageChunks.flatten.drop pc3A, hlinked_eq⟩, hcallees_bytes⟩
+      · exact Bool.noConfusion hsc'
+
+/-- **Concrete Linked-Binary Reflective Soundness Theorem (`validateLinkedBinary_sound`)**:
+Given `validateLinkedBinary prog callees callerChunks linkedImageChunks = true` (discharged by `rfl`!),
+`∀ lc ∈ callees, CalleeFramePreserving lc.contract`, `StackMemDisjoint`, and `ProgSafe`,
+directly concludes full concrete linked-binary execution (`ExecLinkedBinary linkedImageChunks.flatten`),
+exact instruction budget (`steps ≤ stepBound`), memory frame preservation, ABI callee-saved preservation,
+and exact `staticStackBound` — with ZERO bespoke per-function Lean and ZERO vacuous layout hypotheses! -/
+theorem validateLinkedBinary_sound
+    (prog : ScalarCallProg)
+    (callees : List LinkedCallee)
+    (callerChunks linkedImageChunks : List (List UInt8))
+    (hval : validateLinkedBinary prog callees callerChunks linkedImageChunks = true)
+    (hframes : ∀ lc ∈ callees, CalleeFramePreserving lc.contract)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : staticStackBound prog (callees.map LinkedCallee.toLinkEntry) ≤ stackLimit)
+    (_hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hsafe : ProgSafe prog (callees.map LinkedCallee.toLinkEntry)
+        init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable) :
+    let linkTable := callees.map LinkedCallee.toLinkEntry
+    let spec := evalScalarCallProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∃ (steps : Nat) (post : CallLinkState),
+      ExecLinkedBinary linkedImageChunks.flatten callees steps
+        (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ stepBound prog linkTable init ∧
+      post.halted = true ∧
+      post.rax = spec.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧
+      post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧
+      post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧
+      post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧
+      post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ staticStackBound prog linkTable := by
+  rcases validateLinkedBinary_implies_layout hval with ⟨hsc, hwf, hlayout⟩
+  have hcaller := validateScalarCallProg_sound prog (callees.map LinkedCallee.toLinkEntry) callerChunks hsc
+  exact compositional_call_link_sound prog callees callerChunks.flatten linkedImageChunks.flatten
+    hwf hlayout hcaller hframes init writable stackLimit halign hstack hsafe
+
+/-! ============================================================================
+    SECTION 5C: Reflective Safety Checker (`checkProgSafe` + `checkProgSafe_sound`)
+    ============================================================================ -/
+
+/-- Abstract value tracked per stack slot during `checkProgSafe`. -/
+inductive AbsVal where
+  | top
+  | constVal      (v : BitVec 64)
+  | entryArg      (idx : Nat)
+  | range         (lo hi : Nat)
+  | ptrPlusConst  (baseArg : Nat) (off : Nat)
+  | ptrPlusSlot   (baseArg : Nat) (offSlot : Nat)
+  | tableIdx      (tblIdx : Nat)
+  | tableByteOff  (tblIdx : Nat)
+  | tableEntryPtr (tblIdx : Nat)
+  | tableIndirLen (tblIdx : Nat) (entrySlot : Nat)
+  deriving DecidableEq, Repr
+
+/-- Relational and span-authorization facts tracked during `checkProgSafe`. -/
+inductive AbsFact where
+  | spanSlot       (ptrSlot lenSlot : Nat)
+  | spanConst      (ptrSlot : Nat) (minBytes : Nat)
+  | constLe        (c : Nat) (s : Nat)
+  | slotLeConst    (s : Nat) (c : Nat)
+  | slotLeSlot     (s1 s2 : Nat)
+  | sumConstLeSlot (s1 c s2 : Nat)
+  | sumSlotLeSlot  (s1 s2 s3 : Nat)
+  | eqSlot         (s1 s2 : Nat)
+  | eqSumConst     (dst s c : Nat)
+  | eqDiff         (dst s1 s2 : Nat)
+  deriving DecidableEq, Repr
+
+/-- Abstract state for path-sensitive reflective safety verification. -/
+structure AbsState where
+  memClean   : Bool
+  slots      : List (Nat × AbsVal)
+  facts      : List AbsFact
+  guardTrue  : List (Nat × List AbsFact)
+  guardFalse : List (Nat × List AbsFact)
+  deriving DecidableEq, Repr
+
+def absValMentions (s : Nat) : AbsVal → Bool
+  | .ptrPlusSlot _ offSlot => offSlot == s
+  | .tableIndirLen _ entrySlot => entrySlot == s
+  | _ => false
+
+def absFactMentions (s : Nat) : AbsFact → Bool
+  | .spanSlot p l => p == s || l == s
+  | .spanConst p _ => p == s
+  | .constLe _ k => k == s
+  | .slotLeConst k _ => k == s
+  | .slotLeSlot a b => a == s || b == s
+  | .sumConstLeSlot a _ b => a == s || b == s
+  | .sumSlotLeSlot a b c => a == s || b == s || c == s
+  | .eqSlot a b => a == s || b == s
+  | .eqSumConst d a _ => d == s || a == s
+  | .eqDiff d a b => d == s || a == s || b == s
+
+def addFactUnique (f : AbsFact) (fs : List AbsFact) : List AbsFact :=
+  if fs.contains f then fs else f :: fs
+
+def mergeFacts (src dst : List AbsFact) : List AbsFact :=
+  src.foldl (fun acc f => addFactUnique f acc) dst
+
+def getAbsSlot (st : AbsState) (s : Nat) : AbsVal :=
+  match st.slots.find? (fun p => p.1 == s) with
+  | some p => p.2
+  | none => .top
+
+def getGuardFacts (gs : List (Nat × List AbsFact)) (flag : Nat) : List AbsFact :=
+  match gs.find? (fun p => p.1 == flag) with
+  | some p => p.2
+  | none => []
+
+def setGuardFacts (gs : List (Nat × List AbsFact)) (flag : Nat) (fs : List AbsFact) :
+    List (Nat × List AbsFact) :=
+  let cleaned := gs.filter (fun p => p.1 != flag)
+  if fs.isEmpty then cleaned else (flag, fs) :: cleaned
+
+def invalidateSlot (st : AbsState) (dst : Nat) : AbsState :=
+  { memClean := st.memClean,
+    slots := st.slots.filter (fun p => p.1 != dst && !absValMentions dst p.2),
+    facts := st.facts.filter (fun f => !absFactMentions dst f),
+    guardTrue := (st.guardTrue.filter (fun p => p.1 != dst)).map
+      (fun p => (p.1, p.2.filter (fun f => !absFactMentions dst f))),
+    guardFalse := (st.guardFalse.filter (fun p => p.1 != dst)).map
+      (fun p => (p.1, p.2.filter (fun f => !absFactMentions dst f))) }
+
+def setAbsSlotVal (st : AbsState) (dst : Nat) (v : AbsVal) : AbsState :=
+  let st1 := invalidateSlot st dst
+  match v with
+  | .top => st1
+  | _ => { st1 with slots := (dst, v) :: st1.slots }
+
+def addFacts (st : AbsState) (fs : List AbsFact) : AbsState :=
+  { st with facts := mergeFacts fs st.facts }
+
+def getConstNat (st : AbsState) (s : Nat) : Option Nat :=
+  match getAbsSlot st s with
+  | .constVal v => some v.toNat
+  | _ => none
+
+def getLowerBound (st : AbsState) (s : Nat) : Nat :=
+  let fromSlot := match getAbsSlot st s with
+    | .constVal v => v.toNat
+    | .range lo _ => lo
+    | _ => 0
+  st.facts.foldl (fun acc f =>
+    match f with
+    | .constLe c k => if k == s then Nat.max acc c else acc
+    | _ => acc) fromSlot
+
+def optMinNat : Option Nat → Option Nat → Option Nat
+  | none, b => b
+  | a, none => a
+  | some a, some b => some (Nat.min a b)
+
+def getUpperBound (st : AbsState) (s : Nat) : Option Nat :=
+  let fromSlot := match getAbsSlot st s with
+    | .constVal v => some v.toNat
+    | .range _ hi => some hi
+    | _ => none
+  st.facts.foldl (fun acc f =>
+    match f with
+    | .slotLeConst k c => if k == s then optMinNat acc (some c) else acc
+    | _ => acc) fromSlot
+
+def slotRangeFacts (slots : List (Nat × AbsVal)) : List AbsFact :=
+  slots.foldl (fun acc p =>
+    match p.2 with
+    | .constVal v => addFactUnique (.constLe v.toNat p.1) (addFactUnique (.slotLeConst p.1 v.toNat) acc)
+    | .range lo hi =>
+      let acc1 := if lo == 0 then acc else addFactUnique (.constLe lo p.1) acc
+      addFactUnique (.slotLeConst p.1 hi) acc1
+    | _ => acc) []
+
+/-- Check if `env ptrSlot` has an authorized span covering `[off, off + width)`. -/
+def checkSpanConstCover (st : AbsState) (ptrSlot : Nat) (needBytes : Nat) : Bool :=
+  st.facts.any fun f =>
+    match f with
+    | .spanConst p m => p == ptrSlot && needBytes ≤ m
+    | .spanSlot p l => p == ptrSlot && needBytes ≤ getLowerBound st l
+    | _ => false
+
+def checkLoadSafe (pre : EntryExtentPre) (st : AbsState) (w : LoadWidth) (base idx : Nat) : Bool :=
+  let bw := w.byteWidth
+  let byIdxHi :=
+    match getUpperBound st idx with
+    | none => false
+    | some idxHi =>
+      let need := idxHi + bw
+      if checkSpanConstCover st base need then true
+      else
+        match getAbsSlot st base with
+        | .tableEntryPtr tblIdx =>
+          match pre.readableTables[tblIdx]? with
+          | some t => need ≤ 2 ^ t.strideShift
+          | none => false
+        | .ptrPlusConst bArg off =>
+          st.slots.any fun p =>
+            match p.2 with
+            | .entryArg i => i == bArg && checkSpanConstCover st p.1 (off + need)
+            | _ => false
+        | _ => false
+  if byIdxHi then true
+  else
+    -- Dynamic offset bounded relative to a slice length (`sumConstLeSlot idx c lenS` or `eqSumConst idx sBase cOff`)
+    st.facts.any fun f =>
+      match f with
+      | .spanSlot p lenS =>
+        if p == base then
+          (st.facts.any fun g =>
+            match g with
+            | .sumConstLeSlot s1 c s2 => s1 == idx && s2 == lenS && bw ≤ c
+            | _ => false) ||
+          (st.facts.any fun g =>
+            match g with
+            | .eqSumConst d sBase cOff =>
+              d == idx &&
+              st.facts.any fun h =>
+                match h with
+                | .sumConstLeSlot s1 cLim s2 => s1 == sBase && s2 == lenS && cOff + bw ≤ cLim
+                | _ => false
+            | _ => false)
+        else false
+      | _ => false
+
+def checkSliceArg (st : AbsState) (ptrSlot lenSlot maxLen : Nat) : Bool :=
+  let lenOk := match getUpperBound st lenSlot with
+    | some hi => hi ≤ maxLen
+    | none => false
+  if !lenOk then false
+  else if st.facts.contains (.spanSlot ptrSlot lenSlot) then true
+  else
+    match getUpperBound st lenSlot with
+    | some hi =>
+      if checkSpanConstCover st ptrSlot hi then true
+      else
+        match getAbsSlot st ptrSlot with
+        | .ptrPlusConst bArg off =>
+          st.slots.any fun p =>
+            match p.2 with
+            | .entryArg i =>
+              i == bArg &&
+              st.facts.any fun f =>
+                match f with
+                | .spanSlot bp bl =>
+                  bp == p.1 &&
+                  ((off + hi ≤ getLowerBound st bl) ||
+                   st.facts.any fun g =>
+                     match g with
+                     | .sumConstLeSlot s1 c s2 => s1 == lenSlot && s2 == bl && off ≤ c
+                     | _ => false)
+                | _ => false
+            | _ => false
+        | .ptrPlusSlot bArg offSlot =>
+          st.slots.any fun p =>
+            match p.2 with
+            | .entryArg i =>
+              i == bArg &&
+              st.facts.any fun f =>
+                match f with
+                | .spanSlot bp bl =>
+                  bp == p.1 && st.facts.contains (.sumSlotLeSlot offSlot lenSlot bl)
+                | _ => false
+            | _ => false
+        | _ => false
+    | none => false
+
+def checkCallPre (pre : EntryExtentPre) (st : AbsState) (args : List Nat) (cpre : EntryExtentPre) : Bool :=
+  (args.length ≤ 4) &&
+  cpre.readableConst.all (fun p =>
+    match args[p.1]? with
+    | some s => p.2 < 2 ^ 62 && checkSpanConstCover st s p.2
+    | none => false) &&
+  cpre.writableConst.all (fun p =>
+    match args[p.1]? with
+    | some s =>
+      match getAbsSlot st s with
+      | .entryArg i => pre.writableConst.contains (i, p.2)
+      | _ => false
+    | none => false) &&
+  cpre.readableSlices.all (fun s =>
+    match args[s.1]?, args[s.2.1]? with
+    | some pS, some lS => s.2.2 < 2 ^ 62 && checkSliceArg st pS lS s.2.2
+    | _, _ => false) &&
+  cpre.readableTables.isEmpty &&
+  cpre.argBounds.all (fun b =>
+    match args[b.1]? with
+    | some s =>
+      b.2.1 ≤ getLowerBound st s &&
+      (match getUpperBound st s with | some hi => hi ≤ b.2.2 | none => false)
+    | none => false)
+
+/-- Join two `AbsState`s after `ifNz`, including path-sensitive `flag == 0` guard lifting! -/
+def joinAbsState (stT stE : AbsState) : AbsState :=
+  let clean := stT.memClean && stE.memClean
+  let commonSlots := stT.slots.filter (fun p => getAbsSlot stE p.1 == p.2)
+  let commonFacts := stT.facts.filter (fun f => stE.facts.contains f)
+  let commonGuardsT := stT.guardTrue.map (fun p =>
+    let fsE := getGuardFacts stE.guardTrue p.1
+    (p.1, p.2.filter (fun f => fsE.contains f)))
+  let zeroInT := stT.slots.filterMap (fun p =>
+    if p.2 == .constVal 0#64 && getAbsSlot stE p.1 != .constVal 0#64 then some p.1 else none)
+  let zeroInE := stE.slots.filterMap (fun p =>
+    if p.2 == .constVal 0#64 && getAbsSlot stT p.1 != .constVal 0#64 then some p.1 else none)
+  let liftedFromE :=
+    let diffE := stE.slots.filter (fun p => getAbsSlot stT p.1 != p.2)
+    let baseE := mergeFacts (slotRangeFacts diffE) stE.facts
+    zeroInT.foldl (fun acc flag =>
+      let fs := mergeFacts (getGuardFacts stE.guardTrue flag) baseE
+      let prev := getGuardFacts acc flag
+      setGuardFacts acc flag (mergeFacts fs prev)) commonGuardsT
+  let liftedBoth :=
+    let diffT := stT.slots.filter (fun p => getAbsSlot stE p.1 != p.2)
+    let baseT := mergeFacts (slotRangeFacts diffT) stT.facts
+    zeroInE.foldl (fun acc flag =>
+      let fs := mergeFacts (getGuardFacts stT.guardTrue flag) baseT
+      let prev := getGuardFacts acc flag
+      setGuardFacts acc flag (mergeFacts fs prev)) liftedFromE
+  let commonGuardsF := stT.guardFalse.map (fun p =>
+    let fsE := getGuardFacts stE.guardFalse p.1
+    (p.1, p.2.filter (fun f => fsE.contains f)))
+  { memClean := clean,
+    slots := commonSlots,
+    facts := commonFacts,
+    guardTrue := liftedBoth.filter (fun p => !p.2.isEmpty),
+    guardFalse := commonGuardsF.filter (fun p => !p.2.isEmpty) }
+
+/-- Abstract state subsumption: `absSubsumes stA stB = true` implies every concrete state
+satisfying `stA` also satisfies `stB`. -/
+def absSubsumes (stA stB : AbsState) : Bool :=
+  (!stB.memClean || stA.memClean) &&
+  stB.slots.all (fun p => getAbsSlot stA p.1 == p.2) &&
+  stB.facts.all (fun f => stA.facts.contains f) &&
+  stB.guardTrue.all (fun p =>
+    let fsA := getGuardFacts stA.guardTrue p.1
+    p.2.all (fun f => fsA.contains f)) &&
+  stB.guardFalse.all (fun p =>
+    let fsA := getGuardFacts stA.guardFalse p.1
+    p.2.all (fun f => fsA.contains f))
+
+/-- Widen `st` before checking a `forLoop`: preserve slots not written by `body`, preserve
+`tableIdx` slots (for masked probe-index loops), and keep only facts/guards over unmodified slots. -/
+def widenForLoop (st : AbsState) (iterSlot : Nat) (body : ScalarCallStmt) : AbsState :=
+  let keepSlot (s : Nat) (v : AbsVal) : Bool :=
+    if s == iterSlot then false
+    else if slotNotWritten s body then
+      match v with
+      | .ptrPlusSlot _ offS => offS != iterSlot && slotNotWritten offS body
+      | .tableIndirLen _ eS => eS != iterSlot && slotNotWritten eS body
+      | _ => true
+    else
+      match v with
+      | .tableIdx _ => true
+      | _ => false
+  let factUnmod (f : AbsFact) : Bool :=
+    match f with
+    | .spanSlot p l => p != iterSlot && l != iterSlot && slotNotWritten p body && slotNotWritten l body
+    | .spanConst p _ => p != iterSlot && slotNotWritten p body
+    | .constLe _ k => k != iterSlot && slotNotWritten k body
+    | .slotLeConst k _ => k != iterSlot && slotNotWritten k body
+    | .slotLeSlot a b => a != iterSlot && b != iterSlot && slotNotWritten a body && slotNotWritten b body
+    | .sumConstLeSlot a _ b => a != iterSlot && b != iterSlot && slotNotWritten a body && slotNotWritten b body
+    | .sumSlotLeSlot a b c =>
+      a != iterSlot && b != iterSlot && c != iterSlot &&
+      slotNotWritten a body && slotNotWritten b body && slotNotWritten c body
+    | .eqSlot a b => a != iterSlot && b != iterSlot && slotNotWritten a body && slotNotWritten b body
+    | .eqSumConst d a _ => d != iterSlot && a != iterSlot && slotNotWritten d body && slotNotWritten a body
+    | .eqDiff d a b =>
+      d != iterSlot && a != iterSlot && b != iterSlot &&
+      slotNotWritten d body && slotNotWritten a body && slotNotWritten b body
+  { memClean := st.memClean,
+    slots := st.slots.filter (fun p => keepSlot p.1 p.2),
+    facts := st.facts.filter factUnmod,
+    guardTrue := [],
+    guardFalse := [] }
+
+/-- Derive relational facts from a `binOp` before invalidating `dst` (so `lhs == dst` works too!). -/
+def evalBinOpAbs (pre : EntryExtentPre) (st : AbsState) (op : ScalarBinOp)
+    (dst lhs rhs : Nat) : AbsState :=
+  let lv := getAbsSlot st lhs
+  let rv := getAbsSlot st rhs
+  let lLo := getLowerBound st lhs
+  let rLo := getLowerBound st rhs
+  let lHi := getUpperBound st lhs
+  let rHi := getUpperBound st rhs
+  let lConst := getConstNat st lhs
+  let rConst := getConstNat st rhs
+  let newVal : AbsVal :=
+    match op with
+    | .add =>
+      match lv, rv with
+      | .entryArg bArg, .tableByteOff tblIdx =>
+        match pre.readableTables[tblIdx]? with
+        | some t => if t.baseArgIdx == bArg then .tableEntryPtr tblIdx else .top
+        | none => .top
+      | .entryArg bArg, _ =>
+        match rConst with
+        | some c => if c < 2 ^ 32 then .ptrPlusConst bArg c else .top
+        | none => if rhs != dst then .ptrPlusSlot bArg rhs else .top
+      | _, _ =>
+        match lHi, rHi with
+        | some a, some b => if a + b < 2 ^ 64 then .range (lLo + rLo) (a + b) else .top
+        | _, _ => .top
+    | .sub =>
+      if st.facts.contains (.slotLeSlot rhs lhs) then
+        match lHi with
+        | some a => .range 0 a
+        | none => .top
+      else .top
+    | .band =>
+      match rv with
+      | .entryArg mArg =>
+        match pre.readableTables.findIdx? (fun t => t.maskArgIdx == mArg) with
+        | some tblIdx => .tableIdx tblIdx
+        | none =>
+          match rHi with
+          | some b => .range 0 b
+          | none => .top
+      | _ =>
+        match lHi, rHi with
+        | some a, some b => .range 0 (Nat.min a b)
+        | some a, none => .range 0 a
+        | none, some b => .range 0 b
+        | none, none => .top
+    | .bor =>
+      match lHi, rHi with
+      | some a, some b => if a + b < 2 ^ 64 then .range 0 (a + b) else .top
+      | _, _ => .top
+    | .shl =>
+      match lv, rConst with
+      | .tableIdx tblIdx, some sh =>
+        match pre.readableTables[tblIdx]? with
+        | some t => if t.strideShift == sh then .tableByteOff tblIdx else .top
+        | none => .top
+      | _, some sh =>
+        if sh < 30 then
+          match lHi with
+          | some a => if a * 2 ^ sh < 2 ^ 64 then .range (lLo * 2 ^ sh) (a * 2 ^ sh) else .top
+          | none => .top
+        else .top
+      | _, none => .top
+    | .shr =>
+      match rConst with
+      | some sh =>
+        if sh < 64 then
+          match lHi with
+          | some a => .range (lLo / 2 ^ sh) (a / 2 ^ sh)
+          | none => .top
+        else .top
+      | none => .top
+    | .eq | .ne | .ult | .ule | .slt | .sle => .range 0 1
+    | _ => .top
+  -- Compute extra relational facts (when `lhs != dst && rhs != dst`)
+  let extraFacts : List AbsFact :=
+    if lhs == dst || rhs == dst then []
+    else
+      match op with
+      | .add =>
+        match lConst, rConst, lHi, rHi with
+        | some c, _, _, some b =>
+          if c + b < 2 ^ 64 then [.eqSumConst dst rhs c] else []
+        | _, some c, some a, _ =>
+          if a + c < 2 ^ 64 then [.eqSumConst dst lhs c] else []
+        | _, _, _, _ => []
+      | .sub =>
+        if st.facts.contains (.slotLeSlot rhs lhs) then
+          let baseF := [.eqDiff dst lhs rhs]
+          -- Transitive slice-sum deduction: `eqSumConst offS ihlS c` + `eqDiff dst totS ihlS` + `sumConstLeSlot totS c limS`
+          -- implies `sumSlotLeSlot offS dst limS`!
+          let derived := st.facts.foldl (fun acc f =>
+            match f with
+            | .eqSumConst offS sA c =>
+              if sA == rhs && offS != dst then
+                st.facts.foldl (fun acc2 g =>
+                  match g with
+                  | .sumConstLeSlot sT c2 limS =>
+                    if sT == lhs && limS != dst && c ≤ c2 then
+                      addFactUnique (.sumSlotLeSlot offS dst limS) acc2
+                    else acc2
+                  | _ => acc2) acc
+              else acc
+            | _ => acc) baseF
+          derived
+        else []
+      | _ => []
+  -- Guard facts for comparison / boolean OR operations
+  let newGuardT : List AbsFact :=
+    if lhs == dst || rhs == dst then []
+    else
+      match op with
+      | .eq => [.eqSlot lhs rhs]
+      | _ => []
+  let newGuardF : List AbsFact :=
+    match op with
+    | .bor =>
+      -- When `lhs | rhs == 0`, BOTH `lhs == 0` and `rhs == 0` (even if `lhs == dst` or `rhs == dst`!)
+      let gfL := getGuardFacts st.guardFalse lhs
+      let gfR := getGuardFacts st.guardFalse rhs
+      (mergeFacts gfL gfR).filter (fun f => !absFactMentions dst f)
+    | .ult =>
+      if lhs == dst || rhs == dst then []
+      else
+        let base := [.slotLeSlot rhs lhs]
+        let f1 := match rConst with | some c => addFactUnique (.constLe c lhs) base | none => base
+        let f2 := match lConst with | some c => addFactUnique (.slotLeConst rhs c) f1 | none => f1
+        -- Expand `eqSumConst rhs sA c`: `rhs ≤ lhs` implies `sA + c ≤ lhs` (and chains one step!)
+        st.facts.foldl (fun acc f =>
+          match f with
+          | .eqSumConst d sA c =>
+            if d == rhs && sA != dst then
+              let acc1 := addFactUnique (.sumConstLeSlot sA c lhs) acc
+              let acc2 := addFactUnique (.slotLeSlot sA lhs) acc1
+              st.facts.foldl (fun acc3 g =>
+                match g with
+                | .eqSumConst d2 sB c2 =>
+                  if d2 == sA && sB != dst then addFactUnique (.sumConstLeSlot sB (c2 + c) lhs) acc3
+                  else acc3
+                | _ => acc3) acc2
+            else acc
+          | _ => acc) f2
+    | _ => []
+  let st1 := setAbsSlotVal st dst newVal
+  let st2 := addFacts st1 extraFacts
+  let st3 := { st2 with
+    guardTrue := setGuardFacts st2.guardTrue dst newGuardT,
+    guardFalse := setGuardFacts st2.guardFalse dst newGuardF }
+  st3
+
+/-- Single-pass reflective safety checker for `ScalarCallStmt`. -/
+def checkStmtSafe (pre : EntryExtentPre) (linkTable : List LinkEntry) :
+    ScalarCallStmt → AbsState → Option AbsState
+  | .nop, st => some st
+  | .setConst dst imm, st => some (setAbsSlotVal st dst (.constVal imm))
+  | .copy dst src, st =>
+    let v0 := getAbsSlot st src
+    let v := if absValMentions dst v0 then .top else v0
+    let st1 := setAbsSlotVal st dst v
+    let st2 := if dst != src then addFacts st1 [.eqSlot dst src] else st1
+    some st2
+  | .binOp op dst lhs rhs, st => some (evalBinOpAbs pre st op dst lhs rhs)
+  | .load w dst base idx, st =>
+    if checkLoadSafe pre st w base idx then
+      let baseV := getAbsSlot st base
+      let idxC := getConstNat st idx
+      let widthVal : AbsVal := match w with
+        | .u8 => .range 0 255
+        | .u16 => .range 0 65535
+        | .u32 => .range 0 4294967295
+        | .u64 => .top
+      -- Detect indirect table length or pointer load (e.g. KV lookup table entry!)
+      let (newVal, extraFacts) : AbsVal × List AbsFact :=
+        match w, baseV, idxC with
+        | .u64, .tableEntryPtr tblIdx, some off =>
+          if st.memClean then
+            match pre.readableTables[tblIdx]? with
+            | some t =>
+              if t.indirLenOff == some off && base != dst then
+                (.tableIndirLen tblIdx base, [])
+              else if t.indirPtrOff == some off && base != dst then
+                -- Find any slot holding `tableIndirLen tblIdx base`, and any slot equal to it with `< 2^62`!
+                let fs := st.slots.foldl (fun acc p =>
+                  match p.2 with
+                  | .tableIndirLen t2 eS =>
+                    if t2 == tblIdx && eS == base && p.1 != dst then
+                      let acc1 := match getUpperBound st p.1 with
+                        | some hi => if hi < 2 ^ 62 then addFactUnique (.spanSlot dst p.1) acc else acc
+                        | none => acc
+                      st.facts.foldl (fun acc2 f =>
+                        match f with
+                        | .eqSlot a b =>
+                          let other := if a == p.1 then some b else if b == p.1 then some a else none
+                          match other with
+                          | some oS =>
+                            if oS != dst then
+                              match getUpperBound st oS with
+                              | some hi => if hi < 2 ^ 62 then addFactUnique (.spanSlot dst oS) acc2 else acc2
+                              | none => acc2
+                            else acc2
+                          | none => acc2
+                        | _ => acc2) acc1
+                    else acc
+                  | _ => acc) []
+                (.top, fs)
+              else (.top, [])
+            | none => (.top, [])
+          else (.top, [])
+        | _, _, _ => (widthVal, [])
+      some (addFacts (setAbsSlotVal st dst newVal) extraFacts)
+    else none
+  | .call dst calleeIdx _ args, st =>
+    match linkTable[calleeIdx]? with
+    | none => none
+    | some e =>
+      match e.contract.entryPre with
+      | none => none
+      | some cpre =>
+        if args.length == e.contract.arity && checkCallPre pre st args cpre then
+          let st1 := setAbsSlotVal st dst .top
+          if e.contract.readOnly then some st1
+          else
+            -- Non-read-only callee may mutate memory: clear `memClean` and `tableIndirLen`
+            some { st1 with
+              memClean := false,
+              slots := st1.slots.filter (fun p => match p.2 with | .tableIndirLen _ _ => false | _ => true) }
+        else none
+  | .ifNz cond thenBody elseBody, st =>
+    let stT0 := addFacts st (getGuardFacts st.guardTrue cond)
+    let stE0 := addFacts (setAbsSlotVal st cond (.constVal 0#64)) (getGuardFacts st.guardFalse cond)
+    match checkStmtSafe pre linkTable thenBody stT0 with
+    | none => none
+    | some stT1 =>
+      match checkStmtSafe pre linkTable elseBody stE0 with
+      | none => none
+      | some stE1 => some (joinAbsState stT1 stE1)
+  | .forLoop countSlot iterSlot body, st =>
+    let cntOk := match getUpperBound st countSlot with
+      | some hi => hi < 2 ^ 62
+      | none => false
+    if cntOk && countSlot != iterSlot && slotNotWritten countSlot body && slotNotWritten iterSlot body then
+      let stInv := widenForLoop st iterSlot body
+      match checkStmtSafe pre linkTable body stInv with
+      | none => none
+      | some stAfter =>
+        if absSubsumes stAfter stInv then some stInv else none
+    else none
+  | .pair s1 s2, st =>
+    match checkStmtSafe pre linkTable s1 st with
+    | none => none
+    | some st1 => checkStmtSafe pre linkTable s2 st1
+
+/-- Construct the initial `AbsState` directly from `EntryExtentPre`. -/
+def initAbsState (pre : EntryExtentPre) : AbsState :=
+  let baseSlots : List (Nat × AbsVal) :=
+    [(0, .entryArg 0), (1, .entryArg 1), (2, .entryArg 2), (3, .entryArg 3)]
+  let f1 := pre.readableConst.foldl (fun acc p =>
+    if p.1 < 4 then addFactUnique (.spanConst p.1 p.2) acc else acc) []
+  let f2 := pre.readableSlices.foldl (fun acc s =>
+    if s.1 < 4 && s.2.1 < 4 then
+      addFactUnique (.spanSlot s.1 s.2.1) (addFactUnique (.slotLeConst s.2.1 s.2.2) acc)
+    else acc) f1
+  let f3 := pre.argBounds.foldl (fun acc b =>
+    if b.1 < 4 then
+      addFactUnique (.constLe b.2.1 b.1) (addFactUnique (.slotLeConst b.1 b.2.2) acc)
+    else acc) f2
+  { memClean := true, slots := baseSlots, facts := f3, guardTrue := [], guardFalse := [] }
+
+/-- **Decidable Reflective Program Safety Checker (`checkProgSafe`)**:
+Checks that every `load`, `call`, and `forLoop` inside `prog` is memory-safe, extent-bounded,
+and satisfies all callee preconditions solely from `pre : EntryExtentPre` (discharged by `rfl`!). -/
+def checkProgSafe (prog : ScalarCallProg) (linkTable : List LinkEntry)
+    (pre : EntryExtentPre) : Bool :=
+  (checkStmtSafe pre linkTable prog.body (initAbsState pre)).isSome
+
+/-! ### Soundness Proof for `checkProgSafe` (`checkProgSafe_sound`) -/
+
+@[simp] def AbsValSat (pre : EntryExtentPre) (a0 a1 a2 a3 : BitVec 64)
+    (mem : Mem) (env : SlotEnv) : AbsVal → BitVec 64 → Prop
+  | .top, _ => True
+  | .constVal c, v => v = c
+  | .entryArg idx, v => v = argAt4 a0 a1 a2 a3 idx
+  | .range lo hi, v => lo ≤ v.toNat ∧ v.toNat ≤ hi
+  | .ptrPlusConst baseArg off, v => v = argAt4 a0 a1 a2 a3 baseArg + BitVec.ofNat 64 off
+  | .ptrPlusSlot baseArg offSlot, v => v = argAt4 a0 a1 a2 a3 baseArg + env offSlot
+  | .tableIdx tblIdx, v =>
+    ∃ t, pre.readableTables[tblIdx]? = some t ∧ v.toNat ≤ (argAt4 a0 a1 a2 a3 t.maskArgIdx).toNat
+  | .tableByteOff tblIdx, v =>
+    ∃ t idx, pre.readableTables[tblIdx]? = some t ∧
+      idx ≤ (argAt4 a0 a1 a2 a3 t.maskArgIdx).toNat ∧
+      v = BitVec.ofNat 64 (idx * 2 ^ t.strideShift)
+  | .tableEntryPtr tblIdx, v =>
+    ∃ t idx, pre.readableTables[tblIdx]? = some t ∧
+      idx ≤ (argAt4 a0 a1 a2 a3 t.maskArgIdx).toNat ∧
+      v = argAt4 a0 a1 a2 a3 t.baseArgIdx + BitVec.ofNat 64 (idx * 2 ^ t.strideShift)
+  | .tableIndirLen tblIdx entrySlot, v =>
+    ∃ t lOff, pre.readableTables[tblIdx]? = some t ∧
+      t.indirLenOff = some lOff ∧
+      v = readU64 mem (env entrySlot + BitVec.ofNat 64 lOff)
+
+@[simp] def AbsFactSat (readable : List MemRange) (env : SlotEnv) : AbsFact → Prop
+  | .spanSlot p l => spanInRanges (env p) (env l) readable
+  | .spanConst p m => m < 2 ^ 62 ∧ spanInRanges (env p) (BitVec.ofNat 64 m) readable
+  | .constLe c s => c ≤ (env s).toNat
+  | .slotLeConst s c => (env s).toNat ≤ c
+  | .slotLeSlot s1 s2 => (env s1).toNat ≤ (env s2).toNat
+  | .sumConstLeSlot s1 c s2 => (env s1).toNat + c ≤ (env s2).toNat
+  | .sumSlotLeSlot s1 s2 s3 => (env s1).toNat + (env s2).toNat ≤ (env s3).toNat
+  | .eqSlot s1 s2 => env s1 = env s2
+  | .eqSumConst dst s c => (env dst).toNat = (env s).toNat + c
+  | .eqDiff dst s1 s2 => (env s2).toNat ≤ (env s1).toNat ∧ (env dst).toNat = (env s1).toNat - (env s2).toNat
+
+structure AbsStateSat (pre : EntryExtentPre) (a0 a1 a2 a3 : BitVec 64)
+    (initMem : Mem) (readable : List MemRange) (env : SlotEnv) (mem : Mem) (st : AbsState) : Prop where
+  memClean_ok   : st.memClean = true → mem = initMem
+  slots_ok      : ∀ p ∈ st.slots, AbsValSat pre a0 a1 a2 a3 mem env p.2 (env p.1)
+  facts_ok      : ∀ f ∈ st.facts, AbsFactSat readable env f
+  guardTrue_ok  : ∀ g ∈ st.guardTrue, env g.1 ≠ 0#64 → ∀ f ∈ g.2, AbsFactSat readable env f
+  guardFalse_ok : ∀ g ∈ st.guardFalse, env g.1 = 0#64 → ∀ f ∈ g.2, AbsFactSat readable env f
+
+private theorem absValSat_update_unmentioned {pre a0 a1 a2 a3 mem env dst nv av v}
+    (hnot : absValMentions dst av = false)
+    (h : AbsValSat pre a0 a1 a2 a3 mem env av v) :
+    AbsValSat pre a0 a1 a2 a3 mem (updateSlot env dst nv) av v := by
+  cases av with
+  | top | constVal _ | entryArg _ | range _ _ | ptrPlusConst _ _ | tableIdx _ | tableByteOff _ | tableEntryPtr _ =>
+    exact h
+  | ptrPlusSlot bArg offS =>
+    simp only [absValMentions, beq_eq_false_iff_ne] at hnot
+    simpa [AbsValSat, updateSlot, beq_false_of_ne hnot] using h
+  | tableIndirLen tIdx eS =>
+    simp only [absValMentions, beq_eq_false_iff_ne] at hnot
+    simpa [AbsValSat, updateSlot, beq_false_of_ne hnot] using h
+
+private theorem absFactSat_update_unmentioned {readable env dst nv f}
+    (hnot : absFactMentions dst f = false)
+    (h : AbsFactSat readable env f) :
+    AbsFactSat readable (updateSlot env dst nv) f := by
+  cases f with
+  | spanSlot p l =>
+    simp only [absFactMentions, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hnot
+    simpa [AbsFactSat, updateSlot, beq_false_of_ne hnot.1, beq_false_of_ne hnot.2] using h
+  | spanConst p m =>
+    simp only [absFactMentions, beq_eq_false_iff_ne] at hnot
+    simpa [AbsFactSat, updateSlot, beq_false_of_ne hnot] using h
+  | constLe c s =>
+    simp only [absFactMentions, beq_eq_false_iff_ne] at hnot
+    simpa [AbsFactSat, updateSlot, beq_false_of_ne hnot] using h
+  | slotLeConst s c =>
+    simp only [absFactMentions, beq_eq_false_iff_ne] at hnot
+    simpa [AbsFactSat, updateSlot, beq_false_of_ne hnot] using h
+  | slotLeSlot a b =>
+    simp only [absFactMentions, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hnot
+    simpa [AbsFactSat, updateSlot, beq_false_of_ne hnot.1, beq_false_of_ne hnot.2] using h
+  | sumConstLeSlot a c b =>
+    simp only [absFactMentions, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hnot
+    simpa [AbsFactSat, updateSlot, beq_false_of_ne hnot.1, beq_false_of_ne hnot.2] using h
+  | sumSlotLeSlot a b c =>
+    simp only [absFactMentions, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hnot
+    simpa [AbsFactSat, updateSlot, beq_false_of_ne hnot.1.1, beq_false_of_ne hnot.1.2, beq_false_of_ne hnot.2] using h
+  | eqSlot a b =>
+    simp only [absFactMentions, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hnot
+    simpa [AbsFactSat, updateSlot, beq_false_of_ne hnot.1, beq_false_of_ne hnot.2] using h
+  | eqSumConst d a c =>
+    simp only [absFactMentions, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hnot
+    simpa [AbsFactSat, updateSlot, beq_false_of_ne hnot.1, beq_false_of_ne hnot.2] using h
+  | eqDiff d a b =>
+    simp only [absFactMentions, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hnot
+    simpa [AbsFactSat, updateSlot, beq_false_of_ne hnot.1.1, beq_false_of_ne hnot.1.2, beq_false_of_ne hnot.2] using h
+
+private theorem addFactUnique_mem {f x : AbsFact} {fs : List AbsFact}
+    (h : x ∈ addFactUnique f fs) : x = f ∨ x ∈ fs := by
+  unfold addFactUnique at h
+  split at h
+  · exact Or.inr h
+  · exact List.mem_cons.mp h
+
+private theorem mergeFacts_mem {src dst : List AbsFact} {x : AbsFact}
+    (h : x ∈ mergeFacts src dst) : x ∈ src ∨ x ∈ dst := by
+  unfold mergeFacts at h
+  induction src generalizing dst with
+  | nil => exact Or.inr h
+  | cons f fs ih =>
+    simp only [List.foldl_cons] at h
+    rcases ih h with hfs | hadd
+    · exact Or.inl (List.mem_cons_of_mem _ hfs)
+    · rcases addFactUnique_mem hadd with rfl | hdst
+      · exact Or.inl (List.mem_cons_self ..)
+      · exact Or.inr hdst
+
+private theorem getAbsSlot_sat {pre a0 a1 a2 a3 initMem readable env mem st}
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st) (s : Nat) :
+    AbsValSat pre a0 a1 a2 a3 mem env (getAbsSlot st s) (env s) := by
+  unfold getAbsSlot
+  cases hf : st.slots.find? (fun p => p.1 == s) with
+  | none => trivial
+  | some p =>
+    have hmem := List.mem_of_find?_eq_some hf
+    have hpred := List.find?_some hf
+    have heq : p.1 = s := eq_of_beq hpred
+    rw [← heq]
+    exact hs.slots_ok p hmem
+
+private theorem getGuardFacts_mem {gs : List (Nat × List AbsFact)} {flag : Nat} {f : AbsFact}
+    (hf : f ∈ getGuardFacts gs flag) : ∃ g ∈ gs, g.1 = flag ∧ f ∈ g.2 := by
+  unfold getGuardFacts at hf
+  cases hfind : gs.find? (fun p => p.1 == flag) with
+  | none => rw [hfind] at hf; simp at hf
+  | some p =>
+    rw [hfind] at hf
+    have hpred := List.find?_some hfind
+    exact ⟨p, List.mem_of_find?_eq_some hfind, eq_of_beq hpred, hf⟩
+
+private theorem getGuardTrue_sat {pre a0 a1 a2 a3 initMem readable env mem st flag f}
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st)
+    (hnz : env flag ≠ 0#64) (hf : f ∈ getGuardFacts st.guardTrue flag) :
+    AbsFactSat readable env f := by
+  rcases getGuardFacts_mem hf with ⟨g, hg, hge, hfg⟩
+  rw [← hge] at hnz
+  exact hs.guardTrue_ok g hg hnz f hfg
+
+private theorem getGuardFalse_sat {pre a0 a1 a2 a3 initMem readable env mem st flag f}
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st)
+    (hz : env flag = 0#64) (hf : f ∈ getGuardFacts st.guardFalse flag) :
+    AbsFactSat readable env f := by
+  rcases getGuardFacts_mem hf with ⟨g, hg, hge, hfg⟩
+  rw [← hge] at hz
+  exact hs.guardFalse_ok g hg hz f hfg
+
+private theorem setGuardFacts_mem {gs : List (Nat × List AbsFact)} {flag : Nat} {fs : List AbsFact}
+    {g : Nat × List AbsFact} (hg : g ∈ setGuardFacts gs flag fs) :
+    (g.1 = flag ∧ g.2 = fs) ∨ (g ∈ gs ∧ g.1 ≠ flag) := by
+  unfold setGuardFacts at hg
+  dsimp only at hg
+  split at hg
+  · right
+    rcases List.mem_filter.mp hg with ⟨hm, hne⟩
+    exact ⟨hm, bne_iff_ne.mp hne⟩
+  · rcases List.mem_cons.mp hg with rfl | hrest
+    · exact Or.inl ⟨rfl, rfl⟩
+    · right
+      rcases List.mem_filter.mp hrest with ⟨hm, hne⟩
+      exact ⟨hm, bne_iff_ne.mp hne⟩
+
+private theorem invalidateSlot_sat {pre a0 a1 a2 a3 initMem readable env mem st dst nv}
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st) :
+    AbsStateSat pre a0 a1 a2 a3 initMem readable (updateSlot env dst nv) mem (invalidateSlot st dst) := by
+  refine ⟨hs.memClean_ok, ?_, ?_, ?_, ?_⟩
+  · intro p hp
+    rcases List.mem_filter.mp hp with ⟨hpm, hcond⟩
+    simp only [Bool.and_eq_true, bne_iff_ne, Bool.not_eq_true'] at hcond
+    rcases hcond with ⟨hne, hnot⟩
+    have hval := hs.slots_ok p hpm
+    have hupd : updateSlot env dst nv p.1 = env p.1 := by simp [updateSlot, beq_false_of_ne hne]
+    rw [hupd]
+    exact absValSat_update_unmentioned hnot hval
+  · intro f hf
+    rcases List.mem_filter.mp hf with ⟨hfm, hnot⟩
+    simp only [Bool.not_eq_true'] at hnot
+    exact absFactSat_update_unmentioned hnot (hs.facts_ok f hfm)
+  · intro g hg hnz f hf
+    rcases List.mem_map.mp hg with ⟨p, hpm, rfl⟩
+    rcases List.mem_filter.mp hpm with ⟨hp, hne⟩
+    simp only [bne_iff_ne] at hne
+    rcases List.mem_filter.mp hf with ⟨hfm, hnot⟩
+    simp only [Bool.not_eq_true'] at hnot
+    have hnz' : env p.1 ≠ 0#64 := by simpa [updateSlot, beq_false_of_ne hne] using hnz
+    exact absFactSat_update_unmentioned hnot (hs.guardTrue_ok p hp hnz' f hfm)
+  · intro g hg hz f hf
+    rcases List.mem_map.mp hg with ⟨p, hpm, rfl⟩
+    rcases List.mem_filter.mp hpm with ⟨hp, hne⟩
+    simp only [bne_iff_ne] at hne
+    rcases List.mem_filter.mp hf with ⟨hfm, hnot⟩
+    simp only [Bool.not_eq_true'] at hnot
+    have hz' : env p.1 = 0#64 := by simpa [updateSlot, beq_false_of_ne hne] using hz
+    exact absFactSat_update_unmentioned hnot (hs.guardFalse_ok p hp hz' f hfm)
+
+private theorem setAbsSlotVal_sat {pre a0 a1 a2 a3 initMem readable env mem st dst nv av}
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st)
+    (hav : AbsValSat pre a0 a1 a2 a3 mem (updateSlot env dst nv) av nv) :
+    AbsStateSat pre a0 a1 a2 a3 initMem readable (updateSlot env dst nv) mem (setAbsSlotVal st dst av) := by
+  have hinv := invalidateSlot_sat (dst := dst) (nv := nv) hs
+  unfold setAbsSlotVal
+  cases av with
+  | top => exact hinv
+  | _ =>
+    refine ⟨hinv.memClean_ok, ?_, hinv.facts_ok, hinv.guardTrue_ok, hinv.guardFalse_ok⟩
+    intro p hp
+    rcases List.mem_cons.mp hp with rfl | hrest
+    · simpa [updateSlot] using hav
+    · exact hinv.slots_ok p hrest
+
+private theorem addFacts_sat {pre a0 a1 a2 a3 initMem readable env mem st fs}
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st)
+    (hfs : ∀ f ∈ fs, AbsFactSat readable env f) :
+    AbsStateSat pre a0 a1 a2 a3 initMem readable env mem (addFacts st fs) := by
+  refine ⟨hs.memClean_ok, hs.slots_ok, ?_, hs.guardTrue_ok, hs.guardFalse_ok⟩
+  intro f hf
+  rcases mergeFacts_mem hf with h1 | h2
+  · exact hfs f h1
+  · exact hs.facts_ok f h2
+
+private theorem bv64_ofNat_toNat_eq (x : BitVec 64) : BitVec.ofNat 64 x.toNat = x :=
+  BitVec.eq_of_toNat_eq (by simp)
+
+private theorem getConstNat_sat {pre a0 a1 a2 a3 initMem readable env mem st s c}
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st)
+    (hc : getConstNat st s = some c) :
+    (env s).toNat = c ∧ env s = BitVec.ofNat 64 c := by
+  unfold getConstNat at hc
+  cases hg : getAbsSlot st s with
+  | constVal v =>
+    rw [hg] at hc; injection hc with heq
+    have hsat := getAbsSlot_sat hs s
+    rw [hg] at hsat; simp only [AbsValSat] at hsat
+    subst heq
+    exact ⟨by rw [hsat], by rw [hsat, bv64_ofNat_toNat_eq]⟩
+  | _ => rw [hg] at hc; cases hc
+
+private theorem getLowerBound_sat {pre a0 a1 a2 a3 initMem readable env mem st s}
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st) :
+    getLowerBound st s ≤ (env s).toNat := by
+  unfold getLowerBound
+  have hbase : (match getAbsSlot st s with
+      | .constVal v => v.toNat
+      | .range lo _ => lo
+      | _ => 0) ≤ (env s).toNat := by
+    have hsat := getAbsSlot_sat hs s
+    cases hg : getAbsSlot st s with
+    | constVal v => rw [hg] at hsat; simp only [AbsValSat] at hsat; simp [hsat]
+    | range lo hi => rw [hg] at hsat; exact hsat.1
+    | _ => exact Nat.zero_le _
+  have aux : ∀ (fs : List AbsFact) (acc : Nat),
+      acc ≤ (env s).toNat →
+      (∀ f ∈ fs, AbsFactSat readable env f) →
+      fs.foldl (fun a f => match f with | .constLe c k => if k == s then Nat.max a c else a | _ => a) acc ≤ (env s).toNat := by
+    intro fs
+    induction fs with
+    | nil => intro acc ha _; exact ha
+    | cons f rest ih =>
+      intro acc ha hfs
+      simp only [List.foldl_cons]
+      apply ih
+      · cases f with
+        | constLe c k =>
+          by_cases hk : k = s
+          · subst hk
+            have hf := hfs (.constLe c k) (List.mem_cons_self ..)
+            simp only [beq_self_eq_true, ↓reduceIte]
+            exact Nat.max_le.mpr ⟨ha, hf⟩
+          · simp [beq_false_of_ne hk, ha]
+        | _ => exact ha
+      · intro f' hf'; exact hfs f' (List.mem_cons_of_mem _ hf')
+  exact aux st.facts _ hbase hs.facts_ok
+
+private theorem getUpperBound_sat {pre a0 a1 a2 a3 initMem readable env mem st s hi}
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st)
+    (h : getUpperBound st s = some hi) :
+    (env s).toNat ≤ hi := by
+  unfold getUpperBound at h
+  have hbase : ∀ u, (match getAbsSlot st s with
+      | .constVal v => some v.toNat
+      | .range _ h' => some h'
+      | _ => none) = some u → (env s).toNat ≤ u := by
+    intro u hu
+    have hsat := getAbsSlot_sat hs s
+    cases hg : getAbsSlot st s with
+    | constVal v => rw [hg] at hu hsat; simp only [AbsValSat] at hsat; injection hu with heq; subst heq; simp [hsat]
+    | range lo hi' => rw [hg] at hu hsat; injection hu with heq; subst heq; exact hsat.2
+    | _ => rw [hg] at hu; cases hu
+  have aux : ∀ (fs : List AbsFact) (acc : Option Nat),
+      (∀ u, acc = some u → (env s).toNat ≤ u) →
+      (∀ f ∈ fs, AbsFactSat readable env f) →
+      ∀ u, fs.foldl (fun a f => match f with | .slotLeConst k c => if k == s then optMinNat a (some c) else a | _ => a) acc = some u →
+      (env s).toNat ≤ u := by
+    intro fs
+    induction fs with
+    | nil => intro acc ha _ u hu; exact ha u hu
+    | cons f rest ih =>
+      intro acc ha hfs u hu
+      simp only [List.foldl_cons] at hu
+      apply ih _ _ (fun f' hf' => hfs f' (List.mem_cons_of_mem _ hf')) u hu
+      intro u' hu'
+      cases f with
+      | slotLeConst k c =>
+        by_cases hk : k = s
+        · subst hk
+          have hf := hfs (.slotLeConst k c) (List.mem_cons_self ..)
+          simp only [beq_self_eq_true, ↓reduceIte] at hu'
+          cases acc with
+          | none => simp only [optMinNat, Option.some.injEq] at hu'; subst hu'; exact hf
+          | some a =>
+            simp only [optMinNat, Option.some.injEq] at hu'; subst hu'
+            exact Nat.le_min.mpr ⟨ha a rfl, hf⟩
+        · simp only [beq_false_of_ne hk, Bool.false_eq_true, ↓reduceIte] at hu'; exact ha u' hu'
+      | _ => exact ha u' hu'
+  exact aux st.facts _ hbase hs.facts_ok hi h
+
+private theorem slotRangeFacts_sat_of {pre a0 a1 a2 a3 readable env mem ps f}
+    (hps : ∀ p ∈ ps, AbsValSat pre a0 a1 a2 a3 mem env p.2 (env p.1))
+    (hf : f ∈ slotRangeFacts ps) :
+    AbsFactSat readable env f := by
+  unfold slotRangeFacts at hf
+  have aux : ∀ (ps : List (Nat × AbsVal)) (acc : List AbsFact),
+      (∀ p ∈ ps, AbsValSat pre a0 a1 a2 a3 mem env p.2 (env p.1)) →
+      (∀ x ∈ acc, AbsFactSat readable env x) →
+      ∀ x ∈ ps.foldl (fun acc p =>
+        match p.2 with
+        | .constVal v => addFactUnique (.constLe v.toNat p.1) (addFactUnique (.slotLeConst p.1 v.toNat) acc)
+        | .range lo hi =>
+          let acc1 := if lo == 0 then acc else addFactUnique (.constLe lo p.1) acc
+          addFactUnique (.slotLeConst p.1 hi) acc1
+        | _ => acc) acc,
+      AbsFactSat readable env x := by
+    intro ps
+    induction ps with
+    | nil => intro acc _ hacc x hx; exact hacc x hx
+    | cons p rest ih =>
+      intro acc hps hacc x hx
+      simp only [List.foldl_cons] at hx
+      have hp := hps p (List.mem_cons_self ..)
+      apply ih _ (fun q hq => hps q (List.mem_cons_of_mem _ hq)) _ x hx
+      intro y hy
+      cases hv : p.2 with
+      | constVal v =>
+        rw [hv] at hy hp; simp only [AbsValSat] at hp
+        rcases addFactUnique_mem hy with rfl | hy2
+        · simp [AbsFactSat, hp]
+        · rcases addFactUnique_mem hy2 with rfl | hy3
+          · simp [AbsFactSat, hp]
+          · exact hacc y hy3
+      | range lo hi =>
+        rw [hv] at hy hp
+        simp only [AbsValSat] at hp
+        rcases addFactUnique_mem hy with rfl | hy2
+        · exact hp.2
+        · split at hy2
+          · exact hacc y hy2
+          · rcases addFactUnique_mem hy2 with rfl | hy3
+            · exact hp.1
+            · exact hacc y hy3
+      | _ => rw [hv] at hy; exact hacc y hy
+  exact aux ps [] hps (fun _ h => by cases h) f hf
+
+private theorem slotRangeFacts_sat {pre a0 a1 a2 a3 initMem readable env mem st f}
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st)
+    (hf : f ∈ slotRangeFacts st.slots) :
+    AbsFactSat readable env f :=
+  slotRangeFacts_sat_of hs.slots_ok hf
+
+private theorem checkSpanConstCover_sat {pre a0 a1 a2 a3 initMem readable env mem st p need}
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st)
+    (h : checkSpanConstCover st p need = true) (hneed_lt : need < 2 ^ 64) :
+    spanInRanges (env p) (BitVec.ofNat 64 need) readable := by
+  unfold checkSpanConstCover at h
+  rcases List.any_eq_true.mp h with ⟨f, hfm, hcond⟩
+  have hfs := hs.facts_ok f hfm
+  cases f with
+  | spanConst ptr m =>
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
+    rcases hcond with ⟨rfl, hle⟩
+    rcases hfs with ⟨hm_lt, hspan⟩
+    have hslice := spanInRanges_slice (off := 0) (subLen := BitVec.ofNat 64 need) hspan (by
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hneed_lt, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+      omega)
+    simpa [BitVec.add_zero] using hslice
+  | spanSlot ptr l =>
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
+    rcases hcond with ⟨rfl, hle⟩
+    have hlo := getLowerBound_sat (s := l) hs
+    have hslice := spanInRanges_slice (off := 0) (subLen := BitVec.ofNat 64 need) hfs (by
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hneed_lt]; omega)
+    simpa [BitVec.add_zero] using hslice
+  | _ => simp at hcond
+
+private theorem bv64_land_le_right (a b : BitVec 64) : (a &&& b).toNat ≤ b.toNat := by
+  rw [BitVec.toNat_and]
+  exact Nat.and_le_right
+
+private theorem bv64_land_le_left (a b : BitVec 64) : (a &&& b).toNat ≤ a.toNat := by
+  rw [BitVec.toNat_and]
+  exact Nat.and_le_left
+
+private theorem bv_lor_le_add : ∀ {n : Nat} (a b : BitVec n), (a ||| b).toNat ≤ a.toNat + b.toNat
+  | 0, a, b => by
+    have ha := a.isLt; have hb := b.isLt; have ho := (a ||| b).isLt; omega
+  | n + 1, a, b => by
+    have h1 := bv_lor_le_add (a.truncate n) (b.truncate n)
+    have hsplit : ∀ (x : BitVec (n + 1)),
+        x.toNat = (if x.msb then 2 ^ n else 0) + (x.truncate n).toNat := by
+      intro x
+      have hx_lt := x.isLt
+      have htr : (x.truncate n).toNat = x.toNat % 2 ^ n := by simp [BitVec.truncate]
+      have hmsb : x.msb = decide (2 ^ n ≤ x.toNat) := by
+        rw [BitVec.msb_eq_decide]; simp
+      rw [htr, hmsb]
+      have hpow : 2 ^ (n + 1) = 2 ^ n + 2 ^ n := by rw [Nat.pow_succ]; omega
+      by_cases hge : 2 ^ n ≤ x.toNat
+      · simp only [decide_eq_true hge, ↓reduceIte]
+        have hmod : x.toNat % 2 ^ n = x.toNat - 2 ^ n := by
+          have : x.toNat = 2 ^ n + (x.toNat - 2 ^ n) := by omega
+          conv => lhs; rw [this]
+          rw [Nat.add_mod_left, Nat.mod_eq_of_lt (by omega)]
+        omega
+      · simp only [decide_eq_false hge, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
+        exact (Nat.mod_eq_of_lt (by omega)).symm
+    have htr_or : ((a ||| b).truncate n) = (a.truncate n ||| b.truncate n) := by
+      apply BitVec.eq_of_getLsbD_eq; intro i hi
+      simp [BitVec.truncate, hi]
+    have hmsb_or : (a ||| b).msb = (a.msb || b.msb) := BitVec.msb_or
+    rw [hsplit (a ||| b), hsplit a, hsplit b, htr_or, hmsb_or]
+    cases a.msb <;> cases b.msb <;>
+      simp only [Bool.or_true, Bool.or_false, ↓reduceIte, Bool.false_eq_true, Nat.zero_add] <;>
+      omega
+
+private theorem bv64_lor_le_add (a b : BitVec 64) : (a ||| b).toNat ≤ a.toNat + b.toNat :=
+  bv_lor_le_add a b
+
+private theorem bv64_or_eq_zero_iff (a b : BitVec 64) :
+    (a ||| b) = 0#64 ↔ a = 0#64 ∧ b = 0#64 := by
+  constructor
+  · intro h
+    constructor
+    · apply BitVec.eq_of_getLsbD_eq; intro i hi
+      have := congrArg (fun x => x.getLsbD i) h
+      simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero, Bool.or_eq_false_iff] at this
+      rw [BitVec.getLsbD_zero]; exact this.1
+    · apply BitVec.eq_of_getLsbD_eq; intro i hi
+      have := congrArg (fun x => x.getLsbD i) h
+      simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero, Bool.or_eq_false_iff] at this
+      rw [BitVec.getLsbD_zero]; exact this.2
+  · rintro ⟨rfl, rfl⟩; rfl
+
+private theorem bv64_shl_toNat (a : BitVec 64) (k : Nat) (hno : a.toNat * 2 ^ k < 2 ^ 64) :
+    (a <<< k).toNat = a.toNat * 2 ^ k := by
+  rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, Nat.mod_eq_of_lt hno]
+
+private theorem bv64_shr_toNat (a : BitVec 64) (k : Nat) :
+    (a >>> k).toNat = a.toNat / 2 ^ k := by
+  rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+
+private theorem checkLoadSafe_sat {pre a0 a1 a2 a3 initMem readable writable env mem st w base idx}
+    (hpre : EntryPreSatRaw pre a0 a1 a2 a3 initMem readable writable)
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st)
+    (h : checkLoadSafe pre st w base idx = true) :
+    inAnyRangeSpanB (env base + env idx) w.byteWidth readable = true := by
+  have hbw_pos : 0 < w.byteWidth := by cases w <;> decide
+  have hbw_le8 : w.byteWidth ≤ 8 := by cases w <;> decide
+  have hidx_eq : env idx = BitVec.ofNat 64 (env idx).toNat := (bv64_ofNat_toNat_eq _).symm
+  unfold checkLoadSafe at h
+  by_cases hby : (match getUpperBound st idx with
+      | none => false
+      | some idxHi =>
+        let need := idxHi + w.byteWidth
+        if checkSpanConstCover st base need then true
+        else
+          match getAbsSlot st base with
+          | .tableEntryPtr tblIdx =>
+            match pre.readableTables[tblIdx]? with
+            | some t => need ≤ 2 ^ t.strideShift
+            | none => false
+          | .ptrPlusConst bArg off =>
+            st.slots.any fun p =>
+              match p.2 with
+              | .entryArg i => i == bArg && checkSpanConstCover st p.1 (off + need)
+              | _ => false
+          | _ => false) = true
+  · cases hub : getUpperBound st idx with
+    | none => rw [hub] at hby; simp at hby
+    | some idxHi =>
+      rw [hub] at hby
+      have hidx_le : (env idx).toNat ≤ idxHi := getUpperBound_sat hs hub
+      by_cases hcov : checkSpanConstCover st base (idxHi + w.byteWidth) = true
+      · by_cases hneed_lt : idxHi + w.byteWidth < 2 ^ 64
+        · have hspan := checkSpanConstCover_sat hs hcov hneed_lt
+          rw [hidx_eq]
+          exact spanInRanges_subspan hspan (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hneed_lt]; omega) hbw_pos (by omega)
+        · unfold checkSpanConstCover at hcov
+          rcases List.any_eq_true.mp hcov with ⟨f, hfm, hfc⟩
+          have hfs := hs.facts_ok f hfm
+          cases f with
+          | spanConst ptr m =>
+            simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hfc
+            rcases hfc with ⟨rfl, hle⟩; simp only [AbsFactSat] at hfs; omega
+          | spanSlot ptr l =>
+            simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hfc
+            rcases hfc with ⟨rfl, hle⟩
+            have hlo := getLowerBound_sat (s := l) hs
+            have hl_lt := (env l).isLt
+            omega
+          | _ => simp at hfc
+      · simp only [hcov, Bool.false_eq_true, ↓reduceIte] at hby
+        cases hb : getAbsSlot st base with
+        | tableEntryPtr tblIdx =>
+          rw [hb] at hby; dsimp only at hby
+          cases ht : pre.readableTables[tblIdx]? with
+          | none => rw [ht] at hby; simp at hby
+          | some t =>
+            rw [ht] at hby; simp only [decide_eq_true_eq] at hby
+            have hbv := getAbsSlot_sat hs base; rw [hb] at hbv
+            rcases hbv with ⟨t', idxV, ht', hidxV_le, hbase_eq⟩
+            rw [ht] at ht'; injection ht' with hteq; subst hteq
+            have htsat := hpre.2.2.2.1 t (List.mem_of_getElem? ht)
+            rcases htsat with ⟨hsh_lt, hmask_le, htot_lt, hspanT, _⟩
+            have hprod_le : (idxV + 1) * 2 ^ t.strideShift ≤ ((argAt4 a0 a1 a2 a3 t.maskArgIdx).toNat + 1) * 2 ^ t.strideShift :=
+              Nat.mul_le_mul_right _ (Nat.succ_le_succ hidxV_le)
+            have htot_le : ((argAt4 a0 a1 a2 a3 t.maskArgIdx).toNat + 1) * 2 ^ t.strideShift ≤ (t.maxMask + 1) * 2 ^ t.strideShift :=
+              Nat.mul_le_mul_right _ (Nat.succ_le_succ hmask_le)
+            have haddr : env base + env idx = argAt4 a0 a1 a2 a3 t.baseArgIdx + BitVec.ofNat 64 (idxV * 2 ^ t.strideShift + (env idx).toNat) := by
+              calc env base + env idx
+                _ = (argAt4 a0 a1 a2 a3 t.baseArgIdx + BitVec.ofNat 64 (idxV * 2 ^ t.strideShift)) + BitVec.ofNat 64 (env idx).toNat := by
+                    rw [hbase_eq]; congr 1
+                _ = argAt4 a0 a1 a2 a3 t.baseArgIdx + BitVec.ofNat 64 (idxV * 2 ^ t.strideShift + (env idx).toNat) := by
+                    rw [BitVec.add_assoc, ← BitVec.ofNat_add]
+            rw [haddr]
+            exact spanInRanges_subspan hspanT (by
+              rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+              have : idxV * 2 ^ t.strideShift + 2 ^ t.strideShift = (idxV + 1) * 2 ^ t.strideShift := by
+                rw [Nat.add_mul, Nat.one_mul]
+              omega) hbw_pos (by omega)
+        | ptrPlusConst bArg off =>
+          rw [hb] at hby; dsimp only at hby
+          rcases List.any_eq_true.mp hby with ⟨p, hpm, hpc⟩
+          have hbv := getAbsSlot_sat hs base; rw [hb] at hbv; simp only [AbsValSat] at hbv
+          have hpv := hs.slots_ok p hpm
+          cases hp2 : p.2 with
+          | entryArg i =>
+            rw [hp2] at hpc hpv; simp only [AbsValSat] at hpv
+            simp only [Bool.and_eq_true, beq_iff_eq] at hpc
+            rcases hpc with ⟨rfl, hcov2⟩
+            by_cases hneed_lt : off + (idxHi + w.byteWidth) < 2 ^ 64
+            · have hspan := checkSpanConstCover_sat hs hcov2 hneed_lt
+              have haddr : env base + env idx = env p.1 + BitVec.ofNat 64 (off + (env idx).toNat) := by
+                calc env base + env idx
+                  _ = (env p.1 + BitVec.ofNat 64 off) + BitVec.ofNat 64 (env idx).toNat := by
+                      rw [hbv, ← hpv]; congr 1
+                  _ = env p.1 + BitVec.ofNat 64 (off + (env idx).toNat) := by
+                      rw [BitVec.add_assoc, ← BitVec.ofNat_add]
+              rw [haddr]
+              exact spanInRanges_subspan hspan (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hneed_lt]; omega) hbw_pos (by omega)
+            · unfold checkSpanConstCover at hcov2
+              rcases List.any_eq_true.mp hcov2 with ⟨f, hfm, hfc⟩
+              have hfs := hs.facts_ok f hfm
+              cases f with
+              | spanConst ptr m =>
+                simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hfc; simp only [AbsFactSat] at hfs; omega
+              | spanSlot ptr l =>
+                simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hfc
+                rcases hfc with ⟨rfl, hle⟩
+                have hlo := getLowerBound_sat (s := l) hs; have := (env l).isLt; omega
+              | _ => simp at hfc
+          | _ => rw [hp2] at hpc; simp at hpc
+        | _ => rw [hb] at hby; simp at hby
+  · simp only [hby, Bool.false_eq_true, ↓reduceIte] at h
+    rcases List.any_eq_true.mp h with ⟨f, hfm, hfc⟩
+    have hfs := hs.facts_ok f hfm
+    cases f with
+    | spanSlot p lenS =>
+      simp only [AbsFactSat] at hfs
+      dsimp only at hfc
+      split at hfc
+      · rename_i hp_eq
+        simp only [beq_iff_eq] at hp_eq; subst hp_eq
+        rcases Bool.or_eq_true _ _ |>.mp hfc with h1 | h2
+        · rcases List.any_eq_true.mp h1 with ⟨g, hgm, hgc⟩
+          have hgs := hs.facts_ok g hgm
+          cases g with
+          | sumConstLeSlot s1 c s2 =>
+            simp only [AbsFactSat] at hgs
+            simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hgc
+            rcases hgc with ⟨⟨rfl, rfl⟩, hbw_le⟩
+            rw [hidx_eq]
+            exact spanInRanges_subspan hfs (by omega) hbw_pos (by omega)
+          | _ => simp at hgc
+        · rcases List.any_eq_true.mp h2 with ⟨g, hgm, hgc⟩
+          have hgs := hs.facts_ok g hgm
+          cases g with
+          | eqSumConst d sBase cOff =>
+            simp only [AbsFactSat] at hgs
+            simp only [Bool.and_eq_true, beq_iff_eq] at hgc
+            rcases hgc with ⟨rfl, h3⟩
+            rcases List.any_eq_true.mp h3 with ⟨hf3, hfm3, hfc3⟩
+            have hfs3 := hs.facts_ok hf3 hfm3
+            cases hf3 with
+            | sumConstLeSlot s1 cLim s2 =>
+              simp only [AbsFactSat] at hfs3
+              simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hfc3
+              rcases hfc3 with ⟨⟨rfl, rfl⟩, hcle⟩
+              rw [hidx_eq]
+              exact spanInRanges_subspan hfs (by omega) hbw_pos (by omega)
+            | _ => simp at hfc3
+          | _ => simp at hgc
+      · exact Bool.noConfusion hfc
+    | _ => simp at hfc
+
+private theorem checkSliceArg_sat {pre a0 a1 a2 a3 initMem readable env mem st ptrSlot lenSlot maxLen}
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st)
+    (hmax_lt : maxLen < 2 ^ 62)
+    (h : checkSliceArg st ptrSlot lenSlot maxLen = true) :
+    (env lenSlot).toNat ≤ maxLen ∧ spanInRanges (env ptrSlot) (env lenSlot) readable := by
+  unfold checkSliceArg at h
+  dsimp only at h
+  cases hub : getUpperBound st lenSlot with
+  | none => rw [hub] at h; simp at h
+  | some hi =>
+    rw [hub] at h; dsimp only at h
+    have hlen_le_hi : (env lenSlot).toNat ≤ hi := getUpperBound_sat hs hub
+    by_cases hhi_le : hi ≤ maxLen
+    · have hlen_le_max : (env lenSlot).toNat ≤ maxLen := Nat.le_trans hlen_le_hi hhi_le
+      refine ⟨hlen_le_max, ?_⟩
+      simp only [decide_eq_true hhi_le, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+      split at h
+      · rename_i hcont
+        exact hs.facts_ok (.spanSlot ptrSlot lenSlot) (List.contains_iff_mem.mp hcont)
+      · split at h
+        · rename_i hcov
+          have hspan := checkSpanConstCover_sat hs hcov (by omega)
+          have hslice := spanInRanges_slice (off := 0) (subLen := env lenSlot) hspan (by
+            rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega)
+          simpa [BitVec.add_zero] using hslice
+        · cases hpv : getAbsSlot st ptrSlot with
+          | ptrPlusConst bArg off =>
+            rw [hpv] at h; dsimp only at h
+            have hptr_eq := getAbsSlot_sat hs ptrSlot; rw [hpv] at hptr_eq; simp only [AbsValSat] at hptr_eq
+            rcases List.any_eq_true.mp h with ⟨p, hpm, hpc⟩
+            have hps := hs.slots_ok p hpm
+            cases hp2 : p.2 with
+            | entryArg i =>
+              rw [hp2] at hpc hps; simp only [AbsValSat] at hps
+              simp only [Bool.and_eq_true, beq_iff_eq] at hpc
+              rcases hpc with ⟨rfl, hany⟩
+              rcases List.any_eq_true.mp hany with ⟨f, hfm, hfc⟩
+              have hfs := hs.facts_ok f hfm
+              cases f with
+              | spanSlot bp bl =>
+                simp only [AbsFactSat] at hfs
+                simp only [Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true, decide_eq_true_eq] at hfc
+                rcases hfc with ⟨rfl, hlo_ok | hsum_any⟩
+                · have hlo := getLowerBound_sat (s := bl) hs
+                  rw [hptr_eq, ← hps]
+                  exact spanInRanges_slice hfs (by omega)
+                · rcases List.any_eq_true.mp hsum_any with ⟨g, hgm, hgc⟩
+                  have hgs := hs.facts_ok g hgm
+                  cases g with
+                  | sumConstLeSlot s1 c s2 =>
+                    simp only [AbsFactSat] at hgs
+                    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hgc
+                    rcases hgc with ⟨⟨rfl, rfl⟩, hoff_le⟩
+                    rw [hptr_eq, ← hps]
+                    exact spanInRanges_slice hfs (by omega)
+                  | _ => simp at hgc
+              | _ => simp at hfc
+            | _ => rw [hp2] at hpc; simp at hpc
+          | ptrPlusSlot bArg offSlot =>
+            rw [hpv] at h; dsimp only at h
+            have hptr_eq := getAbsSlot_sat hs ptrSlot; rw [hpv] at hptr_eq; simp only [AbsValSat] at hptr_eq
+            rcases List.any_eq_true.mp h with ⟨p, hpm, hpc⟩
+            have hps := hs.slots_ok p hpm
+            cases hp2 : p.2 with
+            | entryArg i =>
+              rw [hp2] at hpc hps; simp only [AbsValSat] at hps
+              simp only [Bool.and_eq_true, beq_iff_eq] at hpc
+              rcases hpc with ⟨rfl, hany⟩
+              rcases List.any_eq_true.mp hany with ⟨f, hfm, hfc⟩
+              have hfs := hs.facts_ok f hfm
+              cases f with
+              | spanSlot bp bl =>
+                simp only [AbsFactSat] at hfs
+                simp only [Bool.and_eq_true, beq_iff_eq] at hfc
+                rcases hfc with ⟨rfl, hcont⟩
+                have hsum := hs.facts_ok (.sumSlotLeSlot offSlot lenSlot bl) (List.contains_iff_mem.mp hcont)
+                simp only [AbsFactSat] at hsum
+                rw [hptr_eq, ← hps, ← bv64_ofNat_toNat_eq (env offSlot)]
+                exact spanInRanges_slice hfs (by omega)
+              | _ => simp at hfc
+            | _ => rw [hp2] at hpc; simp at hpc
+          | _ => rw [hpv] at h; simp at h
+    · simp [decide_eq_false hhi_le] at h
+
+private theorem checkCallPre_sat {pre a0 a1 a2 a3 initMem readable writable env mem st args cpre}
+    (hpre : EntryPreSatRaw pre a0 a1 a2 a3 initMem readable writable)
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st)
+    (h : checkCallPre pre st args cpre = true) :
+    EntryPreSatRaw cpre
+      (evalArgAt env args 0) (evalArgAt env args 1) (evalArgAt env args 2) (evalArgAt env args 3)
+      mem readable writable := by
+  have harg_eval : ∀ (i s : Nat), args[i]? = some s →
+      i < 4 → argAt4 (evalArgAt env args 0) (evalArgAt env args 1) (evalArgAt env args 2) (evalArgAt env args 3) i = env s := by
+    intro i s hget hi
+    match i with
+    | 0 => simp [argAt4, evalArgAt, hget]
+    | 1 => simp [argAt4, evalArgAt, hget]
+    | 2 => simp [argAt4, evalArgAt, hget]
+    | 3 => simp [argAt4, evalArgAt, hget]
+    | k + 4 => omega
+  have hlt4_of_some : ∀ {i s : Nat}, args.length ≤ 4 → args[i]? = some s → i < 4 := by
+    intro i s hlen hg
+    by_cases hlt : i < args.length
+    · omega
+    · rw [List.getElem?_eq_none (by omega)] at hg; cases hg
+  unfold checkCallPre at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  rcases h with ⟨⟨⟨⟨⟨halen, hrc⟩, hwc⟩, hsl⟩, htbl⟩, hab⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro p hp
+    have hp' := hrc p hp
+    cases hg : args[p.1]? with
+    | none => rw [hg] at hp'; simp at hp'
+    | some s =>
+      rw [hg] at hp'; dsimp only at hp'; simp only [Bool.and_eq_true, decide_eq_true_eq] at hp'
+      have hcov := checkSpanConstCover_sat hs hp'.2 (by omega)
+      rw [harg_eval p.1 s hg (hlt4_of_some halen hg)]; exact ⟨hp'.1, hcov⟩
+  · intro p hp
+    have hp' := hwc p hp
+    cases hg : args[p.1]? with
+    | none => rw [hg] at hp'; simp at hp'
+    | some s =>
+      rw [hg] at hp'; dsimp only at hp'
+      cases hsv : getAbsSlot st s with
+      | entryArg i =>
+        rw [hsv] at hp'
+        have hsat := getAbsSlot_sat hs s; rw [hsv] at hsat; simp only [AbsValSat] at hsat
+        have hmem_w : (i, p.2) ∈ pre.writableConst := List.contains_iff_mem.mp hp'
+        have hw_sat := hpre.2.1 (i, p.2) hmem_w
+        rw [harg_eval p.1 s hg (hlt4_of_some halen hg), hsat]; exact hw_sat
+      | _ => rw [hsv] at hp'; simp at hp'
+  · intro s hsm
+    have hs' := hsl s hsm
+    cases hg1 : args[s.1]? with
+    | none => rw [hg1] at hs'; simp at hs'
+    | some pS =>
+      rw [hg1] at hs'
+      cases hg2 : args[s.2.1]? with
+      | none => rw [hg2] at hs'; simp at hs'
+      | some lS =>
+        rw [hg2] at hs'; dsimp only at hs'; simp only [Bool.and_eq_true, decide_eq_true_eq] at hs'
+        have hsc := checkSliceArg_sat hs hs'.1 hs'.2
+        rw [harg_eval s.1 pS hg1 (hlt4_of_some halen hg1),
+            harg_eval s.2.1 lS hg2 (hlt4_of_some halen hg2)]
+        exact ⟨hs'.1, hsc.1, hsc.2⟩
+  · intro t ht
+    cases hts : cpre.readableTables with
+    | nil => rw [hts] at ht; cases ht
+    | cons _ _ => rw [hts] at htbl; simp at htbl
+  · intro b hb
+    have hb' := hab b hb
+    cases hg : args[b.1]? with
+    | none => rw [hg] at hb'; simp at hb'
+    | some s =>
+      rw [hg] at hb'; dsimp only at hb'; simp only [Bool.and_eq_true, decide_eq_true_eq] at hb'
+      cases hub : getUpperBound st s with
+      | none => rw [hub] at hb'; simp at hb'
+      | some hi =>
+        rw [hub] at hb'; dsimp only at hb'; simp only [decide_eq_true_eq] at hb'
+        have hlo := getLowerBound_sat (s := s) hs
+        have hhi := getUpperBound_sat hs hub
+        rw [harg_eval b.1 s hg (hlt4_of_some halen hg)]; exact ⟨by omega, by omega⟩
+
+private theorem joinAbsState_sat_left {pre a0 a1 a2 a3 initMem readable env mem stT stE}
+    (hsT : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem stT) :
+    AbsStateSat pre a0 a1 a2 a3 initMem readable env mem (joinAbsState stT stE) := by
+  unfold joinAbsState
+  dsimp only
+  have hlifted_aux : ∀ (zeros : List Nat) (baseFs : List AbsFact) (stOther : AbsState)
+      (initG : List (Nat × List AbsFact)),
+      (∀ flag ∈ zeros, env flag = 0#64) →
+      (∀ g ∈ initG, env g.1 ≠ 0#64 → ∀ f ∈ g.2, AbsFactSat readable env f) →
+      ∀ g ∈ zeros.foldl (fun acc flag =>
+        let fs := mergeFacts (getGuardFacts stOther.guardTrue flag) baseFs
+        let prev := getGuardFacts acc flag
+        setGuardFacts acc flag (mergeFacts fs prev)) initG,
+        env g.1 ≠ 0#64 → ∀ f ∈ g.2, AbsFactSat readable env f := by
+    intro zeros baseFs stOther
+    induction zeros with
+    | nil => intro initG _ hinit; exact hinit
+    | cons z zs ih =>
+      intro initG hz hinit
+      simp only [List.foldl_cons]
+      apply ih _ (fun fl hfl => hz fl (List.mem_cons_of_mem _ hfl))
+      intro g hg hnz f hf
+      rcases setGuardFacts_mem hg with ⟨hge, _⟩ | ⟨hgm, _⟩
+      · exact absurd (hz z (List.mem_cons_self ..)) (by rw [← hge]; exact hnz)
+      · exact hinit g hgm hnz f hf
+  have hlifted_from_self : ∀ (zeros : List Nat) (initG : List (Nat × List AbsFact)),
+      (∀ g ∈ initG, env g.1 ≠ 0#64 → ∀ f ∈ g.2, AbsFactSat readable env f) →
+      ∀ g ∈ zeros.foldl (fun acc flag =>
+        let fs := mergeFacts (getGuardFacts stT.guardTrue flag)
+          (mergeFacts (slotRangeFacts (stT.slots.filter (fun p => getAbsSlot stE p.1 != p.2))) stT.facts)
+        let prev := getGuardFacts acc flag
+        setGuardFacts acc flag (mergeFacts fs prev)) initG,
+        env g.1 ≠ 0#64 → ∀ f ∈ g.2, AbsFactSat readable env f := by
+    intro zeros
+    induction zeros with
+    | nil => intro initG hinit; exact hinit
+    | cons z zs ih =>
+      intro initG hinit
+      simp only [List.foldl_cons]
+      apply ih
+      intro g hg hnz f hf
+      rcases setGuardFacts_mem hg with ⟨hge, hgf⟩ | ⟨hgm, _⟩
+      · rw [hgf] at hf
+        rcases mergeFacts_mem hf with h1 | hprev
+        · rcases mergeFacts_mem h1 with hgt | hbase
+          · exact getGuardTrue_sat hsT (by rw [← hge]; exact hnz) hgt
+          · rcases mergeFacts_mem hbase with hr | hfa
+            · exact slotRangeFacts_sat_of (fun p hp => hsT.slots_ok p (List.mem_filter.mp hp).1) hr
+            · exact hsT.facts_ok f hfa
+        · rcases getGuardFacts_mem hprev with ⟨gp, hgp, hgpe, hfgp⟩
+          exact hinit gp hgp (by rw [hgpe, ← hge]; exact hnz) f hfgp
+      · exact hinit g hgm hnz f hf
+  refine ⟨fun h => hsT.memClean_ok (Bool.and_eq_true _ _ |>.mp h).1, ?_, ?_, ?_, ?_⟩
+  · intro p hp
+    exact hsT.slots_ok p (List.mem_filter.mp hp).1
+  · intro f hf
+    exact hsT.facts_ok f (List.mem_filter.mp hf).1
+  · intro g hg hnz f hf
+    have hg' := (List.mem_filter.mp hg).1
+    apply hlifted_from_self _ _ _ g hg' hnz f hf
+    apply hlifted_aux
+    · intro fl hfl
+      rcases List.mem_filterMap.mp hfl with ⟨p, hpm, hpe⟩
+      split at hpe
+      · rename_i hzv
+        injection hpe with hfl_eq; subst hfl_eq
+        have hps := hsT.slots_ok p hpm
+        rw [eq_of_beq (Bool.and_eq_true _ _ |>.mp hzv).1] at hps
+        exact hps
+      · cases hpe
+    · intro g0 hg0 hnz0 f0 hf0
+      rcases List.mem_map.mp hg0 with ⟨p, hpm, rfl⟩
+      exact hsT.guardTrue_ok p hpm hnz0 f0 (List.mem_filter.mp hf0).1
+  · intro g hg hz f hf
+    have hg' := (List.mem_filter.mp hg).1
+    rcases List.mem_map.mp hg' with ⟨p, hpm, rfl⟩
+    exact hsT.guardFalse_ok p hpm hz f (List.mem_filter.mp hf).1
+
+private theorem joinAbsState_sat_right {pre a0 a1 a2 a3 initMem readable env mem stT stE}
+    (hsE : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem stE) :
+    AbsStateSat pre a0 a1 a2 a3 initMem readable env mem (joinAbsState stT stE) := by
+  unfold joinAbsState
+  dsimp only
+  have hlifted_from_self : ∀ (zeros : List Nat) (initG : List (Nat × List AbsFact)),
+      (∀ g ∈ initG, env g.1 ≠ 0#64 → ∀ f ∈ g.2, AbsFactSat readable env f) →
+      ∀ g ∈ zeros.foldl (fun acc flag =>
+        let fs := mergeFacts (getGuardFacts stE.guardTrue flag)
+          (mergeFacts (slotRangeFacts (stE.slots.filter (fun p => getAbsSlot stT p.1 != p.2))) stE.facts)
+        let prev := getGuardFacts acc flag
+        setGuardFacts acc flag (mergeFacts fs prev)) initG,
+        env g.1 ≠ 0#64 → ∀ f ∈ g.2, AbsFactSat readable env f := by
+    intro zeros
+    induction zeros with
+    | nil => intro initG hinit; exact hinit
+    | cons z zs ih =>
+      intro initG hinit
+      simp only [List.foldl_cons]
+      apply ih
+      intro g hg hnz f hf
+      rcases setGuardFacts_mem hg with ⟨hge, hgf⟩ | ⟨hgm, _⟩
+      · rw [hgf] at hf
+        rcases mergeFacts_mem hf with h1 | hprev
+        · rcases mergeFacts_mem h1 with hgt | hbase
+          · exact getGuardTrue_sat hsE (by rw [← hge]; exact hnz) hgt
+          · rcases mergeFacts_mem hbase with hr | hfa
+            · exact slotRangeFacts_sat_of (fun p hp => hsE.slots_ok p (List.mem_filter.mp hp).1) hr
+            · exact hsE.facts_ok f hfa
+        · rcases getGuardFacts_mem hprev with ⟨gp, hgp, hgpe, hfgp⟩
+          exact hinit gp hgp (by rw [hgpe, ← hge]; exact hnz) f hfgp
+      · exact hinit g hgm hnz f hf
+  have hlifted_zero : ∀ (zeros : List Nat) (baseFs : List AbsFact) (stOther : AbsState)
+      (initG : List (Nat × List AbsFact)),
+      (∀ flag ∈ zeros, env flag = 0#64) →
+      (∀ g ∈ initG, env g.1 ≠ 0#64 → ∀ f ∈ g.2, AbsFactSat readable env f) →
+      ∀ g ∈ zeros.foldl (fun acc flag =>
+        let fs := mergeFacts (getGuardFacts stOther.guardTrue flag) baseFs
+        let prev := getGuardFacts acc flag
+        setGuardFacts acc flag (mergeFacts fs prev)) initG,
+        env g.1 ≠ 0#64 → ∀ f ∈ g.2, AbsFactSat readable env f := by
+    intro zeros baseFs stOther
+    induction zeros with
+    | nil => intro initG _ hinit; exact hinit
+    | cons z zs ih =>
+      intro initG hz hinit
+      simp only [List.foldl_cons]
+      apply ih _ (fun fl hfl => hz fl (List.mem_cons_of_mem _ hfl))
+      intro g hg hnz f hf
+      rcases setGuardFacts_mem hg with ⟨hge, _⟩ | ⟨hgm, _⟩
+      · exact absurd (hz z (List.mem_cons_self ..)) (by rw [← hge]; exact hnz)
+      · exact hinit g hgm hnz f hf
+  refine ⟨fun h => hsE.memClean_ok (Bool.and_eq_true _ _ |>.mp h).2, ?_, ?_, ?_, ?_⟩
+  · intro p hp
+    have hcond := (List.mem_filter.mp hp).2
+    have hsat := getAbsSlot_sat hsE p.1
+    rw [eq_of_beq hcond] at hsat
+    exact hsat
+  · intro f hf
+    exact hsE.facts_ok f (List.contains_iff_mem.mp (List.mem_filter.mp hf).2)
+  · intro g hg hnz f hf
+    have hg' := (List.mem_filter.mp hg).1
+    apply hlifted_zero _ _ _ _ _ _ g hg' hnz f hf
+    · intro fl hfl
+      rcases List.mem_filterMap.mp hfl with ⟨p, hpm, hpe⟩
+      split at hpe
+      · rename_i hzv
+        injection hpe with hfl_eq; subst hfl_eq
+        have hps := hsE.slots_ok p hpm
+        rw [eq_of_beq (Bool.and_eq_true _ _ |>.mp hzv).1] at hps
+        exact hps
+      · cases hpe
+    · apply hlifted_from_self
+      intro g0 hg0 hnz0 f0 hf0
+      rcases List.mem_map.mp hg0 with ⟨p, hpm, rfl⟩
+      exact getGuardTrue_sat hsE hnz0 (List.contains_iff_mem.mp (List.mem_filter.mp hf0).2)
+  · intro g hg hz f hf
+    have hg' := (List.mem_filter.mp hg).1
+    rcases List.mem_map.mp hg' with ⟨p, hpm, rfl⟩
+    exact getGuardFalse_sat hsE hz (List.contains_iff_mem.mp (List.mem_filter.mp hf).2)
+
+private theorem absSubsumes_sat {pre a0 a1 a2 a3 initMem readable env mem stA stB}
+    (hsA : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem stA)
+    (hsub : absSubsumes stA stB = true) :
+    AbsStateSat pre a0 a1 a2 a3 initMem readable env mem stB := by
+  unfold absSubsumes at hsub
+  simp only [Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hsub
+  rcases hsub with ⟨⟨⟨⟨hclean, hslots⟩, hfacts⟩, hgt⟩, hgf⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro hb
+    rcases hclean with hf | ha
+    · rw [hb] at hf; cases hf
+    · exact hsA.memClean_ok ha
+  · intro p hp
+    have heq := eq_of_beq (hslots p hp)
+    have hsat := getAbsSlot_sat hsA p.1
+    rw [heq] at hsat; exact hsat
+  · intro f hf
+    exact hsA.facts_ok f (List.contains_iff_mem.mp (hfacts f hf))
+  · intro g hg hnz f hf
+    exact getGuardTrue_sat hsA hnz (List.contains_iff_mem.mp (hgt g hg f hf))
+  · intro g hg hz f hf
+    exact getGuardFalse_sat hsA hz (List.contains_iff_mem.mp (hgf g hg f hf))
+
+private theorem widenForLoop_sat {pre a0 a1 a2 a3 initMem readable env mem st iterSlot body nv}
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st) :
+    AbsStateSat pre a0 a1 a2 a3 initMem readable (updateSlot env iterSlot nv) mem
+      (widenForLoop st iterSlot body) := by
+  unfold widenForLoop
+  refine ⟨hs.memClean_ok, ?_, ?_, (fun _ h _ _ _ => by cases h), (fun _ h _ _ _ => by cases h)⟩
+  · intro p hp
+    rcases List.mem_filter.mp hp with ⟨hpm, hkeep⟩
+    have hps := hs.slots_ok p hpm
+    by_cases hpi : p.1 = iterSlot
+    · simp [hpi] at hkeep
+    · have hupd : updateSlot env iterSlot nv p.1 = env p.1 := by simp [updateSlot, beq_false_of_ne hpi]
+      rw [hupd]
+      have hnot : absValMentions iterSlot p.2 = false := by
+        cases hv : p.2 with
+        | ptrPlusSlot bArg offS =>
+          rw [hv] at hkeep
+          simp only [beq_false_of_ne hpi, Bool.false_eq_true, ↓reduceIte] at hkeep
+          split at hkeep
+          · simp only [Bool.and_eq_true, bne_iff_ne] at hkeep
+            exact beq_false_of_ne hkeep.1
+          · simp at hkeep
+        | tableIndirLen tIdx eS =>
+          rw [hv] at hkeep
+          simp only [beq_false_of_ne hpi, Bool.false_eq_true, ↓reduceIte] at hkeep
+          split at hkeep
+          · simp only [Bool.and_eq_true, bne_iff_ne] at hkeep
+            exact beq_false_of_ne hkeep.1
+          · simp at hkeep
+        | _ => rfl
+      exact absValSat_update_unmentioned hnot hps
+  · intro f hf
+    rcases List.mem_filter.mp hf with ⟨hfm, hunmod⟩
+    have hfs := hs.facts_ok f hfm
+    have hnot : absFactMentions iterSlot f = false := by
+      cases f <;> simp only [Bool.and_eq_true, bne_iff_ne] at hunmod <;>
+        simp [absFactMentions, beq_false_of_ne, hunmod]
+    exact absFactSat_update_unmentioned hnot hfs
+
+private theorem evalBinOpAbs_sat {pre a0 a1 a2 a3 initMem readable writable env mem st op dst lhs rhs}
+    (hpre : EntryPreSatRaw pre a0 a1 a2 a3 initMem readable writable)
+    (hs : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st) :
+    AbsStateSat pre a0 a1 a2 a3 initMem readable
+      (updateSlot env dst (evalScalarBinOp op (env lhs) (env rhs))) mem
+      (evalBinOpAbs pre st op dst lhs rhs) := by
+  let nv := evalScalarBinOp op (env lhs) (env rhs)
+  let env' := updateSlot env dst nv
+  change AbsStateSat pre a0 a1 a2 a3 initMem readable env' mem (evalBinOpAbs pre st op dst lhs rhs)
+  unfold evalBinOpAbs
+  dsimp only
+  -- Step 1: Prove `AbsValSat` for `newVal` on `nv`
+  have hnewVal : AbsValSat pre a0 a1 a2 a3 mem env'
+      (match op with
+       | .add =>
+         match getAbsSlot st lhs, getAbsSlot st rhs with
+         | .entryArg bArg, .tableByteOff tblIdx =>
+           match pre.readableTables[tblIdx]? with
+           | some t => if t.baseArgIdx == bArg then .tableEntryPtr tblIdx else .top
+           | none => .top
+         | .entryArg bArg, _ =>
+           match getConstNat st rhs with
+           | some c => if c < 2 ^ 32 then .ptrPlusConst bArg c else .top
+           | none => if rhs != dst then .ptrPlusSlot bArg rhs else .top
+         | _, _ =>
+           match getUpperBound st lhs, getUpperBound st rhs with
+           | some a, some b => if a + b < 2 ^ 64 then .range (getLowerBound st lhs + getLowerBound st rhs) (a + b) else .top
+           | _, _ => .top
+       | .sub =>
+         if st.facts.contains (.slotLeSlot rhs lhs) then
+           match getUpperBound st lhs with
+           | some a => .range 0 a
+           | none => .top
+         else .top
+       | .band =>
+         match getAbsSlot st rhs with
+         | .entryArg mArg =>
+           match pre.readableTables.findIdx? (fun t => t.maskArgIdx == mArg) with
+           | some tblIdx => .tableIdx tblIdx
+           | none =>
+             match getUpperBound st rhs with
+             | some b => .range 0 b
+             | none => .top
+         | _ =>
+           match getUpperBound st lhs, getUpperBound st rhs with
+           | some a, some b => .range 0 (Nat.min a b)
+           | some a, none => .range 0 a
+           | none, some b => .range 0 b
+           | none, none => .top
+       | .bor =>
+         match getUpperBound st lhs, getUpperBound st rhs with
+         | some a, some b => if a + b < 2 ^ 64 then .range 0 (a + b) else .top
+         | _, _ => .top
+       | .shl =>
+         match getAbsSlot st lhs, getConstNat st rhs with
+         | .tableIdx tblIdx, some sh =>
+           match pre.readableTables[tblIdx]? with
+           | some t => if t.strideShift == sh then .tableByteOff tblIdx else .top
+           | none => .top
+         | _, some sh =>
+           if sh < 30 then
+             match getUpperBound st lhs with
+             | some a => if a * 2 ^ sh < 2 ^ 64 then .range (getLowerBound st lhs * 2 ^ sh) (a * 2 ^ sh) else .top
+             | none => .top
+           else .top
+         | _, none => .top
+       | .shr =>
+         match getConstNat st rhs with
+         | some sh =>
+           if sh < 64 then
+             match getUpperBound st lhs with
+             | some a => .range (getLowerBound st lhs / 2 ^ sh) (a / 2 ^ sh)
+             | none => .top
+           else .top
+         | none => .top
+       | .eq | .ne | .ult | .ule | .slt | .sle => .range 0 1
+       | _ => .top) nv := by
+    cases op with
+    | add =>
+      dsimp only
+      have hl_sat := getAbsSlot_sat hs lhs
+      have hr_sat := getAbsSlot_sat hs rhs
+      have hadd_range : ∀ a b, getUpperBound st lhs = some a → getUpperBound st rhs = some b →
+          a + b < 2 ^ 64 →
+          getLowerBound st lhs + getLowerBound st rhs ≤ (env lhs + env rhs).toNat ∧
+          (env lhs + env rhs).toNat ≤ a + b := by
+        intro a b ha hb hlt
+        have h1 := getLowerBound_sat (s := lhs) hs
+        have h2 := getLowerBound_sat (s := rhs) hs
+        have h3 := getUpperBound_sat hs ha
+        have h4 := getUpperBound_sat hs hb
+        rw [BitVec.toNat_add, Nat.mod_eq_of_lt (by omega)]
+        exact ⟨by omega, by omega⟩
+      cases hlv : getAbsSlot st lhs with
+      | entryArg bArg =>
+        rw [hlv] at hl_sat; simp only [AbsValSat] at hl_sat
+        cases hrv : getAbsSlot st rhs with
+        | tableByteOff tblIdx =>
+          rw [hrv] at hr_sat
+          cases ht : pre.readableTables[tblIdx]? with
+          | none => simp only [ht, AbsValSat]
+          | some t =>
+            simp only [ht]
+            by_cases hbe : (t.baseArgIdx == bArg) = true
+            · simp only [hbe, ↓reduceIte, AbsValSat]
+              have hb_eq : t.baseArgIdx = bArg := eq_of_beq hbe
+              rcases hr_sat with ⟨t', idxV, ht', hidxV, hr_eq⟩
+              rw [ht] at ht'; injection ht' with hteq; subst hteq
+              exact ⟨t, idxV, ht, hidxV, by simp only [nv, evalScalarBinOp, hl_sat, hr_eq, hb_eq]⟩
+            · simp only [ite_eq_right (fun h => absurd h hbe), AbsValSat]
+        | _ =>
+          dsimp only
+          cases hrc : getConstNat st rhs with
+          | some c =>
+            dsimp only
+            by_cases hc32 : c < 2 ^ 32
+            · simp only [hc32, ↓reduceIte]
+              have hcs := (getConstNat_sat hs hrc).2
+              simp only [AbsValSat, nv, evalScalarBinOp, hl_sat, hcs]
+            · simp only [hc32, ↓reduceIte]; trivial
+          | none =>
+            dsimp only
+            by_cases hne : (rhs != dst) = true
+            · simp only [hne, ↓reduceIte]
+              have hne' : rhs ≠ dst := bne_iff_ne.mp hne
+              simp only [AbsValSat, nv, evalScalarBinOp, env', updateSlot, beq_false_of_ne hne', Bool.false_eq_true, ↓reduceIte, hl_sat]
+            · simp only [hne]; trivial
+      | _ =>
+        dsimp only
+        cases ha : getUpperBound st lhs with
+        | none => simp only [AbsValSat]
+        | some a =>
+          cases hb : getUpperBound st rhs with
+          | none => simp only [AbsValSat]
+          | some b =>
+            dsimp only
+            split
+            · rename_i hlt; exact hadd_range a b ha hb hlt
+            · simp only [AbsValSat]
+    | sub =>
+      dsimp only
+      split
+      · rename_i hle
+        cases ha : getUpperBound st lhs with
+        | none => simp only [AbsValSat]
+        | some a =>
+          have hle_s := hs.facts_ok (.slotLeSlot rhs lhs) (List.contains_iff_mem.mp hle)
+          simp only [AbsFactSat] at hle_s
+          have hhi := getUpperBound_sat hs ha
+          have hl_lt := (env lhs).isLt
+          have hr_lt := (env rhs).isLt
+          simp only [AbsValSat, nv, evalScalarBinOp]
+          rw [BitVec.toNat_sub]
+          have hsub : (2 ^ 64 - (env rhs).toNat + (env lhs).toNat) % 2 ^ 64 = (env lhs).toNat - (env rhs).toNat := by
+            have : 2 ^ 64 - (env rhs).toNat + (env lhs).toNat = 2 ^ 64 + ((env lhs).toNat - (env rhs).toNat) := by omega
+            rw [this, Nat.add_mod_left, Nat.mod_eq_of_lt (by omega)]
+          rw [hsub]; exact ⟨Nat.zero_le _, by omega⟩
+      · simp only [AbsValSat]
+    | band =>
+      dsimp only
+      cases hrv : getAbsSlot st rhs with
+      | entryArg mArg =>
+        have hr_sat := getAbsSlot_sat hs rhs; rw [hrv] at hr_sat; simp only [AbsValSat] at hr_sat
+        cases hfi : pre.readableTables.findIdx? (fun t => t.maskArgIdx == mArg) with
+        | some tblIdx =>
+          simp only [hfi, AbsValSat]
+          have hlt : tblIdx < pre.readableTables.length := by
+            have := List.findIdx?_eq_some_iff_findIdx_eq.mp hfi; omega
+          have hpred : (pre.readableTables[tblIdx]'hlt).maskArgIdx == mArg :=
+            (List.findIdx?_eq_some_iff_getElem.mp hfi).2.1
+          have hget : pre.readableTables[tblIdx]? = some (pre.readableTables[tblIdx]'hlt) :=
+            List.getElem?_eq_getElem hlt
+          refine ⟨pre.readableTables[tblIdx]'hlt, hget, ?_⟩
+          rw [eq_of_beq hpred, ← hr_sat]
+          exact bv64_land_le_right (env lhs) (env rhs)
+        | none =>
+          simp only [hfi]
+          cases hb : getUpperBound st rhs with
+          | none => simp only [AbsValSat]
+          | some b =>
+            simp only [AbsValSat]
+            have hhi := getUpperBound_sat hs hb
+            exact ⟨Nat.zero_le _, Nat.le_trans (bv64_land_le_right _ _) hhi⟩
+      | _ =>
+        dsimp only
+        cases ha : getUpperBound st lhs with
+        | some a =>
+          have hha := getUpperBound_sat hs ha
+          cases hb : getUpperBound st rhs with
+          | some b =>
+            have hhb := getUpperBound_sat hs hb
+            exact ⟨Nat.zero_le _, Nat.le_min.mpr ⟨Nat.le_trans (bv64_land_le_left _ _) hha, Nat.le_trans (bv64_land_le_right _ _) hhb⟩⟩
+          | none => exact ⟨Nat.zero_le _, Nat.le_trans (bv64_land_le_left _ _) hha⟩
+        | none =>
+          cases hb : getUpperBound st rhs with
+          | some b => exact ⟨Nat.zero_le _, Nat.le_trans (bv64_land_le_right _ _) (getUpperBound_sat hs hb)⟩
+          | none => simp only [AbsValSat]
+    | bor =>
+      dsimp only
+      cases ha : getUpperBound st lhs with
+      | none => simp only [AbsValSat]
+      | some a =>
+        cases hb : getUpperBound st rhs with
+        | none => simp only [AbsValSat]
+        | some b =>
+          dsimp only
+          split
+          · exact ⟨Nat.zero_le _, Nat.le_trans (bv64_lor_le_add _ _) (Nat.add_le_add (getUpperBound_sat hs ha) (getUpperBound_sat hs hb))⟩
+          · simp only [AbsValSat]
+    | shl =>
+      dsimp only
+      cases hlv : getAbsSlot st lhs with
+      | tableIdx tblIdx =>
+        have hl_sat := getAbsSlot_sat hs lhs; rw [hlv] at hl_sat
+        cases hrc : getConstNat st rhs with
+        | none => simp only [AbsValSat]
+        | some sh =>
+          dsimp only
+          cases ht : pre.readableTables[tblIdx]? with
+          | none => trivial
+          | some t =>
+            dsimp only
+            by_cases hsheq : (t.strideShift == sh) = true
+            · simp only [hsheq, ↓reduceIte]
+              have hsh_eq : t.strideShift = sh := eq_of_beq hsheq
+              rcases hl_sat with ⟨t', ht', hidx_le⟩
+              rw [ht] at ht'; injection ht' with hteq; subst hteq
+              have htsat := hpre.2.2.2.1 t (List.mem_of_getElem? ht)
+              have hsh_lt : t.strideShift < 30 := htsat.1
+              have htot_lt : (t.maxMask + 1) * 2 ^ t.strideShift < 2 ^ 62 := htsat.2.2.1
+              have hrc_nat := (getConstNat_sat hs hrc).1
+              have hsh_lt64 : (env rhs).toNat % 64 = t.strideShift := by rw [hrc_nat, ← hsh_eq, Nat.mod_eq_of_lt (by omega)]
+              have hno : (env lhs).toNat * 2 ^ t.strideShift < 2 ^ 64 := by
+                have h1 : (env lhs).toNat ≤ t.maxMask := Nat.le_trans hidx_le htsat.2.1
+                have h2 : (env lhs).toNat * 2 ^ t.strideShift ≤ (t.maxMask + 1) * 2 ^ t.strideShift :=
+                  Nat.mul_le_mul_right _ (by omega)
+                omega
+              refine ⟨t, (env lhs).toNat, ht, hidx_le, ?_⟩
+              apply BitVec.eq_of_toNat_eq
+              simp only [nv, evalScalarBinOp, hsh_lt64]
+              rw [bv64_shl_toNat _ _ hno, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hno]
+            · simp only [hsheq]; trivial
+      | _ =>
+        cases hrc : getConstNat st rhs with
+        | none => simp only [AbsValSat]
+        | some sh =>
+          dsimp only
+          split
+          · rename_i hsh30
+            cases ha : getUpperBound st lhs with
+            | none => simp only [AbsValSat]
+            | some a =>
+              dsimp only
+              split
+              · rename_i hno
+                have hlo := getLowerBound_sat (s := lhs) hs
+                have hhi := getUpperBound_sat hs ha
+                have hrc_nat := (getConstNat_sat hs hrc).1
+                have hsh_mod : (env rhs).toNat % 64 = sh := by rw [hrc_nat, Nat.mod_eq_of_lt (by omega)]
+                have hno_cur : (env lhs).toNat * 2 ^ sh < 2 ^ 64 :=
+                  Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ hhi) hno
+                simp only [AbsValSat, nv, evalScalarBinOp, hsh_mod]
+                rw [bv64_shl_toNat _ _ hno_cur]
+                exact ⟨Nat.mul_le_mul_right _ hlo, Nat.mul_le_mul_right _ hhi⟩
+              · simp only [AbsValSat]
+          · simp only [AbsValSat]
+    | shr =>
+      dsimp only
+      cases hrc : getConstNat st rhs with
+      | none => simp only [AbsValSat]
+      | some sh =>
+        dsimp only
+        split
+        · rename_i hsh64
+          cases ha : getUpperBound st lhs with
+          | none => simp only [AbsValSat]
+          | some a =>
+            have hlo := getLowerBound_sat (s := lhs) hs
+            have hhi := getUpperBound_sat hs ha
+            have hrc_nat := (getConstNat_sat hs hrc).1
+            have hsh_mod : (env rhs).toNat % 64 = sh := by rw [hrc_nat, Nat.mod_eq_of_lt hsh64]
+            simp only [AbsValSat, nv, evalScalarBinOp, hsh_mod, bv64_shr_toNat]
+            exact ⟨Nat.div_le_div_right hlo, Nat.div_le_div_right hhi⟩
+        · simp only [AbsValSat]
+    | eq | ne | ult | ule | slt | sle =>
+      simp only [AbsValSat, nv, evalScalarBinOp]
+      split <;> simp
+    | mul | bxor => simp only [AbsValSat]
+  have hst1 := setAbsSlotVal_sat (nv := nv) hs hnewVal
+  -- Step 2 & 3: Prove `facts_ok`, `guardTrue_ok`, and `guardFalse_ok` directly on the goal
+  refine ⟨hst1.memClean_ok, hst1.slots_ok, ?_, ?_, ?_⟩
+  · refine (addFacts_sat hst1 ?_).facts_ok
+    intro f hf
+    by_cases hself : (lhs == dst || rhs == dst) = true
+    · simp only [hself, ↓reduceIte] at hf; cases hf
+    · simp only [hself, Bool.false_eq_true, ↓reduceIte] at hf
+      simp only [Bool.not_eq_true, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hself
+      have hl_upd : env' lhs = env lhs := by simp [env', updateSlot, beq_false_of_ne hself.1]
+      have hr_upd : env' rhs = env rhs := by simp [env', updateSlot, beq_false_of_ne hself.2]
+      have hd_upd : env' dst = nv := by simp [env', updateSlot]
+      cases op with
+      | add =>
+        cases hlc : getConstNat st lhs with
+        | some c =>
+          rw [hlc] at hf
+          cases hrb : getUpperBound st rhs with
+          | some b =>
+            rw [hrb] at hf; dsimp only at hf
+            split at hf
+            · rename_i hlt
+              simp only [List.mem_singleton] at hf; subst hf
+              have hc := (getConstNat_sat hs hlc).1
+              have hb := getUpperBound_sat hs hrb
+              simp only [AbsFactSat, updateSlot, beq_self_eq_true, ↓reduceIte, beq_false_of_ne hself.2, Bool.false_eq_true, nv, evalScalarBinOp]
+              rw [BitVec.toNat_add, hc, Nat.mod_eq_of_lt (by omega)]; omega
+            · cases hf
+          | none =>
+            rw [hrb] at hf
+            cases hrc : getConstNat st rhs with
+            | some c2 =>
+              rw [hrc] at hf
+              cases hlb : getUpperBound st lhs with
+              | some a =>
+                rw [hlb] at hf; dsimp only at hf
+                split at hf
+                · rename_i hlt
+                  simp only [List.mem_singleton] at hf; subst hf
+                  have hc := (getConstNat_sat hs hrc).1
+                  have ha := getUpperBound_sat hs hlb
+                  simp only [AbsFactSat, updateSlot, beq_self_eq_true, ↓reduceIte, beq_false_of_ne hself.1, Bool.false_eq_true, nv, evalScalarBinOp]
+                  rw [BitVec.toNat_add, hc, Nat.mod_eq_of_lt (by omega)]
+                · cases hf
+              | none => rw [hlb] at hf; cases hf
+            | none => rw [hrc] at hf; cases hf
+        | none =>
+          rw [hlc] at hf
+          cases hrc : getConstNat st rhs with
+          | some c =>
+            rw [hrc] at hf
+            cases hlb : getUpperBound st lhs with
+            | some a =>
+              rw [hlb] at hf; dsimp only at hf
+              split at hf
+              · rename_i hlt
+                simp only [List.mem_singleton] at hf; subst hf
+                have hc := (getConstNat_sat hs hrc).1
+                have ha := getUpperBound_sat hs hlb
+                simp only [AbsFactSat, updateSlot, beq_self_eq_true, ↓reduceIte, beq_false_of_ne hself.1, Bool.false_eq_true, nv, evalScalarBinOp]
+                rw [BitVec.toNat_add, hc, Nat.mod_eq_of_lt (by omega)]
+              · cases hf
+            | none => rw [hlb] at hf; cases hf
+          | none => rw [hrc] at hf; cases hf
+      | sub =>
+        dsimp only at hf
+        split at hf
+        · rename_i hle_c
+          have hle_s : (env rhs).toNat ≤ (env lhs).toNat :=
+            hs.facts_ok (.slotLeSlot rhs lhs) (List.contains_iff_mem.mp hle_c)
+          have hdiff : (env' rhs).toNat ≤ (env' lhs).toNat ∧ (env' dst).toNat = (env' lhs).toNat - (env' rhs).toNat := by
+            rw [hl_upd, hr_upd, hd_upd]
+            have hl_lt := (env lhs).isLt
+            have hr_lt := (env rhs).isLt
+            simp only [nv, evalScalarBinOp, BitVec.toNat_sub]
+            have : 2 ^ 64 - (env rhs).toNat + (env lhs).toNat = 2 ^ 64 + ((env lhs).toNat - (env rhs).toNat) := by omega
+            rw [this, Nat.add_mod_left, Nat.mod_eq_of_lt (by omega)]
+            exact ⟨hle_s, rfl⟩
+          have hfold_ok : ∀ (fs : List AbsFact) (acc : List AbsFact),
+              (∀ x ∈ fs, AbsFactSat readable env x) →
+              (∀ x ∈ acc, AbsFactSat readable env' x) →
+              ∀ x ∈ fs.foldl (fun acc f =>
+                match f with
+                | .eqSumConst offS sA c =>
+                  if sA == rhs && offS != dst then
+                    st.facts.foldl (fun acc2 g =>
+                      match g with
+                      | .sumConstLeSlot sT c2 limS =>
+                        if sT == lhs && limS != dst && c ≤ c2 then
+                          addFactUnique (.sumSlotLeSlot offS dst limS) acc2
+                        else acc2
+                      | _ => acc2) acc
+                  else acc
+                | _ => acc) acc,
+                AbsFactSat readable env' x := by
+            intro fs
+            induction fs with
+            | nil => intro acc _ hacc x hx; exact hacc x hx
+            | cons f0 rest ih =>
+              intro acc hfs hacc x hx
+              simp only [List.foldl_cons] at hx
+              apply ih _ (fun y hy => hfs y (List.mem_cons_of_mem _ hy)) _ x hx
+              intro y hy
+              cases f0 with
+              | eqSumConst offS sA c =>
+                dsimp only at hy
+                split at hy
+                · rename_i hcond1
+                  simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at hcond1
+                  rcases hcond1 with ⟨rfl, hoff_ne⟩
+                  have hf0_sat := hfs (.eqSumConst offS sA c) (List.mem_cons_self ..)
+                  have aux2 : ∀ (gs : List AbsFact) (acc2 : List AbsFact),
+                      (∀ g ∈ gs, AbsFactSat readable env g) →
+                      (∀ z ∈ acc2, AbsFactSat readable env' z) →
+                      ∀ z ∈ gs.foldl (fun a2 g =>
+                        match g with
+                        | .sumConstLeSlot sT c2 limS =>
+                          if sT == lhs && limS != dst && c ≤ c2 then
+                            addFactUnique (.sumSlotLeSlot offS dst limS) a2
+                          else a2
+                        | _ => a2) acc2,
+                        AbsFactSat readable env' z := by
+                    intro gs
+                    induction gs with
+                    | nil => intro a2 _ ha2 z hz; exact ha2 z hz
+                    | cons g0 grest ihg =>
+                      intro a2 hgs ha2 z hz
+                      simp only [List.foldl_cons] at hz
+                      apply ihg _ (fun w hw => hgs w (List.mem_cons_of_mem _ hw)) _ z hz
+                      intro w hw
+                      cases g0 with
+                      | sumConstLeSlot sT c2 limS =>
+                        dsimp only at hw
+                        split at hw
+                        · rename_i hcond2
+                          simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne, decide_eq_true_eq] at hcond2
+                          rcases hcond2 with ⟨⟨rfl, hlim_ne⟩, hc_le⟩
+                          rcases addFactUnique_mem hw with rfl | hwa2
+                          · have hg0_sat := hgs (.sumConstLeSlot sT c2 limS) (List.mem_cons_self ..)
+                            have hoff_u : env' offS = env offS := by simp [env', updateSlot, beq_false_of_ne hoff_ne]
+                            have hlim_u : env' limS = env limS := by simp [env', updateSlot, beq_false_of_ne hlim_ne]
+                            simp only [AbsFactSat, hoff_u, hlim_u]
+                            rw [hdiff.2, hl_upd, hr_upd]
+                            dsimp only [AbsFactSat] at hf0_sat hg0_sat
+                            omega
+                          · exact ha2 w hwa2
+                        · exact ha2 w hw
+                      | _ => exact ha2 w hw
+                  exact aux2 st.facts acc hs.facts_ok hacc y hy
+                · exact hacc y hy
+              | _ => exact hacc y hy
+          exact hfold_ok st.facts [.eqDiff dst lhs rhs] hs.facts_ok
+            (fun y hy => by simp only [List.mem_singleton] at hy; subst hy; exact hdiff) f hf
+        · cases hf
+      | _ => cases hf
+  · intro g hg hnz f hf
+    rcases setGuardFacts_mem hg with ⟨hge, hgf⟩ | ⟨hgm, _⟩
+    · rw [hgf] at hf
+      by_cases hself : (lhs == dst || rhs == dst) = true
+      · simp only [hself, ↓reduceIte] at hf; cases hf
+      · simp only [hself, Bool.false_eq_true, ↓reduceIte] at hf
+        simp only [Bool.not_eq_true, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hself
+        have hl_upd : env' lhs = env lhs := by simp [env', updateSlot, beq_false_of_ne hself.1]
+        have hr_upd : env' rhs = env rhs := by simp [env', updateSlot, beq_false_of_ne hself.2]
+        have hd_upd : env' dst = nv := by simp [env', updateSlot]
+        cases op with
+        | eq =>
+          simp only [List.mem_singleton] at hf; subst hf
+          rw [hge, hd_upd] at hnz
+          simp only [nv, evalScalarBinOp] at hnz
+          split at hnz
+          · rename_i heq
+            simp only [AbsFactSat, hl_upd, hr_upd]; exact eq_of_beq heq
+          · exact absurd rfl hnz
+        | _ => cases hf
+    · exact hst1.guardTrue_ok g hgm hnz f hf
+  · intro g hg hz f hf
+    rcases setGuardFacts_mem hg with ⟨hge, hgf⟩ | ⟨hgm, _⟩
+    · rw [hgf] at hf
+      have hd_upd : env' dst = nv := by simp [env', updateSlot]
+      cases op with
+      | bor =>
+        rcases List.mem_filter.mp hf with ⟨hfm, hnot⟩
+        simp only [Bool.not_eq_true'] at hnot
+        rw [hge, hd_upd] at hz
+        simp only [nv, evalScalarBinOp] at hz
+        rcases (bv64_or_eq_zero_iff (env lhs) (env rhs)).mp hz with ⟨hl0, hr0⟩
+        apply absFactSat_update_unmentioned hnot
+        rcases mergeFacts_mem hfm with h1 | h2
+        · exact getGuardFalse_sat hs hl0 h1
+        · exact getGuardFalse_sat hs hr0 h2
+      | ult =>
+        by_cases hself : (lhs == dst || rhs == dst) = true
+        · simp only [hself, ↓reduceIte] at hf; cases hf
+        · simp only [hself, Bool.false_eq_true, ↓reduceIte] at hf
+          simp only [Bool.not_eq_true, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hself
+          have hl_upd : env' lhs = env lhs := by simp [env', updateSlot, beq_false_of_ne hself.1]
+          have hr_upd : env' rhs = env rhs := by simp [env', updateSlot, beq_false_of_ne hself.2]
+          rw [hge, hd_upd] at hz
+          simp only [nv, evalScalarBinOp] at hz
+          have hge_lr : (env rhs).toNat ≤ (env lhs).toNat := by
+            cases hult : BitVec.ult (env lhs) (env rhs) with
+            | true => rw [hult] at hz; simp at hz
+            | false =>
+              simp only [BitVec.ult, decide_eq_false_iff_not] at hult
+              omega
+          let base1 := match getConstNat st rhs with
+            | some c => addFactUnique (.constLe c lhs) [.slotLeSlot rhs lhs]
+            | none => [.slotLeSlot rhs lhs]
+          have hf2_ok : ∀ x ∈ (match getConstNat st lhs with | some c => addFactUnique (.slotLeConst rhs c) base1 | none => base1),
+              AbsFactSat readable env' x := by
+            have hbase_ok : ∀ x ∈ ([.slotLeSlot rhs lhs] : List AbsFact), AbsFactSat readable env' x := by
+              intro x hx; simp only [List.mem_singleton] at hx; subst hx
+              simp only [AbsFactSat, hl_upd, hr_upd]; exact hge_lr
+            have hf1_ok : ∀ x ∈ base1, AbsFactSat readable env' x := by
+              dsimp only [base1]
+              cases hrc : getConstNat st rhs with
+              | none => exact hbase_ok
+              | some c =>
+                intro x hx
+                rcases addFactUnique_mem hx with rfl | hx'
+                · simp only [AbsFactSat, hl_upd]; rw [← (getConstNat_sat hs hrc).1]; exact hge_lr
+                · exact hbase_ok x hx'
+            cases hlc : getConstNat st lhs with
+            | none => exact hf1_ok
+            | some c =>
+              intro x hx
+              rcases addFactUnique_mem hx with rfl | hx'
+              · simp only [AbsFactSat, hr_upd]; rw [← (getConstNat_sat hs hlc).1]; exact hge_lr
+              · exact hf1_ok x hx'
+          have hfold_ok : ∀ (fs : List AbsFact) (acc : List AbsFact),
+              (∀ y ∈ fs, AbsFactSat readable env y) →
+              (∀ y ∈ acc, AbsFactSat readable env' y) →
+              ∀ y ∈ fs.foldl (fun acc f0 =>
+                match f0 with
+                | .eqSumConst d sA c =>
+                  if d == rhs && sA != dst then
+                    let acc1 := addFactUnique (.sumConstLeSlot sA c lhs) acc
+                    let acc2 := addFactUnique (.slotLeSlot sA lhs) acc1
+                    st.facts.foldl (fun acc3 g0 =>
+                      match g0 with
+                      | .eqSumConst d2 sB c2 =>
+                        if d2 == sA && sB != dst then addFactUnique (.sumConstLeSlot sB (c2 + c) lhs) acc3
+                        else acc3
+                      | _ => acc3) acc2
+                  else acc
+                | _ => acc) acc,
+                AbsFactSat readable env' y := by
+            intro fs
+            induction fs with
+            | nil => intro acc _ hacc y hy; exact hacc y hy
+            | cons f0 rest ih =>
+              intro acc hfs hacc y hy
+              simp only [List.foldl_cons] at hy
+              apply ih _ (fun z hzm => hfs z (List.mem_cons_of_mem _ hzm)) _ y hy
+              intro z hzm
+              cases f0 with
+              | eqSumConst d sA c =>
+                dsimp only at hzm
+                split at hzm
+                · rename_i hcond1
+                  simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at hcond1
+                  rcases hcond1 with ⟨rfl, hsa_ne⟩
+                  have hf0_sat := hfs (.eqSumConst d sA c) (List.mem_cons_self ..)
+                  have hsa_upd : env' sA = env sA := by simp [env', updateSlot, beq_false_of_ne hsa_ne]
+                  have hacc2_ok : ∀ u ∈ addFactUnique (.slotLeSlot sA lhs) (addFactUnique (.sumConstLeSlot sA c lhs) acc),
+                      AbsFactSat readable env' u := by
+                    intro u hu
+                    rcases addFactUnique_mem hu with rfl | hu1
+                    · simp only [AbsFactSat, hsa_upd, hl_upd]; dsimp only [AbsFactSat] at hf0_sat; omega
+                    · rcases addFactUnique_mem hu1 with rfl | hu2
+                      · simp only [AbsFactSat, hsa_upd, hl_upd]; dsimp only [AbsFactSat] at hf0_sat; omega
+                      · exact hacc u hu2
+                  have aux2 : ∀ (gs : List AbsFact) (acc3 : List AbsFact),
+                      (∀ g ∈ gs, AbsFactSat readable env g) →
+                      (∀ u ∈ acc3, AbsFactSat readable env' u) →
+                      ∀ u ∈ gs.foldl (fun a3 g0 =>
+                        match g0 with
+                        | .eqSumConst d2 sB c2 =>
+                          if d2 == sA && sB != dst then addFactUnique (.sumConstLeSlot sB (c2 + c) lhs) a3
+                          else a3
+                        | _ => a3) acc3,
+                        AbsFactSat readable env' u := by
+                    intro gs
+                    induction gs with
+                    | nil => intro a3 _ ha3 u hu; exact ha3 u hu
+                    | cons g0 grest ihg =>
+                      intro a3 hgs ha3 u hu
+                      simp only [List.foldl_cons] at hu
+                      apply ihg _ (fun w hw => hgs w (List.mem_cons_of_mem _ hw)) _ u hu
+                      intro w hw
+                      cases g0 with
+                      | eqSumConst d2 sB c2 =>
+                        dsimp only at hw
+                        split at hw
+                        · rename_i hcond2
+                          simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at hcond2
+                          rcases hcond2 with ⟨rfl, hsb_ne⟩
+                          rcases addFactUnique_mem hw with rfl | hwa3
+                          · have hg0_sat := hgs (.eqSumConst d2 sB c2) (List.mem_cons_self ..)
+                            have hsb_upd : env' sB = env sB := by simp [env', updateSlot, beq_false_of_ne hsb_ne]
+                            simp only [AbsFactSat, hsb_upd, hl_upd]
+                            dsimp only [AbsFactSat] at hf0_sat hg0_sat
+                            omega
+                          · exact ha3 w hwa3
+                        · exact ha3 w hw
+                      | _ => exact ha3 w hw
+                  exact aux2 st.facts _ hs.facts_ok hacc2_ok z hzm
+                · exact hacc z hzm
+              | _ => exact hacc z hzm
+          exact hfold_ok st.facts _ hs.facts_ok hf2_ok f hf
+      | _ => cases hf
+    · exact hst1.guardFalse_ok g hgm hz f hf
+
+private theorem readLoadWidth_range (mem : Mem) (addr : BitVec 64) (w : LoadWidth) :
+    match w with
+    | .u8 => (readLoadWidth mem addr w).toNat ≤ 255
+    | .u16 => (readLoadWidth mem addr w).toNat ≤ 65535
+    | .u32 => (readLoadWidth mem addr w).toNat ≤ 4294967295
+    | .u64 => True := by
+  cases w with
+  | u8 =>
+    simp only [readLoadWidth, BitVec.zeroExtend, BitVec.toNat_setWidth]
+    have hlt := (readU8Bv mem addr).isLt
+    rw [Nat.mod_eq_of_lt (by omega)]; omega
+  | u16 =>
+    simp only [readLoadWidth, BitVec.zeroExtend, BitVec.toNat_setWidth]
+    have hlt := (readU16 mem addr).isLt
+    rw [Nat.mod_eq_of_lt (by omega)]; omega
+  | u32 =>
+    simp only [readLoadWidth, BitVec.zeroExtend, BitVec.toNat_setWidth]
+    have hlt := (readU32 mem addr).isLt
+    rw [Nat.mod_eq_of_lt (by omega)]; omega
+  | u64 => trivial
+
+private theorem checkStmtSafe_sound
+    {pre : EntryExtentPre} {linkTable : List LinkEntry}
+    {a0 a1 a2 a3 : BitVec 64} {initMem : Mem} {readable writable : List MemRange}
+    (hpre : EntryPreSatRaw pre a0 a1 a2 a3 initMem readable writable) :
+    ∀ (stmt : ScalarCallStmt) (st st' : AbsState) (env : SlotEnv) (mem : Mem),
+      checkStmtSafe pre linkTable stmt st = some st' →
+      AbsStateSat pre a0 a1 a2 a3 initMem readable env mem st →
+      StmtSafe linkTable readable writable stmt env mem ∧
+      let res := evalScalarCallStmt linkTable stmt env mem
+      AbsStateSat pre a0 a1 a2 a3 initMem readable res.1 res.2 st' := by
+  intro stmt
+  induction stmt with
+  | nop =>
+    intro st st' env mem hchk hs
+    simp only [checkStmtSafe, Option.some.injEq] at hchk; subst hchk
+    exact ⟨trivial, hs⟩
+  | setConst dst imm =>
+    intro st st' env mem hchk hs
+    simp only [checkStmtSafe, Option.some.injEq] at hchk; subst hchk
+    exact ⟨trivial, setAbsSlotVal_sat hs rfl⟩
+  | copy dst src =>
+    intro st st' env mem hchk hs
+    simp only [checkStmtSafe, Option.some.injEq] at hchk; subst hchk
+    refine ⟨trivial, ?_⟩
+    have hv_sat : AbsValSat pre a0 a1 a2 a3 mem (updateSlot env dst (env src))
+        (if absValMentions dst (getAbsSlot st src) then .top else getAbsSlot st src) (env src) := by
+      cases hm : absValMentions dst (getAbsSlot st src) with
+      | true => simp [AbsValSat]
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        exact absValSat_update_unmentioned hm (getAbsSlot_sat hs src)
+    have hst1 := setAbsSlotVal_sat (nv := env src) hs hv_sat
+    split
+    · rename_i hne
+      apply addFacts_sat hst1
+      intro f hf; simp only [List.mem_singleton] at hf; subst hf
+      simp only [AbsFactSat, updateSlot, beq_self_eq_true, ↓reduceIte, beq_false_of_ne (Ne.symm (bne_iff_ne.mp hne))]
+      rfl
+    · exact hst1
+  | binOp op dst lhs rhs =>
+    intro st st' env mem hchk hs
+    simp only [checkStmtSafe, Option.some.injEq] at hchk; subst hchk
+    exact ⟨trivial, evalBinOpAbs_sat hpre hs⟩
+  | load w dst base idx =>
+    intro st st' env mem hchk hs
+    simp only [checkStmtSafe] at hchk
+    split at hchk
+    · rename_i hld_ok
+      simp only [Option.some.injEq] at hchk; subst hchk
+      have hsafe := checkLoadSafe_sat hpre hs hld_ok
+      refine ⟨hsafe, ?_⟩
+      let nv := readLoadWidth mem (env base + env idx) w
+      let env' := updateSlot env dst nv
+      cases w with
+      | u8 =>
+        exact addFacts_sat (setAbsSlotVal_sat hs ⟨Nat.zero_le _, readLoadWidth_range mem _ .u8⟩) (fun _ h => by cases h)
+      | u16 =>
+        exact addFacts_sat (setAbsSlotVal_sat hs ⟨Nat.zero_le _, readLoadWidth_range mem _ .u16⟩) (fun _ h => by cases h)
+      | u32 =>
+        exact addFacts_sat (setAbsSlotVal_sat hs ⟨Nat.zero_le _, readLoadWidth_range mem _ .u32⟩) (fun _ h => by cases h)
+      | u64 =>
+        simp only [evalScalarCallStmt]
+        cases hbv : getAbsSlot st base with
+        | tableEntryPtr tblIdx =>
+          cases hic : getConstNat st idx with
+          | none =>
+            exact addFacts_sat (setAbsSlotVal_sat (av := .top) hs trivial) (fun _ h => by cases h)
+          | some off =>
+            cases hmc : st.memClean with
+            | false =>
+              simp only [Bool.false_eq_true, ↓reduceIte]
+              exact addFacts_sat (setAbsSlotVal_sat (av := .top) hs trivial) (fun _ h => by cases h)
+            | true =>
+              cases ht : pre.readableTables[tblIdx]? with
+              | none =>
+                simp only [ht, ↓reduceIte]
+                exact addFacts_sat (setAbsSlotVal_sat (av := .top) hs trivial) (fun _ h => by cases h)
+              | some t =>
+                simp only [ht, ↓reduceIte]
+                have hmem_eq : mem = initMem := hs.memClean_ok hmc
+                have hb_sat := getAbsSlot_sat hs base; rw [hbv] at hb_sat
+                rcases hb_sat with ⟨t', idxV, ht', hidxV_le, hbase_eq⟩
+                rw [ht] at ht'; injection ht' with hteq; subst hteq
+                have hidx_eq := (getConstNat_sat hs hic).2
+                by_cases hlcond : (t.indirLenOff == some off && base != dst) = true
+                · simp only [hlcond, ↓reduceIte]
+                  simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at hlcond
+                  rcases hlcond with ⟨hlOff, hbd_ne⟩
+                  have hav : AbsValSat pre a0 a1 a2 a3 mem env' (.tableIndirLen tblIdx base) nv := by
+                    refine ⟨t, off, ht, hlOff, ?_⟩
+                    simp only [nv, readLoadWidth, env', updateSlot, beq_false_of_ne hbd_ne, Bool.false_eq_true, ↓reduceIte, hidx_eq]
+                  exact addFacts_sat (setAbsSlotVal_sat hs hav) (fun _ h => by cases h)
+                · rw [ite_eq_right (fun h => absurd h hlcond)]
+                  by_cases hpcond : (t.indirPtrOff == some off && base != dst) = true
+                  · simp only [hpcond, ↓reduceIte]
+                    simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at hpcond
+                    rcases hpcond with ⟨hpOff, hbd_ne⟩
+                    have htsat := hpre.2.2.2.1 t (List.mem_of_getElem? ht)
+                    have hst1 := setAbsSlotVal_sat (dst := dst) (nv := nv) (av := .top) hs trivial
+                    apply addFacts_sat hst1
+                    -- Every derived fact is `.spanSlot dst s` where `env s = readU64 initMem (env base + lOff)` and `< 2^62`
+                    have hfold_ok : ∀ (ps : List (Nat × AbsVal)) (acc : List AbsFact),
+                        (∀ p ∈ ps, AbsValSat pre a0 a1 a2 a3 mem env p.2 (env p.1)) →
+                        (∀ f ∈ acc, AbsFactSat readable env' f) →
+                        ∀ f ∈ ps.foldl (fun acc p =>
+                          match p.2 with
+                          | .tableIndirLen t2 eS =>
+                            if t2 == tblIdx && eS == base && p.1 != dst then
+                              let acc1 := match getUpperBound st p.1 with
+                                | some hi => if hi < 2 ^ 62 then addFactUnique (.spanSlot dst p.1) acc else acc
+                                | none => acc
+                              st.facts.foldl (fun acc2 f =>
+                                match f with
+                                | .eqSlot a b =>
+                                  let other := if a == p.1 then some b else if b == p.1 then some a else none
+                                  match other with
+                                  | some oS =>
+                                    if oS != dst then
+                                      match getUpperBound st oS with
+                                      | some hi => if hi < 2 ^ 62 then addFactUnique (.spanSlot dst oS) acc2 else acc2
+                                      | none => acc2
+                                    else acc2
+                                  | none => acc2
+                                | _ => acc2) acc1
+                            else acc
+                          | _ => acc) acc,
+                        AbsFactSat readable env' f := by
+                      intro ps
+                      induction ps with
+                      | nil => intro acc _ hacc f hf; exact hacc f hf
+                      | cons p rest ih =>
+                        intro acc hps hacc f hf
+                        simp only [List.foldl_cons] at hf
+                        apply ih _ (fun q hq => hps q (List.mem_cons_of_mem _ hq)) _ f hf
+                        intro y hy
+                        cases hpv2 : p.2 with
+                        | tableIndirLen t2 eS =>
+                          rw [hpv2] at hy
+                          dsimp only at hy
+                          split at hy
+                          · rename_i hc1
+                            simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at hc1
+                            rcases hc1 with ⟨⟨rfl, rfl⟩, hp_ne⟩
+                            have hp_sat := hps p (List.mem_cons_self ..); rw [hpv2] at hp_sat
+                            rcases hp_sat with ⟨t'', lOff, ht'', hlOff, hlen_eq⟩
+                            rw [ht] at ht''; injection ht'' with hteq''; subst hteq''
+                            have hindir := htsat.2.2.2.2
+                            rw [hpOff, hlOff] at hindir
+                            have hspan_p : (env p.1).toNat < 2 ^ 62 → spanInRanges nv (env p.1) readable := by
+                              intro hlt
+                              have hsp := hindir idxV hidxV_le
+                              have hptr_eq : nv = readU64 initMem (argAt4 a0 a1 a2 a3 t.baseArgIdx + BitVec.ofNat 64 (idxV * 2 ^ t.strideShift) + BitVec.ofNat 64 off) := by
+                                simp only [nv, readLoadWidth, hmem_eq, hbase_eq, hidx_eq]
+                              have hl_eq : env p.1 = readU64 initMem (argAt4 a0 a1 a2 a3 t.baseArgIdx + BitVec.ofNat 64 (idxV * 2 ^ t.strideShift) + BitVec.ofNat 64 lOff) := by
+                                rw [hlen_eq, hmem_eq, hbase_eq]
+                              rw [hptr_eq, hl_eq]
+                              exact hsp (by rw [← hl_eq]; exact hlt)
+                            have hacc1_ok : ∀ z ∈ (match getUpperBound st p.1 with
+                                | some hi => if hi < 2 ^ 62 then addFactUnique (.spanSlot dst p.1) acc else acc
+                                | none => acc), AbsFactSat readable env' z := by
+                              cases hub : getUpperBound st p.1 with
+                              | none => exact hacc
+                              | some hi =>
+                                dsimp only
+                                by_cases hhi_lt : hi < 2 ^ 62
+                                · simp only [hhi_lt, ↓reduceIte]
+                                  intro z hz
+                                  rcases addFactUnique_mem hz with rfl | hza
+                                  · have hle := getUpperBound_sat hs hub
+                                    simp only [AbsFactSat, env', updateSlot, beq_self_eq_true, ↓reduceIte, beq_false_of_ne hp_ne]
+                                    exact hspan_p (by omega)
+                                  · exact hacc z hza
+                                · simp only [hhi_lt, ↓reduceIte]
+                                  exact hacc
+                            have hfold2 : ∀ (gs : List AbsFact) (acc2 : List AbsFact),
+                                (∀ g ∈ gs, AbsFactSat readable env g) →
+                                (∀ z ∈ acc2, AbsFactSat readable env' z) →
+                                ∀ z ∈ gs.foldl (fun a2 g =>
+                                  match g with
+                                  | .eqSlot a b =>
+                                    let other := if a == p.1 then some b else if b == p.1 then some a else none
+                                    match other with
+                                    | some oS =>
+                                      if oS != dst then
+                                        match getUpperBound st oS with
+                                        | some hi => if hi < 2 ^ 62 then addFactUnique (.spanSlot dst oS) a2 else a2
+                                        | none => a2
+                                      else a2
+                                    | none => a2
+                                  | _ => a2) acc2,
+                                  AbsFactSat readable env' z := by
+                              intro gs
+                              induction gs with
+                              | nil => intro a2 _ ha2 z hz; exact ha2 z hz
+                              | cons g0 grest ihg =>
+                                intro a2 hgs ha2 z hz
+                                simp only [List.foldl_cons] at hz
+                                apply ihg _ (fun w hw => hgs w (List.mem_cons_of_mem _ hw)) _ z hz
+                                intro w hw
+                                cases g0 with
+                                | eqSlot a b =>
+                                  have hg0 := hgs (.eqSlot a b) (List.mem_cons_self ..)
+                                  dsimp only at hw
+                                  by_cases ha : a = p.1
+                                  · subst ha
+                                    simp only [beq_self_eq_true, ↓reduceIte] at hw
+                                    split at hw
+                                    · rename_i hb_ne
+                                      cases hub : getUpperBound st b with
+                                      | none => rw [hub] at hw; exact ha2 w hw
+                                      | some hi =>
+                                        rw [hub] at hw; dsimp only at hw
+                                        split at hw
+                                        · rename_i hhi_lt
+                                          rcases addFactUnique_mem hw with rfl | hwa2
+                                          · have hle := getUpperBound_sat hs hub
+                                            simp only [AbsFactSat, env', updateSlot, beq_self_eq_true, ↓reduceIte,
+                                              beq_false_of_ne (bne_iff_ne.mp hb_ne)]
+                                            rw [← hg0]; exact hspan_p (by rw [hg0]; omega)
+                                          · exact ha2 w hwa2
+                                        · exact ha2 w hw
+                                    · exact ha2 w hw
+                                  · simp only [beq_false_of_ne ha, Bool.false_eq_true, ↓reduceIte] at hw
+                                    by_cases hb : b = p.1
+                                    · subst hb
+                                      simp only [beq_self_eq_true, ↓reduceIte] at hw
+                                      split at hw
+                                      · rename_i ha_ne
+                                        cases hub : getUpperBound st a with
+                                        | none => rw [hub] at hw; exact ha2 w hw
+                                        | some hi =>
+                                          rw [hub] at hw; dsimp only at hw
+                                          split at hw
+                                          · rename_i hhi_lt
+                                            rcases addFactUnique_mem hw with rfl | hwa2
+                                            · have hle := getUpperBound_sat hs hub
+                                              simp only [AbsFactSat, env', updateSlot, beq_self_eq_true, ↓reduceIte,
+                                                beq_false_of_ne (bne_iff_ne.mp ha_ne)]
+                                              rw [hg0]; exact hspan_p (by rw [← hg0]; omega)
+                                            · exact ha2 w hwa2
+                                          · exact ha2 w hw
+                                      · exact ha2 w hw
+                                    · simp only [beq_false_of_ne hb, Bool.false_eq_true, ↓reduceIte] at hw
+                                      exact ha2 w hw
+                                | _ => exact ha2 w hw
+                            exact hfold2 st.facts _ hs.facts_ok hacc1_ok y hy
+                          · exact hacc y hy
+                        | _ => rw [hpv2] at hy; exact hacc y hy
+                    exact hfold_ok st.slots [] hs.slots_ok (fun _ h => by cases h)
+                  · rw [ite_eq_right (fun h => absurd h hpcond)]
+                    exact addFacts_sat (setAbsSlotVal_sat (av := .top) hs trivial) (fun _ h => by cases h)
+        | _ =>
+          exact addFacts_sat (setAbsSlotVal_sat (av := .top) hs trivial) (fun _ h => by cases h)
+    · cases hchk
+  | call dst calleeIdx cHash args =>
+    intro st st' env mem hchk hs
+    simp only [checkStmtSafe] at hchk
+    cases hget : linkTable[calleeIdx]? with
+    | none => rw [hget] at hchk; simp at hchk
+    | some e =>
+      rw [hget] at hchk; dsimp only at hchk
+      cases hep : e.contract.entryPre with
+      | none => rw [hep] at hchk; simp at hchk
+      | some cpre =>
+        rw [hep] at hchk; dsimp only at hchk
+        split at hchk
+        · rename_i hcall_ok
+          simp only [Bool.and_eq_true, beq_iff_eq] at hcall_ok
+          have hpre_c : EntryPreSatRaw cpre (evalArgAt env args 0) (evalArgAt env args 1)
+              (evalArgAt env args 2) (evalArgAt env args 3) mem readable writable :=
+            checkCallPre_sat hpre hs hcall_ok.2
+          have hprecond := e.contract.entryPre_sound cpre _ _ _ _ mem readable writable hep hpre_c
+          refine ⟨⟨e, hget, hprecond⟩, ?_⟩
+          simp only [evalScalarCallStmt, hget]
+          split at hchk
+          · rename_i hro
+            simp only [Option.some.injEq] at hchk; subst hchk
+            have hmem_same := e.contract.readOnly_sound hro (evalArgAt env args 0) (evalArgAt env args 1)
+              (evalArgAt env args 2) (evalArgAt env args 3) mem
+            rw [hmem_same]
+            exact setAbsSlotVal_sat hs trivial
+          · simp only [Option.some.injEq] at hchk; subst hchk
+            have hst1 := setAbsSlotVal_sat (dst := dst) (nv := e.contract.specRet (evalArgAt env args 0)
+              (evalArgAt env args 1) (evalArgAt env args 2) (evalArgAt env args 3) mem) (av := .top) hs trivial
+            refine ⟨fun h => Bool.noConfusion h, ?_, hst1.facts_ok, hst1.guardTrue_ok, hst1.guardFalse_ok⟩
+            intro p hp
+            rcases List.mem_filter.mp hp with ⟨hpm, hnf⟩
+            have hps := hst1.slots_ok p hpm
+            cases hp2 : p.2 with
+            | tableIndirLen _ _ => rw [hp2] at hnf; simp at hnf
+            | top | constVal _ | entryArg _ | range _ _ | ptrPlusConst _ _ | ptrPlusSlot _ _ | tableIdx _ | tableByteOff _ | tableEntryPtr _ =>
+              rw [hp2] at hps; exact hps
+        · cases hchk
+  | ifNz cond t e iht ihe =>
+    intro st st' env mem hchk hs
+    simp only [checkStmtSafe] at hchk
+    cases ht : checkStmtSafe pre linkTable t (addFacts st (getGuardFacts st.guardTrue cond)) with
+    | none => rw [ht] at hchk; simp at hchk
+    | some stT1 =>
+      rw [ht] at hchk; dsimp only at hchk
+      cases he : checkStmtSafe pre linkTable e (addFacts (setAbsSlotVal st cond (.constVal 0#64)) (getGuardFacts st.guardFalse cond)) with
+      | none => rw [he] at hchk; simp at hchk
+      | some stE1 =>
+        rw [he] at hchk; simp only [Option.some.injEq] at hchk; subst hchk
+        by_cases hnz : (env cond != 0#64) = true
+        · have hne0 : env cond ≠ 0#64 := bne_iff_ne.mp hnz
+          have hsT0 : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem (addFacts st (getGuardFacts st.guardTrue cond)) :=
+            addFacts_sat hs (fun f hf => getGuardTrue_sat hs hne0 hf)
+          rcases iht _ stT1 env mem ht hsT0 with ⟨hsafeT, hsT1⟩
+          refine ⟨by simp [StmtSafe, hnz, hsafeT], ?_⟩
+          simp only [evalScalarCallStmt, hnz, ↓reduceIte]
+          exact joinAbsState_sat_left hsT1
+        · have hnz_f : (env cond != 0#64) = false := by cases h : (env cond != 0#64) <;> simp_all
+          have hz0 : env cond = 0#64 := by
+            cases h : (env cond == 0#64)
+            · exfalso; apply hnz; simp [bne, h]
+            · exact eq_of_beq h
+          have hupd_eq : updateSlot env cond 0#64 = env := by
+            funext k; by_cases hk : k = cond
+            · subst hk; simp [updateSlot, hz0]
+            · simp [updateSlot, beq_false_of_ne hk]
+          have hsE0' : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem (setAbsSlotVal st cond (.constVal 0#64)) := by
+            rw [← hupd_eq]; exact setAbsSlotVal_sat (nv := 0#64) hs rfl
+          have hsE0 : AbsStateSat pre a0 a1 a2 a3 initMem readable env mem
+              (addFacts (setAbsSlotVal st cond (.constVal 0#64)) (getGuardFacts st.guardFalse cond)) :=
+            addFacts_sat hsE0' (fun f hf => getGuardFalse_sat hs hz0 hf)
+          rcases ihe _ stE1 env mem he hsE0 with ⟨hsafeE, hsE1⟩
+          refine ⟨by simp [StmtSafe, hnz_f, hsafeE], ?_⟩
+          simp only [evalScalarCallStmt, hnz_f, Bool.false_eq_true, ↓reduceIte]
+          exact joinAbsState_sat_right hsE1
+  | forLoop countSlot iterSlot body ihb =>
+    intro st st' env mem hchk hs
+    unfold checkStmtSafe at hchk
+    dsimp only at hchk
+    cases hub : getUpperBound st countSlot with
+    | none => rw [hub] at hchk; simp at hchk
+    | some hi =>
+      rw [hub] at hchk; dsimp only at hchk
+      split at hchk
+      · rename_i hconds
+        simp only [Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne] at hconds
+        rcases hconds with ⟨⟨⟨hcnt_ok, hci_ne⟩, hnw_cnt⟩, hnw_iter⟩
+        have hcnt_lt : (env countSlot).toNat < 2 ^ 62 := Nat.lt_of_le_of_lt (getUpperBound_sat hs hub) hcnt_ok
+        cases hb : checkStmtSafe pre linkTable body (widenForLoop st iterSlot body) with
+        | none => rw [hb] at hchk; simp at hchk
+        | some stAfter =>
+          rw [hb] at hchk; dsimp only at hchk
+          split at hchk
+          · rename_i hsub
+            simp only [Option.some.injEq] at hchk; subst hchk
+            let stInv := widenForLoop st iterSlot body
+            let stepEval := fun (i : BitVec 64) (e : SlotEnv) (m : Mem) =>
+              let (e1, m1) := evalScalarCallStmt linkTable body e m
+              (updateSlot e1 iterSlot (i + 1#64), m1)
+            let stepSafe := fun (_ : BitVec 64) (e : SlotEnv) (m : Mem) =>
+              StmtSafe linkTable readable writable body e m
+            have hinv0 : AbsStateSat pre a0 a1 a2 a3 initMem readable (updateSlot env iterSlot 0#64) mem stInv :=
+              widenForLoop_sat hs
+            have hiter_loop : ∀ (rem base : Nat) (e : SlotEnv) (m : Mem),
+                AbsStateSat pre a0 a1 a2 a3 initMem readable e m stInv →
+                ForIterSafe stepEval stepSafe base rem e m ∧
+                let r := evalForIter stepEval base rem e m
+                AbsStateSat pre a0 a1 a2 a3 initMem readable r.1 r.2 stInv := by
+              intro rem
+              induction rem with
+              | zero => intro _ e m hse; exact ⟨trivial, hse⟩
+              | succ k ihk =>
+                intro base e m hse
+                rcases ihb stInv stAfter e m hb hse with ⟨hsafeB, hsAfter⟩
+                have hsInv1 := absSubsumes_sat hsAfter hsub
+                -- Updating `iterSlot` preserves `stInv` because `widenForLoop` never mentions `iterSlot`!
+                have hsInvNext : AbsStateSat pre a0 a1 a2 a3 initMem readable
+                    (updateSlot (evalScalarCallStmt linkTable body e m).1 iterSlot (BitVec.ofNat 64 base + 1#64))
+                    (evalScalarCallStmt linkTable body e m).2 stInv := by
+                  have hsame_inv : widenForLoop stInv iterSlot body = stInv := by
+                    simp only [stInv, widenForLoop, List.filter_filter, Bool.and_self]
+                  rw [← hsame_inv]
+                  exact widenForLoop_sat hsInv1
+                rcases ihk (base + 1) _ _ hsInvNext with ⟨hrestSafe, hrestSat⟩
+                exact ⟨⟨hsafeB, hrestSafe⟩, hrestSat⟩
+            rcases hiter_loop (env countSlot).toNat 0 (updateSlot env iterSlot 0#64) mem hinv0 with ⟨hfs, hsatEnd⟩
+            exact ⟨⟨hcnt_lt, hfs⟩, hsatEnd⟩
+          · cases hchk
+      · cases hchk
+  | pair s1 s2 ih1 ih2 =>
+    intro st st' env mem hchk hs
+    simp only [checkStmtSafe] at hchk
+    cases h1 : checkStmtSafe pre linkTable s1 st with
+    | none => rw [h1] at hchk; simp at hchk
+    | some st1 =>
+      rw [h1] at hchk
+      rcases ih1 st st1 env mem h1 hs with ⟨hsafe1, hs1⟩
+      rcases ih2 st1 st' _ _ hchk hs1 with ⟨hsafe2, hs2⟩
+      exact ⟨⟨hsafe1, hsafe2⟩, hs2⟩
+
+private theorem initAbsState_sat
+    {pre : EntryExtentPre} {a0 a1 a2 a3 : BitVec 64} {mem : Mem} {readable writable : List MemRange}
+    (hpre : EntryPreSatRaw pre a0 a1 a2 a3 mem readable writable) :
+    AbsStateSat pre a0 a1 a2 a3 mem readable (initSlotEnv a0 a1 a2 a3) mem (initAbsState pre) := by
+  have hslot_lt4 : ∀ i : Nat, i < 4 → initSlotEnv a0 a1 a2 a3 i = argAt4 a0 a1 a2 a3 i := by
+    intro i hi; match i with | 0 | 1 | 2 | 3 => rfl | _ + 4 => omega
+  unfold initAbsState
+  refine ⟨fun _ => rfl, ?_, ?_, (fun _ h => by cases h), (fun _ h => by cases h)⟩
+  · intro p hp
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
+    rcases hp with rfl | rfl | rfl | rfl <;> rfl
+  · -- `f3` is foldl over `argBounds`, `readableSlices`, `readableConst`
+    have hf1 : ∀ (ps : List (Nat × Nat)) (acc : List AbsFact),
+        (∀ p ∈ ps, p.2 < 2 ^ 62 ∧ spanInRanges (argAt4 a0 a1 a2 a3 p.1) (BitVec.ofNat 64 p.2) readable) →
+        (∀ f ∈ acc, AbsFactSat readable (initSlotEnv a0 a1 a2 a3) f) →
+        ∀ f ∈ ps.foldl (fun acc p => if p.1 < 4 then addFactUnique (.spanConst p.1 p.2) acc else acc) acc,
+          AbsFactSat readable (initSlotEnv a0 a1 a2 a3) f := by
+      intro ps; induction ps with
+      | nil => intro acc _ ha f hf; exact ha f hf
+      | cons p rest ih =>
+        intro acc hps ha f hf; simp only [List.foldl_cons] at hf
+        apply ih _ (fun q hq => hps q (List.mem_cons_of_mem _ hq)) _ f hf
+        intro y hy; split at hy
+        · rename_i hlt
+          rcases addFactUnique_mem hy with rfl | hya
+          · simp only [AbsFactSat, hslot_lt4 p.1 hlt]; exact hps p (List.mem_cons_self ..)
+          · exact ha y hya
+        · exact ha y hy
+    have hf2 : ∀ (ss : List (Nat × Nat × Nat)) (acc : List AbsFact),
+        (∀ s ∈ ss, s.2.2 < 2 ^ 62 ∧ (argAt4 a0 a1 a2 a3 s.2.1).toNat ≤ s.2.2 ∧
+          spanInRanges (argAt4 a0 a1 a2 a3 s.1) (argAt4 a0 a1 a2 a3 s.2.1) readable) →
+        (∀ f ∈ acc, AbsFactSat readable (initSlotEnv a0 a1 a2 a3) f) →
+        ∀ f ∈ ss.foldl (fun acc s => if s.1 < 4 && s.2.1 < 4 then
+            addFactUnique (.spanSlot s.1 s.2.1) (addFactUnique (.slotLeConst s.2.1 s.2.2) acc) else acc) acc,
+          AbsFactSat readable (initSlotEnv a0 a1 a2 a3) f := by
+      intro ss; induction ss with
+      | nil => intro acc _ ha f hf; exact ha f hf
+      | cons s rest ih =>
+        intro acc hss ha f hf; simp only [List.foldl_cons] at hf
+        apply ih _ (fun q hq => hss q (List.mem_cons_of_mem _ hq)) _ f hf
+        intro y hy; split at hy
+        · rename_i hlt
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hlt
+          have hs0 := hss s (List.mem_cons_self ..)
+          rcases addFactUnique_mem hy with rfl | hy1
+          · simp only [AbsFactSat, hslot_lt4 s.1 hlt.1, hslot_lt4 s.2.1 hlt.2]; exact hs0.2.2
+          · rcases addFactUnique_mem hy1 with rfl | hy2
+            · simp only [AbsFactSat, hslot_lt4 s.2.1 hlt.2]; exact hs0.2.1
+            · exact ha y hy2
+        · exact ha y hy
+    have hf3 : ∀ (bs : List (Nat × Nat × Nat)) (acc : List AbsFact),
+        (∀ b ∈ bs, b.2.1 ≤ (argAt4 a0 a1 a2 a3 b.1).toNat ∧ (argAt4 a0 a1 a2 a3 b.1).toNat ≤ b.2.2) →
+        (∀ f ∈ acc, AbsFactSat readable (initSlotEnv a0 a1 a2 a3) f) →
+        ∀ f ∈ bs.foldl (fun acc b => if b.1 < 4 then
+            addFactUnique (.constLe b.2.1 b.1) (addFactUnique (.slotLeConst b.1 b.2.2) acc) else acc) acc,
+          AbsFactSat readable (initSlotEnv a0 a1 a2 a3) f := by
+      intro bs; induction bs with
+      | nil => intro acc _ ha f hf; exact ha f hf
+      | cons b rest ih =>
+        intro acc hbs ha f hf; simp only [List.foldl_cons] at hf
+        apply ih _ (fun q hq => hbs q (List.mem_cons_of_mem _ hq)) _ f hf
+        intro y hy; split at hy
+        · rename_i hlt
+          have hb0 := hbs b (List.mem_cons_self ..)
+          rcases addFactUnique_mem hy with rfl | hy1
+          · simp only [AbsFactSat, hslot_lt4 b.1 hlt]; exact hb0.1
+          · rcases addFactUnique_mem hy1 with rfl | hy2
+            · simp only [AbsFactSat, hslot_lt4 b.1 hlt]; exact hb0.2
+            · exact ha y hy2
+        · exact ha y hy
+    exact hf3 pre.argBounds _ hpre.2.2.2.2
+      (hf2 pre.readableSlices _ hpre.2.2.1
+        (hf1 pre.readableConst [] hpre.1 (fun _ h => by cases h)))
+
+theorem checkProgSafe_sound_raw
+    (prog : ScalarCallProg) (linkTable : List LinkEntry) (pre : EntryExtentPre)
+    (hchk : checkProgSafe prog linkTable pre = true)
+    (a0 a1 a2 a3 : BitVec 64) (mem : Mem) (readable writable : List MemRange)
+    (hpre : EntryPreSatRaw pre a0 a1 a2 a3 mem readable writable) :
+    ProgSafe prog linkTable a0 a1 a2 a3 mem readable writable := by
+  unfold checkProgSafe at hchk
+  cases h : checkStmtSafe pre linkTable prog.body (initAbsState pre) with
+  | none => rw [h] at hchk; simp at hchk
+  | some st' =>
+    exact (checkStmtSafe_sound hpre prog.body (initAbsState pre) st'
+      (initSlotEnv a0 a1 a2 a3) mem h (initAbsState_sat hpre)).1
+
+/-- **Reflective Safety Soundness Theorem (`checkProgSafe_sound`)**:
+If `checkProgSafe prog linkTable pre = true` (discharged by `rfl`!), then EVERY ABI initial state
+satisfying `EntryPreSat pre init writable` automatically satisfies `ProgSafe`! -/
+theorem checkProgSafe_sound
+    (prog : ScalarCallProg) (linkTable : List LinkEntry) (pre : EntryExtentPre)
+    (hchk : checkProgSafe prog linkTable pre = true)
+    (init : MemAbiInitState) (writable : List MemRange)
+    (hpre : EntryPreSat pre init writable) :
+    ProgSafe prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable :=
+  checkProgSafe_sound_raw prog linkTable pre hchk init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable hpre
+
+/-! ============================================================================
+    SECTION 5D: Multi-Level Compositional Closure (`caller_to_callee_contract`)
+    ============================================================================ -/
+
+/-- Syntactic check that `stmt` only reads argument slots `< arity` (or local slots `≥ 4`). -/
+def stmtUsesOnlyArgs (arity : Nat) : ScalarCallStmt → Bool
+  | .nop => true
+  | .setConst _ _ => true
+  | .copy _ src => (src < arity) || (4 ≤ src)
+  | .binOp _ _ lhs rhs => ((lhs < arity) || (4 ≤ lhs)) && ((rhs < arity) || (4 ≤ rhs))
+  | .load _ _ base idx => ((base < arity) || (4 ≤ base)) && ((idx < arity) || (4 ≤ idx))
+  | .call _ _ _ args => args.all (fun s => (s < arity) || (4 ≤ s))
+  | .ifNz cond t e => ((cond < arity) || (4 ≤ cond)) && stmtUsesOnlyArgs arity t && stmtUsesOnlyArgs arity e
+  | .forLoop cnt iter b => ((cnt < arity) || (4 ≤ cnt)) && ((iter < arity) || (4 ≤ iter)) && stmtUsesOnlyArgs arity b
+  | .pair s1 s2 => stmtUsesOnlyArgs arity s1 && stmtUsesOnlyArgs arity s2
+
+def preUsesOnlyArgs (arity : Nat) (pre : EntryExtentPre) : Bool :=
+  pre.readableConst.all (fun p => p.1 < arity) &&
+  pre.writableConst.all (fun p => p.1 < arity) &&
+  pre.readableSlices.all (fun s => s.1 < arity && s.2.1 < arity) &&
+  pre.readableTables.all (fun t => t.baseArgIdx < arity && t.maskArgIdx < arity) &&
+  pre.argBounds.all (fun b => b.1 < arity)
+
+/-- Decidable check that a `ScalarCallProg` and its `EntryExtentPre` depend only on the first
+`arity ≤ 4` System V AMD64 arguments (discharging `CalleeContract.arity_ok` by `rfl`!). -/
+def arityOkB (arity : Nat) (prog : ScalarCallProg) (pre : EntryExtentPre) : Bool :=
+  (arity ≤ 4) &&
+  ((prog.retSlot < arity) || (4 ≤ prog.retSlot)) &&
+  stmtUsesOnlyArgs arity prog.body &&
+  preUsesOnlyArgs arity pre
+
+private theorem argAt4_agree {arity : Nat} {a0 a1 a2 a3 b0 b1 b2 b3 : BitVec 64}
+    (h0 : 0 < arity → a0 = b0) (h1 : 1 < arity → a1 = b1)
+    (h2 : 2 < arity → a2 = b2) (h3 : 3 < arity → a3 = b3)
+    {i : Nat} (hi : i < arity) :
+    argAt4 a0 a1 a2 a3 i = argAt4 b0 b1 b2 b3 i := by
+  match i with
+  | 0 => exact h0 hi
+  | 1 => exact h1 hi
+  | 2 => exact h2 hi
+  | 3 => exact h3 hi
+  | _ + 4 => rfl
+
+private theorem preUsesOnlyArgs_iff {arity : Nat} {pre : EntryExtentPre}
+    {a0 a1 a2 a3 b0 b1 b2 b3 : BitVec 64} {mem : Mem} {r w : List MemRange}
+    (hp : preUsesOnlyArgs arity pre = true)
+    (h0 : 0 < arity → a0 = b0) (h1 : 1 < arity → a1 = b1)
+    (h2 : 2 < arity → a2 = b2) (h3 : 3 < arity → a3 = b3) :
+    EntryPreSatRaw pre a0 a1 a2 a3 mem r w ↔ EntryPreSatRaw pre b0 b1 b2 b3 mem r w := by
+  unfold preUsesOnlyArgs at hp
+  simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hp
+  rcases hp with ⟨⟨⟨⟨hrc, hwc⟩, hsl⟩, htbl⟩, hab⟩
+  have ha := fun {i} (hi : i < arity) => argAt4_agree h0 h1 h2 h3 hi
+  unfold EntryPreSatRaw TableExtentSat
+  constructor
+  · rintro ⟨c1, c2, c3, c4, c5⟩
+    refine ⟨fun p h => by rw [← ha (hrc p h)]; exact c1 p h,
+            fun p h => by rw [← ha (hwc p h)]; exact c2 p h,
+            fun s h => by rw [← ha (hsl s h).1, ← ha (hsl s h).2]; exact c3 s h,
+            fun t h => by rw [← ha (htbl t h).1, ← ha (htbl t h).2]; exact c4 t h,
+            fun b h => by rw [← ha (hab b h)]; exact c5 b h⟩
+  · rintro ⟨c1, c2, c3, c4, c5⟩
+    refine ⟨fun p h => by rw [ha (hrc p h)]; exact c1 p h,
+            fun p h => by rw [ha (hwc p h)]; exact c2 p h,
+            fun s h => by rw [ha (hsl s h).1, ha (hsl s h).2]; exact c3 s h,
+            fun t h => by rw [ha (htbl t h).1, ha (htbl t h).2]; exact c4 t h,
+            fun b h => by rw [ha (hab b h)]; exact c5 b h⟩
+
+private theorem evalScalarCallStmt_agree_on_args (linkTable : List LinkEntry) (arity : Nat) :
+    ∀ (stmt : ScalarCallStmt) (envA envB : SlotEnv) (mem : Mem),
+      stmtUsesOnlyArgs arity stmt = true →
+      (∀ s, (s < arity ∨ 4 ≤ s) → envA s = envB s) →
+      let rA := evalScalarCallStmt linkTable stmt envA mem
+      let rB := evalScalarCallStmt linkTable stmt envB mem
+      (∀ s, (s < arity ∨ 4 ≤ s) → rA.1 s = rB.1 s) ∧ rA.2 = rB.2 := by
+  intro stmt
+  induction stmt with
+  | nop => intro envA envB mem _ hag; exact ⟨hag, rfl⟩
+  | setConst dst imm =>
+    intro envA envB mem _ hag
+    refine ⟨fun s hs => ?_, rfl⟩
+    by_cases hsd : s = dst
+    · subst hsd; simp [evalScalarCallStmt, updateSlot]
+    · simp [evalScalarCallStmt, updateSlot, beq_false_of_ne hsd, hag s hs]
+  | copy dst src =>
+    intro envA envB mem hu hag
+    simp only [stmtUsesOnlyArgs, Bool.or_eq_true, decide_eq_true_eq] at hu
+    refine ⟨fun s hs => ?_, rfl⟩
+    by_cases hsd : s = dst
+    · subst hsd; simp [evalScalarCallStmt, updateSlot, hag src hu]
+    · simp [evalScalarCallStmt, updateSlot, beq_false_of_ne hsd, hag s hs]
+  | binOp op dst lhs rhs =>
+    intro envA envB mem hu hag
+    simp only [stmtUsesOnlyArgs, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hu
+    refine ⟨fun s hs => ?_, rfl⟩
+    by_cases hsd : s = dst
+    · subst hsd; simp [evalScalarCallStmt, updateSlot, hag lhs hu.1, hag rhs hu.2]
+    · simp [evalScalarCallStmt, updateSlot, beq_false_of_ne hsd, hag s hs]
+  | load w dst base idx =>
+    intro envA envB mem hu hag
+    simp only [stmtUsesOnlyArgs, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hu
+    refine ⟨fun s hs => ?_, rfl⟩
+    by_cases hsd : s = dst
+    · subst hsd; simp [evalScalarCallStmt, updateSlot, hag base hu.1, hag idx hu.2]
+    · simp [evalScalarCallStmt, updateSlot, beq_false_of_ne hsd, hag s hs]
+  | call dst cIdx cHash args =>
+    intro envA envB mem hu hag
+    simp only [stmtUsesOnlyArgs, List.all_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hu
+    have harg_eq : ∀ i, evalArgAt envA args i = evalArgAt envB args i := by
+      intro i; unfold evalArgAt
+      cases hg : args[i]? with
+      | none => rfl
+      | some s => exact hag s (hu s (List.mem_of_getElem? hg))
+    simp only [evalScalarCallStmt]
+    cases linkTable[cIdx]? with
+    | none => exact ⟨hag, rfl⟩
+    | some e =>
+      rw [harg_eq 0, harg_eq 1, harg_eq 2, harg_eq 3]
+      refine ⟨fun s hs => ?_, rfl⟩
+      by_cases hsd : s = dst
+      · subst hsd; simp [updateSlot]
+      · simp [updateSlot, beq_false_of_ne hsd, hag s hs]
+  | ifNz cond t e iht ihe =>
+    intro envA envB mem hu hag
+    simp only [stmtUsesOnlyArgs, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hu
+    simp only [evalScalarCallStmt, hag cond hu.1.1]
+    split
+    · exact iht envA envB mem hu.1.2 hag
+    · exact ihe envA envB mem hu.2 hag
+  | forLoop cnt iter b ihb =>
+    intro envA envB mem hu hag
+    simp only [stmtUsesOnlyArgs, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hu
+    simp only [evalScalarCallStmt, hag cnt hu.1.1]
+    have hiter : ∀ (k base : Nat) (eA eB : SlotEnv) (m : Mem),
+        (∀ s, (s < arity ∨ 4 ≤ s) → eA s = eB s) →
+        let rA := evalForIter (fun i e m => let (e1, m1) := evalScalarCallStmt linkTable b e m; (updateSlot e1 iter (i + 1#64), m1)) base k eA m
+        let rB := evalForIter (fun i e m => let (e1, m1) := evalScalarCallStmt linkTable b e m; (updateSlot e1 iter (i + 1#64), m1)) base k eB m
+        (∀ s, (s < arity ∨ 4 ≤ s) → rA.1 s = rB.1 s) ∧ rA.2 = rB.2 := by
+      intro k
+      induction k with
+      | zero => intro _ eA eB _ he; exact ⟨he, rfl⟩
+      | succ k ihk =>
+        intro base eA eB m he
+        rcases ihb eA eB m hu.2 he with ⟨hb1, hb2⟩
+        simp only [evalForIter]
+        rw [hb2]
+        apply ihk (base + 1) _ _ _
+        intro s hs
+        by_cases hsi : s = iter
+        · subst hsi; simp [updateSlot]
+        · simp [updateSlot, beq_false_of_ne hsi, hb1 s hs]
+    apply hiter
+    intro s hs
+    by_cases hsi : s = iter
+    · subst hsi; simp [updateSlot]
+    · simp [updateSlot, beq_false_of_ne hsi, hag s hs]
+  | pair s1 s2 ih1 ih2 =>
+    intro envA envB mem hu hag
+    simp only [stmtUsesOnlyArgs, Bool.and_eq_true] at hu
+    rcases ih1 envA envB mem hu.1 hag with ⟨h1, hm1⟩
+    simp only [evalScalarCallStmt]
+    rw [hm1]
+    exact ih2 _ _ _ hu.2 h1
+
+private theorem evalScalarCallStmt_readOnly (linkTable : List LinkEntry)
+    (hro : linkTable.all (fun e => e.contract.readOnly) = true) :
+    ∀ (stmt : ScalarCallStmt) (env : SlotEnv) (mem : Mem),
+      (evalScalarCallStmt linkTable stmt env mem).2 = mem := by
+  intro stmt
+  induction stmt with
+  | nop | setConst _ _ | copy _ _ | binOp _ _ _ _ | load _ _ _ _ => intro _ _; rfl
+  | call _ cIdx _ args =>
+    intro env mem
+    simp only [evalScalarCallStmt]
+    cases hg : linkTable[cIdx]? with
+    | none => rfl
+    | some e =>
+      have hro_e : e.contract.readOnly = true := List.all_eq_true.mp hro e (List.mem_of_getElem? hg)
+      exact e.contract.readOnly_sound hro_e _ _ _ _ mem
+  | ifNz cond t e iht ihe =>
+    intro env mem; simp only [evalScalarCallStmt]; split
+    · exact iht env mem
+    · exact ihe env mem
+  | forLoop cnt iter b ihb =>
+    intro env mem; simp only [evalScalarCallStmt]
+    have hiter : ∀ (k base : Nat) (e : SlotEnv) (m : Mem),
+        (evalForIter (fun i e m => let (e1, m1) := evalScalarCallStmt linkTable b e m; (updateSlot e1 iter (i + 1#64), m1)) base k e m).2 = m := by
+      intro k; induction k with
+      | zero => intro _ _ _; rfl
+      | succ k ihk => intro base e m; simp only [evalForIter, ihb e m]; exact ihk (base + 1) _ m
+    exact hiter _ 0 _ mem
+  | pair s1 s2 ih1 ih2 =>
+    intro env mem; simp only [evalScalarCallStmt, ih1 env mem]; exact ih2 _ mem
+
+/-- Computable exported `CalleeContract` lifted from any certified `ScalarCallProg` + `EntryExtentPre`!
+Upper-level callers depend ONLY on this opaque contract (never unfolding `prog` or its callees!). -/
+def callerToCalleeContract
+    (fnHash : String) (arity : Nat)
+    (prog : ScalarCallProg) (linkTable : List LinkEntry) (pre : EntryExtentPre)
+    (harity : arityOkB arity prog pre = true) : CalleeContract where
+  fnHash := fnHash
+  arity := arity
+  precond := fun a0 a1 a2 a3 mem r w => EntryPreSatRaw pre a0 a1 a2 a3 mem r w
+  specRet := fun a0 a1 a2 a3 mem => (evalScalarCallProg prog linkTable a0 a1 a2 a3 mem).1
+  specMem := fun a0 a1 a2 a3 mem => (evalScalarCallProg prog linkTable a0 a1 a2 a3 mem).2
+  calleeStackBytes := staticStackBound prog linkTable
+  calleeFuel := fun _ => 0
+  arity_ok := by
+    unfold arityOkB at harity
+    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at harity
+    rcases harity with ⟨⟨⟨_, hret⟩, hstmt⟩, hpre⟩
+    intro a0 a1 a2 a3 b0 b1 b2 b3 mem r w h0 h1 h2 h3
+    have hinit : ∀ s, (s < arity ∨ 4 ≤ s) → initSlotEnv a0 a1 a2 a3 s = initSlotEnv b0 b1 b2 b3 s := by
+      intro s hs
+      match s with
+      | 0 => exact h0 (by omega)
+      | 1 => exact h1 (by omega)
+      | 2 => exact h2 (by omega)
+      | 3 => exact h3 (by omega)
+      | _ + 4 => rfl
+    have heval := evalScalarCallStmt_agree_on_args linkTable arity prog.body
+      (initSlotEnv a0 a1 a2 a3) (initSlotEnv b0 b1 b2 b3) mem hstmt hinit
+    exact ⟨preUsesOnlyArgs_iff hpre h0 h1 h2 h3, heval.1 prog.retSlot hret, heval.2⟩
+  entryPre := some pre
+  entryPre_sound := fun _ _ _ _ _ _ _ _ heq hsat => by injection heq with h; subst h; exact hsat
+  readOnly := linkTable.all (fun e => e.contract.readOnly)
+  readOnly_sound := fun hro a0 a1 a2 a3 mem =>
+    evalScalarCallStmt_readOnly linkTable hro prog.body (initSlotEnv a0 a1 a2 a3) mem
+
+/-- Any lifted caller contract preserves memory outside `writable` whenever its own callees do! -/
+theorem callerToCalleeContract_frame_preserving
+    (fnHash : String) (arity : Nat)
+    (prog : ScalarCallProg) (callees : List LinkedCallee) (pre : EntryExtentPre)
+    (harity : arityOkB arity prog pre = true)
+    (hsafe : checkProgSafe prog (callees.map LinkedCallee.toLinkEntry) pre = true)
+    (hframes : ∀ lc ∈ callees, CalleeFramePreserving lc.contract) :
+    CalleeFramePreserving
+      (callerToCalleeContract fnHash arity prog (callees.map LinkedCallee.toLinkEntry) pre harity) := by
+  intro a0 a1 a2 a3 mem readable writable hpre
+  have hps := checkProgSafe_sound_raw prog (callees.map LinkedCallee.toLinkEntry) pre hsafe
+    a0 a1 a2 a3 mem readable writable hpre
+  exact evalScalarCallStmt_frame_preserved (callees.map LinkedCallee.toLinkEntry)
+    (fun e he => by rcases List.mem_map.mp he with ⟨lc, hlc, rfl⟩; exact hframes lc hlc)
+    prog.body readable writable (initSlotEnv a0 a1 a2 a3) mem hps
+
+private def callLinkPostToMemPost (st : CallLinkState) : MemAbiPostState :=
+  { rax := st.rax, rbx := st.rbx, rbp := st.rbp, r12 := st.r12, r13 := st.r13,
+    r14 := st.r14, r15 := st.r15, rsp := st.rsp, retPc := st.retPc,
+    flags := { zf := some st.flags.zf, sf := some st.flags.sf,
+               of := some st.flags.of, cf := some st.flags.cf },
+    mem := st.mem }
+
+private def defaultCallHavoc : Nat → CallerSavedHavoc := fun _ =>
+  { rcx := 0#64, rdx := 0#64, rsi := 0#64, rdi := 0#64,
+    r8 := 0#64, r9 := 0#64, r10 := 0#64, r11 := 0#64,
+    flags := { zf := false, sf := false, of := false, cf := false } }
+
+private theorem stepCallLink_det {code : List UInt8} {linkEnv : LinkEnv}
+    {havoc : Nat → CallerSavedHavoc} {s0 s1 s2 : CallLinkState}
+    (h1 : StepCallLink code linkEnv havoc s0 s1)
+    (h2 : StepCallLink code linkEnv havoc s0 s2) : s1 = s2 := by
+  cases h1 with
+  | pushRbx _ hd1 _ => cases h2 with | pushRbx _ hd2 _ => rfl | _ => simp_all
+  | popRbx _ hd1 hs1 _ _ =>
+    cases h2 with
+    | popRbx _ hd2 hs2 _ _ => rw [hs1] at hs2; injection hs2 with hv hr; subst hv; subst hr; rfl
+    | _ => simp_all
+  | subRspImm32 _ hd1 _ =>
+    cases h2 with
+    | subRspImm32 _ hd2 _ => rw [hd1] at hd2; injection hd2 with hp; injection hp with hi _; cases hi; rfl
+    | _ => simp_all
+  | addRspImm32 _ hd1 _ _ =>
+    cases h2 with
+    | addRspImm32 _ hd2 _ _ => rw [hd1] at hd2; injection hd2 with hp; injection hp with hi _; cases hi; rfl
+    | _ => simp_all
+  | loadSlot _ hd1 _ =>
+    cases h2 with
+    | loadSlot _ hd2 _ => rw [hd1] at hd2; injection hd2 with hp; injection hp with hi _; cases hi; rfl
+    | _ => simp_all
+  | storeSlot _ hd1 _ =>
+    cases h2 with
+    | storeSlot _ hd2 _ => rw [hd1] at hd2; injection hd2 with hp; injection hp with hi _; cases hi; rfl
+    | _ => simp_all
+  | movabsRax _ hd1 =>
+    cases h2 with
+    | movabsRax _ hd2 => rw [hd1] at hd2; injection hd2 with hp; injection hp with hi _; cases hi; rfl
+    | _ => simp_all
+  | addRaxRcx _ hd1 => cases h2 with | addRaxRcx _ hd2 => rfl | _ => simp_all
+  | subRaxRcx _ hd1 => cases h2 with | subRaxRcx _ hd2 => rfl | _ => simp_all
+  | imulRaxRcx _ hd1 => cases h2 with | imulRaxRcx _ hd2 => rfl | _ => simp_all
+  | andRaxRcx _ hd1 => cases h2 with | andRaxRcx _ hd2 => rfl | _ => simp_all
+  | orRaxRcx _ hd1 => cases h2 with | orRaxRcx _ hd2 => rfl | _ => simp_all
+  | xorRaxRcx _ hd1 => cases h2 with | xorRaxRcx _ hd2 => rfl | _ => simp_all
+  | shlRaxCl _ hd1 => cases h2 with | shlRaxCl _ hd2 => rfl | _ => simp_all
+  | shrRaxCl _ hd1 => cases h2 with | shrRaxCl _ hd2 => rfl | _ => simp_all
+  | cmpRaxRcx _ hd1 => cases h2 with | cmpRaxRcx _ hd2 => rfl | _ => simp_all
+  | seteAl _ hd1 => cases h2 with | seteAl _ hd2 => rfl | _ => simp_all
+  | setneAl _ hd1 => cases h2 with | setneAl _ hd2 => rfl | _ => simp_all
+  | setbAl _ hd1 => cases h2 with | setbAl _ hd2 => rfl | _ => simp_all
+  | setbeAl _ hd1 => cases h2 with | setbeAl _ hd2 => rfl | _ => simp_all
+  | setlAl _ hd1 => cases h2 with | setlAl _ hd2 => rfl | _ => simp_all
+  | setleAl _ hd1 => cases h2 with | setleAl _ hd2 => rfl | _ => simp_all
+  | movzxRaxAl _ hd1 => cases h2 with | movzxRaxAl _ hd2 => rfl | _ => simp_all
+  | loadMem _ hd1 _ =>
+    cases h2 with
+    | loadMem _ hd2 _ => rw [hd1] at hd2; injection hd2 with hp; injection hp with hw hl; cases hw; subst hl; rfl
+    | _ => simp_all
+  | testRaxRax _ hd1 => cases h2 with | testRaxRax _ hd2 => rfl | _ => simp_all
+  | jeRel32 _ hd1 ht1 =>
+    cases h2 with
+    | jeRel32 _ hd2 ht2 =>
+      rw [hd1] at hd2; injection hd2 with hp; injection hp with hd _; cases hd
+      split at ht1 <;> rename_i hzf <;> simp only [hzf, ↓reduceIte] at ht2
+      · have hnp : _ = _ := Int.ofNat.inj (ht1.symm.trans ht2); subst hnp; rfl
+      · subst ht1; subst ht2; rfl
+    | _ => simp_all
+  | jaeRel32 _ hd1 ht1 =>
+    cases h2 with
+    | jaeRel32 _ hd2 ht2 =>
+      rw [hd1] at hd2; injection hd2 with hp; injection hp with hd _; cases hd
+      split at ht1 <;> rename_i hcf <;> simp only [hcf, ↓reduceIte] at ht2
+      · have hnp : _ = _ := Int.ofNat.inj (ht1.symm.trans ht2); subst hnp; rfl
+      · subst ht1; subst ht2; rfl
+    | _ => simp_all
+  | jmpRel32 _ hd1 ht1 =>
+    cases h2 with
+    | jmpRel32 _ hd2 ht2 =>
+      rw [hd1] at hd2; injection hd2 with hp; injection hp with hd _; cases hd
+      have hnp : _ = _ := Int.ofNat.inj (ht1.symm.trans ht2); subst hnp; rfl
+    | _ => simp_all
+  | callRel32 _ hd1 ht1 hl1 _ _ _ =>
+    cases h2 with
+    | callRel32 _ hd2 ht2 hl2 _ _ _ =>
+      rw [hd1] at hd2; injection hd2 with hp; injection hp with hd _; cases hd
+      have hnp : _ = _ := Int.ofNat.inj (ht1.symm.trans ht2); subst hnp
+      rw [hl1] at hl2; injection hl2 with hc; subst hc; rfl
+    | _ => simp_all
+  | xorEaxEax _ hd1 => cases h2 with | xorEaxEax _ hd2 => rfl | _ => simp_all
+  | incRax _ hd1 => cases h2 with | incRax _ hd2 => rfl | _ => simp_all
+  | ret _ hd1 _ _ _ => cases h2 with | ret _ hd2 _ _ _ => rfl | _ => simp_all
+
+/-- Deterministic concrete linked-binary step function: executes non-`call` instructions directly
+from `linkedImage` and on `callRel32` verifies `hasBytesAt linkedImage targetOff lc.calleeBytes`
+and invokes the concrete callee executor `lc.execFn lc.calleeBytes`. -/
+noncomputable def stepLinkedConcreteDet (linkedImage : List UInt8) (callees : List LinkedCallee)
+    (st : CallLinkState) : Option CallLinkState :=
+  open Classical in
+  if st.halted then none
+  else
+    match decodeCallLinkAt linkedImage st.pc with
+    | some (.callRel32 disp, 5) =>
+      if h : ∃ (targetOff : Nat) (lc : LinkedCallee),
+          (st.pc + 5 : Int) + disp.toInt = (targetOff : Int) ∧
+          lc ∈ callees ∧ lc.targetOff = targetOff ∧
+          hasBytesAt linkedImage targetOff lc.calleeBytes ∧
+          st.rsp.toNat % 16 = 0 ∧
+          st.stackDepth + 8 + lc.contract.calleeStackBytes ≤ st.stackLimit ∧
+          lc.contract.precond st.rdi st.rsi st.rdx st.rcx st.mem st.readable st.writable then
+        let h1 := Classical.choose_spec h
+        let lc := Classical.choose h1
+        let h2 := Classical.choose_spec h1
+        let cInit : MemAbiInitState :=
+          { rdi := st.rdi, rsi := st.rsi, rdx := st.rdx, rcx := st.rcx,
+            rax0 := st.rax, r8_0 := st.r8, r9_0 := st.r9, r10_0 := st.r10, r11_0 := st.r11,
+            rbx0 := st.rbx, rbp0 := st.rbp, r12_0 := st.r12, r13_0 := st.r13,
+            r14_0 := st.r14, r15_0 := st.r15, rsp0 := st.rsp - 8#64,
+            zf0 := some st.flags.zf, sf0 := some st.flags.sf,
+            of0 := some st.flags.of, cf0 := some st.flags.cf,
+            mem0 := st.mem, readable := st.readable, retAddr := BitVec.ofNat 64 (st.pc + 5) }
+        have halign_c : cInit.rsp0.toNat % 16 = 8 := by
+          have halign := h2.2.2.2.2.1
+          have hsub : (st.rsp - 8#64).toNat = (2 ^ 64 - 8 + st.rsp.toNat) % 2 ^ 64 := BitVec.toNat_sub st.rsp 8#64
+          have hpow : (2 ^ 64 : Nat) = 16 * 1152921504606846976 := rfl
+          simpa [cInit] using (by omega : ((2 ^ 64 - 8 + st.rsp.toNat) % 2 ^ 64) % 16 = 8)
+        let hc := lc.sound cInit st.writable halign_c h2.2.2.2.2.2.2
+        let cPost := Classical.choose (Classical.choose_spec hc)
+        let hv := defaultCallHavoc st.callCount
+        some
+          { st with
+            rax := cPost.rax, mem := cPost.mem,
+            rbx := cPost.rbx, rbp := cPost.rbp,
+            r12 := cPost.r12, r13 := cPost.r13, r14 := cPost.r14, r15 := cPost.r15,
+            rcx := hv.rcx, rdx := hv.rdx, rsi := hv.rsi, rdi := hv.rdi,
+            r8 := hv.r8, r9 := hv.r9, r10 := hv.r10, r11 := hv.r11,
+            flags := hv.flags,
+            maxStackUsed := Nat.max st.maxStackUsed (st.stackDepth + 8 + lc.contract.calleeStackBytes),
+            pc := st.pc + 5,
+            callCount := st.callCount + 1 }
+      else none
+    | _ =>
+      if h : ∃ st', StepCallLink linkedImage (fun _ => none) defaultCallHavoc st st' then
+        some (Classical.choose h)
+      else none
+
+noncomputable def runLinkedConcreteDet (linkedImage : List UInt8) (callees : List LinkedCallee) :
+    Nat → CallLinkState → Option MemAbiPostState
+  | 0, st => if st.halted then some (callLinkPostToMemPost st) else none
+  | fuel + 1, st =>
+    if st.halted then some (callLinkPostToMemPost st)
+    else
+      match stepLinkedConcreteDet linkedImage callees st with
+      | some st' => runLinkedConcreteDet linkedImage callees fuel st'
+      | none => none
+
+/-- Concrete linked-binary executor adapter compatible with `CalleeSound`. -/
+noncomputable def execLinkedCalleeFn
+    (callees : List LinkedCallee) (stackLimit : Nat)
+    (bytes : List UInt8) (writable : List MemRange) (fuel : Nat)
+    (init : MemAbiInitState) : Option MemAbiPostState :=
+  runLinkedConcreteDet bytes callees fuel (initCallLinkState init writable stackLimit)
+
+private theorem linkedCallee_unique_target {callees : List LinkedCallee}
+    (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
+    {lc1 lc2 : LinkedCallee} (h1 : lc1 ∈ callees) (h2 : lc2 ∈ callees)
+    (heq : lc1.targetOff = lc2.targetOff) : lc1 = lc2 := by
+  have aux : ∀ (cs : List LinkedCallee) (seen : List Nat),
+      linkTargetsDistinctAux (cs.map LinkedCallee.toLinkEntry) seen = true →
+      ∀ a b, a ∈ cs → b ∈ cs → a.targetOff = b.targetOff → a = b := by
+    intro cs
+    induction cs with
+    | nil => intro _ _ _ _ ha; cases ha
+    | cons c rest ih =>
+      intro seen hwf' a b ha hb hteq
+      simp only [List.map_cons, linkTargetsDistinctAux, Bool.and_eq_true] at hwf'
+      rcases List.mem_cons.mp ha with rfl | ha' <;> rcases List.mem_cons.mp hb with rfl | hb'
+      · rfl
+      · exfalso
+        have hne := linkTargetsDistinctAux_not_mem hwf'.2 (List.mem_cons_self ..) b.toLinkEntry (List.mem_map_of_mem hb')
+        exact hne hteq.symm
+      · exfalso
+        have hne := linkTargetsDistinctAux_not_mem hwf'.2 (List.mem_cons_self ..) a.toLinkEntry (List.mem_map_of_mem ha')
+        exact hne hteq
+      · exact ih (c.targetOff :: seen) hwf'.2 a b ha' hb' hteq
+  exact aux callees [] hwf lc1 lc2 h1 h2 heq
+
+private theorem step_lift_to_concreteDet
+    {callerBytes linkedImage : List UInt8} {callees : List LinkedCallee}
+    {s0 s1 : CallLinkState}
+    (hlayout : LinkedImageLayout callerBytes linkedImage callees)
+    (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
+    (hstep : StepCallLink callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) defaultCallHavoc s0 s1) :
+    s0.halted = false ∧ stepLinkedConcreteDet linkedImage callees s0 = some s1 := by
+  open Classical in
+  rcases hlayout with ⟨hcaller_lt, ⟨tail, rfl⟩, hcallees_bytes⟩
+  have hnonCall : ∀ {ins : CallLinkInstr} {n : Nat},
+      s0.halted = false →
+      decodeCallLinkAt (callerBytes ++ tail) s0.pc = some (ins, n) →
+      (∀ d, ins ≠ .callRel32 d) →
+      StepCallLink (callerBytes ++ tail) (fun _ => none) defaultCallHavoc s0 s1 →
+      s0.halted = false ∧ stepLinkedConcreteDet (callerBytes ++ tail) callees s0 = some s1 := by
+    intro ins n hrun hdec hnot hst_def
+    refine ⟨hrun, ?_⟩
+    unfold stepLinkedConcreteDet
+    rw [hrun]; simp only [Bool.false_eq_true, ↓reduceIte, hdec]
+    have hex : ∃ st', StepCallLink (callerBytes ++ tail) (fun _ => none) defaultCallHavoc s0 st' := ⟨s1, hst_def⟩
+    have hch : Classical.choose hex = s1 := stepCallLink_det (Classical.choose_spec hex) hst_def
+    cases ins with
+    | callRel32 d => exact absurd rfl (hnot d)
+    | _ => simp only [dite_eq_left_of_eq_true (eq_true hex), hch]
+  cases hstep with
+  | callRel32 hrun hdec htarget hlink halign hlim hpre =>
+    rename_i disp targetOff c
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    have hpc_lt : s0.pc < callerBytes.length := by
+      exact Nat.lt_of_not_ge fun hge => by
+        have hnil : callerBytes.drop s0.pc = [] := List.drop_eq_nil_of_le hge
+        simp [decodeCallLinkAt, hnil, decodeCallLinkBytes] at hdec
+    have hdisp_lt : disp.toInt < 2 ^ 31 := BitVec.toInt_lt (x := disp)
+    have htarget_lt : targetOff < 2 ^ 64 := by omega
+    have hlc_ex : ∃ lc ∈ callees, lc.targetOff = targetOff ∧ lc.contract = c := by
+      unfold mkLinkEnv at hlink
+      cases hf : (callees.map LinkedCallee.toLinkEntry).find?
+          (fun e => BitVec.ofNat 64 e.targetOff == BitVec.ofNat 64 targetOff) with
+      | none => rw [hf] at hlink; cases hlink
+      | some e =>
+        rw [hf] at hlink
+        injection hlink with hc
+        have hmem_e := List.mem_of_find?_eq_some hf
+        have hpred := List.find?_some hf
+        rcases List.mem_map.mp hmem_e with ⟨lc, hlc_mem, hlc_eq⟩
+        have hlt_e : e.targetOff < 2 ^ 31 := (linkTargetsDistinctAux_bound hwf e hmem_e).1
+        have hnat : lc.targetOff = targetOff := by
+          have heq : BitVec.ofNat 64 e.targetOff = BitVec.ofNat 64 targetOff := eq_of_beq hpred
+          have := congrArg BitVec.toNat heq
+          simp only [BitVec.toNat_ofNat] at this
+          rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at this
+          rw [← hlc_eq] at this; exact this
+        rw [← hlc_eq] at hc
+        exact ⟨lc, hlc_mem, hnat, hc⟩
+    rcases hlc_ex with ⟨lc, hmem_lc, hoff_eq, hc_eq⟩
+    subst hc_eq
+    have hbytes : hasBytesAt (callerBytes ++ tail) targetOff lc.calleeBytes := by
+      rw [← hoff_eq]; exact hcallees_bytes lc hmem_lc
+    refine ⟨hrun, ?_⟩
+    unfold stepLinkedConcreteDet
+    rw [hrun]; simp only [Bool.false_eq_true, ↓reduceIte, hdec']
+    have hex : ∃ (targetOff' : Nat) (lc' : LinkedCallee),
+        (s0.pc + 5 : Int) + disp.toInt = (targetOff' : Int) ∧
+        lc' ∈ callees ∧ lc'.targetOff = targetOff' ∧
+        hasBytesAt (callerBytes ++ tail) targetOff' lc'.calleeBytes ∧
+        s0.rsp.toNat % 16 = 0 ∧
+        s0.stackDepth + 8 + lc'.contract.calleeStackBytes ≤ s0.stackLimit ∧
+        lc'.contract.precond s0.rdi s0.rsi s0.rdx s0.rcx s0.mem s0.readable s0.writable :=
+      ⟨targetOff, lc, htarget, hmem_lc, hoff_eq, hbytes, halign, hlim, hpre⟩
+    simp only [dite_eq_left_of_eq_true (eq_true hex)]
+    have ht_eq : Classical.choose hex = targetOff :=
+      Int.ofNat.inj ((Classical.choose_spec (Classical.choose_spec hex)).1.symm.trans htarget)
+    have hlc_eq : Classical.choose (Classical.choose_spec hex) = lc :=
+      linkedCallee_unique_target hwf (Classical.choose_spec (Classical.choose_spec hex)).2.1 hmem_lc
+        ((Classical.choose_spec (Classical.choose_spec hex)).2.2.1.trans (ht_eq.trans hoff_eq.symm))
+    let lc' := Classical.choose (Classical.choose_spec hex)
+    let h2 := Classical.choose_spec (Classical.choose_spec hex)
+    let cInit : MemAbiInitState :=
+      { rdi := s0.rdi, rsi := s0.rsi, rdx := s0.rdx, rcx := s0.rcx,
+        rax0 := s0.rax, r8_0 := s0.r8, r9_0 := s0.r9, r10_0 := s0.r10, r11_0 := s0.r11,
+        rbx0 := s0.rbx, rbp0 := s0.rbp, r12_0 := s0.r12, r13_0 := s0.r13,
+        r14_0 := s0.r14, r15_0 := s0.r15, rsp0 := s0.rsp - 8#64,
+        zf0 := some s0.flags.zf, sf0 := some s0.flags.sf,
+        of0 := some s0.flags.of, cf0 := some s0.flags.cf,
+        mem0 := s0.mem, readable := s0.readable, retAddr := BitVec.ofNat 64 (s0.pc + 5) }
+    have halign_c : cInit.rsp0.toNat % 16 = 8 := by
+      have hsub : (s0.rsp - 8#64).toNat = (2 ^ 64 - 8 + s0.rsp.toNat) % 2 ^ 64 := BitVec.toNat_sub s0.rsp 8#64
+      have hpow : (2 ^ 64 : Nat) = 16 * 1152921504606846976 := rfl
+      simpa [cInit] using (by omega : ((2 ^ 64 - 8 + s0.rsp.toNat) % 2 ^ 64) % 16 = 8)
+    have hspec := Classical.choose_spec (Classical.choose_spec (lc'.sound cInit s0.writable halign_c h2.2.2.2.2.2.2))
+    rcases hspec with ⟨_, hrax', hmem', hrbx', hrbp', hr12', hr13', hr14', hr15', _, _⟩
+    have hmem_fn : (Classical.choose (Classical.choose_spec (lc'.sound cInit s0.writable halign_c h2.2.2.2.2.2.2))).mem =
+        lc'.contract.specMem s0.rdi s0.rsi s0.rdx s0.rcx s0.mem := funext hmem'
+    simp only [Option.some.injEq]
+    rw [hrax', hmem_fn, hrbx', hrbp', hr12', hr13', hr14', hr15']
+    have hlc_c : lc'.contract = lc.contract := congrArg LinkedCallee.contract hlc_eq
+    simp only [cInit, hlc_c, hlc_eq]
+  | pushRbx h1 h2 h3 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.pushRbx h1 (decodeCallLinkAt_append_right h2) h3)
+  | popRbx h1 h2 h3 h4 h5 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.popRbx h1 (decodeCallLinkAt_append_right h2) h3 h4 h5)
+  | subRspImm32 h1 h2 h3 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.subRspImm32 h1 (decodeCallLinkAt_append_right h2) h3)
+  | addRspImm32 h1 h2 h3 h4 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.addRspImm32 h1 (decodeCallLinkAt_append_right h2) h3 h4)
+  | loadSlot h1 h2 h3 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.loadSlot h1 (decodeCallLinkAt_append_right h2) h3)
+  | storeSlot h1 h2 h3 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.storeSlot h1 (decodeCallLinkAt_append_right h2) h3)
+  | movabsRax h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.movabsRax h1 (decodeCallLinkAt_append_right h2))
+  | addRaxRcx h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.addRaxRcx h1 (decodeCallLinkAt_append_right h2))
+  | subRaxRcx h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.subRaxRcx h1 (decodeCallLinkAt_append_right h2))
+  | imulRaxRcx h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.imulRaxRcx h1 (decodeCallLinkAt_append_right h2))
+  | andRaxRcx h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.andRaxRcx h1 (decodeCallLinkAt_append_right h2))
+  | orRaxRcx h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.orRaxRcx h1 (decodeCallLinkAt_append_right h2))
+  | xorRaxRcx h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.xorRaxRcx h1 (decodeCallLinkAt_append_right h2))
+  | shlRaxCl h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.shlRaxCl h1 (decodeCallLinkAt_append_right h2))
+  | shrRaxCl h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.shrRaxCl h1 (decodeCallLinkAt_append_right h2))
+  | cmpRaxRcx h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.cmpRaxRcx h1 (decodeCallLinkAt_append_right h2))
+  | seteAl h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.seteAl h1 (decodeCallLinkAt_append_right h2))
+  | setneAl h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.setneAl h1 (decodeCallLinkAt_append_right h2))
+  | setbAl h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.setbAl h1 (decodeCallLinkAt_append_right h2))
+  | setbeAl h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.setbeAl h1 (decodeCallLinkAt_append_right h2))
+  | setlAl h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.setlAl h1 (decodeCallLinkAt_append_right h2))
+  | setleAl h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.setleAl h1 (decodeCallLinkAt_append_right h2))
+  | movzxRaxAl h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.movzxRaxAl h1 (decodeCallLinkAt_append_right h2))
+  | loadMem h1 h2 h3 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.loadMem h1 (decodeCallLinkAt_append_right h2) h3)
+  | testRaxRax h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.testRaxRax h1 (decodeCallLinkAt_append_right h2))
+  | jeRel32 h1 h2 h3 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.jeRel32 h1 (decodeCallLinkAt_append_right h2) h3)
+  | jaeRel32 h1 h2 h3 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.jaeRel32 h1 (decodeCallLinkAt_append_right h2) h3)
+  | jmpRel32 h1 h2 h3 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.jmpRel32 h1 (decodeCallLinkAt_append_right h2) h3)
+  | xorEaxEax h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.xorEaxEax h1 (decodeCallLinkAt_append_right h2))
+  | incRax h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.incRax h1 (decodeCallLinkAt_append_right h2))
+  | ret h1 h2 h3 h4 h5 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.ret h1 (decodeCallLinkAt_append_right h2) h3 h4 h5)
+
+private theorem exec_lift_to_runConcreteDet
+    {callerBytes linkedImage : List UInt8} {callees : List LinkedCallee}
+    {n : Nat} {s0 s1 : CallLinkState}
+    (hlayout : LinkedImageLayout callerBytes linkedImage callees)
+    (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
+    (hex : ExecCallLink callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) defaultCallHavoc n s0 s1)
+    (hhalt : s1.halted = true) :
+    runLinkedConcreteDet linkedImage callees n s0 = some (callLinkPostToMemPost s1) := by
+  induction hex with
+  | zero st =>
+    simp [runLinkedConcreteDet, hhalt]
+  | step hs _ ih =>
+    rcases step_lift_to_concreteDet hlayout hwf hs with ⟨hrun, hdet⟩
+    simp only [runLinkedConcreteDet, hrun, Bool.false_eq_true, ↓reduceIte, hdet]
+    exact ih hhalt
+
+/-- **True Multi-Level Compositional Closure (`caller_to_callee_contract`)**:
+Turns ANY certified linked caller (`validateLinkedBinary ... = true` + `checkProgSafe ... = true`)
+into a first-class **`LinkedCallee`** (with `calleeStackBytes := staticStackBound prog linkTable`
+and `calleeBytes := linkedImageChunks.flatten`), ready to be invoked by arbitrary higher-level
+callers (`A → B → C → ...`) WITHOUT re-checking or unfolding `prog` or its callees! -/
+noncomputable def caller_to_callee_contract
+    (fnHash : String) (arity : Nat) (targetOff : Nat)
+    (prog : ScalarCallProg) (callees : List LinkedCallee)
+    (callerChunks linkedImageChunks : List (List UInt8))
+    (pre : EntryExtentPre)
+    (harity : arityOkB arity prog pre = true)
+    (hval : validateLinkedBinary prog callees callerChunks linkedImageChunks = true)
+    (hsafe : checkProgSafe prog (callees.map LinkedCallee.toLinkEntry) pre = true)
+    (_hframes : ∀ lc ∈ callees, CalleeFramePreserving lc.contract) : LinkedCallee :=
+  let linkTable := callees.map LinkedCallee.toLinkEntry
+  let contract := callerToCalleeContract fnHash arity prog linkTable pre harity
+  let stackLim := staticStackBound prog linkTable
+  { targetOff := targetOff,
+    contract := contract,
+    calleeBytes := linkedImageChunks.flatten,
+    execFn := execLinkedCalleeFn callees stackLim,
+    sound := by
+      intro init writable halign hpre
+      rcases validateLinkedBinary_implies_layout hval with ⟨hsc, hwf, hlayout⟩
+      have hcaller := validateScalarCallProg_sound prog linkTable callerChunks hsc
+      have hps := checkProgSafe_sound prog linkTable pre hsafe init writable hpre
+      rcases hcaller init writable stackLim defaultCallHavoc halign (Nat.le_refl _) hps with
+        ⟨steps, post, hex, _, hhalt, hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, _⟩
+      have hrun := exec_lift_to_runConcreteDet hlayout hwf hex hhalt
+      exact ⟨steps, callLinkPostToMemPost post, hrun, hrax, hmem,
+        hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩ }
 
 /-! ============================================================================
     SECTION 6: Litmus Demos (ZERO Bespoke Per-Function Lean!) & Negative Controls
@@ -4323,7 +8850,8 @@ theorem kvLookup_linked_binary_refines
     init writable stackLimit halign hst hsf
   dsimp only at hres
   rw [hmap, kvLookup_static_stack_bound] at hres
-  exact hres
+  rcases hres with ⟨steps, post, hex, _, rest⟩
+  exact ⟨steps, post, hex, rest⟩
 
 /-! ### Demo 2: Unseen `>= 2 KB` Ethernet / IPv4 / TCP Header Validator (`rfc1071_cksum_u8`) -/
 
@@ -4593,7 +9121,8 @@ theorem netHdrValidate2kb_linked_binary_refines
     init writable stackLimit halign hst hsf
   dsimp only at hres
   rw [hmap, netHdrValidate2kb_static_stack_bound] at hres
-  exact hres
+  rcases hres with ⟨steps, post, hex, _, rest⟩
+  exact ⟨steps, post, hex, rest⟩
 
 /-! ### Demo 3: Linear Scaling Sweep (`~512 B`, `~2 KB`, `~4 KB`) -/
 
@@ -4770,5 +9299,583 @@ theorem neg_misaligned_rsp_call_blocked (code : List UInt8) (linkEnv : LinkEnv)
   cases hstep with
   | callRel32 _ _ _ _ halign _ _ => exact hmis halign
   | _ => simp_all
+
+/-! ============================================================================
+    SECTION 6B: NSSA-1.5 Hardened Concrete Linked-Binary Certifications,
+                Reflective Safety Proofs (`rfl`), Multi-Level Compositional
+                Closure (`D → A → B → C`), & Hardened Negative Controls
+    ============================================================================ -/
+
+/-- 8-element stride list length (8x shallower reduction depth for large callee byte lists!). -/
+def fastListLen {α : Type} : List α → Nat
+  | _ :: _ :: _ :: _ :: _ :: _ :: _ :: _ :: xs => 8 + fastListLen xs
+  | _ :: xs => 1 + fastListLen xs
+  | [] => 0
+
+/-- Build chunked linked image `[callerChunks | 0xCC-pad | callee0 | 0xCC-pad | callee1 | ...]`
+suitable for `O(N)` kernel validation by `validateLinkedBinary` (`rfl`!). -/
+def buildLinkedImageChunks (callerChunks : List (List UInt8)) (callees : List LinkedCallee) :
+    List (List UInt8) :=
+  let callerLen := callerChunks.foldl (fun acc c => acc + fastListLen c) 0
+  let rec go (pos : Nat) : List LinkedCallee → List (List UInt8)
+    | [] => []
+    | lc :: rest =>
+      let pad := if pos ≤ lc.targetOff then List.replicate (lc.targetOff - pos) 0xCC else []
+      pad :: lc.calleeBytes :: go (lc.targetOff + fastListLen lc.calleeBytes) rest
+  callerChunks ++ go callerLen callees
+
+/-! ### Hardened Demo 1: Concrete `kvLookupProg` (ZERO vacuous `LinkedImageLayout` or `ProgSafe`!) -/
+
+def kvLookupEntryPre : EntryExtentPre :=
+  { readableSlices := [(0, 1, 2 ^ 30 - 1)],
+    readableTables := [{
+      baseArgIdx := 2,
+      maskArgIdx := 3,
+      strideShift := 5,
+      maxMask := 2 ^ 20 - 1,
+      indirPtrOff := some 8,
+      indirLenOff := some 16
+    }] }
+
+def kvLookupLinkedImageChunks : List (List UInt8) :=
+  buildLinkedImageChunks kvLookupChunks kvLookupLinkedCallees
+
+section HardenedDemos
+set_option maxRecDepth 4096
+
+theorem kvLookup_validate_linked :
+    validateLinkedBinary kvLookupProg kvLookupLinkedCallees kvLookupChunks kvLookupLinkedImageChunks = true := rfl
+
+theorem kvLookup_check_safe :
+    checkProgSafe kvLookupProg (kvLookupLinkedCallees.map LinkedCallee.toLinkEntry) kvLookupEntryPre = true := rfl
+
+/-- **Hardened Demo 1 Concrete Linked-Binary Theorem**:
+Discharges BOTH `LinkedImageLayout` (`validateLinkedBinary = true` by `rfl`) AND `ProgSafe`
+(`checkProgSafe = true` by `rfl`), enforcing `init.rsp0 % 16 = 8`, `StackMemDisjoint`, exact
+`stepBound`, and `post.maxStackUsed ≤ 224` with ZERO vacuous hypotheses! -/
+theorem kvLookup_concrete_certified
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : 224 ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : EntryPreSat kvLookupEntryPre init writable) :
+    let spec := evalScalarCallProg kvLookupProg kvLookupLinks init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∃ (steps : Nat) (post : CallLinkState),
+      ExecLinkedBinary kvLookupLinkedImageChunks.flatten kvLookupLinkedCallees steps
+        (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ stepBound kvLookupProg kvLookupLinks init ∧
+      post.halted = true ∧
+      post.rax = spec.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ 224 := by
+  have hmap : kvLookupLinkedCallees.map LinkedCallee.toLinkEntry = kvLookupLinks := rfl
+  have hfr : ∀ lc ∈ kvLookupLinkedCallees, CalleeFramePreserving lc.contract := by
+    intro lc hlc
+    simp only [kvLookupLinkedCallees, List.mem_cons, List.not_mem_nil, or_false] at hlc
+    rcases hlc with rfl | rfl
+    · exact fnv1a_frame_preserving _
+    · exact bytesEq_frame_preserving _
+  have hst : staticStackBound kvLookupProg (kvLookupLinkedCallees.map LinkedCallee.toLinkEntry) ≤ stackLimit := by
+    rw [hmap, kvLookup_static_stack_bound]; exact hstack
+  have hres := validateLinkedBinary_sound kvLookupProg kvLookupLinkedCallees kvLookupChunks kvLookupLinkedImageChunks
+    kvLookup_validate_linked hfr init writable stackLimit halign hst hdisj
+    (checkProgSafe_sound kvLookupProg _ kvLookupEntryPre kvLookup_check_safe init writable hpre)
+  dsimp only at hres
+  rw [hmap, kvLookup_static_stack_bound] at hres
+  exact hres
+
+/-! ### Hardened Demo 2: Concrete `>= 2 KB` `netHdrValidate2kbProg` (ZERO vacuous hypotheses!) -/
+
+def netHdrEntryPre : EntryExtentPre :=
+  { readableSlices := [(0, 1, 2 ^ 30 - 1)] }
+
+def netHdrLinkedImageChunks : List (List UInt8) :=
+  buildLinkedImageChunks netHdrValidate2kbChunks netHdrLinkedCallees
+
+theorem netHdrValidate2kb_validate_linked :
+    validateLinkedBinary netHdrValidate2kbProg netHdrLinkedCallees netHdrValidate2kbChunks netHdrLinkedImageChunks = true := rfl
+
+theorem netHdrValidate2kb_check_safe :
+    checkProgSafe netHdrValidate2kbProg (netHdrLinkedCallees.map LinkedCallee.toLinkEntry) netHdrEntryPre = true := rfl
+
+/-- **Hardened Demo 2 Concrete Linked-Binary Theorem**:
+Certifies the entire `>= 2 KB` Ethernet/IPv4/TCP validator down to concrete linked image bytes
+(`validateLinkedBinary` + `checkProgSafe` by `rfl`, ZERO vacuous hypotheses!). -/
+theorem netHdrValidate2kb_concrete_certified
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : 400 ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : EntryPreSat netHdrEntryPre init writable) :
+    let spec := evalScalarCallProg netHdrValidate2kbProg netHdrValidate2kbLinks
+      init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∃ (steps : Nat) (post : CallLinkState),
+      ExecLinkedBinary netHdrLinkedImageChunks.flatten netHdrLinkedCallees steps
+        (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ stepBound netHdrValidate2kbProg netHdrValidate2kbLinks init ∧
+      post.halted = true ∧
+      post.rax = spec.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ 400 := by
+  have hmap : netHdrLinkedCallees.map LinkedCallee.toLinkEntry = netHdrValidate2kbLinks := rfl
+  have hfr : ∀ lc ∈ netHdrLinkedCallees, CalleeFramePreserving lc.contract := by
+    intro lc hlc
+    simp only [netHdrLinkedCallees, List.mem_cons, List.not_mem_nil, or_false] at hlc
+    subst hlc; exact rfc1071_frame_preserving _
+  have hst : staticStackBound netHdrValidate2kbProg (netHdrLinkedCallees.map LinkedCallee.toLinkEntry) ≤ stackLimit := by
+    rw [hmap, netHdrValidate2kb_static_stack_bound]; exact hstack
+  have hres := validateLinkedBinary_sound netHdrValidate2kbProg netHdrLinkedCallees
+    netHdrValidate2kbChunks netHdrLinkedImageChunks
+    netHdrValidate2kb_validate_linked hfr init writable stackLimit halign hst hdisj
+    (checkProgSafe_sound netHdrValidate2kbProg _ netHdrEntryPre netHdrValidate2kb_check_safe init writable hpre)
+  dsimp only at hres
+  rw [hmap, netHdrValidate2kb_static_stack_bound] at hres
+  exact hres
+
+/-! ### Hardened Demo 3: Concrete `scale512b`, `scale2kb`, `scale4kb` Linked Binaries -/
+
+def scaleEntryPre : EntryExtentPre :=
+  { readableSlices := [(0, 1, 2 ^ 30 - 1)] }
+
+def mkScaleLinkedCalleesAt (o0 o1 : Nat) : List LinkedCallee :=
+  [ { targetOff := o0,
+      contract := fnv1aHashU8Contract fnv1aHashU8DefaultHash,
+      calleeBytes := X86_64Fnv1aSem.fnv1aHashU8Bytes,
+      execFn := execFnv1aCallee,
+      sound := fnv1a_hash_u8_callee_sound fnv1aHashU8DefaultHash },
+    { targetOff := o1,
+      contract := rfc1071CksumU8Contract rfc1071CksumU8DefaultHash,
+      calleeBytes := X86_64CksumSem.rfc1071CksumBytes,
+      execFn := execCksumCallee,
+      sound := rfc1071_cksum_u8_callee_sound rfc1071CksumU8DefaultHash } ]
+
+def scale512bLinkedCallees : List LinkedCallee := mkScaleLinkedCalleesAt 608 656
+def scale2kbLinkedCallees  : List LinkedCallee := mkScaleLinkedCalleesAt 2112 2160
+def scale4kbLinkedCallees  : List LinkedCallee := mkScaleLinkedCalleesAt 4144 4192
+
+/-- Top-level linked-callee chunk tail emitter (no `let rec` closure overhead!). -/
+def emitLinkedCalleesTail (pos : Nat) : List LinkedCallee → List (List UInt8)
+  | [] => []
+  | lc :: rest =>
+    let pad := if pos ≤ lc.targetOff then List.replicate (lc.targetOff - pos) 0xCC else []
+    pad :: lc.calleeBytes :: emitLinkedCalleesTail (lc.targetOff + fastListLen lc.calleeBytes) rest
+
+/-- Accumulator-based linked image chunk emitter (`O(log N)` depth, ZERO `callerChunks ++ ...`!). -/
+def emitLinkedProgChunksAt (prog : ScalarCallProg) (callerLen : Nat) (callees : List LinkedCallee) :
+    List (List UInt8) :=
+  let linkTable := callees.map LinkedCallee.toLinkEntry
+  prologueBytes prog.frameBytes ::
+    emitStmtChunksAcc linkTable prog.body 40
+      (epilogueBytes prog.retSlot prog.frameBytes :: emitLinkedCalleesTail callerLen callees)
+
+def scale512bLinkedImageChunks : List (List UInt8) := emitLinkedProgChunksAt scale512bProg 603 scale512bLinkedCallees
+def scale2kbLinkedImageChunks  : List (List UInt8) := emitLinkedProgChunksAt scale2kbProg 2099 scale2kbLinkedCallees
+def scale4kbLinkedImageChunks  : List (List UInt8) := emitLinkedProgChunksAt scale4kbProg 4139 scale4kbLinkedCallees
+
+theorem scale512b_validate_linked :
+    validateLinkedBinary scale512bProg scale512bLinkedCallees scale512bChunks scale512bLinkedImageChunks = true := rfl
+theorem scale2kb_validate_linked :
+    validateLinkedBinary scale2kbProg scale2kbLinkedCallees scale2kbChunks scale2kbLinkedImageChunks = true := rfl
+theorem scale4kb_validate_linked :
+    validateLinkedBinary scale4kbProg scale4kbLinkedCallees scale4kbChunks scale4kbLinkedImageChunks = true := rfl
+
+theorem scale512b_check_safe :
+    checkProgSafe scale512bProg (scale512bLinkedCallees.map LinkedCallee.toLinkEntry) scaleEntryPre = true := rfl
+theorem scale2kb_check_safe :
+    checkProgSafe scale2kbProg (scale2kbLinkedCallees.map LinkedCallee.toLinkEntry) scaleEntryPre = true := rfl
+theorem scale4kb_check_safe :
+    checkProgSafe scale4kbProg (scale4kbLinkedCallees.map LinkedCallee.toLinkEntry) scaleEntryPre = true := rfl
+
+private theorem scale_frames_at (o0 o1 : Nat) :
+    ∀ lc ∈ mkScaleLinkedCalleesAt o0 o1, CalleeFramePreserving lc.contract := by
+  intro lc hlc
+  simp only [mkScaleLinkedCalleesAt, List.mem_cons, List.not_mem_nil, or_false] at hlc
+  rcases hlc with rfl | rfl
+  · exact fnv1a_frame_preserving _
+  · exact rfc1071_frame_preserving _
+
+theorem scale512b_concrete_certified
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (halign : init.rsp0.toNat % 16 = 8) (hstack : 96 ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : EntryPreSat scaleEntryPre init writable) :
+    let linkTable := scale512bLinkedCallees.map LinkedCallee.toLinkEntry
+    let spec := evalScalarCallProg scale512bProg linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∃ (steps : Nat) (post : CallLinkState),
+      ExecLinkedBinary scale512bLinkedImageChunks.flatten scale512bLinkedCallees steps
+        (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ stepBound scale512bProg linkTable init ∧
+      post.halted = true ∧ post.rax = spec.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ 96 :=
+  validateLinkedBinary_sound scale512bProg scale512bLinkedCallees scale512bChunks scale512bLinkedImageChunks
+    scale512b_validate_linked (scale_frames_at 608 656) init writable stackLimit halign hstack hdisj
+    (checkProgSafe_sound scale512bProg _ scaleEntryPre scale512b_check_safe init writable hpre)
+
+theorem scale2kb_concrete_certified
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (halign : init.rsp0.toNat % 16 = 8) (hstack : 96 ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : EntryPreSat scaleEntryPre init writable) :
+    let linkTable := scale2kbLinkedCallees.map LinkedCallee.toLinkEntry
+    let spec := evalScalarCallProg scale2kbProg linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∃ (steps : Nat) (post : CallLinkState),
+      ExecLinkedBinary scale2kbLinkedImageChunks.flatten scale2kbLinkedCallees steps
+        (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ stepBound scale2kbProg linkTable init ∧
+      post.halted = true ∧ post.rax = spec.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ 96 :=
+  validateLinkedBinary_sound scale2kbProg scale2kbLinkedCallees scale2kbChunks scale2kbLinkedImageChunks
+    scale2kb_validate_linked (scale_frames_at 2112 2160) init writable stackLimit halign hstack hdisj
+    (checkProgSafe_sound scale2kbProg _ scaleEntryPre scale2kb_check_safe init writable hpre)
+
+theorem scale4kb_concrete_certified
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (halign : init.rsp0.toNat % 16 = 8) (hstack : 96 ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : EntryPreSat scaleEntryPre init writable) :
+    let linkTable := scale4kbLinkedCallees.map LinkedCallee.toLinkEntry
+    let spec := evalScalarCallProg scale4kbProg linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∃ (steps : Nat) (post : CallLinkState),
+      ExecLinkedBinary scale4kbLinkedImageChunks.flatten scale4kbLinkedCallees steps
+        (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ stepBound scale4kbProg linkTable init ∧
+      post.halted = true ∧ post.rax = spec.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ 96 :=
+  validateLinkedBinary_sound scale4kbProg scale4kbLinkedCallees scale4kbChunks scale4kbLinkedImageChunks
+    scale4kb_validate_linked (scale_frames_at 4144 4192) init writable stackLimit halign hstack hdisj
+    (checkProgSafe_sound scale4kbProg _ scaleEntryPre scale4kb_check_safe init writable hpre)
+
+/-! ### Hardened Demo 4: True Multi-Level Compositional Closure (`D → A → B → C`, Depth-2 & Depth-3!) -/
+
+def layer1Hash : String := "nssa15_layer1_mix_hash_v1"
+def layer2Hash : String := "nssa15_layer2_double_mix_v1"
+
+/-- Level 1 (`B → C`): calls leaf `fnv1a_hash_u8` and mixes with golden-ratio constant. -/
+def layer1Prog : ScalarCallProg :=
+  { numSlots := 6,
+    frameBytes := 48,
+    retSlot := 4,
+    body := seqStmts [
+      .setConst 5 0x9e3779b97f4a7c15#64,
+      .call 4 0 fnv1aHashU8DefaultHash [0, 1],
+      .binOp .bxor 4 4 5
+    ] }
+
+def layer1EntryPre : EntryExtentPre := { readableSlices := [(0, 1, 2 ^ 30 - 1)] }
+def layer1FnvOff : Nat := align16 (progByteLen layer1Prog)
+
+def layer1Callees : List LinkedCallee :=
+  [ { targetOff := layer1FnvOff,
+      contract := fnv1aHashU8Contract fnv1aHashU8DefaultHash,
+      calleeBytes := X86_64Fnv1aSem.fnv1aHashU8Bytes,
+      execFn := execFnv1aCallee,
+      sound := fnv1a_hash_u8_callee_sound fnv1aHashU8DefaultHash } ]
+
+def layer1Chunks : List (List UInt8) :=
+  emitProgChunks layer1Prog (layer1Callees.map LinkedCallee.toLinkEntry)
+
+def layer1LinkedImageChunks : List (List UInt8) :=
+  buildLinkedImageChunks layer1Chunks layer1Callees
+
+private theorem layer1_frames : ∀ lc ∈ layer1Callees, CalleeFramePreserving lc.contract := by
+  intro lc hlc; simp only [layer1Callees, List.mem_cons, List.not_mem_nil, or_false] at hlc
+  subst hlc; exact fnv1a_frame_preserving _
+
+/-- Lift Level-1 caller `B` (`B → C`) into a first-class `LinkedCallee` via `caller_to_callee_contract`! -/
+noncomputable def layer1AsCallee (off : Nat) : LinkedCallee :=
+  caller_to_callee_contract layer1Hash 2 off layer1Prog layer1Callees
+    layer1Chunks layer1LinkedImageChunks layer1EntryPre rfl rfl rfl layer1_frames
+
+theorem layer1_callee_stack_bound (off : Nat) :
+    (layer1AsCallee off).contract.calleeStackBytes = 64 := rfl
+
+/-- Level 2 (`A → B → C`): calls `layer1AsCallee` SOLELY via its exported `CalleeContract`! -/
+def layer2Prog : ScalarCallProg :=
+  { numSlots := 6,
+    frameBytes := 48,
+    retSlot := 4,
+    body := seqStmts [
+      .call 4 0 layer1Hash [0, 1],
+      .binOp .add 4 4 1
+    ] }
+
+def layer2EntryPre : EntryExtentPre := { readableSlices := [(0, 1, 2 ^ 30 - 1)] }
+def layer2CalleeOff : Nat := align16 (progByteLen layer2Prog)
+
+noncomputable def layer2Callees : List LinkedCallee := [layer1AsCallee layer2CalleeOff]
+
+noncomputable def layer2Chunks : List (List UInt8) :=
+  emitProgChunks layer2Prog (layer2Callees.map LinkedCallee.toLinkEntry)
+
+noncomputable def layer2LinkedImageChunks : List (List UInt8) :=
+  buildLinkedImageChunks layer2Chunks layer2Callees
+
+private theorem layer2_frames : ∀ lc ∈ layer2Callees, CalleeFramePreserving lc.contract := by
+  intro lc hlc; simp only [layer2Callees, List.mem_cons, List.not_mem_nil, or_false] at hlc
+  subst hlc
+  exact callerToCalleeContract_frame_preserving layer1Hash 2 layer1Prog layer1Callees layer1EntryPre rfl rfl layer1_frames
+
+theorem layer2_depth2_stack_bound :
+    staticStackBound layer2Prog (layer2Callees.map LinkedCallee.toLinkEntry) = 128 := rfl
+
+/-- **Depth-2 Multi-Level Compositional Closure Theorem (`A → B → C`)**:
+Certifies `layer2Prog` calling `layer1AsCallee` solely from `layer1`'s exported `CalleeContract`
+(ZERO unfolding of `B` or `C`!), with exact static stack bound `128 B` and `stepBound`! -/
+theorem layer2_depth2_certified
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : 128 ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : EntryPreSat layer2EntryPre init writable) :
+    let linkTable := layer2Callees.map LinkedCallee.toLinkEntry
+    let spec := evalScalarCallProg layer2Prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∃ (steps : Nat) (post : CallLinkState),
+      ExecLinkedBinary layer2LinkedImageChunks.flatten layer2Callees steps
+        (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ stepBound layer2Prog linkTable init ∧
+      post.halted = true ∧
+      post.rax = spec.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ 128 :=
+  validateLinkedBinary_sound layer2Prog layer2Callees layer2Chunks layer2LinkedImageChunks
+    rfl layer2_frames init writable stackLimit halign hstack hdisj
+    (checkProgSafe_sound layer2Prog _ layer2EntryPre rfl init writable hpre)
+
+/-- Lift Level-2 caller `A` (`A → B → C`) into a first-class `LinkedCallee` via `caller_to_callee_contract`! -/
+noncomputable def layer2AsCallee (off : Nat) : LinkedCallee :=
+  caller_to_callee_contract layer2Hash 2 off layer2Prog layer2Callees
+    layer2Chunks layer2LinkedImageChunks layer2EntryPre rfl rfl rfl layer2_frames
+
+/-- Level 3 (`D → A → B → C`): calls `layer2AsCallee` SOLELY via its exported `CalleeContract`! -/
+def layer3Prog : ScalarCallProg :=
+  { numSlots := 6,
+    frameBytes := 48,
+    retSlot := 4,
+    body := seqStmts [
+      .call 4 0 layer2Hash [0, 1],
+      .binOp .bxor 4 4 2
+    ] }
+
+def layer3EntryPre : EntryExtentPre := { readableSlices := [(0, 1, 2 ^ 30 - 1)] }
+def layer3CalleeOff : Nat := align16 (progByteLen layer3Prog)
+
+noncomputable def layer3Callees : List LinkedCallee := [layer2AsCallee layer3CalleeOff]
+
+noncomputable def layer3Chunks : List (List UInt8) :=
+  emitProgChunks layer3Prog (layer3Callees.map LinkedCallee.toLinkEntry)
+
+noncomputable def layer3LinkedImageChunks : List (List UInt8) :=
+  buildLinkedImageChunks layer3Chunks layer3Callees
+
+private theorem layer3_frames : ∀ lc ∈ layer3Callees, CalleeFramePreserving lc.contract := by
+  intro lc hlc; simp only [layer3Callees, List.mem_cons, List.not_mem_nil, or_false] at hlc
+  subst hlc
+  exact callerToCalleeContract_frame_preserving layer2Hash 2 layer2Prog layer2Callees layer2EntryPre rfl rfl layer2_frames
+
+theorem layer3_depth3_stack_bound :
+    staticStackBound layer3Prog (layer3Callees.map LinkedCallee.toLinkEntry) = 192 := rfl
+
+/-- **Depth-3 Multi-Level Compositional Closure Theorem (`D → A → B → C`)**:
+Certifies `layer3Prog` calling `layer2AsCallee` solely from `layer2`'s exported `CalleeContract`
+(ZERO unfolding of `A`, `B`, or `C`!), with exact static stack bound `192 B` and `stepBound`! -/
+theorem layer3_depth3_certified
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : 192 ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : EntryPreSat layer3EntryPre init writable) :
+    let linkTable := layer3Callees.map LinkedCallee.toLinkEntry
+    let spec := evalScalarCallProg layer3Prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∃ (steps : Nat) (post : CallLinkState),
+      ExecLinkedBinary layer3LinkedImageChunks.flatten layer3Callees steps
+        (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ stepBound layer3Prog linkTable init ∧
+      post.halted = true ∧
+      post.rax = spec.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ 192 :=
+  validateLinkedBinary_sound layer3Prog layer3Callees layer3Chunks layer3LinkedImageChunks
+    rfl layer3_frames init writable stackLimit halign hstack hdisj
+    (checkProgSafe_sound layer3Prog _ layer3EntryPre rfl init writable hpre)
+
+/-! ### Hardened Fail-Closed Negative Controls (NSSA-1.5 — All Machine-Proved by `rfl`!) -/
+
+/-- Negative Control 9: 1-bit tamper inside a linked callee's `.text` bytes -> rejected by `validateLinkedBinary`! -/
+theorem neg_tampered_linked_callee_byte :
+    validateLinkedBinary kvLookupProg kvLookupLinkedCallees kvLookupChunks
+      (tamperChunkBit kvLookupLinkedImageChunks (kvLookupChunks.length + 1) 0) = false := rfl
+
+/-- Negative Control 10: non-padding byte (`0x00`) in alignment gap -> rejected by `validateLinkedBinary`! -/
+theorem neg_tampered_linked_pad_byte :
+    validateLinkedBinary kvLookupProg kvLookupLinkedCallees kvLookupChunks
+      (tamperChunkBit kvLookupLinkedImageChunks kvLookupChunks.length 0) = false := rfl
+
+/-- Negative Control 11: out-of-bounds `load` (unbounded offset) -> rejected by `checkProgSafe`! -/
+def oobLoadProg : ScalarCallProg :=
+  { numSlots := 6, frameBytes := 48, retSlot := 4,
+    body := seqStmts [.setConst 5 64#64, .load .u64 4 0 5] }
+
+theorem neg_oob_load_rejected :
+    checkProgSafe oobLoadProg [] { readableConst := [(0, 32)] } = false := rfl
+
+/-- Negative Control 12: calling `fnv1a_hash_u8` on an unvalidated buffer slice -> rejected by `checkProgSafe`! -/
+def uncheckedSliceCallProg : ScalarCallProg :=
+  { numSlots := 6, frameBytes := 48, retSlot := 4,
+    body := .call 4 0 fnv1aHashU8DefaultHash [0, 1] }
+
+theorem neg_unchecked_callee_slice_rejected :
+    checkProgSafe uncheckedSliceCallProg kvLookupLinks {} = false := rfl
+
+/-- Negative Control 13: `forLoop` with unbounded count slot -> rejected by `checkProgSafe`! -/
+def unboundedLoopProg : ScalarCallProg :=
+  { numSlots := 6, frameBytes := 48, retSlot := 0,
+    body := .forLoop 1 4 .nop }
+
+theorem neg_unbounded_for_loop_rejected :
+    checkProgSafe unboundedLoopProg [] {} = false := rfl
+
+/-- Negative Control 14 (`neg_linked_swapped_callee_byte`):
+Flipping 1 bit inside a mapped callee inside `linkedImageChunks` is REJECTED by `validateLinkedBinary`
+even while `validateScalarCallProg` on the untampered `callerChunks` still returns `true`! -/
+theorem neg_linked_swapped_callee_byte :
+    validateScalarCallProg kvLookupProg (kvLookupLinkedCallees.map LinkedCallee.toLinkEntry) kvLookupChunks = true ∧
+    validateLinkedBinary kvLookupProg kvLookupLinkedCallees kvLookupChunks
+      (tamperChunkBit kvLookupLinkedImageChunks (kvLookupChunks.length + 1) 0) = false :=
+  ⟨rfl, rfl⟩
+
+/-- Negative Control 15 (`neg_linked_forged_entry_offset`):
+Shifting a callee's `targetOff` in the link table -> rejected fail-closed by `validateLinkedBinary`! -/
+def kvLookupForgedOffsetCallees : List LinkedCallee :=
+  [ { targetOff := kvLookupFnvOff + 16,
+      contract := fnv1aHashU8Contract fnv1aHashU8DefaultHash,
+      calleeBytes := X86_64Fnv1aSem.fnv1aHashU8Bytes,
+      execFn := execFnv1aCallee,
+      sound := fnv1a_hash_u8_callee_sound fnv1aHashU8DefaultHash },
+    { targetOff := kvLookupMemEqOff + 16,
+      contract := bytesEqAvx512Contract bytesEqAvx512DefaultHash,
+      calleeBytes := X86_64MemEqSem.bytesEqAvx512Bytes,
+      execFn := execBytesEqCallee,
+      sound := bytes_eq_avx512_callee_sound bytesEqAvx512DefaultHash } ]
+
+theorem neg_linked_forged_entry_offset :
+    validateLinkedBinary kvLookupProg kvLookupForgedOffsetCallees kvLookupChunks kvLookupLinkedImageChunks = false := rfl
+
+/-- Negative Control 16 (`neg_one_byte_past_extent_rejected`):
+Reading 1 byte past `EntryExtentPre` (`offset 32` of a 32-byte `readableConst` buffer) is REJECTED
+by `checkProgSafe` (while offset `31` of the same buffer is ACCEPTED)! -/
+def oneBytePastExtentProg : ScalarCallProg :=
+  { numSlots := 6, frameBytes := 48, retSlot := 4,
+    body := seqStmts [.setConst 5 32#64, .load .u8 4 0 5] }
+
+def lastByteInExtentProg : ScalarCallProg :=
+  { numSlots := 6, frameBytes := 48, retSlot := 4,
+    body := seqStmts [.setConst 5 31#64, .load .u8 4 0 5] }
+
+theorem neg_one_byte_past_extent_rejected :
+    checkProgSafe lastByteInExtentProg [] { readableConst := [(0, 32)] } = true ∧
+    checkProgSafe oneBytePastExtentProg [] { readableConst := [(0, 32)] } = false :=
+  ⟨rfl, rfl⟩
+
+/-! ### Non-Vacuity Witnesses (`kvLookup_entryPre_inhabited` & `netHdrValidate2kb_entryPre_inhabited`) -/
+
+private theorem readU64_zero_mem (addr : BitVec 64) : readU64 (fun _ => 0) addr = 0#64 := by
+  simp [readU64]
+
+/-- Non-Vacuity Witness 1: concrete aligned, stack-disjoint machine state satisfying
+ALL preconditions of `kvLookup_concrete_certified`! -/
+theorem kvLookup_entryPre_inhabited :
+    ∃ (init : MemAbiInitState) (writable : List MemRange),
+      init.rsp0.toNat % 16 = 8 ∧
+      StackMemDisjoint init.rsp0 224 init.readable writable ∧
+      EntryPreSat kvLookupEntryPre init writable := by
+  let init : MemAbiInitState :=
+    { rdi := 0x10000#64, rsi := 16#64, rdx := 0x20000#64, rcx := 3#64,
+      rax0 := 0#64, r8_0 := 0#64, r9_0 := 0#64, r10_0 := 0#64, r11_0 := 0#64,
+      rbx0 := 0#64, rbp0 := 0#64, r12_0 := 0#64, r13_0 := 0#64, r14_0 := 0#64, r15_0 := 0#64,
+      rsp0 := 0x700008#64, retAddr := 0x400000#64,
+      zf0 := none, sf0 := none, of0 := none, cf0 := none,
+      mem0 := fun _ => 0, readable := [(0x10000#64, 16#64), (0x20000#64, 128#64)] }
+  refine ⟨init, [], by decide, ?_, ?_⟩
+  · refine ⟨by decide, by decide, by decide, ?_, (fun _ h => by cases h)⟩
+    intro r hr
+    simp only [init, List.mem_cons, List.not_mem_nil, or_false] at hr
+    rcases hr with rfl | rfl <;> exact ⟨by decide, by decide⟩
+  · refine ⟨(fun _ h => by cases h), (fun _ h => by cases h), ?_, ?_, (fun _ h => by cases h)⟩
+    · intro s hs
+      simp only [kvLookupEntryPre, List.mem_cons, List.not_mem_nil, or_false] at hs
+      subst hs
+      exact ⟨by decide, by decide, ⟨by decide, Or.inr (by decide)⟩⟩
+    · intro t ht
+      simp only [kvLookupEntryPre, List.mem_cons, List.not_mem_nil, or_false] at ht
+      subst ht
+      refine ⟨by decide, by decide, by decide, ⟨by decide, Or.inr (by decide)⟩, ?_⟩
+      intro idx _ _
+      simp only [init, readU64_zero_mem, spanInRanges]
+      exact fun _ => ⟨by decide, Or.inl trivial⟩
+
+/-- Non-Vacuity Witness 2: concrete aligned, stack-disjoint machine state satisfying
+ALL preconditions of `netHdrValidate2kb_concrete_certified`! -/
+theorem netHdrValidate2kb_entryPre_inhabited :
+    ∃ (init : MemAbiInitState) (writable : List MemRange),
+      init.rsp0.toNat % 16 = 8 ∧
+      StackMemDisjoint init.rsp0 400 init.readable writable ∧
+      EntryPreSat netHdrEntryPre init writable := by
+  let init : MemAbiInitState :=
+    { rdi := 0x10000#64, rsi := 64#64, rdx := 443#64, rcx := 0x10#64,
+      rax0 := 0#64, r8_0 := 0#64, r9_0 := 0#64, r10_0 := 0#64, r11_0 := 0#64,
+      rbx0 := 0#64, rbp0 := 0#64, r12_0 := 0#64, r13_0 := 0#64, r14_0 := 0#64, r15_0 := 0#64,
+      rsp0 := 0x700008#64, retAddr := 0x400000#64,
+      zf0 := none, sf0 := none, of0 := none, cf0 := none,
+      mem0 := fun _ => 0, readable := [(0x10000#64, 64#64)] }
+  refine ⟨init, [], by decide, ?_, ?_⟩
+  · refine ⟨by decide, by decide, by decide, ?_, (fun _ h => by cases h)⟩
+    intro r hr
+    simp only [init, List.mem_cons, List.not_mem_nil, or_false] at hr
+    subst hr; exact ⟨by decide, by decide⟩
+  · refine ⟨(fun _ h => by cases h), (fun _ h => by cases h), ?_, (fun _ h => by cases h), (fun _ h => by cases h)⟩
+    intro s hs
+    simp only [netHdrEntryPre, List.mem_cons, List.not_mem_nil, or_false] at hs
+    subst hs
+    exact ⟨by decide, by decide, ⟨by decide, Or.inr (by decide)⟩⟩
+
+end HardenedDemos
 
 end X86_64CallLinkSem
