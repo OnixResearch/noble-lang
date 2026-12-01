@@ -221,10 +221,30 @@ theorem rangesDisjointB_sound (r1 r2 : MemRange) (addr : BitVec 64)
     ¬ inRange addr r2 := by
   rcases r1 with ⟨b1, l1⟩
   rcases r2 with ⟨b2, l2⟩
-  simp only [noWrapB, rangesDisjointB, inRange, inRangeB] at *
   intro h2
-  have hfalse : False := by bv_decide
-  exact hfalse
+  simp only [noWrapB, rangesDisjointB, inRange, inRangeB, Bool.or_eq_true,
+    beq_iff_eq, BitVec.ule, BitVec.ult, decide_eq_true_eq] at hw1 hw2 hdisj h1 h2
+  have hl1_pos : 0 < l1.toNat := by
+    have := (addr - b1).isLt; omega
+  have hl2_pos : 0 < l2.toNat := by
+    have := (addr - b2).isLt; omega
+  have hl1_ne : l1 ≠ 0#64 := fun heq => by rw [heq] at hl1_pos; simp at hl1_pos
+  have hl2_ne : l2 ≠ 0#64 := fun heq => by rw [heq] at hl2_pos; simp at hl2_pos
+  have hw1' : b1.toNat ≤ (b1 + (l1 - 1#64)).toNat := hw1.resolve_left hl1_ne
+  have hw2' : b2.toNat ≤ (b2 + (l2 - 1#64)).toNat := hw2.resolve_left hl2_ne
+  have hdisj' : (b1 + (l1 - 1#64)).toNat < b2.toNat ∨ (b2 + (l2 - 1#64)).toNat < b1.toNat := by
+    rcases hdisj with ((he | he) | hlt) | hlt
+    · exact absurd he hl1_ne
+    · exact absurd he hl2_ne
+    · exact Or.inl hlt
+    · exact Or.inr hlt
+  have hb1 : b1.toNat < 2 ^ 64 := b1.isLt
+  have hl1 : l1.toNat < 2 ^ 64 := l1.isLt
+  have hb2 : b2.toNat < 2 ^ 64 := b2.isLt
+  have hl2 : l2.toNat < 2 ^ 64 := l2.isLt
+  have ha  : addr.toNat < 2 ^ 64 := addr.isLt
+  simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat] at hw1' hw2' hdisj' h1 h2
+  omega
 
 theorem inAnyRangeSpanB_exists {addr : BitVec 64} {w : Nat} {ranges : List MemRange}
     (h : inAnyRangeSpanB addr w ranges = true) :
@@ -238,26 +258,45 @@ theorem inAnyRangeSpanB_exists {addr : BitVec 64} {w : Nat} {ranges : List MemRa
       · rcases ih hrs with ⟨r', hr'mem, hr'ok⟩
         exact ⟨r', List.Mem.tail _ hr'mem, hr'ok⟩
 
+/-- Pure-kernel (zero `bv_decide` axiom) span-membership theorem: for any span width `w < 2^64`
+and offset `k < w`, if the `w`-byte span `[addr, addr + w)` lies inside `r`, then the byte at
+`addr + k` lies inside `r`. Covers 1, 2, 4, 8, and 32-byte (AVX2) memory spans uniformly. -/
+theorem span_byte_inRange_offset (addr : BitVec 64) (w k : Nat) (r : MemRange)
+    (hw : w < 2 ^ 64) (hk : k < w)
+    (h : inRangeSpanB addr w r = true) :
+    inRange (addr + BitVec.ofNat 64 k) r := by
+  rcases r with ⟨b, l⟩
+  simp only [inRangeSpanB, inRange, inRangeB, Bool.and_eq_true, BitVec.ule, BitVec.ult,
+    decide_eq_true_eq] at h ⊢
+  rcases h with ⟨h1, h2⟩
+  have hb : b.toNat < 2 ^ 64 := b.isLt
+  have hl : l.toNat < 2 ^ 64 := l.isLt
+  have ha : addr.toNat < 2 ^ 64 := addr.isLt
+  simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat] at h1 h2 ⊢
+  omega
+
 private theorem span_byte_inRange_1 (addr : BitVec 64) (r : MemRange)
     (h : inRangeSpanB addr 1 r = true) : inRange addr r := by
-  rcases r with ⟨b, l⟩
-  simp only [inRangeSpanB, inRange, inRangeB] at *
-  bv_decide
+  have h0 := span_byte_inRange_offset addr 1 0 r (by omega) (by omega) h
+  simpa [BitVec.add_zero] using h0
 
 private theorem span_byte_inRange_2 (addr : BitVec 64) (r : MemRange)
     (h : inRangeSpanB addr 2 r = true) :
     inRange addr r ∧ inRange (addr + 1#64) r := by
-  rcases r with ⟨b, l⟩
-  simp only [inRangeSpanB, inRange, inRangeB] at *
-  constructor <;> bv_decide
+  refine ⟨?_, span_byte_inRange_offset addr 2 1 r (by omega) (by omega) h⟩
+  have h0 := span_byte_inRange_offset addr 2 0 r (by omega) (by omega) h
+  simpa [BitVec.add_zero] using h0
 
 private theorem span_byte_inRange_4 (addr : BitVec 64) (r : MemRange)
     (h : inRangeSpanB addr 4 r = true) :
     inRange addr r ∧ inRange (addr + 1#64) r ∧
     inRange (addr + 2#64) r ∧ inRange (addr + 3#64) r := by
-  rcases r with ⟨b, l⟩
-  simp only [inRangeSpanB, inRange, inRangeB] at *
-  refine ⟨?_, ?_, ?_, ?_⟩ <;> bv_decide
+  refine ⟨?_,
+    span_byte_inRange_offset addr 4 1 r (by omega) (by omega) h,
+    span_byte_inRange_offset addr 4 2 r (by omega) (by omega) h,
+    span_byte_inRange_offset addr 4 3 r (by omega) (by omega) h⟩
+  have h0 := span_byte_inRange_offset addr 4 0 r (by omega) (by omega) h
+  simpa [BitVec.add_zero] using h0
 
 private theorem span_byte_inRange_8 (addr : BitVec 64) (r : MemRange)
     (h : inRangeSpanB addr 8 r = true) :
@@ -265,9 +304,16 @@ private theorem span_byte_inRange_8 (addr : BitVec 64) (r : MemRange)
     inRange (addr + 2#64) r ∧ inRange (addr + 3#64) r ∧
     inRange (addr + 4#64) r ∧ inRange (addr + 5#64) r ∧
     inRange (addr + 6#64) r ∧ inRange (addr + 7#64) r := by
-  rcases r with ⟨b, l⟩
-  simp only [inRangeSpanB, inRange, inRangeB] at *
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> bv_decide
+  refine ⟨?_,
+    span_byte_inRange_offset addr 8 1 r (by omega) (by omega) h,
+    span_byte_inRange_offset addr 8 2 r (by omega) (by omega) h,
+    span_byte_inRange_offset addr 8 3 r (by omega) (by omega) h,
+    span_byte_inRange_offset addr 8 4 r (by omega) (by omega) h,
+    span_byte_inRange_offset addr 8 5 r (by omega) (by omega) h,
+    span_byte_inRange_offset addr 8 6 r (by omega) (by omega) h,
+    span_byte_inRange_offset addr 8 7 r (by omega) (by omega) h⟩
+  have h0 := span_byte_inRange_offset addr 8 0 r (by omega) (by omega) h
+  simpa [BitVec.add_zero] using h0
 
 theorem writeU8_preserves_frame {m0 m1 : Mem} {addr : BitVec 64} {v : UInt8}
     {ranges : List MemRange}
@@ -387,32 +433,56 @@ theorem readU8Bv_writeU8BvCond_ne (ok : Bool) (m : Mem) (p q : BitVec 64) (v : B
     readU8Bv (writeU8BvCond ok m p v) q = readU8Bv m q := by
   simp only [readU8Bv, writeU8BvCond, writeU8Cond, h, Bool.and_false, Bool.cond_false]
 
+private theorem bv64_ne_of_ule8 (p q : BitVec 64) (k : Nat) (hk : k < 8)
+    (h : BitVec.ule 8#64 (q - p) = true) :
+    (q == p + BitVec.ofNat 64 k) = false := by
+  simp only [BitVec.ule, decide_eq_true_eq, BitVec.toNat_sub, BitVec.toNat_ofNat] at h
+  cases hb : (q == p + BitVec.ofNat 64 k)
+  · rfl
+  · have heq : q = p + BitVec.ofNat 64 k := eq_of_beq hb
+    have hq := congrArg BitVec.toNat heq
+    simp only [BitVec.toNat_add, BitVec.toNat_ofNat] at hq
+    have hp : p.toNat < 2 ^ 64 := p.isLt
+    have hq_lt : q.toNat < 2 ^ 64 := q.isLt
+    omega
+
 private theorem writeU64Cond_apply_ne (ok : Bool) (m : Mem) (p q v : BitVec 64)
     (h : BitVec.ule 8#64 (q - p) = true) :
     writeU64Cond ok m p v q = m q := by
-  have h0 : (q == p) = false := by bv_decide
-  have h1 : (q == p + 1#64) = false := by bv_decide
-  have h2 : (q == p + 2#64) = false := by bv_decide
-  have h3 : (q == p + 3#64) = false := by bv_decide
-  have h4 : (q == p + 4#64) = false := by bv_decide
-  have h5 : (q == p + 5#64) = false := by bv_decide
-  have h6 : (q == p + 6#64) = false := by bv_decide
-  have h7 : (q == p + 7#64) = false := by bv_decide
+  have h0 : (q == p) = false := by
+    simpa [BitVec.add_zero] using bv64_ne_of_ule8 p q 0 (by omega) h
+  have h1 : (q == p + 1#64) = false := bv64_ne_of_ule8 p q 1 (by omega) h
+  have h2 : (q == p + 2#64) = false := bv64_ne_of_ule8 p q 2 (by omega) h
+  have h3 : (q == p + 3#64) = false := bv64_ne_of_ule8 p q 3 (by omega) h
+  have h4 : (q == p + 4#64) = false := bv64_ne_of_ule8 p q 4 (by omega) h
+  have h5 : (q == p + 5#64) = false := bv64_ne_of_ule8 p q 5 (by omega) h
+  have h6 : (q == p + 6#64) = false := bv64_ne_of_ule8 p q 6 (by omega) h
+  have h7 : (q == p + 7#64) = false := bv64_ne_of_ule8 p q 7 (by omega) h
   simp only [writeU64Cond, writeU8BvCond, writeU8Cond, h0, h1, h2, h3, h4, h5, h6, h7,
     Bool.and_false, Bool.cond_false]
+
+private theorem bv64_ule8_shift (p q : BitVec 64) (k : Nat) (hk : k < 8)
+    (h : (BitVec.ule 8#64 (q - p) && BitVec.ule 8#64 (p - q)) = true) :
+    BitVec.ule 8#64 ((q + BitVec.ofNat 64 k) - p) = true := by
+  simp only [Bool.and_eq_true, BitVec.ule, decide_eq_true_eq, BitVec.toNat_sub,
+    BitVec.toNat_add, BitVec.toNat_ofNat] at h ⊢
+  have hp : p.toNat < 2 ^ 64 := p.isLt
+  have hq : q.toNat < 2 ^ 64 := q.isLt
+  omega
 
 /-- Non-overlapping 64-bit read past a conditional 64-bit write (eliminates `8^k` blowup!). -/
 theorem readU64_writeU64Cond_disjoint (ok : Bool) (m : Mem) (p q v : BitVec 64)
     (h : (BitVec.ule 8#64 (q - p) && BitVec.ule 8#64 (p - q)) = true) :
     readU64 (writeU64Cond ok m p v) q = readU64 m q := by
-  have d0 : BitVec.ule 8#64 (q - p) = true := by bv_decide
-  have d1 : BitVec.ule 8#64 ((q + 1#64) - p) = true := by bv_decide
-  have d2 : BitVec.ule 8#64 ((q + 2#64) - p) = true := by bv_decide
-  have d3 : BitVec.ule 8#64 ((q + 3#64) - p) = true := by bv_decide
-  have d4 : BitVec.ule 8#64 ((q + 4#64) - p) = true := by bv_decide
-  have d5 : BitVec.ule 8#64 ((q + 5#64) - p) = true := by bv_decide
-  have d6 : BitVec.ule 8#64 ((q + 6#64) - p) = true := by bv_decide
-  have d7 : BitVec.ule 8#64 ((q + 7#64) - p) = true := by bv_decide
+  have d0 : BitVec.ule 8#64 (q - p) = true := by
+    simpa [BitVec.add_zero] using bv64_ule8_shift p q 0 (by omega) h
+  have d1 : BitVec.ule 8#64 ((q + 1#64) - p) = true := bv64_ule8_shift p q 1 (by omega) h
+  have d2 : BitVec.ule 8#64 ((q + 2#64) - p) = true := bv64_ule8_shift p q 2 (by omega) h
+  have d3 : BitVec.ule 8#64 ((q + 3#64) - p) = true := bv64_ule8_shift p q 3 (by omega) h
+  have d4 : BitVec.ule 8#64 ((q + 4#64) - p) = true := bv64_ule8_shift p q 4 (by omega) h
+  have d5 : BitVec.ule 8#64 ((q + 5#64) - p) = true := bv64_ule8_shift p q 5 (by omega) h
+  have d6 : BitVec.ule 8#64 ((q + 6#64) - p) = true := bv64_ule8_shift p q 6 (by omega) h
+  have d7 : BitVec.ule 8#64 ((q + 7#64) - p) = true := bv64_ule8_shift p q 7 (by omega) h
   simp only [readU64,
     writeU64Cond_apply_ne ok m p q v d0,
     writeU64Cond_apply_ne ok m p (q + 1#64) v d1,
@@ -428,14 +498,23 @@ theorem readU64_writeU64Cond_base_off (ok : Bool) (m : Mem) (base c1 c2 v : BitV
     (h : (BitVec.ule 8#64 (c2 - c1) && BitVec.ule 8#64 (c1 - c2)) = true) :
     readU64 (writeU64Cond ok m (base + c1) v) (base + c2) = readU64 m (base + c2) := by
   apply readU64_writeU64Cond_disjoint
-  bv_decide
+  have h1 : (base + c2) - (base + c1) = c2 - c1 := by
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_sub, BitVec.toNat_add]
+    have := base.isLt; have := c1.isLt; have := c2.isLt; omega
+  have h2 : (base + c1) - (base + c2) = c1 - c2 := by
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_sub, BitVec.toNat_add]
+    have := base.isLt; have := c1.isLt; have := c2.isLt; omega
+  rw [h1, h2]
+  exact h
 
 /-- Non-overlapping 64-bit read at `base + c2` past a write at `base` when `8 <=u c2 <=u 2^64 - 8`. -/
 theorem readU64_writeU64Cond_base0 (ok : Bool) (m : Mem) (base c2 v : BitVec 64)
     (h : (BitVec.ule 8#64 c2 && BitVec.ule 8#64 (0#64 - c2)) = true) :
     readU64 (writeU64Cond ok m base v) (base + c2) = readU64 m (base + c2) := by
-  apply readU64_writeU64Cond_disjoint
-  bv_decide
+  have h' := readU64_writeU64Cond_base_off ok m base 0#64 c2 v (by simpa [BitVec.sub_zero] using h)
+  simpa [BitVec.add_zero] using h'
 
 /-- Disjoint-buffer 64-bit read past a conditional 64-bit write into a disjoint slice. -/
 theorem readU64_writeU64Cond_ranges_disjoint (ok : Bool) (m : Mem) (r1 r2 : MemRange) (p q v : BitVec 64)

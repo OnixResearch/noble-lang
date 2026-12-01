@@ -1,0 +1,91 @@
+{
+  "schema": "noble-hw49a-avx2-silicon-fuzz-receipt/v1",
+  "milestone": "GPU-HW-49A",
+  "timestamp_utc": "2026-12-01T03:21:52.685Z",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "status": "PASS",
+  "total_live_silicon_checks": 5440,
+  "mismatches": 0,
+  "guard_violations": 0,
+  "resp_3way_oracle_checks": 1440,
+  "resp_3way_oracle_mismatches": 0,
+  "resp_boundary_lengths_tested": [
+    0,
+    1,
+    7,
+    15,
+    16,
+    31,
+    32,
+    33,
+    63,
+    64,
+    65,
+    100
+  ],
+  "llvm_objdump_snippets_checked": 11,
+  "llvm_objdump_instructions_checked": 123,
+  "llvm_objdump_decode_mismatches": 0,
+  "negative_fail_closed_checks": {
+    "passed": 6,
+    "total": 6
+  },
+  "avx2_instructions_fuzzed": [
+    "vmovdqu",
+    "vmovdqa",
+    "vpbroadcastb",
+    "vmovd",
+    "vmovq",
+    "vpunpcklqdq",
+    "vinserti128",
+    "vpcmpeqb",
+    "vpor",
+    "vpand",
+    "vpxor",
+    "vpsrlw",
+    "vpshufb",
+    "vpmovmskb",
+    "popcnt32",
+    "popcnt64",
+    "vzeroupper"
+  ],
+  "verified_k1_avx2_kernel": {
+    "name": "resp_wire_ctrl_scan_avx2",
+    "size_bytes": 231,
+    "text_bytes_hex": "31c04885d20f8ed80000004531c04883fa200f829d000000b90f000000c5f96ec1c4e27d78c048b90000000002000000c4e1f96ec948b90000070200030000c4e1f96ed1c5f16ccac4e37538c901b901000204c5f96ed1c4e36d38d201c5e1efdb4889d14883e1e00f1f840000000000c4a17e6f2407c5d571d404c5dddbe0c4e27500e4c5d5dbe8c4e26d00edc5d5dbe4c5dd74e3c57dd7cc41f7d1f3450fb8c94c01c84983c0204939c872c3c5f8774939d0732e49b900240000102c000490420fb60c074531d280f940410f92c24d89cb49d3eb4521da4c01d049ffc04939d072dd488906c3",
+    "text_sha256": "1c542d74d1f46f069af2e255ba4824df9c20e643524242b0d17bbf806f29fde7",
+    "standalone_pic_zero_rodata": true,
+    "lean_theorem": "X86_64Avx2Sem.k1_avx2_unbounded_refines",
+    "lean_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "library_native_axioms": 0
+  },
+  "per_snippet_case_counts": {
+    "k_vmovdqu_copy": 400,
+    "k_vmovdqa_copy": 400,
+    "k_vpbroadcastb_reg_mem": 400,
+    "k_vpcmpeqb_vpmovmskb_popcnt": 400,
+    "k_vpor_vpand_vpxor": 400,
+    "k_vpshufb_lut": 400,
+    "k_vpsrlw_imm": 400,
+    "k_vmovq_vpunpcklqdq_vinserti128": 400,
+    "k_popcnt32_64": 400,
+    "k_vzeroupper_verify": 400,
+    "resp_wire_ctrl_scan_avx2": 1440
+  },
+  "proof_file_sha256": {
+    "NobleMemSem.lean": "d5e271f8781feae48a71dcf47643dc9632ec4814682c1724d1b47f66cf721404",
+    "X86_64MemSem.lean": "420d006c28e93fdb35a164aaffeb65512186da7a8834aade49ef6149182799bc",
+    "X86_64LoopInv.lean": "d299e938bb60de2ed2d0cdacdfb30c2dcf6328fcfd447f1249d636999230b8f1",
+    "X86_64Avx2Sem.lean": "0709ec801b70c51e9da8fad5c71751e4147fa65f93675f09bdc72d239ce5a507"
+  },
+  "timings_ms": {
+    "silicon_wx_exec_ms": 8,
+    "lean_olean_build_ms": 68530,
+    "lean_eval_verify_ms": 4389,
+    "total_ms": 73110
+  }
+}
