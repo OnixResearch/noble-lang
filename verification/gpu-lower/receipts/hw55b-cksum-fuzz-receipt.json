@@ -1,0 +1,137 @@
+{
+  "schema": "noble-x86-cksum-silicon-fuzz-receipt/v1",
+  "task": "GPU-HW-55B",
+  "kernel": "noble_rfc1071_cksum_u8",
+  "generated_at_utc": "2026-12-01T18:39:05.142Z",
+  "host": {
+    "arch": "x64",
+    "platform": "linux",
+    "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+  },
+  "artifact": {
+    "proof_file": "verification/gpu-lower/proofs/X86_64CksumSem.lean",
+    "flagship_theorem": "X86_64CksumSem.rfc1071_cksum_u8_unbounded_refines",
+    "byte_length": 215,
+    "instruction_count": 66,
+    "sha256": "4d2ab5e121111f4b9a4fc8d9219c7b01e321d7a7edab9ac383da875042fb3b3e",
+    "hex": "31c04531c04989f14983e1e04d39c873204a0304074a134407084a134407104a134407184883d0004983c0204d39c872e04989f14983e1f84d39c873114a0304074883d0004983c0084d39c872ef4989f14983e1fe4d39c87315420fb70c074801c84883d0004983c0024d39c872eb4939f0730c420fb60c074801c84883d0004889c148c1e92001c883d00089c1c1e91025ffff000001c889c1c1e91025ffff000001c889c1c1e908c1e00809c825ffff00004801d04889c148c1e91025ffff00004801c889c1c1e91025ffff000001c835ffff0000c3",
+    "disassembly": [
+      "0: 31 c0                        \txor\teax, eax",
+      "2: 45 31 c0                     \txor\tr8d, r8d",
+      "5: 49 89 f1                     \tmov\tr9, rsi",
+      "8: 49 83 e1 e0                  \tand\tr9, -0x20",
+      "c: 4d 39 c8                     \tcmp\tr8, r9",
+      "f: 73 20                        \tjae\t0x31 <noble_rfc1071_cksum_u8+0x31>",
+      "11: 4a 03 04 07                  \tadd\trax, qword ptr [rdi + r8]",
+      "15: 4a 13 44 07 08               \tadc\trax, qword ptr [rdi + r8 + 0x8]",
+      "1a: 4a 13 44 07 10               \tadc\trax, qword ptr [rdi + r8 + 0x10]",
+      "1f: 4a 13 44 07 18               \tadc\trax, qword ptr [rdi + r8 + 0x18]",
+      "24: 48 83 d0 00                  \tadc\trax, 0x0",
+      "28: 49 83 c0 20                  \tadd\tr8, 0x20",
+      "2c: 4d 39 c8                     \tcmp\tr8, r9",
+      "2f: 72 e0                        \tjb\t0x11 <noble_rfc1071_cksum_u8+0x11>",
+      "31: 49 89 f1                     \tmov\tr9, rsi",
+      "34: 49 83 e1 f8                  \tand\tr9, -0x8",
+      "38: 4d 39 c8                     \tcmp\tr8, r9",
+      "3b: 73 11                        \tjae\t0x4e <noble_rfc1071_cksum_u8+0x4e>",
+      "3d: 4a 03 04 07                  \tadd\trax, qword ptr [rdi + r8]",
+      "41: 48 83 d0 00                  \tadc\trax, 0x0",
+      "45: 49 83 c0 08                  \tadd\tr8, 0x8",
+      "49: 4d 39 c8                     \tcmp\tr8, r9",
+      "4c: 72 ef                        \tjb\t0x3d <noble_rfc1071_cksum_u8+0x3d>",
+      "4e: 49 89 f1                     \tmov\tr9, rsi",
+      "51: 49 83 e1 fe                  \tand\tr9, -0x2",
+      "55: 4d 39 c8                     \tcmp\tr8, r9",
+      "58: 73 15                        \tjae\t0x6f <noble_rfc1071_cksum_u8+0x6f>",
+      "5a: 42 0f b7 0c 07               \tmovzx\tecx, word ptr [rdi + r8]",
+      "5f: 48 01 c8                     \tadd\trax, rcx",
+      "62: 48 83 d0 00                  \tadc\trax, 0x0",
+      "66: 49 83 c0 02                  \tadd\tr8, 0x2",
+      "6a: 4d 39 c8                     \tcmp\tr8, r9",
+      "6d: 72 eb                        \tjb\t0x5a <noble_rfc1071_cksum_u8+0x5a>",
+      "6f: 49 39 f0                     \tcmp\tr8, rsi",
+      "72: 73 0c                        \tjae\t0x80 <noble_rfc1071_cksum_u8+0x80>",
+      "74: 42 0f b6 0c 07               \tmovzx\tecx, byte ptr [rdi + r8]",
+      "79: 48 01 c8                     \tadd\trax, rcx",
+      "7c: 48 83 d0 00                  \tadc\trax, 0x0",
+      "80: 48 89 c1                     \tmov\trcx, rax",
+      "83: 48 c1 e9 20                  \tshr\trcx, 0x20",
+      "87: 01 c8                        \tadd\teax, ecx",
+      "89: 83 d0 00                     \tadc\teax, 0x0",
+      "8c: 89 c1                        \tmov\tecx, eax",
+      "8e: c1 e9 10                     \tshr\tecx, 0x10",
+      "91: 25 ff ff 00 00               \tand\teax, 0xffff",
+      "96: 01 c8                        \tadd\teax, ecx",
+      "98: 89 c1                        \tmov\tecx, eax",
+      "9a: c1 e9 10                     \tshr\tecx, 0x10",
+      "9d: 25 ff ff 00 00               \tand\teax, 0xffff",
+      "a2: 01 c8                        \tadd\teax, ecx",
+      "a4: 89 c1                        \tmov\tecx, eax",
+      "a6: c1 e9 08                     \tshr\tecx, 0x8",
+      "a9: c1 e0 08                     \tshl\teax, 0x8",
+      "ac: 09 c8                        \tor\teax, ecx",
+      "ae: 25 ff ff 00 00               \tand\teax, 0xffff",
+      "b3: 48 01 d0                     \tadd\trax, rdx",
+      "b6: 48 89 c1                     \tmov\trcx, rax",
+      "b9: 48 c1 e9 10                  \tshr\trcx, 0x10",
+      "bd: 25 ff ff 00 00               \tand\teax, 0xffff",
+      "c2: 48 01 c8                     \tadd\trax, rcx",
+      "c5: 89 c1                        \tmov\tecx, eax",
+      "c7: c1 e9 10                     \tshr\tecx, 0x10",
+      "ca: 25 ff ff 00 00               \tand\teax, 0xffff",
+      "cf: 01 c8                        \tadd\teax, ecx",
+      "d1: 35 ff ff 00 00               \txor\teax, 0xffff",
+      "d6: c3                           \tret"
+    ]
+  },
+  "silicon_fuzz": {
+    "wx_mmap_protocol": "mmap(PROT_READ|PROT_WRITE) -> 0xCC_INT3_fill -> memcpy -> mprotect(PROT_READ|PROT_EXEC)",
+    "guard_pages": "dual hardware mprotect(..., PROT_NONE) flush before buffer and at data + n",
+    "total_vectors": 6054,
+    "prot_none_flush_checks": 6033,
+    "mismatches": 0,
+    "abi_violations": 0,
+    "mem_mutations": 0,
+    "range_violations": 0,
+    "sigsegv": 0,
+    "fuzz_ms": 12.56,
+    "categories": {
+      "rfc1071_ipv4_tcp_protocol": 56,
+      "exhaustive_len_0_to_1500": 1501,
+      "edge_0xff_0x00_carry_hotspots": 413,
+      "large_page_boundary_up_to_64k": 84,
+      "splitmix64_random_fuzz": 4000
+    },
+    "throughput_gbps": {
+      "64B": {
+        "noble_pic_x86_64": 22.92,
+        "clang_o3_ref": 29.698
+      },
+      "256B": {
+        "noble_pic_x86_64": 39.306,
+        "clang_o3_ref": 81.367
+      },
+      "1500B_mtu": {
+        "noble_pic_x86_64": 32.946,
+        "clang_o3_ref": 87.226
+      },
+      "4KiB": {
+        "noble_pic_x86_64": 31.696,
+        "clang_o3_ref": 104.074
+      },
+      "64KiB": {
+        "noble_pic_x86_64": 30.902,
+        "clang_o3_ref": 99.378
+      }
+    },
+    "bench_sink": "0x0"
+  },
+  "lean_3way_differential": {
+    "vectors_checked": 28,
+    "vectors_passed": 28,
+    "mismatches": 0,
+    "lean_hex_matches_silicon_hex": true,
+    "elapsed_ms": 1120.78
+  },
+  "verdict": "PASS"
+}
