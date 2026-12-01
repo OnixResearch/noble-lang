@@ -1,0 +1,21 @@
+// NSSA-1 Scaling Benchmark 1 (~512 B caller x86_64 bytes)
+// Calls separately certified fnv1a_hash_u8 (#4aff7e77c88a4e97) + rfc1071_cksum_u8 (#19d7c52c719b4bbb).
+fn scale_512b(buf.u8 %buf, %n: i64, %seed: i64, %flags: i64) -> i64 {
+  %zero = const 0
+  %h0 = call @fnv1a_hash_u8#4aff7e77c88a4e97(%buf, %n)
+  %c0 = call @rfc1071_cksum_u8#19d7c52c719b4bbb(%buf, %n, %zero)
+  %k1 = const 0x9e3779b97f4a7c15
+  %k2 = const 0xbf58476d1ce4e5b9
+  %m0 = i64.xor %h0, %seed
+  %m1 = i64.mul %m0, %k1
+  %s1 = i64.shr %m1, 27
+  %m2 = i64.xor %m1, %s1
+  %m3 = i64.add %m2, %c0
+  %m4 = i64.mul %m3, %k2
+  %s2 = i64.shr %m4, 31
+  %m5 = i64.xor %m4, %s2
+  %m6 = i64.xor %m5, %flags
+  %m7 = i64.add %m6, %n
+  %m8 = i64.xor %m7, %h0
+  ret %m8
+}

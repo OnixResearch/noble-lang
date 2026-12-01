@@ -1,0 +1,99 @@
+// NSSA-1 Scaling Benchmark 2 (~2 KB caller x86_64 bytes)
+// Multi-window FNV-1a + RFC 1071 integrity pipeline calling separately certified callees.
+fn scale_2kb(buf.u8 %buf, %n: i64, %seed: i64, %flags: i64) -> i64 {
+  %zero = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c8 = const 8
+  %c13 = const 13
+  %c17 = const 17
+  %c27 = const 27
+  %c31 = const 31
+  %k1 = const 0x9e3779b97f4a7c15
+  %k2 = const 0xbf58476d1ce4e5b9
+  %k3 = const 0x94d049bb133111eb
+
+  %h0 = call @fnv1a_hash_u8#4aff7e77c88a4e97(%buf, %n)
+  %ck0 = call @rfc1071_cksum_u8#19d7c52c719b4bbb(%buf, %n, %zero)
+
+  %half = i64.shr %n, %c1
+  %p_mid = i64.add %buf, %half
+  %rem = i64.sub %n, %half
+
+  %h1 = call @fnv1a_hash_u8#4aff7e77c88a4e97(%buf, %half)
+  %h2 = call @fnv1a_hash_u8#4aff7e77c88a4e97(%p_mid, %rem)
+  %ck1 = call @rfc1071_cksum_u8#19d7c52c719b4bbb(%p_mid, %rem, %ck0)
+
+  // Stage 1: mix full + split hashes
+  %a0 = i64.xor %h0, %seed
+  %a1 = i64.mul %a0, %k1
+  %a2 = i64.shr %a1, %c27
+  %a3 = i64.xor %a1, %a2
+  %a4 = i64.add %a3, %h1
+  %a5 = i64.mul %a4, %k2
+  %a6 = i64.shr %a5, %c31
+  %a7 = i64.xor %a5, %a6
+  %a8 = i64.add %a7, %h2
+  %a9 = i64.mul %a8, %k3
+
+  // Stage 2: fold checksums & flags
+  %b0 = i64.xor %a9, %ck0
+  %b1 = i64.shl %ck1, %c17
+  %b2 = i64.xor %b0, %b1
+  %b3 = i64.add %b2, %flags
+  %b4 = i64.mul %b3, %k1
+  %b5 = i64.shr %b4, %c13
+  %b6 = i64.xor %b4, %b5
+  %b7 = i64.add %b6, %n
+  %b8 = i64.mul %b7, %k2
+  %b9 = i64.shr %b8, %c27
+  %b10 = i64.xor %b8, %b9
+
+  // Stage 3: cross-lane avalanche rounds
+  %d0 = i64.add %b10, %h0
+  %d1 = i64.xor %d0, %h1
+  %d2 = i64.mul %d1, %k3
+  %d3 = i64.shr %d2, %c31
+  %d4 = i64.xor %d2, %d3
+  %d5 = i64.add %d4, %h2
+  %d6 = i64.shl %d5, %c8
+  %d7 = i64.xor %d5, %d6
+  %d8 = i64.mul %d7, %k1
+  %d9 = i64.shr %d8, %c17
+  %d10 = i64.xor %d8, %d9
+
+  // Stage 4: boundary checks & conditional fold
+  %has_bytes = i64.uge %n, %c4
+  if %has_bytes {
+    %w0 = buf.load.u8 %buf, %zero
+    %w1 = buf.load.u8 %buf, %c1
+    %w2 = buf.load.u8 %buf, %c2
+    %w3 = buf.load.u8 %buf, %c3
+    %p0 = i64.shl %w0, %c8
+    %p1 = i64.or %p0, %w1
+    %p2 = i64.shl %w2, %c8
+    %p3 = i64.or %p2, %w3
+    %p4 = i64.xor %p1, %p3
+    %d11 = i64.xor %d10, %p4
+    %d12 = i64.mul %d11, %k2
+    %d13 = i64.shr %d12, %c27
+    set %d10 = i64.xor %d12, %d13
+  } else {
+    %e0 = i64.xor %d10, %k3
+    %e1 = i64.add %e0, %seed
+    set %d10 = %e1
+  }
+
+  // Stage 5: finalization mix
+  %f0 = i64.mul %d10, %k1
+  %f1 = i64.shr %f0, %c31
+  %f2 = i64.xor %f0, %f1
+  %f3 = i64.add %f2, %ck1
+  %f4 = i64.mul %f3, %k3
+  %f5 = i64.shr %f4, %c27
+  %f6 = i64.xor %f4, %f5
+  %f7 = i64.xor %f6, %flags
+  ret %f7
+}

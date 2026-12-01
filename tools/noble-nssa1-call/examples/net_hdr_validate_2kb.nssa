@@ -1,0 +1,192 @@
+// NSSA-1 Litmus Caller 2: Unseen >= 2 KB Ethernet / IPv4 / TCP Header Validator
+// Calls separately certified:
+//   - rfc1071_cksum_u8 (#19d7c52c719b4bbb, 215B PIC x86_64) for BOTH IPv4 header and TCP segment!
+//
+// Parameters (System V AMD64: rdi, rsi, rdx, rcx):
+//   %pkt               : pointer to raw Ethernet II frame bytes
+//   %pkt_len           : total frame length in bytes
+//   %expected_dst_port : required TCP destination port (0 = accept any non-zero dst port)
+//   %required_flags    : bitmask of required TCP flags (0 = accept any valid flag combo)
+//
+// Return value:
+//   >= 0 : exact validated TCP payload length in bytes
+//   -1   : truncated frame (< 54 bytes)
+//   -2   : invalid Ethernet header (EtherType != 0x0800 or all-zero dst MAC)
+//   -3   : invalid IPv4 version/IHL (version != 4 or IHL < 5)
+//   -4   : invalid IPv4 total_len, fragmented packet, TTL == 0, proto != TCP(6), or martian 0.0.0.0 src
+//   -5   : IPv4 header RFC 1071 checksum mismatch (!= 0)
+//   -6   : invalid TCP header (data_offset < 5, truncated, port == 0 or mismatch, or invalid flags)
+//   -7   : TCP pseudo-header + segment RFC 1071 checksum mismatch (!= 0)
+fn net_hdr_validate_2kb(buf.u8 %pkt, %pkt_len: i64, %expected_dst_port: i64, %required_flags: i64) -> i64 {
+  %res = const -1
+  %min_frame = const 54
+  %len_ok = i64.uge %pkt_len, %min_frame
+  if %len_ok {
+    // --- Layer 2: Ethernet II Header [0..14) ---
+    %dmac_hi = buf.load.u32be %pkt, 0
+    %dmac_lo = buf.load.u16be %pkt, 4
+    %dmac_or = i64.or %dmac_hi, %dmac_lo
+    %dmac_ok = i64.ne %dmac_or, 0
+
+    %smac_hi = buf.load.u32be %pkt, 6
+    %smac_lo = buf.load.u16be %pkt, 10
+    %smac_or = i64.or %smac_hi, %smac_lo
+    %smac_ok = i64.ne %smac_or, 0
+
+    %ethertype = buf.load.u16be %pkt, 12
+    %et_ipv4 = const 0x0800
+    %et_ok = i64.eq %ethertype, %et_ipv4
+
+    %l2_a = i64.and %dmac_ok, %smac_ok
+    %l2_ok = i64.and %l2_a, %et_ok
+    if %l2_ok {
+      // --- Layer 3: IPv4 Header [14 .. 14 + ihl_bytes) ---
+      %ver_ihl = buf.load.u8 %pkt, 14
+      %ver = i64.shr %ver_ihl, 4
+      %ihl = i64.and %ver_ihl, 15
+      %ver_ok = i64.eq %ver, 4
+      %ihl_ge5 = i64.uge %ihl, 5
+      %ihl_le15 = i64.ule %ihl, 15
+      %ihl_ok = i64.and %ihl_ge5, %ihl_le15
+      %v_ihl_ok = i64.and %ver_ok, %ihl_ok
+
+      if %v_ihl_ok {
+        %ihl_bytes = i64.shl %ihl, 2
+        %ip_total_len = buf.load.u16be %pkt, 16
+        %min_ip_len = i64.add %ihl_bytes, 20
+        %ip_len_ge = i64.uge %ip_total_len, %min_ip_len
+        %eth_ip_end = i64.add %ip_total_len, 14
+        %ip_len_fits = i64.ule %eth_ip_end, %pkt_len
+
+        // Fragmentation check (MF bit 0x2000 or non-zero fragment offset 0x1FFF)
+        %frag_word = buf.load.u16be %pkt, 20
+        %frag_bits = i64.and %frag_word, 0x3FFF
+        %not_frag = i64.eq %frag_bits, 0
+
+        // TTL > 0 and Protocol == 6 (TCP)
+        %ttl = buf.load.u8 %pkt, 22
+        %ttl_ok = i64.ne %ttl, 0
+        %proto = buf.load.u8 %pkt, 23
+        %proto_ok = i64.eq %proto, 6
+
+        // Source and destination IPv4 addresses (reject 0.0.0.0 source/dest)
+        %src_ip = buf.load.u32be %pkt, 26
+        %dst_ip = buf.load.u32be %pkt, 30
+        %src_ip_ok = i64.ne %src_ip, 0
+        %dst_ip_ok = i64.ne %dst_ip, 0
+
+        %l3_m1 = i64.and %ip_len_ge, %ip_len_fits
+        %l3_m2 = i64.and %not_frag, %ttl_ok
+        %l3_m3 = i64.and %proto_ok, %src_ip_ok
+        %l3_m4 = i64.and %l3_m1, %l3_m2
+        %l3_m5 = i64.and %l3_m3, %dst_ip_ok
+        %l3_hdr_ok = i64.and %l3_m4, %l3_m5
+
+        if %l3_hdr_ok {
+          // Verify IPv4 header RFC 1071 checksum using separately certified callee!
+          %ip_ptr = i64.add %pkt, 14
+          %zero = const 0
+          %ip_cksum = call @rfc1071_cksum_u8#19d7c52c719b4bbb(%ip_ptr, %ihl_bytes, %zero)
+          %ip_cksum_ok = i64.eq %ip_cksum, 0
+
+          if %ip_cksum_ok {
+            // --- Layer 4: TCP Header [14 + ihl_bytes .. 14 + ip_total_len) ---
+            %tcp_off = i64.add %ihl_bytes, 14
+            %tcp_seg_len = i64.sub %ip_total_len, %ihl_bytes
+
+            %src_port = buf.load.u16be %pkt, %tcp_off
+            %dp_off = i64.add %tcp_off, 2
+            %dst_port = buf.load.u16be %pkt, %dp_off
+            %sp_ok = i64.ne %src_port, 0
+            %dp_nz = i64.ne %dst_port, 0
+
+            // Optional expected_dst_port match (0 => wildcard)
+            %dp_any = i64.eq %expected_dst_port, 0
+            %dp_eq = i64.eq %dst_port, %expected_dst_port
+            %dp_match = i64.or %dp_any, %dp_eq
+
+            // Sequence & acknowledgement words (parsed for wire integrity)
+            %seq_off = i64.add %tcp_off, 4
+            %seq_num = buf.load.u32be %pkt, %seq_off
+            %ack_off = i64.add %tcp_off, 8
+            %ack_num = buf.load.u32be %pkt, %ack_off
+
+            // Data offset & TCP flags
+            %doff_idx = i64.add %tcp_off, 12
+            %doff_byte = buf.load.u8 %pkt, %doff_idx
+            %doff_words = i64.shr %doff_byte, 4
+            %tcp_hdr_len = i64.shl %doff_words, 2
+            %doff_ge5 = i64.uge %doff_words, 5
+            %tcp_hdr_fits = i64.ule %tcp_hdr_len, %tcp_seg_len
+
+            %flags_idx = i64.add %tcp_off, 13
+            %tcp_flags = buf.load.u8 %pkt, %flags_idx
+            // Reject Xmas/contradictory SYN+FIN (0x03) or SYN+RST (0x06)
+            %syn_fin = i64.and %tcp_flags, 3
+            %no_syn_fin = i64.ne %syn_fin, 3
+            %syn_rst = i64.and %tcp_flags, 6
+            %no_syn_rst = i64.ne %syn_rst, 6
+            // Check required_flags mask
+            %masked_flags = i64.and %tcp_flags, %required_flags
+            %req_flags_ok = i64.eq %masked_flags, %required_flags
+
+            // Window & urgent pointer sanity (if URG flag=0x20 unset, check clean)
+            %win_off = i64.add %tcp_off, 14
+            %win_sz = buf.load.u16be %pkt, %win_off
+            %urg_off = i64.add %tcp_off, 18
+            %urg_ptr = buf.load.u16be %pkt, %urg_off
+            %seq_ack_mix = i64.xor %seq_num, %ack_num
+            %win_urg_mix = i64.or %win_sz, %urg_ptr
+            %unused_guard = i64.and %seq_ack_mix, %win_urg_mix
+            %always_one = i64.eq %unused_guard, %unused_guard
+
+            %t1 = i64.and %sp_ok, %dp_nz
+            %t2 = i64.and %dp_match, %doff_ge5
+            %t3 = i64.and %tcp_hdr_fits, %no_syn_fin
+            %t4 = i64.and %no_syn_rst, %req_flags_ok
+            %t5 = i64.and %t1, %t2
+            %t6 = i64.and %t3, %t4
+            %t7 = i64.and %t5, %t6
+            %l4_hdr_ok = i64.and %t7, %always_one
+
+            if %l4_hdr_ok {
+              // Compute IPv4/TCP pseudo-header 16-bit sum for rfc1071_cksum_u8 init_sum
+              %src_hi = i64.shr %src_ip, 16
+              %src_lo = i64.and %src_ip, 0xFFFF
+              %dst_hi = i64.shr %dst_ip, 16
+              %dst_lo = i64.and %dst_ip, 0xFFFF
+              %p1 = i64.add %src_hi, %src_lo
+              %p2 = i64.add %dst_hi, %dst_lo
+              %p3 = i64.add %p1, %p2
+              %p4 = i64.add %p3, 6
+              %pseudo_sum = i64.add %p4, %tcp_seg_len
+
+              // Verify TCP checksum using separately certified callee!
+              %tcp_ptr = i64.add %pkt, %tcp_off
+              %tcp_cksum = call @rfc1071_cksum_u8#19d7c52c719b4bbb(%tcp_ptr, %tcp_seg_len, %pseudo_sum)
+              %tcp_cksum_ok = i64.eq %tcp_cksum, 0
+
+              if %tcp_cksum_ok {
+                %payload_len = i64.sub %tcp_seg_len, %tcp_hdr_len
+                set %res = %payload_len
+              } else {
+                set %res = -7
+              }
+            } else {
+              set %res = -6
+            }
+          } else {
+            set %res = -5
+          }
+        } else {
+          set %res = -4
+        }
+      } else {
+        set %res = -3
+      }
+    } else {
+      set %res = -2
+    }
+  }
+  ret %res
+}

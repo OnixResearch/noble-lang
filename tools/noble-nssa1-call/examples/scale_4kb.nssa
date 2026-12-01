@@ -1,0 +1,184 @@
+// NSSA-1 Scaling Benchmark 3 (~4 KB caller x86_64 bytes)
+// Deep multi-window integrity pipeline calling separately certified fnv1a_hash_u8 + rfc1071_cksum_u8 + bytes_eq_avx512.
+fn scale_4kb(buf.u8 %buf, %n: i64, %seed: i64, %flags: i64) -> i64 {
+  %zero = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c13 = const 13
+  %c17 = const 17
+  %c27 = const 27
+  %c31 = const 31
+  %k1 = const 0x9e3779b97f4a7c15
+  %k2 = const 0xbf58476d1ce4e5b9
+  %k3 = const 0x94d049bb133111eb
+
+  // Quarter-buffer split coordinates
+  %half = i64.shr %n, %c1
+  %qtr = i64.shr %n, %c2
+  %p1 = i64.add %buf, %qtr
+  %p2 = i64.add %buf, %half
+  %rem_half = i64.sub %n, %half
+
+  // 6 separately certified hash-bound calls!
+  %h_all = call @fnv1a_hash_u8#4aff7e77c88a4e97(%buf, %n)
+  %h_q0 = call @fnv1a_hash_u8#4aff7e77c88a4e97(%buf, %qtr)
+  %h_q1 = call @fnv1a_hash_u8#4aff7e77c88a4e97(%p1, %qtr)
+  %h_hi = call @fnv1a_hash_u8#4aff7e77c88a4e97(%p2, %rem_half)
+  %eq_q = call @bytes_eq_avx512#1686a304de07f40a(%buf, %p1, %qtr)
+  %ck_all = call @rfc1071_cksum_u8#19d7c52c719b4bbb(%buf, %n, %zero)
+  %ck_hi = call @rfc1071_cksum_u8#19d7c52c719b4bbb(%p2, %rem_half, %ck_all)
+
+  // Round 1: combine full & quarter hashes
+  %r1_0 = i64.xor %h_all, %seed
+  %r1_1 = i64.mul %r1_0, %k1
+  %r1_2 = i64.shr %r1_1, %c27
+  %r1_3 = i64.xor %r1_1, %r1_2
+  %r1_4 = i64.add %r1_3, %h_q0
+  %r1_5 = i64.mul %r1_4, %k2
+  %r1_6 = i64.shr %r1_5, %c31
+  %r1_7 = i64.xor %r1_5, %r1_6
+  %r1_8 = i64.add %r1_7, %h_q1
+  %r1_9 = i64.mul %r1_8, %k3
+  %r1_10 = i64.shr %r1_9, %c17
+  %r1_11 = i64.xor %r1_9, %r1_10
+
+  // Round 2: mix upper-half hash, quarter-equality, and checksums
+  %r2_0 = i64.add %r1_11, %h_hi
+  %r2_1 = i64.xor %r2_0, %eq_q
+  %r2_2 = i64.mul %r2_1, %k1
+  %r2_3 = i64.shr %r2_2, %c13
+  %r2_4 = i64.xor %r2_2, %r2_3
+  %r2_5 = i64.add %r2_4, %ck_all
+  %r2_6 = i64.shl %ck_hi, %c17
+  %r2_7 = i64.xor %r2_5, %r2_6
+  %r2_8 = i64.mul %r2_7, %k2
+  %r2_9 = i64.shr %r2_8, %c27
+  %r2_10 = i64.xor %r2_8, %r2_9
+  %r2_11 = i64.add %r2_10, %flags
+
+  // Round 3: cross-lane avalanche block A
+  %r3_0 = i64.mul %r2_11, %k3
+  %r3_1 = i64.shr %r3_0, %c31
+  %r3_2 = i64.xor %r3_0, %r3_1
+  %r3_3 = i64.add %r3_2, %h_all
+  %r3_4 = i64.shl %r3_3, %c8
+  %r3_5 = i64.xor %r3_3, %r3_4
+  %r3_6 = i64.mul %r3_5, %k1
+  %r3_7 = i64.shr %r3_6, %c27
+  %r3_8 = i64.xor %r3_6, %r3_7
+  %r3_9 = i64.add %r3_8, %h_q0
+  %r3_10 = i64.mul %r3_9, %k2
+  %r3_11 = i64.shr %r3_10, %c17
+  %r3_12 = i64.xor %r3_10, %r3_11
+
+  // Round 4: cross-lane avalanche block B
+  %r4_0 = i64.add %r3_12, %h_q1
+  %r4_1 = i64.xor %r4_0, %h_hi
+  %r4_2 = i64.mul %r4_1, %k3
+  %r4_3 = i64.shr %r4_2, %c13
+  %r4_4 = i64.xor %r4_2, %r4_3
+  %r4_5 = i64.add %r4_4, %n
+  %r4_6 = i64.shl %r4_5, %c4
+  %r4_7 = i64.xor %r4_5, %r4_6
+  %r4_8 = i64.mul %r4_7, %k1
+  %r4_9 = i64.shr %r4_8, %c31
+  %r4_10 = i64.xor %r4_8, %r4_9
+  %r4_11 = i64.add %r4_10, %seed
+  %r4_12 = i64.mul %r4_11, %k2
+  %r4_13 = i64.shr %r4_12, %c27
+  %r4_14 = i64.xor %r4_12, %r4_13
+
+  // Round 5: conditional 8-byte header inspection
+  %acc = copy %r4_14
+  %has8 = i64.uge %n, %c8
+  if %has8 {
+    %b0 = buf.load.u8 %buf, %zero
+    %b1 = buf.load.u8 %buf, %c1
+    %b2 = buf.load.u8 %buf, %c2
+    %b3 = buf.load.u8 %buf, %c3
+    %b4 = buf.load.u8 %buf, %c4
+    %b5 = buf.load.u8 %buf, %c5
+    %b6 = buf.load.u8 %buf, %c6
+    %b7 = buf.load.u8 %buf, %c7
+
+    %w0 = i64.shl %b0, %c8
+    %w1 = i64.or %w0, %b1
+    %w2 = i64.shl %b2, %c8
+    %w3 = i64.or %w2, %b3
+    %w4 = i64.shl %b4, %c8
+    %w5 = i64.or %w4, %b5
+    %w6 = i64.shl %b6, %c8
+    %w7 = i64.or %w6, %b7
+
+    %m0 = i64.xor %w1, %w3
+    %m1 = i64.xor %w5, %w7
+    %m2 = i64.add %m0, %m1
+    %m3 = i64.mul %m2, %k1
+    %m4 = i64.xor %acc, %m3
+    %m5 = i64.mul %m4, %k3
+    %m6 = i64.shr %m5, %c27
+    set %acc = i64.xor %m5, %m6
+  } else {
+    %e0 = i64.xor %acc, %k1
+    %e1 = i64.mul %e0, %k2
+    %e2 = i64.shr %e1, %c31
+    %e3 = i64.xor %e1, %e2
+    set %acc = %e3
+  }
+
+  // Round 6: cross-lane avalanche block C
+  %r6_0 = i64.add %acc, %ck_all
+  %r6_1 = i64.xor %r6_0, %ck_hi
+  %r6_2 = i64.mul %r6_1, %k1
+  %r6_3 = i64.shr %r6_2, %c17
+  %r6_4 = i64.xor %r6_2, %r6_3
+  %r6_5 = i64.add %r6_4, %eq_q
+  %r6_6 = i64.mul %r6_5, %k2
+  %r6_7 = i64.shr %r6_6, %c27
+  %r6_8 = i64.xor %r6_6, %r6_7
+  %r6_9 = i64.add %r6_8, %h_all
+  %r6_10 = i64.mul %r6_9, %k3
+  %r6_11 = i64.shr %r6_10, %c31
+  %r6_12 = i64.xor %r6_10, %r6_11
+
+  // Round 7: extended cross-lane diffusion block D
+  %r7_0 = i64.xor %r6_12, %flags
+  %r7_1 = i64.mul %r7_0, %k1
+  %r7_2 = i64.shr %r7_1, %c13
+  %r7_3 = i64.xor %r7_1, %r7_2
+  %r7_4 = i64.add %r7_3, %h_q0
+  %r7_5 = i64.xor %r7_4, %h_q1
+  %r7_6 = i64.mul %r7_5, %k2
+  %r7_7 = i64.shr %r7_6, %c27
+  %r7_8 = i64.xor %r7_6, %r7_7
+  %r7_9 = i64.add %r7_8, %h_hi
+  %r7_10 = i64.mul %r7_9, %k3
+  %r7_11 = i64.shr %r7_10, %c31
+  %r7_12 = i64.xor %r7_10, %r7_11
+
+  // Round 8: finalization avalanche block E
+  %r8_0 = i64.add %r7_12, %seed
+  %r8_1 = i64.xor %r8_0, %ck_all
+  %r8_2 = i64.mul %r8_1, %k1
+  %r8_3 = i64.shr %r8_2, %c17
+  %r8_4 = i64.xor %r8_2, %r8_3
+  %r8_5 = i64.add %r8_4, %ck_hi
+  %r8_6 = i64.shl %r8_5, %c4
+  %r8_7 = i64.xor %r8_5, %r8_6
+  %r8_8 = i64.mul %r8_7, %k2
+  %r8_9 = i64.shr %r8_8, %c27
+  %r8_10 = i64.xor %r8_8, %r8_9
+  %r8_11 = i64.add %r8_10, %h_all
+  %r8_12 = i64.xor %r8_11, %eq_q
+  %r8_13 = i64.mul %r8_12, %k3
+  %r8_14 = i64.shr %r8_13, %c31
+  %r8_15 = i64.xor %r8_13, %r8_14
+  %r8_16 = i64.xor %r8_15, %flags
+  ret %r8_16
+}

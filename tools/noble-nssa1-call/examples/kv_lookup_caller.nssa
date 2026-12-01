@@ -1,0 +1,61 @@
+// NSSA-1 Litmus Caller 1: Bounded Open-Addressed KV Lookup
+// Calls separately certified:
+//   - fnv1a_hash_u8   (#4aff7e77c88a4e97, 47B PIC x86_64)
+//   - bytes_eq_avx512 (#1686a304de07f40a, 134B PIC AVX-512BW)
+//
+// Table layout at %table (64 bytes per bucket, power-of-two capacity = table_mask + 1):
+//   [0..8)   : u64 state (0 = empty, 1 = occupied)
+//   [8..16)  : u64 stored_hash (FNV-1a 64-bit)
+//   [16..24) : u64 stored_key_len
+//   [24..32) : u64 stored_val
+//   [32..64) : u8[32] inline key bytes
+//
+// Returns stored_val on hit, or -1 (0xffffffffffffffff) on miss / invalid key_len.
+fn kv_lookup_caller(buf.u8 %table, buf.u8 %key, %key_len: i64, %table_mask: i64) -> i64 {
+  %found = const 0
+  %result = const -1
+  %max_key = const 32
+  %len_ok = i64.ule %key_len, %max_key
+  if %len_ok {
+    %hash = call @fnv1a_hash_u8#4aff7e77c88a4e97(%key, %key_len)
+    %max_probes = const 8
+    %zero = const 0
+    %one = const 1
+    %c6 = const 6
+    %c8 = const 8
+    %c16 = const 16
+    %c24 = const 24
+    %c32 = const 32
+    for %probe in 0..%max_probes {
+      %still_searching = i64.eq %found, %zero
+      if %still_searching {
+        %raw_idx = i64.add %hash, %probe
+        %bucket = i64.and %raw_idx, %table_mask
+        %entry_off = i64.shl %bucket, %c6
+        %state = buf.load.u64 %table, %entry_off
+        %is_occ = i64.eq %state, %one
+        if %is_occ {
+          %hash_off = i64.add %entry_off, %c8
+          %stored_hash = buf.load.u64 %table, %hash_off
+          %hash_eq = i64.eq %stored_hash, %hash
+          %klen_off = i64.add %entry_off, %c16
+          %stored_klen = buf.load.u64 %table, %klen_off
+          %klen_eq = i64.eq %stored_klen, %key_len
+          %cand_ok = i64.and %hash_eq, %klen_eq
+          if %cand_ok {
+            %key_off = i64.add %entry_off, %c32
+            %slot_key_ptr = i64.add %table, %key_off
+            %bytes_match = call @bytes_eq_avx512#1686a304de07f40a(%slot_key_ptr, %key, %key_len)
+            if %bytes_match {
+              %val_off = i64.add %entry_off, %c24
+              %val = buf.load.u64 %table, %val_off
+              set %result = %val
+              set %found = %one
+            }
+          }
+        }
+      }
+    }
+  }
+  ret %result
+}
