@@ -1,0 +1,127 @@
+{
+  "schema": "noble-hw55a-fnv1a-silicon-fuzz/v1",
+  "timestamp_utc": "2026-12-01T18:07:48.644Z",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "noble_nssa_source": "fn fnv1a_hash_u8(buf.u8 %input, %n: i64) -> i64 {\n  %h_fin = iterate %n (%i, %h = 0xcbf29ce484222325) {\n    %b = buf.load.u8 %input, %i\n    %x = i64.xor %h, %b\n    %m = i64.mul %x, 0x100000001b3\n    yield %m\n  }\n  ret %h_fin\n}",
+  "x86_64_pic_bytes_hex": "48b825232284e49cf2cb4885f67e1f49b8b30100000001000031c90fb6140f4831d0490fafc048ffc14839f172edc3",
+  "x86_64_pic_byte_length": 47,
+  "llvm21_objdump_disasm": [
+    "00: 48 b8 25 23 22 84 e4 9c f2 cb    movabsq\t$-0x340d631b7bdddcdb, %rax # imm = 0xCBF29CE484222325",
+    "0a: 48 85 f6                         testq\t%rsi, %rsi",
+    "0d: 7e 1f                            jle\t0x2e <fnv1a_hash_u8+0x2e>",
+    "0f: 49 b8 b3 01 00 00 00 01 00 00    movabsq\t$0x100000001b3, %r8     # imm = 0x100000001B3",
+    "19: 31 c9                            xorl\t%ecx, %ecx",
+    "1b: 0f b6 14 0f                      movzbl\t(%rdi,%rcx), %edx",
+    "1f: 48 31 d0                         xorq\t%rdx, %rax",
+    "22: 49 0f af c0                      imulq\t%r8, %rax",
+    "26: 48 ff c1                         incq\t%rcx",
+    "29: 48 39 f1                         cmpq\t%rsi, %rcx",
+    "2c: 72 ed                            jb\t0x1b <fnv1a_hash_u8+0x1b>",
+    "2e: c3                               retq"
+  ],
+  "proof_file": "verification/gpu-lower/proofs/X86_64Fnv1aSem.lean",
+  "proof_file_sha256": "ead7b7bd964b0f1f48193b40cfcd2d1de7ea4f2d97c5a05130900d22af24c807",
+  "silicon_execution": {
+    "wx_mmap_rx": true,
+    "prot_none_guard_pages": "both_before_and_after_input_flush",
+    "zero_len_prot_none_direct_ptr_ok": true,
+    "negative_len_prot_none_direct_ptr_ok": true,
+    "total_vectors_executed": 5566,
+    "category_counts": {
+      "standard_ref": 22,
+      "boundary_prot_none_hi": 35,
+      "boundary_prot_none_lo": 35,
+      "boundary_zeros": 35,
+      "boundary_0xff": 35,
+      "resp_kv_keys": 604,
+      "binary_nul_keys": 600,
+      "high_bit_u8": 800,
+      "random_fuzz_prot_none": 3400
+    },
+    "boundary_lengths_tested": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      15,
+      16,
+      17,
+      31,
+      32,
+      33,
+      63,
+      64,
+      65,
+      127,
+      128,
+      129,
+      255,
+      256,
+      257,
+      511,
+      512,
+      1024,
+      4095,
+      4096,
+      4097,
+      8192,
+      16384,
+      32768,
+      65536
+    ],
+    "js_oracle_mismatches": 0,
+    "c_kv_fnv1a_ref_mismatches": 0,
+    "callee_saved_abi_violations": 0,
+    "input_memory_mutations": 0,
+    "sigsegv_count": 0
+  },
+  "lean_435_four_way_differential": {
+    "engines": [
+      "AMD Zen 5 live silicon (mmap RW->RX)",
+      "C kv_fnv1a_64 (unikernel_resp.rs oracle)",
+      "X86_64Fnv1aSem.execFnv1aAbi",
+      "X86_64MemSem.execX86MemAbi",
+      "NobleMemSem / X86_64LoopInv.evalMemProgramUnbounded fnv1aNobleProg"
+    ],
+    "vectors_checked": 192,
+    "mismatches": 0
+  },
+  "zen5_throughput_benchmark": [
+    {
+      "size_bytes": 64,
+      "iters": 4194304,
+      "elapsed_ms": 131.975,
+      "proved_pic_gbps": 2.034,
+      "clang_o2_ref_gbps": 2.2541
+    },
+    {
+      "size_bytes": 1024,
+      "iters": 262144,
+      "elapsed_ms": 211.63,
+      "proved_pic_gbps": 1.2684,
+      "clang_o2_ref_gbps": 1.2744
+    },
+    {
+      "size_bytes": 65536,
+      "iters": 4096,
+      "elapsed_ms": 223.157,
+      "proved_pic_gbps": 1.2029,
+      "clang_o2_ref_gbps": 1.2269
+    },
+    {
+      "size_bytes": 1048576,
+      "iters": 256,
+      "elapsed_ms": 220.895,
+      "proved_pic_gbps": 1.2152,
+      "clang_o2_ref_gbps": 1.1821
+    }
+  ],
+  "total_elapsed_ms": 2820,
+  "verdict": "PASS"
+}
