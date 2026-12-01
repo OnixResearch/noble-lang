@@ -1,0 +1,23 @@
+[package]
+name = "noble-pcc"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "TRUSTED minimal Proof-Carrying Code consumer: loader-view ELF64 extractor, BLAKE3 refinement_store, consumer-owned hash-pinned Lean 4.35 theorem binder, and nanoda_bin/leanchecker-paranoid runner."
+
+[lints]
+workspace = true
+
+[lib]
+name = "noble_pcc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-pcc"
+path = "src/main.rs"
+
+[dependencies]
+noble-ssa = { path = "../noble-ssa" }
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true

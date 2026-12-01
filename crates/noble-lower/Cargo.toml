@@ -1,0 +1,24 @@
+[package]
+name = "noble-lower"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Untrusted Noble SSA compilers and code generators: x86_64/AVX2/AVX-512 PCC kernels, bare-metal PVH unikernel builder, GPU/PTX emitters, and LSP server."
+
+[lints]
+workspace = true
+
+[lib]
+name = "noble_lower"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-lower"
+path = "src/main.rs"
+
+[dependencies]
+noble-ssa = { path = "../noble-ssa" }
+noble-pcc = { path = "../noble-pcc" }
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true

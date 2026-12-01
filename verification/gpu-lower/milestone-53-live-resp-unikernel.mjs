@@ -40,8 +40,12 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 const TARGET_ROOT = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target';
-const GPU_LOWER_BIN =
-  process.env.NOBLE_GPU_LOWER_BIN || path.join(TARGET_ROOT, 'release', 'noble-gpu-lower');
+const NOBLE_LOWER_BIN =
+  process.env.NOBLE_LOWER_BIN ||
+  process.env.NOBLE_GPU_LOWER_BIN ||
+  path.join(TARGET_ROOT, 'release', 'noble-lower');
+const NOBLE_PCC_BIN =
+  process.env.NOBLE_PCC_BIN || path.join(TARGET_ROOT, 'release', 'noble-pcc');
 const LLVM21_BIN =
   process.env.NOBLE_LLVM21_BIN_DIR ||
   process.env.NOBLE_LLVM21_BIN ||
@@ -370,7 +374,8 @@ async function bootQemuRespUnikernel(elfPath, hostPort) {
 
 async function main() {
   const tStart = performance.now();
-  assert.ok(fs.existsSync(GPU_LOWER_BIN), `Missing noble-gpu-lower at ${GPU_LOWER_BIN}`);
+  assert.ok(fs.existsSync(NOBLE_LOWER_BIN), `Missing noble-lower at ${NOBLE_LOWER_BIN}`);
+  assert.ok(fs.existsSync(NOBLE_PCC_BIN), `Missing noble-pcc at ${NOBLE_PCC_BIN}`);
   assert.ok(fs.existsSync(LEAN_BIN), `Missing Lean 4.35 at ${LEAN_BIN}`);
   assert.ok(fs.existsSync(QEMU_BIN), `Missing qemu-system-x86_64 at ${QEMU_BIN}`);
   assert.ok(fs.existsSync('/dev/kvm'), 'Missing /dev/kvm');
@@ -400,7 +405,7 @@ async function main() {
       fs.writeFileSync(ssaPath, kernel.ssa, 'utf8');
 
       const emitRes = runCmd(
-        GPU_LOWER_BIN,
+        NOBLE_LOWER_BIN,
         ['emit-avx512-pcc', '--ssa', ssaPath, '--fn', kernel.fn_name, '--out-elf', rawSoPath],
         { env: verifyEnv },
       );
@@ -415,7 +420,7 @@ async function main() {
       assert.equal(emitJ.text_size_bytes, 283);
 
       const proveRes = runCmd(
-        GPU_LOWER_BIN,
+        NOBLE_PCC_BIN,
         [
           'prove-mem-btv',
           '--elf',
@@ -457,7 +462,7 @@ async function main() {
       }
 
       const verifyRes = runCmd(
-        GPU_LOWER_BIN,
+        NOBLE_PCC_BIN,
         [
           'verify-mem-pcc',
           '--elf',
@@ -522,7 +527,7 @@ async function main() {
     const k5Cert = certified.K5_utf8_high_ascii_scan;
 
     const respElfPath = path.join(workDir, 'noble-resp-unikernel.elf');
-    const buildRes = runCmd(GPU_LOWER_BIN, [
+    const buildRes = runCmd(NOBLE_LOWER_BIN, [
       'build-unikernel',
       '--mode',
       'resp-server',
@@ -650,7 +655,7 @@ async function main() {
 
     // Bonus Fail-Closed Control: In-guest RX BLAKE3 tamper gate halts BEFORE virtio-net init in resp-server mode!
     const tamperRespElf = path.join(workDir, 'noble-resp-tamper.elf');
-    const tamperBuild = runCmd(GPU_LOWER_BIN, [
+    const tamperBuild = runCmd(NOBLE_LOWER_BIN, [
       'build-unikernel',
       '--mode',
       'resp-server',

@@ -2,7 +2,7 @@
  * Pluggable Guest App #1: Noble RESP2 KV Store (`noble-resp.wasm`, port 6379)
  *
  * Wraps the REAL freestanding `unikernel_resp.c` engine from
- * `tools/noble-gpu-lower/src/unikernel_resp.rs` and imports the REAL
+ * `crates/noble-lower/src/unikernel_resp.rs` and imports the REAL
  * Noble-SSA-compiled WebAssembly kernel `env.noble_k1_scan` (compiled directly
  * from `kernels/k1_resp_ctrl_scan.nssa` by `nssa-to-wasm.mjs` — ZERO Clang/LLVM
  * for the Noble kernel, ZERO hand-written C scanner, pure direct WASM-to-WASM
@@ -73,12 +73,27 @@ const uint8_t *noble_app_manifest_bytes(size_t *out_len) {
     return k_resp_k1_manifest;
 }
 
+/* LF delimiter offset indexer adapter matching `noble_resp_index_fn` ABI. */
+static int64_t wasm_resp_index_lf(
+    const uint8_t *input,
+    uint64_t *out_offsets,
+    int64_t n,
+    int64_t max_offsets) {
+    int64_t count = 0;
+    for (int64_t i = 0; i < n && count < max_offsets; i++) {
+        if (input[i] == (uint8_t)'\n') {
+            out_offsets[count++] = (uint64_t)i;
+        }
+    }
+    return count;
+}
+
 void noble_app_init(int stub_mode) {
     if (stub_mode != 0) {
-        noble_resp_engine_init(k1_wasm_stub_ablation);
+        noble_resp_engine_init(wasm_resp_index_lf, k1_wasm_stub_ablation, 0);
         noble_platform_serial_puts("[APP]  noble-resp2 engine ready (kernel=STUB_ABLATION, port=6379)\n");
     } else {
-        noble_resp_engine_init(noble_k1_scan);
+        noble_resp_engine_init(wasm_resp_index_lf, noble_k1_scan, 1);
         noble_platform_serial_puts("[APP]  noble-resp2 engine ready (kernel=NOBLE_SSA_WASM:resp_wire_ctrl_scan, port=6379)\n");
     }
 }

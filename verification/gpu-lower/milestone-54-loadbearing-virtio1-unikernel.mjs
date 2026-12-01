@@ -50,8 +50,12 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 const TARGET_ROOT = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target';
-const GPU_LOWER_BIN =
-  process.env.NOBLE_GPU_LOWER_BIN || path.join(TARGET_ROOT, 'release', 'noble-gpu-lower');
+const NOBLE_LOWER_BIN =
+  process.env.NOBLE_LOWER_BIN ||
+  process.env.NOBLE_GPU_LOWER_BIN ||
+  path.join(TARGET_ROOT, 'release', 'noble-lower');
+const NOBLE_PCC_BIN =
+  process.env.NOBLE_PCC_BIN || path.join(TARGET_ROOT, 'release', 'noble-pcc');
 const LLVM21_BIN =
   process.env.NOBLE_LLVM21_BIN_DIR ||
   process.env.NOBLE_LLVM21_BIN ||
@@ -406,7 +410,7 @@ function runNanodaSemanticNegativeControls(workDir, verifyEnv) {
   for (const line of r.stdout.trim().split('\n')) JSON.parse(line);
 
   const axVerify = runCmd(
-    GPU_LOWER_BIN,
+    NOBLE_PCC_BIN,
     [
       'verify-nanoda-export',
       '--export',
@@ -470,7 +474,7 @@ function runNanodaSemanticNegativeControls(workDir, verifyEnv) {
   fs.writeFileSync(tyNdjson, mutatedLines.join('\n') + '\n', 'utf8');
 
   const tyVerify = runCmd(
-    GPU_LOWER_BIN,
+    NOBLE_PCC_BIN,
     [
       'verify-nanoda-export',
       '--export',
@@ -511,7 +515,8 @@ function runNanodaSemanticNegativeControls(workDir, verifyEnv) {
 
 async function main() {
   const tStart = performance.now();
-  assert.ok(fs.existsSync(GPU_LOWER_BIN), `Missing noble-gpu-lower at ${GPU_LOWER_BIN}`);
+  assert.ok(fs.existsSync(NOBLE_LOWER_BIN), `Missing noble-lower at ${NOBLE_LOWER_BIN}`);
+  assert.ok(fs.existsSync(NOBLE_PCC_BIN), `Missing noble-pcc at ${NOBLE_PCC_BIN}`);
   assert.ok(fs.existsSync(LEAN_BIN), `Missing Lean 4.35 at ${LEAN_BIN}`);
   assert.ok(fs.existsSync(CLOUD_HYPERVISOR_BIN), `Missing cloud-hypervisor at ${CLOUD_HYPERVISOR_BIN}`);
   assert.ok(fs.existsSync(QEMU_BIN), `Missing qemu-system-x86_64 at ${QEMU_BIN}`);
@@ -545,7 +550,7 @@ async function main() {
     fs.writeFileSync(riSsaPath, RESP_INDEX_LF_SSA, 'utf8');
 
     const emitRiRes = runCmd(
-      GPU_LOWER_BIN,
+      NOBLE_LOWER_BIN,
       ['emit-resp-index-pcc', '--ssa', riSsaPath, '--fn', 'resp_index_lf', '--out-elf', riRawSo],
       { env: verifyEnv },
     );
@@ -557,7 +562,7 @@ async function main() {
     assert.equal(emitRiJ.text_size_bytes, 191);
 
     const proveRiRes = runCmd(
-      GPU_LOWER_BIN,
+      NOBLE_PCC_BIN,
       [
         'prove-mem-btv',
         '--elf', riRawSo,
@@ -586,7 +591,7 @@ async function main() {
       .join(',');
 
     const verifyRiRes = runCmd(
-      GPU_LOWER_BIN,
+      NOBLE_PCC_BIN,
       [
         'verify-mem-pcc',
         '--elf', riPccSo,
@@ -638,27 +643,27 @@ async function main() {
     fs.writeFileSync(k1SsaPath, K1_SSA, 'utf8');
     fs.writeFileSync(k5SsaPath, K5_SSA, 'utf8');
     assert.equal(
-      runCmd(GPU_LOWER_BIN, ['emit-avx512-pcc', '--ssa', k1SsaPath, '--fn', 'resp_wire_ctrl_scan', '--out-elf', k1RawSo], { env: verifyEnv }).status,
+      runCmd(NOBLE_LOWER_BIN, ['emit-avx512-pcc', '--ssa', k1SsaPath, '--fn', 'resp_wire_ctrl_scan', '--out-elf', k1RawSo], { env: verifyEnv }).status,
       0,
     );
     const proveK1J = parseJsonOrThrow(
-      runCmd(GPU_LOWER_BIN, ['prove-mem-btv', '--elf', k1RawSo, '--ssa', k1SsaPath, '--fn', 'resp_wire_ctrl_scan', '--proof-mode', 'avx512-unbounded', '--proof-dir', PROOF_DIR, '--lean-bin', LEAN_BIN, '--out-elf', k1PccSo], { env: verifyEnv }).stdout,
+      runCmd(NOBLE_PCC_BIN, ['prove-mem-btv', '--elf', k1RawSo, '--ssa', k1SsaPath, '--fn', 'resp_wire_ctrl_scan', '--proof-mode', 'avx512-unbounded', '--proof-dir', PROOF_DIR, '--lean-bin', LEAN_BIN, '--out-elf', k1PccSo], { env: verifyEnv }).stdout,
       'prove K1',
     );
     assert.equal(proveK1J.proved, true);
     assert.equal(
-      runCmd(GPU_LOWER_BIN, ['emit-avx512-pcc', '--ssa', k5SsaPath, '--fn', 'utf8_high_ascii_scan', '--out-elf', k5RawSo], { env: verifyEnv }).status,
+      runCmd(NOBLE_LOWER_BIN, ['emit-avx512-pcc', '--ssa', k5SsaPath, '--fn', 'utf8_high_ascii_scan', '--out-elf', k5RawSo], { env: verifyEnv }).status,
       0,
     );
     const proveK5J = parseJsonOrThrow(
-      runCmd(GPU_LOWER_BIN, ['prove-mem-btv', '--elf', k5RawSo, '--ssa', k5SsaPath, '--fn', 'utf8_high_ascii_scan', '--proof-mode', 'avx512-unbounded', '--proof-dir', PROOF_DIR, '--lean-bin', LEAN_BIN, '--out-elf', k5PccSo], { env: verifyEnv }).stdout,
+      runCmd(NOBLE_PCC_BIN, ['prove-mem-btv', '--elf', k5RawSo, '--ssa', k5SsaPath, '--fn', 'utf8_high_ascii_scan', '--proof-mode', 'avx512-unbounded', '--proof-dir', PROOF_DIR, '--lean-bin', LEAN_BIN, '--out-elf', k5PccSo], { env: verifyEnv }).stdout,
       'prove K5',
     );
     assert.equal(proveK5J.proved, true);
 
     // Build Cloud Hypervisor (tap0, 172.16.2.54) & QEMU (SLIRP, 10.0.2.15) load-bearing ELFs!
     const chElfPath = path.join(workDir, 'noble-hw54-ch-tap0.elf');
-    const chBuildRes = runCmd(GPU_LOWER_BIN, [
+    const chBuildRes = runCmd(NOBLE_LOWER_BIN, [
       'build-unikernel',
       '--mode', 'resp-server',
       '--guest-ip', CH_GUEST_IP,
@@ -690,7 +695,7 @@ async function main() {
     );
 
     const qemuElfPath = path.join(workDir, 'noble-hw54-qemu-modern.elf');
-    const qemuBuildRes = runCmd(GPU_LOWER_BIN, [
+    const qemuBuildRes = runCmd(NOBLE_LOWER_BIN, [
       'build-unikernel',
       '--mode', 'resp-server',
       '--resp-index-pcc', riPccSo,
@@ -860,7 +865,7 @@ async function main() {
     // ========================================================================
     console.log('\n=== [Step D] Live Load-Bearing Ablation Control (`--diagnostic-mode stub-indexer`) ===');
     const stubElfPath = path.join(workDir, 'noble-hw54-stub-indexer.elf');
-    const stubBuildRes = runCmd(GPU_LOWER_BIN, [
+    const stubBuildRes = runCmd(NOBLE_LOWER_BIN, [
       'build-unikernel',
       '--mode', 'resp-server',
       '--diagnostic-mode', 'stub-indexer',
@@ -921,7 +926,7 @@ async function main() {
     // ========================================================================
     console.log('\n=== [Step E] Live In-Guest RX BLAKE3 Tamper Control (`--diagnostic-mode tamper-rx-hash`) ===');
     const tamperElfPath = path.join(workDir, 'noble-hw54-tamper.elf');
-    const tamperBuildRes = runCmd(GPU_LOWER_BIN, [
+    const tamperBuildRes = runCmd(NOBLE_LOWER_BIN, [
       'build-unikernel',
       '--mode', 'resp-server',
       '--diagnostic-mode', 'tamper-rx-hash',

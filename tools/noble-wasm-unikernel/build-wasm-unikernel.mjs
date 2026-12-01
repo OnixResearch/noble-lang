@@ -43,8 +43,8 @@ export const WASM_LD_BIN =
   process.env.NOBLE_WASM_LD ||
   '/nix/store/3naz0qnnfax2pdvwlgmjd3j57axrass4-lld-21.1.8/bin/wasm-ld';
 
-const UNIKERNEL_NET_RS = path.join(REPO_ROOT, 'tools', 'noble-gpu-lower', 'src', 'unikernel_net.rs');
-const UNIKERNEL_RESP_RS = path.join(REPO_ROOT, 'tools', 'noble-gpu-lower', 'src', 'unikernel_resp.rs');
+const UNIKERNEL_NET_RS = path.join(REPO_ROOT, 'crates', 'noble-lower', 'src', 'unikernel_net.rs');
+const UNIKERNEL_RESP_RS = path.join(REPO_ROOT, 'crates', 'noble-lower', 'src', 'unikernel_resp.rs');
 const KERNELS_DIR = path.join(__dirname, 'kernels');
 export const KERNELS_WASM_PATH = path.join(__dirname, 'noble-kernels.wasm');
 

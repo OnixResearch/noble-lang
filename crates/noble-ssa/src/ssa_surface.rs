@@ -1,0 +1,1162 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::affine_check::{
+    audit_lowered_llvm_provenance, AffineProofCertificate, LlvmProvenanceAudit,
+};
+use crate::ir::{
+    blake3_domain, AARCH64_DARWIN_DATALAYOUT, AARCH64_DARWIN_TRIPLE, X86_64_DATALAYOUT,
+    X86_64_TRIPLE,
+};
+
+/// Artifacts emitted by Noble's explicit ANF/SSA surface view (`noble-ssa/0`).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NobleSsaArtifacts {
+    pub schema: String,
+    pub fn_name: String,
+    pub num_buffers: usize,
+    pub num_inputs: usize,
+    /// Alpha-normalized canonical BLAKE3 digest: renaming `%a, %b, %tmp` -> `%x, %y, %z`
+    /// produces the EXACT same digest so surface names never pollute `noble-codebase` hashes!
+    pub alpha_normalized_source: String,
+    pub alpha_normalized_blake3: String,
+    pub raw_source_blake3: String,
+    /// Optional `ngraph-ir/0` elaboration when the function is a pure acyclic `i64` DAG.
+    pub ngraph_ir_elaboration: Option<String>,
+    pub affine_cert: AffineProofCertificate,
+    pub llvm_audit: LlvmProvenanceAudit,
+    pub llvm_x86_64_ir: String,
+    pub llvm_aarch64_darwin_ir: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SsaTy {
+    I64,
+    F64,
+    Sum,
+    Pair,
+}
+
+#[derive(Clone, Debug)]
+enum SsaVal {
+    I64(String),
+    F64(String),
+    Sum { tag: String, payload: String },
+    Pair(Box<SsaVal>, Box<SsaVal>),
+}
+
+impl SsaVal {
+    fn ty(&self) -> SsaTy {
+        match self {
+            SsaVal::I64(_) => SsaTy::I64,
+            SsaVal::F64(_) => SsaTy::F64,
+            SsaVal::Sum { .. } => SsaTy::Sum,
+            SsaVal::Pair(_, _) => SsaTy::Pair,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Operand {
+    Var(String),
+    Int(i64),
+    Float(f64),
+}
+
+#[derive(Clone, Debug)]
+enum SsaStmt {
+    Assign {
+        dst: String,
+        op: String,
+        args: Vec<Operand>,
+    },
+    Unpair {
+        left: String,
+        right: String,
+        src: String,
+    },
+    BufLoad {
+        dst: String,
+        buf: String,
+        idx: Operand,
+        is_f64: bool,
+    },
+    BufStore {
+        buf: String,
+        idx: Operand,
+        val: Operand,
+        is_f64: bool,
+    },
+    If {
+        dst: String,
+        cond: Operand,
+        then_body: Vec<SsaStmt>,
+        then_yield: Operand,
+        else_body: Vec<SsaStmt>,
+        else_yield: Operand,
+    },
+    Case {
+        dst: String,
+        scrutinee: String,
+        inl_var: String,
+        inl_body: Vec<SsaStmt>,
+        inl_yield: Operand,
+        inr_var: String,
+        inr_body: Vec<SsaStmt>,
+        inr_yield: Operand,
+    },
+    /// Counted loop with optional explicit SSA accumulator block arg:
+    /// `iterate %n (%i) { ... }` or `%out = iterate %n (%i, %acc = 0) { ... yield %acc_next }`
+    Iterate {
+        dst: Option<String>,
+        count: Operand,
+        idx_var: String,
+        acc_init: Option<(String, Operand)>,
+        body: Vec<SsaStmt>,
+        acc_yield: Option<Operand>,
+    },
+    Ret(Operand),
+}
+
+#[derive(Clone, Debug)]
+struct SsaFunction {
+    name: String,
+    buf_params: Vec<String>,
+    scalar_params: Vec<(String, SsaTy)>,
+    ret_ty: SsaTy,
+    stmts: Vec<SsaStmt>,
+}
+
+fn tokenize_ssa(src: &str) -> Vec<String> {
+    let mut toks = Vec::new();
+    for line in src.lines() {
+        let code = line.split("//").next().unwrap_or(line);
+        let code = code.split('#').next().unwrap_or(code);
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let ch = bytes[i] as char;
+            if ch.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && &code[i..i + 2] == "->" {
+                toks.push("->".into());
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len() && &code[i..i + 2] == "=>" {
+                toks.push("=>".into());
+                i += 2;
+                continue;
+            }
+            if matches!(ch, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';') {
+                toks.push(ch.to_string());
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() {
+                let c = bytes[i] as char;
+                if c.is_ascii_whitespace()
+                    || matches!(c, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';')
+                {
+                    break;
+                }
+                if i + 1 < bytes.len() && (&code[i..i + 2] == "->" || &code[i..i + 2] == "=>") {
+                    break;
+                }
+                i += 1;
+            }
+            toks.push(code[start..i].to_string());
+        }
+    }
+    toks
+}
+
+struct Parser<'a> {
+    toks: &'a [String],
+    pos: usize,
+    all_defined_vars: BTreeSet<String>,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<&str> {
+        self.toks.get(self.pos).map(String::as_str)
+    }
+
+    fn next(&mut self) -> Result<String, String> {
+        let t = self
+            .toks
+            .get(self.pos)
+            .ok_or_else(|| "unexpected end of noble-ssa/0 input".to_string())?
+            .clone();
+        self.pos += 1;
+        Ok(t)
+    }
+
+    fn expect(&mut self, expected: &str) -> Result<(), String> {
+        let got = self.next()?;
+        if got != expected {
+            return Err(format!("expected `{expected}`, got `{got}`"));
+        }
+        Ok(())
+    }
+
+    fn skip_semis(&mut self) {
+        while self.peek() == Some(";") {
+            self.pos += 1;
+        }
+    }
+
+    fn define_var(&mut self, name: &str) -> Result<(), String> {
+        if !name.starts_with('%') {
+            return Err(format!("SSA binding `{name}` must start with `%`"));
+        }
+        if !self.all_defined_vars.insert(name.to_string()) {
+            return Err(format!(
+                "E_SSA_REDEF: SSA value `{name}` already defined (single assignment only — no shadowing or mutation!)"
+            ));
+        }
+        Ok(())
+    }
+
+    fn parse_ty(&mut self) -> Result<SsaTy, String> {
+        match self.next()?.as_str() {
+            "i64" => Ok(SsaTy::I64),
+            "f64" => Ok(SsaTy::F64),
+            other => Err(format!("unsupported noble-ssa/0 type `{other}`")),
+        }
+    }
+
+    fn parse_operand(&mut self) -> Result<Operand, String> {
+        let tok = self.next()?;
+        if tok.starts_with('%') {
+            return Ok(Operand::Var(tok));
+        }
+        if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+            let u =
+                u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hex literal `{tok}`"))?;
+            return Ok(Operand::Int(u as i64));
+        }
+        if let Ok(v) = tok.parse::<i64>() {
+            return Ok(Operand::Int(v));
+        }
+        if let Ok(f) = tok.parse::<f64>() {
+            return Ok(Operand::Float(f));
+        }
+        Err(format!("invalid operand `{tok}`"))
+    }
+
+    fn parse_fn(&mut self) -> Result<SsaFunction, String> {
+        self.expect("fn")?;
+        let name = self.next()?;
+        self.expect("(")?;
+        let mut buf_params = Vec::new();
+        let mut scalar_params = Vec::new();
+        while self.peek() != Some(")") {
+            if self.peek() == Some("buf") {
+                self.next()?;
+                let bname = self.next()?;
+                self.define_var(&bname)?;
+                buf_params.push(bname);
+            } else {
+                let pname = self.next()?;
+                self.define_var(&pname)?;
+                self.expect(":")?;
+                let ty = self.parse_ty()?;
+                scalar_params.push((pname, ty));
+            }
+            if self.peek() == Some(",") {
+                self.next()?;
+            }
+        }
+        self.expect(")")?;
+        self.expect("->")?;
+        let ret_ty = self.parse_ty()?;
+        let (stmts, _) = self.parse_block(false)?;
+        Ok(SsaFunction {
+            name,
+            buf_params,
+            scalar_params,
+            ret_ty,
+            stmts,
+        })
+    }
+
+    fn parse_block(
+        &mut self,
+        expect_yield: bool,
+    ) -> Result<(Vec<SsaStmt>, Option<Operand>), String> {
+        self.expect("{")?;
+        let mut stmts = Vec::new();
+        let mut yielded = None;
+        loop {
+            self.skip_semis();
+            match self.peek() {
+                Some("}") => {
+                    self.next()?;
+                    break;
+                }
+                Some("yield") => {
+                    self.next()?;
+                    yielded = Some(self.parse_operand()?);
+                    self.skip_semis();
+                    self.expect("}")?;
+                    break;
+                }
+                Some("ret") => {
+                    self.next()?;
+                    let op = self.parse_operand()?;
+                    stmts.push(SsaStmt::Ret(op));
+                }
+                Some("buf.store") | Some("fbuf.store") => {
+                    let is_f64 = self.next()? == "fbuf.store";
+                    let buf = self.next()?;
+                    self.expect(",")?;
+                    let idx = self.parse_operand()?;
+                    self.expect(",")?;
+                    let val = self.parse_operand()?;
+                    stmts.push(SsaStmt::BufStore {
+                        buf,
+                        idx,
+                        val,
+                        is_f64,
+                    });
+                }
+                Some("iterate") => {
+                    stmts.push(self.parse_iterate(None)?);
+                }
+                Some("(") => {
+                    // `(%a, %b) = unpair %p`
+                    self.next()?;
+                    let left = self.next()?;
+                    self.define_var(&left)?;
+                    self.expect(",")?;
+                    let right = self.next()?;
+                    self.define_var(&right)?;
+                    self.expect(")")?;
+                    self.expect("=")?;
+                    self.expect("unpair")?;
+                    let src = self.next()?;
+                    stmts.push(SsaStmt::Unpair { left, right, src });
+                }
+                Some(tok) if tok.starts_with('%') => {
+                    let dst = self.next()?;
+                    self.define_var(&dst)?;
+                    self.expect("=")?;
+                    match self.peek() {
+                        Some("if") => {
+                            self.next()?;
+                            let cond = self.parse_operand()?;
+                            let (then_body, ty) = self.parse_block(true)?;
+                            self.expect("else")?;
+                            let (else_body, ey) = self.parse_block(true)?;
+                            stmts.push(SsaStmt::If {
+                                dst,
+                                cond,
+                                then_body,
+                                then_yield: ty.unwrap(),
+                                else_body,
+                                else_yield: ey.unwrap(),
+                            });
+                        }
+                        Some("case") => {
+                            self.next()?;
+                            let scrutinee = self.next()?;
+                            self.expect("{")?;
+                            self.expect("inl")?;
+                            self.expect("(")?;
+                            let inl_var = self.next()?;
+                            self.define_var(&inl_var)?;
+                            self.expect(")")?;
+                            self.expect("=>")?;
+                            let (inl_body, iy) = self.parse_block(true)?;
+                            self.skip_semis();
+                            self.expect("inr")?;
+                            self.expect("(")?;
+                            let inr_var = self.next()?;
+                            self.define_var(&inr_var)?;
+                            self.expect(")")?;
+                            self.expect("=>")?;
+                            let (inr_body, ry) = self.parse_block(true)?;
+                            self.skip_semis();
+                            self.expect("}")?;
+                            stmts.push(SsaStmt::Case {
+                                dst,
+                                scrutinee,
+                                inl_var,
+                                inl_body,
+                                inl_yield: iy.unwrap(),
+                                inr_var,
+                                inr_body,
+                                inr_yield: ry.unwrap(),
+                            });
+                        }
+                        Some("iterate") => {
+                            stmts.push(self.parse_iterate(Some(dst))?);
+                        }
+                        Some("buf.load") | Some("fbuf.load") => {
+                            let is_f64 = self.next()? == "fbuf.load";
+                            let buf = self.next()?;
+                            self.expect(",")?;
+                            let idx = self.parse_operand()?;
+                            stmts.push(SsaStmt::BufLoad {
+                                dst,
+                                buf,
+                                idx,
+                                is_f64,
+                            });
+                        }
+                        Some(_) => {
+                            let op = self.next()?;
+                            let mut args = vec![self.parse_operand()?];
+                            while self.peek() == Some(",") {
+                                self.next()?;
+                                args.push(self.parse_operand()?);
+                            }
+                            stmts.push(SsaStmt::Assign { dst, op, args });
+                        }
+                        None => return Err("unexpected EOF after `=`".into()),
+                    }
+                }
+                other => return Err(format!("unexpected token in noble-ssa/0 block: {other:?}")),
+            }
+        }
+        if expect_yield && yielded.is_none() {
+            return Err("expected `yield <val>` at end of branch block".into());
+        }
+        Ok((stmts, yielded))
+    }
+
+    fn parse_iterate(&mut self, dst: Option<String>) -> Result<SsaStmt, String> {
+        self.expect("iterate")?;
+        let count = self.parse_operand()?;
+        self.expect("(")?;
+        let idx_var = self.next()?;
+        self.define_var(&idx_var)?;
+        let mut acc_init = None;
+        if self.peek() == Some(",") {
+            self.next()?;
+            let acc_var = self.next()?;
+            self.define_var(&acc_var)?;
+            self.expect("=")?;
+            let init_val = self.parse_operand()?;
+            acc_init = Some((acc_var, init_val));
+        }
+        self.expect(")")?;
+        let need_yield = acc_init.is_some();
+        let (body, acc_yield) = self.parse_block(need_yield)?;
+        Ok(SsaStmt::Iterate {
+            dst,
+            count,
+            idx_var,
+            acc_init,
+            body,
+            acc_yield,
+        })
+    }
+}
+
+/// Alpha-normalizes all `%name` tokens in definition order into `%0`, `%1`, `%2`, ...
+/// so renaming SSA variables preserves the exact canonical digest in `noble-codebase`!
+pub fn alpha_normalize_ssa(src: &str) -> String {
+    let toks = tokenize_ssa(src);
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let mut out = Vec::with_capacity(toks.len());
+    for t in toks {
+        if t.starts_with('%') {
+            let next_id = map.len();
+            let norm = map
+                .entry(t)
+                .or_insert_with(|| format!("%{next_id}"))
+                .clone();
+            out.push(norm);
+        } else {
+            out.push(t);
+        }
+    }
+    out.join(" ")
+}
+
+/// Elaborates pure acyclic `i64` SSA functions directly to canonical `ngraph-ir/0`!
+fn try_elaborate_to_ngraph(f: &SsaFunction) -> Option<String> {
+    if !f.buf_params.is_empty() || f.ret_ty != SsaTy::I64 {
+        return None;
+    }
+    if f.scalar_params.iter().any(|(_, ty)| *ty != SsaTy::I64) {
+        return None;
+    }
+    let mut lines = vec![
+        "ngraph-ir/0 ngraph-i64/0".to_string(),
+        format!("subject authored-name {}", f.name),
+    ];
+    for _ in &f.scalar_params {
+        lines.push("slot input i64".to_string());
+    }
+    let mut ids: BTreeMap<String, usize> = BTreeMap::new();
+    let mut next_id = 0usize;
+    for (slot, (name, _)) in f.scalar_params.iter().enumerate() {
+        lines.push(format!("%{next_id} = input {slot}"));
+        ids.insert(name.clone(), next_id);
+        next_id += 1;
+    }
+    let resolve = |op: &Operand,
+                   ids: &BTreeMap<String, usize>,
+                   lines: &mut Vec<String>,
+                   next_id: &mut usize|
+     -> Option<usize> {
+        match op {
+            Operand::Var(v) => ids.get(v).copied(),
+            Operand::Int(c) => {
+                let id = *next_id;
+                *next_id += 1;
+                lines.push(format!("%{id} = const i64 {c}"));
+                Some(id)
+            }
+            Operand::Float(_) => None,
+        }
+    };
+    let mut ret_id = None;
+    for stmt in &f.stmts {
+        match stmt {
+            SsaStmt::Assign { dst, op, args } => {
+                if !matches!(op.as_str(), "i64.add" | "i64.sub" | "i64.mul") || args.len() != 2 {
+                    return None;
+                }
+                let a = resolve(&args[0], &ids, &mut lines, &mut next_id)?;
+                let b = resolve(&args[1], &ids, &mut lines, &mut next_id)?;
+                let id = next_id;
+                next_id += 1;
+                lines.push(format!("%{id} = {op} %{a} %{b}"));
+                ids.insert(dst.clone(), id);
+            }
+            SsaStmt::Ret(op) => {
+                ret_id = Some(resolve(op, &ids, &mut lines, &mut next_id)?);
+            }
+            _ => return None,
+        }
+    }
+    lines.push(format!("out %{}", ret_id?));
+    Some(lines.join("\n") + "\n")
+}
+
+struct SsaEmitter {
+    body: String,
+    next_tmp: usize,
+    next_lbl: usize,
+    cur_block: String,
+    buf_map: BTreeMap<String, usize>,
+    uses_fabs: bool,
+    uses_loop_vec: bool,
+    linear_ops_checked: usize,
+}
+
+impl SsaEmitter {
+    fn new(buf_params: &[String]) -> Self {
+        let mut buf_map = BTreeMap::new();
+        for (i, b) in buf_params.iter().enumerate() {
+            buf_map.insert(b.clone(), i);
+        }
+        Self {
+            body: String::new(),
+            next_tmp: 0,
+            next_lbl: 0,
+            cur_block: "entry".into(),
+            buf_map,
+            uses_fabs: false,
+            uses_loop_vec: false,
+            linear_ops_checked: 0,
+        }
+    }
+
+    fn fresh(&mut self, p: &str) -> String {
+        let id = self.next_tmp;
+        self.next_tmp += 1;
+        format!("%{p}{id}")
+    }
+
+    fn fresh_lbl(&mut self, p: &str) -> String {
+        let id = self.next_lbl;
+        self.next_lbl += 1;
+        format!("{p}_{id}")
+    }
+
+    fn emit(&mut self, line: &str) {
+        self.body.push_str("  ");
+        self.body.push_str(line);
+        self.body.push('\n');
+    }
+
+    fn emit_lbl(&mut self, lbl: &str) {
+        self.body.push_str(lbl);
+        self.body.push_str(":\n");
+        self.cur_block = lbl.to_string();
+    }
+
+    fn eval_op(&self, op: &Operand, env: &BTreeMap<String, SsaVal>) -> Result<SsaVal, String> {
+        match op {
+            Operand::Var(v) => env
+                .get(v)
+                .cloned()
+                .ok_or_else(|| format!("E_SSA_UNDEF: undefined SSA value `{v}`")),
+            Operand::Int(c) => Ok(SsaVal::I64(c.to_string())),
+            Operand::Float(f) => Ok(SsaVal::F64(format!("0x{:016X}", f.to_bits()))),
+        }
+    }
+
+    fn expect_i64(&self, op: &Operand, env: &BTreeMap<String, SsaVal>) -> Result<String, String> {
+        match self.eval_op(op, env)? {
+            SsaVal::I64(v) => Ok(v),
+            other => Err(format!("expected i64 operand, got {other:?}")),
+        }
+    }
+
+    fn expect_f64(&self, op: &Operand, env: &BTreeMap<String, SsaVal>) -> Result<String, String> {
+        match self.eval_op(op, env)? {
+            SsaVal::F64(v) => Ok(v),
+            other => Err(format!("expected f64 operand, got {other:?}")),
+        }
+    }
+
+    fn merge_val(&mut self, a: SsaVal, b: SsaVal, ba: &str, bb: &str) -> Result<SsaVal, String> {
+        match (a, b) {
+            (SsaVal::I64(x), SsaVal::I64(y)) => {
+                let p = self.fresh("phi_");
+                self.emit(&format!("{p} = phi i64 [ {x}, %{ba} ], [ {y}, %{bb} ]"));
+                Ok(SsaVal::I64(p))
+            }
+            (SsaVal::F64(x), SsaVal::F64(y)) => {
+                let p = self.fresh("fphi_");
+                self.emit(&format!("{p} = phi double [ {x}, %{ba} ], [ {y}, %{bb} ]"));
+                Ok(SsaVal::F64(p))
+            }
+            (
+                SsaVal::Sum {
+                    tag: t1,
+                    payload: p1,
+                },
+                SsaVal::Sum {
+                    tag: t2,
+                    payload: p2,
+                },
+            ) => {
+                let tp = self.fresh("tphi_");
+                let pp = self.fresh("pphi_");
+                self.emit(&format!("{tp} = phi i1 [ {t1}, %{ba} ], [ {t2}, %{bb} ]"));
+                self.emit(&format!("{pp} = phi i64 [ {p1}, %{ba} ], [ {p2}, %{bb} ]"));
+                Ok(SsaVal::Sum {
+                    tag: tp,
+                    payload: pp,
+                })
+            }
+            (SsaVal::Pair(a1, a2), SsaVal::Pair(b1, b2)) => {
+                let m1 = self.merge_val(*a1, *b1, ba, bb)?;
+                let m2 = self.merge_val(*a2, *b2, ba, bb)?;
+                Ok(SsaVal::Pair(Box::new(m1), Box::new(m2)))
+            }
+            (x, y) => Err(format!("branch yield type mismatch: {x:?} vs {y:?}")),
+        }
+    }
+
+    fn emit_stmts(
+        &mut self,
+        stmts: &[SsaStmt],
+        env: &mut BTreeMap<String, SsaVal>,
+    ) -> Result<Option<SsaVal>, String> {
+        for stmt in stmts {
+            match stmt {
+                SsaStmt::Assign { dst, op, args } => {
+                    let val = match op.as_str() {
+                        "i64.add" | "i64.sub" | "i64.mul" | "i64.and" | "i64.or" | "i64.xor" => {
+                            let llvm = op.strip_prefix("i64.").unwrap();
+                            let a = self.expect_i64(&args[0], env)?;
+                            let b = self.expect_i64(&args[1], env)?;
+                            let r = self.fresh("v_");
+                            self.emit(&format!("{r} = {llvm} i64 {a}, {b}"));
+                            SsaVal::I64(r)
+                        }
+                        "i64.shl" | "i64.shr" => {
+                            let llvm = if op == "i64.shl" { "shl" } else { "lshr" };
+                            let a = self.expect_i64(&args[0], env)?;
+                            let b = self.expect_i64(&args[1], env)?;
+                            let m = self.fresh("m_");
+                            let r = self.fresh("v_");
+                            self.emit(&format!("{m} = and i64 {b}, 63"));
+                            self.emit(&format!("{r} = {llvm} i64 {a}, {m}"));
+                            SsaVal::I64(r)
+                        }
+                        "i64.neg" => {
+                            let a = self.expect_i64(&args[0], env)?;
+                            let r = self.fresh("v_");
+                            self.emit(&format!("{r} = sub i64 0, {a}"));
+                            SsaVal::I64(r)
+                        }
+                        "i64.eq" | "i64.lt" | "i64.gt" | "i64.ult" => {
+                            let pred = match op.as_str() {
+                                "i64.eq" => "eq",
+                                "i64.lt" => "slt",
+                                "i64.gt" => "sgt",
+                                _ => "ult",
+                            };
+                            let a = self.expect_i64(&args[0], env)?;
+                            let b = self.expect_i64(&args[1], env)?;
+                            let c = self.fresh("c_");
+                            let r = self.fresh("z_");
+                            self.emit(&format!("{c} = icmp {pred} i64 {a}, {b}"));
+                            self.emit(&format!("{r} = zext i1 {c} to i64"));
+                            SsaVal::I64(r)
+                        }
+                        "f64.add" | "f64.sub" | "f64.mul" | "f64.div" => {
+                            let llvm = format!("f{}", op.strip_prefix("f64.").unwrap());
+                            let a = self.expect_f64(&args[0], env)?;
+                            let b = self.expect_f64(&args[1], env)?;
+                            let r = self.fresh("fv_");
+                            self.emit(&format!("{r} = {llvm} double {a}, {b}"));
+                            SsaVal::F64(r)
+                        }
+                        "f64.abs" => {
+                            let a = self.expect_f64(&args[0], env)?;
+                            let r = self.fresh("fv_");
+                            self.uses_fabs = true;
+                            self.emit(&format!("{r} = call double @llvm.fabs.f64(double {a})"));
+                            SsaVal::F64(r)
+                        }
+                        "i64.to_f64" => {
+                            let a = self.expect_i64(&args[0], env)?;
+                            let r = self.fresh("fv_");
+                            self.emit(&format!("{r} = sitofp i64 {a} to double"));
+                            SsaVal::F64(r)
+                        }
+                        "f64.to_i64" => {
+                            let a = self.expect_f64(&args[0], env)?;
+                            let r = self.fresh("iv_");
+                            self.emit(&format!("{r} = fptosi double {a} to i64"));
+                            SsaVal::I64(r)
+                        }
+                        "inl" => SsaVal::Sum {
+                            tag: "0".into(),
+                            payload: self.expect_i64(&args[0], env)?,
+                        },
+                        "inr" => SsaVal::Sum {
+                            tag: "1".into(),
+                            payload: self.expect_i64(&args[0], env)?,
+                        },
+                        "pair" => {
+                            let a = self.eval_op(&args[0], env)?;
+                            let b = self.eval_op(&args[1], env)?;
+                            SsaVal::Pair(Box::new(a), Box::new(b))
+                        }
+                        other => return Err(format!("unsupported noble-ssa/0 op `{other}`")),
+                    };
+                    env.insert(dst.clone(), val);
+                }
+                SsaStmt::Unpair { left, right, src } => match env.get(src).cloned() {
+                    Some(SsaVal::Pair(a, b)) => {
+                        env.insert(left.clone(), *a);
+                        env.insert(right.clone(), *b);
+                    }
+                    other => return Err(format!("`unpair` expected Pair, got {other:?}")),
+                },
+                SsaStmt::BufLoad {
+                    dst,
+                    buf,
+                    idx,
+                    is_f64,
+                } => {
+                    let b_idx = *self
+                        .buf_map
+                        .get(buf)
+                        .ok_or_else(|| format!("unknown buffer `{buf}`"))?;
+                    self.linear_ops_checked += 1;
+                    let iv = self.expect_i64(idx, env)?;
+                    let ptr = self.fresh("gep_");
+                    let val = self.fresh("ld_");
+                    let ty = if *is_f64 { "double" } else { "i64" };
+                    self.emit(&format!(
+                        "{ptr} = getelementptr inbounds {ty}, ptr %buf_{b_idx}, i64 {iv}"
+                    ));
+                    self.emit(&format!("{val} = load {ty}, ptr {ptr}, align 8"));
+                    env.insert(
+                        dst.clone(),
+                        if *is_f64 {
+                            SsaVal::F64(val)
+                        } else {
+                            SsaVal::I64(val)
+                        },
+                    );
+                }
+                SsaStmt::BufStore {
+                    buf,
+                    idx,
+                    val,
+                    is_f64,
+                } => {
+                    let b_idx = *self
+                        .buf_map
+                        .get(buf)
+                        .ok_or_else(|| format!("unknown buffer `{buf}`"))?;
+                    self.linear_ops_checked += 1;
+                    let iv = self.expect_i64(idx, env)?;
+                    let ptr = self.fresh("gep_");
+                    if *is_f64 {
+                        let fv = self.expect_f64(val, env)?;
+                        self.emit(&format!(
+                            "{ptr} = getelementptr inbounds double, ptr %buf_{b_idx}, i64 {iv}"
+                        ));
+                        self.emit(&format!("store double {fv}, ptr {ptr}, align 8"));
+                    } else {
+                        let vv = self.expect_i64(val, env)?;
+                        self.emit(&format!(
+                            "{ptr} = getelementptr inbounds i64, ptr %buf_{b_idx}, i64 {iv}"
+                        ));
+                        self.emit(&format!("store i64 {vv}, ptr {ptr}, align 8"));
+                    }
+                }
+                SsaStmt::If {
+                    dst,
+                    cond,
+                    then_body,
+                    then_yield,
+                    else_body,
+                    else_yield,
+                } => {
+                    let cv = self.expect_i64(cond, env)?;
+                    let c1 = self.fresh("c_");
+                    let l_then = self.fresh_lbl("if_then");
+                    let l_else = self.fresh_lbl("if_else");
+                    let l_join = self.fresh_lbl("if_join");
+                    self.emit(&format!("{c1} = icmp ne i64 {cv}, 0"));
+                    self.emit(&format!("br i1 {c1}, label %{l_then}, label %{l_else}"));
+
+                    let mut t_env = env.clone();
+                    self.emit_lbl(&l_then);
+                    self.emit_stmts(then_body, &mut t_env)?;
+                    let tv = self.eval_op(then_yield, &t_env)?;
+                    let t_end = self.cur_block.clone();
+                    self.emit(&format!("br label %{l_join}"));
+
+                    let mut e_env = env.clone();
+                    self.emit_lbl(&l_else);
+                    self.emit_stmts(else_body, &mut e_env)?;
+                    let ev = self.eval_op(else_yield, &e_env)?;
+                    let e_end = self.cur_block.clone();
+                    self.emit(&format!("br label %{l_join}"));
+
+                    self.emit_lbl(&l_join);
+                    let merged = self.merge_val(tv, ev, &t_end, &e_end)?;
+                    env.insert(dst.clone(), merged);
+                }
+                SsaStmt::Case {
+                    dst,
+                    scrutinee,
+                    inl_var,
+                    inl_body,
+                    inl_yield,
+                    inr_var,
+                    inr_body,
+                    inr_yield,
+                } => {
+                    let (tag, payload) = match env.get(scrutinee).cloned() {
+                        Some(SsaVal::Sum { tag, payload }) => (tag, payload),
+                        other => return Err(format!("`case` expected Sum ADT, got {other:?}")),
+                    };
+                    let l_inl = self.fresh_lbl("case_inl");
+                    let l_inr = self.fresh_lbl("case_inr");
+                    let l_join = self.fresh_lbl("case_join");
+                    self.emit(&format!("br i1 {tag}, label %{l_inr}, label %{l_inl}"));
+
+                    let mut l_env = env.clone();
+                    l_env.insert(inl_var.clone(), SsaVal::I64(payload.clone()));
+                    self.emit_lbl(&l_inl);
+                    self.emit_stmts(inl_body, &mut l_env)?;
+                    let lv = self.eval_op(inl_yield, &l_env)?;
+                    let l_end = self.cur_block.clone();
+                    self.emit(&format!("br label %{l_join}"));
+
+                    let mut r_env = env.clone();
+                    r_env.insert(inr_var.clone(), SsaVal::I64(payload));
+                    self.emit_lbl(&l_inr);
+                    self.emit_stmts(inr_body, &mut r_env)?;
+                    let rv = self.eval_op(inr_yield, &r_env)?;
+                    let r_end = self.cur_block.clone();
+                    self.emit(&format!("br label %{l_join}"));
+
+                    self.emit_lbl(&l_join);
+                    let merged = self.merge_val(lv, rv, &l_end, &r_end)?;
+                    env.insert(dst.clone(), merged);
+                }
+                SsaStmt::Iterate {
+                    dst,
+                    count,
+                    idx_var,
+                    acc_init,
+                    body,
+                    acc_yield,
+                } => {
+                    let cnt = self.expect_i64(count, env)?;
+                    let pre_blk = self.cur_block.clone();
+                    let l_hdr = self.fresh_lbl("iter_hdr");
+                    let l_body = self.fresh_lbl("iter_body");
+                    let l_exit = self.fresh_lbl("iter_exit");
+                    let idx_phi = self.fresh("i_");
+                    let idx_next = self.fresh("i_next_");
+                    let cmp = self.fresh("ic_");
+
+                    let acc_phi = acc_init.as_ref().map(|_| self.fresh("acc_"));
+                    let init_v = match acc_init {
+                        Some((_, init_op)) => Some(self.expect_i64(init_op, env)?),
+                        None => None,
+                    };
+
+                    // Pre-compile body to capture backedge SSA value and end block cleanly
+                    let mut sub = SsaEmitter {
+                        body: String::new(),
+                        next_tmp: self.next_tmp,
+                        next_lbl: self.next_lbl,
+                        cur_block: l_body.clone(),
+                        buf_map: self.buf_map.clone(),
+                        uses_fabs: self.uses_fabs,
+                        uses_loop_vec: self.uses_loop_vec,
+                        linear_ops_checked: self.linear_ops_checked,
+                    };
+                    let mut b_env = env.clone();
+                    b_env.insert(idx_var.clone(), SsaVal::I64(idx_phi.clone()));
+                    if let (Some((acc_name, _)), Some(ap)) = (acc_init, &acc_phi) {
+                        b_env.insert(acc_name.clone(), SsaVal::I64(ap.clone()));
+                    }
+                    sub.emit_stmts(body, &mut b_env)?;
+                    let next_acc = match acc_yield {
+                        Some(yop) => Some(sub.expect_i64(yop, &b_env)?),
+                        None => None,
+                    };
+                    let body_end = sub.cur_block.clone();
+                    self.next_tmp = sub.next_tmp;
+                    self.next_lbl = sub.next_lbl;
+                    self.uses_fabs = sub.uses_fabs;
+                    self.linear_ops_checked = sub.linear_ops_checked;
+                    self.uses_loop_vec = true;
+
+                    self.emit(&format!("br label %{l_hdr}"));
+                    self.emit_lbl(&l_hdr);
+                    self.emit(&format!(
+                        "{idx_phi} = phi i64 [ 0, %{pre_blk} ], [ {idx_next}, %{body_end} ]"
+                    ));
+                    if let (Some(ap), Some(iv), Some(nv)) = (&acc_phi, &init_v, &next_acc) {
+                        self.emit(&format!(
+                            "{ap} = phi i64 [ {iv}, %{pre_blk} ], [ {nv}, %{body_end} ]"
+                        ));
+                    }
+                    self.emit(&format!("{cmp} = icmp slt i64 {idx_phi}, {cnt}"));
+                    self.emit(&format!("br i1 {cmp}, label %{l_body}, label %{l_exit}"));
+
+                    self.emit_lbl(&l_body);
+                    self.body.push_str(&sub.body);
+                    self.emit(&format!("{idx_next} = add nuw nsw i64 {idx_phi}, 1"));
+                    self.emit(&format!("br label %{l_hdr}, !llvm.loop !0"));
+
+                    self.emit_lbl(&l_exit);
+                    if let (Some(d), Some(ap)) = (dst, acc_phi) {
+                        env.insert(d.clone(), SsaVal::I64(ap));
+                    }
+                }
+                SsaStmt::Ret(op) => {
+                    return Ok(Some(self.eval_op(op, env)?));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Parses, alpha-normalizes, affine-checks, lowers, and LLVM-provenance-audits a `noble-ssa/0` function!
+pub fn lower_noble_ssa_to_native_llvm(ssa_source: &str) -> Result<NobleSsaArtifacts, String> {
+    let toks = tokenize_ssa(ssa_source);
+    let mut parser = Parser {
+        toks: &toks,
+        pos: 0,
+        all_defined_vars: BTreeSet::new(),
+    };
+    let func = parser.parse_fn()?;
+
+    let alpha_src = alpha_normalize_ssa(ssa_source);
+    let alpha_b3 = blake3_domain("noble-ssa-alpha/v1", alpha_src.as_bytes());
+    let raw_b3 = blake3_domain("noble-ssa-raw/v1", ssa_source.as_bytes());
+    let ngraph_elab = try_elaborate_to_ngraph(&func);
+
+    let mut emitter = SsaEmitter::new(&func.buf_params);
+    let mut env = BTreeMap::new();
+    for (idx, (pname, ty)) in func.scalar_params.iter().enumerate() {
+        let val = match ty {
+            SsaTy::I64 => SsaVal::I64(format!("%in_{idx}")),
+            SsaTy::F64 => SsaVal::F64(format!("%in_{idx}")),
+            _ => unreachable!(),
+        };
+        env.insert(pname.clone(), val);
+    }
+
+    let ret_val = emitter
+        .emit_stmts(&func.stmts, &mut env)?
+        .ok_or_else(|| format!("noble-ssa/0 function `{}` missing `ret`", func.name))?;
+    if ret_val.ty() != func.ret_ty {
+        return Err(format!(
+            "noble-ssa/0 function `{}` return type mismatch: expected {:?}, got {:?}",
+            func.name,
+            func.ret_ty,
+            ret_val.ty()
+        ));
+    }
+    let (ret_ty_str, ret_name) = match ret_val {
+        SsaVal::I64(v) => ("i64", v),
+        SsaVal::F64(v) => ("double", v),
+        _ => return Err("noble-ssa/0 function must return scalar i64 or f64".into()),
+    };
+
+    // Upstream affine buffer certificate (buffer params are syntactically disjoint & non-duplicable in noble-ssa/0)
+    let cert_payload = format!(
+        "noble-ssa-affine|{}|bufs={}|ops={}|alpha={alpha_b3}",
+        func.name,
+        func.buf_params.len(),
+        emitter.linear_ops_checked
+    );
+    let affine_cert = AffineProofCertificate {
+        schema: "noble-affine-cert/v1".to_string(),
+        fn_name: func.name.clone(),
+        num_buffers: func.buf_params.len(),
+        proven_disjoint_buffers: true,
+        linear_ops_checked: emitter.linear_ops_checked,
+        dup_copy_checks: 0,
+        certificate_blake3: blake3_domain("noble-affine-cert/v1", cert_payload.as_bytes()),
+    };
+
+    let mut args: Vec<String> = (0..func.buf_params.len())
+        .map(|b| format!("ptr noalias noundef align 8 %buf_{b}"))
+        .collect();
+    for (idx, (_, ty)) in func.scalar_params.iter().enumerate() {
+        let t = match ty {
+            SsaTy::I64 => "i64",
+            SsaTy::F64 => "double",
+            _ => unreachable!(),
+        };
+        args.push(format!("{t} %in_{idx}"));
+    }
+    let decls = if emitter.uses_fabs {
+        "declare double @llvm.fabs.f64(double)\n\n"
+    } else {
+        ""
+    };
+    let meta = if emitter.uses_loop_vec {
+        "\n!0 = distinct !{!0, !1, !2}\n!1 = !{!\"llvm.loop.vectorize.enable\", i1 true}\n!2 = !{!\"llvm.loop.interleave.count\", i32 4}\n"
+    } else {
+        ""
+    };
+
+    let render = |triple: &str, dl: &str| {
+        format!(
+            "; Noble explicit SSA surface (`noble-ssa/0`, alpha_blake3={alpha_b3})\n\
+target datalayout = \"{dl}\"\n\
+target triple = \"{triple}\"\n\n\
+{decls}define {ret_ty_str} @{}({}) {{\n\
+entry:\n\
+{}  ret {ret_ty_str} {ret_name}\n\
+}}\n{meta}",
+            func.name,
+            args.join(", "),
+            emitter.body
+        )
+    };
+    let x86_ir = render(X86_64_TRIPLE, X86_64_DATALAYOUT);
+    let arm_ir = render(AARCH64_DARWIN_TRIPLE, AARCH64_DARWIN_DATALAYOUT);
+    let llvm_audit = audit_lowered_llvm_provenance(&x86_ir, Some(&affine_cert))?;
+
+    Ok(NobleSsaArtifacts {
+        schema: "noble-ssa-llvm/v1".to_string(),
+        fn_name: func.name,
+        num_buffers: func.buf_params.len(),
+        num_inputs: func.scalar_params.len(),
+        alpha_normalized_source: alpha_src,
+        alpha_normalized_blake3: alpha_b3,
+        raw_source_blake3: raw_b3,
+        ngraph_ir_elaboration: ngraph_elab,
+        affine_cert,
+        llvm_audit,
+        llvm_x86_64_ir: x86_ir,
+        llvm_aarch64_darwin_ir: arm_ir,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noble_ssa_alpha_normalizes_enforces_single_assignment_and_lowers() {
+        let s1 = r#"
+fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
+  %m = i64.mul %b, 26
+  %s = i64.add %a, %m
+  %r = i64.mul %s, 65536
+  ret %r
+}
+"#;
+        let s2 = r#"
+fn rwkv7_offset_poly(%x: i64, %y: i64) -> i64 {
+  %prod = i64.mul %y, 26
+  %sum = i64.add %x, %prod
+  %out = i64.mul %sum, 65536
+  ret %out
+}
+"#;
+        let a1 = lower_noble_ssa_to_native_llvm(s1).unwrap();
+        let a2 = lower_noble_ssa_to_native_llvm(s2).unwrap();
+        assert_eq!(a1.alpha_normalized_blake3, a2.alpha_normalized_blake3);
+        assert_ne!(a1.raw_source_blake3, a2.raw_source_blake3);
+        assert!(a1
+            .ngraph_ir_elaboration
+            .as_deref()
+            .unwrap()
+            .contains("i64.mul"));
+
+        // Redefinition / shadowing MUST be refused fail-closed!
+        let bad_redef = r#"
+fn bad(%x: i64) -> i64 {
+  %x = i64.add %x, 1
+  ret %x
+}
+"#;
+        assert!(lower_noble_ssa_to_native_llvm(bad_redef)
+            .unwrap_err()
+            .contains("E_SSA_REDEF"));
+
+        // Full ADT + buffer AVX-512 loop in noble-ssa/0
+        let buf_ssa = r#"
+fn noble_ssa_buf_adt(buf %b0, %n: i64) -> i64 {
+  iterate %n (%i) {
+    %x = buf.load %b0, %i
+    %is_neg = i64.lt %x, 0
+    %tag = if %is_neg {
+      %l = inl %x
+      yield %l
+    } else {
+      %r = inr %x
+      yield %r
+    }
+    %y = case %tag {
+      inl(%p) => { %t1 = i64.mul %p, 4; %v1 = i64.add %t1, 7; yield %v1 }
+      inr(%q) => { %t2 = i64.mul %q, 8; %v2 = i64.add %t2, 11; yield %v2 }
+    }
+    buf.store %b0, %i, %y
+  }
+  ret 0
+}
+"#;
+        let bart = lower_noble_ssa_to_native_llvm(buf_ssa).unwrap();
+        assert!(bart.affine_cert.proven_disjoint_buffers);
+        assert!(bart.llvm_audit.passed);
+        assert!(bart
+            .llvm_x86_64_ir
+            .contains("ptr noalias noundef align 8 %buf_0"));
+        assert!(bart.llvm_x86_64_ir.contains("!llvm.loop !0"));
+    }
+}

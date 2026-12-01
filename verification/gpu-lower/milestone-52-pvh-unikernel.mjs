@@ -33,8 +33,12 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 const TARGET_ROOT = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target';
-const GPU_LOWER_BIN =
-  process.env.NOBLE_GPU_LOWER_BIN || path.join(TARGET_ROOT, 'release', 'noble-gpu-lower');
+const NOBLE_LOWER_BIN =
+  process.env.NOBLE_LOWER_BIN ||
+  process.env.NOBLE_GPU_LOWER_BIN ||
+  path.join(TARGET_ROOT, 'release', 'noble-lower');
+const NOBLE_PCC_BIN =
+  process.env.NOBLE_PCC_BIN || path.join(TARGET_ROOT, 'release', 'noble-pcc');
 const LLVM21_BIN =
   process.env.NOBLE_LLVM21_BIN_DIR ||
   process.env.NOBLE_LLVM21_BIN ||
@@ -397,7 +401,8 @@ function verifyBootReport(report, oracles, k1B3, k5B3, tscGhz, label) {
 
 async function main() {
   const tStart = performance.now();
-  assert.ok(fs.existsSync(GPU_LOWER_BIN), `Missing noble-gpu-lower at ${GPU_LOWER_BIN}`);
+  assert.ok(fs.existsSync(NOBLE_LOWER_BIN), `Missing noble-lower at ${NOBLE_LOWER_BIN}`);
+  assert.ok(fs.existsSync(NOBLE_PCC_BIN), `Missing noble-pcc at ${NOBLE_PCC_BIN}`);
   assert.ok(fs.existsSync(LEAN_BIN), `Missing Lean 4.35 at ${LEAN_BIN}`);
   assert.ok(fs.existsSync(CLOUD_HYPERVISOR_BIN), `Missing cloud-hypervisor at ${CLOUD_HYPERVISOR_BIN}`);
   assert.ok(fs.existsSync(QEMU_BIN), `Missing qemu-system-x86_64 at ${QEMU_BIN}`);
@@ -435,7 +440,7 @@ async function main() {
       fs.writeFileSync(ssaPath, kernel.ssa, 'utf8');
 
       const emitRes = runCmd(
-        GPU_LOWER_BIN,
+        NOBLE_LOWER_BIN,
         ['emit-avx512-pcc', '--ssa', ssaPath, '--fn', kernel.fn_name, '--out-elf', rawSoPath],
         { env: verifyEnv }
       );
@@ -447,7 +452,7 @@ async function main() {
       assert.equal(emitJ.text_size_bytes, 283);
 
       const proveRes = runCmd(
-        GPU_LOWER_BIN,
+        NOBLE_PCC_BIN,
         [
           'prove-mem-btv',
           '--elf', rawSoPath,
@@ -478,7 +483,7 @@ async function main() {
       }
 
       const verifyRes = runCmd(
-        GPU_LOWER_BIN,
+        NOBLE_PCC_BIN,
         [
           'verify-mem-pcc',
           '--elf', pccSoPath,
@@ -538,7 +543,7 @@ async function main() {
     // ========================================================================
     console.log('\n=== [Part 2] Build Bare-Metal PVH Unikernel ELF + llvm-readelf Audit ===');
     const unikernelElfPath = path.join(workDir, 'noble-unikernel.elf');
-    const buildRes = runCmd(GPU_LOWER_BIN, [
+    const buildRes = runCmd(NOBLE_LOWER_BIN, [
       'build-unikernel',
       '--k1-pcc', k1Cert.pcc_so_path,
       '--k1-expected-blake3', k1Cert.text_blake3,
@@ -621,7 +626,7 @@ async function main() {
 
     // Control 1: Live Ring-0 Hardware W^X #PF on .text.noble_verified
     const wxFaultElf = path.join(workDir, 'noble-wx-write-fault.elf');
-    const wxBuild = runCmd(GPU_LOWER_BIN, [
+    const wxBuild = runCmd(NOBLE_LOWER_BIN, [
       'build-unikernel',
       '--k1-pcc', k1Cert.pcc_so_path,
       '--k1-expected-blake3', k1Cert.text_blake3,
@@ -660,7 +665,7 @@ async function main() {
 
     // Control 2: Live Ring-0 Hardware P=0 Guard-Page #PF on input_guard_hi
     const guardFaultElf = path.join(workDir, 'noble-guard-read-fault.elf');
-    const guardBuild = runCmd(GPU_LOWER_BIN, [
+    const guardBuild = runCmd(NOBLE_LOWER_BIN, [
       'build-unikernel',
       '--k1-pcc', k1Cert.pcc_so_path,
       '--k1-expected-blake3', k1Cert.text_blake3,
@@ -691,7 +696,7 @@ async function main() {
 
     // Control 3: Live In-Guest RX BLAKE3 Tamper Gate
     const tamperElf = path.join(workDir, 'noble-tamper-rx-hash.elf');
-    const tamperBuild = runCmd(GPU_LOWER_BIN, [
+    const tamperBuild = runCmd(NOBLE_LOWER_BIN, [
       'build-unikernel',
       '--k1-pcc', k1Cert.pcc_so_path,
       '--k1-expected-blake3', k1Cert.text_blake3,
@@ -732,7 +737,7 @@ async function main() {
     k1Buf[k1Cert.text_file_offset] ^= 0x01;
     fs.writeFileSync(mutatedK1Path, k1Buf);
 
-    const hostTamperRes = runCmd(GPU_LOWER_BIN, [
+    const hostTamperRes = runCmd(NOBLE_LOWER_BIN, [
       'build-unikernel',
       '--k1-pcc', mutatedK1Path,
       '--k1-expected-blake3', k1Cert.text_blake3,
@@ -749,7 +754,7 @@ async function main() {
     assert.equal(fs.existsSync(path.join(workDir, 'should_not_exist.elf')), false);
 
     // Bonus check: raw unproved .so rejected with E_UNIKERNEL_UNVERIFIED_PAYLOAD
-    const hostUnprovedRes = runCmd(GPU_LOWER_BIN, [
+    const hostUnprovedRes = runCmd(NOBLE_LOWER_BIN, [
       'build-unikernel',
       '--k1-pcc', k1Cert.raw_so_path,
       '--k1-expected-blake3', k1Cert.text_blake3,
