@@ -1,0 +1,206 @@
+{
+  "schema": "noble-pure-ssa-rwkv-demo-receipt-v1",
+  "verifiedAtUtc": "2026-12-01T19:53:04.649Z",
+  "status": "PASS",
+  "zeroC": true,
+  "zeroClangLlvm": true,
+  "zeroJsModelMath": true,
+  "zeroExternalDeps": true,
+  "compiler": "tools/noble-wasm-unikernel/nssa-to-wasm.mjs",
+  "source": {
+    "file": "tools/noble-wasm-unikernel/demos/rwkv/rwkv_tiny.nssa",
+    "bytes": 14268,
+    "blake3": "414ded7fd55fbac1944b1fd5027a2f3d74cb74d296e3f7da6d4b2d3fcae8b021"
+  },
+  "wasm": {
+    "bytes": 2697,
+    "blake3": "9a9c83ffc1a8e73d4902a43e05e841fda35385d8477fd790abb90bc7404a6e4a",
+    "compileMs": 4.193,
+    "exports": [
+      "rwkv_reset",
+      "rwkv_step"
+    ]
+  },
+  "model": {
+    "architecture": "1-layer Q8.8 fixed-point RWKV (Token-Shift + WKV decay + Hard-Sigmoid R-gate + Squared-ReLU FFN + LM Head)",
+    "dim": 32,
+    "vocab": 48,
+    "scale": 256,
+    "totalParams": 9488,
+    "weightsJsonBytes": 36641,
+    "weightsBlake3": "eb34bcbed51ffab6a9f007d829d7951b0bd0e5694098ccd0d4c957c7c951d699"
+  },
+  "verification": {
+    "presetMatches": "8/8",
+    "corpusMatches": "12/12",
+    "customPromptsTested": 11,
+    "oobTokenIdsClampedSafely": true,
+    "deterministicResetVerified": true,
+    "checkedStepsWithZeroNanOrOob": 312,
+    "httpEndpointsVerified": 5
+  },
+  "performance": {
+    "benchSteps": 5000,
+    "benchMs": 19.43,
+    "tokensPerSec": 257335,
+    "usPerToken": 3.89
+  },
+  "presets": [
+    {
+      "prompt": "noble ",
+      "completion": "noble ssa compiles to verified bare metal.",
+      "expected": "noble ssa compiles to verified bare metal.",
+      "exactMatch": true,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "hello ",
+      "completion": "hello from pure noble wasm in your browser!",
+      "expected": "hello from pure noble wasm in your browser!",
+      "exactMatch": true,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "ping ",
+      "completion": "ping pong verified by nanoda.",
+      "expected": "ping pong verified by nanoda.",
+      "exactMatch": true,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "rwkv ",
+      "completion": "rwkv runs in pure noble ssa with zero c.",
+      "expected": "rwkv runs in pure noble ssa with zero c.",
+      "exactMatch": true,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "wasm ",
+      "completion": "wasm executes noble directly in the tab.",
+      "expected": "wasm executes noble directly in the tab.",
+      "exactMatch": true,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "lean ",
+      "completion": "lean 4 checks every proof with zero sorry.",
+      "expected": "lean 4 checks every proof with zero sorry.",
+      "exactMatch": true,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "blake3 ",
+      "completion": "blake3 hashes every function by content.",
+      "expected": "blake3 hashes every function by content.",
+      "exactMatch": true,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "zero ",
+      "completion": "zero clang, zero llvm, zero js math.",
+      "expected": "zero clang, zero llvm, zero js math.",
+      "exactMatch": true,
+      "stoppedByEos": true
+    }
+  ],
+  "customSamples": [
+    {
+      "prompt": "noble wasm ",
+      "completion": "noble wasm in your browser!",
+      "generatedLen": 16,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "proof ",
+      "completion": "proof with zero sorry.",
+      "generatedLen": 16,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "verified ",
+      "completion": "verified kernels run at native speed.",
+      "generatedLen": 28,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "kernel ",
+      "completion": "kernel memory stays safe and bounded.",
+      "generatedLen": 30,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "pure ",
+      "completion": "pure ssa lowers straight to wasm bytes.",
+      "generatedLen": 34,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "state ",
+      "completion": "state decays across tokens in fixed point.",
+      "generatedLen": 36,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "NOBLE ",
+      "completion": "NOBLE ssa compiles to verified bare metal.",
+      "generatedLen": 36,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "hello world ",
+      "completion": "hello world in bytes.",
+      "generatedLen": 9,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "hi ",
+      "completion": "hi th.",
+      "generatedLen": 3,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "test ",
+      "completion": "test tto caykes in the tab.",
+      "generatedLen": 22,
+      "stoppedByEos": true
+    },
+    {
+      "prompt": "@noble#$ ",
+      "completion": "@noble#$ anded.",
+      "generatedLen": 6,
+      "stoppedByEos": true
+    }
+  ],
+  "httpChecks": [
+    {
+      "endpoint": "/demos/rwkv/index.html",
+      "status": 200,
+      "contentType": "text/html; charset=utf-8",
+      "bytes": 20941
+    },
+    {
+      "endpoint": "/demos/rwkv/rwkv-demo.mjs",
+      "status": 200,
+      "contentType": "text/javascript; charset=utf-8",
+      "bytes": 24019
+    },
+    {
+      "endpoint": "/demos/rwkv/rwkv_tiny.nssa",
+      "status": 200,
+      "contentType": "text/plain; charset=utf-8",
+      "bytes": 14268
+    },
+    {
+      "endpoint": "/demos/rwkv/rwkv-weights.json",
+      "status": 200,
+      "contentType": "application/json; charset=utf-8",
+      "bytes": 36641
+    },
+    {
+      "endpoint": "/nssa-to-wasm.mjs",
+      "status": 200,
+      "contentType": "text/javascript; charset=utf-8",
+      "bytes": 46554
+    }
+  ]
+}

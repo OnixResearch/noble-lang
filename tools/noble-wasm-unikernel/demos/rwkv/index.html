@@ -1,0 +1,750 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Noble SSA — Pure WASM Tiny RWKV Console</title>
+  <style>
+    :root {
+      --bg: #080b10;
+      --panel: #0e131b;
+      --panel-alt: #131a25;
+      --border: #1e293b;
+      --border-hi: #334155;
+      --text: #e2e8f0;
+      --muted: #8b9bb4;
+      --dim: #64748b;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --purple: #a78bfa;
+      --mono: ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .app {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      min-height: 100vh;
+    }
+
+    /* Top Hardware / Proof Rail */
+    .rail {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 16px;
+      background: linear-gradient(180deg, #111824 0%, #0c1119 100%);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: 0.04em;
+      color: #f8fafc;
+    }
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 10px var(--green);
+    }
+    .brand-sub {
+      color: var(--muted);
+      font-weight: 500;
+      font-size: 11.5px;
+    }
+
+    .pills {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-left: auto;
+    }
+    .pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 4px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .pill b { color: var(--text); font-weight: 600; }
+    .pill.badge-zero {
+      background: rgba(56, 189, 248, 0.1);
+      border-color: rgba(56, 189, 248, 0.35);
+      color: #bae6fd;
+      font-weight: 600;
+    }
+    .pill.state-booted {
+      background: rgba(52, 211, 153, 0.12);
+      border-color: rgba(52, 211, 153, 0.45);
+      color: var(--green);
+      font-weight: 700;
+    }
+    .pill.state-error {
+      background: rgba(248, 113, 113, 0.15);
+      border-color: rgba(248, 113, 113, 0.5);
+      color: var(--red);
+      font-weight: 700;
+    }
+
+    .btn {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--text);
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 6px 11px;
+      cursor: pointer;
+      transition: border-color 0.12s, background 0.12s, transform 0.05s;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--accent); background: #182334; }
+    .btn:active:not(:disabled) { transform: translateY(1px); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary {
+      background: #0c4a6e;
+      border-color: #0284c7;
+      color: #e0f2fe;
+      font-weight: 600;
+    }
+    .btn-primary:hover:not(:disabled) { background: #075985; border-color: var(--accent); }
+    .btn-emerald {
+      background: rgba(16, 185, 129, 0.14);
+      border-color: rgba(52, 211, 153, 0.45);
+      color: #a7f3d0;
+    }
+    .btn-emerald:hover:not(:disabled) { background: rgba(16, 185, 129, 0.24); border-color: var(--green); }
+
+    /* Main Workspace Grid */
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+      gap: 14px;
+      padding: 14px 16px 18px;
+      max-width: 1480px;
+      width: 100%;
+      margin: 0 auto;
+      align-content: start;
+    }
+    @media (max-width: 980px) {
+      .workspace { grid-template-columns: 1fr; }
+    }
+
+    .col {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-width: 0;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 13px;
+      background: var(--panel-alt);
+      border-bottom: 1px solid var(--border);
+    }
+    .card-title {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: #cbd5e1;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .card-title .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+    .card-title .dot.green { background: var(--green); }
+    .card-title .dot.purple { background: var(--purple); }
+    .card-sub {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .card-body {
+      padding: 13px;
+    }
+
+    /* Prompt & Preset Chips */
+    .preset-label {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--dim);
+      margin-bottom: 7px;
+    }
+    .preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .chip {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #0a0f17;
+      border: 1px solid var(--border);
+      color: #94a3b8;
+      cursor: pointer;
+      transition: all 0.12s;
+    }
+    .chip:hover {
+      border-color: var(--accent);
+      color: #e0f2fe;
+      background: rgba(56, 189, 248, 0.1);
+    }
+    .chip.active {
+      border-color: var(--green);
+      color: #ecfdf5;
+      background: rgba(16, 185, 129, 0.18);
+    }
+
+    .prompt-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .prompt-input {
+      flex: 1 1 220px;
+      font-family: var(--mono);
+      font-size: 13px;
+      color: #f8fafc;
+      background: #070a0f;
+      border: 1px solid var(--border-hi);
+      border-radius: 6px;
+      padding: 8px 11px;
+      outline: none;
+      transition: border-color 0.12s, box-shadow 0.12s;
+    }
+    .prompt-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18);
+    }
+    .select {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      background: #0a0f17;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 6px 8px;
+      outline: none;
+    }
+
+    /* Live Terminal Output */
+    .terminal {
+      background: #06090e;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 16px 15px;
+      min-height: 150px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .term-text {
+      font-family: var(--mono);
+      font-size: 18px;
+      line-height: 1.55;
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+    .out-prompt {
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .out-gen {
+      color: #f8fafc;
+    }
+    .out-cursor {
+      display: inline-block;
+      width: 9px;
+      height: 19px;
+      margin-left: 2px;
+      vertical-align: -3px;
+      background: var(--green);
+      opacity: 0;
+    }
+    .out-cursor.active {
+      opacity: 1;
+      animation: blink 0.75s steps(2, start) infinite;
+    }
+    @keyframes blink {
+      to { opacity: 0.12; }
+    }
+    .term-meta {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--dim);
+      border-top: 1px dashed #1b2535;
+      padding-top: 9px;
+    }
+
+    /* Architecture / Pipeline Summary */
+    .pipeline-flow {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 11px;
+    }
+    @media (max-width: 640px) {
+      .pipeline-flow { grid-template-columns: repeat(2, 1fr); }
+    }
+    .pipe-step {
+      background: #090d14;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 9px;
+    }
+    .pipe-step .k {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--dim);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .pipe-step .v {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: #e2e8f0;
+      font-weight: 600;
+      margin-top: 2px;
+    }
+    .pipe-step .s {
+      font-size: 10.5px;
+      color: var(--muted);
+      margin-top: 1px;
+    }
+    .hash-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      background: #070b11;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+    }
+    .hash-list > div {
+      display: flex;
+      gap: 10px;
+      align-items: baseline;
+      overflow: hidden;
+    }
+    .hash-list span {
+      color: var(--dim);
+      flex: 0 0 116px;
+    }
+    .hash-list code {
+      color: #93c5fd;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Recurrent WKV State Heatmap */
+    .state-legend {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--dim);
+      margin-bottom: 9px;
+    }
+    .legend-scale {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .legend-bar {
+      width: 84px;
+      height: 7px;
+      border-radius: 99px;
+      background: linear-gradient(90deg, #0ea5e9 0%, #1e293b 50%, #10b981 100%);
+      border: 1px solid #334155;
+    }
+    .state-grid {
+      display: grid;
+      grid-template-columns: repeat(8, minmax(0, 1fr));
+      gap: 6px;
+    }
+    @media (max-width: 600px) {
+      .state-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    }
+    .state-cell {
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 5px 5px 4px;
+      background: rgba(30, 41, 59, 0.4);
+      transition: background 0.1s, border-color 0.1s;
+      cursor: default;
+    }
+    .cell-head {
+      font-family: var(--mono);
+      font-size: 9px;
+      color: #94a3b8;
+      opacity: 0.8;
+    }
+    .cell-val {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      margin: 1px 0 3px;
+      color: #64748b;
+    }
+    .cell-gate-track {
+      height: 3px;
+      border-radius: 99px;
+      background: rgba(15, 23, 42, 0.75);
+      overflow: hidden;
+    }
+    .cell-gate-fill {
+      height: 100%;
+      width: 0%;
+      background: rgba(251, 191, 36, 0.85);
+      transition: width 0.1s;
+    }
+
+    /* Live Top-5 Logits Bars */
+    .logits-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .logit-row {
+      display: grid;
+      grid-template-columns: 126px 1fr 118px;
+      gap: 10px;
+      align-items: center;
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+    .logit-tok {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .logit-rank {
+      color: var(--dim);
+      font-size: 10.5px;
+      width: 18px;
+    }
+    .logit-glyph {
+      color: #f8fafc;
+      font-weight: 600;
+    }
+    .argmax-tag {
+      font-size: 9px;
+      padding: 1px 4px;
+      border-radius: 3px;
+      background: rgba(52, 211, 153, 0.18);
+      border: 1px solid rgba(52, 211, 153, 0.45);
+      color: var(--green);
+      font-weight: 700;
+    }
+    .logit-bar-track {
+      height: 11px;
+      background: #080c12;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .logit-bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #0284c7 0%, #38bdf8 100%);
+      transition: width 0.1s;
+    }
+    .logit-row.is-best .logit-bar-fill {
+      background: linear-gradient(90deg, #059669 0%, #34d399 100%);
+    }
+    .logit-nums {
+      display: flex;
+      justify-content: flex-end;
+      gap: 7px;
+      font-size: 11px;
+    }
+    .logit-pct {
+      color: var(--text);
+      font-weight: 600;
+    }
+    .logit-q8 {
+      color: var(--dim);
+      font-size: 10px;
+    }
+    .empty-note {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--dim);
+      padding: 12px 4px;
+    }
+
+    /* Inspector Modal (.nssa source & WAT disassembly) */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(4, 7, 12, 0.8);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: min(1040px, 100%);
+      max-height: 86vh;
+      background: var(--panel);
+      border: 1px solid var(--border-hi);
+      border-radius: 9px;
+      display: grid;
+      grid-template-rows: auto 1fr;
+      overflow: hidden;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+    }
+    .modal-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 14px;
+      background: var(--panel-alt);
+      border-bottom: 1px solid var(--border);
+    }
+    .tab-btn {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      padding: 5px 10px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: #0a0f17;
+      border-color: var(--accent);
+      color: #e0f2fe;
+      font-weight: 600;
+    }
+    .modal-actions {
+      margin-left: auto;
+      display: flex;
+      gap: 6px;
+    }
+    .modal-body {
+      overflow: auto;
+      background: #06090e;
+      padding: 14px 16px;
+    }
+    .code-view {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: #cbd5e1;
+      white-space: pre;
+    }
+    .code-view .ln {
+      color: #475569;
+      user-select: none;
+      margin-right: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="rail">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>NOBLE // PURE-SSA RWKV</span>
+        <span class="brand-sub">Q8.8 Fixed-Point Recurrent LM</span>
+      </div>
+
+      <div class="pills">
+        <span id="status-pill" class="pill">BOOTING…</span>
+        <span class="pill badge-zero">0 C · 0 LLVM · 0 JS MATH</span>
+        <span class="pill">WASM <b id="metric-wasm-size">—</b></span>
+        <span class="pill">NSSA BLAKE3 <b id="metric-nssa-hash">—</b></span>
+        <span class="pill">SPEED <b id="metric-speed">—</b></span>
+        <span class="pill">COMPILE <b id="metric-compile">—</b></span>
+        <button id="btn-inspect" class="btn" type="button" disabled>Inspect .nssa / WAT</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <!-- Left Column: Interactive Prompt & Streaming Console -->
+      <section class="col">
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title"><span class="dot green"></span>Interactive Pure-Noble RWKV Console</div>
+            <div class="card-sub">rwkv_tiny.nssa → wasm32</div>
+          </div>
+          <div class="card-body">
+            <div class="preset-label">Preset Prompts (click to stream live from WASM)</div>
+            <div id="preset-row" class="preset-row"></div>
+
+            <div class="prompt-bar">
+              <input
+                id="prompt-input"
+                class="prompt-input"
+                type="text"
+                value="noble "
+                placeholder="Type any prompt (e.g. noble , hello , rwkv , ping , wasm )..."
+                spellcheck="false"
+                autocomplete="off"
+              />
+              <select id="stream-delay" class="select" title="Streaming pace for state visualization">
+                <option value="28" selected>Stream (28ms)</option>
+                <option value="75">Slow (75ms)</option>
+                <option value="0">Instant (WASM max)</option>
+              </select>
+              <button id="btn-generate" class="btn btn-primary" type="button" disabled>Generate</button>
+              <button id="btn-step" class="btn btn-emerald" type="button" disabled>Step 1 Token</button>
+              <button id="btn-reset" class="btn" type="button" disabled>Reset State</button>
+            </div>
+
+            <div class="terminal">
+              <div class="term-text"><span id="out-prompt" class="out-prompt"></span><span id="out-gen" class="out-gen"></span><span id="out-cursor" class="out-cursor"></span></div>
+              <div id="out-meta" class="term-meta">Booting pure Noble SSA compiler…</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title"><span class="dot purple"></span>100% Pure Noble SSA Execution Pipeline</div>
+            <div class="card-sub">D=32 · V=48 · 9,488 Q8.8 params</div>
+          </div>
+          <div class="card-body">
+            <div class="pipeline-flow">
+              <div class="pipe-step">
+                <div class="k">1. Source</div>
+                <div class="v">rwkv_tiny.nssa</div>
+                <div class="s">Pure Noble SSA</div>
+              </div>
+              <div class="pipe-step">
+                <div class="k">2. Direct Compiler</div>
+                <div class="v">nssa-to-wasm.mjs</div>
+                <div class="s">In-tab, 0 Clang</div>
+              </div>
+              <div class="pipe-step">
+                <div class="k">3. Time-Mix</div>
+                <div class="v">Token-Shift + WKV</div>
+                <div class="s">s = w·s + k·v</div>
+              </div>
+              <div class="pipe-step">
+                <div class="k">4. Channel-Mix</div>
+                <div class="v">ReLU² FFN + Head</div>
+                <div class="s">WASM i64 argmax</div>
+              </div>
+            </div>
+            <div id="pipeline-hashes" class="hash-list">
+              <div><span>NSSA SRC BLAKE3</span><code>loading…</code></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Live Recurrent State & Top-5 Logits Visualizer -->
+      <section class="col">
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title"><span class="dot"></span>Live Recurrent WKV State — <code>state[32..64]</code></div>
+            <div class="card-sub"><span id="state-l2">‖s‖₂ = 0.00</span> · <span id="state-steps">0 steps</span></div>
+          </div>
+          <div class="card-body">
+            <div class="state-legend">
+              <span>Read directly from WASM linear memory (amber bar = receptance gate r)</span>
+              <div class="legend-scale">
+                <span>−</span>
+                <div class="legend-bar"></div>
+                <span>+</span>
+              </div>
+            </div>
+            <div id="state-grid" class="state-grid"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title"><span class="dot green"></span>Live Top-5 Next-Token Logits — <code>state[256..304]</code></div>
+            <div class="card-sub">WASM argmax winner = #1</div>
+          </div>
+          <div class="card-body">
+            <div id="logits-list" class="logits-list">
+              <div class="empty-note">Waiting for WASM boot…</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Inspector Modal (.nssa Source, WAT Disassembly & Memory Map) -->
+  <div id="inspector-modal" class="modal-backdrop">
+    <div class="modal" role="dialog" aria-label="Inspect Noble SSA and WAT">
+      <div class="modal-head">
+        <button class="tab-btn active" type="button" data-tab="nssa">rwkv_tiny.nssa</button>
+        <button class="tab-btn" type="button" data-tab="wat">Compiled WAT</button>
+        <button class="tab-btn" type="button" data-tab="mem">Memory &amp; BLAKE3 Map</button>
+        <div class="modal-actions">
+          <button id="btn-copy-code" class="btn" type="button">Copy</button>
+          <button id="inspector-close" class="btn" type="button">Close</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <pre id="inspector-code" class="code-view"></pre>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./rwkv-demo.mjs"></script>
+</body>
+</html>

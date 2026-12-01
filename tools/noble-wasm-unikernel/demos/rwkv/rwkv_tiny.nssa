@@ -1,0 +1,426 @@
+// Pure Noble SSA Tiny RWKV Language Model (Q8.8 Fixed-Point i64 Arithmetic)
+// Compiles directly to WebAssembly 1.0 via `../../nssa-to-wasm.mjs` (0 lines of C, 0 Clang/LLVM).
+//
+// Fixed-point format: Q8.8 signed i64 (1.0 == 256, rounded shift: (x + 128) >>_s 8).
+// Uses signed arithmetic right-shift `i64.shr_s` so negative weights and activations
+// scale accurately without unsigned sign-extension corruption.
+//
+// Weight buffer layout (`buf %weights`, i64 elements, total = 2*V*D + 6*D*D + 7*D + V):
+//   [0               .. V*D)            Emb    [V, D]   Token embeddings
+//   [+0              .. +D)             mu     [D]      Time-Mix token-shift mix in [0, 256]
+//   [+0              .. +D)             w_dec  [D]      WKV recurrent decay in [0, 248]
+//   [+0              .. +D*D)           W_r    [D, D]   Receptance projection
+//   [+0              .. +D)             b_r    [D]      Receptance bias
+//   [+0              .. +D*D)           W_k    [D, D]   Key projection
+//   [+0              .. +D)             b_k    [D]      Key bias
+//   [+0              .. +D*D)           W_v    [D, D]   Value projection
+//   [+0              .. +D)             b_v    [D]      Value bias
+//   [+0              .. +D*D)           W_o    [D, D]   Time-Mix output projection
+//   [+0              .. +D*D)           W_ffk  [D, D]   Channel-Mix key projection
+//   [+0              .. +D)             b_ffk  [D]      Channel-Mix key bias
+//   [+0              .. +D*D)           W_ffv  [D, D]   Channel-Mix value projection
+//   [+0              .. +D)             b_ffv  [D]      Channel-Mix value bias
+//   [+0              .. +V*D)           W_head [V, D]   LM head projection
+//   [+0              .. +V)             b_head [V]      LM head bias
+//
+// State buffer layout (`buf %state`, i64 elements, total = 8*D + V):
+//   [0*D .. 1*D)       prev_x     (persistent: previous token embedding for token-shift)
+//   [1*D .. 2*D)       wkv_state  (persistent: RWKV recurrent WKV state vector)
+//   [2*D .. 3*D)       mix_x      (scratch: token-shifted Time-Mix input)
+//   [3*D .. 4*D)       r_gate     (scratch: hard-sigmoid receptance gate in [0, 256])
+//   [4*D .. 5*D)       gated_wkv  (scratch: r_gate * wkv_state)
+//   [5*D .. 6*D)       tm_out     (scratch: post-Time-Mix residual hidden vector)
+//   [6*D .. 7*D)       ffn_sq     (scratch: Squared-ReLU FFN hidden activations)
+//   [7*D .. 8*D)       out        (scratch: final post-Channel-Mix hidden vector)
+//   [8*D .. 8*D + V)   logits     (output: Q8.8 logits for all vocab tokens)
+
+fn rwkv_reset(buf %state, %dim: i64, %vocab: i64) -> i64 {
+  %d8 = i64.mul %dim, 8
+  %total = i64.add %d8, %vocab
+  for %i = 0..%total {
+    buf.store %state, %i, 0
+  }
+  ret %total
+}
+
+fn rwkv_step(buf %weights, buf %state, %token: i64, %dim: i64, %vocab: i64) -> i64 {
+  // Clamp token id safely into [0, vocab)
+  %tok_neg = i64.lt %token, 0
+  %tok_hi = i64.ge %token, %vocab
+  %tok_oob = i64.or %tok_neg, %tok_hi
+  %tok = if %tok_oob {
+    yield 0
+  } else {
+    yield %token
+  }
+
+  // Precompute weight buffer offsets
+  %d2 = i64.mul %dim, %dim
+  %vd = i64.mul %vocab, %dim
+  %off_mu = i64.add 0, %vd
+  %off_wdec = i64.add %off_mu, %dim
+  %off_wr = i64.add %off_wdec, %dim
+  %off_br = i64.add %off_wr, %d2
+  %off_wk = i64.add %off_br, %dim
+  %off_bk = i64.add %off_wk, %d2
+  %off_wv = i64.add %off_bk, %dim
+  %off_bv = i64.add %off_wv, %d2
+  %off_wo = i64.add %off_bv, %dim
+  %off_wffk = i64.add %off_wo, %d2
+  %off_bffk = i64.add %off_wffk, %d2
+  %off_wffv = i64.add %off_bffk, %dim
+  %off_bffv = i64.add %off_wffv, %d2
+  %off_whead = i64.add %off_bffv, %dim
+  %off_bhead = i64.add %off_whead, %vd
+
+  // Precompute state buffer offsets
+  %s_wkv = i64.add 0, %dim
+  %s_mix = i64.mul %dim, 2
+  %s_rgate = i64.mul %dim, 3
+  %s_gated = i64.mul %dim, 4
+  %s_tm = i64.mul %dim, 5
+  %s_ffsq = i64.mul %dim, 6
+  %s_out = i64.mul %dim, 7
+  %s_logits = i64.mul %dim, 8
+
+  %emb_base = i64.mul %tok, %dim
+
+  // =========================================================================
+  // Stage 1A: Token Embedding Lookup & Time-Mixing Token-Shift
+  //   mix_x[c] = (mu[c] * x[c] + (256 - mu[c]) * prev_x[c] + 128) >>_s 8
+  //   prev_x[c] = x[c]
+  // =========================================================================
+  for %c1 = 0..%dim {
+    %emb_idx = i64.add %emb_base, %c1
+    %x_val = buf.load %weights, %emb_idx
+    %px_val = buf.load %state, %c1
+
+    %mu_idx = i64.add %off_mu, %c1
+    %mu_val = buf.load %weights, %mu_idx
+    %inv_mu = i64.sub 256, %mu_val
+
+    %p_cur = i64.mul %mu_val, %x_val
+    %p_prev = i64.mul %inv_mu, %px_val
+    %mix_sum = i64.add %p_cur, %p_prev
+    %mix_rnd = i64.add %mix_sum, 128
+    %mix_q = i64.shr_s %mix_rnd, 8
+
+    %mix_dst = i64.add %s_mix, %c1
+    buf.store %state, %mix_dst, %mix_q
+    buf.store %state, %c1, %x_val
+  }
+
+  // =========================================================================
+  // Stage 1B: Receptance / Key / Value Projections + WKV Recurrent State Decay
+  //   r_gate[c] = clamp((r[c] >>_s 2) + 128, 0, 256)
+  //   k[c]      = clamp(k_raw[c], -512, 512)
+  //   v[c]      = clamp(v_raw[c], -512, 512)
+  //   wkv[c]    = clamp(((w_dec[c] * wkv[c] + 128) >>_s 8) + ((k[c] * v[c] + 128) >>_s 8), -1024, 1024)
+  //   gated[c]  = (r_gate[c] * wkv[c] + 128) >>_s 8
+  // =========================================================================
+  for %c2 = 0..%dim {
+    %row_off = i64.mul %c2, %dim
+    %wr_row = i64.add %off_wr, %row_off
+    %wk_row = i64.add %off_wk, %row_off
+    %wv_row = i64.add %off_wv, %row_off
+
+    // Receptance dot product
+    %r_dot = iterate %dim (%jr, %r_acc = 0) {
+      %wr_i = i64.add %wr_row, %jr
+      %wr_w = buf.load %weights, %wr_i
+      %mx_ir = i64.add %s_mix, %jr
+      %mx_vr = buf.load %state, %mx_ir
+      %r_prod = i64.mul %wr_w, %mx_vr
+      %r_next = i64.add %r_acc, %r_prod
+      yield %r_next
+    }
+    %r_rnd = i64.add %r_dot, 128
+    %r_sh = i64.shr_s %r_rnd, 8
+    %br_i = i64.add %off_br, %c2
+    %br_v = buf.load %weights, %br_i
+    %r_pre = i64.add %r_sh, %br_v
+
+    // Hard-sigmoid receptance gate in [0, 256]
+    %r_q4 = i64.shr_s %r_pre, 2
+    %r_sig0 = i64.add %r_q4, 128
+    %r_lt0 = i64.lt %r_sig0, 0
+    %r_cl0 = if %r_lt0 {
+      yield 0
+    } else {
+      yield %r_sig0
+    }
+    %r_gt256 = i64.gt %r_cl0, 256
+    %r_gate = if %r_gt256 {
+      yield 256
+    } else {
+      yield %r_cl0
+    }
+
+    // Key dot product + clamp [-512, 512]
+    %k_dot = iterate %dim (%jk, %k_acc = 0) {
+      %wk_i = i64.add %wk_row, %jk
+      %wk_w = buf.load %weights, %wk_i
+      %mx_ik = i64.add %s_mix, %jk
+      %mx_vk = buf.load %state, %mx_ik
+      %k_prod = i64.mul %wk_w, %mx_vk
+      %k_next = i64.add %k_acc, %k_prod
+      yield %k_next
+    }
+    %k_rnd = i64.add %k_dot, 128
+    %k_sh = i64.shr_s %k_rnd, 8
+    %bk_i = i64.add %off_bk, %c2
+    %bk_v = buf.load %weights, %bk_i
+    %k_pre = i64.add %k_sh, %bk_v
+    %k_lo = i64.lt %k_pre, -512
+    %k_c0 = if %k_lo {
+      yield -512
+    } else {
+      yield %k_pre
+    }
+    %k_hi = i64.gt %k_c0, 512
+    %k_val = if %k_hi {
+      yield 512
+    } else {
+      yield %k_c0
+    }
+
+    // Value dot product + clamp [-512, 512]
+    %v_dot = iterate %dim (%jv, %v_acc = 0) {
+      %wv_i = i64.add %wv_row, %jv
+      %wv_w = buf.load %weights, %wv_i
+      %mx_iv = i64.add %s_mix, %jv
+      %mx_vv = buf.load %state, %mx_iv
+      %v_prod = i64.mul %wv_w, %mx_vv
+      %v_next = i64.add %v_acc, %v_prod
+      yield %v_next
+    }
+    %v_rnd = i64.add %v_dot, 128
+    %v_sh = i64.shr_s %v_rnd, 8
+    %bv_i = i64.add %off_bv, %c2
+    %bv_v = buf.load %weights, %bv_i
+    %v_pre = i64.add %v_sh, %bv_v
+    %v_lo = i64.lt %v_pre, -512
+    %v_c0 = if %v_lo {
+      yield -512
+    } else {
+      yield %v_pre
+    }
+    %v_hi = i64.gt %v_c0, 512
+    %v_val = if %v_hi {
+      yield 512
+    } else {
+      yield %v_c0
+    }
+
+    // Recurrent WKV state update
+    %wkv_idx = i64.add %s_wkv, %c2
+    %wkv_old = buf.load %state, %wkv_idx
+    %dec_idx = i64.add %off_wdec, %c2
+    %dec_w = buf.load %weights, %dec_idx
+
+    %dec_mul = i64.mul %dec_w, %wkv_old
+    %dec_rnd = i64.add %dec_mul, 128
+    %dec_q = i64.shr_s %dec_rnd, 8
+
+    %kv_mul = i64.mul %k_val, %v_val
+    %kv_rnd = i64.add %kv_mul, 128
+    %kv_q = i64.shr_s %kv_rnd, 8
+
+    %wkv_raw = i64.add %dec_q, %kv_q
+    %wkv_lo = i64.lt %wkv_raw, -1024
+    %wkv_c0 = if %wkv_lo {
+      yield -1024
+    } else {
+      yield %wkv_raw
+    }
+    %wkv_hi = i64.gt %wkv_c0, 1024
+    %wkv_new = if %wkv_hi {
+      yield 1024
+    } else {
+      yield %wkv_c0
+    }
+
+    // Persist new WKV recurrent state and receptance gate
+    buf.store %state, %wkv_idx, %wkv_new
+    %rg_idx = i64.add %s_rgate, %c2
+    buf.store %state, %rg_idx, %r_gate
+
+    // Gate WKV state with receptance
+    %gt_mul = i64.mul %r_gate, %wkv_new
+    %gt_rnd = i64.add %gt_mul, 128
+    %gt_q = i64.shr_s %gt_rnd, 8
+    %gt_idx = i64.add %s_gated, %c2
+    buf.store %state, %gt_idx, %gt_q
+  }
+
+  // =========================================================================
+  // Stage 1C: Time-Mix Output Projection + Residual Connection
+  //   tm_out[c] = clamp(x[c] + ((W_o[c] . gated + 128) >>_s 8), -1024, 1024)
+  // =========================================================================
+  for %c3 = 0..%dim {
+    %wo_row_off = i64.mul %c3, %dim
+    %wo_row = i64.add %off_wo, %wo_row_off
+
+    %o_dot = iterate %dim (%jo, %o_acc = 0) {
+      %wo_i = i64.add %wo_row, %jo
+      %wo_w = buf.load %weights, %wo_i
+      %gt_j = i64.add %s_gated, %jo
+      %gt_v = buf.load %state, %gt_j
+      %o_prod = i64.mul %wo_w, %gt_v
+      %o_next = i64.add %o_acc, %o_prod
+      yield %o_next
+    }
+    %o_rnd = i64.add %o_dot, 128
+    %o_sh = i64.shr_s %o_rnd, 8
+
+    // Residual x[c3] is stored in prev_x[c3] = state[c3]
+    %x_res = buf.load %state, %c3
+    %tm_pre = i64.add %x_res, %o_sh
+    %tm_lo = i64.lt %tm_pre, -1024
+    %tm_c0 = if %tm_lo {
+      yield -1024
+    } else {
+      yield %tm_pre
+    }
+    %tm_hi = i64.gt %tm_c0, 1024
+    %tm_val = if %tm_hi {
+      yield 1024
+    } else {
+      yield %tm_c0
+    }
+    %tm_idx = i64.add %s_tm, %c3
+    buf.store %state, %tm_idx, %tm_val
+  }
+
+  // =========================================================================
+  // Stage 2A: Channel-Mixing Squared-ReLU FFN (Key Projection + ReLU^2)
+  //   h[c]  = clamp((W_ffk[c] . tm_out + 128) >>_s 8 + b_ffk[c], 0, 512)
+  //   sq[c] = (h[c] * h[c] + 128) >>_s 8
+  // =========================================================================
+  for %c4 = 0..%dim {
+    %fk_row_off = i64.mul %c4, %dim
+    %fk_row = i64.add %off_wffk, %fk_row_off
+
+    %fk_dot = iterate %dim (%jfk, %fk_acc = 0) {
+      %fk_i = i64.add %fk_row, %jfk
+      %fk_w = buf.load %weights, %fk_i
+      %tm_j = i64.add %s_tm, %jfk
+      %tm_v = buf.load %state, %tm_j
+      %fk_prod = i64.mul %fk_w, %tm_v
+      %fk_next = i64.add %fk_acc, %fk_prod
+      yield %fk_next
+    }
+    %fk_rnd = i64.add %fk_dot, 128
+    %fk_sh = i64.shr_s %fk_rnd, 8
+    %bfk_i = i64.add %off_bffk, %c4
+    %bfk_v = buf.load %weights, %bfk_i
+    %fk_pre = i64.add %fk_sh, %bfk_v
+
+    %fk_lt0 = i64.lt %fk_pre, 0
+    %fk_r0 = if %fk_lt0 {
+      yield 0
+    } else {
+      yield %fk_pre
+    }
+    %fk_gt512 = i64.gt %fk_r0, 512
+    %fk_h = if %fk_gt512 {
+      yield 512
+    } else {
+      yield %fk_r0
+    }
+
+    %sq_mul = i64.mul %fk_h, %fk_h
+    %sq_rnd = i64.add %sq_mul, 128
+    %sq_q = i64.shr_s %sq_rnd, 8
+    %sq_idx = i64.add %s_ffsq, %c4
+    buf.store %state, %sq_idx, %sq_q
+  }
+
+  // =========================================================================
+  // Stage 2B: Channel-Mixing Value Projection + Residual Connection
+  //   out[c] = clamp(tm_out[c] + ((W_ffv[c] . sq + 128) >>_s 8) + b_ffv[c], -1024, 1024)
+  // =========================================================================
+  for %c5 = 0..%dim {
+    %fv_row_off = i64.mul %c5, %dim
+    %fv_row = i64.add %off_wffv, %fv_row_off
+
+    %fv_dot = iterate %dim (%jfv, %fv_acc = 0) {
+      %fv_i = i64.add %fv_row, %jfv
+      %fv_w = buf.load %weights, %fv_i
+      %sq_j = i64.add %s_ffsq, %jfv
+      %sq_v = buf.load %state, %sq_j
+      %fv_prod = i64.mul %fv_w, %sq_v
+      %fv_next = i64.add %fv_acc, %fv_prod
+      yield %fv_next
+    }
+    %fv_rnd = i64.add %fv_dot, 128
+    %fv_sh = i64.shr_s %fv_rnd, 8
+    %bfv_i = i64.add %off_bffv, %c5
+    %bfv_v = buf.load %weights, %bfv_i
+    %fv_add = i64.add %fv_sh, %bfv_v
+
+    %tm_ridx = i64.add %s_tm, %c5
+    %tm_rval = buf.load %state, %tm_ridx
+    %out_pre = i64.add %tm_rval, %fv_add
+    %out_lo = i64.lt %out_pre, -1024
+    %out_c0 = if %out_lo {
+      yield -1024
+    } else {
+      yield %out_pre
+    }
+    %out_hi = i64.gt %out_c0, 1024
+    %out_val = if %out_hi {
+      yield 1024
+    } else {
+      yield %out_c0
+    }
+    %out_idx = i64.add %s_out, %c5
+    buf.store %state, %out_idx, %out_val
+  }
+
+  // =========================================================================
+  // Stage 3: LM Head Projection -> Write All Logits -> Deterministic Argmax
+  //   logits[v] = ((W_head[v] . out + 128) >>_s 8) + b_head[v]
+  //   Returns best_token in [0, vocab)
+  // =========================================================================
+  %best_tok = iterate %vocab (%v_idx, %best_acc = 0) {
+    %hd_row_off = i64.mul %v_idx, %dim
+    %hd_row = i64.add %off_whead, %hd_row_off
+
+    %hd_dot = iterate %dim (%jh, %hd_acc = 0) {
+      %hd_i = i64.add %hd_row, %jh
+      %hd_w = buf.load %weights, %hd_i
+      %out_j = i64.add %s_out, %jh
+      %out_v = buf.load %state, %out_j
+      %hd_prod = i64.mul %hd_w, %out_v
+      %hd_next = i64.add %hd_acc, %hd_prod
+      yield %hd_next
+    }
+    %hd_rnd = i64.add %hd_dot, 128
+    %hd_sh = i64.shr_s %hd_rnd, 8
+    %bh_i = i64.add %off_bhead, %v_idx
+    %bh_v = buf.load %weights, %bh_i
+    %logit_v = i64.add %hd_sh, %bh_v
+
+    %lg_dst = i64.add %s_logits, %v_idx
+    buf.store %state, %lg_dst, %logit_v
+
+    %is_first = i64.eq %v_idx, 0
+    %next_best = if %is_first {
+      yield 0
+    } else {
+      %best_lg_idx = i64.add %s_logits, %best_acc
+      %best_lg_val = buf.load %state, %best_lg_idx
+      %is_better = i64.gt %logit_v, %best_lg_val
+      %pick = if %is_better {
+        yield %v_idx
+      } else {
+        yield %best_acc
+      }
+      yield %pick
+    }
+    yield %next_best
+  }
+
+  ret %best_tok
+}
