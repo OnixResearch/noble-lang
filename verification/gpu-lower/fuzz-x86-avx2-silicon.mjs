@@ -58,6 +58,18 @@ const K1_AVX2_HEX =
   'db4889d14883e1e00f1f840000000000c4a17e6f2407c5d571d404c5dddbe0c4e27500e4c5d5dbe8c4e26d00edc5d5db' +
   'e4c5dd74e3c57dd7cc41f7d1f3450fb8c94c01c84983c0204939c872c3c5f8774939d0732e49b900240000102c000490' +
   '420fb60c074531d280f940410f92c24d89cb49d3eb4521da4c01d049ffc04939d072dd488906c3';
+const K2_AVX2_HEX =
+  '31c04885d20f8ed80000004531c04883fa200f829d000000b90f000000c5f96ec1c4e27d78c048b90000000004000000' +
+  'c4e1f96ec948b90000080400040000c4e1f96ed1c5f16ccac4e37538c901b901020408c5f96ed1c4e36d38d201c5e1ef' +
+  'db4889d14883e1e00f1f840000000000c4a17e6f2407c5d571d404c5dddbe0c4e27500e4c5d5dbe8c4e26d00edc5d5db' +
+  'e4c5dd74e3c57dd7cc41f7d1f3450fb8c94c01c84983c0204939c872c3c5f8774939d0732e49b9000000001028000490' +
+  '420fb60c074531d280f940410f92c24d89cb49d3eb4521da4c01d049ffc04939d072dd488906c3';
+const K4_AVX2_HEX =
+  '31c04885d20f8ed80000004531c04883fa200f829d000000b90f000000c5f96ec1c4e27d78c048b90400000004000000' +
+  'c4e1f96ec948b900000d0000010000c4e1f96ed1c5f16ccac4e37538c901b901020408c5f96ed1c4e36d38d201c5e1ef' +
+  'db4889d14883e1e00f1f840000000000c4a17e6f2407c5d571d404c5dddbe0c4e27500e4c5d5dbe8c4e26d00edc5d5db' +
+  'e4c5dd74e3c57dd7cc41f7d1f3450fb8c94c01c84983c0204939c872c3c5f8774939d0732e49b9002400001104000490' +
+  '420fb60c074531d280f940410f92c24d89cb49d3eb4521da4c01d049ffc04939d072dd488906c3';
 
 function runCmd(bin, args, opts = {}) {
   const res = spawnSync(bin, args, {
@@ -155,12 +167,25 @@ function parseObjdumpDisasm(stdout) {
 }
 
 const RESP_CTRL_SET = new Set([0x24, 0x2b, 0x3a, 0x2d, 0x2a, 0x0d, 0x0a]);
-function jsRespCtrlCount(bytes) {
+const RESP_SIGIL_SET = new Set([36, 43, 45, 58]);
+const RESP_DELIM_SET = new Set([10, 13, 32, 36, 42, 58]);
+
+function jsByteSetCount(bytes, byteSet) {
   let c = 0n;
   for (const b of bytes) {
-    if (RESP_CTRL_SET.has(b)) c += 1n;
+    if (byteSet.has(b)) c += 1n;
   }
   return c;
+}
+
+function jsVpshufb256(tbl, idx) {
+  const out = new Array(32);
+  for (let j = 0; j < 32; j++) {
+    const laneBase = j < 16 ? 0 : 16;
+    const ix = idx[j] & 0xff;
+    out[j] = (ix & 0x80) !== 0 ? 0 : tbl[laneBase + (ix & 0x0f)] & 0xff;
+  }
+  return out;
 }
 
 // 10 real AVX2 micro-kernels + real 231-byte `resp_wire_ctrl_scan_avx2`
@@ -326,6 +351,134 @@ resp_wire_ctrl_scan_avx2:
     cmpq    %rdx, %r8
     jb      .Ltail_loop
 .Ldone:
+    movq    %rax, (%rsi)
+    retq
+
+.section .text.k2,"ax",@progbits
+.globl resp_sigil_scan_avx2
+.p2align 4
+resp_sigil_scan_avx2:
+    xorl    %eax, %eax
+    testq   %rdx, %rdx
+    jle     .Lk2_done
+    xorl    %r8d, %r8d
+    cmpq    $32, %rdx
+    jb      .Lk2_tail_init
+    movl    $0x0F, %ecx
+    vmovd   %ecx, %xmm0
+    vpbroadcastb %xmm0, %ymm0
+    movabsq $0x0000000400000000, %rcx
+    vmovq   %rcx, %xmm1
+    movabsq $0x0000040004080000, %rcx
+    vmovq   %rcx, %xmm2
+    vpunpcklqdq %xmm2, %xmm1, %xmm1
+    vinserti128 $1, %xmm1, %ymm1, %ymm1
+    movl    $0x08040201, %ecx
+    vmovd   %ecx, %xmm2
+    vinserti128 $1, %xmm2, %ymm2, %ymm2
+    vpxor   %xmm3, %xmm3, %xmm3
+    movq    %rdx, %rcx
+    andq    $-32, %rcx
+.p2align 4
+.Lk2_avx2_loop:
+    vmovdqu (%rdi, %r8), %ymm4
+    vpsrlw  $4, %ymm4, %ymm5
+    vpand   %ymm0, %ymm4, %ymm4
+    vpshufb %ymm4, %ymm1, %ymm4
+    vpand   %ymm0, %ymm5, %ymm5
+    vpshufb %ymm5, %ymm2, %ymm5
+    vpand   %ymm4, %ymm5, %ymm4
+    vpcmpeqb %ymm3, %ymm4, %ymm4
+    vpmovmskb %ymm4, %r9d
+    notl    %r9d
+    popcntl %r9d, %r9d
+    addq    %r9, %rax
+    addq    $32, %r8
+    cmpq    %rcx, %r8
+    jb      .Lk2_avx2_loop
+    vzeroupper
+    cmpq    %rdx, %r8
+    jae     .Lk2_done
+.Lk2_tail_init:
+    movabsq $0x0400281000000000, %r9
+.p2align 4
+.Lk2_tail_loop:
+    movzbl  (%rdi, %r8), %ecx
+    xorl    %r10d, %r10d
+    cmpb    $64, %cl
+    setb    %r10b
+    movq    %r9, %r11
+    shrq    %cl, %r11
+    andl    %r11d, %r10d
+    addq    %r10, %rax
+    incq    %r8
+    cmpq    %rdx, %r8
+    jb      .Lk2_tail_loop
+.Lk2_done:
+    movq    %rax, (%rsi)
+    retq
+
+.section .text.k4,"ax",@progbits
+.globl resp_delim_scan_avx2
+.p2align 4
+resp_delim_scan_avx2:
+    xorl    %eax, %eax
+    testq   %rdx, %rdx
+    jle     .Lk4_done
+    xorl    %r8d, %r8d
+    cmpq    $32, %rdx
+    jb      .Lk4_tail_init
+    movl    $0x0F, %ecx
+    vmovd   %ecx, %xmm0
+    vpbroadcastb %xmm0, %ymm0
+    movabsq $0x0000000400000004, %rcx
+    vmovq   %rcx, %xmm1
+    movabsq $0x00000100000D0000, %rcx
+    vmovq   %rcx, %xmm2
+    vpunpcklqdq %xmm2, %xmm1, %xmm1
+    vinserti128 $1, %xmm1, %ymm1, %ymm1
+    movl    $0x08040201, %ecx
+    vmovd   %ecx, %xmm2
+    vinserti128 $1, %xmm2, %ymm2, %ymm2
+    vpxor   %xmm3, %xmm3, %xmm3
+    movq    %rdx, %rcx
+    andq    $-32, %rcx
+.p2align 4
+.Lk4_avx2_loop:
+    vmovdqu (%rdi, %r8), %ymm4
+    vpsrlw  $4, %ymm4, %ymm5
+    vpand   %ymm0, %ymm4, %ymm4
+    vpshufb %ymm4, %ymm1, %ymm4
+    vpand   %ymm0, %ymm5, %ymm5
+    vpshufb %ymm5, %ymm2, %ymm5
+    vpand   %ymm4, %ymm5, %ymm4
+    vpcmpeqb %ymm3, %ymm4, %ymm4
+    vpmovmskb %ymm4, %r9d
+    notl    %r9d
+    popcntl %r9d, %r9d
+    addq    %r9, %rax
+    addq    $32, %r8
+    cmpq    %rcx, %r8
+    jb      .Lk4_avx2_loop
+    vzeroupper
+    cmpq    %rdx, %r8
+    jae     .Lk4_done
+.Lk4_tail_init:
+    movabsq $0x0400041100002400, %r9
+.p2align 4
+.Lk4_tail_loop:
+    movzbl  (%rdi, %r8), %ecx
+    xorl    %r10d, %r10d
+    cmpb    $64, %cl
+    setb    %r10b
+    movq    %r9, %r11
+    shrq    %cl, %r11
+    andl    %r11d, %r10d
+    addq    %r10, %rax
+    incq    %r8
+    cmpq    %rdx, %r8
+    jb      .Lk4_tail_loop
+.Lk4_done:
     movq    %rax, (%rsi)
     retq
 .section .note.GNU-stack,"",@progbits
@@ -601,9 +754,20 @@ def main (args : List String) : IO UInt32 := do
         defaultMemAbiInit 0x10000000#64 outBase 32#64 0#64 emptyMem [(0x10000000#64, 31#64)]
       if (execX86Avx2Abi k1Avx2Bytes [(outBase, 8#64)] 256 { base := negInit6 }).isNone then
         negPassed := negPassed + 1
+      -- Neg 7: 1-bit mutated K1 LUT binary rejected by validateAvx2BtvMatch (fail-closed!)
+      if validateAvx2BtvMatch k1MutatedLutBytes (X86_64LoopInv.k1BaseProg 0) == false then
+        negPassed := negPassed + 1
+      -- Neg 8: cross-kernel mismatch (K2 binary vs K1 spec) rejected by validateAvx2BtvMatch!
+      if validateAvx2BtvMatch k2Avx2Bytes (X86_64LoopInv.k1BaseProg 0) == false then
+        negPassed := negPassed + 1
 
-      IO.println s!"RESULT checked={checked} mismatches={mismatches} guard_violations={guardViolations} decode_mismatches={decodeMismatches} total_decoded_instrs={totalDecodedInstrs} neg_passed={negPassed}/6"
-      if mismatches == 0 && guardViolations == 0 && decodeMismatches == 0 && negPassed == 6 then
+      -- Verify Clang-assembled K1/K2/K4 binaries match Lean's verified constants byte-for-byte!
+      if rawSnips[10]! != k1Avx2Bytes || rawSnips[11]! != k2Avx2Bytes || rawSnips[12]! != k4Avx2Bytes then
+        IO.eprintln "KERNEL_BYTES_MISMATCH vs Lean X86_64Avx2Sem.{k1,k2,k4}Avx2Bytes"
+        return 1
+
+      IO.println s!"RESULT checked={checked} mismatches={mismatches} guard_violations={guardViolations} decode_mismatches={decodeMismatches} total_decoded_instrs={totalDecodedInstrs} neg_passed={negPassed}/8"
+      if mismatches == 0 && guardViolations == 0 && decodeMismatches == 0 && negPassed == 8 then
         return 0
       else
         return 1
@@ -641,16 +805,27 @@ function main() {
       'k_popcnt32_64',
       'k_vzeroupper_verify',
       'resp_wire_ctrl_scan_avx2',
+      'resp_sigil_scan_avx2',
+      'resp_delim_scan_avx2',
     ];
 
     for (const name of snippetOrder) {
       assert.ok(funcs.has(name), `Missing assembled snippet ${name}`);
     }
-    const respAssembledHex = funcs.get('resp_wire_ctrl_scan_avx2').hex;
     assert.equal(
-      respAssembledHex,
+      funcs.get('resp_wire_ctrl_scan_avx2').hex,
       K1_AVX2_HEX,
       'Assembled resp_wire_ctrl_scan_avx2 bytes MUST match X86_64Avx2Sem.k1Avx2Bytes bit-for-bit!'
+    );
+    assert.equal(
+      funcs.get('resp_sigil_scan_avx2').hex,
+      K2_AVX2_HEX,
+      'Assembled resp_sigil_scan_avx2 bytes MUST match X86_64Avx2Sem.k2Avx2Bytes bit-for-bit!'
+    );
+    assert.equal(
+      funcs.get('resp_delim_scan_avx2').hex,
+      K4_AVX2_HEX,
+      'Assembled resp_delim_scan_avx2 bytes MUST match X86_64Avx2Sem.k4Avx2Bytes bit-for-bit!'
     );
 
     const snippetsTxt = path.join(tmpDir, 'snippets.txt');
@@ -675,11 +850,13 @@ function main() {
     const ccRes = runCmd(CLANG_BIN, ['-O2', '-mavx2', '-mpopcnt', harnessC, '-o', harnessBin]);
     assert.equal(ccRes.status, 0, `clang harness failed:\n${ccRes.stderr}`);
 
-    // 3. Generate >= 5,000 deterministic differential fuzz cases across ALL 11 snippets!
+    // 3. Generate >= 6,500 deterministic differential fuzz cases across ALL 13 snippets!
     const rng = new SplitMix64(0x4857343941565832n);
     const cases = [];
     const perSnippetCounts = Object.fromEntries(snippetOrder.map((n) => [n, 0]));
-    const respOracleChecks = [];
+    const kernelOracleChecks = [];
+    const vpshufbBit7Checks = [];
+    const vpshufbLaneIsoChecks = [];
 
     const addCase = (sid, inOff, inBytes, outLen, rdx, rcx) => {
       const hex = inBytes.length > 0 ? bytesToHex(inBytes) : '-';
@@ -737,41 +914,144 @@ function main() {
       addCase(9, 0, d9, 32, 32n, 0n);
     }
 
-    // sid 10: Real 231-byte `resp_wire_ctrl_scan_avx2` across ALL 12 required boundary lengths:
-    // n ∈ {0, 1, 7, 15, 16, 31, 32, 33, 63, 64, 65, 100} — 120 cases per length = 1,440 cases!
-    const respLengths = [0, 1, 7, 15, 16, 31, 32, 33, 63, 64, 65, 100];
-    const respChars = [0x24, 0x2b, 0x3a, 0x2d, 0x2a, 0x0d, 0x0a];
-    const respTemplate = Buffer.from('$4\r\nPING\r\n+OK\r\n:42\r\n-ERR\r\n*2\r\nabcdefghij');
-    for (const len of respLengths) {
-      for (let t = 0; t < 120; t++) {
-        let payload;
-        if (t === 0) {
-          // Realistic RESP wire payload
-          payload = Array.from({ length: len }, (_, k) => respTemplate[k % respTemplate.length]);
-        } else if (t === 1) {
-          // 100% control bytes
-          payload = Array.from({ length: len }, (_, k) => respChars[k % respChars.length]);
-        } else if (t === 2) {
-          // 0% control bytes (ASCII + high-bit >= 0x80)
-          payload = Array.from({ length: len }, (_, k) => (k % 2 === 0 ? 0x41 + (k % 26) : 0x80 + (k % 120)));
-        } else if (t < 30) {
-          // Dense RESP control + random mix
-          payload = Array.from({ length: len }, () =>
-            rng.nextRange(3) === 0 ? respChars[rng.nextRange(respChars.length)] : rng.nextByte()
-          );
-        } else {
-          // Uniform random bytes 0x00..0xFF
-          payload = randBytes(len);
+    // Fable Hole #9A: Dedicated directed `vpshufb` bit-7 zeroing tests (256 live silicon cases!)
+    // Sweeps EVERY bit-7-set byte 0x80..0xFF across all 32 lanes with strictly non-zero tables
+    // (0xFF, 0xA5, 0x01..0x20, random non-zero) + alternating bit-7-set/clear mixed masks!
+    for (let i = 0; i < 256; i++) {
+      let tbl;
+      if (i < 64) {
+        tbl = new Array(32).fill(0xff);
+      } else if (i < 128) {
+        tbl = Array.from({ length: 32 }, (_, j) => 0x01 + j);
+      } else if (i < 192) {
+        tbl = new Array(32).fill(0xa5);
+      } else {
+        tbl = randBytes(32).map((b) => (b === 0 ? 0x55 : b));
+      }
+      let idx;
+      if (i < 128) {
+        // Exhaustively sweep ALL 128 values 0x80..0xFF across ALL 32 lanes!
+        const b7 = 0x80 + i;
+        idx = Array.from({ length: 32 }, (_, j) => 0x80 + ((i + j) & 0x7f));
+        idx[i % 32] = b7;
+      } else {
+        // Mixed bit-7-set (>= 0x80 -> MUST zero) & bit-7-clear (< 0x80 -> MUST read in-lane!)
+        idx = Array.from({ length: 32 }, (_, j) => {
+          const forceZero = ((i + j) % 2 === 0) || (i >= 192 && j >= 16);
+          return forceZero ? (0x80 | rng.nextRange(128)) : rng.nextRange(128);
+        });
+      }
+      const caseIdx = cases.length;
+      addCase(5, 0, [...tbl, ...idx], 32, 64n, 0n);
+      vpshufbBit7Checks.push({ caseIdx, tbl, idx, expectedOut: jsVpshufb256(tbl, idx) });
+    }
+
+    // Fable Hole #9B: Dedicated directed `vpshufb` strict 128-bit in-lane isolation tests (256 cases!)
+    // Low 128-bit lane tbl[0..15] and high 128-bit lane tbl[16..31] hold strictly disjoint values
+    // (including all-0x00 vs all-0xFF and 0x10..0x1F vs 0x90..0x9F), while indices sweep ALL
+    // 0x00..0x7F (including bits [6:4] != 0 such as 0x10..0x7F attempting cross-lane reads!).
+    for (let i = 0; i < 256; i++) {
+      let tbl;
+      if (i < 64) {
+        // Disjoint ranges: low lane [0x10..0x1F], high lane [0x90..0x9F]
+        tbl = Array.from({ length: 32 }, (_, j) => (j < 16 ? 0x10 + j : 0x90 + (j - 16)));
+      } else if (i < 128) {
+        // Low lane = all 0x00, high lane = all 0xFF (any cross-lane leak immediately flips 0x00<->0xFF!)
+        tbl = Array.from({ length: 32 }, (_, j) => (j < 16 ? 0x00 : 0xff));
+      } else if (i < 192) {
+        // Low lane = all 0xFF, high lane = all 0x00
+        tbl = Array.from({ length: 32 }, (_, j) => (j < 16 ? 0xff : 0x00));
+      } else {
+        // Disjoint random parity: low lane even bytes [0x02..0xFE], high lane odd bytes [0x01..0xFF]
+        tbl = Array.from({ length: 32 }, (_, j) => {
+          const r = rng.nextByte() & 0xfe;
+          return j < 16 ? (r === 0 ? 0x02 : r) : (r | 0x01);
+        });
+      }
+      // Sweep all 128 non-zeroing indices 0x00..0x7F (specifically probing high bits [6:4] = 1..7!)
+      const idx = Array.from({ length: 32 }, (_, j) => {
+        if (i < 128) {
+          // Exact sweep of 0x00..0x7F across both lanes with non-zero bits [6:4]
+          return ((i + j * 5) & 0x7f);
         }
-        const caseIdx = cases.length;
-        addCase(10, t % 8, payload, 8, BigInt(len), 0n);
-        respOracleChecks.push({ caseIdx, len, expectedCount: jsRespCtrlCount(payload) });
+        // Explicitly force bits [6:4] in {1..7} (indices 0x10..0x7F) to stress lane-index masking!
+        return (0x10 + ((i + j * 7) % 0x70)) & 0x7f;
+      });
+      const caseIdx = cases.length;
+      addCase(5, 0, [...tbl, ...idx], 32, 64n, 0n);
+      vpshufbLaneIsoChecks.push({ caseIdx, tbl, idx, expectedOut: jsVpshufb256(tbl, idx) });
+    }
+
+    // All 3 distinct 231-byte AVX2 binaries (K1, K2, K4) across ALL 12 required boundary lengths:
+    // n ∈ {0, 1, 7, 15, 16, 31, 32, 33, 63, 64, 65, 100}
+    // K1: 120/len (1,440), K2: 60/len (720), K4: 60/len (720) => 2,880 3-way oracle checks!
+    const respLengths = [0, 1, 7, 15, 16, 31, 32, 33, 63, 64, 65, 100];
+    const kernelSpecs = [
+      {
+        sid: 10,
+        key: 'K1',
+        name: 'resp_wire_ctrl_scan_avx2',
+        chars: [0x24, 0x2b, 0x3a, 0x2d, 0x2a, 0x0d, 0x0a],
+        byteSet: RESP_CTRL_SET,
+        perLen: 120,
+        template: Buffer.from('$4\r\nPING\r\n+OK\r\n:42\r\n-ERR\r\n*2\r\nabcdefghij'),
+      },
+      {
+        sid: 11,
+        key: 'K2',
+        name: 'resp_sigil_scan_avx2',
+        chars: [36, 43, 45, 58],
+        byteSet: RESP_SIGIL_SET,
+        perLen: 60,
+        template: Buffer.from('$4\r\n+OK\r\n:42\r\n-ERR\r\n*2\r\n hello world '),
+      },
+      {
+        sid: 12,
+        key: 'K4',
+        name: 'resp_delim_scan_avx2',
+        chars: [10, 13, 32, 36, 42, 58],
+        byteSet: RESP_DELIM_SET,
+        perLen: 60,
+        template: Buffer.from('*2\r\n$3\r\nSET key:1 val\r\n+OK -ERR\r\n'),
+      },
+    ];
+
+    for (const ks of kernelSpecs) {
+      for (const len of respLengths) {
+        for (let t = 0; t < ks.perLen; t++) {
+          let payload;
+          if (t === 0) {
+            payload = Array.from({ length: len }, (_, k) => ks.template[k % ks.template.length]);
+          } else if (t === 1) {
+            payload = Array.from({ length: len }, (_, k) => ks.chars[k % ks.chars.length]);
+          } else if (t === 2) {
+            payload = Array.from({ length: len }, (_, k) =>
+              k % 2 === 0 ? 0x41 + (k % 26) : 0x80 + (k % 120)
+            );
+          } else if (t < 20) {
+            payload = Array.from({ length: len }, () =>
+              rng.nextRange(3) === 0 ? ks.chars[rng.nextRange(ks.chars.length)] : rng.nextByte()
+            );
+          } else {
+            payload = randBytes(len);
+          }
+          const caseIdx = cases.length;
+          addCase(ks.sid, t % 8, payload, 8, BigInt(len), 0n);
+          kernelOracleChecks.push({
+            caseIdx,
+            kernel: ks.key,
+            len,
+            expectedCount: jsByteSetCount(payload, ks.byteSet),
+          });
+        }
       }
     }
 
     const totalCases = cases.length;
-    console.log(`[hw49a-avx2-fuzz] Generated ${totalCases} live silicon differential cases across ${snippetOrder.length} snippets.`);
-    assert.ok(totalCases >= 5000, `Expected >= 5000 cases, got ${totalCases}`);
+    console.log(
+      `[hw50a-avx2-fuzz] Generated ${totalCases} live silicon differential cases across ${snippetOrder.length} snippets (bit7=${vpshufbBit7Checks.length}, lane_iso=${vpshufbLaneIsoChecks.length}, K1/K2/K4=${kernelOracleChecks.length}).`
+    );
+    assert.ok(totalCases >= 6500, `Expected >= 6500 cases, got ${totalCases}`);
 
     const casesTxt = path.join(tmpDir, 'cases.txt');
     fs.writeFileSync(casesTxt, cases.join('\n') + '\n', 'utf8');
@@ -784,13 +1064,35 @@ function main() {
     const silLines = silRes.stdout.trim().split('\n');
     assert.equal(silLines.length, totalCases, 'silicon output line count mismatch');
 
-    // Cross-check JS 1-byte RESP oracle on ALL 1,440 `resp_wire_ctrl_scan_avx2` live silicon runs!
-    let respOracleMismatches = 0;
+    // Cross-check directed vpshufb bit-7 zeroing, 128-bit lane isolation, AND K1/K2/K4 JS oracles!
     let siliconGuardViolations = 0;
     for (const line of silLines) {
       if (!line.startsWith('1 ')) siliconGuardViolations += 1;
     }
-    for (const chk of respOracleChecks) {
+
+    let vpshufbBit7Mismatches = 0;
+    for (const chk of vpshufbBit7Checks) {
+      const parts = silLines[chk.caseIdx].split(' ');
+      const outBytes = hexToBytes(parts[2]);
+      for (let j = 0; j < 32; j++) {
+        if ((chk.idx[j] & 0x80) !== 0 && outBytes[j] !== 0) vpshufbBit7Mismatches += 1;
+        if (outBytes[j] !== chk.expectedOut[j]) vpshufbBit7Mismatches += 1;
+      }
+    }
+
+    let vpshufbLaneIsoMismatches = 0;
+    for (const chk of vpshufbLaneIsoChecks) {
+      const parts = silLines[chk.caseIdx].split(' ');
+      const outBytes = hexToBytes(parts[2]);
+      for (let j = 0; j < 32; j++) {
+        if (outBytes[j] !== chk.expectedOut[j]) vpshufbLaneIsoMismatches += 1;
+      }
+    }
+
+    let respOracleMismatches = 0;
+    const perKernelOracleCounts = { K1: 0, K2: 0, K4: 0 };
+    for (const chk of kernelOracleChecks) {
+      perKernelOracleCounts[chk.kernel] += 1;
       const parts = silLines[chk.caseIdx].split(' ');
       const silRax = BigInt('0x' + parts[1]);
       // Also check out_stats[0] little-endian u64 matches silRax!
@@ -802,9 +1104,11 @@ function main() {
       }
     }
     assert.equal(siliconGuardViolations, 0, `Live silicon guard violations: ${siliconGuardViolations}`);
-    assert.equal(respOracleMismatches, 0, `RESP JS-oracle mismatches: ${respOracleMismatches}`);
+    assert.equal(vpshufbBit7Mismatches, 0, `vpshufb bit-7 zeroing mismatches: ${vpshufbBit7Mismatches}`);
+    assert.equal(vpshufbLaneIsoMismatches, 0, `vpshufb 128-bit lane-isolation mismatches: ${vpshufbLaneIsoMismatches}`);
+    assert.equal(respOracleMismatches, 0, `K1/K2/K4 JS-oracle mismatches: ${respOracleMismatches}`);
     console.log(
-      `[hw49a-avx2-fuzz] Live Zen 5 silicon ran ${totalCases} W^X cases in ${silMs}ms (0 guard violations, ${respOracleChecks.length}/${respOracleChecks.length} RESP oracle match).`
+      `[hw50a-avx2-fuzz] Live Zen 5 silicon ran ${totalCases} W^X cases in ${silMs}ms (0 guard violations, bit7=${vpshufbBit7Checks.length}/${vpshufbBit7Checks.length}, lane_iso=${vpshufbLaneIsoChecks.length}/${vpshufbLaneIsoChecks.length}, K1/K2/K4=${kernelOracleChecks.length}/${kernelOracleChecks.length} oracle match).`
     );
 
     const siliconTxt = path.join(tmpDir, 'silicon.txt');
@@ -857,16 +1161,27 @@ function main() {
     assert.equal(negPassed, negTotal);
 
     const receipt = {
-      schema: 'noble-hw49a-avx2-silicon-fuzz-receipt/v1',
-      milestone: 'GPU-HW-49A',
+      schema: 'noble-hw49a-avx2-silicon-fuzz-receipt/v2',
+      milestone: 'GPU-HW-50A',
       timestamp_utc: new Date().toISOString(),
       cpu_model: getCpuModel(),
       status: 'PASS',
       total_live_silicon_checks: checked,
       mismatches,
       guard_violations: guardViolations,
-      resp_3way_oracle_checks: respOracleChecks.length,
+      vpshufb_bit7_zeroing_checks: {
+        cases: vpshufbBit7Checks.length,
+        mismatches: vpshufbBit7Mismatches,
+        bit7_indices_swept: '0x80..0xFF (all 128 values)',
+      },
+      vpshufb_lane_isolation_checks: {
+        cases: vpshufbLaneIsoChecks.length,
+        mismatches: vpshufbLaneIsoMismatches,
+        index_range_probed: '0x00..0x7F (including bits[6:4] != 0 cross-lane stress)',
+      },
+      resp_3way_oracle_checks: kernelOracleChecks.length,
       resp_3way_oracle_mismatches: respOracleMismatches,
+      per_kernel_3way_oracle_checks: perKernelOracleCounts,
       resp_boundary_lengths_tested: respLengths,
       llvm_objdump_snippets_checked: snippetOrder.length,
       llvm_objdump_instructions_checked: totalDecodedInstrs,
@@ -901,6 +1216,51 @@ function main() {
         lean_axioms: ['propext', 'Classical.choice', 'Quot.sound'],
         library_native_axioms: 0,
       },
+      verified_avx2_kernels: [
+        {
+          id: 'K1',
+          name: 'resp_wire_ctrl_scan_avx2',
+          byte_set: [10, 13, 36, 42, 43, 45, 58],
+          size_bytes: K1_AVX2_HEX.length / 2,
+          text_sha256: crypto.createHash('sha256').update(Buffer.from(K1_AVX2_HEX, 'hex')).digest('hex'),
+          lean_theorems: [
+            'X86_64Avx2Sem.k1_base_avx2_auto_refines',
+            'X86_64Avx2Sem.k1_fast_avx2_auto_refines',
+            'X86_64Avx2Sem.k1_avx2_unbounded_refines',
+          ],
+          lean_tactic: 'avx2_nibble_lut_btv_prove',
+          lean_axioms: ['propext', 'Classical.choice', 'Quot.sound'],
+          library_native_axioms: 0,
+        },
+        {
+          id: 'K2',
+          name: 'resp_sigil_scan_avx2',
+          byte_set: [36, 43, 45, 58],
+          size_bytes: K2_AVX2_HEX.length / 2,
+          text_sha256: crypto.createHash('sha256').update(Buffer.from(K2_AVX2_HEX, 'hex')).digest('hex'),
+          lean_theorems: [
+            'X86_64Avx2Sem.k2_base_avx2_auto_refines',
+            'X86_64Avx2Sem.k2_fast_avx2_auto_refines',
+          ],
+          lean_tactic: 'avx2_nibble_lut_btv_prove',
+          lean_axioms: ['propext', 'Classical.choice', 'Quot.sound'],
+          library_native_axioms: 0,
+        },
+        {
+          id: 'K4',
+          name: 'resp_delim_scan_avx2',
+          byte_set: [10, 13, 32, 36, 42, 58],
+          size_bytes: K4_AVX2_HEX.length / 2,
+          text_sha256: crypto.createHash('sha256').update(Buffer.from(K4_AVX2_HEX, 'hex')).digest('hex'),
+          lean_theorems: [
+            'X86_64Avx2Sem.k4_base_avx2_auto_refines',
+            'X86_64Avx2Sem.k4_fast_avx2_auto_refines',
+          ],
+          lean_tactic: 'avx2_nibble_lut_btv_prove',
+          lean_axioms: ['propext', 'Classical.choice', 'Quot.sound'],
+          library_native_axioms: 0,
+        },
+      ],
       per_snippet_case_counts: perSnippetCounts,
       proof_file_sha256: {
         'NobleMemSem.lean': sha256File(path.join(PROOF_DIR, 'NobleMemSem.lean')),
@@ -918,7 +1278,7 @@ function main() {
 
     fs.mkdirSync(path.dirname(RECEIPT_PATH), { recursive: true });
     fs.writeFileSync(RECEIPT_PATH, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
-    console.log(`[hw49a-avx2-fuzz] PASS! Receipt written to ${RECEIPT_PATH}`);
+    console.log(`[hw50a-avx2-fuzz] PASS! Receipt written to ${RECEIPT_PATH}`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
