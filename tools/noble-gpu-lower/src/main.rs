@@ -43,11 +43,11 @@ use noble_gpu_lower::pcc_elf::{
     DEFAULT_PROOF_DIR,
 };
 use noble_gpu_lower::pcc_mem::{
-    parse_bounds_csv, run_prove_mem_btv, run_verify_mem_pcc, ProveMemBtvArgs, VerifyMemPccArgs,
-    DEFAULT_MEM_FUEL, DEFAULT_MEM_LEAN_TIMEOUT_MS, DEFAULT_MEM_UNROLL,
+    parse_bounds_csv, run_prove_mem_btv, run_verify_mem_pcc, ProofMode, ProveMemBtvArgs,
+    VerifyMemPccArgs, DEFAULT_MEM_FUEL, DEFAULT_MEM_LEAN_TIMEOUT_MS, DEFAULT_MEM_UNROLL,
 };
 use noble_gpu_lower::refinement_store::{
-    run_propagate_hash, run_register_refinement, run_resolve_pinned, PropagateHashArgs,
+    run_propagate_hash, run_register_refinement, run_resolve_pinned, ProofScope, PropagateHashArgs,
     RegisterRefinementArgs, ResolvePinnedArgs, DEFAULT_TARGET_CPU,
 };
 use noble_gpu_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
@@ -1213,6 +1213,19 @@ fn main() {
         let unroll = cli_arg_val(rest, "--unroll").and_then(|s| s.parse::<u32>().ok());
         let assurance_tier = cli_arg_val(rest, "--assurance-tier");
         let pcc_proof_cache_key = cli_arg_val(rest, "--pcc-cache-key");
+        let proof_scope = match cli_arg_val(rest, "--proof-scope") {
+            Some(raw) => match ProofScope::parse_cli(&raw) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => None,
+        };
         let rargs = RegisterRefinementArgs {
             store_path,
             ref_path,
@@ -1223,6 +1236,7 @@ fn main() {
             unroll,
             assurance_tier,
             pcc_proof_cache_key,
+            proof_scope,
         };
         match run_register_refinement(&rargs) {
             Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
@@ -1263,12 +1277,26 @@ fn main() {
             cli_arg_val(rest, "--target-cpu").unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
         let target_triple =
             cli_arg_val(rest, "--target-triple").unwrap_or_else(|| X86_64_TRIPLE.to_string());
+        let call_len = match cli_arg_val(rest, "--call-len") {
+            Some(raw) => match raw.trim().parse::<u64>() {
+                Ok(n) => Some(n),
+                Err(_) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":format!("invalid --call-len `{raw}` (expected non-negative u64)")})
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => None,
+        };
         let pargs = ResolvePinnedArgs {
             store_path,
             ref_hash,
             pin,
             target_cpu,
             target_triple,
+            call_len,
         };
         match run_resolve_pinned(&pargs) {
             Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
@@ -1594,6 +1622,21 @@ fn main() {
             cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
         );
         let out_elf_path = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
+        let proof_mode = match cli_arg_val(rest, "--proof-mode") {
+            Some(raw) => match ProofMode::parse_cli(&raw) {
+                Ok(m) => m,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","proved":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => ProofMode::Bounded,
+        };
+        let cold_verify =
+            cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
         let pargs = ProveMemBtvArgs {
             elf_path,
             ssa_path,
@@ -1605,6 +1648,8 @@ fn main() {
             max_unroll,
             fuel,
             timeout_ms,
+            proof_mode,
+            cold_verify,
         };
         match run_prove_mem_btv(&pargs) {
             Ok(receipt) => {
@@ -1688,6 +1733,21 @@ fn main() {
         let lean_bin = PathBuf::from(
             cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
         );
+        let proof_mode = match cli_arg_val(rest, "--proof-mode") {
+            Some(raw) => match ProofMode::parse_cli(&raw) {
+                Ok(m) => Some(m),
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => None,
+        };
+        let cold_verify =
+            cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
         let vargs = VerifyMemPccArgs {
             elf_path,
             expected_ssa_path,
@@ -1698,6 +1758,8 @@ fn main() {
             max_unroll,
             fuel,
             timeout_ms,
+            proof_mode,
+            cold_verify,
         };
         match run_verify_mem_pcc(&vargs) {
             Ok(receipt) => {

@@ -41,6 +41,116 @@ pub const DEFAULT_PROVER: &str = "alive2";
 pub const DEFAULT_PROVER_VERSION: &str = "21.0";
 pub const DEFAULT_PRECONDITIONS: [&str; 2] = ["--disable-poison-input", "--disable-undef-input"];
 pub const DEFAULT_TARGET_CPU: &str = "native";
+pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN: u64 = (1u64 << 62) - 1;
+
+// ---------------------------------------------------------------------------
+// First-Class Proof Scope (`GPU-HW-48B`)
+// ---------------------------------------------------------------------------
+
+/// Machine-checked domain of validity for a proved refinement or PCC certificate.
+///
+/// Backwards-compatible with legacy records (`proof_scope: None`). When present,
+/// `resolve-pinned --call-len <N>` enforces `admits_call_len(N)` fail-closed with
+/// `E_REFINEMENT_SCOPE_EXCEEDED`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ProofScope {
+    /// Arbitrary-`n` inductive loop-invariant proof valid for every `0 <= n <= max_admissible_len`.
+    Unbounded { max_admissible_len: u64 },
+    /// Bounded-length proof valid ONLY for lengths explicitly listed in `lengths`.
+    Bounded { lengths: Vec<u64> },
+    /// Straight-line / loop-free kernel valid for all inputs.
+    LoopFree,
+}
+
+impl ProofScope {
+    pub fn default_unbounded() -> Self {
+        Self::Unbounded {
+            max_admissible_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+        }
+    }
+
+    pub fn parse_cli(raw: &str) -> Result<Self, RefinementError> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("unbounded") {
+            return Ok(Self::default_unbounded());
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("unbounded:")
+            .or_else(|| trimmed.strip_prefix("UNBOUNDED:"))
+        {
+            let max_admissible_len = rest.trim().parse::<u64>().map_err(|_| {
+                RefinementError::new(
+                    "E_USAGE",
+                    format!("invalid unbounded max length `{rest}` in --proof-scope"),
+                )
+            })?;
+            return Ok(Self::Unbounded { max_admissible_len });
+        }
+        if trimmed.eq_ignore_ascii_case("loop-free") || trimmed.eq_ignore_ascii_case("loop_free") {
+            return Ok(Self::LoopFree);
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("bounded:")
+            .or_else(|| trimmed.strip_prefix("BOUNDED:"))
+        {
+            let mut lengths = Vec::new();
+            for part in rest.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let v = p.parse::<u64>().map_err(|_| {
+                    RefinementError::new(
+                        "E_USAGE",
+                        format!("invalid bounded length `{p}` in --proof-scope"),
+                    )
+                })?;
+                if !lengths.contains(&v) {
+                    lengths.push(v);
+                }
+            }
+            if lengths.is_empty() {
+                return Err(RefinementError::new(
+                    "E_USAGE",
+                    "--proof-scope bounded:<csv> requires at least one length (e.g. bounded:0,1,2,4)",
+                ));
+            }
+            return Ok(Self::Bounded { lengths });
+        }
+        Err(RefinementError::new(
+            "E_USAGE",
+            format!(
+                "invalid --proof-scope `{raw}` (expected `unbounded`, `unbounded:<MAX>`, `bounded:<0,1,2,4>`, or `loop-free`)"
+            ),
+        ))
+    }
+
+    pub fn admits_call_len(&self, call_len: u64) -> bool {
+        match self {
+            ProofScope::Unbounded { max_admissible_len } => call_len <= *max_admissible_len,
+            ProofScope::Bounded { lengths } => lengths.contains(&call_len),
+            ProofScope::LoopFree => true,
+        }
+    }
+
+    pub fn format_relation_op(&self) -> String {
+        match self {
+            ProofScope::Unbounded { max_admissible_len } => {
+                format!("⊑[∀n≤{max_admissible_len}]")
+            }
+            ProofScope::Bounded { lengths } => {
+                let items = lengths
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("⊑[n∈{{{items}}}]")
+            }
+            ProofScope::LoopFree => "⊑[loop-free]".to_string(),
+        }
+    }
+}
 
 const DEFAULT_LLVM21_BIN_DIR: &str = "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin";
 const DEFAULT_ALIVE2_BIN: &str = "/nix/store/cmd2szycwm1v9y3fd5qb9xbyzzjcq18a-compiler-lab-alive2-llvm21-913e1556032ee70a9ebf147b5a0c7e10086b7490/bin/alive-tv";
@@ -119,6 +229,8 @@ pub struct RefinementRecord {
     pub assurance_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcc_proof_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_scope: Option<ProofScope>,
     pub record_blake3: String,
 }
 
@@ -142,6 +254,8 @@ struct UnsignedRefinementRecord<'a> {
     assurance_tier: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pcc_proof_cache_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proof_scope: Option<&'a ProofScope>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -184,6 +298,7 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
         proof_blake3: &rec.proof_blake3,
         assurance_tier: rec.assurance_tier.as_deref(),
         pcc_proof_cache_key: rec.pcc_proof_cache_key.as_deref(),
+        proof_scope: rec.proof_scope.as_ref(),
     };
     let bytes = serde_json::to_vec(&unsigned).unwrap_or_default();
     blake3_domain(REFINEMENT_RECORD_DOMAIN, &bytes)
@@ -330,6 +445,7 @@ pub struct RegisterRefinementArgs {
     pub unroll: Option<u32>,
     pub assurance_tier: Option<String>,
     pub pcc_proof_cache_key: Option<String>,
+    pub proof_scope: Option<ProofScope>,
 }
 
 #[derive(Clone, Debug)]
@@ -339,6 +455,7 @@ pub struct ResolvePinnedArgs {
     pub pin: Option<String>,
     pub target_cpu: String,
     pub target_triple: String,
+    pub call_len: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -719,6 +836,7 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
         "impl_o3_llvm_blake3": impl_o3_llvm_blake3,
         "assurance_tier": args.assurance_tier,
         "pcc_proof_cache_key": args.pcc_proof_cache_key,
+        "proof_scope": args.proof_scope,
         "alive2_stdout": alive_stdout,
     });
     let proof_bytes = serde_json::to_vec(&proof_payload).unwrap_or_default();
@@ -741,6 +859,7 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
         proof_blake3,
         assurance_tier: args.assurance_tier.clone(),
         pcc_proof_cache_key: args.pcc_proof_cache_key.clone(),
+        proof_scope: args.proof_scope.clone(),
         record_blake3: String::new(),
     };
     record.record_blake3 = compute_record_blake3(&record);
@@ -778,6 +897,11 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
     verify_store_integrity(&store)?;
     write_store_atomic(&args.store_path, &store)?;
 
+    let rel_op = record
+        .proof_scope
+        .as_ref()
+        .map(ProofScope::format_relation_op)
+        .unwrap_or_else(|| "⊑".to_string());
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     Ok(json!({
         "status": "ok",
@@ -792,7 +916,8 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
         "impl_lowering_backend": lowered_impl.lowering_backend,
         "target_ref_short": short_hash_tag(&record.target_ref_hash),
         "impl_fast_short": short_hash_tag(&record.impl_fast_hash),
-        "relation": format!("{} ⊑ {}", short_hash_tag(&record.impl_fast_hash), short_hash_tag(&record.target_ref_hash)),
+        "relation": format!("{} {} {}", short_hash_tag(&record.impl_fast_hash), rel_op, short_hash_tag(&record.target_ref_hash)),
+        "proof_scope": record.proof_scope,
         "record": record,
         "elapsed_ms": elapsed_ms,
     }))
@@ -824,6 +949,58 @@ fn check_record_preconditions(rec: &RefinementRecord) -> Result<(), RefinementEr
                 "E_PRECONDITION_MISMATCH",
                 format!("refinement record missing required precondition `{req}`"),
             ));
+        }
+    }
+    Ok(())
+}
+
+fn check_call_len_scope(rec: &RefinementRecord, call_len: Option<u64>) -> Result<(), RefinementError> {
+    let Some(n) = call_len else {
+        return Ok(());
+    };
+    if let Some(scope) = &rec.proof_scope {
+        if !scope.admits_call_len(n) {
+            return Err(RefinementError::new(
+                "E_REFINEMENT_SCOPE_EXCEEDED",
+                format!(
+                    "call length {n} exceeds proved scope {} for `{}` ({} ⊑ {})",
+                    scope.format_relation_op(),
+                    rec.fn_name,
+                    short_hash_tag(&rec.impl_fast_hash),
+                    short_hash_tag(&rec.target_ref_hash)
+                ),
+            )
+            .with_details(json!({
+                "fn_name": rec.fn_name,
+                "call_len": n,
+                "proof_scope": scope,
+                "target_ref_hash": rec.target_ref_hash,
+                "impl_fast_hash": rec.impl_fast_hash,
+            })));
+        }
+        return Ok(());
+    }
+    // Legacy record without explicit `proof_scope`: fail closed if bounded via `--src-unroll=<U>` and `n > U`.
+    for pre in &rec.preconditions {
+        if let Some(raw_u) = pre.strip_prefix("--src-unroll=") {
+            if let Ok(u) = raw_u.parse::<u64>() {
+                if n > u {
+                    return Err(RefinementError::new(
+                        "E_REFINEMENT_SCOPE_EXCEEDED",
+                        format!(
+                            "call length {n} exceeds legacy bounded unroll limit {u} for `{}` (re-prove with ProofScope::Unbounded)",
+                            rec.fn_name
+                        ),
+                    )
+                    .with_details(json!({
+                        "fn_name": rec.fn_name,
+                        "call_len": n,
+                        "legacy_unroll_bound": u,
+                        "target_ref_hash": rec.target_ref_hash,
+                        "impl_fast_hash": rec.impl_fast_hash,
+                    })));
+                }
+            }
         }
     }
     Ok(())
@@ -934,7 +1111,13 @@ pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementE
             ));
         }
         check_record_preconditions(rec)?;
+        check_call_len_scope(rec, args.call_len)?;
 
+        let rel_op = rec
+            .proof_scope
+            .as_ref()
+            .map(ProofScope::format_relation_op)
+            .unwrap_or_else(|| "⊑".to_string());
         return Ok(json!({
             "status": "ok",
             "verified": true,
@@ -945,7 +1128,10 @@ pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementE
             "impl_fast_hash": rec.impl_fast_hash,
             "target_ref_short": short_hash_tag(&rec.target_ref_hash),
             "impl_fast_short": short_hash_tag(&rec.impl_fast_hash),
-            "relation": format!("{} ⊑ {}", short_hash_tag(&rec.impl_fast_hash), short_hash_tag(&rec.target_ref_hash)),
+            "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
+            "proof_scope": rec.proof_scope,
+            "call_len_checked": args.call_len,
+            "scope_admitted": true,
             "record": rec,
         }));
     }
@@ -1016,7 +1202,13 @@ pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementE
 
     let rec = matching_target[0];
     check_record_preconditions(rec)?;
+    check_call_len_scope(rec, args.call_len)?;
 
+    let rel_op = rec
+        .proof_scope
+        .as_ref()
+        .map(ProofScope::format_relation_op)
+        .unwrap_or_else(|| "⊑".to_string());
     Ok(json!({
         "status": "ok",
         "verified": true,
@@ -1027,7 +1219,10 @@ pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementE
         "impl_fast_hash": rec.impl_fast_hash,
         "target_ref_short": short_hash_tag(&rec.target_ref_hash),
         "impl_fast_short": short_hash_tag(&rec.impl_fast_hash),
-        "relation": format!("{} ⊑ {}", short_hash_tag(&rec.impl_fast_hash), short_hash_tag(&rec.target_ref_hash)),
+        "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
+        "proof_scope": rec.proof_scope,
+        "call_len_checked": args.call_len,
+        "scope_admitted": true,
         "record": rec,
     }))
 }
@@ -1435,8 +1630,20 @@ mod tests {
             proof_blake3: "33".repeat(32),
             assurance_tier: None,
             pcc_proof_cache_key: None,
+            proof_scope: None,
             record_blake3: String::new(),
         };
+        rec.record_blake3 = compute_record_blake3(&rec);
+        rec
+    }
+
+    fn sample_scoped_record(
+        ref_h: &str,
+        fast_h: &str,
+        scope: ProofScope,
+    ) -> RefinementRecord {
+        let mut rec = sample_record(ref_h, fast_h, "native");
+        rec.proof_scope = Some(scope);
         rec.record_blake3 = compute_record_blake3(&rec);
         rec
     }
@@ -1469,6 +1676,7 @@ mod tests {
             pin: Some(format!("#{h_fast}")),
             target_cpu: "native".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
+            call_len: None,
         })
         .unwrap();
         assert_eq!(ok["verified"], true);
@@ -1482,6 +1690,7 @@ mod tests {
             pin: Some(h_ref.clone()),
             target_cpu: "native".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
+            call_len: None,
         })
         .unwrap_err();
         assert_eq!(rev_err.code, "E_REFINEMENT_DIRECTION");
@@ -1493,6 +1702,7 @@ mod tests {
             pin: Some(h_fast.clone()),
             target_cpu: "skylake".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
+            call_len: None,
         })
         .unwrap_err();
         assert_eq!(cpu_err.code, "E_TARGET_MISMATCH");
@@ -1509,9 +1719,102 @@ mod tests {
             pin: Some(h_fast),
             target_cpu: "native".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
+            call_len: None,
         })
         .unwrap_err();
         assert_eq!(tamper_err.code, "E_STORE_TAMPERED");
+    }
+
+    #[test]
+    fn proof_scope_enforced_fail_closed_on_resolve_pinned() {
+        let tmp = TempDirGuard::new("noble_scope_unit").unwrap();
+        let h_ref_b = "1".repeat(64);
+        let h_fast_b = "2".repeat(64);
+        let h_ref_u = "3".repeat(64);
+        let h_fast_u = "4".repeat(64);
+
+        let rec_bounded = sample_scoped_record(
+            &h_ref_b,
+            &h_fast_b,
+            ProofScope::Bounded {
+                lengths: vec![0, 1, 2, 4],
+            },
+        );
+        let rec_unbounded = sample_scoped_record(
+            &h_ref_u,
+            &h_fast_u,
+            ProofScope::default_unbounded(),
+        );
+        let store_path = write_sample_store(&tmp.path, vec![rec_bounded, rec_unbounded]);
+
+        // Bounded [0,1,2,4]: lengths 0, 2, 4 MUST pass; 3 and 1_048_576 MUST fail closed!
+        for ok_len in [0u64, 1, 2, 4] {
+            let res = run_resolve_pinned(&ResolvePinnedArgs {
+                store_path: store_path.clone(),
+                ref_hash: h_ref_b.clone(),
+                pin: Some(h_fast_b.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                call_len: Some(ok_len),
+            })
+            .unwrap();
+            assert_eq!(res["verified"], true);
+            assert!(res["relation"].as_str().unwrap().contains("⊑[n∈{0,1,2,4}]"));
+        }
+        for bad_len in [3u64, 5, 1_048_576] {
+            let err = run_resolve_pinned(&ResolvePinnedArgs {
+                store_path: store_path.clone(),
+                ref_hash: h_ref_b.clone(),
+                pin: Some(h_fast_b.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                call_len: Some(bad_len),
+            })
+            .unwrap_err();
+            assert_eq!(err.code, "E_REFINEMENT_SCOPE_EXCEEDED");
+        }
+
+        // Unbounded: 0, 3, 5, 1_048_576 MUST pass; > max_admissible_len MUST fail closed!
+        for ok_len in [0u64, 3, 5, 1_048_576, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN] {
+            let res = run_resolve_pinned(&ResolvePinnedArgs {
+                store_path: store_path.clone(),
+                ref_hash: h_ref_u.clone(),
+                pin: Some(h_fast_u.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                call_len: Some(ok_len),
+            })
+            .unwrap();
+            assert_eq!(res["verified"], true);
+            assert!(res["relation"].as_str().unwrap().contains("⊑[∀n≤"));
+        }
+        let over_err = run_resolve_pinned(&ResolvePinnedArgs {
+            store_path: store_path.clone(),
+            ref_hash: h_ref_u.clone(),
+            pin: Some(h_fast_u.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            call_len: Some(DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN + 1),
+        })
+        .unwrap_err();
+        assert_eq!(over_err.code, "E_REFINEMENT_SCOPE_EXCEEDED");
+
+        // CLI parser roundtrip
+        assert_eq!(
+            ProofScope::parse_cli("unbounded").unwrap(),
+            ProofScope::default_unbounded()
+        );
+        assert_eq!(
+            ProofScope::parse_cli("bounded:0,1,2,4").unwrap(),
+            ProofScope::Bounded {
+                lengths: vec![0, 1, 2, 4]
+            }
+        );
+        assert_eq!(
+            ProofScope::parse_cli("loop-free").unwrap(),
+            ProofScope::LoopFree
+        );
+        assert!(ProofScope::parse_cli("bogus").is_err());
     }
 
     #[test]

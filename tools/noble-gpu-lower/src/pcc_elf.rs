@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read as _;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,6 +52,9 @@ pub const PCC_SEMANTICS_DOMAIN: &str = "noble-pcc-semantics/v2";
 pub const PCC_CACHE_KEY_DOMAIN: &str = "noble-pcc-cache-key/v2";
 pub const PCC_THEOREM_NAME: &str = "noble_btv_sound";
 pub const PCC_AUDIT_MARKER_PREFIX: &str = "NOBLE_PCC_AUDIT_OK:[";
+pub const PCC_AUDIT_NONCE_PREFIX: &str = "NOBLE_PCC_AUDIT_OK:";
+pub const PCC_OLEAN_MANIFEST_SCHEMA: &str = "noble-pcc-olean-manifest/v1";
+pub const PCC_TCB_DISCLOSURE_SCHEMA: &str = "noble-pcc-tcb-disclosure/v1";
 pub const PCC_ASSURANCE_TIER: &str = "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)";
 pub const DEFAULT_LEAN_BIN: &str =
     "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean";
@@ -3106,13 +3109,9 @@ impl LeanSandbox {
         let cwd = root.join("cwd");
         let home = root.join("home");
         let tmp = root.join("tmp");
-        for dir in [&root, &cwd, &home, &tmp] {
-            fs::create_dir_all(dir).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_TEMP_IO",
-                    format!("failed creating isolated sandbox dir {}: {e}", dir.display()),
-                )
-            })?;
+        create_private_dir_0700(&root)?;
+        for dir in [&cwd, &home, &tmp] {
+            create_private_dir_0700(dir)?;
         }
         set_mode(&cwd, 0o500);
         set_mode(&home, 0o500);
@@ -3147,6 +3146,683 @@ impl Drop for LeanSandbox {
     }
 }
 
+// ============================================================================
+// GPU-HW-48B: Shared Hardened Private 0700 BLAKE3 `.olean` Cache,
+// Cryptographic Nonce, Carrier Grammar Sanitizer & TCB Disclosure Helpers
+// ============================================================================
+
+/// Candid Trusted Computing Base (TCB) disclosure embedded in every PCC JSON receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TcbDisclosure {
+    pub schema: String,
+    pub lean_kernel: String,
+    pub bv_decide_native_checker: String,
+    pub isa_semantics_model: String,
+    pub rust_verifier_frontend: String,
+    pub host_wx_execution_harness: String,
+    pub olean_cache_trust_model: String,
+}
+
+pub fn build_mem_tcb_disclosure(
+    lean_version: &str,
+    cold_verify: bool,
+    unbounded: bool,
+) -> TcbDisclosure {
+    TcbDisclosure {
+        schema: PCC_TCB_DISCLOSURE_SCHEMA.to_string(),
+        lean_kernel: format!("{lean_version} kernel typechecker"),
+        bv_decide_native_checker: "Lean 4.35 ofReduceBool native LRAT proof checker + Lean C/LLVM native codegen for bv_decide (audited strictly against exact enumerated theorem and library axioms)".to_string(),
+        isa_semantics_model: if unbounded {
+            "NobleMemSem + X86_64MemSem + X86_64LoopInv x86_64 decoder, ISA semantics, and arbitrary-n inductive loop-invariant soundness lemmas (silicon-fuzzed against host x86_64 CPU)".to_string()
+        } else {
+            "NobleMemSem + X86_64MemSem x86_64 decoder and ISA semantics (silicon-fuzzed against host x86_64 CPU)".to_string()
+        },
+        rust_verifier_frontend: "Pure safe Rust (#![forbid(unsafe_code)]) pcc_mem.rs + pcc_elf.rs loader-view ELF64 parser, strict carrier grammar sanitizer, SSA parser, and nonce-bound Lean audit verifier".to_string(),
+        host_wx_execution_harness: "Zero-dlopen strict W^X mmap(RW) -> INT3-fill -> memcpy -> mprotect(RX) host execution harness".to_string(),
+        olean_cache_trust_model: if cold_verify {
+            "--cold-verify: zero pre-existing .olean reuse; compiled fresh inside ephemeral 0700 directory".to_string()
+        } else {
+            "Private 0700 user-owned directory ($NOBLE_PCC_CACHE_DIR -> $XDG_CACHE_HOME/noble-pcc-olean -> $HOME/.cache/noble-pcc-olean) with atomic publication and mandatory per-file BLAKE3 manifest authentication (fail-closed E_PCC_OLEAN_CACHE_TAMPERED on mismatch)".to_string()
+        },
+    }
+}
+
+/// Cryptographic manifest pinning every cached `.olean` file inside a private `0700` directory.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OleanCacheManifest {
+    pub schema: String,
+    pub lean_version: String,
+    pub source_blake3_closure: String,
+    pub module_olean_blake3: BTreeMap<String, String>,
+}
+
+/// Verified `.olean` directory handle; automatically cleans up ephemeral dirs under `--cold-verify`.
+#[derive(Debug)]
+pub struct AuthenticatedOleanDir {
+    pub path: PathBuf,
+    pub cache_mode: &'static str,
+    ephemeral_cleanup: Option<PathBuf>,
+}
+
+impl Drop for AuthenticatedOleanDir {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.ephemeral_cleanup {
+            set_mode(dir, 0o700);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Returns the current process effective UID using pure safe Rust (`#![forbid(unsafe_code)]`).
+#[cfg(unix)]
+pub fn current_effective_uid() -> Result<u32, PccElfError> {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut parts = rest.split_whitespace();
+                let _real = parts.next();
+                if let Some(euid_str) = parts.next() {
+                    if let Ok(euid) = euid_str.parse::<u32>() {
+                        return Ok(euid);
+                    }
+                }
+            }
+        }
+    }
+    fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .map_err(|e| {
+            PccElfError::new(
+                "E_PCC_CACHE_IO",
+                format!("unable to determine current effective UID: {e}"),
+            )
+        })
+}
+
+#[cfg(not(unix))]
+pub fn current_effective_uid() -> Result<u32, PccElfError> {
+    Ok(0)
+}
+
+/// Generates a fresh 128-bit cryptographic random hex nonce (32 lowercase hex chars)
+/// by reading 16 bytes from `/dev/urandom` in pure safe Rust.
+pub fn generate_audit_nonce_hex() -> Result<String, PccElfError> {
+    let mut raw = [0u8; 16];
+    let mut f = fs::File::open("/dev/urandom").map_err(|e| {
+        PccElfError::new(
+            "E_PCC_ENTROPY_UNAVAILABLE",
+            format!("failed opening /dev/urandom for audit nonce: {e}"),
+        )
+    })?;
+    f.read_exact(&mut raw).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_ENTROPY_UNAVAILABLE",
+            format!("failed reading 16 bytes from /dev/urandom: {e}"),
+        )
+    })?;
+    let mut hex = String::with_capacity(32);
+    for b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn create_private_dir_0700(dir: &Path) -> Result<(), PccElfError> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    match builder.create(dir) {
+        Ok(()) => {
+            set_mode(dir, 0o700);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(PccElfError::new(
+            "E_PCC_CACHE_IO",
+            format!("failed creating private 0700 dir {}: {e}", dir.display()),
+        )),
+    }
+}
+
+/// Verifies `path` is a real directory (NEVER a symlink), owned by `expected_uid`,
+/// with `mode & 0o077 == 0` (`0700` or stricter).
+pub fn verify_private_cache_dir(path: &Path, expected_uid: u32) -> Result<(), PccElfError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_CACHE_IO",
+            format!("failed inspecting cache directory {}: {e}", path.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(PccElfError::new(
+            "E_PCC_CACHE_SYMLINK_FORBIDDEN",
+            format!(
+                "refusing symlinked PCC `.olean` cache directory: {}",
+                path.display()
+            ),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(PccElfError::new(
+            "E_PCC_CACHE_INSECURE_PERMS",
+            format!(
+                "PCC `.olean` cache path is not a regular directory: {}",
+                path.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        if meta.uid() != expected_uid {
+            return Err(PccElfError::new(
+                "E_PCC_CACHE_INSECURE_PERMS",
+                format!(
+                    "PCC `.olean` cache directory {} owned by uid {} (expected current uid {expected_uid})",
+                    path.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+        let mode = meta.mode() & 0o7777;
+        if (mode & 0o077) != 0 {
+            return Err(PccElfError::new(
+                "E_PCC_CACHE_INSECURE_PERMS",
+                format!(
+                    "PCC `.olean` cache directory {} has insecure mode {:04o} (must satisfy mode & 0o077 == 0, e.g. 0700)",
+                    path.display(),
+                    mode
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies `path` is a regular file (NEVER a symlink), owned by `expected_uid`,
+/// with `mode & 0o022 == 0` (not group- or world-writable).
+pub fn verify_private_cache_file(path: &Path, expected_uid: u32) -> Result<(), PccElfError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!("missing or unreadable cached file {}: {e}", path.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(PccElfError::new(
+            "E_PCC_CACHE_SYMLINK_FORBIDDEN",
+            format!("refusing symlinked PCC `.olean` cache file: {}", path.display()),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!("cached `.olean` entry is not a regular file: {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        if meta.uid() != expected_uid {
+            return Err(PccElfError::new(
+                "E_PCC_CACHE_INSECURE_PERMS",
+                format!(
+                    "cached `.olean` file {} owned by uid {} (expected current uid {expected_uid})",
+                    path.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+        let mode = meta.mode() & 0o7777;
+        if (mode & 0o022) != 0 {
+            return Err(PccElfError::new(
+                "E_PCC_CACHE_INSECURE_PERMS",
+                format!(
+                    "cached `.olean` file {} has insecure writable mode {:04o} (must satisfy mode & 0o022 == 0)",
+                    path.display(),
+                    mode
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the private `0700` user-owned `.olean` cache root (NEVER `/tmp`!).
+///
+/// Priority:
+/// 1. `$NOBLE_PCC_CACHE_DIR` (if set and non-empty; verified `0700`, `uid == euid`, not symlink!)
+/// 2. `$XDG_CACHE_HOME/noble-pcc-olean`
+/// 3. `$HOME/.cache/noble-pcc-olean`
+pub fn resolve_private_olean_cache_root() -> Result<PathBuf, PccElfError> {
+    let uid = current_effective_uid()?;
+    let root = if let Some(explicit) = std::env::var_os("NOBLE_PCC_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+    {
+        PathBuf::from(explicit)
+    } else if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(xdg).join("noble-pcc-olean")
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(home).join(".cache").join("noble-pcc-olean")
+    } else {
+        return Err(PccElfError::new(
+            "E_PCC_CACHE_IO",
+            "cannot resolve private 0700 .olean cache dir: set NOBLE_PCC_CACHE_DIR, XDG_CACHE_HOME, or HOME (shared /tmp cache is forbidden)",
+        ));
+    };
+
+    match fs::symlink_metadata(&root) {
+        Ok(_) => {
+            // Existing directory: NEVER silently chmod; fail closed on symlink or bad perms!
+            verify_private_cache_dir(&root, uid)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = root.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    fs::create_dir_all(parent).map_err(|ce| {
+                        PccElfError::new(
+                            "E_PCC_CACHE_IO",
+                            format!(
+                                "failed creating parent dir {} for private .olean cache: {ce}",
+                                parent.display()
+                            ),
+                        )
+                    })?;
+                }
+            }
+            create_private_dir_0700(&root)?;
+            verify_private_cache_dir(&root, uid)?;
+        }
+        Err(e) => {
+            return Err(PccElfError::new(
+                "E_PCC_CACHE_IO",
+                format!("failed inspecting cache root {}: {e}", root.display()),
+            ));
+        }
+    }
+
+    Ok(root)
+}
+
+/// Cryptographically authenticates every `.olean` in `entry_dir` against `manifest.json`
+/// via BLAKE3 + `symlink_metadata` ownership/permission checks. Fails closed with
+/// `E_PCC_OLEAN_CACHE_TAMPERED` on ANY mismatch (never silently rebuilds!).
+pub fn verify_authenticated_olean_entry(
+    entry_dir: &Path,
+    expected_uid: u32,
+    expected_lean_version: &str,
+    expected_source_closure: &str,
+    modules: &[(&str, PathBuf)],
+) -> Result<(), PccElfError> {
+    verify_private_cache_dir(entry_dir, expected_uid)?;
+
+    let manifest_path = entry_dir.join("manifest.json");
+    if fs::symlink_metadata(&manifest_path).is_err() {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!(
+                "missing cryptographic `.olean` cache manifest at {}",
+                manifest_path.display()
+            ),
+        ));
+    }
+    verify_private_cache_file(&manifest_path, expected_uid)?;
+
+    let manifest_raw = fs::read_to_string(&manifest_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!(
+                "failed reading `.olean` cache manifest {}: {e}",
+                manifest_path.display()
+            ),
+        )
+    })?;
+    let manifest: OleanCacheManifest = serde_json::from_str(&manifest_raw).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!(
+                "corrupt `.olean` cache manifest JSON at {}: {e}",
+                manifest_path.display()
+            ),
+        )
+    })?;
+
+    if manifest.schema != PCC_OLEAN_MANIFEST_SCHEMA
+        || manifest.lean_version != expected_lean_version
+        || manifest.source_blake3_closure != expected_source_closure
+        || manifest.module_olean_blake3.len() != modules.len()
+    {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!(
+                "`.olean` cache manifest at {} failed metadata/version/closure authentication",
+                manifest_path.display()
+            ),
+        ));
+    }
+
+    for (mod_name, _) in modules {
+        let Some(expected_hash) = manifest.module_olean_blake3.get(*mod_name) else {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!(
+                    "`.olean` cache manifest missing BLAKE3 digest for module `{mod_name}`"
+                ),
+            ));
+        };
+        let olean_path = entry_dir.join(format!("{mod_name}.olean"));
+        verify_private_cache_file(&olean_path, expected_uid)?;
+        let bytes = fs::read(&olean_path).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("failed reading cached `{mod_name}.olean`: {e}"),
+            )
+        })?;
+        let actual_hash = blake3::hash(&bytes).to_hex().to_string();
+        if actual_hash != *expected_hash {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!(
+                    "cached `{mod_name}.olean` BLAKE3 mismatch (expected {expected_hash}, got {actual_hash}); refusing tampered .olean cache"
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Request parameters for `ensure_authenticated_oleans`.
+pub struct EnsureOleansRequest<'a> {
+    pub cache_prefix: &'a str,
+    pub proof_dir: &'a Path,
+    pub modules: &'a [(&'a str, PathBuf)],
+    pub lean_bin: &'a Path,
+    pub lean_version: &'a str,
+    pub source_blake3_closure: &'a str,
+    pub cold_verify: bool,
+    pub compile_timeout_ms: u64,
+}
+
+/// Compiles and cryptographically authenticates an ordered list of Lean modules into either:
+/// - An ephemeral `0700` directory deleted on drop (`cold_verify == true`, zero cache reuse), OR
+/// - A private `0700` user-owned BLAKE3-authenticated cache with atomic staging publication.
+pub fn ensure_authenticated_oleans(
+    req: &EnsureOleansRequest<'_>,
+) -> Result<AuthenticatedOleanDir, PccElfError> {
+    let EnsureOleansRequest {
+        cache_prefix,
+        proof_dir,
+        modules,
+        lean_bin,
+        lean_version,
+        source_blake3_closure,
+        cold_verify,
+        compile_timeout_ms,
+    } = *req;
+    for (mod_name, src_path) in modules {
+        if !src_path.exists() {
+            return Err(PccElfError::new(
+                "E_PCC_PROOF_LIB_MISSING",
+                format!(
+                    "missing {mod_name}.lean at {}",
+                    src_path.display()
+                ),
+            ));
+        }
+    }
+
+    let uid = current_effective_uid()?;
+    let pid = std::process::id();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nonce = generate_audit_nonce_hex()?;
+
+    let compile_into = |target_dir: &Path| -> Result<(), PccElfError> {
+        let sandbox = LeanSandbox::create("olean")?;
+        let mut module_hashes = BTreeMap::new();
+        for (mod_name, src_path) in modules {
+            let dst_olean = target_dir.join(format!("{mod_name}.olean"));
+            let mut cmd = Command::new(lean_bin);
+            cmd.arg("-R")
+                .arg(proof_dir)
+                .arg("-o")
+                .arg(&dst_olean)
+                .arg(src_path);
+            sandbox.apply_sanitized_env(&mut cmd, lean_bin, Some(target_dir));
+
+            let out = run_command_with_timeout(cmd, compile_timeout_ms, mod_name)?;
+            if !out.success || out.exit_code != Some(0) {
+                let combined = format!("{}{}", out.stdout, out.stderr);
+                return Err(PccElfError::new(
+                    "E_PCC_PROOF_LIB_COMPILE",
+                    format!("failed compiling {mod_name}.lean with pinned Lean: {combined}"),
+                ));
+            }
+            set_mode(&dst_olean, 0o600);
+            verify_private_cache_file(&dst_olean, uid)?;
+            let bytes = fs::read(&dst_olean).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_CACHE_IO",
+                    format!("failed reading newly compiled {mod_name}.olean: {e}"),
+                )
+            })?;
+            let h = blake3::hash(&bytes).to_hex().to_string();
+            module_hashes.insert((*mod_name).to_string(), h);
+        }
+
+        let manifest = OleanCacheManifest {
+            schema: PCC_OLEAN_MANIFEST_SCHEMA.to_string(),
+            lean_version: lean_version.to_string(),
+            source_blake3_closure: source_blake3_closure.to_string(),
+            module_olean_blake3: module_hashes,
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_CACHE_IO",
+                format!("failed serializing .olean cache manifest: {e}"),
+            )
+        })?;
+        let manifest_path = target_dir.join("manifest.json");
+        fs::write(&manifest_path, &manifest_bytes).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_CACHE_IO",
+                format!("failed writing .olean cache manifest: {e}"),
+            )
+        })?;
+        set_mode(&manifest_path, 0o600);
+        Ok(())
+    };
+
+    if cold_verify {
+        let ephemeral = std::env::temp_dir().join(format!(
+            "noble_pcc_cold_{cache_prefix}_{pid}_{seq}_{}",
+            &nonce[..12]
+        ));
+        create_private_dir_0700(&ephemeral)?;
+        verify_private_cache_dir(&ephemeral, uid)?;
+        if let Err(e) = compile_into(&ephemeral) {
+            let _ = fs::remove_dir_all(&ephemeral);
+            return Err(e);
+        }
+        if let Err(e) = verify_authenticated_olean_entry(
+            &ephemeral,
+            uid,
+            lean_version,
+            source_blake3_closure,
+            modules,
+        ) {
+            let _ = fs::remove_dir_all(&ephemeral);
+            return Err(e);
+        }
+        return Ok(AuthenticatedOleanDir {
+            path: ephemeral.clone(),
+            cache_mode: "cold_ephemeral",
+            ephemeral_cleanup: Some(ephemeral),
+        });
+    }
+
+    let cache_root = resolve_private_olean_cache_root()?;
+    let mut key_buf = Vec::new();
+    key_buf.extend_from_slice(lean_version.as_bytes());
+    key_buf.push(0);
+    key_buf.extend_from_slice(cache_prefix.as_bytes());
+    key_buf.push(0);
+    key_buf.extend_from_slice(source_blake3_closure.as_bytes());
+    let key = blake3_domain("noble-pcc-olean-cache/v3", &key_buf);
+    let entry_dir = cache_root.join(format!("{cache_prefix}-{}", &key[..24]));
+
+    match fs::symlink_metadata(&entry_dir) {
+        Ok(_) => {
+            verify_authenticated_olean_entry(
+                &entry_dir,
+                uid,
+                lean_version,
+                source_blake3_closure,
+                modules,
+            )?;
+            return Ok(AuthenticatedOleanDir {
+                path: entry_dir,
+                cache_mode: "private_0700_blake3_authenticated",
+                ephemeral_cleanup: None,
+            });
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(PccElfError::new(
+                "E_PCC_CACHE_IO",
+                format!(
+                    "failed inspecting .olean cache entry {}: {e}",
+                    entry_dir.display()
+                ),
+            ));
+        }
+    }
+
+    // Atomic publication: compile into fresh 0700 staging dir, write manifest, rename into place.
+    let staging_dir = cache_root.join(format!(
+        ".staging-{cache_prefix}-{pid}-{seq}-{}",
+        &nonce[..12]
+    ));
+    create_private_dir_0700(&staging_dir)?;
+    verify_private_cache_dir(&staging_dir, uid)?;
+    if let Err(e) = compile_into(&staging_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(e);
+    }
+
+    if let Err(rename_err) = fs::rename(&staging_dir, &entry_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        if fs::symlink_metadata(&entry_dir).is_err() {
+            return Err(PccElfError::new(
+                "E_PCC_CACHE_IO",
+                format!(
+                    "failed atomically publishing .olean cache entry {}: {rename_err}",
+                    entry_dir.display()
+                ),
+            ));
+        }
+    }
+
+    verify_authenticated_olean_entry(
+        &entry_dir,
+        uid,
+        lean_version,
+        source_blake3_closure,
+        modules,
+    )?;
+
+    Ok(AuthenticatedOleanDir {
+        path: entry_dir,
+        cache_mode: "private_0700_blake3_authenticated",
+        ephemeral_cleanup: None,
+    })
+}
+
+/// Validates strict carrier grammar for function names (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`).
+pub fn validate_carrier_fn_name(fn_name: &str) -> Result<(), PccElfError> {
+    let bytes = fn_name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_CARRIER_SYNTAX",
+            format!(
+                "invalid fn_name `{fn_name}`: length {} must be in 1..=64",
+                bytes.len()
+            ),
+        ));
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_CARRIER_SYNTAX",
+            format!("invalid fn_name `{fn_name}`: must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$"),
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_CARRIER_SYNTAX",
+            format!("invalid fn_name `{fn_name}`: must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates strict carrier grammar for SSA identifiers (`^%[A-Za-z_][A-Za-z0-9_]{0,63}$`).
+pub fn validate_carrier_ssa_ident(ident: &str) -> Result<(), PccElfError> {
+    let Some(rest) = ident.strip_prefix('%') else {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_CARRIER_SYNTAX",
+            format!("invalid SSA identifier `{ident}`: must start with `%`"),
+        ));
+    };
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_CARRIER_SYNTAX",
+            format!(
+                "invalid SSA identifier `{ident}`: name length {} must be in 1..=64",
+                bytes.len()
+            ),
+        ));
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_CARRIER_SYNTAX",
+            format!("invalid SSA identifier `{ident}`: must match ^%[A-Za-z_][A-Za-z0-9_]{{0,63}}$"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates strict lowercase hex byte string (`^([0-9a-f]{2}){1,MAX_PCC_TEXT_BYTES}$`).
+pub fn validate_carrier_hex_bytes(hex: &str, max_bytes: usize) -> Result<(), PccElfError> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || (hex.len() / 2) > max_bytes {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_CARRIER_SYNTAX",
+            format!(
+                "invalid carrier hex bytes length {} (must be non-empty even hex up to {} bytes)",
+                hex.len(),
+                max_bytes
+            ),
+        ));
+    }
+    if !hex
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_CARRIER_SYNTAX",
+            "invalid carrier hex bytes: must contain only lowercase [0-9a-f] digits",
+        ));
+    }
+    Ok(())
+}
+
 fn query_lean_version(lean_bin: &Path) -> Result<String, PccElfError> {
     let sandbox = LeanSandbox::create("ver")?;
     let mut cmd = Command::new(lean_bin);
@@ -3173,86 +3849,28 @@ fn query_lean_version(lean_bin: &Path) -> Result<String, PccElfError> {
     Ok(ver)
 }
 
-/// Compiles `NobleSsaSem.lean` and `X86_64Sem.lean` into a content-addressed `.olean` cache
-/// keyed by `blake3(lean_version || semantics_blake3)` so the git workspace stays spotless
-/// and stale `.olean`s can never be reused.
+/// Compiles `NobleSsaSem.lean` and `X86_64Sem.lean` into a private `0700` BLAKE3-authenticated
+/// `.olean` cache keyed by `blake3(lean_version || semantics_blake3)` (never `/tmp`!).
 fn ensure_proof_dir_oleans(
     proof_dir: &Path,
     lean_bin: &Path,
     lean_version: &str,
     semantics_blake3: &str,
-) -> Result<PathBuf, PccElfError> {
-    let ssa_lean_path = proof_dir.join("NobleSsaSem.lean");
-    let x86_lean_path = proof_dir.join("X86_64Sem.lean");
-    if !ssa_lean_path.exists() || !x86_lean_path.exists() {
-        return Err(PccElfError::new(
-            "E_PCC_PROOF_LIB_MISSING",
-            format!(
-                "missing NobleSsaSem.lean or X86_64Sem.lean in {}",
-                proof_dir.display()
-            ),
-        ));
-    }
-
-    let mut key_buf = Vec::new();
-    key_buf.extend_from_slice(lean_version.as_bytes());
-    key_buf.push(0);
-    key_buf.extend_from_slice(semantics_blake3.as_bytes());
-    let key = blake3_domain("noble-pcc-olean-cache/v2", &key_buf);
-    let cache_dir = std::env::temp_dir().join(format!("noble-pcc-lean-cache-{}", &key[..16]));
-
-    let ssa_olean = cache_dir.join("NobleSsaSem.olean");
-    let x86_olean = cache_dir.join("X86_64Sem.olean");
-    if ssa_olean.exists() && x86_olean.exists() {
-        return Ok(cache_dir);
-    }
-
-    fs::create_dir_all(&cache_dir).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_CACHE_IO",
-            format!("failed creating cache dir {}: {e}", cache_dir.display()),
-        )
-    })?;
-
-    let sandbox = LeanSandbox::create("olean")?;
-    let pid = std::process::id();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-
-    for (mod_name, src_path, dst_olean) in [
-        ("NobleSsaSem", &ssa_lean_path, &ssa_olean),
-        ("X86_64Sem", &x86_lean_path, &x86_olean),
-    ] {
-        if dst_olean.exists() {
-            continue;
-        }
-        let tmp_olean = cache_dir.join(format!("{mod_name}.{pid}.{seq}.olean.tmp"));
-        let mut cmd = Command::new(lean_bin);
-        cmd.arg("-R")
-            .arg(proof_dir)
-            .arg("-o")
-            .arg(&tmp_olean)
-            .arg(src_path);
-        sandbox.apply_sanitized_env(&mut cmd, lean_bin, Some(&cache_dir));
-
-        let out = run_command_with_timeout(cmd, OLEAN_COMPILE_TIMEOUT_MS, mod_name)?;
-        if !out.success || out.exit_code != Some(0) {
-            let _ = fs::remove_file(&tmp_olean);
-            let combined = format!("{}{}", out.stdout, out.stderr);
-            return Err(PccElfError::new(
-                "E_PCC_PROOF_LIB_COMPILE",
-                format!("failed compiling {mod_name}.lean with pinned Lean: {combined}"),
-            ));
-        }
-        fs::rename(&tmp_olean, dst_olean).map_err(|e| {
-            let _ = fs::remove_file(&tmp_olean);
-            PccElfError::new(
-                "E_PCC_CACHE_IO",
-                format!("failed installing {}: {e}", dst_olean.display()),
-            )
-        })?;
-    }
-
-    Ok(cache_dir)
+) -> Result<AuthenticatedOleanDir, PccElfError> {
+    let modules = [
+        ("NobleSsaSem", proof_dir.join("NobleSsaSem.lean")),
+        ("X86_64Sem", proof_dir.join("X86_64Sem.lean")),
+    ];
+    ensure_authenticated_oleans(&EnsureOleansRequest {
+        cache_prefix: "scalar-v2",
+        proof_dir,
+        modules: &modules,
+        lean_bin,
+        lean_version,
+        source_blake3_closure: semantics_blake3,
+        cold_verify: false,
+        compile_timeout_ms: OLEAN_COMPILE_TIMEOUT_MS,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -3285,7 +3903,7 @@ fn run_lean_btv_check(
 
     let mut cmd = Command::new(lean_bin);
     cmd.arg(&tmp_lean);
-    sandbox.apply_sanitized_env(&mut cmd, lean_bin, Some(&olean_dir));
+    sandbox.apply_sanitized_env(&mut cmd, lean_bin, Some(&olean_dir.path));
 
     let out = run_command_with_timeout(cmd, timeout_ms, "lean")?;
     let lean_ms = out.elapsed_ms;

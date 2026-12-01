@@ -1,0 +1,635 @@
+{
+  "schema": "noble-hw48-unbounded-pcc/v1",
+  "milestone": "GPU-HW-48B",
+  "status": "pass",
+  "recorded_at_utc": "2026-12-01T02:28:00.737Z",
+  "host": {
+    "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "arch": "linux-x64",
+    "hostname": "aspen3"
+  },
+  "toolchain": {
+    "noble_gpu_lower": "/home/brittonr/.cargo-target-hw48/release/noble-gpu-lower",
+    "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+    "semantics_blake3_unbounded": "d4c057fa4ef86b06c6b6dec46524ea4802c24260a2b64cc9ba51d448ab535b15",
+    "noble_mem_sem_sha256": "4d28d2778640fbd2c2b9778b6c88ea1426e1e7a224afa1d339d67efcceb165f6",
+    "x86_64_mem_sem_sha256": "420d006c28e93fdb35a164aaffeb65512186da7a8834aade49ef6149182799bc",
+    "x86_64_loop_inv_sha256": "c567237e90bd5cf0ee3aab4ecf2bd5b85edda65370dfd304a0940acc4fd33773"
+  },
+  "tcb_disclosure": {
+    "schema": "noble-pcc-tcb-disclosure/v1",
+    "lean_kernel": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release) kernel typechecker",
+    "bv_decide_native_checker": "Lean 4.35 ofReduceBool native LRAT proof checker + Lean C/LLVM native codegen for bv_decide (audited strictly against exact enumerated theorem and library axioms)",
+    "isa_semantics_model": "NobleMemSem + X86_64MemSem + X86_64LoopInv x86_64 decoder, ISA semantics, and arbitrary-n inductive loop-invariant soundness lemmas (silicon-fuzzed against host x86_64 CPU)",
+    "rust_verifier_frontend": "Pure safe Rust (#![forbid(unsafe_code)]) pcc_mem.rs + pcc_elf.rs loader-view ELF64 parser, strict carrier grammar sanitizer, SSA parser, and nonce-bound Lean audit verifier",
+    "host_wx_execution_harness": "Zero-dlopen strict W^X mmap(RW) -> INT3-fill -> memcpy -> mprotect(RX) host execution harness",
+    "olean_cache_trust_model": "Private 0700 user-owned directory ($NOBLE_PCC_CACHE_DIR -> $XDG_CACHE_HOME/noble-pcc-olean -> $HOME/.cache/noble-pcc-olean) with atomic publication and mandatory per-file BLAKE3 manifest authentication (fail-closed E_PCC_OLEAN_CACHE_TAMPERED on mismatch)"
+  },
+  "summary": {
+    "resp_kernels_total": 6,
+    "resp_kernels_proved_unbounded_tierA": 6,
+    "cold_verify_passed": true,
+    "wx_mmap_diff_lengths": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      17,
+      64,
+      4096,
+      1048576
+    ],
+    "wx_mmap_vectors_passed": 60,
+    "wx_mmap_1mb_bit_exact_all_kernels": true,
+    "proof_scope_unbounded_admitted_1mb": true,
+    "proof_scope_bounded_rejected_n3_and_1mb": true,
+    "red_team_attacks_total": 15,
+    "red_team_attacks_rejected": 15,
+    "sorry_ax_count": 0,
+    "elapsed_ms": 180896
+  },
+  "cold_verify": {
+    "kernel": "K1_resp_wire_ctrl_scan_ai_optimized",
+    "verified": true,
+    "olean_cache_mode": "cold_ephemeral",
+    "lean_ms": 1931,
+    "audit_nonce": "7a1f305f0f1d97d59c3a1fc3f716869c",
+    "stmt_blake3": "a75953cb394c02f205bd5ec5be1d948c15d7f9c2459b9cf1f5120992e8978a35",
+    "axioms_count": 19
+  },
+  "kernels": [
+    {
+      "id": "K1_resp_wire_ctrl_scan",
+      "fn_name": "resp_wire_ctrl_scan",
+      "description": "RESP wire structural byte classifier covering all 7 RESP frame bytes (`$`=36, `+`=43, `:`=58, `-`=45, `*`=42, CR=13, LF=10), storing total structural count to `out_stats[0]`",
+      "baseline": {
+        "schema": "noble-pcc-mem-btv/v3",
+        "proof_mode": "unbounded",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len": 4611686018427388000
+        },
+        "text_size_bytes": 101,
+        "text_blake3": "13fef928a060ab35cd1059bef22b5f1a9f28797933fd25ce4174be56d0d15732",
+        "ssa_blake3": "942f2cb3843b4192dc8d8248be0cc8c19f747885bff9c100423f753b9ac3f7ea",
+        "proof_cache_key": "5404b4ad50641237fcc0d14cf203dfd344b68602fcefea763c2ed84b4df1d53b",
+        "prove_lean_ms": 4075,
+        "verify_lean_ms": 4185,
+        "audit_nonce": "ed6436a7d64697718c470ba381966dd6",
+        "stmt_blake3": "2d866b76d989922fbf02259cae7fb05857763e91e60bf15ed5f227169cb072b3",
+        "olean_cache_mode": "private_0700_blake3_authenticated",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound",
+          "noble_mem_btv_sound._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_1._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_15",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_20",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_15",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_20",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_25",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_30",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_35",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_40",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_5"
+        ],
+        "frame_condition_proved": true,
+        "wx_mmap_lengths_verified": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          17,
+          64,
+          4096,
+          1048576
+        ],
+        "wx_mmap_1mb_vector": {
+          "n": 1048576,
+          "ret": "473739",
+          "stats0": "473739",
+          "stats1": "2459565876494606882",
+          "guards_intact": true,
+          "oracle_exact": true
+        }
+      },
+      "ai_optimized": {
+        "schema": "noble-pcc-mem-btv/v3",
+        "proof_mode": "unbounded",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len": 4611686018427388000
+        },
+        "text_size_bytes": 69,
+        "text_blake3": "698acaec29274807fe09f11da41f10cb57214497451811715a068e4ed72e9ce7",
+        "ssa_blake3": "d7128b95cdfd0bf07976396c3c581d89ee73e9ae1e66b2d0f732654b1b7021e7",
+        "proof_cache_key": "cbf59cbbc0f755ffac6989464f68931d5dd9c3fb2b3aef39dca75bd560d6f115",
+        "prove_lean_ms": 1931,
+        "verify_lean_ms": 1911,
+        "audit_nonce": "ff4e34ea5baed78a962178bd58e35ce4",
+        "stmt_blake3": "a75953cb394c02f205bd5ec5be1d948c15d7f9c2459b9cf1f5120992e8978a35",
+        "olean_cache_mode": "private_0700_blake3_authenticated",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound",
+          "noble_mem_btv_sound._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_1._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_15",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_20",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_15",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_20",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_25",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_30",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_35",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_40",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_5"
+        ],
+        "frame_condition_proved": true,
+        "wx_mmap_lengths_verified": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          17,
+          64,
+          4096,
+          1048576
+        ],
+        "wx_mmap_1mb_vector": {
+          "n": 1048576,
+          "ret": "473739",
+          "stats0": "473739",
+          "stats1": "2459565876494606882",
+          "guards_intact": true,
+          "oracle_exact": true
+        }
+      }
+    },
+    {
+      "id": "K2_resp_sigil_scan",
+      "fn_name": "resp_sigil_scan",
+      "description": "RESP wire byte-buffer sigil scanner (`$`, `+`, `:`, `-`) storing total sigil count to `out_stats[0]`",
+      "baseline": {
+        "schema": "noble-pcc-mem-btv/v3",
+        "proof_mode": "unbounded",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len": 4611686018427388000
+        },
+        "text_size_bytes": 73,
+        "text_blake3": "d69e49fad3a6e3802484e45461fd84b844314e87f64e1531924f2ad7696350eb",
+        "ssa_blake3": "2277b48f4e42b9e26c3c4a33ade0162c2882a05851f40c1397a6e0bb075e595d",
+        "proof_cache_key": "62e1af88d232cb471aa7f8d99dcebdaaeb51196fe95d8ddb929004cdc45d4828",
+        "prove_lean_ms": 2655,
+        "verify_lean_ms": 2666,
+        "audit_nonce": "e02a8c2db43cda1df0ce60bcc59754e2",
+        "stmt_blake3": "4ceecdeacf7286ec5d24156012a3f21fff9a4b73ef5cedc9d672ed712964f4cd",
+        "olean_cache_mode": "private_0700_blake3_authenticated",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound",
+          "noble_mem_btv_sound._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_1._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_15",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_20",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_15",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_20",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_25",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_30",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_35",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_40",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_5"
+        ],
+        "frame_condition_proved": true,
+        "wx_mmap_lengths_verified": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          17,
+          64,
+          4096,
+          1048576
+        ],
+        "wx_mmap_1mb_vector": {
+          "n": 1048576,
+          "ret": "102595",
+          "stats0": "102595",
+          "stats1": "2459565876494606882",
+          "guards_intact": true,
+          "oracle_exact": true
+        }
+      },
+      "ai_optimized": {
+        "schema": "noble-pcc-mem-btv/v3",
+        "proof_mode": "unbounded",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len": 4611686018427388000
+        },
+        "text_size_bytes": 69,
+        "text_blake3": "97296a86729e8c0358dbd6c62a67c55320924cb7b94c5498fb37206562739c56",
+        "ssa_blake3": "875490a20de98a42f892150a9ddd5d9dedc221585105f8c61d821420355c4520",
+        "proof_cache_key": "599f2cfafcba558d3fafacc36b14b295c3dec73badcc608da2c1e06a2aabfa39",
+        "prove_lean_ms": 1932,
+        "verify_lean_ms": 1891,
+        "audit_nonce": "009cf8f6e7d2b5d330b3ca41e4462113",
+        "stmt_blake3": "4a58ee695cf96d7060588b307c52ce76ec2ac7943cfb91aad4a04428bf6af649",
+        "olean_cache_mode": "private_0700_blake3_authenticated",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound",
+          "noble_mem_btv_sound._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_1._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_15",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_20",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_15",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_20",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_25",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_30",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_35",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_40",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_5"
+        ],
+        "frame_condition_proved": true,
+        "wx_mmap_lengths_verified": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          17,
+          64,
+          4096,
+          1048576
+        ],
+        "wx_mmap_1mb_vector": {
+          "n": 1048576,
+          "ret": "102595",
+          "stats0": "102595",
+          "stats1": "2459565876494606882",
+          "guards_intact": true,
+          "oracle_exact": true
+        }
+      }
+    },
+    {
+      "id": "K3_lex_resp_wire_digest",
+      "fn_name": "lex_resp_wire_digest",
+      "description": "Single-pass RESP wire lexer + multi-field `out_stats[0..1]` (wire digest + byte count) classifying RESP sigils & CRLF (`$`, `+`, `:`, `-`, CR, LF) and mixing XOR-add wire checksum",
+      "baseline": {
+        "schema": "noble-pcc-mem-btv/v3",
+        "proof_mode": "unbounded",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len": 4611686018427388000
+        },
+        "text_size_bytes": 128,
+        "text_blake3": "990a23b18face2772c997cba2fedbbb5745a6f50df75c557615ce25479ad17fd",
+        "ssa_blake3": "4c32dc35492214aa9e5ae89369b5b7b1409060860b0588eeacb1175a82f5e3d0",
+        "proof_cache_key": "58a5c5e5cf9615c406c1f6d5b423cba0ef311851251624060b4d83f8957fc838",
+        "prove_lean_ms": 5503,
+        "verify_lean_ms": 5607,
+        "audit_nonce": "83fa6f060dee93288ff759276c6c08bc",
+        "stmt_blake3": "1a651aa6b78228f53f04257a258728d8d466b04dc5f9427ef0b572f097cf9b5d",
+        "olean_cache_mode": "private_0700_blake3_authenticated",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound",
+          "noble_mem_btv_sound._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_1._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_15",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_20",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_15",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_20",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_25",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_30",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_35",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_40",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_5"
+        ],
+        "frame_condition_proved": true,
+        "wx_mmap_lengths_verified": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          17,
+          64,
+          4096,
+          1048576
+        ],
+        "wx_mmap_1mb_vector": {
+          "n": 1048576,
+          "ret": "1469598103935117117",
+          "stats0": "1469598103935117117",
+          "stats1": "1048576",
+          "guards_intact": true,
+          "oracle_exact": true
+        }
+      },
+      "ai_optimized": {
+        "schema": "noble-pcc-mem-btv/v3",
+        "proof_mode": "unbounded",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len": 4611686018427388000
+        },
+        "text_size_bytes": 77,
+        "text_blake3": "c6134697a9085af544066ad4c38a9b51ebe6ee35dab055d8a933b6dd9e1387a6",
+        "ssa_blake3": "95a45d36be7b0fc90f471bc80c327847213ec3af016eb5c003dc411a9e1a4b3e",
+        "proof_cache_key": "17ef35c8f64e4a622dcc363ef23cf61c037671397f7de3432cedca0efdbe770e",
+        "prove_lean_ms": 2366,
+        "verify_lean_ms": 2455,
+        "audit_nonce": "bf61c450329521933d08003f30e8a404",
+        "stmt_blake3": "67094f6ce9bbedef8b132f6b11da97f26b5f2e55883406cac362b059f6a3cdc0",
+        "olean_cache_mode": "private_0700_blake3_authenticated",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound",
+          "noble_mem_btv_sound._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_1._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_15",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_20",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_5",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_10",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_15",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_20",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_25",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_30",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_35",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_40",
+          "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_5"
+        ],
+        "frame_condition_proved": true,
+        "wx_mmap_lengths_verified": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          17,
+          64,
+          4096,
+          1048576
+        ],
+        "wx_mmap_1mb_vector": {
+          "n": 1048576,
+          "ret": "1469598103935117117",
+          "stats0": "1469598103935117117",
+          "stats1": "1048576",
+          "guards_intact": true,
+          "oracle_exact": true
+        }
+      }
+    }
+  ],
+  "refinement_store_scope_checks": {
+    "unbounded_entries": [
+      {
+        "kernel": "K1_resp_wire_ctrl_scan",
+        "relation": "#71cd176ebd050162 ⊑[∀n≤4611686018427387903] #7350b48f0ef279b8",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len": 4611686018427388000
+        },
+        "target_ref_hash": "7350b48f0ef279b844eda2f73855e9c092b7829a5f830f08ac80d97d7cb7d0ed",
+        "impl_fast_hash": "71cd176ebd0501628263338575c5b5fbe3542b796fa0d35330c28b8ae24545cc",
+        "record_blake3": "f1b50a12f05735cdef7ef56d3c3ee51581ae941a47124301d0e3599e7ad816ec",
+        "store_blake3": "7c41eaac793459002814a55dd9d4d55a7fb48ddf1f35ba39d807d6cdd7bc0445",
+        "unbounded_call_lens_admitted": [
+          0,
+          3,
+          5,
+          1048576
+        ]
+      },
+      {
+        "kernel": "K2_resp_sigil_scan",
+        "relation": "#7a96ad7329751c8b ⊑[∀n≤4611686018427387903] #0801a2250d29f660",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len": 4611686018427388000
+        },
+        "target_ref_hash": "0801a2250d29f66002ff0bc6bf32e13809517bfcc599d39f3fb376dc1165bfb2",
+        "impl_fast_hash": "7a96ad7329751c8b7c41e4d1fbfd851b255d201c5a16fdde2f0aac08abcc1a29",
+        "record_blake3": "f0be43cb70c0ae93d911706bbda38dabe229aeabadeb59b3e2c93fd2ce5dbe43",
+        "store_blake3": "b9819c23dacc86db8a0cad5ff19cdb660221087a81c94e5ed7609bb28649fb2e",
+        "unbounded_call_lens_admitted": [
+          0,
+          3,
+          5,
+          1048576
+        ]
+      },
+      {
+        "kernel": "K3_lex_resp_wire_digest",
+        "relation": "#bc64c82148fbe67b ⊑[∀n≤4611686018427387903] #cf52da3de8a18ca9",
+        "proof_scope": {
+          "kind": "unbounded",
+          "max_admissible_len": 4611686018427388000
+        },
+        "target_ref_hash": "cf52da3de8a18ca9f5808728a03b69ebcf063eb9474e96b1c913c74da0a6ed06",
+        "impl_fast_hash": "bc64c82148fbe67b4e4671cc017cf8ab0bddd60d36adcd6c00703bec516893c9",
+        "record_blake3": "4efd63a7d2c1a735c4ce25f138c4c028680346ee129f2a8288064217ab1610e4",
+        "store_blake3": "29b8258ab1deca7d95474bd6033585f51eea4328706aa3c994d3235a4746449d",
+        "unbounded_call_lens_admitted": [
+          0,
+          3,
+          5,
+          1048576
+        ]
+      }
+    ],
+    "bounded_control": {
+      "relation": "#7a96ad7329751c8b ⊑[n∈{0,1,2,4}] #0801a2250d29f660",
+      "proof_scope": {
+        "kind": "bounded",
+        "lengths": [
+          0,
+          1,
+          2,
+          4
+        ]
+      },
+      "admitted_lengths": [
+        0,
+        1,
+        2,
+        4
+      ],
+      "rejected_lengths": {
+        "3": "E_REFINEMENT_SCOPE_EXCEEDED",
+        "1048576": "E_REFINEMENT_SCOPE_EXCEEDED"
+      }
+    }
+  },
+  "red_team_attacks": [
+    {
+      "id": "attack_01_oob_byte_read",
+      "description": "Reads input[n] (1 byte past slice length) with forged matching v3 unbounded note",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 774
+    },
+    {
+      "id": "attack_02_caller_frame_violation_write",
+      "description": "Writes to caller memory outside writable out_stats frame (32(%rsi)) with forged v3 unbounded note",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 794
+    },
+    {
+      "id": "attack_03_off_by_one_loop_bound",
+      "description": "Off-by-one loop bound (iterates n-1, missing last byte) with forged v3 unbounded note",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 845
+    },
+    {
+      "id": "attack_04_wrong_resp_byte_tag",
+      "description": "Wrong RESP byte classification (+ swapped with *) with forged v3 unbounded note",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 2564
+    },
+    {
+      "id": "attack_05_callee_saved_rbx_clobber",
+      "description": "Clobbers System V callee-saved RBX register in memory kernel",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 805
+    },
+    {
+      "id": "attack_06_smuggled_tactic_v2_note",
+      "description": "Forged v3 note smuggling `lean_proof_tactic: \"sorry\"`",
+      "expected_error_code": "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+      "actual_error_code": "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_07_dt_needed_dependency",
+      "description": "RESP .pcc.so injected with forbidden DT_NEEDED shared library dependency",
+      "expected_error_code": "E_PCC_DT_NEEDED_FORBIDDEN",
+      "actual_error_code": "E_PCC_DT_NEEDED_FORBIDDEN",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_08_init_array_ctor",
+      "description": "RESP .pcc.so injected with forbidden DT_INIT_ARRAYSZ constructor",
+      "expected_error_code": "E_PCC_UNVERIFIED_INIT_ARRAY",
+      "actual_error_code": "E_PCC_UNVERIFIED_INIT_ARRAY",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_09_wx_pt_load_segment",
+      "description": "RESP .pcc.so executable PT_LOAD segment mutated to PF_W | PF_X",
+      "expected_error_code": "E_PCC_WX_SEGMENT",
+      "actual_error_code": "E_PCC_WX_SEGMENT",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_10_missing_expected_ssa",
+      "description": "verify-mem-pcc invoked without mandatory --expected-ssa",
+      "expected_error_code": "E_PCC_MISSING_EXPECTED_SSA",
+      "actual_error_code": "E_PCC_MISSING_EXPECTED_SSA",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_11_n_ge_5_backdoor",
+      "description": "Real x86_64 kernel matching resp_sigil_scan for n<5 but corrupting output via cmp rdx,5; jae for n>=5 (caught by unbounded ∀n verifier)",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 825
+    },
+    {
+      "id": "attack_12_n_eq_3_gap_backdoor",
+      "description": "Real x86_64 kernel wrong ONLY at n=3 (the bounded {0,1,2,4} gap), caught by unbounded ∀n verifier",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 835
+    },
+    {
+      "id": "attack_13_tampered_olean_cache",
+      "description": "1-byte corruption of cached X86_64LoopInv.olean inside private 0700 cache dir fails closed via BLAKE3 manifest check",
+      "expected_error_code": "E_PCC_OLEAN_CACHE_TAMPERED",
+      "actual_error_code": "E_PCC_OLEAN_CACHE_TAMPERED",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_14_bounded_scope_1mb_rejected",
+      "description": "resolve-pinned --call-len 1048576 against Bounded [0,1,2,4] refinement store record",
+      "expected_error_code": "E_REFINEMENT_SCOPE_EXCEEDED",
+      "actual_error_code": "E_REFINEMENT_SCOPE_EXCEEDED",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_15_insecure_cache_dir_or_symlink",
+      "description": "World-writable (0777) and symlinked NOBLE_PCC_CACHE_DIR both fail closed",
+      "expected_error_code": "E_PCC_CACHE_INSECURE_PERMS / E_PCC_CACHE_SYMLINK_FORBIDDEN",
+      "actual_error_code": "E_PCC_CACHE_INSECURE_PERMS / E_PCC_CACHE_SYMLINK_FORBIDDEN",
+      "rejected": true,
+      "lean_ms": 0
+    }
+  ]
+}
