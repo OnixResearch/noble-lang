@@ -59,8 +59,8 @@ use noble_gpu_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_gpu_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
 use noble_gpu_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
 use noble_gpu_lower::unikernel::{
-    run_build_unikernel, BuildUnikernelArgs, UnikernelDiagnosticMode, DEFAULT_CLANG_BIN,
-    DEFAULT_K1_FN, DEFAULT_K5_FN, DEFAULT_LLD_BIN,
+    run_build_unikernel, BuildUnikernelArgs, UnikernelDiagnosticMode, UnikernelMode,
+    DEFAULT_CLANG_BIN, DEFAULT_K1_FN, DEFAULT_K5_FN, DEFAULT_LLD_BIN,
 };
 use noble_gpu_lower::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
 use serde::Deserialize;
@@ -2179,7 +2179,7 @@ fn main() {
             _ => {
                 println!(
                     "{}",
-                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k1-pcc <PATH> --k1-expected-blake3 <HEX> --k5-pcc <PATH> --k5-expected-blake3 <HEX> --output <PATH> [--diagnostic-mode <normal|wx-write-fault|guard-read-fault|tamper-rx-hash>] [--clang <PATH>] [--lld <PATH>]"})
+                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k1-pcc <PATH> --k1-expected-blake3 <HEX> --k5-pcc <PATH> --k5-expected-blake3 <HEX> --output <PATH> [--mode <selftest|resp-server>] [--diagnostic-mode <normal|wx-write-fault|guard-read-fault|tamper-rx-hash>] [--clang <PATH>] [--lld <PATH>]"})
                 );
                 std::process::exit(2);
             }
@@ -2228,6 +2228,19 @@ fn main() {
             cli_arg_val(rest, "--k1-fn").unwrap_or_else(|| DEFAULT_K1_FN.to_string());
         let k5_fn_name =
             cli_arg_val(rest, "--k5-fn").unwrap_or_else(|| DEFAULT_K5_FN.to_string());
+        let mode = match cli_arg_val(rest, "--mode") {
+            Some(raw) => match UnikernelMode::parse_cli(&raw) {
+                Ok(m) => m,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => UnikernelMode::SelfTest,
+        };
         let diagnostic_mode = match cli_arg_val(rest, "--diagnostic-mode") {
             Some(raw) => match UnikernelDiagnosticMode::parse_cli(&raw) {
                 Ok(m) => m,
@@ -2259,6 +2272,7 @@ fn main() {
             k5_expected_blake3,
             k5_fn_name,
             output_path,
+            mode,
             diagnostic_mode,
             clang_bin,
             lld_bin,

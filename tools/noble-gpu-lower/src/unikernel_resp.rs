@@ -1248,10 +1248,12 @@ mod tests {
 
         let clang = find_clang();
         let out = Command::new(&clang)
+            .env("NIX_HARDENING_ENABLE", "")
             .args([
                 "-std=c11",
                 "-ffreestanding",
                 "-nostdlib",
+                "-fno-stack-protector",
                 "-mno-red-zone",
                 "-Wall",
                 "-Wextra",

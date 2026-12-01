@@ -36,6 +36,8 @@ use crate::pcc_mem::{
     read_mem_pcc_note_from_elf, validate_mem_proof_note_carrier, NoblePccMemProofNote,
     PCC_MEM_PROOF_SCHEMA_V3,
 };
+use crate::unikernel_net::{UNIKERNEL_NET_C, UNIKERNEL_NET_H};
+use crate::unikernel_resp::{UNIKERNEL_RESP_C, UNIKERNEL_RESP_H};
 
 pub const DEFAULT_CLANG_BIN: &str =
     "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
@@ -46,6 +48,7 @@ pub const DEFAULT_K1_FN: &str = "resp_wire_ctrl_scan";
 pub const DEFAULT_K5_FN: &str = "utf8_high_ascii_scan";
 
 pub const UNIKERNEL_MAX_ELF_BYTES: usize = 65_536;
+pub const UNIKERNEL_RESP_MAX_ELF_BYTES: usize = 81_920;
 pub const UNIKERNEL_VERIFIED_SLOT_BYTES: usize = 2_048;
 pub const UNIKERNEL_VERIFIED_PAGE_BYTES: usize = 4_096;
 pub const XEN_ELFNOTE_PHYS32_ENTRY: u32 = 18;
@@ -108,6 +111,48 @@ impl UnikernelDiagnosticMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnikernelMode {
+    #[default]
+    SelfTest,
+    RespServer,
+}
+
+impl UnikernelMode {
+    pub fn parse_cli(raw: &str) -> Result<Self, PccElfError> {
+        match raw.trim() {
+            "selftest" => Ok(Self::SelfTest),
+            "resp-server" => Ok(Self::RespServer),
+            other => Err(PccElfError::new(
+                "E_UNIKERNEL_USAGE",
+                format!("unsupported --mode `{other}` (expected selftest|resp-server)"),
+            )),
+        }
+    }
+
+    pub const fn as_c_enum_int(self) -> u32 {
+        match self {
+            Self::SelfTest => 0,
+            Self::RespServer => 1,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SelfTest => "selftest",
+            Self::RespServer => "resp-server",
+        }
+    }
+
+    pub const fn max_elf_bytes(self) -> usize {
+        match self {
+            Self::SelfTest => UNIKERNEL_MAX_ELF_BYTES,
+            Self::RespServer => UNIKERNEL_RESP_MAX_ELF_BYTES,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BuildUnikernelArgs {
     pub k1_pcc_path: PathBuf,
@@ -117,6 +162,7 @@ pub struct BuildUnikernelArgs {
     pub k5_expected_blake3: String,
     pub k5_fn_name: String,
     pub output_path: PathBuf,
+    pub mode: UnikernelMode,
     pub diagnostic_mode: UnikernelDiagnosticMode,
     pub clang_bin: PathBuf,
     pub lld_bin: PathBuf,
@@ -170,6 +216,7 @@ pub struct BuildUnikernelReceipt {
     pub status: String,
     pub built: bool,
     pub schema: String,
+    pub mode: String,
     pub diagnostic_mode: String,
     pub output_path: String,
     pub k1_fn_name: String,
@@ -398,13 +445,29 @@ pub fn validate_pvh_unikernel_elf(
     expected_k5: Option<&[u8]>,
     diagnostic_mode: UnikernelDiagnosticMode,
 ) -> Result<UnikernelElfAudit, PccElfError> {
-    if elf_bytes.len() >= UNIKERNEL_MAX_ELF_BYTES {
+    validate_pvh_unikernel_elf_with_limit(
+        elf_bytes,
+        expected_k1,
+        expected_k5,
+        diagnostic_mode,
+        UNIKERNEL_MAX_ELF_BYTES,
+    )
+}
+
+pub fn validate_pvh_unikernel_elf_with_limit(
+    elf_bytes: &[u8],
+    expected_k1: Option<&[u8]>,
+    expected_k5: Option<&[u8]>,
+    diagnostic_mode: UnikernelDiagnosticMode,
+    max_elf_bytes: usize,
+) -> Result<UnikernelElfAudit, PccElfError> {
+    if elf_bytes.len() >= max_elf_bytes {
         return Err(PccElfError::new(
             "E_UNIKERNEL_TOO_LARGE",
             format!(
                 "unikernel ELF size {} bytes exceeds strict < {} byte budget",
                 elf_bytes.len(),
-                UNIKERNEL_MAX_ELF_BYTES
+                max_elf_bytes
             ),
         ));
     }
@@ -820,6 +883,7 @@ noble_k5_verified_rx:
 fn generate_config_header(
     k1: &VerifiedKernelPayload,
     k5: &VerifiedKernelPayload,
+    mode: UnikernelMode,
     diagnostic_mode: UnikernelDiagnosticMode,
 ) -> Result<String, PccElfError> {
     let k1_b3 = hex_to_32_bytes(&k1.text_blake3)?;
@@ -829,6 +893,10 @@ fn generate_config_header(
 #define NOBLE_UNIKERNEL_CONFIG_H
 
 #include <stdint.h>
+
+#define NOBLE_MODE_SELFTEST         0u
+#define NOBLE_MODE_RESP_SERVER      1u
+#define NOBLE_UNIKERNEL_MODE        {mode_int}u
 
 #define NOBLE_DIAG_NORMAL           0u
 #define NOBLE_DIAG_WX_WRITE_FAULT   1u
@@ -848,6 +916,7 @@ static const uint8_t NOBLE_K5_EXPECTED_BLAKE3[32] = {{ {k5_b3_arr} }};
 
 #endif
 "#,
+        mode_int = mode.as_c_enum_int(),
         diag_mode = diagnostic_mode.as_c_enum_int(),
         k1_len = k1.text_bytes.len(),
         k5_len = k5.text_bytes.len(),
@@ -950,7 +1019,7 @@ _pvh_start:
   xorl %eax, %eax
   rep stosl
 
-  /* Build temporary 2 MB identity boot page tables covering 0..16 MB (8 x 2 MB PDEs).
+  /* Build temporary 2 MB identity boot page tables covering 0..32 MB (16 x 2 MB PDEs).
    * noble_unikernel_main immediately replaces these with strict 4 KB hardware W^X + P=0 guard page tables! */
   movl $boot_pdpt, %eax
   orl  $0x03, %eax
@@ -970,7 +1039,7 @@ _pvh_start:
   movl $0, 4(%edi)
   addl $8, %edi
   incl %ecx
-  cmpl $8, %ecx
+  cmpl $16, %ecx
   jb 1b
 
   /* Load temporary CR3 */
@@ -1123,7 +1192,7 @@ wx_pd:
   .space 4096
 .globl wx_pts
 wx_pts:
-  .space 8 * 4096          /* 8 page tables = 4096 x 4 KB = 16 MB fine-grained 4 KB mapping */
+  .space 16 * 4096         /* 16 page tables = 8192 x 4 KB = 32 MB fine-grained 4 KB mapping */
 
 /* Contiguous page-aligned guarded 1 MB input, 4 KB output, and 64 KB Ring-0 stack arenas (0 bytes on disk!).
  * Stack is separated from output/input by >= 64 KB unmapped padding so [live_rsp - 64KB, live_rsp + 64KB)
@@ -1167,6 +1236,10 @@ const UNIKERNEL_MAIN_C: &str = r#"/* Noble Bare-Metal x86_64 PVH Unikernel (Zero
 #include <stddef.h>
 #include <stdint.h>
 #include "unikernel_config.h"
+#if NOBLE_UNIKERNEL_MODE == NOBLE_MODE_RESP_SERVER
+#include "unikernel_net.h"
+#include "unikernel_resp.h"
+#endif
 
 /* Linker symbols */
 extern uint8_t __text_start[];
@@ -1182,10 +1255,12 @@ extern uint8_t __bss_end[];
 extern uint8_t noble_k1_verified_rx[];
 extern uint8_t noble_k5_verified_rx[];
 
+#define NOBLE_WX_PT_COUNT 16u
+
 extern uint64_t wx_pml4[512];
 extern uint64_t wx_pdpt[512];
 extern uint64_t wx_pd[512];
-extern uint64_t wx_pts[8][512];
+extern uint64_t wx_pts[NOBLE_WX_PT_COUNT][512];
 
 extern uint8_t stack_sep_pad[65536];
 extern uint8_t stack_guard_lo[4096];
@@ -1270,6 +1345,7 @@ static void com1_put_u64(uint64_t v) {
   while (n > 0) com1_putc(buf[--n]);
 }
 
+#if NOBLE_UNIKERNEL_MODE == NOBLE_MODE_SELFTEST
 static void com1_put_i64(int64_t v) {
   if (v < 0) {
     com1_putc('-');
@@ -1278,6 +1354,7 @@ static void com1_put_i64(int64_t v) {
     com1_put_u64((uint64_t)v);
   }
 }
+#endif
 
 static void com1_put_hex64(uint64_t v) {
   static const char HEX[] = "0123456789abcdef";
@@ -1299,6 +1376,17 @@ static void com1_put_hex_bytes(const uint8_t *b, size_t n) {
     com1_putc(HEX[b[i] & 0xFu]);
   }
 }
+
+#if NOBLE_UNIKERNEL_MODE == NOBLE_MODE_RESP_SERVER
+static void com1_put_mac(const uint8_t mac[6]) {
+  static const char HEX[] = "0123456789abcdef";
+  for (size_t i = 0; i < 6u; i++) {
+    if (i > 0u) com1_putc(':');
+    com1_putc(HEX[(mac[i] >> 4) & 0xFu]);
+    com1_putc(HEX[mac[i] & 0xFu]);
+  }
+}
+#endif
 
 /* ---- Control Registers, MSRs, CPUID, XCR0, RDTSC ---- */
 static inline uint64_t read_cr0(void) {
@@ -1560,7 +1648,7 @@ void noble_exception_handler(uint64_t vector, uint64_t err_code, uint64_t rip, u
   vm_poweroff();
 }
 
-/* ---- Strict 4-Level 4 KB Hardware W^X + P=0 Guard Page Tables (0..16 MB) ---- */
+/* ---- Strict 4-Level 4 KB Hardware W^X + P=0 Guard Page Tables (0..32 MB) ---- */
 #define PTE_P   (1ULL << 0)
 #define PTE_RW  (1ULL << 1)
 #define PTE_NX  (1ULL << 63)
@@ -1572,6 +1660,16 @@ static void setup_strict_wx_4kb_pagetables(void) {
   uint64_t ro_hi     = (uint64_t)(uintptr_t)__rodata_end;
   uint64_t rw_lo     = (uint64_t)(uintptr_t)__data_start;
   uint64_t rw_hi     = (uint64_t)(uintptr_t)__bss_end;
+
+  const uint64_t max_mapped = (uint64_t)NOBLE_WX_PT_COUNT * 512ULL * 4096ULL;
+  if (rw_hi > max_mapped) {
+    com1_puts("\n{\"event\":\"PAGETABLE_RANGE_EXCEEDED\",\"bss_end\":\"");
+    com1_put_hex64(rw_hi);
+    com1_puts("\",\"max_mapped\":\"");
+    com1_put_hex64(max_mapped);
+    com1_puts("\"}\n");
+    vm_poweroff();
+  }
 
   uint64_t g_sep_lo   = (uint64_t)(uintptr_t)stack_sep_pad;
   uint64_t g_sep_hi   = g_sep_lo + 65536ULL;
@@ -1587,7 +1685,7 @@ static void setup_strict_wx_4kb_pagetables(void) {
     wx_pd[i]   = 0ULL;
   }
 
-  for (size_t tbl = 0; tbl < 8; tbl++) {
+  for (size_t tbl = 0; tbl < NOBLE_WX_PT_COUNT; tbl++) {
     for (size_t ent = 0; ent < 512; ent++) {
       uint64_t addr = ((uint64_t)tbl * 512ULL + (uint64_t)ent) * 4096ULL;
       uint64_t pte = 0ULL;
@@ -1802,6 +1900,7 @@ static int b3_ct_equal(const uint8_t a[32], const uint8_t b[32]) {
   return diff == 0u;
 }
 
+#if NOBLE_UNIKERNEL_MODE == NOBLE_MODE_SELFTEST
 /* ---- Deterministic Workload Fillers (Exact Match with milestone-51 JS Oracle) ---- */
 static void fill_resp_buf(uint8_t *dst, size_t n) {
   static const char *const pats[6] = {
@@ -1897,6 +1996,7 @@ static int noble_ring0_checked_call(
   *ret_out = ret;
   return 1;
 }
+#endif /* NOBLE_UNIKERNEL_MODE == NOBLE_MODE_SELFTEST */
 
 /* ---- Main Ring-0 Bare-Metal Entry ---- */
 void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
@@ -2004,6 +2104,61 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
     vm_poweroff();
   }
 
+#if NOBLE_UNIKERNEL_MODE == NOBLE_MODE_RESP_SERVER
+  /* 5. Live Bare-Metal VirtIO-Net TCP RESP2 Server (invoking nanoda-verified AVX-512 K1 on every RX chunk!) */
+  noble_resp_engine_init((noble_k1_scan_fn)(uintptr_t)noble_k1_verified_rx);
+  noble_net_register_global_close_cb(noble_resp_on_close);
+
+  uint8_t mac[6];
+  k_memset(mac, 0, sizeof(mac));
+  int net_rc = noble_virtio_net_init(mac, com1_puts);
+  if (net_rc != 0) {
+    com1_puts("\n{\"event\":\"VIRTIO_NET_INIT_FAILED\",\"rc\":");
+    com1_put_u64((uint64_t)(net_rc < 0 ? -net_rc : net_rc));
+    com1_puts("}\n");
+    vm_poweroff();
+  }
+
+  uint64_t boot_cycles = read_rdtsc_serialized() - boot_tsc_start;
+  com1_puts("\nNOBLE_RESP_READY:{\"mac\":\"");
+  com1_put_mac(mac);
+  com1_puts("\",\"ip\":\"10.0.2.15\",\"port\":6379,\"k1_rx_blake3\":\"");
+  com1_put_hex_bytes(actual_k1_b3, 32u);
+  com1_puts("\",\"cr0_wp\":"); com1_put_u64((final_cr0 >> 16) & 1ULL);
+  com1_puts(",\"efer_nxe\":"); com1_put_u64((final_efer >> 11) & 1ULL);
+  com1_puts(",\"xcr0\":\""); com1_put_hex64(xcr0);
+  com1_puts("\",\"wx_4kb_pagetables\":true,\"boot_cycles\":");
+  com1_put_u64(boot_cycles);
+  com1_puts("}\n");
+  com1_flush();
+
+  noble_net_config_t net_cfg;
+  net_cfg.guest_ip_be   = 0x0F02000Au; /* 10.0.2.15 in network byte order */
+  net_cfg.gateway_ip_be = 0x0202000Au; /* 10.0.2.2  in network byte order */
+  net_cfg.listen_port   = 6379u;
+  net_cfg.on_rx         = noble_resp_on_rx;
+  net_cfg.log_fn        = com1_puts;
+  int serve_rc = noble_net_serve_loop(&net_cfg);
+
+  noble_resp_stats_t rstats;
+  k_memset(&rstats, 0, sizeof(rstats));
+  noble_resp_get_stats(&rstats);
+
+  com1_puts("\nNOBLE_RESP_SHUTDOWN:{\"serve_rc\":");
+  com1_put_u64((uint64_t)(serve_rc < 0 ? -serve_rc : serve_rc));
+  com1_puts(",\"k1_calls\":"); com1_put_u64(rstats.k1_calls);
+  com1_puts(",\"k1_ctrl_bytes\":"); com1_put_u64(rstats.k1_ctrl_bytes);
+  com1_puts(",\"rx_bytes\":"); com1_put_u64(rstats.rx_bytes);
+  com1_puts(",\"cmds_served\":"); com1_put_u64(rstats.cmds_served);
+  com1_puts(",\"live_keys\":"); com1_put_u64(rstats.live_keys);
+  com1_puts(",\"k1_fast_skips\":"); com1_put_u64(rstats.k1_fast_skips);
+  com1_puts(",\"k1_precond_rejects\":"); com1_put_u64(rstats.k1_precond_rejects);
+  com1_puts(",\"slab_compactions\":"); com1_put_u64(rstats.slab_compactions);
+  com1_puts(",\"table_rehashes\":"); com1_put_u64(rstats.table_rehashes);
+  com1_puts("}\n");
+
+  vm_poweroff();
+#else
   /* 5. Live Bare-Metal Ring-0 Execution: 12 Page-Boundary P=0 Guard Tests for K1 & K5 */
   static const size_t BOUNDARY_LENGTHS[12] = {
     0u, 1u, 7u, 31u, 32u, 63u, 64u, 65u, 127u, 128u, 129u, 4096u
@@ -2141,6 +2296,7 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
   com1_puts("}\n");
 
   vm_poweroff();
+#endif
 }
 "#;
 
@@ -2245,7 +2401,7 @@ pub fn run_build_unikernel(
         })?;
         std::fs::write(
             &cfg_h,
-            generate_config_header(&k1, &k5, args.diagnostic_mode)?,
+            generate_config_header(&k1, &k5, args.mode, args.diagnostic_mode)?,
         )
         .map_err(|e| {
             PccElfError::new(
@@ -2263,13 +2419,51 @@ pub fn run_build_unikernel(
             PccElfError::new("E_UNIKERNEL_BUILD_FAILED", format!("write linker.ld: {e}"))
         })?;
 
+        let net_h = build_dir.join("unikernel_net.h");
+        let net_c = build_dir.join("unikernel_net.c");
+        let net_o = build_dir.join("unikernel_net.o");
+        let resp_h = build_dir.join("unikernel_resp.h");
+        let resp_c = build_dir.join("unikernel_resp.c");
+        let resp_o = build_dir.join("unikernel_resp.o");
+
+        if args.mode == UnikernelMode::RespServer {
+            std::fs::write(&net_h, UNIKERNEL_NET_H).map_err(|e| {
+                PccElfError::new(
+                    "E_UNIKERNEL_BUILD_FAILED",
+                    format!("write unikernel_net.h: {e}"),
+                )
+            })?;
+            std::fs::write(&net_c, UNIKERNEL_NET_C).map_err(|e| {
+                PccElfError::new(
+                    "E_UNIKERNEL_BUILD_FAILED",
+                    format!("write unikernel_net.c: {e}"),
+                )
+            })?;
+            std::fs::write(&resp_h, UNIKERNEL_RESP_H).map_err(|e| {
+                PccElfError::new(
+                    "E_UNIKERNEL_BUILD_FAILED",
+                    format!("write unikernel_resp.h: {e}"),
+                )
+            })?;
+            std::fs::write(&resp_c, UNIKERNEL_RESP_C).map_err(|e| {
+                PccElfError::new(
+                    "E_UNIKERNEL_BUILD_FAILED",
+                    format!("write unikernel_resp.c: {e}"),
+                )
+            })?;
+        }
+
         let boot_s_str = boot_s.to_string_lossy().to_string();
         let payload_s_str = payload_s.to_string_lossy().to_string();
         let main_c_str = main_c.to_string_lossy().to_string();
+        let net_c_str = net_c.to_string_lossy().to_string();
+        let resp_c_str = resp_c.to_string_lossy().to_string();
         let build_dir_str = build_dir.to_string_lossy().to_string();
         let boot_o_str = boot_o.to_string_lossy().to_string();
         let payload_o_str = payload_o.to_string_lossy().to_string();
         let main_o_str = main_o.to_string_lossy().to_string();
+        let net_o_str = net_o.to_string_lossy().to_string();
+        let resp_o_str = resp_o.to_string_lossy().to_string();
         let linker_ld_str = linker_ld.to_string_lossy().to_string();
         let out_elf_tmp_str = out_elf_tmp.to_string_lossy().to_string();
 
@@ -2307,62 +2501,73 @@ pub fn run_build_unikernel(
             "clang(verified_payload.S)",
         )?;
 
+        let freestanding_c_flags = [
+            "-O2",
+            "-std=c11",
+            "-ffreestanding",
+            "-nostdlib",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-fno-unwind-tables",
+            "-U_FORTIFY_SOURCE",
+            "-fno-pic",
+            "-fno-pie",
+            "-mcmodel=small",
+            "-mno-red-zone",
+            "-mno-mmx",
+            "-mno-sse",
+            "-mno-sse2",
+            "-mno-avx",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-unused-command-line-argument",
+            "-I",
+            &build_dir_str,
+            "-c",
+        ];
+
         // Compile unikernel.c (strict Ring-0 freestanding: no red-zone, no SSE/AVX in C harness)
-        run_tool(
-            &args.clang_bin,
-            &[
-                "-O2",
-                "-std=c11",
-                "-ffreestanding",
-                "-nostdlib",
-                "-fno-builtin",
-                "-fno-stack-protector",
-                "-fno-asynchronous-unwind-tables",
-                "-fno-unwind-tables",
-                "-U_FORTIFY_SOURCE",
-                "-fno-pic",
-                "-fno-pie",
-                "-mcmodel=small",
-                "-mno-red-zone",
-                "-mno-mmx",
-                "-mno-sse",
-                "-mno-sse2",
-                "-mno-avx",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-Wno-unused-command-line-argument",
-                "-I",
-                &build_dir_str,
-                "-c",
-                &main_c_str,
-                "-o",
-                &main_o_str,
-            ],
-            "clang(unikernel.c)",
-        )?;
+        let mut main_args: Vec<&str> = freestanding_c_flags.to_vec();
+        main_args.extend([main_c_str.as_str(), "-o", main_o_str.as_str()]);
+        run_tool(&args.clang_bin, &main_args, "clang(unikernel.c)")?;
+
+        let mut link_objs: Vec<&str> = vec![
+            boot_o_str.as_str(),
+            payload_o_str.as_str(),
+            main_o_str.as_str(),
+        ];
+
+        if args.mode == UnikernelMode::RespServer {
+            let mut net_args: Vec<&str> = freestanding_c_flags.to_vec();
+            net_args.extend([net_c_str.as_str(), "-o", net_o_str.as_str()]);
+            run_tool(&args.clang_bin, &net_args, "clang(unikernel_net.c)")?;
+
+            let mut resp_args: Vec<&str> = freestanding_c_flags.to_vec();
+            resp_args.extend([resp_c_str.as_str(), "-o", resp_o_str.as_str()]);
+            run_tool(&args.clang_bin, &resp_args, "clang(unikernel_resp.c)")?;
+
+            link_objs.push(net_o_str.as_str());
+            link_objs.push(resp_o_str.as_str());
+        }
 
         // Link strict W^X PVH ELF64 with 4 KB segment alignment via ld.lld
-        run_tool(
-            &args.lld_bin,
-            &[
-                "-m",
-                "elf_x86_64",
-                "-static",
-                "-nostdlib",
-                "--build-id=none",
-                "-z",
-                "max-page-size=4096",
-                "-T",
-                &linker_ld_str,
-                "-o",
-                &out_elf_tmp_str,
-                &boot_o_str,
-                &payload_o_str,
-                &main_o_str,
-            ],
-            "ld.lld(noble-unikernel.elf)",
-        )?;
+        let mut lld_args: Vec<&str> = vec![
+            "-m",
+            "elf_x86_64",
+            "-static",
+            "-nostdlib",
+            "--build-id=none",
+            "-z",
+            "max-page-size=4096",
+            "-T",
+            &linker_ld_str,
+            "-o",
+            &out_elf_tmp_str,
+        ];
+        lld_args.extend(link_objs);
+        run_tool(&args.lld_bin, &lld_args, "ld.lld(noble-unikernel.elf)")?;
 
         let elf_bytes = std::fs::read(&out_elf_tmp).map_err(|e| {
             PccElfError::new(
@@ -2371,12 +2576,13 @@ pub fn run_build_unikernel(
             )
         })?;
 
-        // Post-link pure safe Rust ELF64 audit (PVH note, strict W^X, < 64 KB, verified bytes!)
-        let elf_audit = validate_pvh_unikernel_elf(
+        // Post-link pure safe Rust ELF64 audit (PVH note, strict W^X, size cap, verified bytes!)
+        let elf_audit = validate_pvh_unikernel_elf_with_limit(
             &elf_bytes,
             Some(&k1.text_bytes),
             Some(&k5.text_bytes),
             args.diagnostic_mode,
+            args.mode.max_elf_bytes(),
         )?;
 
         if let Some(parent) = args.output_path.parent() {
@@ -2403,6 +2609,7 @@ pub fn run_build_unikernel(
             status: "ok".to_string(),
             built: true,
             schema: "noble-pvh-unikernel/v1".to_string(),
+            mode: args.mode.as_str().to_string(),
             diagnostic_mode: args.diagnostic_mode.as_str().to_string(),
             output_path: args.output_path.display().to_string(),
             k1_fn_name: k1.fn_name,
@@ -2630,20 +2837,22 @@ mod tests {
         std::fs::write(&k5_path, &k5_so).unwrap();
 
         let receipt = run_build_unikernel(&BuildUnikernelArgs {
-            k1_pcc_path: k1_path,
+            k1_pcc_path: k1_path.clone(),
             k1_expected_blake3: k1_b3.clone(),
             k1_fn_name: DEFAULT_K1_FN.to_string(),
-            k5_pcc_path: k5_path,
+            k5_pcc_path: k5_path.clone(),
             k5_expected_blake3: k5_b3.clone(),
             k5_fn_name: DEFAULT_K5_FN.to_string(),
             output_path: out_path.clone(),
+            mode: UnikernelMode::SelfTest,
             diagnostic_mode: UnikernelDiagnosticMode::Normal,
-            clang_bin: clang,
-            lld_bin: lld,
+            clang_bin: clang.clone(),
+            lld_bin: lld.clone(),
         })
-        .expect("build-unikernel must succeed");
+        .expect("build-unikernel selftest must succeed");
 
         assert!(receipt.built);
+        assert_eq!(receipt.mode, "selftest");
         assert!(receipt.elf_audit.elf_size_bytes < UNIKERNEL_MAX_ELF_BYTES);
         assert_eq!(receipt.elf_audit.wx_segments_count, 0);
         assert!(receipt.elf_audit.pt_note_found);
@@ -2651,6 +2860,33 @@ mod tests {
         assert!(receipt.elf_audit.verified_k5_exact_match);
         assert_eq!(receipt.k1_text_blake3, k1_b3);
         assert_eq!(receipt.k5_text_blake3, k5_b3);
+
+        // Also test --mode resp-server builds compact (< 80 KB), strict W^X PVH ELF64!
+        let resp_out_path = dir.join("noble-resp-unikernel.elf");
+        let resp_receipt = run_build_unikernel(&BuildUnikernelArgs {
+            k1_pcc_path: k1_path,
+            k1_expected_blake3: k1_b3.clone(),
+            k1_fn_name: DEFAULT_K1_FN.to_string(),
+            k5_pcc_path: k5_path,
+            k5_expected_blake3: k5_b3.clone(),
+            k5_fn_name: DEFAULT_K5_FN.to_string(),
+            output_path: resp_out_path,
+            mode: UnikernelMode::RespServer,
+            diagnostic_mode: UnikernelDiagnosticMode::Normal,
+            clang_bin: clang,
+            lld_bin: lld,
+        })
+        .expect("build-unikernel resp-server must succeed");
+
+        assert!(resp_receipt.built);
+        assert_eq!(resp_receipt.mode, "resp-server");
+        assert!(resp_receipt.elf_audit.elf_size_bytes < UNIKERNEL_RESP_MAX_ELF_BYTES);
+        assert_eq!(resp_receipt.elf_audit.wx_segments_count, 0);
+        assert!(resp_receipt.elf_audit.pt_note_found);
+        assert!(resp_receipt.elf_audit.verified_k1_exact_match);
+        assert!(resp_receipt.elf_audit.verified_k5_exact_match);
+        assert_eq!(resp_receipt.k1_text_blake3, k1_b3);
+        assert_eq!(resp_receipt.k5_text_blake3, k5_b3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
