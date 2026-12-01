@@ -58,6 +58,11 @@ pub const PCC_TCB_DISCLOSURE_SCHEMA: &str = "noble-pcc-tcb-disclosure/v1";
 pub const PCC_ASSURANCE_TIER: &str = "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)";
 pub const DEFAULT_LEAN_BIN: &str =
     "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean";
+/// Immutable read-only Nix store prefix anchoring the pinned Lean 4.35.0 release toolchain closure.
+/// Any relocated copy (even with identical SHA-256!) outside this prefix is rejected fail-closed
+/// with `E_PCC_LEAN_UNANCHORED_PATH` unless `--allow-unpinned-lean` is explicitly specified.
+pub const PINNED_LEAN_435_STORE_PREFIX: &str =
+    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/";
 /// Cryptographic SHA-256 of the pinned Lean 4.35.0 release executable bytes on disk.
 /// Verifiers fail closed with `E_PCC_LEAN_BINARY_MISMATCH` before spawning any `lean` binary
 /// whose SHA-256 does not match this anchor (unless explicitly overridden via
@@ -71,6 +76,19 @@ pub const PINNED_LEAN_435_BINARY_SHA256: &str =
 /// overridden via `--expected-libleanshared-sha256` or opted out via `--allow-unpinned-lean`).
 pub const PINNED_LIBLEANSHARED_435_SHA256: &str =
     "efef27df56f2197139afe12f1a2b63913a05f1aba81ce88824c44100431ed8c4";
+/// Cryptographic SHA-256 of the pinned Lean 4.35.0 `libInit_shared.so` sibling shared library
+/// (`../lib/lean/libInit_shared.so`).
+pub const PINNED_LIBINIT_SHARED_435_SHA256: &str =
+    "7831b707e868cee76c353d26649fbd8981b2f4d7e0329af55bbf4fa9e0c69350";
+/// Cryptographic SHA-256 of the pinned Lean 4.35.0 `leanexport` executable.
+pub const PINNED_LEANEXPORT_435_SHA256: &str =
+    "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f";
+/// Cryptographic SHA-256 of the pinned independent Rust Lean 4 kernel (`nanoda_bin`).
+pub const PINNED_NANODA_435_SHA256: &str =
+    "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770";
+/// Cryptographic SHA-256 of the pinned `leanchecker-paranoid` executable.
+pub const PINNED_LEANCHECKER_PARANOID_435_SHA256: &str =
+    "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea";
 pub const DEFAULT_PROOF_DIR: &str = "verification/gpu-lower/proofs";
 
 /// Strict DoS bounds enforced fail-closed by both producer and zero-trust consumer.
@@ -3141,10 +3159,40 @@ struct LeanSandbox {
     tmp: PathBuf,
 }
 
+/// Applies a minimal scrubbed child environment before EVERY `lean` / `leanexport` /
+/// `leanchecker-paranoid` / `nanoda_bin` spawn:
+/// calls `cmd.env_clear()` (stripping `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, etc.)
+/// and sets ONLY minimal `PATH` (lean bin dir only), `HOME` (ephemeral/read-only),
+/// `TMPDIR`, `LANG`, optional `LEAN_SYSROOT`, `LEAN_ABORT_ON_PANIC=1`, and optional `LEAN_PATH`.
+pub fn apply_scrubbed_lean_env_with_paths(
+    cmd: &mut Command,
+    lean_bin: &Path,
+    cwd: &Path,
+    home: &Path,
+    tmp: &Path,
+    lean_path_dirs: &[&Path],
+) {
+    cmd.current_dir(cwd)
+        .env_clear()
+        .env("PATH", minimal_lean_env_path(lean_bin))
+        .env("HOME", home)
+        .env("TMPDIR", tmp)
+        .env("LANG", "C.UTF-8")
+        .env("LEAN_ABORT_ON_PANIC", "1");
+    if let Some(sysroot) = lean_bin.parent().and_then(|p| p.parent()) {
+        cmd.env("LEAN_SYSROOT", sysroot);
+    }
+    if !lean_path_dirs.is_empty() {
+        if let Ok(joined) = std::env::join_paths(lean_path_dirs.iter().copied()) {
+            cmd.env("LEAN_PATH", joined);
+        }
+    }
+}
+
 /// Applies a minimal scrubbed child environment before EVERY `lean` spawn:
 /// calls `cmd.env_clear()` (stripping `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, etc.)
 /// and sets ONLY minimal `PATH` (lean bin dir only), `HOME` (ephemeral/read-only),
-/// `TMPDIR`, `LANG`, and optional `LEAN_PATH`.
+/// `TMPDIR`, `LANG`, `LEAN_SYSROOT`, `LEAN_ABORT_ON_PANIC=1`, and optional `LEAN_PATH`.
 pub fn apply_scrubbed_lean_env(
     cmd: &mut Command,
     lean_bin: &Path,
@@ -3153,14 +3201,10 @@ pub fn apply_scrubbed_lean_env(
     tmp: &Path,
     olean_dir: Option<&Path>,
 ) {
-    cmd.current_dir(cwd)
-        .env_clear()
-        .env("PATH", minimal_lean_env_path(lean_bin))
-        .env("HOME", home)
-        .env("TMPDIR", tmp)
-        .env("LANG", "C.UTF-8");
     if let Some(dir) = olean_dir {
-        cmd.env("LEAN_PATH", dir);
+        apply_scrubbed_lean_env_with_paths(cmd, lean_bin, cwd, home, tmp, &[dir]);
+    } else {
+        apply_scrubbed_lean_env_with_paths(cmd, lean_bin, cwd, home, tmp, &[]);
     }
 }
 
@@ -3390,26 +3434,96 @@ fn resolve_lean_executable_path(lean_bin: &Path) -> Result<PathBuf, PccElfError>
     ))
 }
 
-/// Verified Lean 4.35 toolchain pair: executable binary + sibling `../lib/lean/libleanshared.so`.
+/// Verified Lean 4.35 toolchain closure: executable binary + sibling `../lib/lean/libleanshared.so`
+/// + sibling `../lib/lean/libInit_shared.so` + `/nix/store/` path anchoring.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedLeanToolchain {
     pub lean_bin: PathBuf,
     pub lean_binary_sha256: String,
     pub libleanshared_path: Option<PathBuf>,
     pub libleanshared_sha256: String,
+    pub libinit_shared_path: Option<PathBuf>,
+    pub libinit_shared_sha256: String,
+    pub nix_store_anchored: bool,
 }
 
-fn sibling_libleanshared_path(lean_bin: &Path) -> Option<PathBuf> {
+/// Verified pinned independent Lean kernel replay tools (`leanexport`, `nanoda_bin`,
+/// `leanchecker-paranoid`), all path-anchored inside immutable `/nix/store/` and SHA-256 pinned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedIndependentKernelTools {
+    pub leanexport_bin: PathBuf,
+    pub leanexport_sha256: String,
+    pub nanoda_bin: PathBuf,
+    pub nanoda_sha256: String,
+    pub leanchecker_paranoid_bin: PathBuf,
+    pub leanchecker_paranoid_sha256: String,
+}
+
+fn sibling_lean_lib_path(lean_bin: &Path, filename: &str) -> Option<PathBuf> {
     lean_bin
         .parent()
         .and_then(|bin_dir| bin_dir.parent())
-        .map(|prefix| prefix.join("lib").join("lean").join("libleanshared.so"))
+        .map(|prefix| prefix.join("lib").join("lean").join(filename))
 }
 
-/// Resolves BOTH the `lean` executable AND its sibling `../lib/lean/libleanshared.so` on disk,
-/// hashing both with SHA-256 BEFORE spawning `lean`:
+fn sibling_libleanshared_path(lean_bin: &Path) -> Option<PathBuf> {
+    sibling_lean_lib_path(lean_bin, "libleanshared.so")
+}
+
+fn sibling_libinit_shared_path(lean_bin: &Path) -> Option<PathBuf> {
+    sibling_lean_lib_path(lean_bin, "libInit_shared.so")
+}
+
+/// Verifies that BOTH `path` itself AND its canonicalized target reside inside the immutable
+/// read-only Nix store prefix (`expected_prefix`, e.g. `PINNED_LEAN_435_STORE_PREFIX` or `/nix/store/`).
+/// Defeats Fable's relocation attack (copying or symlinking real `lean` + `libleanshared.so` into
+/// a writable dir beside a forged prelude `Init.olean`) fail-closed with `E_PCC_LEAN_UNANCHORED_PATH`.
+pub fn verify_nix_store_anchored_path(
+    path: &Path,
+    expected_prefix: &str,
+    label: &str,
+) -> Result<PathBuf, PccElfError> {
+    let raw_str = path.to_string_lossy();
+    if !raw_str.starts_with(expected_prefix) {
+        return Err(PccElfError::new(
+            "E_PCC_LEAN_UNANCHORED_PATH",
+            format!(
+                "refusing unanchored {label} path `{}` outside immutable Nix store prefix `{expected_prefix}` (defeats relocated prelude/toolchain attacks; pass --allow-unpinned-lean to opt out)",
+                path.display()
+            ),
+        ));
+    }
+    let canon = fs::canonicalize(path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_LEAN_UNANCHORED_PATH",
+            format!(
+                "failed canonicalizing {label} path `{}` for Nix store anchoring: {e}",
+                path.display()
+            ),
+        )
+    })?;
+    let canon_str = canon.to_string_lossy();
+    if !canon_str.starts_with(expected_prefix) {
+        return Err(PccElfError::new(
+            "E_PCC_LEAN_UNANCHORED_PATH",
+            format!(
+                "refusing unanchored canonical {label} path `{}` (from `{}`) outside immutable Nix store prefix `{expected_prefix}`",
+                canon.display(),
+                path.display()
+            ),
+        ));
+    }
+    Ok(canon)
+}
+
+/// Resolves the `lean` executable, sibling `../lib/lean/libleanshared.so`, and sibling
+/// `../lib/lean/libInit_shared.so` on disk, enforces SHA-256 pinning AND immutable `/nix/store/`
+/// path anchoring BEFORE spawning `lean`:
 /// - Rejects mismatched `lean` binary with `E_PCC_LEAN_BINARY_MISMATCH`.
 /// - Rejects missing or mismatched `libleanshared.so` with `E_PCC_LIBLEANSHARED_MISMATCH`.
+/// - Rejects any relocated copy or symlink outside immutable `/nix/store/` (even with matching
+///   SHA-256!) with `E_PCC_LEAN_UNANCHORED_PATH` unless `--allow-unpinned-lean`.
+/// - Rejects missing or mismatched sibling `libInit_shared.so` with `E_PCC_LIBINIT_SHARED_MISMATCH`.
 pub fn resolve_and_verify_lean_toolchain(
     lean_bin: &Path,
     trust: &LeanTrustOptions,
@@ -3437,15 +3551,15 @@ pub fn resolve_and_verify_lean_toolchain(
         }
     }
 
+    let using_pinned_435 = trust.expected_lean_sha256.is_none()
+        || actual_sha256 == PINNED_LEAN_435_BINARY_SHA256;
+
     let expected_lib_opt: Option<String> = if let Some(explicit) = &trust.expected_libleanshared_sha256 {
         Some(normalize_hash_64_hex(
             explicit,
             "--expected-libleanshared-sha256",
         )?)
-    } else if !trust.allow_unpinned_lean
-        && (trust.expected_lean_sha256.is_none()
-            || actual_sha256 == PINNED_LEAN_435_BINARY_SHA256)
-    {
+    } else if !trust.allow_unpinned_lean && using_pinned_435 {
         Some(PINNED_LIBLEANSHARED_435_SHA256.to_string())
     } else {
         None
@@ -3521,11 +3635,164 @@ pub fn resolve_and_verify_lean_toolchain(
         (None, String::new())
     };
 
+    // Enforce immutable read-only `/nix/store/` path anchoring on BOTH `lean_bin` AND
+    // `libleanshared.so` (closing Fable's relocation attack where real binaries with matching
+    // SHA-256 are copied into a writable dir beside forged prelude `.olean`s!).
+    let (final_lean_bin, final_lib_path, nix_store_anchored) = if !trust.allow_unpinned_lean {
+        let required_prefix = if using_pinned_435 {
+            PINNED_LEAN_435_STORE_PREFIX
+        } else {
+            "/nix/store/"
+        };
+        let anchored_lean =
+            verify_nix_store_anchored_path(&resolved, required_prefix, "lean")?;
+        let anchored_lib = match &libleanshared_path {
+            Some(lp) => Some(verify_nix_store_anchored_path(
+                lp,
+                required_prefix,
+                "libleanshared.so",
+            )?),
+            None => None,
+        };
+        (anchored_lean, anchored_lib, true)
+    } else {
+        (resolved, libleanshared_path, false)
+    };
+
+    // Also SHA-256-pin sibling `../lib/lean/libInit_shared.so` (full runtime shared closure).
+    let (libinit_shared_path, libinit_shared_sha256) = if !trust.allow_unpinned_lean && using_pinned_435 {
+        let Some(init_path) = sibling_libinit_shared_path(&final_lean_bin) else {
+            return Err(PccElfError::new(
+                "E_PCC_LIBINIT_SHARED_MISMATCH",
+                format!(
+                    "refusing Lean binary `{}`: unable to resolve sibling ../lib/lean/libInit_shared.so",
+                    final_lean_bin.display()
+                ),
+            ));
+        };
+        if !init_path.exists() {
+            return Err(PccElfError::new(
+                "E_PCC_LIBINIT_SHARED_MISMATCH",
+                format!(
+                    "refusing Lean binary `{}`: sibling `{}` missing (expected SHA-256 {PINNED_LIBINIT_SHARED_435_SHA256})",
+                    final_lean_bin.display(),
+                    init_path.display()
+                ),
+            ));
+        }
+        let anchored_init = verify_nix_store_anchored_path(
+            &init_path,
+            PINNED_LEAN_435_STORE_PREFIX,
+            "libInit_shared.so",
+        )?;
+        let init_bytes = fs::read(&anchored_init).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_LIBINIT_SHARED_MISMATCH",
+                format!(
+                    "failed reading sibling libInit_shared.so `{}`: {e}",
+                    anchored_init.display()
+                ),
+            )
+        })?;
+        let init_sha = sha256_hex(&init_bytes);
+        if init_sha != PINNED_LIBINIT_SHARED_435_SHA256 {
+            return Err(PccElfError::new(
+                "E_PCC_LIBINIT_SHARED_MISMATCH",
+                format!(
+                    "refusing unauthenticated sibling libInit_shared.so `{}`: SHA-256 {init_sha} != pinned expected {PINNED_LIBINIT_SHARED_435_SHA256}",
+                    anchored_init.display()
+                ),
+            ));
+        }
+        (Some(anchored_init), init_sha)
+    } else if let Some(init_path) = sibling_libinit_shared_path(&final_lean_bin).filter(|p| p.exists()) {
+        let sha = fs::read(&init_path)
+            .map(|b| sha256_hex(&b))
+            .unwrap_or_default();
+        (Some(init_path), sha)
+    } else {
+        (None, String::new())
+    };
+
     Ok(VerifiedLeanToolchain {
-        lean_bin: resolved,
+        lean_bin: final_lean_bin,
         lean_binary_sha256: actual_sha256,
-        libleanshared_path,
+        libleanshared_path: final_lib_path,
         libleanshared_sha256,
+        libinit_shared_path,
+        libinit_shared_sha256,
+        nix_store_anchored,
+    })
+}
+
+/// Resolves and cryptographically pins the independent Lean kernel replay suite
+/// (`leanexport`, `nanoda_bin`, `leanchecker-paranoid`) sibling to `lean_bin`, enforcing
+/// `/nix/store/` path anchoring (`E_PCC_LEAN_UNANCHORED_PATH`) and exact SHA-256 digests
+/// (`E_PCC_INDEPENDENT_KERNEL_FAILED`) before spawning any independent kernel binary.
+pub fn resolve_and_verify_independent_kernel_tools(
+    lean_bin: &Path,
+    trust: &LeanTrustOptions,
+) -> Result<VerifiedIndependentKernelTools, PccElfError> {
+    let bin_dir = lean_bin.parent().ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            format!(
+                "cannot resolve sibling independent kernel binaries from `{}`",
+                lean_bin.display()
+            ),
+        )
+    })?;
+
+    let verify_tool =
+        |name: &str, expected_sha: &str| -> Result<(PathBuf, String), PccElfError> {
+            let p = bin_dir.join(name);
+            if !p.is_file() {
+                return Err(PccElfError::new(
+                    "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                    format!("missing required independent kernel tool `{}`", p.display()),
+                ));
+            }
+            let bytes = fs::read(&p).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                    format!("failed reading `{}` for SHA-256 verification: {e}", p.display()),
+                )
+            })?;
+            let actual_sha = sha256_hex(&bytes);
+            if !trust.allow_unpinned_lean {
+                if actual_sha != expected_sha {
+                    return Err(PccElfError::new(
+                        "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                        format!(
+                            "refusing unauthenticated `{name}` binary `{}`: SHA-256 {actual_sha} != pinned expected {expected_sha}",
+                            p.display()
+                        ),
+                    ));
+                }
+                let anchored = verify_nix_store_anchored_path(
+                    &p,
+                    PINNED_LEAN_435_STORE_PREFIX,
+                    name,
+                )?;
+                Ok((anchored, actual_sha))
+            } else {
+                Ok((p, actual_sha))
+            }
+        };
+
+    let (leanexport_bin, leanexport_sha256) =
+        verify_tool("leanexport", PINNED_LEANEXPORT_435_SHA256)?;
+    let (nanoda_bin, nanoda_sha256) = verify_tool("nanoda_bin", PINNED_NANODA_435_SHA256)?;
+    let (leanchecker_paranoid_bin, leanchecker_paranoid_sha256) =
+        verify_tool("leanchecker-paranoid", PINNED_LEANCHECKER_PARANOID_435_SHA256)?;
+
+    Ok(VerifiedIndependentKernelTools {
+        leanexport_bin,
+        leanexport_sha256,
+        nanoda_bin,
+        nanoda_sha256,
+        leanchecker_paranoid_bin,
+        leanchecker_paranoid_sha256,
     })
 }
 
@@ -3556,6 +3823,10 @@ pub struct TcbDisclosure {
     pub lean_binary_sha256: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub libleanshared_sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub libinit_shared_sha256: String,
+    #[serde(default)]
+    pub nix_store_anchored: bool,
     pub source_closure_anchored: bool,
     pub olean_manifest_pinned: bool,
     pub bv_decide_native_checker: String,
@@ -3563,6 +3834,8 @@ pub struct TcbDisclosure {
     pub rust_verifier_frontend: String,
     pub host_wx_execution_harness: String,
     pub olean_cache_trust_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_kernel_recheck: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3570,43 +3843,57 @@ pub fn build_mem_tcb_disclosure(
     lean_version: &str,
     lean_binary_sha256: &str,
     libleanshared_sha256: &str,
+    libinit_shared_sha256: &str,
+    nix_store_anchored: bool,
     source_closure_anchored: bool,
     olean_manifest_pinned: bool,
     cold_verify: bool,
     unbounded: bool,
     avx2_pure_kernel: bool,
+    avx512_pure_kernel: bool,
+    independent_kernel_verified: bool,
 ) -> TcbDisclosure {
+    let pure_kernel = avx2_pure_kernel || avx512_pure_kernel;
     TcbDisclosure {
         schema: PCC_TCB_DISCLOSURE_SCHEMA.to_string(),
         lean_kernel: format!(
-            "{lean_version} kernel typechecker (lean SHA-256 {lean_binary_sha256}, libleanshared.so SHA-256 {libleanshared_sha256}, scrubbed env)"
+            "{lean_version} kernel typechecker (lean SHA-256 {lean_binary_sha256}, libleanshared.so SHA-256 {libleanshared_sha256}, libInit_shared.so SHA-256 {libinit_shared_sha256}, nix_store_anchored={nix_store_anchored}, scrubbed env)"
         ),
         lean_binary_sha256: lean_binary_sha256.to_string(),
         libleanshared_sha256: libleanshared_sha256.to_string(),
+        libinit_shared_sha256: libinit_shared_sha256.to_string(),
+        nix_store_anchored,
         source_closure_anchored,
         olean_manifest_pinned,
-        bv_decide_native_checker: if avx2_pure_kernel {
+        bv_decide_native_checker: if pure_kernel {
             "NONE (100% pure Lean 4.35 kernel proofs ONLY: [propext, Classical.choice, Quot.sound], ZERO bv_decide/ofReduceBool native axioms!)".to_string()
         } else if unbounded {
             "Lean 4.35 ofReduceBool native LRAT proof checker + Lean C/LLVM native codegen for consumer-theorem bv_decide ONLY (ZERO library native axioms allowed)".to_string()
         } else {
             "Lean 4.35 ofReduceBool native LRAT proof checker + Lean C/LLVM native codegen for bv_decide (audited strictly against exact enumerated theorem and library axioms)".to_string()
         },
-        isa_semantics_model: if avx2_pure_kernel {
+        isa_semantics_model: if avx512_pure_kernel {
+            "NobleMemSem + X86_64MemSem + X86_64LoopInv + X86_64Avx2Sem 512-bit ZMM AVX-512BW + k-mask + POPCNT full-u8 (0..255) decoder, ISA semantics, and pure-kernel arbitrary-n nibble-LUT BTV tactic (silicon-fuzzed against host Zen 5 CPU)".to_string()
+        } else if avx2_pure_kernel {
             "NobleMemSem + X86_64MemSem + X86_64LoopInv + X86_64Avx2Sem 256-bit YMM AVX2 + POPCNT decoder, ISA semantics, and pure-kernel arbitrary-n nibble-LUT BTV tactic (silicon-fuzzed against host Zen 5 CPU)".to_string()
         } else if unbounded {
             "NobleMemSem + X86_64MemSem + X86_64LoopInv x86_64 decoder, ISA semantics, and arbitrary-n inductive loop-invariant soundness lemmas (silicon-fuzzed against host x86_64 CPU)".to_string()
         } else {
             "NobleMemSem + X86_64MemSem x86_64 decoder and ISA semantics (silicon-fuzzed against host x86_64 CPU)".to_string()
         },
-        rust_verifier_frontend: "Pure safe Rust (#![forbid(unsafe_code)]) pcc_mem.rs + pcc_elf.rs loader-view ELF64 parser, strict carrier grammar sanitizer, SSA parser, pinned lean + libleanshared.so SHA-256 check, env_clear() child scrubbing, and nonce-bound Lean audit verifier".to_string(),
-        host_wx_execution_harness: "Zero-dlopen inseparable checked-call W^X trampoline (CPUID AVX2+POPCNT+XGETBV + BLAKE3(.text) + live hardware rsp/disjointness + mmap(RW)->memcpy->mprotect(RX)->call->munmap)".to_string(),
+        rust_verifier_frontend: "Pure safe Rust (#![forbid(unsafe_code)]) pcc_mem.rs + pcc_elf.rs loader-view ELF64 parser, strict carrier grammar sanitizer, SSA parser, immutable /nix/store/ path-anchored lean + libleanshared.so + libInit_shared.so + leanexport + nanoda_bin + leanchecker-paranoid SHA-256 pinning, env_clear() child scrubbing, unified BLAKE3 text hash domain, and nonce-bound Lean audit verifier".to_string(),
+        host_wx_execution_harness: "Zero-dlopen post-mprotect(RX) reusable opaque checked handle (CPUID+XGETBV -> mmap(RW) -> INT3-fill -> memcpy -> mprotect(RX) -> BLAKE3 directly on finalized RX page -> live hardware rsp/scope/disjointness checked invoke)".to_string(),
         olean_cache_trust_model: if cold_verify {
             "--cold-verify: zero pre-existing .olean reuse; compiled fresh inside ephemeral 0700 directory".to_string()
         } else if olean_manifest_pinned {
             "Private 0700 user-owned directory with atomic publication, per-file BLAKE3 manifest authentication, AND pinned external/compiled-in .olean BLAKE3 verification (fail-closed E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED / E_PCC_OLEAN_CACHE_TAMPERED)".to_string()
         } else {
             "Private 0700 user-owned directory ($NOBLE_PCC_CACHE_DIR -> $XDG_CACHE_HOME/noble-pcc-olean -> $HOME/.cache/noble-pcc-olean) with atomic publication and mandatory per-file BLAKE3 manifest authentication (fail-closed E_PCC_OLEAN_CACHE_TAMPERED on mismatch)".to_string()
+        },
+        independent_kernel_recheck: if independent_kernel_verified {
+            Some("Verified by independent third-party Rust Lean 4 kernel (`leanexport` -> `nanoda_bin` with permitted_axioms=[propext,Classical.choice,Quot.sound] & unpermitted_axiom_hard_error=true) AND `leanchecker-paranoid --fresh`".to_string())
+        } else {
+            None
         },
     }
 }
@@ -6166,12 +6453,26 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             .unwrap_err();
         assert_eq!(err.code, "E_PCC_LEAN_BINARY_MISMATCH");
 
-        // Explicit --expected-lean-sha256 matching fake_lean succeeds; wrong hash fails closed!
+        // Explicit --expected-lean-sha256 on a writable /tmp binary WITHOUT --allow-unpinned-lean
+        // MUST fail closed with E_PCC_LEAN_UNANCHORED_PATH (closes Fable's relocation attack!).
         let fake_sha = hash_file_sha256_hex(&fake_lean).unwrap();
+        let unanchored_err = resolve_and_verify_lean_binary(
+            &fake_lean,
+            &LeanTrustOptions {
+                expected_lean_sha256: Some(fake_sha.clone()),
+                ..LeanTrustOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(unanchored_err.code, "E_PCC_LEAN_UNANCHORED_PATH");
+
+        // With explicit --allow-unpinned-lean + matching --expected-lean-sha256, it succeeds;
+        // wrong hash STILL fails closed with E_PCC_LEAN_BINARY_MISMATCH!
         let (resolved, got_sha) = resolve_and_verify_lean_binary(
             &fake_lean,
             &LeanTrustOptions {
                 expected_lean_sha256: Some(fake_sha.clone()),
+                allow_unpinned_lean: true,
                 ..LeanTrustOptions::default()
             },
         )
@@ -6242,8 +6543,9 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
         .unwrap_err();
         assert_eq!(err.code, "E_PCC_LIBLEANSHARED_MISMATCH");
 
-        // 2. Exact matching --expected-libleanshared-sha256 succeeds and records SHA-256
-        let ok_tc = resolve_and_verify_lean_toolchain(
+        // 2. Exact matching --expected-libleanshared-sha256 in /tmp WITHOUT --allow-unpinned-lean
+        //    MUST fail closed with E_PCC_LEAN_UNANCHORED_PATH!
+        let reloc_err = resolve_and_verify_lean_toolchain(
             &fake_lean,
             &LeanTrustOptions {
                 expected_lean_sha256: Some(fake_lean_sha.clone()),
@@ -6251,9 +6553,23 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 ..LeanTrustOptions::default()
             },
         )
+        .unwrap_err();
+        assert_eq!(reloc_err.code, "E_PCC_LEAN_UNANCHORED_PATH");
+
+        // 2b. With explicit --allow-unpinned-lean + matching hashes, it succeeds and records SHA-256
+        let ok_tc = resolve_and_verify_lean_toolchain(
+            &fake_lean,
+            &LeanTrustOptions {
+                expected_lean_sha256: Some(fake_lean_sha.clone()),
+                expected_libleanshared_sha256: Some(fake_lib_sha.clone()),
+                allow_unpinned_lean: true,
+                ..LeanTrustOptions::default()
+            },
+        )
         .unwrap();
         assert_eq!(ok_tc.lean_binary_sha256, fake_lean_sha);
         assert_eq!(ok_tc.libleanshared_sha256, fake_lib_sha);
+        assert!(!ok_tc.nix_store_anchored);
 
         // 3. Missing sibling libleanshared.so when pinned MUST fail closed with E_PCC_LIBLEANSHARED_MISMATCH!
         fs::remove_file(&fake_lib).unwrap();
@@ -6262,13 +6578,15 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             &LeanTrustOptions {
                 expected_lean_sha256: Some(fake_lean_sha),
                 expected_libleanshared_sha256: Some(fake_lib_sha),
+                allow_unpinned_lean: true,
                 ..LeanTrustOptions::default()
             },
         )
         .unwrap_err();
         assert_eq!(missing_err.code, "E_PCC_LIBLEANSHARED_MISMATCH");
 
-        // 4. If real pinned Lean 4.35 exists on host, verify BOTH lean AND sibling libleanshared.so!
+        // 4. If real pinned Lean 4.35 exists on host, verify FULL closure (lean + libleanshared.so +
+        //    libInit_shared.so + leanexport + nanoda_bin + leanchecker-paranoid + /nix/store/ anchor)!
         let default_lean = Path::new(DEFAULT_LEAN_BIN);
         if default_lean.exists() {
             let real_tc =
@@ -6276,6 +6594,44 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                     .unwrap();
             assert_eq!(real_tc.lean_binary_sha256, PINNED_LEAN_435_BINARY_SHA256);
             assert_eq!(real_tc.libleanshared_sha256, PINNED_LIBLEANSHARED_435_SHA256);
+            assert_eq!(real_tc.libinit_shared_sha256, PINNED_LIBINIT_SHARED_435_SHA256);
+            assert!(real_tc.nix_store_anchored);
+
+            let ind_tools = resolve_and_verify_independent_kernel_tools(
+                &real_tc.lean_bin,
+                &LeanTrustOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(ind_tools.leanexport_sha256, PINNED_LEANEXPORT_435_SHA256);
+            assert_eq!(ind_tools.nanoda_sha256, PINNED_NANODA_435_SHA256);
+            assert_eq!(
+                ind_tools.leanchecker_paranoid_sha256,
+                PINNED_LEANCHECKER_PARANOID_435_SHA256
+            );
+
+            // Fable relocation attack: symlink real lean + libleanshared.so into /tmp -> E_PCC_LEAN_UNANCHORED_PATH!
+            #[cfg(unix)]
+            {
+                let reloc_dir = tmp.join("reloc");
+                let reloc_bin = reloc_dir.join("bin");
+                let reloc_lib = reloc_dir.join("lib").join("lean");
+                fs::create_dir_all(&reloc_bin).unwrap();
+                fs::create_dir_all(&reloc_lib).unwrap();
+                let reloc_lean = reloc_bin.join("lean");
+                let reloc_so = reloc_lib.join("libleanshared.so");
+                fs::copy(default_lean, &reloc_lean).unwrap();
+                std::os::unix::fs::symlink(
+                    real_tc.libleanshared_path.as_ref().unwrap(),
+                    &reloc_so,
+                )
+                .unwrap();
+                let reloc_fail = resolve_and_verify_lean_toolchain(
+                    &reloc_lean,
+                    &LeanTrustOptions::default(),
+                )
+                .unwrap_err();
+                assert_eq!(reloc_fail.code, "E_PCC_LEAN_UNANCHORED_PATH");
+            }
         }
 
         // 5. Verify apply_scrubbed_lean_env strips LD_PRELOAD, LD_LIBRARY_PATH, LD_AUDIT completely!

@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read as _;
+use std::io::{BufRead as _, BufReader, Read as _};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -35,14 +35,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::blake3_domain;
 use crate::pcc_elf::{
-    apply_scrubbed_lean_env, build_mem_tcb_disclosure, compute_proof_cache_key,
-    emit_lean_byte_list, ensure_authenticated_oleans, extract_elf_symbol_text,
-    generate_audit_nonce_hex, hash_pcc_ssa_source, normalize_hash_64_hex,
-    resolve_and_verify_lean_toolchain, validate_carrier_fn_name, validate_carrier_hex_bytes,
-    validate_carrier_ssa_ident, EnsureOleansRequest, LeanTrustOptions, PccElfError, TcbDisclosure,
-    VerifyElfPccFailure, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, MAX_PCC_NOTE_BYTES,
-    MAX_PCC_SSA_BYTES, MAX_PCC_TEXT_BYTES, PCC_AUDIT_NONCE_PREFIX, PCC_NOTE_OWNER,
-    PCC_NOTE_SECTION, PCC_NOTE_TYPE_PROOF,
+    apply_scrubbed_lean_env, apply_scrubbed_lean_env_with_paths, build_mem_tcb_disclosure,
+    compute_proof_cache_key, emit_lean_byte_list, ensure_authenticated_oleans,
+    extract_elf_symbol_text, generate_audit_nonce_hex, hash_pcc_ssa_source, normalize_hash_64_hex,
+    resolve_and_verify_independent_kernel_tools, resolve_and_verify_lean_toolchain,
+    validate_carrier_fn_name, validate_carrier_hex_bytes, validate_carrier_ssa_ident,
+    EnsureOleansRequest, LeanTrustOptions, PccElfError, TcbDisclosure, VerifyElfPccFailure,
+    DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, MAX_PCC_NOTE_BYTES, MAX_PCC_SSA_BYTES, MAX_PCC_TEXT_BYTES,
+    PCC_AUDIT_NONCE_PREFIX, PCC_NOTE_OWNER, PCC_NOTE_SECTION, PCC_NOTE_TYPE_PROOF,
 };
 use crate::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
 
@@ -72,12 +72,55 @@ pub const ANCHORED_UNBOUNDED_OLEAN_BLAKE3: &[(&str, &str)] = &[
     ),
 ];
 
-/// Optional compiled-in BLAKE3 anchor for the 4-module AVX2 pure-kernel unbounded source closure
-/// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`, `X86_64Avx2Sem.lean`).
-pub const ANCHORED_AVX2_SOURCE_CLOSURE: Option<&str> = None;
+/// Compiled-in BLAKE3 anchor for the 4-module AVX2 pure-kernel unbounded source closure
+/// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`, `X86_64Avx2Sem.lean` @ HW-51A).
+pub const ANCHORED_AVX2_SOURCE_CLOSURE: Option<&str> =
+    Some("74f46cf00ed27a65d1209bcc1e856829a1b57e9d85e0c15d176890a745ccf8a1");
 
-/// Optional compiled-in deterministic BLAKE3 `.olean` anchors for `ProofMode::Avx2Unbounded`.
-pub const ANCHORED_AVX2_OLEAN_BLAKE3: &[(&str, &str)] = &[];
+/// Compiled-in deterministic BLAKE3 `.olean` anchors for `ProofMode::Avx2Unbounded`.
+pub const ANCHORED_AVX2_OLEAN_BLAKE3: &[(&str, &str)] = &[
+    (
+        "NobleMemSem",
+        "49d451148d7b3f88cb86d7afe948f6f57ff3a2bd3a8d21c84d4da8b956aabd84",
+    ),
+    (
+        "X86_64MemSem",
+        "1c8a83c6cdcb00bb443f8e0b8fe99ffeb1f3ebda7baeb6237f95a7138816c6ea",
+    ),
+    (
+        "X86_64LoopInv",
+        "694faa5b6f1e6f20a6828246dec0e3351e60dd8b2163fa653050abccd9f6e9ed",
+    ),
+    (
+        "X86_64Avx2Sem",
+        "359faee2b8ca614a758c6b3897419995332117ec29c84de62ac52fe9cbff4f3c",
+    ),
+];
+
+/// Compiled-in BLAKE3 anchor for the 4-module AVX-512BW full-u8 pure-kernel unbounded source closure
+/// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`, `X86_64Avx2Sem.lean` @ HW-51A).
+pub const ANCHORED_AVX512_SOURCE_CLOSURE: Option<&str> =
+    Some("807ba343b08cb1cb94f1568016da247d0b26b698a1a0c0b11b60e5fef78ab96a");
+
+/// Compiled-in deterministic BLAKE3 `.olean` anchors for `ProofMode::Avx512Unbounded`.
+pub const ANCHORED_AVX512_OLEAN_BLAKE3: &[(&str, &str)] = &[
+    (
+        "NobleMemSem",
+        "49d451148d7b3f88cb86d7afe948f6f57ff3a2bd3a8d21c84d4da8b956aabd84",
+    ),
+    (
+        "X86_64MemSem",
+        "1c8a83c6cdcb00bb443f8e0b8fe99ffeb1f3ebda7baeb6237f95a7138816c6ea",
+    ),
+    (
+        "X86_64LoopInv",
+        "694faa5b6f1e6f20a6828246dec0e3351e60dd8b2163fa653050abccd9f6e9ed",
+    ),
+    (
+        "X86_64Avx2Sem",
+        "359faee2b8ca614a758c6b3897419995332117ec29c84de62ac52fe9cbff4f3c",
+    ),
+];
 
 pub const PCC_MEM_PROOF_SCHEMA: &str = "noble-pcc-mem-btv/v2";
 pub const PCC_MEM_PROOF_SCHEMA_V3: &str = "noble-pcc-mem-btv/v3";
@@ -85,19 +128,24 @@ pub const PCC_MEM_SEMANTICS_DOMAIN: &str = "noble-pcc-mem-semantics/v2";
 pub const PCC_MEM_SEMANTICS_DOMAIN_UNBOUNDED: &str = "noble-pcc-mem-semantics/v3-unbounded";
 pub const PCC_MEM_SEMANTICS_DOMAIN_AVX2_UNBOUNDED: &str =
     "noble-pcc-mem-semantics/v4-avx2-unbounded";
+pub const PCC_MEM_SEMANTICS_DOMAIN_AVX512_UNBOUNDED: &str =
+    "noble-pcc-mem-semantics/v5-avx512-unbounded";
 pub const PCC_MEM_THEOREM_NAME: &str = "noble_mem_btv_sound";
 pub const PCC_MEM_ASSURANCE_TIER: &str = "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)";
 pub const PCC_MEM_ASSURANCE_TIER_UNBOUNDED: &str = "Tier A (memory+unbounded-loop ∀n, System V ABI + poison flags + caller-memory frame condition, inductive loop-invariant BTV via Lean 4.35 ofReduceBool)";
 pub const PCC_MEM_ASSURANCE_TIER_AVX2_UNBOUNDED: &str = "Tier A (AVX2 256-bit SIMD + POPCNT unbounded ∀n, System V ABI + poison flags + caller-memory frame condition, 100% pure Lean 4.35 kernel proofs ONLY — 0 native axioms)";
+pub const PCC_MEM_ASSURANCE_TIER_AVX512_UNBOUNDED: &str = "Tier A (AVX-512BW 512-bit ZMM + k-mask + POPCNT full-u8 0..255 unbounded ∀n, System V ABI + poison flags + caller-memory frame condition, 100% pure Lean 4.35 kernel proofs ONLY — 0 native axioms)";
 pub const PCC_UNBOUNDED_INVARIANT_KIND: &str = "x86_64_loop_inv_inductive_v1";
 pub const PCC_AVX2_UNBOUNDED_INVARIANT_KIND: &str = "x86_64_avx2_nibble_lut_pure_kernel_v1";
+pub const PCC_AVX512_UNBOUNDED_INVARIANT_KIND: &str = "x86_64_avx512_nibble_lut_full_u8_pure_kernel_v1";
 
 pub const DEFAULT_MEM_LEAN_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS: u64 = 300_000;
 pub const MAX_MEM_UNROLL: usize = 32;
 pub const DEFAULT_MEM_UNROLL: usize = 8;
 pub const MAX_MEM_FUEL: usize = 4_096;
 pub const DEFAULT_MEM_FUEL: usize = 512;
-const OLEAN_COMPILE_TIMEOUT_MS: u64 = 120_000;
+const OLEAN_COMPILE_TIMEOUT_MS: u64 = 300_000;
 const LEAN_VERSION_TIMEOUT_MS: u64 = 10_000;
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -112,7 +160,7 @@ const SHN_XINDEX: u16 = 0xffff;
 static MEM_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 // ============================================================================
-// Data-Only v2/v3 Proof Note, ProofMode & CLI Receipts (`GPU-HW-48B`)
+// Data-Only v2/v3 Proof Note, ProofMode & CLI Receipts (`GPU-HW-48B`..`GPU-HW-51B`)
 // ============================================================================
 
 /// Proof verification regime for memory+loop PCC certificates.
@@ -122,6 +170,7 @@ pub enum ProofMode {
     Bounded,
     Unbounded,
     Avx2Unbounded,
+    Avx512Unbounded,
 }
 
 impl ProofMode {
@@ -130,22 +179,53 @@ impl ProofMode {
             "bounded" => Ok(Self::Bounded),
             "unbounded" => Ok(Self::Unbounded),
             "avx2-unbounded" => Ok(Self::Avx2Unbounded),
+            "avx512-unbounded" => Ok(Self::Avx512Unbounded),
             other => Err(PccElfError::new(
                 "E_USAGE",
                 format!(
-                    "invalid --proof-mode `{other}` (expected `unbounded`, `avx2-unbounded`, or `bounded`)"
+                    "invalid --proof-mode `{other}` (expected `unbounded`, `avx2-unbounded`, `avx512-unbounded`, or `bounded`)"
                 ),
             )),
         }
     }
 
     pub fn is_unbounded(self) -> bool {
-        matches!(self, Self::Unbounded | Self::Avx2Unbounded)
+        matches!(
+            self,
+            Self::Unbounded | Self::Avx2Unbounded | Self::Avx512Unbounded
+        )
     }
 
     pub fn requires_avx2_popcnt(self) -> bool {
         matches!(self, Self::Avx2Unbounded)
     }
+
+    pub fn requires_avx512bw(self) -> bool {
+        matches!(self, Self::Avx512Unbounded)
+    }
+
+    pub fn is_pure_kernel_simd(self) -> bool {
+        matches!(self, Self::Avx2Unbounded | Self::Avx512Unbounded)
+    }
+}
+
+/// Independent third-party Rust Lean 4 kernel (`nanoda_bin`) + `leanchecker-paranoid --fresh`
+/// replay evidence (`GPU-HW-51B`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct IndependentKernelRecheckReport {
+    pub nanoda_passed: bool,
+    pub nanoda_ms: u64,
+    pub nanoda_declarations_checked: usize,
+    pub leanchecker_paranoid_passed: bool,
+    pub leanchecker_paranoid_ms: u64,
+    pub leanexport_ms: u64,
+    pub exported_bytes: usize,
+    pub export_blake3: String,
+    pub export_format_version: String,
+    pub axioms: Vec<String>,
+    pub leanexport_sha256: String,
+    pub nanoda_sha256: String,
+    pub leanchecker_paranoid_sha256: String,
 }
 
 /// Strictly data-only metadata for arbitrary-`n` inductive loop-invariant proofs (`v3`).
@@ -193,6 +273,8 @@ pub struct NoblePccMemProofNote {
     pub unbounded_loop_spec: Option<UnboundedLoopSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_avx2_popcnt: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_avx512bw: Option<bool>,
 }
 
 /// Receipt returned by `prove-mem-btv`.
@@ -224,10 +306,14 @@ pub struct ProveMemBtvReceipt {
     pub writable_buf_params: Vec<String>,
     pub frame_condition_proved: bool,
     pub requires_avx2_popcnt: bool,
+    pub requires_avx512bw: bool,
     pub lean_version: String,
     pub lean_binary_sha256: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub libleanshared_sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub libinit_shared_sha256: String,
+    pub nix_store_anchored: bool,
     pub source_closure_anchored: bool,
     pub olean_manifest_pinned: bool,
     pub olean_module_blake3: BTreeMap<String, String>,
@@ -274,10 +360,14 @@ pub struct VerifyMemPccReceipt {
     pub writable_buf_params: Vec<String>,
     pub frame_condition_proved: bool,
     pub requires_avx2_popcnt: bool,
+    pub requires_avx512bw: bool,
     pub lean_version: String,
     pub lean_binary_sha256: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub libleanshared_sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub libinit_shared_sha256: String,
+    pub nix_store_anchored: bool,
     pub source_closure_anchored: bool,
     pub olean_manifest_pinned: bool,
     pub olean_module_blake3: BTreeMap<String, String>,
@@ -290,6 +380,8 @@ pub struct VerifyMemPccReceipt {
     pub audit_nonce: String,
     pub stmt_blake3: String,
     pub olean_cache_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_kernel_recheck: Option<IndependentKernelRecheckReport>,
     pub tcb_disclosure: TcbDisclosure,
     pub trust_model: String,
 }
@@ -324,6 +416,7 @@ pub struct VerifyMemPccArgs {
     pub timeout_ms: u64,
     pub proof_mode: Option<ProofMode>,
     pub cold_verify: bool,
+    pub independent_kernel: bool,
     pub trust: LeanTrustOptions,
 }
 
@@ -1411,6 +1504,7 @@ const ALLOWED_MEM_V3_NOTE_KEYS: &[&str] = &[
     "proof_scope",
     "unbounded_loop_spec",
     "requires_avx2_popcnt",
+    "requires_avx512bw",
 ];
 
 /// Strictly validates all carrier grammar fields before emitting any Lean code or note payload.
@@ -2418,7 +2512,7 @@ pub fn compute_mem_semantics_blake3_for_mode(
             buf.extend_from_slice(&inv_src);
             Ok(blake3_domain(PCC_MEM_SEMANTICS_DOMAIN_UNBOUNDED, &buf))
         }
-        ProofMode::Avx2Unbounded => {
+        ProofMode::Avx2Unbounded | ProofMode::Avx512Unbounded => {
             let inv_lean_path = proof_dir.join("X86_64LoopInv.lean");
             let inv_src = fs::read(&inv_lean_path).map_err(|e| {
                 PccElfError::new(
@@ -2437,7 +2531,12 @@ pub fn compute_mem_semantics_blake3_for_mode(
             buf.extend_from_slice(&inv_src);
             buf.push(0);
             buf.extend_from_slice(&avx2_src);
-            Ok(blake3_domain(PCC_MEM_SEMANTICS_DOMAIN_AVX2_UNBOUNDED, &buf))
+            let domain = if proof_mode == ProofMode::Avx512Unbounded {
+                PCC_MEM_SEMANTICS_DOMAIN_AVX512_UNBOUNDED
+            } else {
+                PCC_MEM_SEMANTICS_DOMAIN_AVX2_UNBOUNDED
+            };
+            Ok(blake3_domain(domain, &buf))
         }
     }
 }
@@ -2510,16 +2609,17 @@ fn emit_mem_pcc_audit_section(
         }
     }
     let exact_list_literal = format!("[{}]", quoted_lib_axioms.join(", "));
-    let allow_consumer_bv = proof_mode != ProofMode::Avx2Unbounded;
+    let allow_consumer_bv = !proof_mode.is_pure_kernel_simd();
     let allowed_expr = if allow_consumer_bv {
         "    s == \"propext\" || s == \"Classical.choice\" || s == \"Quot.sound\" ||\n    isConsumerBvAx s || exactLibAxioms.contains s".to_string()
     } else {
-        // STRICT ZERO NATIVE AXIOMS in `ProofMode::Avx2Unbounded`!
+        // STRICT ZERO NATIVE AXIOMS in `ProofMode::Avx2Unbounded` and `ProofMode::Avx512Unbounded`!
         "    s == \"propext\" || s == \"Classical.choice\" || s == \"Quot.sound\"".to_string()
     };
     vec![
         String::new(),
         "section NobleMemPccAudit".to_string(),
+        "set_option maxRecDepth 4000".to_string(),
         "open Lean Elab Command Meta in".to_string(),
         "#eval show CommandElabM Unit from do".to_string(),
         "  if (← get).messages.hasErrors then".to_string(),
@@ -2768,9 +2868,372 @@ pub fn render_avx2_unbounded_mem_btv_lean_module_with_nonce(
     Ok((lines.join("\n"), stmt_blake3))
 }
 
-// ============================================================================
-// Sandboxed Pinned Lean 4.35 Execution & Content-Addressed `.olean` Cache
-// ============================================================================
+/// Constructs the 100% consumer-owned Lean 4.35 pure-kernel AVX-512BW full-`u8` (`0..255`)
+/// unbounded `∀n < 2^62` verification module directly against
+/// `X86_64Avx2Sem.memAbiRefinesAvx512UnboundedProg` and `avx512_nibble_lut_btv_prove`
+/// (ZERO `bv_decide`, ZERO native axioms — `[propext, Classical.choice, Quot.sound]` ONLY!).
+pub fn render_avx512_unbounded_mem_btv_lean_module_with_nonce(
+    text_bytes: &[u8],
+    ssa_fn: &PccMemFunction,
+    audit_nonce: &str,
+) -> Result<(String, String), PccElfError> {
+    let spec = derive_unbounded_loop_spec(ssa_fn)?;
+    let byte_list = emit_lean_byte_list(text_bytes);
+    let prog_term = emit_lean_mem_program(ssa_fn, 0);
+    let out_bytes: u64 = (spec.writable_words as u64).saturating_mul(8);
+    let full_prop = format!(
+        "X86_64Avx2Sem.memAbiRefinesAvx512UnboundedProg {byte_list} {prog_term} {out_bytes}#64 (X86_64Avx2Sem.avx512LinearFuel 96 32)"
+    );
+    let stmt_blake3 = blake3::hash(full_prop.as_bytes()).to_hex().to_string();
+    let mut lines = vec![
+        "import Lean".to_string(),
+        "import NobleMemSem".to_string(),
+        "import X86_64MemSem".to_string(),
+        "import X86_64LoopInv".to_string(),
+        "import X86_64Avx2Sem".to_string(),
+        String::new(),
+        "set_option maxRecDepth 4000 in".to_string(),
+        "set_option maxHeartbeats 1600000 in".to_string(),
+        format!("theorem {PCC_MEM_THEOREM_NAME} :"),
+        format!("    {full_prop} := by"),
+        "  avx512_nibble_lut_btv_prove".to_string(),
+    ];
+    lines.extend(emit_mem_pcc_audit_section(
+        &full_prop,
+        audit_nonce,
+        &stmt_blake3,
+        ProofMode::Avx512Unbounded,
+    ));
+    Ok((lines.join("\n"), stmt_blake3))
+}
+
+/// Splits a consumer-owned Lean verification module into:
+/// 1. Pure theorem module (`VerifyMemThm.lean`) with `import Lean` and `section NobleMemPccAudit`
+///    stripped (so `leanchecker-paranoid --fresh` and `leanexport -> nanoda_bin` replay ONLY the
+///    semantics closure + theorem, never the Lean compiler itself!), and
+/// 2. Audit driver (`VerifyMemAudit.lean`) importing `Lean` + `VerifyMemThm` and running the
+///    exact nonce/stmt-bound `CommandElabM` audit over the compiled `VerifyMemThm.olean`.
+fn split_consumer_lean_for_independent_kernel(
+    full_source: &str,
+) -> Result<(String, String), PccElfError> {
+    let marker = "section NobleMemPccAudit";
+    let Some(idx) = full_source.find(marker) else {
+        return Err(PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            "consumer Lean module missing `section NobleMemPccAudit` boundary",
+        ));
+    };
+    let head = &full_source[..idx];
+    let tail = &full_source[idx..];
+    let theorem_only: String = head
+        .lines()
+        .filter(|line| line.trim() != "import Lean")
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let audit_only = format!("import Lean\nimport VerifyMemThm\n\n{tail}");
+    Ok((theorem_only, audit_only))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExportClosureAudit {
+    format_version: String,
+    exported_bytes: usize,
+    export_blake3: String,
+    axioms: Vec<String>,
+}
+
+/// Pure safe Rust (`#![forbid(unsafe_code)]`) NDJSON export closure auditor mirroring
+/// `compiler-lab/src/validation/lean_recheck.rs::inspect_export`:
+/// - Parses every NDJSON line emitted by `leanexport`
+/// - Verifies `meta.format.version == "3.1.0"`
+/// - Verifies `required_theorem` is exported strictly as a `"thm"` (NOT `"axiom"` or `"opaque"`)
+/// - Enforces that EVERY exported `"axiom"` is strictly in `["propext", "Classical.choice", "Quot.sound"]`
+fn inspect_lean_export_ndjson(
+    export_path: &Path,
+    required_theorem: &str,
+) -> Result<ExportClosureAudit, PccElfError> {
+    let raw_bytes = fs::read(export_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            format!("failed reading leanexport output `{}`: {e}", export_path.display()),
+        )
+    })?;
+    if raw_bytes.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            "leanexport produced an empty NDJSON export file",
+        ));
+    }
+    let exported_bytes = raw_bytes.len();
+    let export_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
+
+    let mut names: BTreeMap<u64, String> = BTreeMap::from([(0u64, String::new())]);
+    let mut found_theorems: BTreeSet<String> = BTreeSet::new();
+    let mut axioms: BTreeSet<String> = BTreeSet::new();
+    let mut format_version: Option<String> = None;
+
+    let reader = BufReader::new(raw_bytes.as_slice());
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let line = line_res.map_err(|e| {
+            PccElfError::new(
+                "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                format!("failed reading export NDJSON line {}: {e}", line_idx + 1),
+            )
+        })?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let item: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                format!("malformed export NDJSON on line {}: {e}", line_idx + 1),
+            )
+        })?;
+        if let Some(meta) = item.get("meta") {
+            if let Some(ver) = meta
+                .get("format")
+                .and_then(|f| f.get("version"))
+                .and_then(|v| v.as_str())
+            {
+                format_version = Some(ver.to_string());
+            }
+        }
+        if let Some(index) = item.get("in").and_then(|v| v.as_u64()) {
+            let part = item.get("str").or_else(|| item.get("num")).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                    format!("unknown exported name entry on line {}", line_idx + 1),
+                )
+            })?;
+            let pre_id = part.get("pre").and_then(|v| v.as_u64()).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                    format!("missing name prefix on line {}", line_idx + 1),
+                )
+            })?;
+            let prefix = names.get(&pre_id).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                    format!("unknown name prefix id {pre_id} on line {}", line_idx + 1),
+                )
+            })?;
+            let tail = part
+                .get("str")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| part.get("i").and_then(|v| v.as_u64()).map(|n| n.to_string()))
+                .ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                        format!("missing name suffix on line {}", line_idx + 1),
+                    )
+                })?;
+            let full = if prefix.is_empty() {
+                tail
+            } else {
+                format!("{prefix}.{tail}")
+            };
+            names.insert(index, full);
+        }
+        for kind in ["axiom", "def", "thm", "opaque"] {
+            if let Some(id) = item
+                .get(kind)
+                .and_then(|obj| obj.get("name"))
+                .and_then(|v| v.as_u64())
+            {
+                let name = names.get(&id).ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                        format!("unknown declaration name id {id} on line {}", line_idx + 1),
+                    )
+                })?;
+                if kind == "axiom" {
+                    axioms.insert(name.clone());
+                } else if kind == "thm" {
+                    found_theorems.insert(name.clone());
+                }
+            }
+        }
+    }
+
+    let format_version = format_version.ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            "leanexport NDJSON missing `meta.format.version` header",
+        )
+    })?;
+    if format_version != "3.1.0" {
+        return Err(PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            format!("incompatible leanexport format version `{format_version}` (expected `3.1.0`)"),
+        ));
+    }
+    if !found_theorems.contains(required_theorem) {
+        return Err(PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            format!(
+                "exported proof closure omits requested kernel theorem `{required_theorem}`"
+            ),
+        ));
+    }
+    let forbidden: Vec<String> = axioms
+        .iter()
+        .filter(|ax| !is_standard_lean_axiom(ax))
+        .cloned()
+        .collect();
+    if !forbidden.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            format!(
+                "exported proof closure declares unpermitted axiom(s): [{}]",
+                forbidden.join(", ")
+            ),
+        ));
+    }
+
+    let ordered_axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
+        .iter()
+        .filter(|a| axioms.contains(**a))
+        .map(|a| (*a).to_string())
+        .collect();
+
+    Ok(ExportClosureAudit {
+        format_version,
+        exported_bytes,
+        export_blake3,
+        axioms: ordered_axioms,
+    })
+}
+
+fn parse_nanoda_checked_declarations(stdout: &str) -> Option<usize> {
+    for line in stdout.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Checked ") {
+            if let Some(num_str) = rest.strip_suffix(" declarations with no errors") {
+                if let Ok(n) = num_str.trim().parse::<usize>() {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Executes pinned `nanoda_bin` (with `env_clear()` and strict `permitted_axioms = [propext,
+/// Classical.choice, Quot.sound]`, `unpermitted_axiom_hard_error = true`) over an NDJSON export
+/// file, returning `(declarations_checked, nanoda_ms)`. Fails closed with
+/// `E_PCC_INDEPENDENT_KERNEL_FAILED` on any error, panic, unpermitted axiom, or malformed output.
+fn run_nanoda_on_export_file(
+    nanoda_bin: &Path,
+    lean_bin: &Path,
+    export_path: &Path,
+    sandbox: &LeanSandbox,
+    timeout_ms: u64,
+) -> Result<(usize, u64), PccElfError> {
+    let config_path = sandbox.root.join("nanoda-config.json");
+    let config_json = serde_json::json!({
+        "export_file_path": export_path.display().to_string(),
+        "use_stdin": false,
+        "num_threads": 1,
+        "stack_size_bytes": 268_435_456u64,
+        "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+        "unpermitted_axiom_hard_error": true,
+        "unsafe_permit_all_axioms": false,
+        "nat_extension": true,
+        "string_extension": true,
+        "print_success_message": true,
+        "pp_to_stdout": true
+    });
+    let config_bytes = serde_json::to_vec_pretty(&config_json).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            format!("failed serializing nanoda config JSON: {e}"),
+        )
+    })?;
+    fs::write(&config_path, &config_bytes).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            format!("failed writing nanoda config `{}`: {e}", config_path.display()),
+        )
+    })?;
+    set_mode(&config_path, 0o400);
+
+    let mut cmd = Command::new(nanoda_bin);
+    cmd.arg(&config_path);
+    apply_scrubbed_lean_env_with_paths(
+        &mut cmd,
+        lean_bin,
+        &sandbox.cwd,
+        &sandbox.home,
+        &sandbox.tmp,
+        &[],
+    );
+
+    let out = run_command_with_timeout(cmd, timeout_ms, "nanoda_bin")?;
+    let nanoda_ms = out.elapsed_ms;
+    set_mode(&config_path, 0o600);
+
+    let combined = format!("{}\n{}", out.stdout, out.stderr);
+    if !out.success || out.exit_code != Some(0) {
+        return Err(PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            format!(
+                "independent Rust Lean kernel `nanoda_bin` rejected export (exit {:?})",
+                out.exit_code
+            ),
+        )
+        .with_lean_details(nanoda_ms, Vec::new(), Some(combined)));
+    }
+    let Some(checked) = parse_nanoda_checked_declarations(&out.stdout) else {
+        return Err(PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            "independent Rust Lean kernel `nanoda_bin` succeeded without positive `Checked N declarations with no errors` sentinel",
+        )
+        .with_lean_details(nanoda_ms, Vec::new(), Some(combined)));
+    };
+    Ok((checked, nanoda_ms))
+}
+
+/// Standalone CLI/test entrypoint verifying an exported NDJSON file directly through the pinned
+/// Rust Lean kernel `nanoda_bin` + `inspect_lean_export_ndjson` closure audit (used for the
+/// planted invalid-proof negative control in `milestone-51`).
+pub fn run_verify_nanoda_export(
+    export_path: &Path,
+    required_theorem: &str,
+    lean_bin: &Path,
+    timeout_ms: u64,
+    trust: &LeanTrustOptions,
+) -> Result<serde_json::Value, PccElfError> {
+    let verified_tc = resolve_and_verify_lean_toolchain(lean_bin, trust)?;
+    let ind_tools = resolve_and_verify_independent_kernel_tools(&verified_tc.lean_bin, trust)?;
+    let sandbox = LeanSandbox::create("nanoda_direct")?;
+    // Run nanoda_bin FIRST so corrupted export lines directly trigger nanoda's own kernel check,
+    // and then verify the export closure metadata/axioms!
+    let (checked, nanoda_ms) = run_nanoda_on_export_file(
+        &ind_tools.nanoda_bin,
+        &verified_tc.lean_bin,
+        export_path,
+        &sandbox,
+        timeout_ms.max(DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS),
+    )?;
+    let closure = inspect_lean_export_ndjson(export_path, required_theorem)?;
+    Ok(serde_json::json!({
+        "status": "ok",
+        "verified": true,
+        "nanoda_passed": true,
+        "nanoda_ms": nanoda_ms,
+        "nanoda_declarations_checked": checked,
+        "exported_bytes": closure.exported_bytes,
+        "export_blake3": closure.export_blake3,
+        "export_format_version": closure.format_version,
+        "axioms": closure.axioms,
+        "nanoda_sha256": ind_tools.nanoda_sha256,
+    }))
+}
 
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
@@ -2971,6 +3434,8 @@ struct LeanCheckResult {
     lean_version: String,
     lean_binary_sha256: String,
     libleanshared_sha256: String,
+    libinit_shared_sha256: String,
+    nix_store_anchored: bool,
     semantics_blake3: String,
     source_closure_anchored: bool,
     olean_manifest_pinned: bool,
@@ -2979,6 +3444,7 @@ struct LeanCheckResult {
     axioms: Vec<String>,
     axiom_breakdown: MemAxiomBreakdown,
     olean_cache_mode: String,
+    independent_kernel_recheck: Option<IndependentKernelRecheckReport>,
 }
 
 pub fn is_standard_lean_axiom(axiom: &str) -> bool {
@@ -3039,7 +3505,7 @@ pub fn is_allowed_mem_btv_axiom_for_mode(
     }
     match proof_mode {
         // STRICT ZERO NATIVE AXIOMS: only `[propext, Classical.choice, Quot.sound]`!
-        ProofMode::Avx2Unbounded => false,
+        ProofMode::Avx2Unbounded | ProofMode::Avx512Unbounded => false,
         ProofMode::Unbounded => is_consumer_bv_decide_axiom(axiom, theorem_name),
         ProofMode::Bounded => {
             is_consumer_bv_decide_axiom(axiom, theorem_name)
@@ -3156,6 +3622,7 @@ struct LeanMemCheckRequest<'a> {
     timeout_ms: u64,
     proof_mode: ProofMode,
     cold_verify: bool,
+    independent_kernel: bool,
     audit_nonce: &'a str,
     stmt_blake3: &'a str,
     trust: &'a LeanTrustOptions,
@@ -3169,17 +3636,31 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
         timeout_ms,
         proof_mode,
         cold_verify,
+        independent_kernel,
         audit_nonce,
         stmt_blake3,
         trust,
     } = *req;
 
-    // 1. Hash and verify BOTH the `lean` executable AND sibling `../lib/lean/libleanshared.so`
-    //    BEFORE spawning Lean (`E_PCC_LEAN_BINARY_MISMATCH` / `E_PCC_LIBLEANSHARED_MISMATCH`).
+    // 1. Hash, path-anchor inside immutable `/nix/store/`, and verify `lean` +
+    //    `libleanshared.so` + `libInit_shared.so` BEFORE spawning Lean.
     let verified_tc = resolve_and_verify_lean_toolchain(lean_bin, trust)?;
     let verified_lean_bin = verified_tc.lean_bin;
     let lean_binary_sha256 = verified_tc.lean_binary_sha256;
     let libleanshared_sha256 = verified_tc.libleanshared_sha256;
+    let libinit_shared_sha256 = verified_tc.libinit_shared_sha256;
+    let nix_store_anchored = verified_tc.nix_store_anchored;
+
+    // 1b. If `--independent-kernel` is requested, verify `leanexport`, `nanoda_bin`, and
+    //     `leanchecker-paranoid` BEFORE spawning anything!
+    let ind_tools_opt = if independent_kernel {
+        Some(resolve_and_verify_independent_kernel_tools(
+            &verified_lean_bin,
+            trust,
+        )?)
+    } else {
+        None
+    };
 
     // 2. Compute semantics source closure and enforce `--expected-source-closure` / compiled-in anchor.
     let semantics_blake3 = compute_mem_semantics_blake3_for_mode(proof_dir, proof_mode)?;
@@ -3189,6 +3670,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
         match proof_mode {
             ProofMode::Unbounded => ANCHORED_SOURCE_CLOSURE.map(ToString::to_string),
             ProofMode::Avx2Unbounded => ANCHORED_AVX2_SOURCE_CLOSURE.map(ToString::to_string),
+            ProofMode::Avx512Unbounded => ANCHORED_AVX512_SOURCE_CLOSURE.map(ToString::to_string),
             ProofMode::Bounded => None,
         }
     } else {
@@ -3225,6 +3707,11 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
             modules.push(("X86_64Avx2Sem", proof_dir.join("X86_64Avx2Sem.lean")));
             "mem-v4-avx2-unbounded"
         }
+        ProofMode::Avx512Unbounded => {
+            modules.push(("X86_64LoopInv", proof_dir.join("X86_64LoopInv.lean")));
+            modules.push(("X86_64Avx2Sem", proof_dir.join("X86_64Avx2Sem.lean")));
+            "mem-v5-avx512-unbounded"
+        }
     };
     // Resolve effective `.olean` BLAKE3 pins: explicit CLI `--expected-olean-blake3` takes
     // precedence; otherwise, for compiled-in anchored closures + pinned Lean 4.35, automatically
@@ -3251,6 +3738,16 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
             .iter()
             .map(|(m, h)| ((*m).to_string(), (*h).to_string()))
             .collect()
+    } else if proof_mode == ProofMode::Avx512Unbounded
+        && !trust.allow_unpinned_lean
+        && !ANCHORED_AVX512_OLEAN_BLAKE3.is_empty()
+        && ANCHORED_AVX512_SOURCE_CLOSURE == Some(semantics_blake3.as_str())
+        && lean_binary_sha256 == crate::pcc_elf::PINNED_LEAN_435_BINARY_SHA256
+    {
+        ANCHORED_AVX512_OLEAN_BLAKE3
+            .iter()
+            .map(|(m, h)| ((*m).to_string(), (*h).to_string()))
+            .collect()
     } else {
         BTreeMap::new()
     };
@@ -3270,53 +3767,235 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
     })?;
 
     let sandbox = LeanSandbox::create("mem_btv")?;
-    let tmp_lean = sandbox.root.join("VerifyMem.lean");
-    fs::write(&tmp_lean, lean_source).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed writing temporary Lean verification module: {e}"),
-        )
-    })?;
-    set_mode(&tmp_lean, 0o400);
 
-    let mut cmd = Command::new(&verified_lean_bin);
-    cmd.arg(&tmp_lean);
-    sandbox.apply_sanitized_env(&mut cmd, &verified_lean_bin, Some(&olean_dir.path));
+    let (lean_ms, out_stdout, combined, independent_kernel_recheck) =
+        if let Some(ind_tools) = ind_tools_opt {
+            // Split consumer module into pure theorem `.olean` (NO `import Lean`!) + audit module
+            let (thm_src, audit_src) = split_consumer_lean_for_independent_kernel(lean_source)?;
+            let thm_lean = sandbox.root.join("VerifyMemThm.lean");
+            let thm_olean = sandbox.root.join("VerifyMemThm.olean");
+            let audit_lean = sandbox.root.join("VerifyMemAudit.lean");
+            fs::write(&thm_lean, &thm_src).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed writing VerifyMemThm.lean: {e}"),
+                )
+            })?;
+            set_mode(&thm_lean, 0o400);
 
-    let out = run_command_with_timeout(cmd, timeout_ms, "lean")?;
-    let lean_ms = out.elapsed_ms;
-    set_mode(&tmp_lean, 0o600);
+            // Step 1: Compile consumer theorem module to temp `.olean` inside ephemeral `0700` dir
+            let mut compile_cmd = Command::new(&verified_lean_bin);
+            compile_cmd
+                .arg("-R")
+                .arg(&sandbox.root)
+                .arg("-o")
+                .arg(&thm_olean)
+                .arg(&thm_lean);
+            sandbox.apply_sanitized_env(&mut compile_cmd, &verified_lean_bin, Some(&olean_dir.path));
+            let compile_out = run_command_with_timeout(compile_cmd, timeout_ms, "lean -o VerifyMemThm.olean")?;
+            set_mode(&thm_lean, 0o600);
+            let compile_combined = format!("{}\n{}", compile_out.stdout, compile_out.stderr);
+            if !compile_out.success || compile_out.exit_code != Some(0) {
+                return Err(PccElfError::new(
+                    "E_PCC_LEAN_FAILED",
+                    format!(
+                        "pinned Lean kernel rejected `{PCC_MEM_THEOREM_NAME}` during .olean compilation (exit {:?})",
+                        compile_out.exit_code
+                    ),
+                )
+                .with_lean_details(compile_out.elapsed_ms, Vec::new(), Some(compile_combined)));
+            }
 
-    let combined = if out.stderr.is_empty() {
-        out.stdout.clone()
-    } else if out.stdout.is_empty() {
-        out.stderr.clone()
-    } else {
-        format!("{}\n{}", out.stdout, out.stderr)
-    };
+            // Step 2: Run programmatic `CommandElabM` nonce/stmt-bound audit against `VerifyMemThm.olean`
+            fs::write(&audit_lean, &audit_src).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed writing VerifyMemAudit.lean: {e}"),
+                )
+            })?;
+            set_mode(&audit_lean, 0o400);
+            let mut audit_cmd = Command::new(&verified_lean_bin);
+            audit_cmd.arg(&audit_lean);
+            apply_scrubbed_lean_env_with_paths(
+                &mut audit_cmd,
+                &verified_lean_bin,
+                &sandbox.cwd,
+                &sandbox.home,
+                &sandbox.tmp,
+                &[&sandbox.root, &olean_dir.path],
+            );
+            let audit_out = run_command_with_timeout(audit_cmd, timeout_ms, "lean VerifyMemAudit.lean")?;
+            set_mode(&audit_lean, 0o600);
+            let audit_combined = if audit_out.stderr.is_empty() {
+                audit_out.stdout.clone()
+            } else if audit_out.stdout.is_empty() {
+                audit_out.stderr.clone()
+            } else {
+                format!("{}\n{}", audit_out.stdout, audit_out.stderr)
+            };
+            let total_lean_ms = compile_out.elapsed_ms.saturating_add(audit_out.elapsed_ms);
+            if !audit_out.success || audit_out.exit_code != Some(0) {
+                let first_error_is_forbidden_axiom = audit_combined
+                    .lines()
+                    .find(|line| line.contains(": error"))
+                    .is_some_and(|line| line.contains("E_PCC_FORBIDDEN_AXIOM:"));
+                let code = if first_error_is_forbidden_axiom {
+                    "E_PCC_FORBIDDEN_AXIOM"
+                } else {
+                    "E_PCC_LEAN_FAILED"
+                };
+                return Err(PccElfError::new(
+                    code,
+                    format!(
+                        "pinned Lean audit rejected `{PCC_MEM_THEOREM_NAME}` (exit {:?})",
+                        audit_out.exit_code
+                    ),
+                )
+                .with_lean_details(total_lean_ms, Vec::new(), Some(audit_combined)));
+            }
 
-    if !out.success || out.exit_code != Some(0) {
-        let first_error_is_forbidden_axiom = combined
-            .lines()
-            .find(|line| line.contains(": error"))
-            .is_some_and(|line| line.contains("E_PCC_FORBIDDEN_AXIOM:"));
-        let code = if first_error_is_forbidden_axiom {
-            "E_PCC_FORBIDDEN_AXIOM"
+            // Step 3: Run pinned `leanchecker-paranoid --fresh --verbose VerifyMemThm` (env_clear!)
+            let ind_timeout = timeout_ms.max(DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS);
+            let mut lc_cmd = Command::new(&ind_tools.leanchecker_paranoid_bin);
+            lc_cmd.args(["--fresh", "--verbose", "VerifyMemThm"]);
+            apply_scrubbed_lean_env_with_paths(
+                &mut lc_cmd,
+                &verified_lean_bin,
+                &sandbox.cwd,
+                &sandbox.home,
+                &sandbox.tmp,
+                &[&sandbox.root, &olean_dir.path],
+            );
+            let lc_out = run_command_with_timeout(lc_cmd, ind_timeout, "leanchecker-paranoid")?;
+            let leanchecker_paranoid_ms = lc_out.elapsed_ms;
+            let lc_combined = format!("{}\n{}", lc_out.stdout, lc_out.stderr);
+            if !lc_out.success
+                || lc_out.exit_code != Some(0)
+                || !lc_out.stdout.contains("replaying VerifyMemThm with --fresh")
+            {
+                return Err(PccElfError::new(
+                    "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                    format!(
+                        "pinned `leanchecker-paranoid --fresh` rejected `VerifyMemThm` (exit {:?})",
+                        lc_out.exit_code
+                    ),
+                )
+                .with_lean_details(leanchecker_paranoid_ms, Vec::new(), Some(lc_combined)));
+            }
+
+            // Step 4: Run pinned `leanexport VerifyMemThm -- noble_mem_btv_sound` (env_clear!)
+            let mut exp_cmd = Command::new(&ind_tools.leanexport_bin);
+            exp_cmd.args(["VerifyMemThm", "--", PCC_MEM_THEOREM_NAME]);
+            apply_scrubbed_lean_env_with_paths(
+                &mut exp_cmd,
+                &verified_lean_bin,
+                &sandbox.cwd,
+                &sandbox.home,
+                &sandbox.tmp,
+                &[&sandbox.root, &olean_dir.path],
+            );
+            let exp_out = run_command_with_timeout(exp_cmd, ind_timeout, "leanexport")?;
+            let leanexport_ms = exp_out.elapsed_ms;
+            if !exp_out.success || exp_out.exit_code != Some(0) || exp_out.stdout.is_empty() {
+                let exp_combined = format!("{}\n{}", exp_out.stdout, exp_out.stderr);
+                return Err(PccElfError::new(
+                    "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                    format!(
+                        "pinned `leanexport` failed exporting `{PCC_MEM_THEOREM_NAME}` (exit {:?})",
+                        exp_out.exit_code
+                    ),
+                )
+                .with_lean_details(leanexport_ms, Vec::new(), Some(exp_combined)));
+            }
+            let export_path = sandbox.root.join("accepted.ndjson");
+            fs::write(&export_path, exp_out.stdout.as_bytes()).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                    format!("failed writing exported NDJSON `{}`: {e}", export_path.display()),
+                )
+            })?;
+            set_mode(&export_path, 0o400);
+
+            // Step 5: Audit exported NDJSON closure in pure safe Rust
+            let closure = inspect_lean_export_ndjson(&export_path, PCC_MEM_THEOREM_NAME)?;
+
+            // Step 6: Run pinned independent Rust Lean 4 kernel `nanoda_bin` (env_clear!)
+            let (nanoda_declarations_checked, nanoda_ms) = run_nanoda_on_export_file(
+                &ind_tools.nanoda_bin,
+                &verified_lean_bin,
+                &export_path,
+                &sandbox,
+                ind_timeout,
+            )?;
+            set_mode(&export_path, 0o600);
+
+            let report = IndependentKernelRecheckReport {
+                nanoda_passed: true,
+                nanoda_ms,
+                nanoda_declarations_checked,
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms,
+                leanexport_ms,
+                exported_bytes: closure.exported_bytes,
+                export_blake3: closure.export_blake3,
+                export_format_version: closure.format_version,
+                axioms: closure.axioms,
+                leanexport_sha256: ind_tools.leanexport_sha256,
+                nanoda_sha256: ind_tools.nanoda_sha256,
+                leanchecker_paranoid_sha256: ind_tools.leanchecker_paranoid_sha256,
+            };
+
+            (total_lean_ms, audit_out.stdout, audit_combined, Some(report))
         } else {
-            "E_PCC_LEAN_FAILED"
+            let tmp_lean = sandbox.root.join("VerifyMem.lean");
+            fs::write(&tmp_lean, lean_source).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed writing temporary Lean verification module: {e}"),
+                )
+            })?;
+            set_mode(&tmp_lean, 0o400);
+
+            let mut cmd = Command::new(&verified_lean_bin);
+            cmd.arg(&tmp_lean);
+            sandbox.apply_sanitized_env(&mut cmd, &verified_lean_bin, Some(&olean_dir.path));
+
+            let out = run_command_with_timeout(cmd, timeout_ms, "lean")?;
+            let lean_ms = out.elapsed_ms;
+            set_mode(&tmp_lean, 0o600);
+
+            let combined = if out.stderr.is_empty() {
+                out.stdout.clone()
+            } else if out.stdout.is_empty() {
+                out.stderr.clone()
+            } else {
+                format!("{}\n{}", out.stdout, out.stderr)
+            };
+
+            if !out.success || out.exit_code != Some(0) {
+                let first_error_is_forbidden_axiom = combined
+                    .lines()
+                    .find(|line| line.contains(": error"))
+                    .is_some_and(|line| line.contains("E_PCC_FORBIDDEN_AXIOM:"));
+                let code = if first_error_is_forbidden_axiom {
+                    "E_PCC_FORBIDDEN_AXIOM"
+                } else {
+                    "E_PCC_LEAN_FAILED"
+                };
+                return Err(PccElfError::new(
+                    code,
+                    format!(
+                        "pinned Lean kernel rejected `{PCC_MEM_THEOREM_NAME}` (exit {:?})",
+                        out.exit_code
+                    ),
+                )
+                .with_lean_details(lean_ms, Vec::new(), Some(combined)));
+            }
+            (lean_ms, out.stdout, combined, None)
         };
-        return Err(PccElfError::new(
-            code,
-            format!(
-                "pinned Lean kernel rejected `{PCC_MEM_THEOREM_NAME}` (exit {:?})",
-                out.exit_code
-            ),
-        )
-        .with_lean_details(lean_ms, Vec::new(), Some(combined)));
-    }
 
     let axioms = parse_and_validate_mem_lean_axioms_for_mode(
-        &out.stdout,
+        &out_stdout,
         PCC_MEM_THEOREM_NAME,
         audit_nonce,
         stmt_blake3,
@@ -3332,6 +4011,8 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
         lean_version,
         lean_binary_sha256,
         libleanshared_sha256,
+        libinit_shared_sha256,
+        nix_store_anchored,
         semantics_blake3,
         source_closure_anchored,
         olean_manifest_pinned: olean_dir.manifest_pinned,
@@ -3340,6 +4021,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
         axioms,
         axiom_breakdown,
         olean_cache_mode: olean_dir.cache_mode.to_string(),
+        independent_kernel_recheck,
     })
 }
 
@@ -3490,6 +4172,27 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
                 sb,
             )
         }
+        ProofMode::Avx512Unbounded => {
+            let mut spec = derive_unbounded_loop_spec(&ssa_fn)?;
+            spec.invariant_kind = PCC_AVX512_UNBOUNDED_INVARIANT_KIND.to_string();
+            let scope = ProofScope::Unbounded {
+                max_admissible_len: spec.max_admissible_len,
+            };
+            let (lm, sb) = render_avx512_unbounded_mem_btv_lean_module_with_nonce(
+                &extracted.bytes,
+                &ssa_fn,
+                &audit_nonce,
+            )?;
+            (
+                PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+                PCC_MEM_ASSURANCE_TIER_AVX512_UNBOUNDED.to_string(),
+                scope,
+                Some(spec),
+                Vec::new(),
+                lm,
+                sb,
+            )
+        }
     };
 
     let check = run_lean_mem_btv_check(&LeanMemCheckRequest {
@@ -3499,6 +4202,7 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
         timeout_ms: args.timeout_ms,
         proof_mode: args.proof_mode,
         cold_verify: args.cold_verify,
+        independent_kernel: false,
         audit_nonce: &audit_nonce,
         stmt_blake3: &stmt_blake3,
         trust: &args.trust,
@@ -3513,13 +4217,18 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
         &check.lean_version,
         &check.lean_binary_sha256,
         &check.libleanshared_sha256,
+        &check.libinit_shared_sha256,
+        check.nix_store_anchored,
         check.source_closure_anchored,
         check.olean_manifest_pinned,
         args.cold_verify,
         args.proof_mode.is_unbounded(),
         args.proof_mode == ProofMode::Avx2Unbounded,
+        args.proof_mode == ProofMode::Avx512Unbounded,
+        false,
     );
     let requires_avx2_popcnt = args.proof_mode.requires_avx2_popcnt();
+    let requires_avx512bw = args.proof_mode.requires_avx512bw();
 
     let note = NoblePccMemProofNote {
         schema: schema.clone(),
@@ -3545,6 +4254,11 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
         },
         unbounded_loop_spec,
         requires_avx2_popcnt: if requires_avx2_popcnt {
+            Some(true)
+        } else {
+            None
+        },
+        requires_avx512bw: if requires_avx512bw {
             Some(true)
         } else {
             None
@@ -3600,9 +4314,12 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
         writable_buf_params,
         frame_condition_proved: true,
         requires_avx2_popcnt,
+        requires_avx512bw,
         lean_version: check.lean_version,
         lean_binary_sha256: check.lean_binary_sha256,
         libleanshared_sha256: check.libleanshared_sha256,
+        libinit_shared_sha256: check.libinit_shared_sha256,
+        nix_store_anchored: check.nix_store_anchored,
         source_closure_anchored: check.source_closure_anchored,
         olean_manifest_pinned: check.olean_manifest_pinned,
         olean_module_blake3: check.olean_module_blake3,
@@ -3789,7 +4506,14 @@ pub fn run_verify_mem_pcc(
         PCC_MEM_PROOF_SCHEMA => ProofMode::Bounded,
         PCC_MEM_PROOF_SCHEMA_V3 => match note.proof_scope {
             Some(ProofScope::Unbounded { .. }) => {
-                if note.requires_avx2_popcnt == Some(true)
+                if note.requires_avx512bw == Some(true)
+                    || note
+                        .unbounded_loop_spec
+                        .as_ref()
+                        .is_some_and(|s| s.invariant_kind == PCC_AVX512_UNBOUNDED_INVARIANT_KIND)
+                {
+                    ProofMode::Avx512Unbounded
+                } else if note.requires_avx2_popcnt == Some(true)
                     || note
                         .unbounded_loop_spec
                         .as_ref()
@@ -3805,6 +4529,22 @@ pub fn run_verify_mem_pcc(
         _ => ProofMode::Bounded,
     };
     let effective_mode = match args.proof_mode {
+        Some(ProofMode::Avx512Unbounded) => {
+            if note_mode != ProofMode::Avx512Unbounded {
+                return Err(verify_fail(
+                    PccElfError::new(
+                        "E_PCC_PROOF_SCOPE_MISMATCH",
+                        format!(
+                            "verify-mem-pcc requested `--proof-mode avx512-unbounded`, but embedded note `{}` does not claim AVX-512 unbounded scope",
+                            note.schema
+                        ),
+                    ),
+                    Some(actual_text_blake3),
+                    Some(expected_ssa_blake3),
+                ));
+            }
+            ProofMode::Avx512Unbounded
+        }
         Some(ProofMode::Avx2Unbounded) => {
             if note_mode != ProofMode::Avx2Unbounded {
                 return Err(verify_fail(
@@ -3956,6 +4696,36 @@ pub fn run_verify_mem_pcc(
                 sb,
             )
         }
+        ProofMode::Avx512Unbounded => {
+            let spec = derive_unbounded_loop_spec(&ssa_fn).map_err(|e| {
+                verify_fail(
+                    e,
+                    Some(actual_text_blake3.clone()),
+                    Some(expected_ssa_blake3.clone()),
+                )
+            })?;
+            let scope = ProofScope::Unbounded {
+                max_admissible_len: spec.max_admissible_len,
+            };
+            let (lm, sb) = render_avx512_unbounded_mem_btv_lean_module_with_nonce(
+                &extracted.bytes,
+                &ssa_fn,
+                &audit_nonce,
+            )
+            .map_err(|e| {
+                verify_fail(
+                    e,
+                    Some(actual_text_blake3.clone()),
+                    Some(expected_ssa_blake3.clone()),
+                )
+            })?;
+            (
+                scope,
+                PCC_MEM_ASSURANCE_TIER_AVX512_UNBOUNDED.to_string(),
+                lm,
+                sb,
+            )
+        }
     };
 
     let check = run_lean_mem_btv_check(&LeanMemCheckRequest {
@@ -3965,6 +4735,7 @@ pub fn run_verify_mem_pcc(
         timeout_ms: args.timeout_ms,
         proof_mode: effective_mode,
         cold_verify: args.cold_verify,
+        independent_kernel: args.independent_kernel,
         audit_nonce: &audit_nonce,
         stmt_blake3: &stmt_blake3,
         trust: &args.trust,
@@ -3983,17 +4754,26 @@ pub fn run_verify_mem_pcc(
         &check.semantics_blake3,
         &check.lean_version,
     );
+    let independent_kernel_verified = check
+        .independent_kernel_recheck
+        .as_ref()
+        .is_some_and(|r| r.nanoda_passed && r.leanchecker_paranoid_passed);
     let tcb_disclosure = build_mem_tcb_disclosure(
         &check.lean_version,
         &check.lean_binary_sha256,
         &check.libleanshared_sha256,
+        &check.libinit_shared_sha256,
+        check.nix_store_anchored,
         check.source_closure_anchored,
         check.olean_manifest_pinned,
         args.cold_verify,
         effective_mode.is_unbounded(),
         effective_mode == ProofMode::Avx2Unbounded,
+        effective_mode == ProofMode::Avx512Unbounded,
+        independent_kernel_verified,
     );
     let requires_avx2_popcnt = effective_mode.requires_avx2_popcnt();
+    let requires_avx512bw = effective_mode.requires_avx512bw();
     let max_admissible_len_str = proof_scope.max_admissible_len_str();
 
     Ok(VerifyMemPccReceipt {
@@ -4023,9 +4803,12 @@ pub fn run_verify_mem_pcc(
         writable_buf_params,
         frame_condition_proved: true,
         requires_avx2_popcnt,
+        requires_avx512bw,
         lean_version: check.lean_version,
         lean_binary_sha256: check.lean_binary_sha256,
         libleanshared_sha256: check.libleanshared_sha256,
+        libinit_shared_sha256: check.libinit_shared_sha256,
+        nix_store_anchored: check.nix_store_anchored,
         source_closure_anchored: check.source_closure_anchored,
         olean_manifest_pinned: check.olean_manifest_pinned,
         olean_module_blake3: check.olean_module_blake3,
@@ -4038,8 +4821,9 @@ pub fn run_verify_mem_pcc(
         audit_nonce,
         stmt_blake3,
         olean_cache_mode: check.olean_cache_mode,
+        independent_kernel_recheck: check.independent_kernel_recheck,
         tcb_disclosure,
-        trust_model: "zero-trust consumer: loader-view ELF64 + data-only v2/v3 note + pinned Lean binary SHA-256 + private 0700 BLAKE3-authenticated/pinned .olean cache + nonce/stmt-bound zero-library-axiom Lean 4.35 kernel re-proof + direct W^X verified_text_bytes_hex handoff".to_string(),
+        trust_model: "zero-trust consumer: loader-view ELF64 + data-only v2/v3 note + immutable /nix/store/ anchored pinned Lean closure + private 0700 BLAKE3-authenticated/pinned .olean cache + nonce/stmt-bound pure-kernel Lean 4.35 re-proof + optional independent nanoda_bin & leanchecker-paranoid replay + post-mprotect(RX) verified handle handoff".to_string(),
     })
 }
 
@@ -4168,6 +4952,7 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
             proof_scope: None,
             unbounded_loop_spec: None,
             requires_avx2_popcnt: None,
+            requires_avx512bw: None,
         };
         let encoded = encode_mem_pcc_note_payload(&valid_note).unwrap();
         let decoded = parse_mem_pcc_note_payload(&encoded).unwrap();
@@ -4466,5 +5251,89 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
         assert_eq!(err_forged.code, "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hw51_avx512_mode_split_and_ndjson_export_audit_fail_closed() {
+        assert_eq!(
+            ProofMode::parse_cli("avx512-unbounded").unwrap(),
+            ProofMode::Avx512Unbounded
+        );
+        assert!(ProofMode::Avx512Unbounded.is_unbounded());
+        assert!(ProofMode::Avx512Unbounded.requires_avx512bw());
+        assert!(!ProofMode::Avx512Unbounded.requires_avx2_popcnt());
+        assert!(ProofMode::Avx512Unbounded.is_pure_kernel_simd());
+
+        // Strictly zero native axioms in Avx512Unbounded
+        assert!(is_allowed_mem_btv_axiom_for_mode(
+            "propext",
+            PCC_MEM_THEOREM_NAME,
+            ProofMode::Avx512Unbounded
+        ));
+        assert!(!is_allowed_mem_btv_axiom_for_mode(
+            "noble_mem_btv_sound._native.bv_decide.ax_1_5",
+            PCC_MEM_THEOREM_NAME,
+            ProofMode::Avx512Unbounded
+        ));
+        assert!(!is_allowed_mem_btv_axiom_for_mode(
+            "sorryAx",
+            PCC_MEM_THEOREM_NAME,
+            ProofMode::Avx512Unbounded
+        ));
+
+        // Consumer Lean split removes `import Lean` from VerifyMemThm and imports VerifyMemThm in Audit
+        let sample = "import Lean\nimport X86_64Avx2Sem\n\ntheorem noble_mem_btv_sound : True := trivial\n\nsection NobleMemPccAudit\n#eval ()\nend NobleMemPccAudit\n";
+        let (thm_src, audit_src) = split_consumer_lean_for_independent_kernel(sample).unwrap();
+        assert!(!thm_src.contains("import Lean"));
+        assert!(thm_src.contains("import X86_64Avx2Sem"));
+        assert!(thm_src.contains("theorem noble_mem_btv_sound"));
+        assert!(!thm_src.contains("NobleMemPccAudit"));
+        assert!(audit_src.contains("import Lean"));
+        assert!(audit_src.contains("import VerifyMemThm"));
+        assert!(audit_src.contains("section NobleMemPccAudit"));
+
+        // Export NDJSON closure auditor accepts valid theorem + standard axioms, rejects sorryAx/missing theorem
+        let tmp = std::env::temp_dir().join(format!(
+            "noble_ndjson_audit_{}_{}",
+            std::process::id(),
+            MEM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let good_path = tmp.join("good.ndjson");
+        fs::write(
+            &good_path,
+            concat!(
+                "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+                "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"propext\"}}\n",
+                "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"noble_mem_btv_sound\"}}\n",
+                "{\"axiom\":{\"name\":1}}\n",
+                "{\"thm\":{\"name\":2}}\n"
+            ),
+        )
+        .unwrap();
+        let ok = inspect_lean_export_ndjson(&good_path, "noble_mem_btv_sound").unwrap();
+        assert_eq!(ok.format_version, "3.1.0");
+        assert_eq!(ok.axioms, vec!["propext".to_string()]);
+
+        let bad_ax_path = tmp.join("bad_ax.ndjson");
+        fs::write(
+            &bad_ax_path,
+            concat!(
+                "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+                "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"sorryAx\"}}\n",
+                "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"noble_mem_btv_sound\"}}\n",
+                "{\"axiom\":{\"name\":1}}\n",
+                "{\"thm\":{\"name\":2}}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_lean_export_ndjson(&bad_ax_path, "noble_mem_btv_sound")
+                .unwrap_err()
+                .code,
+            "E_PCC_INDEPENDENT_KERNEL_FAILED"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

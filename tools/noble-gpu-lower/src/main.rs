@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use noble_gpu_lower::affine_check::{
     audit_lowered_llvm_provenance, check_noble_buffer_linearity, AffineProofCertificate,
 };
-use noble_gpu_lower::avx2_emit::{run_emit_avx2_pcc, EmitAvx2PccArgs};
+use noble_gpu_lower::avx2_emit::{
+    run_emit_avx2_pcc, run_emit_avx512_pcc, EmitAvx2PccArgs, EmitAvx512PccArgs,
+};
 use noble_gpu_lower::build_ffi::{run_build_ffi, BuildFfiArgs};
 use noble_gpu_lower::certify::{
     run_build_native, run_certify_kernel, run_unified_certify, BuildNativeArgs, CertifyArgs,
@@ -44,8 +46,9 @@ use noble_gpu_lower::pcc_elf::{
     PccElfError, ProveElfBtvArgs, VerifyElfPccArgs, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR,
 };
 use noble_gpu_lower::pcc_mem::{
-    parse_bounds_csv, run_prove_mem_btv, run_verify_mem_pcc, ProofMode, ProveMemBtvArgs,
-    VerifyMemPccArgs, DEFAULT_MEM_FUEL, DEFAULT_MEM_LEAN_TIMEOUT_MS, DEFAULT_MEM_UNROLL,
+    parse_bounds_csv, run_prove_mem_btv, run_verify_mem_pcc, run_verify_nanoda_export, ProofMode,
+    ProveMemBtvArgs, VerifyMemPccArgs, DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS, DEFAULT_MEM_FUEL,
+    DEFAULT_MEM_LEAN_TIMEOUT_MS, DEFAULT_MEM_UNROLL,
 };
 use noble_gpu_lower::refinement_store::{
     parse_u64_dec_or_hex, resolve_and_check_call, run_propagate_hash, run_register_refinement,
@@ -1267,6 +1270,11 @@ fn main() {
         } else {
             None
         };
+        let requires_avx512bw = if cli_has_flag(rest, "--requires-avx512bw") {
+            Some(true)
+        } else {
+            None
+        };
         let rargs = RegisterRefinementArgs {
             store_path,
             ref_path,
@@ -1281,6 +1289,7 @@ fn main() {
             stmt_blake3,
             required_out_bytes,
             requires_avx2_popcnt,
+            requires_avx512bw,
         };
         match run_register_refinement(&rargs) {
             Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
@@ -1798,6 +1807,66 @@ fn main() {
         }
         return;
     }
+    if args.get(1).map(String::as_str) == Some("emit-avx512-pcc") {
+        let rest = &args[2..];
+        let ssa_path = match cli_arg_val(rest, "--ssa") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-avx512-pcc requires --ssa <PATH> --fn <FN_NAME> --out-elf <PATH>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let fn_name = match cli_arg_val(rest, "--fn") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-avx512-pcc requires --fn <FN_NAME>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let out_elf_path = match cli_arg_val(rest, "--out-elf") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-avx512-pcc requires --out-elf <PATH>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let eargs = EmitAvx512PccArgs {
+            ssa_path,
+            fn_name,
+            out_elf_path,
+        };
+        match run_emit_avx512_pcc(&eargs) {
+            Ok(receipt) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                );
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "rejected",
+                        "compiled": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                    }))
+                    .unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("prove-mem-btv") {
         let rest = &args[2..];
         let elf_path = match cli_arg_val(rest, "--elf") {
@@ -1996,6 +2065,7 @@ fn main() {
         };
         let cold_verify =
             cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
+        let independent_kernel = cli_has_flag(rest, "--independent-kernel");
         let trust = match parse_lean_trust_options(rest) {
             Ok(t) => t,
             Err(err) => {
@@ -2018,6 +2088,7 @@ fn main() {
             timeout_ms,
             proof_mode,
             cold_verify,
+            independent_kernel,
             trust,
         };
         match run_verify_mem_pcc(&vargs) {
@@ -2035,6 +2106,61 @@ fn main() {
                         fail.text_blake3.as_deref(),
                         fail.ssa_blake3.as_deref(),
                     ))
+                    .unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("verify-nanoda-export") {
+        let rest = &args[2..];
+        let export_path = match cli_arg_val(rest, "--export") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-nanoda-export requires --export <PATH> [--theorem <NAME>] [--lean-bin <PATH>]"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let theorem_name =
+            cli_arg_val(rest, "--theorem").unwrap_or_else(|| "noble_mem_btv_sound".to_string());
+        let lean_bin = PathBuf::from(
+            cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+        );
+        let timeout_ms = cli_arg_val(rest, "--timeout-ms")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS);
+        let trust = match parse_lean_trust_options(rest) {
+            Ok(t) => t,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
+                );
+                std::process::exit(2);
+            }
+        };
+        match run_verify_nanoda_export(&export_path, &theorem_name, &lean_bin, timeout_ms, &trust) {
+            Ok(receipt) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                );
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "rejected",
+                        "verified": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                        "lean_ms": err.lean_ms.unwrap_or(0),
+                        "lean_output": err.lean_output,
+                    }))
                     .unwrap_or_default()
                 );
                 std::process::exit(1);

@@ -1,0 +1,2807 @@
+{
+  "schema": "noble-hw51-cpp-avx512-nanoda/v1",
+  "milestone": "GPU-HW-51B",
+  "status": "PASS",
+  "generated_at_utc": "2026-12-01T15:20:58.071Z",
+  "elapsed_ms": 1097208,
+  "host": {
+    "arch": "x64",
+    "cpus": 32,
+    "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+  },
+  "toolchain_pins": {
+    "nix_store_prefix": "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/",
+    "nix_store_anchored": true,
+    "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+    "libleanshared_sha256": "efef27df56f2197139afe12f1a2b63913a05f1aba81ce88824c44100431ed8c4",
+    "libinit_shared_sha256": "7831b707e868cee76c353d26649fbd8981b2f4d7e0329af55bbf4fa9e0c69350",
+    "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+    "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+    "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
+    "unified_pcc_text_hash_domain": "BLAKE3(\"noble-pcc-text/v1\\0\" || text_bytes)",
+    "lean_child_env_scrubbed": true
+  },
+  "part_a_avx512_full_u8_and_independent_kernel": {
+    "kernels_compiled_and_proved": 4,
+    "all_zero_native_axioms": true,
+    "all_nanoda_passed": true,
+    "all_leanchecker_paranoid_passed": true,
+    "total_handle_checked_differential_vectors": 52,
+    "kernels": [
+      {
+        "id": "K1_resp_wire_ctrl_scan",
+        "fn_name": "resp_wire_ctrl_scan",
+        "description": "7-byte RESP wire structural classifier (`$`, `+`, `:`, `-`, `*`, CR, LF)",
+        "matched_bytes": [
+          10,
+          13,
+          36,
+          42,
+          43,
+          45,
+          58
+        ],
+        "has_bytes_ge_64": false,
+        "has_bytes_ge_128": false,
+        "text_size_bytes": 283,
+        "text_blake3": "bc79f5525136cf3f71dd5322b7091f3e6679cd502b6b273deed88f5cc38930df",
+        "ssa_blake3": "942f2cb3843b4192dc8d8248be0cc8c19f747885bff9c100423f753b9ac3f7ea",
+        "stmt_blake3": "25cf62517f3f394d73f4c7a45ac304eb4af89e6e2b7a6d6b4075527fb3aba667",
+        "proof_mode": "avx512-unbounded",
+        "requires_avx512bw": true,
+        "nix_store_anchored": true,
+        "prove_lean_ms": 996,
+        "verify_lean_ms": 1780,
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "standard_axioms_count": 3,
+        "consumer_native_axioms_count": 0,
+        "library_native_axioms_count": 0,
+        "total_axioms_count": 3,
+        "olean_cache_mode": "private_0700_pinned_blake3_authenticated",
+        "source_closure_anchored": true,
+        "olean_manifest_pinned": true,
+        "independent_kernel_recheck": {
+          "nanoda_passed": true,
+          "nanoda_ms": 4689,
+          "nanoda_declarations_checked": 5101,
+          "leanchecker_paranoid_passed": true,
+          "leanchecker_paranoid_ms": 124213,
+          "leanexport_ms": 2123,
+          "exported_bytes": 53365437,
+          "export_blake3": "d73f39ee32d3d3f7da91e5398ee35d8f5d6166f0978fd3f6465e9a3baab6f707",
+          "export_format_version": "3.1.0",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+          "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+          "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea"
+        },
+        "handle_checked_vectors_passed": 13
+      },
+      {
+        "id": "K2_resp_sigil_scan",
+        "fn_name": "resp_sigil_scan",
+        "description": "4-byte RESP wire sigil scanner (`$`, `+`, `:`, `-`)",
+        "matched_bytes": [
+          36,
+          43,
+          45,
+          58
+        ],
+        "has_bytes_ge_64": false,
+        "has_bytes_ge_128": false,
+        "text_size_bytes": 283,
+        "text_blake3": "4035ef32e1e64443513489fbb2e7c9b285f1aaf0fcbace2d94973185051fb482",
+        "ssa_blake3": "2277b48f4e42b9e26c3c4a33ade0162c2882a05851f40c1397a6e0bb075e595d",
+        "stmt_blake3": "f09477dfec02c00b9b1bac713b81520bfb896f801679eef07fc7aa761c53e0e2",
+        "proof_mode": "avx512-unbounded",
+        "requires_avx512bw": true,
+        "nix_store_anchored": true,
+        "prove_lean_ms": 996,
+        "verify_lean_ms": 1841,
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "standard_axioms_count": 3,
+        "consumer_native_axioms_count": 0,
+        "library_native_axioms_count": 0,
+        "total_axioms_count": 3,
+        "olean_cache_mode": "private_0700_pinned_blake3_authenticated",
+        "source_closure_anchored": true,
+        "olean_manifest_pinned": true,
+        "independent_kernel_recheck": {
+          "nanoda_passed": true,
+          "nanoda_ms": 4609,
+          "nanoda_declarations_checked": 5101,
+          "leanchecker_paranoid_passed": true,
+          "leanchecker_paranoid_ms": 129056,
+          "leanexport_ms": 2143,
+          "exported_bytes": 53363023,
+          "export_blake3": "93b4b0686c8bec74da3bd45b63892a2dfccef3317985ed72dc9c37ab7b9f25af",
+          "export_format_version": "3.1.0",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+          "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+          "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea"
+        },
+        "handle_checked_vectors_passed": 13
+      },
+      {
+        "id": "K4_resp_delim_scan",
+        "fn_name": "resp_delim_scan",
+        "description": "6-byte RESP delimiter scanner (`\\n`, `\\r`, `' '`, `$`, `*`, `:`)",
+        "matched_bytes": [
+          10,
+          13,
+          32,
+          36,
+          42,
+          58
+        ],
+        "has_bytes_ge_64": false,
+        "has_bytes_ge_128": false,
+        "text_size_bytes": 283,
+        "text_blake3": "34238ecc7b8f6a513da8e8d8e5e67b89a06479cd192537c6176867c7e7702dbc",
+        "ssa_blake3": "d747288e727c829027ed55625d0cc9207f5fc76492fc2b2efa81e2be45614d42",
+        "stmt_blake3": "91975f4b2f26c9b6429ad4c900f4e9f4b7d10ba3a50d9511d92bc3d5ff3f7724",
+        "proof_mode": "avx512-unbounded",
+        "requires_avx512bw": true,
+        "nix_store_anchored": true,
+        "prove_lean_ms": 1016,
+        "verify_lean_ms": 1771,
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "standard_axioms_count": 3,
+        "consumer_native_axioms_count": 0,
+        "library_native_axioms_count": 0,
+        "total_axioms_count": 3,
+        "olean_cache_mode": "private_0700_pinned_blake3_authenticated",
+        "source_closure_anchored": true,
+        "olean_manifest_pinned": true,
+        "independent_kernel_recheck": {
+          "nanoda_passed": true,
+          "nanoda_ms": 4667,
+          "nanoda_declarations_checked": 5101,
+          "leanchecker_paranoid_passed": true,
+          "leanchecker_paranoid_ms": 129413,
+          "leanexport_ms": 2043,
+          "exported_bytes": 53364483,
+          "export_blake3": "2a09e83ba8a3cb0389df99457969d219cdc16dc3d044b261cf556d353236c532",
+          "export_format_version": "3.1.0",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+          "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+          "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea"
+        },
+        "handle_checked_vectors_passed": 13
+      },
+      {
+        "id": "K5_utf8_high_ascii_scan",
+        "fn_name": "utf8_high_ascii_scan",
+        "description": "7-byte full-u8 (0..255) UTF-8 lead + high-ASCII scanner (`$`, `A`, `Z`, `~`, 0xC2, 0xF0, 0xFF)",
+        "matched_bytes": [
+          36,
+          65,
+          90,
+          126,
+          194,
+          240,
+          255
+        ],
+        "has_bytes_ge_64": true,
+        "has_bytes_ge_128": true,
+        "text_size_bytes": 283,
+        "text_blake3": "fd1e8ccf177dd3cab507b3bbf9fb054d30b9d3c3c2d7fb143068ca7adaf18f03",
+        "ssa_blake3": "7db1e49f0b514f9abe98d2828f6c466c17a41abda0c3cf70b5237be4dd09e0e7",
+        "stmt_blake3": "4a963d0edefa2ee6375d0dbfe1e111bb94a5919f0525c0761a6a1d8f8ec75d59",
+        "proof_mode": "avx512-unbounded",
+        "requires_avx512bw": true,
+        "nix_store_anchored": true,
+        "prove_lean_ms": 1056,
+        "verify_lean_ms": 1800,
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "standard_axioms_count": 3,
+        "consumer_native_axioms_count": 0,
+        "library_native_axioms_count": 0,
+        "total_axioms_count": 3,
+        "olean_cache_mode": "private_0700_pinned_blake3_authenticated",
+        "source_closure_anchored": true,
+        "olean_manifest_pinned": true,
+        "independent_kernel_recheck": {
+          "nanoda_passed": true,
+          "nanoda_ms": 4578,
+          "nanoda_declarations_checked": 5101,
+          "leanchecker_paranoid_passed": true,
+          "leanchecker_paranoid_ms": 128454,
+          "leanexport_ms": 2103,
+          "exported_bytes": 53366499,
+          "export_blake3": "dd16ff536fdd7b77d55494129ed9ae2b6ddb7a0e3ba3ac73165eb605b38982b9",
+          "export_format_version": "3.1.0",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+          "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+          "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea"
+        },
+        "handle_checked_vectors_passed": 13
+      }
+    ],
+    "k1_avx2_independent_kernel": {
+      "verified": true,
+      "proof_mode": "avx2-unbounded",
+      "lean_ms": 1711,
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "total_axioms_count": 3,
+      "independent_kernel_recheck": {
+        "nanoda_passed": true,
+        "nanoda_ms": 4026,
+        "nanoda_declarations_checked": 5056,
+        "leanchecker_paranoid_passed": true,
+        "leanchecker_paranoid_ms": 128780,
+        "leanexport_ms": 2123,
+        "exported_bytes": 54088454,
+        "export_blake3": "8826772625615c88db1cd7c689c9e8b0802aaad3dcd891bd061c8b685e61fcf5",
+        "export_format_version": "3.1.0",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+        "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea"
+      }
+    },
+    "k5_cold_verify_independent_kernel": {
+      "verified": true,
+      "proof_mode": "avx512-unbounded",
+      "olean_cache_mode": "cold_ephemeral",
+      "lean_ms": 1801,
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "total_axioms_count": 3,
+      "independent_kernel_recheck": {
+        "nanoda_passed": true,
+        "nanoda_ms": 4617,
+        "nanoda_declarations_checked": 5101,
+        "leanchecker_paranoid_passed": true,
+        "leanchecker_paranoid_ms": 128990,
+        "leanexport_ms": 2041,
+        "exported_bytes": 53366499,
+        "export_blake3": "dd16ff536fdd7b77d55494129ed9ae2b6ddb7a0e3ba3ac73165eb605b38982b9",
+        "export_format_version": "3.1.0",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+        "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea"
+      }
+    }
+  },
+  "part_b_post_rx_opaque_handle_and_redteam": {
+    "handle_api": [
+      "noble_verified_handle_create (post-mprotect(RX) BLAKE3 directly on finalized RX page)",
+      "noble_verified_handle_invoke (live rsp + u64 scope + noWrap + aliasing + stack disjointness)",
+      "noble_verified_handle_destroy"
+    ],
+    "positive_baseline": {
+      "ok": true,
+      "executed": true,
+      "error_code": "OK",
+      "ret": "1438",
+      "live_rsp": "0x7fffffff73d8",
+      "cpuid_avx512bw_ok": true,
+      "handle_create_us": 9.188,
+      "median_invoke_overhead_ns": 4.83,
+      "iqr_invoke_overhead_ns": 0.02
+    },
+    "all_7_redteam_controls_rejected": true,
+    "controls": {
+      "control_1_relocated_lean_and_libleanshared_in_tmp": {
+        "rejected": true,
+        "error_code": "E_PCC_LEAN_UNANCHORED_PATH"
+      },
+      "control_2_planted_corrupted_export_to_nanoda": {
+        "rejected": true,
+        "error_code": "E_PCC_INDEPENDENT_KERNEL_FAILED"
+      },
+      "control_3_post_rx_hash_mismatch": {
+        "ok": false,
+        "executed": false,
+        "handle_null": true,
+        "error_code": "E_EXEC_TEXT_HASH_MISMATCH"
+      },
+      "control_4_mutated_n_2_62_handle_invoke": {
+        "ok": false,
+        "executed": false,
+        "error_code": "E_REFINEMENT_SCOPE_EXCEEDED"
+      },
+      "control_5_overlapping_input_output_handle_invoke": {
+        "ok": false,
+        "executed": false,
+        "error_code": "E_CALL_PRECOND_ALIASING"
+      },
+      "control_6_stack_buf_live_rsp_overlap_handle_invoke": {
+        "ok": false,
+        "executed": false,
+        "error_code": "E_CALL_PRECOND_STACK_OVERLAP",
+        "stack_buf_addr": "0x7fffffff7540",
+        "live_rsp": "0x7fffffff73d8"
+      },
+      "control_7_mutated_avx512_lut_lean_prove": {
+        "rejected": true,
+        "error_code": "E_PCC_LEAN_FAILED"
+      },
+      "bonus_cpuid_no_avx512bw": {
+        "ok": false,
+        "executed": false,
+        "handle_null": true,
+        "error_code": "E_CALL_PRECOND_NO_AVX512BW"
+      }
+    }
+  },
+  "part_c_honest_checked_handle_sweep": {
+    "trials_per_tier": 21,
+    "nix_enforce_no_native_disabled_for_clang": true,
+    "c5_and_c6_timed_through_noble_verified_handle_invoke": true,
+    "c4a_hw50_49gbs_root_cause_fix": {
+      "explanation": "In HW-50, C4a was compiled with `-march=native -mavx2` and `for (; i + 32 <= n; i += 32)`. On Zen 5 (AVX-512VL+BW), Clang lowered `_mm256_cmpeq_epi8 + _mm256_movemask_epi8` to EVEX `vptestmb %ymm,%ymm,%k0 + kmovd %k0,%r8d` (mask-register domain crossing) AND emitted a 4-instruction loop-IV dependency (`lea + add + cmp + mov`), throttling C4a to ~49 GB/s. Fixing C4a to `end = n & ~31LL` + `-mno-avx512f` emits genuine pure AVX2 (`vpcmpeqb + vpmovmskb + not + popcnt`) reaching ~79 GB/s parity with C5!",
+      "old_c4a_vptestmb_instrs": 1,
+      "old_c4a_kmov_instrs": 1,
+      "fixed_c4a_vptestmb_instrs": 0,
+      "fixed_c4a_kmov_instrs": 0
+    },
+    "disassembly_audit": {
+      "K1_C3a_clang_idiomatic": {
+        "symbol": "c3a_k1",
+        "instruction_count": 194,
+        "text_bytes": 932,
+        "vectorized": true,
+        "max_vector_width_bits": 512,
+        "xmm_instrs": 69,
+        "ymm_instrs": 4,
+        "zmm_instrs": 17,
+        "vpshufb_instrs": 0,
+        "vpcmpeqb_instrs": 35,
+        "vptestmb_instrs": 0,
+        "kmov_instrs": 0,
+        "popcnt_instrs": 0,
+        "vmovdqu_instrs": 0,
+        "disassembly_excerpt": [
+          "       0: 48 85 d2                     \ttestq\t%rdx, %rdx",
+          "       3: 7e 13                        \tjle\t0x18 <c3a_k1+0x18>",
+          "       5: 55                           \tpushq\t%rbp",
+          "       6: 48 89 e5                     \tmovq\t%rsp, %rbp",
+          "       9: 48 83 fa 07                  \tcmpq\t$0x7, %rdx",
+          "       d: 77 10                        \tja\t0x1f <c3a_k1+0x1f>",
+          "       f: 31 c0                        \txorl\t%eax, %eax",
+          "      11: 31 c9                        \txorl\t%ecx, %ecx",
+          "      13: e9 27 03 00 00               \tjmp\t0x33f <c3a_k1+0x33f>",
+          "      18: 31 c0                        \txorl\t%eax, %eax",
+          "      1a: e9 05 03 00 00               \tjmp\t0x324 <c3a_k1+0x324>",
+          "      1f: 49 b8 e0 ff ff ff ff ff ff 7f\tmovabsq\t$0x7fffffffffffffe0, %r8 # imm = 0x7FFFFFFFFFFFFFE0",
+          "      29: 48 83 fa 20                  \tcmpq\t$0x20, %rdx",
+          "      2d: 73 09                        \tjae\t0x38 <c3a_k1+0x38>",
+          "      2f: 31 c9                        \txorl\t%ecx, %ecx",
+          "      31: 31 c0                        \txorl\t%eax, %eax",
+          "      33: e9 17 02 00 00               \tjmp\t0x24f <c3a_k1+0x24f>",
+          "      38: c4 e2 79 78 0d 00 00 00 00   \tvpbroadcastb\t(%rip), %xmm1   # 0x41 <c3a_k1+0x41>",
+          "      41: c4 e2 79 78 15 00 00 00 00   \tvpbroadcastb\t(%rip), %xmm2   # 0x4a <c3a_k1+0x4a>",
+          "      4a: c4 e2 79 78 1d 00 00 00 00   \tvpbroadcastb\t(%rip), %xmm3   # 0x53 <c3a_k1+0x53>",
+          "      53: c4 e2 79 78 25 00 00 00 00   \tvpbroadcastb\t(%rip), %xmm4   # 0x5c <c3a_k1+0x5c>",
+          "      5c: c4 e2 79 78 2d 00 00 00 00   \tvpbroadcastb\t(%rip), %xmm5   # 0x65 <c3a_k1+0x65>",
+          "      65: c4 e2 79 78 35 00 00 00 00   \tvpbroadcastb\t(%rip), %xmm6   # 0x6e <c3a_k1+0x6e>",
+          "      6e: c4 e2 79 78 3d 00 00 00 00   \tvpbroadcastb\t(%rip), %xmm7   # 0x77 <c3a_k1+0x77>",
+          "      77: 48 89 d1                     \tmovq\t%rdx, %rcx",
+          "      7a: 4c 21 c1                     \tandq\t%r8, %rcx",
+          "      7d: c5 f9 ef c0                  \tvpxor\t%xmm0, %xmm0, %xmm0",
+          "      81: 31 c0                        \txorl\t%eax, %eax",
+          "      83: c4 41 39 ef c0               \tvpxor\t%xmm8, %xmm8, %xmm8",
+          "      88: c4 41 31 ef c9               \tvpxor\t%xmm9, %xmm9, %xmm9",
+          "      8d: c4 41 29 ef d2               \tvpxor\t%xmm10, %xmm10, %xmm10",
+          "      92: 66 66 66 66 66 2e 0f 1f 84 00 00 00 00 00    \tnopw\t%cs:(%rax,%rax)",
+          "      a0: c5 7a 7e 1c 07               \tvmovq\t(%rdi,%rax), %xmm11",
+          "      a5: c5 7a 7e 64 07 08            \tvmovq\t0x8(%rdi,%rax), %xmm12"
+        ]
+      },
+      "K1_C3b_clang_autovec": {
+        "symbol": "c3b_k1",
+        "instruction_count": 260,
+        "text_bytes": 1310,
+        "vectorized": true,
+        "max_vector_width_bits": 512,
+        "xmm_instrs": 76,
+        "ymm_instrs": 7,
+        "zmm_instrs": 44,
+        "vpshufb_instrs": 0,
+        "vpcmpeqb_instrs": 49,
+        "vptestmb_instrs": 0,
+        "kmov_instrs": 0,
+        "popcnt_instrs": 0,
+        "vmovdqu_instrs": 3,
+        "disassembly_excerpt": [
+          "       0: 55                           \tpushq\t%rbp",
+          "       1: 48 89 e5                     \tmovq\t%rsp, %rbp",
+          "       4: 48 81 fa 80 00 00 00         \tcmpq\t$0x80, %rdx",
+          "       b: 7d 0a                        \tjge\t0x17 <c3b_k1+0x17>",
+          "       d: 45 31 c0                     \txorl\t%r8d, %r8d",
+          "      10: 31 c0                        \txorl\t%eax, %eax",
+          "      12: e9 57 01 00 00               \tjmp\t0x16e <c3b_k1+0x16e>",
+          "      17: 62 f2 7d 48 5a 05 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm0   # zmm0 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      21: 62 f2 7d 48 5a 0d 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm1   # zmm1 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      2b: 62 f2 7d 48 5a 15 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm2   # zmm2 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      35: 62 f2 7d 48 5a 1d 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm3   # zmm3 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      3f: 62 f2 7d 48 5a 25 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm4   # zmm4 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      49: 62 f2 7d 48 5a 2d 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm5   # zmm5 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      53: 62 f2 7d 48 5a 35 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm6   # zmm6 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      5d: 31 c9                        \txorl\t%ecx, %ecx",
+          "      5f: c5 c1 ef ff                  \tvpxor\t%xmm7, %xmm7, %xmm7",
+          "      63: 31 c0                        \txorl\t%eax, %eax",
+          "      65: 66 66 2e 0f 1f 84 00 00 00 00 00     \tnopw\t%cs:(%rax,%rax)",
+          "      70: 62 71 fe 48 6f 4c 0f 01      \tvmovdqu64\t0x40(%rdi,%rcx), %zmm9",
+          "      78: 62 71 fe 48 6f 04 0f         \tvmovdqu64\t(%rdi,%rcx), %zmm8",
+          "      7f: 62 f1 35 48 74 c9            \tvpcmpeqb\t%zmm1, %zmm9, %k1",
+          "      85: 62 f1 35 48 74 d2            \tvpcmpeqb\t%zmm2, %zmm9, %k2",
+          "      8b: 62 f1 35 48 74 c0            \tvpcmpeqb\t%zmm0, %zmm9, %k0",
+          "      91: 62 f1 35 48 74 de            \tvpcmpeqb\t%zmm6, %zmm9, %k3",
+          "      97: 62 f1 3d 48 74 e6            \tvpcmpeqb\t%zmm6, %zmm8, %k4",
+          "      9d: c4 e1 f4 45 ca               \tkorq\t%k2, %k1, %k1",
+          "      a2: 62 f1 35 48 74 d4            \tvpcmpeqb\t%zmm4, %zmm9, %k2",
+          "      a8: c4 e1 fc 45 c1               \tkorq\t%k1, %k0, %k0",
+          "      ad: 62 f1 35 48 74 cb            \tvpcmpeqb\t%zmm3, %zmm9, %k1",
+          "      b3: c4 e1 f4 45 ca               \tkorq\t%k2, %k1, %k1",
+          "      b8: 62 f1 35 48 74 d5            \tvpcmpeqb\t%zmm5, %zmm9, %k2",
+          "      be: c4 e1 ec 45 d3               \tkorq\t%k3, %k2, %k2",
+          "      c3: 62 f1 3d 48 74 da            \tvpcmpeqb\t%zmm2, %zmm8, %k3",
+          "      c9: c4 e1 f4 45 ca               \tkorq\t%k2, %k1, %k1"
+        ]
+      },
+      "K1_C4a_hand_avx2_fixed_pure_avx2": {
+        "symbol": "c4a_k1",
+        "instruction_count": 368,
+        "text_bytes": 1680,
+        "vectorized": true,
+        "max_vector_width_bits": 256,
+        "xmm_instrs": 133,
+        "ymm_instrs": 117,
+        "zmm_instrs": 0,
+        "vpshufb_instrs": 18,
+        "vpcmpeqb_instrs": 45,
+        "vptestmb_instrs": 0,
+        "kmov_instrs": 0,
+        "popcnt_instrs": 9,
+        "vmovdqu_instrs": 9,
+        "disassembly_excerpt": [
+          "       0: 55                           \tpushq\t%rbp",
+          "       1: 48 89 e5                     \tmovq\t%rsp, %rbp",
+          "       4: 48 83 e4 e0                  \tandq\t$-0x20, %rsp",
+          "       8: 48 81 ec 80 00 00 00         \tsubq\t$0x80, %rsp",
+          "       f: 48 83 fa 20                  \tcmpq\t$0x20, %rdx",
+          "      13: 7c 32                        \tjl\t0x47 <c4a_k1+0x47>",
+          "      15: 48 b8 e0 ff ff ff ff ff ff 7f\tmovabsq\t$0x7fffffffffffffe0, %rax # imm = 0x7FFFFFFFFFFFFFE0",
+          "      1f: 48 21 d0                     \tandq\t%rdx, %rax",
+          "      22: 48 ff c8                     \tdecq\t%rax",
+          "      25: 49 89 c1                     \tmovq\t%rax, %r9",
+          "      28: 49 c1 e9 05                  \tshrq\t$0x5, %r9",
+          "      2c: 49 ff c1                     \tincq\t%r9",
+          "      2f: 45 89 c8                     \tmovl\t%r9d, %r8d",
+          "      32: 41 83 e0 07                  \tandl\t$0x7, %r8d",
+          "      36: 48 3d e0 00 00 00            \tcmpq\t$0xe0, %rax",
+          "      3c: 73 12                        \tjae\t0x50 <c4a_k1+0x50>",
+          "      3e: 31 c0                        \txorl\t%eax, %eax",
+          "      40: 31 c9                        \txorl\t%ecx, %ecx",
+          "      42: e9 ef 01 00 00               \tjmp\t0x236 <c4a_k1+0x236>",
+          "      47: 31 c9                        \txorl\t%ecx, %ecx",
+          "      49: 31 c0                        \txorl\t%eax, %eax",
+          "      4b: e9 4c 02 00 00               \tjmp\t0x29c <c4a_k1+0x29c>",
+          "      50: c4 e2 7d 78 05 00 00 00 00   \tvpbroadcastb\t(%rip), %ymm0   # 0x59 <c4a_k1+0x59>",
+          "      59: c4 e2 7d 5a 0d 00 00 00 00   \tvbroadcasti128\t(%rip), %ymm1   # ymm1 = mem[0,1,0,1]",
+          "      62: c4 e2 7d 5a 15 00 00 00 00   \tvbroadcasti128\t(%rip), %ymm2   # ymm2 = mem[0,1,0,1]",
+          "      6b: 49 83 e1 f8                  \tandq\t$-0x8, %r9",
+          "      6f: 31 c0                        \txorl\t%eax, %eax",
+          "      71: c5 e1 ef db                  \tvpxor\t%xmm3, %xmm3, %xmm3",
+          "      75: 31 c9                        \txorl\t%ecx, %ecx",
+          "      77: 66 0f 1f 84 00 00 00 00 00   \tnopw\t(%rax,%rax)",
+          "      80: c5 fe 6f 2c 0f               \tvmovdqu\t(%rdi,%rcx), %ymm5",
+          "      85: c5 fe 6f 74 0f 20            \tvmovdqu\t0x20(%rdi,%rcx), %ymm6",
+          "      8b: c5 fe 6f 7c 0f 40            \tvmovdqu\t0x40(%rdi,%rcx), %ymm7",
+          "      91: c5 fe 6f 64 0f 60            \tvmovdqu\t0x60(%rdi,%rcx), %ymm4"
+        ]
+      },
+      "K1_C4a_hw50_evex_regression_audit": {
+        "symbol": "c4a_k1_hw50_old",
+        "instruction_count": 226,
+        "text_bytes": 1070,
+        "vectorized": true,
+        "max_vector_width_bits": 512,
+        "xmm_instrs": 69,
+        "ymm_instrs": 14,
+        "zmm_instrs": 17,
+        "vpshufb_instrs": 2,
+        "vpcmpeqb_instrs": 35,
+        "vptestmb_instrs": 1,
+        "kmov_instrs": 1,
+        "popcnt_instrs": 1,
+        "vmovdqu_instrs": 1,
+        "disassembly_excerpt": [
+          "       0: 48 83 fa 20                  \tcmpq\t$0x20, %rdx",
+          "       4: 7d 07                        \tjge\t0xd <c4a_k1_hw50_old+0xd>",
+          "       6: 45 31 c0                     \txorl\t%r8d, %r8d",
+          "       9: 31 c0                        \txorl\t%eax, %eax",
+          "       b: eb 61                        \tjmp\t0x6e <c4a_k1_hw50_old+0x6e>",
+          "       d: c4 e2 7d 5a 05 00 00 00 00   \tvbroadcasti128\t(%rip), %ymm0   # ymm0 = mem[0,1,0,1]",
+          "      16: c4 e2 7d 5a 0d 00 00 00 00   \tvbroadcasti128\t(%rip), %ymm1   # ymm1 = mem[0,1,0,1]",
+          "      1f: c4 e2 7d 5a 15 00 00 00 00   \tvbroadcasti128\t(%rip), %ymm2   # ymm2 = mem[0,1,0,1]",
+          "      28: 31 c9                        \txorl\t%ecx, %ecx",
+          "      2a: 31 c0                        \txorl\t%eax, %eax",
+          "      2c: 0f 1f 40 00                  \tnopl\t(%rax)",
+          "      30: c5 fe 6f 1c 0f               \tvmovdqu\t(%rdi,%rcx), %ymm3",
+          "      35: c5 dd 71 d3 04               \tvpsrlw\t$0x4, %ymm3, %ymm4",
+          "      3a: c5 e5 db d8                  \tvpand\t%ymm0, %ymm3, %ymm3",
+          "      3e: c5 dd db e0                  \tvpand\t%ymm0, %ymm4, %ymm4",
+          "      42: c4 e2 75 00 db               \tvpshufb\t%ymm3, %ymm1, %ymm3",
+          "      47: c4 e2 6d 00 e4               \tvpshufb\t%ymm4, %ymm2, %ymm4",
+          "      4c: 62 f2 5d 28 26 c3            \tvptestmb\t%ymm3, %ymm4, %k0",
+          "      52: c5 7b 93 c0                  \tkmovd\t%k0, %r8d",
+          "      56: f3 45 0f b8 c0               \tpopcntl\t%r8d, %r8d",
+          "      5b: 4c 01 c0                     \taddq\t%r8, %rax",
+          "      5e: 4c 8d 41 20                  \tleaq\t0x20(%rcx), %r8",
+          "      62: 48 83 c1 40                  \taddq\t$0x40, %rcx",
+          "      66: 48 39 d1                     \tcmpq\t%rdx, %rcx",
+          "      69: 4c 89 c1                     \tmovq\t%r8, %rcx",
+          "      6c: 7e c2                        \tjle\t0x30 <c4a_k1_hw50_old+0x30>",
+          "      6e: 55                           \tpushq\t%rbp",
+          "      6f: 48 89 e5                     \tmovq\t%rsp, %rbp",
+          "      72: 48 89 d1                     \tmovq\t%rdx, %rcx",
+          "      75: 4c 29 c1                     \tsubq\t%r8, %rcx",
+          "      78: 0f 8e 94 03 00 00            \tjle\t0x412 <c4a_k1_hw50_old+0x412>",
+          "      7e: 48 83 f9 07                  \tcmpq\t$0x7, %rcx",
+          "      82: 77 08                        \tja\t0x8c <c4a_k1_hw50_old+0x8c>",
+          "      84: 4c 89 c1                     \tmovq\t%r8, %rcx"
+        ]
+      },
+      "K1_C4b_hand_avx512_c": {
+        "symbol": "c4b_k1",
+        "instruction_count": 330,
+        "text_bytes": 1663,
+        "vectorized": true,
+        "max_vector_width_bits": 512,
+        "xmm_instrs": 69,
+        "ymm_instrs": 4,
+        "zmm_instrs": 86,
+        "vpshufb_instrs": 18,
+        "vpcmpeqb_instrs": 35,
+        "vptestmb_instrs": 9,
+        "kmov_instrs": 9,
+        "popcnt_instrs": 9,
+        "vmovdqu_instrs": 9,
+        "disassembly_excerpt": [
+          "       0: 55                           \tpushq\t%rbp",
+          "       1: 48 89 e5                     \tmovq\t%rsp, %rbp",
+          "       4: 53                           \tpushq\t%rbx",
+          "       5: 48 83 fa 40                  \tcmpq\t$0x40, %rdx",
+          "       9: 7c 2e                        \tjl\t0x39 <c4b_k1+0x39>",
+          "       b: 48 89 d1                     \tmovq\t%rdx, %rcx",
+          "       e: 48 83 e1 c0                  \tandq\t$-0x40, %rcx",
+          "      12: 48 ff c9                     \tdecq\t%rcx",
+          "      15: 49 89 ca                     \tmovq\t%rcx, %r10",
+          "      18: 49 c1 ea 06                  \tshrq\t$0x6, %r10",
+          "      1c: 49 ff c2                     \tincq\t%r10",
+          "      1f: 45 89 d0                     \tmovl\t%r10d, %r8d",
+          "      22: 41 83 e0 07                  \tandl\t$0x7, %r8d",
+          "      26: 48 81 f9 c0 01 00 00         \tcmpq\t$0x1c0, %rcx            # imm = 0x1C0",
+          "      2d: 73 1f                        \tjae\t0x4e <c4b_k1+0x4e>",
+          "      2f: 31 c0                        \txorl\t%eax, %eax",
+          "      31: 45 31 c9                     \txorl\t%r9d, %r9d",
+          "      34: e9 27 02 00 00               \tjmp\t0x260 <c4b_k1+0x260>",
+          "      39: 31 c9                        \txorl\t%ecx, %ecx",
+          "      3b: 31 c0                        \txorl\t%eax, %eax",
+          "      3d: 49 89 d0                     \tmovq\t%rdx, %r8",
+          "      40: 49 29 c8                     \tsubq\t%rcx, %r8",
+          "      43: 0f 8f 9d 02 00 00            \tjg\t0x2e6 <c4b_k1+0x2e6>",
+          "      49: e9 14 06 00 00               \tjmp\t0x662 <c4b_k1+0x662>",
+          "      4e: 62 f2 7d 48 5a 05 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm0   # zmm0 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      58: 62 f2 7d 48 5a 0d 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm1   # zmm1 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      62: 62 f2 7d 48 5a 15 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm2   # zmm2 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      6c: 49 83 e2 f8                  \tandq\t$-0x8, %r10",
+          "      70: 31 c0                        \txorl\t%eax, %eax",
+          "      72: 45 31 c9                     \txorl\t%r9d, %r9d",
+          "      75: 66 66 2e 0f 1f 84 00 00 00 00 00     \tnopw\t%cs:(%rax,%rax)",
+          "      80: 62 b1 fe 48 6f 1c 0f         \tvmovdqu64\t(%rdi,%r9), %zmm3",
+          "      87: 62 b1 fe 48 6f 64 0f 01      \tvmovdqu64\t0x40(%rdi,%r9), %zmm4",
+          "      8f: 62 b1 fe 48 6f 6c 0f 02      \tvmovdqu64\t0x80(%rdi,%r9), %zmm5"
+        ]
+      },
+      "K5_C3a_clang_idiomatic": {
+        "symbol": "c3a_k5",
+        "instruction_count": 195,
+        "text_bytes": 916,
+        "vectorized": true,
+        "max_vector_width_bits": 512,
+        "xmm_instrs": 69,
+        "ymm_instrs": 4,
+        "zmm_instrs": 17,
+        "vpshufb_instrs": 0,
+        "vpcmpeqb_instrs": 35,
+        "vptestmb_instrs": 0,
+        "kmov_instrs": 0,
+        "popcnt_instrs": 0,
+        "vmovdqu_instrs": 0,
+        "disassembly_excerpt": [
+          "       0: 48 85 d2                     \ttestq\t%rdx, %rdx",
+          "       3: 7e 13                        \tjle\t0x18 <c3a_k5+0x18>",
+          "       5: 55                           \tpushq\t%rbp",
+          "       6: 48 89 e5                     \tmovq\t%rsp, %rbp",
+          "       9: 48 83 fa 07                  \tcmpq\t$0x7, %rdx",
+          "       d: 77 10                        \tja\t0x1f <c3a_k5+0x1f>",
+          "       f: 31 c0                        \txorl\t%eax, %eax",
+          "      11: 31 c9                        \txorl\t%ecx, %ecx",
+          "      13: e9 17 03 00 00               \tjmp\t0x32f <c3a_k5+0x32f>",
+          "      18: 31 c0                        \txorl\t%eax, %eax",
+          "      1a: e9 f5 02 00 00               \tjmp\t0x314 <c3a_k5+0x314>",
+          "      1f: 49 b8 e0 ff ff ff ff ff ff 7f\tmovabsq\t$0x7fffffffffffffe0, %r8 # imm = 0x7FFFFFFFFFFFFFE0",
+          "      29: 48 83 fa 20                  \tcmpq\t$0x20, %rdx",
+          "      2d: 73 09                        \tjae\t0x38 <c3a_k5+0x38>",
+          "      2f: 31 c9                        \txorl\t%ecx, %ecx",
+          "      31: 31 c0                        \txorl\t%eax, %eax",
+          "      33: e9 07 02 00 00               \tjmp\t0x23f <c3a_k5+0x23f>",
+          "      38: c4 e2 79 78 0d 00 00 00 00   \tvpbroadcastb\t(%rip), %xmm1   # 0x41 <c3a_k5+0x41>",
+          "      41: c4 e2 79 78 15 00 00 00 00   \tvpbroadcastb\t(%rip), %xmm2   # 0x4a <c3a_k5+0x4a>",
+          "      4a: c4 e2 79 78 1d 00 00 00 00   \tvpbroadcastb\t(%rip), %xmm3   # 0x53 <c3a_k5+0x53>",
+          "      53: c4 e2 79 78 25 00 00 00 00   \tvpbroadcastb\t(%rip), %xmm4   # 0x5c <c3a_k5+0x5c>",
+          "      5c: c4 e2 79 78 2d 00 00 00 00   \tvpbroadcastb\t(%rip), %xmm5   # 0x65 <c3a_k5+0x65>",
+          "      65: c4 e2 79 78 35 00 00 00 00   \tvpbroadcastb\t(%rip), %xmm6   # 0x6e <c3a_k5+0x6e>",
+          "      6e: 48 89 d1                     \tmovq\t%rdx, %rcx",
+          "      71: 4c 21 c1                     \tandq\t%r8, %rcx",
+          "      74: c5 c1 76 ff                  \tvpcmpeqd\t%xmm7, %xmm7, %xmm7",
+          "      78: c5 f9 ef c0                  \tvpxor\t%xmm0, %xmm0, %xmm0",
+          "      7c: 31 c0                        \txorl\t%eax, %eax",
+          "      7e: c4 41 39 ef c0               \tvpxor\t%xmm8, %xmm8, %xmm8",
+          "      83: c4 41 31 ef c9               \tvpxor\t%xmm9, %xmm9, %xmm9",
+          "      88: c4 41 29 ef d2               \tvpxor\t%xmm10, %xmm10, %xmm10",
+          "      8d: 0f 1f 00                     \tnopl\t(%rax)",
+          "      90: c5 7a 7e 1c 07               \tvmovq\t(%rdi,%rax), %xmm11",
+          "      95: c5 7a 7e 64 07 08            \tvmovq\t0x8(%rdi,%rax), %xmm12"
+        ]
+      },
+      "K5_C3b_clang_autovec": {
+        "symbol": "c3b_k5",
+        "instruction_count": 260,
+        "text_bytes": 1310,
+        "vectorized": true,
+        "max_vector_width_bits": 512,
+        "xmm_instrs": 76,
+        "ymm_instrs": 7,
+        "zmm_instrs": 44,
+        "vpshufb_instrs": 0,
+        "vpcmpeqb_instrs": 49,
+        "vptestmb_instrs": 0,
+        "kmov_instrs": 0,
+        "popcnt_instrs": 0,
+        "vmovdqu_instrs": 3,
+        "disassembly_excerpt": [
+          "       0: 55                           \tpushq\t%rbp",
+          "       1: 48 89 e5                     \tmovq\t%rsp, %rbp",
+          "       4: 48 81 fa 80 00 00 00         \tcmpq\t$0x80, %rdx",
+          "       b: 7d 0a                        \tjge\t0x17 <c3b_k5+0x17>",
+          "       d: 45 31 c0                     \txorl\t%r8d, %r8d",
+          "      10: 31 c0                        \txorl\t%eax, %eax",
+          "      12: e9 57 01 00 00               \tjmp\t0x16e <c3b_k5+0x16e>",
+          "      17: 62 f2 7d 48 5a 0d 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm1   # zmm1 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      21: 62 f2 7d 48 5a 15 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm2   # zmm2 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      2b: 62 f2 7d 48 5a 1d 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm3   # zmm3 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      35: 62 f2 7d 48 5a 25 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm4   # zmm4 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      3f: 62 f2 7d 48 5a 2d 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm5   # zmm5 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      49: 62 f2 7d 48 5a 35 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm6   # zmm6 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      53: 62 f3 7d 48 25 c0 ff         \tvpternlogd\t$0xff, %zmm0, %zmm0, %zmm0 # zmm0 = -1",
+          "      5a: 31 c9                        \txorl\t%ecx, %ecx",
+          "      5c: c5 c1 ef ff                  \tvpxor\t%xmm7, %xmm7, %xmm7",
+          "      60: 31 c0                        \txorl\t%eax, %eax",
+          "      62: 66 66 66 66 66 2e 0f 1f 84 00 00 00 00 00    \tnopw\t%cs:(%rax,%rax)",
+          "      70: 62 71 fe 48 6f 4c 0f 01      \tvmovdqu64\t0x40(%rdi,%rcx), %zmm9",
+          "      78: 62 71 fe 48 6f 04 0f         \tvmovdqu64\t(%rdi,%rcx), %zmm8",
+          "      7f: 62 f1 35 48 74 c9            \tvpcmpeqb\t%zmm1, %zmm9, %k1",
+          "      85: 62 f1 35 48 74 d2            \tvpcmpeqb\t%zmm2, %zmm9, %k2",
+          "      8b: 62 f1 35 48 74 c0            \tvpcmpeqb\t%zmm0, %zmm9, %k0",
+          "      91: 62 f1 35 48 74 de            \tvpcmpeqb\t%zmm6, %zmm9, %k3",
+          "      97: 62 f1 3d 48 74 e6            \tvpcmpeqb\t%zmm6, %zmm8, %k4",
+          "      9d: c4 e1 f4 45 ca               \tkorq\t%k2, %k1, %k1",
+          "      a2: 62 f1 35 48 74 d4            \tvpcmpeqb\t%zmm4, %zmm9, %k2",
+          "      a8: c4 e1 fc 45 c1               \tkorq\t%k1, %k0, %k0",
+          "      ad: 62 f1 35 48 74 cb            \tvpcmpeqb\t%zmm3, %zmm9, %k1",
+          "      b3: c4 e1 f4 45 ca               \tkorq\t%k2, %k1, %k1",
+          "      b8: 62 f1 35 48 74 d5            \tvpcmpeqb\t%zmm5, %zmm9, %k2",
+          "      be: c4 e1 ec 45 d3               \tkorq\t%k3, %k2, %k2",
+          "      c3: 62 f1 3d 48 74 da            \tvpcmpeqb\t%zmm2, %zmm8, %k3",
+          "      c9: c4 e1 f4 45 ca               \tkorq\t%k2, %k1, %k1"
+        ]
+      },
+      "K5_C4a_hand_avx2_c": {
+        "symbol": "c4a_k5",
+        "instruction_count": 368,
+        "text_bytes": 1664,
+        "vectorized": true,
+        "max_vector_width_bits": 256,
+        "xmm_instrs": 133,
+        "ymm_instrs": 117,
+        "zmm_instrs": 0,
+        "vpshufb_instrs": 18,
+        "vpcmpeqb_instrs": 45,
+        "vptestmb_instrs": 0,
+        "kmov_instrs": 0,
+        "popcnt_instrs": 9,
+        "vmovdqu_instrs": 9,
+        "disassembly_excerpt": [
+          "       0: 55                           \tpushq\t%rbp",
+          "       1: 48 89 e5                     \tmovq\t%rsp, %rbp",
+          "       4: 48 83 e4 e0                  \tandq\t$-0x20, %rsp",
+          "       8: 48 81 ec 80 00 00 00         \tsubq\t$0x80, %rsp",
+          "       f: 48 83 fa 20                  \tcmpq\t$0x20, %rdx",
+          "      13: 7c 32                        \tjl\t0x47 <c4a_k5+0x47>",
+          "      15: 48 b8 e0 ff ff ff ff ff ff 7f\tmovabsq\t$0x7fffffffffffffe0, %rax # imm = 0x7FFFFFFFFFFFFFE0",
+          "      1f: 48 21 d0                     \tandq\t%rdx, %rax",
+          "      22: 48 ff c8                     \tdecq\t%rax",
+          "      25: 49 89 c1                     \tmovq\t%rax, %r9",
+          "      28: 49 c1 e9 05                  \tshrq\t$0x5, %r9",
+          "      2c: 49 ff c1                     \tincq\t%r9",
+          "      2f: 45 89 c8                     \tmovl\t%r9d, %r8d",
+          "      32: 41 83 e0 07                  \tandl\t$0x7, %r8d",
+          "      36: 48 3d e0 00 00 00            \tcmpq\t$0xe0, %rax",
+          "      3c: 73 12                        \tjae\t0x50 <c4a_k5+0x50>",
+          "      3e: 31 c0                        \txorl\t%eax, %eax",
+          "      40: 31 c9                        \txorl\t%ecx, %ecx",
+          "      42: e9 ef 01 00 00               \tjmp\t0x236 <c4a_k5+0x236>",
+          "      47: 31 c9                        \txorl\t%ecx, %ecx",
+          "      49: 31 c0                        \txorl\t%eax, %eax",
+          "      4b: e9 4c 02 00 00               \tjmp\t0x29c <c4a_k5+0x29c>",
+          "      50: c4 e2 7d 78 05 00 00 00 00   \tvpbroadcastb\t(%rip), %ymm0   # 0x59 <c4a_k5+0x59>",
+          "      59: c4 e2 7d 5a 0d 00 00 00 00   \tvbroadcasti128\t(%rip), %ymm1   # ymm1 = mem[0,1,0,1]",
+          "      62: c4 e2 7d 5a 15 00 00 00 00   \tvbroadcasti128\t(%rip), %ymm2   # ymm2 = mem[0,1,0,1]",
+          "      6b: 49 83 e1 f8                  \tandq\t$-0x8, %r9",
+          "      6f: 31 c0                        \txorl\t%eax, %eax",
+          "      71: c5 e1 ef db                  \tvpxor\t%xmm3, %xmm3, %xmm3",
+          "      75: 31 c9                        \txorl\t%ecx, %ecx",
+          "      77: 66 0f 1f 84 00 00 00 00 00   \tnopw\t(%rax,%rax)",
+          "      80: c5 fe 6f 2c 0f               \tvmovdqu\t(%rdi,%rcx), %ymm5",
+          "      85: c5 fe 6f 74 0f 20            \tvmovdqu\t0x20(%rdi,%rcx), %ymm6",
+          "      8b: c5 fe 6f 7c 0f 40            \tvmovdqu\t0x40(%rdi,%rcx), %ymm7",
+          "      91: c5 fe 6f 64 0f 60            \tvmovdqu\t0x60(%rdi,%rcx), %ymm4"
+        ]
+      },
+      "K5_C4b_hand_avx512_c": {
+        "symbol": "c4b_k5",
+        "instruction_count": 330,
+        "text_bytes": 1663,
+        "vectorized": true,
+        "max_vector_width_bits": 512,
+        "xmm_instrs": 69,
+        "ymm_instrs": 4,
+        "zmm_instrs": 86,
+        "vpshufb_instrs": 18,
+        "vpcmpeqb_instrs": 35,
+        "vptestmb_instrs": 9,
+        "kmov_instrs": 9,
+        "popcnt_instrs": 9,
+        "vmovdqu_instrs": 9,
+        "disassembly_excerpt": [
+          "       0: 55                           \tpushq\t%rbp",
+          "       1: 48 89 e5                     \tmovq\t%rsp, %rbp",
+          "       4: 53                           \tpushq\t%rbx",
+          "       5: 48 83 fa 40                  \tcmpq\t$0x40, %rdx",
+          "       9: 7c 2e                        \tjl\t0x39 <c4b_k5+0x39>",
+          "       b: 48 89 d1                     \tmovq\t%rdx, %rcx",
+          "       e: 48 83 e1 c0                  \tandq\t$-0x40, %rcx",
+          "      12: 48 ff c9                     \tdecq\t%rcx",
+          "      15: 49 89 ca                     \tmovq\t%rcx, %r10",
+          "      18: 49 c1 ea 06                  \tshrq\t$0x6, %r10",
+          "      1c: 49 ff c2                     \tincq\t%r10",
+          "      1f: 45 89 d0                     \tmovl\t%r10d, %r8d",
+          "      22: 41 83 e0 07                  \tandl\t$0x7, %r8d",
+          "      26: 48 81 f9 c0 01 00 00         \tcmpq\t$0x1c0, %rcx            # imm = 0x1C0",
+          "      2d: 73 1f                        \tjae\t0x4e <c4b_k5+0x4e>",
+          "      2f: 31 c0                        \txorl\t%eax, %eax",
+          "      31: 45 31 c9                     \txorl\t%r9d, %r9d",
+          "      34: e9 27 02 00 00               \tjmp\t0x260 <c4b_k5+0x260>",
+          "      39: 31 c9                        \txorl\t%ecx, %ecx",
+          "      3b: 31 c0                        \txorl\t%eax, %eax",
+          "      3d: 49 89 d0                     \tmovq\t%rdx, %r8",
+          "      40: 49 29 c8                     \tsubq\t%rcx, %r8",
+          "      43: 0f 8f 9d 02 00 00            \tjg\t0x2e6 <c4b_k5+0x2e6>",
+          "      49: e9 14 06 00 00               \tjmp\t0x662 <c4b_k5+0x662>",
+          "      4e: 62 f2 7d 48 5a 05 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm0   # zmm0 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      58: 62 f2 7d 48 5a 0d 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm1   # zmm1 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      62: 62 f2 7d 48 5a 15 00 00 00 00\tvbroadcasti32x4\t(%rip), %zmm2   # zmm2 = mem[0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3]",
+          "      6c: 49 83 e2 f8                  \tandq\t$-0x8, %r10",
+          "      70: 31 c0                        \txorl\t%eax, %eax",
+          "      72: 45 31 c9                     \txorl\t%r9d, %r9d",
+          "      75: 66 66 2e 0f 1f 84 00 00 00 00 00     \tnopw\t%cs:(%rax,%rax)",
+          "      80: 62 b1 fe 48 6f 1c 0f         \tvmovdqu64\t(%rdi,%r9), %zmm3",
+          "      87: 62 b1 fe 48 6f 64 0f 01      \tvmovdqu64\t0x40(%rdi,%r9), %zmm4",
+          "      8f: 62 b1 fe 48 6f 6c 0f 02      \tvmovdqu64\t0x80(%rdi,%r9), %zmm5"
+        ]
+      },
+      "K1_C6_noble_avx512_checked": {
+        "symbol": "resp_wire_ctrl_scan",
+        "instruction_count": 56,
+        "text_bytes": 283,
+        "vectorized": true,
+        "max_vector_width_bits": 512,
+        "xmm_instrs": 6,
+        "ymm_instrs": 0,
+        "zmm_instrs": 17,
+        "vpshufb_instrs": 4,
+        "vpcmpeqb_instrs": 0,
+        "vptestmb_instrs": 2,
+        "kmov_instrs": 3,
+        "popcnt_instrs": 2,
+        "vmovdqu_instrs": 2,
+        "disassembly_excerpt": [
+          "    1000: 31 c0                        \txorl\t%eax, %eax",
+          "    1002: 48 85 d2                     \ttestq\t%rdx, %rdx",
+          "    1005: 0f 8e 0c 01 00 00            \tjle\t0x1117 <resp_wire_ctrl_scan+0x117>",
+          "    100b: b9 0f 00 00 00               \tmovl\t$0xf, %ecx",
+          "    1010: 62 f2 7d 48 7a c1            \tvpbroadcastb\t%ecx, %zmm0",
+          "    1016: 48 b9 00 00 00 00 02 00 00 00\tmovabsq\t$0x200000000, %rcx      # imm = 0x200000000",
+          "    1020: c4 e1 f9 6e c9               \tvmovq\t%rcx, %xmm1",
+          "    1025: 48 b9 00 00 07 02 00 03 00 00\tmovabsq\t$0x30002070000, %rcx    # imm = 0x30002070000",
+          "    102f: c4 e1 f9 6e d1               \tvmovq\t%rcx, %xmm2",
+          "    1034: c5 f1 6c ca                  \tvpunpcklqdq\t%xmm2, %xmm1, %xmm1 # xmm1 = xmm1[0],xmm2[0]",
+          "    1038: 62 f3 f5 48 43 c9 00         \tvshufi64x2\t$0x0, %zmm1, %zmm1, %zmm1 # zmm1 = zmm1[0,1,0,1,0,1,0,1]",
+          "    103f: 48 b9 01 00 02 04 00 00 00 00\tmovabsq\t$0x4020001, %rcx        # imm = 0x4020001",
+          "    1049: c4 e1 f9 6e d1               \tvmovq\t%rcx, %xmm2",
+          "    104e: 48 b9 00 00 00 00 00 00 00 00\tmovabsq\t$0x0, %rcx",
+          "    1058: c4 e1 f9 6e d9               \tvmovq\t%rcx, %xmm3",
+          "    105d: c5 e9 6c d3                  \tvpunpcklqdq\t%xmm3, %xmm2, %xmm2 # xmm2 = xmm2[0],xmm3[0]",
+          "    1061: 62 f3 ed 48 43 d2 00         \tvshufi64x2\t$0x0, %zmm2, %zmm2, %zmm2 # zmm2 = zmm2[0,1,0,1,0,1,0,1]",
+          "    1068: 45 31 c0                     \txorl\t%r8d, %r8d",
+          "    106b: 48 89 d1                     \tmovq\t%rdx, %rcx",
+          "    106e: 48 83 e1 c0                  \tandq\t$-0x40, %rcx",
+          "    1072: 74 4e                        \tje\t0x10c2 <resp_wire_ctrl_scan+0xc2>",
+          "    1074: 0f 1f 84 00 00 00 00 00      \tnopl\t(%rax,%rax)",
+          "    107c: 0f 1f 40 00                  \tnopl\t(%rax)",
+          "    1080: 62 b1 7f 48 6f 24 07         \tvmovdqu8\t(%rdi,%r8), %zmm4",
+          "    1087: 62 f1 55 48 71 d4 04         \tvpsrlw\t$0x4, %zmm4, %zmm5",
+          "    108e: 62 f1 dd 48 db e0            \tvpandq\t%zmm0, %zmm4, %zmm4",
+          "    1094: 62 f2 75 48 00 e4            \tvpshufb\t%zmm4, %zmm1, %zmm4",
+          "    109a: 62 f1 d5 48 db e8            \tvpandq\t%zmm0, %zmm5, %zmm5",
+          "    10a0: 62 f2 6d 48 00 ed            \tvpshufb\t%zmm5, %zmm2, %zmm5",
+          "    10a6: 62 f2 55 48 26 cc            \tvptestmb\t%zmm4, %zmm5, %k1",
+          "    10ac: c4 61 fb 93 c9               \tkmovq\t%k1, %r9",
+          "    10b1: f3 4d 0f b8 c9               \tpopcntq\t%r9, %r9",
+          "    10b6: 4c 01 c8                     \taddq\t%r9, %rax",
+          "    10b9: 49 83 c0 40                  \taddq\t$0x40, %r8"
+        ]
+      },
+      "K5_C6_noble_avx512_checked": {
+        "symbol": "utf8_high_ascii_scan",
+        "instruction_count": 56,
+        "text_bytes": 283,
+        "vectorized": true,
+        "max_vector_width_bits": 512,
+        "xmm_instrs": 6,
+        "ymm_instrs": 0,
+        "zmm_instrs": 17,
+        "vpshufb_instrs": 4,
+        "vpcmpeqb_instrs": 0,
+        "vptestmb_instrs": 2,
+        "kmov_instrs": 3,
+        "popcnt_instrs": 2,
+        "vmovdqu_instrs": 2,
+        "disassembly_excerpt": [
+          "    1000: 31 c0                        \txorl\t%eax, %eax",
+          "    1002: 48 85 d2                     \ttestq\t%rdx, %rdx",
+          "    1005: 0f 8e 0c 01 00 00            \tjle\t0x1117 <utf8_high_ascii_scan+0x117>",
+          "    100b: b9 0f 00 00 00               \tmovl\t$0xf, %ecx",
+          "    1010: 62 f2 7d 48 7a c1            \tvpbroadcastb\t%ecx, %zmm0",
+          "    1016: 48 b9 20 02 10 00 01 00 00 00\tmovabsq\t$0x100100220, %rcx      # imm = 0x100100220",
+          "    1020: c4 e1 f9 6e c9               \tvmovq\t%rcx, %xmm1",
+          "    1025: 48 b9 00 00 04 00 00 00 08 20\tmovabsq\t$0x2008000000040000, %rcx # imm = 0x2008000000040000",
+          "    102f: c4 e1 f9 6e d1               \tvmovq\t%rcx, %xmm2",
+          "    1034: c5 f1 6c ca                  \tvpunpcklqdq\t%xmm2, %xmm1, %xmm1 # xmm1 = xmm1[0],xmm2[0]",
+          "    1038: 62 f3 f5 48 43 c9 00         \tvshufi64x2\t$0x0, %zmm1, %zmm1, %zmm1 # zmm1 = zmm1[0,1,0,1,0,1,0,1]",
+          "    103f: 48 b9 00 00 01 00 02 04 00 08\tmovabsq\t$0x800040200010000, %rcx # imm = 0x800040200010000",
+          "    1049: c4 e1 f9 6e d1               \tvmovq\t%rcx, %xmm2",
+          "    104e: 48 b9 00 00 00 00 10 00 00 20\tmovabsq\t$0x2000001000000000, %rcx # imm = 0x2000001000000000",
+          "    1058: c4 e1 f9 6e d9               \tvmovq\t%rcx, %xmm3",
+          "    105d: c5 e9 6c d3                  \tvpunpcklqdq\t%xmm3, %xmm2, %xmm2 # xmm2 = xmm2[0],xmm3[0]",
+          "    1061: 62 f3 ed 48 43 d2 00         \tvshufi64x2\t$0x0, %zmm2, %zmm2, %zmm2 # zmm2 = zmm2[0,1,0,1,0,1,0,1]",
+          "    1068: 45 31 c0                     \txorl\t%r8d, %r8d",
+          "    106b: 48 89 d1                     \tmovq\t%rdx, %rcx",
+          "    106e: 48 83 e1 c0                  \tandq\t$-0x40, %rcx",
+          "    1072: 74 4e                        \tje\t0x10c2 <utf8_high_ascii_scan+0xc2>",
+          "    1074: 0f 1f 84 00 00 00 00 00      \tnopl\t(%rax,%rax)",
+          "    107c: 0f 1f 40 00                  \tnopl\t(%rax)",
+          "    1080: 62 b1 7f 48 6f 24 07         \tvmovdqu8\t(%rdi,%r8), %zmm4",
+          "    1087: 62 f1 55 48 71 d4 04         \tvpsrlw\t$0x4, %zmm4, %zmm5",
+          "    108e: 62 f1 dd 48 db e0            \tvpandq\t%zmm0, %zmm4, %zmm4",
+          "    1094: 62 f2 75 48 00 e4            \tvpshufb\t%zmm4, %zmm1, %zmm4",
+          "    109a: 62 f1 d5 48 db e8            \tvpandq\t%zmm0, %zmm5, %zmm5",
+          "    10a0: 62 f2 6d 48 00 ed            \tvpshufb\t%zmm5, %zmm2, %zmm5",
+          "    10a6: 62 f2 55 48 26 cc            \tvptestmb\t%zmm4, %zmm5, %k1",
+          "    10ac: c4 61 fb 93 c9               \tkmovq\t%k1, %r9",
+          "    10b1: f3 4d 0f b8 c9               \tpopcntq\t%r9, %r9",
+          "    10b6: 4c 01 c8                     \taddq\t%r9, %rax",
+          "    10b9: 49 83 c0 40                  \taddq\t$0x40, %r8"
+        ]
+      },
+      "K1_C5_noble_avx2_checked": {
+        "symbol": "resp_wire_ctrl_scan",
+        "instruction_count": 55,
+        "text_bytes": 231,
+        "vectorized": true,
+        "max_vector_width_bits": 256,
+        "xmm_instrs": 9,
+        "ymm_instrs": 12,
+        "zmm_instrs": 0,
+        "vpshufb_instrs": 2,
+        "vpcmpeqb_instrs": 1,
+        "vptestmb_instrs": 0,
+        "kmov_instrs": 0,
+        "popcnt_instrs": 1,
+        "vmovdqu_instrs": 1,
+        "disassembly_excerpt": [
+          "    1000: 31 c0                        \txorl\t%eax, %eax",
+          "    1002: 48 85 d2                     \ttestq\t%rdx, %rdx",
+          "    1005: 0f 8e d8 00 00 00            \tjle\t0x10e3 <resp_wire_ctrl_scan+0xe3>",
+          "    100b: 45 31 c0                     \txorl\t%r8d, %r8d",
+          "    100e: 48 83 fa 20                  \tcmpq\t$0x20, %rdx",
+          "    1012: 0f 82 9d 00 00 00            \tjb\t0x10b5 <resp_wire_ctrl_scan+0xb5>",
+          "    1018: b9 0f 00 00 00               \tmovl\t$0xf, %ecx",
+          "    101d: c5 f9 6e c1                  \tvmovd\t%ecx, %xmm0",
+          "    1021: c4 e2 7d 78 c0               \tvpbroadcastb\t%xmm0, %ymm0",
+          "    1026: 48 b9 00 00 00 00 02 00 00 00\tmovabsq\t$0x200000000, %rcx      # imm = 0x200000000",
+          "    1030: c4 e1 f9 6e c9               \tvmovq\t%rcx, %xmm1",
+          "    1035: 48 b9 00 00 07 02 00 03 00 00\tmovabsq\t$0x30002070000, %rcx    # imm = 0x30002070000",
+          "    103f: c4 e1 f9 6e d1               \tvmovq\t%rcx, %xmm2",
+          "    1044: c5 f1 6c ca                  \tvpunpcklqdq\t%xmm2, %xmm1, %xmm1 # xmm1 = xmm1[0],xmm2[0]",
+          "    1048: c4 e3 75 38 c9 01            \tvinserti128\t$0x1, %xmm1, %ymm1, %ymm1",
+          "    104e: b9 01 00 02 04               \tmovl\t$0x4020001, %ecx        # imm = 0x4020001",
+          "    1053: c5 f9 6e d1                  \tvmovd\t%ecx, %xmm2",
+          "    1057: c4 e3 6d 38 d2 01            \tvinserti128\t$0x1, %xmm2, %ymm2, %ymm2",
+          "    105d: c5 e1 ef db                  \tvpxor\t%xmm3, %xmm3, %xmm3",
+          "    1061: 48 89 d1                     \tmovq\t%rdx, %rcx",
+          "    1064: 48 83 e1 e0                  \tandq\t$-0x20, %rcx",
+          "    1068: 0f 1f 84 00 00 00 00 00      \tnopl\t(%rax,%rax)",
+          "    1070: c4 a1 7e 6f 24 07            \tvmovdqu\t(%rdi,%r8), %ymm4",
+          "    1076: c5 d5 71 d4 04               \tvpsrlw\t$0x4, %ymm4, %ymm5",
+          "    107b: c5 dd db e0                  \tvpand\t%ymm0, %ymm4, %ymm4",
+          "    107f: c4 e2 75 00 e4               \tvpshufb\t%ymm4, %ymm1, %ymm4",
+          "    1084: c5 d5 db e8                  \tvpand\t%ymm0, %ymm5, %ymm5",
+          "    1088: c4 e2 6d 00 ed               \tvpshufb\t%ymm5, %ymm2, %ymm5",
+          "    108d: c5 d5 db e4                  \tvpand\t%ymm4, %ymm5, %ymm4",
+          "    1091: c5 dd 74 e3                  \tvpcmpeqb\t%ymm3, %ymm4, %ymm4",
+          "    1095: c5 7d d7 cc                  \tvpmovmskb\t%ymm4, %r9d",
+          "    1099: 41 f7 d1                     \tnotl\t%r9d",
+          "    109c: f3 45 0f b8 c9               \tpopcntl\t%r9d, %r9d",
+          "    10a1: 4c 01 c8                     \taddq\t%r9, %rax"
+        ]
+      }
+    },
+    "k1_sweep": [
+      {
+        "id": "4KB_L1",
+        "tier": "L1 cache",
+        "bytes": 4096,
+        "trials": 21,
+        "reps": 2048,
+        "oracle_expected_count": "1802",
+        "contenders": {
+          "C3a_clang_idiomatic": {
+            "median_ms": 0.00073,
+            "p25_ms": 0.000726,
+            "p75_ms": 0.000736,
+            "iqr_ms": 0.000009,
+            "mean_ms": 0.000731,
+            "ci95_ms": [
+              0.000728,
+              0.000735
+            ],
+            "throughput_gb_s": 5.61,
+            "throughput_iqr_gb_s": [
+              5.57,
+              5.64
+            ],
+            "throughput_ci95_gb_s": [
+              5.57,
+              5.63
+            ],
+            "ret": "1802",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C3b_clang_autovec": {
+            "median_ms": 0.000192,
+            "p25_ms": 0.00019,
+            "p75_ms": 0.000193,
+            "iqr_ms": 0.000002,
+            "mean_ms": 0.000192,
+            "ci95_ms": [
+              0.00019,
+              0.000194
+            ],
+            "throughput_gb_s": 21.37,
+            "throughput_iqr_gb_s": [
+              21.26,
+              21.5
+            ],
+            "throughput_ci95_gb_s": [
+              21.07,
+              21.5
+            ],
+            "ret": "1802",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4a_hand_avx2_c": {
+            "median_ms": 0.000049,
+            "p25_ms": 0.000049,
+            "p75_ms": 0.00005,
+            "iqr_ms": 0.000001,
+            "mean_ms": 0.000052,
+            "ci95_ms": [
+              0.000047,
+              0.000056
+            ],
+            "throughput_gb_s": 83.08,
+            "throughput_iqr_gb_s": [
+              82.41,
+              83.76
+            ],
+            "throughput_ci95_gb_s": [
+              73.17,
+              86.27
+            ],
+            "ret": "1802",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4b_hand_avx512_c": {
+            "median_ms": 0.000021,
+            "p25_ms": 0.000021,
+            "p75_ms": 0.000021,
+            "iqr_ms": 0,
+            "mean_ms": 0.000021,
+            "ci95_ms": [
+              0.00002,
+              0.000023
+            ],
+            "throughput_gb_s": 197.87,
+            "throughput_iqr_gb_s": [
+              196.92,
+              198.83
+            ],
+            "throughput_ci95_gb_s": [
+              180.64,
+              202.85
+            ],
+            "ret": "1802",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C5_noble_avx2_checked": {
+            "median_ms": 0.000056,
+            "p25_ms": 0.000056,
+            "p75_ms": 0.000057,
+            "iqr_ms": 0.000001,
+            "mean_ms": 0.000056,
+            "ci95_ms": [
+              0.000056,
+              0.000056
+            ],
+            "throughput_gb_s": 73.01,
+            "throughput_iqr_gb_s": [
+              72.37,
+              73.27
+            ],
+            "throughput_ci95_gb_s": [
+              72.56,
+              73.18
+            ],
+            "ret": "1802",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C6_noble_avx512_checked": {
+            "median_ms": 0.00003,
+            "p25_ms": 0.00003,
+            "p75_ms": 0.00003,
+            "iqr_ms": 0,
+            "mean_ms": 0.00003,
+            "ci95_ms": [
+              0.000029,
+              0.000031
+            ],
+            "throughput_gb_s": 137.45,
+            "throughput_iqr_gb_s": [
+              136.53,
+              137.91
+            ],
+            "throughput_ci95_gb_s": [
+              132.1,
+              139.04
+            ],
+            "ret": "1802",
+            "guards_intact": true,
+            "oracle_exact": true
+          }
+        },
+        "paired_comparisons_with_ci95": {
+          "C6_vs_C3a_clang_idiomatic": {
+            "median_speedup": 24.4832,
+            "geomean_paired_speedup": 24.2236,
+            "paired_speedup_ci95": [
+              23.7226,
+              24.7352
+            ]
+          },
+          "C6_vs_C3b_clang_autovec": {
+            "median_speedup": 6.4329,
+            "geomean_paired_speedup": 6.3721,
+            "paired_speedup_ci95": [
+              6.2098,
+              6.5387
+            ]
+          },
+          "C6_vs_C4a_hand_avx2_c": {
+            "median_speedup": 1.6544,
+            "geomean_paired_speedup": 1.6945,
+            "paired_speedup_ci95": [
+              1.591,
+              1.8048
+            ]
+          },
+          "C6_vs_C4b_hand_avx512_c": {
+            "median_speedup": 0.6946,
+            "geomean_paired_speedup": 0.7057,
+            "paired_speedup_ci95": [
+              0.6682,
+              0.7453
+            ]
+          },
+          "C6_vs_C5_noble_avx2_checked": {
+            "median_speedup": 1.8826,
+            "geomean_paired_speedup": 1.8616,
+            "paired_speedup_ci95": [
+              1.8185,
+              1.9057
+            ]
+          },
+          "C5_vs_C4a_hand_avx2_c": {
+            "median_speedup": 0.8788,
+            "geomean_paired_speedup": 0.9103,
+            "paired_speedup_ci95": [
+              0.8538,
+              0.9705
+            ]
+          }
+        }
+      },
+      {
+        "id": "256KB_L2",
+        "tier": "L2 cache",
+        "bytes": 262144,
+        "trials": 21,
+        "reps": 64,
+        "oracle_expected_count": "118370",
+        "contenders": {
+          "C3a_clang_idiomatic": {
+            "median_ms": 0.045213,
+            "p25_ms": 0.044861,
+            "p75_ms": 0.049421,
+            "iqr_ms": 0.00456,
+            "mean_ms": 0.046767,
+            "ci95_ms": [
+              0.045701,
+              0.047834
+            ],
+            "throughput_gb_s": 5.8,
+            "throughput_iqr_gb_s": [
+              5.3,
+              5.84
+            ],
+            "throughput_ci95_gb_s": [
+              5.48,
+              5.74
+            ],
+            "ret": "118370",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C3b_clang_autovec": {
+            "median_ms": 0.012466,
+            "p25_ms": 0.012231,
+            "p75_ms": 0.013048,
+            "iqr_ms": 0.000818,
+            "mean_ms": 0.01281,
+            "ci95_ms": [
+              0.012394,
+              0.013227
+            ],
+            "throughput_gb_s": 21.03,
+            "throughput_iqr_gb_s": [
+              20.09,
+              21.43
+            ],
+            "throughput_ci95_gb_s": [
+              19.82,
+              21.15
+            ],
+            "ret": "118370",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4a_hand_avx2_c": {
+            "median_ms": 0.003185,
+            "p25_ms": 0.003126,
+            "p75_ms": 0.003333,
+            "iqr_ms": 0.000207,
+            "mean_ms": 0.003219,
+            "ci95_ms": [
+              0.003174,
+              0.003264
+            ],
+            "throughput_gb_s": 82.32,
+            "throughput_iqr_gb_s": [
+              78.65,
+              83.86
+            ],
+            "throughput_ci95_gb_s": [
+              80.3,
+              82.59
+            ],
+            "ret": "118370",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4b_hand_avx512_c": {
+            "median_ms": 0.001302,
+            "p25_ms": 0.001287,
+            "p75_ms": 0.001373,
+            "iqr_ms": 0.000086,
+            "mean_ms": 0.001334,
+            "ci95_ms": [
+              0.001307,
+              0.001361
+            ],
+            "throughput_gb_s": 201.34,
+            "throughput_iqr_gb_s": [
+              190.97,
+              203.7
+            ],
+            "throughput_ci95_gb_s": [
+              192.67,
+              200.5
+            ],
+            "ret": "118370",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C5_noble_avx2_checked": {
+            "median_ms": 0.003388,
+            "p25_ms": 0.003332,
+            "p75_ms": 0.003561,
+            "iqr_ms": 0.00023,
+            "mean_ms": 0.00346,
+            "ci95_ms": [
+              0.00339,
+              0.003531
+            ],
+            "throughput_gb_s": 77.38,
+            "throughput_iqr_gb_s": [
+              73.61,
+              78.68
+            ],
+            "throughput_ci95_gb_s": [
+              74.24,
+              77.34
+            ],
+            "ret": "118370",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C6_noble_avx512_checked": {
+            "median_ms": 0.001687,
+            "p25_ms": 0.001674,
+            "p75_ms": 0.001788,
+            "iqr_ms": 0.000114,
+            "mean_ms": 0.001734,
+            "ci95_ms": [
+              0.0017,
+              0.001768
+            ],
+            "throughput_gb_s": 155.38,
+            "throughput_iqr_gb_s": [
+              146.62,
+              156.61
+            ],
+            "throughput_ci95_gb_s": [
+              148.29,
+              154.22
+            ],
+            "ret": "118370",
+            "guards_intact": true,
+            "oracle_exact": true
+          }
+        },
+        "paired_comparisons_with_ci95": {
+          "C6_vs_C3a_clang_idiomatic": {
+            "median_speedup": 26.7994,
+            "geomean_paired_speedup": 26.966,
+            "paired_speedup_ci95": [
+              26.6449,
+              27.291
+            ]
+          },
+          "C6_vs_C3b_clang_autovec": {
+            "median_speedup": 7.3888,
+            "geomean_paired_speedup": 7.3791,
+            "paired_speedup_ci95": [
+              7.2161,
+              7.5458
+            ]
+          },
+          "C6_vs_C4a_hand_avx2_c": {
+            "median_speedup": 1.8876,
+            "geomean_paired_speedup": 1.8576,
+            "paired_speedup_ci95": [
+              1.8344,
+              1.8811
+            ]
+          },
+          "C6_vs_C4b_hand_avx512_c": {
+            "median_speedup": 0.7717,
+            "geomean_paired_speedup": 0.7694,
+            "paired_speedup_ci95": [
+              0.7576,
+              0.7814
+            ]
+          },
+          "C6_vs_C5_noble_avx2_checked": {
+            "median_speedup": 2.0081,
+            "geomean_paired_speedup": 1.9957,
+            "paired_speedup_ci95": [
+              1.9798,
+              2.0117
+            ]
+          },
+          "C5_vs_C4a_hand_avx2_c": {
+            "median_speedup": 0.94,
+            "geomean_paired_speedup": 0.9308,
+            "paired_speedup_ci95": [
+              0.9199,
+              0.9418
+            ]
+          }
+        }
+      },
+      {
+        "id": "1MB_L2",
+        "tier": "L2 cache",
+        "bytes": 1048576,
+        "trials": 21,
+        "reps": 32,
+        "oracle_expected_count": "473739",
+        "contenders": {
+          "C3a_clang_idiomatic": {
+            "median_ms": 0.179741,
+            "p25_ms": 0.178787,
+            "p75_ms": 0.18286,
+            "iqr_ms": 0.004073,
+            "mean_ms": 0.181086,
+            "ci95_ms": [
+              0.178496,
+              0.183675
+            ],
+            "throughput_gb_s": 5.83,
+            "throughput_iqr_gb_s": [
+              5.73,
+              5.86
+            ],
+            "throughput_ci95_gb_s": [
+              5.71,
+              5.87
+            ],
+            "ret": "473739",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C3b_clang_autovec": {
+            "median_ms": 0.049026,
+            "p25_ms": 0.048893,
+            "p75_ms": 0.049239,
+            "iqr_ms": 0.000346,
+            "mean_ms": 0.049473,
+            "ci95_ms": [
+              0.048243,
+              0.050704
+            ],
+            "throughput_gb_s": 21.39,
+            "throughput_iqr_gb_s": [
+              21.3,
+              21.45
+            ],
+            "throughput_ci95_gb_s": [
+              20.68,
+              21.74
+            ],
+            "ret": "473739",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4a_hand_avx2_c": {
+            "median_ms": 0.012724,
+            "p25_ms": 0.01268,
+            "p75_ms": 0.013412,
+            "iqr_ms": 0.000732,
+            "mean_ms": 0.013296,
+            "ci95_ms": [
+              0.012455,
+              0.014137
+            ],
+            "throughput_gb_s": 82.41,
+            "throughput_iqr_gb_s": [
+              78.18,
+              82.69
+            ],
+            "throughput_ci95_gb_s": [
+              74.17,
+              84.19
+            ],
+            "ret": "473739",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4b_hand_avx512_c": {
+            "median_ms": 0.006567,
+            "p25_ms": 0.006414,
+            "p75_ms": 0.006842,
+            "iqr_ms": 0.000429,
+            "mean_ms": 0.006616,
+            "ci95_ms": [
+              0.006508,
+              0.006725
+            ],
+            "throughput_gb_s": 159.68,
+            "throughput_iqr_gb_s": [
+              153.24,
+              163.49
+            ],
+            "throughput_ci95_gb_s": [
+              155.92,
+              161.13
+            ],
+            "ret": "473739",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C5_noble_avx2_checked": {
+            "median_ms": 0.013648,
+            "p25_ms": 0.013588,
+            "p75_ms": 0.01451,
+            "iqr_ms": 0.000922,
+            "mean_ms": 0.014212,
+            "ci95_ms": [
+              0.013588,
+              0.014835
+            ],
+            "throughput_gb_s": 76.83,
+            "throughput_iqr_gb_s": [
+              72.27,
+              77.17
+            ],
+            "throughput_ci95_gb_s": [
+              70.68,
+              77.17
+            ],
+            "ret": "473739",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C6_noble_avx512_checked": {
+            "median_ms": 0.007103,
+            "p25_ms": 0.007078,
+            "p75_ms": 0.007515,
+            "iqr_ms": 0.000438,
+            "mean_ms": 0.007465,
+            "ci95_ms": [
+              0.006985,
+              0.007944
+            ],
+            "throughput_gb_s": 147.63,
+            "throughput_iqr_gb_s": [
+              139.53,
+              148.15
+            ],
+            "throughput_ci95_gb_s": [
+              132,
+              150.11
+            ],
+            "ret": "473739",
+            "guards_intact": true,
+            "oracle_exact": true
+          }
+        },
+        "paired_comparisons_with_ci95": {
+          "C6_vs_C3a_clang_idiomatic": {
+            "median_speedup": 25.306,
+            "geomean_paired_speedup": 24.4213,
+            "paired_speedup_ci95": [
+              23.226,
+              25.6781
+            ]
+          },
+          "C6_vs_C3b_clang_autovec": {
+            "median_speedup": 6.9024,
+            "geomean_paired_speedup": 6.6655,
+            "paired_speedup_ci95": [
+              6.2335,
+              7.1275
+            ]
+          },
+          "C6_vs_C4a_hand_avx2_c": {
+            "median_speedup": 1.7915,
+            "geomean_paired_speedup": 1.7815,
+            "paired_speedup_ci95": [
+              1.6598,
+              1.9121
+            ]
+          },
+          "C6_vs_C4b_hand_avx512_c": {
+            "median_speedup": 0.9245,
+            "geomean_paired_speedup": 0.8921,
+            "paired_speedup_ci95": [
+              0.8516,
+              0.9347
+            ]
+          },
+          "C6_vs_C5_noble_avx2_checked": {
+            "median_speedup": 1.9215,
+            "geomean_paired_speedup": 1.9104,
+            "paired_speedup_ci95": [
+              1.8735,
+              1.948
+            ]
+          },
+          "C5_vs_C4a_hand_avx2_c": {
+            "median_speedup": 0.9323,
+            "geomean_paired_speedup": 0.9326,
+            "paired_speedup_ci95": [
+              0.878,
+              0.9906
+            ]
+          }
+        }
+      },
+      {
+        "id": "16MB_L3",
+        "tier": "L3 cache",
+        "bytes": 16777216,
+        "trials": 21,
+        "reps": 4,
+        "oracle_expected_count": "7570408",
+        "contenders": {
+          "C3a_clang_idiomatic": {
+            "median_ms": 3.015042,
+            "p25_ms": 3.011886,
+            "p75_ms": 3.021627,
+            "iqr_ms": 0.009741,
+            "mean_ms": 3.017999,
+            "ci95_ms": [
+              3.012361,
+              3.023637
+            ],
+            "throughput_gb_s": 5.56,
+            "throughput_iqr_gb_s": [
+              5.55,
+              5.57
+            ],
+            "throughput_ci95_gb_s": [
+              5.55,
+              5.57
+            ],
+            "ret": "7570408",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C3b_clang_autovec": {
+            "median_ms": 0.80089,
+            "p25_ms": 0.795252,
+            "p75_ms": 0.805896,
+            "iqr_ms": 0.010645,
+            "mean_ms": 0.801722,
+            "ci95_ms": [
+              0.797099,
+              0.806345
+            ],
+            "throughput_gb_s": 20.95,
+            "throughput_iqr_gb_s": [
+              20.82,
+              21.1
+            ],
+            "throughput_ci95_gb_s": [
+              20.81,
+              21.05
+            ],
+            "ret": "7570408",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4a_hand_avx2_c": {
+            "median_ms": 0.225615,
+            "p25_ms": 0.221751,
+            "p75_ms": 0.231567,
+            "iqr_ms": 0.009816,
+            "mean_ms": 0.230859,
+            "ci95_ms": [
+              0.222573,
+              0.239146
+            ],
+            "throughput_gb_s": 74.36,
+            "throughput_iqr_gb_s": [
+              72.45,
+              75.66
+            ],
+            "throughput_ci95_gb_s": [
+              70.15,
+              75.38
+            ],
+            "ret": "7570408",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4b_hand_avx512_c": {
+            "median_ms": 0.137135,
+            "p25_ms": 0.13185,
+            "p75_ms": 0.144148,
+            "iqr_ms": 0.012298,
+            "mean_ms": 0.13997,
+            "ci95_ms": [
+              0.133049,
+              0.14689
+            ],
+            "throughput_gb_s": 122.34,
+            "throughput_iqr_gb_s": [
+              116.39,
+              127.24
+            ],
+            "throughput_ci95_gb_s": [
+              114.22,
+              126.1
+            ],
+            "ret": "7570408",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C5_noble_avx2_checked": {
+            "median_ms": 0.24661,
+            "p25_ms": 0.24135,
+            "p75_ms": 0.251422,
+            "iqr_ms": 0.010072,
+            "mean_ms": 0.246519,
+            "ci95_ms": [
+              0.243653,
+              0.249384
+            ],
+            "throughput_gb_s": 68.03,
+            "throughput_iqr_gb_s": [
+              66.73,
+              69.51
+            ],
+            "throughput_ci95_gb_s": [
+              67.27,
+              68.86
+            ],
+            "ret": "7570408",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C6_noble_avx512_checked": {
+            "median_ms": 0.138081,
+            "p25_ms": 0.136403,
+            "p75_ms": 0.142527,
+            "iqr_ms": 0.006124,
+            "mean_ms": 0.139668,
+            "ci95_ms": [
+              0.137076,
+              0.142259
+            ],
+            "throughput_gb_s": 121.5,
+            "throughput_iqr_gb_s": [
+              117.71,
+              123
+            ],
+            "throughput_ci95_gb_s": [
+              117.93,
+              122.39
+            ],
+            "ret": "7570408",
+            "guards_intact": true,
+            "oracle_exact": true
+          }
+        },
+        "paired_comparisons_with_ci95": {
+          "C6_vs_C3a_clang_idiomatic": {
+            "median_speedup": 21.8352,
+            "geomean_paired_speedup": 21.625,
+            "paired_speedup_ci95": [
+              21.2413,
+              22.0156
+            ]
+          },
+          "C6_vs_C3b_clang_autovec": {
+            "median_speedup": 5.8001,
+            "geomean_paired_speedup": 5.7442,
+            "paired_speedup_ci95": [
+              5.6358,
+              5.8548
+            ]
+          },
+          "C6_vs_C4a_hand_avx2_c": {
+            "median_speedup": 1.6339,
+            "geomean_paired_speedup": 1.6498,
+            "paired_speedup_ci95": [
+              1.6121,
+              1.6884
+            ]
+          },
+          "C6_vs_C4b_hand_avx512_c": {
+            "median_speedup": 0.9931,
+            "geomean_paired_speedup": 0.9981,
+            "paired_speedup_ci95": [
+              0.9643,
+              1.0332
+            ]
+          },
+          "C6_vs_C5_noble_avx2_checked": {
+            "median_speedup": 1.786,
+            "geomean_paired_speedup": 1.7659,
+            "paired_speedup_ci95": [
+              1.7387,
+              1.7934
+            ]
+          },
+          "C5_vs_C4a_hand_avx2_c": {
+            "median_speedup": 0.9149,
+            "geomean_paired_speedup": 0.9343,
+            "paired_speedup_ci95": [
+              0.9078,
+              0.9616
+            ]
+          }
+        }
+      },
+      {
+        "id": "64MB_DRAM",
+        "tier": "DRAM",
+        "bytes": 67108864,
+        "trials": 21,
+        "reps": 1,
+        "oracle_expected_count": "30289064",
+        "contenders": {
+          "C3a_clang_idiomatic": {
+            "median_ms": 10.103278,
+            "p25_ms": 10.096936,
+            "p75_ms": 10.116342,
+            "iqr_ms": 0.019406,
+            "mean_ms": 10.10814,
+            "ci95_ms": [
+              10.097821,
+              10.118459
+            ],
+            "throughput_gb_s": 6.64,
+            "throughput_iqr_gb_s": [
+              6.63,
+              6.65
+            ],
+            "throughput_ci95_gb_s": [
+              6.63,
+              6.65
+            ],
+            "ret": "30289064",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C3b_clang_autovec": {
+            "median_ms": 2.635954,
+            "p25_ms": 2.62917,
+            "p75_ms": 2.645341,
+            "iqr_ms": 0.016171,
+            "mean_ms": 2.639373,
+            "ci95_ms": [
+              2.633083,
+              2.645664
+            ],
+            "throughput_gb_s": 25.46,
+            "throughput_iqr_gb_s": [
+              25.37,
+              25.52
+            ],
+            "throughput_ci95_gb_s": [
+              25.37,
+              25.49
+            ],
+            "ret": "30289064",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4a_hand_avx2_c": {
+            "median_ms": 1.544045,
+            "p25_ms": 1.525551,
+            "p75_ms": 1.603718,
+            "iqr_ms": 0.078167,
+            "mean_ms": 1.5688,
+            "ci95_ms": [
+              1.543593,
+              1.594007
+            ],
+            "throughput_gb_s": 43.46,
+            "throughput_iqr_gb_s": [
+              41.85,
+              43.99
+            ],
+            "throughput_ci95_gb_s": [
+              42.1,
+              43.48
+            ],
+            "ret": "30289064",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4b_hand_avx512_c": {
+            "median_ms": 1.401258,
+            "p25_ms": 1.38089,
+            "p75_ms": 1.434219,
+            "iqr_ms": 0.053329,
+            "mean_ms": 1.416256,
+            "ci95_ms": [
+              1.391718,
+              1.440794
+            ],
+            "throughput_gb_s": 47.89,
+            "throughput_iqr_gb_s": [
+              46.79,
+              48.6
+            ],
+            "throughput_ci95_gb_s": [
+              46.58,
+              48.22
+            ],
+            "ret": "30289064",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C5_noble_avx2_checked": {
+            "median_ms": 1.561698,
+            "p25_ms": 1.543735,
+            "p75_ms": 1.597627,
+            "iqr_ms": 0.053892,
+            "mean_ms": 1.575331,
+            "ci95_ms": [
+              1.553585,
+              1.597077
+            ],
+            "throughput_gb_s": 42.97,
+            "throughput_iqr_gb_s": [
+              42.01,
+              43.47
+            ],
+            "throughput_ci95_gb_s": [
+              42.02,
+              43.2
+            ],
+            "ret": "30289064",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C6_noble_avx512_checked": {
+            "median_ms": 1.410555,
+            "p25_ms": 1.383224,
+            "p75_ms": 1.436765,
+            "iqr_ms": 0.053541,
+            "mean_ms": 1.417082,
+            "ci95_ms": [
+              1.398106,
+              1.436058
+            ],
+            "throughput_gb_s": 47.58,
+            "throughput_iqr_gb_s": [
+              46.71,
+              48.52
+            ],
+            "throughput_ci95_gb_s": [
+              46.73,
+              48
+            ],
+            "ret": "30289064",
+            "guards_intact": true,
+            "oracle_exact": true
+          }
+        },
+        "paired_comparisons_with_ci95": {
+          "C6_vs_C3a_clang_idiomatic": {
+            "median_speedup": 7.1626,
+            "geomean_paired_speedup": 7.136,
+            "paired_speedup_ci95": [
+              7.0425,
+              7.2306
+            ]
+          },
+          "C6_vs_C3b_clang_autovec": {
+            "median_speedup": 1.8687,
+            "geomean_paired_speedup": 1.8633,
+            "paired_speedup_ci95": [
+              1.8369,
+              1.89
+            ]
+          },
+          "C6_vs_C4a_hand_avx2_c": {
+            "median_speedup": 1.0946,
+            "geomean_paired_speedup": 1.1069,
+            "paired_speedup_ci95": [
+              1.0847,
+              1.1295
+            ]
+          },
+          "C6_vs_C4b_hand_avx512_c": {
+            "median_speedup": 0.9934,
+            "geomean_paired_speedup": 0.9992,
+            "paired_speedup_ci95": [
+              0.9806,
+              1.0181
+            ]
+          },
+          "C6_vs_C5_noble_avx2_checked": {
+            "median_speedup": 1.1072,
+            "geomean_paired_speedup": 1.1116,
+            "paired_speedup_ci95": [
+              1.0977,
+              1.1258
+            ]
+          },
+          "C5_vs_C4a_hand_avx2_c": {
+            "median_speedup": 0.9887,
+            "geomean_paired_speedup": 0.9957,
+            "paired_speedup_ci95": [
+              0.9771,
+              1.0146
+            ]
+          }
+        }
+      }
+    ],
+    "k5_full_u8_sweep": [
+      {
+        "id": "4KB_L1",
+        "tier": "L1 cache",
+        "bytes": 4096,
+        "trials": 21,
+        "reps": 2048,
+        "oracle_expected_count": "1438",
+        "contenders": {
+          "C3a_clang_idiomatic": {
+            "median_ms": 0.000703,
+            "p25_ms": 0.000702,
+            "p75_ms": 0.000705,
+            "iqr_ms": 0.000003,
+            "mean_ms": 0.000714,
+            "ci95_ms": [
+              0.000691,
+              0.000737
+            ],
+            "throughput_gb_s": 5.82,
+            "throughput_iqr_gb_s": [
+              5.81,
+              5.84
+            ],
+            "throughput_ci95_gb_s": [
+              5.56,
+              5.93
+            ],
+            "ret": "1438",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C3b_clang_autovec": {
+            "median_ms": 0.000191,
+            "p25_ms": 0.000191,
+            "p75_ms": 0.000192,
+            "iqr_ms": 0.000001,
+            "mean_ms": 0.000192,
+            "ci95_ms": [
+              0.000191,
+              0.000193
+            ],
+            "throughput_gb_s": 21.43,
+            "throughput_iqr_gb_s": [
+              21.36,
+              21.43
+            ],
+            "throughput_ci95_gb_s": [
+              21.22,
+              21.46
+            ],
+            "ret": "1438",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4a_hand_avx2_c": {
+            "median_ms": 0.000049,
+            "p25_ms": 0.000049,
+            "p75_ms": 0.00005,
+            "iqr_ms": 0.000001,
+            "mean_ms": 0.000058,
+            "ci95_ms": [
+              0.00004,
+              0.000077
+            ],
+            "throughput_gb_s": 83.93,
+            "throughput_iqr_gb_s": [
+              82.41,
+              84.11
+            ],
+            "throughput_ci95_gb_s": [
+              53.22,
+              103.04
+            ],
+            "ret": "1438",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4b_hand_avx512_c": {
+            "median_ms": 0.000021,
+            "p25_ms": 0.000021,
+            "p75_ms": 0.000021,
+            "iqr_ms": 0,
+            "mean_ms": 0.000021,
+            "ci95_ms": [
+              0.00002,
+              0.000022
+            ],
+            "throughput_gb_s": 198.83,
+            "throughput_iqr_gb_s": [
+              198.83,
+              199.8
+            ],
+            "throughput_ci95_gb_s": [
+              182.69,
+              205.5
+            ],
+            "ret": "1438",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C6_noble_avx512_checked": {
+            "median_ms": 0.000029,
+            "p25_ms": 0.000029,
+            "p75_ms": 0.000029,
+            "iqr_ms": 0,
+            "mean_ms": 0.00003,
+            "ci95_ms": [
+              0.000029,
+              0.000031
+            ],
+            "throughput_gb_s": 139.32,
+            "throughput_iqr_gb_s": [
+              139.32,
+              139.32
+            ],
+            "throughput_ci95_gb_s": [
+              130.34,
+              142.68
+            ],
+            "ret": "1438",
+            "guards_intact": true,
+            "oracle_exact": true
+          }
+        },
+        "paired_comparisons_with_ci95": {
+          "C6_vs_C3a_clang_idiomatic": {
+            "median_speedup": 23.9218,
+            "geomean_paired_speedup": 23.791,
+            "paired_speedup_ci95": [
+              23.5555,
+              24.0288
+            ]
+          },
+          "C6_vs_C3b_clang_autovec": {
+            "median_speedup": 6.5,
+            "geomean_paired_speedup": 6.4076,
+            "paired_speedup_ci95": [
+              6.2022,
+              6.6198
+            ]
+          },
+          "C6_vs_C4a_hand_avx2_c": {
+            "median_speedup": 1.6599,
+            "geomean_paired_speedup": 1.7775,
+            "paired_speedup_ci95": [
+              1.5788,
+              2.0012
+            ]
+          },
+          "C6_vs_C4b_hand_avx512_c": {
+            "median_speedup": 0.7007,
+            "geomean_paired_speedup": 0.7028,
+            "paired_speedup_ci95": [
+              0.6961,
+              0.7095
+            ]
+          }
+        }
+      },
+      {
+        "id": "256KB_L2",
+        "tier": "L2 cache",
+        "bytes": 262144,
+        "trials": 21,
+        "reps": 64,
+        "oracle_expected_count": "87241",
+        "contenders": {
+          "C3a_clang_idiomatic": {
+            "median_ms": 0.047278,
+            "p25_ms": 0.038787,
+            "p75_ms": 0.048331,
+            "iqr_ms": 0.009543,
+            "mean_ms": 0.04437,
+            "ci95_ms": [
+              0.041778,
+              0.046962
+            ],
+            "throughput_gb_s": 5.54,
+            "throughput_iqr_gb_s": [
+              5.42,
+              6.76
+            ],
+            "throughput_ci95_gb_s": [
+              5.58,
+              6.27
+            ],
+            "ret": "87241",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C3b_clang_autovec": {
+            "median_ms": 0.012915,
+            "p25_ms": 0.009186,
+            "p75_ms": 0.01319,
+            "iqr_ms": 0.004004,
+            "mean_ms": 0.011441,
+            "ci95_ms": [
+              0.010509,
+              0.012374
+            ],
+            "throughput_gb_s": 20.3,
+            "throughput_iqr_gb_s": [
+              19.87,
+              28.54
+            ],
+            "throughput_ci95_gb_s": [
+              21.18,
+              24.95
+            ],
+            "ret": "87241",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4a_hand_avx2_c": {
+            "median_ms": 0.003308,
+            "p25_ms": 0.003104,
+            "p75_ms": 0.00336,
+            "iqr_ms": 0.000256,
+            "mean_ms": 0.003264,
+            "ci95_ms": [
+              0.003189,
+              0.003338
+            ],
+            "throughput_gb_s": 79.23,
+            "throughput_iqr_gb_s": [
+              78.03,
+              84.46
+            ],
+            "throughput_ci95_gb_s": [
+              78.52,
+              82.21
+            ],
+            "ret": "87241",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4b_hand_avx512_c": {
+            "median_ms": 0.001357,
+            "p25_ms": 0.00128,
+            "p75_ms": 0.001366,
+            "iqr_ms": 0.000086,
+            "mean_ms": 0.001336,
+            "ci95_ms": [
+              0.001308,
+              0.001364
+            ],
+            "throughput_gb_s": 193.16,
+            "throughput_iqr_gb_s": [
+              191.91,
+              204.74
+            ],
+            "throughput_ci95_gb_s": [
+              192.17,
+              200.44
+            ],
+            "ret": "87241",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C6_noble_avx512_checked": {
+            "median_ms": 0.001772,
+            "p25_ms": 0.00167,
+            "p75_ms": 0.001787,
+            "iqr_ms": 0.000117,
+            "mean_ms": 0.001745,
+            "ci95_ms": [
+              0.001705,
+              0.001785
+            ],
+            "throughput_gb_s": 147.95,
+            "throughput_iqr_gb_s": [
+              146.71,
+              157
+            ],
+            "throughput_ci95_gb_s": [
+              146.82,
+              153.72
+            ],
+            "ret": "87241",
+            "guards_intact": true,
+            "oracle_exact": true
+          }
+        },
+        "paired_comparisons_with_ci95": {
+          "C6_vs_C3a_clang_idiomatic": {
+            "median_speedup": 26.6823,
+            "geomean_paired_speedup": 25.2537,
+            "paired_speedup_ci95": [
+              24.2178,
+              26.334
+            ]
+          },
+          "C6_vs_C3b_clang_autovec": {
+            "median_speedup": 7.2887,
+            "geomean_paired_speedup": 6.4594,
+            "paired_speedup_ci95": [
+              6.0325,
+              6.9165
+            ]
+          },
+          "C6_vs_C4a_hand_avx2_c": {
+            "median_speedup": 1.8672,
+            "geomean_paired_speedup": 1.8698,
+            "paired_speedup_ci95": [
+              1.8497,
+              1.8902
+            ]
+          },
+          "C6_vs_C4b_hand_avx512_c": {
+            "median_speedup": 0.7659,
+            "geomean_paired_speedup": 0.7656,
+            "paired_speedup_ci95": [
+              0.7527,
+              0.7787
+            ]
+          }
+        }
+      },
+      {
+        "id": "1MB_L2",
+        "tier": "L2 cache",
+        "bytes": 1048576,
+        "trials": 21,
+        "reps": 32,
+        "oracle_expected_count": "350552",
+        "contenders": {
+          "C3a_clang_idiomatic": {
+            "median_ms": 0.179016,
+            "p25_ms": 0.178788,
+            "p75_ms": 0.179753,
+            "iqr_ms": 0.000965,
+            "mean_ms": 0.181001,
+            "ci95_ms": [
+              0.178555,
+              0.183448
+            ],
+            "throughput_gb_s": 5.86,
+            "throughput_iqr_gb_s": [
+              5.83,
+              5.86
+            ],
+            "throughput_ci95_gb_s": [
+              5.72,
+              5.87
+            ],
+            "ret": "350552",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C3b_clang_autovec": {
+            "median_ms": 0.048911,
+            "p25_ms": 0.048812,
+            "p75_ms": 0.049213,
+            "iqr_ms": 0.000401,
+            "mean_ms": 0.049225,
+            "ci95_ms": [
+              0.048816,
+              0.049634
+            ],
+            "throughput_gb_s": 21.44,
+            "throughput_iqr_gb_s": [
+              21.31,
+              21.48
+            ],
+            "throughput_ci95_gb_s": [
+              21.13,
+              21.48
+            ],
+            "ret": "350552",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4a_hand_avx2_c": {
+            "median_ms": 0.012941,
+            "p25_ms": 0.012864,
+            "p75_ms": 0.013077,
+            "iqr_ms": 0.000213,
+            "mean_ms": 0.013414,
+            "ci95_ms": [
+              0.012597,
+              0.014231
+            ],
+            "throughput_gb_s": 81.02,
+            "throughput_iqr_gb_s": [
+              80.18,
+              81.51
+            ],
+            "throughput_ci95_gb_s": [
+              73.68,
+              83.24
+            ],
+            "ret": "350552",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4b_hand_avx512_c": {
+            "median_ms": 0.007079,
+            "p25_ms": 0.007071,
+            "p75_ms": 0.007177,
+            "iqr_ms": 0.000105,
+            "mean_ms": 0.007378,
+            "ci95_ms": [
+              0.006905,
+              0.007851
+            ],
+            "throughput_gb_s": 148.13,
+            "throughput_iqr_gb_s": [
+              146.11,
+              148.28
+            ],
+            "throughput_ci95_gb_s": [
+              133.57,
+              151.85
+            ],
+            "ret": "350552",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C6_noble_avx512_checked": {
+            "median_ms": 0.007272,
+            "p25_ms": 0.007257,
+            "p75_ms": 0.007409,
+            "iqr_ms": 0.000151,
+            "mean_ms": 0.007464,
+            "ci95_ms": [
+              0.007271,
+              0.007657
+            ],
+            "throughput_gb_s": 144.2,
+            "throughput_iqr_gb_s": [
+              141.53,
+              144.49
+            ],
+            "throughput_ci95_gb_s": [
+              136.95,
+              144.21
+            ],
+            "ret": "350552",
+            "guards_intact": true,
+            "oracle_exact": true
+          }
+        },
+        "paired_comparisons_with_ci95": {
+          "C6_vs_C3a_clang_idiomatic": {
+            "median_speedup": 24.6182,
+            "geomean_paired_speedup": 24.2742,
+            "paired_speedup_ci95": [
+              23.973,
+              24.5791
+            ]
+          },
+          "C6_vs_C3b_clang_autovec": {
+            "median_speedup": 6.7262,
+            "geomean_paired_speedup": 6.6032,
+            "paired_speedup_ci95": [
+              6.4871,
+              6.7213
+            ]
+          },
+          "C6_vs_C4a_hand_avx2_c": {
+            "median_speedup": 1.7797,
+            "geomean_paired_speedup": 1.7882,
+            "paired_speedup_ci95": [
+              1.7366,
+              1.8414
+            ]
+          },
+          "C6_vs_C4b_hand_avx512_c": {
+            "median_speedup": 0.9734,
+            "geomean_paired_speedup": 0.983,
+            "paired_speedup_ci95": [
+              0.9527,
+              1.0142
+            ]
+          }
+        }
+      },
+      {
+        "id": "16MB_L3",
+        "tier": "L3 cache",
+        "bytes": 16777216,
+        "trials": 21,
+        "reps": 4,
+        "oracle_expected_count": "5597407",
+        "contenders": {
+          "C3a_clang_idiomatic": {
+            "median_ms": 3.015616,
+            "p25_ms": 3.008412,
+            "p75_ms": 3.025111,
+            "iqr_ms": 0.016699,
+            "mean_ms": 3.042298,
+            "ci95_ms": [
+              2.999388,
+              3.085208
+            ],
+            "throughput_gb_s": 5.56,
+            "throughput_iqr_gb_s": [
+              5.55,
+              5.58
+            ],
+            "throughput_ci95_gb_s": [
+              5.44,
+              5.59
+            ],
+            "ret": "5597407",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C3b_clang_autovec": {
+            "median_ms": 0.804504,
+            "p25_ms": 0.798122,
+            "p75_ms": 0.812226,
+            "iqr_ms": 0.014104,
+            "mean_ms": 0.807585,
+            "ci95_ms": [
+              0.79765,
+              0.817521
+            ],
+            "throughput_gb_s": 20.85,
+            "throughput_iqr_gb_s": [
+              20.66,
+              21.02
+            ],
+            "throughput_ci95_gb_s": [
+              20.52,
+              21.03
+            ],
+            "ret": "5597407",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4a_hand_avx2_c": {
+            "median_ms": 0.222455,
+            "p25_ms": 0.215897,
+            "p75_ms": 0.225583,
+            "iqr_ms": 0.009686,
+            "mean_ms": 0.22357,
+            "ci95_ms": [
+              0.218247,
+              0.228892
+            ],
+            "throughput_gb_s": 75.42,
+            "throughput_iqr_gb_s": [
+              74.37,
+              77.71
+            ],
+            "throughput_ci95_gb_s": [
+              73.3,
+              76.87
+            ],
+            "ret": "5597407",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4b_hand_avx512_c": {
+            "median_ms": 0.130267,
+            "p25_ms": 0.123837,
+            "p75_ms": 0.134793,
+            "iqr_ms": 0.010955,
+            "mean_ms": 0.131865,
+            "ci95_ms": [
+              0.126231,
+              0.1375
+            ],
+            "throughput_gb_s": 128.79,
+            "throughput_iqr_gb_s": [
+              124.47,
+              135.48
+            ],
+            "throughput_ci95_gb_s": [
+              122.02,
+              132.91
+            ],
+            "ret": "5597407",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C6_noble_avx512_checked": {
+            "median_ms": 0.130605,
+            "p25_ms": 0.128323,
+            "p75_ms": 0.131577,
+            "iqr_ms": 0.003254,
+            "mean_ms": 0.130847,
+            "ci95_ms": [
+              0.127941,
+              0.133753
+            ],
+            "throughput_gb_s": 128.46,
+            "throughput_iqr_gb_s": [
+              127.51,
+              130.74
+            ],
+            "throughput_ci95_gb_s": [
+              125.43,
+              131.13
+            ],
+            "ret": "5597407",
+            "guards_intact": true,
+            "oracle_exact": true
+          }
+        },
+        "paired_comparisons_with_ci95": {
+          "C6_vs_C3a_clang_idiomatic": {
+            "median_speedup": 23.0896,
+            "geomean_paired_speedup": 23.2663,
+            "paired_speedup_ci95": [
+              22.7573,
+              23.7868
+            ]
+          },
+          "C6_vs_C3b_clang_autovec": {
+            "median_speedup": 6.1598,
+            "geomean_paired_speedup": 6.1767,
+            "paired_speedup_ci95": [
+              6.0655,
+              6.2901
+            ]
+          },
+          "C6_vs_C4a_hand_avx2_c": {
+            "median_speedup": 1.7033,
+            "geomean_paired_speedup": 1.7084,
+            "paired_speedup_ci95": [
+              1.6711,
+              1.7466
+            ]
+          },
+          "C6_vs_C4b_hand_avx512_c": {
+            "median_speedup": 0.9974,
+            "geomean_paired_speedup": 1.0051,
+            "paired_speedup_ci95": [
+              0.9773,
+              1.0336
+            ]
+          }
+        }
+      },
+      {
+        "id": "64MB_DRAM",
+        "tier": "DRAM",
+        "bytes": 67108864,
+        "trials": 21,
+        "reps": 1,
+        "oracle_expected_count": "22392472",
+        "contenders": {
+          "C3a_clang_idiomatic": {
+            "median_ms": 12.549635,
+            "p25_ms": 12.218715,
+            "p75_ms": 12.96787,
+            "iqr_ms": 0.749155,
+            "mean_ms": 12.572348,
+            "ci95_ms": [
+              12.369447,
+              12.77525
+            ],
+            "throughput_gb_s": 5.35,
+            "throughput_iqr_gb_s": [
+              5.18,
+              5.49
+            ],
+            "throughput_ci95_gb_s": [
+              5.25,
+              5.43
+            ],
+            "ret": "22392472",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C3b_clang_autovec": {
+            "median_ms": 3.420635,
+            "p25_ms": 3.245005,
+            "p75_ms": 3.442927,
+            "iqr_ms": 0.197922,
+            "mean_ms": 3.393411,
+            "ci95_ms": [
+              3.324761,
+              3.462061
+            ],
+            "throughput_gb_s": 19.62,
+            "throughput_iqr_gb_s": [
+              19.49,
+              20.68
+            ],
+            "throughput_ci95_gb_s": [
+              19.38,
+              20.18
+            ],
+            "ret": "22392472",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4a_hand_avx2_c": {
+            "median_ms": 1.705088,
+            "p25_ms": 1.613796,
+            "p75_ms": 1.73835,
+            "iqr_ms": 0.124554,
+            "mean_ms": 1.689384,
+            "ci95_ms": [
+              1.6514,
+              1.727368
+            ],
+            "throughput_gb_s": 39.36,
+            "throughput_iqr_gb_s": [
+              38.6,
+              41.58
+            ],
+            "throughput_ci95_gb_s": [
+              38.85,
+              40.64
+            ],
+            "ret": "22392472",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C4b_hand_avx512_c": {
+            "median_ms": 1.568421,
+            "p25_ms": 1.511615,
+            "p75_ms": 1.619918,
+            "iqr_ms": 0.108303,
+            "mean_ms": 1.56174,
+            "ci95_ms": [
+              1.530317,
+              1.593164
+            ],
+            "throughput_gb_s": 42.79,
+            "throughput_iqr_gb_s": [
+              41.43,
+              44.4
+            ],
+            "throughput_ci95_gb_s": [
+              42.12,
+              43.85
+            ],
+            "ret": "22392472",
+            "guards_intact": true,
+            "oracle_exact": true
+          },
+          "C6_noble_avx512_checked": {
+            "median_ms": 1.572399,
+            "p25_ms": 1.512126,
+            "p75_ms": 1.638333,
+            "iqr_ms": 0.126207,
+            "mean_ms": 1.578159,
+            "ci95_ms": [
+              1.538103,
+              1.618215
+            ],
+            "throughput_gb_s": 42.68,
+            "throughput_iqr_gb_s": [
+              40.96,
+              44.38
+            ],
+            "throughput_ci95_gb_s": [
+              41.47,
+              43.63
+            ],
+            "ret": "22392472",
+            "guards_intact": true,
+            "oracle_exact": true
+          }
+        },
+        "paired_comparisons_with_ci95": {
+          "C6_vs_C3a_clang_idiomatic": {
+            "median_speedup": 7.9812,
+            "geomean_paired_speedup": 7.9733,
+            "paired_speedup_ci95": [
+              7.8127,
+              8.1371
+            ]
+          },
+          "C6_vs_C3b_clang_autovec": {
+            "median_speedup": 2.1754,
+            "geomean_paired_speedup": 2.1514,
+            "paired_speedup_ci95": [
+              2.1077,
+              2.1959
+            ]
+          },
+          "C6_vs_C4a_hand_avx2_c": {
+            "median_speedup": 1.0844,
+            "geomean_paired_speedup": 1.0708,
+            "paired_speedup_ci95": [
+              1.0492,
+              1.0928
+            ]
+          },
+          "C6_vs_C4b_hand_avx512_c": {
+            "median_speedup": 0.9975,
+            "geomean_paired_speedup": 0.9901,
+            "paired_speedup_ci95": [
+              0.9742,
+              1.0063
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

@@ -215,9 +215,24 @@ fn eval_pure_stmts(
 }
 
 /// Evaluates a parsed Noble SSA counted byte-class scanner across all 256 `u8` inputs, returning
+/// the exact sorted list of matching bytes `b ∈ 0..=255` (full `u8`, no `< 64` cap!).
+pub fn extract_byte_class_full_u8_from_ssa(
+    ssa_fn: &PccMemFunction,
+) -> Result<Vec<u8>, PccElfError> {
+    extract_byte_class_from_ssa_with_cap(ssa_fn, 256)
+}
+
+/// Evaluates a parsed Noble SSA counted byte-class scanner across all 256 `u8` inputs, returning
 /// the exact sorted list of matching bytes `b ∈ 0..64` (failing closed on unsupported SSA shapes
 /// or matched bytes `>= 64`).
 pub fn extract_byte_class_from_ssa(ssa_fn: &PccMemFunction) -> Result<Vec<u8>, PccElfError> {
+    extract_byte_class_from_ssa_with_cap(ssa_fn, 64)
+}
+
+fn extract_byte_class_from_ssa_with_cap(
+    ssa_fn: &PccMemFunction,
+    exclusive_byte_cap: u16,
+) -> Result<Vec<u8>, PccElfError> {
     if ssa_fn.params.len() != 3 {
         return Err(PccElfError::new(
             "E_AVX2_UNSUPPORTED_SSA",
@@ -385,11 +400,11 @@ pub fn extract_byte_class_from_ssa(ssa_fn: &PccMemFunction) -> Result<Vec<u8>, P
         match hit {
             0 => {}
             1 => {
-                if b >= 64 {
+                if u16::from(b) >= exclusive_byte_cap {
                     return Err(PccElfError::new(
                         "E_AVX2_BYTE_CLASS_RANGE",
                         format!(
-                            "matched byte 0x{b:02x} ({b}) >= 64 is outside the 64-bit scalar tail mask range [0..63]"
+                            "matched byte 0x{b:02x} ({b}) >= {exclusive_byte_cap} is outside the 64-bit scalar tail mask range [0..63]"
                         ),
                     ));
                 }
@@ -484,6 +499,184 @@ pub fn synthesize_avx2_nibble_lut(matched_bytes: &[u8]) -> Result<Avx2NibbleLutS
         hi_tbl_u32,
         scalar_mask,
     })
+}
+
+/// Synthesized full-`u8` (`0..255`) 2-nibble `vpshufb` lookup tables (`lo_tbl[16]`, `hi_tbl[16]`)
+/// and 256-bit scalar tail bitmasks (`[u64; 4]`) for an AVX-512BW byte-class scanner.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Avx512NibbleLutSpec {
+    pub matched_bytes: Vec<u8>,
+    pub lo_tbl: [u8; 16],
+    pub hi_tbl: [u8; 16],
+    pub lo_tbl_lo64: u64,
+    pub lo_tbl_hi64: u64,
+    pub hi_tbl_lo64: u64,
+    pub hi_tbl_hi64: u64,
+    pub scalar_masks: [u64; 4],
+}
+
+/// Complete compiled AVX-512BW full-`u8` artifact produced from a Noble SSA byte-class scanner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledAvx512Scanner {
+    pub fn_name: String,
+    pub lut: Avx512NibbleLutSpec,
+    pub text_bytes: Vec<u8>,
+    pub text_hex: String,
+    pub text_blake3: String,
+    pub elf_bytes: Vec<u8>,
+}
+
+/// CLI arguments for `emit-avx512-pcc`.
+#[derive(Clone, Debug)]
+pub struct EmitAvx512PccArgs {
+    pub ssa_path: PathBuf,
+    pub fn_name: String,
+    pub out_elf_path: PathBuf,
+}
+
+/// JSON receipt returned by `emit-avx512-pcc`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EmitAvx512PccReceipt {
+    pub status: String,
+    pub compiled: bool,
+    pub backend: String,
+    pub fn_name: String,
+    pub ssa_blake3: String,
+    pub out_elf_path: String,
+    pub text_size_bytes: usize,
+    pub text_bytes_hex: String,
+    pub text_blake3: String,
+    pub requires_avx512bw: bool,
+    pub full_u8_range: bool,
+    pub matched_bytes: Vec<u8>,
+    pub lo_tbl_lo64_hex: String,
+    pub lo_tbl_hi64_hex: String,
+    pub hi_tbl_lo64_hex: String,
+    pub hi_tbl_hi64_hex: String,
+    pub scalar_masks_hex: [String; 4],
+}
+
+/// Synthesizes full-`u8` (`0..=255`) 2-nibble `vpshufb` LUT (`lo_tbl[16]`, `hi_tbl[16]`) and
+/// 256-bit scalar tail bitmasks for ANY subset `matched_bytes ⊆ 0..=255` with at most 8 distinct
+/// high nibbles, and exhaustively self-verifies on ALL 256 `u8` values!
+pub fn synthesize_avx512_nibble_lut(
+    matched_bytes: &[u8],
+) -> Result<Avx512NibbleLutSpec, PccElfError> {
+    let mut canonical: Vec<u8> = matched_bytes.to_vec();
+    canonical.sort_unstable();
+    canonical.dedup();
+
+    let mut hi_tbl = [0u8; 16];
+    let mut next_bit: u8 = 0;
+    for hi in 0u8..16u8 {
+        if canonical.iter().any(|&b| (b >> 4) == hi) {
+            if next_bit >= 8 {
+                return Err(PccElfError::new(
+                    "E_AVX512_HIGH_NIBBLE_LIMIT",
+                    "byte-class scanner spans > 8 distinct high nibbles (exceeds 8-bit 2-nibble vpshufb LUT capacity)",
+                ));
+            }
+            hi_tbl[hi as usize] = 1u8 << next_bit;
+            next_bit += 1;
+        }
+    }
+
+    let mut lo_tbl = [0u8; 16];
+    let mut scalar_masks = [0u64; 4];
+    for &b in &canonical {
+        let lo = (b & 0x0F) as usize;
+        let hi = (b >> 4) as usize;
+        lo_tbl[lo] |= hi_tbl[hi];
+        scalar_masks[(b >> 6) as usize] |= 1u64 << u32::from(b & 63);
+    }
+
+    // Exhaustive self-verification across ALL 256 `u8` byte values (`0x00..=0xFF`).
+    for b in 0u8..=255u8 {
+        let expected = canonical.binary_search(&b).is_ok();
+        let lo_byte = lo_tbl[(b & 0x0F) as usize];
+        let hi_byte = hi_tbl[(b >> 4) as usize];
+        let avx512_hit = (lo_byte & hi_byte) != 0;
+        let scalar_hit = ((scalar_masks[(b >> 6) as usize] >> u32::from(b & 63)) & 1) != 0;
+        if avx512_hit != expected || scalar_hit != expected {
+            return Err(PccElfError::new(
+                "E_AVX512_LUT_SYNTHESIS_FAILED",
+                format!(
+                    "internal full-u8 LUT self-check failed on byte 0x{b:02x}: expected={expected}, avx512={avx512_hit}, scalar={scalar_hit}"
+                ),
+            ));
+        }
+    }
+
+    let lo_tbl_lo64 = u64::from_le_bytes(lo_tbl[0..8].try_into().unwrap());
+    let lo_tbl_hi64 = u64::from_le_bytes(lo_tbl[8..16].try_into().unwrap());
+    let hi_tbl_lo64 = u64::from_le_bytes(hi_tbl[0..8].try_into().unwrap());
+    let hi_tbl_hi64 = u64::from_le_bytes(hi_tbl[8..16].try_into().unwrap());
+
+    Ok(Avx512NibbleLutSpec {
+        matched_bytes: canonical,
+        lo_tbl,
+        hi_tbl,
+        lo_tbl_lo64,
+        lo_tbl_hi64,
+        hi_tbl_lo64,
+        hi_tbl_hi64,
+        scalar_masks,
+    })
+}
+
+/// Exact length of the standalone PIC x86_64 AVX-512BW full-`u8` (`0..255`) 64B/iter template.
+/// Matches `X86_64Avx2Sem.buildAvx512NibbleLutBytes` byte-for-byte (56 instructions, 0 `.rodata`,
+/// fault-suppressing opmask tail `vmovdqu8 {%k2}{z}` + `vptestmb {%k2}`).
+pub const AVX512_NIBBLE_LUT_TEMPLATE_LEN: usize = 283;
+pub const AVX512_OFFSET_LO_TBL_LO64: usize = 24;
+pub const AVX512_OFFSET_LO_TBL_HI64: usize = 39;
+pub const AVX512_OFFSET_HI_TBL_LO64: usize = 65;
+pub const AVX512_OFFSET_HI_TBL_HI64: usize = 80;
+
+const AVX512_SEG0: [u8; 24] = [
+    0x31, 0xC0, 0x48, 0x85, 0xD2, 0x0F, 0x8E, 0x0C, 0x01, 0x00, 0x00, 0xB9, 0x0F, 0x00, 0x00, 0x00,
+    0x62, 0xF2, 0x7D, 0x48, 0x7A, 0xC1, 0x48, 0xB9,
+];
+const AVX512_SEG1: [u8; 7] = [0xC4, 0xE1, 0xF9, 0x6E, 0xC9, 0x48, 0xB9];
+const AVX512_SEG2: [u8; 18] = [
+    0xC4, 0xE1, 0xF9, 0x6E, 0xD1, 0xC5, 0xF1, 0x6C, 0xCA, 0x62, 0xF3, 0xF5, 0x48, 0x43, 0xC9, 0x00,
+    0x48, 0xB9,
+];
+const AVX512_SEG3: [u8; 7] = [0xC4, 0xE1, 0xF9, 0x6E, 0xD1, 0x48, 0xB9];
+const AVX512_SEG4: [u8; 195] = [
+    0xC4, 0xE1, 0xF9, 0x6E, 0xD9, 0xC5, 0xE9, 0x6C, 0xD3, 0x62, 0xF3, 0xED, 0x48, 0x43, 0xD2, 0x00,
+    0x45, 0x31, 0xC0, 0x48, 0x89, 0xD1, 0x48, 0x83, 0xE1, 0xC0, 0x74, 0x4E, 0x0F, 0x1F, 0x84, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x40, 0x00, 0x62, 0xB1, 0x7F, 0x48, 0x6F, 0x24, 0x07, 0x62,
+    0xF1, 0x55, 0x48, 0x71, 0xD4, 0x04, 0x62, 0xF1, 0xDD, 0x48, 0xDB, 0xE0, 0x62, 0xF2, 0x75, 0x48,
+    0x00, 0xE4, 0x62, 0xF1, 0xD5, 0x48, 0xDB, 0xE8, 0x62, 0xF2, 0x6D, 0x48, 0x00, 0xED, 0x62, 0xF2,
+    0x55, 0x48, 0x26, 0xCC, 0xC4, 0x61, 0xFB, 0x93, 0xC9, 0xF3, 0x4D, 0x0F, 0xB8, 0xC9, 0x4C, 0x01,
+    0xC8, 0x49, 0x83, 0xC0, 0x40, 0x49, 0x39, 0xC8, 0x72, 0xBE, 0x48, 0x89, 0xD1, 0x4C, 0x29, 0xC1,
+    0x74, 0x4A, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00, 0x49, 0xD3, 0xE1, 0x49, 0xFF, 0xC9, 0xC4, 0xC1,
+    0xFB, 0x92, 0xD1, 0x62, 0xB1, 0x7F, 0xCA, 0x6F, 0x24, 0x07, 0x62, 0xF1, 0x55, 0x48, 0x71, 0xD4,
+    0x04, 0x62, 0xF1, 0xDD, 0x48, 0xDB, 0xE0, 0x62, 0xF2, 0x75, 0x48, 0x00, 0xE4, 0x62, 0xF1, 0xD5,
+    0x48, 0xDB, 0xE8, 0x62, 0xF2, 0x6D, 0x48, 0x00, 0xED, 0x62, 0xF2, 0x55, 0x4A, 0x26, 0xCC, 0xC4,
+    0x61, 0xFB, 0x93, 0xC9, 0xF3, 0x4D, 0x0F, 0xB8, 0xC9, 0x4C, 0x01, 0xC8, 0xC5, 0xF8, 0x77, 0x48,
+    0x89, 0x06, 0xC3,
+];
+
+/// Emits the exact 283-byte standalone PIC x86_64 AVX-512BW full-`u8` `.text` machine code for `lut`.
+pub fn emit_avx512_nibble_lut_text(lut: &Avx512NibbleLutSpec) -> Vec<u8> {
+    let mut text = Vec::with_capacity(AVX512_NIBBLE_LUT_TEMPLATE_LEN);
+    text.extend_from_slice(&AVX512_SEG0);
+    debug_assert_eq!(text.len(), AVX512_OFFSET_LO_TBL_LO64);
+    text.extend_from_slice(&lut.lo_tbl_lo64.to_le_bytes());
+    text.extend_from_slice(&AVX512_SEG1);
+    debug_assert_eq!(text.len(), AVX512_OFFSET_LO_TBL_HI64);
+    text.extend_from_slice(&lut.lo_tbl_hi64.to_le_bytes());
+    text.extend_from_slice(&AVX512_SEG2);
+    debug_assert_eq!(text.len(), AVX512_OFFSET_HI_TBL_LO64);
+    text.extend_from_slice(&lut.hi_tbl_lo64.to_le_bytes());
+    text.extend_from_slice(&AVX512_SEG3);
+    debug_assert_eq!(text.len(), AVX512_OFFSET_HI_TBL_HI64);
+    text.extend_from_slice(&lut.hi_tbl_hi64.to_le_bytes());
+    text.extend_from_slice(&AVX512_SEG4);
+    debug_assert_eq!(text.len(), AVX512_NIBBLE_LUT_TEMPLATE_LEN);
+    text
 }
 
 /// Emits the exact 231-byte standalone PIC x86_64 AVX2 `.text` machine code for `lut`.
@@ -861,6 +1054,86 @@ pub fn compile_ssa_to_avx2(ssa_fn: &PccMemFunction) -> Result<CompiledAvx2Scanne
     })
 }
 
+/// Compiles a parsed Noble SSA counted byte-class scanner directly to standalone 283-byte PIC
+/// x86_64 AVX-512BW full-`u8` (`0..255`) machine code + hardened `-nostdlib` ELF64 `.so`.
+pub fn compile_ssa_to_avx512(
+    ssa_fn: &PccMemFunction,
+) -> Result<CompiledAvx512Scanner, PccElfError> {
+    let matched_bytes = extract_byte_class_full_u8_from_ssa(ssa_fn)?;
+    let lut = synthesize_avx512_nibble_lut(&matched_bytes)?;
+    let text_bytes = emit_avx512_nibble_lut_text(&lut);
+    let text_hex = bytes_to_hex(&text_bytes);
+    let text_blake3 = hash_pcc_text_bytes(&text_bytes);
+    let elf_bytes = package_pic_text_as_elf64_so(&ssa_fn.name, &text_bytes)?;
+    Ok(CompiledAvx512Scanner {
+        fn_name: ssa_fn.name.clone(),
+        lut,
+        text_bytes,
+        text_hex,
+        text_blake3,
+        elf_bytes,
+    })
+}
+
+/// CLI entrypoint for `noble-gpu-lower emit-avx512-pcc --ssa <PATH> --fn <FN_NAME> --out-elf <PATH>`.
+pub fn run_emit_avx512_pcc(args: &EmitAvx512PccArgs) -> Result<EmitAvx512PccReceipt, PccElfError> {
+    validate_carrier_fn_name(&args.fn_name)?;
+    let ssa_source = fs::read_to_string(&args.ssa_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_IO",
+            format!("failed reading SSA {}: {e}", args.ssa_path.display()),
+        )
+    })?;
+    let ssa_blake3 = hash_pcc_ssa_source(&ssa_source);
+    let ssa_fn = parse_pcc_mem_ssa_function(&ssa_source, &args.fn_name)?;
+    let compiled = compile_ssa_to_avx512(&ssa_fn)?;
+
+    if let Some(parent) = args.out_elf_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_IO",
+                    format!("failed creating output dir {}: {e}", parent.display()),
+                )
+            })?;
+        }
+    }
+    fs::write(&args.out_elf_path, &compiled.elf_bytes).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_IO",
+            format!(
+                "failed writing compiled AVX-512BW ELF {}: {e}",
+                args.out_elf_path.display()
+            ),
+        )
+    })?;
+
+    Ok(EmitAvx512PccReceipt {
+        status: "ok".to_string(),
+        compiled: true,
+        backend: "noble-native-avx512bw-nibble-lut-full-u8/v1".to_string(),
+        fn_name: compiled.fn_name,
+        ssa_blake3,
+        out_elf_path: args.out_elf_path.display().to_string(),
+        text_size_bytes: compiled.text_bytes.len(),
+        text_bytes_hex: compiled.text_hex,
+        text_blake3: compiled.text_blake3,
+        requires_avx512bw: true,
+        full_u8_range: true,
+        matched_bytes: compiled.lut.matched_bytes,
+        lo_tbl_lo64_hex: format!("0x{:016x}", compiled.lut.lo_tbl_lo64),
+        lo_tbl_hi64_hex: format!("0x{:016x}", compiled.lut.lo_tbl_hi64),
+        hi_tbl_lo64_hex: format!("0x{:016x}", compiled.lut.hi_tbl_lo64),
+        hi_tbl_hi64_hex: format!("0x{:016x}", compiled.lut.hi_tbl_hi64),
+        scalar_masks_hex: [
+            format!("0x{:016x}", compiled.lut.scalar_masks[0]),
+            format!("0x{:016x}", compiled.lut.scalar_masks[1]),
+            format!("0x{:016x}", compiled.lut.scalar_masks[2]),
+            format!("0x{:016x}", compiled.lut.scalar_masks[3]),
+        ],
+    })
+}
+
 /// CLI entrypoint for `noble-gpu-lower emit-avx2-pcc --ssa <PATH> --fn <FN_NAME> --out-elf <PATH>`.
 pub fn run_emit_avx2_pcc(args: &EmitAvx2PccArgs) -> Result<EmitAvx2PccReceipt, PccElfError> {
     validate_carrier_fn_name(&args.fn_name)?;
@@ -1096,5 +1369,62 @@ mod tests {
         let fn_sum = parse_pcc_mem_ssa_function(digest_ssa, "byte_sum").unwrap();
         let err_sum = compile_ssa_to_avx2(&fn_sum).unwrap_err();
         assert_eq!(err_sum.code, "E_AVX2_UNSUPPORTED_SSA");
+    }
+
+    #[test]
+    fn full_u8_k5_extractor_and_avx512_lut_synthesis_cover_all_256_bytes() {
+        let k5_ssa = r#"fn utf8_high_ascii_scan(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %cnt = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %c0 = i64.eq %b, 36
+    %c1 = i64.eq %b, 65
+    %c2 = i64.eq %b, 90
+    %c3 = i64.eq %b, 126
+    %c4 = i64.eq %b, 194
+    %c5 = i64.eq %b, 240
+    %c6 = i64.eq %b, 255
+    %o1 = i64.or %c0, %c1
+    %o2 = i64.or %c2, %c3
+    %o3 = i64.or %c4, %c5
+    %o4 = i64.or %o1, %o2
+    %o5 = i64.or %o3, %c6
+    %hit = i64.or %o4, %o5
+    %next = i64.add %acc, %hit
+    yield %next
+  }
+  buf.store %out_stats, 0, %cnt
+  ret %cnt
+}
+"#;
+        let fn_k5 = parse_pcc_mem_ssa_function(k5_ssa, "utf8_high_ascii_scan").unwrap();
+        // AVX2 (<64) rejects K5 fail-closed
+        assert_eq!(
+            compile_ssa_to_avx2(&fn_k5).unwrap_err().code,
+            "E_AVX2_BYTE_CLASS_RANGE"
+        );
+        // Full-u8 AVX-512 extractor accepts K5 with bytes >= 64 and >= 128!
+        let bytes = extract_byte_class_full_u8_from_ssa(&fn_k5).unwrap();
+        assert_eq!(bytes, vec![36, 65, 90, 126, 194, 240, 255]);
+        let lut = synthesize_avx512_nibble_lut(&bytes).unwrap();
+        assert_eq!(lut.matched_bytes, vec![36, 65, 90, 126, 194, 240, 255]);
+        // Exhaustively check every single u8 in 0..=255
+        for b in 0u8..=255u8 {
+            let expected = bytes.contains(&b);
+            let avx_hit = (lut.lo_tbl[(b & 0x0F) as usize] & lut.hi_tbl[(b >> 4) as usize]) != 0;
+            let sc_hit = ((lut.scalar_masks[(b >> 6) as usize] >> u32::from(b & 63)) & 1) != 0;
+            assert_eq!(avx_hit, expected, "AVX-512 LUT mismatch on byte {b}");
+            assert_eq!(sc_hit, expected, "Scalar 256-bit mask mismatch on byte {b}");
+        }
+        // Emit standalone 283-byte PIC AVX-512BW ELF and verify loader-view extraction!
+        let comp = compile_ssa_to_avx512(&fn_k5).unwrap();
+        assert_eq!(comp.text_bytes.len(), AVX512_NIBBLE_LUT_TEMPLATE_LEN);
+        let ext = extract_elf_symbol_text(&comp.elf_bytes, "utf8_high_ascii_scan").unwrap();
+        assert_eq!(ext.bytes, comp.text_bytes);
+        // >8 distinct high nibbles fails closed with E_AVX512_HIGH_NIBBLE_LIMIT
+        let too_many_hi: Vec<u8> = (0u8..9u8).map(|hi| hi << 4).collect();
+        assert_eq!(
+            synthesize_avx512_nibble_lut(&too_many_hi).unwrap_err().code,
+            "E_AVX512_HIGH_NIBBLE_LIMIT"
+        );
     }
 }
