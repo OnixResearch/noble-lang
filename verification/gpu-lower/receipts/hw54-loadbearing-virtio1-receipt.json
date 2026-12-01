@@ -2,8 +2,8 @@
   "schema": "noble-hw54-loadbearing-virtio1-receipt/v1",
   "milestone": "GPU-HW-54",
   "status": "PASS",
-  "generated_at_utc": "2026-12-01T19:00:48.711Z",
-  "total_wall_ms": 342690.11,
+  "generated_at_utc": "2026-12-01T19:15:58.653Z",
+  "total_wall_ms": 347880.54,
   "host_environment": {
     "kvm_available": true,
     "cloud_hypervisor_version": "cloud-hypervisor v54.0.0",
@@ -32,10 +32,10 @@
     ],
     "native_axioms_count": 0,
     "nanoda_passed": true,
-    "nanoda_ms": 2455,
+    "nanoda_ms": 2556,
     "nanoda_declarations_checked": 4135,
     "leanchecker_paranoid_passed": true,
-    "leanchecker_paranoid_ms": 137641,
+    "leanchecker_paranoid_ms": 141151,
     "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
     "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
     "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
@@ -52,7 +52,7 @@
         "valid_ndjson_syntax": true,
         "error_code": "E_PCC_INDEPENDENT_KERNEL_FAILED",
         "nanoda_ms": 10,
-        "diagnostic_excerpt": "thread 'main' (6032) panicked at src/tc.rs:955:71: | assertion failed: self.def_eq(u, v)"
+        "diagnostic_excerpt": "thread 'main' (43892) panicked at src/tc.rs:955:71: | assertion failed: self.def_eq(u, v)"
       }
     }
   },
@@ -78,10 +78,10 @@
   "live_cloud_hypervisor_modern_virtio1": {
     "transport": "virtio_pci_modern_mmio",
     "boot": {
-      "cold_boot_to_ready_ms": 22.689,
-      "cold_boot_to_first_pong_ms": 26.554,
+      "cold_boot_to_ready_ms": 22.109,
+      "cold_boot_to_first_pong_ms": 26.388,
       "ready_telemetry": {
-        "mac": "2e:de:0d:b9:db:74",
+        "mac": "2e:f0:ee:c4:c8:01",
         "ip": "172.16.2.54",
         "port": 6379,
         "transport": "virtio_pci_modern_mmio",
@@ -92,7 +92,7 @@
         "efer_nxe": 1,
         "xcr0": "0xe7",
         "wx_4kb_pagetables": true,
-        "boot_cycles": 11261490
+        "boot_cycles": 11424480
       }
     },
     "conformance": {
@@ -182,73 +182,73 @@
       "ok": true,
       "ping_single": {
         "ops": 500,
-        "min_us": 11.17,
-        "p50_us": 12.48,
-        "p95_us": 17.13,
-        "p99_us": 25.68,
-        "max_us": 1221.34,
-        "mean_us": 15.94,
-        "ops_per_sec": 62113.1
+        "min_us": 10.85,
+        "p50_us": 12.32,
+        "p95_us": 17.55,
+        "p99_us": 27.29,
+        "max_us": 1337.67,
+        "mean_us": 15.76,
+        "ops_per_sec": 62770.2
       },
       "set_single": {
         "ops": 500,
-        "min_us": 13.13,
-        "p50_us": 13.98,
-        "p95_us": 16.63,
-        "p99_us": 20.99,
-        "max_us": 36.43,
-        "mean_us": 14.37,
-        "ops_per_sec": 68053.2
+        "min_us": 13.08,
+        "p50_us": 14.34,
+        "p95_us": 18.55,
+        "p99_us": 24.66,
+        "max_us": 36.01,
+        "mean_us": 14.99,
+        "ops_per_sec": 65087.2
       },
       "get_single": {
         "ops": 500,
         "min_us": 12.39,
-        "p50_us": 13.38,
-        "p95_us": 16.67,
-        "p99_us": 22.62,
-        "max_us": 690.18,
-        "mean_us": 15.16,
-        "ops_per_sec": 64733.6
+        "p50_us": 13.64,
+        "p95_us": 15.96,
+        "p99_us": 22.32,
+        "max_us": 558.71,
+        "mean_us": 15.1,
+        "ops_per_sec": 64710.6
       },
       "set_pipe16": {
         "pipeline": 16,
         "batches": 320,
         "total_cmds": 5120,
-        "elapsed_ms": 9.43,
-        "ops_per_sec": 543112.8,
-        "batch_p50_us": 20.05,
-        "batch_p95_us": 25.72,
-        "batch_p99_us": 35.75
+        "elapsed_ms": 10.28,
+        "ops_per_sec": 498064.5,
+        "batch_p50_us": 21.64,
+        "batch_p95_us": 36.52,
+        "batch_p99_us": 63.58
       },
       "get_pipe16": {
         "pipeline": 16,
         "batches": 320,
         "total_cmds": 5120,
-        "elapsed_ms": 8.54,
-        "ops_per_sec": 599408.4,
-        "batch_p50_us": 21.25,
-        "batch_p95_us": 26.18,
-        "batch_p99_us": 32.99
+        "elapsed_ms": 10.95,
+        "ops_per_sec": 467376,
+        "batch_p50_us": 23.31,
+        "batch_p95_us": 33.16,
+        "batch_p99_us": 74.52
       },
       "set_pipe64": {
         "pipeline": 64,
         "batches": 100,
         "total_cmds": 6400,
-        "elapsed_ms": 7.85,
-        "ops_per_sec": 815708.1,
-        "batch_p50_us": 50.92,
-        "batch_p95_us": 66.13,
-        "batch_p99_us": 152.99
+        "elapsed_ms": 8.25,
+        "ops_per_sec": 776119.4,
+        "batch_p50_us": 41.7,
+        "batch_p95_us": 59.23,
+        "batch_p99_us": 1025.82
       },
       "get_pipe64": {
         "pipeline": 64,
         "batches": 100,
         "total_cmds": 6400,
-        "elapsed_ms": 8.51,
-        "ops_per_sec": 751925.7,
-        "batch_p50_us": 50.18,
-        "batch_p95_us": 63.4,
-        "batch_p99_us": 373.79
+        "elapsed_ms": 6.32,
+        "ops_per_sec": 1012007.9,
+        "batch_p50_us": 41.73,
+        "batch_p95_us": 58.39,
+        "batch_p99_us": 117.68
       }
     },
     "clean_shutdown": {
@@ -275,8 +275,8 @@
     "device_flags": "virtio-net-pci,disable-legacy=on",
     "transport": "virtio_pci_modern_mmio",
     "boot": {
-      "cold_boot_to_ready_ms": 118.34,
-      "cold_boot_to_first_pong_ms": 119.133,
+      "cold_boot_to_ready_ms": 113.013,
+      "cold_boot_to_first_pong_ms": 113.564,
       "ready_telemetry": {
         "mac": "52:54:00:12:34:56",
         "ip": "10.0.2.15",
@@ -289,7 +289,7 @@
         "efer_nxe": 1,
         "xcr0": "0xe7",
         "wx_4kb_pagetables": true,
-        "boot_cycles": 11329350
+        "boot_cycles": 9666810
       }
     },
     "conformance": {
@@ -339,7 +339,7 @@
     "in_guest_rx_blake3_tamper_control": {
       "passed": true,
       "hypervisor": "cloud-hypervisor",
-      "wall_ms": 34.386,
+      "wall_ms": 42.208,
       "event": {
         "event": "IN_GUEST_RX_HASH_MISMATCH",
         "resp_index_hash_match": false,
@@ -354,8 +354,8 @@
   "native_linux_c_reference": {
     "meta": {
       "binary_bytes": 25848,
-      "compile_ms": 209.39,
-      "cold_start_to_first_pong_ms": 2.622
+      "compile_ms": 214.52,
+      "cold_start_to_first_pong_ms": 2.861
     },
     "conformance": {
       "ok": true,
@@ -366,81 +366,81 @@
       "ok": true,
       "ping_single": {
         "ops": 500,
-        "min_us": 6.4,
-        "p50_us": 7.82,
-        "p95_us": 10.7,
-        "p99_us": 16.25,
-        "max_us": 76.11,
-        "mean_us": 8.44,
-        "ops_per_sec": 116264.3
+        "min_us": 6.37,
+        "p50_us": 7.68,
+        "p95_us": 10.41,
+        "p99_us": 12.53,
+        "max_us": 22.58,
+        "mean_us": 8.23,
+        "ops_per_sec": 119632.6
       },
       "set_single": {
         "ops": 500,
-        "min_us": 7.79,
-        "p50_us": 9.56,
-        "p95_us": 13.44,
-        "p99_us": 21.8,
-        "max_us": 1269.46,
-        "mean_us": 12.67,
-        "ops_per_sec": 77051.9
+        "min_us": 8.23,
+        "p50_us": 9.23,
+        "p95_us": 12.69,
+        "p99_us": 17.55,
+        "max_us": 797.79,
+        "mean_us": 11.47,
+        "ops_per_sec": 85679.8
       },
       "get_single": {
         "ops": 500,
-        "min_us": 7.71,
-        "p50_us": 9.33,
-        "p95_us": 13.29,
-        "p99_us": 14.99,
-        "max_us": 42.56,
-        "mean_us": 9.94,
-        "ops_per_sec": 98491.9
+        "min_us": 7.88,
+        "p50_us": 8.95,
+        "p95_us": 11.62,
+        "p99_us": 13.16,
+        "max_us": 17.02,
+        "mean_us": 9.22,
+        "ops_per_sec": 106590.1
       },
       "set_pipe16": {
         "pipeline": 16,
         "batches": 320,
         "total_cmds": 5120,
-        "elapsed_ms": 7.35,
-        "ops_per_sec": 696141.5,
-        "batch_p50_us": 14.07,
-        "batch_p95_us": 18.93,
-        "batch_p99_us": 24.3
+        "elapsed_ms": 6.87,
+        "ops_per_sec": 745020.4,
+        "batch_p50_us": 13.79,
+        "batch_p95_us": 17.19,
+        "batch_p99_us": 22.41
       },
       "get_pipe16": {
         "pipeline": 16,
         "batches": 320,
         "total_cmds": 5120,
-        "elapsed_ms": 5.7,
-        "ops_per_sec": 898843.7,
-        "batch_p50_us": 16.2,
-        "batch_p95_us": 25.05,
-        "batch_p99_us": 32.8
+        "elapsed_ms": 5.57,
+        "ops_per_sec": 918458.3,
+        "batch_p50_us": 16.57,
+        "batch_p95_us": 20.68,
+        "batch_p99_us": 24.36
       },
       "set_pipe64": {
         "pipeline": 64,
         "batches": 100,
         "total_cmds": 6400,
-        "elapsed_ms": 3.92,
-        "ops_per_sec": 1631978.6,
-        "batch_p50_us": 29.87,
-        "batch_p95_us": 42.49,
-        "batch_p99_us": 132.94
+        "elapsed_ms": 4.14,
+        "ops_per_sec": 1544612.1,
+        "batch_p50_us": 31.81,
+        "batch_p95_us": 47.69,
+        "batch_p99_us": 64.54
       },
       "get_pipe64": {
         "pipeline": 64,
         "batches": 100,
         "total_cmds": 6400,
-        "elapsed_ms": 3.65,
-        "ops_per_sec": 1755182.2,
-        "batch_p50_us": 35.13,
-        "batch_p95_us": 42.1,
-        "batch_p99_us": 60
+        "elapsed_ms": 4.17,
+        "ops_per_sec": 1534464.6,
+        "batch_p50_us": 38.63,
+        "batch_p95_us": 50.33,
+        "batch_p99_us": 103.69
       }
     }
   },
   "comparison_cloud_hypervisor_vs_native_c": {
     "ping_p50_ratio_vm_over_native": 1.6,
-    "set_pipe16_pct_of_native": 78,
-    "get_pipe16_pct_of_native": 66.7,
-    "set_pipe64_pct_of_native": 50,
-    "get_pipe64_pct_of_native": 42.8
+    "set_pipe16_pct_of_native": 66.9,
+    "get_pipe16_pct_of_native": 50.9,
+    "set_pipe64_pct_of_native": 50.2,
+    "get_pipe64_pct_of_native": 66
   }
 }
