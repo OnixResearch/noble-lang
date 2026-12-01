@@ -1,0 +1,30 @@
+// Noble SSA Kernel K4: RFC 1071 Internet One's-Complement Checksum (IPv4 / ICMP / TCP)
+// Accumulates big-endian 16-bit words from data[0..n) onto init_sum (handling odd tail byte),
+// folds 16-bit carries, and returns the inverted 16-bit checksum in [0, 0xffff].
+
+fn rfc1071_cksum_u8(buf.u8 %data, %n: i64, %init_sum: i64) -> i64 {
+  %raw = iterate %n (%i, %acc = %init_sum) {
+    %b = buf.load.u8 %data, %i
+    %is_odd = i64.and %i, 1
+    %contrib = if %is_odd {
+      yield %b
+    } else {
+      %hi = i64.shl %b, 8
+      yield %hi
+    }
+    %next = i64.add %acc, %contrib
+    yield %next
+  }
+  %lo1 = i64.and %raw, 0xffff
+  %hi1 = i64.shr %raw, 16
+  %s1 = i64.add %lo1, %hi1
+  %lo2 = i64.and %s1, 0xffff
+  %hi2 = i64.shr %s1, 16
+  %s2 = i64.add %lo2, %hi2
+  %lo3 = i64.and %s2, 0xffff
+  %hi3 = i64.shr %s2, 16
+  %s3 = i64.add %lo3, %hi3
+  %inv = i64.xor %s3, 0xffff
+  %res = i64.and %inv, 0xffff
+  ret %res
+}

@@ -14,6 +14,8 @@
  *   - `vm.getStats()` / `vm.reset()` / live L2/L3/L4 packet trace & COM1 serial log
  */
 
+import { blake3Bytes, bytesToHex } from './nssa-to-wasm.mjs';
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
@@ -468,12 +470,88 @@ async function resolveWasmBytes(wasmBytesOrUrl) {
   throw new Error('NobleUnikernel.boot expects Uint8Array, ArrayBuffer, Response, or URL string');
 }
 
+function readU32Leb(bytes, state) {
+  let result = 0;
+  let shift = 0;
+  while (state.pos < bytes.length) {
+    const b = bytes[state.pos++];
+    result |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return result >>> 0;
+    shift += 7;
+  }
+  return result >>> 0;
+}
+
+/**
+ * Inspect a WebAssembly binary's Import section (id=2) to read the declared minimum
+ * page count of `env.memory` (returns `null` if the module does not import memory).
+ */
+function readWasmImportedMemoryMinPages(wasmBytes) {
+  if (wasmBytes.length < 8) return null;
+  const st = { pos: 8 };
+  while (st.pos < wasmBytes.length) {
+    const secId = wasmBytes[st.pos++];
+    const secLen = readU32Leb(wasmBytes, st);
+    const secEnd = st.pos + secLen;
+    if (secId === 2) {
+      const count = readU32Leb(wasmBytes, st);
+      for (let i = 0; i < count && st.pos < secEnd; i++) {
+        const modLen = readU32Leb(wasmBytes, st);
+        const modName = textDecoder.decode(wasmBytes.subarray(st.pos, st.pos + modLen));
+        st.pos += modLen;
+        const fldLen = readU32Leb(wasmBytes, st);
+        const fldName = textDecoder.decode(wasmBytes.subarray(st.pos, st.pos + fldLen));
+        st.pos += fldLen;
+        const kind = wasmBytes[st.pos++];
+        if (kind === 0x00) {
+          readU32Leb(wasmBytes, st); // func type idx
+        } else if (kind === 0x01) {
+          st.pos++; // elemtype
+          const flags = wasmBytes[st.pos++];
+          readU32Leb(wasmBytes, st);
+          if (flags & 1) readU32Leb(wasmBytes, st);
+        } else if (kind === 0x02) {
+          const flags = wasmBytes[st.pos++];
+          const minPages = readU32Leb(wasmBytes, st);
+          if (flags & 1) readU32Leb(wasmBytes, st);
+          if (modName === 'env' && fldName === 'memory') {
+            return minPages;
+          }
+        } else if (kind === 0x03) {
+          st.pos += 2; // valtype + mutability
+        }
+      }
+      return null;
+    }
+    st.pos = secEnd;
+  }
+  return null;
+}
+
+function defaultKernelsUrlFor(wasmBytesOrUrl) {
+  if (typeof wasmBytesOrUrl === 'string') {
+    const slash = wasmBytesOrUrl.lastIndexOf('/');
+    return slash >= 0 ? `${wasmBytesOrUrl.slice(0, slash + 1)}noble-kernels.wasm` : './noble-kernels.wasm';
+  }
+  if (wasmBytesOrUrl instanceof URL) {
+    return new URL('./noble-kernels.wasm', wasmBytesOrUrl);
+  }
+  return './noble-kernels.wasm';
+}
+
 export class NobleUnikernel {
   constructor(instance, wasmSizeBytes, opts) {
     this.instance = instance;
     this.exports = instance.exports;
+    this.memory = opts.sharedMemory || instance.exports.memory;
     this.wasmSizeBytes = wasmSizeBytes;
     this.opts = opts;
+
+    this.kernelsInstance = opts.kernelsInstance || null;
+    this.kernelsBytes = opts.kernelsBytes || null;
+    this.kernelsBlake3 = opts.kernelsBytes ? bytesToHex(blake3Bytes(opts.kernelsBytes)) : null;
+    this.directWasmToWasm = Boolean(opts.directWasmToWasm);
+    this.hotswap = Boolean(opts.hotswap);
 
     this.guestIp = DEFAULT_GUEST_IP.slice();
     this.guestMac = null;
@@ -504,13 +582,15 @@ export class NobleUnikernel {
     this.tamperEvent = null;
     this.appName = this._readCString(this.exports.wasm_get_app_name_ptr());
     this.defaultPort = this.exports.wasm_get_app_default_port();
-    this.manifestText = this._readManifestText();
+    this.manifestText = '';
   }
 
   static async boot(wasmBytesOrUrl, opts = {}) {
     const {
       tamper = false,
       stub = false,
+      kernelsWasm = null,
+      hotswap = false,
       onSerial = null,
       onFrame = null,
       captureFrames = true,
@@ -520,22 +600,62 @@ export class NobleUnikernel {
     const bytes = await resolveWasmBytes(wasmBytesOrUrl);
     const tInst0 = performance.now();
 
+    const guestMod = await WebAssembly.compile(bytes);
+    const modImports = WebAssembly.Module.imports(guestMod);
+    const needsMemory = modImports.some((im) => im.module === 'env' && im.name === 'memory');
+    const needsK1 = modImports.some((im) => im.module === 'env' && im.name === 'noble_k1_scan');
+
+    let sharedMemory = null;
+    if (needsMemory) {
+      const minPages = readWasmImportedMemoryMinPages(bytes) ?? 64;
+      sharedMemory = new WebAssembly.Memory({ initial: Math.max(64, minPages) });
+    }
+
     let vmRef = null;
-    const imports = {
-      env: {
-        host_serial_write(ptr, len) {
-          if (vmRef) vmRef._onGuestSerial(ptr >>> 0, len >>> 0);
-        },
-        host_tx_eth_frame(ptr, len) {
-          if (vmRef) vmRef._onGuestTxFrame(ptr >>> 0, len >>> 0);
-        },
+    const envImports = {
+      host_serial_write(ptr, len) {
+        if (vmRef) vmRef._onGuestSerial(ptr >>> 0, len >>> 0);
+      },
+      host_tx_eth_frame(ptr, len) {
+        if (vmRef) vmRef._onGuestTxFrame(ptr >>> 0, len >>> 0);
       },
     };
+    if (sharedMemory) {
+      envImports.memory = sharedMemory;
+    }
 
-    const { instance } = await WebAssembly.instantiate(bytes, imports);
+    // Direct WASM-to-WASM wiring: instantiate the REAL Noble-SSA-compiled `.wasm` kernel
+    // module FIRST on the shared WebAssembly.Memory and bind its `resp_wire_ctrl_scan`
+    // export DIRECTLY as `env.noble_k1_scan` (ZERO JS trampoline on every kernel call!).
+    let kernelsInstance = null;
+    let kernelsBytes = null;
+    let directWasmToWasm = false;
+    if (needsK1) {
+      if (!sharedMemory) {
+        throw new Error('Guest imports env.noble_k1_scan without shared env.memory');
+      }
+      const kSrc = kernelsWasm ?? defaultKernelsUrlFor(wasmBytesOrUrl);
+      kernelsBytes = await resolveWasmBytes(kSrc);
+      const { instance: kInst } = await WebAssembly.instantiate(kernelsBytes, {
+        env: { memory: sharedMemory },
+      });
+      if (typeof kInst.exports.resp_wire_ctrl_scan !== 'function') {
+        throw new Error('Noble-SSA kernel module missing required export `resp_wire_ctrl_scan`');
+      }
+      kernelsInstance = kInst;
+      envImports.noble_k1_scan = kInst.exports.resp_wire_ctrl_scan;
+      directWasmToWasm = true;
+    }
+
+    const instance = await WebAssembly.instantiate(guestMod, { env: envImports });
     const instantiateMs = Number((performance.now() - tInst0).toFixed(3));
 
     const vm = new NobleUnikernel(instance, bytes.length, {
+      sharedMemory,
+      kernelsInstance,
+      kernelsBytes,
+      directWasmToWasm,
+      hotswap,
       onSerial,
       onFrame,
       captureFrames,
@@ -544,12 +664,49 @@ export class NobleUnikernel {
     vmRef = vm;
     vm.instantiateMs = instantiateMs;
 
+    // Stage the actual Noble-SSA-compiled `.wasm` kernel bytes into guest linear memory
+    // so in-guest freestanding BLAKE3 verifies the exact loaded kernel bytecode!
+    vm._stageKernelBytesForAttestation(hotswap);
+    vm.manifestText = vm._readManifestText();
+
     vm._runBoot(tamper, stub);
     return vm;
   }
 
+  _stageKernelBytesForAttestation(hotswap) {
+    if (this.kernelsBytes && typeof this.exports.wasm_get_kernel_buf_ptr === 'function') {
+      const kPtr = this.exports.wasm_get_kernel_buf_ptr() >>> 0;
+      const kCap = this.exports.wasm_get_kernel_buf_cap() >>> 0;
+      if (this.kernelsBytes.length > kCap) {
+        throw new Error(
+          `Noble-SSA kernel WASM (${this.kernelsBytes.length}B) exceeds guest buffer cap (${kCap}B)`,
+        );
+      }
+      new Uint8Array(this.memory.buffer, kPtr, this.kernelsBytes.length).set(this.kernelsBytes);
+      this.exports.wasm_set_kernel_wasm_len(this.kernelsBytes.length);
+    }
+
+    if (typeof this.exports.wasm_set_hotswap_mode === 'function') {
+      if (hotswap && typeof this.exports.wasm_get_hotswap_digest_ptr === 'function') {
+        const mPtr = this.exports.wasm_get_manifest_ptr() >>> 0;
+        const mLen = this.exports.wasm_get_manifest_len() >>> 0;
+        const manifestBytes = new Uint8Array(this.memory.buffer, mPtr, mLen).slice();
+        const dom = textEncoder.encode('noble-pcc-text/v1\0');
+        const combined = new Uint8Array(dom.length + manifestBytes.length);
+        combined.set(dom, 0);
+        combined.set(manifestBytes, dom.length);
+        const digest32 = blake3Bytes(combined);
+        const dPtr = this.exports.wasm_get_hotswap_digest_ptr() >>> 0;
+        new Uint8Array(this.memory.buffer, dPtr, 32).set(digest32);
+        this.exports.wasm_set_hotswap_mode(1);
+      } else {
+        this.exports.wasm_set_hotswap_mode(0);
+      }
+    }
+  }
+
   _readCString(ptr) {
-    const mem = new Uint8Array(this.exports.memory.buffer);
+    const mem = new Uint8Array(this.memory.buffer);
     let end = ptr;
     while (end < mem.length && mem[end] !== 0) end++;
     return textDecoder.decode(mem.subarray(ptr, end));
@@ -559,8 +716,29 @@ export class NobleUnikernel {
     if (typeof this.exports.wasm_get_manifest_ptr !== 'function') return '';
     const ptr = this.exports.wasm_get_manifest_ptr() >>> 0;
     const len = this.exports.wasm_get_manifest_len() >>> 0;
-    const mem = new Uint8Array(this.exports.memory.buffer, ptr, len);
-    return textDecoder.decode(mem);
+    const raw = new Uint8Array(this.memory.buffer, ptr, len);
+    // Avoid decoding appended binary `.wasm` kernel bytes as UTF-8
+    const tag = textEncoder.encode('|nssa_wasm:');
+    let tagIdx = -1;
+    for (let i = 0; i + tag.length <= raw.length; i++) {
+      let ok = true;
+      for (let j = 0; j < tag.length; j++) {
+        if (raw[i + j] !== tag[j]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        tagIdx = i;
+        break;
+      }
+    }
+    if (tagIdx >= 0) {
+      const head = textDecoder.decode(raw.subarray(0, tagIdx));
+      const wasmSlice = raw.subarray(tagIdx + tag.length);
+      return `${head}\n|nssa_wasm_bytes=${wasmSlice.length}B\n|nssa_wasm_blake3=${bytesToHex(blake3Bytes(wasmSlice))}`;
+    }
+    return textDecoder.decode(raw);
   }
 
   _runBoot(tamper, stub) {
@@ -600,7 +778,7 @@ export class NobleUnikernel {
   }
 
   _onGuestSerial(ptr, len) {
-    const mem = new Uint8Array(this.exports.memory.buffer, ptr, len);
+    const mem = new Uint8Array(this.memory.buffer, ptr, len);
     const chunk = textDecoder.decode(mem);
     this._serialLineBuf += chunk;
     const lines = this._serialLineBuf.split('\n');
@@ -640,7 +818,7 @@ export class NobleUnikernel {
     if (frame.length > rxCap) {
       throw new Error(`Ethernet frame length ${frame.length} exceeds guest RX cap ${rxCap}`);
     }
-    const mem = new Uint8Array(this.exports.memory.buffer, rxPtr, frame.length);
+    const mem = new Uint8Array(this.memory.buffer, rxPtr, frame.length);
     mem.set(frame);
     this._recordFrame(frame, 'TX'); // Host -> Guest
     return this.exports.wasm_rx_eth_frame(rxPtr, frame.length);
@@ -674,7 +852,7 @@ export class NobleUnikernel {
   }
 
   _onGuestTxFrame(ptr, len) {
-    const frame = new Uint8Array(this.exports.memory.buffer, ptr, len).slice();
+    const frame = new Uint8Array(this.memory.buffer, ptr, len).slice();
     this._recordFrame(frame, 'RX'); // Guest -> Host
 
     if (frame.length < ETH_HDR_LEN) return;
@@ -1006,7 +1184,7 @@ export class NobleUnikernel {
   /** Read live packed telemetry counters directly from WASM linear memory. */
   getStats() {
     const ptr = this.exports.wasm_get_stats_ptr() >>> 0;
-    const dv = new DataView(this.exports.memory.buffer, ptr, 104);
+    const dv = new DataView(this.memory.buffer, ptr, 104);
     const rx_frames = Number(dv.getBigUint64(0, true));
     const tx_frames = Number(dv.getBigUint64(8, true));
     const tcp_rx_bytes = Number(dv.getBigUint64(16, true));

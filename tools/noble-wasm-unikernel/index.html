@@ -434,6 +434,70 @@
     .serial-line.err { color: var(--red); font-weight: 700; }
     .serial-line.b3 { color: var(--accent); }
 
+    /* Noble SSA -> WASM Live Compiler Panel */
+    .nssa-split {
+      flex: 1;
+      display: grid;
+      grid-template-rows: 1fr 1fr;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .nssa-editor-wrap, .nssa-out-wrap {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .nssa-out-wrap { border-bottom: none; }
+    .nssa-subhead {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 12px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    .nssa-editor {
+      flex: 1;
+      width: 100%;
+      resize: none;
+      border: none;
+      outline: none;
+      padding: 10px 12px;
+      background: #070a0f;
+      color: #e2e8f0;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.5;
+      tab-size: 2;
+    }
+    .nssa-wat {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 12px;
+      background: #06090e;
+      color: #93c5fd;
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.45;
+      white-space: pre;
+    }
+    .nssa-status {
+      padding: 6px 12px;
+      background: #0b1017;
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--green);
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .nssa-status.err { color: var(--red); }
+
     @media (max-width: 980px) {
       html, body { overflow: auto; }
       .main { grid-template-columns: 1fr; }
@@ -461,10 +525,10 @@
 
       <div class="toggle-wrap">
         <button class="btn btn-primary" id="btnReboot">Reboot</button>
-        <label class="toggle-label tamper" title="Flip 1 bit in verified manifest before BLAKE3 check">
+        <label class="toggle-label tamper" title="Flip 1 bit inside the Noble-SSA compiled .wasm kernel bytes before BLAKE3 check">
           <input type="checkbox" id="chkTamper" /> Tamper Hash
         </label>
-        <label class="toggle-label" title="Bind stubbed SIMD128 kernel (proves causal hot-path ablation)">
+        <label class="toggle-label" title="Bind stubbed kernel (proves Noble-SSA WASM kernel is causally on hot path)">
           <input type="checkbox" id="chkStub" /> Stub Kernel
         </label>
       </div>
@@ -473,6 +537,7 @@
         <span class="pill">APP <b id="pillApp">—</b></span>
         <span class="pill">BOOT <b id="pillBoot">—</b></span>
         <span class="pill">WASM <b id="pillSize">—</b></span>
+        <span class="pill">NSSA <b id="pillKernel">—</b></span>
         <span class="pill">NIC <b id="pillIp">10.0.2.15:—</b></span>
         <span class="pill">MAC <b id="pillMac">52:54:00:4e:4f:42</b></span>
         <span class="pill state-booted" id="pillState">BOOTING</span>
@@ -484,9 +549,10 @@
       <!-- LEFT PANE: INTERACTIVE PROTOCOL & NETWORK CONSOLE -->
       <section class="pane">
         <div class="pane-head">
-          <div class="pane-title">Virtual Network Client</div>
+          <div class="pane-title">Virtual Network Client &amp; Noble Compiler</div>
           <div class="tabs" id="leftTabs">
             <button class="tab active" data-tab="resp" id="tabBtnResp">RESP2 Plugin<span class="tab-badge">:6379</span></button>
+            <button class="tab" data-tab="nssa" id="tabBtnNssa">Noble SSA → WASM<span class="tab-badge">live</span></button>
             <button class="tab" data-tab="http" id="tabBtnHttp">HTTP Fetch<span class="tab-badge">vm.fetch</span></button>
             <button class="tab" data-tab="raw" id="tabBtnRaw">Raw TCP / ICMP<span class="tab-badge">vm.connect</span></button>
           </div>
@@ -514,7 +580,41 @@
             </form>
           </div>
 
-          <!-- TAB 2: HTTP FETCH (`vm.fetch`) -->
+          <!-- TAB 2: LIVE IN-BROWSER NOBLE SSA -> WASM COMPILER -->
+          <div class="panel-view" id="view-nssa">
+            <div class="toolbar" style="align-items:center">
+              <select class="select-input" id="nssaKernelSelect" title="Inspect any of the 5 Noble SSA kernels">
+                <option value="k1_resp_ctrl_scan.nssa">k1_resp_ctrl_scan.nssa (K1 Live Hot Path)</option>
+                <option value="resp_index_lf.nssa">resp_index_lf.nssa (LF Offset Indexer)</option>
+                <option value="fnv1a_hash_u8.nssa">fnv1a_hash_u8.nssa (64-bit FNV-1a)</option>
+                <option value="rfc1071_cksum_u8.nssa">rfc1071_cksum_u8.nssa (RFC 1071 Checksum)</option>
+                <option value="bytes_eq.nssa">bytes_eq.nssa (Constant-Time Eq)</option>
+              </select>
+              <button class="btn" id="btnNssaCompile">Compile to WASM</button>
+              <button class="btn btn-primary" id="btnNssaHotSwap" title="Compile Noble SSA directly in-browser and hot-swap env.noble_k1_scan inside noble-resp.wasm">Compile to WASM &amp; Hot-Swap</button>
+              <button class="btn" id="btnNssaConformance">13/13 Conformance</button>
+              <button class="btn" id="btnNssaReset">Reset</button>
+            </div>
+            <div class="nssa-status" id="nssaStatus">Ready — select any Noble .nssa kernel, edit live, and compile directly to WebAssembly 1.0 (0 LLVM, 0 deps)</div>
+            <div class="nssa-split">
+              <div class="nssa-editor-wrap">
+                <div class="nssa-subhead">
+                  <span id="nssaSourceTitle">kernels/k1_resp_ctrl_scan.nssa</span>
+                  <span>Direct Noble-SSA Parser (pcc_mem.rs grammar)</span>
+                </div>
+                <textarea class="nssa-editor" id="nssaEditor" spellcheck="false"></textarea>
+              </div>
+              <div class="nssa-out-wrap">
+                <div class="nssa-subhead">
+                  <span>Generated WAT Disassembly &amp; WASM Binary</span>
+                  <span id="nssaMeta">—</span>
+                </div>
+                <div class="nssa-wat" id="nssaWatOut"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 3: HTTP FETCH (`vm.fetch`) -->
           <div class="panel-view" id="view-http">
             <div class="toolbar">
               <button class="chip" data-http-method="GET" data-http-path="/">GET /</button>
@@ -631,6 +731,7 @@
 
   <script type="module">
     import { NobleUnikernel } from './noble-vm.mjs';
+    import { compileNssaToWasm } from './nssa-to-wasm.mjs';
     import {
       RespProtocolClient,
       formatRespReply,
@@ -645,6 +746,9 @@
     let respClient = null;
     let currentSource = './noble-resp.wasm';
     let currentSourceLabel = 'noble-resp.wasm';
+    let customKernelsWasm = null;
+    let customHotswap = false;
+    const kernelSourceCache = new Map();
     const cmdHistory = [];
     let historyCursor = -1;
 
@@ -690,7 +794,7 @@
       document.querySelectorAll('#leftTabs .tab').forEach((b) => {
         b.classList.toggle('active', b.dataset.tab === tabName);
       });
-      document.querySelectorAll('#view-resp, #view-http, #view-raw').forEach((v) => {
+      document.querySelectorAll('#view-resp, #view-nssa, #view-http, #view-raw').forEach((v) => {
         v.classList.toggle('active', v.id === `view-${tabName}`);
       });
     }
@@ -750,7 +854,7 @@
       $('mSkips').textContent = `skips=${st.fast_skips} rej=${st.precond_rejects}`;
 
       if (vm.appName === 'noble-resp2') {
-        $('mKernelLabel').textContent = 'K1 SIMD128 Calls';
+        $('mKernelLabel').textContent = 'K1 Noble-SSA WASM';
         $('mOpsLabel').textContent = 'Cmds / Live Keys';
       } else if (vm.appName === 'noble-http') {
         $('mKernelLabel').textContent = 'HTTP Delim Scans';
@@ -770,7 +874,7 @@
       return respClient;
     }
 
-    async function bootGuest(source, label) {
+    async function bootGuest(source, label, { kernelsWasm = customKernelsWasm, hotswap = customHotswap, keepActiveTab = false } = {}) {
       currentSource = source;
       currentSourceLabel = label;
       respClient = null;
@@ -784,12 +888,17 @@
         vm = await NobleUnikernel.boot(source, {
           tamper,
           stub,
+          kernelsWasm: kernelsWasm || null,
+          hotswap: Boolean(hotswap && kernelsWasm),
           onSerial: (line) => appendSerialLine(line),
         });
 
         $('pillApp').textContent = vm.appName;
         $('pillBoot').textContent = `${vm.bootMs.toFixed(2)} ms`;
         $('pillSize').textContent = `${(vm.wasmSizeBytes / 1024).toFixed(2)} KiB`;
+        $('pillKernel').textContent = vm.kernelsBytes
+          ? `${vm.kernelsBytes.length}B${vm.hotswap ? ' (hot)' : ''}`
+          : 'built-in';
         $('pillIp').textContent = `10.0.2.15:${vm.defaultPort}`;
         $('httpPort').value = String(vm.defaultPort);
         $('rawPort').value = String(vm.defaultPort);
@@ -804,6 +913,10 @@
           pill.textContent = 'STUB_ABLATION';
           pill.classList.add('state-stub');
           $('brandDot').style.background = 'var(--amber)';
+        } else if (vm.hotswap) {
+          pill.textContent = 'BOOTED (HOT-SWAP)';
+          pill.classList.add('state-booted');
+          $('brandDot').style.background = 'var(--accent)';
         } else {
           pill.textContent = 'BOOTED';
           pill.classList.add('state-booted');
@@ -817,19 +930,23 @@
           `Image:            ${label} (${vm.wasmSizeBytes} bytes / ${(vm.wasmSizeBytes / 1024).toFixed(2)} KiB)\n` +
           `App Name:         ${vm.appName}\n` +
           `Default TCP Port: ${vm.defaultPort}\n` +
+          `Kernel Wiring:    ${vm.directWasmToWasm ? `DIRECT WASM-to-WASM (shared env.memory, ${vm.kernelsBytes.length}B, blake3=${vm.kernelsBlake3})` : 'Guest built-in'}\n` +
+          `Hot-Swap Mode:    ${vm.hotswap ? 'ACTIVE (live in-browser compiled Noble-SSA kernel)' : 'Canonical build-time BLAKE3'}\n` +
           `Boot Latency:     ${vm.bootMs} ms (instantiate: ${vm.instantiateMs} ms)\n` +
           `Actual BLAKE3:    ${b3}\n` +
           `Expected BLAKE3:  ${expectedB3}\n` +
           `Integrity Gate:   ${vm.bootOk ? 'VERIFIED OK' : 'FAIL-CLOSED TAMPER HALT'}\n` +
           `\n--- Embedded Verified Manifest / Noble SSA ---\n\n${vm.manifestText}`;
 
-        // Auto-activate matching protocol tab
+        // Auto-activate matching protocol tab unless staying on Noble SSA compiler
         const isResp = vm.appName === 'noble-resp2';
         const isHttp = vm.appName === 'noble-http';
         $('tabBtnResp').style.opacity = isResp ? '1' : '0.55';
-        if (isResp) switchLeftTab('resp');
-        else if (isHttp) switchLeftTab('http');
-        else switchLeftTab('raw');
+        if (!keepActiveTab) {
+          if (isResp) switchLeftTab('resp');
+          else if (isHttp) switchLeftTab('http');
+          else switchLeftTab('raw');
+        }
 
         refreshTelemetry();
 
@@ -888,6 +1005,8 @@
 
     $('guestSelect').addEventListener('change', (e) => {
       const url = e.target.value;
+      customKernelsWasm = null;
+      customHotswap = false;
       bootGuest(url, url.replace('./', ''));
     });
 
@@ -1084,8 +1203,124 @@
       });
     });
 
-    // Boot default guest immediately on load
+    // Live In-Browser Noble SSA -> WASM Compiler Panel
+    function setNssaStatus(text, isErr = false) {
+      const el = $('nssaStatus');
+      el.textContent = text;
+      el.classList.toggle('err', isErr);
+    }
+
+    function formatHexDump(u8) {
+      const lines = [];
+      for (let off = 0; off < u8.length; off += 16) {
+        const chunk = u8.subarray(off, Math.min(off + 16, u8.length));
+        const hex = Array.from(chunk, (b) => b.toString(16).padStart(2, '0')).join(' ');
+        lines.push(`;; ${off.toString(16).padStart(4, '0')}: ${hex}`);
+      }
+      return lines.join('\n');
+    }
+
+    async function loadNssaKernel(fileName, { forceReload = false } = {}) {
+      $('nssaSourceTitle').textContent = `kernels/${fileName}`;
+      try {
+        let src = kernelSourceCache.get(fileName);
+        if (!src || forceReload) {
+          const resp = await fetch(`./kernels/${fileName}`);
+          if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ./kernels/${fileName}`);
+          src = await resp.text();
+          kernelSourceCache.set(fileName, src);
+        }
+        $('nssaEditor').value = src;
+        compileEditorNssa();
+      } catch (err) {
+        setNssaStatus(`Failed to load ${fileName}: ${err?.message || err}`, true);
+      }
+    }
+
+    function compileEditorNssa() {
+      const src = $('nssaEditor').value;
+      try {
+        const res = compileNssaToWasm(src);
+        const valid = WebAssembly.validate(res.wasmBytes);
+        if (!valid) throw new Error('WebAssembly.validate() returned false');
+        $('nssaMeta').textContent = `${res.wasmBytes.length} bytes · ${res.compileMs} ms · blake3=${res.blake3.slice(0, 16)}…`;
+        $('nssaWatOut').textContent =
+          `${res.wat}\n\n;; --- Raw WebAssembly 1.0 Binary (${res.wasmBytes.length} bytes, magic=\\0asm\\x01\\x00\\x00\\x00) ---\n` +
+          `;; BLAKE3: ${res.blake3}\n` +
+          formatHexDump(res.wasmBytes);
+        setNssaStatus(
+          `COMPILED OK in ${res.compileMs} ms | ${res.wasmBytes.length}B WASM (WebAssembly.validate=true) | exports=[${res.exports.join(', ')}] | blake3=${res.blake3}`,
+          false,
+        );
+        return res;
+      } catch (err) {
+        $('nssaMeta').textContent = 'compile error';
+        setNssaStatus(`COMPILE ERROR: ${err?.message || err}`, true);
+        return null;
+      }
+    }
+
+    $('nssaKernelSelect').addEventListener('change', (e) => loadNssaKernel(e.target.value));
+    $('btnNssaCompile').addEventListener('click', () => compileEditorNssa());
+    $('btnNssaReset').addEventListener('click', () => loadNssaKernel($('nssaKernelSelect').value, { forceReload: true }));
+
+    $('btnNssaHotSwap').addEventListener('click', async () => {
+      const compiled = compileEditorNssa();
+      if (!compiled) return;
+      if (!compiled.exports.includes('resp_wire_ctrl_scan')) {
+        setNssaStatus(
+          `HOT-SWAP REQUIRES export \`resp_wire_ctrl_scan\` (got [${compiled.exports.join(', ')}]). Select k1_resp_ctrl_scan.nssa to hot-swap the live RESP2 K1 hot path!`,
+          true,
+        );
+        return;
+      }
+      try {
+        $('guestSelect').value = './noble-resp.wasm';
+        customKernelsWasm = compiled.wasmBytes;
+        customHotswap = true;
+        await bootGuest('./noble-resp.wasm', 'noble-resp.wasm', {
+          kernelsWasm: compiled.wasmBytes,
+          hotswap: true,
+          keepActiveTab: true,
+        });
+        if (vm && vm.bootOk) {
+          setNssaStatus(
+            `HOT-SWAP LIVE! Compiled ${compiled.wasmBytes.length}B Noble-SSA WASM in ${compiled.compileMs} ms -> bound directly to noble-resp.wasm env.noble_k1_scan (boot=${vm.bootMs} ms, blake3=${compiled.blake3.slice(0, 24)}…)`,
+            false,
+          );
+        } else {
+          setNssaStatus(
+            `HOT-SWAP HALTED BY INTEGRITY GATE (Tamper Hash checked) — uncheck Tamper Hash to boot cleanly!`,
+            true,
+          );
+        }
+      } catch (err) {
+        setNssaStatus(`HOT-SWAP FAILED: ${err?.message || err}`, true);
+      }
+    });
+
+    $('btnNssaConformance').addEventListener('click', async () => {
+      if (!vm || !vm.bootOk || vm.appName !== 'noble-resp2') {
+        setNssaStatus('Boot noble-resp.wasm (or click Compile to WASM & Hot-Swap) before running 13/13 Conformance!', true);
+        return;
+      }
+      try {
+        const res = await runRespConformance(vm, { port: vm.defaultPort || 6379 });
+        const st = vm.getStats();
+        setNssaStatus(
+          `13/13 CONFORMANCE PASSED in ${res.elapsedMs} ms against live ${vm.hotswap ? 'HOT-SWAPPED' : 'CANONICAL'} Noble-SSA WASM kernel! (k1_calls=${st.k1_calls}, k1_ctrl_bytes=${st.k1_ctrl_bytes}, blake3=${vm.kernelsBlake3?.slice(0, 16)}…)`,
+          false,
+        );
+        refreshTelemetry();
+      } catch (err) {
+        setNssaStatus(`CONFORMANCE FAILED: ${err?.message || err}`, true);
+        refreshTelemetry();
+      }
+    });
+
+    // Boot default guest immediately on load & preload K1 Noble SSA editor
     await bootGuest('./noble-resp.wasm', 'noble-resp.wasm');
+    await loadNssaKernel('k1_resp_ctrl_scan.nssa');
   </script>
 </body>
 </html>

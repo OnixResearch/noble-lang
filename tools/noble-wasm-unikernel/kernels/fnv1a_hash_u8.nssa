@@ -1,0 +1,12 @@
+// Noble SSA Kernel K3: 64-bit FNV-1a Byte-Buffer Hash
+// offset_basis = 0xcbf29ce484222325, prime = 0x100000001b3 (mod 2^64).
+
+fn fnv1a_hash_u8(buf.u8 %input, %n: i64) -> i64 {
+  %hash = iterate %n (%i, %acc = 0xcbf29ce484222325) {
+    %b = buf.load.u8 %input, %i
+    %x = i64.xor %acc, %b
+    %next = i64.mul %x, 0x100000001b3
+    yield %next
+  }
+  ret %hash
+}

@@ -1,0 +1,15 @@
+// Noble SSA Kernel K5: Constant-Time Byte-Slice Equality
+// Accumulates bitwise OR of XOR differences over a[0..n) and b[0..n).
+// Returns 1 if all n bytes match, 0 otherwise.
+
+fn bytes_eq(buf.u8 %a, buf.u8 %b, %n: i64) -> i64 {
+  %diff = iterate %n (%i, %acc = 0) {
+    %va = buf.load.u8 %a, %i
+    %vb = buf.load.u8 %b, %i
+    %x = i64.xor %va, %vb
+    %next = i64.or %acc, %x
+    yield %next
+  }
+  %eq = i64.eq %diff, 0
+  ret %eq
+}

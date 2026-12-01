@@ -1,0 +1,21 @@
+// Noble SSA Kernel K2: RESP2 Line-Feed ('\n' = 10) Offset Indexer
+// Scans input[0..n) and records up to max_offsets byte indices where input[i] == 10
+// into 64-bit word buffer out_offsets[0..count). Returns count of recorded offsets.
+
+fn resp_index_lf(buf.u8 %input, buf %out_offsets, %n: i64, %max_offsets: i64) -> i64 {
+  %count = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %is_lf = i64.eq %b, 10
+    %has_room = i64.lt %acc, %max_offsets
+    %do_store = i64.and %is_lf, %has_room
+    %next = if %do_store {
+      buf.store %out_offsets, %acc, %i
+      %inc = i64.add %acc, 1
+      yield %inc
+    } else {
+      yield %acc
+    }
+    yield %next
+  }
+  ret %count
+}

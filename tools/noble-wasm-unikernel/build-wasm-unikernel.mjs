@@ -1,15 +1,20 @@
 #!/usr/bin/env bun
 /**
- * Noble Reusable Browser WASM Unikernel Builder (`GPU-HW-55D`)
+ * Noble Reusable Browser WASM Unikernel & Direct Noble-SSA Kernel Builder (`GPU-HW-55E`)
  *
- * Extracts the REAL freestanding bare-metal C11 RFC 793 Ethernet/ARP/IPv4/ICMP/TCP
- * stack (`unikernel_net.rs`) and RESP2 KV engine (`unikernel_resp.rs`) read-only,
- * links them with the protocol-agnostic `wasm_platform.c` and any pluggable guest app
- * implementing `wasm_app.h`, and emits standalone `< 64 KB` freestanding `.wasm` images!
+ * 1. Compiles ALL 5 REAL Noble-SSA `.nssa` kernels (`kernels/*.nssa`) DIRECTLY
+ *    into WebAssembly 1.0 bytecode (`noble-kernels.wasm`) via our clean-slate
+ *    `nssa-to-wasm.mjs` compiler (ZERO Clang/LLVM for Noble kernels!).
+ * 2. Extracts the REAL freestanding bare-metal C11 RFC 793 Ethernet/ARP/IPv4/ICMP/TCP
+ *    stack (`unikernel_net.rs`) and RESP2 KV engine (`unikernel_resp.rs`) read-only,
+ *    links them with `wasm_platform.c` (`--import-memory --export-memory`) and each
+ *    pluggable guest app (`resp_app.c` importing `env.noble_k1_scan`, `http_echo_app.c`),
+ *    and bakes the domain-separated BLAKE3 over the platform manifest + actual
+ *    Noble-SSA-compiled `.wasm` kernel bytes!
  *
  * Usage:
  *   bun tools/noble-wasm-unikernel/build-wasm-unikernel.mjs
- *       (default: builds BOTH `noble-resp.wasm` AND `noble-http.wasm`)
+ *       (default: compiles `noble-kernels.wasm` + `noble-resp.wasm` + `noble-http.wasm`)
  *   bun tools/noble-wasm-unikernel/build-wasm-unikernel.mjs --app resp --out noble-resp.wasm
  *   bun tools/noble-wasm-unikernel/build-wasm-unikernel.mjs --app http --out noble-http.wasm
  *   bun tools/noble-wasm-unikernel/build-wasm-unikernel.mjs --app /path/to/custom.c --out custom.wasm
@@ -22,6 +27,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { blake3Bytes, bytesToHex, compileNssaToWasm } from './nssa-to-wasm.mjs';
+
+export { blake3Bytes, bytesToHex };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,148 +45,75 @@ export const WASM_LD_BIN =
 
 const UNIKERNEL_NET_RS = path.join(REPO_ROOT, 'tools', 'noble-gpu-lower', 'src', 'unikernel_net.rs');
 const UNIKERNEL_RESP_RS = path.join(REPO_ROOT, 'tools', 'noble-gpu-lower', 'src', 'unikernel_resp.rs');
+const KERNELS_DIR = path.join(__dirname, 'kernels');
+export const KERNELS_WASM_PATH = path.join(__dirname, 'noble-kernels.wasm');
+
+export const KERNEL_FILES = [
+  'k1_resp_ctrl_scan.nssa',
+  'resp_index_lf.nssa',
+  'fnv1a_hash_u8.nssa',
+  'rfc1071_cksum_u8.nssa',
+  'bytes_eq.nssa',
+];
 
 /* =========================================================================
- * Pure-JS Standard BLAKE3 (zero deps, exact match with in-guest C BLAKE3)
+ * Stage 0: Direct Clean-Slate Noble-SSA -> WebAssembly Compilation (ZERO LLVM)
  * ========================================================================= */
 
-const B3_IV = new Uint32Array([
-  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-]);
-const B3_MSG_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-const B3_CHUNK_START = 1;
-const B3_CHUNK_END = 2;
-const B3_PARENT = 4;
-const B3_ROOT = 8;
+export async function buildNobleKernelsWasm({ outPath = KERNELS_WASM_PATH } = {}) {
+  const individual = [];
+  const sources = [];
 
-function rotr32(x, n) {
-  return ((x >>> n) | (x << (32 - n))) >>> 0;
-}
+  for (const file of KERNEL_FILES) {
+    const fullPath = path.join(KERNELS_DIR, file);
+    assert.ok(fs.existsSync(fullPath), `Missing Noble-SSA kernel source: ${fullPath}`);
+    const src = fs.readFileSync(fullPath, 'utf8');
+    sources.push(src);
 
-function b3G(s, a, b, c, d, mx, my) {
-  s[a] = (s[a] + s[b] + mx) >>> 0;
-  s[d] = rotr32(s[d] ^ s[a], 16);
-  s[c] = (s[c] + s[d]) >>> 0;
-  s[b] = rotr32(s[b] ^ s[c], 12);
-  s[a] = (s[a] + s[b] + my) >>> 0;
-  s[d] = rotr32(s[d] ^ s[a], 8);
-  s[c] = (s[c] + s[d]) >>> 0;
-  s[b] = rotr32(s[b] ^ s[c], 7);
-}
-
-function b3Compress(cv, blockWords, counter, blockLen, flags) {
-  const s = new Uint32Array(16);
-  for (let i = 0; i < 8; i++) s[i] = cv[i];
-  s[8] = B3_IV[0];
-  s[9] = B3_IV[1];
-  s[10] = B3_IV[2];
-  s[11] = B3_IV[3];
-  s[12] = counter >>> 0;
-  s[13] = Math.floor(counter / 0x100000000) >>> 0;
-  s[14] = blockLen >>> 0;
-  s[15] = flags >>> 0;
-
-  let m = new Uint32Array(blockWords);
-  for (let r = 0; r < 7; r++) {
-    b3G(s, 0, 4, 8, 12, m[0], m[1]);
-    b3G(s, 1, 5, 9, 13, m[2], m[3]);
-    b3G(s, 2, 6, 10, 14, m[4], m[5]);
-    b3G(s, 3, 7, 11, 15, m[6], m[7]);
-    b3G(s, 0, 5, 10, 15, m[8], m[9]);
-    b3G(s, 1, 6, 11, 12, m[10], m[11]);
-    b3G(s, 2, 7, 8, 13, m[12], m[13]);
-    b3G(s, 3, 4, 9, 14, m[14], m[15]);
-    if (r < 6) {
-      const next = new Uint32Array(16);
-      for (let i = 0; i < 16; i++) next[i] = m[B3_MSG_PERM[i]];
-      m = next;
-    }
+    const compiled = compileNssaToWasm(src);
+    assert.equal(WebAssembly.validate(compiled.wasmBytes), true, `Invalid WASM emitted for ${file}`);
+    assert.equal(compiled.exports.length, 1, `Expected 1 export in ${file}`);
+    individual.push({
+      file,
+      exportName: compiled.exports[0],
+      sizeBytes: compiled.wasmBytes.length,
+      blake3: compiled.blake3,
+      compileMs: compiled.compileMs,
+      wasmBytes: compiled.wasmBytes,
+      wat: compiled.wat,
+    });
   }
-  const out = new Uint32Array(16);
-  for (let i = 0; i < 8; i++) {
-    out[i] = (s[i] ^ s[i + 8]) >>> 0;
-    out[i + 8] = (s[i + 8] ^ cv[i]) >>> 0;
-  }
-  return out;
-}
 
-function b3ChunkCv(chunk, chunkCounter, isRoot) {
-  let cv = new Uint32Array(B3_IV);
-  if (chunk.length === 0) {
-    const words = new Uint32Array(16);
-    const flags = B3_CHUNK_START | B3_CHUNK_END | (isRoot ? B3_ROOT : 0);
-    return b3Compress(cv, words, chunkCounter, 0, flags).subarray(0, 8);
-  }
-  let off = 0;
-  while (off < chunk.length) {
-    const blen = Math.min(64, chunk.length - off);
-    const blk = new Uint8Array(64);
-    blk.set(chunk.subarray(off, off + blen), 0);
-    const dv = new DataView(blk.buffer);
-    const words = new Uint32Array(16);
-    for (let i = 0; i < 16; i++) words[i] = dv.getUint32(i * 4, true);
-    let flags = 0;
-    if (off === 0) flags |= B3_CHUNK_START;
-    if (off + blen === chunk.length) {
-      flags |= B3_CHUNK_END;
-      if (isRoot) flags |= B3_ROOT;
-    }
-    cv = new Uint32Array(b3Compress(cv, words, chunkCounter, blen, flags).subarray(0, 8));
-    off += blen;
-  }
-  return cv;
-}
+  const combinedSrc = sources.join('\n\n');
+  const combined = compileNssaToWasm(combinedSrc);
+  assert.equal(WebAssembly.validate(combined.wasmBytes), true, 'Invalid combined noble-kernels.wasm');
+  assert.deepEqual(
+    combined.exports,
+    ['resp_wire_ctrl_scan', 'resp_index_lf', 'fnv1a_hash_u8', 'rfc1071_cksum_u8', 'bytes_eq'],
+  );
 
-export function blake3Bytes(data) {
-  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-  const out = new Uint8Array(32);
-  const outDv = new DataView(out.buffer);
-  if (bytes.length <= 1024) {
-    const cv = b3ChunkCv(bytes, 0, true);
-    for (let i = 0; i < 8; i++) outDv.setUint32(i * 4, cv[i], true);
-    return out;
-  }
-  const stack = [];
-  let pos = 0;
-  let chunkIdx = 0;
-  while (pos < bytes.length) {
-    const clen = Math.min(1024, bytes.length - pos);
-    let cv = b3ChunkCv(bytes.subarray(pos, pos + clen), chunkIdx, false);
-    pos += clen;
-    chunkIdx++;
-    let total = chunkIdx;
-    if (pos < bytes.length) {
-      while ((total & 1) === 0) {
-        const left = stack.pop();
-        const pw = new Uint32Array(16);
-        pw.set(left, 0);
-        pw.set(cv, 8);
-        cv = new Uint32Array(b3Compress(B3_IV, pw, 0, 64, B3_PARENT).subarray(0, 8));
-        total >>>= 1;
-      }
-      stack.push(cv);
-    } else {
-      while (stack.length > 1) {
-        const left = stack.pop();
-        const pw = new Uint32Array(16);
-        pw.set(left, 0);
-        pw.set(cv, 8);
-        cv = new Uint32Array(b3Compress(B3_IV, pw, 0, 64, B3_PARENT).subarray(0, 8));
-      }
-      const rootW = new Uint32Array(16);
-      rootW.set(stack[0], 0);
-      rootW.set(cv, 8);
-      const out16 = b3Compress(B3_IV, rootW, 0, 64, B3_PARENT | B3_ROOT);
-      for (let i = 0; i < 8; i++) outDv.setUint32(i * 4, out16[i], true);
-      return out;
-    }
-  }
-  return out;
-}
+  // Audit imports/exports of combined noble-kernels.wasm
+  const mod = await WebAssembly.compile(combined.wasmBytes);
+  const imports = WebAssembly.Module.imports(mod).map((im) => `${im.module}.${im.name}`);
+  assert.deepEqual(imports, ['env.memory'], `Unexpected imports in noble-kernels.wasm: [${imports.join(', ')}]`);
 
-export function bytesToHex(bytes) {
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, combined.wasmBytes);
+
+  const sha256 = crypto.createHash('sha256').update(combined.wasmBytes).digest('hex');
+
+  return {
+    outPath,
+    sizeBytes: combined.wasmBytes.length,
+    sha256,
+    blake3: combined.blake3,
+    compileMs: combined.compileMs,
+    imports,
+    exports: combined.exports,
+    wat: combined.wat,
+    wasmBytes: combined.wasmBytes,
+    individual,
+  };
 }
 
 /* =========================================================================
@@ -235,6 +171,7 @@ function resolveAppSpec(appArg) {
       id: 'resp',
       appC: path.join(__dirname, 'apps', 'resp_app.c'),
       linkRespEngine: true,
+      usesNobleK1Import: true,
       defaultOut: path.join(__dirname, 'noble-resp.wasm'),
       maxBytes: 65536,
     };
@@ -244,6 +181,7 @@ function resolveAppSpec(appArg) {
       id: 'http',
       appC: path.join(__dirname, 'apps', 'http_echo_app.c'),
       linkRespEngine: false,
+      usesNobleK1Import: false,
       defaultOut: path.join(__dirname, 'noble-http.wasm'),
       maxBytes: 32768,
     };
@@ -257,12 +195,13 @@ function resolveAppSpec(appArg) {
     id: stem,
     appC: resolved,
     linkRespEngine: false,
+    usesNobleK1Import: false,
     defaultOut: path.join(__dirname, `noble-${stem}.wasm`),
     maxBytes: 65536,
   };
 }
 
-export async function buildWasmUnikernel({ app = 'resp', outPath = null } = {}) {
+export async function buildWasmUnikernel({ app = 'resp', outPath = null, kernelsBuild = null } = {}) {
   const spec = resolveAppSpec(app);
   const finalOut = outPath ? path.resolve(outPath) : spec.defaultOut;
 
@@ -270,6 +209,10 @@ export async function buildWasmUnikernel({ app = 'resp', outPath = null } = {}) 
   assert.ok(fs.existsSync(WASM_LD_BIN), `Missing wasm-ld 21.1.8 at ${WASM_LD_BIN}`);
   assert.ok(fs.existsSync(UNIKERNEL_NET_RS), `Missing ${UNIKERNEL_NET_RS}`);
   assert.ok(fs.existsSync(UNIKERNEL_RESP_RS), `Missing ${UNIKERNEL_RESP_RS}`);
+
+  const activeKernels = spec.usesNobleK1Import
+    ? (kernelsBuild || (await buildNobleKernelsWasm()))
+    : null;
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `noble_wasm_build_${spec.id}_`));
   try {
@@ -342,26 +285,44 @@ export async function buildWasmUnikernel({ app = 'resp', outPath = null } = {}) 
       '--stack-first',
       '-z',
       'stack-size=65536',
+      '--import-memory',
+      '--export-memory',
       '--allow-undefined',
       '--strip-all',
     ];
 
-    // Pass 1: placeholder manifest hash -> extract exact compiled manifest bytes from linear memory
+    // Pass 1: placeholder manifest hash -> extract exact compiled manifest (+ Noble-SSA kernel .wasm bytes)
     writeManifestHashHeader(hashHeader, new Uint8Array(32));
     runTool(CLANG_BIN, [...commonCFlags, '-c', platSrc, '-o', platObj], 'clang wasm_platform.c (pass 1)');
     runTool(WASM_LD_BIN, [...ldFlagsBase, platObj, ...objFiles, '-o', pass1Wasm], 'wasm-ld (pass 1)');
 
     const pass1Bytes = fs.readFileSync(pass1Wasm);
     const pass1Mod = await WebAssembly.compile(pass1Bytes);
-    const pass1Inst = await WebAssembly.instantiate(pass1Mod, {
-      env: {
-        host_serial_write() {},
-        host_tx_eth_frame() {},
-      },
-    });
-    const mPtr = pass1Inst.exports.wasm_get_manifest_ptr();
-    const mLen = pass1Inst.exports.wasm_get_manifest_len();
-    const manifestBytes = new Uint8Array(pass1Inst.exports.memory.buffer, mPtr, mLen).slice();
+    const sharedMem = new WebAssembly.Memory({ initial: 64 });
+    const pass1Env = {
+      memory: sharedMem,
+      host_serial_write() {},
+      host_tx_eth_frame() {},
+    };
+    if (activeKernels) {
+      const { instance: kInst } = await WebAssembly.instantiate(activeKernels.wasmBytes, {
+        env: { memory: sharedMem },
+      });
+      pass1Env.noble_k1_scan = kInst.exports.resp_wire_ctrl_scan;
+    }
+
+    const pass1Inst = await WebAssembly.instantiate(pass1Mod, { env: pass1Env });
+    if (activeKernels) {
+      const kPtr = pass1Inst.exports.wasm_get_kernel_buf_ptr() >>> 0;
+      const kCap = pass1Inst.exports.wasm_get_kernel_buf_cap() >>> 0;
+      assert.ok(activeKernels.wasmBytes.length <= kCap, 'noble-kernels.wasm exceeds guest buffer cap');
+      new Uint8Array(sharedMem.buffer, kPtr, activeKernels.wasmBytes.length).set(activeKernels.wasmBytes);
+      pass1Inst.exports.wasm_set_kernel_wasm_len(activeKernels.wasmBytes.length);
+    }
+
+    const mPtr = pass1Inst.exports.wasm_get_manifest_ptr() >>> 0;
+    const mLen = pass1Inst.exports.wasm_get_manifest_len() >>> 0;
+    const manifestBytes = new Uint8Array(sharedMem.buffer, mPtr, mLen).slice();
 
     // Compute domain-separated BLAKE3("noble-pcc-text/v1\0" || manifestBytes)
     const dom = new TextEncoder().encode('noble-pcc-text/v1\0');
@@ -386,7 +347,9 @@ export async function buildWasmUnikernel({ app = 'resp', outPath = null } = {}) 
     // Audit final WebAssembly module imports & exports (ZERO libc imports allowed!)
     const finalMod = await WebAssembly.compile(finalBytes);
     const imports = WebAssembly.Module.imports(finalMod).map((im) => `${im.module}.${im.name}`);
-    const expectedImports = ['env.host_serial_write', 'env.host_tx_eth_frame'].sort();
+    const expectedImports = spec.usesNobleK1Import
+      ? ['env.host_serial_write', 'env.host_tx_eth_frame', 'env.memory', 'env.noble_k1_scan'].sort()
+      : ['env.host_serial_write', 'env.host_tx_eth_frame', 'env.memory'].sort();
     assert.deepEqual(
       [...imports].sort(),
       expectedImports,
@@ -400,6 +363,9 @@ export async function buildWasmUnikernel({ app = 'resp', outPath = null } = {}) 
       'wasm_rx_eth_frame',
       'wasm_get_rx_buf_ptr',
       'wasm_get_rx_buf_cap',
+      'wasm_get_kernel_buf_ptr',
+      'wasm_get_kernel_buf_cap',
+      'wasm_set_kernel_wasm_len',
       'wasm_get_stats_ptr',
       'wasm_get_app_name_ptr',
       'wasm_get_app_default_port',
@@ -421,6 +387,8 @@ export async function buildWasmUnikernel({ app = 'resp', outPath = null } = {}) 
       blake3: wasmBlake3,
       manifestBlake3: expectedDigestHex,
       manifestBytes: manifestBytes.length,
+      kernelWasmBytes: activeKernels ? activeKernels.sizeBytes : 0,
+      kernelWasmBlake3: activeKernels ? activeKernels.blake3 : null,
       imports: [...imports].sort(),
       exports: [...exportNames].sort(),
     };
@@ -430,9 +398,10 @@ export async function buildWasmUnikernel({ app = 'resp', outPath = null } = {}) 
 }
 
 export async function buildAllDefaultGuests() {
-  const resp = await buildWasmUnikernel({ app: 'resp' });
+  const kernels = await buildNobleKernelsWasm();
+  const resp = await buildWasmUnikernel({ app: 'resp', kernelsBuild: kernels });
   const http = await buildWasmUnikernel({ app: 'http' });
-  return { resp, http };
+  return { kernels, resp, http };
 }
 
 if (import.meta.main) {
@@ -449,7 +418,15 @@ if (import.meta.main) {
       `[BUILD OK] ${path.basename(res.outPath)} | ${res.sizeBytes} bytes (${res.sizeKiB} KiB < ${res.maxBytes / 1024} KiB) | sha256=${res.sha256.slice(0, 16)}... | blake3=${res.blake3.slice(0, 16)}... | imports=[${res.imports.join(', ')}]`,
     );
   } else {
-    const { resp, http } = await buildAllDefaultGuests();
+    const { kernels, resp, http } = await buildAllDefaultGuests();
+    console.log(
+      `[NSSA OK]  noble-kernels.wasm | ${kernels.sizeBytes} bytes (5 Noble-SSA kernels, 0 LLVM!) | blake3=${kernels.blake3.slice(0, 16)}... | exports=[${kernels.exports.join(', ')}]`,
+    );
+    for (const k of kernels.individual) {
+      console.log(
+        `           - ${k.file} -> ${k.exportName} (${k.sizeBytes}B, blake3=${k.blake3.slice(0, 16)}..., ${k.compileMs}ms)`,
+      );
+    }
     for (const res of [resp, http]) {
       console.log(
         `[BUILD OK] ${path.basename(res.outPath)} | ${res.sizeBytes} bytes (${res.sizeKiB} KiB < ${res.maxBytes / 1024} KiB) | sha256=${res.sha256.slice(0, 16)}... | blake3=${res.blake3.slice(0, 16)}... | imports=[${res.imports.join(', ')}]`,

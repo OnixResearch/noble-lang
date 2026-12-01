@@ -340,8 +340,9 @@ static int b3_ct_equal(const uint8_t a[32], const uint8_t b[32]) {
  * Platform State, Static Buffers & Exported Telemetry Struct
  * ========================================================================= */
 
-#define WASM_RX_BUF_CAP       2048u
-#define WASM_MANIFEST_BUF_CAP 2048u
+#define WASM_RX_BUF_CAP        2048u
+#define WASM_KERNEL_WASM_CAP   8192u
+#define WASM_MANIFEST_BUF_CAP 10240u
 
 typedef struct {
     uint64_t rx_frames;          /* offset 0  */
@@ -362,9 +363,13 @@ typedef struct {
     uint32_t shutdown_requested; /* offset 100 */
 } noble_wasm_stats_t;
 
-static uint8_t g_rx_eth_buf[WASM_RX_BUF_CAP] __attribute__((aligned(16)));
-static uint8_t g_manifest_buf[WASM_MANIFEST_BUF_CAP];
-static size_t  g_manifest_len = 0u;
+static uint8_t  g_rx_eth_buf[WASM_RX_BUF_CAP] __attribute__((aligned(16)));
+static uint8_t  g_kernel_wasm_buf[WASM_KERNEL_WASM_CAP];
+static uint32_t g_kernel_wasm_len = 0u;
+static uint8_t  g_hotswap_expected_b3[32];
+static uint32_t g_hotswap_active = 0u;
+static uint8_t  g_manifest_buf[WASM_MANIFEST_BUF_CAP];
+static size_t   g_manifest_len = 0u;
 
 static noble_net_state_t  g_net;
 static noble_wasm_stats_t g_stats_export;
@@ -373,9 +378,9 @@ static int g_last_stub_mode = 0;
 
 static const uint8_t k_guest_mac[6] = {0x52u, 0x54u, 0x00u, 0x4eu, 0x4fu, 0x42u};
 
-/* Assemble deterministic platform + app integrity manifest in g_manifest_buf. */
+/* Assemble deterministic platform + app + live Noble-SSA compiled .wasm manifest in g_manifest_buf. */
 static size_t assemble_manifest(void) {
-    static const char k_hdr[] = "noble-wasm-platform/v1|";
+    static const char k_hdr[] = "noble-wasm-platform/v2|";
     size_t pos = 0u;
     size_t hdr_len = sizeof(k_hdr) - 1u;
     memcpy(g_manifest_buf + pos, k_hdr, hdr_len);
@@ -401,6 +406,22 @@ static size_t assemble_manifest(void) {
         memcpy(g_manifest_buf + pos, app_m, app_mlen);
         pos += app_mlen;
     }
+
+    if (g_kernel_wasm_len > 0u) {
+        static const char k_ktag[] = "|nssa_wasm:";
+        size_t ktag_len = sizeof(k_ktag) - 1u;
+        if (pos + ktag_len <= WASM_MANIFEST_BUF_CAP) {
+            memcpy(g_manifest_buf + pos, k_ktag, ktag_len);
+            pos += ktag_len;
+        }
+        size_t kcopy = (size_t)g_kernel_wasm_len;
+        if (kcopy > WASM_MANIFEST_BUF_CAP - pos) {
+            kcopy = WASM_MANIFEST_BUF_CAP - pos;
+        }
+        memcpy(g_manifest_buf + pos, g_kernel_wasm_buf, kcopy);
+        pos += kcopy;
+    }
+
     g_manifest_len = pos;
     return pos;
 }
@@ -473,6 +494,35 @@ uint32_t wasm_get_app_default_port(void) {
     return (uint32_t)noble_app_default_port();
 }
 
+__attribute__((export_name("wasm_get_kernel_buf_ptr")))
+uint32_t wasm_get_kernel_buf_ptr(void) {
+    return (uint32_t)(uintptr_t)&g_kernel_wasm_buf[0];
+}
+
+__attribute__((export_name("wasm_get_kernel_buf_cap")))
+uint32_t wasm_get_kernel_buf_cap(void) {
+    return (uint32_t)WASM_KERNEL_WASM_CAP;
+}
+
+__attribute__((export_name("wasm_set_kernel_wasm_len")))
+void wasm_set_kernel_wasm_len(uint32_t len) {
+    if (len > WASM_KERNEL_WASM_CAP) {
+        len = WASM_KERNEL_WASM_CAP;
+    }
+    g_kernel_wasm_len = len;
+    g_manifest_len = 0u; /* Force manifest reassembly with new kernel bytes */
+}
+
+__attribute__((export_name("wasm_get_hotswap_digest_ptr")))
+uint32_t wasm_get_hotswap_digest_ptr(void) {
+    return (uint32_t)(uintptr_t)&g_hotswap_expected_b3[0];
+}
+
+__attribute__((export_name("wasm_set_hotswap_mode")))
+void wasm_set_hotswap_mode(uint32_t enabled) {
+    g_hotswap_active = (enabled != 0u) ? 1u : 0u;
+}
+
 __attribute__((export_name("wasm_get_manifest_ptr")))
 uint32_t wasm_get_manifest_ptr(void) {
     if (g_manifest_len == 0u) {
@@ -503,9 +553,10 @@ int32_t wasm_boot(int32_t tamper_mode, int32_t stub_mode) {
     memset(&g_stats_export, 0, sizeof(g_stats_export));
     g_stats_export.default_port = (uint32_t)noble_app_default_port();
 
-    noble_platform_serial_puts("[BOOT] Noble Freestanding WASM32 Unikernel Platform v1.0\n");
+    noble_platform_serial_puts("[BOOT] Noble Freestanding WASM32 Unikernel Platform v2.0 (Direct Noble-SSA WASM)\n");
 
-    /* 1. Assemble manifest and compute domain-separated BLAKE3 ("noble-pcc-text/v1\0" || manifest) */
+    /* 1. Assemble manifest (including live Noble-SSA compiled .wasm kernel bytes) and compute
+     *    domain-separated BLAKE3 ("noble-pcc-text/v1\0" || manifest || nssa_kernel_wasm_bytes) */
     size_t mlen = assemble_manifest();
     static const char k_dom[] = "noble-pcc-text/v1";
     const size_t dom_len = sizeof(k_dom); /* includes trailing '\0' */
@@ -515,14 +566,21 @@ int32_t wasm_boot(int32_t tamper_mode, int32_t stub_mode) {
     memcpy(b3_input + dom_len, g_manifest_buf, mlen);
 
     if (tamper_mode != 0) {
-        /* Flip 1 bit in verified manifest payload to test fail-closed integrity gate */
-        b3_input[dom_len] ^= 0x01u;
+        /* Flip 1 bit inside the Noble-SSA compiled .wasm kernel bytes (or manifest payload)
+         * to test fail-closed integrity gate. */
+        size_t flip_pos = (g_kernel_wasm_len > 0u && mlen > 0u)
+            ? (dom_len + mlen - 1u)
+            : dom_len;
+        b3_input[flip_pos] ^= 0x01u;
     }
 
     uint8_t actual_b3[32];
     noble_blake3_hash(b3_input, dom_len + mlen, actual_b3);
 
-    if (!b3_ct_equal(actual_b3, NOBLE_EXPECTED_MANIFEST_BLAKE3)) {
+    const uint8_t *expected_b3 =
+        (g_hotswap_active != 0u) ? g_hotswap_expected_b3 : NOBLE_EXPECTED_MANIFEST_BLAKE3;
+
+    if (!b3_ct_equal(actual_b3, expected_b3)) {
         g_stats_export.boot_ok = 0u;
         g_stats_export.tampered = 1u;
         g_stats_export.stubbed = (uint32_t)g_last_stub_mode;
@@ -533,13 +591,17 @@ int32_t wasm_boot(int32_t tamper_mode, int32_t stub_mode) {
         noble_platform_serial_puts("\",\"event\":\"tamper_halt\",\"actual_blake3\":\"");
         serial_put_hex_bytes(actual_b3, 32u);
         noble_platform_serial_puts("\",\"expected_blake3\":\"");
-        serial_put_hex_bytes(NOBLE_EXPECTED_MANIFEST_BLAKE3, 32u);
-        noble_platform_serial_puts("\",\"status\":\"FAIL_CLOSED\"}\n");
+        serial_put_hex_bytes(expected_b3, 32u);
+        noble_platform_serial_puts("\",\"kernel_wasm_bytes\":");
+        serial_put_u64((uint64_t)g_kernel_wasm_len);
+        noble_platform_serial_puts(",\"status\":\"FAIL_CLOSED\"}\n");
         return -1;
     }
 
-    noble_platform_serial_puts("[B3]   manifest_blake3=");
+    noble_platform_serial_puts("[B3]   manifest+nssa_wasm_blake3=");
     serial_put_hex_bytes(actual_b3, 32u);
+    noble_platform_serial_puts(" kernel_wasm_bytes=");
+    serial_put_u64((uint64_t)g_kernel_wasm_len);
     noble_platform_serial_puts(" verified=OK\n");
 
     /* 2. Initialize pluggable guest app */
@@ -575,7 +637,11 @@ int32_t wasm_boot(int32_t tamper_mode, int32_t stub_mode) {
     serial_put_u64((uint64_t)cfg.listen_port);
     noble_platform_serial_puts(",\"mac\":\"52:54:00:4e:4f:42\",\"blake3\":\"");
     serial_put_hex_bytes(actual_b3, 32u);
-    noble_platform_serial_puts("\",\"stubbed\":");
+    noble_platform_serial_puts("\",\"kernel_wasm_bytes\":");
+    serial_put_u64((uint64_t)g_kernel_wasm_len);
+    noble_platform_serial_puts(",\"hotswap\":");
+    serial_put_u64((uint64_t)g_hotswap_active);
+    noble_platform_serial_puts(",\"stubbed\":");
     serial_put_u64((uint64_t)g_last_stub_mode);
     noble_platform_serial_puts("}\n");
 

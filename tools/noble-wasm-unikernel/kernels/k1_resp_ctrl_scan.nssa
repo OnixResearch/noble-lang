@@ -1,0 +1,27 @@
+// Noble SSA Kernel K1: RESP2 Wire Control-Byte Structural Scanner
+// Counts occurrences of {'$', '+', ':', '-', '*', '\r', '\n'} in input[0..n),
+// writes the total count to out_stats[0], and returns the count.
+// Syntax strictly matches tools/noble-gpu-lower/src/pcc_mem.rs & NobleMemSem.lean.
+
+fn resp_wire_ctrl_scan(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %cnt = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %c0 = i64.eq %b, 36
+    %c1 = i64.eq %b, 43
+    %c2 = i64.eq %b, 58
+    %c3 = i64.eq %b, 45
+    %c4 = i64.eq %b, 42
+    %c5 = i64.eq %b, 13
+    %c6 = i64.eq %b, 10
+    %o1 = i64.or %c0, %c1
+    %o2 = i64.or %c2, %c3
+    %o3 = i64.or %c4, %c5
+    %o4 = i64.or %o1, %o2
+    %o5 = i64.or %o3, %c6
+    %hit = i64.or %o4, %o5
+    %next = i64.add %acc, %hit
+    yield %next
+  }
+  buf.store %out_stats, 0, %cnt
+  ret %cnt
+}

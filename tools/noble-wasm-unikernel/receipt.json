@@ -1,11 +1,13 @@
 {
-  "schema": "noble-wasm-unikernel-receipt/v1",
-  "milestone": "GPU-HW-55D",
-  "timestamp_utc": "2026-12-01T17:59:31.946Z",
+  "schema": "noble-wasm-unikernel-receipt/v2",
+  "milestone": "GPU-HW-55E",
+  "timestamp_utc": "2026-12-01T18:21:10.574Z",
   "status": "PASS",
-  "total_wall_ms": 1462.99,
+  "total_wall_ms": 1775.59,
   "architecture": {
-    "platform": "wasm_platform.c + wasm_app.h + real unikernel_net.c (RFC 793 Ethernet/ARP/IPv4/ICMP/TCP)",
+    "nssa_wasm_compiler": "nssa-to-wasm.mjs (clean-slate direct Noble-SSA -> WebAssembly 1.0 binary, 0 LLVM, 0 deps, live in-browser)",
+    "platform": "wasm_platform.c + wasm_app.h + real unikernel_net.c (--import-memory shared linear memory)",
+    "kernel_wiring": "Direct WASM-to-WASM call: noble-kernels.wasm::resp_wire_ctrl_scan -> noble-resp.wasm::env.noble_k1_scan (0 JS trampoline)",
     "runtime_sdk": "noble-vm.mjs (protocol-agnostic: boot, arpResolve, ping, connect, fetch)",
     "optional_plugins": [
       "protocols/resp.mjs"
@@ -13,24 +15,83 @@
     "zero_external_deps": true,
     "zero_libc_imports": true
   },
+  "noble_ssa_kernels": {
+    "combined_wasm_path": "noble-kernels.wasm",
+    "combined_wasm_bytes": 791,
+    "combined_blake3": "0a283763fe05c7f69c7e115da8948a36ea486f5ba5cf1d27aa02b41a96bcb571",
+    "combined_sha256": "3870acfd4ac7fd147e3142aa4033a28818f83bf49bfb712f896e0f734f71aa70",
+    "combined_compile_ms": 0.769,
+    "exports": [
+      "resp_wire_ctrl_scan",
+      "resp_index_lf",
+      "fnv1a_hash_u8",
+      "rfc1071_cksum_u8",
+      "bytes_eq"
+    ],
+    "total_diff_cases": 1250,
+    "total_mismatches": 0,
+    "kernels": {
+      "resp_wire_ctrl_scan": {
+        "source": "kernels/k1_resp_ctrl_scan.nssa",
+        "wasm_bytes": 237,
+        "blake3": "f40a7ce65aa56e060fa03744ccec7b3420c0e401318b02d341e930ef6d705f37",
+        "compile_ms": 2.357,
+        "diff_cases": 250,
+        "mismatches": 0
+      },
+      "resp_index_lf": {
+        "source": "kernels/resp_index_lf.nssa",
+        "wasm_bytes": 177,
+        "blake3": "5e971d0611506bb6422aa9002726b14fd813cb695257a29e0ff1eec8ddcf47b5",
+        "compile_ms": 0.582,
+        "diff_cases": 250,
+        "mismatches": 0
+      },
+      "fnv1a_hash_u8": {
+        "source": "kernels/fnv1a_hash_u8.nssa",
+        "wasm_bytes": 143,
+        "blake3": "98e4105336d23b5b12fb0042f0757f3111ad5917874f23f77cc00abc5c82ad43",
+        "compile_ms": 0.216,
+        "diff_cases": 250,
+        "mismatches": 0
+      },
+      "rfc1071_cksum_u8": {
+        "source": "kernels/rfc1071_cksum_u8.nssa",
+        "wasm_bytes": 245,
+        "blake3": "01db0305fd80faa298fc4f0492d9ba8e71ae264cd707f51097c732a92e4daf38",
+        "compile_ms": 0.453,
+        "diff_cases": 250,
+        "mismatches": 0
+      },
+      "bytes_eq": {
+        "source": "kernels/bytes_eq.nssa",
+        "wasm_bytes": 145,
+        "blake3": "6b717eb6a8f6502af7abcce31358ab10a9b5255c2593a8d43f4c7a413491b9ab",
+        "compile_ms": 0.196,
+        "diff_cases": 250,
+        "mismatches": 0
+      }
+    }
+  },
   "guests": {
     "http": {
       "wasm_path": "noble-http.wasm",
-      "size_bytes": 28504,
-      "size_kib": 27.84,
-      "sha256": "8aefeac4da785682c26688083c7b70e4a6c7ca3d1d32378d488f869c57e423a1",
-      "blake3": "f0a8c3515636b1205961d78242d7bdfe96535541d8a71b99a9a4b69f29ca8eb1",
-      "manifest_blake3": "34492931a612340a5855fdeffb933b3409f57d8e511dca0875a1a68dd46d03c5",
+      "size_bytes": 30871,
+      "size_kib": 30.15,
+      "sha256": "12ca9346ba7f9285f96910566cdf31ad6721ab9314556419fd304d37d19c0340",
+      "blake3": "17d0377961cc42ed1b42f7f35260e958d0cb45103158c8049cc311fdbed2e8da",
+      "manifest_blake3": "9249cb233373e7482d299c8e9f2e9aeb32050f1ac45ccb83b98359220b633626",
       "imports": [
         "env.host_serial_write",
-        "env.host_tx_eth_frame"
+        "env.host_tx_eth_frame",
+        "env.memory"
       ],
-      "boot_ms": 0.306,
-      "instantiate_ms": 0.422,
+      "boot_ms": 0.278,
+      "instantiate_ms": 2.583,
       "arp_mac": "52:54:00:4e:4f:42",
       "icmp_ping": {
         "ok": true,
-        "rtt_us": 47.82,
+        "rtt_us": 48.99,
         "bytes": 23
       },
       "http_checks": {
@@ -45,8 +106,8 @@
         "passed": true,
         "boot_rc": -1,
         "rx_frame_rc": -1,
-        "actual_blake3": "42f86aa61a7eb640f47e3ac9e985a70444cd1b0704d4bd6114230544feec592f",
-        "expected_blake3": "34492931a612340a5855fdeffb933b3409f57d8e511dca0875a1a68dd46d03c5"
+        "actual_blake3": "b0a9d1b89867aa17bc5157eac94c94373dc13596c2a9463cc51ebb753fbb22ab",
+        "expected_blake3": "9249cb233373e7482d299c8e9f2e9aeb32050f1ac45ccb83b98359220b633626"
       },
       "stub_ablation": {
         "passed": true,
@@ -58,27 +119,32 @@
     },
     "resp": {
       "wasm_path": "noble-resp.wasm",
-      "size_bytes": 39352,
-      "size_kib": 38.43,
-      "sha256": "65117fbe6c8d4b671310cc539732d246d3cb39b3d2eb189a4d4cba17600c5043",
-      "blake3": "c8931bde1ffd207772cc5626ed75896eaf591e9f21c5371def18d5de16d6f5ec",
-      "manifest_blake3": "710db4595982cd6ae322ce2fe398a65d55e1e297ac22a9d5622efdaa2eef149e",
+      "size_bytes": 40969,
+      "size_kib": 40.01,
+      "sha256": "1600840af91d6ba1dfb9fe0301c24bdc59335753a179df894ed2ab29ba269b7c",
+      "blake3": "ce578cad43be42a23010da0820a984e8248a6b541e494005a5bda9785ba8013f",
+      "manifest_blake3": "1be9dc6ff10c826aa22ea8d643045ac6a61001224dba0332382d73066c326282",
+      "kernel_wasm_bytes": 791,
+      "kernel_wasm_blake3": "0a283763fe05c7f69c7e115da8948a36ea486f5ba5cf1d27aa02b41a96bcb571",
+      "direct_wasm_to_wasm": true,
       "imports": [
         "env.host_serial_write",
-        "env.host_tx_eth_frame"
+        "env.host_tx_eth_frame",
+        "env.memory",
+        "env.noble_k1_scan"
       ],
-      "boot_ms": 0.107,
-      "instantiate_ms": 0.914,
-      "reset_ms": 0.107,
+      "boot_ms": 0.104,
+      "instantiate_ms": 2.021,
+      "reset_ms": 0.104,
       "icmp_ping": {
         "ok": true,
-        "rtt_us": 42.27,
+        "rtt_us": 24.04,
         "bytes": 23
       },
       "conformance": {
         "passed": 13,
         "total": 13,
-        "elapsed_ms": 7.45,
+        "elapsed_ms": 7.94,
         "checks": [
           {
             "name": "ping_basic",
@@ -150,33 +216,33 @@
       "benchmark": {
         "single_ping": {
           "ops": 500,
-          "min_us": 1.76,
-          "p50_us": 2.64,
-          "p95_us": 4.64,
-          "p99_us": 6.17,
-          "max_us": 12.33,
-          "mean_us": 2.85,
-          "ops_per_sec": 340139.3
+          "min_us": 1.86,
+          "p50_us": 2.75,
+          "p95_us": 4.48,
+          "p99_us": 10.09,
+          "max_us": 73.46,
+          "mean_us": 3.11,
+          "ops_per_sec": 312944.6
         },
         "single_set_get": {
           "ops": 1000,
-          "min_us": 2.45,
-          "p50_us": 3.54,
-          "p95_us": 5.21,
-          "p99_us": 7.33,
-          "max_us": 42.7,
-          "mean_us": 3.8,
-          "ops_per_sec": 254121.1
+          "min_us": 2.28,
+          "p50_us": 3.33,
+          "p95_us": 4.87,
+          "p99_us": 6.32,
+          "max_us": 10.75,
+          "mean_us": 3.51,
+          "ops_per_sec": 275136.8
         },
         "pipeline_p64": {
           "depth": 64,
           "batches": 100,
           "total_cmds": 6400,
-          "elapsed_ms": 4.68,
-          "req_per_sec": 1367637.7,
-          "batch_p50_us": 43.73,
-          "batch_p95_us": 61.57,
-          "per_cmd_us": 0.73
+          "elapsed_ms": 4.52,
+          "req_per_sec": 1416757.9,
+          "batch_p50_us": 42.04,
+          "batch_p95_us": 55.14,
+          "per_cmd_us": 0.71
         },
         "stats_after": {
           "rx_frames": 1767,
@@ -203,12 +269,22 @@
           "k1_precond_rejects": 0
         }
       },
+      "hotswap_live_compile": {
+        "passed": true,
+        "wasm_bytes": 237,
+        "blake3": "ee34ec89be678d74e151289aafebb8dbea4f0b9388978c3e96a01b331387a096",
+        "compile_ms": 0.47,
+        "conformance_passed": 13,
+        "conformance_total": 13
+      },
       "tamper_fail_closed": {
         "passed": true,
         "boot_rc": -1,
         "rx_frame_rc": -1,
-        "actual_blake3": "7a2b37729a117afc9e1620d2cd4b2eb318579bf97b77dd6e109d41ba950279f4",
-        "expected_blake3": "710db4595982cd6ae322ce2fe398a65d55e1e297ac22a9d5622efdaa2eef149e"
+        "actual_blake3": "a4f920187a199421e99f414f576e6478c996bbead2ce7d783194b22f8390f823",
+        "expected_blake3": "1be9dc6ff10c826aa22ea8d643045ac6a61001224dba0332382d73066c326282",
+        "mutated_kernel_wasm_rejected": true,
+        "mutated_kernel_boot_rc": -1
       },
       "stub_ablation": {
         "passed": true,
@@ -223,27 +299,62 @@
     "/": {
       "status": 200,
       "content_type": "text/html; charset=utf-8",
-      "bytes": 38470
+      "bytes": 48643
     },
     "/noble-vm.mjs": {
       "status": 200,
       "content_type": "text/javascript; charset=utf-8",
-      "bytes": 33193
+      "bytes": 40201
+    },
+    "/nssa-to-wasm.mjs": {
+      "status": 200,
+      "content_type": "text/javascript; charset=utf-8",
+      "bytes": 46554
     },
     "/protocols/resp.mjs": {
       "status": 200,
       "content_type": "text/javascript; charset=utf-8",
       "bytes": 21755
     },
+    "/noble-kernels.wasm": {
+      "status": 200,
+      "content_type": "application/wasm",
+      "bytes": 791
+    },
     "/noble-resp.wasm": {
       "status": 200,
       "content_type": "application/wasm",
-      "bytes": 39352
+      "bytes": 40969
     },
     "/noble-http.wasm": {
       "status": 200,
       "content_type": "application/wasm",
-      "bytes": 28504
+      "bytes": 30871
+    },
+    "/kernels/k1_resp_ctrl_scan.nssa": {
+      "status": 200,
+      "content_type": "text/plain; charset=utf-8",
+      "bytes": 859
+    },
+    "/kernels/resp_index_lf.nssa": {
+      "status": 200,
+      "content_type": "text/plain; charset=utf-8",
+      "bytes": 690
+    },
+    "/kernels/fnv1a_hash_u8.nssa": {
+      "status": 200,
+      "content_type": "text/plain; charset=utf-8",
+      "bytes": 363
+    },
+    "/kernels/rfc1071_cksum_u8.nssa": {
+      "status": 200,
+      "content_type": "text/plain; charset=utf-8",
+      "bytes": 914
+    },
+    "/kernels/bytes_eq.nssa": {
+      "status": 200,
+      "content_type": "text/plain; charset=utf-8",
+      "bytes": 436
     }
   },
   "launch_command": "bun tools/noble-wasm-unikernel/serve.mjs --port 8088"

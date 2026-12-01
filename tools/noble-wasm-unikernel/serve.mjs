@@ -21,6 +21,8 @@ const MIME_TYPES = {
   '.json': 'application/json; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
+  '.nssa': 'text/plain; charset=utf-8',
+  '.wat': 'text/plain; charset=utf-8',
 };
 
 export function startDevServer({ host = '127.0.0.1', port = 8088, rootDir = __dirname } = {}) {
@@ -84,9 +86,16 @@ if (import.meta.main) {
       const endpoints = [
         ['/', 'text/html'],
         ['/noble-vm.mjs', 'text/javascript'],
+        ['/nssa-to-wasm.mjs', 'text/javascript'],
         ['/protocols/resp.mjs', 'text/javascript'],
+        ['/noble-kernels.wasm', 'application/wasm'],
         ['/noble-resp.wasm', 'application/wasm'],
         ['/noble-http.wasm', 'application/wasm'],
+        ['/kernels/k1_resp_ctrl_scan.nssa', 'text/plain'],
+        ['/kernels/resp_index_lf.nssa', 'text/plain'],
+        ['/kernels/fnv1a_hash_u8.nssa', 'text/plain'],
+        ['/kernels/rfc1071_cksum_u8.nssa', 'text/plain'],
+        ['/kernels/bytes_eq.nssa', 'text/plain'],
       ];
       for (const [ep, expectedMime] of endpoints) {
         const res = await fetch(`${baseUrl}${ep}`);
@@ -102,10 +111,12 @@ if (import.meta.main) {
     }
   } else {
     console.log(`Noble Browser WASM Unikernel Console serving on ${baseUrl}`);
-    console.log(`  Console:    ${baseUrl}/`);
-    console.log(`  SDK:        ${baseUrl}/noble-vm.mjs`);
-    console.log(`  RESP2:      ${baseUrl}/protocols/resp.mjs`);
-    console.log(`  RESP Guest: ${baseUrl}/noble-resp.wasm`);
-    console.log(`  HTTP Guest: ${baseUrl}/noble-http.wasm`);
+    console.log(`  Console:        ${baseUrl}/`);
+    console.log(`  SDK:            ${baseUrl}/noble-vm.mjs`);
+    console.log(`  NSSA Compiler:  ${baseUrl}/nssa-to-wasm.mjs`);
+    console.log(`  Noble Kernels:  ${baseUrl}/noble-kernels.wasm (5 direct Noble-SSA kernels)`);
+    console.log(`  RESP2 Plugin:   ${baseUrl}/protocols/resp.mjs`);
+    console.log(`  RESP Guest:     ${baseUrl}/noble-resp.wasm`);
+    console.log(`  HTTP Guest:     ${baseUrl}/noble-http.wasm`);
   }
 }
