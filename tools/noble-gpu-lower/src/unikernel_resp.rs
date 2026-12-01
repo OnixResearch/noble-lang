@@ -1,0 +1,1621 @@
+//! GPU-HW-53B: Freestanding Zero-Alloc In-VM RESP2 Protocol Engine & KV Store.
+//!
+//! Exports freestanding C11 header (`UNIKERNEL_RESP_H`) and implementation (`UNIKERNEL_RESP_C`)
+//! targeting `-ffreestanding -nostdlib -mno-red-zone` with zero libc, zero `malloc`, and
+//! mandatory live invocation of Noble's `nanoda`-verified AVX-512BW `K1_resp_wire_ctrl_scan`
+//! kernel (checked against all 5 Noble call-contract preconditions on every RX chunk).
+
+/// Freestanding C11 integration header matching `@hw53-virtio-tcp`'s `noble_tcp_rx_cb` ABI.
+pub const UNIKERNEL_RESP_H: &str = r#"#ifndef NOBLE_UNIKERNEL_RESP_H
+#define NOBLE_UNIKERNEL_RESP_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef int64_t (*noble_k1_scan_fn)(const uint8_t *input, int64_t *out_stats, int64_t n);
+
+typedef struct {
+    uint64_t k1_calls;
+    uint64_t k1_ctrl_bytes;
+    uint64_t rx_bytes;
+    uint64_t cmds_served;
+    uint64_t live_keys;
+    uint64_t k1_precond_rejects;
+    uint64_t k1_fast_skips;
+    uint64_t slab_compactions;
+    uint64_t table_rehashes;
+} noble_resp_stats_t;
+
+/* Initializes static zero-alloc KV store & binds Noble's nanoda-verified K1 AVX-512 scanner! */
+void noble_resp_engine_init(noble_k1_scan_fn k1_verified_fn);
+
+/* Called by virtio-net TCP layer on every RX chunk for `conn_id` (0..7).
+ * First runs Noble's nanoda-verified AVX-512 K1 structural byte scanner over the live RX buffer
+ * (updating verified telemetry: total_rx_bytes, total_verified_ctrl_bytes, total_cmds_served),
+ * then parses partial/pipelined RESP2 frames and writes wire replies to `tx_buf`.
+ */
+size_t noble_resp_on_rx(
+    uint32_t conn_id,
+    const uint8_t *rx_buf,
+    size_t rx_len,
+    uint8_t *tx_buf,
+    size_t tx_cap,
+    int *out_close,
+    int *out_shutdown);
+
+/* Called when a TCP connection closes so its partial-frame buffer is cleanly reset. */
+void noble_resp_on_close(uint32_t conn_id);
+
+/* Copies a snapshot of live engine telemetry into `out_stats`. */
+void noble_resp_get_stats(noble_resp_stats_t *out_stats);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NOBLE_UNIKERNEL_RESP_H */
+"#;
+
+/// Freestanding zero-alloc C11 RESP2 protocol engine + static open-addressed FNV-1a KV store
+/// with semispace slab compaction and live `nanoda`-verified K1 structural-byte acceleration.
+pub const UNIKERNEL_RESP_C: &str = r##"#include "unikernel_resp.h"
+
+#if defined(__clang__)
+#define NOBLE_NO_BUILTIN __attribute__((no_builtin("memcpy", "memset", "memmove", "memcmp")))
+#elif defined(__GNUC__)
+#define NOBLE_NO_BUILTIN __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#else
+#define NOBLE_NO_BUILTIN
+#endif
+
+/* ============================================================================
+ * Static Memory Budget (~2.8 MB in .bss, 0 bytes in ELF file, 0 malloc)
+ * ============================================================================ */
+#define NOBLE_RESP_MAX_CONNS      8u
+#define NOBLE_RESP_CONN_RX_CAP    65536u
+#define NOBLE_RESP_MAX_ARGS       128u
+#define NOBLE_RESP_MAX_BULK_LEN   49152u
+
+#define NOBLE_KV_SLOTS            4096u
+#define NOBLE_KV_SLOT_MASK        (NOBLE_KV_SLOTS - 1u)
+#define NOBLE_KV_SEMISPACE_BYTES  (1024u * 1024u) /* 2 x 1 MB = 2 MB static slab */
+
+#define KV_SLOT_EMPTY             0u
+#define KV_SLOT_LIVE              1u
+#define KV_SLOT_TOMBSTONE         2u
+
+#define NOBLE_K1_MAX_LEN          (1ULL << 62)
+#define NOBLE_K1_STACK_GUARD      4096ULL
+
+typedef struct {
+    uint8_t rx_buf[NOBLE_RESP_CONN_RX_CAP];
+    size_t  rx_len;
+    uint8_t deferred_parse;
+    uint8_t pad[7];
+} noble_resp_conn_t;
+
+typedef struct {
+    uint64_t hash;
+    uint32_t key_off;
+    uint32_t key_len;
+    uint32_t val_off;
+    uint32_t val_len;
+    uint32_t val_cap;
+    uint8_t  state;
+    uint8_t  pad[3];
+} noble_kv_slot_t;
+
+typedef struct {
+    const uint8_t *ptr;
+    size_t         len;
+} noble_resp_arg_t;
+
+static noble_resp_conn_t  g_conns[NOBLE_RESP_MAX_CONNS];
+static noble_kv_slot_t    g_kv_table[NOBLE_KV_SLOTS];
+static noble_kv_slot_t    g_kv_rehash_tmp[NOBLE_KV_SLOTS];
+static uint8_t            g_kv_slabs[2][NOBLE_KV_SEMISPACE_BYTES];
+static uint8_t            g_active_space;
+static uint32_t           g_slab_used;
+static uint32_t           g_live_keys;
+static uint32_t           g_tombstones;
+
+static noble_resp_arg_t   g_parsed_args[NOBLE_RESP_MAX_ARGS];
+static uint8_t            g_info_scratch[1024];
+
+/* Dedicated static .bss output buffer for K1 (16 bytes >= 8 required, strictly disjoint from
+ * both conn->rx_buf and the live hardware stack arena). */
+static int64_t            g_k1_out_stats[2];
+static noble_k1_scan_fn   g_k1_fn;
+static noble_resp_stats_t g_stats;
+
+/* ============================================================================
+ * Freestanding Memory & String Primitives (zero libc dependencies)
+ * ============================================================================ */
+NOBLE_NO_BUILTIN
+static void resp_memcpy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0; i < n; i++) {
+        d[i] = s[i];
+    }
+}
+
+NOBLE_NO_BUILTIN
+static void resp_memmove(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    if (d == s || n == 0u) {
+        return;
+    }
+    if ((uintptr_t)d < (uintptr_t)s) {
+        for (size_t i = 0; i < n; i++) {
+            d[i] = s[i];
+        }
+    } else {
+        for (size_t i = n; i > 0u; i--) {
+            d[i - 1u] = s[i - 1u];
+        }
+    }
+}
+
+NOBLE_NO_BUILTIN
+static void resp_memset(void *dst, uint8_t val, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    for (size_t i = 0; i < n; i++) {
+        d[i] = val;
+    }
+}
+
+NOBLE_NO_BUILTIN
+static int resp_memcmp(const void *a, const void *b, size_t n) {
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    for (size_t i = 0; i < n; i++) {
+        if (pa[i] != pb[i]) {
+            return (pa[i] < pb[i]) ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
+static size_t resp_cstr_len(const char *s) {
+    size_t n = 0u;
+    while (s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+static uint8_t resp_ascii_upper(uint8_t c) {
+    if (c >= (uint8_t)'a' && c <= (uint8_t)'z') {
+        return (uint8_t)(c - (uint8_t)'a' + (uint8_t)'A');
+    }
+    return c;
+}
+
+static int resp_cmd_eq(const noble_resp_arg_t *arg, const char *upper_lit) {
+    size_t lit_len = resp_cstr_len(upper_lit);
+    if (arg->len != lit_len) {
+        return 0;
+    }
+    for (size_t i = 0; i < lit_len; i++) {
+        if (resp_ascii_upper(arg->ptr[i]) != (uint8_t)upper_lit[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static size_t resp_u64_digits(uint64_t v) {
+    size_t d = 1u;
+    while (v >= 10ULL) {
+        v /= 10ULL;
+        d++;
+    }
+    return d;
+}
+
+static size_t resp_fmt_u64(uint8_t *dst, uint64_t v) {
+    uint8_t rev[24];
+    size_t n = 0u;
+    if (v == 0ULL) {
+        dst[0] = (uint8_t)'0';
+        return 1u;
+    }
+    while (v > 0ULL) {
+        rev[n++] = (uint8_t)((uint8_t)'0' + (uint8_t)(v % 10ULL));
+        v /= 10ULL;
+    }
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = rev[n - 1u - i];
+    }
+    return n;
+}
+
+/* ============================================================================
+ * Verified K1 Call-Contract Precondition Gate (All 5 Noble Preconditions)
+ * ============================================================================ */
+static int noble_ranges_overlap_u64(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, uint64_t b_hi) {
+    if (a_lo == a_hi || b_lo == b_hi) {
+        return 0;
+    }
+    return (a_lo < b_hi) && (b_lo < a_hi);
+}
+
+__attribute__((noinline))
+static int noble_invoke_verified_k1(const uint8_t *buf, size_t len, int64_t *out_ctrl) {
+    if (g_k1_fn == (noble_k1_scan_fn)0) {
+        g_stats.k1_precond_rejects++;
+        return 0;
+    }
+
+    uint64_t n = (uint64_t)len;
+    /* Precondition 1: Exact u64 length scope n < 2^62 */
+    if (n >= NOBLE_K1_MAX_LEN) {
+        g_stats.k1_precond_rejects++;
+        return 0;
+    }
+
+    /* Precondition 2: Output buffer footprint >= 8 bytes */
+    const uint64_t out_bytes = (uint64_t)sizeof(g_k1_out_stats);
+    if (out_bytes < 8ULL) {
+        g_stats.k1_precond_rejects++;
+        return 0;
+    }
+
+    /* Precondition 3: Non-wrapping 64-bit address spans (input, out_stats, live %rsp arena) */
+    uint64_t live_rsp = 0ULL;
+#if defined(__x86_64__)
+    __asm__ volatile("mov %%rsp, %0" : "=r"(live_rsp));
+#else
+    volatile uint8_t stack_probe = 0u;
+    live_rsp = (uint64_t)(uintptr_t)&stack_probe;
+#endif
+    if (live_rsp < NOBLE_K1_STACK_GUARD) {
+        g_stats.k1_precond_rejects++;
+        return 0;
+    }
+    uint64_t stack_lo = live_rsp - NOBLE_K1_STACK_GUARD;
+    uint64_t stack_hi = live_rsp;
+
+    uint64_t in_lo = (uint64_t)(uintptr_t)buf;
+    uint64_t out_lo = (uint64_t)(uintptr_t)&g_k1_out_stats[0];
+    uint64_t in_hi = 0ULL;
+    uint64_t out_hi = 0ULL;
+    if (__builtin_add_overflow(in_lo, n, &in_hi) ||
+        __builtin_add_overflow(out_lo, out_bytes, &out_hi)) {
+        g_stats.k1_precond_rejects++;
+        return 0;
+    }
+
+    /* Precondition 4: Input/output buffer disjointness */
+    if (noble_ranges_overlap_u64(in_lo, in_hi, out_lo, out_hi)) {
+        g_stats.k1_precond_rejects++;
+        return 0;
+    }
+
+    /* Precondition 5: Live callee stack arena [rsp - stack_guard, rsp) disjoint from both buffers */
+    if (noble_ranges_overlap_u64(stack_lo, stack_hi, in_lo, in_hi) ||
+        noble_ranges_overlap_u64(stack_lo, stack_hi, out_lo, out_hi)) {
+        g_stats.k1_precond_rejects++;
+        return 0;
+    }
+
+    g_k1_out_stats[0] = 0;
+    g_k1_out_stats[1] = 0;
+    int64_t ctrl = g_k1_fn(buf, &g_k1_out_stats[0], (int64_t)n);
+
+    g_stats.k1_calls++;
+    g_stats.rx_bytes += n;
+    if (ctrl > 0) {
+        g_stats.k1_ctrl_bytes += (uint64_t)ctrl;
+    }
+    if (out_ctrl != (int64_t *)0) {
+        *out_ctrl = ctrl;
+    }
+    return 1;
+}
+
+/* ============================================================================
+ * Static Zero-Alloc Open-Addressed FNV-1a KV Store + Semispace Slab GC
+ * ============================================================================ */
+static uint64_t kv_fnv1a_64(const uint8_t *data, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void kv_compact_semispace(void) {
+    uint8_t next_space = (uint8_t)(g_active_space ^ 1u);
+    uint8_t *dst = g_kv_slabs[next_space];
+    const uint8_t *src = g_kv_slabs[g_active_space];
+    uint32_t new_used = 0u;
+
+    for (uint32_t i = 0u; i < NOBLE_KV_SLOTS; i++) {
+        if (g_kv_table[i].state == KV_SLOT_LIVE) {
+            uint32_t klen = g_kv_table[i].key_len;
+            uint32_t vlen = g_kv_table[i].val_len;
+            uint32_t new_koff = new_used;
+            resp_memcpy(dst + new_koff, src + g_kv_table[i].key_off, (size_t)klen);
+            new_used += klen;
+
+            uint32_t new_voff = new_used;
+            resp_memcpy(dst + new_voff, src + g_kv_table[i].val_off, (size_t)vlen);
+            new_used += vlen;
+
+            g_kv_table[i].key_off = new_koff;
+            g_kv_table[i].val_off = new_voff;
+            g_kv_table[i].val_cap = vlen;
+        }
+    }
+
+    g_active_space = next_space;
+    g_slab_used = new_used;
+    g_stats.slab_compactions++;
+}
+
+static void kv_rehash_purge_tombstones(void) {
+    resp_memset(g_kv_rehash_tmp, 0u, sizeof(g_kv_rehash_tmp));
+    for (uint32_t i = 0u; i < NOBLE_KV_SLOTS; i++) {
+        if (g_kv_table[i].state == KV_SLOT_LIVE) {
+            uint32_t idx = (uint32_t)(g_kv_table[i].hash & (uint64_t)NOBLE_KV_SLOT_MASK);
+            for (uint32_t p = 0u; p < NOBLE_KV_SLOTS; p++) {
+                uint32_t slot = (idx + p) & NOBLE_KV_SLOT_MASK;
+                if (g_kv_rehash_tmp[slot].state == KV_SLOT_EMPTY) {
+                    g_kv_rehash_tmp[slot] = g_kv_table[i];
+                    break;
+                }
+            }
+        }
+    }
+    resp_memcpy(g_kv_table, g_kv_rehash_tmp, sizeof(g_kv_table));
+    g_tombstones = 0u;
+    g_stats.table_rehashes++;
+}
+
+static int kv_slab_alloc(uint32_t need, uint32_t *out_off) {
+    if (need > NOBLE_KV_SEMISPACE_BYTES) {
+        return 0;
+    }
+    if (need > NOBLE_KV_SEMISPACE_BYTES - g_slab_used) {
+        kv_compact_semispace();
+        if (need > NOBLE_KV_SEMISPACE_BYTES - g_slab_used) {
+            return 0;
+        }
+    }
+    *out_off = g_slab_used;
+    g_slab_used += need;
+    return 1;
+}
+
+static int kv_find_slot(const uint8_t *key, size_t key_len, uint64_t hash, uint32_t *out_slot) {
+    const uint8_t *slab = g_kv_slabs[g_active_space];
+    uint32_t start = (uint32_t)(hash & (uint64_t)NOBLE_KV_SLOT_MASK);
+    for (uint32_t probe = 0u; probe < NOBLE_KV_SLOTS; probe++) {
+        uint32_t idx = (start + probe) & NOBLE_KV_SLOT_MASK;
+        uint8_t st = g_kv_table[idx].state;
+        if (st == KV_SLOT_EMPTY) {
+            return 0;
+        }
+        if (st == KV_SLOT_LIVE &&
+            g_kv_table[idx].hash == hash &&
+            (size_t)g_kv_table[idx].key_len == key_len &&
+            resp_memcmp(slab + g_kv_table[idx].key_off, key, key_len) == 0) {
+            *out_slot = idx;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Returns 1 on success, 0 on OOM / table full. */
+static int kv_set(const uint8_t *key, size_t key_len, const uint8_t *val, size_t val_len) {
+    if (key_len > NOBLE_KV_SEMISPACE_BYTES || val_len > NOBLE_KV_SEMISPACE_BYTES) {
+        return 0;
+    }
+    if ((uint64_t)key_len + (uint64_t)val_len > (uint64_t)NOBLE_KV_SEMISPACE_BYTES) {
+        return 0;
+    }
+
+    if ((g_live_keys + g_tombstones) >= ((NOBLE_KV_SLOTS * 3u) / 4u) && g_tombstones > 0u) {
+        kv_rehash_purge_tombstones();
+    }
+
+    uint64_t hash = kv_fnv1a_64(key, key_len);
+    uint32_t start = (uint32_t)(hash & (uint64_t)NOBLE_KV_SLOT_MASK);
+    uint32_t first_tomb = NOBLE_KV_SLOTS;
+    uint32_t target_slot = NOBLE_KV_SLOTS;
+    int found = 0;
+
+    for (uint32_t probe = 0u; probe < NOBLE_KV_SLOTS; probe++) {
+        uint32_t idx = (start + probe) & NOBLE_KV_SLOT_MASK;
+        uint8_t st = g_kv_table[idx].state;
+        if (st == KV_SLOT_EMPTY) {
+            target_slot = (first_tomb != NOBLE_KV_SLOTS) ? first_tomb : idx;
+            break;
+        }
+        if (st == KV_SLOT_TOMBSTONE) {
+            if (first_tomb == NOBLE_KV_SLOTS) {
+                first_tomb = idx;
+            }
+            continue;
+        }
+        if (g_kv_table[idx].hash == hash &&
+            (size_t)g_kv_table[idx].key_len == key_len &&
+            resp_memcmp(g_kv_slabs[g_active_space] + g_kv_table[idx].key_off, key, key_len) == 0) {
+            target_slot = idx;
+            found = 1;
+            break;
+        }
+    }
+
+    if (found) {
+        /* Fast path: overwrite in place if new value fits existing capacity. */
+        if ((uint32_t)val_len <= g_kv_table[target_slot].val_cap) {
+            resp_memcpy(g_kv_slabs[g_active_space] + g_kv_table[target_slot].val_off, val, val_len);
+            g_kv_table[target_slot].val_len = (uint32_t)val_len;
+            return 1;
+        }
+        /* Reclaim old value space during compaction if needed by zeroing old val_len first
+         * (key stays live & valid in slab; compaction skips old value bytes cleanly). */
+        uint32_t saved_val_off = g_kv_table[target_slot].val_off;
+        uint32_t saved_val_len = g_kv_table[target_slot].val_len;
+        uint32_t saved_val_cap = g_kv_table[target_slot].val_cap;
+        g_kv_table[target_slot].val_len = 0u;
+        g_kv_table[target_slot].val_cap = 0u;
+
+        uint32_t new_voff = 0u;
+        if (!kv_slab_alloc((uint32_t)val_len, &new_voff)) {
+            /* Note: if compaction ran, old value was dropped only on OOM; restore safely only
+             * if compaction did not run. Because val_len > available free space even after
+             * full compaction, restore old metadata only when unchanged. */
+            if (g_kv_table[target_slot].val_off == saved_val_off) {
+                g_kv_table[target_slot].val_len = saved_val_len;
+                g_kv_table[target_slot].val_cap = saved_val_cap;
+            }
+            return 0;
+        }
+        resp_memcpy(g_kv_slabs[g_active_space] + new_voff, val, val_len);
+        g_kv_table[target_slot].val_off = new_voff;
+        g_kv_table[target_slot].val_len = (uint32_t)val_len;
+        g_kv_table[target_slot].val_cap = (uint32_t)val_len;
+        return 1;
+    }
+
+    if (target_slot == NOBLE_KV_SLOTS) {
+        if (first_tomb != NOBLE_KV_SLOTS) {
+            target_slot = first_tomb;
+        } else {
+            return 0;
+        }
+    }
+    /* Keep at least 1 empty slot so linear probing always terminates cleanly. */
+    if (g_live_keys >= NOBLE_KV_SLOTS - 1u) {
+        return 0;
+    }
+
+    uint32_t total_need = (uint32_t)key_len + (uint32_t)val_len;
+    uint32_t base_off = 0u;
+    if (!kv_slab_alloc(total_need, &base_off)) {
+        return 0;
+    }
+
+    uint8_t *slab = g_kv_slabs[g_active_space];
+    resp_memcpy(slab + base_off, key, key_len);
+    resp_memcpy(slab + base_off + (uint32_t)key_len, val, val_len);
+
+    if (g_kv_table[target_slot].state == KV_SLOT_TOMBSTONE && g_tombstones > 0u) {
+        g_tombstones--;
+    }
+    g_kv_table[target_slot].hash = hash;
+    g_kv_table[target_slot].key_off = base_off;
+    g_kv_table[target_slot].key_len = (uint32_t)key_len;
+    g_kv_table[target_slot].val_off = base_off + (uint32_t)key_len;
+    g_kv_table[target_slot].val_len = (uint32_t)val_len;
+    g_kv_table[target_slot].val_cap = (uint32_t)val_len;
+    g_kv_table[target_slot].state = KV_SLOT_LIVE;
+
+    g_live_keys++;
+    g_stats.live_keys = (uint64_t)g_live_keys;
+    return 1;
+}
+
+static int kv_get(const uint8_t *key, size_t key_len, const uint8_t **out_val, size_t *out_len) {
+    uint64_t hash = kv_fnv1a_64(key, key_len);
+    uint32_t slot = 0u;
+    if (!kv_find_slot(key, key_len, hash, &slot)) {
+        return 0;
+    }
+    *out_val = g_kv_slabs[g_active_space] + g_kv_table[slot].val_off;
+    *out_len = (size_t)g_kv_table[slot].val_len;
+    return 1;
+}
+
+static int kv_del(const uint8_t *key, size_t key_len) {
+    uint64_t hash = kv_fnv1a_64(key, key_len);
+    uint32_t slot = 0u;
+    if (!kv_find_slot(key, key_len, hash, &slot)) {
+        return 0;
+    }
+    g_kv_table[slot].state = KV_SLOT_TOMBSTONE;
+    g_kv_table[slot].key_len = 0u;
+    g_kv_table[slot].val_len = 0u;
+    g_kv_table[slot].val_cap = 0u;
+    if (g_live_keys > 0u) {
+        g_live_keys--;
+    }
+    g_tombstones++;
+    g_stats.live_keys = (uint64_t)g_live_keys;
+    return 1;
+}
+
+/* ============================================================================
+ * RESP2 Wire Writers (zero libc, strict bounds checking)
+ * ============================================================================ */
+typedef struct {
+    uint8_t *buf;
+    size_t   cap;
+    size_t   len;
+} resp_writer_t;
+
+static int rw_write_raw(resp_writer_t *w, const void *src, size_t n) {
+    if (n > w->cap - w->len) {
+        return 0;
+    }
+    resp_memcpy(w->buf + w->len, src, n);
+    w->len += n;
+    return 1;
+}
+
+static int rw_write_cstr(resp_writer_t *w, const char *s) {
+    return rw_write_raw(w, s, resp_cstr_len(s));
+}
+
+static int rw_write_u64(resp_writer_t *w, uint64_t v) {
+    uint8_t tmp[24];
+    size_t n = resp_fmt_u64(tmp, v);
+    return rw_write_raw(w, tmp, n);
+}
+
+static size_t resp_bulk_wire_len(size_t payload_len) {
+    return 1u + resp_u64_digits((uint64_t)payload_len) + 2u + payload_len + 2u;
+}
+
+static int rw_write_bulk(resp_writer_t *w, const uint8_t *data, size_t len) {
+    size_t needed = resp_bulk_wire_len(len);
+    if (needed > w->cap - w->len) {
+        return 0;
+    }
+    w->buf[w->len++] = (uint8_t)'$';
+    w->len += resp_fmt_u64(w->buf + w->len, (uint64_t)len);
+    w->buf[w->len++] = (uint8_t)'\r';
+    w->buf[w->len++] = (uint8_t)'\n';
+    if (len > 0u) {
+        resp_memcpy(w->buf + w->len, data, len);
+        w->len += len;
+    }
+    w->buf[w->len++] = (uint8_t)'\r';
+    w->buf[w->len++] = (uint8_t)'\n';
+    return 1;
+}
+
+static int rw_write_nil(resp_writer_t *w) {
+    return rw_write_raw(w, "$-1\r\n", 5u);
+}
+
+static int rw_write_int(resp_writer_t *w, uint64_t v) {
+    size_t needed = 1u + resp_u64_digits(v) + 2u;
+    if (needed > w->cap - w->len) {
+        return 0;
+    }
+    w->buf[w->len++] = (uint8_t)':';
+    w->len += resp_fmt_u64(w->buf + w->len, v);
+    w->buf[w->len++] = (uint8_t)'\r';
+    w->buf[w->len++] = (uint8_t)'\n';
+    return 1;
+}
+
+static size_t build_info_payload(uint8_t *out, size_t cap) {
+    resp_writer_t w;
+    w.buf = out;
+    w.cap = cap;
+    w.len = 0u;
+
+    (void)rw_write_cstr(&w, "# Noble Unikernel\r\n");
+    (void)rw_write_cstr(&w, "noble_unikernel:pvh_x86_64\r\n");
+    (void)rw_write_cstr(&w, "verified_kernel:nanoda_avx512_k1\r\n");
+    (void)rw_write_cstr(&w, "k1_calls:");
+    (void)rw_write_u64(&w, g_stats.k1_calls);
+    (void)rw_write_cstr(&w, "\r\nk1_ctrl_bytes:");
+    (void)rw_write_u64(&w, g_stats.k1_ctrl_bytes);
+    (void)rw_write_cstr(&w, "\r\nnoble_verified_k1_calls:");
+    (void)rw_write_u64(&w, g_stats.k1_calls);
+    (void)rw_write_cstr(&w, "\r\nnoble_verified_ctrl_bytes:");
+    (void)rw_write_u64(&w, g_stats.k1_ctrl_bytes);
+    (void)rw_write_cstr(&w, "\r\nnoble_verified_rx_bytes:");
+    (void)rw_write_u64(&w, g_stats.rx_bytes);
+    (void)rw_write_cstr(&w, "\r\ncmds_served:");
+    (void)rw_write_u64(&w, g_stats.cmds_served);
+    (void)rw_write_cstr(&w, "\r\nlive_keys:");
+    (void)rw_write_u64(&w, g_stats.live_keys);
+    (void)rw_write_cstr(&w, "\r\nk1_fast_skips:");
+    (void)rw_write_u64(&w, g_stats.k1_fast_skips);
+    (void)rw_write_cstr(&w, "\r\nk1_precond_rejects:");
+    (void)rw_write_u64(&w, g_stats.k1_precond_rejects);
+    (void)rw_write_cstr(&w, "\r\n");
+    return w.len;
+}
+
+/* ============================================================================
+ * RESP2 Frame Parser (Multi-Bulk Array + Inline Fallback)
+ * Returns: 1 = complete frame parsed, 0 = incomplete (need more bytes), -1 = protocol error
+ * ============================================================================ */
+static int resp_find_crlf(const uint8_t *buf, size_t len, size_t start, size_t *out_cr) {
+    for (size_t i = start; i + 1u < len; i++) {
+        if (buf[i] == (uint8_t)'\r' && buf[i + 1u] == (uint8_t)'\n') {
+            *out_cr = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int resp_parse_dec_u64(const uint8_t *buf, size_t start, size_t end, uint64_t *out_val) {
+    if (start >= end) {
+        return 0;
+    }
+    uint64_t v = 0ULL;
+    for (size_t i = start; i < end; i++) {
+        uint8_t c = buf[i];
+        if (c < (uint8_t)'0' || c > (uint8_t)'9') {
+            return 0;
+        }
+        uint64_t d = (uint64_t)(c - (uint8_t)'0');
+        if (v > (UINT64_MAX - d) / 10ULL) {
+            return 0;
+        }
+        v = v * 10ULL + d;
+    }
+    *out_val = v;
+    return 1;
+}
+
+static int resp_parse_frame(
+    const uint8_t *buf,
+    size_t len,
+    size_t *out_consumed,
+    uint32_t *out_argc) {
+    if (len == 0u) {
+        return 0;
+    }
+
+    if (buf[0] == (uint8_t)'*') {
+        size_t cr = 0u;
+        if (!resp_find_crlf(buf, len, 1u, &cr)) {
+            if (len >= 64u) {
+                return -1;
+            }
+            return 0;
+        }
+        /* Handle null array *-1\r\n cleanly as empty no-op frame */
+        if (cr == 3u && buf[1] == (uint8_t)'-' && buf[2] == (uint8_t)'1') {
+            *out_consumed = cr + 2u;
+            *out_argc = 0u;
+            return 1;
+        }
+        uint64_t argc64 = 0ULL;
+        if (!resp_parse_dec_u64(buf, 1u, cr, &argc64)) {
+            return -1;
+        }
+        if (argc64 > (uint64_t)NOBLE_RESP_MAX_ARGS) {
+            return -1;
+        }
+        uint32_t argc = (uint32_t)argc64;
+        size_t pos = cr + 2u;
+
+        for (uint32_t i = 0u; i < argc; i++) {
+            if (pos >= len) {
+                return 0;
+            }
+            if (buf[pos] != (uint8_t)'$') {
+                return -1;
+            }
+            size_t bcr = 0u;
+            if (!resp_find_crlf(buf, len, pos + 1u, &bcr)) {
+                if (len - pos >= 64u) {
+                    return -1;
+                }
+                return 0;
+            }
+            uint64_t blen64 = 0ULL;
+            if (!resp_parse_dec_u64(buf, pos + 1u, bcr, &blen64)) {
+                return -1;
+            }
+            if (blen64 > (uint64_t)NOBLE_RESP_MAX_BULK_LEN) {
+                return -1;
+            }
+            size_t blen = (size_t)blen64;
+            size_t data_start = bcr + 2u;
+            if (data_start > len || blen + 2u > len - data_start) {
+                return 0;
+            }
+            if (buf[data_start + blen] != (uint8_t)'\r' ||
+                buf[data_start + blen + 1u] != (uint8_t)'\n') {
+                return -1;
+            }
+            g_parsed_args[i].ptr = buf + data_start;
+            g_parsed_args[i].len = blen;
+            pos = data_start + blen + 2u;
+        }
+
+        *out_consumed = pos;
+        *out_argc = argc;
+        return 1;
+    }
+
+    /* Inline command fallback (e.g., `PING\r\n` from nc / telnet) */
+    size_t lf = 0u;
+    int found_lf = 0;
+    for (size_t i = 0u; i < len; i++) {
+        if (buf[i] == (uint8_t)'\n') {
+            lf = i;
+            found_lf = 1;
+            break;
+        }
+    }
+    if (!found_lf) {
+        if (len >= NOBLE_RESP_CONN_RX_CAP) {
+            return -1;
+        }
+        return 0;
+    }
+
+    size_t line_end = lf;
+    if (line_end > 0u && buf[line_end - 1u] == (uint8_t)'\r') {
+        line_end--;
+    }
+
+    uint32_t argc = 0u;
+    size_t pos = 0u;
+    while (pos < line_end) {
+        while (pos < line_end && (buf[pos] == (uint8_t)' ' || buf[pos] == (uint8_t)'\t')) {
+            pos++;
+        }
+        if (pos >= line_end) {
+            break;
+        }
+        size_t tok_start = pos;
+        while (pos < line_end && buf[pos] != (uint8_t)' ' && buf[pos] != (uint8_t)'\t') {
+            pos++;
+        }
+        if (argc >= NOBLE_RESP_MAX_ARGS) {
+            return -1;
+        }
+        g_parsed_args[argc].ptr = buf + tok_start;
+        g_parsed_args[argc].len = pos - tok_start;
+        argc++;
+    }
+
+    *out_consumed = lf + 1u;
+    *out_argc = argc;
+    return 1;
+}
+
+/* ============================================================================
+ * Command Execution Dispatcher
+ * Returns: 1 = executed & reply written, 0 = tx_buf insufficient (defer frame)
+ * ============================================================================ */
+static int resp_dispatch_cmd(
+    uint32_t argc,
+    resp_writer_t *w,
+    int *out_close,
+    int *out_shutdown) {
+    if (argc == 0u) {
+        return 1;
+    }
+
+    const noble_resp_arg_t *cmd = &g_parsed_args[0];
+    size_t saved_tx_len = w->len;
+
+    if (resp_cmd_eq(cmd, "PING")) {
+        int ok = 0;
+        if (argc == 1u) {
+            ok = rw_write_raw(w, "+PONG\r\n", 7u);
+        } else {
+            ok = rw_write_bulk(w, g_parsed_args[1].ptr, g_parsed_args[1].len);
+        }
+        if (!ok) {
+            w->len = saved_tx_len;
+            return 0;
+        }
+        g_stats.cmds_served++;
+        return 1;
+    }
+
+    if (resp_cmd_eq(cmd, "ECHO")) {
+        int ok = 0;
+        if (argc == 2u) {
+            ok = rw_write_bulk(w, g_parsed_args[1].ptr, g_parsed_args[1].len);
+        } else {
+            ok = rw_write_cstr(w, "-ERR wrong number of arguments for 'echo' command\r\n");
+        }
+        if (!ok) {
+            w->len = saved_tx_len;
+            return 0;
+        }
+        g_stats.cmds_served++;
+        return 1;
+    }
+
+    if (resp_cmd_eq(cmd, "SET")) {
+        if (argc < 3u) {
+            if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'set' command\r\n")) {
+                w->len = saved_tx_len;
+                return 0;
+            }
+            g_stats.cmds_served++;
+            return 1;
+        }
+        /* Ensure reply fits BEFORE mutating KV store. */
+        if (w->cap - w->len < 32u) {
+            return 0;
+        }
+        if (kv_set(g_parsed_args[1].ptr, g_parsed_args[1].len,
+                   g_parsed_args[2].ptr, g_parsed_args[2].len)) {
+            (void)rw_write_raw(w, "+OK\r\n", 5u);
+        } else {
+            (void)rw_write_cstr(w, "-ERR OOM kv slab full\r\n");
+        }
+        g_stats.cmds_served++;
+        return 1;
+    }
+
+    if (resp_cmd_eq(cmd, "GET")) {
+        if (argc != 2u) {
+            if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'get' command\r\n")) {
+                w->len = saved_tx_len;
+                return 0;
+            }
+            g_stats.cmds_served++;
+            return 1;
+        }
+        const uint8_t *val = (const uint8_t *)0;
+        size_t vlen = 0u;
+        int ok = 0;
+        if (kv_get(g_parsed_args[1].ptr, g_parsed_args[1].len, &val, &vlen)) {
+            ok = rw_write_bulk(w, val, vlen);
+        } else {
+            ok = rw_write_nil(w);
+        }
+        if (!ok) {
+            w->len = saved_tx_len;
+            return 0;
+        }
+        g_stats.cmds_served++;
+        return 1;
+    }
+
+    if (resp_cmd_eq(cmd, "DEL")) {
+        if (argc < 2u) {
+            if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'del' command\r\n")) {
+                w->len = saved_tx_len;
+                return 0;
+            }
+            g_stats.cmds_served++;
+            return 1;
+        }
+        if (w->cap - w->len < 32u) {
+            return 0;
+        }
+        uint64_t deleted = 0ULL;
+        for (uint32_t i = 1u; i < argc; i++) {
+            if (kv_del(g_parsed_args[i].ptr, g_parsed_args[i].len)) {
+                deleted++;
+            }
+        }
+        (void)rw_write_int(w, deleted);
+        g_stats.cmds_served++;
+        return 1;
+    }
+
+    if (resp_cmd_eq(cmd, "MGET")) {
+        if (argc < 2u) {
+            if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'mget' command\r\n")) {
+                w->len = saved_tx_len;
+                return 0;
+            }
+            g_stats.cmds_served++;
+            return 1;
+        }
+        uint64_t nkeys = (uint64_t)(argc - 1u);
+        size_t hdr_need = 1u + resp_u64_digits(nkeys) + 2u;
+        if (hdr_need > w->cap - w->len) {
+            return 0;
+        }
+        w->buf[w->len++] = (uint8_t)'*';
+        w->len += resp_fmt_u64(w->buf + w->len, nkeys);
+        w->buf[w->len++] = (uint8_t)'\r';
+        w->buf[w->len++] = (uint8_t)'\n';
+
+        for (uint32_t i = 1u; i < argc; i++) {
+            const uint8_t *val = (const uint8_t *)0;
+            size_t vlen = 0u;
+            int ok = 0;
+            if (kv_get(g_parsed_args[i].ptr, g_parsed_args[i].len, &val, &vlen)) {
+                ok = rw_write_bulk(w, val, vlen);
+            } else {
+                ok = rw_write_nil(w);
+            }
+            if (!ok) {
+                w->len = saved_tx_len;
+                return 0;
+            }
+        }
+        g_stats.cmds_served++;
+        return 1;
+    }
+
+    if (resp_cmd_eq(cmd, "DBSIZE")) {
+        if (!rw_write_int(w, (uint64_t)g_live_keys)) {
+            w->len = saved_tx_len;
+            return 0;
+        }
+        g_stats.cmds_served++;
+        return 1;
+    }
+
+    if (resp_cmd_eq(cmd, "INFO")) {
+        g_stats.cmds_served++;
+        size_t info_len = build_info_payload(g_info_scratch, sizeof(g_info_scratch));
+        if (!rw_write_bulk(w, g_info_scratch, info_len)) {
+            g_stats.cmds_served--;
+            w->len = saved_tx_len;
+            return 0;
+        }
+        return 1;
+    }
+
+    if (resp_cmd_eq(cmd, "QUIT")) {
+        if (!rw_write_raw(w, "+OK\r\n", 5u)) {
+            w->len = saved_tx_len;
+            return 0;
+        }
+        g_stats.cmds_served++;
+        if (out_close != (int *)0) {
+            *out_close = 1;
+        }
+        return 1;
+    }
+
+    if (resp_cmd_eq(cmd, "SHUTDOWN")) {
+        if (!rw_write_raw(w, "+OK\r\n", 5u)) {
+            w->len = saved_tx_len;
+            return 0;
+        }
+        g_stats.cmds_served++;
+        if (out_shutdown != (int *)0) {
+            *out_shutdown = 1;
+        }
+        return 1;
+    }
+
+    if (!rw_write_cstr(w, "-ERR unknown command\r\n")) {
+        w->len = saved_tx_len;
+        return 0;
+    }
+    g_stats.cmds_served++;
+    return 1;
+}
+
+/* ============================================================================
+ * Public API Implementation
+ * ============================================================================ */
+void noble_resp_engine_init(noble_k1_scan_fn k1_verified_fn) {
+    resp_memset(g_conns, 0u, sizeof(g_conns));
+    resp_memset(g_kv_table, 0u, sizeof(g_kv_table));
+    g_active_space = 0u;
+    g_slab_used = 0u;
+    g_live_keys = 0u;
+    g_tombstones = 0u;
+    g_k1_out_stats[0] = 0;
+    g_k1_out_stats[1] = 0;
+    g_k1_fn = k1_verified_fn;
+    resp_memset(&g_stats, 0u, sizeof(g_stats));
+}
+
+void noble_resp_on_close(uint32_t conn_id) {
+    if (conn_id >= NOBLE_RESP_MAX_CONNS) {
+        return;
+    }
+    g_conns[conn_id].rx_len = 0u;
+    g_conns[conn_id].deferred_parse = 0u;
+}
+
+void noble_resp_get_stats(noble_resp_stats_t *out_stats) {
+    if (out_stats != (noble_resp_stats_t *)0) {
+        *out_stats = g_stats;
+    }
+}
+
+size_t noble_resp_on_rx(
+    uint32_t conn_id,
+    const uint8_t *rx_buf,
+    size_t rx_len,
+    uint8_t *tx_buf,
+    size_t tx_cap,
+    int *out_close,
+    int *out_shutdown) {
+    if (out_close != (int *)0) {
+        *out_close = 0;
+    }
+    if (out_shutdown != (int *)0) {
+        *out_shutdown = 0;
+    }
+    if (conn_id >= NOBLE_RESP_MAX_CONNS) {
+        if (out_close != (int *)0) {
+            *out_close = 1;
+        }
+        return 0u;
+    }
+
+    noble_resp_conn_t *conn = &g_conns[conn_id];
+    resp_writer_t writer;
+    writer.buf = tx_buf;
+    writer.cap = tx_cap;
+    writer.len = 0u;
+
+    size_t rx_off = 0u;
+    int close_req = 0;
+    int shutdown_req = 0;
+
+    while (rx_off < rx_len || (conn->deferred_parse != 0u && conn->rx_len > 0u)) {
+        size_t space = NOBLE_RESP_CONN_RX_CAP - conn->rx_len;
+        int k1_ran = 0;
+        int64_t ctrl_stat = -1;
+
+        if (rx_off < rx_len && rx_buf != (const uint8_t *)0) {
+            if (space == 0u) {
+                (void)rw_write_cstr(&writer, "-ERR frame too large\r\n");
+                conn->rx_len = 0u;
+                conn->deferred_parse = 0u;
+                close_req = 1;
+                break;
+            }
+            size_t take = rx_len - rx_off;
+            if (take > space) {
+                take = space;
+            }
+            size_t old_len = conn->rx_len;
+            resp_memcpy(conn->rx_buf + old_len, rx_buf + rx_off, take);
+            conn->rx_len = old_len + take;
+            rx_off += take;
+
+            /* Invoke Noble's nanoda-verified AVX-512 K1 structural scanner over the
+             * static .bss slice (checking all 5 Noble preconditions first). */
+            k1_ran = noble_invoke_verified_k1(conn->rx_buf + old_len, take, &ctrl_stat);
+        }
+
+        /* Verified fast-path skip: if all prior frames were drained and K1 proved 0 structural
+         * or CRLF bytes in the new chunk, no complete RESP2 frame can exist yet. */
+        if (conn->deferred_parse == 0u && k1_ran && ctrl_stat == 0) {
+            g_stats.k1_fast_skips++;
+            if (conn->rx_len >= NOBLE_RESP_CONN_RX_CAP) {
+                (void)rw_write_cstr(&writer, "-ERR frame too large\r\n");
+                conn->rx_len = 0u;
+                close_req = 1;
+                break;
+            }
+            continue;
+        }
+
+        conn->deferred_parse = 0u;
+        size_t cursor = 0u;
+        int tx_full_pause = 0;
+
+        while (cursor < conn->rx_len) {
+            size_t consumed = 0u;
+            uint32_t argc = 0u;
+            int pr = resp_parse_frame(conn->rx_buf + cursor, conn->rx_len - cursor, &consumed, &argc);
+            if (pr == 0) {
+                break; /* Incomplete frame: retain tail bytes in conn->rx_buf */
+            }
+            if (pr < 0) {
+                (void)rw_write_cstr(&writer, "-ERR protocol error\r\n");
+                cursor = conn->rx_len;
+                close_req = 1;
+                break;
+            }
+
+            int c_close = 0;
+            int c_shut = 0;
+            if (!resp_dispatch_cmd(argc, &writer, &c_close, &c_shut)) {
+                if (writer.len == 0u) {
+                    /* Single reply exceeds entire tx_cap: fail closed cleanly */
+                    (void)rw_write_cstr(&writer, "-ERR reply too large\r\n");
+                    cursor += consumed;
+                    close_req = 1;
+                    break;
+                }
+                conn->deferred_parse = 1u;
+                tx_full_pause = 1;
+                break;
+            }
+
+            cursor += consumed;
+            if (c_shut) {
+                shutdown_req = 1;
+                break;
+            }
+            if (c_close) {
+                close_req = 1;
+                break;
+            }
+        }
+
+        if (cursor > 0u) {
+            size_t rem = conn->rx_len - cursor;
+            if (rem > 0u) {
+                resp_memmove(conn->rx_buf, conn->rx_buf + cursor, rem);
+            }
+            conn->rx_len = rem;
+        }
+
+        if (close_req || shutdown_req || tx_full_pause) {
+            break;
+        }
+    }
+
+    if (close_req && out_close != (int *)0) {
+        *out_close = 1;
+    }
+    if (shutdown_req && out_shutdown != (int *)0) {
+        *out_shutdown = 1;
+    }
+    return writer.len;
+}
+"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn find_clang() -> String {
+        if let Ok(p) = std::env::var("NOBLE_CLANG_BIN") {
+            if !p.is_empty() {
+                return p;
+            }
+        }
+        let pinned = "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+        if PathBuf::from(pinned).exists() {
+            return pinned.to_string();
+        }
+        "clang".to_string()
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "noble-unikernel-resp-test-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn resp_sources_are_freestanding_and_match_abi() {
+        assert!(UNIKERNEL_RESP_H.contains("typedef int64_t (*noble_k1_scan_fn)"));
+        assert!(UNIKERNEL_RESP_H.contains("void noble_resp_engine_init(noble_k1_scan_fn k1_verified_fn);"));
+        assert!(UNIKERNEL_RESP_H.contains("size_t noble_resp_on_rx("));
+        assert!(UNIKERNEL_RESP_H.contains("void noble_resp_on_close(uint32_t conn_id);"));
+
+        for forbidden in [
+            "<stdlib.h>",
+            "<stdio.h>",
+            "<string.h>",
+            "malloc(",
+            "calloc(",
+            "realloc(",
+            "free(",
+        ] {
+            assert!(
+                !UNIKERNEL_RESP_C.contains(forbidden),
+                "freestanding C source must not contain `{forbidden}`"
+            );
+        }
+    }
+
+    #[test]
+    fn resp_c_compiles_freestanding_zero_warnings_and_zero_undefs() {
+        let dir = temp_test_dir("freestanding");
+        let h_path = dir.join("unikernel_resp.h");
+        let c_path = dir.join("unikernel_resp.c");
+        let o_path = dir.join("unikernel_resp.o");
+
+        fs::write(&h_path, UNIKERNEL_RESP_H).expect("write header");
+        fs::write(&c_path, UNIKERNEL_RESP_C).expect("write source");
+
+        let clang = find_clang();
+        let out = Command::new(&clang)
+            .args([
+                "-std=c11",
+                "-ffreestanding",
+                "-nostdlib",
+                "-mno-red-zone",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-O2",
+                "-c",
+                c_path.to_str().unwrap(),
+                "-o",
+                o_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("spawn clang");
+        assert!(
+            out.status.success(),
+            "clang freestanding compile failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "expected zero warnings, got stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Verify zero undefined external symbols (no implicit libc memcpy/memset/memmove calls!).
+        let llvm_nm = "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin/llvm-nm";
+        let nm_bin = if PathBuf::from(llvm_nm).exists() {
+            llvm_nm
+        } else {
+            "nm"
+        };
+        let nm_out = Command::new(nm_bin)
+            .args(["-u", o_path.to_str().unwrap()])
+            .output()
+            .expect("spawn nm");
+        assert!(nm_out.status.success(), "nm -u failed");
+        let undefs = String::from_utf8_lossy(&nm_out.stdout);
+        assert!(
+            undefs.trim().is_empty(),
+            "freestanding object must have ZERO undefined external symbols, found:\n{undefs}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resp_c_host_unit_harness_passes_all_commands_trickle_pipeline_and_gc() {
+        let dir = temp_test_dir("harness");
+        let h_path = dir.join("unikernel_resp.h");
+        let c_path = dir.join("unikernel_resp.c");
+        let o_path = dir.join("unikernel_resp.o");
+        let test_c = dir.join("test_resp.c");
+        let test_bin = dir.join("test_resp");
+
+        fs::write(&h_path, UNIKERNEL_RESP_H).expect("write header");
+        fs::write(&c_path, UNIKERNEL_RESP_C).expect("write source");
+
+        let harness = r#"
+#include "unikernel_resp.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Exact K1_resp_wire_ctrl_scan reference oracle: {$, +, :, -, *, \r, \n} */
+static int64_t mock_k1_scan(const uint8_t *input, int64_t *out_stats, int64_t n) {
+    int64_t cnt = 0;
+    for (int64_t i = 0; i < n; i++) {
+        uint8_t b = input[i];
+        if (b == 36 || b == 43 || b == 58 || b == 45 || b == 42 || b == 13 || b == 10) {
+            cnt++;
+        }
+    }
+    out_stats[0] = cnt;
+    return cnt;
+}
+
+static uint8_t g_tx[262144];
+static uint8_t g_rx[262144];
+
+static size_t send_cstr(uint32_t cid, const char *s, int *out_close, int *out_shut) {
+    return noble_resp_on_rx(cid, (const uint8_t *)s, strlen(s), g_tx, sizeof(g_tx), out_close, out_shut);
+}
+
+int main(void) {
+    noble_resp_engine_init(mock_k1_scan);
+
+    int cl = 0, sh = 0;
+    size_t n = 0;
+
+    /* 1. PING, PING msg, inline PING, case-insensitive pInG */
+    n = send_cstr(0, "*1\r\n$4\r\nPING\r\n", &cl, &sh);
+    assert(n == 7 && memcmp(g_tx, "+PONG\r\n", 7) == 0 && cl == 0 && sh == 0);
+
+    n = send_cstr(0, "*2\r\n$4\r\npInG\r\n$11\r\nhello noble\r\n", &cl, &sh);
+    assert(n == 18 && memcmp(g_tx, "$11\r\nhello noble\r\n", 18) == 0);
+
+    n = send_cstr(0, "PING\r\n", &cl, &sh);
+    assert(n == 7 && memcmp(g_tx, "+PONG\r\n", 7) == 0);
+
+    /* 2. ECHO with embedded NUL byte */
+    const uint8_t echo_cmd[] = "*2\r\n$4\r\nECHO\r\n$11\r\nbinary\0data\r\n";
+    n = noble_resp_on_rx(0, echo_cmd, sizeof(echo_cmd) - 1, g_tx, sizeof(g_tx), &cl, &sh);
+    const uint8_t echo_exp[] = "$11\r\nbinary\0data\r\n";
+    assert(n == sizeof(echo_exp) - 1 && memcmp(g_tx, echo_exp, n) == 0);
+
+    /* 3. SET / GET / overwrite / missing / binary 4 KB value */
+    n = send_cstr(0, "*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n", &cl, &sh);
+    assert(n == 5 && memcmp(g_tx, "+OK\r\n", 5) == 0);
+
+    n = send_cstr(0, "*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n", &cl, &sh);
+    assert(n == 9 && memcmp(g_tx, "$3\r\nbar\r\n", 9) == 0);
+
+    n = send_cstr(0, "*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$9\r\nbar_v2_ok\r\n", &cl, &sh);
+    assert(n == 5 && memcmp(g_tx, "+OK\r\n", 5) == 0);
+
+    n = send_cstr(0, "*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n", &cl, &sh);
+    assert(n == 15 && memcmp(g_tx, "$9\r\nbar_v2_ok\r\n", 15) == 0);
+
+    n = send_cstr(0, "*2\r\n$3\r\nGET\r\n$7\r\nmissing\r\n", &cl, &sh);
+    assert(n == 5 && memcmp(g_tx, "$-1\r\n", 5) == 0);
+
+    /* 4 KB binary value containing 0x00, \r, \n, $, * */
+    uint8_t bin4k[4096];
+    for (size_t i = 0; i < 4096; i++) bin4k[i] = (uint8_t)(i & 0xFF);
+    size_t off = (size_t)snprintf((char *)g_rx, sizeof(g_rx), "*3\r\n$3\r\nSET\r\n$5\r\nbin4k\r\n$4096\r\n");
+    memcpy(g_rx + off, bin4k, 4096);
+    off += 4096;
+    g_rx[off++] = '\r';
+    g_rx[off++] = '\n';
+    n = noble_resp_on_rx(0, g_rx, off, g_tx, sizeof(g_tx), &cl, &sh);
+    assert(n == 5 && memcmp(g_tx, "+OK\r\n", 5) == 0);
+
+    n = send_cstr(0, "*2\r\n$3\r\nGET\r\n$5\r\nbin4k\r\n", &cl, &sh);
+    assert(n == 7 + 4096 + 2);
+    assert(memcmp(g_tx, "$4096\r\n", 7) == 0);
+    assert(memcmp(g_tx + 7, bin4k, 4096) == 0);
+    assert(g_tx[7 + 4096] == '\r' && g_tx[7 + 4096 + 1] == '\n');
+
+    /* 4. MGET / DEL / DBSIZE / unknown */
+    n = send_cstr(0, "*4\r\n$4\r\nMGET\r\n$3\r\nfoo\r\n$4\r\nnope\r\n$3\r\nfoo\r\n", &cl, &sh);
+    const char *mget_exp = "*3\r\n$9\r\nbar_v2_ok\r\n$-1\r\n$9\r\nbar_v2_ok\r\n";
+    assert(n == strlen(mget_exp) && memcmp(g_tx, mget_exp, n) == 0);
+
+    n = send_cstr(0, "*1\r\n$6\r\nDBSIZE\r\n", &cl, &sh);
+    assert(n == 4 && memcmp(g_tx, ":2\r\n", 4) == 0);
+
+    n = send_cstr(0, "*4\r\n$3\r\nDEL\r\n$3\r\nfoo\r\n$4\r\nnope\r\n$3\r\nfoo\r\n", &cl, &sh);
+    assert(n == 4 && memcmp(g_tx, ":1\r\n", 4) == 0);
+
+    n = send_cstr(0, "*1\r\n$6\r\nDBSIZE\r\n", &cl, &sh);
+    assert(n == 4 && memcmp(g_tx, ":1\r\n", 4) == 0);
+
+    n = send_cstr(0, "*1\r\n$7\r\nBOGUSOP\r\n", &cl, &sh);
+    assert(n == 22 && memcmp(g_tx, "-ERR unknown command\r\n", 22) == 0);
+
+    /* 5. 1-byte trickle framing + multi-conn isolation */
+    const char *trickle = "*3\r\n$3\r\nSET\r\n$7\r\ntrickle\r\n$4\r\npass\r\n";
+    size_t tlen = strlen(trickle);
+    size_t got_total = 0;
+    for (size_t i = 0; i < tlen; i++) {
+        size_t r = noble_resp_on_rx(1, (const uint8_t *)&trickle[i], 1, g_tx + got_total, sizeof(g_tx) - got_total, &cl, &sh);
+        got_total += r;
+        if (i + 1 < tlen) {
+            assert(got_total == 0);
+        }
+    }
+    assert(got_total == 5 && memcmp(g_tx, "+OK\r\n", 5) == 0);
+
+    n = send_cstr(0, "*2\r\n$3\r\nGET\r\n$7\r\ntrickle\r\n", &cl, &sh);
+    assert(n == 10 && memcmp(g_tx, "$4\r\npass\r\n", 10) == 0);
+
+    /* Partial frame on conn 2, reset via noble_resp_on_close, then valid PING on conn 2 */
+    n = send_cstr(2, "*3\r\n$3\r\nSET\r\n$3\r\nabc", &cl, &sh);
+    assert(n == 0);
+    noble_resp_on_close(2);
+    n = send_cstr(2, "*1\r\n$4\r\nPING\r\n", &cl, &sh);
+    assert(n == 7 && memcmp(g_tx, "+PONG\r\n", 7) == 0);
+
+    /* 6. 1,000 pipelined SET + 1,000 pipelined GET */
+    size_t p_off = 0;
+    for (int i = 0; i < 1000; i++) {
+        char kbuf[32], vbuf[32];
+        int kl = snprintf(kbuf, sizeof(kbuf), "pipe:%d", i);
+        int vl = snprintf(vbuf, sizeof(vbuf), "val:%d", i);
+        p_off += (size_t)snprintf((char *)g_rx + p_off, sizeof(g_rx) - p_off,
+            "*3\r\n$3\r\nSET\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", kl, kbuf, vl, vbuf);
+    }
+    n = noble_resp_on_rx(3, g_rx, p_off, g_tx, sizeof(g_tx), &cl, &sh);
+    assert(n == 5000);
+    for (int i = 0; i < 1000; i++) {
+        assert(memcmp(g_tx + (size_t)i * 5, "+OK\r\n", 5) == 0);
+    }
+
+    p_off = 0;
+    for (int i = 0; i < 1000; i++) {
+        char kbuf[32];
+        int kl = snprintf(kbuf, sizeof(kbuf), "pipe:%d", i);
+        p_off += (size_t)snprintf((char *)g_rx + p_off, sizeof(g_rx) - p_off,
+            "*2\r\n$3\r\nGET\r\n$%d\r\n%s\r\n", kl, kbuf);
+    }
+    n = noble_resp_on_rx(3, g_rx, p_off, g_tx, sizeof(g_tx), &cl, &sh);
+    size_t verify_off = 0;
+    for (int i = 0; i < 1000; i++) {
+        char exp[64];
+        char vbuf[32];
+        int vl = snprintf(vbuf, sizeof(vbuf), "val:%d", i);
+        int el = snprintf(exp, sizeof(exp), "$%d\r\n%s\r\n", vl, vbuf);
+        assert(verify_off + (size_t)el <= n);
+        assert(memcmp(g_tx + verify_off, exp, (size_t)el) == 0);
+        verify_off += (size_t)el;
+    }
+    assert(verify_off == n);
+
+    /* 7. Slab semispace GC stress (> 1.6 MB of 4 KB overwrites with varying sizes) */
+    for (int r = 0; r < 400; r++) {
+        size_t vlen = (size_t)(3000 + (r % 1096));
+        size_t o = (size_t)snprintf((char *)g_rx, sizeof(g_rx), "*3\r\n$3\r\nSET\r\n$7\r\ngc_test\r\n$%zu\r\n", vlen);
+        memset(g_rx + o, (uint8_t)('A' + (r % 26)), vlen);
+        o += vlen;
+        g_rx[o++] = '\r';
+        g_rx[o++] = '\n';
+        n = noble_resp_on_rx(4, g_rx, o, g_tx, sizeof(g_tx), &cl, &sh);
+        assert(n == 5 && memcmp(g_tx, "+OK\r\n", 5) == 0);
+    }
+    /* Verify earlier key survived compaction bit-exact */
+    n = send_cstr(4, "*2\r\n$3\r\nGET\r\n$5\r\nbin4k\r\n", &cl, &sh);
+    assert(n == 7 + 4096 + 2 && memcmp(g_tx + 7, bin4k, 4096) == 0);
+
+    /* 8. Tombstone rehash stress (insert 2,200 keys -> delete all 2,200 -> insert 1 to trigger rehash) */
+    for (int r = 0; r < 2200; r++) {
+        char cmd[128];
+        char kbuf[32];
+        int kl = snprintf(kbuf, sizeof(kbuf), "tomb:%d", r);
+        snprintf(cmd, sizeof(cmd), "*3\r\n$3\r\nSET\r\n$%d\r\n%s\r\n$1\r\nx\r\n", kl, kbuf);
+        n = send_cstr(5, cmd, &cl, &sh);
+        assert(n == 5 && memcmp(g_tx, "+OK\r\n", 5) == 0);
+    }
+    for (int r = 0; r < 2200; r++) {
+        char cmd[128];
+        char kbuf[32];
+        int kl = snprintf(kbuf, sizeof(kbuf), "tomb:%d", r);
+        snprintf(cmd, sizeof(cmd), "*2\r\n$3\r\nDEL\r\n$%d\r\n%s\r\n", kl, kbuf);
+        n = send_cstr(5, cmd, &cl, &sh);
+        assert(n == 4 && memcmp(g_tx, ":1\r\n", 4) == 0);
+    }
+    /* At this point live_keys (~1003) + tombstones (2200) > 3072 -> next SET triggers rehash */
+    n = send_cstr(5, "*3\r\n$3\r\nSET\r\n$11\r\nafterrehash\r\n$2\r\nok\r\n", &cl, &sh);
+    assert(n == 5 && memcmp(g_tx, "+OK\r\n", 5) == 0);
+    n = send_cstr(5, "*2\r\n$3\r\nGET\r\n$11\r\nafterrehash\r\n", &cl, &sh);
+    assert(n == 8 && memcmp(g_tx, "$2\r\nok\r\n", 8) == 0);
+
+    /* 8b. Small tx_cap deferred pipelined drain test */
+    const char *four_pings = "*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nPING\r\n";
+    uint8_t tiny_tx[16]; /* fits 2 x "+PONG\r\n" (14 bytes), defers remaining 2 */
+    n = noble_resp_on_rx(6, (const uint8_t *)four_pings, strlen(four_pings), tiny_tx, sizeof(tiny_tx), &cl, &sh);
+    assert(n == 14 && memcmp(tiny_tx, "+PONG\r\n+PONG\r\n", 14) == 0);
+    n = noble_resp_on_rx(6, NULL, 0, tiny_tx, sizeof(tiny_tx), &cl, &sh);
+    assert(n == 14 && memcmp(tiny_tx, "+PONG\r\n+PONG\r\n", 14) == 0);
+    n = noble_resp_on_rx(6, NULL, 0, tiny_tx, sizeof(tiny_tx), &cl, &sh);
+    assert(n == 0);
+
+    /* 9. INFO telemetry verification */
+    n = send_cstr(0, "*1\r\n$4\r\nINFO\r\n", &cl, &sh);
+    assert(n > 32 && g_tx[0] == '$');
+    g_tx[n] = '\0';
+    assert(strstr((char *)g_tx, "noble_unikernel:pvh_x86_64") != NULL);
+    assert(strstr((char *)g_tx, "verified_kernel:nanoda_avx512_k1") != NULL);
+    assert(strstr((char *)g_tx, "k1_calls:") != NULL);
+    assert(strstr((char *)g_tx, "k1_ctrl_bytes:") != NULL);
+    assert(strstr((char *)g_tx, "cmds_served:") != NULL);
+    assert(strstr((char *)g_tx, "live_keys:") != NULL);
+    assert(strstr((char *)g_tx, "k1_precond_rejects:0") != NULL);
+
+    noble_resp_stats_t st;
+    noble_resp_get_stats(&st);
+    assert(st.k1_calls > 100);
+    assert(st.k1_ctrl_bytes > 1000);
+    assert(st.k1_fast_skips > 0);
+    assert(st.k1_precond_rejects == 0);
+    assert(st.slab_compactions > 0);
+    assert(st.table_rehashes > 0);
+
+    /* 10. QUIT and SHUTDOWN */
+    n = send_cstr(6, "*1\r\n$4\r\nQUIT\r\n", &cl, &sh);
+    assert(n == 5 && memcmp(g_tx, "+OK\r\n", 5) == 0 && cl == 1 && sh == 0);
+
+    n = send_cstr(7, "*1\r\n$8\r\nSHUTDOWN\r\n", &cl, &sh);
+    assert(n == 5 && memcmp(g_tx, "+OK\r\n", 5) == 0 && cl == 0 && sh == 1);
+
+    printf("ALL_RESP_ENGINE_TESTS_PASSED k1_calls=%llu k1_ctrl=%llu fast_skips=%llu compactions=%llu rehashes=%llu cmds=%llu live_keys=%llu\n",
+        (unsigned long long)st.k1_calls,
+        (unsigned long long)st.k1_ctrl_bytes,
+        (unsigned long long)st.k1_fast_skips,
+        (unsigned long long)st.slab_compactions,
+        (unsigned long long)st.table_rehashes,
+        (unsigned long long)st.cmds_served,
+        (unsigned long long)st.live_keys);
+    return 0;
+}
+"#;
+        fs::write(&test_c, harness).expect("write test_resp.c");
+
+        let clang = find_clang();
+        // Step 1: compile unikernel_resp.c strictly freestanding!
+        let c1 = Command::new(&clang)
+            .args([
+                "-std=c11",
+                "-ffreestanding",
+                "-nostdlib",
+                "-mno-red-zone",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-O2",
+                "-c",
+                c_path.to_str().unwrap(),
+                "-o",
+                o_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("compile freestanding obj");
+        assert!(
+            c1.status.success(),
+            "freestanding compile failed: {}",
+            String::from_utf8_lossy(&c1.stderr)
+        );
+
+        // Step 2: link with host test harness and execute!
+        let c2 = Command::new(&clang)
+            .args([
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-O2",
+                "-I",
+                dir.to_str().unwrap(),
+                test_c.to_str().unwrap(),
+                o_path.to_str().unwrap(),
+                "-o",
+                test_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("link host test");
+        assert!(
+            c2.status.success(),
+            "host test link failed: {}",
+            String::from_utf8_lossy(&c2.stderr)
+        );
+
+        let run = Command::new(&test_bin).output().expect("run test_resp");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            run.status.success(),
+            "test_resp failed (code {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            run.status.code()
+        );
+        assert!(
+            stdout.contains("ALL_RESP_ENGINE_TESTS_PASSED"),
+            "unexpected stdout: {stdout}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
