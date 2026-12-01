@@ -130,7 +130,7 @@ export function startDevServer({ host = '127.0.0.1', port = 8088, rootDir = __di
         );
       }
 
-      if (reqPath === '/') reqPath = '/index.html';
+      if (reqPath.endsWith('/')) reqPath += 'index.html';
 
       // Strict path traversal guard
       const candidate = path.resolve(resolvedRoot, `.${reqPath}`);

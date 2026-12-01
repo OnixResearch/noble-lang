@@ -1,6 +1,6 @@
 {
   "schema": "noble-pure-ssa-rwkv-demo-receipt-v1",
-  "verifiedAtUtc": "2026-12-01T19:53:04.649Z",
+  "verifiedAtUtc": "2026-12-01T19:54:47.690Z",
   "status": "PASS",
   "zeroC": true,
   "zeroClangLlvm": true,
@@ -15,7 +15,7 @@
   "wasm": {
     "bytes": 2697,
     "blake3": "9a9c83ffc1a8e73d4902a43e05e841fda35385d8477fd790abb90bc7404a6e4a",
-    "compileMs": 4.193,
+    "compileMs": 5.258,
     "exports": [
       "rwkv_reset",
       "rwkv_step"
@@ -41,9 +41,9 @@
   },
   "performance": {
     "benchSteps": 5000,
-    "benchMs": 19.43,
-    "tokensPerSec": 257335,
-    "usPerToken": 3.89
+    "benchMs": 19.146,
+    "tokensPerSec": 261152,
+    "usPerToken": 3.83
   },
   "presets": [
     {

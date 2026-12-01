@@ -1,6 +1,6 @@
 {
   "demo": "noble-snake-pure-nssa",
-  "timestamp_utc": "2026-12-01T19:53:27.068Z",
+  "timestamp_utc": "2026-12-01T19:54:47.779Z",
   "runtime": "Bun 1.3.10",
   "compiler": "tools/noble-wasm-unikernel/nssa-to-wasm.mjs (0 C, 0 Clang/LLVM, 0 JS game logic)",
   "source_file": "tools/noble-wasm-unikernel/demos/game/noble_snake.nssa",
@@ -12,8 +12,8 @@
     "snake_init",
     "snake_tick"
   ],
-  "compile_ms_cold": 6.153,
-  "compile_ms_warm": 2.926,
+  "compile_ms_cold": 6.417,
+  "compile_ms_warm": 2.743,
   "framebuffer": {
     "width": 64,
     "height": 64,
@@ -28,9 +28,9 @@
   },
   "benchmark": {
     "frames": 2000,
-    "total_ms": 34.104,
-    "avg_us_per_frame": 17.05,
-    "theoretical_fps": 58651
+    "total_ms": 28.133,
+    "avg_us_per_frame": 14.07,
+    "theoretical_fps": 71073
   },
   "tests": [
     {
