@@ -1,0 +1,241 @@
+{
+  "schema": "noble-nssa15-pcc-linked-receipt/v1",
+  "timestamp_utc": "2026-12-01T23:52:57.131Z",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "architecture": {
+    "tcb_statement_owner": "crates/noble-pcc (exclusive; zero dependency on noble-lower)",
+    "untrusted_compiler": "crates/noble-lower (zero Lean source emission; data-only witness)",
+    "standalone_tools_noble_nssa1_call_deleted": true,
+    "proof_dir": "/home/brittonr/git/noble/verification/gpu-lower/proofs",
+    "nanoda_stack_size_bytes": 8388608
+  },
+  "verified_callers": {
+    "kv_lookup_caller": {
+      "depth": 2,
+      "caller_len": 813,
+      "linked_text_len": 998,
+      "frame_bytes": 224,
+      "static_stack_bound_bytes": 240,
+      "ssa_blake3": "d46201da5dab5d365e96aee9e060d8432e13af8991e6924bc24bce204c062206",
+      "stmt_blake3": "a6d6b89f72cca109897628e2549547c2d5eb03445aa810f7ae51b4d07150a727",
+      "linked_text_blake3": "270de525b7d7a467c1cf692c8b61a1fbab356b6f57b7d3ccd2af74bad263d924",
+      "lean_ms": 1409,
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "nanoda": {
+        "nanoda_passed": true,
+        "nanoda_ms": 4980,
+        "nanoda_declarations_checked": 5762,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanexport_ms": 2313,
+        "exported_bytes": 61812018,
+        "export_blake3": "1e5dbc4028e0bb70b876e6df08fbc53587a2e8f9de0d6ea995a4d98b6b21762d",
+        "export_format_version": "3.1.0",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770"
+      }
+    },
+    "net_hdr_validate_2kb": {
+      "depth": 2,
+      "caller_len": 5718,
+      "linked_text_len": 5943,
+      "frame_bytes": 1680,
+      "static_stack_bound_bytes": 1696,
+      "ssa_blake3": "c816f4e30b7452631cf0ae3b2ea34f78c9d028da07991aedbb8a2072ce70f766",
+      "stmt_blake3": "dfc027d8e5f41356cf1c42ad9a4232abdf07b210ef9cd97466a77d44525081e2",
+      "linked_text_blake3": "b88bdf3797e4f79cac442e78f38d2c8cdb365747ad3d4a0fe89e17f7cf58323e",
+      "lean_ms": 10938,
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "nanoda": {
+        "nanoda_passed": true,
+        "nanoda_ms": 11219,
+        "nanoda_declarations_checked": 5544,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanexport_ms": 2495,
+        "exported_bytes": 67663783,
+        "export_blake3": "721184bdbecae3a1d0c1e4a3f39f29461b81327f3ae632b74e83b5c363d6b47f",
+        "export_format_version": "3.1.0",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770"
+      }
+    },
+    "depth2_mid": {
+      "depth": 2,
+      "caller_len": 661,
+      "linked_text_len": 719,
+      "frame_bytes": 240,
+      "static_stack_bound_bytes": 256,
+      "ssa_blake3": "f9af14a2d1e876042a356876fcefb6fdcce8df7a72deb181bcb360c9445b70cd",
+      "stmt_blake3": "3f0beb31a9ac65cc4e1c4b0155e6e3f4c99f3155f5fd1b5b7c7ac18680c2455f",
+      "linked_text_blake3": "9bbc381b634f282bf35139018f6b066046e21853590212fcdb9098d5d434c015",
+      "raw_linked_text_blake3": "9bbecef76b031a4fc1933071459298b7b4bb3e4bc53a538dfb53f196d43a2262",
+      "registered_in_store": true,
+      "registered_lean_module": "NoblePccLinked_9bbecef76b031a4f",
+      "lean_ms": 1117,
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "nanoda": {
+        "nanoda_passed": true,
+        "nanoda_ms": 3517,
+        "nanoda_declarations_checked": 5145,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanexport_ms": 2043,
+        "exported_bytes": 52885568,
+        "export_blake3": "81e0082a0395a4191e80c7179b37364bc1cca8d4a449d15430fd6de352974e49",
+        "export_format_version": "3.1.0",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770"
+      }
+    },
+    "depth3_top": {
+      "depth": 3,
+      "caller_len": 395,
+      "linked_text_len": 1119,
+      "frame_bytes": 144,
+      "static_stack_bound_bytes": 416,
+      "stack_composition_formula": "8 + 144 + 8 + 256 == 416",
+      "ssa_blake3": "487b8a1559441da71128da97b47957eeeec844b82df3196ca633a12871a715e7",
+      "stmt_blake3": "66e3db967d1f29e4872e49992cffed03fab1182d3f55671a6d3207c08062c17f",
+      "linked_text_blake3": "52d20c4d1a13e1b35f7fab052ab236674954cce2b66cdc24f1d6843d269033de",
+      "callees": [
+        {
+          "callee_idx": 0,
+          "name": "depth2_mid",
+          "depth": 2,
+          "ssa_blake3": "f9af14a2d1e876042a356876fcefb6fdcce8df7a72deb181bcb360c9445b70cd",
+          "raw_text_blake3": "9bbecef76b031a4fc1933071459298b7b4bb3e4bc53a538dfb53f196d43a2262",
+          "text_blake3": "9bbc381b634f282bf35139018f6b066046e21853590212fcdb9098d5d434c015",
+          "target_offset": 400,
+          "byte_len": 719,
+          "arity": 3,
+          "static_stack_bytes": 256
+        }
+      ],
+      "lean_ms": 1146,
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "nanoda": {
+        "nanoda_passed": true,
+        "nanoda_ms": 3885,
+        "nanoda_declarations_checked": 5258,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanexport_ms": 2214,
+        "exported_bytes": 60426787,
+        "export_blake3": "a4dd4ae490c649ffd050f01f2d4349d1e8f0eefb49e615d075ac872b4990776d",
+        "export_format_version": "3.1.0",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770"
+      }
+    }
+  },
+  "lying_compiler_negative_controls": [
+    {
+      "control": "1a_artifact_swap_program_a_elf_vs_program_b_ssa",
+      "rejected": true,
+      "expected_code": "E_PCC_LINKED_VERIFICATION_FAILED",
+      "actual_code": "E_PCC_LINKED_VERIFICATION_FAILED",
+      "passed": true
+    },
+    {
+      "control": "1b_artifact_swap_same_callee_lean_rejected",
+      "rejected": true,
+      "expected_code": "E_PCC_LINKED_VERIFICATION_FAILED",
+      "actual_code": "E_PCC_LINKED_VERIFICATION_FAILED",
+      "rejected_by_lean": true,
+      "passed": true
+    },
+    {
+      "control": "2_swapped_callee_byte_in_elf_pt_load",
+      "rejected": true,
+      "expected_code": "E_PCC_LINKED_VERIFICATION_FAILED",
+      "actual_code": "E_PCC_LINKED_VERIFICATION_FAILED",
+      "rejected_by_lean": true,
+      "passed": true
+    },
+    {
+      "control": "3a_forged_link_table_wrong_callee_hash",
+      "rejected": true,
+      "expected_code": "E_PCC_LINKED_CALLEE_HASH_MISMATCH",
+      "actual_code": "E_PCC_LINKED_CALLEE_HASH_MISMATCH",
+      "passed": true
+    },
+    {
+      "control": "3b_forged_link_table_shifted_target_offset",
+      "rejected": true,
+      "expected_code": "E_PCC_LINKED_VERIFICATION_FAILED",
+      "actual_code": "E_PCC_LINKED_VERIFICATION_FAILED",
+      "rejected_by_lean": true,
+      "passed": true
+    },
+    {
+      "control": "3c_smuggled_lean_tactic_in_witness",
+      "rejected": true,
+      "expected_code": "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+      "actual_code": "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+      "passed": true
+    },
+    {
+      "control": "4_tampered_call_rel32_in_elf_pt_load",
+      "rejected": true,
+      "expected_code": "E_PCC_LINKED_VERIFICATION_FAILED",
+      "actual_code": "E_PCC_LINKED_VERIFICATION_FAILED",
+      "rejected_by_lean": true,
+      "passed": true
+    },
+    {
+      "control": "5_one_byte_past_extent_unsafe_caller",
+      "rejected": true,
+      "expected_code": "E_PCC_PROG_SAFETY_FAILED",
+      "actual_code": "E_PCC_PROG_SAFETY_FAILED",
+      "rejected_by_lean": true,
+      "passed": true
+    }
+  ],
+  "zen5_silicon_execution": {
+    "source_of_bytes": "noble-pcc verify-linked-pcc verified_linked_text_hex",
+    "wx_mmap_and_prot_none_guards": true,
+    "kv_checks": 2200,
+    "net_checks": 2200,
+    "depth3_checks": 1200,
+    "total_checks": 5601,
+    "mismatches": 0,
+    "abi_errors": 0,
+    "det_depth3_hex": "0x0d47856a679c4bec",
+    "rust_ssa_depth3_eval_hex": "0x0d47856a679c4bec",
+    "rust_ssa_depth3_bit_exact": true
+  },
+  "all_passed": true
+}

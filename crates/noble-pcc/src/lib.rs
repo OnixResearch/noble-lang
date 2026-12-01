@@ -14,6 +14,7 @@ pub mod certify;
 pub mod cli;
 pub mod equiv;
 pub mod pcc_elf;
+pub mod pcc_linked;
 pub mod pcc_mem;
 pub mod refinement_store;
 pub mod verify_elf;

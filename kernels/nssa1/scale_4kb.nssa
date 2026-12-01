@@ -1,5 +1,7 @@
 // NSSA-1 Scaling Benchmark 3 (~4 KB caller x86_64 bytes)
 // Deep multi-window integrity pipeline calling separately certified fnv1a_hash_u8 + rfc1071_cksum_u8 + bytes_eq_avx512.
+@pre readable_slice 0 1 65535
+@pre arg_bound 1 0 65535
 fn scale_4kb(buf.u8 %buf, %n: i64, %seed: i64, %flags: i64) -> i64 {
   %zero = const 0
   %c1 = const 1

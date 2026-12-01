@@ -1,0 +1,11 @@
+// NSSA-1.5 Negative Control 5: 1-Byte-Past-Extent Unsafe Caller
+// Declares `readable_const 0 16` ([0..16)) but reads byte at offset 16 (1 byte past extent!).
+// Untrusted `noble-lower` compiles it; trusted `noble-pcc` / Lean `checkProgSafe` MUST REJECT!
+@pre readable_const 0 16
+fn unsafe_oob_caller(buf.u8 %buf, %n: i64) -> i64 {
+  %c16 = const 16
+  %h = call @fnv1a_hash_u8#4aff7e77c88a4e97(%buf, %c16)
+  %oob = buf.load.u8 %buf, 16
+  %res = i64.xor %h, %oob
+  ret %res
+}

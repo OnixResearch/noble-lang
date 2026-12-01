@@ -7,6 +7,7 @@
 
 pub mod affine_check;
 pub mod ir;
+pub mod nssa_call_ir;
 pub mod nssa_merkle;
 pub mod nssa_module;
 pub mod pcc_ssa;

@@ -15,7 +15,7 @@ Noble is a **single-language, single-proof-pipeline systems language (`Noble SSA
    - A minimal trusted consumer (`noble-pcc`) binds the top-level theorem statement by hash and runs **pure Lean 4.35** (`["propext", "Classical.choice", "Quot.sound"]` only — `0 sorryAx`, `0` native axioms), independently re-checked by **`nanoda_bin` (strict 8 MB stack)** and **`leanchecker-paranoid --fresh`**.
 3. **Pure Ring-0 Bare-Metal HFT/SmartNIC Model + Explicit FFI Cold Path:**
    - Hot-path code runs in Ring 0 bare-metal (Cloud Hypervisor / QEMU KVM PVH unikernel, zero Linux/BIOS/libc, 4 KB hardware W^X + unmapped `P=0` guard pages) — no Ring 3↔0 `syscall` detour.
-   - Cold-path glue (boot, PCI setup, host/OS integration) crosses an **explicit FFI boundary** with explicit call-contract preconditions rather than maintaining a second Charon/Aeneas verification pipeline. The FFI shell shrinks monotonically as `verified_bytes / total_text_bytes` climbs.
+   - Cold-path glue (boot, PCI setup, host/OS integration) crosses an **explicit FFI boundary** with explicit call-contract preconditions rather than maintaining a second Charon/Aeneas verification pipeline. The FFI shell shrinks monotonically as **absolute unverified `.text` bytes decrease** over time (never a ratio gate that codegen bloat could game).
 4. **Reusable Browser WebAssembly Target (`tools/noble-wasm-unikernel/`):**
    - Second-tier portable deployment (`unkernel`-style `NobleUnikernel.boot()`, `vm.connect()`, `vm.fetch()`, `vm.ping()`) with direct **Noble SSA → WebAssembly 1.0** compilation (`nssa-to-wasm.mjs`, zero Clang/LLVM for Noble code). Browser JIT stays in its TCB.
 
@@ -42,9 +42,9 @@ Noble is a **single-language, single-proof-pipeline systems language (`Noble SSA
 noble/
 ├── Cargo.toml                  # Clean root workspace: noble-ssa, noble-lower, noble-pcc
 ├── crates/
-│   ├── noble-ssa/              # Untrusted: canonical SSA AST/parser, Unison BLAKE3 Merkle store (nssa_merkle), linearity & bounds checks, target profiles
-│   ├── noble-lower/            # Untrusted: x86_64/AVX2/AVX-512, direct WASM 1.0, GPU/PTX emitters, PVH unikernel builder, proof witnesses
-│   └── noble-pcc/              # TRUSTED (minimal, #![forbid(unsafe_code)]): loader-view ELF parser, BLAKE3 refinement_store, hash-pinned Lean statement binder, Lean/nanoda_bin/leanchecker-paranoid runner
+│   ├── noble-ssa/              # Canonical SSA AST/parser, Unison BLAKE3 Merkle store (nssa_merkle), linearity & bounds checks, target profiles (minimal parser/AST subset imported by noble-pcc is transitively part of the statement-binding TCB)
+│   ├── noble-lower/            # Untrusted: x86_64/AVX2/AVX-512, direct WASM 1.0, GPU/PTX emitters, PVH unikernel builder, data-only witnesses (ZERO Lean source emission)
+│   └── noble-pcc/              # TRUSTED (minimal, #![forbid(unsafe_code)]): loader-view ELF parser, BLAKE3 refinement_store, exclusive consumer-owned hash-pinned Lean statement binder, Lean/nanoda_bin/leanchecker-paranoid runner
 ├── lean/Noble/                 # TRUSTED semantics (migrated cleanly after NSSA-0 stabilizes)
 ├── kernels/                    # Canonical .nssa source modules (indexed by BLAKE3)
 ├── tools/noble-wasm-unikernel/ # Reusable browser WASM unikernel & live SSA->WASM console
@@ -82,7 +82,7 @@ noble/
   - Single linear `World` state threaded through bounded `poll_step` / `process_batch` handlers (no hidden mutable globals).
 - **Bare-Metal Verification Gate:** Prove one bounded wire decode + stateful fixed-capacity KV/packet transaction against an executable Lean reference spec (covering collisions, truncation, full table, and rejected-frame state invariance).
 - **Pure-Noble Browser WASM Unikernel MVP:** Compile a **100% pure Noble SSA** guest (L2/L3/L4 framing + protocol handler + stateful table — **0 lines of C, 0 Clang/LLVM**) directly via `noble-lower --target wasm32` into a standalone `.wasm` image running live in `tools/noble-wasm-unikernel/index.html`.
-- **CI Metric Gate:** Publish `verified_bytes / total_text_bytes` on every build and fail CI if verified share drops.
+- **CI Metric Gate:** Publish **absolute unverified `.text` bytes** (`unverified_text_bytes`) on every build and fail CI if absolute unverified `.text` bytes increase (preventing slot-template code bloat from gaming a percentage ratio).
 
 ### `NSSA-3` — Volatile/DMA Semantics & Verified VirtIO 1.0 Split-Ring Hot Path
 - **Device/DMA Semantics:** Formalize explicit CPU-owned vs device-owned descriptor/buffer states, adversarial fresh-read DMA semantics, ordered observable MMIO/DMA writes, and mandatory copy-out → validate → use (zero double-fetch) under an explicit single-core poll-mode `IF=0` hypothesis.

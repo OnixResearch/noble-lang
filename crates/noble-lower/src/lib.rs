@@ -27,6 +27,7 @@ pub mod lower_rwkv7_layer;
 pub mod lower_rwkv7_scaled;
 pub mod lower_wkv7_scan;
 pub mod lsp_server;
+pub mod nssa_call_emit;
 pub mod rwkv7_constrained_decode;
 pub mod rwkv7_tensor_superopt;
 pub mod unikernel;
@@ -34,4 +35,6 @@ pub mod unikernel_net;
 pub mod unikernel_resp;
 
 pub use noble_pcc::{certify, equiv, pcc_elf, pcc_mem, refinement_store, verify_elf};
-pub use noble_ssa::{affine_check, ir, nssa_merkle, nssa_module, pcc_ssa, ssa_surface};
+pub use noble_ssa::{
+    affine_check, ir, nssa_call_ir, nssa_merkle, nssa_module, pcc_ssa, ssa_surface,
+};

@@ -1,0 +1,20 @@
+// NSSA-1.5 Depth-3 Top Caller (`depth3_top -> depth2_mid -> fnv1a_hash_u8`)
+// Calls separately certified depth-2 callee `depth2_mid` (#f9af14a2d1e87604) TWICE
+// with distinct salts, verified solely from `depth2_mid`'s exported `caller_to_callee_contract`
+// `.olean` WITHOUT re-checking `depth2_mid` or `fnv1a_hash_u8`!
+@pre readable_const 0 64
+@pre readable_slice 0 1 4096
+@pre arg_bound 1 0 4096
+fn depth3_top(buf.u8 %buf, %n: i64, %salt1: i64, %salt2: i64) -> i64 {
+  %d1 = call @depth2_mid#f9af14a2d1e87604(%buf, %n, %salt1)
+  %d2 = call @depth2_mid#f9af14a2d1e87604(%buf, %n, %salt2)
+  %b31 = buf.load.u8 %buf, 31
+  %k3 = const 0x94d049bb133111eb
+  %x0 = i64.xor %d1, %d2
+  %s31 = i64.shl %b31, 8
+  %x1 = i64.add %x0, %s31
+  %y0 = i64.mul %x1, %k3
+  %y1 = i64.shr %y0, 29
+  %out = i64.xor %y0, %y1
+  ret %out
+}

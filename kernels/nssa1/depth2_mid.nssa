@@ -1,0 +1,28 @@
+// NSSA-1.5 Depth-2 Mid Callee: Salted FNV-1a Digest (`depth2_mid -> fnv1a_hash_u8`)
+// Verified via `validateLinkedBinary_sound` + `checkProgSafe_sound`, lifted via
+// `caller_to_callee_contract` into `noble-pcc`'s trusted BLAKE3 callee store, then
+// called by `depth3_top` WITHOUT re-checking `depth2_mid` or `fnv1a_hash_u8`!
+@pre readable_const 0 64
+@pre readable_slice 0 1 4096
+@pre arg_bound 1 0 4096
+fn depth2_mid(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
+  %h = call @fnv1a_hash_u8#4aff7e77c88a4e97(%buf, %n)
+  %b0 = buf.load.u8 %buf, 0
+  %b7 = buf.load.u8 %buf, 7
+  %b15 = buf.load.u8 %buf, 15
+  %k1 = const 0x9e3779b97f4a7c15
+  %k2 = const 0xbf58476d1ce4e5b9
+  %m0 = i64.xor %h, %salt
+  %m1 = i64.mul %m0, %k1
+  %s1 = i64.shr %m1, 27
+  %m2 = i64.xor %m1, %s1
+  %hdr0 = i64.shl %b0, 16
+  %hdr1 = i64.shl %b7, 8
+  %hdr2 = i64.or %hdr0, %hdr1
+  %hdr3 = i64.or %hdr2, %b15
+  %m3 = i64.add %m2, %hdr3
+  %m4 = i64.mul %m3, %k2
+  %s2 = i64.shr %m4, 31
+  %out = i64.xor %m4, %s2
+  ret %out
+}

@@ -44,6 +44,10 @@ use noble_lower::lower_rwkv7_layer::{emit_rwkv7_layer_bundle, Rwkv7LayerConfig};
 use noble_lower::lower_rwkv7_scaled::{build_rwkv7_scaled_artifact, Rwkv7ModelConfig};
 use noble_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
 use noble_lower::lsp_server::{run_check_cli, run_lsp_stdio, CheckCliArgs};
+use noble_lower::nssa_call_emit::{compile_and_link_scalar_call, linked_text_hex_diagnostic};
+use noble_lower::nssa_call_ir::{
+    eval_scalar_call_fn, hex_to_bytes, parse_nssa_call_fn, CalleeRegistry,
+};
 use noble_lower::nssa_merkle::hash_nssa_source;
 use noble_lower::nssa_module::{lower_nssa_module_to_llvm, run_build_nssa, BuildNssaArgs};
 use noble_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
@@ -517,6 +521,263 @@ fn main() {
         return;
     }
     if try_dispatch_pcc_cli(&args) {
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("compile-linked-call") {
+        let rest = &args[2..];
+        let nssa_path = match cli_arg_val(rest, "--nssa").or_else(|| cli_arg_val(rest, "--ssa")) {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":"E_USAGE","error":"compile-linked-call requires --nssa <FILE.nssa> --out-elf <OUT.so> --out-witness <WITNESS.json> [--callee-store <STORE.json>] [--out-json <RECEIPT.json>]"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
+        let out_witness = cli_arg_val(rest, "--out-witness").map(PathBuf::from);
+        let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
+        let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
+
+        let source = match std::fs::read_to_string(&nssa_path) {
+            Ok(s) => s,
+            Err(e) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":"E_CALL_IO","error": format!("failed reading {}: {e}", nssa_path.display())})
+                );
+                std::process::exit(1);
+            }
+        };
+        let reg = match CalleeRegistry::with_builtin_and_store(callee_store.as_deref()) {
+            Ok(r) => r,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
+                );
+                std::process::exit(1);
+            }
+        };
+        let parsed = match parse_nssa_call_fn(&source, &reg) {
+            Ok(p) => p,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
+                );
+                std::process::exit(1);
+            }
+        };
+        let artifact = match compile_and_link_scalar_call(&parsed) {
+            Ok(a) => a,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
+                );
+                std::process::exit(1);
+            }
+        };
+        if let Some(ref p) = out_elf {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if let Err(e) = std::fs::write(p, &artifact.elf_bytes) {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":"E_CALL_IO","error": format!("failed writing {}: {e}", p.display())})
+                );
+                std::process::exit(1);
+            }
+        }
+        if let Some(ref p) = out_witness {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            let wjson = serde_json::to_string_pretty(&artifact.witness).unwrap_or_default();
+            if let Err(e) = std::fs::write(p, &wjson) {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":"E_CALL_IO","error": format!("failed writing {}: {e}", p.display())})
+                );
+                std::process::exit(1);
+            }
+        }
+        let receipt = serde_json::json!({
+            "schema": "noble-lower-compile-linked-call/v1",
+            "status": "ok",
+            "trust_role": "untrusted_compiler_zero_lean_emission",
+            "source_path": nssa_path.display().to_string(),
+            "artifact": artifact,
+            "diagnostic_linked_text_hex": linked_text_hex_diagnostic(&artifact),
+            "outputs": {
+                "elf_path": out_elf.as_ref().map(|p| p.display().to_string()),
+                "witness_path": out_witness.as_ref().map(|p| p.display().to_string()),
+            }
+        });
+        let receipt_str = serde_json::to_string_pretty(&receipt).unwrap_or_default();
+        if let Some(ref p) = out_json {
+            if let Err(e) = std::fs::write(p, &receipt_str) {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":"E_CALL_IO","error": format!("failed writing {}: {e}", p.display())})
+                );
+                std::process::exit(1);
+            }
+        }
+        println!("{receipt_str}");
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("eval-linked-call") {
+        let rest = &args[2..];
+        let nssa_path = match cli_arg_val(rest, "--nssa").or_else(|| cli_arg_val(rest, "--ssa")) {
+            Some(p) => PathBuf::from(p),
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":"E_USAGE","error":"eval-linked-call requires --nssa <FILE.nssa> --mem-hex <HEX> --args <a0,a1,a2,a3> [--callee-store <STORE.json>]"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let mem_hex = cli_arg_val(rest, "--mem-hex").unwrap_or_default();
+        let args_raw = cli_arg_val(rest, "--args").unwrap_or_default();
+        let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
+        let mut call_args = [0u64; 4];
+        for (idx, tok) in args_raw.split(',').enumerate() {
+            if idx >= 4 {
+                break;
+            }
+            let t = tok.trim();
+            if !t.is_empty() {
+                let parsed_u64 = if let Some(h) = t.strip_prefix("0x") {
+                    u64::from_str_radix(h, 16)
+                } else {
+                    t.parse::<u64>()
+                };
+                match parsed_u64 {
+                    Ok(v) => call_args[idx] = v,
+                    Err(_) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({"status":"error","code":"E_CALL_CLI","error": format!("invalid arg `{t}`")})
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            }
+        }
+        let source = match std::fs::read_to_string(&nssa_path) {
+            Ok(s) => s,
+            Err(e) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":"E_CALL_IO","error": format!("failed reading {}: {e}", nssa_path.display())})
+                );
+                std::process::exit(1);
+            }
+        };
+        let mut mem = match hex_to_bytes(&mem_hex) {
+            Ok(m) => m,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
+                );
+                std::process::exit(1);
+            }
+        };
+        let reg = match CalleeRegistry::with_builtin_and_store(callee_store.as_deref()) {
+            Ok(r) => r,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
+                );
+                std::process::exit(1);
+            }
+        };
+        let parsed = match parse_nssa_call_fn(&source, &reg) {
+            Ok(p) => p,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
+                );
+                std::process::exit(1);
+            }
+        };
+        match eval_scalar_call_fn(&parsed, call_args, &mut mem) {
+            Ok(ret) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "ok",
+                        "fn_name": parsed.fn_name,
+                        "depth": parsed.depth,
+                        "ret_u64": ret,
+                        "ret_u64_str": ret.to_string(),
+                        "ret_hex": format!("0x{ret:016x}"),
+                    }))
+                    .unwrap_or_default()
+                );
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("linked-callee-registry") {
+        let rest = &args[2..];
+        let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
+        let reg = match CalleeRegistry::with_builtin_and_store(callee_store.as_deref()) {
+            Ok(r) => r,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
+                );
+                std::process::exit(1);
+            }
+        };
+        let entries: Vec<_> = reg
+            .all()
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "canonical_name": r.canonical_name,
+                    "depth": r.depth,
+                    "lean_contract_ident": r.lean_contract_ident,
+                    "ssa_blake3": r.ssa_blake3,
+                    "raw_text_blake3": r.raw_text_blake3,
+                    "text_blake3": r.text_blake3,
+                    "byte_len": r.text_bytes.len(),
+                    "arity": r.arity,
+                    "static_stack_bytes": r.static_stack_bytes,
+                    "memory_effect": r.memory_effect,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema": "noble-nssa1-callee-registry/v1",
+                "count": entries.len(),
+                "callees": entries,
+            }))
+            .unwrap_or_default()
+        );
         return;
     }
     if matches!(

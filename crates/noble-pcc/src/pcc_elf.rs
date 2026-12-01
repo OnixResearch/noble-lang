@@ -92,6 +92,8 @@ pub const DEFAULT_PROOF_DIR: &str = "verification/gpu-lower/proofs";
 /// Strict DoS bounds enforced fail-closed by both producer and zero-trust consumer.
 pub const MAX_PCC_NOTE_BYTES: usize = 65_536;
 pub const MAX_PCC_TEXT_BYTES: usize = 4_096;
+/// Maximum executable `.text` image size allowed for linked compositional PCC binaries (256 KiB).
+pub const MAX_PCC_LINKED_TEXT_BYTES: usize = 262_144;
 pub const DEFAULT_LEAN_TIMEOUT_MS: u64 = 30_000;
 const OLEAN_COMPILE_TIMEOUT_MS: u64 = 90_000;
 const LEAN_VERSION_TIMEOUT_MS: u64 = 10_000;
@@ -1163,6 +1165,17 @@ pub fn extract_elf_symbol_text(
     elf_bytes: &[u8],
     fn_name: &str,
 ) -> Result<ExtractedSymbolText, PccElfError> {
+    extract_elf_symbol_text_with_max_bytes(elf_bytes, fn_name, MAX_PCC_TEXT_BYTES)
+}
+
+/// Zero-trust loader-view ELF64 `.text` extractor with an explicit upper bound `max_text_bytes`
+/// (enforcing all W^X, `PT_LOAD`, `PT_DYNAMIC`, `DT_NEEDED`, `PT_TLS`, `PT_GNU_STACK`,
+/// `.dynsym == DT_SYMTAB`, `.symtab`/`.text` cross-check, and relocation-overlap invariants).
+pub fn extract_elf_symbol_text_with_max_bytes(
+    elf_bytes: &[u8],
+    fn_name: &str,
+    max_text_bytes: usize,
+) -> Result<ExtractedSymbolText, PccElfError> {
     if fn_name.trim().is_empty() {
         return Err(PccElfError::new(
             "E_PCC_INVALID_FN",
@@ -1274,16 +1287,17 @@ pub fn extract_elf_symbol_text(
     }
 
     if matches!(elf.e_type, ET_DYN | ET_EXEC) {
-        return extract_loader_view_symbol_text(elf_bytes, &elf, fn_name);
+        return extract_loader_view_symbol_text(elf_bytes, &elf, fn_name, max_text_bytes);
     }
 
-    extract_relocatable_symbol_text(&elf, fn_name)
+    extract_relocatable_symbol_text(&elf, fn_name, max_text_bytes)
 }
 
 fn extract_loader_view_symbol_text(
     elf_bytes: &[u8],
     elf: &Elf64Parsed<'_>,
     fn_name: &str,
+    max_text_bytes: usize,
 ) -> Result<ExtractedSymbolText, PccElfError> {
     if elf.phdrs.is_empty() {
         return Err(PccElfError::new(
@@ -1458,11 +1472,11 @@ fn extract_loader_view_symbol_text(
             format!("symbol `{fn_name}` has st_size == 0 (empty machine code)"),
         ));
     }
-    if dyn_sym.st_size > MAX_PCC_TEXT_BYTES as u64 {
+    if dyn_sym.st_size > max_text_bytes as u64 {
         return Err(PccElfError::new(
             "E_PCC_TEXT_TOO_LARGE",
             format!(
-                "symbol `{fn_name}` size {} exceeds maximum allowed {MAX_PCC_TEXT_BYTES} bytes",
+                "symbol `{fn_name}` size {} exceeds maximum allowed {max_text_bytes} bytes",
                 dyn_sym.st_size
             ),
         ));
@@ -1799,6 +1813,7 @@ fn extract_loader_view_symbol_text(
 fn extract_relocatable_symbol_text(
     elf: &Elf64Parsed<'_>,
     fn_name: &str,
+    max_text_bytes: usize,
 ) -> Result<ExtractedSymbolText, PccElfError> {
     let symtab = elf
         .sections
@@ -1824,11 +1839,11 @@ fn extract_relocatable_symbol_text(
             format!("symbol `{fn_name}` has st_size == 0 (empty machine code)"),
         ));
     }
-    if sym.st_size > MAX_PCC_TEXT_BYTES as u64 {
+    if sym.st_size > max_text_bytes as u64 {
         return Err(PccElfError::new(
             "E_PCC_TEXT_TOO_LARGE",
             format!(
-                "symbol `{fn_name}` size {} exceeds maximum allowed {MAX_PCC_TEXT_BYTES} bytes",
+                "symbol `{fn_name}` size {} exceeds maximum allowed {max_text_bytes} bytes",
                 sym.st_size
             ),
         ));

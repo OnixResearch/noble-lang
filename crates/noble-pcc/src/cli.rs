@@ -11,6 +11,9 @@ use crate::pcc_elf::{
     parse_expected_olean_blake3_csv, run_prove_elf_btv, run_verify_elf_pcc, LeanTrustOptions,
     PccElfError, ProveElfBtvArgs, VerifyElfPccArgs, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR,
 };
+use crate::pcc_linked::{
+    run_verify_linked_pcc, VerifyLinkedPccArgs, DEFAULT_LINKED_LEAN_TIMEOUT_MS,
+};
 use crate::pcc_mem::{
     parse_bounds_csv, run_prove_mem_btv, run_verify_mem_pcc, run_verify_nanoda_export, ProofMode,
     ProveMemBtvArgs, VerifyMemPccArgs, DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS, DEFAULT_MEM_FUEL,
@@ -890,6 +893,101 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
                             fail.text_blake3.as_deref(),
                             fail.ssa_blake3.as_deref(),
                         ))
+                        .unwrap_or_default()
+                    );
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
+        "verify-linked-pcc" => {
+            let ssa_path = match cli_arg_val(rest, "--ssa").or_else(|| cli_arg_val(rest, "--nssa")) {
+                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+                _ => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-linked-pcc requires --ssa <FILE.nssa> --elf <LINKED.so> --witness <WITNESS.json> [--callee-store <STORE.json>] [--register-store <STORE.json>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel]"})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let elf_path = match cli_arg_val(rest, "--elf") {
+                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+                _ => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-linked-pcc requires --elf <LINKED.so>"})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let witness_path = match cli_arg_val(rest, "--witness") {
+                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+                _ => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-linked-pcc requires --witness <WITNESS.json>"})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let elf_symbol = cli_arg_val(rest, "--elf-symbol");
+            let proof_dir = PathBuf::from(
+                cli_arg_val(rest, "--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+            );
+            let lean_bin = PathBuf::from(
+                cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+            );
+            let olean_dir = cli_arg_val(rest, "--olean-dir").map(PathBuf::from);
+            let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
+            let register_store = cli_arg_val(rest, "--register-store").map(PathBuf::from);
+            let independent_kernel = cli_has_flag(rest, "--independent-kernel");
+            let timeout_ms = cli_arg_val(rest, "--timeout-ms")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(DEFAULT_LINKED_LEAN_TIMEOUT_MS);
+            let trust = match parse_lean_trust_options(rest) {
+                Ok(t) => t,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let largs = VerifyLinkedPccArgs {
+                ssa_path,
+                elf_path,
+                witness_path,
+                elf_symbol,
+                proof_dir,
+                lean_bin,
+                olean_dir,
+                callee_store,
+                register_store,
+                independent_kernel,
+                timeout_ms,
+                trust,
+            };
+            match run_verify_linked_pcc(&largs) {
+                Ok(receipt) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "rejected",
+                            "verified": false,
+                            "error_code": err.code,
+                            "error": err.message,
+                            "lean_ms": err.lean_ms.unwrap_or(0),
+                            "axioms": err.axioms,
+                            "lean_output": err.lean_output,
+                        }))
                         .unwrap_or_default()
                     );
                     std::process::exit(1);

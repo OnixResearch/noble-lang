@@ -8,6 +8,7 @@ fn print_usage() {
          \n\
          Subcommands:\n\
            verify-elf-pcc          Verify scalar ELF64 PCC certificate in Lean 4.35\n\
+           verify-linked-pcc       Verify compositional linked ELF64 binary (validateLinkedBinary + checkProgSafe + nanoda_bin 8MB)\n\
            prove-elf-btv           Prove & embed scalar ELF64 BTV note\n\
            verify-mem-pcc          Verify memory/loop/SIMD ELF64 PCC certificate (+ nanoda_bin / leanchecker-paranoid)\n\
            prove-mem-btv           Prove & embed memory/loop/SIMD ELF64 BTV note\n\

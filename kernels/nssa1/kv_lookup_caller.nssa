@@ -1,0 +1,52 @@
+// NSSA-1.5 Litmus Caller 1: Bounded Open-Addressed KV Lookup
+// Calls separately certified:
+//   - fnv1a_hash_u8   (#4aff7e77c88a4e97, 47B PIC x86_64)
+//   - bytes_eq_avx512 (#1686a304de07f40a, 134B PIC AVX-512BW)
+//
+// Table layout at %table (32 bytes per bucket, power-of-two capacity = table_mask + 1):
+//   [0..8)   : u64 stored_hash (FNV-1a 64-bit; 0 = empty)
+//   [8..16)  : u64 key_ptr     (pointer to stored key bytes of length stored_key_len)
+//   [16..24) : u64 stored_key_len
+//   [24..32) : u64 stored_val
+//
+// Returns stored_val on hit, or -1 (0xffffffffffffffff) on miss.
+@pre readable_slice 1 2 1073741823
+@pre readable_table 0 3 5 1048575 indir_ptr=8 indir_len=16
+fn kv_lookup_caller(buf.u8 %table, buf.u8 %key, %key_len: i64, %table_mask: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c5 = const 5
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %found = const 0
+  %result = const -1
+  %max_probes = const 8
+  %hash = call @fnv1a_hash_u8#4aff7e77c88a4e97(%key, %key_len)
+  %idx = i64.and %hash, %table_mask
+  for %probe in 0..%max_probes {
+    %still_searching = i64.eq %found, %c0
+    if %still_searching {
+      %entry_off = i64.shl %idx, %c5
+      %ep = i64.add %table, %entry_off
+      %stored_hash = buf.load.u64 %ep, %c0
+      %hash_eq = i64.eq %stored_hash, %hash
+      if %hash_eq {
+        %stored_klen = buf.load.u64 %ep, %c16
+        %klen_eq = i64.eq %stored_klen, %key_len
+        if %klen_eq {
+          %slot_key_ptr = buf.load.u64 %ep, %c8
+          %bytes_match = call @bytes_eq_avx512#1686a304de07f40a(%key, %slot_key_ptr, %key_len)
+          if %bytes_match {
+            %val = buf.load.u64 %ep, %c24
+            set %result = %val
+            set %found = %c1
+          }
+        }
+      }
+      %next_raw = i64.add %idx, %c1
+      set %idx = i64.and %next_raw, %table_mask
+    }
+  }
+  ret %result
+}

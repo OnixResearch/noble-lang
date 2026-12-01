@@ -1,5 +1,7 @@
 // NSSA-1 Scaling Benchmark 2 (~2 KB caller x86_64 bytes)
 // Multi-window FNV-1a + RFC 1071 integrity pipeline calling separately certified callees.
+@pre readable_slice 0 1 65535
+@pre arg_bound 1 0 65535
 fn scale_2kb(buf.u8 %buf, %n: i64, %seed: i64, %flags: i64) -> i64 {
   %zero = const 0
   %c1 = const 1
