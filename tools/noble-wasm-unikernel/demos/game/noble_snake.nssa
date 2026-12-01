@@ -1,0 +1,774 @@
+// =============================================================================
+// Noble Snake — 100% Pure Noble SSA Arcade Engine + 64x64 RGBA Renderer
+// =============================================================================
+// Compiles directly to WebAssembly 1.0 via `../../nssa-to-wasm.mjs`
+// (0 lines of C, 0 Clang/LLVM, 0 game logic in JavaScript).
+//
+// Exports:
+//   - snake_init(buf %state, buf.u8 %fb, %seed: i64) -> i64
+//   - snake_tick(buf %state, buf.u8 %fb, %input_dir: i64) -> i64
+//
+// `%state` layout (i64 slots, 8 bytes/slot, 528 slots = 4,224 bytes):
+//   [0]        score
+//   [1]        high_score   (preserved across game over & restart)
+//   [2]        length       (initial 3, max 256)
+//   [3]        game_over    (0 = running, 1 = game over)
+//   [4]        ticks        (gameplay ticks elapsed)
+//   [5]        dir          (1=up, 2=down, 3=left, 4=right)
+//   [6]        head_idx     (ring buffer head index 0..255)
+//   [7]        tail_idx     (ring buffer tail index 0..255)
+//   [8]        head_x       (0..15)
+//   [9]        head_y       (0..15)
+//   [10]       apple_x      (0..15)
+//   [11]       apple_y      (0..15)
+//   [12]       rng          (64-bit LCG state)
+//   [13]       head_stamp   (monotonic segment stamp for O(1) gradient body)
+//   [14]       ate_last     (1 on tick an apple was eaten, else 0)
+//   [15]       frame_cnt    (monotonic render frame counter for border flash)
+//   [16..271]  ring[0..255] packed cell = (y << 4) | x
+//   [272..527] occ[0..255]  0 = empty, >0 = segment stamp (age = head_stamp - occ)
+//
+// `%fb` layout (buf.u8, 64 x 64 x 4 = 16,384 bytes RGBA):
+//   Each of the 16x16 arena cells renders as a crisp 4x4 pixel tile.
+//   Byte offset of pixel (px, py) = ((py << 8) | (px << 2)).
+//
+// `%input_dir` codes:
+//   0 = keep direction, 1 = up, 2 = down, 3 = left, 4 = right, 5 = restart
+// =============================================================================
+
+fn snake_init(buf %state, buf.u8 %fb, %seed: i64) -> i64 {
+  // 1. Clear 256-cell ring buffer and occupancy grid
+  for %ci = 0..256 {
+    %ci_ring = i64.add 16, %ci
+    buf.store %state, %ci_ring, 0
+    %ci_occ = i64.add 272, %ci
+    buf.store %state, %ci_occ, 0
+  }
+
+  // 2. Place initial 3-segment snake centered at y=8, x=6..8 moving right (dir=4)
+  //    cell(6,8)=134, cell(7,8)=135, cell(8,8)=136
+  buf.store %state, 16, 134
+  buf.store %state, 17, 135
+  buf.store %state, 18, 136
+  buf.store %state, 406, 1
+  buf.store %state, 407, 2
+  buf.store %state, 408, 3
+
+  // 3. Initialize header fields
+  buf.store %state, 0, 0
+  buf.store %state, 1, 0
+  buf.store %state, 2, 3
+  buf.store %state, 3, 0
+  buf.store %state, 4, 0
+  buf.store %state, 5, 4
+  buf.store %state, 6, 2
+  buf.store %state, 7, 0
+  buf.store %state, 8, 8
+  buf.store %state, 9, 8
+  buf.store %state, 13, 3
+  buf.store %state, 14, 0
+  buf.store %state, 15, 0
+
+  // 4. Deterministic 64-bit LCG PRNG seed & unoccupied apple spawn
+  %rng_m = i64.mul %seed, 6364136223846793005
+  %rng_init = i64.add %rng_m, 1442695040888963407
+  buf.store %state, 12, %rng_init
+
+  %ap_try = iterate 16 (%ap_i, %ap_f = -1) {
+    %ap_need = i64.lt %ap_f, 0
+    %ap_next = if %ap_need {
+      %ap_r0 = buf.load %state, 12
+      %ap_r1 = i64.mul %ap_r0, 6364136223846793005
+      %ap_r2 = i64.add %ap_r1, 1442695040888963407
+      buf.store %state, 12, %ap_r2
+      %ap_hi = i64.shr %ap_r2, 32
+      %ap_cand = i64.and %ap_hi, 255
+      %ap_oidx = i64.add 272, %ap_cand
+      %ap_occ = buf.load %state, %ap_oidx
+      %ap_empty = i64.eq %ap_occ, 0
+      %ap_pick = if %ap_empty { yield %ap_cand } else { yield -1 }
+      yield %ap_pick
+    } else {
+      yield %ap_f
+    }
+    yield %ap_next
+  }
+
+  %ap_neg = i64.lt %ap_try, 0
+  %ap_cell = if %ap_neg {
+    %fb_r0 = buf.load %state, 12
+    %fb_hi = i64.shr %fb_r0, 32
+    %fb_start = i64.and %fb_hi, 255
+    %fb_scan = iterate 256 (%fb_k, %fb_f = -1) {
+      %fb_need = i64.lt %fb_f, 0
+      %fb_c0 = i64.add %fb_start, %fb_k
+      %fb_cand = i64.and %fb_c0, 255
+      %fb_oidx = i64.add 272, %fb_cand
+      %fb_occ = buf.load %state, %fb_oidx
+      %fb_empty = i64.eq %fb_occ, 0
+      %fb_take = i64.and %fb_need, %fb_empty
+      %fb_nxt = if %fb_take { yield %fb_cand } else { yield %fb_f }
+      yield %fb_nxt
+    }
+    yield %fb_scan
+  } else {
+    yield %ap_try
+  }
+
+  %ax = i64.and %ap_cell, 15
+  %ay_s = i64.shr %ap_cell, 4
+  %ay = i64.and %ay_s, 15
+  buf.store %state, 10, %ax
+  buf.store %state, 11, %ay
+
+  // 5. Render initial 64x64 RGBA framebuffer directly in Pure Noble SSA
+  for %ry = 0..16 {
+    %ry_sh4 = i64.shl %ry, 4
+    %ry_px0 = i64.shl %ry, 2
+    for %rx = 0..16 {
+      %rcell = i64.or %ry_sh4, %rx
+      %roidx = i64.add 272, %rcell
+      %rocc = buf.load %state, %roidx
+      %ris_snake = i64.gt %rocc, 0
+      %ris_head = i64.eq %rocc, 3
+      %req_ax = i64.eq %rx, %ax
+      %req_ay = i64.eq %ry, %ay
+      %ris_apple = i64.and %req_ax, %req_ay
+
+      // Subtle dark slate checkerboard background (0x121a28 / 0x0d131d)
+      %rpar0 = i64.xor %rx, %ry
+      %rpar = i64.and %rpar0, 1
+      %bg_rgb = if %rpar { yield 0x121a28 } else { yield 0x0d131d }
+
+      // Gradient emerald -> cyan-teal body color from segment age
+      %rage = i64.sub 3, %rocc
+      %body_r = i64.sub 32, %rage
+      %body_g5 = i64.mul %rage, 5
+      %body_g = i64.sub 226, %body_g5
+      %body_b2 = i64.shl %rage, 1
+      %body_b = i64.add 148, %body_b2
+
+      %br_sh = i64.shl %body_r, 16
+      %bg_sh = i64.shl %body_g, 8
+      %b_rg = i64.or %br_sh, %bg_sh
+      %body_rgb = i64.or %b_rg, %body_b
+
+      %rim_r = i64.sub %body_r, 6
+      %rim_gs = i64.shr %body_g, 2
+      %rim_g = i64.sub %body_g, %rim_gs
+      %rim_bs = i64.shr %body_b, 2
+      %rim_b = i64.sub %body_b, %rim_bs
+      %rr_sh = i64.shl %rim_r, 16
+      %rg_sh = i64.shl %rim_g, 8
+      %r_rg = i64.or %rr_sh, %rg_sh
+      %rim_rgb = i64.or %r_rg, %rim_b
+
+      %rx_px0 = i64.shl %rx, 2
+
+      for %sy = 0..4 {
+        %py = i64.or %ry_px0, %sy
+        %py_row = i64.shl %py, 8
+        %py_is0 = i64.eq %py, 0
+        %py_is63 = i64.eq %py, 63
+        %py_edge = i64.or %py_is0, %py_is63
+
+        %sy_is0 = i64.eq %sy, 0
+        %sy_is1 = i64.eq %sy, 1
+        %sy_is2 = i64.eq %sy, 2
+        %sy_is3 = i64.eq %sy, 3
+        %sy_mid = i64.or %sy_is1, %sy_is2
+        %sy_out = i64.or %sy_is0, %sy_is3
+
+        for %sx = 0..4 {
+          %px = i64.or %rx_px0, %sx
+          %px_off = i64.shl %px, 2
+          %pbase = i64.or %py_row, %px_off
+
+          %px_is0 = i64.eq %px, 0
+          %px_is63 = i64.eq %px, 63
+          %px_edge = i64.or %px_is0, %px_is63
+          %is_border = i64.or %px_edge, %py_edge
+
+          %sx_is0 = i64.eq %sx, 0
+          %sx_is1 = i64.eq %sx, 1
+          %sx_is2 = i64.eq %sx, 2
+          %sx_is3 = i64.eq %sx, 3
+          %sx_mid = i64.or %sx_is1, %sx_is2
+          %sx_out = i64.or %sx_is0, %sx_is3
+          %is_core = i64.and %sx_mid, %sy_mid
+
+          // Initial head faces right (dir=4): eyes at (sx==2, sy in {0,3})
+          %is_eye = i64.and %sx_is2, %sy_out
+
+          %a_c0 = i64.and %sy_is0, %sx_out
+          %a_c3 = i64.and %sy_is3, %sx_out
+          %a_bg = i64.or %a_c0, %a_c3
+          %a_stem = i64.and %sy_is0, %sx_is1
+          %a_leaf = i64.and %sy_is0, %sx_is2
+          %a_hi = i64.and %sy_is1, %sx_is1
+          %a_shad = i64.or %sy_is3, %sx_is3
+
+          %rgb = if %is_border {
+            yield 0x2a9ce0
+          } else {
+            %rgb1 = if %ris_head {
+              %hrgb = if %is_eye {
+                yield 0x080f18
+              } else {
+                %hrgb2 = if %is_core { yield 0x7effca } else { yield 0x34f2a2 }
+                yield %hrgb2
+              }
+              yield %hrgb
+            } else {
+              %rgb2 = if %ris_snake {
+                %brgb = if %is_core { yield %body_rgb } else { yield %rim_rgb }
+                yield %brgb
+              } else {
+                %rgb3 = if %ris_apple {
+                  %argb0 = if %a_bg {
+                    yield %bg_rgb
+                  } else {
+                    %argb1 = if %a_stem {
+                      yield 0xa87848
+                    } else {
+                      %argb2 = if %a_leaf {
+                        yield 0x6ee76e
+                      } else {
+                        %argb3 = if %a_hi {
+                          yield 0xffe082
+                        } else {
+                          %argb4 = if %a_shad { yield 0xda3a2e } else { yield 0xfb5c44 }
+                          yield %argb4
+                        }
+                        yield %argb3
+                      }
+                      yield %argb2
+                    }
+                    yield %argb1
+                  }
+                  yield %argb0
+                } else {
+                  yield %bg_rgb
+                }
+                yield %rgb3
+              }
+              yield %rgb2
+            }
+            yield %rgb1
+          }
+
+          %pr0 = i64.shr %rgb, 16
+          %pr = i64.and %pr0, 255
+          %pg0 = i64.shr %rgb, 8
+          %pg = i64.and %pg0, 255
+          %pb = i64.and %rgb, 255
+
+          %p1 = i64.add %pbase, 1
+          %p2 = i64.add %pbase, 2
+          %p3 = i64.add %pbase, 3
+          buf.store.u8 %fb, %pbase, %pr
+          buf.store.u8 %fb, %p1, %pg
+          buf.store.u8 %fb, %p2, %pb
+          buf.store.u8 %fb, %p3, 255
+        }
+      }
+    }
+  }
+
+  // Packed status: score | (length << 16) | (high_score << 32) | (game_over << 48) | (dir << 49)
+  %ret_len = i64.shl 3, 16
+  %ret_dir = i64.shl 4, 49
+  %ret_val = i64.or %ret_len, %ret_dir
+  ret %ret_val
+}
+
+fn snake_tick(buf %state, buf.u8 %fb, %input_dir: i64) -> i64 {
+  // Increment monotonic render frame counter (drives game-over border flash)
+  %fc0 = buf.load %state, 15
+  %fc1 = i64.add %fc0, 1
+  buf.store %state, 15, %fc1
+
+  %is_restart = i64.eq %input_dir, 5
+  if %is_restart {
+    // Restart preserving high_score (slot 1) and advancing rng (slot 12)
+    for %rs_i = 0..256 {
+      %rs_ri = i64.add 16, %rs_i
+      buf.store %state, %rs_ri, 0
+      %rs_oi = i64.add 272, %rs_i
+      buf.store %state, %rs_oi, 0
+    }
+    buf.store %state, 16, 134
+    buf.store %state, 17, 135
+    buf.store %state, 18, 136
+    buf.store %state, 406, 1
+    buf.store %state, 407, 2
+    buf.store %state, 408, 3
+
+    buf.store %state, 0, 0
+    buf.store %state, 2, 3
+    buf.store %state, 3, 0
+    buf.store %state, 4, 0
+    buf.store %state, 5, 4
+    buf.store %state, 6, 2
+    buf.store %state, 7, 0
+    buf.store %state, 8, 8
+    buf.store %state, 9, 8
+    buf.store %state, 13, 3
+    buf.store %state, 14, 0
+
+    // Spawn fresh unoccupied apple via LCG
+    %rs_ap_try = iterate 16 (%rs_pi, %rs_pf = -1) {
+      %rs_pneed = i64.lt %rs_pf, 0
+      %rs_pnext = if %rs_pneed {
+        %rs_r0 = buf.load %state, 12
+        %rs_r1 = i64.mul %rs_r0, 6364136223846793005
+        %rs_r2 = i64.add %rs_r1, 1442695040888963407
+        buf.store %state, 12, %rs_r2
+        %rs_hi = i64.shr %rs_r2, 32
+        %rs_cand = i64.and %rs_hi, 255
+        %rs_oidx = i64.add 272, %rs_cand
+        %rs_occ = buf.load %state, %rs_oidx
+        %rs_empty = i64.eq %rs_occ, 0
+        %rs_pick = if %rs_empty { yield %rs_cand } else { yield -1 }
+        yield %rs_pick
+      } else {
+        yield %rs_pf
+      }
+      yield %rs_pnext
+    }
+
+    %rs_neg = i64.lt %rs_ap_try, 0
+    %rs_cell = if %rs_neg {
+      %rs_fr0 = buf.load %state, 12
+      %rs_fhi = i64.shr %rs_fr0, 32
+      %rs_fstart = i64.and %rs_fhi, 255
+      %rs_fscan = iterate 256 (%rs_fk, %rs_ff = -1) {
+        %rs_fneed = i64.lt %rs_ff, 0
+        %rs_fc0 = i64.add %rs_fstart, %rs_fk
+        %rs_fcand = i64.and %rs_fc0, 255
+        %rs_foidx = i64.add 272, %rs_fcand
+        %rs_focc = buf.load %state, %rs_foidx
+        %rs_fempty = i64.eq %rs_focc, 0
+        %rs_ftake = i64.and %rs_fneed, %rs_fempty
+        %rs_fnxt = if %rs_ftake { yield %rs_fcand } else { yield %rs_ff }
+        yield %rs_fnxt
+      }
+      yield %rs_fscan
+    } else {
+      yield %rs_ap_try
+    }
+
+    %rs_ax = i64.and %rs_cell, 15
+    %rs_ays = i64.shr %rs_cell, 4
+    %rs_ay = i64.and %rs_ays, 15
+    buf.store %state, 10, %rs_ax
+    buf.store %state, 11, %rs_ay
+  } else {
+    %go_now = buf.load %state, 3
+    %is_alive = i64.eq %go_now, 0
+    if %is_alive {
+      // 1. Steering with 180-degree instant self-reversal guard
+      %cur_dir = buf.load %state, 5
+      %in_ge1 = i64.ge %input_dir, 1
+      %in_le4 = i64.le %input_dir, 4
+      %in_valid = i64.and %in_ge1, %in_le4
+
+      %c_is1 = i64.eq %cur_dir, 1
+      %c_is2 = i64.eq %cur_dir, 2
+      %c_is3 = i64.eq %cur_dir, 3
+      %c_is4 = i64.eq %cur_dir, 4
+      %i_is1 = i64.eq %input_dir, 1
+      %i_is2 = i64.eq %input_dir, 2
+      %i_is3 = i64.eq %input_dir, 3
+      %i_is4 = i64.eq %input_dir, 4
+
+      %opp12 = i64.and %c_is1, %i_is2
+      %opp21 = i64.and %c_is2, %i_is1
+      %opp34 = i64.and %c_is3, %i_is4
+      %opp43 = i64.and %c_is4, %i_is3
+      %opp_a = i64.or %opp12, %opp21
+      %opp_b = i64.or %opp34, %opp43
+      %is_opp = i64.or %opp_a, %opp_b
+      %not_opp = i64.eq %is_opp, 0
+      %can_turn = i64.and %in_valid, %not_opp
+
+      %new_dir = if %can_turn { yield %input_dir } else { yield %cur_dir }
+      buf.store %state, 5, %new_dir
+
+      // 2. Compute next head coordinates (nx, ny)
+      %hx = buf.load %state, 8
+      %hy = buf.load %state, 9
+      %d_up = i64.eq %new_dir, 1
+      %d_dn = i64.eq %new_dir, 2
+      %d_lt = i64.eq %new_dir, 3
+      %d_rt = i64.eq %new_dir, 4
+
+      %nx_lt = i64.sub %hx, %d_lt
+      %nx = i64.add %nx_lt, %d_rt
+      %ny_up = i64.sub %hy, %d_up
+      %ny = i64.add %ny_up, %d_dn
+
+      // 3. Wall collision check
+      %oob_xl = i64.lt %nx, 0
+      %oob_xr = i64.ge %nx, 16
+      %oob_yt = i64.lt %ny, 0
+      %oob_yb = i64.ge %ny, 16
+      %oob_x = i64.or %oob_xl, %oob_xr
+      %oob_y = i64.or %oob_yt, %oob_yb
+      %wall_hit = i64.or %oob_x, %oob_y
+
+      if %wall_hit {
+        buf.store %state, 3, 1
+        buf.store %state, 14, 0
+      } else {
+        %ny_sh4 = i64.shl %ny, 4
+        %ncell = i64.or %ny_sh4, %nx
+        %ax_cur = buf.load %state, 10
+        %ay_cur = buf.load %state, 11
+        %eat_x = i64.eq %nx, %ax_cur
+        %eat_y = i64.eq %ny, %ay_cur
+        %ate = i64.and %eat_x, %eat_y
+
+        // Self-collision check (tail cell is legal to enter if vacating this tick)
+        %n_oidx = i64.add 272, %ncell
+        %n_occ = buf.load %state, %n_oidx
+        %occ_nz = i64.gt %n_occ, 0
+
+        %tidx = buf.load %state, 7
+        %t_ridx = i64.add 16, %tidx
+        %tcell = buf.load %state, %t_ridx
+        %eq_tail = i64.eq %ncell, %tcell
+        %not_ate = i64.eq %ate, 0
+        %tail_vacates = i64.and %not_ate, %eq_tail
+        %not_vac = i64.eq %tail_vacates, 0
+        %self_hit = i64.and %occ_nz, %not_vac
+
+        if %self_hit {
+          buf.store %state, 3, 1
+          buf.store %state, 14, 0
+        } else {
+          // If not eating, pop old tail first (handles vacating tail cleanly)
+          if %not_ate {
+            %t_oidx = i64.add 272, %tcell
+            buf.store %state, %t_oidx, 0
+            %tidx_1 = i64.add %tidx, 1
+            %tidx_m = i64.and %tidx_1, 255
+            buf.store %state, 7, %tidx_m
+          }
+
+          // Push new head into ring buffer & occupancy grid
+          %hidx = buf.load %state, 6
+          %hidx_1 = i64.add %hidx, 1
+          %hidx_m = i64.and %hidx_1, 255
+          %h_ridx = i64.add 16, %hidx_m
+          buf.store %state, %h_ridx, %ncell
+          buf.store %state, 6, %hidx_m
+          buf.store %state, 8, %nx
+          buf.store %state, 9, %ny
+
+          %hs0 = buf.load %state, 13
+          %hs1 = i64.add %hs0, 1
+          buf.store %state, 13, %hs1
+          buf.store %state, %n_oidx, %hs1
+
+          %tk0 = buf.load %state, 4
+          %tk1 = i64.add %tk0, 1
+          buf.store %state, 4, %tk1
+          buf.store %state, 14, %ate
+
+          // Handle apple consumption: score/high_score/length + LCG apple spawn
+          if %ate {
+            %sc0 = buf.load %state, 0
+            %sc1 = i64.add %sc0, 1
+            buf.store %state, 0, %sc1
+
+            %hi0 = buf.load %state, 1
+            %is_new_hi = i64.gt %sc1, %hi0
+            if %is_new_hi {
+              buf.store %state, 1, %sc1
+            }
+
+            %ln0 = buf.load %state, 2
+            %ln1 = i64.add %ln0, 1
+            buf.store %state, 2, %ln1
+
+            %board_full = i64.ge %ln1, 256
+            if %board_full {
+              buf.store %state, 3, 1
+              buf.store %state, 10, -1
+              buf.store %state, 11, -1
+            } else {
+              %sp_try = iterate 16 (%sp_i, %sp_f = -1) {
+                %sp_need = i64.lt %sp_f, 0
+                %sp_next = if %sp_need {
+                  %sp_r0 = buf.load %state, 12
+                  %sp_r1 = i64.mul %sp_r0, 6364136223846793005
+                  %sp_r2 = i64.add %sp_r1, 1442695040888963407
+                  buf.store %state, 12, %sp_r2
+                  %sp_hi = i64.shr %sp_r2, 32
+                  %sp_cand = i64.and %sp_hi, 255
+                  %sp_oidx = i64.add 272, %sp_cand
+                  %sp_occ = buf.load %state, %sp_oidx
+                  %sp_empty = i64.eq %sp_occ, 0
+                  %sp_pick = if %sp_empty { yield %sp_cand } else { yield -1 }
+                  yield %sp_pick
+                } else {
+                  yield %sp_f
+                }
+                yield %sp_next
+              }
+
+              %sp_neg = i64.lt %sp_try, 0
+              %sp_cell = if %sp_neg {
+                %sf_r0 = buf.load %state, 12
+                %sf_hi = i64.shr %sf_r0, 32
+                %sf_start = i64.and %sf_hi, 255
+                %sf_scan = iterate 256 (%sf_k, %sf_f = -1) {
+                  %sf_need = i64.lt %sf_f, 0
+                  %sf_c0 = i64.add %sf_start, %sf_k
+                  %sf_cand = i64.and %sf_c0, 255
+                  %sf_oidx = i64.add 272, %sf_cand
+                  %sf_occ = buf.load %state, %sf_oidx
+                  %sf_empty = i64.eq %sf_occ, 0
+                  %sf_take = i64.and %sf_need, %sf_empty
+                  %sf_nxt = if %sf_take { yield %sf_cand } else { yield %sf_f }
+                  yield %sf_nxt
+                }
+                yield %sf_scan
+              } else {
+                yield %sp_try
+              }
+
+              %new_ax = i64.and %sp_cell, 15
+              %new_ays = i64.shr %sp_cell, 4
+              %new_ay = i64.and %new_ays, 15
+              buf.store %state, 10, %new_ax
+              buf.store %state, 11, %new_ay
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // Pure Noble SSA 64x64 RGBA Framebuffer Renderer (4x4 pixels per cell)
+  // =========================================================================
+  %r_go = buf.load %state, 3
+  %r_dir = buf.load %state, 5
+  %r_ax = buf.load %state, 10
+  %r_ay = buf.load %state, 11
+  %r_hstamp = buf.load %state, 13
+  %r_fc = buf.load %state, 15
+
+  // Border color: crisp sky cyan while playing, red/amber flash when game_over == 1
+  %r_fsh = i64.shr %r_fc, 1
+  %r_flash = i64.and %r_fsh, 1
+  %brd_rgb = if %r_go {
+    %brd_f = if %r_flash { yield 0xfbb024 } else { yield 0xf84848 }
+    yield %brd_f
+  } else {
+    yield 0x2a9ce0
+  }
+
+  %rd_up = i64.eq %r_dir, 1
+  %rd_dn = i64.eq %r_dir, 2
+  %rd_lt = i64.eq %r_dir, 3
+  %rd_rt = i64.eq %r_dir, 4
+
+  for %ry = 0..16 {
+    %ry_sh4 = i64.shl %ry, 4
+    %ry_px0 = i64.shl %ry, 2
+    for %rx = 0..16 {
+      %rcell = i64.or %ry_sh4, %rx
+      %roidx = i64.add 272, %rcell
+      %rocc = buf.load %state, %roidx
+      %ris_snake = i64.gt %rocc, 0
+      %ris_head = i64.eq %rocc, %r_hstamp
+      %req_ax = i64.eq %rx, %r_ax
+      %req_ay = i64.eq %ry, %r_ay
+      %ris_apple = i64.and %req_ax, %req_ay
+
+      // Subtle dark checkerboard (+ warm crimson tint when game_over == 1)
+      %rpar0 = i64.xor %rx, %ry
+      %rpar = i64.and %rpar0, 1
+      %bg_base = if %rpar { yield 0x121a28 } else { yield 0x0d131d }
+      %bg_tint = if %r_go { yield 0x160000 } else { yield 0 }
+      %bg_rgb = i64.add %bg_base, %bg_tint
+
+      // Gradient emerald -> cyan-teal body color from segment age
+      %rage = i64.sub %r_hstamp, %rocc
+      %rage_hi = i64.gt %rage, 16
+      %rstep = if %rage_hi { yield 16 } else { yield %rage }
+      %body_r = i64.sub 32, %rstep
+      %body_g5 = i64.mul %rstep, 5
+      %body_g = i64.sub 226, %body_g5
+      %body_b2 = i64.shl %rstep, 1
+      %body_b = i64.add 148, %body_b2
+
+      %br_sh = i64.shl %body_r, 16
+      %bg_sh = i64.shl %body_g, 8
+      %b_rg = i64.or %br_sh, %bg_sh
+      %body_rgb = i64.or %b_rg, %body_b
+
+      %rim_r = i64.sub %body_r, 6
+      %rim_gs = i64.shr %body_g, 2
+      %rim_g = i64.sub %body_g, %rim_gs
+      %rim_bs = i64.shr %body_b, 2
+      %rim_b = i64.sub %body_b, %rim_bs
+      %rr_sh = i64.shl %rim_r, 16
+      %rg_sh = i64.shl %rim_g, 8
+      %r_rg = i64.or %rr_sh, %rg_sh
+      %rim_rgb = i64.or %r_rg, %rim_b
+
+      %rx_px0 = i64.shl %rx, 2
+
+      for %sy = 0..4 {
+        %py = i64.or %ry_px0, %sy
+        %py_row = i64.shl %py, 8
+        %py_is0 = i64.eq %py, 0
+        %py_is63 = i64.eq %py, 63
+        %py_edge = i64.or %py_is0, %py_is63
+
+        %sy_is0 = i64.eq %sy, 0
+        %sy_is1 = i64.eq %sy, 1
+        %sy_is2 = i64.eq %sy, 2
+        %sy_is3 = i64.eq %sy, 3
+        %sy_mid = i64.or %sy_is1, %sy_is2
+        %sy_out = i64.or %sy_is0, %sy_is3
+
+        for %sx = 0..4 {
+          %px = i64.or %rx_px0, %sx
+          %px_off = i64.shl %px, 2
+          %pbase = i64.or %py_row, %px_off
+
+          %px_is0 = i64.eq %px, 0
+          %px_is63 = i64.eq %px, 63
+          %px_edge = i64.or %px_is0, %px_is63
+          %is_border = i64.or %px_edge, %py_edge
+
+          %sx_is0 = i64.eq %sx, 0
+          %sx_is1 = i64.eq %sx, 1
+          %sx_is2 = i64.eq %sx, 2
+          %sx_is3 = i64.eq %sx, 3
+          %sx_mid = i64.or %sx_is1, %sx_is2
+          %sx_out = i64.or %sx_is0, %sx_is3
+          %is_core = i64.and %sx_mid, %sy_mid
+
+          // Directional eyes on snake head
+          %e_up0 = i64.and %sx_out, %sy_is1
+          %e_up = i64.and %rd_up, %e_up0
+          %e_dn0 = i64.and %sx_out, %sy_is2
+          %e_dn = i64.and %rd_dn, %e_dn0
+          %e_lt0 = i64.and %sx_is1, %sy_out
+          %e_lt = i64.and %rd_lt, %e_lt0
+          %e_rt0 = i64.and %sx_is2, %sy_out
+          %e_rt = i64.and %rd_rt, %e_rt0
+          %e_v = i64.or %e_up, %e_dn
+          %e_h = i64.or %e_lt, %e_rt
+          %is_eye = i64.or %e_v, %e_h
+
+          // Apple pixel-art sub-masks
+          %a_c0 = i64.and %sy_is0, %sx_out
+          %a_c3 = i64.and %sy_is3, %sx_out
+          %a_bg = i64.or %a_c0, %a_c3
+          %a_stem = i64.and %sy_is0, %sx_is1
+          %a_leaf = i64.and %sy_is0, %sx_is2
+          %a_hi = i64.and %sy_is1, %sx_is1
+          %a_shad = i64.or %sy_is3, %sx_is3
+
+          %rgb = if %is_border {
+            yield %brd_rgb
+          } else {
+            %rgb1 = if %ris_head {
+              %hrgb = if %is_eye {
+                yield 0x080f18
+              } else {
+                %hrgb2 = if %is_core { yield 0x7effca } else { yield 0x34f2a2 }
+                yield %hrgb2
+              }
+              yield %hrgb
+            } else {
+              %rgb2 = if %ris_snake {
+                %brgb = if %is_core { yield %body_rgb } else { yield %rim_rgb }
+                yield %brgb
+              } else {
+                %rgb3 = if %ris_apple {
+                  %argb0 = if %a_bg {
+                    yield %bg_rgb
+                  } else {
+                    %argb1 = if %a_stem {
+                      yield 0xa87848
+                    } else {
+                      %argb2 = if %a_leaf {
+                        yield 0x6ee76e
+                      } else {
+                        %argb3 = if %a_hi {
+                          yield 0xffe082
+                        } else {
+                          %argb4 = if %a_shad { yield 0xda3a2e } else { yield 0xfb5c44 }
+                          yield %argb4
+                        }
+                        yield %argb3
+                      }
+                      yield %argb2
+                    }
+                    yield %argb1
+                  }
+                  yield %argb0
+                } else {
+                  yield %bg_rgb
+                }
+                yield %rgb3
+              }
+              yield %rgb2
+            }
+            yield %rgb1
+          }
+
+          %pr0 = i64.shr %rgb, 16
+          %pr = i64.and %pr0, 255
+          %pg0 = i64.shr %rgb, 8
+          %pg = i64.and %pg0, 255
+          %pb = i64.and %rgb, 255
+
+          %p1 = i64.add %pbase, 1
+          %p2 = i64.add %pbase, 2
+          %p3 = i64.add %pbase, 3
+          buf.store.u8 %fb, %pbase, %pr
+          buf.store.u8 %fb, %p1, %pg
+          buf.store.u8 %fb, %p2, %pb
+          buf.store.u8 %fb, %p3, 255
+        }
+      }
+    }
+  }
+
+  // Pack status return value:
+  //   bits 0..15:  score
+  //   bits 16..31: length
+  //   bits 32..47: high_score
+  //   bit  48:     game_over
+  //   bits 49..51: dir
+  %out_sc = buf.load %state, 0
+  %out_hi = buf.load %state, 1
+  %out_ln = buf.load %state, 2
+  %out_go = buf.load %state, 3
+  %out_dr = buf.load %state, 5
+
+  %p_sc = i64.and %out_sc, 65535
+  %p_ln0 = i64.and %out_ln, 65535
+  %p_ln = i64.shl %p_ln0, 16
+  %p_hi0 = i64.and %out_hi, 65535
+  %p_hi = i64.shl %p_hi0, 32
+  %p_go0 = i64.and %out_go, 1
+  %p_go = i64.shl %p_go0, 48
+  %p_dr0 = i64.and %out_dr, 7
+  %p_dr = i64.shl %p_dr0, 49
+
+  %pk0 = i64.or %p_sc, %p_ln
+  %pk1 = i64.or %pk0, %p_hi
+  %pk2 = i64.or %pk1, %p_go
+  %pk3 = i64.or %pk2, %p_dr
+  ret %pk3
+}
