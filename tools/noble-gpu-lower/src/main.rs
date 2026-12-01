@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use noble_gpu_lower::affine_check::{
     audit_lowered_llvm_provenance, check_noble_buffer_linearity, AffineProofCertificate,
 };
+use noble_gpu_lower::avx2_emit::{run_emit_avx2_pcc, EmitAvx2PccArgs};
 use noble_gpu_lower::build_ffi::{run_build_ffi, BuildFfiArgs};
 use noble_gpu_lower::certify::{
     run_build_native, run_certify_kernel, run_unified_certify, BuildNativeArgs, CertifyArgs,
@@ -520,6 +521,7 @@ fn cli_has_flag(args: &[String], flag: &str) -> bool {
 
 fn parse_lean_trust_options(args: &[String]) -> Result<LeanTrustOptions, PccElfError> {
     let expected_lean_sha256 = cli_arg_val(args, "--expected-lean-sha256");
+    let expected_libleanshared_sha256 = cli_arg_val(args, "--expected-libleanshared-sha256");
     let allow_unpinned_lean = cli_has_flag(args, "--allow-unpinned-lean");
     let expected_source_closure = cli_arg_val(args, "--expected-source-closure");
     let expected_olean_blake3 = match cli_arg_val(args, "--expected-olean-blake3") {
@@ -529,6 +531,7 @@ fn parse_lean_trust_options(args: &[String]) -> Result<LeanTrustOptions, PccElfE
     let require_pinned_oleans = cli_has_flag(args, "--require-pinned-oleans");
     Ok(LeanTrustOptions {
         expected_lean_sha256,
+        expected_libleanshared_sha256,
         allow_unpinned_lean,
         expected_source_closure,
         expected_olean_blake3,
@@ -1259,6 +1262,11 @@ fn main() {
             },
             None => None,
         };
+        let requires_avx2_popcnt = if cli_has_flag(rest, "--requires-avx2-popcnt") {
+            Some(true)
+        } else {
+            None
+        };
         let rargs = RegisterRefinementArgs {
             store_path,
             ref_path,
@@ -1272,6 +1280,7 @@ fn main() {
             proof_scope,
             stmt_blake3,
             required_out_bytes,
+            requires_avx2_popcnt,
         };
         match run_register_refinement(&rargs) {
             Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
@@ -1722,6 +1731,66 @@ fn main() {
                         fail.text_blake3.as_deref(),
                         fail.ssa_blake3.as_deref(),
                     ))
+                    .unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("emit-avx2-pcc") {
+        let rest = &args[2..];
+        let ssa_path = match cli_arg_val(rest, "--ssa") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-avx2-pcc requires --ssa <PATH> --fn <FN_NAME> --out-elf <PATH>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let fn_name = match cli_arg_val(rest, "--fn") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-avx2-pcc requires --fn <FN_NAME>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let out_elf_path = match cli_arg_val(rest, "--out-elf") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-avx2-pcc requires --out-elf <PATH>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let eargs = EmitAvx2PccArgs {
+            ssa_path,
+            fn_name,
+            out_elf_path,
+        };
+        match run_emit_avx2_pcc(&eargs) {
+            Ok(receipt) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                );
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "rejected",
+                        "compiled": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                    }))
                     .unwrap_or_default()
                 );
                 std::process::exit(1);

@@ -35,14 +35,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::blake3_domain;
 use crate::pcc_elf::{
-    build_mem_tcb_disclosure, compute_proof_cache_key, emit_lean_byte_list,
-    ensure_authenticated_oleans, extract_elf_symbol_text, generate_audit_nonce_hex,
-    hash_pcc_ssa_source, normalize_hash_64_hex, resolve_and_verify_lean_binary,
-    validate_carrier_fn_name, validate_carrier_hex_bytes, validate_carrier_ssa_ident,
-    EnsureOleansRequest, LeanTrustOptions, PccElfError, TcbDisclosure, VerifyElfPccFailure,
-    DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, MAX_PCC_NOTE_BYTES, MAX_PCC_SSA_BYTES,
-    MAX_PCC_TEXT_BYTES, PCC_AUDIT_NONCE_PREFIX, PCC_NOTE_OWNER, PCC_NOTE_SECTION,
-    PCC_NOTE_TYPE_PROOF,
+    apply_scrubbed_lean_env, build_mem_tcb_disclosure, compute_proof_cache_key,
+    emit_lean_byte_list, ensure_authenticated_oleans, extract_elf_symbol_text,
+    generate_audit_nonce_hex, hash_pcc_ssa_source, normalize_hash_64_hex,
+    resolve_and_verify_lean_toolchain, validate_carrier_fn_name, validate_carrier_hex_bytes,
+    validate_carrier_ssa_ident, EnsureOleansRequest, LeanTrustOptions, PccElfError, TcbDisclosure,
+    VerifyElfPccFailure, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, MAX_PCC_NOTE_BYTES,
+    MAX_PCC_SSA_BYTES, MAX_PCC_TEXT_BYTES, PCC_AUDIT_NONCE_PREFIX, PCC_NOTE_OWNER,
+    PCC_NOTE_SECTION, PCC_NOTE_TYPE_PROOF,
 };
 use crate::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
 
@@ -72,14 +72,25 @@ pub const ANCHORED_UNBOUNDED_OLEAN_BLAKE3: &[(&str, &str)] = &[
     ),
 ];
 
+/// Optional compiled-in BLAKE3 anchor for the 4-module AVX2 pure-kernel unbounded source closure
+/// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`, `X86_64Avx2Sem.lean`).
+pub const ANCHORED_AVX2_SOURCE_CLOSURE: Option<&str> = None;
+
+/// Optional compiled-in deterministic BLAKE3 `.olean` anchors for `ProofMode::Avx2Unbounded`.
+pub const ANCHORED_AVX2_OLEAN_BLAKE3: &[(&str, &str)] = &[];
+
 pub const PCC_MEM_PROOF_SCHEMA: &str = "noble-pcc-mem-btv/v2";
 pub const PCC_MEM_PROOF_SCHEMA_V3: &str = "noble-pcc-mem-btv/v3";
 pub const PCC_MEM_SEMANTICS_DOMAIN: &str = "noble-pcc-mem-semantics/v2";
 pub const PCC_MEM_SEMANTICS_DOMAIN_UNBOUNDED: &str = "noble-pcc-mem-semantics/v3-unbounded";
+pub const PCC_MEM_SEMANTICS_DOMAIN_AVX2_UNBOUNDED: &str =
+    "noble-pcc-mem-semantics/v4-avx2-unbounded";
 pub const PCC_MEM_THEOREM_NAME: &str = "noble_mem_btv_sound";
 pub const PCC_MEM_ASSURANCE_TIER: &str = "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)";
 pub const PCC_MEM_ASSURANCE_TIER_UNBOUNDED: &str = "Tier A (memory+unbounded-loop ∀n, System V ABI + poison flags + caller-memory frame condition, inductive loop-invariant BTV via Lean 4.35 ofReduceBool)";
+pub const PCC_MEM_ASSURANCE_TIER_AVX2_UNBOUNDED: &str = "Tier A (AVX2 256-bit SIMD + POPCNT unbounded ∀n, System V ABI + poison flags + caller-memory frame condition, 100% pure Lean 4.35 kernel proofs ONLY — 0 native axioms)";
 pub const PCC_UNBOUNDED_INVARIANT_KIND: &str = "x86_64_loop_inv_inductive_v1";
+pub const PCC_AVX2_UNBOUNDED_INVARIANT_KIND: &str = "x86_64_avx2_nibble_lut_pure_kernel_v1";
 
 pub const DEFAULT_MEM_LEAN_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_MEM_UNROLL: usize = 32;
@@ -110,6 +121,7 @@ static MEM_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub enum ProofMode {
     Bounded,
     Unbounded,
+    Avx2Unbounded,
 }
 
 impl ProofMode {
@@ -117,11 +129,22 @@ impl ProofMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "bounded" => Ok(Self::Bounded),
             "unbounded" => Ok(Self::Unbounded),
+            "avx2-unbounded" => Ok(Self::Avx2Unbounded),
             other => Err(PccElfError::new(
                 "E_USAGE",
-                format!("invalid --proof-mode `{other}` (expected `unbounded` or `bounded`)"),
+                format!(
+                    "invalid --proof-mode `{other}` (expected `unbounded`, `avx2-unbounded`, or `bounded`)"
+                ),
             )),
         }
+    }
+
+    pub fn is_unbounded(self) -> bool {
+        matches!(self, Self::Unbounded | Self::Avx2Unbounded)
+    }
+
+    pub fn requires_avx2_popcnt(self) -> bool {
+        matches!(self, Self::Avx2Unbounded)
     }
 }
 
@@ -168,6 +191,8 @@ pub struct NoblePccMemProofNote {
     pub proof_scope: Option<ProofScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unbounded_loop_spec: Option<UnboundedLoopSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_avx2_popcnt: Option<bool>,
 }
 
 /// Receipt returned by `prove-mem-btv`.
@@ -198,8 +223,11 @@ pub struct ProveMemBtvReceipt {
     pub fuel: usize,
     pub writable_buf_params: Vec<String>,
     pub frame_condition_proved: bool,
+    pub requires_avx2_popcnt: bool,
     pub lean_version: String,
     pub lean_binary_sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub libleanshared_sha256: String,
     pub source_closure_anchored: bool,
     pub olean_manifest_pinned: bool,
     pub olean_module_blake3: BTreeMap<String, String>,
@@ -245,8 +273,11 @@ pub struct VerifyMemPccReceipt {
     pub fuel: usize,
     pub writable_buf_params: Vec<String>,
     pub frame_condition_proved: bool,
+    pub requires_avx2_popcnt: bool,
     pub lean_version: String,
     pub lean_binary_sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub libleanshared_sha256: String,
     pub source_closure_anchored: bool,
     pub olean_manifest_pinned: bool,
     pub olean_module_blake3: BTreeMap<String, String>,
@@ -1379,6 +1410,7 @@ const ALLOWED_MEM_V3_NOTE_KEYS: &[&str] = &[
     "btv_proved",
     "proof_scope",
     "unbounded_loop_spec",
+    "requires_avx2_popcnt",
 ];
 
 /// Strictly validates all carrier grammar fields before emitting any Lean code or note payload.
@@ -2386,6 +2418,27 @@ pub fn compute_mem_semantics_blake3_for_mode(
             buf.extend_from_slice(&inv_src);
             Ok(blake3_domain(PCC_MEM_SEMANTICS_DOMAIN_UNBOUNDED, &buf))
         }
+        ProofMode::Avx2Unbounded => {
+            let inv_lean_path = proof_dir.join("X86_64LoopInv.lean");
+            let inv_src = fs::read(&inv_lean_path).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_PROOF_LIB_MISSING",
+                    format!("failed reading {}: {e}", inv_lean_path.display()),
+                )
+            })?;
+            let avx2_lean_path = proof_dir.join("X86_64Avx2Sem.lean");
+            let avx2_src = fs::read(&avx2_lean_path).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_PROOF_LIB_MISSING",
+                    format!("failed reading {}: {e}", avx2_lean_path.display()),
+                )
+            })?;
+            buf.push(0);
+            buf.extend_from_slice(&inv_src);
+            buf.push(0);
+            buf.extend_from_slice(&avx2_src);
+            Ok(blake3_domain(PCC_MEM_SEMANTICS_DOMAIN_AVX2_UNBOUNDED, &buf))
+        }
     }
 }
 
@@ -2457,6 +2510,13 @@ fn emit_mem_pcc_audit_section(
         }
     }
     let exact_list_literal = format!("[{}]", quoted_lib_axioms.join(", "));
+    let allow_consumer_bv = proof_mode != ProofMode::Avx2Unbounded;
+    let allowed_expr = if allow_consumer_bv {
+        "    s == \"propext\" || s == \"Classical.choice\" || s == \"Quot.sound\" ||\n    isConsumerBvAx s || exactLibAxioms.contains s".to_string()
+    } else {
+        // STRICT ZERO NATIVE AXIOMS in `ProofMode::Avx2Unbounded`!
+        "    s == \"propext\" || s == \"Classical.choice\" || s == \"Quot.sound\"".to_string()
+    };
     vec![
         String::new(),
         "section NobleMemPccAudit".to_string(),
@@ -2498,8 +2558,7 @@ fn emit_mem_pcc_audit_section(
         format!("  let exactLibAxioms : List String := {exact_list_literal}"),
         "  let allowed (ax : Name) : Bool :=".to_string(),
         "    let s := ax.toString".to_string(),
-        "    s == \"propext\" || s == \"Classical.choice\" || s == \"Quot.sound\" ||".to_string(),
-        "    isConsumerBvAx s || exactLibAxioms.contains s".to_string(),
+        allowed_expr,
         "  let forbidden := axioms.filter (fun ax => !allowed ax)".to_string(),
         "  if !forbidden.isEmpty then".to_string(),
         "    let fStr := String.intercalate \", \" (forbidden.toList.map Name.toString)"
@@ -2672,16 +2731,46 @@ pub fn render_unbounded_mem_btv_lean_module_with_nonce(
     Ok((lines.join("\n"), stmt_blake3))
 }
 
+/// Constructs the 100% consumer-owned Lean 4.35 pure-kernel AVX2 unbounded `∀n < 2^62`
+/// verification module directly against `X86_64Avx2Sem.memAbiRefinesAvx2UnboundedProg` and
+/// `avx2_nibble_lut_btv_prove` (ZERO `bv_decide`, ZERO native axioms — `[propext, Classical.choice, Quot.sound]` ONLY!).
+pub fn render_avx2_unbounded_mem_btv_lean_module_with_nonce(
+    text_bytes: &[u8],
+    ssa_fn: &PccMemFunction,
+    audit_nonce: &str,
+) -> Result<(String, String), PccElfError> {
+    let spec = derive_unbounded_loop_spec(ssa_fn)?;
+    let byte_list = emit_lean_byte_list(text_bytes);
+    let prog_term = emit_lean_mem_program(ssa_fn, 0);
+    let out_bytes: u64 = (spec.writable_words as u64).saturating_mul(8);
+    let full_prop = format!(
+        "X86_64Avx2Sem.memAbiRefinesAvx2UnboundedProg {byte_list} {prog_term} {out_bytes}#64 (X86_64Avx2Sem.avx2LinearFuel 64 24)"
+    );
+    let stmt_blake3 = blake3::hash(full_prop.as_bytes()).to_hex().to_string();
+    let mut lines = vec![
+        "import Lean".to_string(),
+        "import NobleMemSem".to_string(),
+        "import X86_64MemSem".to_string(),
+        "import X86_64LoopInv".to_string(),
+        "import X86_64Avx2Sem".to_string(),
+        String::new(),
+        "set_option maxHeartbeats 1600000 in".to_string(),
+        format!("theorem {PCC_MEM_THEOREM_NAME} :"),
+        format!("    {full_prop} := by"),
+        "  avx2_nibble_lut_btv_prove".to_string(),
+    ];
+    lines.extend(emit_mem_pcc_audit_section(
+        &full_prop,
+        audit_nonce,
+        &stmt_blake3,
+        ProofMode::Avx2Unbounded,
+    ));
+    Ok((lines.join("\n"), stmt_blake3))
+}
+
 // ============================================================================
 // Sandboxed Pinned Lean 4.35 Execution & Content-Addressed `.olean` Cache
 // ============================================================================
-
-fn minimal_lean_env_path(lean_bin: &Path) -> String {
-    lean_bin
-        .parent()
-        .map(|d| d.display().to_string())
-        .unwrap_or_else(|| "/usr/bin:/bin".to_string())
-}
 
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
@@ -2830,15 +2919,7 @@ impl LeanSandbox {
     }
 
     fn apply_sanitized_env(&self, cmd: &mut Command, lean_bin: &Path, olean_dir: Option<&Path>) {
-        cmd.current_dir(&self.cwd)
-            .env_clear()
-            .env("PATH", minimal_lean_env_path(lean_bin))
-            .env("HOME", &self.home)
-            .env("TMPDIR", &self.tmp)
-            .env("LANG", "C.UTF-8");
-        if let Some(dir) = olean_dir {
-            cmd.env("LEAN_PATH", dir);
-        }
+        apply_scrubbed_lean_env(cmd, lean_bin, &self.cwd, &self.home, &self.tmp, olean_dir);
     }
 }
 
@@ -2889,6 +2970,7 @@ pub struct MemAxiomBreakdown {
 struct LeanCheckResult {
     lean_version: String,
     lean_binary_sha256: String,
+    libleanshared_sha256: String,
     semantics_blake3: String,
     source_closure_anchored: bool,
     olean_manifest_pinned: bool,
@@ -2952,13 +3034,16 @@ pub fn is_allowed_mem_btv_axiom_for_mode(
     theorem_name: &str,
     proof_mode: ProofMode,
 ) -> bool {
-    if is_standard_lean_axiom(axiom) || is_consumer_bv_decide_axiom(axiom, theorem_name) {
+    if is_standard_lean_axiom(axiom) {
         return true;
     }
     match proof_mode {
-        ProofMode::Unbounded => false,
+        // STRICT ZERO NATIVE AXIOMS: only `[propext, Classical.choice, Quot.sound]`!
+        ProofMode::Avx2Unbounded => false,
+        ProofMode::Unbounded => is_consumer_bv_decide_axiom(axiom, theorem_name),
         ProofMode::Bounded => {
-            ALLOWED_MEM_LIBRARY_AXIOMS.contains(&axiom)
+            is_consumer_bv_decide_axiom(axiom, theorem_name)
+                || ALLOWED_MEM_LIBRARY_AXIOMS.contains(&axiom)
                 || ALLOWED_LOOP_INV_LIBRARY_AXIOMS.contains(&axiom)
         }
     }
@@ -3089,16 +3174,23 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
         trust,
     } = *req;
 
-    // 1. Hash and verify the actual `lean` executable bytes BEFORE spawning it (`E_PCC_LEAN_BINARY_MISMATCH`).
-    let (verified_lean_bin, lean_binary_sha256) =
-        resolve_and_verify_lean_binary(lean_bin, trust)?;
+    // 1. Hash and verify BOTH the `lean` executable AND sibling `../lib/lean/libleanshared.so`
+    //    BEFORE spawning Lean (`E_PCC_LEAN_BINARY_MISMATCH` / `E_PCC_LIBLEANSHARED_MISMATCH`).
+    let verified_tc = resolve_and_verify_lean_toolchain(lean_bin, trust)?;
+    let verified_lean_bin = verified_tc.lean_bin;
+    let lean_binary_sha256 = verified_tc.lean_binary_sha256;
+    let libleanshared_sha256 = verified_tc.libleanshared_sha256;
 
     // 2. Compute semantics source closure and enforce `--expected-source-closure` / compiled-in anchor.
     let semantics_blake3 = compute_mem_semantics_blake3_for_mode(proof_dir, proof_mode)?;
     let expected_closure: Option<String> = if let Some(explicit) = &trust.expected_source_closure {
         Some(normalize_hash_64_hex(explicit, "--expected-source-closure")?)
-    } else if proof_mode == ProofMode::Unbounded && !trust.allow_unpinned_lean {
-        ANCHORED_SOURCE_CLOSURE.map(ToString::to_string)
+    } else if !trust.allow_unpinned_lean {
+        match proof_mode {
+            ProofMode::Unbounded => ANCHORED_SOURCE_CLOSURE.map(ToString::to_string),
+            ProofMode::Avx2Unbounded => ANCHORED_AVX2_SOURCE_CLOSURE.map(ToString::to_string),
+            ProofMode::Bounded => None,
+        }
     } else {
         None
     };
@@ -3128,10 +3220,15 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
             modules.push(("X86_64LoopInv", proof_dir.join("X86_64LoopInv.lean")));
             "mem-v3-unbounded"
         }
+        ProofMode::Avx2Unbounded => {
+            modules.push(("X86_64LoopInv", proof_dir.join("X86_64LoopInv.lean")));
+            modules.push(("X86_64Avx2Sem", proof_dir.join("X86_64Avx2Sem.lean")));
+            "mem-v4-avx2-unbounded"
+        }
     };
     // Resolve effective `.olean` BLAKE3 pins: explicit CLI `--expected-olean-blake3` takes
-    // precedence; otherwise, for the compiled-in anchored unbounded closure + pinned Lean 4.35,
-    // automatically enforce `ANCHORED_UNBOUNDED_OLEAN_BLAKE3` by default!
+    // precedence; otherwise, for compiled-in anchored closures + pinned Lean 4.35, automatically
+    // enforce the compiled-in `.olean` pins by default!
     let effective_olean_pins: BTreeMap<String, String> = if !trust.expected_olean_blake3.is_empty()
     {
         trust.expected_olean_blake3.clone()
@@ -3141,6 +3238,16 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
         && lean_binary_sha256 == crate::pcc_elf::PINNED_LEAN_435_BINARY_SHA256
     {
         ANCHORED_UNBOUNDED_OLEAN_BLAKE3
+            .iter()
+            .map(|(m, h)| ((*m).to_string(), (*h).to_string()))
+            .collect()
+    } else if proof_mode == ProofMode::Avx2Unbounded
+        && !trust.allow_unpinned_lean
+        && !ANCHORED_AVX2_OLEAN_BLAKE3.is_empty()
+        && ANCHORED_AVX2_SOURCE_CLOSURE == Some(semantics_blake3.as_str())
+        && lean_binary_sha256 == crate::pcc_elf::PINNED_LEAN_435_BINARY_SHA256
+    {
+        ANCHORED_AVX2_OLEAN_BLAKE3
             .iter()
             .map(|(m, h)| ((*m).to_string(), (*h).to_string()))
             .collect()
@@ -3224,6 +3331,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
     Ok(LeanCheckResult {
         lean_version,
         lean_binary_sha256,
+        libleanshared_sha256,
         semantics_blake3,
         source_closure_anchored,
         olean_manifest_pinned: olean_dir.manifest_pinned,
@@ -3361,6 +3469,27 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
                 sb,
             )
         }
+        ProofMode::Avx2Unbounded => {
+            let mut spec = derive_unbounded_loop_spec(&ssa_fn)?;
+            spec.invariant_kind = PCC_AVX2_UNBOUNDED_INVARIANT_KIND.to_string();
+            let scope = ProofScope::Unbounded {
+                max_admissible_len: spec.max_admissible_len,
+            };
+            let (lm, sb) = render_avx2_unbounded_mem_btv_lean_module_with_nonce(
+                &extracted.bytes,
+                &ssa_fn,
+                &audit_nonce,
+            )?;
+            (
+                PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+                PCC_MEM_ASSURANCE_TIER_AVX2_UNBOUNDED.to_string(),
+                scope,
+                Some(spec),
+                Vec::new(),
+                lm,
+                sb,
+            )
+        }
     };
 
     let check = run_lean_mem_btv_check(&LeanMemCheckRequest {
@@ -3383,11 +3512,14 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
     let tcb_disclosure = build_mem_tcb_disclosure(
         &check.lean_version,
         &check.lean_binary_sha256,
+        &check.libleanshared_sha256,
         check.source_closure_anchored,
         check.olean_manifest_pinned,
         args.cold_verify,
-        args.proof_mode == ProofMode::Unbounded,
+        args.proof_mode.is_unbounded(),
+        args.proof_mode == ProofMode::Avx2Unbounded,
     );
+    let requires_avx2_popcnt = args.proof_mode.requires_avx2_popcnt();
 
     let note = NoblePccMemProofNote {
         schema: schema.clone(),
@@ -3412,6 +3544,11 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
             None
         },
         unbounded_loop_spec,
+        requires_avx2_popcnt: if requires_avx2_popcnt {
+            Some(true)
+        } else {
+            None
+        },
     };
 
     let out_elf_path_str = if let Some(out_path) = &args.out_elf_path {
@@ -3462,8 +3599,10 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
         fuel: args.fuel,
         writable_buf_params,
         frame_condition_proved: true,
+        requires_avx2_popcnt,
         lean_version: check.lean_version,
         lean_binary_sha256: check.lean_binary_sha256,
+        libleanshared_sha256: check.libleanshared_sha256,
         source_closure_anchored: check.source_closure_anchored,
         olean_manifest_pinned: check.olean_manifest_pinned,
         olean_module_blake3: check.olean_module_blake3,
@@ -3649,14 +3788,41 @@ pub fn run_verify_mem_pcc(
     let note_mode = match note.schema.as_str() {
         PCC_MEM_PROOF_SCHEMA => ProofMode::Bounded,
         PCC_MEM_PROOF_SCHEMA_V3 => match note.proof_scope {
-            Some(ProofScope::Unbounded { .. }) => ProofMode::Unbounded,
+            Some(ProofScope::Unbounded { .. }) => {
+                if note.requires_avx2_popcnt == Some(true)
+                    || note
+                        .unbounded_loop_spec
+                        .as_ref()
+                        .is_some_and(|s| s.invariant_kind == PCC_AVX2_UNBOUNDED_INVARIANT_KIND)
+                {
+                    ProofMode::Avx2Unbounded
+                } else {
+                    ProofMode::Unbounded
+                }
+            }
             _ => ProofMode::Bounded,
         },
         _ => ProofMode::Bounded,
     };
     let effective_mode = match args.proof_mode {
+        Some(ProofMode::Avx2Unbounded) => {
+            if note_mode != ProofMode::Avx2Unbounded {
+                return Err(verify_fail(
+                    PccElfError::new(
+                        "E_PCC_PROOF_SCOPE_MISMATCH",
+                        format!(
+                            "verify-mem-pcc requested `--proof-mode avx2-unbounded`, but embedded note `{}` does not claim AVX2 unbounded scope",
+                            note.schema
+                        ),
+                    ),
+                    Some(actual_text_blake3),
+                    Some(expected_ssa_blake3),
+                ));
+            }
+            ProofMode::Avx2Unbounded
+        }
         Some(ProofMode::Unbounded) => {
-            if note_mode != ProofMode::Unbounded {
+            if !note_mode.is_unbounded() {
                 return Err(verify_fail(
                     PccElfError::new(
                         "E_PCC_PROOF_SCOPE_MISMATCH",
@@ -3760,6 +3926,36 @@ pub fn run_verify_mem_pcc(
             })?;
             (scope, PCC_MEM_ASSURANCE_TIER_UNBOUNDED.to_string(), lm, sb)
         }
+        ProofMode::Avx2Unbounded => {
+            let spec = derive_unbounded_loop_spec(&ssa_fn).map_err(|e| {
+                verify_fail(
+                    e,
+                    Some(actual_text_blake3.clone()),
+                    Some(expected_ssa_blake3.clone()),
+                )
+            })?;
+            let scope = ProofScope::Unbounded {
+                max_admissible_len: spec.max_admissible_len,
+            };
+            let (lm, sb) = render_avx2_unbounded_mem_btv_lean_module_with_nonce(
+                &extracted.bytes,
+                &ssa_fn,
+                &audit_nonce,
+            )
+            .map_err(|e| {
+                verify_fail(
+                    e,
+                    Some(actual_text_blake3.clone()),
+                    Some(expected_ssa_blake3.clone()),
+                )
+            })?;
+            (
+                scope,
+                PCC_MEM_ASSURANCE_TIER_AVX2_UNBOUNDED.to_string(),
+                lm,
+                sb,
+            )
+        }
     };
 
     let check = run_lean_mem_btv_check(&LeanMemCheckRequest {
@@ -3790,11 +3986,14 @@ pub fn run_verify_mem_pcc(
     let tcb_disclosure = build_mem_tcb_disclosure(
         &check.lean_version,
         &check.lean_binary_sha256,
+        &check.libleanshared_sha256,
         check.source_closure_anchored,
         check.olean_manifest_pinned,
         args.cold_verify,
-        effective_mode == ProofMode::Unbounded,
+        effective_mode.is_unbounded(),
+        effective_mode == ProofMode::Avx2Unbounded,
     );
+    let requires_avx2_popcnt = effective_mode.requires_avx2_popcnt();
     let max_admissible_len_str = proof_scope.max_admissible_len_str();
 
     Ok(VerifyMemPccReceipt {
@@ -3823,8 +4022,10 @@ pub fn run_verify_mem_pcc(
         fuel,
         writable_buf_params,
         frame_condition_proved: true,
+        requires_avx2_popcnt,
         lean_version: check.lean_version,
         lean_binary_sha256: check.lean_binary_sha256,
+        libleanshared_sha256: check.libleanshared_sha256,
         source_closure_anchored: check.source_closure_anchored,
         olean_manifest_pinned: check.olean_manifest_pinned,
         olean_module_blake3: check.olean_module_blake3,
@@ -3966,6 +4167,7 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
             btv_proved: true,
             proof_scope: None,
             unbounded_loop_spec: None,
+            requires_avx2_popcnt: None,
         };
         let encoded = encode_mem_pcc_note_payload(&valid_note).unwrap();
         let decoded = parse_mem_pcc_note_payload(&encoded).unwrap();

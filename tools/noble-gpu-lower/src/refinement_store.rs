@@ -322,6 +322,8 @@ pub struct RefinementRecord {
     pub stmt_blake3: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_out_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_avx2_popcnt: Option<bool>,
     pub record_blake3: String,
 }
 
@@ -351,6 +353,8 @@ struct UnsignedRefinementRecord<'a> {
     stmt_blake3: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     required_out_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requires_avx2_popcnt: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -396,6 +400,7 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
         proof_scope: rec.proof_scope.as_ref(),
         stmt_blake3: rec.stmt_blake3.as_deref(),
         required_out_bytes: rec.required_out_bytes,
+        requires_avx2_popcnt: rec.requires_avx2_popcnt,
     };
     let bytes = serde_json::to_vec(&unsigned).unwrap_or_default();
     blake3_domain(REFINEMENT_RECORD_DOMAIN, &bytes)
@@ -545,6 +550,7 @@ pub struct RegisterRefinementArgs {
     pub proof_scope: Option<ProofScope>,
     pub stmt_blake3: Option<String>,
     pub required_out_bytes: Option<u64>,
+    pub requires_avx2_popcnt: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -957,6 +963,7 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
         "proof_scope": args.proof_scope,
         "stmt_blake3": args.stmt_blake3,
         "required_out_bytes": args.required_out_bytes,
+        "requires_avx2_popcnt": args.requires_avx2_popcnt,
         "alive2_stdout": alive_stdout,
     });
     let proof_bytes = serde_json::to_vec(&proof_payload).unwrap_or_default();
@@ -982,6 +989,7 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
         proof_scope: args.proof_scope.clone(),
         stmt_blake3: args.stmt_blake3.clone(),
         required_out_bytes: args.required_out_bytes,
+        requires_avx2_popcnt: args.requires_avx2_popcnt,
         record_blake3: String::new(),
     };
     record.record_blake3 = compute_record_blake3(&record);
@@ -1252,6 +1260,7 @@ pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementE
             "impl_fast_short": short_hash_tag(&rec.impl_fast_hash),
             "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
             "proof_scope": rec.proof_scope,
+            "requires_avx2_popcnt": rec.requires_avx2_popcnt.unwrap_or(false),
             "max_admissible_len_str": rec.proof_scope.as_ref().and_then(ProofScope::max_admissible_len_str),
             "call_len_checked": args.call_len,
             "call_len_checked_str": args.call_len.map(|n| n.to_string()),
@@ -1345,6 +1354,7 @@ pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementE
         "impl_fast_short": short_hash_tag(&rec.impl_fast_hash),
         "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
         "proof_scope": rec.proof_scope,
+        "requires_avx2_popcnt": rec.requires_avx2_popcnt.unwrap_or(false),
         "max_admissible_len_str": rec.proof_scope.as_ref().and_then(ProofScope::max_admissible_len_str),
         "call_len_checked": args.call_len,
         "call_len_checked_str": args.call_len.map(|n| n.to_string()),
@@ -1585,6 +1595,7 @@ pub fn resolve_and_check_call(args: &ResolveAndCheckCallArgs) -> Result<Value, R
         "impl_fast_hash": rec.impl_fast_hash,
         "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
         "proof_scope": rec.proof_scope,
+        "requires_avx2_popcnt": rec.requires_avx2_popcnt.unwrap_or(false),
         "max_admissible_len_str": rec.proof_scope.as_ref().and_then(ProofScope::max_admissible_len_str),
         "preconditions_verified": {
             "record_store_blake3_integrity": true,
@@ -2015,6 +2026,7 @@ mod tests {
             proof_scope: None,
             stmt_blake3: None,
             required_out_bytes: None,
+            requires_avx2_popcnt: None,
             record_blake3: String::new(),
         };
         rec.record_blake3 = compute_record_blake3(&rec);
