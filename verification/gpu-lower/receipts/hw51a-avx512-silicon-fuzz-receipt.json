@@ -1,0 +1,218 @@
+{
+  "schema": "noble-hw51a-avx512-silicon-fuzz-receipt/v1",
+  "milestone": "GPU-HW-51A",
+  "timestamp_utc": "2026-12-01T14:49:30.229Z",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "status": "PASS",
+  "total_live_silicon_checks": 6584,
+  "mismatches": 0,
+  "guard_violations": 0,
+  "prot_none_page_boundary_checks": {
+    "cases": 1128,
+    "sigsegv_or_faults": 0,
+    "offsets_tested": [
+      "0",
+      "1",
+      "15",
+      "31",
+      "32",
+      "63",
+      "4095 - n",
+      "4096 - n (immediately before PROT_NONE page)"
+    ]
+  },
+  "vpshufb_zmm_bit7_zeroing_checks": {
+    "cases": 256,
+    "mismatches": 0,
+    "lanes_checked": 64,
+    "bit7_indices_swept": "0x80..0xFF (all 128 values across all 64 ZMM lanes)"
+  },
+  "vpshufb_zmm_4x128_lane_isolation_checks": {
+    "cases": 256,
+    "mismatches": 0,
+    "lanes_checked": 64,
+    "index_range_probed": "0x00..0x7F (including bits[6:4] != 0 cross-lane stress across all 4x128-bit lanes)"
+  },
+  "vpcmp_kmask_kmovq_popcntq_checks": {
+    "cases": 300,
+    "mismatches": 0
+  },
+  "kernel_3way_oracle_checks": 3072,
+  "kernel_3way_oracle_mismatches": 0,
+  "per_kernel_3way_oracle_checks": {
+    "K1": 768,
+    "K2": 768,
+    "K4": 768,
+    "K5": 768
+  },
+  "boundary_lengths_tested": [
+    0,
+    1,
+    7,
+    31,
+    32,
+    63,
+    64,
+    65,
+    127,
+    128,
+    129,
+    200
+  ],
+  "llvm_objdump_snippets_checked": 14,
+  "llvm_objdump_instructions_checked": 308,
+  "llvm_objdump_decode_mismatches": 0,
+  "negative_fail_closed_checks": {
+    "passed": 9,
+    "total": 9
+  },
+  "avx512_instructions_fuzzed": [
+    "vmovdqu8 (unmasked & fault-suppressing masked {k2}{z})",
+    "vmovdqu64",
+    "vpbroadcastb (zmm, r32)",
+    "vpbroadcastq (zmm, r64)",
+    "vshufi64x2",
+    "vpsrlw (zmm)",
+    "vpandq (zmm)",
+    "vporq (zmm)",
+    "vpxorq (zmm)",
+    "vpshufb (zmm, 4x128-bit)",
+    "vptestmb (unmasked & masked {k2})",
+    "vpcmpeqb (k-mask)",
+    "vpcmpneqb (k-mask)",
+    "kmovq (r64 <-> k)",
+    "knotq",
+    "popcntq",
+    "vzeroupper (clears bits 128..511)"
+  ],
+  "verified_avx512_kernels": [
+    {
+      "id": "K1",
+      "name": "resp_wire_ctrl_scan_avx512",
+      "byte_set": [
+        10,
+        13,
+        36,
+        42,
+        43,
+        45,
+        58
+      ],
+      "size_bytes": 283,
+      "text_sha256": "3a696294741a92333d518126c500cbce27b7b8948055f3f28ab63b35dffe3824",
+      "lean_theorems": [
+        "X86_64Avx2Sem.k1_base_avx512_auto_refines",
+        "X86_64Avx2Sem.k1_fast_avx512_auto_refines"
+      ],
+      "lean_tactic": "avx512_nibble_lut_btv_prove",
+      "lean_axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "library_native_axioms": 0
+    },
+    {
+      "id": "K2",
+      "name": "resp_sigil_scan_avx512",
+      "byte_set": [
+        36,
+        43,
+        45,
+        58
+      ],
+      "size_bytes": 283,
+      "text_sha256": "e17044b13d1bb60dc51d24940b8ffefafe960077f4e09f5502851c7bfb9ecf61",
+      "lean_theorems": [
+        "X86_64Avx2Sem.k2_base_avx512_auto_refines",
+        "X86_64Avx2Sem.k2_fast_avx512_auto_refines"
+      ],
+      "lean_tactic": "avx512_nibble_lut_btv_prove",
+      "lean_axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "library_native_axioms": 0
+    },
+    {
+      "id": "K4",
+      "name": "resp_delim_scan_avx512",
+      "byte_set": [
+        10,
+        13,
+        32,
+        36,
+        42,
+        58
+      ],
+      "size_bytes": 283,
+      "text_sha256": "b3c3839e3859754c8e2aab66a2936f7095fd8e1d301ecf36f87cdfca63eab3e5",
+      "lean_theorems": [
+        "X86_64Avx2Sem.k4_base_avx512_auto_refines",
+        "X86_64Avx2Sem.k4_fast_avx512_auto_refines"
+      ],
+      "lean_tactic": "avx512_nibble_lut_btv_prove",
+      "lean_axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "library_native_axioms": 0
+    },
+    {
+      "id": "K5",
+      "name": "utf8_high_ascii_scan_avx512",
+      "byte_set": [
+        36,
+        65,
+        90,
+        126,
+        194,
+        240,
+        255
+      ],
+      "full_u8_lifts_63_ceiling": true,
+      "size_bytes": 283,
+      "text_sha256": "b97e2b4a7b43c951ffa9a30f5e9c273509fb62594e68523de8939fabb7114d68",
+      "lean_theorems": [
+        "X86_64Avx2Sem.k5_utf8_avx512_auto_refines"
+      ],
+      "lean_tactic": "avx512_nibble_lut_btv_prove",
+      "lean_axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "library_native_axioms": 0
+    }
+  ],
+  "per_snippet_case_counts": {
+    "k512_vmovdqu8_copy": 300,
+    "k512_vmovdqu64_copy": 300,
+    "k512_vmovdqu8_masked_page_end": 300,
+    "k512_vpbroadcastb_q_gpr": 300,
+    "k512_vshufi64x2_broadcast": 300,
+    "k512_vpsrlw_vpandq_vporq": 300,
+    "k512_vpshufb_lut": 812,
+    "k512_vpcmpeqb_vpcmpneqb_kmovq_popcnt": 300,
+    "k512_vptestmb_knotq_kmovq": 300,
+    "k512_vzeroupper_verify": 300,
+    "resp_wire_ctrl_scan_avx512": 768,
+    "resp_sigil_scan_avx512": 768,
+    "resp_delim_scan_avx512": 768,
+    "utf8_high_ascii_scan_avx512": 768
+  },
+  "proof_file_sha256": {
+    "NobleMemSem.lean": "d5e271f8781feae48a71dcf47643dc9632ec4814682c1724d1b47f66cf721404",
+    "X86_64MemSem.lean": "420d006c28e93fdb35a164aaffeb65512186da7a8834aade49ef6149182799bc",
+    "X86_64LoopInv.lean": "d299e938bb60de2ed2d0cdacdfb30c2dcf6328fcfd447f1249d636999230b8f1",
+    "X86_64Avx2Sem.lean": "75a01105d8e7b4bf14e62be00e235dbfdf50fe9f40e2cb4a82a49d48d72dacdd"
+  },
+  "timings_ms": {
+    "silicon_wx_exec_ms": 11,
+    "lean_olean_build_ms": 85801,
+    "lean_eval_verify_ms": 9924,
+    "total_ms": 96009
+  }
+}
