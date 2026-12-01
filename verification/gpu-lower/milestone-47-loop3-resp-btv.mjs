@@ -37,7 +37,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
-const TARGET_ROOT = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target-hw47';
+const TARGET_ROOT = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target';
 const GPU_LOWER_BIN =
   process.env.NOBLE_GPU_LOWER_BIN || path.join(TARGET_ROOT, 'release', 'noble-gpu-lower');
 const LLVM21_BIN =
@@ -80,9 +80,6 @@ function resolveProofDir() {
   const idx = process.argv.indexOf('--proof-dir');
   if (idx >= 0 && process.argv[idx + 1]) return path.resolve(process.argv[idx + 1]);
   const localProofs = path.join(REPO_ROOT, 'verification', 'gpu-lower', 'proofs');
-  if (hasMemProofs(localProofs)) return localProofs;
-  const coordProofs = '/home/brittonr/git/noble/verification/gpu-lower/proofs';
-  if (hasMemProofs(coordProofs)) return coordProofs;
   return localProofs;
 }
 

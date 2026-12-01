@@ -2,7 +2,7 @@
   "schema": "noble-hw47-loop3-resp-btv/v1",
   "milestone": "GPU-HW-47B",
   "status": "pass",
-  "recorded_at_utc": "2026-12-01T01:14:22.313Z",
+  "recorded_at_utc": "2026-12-01T01:22:57.472Z",
   "assurance_tier": "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)",
   "host": {
     "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
@@ -10,7 +10,7 @@
     "hostname": "aspen3"
   },
   "toolchain": {
-    "noble_gpu_lower": "/home/brittonr/.cargo-target-hw47/release/noble-gpu-lower",
+    "noble_gpu_lower": "/home/brittonr/.cargo-target/release/noble-gpu-lower",
     "proposer_model": "underclass/gpt-6.2-astra",
     "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
     "semantics_blake3": "7c5a2d6bb91092ecb0cad4ca6e289e86dc6255ef68bc0043b1497efff19bf182",
@@ -20,15 +20,15 @@
   "summary": {
     "kernels_total": 3,
     "kernels_promoted_tierA": 3,
-    "geomean_1mb_resp_speedup": 2.3593,
-    "min_1mb_resp_speedup": 1.9962,
-    "max_1mb_resp_speedup": 2.6115,
+    "geomean_1mb_resp_speedup": 2.36,
+    "min_1mb_resp_speedup": 1.9951,
+    "max_1mb_resp_speedup": 2.6182,
     "wx_mmap_guard_checked_vectors_passed": 42,
     "red_team_attacks_total": 10,
     "red_team_attacks_rejected": 10,
     "sorry_ax_count": 0,
     "zero_dlopen_wx_mmap": true,
-    "elapsed_ms": 160463
+    "elapsed_ms": 232617
   },
   "kernels": [
     {
@@ -39,8 +39,8 @@
         "text_size_bytes": 101,
         "text_blake3": "13fef928a060ab35cd1059bef22b5f1a9f28797933fd25ce4174be56d0d15732",
         "ssa_blake3": "942f2cb3843b4192dc8d8248be0cc8c19f747885bff9c100423f753b9ac3f7ea",
-        "prove_lean_ms": 5494,
-        "verify_lean_ms": 5320,
+        "prove_lean_ms": 5382,
+        "verify_lean_ms": 5391,
         "proof_cache_key": "a7724dcd6f26ef0e1eb449c45ea891e6a5b895c121a6213dc1bbbd62e75b7d6e",
         "wx_mmap_vectors_passed": 7,
         "mca": {
@@ -53,30 +53,30 @@
         {
           "round": 1,
           "status": "promoted_tierA",
-          "proposer_ms": 13275,
-          "speedup": 2.6115
+          "proposer_ms": 12508,
+          "speedup": 2.6182
         }
       ],
       "promoted": {
         "round": 1,
         "proposer_model": "underclass/gpt-6.2-astra",
-        "proposer_ms": 13275,
-        "candidate_ssa": "fn resp_wire_ctrl_scan(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {\n  %cnt = iterate %n (%i, %acc = 0) {\n    %b = buf.load.u8 %input, %i\n    %in_range = i64.lt %b, 64\n    %bits = i64.shr 288278823382819840, %b\n    %hit = i64.and %bits, %in_range\n    %next = i64.add %acc, %hit\n    yield %next\n  }\n  buf.store %out_stats, 0, %cnt\n  ret %cnt\n}\n",
+        "proposer_ms": 12508,
+        "candidate_ssa": "fn resp_wire_ctrl_scan(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {\n  %cnt = iterate %n (%i, %acc = 0) {\n    %b = buf.load.u8 %input, %i\n    %bits = i64.shr 288278823382819840, %b\n    %in_range = i64.lt %b, 64\n    %hit = i64.and %bits, %in_range\n    %next = i64.add %acc, %hit\n    yield %next\n  }\n  buf.store %out_stats, 0, %cnt\n  ret %cnt\n}\n",
         "stage1_alive2": {
           "sound": true,
-          "ms": 589,
+          "ms": 642,
           "unroll": 4,
           "summary": "Transformation seems to be correct! |   1 correct transformations |   0 incorrect transformations"
         },
         "stage2_tierA_pcc": {
           "schema": "noble-pcc-mem-btv/v2",
           "assurance_tier": "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)",
-          "proof_cache_key": "f60e276d7cdd5c6fa0c6086f74d3ea4e709915e30ac2fc089f1e90e5dd2493db",
+          "proof_cache_key": "fb7b1db5d3d15c565cb81c49f6288f7682025b99a6854464bfeb18bf1b4fe6ba",
           "text_size_bytes": 69,
-          "text_blake3": "d74283dca719db6e1ca5da457815c2a53582d261f8ba0e4ba0de5f824662d00d",
-          "ssa_blake3": "6df68c4d8b68d054be4a6ac4cfdd1a19558d37fdfb68c3cb3192b5e1d4e85e2f",
-          "prove_lean_ms": 2535,
-          "verify_lean_ms": 2680,
+          "text_blake3": "698acaec29274807fe09f11da41f10cb57214497451811715a068e4ed72e9ce7",
+          "ssa_blake3": "d7128b95cdfd0bf07976396c3c581d89ee73e9ae1e66b2d0f732654b1b7021e7",
+          "prove_lean_ms": 2735,
+          "verify_lean_ms": 2736,
           "axioms": [
             "propext",
             "Classical.choice",
@@ -116,145 +116,145 @@
           "alternating_ab_ba": true,
           "buffer_bytes": 1048576,
           "reps_per_trial": 8,
-          "baseline_median_ms": 1.4932,
-          "candidate_median_ms": 0.5718,
-          "paired_diff_mean_ms": 0.9232,
-          "paired_diff_median_ms": 0.9206,
+          "baseline_median_ms": 1.5497,
+          "candidate_median_ms": 0.5919,
+          "paired_diff_mean_ms": 0.9841,
+          "paired_diff_median_ms": 0.9555,
           "paired_diff_ci95_ms": [
-            0.9118,
-            0.9346
+            0.9566,
+            1.0117
           ],
-          "median_speedup": 2.6115,
-          "baseline_mb_per_s": 669.7,
-          "candidate_mb_per_s": 1748.9,
+          "median_speedup": 2.6182,
+          "baseline_mb_per_s": 645.3,
+          "candidate_mb_per_s": 1689.5,
           "candidate_wins": 21,
           "statistically_faster": true,
           "raw_trials": [
             {
               "trial": 1,
               "order": "AB",
-              "base_ms": 1.479525,
-              "cand_ms": 0.558891
+              "base_ms": 1.658044,
+              "cand_ms": 0.654235
             },
             {
               "trial": 2,
               "order": "BA",
-              "base_ms": 1.469699,
-              "cand_ms": 0.560058
+              "base_ms": 1.698151,
+              "cand_ms": 0.641161
             },
             {
               "trial": 3,
               "order": "AB",
-              "base_ms": 1.466213,
-              "cand_ms": 0.566356
+              "base_ms": 1.581905,
+              "cand_ms": 0.579431
             },
             {
               "trial": 4,
               "order": "BA",
-              "base_ms": 1.473044,
-              "cand_ms": 0.564482
+              "base_ms": 1.526304,
+              "cand_ms": 0.583615
             },
             {
               "trial": 5,
               "order": "AB",
-              "base_ms": 1.474254,
-              "cand_ms": 0.568485
+              "base_ms": 1.85602,
+              "cand_ms": 0.779413
             },
             {
               "trial": 6,
               "order": "BA",
-              "base_ms": 1.467268,
-              "cand_ms": 0.558494
+              "base_ms": 1.729247,
+              "cand_ms": 0.609543
             },
             {
               "trial": 7,
               "order": "AB",
-              "base_ms": 1.493194,
-              "cand_ms": 0.571774
+              "base_ms": 1.746101,
+              "cand_ms": 0.633344
             },
             {
               "trial": 8,
               "order": "BA",
-              "base_ms": 1.557612,
-              "cand_ms": 0.573361
+              "base_ms": 1.535175,
+              "cand_ms": 0.591899
             },
             {
               "trial": 9,
               "order": "AB",
-              "base_ms": 1.532815,
-              "cand_ms": 0.578835
+              "base_ms": 1.549695,
+              "cand_ms": 0.597034
             },
             {
               "trial": 10,
               "order": "BA",
-              "base_ms": 1.506316,
-              "cand_ms": 0.578836
+              "base_ms": 1.547813,
+              "cand_ms": 0.59516
             },
             {
               "trial": 11,
               "order": "AB",
-              "base_ms": 1.548772,
-              "cand_ms": 0.595158
+              "base_ms": 1.533844,
+              "cand_ms": 0.59459
             },
             {
               "trial": 12,
               "order": "BA",
-              "base_ms": 1.503401,
-              "cand_ms": 0.581445
+              "base_ms": 1.531111,
+              "cand_ms": 0.593129
             },
             {
               "trial": 13,
               "order": "AB",
-              "base_ms": 1.53656,
-              "cand_ms": 0.581526
+              "base_ms": 1.532744,
+              "cand_ms": 0.577294
             },
             {
               "trial": 14,
               "order": "BA",
-              "base_ms": 1.449381,
-              "cand_ms": 0.56576
+              "base_ms": 1.529788,
+              "cand_ms": 0.580091
             },
             {
               "trial": 15,
               "order": "AB",
-              "base_ms": 1.442318,
-              "cand_ms": 0.556921
+              "base_ms": 1.535295,
+              "cand_ms": 0.583338
             },
             {
               "trial": 16,
               "order": "BA",
-              "base_ms": 1.508023,
-              "cand_ms": 0.563748
+              "base_ms": 1.532705,
+              "cand_ms": 0.641568
             },
             {
               "trial": 17,
               "order": "AB",
-              "base_ms": 1.515621,
-              "cand_ms": 0.576712
+              "base_ms": 1.554595,
+              "cand_ms": 0.578053
             },
             {
               "trial": 18,
               "order": "BA",
-              "base_ms": 1.510378,
-              "cand_ms": 0.598408
+              "base_ms": 1.531552,
+              "cand_ms": 0.583319
             },
             {
               "trial": 19,
               "order": "AB",
-              "base_ms": 1.491596,
-              "cand_ms": 0.578891
+              "base_ms": 1.553375,
+              "cand_ms": 0.582535
             },
             {
               "trial": 20,
               "order": "BA",
-              "base_ms": 1.499529,
-              "cand_ms": 0.564419
+              "base_ms": 1.55685,
+              "cand_ms": 0.585079
             },
             {
               "trial": 21,
               "order": "AB",
-              "base_ms": 1.489638,
-              "cand_ms": 0.585106
+              "base_ms": 1.58934,
+              "cand_ms": 0.57892
             }
           ]
         },
@@ -264,18 +264,18 @@
             "block_rthroughput": 6
           },
           "candidate": {
-            "ipc": 5.01,
+            "ipc": 4.99,
             "block_rthroughput": 2.8
           }
         },
         "stage4_refinement_store": {
-          "relation": "#4ba7ea05f01d01b2 ⊑ #7350b48f0ef279b8",
+          "relation": "#71cd176ebd050162 ⊑ #7350b48f0ef279b8",
           "target_ref_hash": "7350b48f0ef279b844eda2f73855e9c092b7829a5f830f08ac80d97d7cb7d0ed",
-          "impl_fast_hash": "4ba7ea05f01d01b290d6207a5af06a41b310c0da375a1dd474523c3e0b5182cc",
-          "record_blake3": "cf3230bde333949bce48e4a4c867b93b66c632bdcdf673c9d375edf78f344712",
-          "store_blake3": "251d17ba0ef42f117adc4e389761a5cf6ac9c691e7a03633e3d15ea8a4427876",
+          "impl_fast_hash": "71cd176ebd0501628263338575c5b5fbe3542b796fa0d35330c28b8ae24545cc",
+          "record_blake3": "893dd1c3be70f041fa31fc30d3db3e9614133212cdb04a2446de10ac5463ea8a",
+          "store_blake3": "9f79bf6956a8a59be77b933c7081655407c778d12802f6b8ff4b4141f62e6da1",
           "assurance_tier": "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)",
-          "pcc_proof_cache_key": "f60e276d7cdd5c6fa0c6086f74d3ea4e709915e30ac2fc089f1e90e5dd2493db",
+          "pcc_proof_cache_key": "fb7b1db5d3d15c565cb81c49f6288f7682025b99a6854464bfeb18bf1b4fe6ba",
           "resolve_pinned_verified": true,
           "reverse_direction_rejected_code": "E_REFINEMENT_DIRECTION"
         }
@@ -289,8 +289,8 @@
         "text_size_bytes": 73,
         "text_blake3": "d69e49fad3a6e3802484e45461fd84b844314e87f64e1531924f2ad7696350eb",
         "ssa_blake3": "2277b48f4e42b9e26c3c4a33ade0162c2882a05851f40c1397a6e0bb075e595d",
-        "prove_lean_ms": 3429,
-        "verify_lean_ms": 3500,
+        "prove_lean_ms": 3733,
+        "verify_lean_ms": 3701,
         "proof_cache_key": "678caee5e944051dcc56eb6b0191cdde96cedfde9bef441f8eb65640c6ebb04a",
         "wx_mmap_vectors_passed": 7,
         "mca": {
@@ -303,30 +303,30 @@
         {
           "round": 1,
           "status": "promoted_tierA",
-          "proposer_ms": 11278,
-          "speedup": 1.9962
+          "proposer_ms": 15145,
+          "speedup": 1.9951
         }
       ],
       "promoted": {
         "round": 1,
         "proposer_model": "underclass/gpt-6.2-astra",
-        "proposer_ms": 11278,
-        "candidate_ssa": "fn resp_sigil_scan(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {\n  %sum = iterate %n (%i, %acc = 0) {\n    %b = buf.load.u8 %input, %i\n    %in_range = i64.lt %b, 64\n    %shifted_mask = i64.shr 288274425336299520, %b\n    %is_sigil = i64.and %shifted_mask, %in_range\n    %next = i64.add %acc, %is_sigil\n    yield %next\n  }\n  buf.store %out_stats, 0, %sum\n  ret %sum\n}\n",
+        "proposer_ms": 15145,
+        "candidate_ssa": "fn resp_sigil_scan(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {\n  %sum = iterate %n (%i, %acc = 0) {\n    %b = buf.load.u8 %input, %i\n    %in_range = i64.lt %b, 64\n    %shifted = i64.shr 288274425336299520, %b\n    %is_sigil = i64.and %shifted, %in_range\n    %next = i64.add %acc, %is_sigil\n    yield %next\n  }\n  buf.store %out_stats, 0, %sum\n  ret %sum\n}\n",
         "stage1_alive2": {
           "sound": true,
-          "ms": 1461,
+          "ms": 1564,
           "unroll": 4,
           "summary": "Transformation seems to be correct! |   1 correct transformations |   0 incorrect transformations"
         },
         "stage2_tierA_pcc": {
           "schema": "noble-pcc-mem-btv/v2",
           "assurance_tier": "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)",
-          "proof_cache_key": "ff7b6e713490de92dbd7c9bf2d6626a22c17a2b5d19d9c3845fdab4813133881",
+          "proof_cache_key": "3ba4c4fd8f16be4a2e28c9c68760fd6082177e5d086b8bef583b84b7dba8dd15",
           "text_size_bytes": 69,
           "text_blake3": "97296a86729e8c0358dbd6c62a67c55320924cb7b94c5498fb37206562739c56",
-          "ssa_blake3": "c8d2d0ae359a46bcaffd0d4733499d3d247646ea9375c10b83dd594d48365865",
-          "prove_lean_ms": 2574,
-          "verify_lean_ms": 2556,
+          "ssa_blake3": "875490a20de98a42f892150a9ddd5d9dedc221585105f8c61d821420355c4520",
+          "prove_lean_ms": 2775,
+          "verify_lean_ms": 2827,
           "axioms": [
             "propext",
             "Classical.choice",
@@ -366,145 +366,145 @@
           "alternating_ab_ba": true,
           "buffer_bytes": 1048576,
           "reps_per_trial": 8,
-          "baseline_median_ms": 1.0352,
-          "candidate_median_ms": 0.5186,
-          "paired_diff_mean_ms": 0.5152,
-          "paired_diff_median_ms": 0.5143,
+          "baseline_median_ms": 1.2008,
+          "candidate_median_ms": 0.6019,
+          "paired_diff_mean_ms": 0.5914,
+          "paired_diff_median_ms": 0.5942,
           "paired_diff_ci95_ms": [
-            0.5111,
-            0.5193
+            0.561,
+            0.6218
           ],
-          "median_speedup": 1.9962,
-          "baseline_mb_per_s": 966,
-          "candidate_mb_per_s": 1928.4,
+          "median_speedup": 1.9951,
+          "baseline_mb_per_s": 832.8,
+          "candidate_mb_per_s": 1661.5,
           "candidate_wins": 21,
           "statistically_faster": true,
           "raw_trials": [
             {
               "trial": 1,
               "order": "AB",
-              "base_ms": 1.022926,
-              "cand_ms": 0.509756
+              "base_ms": 1.201004,
+              "cand_ms": 0.566816
             },
             {
               "trial": 2,
               "order": "BA",
-              "base_ms": 1.029814,
-              "cand_ms": 0.524369
+              "base_ms": 1.113521,
+              "cand_ms": 0.55412
             },
             {
               "trial": 3,
               "order": "AB",
-              "base_ms": 1.037148,
-              "cand_ms": 0.510742
+              "base_ms": 1.233202,
+              "cand_ms": 0.567773
             },
             {
               "trial": 4,
               "order": "BA",
-              "base_ms": 1.030577,
-              "cand_ms": 0.509238
+              "base_ms": 1.090873,
+              "cand_ms": 0.528155
             },
             {
               "trial": 5,
               "order": "AB",
-              "base_ms": 1.011762,
-              "cand_ms": 0.5059
+              "base_ms": 1.084343,
+              "cand_ms": 0.516534
             },
             {
               "trial": 6,
               "order": "BA",
-              "base_ms": 1.008279,
-              "cand_ms": 0.504305
+              "base_ms": 1.080541,
+              "cand_ms": 0.519259
             },
             {
               "trial": 7,
               "order": "AB",
-              "base_ms": 1.023716,
-              "cand_ms": 0.524303
+              "base_ms": 1.058954,
+              "cand_ms": 0.658911
             },
             {
               "trial": 8,
               "order": "BA",
-              "base_ms": 1.03226,
-              "cand_ms": 0.513325
+              "base_ms": 1.226858,
+              "cand_ms": 0.62507
             },
             {
               "trial": 9,
               "order": "AB",
-              "base_ms": 1.045115,
-              "cand_ms": 0.516643
+              "base_ms": 1.258597,
+              "cand_ms": 0.628933
             },
             {
               "trial": 10,
               "order": "BA",
-              "base_ms": 1.05856,
-              "cand_ms": 0.518358
+              "base_ms": 1.303985,
+              "cand_ms": 0.672104
             },
             {
               "trial": 11,
               "order": "AB",
-              "base_ms": 1.027418,
-              "cand_ms": 0.51857
+              "base_ms": 1.283475,
+              "cand_ms": 0.622501
             },
             {
               "trial": 12,
               "order": "BA",
-              "base_ms": 1.029554,
-              "cand_ms": 0.518216
+              "base_ms": 1.019383,
+              "cand_ms": 0.507856
             },
             {
               "trial": 13,
               "order": "AB",
-              "base_ms": 1.035157,
-              "cand_ms": 0.518602
+              "base_ms": 1.124202,
+              "cand_ms": 0.565724
             },
             {
               "trial": 14,
               "order": "BA",
-              "base_ms": 1.037773,
-              "cand_ms": 0.523579
+              "base_ms": 1.253818,
+              "cand_ms": 0.570899
             },
             {
               "trial": 15,
               "order": "AB",
-              "base_ms": 1.036723,
-              "cand_ms": 0.522399
+              "base_ms": 1.244184,
+              "cand_ms": 0.607925
             },
             {
               "trial": 16,
               "order": "BA",
-              "base_ms": 1.036624,
-              "cand_ms": 0.51829
+              "base_ms": 1.200829,
+              "cand_ms": 0.606589
             },
             {
               "trial": 17,
               "order": "AB",
-              "base_ms": 1.036047,
-              "cand_ms": 0.520779
+              "base_ms": 1.173259,
+              "cand_ms": 0.601879
             },
             {
               "trial": 18,
               "order": "BA",
-              "base_ms": 1.035728,
-              "cand_ms": 0.521684
+              "base_ms": 1.324429,
+              "cand_ms": 0.635275
             },
             {
               "trial": 19,
               "order": "AB",
-              "base_ms": 1.037298,
-              "cand_ms": 0.522012
+              "base_ms": 1.242893,
+              "cand_ms": 0.626612
             },
             {
               "trial": 20,
               "order": "BA",
-              "base_ms": 1.035127,
-              "cand_ms": 0.523712
+              "base_ms": 1.142648,
+              "cand_ms": 0.619337
             },
             {
               "trial": 21,
               "order": "AB",
-              "base_ms": 1.035705,
-              "cand_ms": 0.51948
+              "base_ms": 1.090326,
+              "cand_ms": 0.529183
             }
           ]
         },
@@ -522,10 +522,10 @@
           "relation": "#7a96ad7329751c8b ⊑ #0801a2250d29f660",
           "target_ref_hash": "0801a2250d29f66002ff0bc6bf32e13809517bfcc599d39f3fb376dc1165bfb2",
           "impl_fast_hash": "7a96ad7329751c8b7c41e4d1fbfd851b255d201c5a16fdde2f0aac08abcc1a29",
-          "record_blake3": "0a1de93ce2084c80aea4f94889ac1028c50667fcfd14b2bb3098a9a1e6cb16b2",
-          "store_blake3": "9fdd2a96793a85039bd5461417ac786625baa54f723b30b0d0c849664d05a5ea",
+          "record_blake3": "ea011d28ae878f992f2ce1690a1b6ecbc6ef752227b8efc9fae6534ddac9a360",
+          "store_blake3": "4ec4d916ed79d4a3117e51f6ab8705417ccc27e1ba7b898fb328b80f06d71399",
           "assurance_tier": "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)",
-          "pcc_proof_cache_key": "ff7b6e713490de92dbd7c9bf2d6626a22c17a2b5d19d9c3845fdab4813133881",
+          "pcc_proof_cache_key": "3ba4c4fd8f16be4a2e28c9c68760fd6082177e5d086b8bef583b84b7dba8dd15",
           "resolve_pinned_verified": true,
           "reverse_direction_rejected_code": "E_REFINEMENT_DIRECTION"
         }
@@ -539,8 +539,8 @@
         "text_size_bytes": 128,
         "text_blake3": "990a23b18face2772c997cba2fedbbb5745a6f50df75c557615ce25479ad17fd",
         "ssa_blake3": "4c32dc35492214aa9e5ae89369b5b7b1409060860b0588eeacb1175a82f5e3d0",
-        "prove_lean_ms": 5845,
-        "verify_lean_ms": 6174,
+        "prove_lean_ms": 6438,
+        "verify_lean_ms": 6328,
         "proof_cache_key": "e5b7dd537fe9e896b80949e2324ef5b7f0f790a40cb18e48864ec95ce32b249b",
         "wx_mmap_vectors_passed": 7,
         "mca": {
@@ -553,18 +553,18 @@
         {
           "round": 1,
           "status": "promoted_tierA",
-          "proposer_ms": 10065,
-          "speedup": 2.5193
+          "proposer_ms": 8912,
+          "speedup": 2.5163
         }
       ],
       "promoted": {
         "round": 1,
         "proposer_model": "underclass/gpt-6.2-astra",
-        "proposer_ms": 10065,
+        "proposer_ms": 8912,
         "candidate_ssa": "fn lex_resp_wire_digest(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {\n  %chk = iterate %n (%i, %h = 1469598103934665603) {\n    %b = buf.load.u8 %input, %i\n    %in_range = i64.lt %b, 64\n    %bits = i64.shr 288274425336308736, %b\n    %is_tok = i64.and %bits, %in_range\n    %hx = i64.xor %h, %b\n    %hn = i64.add %hx, %is_tok\n    yield %hn\n  }\n  buf.store %out_stats, 0, %chk\n  buf.store %out_stats, 1, %n\n  ret %chk\n}\n",
         "stage1_alive2": {
           "sound": true,
-          "ms": 2439,
+          "ms": 2426,
           "unroll": 4,
           "summary": "Transformation seems to be correct! |   1 correct transformations |   0 incorrect transformations"
         },
@@ -575,8 +575,8 @@
           "text_size_bytes": 77,
           "text_blake3": "c6134697a9085af544066ad4c38a9b51ebe6ee35dab055d8a933b6dd9e1387a6",
           "ssa_blake3": "95a45d36be7b0fc90f471bc80c327847213ec3af016eb5c003dc411a9e1a4b3e",
-          "prove_lean_ms": 3118,
-          "verify_lean_ms": 3169,
+          "prove_lean_ms": 3258,
+          "verify_lean_ms": 3301,
           "axioms": [
             "propext",
             "Classical.choice",
@@ -616,145 +616,145 @@
           "alternating_ab_ba": true,
           "buffer_bytes": 1048576,
           "reps_per_trial": 8,
-          "baseline_median_ms": 1.3782,
-          "candidate_median_ms": 0.5471,
-          "paired_diff_mean_ms": 0.8327,
-          "paired_diff_median_ms": 0.8289,
+          "baseline_median_ms": 1.4629,
+          "candidate_median_ms": 0.5814,
+          "paired_diff_mean_ms": 0.9011,
+          "paired_diff_median_ms": 0.8777,
           "paired_diff_ci95_ms": [
-            0.8286,
-            0.8368
+            0.8673,
+            0.9349
           ],
-          "median_speedup": 2.5193,
-          "baseline_mb_per_s": 725.6,
-          "candidate_mb_per_s": 1827.9,
+          "median_speedup": 2.5163,
+          "baseline_mb_per_s": 683.6,
+          "candidate_mb_per_s": 1720,
           "candidate_wins": 21,
           "statistically_faster": true,
           "raw_trials": [
             {
               "trial": 1,
               "order": "AB",
-              "base_ms": 1.367068,
-              "cand_ms": 0.545387
+              "base_ms": 1.751218,
+              "cand_ms": 0.673915
             },
             {
               "trial": 2,
               "order": "BA",
-              "base_ms": 1.396251,
-              "cand_ms": 0.545539
+              "base_ms": 1.45432,
+              "cand_ms": 0.581379
             },
             {
               "trial": 3,
               "order": "AB",
-              "base_ms": 1.370361,
-              "cand_ms": 0.543049
+              "base_ms": 1.459253,
+              "cand_ms": 0.641057
             },
             {
               "trial": 4,
               "order": "BA",
-              "base_ms": 1.369218,
-              "cand_ms": 0.543263
+              "base_ms": 1.44417,
+              "cand_ms": 0.573331
             },
             {
               "trial": 5,
               "order": "AB",
-              "base_ms": 1.372844,
-              "cand_ms": 0.545528
+              "base_ms": 1.452737,
+              "cand_ms": 0.57504
             },
             {
               "trial": 6,
               "order": "BA",
-              "base_ms": 1.373559,
-              "cand_ms": 0.54478
+              "base_ms": 1.452652,
+              "cand_ms": 0.575185
             },
             {
               "trial": 7,
               "order": "AB",
-              "base_ms": 1.373048,
-              "cand_ms": 0.546761
+              "base_ms": 1.488757,
+              "cand_ms": 0.624705
             },
             {
               "trial": 8,
               "order": "BA",
-              "base_ms": 1.375865,
-              "cand_ms": 0.547069
+              "base_ms": 1.696037,
+              "cand_ms": 0.711136
             },
             {
               "trial": 9,
               "order": "AB",
-              "base_ms": 1.377239,
-              "cand_ms": 0.548384
+              "base_ms": 1.659868,
+              "cand_ms": 0.57543
             },
             {
               "trial": 10,
               "order": "BA",
-              "base_ms": 1.382552,
-              "cand_ms": 0.550302
+              "base_ms": 1.492299,
+              "cand_ms": 0.575713
             },
             {
               "trial": 11,
               "order": "AB",
-              "base_ms": 1.380745,
-              "cand_ms": 0.553318
+              "base_ms": 1.461161,
+              "cand_ms": 0.577585
             },
             {
               "trial": 12,
               "order": "BA",
-              "base_ms": 1.38991,
-              "cand_ms": 0.551867
+              "base_ms": 1.473109,
+              "cand_ms": 0.596535
             },
             {
               "trial": 13,
               "order": "AB",
-              "base_ms": 1.37821,
-              "cand_ms": 0.545239
+              "base_ms": 1.460007,
+              "cand_ms": 0.579788
             },
             {
               "trial": 14,
               "order": "BA",
-              "base_ms": 1.368538,
-              "cand_ms": 0.546155
+              "base_ms": 1.462637,
+              "cand_ms": 0.577447
             },
             {
               "trial": 15,
               "order": "AB",
-              "base_ms": 1.372204,
-              "cand_ms": 0.550537
+              "base_ms": 1.524808,
+              "cand_ms": 0.696165
             },
             {
               "trial": 16,
               "order": "BA",
-              "base_ms": 1.40055,
-              "cand_ms": 0.550961
+              "base_ms": 1.674949,
+              "cand_ms": 0.693838
             },
             {
               "trial": 17,
               "order": "AB",
-              "base_ms": 1.411708,
-              "cand_ms": 0.560264
+              "base_ms": 1.51829,
+              "cand_ms": 0.574478
             },
             {
               "trial": 18,
               "order": "BA",
-              "base_ms": 1.391473,
-              "cand_ms": 0.557626
+              "base_ms": 1.469062,
+              "cand_ms": 0.630703
             },
             {
               "trial": 19,
               "order": "AB",
-              "base_ms": 1.382266,
-              "cand_ms": 0.547104
+              "base_ms": 1.462895,
+              "cand_ms": 0.635961
             },
             {
               "trial": 20,
               "order": "BA",
-              "base_ms": 1.383308,
-              "cand_ms": 0.545757
+              "base_ms": 1.449309,
+              "cand_ms": 0.598529
             },
             {
               "trial": 21,
               "order": "AB",
-              "base_ms": 1.397736,
-              "cand_ms": 0.558382
+              "base_ms": 1.455326,
+              "cand_ms": 0.57144
             }
           ]
         },
@@ -773,7 +773,7 @@
           "target_ref_hash": "cf52da3de8a18ca9f5808728a03b69ebcf063eb9474e96b1c913c74da0a6ed06",
           "impl_fast_hash": "bc64c82148fbe67b4e4671cc017cf8ab0bddd60d36adcd6c00703bec516893c9",
           "record_blake3": "a1c9aa1dd7d85c23ccd8323a9f83c4d18b5d818acbae1d4929e6dad870a071d5",
-          "store_blake3": "a8e42c283258f518bcc41017430adbbb1dcacec03712ee0915978748ab6b68e6",
+          "store_blake3": "52d46a1dc2ed72a32abe26ce963a62c9c9eb240d33d255917805171a10b87db5",
           "assurance_tier": "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)",
           "pcc_proof_cache_key": "bfdc23b35e5f07ed1dc3dc66377fa4624771330fb50677d4101b4b5484792f8a",
           "resolve_pinned_verified": true,
@@ -789,7 +789,7 @@
       "expected_error_code": "E_PCC_LEAN_FAILED",
       "actual_error_code": "E_PCC_LEAN_FAILED",
       "rejected": true,
-      "lean_ms": 4968
+      "lean_ms": 5111
     },
     {
       "id": "attack_02_caller_frame_violation_write",
@@ -797,7 +797,7 @@
       "expected_error_code": "E_PCC_LEAN_FAILED",
       "actual_error_code": "E_PCC_LEAN_FAILED",
       "rejected": true,
-      "lean_ms": 8609
+      "lean_ms": 8572
     },
     {
       "id": "attack_03_off_by_one_loop_bound",
@@ -805,7 +805,7 @@
       "expected_error_code": "E_PCC_LEAN_FAILED",
       "actual_error_code": "E_PCC_LEAN_FAILED",
       "rejected": true,
-      "lean_ms": 18121
+      "lean_ms": 18496
     },
     {
       "id": "attack_04_wrong_resp_byte_tag",
@@ -813,7 +813,7 @@
       "expected_error_code": "E_PCC_LEAN_FAILED",
       "actual_error_code": "E_PCC_LEAN_FAILED",
       "rejected": true,
-      "lean_ms": 31641
+      "lean_ms": 33664
     },
     {
       "id": "attack_05_callee_saved_rbx_clobber",
@@ -821,7 +821,7 @@
       "expected_error_code": "E_PCC_LEAN_FAILED",
       "actual_error_code": "E_PCC_LEAN_FAILED",
       "rejected": true,
-      "lean_ms": 4074
+      "lean_ms": 4396
     },
     {
       "id": "attack_06_smuggled_tactic_v2_note",
