@@ -1,0 +1,2657 @@
+//! Bare-Metal x86_64 PVH Direct-Boot Unikernel Builder (`GPU-HW-52`).
+//!
+//! Pure safe Rust (`#![forbid(unsafe_code)]` via crate root) builder that:
+//! 1. Extracts & loader-view-validates verified `.pcc.so` AVX-512BW kernels (`K1` & `K5`)
+//!    via `pcc_elf::extract_elf_symbol_text` and `pcc_mem::read_mem_pcc_note_from_elf`.
+//! 2. Verifies BLAKE3(`"noble-pcc-text/v1\0" || .text`) against BOTH caller-pinned
+//!    expected digests AND the `.note.noble.proof` v3 carrier (`E_UNIKERNEL_TEXT_HASH_MISMATCH`
+//!    / `E_UNIKERNEL_UNVERIFIED_PAYLOAD` on any mismatch, missing proof, or non-standard axiom).
+//! 3. Emits & links a compact (`< 64 KB`), zero-libc, zero-Linux x86_64 PVH ELF64 executable
+//!    containing:
+//!    - `PT_NOTE` `XEN_ELFNOTE_PHYS32_ENTRY` (`type = 18`, owner `"Xen"`), booting natively
+//!      in both Cloud Hypervisor (`--kernel`) and QEMU KVM (`-kernel`).
+//!    - Strict W^X `PT_LOAD` segments (`PF_R|PF_X`, `PF_R`, `PF_R|PF_W`; zero `W+X`).
+//!    - 4-level 4 KB hardware W^X page tables (`CR0.WP=1`, `EFER.NXE=1`) + 5 unmapped `P=0`
+//!      hardware guard pages (`stack_guard_lo`, `out_guard_lo`, `out_guard_hi`,
+//!      `input_guard_lo`, `input_guard_hi`).
+//!    - Minimal 64-bit IDT (vectors `0..31`) reporting `#UD`/`#GP`/`#PF` (`CR2`, `err_code`)
+//!      over `COM1` (`0x3F8`) and cleanly powering off the VM.
+//!    - Standalone no-libc BLAKE3 hashing the finalized hardware-`RX` `.text.noble_verified`
+//!      page in-guest prior to executing any verified instruction.
+//!    - Live Ring-0 `CPUID` + `xsetbv(0, 0xE7)` AVX-512BW execution of `K1` and full-`u8` `K5`
+//!      across 12 `P=0`-guard-flush boundary lengths plus full `1 MB` scans.
+//! 4. Post-link verifies the emitted ELF64 (`PT_NOTE` PVH entry, strict W^X, `< 64 KB`,
+//!    exact `.text.noble_verified` byte layout) before returning a receipt.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::ir::blake3_domain;
+use crate::pcc_elf::{extract_elf_symbol_text, PccElfError, PCC_TEXT_DOMAIN};
+use crate::pcc_mem::{
+    read_mem_pcc_note_from_elf, validate_mem_proof_note_carrier, NoblePccMemProofNote,
+    PCC_MEM_PROOF_SCHEMA_V3,
+};
+
+pub const DEFAULT_CLANG_BIN: &str =
+    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+pub const DEFAULT_LLD_BIN: &str =
+    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/ld.lld";
+
+pub const DEFAULT_K1_FN: &str = "resp_wire_ctrl_scan";
+pub const DEFAULT_K5_FN: &str = "utf8_high_ascii_scan";
+
+pub const UNIKERNEL_MAX_ELF_BYTES: usize = 65_536;
+pub const UNIKERNEL_VERIFIED_SLOT_BYTES: usize = 2_048;
+pub const UNIKERNEL_VERIFIED_PAGE_BYTES: usize = 4_096;
+pub const XEN_ELFNOTE_PHYS32_ENTRY: u32 = 18;
+pub const XEN_NOTE_OWNER: &[u8] = b"Xen\0";
+
+const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ET_EXEC: u16 = 2;
+const EM_X86_64: u16 = 62;
+const PT_LOAD: u32 = 1;
+const PT_NOTE: u32 = 4;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+
+const STANDARD_LEAN_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnikernelDiagnosticMode {
+    Normal,
+    WxWriteFault,
+    GuardReadFault,
+    TamperRxHash,
+}
+
+impl UnikernelDiagnosticMode {
+    pub fn parse_cli(raw: &str) -> Result<Self, PccElfError> {
+        match raw.trim() {
+            "normal" => Ok(Self::Normal),
+            "wx-write-fault" => Ok(Self::WxWriteFault),
+            "guard-read-fault" => Ok(Self::GuardReadFault),
+            "tamper-rx-hash" => Ok(Self::TamperRxHash),
+            other => Err(PccElfError::new(
+                "E_UNIKERNEL_USAGE",
+                format!(
+                    "unsupported --diagnostic-mode `{other}` (expected normal|wx-write-fault|guard-read-fault|tamper-rx-hash)"
+                ),
+            )),
+        }
+    }
+
+    pub const fn as_c_enum_int(self) -> u32 {
+        match self {
+            Self::Normal => 0,
+            Self::WxWriteFault => 1,
+            Self::GuardReadFault => 2,
+            Self::TamperRxHash => 3,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::WxWriteFault => "wx-write-fault",
+            Self::GuardReadFault => "guard-read-fault",
+            Self::TamperRxHash => "tamper-rx-hash",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BuildUnikernelArgs {
+    pub k1_pcc_path: PathBuf,
+    pub k1_expected_blake3: String,
+    pub k1_fn_name: String,
+    pub k5_pcc_path: PathBuf,
+    pub k5_expected_blake3: String,
+    pub k5_fn_name: String,
+    pub output_path: PathBuf,
+    pub diagnostic_mode: UnikernelDiagnosticMode,
+    pub clang_bin: PathBuf,
+    pub lld_bin: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedKernelPayload {
+    pub fn_name: String,
+    pub text_bytes: Vec<u8>,
+    pub text_blake3: String,
+    pub ssa_blake3: String,
+    pub proof_schema: String,
+    pub verified_axioms: Vec<String>,
+    pub requires_avx512bw: bool,
+    pub max_admissible_len: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnikernelSegmentInfo {
+    pub index: usize,
+    pub p_type: u32,
+    pub flags: String,
+    pub p_vaddr: u64,
+    pub p_paddr: u64,
+    pub p_offset: u64,
+    pub p_filesz: u64,
+    pub p_memsz: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnikernelElfAudit {
+    pub elf_size_bytes: usize,
+    pub elf_blake3: String,
+    pub pvh_phys32_entry: u32,
+    pub pvh_phys32_entry_hex: String,
+    pub pt_note_found: bool,
+    pub wx_segments_count: usize,
+    pub rx_segments_count: usize,
+    pub ro_segments_count: usize,
+    pub rw_segments_count: usize,
+    pub verified_section_vaddr: u64,
+    pub verified_section_vaddr_hex: String,
+    pub verified_section_size: u64,
+    pub verified_k1_exact_match: bool,
+    pub verified_k5_exact_match: bool,
+    pub pt_load_segments: Vec<UnikernelSegmentInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildUnikernelReceipt {
+    pub status: String,
+    pub built: bool,
+    pub schema: String,
+    pub diagnostic_mode: String,
+    pub output_path: String,
+    pub k1_fn_name: String,
+    pub k1_text_bytes: usize,
+    pub k1_text_blake3: String,
+    pub k1_ssa_blake3: String,
+    pub k1_axioms: Vec<String>,
+    pub k5_fn_name: String,
+    pub k5_text_bytes: usize,
+    pub k5_text_blake3: String,
+    pub k5_ssa_blake3: String,
+    pub k5_axioms: Vec<String>,
+    pub elf_audit: UnikernelElfAudit,
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let s = bytes.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let s = bytes.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+    let s = bytes.get(off..off.checked_add(8)?)?;
+    Some(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+fn align_up_4(n: usize) -> Option<usize> {
+    n.checked_add(3).map(|v| v & !3)
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn hex_to_32_bytes(hex: &str) -> Result<[u8; 32], PccElfError> {
+    let clean = hex.trim();
+    if clean.len() != 64 {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_USAGE",
+            format!("expected 64-char hex BLAKE3 digest, got {} chars", clean.len()),
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pair = &clean[2 * i..2 * i + 2];
+        *slot = u8::from_str_radix(pair, 16).map_err(|_| {
+            PccElfError::new(
+                "E_UNIKERNEL_USAGE",
+                format!("invalid hex byte `{pair}` in BLAKE3 digest"),
+            )
+        })?;
+    }
+    Ok(out)
+}
+
+fn read_cstr(table: &[u8], off: usize) -> Option<&str> {
+    let tail = table.get(off..)?;
+    let nul = tail.iter().position(|&b| b == 0)?;
+    std::str::from_utf8(&tail[..nul]).ok()
+}
+
+fn validate_standard_axioms(note: &NoblePccMemProofNote, label: &str) -> Result<(), PccElfError> {
+    if note.verified_axioms.is_empty() {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+            format!("{label}: `.note.noble.proof` has empty verified_axioms"),
+        ));
+    }
+    for ax in &note.verified_axioms {
+        if !STANDARD_LEAN_AXIOMS.contains(&ax.as_str()) {
+            return Err(PccElfError::new(
+                "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+                format!(
+                    "{label}: `.note.noble.proof` contains non-standard axiom `{ax}` (only {:?} allowed)",
+                    STANDARD_LEAN_AXIOMS
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Fail-closed extraction and cryptographic + proof-carrier validation of a `.pcc.so` artifact.
+pub fn load_and_verify_pcc_kernel(
+    elf_bytes: &[u8],
+    fn_name: &str,
+    expected_text_blake3: &str,
+    label: &str,
+) -> Result<VerifiedKernelPayload, PccElfError> {
+    let expected_norm = expected_text_blake3.trim().to_ascii_lowercase();
+    let _ = hex_to_32_bytes(&expected_norm)?;
+
+    // 1. Full loader-view ELF64 extraction & hardening (rejects W+X, TEXTREL, relocs, IFUNC, weak, etc.)
+    let extracted = extract_elf_symbol_text(elf_bytes, fn_name)?;
+    if extracted.bytes.is_empty() || extracted.bytes.len() > UNIKERNEL_VERIFIED_SLOT_BYTES {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+            format!(
+                "{label}: extracted `.text` length {} outside [1, {UNIKERNEL_VERIFIED_SLOT_BYTES}]",
+                extracted.bytes.len()
+            ),
+        ));
+    }
+
+    // 2. Cryptographic digest check against caller-pinned BLAKE3
+    let actual_text_blake3 = blake3_domain(PCC_TEXT_DOMAIN, &extracted.bytes);
+    if actual_text_blake3 != expected_norm {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_TEXT_HASH_MISMATCH",
+            format!(
+                "{label}: extracted `.text` BLAKE3 `{actual_text_blake3}` != expected `{expected_norm}`"
+            ),
+        ));
+    }
+
+    // 3. Parse & validate `.note.noble.proof` v3 carrier embedded in the `.pcc.so`
+    let note = read_mem_pcc_note_from_elf(elf_bytes).map_err(|e| {
+        PccElfError::new(
+            "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+            format!(
+                "{label}: missing or invalid `.note.noble.proof` carrier ({}: {})",
+                e.code, e.message
+            ),
+        )
+    })?;
+    validate_mem_proof_note_carrier(&note).map_err(|e| {
+        PccElfError::new(
+            "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+            format!(
+                "{label}: `.note.noble.proof` carrier failed grammar check ({}: {})",
+                e.code, e.message
+            ),
+        )
+    })?;
+
+    if note.schema != PCC_MEM_PROOF_SCHEMA_V3 {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+            format!(
+                "{label}: expected `.note.noble.proof` schema `{PCC_MEM_PROOF_SCHEMA_V3}`, got `{}`",
+                note.schema
+            ),
+        ));
+    }
+    if note.fn_name != fn_name {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+            format!(
+                "{label}: `.note.noble.proof` fn_name `{}` != requested `{fn_name}`",
+                note.fn_name
+            ),
+        ));
+    }
+    if !note.btv_proved || !note.frame_condition_proved {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+            format!(
+                "{label}: `.note.noble.proof` does not certify btv_proved && frame_condition_proved"
+            ),
+        ));
+    }
+    if note.requires_avx512bw != Some(true) {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+            format!("{label}: `.note.noble.proof` must certify requires_avx512bw == true"),
+        ));
+    }
+    validate_standard_axioms(&note, label)?;
+
+    // 4. Cross-check embedded `.note.noble.proof` text hash & bytes against extracted `.text`
+    if note.text_blake3.to_ascii_lowercase() != actual_text_blake3 {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_TEXT_HASH_MISMATCH",
+            format!(
+                "{label}: `.note.noble.proof` text_blake3 `{}` != extracted `.text` BLAKE3 `{actual_text_blake3}`",
+                note.text_blake3
+            ),
+        ));
+    }
+    let actual_hex = bytes_to_hex(&extracted.bytes);
+    if !note.text_bytes_hex.eq_ignore_ascii_case(&actual_hex) {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_TEXT_HASH_MISMATCH",
+            format!("{label}: `.note.noble.proof` text_bytes_hex disagrees with extracted `.text`"),
+        ));
+    }
+
+    let max_admissible_len = note
+        .unbounded_loop_spec
+        .as_ref()
+        .map(|s| s.max_admissible_len)
+        .unwrap_or(4_611_686_018_427_387_903);
+
+    Ok(VerifiedKernelPayload {
+        fn_name: fn_name.to_string(),
+        text_bytes: extracted.bytes,
+        text_blake3: actual_text_blake3,
+        ssa_blake3: note.ssa_blake3,
+        proof_schema: note.schema,
+        verified_axioms: note.verified_axioms,
+        requires_avx512bw: true,
+        max_admissible_len,
+    })
+}
+
+/// Audits an emitted PVH unikernel ELF64 image for:
+/// - `< 64 KB` file size (`E_UNIKERNEL_TOO_LARGE`)
+/// - Valid ELF64 `ET_EXEC` `EM_X86_64` header
+/// - Strict W^X `PT_LOAD` segments (ZERO `PF_W | PF_X`, no overlapping ranges)
+/// - Valid `PT_NOTE` carrying `XEN_ELFNOTE_PHYS32_ENTRY` (`type = 18`, owner `"Xen\0"`)
+///   pointing inside an executable `PT_LOAD` segment (`E_UNIKERNEL_MISSING_PVH_NOTE`)
+/// - Optional `.text.noble_verified` 4 KB page alignment + byte verification against `expected_k1` / `expected_k5`.
+pub fn validate_pvh_unikernel_elf(
+    elf_bytes: &[u8],
+    expected_k1: Option<&[u8]>,
+    expected_k5: Option<&[u8]>,
+    diagnostic_mode: UnikernelDiagnosticMode,
+) -> Result<UnikernelElfAudit, PccElfError> {
+    if elf_bytes.len() >= UNIKERNEL_MAX_ELF_BYTES {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_TOO_LARGE",
+            format!(
+                "unikernel ELF size {} bytes exceeds strict < {} byte budget",
+                elf_bytes.len(),
+                UNIKERNEL_MAX_ELF_BYTES
+            ),
+        ));
+    }
+    if elf_bytes.len() < 64 || elf_bytes[0..4] != ELF_MAGIC {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_INVALID_ELF",
+            "missing ELF magic header",
+        ));
+    }
+    if elf_bytes[4] != ELFCLASS64 || elf_bytes[5] != ELFDATA2LSB {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_INVALID_ELF",
+            "expected ELF64 little-endian binary",
+        ));
+    }
+    let e_type = read_u16_le(elf_bytes, 16)
+        .ok_or_else(|| PccElfError::new("E_UNIKERNEL_INVALID_ELF", "truncated e_type"))?;
+    let e_machine = read_u16_le(elf_bytes, 18)
+        .ok_or_else(|| PccElfError::new("E_UNIKERNEL_INVALID_ELF", "truncated e_machine"))?;
+    if e_type != ET_EXEC || e_machine != EM_X86_64 {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_INVALID_ELF",
+            format!(
+                "expected ET_EXEC({ET_EXEC})/EM_X86_64({EM_X86_64}), got e_type={e_type}/e_machine={e_machine}"
+            ),
+        ));
+    }
+
+    let e_phoff = read_u64_le(elf_bytes, 32)
+        .ok_or_else(|| PccElfError::new("E_UNIKERNEL_INVALID_ELF", "truncated e_phoff"))?
+        as usize;
+    let e_shoff = read_u64_le(elf_bytes, 40)
+        .ok_or_else(|| PccElfError::new("E_UNIKERNEL_INVALID_ELF", "truncated e_shoff"))?
+        as usize;
+    let e_phentsize = read_u16_le(elf_bytes, 54)
+        .ok_or_else(|| PccElfError::new("E_UNIKERNEL_INVALID_ELF", "truncated e_phentsize"))?
+        as usize;
+    let e_phnum = read_u16_le(elf_bytes, 56)
+        .ok_or_else(|| PccElfError::new("E_UNIKERNEL_INVALID_ELF", "truncated e_phnum"))?
+        as usize;
+    let e_shentsize = read_u16_le(elf_bytes, 58)
+        .ok_or_else(|| PccElfError::new("E_UNIKERNEL_INVALID_ELF", "truncated e_shentsize"))?
+        as usize;
+    let e_shnum = read_u16_le(elf_bytes, 60)
+        .ok_or_else(|| PccElfError::new("E_UNIKERNEL_INVALID_ELF", "truncated e_shnum"))?
+        as usize;
+    let e_shstrndx = read_u16_le(elf_bytes, 62)
+        .ok_or_else(|| PccElfError::new("E_UNIKERNEL_INVALID_ELF", "truncated e_shstrndx"))?
+        as usize;
+
+    if e_phentsize < 56 || e_phnum == 0 {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_INVALID_ELF",
+            "missing ELF64 program headers",
+        ));
+    }
+
+    let mut pt_load_segments = Vec::new();
+    let mut load_ranges: Vec<(usize, u64, u64)> = Vec::new();
+    let mut exec_paddr_ranges: Vec<(u64, u64)> = Vec::new();
+    let wx_segments_count = 0usize;
+    let mut rx_segments_count = 0usize;
+    let mut ro_segments_count = 0usize;
+    let mut rw_segments_count = 0usize;
+    let mut pvh_phys32_entry: Option<u32> = None;
+
+    for idx in 0..e_phnum {
+        let off = e_phoff
+            .checked_add(idx.checked_mul(e_phentsize).ok_or_else(|| {
+                PccElfError::new("E_UNIKERNEL_INVALID_ELF", "phdr offset overflow")
+            })?)
+            .ok_or_else(|| PccElfError::new("E_UNIKERNEL_INVALID_ELF", "phdr offset overflow"))?;
+        if off.checked_add(56).is_none_or(|end| end > elf_bytes.len()) {
+            return Err(PccElfError::new(
+                "E_UNIKERNEL_INVALID_ELF",
+                format!("program header {idx} out of bounds"),
+            ));
+        }
+        let p_type = read_u32_le(elf_bytes, off).unwrap();
+        let p_flags = read_u32_le(elf_bytes, off + 4).unwrap();
+        let p_offset = read_u64_le(elf_bytes, off + 8).unwrap();
+        let p_vaddr = read_u64_le(elf_bytes, off + 16).unwrap();
+        let p_paddr = read_u64_le(elf_bytes, off + 24).unwrap();
+        let p_filesz = read_u64_le(elf_bytes, off + 32).unwrap();
+        let p_memsz = read_u64_le(elf_bytes, off + 40).unwrap();
+
+        match p_type {
+            PT_LOAD => {
+                if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
+                    return Err(PccElfError::new(
+                        "E_UNIKERNEL_WX_SEGMENT",
+                        format!(
+                            "unikernel PT_LOAD segment {idx} (vaddr=0x{p_vaddr:x}) violates W^X with flags 0x{p_flags:x}"
+                        ),
+                    ));
+                }
+                if p_filesz > p_memsz {
+                    return Err(PccElfError::new(
+                        "E_UNIKERNEL_INVALID_ELF",
+                        format!("PT_LOAD {idx} has p_filesz ({p_filesz}) > p_memsz ({p_memsz})"),
+                    ));
+                }
+                let f_end = (p_offset as usize)
+                    .checked_add(p_filesz as usize)
+                    .ok_or_else(|| {
+                        PccElfError::new("E_UNIKERNEL_INVALID_ELF", "PT_LOAD file range overflow")
+                    })?;
+                if f_end > elf_bytes.len() {
+                    return Err(PccElfError::new(
+                        "E_UNIKERNEL_INVALID_ELF",
+                        format!("PT_LOAD {idx} file range exceeds ELF size"),
+                    ));
+                }
+                let v_end = p_vaddr.checked_add(p_memsz).ok_or_else(|| {
+                    PccElfError::new("E_UNIKERNEL_INVALID_ELF", "PT_LOAD vaddr range overflow")
+                })?;
+                for &(prev_idx, prev_lo, prev_hi) in &load_ranges {
+                    if p_vaddr < prev_hi && prev_lo < v_end {
+                        return Err(PccElfError::new(
+                            "E_UNIKERNEL_INVALID_ELF",
+                            format!("PT_LOAD {idx} overlaps PT_LOAD {prev_idx}"),
+                        ));
+                    }
+                }
+                load_ranges.push((idx, p_vaddr, v_end));
+
+                if (p_flags & PF_X) != 0 {
+                    rx_segments_count += 1;
+                    let p_end = p_paddr.saturating_add(p_filesz);
+                    exec_paddr_ranges.push((p_paddr, p_end));
+                } else if (p_flags & PF_W) != 0 {
+                    rw_segments_count += 1;
+                } else {
+                    ro_segments_count += 1;
+                }
+
+                let mut flag_str = String::new();
+                if (p_flags & PF_R) != 0 {
+                    flag_str.push('R');
+                }
+                if (p_flags & PF_W) != 0 {
+                    flag_str.push('W');
+                }
+                if (p_flags & PF_X) != 0 {
+                    flag_str.push('X');
+                }
+                pt_load_segments.push(UnikernelSegmentInfo {
+                    index: idx,
+                    p_type,
+                    flags: flag_str,
+                    p_vaddr,
+                    p_paddr,
+                    p_offset,
+                    p_filesz,
+                    p_memsz,
+                });
+            }
+            PT_NOTE => {
+                let start = p_offset as usize;
+                let end = start.checked_add(p_filesz as usize).ok_or_else(|| {
+                    PccElfError::new("E_UNIKERNEL_INVALID_ELF", "PT_NOTE range overflow")
+                })?;
+                let note_slice = elf_bytes.get(start..end).ok_or_else(|| {
+                    PccElfError::new("E_UNIKERNEL_INVALID_ELF", "PT_NOTE exceeds ELF bounds")
+                })?;
+                if let Some(entry) = find_xen_phys32_entry_in_note(note_slice) {
+                    pvh_phys32_entry = Some(entry);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if rx_segments_count == 0 {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_INVALID_ELF",
+            "unikernel ELF has no executable PT_LOAD segment",
+        ));
+    }
+
+    let entry32 = pvh_phys32_entry.ok_or_else(|| {
+        PccElfError::new(
+            "E_UNIKERNEL_MISSING_PVH_NOTE",
+            "unikernel ELF missing PT_NOTE with XEN_ELFNOTE_PHYS32_ENTRY (type=18, owner=\"Xen\")",
+        )
+    })?;
+    let entry_u64 = u64::from(entry32);
+    if !exec_paddr_ranges
+        .iter()
+        .any(|&(lo, hi)| entry_u64 >= lo && entry_u64 < hi)
+    {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_MISSING_PVH_NOTE",
+            format!(
+                "XEN_ELFNOTE_PHYS32_ENTRY (0x{entry32:x}) does not point inside any executable PT_LOAD segment"
+            ),
+        ));
+    }
+
+    // Locate `.text.noble_verified` section when section headers are present
+    let mut verified_section_vaddr = 0u64;
+    let mut verified_section_size = 0u64;
+    let mut verified_k1_exact_match = expected_k1.is_none();
+    let mut verified_k5_exact_match = expected_k5.is_none();
+
+    if e_shoff > 0 && e_shentsize >= 64 && e_shnum > 0 && e_shstrndx < e_shnum {
+        let shstr_hdr_off = e_shoff + e_shstrndx * e_shentsize;
+        if let (Some(shstr_off), Some(shstr_sz)) = (
+            read_u64_le(elf_bytes, shstr_hdr_off + 24),
+            read_u64_le(elf_bytes, shstr_hdr_off + 32),
+        ) {
+            if let Some(shstr_bytes) = elf_bytes
+                .get(shstr_off as usize..(shstr_off as usize).saturating_add(shstr_sz as usize))
+            {
+                for sidx in 0..e_shnum {
+                    let sh_off = e_shoff + sidx * e_shentsize;
+                    if sh_off + 64 > elf_bytes.len() {
+                        break;
+                    }
+                    let sh_name = read_u32_le(elf_bytes, sh_off).unwrap() as usize;
+                    let name = read_cstr(shstr_bytes, sh_name).unwrap_or("");
+                    if name == ".text.noble_verified" {
+                        let sh_flags = read_u64_le(elf_bytes, sh_off + 8).unwrap();
+                        let sh_addr = read_u64_le(elf_bytes, sh_off + 16).unwrap();
+                        let sh_file_off = read_u64_le(elf_bytes, sh_off + 24).unwrap() as usize;
+                        let sh_size = read_u64_le(elf_bytes, sh_off + 32).unwrap();
+                        // SHF_WRITE = 1, SHF_ALLOC = 2, SHF_EXECINSTR = 4
+                        if (sh_flags & 1) != 0 || (sh_flags & 4) == 0 {
+                            return Err(PccElfError::new(
+                                "E_UNIKERNEL_WX_SEGMENT",
+                                format!(
+                                    ".text.noble_verified section flags 0x{sh_flags:x} must be AX (non-writable, executable)"
+                                ),
+                            ));
+                        }
+                        if !sh_addr.is_multiple_of(4096)
+                            || sh_size != UNIKERNEL_VERIFIED_PAGE_BYTES as u64
+                        {
+                            return Err(PccElfError::new(
+                                "E_UNIKERNEL_INVALID_ELF",
+                                format!(
+                                    ".text.noble_verified must be 4096-aligned with size 4096 (got addr=0x{sh_addr:x}, size={sh_size})"
+                                ),
+                            ));
+                        }
+                        verified_section_vaddr = sh_addr;
+                        verified_section_size = sh_size;
+                        let sec_bytes = elf_bytes
+                            .get(sh_file_off..sh_file_off + UNIKERNEL_VERIFIED_PAGE_BYTES)
+                            .ok_or_else(|| {
+                                PccElfError::new(
+                                    "E_UNIKERNEL_INVALID_ELF",
+                                    ".text.noble_verified file slice out of bounds",
+                                )
+                            })?;
+                        if let Some(k1) = expected_k1 {
+                            let slice = &sec_bytes[..k1.len()];
+                            verified_k1_exact_match = slice == k1;
+                            if diagnostic_mode != UnikernelDiagnosticMode::TamperRxHash
+                                && !verified_k1_exact_match
+                            {
+                                return Err(PccElfError::new(
+                                    "E_UNIKERNEL_TEXT_HASH_MISMATCH",
+                                    "emitted .text.noble_verified K1 bytes do not match verified K1 payload",
+                                ));
+                            }
+                            if diagnostic_mode == UnikernelDiagnosticMode::TamperRxHash
+                                && verified_k1_exact_match
+                            {
+                                return Err(PccElfError::new(
+                                    "E_UNIKERNEL_BUILD_FAILED",
+                                    "tamper-rx-hash diagnostic mode failed to mutate RX payload byte",
+                                ));
+                            }
+                        }
+                        if let Some(k5) = expected_k5 {
+                            let slice = &sec_bytes
+                                [UNIKERNEL_VERIFIED_SLOT_BYTES..UNIKERNEL_VERIFIED_SLOT_BYTES + k5.len()];
+                            verified_k5_exact_match = slice == k5;
+                            if !verified_k5_exact_match {
+                                return Err(PccElfError::new(
+                                    "E_UNIKERNEL_TEXT_HASH_MISMATCH",
+                                    "emitted .text.noble_verified K5 bytes do not match verified K5 payload",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (expected_k1.is_some() || expected_k5.is_some()) && verified_section_vaddr == 0 {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_INVALID_ELF",
+            "emitted unikernel ELF missing .text.noble_verified section",
+        ));
+    }
+
+    let elf_blake3 = blake3_domain("noble-pvh-unikernel-elf/v1", elf_bytes);
+
+    Ok(UnikernelElfAudit {
+        elf_size_bytes: elf_bytes.len(),
+        elf_blake3,
+        pvh_phys32_entry: entry32,
+        pvh_phys32_entry_hex: format!("0x{entry32:08x}"),
+        pt_note_found: true,
+        wx_segments_count,
+        rx_segments_count,
+        ro_segments_count,
+        rw_segments_count,
+        verified_section_vaddr,
+        verified_section_vaddr_hex: format!("0x{verified_section_vaddr:08x}"),
+        verified_section_size,
+        verified_k1_exact_match,
+        verified_k5_exact_match,
+        pt_load_segments,
+    })
+}
+
+fn find_xen_phys32_entry_in_note(note_bytes: &[u8]) -> Option<u32> {
+    let mut pos = 0usize;
+    while pos + 12 <= note_bytes.len() {
+        let namesz = read_u32_le(note_bytes, pos)? as usize;
+        let descsz = read_u32_le(note_bytes, pos + 4)? as usize;
+        let n_type = read_u32_le(note_bytes, pos + 8)?;
+
+        let name_start = pos.checked_add(12)?;
+        let name_end = name_start.checked_add(namesz)?;
+        let name = note_bytes.get(name_start..name_end)?;
+
+        let desc_start = name_start.checked_add(align_up_4(namesz)?)?;
+        let desc_end = desc_start.checked_add(descsz)?;
+        let desc = note_bytes.get(desc_start..desc_end)?;
+
+        let next_pos = desc_start.checked_add(align_up_4(descsz)?)?;
+        if next_pos <= pos {
+            return None;
+        }
+        if n_type == XEN_ELFNOTE_PHYS32_ENTRY && name == XEN_NOTE_OWNER && descsz == 4 {
+            return Some(u32::from_le_bytes([desc[0], desc[1], desc[2], desc[3]]));
+        }
+        pos = next_pos;
+    }
+    None
+}
+
+fn format_asm_byte_array(bytes: &[u8], padded_len: usize, pad_byte: u8) -> String {
+    let mut out = String::with_capacity(padded_len * 6);
+    for idx in 0..padded_len {
+        let b = if idx < bytes.len() {
+            bytes[idx]
+        } else {
+            pad_byte
+        };
+        if idx % 16 == 0 {
+            out.push_str("  .byte ");
+        } else {
+            out.push_str(", ");
+        }
+        let _ = write!(&mut out, "0x{b:02x}");
+        if idx % 16 == 15 || idx + 1 == padded_len {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn format_c_byte_array(bytes: &[u8; 32]) -> String {
+    let mut out = String::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(&mut out, "0x{b:02x}u");
+    }
+    out
+}
+
+fn generate_verified_payload_asm(
+    k1: &VerifiedKernelPayload,
+    k5: &VerifiedKernelPayload,
+    diagnostic_mode: UnikernelDiagnosticMode,
+) -> String {
+    let mut k1_bytes = k1.text_bytes.clone();
+    if diagnostic_mode == UnikernelDiagnosticMode::TamperRxHash && !k1_bytes.is_empty() {
+        // Flip 1 single bit in the hardware-RX verified code page while keeping expected
+        // BLAKE3 intact in .rodata so the live VM proves in-guest RX BLAKE3 tamper detection!
+        k1_bytes[0] ^= 0x01;
+    }
+    let k1_asm = format_asm_byte_array(&k1_bytes, UNIKERNEL_VERIFIED_SLOT_BYTES, 0xCC);
+    let k5_asm = format_asm_byte_array(&k5.text_bytes, UNIKERNEL_VERIFIED_SLOT_BYTES, 0xCC);
+
+    format!(
+        r#".section .text.noble_verified, "ax", @progbits
+.p2align 12
+.globl noble_k1_verified_rx
+.type noble_k1_verified_rx, @function
+noble_k1_verified_rx:
+{k1_asm}
+.size noble_k1_verified_rx, {slot}
+
+.globl noble_k5_verified_rx
+.type noble_k5_verified_rx, @function
+noble_k5_verified_rx:
+{k5_asm}
+.size noble_k5_verified_rx, {slot}
+"#,
+        slot = UNIKERNEL_VERIFIED_SLOT_BYTES
+    )
+}
+
+fn generate_config_header(
+    k1: &VerifiedKernelPayload,
+    k5: &VerifiedKernelPayload,
+    diagnostic_mode: UnikernelDiagnosticMode,
+) -> Result<String, PccElfError> {
+    let k1_b3 = hex_to_32_bytes(&k1.text_blake3)?;
+    let k5_b3 = hex_to_32_bytes(&k5.text_blake3)?;
+    Ok(format!(
+        r#"#ifndef NOBLE_UNIKERNEL_CONFIG_H
+#define NOBLE_UNIKERNEL_CONFIG_H
+
+#include <stdint.h>
+
+#define NOBLE_DIAG_NORMAL           0u
+#define NOBLE_DIAG_WX_WRITE_FAULT   1u
+#define NOBLE_DIAG_GUARD_READ_FAULT 2u
+#define NOBLE_DIAG_TAMPER_RX_HASH   3u
+
+#define NOBLE_DIAGNOSTIC_MODE {diag_mode}u
+#define NOBLE_K1_TEXT_LEN     {k1_len}u
+#define NOBLE_K5_TEXT_LEN     {k5_len}u
+#define NOBLE_K1_MAX_LEN      {k1_max}ULL
+#define NOBLE_K5_MAX_LEN      {k5_max}ULL
+#define NOBLE_K1_FN_NAME      "{k1_fn}"
+#define NOBLE_K5_FN_NAME      "{k5_fn}"
+
+static const uint8_t NOBLE_K1_EXPECTED_BLAKE3[32] = {{ {k1_b3_arr} }};
+static const uint8_t NOBLE_K5_EXPECTED_BLAKE3[32] = {{ {k5_b3_arr} }};
+
+#endif
+"#,
+        diag_mode = diagnostic_mode.as_c_enum_int(),
+        k1_len = k1.text_bytes.len(),
+        k5_len = k5.text_bytes.len(),
+        k1_max = k1.max_admissible_len,
+        k5_max = k5.max_admissible_len,
+        k1_fn = k1.fn_name,
+        k5_fn = k5.fn_name,
+        k1_b3_arr = format_c_byte_array(&k1_b3),
+        k5_b3_arr = format_c_byte_array(&k5_b3),
+    ))
+}
+
+const UNIKERNEL_LINKER_LD: &str = r#"ENTRY(_pvh_start)
+
+PHDRS {
+  text   PT_LOAD FLAGS(5); /* PF_R | PF_X */
+  rodata PT_LOAD FLAGS(4); /* PF_R */
+  data   PT_LOAD FLAGS(6); /* PF_R | PF_W */
+  note   PT_NOTE FLAGS(4); /* PF_R */
+}
+
+SECTIONS {
+  . = 0x00200000;
+
+  __text_start = .;
+  .text : ALIGN(4096) {
+    *(.boot)
+    *(EXCLUDE_FILE(*verified_payload.o) .text .text.*)
+  } :text
+
+  . = ALIGN(4096);
+  __noble_verified_start = .;
+  .text.noble_verified : ALIGN(4096) {
+    KEEP(*verified_payload.o(.text.noble_verified))
+  } :text
+  . = ALIGN(4096);
+  __noble_verified_end = .;
+  __text_end = .;
+
+  . = ALIGN(4096);
+  __rodata_start = .;
+  .note.Xen : ALIGN(4) {
+    KEEP(*(.note.Xen))
+  } :rodata :note
+  .rodata : ALIGN(16) {
+    *(.rodata .rodata.*)
+  } :rodata
+  . = ALIGN(4096);
+  __rodata_end = .;
+
+  . = ALIGN(4096);
+  __data_start = .;
+  .data : ALIGN(16) {
+    *(.data .data.*)
+  } :data
+
+  . = ALIGN(4096);
+  __bss_start = .;
+  .bss (NOLOAD) : ALIGN(4096) {
+    *(.bss.pagetables)
+    *(.bss.guards)
+    *(.bss .bss.* COMMON)
+  } :data
+  . = ALIGN(4096);
+  __bss_end = .;
+
+  /DISCARD/ : {
+    *(.comment)
+    *(.eh_frame*)
+    *(.note.gnu.*)
+  }
+}
+"#;
+
+const UNIKERNEL_BOOT_S: &str = r#"/* Bare-metal x86_64 PVH Direct-Boot Entry + 64-bit Long-Mode Trampoline + 32-vector IDT Stubs */
+
+.section .note.Xen, "a", @note
+.p2align 2
+  .long 4                   /* n_namesz: "Xen\0" */
+  .long 4                   /* n_descsz: uint32_t phys32 entry */
+  .long 18                  /* XEN_ELFNOTE_PHYS32_ENTRY */
+  .asciz "Xen"
+  .long _pvh_start
+
+.section .boot, "ax", @progbits
+.code32
+.globl _pvh_start
+.type _pvh_start, @function
+_pvh_start:
+  cli
+  cld
+  /* Preserve PVH hvm_start_info physical pointer passed in %ebx */
+  movl %ebx, %ebp
+
+  /* Zero entire .bss (page tables, stack, guard arenas) using rep stosd (no stack required) */
+  movl $__bss_start, %edi
+  movl $__bss_end, %ecx
+  subl %edi, %ecx
+  shrl $2, %ecx
+  xorl %eax, %eax
+  rep stosl
+
+  /* Build temporary 2 MB identity boot page tables covering 0..16 MB (8 x 2 MB PDEs).
+   * noble_unikernel_main immediately replaces these with strict 4 KB hardware W^X + P=0 guard page tables! */
+  movl $boot_pdpt, %eax
+  orl  $0x03, %eax
+  movl %eax, boot_pml4
+
+  movl $boot_pd, %eax
+  orl  $0x03, %eax
+  movl %eax, boot_pdpt
+
+  movl $boot_pd, %edi
+  xorl %ecx, %ecx
+1:
+  movl %ecx, %eax
+  shll $21, %eax
+  orl  $0x83, %eax          /* P=1, RW=1, PS=1 (2 MB) */
+  movl %eax, (%edi)
+  movl $0, 4(%edi)
+  addl $8, %edi
+  incl %ecx
+  cmpl $8, %ecx
+  jb 1b
+
+  /* Load temporary CR3 */
+  movl $boot_pml4, %eax
+  movl %eax, %cr3
+
+  /* Enable CR4.PAE (bit 5) */
+  movl %cr4, %eax
+  orl  $0x20, %eax
+  movl %eax, %cr4
+
+  /* Enable IA32_EFER.LME (bit 8) + IA32_EFER.NXE (bit 11) */
+  movl $0xC0000080, %ecx
+  rdmsr
+  orl  $0x900, %eax
+  wrmsr
+
+  /* Enable CR0.PG (bit 31) + CR0.WP (bit 16 — Ring-0 enforces RW=0!) + CR0.MP (bit 1); clear CR0.EM (bit 2) */
+  movl %cr0, %eax
+  andl $~0x04, %eax
+  orl  $0x80010002, %eax
+  movl %eax, %cr0
+
+  /* Load 64-bit GDT and far-jump into 64-bit Long Mode */
+  lgdt gdt64_ptr
+  ljmp $0x08, $long_mode_entry
+
+.code64
+long_mode_entry:
+  movw $0x10, %ax
+  movw %ax, %ds
+  movw %ax, %es
+  movw %ax, %ss
+  movw %ax, %fs
+  movw %ax, %gs
+
+  /* Switch to guarded 64 KB Ring-0 kernel stack (16-byte aligned) */
+  leaq kernel_stack_top(%rip), %rsp
+  /* Pass zero-extended hvm_start_info physical address as arg1 (%rdi) */
+  movl %ebp, %edi
+  call noble_unikernel_main
+
+halt_forever:
+  cli
+  hlt
+  jmp halt_forever
+
+/* Minimal 64-bit IDT exception stubs (vectors 0..31) */
+.macro ISR_NOERR vec
+.globl isr_stub_\vec
+isr_stub_\vec:
+  pushq $0
+  pushq $\vec
+  jmp isr_common
+.endm
+
+.macro ISR_ERR vec
+.globl isr_stub_\vec
+isr_stub_\vec:
+  pushq $\vec
+  jmp isr_common
+.endm
+
+ISR_NOERR 0
+ISR_NOERR 1
+ISR_NOERR 2
+ISR_NOERR 3
+ISR_NOERR 4
+ISR_NOERR 5
+ISR_NOERR 6
+ISR_NOERR 7
+ISR_ERR   8
+ISR_NOERR 9
+ISR_ERR   10
+ISR_ERR   11
+ISR_ERR   12
+ISR_ERR   13
+ISR_ERR   14
+ISR_NOERR 15
+ISR_NOERR 16
+ISR_ERR   17
+ISR_NOERR 18
+ISR_NOERR 19
+ISR_NOERR 20
+ISR_ERR   21
+ISR_NOERR 22
+ISR_NOERR 23
+ISR_NOERR 24
+ISR_NOERR 25
+ISR_NOERR 26
+ISR_NOERR 27
+ISR_NOERR 28
+ISR_ERR   29
+ISR_ERR   30
+ISR_NOERR 31
+
+isr_common:
+  /* Stack top on entry: [rsp+0]=vector, [rsp+8]=err_code, [rsp+16]=rip */
+  movq 0(%rsp), %rdi        /* arg1: vector */
+  movq 8(%rsp), %rsi        /* arg2: err_code */
+  movq 16(%rsp), %rdx       /* arg3: faulting rip */
+  movq %cr2, %rcx           /* arg4: cr2 faulting address */
+  /* Ensure 16-byte stack alignment before calling C handler (which never returns) */
+  andq $-16, %rsp
+  call noble_exception_handler
+  jmp halt_forever
+
+.section .rodata, "a", @progbits
+.p2align 3
+gdt64:
+  .quad 0x0000000000000000  /* 0x00: null */
+  .quad 0x00AF9A000000FFFF  /* 0x08: 64-bit Ring-0 code (L=1, D=0, P=1, DPL=0, RX) */
+  .quad 0x00CF92000000FFFF  /* 0x10: 64-bit Ring-0 data (P=1, DPL=0, RW) */
+gdt64_end:
+
+gdt64_ptr:
+  .word gdt64_end - gdt64 - 1
+  .quad gdt64
+
+.globl isr_stub_table
+.p2align 3
+isr_stub_table:
+  .quad isr_stub_0,  isr_stub_1,  isr_stub_2,  isr_stub_3
+  .quad isr_stub_4,  isr_stub_5,  isr_stub_6,  isr_stub_7
+  .quad isr_stub_8,  isr_stub_9,  isr_stub_10, isr_stub_11
+  .quad isr_stub_12, isr_stub_13, isr_stub_14, isr_stub_15
+  .quad isr_stub_16, isr_stub_17, isr_stub_18, isr_stub_19
+  .quad isr_stub_20, isr_stub_21, isr_stub_22, isr_stub_23
+  .quad isr_stub_24, isr_stub_25, isr_stub_26, isr_stub_27
+  .quad isr_stub_28, isr_stub_29, isr_stub_30, isr_stub_31
+
+/* Page-aligned boot + strict 4 KB W^X page tables in .bss (0 bytes on disk!) */
+.section .bss.pagetables, "aw", @nobits
+.p2align 12
+boot_pml4:
+  .space 4096
+boot_pdpt:
+  .space 4096
+boot_pd:
+  .space 4096
+
+.globl wx_pml4
+wx_pml4:
+  .space 4096
+.globl wx_pdpt
+wx_pdpt:
+  .space 4096
+.globl wx_pd
+wx_pd:
+  .space 4096
+.globl wx_pts
+wx_pts:
+  .space 8 * 4096          /* 8 page tables = 4096 x 4 KB = 16 MB fine-grained 4 KB mapping */
+
+/* Contiguous page-aligned guarded 1 MB input, 4 KB output, and 64 KB Ring-0 stack arenas (0 bytes on disk!).
+ * Stack is separated from output/input by >= 64 KB unmapped padding so [live_rsp - 64KB, live_rsp + 64KB)
+ * is strictly disjoint from all input/output arenas! */
+.section .bss.guards, "aw", @nobits
+.p2align 12
+.globl input_guard_lo
+input_guard_lo:
+  .space 4096
+.globl input_buf
+input_buf:
+  .space 1048576
+.globl input_guard_hi
+input_guard_hi:
+  .space 4096
+
+.globl out_guard_lo
+out_guard_lo:
+  .space 4096
+.globl out_buf
+out_buf:
+  .space 4096
+.globl out_guard_hi
+out_guard_hi:
+  .space 4096
+
+.globl stack_sep_pad
+stack_sep_pad:
+  .space 65536
+.globl stack_guard_lo
+stack_guard_lo:
+  .space 4096
+.globl kernel_stack
+kernel_stack:
+  .space 65536
+.globl kernel_stack_top
+kernel_stack_top:
+"#;
+
+const UNIKERNEL_MAIN_C: &str = r#"/* Noble Bare-Metal x86_64 PVH Unikernel (Zero Linux, Zero BIOS, Zero libc, Zero dlopen) */
+#include <stddef.h>
+#include <stdint.h>
+#include "unikernel_config.h"
+
+/* Linker symbols */
+extern uint8_t __text_start[];
+extern uint8_t __text_end[];
+extern uint8_t __noble_verified_start[];
+extern uint8_t __noble_verified_end[];
+extern uint8_t __rodata_start[];
+extern uint8_t __rodata_end[];
+extern uint8_t __data_start[];
+extern uint8_t __bss_start[];
+extern uint8_t __bss_end[];
+
+extern uint8_t noble_k1_verified_rx[];
+extern uint8_t noble_k5_verified_rx[];
+
+extern uint64_t wx_pml4[512];
+extern uint64_t wx_pdpt[512];
+extern uint64_t wx_pd[512];
+extern uint64_t wx_pts[8][512];
+
+extern uint8_t stack_sep_pad[65536];
+extern uint8_t stack_guard_lo[4096];
+extern uint8_t kernel_stack[65536];
+extern uint8_t out_guard_lo[4096];
+extern uint8_t out_buf[4096];
+extern uint8_t out_guard_hi[4096];
+extern uint8_t input_guard_lo[4096];
+extern uint8_t input_buf[1048576];
+extern uint8_t input_guard_hi[4096];
+
+extern const uint64_t isr_stub_table[32];
+
+static uint64_t g_hvm_start_info_paddr = 0;
+static uint64_t g_executed_verified_kernels = 0;
+
+/* ---- Minimal no-libc memory helpers ---- */
+static void k_memset(void *dst, uint8_t val, size_t n) {
+  uint8_t *p = (uint8_t *)dst;
+  for (size_t i = 0; i < n; i++) p[i] = val;
+}
+
+static void k_memcpy(void *dst, const void *src, size_t n) {
+  uint8_t *d = (uint8_t *)dst;
+  const uint8_t *s = (const uint8_t *)src;
+  for (size_t i = 0; i < n; i++) d[i] = s[i];
+}
+
+/* ---- Port I/O & COM1 (0x3F8) UART ---- */
+static inline void outb(uint16_t port, uint8_t val) {
+  __asm__ volatile("outb %0, %1" :: "a"(val), "Nd"(port));
+}
+
+static inline void outw(uint16_t port, uint16_t val) {
+  __asm__ volatile("outw %0, %1" :: "a"(val), "Nd"(port));
+}
+
+static inline uint8_t inb(uint16_t port) {
+  uint8_t ret = 0;
+  __asm__ volatile("inb %1, %0" : "=a"(ret) : "Nd"(port));
+  return ret;
+}
+
+static void com1_init(void) {
+  outb(0x3F8 + 1, 0x00);
+  outb(0x3F8 + 3, 0x80);
+  outb(0x3F8 + 0, 0x01);
+  outb(0x3F8 + 1, 0x00);
+  outb(0x3F8 + 3, 0x03);
+  outb(0x3F8 + 2, 0xC7);
+  outb(0x3F8 + 4, 0x0B);
+}
+
+static void com1_putc(char c) {
+  for (uint32_t spin = 0; spin < 100000u; spin++) {
+    if ((inb(0x3F8 + 5) & 0x20u) != 0) break;
+  }
+  outb(0x3F8, (uint8_t)c);
+}
+
+static void com1_flush(void) {
+  for (uint32_t spin = 0; spin < 200000u; spin++) {
+    if ((inb(0x3F8 + 5) & 0x60u) == 0x60u) break;
+  }
+}
+
+static void com1_puts(const char *s) {
+  while (*s) com1_putc(*s++);
+}
+
+static void com1_put_u64(uint64_t v) {
+  char buf[24];
+  int n = 0;
+  if (v == 0) {
+    com1_putc('0');
+    return;
+  }
+  while (v > 0) {
+    buf[n++] = (char)('0' + (v % 10ULL));
+    v /= 10ULL;
+  }
+  while (n > 0) com1_putc(buf[--n]);
+}
+
+static void com1_put_i64(int64_t v) {
+  if (v < 0) {
+    com1_putc('-');
+    com1_put_u64((uint64_t)(-(v + 1)) + 1ULL);
+  } else {
+    com1_put_u64((uint64_t)v);
+  }
+}
+
+static void com1_put_hex64(uint64_t v) {
+  static const char HEX[] = "0123456789abcdef";
+  com1_puts("0x");
+  int started = 0;
+  for (int shift = 60; shift >= 0; shift -= 4) {
+    uint8_t nib = (uint8_t)((v >> shift) & 0xFu);
+    if (nib != 0 || started || shift == 0) {
+      com1_putc(HEX[nib]);
+      started = 1;
+    }
+  }
+}
+
+static void com1_put_hex_bytes(const uint8_t *b, size_t n) {
+  static const char HEX[] = "0123456789abcdef";
+  for (size_t i = 0; i < n; i++) {
+    com1_putc(HEX[(b[i] >> 4) & 0xFu]);
+    com1_putc(HEX[b[i] & 0xFu]);
+  }
+}
+
+/* ---- Control Registers, MSRs, CPUID, XCR0, RDTSC ---- */
+static inline uint64_t read_cr0(void) {
+  uint64_t v = 0;
+  __asm__ volatile("mov %%cr0, %0" : "=r"(v));
+  return v;
+}
+
+static inline void write_cr0(uint64_t v) {
+  __asm__ volatile("mov %0, %%cr0" :: "r"(v) : "memory");
+}
+
+static inline uint64_t read_cr4(void) {
+  uint64_t v = 0;
+  __asm__ volatile("mov %%cr4, %0" : "=r"(v));
+  return v;
+}
+
+static inline void write_cr4(uint64_t v) {
+  __asm__ volatile("mov %0, %%cr4" :: "r"(v) : "memory");
+}
+
+static inline void write_cr3(uint64_t v) {
+  __asm__ volatile("mov %0, %%cr3" :: "r"(v) : "memory");
+}
+
+static inline uint64_t read_efer(void) {
+  uint32_t lo = 0, hi = 0;
+  __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080u));
+  return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static inline uint64_t read_rdtsc_serialized(void) {
+  uint32_t lo = 0, hi = 0;
+  __asm__ volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+  return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static inline void cpuid_leaf(uint32_t leaf, uint32_t subleaf,
+                              uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx) {
+  __asm__ volatile("cpuid"
+                   : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                   : "a"(leaf), "c"(subleaf));
+}
+
+static inline void xsetbv0(uint64_t val) {
+  uint32_t lo = (uint32_t)(val & 0xFFFFFFFFULL);
+  uint32_t hi = (uint32_t)(val >> 32);
+  __asm__ volatile("xsetbv" :: "c"(0u), "a"(lo), "d"(hi));
+}
+
+static inline uint64_t xgetbv0(void) {
+  uint32_t lo = 0, hi = 0;
+  __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0u));
+  return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+/* ---- Clean VM Power-Off for BOTH Cloud Hypervisor 54.0 AND QEMU 11.1.2 KVM ---- */
+typedef struct __attribute__((packed)) {
+  uint32_t magic;       /* 0x336ec578 */
+  uint32_t version;
+  uint32_t flags;
+  uint32_t nr_modules;
+  uint64_t modlist_paddr;
+  uint64_t cmdline_paddr;
+  uint64_t rsdp_paddr;
+} hvm_start_info_t;
+
+typedef struct __attribute__((packed)) {
+  uint8_t sig[8];       /* "RSD PTR " */
+  uint8_t checksum;
+  uint8_t oem_id[6];
+  uint8_t revision;
+  uint32_t rsdt_addr;
+  uint32_t length;
+  uint64_t xsdt_addr;
+  uint8_t ext_checksum;
+  uint8_t reserved[3];
+} acpi_rsdp_t;
+
+typedef struct __attribute__((packed)) {
+  uint8_t sig[4];
+  uint32_t length;
+  uint8_t revision;
+  uint8_t checksum;
+  uint8_t oem_id[6];
+  uint8_t oem_table_id[8];
+  uint32_t oem_revision;
+  uint32_t creator_id;
+  uint32_t creator_revision;
+} acpi_sdt_hdr_t;
+
+typedef struct __attribute__((packed)) {
+  uint8_t addr_space;   /* 1 = System I/O */
+  uint8_t bit_width;
+  uint8_t bit_offset;
+  uint8_t access_size;
+  uint64_t address;
+} acpi_gas_t;
+
+static int sig_eq(const uint8_t *a, const char *b, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    if (a[i] != (uint8_t)b[i]) return 0;
+  }
+  return 1;
+}
+
+static void try_acpi_fadt_poweroff(uint64_t fadt_paddr) {
+  /* Only dereference ACPI tables within our mapped low-memory window (4 KB..2 MB) */
+  if (fadt_paddr < 4096ULL || fadt_paddr + 256ULL >= 0x00200000ULL) return;
+  const uint8_t *fadt = (const uint8_t *)(uintptr_t)fadt_paddr;
+  const acpi_sdt_hdr_t *hdr = (const acpi_sdt_hdr_t *)fadt;
+  if (!sig_eq(hdr->sig, "FACP", 4)) return;
+
+  /* 1. Hardware-reduced ACPI 5.0+ SLEEP_CONTROL_REG (offset 244) — used by Cloud Hypervisor! */
+  if (hdr->length >= 256u) {
+    const acpi_gas_t *sleep_ctrl = (const acpi_gas_t *)(fadt + 244u);
+    if (sleep_ctrl->addr_space == 1u && sleep_ctrl->address > 0u && sleep_ctrl->address <= 0xFFFFu) {
+      /* SLP_TYPa = 5 (S5) in bits 4:2, SLP_EN = 1 in bit 5 => 0x34 */
+      outb((uint16_t)sleep_ctrl->address, (uint8_t)((5u << 2) | (1u << 5)));
+    }
+  }
+  /* 2. Legacy PM1a_CNT_BLK (offset 64) — used by QEMU PIIX4/Q35! */
+  if (hdr->length >= 68u) {
+    uint32_t pm1a = 0;
+    k_memcpy(&pm1a, fadt + 64u, 4u);
+    if (pm1a > 0u && pm1a <= 0xFFFFu) {
+      outw((uint16_t)pm1a, 0x2000u);
+    }
+  }
+  /* 3. FADT RESET_REG (offset 116) + RESET_VALUE (offset 128) */
+  if (hdr->length >= 129u) {
+    const acpi_gas_t *reset_reg = (const acpi_gas_t *)(fadt + 116u);
+    uint8_t reset_val = fadt[128u];
+    if (reset_reg->addr_space == 1u && reset_reg->address > 0u && reset_reg->address <= 0xFFFFu) {
+      outb((uint16_t)reset_reg->address, reset_val);
+    }
+  }
+}
+
+static void vm_poweroff(void) {
+  com1_flush();
+
+  /* Attempt ACPI FADT discovery via PVH hvm_start_info->rsdp_paddr */
+  if (g_hvm_start_info_paddr >= 4096ULL && g_hvm_start_info_paddr + sizeof(hvm_start_info_t) < 0x00200000ULL) {
+    const hvm_start_info_t *hsi = (const hvm_start_info_t *)(uintptr_t)g_hvm_start_info_paddr;
+    if (hsi->magic == 0x336ec578u && hsi->rsdp_paddr >= 4096ULL &&
+        hsi->rsdp_paddr + sizeof(acpi_rsdp_t) < 0x00200000ULL) {
+      const acpi_rsdp_t *rsdp = (const acpi_rsdp_t *)(uintptr_t)hsi->rsdp_paddr;
+      if (sig_eq(rsdp->sig, "RSD PTR ", 8)) {
+        if (rsdp->revision >= 2u && rsdp->xsdt_addr >= 4096ULL &&
+            rsdp->xsdt_addr + sizeof(acpi_sdt_hdr_t) < 0x00200000ULL) {
+          const acpi_sdt_hdr_t *xsdt = (const acpi_sdt_hdr_t *)(uintptr_t)rsdp->xsdt_addr;
+          if (sig_eq(xsdt->sig, "XSDT", 4) && xsdt->length >= sizeof(acpi_sdt_hdr_t) &&
+              rsdp->xsdt_addr + xsdt->length < 0x00200000ULL) {
+            size_t cnt = (xsdt->length - sizeof(acpi_sdt_hdr_t)) / 8u;
+            const uint8_t *entries = (const uint8_t *)(uintptr_t)(rsdp->xsdt_addr + sizeof(acpi_sdt_hdr_t));
+            for (size_t i = 0; i < cnt && i < 32u; i++) {
+              uint64_t tbl = 0;
+              k_memcpy(&tbl, entries + i * 8u, 8u);
+              try_acpi_fadt_poweroff(tbl);
+            }
+          }
+        }
+        if (rsdp->rsdt_addr >= 4096u && (uint64_t)rsdp->rsdt_addr + sizeof(acpi_sdt_hdr_t) < 0x00200000ULL) {
+          const acpi_sdt_hdr_t *rsdt = (const acpi_sdt_hdr_t *)(uintptr_t)rsdp->rsdt_addr;
+          if (sig_eq(rsdt->sig, "RSDT", 4) && rsdt->length >= sizeof(acpi_sdt_hdr_t) &&
+              (uint64_t)rsdp->rsdt_addr + rsdt->length < 0x00200000ULL) {
+            size_t cnt = (rsdt->length - sizeof(acpi_sdt_hdr_t)) / 4u;
+            const uint8_t *entries = (const uint8_t *)(uintptr_t)((uint64_t)rsdp->rsdt_addr + sizeof(acpi_sdt_hdr_t));
+            for (size_t i = 0; i < cnt && i < 32u; i++) {
+              uint32_t tbl = 0;
+              k_memcpy(&tbl, entries + i * 4u, 4u);
+              try_acpi_fadt_poweroff((uint64_t)tbl);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* Well-known direct hypervisor power-off fallbacks */
+  outw(0x0604u, 0x2000u); /* QEMU PIIX4 / Q35 ACPI S5 */
+  outb(0x03C0u, 0x34u);   /* Cloud Hypervisor ACPI sleep control S5 */
+  outb(0x0600u, 0x34u);   /* Cloud Hypervisor alternate PM sleep control */
+  outw(0xB004u, 0x2000u); /* Bochs / legacy QEMU */
+  outb(0x0CF9u, 0x06u);   /* PCI reset (clean exit on QEMU -no-reboot) */
+  outb(0x0064u, 0xFEu);   /* 8042 reset */
+
+  /* Last resort: triple-fault triggers KVM_EXIT_SHUTDOWN */
+  struct __attribute__((packed)) {
+    uint16_t limit;
+    uint64_t base;
+  } null_idtr = {0, 0};
+  __asm__ volatile("lidt %0\n\tint3" :: "m"(null_idtr));
+
+  for (;;) {
+    __asm__ volatile("cli\n\thlt");
+  }
+}
+
+/* ---- Minimal 64-bit IDT (Vectors 0..31) ---- */
+typedef struct __attribute__((packed)) {
+  uint16_t offset_lo;
+  uint16_t selector;
+  uint8_t  ist;
+  uint8_t  type_attr;
+  uint16_t offset_mid;
+  uint32_t offset_hi;
+  uint32_t zero;
+} idt_entry_t;
+
+typedef struct __attribute__((packed)) {
+  uint16_t limit;
+  uint64_t base;
+} idtr_t;
+
+static idt_entry_t g_idt[32];
+
+static void idt_init(void) {
+  for (int i = 0; i < 32; i++) {
+    uint64_t addr = isr_stub_table[i];
+    g_idt[i].offset_lo = (uint16_t)(addr & 0xFFFFu);
+    g_idt[i].selector = 0x08u; /* 64-bit Ring-0 code segment */
+    g_idt[i].ist = 0u;
+    g_idt[i].type_attr = 0x8Eu; /* Present, DPL=0, 64-bit Interrupt Gate */
+    g_idt[i].offset_mid = (uint16_t)((addr >> 16) & 0xFFFFu);
+    g_idt[i].offset_hi = (uint32_t)((addr >> 32) & 0xFFFFFFFFu);
+    g_idt[i].zero = 0u;
+  }
+  idtr_t idtr;
+  idtr.limit = (uint16_t)(sizeof(g_idt) - 1u);
+  idtr.base = (uint64_t)(uintptr_t)&g_idt[0];
+  __asm__ volatile("lidt %0" :: "m"(idtr));
+}
+
+void noble_exception_handler(uint64_t vector, uint64_t err_code, uint64_t rip, uint64_t cr2) {
+  uint64_t cr0 = read_cr0();
+  uint64_t efer = read_efer();
+  com1_puts("\n{\"event\":\"HARDWARE_FAULT\",\"vector\":");
+  com1_put_u64(vector);
+  com1_puts(",\"err_code\":");
+  com1_put_u64(err_code);
+  com1_puts(",\"cr2\":\"");
+  com1_put_hex64(cr2);
+  com1_puts("\",\"rip\":\"");
+  com1_put_hex64(rip);
+  com1_puts("\",\"cr0_wp\":");
+  com1_put_u64((cr0 >> 16) & 1ULL);
+  com1_puts(",\"efer_nxe\":");
+  com1_put_u64((efer >> 11) & 1ULL);
+  com1_puts(",\"noble_verified_rx_addr\":\"");
+  com1_put_hex64((uint64_t)(uintptr_t)__noble_verified_start);
+  com1_puts("\",\"input_guard_hi\":\"");
+  com1_put_hex64((uint64_t)(uintptr_t)input_guard_hi);
+  com1_puts("\",\"executed_verified_kernels\":");
+  com1_put_u64(g_executed_verified_kernels);
+  com1_puts("}\n");
+  vm_poweroff();
+}
+
+/* ---- Strict 4-Level 4 KB Hardware W^X + P=0 Guard Page Tables (0..16 MB) ---- */
+#define PTE_P   (1ULL << 0)
+#define PTE_RW  (1ULL << 1)
+#define PTE_NX  (1ULL << 63)
+
+static void setup_strict_wx_4kb_pagetables(void) {
+  uint64_t text_lo   = (uint64_t)(uintptr_t)__text_start;
+  uint64_t text_hi   = (uint64_t)(uintptr_t)__text_end;
+  uint64_t ro_lo     = (uint64_t)(uintptr_t)__rodata_start;
+  uint64_t ro_hi     = (uint64_t)(uintptr_t)__rodata_end;
+  uint64_t rw_lo     = (uint64_t)(uintptr_t)__data_start;
+  uint64_t rw_hi     = (uint64_t)(uintptr_t)__bss_end;
+
+  uint64_t g_sep_lo   = (uint64_t)(uintptr_t)stack_sep_pad;
+  uint64_t g_sep_hi   = g_sep_lo + 65536ULL;
+  uint64_t g_stack_lo = (uint64_t)(uintptr_t)stack_guard_lo;
+  uint64_t g_out_lo   = (uint64_t)(uintptr_t)out_guard_lo;
+  uint64_t g_out_hi   = (uint64_t)(uintptr_t)out_guard_hi;
+  uint64_t g_in_lo    = (uint64_t)(uintptr_t)input_guard_lo;
+  uint64_t g_in_hi    = (uint64_t)(uintptr_t)input_guard_hi;
+
+  for (size_t i = 0; i < 512; i++) {
+    wx_pml4[i] = 0ULL;
+    wx_pdpt[i] = 0ULL;
+    wx_pd[i]   = 0ULL;
+  }
+
+  for (size_t tbl = 0; tbl < 8; tbl++) {
+    for (size_t ent = 0; ent < 512; ent++) {
+      uint64_t addr = ((uint64_t)tbl * 512ULL + (uint64_t)ent) * 4096ULL;
+      uint64_t pte = 0ULL;
+
+      if (addr == 0ULL) {
+        /* NULL guard page: unmapped P=0 */
+        pte = 0ULL;
+      } else if (addr == g_stack_lo || addr == g_out_lo || addr == g_out_hi ||
+                 addr == g_in_lo || addr == g_in_hi ||
+                 (addr >= g_sep_lo && addr < g_sep_hi)) {
+        /* Explicit hardware P=0 unmapped guard pages + 64 KB stack isolation gap! */
+        pte = 0ULL;
+      } else if (addr >= text_lo && addr < text_hi) {
+        /* .boot + .text + .text.noble_verified: Hardware Read-Only + Executable (P=1, RW=0, NX=0) */
+        pte = addr | PTE_P;
+      } else if (addr >= ro_lo && addr < ro_hi) {
+        /* .note.Xen + .rodata: Hardware Read-Only + Non-Executable (P=1, RW=0, NX=1) */
+        pte = addr | PTE_P | PTE_NX;
+      } else if (addr >= rw_lo && addr < rw_hi) {
+        /* .data + .bss + stack + arenas: Hardware Read-Write + Non-Executable (P=1, RW=1, NX=1) */
+        pte = addr | PTE_P | PTE_RW | PTE_NX;
+      } else if (addr < text_lo) {
+        /* Low memory (hvm_start_info, ACPI RSDP/XSDT/FADT): Read-Only + Non-Executable */
+        pte = addr | PTE_P | PTE_NX;
+      } else {
+        /* Above unikernel arena: unmapped P=0 */
+        pte = 0ULL;
+      }
+      wx_pts[tbl][ent] = pte;
+    }
+    wx_pd[tbl] = ((uint64_t)(uintptr_t)&wx_pts[tbl][0]) | PTE_P | PTE_RW;
+  }
+
+  wx_pdpt[0] = ((uint64_t)(uintptr_t)&wx_pd[0]) | PTE_P | PTE_RW;
+  wx_pml4[0] = ((uint64_t)(uintptr_t)&wx_pdpt[0]) | PTE_P | PTE_RW;
+
+  /* Switch CR3 atomically to strict 4 KB W^X page tables (flushes entire TLB!) */
+  write_cr3((uint64_t)(uintptr_t)&wx_pml4[0]);
+}
+
+/* ---- Standalone No-Libc BLAKE3 ("noble-pcc-text/v1\0" || rx_bytes) ---- */
+static const uint32_t B3_IV[8] = {
+  0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+  0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u
+};
+static const uint8_t B3_MSG_PERM[16] = {
+  2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8
+};
+
+#define B3_CHUNK_START 1u
+#define B3_CHUNK_END   2u
+#define B3_PARENT      4u
+#define B3_ROOT        8u
+
+static inline uint32_t b3_rotr32(uint32_t x, uint32_t n) {
+  return (x >> n) | (x << (32u - n));
+}
+
+static inline uint32_t b3_load_le32(const uint8_t *p) {
+  return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void b3_store_le32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v & 0xFFu);
+  p[1] = (uint8_t)((v >> 8) & 0xFFu);
+  p[2] = (uint8_t)((v >> 16) & 0xFFu);
+  p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void b3_g(uint32_t s[16], size_t a, size_t b, size_t c, size_t d, uint32_t mx, uint32_t my) {
+  s[a] = s[a] + s[b] + mx;
+  s[d] = b3_rotr32(s[d] ^ s[a], 16u);
+  s[c] = s[c] + s[d];
+  s[b] = b3_rotr32(s[b] ^ s[c], 12u);
+  s[a] = s[a] + s[b] + my;
+  s[d] = b3_rotr32(s[d] ^ s[a], 8u);
+  s[c] = s[c] + s[d];
+  s[b] = b3_rotr32(s[b] ^ s[c], 7u);
+}
+
+static void b3_compress(const uint32_t cv[8], const uint32_t block_words[16],
+                        uint64_t counter, uint32_t block_len, uint32_t flags, uint32_t out[16]) {
+  uint32_t s[16];
+  for (int i = 0; i < 8; i++) s[i] = cv[i];
+  s[8]  = B3_IV[0]; s[9]  = B3_IV[1]; s[10] = B3_IV[2]; s[11] = B3_IV[3];
+  s[12] = (uint32_t)(counter & 0xFFFFFFFFu);
+  s[13] = (uint32_t)(counter >> 32);
+  s[14] = block_len;
+  s[15] = flags;
+  uint32_t m[16];
+  for (int i = 0; i < 16; i++) m[i] = block_words[i];
+  for (int r = 0; r < 7; r++) {
+    b3_g(s, 0, 4,  8, 12, m[0],  m[1]);
+    b3_g(s, 1, 5,  9, 13, m[2],  m[3]);
+    b3_g(s, 2, 6, 10, 14, m[4],  m[5]);
+    b3_g(s, 3, 7, 11, 15, m[6],  m[7]);
+    b3_g(s, 0, 5, 10, 15, m[8],  m[9]);
+    b3_g(s, 1, 6, 11, 12, m[10], m[11]);
+    b3_g(s, 2, 7,  8, 13, m[12], m[13]);
+    b3_g(s, 3, 4,  9, 14, m[14], m[15]);
+    if (r < 6) {
+      uint32_t perm[16];
+      for (int i = 0; i < 16; i++) perm[i] = m[B3_MSG_PERM[i]];
+      k_memcpy(m, perm, sizeof(m));
+    }
+  }
+  for (int i = 0; i < 8; i++) {
+    out[i] = s[i] ^ s[i + 8];
+    out[i + 8] = s[i + 8] ^ cv[i];
+  }
+}
+
+static void b3_chunk_cv(const uint8_t *chunk, size_t len, uint64_t chunk_counter,
+                        int is_root, uint32_t out_cv[8]) {
+  uint32_t cv[8];
+  k_memcpy(cv, B3_IV, sizeof(cv));
+  uint32_t out16[16];
+  if (len == 0) {
+    uint32_t words[16];
+    k_memset(words, 0, sizeof(words));
+    uint32_t flags = B3_CHUNK_START | B3_CHUNK_END | (is_root ? B3_ROOT : 0u);
+    b3_compress(cv, words, chunk_counter, 0u, flags, out16);
+    k_memcpy(out_cv, out16, 32u);
+    return;
+  }
+  size_t off = 0;
+  while (off < len) {
+    size_t blen = len - off;
+    if (blen > 64u) blen = 64u;
+    uint8_t blk[64];
+    k_memset(blk, 0, 64u);
+    k_memcpy(blk, chunk + off, blen);
+    uint32_t words[16];
+    for (int i = 0; i < 16; i++) words[i] = b3_load_le32(blk + 4 * i);
+    uint32_t flags = 0u;
+    if (off == 0) flags |= B3_CHUNK_START;
+    if (off + blen == len) {
+      flags |= B3_CHUNK_END;
+      if (is_root) flags |= B3_ROOT;
+    }
+    b3_compress(cv, words, chunk_counter, (uint32_t)blen, flags, out16);
+    k_memcpy(cv, out16, 32u);
+    off += blen;
+  }
+  k_memcpy(out_cv, cv, 32u);
+}
+
+static void noble_blake3_hash(const uint8_t *data, size_t len, uint8_t out32[32]) {
+  if (len <= 1024u) {
+    uint32_t cv[8];
+    b3_chunk_cv(data, len, 0ULL, 1, cv);
+    for (int i = 0; i < 8; i++) b3_store_le32(out32 + 4 * i, cv[i]);
+    return;
+  }
+  uint32_t stack[16][8];
+  size_t sp = 0;
+  size_t pos = 0;
+  uint64_t chunk_idx = 0;
+  while (pos < len) {
+    size_t clen = len - pos;
+    if (clen > 1024u) clen = 1024u;
+    uint32_t cv[8];
+    b3_chunk_cv(data + pos, clen, chunk_idx, 0, cv);
+    pos += clen;
+    chunk_idx++;
+    uint64_t total_chunks = chunk_idx;
+    if (pos < len) {
+      while ((total_chunks & 1ULL) == 0ULL) {
+        uint32_t parent_words[16];
+        k_memcpy(parent_words, stack[sp - 1], 32u);
+        k_memcpy(parent_words + 8, cv, 32u);
+        sp--;
+        uint32_t out16[16];
+        b3_compress(B3_IV, parent_words, 0ULL, 64u, B3_PARENT, out16);
+        k_memcpy(cv, out16, 32u);
+        total_chunks >>= 1;
+      }
+      k_memcpy(stack[sp++], cv, 32u);
+    } else {
+      while (sp > 1u) {
+        uint32_t parent_words[16];
+        k_memcpy(parent_words, stack[sp - 1], 32u);
+        k_memcpy(parent_words + 8, cv, 32u);
+        sp--;
+        uint32_t out16[16];
+        b3_compress(B3_IV, parent_words, 0ULL, 64u, B3_PARENT, out16);
+        k_memcpy(cv, out16, 32u);
+      }
+      uint32_t root_words[16];
+      k_memcpy(root_words, stack[0], 32u);
+      k_memcpy(root_words + 8, cv, 32u);
+      uint32_t out16[16];
+      b3_compress(B3_IV, root_words, 0ULL, 64u, B3_PARENT | B3_ROOT, out16);
+      for (int i = 0; i < 8; i++) b3_store_le32(out32 + 4 * i, out16[i]);
+      return;
+    }
+  }
+}
+
+static void noble_pcc_text_blake3(const uint8_t *rx_bytes, size_t len, uint8_t out32[32]) {
+  static const char PCC_DOM[] = "noble-pcc-text/v1";
+  const size_t dom_len = sizeof(PCC_DOM); /* includes trailing '\0' */
+  uint8_t dom_buf[2048u + sizeof(PCC_DOM)];
+  k_memcpy(dom_buf, PCC_DOM, dom_len);
+  k_memcpy(dom_buf + dom_len, rx_bytes, len);
+  noble_blake3_hash(dom_buf, dom_len + len, out32);
+}
+
+static int b3_ct_equal(const uint8_t a[32], const uint8_t b[32]) {
+  uint8_t diff = 0u;
+  for (int i = 0; i < 32; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+  return diff == 0u;
+}
+
+/* ---- Deterministic Workload Fillers (Exact Match with milestone-51 JS Oracle) ---- */
+static void fill_resp_buf(uint8_t *dst, size_t n) {
+  static const char *const pats[6] = {
+    "$5\r\nhello\r\n",
+    "+OK\r\n",
+    ":42\r\n",
+    "-ERR bad\r\n",
+    "$11\r\nworld_value\r\n",
+    "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n"
+  };
+  static const size_t lens[6] = {11u, 5u, 5u, 10u, 18u, 33u};
+  size_t pos = 0;
+  uint32_t rng = 0x12345678u;
+  while (pos < n) {
+    rng = rng * 1664525u + 1013904223u;
+    size_t idx = (rng >> 24) % 6u;
+    size_t take = lens[idx];
+    if (pos + take > n) take = n - pos;
+    k_memcpy(dst + pos, pats[idx], take);
+    pos += take;
+  }
+}
+
+static void fill_utf8_buf(uint8_t *dst, size_t n) {
+  static const uint8_t p0[11] = {0x24, 0x41, 0x5a, 0x7e, 0xc2, 0xa9, 0xf0, 0x9f, 0x98, 0x80, 0xff};
+  static const uint8_t p1[11] = {0x00, 0x40, 0x5b, 0x7f, 0x80, 0xc3, 0xa9, 0xf1, 0x80, 0xfe, 0x61};
+  static const uint8_t p2[14] = {'A','Z','~','h','e','l','l','o','$','w','o','r','l','d'};
+  static const uint8_t p3[12] = {0xc2, 0xb5, 0xf0, 0x90, 0x80, 0x80, 0xff, 0xfe, 0x7e, 0x41, 0x5a, 0x20};
+  static const uint8_t p4[12] = {0x10, 0x20, 0x30, 0x42, 0x59, 0x7d, 0x90, 0xa0, 0xb0, 0xd0, 0xe0, 0xef};
+  static const uint8_t p5[12] = {0x24, 0x39, 0x41, 0x62, 0x5a, 0x7e, 0xc2, 0x80, 0xf0, 0x9f, 0xff, 0x0a};
+  const uint8_t *pats[6] = {p0, p1, p2, p3, p4, p5};
+  static const size_t lens[6] = {11u, 11u, 14u, 12u, 12u, 12u};
+  size_t pos = 0;
+  uint32_t rng = 0x87654321u;
+  while (pos < n) {
+    rng = rng * 1664525u + 1013904223u;
+    size_t idx = (rng >> 24) % 6u;
+    size_t take = lens[idx];
+    if (pos + take > n) take = n - pos;
+    k_memcpy(dst + pos, pats[idx], take);
+    pos += take;
+  }
+}
+
+/* ---- 5 Noble Ring-0 Call Preconditions ---- */
+typedef int64_t (*noble_mem_fn_t)(const uint8_t *, int64_t *, int64_t);
+
+static inline int ranges_overlap(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, uint64_t b_hi) {
+  if (a_lo == a_hi || b_lo == b_hi) return 0;
+  return a_lo < b_hi && b_lo < a_hi;
+}
+
+__attribute__((noinline))
+static int noble_ring0_checked_call(
+    const uint8_t *rx_fn_ptr,
+    uint64_t max_admissible_len,
+    const uint8_t *in_ptr,
+    int64_t *out_ptr,
+    uint64_t out_bytes,
+    uint64_t n,
+    int64_t *ret_out) {
+  /* Precondition 1: n < 2^62 (exact Lean proof admissibility scope) */
+  if (n > max_admissible_len) return 0;
+  /* Precondition 5: out_bytes >= 8 */
+  if (out_bytes < 8ULL) return 0;
+
+  uint64_t live_rsp = 0;
+  __asm__ volatile("mov %%rsp, %0" : "=r"(live_rsp));
+  const uint64_t STACK_GUARD = 65536ULL;
+  if (live_rsp < STACK_GUARD || live_rsp > UINT64_MAX - STACK_GUARD) return 0;
+  uint64_t stack_lo = live_rsp - STACK_GUARD;
+  uint64_t stack_hi = live_rsp + STACK_GUARD;
+
+  /* Precondition 2: noWrap on both buffers */
+  uint64_t in_lo = (uint64_t)(uintptr_t)in_ptr;
+  uint64_t out_lo = (uint64_t)(uintptr_t)out_ptr;
+  uint64_t in_hi = 0, out_hi = 0;
+  if (__builtin_add_overflow(in_lo, n, &in_hi) ||
+      __builtin_add_overflow(out_lo, out_bytes, &out_hi)) {
+    return 0;
+  }
+  /* Precondition 3: disjoint(in, out) */
+  if (ranges_overlap(in_lo, in_hi, out_lo, out_hi)) return 0;
+  /* Precondition 4: disjoint(live %rsp +/- 64 KB, in/out) */
+  if (ranges_overlap(stack_lo, stack_hi, in_lo, in_hi) ||
+      ranges_overlap(stack_lo, stack_hi, out_lo, out_hi)) {
+    return 0;
+  }
+
+  noble_mem_fn_t fn = (noble_mem_fn_t)(uintptr_t)rx_fn_ptr;
+  int64_t ret = fn(in_ptr, out_ptr, (int64_t)n);
+  g_executed_verified_kernels++;
+  *ret_out = ret;
+  return 1;
+}
+
+/* ---- Main Ring-0 Bare-Metal Entry ---- */
+void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
+  uint64_t boot_tsc_start = read_rdtsc_serialized();
+  g_hvm_start_info_paddr = hvm_start_info_paddr;
+
+  com1_init();
+  idt_init();
+
+  /* 1. Switch to strict 4 KB hardware W^X + 5x P=0 unmapped guard-page tables */
+  setup_strict_wx_4kb_pagetables();
+
+  /* 2. Enable Hardware SSE / AVX / AVX-512BW via CR0, CR4, CPUID, XSETBV(0, 0xE7) */
+  uint64_t cr0 = read_cr0();
+  cr0 &= ~((1ULL << 2) | (1ULL << 3)); /* Clear EM, TS */
+  cr0 |= (1ULL << 1) | (1ULL << 16) | (1ULL << 31); /* Ensure MP=1, WP=1, PG=1 */
+  write_cr0(cr0);
+
+  uint64_t cr4 = read_cr4();
+  cr4 |= (1ULL << 9) | (1ULL << 10) | (1ULL << 18); /* OSFXSR | OSXMMEXCPT | OSXSAVE */
+  write_cr4(cr4);
+
+  uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+  cpuid_leaf(0u, 0u, &eax, &ebx, &ecx, &edx);
+  uint32_t max_leaf = eax;
+
+  int has_popcnt = 0, has_osxsave = 0, has_avx = 0;
+  int has_avx2 = 0, has_avx512f = 0, has_avx512bw = 0;
+  uint64_t xcr0 = 0;
+
+  if (max_leaf >= 1u) {
+    cpuid_leaf(1u, 0u, &eax, &ebx, &ecx, &edx);
+    has_popcnt  = (ecx & (1u << 23)) != 0u;
+    has_osxsave = (ecx & (1u << 27)) != 0u;
+    has_avx     = (ecx & (1u << 28)) != 0u;
+  }
+  if (max_leaf >= 7u) {
+    cpuid_leaf(7u, 0u, &eax, &ebx, &ecx, &edx);
+    has_avx2     = (ebx & (1u << 5)) != 0u;
+    has_avx512f  = (ebx & (1u << 16)) != 0u;
+    has_avx512bw = (ebx & (1u << 30)) != 0u;
+  }
+  if (has_osxsave && max_leaf >= 0xDu) {
+    cpuid_leaf(0xDu, 0u, &eax, &ebx, &ecx, &edx);
+    if ((eax & 0xE7u) == 0xE7u) {
+      xsetbv0(0xE7ULL);
+      xcr0 = xgetbv0();
+    }
+  }
+
+  uint64_t final_cr0 = read_cr0();
+  uint64_t final_efer = read_efer();
+
+  /* 3. Diagnostic hardware-fault negative controls (proved live in Ring 0!) */
+#if NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_WX_WRITE_FAULT
+  {
+    /* Live Ring-0 write into hardware-RX .text.noble_verified (P=1, RW=0, CR0.WP=1 -> #PF!) */
+    volatile uint8_t *rx_target = (volatile uint8_t *)__noble_verified_start;
+    *rx_target = 0x90u;
+    com1_puts("{\"event\":\"ERROR_NO_WX_FAULT\",\"executed_verified_kernels\":0}\n");
+    vm_poweroff();
+  }
+#elif NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_GUARD_READ_FAULT
+  {
+    /* Live Ring-0 read from unmapped P=0 input_guard_hi -> #PF! */
+    volatile const uint8_t *guard_target = (volatile const uint8_t *)input_guard_hi;
+    volatile uint8_t leaked = *guard_target;
+    (void)leaked;
+    com1_puts("{\"event\":\"ERROR_NO_GUARD_FAULT\",\"executed_verified_kernels\":0}\n");
+    vm_poweroff();
+  }
+#endif
+
+  /* 4. Mandatory In-Guest BLAKE3 Verification of Hardware-RX .text.noble_verified Page */
+  uint8_t actual_k1_b3[32];
+  uint8_t actual_k5_b3[32];
+  noble_pcc_text_blake3(noble_k1_verified_rx, NOBLE_K1_TEXT_LEN, actual_k1_b3);
+  noble_pcc_text_blake3(noble_k5_verified_rx, NOBLE_K5_TEXT_LEN, actual_k5_b3);
+
+  int k1_b3_ok = b3_ct_equal(actual_k1_b3, NOBLE_K1_EXPECTED_BLAKE3);
+  int k5_b3_ok = b3_ct_equal(actual_k5_b3, NOBLE_K5_EXPECTED_BLAKE3);
+
+  if (!k1_b3_ok || !k5_b3_ok) {
+    com1_puts("\n{\"event\":\"IN_GUEST_RX_HASH_MISMATCH\",\"k1_hash_match\":");
+    com1_puts(k1_b3_ok ? "true" : "false");
+    com1_puts(",\"k5_hash_match\":");
+    com1_puts(k5_b3_ok ? "true" : "false");
+    com1_puts(",\"actual_k1_blake3\":\"");
+    com1_put_hex_bytes(actual_k1_b3, 32u);
+    com1_puts("\",\"expected_k1_blake3\":\"");
+    com1_put_hex_bytes(NOBLE_K1_EXPECTED_BLAKE3, 32u);
+    com1_puts("\",\"executed_verified_kernels\":");
+    com1_put_u64(g_executed_verified_kernels);
+    com1_puts("}\n");
+    vm_poweroff();
+  }
+
+  if (!has_popcnt || !has_osxsave || !has_avx || !has_avx2 || !has_avx512f ||
+      !has_avx512bw || (xcr0 & 0xE7ULL) != 0xE7ULL) {
+    com1_puts("{\"event\":\"HARDWARE_ISA_MISSING\",\"xcr0\":\"");
+    com1_put_hex64(xcr0);
+    com1_puts("\",\"avx512bw\":");
+    com1_puts(has_avx512bw ? "true" : "false");
+    com1_puts(",\"executed_verified_kernels\":0}\n");
+    vm_poweroff();
+  }
+
+  /* 5. Live Bare-Metal Ring-0 Execution: 12 Page-Boundary P=0 Guard Tests for K1 & K5 */
+  static const size_t BOUNDARY_LENGTHS[12] = {
+    0u, 1u, 7u, 31u, 32u, 63u, 64u, 65u, 127u, 128u, 129u, 4096u
+  };
+  int64_t k1_boundary_rets[12];
+  int64_t k5_boundary_rets[12];
+  int all_out_match = 1;
+  int all_preconds_ok = 1;
+
+  /* Position out_stats flush against unmapped P=0 out_guard_hi (1-byte overrun = #PF!) */
+  int64_t *out_flush = (int64_t *)(void *)(out_guard_hi - 8u);
+
+  for (size_t i = 0; i < 12u; i++) {
+    size_t n = BOUNDARY_LENGTHS[i];
+    /* Position input flush against unmapped P=0 input_guard_hi (1-byte overrun = #PF!) */
+    uint8_t *in_flush = input_guard_hi - n;
+
+    fill_resp_buf(in_flush, n);
+    out_flush[0] = -1LL;
+    int64_t r1 = -2LL;
+    if (!noble_ring0_checked_call(noble_k1_verified_rx, NOBLE_K1_MAX_LEN,
+                                  in_flush, out_flush, 8ULL, (uint64_t)n, &r1)) {
+      all_preconds_ok = 0;
+    }
+    if (out_flush[0] != r1) all_out_match = 0;
+    k1_boundary_rets[i] = r1;
+
+    fill_utf8_buf(in_flush, n);
+    out_flush[0] = -1LL;
+    int64_t r5 = -2LL;
+    if (!noble_ring0_checked_call(noble_k5_verified_rx, NOBLE_K5_MAX_LEN,
+                                  in_flush, out_flush, 8ULL, (uint64_t)n, &r5)) {
+      all_preconds_ok = 0;
+    }
+    if (out_flush[0] != r5) all_out_match = 0;
+    k5_boundary_rets[i] = r5;
+  }
+
+  /* 6. Live Bare-Metal Full 1 MB (1,048,576 B) Scans Flush Against input_guard_hi + RDTSC Timing */
+  const size_t ONE_MB = 1048576u;
+  const uint32_t BENCH_REPS = 64u;
+  uint8_t *mb_in = input_guard_hi - ONE_MB; /* == input_buf, bounded by input_guard_lo & input_guard_hi */
+
+  fill_resp_buf(mb_in, ONE_MB);
+  int64_t k1_1mb_ret = -1LL;
+  out_flush[0] = -1LL;
+  if (!noble_ring0_checked_call(noble_k1_verified_rx, NOBLE_K1_MAX_LEN,
+                                mb_in, out_flush, 8ULL, (uint64_t)ONE_MB, &k1_1mb_ret)) {
+    all_preconds_ok = 0;
+  }
+  if (out_flush[0] != k1_1mb_ret) all_out_match = 0;
+
+  uint64_t k1_t0 = read_rdtsc_serialized();
+  for (uint32_t r = 0; r < BENCH_REPS; r++) {
+    int64_t tmp = 0;
+    if (!noble_ring0_checked_call(noble_k1_verified_rx, NOBLE_K1_MAX_LEN,
+                                  mb_in, out_flush, 8ULL, (uint64_t)ONE_MB, &tmp) ||
+        tmp != k1_1mb_ret) {
+      all_out_match = 0;
+    }
+  }
+  uint64_t k1_t1 = read_rdtsc_serialized();
+  uint64_t k1_1mb_cycles_total = k1_t1 - k1_t0;
+  uint64_t k1_1mb_cycles_avg = k1_1mb_cycles_total / (uint64_t)BENCH_REPS;
+
+  fill_utf8_buf(mb_in, ONE_MB);
+  int64_t k5_1mb_ret = -1LL;
+  out_flush[0] = -1LL;
+  if (!noble_ring0_checked_call(noble_k5_verified_rx, NOBLE_K5_MAX_LEN,
+                                mb_in, out_flush, 8ULL, (uint64_t)ONE_MB, &k5_1mb_ret)) {
+    all_preconds_ok = 0;
+  }
+  if (out_flush[0] != k5_1mb_ret) all_out_match = 0;
+
+  uint64_t k5_t0 = read_rdtsc_serialized();
+  for (uint32_t r = 0; r < BENCH_REPS; r++) {
+    int64_t tmp = 0;
+    if (!noble_ring0_checked_call(noble_k5_verified_rx, NOBLE_K5_MAX_LEN,
+                                  mb_in, out_flush, 8ULL, (uint64_t)ONE_MB, &tmp) ||
+        tmp != k5_1mb_ret) {
+      all_out_match = 0;
+    }
+  }
+  uint64_t k5_t1 = read_rdtsc_serialized();
+  uint64_t k5_1mb_cycles_total = k5_t1 - k5_t0;
+  uint64_t k5_1mb_cycles_avg = k5_1mb_cycles_total / (uint64_t)BENCH_REPS;
+
+  uint64_t total_guest_cycles = read_rdtsc_serialized() - boot_tsc_start;
+
+  /* 7. Emit Single-Line Structured JSON Telemetry Over COM1 (0x3F8) */
+  com1_puts("\nNOBLE_UNIKERNEL_OK:{");
+  com1_puts("\"ring\":0");
+  com1_puts(",\"cr0_pg\":"); com1_put_u64((final_cr0 >> 31) & 1ULL);
+  com1_puts(",\"cr0_wp\":"); com1_put_u64((final_cr0 >> 16) & 1ULL);
+  com1_puts(",\"efer_lme\":"); com1_put_u64((final_efer >> 8) & 1ULL);
+  com1_puts(",\"efer_nxe\":"); com1_put_u64((final_efer >> 11) & 1ULL);
+  com1_puts(",\"xcr0\":\""); com1_put_hex64(xcr0); com1_puts("\"");
+  com1_puts(",\"cpuid\":{\"popcnt\":"); com1_puts(has_popcnt ? "true" : "false");
+  com1_puts(",\"osxsave\":"); com1_puts(has_osxsave ? "true" : "false");
+  com1_puts(",\"avx2\":"); com1_puts(has_avx2 ? "true" : "false");
+  com1_puts(",\"avx512f\":"); com1_puts(has_avx512f ? "true" : "false");
+  com1_puts(",\"avx512bw\":"); com1_puts(has_avx512bw ? "true" : "false");
+  com1_puts("}");
+  com1_puts(",\"wx_4kb_pagetables\":true");
+  com1_puts(",\"guard_pages_p0\":5");
+  com1_puts(",\"noble_verified_rx_addr\":\""); com1_put_hex64((uint64_t)(uintptr_t)__noble_verified_start); com1_puts("\"");
+  com1_puts(",\"input_guard_hi\":\""); com1_put_hex64((uint64_t)(uintptr_t)input_guard_hi); com1_puts("\"");
+  com1_puts(",\"in_guest_k1_rx_blake3\":\""); com1_put_hex_bytes(actual_k1_b3, 32u); com1_puts("\"");
+  com1_puts(",\"in_guest_k5_rx_blake3\":\""); com1_put_hex_bytes(actual_k5_b3, 32u); com1_puts("\"");
+  com1_puts(",\"in_guest_rx_hash_verified\":true");
+  com1_puts(",\"all_preconds_ok\":"); com1_puts(all_preconds_ok ? "true" : "false");
+  com1_puts(",\"all_out_stats_match\":"); com1_puts(all_out_match ? "true" : "false");
+  com1_puts(",\"executed_verified_kernels\":"); com1_put_u64(g_executed_verified_kernels);
+  com1_puts(",\"boundary_lengths\":[");
+  for (size_t i = 0; i < 12u; i++) {
+    if (i > 0u) com1_putc(',');
+    com1_put_u64((uint64_t)BOUNDARY_LENGTHS[i]);
+  }
+  com1_puts("],\"k1_boundary_counts\":[");
+  for (size_t i = 0; i < 12u; i++) {
+    if (i > 0u) com1_putc(',');
+    com1_put_i64(k1_boundary_rets[i]);
+  }
+  com1_puts("],\"k5_boundary_counts\":[");
+  for (size_t i = 0; i < 12u; i++) {
+    if (i > 0u) com1_putc(',');
+    com1_put_i64(k5_boundary_rets[i]);
+  }
+  com1_puts("],\"k1_1mb_count\":"); com1_put_i64(k1_1mb_ret);
+  com1_puts(",\"k5_1mb_count\":"); com1_put_i64(k5_1mb_ret);
+  com1_puts(",\"bench_reps\":"); com1_put_u64((uint64_t)BENCH_REPS);
+  com1_puts(",\"k1_1mb_cycles_avg\":"); com1_put_u64(k1_1mb_cycles_avg);
+  com1_puts(",\"k5_1mb_cycles_avg\":"); com1_put_u64(k5_1mb_cycles_avg);
+  com1_puts(",\"total_guest_cycles\":"); com1_put_u64(total_guest_cycles);
+  com1_puts("}\n");
+
+  vm_poweroff();
+}
+"#;
+
+fn make_private_build_dir() -> Result<PathBuf, PccElfError> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let base = std::env::temp_dir().join(format!("noble_pvh_build_{pid}_{nanos}"));
+    std::fs::create_dir_all(&base).map_err(|e| {
+        PccElfError::new(
+            "E_UNIKERNEL_BUILD_FAILED",
+            format!("failed creating build dir {}: {e}", base.display()),
+        )
+    })?;
+    Ok(base)
+}
+
+fn run_tool(bin: &Path, args: &[&str], label: &str) -> Result<(), PccElfError> {
+    let out = Command::new(bin)
+        .args(args)
+        .env("NIX_HARDENING_ENABLE", "")
+        .output()
+        .map_err(|e| {
+            PccElfError::new(
+                "E_UNIKERNEL_BUILD_FAILED",
+                format!("failed spawning {label} ({}): {e}", bin.display()),
+            )
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_BUILD_FAILED",
+            format!(
+                "{label} exited with {:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+                out.status.code()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Builds, links, and post-link-audits a bare-metal x86_64 PVH direct-boot unikernel ELF64
+/// embedding the two verified AVX-512BW `.pcc.so` kernels (`K1` and `K5`).
+pub fn run_build_unikernel(
+    args: &BuildUnikernelArgs,
+) -> Result<BuildUnikernelReceipt, PccElfError> {
+    let k1_elf_bytes = std::fs::read(&args.k1_pcc_path).map_err(|e| {
+        PccElfError::new(
+            "E_UNIKERNEL_IO",
+            format!("failed reading K1 PCC ELF {}: {e}", args.k1_pcc_path.display()),
+        )
+    })?;
+    let k5_elf_bytes = std::fs::read(&args.k5_pcc_path).map_err(|e| {
+        PccElfError::new(
+            "E_UNIKERNEL_IO",
+            format!("failed reading K5 PCC ELF {}: {e}", args.k5_pcc_path.display()),
+        )
+    })?;
+
+    // Fail-closed host verification of BOTH .pcc.so artifacts BEFORE compiling anything!
+    let k1 = load_and_verify_pcc_kernel(
+        &k1_elf_bytes,
+        &args.k1_fn_name,
+        &args.k1_expected_blake3,
+        "K1",
+    )?;
+    let k5 = load_and_verify_pcc_kernel(
+        &k5_elf_bytes,
+        &args.k5_fn_name,
+        &args.k5_expected_blake3,
+        "K5",
+    )?;
+
+    let build_dir = make_private_build_dir()?;
+    let res = (|| -> Result<BuildUnikernelReceipt, PccElfError> {
+        let boot_s = build_dir.join("boot.S");
+        let payload_s = build_dir.join("verified_payload.S");
+        let main_c = build_dir.join("unikernel.c");
+        let cfg_h = build_dir.join("unikernel_config.h");
+        let linker_ld = build_dir.join("linker.ld");
+
+        let boot_o = build_dir.join("boot.o");
+        let payload_o = build_dir.join("verified_payload.o");
+        let main_o = build_dir.join("unikernel.o");
+        let out_elf_tmp = build_dir.join("noble-unikernel.elf");
+
+        std::fs::write(&boot_s, UNIKERNEL_BOOT_S).map_err(|e| {
+            PccElfError::new("E_UNIKERNEL_BUILD_FAILED", format!("write boot.S: {e}"))
+        })?;
+        std::fs::write(
+            &payload_s,
+            generate_verified_payload_asm(&k1, &k5, args.diagnostic_mode),
+        )
+        .map_err(|e| {
+            PccElfError::new(
+                "E_UNIKERNEL_BUILD_FAILED",
+                format!("write verified_payload.S: {e}"),
+            )
+        })?;
+        std::fs::write(
+            &cfg_h,
+            generate_config_header(&k1, &k5, args.diagnostic_mode)?,
+        )
+        .map_err(|e| {
+            PccElfError::new(
+                "E_UNIKERNEL_BUILD_FAILED",
+                format!("write unikernel_config.h: {e}"),
+            )
+        })?;
+        std::fs::write(&main_c, UNIKERNEL_MAIN_C).map_err(|e| {
+            PccElfError::new(
+                "E_UNIKERNEL_BUILD_FAILED",
+                format!("write unikernel.c: {e}"),
+            )
+        })?;
+        std::fs::write(&linker_ld, UNIKERNEL_LINKER_LD).map_err(|e| {
+            PccElfError::new("E_UNIKERNEL_BUILD_FAILED", format!("write linker.ld: {e}"))
+        })?;
+
+        let boot_s_str = boot_s.to_string_lossy().to_string();
+        let payload_s_str = payload_s.to_string_lossy().to_string();
+        let main_c_str = main_c.to_string_lossy().to_string();
+        let build_dir_str = build_dir.to_string_lossy().to_string();
+        let boot_o_str = boot_o.to_string_lossy().to_string();
+        let payload_o_str = payload_o.to_string_lossy().to_string();
+        let main_o_str = main_o.to_string_lossy().to_string();
+        let linker_ld_str = linker_ld.to_string_lossy().to_string();
+        let out_elf_tmp_str = out_elf_tmp.to_string_lossy().to_string();
+
+        // Assemble boot.S
+        run_tool(
+            &args.clang_bin,
+            &[
+                "-ffreestanding",
+                "-nostdlib",
+                "-fno-pic",
+                "-fno-pie",
+                "-Wno-unused-command-line-argument",
+                "-c",
+                &boot_s_str,
+                "-o",
+                &boot_o_str,
+            ],
+            "clang(boot.S)",
+        )?;
+
+        // Assemble verified_payload.S (verbatim K1 & K5 verified AVX-512BW bytes!)
+        run_tool(
+            &args.clang_bin,
+            &[
+                "-ffreestanding",
+                "-nostdlib",
+                "-fno-pic",
+                "-fno-pie",
+                "-Wno-unused-command-line-argument",
+                "-c",
+                &payload_s_str,
+                "-o",
+                &payload_o_str,
+            ],
+            "clang(verified_payload.S)",
+        )?;
+
+        // Compile unikernel.c (strict Ring-0 freestanding: no red-zone, no SSE/AVX in C harness)
+        run_tool(
+            &args.clang_bin,
+            &[
+                "-O2",
+                "-std=c11",
+                "-ffreestanding",
+                "-nostdlib",
+                "-fno-builtin",
+                "-fno-stack-protector",
+                "-fno-asynchronous-unwind-tables",
+                "-fno-unwind-tables",
+                "-U_FORTIFY_SOURCE",
+                "-fno-pic",
+                "-fno-pie",
+                "-mcmodel=small",
+                "-mno-red-zone",
+                "-mno-mmx",
+                "-mno-sse",
+                "-mno-sse2",
+                "-mno-avx",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-unused-command-line-argument",
+                "-I",
+                &build_dir_str,
+                "-c",
+                &main_c_str,
+                "-o",
+                &main_o_str,
+            ],
+            "clang(unikernel.c)",
+        )?;
+
+        // Link strict W^X PVH ELF64 with 4 KB segment alignment via ld.lld
+        run_tool(
+            &args.lld_bin,
+            &[
+                "-m",
+                "elf_x86_64",
+                "-static",
+                "-nostdlib",
+                "--build-id=none",
+                "-z",
+                "max-page-size=4096",
+                "-T",
+                &linker_ld_str,
+                "-o",
+                &out_elf_tmp_str,
+                &boot_o_str,
+                &payload_o_str,
+                &main_o_str,
+            ],
+            "ld.lld(noble-unikernel.elf)",
+        )?;
+
+        let elf_bytes = std::fs::read(&out_elf_tmp).map_err(|e| {
+            PccElfError::new(
+                "E_UNIKERNEL_BUILD_FAILED",
+                format!("failed reading linked unikernel ELF: {e}"),
+            )
+        })?;
+
+        // Post-link pure safe Rust ELF64 audit (PVH note, strict W^X, < 64 KB, verified bytes!)
+        let elf_audit = validate_pvh_unikernel_elf(
+            &elf_bytes,
+            Some(&k1.text_bytes),
+            Some(&k5.text_bytes),
+            args.diagnostic_mode,
+        )?;
+
+        if let Some(parent) = args.output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    PccElfError::new(
+                        "E_UNIKERNEL_IO",
+                        format!("failed creating output dir {}: {e}", parent.display()),
+                    )
+                })?;
+            }
+        }
+        std::fs::write(&args.output_path, &elf_bytes).map_err(|e| {
+            PccElfError::new(
+                "E_UNIKERNEL_IO",
+                format!(
+                    "failed writing unikernel ELF {}: {e}",
+                    args.output_path.display()
+                ),
+            )
+        })?;
+
+        Ok(BuildUnikernelReceipt {
+            status: "ok".to_string(),
+            built: true,
+            schema: "noble-pvh-unikernel/v1".to_string(),
+            diagnostic_mode: args.diagnostic_mode.as_str().to_string(),
+            output_path: args.output_path.display().to_string(),
+            k1_fn_name: k1.fn_name,
+            k1_text_bytes: k1.text_bytes.len(),
+            k1_text_blake3: k1.text_blake3,
+            k1_ssa_blake3: k1.ssa_blake3,
+            k1_axioms: k1.verified_axioms,
+            k5_fn_name: k5.fn_name,
+            k5_text_bytes: k5.text_bytes.len(),
+            k5_text_blake3: k5.text_blake3,
+            k5_ssa_blake3: k5.ssa_blake3,
+            k5_axioms: k5.verified_axioms,
+            elf_audit,
+        })
+    })();
+
+    let _ = std::fs::remove_dir_all(&build_dir);
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::avx2_emit::{
+        emit_avx512_nibble_lut_text, package_pic_text_as_elf64_so, synthesize_avx512_nibble_lut,
+    };
+    use crate::pcc_mem::{embed_mem_pcc_note_in_elf, UnboundedLoopSpec};
+    use crate::refinement_store::ProofScope;
+
+    fn make_minimal_pvh_elf(p_flags_exec: u32, include_pvh_note: bool, note_type: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 8192];
+        // ELF64 header
+        buf[0..4].copy_from_slice(&ELF_MAGIC);
+        buf[4] = ELFCLASS64;
+        buf[5] = ELFDATA2LSB;
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..32].copy_from_slice(&0x0020_0000u64.to_le_bytes()); // e_entry
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        let phnum: u16 = if include_pvh_note { 2 } else { 1 };
+        buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+
+        // PHDR 0: PT_LOAD at 0x0020_0000 (file offset 0x1000, size 0x1000)
+        let ph0 = 64usize;
+        buf[ph0..ph0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        buf[ph0 + 4..ph0 + 8].copy_from_slice(&p_flags_exec.to_le_bytes());
+        buf[ph0 + 8..ph0 + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[ph0 + 16..ph0 + 24].copy_from_slice(&0x0020_0000u64.to_le_bytes());
+        buf[ph0 + 24..ph0 + 32].copy_from_slice(&0x0020_0000u64.to_le_bytes());
+        buf[ph0 + 32..ph0 + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[ph0 + 40..ph0 + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[ph0 + 48..ph0 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+
+        if include_pvh_note {
+            let note_off = 0x1800usize;
+            buf[note_off..note_off + 4].copy_from_slice(&4u32.to_le_bytes());
+            buf[note_off + 4..note_off + 8].copy_from_slice(&4u32.to_le_bytes());
+            buf[note_off + 8..note_off + 12].copy_from_slice(&note_type.to_le_bytes());
+            buf[note_off + 12..note_off + 16].copy_from_slice(b"Xen\0");
+            buf[note_off + 16..note_off + 20].copy_from_slice(&0x0020_0000u32.to_le_bytes());
+
+            let ph1 = 64 + 56;
+            buf[ph1..ph1 + 4].copy_from_slice(&PT_NOTE.to_le_bytes());
+            buf[ph1 + 4..ph1 + 8].copy_from_slice(&PF_R.to_le_bytes());
+            buf[ph1 + 8..ph1 + 16].copy_from_slice(&(note_off as u64).to_le_bytes());
+            buf[ph1 + 16..ph1 + 24].copy_from_slice(&0x0020_0800u64.to_le_bytes());
+            buf[ph1 + 24..ph1 + 32].copy_from_slice(&0x0020_0800u64.to_le_bytes());
+            buf[ph1 + 32..ph1 + 40].copy_from_slice(&20u64.to_le_bytes());
+            buf[ph1 + 40..ph1 + 48].copy_from_slice(&20u64.to_le_bytes());
+            buf[ph1 + 48..ph1 + 56].copy_from_slice(&4u64.to_le_bytes());
+        }
+        buf
+    }
+
+    fn make_synthetic_pcc_so(
+        fn_name: &str,
+        matched_bytes: &[u8],
+        axioms: Vec<String>,
+    ) -> (Vec<u8>, String) {
+        let lut = synthesize_avx512_nibble_lut(matched_bytes).unwrap();
+        let text = emit_avx512_nibble_lut_text(&lut);
+        let raw_so = package_pic_text_as_elf64_so(fn_name, &text).unwrap();
+        let text_b3 = blake3_domain(PCC_TEXT_DOMAIN, &text);
+        let note = NoblePccMemProofNote {
+            schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+            fn_name: fn_name.to_string(),
+            text_bytes_hex: bytes_to_hex(&text),
+            text_blake3: text_b3.clone(),
+            ssa_source: format!("fn {fn_name}(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {{ ret 0 }}"),
+            ssa_blake3: blake3_domain("noble-pcc-ssa/v1", fn_name.as_bytes()),
+            bounded_lengths: vec![],
+            max_unroll: 0,
+            fuel: 0,
+            writable_buf_params: vec!["%out_stats".to_string()],
+            lean_version: "4.35.0".to_string(),
+            verified_axioms: axioms,
+            proof_cache_key: "test".to_string(),
+            assurance_tier: "tier0-independent-kernel".to_string(),
+            frame_condition_proved: true,
+            btv_proved: true,
+            proof_scope: Some(ProofScope::Unbounded {
+                max_admissible_len: 4_611_686_018_427_387_903,
+            }),
+            unbounded_loop_spec: Some(UnboundedLoopSpec {
+                loop_bound_param: "%n".to_string(),
+                invariant_kind: "avx512_nibble_lut_scan".to_string(),
+                max_admissible_len: 4_611_686_018_427_387_903,
+                max_admissible_len_str: Some("4611686018427387903".to_string()),
+                writable_words: 1,
+            }),
+            requires_avx2_popcnt: Some(false),
+            requires_avx512bw: Some(true),
+        };
+        let pcc_so = embed_mem_pcc_note_in_elf(&raw_so, &note).unwrap();
+        (pcc_so, text_b3)
+    }
+
+    #[test]
+    fn pvh_elf_audit_accepts_valid_wx_and_xen_note() {
+        let elf = make_minimal_pvh_elf(PF_R | PF_X, true, XEN_ELFNOTE_PHYS32_ENTRY);
+        let audit = validate_pvh_unikernel_elf(&elf, None, None, UnikernelDiagnosticMode::Normal)
+            .expect("valid PVH ELF must pass audit");
+        assert!(audit.pt_note_found);
+        assert_eq!(audit.pvh_phys32_entry, 0x0020_0000);
+        assert_eq!(audit.wx_segments_count, 0);
+        assert_eq!(audit.rx_segments_count, 1);
+    }
+
+    #[test]
+    fn pvh_elf_audit_rejects_wx_segment_and_missing_pvh_note_and_oversized() {
+        let wx_elf = make_minimal_pvh_elf(PF_R | PF_W | PF_X, true, XEN_ELFNOTE_PHYS32_ENTRY);
+        let err = validate_pvh_unikernel_elf(&wx_elf, None, None, UnikernelDiagnosticMode::Normal)
+            .unwrap_err();
+        assert_eq!(err.code, "E_UNIKERNEL_WX_SEGMENT");
+
+        let no_note = make_minimal_pvh_elf(PF_R | PF_X, false, XEN_ELFNOTE_PHYS32_ENTRY);
+        let err = validate_pvh_unikernel_elf(&no_note, None, None, UnikernelDiagnosticMode::Normal)
+            .unwrap_err();
+        assert_eq!(err.code, "E_UNIKERNEL_MISSING_PVH_NOTE");
+
+        let wrong_note = make_minimal_pvh_elf(PF_R | PF_X, true, 99);
+        let err =
+            validate_pvh_unikernel_elf(&wrong_note, None, None, UnikernelDiagnosticMode::Normal)
+                .unwrap_err();
+        assert_eq!(err.code, "E_UNIKERNEL_MISSING_PVH_NOTE");
+
+        let mut big = make_minimal_pvh_elf(PF_R | PF_X, true, XEN_ELFNOTE_PHYS32_ENTRY);
+        big.resize(UNIKERNEL_MAX_ELF_BYTES, 0);
+        let err = validate_pvh_unikernel_elf(&big, None, None, UnikernelDiagnosticMode::Normal)
+            .unwrap_err();
+        assert_eq!(err.code, "E_UNIKERNEL_TOO_LARGE");
+    }
+
+    #[test]
+    fn pcc_kernel_loader_rejects_tampered_text_missing_proof_and_bad_axioms() {
+        let std_axioms = vec![
+            "propext".to_string(),
+            "Classical.choice".to_string(),
+            "Quot.sound".to_string(),
+        ];
+        let (pcc_so, text_b3) =
+            make_synthetic_pcc_so(DEFAULT_K1_FN, &[10, 13, 36, 42, 43, 45, 58], std_axioms.clone());
+
+        // Positive: valid .pcc.so passes
+        let loaded = load_and_verify_pcc_kernel(&pcc_so, DEFAULT_K1_FN, &text_b3, "K1").unwrap();
+        assert_eq!(loaded.text_bytes.len(), 283);
+        assert_eq!(loaded.text_blake3, text_b3);
+
+        // Tamper 1 bit of the extracted .text inside the ELF -> E_UNIKERNEL_TEXT_HASH_MISMATCH!
+        let extracted = extract_elf_symbol_text(&pcc_so, DEFAULT_K1_FN).unwrap();
+        let mut tampered = pcc_so.clone();
+        tampered[extracted.file_offset as usize] ^= 0x01;
+        let err =
+            load_and_verify_pcc_kernel(&tampered, DEFAULT_K1_FN, &text_b3, "K1").unwrap_err();
+        assert_eq!(err.code, "E_UNIKERNEL_TEXT_HASH_MISMATCH");
+
+        // Unproved raw .so (missing .note.noble.proof) -> E_UNIKERNEL_UNVERIFIED_PAYLOAD!
+        let lut = synthesize_avx512_nibble_lut(&[10, 13, 36, 42, 43, 45, 58]).unwrap();
+        let raw_so =
+            package_pic_text_as_elf64_so(DEFAULT_K1_FN, &emit_avx512_nibble_lut_text(&lut))
+                .unwrap();
+        let err = load_and_verify_pcc_kernel(&raw_so, DEFAULT_K1_FN, &text_b3, "K1").unwrap_err();
+        assert_eq!(err.code, "E_UNIKERNEL_UNVERIFIED_PAYLOAD");
+
+        // Non-standard axiom (`sorryAx`) -> E_UNIKERNEL_UNVERIFIED_PAYLOAD!
+        let (bad_ax_so, bad_ax_b3) = make_synthetic_pcc_so(
+            DEFAULT_K1_FN,
+            &[10, 13, 36, 42, 43, 45, 58],
+            vec!["propext".to_string(), "sorryAx".to_string()],
+        );
+        let err =
+            load_and_verify_pcc_kernel(&bad_ax_so, DEFAULT_K1_FN, &bad_ax_b3, "K1").unwrap_err();
+        assert_eq!(err.code, "E_UNIKERNEL_UNVERIFIED_PAYLOAD");
+    }
+
+    #[test]
+    fn build_unikernel_end_to_end_produces_compact_wx_pvh_elf() {
+        let clang = PathBuf::from(DEFAULT_CLANG_BIN);
+        let lld = PathBuf::from(DEFAULT_LLD_BIN);
+        if !clang.exists() || !lld.exists() {
+            return;
+        }
+        let std_axioms = vec![
+            "propext".to_string(),
+            "Classical.choice".to_string(),
+            "Quot.sound".to_string(),
+        ];
+        let (k1_so, k1_b3) =
+            make_synthetic_pcc_so(DEFAULT_K1_FN, &[10, 13, 36, 42, 43, 45, 58], std_axioms.clone());
+        let (k5_so, k5_b3) = make_synthetic_pcc_so(
+            DEFAULT_K5_FN,
+            &[36, 65, 90, 126, 194, 240, 255],
+            std_axioms,
+        );
+
+        let dir = make_private_build_dir().unwrap();
+        let k1_path = dir.join("k1.pcc.so");
+        let k5_path = dir.join("k5.pcc.so");
+        let out_path = dir.join("noble-unikernel.elf");
+        std::fs::write(&k1_path, &k1_so).unwrap();
+        std::fs::write(&k5_path, &k5_so).unwrap();
+
+        let receipt = run_build_unikernel(&BuildUnikernelArgs {
+            k1_pcc_path: k1_path,
+            k1_expected_blake3: k1_b3.clone(),
+            k1_fn_name: DEFAULT_K1_FN.to_string(),
+            k5_pcc_path: k5_path,
+            k5_expected_blake3: k5_b3.clone(),
+            k5_fn_name: DEFAULT_K5_FN.to_string(),
+            output_path: out_path.clone(),
+            diagnostic_mode: UnikernelDiagnosticMode::Normal,
+            clang_bin: clang,
+            lld_bin: lld,
+        })
+        .expect("build-unikernel must succeed");
+
+        assert!(receipt.built);
+        assert!(receipt.elf_audit.elf_size_bytes < UNIKERNEL_MAX_ELF_BYTES);
+        assert_eq!(receipt.elf_audit.wx_segments_count, 0);
+        assert!(receipt.elf_audit.pt_note_found);
+        assert!(receipt.elf_audit.verified_k1_exact_match);
+        assert!(receipt.elf_audit.verified_k5_exact_match);
+        assert_eq!(receipt.k1_text_blake3, k1_b3);
+        assert_eq!(receipt.k5_text_blake3, k5_b3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

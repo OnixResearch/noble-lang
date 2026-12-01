@@ -31,4 +31,5 @@ pub mod refinement_store;
 pub mod rwkv7_constrained_decode;
 pub mod rwkv7_tensor_superopt;
 pub mod ssa_surface;
+pub mod unikernel;
 pub mod verify_elf;

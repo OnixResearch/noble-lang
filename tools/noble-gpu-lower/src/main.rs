@@ -58,6 +58,10 @@ use noble_gpu_lower::refinement_store::{
 use noble_gpu_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_gpu_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
 use noble_gpu_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
+use noble_gpu_lower::unikernel::{
+    run_build_unikernel, BuildUnikernelArgs, UnikernelDiagnosticMode, DEFAULT_CLANG_BIN,
+    DEFAULT_K1_FN, DEFAULT_K5_FN, DEFAULT_LLD_BIN,
+};
 use noble_gpu_lower::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
 use serde::Deserialize;
 
@@ -2160,6 +2164,120 @@ fn main() {
                         "error": err.message,
                         "lean_ms": err.lean_ms.unwrap_or(0),
                         "lean_output": err.lean_output,
+                    }))
+                    .unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("build-unikernel") {
+        let rest = &args[2..];
+        let k1_pcc_path = match cli_arg_val(rest, "--k1-pcc") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k1-pcc <PATH> --k1-expected-blake3 <HEX> --k5-pcc <PATH> --k5-expected-blake3 <HEX> --output <PATH> [--diagnostic-mode <normal|wx-write-fault|guard-read-fault|tamper-rx-hash>] [--clang <PATH>] [--lld <PATH>]"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let k1_expected_blake3 = match cli_arg_val(rest, "--k1-expected-blake3") {
+            Some(h) if !h.trim().is_empty() && !h.starts_with("--") => h,
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k1-expected-blake3 <HEX>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let k5_pcc_path = match cli_arg_val(rest, "--k5-pcc") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k5-pcc <PATH>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let k5_expected_blake3 = match cli_arg_val(rest, "--k5-expected-blake3") {
+            Some(h) if !h.trim().is_empty() && !h.starts_with("--") => h,
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k5-expected-blake3 <HEX>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let output_path = match cli_arg_val(rest, "--output") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --output <PATH>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let k1_fn_name =
+            cli_arg_val(rest, "--k1-fn").unwrap_or_else(|| DEFAULT_K1_FN.to_string());
+        let k5_fn_name =
+            cli_arg_val(rest, "--k5-fn").unwrap_or_else(|| DEFAULT_K5_FN.to_string());
+        let diagnostic_mode = match cli_arg_val(rest, "--diagnostic-mode") {
+            Some(raw) => match UnikernelDiagnosticMode::parse_cli(&raw) {
+                Ok(m) => m,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => UnikernelDiagnosticMode::Normal,
+        };
+        let clang_bin = PathBuf::from(
+            cli_arg_val(rest, "--clang")
+                .or_else(|| std::env::var("NOBLE_CLANG_BIN").ok())
+                .unwrap_or_else(|| DEFAULT_CLANG_BIN.to_string()),
+        );
+        let lld_bin = PathBuf::from(
+            cli_arg_val(rest, "--lld")
+                .or_else(|| std::env::var("NOBLE_LLD_BIN").ok())
+                .unwrap_or_else(|| DEFAULT_LLD_BIN.to_string()),
+        );
+        let uargs = BuildUnikernelArgs {
+            k1_pcc_path,
+            k1_expected_blake3,
+            k1_fn_name,
+            k5_pcc_path,
+            k5_expected_blake3,
+            k5_fn_name,
+            output_path,
+            diagnostic_mode,
+            clang_bin,
+            lld_bin,
+        };
+        match run_build_unikernel(&uargs) {
+            Ok(receipt) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                );
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "rejected",
+                        "built": false,
+                        "error_code": err.code,
+                        "error": err.message,
                     }))
                     .unwrap_or_default()
                 );
