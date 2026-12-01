@@ -1,0 +1,3246 @@
+//! GPU-HW-47B: Tier-A Memory+Loop Proof-Carrying ELF + Zero-Trust Loader-View BTV Consumer.
+//!
+//! Pure safe Rust (`#![forbid(unsafe_code)]`) extending `GPU-HW-45D` (`pcc_elf.rs`) to
+//! byte-addressed memory and bounded-loop `noble-ssa` kernels (`buf.u8`, `buf`,
+//! `buf.load.u8`, `buf.store.u8`, `buf.load`, `buf.store`, `slice.*`, `iterate`/`for`)
+//! verified against `NobleMemSem.lean` and `X86_64MemSem.lean`:
+//! - **100% GPU-HW-45D loader-view ELF64 hardening**: delegates raw `.text` extraction to
+//!   `crate::pcc_elf::extract_elf_symbol_text`, enforcing `PT_LOAD` + `PT_DYNAMIC` +
+//!   `DT_SYMTAB == SHT_DYNSYM`, rejecting `W+X`, overlapping `PT_LOAD`, multiple exec segments,
+//!   `DT_NEEDED`, `DT_INIT`, `DT_FINI*`, `DT_RELR`, `PT_TLS`, executable `PT_GNU_STACK`,
+//!   `DT_TEXTREL`, IFUNC, weak/duplicate symbols, and relocations overlapping function code.
+//! - **Strictly data-only `.note.noble.proof` (`noble-pcc-mem-btv/v2`)**: ZERO producer tactic
+//!   text; any legacy schema, `lean_proof_tactic`, or unknown key fails closed with
+//!   `E_PCC_UNTRUSTED_TACTIC_FORBIDDEN`.
+//! - **Consumer-owned Lean 4.35 theorem + programmatic audit**: interpolates ONLY typed raw
+//!   `.text` bytes, parsed `NobleMemSem.MemProgram` constructors, and consumer-derived frame
+//!   ranges into `X86_64MemSem.memAbiRefines`, executes Lean in an isolated read-only sandbox
+//!   with hard timeout (`E_PCC_LEAN_TIMEOUT`), audits `ConstantInfo.type` + `Lean.collectAxioms`,
+//!   and requires exit code 0 plus `NOBLE_PCC_AUDIT_OK:[...]` (`E_PCC_MISSING_AUDIT_SENTINEL`).
+//! - **Direct W^X execution handoff**: returns `verified_text_bytes_hex` in `verify-mem-pcc`
+//!   JSON output for zero-`dlopen` `mmap(RW) -> memcpy -> mprotect(RX)` execution!
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::ir::blake3_domain;
+use crate::pcc_elf::{
+    compute_proof_cache_key, emit_lean_byte_list, extract_elf_symbol_text, hash_pcc_ssa_source,
+    PccElfError, VerifyElfPccFailure, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, MAX_PCC_NOTE_BYTES,
+    MAX_PCC_SSA_BYTES, PCC_AUDIT_MARKER_PREFIX, PCC_NOTE_OWNER, PCC_NOTE_SECTION,
+    PCC_NOTE_TYPE_PROOF,
+};
+
+pub const PCC_MEM_PROOF_SCHEMA: &str = "noble-pcc-mem-btv/v2";
+pub const PCC_MEM_SEMANTICS_DOMAIN: &str = "noble-pcc-mem-semantics/v2";
+pub const PCC_MEM_THEOREM_NAME: &str = "noble_mem_btv_sound";
+pub const PCC_MEM_ASSURANCE_TIER: &str = "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)";
+
+pub const DEFAULT_MEM_LEAN_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_MEM_UNROLL: usize = 32;
+pub const DEFAULT_MEM_UNROLL: usize = 8;
+pub const MAX_MEM_FUEL: usize = 4_096;
+pub const DEFAULT_MEM_FUEL: usize = 512;
+const OLEAN_COMPILE_TIMEOUT_MS: u64 = 120_000;
+const LEAN_VERSION_TIMEOUT_MS: u64 = 10_000;
+
+const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ELF64_EHDR_SIZE: usize = 64;
+const ELF64_SHDR_MIN_SIZE: usize = 64;
+const SHT_NOTE: u32 = 7;
+const SHN_LORESERVE: u16 = 0xff00;
+const SHN_XINDEX: u16 = 0xffff;
+
+static MEM_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+// ============================================================================
+// Data-Only v2 Proof Note & CLI Receipts
+// ============================================================================
+
+/// Strictly data-only ELF `.note.noble.proof` JSON payload (`noble-pcc-mem-btv/v2`).
+///
+/// Carries ZERO proof tactics or Lean source code. Any unknown field or legacy schema
+/// is rejected fail-closed with `E_PCC_UNTRUSTED_TACTIC_FORBIDDEN`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoblePccMemProofNote {
+    pub schema: String,
+    pub fn_name: String,
+    pub text_bytes_hex: String,
+    pub text_blake3: String,
+    pub ssa_source: String,
+    pub ssa_blake3: String,
+    pub bounded_lengths: Vec<u64>,
+    pub max_unroll: usize,
+    pub fuel: usize,
+    pub writable_buf_params: Vec<String>,
+    pub lean_version: String,
+    pub verified_axioms: Vec<String>,
+    #[serde(default)]
+    pub proof_cache_key: String,
+    #[serde(default)]
+    pub assurance_tier: String,
+    pub frame_condition_proved: bool,
+    pub btv_proved: bool,
+}
+
+/// Receipt returned by `prove-mem-btv`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ProveMemBtvReceipt {
+    pub status: String,
+    pub proved: bool,
+    pub schema: String,
+    pub fn_name: String,
+    pub elf_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub out_elf_path: Option<String>,
+    pub text_section: String,
+    pub text_file_offset: u64,
+    pub text_size_bytes: usize,
+    pub text_bytes_hex: String,
+    pub text_blake3: String,
+    pub ssa_blake3: String,
+    pub semantics_blake3: String,
+    pub proof_cache_key: String,
+    pub assurance_tier: String,
+    pub bounded_lengths: Vec<u64>,
+    pub max_unroll: usize,
+    pub fuel: usize,
+    pub writable_buf_params: Vec<String>,
+    pub frame_condition_proved: bool,
+    pub lean_version: String,
+    pub lean_ms: u64,
+    pub axioms: Vec<String>,
+    pub btv_proved: bool,
+}
+
+/// Receipt returned by `verify-mem-pcc`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct VerifyMemPccReceipt {
+    pub status: String,
+    pub verified: bool,
+    pub schema: String,
+    pub error_code: Option<String>,
+    pub error: Option<String>,
+    pub fn_name: String,
+    pub elf_path: String,
+    pub text_section: String,
+    pub text_file_offset: u64,
+    pub text_size_bytes: usize,
+    pub text_bytes_hex: String,
+    pub verified_text_bytes_hex: String,
+    pub text_blake3: String,
+    pub ssa_blake3: String,
+    pub semantics_blake3: String,
+    pub proof_cache_key: String,
+    pub assurance_tier: String,
+    pub bounded_lengths: Vec<u64>,
+    pub max_unroll: usize,
+    pub fuel: usize,
+    pub writable_buf_params: Vec<String>,
+    pub frame_condition_proved: bool,
+    pub lean_version: String,
+    pub lean_ms: u64,
+    pub axioms: Vec<String>,
+    pub trust_model: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProveMemBtvArgs {
+    pub elf_path: PathBuf,
+    pub ssa_path: PathBuf,
+    pub fn_name: String,
+    pub proof_dir: PathBuf,
+    pub lean_bin: PathBuf,
+    pub out_elf_path: Option<PathBuf>,
+    pub bounded_lengths: Vec<u64>,
+    pub max_unroll: usize,
+    pub fuel: usize,
+    pub timeout_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifyMemPccArgs {
+    pub elf_path: PathBuf,
+    pub expected_ssa_path: PathBuf,
+    pub fn_name: String,
+    pub proof_dir: PathBuf,
+    pub lean_bin: PathBuf,
+    pub bounded_lengths: Option<Vec<u64>>,
+    pub max_unroll: Option<usize>,
+    pub fuel: Option<usize>,
+    pub timeout_ms: u64,
+}
+
+// ============================================================================
+// Memory + Loop `noble-ssa` AST & Parser (`NobleMemSem`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PccMemParamKind {
+    BufU8,
+    BufWord64,
+    I64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PccMemParam {
+    pub id: usize,
+    pub name: String,
+    pub kind: PccMemParamKind,
+    pub read: bool,
+    pub written: bool,
+    /// Largest static constant element index observed in `buf.load`/`buf.store` (for sizing fixed buffers like `out_stats[0..3]`).
+    pub max_const_elem_idx: Option<u64>,
+    /// True if any dynamic (non-constant) index accesses this buffer.
+    pub has_dynamic_idx: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PccMemOperand {
+    Var(usize),
+    Imm(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PccMemBinOp {
+    Add,
+    Sub,
+    Mul,
+    Xor,
+    And,
+    Or,
+    Shl,
+    Shr,
+    Lt,
+    Eq,
+    Ne,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl PccMemBinOp {
+    fn lean_ctor(self) -> &'static str {
+        match self {
+            PccMemBinOp::Add => ".add",
+            PccMemBinOp::Sub => ".sub",
+            PccMemBinOp::Mul => ".mul",
+            PccMemBinOp::Xor => ".xor",
+            PccMemBinOp::And => ".and",
+            PccMemBinOp::Or => ".or",
+            PccMemBinOp::Shl => ".shl",
+            PccMemBinOp::Shr => ".shr",
+            PccMemBinOp::Lt => ".lt",
+            PccMemBinOp::Eq => ".eq",
+            PccMemBinOp::Ne => ".ne",
+            PccMemBinOp::Le => ".le",
+            PccMemBinOp::Gt => ".gt",
+            PccMemBinOp::Ge => ".ge",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PccMemStmt {
+    Bin {
+        dst: usize,
+        op: PccMemBinOp,
+        lhs: PccMemOperand,
+        rhs: PccMemOperand,
+    },
+    Neg {
+        dst: usize,
+        arg: PccMemOperand,
+    },
+    BufLoadU8 {
+        dst: usize,
+        base: PccMemOperand,
+        idx: PccMemOperand,
+    },
+    BufStoreU8 {
+        base: PccMemOperand,
+        idx: PccMemOperand,
+        val: PccMemOperand,
+    },
+    BufLoad {
+        dst: usize,
+        base: PccMemOperand,
+        idx: PccMemOperand,
+    },
+    BufStore {
+        base: PccMemOperand,
+        idx: PccMemOperand,
+        val: PccMemOperand,
+    },
+    SliceLoadU8 {
+        dst: usize,
+        base: PccMemOperand,
+        len: PccMemOperand,
+        idx: PccMemOperand,
+    },
+    SliceStoreU8 {
+        base: PccMemOperand,
+        len: PccMemOperand,
+        idx: PccMemOperand,
+        val: PccMemOperand,
+    },
+    SliceLoad {
+        dst: usize,
+        base: PccMemOperand,
+        len: PccMemOperand,
+        idx: PccMemOperand,
+    },
+    SliceStore {
+        base: PccMemOperand,
+        len: PccMemOperand,
+        idx: PccMemOperand,
+        val: PccMemOperand,
+    },
+    Ite {
+        dst: usize,
+        cond: PccMemOperand,
+        then_stmts: Vec<PccMemStmt>,
+        then_yield: PccMemOperand,
+        else_stmts: Vec<PccMemStmt>,
+        else_yield: PccMemOperand,
+    },
+    ForLoop {
+        iter_var: usize,
+        bound: PccMemOperand,
+        acc_inits: Vec<(usize, PccMemOperand)>,
+        body: Vec<PccMemStmt>,
+        acc_yields: Vec<PccMemOperand>,
+        final_dsts: Vec<usize>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PccMemFunction {
+    pub name: String,
+    pub params: Vec<PccMemParam>,
+    pub stmts: Vec<PccMemStmt>,
+    pub ret: PccMemOperand,
+    pub has_loop: bool,
+    /// Optional parameter ID carrying the dynamic loop count (`iterate %n ...`).
+    pub loop_bound_param: Option<usize>,
+}
+
+impl PccMemFunction {
+    pub fn writable_buf_param_names(&self) -> Vec<String> {
+        self.params
+            .iter()
+            .filter(|p| p.kind != PccMemParamKind::I64 && p.written)
+            .map(|p| p.name.clone())
+            .collect()
+    }
+
+    pub fn buffer_params(&self) -> Vec<&PccMemParam> {
+        self.params
+            .iter()
+            .filter(|p| p.kind != PccMemParamKind::I64)
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RawOperand {
+    Var(String),
+    Int(i64),
+}
+
+#[derive(Clone, Debug)]
+struct SliceBinding {
+    base: PccMemOperand,
+    len: PccMemOperand,
+    param_id: Option<usize>,
+    is_u8: bool,
+}
+
+fn tokenize_pcc_mem_ssa(src: &str) -> Vec<String> {
+    let mut toks = Vec::new();
+    for line in src.lines() {
+        let code = line.split("//").next().unwrap_or(line);
+        let code = code.split('#').next().unwrap_or(code);
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let ch = bytes[i] as char;
+            if ch.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && (&code[i..i + 2] == "->" || &code[i..i + 2] == "..") {
+                toks.push(code[i..i + 2].to_string());
+                i += 2;
+                continue;
+            }
+            if matches!(ch, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';') {
+                toks.push(ch.to_string());
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() {
+                let c = bytes[i] as char;
+                if c.is_ascii_whitespace()
+                    || matches!(c, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';')
+                {
+                    break;
+                }
+                if i + 1 < bytes.len() && (&code[i..i + 2] == "->" || &code[i..i + 2] == "..") {
+                    break;
+                }
+                i += 1;
+            }
+            toks.push(code[start..i].to_string());
+        }
+    }
+    toks
+}
+
+struct PccMemSsaParser<'a> {
+    toks: &'a [String],
+    pos: usize,
+    defined: BTreeSet<String>,
+    next_var_id: usize,
+    params: Vec<PccMemParam>,
+    buf_ids: BTreeMap<String, (usize, PccMemParamKind)>,
+    slices: BTreeMap<String, SliceBinding>,
+    has_loop: bool,
+    loop_bound_param: Option<usize>,
+}
+
+impl<'a> PccMemSsaParser<'a> {
+    fn peek(&self) -> Option<&str> {
+        self.toks.get(self.pos).map(String::as_str)
+    }
+
+    fn next(&mut self) -> Result<String, PccElfError> {
+        let t = self
+            .toks
+            .get(self.pos)
+            .ok_or_else(|| {
+                PccElfError::new("E_PCC_SSA_PARSE", "unexpected end of noble-ssa memory input")
+            })?
+            .clone();
+        self.pos += 1;
+        Ok(t)
+    }
+
+    fn expect(&mut self, expected: &str) -> Result<(), PccElfError> {
+        let got = self.next()?;
+        if got != expected {
+            return Err(PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                format!("expected `{expected}`, got `{got}`"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn skip_semis(&mut self) {
+        while self.peek() == Some(";") {
+            self.pos += 1;
+        }
+    }
+
+    fn define_var(&mut self, name: &str) -> Result<usize, PccElfError> {
+        if !name.starts_with('%') {
+            return Err(PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                format!("SSA variable `{name}` must start with `%`"),
+            ));
+        }
+        if !self.defined.insert(name.to_string()) {
+            return Err(PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                format!("SSA variable `{name}` defined more than once"),
+            ));
+        }
+        let id = self.next_var_id;
+        self.next_var_id += 1;
+        Ok(id)
+    }
+
+    fn alloc_synth_id(&mut self) -> usize {
+        let id = self.next_var_id;
+        self.next_var_id += 1;
+        id
+    }
+
+    fn parse_operand(&mut self) -> Result<RawOperand, PccElfError> {
+        let tok = self.next()?;
+        if tok.starts_with('%') {
+            return Ok(RawOperand::Var(tok));
+        }
+        if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+            let u = u64::from_str_radix(hex, 16).map_err(|_| {
+                PccElfError::new("E_PCC_SSA_PARSE", format!("invalid hex literal `{tok}`"))
+            })?;
+            return Ok(RawOperand::Int(u as i64));
+        }
+        if let Ok(v) = tok.parse::<i64>() {
+            return Ok(RawOperand::Int(v));
+        }
+        Err(PccElfError::new(
+            "E_PCC_SSA_PARSE",
+            format!("unsupported or invalid i64 operand `{tok}`"),
+        ))
+    }
+
+    fn resolve_operand(
+        op: &RawOperand,
+        env: &BTreeMap<String, usize>,
+    ) -> Result<PccMemOperand, PccElfError> {
+        match op {
+            RawOperand::Int(v) => Ok(PccMemOperand::Imm(*v)),
+            RawOperand::Var(name) => env
+                .get(name)
+                .copied()
+                .map(PccMemOperand::Var)
+                .ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_SSA_PARSE",
+                        format!("undefined SSA variable `{name}`"),
+                    )
+                }),
+        }
+    }
+
+    fn record_buf_access(&mut self, param_id: usize, is_write: bool, idx: &PccMemOperand) {
+        if let Some(p) = self.params.get_mut(param_id) {
+            if is_write {
+                p.written = true;
+            } else {
+                p.read = true;
+            }
+            match idx {
+                PccMemOperand::Imm(v) if *v >= 0 => {
+                    let u = *v as u64;
+                    p.max_const_elem_idx = Some(p.max_const_elem_idx.map_or(u, |m| m.max(u)));
+                }
+                _ => {
+                    p.has_dynamic_idx = true;
+                }
+            }
+        }
+    }
+
+    fn resolve_buf(&self, name: &str, expected_u8: bool) -> Result<usize, PccElfError> {
+        let (id, kind) = self.buf_ids.get(name).copied().ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                format!("unknown buffer parameter `{name}`"),
+            )
+        })?;
+        let ok = if expected_u8 {
+            kind == PccMemParamKind::BufU8
+        } else {
+            kind == PccMemParamKind::BufWord64
+        };
+        if !ok {
+            return Err(PccElfError::new(
+                "E_PCC_UNSUPPORTED_SSA",
+                format!(
+                    "buffer `{name}` kind mismatch (expected {})",
+                    if expected_u8 { "buf.u8" } else { "buf" }
+                ),
+            ));
+        }
+        Ok(id)
+    }
+
+    fn resolve_slice(&self, name: &str, expected_u8: bool) -> Result<SliceBinding, PccElfError> {
+        let binding = self.slices.get(name).cloned().ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                format!("unknown slice binding `{name}`"),
+            )
+        })?;
+        if binding.is_u8 != expected_u8 {
+            return Err(PccElfError::new(
+                "E_PCC_UNSUPPORTED_SSA",
+                format!(
+                    "slice `{name}` element-width mismatch (expected {})",
+                    if expected_u8 { "u8" } else { "i64" }
+                ),
+            ));
+        }
+        Ok(binding)
+    }
+
+    fn parse_iterate_stmt(
+        &mut self,
+        env: &BTreeMap<String, usize>,
+        dst_id: Option<usize>,
+    ) -> Result<PccMemStmt, PccElfError> {
+        self.expect("iterate")?;
+        let count_raw = self.parse_operand()?;
+        let bound = Self::resolve_operand(&count_raw, env)?;
+        if let PccMemOperand::Var(pid) = bound {
+            if pid < self.params.len() && self.params[pid].kind == PccMemParamKind::I64 {
+                self.loop_bound_param = Some(pid);
+            }
+        }
+        self.expect("(")?;
+        let iter_name = self.next()?;
+        let iter_var = self.define_var(&iter_name)?;
+
+        let mut acc_inits = Vec::new();
+        let mut body_env = env.clone();
+        body_env.insert(iter_name, iter_var);
+
+        if self.peek() == Some(",") {
+            self.next()?;
+            let acc_name = self.next()?;
+            let acc_id = self.define_var(&acc_name)?;
+            self.expect("=")?;
+            let init_raw = self.parse_operand()?;
+            let init_op = Self::resolve_operand(&init_raw, env)?;
+            body_env.insert(acc_name, acc_id);
+            acc_inits.push((acc_id, init_op));
+        }
+        self.expect(")")?;
+
+        self.has_loop = true;
+        if acc_inits.is_empty() {
+            if dst_id.is_some() {
+                return Err(PccElfError::new(
+                    "E_PCC_SSA_PARSE",
+                    "`iterate` binding result requires an accumulator argument",
+                ));
+            }
+            let (body, _) = self.parse_block(&body_env, BlockEnd::NoValue)?;
+            Ok(PccMemStmt::ForLoop {
+                iter_var,
+                bound,
+                acc_inits: Vec::new(),
+                body,
+                acc_yields: Vec::new(),
+                final_dsts: Vec::new(),
+            })
+        } else {
+            let final_dst = dst_id.ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_SSA_PARSE",
+                    "`iterate` with accumulator must bind its result to `%dst = iterate ...`",
+                )
+            })?;
+            let (body, yield_op) = self.parse_block(&body_env, BlockEnd::Yield)?;
+            let y = yield_op.ok_or_else(|| {
+                PccElfError::new("E_PCC_SSA_PARSE", "missing `yield` in `iterate` body")
+            })?;
+            Ok(PccMemStmt::ForLoop {
+                iter_var,
+                bound,
+                acc_inits,
+                body,
+                acc_yields: vec![y],
+                final_dsts: vec![final_dst],
+            })
+        }
+    }
+
+    fn parse_for_stmt(&mut self, env: &BTreeMap<String, usize>) -> Result<PccMemStmt, PccElfError> {
+        // Supports `for %i = 0 .. %n { ... }`
+        self.expect("for")?;
+        let iter_name = self.next()?;
+        let iter_var = self.define_var(&iter_name)?;
+        self.expect("=")?;
+        let start_raw = self.parse_operand()?;
+        match start_raw {
+            RawOperand::Int(0) => {}
+            _ => {
+                return Err(PccElfError::new(
+                    "E_PCC_UNSUPPORTED_SSA",
+                    "`for` loop must start at 0 (`for %i = 0 .. <bound>`)",
+                ));
+            }
+        }
+        self.expect("..")?;
+        let bound_raw = self.parse_operand()?;
+        let bound = Self::resolve_operand(&bound_raw, env)?;
+        if let PccMemOperand::Var(pid) = bound {
+            if pid < self.params.len() && self.params[pid].kind == PccMemParamKind::I64 {
+                self.loop_bound_param = Some(pid);
+            }
+        }
+        let mut body_env = env.clone();
+        body_env.insert(iter_name, iter_var);
+        self.has_loop = true;
+        let (body, _) = self.parse_block(&body_env, BlockEnd::NoValue)?;
+        Ok(PccMemStmt::ForLoop {
+            iter_var,
+            bound,
+            acc_inits: Vec::new(),
+            body,
+            acc_yields: Vec::new(),
+            final_dsts: Vec::new(),
+        })
+    }
+
+    fn parse_block(
+        &mut self,
+        parent_env: &BTreeMap<String, usize>,
+        end_mode: BlockEnd,
+    ) -> Result<(Vec<PccMemStmt>, Option<PccMemOperand>), PccElfError> {
+        self.expect("{")?;
+        let mut env = parent_env.clone();
+        let mut stmts = Vec::new();
+        let mut result: Option<PccMemOperand> = None;
+
+        loop {
+            self.skip_semis();
+            match self.peek() {
+                Some("}") => {
+                    self.next()?;
+                    break;
+                }
+                Some("yield") => {
+                    if end_mode != BlockEnd::Yield {
+                        return Err(PccElfError::new(
+                            "E_PCC_SSA_PARSE",
+                            "unexpected `yield` in this block",
+                        ));
+                    }
+                    self.next()?;
+                    let op = self.parse_operand()?;
+                    result = Some(Self::resolve_operand(&op, &env)?);
+                    self.skip_semis();
+                    self.expect("}")?;
+                    break;
+                }
+                Some("ret") => {
+                    if end_mode != BlockEnd::Ret {
+                        return Err(PccElfError::new(
+                            "E_PCC_SSA_PARSE",
+                            "unexpected `ret` inside nested block",
+                        ));
+                    }
+                    self.next()?;
+                    let op = self.parse_operand()?;
+                    result = Some(Self::resolve_operand(&op, &env)?);
+                    self.skip_semis();
+                    self.expect("}")?;
+                    break;
+                }
+                Some("buf.store.u8") => {
+                    self.next()?;
+                    let buf_name = self.next()?;
+                    let buf_id = self.resolve_buf(&buf_name, true)?;
+                    self.expect(",")?;
+                    let idx_raw = self.parse_operand()?;
+                    let idx = Self::resolve_operand(&idx_raw, &env)?;
+                    self.expect(",")?;
+                    let val_raw = self.parse_operand()?;
+                    let val = Self::resolve_operand(&val_raw, &env)?;
+                    self.record_buf_access(buf_id, true, &idx);
+                    stmts.push(PccMemStmt::BufStoreU8 {
+                        base: PccMemOperand::Var(buf_id),
+                        idx,
+                        val,
+                    });
+                }
+                Some("buf.store") => {
+                    self.next()?;
+                    let buf_name = self.next()?;
+                    let buf_id = self.resolve_buf(&buf_name, false)?;
+                    self.expect(",")?;
+                    let idx_raw = self.parse_operand()?;
+                    let idx = Self::resolve_operand(&idx_raw, &env)?;
+                    self.expect(",")?;
+                    let val_raw = self.parse_operand()?;
+                    let val = Self::resolve_operand(&val_raw, &env)?;
+                    self.record_buf_access(buf_id, true, &idx);
+                    stmts.push(PccMemStmt::BufStore {
+                        base: PccMemOperand::Var(buf_id),
+                        idx,
+                        val,
+                    });
+                }
+                Some("slice.store.u8") => {
+                    self.next()?;
+                    let slice_name = self.next()?;
+                    let sb = self.resolve_slice(&slice_name, true)?;
+                    self.expect(",")?;
+                    let idx_raw = self.parse_operand()?;
+                    let idx = Self::resolve_operand(&idx_raw, &env)?;
+                    self.expect(",")?;
+                    let val_raw = self.parse_operand()?;
+                    let val = Self::resolve_operand(&val_raw, &env)?;
+                    if let Some(pid) = sb.param_id {
+                        self.record_buf_access(pid, true, &idx);
+                    }
+                    stmts.push(PccMemStmt::SliceStoreU8 {
+                        base: sb.base,
+                        len: sb.len,
+                        idx,
+                        val,
+                    });
+                }
+                Some("slice.store") => {
+                    self.next()?;
+                    let slice_name = self.next()?;
+                    let sb = self.resolve_slice(&slice_name, false)?;
+                    self.expect(",")?;
+                    let idx_raw = self.parse_operand()?;
+                    let idx = Self::resolve_operand(&idx_raw, &env)?;
+                    self.expect(",")?;
+                    let val_raw = self.parse_operand()?;
+                    let val = Self::resolve_operand(&val_raw, &env)?;
+                    if let Some(pid) = sb.param_id {
+                        self.record_buf_access(pid, true, &idx);
+                    }
+                    stmts.push(PccMemStmt::SliceStore {
+                        base: sb.base,
+                        len: sb.len,
+                        idx,
+                        val,
+                    });
+                }
+                Some("iterate") => {
+                    let loop_stmt = self.parse_iterate_stmt(&env, None)?;
+                    stmts.push(loop_stmt);
+                }
+                Some("for") => {
+                    let loop_stmt = self.parse_for_stmt(&env)?;
+                    stmts.push(loop_stmt);
+                }
+                Some(tok) if tok.starts_with('%') => {
+                    let dst = self.next()?;
+                    self.expect("=")?;
+                    match self.peek() {
+                        Some("slice.view.u8") | Some("slice.view") => {
+                            let op = self.next()?;
+                            let is_u8 = op == "slice.view.u8";
+                            let buf_name = self.next()?;
+                            let buf_id = self.resolve_buf(&buf_name, is_u8)?;
+                            self.expect(",")?;
+                            let off_raw = self.parse_operand()?;
+                            let off = Self::resolve_operand(&off_raw, &env)?;
+                            self.expect(",")?;
+                            let len_raw = self.parse_operand()?;
+                            let len = Self::resolve_operand(&len_raw, &env)?;
+                            let base_op = match off {
+                                PccMemOperand::Imm(0) => PccMemOperand::Var(buf_id),
+                                _ => {
+                                    let byte_off = if is_u8 {
+                                        off
+                                    } else {
+                                        let sh_id = self.alloc_synth_id();
+                                        stmts.push(PccMemStmt::Bin {
+                                            dst: sh_id,
+                                            op: PccMemBinOp::Shl,
+                                            lhs: off,
+                                            rhs: PccMemOperand::Imm(3),
+                                        });
+                                        PccMemOperand::Var(sh_id)
+                                    };
+                                    let ptr_id = self.alloc_synth_id();
+                                    stmts.push(PccMemStmt::Bin {
+                                        dst: ptr_id,
+                                        op: PccMemBinOp::Add,
+                                        lhs: PccMemOperand::Var(buf_id),
+                                        rhs: byte_off,
+                                    });
+                                    PccMemOperand::Var(ptr_id)
+                                }
+                            };
+                            if !self.defined.insert(dst.clone()) {
+                                return Err(PccElfError::new(
+                                    "E_PCC_SSA_PARSE",
+                                    format!("slice binding `{dst}` defined more than once"),
+                                ));
+                            }
+                            self.slices.insert(
+                                dst,
+                                SliceBinding {
+                                    base: base_op,
+                                    len,
+                                    param_id: Some(buf_id),
+                                    is_u8,
+                                },
+                            );
+                        }
+                        Some("slice.len.u8") | Some("slice.len") => {
+                            let op = self.next()?;
+                            let is_u8 = op == "slice.len.u8";
+                            let dst_id = self.define_var(&dst)?;
+                            let slice_name = self.next()?;
+                            let sb = self.resolve_slice(&slice_name, is_u8)?;
+                            stmts.push(PccMemStmt::Bin {
+                                dst: dst_id,
+                                op: PccMemBinOp::Add,
+                                lhs: sb.len,
+                                rhs: PccMemOperand::Imm(0),
+                            });
+                            env.insert(dst, dst_id);
+                        }
+                        Some("buf.load.u8") => {
+                            self.next()?;
+                            let dst_id = self.define_var(&dst)?;
+                            let buf_name = self.next()?;
+                            let buf_id = self.resolve_buf(&buf_name, true)?;
+                            self.expect(",")?;
+                            let idx_raw = self.parse_operand()?;
+                            let idx = Self::resolve_operand(&idx_raw, &env)?;
+                            self.record_buf_access(buf_id, false, &idx);
+                            stmts.push(PccMemStmt::BufLoadU8 {
+                                dst: dst_id,
+                                base: PccMemOperand::Var(buf_id),
+                                idx,
+                            });
+                            env.insert(dst, dst_id);
+                        }
+                        Some("buf.load") => {
+                            self.next()?;
+                            let dst_id = self.define_var(&dst)?;
+                            let buf_name = self.next()?;
+                            let buf_id = self.resolve_buf(&buf_name, false)?;
+                            self.expect(",")?;
+                            let idx_raw = self.parse_operand()?;
+                            let idx = Self::resolve_operand(&idx_raw, &env)?;
+                            self.record_buf_access(buf_id, false, &idx);
+                            stmts.push(PccMemStmt::BufLoad {
+                                dst: dst_id,
+                                base: PccMemOperand::Var(buf_id),
+                                idx,
+                            });
+                            env.insert(dst, dst_id);
+                        }
+                        Some("slice.load.u8") => {
+                            self.next()?;
+                            let dst_id = self.define_var(&dst)?;
+                            let slice_name = self.next()?;
+                            let sb = self.resolve_slice(&slice_name, true)?;
+                            self.expect(",")?;
+                            let idx_raw = self.parse_operand()?;
+                            let idx = Self::resolve_operand(&idx_raw, &env)?;
+                            if let Some(pid) = sb.param_id {
+                                self.record_buf_access(pid, false, &idx);
+                            }
+                            stmts.push(PccMemStmt::SliceLoadU8 {
+                                dst: dst_id,
+                                base: sb.base,
+                                len: sb.len,
+                                idx,
+                            });
+                            env.insert(dst, dst_id);
+                        }
+                        Some("slice.load") => {
+                            self.next()?;
+                            let dst_id = self.define_var(&dst)?;
+                            let slice_name = self.next()?;
+                            let sb = self.resolve_slice(&slice_name, false)?;
+                            self.expect(",")?;
+                            let idx_raw = self.parse_operand()?;
+                            let idx = Self::resolve_operand(&idx_raw, &env)?;
+                            if let Some(pid) = sb.param_id {
+                                self.record_buf_access(pid, false, &idx);
+                            }
+                            stmts.push(PccMemStmt::SliceLoad {
+                                dst: dst_id,
+                                base: sb.base,
+                                len: sb.len,
+                                idx,
+                            });
+                            env.insert(dst, dst_id);
+                        }
+                        Some("if") => {
+                            self.next()?;
+                            let dst_id = self.define_var(&dst)?;
+                            let cond_raw = self.parse_operand()?;
+                            let cond = Self::resolve_operand(&cond_raw, &env)?;
+                            let (then_stmts, then_y) = self.parse_block(&env, BlockEnd::Yield)?;
+                            self.expect("else")?;
+                            let (else_stmts, else_y) = self.parse_block(&env, BlockEnd::Yield)?;
+                            let then_yield = then_y.ok_or_else(|| {
+                                PccElfError::new(
+                                    "E_PCC_SSA_PARSE",
+                                    "missing `yield` at end of `if` then-branch",
+                                )
+                            })?;
+                            let else_yield = else_y.ok_or_else(|| {
+                                PccElfError::new(
+                                    "E_PCC_SSA_PARSE",
+                                    "missing `yield` at end of `if` else-branch",
+                                )
+                            })?;
+                            stmts.push(PccMemStmt::Ite {
+                                dst: dst_id,
+                                cond,
+                                then_stmts,
+                                then_yield,
+                                else_stmts,
+                                else_yield,
+                            });
+                            env.insert(dst, dst_id);
+                        }
+                        Some("iterate") => {
+                            let dst_id = self.define_var(&dst)?;
+                            let loop_stmt = self.parse_iterate_stmt(&env, Some(dst_id))?;
+                            stmts.push(loop_stmt);
+                            env.insert(dst, dst_id);
+                        }
+                        Some(_) => {
+                            let dst_id = self.define_var(&dst)?;
+                            let op = self.next()?;
+                            let mut args = vec![self.parse_operand()?];
+                            while self.peek() == Some(",") {
+                                self.next()?;
+                                args.push(self.parse_operand()?);
+                            }
+                            let stmt = match (op.as_str(), args.as_slice()) {
+                                ("i64.neg", [a]) => PccMemStmt::Neg {
+                                    dst: dst_id,
+                                    arg: Self::resolve_operand(a, &env)?,
+                                },
+                                (
+                                    bin_name @ ("i64.add" | "i64.sub" | "i64.mul" | "i64.xor"
+                                    | "i64.and" | "i64.or" | "i64.shl" | "i64.shr" | "i64.lt"
+                                    | "i64.eq" | "i64.ne" | "i64.le" | "i64.gt" | "i64.ge"),
+                                    [a, b],
+                                ) => {
+                                    let bin_op = match bin_name {
+                                        "i64.add" => PccMemBinOp::Add,
+                                        "i64.sub" => PccMemBinOp::Sub,
+                                        "i64.mul" => PccMemBinOp::Mul,
+                                        "i64.xor" => PccMemBinOp::Xor,
+                                        "i64.and" => PccMemBinOp::And,
+                                        "i64.or" => PccMemBinOp::Or,
+                                        "i64.shl" => PccMemBinOp::Shl,
+                                        "i64.shr" => PccMemBinOp::Shr,
+                                        "i64.lt" => PccMemBinOp::Lt,
+                                        "i64.eq" => PccMemBinOp::Eq,
+                                        "i64.ne" => PccMemBinOp::Ne,
+                                        "i64.le" => PccMemBinOp::Le,
+                                        "i64.gt" => PccMemBinOp::Gt,
+                                        "i64.ge" => PccMemBinOp::Ge,
+                                        _ => unreachable!(),
+                                    };
+                                    PccMemStmt::Bin {
+                                        dst: dst_id,
+                                        op: bin_op,
+                                        lhs: Self::resolve_operand(a, &env)?,
+                                        rhs: Self::resolve_operand(b, &env)?,
+                                    }
+                                }
+                                _ => {
+                                    return Err(PccElfError::new(
+                                        "E_PCC_UNSUPPORTED_SSA",
+                                        format!(
+                                            "unsupported noble-ssa memory op `{op}` with {} arg(s)",
+                                            args.len()
+                                        ),
+                                    ));
+                                }
+                            };
+                            stmts.push(stmt);
+                            env.insert(dst, dst_id);
+                        }
+                        None => {
+                            return Err(PccElfError::new(
+                                "E_PCC_SSA_PARSE",
+                                "unexpected EOF after `=`",
+                            ));
+                        }
+                    }
+                }
+                other => {
+                    return Err(PccElfError::new(
+                        "E_PCC_SSA_PARSE",
+                        format!("unexpected token in noble-ssa memory block: {other:?}"),
+                    ));
+                }
+            }
+        }
+
+        match end_mode {
+            BlockEnd::Ret if result.is_none() => Err(PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                "missing `ret` at end of function body",
+            )),
+            BlockEnd::Yield if result.is_none() => Err(PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                "missing `yield` at end of block",
+            )),
+            _ => Ok((stmts, result)),
+        }
+    }
+
+    fn parse_fn(&mut self) -> Result<PccMemFunction, PccElfError> {
+        self.defined.clear();
+        self.next_var_id = 0;
+        self.params.clear();
+        self.buf_ids.clear();
+        self.slices.clear();
+        self.has_loop = false;
+        self.loop_bound_param = None;
+
+        self.expect("fn")?;
+        let name = self.next()?;
+        self.expect("(")?;
+        let mut env = BTreeMap::new();
+        while self.peek() != Some(")") {
+            let (pname, kind) = if self.peek() == Some("buf.u8") {
+                self.next()?;
+                let n = self.next()?;
+                (n, PccMemParamKind::BufU8)
+            } else if self.peek() == Some("buf") {
+                self.next()?;
+                let n = self.next()?;
+                (n, PccMemParamKind::BufWord64)
+            } else {
+                let n = self.next()?;
+                self.expect(":")?;
+                let ty = self.next()?;
+                if ty != "i64" {
+                    return Err(PccElfError::new(
+                        "E_PCC_UNSUPPORTED_SSA",
+                        format!("unsupported parameter type `{ty}` (expected `i64`, `buf`, or `buf.u8`)"),
+                    ));
+                }
+                (n, PccMemParamKind::I64)
+            };
+
+            let id = self.define_var(&pname)?;
+            if id >= 4 {
+                return Err(PccElfError::new(
+                    "E_PCC_UNSUPPORTED_SSA",
+                    "functions with >4 System V arguments are outside the 4-arg memory BTV subset",
+                ));
+            }
+            if kind != PccMemParamKind::I64 {
+                self.buf_ids.insert(pname.clone(), (id, kind));
+            }
+            env.insert(pname.clone(), id);
+            self.params.push(PccMemParam {
+                id,
+                name: pname,
+                kind,
+                read: false,
+                written: false,
+                max_const_elem_idx: None,
+                has_dynamic_idx: false,
+            });
+            if self.peek() == Some(",") {
+                self.next()?;
+            }
+        }
+        self.expect(")")?;
+        self.expect("->")?;
+        let ret_ty = self.next()?;
+        if ret_ty != "i64" {
+            return Err(PccElfError::new(
+                "E_PCC_UNSUPPORTED_SSA",
+                format!("unsupported return type `{ret_ty}` (expected `i64`)"),
+            ));
+        }
+        let (stmts, ret_opt) = self.parse_block(&env, BlockEnd::Ret)?;
+        let ret = ret_opt.ok_or_else(|| {
+            PccElfError::new("E_PCC_SSA_PARSE", "missing `ret` at end of function body")
+        })?;
+        Ok(PccMemFunction {
+            name,
+            params: self.params.clone(),
+            stmts,
+            ret,
+            has_loop: self.has_loop,
+            loop_bound_param: self.loop_bound_param,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockEnd {
+    Ret,
+    Yield,
+    NoValue,
+}
+
+/// Parses a `noble-ssa` memory+loop source string and selects `<expected_fn_name>`,
+/// enforcing `MAX_PCC_SSA_BYTES`.
+pub fn parse_pcc_mem_ssa_function(
+    ssa_source: &str,
+    expected_fn_name: &str,
+) -> Result<PccMemFunction, PccElfError> {
+    if ssa_source.len() > MAX_PCC_SSA_BYTES {
+        return Err(PccElfError::new(
+            "E_PCC_SSA_TOO_LARGE",
+            format!(
+                "SSA source ({} bytes) exceeds maximum allowed {MAX_PCC_SSA_BYTES} bytes",
+                ssa_source.len()
+            ),
+        ));
+    }
+    let toks = tokenize_pcc_mem_ssa(ssa_source);
+    if toks.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_SSA_PARSE",
+            "empty noble-ssa memory source",
+        ));
+    }
+    let mut parser = PccMemSsaParser {
+        toks: &toks,
+        pos: 0,
+        defined: BTreeSet::new(),
+        next_var_id: 0,
+        params: Vec::new(),
+        buf_ids: BTreeMap::new(),
+        slices: BTreeMap::new(),
+        has_loop: false,
+        loop_bound_param: None,
+    };
+    let mut found = Vec::new();
+    while parser.peek().is_some() {
+        parser.skip_semis();
+        if parser.peek().is_none() {
+            break;
+        }
+        found.push(parser.parse_fn()?);
+    }
+    let matches: Vec<PccMemFunction> = found
+        .into_iter()
+        .filter(|f| f.name == expected_fn_name)
+        .collect();
+    match matches.len() {
+        0 => Err(PccElfError::new(
+            "E_PCC_SSA_FN_MISMATCH",
+            format!("function `{expected_fn_name}` not found in noble-ssa source"),
+        )),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => Err(PccElfError::new(
+            "E_PCC_SSA_PARSE",
+            format!("duplicate function `{expected_fn_name}` in noble-ssa source"),
+        )),
+    }
+}
+
+// ============================================================================
+// Pure Safe Rust ELF64 Data-Only `noble-pcc-mem-btv/v2` Note I/O
+// ============================================================================
+
+const ALLOWED_MEM_V2_NOTE_KEYS: &[&str] = &[
+    "schema",
+    "fn_name",
+    "text_bytes_hex",
+    "text_blake3",
+    "ssa_source",
+    "ssa_blake3",
+    "bounded_lengths",
+    "max_unroll",
+    "fuel",
+    "writable_buf_params",
+    "lean_version",
+    "verified_axioms",
+    "proof_cache_key",
+    "assurance_tier",
+    "frame_condition_proved",
+    "btv_proved",
+];
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let s = bytes.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let s = bytes.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+    let s = bytes.get(off..off.checked_add(8)?)?;
+    Some(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+fn align_up(n: usize, align: usize) -> Option<usize> {
+    debug_assert!(align.is_power_of_two());
+    n.checked_add(align - 1).map(|v| v & !(align - 1))
+}
+
+fn read_cstr(table: &[u8], off: usize) -> Option<&str> {
+    let tail = table.get(off..)?;
+    let nul = tail.iter().position(|&b| b == 0)?;
+    std::str::from_utf8(&tail[..nul]).ok()
+}
+
+pub fn encode_mem_pcc_note_payload(note: &NoblePccMemProofNote) -> Result<Vec<u8>, PccElfError> {
+    if note.schema != PCC_MEM_PROOF_SCHEMA {
+        return Err(PccElfError::new(
+            "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+            format!(
+                "refusing to encode non-v2 memory note schema `{}` (expected `{PCC_MEM_PROOF_SCHEMA}`)",
+                note.schema
+            ),
+        ));
+    }
+    let json = serde_json::to_string(note).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_NOTE_ENCODE",
+            format!("failed serializing NoblePccMemProofNote JSON: {e}"),
+        )
+    })?;
+    if json.bytes().any(|b| b == 0) {
+        return Err(PccElfError::new(
+            "E_PCC_NOTE_ENCODE",
+            "note JSON must not contain NUL bytes",
+        ));
+    }
+    let owner_bytes = b"NOBLE\0";
+    let mut desc_bytes = json.into_bytes();
+    desc_bytes.push(0);
+
+    let namesz = u32::try_from(owner_bytes.len())
+        .map_err(|_| PccElfError::new("E_PCC_NOTE_ENCODE", "owner too large"))?;
+    let descsz = u32::try_from(desc_bytes.len())
+        .map_err(|_| PccElfError::new("E_PCC_NOTE_ENCODE", "descriptor too large"))?;
+
+    let mut out = Vec::with_capacity(12 + owner_bytes.len() + desc_bytes.len() + 8);
+    out.extend_from_slice(&namesz.to_le_bytes());
+    out.extend_from_slice(&descsz.to_le_bytes());
+    out.extend_from_slice(&PCC_NOTE_TYPE_PROOF.to_le_bytes());
+    out.extend_from_slice(owner_bytes);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out.extend_from_slice(&desc_bytes);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    if out.len() > MAX_PCC_NOTE_BYTES {
+        return Err(PccElfError::new(
+            "E_PCC_NOTE_TOO_LARGE",
+            format!(
+                "encoded `.note.noble.proof` payload ({} bytes) exceeds limit ({MAX_PCC_NOTE_BYTES} bytes)",
+                out.len()
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+pub fn parse_mem_pcc_note_payload(note_bytes: &[u8]) -> Result<NoblePccMemProofNote, PccElfError> {
+    if note_bytes.len() > MAX_PCC_NOTE_BYTES {
+        return Err(PccElfError::new(
+            "E_PCC_NOTE_TOO_LARGE",
+            format!(
+                "`.note.noble.proof` payload ({} bytes) exceeds maximum allowed {MAX_PCC_NOTE_BYTES} bytes",
+                note_bytes.len()
+            ),
+        ));
+    }
+
+    let mut pos = 0usize;
+    let expected_owner = b"NOBLE\0";
+
+    while pos < note_bytes.len() {
+        let namesz = read_u32_le(note_bytes, pos).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_NOTE",
+                "truncated Elf64_Nhdr.n_namesz in .note.noble.proof",
+            )
+        })? as usize;
+        let descsz = read_u32_le(note_bytes, pos + 4).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_NOTE",
+                "truncated Elf64_Nhdr.n_descsz in .note.noble.proof",
+            )
+        })? as usize;
+        let n_type = read_u32_le(note_bytes, pos + 8).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_NOTE",
+                "truncated Elf64_Nhdr.n_type in .note.noble.proof",
+            )
+        })?;
+
+        let name_start = pos
+            .checked_add(12)
+            .ok_or_else(|| PccElfError::new("E_PCC_INVALID_NOTE", "note header offset overflow"))?;
+        let name_end = name_start
+            .checked_add(namesz)
+            .ok_or_else(|| PccElfError::new("E_PCC_INVALID_NOTE", "note name size overflow"))?;
+        let name_bytes = note_bytes.get(name_start..name_end).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_NOTE",
+                "note owner exceeds .note.noble.proof bounds",
+            )
+        })?;
+
+        let desc_start = name_start
+            .checked_add(align_up(namesz, 4).ok_or_else(|| {
+                PccElfError::new("E_PCC_INVALID_NOTE", "note name align overflow")
+            })?)
+            .ok_or_else(|| PccElfError::new("E_PCC_INVALID_NOTE", "note desc offset overflow"))?;
+        let desc_end = desc_start
+            .checked_add(descsz)
+            .ok_or_else(|| PccElfError::new("E_PCC_INVALID_NOTE", "note desc size overflow"))?;
+        let desc_bytes = note_bytes.get(desc_start..desc_end).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_NOTE",
+                "note descriptor exceeds .note.noble.proof bounds",
+            )
+        })?;
+
+        let next_pos = desc_start
+            .checked_add(align_up(descsz, 4).ok_or_else(|| {
+                PccElfError::new("E_PCC_INVALID_NOTE", "note desc align overflow")
+            })?)
+            .ok_or_else(|| PccElfError::new("E_PCC_INVALID_NOTE", "note advance overflow"))?;
+        if next_pos <= pos {
+            return Err(PccElfError::new(
+                "E_PCC_INVALID_NOTE",
+                "non-advancing Elf64_Nhdr in .note.noble.proof",
+            ));
+        }
+
+        if n_type == PCC_NOTE_TYPE_PROOF && name_bytes == expected_owner {
+            let mut end = desc_bytes.len();
+            while end > 0 && desc_bytes[end - 1] == 0 {
+                end -= 1;
+            }
+            let raw_json = std::str::from_utf8(&desc_bytes[..end]).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_INVALID_NOTE",
+                    format!(".note.noble.proof descriptor is not valid UTF-8: {e}"),
+                )
+            })?;
+
+            let raw_val: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_INVALID_NOTE",
+                    format!("invalid JSON in .note.noble.proof: {e}"),
+                )
+            })?;
+            let obj = raw_val.as_object().ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_INVALID_NOTE",
+                    ".note.noble.proof JSON payload must be an object",
+                )
+            })?;
+
+            if obj.contains_key("lean_proof_tactic") {
+                return Err(PccElfError::new(
+                    "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+                    "`.note.noble.proof` contains forbidden `lean_proof_tactic` field; v2 carrier is strictly data-only",
+                ));
+            }
+            let schema_str = obj.get("schema").and_then(|v| v.as_str());
+            if schema_str != Some(PCC_MEM_PROOF_SCHEMA) {
+                return Err(PccElfError::new(
+                    "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+                    format!(
+                        "`.note.noble.proof` schema {:?} is forbidden (required `{PCC_MEM_PROOF_SCHEMA}` data-only schema)",
+                        schema_str
+                    ),
+                ));
+            }
+            for key in obj.keys() {
+                if !ALLOWED_MEM_V2_NOTE_KEYS.contains(&key.as_str()) {
+                    return Err(PccElfError::new(
+                        "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+                        format!(
+                            "`.note.noble.proof` carries forbidden unknown/smuggled field `{key}` under `{PCC_MEM_PROOF_SCHEMA}`"
+                        ),
+                    ));
+                }
+            }
+
+            let note: NoblePccMemProofNote = serde_json::from_value(raw_val).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_INVALID_NOTE",
+                    format!("invalid NoblePccMemProofNote v2 JSON in .note.noble.proof: {e}"),
+                )
+            })?;
+            return Ok(note);
+        }
+
+        pos = next_pos;
+    }
+
+    Err(PccElfError::new(
+        "E_PCC_INVALID_NOTE",
+        format!(
+            "no valid ELF note with owner \"{PCC_NOTE_OWNER}\\0\" and type 0x{PCC_NOTE_TYPE_PROOF:08x} found in {PCC_NOTE_SECTION}"
+        ),
+    ))
+}
+
+#[derive(Clone, Debug)]
+struct MinimalShdr<'a> {
+    name: &'a str,
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+    data: &'a [u8],
+}
+
+fn parse_elf64_sections_minimal(
+    bytes: &[u8],
+) -> Result<(usize, usize, Vec<MinimalShdr<'_>>), PccElfError> {
+    if bytes.len() < ELF64_EHDR_SIZE
+        || bytes[0..4] != ELF_MAGIC
+        || bytes[4] != ELFCLASS64
+        || bytes[5] != ELFDATA2LSB
+    {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            "input is not a little-endian ELF64 binary",
+        ));
+    }
+    let shoff_u64 = read_u64_le(bytes, 40)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "failed reading e_shoff"))?;
+    let shentsize = read_u16_le(bytes, 58)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "failed reading e_shentsize"))?
+        as usize;
+    let shnum_raw = read_u16_le(bytes, 60)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "failed reading e_shnum"))?;
+    let shstrndx_raw = read_u16_le(bytes, 62)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "failed reading e_shstrndx"))?;
+    if shoff_u64 == 0 || shentsize < ELF64_SHDR_MIN_SIZE {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            "missing or invalid ELF64 section header table",
+        ));
+    }
+    let shoff = usize::try_from(shoff_u64)
+        .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "e_shoff overflows usize"))?;
+    let shnum: usize = if shnum_raw == 0 {
+        let sh0_size = read_u64_le(bytes, shoff.saturating_add(32))
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated shdr[0]"))?;
+        usize::try_from(sh0_size)
+            .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "extended shnum overflow"))?
+    } else {
+        usize::from(shnum_raw)
+    };
+    let shstrndx: usize = if shstrndx_raw == SHN_XINDEX {
+        read_u32_le(bytes, shoff.saturating_add(40))
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated shdr[0]"))?
+            as usize
+    } else {
+        usize::from(shstrndx_raw)
+    };
+    let table_end = shoff
+        .checked_add(
+            shnum
+                .checked_mul(shentsize)
+                .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "section table overflow"))?,
+        )
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "section table end overflow"))?;
+    if table_end > bytes.len() || shstrndx >= shnum {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            "section header table or shstrndx out of bounds",
+        ));
+    }
+    let shstr_hdr_off = shoff + shstrndx * shentsize;
+    let shstr_off = usize::try_from(read_u64_le(bytes, shstr_hdr_off + 24).unwrap_or(0))
+        .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", ".shstrtab offset overflow"))?;
+    let shstr_sz = usize::try_from(read_u64_le(bytes, shstr_hdr_off + 32).unwrap_or(0))
+        .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", ".shstrtab size overflow"))?;
+    let shstrtab = bytes
+        .get(shstr_off..shstr_off.saturating_add(shstr_sz))
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", ".shstrtab out of bounds"))?;
+
+    let mut sections = Vec::with_capacity(shnum);
+    for i in 0..shnum {
+        let off = shoff + i * shentsize;
+        let sh_name = read_u32_le(bytes, off).unwrap_or(0);
+        let sh_type = read_u32_le(bytes, off + 4).unwrap_or(0);
+        let sh_flags = read_u64_le(bytes, off + 8).unwrap_or(0);
+        let sh_addr = read_u64_le(bytes, off + 16).unwrap_or(0);
+        let sh_offset = read_u64_le(bytes, off + 24).unwrap_or(0);
+        let sh_size = read_u64_le(bytes, off + 32).unwrap_or(0);
+        let sh_link = read_u32_le(bytes, off + 40).unwrap_or(0);
+        let sh_info = read_u32_le(bytes, off + 44).unwrap_or(0);
+        let sh_addralign = read_u64_le(bytes, off + 48).unwrap_or(0);
+        let sh_entsize = read_u64_le(bytes, off + 56).unwrap_or(0);
+        let name = read_cstr(shstrtab, sh_name as usize).unwrap_or("");
+        let data = if sh_type == 8 || sh_size == 0 {
+            &bytes[0..0]
+        } else {
+            let so = usize::try_from(sh_offset)
+                .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "section offset overflow"))?;
+            let ss = usize::try_from(sh_size)
+                .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "section size overflow"))?;
+            let se = so
+                .checked_add(ss)
+                .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "section end overflow"))?;
+            bytes.get(so..se).ok_or_else(|| {
+                PccElfError::new("E_PCC_NOT_ELF64", "section exceeds ELF file bounds")
+            })?
+        };
+        sections.push(MinimalShdr {
+            name,
+            sh_name,
+            sh_type,
+            sh_flags,
+            sh_addr,
+            sh_offset,
+            sh_size,
+            sh_link,
+            sh_info,
+            sh_addralign,
+            sh_entsize,
+            data,
+        });
+    }
+    Ok((shentsize, shstrndx, sections))
+}
+
+pub fn read_mem_pcc_note_from_elf(elf_bytes: &[u8]) -> Result<NoblePccMemProofNote, PccElfError> {
+    let (_, _, sections) = parse_elf64_sections_minimal(elf_bytes)?;
+    let matches: Vec<&MinimalShdr<'_>> = sections
+        .iter()
+        .filter(|s| s.name == PCC_NOTE_SECTION)
+        .collect();
+    if matches.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_NOTE_MISSING",
+            format!("ELF64 `{PCC_NOTE_SECTION}` section not found"),
+        ));
+    }
+    if matches.len() > 1 {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_NOTE",
+            format!(
+                "ELF64 contains {} duplicate `{PCC_NOTE_SECTION}` sections",
+                matches.len()
+            ),
+        ));
+    }
+    let note_sec = matches[0];
+    if note_sec.sh_type != SHT_NOTE {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_NOTE",
+            format!(
+                "`{PCC_NOTE_SECTION}` has sh_type {} (expected SHT_NOTE={SHT_NOTE})",
+                note_sec.sh_type
+            ),
+        ));
+    }
+    if note_sec.sh_size > MAX_PCC_NOTE_BYTES as u64 || note_sec.data.len() > MAX_PCC_NOTE_BYTES {
+        return Err(PccElfError::new(
+            "E_PCC_NOTE_TOO_LARGE",
+            format!(
+                "`{PCC_NOTE_SECTION}` size ({} bytes) exceeds maximum allowed {MAX_PCC_NOTE_BYTES} bytes",
+                note_sec.sh_size.max(note_sec.data.len() as u64)
+            ),
+        ));
+    }
+    parse_mem_pcc_note_payload(note_sec.data)
+}
+
+pub fn embed_mem_pcc_note_in_elf(
+    elf_bytes: &[u8],
+    note: &NoblePccMemProofNote,
+) -> Result<Vec<u8>, PccElfError> {
+    let (shentsize, shstrndx, sections) = parse_elf64_sections_minimal(elf_bytes)?;
+    let note_payload = encode_mem_pcc_note_payload(note)?;
+
+    #[derive(Clone)]
+    struct ShdrOwned {
+        sh_name: u32,
+        sh_type: u32,
+        sh_flags: u64,
+        sh_addr: u64,
+        sh_offset: u64,
+        sh_size: u64,
+        sh_link: u32,
+        sh_info: u32,
+        sh_addralign: u64,
+        sh_entsize: u64,
+    }
+    let mut shdrs: Vec<ShdrOwned> = sections
+        .iter()
+        .map(|s| ShdrOwned {
+            sh_name: s.sh_name,
+            sh_type: s.sh_type,
+            sh_flags: s.sh_flags,
+            sh_addr: s.sh_addr,
+            sh_offset: s.sh_offset,
+            sh_size: s.sh_size,
+            sh_link: s.sh_link,
+            sh_info: s.sh_info,
+            sh_addralign: s.sh_addralign,
+            sh_entsize: s.sh_entsize,
+        })
+        .collect();
+
+    let mut out = elf_bytes.to_vec();
+    let note_off = align_up(out.len(), 8)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOTE_EMBED", "ELF size overflow"))?;
+    out.resize(note_off, 0);
+    out.extend_from_slice(&note_payload);
+
+    if let Some(existing_idx) = sections.iter().position(|s| s.name == PCC_NOTE_SECTION) {
+        shdrs[existing_idx].sh_type = SHT_NOTE;
+        shdrs[existing_idx].sh_flags = 0;
+        shdrs[existing_idx].sh_addr = 0;
+        shdrs[existing_idx].sh_offset = note_off as u64;
+        shdrs[existing_idx].sh_size = note_payload.len() as u64;
+        shdrs[existing_idx].sh_addralign = 4;
+        shdrs[existing_idx].sh_entsize = 0;
+    } else {
+        let mut new_shstrtab = sections[shstrndx].data.to_vec();
+        if new_shstrtab.is_empty() {
+            new_shstrtab.push(0);
+        }
+        let name_off = u32::try_from(new_shstrtab.len())
+            .map_err(|_| PccElfError::new("E_PCC_NOTE_EMBED", ".shstrtab offset overflow"))?;
+        new_shstrtab.extend_from_slice(PCC_NOTE_SECTION.as_bytes());
+        new_shstrtab.push(0);
+
+        let shstr_off = align_up(out.len(), 8)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOTE_EMBED", "ELF size overflow"))?;
+        out.resize(shstr_off, 0);
+        out.extend_from_slice(&new_shstrtab);
+
+        shdrs[shstrndx].sh_offset = shstr_off as u64;
+        shdrs[shstrndx].sh_size = new_shstrtab.len() as u64;
+
+        shdrs.push(ShdrOwned {
+            sh_name: name_off,
+            sh_type: SHT_NOTE,
+            sh_flags: 0,
+            sh_addr: 0,
+            sh_offset: note_off as u64,
+            sh_size: note_payload.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 4,
+            sh_entsize: 0,
+        });
+    }
+
+    let new_shoff = align_up(out.len(), 8)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOTE_EMBED", "ELF size overflow"))?;
+    out.resize(new_shoff, 0);
+
+    let new_shnum = shdrs.len();
+    if new_shnum >= usize::from(SHN_LORESERVE) {
+        shdrs[0].sh_size = new_shnum as u64;
+    }
+    for s in &shdrs {
+        let start = out.len();
+        out.extend_from_slice(&s.sh_name.to_le_bytes());
+        out.extend_from_slice(&s.sh_type.to_le_bytes());
+        out.extend_from_slice(&s.sh_flags.to_le_bytes());
+        out.extend_from_slice(&s.sh_addr.to_le_bytes());
+        out.extend_from_slice(&s.sh_offset.to_le_bytes());
+        out.extend_from_slice(&s.sh_size.to_le_bytes());
+        out.extend_from_slice(&s.sh_link.to_le_bytes());
+        out.extend_from_slice(&s.sh_info.to_le_bytes());
+        out.extend_from_slice(&s.sh_addralign.to_le_bytes());
+        out.extend_from_slice(&s.sh_entsize.to_le_bytes());
+        while out.len() - start < shentsize {
+            out.push(0);
+        }
+    }
+
+    out[40..48].copy_from_slice(&(new_shoff as u64).to_le_bytes());
+    let e_shnum_u16 = if new_shnum >= usize::from(SHN_LORESERVE) {
+        0u16
+    } else {
+        new_shnum as u16
+    };
+    out[60..62].copy_from_slice(&e_shnum_u16.to_le_bytes());
+
+    let roundtrip = read_mem_pcc_note_from_elf(&out)?;
+    if &roundtrip != note {
+        return Err(PccElfError::new(
+            "E_PCC_NOTE_EMBED",
+            "embedded .note.noble.proof failed internal round-trip check",
+        ));
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Lean 4.35 `NobleMemSem.MemProgram` & Frame Spec Code Generation
+// ============================================================================
+
+fn emit_lean_mem_operand(op: &PccMemOperand) -> String {
+    match op {
+        PccMemOperand::Var(id) => format!("(.var {id})"),
+        PccMemOperand::Imm(v) => {
+            let bits = *v as u64;
+            format!("(.imm {bits}#64)")
+        }
+    }
+}
+
+fn emit_lean_mem_stmt(stmt: &PccMemStmt, max_unroll: usize) -> String {
+    match stmt {
+        PccMemStmt::Bin { dst, op, lhs, rhs } => format!(
+            "(.bin {dst} {} {} {})",
+            op.lean_ctor(),
+            emit_lean_mem_operand(lhs),
+            emit_lean_mem_operand(rhs)
+        ),
+        PccMemStmt::Neg { dst, arg } => {
+            format!("(.un {dst} .neg {})", emit_lean_mem_operand(arg))
+        }
+        PccMemStmt::BufLoadU8 { dst, base, idx } => format!(
+            "(.bufLoadU8 {dst} {} {})",
+            emit_lean_mem_operand(base),
+            emit_lean_mem_operand(idx)
+        ),
+        PccMemStmt::BufStoreU8 { base, idx, val } => format!(
+            "(.bufStoreU8 {} {} {})",
+            emit_lean_mem_operand(base),
+            emit_lean_mem_operand(idx),
+            emit_lean_mem_operand(val)
+        ),
+        PccMemStmt::BufLoad { dst, base, idx } => format!(
+            "(.bufLoad {dst} {} {})",
+            emit_lean_mem_operand(base),
+            emit_lean_mem_operand(idx)
+        ),
+        PccMemStmt::BufStore { base, idx, val } => format!(
+            "(.bufStore {} {} {})",
+            emit_lean_mem_operand(base),
+            emit_lean_mem_operand(idx),
+            emit_lean_mem_operand(val)
+        ),
+        PccMemStmt::SliceLoadU8 {
+            dst,
+            base,
+            len,
+            idx,
+        } => format!(
+            "(.sliceLoadU8 {dst} {} {} {})",
+            emit_lean_mem_operand(base),
+            emit_lean_mem_operand(len),
+            emit_lean_mem_operand(idx)
+        ),
+        PccMemStmt::SliceStoreU8 {
+            base,
+            len,
+            idx,
+            val,
+        } => format!(
+            "(.sliceStoreU8 {} {} {} {})",
+            emit_lean_mem_operand(base),
+            emit_lean_mem_operand(len),
+            emit_lean_mem_operand(idx),
+            emit_lean_mem_operand(val)
+        ),
+        PccMemStmt::SliceLoad {
+            dst,
+            base,
+            len,
+            idx,
+        } => format!(
+            "(.sliceLoad {dst} {} {} {})",
+            emit_lean_mem_operand(base),
+            emit_lean_mem_operand(len),
+            emit_lean_mem_operand(idx)
+        ),
+        PccMemStmt::SliceStore {
+            base,
+            len,
+            idx,
+            val,
+        } => format!(
+            "(.sliceStore {} {} {} {})",
+            emit_lean_mem_operand(base),
+            emit_lean_mem_operand(len),
+            emit_lean_mem_operand(idx),
+            emit_lean_mem_operand(val)
+        ),
+        PccMemStmt::Ite {
+            dst,
+            cond,
+            then_stmts,
+            then_yield,
+            else_stmts,
+            else_yield,
+        } => {
+            let ts: Vec<String> = then_stmts
+                .iter()
+                .map(|s| emit_lean_mem_stmt(s, max_unroll))
+                .collect();
+            let es: Vec<String> = else_stmts
+                .iter()
+                .map(|s| emit_lean_mem_stmt(s, max_unroll))
+                .collect();
+            format!(
+                "(.ite {dst} {} [{}] {} [{}] {})",
+                emit_lean_mem_operand(cond),
+                ts.join(", "),
+                emit_lean_mem_operand(then_yield),
+                es.join(", "),
+                emit_lean_mem_operand(else_yield)
+            )
+        }
+        PccMemStmt::ForLoop {
+            iter_var,
+            bound,
+            acc_inits,
+            body,
+            acc_yields,
+            final_dsts,
+        } => {
+            let inits: Vec<String> = acc_inits
+                .iter()
+                .map(|(id, op)| format!("({id}, {})", emit_lean_mem_operand(op)))
+                .collect();
+            let bstmts: Vec<String> = body
+                .iter()
+                .map(|s| emit_lean_mem_stmt(s, max_unroll))
+                .collect();
+            let yields: Vec<String> = acc_yields.iter().map(emit_lean_mem_operand).collect();
+            let dsts: Vec<String> = final_dsts.iter().map(ToString::to_string).collect();
+            format!(
+                "(.forLoop {iter_var} {} [{}] [{}] [{}] [{}] {max_unroll})",
+                emit_lean_mem_operand(bound),
+                inits.join(", "),
+                bstmts.join(", "),
+                yields.join(", "),
+                dsts.join(", ")
+            )
+        }
+    }
+}
+
+/// Renders a `PccMemFunction` into a Lean 4.35 `NobleMemSem.MemProgram` literal.
+pub fn emit_lean_mem_program(ssa_fn: &PccMemFunction, max_unroll: usize) -> String {
+    let stmts: Vec<String> = ssa_fn
+        .stmts
+        .iter()
+        .map(|s| emit_lean_mem_stmt(s, max_unroll))
+        .collect();
+    format!(
+        "({{ stmts := [{}], ret := {} }} : NobleMemSem.MemProgram)",
+        stmts.join(", "),
+        emit_lean_mem_operand(&ssa_fn.ret)
+    )
+}
+
+/// Maps System V AMD64 positional parameter index `0..4` to the `init` field name.
+fn abi_arg_expr(param_id: usize) -> &'static str {
+    match param_id {
+        0 => "init.rdi",
+        1 => "init.rsi",
+        2 => "init.rdx",
+        3 => "init.rcx",
+        _ => "0#64",
+    }
+}
+
+/// Computes the byte-length Lean expression for a buffer parameter given an optional
+/// concrete bounded iteration length `bound_n` (when `ssa_fn.has_loop`) or static access size.
+pub fn derive_param_byte_len_lean(
+    param: &PccMemParam,
+    ssa_fn: &PccMemFunction,
+    concrete_bound: Option<u64>,
+) -> String {
+    let stride: u64 = match param.kind {
+        PccMemParamKind::BufU8 => 1,
+        PccMemParamKind::BufWord64 => 8,
+        PccMemParamKind::I64 => 0,
+    };
+    if param.has_dynamic_idx {
+        if let Some(n) = concrete_bound {
+            return format!("{}#64", n.saturating_mul(stride));
+        }
+        if let Some(bp) = ssa_fn.loop_bound_param {
+            let b_expr = abi_arg_expr(bp);
+            return if stride == 1 {
+                b_expr.to_string()
+            } else {
+                format!("({b_expr} <<< 3#64)")
+            };
+        }
+        // Single-element dynamic index without loop: default 16-element region
+        return format!("{}#64", 16u64.saturating_mul(stride));
+    }
+    let elems = param.max_const_elem_idx.map_or(1, |m| m.saturating_add(1));
+    format!("{}#64", elems.saturating_mul(stride))
+}
+
+/// Renders the explicit read-only (`init.readable`) and writable (`writable`) `(base, byteLen)`
+/// frame range lists plus `(all_ranges, dynamic_idx_params)` from ONLY the consumer-parsed
+/// `PccMemFunction`.
+///
+/// In `X86_64MemSem`, `canReadCaller` automatically permits reading from `writable` ranges,
+/// so `init.readable` holds strictly the read-only buffer ranges while `writable` holds all
+/// written buffer ranges.
+pub fn derive_frame_ranges_lean(
+    ssa_fn: &PccMemFunction,
+    concrete_bound: Option<u64>,
+) -> (Vec<String>, Vec<String>) {
+    let mut read_only = Vec::new();
+    let mut writable = Vec::new();
+    for p in &ssa_fn.params {
+        if p.kind == PccMemParamKind::I64 {
+            continue;
+        }
+        let base = abi_arg_expr(p.id);
+        let len = derive_param_byte_len_lean(p, ssa_fn, concrete_bound);
+        let range = format!("({base}, {len})");
+        if p.written {
+            writable.push(range);
+        } else if p.read {
+            read_only.push(range);
+        }
+    }
+    (read_only, writable)
+}
+
+/// Finds scalar `i64` parameters used directly as dynamic indices into non-loop `buf.load*`/`buf.store*`
+/// instructions (requiring an in-bounds `BitVec.ult <reg> 16#64 = true` hypothesis, matching
+/// `X86_64MemSem.direct_buf_ops_memAbiRefines`).
+fn collect_direct_buf_idx_params(ssa_fn: &PccMemFunction) -> Vec<(usize, u64)> {
+    fn visit(stmts: &[PccMemStmt], ssa_fn: &PccMemFunction, out: &mut BTreeSet<(usize, u64)>) {
+        for s in stmts {
+            match s {
+                PccMemStmt::BufLoadU8 { idx, .. } | PccMemStmt::BufStoreU8 { idx, .. } => {
+                    if let PccMemOperand::Var(id) = idx {
+                        if *id < ssa_fn.params.len()
+                            && ssa_fn.params[*id].kind == PccMemParamKind::I64
+                            && ssa_fn.loop_bound_param != Some(*id)
+                        {
+                            out.insert((*id, 16));
+                        }
+                    }
+                }
+                PccMemStmt::BufLoad { idx, .. } | PccMemStmt::BufStore { idx, .. } => {
+                    if let PccMemOperand::Var(id) = idx {
+                        if *id < ssa_fn.params.len()
+                            && ssa_fn.params[*id].kind == PccMemParamKind::I64
+                            && ssa_fn.loop_bound_param != Some(*id)
+                        {
+                            out.insert((*id, 16));
+                        }
+                    }
+                }
+                PccMemStmt::Ite {
+                    then_stmts,
+                    else_stmts,
+                    ..
+                } => {
+                    visit(then_stmts, ssa_fn, out);
+                    visit(else_stmts, ssa_fn, out);
+                }
+                PccMemStmt::ForLoop { body, .. } => visit(body, ssa_fn, out),
+                _ => {}
+            }
+        }
+    }
+    let mut set = BTreeSet::new();
+    visit(&ssa_fn.stmts, ssa_fn, &mut set);
+    set.into_iter().collect()
+}
+
+fn build_single_mem_clause_prop(
+    byte_list: &str,
+    prog_term: &str,
+    ssa_fn: &PccMemFunction,
+    concrete_bound: Option<u64>,
+    fuel: usize,
+) -> (String, usize) {
+    let (read_only, writable) = derive_frame_ranges_lean(ssa_fn, concrete_bound);
+    let readable_list = format!("[{}]", read_only.join(", "));
+    let writable_list = format!("[{}]", writable.join(", "));
+
+    let mut hyps: Vec<String> = Vec::new();
+    if let (Some(n), Some(bp)) = (concrete_bound, ssa_fn.loop_bound_param) {
+        hyps.push(format!("{} = {n}#64", abi_arg_expr(bp)));
+    }
+    hyps.push(format!("init.readable = {readable_list}"));
+    for (idx_pid, max_elems) in collect_direct_buf_idx_params(ssa_fn) {
+        hyps.push(format!(
+            "BitVec.ult {} {max_elems}#64 = true",
+            abi_arg_expr(idx_pid)
+        ));
+    }
+
+    let mut all_ranges: Vec<String> = Vec::new();
+    for r in &read_only {
+        all_ranges.push(r.clone());
+    }
+    for w in &writable {
+        all_ranges.push(w.clone());
+    }
+    for r in &all_ranges {
+        hyps.push(format!("NobleMemSem.noWrapB {r} = true"));
+    }
+    for i in 0..all_ranges.len() {
+        for j in (i + 1)..all_ranges.len() {
+            hyps.push(format!(
+                "NobleMemSem.rangesDisjointB {} {} = true",
+                all_ranges[i], all_ranges[j]
+            ));
+        }
+    }
+
+    let concl = format!(
+        "X86_64MemSem.memAbiRefines {byte_list} {prog_term} {writable_list} {fuel} init"
+    );
+    let hyp_count = hyps.len();
+    let body = if hyps.is_empty() {
+        concl
+    } else {
+        format!("{} → {concl}", hyps.join(" → "))
+    };
+    (
+        format!("(∀ (init : X86_64MemSem.MemAbiInitState), {body})"),
+        hyp_count,
+    )
+}
+
+pub fn compute_mem_semantics_blake3(proof_dir: &Path) -> Result<String, PccElfError> {
+    let ssa_lean_path = proof_dir.join("NobleMemSem.lean");
+    let x86_lean_path = proof_dir.join("X86_64MemSem.lean");
+    let ssa_src = fs::read(&ssa_lean_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_PROOF_LIB_MISSING",
+            format!("failed reading {}: {e}", ssa_lean_path.display()),
+        )
+    })?;
+    let x86_src = fs::read(&x86_lean_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_PROOF_LIB_MISSING",
+            format!("failed reading {}: {e}", x86_lean_path.display()),
+        )
+    })?;
+    let mut buf = Vec::with_capacity(ssa_src.len() + x86_src.len() + 1);
+    buf.extend_from_slice(&ssa_src);
+    buf.push(0);
+    buf.extend_from_slice(&x86_src);
+    Ok(blake3_domain(PCC_MEM_SEMANTICS_DOMAIN, &buf))
+}
+
+/// Constructs the 100% consumer-owned Lean 4.35 verification module from ONLY typed raw `.text`
+/// bytes and parsed `NobleMemSem.MemProgram` constructors (ZERO untrusted strings, ZERO tactics
+/// from the producer!).
+///
+/// Emits:
+/// 1. Full universally quantified System V AMD64 ABI + poison-flag + byte-memory equivalence +
+///    caller-memory frame preservation theorem (`X86_64MemSem.memAbiRefines`), across either
+///    unbounded symbolic inputs (loop-free kernels) or the conjunction of all `bounded_lengths`
+///    (bounded-loop kernels), discharged by `mem_btv_prove`.
+/// 2. Programmatic `Lean.Elab.Command` / `Lean.Meta` kernel audit checking `ConstantInfo.type`,
+///    `.thmInfo`, and `Lean.collectAxioms ``_root_.noble_mem_btv_sound` + mandatory positive
+///    `NOBLE_PCC_AUDIT_OK:[...]` sentinel.
+pub fn render_mem_btv_lean_module(
+    text_bytes: &[u8],
+    ssa_fn: &PccMemFunction,
+    bounded_lengths: &[u64],
+    max_unroll: usize,
+    fuel: usize,
+) -> String {
+    let byte_list = emit_lean_byte_list(text_bytes);
+    let prog_term = emit_lean_mem_program(ssa_fn, max_unroll);
+
+    let cases: Vec<Option<u64>> = if ssa_fn.has_loop && !bounded_lengths.is_empty() {
+        bounded_lengths.iter().copied().map(Some).collect()
+    } else if ssa_fn.has_loop {
+        vec![Some(0), Some(1), Some(2), Some(4)]
+    } else {
+        vec![None]
+    };
+
+    let clauses: Vec<(String, usize)> = cases
+        .iter()
+        .map(|&bound| build_single_mem_clause_prop(&byte_list, &prog_term, ssa_fn, bound, fuel))
+        .collect();
+
+    let full_prop = clauses
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .collect::<Vec<_>>()
+        .join(" ∧ ");
+
+    let mut proof_lines = Vec::new();
+    if clauses.len() == 1 {
+        let h_names: Vec<String> = (0..clauses[0].1).map(|i| format!("h{i}")).collect();
+        proof_lines.push(format!("  intro init {}", h_names.join(" ")));
+        proof_lines.push("  mem_btv_prove".to_string());
+    } else {
+        let placeholders = vec!["?_"; clauses.len()].join(", ");
+        proof_lines.push(format!("  refine ⟨{placeholders}⟩"));
+        for (_, h_cnt) in &clauses {
+            let h_names: Vec<String> = (0..*h_cnt).map(|i| format!("h{i}")).collect();
+            proof_lines.push(format!("  · intro init {}", h_names.join(" ")));
+            proof_lines.push("    mem_btv_prove".to_string());
+        }
+    }
+
+    let mut lines = vec![
+        "import Lean".to_string(),
+        "import Std.Tactic.BVDecide".to_string(),
+        "import NobleMemSem".to_string(),
+        "import X86_64MemSem".to_string(),
+        String::new(),
+        "set_option maxHeartbeats 1600000 in".to_string(),
+        format!("theorem {PCC_MEM_THEOREM_NAME} :"),
+        format!("    {full_prop} := by"),
+    ];
+    lines.extend(proof_lines);
+    lines.extend([
+        String::new(),
+        "section NobleMemPccAudit".to_string(),
+        "open Lean Elab Command Meta in".to_string(),
+        "#eval show CommandElabM Unit from do".to_string(),
+        "  if (← get).messages.hasErrors then".to_string(),
+        "    throwError \"E_PCC_PRIOR_ERRORS: refusing audit after elaboration errors\"".to_string(),
+        "  let env ← getEnv".to_string(),
+        format!("  let thmName := ``_root_.{PCC_MEM_THEOREM_NAME}"),
+        "  let some cinfo := env.find? thmName".to_string(),
+        "    | throwError \"E_PCC_MISSING_THEOREM: constant not found\"".to_string(),
+        "  match cinfo with".to_string(),
+        "  | .thmInfo val =>".to_string(),
+        "      if !val.levelParams.isEmpty then".to_string(),
+        "        throwError \"E_PCC_TYPE_MISMATCH: theorem must have empty universe parameters\""
+            .to_string(),
+        "  | _ => throwError \"E_PCC_NOT_THEOREM: constant is not a kernel theorem\"".to_string(),
+        "  let expectedType ← liftTermElabM do".to_string(),
+        format!("    let stx ← `({full_prop})"),
+        "    let e ← Term.elabType stx".to_string(),
+        "    Term.synthesizeSyntheticMVarsNoPostponing".to_string(),
+        "    instantiateMVars e".to_string(),
+        "  let typeOk ← liftTermElabM do".to_string(),
+        "    withReducible <| isDefEq cinfo.type expectedType".to_string(),
+        "  if !typeOk then".to_string(),
+        "    throwError \"E_PCC_TYPE_MISMATCH: ConstantInfo.type does not match consumer memAbiRefines proposition\""
+            .to_string(),
+        "  let axioms ← Lean.collectAxioms thmName".to_string(),
+        "  let isIdentChar (c : Char) : Bool :=".to_string(),
+        "    c.isAlphanum || c == '_' || c == '.'".to_string(),
+        "  let allowed (ax : Name) : Bool :=".to_string(),
+        "    let s := ax.toString".to_string(),
+        format!("    let pfx := \"{PCC_MEM_THEOREM_NAME}._native.bv_decide.\""),
+        "    let isBvNative (p : String) : Bool :=".to_string(),
+        "      s.startsWith p && (s.splitOn \"._native.bv_decide.\").length == 2 &&".to_string(),
+        "      (s.toList.all isIdentChar)".to_string(),
+        "    s == \"propext\" || s == \"Classical.choice\" || s == \"Quot.sound\" ||".to_string(),
+        "    (s.startsWith pfx && s.length > pfx.length && (s.toList.drop pfx.length).all isIdentChar) ||".to_string(),
+        "    isBvNative \"NobleMemSem.\" || isBvNative \"_private.NobleMemSem.\" ||".to_string(),
+        "    isBvNative \"X86_64MemSem.\" || isBvNative \"_private.X86_64MemSem.\"".to_string(),
+        "  let forbidden := axioms.filter (fun ax => !allowed ax)".to_string(),
+        "  if !forbidden.isEmpty then".to_string(),
+        "    let fStr := String.intercalate \", \" (forbidden.toList.map Name.toString)"
+            .to_string(),
+        "    throwError \"E_PCC_FORBIDDEN_AXIOM: [{fStr}]\"".to_string(),
+        "  let axList := String.intercalate \",\" (axioms.toList.map Name.toString)".to_string(),
+        format!("  IO.println s!\"{PCC_AUDIT_MARKER_PREFIX}{{axList}}]\""),
+        "end NobleMemPccAudit".to_string(),
+        String::new(),
+    ]);
+    lines.join("\n")
+}
+
+// ============================================================================
+// Sandboxed Pinned Lean 4.35 Execution & Content-Addressed `.olean` Cache
+// ============================================================================
+
+fn minimal_lean_env_path(lean_bin: &Path) -> String {
+    lean_bin
+        .parent()
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| "/usr/bin:/bin".to_string())
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) {}
+
+struct SubprocessOutput {
+    exit_code: Option<i32>,
+    success: bool,
+    stdout: String,
+    stderr: String,
+    elapsed_ms: u64,
+}
+
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout_ms: u64,
+    label: &str,
+) -> Result<SubprocessOutput, PccElfError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let start = Instant::now();
+    let mut child = cmd.spawn().map_err(|e| {
+        PccElfError::new(
+            "E_PCC_LEAN_UNAVAILABLE",
+            format!("failed spawning `{label}`: {e}"),
+        )
+    })?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Duration::from_millis(timeout_ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(PccElfError::new(
+                    "E_PCC_LEAN_UNAVAILABLE",
+                    format!("failed waiting on `{label}`: {e}"),
+                ));
+            }
+        }
+    };
+
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+
+    let Some(st) = status else {
+        let combined = format!("{stdout}{stderr}");
+        return Err(PccElfError::new(
+            "E_PCC_LEAN_TIMEOUT",
+            format!("`{label}` exceeded hard timeout of {timeout_ms} ms"),
+        )
+        .with_lean_details(
+            elapsed_ms,
+            Vec::new(),
+            if combined.is_empty() {
+                None
+            } else {
+                Some(combined)
+            },
+        ));
+    };
+
+    Ok(SubprocessOutput {
+        exit_code: st.code(),
+        success: st.success(),
+        stdout,
+        stderr,
+        elapsed_ms,
+    })
+}
+
+struct LeanSandbox {
+    root: PathBuf,
+    cwd: PathBuf,
+    home: PathBuf,
+    tmp: PathBuf,
+}
+
+impl LeanSandbox {
+    fn create(tag: &str) -> Result<Self, PccElfError> {
+        let pid = std::process::id();
+        let seq = MEM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("noble_pcc_mem_{tag}_{pid}_{seq}"));
+        let cwd = root.join("cwd");
+        let home = root.join("home");
+        let tmp = root.join("tmp");
+        for dir in [&root, &cwd, &home, &tmp] {
+            fs::create_dir_all(dir).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed creating isolated sandbox dir {}: {e}", dir.display()),
+                )
+            })?;
+        }
+        set_mode(&cwd, 0o500);
+        set_mode(&home, 0o500);
+        set_mode(&tmp, 0o700);
+        Ok(Self {
+            root,
+            cwd,
+            home,
+            tmp,
+        })
+    }
+
+    fn apply_sanitized_env(&self, cmd: &mut Command, lean_bin: &Path, olean_dir: Option<&Path>) {
+        cmd.current_dir(&self.cwd)
+            .env_clear()
+            .env("PATH", minimal_lean_env_path(lean_bin))
+            .env("HOME", &self.home)
+            .env("TMPDIR", &self.tmp)
+            .env("LANG", "C.UTF-8");
+        if let Some(dir) = olean_dir {
+            cmd.env("LEAN_PATH", dir);
+        }
+    }
+}
+
+impl Drop for LeanSandbox {
+    fn drop(&mut self) {
+        set_mode(&self.cwd, 0o700);
+        set_mode(&self.home, 0o700);
+        set_mode(&self.root, 0o700);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn query_lean_version(lean_bin: &Path) -> Result<String, PccElfError> {
+    let sandbox = LeanSandbox::create("ver")?;
+    let mut cmd = Command::new(lean_bin);
+    cmd.arg("--version");
+    sandbox.apply_sanitized_env(&mut cmd, lean_bin, None);
+    let out = run_command_with_timeout(cmd, LEAN_VERSION_TIMEOUT_MS, "lean --version")?;
+    if !out.success || out.exit_code != Some(0) {
+        return Err(PccElfError::new(
+            "E_PCC_LEAN_UNAVAILABLE",
+            format!(
+                "`{}` --version exited with status {:?}",
+                lean_bin.display(),
+                out.exit_code
+            ),
+        ));
+    }
+    let ver = out.stdout.trim().to_string();
+    if ver.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_LEAN_UNAVAILABLE",
+            "empty output from `lean --version`",
+        ));
+    }
+    Ok(ver)
+}
+
+fn ensure_mem_proof_dir_oleans(
+    proof_dir: &Path,
+    lean_bin: &Path,
+    lean_version: &str,
+    semantics_blake3: &str,
+) -> Result<PathBuf, PccElfError> {
+    let mem_ssa_path = proof_dir.join("NobleMemSem.lean");
+    let mem_x86_path = proof_dir.join("X86_64MemSem.lean");
+    if !mem_ssa_path.exists() || !mem_x86_path.exists() {
+        return Err(PccElfError::new(
+            "E_PCC_PROOF_LIB_MISSING",
+            format!(
+                "missing NobleMemSem.lean or X86_64MemSem.lean in {}",
+                proof_dir.display()
+            ),
+        ));
+    }
+
+    let mut key_buf = Vec::new();
+    key_buf.extend_from_slice(lean_version.as_bytes());
+    key_buf.push(0);
+    key_buf.extend_from_slice(semantics_blake3.as_bytes());
+    let key = blake3_domain("noble-pcc-mem-olean-cache/v2", &key_buf);
+    let cache_dir = std::env::temp_dir().join(format!("noble-pcc-mem-lean-cache-{}", &key[..16]));
+
+    let mem_ssa_olean = cache_dir.join("NobleMemSem.olean");
+    let mem_x86_olean = cache_dir.join("X86_64MemSem.olean");
+    if mem_ssa_olean.exists() && mem_x86_olean.exists() {
+        return Ok(cache_dir);
+    }
+
+    fs::create_dir_all(&cache_dir).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_CACHE_IO",
+            format!("failed creating cache dir {}: {e}", cache_dir.display()),
+        )
+    })?;
+
+    let sandbox = LeanSandbox::create("olean")?;
+    let pid = std::process::id();
+    let seq = MEM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+
+    for (mod_name, src_path, dst_olean) in [
+        ("NobleMemSem", &mem_ssa_path, &mem_ssa_olean),
+        ("X86_64MemSem", &mem_x86_path, &mem_x86_olean),
+    ] {
+        if dst_olean.exists() {
+            continue;
+        }
+        let tmp_olean = cache_dir.join(format!("{mod_name}.{pid}.{seq}.olean.tmp"));
+        let mut cmd = Command::new(lean_bin);
+        cmd.arg("-R")
+            .arg(proof_dir)
+            .arg("-o")
+            .arg(&tmp_olean)
+            .arg(src_path);
+        sandbox.apply_sanitized_env(&mut cmd, lean_bin, Some(&cache_dir));
+
+        let out = run_command_with_timeout(cmd, OLEAN_COMPILE_TIMEOUT_MS, mod_name)?;
+        if !out.success || out.exit_code != Some(0) {
+            let _ = fs::remove_file(&tmp_olean);
+            let combined = format!("{}{}", out.stdout, out.stderr);
+            return Err(PccElfError::new(
+                "E_PCC_PROOF_LIB_COMPILE",
+                format!("failed compiling {mod_name}.lean with pinned Lean: {combined}"),
+            ));
+        }
+        fs::rename(&tmp_olean, dst_olean).map_err(|e| {
+            let _ = fs::remove_file(&tmp_olean);
+            PccElfError::new(
+                "E_PCC_CACHE_IO",
+                format!("failed installing {}: {e}", dst_olean.display()),
+            )
+        })?;
+    }
+
+    Ok(cache_dir)
+}
+
+#[derive(Clone, Debug)]
+struct LeanCheckResult {
+    lean_version: String,
+    semantics_blake3: String,
+    lean_ms: u64,
+    axioms: Vec<String>,
+}
+
+/// Strict allowlist for memory+loop BTV axioms: standard Lean kernel axioms plus
+/// `bv_decide` native bit-blaster axioms scoped strictly to `theorem_name`, `NobleMemSem`,
+/// or `X86_64MemSem` (never `sorryAx`, never arbitrary axioms).
+pub fn is_allowed_mem_btv_axiom(axiom: &str, theorem_name: &str) -> bool {
+    if matches!(axiom, "propext" | "Classical.choice" | "Quot.sound") {
+        return true;
+    }
+    let valid_ident = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    };
+    let native_prefix = format!("{theorem_name}._native.bv_decide.");
+    if let Some(rest) = axiom.strip_prefix(&native_prefix) {
+        return valid_ident(rest);
+    }
+    let lib_prefixes = [
+        "NobleMemSem.",
+        "_private.NobleMemSem.",
+        "X86_64MemSem.",
+        "_private.X86_64MemSem.",
+    ];
+    if lib_prefixes.iter().any(|p| axiom.starts_with(p)) {
+        if let Some((head, tail)) = axiom.split_once("._native.bv_decide.") {
+            return valid_ident(head) && valid_ident(tail);
+        }
+    }
+    false
+}
+
+pub fn parse_and_validate_mem_lean_axioms(
+    stdout: &str,
+    theorem_name: &str,
+) -> Result<Vec<String>, PccElfError> {
+    let mut parsed: Option<Vec<String>> = None;
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix(PCC_AUDIT_MARKER_PREFIX) {
+            let inner = rest.strip_suffix(']').ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_INVALID_AXIOMS",
+                    format!("malformed programmatic Lean audit marker: `{line}`"),
+                )
+            })?;
+            if parsed.is_some() {
+                return Err(PccElfError::new(
+                    "E_PCC_INVALID_AXIOMS",
+                    "multiple programmatic Lean audit markers detected",
+                ));
+            }
+            let axioms: Vec<String> = inner
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            parsed = Some(axioms);
+        }
+    }
+    let axioms = parsed.ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_MISSING_AUDIT_SENTINEL",
+            format!("Lean output missing programmatic `{PCC_AUDIT_MARKER_PREFIX}...]` audit sentinel"),
+        )
+    })?;
+    let forbidden: Vec<String> = axioms
+        .iter()
+        .filter(|ax| !is_allowed_mem_btv_axiom(ax, theorem_name))
+        .cloned()
+        .collect();
+    if !forbidden.is_empty() {
+        let mut err = PccElfError::new(
+            "E_PCC_FORBIDDEN_AXIOM",
+            format!(
+                "theorem `{theorem_name}` depends on forbidden axiom(s): [{}]",
+                forbidden.join(", ")
+            ),
+        );
+        err.axioms = axioms;
+        return Err(err);
+    }
+    Ok(axioms)
+}
+
+fn run_lean_mem_btv_check(
+    lean_source: &str,
+    proof_dir: &Path,
+    lean_bin: &Path,
+    timeout_ms: u64,
+) -> Result<LeanCheckResult, PccElfError> {
+    let semantics_blake3 = compute_mem_semantics_blake3(proof_dir)?;
+    let lean_version = query_lean_version(lean_bin)?;
+    let olean_dir =
+        ensure_mem_proof_dir_oleans(proof_dir, lean_bin, &lean_version, &semantics_blake3)?;
+
+    let sandbox = LeanSandbox::create("mem_btv")?;
+    let tmp_lean = sandbox.root.join("VerifyMem.lean");
+    fs::write(&tmp_lean, lean_source).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed writing temporary Lean verification module: {e}"),
+        )
+    })?;
+    set_mode(&tmp_lean, 0o400);
+
+    let mut cmd = Command::new(lean_bin);
+    cmd.arg(&tmp_lean);
+    sandbox.apply_sanitized_env(&mut cmd, lean_bin, Some(&olean_dir));
+
+    let out = run_command_with_timeout(cmd, timeout_ms, "lean")?;
+    let lean_ms = out.elapsed_ms;
+    set_mode(&tmp_lean, 0o600);
+
+    let combined = if out.stderr.is_empty() {
+        out.stdout.clone()
+    } else if out.stdout.is_empty() {
+        out.stderr.clone()
+    } else {
+        format!("{}\n{}", out.stdout, out.stderr)
+    };
+
+    if !out.success || out.exit_code != Some(0) {
+        let first_error_is_forbidden_axiom = combined
+            .lines()
+            .find(|line| line.contains(": error"))
+            .is_some_and(|line| line.contains("E_PCC_FORBIDDEN_AXIOM:"));
+        let code = if first_error_is_forbidden_axiom {
+            "E_PCC_FORBIDDEN_AXIOM"
+        } else {
+            "E_PCC_LEAN_FAILED"
+        };
+        return Err(PccElfError::new(
+            code,
+            format!(
+                "pinned Lean kernel rejected `{PCC_MEM_THEOREM_NAME}` (exit {:?})",
+                out.exit_code
+            ),
+        )
+        .with_lean_details(lean_ms, Vec::new(), Some(combined)));
+    }
+
+    let axioms =
+        parse_and_validate_mem_lean_axioms(&out.stdout, PCC_MEM_THEOREM_NAME).map_err(|err| {
+            let found_axioms = err.axioms.clone();
+            err.with_lean_details(lean_ms, found_axioms, Some(combined.clone()))
+        })?;
+
+    Ok(LeanCheckResult {
+        lean_version,
+        semantics_blake3,
+        lean_ms,
+        axioms,
+    })
+}
+
+// ============================================================================
+// Public Subcommand Entrypoints: `prove-mem-btv` & `verify-mem-pcc`
+// ============================================================================
+
+pub fn parse_bounds_csv(raw: &str) -> Result<Vec<u64>, PccElfError> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let v = trimmed.parse::<u64>().map_err(|_| {
+            PccElfError::new(
+                "E_USAGE",
+                format!("invalid bounded length `{trimmed}` in --bounds"),
+            )
+        })?;
+        if v > MAX_MEM_UNROLL as u64 {
+            return Err(PccElfError::new(
+                "E_PCC_BOUND_TOO_LARGE",
+                format!("bounded length {v} exceeds MAX_MEM_UNROLL ({MAX_MEM_UNROLL})"),
+            ));
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, PccElfError> {
+    if args.max_unroll > MAX_MEM_UNROLL {
+        return Err(PccElfError::new(
+            "E_PCC_BOUND_TOO_LARGE",
+            format!(
+                "max_unroll {} exceeds MAX_MEM_UNROLL ({MAX_MEM_UNROLL})",
+                args.max_unroll
+            ),
+        ));
+    }
+    if args.fuel == 0 || args.fuel > MAX_MEM_FUEL {
+        return Err(PccElfError::new(
+            "E_PCC_FUEL_INVALID",
+            format!("fuel {} must be in 1..={MAX_MEM_FUEL}", args.fuel),
+        ));
+    }
+
+    let elf_bytes = fs::read(&args.elf_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_IO",
+            format!("failed reading ELF {}: {e}", args.elf_path.display()),
+        )
+    })?;
+    let ssa_source = fs::read_to_string(&args.ssa_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_IO",
+            format!("failed reading SSA {}: {e}", args.ssa_path.display()),
+        )
+    })?;
+
+    // Full GPU-HW-45D loader-view ELF64 extraction & hardening.
+    let extracted = extract_elf_symbol_text(&elf_bytes, &args.fn_name)?;
+    let ssa_fn = parse_pcc_mem_ssa_function(&ssa_source, &args.fn_name)?;
+    let ssa_blake3 = hash_pcc_ssa_source(&ssa_source);
+    let writable_buf_params = ssa_fn.writable_buf_param_names();
+
+    let lean_module = render_mem_btv_lean_module(
+        &extracted.bytes,
+        &ssa_fn,
+        &args.bounded_lengths,
+        args.max_unroll,
+        args.fuel,
+    );
+    let check =
+        run_lean_mem_btv_check(&lean_module, &args.proof_dir, &args.lean_bin, args.timeout_ms)?;
+    let proof_cache_key = compute_proof_cache_key(
+        &ssa_blake3,
+        &extracted.blake3,
+        &check.semantics_blake3,
+        &check.lean_version,
+    );
+
+    let note = NoblePccMemProofNote {
+        schema: PCC_MEM_PROOF_SCHEMA.to_string(),
+        fn_name: args.fn_name.clone(),
+        text_bytes_hex: extracted.hex.clone(),
+        text_blake3: extracted.blake3.clone(),
+        ssa_source,
+        ssa_blake3: ssa_blake3.clone(),
+        bounded_lengths: args.bounded_lengths.clone(),
+        max_unroll: args.max_unroll,
+        fuel: args.fuel,
+        writable_buf_params: writable_buf_params.clone(),
+        lean_version: check.lean_version.clone(),
+        verified_axioms: check.axioms.clone(),
+        proof_cache_key: proof_cache_key.clone(),
+        assurance_tier: PCC_MEM_ASSURANCE_TIER.to_string(),
+        frame_condition_proved: true,
+        btv_proved: true,
+    };
+
+    let out_elf_path_str = if let Some(out_path) = &args.out_elf_path {
+        let embedded_elf = embed_mem_pcc_note_in_elf(&elf_bytes, &note)?;
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    PccElfError::new(
+                        "E_PCC_IO",
+                        format!("failed creating output dir {}: {e}", parent.display()),
+                    )
+                })?;
+            }
+        }
+        fs::write(out_path, &embedded_elf).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_IO",
+                format!("failed writing PCC ELF {}: {e}", out_path.display()),
+            )
+        })?;
+        Some(out_path.display().to_string())
+    } else {
+        None
+    };
+
+    Ok(ProveMemBtvReceipt {
+        status: "ok".to_string(),
+        proved: true,
+        schema: PCC_MEM_PROOF_SCHEMA.to_string(),
+        fn_name: args.fn_name.clone(),
+        elf_path: args.elf_path.display().to_string(),
+        out_elf_path: out_elf_path_str,
+        text_section: extracted.section_name,
+        text_file_offset: extracted.file_offset,
+        text_size_bytes: extracted.bytes.len(),
+        text_bytes_hex: extracted.hex,
+        text_blake3: extracted.blake3,
+        ssa_blake3,
+        semantics_blake3: check.semantics_blake3,
+        proof_cache_key,
+        assurance_tier: PCC_MEM_ASSURANCE_TIER.to_string(),
+        bounded_lengths: args.bounded_lengths.clone(),
+        max_unroll: args.max_unroll,
+        fuel: args.fuel,
+        writable_buf_params,
+        frame_condition_proved: true,
+        lean_version: check.lean_version,
+        lean_ms: check.lean_ms,
+        axioms: check.axioms,
+        btv_proved: true,
+    })
+}
+
+fn verify_fail(
+    error: PccElfError,
+    text_blake3: Option<String>,
+    ssa_blake3: Option<String>,
+) -> Box<VerifyElfPccFailure> {
+    Box::new(VerifyElfPccFailure {
+        error,
+        text_blake3,
+        ssa_blake3,
+    })
+}
+
+pub fn run_verify_mem_pcc(
+    args: &VerifyMemPccArgs,
+) -> Result<VerifyMemPccReceipt, Box<VerifyElfPccFailure>> {
+    if args.expected_ssa_path.as_os_str().is_empty() {
+        return Err(verify_fail(
+            PccElfError::new(
+                "E_PCC_MISSING_EXPECTED_SSA",
+                "verify-mem-pcc requires a non-empty --expected-ssa path",
+            ),
+            None,
+            None,
+        ));
+    }
+
+    let elf_bytes = fs::read(&args.elf_path).map_err(|e| {
+        verify_fail(
+            PccElfError::new(
+                "E_PCC_IO",
+                format!("failed reading ELF {}: {e}", args.elf_path.display()),
+            ),
+            None,
+            None,
+        )
+    })?;
+    let expected_ssa = fs::read_to_string(&args.expected_ssa_path).map_err(|e| {
+        verify_fail(
+            PccElfError::new(
+                "E_PCC_IO",
+                format!(
+                    "failed reading expected SSA {}: {e}",
+                    args.expected_ssa_path.display()
+                ),
+            ),
+            None,
+            None,
+        )
+    })?;
+    if expected_ssa.trim().is_empty() {
+        return Err(verify_fail(
+            PccElfError::new(
+                "E_PCC_MISSING_EXPECTED_SSA",
+                format!(
+                    "expected SSA file {} is empty",
+                    args.expected_ssa_path.display()
+                ),
+            ),
+            None,
+            None,
+        ));
+    }
+    if expected_ssa.len() > MAX_PCC_SSA_BYTES {
+        return Err(verify_fail(
+            PccElfError::new(
+                "E_PCC_SSA_TOO_LARGE",
+                format!(
+                    "expected SSA ({} bytes) exceeds maximum allowed {MAX_PCC_SSA_BYTES} bytes",
+                    expected_ssa.len()
+                ),
+            ),
+            None,
+            None,
+        ));
+    }
+
+    let expected_ssa_blake3 = hash_pcc_ssa_source(&expected_ssa);
+
+    // 1. Independently validate full GPU-HW-45D loader view & extract raw `.text` bytes.
+    let extracted = extract_elf_symbol_text(&elf_bytes, &args.fn_name)
+        .map_err(|e| verify_fail(e, None, Some(expected_ssa_blake3.clone())))?;
+    let actual_text_blake3 = extracted.blake3.clone();
+
+    // 2. Read strictly data-only v2 `.note.noble.proof` and fail closed on any tamper/smuggling.
+    let note = read_mem_pcc_note_from_elf(&elf_bytes).map_err(|e| {
+        verify_fail(
+            e,
+            Some(actual_text_blake3.clone()),
+            Some(expected_ssa_blake3.clone()),
+        )
+    })?;
+
+    if note.schema != PCC_MEM_PROOF_SCHEMA {
+        return Err(verify_fail(
+            PccElfError::new(
+                "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+                format!(
+                    "unexpected memory proof note schema `{}` (expected `{PCC_MEM_PROOF_SCHEMA}`)",
+                    note.schema
+                ),
+            ),
+            Some(actual_text_blake3),
+            Some(expected_ssa_blake3),
+        ));
+    }
+    if !note.btv_proved || !note.frame_condition_proved {
+        return Err(verify_fail(
+            PccElfError::new(
+                "E_PCC_NOT_PROVED",
+                "embedded .note.noble.proof reports btv_proved == false or frame_condition_proved == false",
+            ),
+            Some(actual_text_blake3),
+            Some(expected_ssa_blake3),
+        ));
+    }
+    if note.fn_name != args.fn_name {
+        return Err(verify_fail(
+            PccElfError::new(
+                "E_PCC_FN_MISMATCH",
+                format!(
+                    "note fn_name `{}` does not match requested `--fn {}`",
+                    note.fn_name, args.fn_name
+                ),
+            ),
+            Some(actual_text_blake3),
+            Some(expected_ssa_blake3),
+        ));
+    }
+    if note.text_blake3 != actual_text_blake3 || note.text_bytes_hex != extracted.hex {
+        return Err(verify_fail(
+            PccElfError::new(
+                "E_PCC_TEXT_MISMATCH",
+                format!(
+                    "loader-view `.text` bytes for `{}` do not match embedded `.note.noble.proof`",
+                    args.fn_name
+                ),
+            ),
+            Some(actual_text_blake3),
+            Some(expected_ssa_blake3),
+        ));
+    }
+    let note_ssa_blake3 = hash_pcc_ssa_source(&note.ssa_source);
+    if note.ssa_blake3 != note_ssa_blake3
+        || note_ssa_blake3 != expected_ssa_blake3
+        || note.ssa_source != expected_ssa
+    {
+        return Err(verify_fail(
+            PccElfError::new(
+                "E_PCC_SSA_MISMATCH",
+                "embedded `.note.noble.proof` SSA source does not match `--expected-ssa`",
+            ),
+            Some(actual_text_blake3),
+            Some(expected_ssa_blake3),
+        ));
+    }
+
+    // 3. Re-parse consumer-supplied `--expected-ssa` and validate bounds/fuel caps.
+    let ssa_fn = parse_pcc_mem_ssa_function(&expected_ssa, &args.fn_name).map_err(|e| {
+        verify_fail(
+            e,
+            Some(actual_text_blake3.clone()),
+            Some(expected_ssa_blake3.clone()),
+        )
+    })?;
+    let bounded_lengths = args
+        .bounded_lengths
+        .clone()
+        .unwrap_or_else(|| note.bounded_lengths.clone());
+    let max_unroll = args.max_unroll.unwrap_or(note.max_unroll);
+    let fuel = args.fuel.unwrap_or(note.fuel);
+    if max_unroll > MAX_MEM_UNROLL || bounded_lengths.iter().any(|&n| n > MAX_MEM_UNROLL as u64) {
+        return Err(verify_fail(
+            PccElfError::new(
+                "E_PCC_BOUND_TOO_LARGE",
+                format!("unroll/bound exceeds MAX_MEM_UNROLL ({MAX_MEM_UNROLL})"),
+            ),
+            Some(actual_text_blake3),
+            Some(expected_ssa_blake3),
+        ));
+    }
+    if fuel == 0 || fuel > MAX_MEM_FUEL {
+        return Err(verify_fail(
+            PccElfError::new(
+                "E_PCC_FUEL_INVALID",
+                format!("fuel {fuel} must be in 1..={MAX_MEM_FUEL}"),
+            ),
+            Some(actual_text_blake3),
+            Some(expected_ssa_blake3),
+        ));
+    }
+    let writable_buf_params = ssa_fn.writable_buf_param_names();
+
+    // 4. Reconstruct consumer-owned Lean 4.35 theorem and independently re-verify in sandbox.
+    let lean_module = render_mem_btv_lean_module(
+        &extracted.bytes,
+        &ssa_fn,
+        &bounded_lengths,
+        max_unroll,
+        fuel,
+    );
+    let check =
+        run_lean_mem_btv_check(&lean_module, &args.proof_dir, &args.lean_bin, args.timeout_ms)
+            .map_err(|e| {
+                verify_fail(
+                    e,
+                    Some(actual_text_blake3.clone()),
+                    Some(expected_ssa_blake3.clone()),
+                )
+            })?;
+
+    let proof_cache_key = compute_proof_cache_key(
+        &expected_ssa_blake3,
+        &actual_text_blake3,
+        &check.semantics_blake3,
+        &check.lean_version,
+    );
+
+    Ok(VerifyMemPccReceipt {
+        status: "ok".to_string(),
+        verified: true,
+        schema: PCC_MEM_PROOF_SCHEMA.to_string(),
+        error_code: None,
+        error: None,
+        fn_name: args.fn_name.clone(),
+        elf_path: args.elf_path.display().to_string(),
+        text_section: extracted.section_name,
+        text_file_offset: extracted.file_offset,
+        text_size_bytes: extracted.bytes.len(),
+        text_bytes_hex: extracted.hex.clone(),
+        verified_text_bytes_hex: extracted.hex,
+        text_blake3: actual_text_blake3,
+        ssa_blake3: expected_ssa_blake3,
+        semantics_blake3: check.semantics_blake3,
+        proof_cache_key,
+        assurance_tier: PCC_MEM_ASSURANCE_TIER.to_string(),
+        bounded_lengths,
+        max_unroll,
+        fuel,
+        writable_buf_params,
+        frame_condition_proved: true,
+        lean_version: check.lean_version,
+        lean_ms: check.lean_ms,
+        axioms: check.axioms,
+        trust_model: "zero-trust consumer: loader-view ELF64 + data-only v2 note + independent Lean 4.35 kernel re-proof (System V ABI + poison flags + caller-memory frame condition) + direct W^X verified_text_bytes_hex handoff".to_string(),
+    })
+}
+
+pub fn default_mem_proof_dir() -> PathBuf {
+    PathBuf::from(DEFAULT_PROOF_DIR)
+}
+
+pub fn default_mem_lean_bin() -> PathBuf {
+    PathBuf::from(DEFAULT_LEAN_BIN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pcc_elf::hash_pcc_text_bytes;
+
+    #[test]
+    fn parse_and_emit_resp_sigil_loop_and_frame_condition() {
+        let src = r#"
+fn resp_sigil_scan(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %is_bulk = i64.eq %b, 36
+    %is_simple = i64.eq %b, 43
+    %hit = i64.or %is_bulk, %is_simple
+    %next = i64.add %acc, %hit
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+"#;
+        let parsed = parse_pcc_mem_ssa_function(src, "resp_sigil_scan").unwrap();
+        assert_eq!(parsed.params.len(), 3);
+        assert_eq!(parsed.params[0].kind, PccMemParamKind::BufU8);
+        assert!(parsed.params[0].read);
+        assert!(!parsed.params[0].written);
+        assert_eq!(parsed.params[1].kind, PccMemParamKind::BufWord64);
+        assert!(parsed.params[1].written);
+        assert_eq!(parsed.params[1].max_const_elem_idx, Some(0));
+        assert!(parsed.has_loop);
+        assert_eq!(parsed.loop_bound_param, Some(2));
+        assert_eq!(parsed.writable_buf_param_names(), vec!["%out_stats"]);
+
+        let lean_prog = emit_lean_mem_program(&parsed, 8);
+        assert!(lean_prog.contains("NobleMemSem.MemProgram"));
+        assert!(lean_prog.contains(".forLoop"));
+        assert!(lean_prog.contains(".bufLoadU8"));
+        assert!(lean_prog.contains(".bufStore"));
+
+        let (readable, writable) = derive_frame_ranges_lean(&parsed, Some(4));
+        assert_eq!(readable, vec!["(init.rdi, 4#64)"]);
+        assert_eq!(writable, vec!["(init.rsi, 8#64)"]);
+
+        let lean_mod = render_mem_btv_lean_module(&[0xc3], &parsed, &[0, 1, 2], 4, 256);
+        assert!(lean_mod.contains("import NobleMemSem"));
+        assert!(lean_mod.contains("import X86_64MemSem"));
+        assert!(lean_mod.contains("NobleMemSem.noWrapB"));
+        assert!(lean_mod.contains("NobleMemSem.rangesDisjointB"));
+        assert!(lean_mod.contains("X86_64MemSem.memAbiRefines"));
+        assert!(lean_mod.contains("mem_btv_prove"));
+        assert!(lean_mod.contains("Lean.collectAxioms"));
+        assert!(lean_mod.contains("NOBLE_PCC_AUDIT_OK:["));
+    }
+
+    #[test]
+    fn parse_slice_views_and_for_loop() {
+        let src = r#"
+fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
+  %in_s = slice.view.u8 %src, 0, %n
+  %out_s = slice.view.u8 %dst, 0, %n
+  for %i = 0 .. %n {
+    %b = slice.load.u8 %in_s, %i
+    slice.store.u8 %out_s, %i, %b
+  }
+  ret %n
+}
+"#;
+        let parsed = parse_pcc_mem_ssa_function(src, "slice_copy_u8").unwrap();
+        assert_eq!(parsed.writable_buf_param_names(), vec!["%dst"]);
+        let lean_prog = emit_lean_mem_program(&parsed, 4);
+        assert!(lean_prog.contains(".sliceLoadU8"));
+        assert!(lean_prog.contains(".sliceStoreU8"));
+        assert!(lean_prog.contains(".forLoop"));
+    }
+
+    #[test]
+    fn data_only_v2_note_rejects_tactic_smuggling_legacy_schema_and_oversize() {
+        let valid_note = NoblePccMemProofNote {
+            schema: PCC_MEM_PROOF_SCHEMA.to_string(),
+            fn_name: "resp_sigil_scan".to_string(),
+            text_bytes_hex: "c3".to_string(),
+            text_blake3: hash_pcc_text_bytes(&[0xc3]),
+            ssa_source: "fn resp_sigil_scan(buf.u8 %in, buf %out, %n: i64) -> i64 { ret 0 }"
+                .to_string(),
+            ssa_blake3: hash_pcc_ssa_source(
+                "fn resp_sigil_scan(buf.u8 %in, buf %out, %n: i64) -> i64 { ret 0 }",
+            ),
+            bounded_lengths: vec![0, 1, 2, 4],
+            max_unroll: 8,
+            fuel: 512,
+            writable_buf_params: vec!["%out".to_string()],
+            lean_version: "Lean 4.35.0".to_string(),
+            verified_axioms: vec!["propext".to_string()],
+            proof_cache_key: "0".repeat(64),
+            assurance_tier: PCC_MEM_ASSURANCE_TIER.to_string(),
+            frame_condition_proved: true,
+            btv_proved: true,
+        };
+        let encoded = encode_mem_pcc_note_payload(&valid_note).unwrap();
+        let decoded = parse_mem_pcc_note_payload(&encoded).unwrap();
+        assert_eq!(decoded, valid_note);
+
+        // Craft raw ELF note with smuggled `lean_proof_tactic`
+        let make_raw_note = |json_str: &str| -> Vec<u8> {
+            let owner = b"NOBLE\0";
+            let mut desc = json_str.as_bytes().to_vec();
+            desc.push(0);
+            let mut out = Vec::new();
+            out.extend_from_slice(&(owner.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+            out.extend_from_slice(&PCC_NOTE_TYPE_PROOF.to_le_bytes());
+            out.extend_from_slice(owner);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            out.extend_from_slice(&desc);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            out
+        };
+
+        let smuggled = make_raw_note(
+            r#"{"schema":"noble-pcc-mem-btv/v2","lean_proof_tactic":"sorry","fn_name":"f"}"#,
+        );
+        let err = parse_mem_pcc_note_payload(&smuggled).unwrap_err();
+        assert_eq!(err.code, "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN");
+
+        let legacy = make_raw_note(r#"{"schema":"noble-pcc-mem-btv/v1","fn_name":"f"}"#);
+        let err2 = parse_mem_pcc_note_payload(&legacy).unwrap_err();
+        assert_eq!(err2.code, "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN");
+
+        let unknown_key =
+            make_raw_note(r#"{"schema":"noble-pcc-mem-btv/v2","evil_field":1,"fn_name":"f"}"#);
+        let err3 = parse_mem_pcc_note_payload(&unknown_key).unwrap_err();
+        assert_eq!(err3.code, "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN");
+
+        let huge = vec![0u8; MAX_PCC_NOTE_BYTES + 1];
+        let err4 = parse_mem_pcc_note_payload(&huge).unwrap_err();
+        assert_eq!(err4.code, "E_PCC_NOTE_TOO_LARGE");
+    }
+}

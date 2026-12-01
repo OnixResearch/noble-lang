@@ -115,6 +115,10 @@ pub struct RefinementRecord {
     pub ref_o3_llvm_blake3: String,
     pub impl_o3_llvm_blake3: String,
     pub proof_blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assurance_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcc_proof_cache_key: Option<String>,
     pub record_blake3: String,
 }
 
@@ -134,6 +138,10 @@ struct UnsignedRefinementRecord<'a> {
     ref_o3_llvm_blake3: &'a str,
     impl_o3_llvm_blake3: &'a str,
     proof_blake3: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assurance_tier: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pcc_proof_cache_key: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -174,6 +182,8 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
         ref_o3_llvm_blake3: &rec.ref_o3_llvm_blake3,
         impl_o3_llvm_blake3: &rec.impl_o3_llvm_blake3,
         proof_blake3: &rec.proof_blake3,
+        assurance_tier: rec.assurance_tier.as_deref(),
+        pcc_proof_cache_key: rec.pcc_proof_cache_key.as_deref(),
     };
     let bytes = serde_json::to_vec(&unsigned).unwrap_or_default();
     blake3_domain(REFINEMENT_RECORD_DOMAIN, &bytes)
@@ -317,6 +327,9 @@ pub struct RegisterRefinementArgs {
     pub fn_name: String,
     pub target_cpu: String,
     pub target_triple: String,
+    pub unroll: Option<u32>,
+    pub assurance_tier: Option<String>,
+    pub pcc_proof_cache_key: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -577,17 +590,20 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
     let ref_o3_s = ref_o3.to_string_lossy().into_owned();
     let fast_o3_s = fast_o3.to_string_lossy().into_owned();
 
-    let (r_rc, _r_out, r_err) = run_cmd_capture(
-        &opt_bin,
-        &[
-            "-passes=default<O3>",
-            &mcpu_flag,
-            "-S",
-            &ref_raw_s,
-            "-o",
-            &ref_o3_s,
-        ],
-    )?;
+    let scalar_no_vec = args.unroll.is_some_and(|u| u > 0);
+    let mut ref_opt_args: Vec<&str> = vec!["-passes=default<O3>"];
+    let mut fast_opt_args: Vec<&str> = vec!["-passes=default<O3>"];
+    if scalar_no_vec {
+        ref_opt_args.push("-mattr=-sse,-sse2,-avx");
+        fast_opt_args.push("-mattr=-sse,-sse2,-avx");
+    } else {
+        ref_opt_args.push(&mcpu_flag);
+        fast_opt_args.push(&mcpu_flag);
+    }
+    ref_opt_args.extend(["-S", &ref_raw_s, "-o", &ref_o3_s]);
+    fast_opt_args.extend(["-S", &fast_raw_s, "-o", &fast_o3_s]);
+
+    let (r_rc, _r_out, r_err) = run_cmd_capture(&opt_bin, &ref_opt_args)?;
     if r_rc != 0 {
         return Err(RefinementError::new(
             "E_TOOLCHAIN_FAILED",
@@ -595,17 +611,7 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
         ));
     }
 
-    let (f_rc, _f_out, f_err) = run_cmd_capture(
-        &opt_bin,
-        &[
-            "-passes=default<O3>",
-            &mcpu_flag,
-            "-S",
-            &fast_raw_s,
-            "-o",
-            &fast_o3_s,
-        ],
-    )?;
+    let (f_rc, _f_out, f_err) = run_cmd_capture(&opt_bin, &fast_opt_args)?;
     if f_rc != 0 {
         return Err(RefinementError::new(
             "E_TOOLCHAIN_FAILED",
@@ -618,19 +624,42 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
     let fast_o3_text = std::fs::read_to_string(&fast_o3)
         .map_err(|e| RefinementError::new("E_IO", format!("failed reading fast.o3.ll: {e}")))?;
 
+    // Alive2 v21.0 does not yet translate LLVM 21 `noalias` pointer parameter attributes;
+    // strip `noalias ` only in the Alive2 temp copy when memory buffers are present (buffer
+    // disjointness is separately enforced by Noble's affine checker + `AffineNoAliasSound.lean`).
+    let stripped_noalias =
+        ref_o3_text.contains(" noalias ") || fast_o3_text.contains(" noalias ");
+    let (alive_ref_s, alive_fast_s) = if stripped_noalias {
+        let ref_alive = tmp.path.join("ref.alive.ll");
+        let fast_alive = tmp.path.join("fast.alive.ll");
+        std::fs::write(&ref_alive, ref_o3_text.replace(" noalias ", " "))
+            .map_err(|e| RefinementError::new("E_IO", format!("failed writing ref.alive.ll: {e}")))?;
+        std::fs::write(&fast_alive, fast_o3_text.replace(" noalias ", " "))
+            .map_err(|e| RefinementError::new("E_IO", format!("failed writing fast.alive.ll: {e}")))?;
+        (
+            ref_alive.to_string_lossy().into_owned(),
+            fast_alive.to_string_lossy().into_owned(),
+        )
+    } else {
+        (ref_o3_s.clone(), fast_o3_s.clone())
+    };
+
     // Strict directional refinement check in Alive2:
     // source = ref.o3.ll, target = fast.o3.ll  ==>  proves `fast ⊑ ref`!
     let func_flag = format!("--func={}", args.fn_name);
-    let (alive_rc, alive_stdout, alive_stderr) = run_cmd_capture(
-        &alive_bin,
-        &[
-            DEFAULT_PRECONDITIONS[0],
-            DEFAULT_PRECONDITIONS[1],
-            &func_flag,
-            &ref_o3_s,
-            &fast_o3_s,
-        ],
-    )?;
+    let mut alive_args: Vec<String> = vec![
+        DEFAULT_PRECONDITIONS[0].to_string(),
+        DEFAULT_PRECONDITIONS[1].to_string(),
+    ];
+    if let Some(u) = args.unroll.filter(|&u| u > 0) {
+        alive_args.push(format!("--src-unroll={u}"));
+        alive_args.push(format!("--tgt-unroll={u}"));
+    }
+    alive_args.push(func_flag);
+    alive_args.push(alive_ref_s);
+    alive_args.push(alive_fast_s);
+    let alive_arg_refs: Vec<&str> = alive_args.iter().map(String::as_str).collect();
+    let (alive_rc, alive_stdout, alive_stderr) = run_cmd_capture(&alive_bin, &alive_arg_refs)?;
 
     let summary = extract_alive2_summary(&alive_stdout);
     if !alive2_output_is_sound(alive_rc, &alive_stdout) {
@@ -663,10 +692,17 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
     let ref_o3_llvm_blake3 = blake3_domain("noble-refinement-o3-ir/v1", ref_o3_canon.as_bytes());
     let impl_o3_llvm_blake3 = blake3_domain("noble-refinement-o3-ir/v1", fast_o3_canon.as_bytes());
 
-    let preconditions: Vec<String> = DEFAULT_PRECONDITIONS
+    let mut preconditions: Vec<String> = DEFAULT_PRECONDITIONS
         .iter()
         .map(|s| (*s).to_string())
         .collect();
+    if let Some(u) = args.unroll.filter(|&u| u > 0) {
+        preconditions.push(format!("--src-unroll={u}"));
+        preconditions.push(format!("--tgt-unroll={u}"));
+    }
+    if stripped_noalias {
+        preconditions.push("--noble-affine-noalias-disjoint".to_string());
+    }
 
     let proof_payload = json!({
         "prover": DEFAULT_PROVER,
@@ -681,6 +717,8 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
         "preconditions": preconditions,
         "ref_o3_llvm_blake3": ref_o3_llvm_blake3,
         "impl_o3_llvm_blake3": impl_o3_llvm_blake3,
+        "assurance_tier": args.assurance_tier,
+        "pcc_proof_cache_key": args.pcc_proof_cache_key,
         "alive2_stdout": alive_stdout,
     });
     let proof_bytes = serde_json::to_vec(&proof_payload).unwrap_or_default();
@@ -701,6 +739,8 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
         ref_o3_llvm_blake3,
         impl_o3_llvm_blake3,
         proof_blake3,
+        assurance_tier: args.assurance_tier.clone(),
+        pcc_proof_cache_key: args.pcc_proof_cache_key.clone(),
         record_blake3: String::new(),
     };
     record.record_blake3 = compute_record_blake3(&record);
@@ -1393,6 +1433,8 @@ mod tests {
             ref_o3_llvm_blake3: "11".repeat(32),
             impl_o3_llvm_blake3: "22".repeat(32),
             proof_blake3: "33".repeat(32),
+            assurance_tier: None,
+            pcc_proof_cache_key: None,
             record_blake3: String::new(),
         };
         rec.record_blake3 = compute_record_blake3(&rec);

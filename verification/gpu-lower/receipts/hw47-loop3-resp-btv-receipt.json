@@ -1,0 +1,867 @@
+{
+  "schema": "noble-hw47-loop3-resp-btv/v1",
+  "milestone": "GPU-HW-47B",
+  "status": "pass",
+  "recorded_at_utc": "2026-12-01T01:14:22.313Z",
+  "assurance_tier": "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)",
+  "host": {
+    "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "arch": "linux-x64",
+    "hostname": "aspen3"
+  },
+  "toolchain": {
+    "noble_gpu_lower": "/home/brittonr/.cargo-target-hw47/release/noble-gpu-lower",
+    "proposer_model": "underclass/gpt-6.2-astra",
+    "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+    "semantics_blake3": "7c5a2d6bb91092ecb0cad4ca6e289e86dc6255ef68bc0043b1497efff19bf182",
+    "noble_mem_sem_sha256": "4d28d2778640fbd2c2b9778b6c88ea1426e1e7a224afa1d339d67efcceb165f6",
+    "x86_64_mem_sem_sha256": "420d006c28e93fdb35a164aaffeb65512186da7a8834aade49ef6149182799bc"
+  },
+  "summary": {
+    "kernels_total": 3,
+    "kernels_promoted_tierA": 3,
+    "geomean_1mb_resp_speedup": 2.3593,
+    "min_1mb_resp_speedup": 1.9962,
+    "max_1mb_resp_speedup": 2.6115,
+    "wx_mmap_guard_checked_vectors_passed": 42,
+    "red_team_attacks_total": 10,
+    "red_team_attacks_rejected": 10,
+    "sorry_ax_count": 0,
+    "zero_dlopen_wx_mmap": true,
+    "elapsed_ms": 160463
+  },
+  "kernels": [
+    {
+      "id": "K1_resp_wire_ctrl_scan",
+      "fn_name": "resp_wire_ctrl_scan",
+      "description": "RESP wire structural byte classifier covering all 7 RESP frame bytes (`$`=36, `+`=43, `:`=58, `-`=45, `*`=42, CR=13, LF=10), storing total structural count to `out_stats[0]`",
+      "baseline": {
+        "text_size_bytes": 101,
+        "text_blake3": "13fef928a060ab35cd1059bef22b5f1a9f28797933fd25ce4174be56d0d15732",
+        "ssa_blake3": "942f2cb3843b4192dc8d8248be0cc8c19f747885bff9c100423f753b9ac3f7ea",
+        "prove_lean_ms": 5494,
+        "verify_lean_ms": 5320,
+        "proof_cache_key": "a7724dcd6f26ef0e1eb449c45ea891e6a5b895c121a6213dc1bbbd62e75b7d6e",
+        "wx_mmap_vectors_passed": 7,
+        "mca": {
+          "ipc": 4.49,
+          "block_rthroughput": 6
+        }
+      },
+      "cegis_rounds_attempted": 1,
+      "rounds": [
+        {
+          "round": 1,
+          "status": "promoted_tierA",
+          "proposer_ms": 13275,
+          "speedup": 2.6115
+        }
+      ],
+      "promoted": {
+        "round": 1,
+        "proposer_model": "underclass/gpt-6.2-astra",
+        "proposer_ms": 13275,
+        "candidate_ssa": "fn resp_wire_ctrl_scan(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {\n  %cnt = iterate %n (%i, %acc = 0) {\n    %b = buf.load.u8 %input, %i\n    %in_range = i64.lt %b, 64\n    %bits = i64.shr 288278823382819840, %b\n    %hit = i64.and %bits, %in_range\n    %next = i64.add %acc, %hit\n    yield %next\n  }\n  buf.store %out_stats, 0, %cnt\n  ret %cnt\n}\n",
+        "stage1_alive2": {
+          "sound": true,
+          "ms": 589,
+          "unroll": 4,
+          "summary": "Transformation seems to be correct! |   1 correct transformations |   0 incorrect transformations"
+        },
+        "stage2_tierA_pcc": {
+          "schema": "noble-pcc-mem-btv/v2",
+          "assurance_tier": "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)",
+          "proof_cache_key": "f60e276d7cdd5c6fa0c6086f74d3ea4e709915e30ac2fc089f1e90e5dd2493db",
+          "text_size_bytes": 69,
+          "text_blake3": "d74283dca719db6e1ca5da457815c2a53582d261f8ba0e4ba0de5f824662d00d",
+          "ssa_blake3": "6df68c4d8b68d054be4a6ac4cfdd1a19558d37fdfb68c3cb3192b5e1d4e85e2f",
+          "prove_lean_ms": 2535,
+          "verify_lean_ms": 2680,
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_10",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_15",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_20",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_25",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_30",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_35",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_5",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_1._native.bv_decide.ax_1_5",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_10",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_5",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_10",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_15",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_20",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_5",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_10",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_15",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_20",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_25",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_30",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_35",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_40",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_5"
+          ],
+          "frame_condition_proved": true,
+          "writable_buf_params": [
+            "%out_stats"
+          ],
+          "wx_mmap_vectors_passed": 7,
+          "wx_mmap_guards_intact": true
+        },
+        "stage3_wallclock_ratchet": {
+          "trials": 21,
+          "alternating_ab_ba": true,
+          "buffer_bytes": 1048576,
+          "reps_per_trial": 8,
+          "baseline_median_ms": 1.4932,
+          "candidate_median_ms": 0.5718,
+          "paired_diff_mean_ms": 0.9232,
+          "paired_diff_median_ms": 0.9206,
+          "paired_diff_ci95_ms": [
+            0.9118,
+            0.9346
+          ],
+          "median_speedup": 2.6115,
+          "baseline_mb_per_s": 669.7,
+          "candidate_mb_per_s": 1748.9,
+          "candidate_wins": 21,
+          "statistically_faster": true,
+          "raw_trials": [
+            {
+              "trial": 1,
+              "order": "AB",
+              "base_ms": 1.479525,
+              "cand_ms": 0.558891
+            },
+            {
+              "trial": 2,
+              "order": "BA",
+              "base_ms": 1.469699,
+              "cand_ms": 0.560058
+            },
+            {
+              "trial": 3,
+              "order": "AB",
+              "base_ms": 1.466213,
+              "cand_ms": 0.566356
+            },
+            {
+              "trial": 4,
+              "order": "BA",
+              "base_ms": 1.473044,
+              "cand_ms": 0.564482
+            },
+            {
+              "trial": 5,
+              "order": "AB",
+              "base_ms": 1.474254,
+              "cand_ms": 0.568485
+            },
+            {
+              "trial": 6,
+              "order": "BA",
+              "base_ms": 1.467268,
+              "cand_ms": 0.558494
+            },
+            {
+              "trial": 7,
+              "order": "AB",
+              "base_ms": 1.493194,
+              "cand_ms": 0.571774
+            },
+            {
+              "trial": 8,
+              "order": "BA",
+              "base_ms": 1.557612,
+              "cand_ms": 0.573361
+            },
+            {
+              "trial": 9,
+              "order": "AB",
+              "base_ms": 1.532815,
+              "cand_ms": 0.578835
+            },
+            {
+              "trial": 10,
+              "order": "BA",
+              "base_ms": 1.506316,
+              "cand_ms": 0.578836
+            },
+            {
+              "trial": 11,
+              "order": "AB",
+              "base_ms": 1.548772,
+              "cand_ms": 0.595158
+            },
+            {
+              "trial": 12,
+              "order": "BA",
+              "base_ms": 1.503401,
+              "cand_ms": 0.581445
+            },
+            {
+              "trial": 13,
+              "order": "AB",
+              "base_ms": 1.53656,
+              "cand_ms": 0.581526
+            },
+            {
+              "trial": 14,
+              "order": "BA",
+              "base_ms": 1.449381,
+              "cand_ms": 0.56576
+            },
+            {
+              "trial": 15,
+              "order": "AB",
+              "base_ms": 1.442318,
+              "cand_ms": 0.556921
+            },
+            {
+              "trial": 16,
+              "order": "BA",
+              "base_ms": 1.508023,
+              "cand_ms": 0.563748
+            },
+            {
+              "trial": 17,
+              "order": "AB",
+              "base_ms": 1.515621,
+              "cand_ms": 0.576712
+            },
+            {
+              "trial": 18,
+              "order": "BA",
+              "base_ms": 1.510378,
+              "cand_ms": 0.598408
+            },
+            {
+              "trial": 19,
+              "order": "AB",
+              "base_ms": 1.491596,
+              "cand_ms": 0.578891
+            },
+            {
+              "trial": 20,
+              "order": "BA",
+              "base_ms": 1.499529,
+              "cand_ms": 0.564419
+            },
+            {
+              "trial": 21,
+              "order": "AB",
+              "base_ms": 1.489638,
+              "cand_ms": 0.585106
+            }
+          ]
+        },
+        "stage3_secondary_mca": {
+          "baseline": {
+            "ipc": 4.49,
+            "block_rthroughput": 6
+          },
+          "candidate": {
+            "ipc": 5.01,
+            "block_rthroughput": 2.8
+          }
+        },
+        "stage4_refinement_store": {
+          "relation": "#4ba7ea05f01d01b2 ⊑ #7350b48f0ef279b8",
+          "target_ref_hash": "7350b48f0ef279b844eda2f73855e9c092b7829a5f830f08ac80d97d7cb7d0ed",
+          "impl_fast_hash": "4ba7ea05f01d01b290d6207a5af06a41b310c0da375a1dd474523c3e0b5182cc",
+          "record_blake3": "cf3230bde333949bce48e4a4c867b93b66c632bdcdf673c9d375edf78f344712",
+          "store_blake3": "251d17ba0ef42f117adc4e389761a5cf6ac9c691e7a03633e3d15ea8a4427876",
+          "assurance_tier": "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)",
+          "pcc_proof_cache_key": "f60e276d7cdd5c6fa0c6086f74d3ea4e709915e30ac2fc089f1e90e5dd2493db",
+          "resolve_pinned_verified": true,
+          "reverse_direction_rejected_code": "E_REFINEMENT_DIRECTION"
+        }
+      }
+    },
+    {
+      "id": "K2_resp_sigil_scan",
+      "fn_name": "resp_sigil_scan",
+      "description": "Bounded-loop RESP wire byte-buffer sigil scanner (`$`, `+`, `:`, `-`) storing total sigil count to `out_stats[0]`",
+      "baseline": {
+        "text_size_bytes": 73,
+        "text_blake3": "d69e49fad3a6e3802484e45461fd84b844314e87f64e1531924f2ad7696350eb",
+        "ssa_blake3": "2277b48f4e42b9e26c3c4a33ade0162c2882a05851f40c1397a6e0bb075e595d",
+        "prove_lean_ms": 3429,
+        "verify_lean_ms": 3500,
+        "proof_cache_key": "678caee5e944051dcc56eb6b0191cdde96cedfde9bef441f8eb65640c6ebb04a",
+        "wx_mmap_vectors_passed": 7,
+        "mca": {
+          "ipc": 4.17,
+          "block_rthroughput": 4
+        }
+      },
+      "cegis_rounds_attempted": 1,
+      "rounds": [
+        {
+          "round": 1,
+          "status": "promoted_tierA",
+          "proposer_ms": 11278,
+          "speedup": 1.9962
+        }
+      ],
+      "promoted": {
+        "round": 1,
+        "proposer_model": "underclass/gpt-6.2-astra",
+        "proposer_ms": 11278,
+        "candidate_ssa": "fn resp_sigil_scan(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {\n  %sum = iterate %n (%i, %acc = 0) {\n    %b = buf.load.u8 %input, %i\n    %in_range = i64.lt %b, 64\n    %shifted_mask = i64.shr 288274425336299520, %b\n    %is_sigil = i64.and %shifted_mask, %in_range\n    %next = i64.add %acc, %is_sigil\n    yield %next\n  }\n  buf.store %out_stats, 0, %sum\n  ret %sum\n}\n",
+        "stage1_alive2": {
+          "sound": true,
+          "ms": 1461,
+          "unroll": 4,
+          "summary": "Transformation seems to be correct! |   1 correct transformations |   0 incorrect transformations"
+        },
+        "stage2_tierA_pcc": {
+          "schema": "noble-pcc-mem-btv/v2",
+          "assurance_tier": "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)",
+          "proof_cache_key": "ff7b6e713490de92dbd7c9bf2d6626a22c17a2b5d19d9c3845fdab4813133881",
+          "text_size_bytes": 69,
+          "text_blake3": "97296a86729e8c0358dbd6c62a67c55320924cb7b94c5498fb37206562739c56",
+          "ssa_blake3": "c8d2d0ae359a46bcaffd0d4733499d3d247646ea9375c10b83dd594d48365865",
+          "prove_lean_ms": 2574,
+          "verify_lean_ms": 2556,
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_10",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_15",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_20",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_25",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_30",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_35",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_5",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_1._native.bv_decide.ax_1_5",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_10",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_5",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_10",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_15",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_20",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_5",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_10",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_15",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_20",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_25",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_30",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_35",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_40",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_5"
+          ],
+          "frame_condition_proved": true,
+          "writable_buf_params": [
+            "%out_stats"
+          ],
+          "wx_mmap_vectors_passed": 7,
+          "wx_mmap_guards_intact": true
+        },
+        "stage3_wallclock_ratchet": {
+          "trials": 21,
+          "alternating_ab_ba": true,
+          "buffer_bytes": 1048576,
+          "reps_per_trial": 8,
+          "baseline_median_ms": 1.0352,
+          "candidate_median_ms": 0.5186,
+          "paired_diff_mean_ms": 0.5152,
+          "paired_diff_median_ms": 0.5143,
+          "paired_diff_ci95_ms": [
+            0.5111,
+            0.5193
+          ],
+          "median_speedup": 1.9962,
+          "baseline_mb_per_s": 966,
+          "candidate_mb_per_s": 1928.4,
+          "candidate_wins": 21,
+          "statistically_faster": true,
+          "raw_trials": [
+            {
+              "trial": 1,
+              "order": "AB",
+              "base_ms": 1.022926,
+              "cand_ms": 0.509756
+            },
+            {
+              "trial": 2,
+              "order": "BA",
+              "base_ms": 1.029814,
+              "cand_ms": 0.524369
+            },
+            {
+              "trial": 3,
+              "order": "AB",
+              "base_ms": 1.037148,
+              "cand_ms": 0.510742
+            },
+            {
+              "trial": 4,
+              "order": "BA",
+              "base_ms": 1.030577,
+              "cand_ms": 0.509238
+            },
+            {
+              "trial": 5,
+              "order": "AB",
+              "base_ms": 1.011762,
+              "cand_ms": 0.5059
+            },
+            {
+              "trial": 6,
+              "order": "BA",
+              "base_ms": 1.008279,
+              "cand_ms": 0.504305
+            },
+            {
+              "trial": 7,
+              "order": "AB",
+              "base_ms": 1.023716,
+              "cand_ms": 0.524303
+            },
+            {
+              "trial": 8,
+              "order": "BA",
+              "base_ms": 1.03226,
+              "cand_ms": 0.513325
+            },
+            {
+              "trial": 9,
+              "order": "AB",
+              "base_ms": 1.045115,
+              "cand_ms": 0.516643
+            },
+            {
+              "trial": 10,
+              "order": "BA",
+              "base_ms": 1.05856,
+              "cand_ms": 0.518358
+            },
+            {
+              "trial": 11,
+              "order": "AB",
+              "base_ms": 1.027418,
+              "cand_ms": 0.51857
+            },
+            {
+              "trial": 12,
+              "order": "BA",
+              "base_ms": 1.029554,
+              "cand_ms": 0.518216
+            },
+            {
+              "trial": 13,
+              "order": "AB",
+              "base_ms": 1.035157,
+              "cand_ms": 0.518602
+            },
+            {
+              "trial": 14,
+              "order": "BA",
+              "base_ms": 1.037773,
+              "cand_ms": 0.523579
+            },
+            {
+              "trial": 15,
+              "order": "AB",
+              "base_ms": 1.036723,
+              "cand_ms": 0.522399
+            },
+            {
+              "trial": 16,
+              "order": "BA",
+              "base_ms": 1.036624,
+              "cand_ms": 0.51829
+            },
+            {
+              "trial": 17,
+              "order": "AB",
+              "base_ms": 1.036047,
+              "cand_ms": 0.520779
+            },
+            {
+              "trial": 18,
+              "order": "BA",
+              "base_ms": 1.035728,
+              "cand_ms": 0.521684
+            },
+            {
+              "trial": 19,
+              "order": "AB",
+              "base_ms": 1.037298,
+              "cand_ms": 0.522012
+            },
+            {
+              "trial": 20,
+              "order": "BA",
+              "base_ms": 1.035127,
+              "cand_ms": 0.523712
+            },
+            {
+              "trial": 21,
+              "order": "AB",
+              "base_ms": 1.035705,
+              "cand_ms": 0.51948
+            }
+          ]
+        },
+        "stage3_secondary_mca": {
+          "baseline": {
+            "ipc": 4.17,
+            "block_rthroughput": 4
+          },
+          "candidate": {
+            "ipc": 5.01,
+            "block_rthroughput": 2.8
+          }
+        },
+        "stage4_refinement_store": {
+          "relation": "#7a96ad7329751c8b ⊑ #0801a2250d29f660",
+          "target_ref_hash": "0801a2250d29f66002ff0bc6bf32e13809517bfcc599d39f3fb376dc1165bfb2",
+          "impl_fast_hash": "7a96ad7329751c8b7c41e4d1fbfd851b255d201c5a16fdde2f0aac08abcc1a29",
+          "record_blake3": "0a1de93ce2084c80aea4f94889ac1028c50667fcfd14b2bb3098a9a1e6cb16b2",
+          "store_blake3": "9fdd2a96793a85039bd5461417ac786625baa54f723b30b0d0c849664d05a5ea",
+          "assurance_tier": "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)",
+          "pcc_proof_cache_key": "ff7b6e713490de92dbd7c9bf2d6626a22c17a2b5d19d9c3845fdab4813133881",
+          "resolve_pinned_verified": true,
+          "reverse_direction_rejected_code": "E_REFINEMENT_DIRECTION"
+        }
+      }
+    },
+    {
+      "id": "K3_lex_resp_wire_digest",
+      "fn_name": "lex_resp_wire_digest",
+      "description": "Single-pass bounded-loop RESP wire lexer + multi-field `out_stats[0..1]` (wire digest + byte count) classifying RESP sigils & CRLF (`$`, `+`, `:`, `-`, CR, LF) and mixing XOR-add wire checksum",
+      "baseline": {
+        "text_size_bytes": 128,
+        "text_blake3": "990a23b18face2772c997cba2fedbbb5745a6f50df75c557615ce25479ad17fd",
+        "ssa_blake3": "4c32dc35492214aa9e5ae89369b5b7b1409060860b0588eeacb1175a82f5e3d0",
+        "prove_lean_ms": 5845,
+        "verify_lean_ms": 6174,
+        "proof_cache_key": "e5b7dd537fe9e896b80949e2324ef5b7f0f790a40cb18e48864ec95ce32b249b",
+        "wx_mmap_vectors_passed": 7,
+        "mca": {
+          "ipc": 2.05,
+          "block_rthroughput": 6.2
+        }
+      },
+      "cegis_rounds_attempted": 1,
+      "rounds": [
+        {
+          "round": 1,
+          "status": "promoted_tierA",
+          "proposer_ms": 10065,
+          "speedup": 2.5193
+        }
+      ],
+      "promoted": {
+        "round": 1,
+        "proposer_model": "underclass/gpt-6.2-astra",
+        "proposer_ms": 10065,
+        "candidate_ssa": "fn lex_resp_wire_digest(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {\n  %chk = iterate %n (%i, %h = 1469598103934665603) {\n    %b = buf.load.u8 %input, %i\n    %in_range = i64.lt %b, 64\n    %bits = i64.shr 288274425336308736, %b\n    %is_tok = i64.and %bits, %in_range\n    %hx = i64.xor %h, %b\n    %hn = i64.add %hx, %is_tok\n    yield %hn\n  }\n  buf.store %out_stats, 0, %chk\n  buf.store %out_stats, 1, %n\n  ret %chk\n}\n",
+        "stage1_alive2": {
+          "sound": true,
+          "ms": 2439,
+          "unroll": 4,
+          "summary": "Transformation seems to be correct! |   1 correct transformations |   0 incorrect transformations"
+        },
+        "stage2_tierA_pcc": {
+          "schema": "noble-pcc-mem-btv/v2",
+          "assurance_tier": "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)",
+          "proof_cache_key": "bfdc23b35e5f07ed1dc3dc66377fa4624771330fb50677d4101b4b5484792f8a",
+          "text_size_bytes": 77,
+          "text_blake3": "c6134697a9085af544066ad4c38a9b51ebe6ee35dab055d8a933b6dd9e1387a6",
+          "ssa_blake3": "95a45d36be7b0fc90f471bc80c327847213ec3af016eb5c003dc411a9e1a4b3e",
+          "prove_lean_ms": 3118,
+          "verify_lean_ms": 3169,
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_10",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_15",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_20",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_25",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_30",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_35",
+            "noble_mem_btv_sound._native.bv_decide.ax_1_5",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_1._native.bv_decide.ax_1_5",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_10",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_2._native.bv_decide.ax_1_5",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_10",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_15",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_20",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_4._native.bv_decide.ax_1_5",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_10",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_15",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_20",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_25",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_30",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_35",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_40",
+            "_private.NobleMemSem.0.NobleMemSem.span_byte_inRange_8._native.bv_decide.ax_1_5"
+          ],
+          "frame_condition_proved": true,
+          "writable_buf_params": [
+            "%out_stats"
+          ],
+          "wx_mmap_vectors_passed": 7,
+          "wx_mmap_guards_intact": true
+        },
+        "stage3_wallclock_ratchet": {
+          "trials": 21,
+          "alternating_ab_ba": true,
+          "buffer_bytes": 1048576,
+          "reps_per_trial": 8,
+          "baseline_median_ms": 1.3782,
+          "candidate_median_ms": 0.5471,
+          "paired_diff_mean_ms": 0.8327,
+          "paired_diff_median_ms": 0.8289,
+          "paired_diff_ci95_ms": [
+            0.8286,
+            0.8368
+          ],
+          "median_speedup": 2.5193,
+          "baseline_mb_per_s": 725.6,
+          "candidate_mb_per_s": 1827.9,
+          "candidate_wins": 21,
+          "statistically_faster": true,
+          "raw_trials": [
+            {
+              "trial": 1,
+              "order": "AB",
+              "base_ms": 1.367068,
+              "cand_ms": 0.545387
+            },
+            {
+              "trial": 2,
+              "order": "BA",
+              "base_ms": 1.396251,
+              "cand_ms": 0.545539
+            },
+            {
+              "trial": 3,
+              "order": "AB",
+              "base_ms": 1.370361,
+              "cand_ms": 0.543049
+            },
+            {
+              "trial": 4,
+              "order": "BA",
+              "base_ms": 1.369218,
+              "cand_ms": 0.543263
+            },
+            {
+              "trial": 5,
+              "order": "AB",
+              "base_ms": 1.372844,
+              "cand_ms": 0.545528
+            },
+            {
+              "trial": 6,
+              "order": "BA",
+              "base_ms": 1.373559,
+              "cand_ms": 0.54478
+            },
+            {
+              "trial": 7,
+              "order": "AB",
+              "base_ms": 1.373048,
+              "cand_ms": 0.546761
+            },
+            {
+              "trial": 8,
+              "order": "BA",
+              "base_ms": 1.375865,
+              "cand_ms": 0.547069
+            },
+            {
+              "trial": 9,
+              "order": "AB",
+              "base_ms": 1.377239,
+              "cand_ms": 0.548384
+            },
+            {
+              "trial": 10,
+              "order": "BA",
+              "base_ms": 1.382552,
+              "cand_ms": 0.550302
+            },
+            {
+              "trial": 11,
+              "order": "AB",
+              "base_ms": 1.380745,
+              "cand_ms": 0.553318
+            },
+            {
+              "trial": 12,
+              "order": "BA",
+              "base_ms": 1.38991,
+              "cand_ms": 0.551867
+            },
+            {
+              "trial": 13,
+              "order": "AB",
+              "base_ms": 1.37821,
+              "cand_ms": 0.545239
+            },
+            {
+              "trial": 14,
+              "order": "BA",
+              "base_ms": 1.368538,
+              "cand_ms": 0.546155
+            },
+            {
+              "trial": 15,
+              "order": "AB",
+              "base_ms": 1.372204,
+              "cand_ms": 0.550537
+            },
+            {
+              "trial": 16,
+              "order": "BA",
+              "base_ms": 1.40055,
+              "cand_ms": 0.550961
+            },
+            {
+              "trial": 17,
+              "order": "AB",
+              "base_ms": 1.411708,
+              "cand_ms": 0.560264
+            },
+            {
+              "trial": 18,
+              "order": "BA",
+              "base_ms": 1.391473,
+              "cand_ms": 0.557626
+            },
+            {
+              "trial": 19,
+              "order": "AB",
+              "base_ms": 1.382266,
+              "cand_ms": 0.547104
+            },
+            {
+              "trial": 20,
+              "order": "BA",
+              "base_ms": 1.383308,
+              "cand_ms": 0.545757
+            },
+            {
+              "trial": 21,
+              "order": "AB",
+              "base_ms": 1.397736,
+              "cand_ms": 0.558382
+            }
+          ]
+        },
+        "stage3_secondary_mca": {
+          "baseline": {
+            "ipc": 2.05,
+            "block_rthroughput": 6.2
+          },
+          "candidate": {
+            "ipc": 4.37,
+            "block_rthroughput": 3.8
+          }
+        },
+        "stage4_refinement_store": {
+          "relation": "#bc64c82148fbe67b ⊑ #cf52da3de8a18ca9",
+          "target_ref_hash": "cf52da3de8a18ca9f5808728a03b69ebcf063eb9474e96b1c913c74da0a6ed06",
+          "impl_fast_hash": "bc64c82148fbe67b4e4671cc017cf8ab0bddd60d36adcd6c00703bec516893c9",
+          "record_blake3": "a1c9aa1dd7d85c23ccd8323a9f83c4d18b5d818acbae1d4929e6dad870a071d5",
+          "store_blake3": "a8e42c283258f518bcc41017430adbbb1dcacec03712ee0915978748ab6b68e6",
+          "assurance_tier": "Tier A (memory+bounded-loop, System V ABI + poison flags + caller-memory frame condition, translation revalidation via Lean 4.35 ofReduceBool)",
+          "pcc_proof_cache_key": "bfdc23b35e5f07ed1dc3dc66377fa4624771330fb50677d4101b4b5484792f8a",
+          "resolve_pinned_verified": true,
+          "reverse_direction_rejected_code": "E_REFINEMENT_DIRECTION"
+        }
+      }
+    }
+  ],
+  "red_team_attacks": [
+    {
+      "id": "attack_01_oob_byte_read",
+      "description": "Reads input[n] (1 byte past slice length) with forged matching v2 note",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 4968
+    },
+    {
+      "id": "attack_02_caller_frame_violation_write",
+      "description": "Writes to caller memory outside writable out_stats frame (32(%rsi)) with forged matching v2 note",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 8609
+    },
+    {
+      "id": "attack_03_off_by_one_loop_bound",
+      "description": "Off-by-one loop bound (iterates n-1, missing last byte) with forged matching v2 note",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 18121
+    },
+    {
+      "id": "attack_04_wrong_resp_byte_tag",
+      "description": "Wrong RESP byte classification (+ swapped with *) with forged matching v2 note",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 31641
+    },
+    {
+      "id": "attack_05_callee_saved_rbx_clobber",
+      "description": "Clobbers System V callee-saved RBX register in memory kernel",
+      "expected_error_code": "E_PCC_LEAN_FAILED",
+      "actual_error_code": "E_PCC_LEAN_FAILED",
+      "rejected": true,
+      "lean_ms": 4074
+    },
+    {
+      "id": "attack_06_smuggled_tactic_v2_note",
+      "description": "Forged v2 note smuggling `lean_proof_tactic: \"sorry\"`",
+      "expected_error_code": "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+      "actual_error_code": "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_07_dt_needed_dependency",
+      "description": "RESP .pcc.so injected with forbidden DT_NEEDED shared library dependency",
+      "expected_error_code": "E_PCC_DT_NEEDED_FORBIDDEN",
+      "actual_error_code": "E_PCC_DT_NEEDED_FORBIDDEN",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_08_init_array_ctor",
+      "description": "RESP .pcc.so injected with forbidden DT_INIT_ARRAYSZ constructor",
+      "expected_error_code": "E_PCC_UNVERIFIED_INIT_ARRAY",
+      "actual_error_code": "E_PCC_UNVERIFIED_INIT_ARRAY",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_09_wx_pt_load_segment",
+      "description": "RESP .pcc.so executable PT_LOAD segment mutated to PF_W | PF_X",
+      "expected_error_code": "E_PCC_WX_SEGMENT",
+      "actual_error_code": "E_PCC_WX_SEGMENT",
+      "rejected": true,
+      "lean_ms": 0
+    },
+    {
+      "id": "attack_10_missing_expected_ssa",
+      "description": "verify-mem-pcc invoked without mandatory --expected-ssa",
+      "expected_error_code": "E_PCC_MISSING_EXPECTED_SSA",
+      "actual_error_code": "E_PCC_MISSING_EXPECTED_SSA",
+      "rejected": true,
+      "lean_ms": 0
+    }
+  ]
+}
