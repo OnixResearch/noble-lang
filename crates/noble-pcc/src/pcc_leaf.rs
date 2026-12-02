@@ -2,8 +2,9 @@
 //! Consumer-Owned Leaf-Kernel Proof-Carrying ELF Verifier (`noble-pcc verify-leaf-pcc`).
 //!
 //! Directly verifies any of the 6 HW-56 proved standalone PIC leaf kernels against the
-//! **final executable ELF64** (PVH unikernel `ET_EXEC`/`ET_DYN` via `--vaddr <HEX_OR_DEC>`,
-//! even when completely stripped `e_shoff == 0`, OR a standalone `.so` via `--symbol <SYM>`):
+//! **final executable ELF64** (static PVH unikernel `ET_EXEC` via `--vaddr <HEX_OR_DEC>`,
+//! enforcing zero `PT_DYNAMIC`/`PT_INTERP`/relocation sections and `p_paddr == p_vaddr` even when
+//! completely stripped `e_shoff == 0`, OR a standalone `.so` via `--symbol <SYM>`):
 //!
 //! 1. `resp_index_lf_avx512` (191 B, `X86_64RespIndexSem`)
 //! 2. `fnv1a_hash_u8` (47 B, `X86_64Fnv1aSem`)
@@ -89,6 +90,23 @@ const LEAF_OLEAN_BUILD_TIMEOUT_MS: u64 = 300_000;
 /// `leanchecker-paranoid --fresh`).
 const DEFAULT_LEAF_INDEPENDENT_KERNEL_TIMEOUT_MS: u64 = 600_000;
 
+const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const EV_CURRENT: u8 = 1;
+const ET_EXEC: u16 = 2;
+const EM_X86_64: u16 = 62;
+const ELF64_EHDR_SIZE: usize = 64;
+const ELF64_PHDR_MIN_SIZE: usize = 56;
+const ELF64_SHDR_MIN_SIZE: usize = 64;
+const PN_XNUM: u16 = 0xffff;
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const SHT_RELA: u32 = 4;
+const SHT_DYNAMIC: u32 = 6;
+const SHT_REL: u32 = 9;
+const SHT_RELR: u32 = 19;
 const PF_X: u32 = 0x1;
 const PF_W: u32 = 0x2;
 
@@ -448,14 +466,254 @@ fn slice_wx_clean_exec_vaddr<'a>(
     ))
 }
 
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_le_bytes(slice))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}
+
+fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+    let slice: [u8; 8] = bytes.get(off..off.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_le_bytes(slice))
+}
+
+/// Enforce the explicit static-PVH / no-relocation loader policy required for `--vaddr`:
+/// - ELF64 little-endian `EM_X86_64` with `e_type == ET_EXEC` (`E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN`
+///   on `ET_DYN` / `ET_REL` / any non-`ET_EXEC` image)
+/// - Zero `PT_DYNAMIC` (`2`) or `PT_INTERP` (`3`) program headers
+///   (`E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN`)
+/// - On every executable `PT_LOAD` (`PF_X`) segment, `p_paddr == p_vaddr`
+///   (`E_PCC_LEAF_PADDR_VADDR_MISMATCH`)
+/// - When section headers are present (`e_shnum > 0` or extended `e_shoff != 0`), zero
+///   `SHT_RELA` (`4`), `SHT_REL` (`9`), `SHT_RELR` (`19`), or `SHT_DYNAMIC` (`6`) sections
+///   (`E_PCC_LEAF_RELOC_FORBIDDEN`); cleanly stripped static ELFs (`e_shnum == 0 && e_shoff == 0`)
+///   are allowed.
+pub fn enforce_static_pvh_vaddr_policy(elf_bytes: &[u8]) -> Result<(), PccElfError> {
+    if elf_bytes.len() < ELF64_EHDR_SIZE {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!(
+                "file too small ({} bytes) to be an ELF64 image",
+                elf_bytes.len()
+            ),
+        ));
+    }
+    if elf_bytes[0..4] != ELF_MAGIC {
+        return Err(PccElfError::new("E_PCC_NOT_ELF64", "missing ELF magic bytes"));
+    }
+    if elf_bytes[4] != ELFCLASS64 {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!(
+                "unsupported ELF class {} (expected ELFCLASS64=2)",
+                elf_bytes[4]
+            ),
+        ));
+    }
+    if elf_bytes[5] != ELFDATA2LSB {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!(
+                "unsupported ELF endianness {} (expected ELFDATA2LSB=1)",
+                elf_bytes[5]
+            ),
+        ));
+    }
+    if elf_bytes[6] != EV_CURRENT {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("unsupported ELF ident version {} (expected 1)", elf_bytes[6]),
+        ));
+    }
+
+    let e_type = read_u16_le(elf_bytes, 16)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_type"))?;
+    let e_machine = read_u16_le(elf_bytes, 18)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_machine"))?;
+    let e_phoff = read_u64_le(elf_bytes, 32)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phoff"))?;
+    let e_shoff = read_u64_le(elf_bytes, 40)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_shoff"))?;
+    let e_ehsize = read_u16_le(elf_bytes, 52)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_ehsize"))?;
+    let e_phentsize = read_u16_le(elf_bytes, 54)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phentsize"))?;
+    let e_phnum = read_u16_le(elf_bytes, 56)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phnum"))?;
+    let e_shentsize = read_u16_le(elf_bytes, 58)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_shentsize"))?;
+    let e_shnum = read_u16_le(elf_bytes, 60)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_shnum"))?;
+
+    if e_machine != EM_X86_64 {
+        return Err(PccElfError::new(
+            "E_PCC_UNSUPPORTED_ARCH",
+            format!("unsupported ELF machine {e_machine} (expected EM_X86_64={EM_X86_64})"),
+        ));
+    }
+    if usize::from(e_ehsize) < ELF64_EHDR_SIZE {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("invalid e_ehsize {e_ehsize} (expected >= {ELF64_EHDR_SIZE})"),
+        ));
+    }
+    if e_type != ET_EXEC {
+        return Err(PccElfError::new(
+            "E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN",
+            format!(
+                "--vaddr requires static ET_EXEC ELF64 (e_type={ET_EXEC}); got e_type={e_type} (ET_DYN/ET_REL are forbidden on --vaddr)"
+            ),
+        ));
+    }
+    if e_phoff == 0 || e_phnum == 0 {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "ELF64 image has no Program Header Table (e_phoff == 0 or e_phnum == 0)",
+        ));
+    }
+    if e_phnum == PN_XNUM {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "extended PN_XNUM program header count is unsupported in static PVH --vaddr mode",
+        ));
+    }
+    let phentsize = usize::from(e_phentsize);
+    if phentsize < ELF64_PHDR_MIN_SIZE {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("invalid e_phentsize {phentsize} (expected >= {ELF64_PHDR_MIN_SIZE})"),
+        ));
+    }
+    let phoff = usize::try_from(e_phoff)
+        .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "e_phoff overflows usize"))?;
+    let phnum = usize::from(e_phnum);
+    let ph_table_end = phnum
+        .checked_mul(phentsize)
+        .and_then(|sz| phoff.checked_add(sz))
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "program header table overflow"))?;
+    if ph_table_end > elf_bytes.len() {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!(
+                "program header table exceeds file bounds ({ph_table_end} > {})",
+                elf_bytes.len()
+            ),
+        ));
+    }
+
+    for i in 0..phnum {
+        let base = phoff + i * phentsize;
+        let p_type = read_u32_le(elf_bytes, base)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_type"))?;
+        let p_flags = read_u32_le(elf_bytes, base + 4)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_flags"))?;
+        let p_vaddr = read_u64_le(elf_bytes, base + 16)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_vaddr"))?;
+        let p_paddr = read_u64_le(elf_bytes, base + 24)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_paddr"))?;
+        if matches!(p_type, PT_DYNAMIC | PT_INTERP) {
+            return Err(PccElfError::new(
+                "E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN",
+                format!(
+                    "--vaddr forbids dynamic loader program header at index {i} (p_type={p_type}; PT_DYNAMIC/PT_INTERP rejected)"
+                ),
+            ));
+        }
+        if p_type == PT_LOAD && (p_flags & PF_X) != 0 && p_paddr != p_vaddr {
+            return Err(PccElfError::new(
+                "E_PCC_LEAF_PADDR_VADDR_MISMATCH",
+                format!(
+                    "executable PT_LOAD segment {i} has p_paddr (0x{p_paddr:x}) != p_vaddr (0x{p_vaddr:x}); static PVH --vaddr requires p_paddr == p_vaddr"
+                ),
+            ));
+        }
+    }
+
+    if e_shnum > 0 || e_shoff != 0 {
+        if e_shoff == 0 {
+            return Err(PccElfError::new(
+                "E_PCC_NOT_ELF64",
+                "ELF64 header has e_shnum > 0 with e_shoff == 0",
+            ));
+        }
+        let shentsize = usize::from(e_shentsize);
+        if shentsize < ELF64_SHDR_MIN_SIZE {
+            return Err(PccElfError::new(
+                "E_PCC_NOT_ELF64",
+                format!("invalid e_shentsize {shentsize} (expected >= {ELF64_SHDR_MIN_SIZE})"),
+            ));
+        }
+        let shoff = usize::try_from(e_shoff)
+            .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "e_shoff overflows usize"))?;
+        let shnum = if e_shnum > 0 {
+            usize::from(e_shnum)
+        } else {
+            let sh0_end = shoff
+                .checked_add(shentsize)
+                .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "shdr 0 overflow"))?;
+            if sh0_end > elf_bytes.len() {
+                return Err(PccElfError::new(
+                    "E_PCC_NOT_ELF64",
+                    "extended section header 0 exceeds file bounds",
+                ));
+            }
+            let ext_shnum = read_u64_le(elf_bytes, shoff + 32)
+                .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated shdr[0].sh_size"))?;
+            if ext_shnum == 0 {
+                return Err(PccElfError::new(
+                    "E_PCC_NOT_ELF64",
+                    "e_shoff != 0 with e_shnum == 0 and shdr[0].sh_size == 0",
+                ));
+            }
+            usize::try_from(ext_shnum)
+                .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "extended shnum overflows usize"))?
+        };
+        let sh_table_end = shnum
+            .checked_mul(shentsize)
+            .and_then(|sz| shoff.checked_add(sz))
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "section header table overflow"))?;
+        if sh_table_end > elf_bytes.len() {
+            return Err(PccElfError::new(
+                "E_PCC_NOT_ELF64",
+                format!(
+                    "section header table exceeds file bounds ({sh_table_end} > {})",
+                    elf_bytes.len()
+                ),
+            ));
+        }
+        for i in 0..shnum {
+            let base = shoff + i * shentsize;
+            let sh_type = read_u32_le(elf_bytes, base + 4)
+                .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated sh_type"))?;
+            if matches!(sh_type, SHT_RELA | SHT_DYNAMIC | SHT_REL | SHT_RELR) {
+                return Err(PccElfError::new(
+                    "E_PCC_LEAF_RELOC_FORBIDDEN",
+                    format!(
+                        "--vaddr forbids relocation/dynamic section at index {i} (sh_type={sh_type}; SHT_RELA/SHT_REL/SHT_RELR/SHT_DYNAMIC rejected)"
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Extract exact loader-view executable bytes for `leaf` from `elf_bytes` via either
-/// `--vaddr` (direct `PT_LOAD` `PF_X && !PF_W`) or `--symbol` (`extract_elf_symbol_text_with_max_bytes`
-/// cross-checked against `PF_X && !PF_W` `PT_LOAD`).
+/// `--vaddr` (static PVH `ET_EXEC` `PT_LOAD` `PF_X && !PF_W`, zero relocations, `p_paddr == p_vaddr`)
+/// or `--symbol` (`extract_elf_symbol_text_with_max_bytes` cross-checked against `PF_X && !PF_W` `PT_LOAD`).
 pub fn extract_leaf_bytes_from_elf(
     elf_bytes: &[u8],
     leaf: LeafKernel,
     target: &LeafElfTarget,
 ) -> Result<(String, u64, u64, Vec<u8>), PccElfError> {
+    if matches!(target, LeafElfTarget::Vaddr(_)) {
+        enforce_static_pvh_vaddr_policy(elf_bytes)?;
+    }
     let loader_view = parse_elf64_loader_view(elf_bytes)?;
     let expected_len = leaf.expected_len();
     match target {
@@ -632,6 +890,12 @@ pub fn render_leaf_verification_lean(leaf: LeafKernel, extracted_bytes: &[u8]) -
     )
 }
 
+/// Compute canonical domain-tagged (`noble-pcc-leaf-stmt/v1`) BLAKE3 over consumer-rendered
+/// leaf verification Lean source (`stmt_blake3`).
+pub fn compute_leaf_stmt_blake3(lean_source: &str) -> String {
+    blake3_domain(PCC_LEAF_STMT_DOMAIN, lean_source.as_bytes())
+}
+
 // ============================================================================
 // Private Sandbox, Shared Authenticated `.olean` Cache & Dual-Kernel Replay
 // ============================================================================
@@ -651,6 +915,8 @@ struct LeafSandbox {
     tmp: PathBuf,
     src: PathBuf,
     out_olean: PathBuf,
+    staged_base: PathBuf,
+    build_stage: PathBuf,
 }
 
 impl LeafSandbox {
@@ -663,7 +929,18 @@ impl LeafSandbox {
         let tmp = root.join("tmp");
         let src = root.join("src");
         let out_olean = root.join("olean");
-        for dir in [&root, &cwd, &home, &tmp, &src, &out_olean] {
+        let staged_base = root.join("staged_base");
+        let build_stage = root.join("build_stage");
+        for dir in [
+            &root,
+            &cwd,
+            &home,
+            &tmp,
+            &src,
+            &out_olean,
+            &staged_base,
+            &build_stage,
+        ] {
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             builder.mode(0o700);
@@ -682,6 +959,8 @@ impl LeafSandbox {
             tmp,
             src,
             out_olean,
+            staged_base,
+            build_stage,
         })
     }
 }
@@ -694,12 +973,128 @@ impl Drop for LeafSandbox {
             &self.tmp,
             &self.src,
             &self.out_olean,
+            &self.staged_base,
+            &self.build_stage,
             &self.root,
         ] {
             set_mode(dir, 0o700);
         }
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// Canonicalize `proof_dir` before switching `cwd` into the isolated sandbox so relative
+/// paths (such as default `verification/gpu-lower/proofs`) work cleanly on cold caches.
+pub fn canonicalize_leaf_proof_dir(proof_dir: &Path) -> Result<PathBuf, PccElfError> {
+    fs::canonicalize(proof_dir).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_PROOF_LIB_MISSING",
+            format!(
+                "failed canonicalizing proof_dir `{}`: {e}",
+                proof_dir.display()
+            ),
+        )
+    })
+}
+
+/// Build the strict `LEAN_PATH` search order for leaf verification: freshly compiled consumer
+/// module output directory (`out_olean`) FIRST, followed ONLY by the read-only admitted base
+/// staging directory (`staged_base`). Raw `--olean-dir` NEVER enters `LEAN_PATH`.
+pub fn build_leaf_lean_paths<'a>(out_olean: &'a Path, staged_base: &'a Path) -> [&'a Path; 2] {
+    [out_olean, staged_base]
+}
+
+/// Copy ONLY the explicitly admitted closure `.olean` modules (`leaf.closure_modules()`, each
+/// authenticated against `leaf-base-oleans-manifest.json` + optional `--expected-olean-blake3`
+/// pins) from `olean_dir` into private `staged_base_dir`, then lock `staged_base_dir` to `0o500`.
+///
+/// Any extra/rogue `.olean` files present in `olean_dir` (e.g. `NoblePccLeaf_<tag>.olean`) are
+/// NEVER copied and NEVER placed on `LEAN_PATH`.
+pub fn stage_admitted_leaf_base_oleans(
+    olean_dir: &Path,
+    proof_dir: &Path,
+    leaf: LeafKernel,
+    expected_lean_binary_sha256: &str,
+    trust: &LeanTrustOptions,
+    staged_base_dir: &Path,
+) -> Result<(), PccElfError> {
+    let manifest = load_and_verify_leaf_oleans_manifest(olean_dir, expected_lean_binary_sha256)?;
+    set_mode(staged_base_dir, 0o700);
+
+    for &mod_name in leaf.closure_modules() {
+        let src_path = proof_dir.join(format!("{mod_name}.lean"));
+        let src_bytes = fs::read(&src_path).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_PROOF_LIB_MISSING",
+                format!("failed reading {}: {e}", src_path.display()),
+            )
+        })?;
+        let expected_src_hash = compute_single_module_source_hash(mod_name, &src_bytes);
+        let Some(recorded_src) = manifest.module_sources.get(mod_name) else {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("leaf `.olean` manifest missing source digest for `{mod_name}`"),
+            ));
+        };
+        if recorded_src != &expected_src_hash {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!(
+                    "leaf `.olean` manifest source digest mismatch for `{mod_name}` (cached {recorded_src} != current {expected_src_hash})"
+                ),
+            ));
+        }
+        let Some(recorded_olean) = manifest.module_oleans.get(mod_name) else {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("leaf `.olean` manifest missing `.olean` digest for `{mod_name}`"),
+            ));
+        };
+        let olean_path = olean_dir.join(format!("{mod_name}.olean"));
+        let meta = fs::symlink_metadata(&olean_path).map_err(|_| {
+            PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("leaf `.olean` cache missing `{mod_name}.olean` listed in manifest"),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!(
+                    "leaf `.olean` {} must be a regular non-symlink file",
+                    olean_path.display()
+                ),
+            ));
+        }
+        let olean_bytes = fs::read(&olean_path).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("failed reading `{}`: {e}", olean_path.display()),
+            )
+        })?;
+        let actual_olean_hash = blake3::hash(&olean_bytes).to_hex().to_string();
+        if actual_olean_hash != *recorded_olean {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!(
+                    "tampered leaf `.olean` `{mod_name}.olean`: manifest expected {recorded_olean}, actual BLAKE3 is {actual_olean_hash}"
+                ),
+            ));
+        }
+        check_leaf_pinned_olean_expectations(mod_name, &actual_olean_hash, trust)?;
+
+        let staged_path = staged_base_dir.join(format!("{mod_name}.olean"));
+        fs::write(&staged_path, &olean_bytes).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed staging `{mod_name}.olean`: {e}"),
+            )
+        })?;
+        set_mode(&staged_path, 0o400);
+    }
+
+    set_mode(staged_base_dir, 0o500);
+    Ok(())
 }
 
 struct CmdOut {
@@ -1074,6 +1469,7 @@ fn ensure_leaf_closure_oleans(
     sandbox: &LeafSandbox,
     trust: &LeanTrustOptions,
 ) -> Result<PathBuf, PccElfError> {
+    let canon_proof_dir = canonicalize_leaf_proof_dir(proof_dir)?;
     let olean_dir = match explicit_olean_dir {
         Some(p) => {
             fs::create_dir_all(p).map_err(|e| {
@@ -1082,11 +1478,16 @@ fn ensure_leaf_closure_oleans(
                     format!("failed creating olean dir {}: {e}", p.display()),
                 )
             })?;
-            p.to_path_buf()
+            fs::canonicalize(p).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed canonicalizing olean dir {}: {e}", p.display()),
+                )
+            })?
         }
         None => {
             let root = resolve_private_olean_cache_root()?;
-            let shared_key = compute_shared_leaf_cache_key(proof_dir, leaf)?;
+            let shared_key = compute_shared_leaf_cache_key(&canon_proof_dir, leaf)?;
             let lean_tag = &lean_binary_sha256[..lean_binary_sha256.len().min(12)];
             let dir = root.join(format!("leaf_v1_{}_{lean_tag}", &shared_key[..16]));
             fs::create_dir_all(&dir).map_err(|e| {
@@ -1096,7 +1497,7 @@ fn ensure_leaf_closure_oleans(
                 )
             })?;
             set_mode(&dir, 0o700);
-            dir
+            fs::canonicalize(&dir).unwrap_or(dir)
         }
     };
 
@@ -1126,7 +1527,7 @@ fn ensure_leaf_closure_oleans(
 
     let mut compiled_any = false;
     for &mod_name in leaf.closure_modules() {
-        let src_path = proof_dir.join(format!("{mod_name}.lean"));
+        let src_path = canon_proof_dir.join(format!("{mod_name}.lean"));
         let src_bytes = fs::read(&src_path).map_err(|e| {
             PccElfError::new(
                 "E_PCC_PROOF_LIB_MISSING",
@@ -1135,6 +1536,7 @@ fn ensure_leaf_closure_oleans(
         })?;
         let expected_src_hash = compute_single_module_source_hash(mod_name, &src_bytes);
         let olean_path = olean_dir.join(format!("{mod_name}.olean"));
+        let build_stage_olean = sandbox.build_stage.join(format!("{mod_name}.olean"));
 
         if let Some(recorded_olean) = module_oleans.get(mod_name) {
             let recorded_src = module_sources.get(mod_name).ok_or_else(|| {
@@ -1183,6 +1585,12 @@ fn ensure_leaf_closure_oleans(
                 ));
             }
             check_leaf_pinned_olean_expectations(mod_name, &actual_hash, trust)?;
+            fs::write(&build_stage_olean, &olean_bytes).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed staging build dependency `{mod_name}.olean`: {e}"),
+                )
+            })?;
             continue;
         }
 
@@ -1204,7 +1612,7 @@ fn ensure_leaf_closure_oleans(
         ));
         let mut cmd = Command::new(lean_bin);
         cmd.arg("-R")
-            .arg(proof_dir)
+            .arg(&canon_proof_dir)
             .arg("-o")
             .arg(&tmp_olean)
             .arg(&src_path);
@@ -1214,7 +1622,7 @@ fn ensure_leaf_closure_oleans(
             &sandbox.cwd,
             &sandbox.home,
             &sandbox.tmp,
-            &[olean_dir.as_path()],
+            &[sandbox.build_stage.as_path()],
         );
         let out = run_cmd_timeout(
             cmd,
@@ -1253,6 +1661,12 @@ fn ensure_leaf_closure_oleans(
             PccElfError::new(
                 "E_PCC_TEMP_IO",
                 format!("failed moving `{mod_name}.olean` into place: {e}"),
+            )
+        })?;
+        fs::write(&build_stage_olean, &compiled_bytes).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed staging compiled dependency `{mod_name}.olean`: {e}"),
             )
         })?;
         module_sources.insert(mod_name.to_string(), expected_src_hash);
@@ -1466,6 +1880,53 @@ pub fn inspect_leaf_export_closure(
     Ok((format_version, exported_bytes, export_blake3, ordered))
 }
 
+fn validate_leanchecker_paranoid_output(
+    mod_name: &str,
+    stdout: &str,
+    stderr: &str,
+) -> Result<(), String> {
+    let expected_sentinel = format!("replaying {mod_name} with --fresh");
+    if !stdout.contains(&expected_sentinel) {
+        return Err(format!(
+            "missing expected leanchecker-paranoid sentinel `{expected_sentinel}`"
+        ));
+    }
+    let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    for forbidden in [
+        "error:",
+        "unknown module",
+        "unknown constant",
+        "unknown declaration",
+        "panic",
+    ] {
+        if combined_lower.contains(forbidden) {
+            return Err(format!(
+                "leanchecker-paranoid output contained unexpected diagnostic `{forbidden}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn classify_leaf_lean_failure(stdout: &str, stderr: &str) -> &'static str {
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_ascii_lowercase();
+    let is_env_or_name_err = lower.contains("unknown module")
+        || lower.contains("unknown constant")
+        || lower.contains("unknown identifier")
+        || lower.contains("object file")
+        || lower.contains("corrupt");
+    if !is_env_or_name_err
+        && (lower.contains("type mismatch")
+            || lower.contains("definitionally equal")
+            || combined.contains("emittedBytes_eq_proved"))
+    {
+        "E_PCC_LEAF_BYTES_MISMATCH"
+    } else {
+        "E_PCC_LEAN_CHECK_FAILED"
+    }
+}
+
 fn run_leaf_independent_dual_kernel_recheck(
     lean_bin: &Path,
     olean_paths: &[&Path],
@@ -1598,6 +2059,21 @@ fn run_leaf_independent_dual_kernel_recheck(
             Some(format!("{}\n{}", par_out.stdout, par_out.stderr)),
         ));
     }
+    if let Err(reason) =
+        validate_leanchecker_paranoid_output(mod_name, &par_out.stdout, &par_out.stderr)
+    {
+        return Err(PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            format!(
+                "leanchecker-paranoid --fresh sentinel/diagnostic check failed for `{mod_name}`: {reason}"
+            ),
+        )
+        .with_lean_details(
+            par_out.elapsed_ms,
+            Vec::new(),
+            Some(format!("{}\n{}", par_out.stdout, par_out.stderr)),
+        ));
+    }
 
     Ok(LeafIndependentKernelReport {
         nanoda_passed: true,
@@ -1636,9 +2112,11 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
     let text_bytes_hex = bytes_to_hex(&extracted_bytes);
     let text_blake3 = hash_pcc_text_bytes(&extracted_bytes);
 
-    // 2. Verify pinned Lean 4.35 toolchain + full transitive closure BLAKE3 pin.
+    // 2. Canonicalize `proof_dir` before switching cwd into sandbox, and verify pinned Lean 4.35
+    //    toolchain + full transitive closure BLAKE3 pin.
+    let canonical_proof_dir = canonicalize_leaf_proof_dir(&args.proof_dir)?;
     let verified_tc = resolve_and_verify_lean_toolchain(&args.lean_bin, &args.trust)?;
-    let semantics_blake3 = compute_leaf_semantics_blake3(&args.proof_dir, args.leaf)?;
+    let semantics_blake3 = compute_leaf_semantics_blake3(&canonical_proof_dir, args.leaf)?;
     let semantics_pinned = verify_leaf_semantics_pin(args.leaf, &semantics_blake3, &args.trust)?;
     let trust_model = compute_leaf_trust_model(
         args.independent_kernel,
@@ -1648,10 +2126,12 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
     );
     let ssa_blake3 = compute_leaf_ssa_blake3(args.leaf, &semantics_blake3);
 
-    // 3. Ensure shared manifested `.olean` cache for the leaf's topological closure.
+    // 3. Ensure shared manifested `.olean` cache for the leaf's topological closure, then copy
+    //    ONLY the explicitly admitted base modules (`leaf.closure_modules()`) into a private
+    //    read-only (`0o500`) staging directory so raw `--olean-dir` NEVER enters `LEAN_PATH`.
     let sandbox = LeafSandbox::create(args.leaf.canonical_name())?;
     let base_olean_dir = ensure_leaf_closure_oleans(
-        &args.proof_dir,
+        &canonical_proof_dir,
         args.leaf,
         &verified_tc.lean_bin,
         &verified_tc.lean_binary_sha256,
@@ -1659,10 +2139,18 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         &sandbox,
         &args.trust,
     )?;
+    stage_admitted_leaf_base_oleans(
+        &base_olean_dir,
+        &canonical_proof_dir,
+        args.leaf,
+        &verified_tc.lean_binary_sha256,
+        &args.trust,
+        &sandbox.staged_base,
+    )?;
 
     // 4. Generate 100% consumer-owned Lean verification module & compile with pinned Lean 4.35.
     let lean_source = render_leaf_verification_lean(args.leaf, &extracted_bytes);
-    let stmt_blake3 = blake3_domain(PCC_LEAF_STMT_DOMAIN, lean_source.as_bytes());
+    let stmt_blake3 = compute_leaf_stmt_blake3(&lean_source);
     let mod_name = format!("NoblePccLeaf_{}", args.leaf.canonical_name());
     let lean_file = sandbox.src.join(format!("{mod_name}.lean"));
     let mod_olean = sandbox.out_olean.join(format!("{mod_name}.olean"));
@@ -1674,7 +2162,9 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
     })?;
     set_mode(&lean_file, 0o400);
 
-    let olean_paths: Vec<&Path> = vec![base_olean_dir.as_path(), sandbox.out_olean.as_path()];
+    // Freshly compiled consumer module dir (`sandbox.out_olean`) MUST precede `sandbox.staged_base`
+    // in `LEAN_PATH`, and raw `base_olean_dir` MUST NEVER appear on `LEAN_PATH`.
+    let olean_paths = build_leaf_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
     let mut lean_cmd = Command::new(&verified_tc.lean_bin);
     lean_cmd
         .arg("-R")
@@ -1693,15 +2183,21 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
     let lean_out = run_cmd_timeout(lean_cmd, args.timeout_ms, "lean (verify-leaf-pcc)")?;
     set_mode(&lean_file, 0o600);
     if !lean_out.success || lean_out.exit_code != Some(0) {
-        return Err(PccElfError::new(
-            "E_PCC_LEAF_BYTES_MISMATCH",
+        let err_code = classify_leaf_lean_failure(&lean_out.stdout, &lean_out.stderr);
+        let msg = if err_code == "E_PCC_LEAF_BYTES_MISMATCH" {
             format!(
-                "pinned Lean 4.35 rejected leaf `{}` byte equality / soundness check (exit {:?})",
+                "pinned Lean 4.35 rejected leaf `{}` byte equality check (exit {:?})",
                 args.leaf.canonical_name(),
                 lean_out.exit_code
-            ),
-        )
-        .with_lean_details(
+            )
+        } else {
+            format!(
+                "pinned Lean 4.35 failed checking leaf `{}` verification module (exit {:?})",
+                args.leaf.canonical_name(),
+                lean_out.exit_code
+            )
+        };
+        return Err(PccElfError::new(err_code, msg).with_lean_details(
             lean_out.elapsed_ms,
             Vec::new(),
             Some(format!("{}\n{}", lean_out.stdout, lean_out.stderr)),
@@ -2067,5 +2563,276 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn leaf_staged_base_excludes_rogue_oleans_and_orders_lean_path_out_first() {
+        let tmp = std::env::temp_dir().join(format!(
+            "noble_leaf_stage_test_{}_{}",
+            std::process::id(),
+            LEAF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let proof_dir = tmp.join("proofs");
+        let olean_dir = tmp.join("oleans");
+        fs::create_dir_all(&proof_dir).unwrap();
+        fs::create_dir_all(&olean_dir).unwrap();
+
+        let lean_sha = blake3::hash(b"pinned-lean-sha-stage").to_hex().to_string();
+        let leaf = LeafKernel::Fnv1aHashU8;
+        let mut mod_sources = BTreeMap::new();
+        let mut mod_oleans = BTreeMap::new();
+        for &m in leaf.closure_modules() {
+            let src = format!("-- dummy {m}\n");
+            fs::write(proof_dir.join(format!("{m}.lean")), &src).unwrap();
+            let olean_bytes = format!("OLEAN_BYTES_{m}").into_bytes();
+            fs::write(olean_dir.join(format!("{m}.olean")), &olean_bytes).unwrap();
+            mod_sources.insert(
+                m.to_string(),
+                compute_single_module_source_hash(m, src.as_bytes()),
+            );
+            mod_oleans.insert(
+                m.to_string(),
+                blake3::hash(&olean_bytes).to_hex().to_string(),
+            );
+        }
+        write_leaf_oleans_manifest_atomic(&olean_dir, &lean_sha, mod_sources, mod_oleans).unwrap();
+
+        // Drop a rogue `NoblePccLeaf_fnv1a_hash_u8.olean` + extra `RogueShadow.olean` into `--olean-dir`!
+        fs::write(
+            olean_dir.join("NoblePccLeaf_fnv1a_hash_u8.olean"),
+            b"ROGUE_CONSUMER_SHADOW_OLEAN",
+        )
+        .unwrap();
+        fs::write(olean_dir.join("RogueShadow.olean"), b"ROGUE_EXTRA_OLEAN").unwrap();
+
+        let sandbox = LeafSandbox::create("stage_test").unwrap();
+        stage_admitted_leaf_base_oleans(
+            &olean_dir,
+            &proof_dir,
+            leaf,
+            &lean_sha,
+            &LeanTrustOptions::default(),
+            &sandbox.staged_base,
+        )
+        .expect("stage admitted leaf closure oleans");
+
+        // (a) Rogue `.olean` files MUST NEVER be staged into `staged_base`!
+        let mut staged_names: Vec<String> = fs::read_dir(&sandbox.staged_base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        staged_names.sort();
+        let mut expected_names: Vec<String> = leaf
+            .closure_modules()
+            .iter()
+            .map(|m| format!("{m}.olean"))
+            .collect();
+        expected_names.sort();
+        assert_eq!(staged_names, expected_names);
+        assert!(!sandbox
+            .staged_base
+            .join("NoblePccLeaf_fnv1a_hash_u8.olean")
+            .exists());
+        assert!(!sandbox.staged_base.join("RogueShadow.olean").exists());
+
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&sandbox.staged_base).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o500, "staged_base must be locked 0o500 read-only");
+        }
+
+        // (b) `LEAN_PATH` MUST place `sandbox.out_olean` FIRST, followed by `sandbox.staged_base`,
+        //     and NEVER include raw `olean_dir`!
+        let paths = build_leaf_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
+        assert_eq!(paths[0], sandbox.out_olean.as_path());
+        assert_eq!(paths[1], sandbox.staged_base.as_path());
+        assert!(!paths.contains(&olean_dir.as_path()));
+
+        // (c) Relative `verification/gpu-lower/proofs` resolves cleanly to an absolute canonical path!
+        let rel_proof_dir = Path::new("../../verification/gpu-lower/proofs");
+        let canon = canonicalize_leaf_proof_dir(rel_proof_dir)
+            .expect("relative proof_dir must canonicalize cleanly");
+        assert!(canon.is_absolute());
+        assert!(canon.join("X86_64Fnv1aSem.lean").is_file());
+
+        // (d) `leanchecker-paranoid` sentinel & Lean failure classification checks:
+        validate_leanchecker_paranoid_output(
+            "NoblePccLeaf_fnv1a_hash_u8",
+            "replaying NoblePccLeaf_fnv1a_hash_u8 with --fresh\n",
+            "",
+        )
+        .expect("valid paranoid sentinel passes");
+        assert!(validate_leanchecker_paranoid_output("NoblePccLeaf_fnv1a_hash_u8", "", "").is_err());
+        assert!(validate_leanchecker_paranoid_output(
+            "NoblePccLeaf_fnv1a_hash_u8",
+            "replaying OtherMod with --fresh\n",
+            "",
+        )
+        .is_err());
+        assert!(validate_leanchecker_paranoid_output(
+            "NoblePccLeaf_fnv1a_hash_u8",
+            "replaying NoblePccLeaf_fnv1a_hash_u8 with --fresh\n",
+            "error: unknown declaration",
+        )
+        .is_err());
+
+        assert_eq!(
+            classify_leaf_lean_failure(
+                "",
+                "error: Type mismatch\n  rfl\nhas type ?m = ?m\nbut is expected to have type emittedBytes_fnv1a_hash_u8 = X86_64Fnv1aSem.fnv1aHashU8Bytes",
+            ),
+            "E_PCC_LEAF_BYTES_MISMATCH"
+        );
+        assert_eq!(
+            classify_leaf_lean_failure(
+                "",
+                "error: The left-hand side is not definitionally equal to the right-hand side",
+            ),
+            "E_PCC_LEAF_BYTES_MISMATCH"
+        );
+        assert_eq!(
+            classify_leaf_lean_failure("", "error: unknown module prefix 'X86_64Fnv1aSem'"),
+            "E_PCC_LEAN_CHECK_FAILED"
+        );
+        assert_eq!(
+            classify_leaf_lean_failure("", "error: maximum recursion depth reached"),
+            "E_PCC_LEAN_CHECK_FAILED"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn leaf_vaddr_enforces_static_pvh_no_relocation_policy() {
+        fn build_custom_elf(
+            e_type: u16,
+            extra_phdrs: &[(u32, u32)],
+            exec_paddr: u64,
+            section_types: &[u32],
+        ) -> Vec<u8> {
+            let vaddr = 0x10_0000u64;
+            let payload = vec![0x90u8; 64];
+            let phoff = 64u64;
+            let phentsize = 56u16;
+            let phnum = (1 + extra_phdrs.len()) as u16;
+            let payload_off = 0x1000usize;
+            let shoff = if section_types.is_empty() {
+                0u64
+            } else {
+                0x2000u64
+            };
+            let shentsize = if section_types.is_empty() { 0u16 } else { 64u16 };
+            let shnum = section_types.len() as u16;
+            let total_len = if section_types.is_empty() {
+                payload_off + payload.len()
+            } else {
+                (shoff as usize) + (shnum as usize) * 64
+            };
+            let mut buf = vec![0u8; total_len];
+            buf[0..4].copy_from_slice(&ELF_MAGIC);
+            buf[4] = ELFCLASS64;
+            buf[5] = ELFDATA2LSB;
+            buf[6] = EV_CURRENT;
+            buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+            buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+            buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            buf[24..32].copy_from_slice(&vaddr.to_le_bytes());
+            buf[32..40].copy_from_slice(&phoff.to_le_bytes());
+            buf[40..48].copy_from_slice(&shoff.to_le_bytes());
+            buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+            buf[54..56].copy_from_slice(&phentsize.to_le_bytes());
+            buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+            buf[58..60].copy_from_slice(&shentsize.to_le_bytes());
+            buf[60..62].copy_from_slice(&shnum.to_le_bytes());
+
+            // PHDR 0: executable PT_LOAD
+            let base = phoff as usize;
+            buf[base..base + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            buf[base + 4..base + 8].copy_from_slice(&(4u32 | PF_X).to_le_bytes());
+            buf[base + 8..base + 16].copy_from_slice(&(payload_off as u64).to_le_bytes());
+            buf[base + 16..base + 24].copy_from_slice(&vaddr.to_le_bytes());
+            buf[base + 24..base + 32].copy_from_slice(&exec_paddr.to_le_bytes());
+            buf[base + 32..base + 40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            buf[base + 40..base + 48].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            buf[base + 48..base + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+
+            for (idx, &(pt, pf)) in extra_phdrs.iter().enumerate() {
+                let pbase = (phoff as usize) + (idx + 1) * (phentsize as usize);
+                buf[pbase..pbase + 4].copy_from_slice(&pt.to_le_bytes());
+                buf[pbase + 4..pbase + 8].copy_from_slice(&pf.to_le_bytes());
+            }
+
+            buf[payload_off..payload_off + payload.len()].copy_from_slice(&payload);
+
+            for (idx, &st) in section_types.iter().enumerate() {
+                let sbase = (shoff as usize) + idx * 64;
+                buf[sbase + 4..sbase + 8].copy_from_slice(&st.to_le_bytes());
+            }
+            buf
+        }
+
+        // 1. Valid stripped static PVH ET_EXEC (e_shnum == 0, p_paddr == p_vaddr) -> PASS!
+        let valid_stripped = build_custom_elf(ET_EXEC, &[], 0x10_0000, &[]);
+        extract_leaf_bytes_from_elf(
+            &valid_stripped,
+            LeafKernel::Fnv1aHashU8,
+            &LeafElfTarget::Vaddr(0x10_0000),
+        )
+        .expect("valid stripped static PVH ET_EXEC must pass");
+
+        // 2. Valid unstripped static PVH ET_EXEC (benign SHT_NULL + SHT_PROGBITS) -> PASS!
+        let valid_unstripped = build_custom_elf(ET_EXEC, &[], 0x10_0000, &[0, 1, 3]);
+        extract_leaf_bytes_from_elf(
+            &valid_unstripped,
+            LeafKernel::Fnv1aHashU8,
+            &LeafElfTarget::Vaddr(0x10_0000),
+        )
+        .expect("valid unstripped static PVH ET_EXEC without relocs must pass");
+
+        // 3. ET_DYN (3) & ET_REL (1) -> E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN!
+        for bad_type in [3u16, 1u16] {
+            let elf = build_custom_elf(bad_type, &[], 0x10_0000, &[]);
+            let err = extract_leaf_bytes_from_elf(
+                &elf,
+                LeafKernel::Fnv1aHashU8,
+                &LeafElfTarget::Vaddr(0x10_0000),
+            )
+            .expect_err("ET_DYN/ET_REL must fail closed on --vaddr");
+            assert_eq!(err.code, "E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN");
+        }
+
+        // 4. PT_DYNAMIC (2) & PT_INTERP (3) -> E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN!
+        for bad_ph in [PT_DYNAMIC, PT_INTERP] {
+            let elf = build_custom_elf(ET_EXEC, &[(bad_ph, 4)], 0x10_0000, &[]);
+            let err = extract_leaf_bytes_from_elf(
+                &elf,
+                LeafKernel::Fnv1aHashU8,
+                &LeafElfTarget::Vaddr(0x10_0000),
+            )
+            .expect_err("PT_DYNAMIC/PT_INTERP must fail closed on --vaddr");
+            assert_eq!(err.code, "E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN");
+        }
+
+        // 5. SHT_RELA (4), SHT_DYNAMIC (6), SHT_REL (9), SHT_RELR (19) -> E_PCC_LEAF_RELOC_FORBIDDEN!
+        for bad_sh in [SHT_RELA, SHT_DYNAMIC, SHT_REL, SHT_RELR] {
+            let elf = build_custom_elf(ET_EXEC, &[], 0x10_0000, &[0, 1, bad_sh]);
+            let err = extract_leaf_bytes_from_elf(
+                &elf,
+                LeafKernel::Fnv1aHashU8,
+                &LeafElfTarget::Vaddr(0x10_0000),
+            )
+            .expect_err("relocation/dynamic section must fail closed on --vaddr");
+            assert_eq!(err.code, "E_PCC_LEAF_RELOC_FORBIDDEN");
+        }
+
+        // 6. Executable PT_LOAD with p_paddr != p_vaddr -> E_PCC_LEAF_PADDR_VADDR_MISMATCH!
+        let elf_paddr_mismatch = build_custom_elf(ET_EXEC, &[], 0x20_0000, &[]);
+        let err_paddr = extract_leaf_bytes_from_elf(
+            &elf_paddr_mismatch,
+            LeafKernel::Fnv1aHashU8,
+            &LeafElfTarget::Vaddr(0x10_0000),
+        )
+        .expect_err("p_paddr != p_vaddr must fail closed on --vaddr");
+        assert_eq!(err_paddr.code, "E_PCC_LEAF_PADDR_VADDR_MISMATCH");
     }
 }

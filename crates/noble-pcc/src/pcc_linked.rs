@@ -578,9 +578,27 @@ pub fn write_callee_olean_binding(
 /// - Actual `.olean` file bytes match `olean_blake3`
 /// - Persisted `<lean_module>.olean.binding.json` matches `(olean_blake3, ssa_blake3, text_blake3,
 ///   raw_text_blake3, contract_digest, semantics_closure_blake3, binding_blake3)`
+///
+/// Enforces strict default `LeanTrustOptions` (`trust_model == "lean4.35+nanoda-8MB+leanchecker-paranoid"`).
 pub fn verify_certified_callee_olean_binding(
     rec: &CalleeRecord,
     expected_semantics_blake3: &str,
+) -> Result<PathBuf, PccElfError> {
+    verify_certified_callee_olean_binding_with_trust(
+        rec,
+        expected_semantics_blake3,
+        &LeanTrustOptions::default(),
+    )
+}
+
+/// Verify a certified callee's `.olean` file and cryptographic binding sidecar, enforcing
+/// `trust_model == "lean4.35+nanoda-8MB+leanchecker-paranoid"` unless
+/// `trust.allow_unpinned_semantics || trust.allow_unpinned_lean` is explicitly enabled
+/// (`E_PCC_UNPINNED_CALLEE_STORE_ENTRY`).
+pub fn verify_certified_callee_olean_binding_with_trust(
+    rec: &CalleeRecord,
+    expected_semantics_blake3: &str,
+    trust: &LeanTrustOptions,
 ) -> Result<PathBuf, PccElfError> {
     let CalleeOrigin::CertifiedCaller {
         lean_module,
@@ -731,6 +749,17 @@ pub fn verify_certified_callee_olean_binding(
             format!(
                 "certified callee `{}` trust_model mismatch (record=`{}`, binding=`{}`)",
                 rec.canonical_name, rec.trust_model, binding.trust_model
+            ),
+        ));
+    }
+    if !(trust.allow_unpinned_semantics || trust.allow_unpinned_lean)
+        && rec.trust_model != "lean4.35+nanoda-8MB+leanchecker-paranoid"
+    {
+        return Err(PccElfError::new(
+            "E_PCC_UNPINNED_CALLEE_STORE_ENTRY",
+            format!(
+                "certified callee `{}` has non-pinned trust_model `{}` (strict mode requires `lean4.35+nanoda-8MB+leanchecker-paranoid`; pass --allow-unpinned-semantics/--allow-unpinned-lean only for unpinned-dev runs)",
+                rec.canonical_name, rec.trust_model
             ),
         ));
     }
@@ -1603,18 +1632,26 @@ pub fn all_callees_support_inclusive_resource_sound(parsed: &ParsedScalarCallFn)
 }
 
 /// Fail-closed gate for `--register-store`: registering a caller into a persistent callee store
-/// ALWAYS requires `--independent-kernel` (`nanoda_bin` 8 MB + `leanchecker-paranoid --fresh`),
-/// even when `--allow-unpinned-semantics` is set (preventing un-rechecked lean-only callers from
-/// entering the trusted callee store).
+/// ALWAYS requires BOTH `--independent-kernel` (`nanoda_bin` 8 MB + `leanchecker-paranoid --fresh`)
+/// AND strict pinned trust (`!allow_unpinned_semantics && !allow_unpinned_lean`), so ONLY strict
+/// `lean4.35+nanoda-8MB+leanchecker-paranoid` callers can enter a persistent callee store.
 pub fn validate_register_store_gate(
     register_store: Option<&Path>,
     independent_kernel: bool,
-    _trust: &LeanTrustOptions,
+    trust: &LeanTrustOptions,
 ) -> Result<(), PccElfError> {
     if register_store.is_some() && !independent_kernel {
         return Err(PccElfError::new(
             "E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL",
             "--register-store ALWAYS requires --independent-kernel (nanoda_bin 8 MB + leanchecker-paranoid --fresh) before admitting a caller into a persistent callee store (cannot be bypassed by --allow-unpinned-semantics)",
+        ));
+    }
+    if register_store.is_some()
+        && (trust.allow_unpinned_semantics || trust.allow_unpinned_lean)
+    {
+        return Err(PccElfError::new(
+            "E_PCC_REGISTER_REQUIRES_PINNED_TRUST",
+            "--register-store requires strict pinned trust (`lean4.35+nanoda-8MB+leanchecker-paranoid`); --allow-unpinned-semantics and --allow-unpinned-lean are forbidden when admitting a caller into a persistent callee store",
         ));
     }
     Ok(())
@@ -2980,7 +3017,11 @@ pub fn run_verify_linked_pcc_with_profile(
     let mut callee_olean_dirs: Vec<PathBuf> = Vec::new();
     for rec in registry.all() {
         if matches!(rec.origin, CalleeOrigin::CertifiedCaller { .. }) {
-            let dir_buf = verify_certified_callee_olean_binding(rec, &semantics_blake3)?;
+            let dir_buf = verify_certified_callee_olean_binding_with_trust(
+                rec,
+                &semantics_blake3,
+                &args.trust,
+            )?;
             if !callee_olean_dirs.contains(&dir_buf) {
                 callee_olean_dirs.push(dir_buf);
             }
@@ -3075,7 +3116,7 @@ pub fn run_verify_linked_pcc_with_profile(
     let stmt_blake3 = blake3_domain(PCC_LINKED_STMT_DOMAIN, lean_stmt.as_bytes());
     if static_stack_bound_bytes != expected_stack {
         return Err(PccElfError::new(
-            "E_PCC_LINKED_IMAGE_SIZE_MISMATCH",
+            "E_PCC_LINKED_STACK_BOUND_MISMATCH",
             format!(
                 "rendered static stack bound ({static_stack_bound_bytes} B) disagrees with expected stack bound ({expected_stack} B)"
             ),
@@ -3198,13 +3239,23 @@ pub fn run_verify_linked_pcc_with_profile(
     );
 
     // Step 9: Optional registration into trusted callee store (for Depth-3+ composition!).
-    // Re-assert fail-closed gate (belt-and-suspenders: NEVER admit lean-only callers into
-    // persistent store; `--independent-kernel` is unconditionally required).
+    // Re-assert fail-closed gate (belt-and-suspenders: NEVER admit lean-only or unpinned-dev
+    // callers into persistent store; strict `lean4.35+nanoda-8MB+leanchecker-paranoid` required).
     validate_register_store_gate(
         args.register_store.as_deref(),
         args.independent_kernel && independent_kernel_recheck.is_some(),
         &args.trust,
     )?;
+    if args.register_store.is_some()
+        && trust_model != "lean4.35+nanoda-8MB+leanchecker-paranoid"
+    {
+        return Err(PccElfError::new(
+            "E_PCC_REGISTER_REQUIRES_PINNED_TRUST",
+            format!(
+                "--register-store requires trust_model `lean4.35+nanoda-8MB+leanchecker-paranoid`, got `{trust_model}`"
+            ),
+        ));
+    }
     let mut registered_in_store = false;
     let mut registered_lean_module = None;
     if let Some(ref store_path) = args.register_store {
@@ -3441,21 +3492,39 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             .expect("register-store with --independent-kernel passes");
 
         // MUST STILL fail closed when --allow-unpinned-semantics is passed WITHOUT --independent-kernel!
-        let dev = LeanTrustOptions {
+        let dev_sem = LeanTrustOptions {
             allow_unpinned_semantics: true,
             ..LeanTrustOptions::default()
         };
-        let err_dev = validate_register_store_gate(Some(store), false, &dev)
+        let err_dev = validate_register_store_gate(Some(store), false, &dev_sem)
             .expect_err("register-store + --allow-unpinned-semantics without --independent-kernel MUST fail closed");
         assert_eq!(err_dev.code, "E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL");
 
-        // Passes when --register-store + --allow-unpinned-semantics ALSO passes --independent-kernel.
-        validate_register_store_gate(Some(store), true, &dev)
-            .expect("register-store with --independent-kernel + --allow-unpinned-semantics passes");
+        // MUST ALSO fail closed with E_PCC_REGISTER_REQUIRES_PINNED_TRUST when
+        // --allow-unpinned-semantics OR --allow-unpinned-lean is passed WITH --independent-kernel!
+        let err_unpinned_sem = validate_register_store_gate(Some(store), true, &dev_sem)
+            .expect_err("register-store with --allow-unpinned-semantics MUST fail closed");
+        assert_eq!(
+            err_unpinned_sem.code,
+            "E_PCC_REGISTER_REQUIRES_PINNED_TRUST"
+        );
+
+        let dev_lean = LeanTrustOptions {
+            allow_unpinned_lean: true,
+            ..LeanTrustOptions::default()
+        };
+        let err_unpinned_lean = validate_register_store_gate(Some(store), true, &dev_lean)
+            .expect_err("register-store with --allow-unpinned-lean MUST fail closed");
+        assert_eq!(
+            err_unpinned_lean.code,
+            "E_PCC_REGISTER_REQUIRES_PINNED_TRUST"
+        );
 
         // Passes when --register-store is not requested.
         validate_register_store_gate(None, false, &strict)
             .expect("no register-store passes without independent-kernel");
+        validate_register_store_gate(None, true, &dev_sem)
+            .expect("no register-store passes under unpinned-dev");
     }
 
     #[test]
@@ -3703,6 +3772,40 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
         let err_no_ind = verify_certified_callee_olean_binding(&rec_no_ind, &semantics_blake3)
             .expect_err("must reject callee without independent_kernel_verified");
         assert_eq!(err_no_ind.code, "E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL");
+
+        // Negative control 1E: `unpinned-dev` callee-store entry (even with matching sidecar
+        // binding!) MUST fail closed under strict trust with `E_PCC_UNPINNED_CALLEE_STORE_ENTRY`,
+        // while being allowed only when `allow_unpinned_semantics || allow_unpinned_lean` is set!
+        let mut rec_unpinned_dev = rec.clone();
+        rec_unpinned_dev.trust_model = "unpinned-dev".to_string();
+        let dev_binding = write_callee_olean_binding(
+            &sandbox.cwd,
+            &rec_unpinned_dev,
+            &legit_olean_hash,
+            &semantics_blake3,
+        )
+        .expect("write unpinned-dev binding");
+        rec_unpinned_dev.precond_summary = format!(
+            "EntryExtentPre(depth={};binding={})",
+            parsed.depth, dev_binding.binding_blake3
+        );
+        let err_strict_unpinned =
+            verify_certified_callee_olean_binding(&rec_unpinned_dev, &semantics_blake3)
+                .expect_err("strict load MUST reject unpinned-dev callee-store entry");
+        assert_eq!(
+            err_strict_unpinned.code,
+            "E_PCC_UNPINNED_CALLEE_STORE_ENTRY"
+        );
+        let dev_trust = LeanTrustOptions {
+            allow_unpinned_semantics: true,
+            ..LeanTrustOptions::default()
+        };
+        verify_certified_callee_olean_binding_with_trust(
+            &rec_unpinned_dev,
+            &semantics_blake3,
+            &dev_trust,
+        )
+        .expect("explicit unpinned-dev trust allows loading unpinned-dev entry");
     }
 
     #[test]
