@@ -37,7 +37,10 @@ const PROOF_DIR = path.join(VERIF_DIR, 'proofs');
 const RECEIPTS_DIR = path.join(VERIF_DIR, 'receipts');
 const RECEIPT_PATH = path.join(RECEIPTS_DIR, 'nssa15-scaling-perf-receipt.json');
 
-const NSSA1_EXAMPLES_DIR = path.join(REPO_ROOT, 'tools', 'noble-nssa1-call', 'examples');
+const KERNELS_DIR = path.join(REPO_ROOT, 'kernels', 'nssa1');
+const PINNED_CALL_LINK_SEMANTICS_BLAKE3 =
+  '971a85b53a2bb81ae11a7545768ff88d63c3ff6ec91f99faa02c003acadaf6f4';
+
 function resolveCargoReleaseBin(envVar, binName) {
   const candidates = [
     process.env[envVar],
@@ -50,7 +53,8 @@ function resolveCargoReleaseBin(envVar, binName) {
   }
   return candidates[0] || path.join(REPO_ROOT, 'target', 'release', binName);
 }
-const CLI_BIN = resolveCargoReleaseBin('NOBLE_NSSA1_CALL_BIN', 'noble-nssa1-call');
+const NOBLE_LOWER_BIN = resolveCargoReleaseBin('NOBLE_LOWER_BIN', 'noble-lower');
+const NOBLE_PCC_BIN = resolveCargoReleaseBin('NOBLE_PCC_BIN', 'noble-pcc');
 
 const CLANG_BIN =
   process.env.NOBLE_CLANG_BIN ||
@@ -213,7 +217,9 @@ function ensureOleans(leanEnv) {
     'X86_64Fnv1aSem',
     'X86_64MemEqSem',
     'X86_64CksumSem',
+    'X86_64RespIndexSem',
     'X86_64CallLinkSem',
+    'X86_64ContractSwapSem',
   ];
   for (const mod of deps) {
     const src = path.join(PROOF_DIR, `${mod}.lean`);
@@ -229,7 +235,7 @@ function ensureOleans(leanEnv) {
 function generateEmptyBaselineStub(modName) {
   const leanSrc = `import X86_64CallLinkSem
 
-open NobleMemSem X86_64MemSem X86_64CallLinkSem
+open NobleMemSem X86_64MemSem X86_64Avx2Sem X86_64CallLinkSem
 
 /-- Empty 0 B consumer stub baseline measuring fixed import / export / nanoda startup intercept \`t(0)\`. -/
 theorem ${modName}_concrete_certified : True := trivial
@@ -248,44 +254,98 @@ function generateScalingStub(modName, nRounds) {
   const maxHb = nRounds >= 400 ? 4000000 : nRounds >= 100 ? 1000000 : 400000;
   const leanSrc = `import X86_64CallLinkSem
 
-open NobleMemSem X86_64MemSem X86_64CallLinkSem
+open NobleMemSem X86_64MemSem X86_64Avx2Sem X86_64CallLinkSem
 
 def ${modName}Prog : ScalarCallProg := mkScaleCallerProg ${nRounds}
-def ${modName}Callees : List LinkedCallee := mkScaleLinkedCalleesAt ${o0} ${o1}
-def ${modName}Links : List LinkEntry := ${modName}Callees.map LinkedCallee.toLinkEntry
+def ${modName}Callees
+  (_ymmInit : YmmReg → Ymm) (_zmmHiInit : YmmReg → BitVec 256) (_kInit : KReg → BitVec 64) :
+  List LinkedCallee := mkScaleLinkedCalleesAt ${o0} ${o1}
+def ${modName}Links : List LinkEntry := (mkScaleLinkedCalleesAt ${o0} ${o1}).map LinkedCallee.toLinkEntry
 def ${modName}Chunks : List (List UInt8) := emitProgChunks ${modName}Prog ${modName}Links
-def ${modName}LinkedChunks : List (List UInt8) := emitLinkedProgChunksAt ${modName}Prog ${callerLen} ${modName}Callees
+def ${modName}LinkedChunks : List (List UInt8) := emitLinkedProgChunksAt ${modName}Prog ${callerLen} (mkScaleLinkedCalleesAt ${o0} ${o1})
+
+theorem ${modName}_link_table_eq
+  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :
+  (${modName}Callees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry =
+  (${modName}Callees (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64)).map LinkedCallee.toLinkEntry := rfl
+
+theorem ${modName}_callees_stream_eq
+  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64)
+  (cur : List UInt8) (rest : List (List UInt8)) (pc : Nat) :
+  validateCalleesStream (${modName}Callees ymmInit zmmHiInit kInit) cur rest pc =
+  validateCalleesStream (${modName}Callees (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64)) cur rest pc := rfl
 
 set_option maxRecDepth ${maxRec} in
 set_option maxHeartbeats ${maxHb} in
-theorem ${modName}_validate_linked :
-    validateLinkedBinary ${modName}Prog ${modName}Callees ${modName}Chunks ${modName}LinkedChunks = true := rfl
+theorem ${modName}_validate_linked_closed :
+    validateLinkedBinary ${modName}Prog (${modName}Callees (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64)) ${modName}Chunks ${modName}LinkedChunks = true := rfl
+
+private theorem ${modName}_validate_congr
+  (prog : ScalarCallProg) (c1 c2 : List LinkedCallee)
+  (callerChunks linkedImageChunks : List (List UInt8))
+  (hmap : c1.map LinkedCallee.toLinkEntry = c2.map LinkedCallee.toLinkEntry)
+  (hstream : ∀ cur rest pc, validateCalleesStream c1 cur rest pc = validateCalleesStream c2 cur rest pc) :
+  validateLinkedBinary prog c1 callerChunks linkedImageChunks =
+  validateLinkedBinary prog c2 callerChunks linkedImageChunks := by
+  unfold validateLinkedBinary
+  dsimp only
+  rw [hmap]
+  cases validateScalarCallProg prog (c2.map LinkedCallee.toLinkEntry) callerChunks with
+  | false => rfl
+  | true =>
+    cases validateCallerPrefix prog (c2.map LinkedCallee.toLinkEntry) linkedImageChunks with
+    | err => rfl
+    | ok cur3 rest3 pc3 => exact hstream cur3 rest3 pc3
+
+theorem ${modName}_validate_linked
+  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :
+  validateLinkedBinary ${modName}Prog (${modName}Callees ymmInit zmmHiInit kInit) ${modName}Chunks ${modName}LinkedChunks = true :=
+  (${modName}_validate_congr ${modName}Prog (${modName}Callees ymmInit zmmHiInit kInit) (${modName}Callees (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64)) ${modName}Chunks ${modName}LinkedChunks (${modName}_link_table_eq ymmInit zmmHiInit kInit) (${modName}_callees_stream_eq ymmInit zmmHiInit kInit)).trans ${modName}_validate_linked_closed
 
 set_option maxHeartbeats ${maxHb} in
-theorem ${modName}_check_safe :
-    checkProgSafe ${modName}Prog ${modName}Links scaleEntryPre = true := rfl
+theorem ${modName}_check_safe
+  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :
+  checkProgSafe ${modName}Prog ((${modName}Callees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) scaleEntryPre = true := by
+  rw [${modName}_link_table_eq ymmInit zmmHiInit kInit]
+  rfl
 
-theorem ${modName}_static_stack_bound :
-    staticStackBound ${modName}Prog ${modName}Links = 96 := rfl
+theorem ${modName}_static_stack_bound
+  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :
+  staticStackBound ${modName}Prog ((${modName}Callees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) = 96 := by
+  rw [${modName}_link_table_eq ymmInit zmmHiInit kInit]
+  rfl
 
-private theorem ${modName}_frames : ∀ lc ∈ ${modName}Callees, CalleeFramePreserving lc.contract := by
+private theorem ${modName}_frames
+  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :
+  ∀ lc ∈ ${modName}Callees ymmInit zmmHiInit kInit, CalleeFramePreserving lc.contract := by
   intro lc hlc
   simp only [${modName}Callees, mkScaleLinkedCalleesAt, List.mem_cons, List.not_mem_nil, or_false] at hlc
   rcases hlc with rfl | rfl
   · exact fnv1a_frame_preserving _
   · exact rfc1071_frame_preserving _
 
+private theorem ${modName}_resource_sound
+  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :
+  ∀ lc ∈ ${modName}Callees ymmInit zmmHiInit kInit, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract := by
+  intro lc hlc
+  simp only [${modName}Callees, mkScaleLinkedCalleesAt, List.mem_cons, List.not_mem_nil, or_false] at hlc
+  rcases hlc with rfl | rfl
+  · exact ⟨_, fnv1a_hash_u8_resource_sound _⟩
+  · exact ⟨_, rfc1071_cksum_u8_resource_sound _⟩
+
 theorem ${modName}_concrete_certified
+    (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64)
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
     (halign : init.rsp0.toNat % 16 = 8) (hstack : 96 ≤ stackLimit)
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
     (hpre : EntryPreSat scaleEntryPre init writable) :
-    let spec := evalScalarCallProg ${modName}Prog ${modName}Links init.rdi init.rsi init.rdx init.rcx init.mem0
+    let linkTable := (${modName}Callees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry
+    let spec := evalScalarCallProg ${modName}Prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
     ∀ (havoc : Nat → CallerSavedHavoc),
       ∃ (steps : Nat) (post : CallLinkState),
-        ExecLinkedBinary ${modName}LinkedChunks.flatten ${modName}Callees havoc steps
+        ExecLinkedBinary ${modName}LinkedChunks.flatten (${modName}Callees ymmInit zmmHiInit kInit) havoc steps
           (initCallLinkState init writable stackLimit) post ∧
-        steps ≤ stepBound ${modName}Prog ${modName}Links init ∧
+        steps ≤ stepBound ${modName}Prog linkTable init ∧
         post.halted = true ∧ post.rax = spec.1 ∧
         (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
         memFramePreserved init.mem0 post.mem writable ∧
@@ -294,17 +354,50 @@ theorem ${modName}_concrete_certified
         post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
         post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
         post.maxStackUsed ≤ 96 := by
-  have hst : staticStackBound ${modName}Prog (${modName}Callees.map LinkedCallee.toLinkEntry) ≤ stackLimit := by
-    rw [show ${modName}Callees.map LinkedCallee.toLinkEntry = ${modName}Links from rfl, ${modName}_static_stack_bound]
+  have hst : staticStackBound ${modName}Prog ((${modName}Callees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) ≤ stackLimit := by
+    rw [${modName}_static_stack_bound ymmInit zmmHiInit kInit]
     exact hstack
-  have hres := validateLinkedBinary_sound ${modName}Prog ${modName}Callees ${modName}Chunks ${modName}LinkedChunks
-    ${modName}_validate_linked ${modName}_frames init writable stackLimit halign hst hdisj
-    (checkProgSafe_sound ${modName}Prog _ scaleEntryPre ${modName}_check_safe init writable hpre)
+  have hres := validateLinkedBinary_sound ${modName}Prog (${modName}Callees ymmInit zmmHiInit kInit) ${modName}Chunks ${modName}LinkedChunks
+    (${modName}_validate_linked ymmInit zmmHiInit kInit) (${modName}_frames ymmInit zmmHiInit kInit) init writable stackLimit halign hst hdisj
+    (checkProgSafe_sound ${modName}Prog _ scaleEntryPre (${modName}_check_safe ymmInit zmmHiInit kInit) init writable hpre)
   dsimp only at hres
-  rw [show ${modName}Callees.map LinkedCallee.toLinkEntry = ${modName}Links from rfl, ${modName}_static_stack_bound] at hres
+  rw [${modName}_static_stack_bound ymmInit zmmHiInit kInit] at hres
+  exact hres
+
+theorem ${modName}_inclusive_resource_sound
+    (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (halign : init.rsp0.toNat % 16 = 8) (hstack : 96 ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : EntryPreSat scaleEntryPre init writable) :
+    let linkTable := (${modName}Callees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry
+    let spec := evalScalarCallProg ${modName}Prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
+      ∃ (steps totalSteps : Nat) (post : CallLinkState),
+        ExecLinkedBinaryResource ${modName}LinkedChunks.flatten (${modName}Callees ymmInit zmmHiInit kInit) havoc steps totalSteps
+          (initCallLinkState init writable stackLimit) post ∧
+        steps ≤ callerStepBound ${modName}Prog linkTable init ∧
+        totalSteps ≤ inclusiveStepBound ${modName}Prog (${modName}Callees ymmInit zmmHiInit kInit) init ∧
+        post.halted = true ∧ post.rax = spec.1 ∧
+        (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+        memFramePreserved init.mem0 post.mem writable ∧
+        post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+        post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+        post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+        post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+        post.maxStackUsed ≤ 96 := by
+  have hst : staticStackBound ${modName}Prog ((${modName}Callees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) ≤ stackLimit := by
+    rw [${modName}_static_stack_bound ymmInit zmmHiInit kInit]
+    exact hstack
+  have hres := validateLinkedBinary_inclusive_sound ${modName}Prog (${modName}Callees ymmInit zmmHiInit kInit) ${modName}Chunks ${modName}LinkedChunks
+    (${modName}_validate_linked ymmInit zmmHiInit kInit) (${modName}_frames ymmInit zmmHiInit kInit) (${modName}_resource_sound ymmInit zmmHiInit kInit) init writable stackLimit halign hst hdisj
+    (checkProgSafe_sound ${modName}Prog _ scaleEntryPre (${modName}_check_safe ymmInit zmmHiInit kInit) init writable hpre)
+  dsimp only at hres
+  rw [${modName}_static_stack_bound ymmInit zmmHiInit kInit] at hres
   exact hres
 
 #print axioms ${modName}_concrete_certified
+#print axioms ${modName}_inclusive_resource_sound
 `;
   return { leanSrc, callerLen, linkedLen, o0, o1 };
 }
@@ -375,19 +468,22 @@ static uint16_t ref_rfc1071(const uint8_t *p, size_t n, uint64_t init_sum) {
 
 __attribute__((noinline))
 static uint64_t ref_kv_lookup(const uint8_t *table, const uint8_t *key, uint64_t key_len, uint64_t mask) {
-  if (key_len > 32) return ~0ULL;
   uint64_t h = ref_fnv1a(key, (size_t)key_len);
+  uint64_t idx = h & mask;
   for (uint64_t probe = 0; probe < 8; probe++) {
-    uint64_t bucket = (h + probe) & mask;
-    const uint8_t *e = table + (bucket << 6);
-    uint64_t state, sh, slen, sval;
-    memcpy(&state, e + 0, 8);
-    memcpy(&sh, e + 8, 8);
+    const uint8_t *e = table + (idx << 5);
+    uint64_t sh, kptr_u64, slen, sval;
+    memcpy(&sh, e + 0, 8);
+    memcpy(&kptr_u64, e + 8, 8);
     memcpy(&slen, e + 16, 8);
     memcpy(&sval, e + 24, 8);
-    if (state == 1 && sh == h && slen == key_len && memcmp(e + 32, key, (size_t)key_len) == 0) {
-      return sval;
+    if (sh == h && slen == key_len) {
+      const uint8_t *stored_key = (const uint8_t *)(uintptr_t)kptr_u64;
+      if (key_len == 0 || memcmp(key, stored_key, (size_t)key_len) == 0) {
+        return sval;
+      }
     }
+    idx = (idx + 1) & mask;
   }
   return ~0ULL;
 }
@@ -483,9 +579,9 @@ int main(int argc, char **argv) {
 
   uint64_t rng = 0x20261201cafebabeULL;
 
-  // Setup KV table (64 slots, 18 populated keys of length 8..32)
+  // Setup KV table (64 slots x 32 B pointer-key layout matching kernels/nssa1/kv_lookup_caller.nssa)
   const uint64_t cap = 64, mask = cap - 1;
-  uint8_t tbl[64 * 64];
+  uint8_t tbl[64 * 32];
   memset(tbl, 0, sizeof(tbl));
   uint8_t qkeys[32][32];
   size_t qlens[32];
@@ -495,19 +591,20 @@ int main(int argc, char **argv) {
     if (k < 18) {
       uint64_t h = ref_fnv1a(qkeys[k], qlens[k]);
       uint64_t val = splitmix64(&rng);
+      uint64_t b = h & mask;
       for (uint64_t p = 0; p < 8; p++) {
-        uint64_t b = (h + p) & mask;
-        uint8_t *e = tbl + (b << 6);
-        uint64_t st; memcpy(&st, e, 8);
-        if (st == 0) {
-          uint64_t one = 1, kl = qlens[k];
-          memcpy(e + 0, &one, 8);
-          memcpy(e + 8, &h, 8);
+        uint8_t *e = tbl + (b << 5);
+        uint64_t sh; memcpy(&sh, e, 8);
+        if (sh == 0) {
+          uint64_t kptr_u64 = (uint64_t)(uintptr_t)qkeys[k];
+          uint64_t kl = qlens[k];
+          memcpy(e + 0, &h, 8);
+          memcpy(e + 8, &kptr_u64, 8);
           memcpy(e + 16, &kl, 8);
           memcpy(e + 24, &val, 8);
-          memcpy(e + 32, qkeys[k], qlens[k]);
           break;
         }
+        b = (b + 1) & mask;
       }
     }
   }
@@ -608,14 +705,70 @@ function main() {
   };
 
   try {
-    // 1. Ensure prerequisite .oleans exist in /tmp/nssa15_olean (NEVER in proofs/!)
+    // 1. Compile & consumer-verify `kv_lookup_caller` + `net_hdr_validate_2kb` via `noble-lower` + `noble-pcc`
+    //    (populates authenticated base `.olean`s in OLEAN_DIR and pins `semantics_blake3` + `inclusive_resource_verified`)
+    assert.ok(fs.existsSync(NOBLE_LOWER_BIN), `noble-lower binary missing at ${NOBLE_LOWER_BIN}`);
+    assert.ok(fs.existsSync(NOBLE_PCC_BIN), `noble-pcc binary missing at ${NOBLE_PCC_BIN}`);
+    fs.mkdirSync(OLEAN_DIR, { recursive: true });
+    const kvBin = path.join(tmpDir, 'kv_lookup_caller.bin');
+    const netBin = path.join(tmpDir, 'net_hdr_validate_2kb.bin');
+    let semanticsBlake3 = null;
+    let inclusiveResourceVerifiedAll = true;
+
+    for (const [nssaFile, outBin] of [
+      ['kv_lookup_caller.nssa', kvBin],
+      ['net_hdr_validate_2kb.nssa', netBin],
+    ]) {
+      const ssaPath = path.join(KERNELS_DIR, nssaFile);
+      const elfPath = path.join(tmpDir, `${nssaFile}.so`);
+      const witPath = path.join(tmpDir, `${nssaFile}.witness.json`);
+      const c = runCmd(NOBLE_LOWER_BIN, [
+        'compile-linked-call',
+        '--nssa',
+        ssaPath,
+        '--out-elf',
+        elfPath,
+        '--out-witness',
+        witPath,
+      ]);
+      assert.equal(c.status, 0, `noble-lower compile-linked-call ${nssaFile} failed:\n${c.stderr}\n${c.stdout}`);
+      const v = runCmd(NOBLE_PCC_BIN, [
+        'verify-linked-pcc',
+        '--ssa',
+        ssaPath,
+        '--elf',
+        elfPath,
+        '--witness',
+        witPath,
+        '--proof-dir',
+        PROOF_DIR,
+        '--lean-bin',
+        LEAN_BIN,
+        '--olean-dir',
+        OLEAN_DIR,
+      ]);
+      assert.equal(v.status, 0, `noble-pcc verify-linked-pcc ${nssaFile} failed:\n${v.stderr}\n${v.stdout}`);
+      const vj = JSON.parse(v.stdout);
+      assert.equal(vj.status, 'verified');
+      assert.equal(vj.verified, true);
+      assert.equal(vj.semantics_blake3, PINNED_CALL_LINK_SEMANTICS_BLAKE3);
+      assert.equal(vj.inclusive_resource_verified, true);
+      for (const ax of vj.axioms) {
+        assert.ok(PERMITTED_AXIOMS.has(ax), `${nssaFile}: unauthorized axiom ${ax}`);
+      }
+      semanticsBlake3 = vj.semantics_blake3;
+      inclusiveResourceVerifiedAll = inclusiveResourceVerifiedAll && vj.inclusive_resource_verified;
+      fs.writeFileSync(outBin, Buffer.from(vj.verified_linked_text_hex, 'hex'));
+    }
+
     ensureOleans(leanEnv);
 
-    // 2. Independently verify ALL 18 exported hardened theorems of `X86_64CallLinkSem` via
+    // 2. Independently verify ALL 19 exported hardened theorems of `X86_64CallLinkSem` via
     //    `#print axioms`, `leanexport` + `nanoda_bin` (strict 8 MB stack `ulimit -s 8192`),
     //    AND `leanchecker-paranoid --fresh`!
     const coreTheorems = [
       'X86_64CallLinkSem.validateLinkedBinary_sound',
+      'X86_64CallLinkSem.validateLinkedBinary_inclusive_sound',
       'X86_64CallLinkSem.checkProgSafe_sound',
       'X86_64CallLinkSem.caller_to_callee_contract',
       'X86_64CallLinkSem.stackMem_mem_unified_disjoint',
@@ -696,9 +849,12 @@ function main() {
       }
 
       const stubAxioms = parseAxioms(leanRes.stdout, s.id);
+      const exportDecls = s.isBaseline
+        ? [`${s.modName}_concrete_certified`]
+        : [`${s.modName}_concrete_certified`, `${s.modName}_inclusive_resource_sound`];
       const nanoda = runNanoda8Mb(
         s.modName,
-        [`${s.modName}_concrete_certified`],
+        exportDecls,
         tmpDir,
         leanEnv,
         !s.required
@@ -714,6 +870,11 @@ function main() {
         nanoda_8mb_ms: nanoda.nanoda_8mb_ms,
         export_bytes: nanoda.export_bytes ?? null,
         axioms: stubAxioms[`${s.modName}_concrete_certified`] || [],
+        inclusive_resource_axioms: s.isBaseline
+          ? null
+          : stubAxioms[`${s.modName}_inclusive_resource_sound`] || [],
+        inclusive_resource_verified: !s.isBaseline && nanoda.status === 'PASS',
+        universal_simd_quantified: !s.isBaseline,
         zero_bespoke_lean: true,
         zero_vacuous_hypotheses: !s.isBaseline,
         error: nanoda.error || null,
@@ -765,24 +926,7 @@ function main() {
     );
 
     // 4. AMD Zen 5 Live Runtime Benchmark (`NIX_ENFORCE_NO_NATIVE=0`) vs `clang -O2` & `-O2 -march=native`
-    assert.ok(fs.existsSync(CLI_BIN), `noble-nssa1-call binary missing at ${CLI_BIN}`);
-    const kvBin = path.join(tmpDir, 'kv_lookup_caller.bin');
-    const netBin = path.join(tmpDir, 'net_hdr_validate_2kb.bin');
-
-    for (const [nssaFile, outBin] of [
-      ['kv_lookup_caller.nssa', kvBin],
-      ['net_hdr_validate_2kb.nssa', netBin],
-    ]) {
-      const c = runCmd(CLI_BIN, [
-        'compile',
-        '--nssa',
-        path.join(NSSA1_EXAMPLES_DIR, nssaFile),
-        '--out-bin',
-        outBin,
-      ]);
-      assert.equal(c.status, 0, `noble-nssa1-call compile ${nssaFile} failed:\n${c.stderr}`);
-    }
-
+    //    (uses exact `noble-pcc`-verified linked bytes `kvBin` and `netBin` produced in step 1!)
     const perfCPath = path.join(tmpDir, 'zen5_perf.c');
     fs.writeFileSync(perfCPath, ZEN5_PERF_C);
     const benchEnv = { ...process.env, NIX_ENFORCE_NO_NATIVE: '0' };
@@ -827,8 +971,12 @@ function main() {
       generated_at_utc: new Date().toISOString(),
       cpu_model: getCpuModel(),
       status: 'PASS_NSSA15_FULL_KERNEL_SCALING_ZEN5',
+      semantics_blake3: semanticsBlake3,
+      inclusive_resource_verified: inclusiveResourceVerifiedAll,
+      universal_simd_quantified: true,
       core_module_verification: {
         module: 'X86_64CallLinkSem',
+        semantics_blake3: semanticsBlake3,
         theorems_verified: coreTheorems,
         all_axioms_pure_lean_only: true,
         axioms: coreAxioms,
@@ -839,6 +987,8 @@ function main() {
         strict_8mb_stack: true,
         zero_bespoke_lean: true,
         zero_vacuous_hypotheses: true,
+        universal_simd_quantified: true,
+        inclusive_resource_verified: true,
         intercept_0b_lean_ms: t0Lean,
         intercept_0b_leanexport_ms: t0Export,
         intercept_0b_nanoda_8mb_ms: t0Nanoda,

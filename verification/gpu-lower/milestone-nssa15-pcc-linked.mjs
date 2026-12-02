@@ -41,14 +41,18 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 const TARGET_DIR = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target-nssa15';
-const NOBLE_LOWER_BIN = path.join(TARGET_DIR, 'release', 'noble-lower');
-const NOBLE_PCC_BIN = path.join(TARGET_DIR, 'release', 'noble-pcc');
+const NOBLE_LOWER_BIN = process.env.NOBLE_LOWER_BIN || path.join(TARGET_DIR, 'release', 'noble-lower');
+const NOBLE_PCC_BIN = process.env.NOBLE_PCC_BIN || path.join(TARGET_DIR, 'release', 'noble-pcc');
 const CLANG_BIN =
   process.env.NOBLE_CLANG_BIN ||
   '/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang';
 const LEAN_BIN =
   process.env.NOBLE_LEAN_BIN ||
   '/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean';
+
+const PINNED_CALL_LINK_SEMANTICS_BLAKE3 =
+  '971a85b53a2bb81ae11a7545768ff88d63c3ff6ec91f99faa02c003acadaf6f4';
+const PERMITTED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 
 const KERNELS_DIR = path.join(REPO_ROOT, 'kernels', 'nssa1');
 const RECEIPT_PATH = path.join(
@@ -62,8 +66,8 @@ const RECEIPT_PATH = path.join(
 function findProofDir() {
   const candidates = [
     process.env.NOBLE_CALL_LINK_PROOF_DIR,
-    '/home/brittonr/git/noble/verification/gpu-lower/proofs',
     path.join(REPO_ROOT, 'verification', 'gpu-lower', 'proofs'),
+    '/home/brittonr/git/noble/verification/gpu-lower/proofs',
   ].filter(Boolean);
   for (const dir of candidates) {
     const f = path.join(dir, 'X86_64CallLinkSem.lean');
@@ -623,10 +627,16 @@ function main() {
     independentKernel: true,
   });
   assert.equal(kvVer.status, 0, `kv_lookup_caller PCC failed:\n${JSON.stringify(kvVer.json, null, 2)}`);
+  assert.equal(kvVer.json.status, 'verified');
   assert.equal(kvVer.json.verified, true);
+  assert.equal(kvVer.json.trust_model, 'lean4.35+nanoda-8MB+leanchecker-paranoid');
+  assert.equal(kvVer.json.semantics_blake3, PINNED_CALL_LINK_SEMANTICS_BLAKE3);
+  assert.equal(kvVer.json.inclusive_resource_verified, true);
   assert.equal(kvVer.json.depth, 2);
+  for (const ax of kvVer.json.axioms) assert.ok(PERMITTED_AXIOMS.has(ax), `kv_lookup_caller forbidden axiom: ${ax}`);
   assert.equal(kvVer.json.independent_kernel_recheck.nanoda_passed, true);
   assert.equal(kvVer.json.independent_kernel_recheck.nanoda_stack_size_bytes, 8388608);
+  assert.equal(kvVer.json.independent_kernel_recheck.leanchecker_paranoid_passed, true);
   console.log(
     `[PASS] kv_lookup_caller (depth=2, ${kvVer.json.caller_len}B caller / ${kvVer.json.linked_text_len}B linked, stack=${kvVer.json.static_stack_bound_bytes}B, lean=${kvVer.json.lean_ms}ms, nanoda_8MB=${kvVer.json.independent_kernel_recheck.nanoda_ms}ms)`,
   );
@@ -645,11 +655,17 @@ function main() {
     independentKernel: true,
   });
   assert.equal(netVer.status, 0, `net_hdr_validate_2kb PCC failed:\n${JSON.stringify(netVer.json, null, 2)}`);
+  assert.equal(netVer.json.status, 'verified');
   assert.equal(netVer.json.verified, true);
+  assert.equal(netVer.json.trust_model, 'lean4.35+nanoda-8MB+leanchecker-paranoid');
+  assert.equal(netVer.json.semantics_blake3, PINNED_CALL_LINK_SEMANTICS_BLAKE3);
+  assert.equal(netVer.json.inclusive_resource_verified, true);
   assert.ok(netVer.json.caller_len >= 2048, 'net_hdr_validate_2kb caller must be >= 2 KB');
   assert.equal(netVer.json.depth, 2);
+  for (const ax of netVer.json.axioms) assert.ok(PERMITTED_AXIOMS.has(ax), `net_hdr_validate_2kb forbidden axiom: ${ax}`);
   assert.equal(netVer.json.independent_kernel_recheck.nanoda_passed, true);
   assert.equal(netVer.json.independent_kernel_recheck.nanoda_stack_size_bytes, 8388608);
+  assert.equal(netVer.json.independent_kernel_recheck.leanchecker_paranoid_passed, true);
   console.log(
     `[PASS] net_hdr_validate_2kb (depth=2, ${netVer.json.caller_len}B caller / ${netVer.json.linked_text_len}B linked, stack=${netVer.json.static_stack_bound_bytes}B, lean=${netVer.json.lean_ms}ms, nanoda_8MB=${netVer.json.independent_kernel_recheck.nanoda_ms}ms)`,
   );
@@ -670,10 +686,16 @@ function main() {
     independentKernel: true,
   });
   assert.equal(midVer.status, 0, `depth2_mid PCC failed:\n${JSON.stringify(midVer.json, null, 2)}`);
+  assert.equal(midVer.json.status, 'verified');
   assert.equal(midVer.json.verified, true);
+  assert.equal(midVer.json.trust_model, 'lean4.35+nanoda-8MB+leanchecker-paranoid');
+  assert.equal(midVer.json.semantics_blake3, PINNED_CALL_LINK_SEMANTICS_BLAKE3);
+  assert.equal(midVer.json.inclusive_resource_verified, true);
   assert.equal(midVer.json.depth, 2);
   assert.equal(midVer.json.registered_in_store, true);
+  for (const ax of midVer.json.axioms) assert.ok(PERMITTED_AXIOMS.has(ax), `depth2_mid forbidden axiom: ${ax}`);
   assert.equal(midVer.json.independent_kernel_recheck.nanoda_passed, true);
+  assert.equal(midVer.json.independent_kernel_recheck.leanchecker_paranoid_passed, true);
   console.log(
     `[PASS] depth2_mid (depth=2, ${midVer.json.caller_len}B caller / ${midVer.json.linked_text_len}B linked, stack=${midVer.json.static_stack_bound_bytes}B, registered_mod=${midVer.json.registered_lean_module}, lean=${midVer.json.lean_ms}ms, nanoda_8MB=${midVer.json.independent_kernel_recheck.nanoda_ms}ms)`,
   );
@@ -693,8 +715,13 @@ function main() {
     independentKernel: true,
   });
   assert.equal(topVer.status, 0, `depth3_top PCC failed:\n${JSON.stringify(topVer.json, null, 2)}`);
+  assert.equal(topVer.json.status, 'verified');
   assert.equal(topVer.json.verified, true);
+  assert.equal(topVer.json.trust_model, 'lean4.35+nanoda-8MB+leanchecker-paranoid');
+  assert.equal(topVer.json.semantics_blake3, PINNED_CALL_LINK_SEMANTICS_BLAKE3);
+  assert.equal(topVer.json.inclusive_resource_verified, false);
   assert.equal(topVer.json.depth, 3);
+  for (const ax of topVer.json.axioms) assert.ok(PERMITTED_AXIOMS.has(ax), `depth3_top forbidden axiom: ${ax}`);
   assert.equal(
     topVer.json.static_stack_bound_bytes,
     8 + topVer.json.frame_bytes + 8 + midVer.json.static_stack_bound_bytes,
@@ -702,6 +729,7 @@ function main() {
   );
   assert.equal(topVer.json.independent_kernel_recheck.nanoda_passed, true);
   assert.equal(topVer.json.independent_kernel_recheck.nanoda_stack_size_bytes, 8388608);
+  assert.equal(topVer.json.independent_kernel_recheck.leanchecker_paranoid_passed, true);
   console.log(
     `[PASS] depth3_top (depth=3, ${topVer.json.caller_len}B caller / ${topVer.json.linked_text_len}B linked, stack=${topVer.json.static_stack_bound_bytes}B = 8+${topVer.json.frame_bytes}+8+${midVer.json.static_stack_bound_bytes}, lean=${topVer.json.lean_ms}ms, nanoda_8MB=${topVer.json.independent_kernel_recheck.nanoda_ms}ms)`,
   );
@@ -727,12 +755,14 @@ function main() {
     passed: c1a.json.error_code === 'E_PCC_LINKED_VERIFICATION_FAILED',
   });
 
-  // Control 1b: Stronger Artifact Swap (same callee `fnv1a_hash_u8` & forced symbol match -> rejected inside Lean `validateLinkedBinary`!)
+  // Control 1b: Stronger Artifact Swap (same callee `fnv1a_hash_u8`, identical frame/stack, & forced symbol match -> rejected inside Lean `validateLinkedBinary`!)
   const altMidNssa = path.join(workDir, 'depth2_alt.nssa');
-  fs.writeFileSync(
-    altMidNssa,
-    `@pre readable_const 0 64\n@pre readable_slice 0 1 4096\n@pre arg_bound 1 0 4096\nfn depth2_alt(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {\n  %h = call @fnv1a_hash_u8#4aff7e77c88a4e97(%buf, %n)\n  %x = i64.add %h, %salt\n  ret %x\n}\n`,
-  );
+  const altMidSrc = fs
+    .readFileSync(midNssa, 'utf8')
+    .replace('fn depth2_mid', 'fn depth2_alt')
+    .replace('%m3 = i64.add %m2, %hdr3', '%m3 = i64.xor %m2, %hdr3');
+  assert.notEqual(altMidSrc, fs.readFileSync(midNssa, 'utf8'), 'Control 1b alt source must mutate body');
+  fs.writeFileSync(altMidNssa, altMidSrc);
   const c1b = verifyLinked({
     ssaPath: altMidNssa,
     elfPath: midElf,
@@ -947,6 +977,9 @@ function main() {
 
   const receipt = {
     schema: 'noble-nssa15-pcc-linked-receipt/v1',
+    status: 'verified',
+    trust_model: kvVer.json.trust_model,
+    semantics_blake3: kvVer.json.semantics_blake3,
     timestamp_utc: new Date().toISOString(),
     cpu_model: getCpuModel(),
     architecture: {
@@ -958,6 +991,10 @@ function main() {
     },
     verified_callers: {
       kv_lookup_caller: {
+        status: kvVer.json.status,
+        trust_model: kvVer.json.trust_model,
+        semantics_blake3: kvVer.json.semantics_blake3,
+        inclusive_resource_verified: kvVer.json.inclusive_resource_verified,
         depth: kvVer.json.depth,
         caller_len: kvVer.json.caller_len,
         linked_text_len: kvVer.json.linked_text_len,
@@ -971,6 +1008,10 @@ function main() {
         nanoda: kvVer.json.independent_kernel_recheck,
       },
       net_hdr_validate_2kb: {
+        status: netVer.json.status,
+        trust_model: netVer.json.trust_model,
+        semantics_blake3: netVer.json.semantics_blake3,
+        inclusive_resource_verified: netVer.json.inclusive_resource_verified,
         depth: netVer.json.depth,
         caller_len: netVer.json.caller_len,
         linked_text_len: netVer.json.linked_text_len,
@@ -984,6 +1025,10 @@ function main() {
         nanoda: netVer.json.independent_kernel_recheck,
       },
       depth2_mid: {
+        status: midVer.json.status,
+        trust_model: midVer.json.trust_model,
+        semantics_blake3: midVer.json.semantics_blake3,
+        inclusive_resource_verified: midVer.json.inclusive_resource_verified,
         depth: midVer.json.depth,
         caller_len: midVer.json.caller_len,
         linked_text_len: midVer.json.linked_text_len,
@@ -1000,6 +1045,10 @@ function main() {
         nanoda: midVer.json.independent_kernel_recheck,
       },
       depth3_top: {
+        status: topVer.json.status,
+        trust_model: topVer.json.trust_model,
+        semantics_blake3: topVer.json.semantics_blake3,
+        inclusive_resource_verified: topVer.json.inclusive_resource_verified,
         depth: topVer.json.depth,
         caller_len: topVer.json.caller_len,
         linked_text_len: topVer.json.linked_text_len,

@@ -33,9 +33,15 @@ const LEAN_BIN =
 
 const OLEAN_DIR = process.env.NOBLE_FIX5_OLEAN_DIR || '/tmp/fix5-olean-storeworld';
 const PERMITTED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
+const PINNED_STORE_WORLD_SEMANTICS_BLAKE3 =
+  '6ff2da5eafb3afb59630a7f5b335feb693a5eceb6222b10f7dd3f74fbfc3fdb1';
 
 function resolveBin(name) {
   const candidates = [];
+  const envKey = `${name.toUpperCase().replace(/-/g, '_')}_BIN`;
+  if (process.env[envKey]) {
+    candidates.push(process.env[envKey]);
+  }
   if (process.env.CARGO_TARGET_DIR) {
     candidates.push(path.join(process.env.CARGO_TARGET_DIR, 'release', name));
     candidates.push(path.join(process.env.CARGO_TARGET_DIR, 'debug', name));
@@ -600,8 +606,10 @@ function main() {
     ]);
     assert.equal(pccLeanOnlyRes.status, 0, `verify-store-world-pcc (lean-only) failed:\n${pccLeanOnlyRes.stderr}\n${pccLeanOnlyRes.stdout}`);
     const pccLeanOnly = parseJsonStrict(pccLeanOnlyRes.stdout, 'verify-store-world-pcc lean-only');
+    assert.equal(pccLeanOnly.status, 'verified');
     assert.equal(pccLeanOnly.verified, true);
     assert.equal(pccLeanOnly.trust_model, 'lean4.35-only');
+    assert.equal(pccLeanOnly.semantics_blake3, PINNED_STORE_WORLD_SEMANTICS_BLAKE3);
     assert.equal(pccLeanOnly.independent_kernel_recheck, undefined);
     assertPureAxioms(pccLeanOnly.axioms, 'wire_echo_be (lean-only)');
 
@@ -624,8 +632,10 @@ function main() {
     ]);
     assert.equal(pccEchoRes.status, 0, `verify-store-world-pcc wire_echo_be failed:\n${pccEchoRes.stderr}\n${pccEchoRes.stdout}`);
     const pccEcho = parseJsonStrict(pccEchoRes.stdout, 'verify-store-world-pcc wire_echo_be');
+    assert.equal(pccEcho.status, 'verified');
     assert.equal(pccEcho.verified, true);
-    assert.equal(pccEcho.trust_model, 'lean4.35+nanoda_bin-8mb+leanchecker-paranoid-fresh');
+    assert.equal(pccEcho.trust_model, 'lean4.35+nanoda-8MB+leanchecker-paranoid');
+    assert.equal(pccEcho.semantics_blake3, PINNED_STORE_WORLD_SEMANTICS_BLAKE3);
     assertPureAxioms(pccEcho.axioms, 'wire_echo_be');
     assert.equal(pccEcho.independent_kernel_recheck.nanoda_passed, true);
     assert.equal(pccEcho.independent_kernel_recheck.nanoda_stack_size_bytes, 8388608);
@@ -649,8 +659,10 @@ function main() {
     ]);
     assert.equal(pccKvRes.status, 0, `verify-store-world-pcc kv_wire_tx failed:\n${pccKvRes.stderr}\n${pccKvRes.stdout}`);
     const pccKv = parseJsonStrict(pccKvRes.stdout, 'verify-store-world-pcc kv_wire_tx');
+    assert.equal(pccKv.status, 'verified');
     assert.equal(pccKv.verified, true);
-    assert.equal(pccKv.trust_model, 'lean4.35+nanoda_bin-8mb+leanchecker-paranoid-fresh');
+    assert.equal(pccKv.trust_model, 'lean4.35+nanoda-8MB+leanchecker-paranoid');
+    assert.equal(pccKv.semantics_blake3, PINNED_STORE_WORLD_SEMANTICS_BLAKE3);
     assertPureAxioms(pccKv.axioms, 'kv_wire_tx');
     assert.equal(pccKv.independent_kernel_recheck.nanoda_passed, true);
     assert.equal(pccKv.independent_kernel_recheck.nanoda_stack_size_bytes, 8388608);
@@ -866,6 +878,9 @@ function main() {
 
     const receipt = {
       milestone: 'NSSA-2A-RUST-PCC',
+      status: pccKv.status,
+      trust_model: pccKv.trust_model,
+      semantics_blake3: pccKv.semantics_blake3,
       title: 'End-to-End Untrusted Rust `noble-lower compile-store-world` -> Consumer `noble-pcc verify-store-world-pcc` (`X86_64StoreWorldSem` + `nanoda_bin` 8 MB + `leanchecker-paranoid --fresh`) + AMD Zen 5 PROT_NONE Execution',
       timestamp_utc: new Date().toISOString(),
       host: os.hostname(),
@@ -877,6 +892,8 @@ function main() {
       },
       programs: {
         wire_echo_be: {
+          status: pccEcho.status,
+          trust_model: pccEcho.trust_model,
           compiler_trust_role: compEcho.trust_role,
           caller_len: pccEcho.caller_len,
           linked_text_len: pccEcho.linked_text_len,
@@ -892,6 +909,8 @@ function main() {
           independent_kernel_recheck: pccEcho.independent_kernel_recheck,
         },
         kv_wire_tx: {
+          status: pccKv.status,
+          trust_model: pccKv.trust_model,
           compiler_trust_role: compKv.trust_role,
           caller_len: pccKv.caller_len,
           linked_text_len: pccKv.linked_text_len,

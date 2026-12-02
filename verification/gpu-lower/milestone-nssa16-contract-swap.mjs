@@ -45,14 +45,17 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 const TARGET_DIR = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target-nssa16';
-const NOBLE_LOWER_BIN = path.join(TARGET_DIR, 'release', 'noble-lower');
-const NOBLE_PCC_BIN = path.join(TARGET_DIR, 'release', 'noble-pcc');
+const NOBLE_LOWER_BIN = process.env.NOBLE_LOWER_BIN || path.join(TARGET_DIR, 'release', 'noble-lower');
+const NOBLE_PCC_BIN = process.env.NOBLE_PCC_BIN || path.join(TARGET_DIR, 'release', 'noble-pcc');
 const CLANG_BIN =
   process.env.NOBLE_CLANG_BIN ||
   '/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang';
 const LEAN_BIN =
   process.env.NOBLE_LEAN_BIN ||
   '/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean';
+
+const PINNED_CALL_LINK_SEMANTICS_BLAKE3 =
+  '971a85b53a2bb81ae11a7545768ff88d63c3ff6ec91f99faa02c003acadaf6f4';
 
 const PROOF_DIR = path.join(REPO_ROOT, 'verification', 'gpu-lower', 'proofs');
 const RECEIPT_PATH = path.join(
@@ -481,7 +484,7 @@ async function main() {
   assert.ok(fs.existsSync(NOBLE_PCC_BIN), `Missing ${NOBLE_PCC_BIN}`);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nssa16-contract-swap-'));
-  const oleanDir = '/tmp/nssa16-olean-cache';
+  const oleanDir = process.env.NOBLE_NSSA16_OLEAN_DIR || '/tmp/nssa16-olean-cache';
   fs.mkdirSync(oleanDir, { recursive: true });
 
   console.log('=== NSSA-1.6 Content-Addressed Abstract Contracts & Verified Late Binding ===');
@@ -559,9 +562,14 @@ async function main() {
       0,
       `verify-linked-pcc FAILED for ${spec.impl} under x86_64-avx2:\n${JSON.stringify(ver.json, null, 2)}`,
     );
+    assert.equal(ver.json.status, 'verified');
     assert.equal(ver.json.verified, true);
+    assert.equal(ver.json.trust_model, 'lean4.35+nanoda-8MB+leanchecker-paranoid');
+    assert.equal(ver.json.semantics_blake3, PINNED_CALL_LINK_SEMANTICS_BLAKE3);
+    assert.equal(ver.json.inclusive_resource_verified, true);
     assert.equal(ver.json.independent_kernel_recheck?.nanoda_passed, true);
     assert.equal(ver.json.independent_kernel_recheck?.nanoda_stack_size_bytes, 8388608);
+    assert.equal(ver.json.independent_kernel_recheck?.leanchecker_paranoid_passed, true);
     assert.equal(ver.json.callees.length, 1);
     assert.equal(ver.json.callees[0].contract_blake3, BYTE_CLASS_SCANNER_CONTRACT_BLAKE3);
     assert.equal(ver.json.callees[0].name, spec.impl);
@@ -838,6 +846,12 @@ async function main() {
     schema: 'noble-nssa16-contract-swap-receipt/v1',
     milestone: 'NSSA-1.6',
     status: 'PASS',
+    trust_model: vBase.trust_model,
+    semantics_blake3: vBase.semantics_blake3,
+    inclusive_resource_verified:
+      vBase.inclusive_resource_verified &&
+      vFast.inclusive_resource_verified &&
+      vAvx2.inclusive_resource_verified,
     binding_model: 'verified-late-binding',
     terminology_note:
       'Boot/link-time implementation selection behind an immutable abstract contract hash (verified late binding, not live runtime hot-patching).',
@@ -870,6 +884,10 @@ async function main() {
       {
         label: 'binary_a_k1_base_scalar',
         impl_name: 'k1_base_scalar',
+        status: vBase.status,
+        trust_model: vBase.trust_model,
+        semantics_blake3: vBase.semantics_blake3,
+        inclusive_resource_verified: vBase.inclusive_resource_verified,
         isa_required: 'baseline_x86_64',
         callee_byte_len: vBase.callees[0].byte_len,
         callee_static_stack_bytes: vBase.callees[0].static_stack_bytes,
@@ -887,6 +905,10 @@ async function main() {
       {
         label: 'binary_b_k1_fast_bitmask',
         impl_name: 'k1_fast_bitmask',
+        status: vFast.status,
+        trust_model: vFast.trust_model,
+        semantics_blake3: vFast.semantics_blake3,
+        inclusive_resource_verified: vFast.inclusive_resource_verified,
         isa_required: 'baseline_x86_64',
         callee_byte_len: vFast.callees[0].byte_len,
         callee_static_stack_bytes: vFast.callees[0].static_stack_bytes,
@@ -904,6 +926,10 @@ async function main() {
       {
         label: 'binary_c_k1_avx2_lut',
         impl_name: 'k1_avx2_lut',
+        status: vAvx2.status,
+        trust_model: vAvx2.trust_model,
+        semantics_blake3: vAvx2.semantics_blake3,
+        inclusive_resource_verified: vAvx2.inclusive_resource_verified,
         isa_required: 'avx2_ymm_xcr0',
         callee_byte_len: vAvx2.callees[0].byte_len,
         callee_static_stack_bytes: vAvx2.callees[0].static_stack_bytes,
