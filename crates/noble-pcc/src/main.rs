@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use noble_pcc::cli::{
     cli_arg_val, cli_has_flag, parse_lean_trust_options, try_dispatch_pcc_cli,
 };
+use noble_pcc::linkset::{authorize_now, check_locked, AdmitPolicy, LinksetManifest};
 use noble_pcc::pcc_elf::{DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR};
 use noble_pcc::pcc_linked::{
     list_contracts_json, run_verify_linked_pcc_with_profile, VerifyLinkedPccArgs,
@@ -19,6 +20,8 @@ fn print_usage() {
          Subcommands:\n\
            verify-elf-pcc          Verify scalar ELF64 PCC certificate in Lean 4.35\n\
            verify-linked-pcc       Verify compositional linked ELF64 binary (validateLinkedBinary + checkProgSafe + nanoda_bin 8MB + --target-profile)\n\
+           check-linkset           Verify locked linkset manifest C1–C4, C6–C7 + noble-linkset/v1 BLAKE3 integrity\n\
+           admit-linkset           Verify locked linkset + C5 runtime policy admission (--policy <POLICY.json>) without mutating linkset_blake3\n\
            list-contracts          List canonical content-addressed abstract contracts (contract_blake3) & admitted implementations\n\
            coverage-report         Emit canonical loader-view ELF64 PF_X coverage report from verified PCC receipts\n\
            check-coverage-gate     Fail-closed CI monotonicity gate on absolute unverified_text_bytes\n\
@@ -151,6 +154,184 @@ fn dispatch_verify_linked_pcc(rest: &[String]) {
     }
 }
 
+fn dispatch_check_linkset(rest: &[String]) {
+    let Some(manifest_path) = rest.first().filter(|s| !s.trim().is_empty() && !s.starts_with("--"))
+    else {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "error",
+                "verified": false,
+                "error_code": "E_USAGE",
+                "error": "check-linkset requires <MANIFEST.json>"
+            })
+        );
+        std::process::exit(2);
+    };
+    let raw = match std::fs::read_to_string(manifest_path) {
+        Ok(s) => s,
+        Err(e) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "verified": false,
+                    "error_code": "E_IO",
+                    "error": format!("failed reading `{manifest_path}`: {e}")
+                })
+            );
+            std::process::exit(2);
+        }
+    };
+    let manifest: LinksetManifest = match serde_json::from_str(&raw) {
+        Ok(m) => m,
+        Err(e) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "rejected",
+                    "verified": false,
+                    "error_code": "E_LINKSET_PARSE",
+                    "error": format!("invalid linkset manifest JSON: {e}")
+                })
+            );
+            std::process::exit(1);
+        }
+    };
+    match check_locked(&manifest) {
+        Ok(receipt) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&receipt).unwrap_or_default()
+            );
+        }
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "rejected",
+                    "verified": false,
+                    "error_code": err.code,
+                    "error": err.message,
+                }))
+                .unwrap_or_default()
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+fn dispatch_admit_linkset(rest: &[String]) {
+    let Some(manifest_path) = rest.first().filter(|s| !s.trim().is_empty() && !s.starts_with("--"))
+    else {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "error",
+                "admitted": false,
+                "error_code": "E_USAGE",
+                "error": "admit-linkset requires <MANIFEST.json> --policy <POLICY.json>"
+            })
+        );
+        std::process::exit(2);
+    };
+    let Some(policy_path) =
+        cli_arg_val(&rest[1..], "--policy").filter(|s| !s.trim().is_empty() && !s.starts_with("--"))
+    else {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "error",
+                "admitted": false,
+                "error_code": "E_USAGE",
+                "error": "admit-linkset requires --policy <POLICY.json>"
+            })
+        );
+        std::process::exit(2);
+    };
+    let raw_manifest = match std::fs::read_to_string(manifest_path) {
+        Ok(s) => s,
+        Err(e) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "admitted": false,
+                    "error_code": "E_IO",
+                    "error": format!("failed reading `{manifest_path}`: {e}")
+                })
+            );
+            std::process::exit(2);
+        }
+    };
+    let raw_policy = match std::fs::read_to_string(&policy_path) {
+        Ok(s) => s,
+        Err(e) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "admitted": false,
+                    "error_code": "E_IO",
+                    "error": format!("failed reading `{policy_path}`: {e}")
+                })
+            );
+            std::process::exit(2);
+        }
+    };
+    let manifest: LinksetManifest = match serde_json::from_str(&raw_manifest) {
+        Ok(m) => m,
+        Err(e) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "rejected",
+                    "admitted": false,
+                    "error_code": "E_LINKSET_PARSE",
+                    "error": format!("invalid linkset manifest JSON: {e}")
+                })
+            );
+            std::process::exit(1);
+        }
+    };
+    let policy: AdmitPolicy = match serde_json::from_str(&raw_policy) {
+        Ok(p) => p,
+        Err(e) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "rejected",
+                    "admitted": false,
+                    "error_code": "E_POLICY_PARSE",
+                    "error": format!("invalid policy JSON: {e}")
+                })
+            );
+            std::process::exit(1);
+        }
+    };
+    match authorize_now(&manifest, &policy) {
+        Ok(receipt) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&receipt).unwrap_or_default()
+            );
+        }
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "rejected",
+                    "admitted": false,
+                    "error_code": err.code,
+                    "error": err.message,
+                }))
+                .unwrap_or_default()
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--version" {
@@ -159,6 +340,14 @@ fn main() {
     }
     if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
         print_usage();
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("check-linkset") {
+        dispatch_check_linkset(&args[2..]);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("admit-linkset") {
+        dispatch_admit_linkset(&args[2..]);
         return;
     }
     if args.get(1).map(String::as_str) == Some("list-contracts") {
