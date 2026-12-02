@@ -1,0 +1,355 @@
+{
+  "schema_version": "noble-fpga-rtl-pipeline-receipt/v1",
+  "track": "fpga-rtl-pipeline",
+  "verification_tier": "T1_RTL_HARDWARE",
+  "status": "PASS",
+  "verified_at_utc": "2026-12-02T02:26:12.153Z",
+  "total_elapsed_ms": 44771.87,
+  "hourglass_nssa_to_rtl_loop": {
+    "alpha_renaming_invariant": true,
+    "kernels": {
+      "byte_class_scanner": {
+        "module_name": "noble_k1_axi_stream",
+        "sv_filename": "noble_k1_axi_stream.sv",
+        "ssa_blake3": "9e356942f456501b5578801a196278a710e8b241ab0aef93fd834c358571a93c",
+        "source_blake3": "bf042efee2c8982078f76656fec465baa0d807592f45d47e09ee4149a6a8fa20",
+        "schedule_blake3": "fdc1d556da18f29db9e7b7c732836679b1ed42945f2b24ba2dd1850bb52603dc",
+        "sv_blake3": "e8a65498698643f9ecd77b8958fa8b7be45b9557842ee3fc6071da5d704cfebf",
+        "sv_bytes": 3455,
+        "sv_lines": 109,
+        "exact_latency_formula": "n + 2",
+        "resources": {
+          "latency_cycles": 2,
+          "initiation_interval": 1,
+          "lut_estimate": 148,
+          "ff_estimate": 199,
+          "bram_blocks": 0,
+          "dsp_slices": 0
+        },
+        "identity": {
+          "spec_id": "a753f4e65c59a5870b7069e0365ad9f24889c33cb4f42f930a5870fc5ccf8afb",
+          "contract_id": "f1646a1491803e79dd3e1776e58b2b0c1ea5fca144cd904aefc528a4b851711a",
+          "abi_id": "d0ab25606773dda63c54f37b0e4927e8b55e78d5144110bc4e90cd0db1508427",
+          "impl_cert_blake3": "b4679231813a6dc3a1a8f48108b3cbb06b7bace2e40a829a125cb642d6d919f5",
+          "verification_tier": "T1_RTL_HARDWARE",
+          "impl_cert": {
+            "abi_id": "d0ab25606773dda63c54f37b0e4927e8b55e78d5144110bc4e90cd0db1508427",
+            "artifact_blake3": "e8a65498698643f9ecd77b8958fa8b7be45b9557842ee3fc6071da5d704cfebf",
+            "canonical_tier": "T1_RTL_HARDWARE",
+            "checker_id": "lean-4.35.0+nanoda_bin-8mb+leanchecker-paranoid",
+            "core_sem_id": "noble-ssa-stream-sem/v1",
+            "isa_required": [
+              "axi4_stream_8b_to_64b",
+              "fpga_lut6",
+              "sync_reset_active_low"
+            ],
+            "residual_assumptions": [
+              "External EDA simulators (verilator / iverilog / yosys) checked at runtime; when absent on host, cycle-accurate RTL simulation is executed deterministically in Bun in 1-to-1 lockstep with the Lean-verified transition relation.",
+              "Place-and-route / FPGA synthesis toolchain (Vivado / Quartus / Yosys) preserves IEEE 1800 synthesizable SystemVerilog clocked semantics within timing closure."
+            ],
+            "target_sem_id": "FpgaRtlPipelineSem.stepK1 k1Mask64",
+            "verification_tier": "T1_RTL_HARDWARE"
+          }
+        },
+        "sv_structural_validation": {
+          "ok": true,
+          "module_name": "noble_k1_axi_stream",
+          "begin_end_pairs": 9,
+          "required_ports_checked": 10,
+          "errors": []
+        },
+        "lean_binding": {
+          "module": "FpgaRtlPipelineSem",
+          "state_type": "K1RtlState",
+          "step_fn": "stepK1 k1Mask64",
+          "grade_def": "k1ResourceGrade",
+          "theorems": [
+            "FpgaRtlPipelineSem.lut64Match_k1Mask64_eq_isRespWireCtrlByte",
+            "FpgaRtlPipelineSem.rtl_k1_stream_sound",
+            "FpgaRtlPipelineSem.rtl_k1_exact_latency",
+            "FpgaRtlPipelineSem.rtl_k1_ii1_throughput",
+            "FpgaRtlPipelineSem.rtl_k1_backpressure_invariant",
+            "FpgaRtlPipelineSem.rtl_k1_input_bubble_invariant"
+          ]
+        }
+      },
+      "fnv1a_hash_u8": {
+        "module_name": "noble_fnv1a_axi_stream",
+        "sv_filename": "noble_fnv1a_axi_stream.sv",
+        "ssa_blake3": "5f5c76ffa80623c64987b70c8707cd0fb81e4b3f1de2f3d91d1f7fb80b2198aa",
+        "source_blake3": "42ee9b2149830ad2f42933249b7c0a02ca102d2576be97e9a8706ccf571826ea",
+        "schedule_blake3": "9a92c4deaff5977180f33e8d8ddb04b4400e43562b351b1869ad65668ac4d7ad",
+        "sv_blake3": "79c46dc694a3939ab3fa9f8f586f9db694c75c4412065fad5e8fb4c3ccbcf99a",
+        "sv_bytes": 3409,
+        "sv_lines": 98,
+        "exact_latency_formula": "n + 1",
+        "resources": {
+          "latency_cycles": 1,
+          "initiation_interval": 1,
+          "lut_estimate": 264,
+          "ff_estimate": 140,
+          "bram_blocks": 0,
+          "dsp_slices": 0
+        },
+        "identity": {
+          "spec_id": "fb711f00d3453be3144e31bd0a32d53706fb6611bf1b3cd2edf5a0fb175ad41f",
+          "contract_id": "196d591ba8b0ef6661b6440dd039d733eb489bbf5bca232c6bb823d879e9c1cb",
+          "abi_id": "92edaf1e9d078f62284c2c6038bf6f01c5ebe320a5d91c04d4f62abaf36fddee",
+          "impl_cert_blake3": "f982958b038f4c3683f6c3a0abccff588c3dbbe6f1895fb0290c2c0560e83948",
+          "verification_tier": "T1_RTL_HARDWARE",
+          "impl_cert": {
+            "abi_id": "92edaf1e9d078f62284c2c6038bf6f01c5ebe320a5d91c04d4f62abaf36fddee",
+            "artifact_blake3": "79c46dc694a3939ab3fa9f8f586f9db694c75c4412065fad5e8fb4c3ccbcf99a",
+            "canonical_tier": "T1_RTL_HARDWARE",
+            "checker_id": "lean-4.35.0+nanoda_bin-8mb+leanchecker-paranoid",
+            "core_sem_id": "noble-ssa-stream-sem/v1",
+            "isa_required": [
+              "axi4_stream_8b_to_64b",
+              "fpga_lut6",
+              "sync_reset_active_low"
+            ],
+            "residual_assumptions": [
+              "External EDA simulators (verilator / iverilog / yosys) checked at runtime; when absent on host, cycle-accurate RTL simulation is executed deterministically in Bun in 1-to-1 lockstep with the Lean-verified transition relation.",
+              "Place-and-route / FPGA synthesis toolchain (Vivado / Quartus / Yosys) preserves IEEE 1800 synthesizable SystemVerilog clocked semantics within timing closure."
+            ],
+            "target_sem_id": "FpgaRtlPipelineSem.stepFnv1a fnv1aPrime",
+            "verification_tier": "T1_RTL_HARDWARE"
+          }
+        },
+        "sv_structural_validation": {
+          "ok": true,
+          "module_name": "noble_fnv1a_axi_stream",
+          "begin_end_pairs": 9,
+          "required_ports_checked": 10,
+          "errors": []
+        },
+        "lean_binding": {
+          "module": "FpgaRtlPipelineSem",
+          "state_type": "Fnv1aRtlState",
+          "step_fn": "stepFnv1a fnv1aPrime",
+          "grade_def": "fnv1aResourceGrade",
+          "theorems": [
+            "FpgaRtlPipelineSem.rtl_fnv1a_stream_sound",
+            "FpgaRtlPipelineSem.rtl_fnv1a_exact_latency",
+            "FpgaRtlPipelineSem.rtl_fnv1a_ii1_throughput",
+            "FpgaRtlPipelineSem.rtl_fnv1a_backpressure_invariant",
+            "FpgaRtlPipelineSem.rtl_fnv1a_input_bubble_invariant"
+          ]
+        }
+      }
+    }
+  },
+  "eda_toolchain_probe": {
+    "tools": {
+      "verilator": {
+        "available": false,
+        "path": null
+      },
+      "iverilog": {
+        "available": false,
+        "path": null
+      },
+      "yosys": {
+        "available": false,
+        "path": null
+      }
+    },
+    "any_external_eda_present": false,
+    "lint_results": {},
+    "honest_disclosure": "verilator/iverilog/yosys are not installed on host PATH; SystemVerilog was validated by structural IEEE 1800 synthesizable-subset checks, 1-to-1 lockstep cycle-accurate Bun RTL simulation (12,000 packet streams), and pure Lean 4.35 + nanoda_bin (8 MB) + leanchecker-paranoid proofs."
+  },
+  "cycle_accurate_simulation": {
+    "elapsed_ms": 1962.96,
+    "exhaustive_256_byte_lut6_passed": true,
+    "fnv1a_standard_vectors_passed": 4,
+    "total_streams_verified": 12000,
+    "total_frames_verified": 73496,
+    "total_clock_cycles_simulated": 9668207,
+    "total_mismatches": 0,
+    "k1": {
+      "total_streams": 6000,
+      "single_frame_streams": 1513,
+      "empty_frame_checks": 1,
+      "multi_frame_back_to_back_streams": 2990,
+      "backpressure_stalled_streams": 5999,
+      "input_bubble_streams": 1496,
+      "total_frames_verified": 36748,
+      "total_bytes_simulated": 2081175,
+      "total_cycles_simulated": 4859209,
+      "total_stall_cycles_injected": 2696763,
+      "max_frame_bytes": 4096,
+      "exact_latency_verified_runs": 1513,
+      "ii1_verified_runs": 2990,
+      "mismatches": 0
+    },
+    "fnv1a": {
+      "total_streams": 6000,
+      "single_frame_streams": 1513,
+      "empty_frame_checks": 1,
+      "multi_frame_back_to_back_streams": 2990,
+      "backpressure_stalled_streams": 5999,
+      "input_bubble_streams": 1496,
+      "total_frames_verified": 36748,
+      "total_bytes_simulated": 2081175,
+      "total_cycles_simulated": 4808998,
+      "total_stall_cycles_injected": 2657055,
+      "total_shift_add_equiv_checks": 2151942,
+      "max_frame_bytes": 4096,
+      "exact_latency_verified_runs": 1513,
+      "ii1_verified_runs": 2990,
+      "mismatches": 0
+    },
+    "negative_controls": [
+      {
+        "name": "corrupted_k1_lut6_mask",
+        "witness": "[0x0A]",
+        "expected": "1",
+        "observed_buggy": "0",
+        "caught": true
+      },
+      {
+        "name": "missing_k1_tlast_reset",
+        "witness": "[[0x0A], [0x0A]]",
+        "expected": [
+          "1",
+          "1"
+        ],
+        "observed_buggy": [
+          "1",
+          "2"
+        ],
+        "caught": true
+      },
+      {
+        "name": "dropped_beat_under_backpressure",
+        "witness": "[0x0A, 0x24] @ readys=[1,0,1,1,1]",
+        "expected": "2",
+        "observed_buggy": "1",
+        "caught": true
+      },
+      {
+        "name": "missing_fnv1a_tlast_reset",
+        "witness": "[[0x41], [0x41]]",
+        "expected": [
+          "0xaf63fc4c860222ec",
+          "0xaf63fc4c860222ec"
+        ],
+        "observed_buggy": [
+          "0xaf63fc4c860222ec",
+          "0x9086307b5a0ebf7"
+        ],
+        "caught": true
+      },
+      {
+        "name": "corrupted_fnv1a_prime",
+        "witness": "[0x41]",
+        "expected": "0xaf63fc4c860222ec",
+        "observed_buggy": "0xe3715f6801dfff88",
+        "caught": true
+      }
+    ]
+  },
+  "lean_verification": {
+    "module": "FpgaRtlPipelineSem",
+    "lean_file": "verification/gpu-lower/proofs/FpgaRtlPipelineSem.lean",
+    "lean_file_blake3": "5fb963832dd8582f05a0cc9db028ed7ef285001d0a18631aa9044ed6d2601f8d",
+    "lean_version": "4.35.0",
+    "lean_compile_ms": 963.87,
+    "leanexport_ms": 560.39,
+    "export_bytes": 9142246,
+    "export_blake3": "141694e176c24e3575548c1247ee7841ecec6abb964aee66f8fda958bf52a9ae",
+    "nanoda_passed": true,
+    "nanoda_ms": 299.15,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_declarations_checked": 2608,
+    "leanchecker_paranoid_fresh_passed": true,
+    "leanchecker_paranoid_ms": 40658.07,
+    "permitted_axioms_only": true,
+    "zero_sorry_ax": true,
+    "zero_native_axioms": true,
+    "axioms_by_theorem": {
+      "FpgaRtlPipelineSem.lut64Match_k1Mask64_eq_isRespWireCtrlByte": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.backpressure_stall_invariant": [
+        "propext"
+      ],
+      "FpgaRtlPipelineSem.rtl_k1_stream_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.rtl_k1_exact_latency": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.rtl_k1_ii1_throughput": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.rtl_k1_backpressure_invariant": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.rtl_k1_input_bubble_invariant": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.rtl_fnv1a_stream_sound": [
+        "propext",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.rtl_fnv1a_exact_latency": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.rtl_fnv1a_ii1_throughput": [
+        "propext",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.rtl_fnv1a_backpressure_invariant": [
+        "propext",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.rtl_fnv1a_input_bubble_invariant": [
+        "propext",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.neg_corrupted_k1_lut_mask_refuted": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.neg_missing_tlast_reset_breaks_back_to_back_frames": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.neg_dropped_beat_under_backpressure_refuted": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.neg_missing_fnv1a_tlast_reset_refuted": [
+        "propext",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.fpga_rtl_pipeline_master_certificate": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ]
+    },
+    "lean_negative_controls_proved": 4
+  },
+  "hygiene": {
+    "stray_olean_files_in_proofs_dir": 0
+  }
+}
