@@ -1,0 +1,130 @@
+= Noble `NSSA-2B` Direction, Open Architectural Boundaries, and Exit Gates
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, nssa-2b, open-boundaries, roadmap, tcb, store-world, virtio, kill-criteria
+:updated: 2026-12-02
+
+== 1. Honest Assessment & Strongest Defensible Claim Today
+
+Independent source-level theory review (at `5d4655ae`) and five rounds of adversarial TCB audits (through `f97b3720` and leaf/report closures at `9d66070b`) converge on one clear summary:
+
+* **What is established:** Noble's Proof-Carrying Code architecture (`CheckerAccepts(program, cert) => RequiredProperty(program)`), consumer-owned Lean 4.35 statement binding, strict 3-axiom auditing (`["propext", "Classical.choice", "Quot.sound"]`), independent Rust kernel `nanoda_bin` (8 MiB stack) + `leanchecker-paranoid --fresh` replay, and compositional native refinement (`validateLinkedBinary_sound`, `checkProgSafe_sound`, `X86_64StoreWorldSem`) are mathematically sound foundations with **zero logical inconsistencies** observed in inspected core theories.
+* **Strongest defensible claim today:** Noble provides substantive, compositional formal verification for **supported program fragments** (scalar linked callers, contract-bound late-bound implementations, 2 hardcoded stateful `StoreWorld` programs, and 6 standalone PIC leaf kernels embedded in a live bare-metal PVH unikernel), establishing functional correctness, memory safety, bounded termination, and selected resource properties under explicit contracts and machine models.
+* **What is NOT yet established:** Whole-language soundness across arbitrary AI-authored multi-target programs, full unikernel verification, or execution-level correspondence across all standalone target prototypes. Closing the gap between strong *fragment* theorems and one *composed end-to-end acceptance pipeline* is the exact mandate of **`NSSA-2B`**.
+
+== 2. Brutally Honest Catalog of Known Architectural & Capability Boundaries
+
+These are real current limits (not hidden defects) that every design decision, benchmark report, and external claim must state plainly:
+
+=== 2.1 Unikernel Verified Executable Coverage (`1.48%`) & In-Guest Self-Measurement
+
+* In the latest HW-56 Cloud Hypervisor and QEMU KVM PVH unikernel images (`verification/gpu-lower/receipts/hw56-6kernel-virtio-unikernel-receipt.json`), **`790 / 53,248` executable bytes (`1.48%`)** are formally verified across the 6 consumer-checked RX leaf slots.
+* The remaining **`52,458` executable bytes (`98.52%`)** — boot assembly, 4 KB page-table setup, PCI MMIO discovery, ARP/IPv4/TCP framing, and the RESP command parser/dispatcher — remain unverified C/assembly behind the FFI shell.
+* In-guest RX BLAKE3 verification before opening VirtIO networking is **self-measurement executed by unverified boot code**, not a hardware root of trust; host-side `noble-pcc verify-leaf-pcc` on the final PVH ELF provides the cryptographic pre-boot check.
+
+=== 2.2 Fixed Program Selectors (`StoreWorld` & `noble-json`)
+
+* **`StoreWorld` (`crates/noble-pcc/src/pcc_store_world.rs`):** `StoreWorldProgram` currently accepts exactly **2 hardcoded canonical programs** (`wire_echo_be` and `kv_wire_tx`). There is not yet a consumer-owned `.nssa` -> `StoreWorldProg` parser accepting arbitrary AI-written stateful `.nssa` programs.
+* **`noble-json` (`tools/noble-json/`):** The RFC 8259 portable JSON prototype accepts **1 canonical AST** lowering to x86_64 (`187 B`) and wasm32 (`247 B`), not a general JSON schema/parser compiler.
+
+=== 2.3 Offline Receipt Transport & Local `.olean` Cache Boundaries
+
+* **Unsigned offline JSON receipts:** Milestone and coverage receipts are offline JSON files without cryptographic signatures, PKI chains, or clean-worktree attestations. Commit `9e9aec2f` wired `git_commit` and `noble_pcc_sha256` into `NSSA-1.5`/`1.6`/`2A` harnesses, while existing `hw56` and `NSSA` receipts still need regeneration after the `9d66070b` `noble-pcc` binary update.
+* **Unkeyed `.olean` manifests without `--require-pinned-oleans`:** Base `.olean` cache sidecar manifests verify internal consistency and source hashes, but an attacker with local write permission to the cache directory can modify an unpinned manifest unless `--require-pinned-oleans` is enforced.
+
+=== 2.4 Residual `bv_decide` in Non-Root Helper Lemmas
+
+* Export-closure axiom audits on every flagship theorem confirm `0` native axioms (`⊆ ["propext", "Classical.choice", "Quot.sound"]`).
+* However, `bv_decide` invocations still remain in non-root/legacy helper tactics inside two pinned closure modules:
+** `verification/gpu-lower/proofs/X86_64LoopInv.lean` (lines `873`, `1867–1976`, `2231–2267`)
+** `verification/gpu-lower/proofs/X86_64MemSem.lean` (lines `2481`, `3733–3736`)
+* While unreferenced by flagship theorem export closures, their presence contradicts blanket claims of "zero `bv_decide` in canonical proof source files" until removed or isolated out of pinned closures.
+
+=== 2.5 Standalone Prototypes Not Yet Wired Into Rust `noble-lower` / `noble-pcc`
+
+* The following verified Lean 4.35 + `nanoda_bin` modules are currently **standalone prototypes** exercised only by dedicated `.mjs` harnesses, with explicit model-adequacy boundaries:
+** **WASM (`NobleCoreWasmT2Sem`, `tools/noble-wasm-unikernel/nssa-to-wasm.mjs`):** Direct JS `.nssa -> .wasm` compiler is completely separate from Rust `noble-lower`; Lean theorem covers function-body bytes + import policy, while full WASM module linking and host/browser JIT remain outside the Lean TCB (`T2_PORTABLE_BYTECODE`).
+** **RISC-V (`Riscv64InOrderSem`):** Proves exact cycles under an explicit cost model (`15 + 9*len`), but hardware/memory-system correspondence to a concrete in-order core and Rust codegen are not yet wired.
+** **FPGA/RTL (`FpgaRtlPipelineSem`, `tools/noble-rtl/`):** Proves clocked Lean transition timing (`II=1`, latency under readiness assumptions); the SystemVerilog emitter performs structural checks, not a proved semantic RTL equivalence check.
+** **Theory & TCB Prototypes (`NobleAccBoundsSem`, `NobleOmniActorsSem`, `NobleHintCutSem`, `X86_64CheckEnvSem`, `X86_64PccTcbSem`, `NobleJsonPortableSem`):** Verified standalone in Lean 4.35 + `nanoda_bin` + `leanchecker-paranoid`, pending integration into the Rust `noble-ssa` / `noble-lower` / `noble-pcc` pipeline.
+
+=== 2.6 Semantic Precision Gaps Flagged by External Theory Review (`5d4655ae`)
+
+* **`X86_64VirtioDmaSem.VerifiedPktProcessor` isolation gap:** Currently proves *write isolation* (`memFramePreserved` outside `[bufPtr, bufPtr + pktLen)`), which does **not** prove *read-dependence restriction* (that outputs cannot depend on device-owned memory) or *execution-level issued-access restriction* (that the CPU never issues a load/store to forbidden memory).
+* **Resource-bound units & nested composition:** Modeled interpreter transitions, executed ISA instructions, processor cycles, and wall-clock time are distinct units. `X86_64StoreWorldSem` lacks `CalleeResourceSound` inclusive bounds, and `X86_64CallLinkSem` currently drops `inclusive_resource_verified` to `false` on depth-3 callers (`depth3_top`) importing registered depth-2 callees.
+* **Non-vacuity & liveness wording:** Entry preconditions need explicit satisfiability witnesses (`∃ init writable, EntryPreSat`) so an unsatisfiable contract cannot pass vacuously. Service theorems establish *bounded per-step totality + invariant preservation* over finite traces, not full *service liveness* (fair scheduling, eventual delivery, or starvation freedom).
+
+=== 2.7 Pre-`NSSA-2B` Round-5 TCB Closures Remaining at `9d66070b`
+
+Commit `9d66070b` closed the Round-5 leaf/report findings (`F1` non-exec physical `p_paddr` aliasing in `pcc_leaf.rs`, `F8` failure classification, `F9` strict trust equality in `pcc_report.rs`, Astra P1 `#1`/`#4`/`#5` cold-build source snapshot + real 47 B FNV fixture). Before opening `NSSA-2B` production acceptance on top of `verify-linked-pcc` / `--register-store`, two Round-5 linked-verifier findings still require closure plus receipt refresh:
+
+1. **`pcc_linked.rs` replay staging & search-path order (Fable `F2` / Astra P1 `#2`):** Port the private `0o500` staged-closure directory model from `pcc_leaf.rs` to `pcc_linked.rs`, placing consumer output `.olean` **first** on `LEAN_PATH` before `CALL_LINK_LEAN_MODULES` and admitted callee `.olean`s, with a stale/rogue `NoblePccLinked_*.olean` negative test.
+2. **Callee-store disk `Builtin` origin rejection (Astra P1 `#3`):** Reject disk store records claiming `CalleeOrigin::Builtin` during `CalleeRegistry` deserialization (`crates/noble-ssa/src/nssa_call_ir.rs`) so external store files cannot bypass `CertifiedCaller` sidecar/ISA-eligibility checks.
+3. **Scaling sweep honesty (`F4`) & post-fix receipt refresh:** Re-run `HW-56` and `NSSA-1.5`/`1.6`/`2A` against the post-fix `noble-pcc` binary so all committed receipts carry matching `git_commit` and `noble_pcc_sha256`.
+
+== 3. Active Project Direction: `NSSA-2B` — Composed Stateful Acceptance Pipeline & Precision Upgrades
+
+`NSSA-2B` converts Noble's strongest fragment theorems into one unified, consumer-owned stateful acceptance pipeline and materially expands verified bare-metal unikernel code:
+
+=== Pillar 1: Consumer-Owned `.nssa` -> `StoreWorldProg` Composed Acceptance (`verify-store-world-pcc --ssa`)
+
+* Extend `crates/noble-ssa` (minimal `#![forbid(unsafe_code)]` parser/AST subset) and `crates/noble-lower` to parse and compile arbitrary well-typed stateful `.nssa` programs (big-endian packed wire views, tagged enums, bounded slices, linear `World` tables, bounded loops, and BLAKE3-bound leaf calls) into `StoreWorldProg` + loader-view ELF64 + data-only witness.
+* Extend `crates/noble-pcc verify-store-world-pcc --ssa <file.nssa>` to independently parse the consumer's `.nssa` source, bind its content-addressed `ssa_blake3`, extract loader-view ELF bytes, and instantiate **ONE composed acceptance theorem** in Lean 4.35:
++
+`ConsumerParses(src) ∧ LoaderViewExtracts(elf) ∧ CheckSafe(prog, pre) ∧ ValidateStoreWorldLinked(prog, elf, callees) => Exec(elf) refines Eval(src)`
+* Eliminate the 2-program enum bottleneck (`WireEchoBe` / `KvWireTx`) while retaining both as regression benchmarks.
+
+=== Pillar 2: Porting Unikernel RESP Wire Parser & Command Dispatcher Out of C Into Verified `StoreWorld` `.nssa`
+
+* Replace the unverified C RESP2 wire parser and command dispatcher inside the bare-metal PVH unikernel with consumer-verified `StoreWorld` `.nssa` compiled via `noble-lower` and verified directly on the final PVH ELF by `noble-pcc`.
+* Drive verified executable coverage materially above `790 B` while strictly reducing **`unverified_text_bytes` below `52,458 B`** (enforced fail-closed by `noble-pcc check-coverage-gate --require-provenance` in CI; never ratio-gamed).
+
+=== Pillar 3: 3-Tier Memory Ownership Upgrade on `X86_64VirtioDmaSem.VerifiedPktProcessor`
+
+* Upgrade `X86_64VirtioDmaSem.VerifiedPktProcessor` so DMA/packet-processing safety states all three properties explicitly and separately:
+** **Write restriction:** Every byte outside CPU-owned `[bufPtr, bufPtr + pktLen)` is unchanged after execution.
+** **Read-dependence restriction:** Output values and written buffer bytes depend solely on CPU-owned memory inside `[bufPtr, bufPtr + pktLen)` (matching `ParTask` non-interference discipline).
+** **Execution-level issued-access restriction:** Every load and store address issued along the modeled execution trace lies strictly within permitted CPU-owned memory (refuting programs that read forbidden device-owned memory and discard the result).
+
+=== Pillar 4: Inclusive Resource Bounds, Depth-2/3 Composition & Non-Vacuity Witnesses
+
+* **Explicit units:** Name all x86_64 resource bounds strictly in **modeled machine instructions / abstract steps** (never conflated with out-of-order CPU cycles).
+* **`StoreWorld` inclusive resources:** Add `CalleeResourceSound` and `validateStoreWorldLinked_inclusive_sound` to `X86_64StoreWorldSem` and wire it into `pcc_store_world.rs`.
+* **Nested depth-2/3 inclusive composition:** Persist and verify inclusive resource contracts through `caller_to_callee_contract` and `--register-store` so depth-3 callers (`depth3_top` and multi-layer RESP handlers) achieve `inclusive_resource_verified = true`.
+* **Non-vacuity witnesses (`EntryPreSat`):** Require an explicit constructive satisfiability theorem (`∃ init writable, EntryPreSat pre init writable`) checked for every admitted caller/StoreWorld contract so unsatisfiable preconditions fail closed.
+
+== 4. Explicit Kill Criteria & Exit Gates for `NSSA-2B`
+
+=== 4.1 Hard Prerequisites (Before Landing `NSSA-2B` Acceptance on `main`)
+
+1. Close remaining Round-5 `pcc_linked.rs` replay staging (`F2` / Astra P1 `#2`) and `CalleeRegistry` disk `Builtin` rejection (Astra P1 `#3`), with targeted negative tests.
+2. Refresh `HW-56` and `NSSA-1.5`/`1.6`/`2A` receipts against the updated `noble-pcc` binary (`git_commit` + `noble_pcc_sha256` synchronized).
+
+=== 4.2 `NSSA-2B` Exit Gates (All Required for Sign-Off)
+
+[cols="1,3", options="header"]
+|===
+| Gate | Mandatory Criterion
+
+| **G1 — Composed Stateful Acceptance**
+| `noble-pcc verify-store-world-pcc --ssa` verifies an unseen consumer-supplied stateful `.nssa` program (zero hardcoded program enum, zero bespoke per-function Lean) under `trust_model = lean4.35+nanoda-8MB+leanchecker-paranoid`, strict `8,388,608 B` `nanoda_bin` stack, `0 sorryAx`, `0` native axioms, plus non-vacuity (`∃ init writable, EntryPreSat`).
+
+| **G2 — Monotonic Unikernel Coverage Reduction**
+| Live Cloud Hypervisor + QEMU KVM PVH unikernel boots with verified StoreWorld RESP parser/dispatcher replacing C hot-path code: `verified_exec_bytes` materially `> 790 B`, `unverified_text_bytes` strictly `< 52,458 B`, `provenance_verified = true`, `13/13` conformance on both hypervisors, `100%` host + in-guest tamper rejection.
+
+| **G3 — 3-Tier DMA Ownership Precision**
+| `X86_64VirtioDmaSem.VerifiedPktProcessor` proves write, read-dependence, and issued-access restrictions under `nanoda_bin` 8 MiB + `leanchecker-paranoid --fresh`, with explicit Lean negative counterexamples refuting a forbidden-read-and-discard processor.
+
+| **G4 — Depth-Composing Inclusive Resources**
+| Both `X86_64StoreWorldSem` and depth-3 `X86_64CallLinkSem` callers (`depth3_top`) prove `inclusive_resource_verified = true` in modeled instruction/step units with zero dropped resource flags.
+
+| **G5 — Silicon & Negative Controls**
+| `>= 5,000` AMD Zen 5 `PROT_NONE` guard-page executions on every new compiled StoreWorld binary (`0` mismatches, `0` ABI clobbers, `0` SIGSEGV) plus exact `E_*` lying-compiler negative controls (tampered ELF bytes, forged witness stack/hash, smuggled tactic, unsatisfiable contract, unsafe out-of-bounds `.nssa`).
+|===
+
+=== 4.3 Binding Kill Criteria (Immediate Halt / Redesign Trigger)
+
+* **Superlinear verification growth:** Superlinear `nanoda_bin` 8 MiB check-time growth across 3 consumer-parsed StoreWorld `.nssa` caller sizes (e.g., `~1 KB` -> `~4 KB` -> `~16 KB`), or stack overflow under strict `ulimit -s 8192`.
+* **Bespoke proof leakage:** Any requirement for hand-written per-function Lean proofs to admit a new well-typed `StoreWorld` `.nssa` program.
+* **Coverage regression:** Any build that increases absolute loader-view `unverified_text_bytes` (`>= 52,458 B`) or fails `check-coverage-gate --require-provenance`.
+* **Vacuous or weakened admission:** Any admitted contract lacking a constructive `EntryPreSat` witness, any downgrade from `lean4.35+nanoda-8MB+leanchecker-paranoid` on production receipts, or any `sorryAx` / native axiom entering an exported theorem closure.

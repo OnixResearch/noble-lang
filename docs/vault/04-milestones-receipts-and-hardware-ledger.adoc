@@ -1,0 +1,334 @@
+= Noble Milestones, Cryptographic Receipts, and Hardware Verification Ledger
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, milestones, receipts, hardware-ledger, pcc, nanoda, unikernel, wasm, trust-roots
+:updated: 2026-12-02
+
+== 1. Chronological Milestone Ledger (`GPU-HW-34` -> `v0-final` -> `NSSA-0..3A` -> `HW-56`)
+
+All figures, commit SHAs, theorem counts, and cryptographic digests below are sourced directly from committed receipts under `verification/gpu-lower/receipts/` and `tools/*/receipts/`, and from compiled-in constants in `crates/noble-pcc/src/`. Every canonical Lean 4.35 theorem listed carries `0 sorryAx`, `0` native axioms, and permitted axioms strictly a subset of `["propext", "Classical.choice", "Quot.sound"]`.
+
+=== 1.1 Pre-Cutover Hardware & Unikernel Foundations (`GPU-HW-34..54`, tag `v0-final`)
+
+* **`GPU-HW-34` (`06847179`, `verification/gpu-lower/receipts/hw34-tensor-superopt-receipt.json`):** Batched `B=16` constrained superoptimization and tensor-core inference on NVIDIA GB10 (`RWKV7-G1j-1.5B`, `20` PTX kernels, `69.07–69.24 tok/s`, Alive2 v21.0 bounded refinement + static affine disjointness).
+* **`GPU-HW-42C` / `43` / `44` (`06847179`, `1616f2e1`, `f195bcd9`):** Neutral-prompting ablation (`hw42c-neutral-ablation-receipt.json`), 100-task crossover study isolating the unguided timeout cliff at `T2` (`hw43-crossover-100-receipt.json`), and dominance evaluation (`hw44-dominance-receipt.json`).
+* **`GPU-HW-45D` (`hw45-pcc-btv-receipt.json`):** Hardened Tier-A Proof-Carrying ELF consumer (`noble-pcc-btv/v2`, data-only `.note.noble.proof`, zero producer tactics): `26/26` tasks proved and verified (`16` frozen + `10` held-out), `312/312` W^X `mmap` differential vectors passed, `29/29` red-team attacks rejected, `0` `dlopen`, `0 sorryAx`.
+* **`GPU-HW-47B` & `GPU-HW-48B` (`cefba601`, `hw47-loop3-resp-btv-receipt.json`, `hw48-unbounded-pcc-receipt.json`):** Transition from bounded loop unrolling (`3/3` RESP kernels, `2.36×` geomean 1 MB speedup, `10/10` red-team rejected) to unbounded-length Tier-A PCC (`6/6` RESP kernels proved unbounded, `60/60` W^X differential vectors through `1,048,576 B`).
+* **`GPU-HW-49B` / `50B` / `51B` (`1821024b`, `692e78b3`, `610e2a15`):** Eliminated all library native axioms (`0` library native axioms in `hw49-a-grade-simd-receipt.json`); added native AVX2 emitter + inseparable checked-call W^X trampoline (`hw50-auto-avx2-checked-exec-receipt.json`); added AVX-512BW full-u8 schedule, SHA-256-pinned Lean 4.35 + `libleanshared.so`, independent Rust kernel `nanoda_bin` + `leanchecker-paranoid`, and post-`mprotect(RX)` opaque verified handles (`4/4` kernels, `52/52` differential vectors in `hw51-cpp-avx512-nanoda-receipt.json`).
+* **`GPU-HW-52` & `GPU-HW-53` (`01c099fe`, `59dcb743`):** Bare-metal x86_64 PVH direct-boot Ring-0 unikernel with zero Linux/BIOS/libc (`CR0.WP=1`, `EFER.NXE=1`, 4 KB hardware W^X page tables, `5` `P=0` guard pages, `0` W+X `PT_LOAD` segments): `37,000 B` minimal PVH image booting Cloud Hypervisor in `43.933 ms` (`hw52-pvh-unikernel-receipt.json`), expanded in `HW-53` to a `75,952 B` live RESP2 TCP unikernel on QEMU KVM (`133.676 ms` cold boot->ready, `hw53-live-resp-unikernel-receipt.json`).
+* **`GPU-HW-54` (`bf3f4403`, git tag `v0-final`, `hw54-loadbearing-virtio1-receipt.json`):** Modern VirtIO 1.0 PCI MMIO transport + load-bearing `nanoda`-proved AVX-512BW `resp_index_lf` (`191 B`, `4,135` decls, `2,646 ms` `nanoda_bin`, `147,259 ms` `leanchecker-paranoid`):
+** Cloud Hypervisor (`75,920 B` ELF, `tap0` direct networking): `20.673 ms` cold boot->ready, `25.307 ms` cold boot->first PONG, `13/13` conformance, `852.3k req/s` (`852,298.4`) `SET pipe64`, `724.2k req/s` (`724,228.0`) `GET pipe64`, `13.08 µs` PING p50.
+** Live load-bearing ablation (stub indexer -> `0/13` timeout) and in-guest RX BLAKE3 tamper halt (`IN_GUEST_RX_HASH_MISMATCH` in `38.569 ms`).
+** Legacy concatenative Noble v0 frozen and tagged at `v0-final` (`bf3f4403`).
+
+=== 1.2 `NSSA-0` — Clean 3-Crate Cutover (`81b85fd8`)
+
+Replaced monolithic `tools/noble-gpu-lower` with the 3-crate Hourglass workspace (`crates/noble-ssa`, `crates/noble-lower`, `crates/noble-pcc`), removed host-local Wasmtime store pins, and wired all 4 proved leaf kernel emitters (`resp_index_lf_avx512` `191 B`, `fnv1a_hash_u8` `47 B`, `bytes_eq_avx512` `134 B`, `rfc1071_cksum_u8` `215 B`).
+
+=== 1.3 `NSSA-1` & `NSSA-1.5` — Compositional Linked-ELF PCC, Depth-3 Closure & Linear 64 KB Scaling (`ae0a9463`, `f031f08a`, `0fa4b15e`, refreshed `262647a3` / `9e9aec2f`)
+
+* **Consumer-owned linked-ELF verification (`verification/gpu-lower/receipts/nssa15-pcc-linked-receipt.json`):**
+** Exclusive statement ownership in `crates/noble-pcc` (`verify-linked-pcc`), untrusted `crates/noble-lower` emitting data-only witnesses, `trust_model = lean4.35+nanoda-8MB+leanchecker-paranoid`, pinned `semantics_blake3 = 971a85b53a2bb81ae11a7545768ff88d63c3ff6ec91f99faa02c003acadaf6f4`.
+** **4 end-to-end verified callers:**
+*** `kv_lookup_caller` (depth 2): `813 B` caller / `998 B` linked, `224 B` frame, `240 B` static stack bound, `inclusive_resource_verified = true`, `1,690 ms` Lean, `6,237 ms` `nanoda_bin` 8 MiB (`5,878` decls), `243,258 ms` `leanchecker-paranoid --fresh`.
+*** `net_hdr_validate_2kb` (depth 2): `5,718 B` caller / `5,943 B` linked, `1,680 B` frame, `1,696 B` static stack bound, `inclusive_resource_verified = true`, `12,245 ms` Lean, `13,222 ms` `nanoda_bin` 8 MiB (`5,650` decls), `228,518 ms` `leanchecker-paranoid --fresh`.
+*** `depth2_mid` (depth 2, registered in callee store as `NoblePccLinked_9bbecef76b031a4f`): `661 B` caller / `719 B` linked, `240 B` frame, `256 B` static stack bound, `inclusive_resource_verified = true`, `1,177 ms` Lean, `4,024 ms` `nanoda_bin` 8 MiB (`5,267` decls), `217,811 ms` `leanchecker-paranoid --fresh`.
+*** `depth3_top` (depth 3, calling `depth2_mid` via `caller_to_callee_contract` without unfolding callee instruction proofs): `395 B` caller / `1,119 B` linked, `144 B` frame, `416 B` static stack bound (`8 + 144 + 8 + 256 == 416`), `inclusive_resource_verified = false` (explicitly reported; depth-3 inclusive composition is scheduled for `NSSA-2B`), `1,217 ms` Lean, `6,330 ms` `nanoda_bin` 8 MiB (`5,383` decls), `275,742 ms` `leanchecker-paranoid --fresh`.
+** **Controls & Silicon:** `8/8` lying-compiler negative controls rejected with exact `E_*` codes; `5,601` AMD Zen 5 `PROT_NONE` W^X executions (`2,200` KV + `2,200` net + `1,200` depth-3 + `1` deterministic bit-exact Rust eval `0x0d47856a679c4bec`), `0` mismatches, `0` ABI errors.
+* **`nanoda_bin` 8 MiB linear scaling (`verification/gpu-lower/receipts/nssa15-scaling-perf-receipt.json`):**
+** Core `X86_64CallLinkSem` (`19` audited theorems): `24,314.8 ms` `nanoda_bin` 8 MiB, `215,911.2 ms` `leanchecker-paranoid --fresh`.
+** Size sweep (`0 B` `True := trivial` stub -> `64 KB` caller; note per Round-5 audit `F4` that this sweep exercises a Lean-side caller generator with harness-local `nanoda_bin`, not the Rust ELF path, and `9.69 s` is the `512 B` closure-check floor rather than the `0 B` stub):
+
+[cols="1,1,1,1,1,1", options="header"]
+|===
+| Tier | Caller B | Linked B | Lean (ms) | `nanoda_bin` 8 MiB (ms) | Step Slope (`ms/KB`)
+
+| `baseline_0b` (stub) | 0 | 0 | 600.1 | 3.5 | —
+| `scale_512b` | 603 | 871 | 1,121.8 | 9,688.8 | — (closure floor)
+| `scale_2kb` | 2,099 | 2,375 | 1,410.9 | 9,938.0 | 170.6
+| `scale_4kb` | 4,139 | 4,407 | 1,812.6 | 10,045.2 | 53.8
+| `scale_16kb` | 16,515 | 16,791 | 4,324.2 | 11,313.8 | 105.0
+| `scale_64kb` | 65,475 | 65,751 | 16,102.0 | 17,078.9 | 120.6
+|===
+
+** Net `512 B` -> `64 KB` slope: `~116.7 ms/KB` (`(17,078.9 - 9,688.8) / ((65,475 - 603) / 1024)`); `16 KB / 512 B` raw ratio `1.17×` for `27.39×` caller code growth (`sublinear_verified = true`).
+** Zen 5 runtime vs Clang `-O2`: `net_hdr_validate_2kb` `43.81 ns/op` vs `43.45 ns/op` (`1.008×`; `2.592×` vs `-O2 -march=native`), `kv_lookup_caller` `19.98 ns/op` vs `9.72 ns/op` (`2.056×`).
+
+=== 1.4 `NSSA-1.6` — Content-Addressed Abstract Contracts & Verified Late Binding (`bd550000`, refreshed `262647a3` / `9e9aec2f`)
+
+* **Receipt:** `verification/gpu-lower/receipts/nssa16-contract-swap-receipt.json` (`X86_64ContractSwapSem`, `trust_model = lean4.35+nanoda-8MB+leanchecker-paranoid`, `inclusive_resource_verified = true`).
+* **Immutable caller & contract:** Caller `resp_ctrl_wire_audit` (`caller_ssa_blake3 = ebc8ebb5fcc2d43c8e343590ea3c2c5235b13838970142270c32fd331c4ffcc8`, `static_stack_bound_bytes = 104 B`) calls abstract contract `byte_class_scanner` (`contract_blake3 = a3c3979e072b2621d3341fbf2a59790fe08fe81a0321938d00cd8b86ae13f49d`, ISA-independent) across 3 boot/link-time swapped implementations:
+
+[cols="2,1,1,1,1,1,1", options="header"]
+|===
+| Implementation | ISA Required | Callee / Linked B | `nanoda_bin` 8 MiB (ms) | 4 KB Zen 5 (`GB/s`, speedup) | 64 KB Zen 5 (`GB/s`, speedup) | Baseline Profile
+
+| `k1_base_scalar` | `baseline_x86_64` | 101 / 325 | 16,624 (`5,804` decls) | `0.794` (`1.00×`) | `0.878` (`1.00×`) | Verified
+| `k1_fast_bitmask` | `baseline_x86_64` | 69 / 293 | 5,091 (`5,763` decls) | `2.826` (`3.56×`) | `2.763` (`3.15×`) | Verified
+| `k1_avx2_lut` | `avx2_ymm_xcr0` | 231 / 455 | 9,752 (`6,490` decls) | **`71.398` (`89.93×`)** | **`62.538` (`71.21×`)** | Rejected (`E_PCC_CONTRACT_ISA_UNSUPPORTED`)
+|===
+
+* **Controls & Silicon:** `6/6` negative controls (`NC1..NC6`) rejected with exact error codes; `5,500` checks (`16,500` total executions across 3 binaries) on Zen 5 `PROT_NONE`, `0` mismatches, `0` ABI errors, `0` SIGSEGV.
+
+=== 1.5 `NSSA-2A` — Mutable `StoreWorld`, Packed Big-Endian Wire Views & Stateful KV Transactions (`24867b8e`, Rust E2E `896d3d02`, refreshed `262647a3` / `9e9aec2f`)
+
+* **Receipts:** `verification/gpu-lower/receipts/nssa2-rust-pcc-store-world-receipt.json` (production Rust `noble-lower compile-store-world` -> `noble-pcc verify-store-world-pcc --independent-kernel`) and `verification/gpu-lower/receipts/nssa2a-store-world-fuzz-receipt.json` (`39` audited theorems in `X86_64StoreWorldSem`).
+* **Pinned trust model:** `lean4.35+nanoda-8MB+leanchecker-paranoid`, `semantics_blake3 = 6ff2da5eafb3afb59630a7f5b335feb693a5eceb6222b10f7dd3f74fbfc3fdb1`.
+* **Two verified stateful programs:**
+** `wire_echo_be`: `366 B` linked (`96 B` frame, `104 B` static stack), `935 ms` Lean, `6,105 ms` `nanoda_bin` 8 MiB (`5,192` decls), `249,784 ms` `leanchecker-paranoid --fresh`.
+** `kv_wire_tx`: `2,846 B` caller / `3,030 B` linked calling `fnv1a_hash_u8` (`47 B` @ `2848`) and `bytes_eq_avx512` (`134 B` @ `2896`), `352 B` frame, `368 B` static stack, `3,291 ms` Lean, `7,487 ms` `nanoda_bin` 8 MiB (`6,440` decls), `240,911 ms` `leanchecker-paranoid --fresh`.
+* **Zen 5 `PROT_NONE` silicon & controls:** `5,780` verified silicon checks in the Rust-PCC receipt (`5,268` `kv_wire_tx` transactions covering `SET`/`GET`/`DEL`/`NeedMore`/`Invalid`/`TableFull` + `1,063` rejected-frame invariance checks + `512` `wire_echo_be` checks; plus `10,090` `kv_wire_tx` transactions in `nssa2a-store-world-fuzz-receipt.json`), `0` mismatches, `0` ABI clobbers, `0` SIGSEGV; `5/5` lying-compiler negative controls rejected.
+
+=== 1.6 `NSSA-3A` — Adversarial Volatile/DMA Memory Model & VirtIO 1.0 Split-Ring RX Hot Path (`64ff53a5`, hardened `8ed49726`)
+
+* **Receipt:** `verification/gpu-lower/receipts/nssa3a-virtio-dma-receipt.json` (`X86_64VirtioDmaSem`, `9` flagship theorems, `7.786 s` Lean, `22.798 s` `nanoda_bin` 8 MiB on `3,831` decls, `116.86 s` `leanchecker-paranoid --fresh`).
+* **Proved PIC kernels (0 `.rodata`, 0 relocations, 0 stack spills):**
+** `virtio_rx_consume_validate` (`119 B`, acquire `lfence` `0f ae e8`, no double-fetch, `65535 -> 0` wraparound proved).
+** `virtio_rx_recycle_avail` (`84 B`, release `sfence` `0f ae f8`, descriptor ownership conservation proved; missing-`sfence` and double-fetch counterexamples refuted in Lean).
+* **Zen 5 `PROT_NONE` silicon fuzz & throughput:** `13,362` live kernel calls (`6,515` full consume->recycle cycles, `5` used + `5` avail `65535->0` wraparounds, `2` full 256-slot saturations, `0` mismatches/clobbers/conservation violations), benchmarked over `1,048,576` cycles at `10.875 ns/cycle` = **`91.951M cycles/s`**.
+
+=== 1.7 `HW-55` & `HW-56` — 4-Kernel and 6-Kernel Consumer-Verified Bare-Metal PVH Unikernels (`a6d72540`, `fcec59f1`, `5d4655ae`, `797f24e6`, refreshed `1e7af890`)
+
+* **`HW-55` (`hw55-4kernel-unikernel-receipt.json`):** Wired all 4 leaf kernels (`587 B` verified RX page; `60,853 B` loader-view unverified baseline) live into Cloud Hypervisor (`26.385 ms` cold boot->ready, `31.300 ms` first PONG, `950.6k req/s` `SET pipe64`, `883.6k req/s` `GET pipe64`, `12.44 µs` PING p50).
+* **`HW-56` (`hw56-6kernel-virtio-unikernel-receipt.json`, recorded at `797f24e6`, `total_wall_ms = 1,590,645.81 ms`):**
+** **12/12 consumer-owned dual-kernel verified slots:** Every slot (`6` on Cloud Hypervisor PVH ELF + `6` on QEMU KVM PVH ELF; `70,032 B` each, `0` W+X segments) verified directly on the final `ET_EXEC` binary via `noble-pcc verify-leaf-pcc --independent-kernel` (`lean4.35+nanoda-8MB+leanchecker-paranoid`):
+*** Slot 0: `resp_index_lf_avx512` (`191 B`, `3,230 ms` `nanoda_bin`, `152,404 ms` paranoid)
+*** Slot 1: `fnv1a_hash_u8` (`47 B`, `845 ms` `nanoda_bin`, `119,860 ms` paranoid)
+*** Slot 2: `bytes_eq_avx512` (`134 B`, `1,468 ms` `nanoda_bin`, `167,788 ms` paranoid)
+*** Slot 3: `rfc1071_cksum_u8` (`215 B`, `5,674 ms` `nanoda_bin`, `120,631 ms` paranoid)
+*** Slot 4: `virtio_rx_consume_validate` (`119 B`, `1,609 ms` `nanoda_bin`, `114,497 ms` paranoid)
+*** Slot 5: `virtio_rx_recycle_avail` (`84 B`, `3,135 ms` `nanoda_bin`, `171,384 ms` paranoid)
+** **Monotonic loader-view coverage gate (`coverage-report --require-independent-kernel` + `check-coverage-gate`):** **`790 / 53,248` executable bytes** verified (`1.48%`), `52,458 B` unverified (`-8,395 B` monotonic reduction from HW-55's `60,853 B`), `provenance_verified = true` on both CH and QEMU ELFs.
+** **Live Cloud Hypervisor (`v54.0.0`, `tap0`):** **`39.593 ms`** cold boot->ready, `43.912 ms` first PONG, `13/13` conformance (`2,042` cmds served, `98,273` verified RX bytes), **`843.4k req/s`** (`843,360.6`) `SET pipe64`, `759.4k req/s` (`759,351.4`) `GET pipe64`, `52.9k req/s` (`16.49 µs` p50) single PING.
+** **Live QEMU KVM (`11.1.2`, `disable-legacy=on`):** `137.456 ms` cold boot->ready, `138.201 ms` first PONG, `13/13` conformance.
+** **Security & load-bearing controls:** `6/6` host `verify-leaf-pcc` tamper rejections (`E_PCC_LEAF_BYTES_MISMATCH`) paired with `6/6` in-guest CH RX BLAKE3 tamper halts (`IN_GUEST_RX_HASH_MISMATCH`, never opened network), plus VirtIO consume stub ablation (`0/13`, TCP timeout).
+
+=== 1.8 Pure-Noble Browser WASM Unikernel MVP & Offline Multi-Target Dashboard (`eb5ea815`, `6cf14da8`, `3c33e31d`, `9e9aec2f`)
+
+* **Pure-Noble Browser WASM Unikernel MVP (`tools/noble-wasm-unikernel/pure-noble-mvp/receipt.json`):** `1,883` lines of `pure_unikernel.nssa` (Ethernet/ARP/IPv4/ICMP/UDP/TCP + stateful KV) compiled directly via `tools/noble-wasm-unikernel/nssa-to-wasm.mjs` into **`13,820 B`** `pure-noble-unikernel.wasm` (`0` lines C, `0` Clang, `0` `wasm-ld`, `11.895 ms` compile, `0.064 ms` init, `510,644 req/s` TCP PING, `471,483 req/s` UDP GET, `10/10` checks).
+* **Offline Multi-Target Dashboard (`tools/noble-wasm-unikernel/demos/dashboard/receipt.json`):** `6/6` checks, `0` external dependencies/CDN URLs, `8/8` live WASM kernels (`22,578 B` total), synced to refreshed `NSSA-1.5`/`1.6`/`2A`/`HW-56` receipts.
+
+== 2. Integration Status Matrix: Production Wired vs. Linkset Interop vs. Standalone Verified Prototypes
+
+[cols="2,2,2,1,1,1,1,2", options="header"]
+|===
+| Status Class | Component / Lean Module | Receipt Path | Tier | Theorems | `nanoda_bin` 8 MiB | `leanchecker-paranoid` | Honest Wiring Status
+
+| **Production Rust<->Lean Wired**
+| `NSSA-1.5` Scalar Callers (`X86_64CallLinkSem`)
+| `verification/gpu-lower/receipts/nssa15-pcc-linked-receipt.json`
+| `T1_NATIVE_BYTES`
+| 19 (core)
+| 4.0–13.2 s / caller (24.31 s core)
+| 215.9–275.7 s
+| End-to-end Rust `noble-lower` -> ELF -> `noble-pcc verify-linked-pcc --independent-kernel`.
+
+| **Production Rust<->Lean Wired**
+| `NSSA-1.6` Late Binding (`X86_64ContractSwapSem`)
+| `verification/gpu-lower/receipts/nssa16-contract-swap-receipt.json`
+| `T1_NATIVE_BYTES`
+| 10 (key)
+| 5.09–16.62 s / impl
+| 250.7–483.6 s
+| End-to-end Rust `ContractRegistry` late binding + ISA eligibility gate.
+
+| **Production Rust<->Lean Wired**
+| `NSSA-2A` `StoreWorld` (`X86_64StoreWorldSem`)
+| `verification/gpu-lower/receipts/nssa2-rust-pcc-store-world-receipt.json`
+| `T1_NATIVE_BYTES`
+| 39 (audited)
+| 6.11 s (`wire_echo_be`), 7.49 s (`kv_wire_tx`)
+| 249.8 s / 240.9 s
+| End-to-end Rust `compile-store-world` -> `verify-store-world-pcc` (currently 2 hardcoded programs).
+
+| **Production Rust<->Lean Wired**
+| `HW-56` 6-Kernel PVH Unikernel (`X86_64{RespIndex,Fnv1a,MemEq,Cksum,VirtioDma}Sem`)
+| `verification/gpu-lower/receipts/hw56-6kernel-virtio-unikernel-receipt.json`
+| `T1_NATIVE_BYTES`
+| 6 leaf soundness + 9 VirtIO
+| 0.85–5.67 s / slot (12/12 slots)
+| 114.5–171.4 s / slot
+| Final CH + QEMU PVH ELFs verified via `verify-leaf-pcc` + `coverage-report` + live KVM boot (`790 / 53,248 B`).
+
+| **Linkset Interop (JS<->Rust; Standalone Lean)**
+| `D1/D2` Linkset Checker & Solver (`NobleLinksetSem`, `linkset.rs`, `solve.mjs`)
+| `verification/gpu-lower/receipts/linkset-d1-receipt.json`, `tools/noble-linkset/receipts/linkset-d2-receipt.json`
+| Policy / Structural
+| 27
+| 842.1 ms
+| 54.39 s
+| Live JS<->Rust `check-linkset`/`admit-linkset` (`39` CLI invocations, `20` identical BLAKE3s); Lean `NobleLinksetSem` conditional on per-node `CertHolds`.
+
+| **Portable Browser WASM (`T2`)**
+| Pure-Noble WASM Unikernel MVP + Dashboard (`nssa-to-wasm.mjs`)
+| `tools/noble-wasm-unikernel/pure-noble-mvp/receipt.json`, `tools/noble-wasm-unikernel/demos/dashboard/receipt.json`
+| `T2_PORTABLE_BYTECODE`
+| — (JS emitter)
+| —
+| —
+| Compiled via `nssa-to-wasm.mjs` (not `noble-lower`); `13,820 B` `.wasm`, `0` lines C; browser JIT outside Lean TCB.
+
+| **Spec Front-Gate Tooling**
+| 4-Layer Identity & Dual-Spec Dossier (`tools/noble-spec-dossier/`)
+| `tools/noble-spec-dossier/receipts/spec-dossier-receipt.json`
+| Spec / Identity
+| — (`7/7` checks)
+| —
+| —
+| `1,519` dual-spec differential cases, `5/5` (`100%`) mutation kill rate; JS tooling + canonical Rust parity.
+
+| **Standalone Verified Prototype**
+| Reflective ACC Bounds & POD Arenas (`NobleAccBoundsSem`)
+| `verification/gpu-lower/receipts/acc-bounds-checker-receipt.json`
+| `T1` Theory
+| 25 (+6 neg)
+| 1,956.3 ms
+| 219.63 s
+| Pure Lean 4.35 + `nanoda_bin` verified via standalone `.mjs`; not yet wired into Rust `noble-pcc`.
+
+| **Standalone Verified Prototype**
+| Omnisemantics, Actors, `par_for` & I-Net Bridge (`NobleOmniActorsSem`)
+| `verification/gpu-lower/receipts/omni-actors-receipt.json`
+| `T1` Theory
+| 37
+| 324.5 ms
+| 48.29 s
+| Pure Lean 4.35 + `nanoda_bin` verified standalone; not yet wired into Rust compiler/runtime.
+
+| **Standalone Verified Prototype**
+| Hourglass Core -> WASM 1.0 Validator (`NobleCoreWasmT2Sem`)
+| `tools/noble-core/receipts/noble-core-hourglass-receipt.json`
+| `T2_WASM_BYTECODE`
+| 7
+| 313 ms (`2,791` decls)
+| 44.03 s
+| Standalone JS elaborator + Lean function-body validator (`8/8` neg controls); not wired into Rust `noble-lower`.
+
+| **Standalone Verified Prototype**
+| Integer-Cut LIA Hints & 1-Turn Repair (`NobleHintCutSem`)
+| `tools/noble-hints/receipts/noble-hints-cut-receipt.json`
+| `T1` Theory
+| 10
+| 425 ms (`2,330` decls)
+| 46.23 s
+| Standalone Micromega cut checker + `3/3` 1-turn AI repair scenarios; not wired into Rust `noble-pcc`.
+
+| **Standalone Verified Prototype**
+| RISC-V `rv64im` In-Order Exact Cycle-WCET (`Riscv64InOrderSem`)
+| `verification/gpu-lower/receipts/riscv64-wcet-receipt.json`
+| `T1_NATIVE_BYTES`
+| 21
+| 1,162.9 ms (`3,117` decls)
+| 47.48 s
+| Exact cycles (`15 + 9*len`), `10,240` JS-sim executions (`0` mismatches); standalone `.mjs`, no Rust backend yet.
+
+| **Standalone Verified Prototype**
+| FPGA/RTL AXI4-Stream Pipeline (`FpgaRtlPipelineSem`)
+| `tools/noble-rtl/receipts/fpga-rtl-pipeline-receipt.json`
+| `T1_RTL_HARDWARE`
+| 17
+| 299.15 ms (`2,608` decls)
+| 40.66 s
+| `12,000` streams / `9,668,207` cycles simulated (`II=1`, `0` mismatches); structural SV emitter, not wired into Rust.
+
+| **Standalone Verified Prototype**
+| Portable RFC 8259 JSON Subset (`NobleJsonPortableSem`)
+| `tools/noble-json/receipts/noble-json-portable-receipt.json`
+| `T1` + `T2`
+| 14
+| 3,104.24 ms (`3,936` decls)
+| 50.12 s
+| Shared `spec_id` -> `187 B` x86_64 (`5,542` Zen 5 fuzz) + `247 B` wasm32; accepts 1 canonical AST, standalone `.mjs`.
+
+| **Standalone Verified Prototype**
+| Verified x86_64 CPUID/XCR0 Guard (`X86_64CheckEnvSem`)
+| `verification/gpu-lower/receipts/check-env-receipt.json`
+| `T1_NATIVE_BYTES`
+| 18
+| 38,737.1 ms
+| 59.04 s
+| `174 B` mask + `239 B` `check_env`, `13,152` Zen 5 mask fuzz checks (`0` mismatches); standalone `.mjs`, pending Rust/unikernel wiring.
+
+| **Standalone Verified Prototype**
+| Self-TCB ELF64 Auditor & BLAKE3 G-Round (`X86_64PccTcbSem`)
+| `tools/noble-pcc-self/receipts/pcc-self-tcb-receipt.json`
+| `T1_NATIVE_BYTES`
+| 11
+| 3,008.23 ms (`3,633` decls)
+| 48.73 s
+| `5,601` ELF + `5,602` BLAKE3 Zen 5 checks (`0` mismatches) + `14` Stage-0 Rust differential cross-checks (non-self-certifying); standalone `.mjs`.
+|===
+
+== 3. Current Pinned Cryptographic Trust Roots (`crates/noble-pcc`)
+
+Every production verification invocation (`verify-linked-pcc`, `verify-store-world-pcc`, `verify-leaf-pcc`, `verify-elf-pcc`) fails closed against these compiled-in anchors unless an explicit `--allow-unpinned-*` override downgrades `trust_model` to `"unpinned-dev"`.
+
+=== 3.1 Pinned Lean 4.35.0 Toolchain & Independent Kernel SHA-256 Anchors (`crates/noble-pcc/src/pcc_elf.rs`)
+
+[cols="2,1,3", options="header"]
+|===
+| Constant / Artifact | Algorithm | Exact Digest
+
+| `PINNED_LEAN_435_BINARY_SHA256` (`lean`)
+| SHA-256
+| `f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c`
+
+| `PINNED_LIBLEANSHARED_435_SHA256` (`libleanshared.so`)
+| SHA-256
+| `efef27df56f2197139afe12f1a2b63913a05f1aba81ce88824c44100431ed8c4`
+
+| `PINNED_LIBINIT_SHARED_435_SHA256` (`libInit_shared.so`)
+| SHA-256
+| `7831b707e868cee76c353d26649fbd8981b2f4d7e0329af55bbf4fa9e0c69350`
+
+| `PINNED_LEANEXPORT_435_SHA256` (`leanexport`)
+| SHA-256
+| `beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f`
+
+| `PINNED_NANODA_435_SHA256` (`nanoda_bin`, strict 8 MiB stack `8,388,608 B`)
+| SHA-256
+| `42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770`
+
+| `PINNED_LEANCHECKER_PARANOID_435_SHA256` (`leanchecker-paranoid`)
+| SHA-256
+| `ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea`
+|===
+
+=== 3.2 Pinned Lean Semantics Source-Closure BLAKE3 Digests (`crates/noble-pcc/src/{pcc_linked,pcc_store_world,pcc_leaf}.rs`)
+
+[cols="2,2,3", options="header"]
+|===
+| Rust Constant | Domain / Topological Closure | Exact BLAKE3 Digest
+
+| `PINNED_CALL_LINK_SEMANTICS_BLAKE3` (`pcc_linked.rs`)
+| `noble-pcc-linked-semantics/v1` (10 modules: `NobleMemSem`..`X86_64CallLinkSem`, `X86_64ContractSwapSem`)
+| `971a85b53a2bb81ae11a7545768ff88d63c3ff6ec91f99faa02c003acadaf6f4`
+
+| `PINNED_STORE_WORLD_SEMANTICS_BLAKE3` (`pcc_store_world.rs`)
+| `noble-pcc-store-world-semantics/v1` (10 modules: `NobleMemSem`..`X86_64CallLinkSem`, `X86_64StoreWorldSem`)
+| `6ff2da5eafb3afb59630a7f5b335feb693a5eceb6222b10f7dd3f74fbfc3fdb1`
+
+| `PINNED_LEAF_CLOSURE_RESP_INDEX_LF_AVX512` (`pcc_leaf.rs`)
+| `noble-pcc-leaf-semantics/v1` (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64Avx2Sem`, `X86_64RespIndexSem`)
+| `a90c0c8071d1d42f56890d84ad4d4f41d41d0155b2f3b6f3e923aa639d5378b4`
+
+| `PINNED_LEAF_CLOSURE_FNV1A_HASH_U8` (`pcc_leaf.rs`)
+| `noble-pcc-leaf-semantics/v1` (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64Fnv1aSem`)
+| `658b7a15650814960020feaba35078b259225eca1037c7e394402772aa1e6ac1`
+
+| `PINNED_LEAF_CLOSURE_BYTES_EQ_AVX512` (`pcc_leaf.rs`)
+| `noble-pcc-leaf-semantics/v1` (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64Avx2Sem`, `X86_64MemEqSem`)
+| `d44c623d8f78883cd8c6981c8186d80f264f3463d64f3497002757f6417d8a42`
+
+| `PINNED_LEAF_CLOSURE_RFC1071_CKSUM_U8` (`pcc_leaf.rs`)
+| `noble-pcc-leaf-semantics/v1` (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64CksumSem`)
+| `b4dc49263ba0bba7f82eb2855949ae0a72d98389d16e51b9ed2a077551c33d01`
+
+| `PINNED_LEAF_CLOSURE_VIRTIO_RX_CONSUME_VALIDATE` (`pcc_leaf.rs`)
+| `noble-pcc-leaf-semantics/v1` (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`)
+| `cc655650e0aa87ffe3bb42f51e04a755ff45869533fd6240e109fc1e1a3ceed8`
+
+| `PINNED_LEAF_CLOSURE_VIRTIO_RX_RECYCLE_AVAIL` (`pcc_leaf.rs`)
+| `noble-pcc-leaf-semantics/v1` (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`)
+| `cc655650e0aa87ffe3bb42f51e04a755ff45869533fd6240e109fc1e1a3ceed8`
+|===
