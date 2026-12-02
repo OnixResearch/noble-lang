@@ -85,6 +85,7 @@ const ALL_THEOREMS = [
   'X86_64CheckEnvSem.neg_buggy_no_xcr0_check_refuted',
   'X86_64CheckEnvSem.neg_buggy_rbx_clobber_refuted',
   'X86_64CheckEnvSem.neg_buggy_unguarded_xgetbv_ud_refuted',
+  'X86_64CheckEnvSem.neg_buggy_no_popcnt_check_refuted',
 ];
 
 const MASK_ASM = `.text
@@ -127,6 +128,11 @@ noble_check_isa_profile_mask_x86:
     shrl    $30, %ecx
     andl    $1, %ecx
     shll    $6, %ecx
+    orl     %ecx, %eax
+    movl    %r9d, %ecx
+    shrl    $23, %ecx
+    andl    $1, %ecx
+    shll    $9, %ecx
     orl     %ecx, %eax
     movl    %r11d, %ecx
     andl    $0x06, %ecx
@@ -214,6 +220,11 @@ noble_check_env_x86:
     shrl    $30, %ecx
     andl    $1, %ecx
     shll    $6, %ecx
+    orl     %ecx, %eax
+    movl    %r9d, %ecx
+    shrl    $23, %ecx
+    andl    $1, %ecx
+    shll    $9, %ecx
     orl     %ecx, %eax
     movl    %r11d, %ecx
     andl    $0x06, %ecx
@@ -390,6 +401,7 @@ static uint64_t ref_check_isa_profile_mask(uint64_t req_mask, uint32_t l1_ecx,
     if ((l7_ebx >> 30) & 1u) avail |= 0x040ull;
     if ((xcr0 & 0x06u) == 0x06u) avail |= 0x080ull;
     if ((xcr0 & 0xe6u) == 0xe6u) avail |= 0x100ull;
+    if ((l1_ecx >> 23) & 1u) avail |= 0x200ull;
     return ((avail & req_mask) == req_mask) ? 1ull : 0ull;
 }
 
@@ -430,10 +442,10 @@ int main(int argc, char **argv) {
     const char *env_hex  = argv[2];
     size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
 
-    void *mask_lo = map_guarded_wx_code(mask_hex, 160, page_size, 0);
-    void *mask_hi = map_guarded_wx_code(mask_hex, 160, page_size, 1);
-    void *env_lo  = map_guarded_wx_code(env_hex,  225, page_size, 0);
-    void *env_hi  = map_guarded_wx_code(env_hex,  225, page_size, 1);
+    void *mask_lo = map_guarded_wx_code(mask_hex, 174, page_size, 0);
+    void *mask_hi = map_guarded_wx_code(mask_hex, 174, page_size, 1);
+    void *env_lo  = map_guarded_wx_code(env_hex,  239, page_size, 0);
+    void *env_hi  = map_guarded_wx_code(env_hex,  239, page_size, 1);
 
     /* Query host hardware ground truth */
     uint32_t e0, b0, c0, d0;
@@ -463,21 +475,21 @@ int main(int argc, char **argv) {
     int abi_ok = 0;
     uint64_t live_baseline = call_4arg_check_abi(env_lo, 0x000ull, 0, 0, 0, &abi_ok);
     if (!abi_ok) abi_clobbers++;
-    uint64_t live_avx2 = call_4arg_check_abi(env_hi, 0x087ull, 0, 0, 0, &abi_ok);
+    uint64_t live_avx2 = call_4arg_check_abi(env_hi, 0x287ull, 0, 0, 0, &abi_ok);
     if (!abi_ok) abi_clobbers++;
-    uint64_t live_avx512 = call_4arg_check_abi(env_lo, 0x1ffull, 0, 0, 0, &abi_ok);
+    uint64_t live_avx512 = call_4arg_check_abi(env_lo, 0x3ffull, 0, 0, 0, &abi_ok);
     if (!abi_ok) abi_clobbers++;
-    uint64_t live_unknown = call_4arg_check_abi(env_hi, 0x200ull, 0, 0, 0, &abi_ok);
+    uint64_t live_unknown = call_4arg_check_abi(env_hi, 0x400ull, 0, 0, 0, &abi_ok);
     if (!abi_ok) abi_clobbers++;
     env_checks += 4;
 
     if (live_baseline != ref_check_isa_profile_mask(0x000ull, l1_ecx, l7_ebx, xcr0_lo)) mismatches++;
-    if (live_avx2     != ref_check_isa_profile_mask(0x087ull, l1_ecx, l7_ebx, xcr0_lo)) mismatches++;
-    if (live_avx512   != ref_check_isa_profile_mask(0x1ffull, l1_ecx, l7_ebx, xcr0_lo)) mismatches++;
+    if (live_avx2     != ref_check_isa_profile_mask(0x287ull, l1_ecx, l7_ebx, xcr0_lo)) mismatches++;
+    if (live_avx512   != ref_check_isa_profile_mask(0x3ffull, l1_ecx, l7_ebx, xcr0_lo)) mismatches++;
     if (live_unknown  != 0ull) mismatches++;
 
-    /* Exhaustive all 512 9-bit capability subsets + 64 unknown high-bit masks live on Zen 5 */
-    for (uint64_t m = 0; m < 512; m++) {
+    /* Exhaustive all 1024 10-bit capability subsets + 54 unknown high-bit masks live on Zen 5 */
+    for (uint64_t m = 0; m < 1024; m++) {
         void *fn = (m & 1) ? env_hi : env_lo;
         uint64_t got = call_4arg_check_abi(fn, m, 0, 0, 0, &abi_ok);
         uint64_t exp = ref_check_isa_profile_mask(m, l1_ecx, l7_ebx, xcr0_lo);
@@ -485,8 +497,8 @@ int main(int argc, char **argv) {
         if (got != exp) mismatches++;
         env_checks++;
     }
-    for (unsigned bit = 9; bit < 64; bit++) {
-        uint64_t m = (1ull << bit) | 0x1ffull;
+    for (unsigned bit = 10; bit < 64; bit++) {
+        uint64_t m = (1ull << bit) | 0x3ffull;
         void *fn = (bit & 1) ? env_hi : env_lo;
         uint64_t got = call_4arg_check_abi(fn, m, 0, 0, 0, &abi_ok);
         if (!abi_ok) abi_clobbers++;
@@ -494,15 +506,16 @@ int main(int argc, char **argv) {
         env_checks++;
     }
 
-    /* 2. Exhaustive 512-case adversarial XCR0 + CPUID matrix on noble_check_isa_profile_mask_x86 */
+    /* 2. Exhaustive adversarial XCR0 + POPCNT + CPUID matrix on noble_check_isa_profile_mask_x86 */
     const uint32_t xcr0_cases[8] = { 0x00u, 0x02u, 0x04u, 0x06u, 0x07u, 0x66u, 0xe6u, 0xe7u };
-    const uint64_t req_cases[8]  = { 0x000ull, 0x087ull, 0x1ffull, 0x007ull, 0x07full, 0x180ull, 0x200ull, 0xffffffffffffffffull };
+    const uint64_t req_cases[8]  = { 0x000ull, 0x287ull, 0x3ffull, 0x207ull, 0x27full, 0x180ull, 0x400ull, 0xffffffffffffffffull };
     uint64_t xcr0_disabled_rejects = 0;
+    uint64_t no_popcnt_rejects = 0;
 
     for (int xi = 0; xi < 8; xi++) {
         uint32_t xcr = xcr0_cases[xi];
-        /* CPUID advertises ALL AVX2 + AVX-512 bits! */
-        uint32_t full_l1 = (1u << 27) | (1u << 28);
+        /* CPUID advertises ALL AVX2 + AVX-512 + POPCNT bits! */
+        uint32_t full_l1 = (1u << 27) | (1u << 28) | (1u << 23);
         uint32_t full_l7 = (1u << 3) | (1u << 5) | (1u << 8) | (1u << 16) | (1u << 30);
         for (int ri = 0; ri < 8; ri++) {
             uint64_t req = req_cases[ri];
@@ -511,23 +524,33 @@ int main(int argc, char **argv) {
             uint64_t exp = ref_check_isa_profile_mask(req, full_l1, full_l7, xcr);
             if (!abi_ok) abi_clobbers++;
             if (got != exp) mismatches++;
-            if ((req == 0x087ull && (xcr & 0x06u) != 0x06u && got == 0ull) ||
-                (req == 0x1ffull && (xcr & 0xe6u) != 0xe6u && got == 0ull)) {
+            if ((req == 0x287ull && (xcr & 0x06u) != 0x06u && got == 0ull) ||
+                (req == 0x3ffull && (xcr & 0xe6u) != 0xe6u && got == 0ull)) {
                 xcr0_disabled_rejects++;
             }
             mask_checks++;
         }
+        /* Adversarial no-POPCNT check: CPUID has OSXSAVE+AVX+AVX2+AVX512 & XCR0=0xe6, but POPCNT=0! */
+        uint32_t no_popcnt_l1 = (1u << 27) | (1u << 28);
+        uint64_t got_avx2 = call_4arg_check_abi(mask_lo, 0x287ull, no_popcnt_l1, full_l7, xcr, &abi_ok);
+        if (!abi_ok) abi_clobbers++;
+        if (got_avx2 != 0ull) mismatches++; else no_popcnt_rejects++;
+        uint64_t got_512 = call_4arg_check_abi(mask_hi, 0x3ffull, no_popcnt_l1, full_l7, xcr, &abi_ok);
+        if (!abi_ok) abi_clobbers++;
+        if (got_512 != 0ull) mismatches++; else no_popcnt_rejects++;
+        mask_checks += 2;
     }
 
-    /* All 512 capability combinations for single-bit / multi-bit toggling */
-    for (uint32_t bits = 0; bits < 512; bits++) {
-        uint32_t l1 = ((bits & 1u) ? (1u << 27) : 0u) | ((bits & 2u) ? (1u << 28) : 0u);
+    /* All 1024 capability combinations for single-bit / multi-bit toggling */
+    for (uint32_t bits = 0; bits < 1024; bits++) {
+        uint32_t l1 = ((bits & 1u) ? (1u << 27) : 0u) | ((bits & 2u) ? (1u << 28) : 0u) |
+                      ((bits & 512u) ? (1u << 23) : 0u);
         uint32_t l7 = ((bits & 4u) ? (1u << 5) : 0u) | ((bits & 8u) ? (1u << 3) : 0u) |
                       ((bits & 16u) ? (1u << 8) : 0u) | ((bits & 32u) ? (1u << 16) : 0u) |
                       ((bits & 64u) ? (1u << 30) : 0u);
         uint32_t xcr = ((bits & 128u) ? 0x06u : 0x02u) | ((bits & 256u) ? 0xe0u : 0x00u);
         for (int p = 0; p < 3; p++) {
-            uint64_t req = (p == 0) ? 0x000ull : ((p == 1) ? 0x087ull : 0x1ffull);
+            uint64_t req = (p == 0) ? 0x000ull : ((p == 1) ? 0x287ull : 0x3ffull);
             void *fn = ((bits + p) & 1) ? mask_hi : mask_lo;
             uint64_t got = call_4arg_check_abi(fn, req, l1, l7, xcr, &abi_ok);
             uint64_t exp = ref_check_isa_profile_mask(req, l1, l7, xcr);
@@ -540,7 +563,7 @@ int main(int argc, char **argv) {
     /* 10,000 randomized SplitMix64 bitmask fuzz checks */
     for (uint64_t i = 0; i < 10000; i++) {
         uint64_t r = sm64_next();
-        uint64_t req = (i % 5 == 0) ? r : (r & 0x1ffull);
+        uint64_t req = (i % 5 == 0) ? r : (r & 0x3ffull);
         uint32_t l1  = (uint32_t)sm64_next();
         uint32_t l7  = (uint32_t)sm64_next();
         uint32_t xcr = (uint32_t)sm64_next();
@@ -560,7 +583,7 @@ int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &t0);
     uint64_t acc = 0;
     for (uint64_t i = 0; i < bench_iters; i++) {
-        acc += env_fn(0x1ffull);
+        acc += env_fn(0x3ffull);
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double elapsed_ns = (double)(t1.tv_sec - t0.tv_sec) * 1e9 + (double)(t1.tv_nsec - t0.tv_nsec);
@@ -579,6 +602,7 @@ int main(int argc, char **argv) {
     printf("  \"pure_mask_fuzz_checks\": %" PRIu64 ",\n", mask_checks);
     printf("  \"total_silicon_checks\": %" PRIu64 ",\n", env_checks + mask_checks);
     printf("  \"xcr0_disabled_adversarial_rejects\": %" PRIu64 ",\n", xcr0_disabled_rejects);
+    printf("  \"no_popcnt_adversarial_rejects\": %" PRIu64 ",\n", no_popcnt_rejects);
     printf("  \"mismatches\": %" PRIu64 ",\n", mismatches);
     printf("  \"abi_clobbers\": %" PRIu64 ",\n", abi_clobbers);
     printf("  \"sigsegv_count\": %d,\n", (int)g_sigsegv_count);
@@ -782,8 +806,8 @@ function main() {
     assert.ok(envHexMatch, 'Failed to extract LEAN_ENV_HEX from Lean');
     const leanMaskHex = maskHexMatch[1];
     const leanEnvHex = envHexMatch[1];
-    assert.equal(leanMaskHex.length / 2, 160, 'Expected 160 B for nobleCheckIsaProfileMaskBytes');
-    assert.equal(leanEnvHex.length / 2, 225, 'Expected 225 B for nobleCheckEnvBytes');
+    assert.equal(leanMaskHex.length / 2, 174, 'Expected 174 B for nobleCheckIsaProfileMaskBytes');
+    assert.equal(leanEnvHex.length / 2, 239, 'Expected 239 B for nobleCheckEnvBytes');
     console.log(
       `  PASS: ${ALL_THEOREMS.length}/${ALL_THEOREMS.length} theorems audited; axioms=${JSON.stringify(observedAxioms)}`
     );
@@ -894,6 +918,7 @@ function main() {
     assert.equal(silicon.live_check_env_avx512, 1, 'Expected AVX-512=1 on Zen 5');
     assert.equal(silicon.live_check_env_unknown_high_bit, 0, 'Expected unknown bit fail-closed=0');
     assert.ok(silicon.pure_mask_fuzz_checks >= 5000, 'Expected >= 5,000 pure mask fuzz checks');
+    assert.ok(silicon.no_popcnt_adversarial_rejects >= 16, 'Expected >= 16 no-POPCNT adversarial rejects');
     console.log(
       `  PASS: ${silicon.total_silicon_checks} live Zen 5 checks ` +
         `(live_env=${silicon.live_env_checks}, pure_mask=${silicon.pure_mask_fuzz_checks}, ` +
@@ -931,6 +956,7 @@ function main() {
           'X86_64CheckEnvSem.neg_buggy_no_xcr0_check_refuted',
           'X86_64CheckEnvSem.neg_buggy_rbx_clobber_refuted',
           'X86_64CheckEnvSem.neg_buggy_unguarded_xgetbv_ud_refuted',
+          'X86_64CheckEnvSem.neg_buggy_no_popcnt_check_refuted',
         ],
       },
       formal_verification: {

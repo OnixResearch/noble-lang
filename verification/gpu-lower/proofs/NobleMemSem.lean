@@ -384,20 +384,142 @@ theorem readU8Bv_writeU8Bv_same (m : Mem) (p : BitVec 64) (v : BitVec 8) :
     readU8Bv (writeU8Bv m p v) p = v := by
   simp only [readU8Bv, writeU8Bv, writeU8, beq_self_eq_true, Bool.cond_true, UInt8.toBitVec_ofBitVec]
 
+private theorem bv64_add_ne_add_lt8 (p : BitVec 64) {a b : Nat}
+    (ha : a < 8) (hb : b < 8) (hne : a ≠ b) :
+    (p + BitVec.ofNat 64 a == p + BitVec.ofNat 64 b) = false := by
+  apply beq_false_of_ne
+  intro h
+  have ht := congrArg BitVec.toNat h
+  simp only [BitVec.toNat_add, BitVec.toNat_ofNat] at ht
+  have hp := p.isLt
+  omega
+
+private theorem bv64_self_ne_add_lt8 (p : BitVec 64) {b : Nat} (hb0 : 0 < b) (hb : b < 8) :
+    (p == p + BitVec.ofNat 64 b) = false := by
+  have h := bv64_add_ne_add_lt8 p (a := 0) (b := b) (by omega) hb (by omega)
+  simpa using h
+
+private theorem bv_getLsbD_byte0 {w : Nat} (v : BitVec w) (i : Nat) (hi : i < w) :
+    (BitVec.zeroExtend w (BitVec.extractLsb' 0 8 v)).getLsbD i =
+      if i < 8 then v.getLsbD i else false := by
+  by_cases h8 : i < 8
+  · simp [BitVec.zeroExtend, hi, h8]
+  · simp [BitVec.zeroExtend, h8]
+
+private theorem bv_getLsbD_byte_chunk {w : Nat} (v : BitVec w) (k i : Nat)
+    (hk : 8 * k + 8 ≤ w) (hi : i < w) :
+    (BitVec.zeroExtend w (BitVec.extractLsb' (8 * k) 8 v) <<< BitVec.ofNat w (8 * k)).getLsbD i =
+      if 8 * k ≤ i ∧ i < 8 * k + 8 then v.getLsbD i else false := by
+  have hlt : 8 * k < 2 ^ w := by
+    have : w < 2 ^ w := Nat.lt_two_pow_self
+    omega
+  have hmod : (8 * k) % 2 ^ w = 8 * k := Nat.mod_eq_of_lt hlt
+  by_cases h1 : 8 * k ≤ i
+  · by_cases h2 : i < 8 * k + 8
+    · have hge : ¬ (i < 8 * k) := by omega
+      have hsub : i - 8 * k < 8 := by omega
+      have hadd : 8 * k + (i - 8 * k) = i := by omega
+      simp [BitVec.zeroExtend, hmod, h1, h2, hi, hge, hsub, hadd]
+    · have hnsub : ¬ (i - 8 * k < 8) := by omega
+      simp [BitVec.zeroExtend, hmod, h1, h2, hnsub]
+  · have hlt' : i < 8 * k := by omega
+    simp [BitVec.zeroExtend, hmod, h1, hlt']
+
 theorem readU16_writeU16_same (m : Mem) (p : BitVec 64) (v : BitVec 16) :
     readU16 (writeU16 m p v) p = v := by
-  simp only [readU16, writeU16, writeU8Bv, writeU8, cond_uint8_toBitVec]
-  bv_decide
+  have h01 : (p == p + 1#64) = false := bv64_self_ne_add_lt8 p (b := 1) (by omega) (by omega)
+  simp only [readU16, writeU16, writeU8Bv, writeU8, UInt8.toBitVec_ofBitVec,
+    beq_self_eq_true, h01, Bool.cond_true, Bool.cond_false]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hc0 := bv_getLsbD_byte0 v i hi
+  have hc1 := bv_getLsbD_byte_chunk v 1 i (by omega) hi
+  rw [BitVec.getLsbD_or, hc0, hc1]
+  by_cases h8 : i < 8
+  · simp [h8, show ¬ (8 ≤ i) by omega]
+  · simp [h8, show 8 ≤ i by omega, show i < 16 by omega]
 
 theorem readU32_writeU32_same (m : Mem) (p : BitVec 64) (v : BitVec 32) :
     readU32 (writeU32 m p v) p = v := by
-  simp only [readU32, writeU32, writeU8Bv, writeU8, cond_uint8_toBitVec]
-  bv_decide
+  have h01 : (p == p + 1#64) = false := bv64_self_ne_add_lt8 p (b := 1) (by omega) (by omega)
+  have h02 : (p == p + 2#64) = false := bv64_self_ne_add_lt8 p (b := 2) (by omega) (by omega)
+  have h03 : (p == p + 3#64) = false := bv64_self_ne_add_lt8 p (b := 3) (by omega) (by omega)
+  have h12 : (p + 1#64 == p + 2#64) = false := bv64_add_ne_add_lt8 p (a := 1) (b := 2) (by omega) (by omega) (by omega)
+  have h13 : (p + 1#64 == p + 3#64) = false := bv64_add_ne_add_lt8 p (a := 1) (b := 3) (by omega) (by omega) (by omega)
+  have h23 : (p + 2#64 == p + 3#64) = false := bv64_add_ne_add_lt8 p (a := 2) (b := 3) (by omega) (by omega) (by omega)
+  simp only [readU32, writeU32, writeU8Bv, writeU8, UInt8.toBitVec_ofBitVec,
+    beq_self_eq_true, h01, h02, h03, h12, h13, h23, Bool.cond_true, Bool.cond_false]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hc0 := bv_getLsbD_byte0 v i hi
+  have hc1 := bv_getLsbD_byte_chunk v 1 i (by omega) hi
+  have hc2 := bv_getLsbD_byte_chunk v 2 i (by omega) hi
+  have hc3 := bv_getLsbD_byte_chunk v 3 i (by omega) hi
+  simp only [BitVec.getLsbD_or, hc0, hc1, hc2, hc3]
+  by_cases h8 : i < 8
+  · simp [h8, show ¬ (8 ≤ i) by omega, show ¬ (16 ≤ i) by omega, show ¬ (24 ≤ i) by omega]
+  · by_cases h16 : i < 16
+    · simp [h8, h16, show 8 ≤ i by omega, show ¬ (16 ≤ i) by omega, show ¬ (24 ≤ i) by omega]
+    · by_cases h24 : i < 24
+      · simp [h8, h16, h24, show 16 ≤ i by omega, show ¬ (24 ≤ i) by omega]
+      · simp [h8, h16, h24, show 24 ≤ i by omega, show i < 32 by omega]
 
 theorem readU64_writeU64_same (m : Mem) (p : BitVec 64) (v : BitVec 64) :
     readU64 (writeU64 m p v) p = v := by
-  simp only [readU64, writeU64, writeU8Bv, writeU8, cond_uint8_toBitVec]
-  bv_decide
+  have h0 : ∀ b : Nat, 0 < b → b < 8 → (p == p + BitVec.ofNat 64 b) = false :=
+    fun b h1 h2 => bv64_self_ne_add_lt8 p h1 h2
+  have hne : ∀ a b : Nat, a < 8 → b < 8 → a ≠ b → (p + BitVec.ofNat 64 a == p + BitVec.ofNat 64 b) = false :=
+    fun a b ha hb h => bv64_add_ne_add_lt8 p ha hb h
+  simp only [readU64, writeU64, writeU8Bv, writeU8, UInt8.toBitVec_ofBitVec,
+    beq_self_eq_true,
+    h0 1 (by omega) (by omega), h0 2 (by omega) (by omega), h0 3 (by omega) (by omega),
+    h0 4 (by omega) (by omega), h0 5 (by omega) (by omega), h0 6 (by omega) (by omega),
+    h0 7 (by omega) (by omega),
+    hne 1 2 (by omega) (by omega) (by omega), hne 1 3 (by omega) (by omega) (by omega),
+    hne 1 4 (by omega) (by omega) (by omega), hne 1 5 (by omega) (by omega) (by omega),
+    hne 1 6 (by omega) (by omega) (by omega), hne 1 7 (by omega) (by omega) (by omega),
+    hne 2 3 (by omega) (by omega) (by omega), hne 2 4 (by omega) (by omega) (by omega),
+    hne 2 5 (by omega) (by omega) (by omega), hne 2 6 (by omega) (by omega) (by omega),
+    hne 2 7 (by omega) (by omega) (by omega),
+    hne 3 4 (by omega) (by omega) (by omega), hne 3 5 (by omega) (by omega) (by omega),
+    hne 3 6 (by omega) (by omega) (by omega), hne 3 7 (by omega) (by omega) (by omega),
+    hne 4 5 (by omega) (by omega) (by omega), hne 4 6 (by omega) (by omega) (by omega),
+    hne 4 7 (by omega) (by omega) (by omega),
+    hne 5 6 (by omega) (by omega) (by omega), hne 5 7 (by omega) (by omega) (by omega),
+    hne 6 7 (by omega) (by omega) (by omega),
+    Bool.cond_true, Bool.cond_false]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hc0 := bv_getLsbD_byte0 v i hi
+  have hc1 := bv_getLsbD_byte_chunk v 1 i (by omega) hi
+  have hc2 := bv_getLsbD_byte_chunk v 2 i (by omega) hi
+  have hc3 := bv_getLsbD_byte_chunk v 3 i (by omega) hi
+  have hc4 := bv_getLsbD_byte_chunk v 4 i (by omega) hi
+  have hc5 := bv_getLsbD_byte_chunk v 5 i (by omega) hi
+  have hc6 := bv_getLsbD_byte_chunk v 6 i (by omega) hi
+  have hc7 := bv_getLsbD_byte_chunk v 7 i (by omega) hi
+  simp only [BitVec.getLsbD_or, hc0, hc1, hc2, hc3, hc4, hc5, hc6, hc7]
+  by_cases h8 : i < 8
+  · simp [h8, show ¬ (8 ≤ i) by omega, show ¬ (16 ≤ i) by omega, show ¬ (24 ≤ i) by omega,
+      show ¬ (32 ≤ i) by omega, show ¬ (40 ≤ i) by omega, show ¬ (48 ≤ i) by omega, show ¬ (56 ≤ i) by omega]
+  · by_cases h16 : i < 16
+    · simp [h8, h16, show 8 ≤ i by omega, show ¬ (16 ≤ i) by omega, show ¬ (24 ≤ i) by omega,
+        show ¬ (32 ≤ i) by omega, show ¬ (40 ≤ i) by omega, show ¬ (48 ≤ i) by omega, show ¬ (56 ≤ i) by omega]
+    · by_cases h24 : i < 24
+      · simp [h8, h16, h24, show 16 ≤ i by omega, show ¬ (24 ≤ i) by omega,
+          show ¬ (32 ≤ i) by omega, show ¬ (40 ≤ i) by omega, show ¬ (48 ≤ i) by omega, show ¬ (56 ≤ i) by omega]
+      · by_cases h32 : i < 32
+        · simp [h8, h16, h24, h32, show 24 ≤ i by omega,
+            show ¬ (32 ≤ i) by omega, show ¬ (40 ≤ i) by omega, show ¬ (48 ≤ i) by omega, show ¬ (56 ≤ i) by omega]
+        · by_cases h40 : i < 40
+          · simp [h8, h16, h24, h32, h40, show 32 ≤ i by omega,
+              show ¬ (40 ≤ i) by omega, show ¬ (48 ≤ i) by omega, show ¬ (56 ≤ i) by omega]
+          · by_cases h48 : i < 48
+            · simp [h8, h16, h24, h32, h40, h48, show 40 ≤ i by omega,
+                show ¬ (48 ≤ i) by omega, show ¬ (56 ≤ i) by omega]
+            · by_cases h56 : i < 56
+              · simp [h8, h16, h24, h32, h40, h48, h56, show 48 ≤ i by omega]
+              · simp [h8, h16, h24, h32, h40, h48, h56, show 56 ≤ i by omega, show i < 64 by omega]
 
 theorem writeU8BvCond_preserves_frame (m : Mem) (addr : BitVec 64) (v : BitVec 8)
     (ranges : List MemRange) :
@@ -1146,6 +1268,16 @@ structure RespLexState where
 @[simp] def evalLexRespInductive (mem : Mem) (inputBase : BitVec 64) (n : Nat) : RespLexState :=
   evalIterN (fun i st => lexRespStep st (readU8Bv mem (inputBase + i))) n initRespLexState
 
+private theorem inRangeSpanB_out_u64_slot (out : BitVec 64) (off : BitVec 64)
+    (hoff : off.toNat + 8 ≤ 32) :
+    inAnyRangeSpanB (out + off) 8 [(out, 32#64)] = true := by
+  have hsub : (out + off) - out = off := by
+    rw [BitVec.add_comm]; exact BitVec.add_sub_cancel off out
+  have h32sub8 : (32#64 - 8#64 : BitVec 64).toNat = 24 := rfl
+  simp only [inAnyRangeSpanB, inRangeSpanB, hsub, Bool.or_false, Bool.and_eq_true,
+    BitVec.ule, BitVec.toNat_ofNat, h32sub8, decide_eq_true_eq]
+  omega
+
 /-- Frame-preservation theorem for `respClassifyStepProg`: only writes within `(out_stats, 32#64)`. -/
 theorem respClassifyStepProg_frame_preserved (inp out idx h : BitVec 64) (mem0 : Mem) :
     memFramePreserved mem0 (evalMemProgram respClassifyStepProg [inp, out, idx, h] mem0).mem
@@ -1157,10 +1289,10 @@ theorem respClassifyStepProg_frame_preserved (inp out idx h : BitVec 64) (mem0 :
   have hc2 : sliceIdxInBounds 2#64 4#64 = true := by decide
   have hc3 : sliceIdxInBounds 3#64 4#64 = true := by decide
   simp only [hc0, hc1, hc2, hc3, condMem_true]
-  apply writeU64_preserves_frame _ (by simp [inAnyRangeSpanB, inRangeSpanB]; try bv_decide)
-  apply writeU64_preserves_frame _ (by simp [inAnyRangeSpanB, inRangeSpanB]; try bv_decide)
-  apply writeU64_preserves_frame _ (by simp [inAnyRangeSpanB, inRangeSpanB]; try bv_decide)
+  apply writeU64_preserves_frame _ (inRangeSpanB_out_u64_slot out (3#64 * 8#64) (by decide))
+  apply writeU64_preserves_frame _ (inRangeSpanB_out_u64_slot out (2#64 * 8#64) (by decide))
+  apply writeU64_preserves_frame _ (inRangeSpanB_out_u64_slot out (1#64 * 8#64) (by decide))
   apply writeU64_preserves_frame (memFramePreserved_refl mem0 _)
-    (by simp [inAnyRangeSpanB, inRangeSpanB]; try bv_decide)
+    (inRangeSpanB_out_u64_slot out (0#64 * 8#64) (by decide))
 
 end NobleMemSem

@@ -88,6 +88,10 @@ def byteClassScannerContract (contractHash : String := byteClassScannerContractH
     exact ⟨by omega, spanInRanges_to_spanAuthorized hs.2.2, hw.2.1, hw.2.2⟩
   readOnly := false
   readOnly_sound := fun h => by cases h
+  calleeStepBound := fun _ _ rdx _ _ => X86_64LoopInv.linearFuel 64 32 rdx.toNat
+  calleeStepBound_arity_ok := by
+    intro a0 a1 a2 a3 b0 b1 b2 b3 mem _ _ h2 _
+    rw [h2 (by omega)]
 
 /-- Frame preservation for `byteClassScannerContract`: writes ONLY to `[rsi, rsi + 8) ∈ writable`. -/
 theorem byteClassScanner_frame_preserving (contractHash : String := byteClassScannerContractHash) :
@@ -987,18 +991,22 @@ private def avx2ProgOnlyFinalRsiStore (prog : List DecodedAvx2Instr) : Bool :=
     (match di.instr with | .ret | .jmp _ | .jcc _ _ => true | _ => false) ||
     isFinalRsiStoreAvx2 prog di
 
-/-- Non-recursive state relation: `swapRsi st rsi2` replaces ONLY `rsi` and `writable`. -/
-@[simp] private def swapRsi (st : Avx2State) (rsi2 : BitVec 64) : Avx2State :=
-  { st with rsi := rsi2, writable := [(rsi2, 8#64)] }
+/-- Non-recursive state relation: `swapRsiVec st rsi2 z2 k2` replaces `rsi`, `writable`,
+upper 256-bit `zmmHi`, and AVX-512 opmasks `kregs` (for universal initial vector state!). -/
+@[simp] private def swapRsiVec (st : Avx2State) (rsi2 : BitVec 64)
+    (z2 : YmmReg → BitVec 256) (k2 : KReg → BitVec 64) : Avx2State :=
+  { st with rsi := rsi2, writable := [(rsi2, 8#64)], zmmHi := z2, kregs := k2 }
 
-private theorem getGpr64_swapRsi (st : Avx2State) (rsi2 : BitVec 64)
-    {r : Reg} (hr : regNotRsi r = true) : getGpr64 (swapRsi st rsi2) r = getGpr64 st r := by
+private theorem getGpr64_swapRsiVec (st : Avx2State) (rsi2 : BitVec 64)
+    (z2 : YmmReg → BitVec 256) (k2 : KReg → BitVec 64)
+    {r : Reg} (hr : regNotRsi r = true) : getGpr64 (swapRsiVec st rsi2 z2 k2) r = getGpr64 st r := by
   have hne : r ≠ .rsi := bne_iff_ne.mp hr
   cases r <;> first | rfl | exact absurd rfl hne
 
-private theorem setGpr64_swapRsi (st : Avx2State) (rsi2 : BitVec 64)
+private theorem setGpr64_swapRsiVec (st : Avx2State) (rsi2 : BitVec 64)
+    (z2 : YmmReg → BitVec 256) (k2 : KReg → BitVec 64)
     {r : Reg} (hr : regNotRsi r = true) (v : BitVec 64) :
-    setGpr64 (swapRsi st rsi2) r v = swapRsi (setGpr64 st r v) rsi2 := by
+    setGpr64 (swapRsiVec st rsi2 z2 k2) r v = swapRsiVec (setGpr64 st r v) rsi2 z2 k2 := by
   have hne : r ≠ .rsi := bne_iff_ne.mp hr
   cases r <;> first | rfl | exact absurd rfl hne
 
@@ -1011,129 +1019,136 @@ private theorem setGpr64_mem_eq (st : Avx2State) (r : Reg) (v : BitVec 64) :
     (setGpr64 st r v).mem = st.mem := by
   cases r <;> rfl
 
-private theorem evalAvx2Addr_swapRsi (st : Avx2State) (rsi2 : BitVec 64)
+private theorem evalAvx2Addr_swapRsiVec (st : Avx2State) (rsi2 : BitVec 64)
+    (z2 : YmmReg → BitVec 256) (k2 : KReg → BitVec 64)
     {ea : Avx2MemAddr} (hea : avx2EaNotRsi ea = true) :
-    evalAvx2Addr (swapRsi st rsi2) ea = evalAvx2Addr st ea := by
+    evalAvx2Addr (swapRsiVec st rsi2 z2 k2) ea = evalAvx2Addr st ea := by
   simp only [avx2EaNotRsi, Bool.and_eq_true] at hea
   unfold evalAvx2Addr
   cases hbe : ea.base <;> cases hie : ea.index
   · rfl
-  · rename_i ri; rw [hie] at hea; dsimp only; rw [getGpr64_swapRsi st rsi2 hea.2]
-  · rename_i rb; rw [hbe] at hea; dsimp only; rw [getGpr64_swapRsi st rsi2 hea.1]
+  · rename_i ri; rw [hie] at hea; dsimp only; rw [getGpr64_swapRsiVec st rsi2 z2 k2 hea.2]
+  · rename_i rb; rw [hbe] at hea; dsimp only; rw [getGpr64_swapRsiVec st rsi2 z2 k2 hea.1]
   · rename_i rb ri; rw [hbe, hie] at hea; dsimp only
-    rw [getGpr64_swapRsi st rsi2 hea.1, getGpr64_swapRsi st rsi2 hea.2]
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hea.1, getGpr64_swapRsiVec st rsi2 z2 k2 hea.2]
 
-private theorem readVecSrc_swapRsi (st : Avx2State) (rsi2 : BitVec 64)
+private theorem readVecSrc_swapRsiVec (st : Avx2State) (rsi2 : BitVec 64)
+    (z2 : YmmReg → BitVec 256) (k2 : KReg → BitVec 64)
     (is256 aligned : Bool) {src : VecSrc} (hs : vecSrcNotRsi src = true) :
-    readVecSrc (swapRsi st rsi2) is256 aligned src = readVecSrc st is256 aligned src := by
+    readVecSrc (swapRsiVec st rsi2 z2 k2) is256 aligned src = readVecSrc st is256 aligned src := by
   cases src with
   | reg y => rfl
   | mem ea =>
     unfold readVecSrc; dsimp only
-    rw [evalAvx2Addr_swapRsi st rsi2 hs]
+    rw [evalAvx2Addr_swapRsiVec st rsi2 z2 k2 hs]
     rfl
 
-private theorem execAvx2Instr_swapRsi {st st' : Avx2State} (rsi2 : BitVec 64) {ins : Avx2Instr}
+private theorem execAvx2Instr_swapRsiVec {st st' : Avx2State} (rsi2 : BitVec 64)
+    (z2 : YmmReg → BitVec 256) (k2 : KReg → BitVec 64) {ins : Avx2Instr}
     (hfree : avx2InstrRsiFree ins = true)
     (hex : execAvx2Instr st ins = some st') :
-    execAvx2Instr (swapRsi st rsi2) ins = some (swapRsi st' rsi2) ∧
-    st'.rsi = st.rsi ∧ st'.mem = st.mem := by
+    ∃ z2',
+      execAvx2Instr (swapRsiVec st rsi2 z2 k2) ins = some (swapRsiVec st' rsi2 z2' k2) ∧
+      st'.rsi = st.rsi ∧ st'.mem = st.mem := by
   cases ins with
   | xor32RR dst src =>
     simp only [avx2InstrRsiFree, Bool.and_eq_true] at hfree
     dsimp only [execAvx2Instr, getGpr32, setGpr32] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree.1, getGpr64_swapRsi st rsi2 hfree.2, setGpr64_swapRsi st rsi2 hfree.1]
-    exact ⟨rfl, setGpr64_rsi_eq st hfree.1 _, setGpr64_mem_eq st dst _⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree.1, getGpr64_swapRsiVec st rsi2 z2 k2 hfree.2,
+      setGpr64_swapRsiVec st rsi2 z2 k2 hfree.1]
+    exact ⟨z2, rfl, setGpr64_rsi_eq st hfree.1 _, setGpr64_mem_eq st dst _⟩
   | and32RR dst src =>
     simp only [avx2InstrRsiFree, Bool.and_eq_true] at hfree
     dsimp only [execAvx2Instr, getGpr32, setGpr32] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree.1, getGpr64_swapRsi st rsi2 hfree.2, setGpr64_swapRsi st rsi2 hfree.1]
-    exact ⟨rfl, setGpr64_rsi_eq st hfree.1 _, setGpr64_mem_eq st dst _⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree.1, getGpr64_swapRsiVec st rsi2 z2 k2 hfree.2,
+      setGpr64_swapRsiVec st rsi2 z2 k2 hfree.1]
+    exact ⟨z2, rfl, setGpr64_rsi_eq st hfree.1 _, setGpr64_mem_eq st dst _⟩
   | and64RI dst imm =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree, setGpr64_swapRsi st rsi2 hfree]
-    exact ⟨rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree, setGpr64_swapRsiVec st rsi2 z2 k2 hfree]
+    exact ⟨z2, rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
   | add64RR dst src =>
     simp only [avx2InstrRsiFree, Bool.and_eq_true] at hfree
     dsimp only [execAvx2Instr] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree.1, getGpr64_swapRsi st rsi2 hfree.2, setGpr64_swapRsi st rsi2 hfree.1]
-    exact ⟨rfl, setGpr64_rsi_eq st hfree.1 _, setGpr64_mem_eq st dst _⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree.1, getGpr64_swapRsiVec st rsi2 z2 k2 hfree.2,
+      setGpr64_swapRsiVec st rsi2 z2 k2 hfree.1]
+    exact ⟨z2, rfl, setGpr64_rsi_eq st hfree.1 _, setGpr64_mem_eq st dst _⟩
   | add64RI dst imm =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree, setGpr64_swapRsi st rsi2 hfree]
-    exact ⟨rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree, setGpr64_swapRsiVec st rsi2 z2 k2 hfree]
+    exact ⟨z2, rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
   | not32R dst =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr, getGpr32, setGpr32] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree, setGpr64_swapRsi st rsi2 hfree]
-    exact ⟨rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree, setGpr64_swapRsiVec st rsi2 z2 k2 hfree]
+    exact ⟨z2, rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
   | inc64R dst =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree, setGpr64_swapRsi st rsi2 hfree]
-    exact ⟨rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree, setGpr64_swapRsiVec st rsi2 z2 k2 hfree]
+    exact ⟨z2, rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
   | mov32RI dst imm =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr, setGpr32] at hex ⊢; injection hex with hst; subst hst
-    rw [setGpr64_swapRsi st rsi2 hfree]
-    exact ⟨rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
+    rw [setGpr64_swapRsiVec st rsi2 z2 k2 hfree]
+    exact ⟨z2, rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
   | mov64RR dst src =>
     simp only [avx2InstrRsiFree, Bool.and_eq_true] at hfree
     dsimp only [execAvx2Instr] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree.2, setGpr64_swapRsi st rsi2 hfree.1]
-    exact ⟨rfl, setGpr64_rsi_eq st hfree.1 _, setGpr64_mem_eq st dst _⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree.2, setGpr64_swapRsiVec st rsi2 z2 k2 hfree.1]
+    exact ⟨z2, rfl, setGpr64_rsi_eq st hfree.1 _, setGpr64_mem_eq st dst _⟩
   | mov64RI dst imm =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢; injection hex with hst; subst hst
-    rw [setGpr64_swapRsi st rsi2 hfree]
-    exact ⟨rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
+    rw [setGpr64_swapRsiVec st rsi2 z2 k2 hfree]
+    exact ⟨z2, rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
   | movzblRM dst ea =>
     simp only [avx2InstrRsiFree, Bool.and_eq_true] at hfree
     dsimp only [execAvx2Instr] at hex ⊢
-    rw [evalAvx2Addr_swapRsi st rsi2 hfree.2]
-    have hrb : (swapRsi st rsi2).readable = st.readable := rfl
-    have hme : (swapRsi st rsi2).mem = st.mem := rfl
+    rw [evalAvx2Addr_swapRsiVec st rsi2 z2 k2 hfree.2]
+    have hrb : (swapRsiVec st rsi2 z2 k2).readable = st.readable := rfl
+    have hme : (swapRsiVec st rsi2 z2 k2).mem = st.mem := rfl
     rw [hrb, hme]
     split at hex
     · rename_i hok
       simp only [hok, ↓reduceIte]
       injection hex with hst; subst hst
       dsimp only [setGpr32]
-      rw [setGpr64_swapRsi st rsi2 hfree.1]
-      exact ⟨rfl, setGpr64_rsi_eq st hfree.1 _, setGpr64_mem_eq st dst _⟩
+      rw [setGpr64_swapRsiVec st rsi2 z2 k2 hfree.1]
+      exact ⟨z2, rfl, setGpr64_rsi_eq st hfree.1 _, setGpr64_mem_eq st dst _⟩
     · cases hex
   | shr64RCl dst =>
     dsimp only [avx2InstrRsiFree] at hfree
-    have hrcx : getGpr8 (swapRsi st rsi2) .rcx = getGpr8 st .rcx := rfl
+    have hrcx : getGpr8 (swapRsiVec st rsi2 z2 k2) .rcx = getGpr8 st .rcx := rfl
     dsimp only [execAvx2Instr] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree, hrcx, setGpr64_swapRsi st rsi2 hfree]
-    exact ⟨rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree, hrcx, setGpr64_swapRsiVec st rsi2 z2 k2 hfree]
+    exact ⟨z2, rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
   | test64RR lhs rhs =>
     simp only [avx2InstrRsiFree, Bool.and_eq_true] at hfree
     dsimp only [execAvx2Instr] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree.1, getGpr64_swapRsi st rsi2 hfree.2]
-    exact ⟨rfl, rfl, rfl⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree.1, getGpr64_swapRsiVec st rsi2 z2 k2 hfree.2]
+    exact ⟨z2, rfl, rfl, rfl⟩
   | cmp64RR lhs rhs =>
     simp only [avx2InstrRsiFree, Bool.and_eq_true] at hfree
     dsimp only [execAvx2Instr] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree.1, getGpr64_swapRsi st rsi2 hfree.2]
-    exact ⟨rfl, rfl, rfl⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree.1, getGpr64_swapRsiVec st rsi2 z2 k2 hfree.2]
+    exact ⟨z2, rfl, rfl, rfl⟩
   | cmp64RI lhs imm =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree]
-    exact ⟨rfl, rfl, rfl⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree]
+    exact ⟨z2, rfl, rfl, rfl⟩
   | cmp8RI lhs imm =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr, getGpr8] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree]
-    exact ⟨rfl, rfl, rfl⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree]
+    exact ⟨z2, rfl, rfl, rfl⟩
   | setcc8 cc dst =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢
-    have hfl : (swapRsi st rsi2).flags = st.flags := rfl
+    have hfl : (swapRsiVec st rsi2 z2 k2).flags = st.flags := rfl
     rw [hfl]
     cases hc : evalCond cc st.flags with
     | none => rw [hc] at hex; cases hex
@@ -1141,98 +1156,117 @@ private theorem execAvx2Instr_swapRsi {st st' : Avx2State} (rsi2 : BitVec 64) {i
       rw [hc] at hex; dsimp only at hex ⊢
       injection hex with hst; subst hst
       dsimp only [setGpr8]
-      rw [getGpr64_swapRsi st rsi2 hfree, setGpr64_swapRsi st rsi2 hfree]
-      exact ⟨rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
+      rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree, setGpr64_swapRsiVec st rsi2 z2 k2 hfree]
+      exact ⟨z2, rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
   | popcnt32 dst src =>
     simp only [avx2InstrRsiFree, Bool.and_eq_true] at hfree
     dsimp only [execAvx2Instr, getGpr32, setGpr32] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree.2, setGpr64_swapRsi st rsi2 hfree.1]
-    exact ⟨rfl, setGpr64_rsi_eq st hfree.1 _, setGpr64_mem_eq st dst _⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree.2, setGpr64_swapRsiVec st rsi2 z2 k2 hfree.1]
+    exact ⟨z2, rfl, setGpr64_rsi_eq st hfree.1 _, setGpr64_mem_eq st dst _⟩
   | nop =>
     dsimp only [execAvx2Instr] at hex ⊢; injection hex with hst; subst hst
-    exact ⟨rfl, rfl, rfl⟩
+    exact ⟨z2, rfl, rfl, rfl⟩
   | vmovdquLoad is256 dst src =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢
-    rw [readVecSrc_swapRsi st rsi2 is256 false hfree]
+    rw [readVecSrc_swapRsiVec st rsi2 z2 k2 is256 false hfree]
     cases hr : readVecSrc st is256 false src with
     | none => rw [hr] at hex; cases hex
-    | some v => rw [hr] at hex; injection hex with hst; subst hst; exact ⟨rfl, rfl, rfl⟩
+    | some v =>
+      rw [hr] at hex; injection hex with hst; subst hst
+      exact ⟨fun r => if r == dst then 0#256 else z2 r, rfl, rfl, rfl⟩
   | vmovdFromR32 dst src =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr, getGpr32] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree]; exact ⟨rfl, rfl, rfl⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree]
+    exact ⟨fun r => if r == dst then 0#256 else z2 r, rfl, rfl, rfl⟩
   | vmovqFromR64 dst src =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢; injection hex with hst; subst hst
-    rw [getGpr64_swapRsi st rsi2 hfree]; exact ⟨rfl, rfl, rfl⟩
+    rw [getGpr64_swapRsiVec st rsi2 z2 k2 hfree]
+    exact ⟨fun r => if r == dst then 0#256 else z2 r, rfl, rfl, rfl⟩
   | vpbroadcastb is256 dst src =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢
     cases src with
-    | reg y => injection hex with hst; subst hst; exact ⟨rfl, rfl, rfl⟩
+    | reg y =>
+      injection hex with hst; subst hst
+      exact ⟨fun r => if r == dst then 0#256 else z2 r, rfl, rfl, rfl⟩
     | mem ea =>
       dsimp only at hex ⊢
-      rw [evalAvx2Addr_swapRsi st rsi2 hfree]
-      dsimp only [swapRsi]
+      rw [evalAvx2Addr_swapRsiVec st rsi2 z2 k2 hfree]
+      dsimp only [swapRsiVec]
       split at hex
       · rename_i hok
         simp only [hok, ↓reduceIte]
-        injection hex with hst; subst hst; exact ⟨rfl, rfl, rfl⟩
+        injection hex with hst; subst hst
+        exact ⟨fun r => if r == dst then 0#256 else z2 r, rfl, rfl, rfl⟩
       · cases hex
   | vpunpcklqdq is256 dst src1 src2 =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢
-    rw [readVecSrc_swapRsi st rsi2 is256 false hfree]
+    rw [readVecSrc_swapRsiVec st rsi2 z2 k2 is256 false hfree]
     cases hr : readVecSrc st is256 false src2 with
     | none => rw [hr] at hex; cases hex
-    | some v => rw [hr] at hex; injection hex with hst; subst hst; exact ⟨rfl, rfl, rfl⟩
+    | some v =>
+      rw [hr] at hex; injection hex with hst; subst hst
+      exact ⟨fun r => if r == dst then 0#256 else z2 r, rfl, rfl, rfl⟩
   | vinserti128 dst src1 src2 imm =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢
-    rw [readVecSrc_swapRsi st rsi2 false false hfree]
+    rw [readVecSrc_swapRsiVec st rsi2 z2 k2 false false hfree]
     cases hr : readVecSrc st false false src2 with
     | none => rw [hr] at hex; cases hex
-    | some v => rw [hr] at hex; injection hex with hst; subst hst; exact ⟨rfl, rfl, rfl⟩
+    | some v =>
+      rw [hr] at hex; injection hex with hst; subst hst
+      exact ⟨fun r => if r == dst then 0#256 else z2 r, rfl, rfl, rfl⟩
   | vpxor is256 dst src1 src2 =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢
-    rw [readVecSrc_swapRsi st rsi2 is256 false hfree]
+    rw [readVecSrc_swapRsiVec st rsi2 z2 k2 is256 false hfree]
     cases hr : readVecSrc st is256 false src2 with
     | none => rw [hr] at hex; cases hex
-    | some v => rw [hr] at hex; injection hex with hst; subst hst; exact ⟨rfl, rfl, rfl⟩
+    | some v =>
+      rw [hr] at hex; injection hex with hst; subst hst
+      exact ⟨fun r => if r == dst then 0#256 else z2 r, rfl, rfl, rfl⟩
   | vpand is256 dst src1 src2 =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢
-    rw [readVecSrc_swapRsi st rsi2 is256 false hfree]
+    rw [readVecSrc_swapRsiVec st rsi2 z2 k2 is256 false hfree]
     cases hr : readVecSrc st is256 false src2 with
     | none => rw [hr] at hex; cases hex
-    | some v => rw [hr] at hex; injection hex with hst; subst hst; exact ⟨rfl, rfl, rfl⟩
+    | some v =>
+      rw [hr] at hex; injection hex with hst; subst hst
+      exact ⟨fun r => if r == dst then 0#256 else z2 r, rfl, rfl, rfl⟩
   | vpcmpeqb is256 dst src1 src2 =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢
-    rw [readVecSrc_swapRsi st rsi2 is256 false hfree]
+    rw [readVecSrc_swapRsiVec st rsi2 z2 k2 is256 false hfree]
     cases hr : readVecSrc st is256 false src2 with
     | none => rw [hr] at hex; cases hex
-    | some v => rw [hr] at hex; injection hex with hst; subst hst; exact ⟨rfl, rfl, rfl⟩
+    | some v =>
+      rw [hr] at hex; injection hex with hst; subst hst
+      exact ⟨fun r => if r == dst then 0#256 else z2 r, rfl, rfl, rfl⟩
   | vpsrlwImm is256 dst src imm =>
     dsimp only [execAvx2Instr] at hex ⊢; injection hex with hst; subst hst
-    exact ⟨rfl, rfl, rfl⟩
+    exact ⟨fun r => if r == dst then 0#256 else z2 r, rfl, rfl, rfl⟩
   | vpshufb is256 dst src1 src2 =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr] at hex ⊢
-    rw [readVecSrc_swapRsi st rsi2 is256 false hfree]
+    rw [readVecSrc_swapRsiVec st rsi2 z2 k2 is256 false hfree]
     cases hr : readVecSrc st is256 false src2 with
     | none => rw [hr] at hex; cases hex
-    | some v => rw [hr] at hex; injection hex with hst; subst hst; exact ⟨rfl, rfl, rfl⟩
+    | some v =>
+      rw [hr] at hex; injection hex with hst; subst hst
+      exact ⟨fun r => if r == dst then 0#256 else z2 r, rfl, rfl, rfl⟩
   | vpmovmskb is256 dst src =>
     dsimp only [avx2InstrRsiFree] at hfree
     dsimp only [execAvx2Instr, setGpr32] at hex ⊢; injection hex with hst; subst hst
-    rw [setGpr64_swapRsi st rsi2 hfree]
-    exact ⟨rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
+    rw [setGpr64_swapRsiVec st rsi2 z2 k2 hfree]
+    exact ⟨z2, rfl, setGpr64_rsi_eq st hfree _, setGpr64_mem_eq st dst _⟩
   | vzeroupper =>
     dsimp only [execAvx2Instr] at hex ⊢; injection hex with hst; subst hst
-    exact ⟨rfl, rfl, rfl⟩
+    exact ⟨fun _ => 0#256, rfl, rfl, rfl⟩
   | _ => simp [avx2InstrRsiFree] at hfree
 
 private def isRetAt (prog : List DecodedAvx2Instr) (pc : Nat) : Bool :=
@@ -1254,18 +1288,19 @@ private theorem execAvx2Loop_rsi_swap
     (hprog : avx2ProgOnlyFinalRsiStore prog = true)
     (hnoret : avx2ProgNoJumpToRet prog = true)
     (fuel pc : Nat) (retAddr : BitVec 64)
-    (st1 : Avx2State) (rsi2 : BitVec 64) (post1 : Avx2AbiPostState)
+    (st1 : Avx2State) (rsi2 : BitVec 64)
+    (z2 : YmmReg → BitVec 256) (k2 : KReg → BitVec 64) (post1 : Avx2AbiPostState)
     (hnotret : isRetAt prog pc = false)
     (hex : execAvx2Loop fuel prog pc retAddr st1 = some post1) :
     ∃ post2,
-      execAvx2Loop fuel prog pc retAddr (swapRsi st1 rsi2) = some post2 ∧
+      execAvx2Loop fuel prog pc retAddr (swapRsiVec st1 rsi2 z2 k2) = some post2 ∧
       post2.rax = post1.rax ∧
       post2.mem = writeU64 st1.mem rsi2 post1.rax ∧
       post2.rbx = post1.rbx ∧ post2.rbp = post1.rbp ∧
       post2.r12 = post1.r12 ∧ post2.r13 = post1.r13 ∧
       post2.r14 = post1.r14 ∧ post2.r15 = post1.r15 ∧
       post2.rsp = post1.rsp ∧ post2.retPc = post1.retPc := by
-  induction fuel generalizing pc st1 with
+  induction fuel generalizing pc st1 z2 with
   | zero => simp [execAvx2Loop] at hex
   | succ f ih =>
     unfold execAvx2Loop at hex ⊢
@@ -1291,17 +1326,17 @@ private theorem execAvx2Loop_rsi_swap
         cases hnotret
       | jmp target =>
         rw [hins] at hex hnr; dsimp only at hex ⊢ hnr
-        exact ih target st1 (by simpa using hnr) hex
+        exact ih target st1 z2 (by simpa using hnr) hex
       | jcc cc target =>
-        rw [hins] at hex hnr; dsimp only [swapRsi] at hex ⊢
+        rw [hins] at hex hnr; dsimp only [swapRsiVec] at hex ⊢
         simp only [Bool.and_eq_true, Bool.not_eq_true'] at hnr
         cases hc : evalCond cc st1.flags with
         | none => rw [hc] at hex; cases hex
         | some b =>
           rw [hc] at hex; dsimp only at hex ⊢
           cases b
-          · exact ih di.nextPc st1 hnr.2 hex
-          · exact ih target st1 hnr.1 hex
+          · exact ih di.nextPc st1 z2 hnr.2 hex
+          · exact ih target st1 z2 hnr.1 hex
       | mov64MR ea src =>
         rw [hins] at hex hall; dsimp only at hex ⊢ hall
         have hfinal : isFinalRsiStoreAvx2 prog di = true := by
@@ -1327,15 +1362,15 @@ private theorem execAvx2Loop_rsi_swap
             · cases hex
             · simp [execAvx2Loop] at hex
           | succ f' =>
-            have haddr2 : evalAvx2Addr (swapRsi st1 rsi2) avx2RsiStoreAddr = rsi2 := by
-              simp [evalAvx2Addr, avx2RsiStoreAddr, getGpr64, swapRsi]
-            have hself8 : inAnyRangeSpanB rsi2 8 (swapRsi st1 rsi2).writable = true :=
+            have haddr2 : evalAvx2Addr (swapRsiVec st1 rsi2 z2 k2) avx2RsiStoreAddr = rsi2 := by
+              simp [evalAvx2Addr, avx2RsiStoreAddr, getGpr64, swapRsiVec]
+            have hself8 : inAnyRangeSpanB rsi2 8 (swapRsiVec st1 rsi2 z2 k2).writable = true :=
               inAnyRangeSpanB_self8 rsi2
-            have hex2_store : execAvx2Instr (swapRsi st1 rsi2) (.mov64MR avx2RsiStoreAddr .rax) =
-                some { swapRsi st1 rsi2 with mem := writeU64 st1.mem rsi2 st1.rax } := by
+            have hex2_store : execAvx2Instr (swapRsiVec st1 rsi2 z2 k2) (.mov64MR avx2RsiStoreAddr .rax) =
+                some { swapRsiVec st1 rsi2 z2 k2 with mem := writeU64 st1.mem rsi2 st1.rax } := by
               dsimp only [execAvx2Instr]
               rw [haddr2, hself8]
-              simp [getGpr64, swapRsi]
+              simp [getGpr64, swapRsiVec]
             rw [hex2_store]; dsimp only
             cases hx1 : execAvx2Instr st1 (.mov64MR avx2RsiStoreAddr .rax) with
             | none => rw [hx1] at hex; cases hex
@@ -1350,9 +1385,9 @@ private theorem execAvx2Loop_rsi_swap
                 split at hex
                 · cases hex
                 · rename_i hok
-                  have hok2 : (({ swapRsi st1 rsi2 with mem := writeU64 st1.mem rsi2 st1.rax }).fault ||
-                      ({ swapRsi st1 rsi2 with mem := writeU64 st1.mem rsi2 st1.rax }).rsp !=
-                      ({ swapRsi st1 rsi2 with mem := writeU64 st1.mem rsi2 st1.rax }).rsp0) ≠ true := hok
+                  have hok2 : (({ swapRsiVec st1 rsi2 z2 k2 with mem := writeU64 st1.mem rsi2 st1.rax }).fault ||
+                      ({ swapRsiVec st1 rsi2 z2 k2 with mem := writeU64 st1.mem rsi2 st1.rax }).rsp !=
+                      ({ swapRsiVec st1 rsi2 z2 k2 with mem := writeU64 st1.mem rsi2 st1.rax }).rsp0) ≠ true := hok
                   rw [ite_eq_right (fun h => absurd h hok2)]
                   injection hex with hp; subst hp
                   exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
@@ -1371,9 +1406,9 @@ private theorem execAvx2Loop_rsi_swap
         | none => rw [hx1] at hex; cases hex
         | some st1' =>
           rw [hx1] at hex; dsimp only at hex
-          rcases execAvx2Instr_swapRsi rsi2 hfree hx1 with ⟨hx2', _, hm1'⟩
+          rcases execAvx2Instr_swapRsiVec rsi2 z2 k2 hfree hx1 with ⟨z2', hx2', _, hm1'⟩
           rw [hx2']; dsimp only
-          rcases ih di.nextPc st1' hnr' hex with
+          rcases ih di.nextPc st1' z2' hnr' hex with
             ⟨post2, hloop2, hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
           refine ⟨post2, hloop2, hrax, ?_, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
           rw [hmem, hm1']
@@ -1392,20 +1427,34 @@ private def liftAvx2Post (p : Avx2AbiPostState) : MemAbiPostState :=
     r14 := p.r14, r15 := p.r15, rsp := p.rsp, retPc := p.retPc,
     flags := { zf := none, sf := none, of := none, cf := none }, mem := p.mem }
 
-/-- Narrowed-view AVX2 SIMD executor wrapper for `k1Avx2Bytes`. -/
-def execK1Avx2Callee (bytes : List UInt8) (_writable : List MemRange) (fuel : Nat)
+/-- Narrowed-view AVX2 SIMD executor wrapper parameterized by arbitrary incoming vector
+and opmask register state `(ymmInit, zmmHiInit, kInit)`. -/
+def execK1Avx2CalleeWithVec
+    (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64)
+    (bytes : List UInt8) (_writable : List MemRange) (fuel : Nat)
     (init : MemAbiInitState) : Option MemAbiPostState :=
   let init' : Avx2AbiInitState :=
     { base := { init with readable := [(init.rdi, init.rdx)] },
-      ymmInit := fun _ => 0#256,
-      zmmHiInit := fun _ => 0#256,
-      kInit := fun _ => 0#64 }
+      ymmInit := ymmInit,
+      zmmHiInit := zmmHiInit,
+      kInit := kInit }
   (execX86Avx2Abi bytes [(init.rsi, 8#64)] fuel init').map liftAvx2Post
 
-/-- **Implementation 3 (`k1Avx2Bytes`, 231 B AVX2 32B/iter `vpshufb` nibble-LUT SIMD)**
-satisfies the EXACT SAME `byteClassScannerContract` in **100% pure Lean 4.35 kernel**! -/
-theorem k1_avx2_callee_sound (contractHash : String := byteClassScannerContractHash) :
-    CalleeSound execK1Avx2Callee k1Avx2Bytes (byteClassScannerContract contractHash) := by
+/-- Default zero-vector specialization (retained for backwards compatibility; all soundness
+theorems below are proved universally over ALL `(ymmInit, zmmHiInit, kInit)`!). -/
+def execK1Avx2Callee (bytes : List UInt8) (writable : List MemRange) (fuel : Nat)
+    (init : MemAbiInitState) : Option MemAbiPostState :=
+  execK1Avx2CalleeWithVec (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64) bytes writable fuel init
+
+/-- **Implementation 3 Resource-Soundness (`k1_avx2_resource_sound`)**:
+Universally quantified over **ANY** initial vector/opmask state `(ymmInit, zmmHiInit, kInit)`
+(NOT restricted to all-zero!), proves `k1Avx2Bytes` satisfies `CalleeResourceSound` (including
+`fuel = linearFuel 64 16 n ≤ linearFuel 64 32 n = calleeStepBound` and `peakStack = 0 ≤ 8`)! -/
+theorem k1_avx2_resource_sound (contractHash : String := byteClassScannerContractHash)
+    (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :
+    CalleeResourceSound (execK1Avx2CalleeWithVec ymmInit zmmHiInit kInit)
+      (leafZeroPeakStack (execK1Avx2CalleeWithVec ymmInit zmmHiInit kInit))
+      k1Avx2Bytes (byteClassScannerContract contractHash) := by
   intro init writable _halign hpre
   rcases hpre with ⟨hn, ⟨hwrapIn, _⟩, _hwrapOut, _⟩
   rcases exists_disjoint_out8 init.rdi init.rdx hn hwrapIn with ⟨rsi', hwrap', hdisj'⟩
@@ -1414,7 +1463,7 @@ theorem k1_avx2_callee_sound (contractHash : String := byteClassScannerContractH
   have hk1Tail : ∀ x : BitVec 8, scalarTailVal k1Avx2Params.scalarMask64 x =
       (if lutMatchByte k1Avx2Params x then 1#64 else 0#64) := by
     intro x; revert x; decide
-  rcases avx2_nibble_lut_exec_correct k1Avx2Params hk1Tail init1 (fun _ => 0#256) init.rdx hupre with
+  rcases avx2_nibble_lut_exec_correct k1Avx2Params hk1Tail init1 ymmInit init.rdx hupre with
     ⟨post1, hex1, hrax1, hmem1, _, hrbx1, hrbp1, hr12_1, hr13_1, hr14_1, hr15_1, hrsp1, hret1⟩
   rw [← k1Avx2Bytes_eq_template] at hex1
   have hpred : ∀ b : BitVec 8, lutMatchByte k1Avx2Params b = isRespCtrlByte b := resp_nibble_lut_exact
@@ -1425,26 +1474,48 @@ theorem k1_avx2_callee_sound (contractHash : String := byteClassScannerContractH
     simpa [init1] using hrax1.trans hcnt
   have hpost1_mem : post1.mem = writeU64 init.mem0 rsi' post1.rax := by
     rw [hpost1_rax]; simpa [init1, hcnt] using hmem1
-  unfold execK1Avx2Callee
-  dsimp only
-  unfold execX86Avx2Abi at hex1 ⊢
-  rw [decodeAvx2Program_k1Avx2Bytes] at hex1 ⊢
-  have hswap : swapRsi (initAvx2StateFromAbi [(rsi', 8#64)] { base := init1, ymmInit := fun _ => 0#256 }) init.rsi =
+  unfold execX86Avx2Abi at hex1
+  rw [decodeAvx2Program_k1Avx2Bytes] at hex1
+  have hswap : swapRsiVec (initAvx2StateFromAbi [(rsi', 8#64)] { base := init1, ymmInit := ymmInit })
+        init.rsi zmmHiInit kInit =
       initAvx2StateFromAbi [(init.rsi, 8#64)]
         { base := { init with readable := [(init.rdi, init.rdx)] },
-          ymmInit := fun _ => 0#256, zmmHiInit := fun _ => 0#256, kInit := fun _ => 0#64 } := rfl
+          ymmInit := ymmInit, zmmHiInit := zmmHiInit, kInit := kInit } := rfl
   rcases execAvx2Loop_rsi_swap k1Avx2_only_final_rsi_store k1Avx2_no_jump_to_ret
-      (linearFuel 64 16 init.rdx.toNat) 0 init.retAddr _ init.rsi post1 k1Avx2_entry_not_ret hex1 with
+      (linearFuel 64 16 init.rdx.toNat) 0 init.retAddr _ init.rsi zmmHiInit kInit post1
+      k1Avx2_entry_not_ret hex1 with
     ⟨post2, hex2, hrax2, hmem2, hrbx2, hrbp2, hr12_2, hr13_2, hr14_2, hr15_2, hrsp2, hret2⟩
   rw [hswap] at hex2
-  refine ⟨linearFuel 64 16 init.rdx.toNat, liftAvx2Post post2, ?_, ?_, ?_,
+  have hexCallee : execK1Avx2CalleeWithVec ymmInit zmmHiInit kInit k1Avx2Bytes writable
+      (linearFuel 64 16 init.rdx.toNat) init = some (liftAvx2Post post2) := by
+    unfold execK1Avx2CalleeWithVec execX86Avx2Abi
+    rw [decodeAvx2Program_k1Avx2Bytes]
+    dsimp only
+    rw [hex2]; rfl
+  have hfuel_le : linearFuel 64 16 init.rdx.toNat ≤
+      (byteClassScannerContract contractHash).calleeStepBound init.rdi init.rsi init.rdx init.rcx init.mem0 := by
+    simp only [byteClassScannerContract, X86_64LoopInv.linearFuel]
+    omega
+  refine ⟨linearFuel 64 16 init.rdx.toNat, 0, liftAvx2Post post2, hfuel_le, Nat.zero_le _, hexCallee, ?_, ?_, ?_,
     hrbx2.trans hrbx1, hrbp2.trans hrbp1, hr12_2.trans hr12_1, hr13_2.trans hr13_1,
     hr14_2.trans hr14_1, hr15_2.trans hr15_1, hrsp2.trans hrsp1, hret2.trans hret1⟩
-  · change Option.map liftAvx2Post (execAvx2Loop _ _ _ _ _) = _; rw [hex2]; rfl
+  · unfold leafZeroPeakStack; rw [hexCallee]; rfl
   · simpa [liftAvx2Post, byteClassScannerContract] using hrax2.trans hpost1_rax
   · intro addr
     simp only [liftAvx2Post, initAvx2StateFromAbi, byteClassScannerContract] at hmem2 ⊢
     rw [hmem2, hpost1_rax]
+
+/-- **Implementation 3 (`k1Avx2Bytes`, 231 B AVX2 32B/iter `vpshufb` nibble-LUT SIMD)**
+satisfies the EXACT SAME `byteClassScannerContract` in **100% pure Lean 4.35 kernel**
+universally from **ANY** incoming vector & opmask state `(ymmInit, zmmHiInit, kInit)`! -/
+theorem k1_avx2_callee_sound (contractHash : String := byteClassScannerContractHash)
+    (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :
+    CalleeSound (execK1Avx2CalleeWithVec ymmInit zmmHiInit kInit) k1Avx2Bytes
+      (byteClassScannerContract contractHash) := by
+  intro init writable halign hpre
+  rcases k1_avx2_resource_sound contractHash ymmInit zmmHiInit kInit init writable halign hpre with
+    ⟨fuel, _, post, _, _, hex, _, rest⟩
+  exact ⟨fuel, post, hex, rest⟩
 
 /-- `LinkedCallee` adapter for `k1_base_scalar` (101 B scalar equality-tree). -/
 def k1BaseLinkedCallee (targetOff : Nat) (contractHash : String := byteClassScannerContractHash) :
@@ -1464,19 +1535,25 @@ def k1FastLinkedCallee (targetOff : Nat) (contractHash : String := byteClassScan
   execFn := execK1MemCallee
   sound := k1_fast_callee_sound contractHash
 
-/-- `LinkedCallee` adapter for `k1_avx2_lut` (231 B AVX2 32B/iter `vpshufb` nibble-LUT SIMD). -/
-def k1Avx2LinkedCallee (targetOff : Nat) (contractHash : String := byteClassScannerContractHash) :
-    LinkedCallee where
+/-- `LinkedCallee` adapter for `k1_avx2_lut` (231 B AVX2 32B/iter `vpshufb` nibble-LUT SIMD),
+valid for ANY incoming vector & opmask register state `(ymmInit, zmmHiInit, kInit)`! -/
+def k1Avx2LinkedCallee (targetOff : Nat)
+    (contractHash : String := byteClassScannerContractHash)
+    (ymmInit : YmmReg → Ymm := fun _ => 0#256)
+    (zmmHiInit : YmmReg → BitVec 256 := fun _ => 0#256)
+    (kInit : KReg → BitVec 64 := fun _ => 0#64) : LinkedCallee where
   targetOff := targetOff
   contract := byteClassScannerContract contractHash
   calleeBytes := k1Avx2Bytes
-  execFn := execK1Avx2Callee
-  sound := k1_avx2_callee_sound contractHash
+  execFn := execK1Avx2CalleeWithVec ymmInit zmmHiInit kInit
+  sound := k1_avx2_callee_sound contractHash ymmInit zmmHiInit kInit
 
-/-- All three distinct x86_64/SIMD implementations bind to the DEFINITIONALLY IDENTICAL `CalleeContract`! -/
-theorem k1_three_impls_identical_contract (off1 off2 off3 : Nat) (h : String) :
+/-- All three distinct x86_64/SIMD implementations bind to the DEFINITIONALLY IDENTICAL `CalleeContract`,
+for ANY initial vector/opmask state `(ymmInit, zmmHiInit, kInit)`! -/
+theorem k1_three_impls_identical_contract (off1 off2 off3 : Nat) (h : String)
+    (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :
     (k1BaseLinkedCallee off1 h).contract = (k1FastLinkedCallee off2 h).contract ∧
-    (k1FastLinkedCallee off2 h).contract = (k1Avx2LinkedCallee off3 h).contract :=
+    (k1FastLinkedCallee off2 h).contract = (k1Avx2LinkedCallee off3 h ymmInit zmmHiInit kInit).contract :=
   ⟨rfl, rfl⟩
 
 /-! ============================================================================
@@ -1645,7 +1722,7 @@ private theorem stepBound_congr_contracts
     (h : tA.map LinkEntry.contract = tB.map LinkEntry.contract)
     (prog : ScalarCallProg) (init : MemAbiInitState) :
     stepBound prog tB init = stepBound prog tA init := by
-  unfold stepBound
+  unfold stepBound callerStepBound
   rw [evalStmtStepBound_congr_contracts h prog.body]
 
 private theorem checkStmtSafe_congr_contracts
@@ -1735,10 +1812,11 @@ theorem contract_swap_preserves_linked_caller
     stepBound prog linkB init = stepBound prog linkA init ∧
     evalScalarCallProg prog linkB init.rdi init.rsi init.rdx init.rcx init.mem0 =
       evalScalarCallProg prog linkA init.rdi init.rsi init.rdx init.rcx init.mem0 ∧
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (stepsA stepsB : Nat) (postA postB : CallLinkState),
-      ExecLinkedBinary linkedImageChunksA.flatten calleesA stepsA
+      ExecLinkedBinary linkedImageChunksA.flatten calleesA havoc stepsA
         (initCallLinkState init writable stackLimit) postA ∧
-      ExecLinkedBinary linkedImageChunksB.flatten calleesB stepsB
+      ExecLinkedBinary linkedImageChunksB.flatten calleesB havoc stepsB
         (initCallLinkState init writable stackLimit) postB ∧
       stepsA ≤ stepBound prog linkA init ∧
       stepsB ≤ stepBound prog linkA init ∧
@@ -1780,15 +1858,16 @@ theorem contract_swap_preserves_linked_caller
   have hpsB := checkProgSafe_sound prog (calleesB.map LinkedCallee.toLinkEntry) pre hsafeB_bool init writable hpre
   have hstackB : staticStackBound prog (calleesB.map LinkedCallee.toLinkEntry) ≤ stackLimit := by
     rw [hstackEq]; exact hstack
+  refine ⟨hsafeB_bool, hstackEq, hstepEq, hevalEq, ?_⟩
+  intro havoc
   rcases validateLinkedBinary_sound prog calleesA callerChunksA linkedImageChunksA
-      hvalA hframesA init writable stackLimit halign hstack hdisj hpsA with
+      hvalA hframesA init writable stackLimit halign hstack hdisj hpsA havoc with
     ⟨stepsA, postA, hexA, hstepA, hhaltA, hraxA, hmemA, _⟩
   rcases validateLinkedBinary_sound prog calleesB callerChunksB linkedImageChunksB
-      hvalB hframesB init writable stackLimit halign hstackB hdisj hpsB with
+      hvalB hframesB init writable stackLimit halign hstackB hdisj hpsB havoc with
     ⟨stepsB, postB, hexB, hstepB, hhaltB, hraxB, hmemB, hfrB,
       hrbxB, hrbpB, hr12B, hr13B, hr14B, hr15B, hrspB, hretB, hstkB⟩
-  refine ⟨hsafeB_bool, hstackEq, hstepEq, hevalEq,
-    stepsA, stepsB, postA, postB, hexA, hexB, hstepA, ?_, hhaltA, hhaltB, ?_, ?_, hfrB,
+  refine ⟨stepsA, stepsB, postA, postB, hexA, hexB, hstepA, ?_, hhaltA, hhaltB, ?_, ?_, hfrB,
     hrbxB, hrbpB, hr12B, hr13B, hr14B, hr15B, hrspB, hretB, ?_⟩
   · rw [← hstepEq]; exact hstepB
   · rw [hraxB, hraxA, hevalEq]
@@ -1796,35 +1875,40 @@ theorem contract_swap_preserves_linked_caller
   · rw [← hstackEq]; exact hstkB
 
 /-- Specialized single-callee corollary: verified late-binding swap from `k1BaseLinkedCallee` →
-`k1Avx2LinkedCallee` behind `byteClassScannerContract` preserves all caller guarantees! -/
+`k1Avx2LinkedCallee` behind `byteClassScannerContract` preserves all caller guarantees
+universally over **ANY** initial vector/opmask state `(ymmInit, zmmHiInit, kInit)` AND
+**ANY** adversarial post-call havoc schedule `havoc : Nat → CallerSavedHavoc`! -/
 theorem k1_hot_swap_base_to_avx2
     (prog : ScalarCallProg) (pre : EntryExtentPre)
     (offA offB : Nat) (h : String)
+    (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64)
     (callerChunksA linkedImageChunksA callerChunksB linkedImageChunksB : List (List UInt8))
     (hvalA : validateLinkedBinary prog [k1BaseLinkedCallee offA h] callerChunksA linkedImageChunksA = true)
-    (hvalB : validateLinkedBinary prog [k1Avx2LinkedCallee offB h] callerChunksB linkedImageChunksB = true)
+    (hvalB : validateLinkedBinary prog [k1Avx2LinkedCallee offB h ymmInit zmmHiInit kInit] callerChunksB linkedImageChunksB = true)
     (hsafeA : checkProgSafe prog ([k1BaseLinkedCallee offA h].map LinkedCallee.toLinkEntry) pre = true)
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
     (halign : init.rsp0.toNat % 16 = 8)
     (hstack : staticStackBound prog ([k1BaseLinkedCallee offA h].map LinkedCallee.toLinkEntry) ≤ stackLimit)
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
     (hpre : EntryPreSat pre init writable) :
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (stepsA stepsB : Nat) (postA postB : CallLinkState),
-      ExecLinkedBinary linkedImageChunksA.flatten [k1BaseLinkedCallee offA h] stepsA
+      ExecLinkedBinary linkedImageChunksA.flatten [k1BaseLinkedCallee offA h] havoc stepsA
         (initCallLinkState init writable stackLimit) postA ∧
-      ExecLinkedBinary linkedImageChunksB.flatten [k1Avx2LinkedCallee offB h] stepsB
+      ExecLinkedBinary linkedImageChunksB.flatten [k1Avx2LinkedCallee offB h ymmInit zmmHiInit kInit] havoc stepsB
         (initCallLinkState init writable stackLimit) postB ∧
       postB.rax = postA.rax ∧
       (∀ addr : BitVec 64, postB.mem addr = postA.mem addr) ∧
       memFramePreserved init.mem0 postB.mem writable := by
+  intro havoc
   have hframes : ∀ lc ∈ [k1BaseLinkedCallee offA h], CalleeFramePreserving lc.contract := by
     intro lc hlc; simp only [List.mem_cons, List.not_mem_nil, or_false] at hlc; subst hlc
     exact byteClassScanner_frame_preserving h
   have hres := contract_swap_preserves_linked_caller prog pre
-    [k1BaseLinkedCallee offA h] [k1Avx2LinkedCallee offB h]
+    [k1BaseLinkedCallee offA h] [k1Avx2LinkedCallee offB h ymmInit zmmHiInit kInit]
     callerChunksA linkedImageChunksA callerChunksB linkedImageChunksB
     rfl hvalA hvalB hsafeA hframes init writable stackLimit halign hstack hdisj hpre
-  rcases hres.2.2.2.2 with ⟨stepsA, stepsB, postA, postB, hexA, hexB, _, _, _, _, hrax, hmem, hfr, _⟩
+  rcases hres.2.2.2.2 havoc with ⟨stepsA, stepsB, postA, postB, hexA, hexB, _, _, _, _, hrax, hmem, hfr, _⟩
   exact ⟨stepsA, stepsB, postA, postB, hexA, hexB, hrax, hmem, hfr⟩
 
 /-! ============================================================================
@@ -1851,7 +1935,7 @@ theorem neg_wrong_contract_k2_refutes_byte_class_scanner (h : String) :
       omega
     subst hoff0; decide
   rcases hsound init writable halign hpre with ⟨fuel, post, hex, hrax, _⟩
-  unfold execK1Avx2Callee at hex
+  unfold execK1Avx2Callee execK1Avx2CalleeWithVec at hex
   dsimp only at hex
   cases hexA : execX86Avx2Abi k2Avx2Bytes [(init.rsi, 8#64)] fuel
       { base := { init with readable := [(init.rdi, init.rdx)] },
@@ -1918,7 +2002,7 @@ theorem neg_mutated_lut_refutes_byte_class_scanner (h : String) :
       omega
     subst hoff0; decide
   rcases hsound init writable halign hpre with ⟨fuel, post, hex, hrax, _⟩
-  unfold execK1Avx2Callee at hex
+  unfold execK1Avx2Callee execK1Avx2CalleeWithVec at hex
   dsimp only at hex
   cases hexA : execX86Avx2Abi k1MutatedAvx2Bytes [(init.rsi, 8#64)] fuel
       { base := { init with readable := [(init.rdi, init.rdx)] },
@@ -1971,6 +2055,7 @@ theorem neg_wrong_contract_hash_rejected_by_validator :
 #print axioms byteClassScanner_frame_preserving
 #print axioms k1_base_callee_sound
 #print axioms k1_fast_callee_sound
+#print axioms k1_avx2_resource_sound
 #print axioms k1_avx2_callee_sound
 #print axioms contract_swap_preserves_linked_caller
 #print axioms k1_hot_swap_base_to_avx2

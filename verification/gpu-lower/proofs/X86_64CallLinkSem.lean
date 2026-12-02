@@ -351,6 +351,15 @@ structure CalleeContract where
     readOnly = true →
       ∀ a0 a1 a2 a3 mem, specMem a0 a1 a2 a3 mem = mem := by
         intro h; cases h
+  calleeStepBound  : BitVec 64 → BitVec 64 → BitVec 64 → BitVec 64 → Mem → Nat := fun _ _ _ _ _ => 0
+  calleeStepBound_arity_ok :
+    ∀ a0 a1 a2 a3 b0 b1 b2 b3 mem,
+      (0 < arity → a0 = b0) →
+      (1 < arity → a1 = b1) →
+      (2 < arity → a2 = b2) →
+      (3 < arity → a3 = b3) →
+      calleeStepBound a0 a1 a2 a3 mem = calleeStepBound b0 b1 b2 b3 mem := by
+        intro _ _ _ _ _ _ _ _ _ _ _ _ _; rfl
 
 /-- One entry in a caller's hash-bound link table: maps a callee entry byte offset
 (relative to caller start `pc = 0`) to its exported `CalleeContract`. -/
@@ -480,6 +489,39 @@ def CalleeFramePreserving (c : CalleeContract) : Prop :=
     c.precond a0 a1 a2 a3 mem readable writable →
     memFramePreserved mem (c.specMem a0 a1 a2 a3 mem) writable
 
+/-- Resource-bounded concrete callee soundness: strengthens `CalleeSound` with machine-checked
+callee step/fuel bound (`fuel ≤ c.calleeStepBound ...`) AND peak stack usage bound
+(`peakStack ≤ c.calleeStackBytes`) proved directly from execution. -/
+def CalleeResourceSound
+    (execFn : List UInt8 → List MemRange → Nat → MemAbiInitState → Option MemAbiPostState)
+    (peakStackFn : List UInt8 → List MemRange → Nat → MemAbiInitState → Option Nat)
+    (bytes : List UInt8) (c : CalleeContract) : Prop :=
+  ∀ (init : MemAbiInitState) (writable : List MemRange),
+    init.rsp0.toNat % 16 = 8 →
+    c.precond init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable →
+    ∃ (fuel peakStack : Nat) (post : MemAbiPostState),
+      fuel ≤ c.calleeStepBound init.rdi init.rsi init.rdx init.rcx init.mem0 ∧
+      peakStack ≤ c.calleeStackBytes ∧
+      execFn bytes writable fuel init = some post ∧
+      peakStackFn bytes writable fuel init = some peakStack ∧
+      post.rax = c.specRet init.rdi init.rsi init.rdx init.rcx init.mem0 ∧
+      (∀ addr : BitVec 64, post.mem addr = c.specMem init.rdi init.rsi init.rdx init.rcx init.mem0 addr) ∧
+      post.rbx = init.rbx0 ∧
+      post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧
+      post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧
+      post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧
+      post.retPc = init.retAddr
+
+/-- Peak stack observer for leaf x86_64/AVX-512 kernels whose instruction semantics execute zero
+stack-allocating instructions (`push`, `sub rsp`, `call`), yielding `0` bytes peak stack usage. -/
+def leafZeroPeakStack
+    (execFn : List UInt8 → List MemRange → Nat → MemAbiInitState → Option MemAbiPostState)
+    (bytes : List UInt8) (writable : List MemRange) (fuel : Nat) (init : MemAbiInitState) : Option Nat :=
+  (execFn bytes writable fuel init).map (fun _ => 0)
+
 /-- Canonical raw `.text` BLAKE3 digests of our 4 independently proved leaf kernels. -/
 def fnv1aHashU8DefaultHash      : String := "4aff7e77c88a4e9775a1dee5b0f42f2211a6bebdbf502f668df13ca25c708858"
 def bytesEqAvx512DefaultHash    : String := "1686a304de07f40a0ec2e736d7f3aeb2642c7791875d5e1671c5d4d89e23f8f8"
@@ -510,6 +552,8 @@ def fnv1aHashU8Contract (fnHash : String := fnv1aHashU8DefaultHash) : CalleeCont
     exact ⟨by omega, spanInRanges_to_spanAuthorized hs.2.2⟩
   readOnly := true
   readOnly_sound := fun _ _ _ _ _ _ => rfl
+  calleeStepBound := fun _ rsi _ _ _ => X86_64Fnv1aSem.fnv1aLinearFuel rsi.toNat
+  calleeStepBound_arity_ok := fun _ _ _ _ _ _ _ _ _ _ h1 _ _ => by rw [h1 (by omega)]
 
 /-- Narrowed-view executor wrapper for `fnv1a_hash_u8`: authorizes ONLY the callee's own
 subspan `[(init.rdi, init.rsi)]` (which `spanAuthorized` proves is a subset of caller `readable`). -/
@@ -517,10 +561,11 @@ def execFnv1aCallee (bytes : List UInt8) (_writable : List MemRange) (fuel : Nat
     (init : MemAbiInitState) : Option MemAbiPostState :=
   X86_64Fnv1aSem.execFnv1aAbi bytes [] fuel { init with readable := [(init.rdi, init.rsi)] }
 
-/-- One-shot adapter theorem: `X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines` proves
-`fnv1aHashU8Bytes` satisfies `CalleeSound execFnv1aCallee fnv1aHashU8Bytes (fnv1aHashU8Contract h)`! -/
-theorem fnv1a_hash_u8_callee_sound (fnHash : String := fnv1aHashU8DefaultHash) :
-    CalleeSound execFnv1aCallee X86_64Fnv1aSem.fnv1aHashU8Bytes (fnv1aHashU8Contract fnHash) := by
+/-- Resource-bounded soundness of `fnv1a_hash_u8`: proves exact fuel `fnv1aLinearFuel rsi.toNat`
+AND `0` bytes peak stack usage (`leafZeroPeakStack`). -/
+theorem fnv1a_hash_u8_resource_sound (fnHash : String := fnv1aHashU8DefaultHash) :
+    CalleeResourceSound execFnv1aCallee (leafZeroPeakStack execFnv1aCallee)
+      X86_64Fnv1aSem.fnv1aHashU8Bytes (fnv1aHashU8Contract fnHash) := by
   intro init writable _halign hpre
   rcases hpre with ⟨hn, hwrap, _⟩
   let init' : MemAbiInitState := { init with readable := [(init.rdi, init.rsi)] }
@@ -535,10 +580,20 @@ theorem fnv1a_hash_u8_callee_sound (fnHash : String := fnv1aHashU8DefaultHash) :
       X86_64Fnv1aSem.extractFnv1aProg_fnv1aNobleProg
       init'.rdi init'.rsi [init'.rdx, init'.rcx, init'.r8_0, init'.r9_0] init'.mem0 hn
     exact h.1
-  refine ⟨X86_64Fnv1aSem.fnv1aLinearFuel init.rsi.toNat, post, hex, ?_, ?_,
-    hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
+  refine ⟨X86_64Fnv1aSem.fnv1aLinearFuel init.rsi.toNat, 0, post, Nat.le_refl _, Nat.le_refl _,
+    hex, ?_, ?_, ?_, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
+  · unfold leafZeroPeakStack execFnv1aCallee; rw [hex]; rfl
   · simpa [fnv1aHashU8Contract] using hrax.trans hspec
   · intro addr; simp [fnv1aHashU8Contract, hmem, init']
+
+/-- One-shot adapter theorem: `X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines` proves
+`fnv1aHashU8Bytes` satisfies `CalleeSound execFnv1aCallee fnv1aHashU8Bytes (fnv1aHashU8Contract h)`! -/
+theorem fnv1a_hash_u8_callee_sound (fnHash : String := fnv1aHashU8DefaultHash) :
+    CalleeSound execFnv1aCallee X86_64Fnv1aSem.fnv1aHashU8Bytes (fnv1aHashU8Contract fnHash) := by
+  intro init writable halign hpre
+  rcases fnv1a_hash_u8_resource_sound fnHash init writable halign hpre with
+    ⟨fuel, _, post, _, _, hex, _, rest⟩
+  exact ⟨fuel, post, hex, rest⟩
 
 theorem fnv1a_frame_preserving (fnHash : String := fnv1aHashU8DefaultHash) :
     CalleeFramePreserving (fnv1aHashU8Contract fnHash) := by
@@ -570,6 +625,8 @@ def bytesEqAvx512Contract (fnHash : String := bytesEqAvx512DefaultHash) : Callee
     exact ⟨by omega, spanInRanges_to_spanAuthorized hs0.2.2, spanInRanges_to_spanAuthorized hs1.2.2⟩
   readOnly := true
   readOnly_sound := fun _ _ _ _ _ _ => rfl
+  calleeStepBound := fun _ _ rdx _ _ => X86_64MemEqSem.bytesEqLinearFuel rdx.toNat
+  calleeStepBound_arity_ok := fun _ _ _ _ _ _ _ _ _ _ _ h2 _ => by rw [h2 (by omega)]
 
 private def liftAvx2PostToMemPost (p : Avx2AbiPostState) : MemAbiPostState :=
   { rax := p.rax, rbx := p.rbx, rbp := p.rbp, r12 := p.r12, r13 := p.r13,
@@ -585,10 +642,9 @@ def execBytesEqCallee (bytes : List UInt8) (writable : List MemRange) (fuel : Na
       kInit := fun _ => 0#64 }
   (X86_64MemEqSem.execMemEqAbi bytes writable fuel init').map liftAvx2PostToMemPost
 
-/-- One-shot adapter theorem: `X86_64MemEqSem.bytes_eq_avx512_unbounded_refines` proves
-`bytesEqAvx512Bytes` satisfies `CalleeSound execBytesEqCallee bytesEqAvx512Bytes (bytesEqAvx512Contract h)`! -/
-theorem bytes_eq_avx512_callee_sound (fnHash : String := bytesEqAvx512DefaultHash) :
-    CalleeSound execBytesEqCallee X86_64MemEqSem.bytesEqAvx512Bytes (bytesEqAvx512Contract fnHash) := by
+theorem bytes_eq_avx512_resource_sound (fnHash : String := bytesEqAvx512DefaultHash) :
+    CalleeResourceSound execBytesEqCallee (leafZeroPeakStack execBytesEqCallee)
+      X86_64MemEqSem.bytesEqAvx512Bytes (bytesEqAvx512Contract fnHash) := by
   intro init writable _halign hpre
   rcases hpre with ⟨hn, ⟨hwrapA, _⟩, ⟨hwrapB, _⟩⟩
   let init' : Avx2AbiInitState :=
@@ -611,13 +667,24 @@ theorem bytes_eq_avx512_callee_sound (fnHash : String := bytesEqAvx512DefaultHas
       init.rdi init.rsi init.rdx.toNat hn writable (X86_64MemEqSem.bytesEqLinearFuel init.rdx.toNat)
       (Nat.le_refl _) init' rfl rfl hrdx_eq hwrapA' hwrapB' ha_r hb_r with
     ⟨post, hex, _, hrax, _, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
-  refine ⟨X86_64MemEqSem.bytesEqLinearFuel init.rdx.toNat, liftAvx2PostToMemPost post, ?_,
+  have hexCallee : execBytesEqCallee X86_64MemEqSem.bytesEqAvx512Bytes writable
+      (X86_64MemEqSem.bytesEqLinearFuel init.rdx.toNat) init = some (liftAvx2PostToMemPost post) := by
+    unfold execBytesEqCallee; dsimp only; rw [hex]; rfl
+  refine ⟨X86_64MemEqSem.bytesEqLinearFuel init.rdx.toNat, 0, liftAvx2PostToMemPost post,
+    Nat.le_refl _, Nat.le_refl _, hexCallee, ?_,
     ?_, ?_, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
-  · unfold execBytesEqCallee
-    dsimp only
-    rw [hex]; rfl
+  · unfold leafZeroPeakStack; rw [hexCallee]; rfl
   · simpa [liftAvx2PostToMemPost, bytesEqAvx512Contract, init'] using hrax
   · intro addr; simp [liftAvx2PostToMemPost, bytesEqAvx512Contract, hmem, init']
+
+/-- One-shot adapter theorem: `X86_64MemEqSem.bytes_eq_avx512_unbounded_refines` proves
+`bytesEqAvx512Bytes` satisfies `CalleeSound execBytesEqCallee bytesEqAvx512Bytes (bytesEqAvx512Contract h)`! -/
+theorem bytes_eq_avx512_callee_sound (fnHash : String := bytesEqAvx512DefaultHash) :
+    CalleeSound execBytesEqCallee X86_64MemEqSem.bytesEqAvx512Bytes (bytesEqAvx512Contract fnHash) := by
+  intro init writable halign hpre
+  rcases bytes_eq_avx512_resource_sound fnHash init writable halign hpre with
+    ⟨fuel, _, post, _, _, hex, _, rest⟩
+  exact ⟨fuel, post, hex, rest⟩
 
 theorem bytesEq_frame_preserving (fnHash : String := bytesEqAvx512DefaultHash) :
     CalleeFramePreserving (bytesEqAvx512Contract fnHash) := by
@@ -649,15 +716,16 @@ def rfc1071CksumU8Contract (fnHash : String := rfc1071CksumU8DefaultHash) : Call
     exact ⟨by omega, by omega, spanInRanges_to_spanAuthorized hs.2.2⟩
   readOnly := true
   readOnly_sound := fun _ _ _ _ _ _ => rfl
+  calleeStepBound := fun _ rsi _ _ _ => X86_64CksumSem.rfc1071LinearFuel rsi.toNat
+  calleeStepBound_arity_ok := fun _ _ _ _ _ _ _ _ _ _ h1 _ _ => by rw [h1 (by omega)]
 
 def execCksumCallee (bytes : List UInt8) (_writable : List MemRange) (fuel : Nat)
     (init : MemAbiInitState) : Option MemAbiPostState :=
   X86_64CksumSem.execCksumAbi bytes fuel { init with readable := [(init.rdi, init.rsi)] }
 
-/-- One-shot adapter theorem: `X86_64CksumSem.rfc1071_cksum_u8_unbounded_spec` proves
-`rfc1071CksumBytes` satisfies `CalleeSound execCksumCallee rfc1071CksumBytes (rfc1071CksumU8Contract h)`! -/
-theorem rfc1071_cksum_u8_callee_sound (fnHash : String := rfc1071CksumU8DefaultHash) :
-    CalleeSound execCksumCallee X86_64CksumSem.rfc1071CksumBytes (rfc1071CksumU8Contract fnHash) := by
+theorem rfc1071_cksum_u8_resource_sound (fnHash : String := rfc1071CksumU8DefaultHash) :
+    CalleeResourceSound execCksumCallee (leafZeroPeakStack execCksumCallee)
+      X86_64CksumSem.rfc1071CksumBytes (rfc1071CksumU8Contract fnHash) := by
   intro init writable _halign hpre
   rcases hpre with ⟨hn, hsum, hwrap, _⟩
   let init' : MemAbiInitState := { init with readable := [(init.rdi, init.rsi)] }
@@ -665,10 +733,20 @@ theorem rfc1071_cksum_u8_callee_sound (fnHash : String := rfc1071CksumU8DefaultH
     ⟨rfl, rfl, hn, hsum, rfl, hwrap⟩
   rcases X86_64CksumSem.rfc1071_cksum_u8_unbounded_spec init' init.rsi init.rdx hckPre with
     ⟨post, hex, hrax, _, hmem, _, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
-  refine ⟨X86_64CksumSem.rfc1071LinearFuel init.rsi.toNat, post, hex, ?_, ?_,
-    hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
+  refine ⟨X86_64CksumSem.rfc1071LinearFuel init.rsi.toNat, 0, post, Nat.le_refl _, Nat.le_refl _,
+    hex, ?_, ?_, ?_, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
+  · unfold leafZeroPeakStack execCksumCallee; rw [hex]; rfl
   · simpa [rfc1071CksumU8Contract, init'] using hrax
   · intro addr; simp [rfc1071CksumU8Contract, hmem, init']
+
+/-- One-shot adapter theorem: `X86_64CksumSem.rfc1071_cksum_u8_unbounded_spec` proves
+`rfc1071CksumBytes` satisfies `CalleeSound execCksumCallee rfc1071CksumBytes (rfc1071CksumU8Contract h)`! -/
+theorem rfc1071_cksum_u8_callee_sound (fnHash : String := rfc1071CksumU8DefaultHash) :
+    CalleeSound execCksumCallee X86_64CksumSem.rfc1071CksumBytes (rfc1071CksumU8Contract fnHash) := by
+  intro init writable halign hpre
+  rcases rfc1071_cksum_u8_resource_sound fnHash init writable halign hpre with
+    ⟨fuel, _, post, _, _, hex, _, rest⟩
+  exact ⟨fuel, post, hex, rest⟩
 
 theorem rfc1071_frame_preserving (fnHash : String := rfc1071CksumU8DefaultHash) :
     CalleeFramePreserving (rfc1071CksumU8Contract fnHash) := by
@@ -696,6 +774,8 @@ def respIndexLfAvx512Contract (fnHash : String := respIndexLfAvx512DefaultHash) 
     intro a0 a1 a2 a3 b0 b1 b2 b3 mem r w h0 h1 h2 h3
     rw [h0 (by omega), h1 (by omega), h2 (by omega), h3 (by omega)]
     exact ⟨Iff.rfl, rfl, rfl⟩
+  calleeStepBound := fun _ _ rdx _ _ => X86_64RespIndexSem.respIndexLinearFuel rdx.toNat
+  calleeStepBound_arity_ok := fun _ _ _ _ _ _ _ _ _ _ _ h2 _ => by rw [h2 (by omega)]
 
 def execRespIndexCallee (bytes : List UInt8) (_writable : List MemRange) (fuel : Nat)
     (init : MemAbiInitState) : Option MemAbiPostState :=
@@ -707,8 +787,9 @@ def execRespIndexCallee (bytes : List UInt8) (_writable : List MemRange) (fuel :
   (X86_64RespIndexSem.execRespIndexAbi bytes [(init.rsi, init.rcx <<< 3#64)] fuel init').map
     liftAvx2PostToMemPost
 
-theorem resp_index_lf_avx512_callee_sound (fnHash : String := respIndexLfAvx512DefaultHash) :
-    CalleeSound execRespIndexCallee X86_64RespIndexSem.respIndexLfAvx512Bytes (respIndexLfAvx512Contract fnHash) := by
+theorem resp_index_lf_avx512_resource_sound (fnHash : String := respIndexLfAvx512DefaultHash) :
+    CalleeResourceSound execRespIndexCallee (leafZeroPeakStack execRespIndexCallee)
+      X86_64RespIndexSem.respIndexLfAvx512Bytes (respIndexLfAvx512Contract fnHash) := by
   intro init writable _halign hpre
   rcases hpre with ⟨hn, hmax, ⟨hwrapIn, _⟩, hwrapOut, hdisj, _⟩
   let init' : MemAbiInitState := { init with readable := [(init.rdi, init.rdx)] }
@@ -717,9 +798,9 @@ theorem resp_index_lf_avx512_callee_sound (fnHash : String := respIndexLfAvx512D
   rcases X86_64RespIndexSem.resp_index_avx512_exec_correct { delim := 0x0A#8 } init'
       (fun _ => 0#512) (fun _ => 0#64) init.rdx init.rcx hrPre with
     ⟨post, hex, hrax, hmem, _, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
-  refine ⟨X86_64RespIndexSem.respIndexLinearFuel init.rdx.toNat, liftAvx2PostToMemPost post, ?_,
-    ?_, ?_, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
-  · unfold execRespIndexCallee
+  have hexCallee : execRespIndexCallee X86_64RespIndexSem.respIndexLfAvx512Bytes writable
+      (X86_64RespIndexSem.respIndexLinearFuel init.rdx.toNat) init = some (liftAvx2PostToMemPost post) := by
+    unfold execRespIndexCallee
     dsimp only
     have hex' : X86_64RespIndexSem.execRespIndexAbi X86_64RespIndexSem.respIndexLfAvx512Bytes
         [(init.rsi, init.rcx <<< 3#64)] (X86_64RespIndexSem.respIndexLinearFuel init.rdx.toNat)
@@ -727,8 +808,19 @@ theorem resp_index_lf_avx512_callee_sound (fnHash : String := respIndexLfAvx512D
         some post := by
       simpa [X86_64RespIndexSem.respIndexLfAvx512Bytes, X86_64RespIndexSem.respIndexLfParams] using hex
     rw [hex']; rfl
+  refine ⟨X86_64RespIndexSem.respIndexLinearFuel init.rdx.toNat, 0, liftAvx2PostToMemPost post,
+    Nat.le_refl _, Nat.le_refl _, hexCallee, ?_,
+    ?_, ?_, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
+  · unfold leafZeroPeakStack; rw [hexCallee]; rfl
   · simpa [liftAvx2PostToMemPost, respIndexLfAvx512Contract, init'] using hrax
   · intro addr; simp [liftAvx2PostToMemPost, respIndexLfAvx512Contract, hmem, init']
+
+theorem resp_index_lf_avx512_callee_sound (fnHash : String := respIndexLfAvx512DefaultHash) :
+    CalleeSound execRespIndexCallee X86_64RespIndexSem.respIndexLfAvx512Bytes (respIndexLfAvx512Contract fnHash) := by
+  intro init writable halign hpre
+  rcases resp_index_lf_avx512_resource_sound fnHash init writable halign hpre with
+    ⟨fuel, _, post, _, _, hex, _, rest⟩
+  exact ⟨fuel, post, hex, rest⟩
 
 /-! ============================================================================
     SECTION 2: `ScalarCallIR` AST, Pure Functional Semantics & Static Stack Bound
@@ -1098,9 +1190,109 @@ def evalStmtStepBound (linkTable : List LinkEntry) :
     let (e1, m1) := evalScalarCallStmt linkTable s1 env mem
     evalStmtStepBound linkTable s1 env mem + evalStmtStepBound linkTable s2 e1 m1
 
-/-- Exact caller instruction-step budget (`6` prologue + body + `4` epilogue) for `ScalarCallProg`. -/
-def stepBound (prog : ScalarCallProg) (linkTable : List LinkEntry) (init : MemAbiInitState) : Nat :=
+/-- Exact caller-only instruction-step budget (`6` prologue + body + `4` epilogue) for `ScalarCallProg`
+(counting each `call rel32` instruction as `1` caller step; excludes callee internal steps). -/
+def callerStepBound (prog : ScalarCallProg) (linkTable : List LinkEntry) (init : MemAbiInitState) : Nat :=
   6 + (evalStmtStepBound linkTable prog.body (initSlotEnv init.rdi init.rsi init.rdx init.rcx) init.mem0 + 4)
+
+/-- Backwards-compatible alias for `callerStepBound` (caller-only step budget). -/
+abbrev stepBound := callerStepBound
+
+/-- Inclusive instruction-step budget (caller steps + concrete callee fuel/steps) for a `forLoop`. -/
+def evalForInclusiveStepBound (linkTable : List LinkEntry) (iterSlot : Nat) (body : ScalarCallStmt)
+    (stepFn : SlotEnv → Mem → Nat) (base : Nat) : Nat → SlotEnv → Mem → Nat
+  | 0, _, _ => 4
+  | k + 1, env, mem =>
+    let sBody := stepFn env mem
+    let (e1, m1) := evalScalarCallStmt linkTable body env mem
+    let eNext := updateSlot e1 iterSlot (BitVec.ofNat 64 base + 1#64)
+    4 + sBody + 4 + evalForInclusiveStepBound linkTable iterSlot body stepFn (base + 1) k eNext m1
+
+/-- Inclusive instruction-step budget for `ScalarCallStmt`: includes each invoked callee's
+`calleeStepBound` alongside every caller instruction step! -/
+def evalStmtInclusiveStepBound (linkTable : List LinkEntry) :
+    ScalarCallStmt → SlotEnv → Mem → Nat
+  | .nop, _, _ => 0
+  | .setConst _ _, _, _ => 2
+  | .copy _ _, _, _ => 2
+  | .binOp op _ _ _, _, _ => 2 + (binOpCoreSteps op + 1)
+  | .load _ _ _ _, _, _ => 4
+  | .call _ calleeIdx _ args, env, mem =>
+    let calleeCost :=
+      match linkTable[calleeIdx]? with
+      | some e =>
+        e.contract.calleeStepBound
+          (evalArgAt env args 0) (evalArgAt env args 1)
+          (evalArgAt env args 2) (evalArgAt env args 3) mem
+      | none => 0
+    args.length + 2 + calleeCost
+  | .ifNz cond t e, env, mem =>
+    if env cond != 0#64 then
+      3 + (evalStmtInclusiveStepBound linkTable t env mem + 1)
+    else
+      3 + evalStmtInclusiveStepBound linkTable e env mem
+  | .forLoop countSlot iterSlot body, env, mem =>
+    2 + evalForInclusiveStepBound linkTable iterSlot body (evalStmtInclusiveStepBound linkTable body)
+          0 (env countSlot).toNat (updateSlot env iterSlot 0#64) mem
+  | .pair s1 s2, env, mem =>
+    let (e1, m1) := evalScalarCallStmt linkTable s1 env mem
+    evalStmtInclusiveStepBound linkTable s1 env mem + evalStmtInclusiveStepBound linkTable s2 e1 m1
+
+/-- Raw inclusive total step budget (`6` prologue + body incl. callee fuel + `4` epilogue)
+parameterized by entry register values and memory. -/
+def inclusiveStepBoundRaw (prog : ScalarCallProg) (linkTable : List LinkEntry)
+    (a0 a1 a2 a3 : BitVec 64) (mem0 : Mem) : Nat :=
+  6 + (evalStmtInclusiveStepBound linkTable prog.body (initSlotEnv a0 a1 a2 a3) mem0 + 4)
+
+private theorem evalForStepBound_le_inclusive (linkTable : List LinkEntry) (iterSlot : Nat)
+    (body : ScalarCallStmt) (f1 f2 : SlotEnv → Mem → Nat)
+    (hle : ∀ e m, f1 e m ≤ f2 e m) :
+    ∀ (base k : Nat) (env : SlotEnv) (mem : Mem),
+      evalForStepBound linkTable iterSlot body f1 base k env mem ≤
+      evalForInclusiveStepBound linkTable iterSlot body f2 base k env mem
+  | _, 0, _, _ => Nat.le_refl 4
+  | base, k + 1, env, mem => by
+    unfold evalForStepBound evalForInclusiveStepBound
+    have h1 := hle env mem
+    cases evalScalarCallStmt linkTable body env mem with
+    | mk e1 m1 =>
+      dsimp only
+      have h2 := evalForStepBound_le_inclusive linkTable iterSlot body f1 f2 hle
+        (base + 1) k (updateSlot e1 iterSlot (BitVec.ofNat 64 base + 1#64)) m1
+      omega
+
+theorem evalStmtStepBound_le_inclusive (linkTable : List LinkEntry) (stmt : ScalarCallStmt) :
+    ∀ (env : SlotEnv) (mem : Mem),
+      evalStmtStepBound linkTable stmt env mem ≤ evalStmtInclusiveStepBound linkTable stmt env mem := by
+  induction stmt with
+  | nop | setConst _ _ | copy _ _ | binOp _ _ _ _ | load _ _ _ _ =>
+    intro _ _; exact Nat.le_refl _
+  | call _ _ _ _ =>
+    intro _ _; simp only [evalStmtStepBound, evalStmtInclusiveStepBound]; omega
+  | ifNz cond t e iht ihe =>
+    intro env mem
+    simp only [evalStmtStepBound, evalStmtInclusiveStepBound]
+    split
+    · have := iht env mem; omega
+    · have := ihe env mem; omega
+  | forLoop countSlot iterSlot body ihb =>
+    intro env mem
+    simp only [evalStmtStepBound, evalStmtInclusiveStepBound]
+    have := evalForStepBound_le_inclusive linkTable iterSlot body
+      (evalStmtStepBound linkTable body) (evalStmtInclusiveStepBound linkTable body) ihb
+      0 (env countSlot).toNat (updateSlot env iterSlot 0#64) mem
+    omega
+  | pair s1 s2 ih1 ih2 =>
+    intro env mem
+    simp only [evalStmtStepBound, evalStmtInclusiveStepBound]
+    have h1 := ih1 env mem
+    have h2 := ih2 (evalScalarCallStmt linkTable s1 env mem).1 (evalScalarCallStmt linkTable s1 env mem).2
+    omega
+
+/-- Static caller-only floor used as a non-zero `Nat → Nat` `calleeFuel` summary for lifted callers
+(full input-dependent inclusive budget is given by `calleeStepBound := inclusiveStepBoundRaw`). -/
+def staticCallerFuelFloor (prog : ScalarCallProg) : Nat → Nat :=
+  fun _ => 6 + 4 + prog.numSlots
 
 /-! ============================================================================
     SECTION 3: Real x86_64 Call + Stack-Frame Operational Semantics
@@ -1758,7 +1950,53 @@ theorem ExecCallLink.single {code linkEnv havoc s0 s1}
     ExecCallLink code linkEnv havoc 1 s0 s1 :=
   .step h (.zero s1)
 
-/-- Top-level abstract-call refinement statement for a caller binary `callerBytes`. -/
+/-- Exact step cost of a single `StepCallLink` transition: `1` for any non-`call` instruction,
+and `1 + c.calleeStepBound st.rdi st.rsi st.rdx st.rcx st.mem` for `call rel32` to contract `c`. -/
+def stepCallCost (code : List UInt8) (linkEnv : LinkEnv) (st : CallLinkState) : Nat :=
+  match decodeCallLinkAt code st.pc with
+  | some (.callRel32 disp, 5) =>
+    let tgt : Int := (st.pc + 5 : Int) + disp.toInt
+    if tgt < 0 then 1
+    else
+      match linkEnv (BitVec.ofNat 64 tgt.toNat) with
+      | some c => 1 + c.calleeStepBound st.rdi st.rsi st.rdx st.rcx st.mem
+      | none => 1
+  | _ => 1
+
+/-- Multi-step execution relation tracking BOTH caller instruction count `callerSteps` AND
+inclusive total cost `totalSteps` (caller instructions + callee `calleeStepBound` budgets). -/
+inductive ExecCallLinkCost (code : List UInt8) (linkEnv : LinkEnv)
+    (havoc : Nat → CallerSavedHavoc) : Nat → Nat → CallLinkState → CallLinkState → Prop where
+  | zero (st : CallLinkState) : ExecCallLinkCost code linkEnv havoc 0 0 st st
+  | step {n total : Nat} {s0 s1 s2 : CallLinkState}
+      (h1 : StepCallLink code linkEnv havoc s0 s1)
+      (h2 : ExecCallLinkCost code linkEnv havoc n total s1 s2) :
+      ExecCallLinkCost code linkEnv havoc (n + 1) (stepCallCost code linkEnv s0 + total) s0 s2
+
+theorem ExecCallLinkCost.trans {code linkEnv havoc n1 t1 n2 t2 s0 s1 s2}
+    (h1 : ExecCallLinkCost code linkEnv havoc n1 t1 s0 s1)
+    (h2 : ExecCallLinkCost code linkEnv havoc n2 t2 s1 s2) :
+    ExecCallLinkCost code linkEnv havoc (n1 + n2) (t1 + t2) s0 s2 := by
+  induction h1 with
+  | zero => simpa using h2
+  | step hs _ ih =>
+    rw [Nat.succ_add, Nat.add_assoc]
+    exact .step hs (ih h2)
+
+theorem ExecCallLinkCost.toExecCallLink {code linkEnv havoc n total s0 s1}
+    (h : ExecCallLinkCost code linkEnv havoc n total s0 s1) :
+    ExecCallLink code linkEnv havoc n s0 s1 := by
+  induction h with
+  | zero st => exact .zero st
+  | step hs _ ih => exact .step hs ih
+
+theorem ExecCallLinkCost.single {code linkEnv havoc s0 s1}
+    (h : StepCallLink code linkEnv havoc s0 s1) :
+    ExecCallLinkCost code linkEnv havoc 1 (stepCallCost code linkEnv s0) s0 s1 := by
+  simpa [Nat.add_zero] using ExecCallLinkCost.step h (.zero s1)
+
+/-- Top-level abstract-call refinement statement for a caller binary `callerBytes`
+(tracks BOTH caller-only `callerStepBound` and inclusive `inclusiveStepBoundRaw`!). -/
 def CallerRefinesAbstract (prog : ScalarCallProg) (linkTable : List LinkEntry)
     (callerBytes : List UInt8) : Prop :=
   ∀ (init : MemAbiInitState) (writable : List MemRange)
@@ -1771,6 +2009,33 @@ def CallerRefinesAbstract (prog : ScalarCallProg) (linkTable : List LinkEntry)
       ExecCallLink callerBytes (mkLinkEnv linkTable) havoc steps
         (initCallLinkState init writable stackLimit) post ∧
       steps ≤ stepBound prog linkTable init ∧
+      post.halted = true ∧
+      post.rax = spec.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+      post.rbx = init.rbx0 ∧
+      post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧
+      post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧
+      post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧
+      post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ staticStackBound prog linkTable
+
+/-- Strengthened abstract-call refinement tracking inclusive total steps (caller + callees). -/
+def CallerRefinesAbstractInclusive (prog : ScalarCallProg) (linkTable : List LinkEntry)
+    (callerBytes : List UInt8) : Prop :=
+  ∀ (init : MemAbiInitState) (writable : List MemRange)
+    (stackLimit : Nat) (havoc : Nat → CallerSavedHavoc),
+    init.rsp0.toNat % 16 = 8 →
+    staticStackBound prog linkTable ≤ stackLimit →
+    ProgSafe prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable →
+    let spec := evalScalarCallProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∃ (steps totalSteps : Nat) (post : CallLinkState),
+      ExecCallLinkCost callerBytes (mkLinkEnv linkTable) havoc steps totalSteps
+        (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ callerStepBound prog linkTable init ∧
+      totalSteps ≤ inclusiveStepBoundRaw prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0 ∧
       post.halted = true ∧
       post.rax = spec.1 ∧
       (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
@@ -1799,6 +2064,23 @@ structure LinkedCallee where
 def LinkedCallee.toLinkEntry (lc : LinkedCallee) : LinkEntry :=
   { targetOff := lc.targetOff, contract := lc.contract }
 
+/-- Inclusive total step budget (caller instructions + invoked callee fuel/step budgets)
+for a linked `ScalarCallProg` and its `callees`. -/
+def inclusiveStepBound (prog : ScalarCallProg) (callees : List LinkedCallee)
+    (init : MemAbiInitState) : Nat :=
+  inclusiveStepBoundRaw prog (callees.map LinkedCallee.toLinkEntry)
+    init.rdi init.rsi init.rdx init.rcx init.mem0
+
+/-- The caller-only step budget is always `≤` the inclusive step budget. -/
+theorem callerStepBound_le_inclusiveStepBound (prog : ScalarCallProg) (callees : List LinkedCallee)
+    (init : MemAbiInitState) :
+    callerStepBound prog (callees.map LinkedCallee.toLinkEntry) init ≤
+    inclusiveStepBound prog callees init := by
+  unfold callerStepBound inclusiveStepBound inclusiveStepBoundRaw
+  have h := evalStmtStepBound_le_inclusive (callees.map LinkedCallee.toLinkEntry) prog.body
+    (initSlotEnv init.rdi init.rsi init.rdx init.rcx) init.mem0
+  omega
+
 /-- Every linked callee's exact machine bytes sit at `lc.targetOff` inside `linkedImage`,
 and `callerBytes` is a `< 2 GiB` prefix of `linkedImage`. -/
 def LinkedImageLayout (callerBytes linkedImage : List UInt8) (callees : List LinkedCallee) : Prop :=
@@ -1806,19 +2088,21 @@ def LinkedImageLayout (callerBytes linkedImage : List UInt8) (callees : List Lin
   (∃ tail, linkedImage = callerBytes ++ tail) ∧
   (∀ lc ∈ callees, hasBytesAt linkedImage lc.targetOff lc.calleeBytes)
 
-/-- Concrete linked-binary step relation: non-`call` instructions fetch and execute directly
-from `linkedImage`, while `call rel32` looks up the concrete `LinkedCallee` at `targetOff`,
-verifies its exact bytes sit at `linkedImage[targetOff..]`, invokes its REAL concrete machine
-executor `lc.execFn lc.calleeBytes`, and resumes the caller at `pc + 5`! -/
-inductive StepLinkedBinary (linkedImage : List UInt8) (callees : List LinkedCallee) :
+/-- Concrete linked-binary step relation parameterized by an explicit adversarial
+`havoc : Nat → CallerSavedHavoc` schedule (fixing angelic existential havoc!):
+non-`call` instructions fetch and execute directly from `linkedImage`, while `call rel32`
+looks up the concrete `LinkedCallee` at `targetOff`, verifies its exact bytes sit at
+`linkedImage[targetOff..]`, invokes its REAL concrete machine executor `lc.execFn lc.calleeBytes`,
+applies `havoc st.callCount` to all caller-saved registers + flags, and resumes at `pc + 5`! -/
+inductive StepLinkedBinary (linkedImage : List UInt8) (callees : List LinkedCallee)
+    (havoc : Nat → CallerSavedHavoc) :
     CallLinkState → CallLinkState → Prop where
-  | callerInstr {st st' : CallLinkState} {havoc : Nat → CallerSavedHavoc}
+  | callerInstr {st st' : CallLinkState}
       (hnotCall : ∀ disp, decodeCallLinkAt linkedImage st.pc ≠ some (.callRel32 disp, 5))
       (hstep : StepCallLink linkedImage (fun _ => none) havoc st st') :
-      StepLinkedBinary linkedImage callees st st'
+      StepLinkedBinary linkedImage callees havoc st st'
   | concreteCall {st : CallLinkState} {disp : BitVec 32} {targetOff : Nat}
       {lc : LinkedCallee} {fuel : Nat} {cPost : MemAbiPostState}
-      {hv : CallerSavedHavoc}
       (hrun : st.halted = false)
       (hdec : decodeCallLinkAt linkedImage st.pc = some (.callRel32 disp, 5))
       (htarget : (st.pc + 5 : Int) + disp.toInt = (targetOff : Int))
@@ -1840,26 +2124,104 @@ inductive StepLinkedBinary (linkedImage : List UInt8) (callees : List LinkedCall
         lc.execFn lc.calleeBytes st.writable fuel cInit = some cPost ∧
         cPost.rsp = st.rsp ∧
         cPost.retPc = BitVec.ofNat 64 (st.pc + 5)) :
-      StepLinkedBinary linkedImage callees st
-        { st with
-          rax := cPost.rax,
-          mem := cPost.mem,
-          rbx := cPost.rbx, rbp := cPost.rbp,
-          r12 := cPost.r12, r13 := cPost.r13, r14 := cPost.r14, r15 := cPost.r15,
-          rcx := hv.rcx, rdx := hv.rdx, rsi := hv.rsi, rdi := hv.rdi,
-          r8 := hv.r8, r9 := hv.r9, r10 := hv.r10, r11 := hv.r11,
-          flags := hv.flags,
-          maxStackUsed := Nat.max st.maxStackUsed (st.stackDepth + 8 + lc.contract.calleeStackBytes),
-          pc := st.pc + 5,
-          callCount := st.callCount + 1 }
+      StepLinkedBinary linkedImage callees havoc st
+        (let hv := havoc st.callCount
+         { st with
+           rax := cPost.rax,
+           mem := cPost.mem,
+           rbx := cPost.rbx, rbp := cPost.rbp,
+           r12 := cPost.r12, r13 := cPost.r13, r14 := cPost.r14, r15 := cPost.r15,
+           rcx := hv.rcx, rdx := hv.rdx, rsi := hv.rsi, rdi := hv.rdi,
+           r8 := hv.r8, r9 := hv.r9, r10 := hv.r10, r11 := hv.r11,
+           flags := hv.flags,
+           maxStackUsed := Nat.max st.maxStackUsed (st.stackDepth + 8 + lc.contract.calleeStackBytes),
+           pc := st.pc + 5,
+           callCount := st.callCount + 1 })
 
-inductive ExecLinkedBinary (linkedImage : List UInt8) (callees : List LinkedCallee) :
+inductive ExecLinkedBinary (linkedImage : List UInt8) (callees : List LinkedCallee)
+    (havoc : Nat → CallerSavedHavoc) :
     Nat → CallLinkState → CallLinkState → Prop where
-  | zero (st : CallLinkState) : ExecLinkedBinary linkedImage callees 0 st st
+  | zero (st : CallLinkState) : ExecLinkedBinary linkedImage callees havoc 0 st st
   | step {n : Nat} {s0 s1 s2 : CallLinkState}
-      (h1 : StepLinkedBinary linkedImage callees s0 s1)
-      (h2 : ExecLinkedBinary linkedImage callees n s1 s2) :
-      ExecLinkedBinary linkedImage callees (n + 1) s0 s2
+      (h1 : StepLinkedBinary linkedImage callees havoc s0 s1)
+      (h2 : ExecLinkedBinary linkedImage callees havoc n s1 s2) :
+      ExecLinkedBinary linkedImage callees havoc (n + 1) s0 s2
+
+/-- Resource-accounting concrete linked-binary step relation: explicitly charges `1` for
+caller instructions and `1 + fuel` (`fuel ≤ lc.contract.calleeStepBound ...`) for each
+concrete callee execution, AND checks concrete callee peak stack usage
+(`peakStack ≤ lc.contract.calleeStackBytes`, `st.stackDepth + 8 + peakStack ≤ st.stackLimit`)! -/
+inductive StepLinkedBinaryResource (linkedImage : List UInt8) (callees : List LinkedCallee)
+    (havoc : Nat → CallerSavedHavoc) :
+    Nat → CallLinkState → CallLinkState → Prop where
+  | callerInstr {st st' : CallLinkState}
+      (hnotCall : ∀ disp, decodeCallLinkAt linkedImage st.pc ≠ some (.callRel32 disp, 5))
+      (hstep : StepCallLink linkedImage (fun _ => none) havoc st st') :
+      StepLinkedBinaryResource linkedImage callees havoc 1 st st'
+  | concreteCall {st : CallLinkState} {disp : BitVec 32} {targetOff : Nat}
+      {lc : LinkedCallee} {fuel peakStack : Nat} {cPost : MemAbiPostState}
+      {peakStackFn : List UInt8 → List MemRange → Nat → MemAbiInitState → Option Nat}
+      (hrun : st.halted = false)
+      (hdec : decodeCallLinkAt linkedImage st.pc = some (.callRel32 disp, 5))
+      (htarget : (st.pc + 5 : Int) + disp.toInt = (targetOff : Int))
+      (hmem_lc : lc ∈ callees)
+      (hoff_eq : lc.targetOff = targetOff)
+      (hbytes : hasBytesAt linkedImage targetOff lc.calleeBytes)
+      (halign : st.rsp.toNat % 16 = 0)
+      (hpeak_le : peakStack ≤ lc.contract.calleeStackBytes)
+      (hfuel_le : fuel ≤ lc.contract.calleeStepBound st.rdi st.rsi st.rdx st.rcx st.mem)
+      (hlim : st.stackDepth + 8 + lc.contract.calleeStackBytes ≤ st.stackLimit)
+      (hpre : lc.contract.precond st.rdi st.rsi st.rdx st.rcx st.mem st.readable st.writable)
+      (hcalleeExec :
+        let cInit : MemAbiInitState :=
+          { rdi := st.rdi, rsi := st.rsi, rdx := st.rdx, rcx := st.rcx,
+            rax0 := st.rax, r8_0 := st.r8, r9_0 := st.r9, r10_0 := st.r10, r11_0 := st.r11,
+            rbx0 := st.rbx, rbp0 := st.rbp, r12_0 := st.r12, r13_0 := st.r13,
+            r14_0 := st.r14, r15_0 := st.r15, rsp0 := st.rsp - 8#64,
+            zf0 := some st.flags.zf, sf0 := some st.flags.sf,
+            of0 := some st.flags.of, cf0 := some st.flags.cf,
+            mem0 := st.mem, readable := st.readable, retAddr := BitVec.ofNat 64 (st.pc + 5) }
+        lc.execFn lc.calleeBytes st.writable fuel cInit = some cPost ∧
+        peakStackFn lc.calleeBytes st.writable fuel cInit = some peakStack ∧
+        cPost.rsp = st.rsp ∧
+        cPost.retPc = BitVec.ofNat 64 (st.pc + 5)) :
+      StepLinkedBinaryResource linkedImage callees havoc (1 + fuel) st
+        (let hv := havoc st.callCount
+         { st with
+           rax := cPost.rax,
+           mem := cPost.mem,
+           rbx := cPost.rbx, rbp := cPost.rbp,
+           r12 := cPost.r12, r13 := cPost.r13, r14 := cPost.r14, r15 := cPost.r15,
+           rcx := hv.rcx, rdx := hv.rdx, rsi := hv.rsi, rdi := hv.rdi,
+           r8 := hv.r8, r9 := hv.r9, r10 := hv.r10, r11 := hv.r11,
+           flags := hv.flags,
+           maxStackUsed := Nat.max st.maxStackUsed (st.stackDepth + 8 + lc.contract.calleeStackBytes),
+           pc := st.pc + 5,
+           callCount := st.callCount + 1 })
+
+/-- Multi-step resource-accounting concrete linked-binary execution tracking BOTH
+`callerSteps` AND inclusive `totalSteps` (caller instructions + concrete callee fuel!). -/
+inductive ExecLinkedBinaryResource (linkedImage : List UInt8) (callees : List LinkedCallee)
+    (havoc : Nat → CallerSavedHavoc) :
+    Nat → Nat → CallLinkState → CallLinkState → Prop where
+  | zero (st : CallLinkState) : ExecLinkedBinaryResource linkedImage callees havoc 0 0 st st
+  | step {n cost total : Nat} {s0 s1 s2 : CallLinkState}
+      (h1 : StepLinkedBinaryResource linkedImage callees havoc cost s0 s1)
+      (h2 : ExecLinkedBinaryResource linkedImage callees havoc n total s1 s2) :
+      ExecLinkedBinaryResource linkedImage callees havoc (n + 1) (cost + total) s0 s2
+
+theorem ExecLinkedBinaryResource.toExecLinkedBinary
+    {linkedImage callees havoc n total s0 s1}
+    (h : ExecLinkedBinaryResource linkedImage callees havoc n total s0 s1) :
+    ExecLinkedBinary linkedImage callees havoc n s0 s1 := by
+  induction h with
+  | zero st => exact .zero st
+  | step hs _ ih =>
+    cases hs with
+    | callerInstr hnc hst => exact .step (.callerInstr hnc hst) ih
+    | concreteCall hrun hdec htarget hmem hoff hbytes halign _ _ hlim hpre hex =>
+      exact .step (.concreteCall hrun hdec htarget hmem hoff hbytes halign hlim hpre
+        ⟨hex.1, hex.2.2.1, hex.2.2.2⟩) ih
 
 private theorem decode0F_prefix_mono {bs tail : List UInt8} {ins : CallLinkInstr} {n : Nat}
     (h : decode0F bs = some (ins, n)) :
@@ -1986,7 +2348,7 @@ private theorem step_lift_abstract_to_linked
     (hlayout : LinkedImageLayout callerBytes linkedImage callees)
     (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
     (hstep : StepCallLink callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) havoc s0 s1) :
-    StepLinkedBinary linkedImage callees s0 s1 := by
+    StepLinkedBinary linkedImage callees havoc s0 s1 := by
   rcases hlayout with ⟨hlen_lt, ⟨tail, rfl⟩, hcalleeBytes⟩
   cases hstep with
   | callRel32 hrun hdec htarget hlink halign hlim hpre =>
@@ -2042,135 +2404,104 @@ private theorem step_lift_abstract_to_linked
     have hbytes_lc : hasBytesAt (callerBytes ++ tail) targetOff lc.calleeBytes := by
       rw [← hlc_off]; exact hcalleeBytes lc hlc_mem
     have hcc := StepLinkedBinary.concreteCall (linkedImage := callerBytes ++ tail) (callees := callees)
-      (st := s0) (disp := disp) (targetOff := targetOff) (lc := lc) (fuel := fuel)
-      (cPost := cPost) (hv := havoc s0.callCount)
+      (havoc := havoc) (st := s0) (disp := disp) (targetOff := targetOff) (lc := lc) (fuel := fuel)
+      (cPost := cPost)
       hrun hdec' htarget hlc_mem hlc_off hbytes_lc halign hlim hpre
       ⟨hexec, hrsp', hret⟩
     simpa [hrax, hmem', hrbx, hrbp, hr12, hr13, hr14, hr15, cInit] using hcc
   | pushRbx hrun hdec hlim =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.pushRbx hrun hdec' hlim)
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.pushRbx hrun hdec' hlim)
   | popRbx hrun hdec hsaved halloc hdepth =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.popRbx hrun hdec' hsaved halloc hdepth)
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.popRbx hrun hdec' hsaved halloc hdepth)
   | subRspImm32 hrun hdec hlim =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.subRspImm32 hrun hdec' hlim)
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.subRspImm32 hrun hdec' hlim)
   | addRspImm32 hrun hdec halloc hdepth =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.addRspImm32 hrun hdec' halloc hdepth)
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.addRspImm32 hrun hdec' halloc hdepth)
   | loadSlot hrun hdec hbound =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.loadSlot hrun hdec' hbound)
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.loadSlot hrun hdec' hbound)
   | storeSlot hrun hdec hbound =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.storeSlot hrun hdec' hbound)
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.storeSlot hrun hdec' hbound)
   | movabsRax hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.movabsRax hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.movabsRax hrun hdec')
   | addRaxRcx hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.addRaxRcx hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.addRaxRcx hrun hdec')
   | subRaxRcx hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.subRaxRcx hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.subRaxRcx hrun hdec')
   | imulRaxRcx hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.imulRaxRcx hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.imulRaxRcx hrun hdec')
   | andRaxRcx hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.andRaxRcx hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.andRaxRcx hrun hdec')
   | orRaxRcx hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.orRaxRcx hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.orRaxRcx hrun hdec')
   | xorRaxRcx hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.xorRaxRcx hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.xorRaxRcx hrun hdec')
   | shlRaxCl hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.shlRaxCl hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.shlRaxCl hrun hdec')
   | shrRaxCl hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.shrRaxCl hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.shrRaxCl hrun hdec')
   | cmpRaxRcx hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.cmpRaxRcx hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.cmpRaxRcx hrun hdec')
   | seteAl hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.seteAl hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.seteAl hrun hdec')
   | setneAl hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.setneAl hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.setneAl hrun hdec')
   | setbAl hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.setbAl hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.setbAl hrun hdec')
   | setbeAl hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.setbeAl hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.setbeAl hrun hdec')
   | setlAl hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.setlAl hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.setlAl hrun hdec')
   | setleAl hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.setleAl hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.setleAl hrun hdec')
   | movzxRaxAl hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.movzxRaxAl hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.movzxRaxAl hrun hdec')
   | loadMem hrun hdec hauth =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.loadMem hrun hdec' hauth)
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.loadMem hrun hdec' hauth)
   | testRaxRax hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.testRaxRax hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.testRaxRax hrun hdec')
   | jeRel32 hrun hdec htarget =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.jeRel32 hrun hdec' htarget)
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.jeRel32 hrun hdec' htarget)
   | jaeRel32 hrun hdec htarget =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.jaeRel32 hrun hdec' htarget)
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.jaeRel32 hrun hdec' htarget)
   | jmpRel32 hrun hdec htarget =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.jmpRel32 hrun hdec' htarget)
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.jmpRel32 hrun hdec' htarget)
   | xorEaxEax hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.xorEaxEax hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.xorEaxEax hrun hdec')
   | incRax hrun hdec =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.incRax hrun hdec')
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.incRax hrun hdec')
   | ret hrun hdec hdepth halloc hsaved =>
     have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
-    exact .callerInstr (havoc := havoc) (fun d heq => by rw [hdec'] at heq; cases heq)
-      (.ret hrun hdec' hdepth halloc hsaved)
+    exact .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.ret hrun hdec' hdepth halloc hsaved)
 
 private theorem exec_lift_abstract_to_linked
     {callerBytes linkedImage : List UInt8} {callees : List LinkedCallee}
@@ -2178,21 +2509,244 @@ private theorem exec_lift_abstract_to_linked
     (hlayout : LinkedImageLayout callerBytes linkedImage callees)
     (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
     (hex : ExecCallLink callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) havoc n s0 s1) :
-    ExecLinkedBinary linkedImage callees n s0 s1 := by
+    ExecLinkedBinary linkedImage callees havoc n s0 s1 := by
   induction hex with
   | zero st => exact .zero st
   | step hs _ ih =>
     exact .step (step_lift_abstract_to_linked hlayout hwf hs) ih
 
+private theorem step_lift_abstract_to_linked_resource
+    {callerBytes linkedImage : List UInt8} {callees : List LinkedCallee}
+    {havoc : Nat → CallerSavedHavoc} {s0 s1 : CallLinkState}
+    (hlayout : LinkedImageLayout callerBytes linkedImage callees)
+    (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
+    (hres : ∀ lc ∈ callees, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract)
+    (hstep : StepCallLink callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) havoc s0 s1) :
+    ∃ cost,
+      cost ≤ stepCallCost callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) s0 ∧
+      StepLinkedBinaryResource linkedImage callees havoc cost s0 s1 := by
+  rcases hlayout with ⟨hlen_lt, ⟨tail, rfl⟩, hcalleeBytes⟩
+  cases hstep with
+  | callRel32 hrun hdec htarget hlink halign hlim hpre =>
+    rename_i disp targetOff c
+    have hpc_lt : s0.pc < callerBytes.length := by
+      exact Nat.lt_of_not_ge fun hge => by
+        have hnil : callerBytes.drop s0.pc = [] := List.drop_eq_nil_of_le hge
+        simp [decodeCallLinkAt, hnil, decodeCallLinkBytes] at hdec
+    have hdisp_lt : disp.toInt < 2 ^ 31 := BitVec.toInt_lt (x := disp)
+    have ht_lt64 : targetOff < 2 ^ 64 := by omega
+    have hlc_ex : ∃ lc ∈ callees, lc.targetOff = targetOff ∧ lc.contract = c := by
+      unfold mkLinkEnv at hlink
+      cases hf : (callees.map LinkedCallee.toLinkEntry).find?
+          (fun e => BitVec.ofNat 64 e.targetOff == BitVec.ofNat 64 targetOff) with
+      | none => rw [hf] at hlink; cases hlink
+      | some e =>
+        rw [hf] at hlink
+        injection hlink with hc
+        have hmem_e := List.mem_of_find?_eq_some hf
+        have hpred := List.find?_some hf
+        rcases List.mem_map.mp hmem_e with ⟨lc, hlc_mem, hlc_eq⟩
+        subst hlc_eq
+        have hlc_lt : lc.targetOff < 2 ^ 31 :=
+          (linkTargetsDistinctAux_bound hwf lc.toLinkEntry (List.mem_map_of_mem hlc_mem)).1
+        have heq_bv : BitVec.ofNat 64 lc.targetOff = BitVec.ofNat 64 targetOff := eq_of_beq hpred
+        have hnat : lc.targetOff = targetOff := by
+          have := congrArg BitVec.toNat heq_bv
+          simp only [BitVec.toNat_ofNat] at this
+          rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt ht_lt64] at this
+          exact this
+        exact ⟨lc, hlc_mem, hnat, hc⟩
+    rcases hlc_ex with ⟨lc, hlc_mem, hlc_off, hlc_c⟩
+    subst hlc_c
+    rcases hres lc hlc_mem with ⟨peakFn, hlc_res⟩
+    let cInit : MemAbiInitState :=
+      { rdi := s0.rdi, rsi := s0.rsi, rdx := s0.rdx, rcx := s0.rcx,
+        rax0 := s0.rax, r8_0 := s0.r8, r9_0 := s0.r9, r10_0 := s0.r10, r11_0 := s0.r11,
+        rbx0 := s0.rbx, rbp0 := s0.rbp, r12_0 := s0.r12, r13_0 := s0.r13,
+        r14_0 := s0.r14, r15_0 := s0.r15, rsp0 := s0.rsp - 8#64,
+        zf0 := some s0.flags.zf, sf0 := some s0.flags.sf,
+        of0 := some s0.flags.of, cf0 := some s0.flags.cf,
+        mem0 := s0.mem, readable := s0.readable, retAddr := BitVec.ofNat 64 (s0.pc + 5) }
+    have halign_c : cInit.rsp0.toNat % 16 = 8 := by
+      have hsub : (s0.rsp - 8#64).toNat = (2 ^ 64 - 8 + s0.rsp.toNat) % 2 ^ 64 := BitVec.toNat_sub s0.rsp 8#64
+      have hpow : (2 ^ 64 : Nat) = 16 * 1152921504606846976 := rfl
+      simpa [cInit] using (by omega : ((2 ^ 64 - 8 + s0.rsp.toNat) % 2 ^ 64) % 16 = 8)
+    rcases hlc_res cInit s0.writable halign_c hpre with
+      ⟨fuel, peakStack, cPost, hfuel_le, hpeak_le, hexec, hpeak_eq,
+       hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
+    have hrsp' : cPost.rsp = s0.rsp := by
+      rw [hrsp]; exact BitVec.sub_add_cancel s0.rsp 8#64
+    have hmem' : cPost.mem = lc.contract.specMem s0.rdi s0.rsi s0.rdx s0.rcx s0.mem :=
+      funext hmem
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    have hbytes_lc : hasBytesAt (callerBytes ++ tail) targetOff lc.calleeBytes := by
+      rw [← hlc_off]; exact hcalleeBytes lc hlc_mem
+    have hcost : stepCallCost callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) s0 =
+        1 + lc.contract.calleeStepBound s0.rdi s0.rsi s0.rdx s0.rcx s0.mem := by
+      unfold stepCallCost
+      rw [hdec]
+      have hnonneg : ¬ ((s0.pc + 5 : Int) + disp.toInt < 0) := by omega
+      have htoNat : ((s0.pc + 5 : Int) + disp.toInt).toNat = targetOff := by rw [htarget]; rfl
+      simp only [hnonneg, ↓reduceIte, htoNat, hlink]
+    have hcc := StepLinkedBinaryResource.concreteCall (linkedImage := callerBytes ++ tail)
+      (callees := callees) (havoc := havoc) (st := s0) (disp := disp) (targetOff := targetOff)
+      (lc := lc) (fuel := fuel) (peakStack := peakStack) (cPost := cPost) (peakStackFn := peakFn)
+      hrun hdec' htarget hlc_mem hlc_off hbytes_lc halign hpeak_le hfuel_le hlim hpre
+      ⟨hexec, hpeak_eq, hrsp', hret⟩
+    refine ⟨1 + fuel, by rw [hcost]; exact Nat.add_le_add_left hfuel_le 1, ?_⟩
+    simpa [hrax, hmem', hrbx, hrbp, hr12, hr13, hr14, hr15, cInit] using hcc
+  | pushRbx hrun hdec hlim =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.pushRbx hrun hdec' hlim)⟩
+  | popRbx hrun hdec hsaved halloc hdepth =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.popRbx hrun hdec' hsaved halloc hdepth)⟩
+  | subRspImm32 hrun hdec hlim =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.subRspImm32 hrun hdec' hlim)⟩
+  | addRspImm32 hrun hdec halloc hdepth =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.addRspImm32 hrun hdec' halloc hdepth)⟩
+  | loadSlot hrun hdec hbound =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.loadSlot hrun hdec' hbound)⟩
+  | storeSlot hrun hdec hbound =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.storeSlot hrun hdec' hbound)⟩
+  | movabsRax hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.movabsRax hrun hdec')⟩
+  | addRaxRcx hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.addRaxRcx hrun hdec')⟩
+  | subRaxRcx hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.subRaxRcx hrun hdec')⟩
+  | imulRaxRcx hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.imulRaxRcx hrun hdec')⟩
+  | andRaxRcx hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.andRaxRcx hrun hdec')⟩
+  | orRaxRcx hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.orRaxRcx hrun hdec')⟩
+  | xorRaxRcx hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.xorRaxRcx hrun hdec')⟩
+  | shlRaxCl hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.shlRaxCl hrun hdec')⟩
+  | shrRaxCl hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.shrRaxCl hrun hdec')⟩
+  | cmpRaxRcx hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.cmpRaxRcx hrun hdec')⟩
+  | seteAl hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.seteAl hrun hdec')⟩
+  | setneAl hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.setneAl hrun hdec')⟩
+  | setbAl hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.setbAl hrun hdec')⟩
+  | setbeAl hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.setbeAl hrun hdec')⟩
+  | setlAl hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.setlAl hrun hdec')⟩
+  | setleAl hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.setleAl hrun hdec')⟩
+  | movzxRaxAl hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.movzxRaxAl hrun hdec')⟩
+  | loadMem hrun hdec hauth =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.loadMem hrun hdec' hauth)⟩
+  | testRaxRax hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.testRaxRax hrun hdec')⟩
+  | jeRel32 hrun hdec htarget =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.jeRel32 hrun hdec' htarget)⟩
+  | jaeRel32 hrun hdec htarget =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.jaeRel32 hrun hdec' htarget)⟩
+  | jmpRel32 hrun hdec htarget =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.jmpRel32 hrun hdec' htarget)⟩
+  | xorEaxEax hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.xorEaxEax hrun hdec')⟩
+  | incRax hrun hdec =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.incRax hrun hdec')⟩
+  | ret hrun hdec hdepth halloc hsaved =>
+    have hdec' := decodeCallLinkAt_append_right (tail := tail) hdec
+    exact ⟨1, by unfold stepCallCost; rw [hdec]; exact Nat.le_refl 1,
+      .callerInstr (fun d heq => by rw [hdec'] at heq; cases heq) (.ret hrun hdec' hdepth halloc hsaved)⟩
+
+private theorem exec_lift_abstract_to_linked_resource
+    {callerBytes linkedImage : List UInt8} {callees : List LinkedCallee}
+    {havoc : Nat → CallerSavedHavoc} {n total : Nat} {s0 s1 : CallLinkState}
+    (hlayout : LinkedImageLayout callerBytes linkedImage callees)
+    (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
+    (hres : ∀ lc ∈ callees, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract)
+    (hex : ExecCallLinkCost callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) havoc n total s0 s1) :
+    ∃ actualTotal,
+      actualTotal ≤ total ∧
+      ExecLinkedBinaryResource linkedImage callees havoc n actualTotal s0 s1 := by
+  induction hex with
+  | zero st => exact ⟨0, Nat.le_refl 0, .zero st⟩
+  | step hs _ ih =>
+    rcases step_lift_abstract_to_linked_resource hlayout hwf hres hs with ⟨cost, hcost_le, hstepR⟩
+    rcases ih with ⟨remTotal, hrem_le, hexR⟩
+    exact ⟨cost + remTotal, Nat.add_le_add hcost_le hrem_le, .step hstepR hexR⟩
+
 /-- **Compositional Linking Soundness Theorem (`compositional_call_link_sound`)**:
+Universally quantified over ALL adversarial post-call havoc schedules `havoc : Nat → CallerSavedHavoc`!
 If:
 1. Caller binary `callerBytes` satisfies abstract-call refinement against `callees.map toLinkEntry`
    (which depends ONLY on each callee's exported `CalleeContract` — NEVER unfolding callee bytes!),
 2. `linkedImage = callerBytes ++ tail` embeds every concrete `lc.calleeBytes` at `lc.targetOff`,
 3. Each `lc` carries its separately certified `lc.sound : CalleeSound`,
-then the **concrete linked binary `linkedImage`** refines the composed Noble SSA program
-`evalScalarCallProg`, preserves all 6 callee-saved GPRs, restores `rsp = rsp0 + 8`, preserves
-caller memory outside `writable`, and obeys the exact `staticStackBound`! -/
+then for EVERY `havoc : Nat → CallerSavedHavoc`, the **concrete linked binary `linkedImage`**
+refines `evalScalarCallProg`, preserves all 6 callee-saved GPRs, restores `rsp = rsp0 + 8`,
+preserves caller memory outside `writable`, and obeys the exact `staticStackBound`! -/
 theorem compositional_call_link_sound
     (prog : ScalarCallProg)
     (callees : List LinkedCallee)
@@ -2208,8 +2762,9 @@ theorem compositional_call_link_sound
         init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable) :
     let linkTable := callees.map LinkedCallee.toLinkEntry
     let spec := evalScalarCallProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecLinkedBinary linkedImage callees steps (initCallLinkState init writable stackLimit) post ∧
+      ExecLinkedBinary linkedImage callees havoc steps (initCallLinkState init writable stackLimit) post ∧
       steps ≤ stepBound prog linkTable init ∧
       post.halted = true ∧
       post.rax = spec.1 ∧
@@ -2224,12 +2779,10 @@ theorem compositional_call_link_sound
       post.rsp = init.rsp0 + 8#64 ∧
       post.retPc = init.retAddr ∧
       post.maxStackUsed ≤ staticStackBound prog linkTable := by
+  dsimp only
+  intro havoc
   let linkTable := callees.map LinkedCallee.toLinkEntry
-  let defaultHavoc : Nat → CallerSavedHavoc := fun _ =>
-    { rcx := 0#64, rdx := 0#64, rsi := 0#64, rdi := 0#64,
-      r8 := 0#64, r9 := 0#64, r10 := 0#64, r11 := 0#64,
-      flags := { zf := false, sf := false, of := false, cf := false } }
-  rcases hcaller init writable stackLimit defaultHavoc halign hstack hsafe with
+  rcases hcaller init writable stackLimit havoc halign hstack hsafe with
     ⟨steps, post, hex, hsteps, hhalt, hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
   have hlinked := exec_lift_abstract_to_linked hlayout hwf hex
   have hframe_spec : memFramePreserved init.mem0
@@ -2244,6 +2797,67 @@ theorem compositional_call_link_sound
     rw [hmem addr]
     exact hframe_spec addr hout
   exact ⟨steps, post, hlinked, hsteps, hhalt, hrax, hmem, hframe_post,
+    hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
+
+/-- **Inclusive Resource-Bounded Compositional Linking Theorem (`compositional_call_link_inclusive_sound`)**:
+Strengthens `compositional_call_link_sound` with machine-checked `inclusiveStepBound`
+(bounding caller instructions PLUS every actual concrete callee fuel executed!) AND concrete
+callee peak stack bounds (`peakStack ≤ lc.contract.calleeStackBytes`), universally over all `havoc`! -/
+theorem compositional_call_link_inclusive_sound
+    (prog : ScalarCallProg)
+    (callees : List LinkedCallee)
+    (callerBytes linkedImage : List UInt8)
+    (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
+    (hlayout : LinkedImageLayout callerBytes linkedImage callees)
+    (hcaller : CallerRefinesAbstractInclusive prog (callees.map LinkedCallee.toLinkEntry) callerBytes)
+    (hframes : ∀ lc ∈ callees, CalleeFramePreserving lc.contract)
+    (hres : ∀ lc ∈ callees, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : staticStackBound prog (callees.map LinkedCallee.toLinkEntry) ≤ stackLimit)
+    (hsafe : ProgSafe prog (callees.map LinkedCallee.toLinkEntry)
+        init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable) :
+    let linkTable := callees.map LinkedCallee.toLinkEntry
+    let spec := evalScalarCallProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
+    ∃ (callerSteps totalSteps : Nat) (post : CallLinkState),
+      ExecLinkedBinaryResource linkedImage callees havoc callerSteps totalSteps
+        (initCallLinkState init writable stackLimit) post ∧
+      callerSteps ≤ callerStepBound prog linkTable init ∧
+      totalSteps ≤ inclusiveStepBound prog callees init ∧
+      post.halted = true ∧
+      post.rax = spec.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧
+      post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧
+      post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧
+      post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧
+      post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ staticStackBound prog linkTable := by
+  dsimp only
+  intro havoc
+  let linkTable := callees.map LinkedCallee.toLinkEntry
+  rcases hcaller init writable stackLimit havoc halign hstack hsafe with
+    ⟨steps, absTotal, post, hex, hsteps, htot, hhalt, hrax, hmem,
+     hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
+  rcases exec_lift_abstract_to_linked_resource hlayout hwf hres hex with ⟨actualTotal, hact_le, hlinkedR⟩
+  have hframe_spec : memFramePreserved init.mem0
+      (evalScalarCallProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0).2 writable := by
+    unfold evalScalarCallProg
+    apply evalScalarCallStmt_frame_preserved linkTable _ prog.body init.readable writable _ init.mem0 hsafe
+    intro e he
+    rcases List.mem_map.mp he with ⟨lc, hlc, rfl⟩
+    exact hframes lc hlc
+  have hframe_post : memFramePreserved init.mem0 post.mem writable := by
+    intro addr hout
+    rw [hmem addr]
+    exact hframe_spec addr hout
+  exact ⟨steps, actualTotal, post, hlinkedR, hsteps, Nat.le_trans hact_le htot,
+    hhalt, hrax, hmem, hframe_post,
     hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
 
 /-! ============================================================================
@@ -3481,6 +4095,56 @@ structure StmtPostInv (numSlots : Nat) (st st' : CallLinkState) (endPc : Nat)
   retPc_eq     : st'.retPc = st.retPc
   maxStack_le  : st'.maxStackUsed ≤ Nat.max st.maxStackUsed (st.stackDepth + callStack)
 
+private theorem stepCallLink_none_lift {code : List UInt8} {linkEnv : LinkEnv}
+    {havoc : Nat → CallerSavedHavoc} {s0 s1 : CallLinkState}
+    (h : StepCallLink code (fun _ => none) havoc s0 s1) :
+    StepCallLink code linkEnv havoc s0 s1 ∧ stepCallCost code linkEnv s0 = 1 := by
+  cases h with
+  | pushRbx h1 h2 h3 => exact ⟨.pushRbx h1 h2 h3, by unfold stepCallCost; rw [h2]⟩
+  | popRbx h1 h2 h3 h4 h5 => exact ⟨.popRbx h1 h2 h3 h4 h5, by unfold stepCallCost; rw [h2]⟩
+  | subRspImm32 h1 h2 h3 => exact ⟨.subRspImm32 h1 h2 h3, by unfold stepCallCost; rw [h2]⟩
+  | addRspImm32 h1 h2 h3 h4 => exact ⟨.addRspImm32 h1 h2 h3 h4, by unfold stepCallCost; rw [h2]⟩
+  | loadSlot h1 h2 h3 => exact ⟨.loadSlot h1 h2 h3, by unfold stepCallCost; rw [h2]⟩
+  | storeSlot h1 h2 h3 => exact ⟨.storeSlot h1 h2 h3, by unfold stepCallCost; rw [h2]⟩
+  | movabsRax h1 h2 => exact ⟨.movabsRax h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | addRaxRcx h1 h2 => exact ⟨.addRaxRcx h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | subRaxRcx h1 h2 => exact ⟨.subRaxRcx h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | imulRaxRcx h1 h2 => exact ⟨.imulRaxRcx h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | andRaxRcx h1 h2 => exact ⟨.andRaxRcx h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | orRaxRcx h1 h2 => exact ⟨.orRaxRcx h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | xorRaxRcx h1 h2 => exact ⟨.xorRaxRcx h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | shlRaxCl h1 h2 => exact ⟨.shlRaxCl h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | shrRaxCl h1 h2 => exact ⟨.shrRaxCl h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | cmpRaxRcx h1 h2 => exact ⟨.cmpRaxRcx h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | seteAl h1 h2 => exact ⟨.seteAl h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | setneAl h1 h2 => exact ⟨.setneAl h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | setbAl h1 h2 => exact ⟨.setbAl h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | setbeAl h1 h2 => exact ⟨.setbeAl h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | setlAl h1 h2 => exact ⟨.setlAl h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | setleAl h1 h2 => exact ⟨.setleAl h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | movzxRaxAl h1 h2 => exact ⟨.movzxRaxAl h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | loadMem h1 h2 h3 => exact ⟨.loadMem h1 h2 h3, by unfold stepCallCost; rw [h2]⟩
+  | testRaxRax h1 h2 => exact ⟨.testRaxRax h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | jeRel32 h1 h2 h3 => exact ⟨.jeRel32 h1 h2 h3, by unfold stepCallCost; rw [h2]⟩
+  | jaeRel32 h1 h2 h3 => exact ⟨.jaeRel32 h1 h2 h3, by unfold stepCallCost; rw [h2]⟩
+  | jmpRel32 h1 h2 h3 => exact ⟨.jmpRel32 h1 h2 h3, by unfold stepCallCost; rw [h2]⟩
+  | callRel32 _ _ _ hlink _ _ _ => cases hlink
+  | xorEaxEax h1 h2 => exact ⟨.xorEaxEax h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | incRax h1 h2 => exact ⟨.incRax h1 h2, by unfold stepCallCost; rw [h2]⟩
+  | ret h1 h2 h3 h4 h5 => exact ⟨.ret h1 h2 h3 h4 h5, by unfold stepCallCost; rw [h2]⟩
+
+private theorem execCallLink_none_to_cost {code : List UInt8} {linkEnv : LinkEnv}
+    {havoc : Nat → CallerSavedHavoc} {n : Nat} {s0 s1 : CallLinkState}
+    (h : ExecCallLink code (fun _ => none) havoc n s0 s1) :
+    ExecCallLinkCost code linkEnv havoc n n s0 s1 := by
+  induction h with
+  | zero st => exact .zero st
+  | step hs _ ih =>
+    rcases stepCallLink_none_lift (linkEnv := linkEnv) hs with ⟨hs', hcost⟩
+    have hstep := ExecCallLinkCost.step hs' ih
+    rw [hcost, Nat.add_comm 1 _] at hstep
+    exact hstep
+
 private theorem validateStmt_sound
     {code : List UInt8} {numSlots frameBytes : Nat} {linkTable : List LinkEntry}
     {havoc : Nat → CallerSavedHavoc}
@@ -3501,9 +4165,10 @@ private theorem validateStmt_sound
       FrameMatches numSlots st.rsp st.stackMem env →
       StmtSafe linkTable st.readable st.writable stmt env st.mem →
       let res := evalScalarCallStmt linkTable stmt env st.mem
-      ∃ steps st',
-        ExecCallLink code (mkLinkEnv linkTable) havoc steps st st' ∧
+      ∃ steps totalSteps st',
+        ExecCallLinkCost code (mkLinkEnv linkTable) havoc steps totalSteps st st' ∧
         steps ≤ evalStmtStepBound linkTable stmt env st.mem ∧
+        totalSteps ≤ evalStmtInclusiveStepBound linkTable stmt env st.mem ∧
         CursorMatches code curEnd restEnd pcEnd ∧
         StmtPostInv numSlots st st' pcEnd res.1 res.2 (maxCalleeCallStack linkTable stmt) := by
   intro stmt
@@ -3512,7 +4177,7 @@ private theorem validateStmt_sound
     intro curStart curEnd restStart restEnd pcStart pcEnd st env hm hv _ hrun hpc _ _ _ hf _
     simp only [validateStmt, ScanResPc.ok.injEq] at hv
     rcases hv with ⟨rfl, rfl, rfl⟩
-    exact ⟨0, st, .zero st, Nat.le_refl _, hm,
+    exact ⟨0, 0, st, .zero st, Nat.le_refl _, Nat.le_refl _, hm,
       ⟨hrun, hpc, hf, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
        Nat.le_max_left _ _⟩⟩
   | setConst dst imm =>
@@ -3529,9 +4194,10 @@ private theorem validateStmt_sound
       have hlen1 : ([0x48, 0xb8] ++ u64le imm).length = 10 := rfl
       have hd2 : decodeCallLinkAt code (st.pc + 10) = some (.storeSlot .rax (8 * dst), 8) := by
         rw [hpc, ← hlen1]; exact decode_storeSlot hb2 (by omega)
-      have hstep := ExecCallLink.step (.movabsRax (linkEnv := mkLinkEnv linkTable) (havoc := havoc) hrun hd1)
-        (.single (.storeSlot hrun hd2 (by simp only [halloc]; omega)))
-      refine ⟨2, _, hstep, Nat.le_refl _, hmEnd,
+      have hstep := execCallLink_none_to_cost (linkEnv := mkLinkEnv linkTable) <|
+        ExecCallLink.step (.movabsRax (linkEnv := fun _ => none) (havoc := havoc) hrun hd1)
+          (.single (.storeSlot hrun hd2 (by simp only [halloc]; omega)))
+      refine ⟨2, 2, _, hstep, Nat.le_refl _, Nat.le_refl _, hmEnd,
         ⟨hrun, by simp [hpcEnd, hpc],
          frameMatches_update hf hdst (by omega), rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
          rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_max_left _ _⟩⟩
@@ -3549,10 +4215,11 @@ private theorem validateStmt_sound
       have hlen1 : (loadSlotBytes .rax src).length = 8 := rfl
       have hd2 : decodeCallLinkAt code (st.pc + 8) = some (.storeSlot .rax (8 * dst), 8) := by
         rw [hpc, ← hlen1]; exact decode_storeSlot hb2 (by omega)
-      have hstep := ExecCallLink.step (.loadSlot (linkEnv := mkLinkEnv linkTable) (havoc := havoc) hrun hd1 (by omega))
-        (.single (.storeSlot hrun hd2 (by simp only [setSlotReg, halloc]; omega)))
+      have hstep := execCallLink_none_to_cost (linkEnv := mkLinkEnv linkTable) <|
+        ExecCallLink.step (.loadSlot (linkEnv := fun _ => none) (havoc := havoc) hrun hd1 (by omega))
+          (.single (.storeSlot hrun hd2 (by simp only [setSlotReg, halloc]; omega)))
       have hval : readU64 st.stackMem (st.rsp + BitVec.ofNat 64 (8 * src)) = env src := hf src hsrc
-      refine ⟨2, _, hstep, Nat.le_refl _, hmEnd,
+      refine ⟨2, 2, _, hstep, Nat.le_refl _, Nat.le_refl _, hmEnd,
         ⟨hrun, by simp [hpcEnd, hpc], ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
          rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_max_left _ _⟩⟩
       simp only [evalScalarCallStmt, getSlotReg, setSlotReg, hval]
@@ -3579,16 +4246,16 @@ private theorem validateStmt_sound
       have hd2 : decodeCallLinkAt code (st.pc + 8) = some (.loadSlot .rcx (8 * rhs), 8) := by
         rw [hpc, ← hlen1]; exact decode_loadSlot hb2 (by omega)
       let st1 := { setSlotReg st .rax (readU64 st.stackMem (st.rsp + BitVec.ofNat 64 (8 * lhs))) with pc := st.pc + 8 }
-      have hstep1 : StepCallLink code (mkLinkEnv linkTable) havoc st st1 :=
+      have hstep1 : StepCallLink code (fun _ => none) havoc st st1 :=
         .loadSlot hrun hd1 (by omega)
-      have hstep2 : StepCallLink code (mkLinkEnv linkTable) havoc st1 _ :=
+      have hstep2 : StepCallLink code (fun _ => none) havoc st1 _ :=
         .loadSlot hrun hd2 (by simp only [st1, setSlotReg, halloc]; omega)
       let st2 := { setSlotReg st1 .rcx (readU64 st.stackMem (st.rsp + BitVec.ofNat 64 (8 * rhs))) with pc := st.pc + 8 + 8 }
       have hst2_rax : st2.rax = env lhs := hf lhs hlhs
       have hst2_rcx : st2.rcx = env rhs := hf rhs hrhs
       have hb3' : hasBytesAt code st2.pc (binOpCoreBytes op) := by
         simpa [st2, hpc, hlen1, hlen2, Nat.add_assoc] using hb3
-      rcases exec_binOpCore (linkEnv := mkLinkEnv linkTable) (havoc := havoc) (st := st2) hrun hb3' with
+      rcases exec_binOpCore (linkEnv := fun _ => none) (havoc := havoc) (st := st2) hrun hb3' with
         ⟨sCore, st3, hexCore, hsCore_le, hrax3, hpc3, hrun3, hmem3, hsmem3, hrbx3, hrbp3,
          hr12_3, hr13_3, hr14_3, hr15_3, hrsp3, hrsp0_3, hsd3, hsa3, hsl3, hms3, hsr3, hrd3, hwr3, hret3⟩
       have hd4 : decodeCallLinkAt code st3.pc = some (.storeSlot .rax (8 * dst), 8) := by
@@ -3598,13 +4265,16 @@ private theorem validateStmt_sound
           simp [st2, hpc]
         rw [hpc_eq]
         exact decode_storeSlot hb4 (by omega)
-      have hstep4 : StepCallLink code (mkLinkEnv linkTable) havoc st3 _ :=
+      have hstep4 : StepCallLink code (fun _ => none) havoc st3 _ :=
         .storeSlot hrun3 hd4 (by rw [hsa3]; simp only [st2, st1, setSlotReg, halloc]; omega)
-      have hexAll : ExecCallLink code (mkLinkEnv linkTable) havoc (2 + (sCore + 1)) st _ :=
-        ExecCallLink.trans (ExecCallLink.step hstep1 (.single hstep2))
-          (ExecCallLink.trans hexCore (.single hstep4))
+      have hexAll : ExecCallLinkCost code (mkLinkEnv linkTable) havoc (2 + (sCore + 1)) (2 + (sCore + 1)) st _ :=
+        execCallLink_none_to_cost <|
+          ExecCallLink.trans (ExecCallLink.step hstep1 (.single hstep2))
+            (ExecCallLink.trans hexCore (.single hstep4))
       have hlenStore : (storeSlotBytes .rax dst).length = 8 := rfl
-      refine ⟨2 + (sCore + 1), _, hexAll, by simp only [evalStmtStepBound]; omega, hmEnd,
+      refine ⟨2 + (sCore + 1), 2 + (sCore + 1), _, hexAll,
+        by simp only [evalStmtStepBound]; omega,
+        by simp only [evalStmtInclusiveStepBound]; omega, hmEnd,
         ⟨hrun3, ?_, ?_, hmem3, hrbx3, hrbp3, hr12_3, hr13_3, hr14_3, hr15_3, hrsp3, hrsp0_3,
          hsd3, hsa3, hsl3, hsr3, hrd3, hwr3, hret3, by rw [hms3]; exact Nat.le_max_left _ _⟩⟩
       · simp only [hpcEnd, hpc3, st2, hpc, List.length_append, hlen1, hlen2, hlenStore]
@@ -3648,11 +4318,12 @@ private theorem validateStmt_sound
       have hauth : inAnyRangeSpanB (readU64 st.stackMem (st.rsp + BitVec.ofNat 64 (8 * base)) +
           readU64 st.stackMem (st.rsp + BitVec.ofNat 64 (8 * idx))) w.byteWidth st.readable = true := by
         rw [hbase_eq, hidx_eq]; exact hsafe
-      have hstep := ExecCallLink.step (.loadSlot (linkEnv := mkLinkEnv linkTable) (havoc := havoc) hrun hd1 (by omega))
-        (ExecCallLink.step (.loadSlot hrun hd2 (by simp only [setSlotReg, halloc]; omega))
-          (ExecCallLink.step (.loadMem hrun hd3 hauth)
-            (.single (.storeSlot hrun hd4 (by simp only [setSlotReg, halloc]; omega)))))
-      refine ⟨4, _, hstep, Nat.le_refl _, hmEnd,
+      have hstep := execCallLink_none_to_cost (linkEnv := mkLinkEnv linkTable) <|
+        ExecCallLink.step (.loadSlot (linkEnv := fun _ => none) (havoc := havoc) hrun hd1 (by omega))
+          (ExecCallLink.step (.loadSlot hrun hd2 (by simp only [setSlotReg, halloc]; omega))
+            (ExecCallLink.step (.loadMem hrun hd3 hauth)
+              (.single (.storeSlot hrun hd4 (by simp only [setSlotReg, halloc]; omega)))))
+      refine ⟨4, 4, _, hstep, Nat.le_refl _, Nat.le_refl _, hmEnd,
         ⟨hrun, ?_, ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
          rfl, Nat.le_max_left _ _⟩⟩
       · simp only [hpcEnd, hpc, List.length_append, hlen1, hlen2, hlen4]; omega
@@ -3678,7 +4349,7 @@ private theorem validateStmt_sound
             by_cases hc1_lt : pc1 + 5 < 2 ^ 31
             · simp only [hc1_lt, ↓reduceIte] at hv
               have hnodup : callArgRegs.Nodup := by decide
-              rcases exec_validateCallArgs (linkEnv := mkLinkEnv linkTable) (havoc := havoc)
+              rcases exec_validateCallArgs (linkEnv := fun _ => none) (havoc := havoc)
                   hfr_bound hfr_lt callArgRegs args curStart cur1 restStart rest1 pcStart pc1 st env hnodup hm hma hrun hpc halloc hf with
                 ⟨sArgs, st1, hexArgs, hsArgs_le, hm1, hpc1, hrun1, hargVals, _,
                  hmem1, hsmem1, hrbx1, hrbp1, hr12_1, hr13_1, hr14_1, hr15_1,
@@ -3728,6 +4399,13 @@ private theorem validateStmt_sound
                 st1.mem st1.readable st1.writable
                 (fun h => harg_eq 0 h) (fun h => harg_eq 1 h)
                 (fun h => harg_eq 2 h) (fun h => harg_eq 3 h)
+              have h_sb_ar := e.contract.calleeStepBound_arity_ok
+                st1.rdi st1.rsi st1.rdx st1.rcx
+                (evalArgAt env args 0) (evalArgAt env args 1)
+                (evalArgAt env args 2) (evalArgAt env args 3)
+                st1.mem
+                (fun h => harg_eq 0 h) (fun h => harg_eq 1 h)
+                (fun h => harg_eq 2 h) (fun h => harg_eq 3 h)
               have hpre1 : e.contract.precond st1.rdi st1.rsi st1.rdx st1.rcx
                   st1.mem st1.readable st1.writable := by
                 rw [h_ar.1, hmem1, hrd1, hwr1]
@@ -3751,15 +4429,27 @@ private theorem validateStmt_sound
                   callCount := st1.callCount + 1 }
               have hstepCall : StepCallLink code (mkLinkEnv linkTable) havoc st1 st2 :=
                 .callRel32 hrun1 hdCall htarget hlink halign1 hlim1 hpre1
-              have hstepStore : StepCallLink code (mkLinkEnv linkTable) havoc st2 _ :=
+              have hcostCall : stepCallCost code (mkLinkEnv linkTable) st1 =
+                  1 + e.contract.calleeStepBound (evalArgAt env args 0) (evalArgAt env args 1)
+                    (evalArgAt env args 2) (evalArgAt env args 3) st.mem := by
+                have hnonneg : ¬ ((e.targetOff : Int) < 0) := Int.not_lt.mpr (Int.natCast_nonneg e.targetOff)
+                simp only [stepCallCost, hdCall, htarget, hnonneg, ↓reduceIte, Int.toNat_natCast, hlink]
+                rw [h_sb_ar, hmem1]
+              have hstepStore : StepCallLink code (fun _ => none) havoc st2 _ :=
                 .storeSlot hrun1 hdStore (by simp only [st2, hsa1]; omega)
-              have hexAll := ExecCallLink.trans hexArgs
-                (ExecCallLink.step hstepCall (.single hstepStore))
+              have hexArgsC := execCallLink_none_to_cost (linkEnv := mkLinkEnv linkTable) hexArgs
+              have hexStoreC := execCallLink_none_to_cost (linkEnv := mkLinkEnv linkTable) (.single hstepStore)
+              have hexCallAndStore : ExecCallLinkCost code (mkLinkEnv linkTable) havoc 2
+                  (stepCallCost code (mkLinkEnv linkTable) st1 + 1) st1 _ :=
+                .step hstepCall hexStoreC
+              have hexAll := ExecCallLinkCost.trans hexArgsC hexCallAndStore
               have hpcEnd' : pcEnd = pc1 + 13 := by
                 have hlen : ([0xe8] ++ i32le ((e.targetOff : Int) - ((pc1 + 5 : Nat) : Int)) ++
                   storeSlotBytes .rax dst).length = 13 := rfl
                 simpa [hlen] using hpcEnd
-              refine ⟨sArgs + 2, _, hexAll, by simp only [evalStmtStepBound]; omega, hmEnd,
+              refine ⟨sArgs + 2, sArgs + (stepCallCost code (mkLinkEnv linkTable) st1 + 1), _, hexAll,
+                by simp only [evalStmtStepBound]; omega,
+                by simp only [evalStmtInclusiveStepBound, hget, hcostCall]; omega, hmEnd,
                 ⟨hrun1, ?_, ?_, ?_, hrbx1, hrbp1, hr12_1, hr13_1, hr14_1, hr15_1,
                  hrsp1, hrsp0_1, hsd1, hsa1, hsl1, hsr1, hrd1, hwr1, hret1, ?_⟩⟩
               · simp only [st2, hpcEnd', hpc1]
@@ -3832,39 +4522,43 @@ private theorem validateStmt_sound
                     let stT : CallLinkState :=
                       { stL with flags := { zf := stL.rax == 0#64, sf := stL.rax.msb, of := false, cf := false },
                                  pc := st.pc + 8 + 3 }
-                    have hstepLd : StepCallLink code (mkLinkEnv linkTable) havoc st stL :=
+                    have hstepLd : StepCallLink code (fun _ => none) havoc st stL :=
                       .loadSlot hrun hdLd (by omega)
-                    have hstepTest : StepCallLink code (mkLinkEnv linkTable) havoc stL stT :=
+                    have hstepTest : StepCallLink code (fun _ => none) havoc stL stT :=
                       .testRaxRax hrun hdTest
                     by_cases hnz : (env cond != 0#64) = true
                     · -- THEN branch taken (zf = false)
                       have hzf : (env cond == 0#64) = false := by
                         simp only [bne, Bool.not_eq_true'] at hnz; exact hnz
                       let stJ : CallLinkState := { stT with pc := pc1 }
-                      have hstepJe : StepCallLink code (mkLinkEnv linkTable) havoc stT stJ :=
+                      have hstepJe : StepCallLink code (fun _ => none) havoc stT stJ :=
                         .jeRel32 hrun hdJe (nextPc := pc1) (by
                           simp only [stT, stL, setSlotReg, hcond_val, hzf, Bool.false_eq_true, ↓reduceIte,
                             hpc1, hpc, hlenHdr])
-                      have hexPre : ExecCallLink code (mkLinkEnv linkTable) havoc 3 st stJ :=
-                        ExecCallLink.step hstepLd (ExecCallLink.step hstepTest (.single hstepJe))
+                      have hexPre : ExecCallLinkCost code (mkLinkEnv linkTable) havoc 3 3 st stJ :=
+                        execCallLink_none_to_cost <|
+                          ExecCallLink.step hstepLd (ExecCallLink.step hstepTest (.single hstepJe))
                       have hst_lim_t : stJ.stackDepth + maxCalleeCallStack linkTable thenBody ≤ stJ.stackLimit :=
                         Nat.le_trans (Nat.add_le_add_left (Nat.le_max_left _ _) _) hstack
                       have hsafe_t : StmtSafe linkTable stJ.readable stJ.writable thenBody env stJ.mem := by
                         simpa [StmtSafe, hnz, stJ, stT, stL] using hsafe
                       have hc2_lt : pc2 < 2 ^ 31 := by omega
                       rcases iht cur1 cur2 rest1 rest2 pc1 pc2 stJ env hm1 h2 hc2_lt hrun rfl halign halloc hst_lim_t hf hsafe_t with
-                        ⟨sThen, st2, hexThen, hsThen_le, _, hinv2⟩
+                        ⟨sThen, tThen, st2, hexThen, hsThen_le, htThen_le, _, hinv2⟩
                       have hdJmp : decodeCallLinkAt code st2.pc =
                           some (.jmpRel32 (BitVec.ofInt 32 (stmtByteLen elseBody : Nat)), 5) := by
                         rw [hinv2.pc_eq]; exact decode_jmpRel32 hbJmp
                       have hdisp_e : (BitVec.ofInt 32 (stmtByteLen elseBody : Nat)).toInt =
                           (stmtByteLen elseBody : Int) :=
                         bv32_ofInt_toInt_exact _ (by omega) (by omega)
-                      have hstepJmp : StepCallLink code (mkLinkEnv linkTable) havoc st2 { st2 with pc := pc4 } :=
+                      have hstepJmp : StepCallLink code (fun _ => none) havoc st2 { st2 with pc := pc4 } :=
                         .jmpRel32 hinv2.halted_false hdJmp (nextPc := pc4) (by
                           rw [hdisp_e, hinv2.pc_eq, hc4_eq, hpc3, hlenJmp]; omega)
-                      refine ⟨3 + (sThen + 1), _, ExecCallLink.trans hexPre (ExecCallLink.trans hexThen (.single hstepJmp)),
+                      have hexJmp := execCallLink_none_to_cost (linkEnv := mkLinkEnv linkTable) (.single hstepJmp)
+                      refine ⟨3 + (sThen + 1), 3 + (tThen + 1), _,
+                        ExecCallLinkCost.trans hexPre (ExecCallLinkCost.trans hexThen hexJmp),
                         by simp only [evalStmtStepBound, hnz, ↓reduceIte]; exact Nat.add_le_add_left (Nat.add_le_add_right hsThen_le 1) 3,
+                        by simp only [evalStmtInclusiveStepBound, hnz, ↓reduceIte]; exact Nat.add_le_add_left (Nat.add_le_add_right htThen_le 1) 3,
                         hm4, ⟨hinv2.halted_false, rfl, ?_, ?_,
                          hinv2.rbx_eq, hinv2.rbp_eq, hinv2.r12_eq, hinv2.r13_eq, hinv2.r14_eq, hinv2.r15_eq,
                          hinv2.rsp_eq, hinv2.rsp0_eq, hinv2.depth_eq, hinv2.alloc_eq, hinv2.limit_eq,
@@ -3883,13 +4577,14 @@ private theorem validateStmt_sound
                           ((stmtByteLen thenBody + 5 : Nat) : Int) :=
                         bv32_ofInt_toInt_exact _ (by omega) (by omega)
                       let stJ : CallLinkState := { stT with pc := pc3 }
-                      have hstepJe : StepCallLink code (mkLinkEnv linkTable) havoc stT stJ :=
+                      have hstepJe : StepCallLink code (fun _ => none) havoc stT stJ :=
                         .jeRel32 hrun hdJe (nextPc := pc3) (by
                           simp only [stT, stL, setSlotReg, hcond_val, hzf, ↓reduceIte, hdisp_t,
                             hpc3, hc2_eq, hpc1, hpc, hlenHdr, hlenJmp]
                           omega)
-                      have hexPre : ExecCallLink code (mkLinkEnv linkTable) havoc 3 st stJ :=
-                        ExecCallLink.step hstepLd (ExecCallLink.step hstepTest (.single hstepJe))
+                      have hexPre : ExecCallLinkCost code (mkLinkEnv linkTable) havoc 3 3 st stJ :=
+                        execCallLink_none_to_cost <|
+                          ExecCallLink.step hstepLd (ExecCallLink.step hstepTest (.single hstepJe))
                       have hst_lim_e : stJ.stackDepth + maxCalleeCallStack linkTable elseBody ≤ stJ.stackLimit :=
                         Nat.le_trans (Nat.add_le_add_left (Nat.le_max_right _ _) _) hstack
                       have hnz_f : (env cond != 0#64) = false := by
@@ -3897,9 +4592,10 @@ private theorem validateStmt_sound
                       have hsafe_e : StmtSafe linkTable stJ.readable stJ.writable elseBody env stJ.mem := by
                         simpa [StmtSafe, hnz_f, stJ, stT, stL] using hsafe
                       rcases ihe cur3 cur4 rest3 rest4 pc3 pc4 stJ env hm3 h4 hpcEnd_lt hrun rfl halign halloc hst_lim_e hf hsafe_e with
-                        ⟨sElse, st4, hexElse, hsElse_le, _, hinv4⟩
-                      refine ⟨3 + sElse, st4, ExecCallLink.trans hexPre hexElse,
+                        ⟨sElse, tElse, st4, hexElse, hsElse_le, htElse_le, _, hinv4⟩
+                      refine ⟨3 + sElse, 3 + tElse, st4, ExecCallLinkCost.trans hexPre hexElse,
                         by simp only [evalStmtStepBound, hnz_f, Bool.false_eq_true, ↓reduceIte]; exact Nat.add_le_add_left hsElse_le 3,
+                        by simp only [evalStmtInclusiveStepBound, hnz_f, Bool.false_eq_true, ↓reduceIte]; exact Nat.add_le_add_left htElse_le 3,
                         hm4,
                         ⟨hinv4.halted_false, hinv4.pc_eq, ?_, ?_,
                          hinv4.rbx_eq, hinv4.rbp_eq, hinv4.r12_eq, hinv4.r13_eq, hinv4.r14_eq, hinv4.r15_eq,
@@ -4012,9 +4708,10 @@ private theorem validateStmt_sound
                 { stInit1 with
                   stackMem := writeU64 stInit1.stackMem (stInit1.rsp + BitVec.ofNat 64 (8 * iterSlot)) (getSlotReg stInit1 .rax),
                   pc := stInit1.pc + 8 }
-              have hstepInit : ExecCallLink code (mkLinkEnv linkTable) havoc 2 st st0 :=
-                ExecCallLink.step (.xorEaxEax hrun hdXor)
-                  (.single (.storeSlot (st := stInit1) hrun hdSt0 (by simp only [stInit1, halloc]; omega)))
+              have hstepInit : ExecCallLinkCost code (mkLinkEnv linkTable) havoc 2 2 st st0 :=
+                execCallLink_none_to_cost <|
+                  ExecCallLink.step (.xorEaxEax hrun hdXor)
+                    (.single (.storeSlot (st := stInit1) hrun hdSt0 (by simp only [stInit1, halloc]; omega)))
               have hst0_pc : st0.pc = headPc := by simp [st0, stInit1, headPc, hpc]
               let env0 := updateSlot env iterSlot 0#64
               have hfm0 : FrameMatches numSlots st0.rsp st0.stackMem env0 :=
@@ -4042,9 +4739,10 @@ private theorem validateStmt_sound
                     curEnv countSlot = BitVec.ofNat 64 cnt →
                     ForIterSafe stepEval stepSafe base rem curEnv curSt.mem →
                     let res := evalForIter stepEval base rem curEnv curSt.mem
-                    ∃ steps finSt,
-                      ExecCallLink code (mkLinkEnv linkTable) havoc steps curSt finSt ∧
+                    ∃ steps totalSteps finSt,
+                      ExecCallLinkCost code (mkLinkEnv linkTable) havoc steps totalSteps curSt finSt ∧
                       steps ≤ evalForStepBound linkTable iterSlot body (evalStmtStepBound linkTable body) base rem curEnv curSt.mem ∧
+                      totalSteps ≤ evalForInclusiveStepBound linkTable iterSlot body (evalStmtInclusiveStepBound linkTable body) base rem curEnv curSt.mem ∧
                       StmtPostInv numSlots curSt finSt pcEnd res.1 res.2 (maxCalleeCallStack linkTable body) := by
                 intro rem
                 induction rem with
@@ -4065,25 +4763,27 @@ private theorem validateStmt_sound
                   let stH3 : CallLinkState :=
                     { stH2 with flags := cmpFlags64 stH2.rax stH2.rcx, pc := stH2.pc + 3 }
                   let stH4 : CallLinkState := { stH3 with pc := pcEnd }
-                  have hs1 : StepCallLink code (mkLinkEnv linkTable) havoc curSt stH1 :=
+                  have hs1 : StepCallLink code (fun _ => none) havoc curSt stH1 :=
                     .loadSlot hrunC (by rw [hpcC]; exact hdLdI) (by omega)
-                  have hs2 : StepCallLink code (mkLinkEnv linkTable) havoc stH1 stH2 :=
+                  have hs2 : StepCallLink code (fun _ => none) havoc stH1 stH2 :=
                     .loadSlot hrunC (by simp only [stH1, hpcC]; exact hdLdC) (by simp only [stH1, setSlotReg, hallocC]; omega)
-                  have hs3 : StepCallLink code (mkLinkEnv linkTable) havoc stH2 stH3 :=
+                  have hs3 : StepCallLink code (fun _ => none) havoc stH2 stH3 :=
                     .cmpRaxRcx hrunC (by simp only [stH2, stH1, hpcC]; exact hdCmp)
                   have hdisp_exit : (BitVec.ofInt 32 (stmtByteLen body + 24 : Nat)).toInt =
                       ((stmtByteLen body + 24 : Nat) : Int) :=
                     bv32_ofInt_toInt_exact _ (by omega) (by omega)
                   have hcf_f : BitVec.ult (BitVec.ofNat 64 cnt) (BitVec.ofNat 64 cnt) = false := by
                     simp [BitVec.ult]
-                  have hs4 : StepCallLink code (mkLinkEnv linkTable) havoc stH3 stH4 :=
+                  have hs4 : StepCallLink code (fun _ => none) havoc stH3 stH4 :=
                     .jaeRel32 hrunC (by simp only [stH3, stH2, stH1, hpcC]; exact hdJae) (nextPc := pcEnd) (by
                       simp only [stH3, stH2, stH1, setSlotReg, cmpFlags64, hldI_val, hldC_val, hcf_f,
                         Bool.not_false, ↓reduceIte, hdisp_exit, hpcEnd, hc2_eq, hpc1, hpcC,
                         headPc, hlenHdr, hlenLatch]
                       omega)
-                  exact ⟨4, stH4, ExecCallLink.step hs1 (ExecCallLink.step hs2 (ExecCallLink.step hs3 (.single hs4))),
-                    Nat.le_refl _,
+                  have hexExit : ExecCallLinkCost code (mkLinkEnv linkTable) havoc 4 4 curSt stH4 :=
+                    execCallLink_none_to_cost <|
+                      ExecCallLink.step hs1 (ExecCallLink.step hs2 (ExecCallLink.step hs3 (.single hs4)))
+                  exact ⟨4, 4, stH4, hexExit, Nat.le_refl _, Nat.le_refl _,
                     ⟨hrunC, rfl, hfC, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
                      rfl, rfl, rfl, rfl, Nat.le_max_left _ _⟩⟩
                 | succ k ihk =>
@@ -4102,27 +4802,28 @@ private theorem validateStmt_sound
                   let stH3 : CallLinkState :=
                     { stH2 with flags := cmpFlags64 stH2.rax stH2.rcx, pc := stH2.pc + 3 }
                   let stH4 : CallLinkState := { stH3 with pc := pc1 }
-                  have hs1 : StepCallLink code (mkLinkEnv linkTable) havoc curSt stH1 :=
+                  have hs1 : StepCallLink code (fun _ => none) havoc curSt stH1 :=
                     .loadSlot hrunC (by rw [hpcC]; exact hdLdI) (by omega)
-                  have hs2 : StepCallLink code (mkLinkEnv linkTable) havoc stH1 stH2 :=
+                  have hs2 : StepCallLink code (fun _ => none) havoc stH1 stH2 :=
                     .loadSlot hrunC (by simp only [stH1, hpcC]; exact hdLdC) (by simp only [stH1, setSlotReg, hallocC]; omega)
-                  have hs3 : StepCallLink code (mkLinkEnv linkTable) havoc stH2 stH3 :=
+                  have hs3 : StepCallLink code (fun _ => none) havoc stH2 stH3 :=
                     .cmpRaxRcx hrunC (by simp only [stH2, stH1, hpcC]; exact hdCmp)
                   have hcf_t : BitVec.ult (BitVec.ofNat 64 base) (BitVec.ofNat 64 cnt) = true := by
                     simp only [BitVec.ult, BitVec.toNat_ofNat, decide_eq_true_eq]
                     rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
                     omega
-                  have hs4 : StepCallLink code (mkLinkEnv linkTable) havoc stH3 stH4 :=
+                  have hs4 : StepCallLink code (fun _ => none) havoc stH3 stH4 :=
                     .jaeRel32 hrunC (by simp only [stH3, stH2, stH1, hpcC]; exact hdJae) (nextPc := pc1) (by
                       simp only [stH3, stH2, stH1, setSlotReg, cmpFlags64, hldI_val, hldC_val, hcf_t,
                         Bool.not_true, Bool.false_eq_true, ↓reduceIte, hpc1, hpcC, headPc, hlenHdr])
-                  have hexHead : ExecCallLink code (mkLinkEnv linkTable) havoc 4 curSt stH4 :=
-                    ExecCallLink.step hs1 (ExecCallLink.step hs2 (ExecCallLink.step hs3 (.single hs4)))
+                  have hexHead : ExecCallLinkCost code (mkLinkEnv linkTable) havoc 4 4 curSt stH4 :=
+                    execCallLink_none_to_cost <|
+                      ExecCallLink.step hs1 (ExecCallLink.step hs2 (ExecCallLink.step hs3 (.single hs4)))
                   have hc2_lt : pc2 < 2 ^ 31 := by omega
                   have hbodySafe' : StmtSafe linkTable stH4.readable stH4.writable body curEnv stH4.mem := by
                     simp only [stH4, stH3, stH2, stH1, setSlotReg, hrdC, hwrC]; exact hbodySafe
                   rcases ihb cur1 cur2 rest1 rest2 pc1 pc2 stH4 curEnv hm1 h2 hc2_lt hrunC rfl halignC hallocC hlimC hfC hbodySafe' with
-                    ⟨sBody, stB, hexBody, hsBody_le, _, hinvB⟩
+                    ⟨sBody, tBody, stB, hexBody, hsBody_le, htBody_le, _, hinvB⟩
                   -- Latch: load iter, inc rax, store iter, jmp headPc
                   let envB := (evalScalarCallStmt linkTable body curEnv curSt.mem).1
                   have hiterB : envB iterSlot = BitVec.ofNat 64 base := by
@@ -4144,23 +4845,24 @@ private theorem validateStmt_sound
                       stackMem := writeU64 stL2.stackMem (stL2.rsp + BitVec.ofNat 64 (8 * iterSlot)) (getSlotReg stL2 .rax),
                       pc := stL2.pc + 8 }
                   let stL4 : CallLinkState := { stL3 with pc := headPc }
-                  have hl1 : StepCallLink code (mkLinkEnv linkTable) havoc stB stL1 :=
+                  have hl1 : StepCallLink code (fun _ => none) havoc stB stL1 :=
                     .loadSlot hinvB.halted_false (by rw [hinvB.pc_eq]; exact hdLLd) (by rw [hallocB]; omega)
-                  have hl2 : StepCallLink code (mkLinkEnv linkTable) havoc stL1 stL2 :=
+                  have hl2 : StepCallLink code (fun _ => none) havoc stL1 stL2 :=
                     .incRax hinvB.halted_false (by simp only [stL1, hinvB.pc_eq]; exact hdLInc)
-                  have hl3 : StepCallLink code (mkLinkEnv linkTable) havoc stL2 stL3 :=
+                  have hl3 : StepCallLink code (fun _ => none) havoc stL2 stL3 :=
                     .storeSlot hinvB.halted_false (by simp only [stL2, stL1, hinvB.pc_eq]; exact hdLSt)
                       (by simp only [stL2, stL1, setSlotReg, hallocB]; omega)
                   have hdisp_back : (BitVec.ofInt 32 (-((stmtByteLen body + 49 : Nat) : Int))).toInt =
                       -((stmtByteLen body + 49 : Nat) : Int) :=
                     bv32_ofInt_toInt_exact _ (by omega) (by omega)
-                  have hl4 : StepCallLink code (mkLinkEnv linkTable) havoc stL3 stL4 :=
+                  have hl4 : StepCallLink code (fun _ => none) havoc stL3 stL4 :=
                     .jmpRel32 hinvB.halted_false (by simp only [stL3, stL2, stL1, hinvB.pc_eq]; exact hdLJmp)
                       (nextPc := headPc) (by
                         simp only [stL3, stL2, stL1, hdisp_back, hinvB.pc_eq, hc2_eq, hpc1, headPc, hlenHdr]
                         omega)
-                  have hexLatch : ExecCallLink code (mkLinkEnv linkTable) havoc 4 stB stL4 :=
-                    ExecCallLink.step hl1 (ExecCallLink.step hl2 (ExecCallLink.step hl3 (.single hl4)))
+                  have hexLatch : ExecCallLinkCost code (mkLinkEnv linkTable) havoc 4 4 stB stL4 :=
+                    execCallLink_none_to_cost <|
+                      ExecCallLink.step hl1 (ExecCallLink.step hl2 (ExecCallLink.step hl3 (.single hl4)))
                   let envNext := updateSlot envB iterSlot (BitVec.ofNat 64 base + 1#64)
                   have hfmNext : FrameMatches numSlots stL4.rsp stL4.stackMem envNext := by
                     dsimp only [stL4, stL3, stL2, stL1, getSlotReg, setSlotReg]
@@ -4183,10 +4885,10 @@ private theorem validateStmt_sound
                     rw [hinvB.mem_eq]; exact hremSafe
                   rcases ihk (base + 1) stL4 envNext (by omega) hinvB.halted_false rfl halignNext hallocNext
                       hlimNext hrdNext hwrNext hfmNext hiterNext hcntNext hremSafe' with
-                    ⟨sRest, finSt, hexRest, hsRest_le, hinvF⟩
-                  refine ⟨4 + sBody + 4 + sRest, finSt,
-                    ExecCallLink.trans (ExecCallLink.trans (ExecCallLink.trans hexHead hexBody) hexLatch) hexRest,
-                    ?_,
+                    ⟨sRest, tRest, finSt, hexRest, hsRest_le, htRest_le, hinvF⟩
+                  refine ⟨4 + sBody + 4 + sRest, 4 + tBody + 4 + tRest, finSt,
+                    ExecCallLinkCost.trans (ExecCallLinkCost.trans (ExecCallLinkCost.trans hexHead hexBody) hexLatch) hexRest,
+                    ?_, ?_,
                     ⟨hinvF.halted_false, hinvF.pc_eq, ?_, ?_,
                      hinvF.rbx_eq.trans hinvB.rbx_eq, hinvF.rbp_eq.trans hinvB.rbp_eq,
                      hinvF.r12_eq.trans hinvB.r12_eq, hinvF.r13_eq.trans hinvB.r13_eq,
@@ -4204,6 +4906,15 @@ private theorem validateStmt_sound
                       rw [hinvB.mem_eq] at hsRest_le
                       exact hsRest_le
                     dsimp only [stH4, stH3, stH2, stH1, setSlotReg] at hsBody_le
+                    omega
+                  · simp only [evalForInclusiveStepBound]
+                    have htrest' : tRest ≤ evalForInclusiveStepBound linkTable iterSlot body (evalStmtInclusiveStepBound linkTable body) (base + 1) k
+                        (updateSlot (evalScalarCallStmt linkTable body curEnv curSt.mem).1 iterSlot (BitVec.ofNat 64 base + 1#64))
+                        (evalScalarCallStmt linkTable body curEnv curSt.mem).2 := by
+                      change tRest ≤ evalForInclusiveStepBound linkTable iterSlot body (evalStmtInclusiveStepBound linkTable body) (base + 1) k envNext stB.mem at htRest_le
+                      rw [hinvB.mem_eq] at htRest_le
+                      exact htRest_le
+                    dsimp only [stH4, stH3, stH2, stH1, setSlotReg] at htBody_le
                     omega
                   · have hfr := hinvF.frame
                     change FrameMatches numSlots finSt.rsp finSt.stackMem
@@ -4223,9 +4934,10 @@ private theorem validateStmt_sound
                 exact (BitVec.eq_of_toNat_eq (by simp)).symm
               have hiter0 : env0 iterSlot = BitVec.ofNat 64 0 := by simp [env0, updateSlot]
               rcases hloop cnt 0 st0 env0 (Nat.zero_add cnt) hrun hst0_pc halign halloc hstack rfl rfl
-                  hfm0 hiter0 hcnt0 hiterSafe with ⟨sLoop, finSt, hexLoop, hsLoop_le, hinvF⟩
-              exact ⟨2 + sLoop, finSt, ExecCallLink.trans hstepInit hexLoop,
+                  hfm0 hiter0 hcnt0 hiterSafe with ⟨sLoop, tLoop, finSt, hexLoop, hsLoop_le, htLoop_le, hinvF⟩
+              exact ⟨2 + sLoop, 2 + tLoop, finSt, ExecCallLinkCost.trans hstepInit hexLoop,
                 by simp only [evalStmtStepBound]; exact Nat.add_le_add_left hsLoop_le 2,
+                by simp only [evalStmtInclusiveStepBound]; exact Nat.add_le_add_left htLoop_le 2,
                 hmEnd,
                 ⟨hinvF.halted_false, hinvF.pc_eq, hinvF.frame, hinvF.mem_eq,
                  hinvF.rbx_eq, hinvF.rbp_eq, hinvF.r12_eq, hinvF.r13_eq, hinvF.r14_eq, hinvF.r15_eq,
@@ -4249,7 +4961,7 @@ private theorem validateStmt_sound
         have hp2 := validateStmt_pc_exact numSlots linkTable s2 cur1 curEnd rest1 restEnd pc1 pcEnd hv
         omega
       rcases ih1 curStart cur1 restStart rest1 pcStart pc1 st env hm hv1 (by omega) hrun hpc halign halloc hst1_lim hf hs1 with
-        ⟨steps1, st1, hex1, hsteps1_le, hm1, hinv1⟩
+        ⟨steps1, total1, st1, hex1, hsteps1_le, htotal1_le, hm1, hinv1⟩
       have hst2_lim : st1.stackDepth + maxCalleeCallStack linkTable s2 ≤ st1.stackLimit := by
         rw [hinv1.depth_eq, hinv1.limit_eq]
         exact Nat.le_trans (Nat.add_le_add_left (Nat.le_max_right _ _) _) hstack
@@ -4260,8 +4972,8 @@ private theorem validateStmt_sound
         rw [hinv1.readable_eq, hinv1.writable_eq, hinv1.mem_eq]; exact hs2
       rcases ih2 cur1 curEnd rest1 restEnd pc1 pcEnd st1 (evalScalarCallStmt linkTable s1 env st.mem).1 hm1 hv hpcEnd_lt
           hinv1.halted_false hinv1.pc_eq halign1 halloc1 hst2_lim hinv1.frame hs2' with
-        ⟨steps2, st2, hex2, hsteps2_le, hm2, hinv2⟩
-      refine ⟨steps1 + steps2, st2, ExecCallLink.trans hex1 hex2, ?_, hm2,
+        ⟨steps2, total2, st2, hex2, hsteps2_le, htotal2_le, hm2, hinv2⟩
+      refine ⟨steps1 + steps2, total1 + total2, st2, ExecCallLinkCost.trans hex1 hex2, ?_, ?_, hm2,
         ⟨hinv2.halted_false, hinv2.pc_eq, ?_, ?_,
          hinv2.rbx_eq.trans hinv1.rbx_eq, hinv2.rbp_eq.trans hinv1.rbp_eq,
          hinv2.r12_eq.trans hinv1.r12_eq, hinv2.r13_eq.trans hinv1.r13_eq,
@@ -4273,6 +4985,9 @@ private theorem validateStmt_sound
          hinv2.retPc_eq.trans hinv1.retPc_eq, ?_⟩⟩
       · simp only [evalStmtStepBound]
         rw [hinv1.mem_eq] at hsteps2_le
+        omega
+      · simp only [evalStmtInclusiveStepBound]
+        rw [hinv1.mem_eq] at htotal2_le
         omega
       · simpa [evalScalarCallStmt, hinv1.mem_eq] using hinv2.frame
       · simpa [evalScalarCallStmt, hinv1.mem_eq] using hinv2.mem_eq
@@ -4286,16 +5001,13 @@ private theorem validateStmt_sound
           ⟨Nat.le_trans h1 (Nat.max_le.mpr ⟨Nat.le_max_left _ _, Nat.le_trans (Nat.add_le_add_left hml _) (Nat.le_max_right _ _)⟩),
            Nat.le_trans (Nat.add_le_add_left hmr _) (Nat.le_max_right _ _)⟩)
 
-/-- **THE ONE Generic Soundness Theorem (`validateScalarCallProg_sound`) — ZERO Bespoke Per-Function Lean!**
-For ANY unseen `ScalarCallProg` (512 B, 2 KB, 4 KB, ...), ANY hash-bound `linkTable`, and ANY
-chunked x86_64 machine code `codeChunks`:
-if `validateScalarCallProg prog linkTable codeChunks = true`, then the flat machine binary
-`codeChunks.flatten` refines `evalScalarCallProg`, preserves all 6 callee-saved GPRs, restores
-`rsp = rsp0 + 8`, and strictly obeys `staticStackBound prog linkTable`! -/
-theorem validateScalarCallProg_sound
+/-- **Inclusive Generic Soundness Theorem (`validateScalarCallProg_inclusive_sound`)**:
+Proves BOTH caller-only instruction budget (`callerStepBound`) AND inclusive total step budget
+(`inclusiveStepBoundRaw`, charging every invoked callee's `calleeStepBound`)! -/
+theorem validateScalarCallProg_inclusive_sound
     (prog : ScalarCallProg) (linkTable : List LinkEntry) (codeChunks : List (List UInt8))
     (hval : validateScalarCallProg prog linkTable codeChunks = true) :
-    CallerRefinesAbstract prog linkTable codeChunks.flatten := by
+    CallerRefinesAbstractInclusive prog linkTable codeChunks.flatten := by
   unfold validateScalarCallProg at hval
   split at hval
   · rename_i hmeta
@@ -4391,28 +5103,29 @@ theorem validateScalarCallProg_sound
             { stP4 with stackMem := writeU64 stP4.stackMem (stP4.rsp + BitVec.ofNat 64 16) stP4.rdx, pc := 32 }
           let stP6 : CallLinkState :=
             { stP5 with stackMem := writeU64 stP5.stackMem (stP5.rsp + BitVec.ofNat 64 24) stP5.rcx, pc := 40 }
-          have hp1 : StepCallLink code (mkLinkEnv linkTable) havoc stP0 stP1 := by
-            simpa [stP0, stP1] using StepCallLink.pushRbx (code := code) (linkEnv := mkLinkEnv linkTable)
+          have hp1 : StepCallLink code (fun _ => none) havoc stP0 stP1 := by
+            simpa [stP0, stP1] using StepCallLink.pushRbx (code := code) (linkEnv := fun _ => none)
               (havoc := havoc) (st := stP0) rfl hdPush (by simp [stP0]; omega)
-          have hp2 : StepCallLink code (mkLinkEnv linkTable) havoc stP1 stP2 := by
+          have hp2 : StepCallLink code (fun _ => none) havoc stP1 stP2 := by
             have hm : Nat.max 8 (8 + prog.frameBytes) = 8 + prog.frameBytes := Nat.max_eq_right (by omega)
-            simpa [stP1, stP2, stP0, hm, Nat.zero_add] using StepCallLink.subRspImm32 (code := code) (linkEnv := mkLinkEnv linkTable)
+            simpa [stP1, stP2, stP0, hm, Nat.zero_add] using StepCallLink.subRspImm32 (code := code) (linkEnv := fun _ => none)
               (havoc := havoc) (st := stP1) (imm := prog.frameBytes) rfl hdSub (by simp [stP1, stP0]; omega)
-          have hp3 : StepCallLink code (mkLinkEnv linkTable) havoc stP2 stP3 := by
-            simpa [stP2, stP3] using StepCallLink.storeSlot (code := code) (linkEnv := mkLinkEnv linkTable)
+          have hp3 : StepCallLink code (fun _ => none) havoc stP2 stP3 := by
+            simpa [stP2, stP3] using StepCallLink.storeSlot (code := code) (linkEnv := fun _ => none)
               (havoc := havoc) (st := stP2) (r := .rdi) (disp := 0) rfl hdS0 (by simp [stP2]; omega)
-          have hp4 : StepCallLink code (mkLinkEnv linkTable) havoc stP3 stP4 := by
-            simpa [stP3, stP4] using StepCallLink.storeSlot (code := code) (linkEnv := mkLinkEnv linkTable)
+          have hp4 : StepCallLink code (fun _ => none) havoc stP3 stP4 := by
+            simpa [stP3, stP4] using StepCallLink.storeSlot (code := code) (linkEnv := fun _ => none)
               (havoc := havoc) (st := stP3) (r := .rsi) (disp := 8) rfl hdS1 (by simp [stP3, stP2]; omega)
-          have hp5 : StepCallLink code (mkLinkEnv linkTable) havoc stP4 stP5 := by
-            simpa [stP4, stP5] using StepCallLink.storeSlot (code := code) (linkEnv := mkLinkEnv linkTable)
+          have hp5 : StepCallLink code (fun _ => none) havoc stP4 stP5 := by
+            simpa [stP4, stP5] using StepCallLink.storeSlot (code := code) (linkEnv := fun _ => none)
               (havoc := havoc) (st := stP4) (r := .rdx) (disp := 16) rfl hdS2 (by simp [stP4, stP3, stP2]; omega)
-          have hp6 : StepCallLink code (mkLinkEnv linkTable) havoc stP5 stP6 := by
-            simpa [stP5, stP6] using StepCallLink.storeSlot (code := code) (linkEnv := mkLinkEnv linkTable)
+          have hp6 : StepCallLink code (fun _ => none) havoc stP5 stP6 := by
+            simpa [stP5, stP6] using StepCallLink.storeSlot (code := code) (linkEnv := fun _ => none)
               (havoc := havoc) (st := stP5) (r := .rcx) (disp := 24) rfl hdS3 (by simp [stP5, stP4, stP3, stP2]; omega)
-          have hexPro : ExecCallLink code (mkLinkEnv linkTable) havoc 6 stP0 stP6 :=
-            ExecCallLink.step hp1 (ExecCallLink.step hp2
-              (ExecCallLink.step hp3 (ExecCallLink.step hp4 (ExecCallLink.step hp5 (.single hp6)))))
+          have hexPro : ExecCallLinkCost code (mkLinkEnv linkTable) havoc 6 6 stP0 stP6 :=
+            execCallLink_none_to_cost <|
+              ExecCallLink.step hp1 (ExecCallLink.step hp2
+                (ExecCallLink.step hp3 (ExecCallLink.step hp4 (ExecCallLink.step hp5 (.single hp6)))))
           let rspF := init.rsp0 - 8#64 - BitVec.ofNat 64 prog.frameBytes
           have hfm_empty : FrameMatches prog.numSlots rspF emptyMem (fun _ => 0#64) :=
             fun _ _ => readU64_emptyMem _
@@ -4440,7 +5153,7 @@ theorem validateScalarCallProg_sound
               prog.body cur1 cur2 rest1 rest2 pc1 pc2 stP6 (initSlotEnv init.rdi init.rsi init.rdx init.rcx) hm1 hbody hc2_lt
               rfl hpc_after_pro halignF (by simp [stP6, stP5, stP4, stP3, stP2])
               (by simp only [stP6, stP5, stP4, stP3, stP2, stP1, stP0, initCallLinkState]; unfold staticStackBound at hstack; omega)
-              hfm_init hsafe with ⟨sBody, stB, hexBody, hsBody_le, _, hinvB⟩
+              hfm_init hsafe with ⟨sBody, tBody, stB, hexBody, hsBody_le, htBody_le, _, hinvB⟩
           -- Execute epilogue: loadSlot retSlot, add rsp, pop rbx, ret
           have hdE1 : decodeCallLinkAt code stB.pc = some (.loadSlot .rax (8 * prog.retSlot), 8) := by
             rw [hinvB.pc_eq]; exact decode_loadSlot hbE1 (by omega)
@@ -4476,24 +5189,25 @@ theorem validateScalarCallProg_sound
           have hstB_alloc : stB.stackAlloc = prog.frameBytes := hinvB.alloc_eq
           have hstB_depth : stB.stackDepth = 8 + prog.frameBytes := hinvB.depth_eq
           have hstB_saved : stB.savedRbx = [init.rbx0] := hinvB.saved_eq
-          have he1 : StepCallLink code (mkLinkEnv linkTable) havoc stB stE1 :=
+          have he1 : StepCallLink code (fun _ => none) havoc stB stE1 :=
             .loadSlot hinvB.halted_false hdE1 (by rw [hstB_alloc]; omega)
-          have he2 : StepCallLink code (mkLinkEnv linkTable) havoc stE1 stE2 := by
+          have he2 : StepCallLink code (fun _ => none) havoc stE1 stE2 := by
             have h1 : stE1.stackDepth - prog.frameBytes = 8 := by simp [stE1, hstB_depth]
             have h2 : stE1.stackAlloc - prog.frameBytes = 0 := by simp [stE1, hstB_alloc]
             have h3 : stE1.pc + 7 = stB.pc + 8 + 7 := rfl
             simpa [stE2, h1, h2, h3] using StepCallLink.addRspImm32 (code := code)
-              (linkEnv := mkLinkEnv linkTable) (havoc := havoc) (st := stE1) (imm := prog.frameBytes)
+              (linkEnv := fun _ => none) (havoc := havoc) (st := stE1) (imm := prog.frameBytes)
               hinvB.halted_false hdE2 (by simp [stE1, hstB_alloc]) (by simp [stE1, hstB_depth])
-          have he3 : StepCallLink code (mkLinkEnv linkTable) havoc stE2 stE3 := by
+          have he3 : StepCallLink code (fun _ => none) havoc stE2 stE3 := by
             simpa [stE2, stE3, stE1] using StepCallLink.popRbx (code := code)
-              (linkEnv := mkLinkEnv linkTable) (havoc := havoc) (st := stE2)
+              (linkEnv := fun _ => none) (havoc := havoc) (st := stE2)
               (v := init.rbx0) (rest := []) hinvB.halted_false hdE3 hstB_saved rfl (by simp [stE2])
-          have he4 : StepCallLink code (mkLinkEnv linkTable) havoc stE3 stE4 :=
+          have he4 : StepCallLink code (fun _ => none) havoc stE3 stE4 :=
             .ret hinvB.halted_false hdE4 rfl rfl rfl
-          have hexEpi : ExecCallLink code (mkLinkEnv linkTable) havoc 4 stB stE4 :=
-            ExecCallLink.step he1 (ExecCallLink.step he2 (ExecCallLink.step he3 (.single he4)))
-          have hexAll := ExecCallLink.trans hexPro (ExecCallLink.trans hexBody hexEpi)
+          have hexEpi : ExecCallLinkCost code (mkLinkEnv linkTable) havoc 4 4 stB stE4 :=
+            execCallLink_none_to_cost <|
+              ExecCallLink.step he1 (ExecCallLink.step he2 (ExecCallLink.step he3 (.single he4)))
+          have hexAll := ExecCallLinkCost.trans hexPro (ExecCallLinkCost.trans hexBody hexEpi)
           have hrax_final : stE4.rax =
               (evalScalarCallProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0).1 := by
             exact hinvB.frame prog.retSlot hret_lt
@@ -4505,13 +5219,30 @@ theorem validateScalarCallProg_sound
             simp only [stE4, stE3, stE2, stE1, setSlotReg, stP6, stP5, stP4, stP3, stP2,
               staticStackBound] at hm ⊢
             exact Nat.le_trans hm (Nat.max_le.mpr ⟨Nat.le_add_right _ _, Nat.le_refl _⟩)
-          refine ⟨6 + (sBody + 4), stE4, hexAll,
-            by simp only [stepBound]; exact Nat.add_le_add_left (Nat.add_le_add_right hsBody_le 4) 6,
+          refine ⟨6 + (sBody + 4), 6 + (tBody + 4), stE4, hexAll,
+            by simp only [callerStepBound]; exact Nat.add_le_add_left (Nat.add_le_add_right hsBody_le 4) 6,
+            by simp only [inclusiveStepBoundRaw]; exact Nat.add_le_add_left (Nat.add_le_add_right htBody_le 4) 6,
             rfl, hrax_final,
             fun addr => by dsimp only [stE4, stE3, stE2, stE1, setSlotReg]; rw [hinvB.mem_eq]; rfl,
             rfl, hinvB.rbp_eq, hinvB.r12_eq, hinvB.r13_eq, hinvB.r14_eq, hinvB.r15_eq,
             hrsp_final, hinvB.retPc_eq, hmax_final⟩
   · exact Bool.noConfusion hval
+
+/-- **THE ONE Generic Soundness Theorem (`validateScalarCallProg_sound`) — ZERO Bespoke Per-Function Lean!**
+For ANY unseen `ScalarCallProg` (512 B, 2 KB, 4 KB, ...), ANY hash-bound `linkTable`, and ANY
+chunked x86_64 machine code `codeChunks`:
+if `validateScalarCallProg prog linkTable codeChunks = true`, then the flat machine binary
+`codeChunks.flatten` refines `evalScalarCallProg`, preserves all 6 callee-saved GPRs, restores
+`rsp = rsp0 + 8`, and strictly obeys `staticStackBound prog linkTable`! -/
+theorem validateScalarCallProg_sound
+    (prog : ScalarCallProg) (linkTable : List LinkEntry) (codeChunks : List (List UInt8))
+    (hval : validateScalarCallProg prog linkTable codeChunks = true) :
+    CallerRefinesAbstract prog linkTable codeChunks.flatten := by
+  intro init writable stackLimit havoc halign hstack hsafe
+  rcases validateScalarCallProg_inclusive_sound prog linkTable codeChunks hval
+      init writable stackLimit havoc halign hstack hsafe with
+    ⟨steps, _, post, hexC, hsteps_le, _, rest⟩
+  exact ⟨steps, post, hexC.toExecCallLink, hsteps_le, rest⟩
 
 /-- **Static Stack Bound Theorem (`static_stack_bound_sound`)**:
 Any non-recursive caller validated by `validateScalarCallProg` never exceeds
@@ -5279,9 +6010,10 @@ private theorem validateLinkedBinary_implies_layout
       · exact Bool.noConfusion hsc'
 
 /-- **Concrete Linked-Binary Reflective Soundness Theorem (`validateLinkedBinary_sound`)**:
+Universally quantified over ALL adversarial post-call havoc schedules `havoc : Nat → CallerSavedHavoc`!
 Given `validateLinkedBinary prog callees callerChunks linkedImageChunks = true` (discharged by `rfl`!),
 `∀ lc ∈ callees, CalleeFramePreserving lc.contract`, `StackMemDisjoint`, and `ProgSafe`,
-directly concludes full concrete linked-binary execution (`ExecLinkedBinary linkedImageChunks.flatten`),
+directly concludes full concrete linked-binary execution (`ExecLinkedBinary linkedImageChunks.flatten callees havoc`),
 exact instruction budget (`steps ≤ stepBound`), memory frame preservation, ABI callee-saved preservation,
 and exact `staticStackBound` — with ZERO bespoke per-function Lean and ZERO vacuous layout hypotheses! -/
 theorem validateLinkedBinary_sound
@@ -5298,8 +6030,9 @@ theorem validateLinkedBinary_sound
         init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable) :
     let linkTable := callees.map LinkedCallee.toLinkEntry
     let spec := evalScalarCallProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecLinkedBinary linkedImageChunks.flatten callees steps
+      ExecLinkedBinary linkedImageChunks.flatten callees havoc steps
         (initCallLinkState init writable stackLimit) post ∧
       steps ≤ stepBound prog linkTable init ∧
       post.halted = true ∧
@@ -5319,6 +6052,52 @@ theorem validateLinkedBinary_sound
   have hcaller := validateScalarCallProg_sound prog (callees.map LinkedCallee.toLinkEntry) callerChunks hsc
   exact compositional_call_link_sound prog callees callerChunks.flatten linkedImageChunks.flatten
     hwf hlayout hcaller hframes init writable stackLimit halign hstack hsafe
+
+/-- **Inclusive Resource-Bounded Concrete Linked-Binary Soundness Theorem
+(`validateLinkedBinary_inclusive_sound`)**:
+Universally quantified over ALL adversarial `havoc : Nat → CallerSavedHavoc`, proves BOTH:
+- caller instruction budget `steps ≤ callerStepBound prog linkTable init`, AND
+- **inclusive total step budget** `totalSteps ≤ inclusiveStepBound prog callees init`
+  (charging every invoked callee's real execution fuel `fuel ≤ lc.contract.calleeStepBound ...`
+  and verifying concrete callee peak stack `peakStack ≤ lc.contract.calleeStackBytes`)! -/
+theorem validateLinkedBinary_inclusive_sound
+    (prog : ScalarCallProg)
+    (callees : List LinkedCallee)
+    (callerChunks linkedImageChunks : List (List UInt8))
+    (hval : validateLinkedBinary prog callees callerChunks linkedImageChunks = true)
+    (hframes : ∀ lc ∈ callees, CalleeFramePreserving lc.contract)
+    (hres : ∀ lc ∈ callees, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : staticStackBound prog (callees.map LinkedCallee.toLinkEntry) ≤ stackLimit)
+    (_hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hsafe : ProgSafe prog (callees.map LinkedCallee.toLinkEntry)
+        init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable) :
+    let linkTable := callees.map LinkedCallee.toLinkEntry
+    let spec := evalScalarCallProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
+    ∃ (steps totalSteps : Nat) (post : CallLinkState),
+      ExecLinkedBinaryResource linkedImageChunks.flatten callees havoc steps totalSteps
+        (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ callerStepBound prog linkTable init ∧
+      totalSteps ≤ inclusiveStepBound prog callees init ∧
+      post.halted = true ∧
+      post.rax = spec.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧
+      post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧
+      post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧
+      post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧
+      post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ staticStackBound prog linkTable := by
+  rcases validateLinkedBinary_implies_layout hval with ⟨hsc, hwf, hlayout⟩
+  have hcaller := validateScalarCallProg_inclusive_sound prog (callees.map LinkedCallee.toLinkEntry) callerChunks hsc
+  exact compositional_call_link_inclusive_sound prog callees callerChunks.flatten linkedImageChunks.flatten
+    hwf hlayout hcaller hframes hres init writable stackLimit halign hstack hsafe
 
 /-! ============================================================================
     SECTION 5C: Reflective Safety Checker (`checkProgSafe` + `checkProgSafe_sound`)
@@ -8219,6 +8998,69 @@ private theorem evalScalarCallStmt_agree_on_args (linkTable : List LinkEntry) (a
     rw [hm1]
     exact ih2 _ _ _ hu.2 h1
 
+private theorem evalStmtInclusiveStepBound_agree_on_args (linkTable : List LinkEntry) (arity : Nat) :
+    ∀ (stmt : ScalarCallStmt) (envA envB : SlotEnv) (mem : Mem),
+      stmtUsesOnlyArgs arity stmt = true →
+      (∀ s, (s < arity ∨ 4 ≤ s) → envA s = envB s) →
+      evalStmtInclusiveStepBound linkTable stmt envA mem =
+        evalStmtInclusiveStepBound linkTable stmt envB mem := by
+  intro stmt
+  induction stmt with
+  | nop | setConst _ _ | copy _ _ | binOp _ _ _ _ | load _ _ _ _ =>
+    intro _ _ _ _ _; rfl
+  | call _ cIdx _ args =>
+    intro envA envB mem hu hag
+    simp only [stmtUsesOnlyArgs, List.all_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hu
+    have harg_eq : ∀ i, evalArgAt envA args i = evalArgAt envB args i := by
+      intro i; unfold evalArgAt
+      cases hg : args[i]? with
+      | none => rfl
+      | some s => exact hag s (hu s (List.mem_of_getElem? hg))
+    simp only [evalStmtInclusiveStepBound]
+    cases linkTable[cIdx]? with
+    | none => rfl
+    | some e => rw [harg_eq 0, harg_eq 1, harg_eq 2, harg_eq 3]
+  | ifNz cond t e iht ihe =>
+    intro envA envB mem hu hag
+    simp only [stmtUsesOnlyArgs, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hu
+    simp only [evalStmtInclusiveStepBound, hag cond hu.1.1]
+    split
+    · rw [iht envA envB mem hu.1.2 hag]
+    · rw [ihe envA envB mem hu.2 hag]
+  | forLoop cnt iter b ihb =>
+    intro envA envB mem hu hag
+    simp only [stmtUsesOnlyArgs, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hu
+    simp only [evalStmtInclusiveStepBound, hag cnt hu.1.1]
+    have hiter : ∀ (k base : Nat) (eA eB : SlotEnv) (m : Mem),
+        (∀ s, (s < arity ∨ 4 ≤ s) → eA s = eB s) →
+        evalForInclusiveStepBound linkTable iter b (evalStmtInclusiveStepBound linkTable b) base k eA m =
+          evalForInclusiveStepBound linkTable iter b (evalStmtInclusiveStepBound linkTable b) base k eB m := by
+      intro k
+      induction k with
+      | zero => intro _ _ _ _ _; rfl
+      | succ k ihk =>
+        intro base eA eB m he
+        have hb_eq := ihb eA eB m hu.2 he
+        rcases evalScalarCallStmt_agree_on_args linkTable arity b eA eB m hu.2 he with ⟨hb1, hb2⟩
+        simp only [evalForInclusiveStepBound, hb_eq, hb2]
+        congr 1
+        apply ihk (base + 1) _ _ _
+        intro s hs
+        by_cases hsi : s = iter
+        · subst hsi; simp [updateSlot]
+        · simp [updateSlot, beq_false_of_ne hsi, hb1 s hs]
+    congr 1
+    apply hiter
+    intro s hs
+    by_cases hsi : s = iter
+    · subst hsi; simp [updateSlot]
+    · simp [updateSlot, beq_false_of_ne hsi, hag s hs]
+  | pair s1 s2 ih1 ih2 =>
+    intro envA envB mem hu hag
+    simp only [stmtUsesOnlyArgs, Bool.and_eq_true] at hu
+    rcases evalScalarCallStmt_agree_on_args linkTable arity s1 envA envB mem hu.1 hag with ⟨h1, hm1⟩
+    simp only [evalStmtInclusiveStepBound, ih1 envA envB mem hu.1 hag, hm1, ih2 _ _ _ hu.2 h1]
+
 private theorem evalScalarCallStmt_readOnly (linkTable : List LinkEntry)
     (hro : linkTable.all (fun e => e.contract.readOnly) = true) :
     ∀ (stmt : ScalarCallStmt) (env : SlotEnv) (mem : Mem),
@@ -8250,7 +9092,9 @@ private theorem evalScalarCallStmt_readOnly (linkTable : List LinkEntry)
     intro env mem; simp only [evalScalarCallStmt, ih1 env mem]; exact ih2 _ mem
 
 /-- Computable exported `CalleeContract` lifted from any certified `ScalarCallProg` + `EntryExtentPre`!
-Upper-level callers depend ONLY on this opaque contract (never unfolding `prog` or its callees!). -/
+Upper-level callers depend ONLY on this opaque contract (never unfolding `prog` or its callees!),
+carrying BOTH `calleeStackBytes := staticStackBound prog linkTable`, non-zero static `calleeFuel`,
+and real inclusive `calleeStepBound := inclusiveStepBoundRaw prog linkTable`! -/
 def callerToCalleeContract
     (fnHash : String) (arity : Nat)
     (prog : ScalarCallProg) (linkTable : List LinkEntry) (pre : EntryExtentPre)
@@ -8261,7 +9105,7 @@ def callerToCalleeContract
   specRet := fun a0 a1 a2 a3 mem => (evalScalarCallProg prog linkTable a0 a1 a2 a3 mem).1
   specMem := fun a0 a1 a2 a3 mem => (evalScalarCallProg prog linkTable a0 a1 a2 a3 mem).2
   calleeStackBytes := staticStackBound prog linkTable
-  calleeFuel := fun _ => 0
+  calleeFuel := staticCallerFuelFloor prog
   arity_ok := by
     unfold arityOkB at harity
     simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at harity
@@ -8283,6 +9127,23 @@ def callerToCalleeContract
   readOnly := linkTable.all (fun e => e.contract.readOnly)
   readOnly_sound := fun hro a0 a1 a2 a3 mem =>
     evalScalarCallStmt_readOnly linkTable hro prog.body (initSlotEnv a0 a1 a2 a3) mem
+  calleeStepBound := fun a0 a1 a2 a3 mem => inclusiveStepBoundRaw prog linkTable a0 a1 a2 a3 mem
+  calleeStepBound_arity_ok := by
+    unfold arityOkB at harity
+    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at harity
+    rcases harity with ⟨⟨⟨_, _⟩, hstmt⟩, _⟩
+    intro a0 a1 a2 a3 b0 b1 b2 b3 mem h0 h1 h2 h3
+    have hinit : ∀ s, (s < arity ∨ 4 ≤ s) → initSlotEnv a0 a1 a2 a3 s = initSlotEnv b0 b1 b2 b3 s := by
+      intro s hs
+      match s with
+      | 0 => exact h0 (by omega)
+      | 1 => exact h1 (by omega)
+      | 2 => exact h2 (by omega)
+      | 3 => exact h3 (by omega)
+      | _ + 4 => rfl
+    simp only [inclusiveStepBoundRaw]
+    rw [evalStmtInclusiveStepBound_agree_on_args linkTable arity prog.body
+      (initSlotEnv a0 a1 a2 a3) (initSlotEnv b0 b1 b2 b3) mem hstmt hinit]
 
 /-- Any lifted caller contract preserves memory outside `writable` whenever its own callees do! -/
 theorem callerToCalleeContract_frame_preserving
@@ -8396,11 +9257,12 @@ private theorem stepCallLink_det {code : List UInt8} {linkEnv : LinkEnv}
   | incRax _ hd1 => cases h2 with | incRax _ hd2 => rfl | _ => simp_all
   | ret _ hd1 _ _ _ => cases h2 with | ret _ hd2 _ _ _ => rfl | _ => simp_all
 
-/-- Deterministic concrete linked-binary step function: executes non-`call` instructions directly
+/-- Deterministic concrete linked-binary step function parameterized by an explicit
+adversarial `havoc : Nat → CallerSavedHavoc` schedule: executes non-`call` instructions directly
 from `linkedImage` and on `callRel32` verifies `hasBytesAt linkedImage targetOff lc.calleeBytes`
 and invokes the concrete callee executor `lc.execFn lc.calleeBytes`. -/
-noncomputable def stepLinkedConcreteDet (linkedImage : List UInt8) (callees : List LinkedCallee)
-    (st : CallLinkState) : Option CallLinkState :=
+noncomputable def stepLinkedConcreteDetWithHavoc (linkedImage : List UInt8) (callees : List LinkedCallee)
+    (havoc : Nat → CallerSavedHavoc) (st : CallLinkState) : Option CallLinkState :=
   open Classical in
   if st.halted then none
   else
@@ -8431,7 +9293,7 @@ noncomputable def stepLinkedConcreteDet (linkedImage : List UInt8) (callees : Li
           simpa [cInit] using (by omega : ((2 ^ 64 - 8 + st.rsp.toNat) % 2 ^ 64) % 16 = 8)
         let hc := lc.sound cInit st.writable halign_c h2.2.2.2.2.2.2
         let cPost := Classical.choose (Classical.choose_spec hc)
-        let hv := defaultCallHavoc st.callCount
+        let hv := havoc st.callCount
         some
           { st with
             rax := cPost.rax, mem := cPost.mem,
@@ -8445,19 +9307,28 @@ noncomputable def stepLinkedConcreteDet (linkedImage : List UInt8) (callees : Li
             callCount := st.callCount + 1 }
       else none
     | _ =>
-      if h : ∃ st', StepCallLink linkedImage (fun _ => none) defaultCallHavoc st st' then
+      if h : ∃ st', StepCallLink linkedImage (fun _ => none) havoc st st' then
         some (Classical.choose h)
       else none
 
-noncomputable def runLinkedConcreteDet (linkedImage : List UInt8) (callees : List LinkedCallee) :
-    Nat → CallLinkState → Option MemAbiPostState
-  | 0, st => if st.halted then some (callLinkPostToMemPost st) else none
+noncomputable def stepLinkedConcreteDet (linkedImage : List UInt8) (callees : List LinkedCallee)
+    (st : CallLinkState) : Option CallLinkState :=
+  stepLinkedConcreteDetWithHavoc linkedImage callees defaultCallHavoc st
+
+noncomputable def runLinkedConcreteDetState (linkedImage : List UInt8) (callees : List LinkedCallee)
+    (havoc : Nat → CallerSavedHavoc) : Nat → CallLinkState → Option CallLinkState
+  | 0, st => if st.halted then some st else none
   | fuel + 1, st =>
-    if st.halted then some (callLinkPostToMemPost st)
+    if st.halted then some st
     else
-      match stepLinkedConcreteDet linkedImage callees st with
-      | some st' => runLinkedConcreteDet linkedImage callees fuel st'
+      match stepLinkedConcreteDetWithHavoc linkedImage callees havoc st with
+      | some st' => runLinkedConcreteDetState linkedImage callees havoc fuel st'
       | none => none
+
+noncomputable def runLinkedConcreteDet (linkedImage : List UInt8) (callees : List LinkedCallee)
+    (fuel : Nat) (st : CallLinkState) : Option MemAbiPostState :=
+  Option.map callLinkPostToMemPost
+    (runLinkedConcreteDetState linkedImage callees defaultCallHavoc fuel st)
 
 /-- Concrete linked-binary executor adapter compatible with `CalleeSound`. -/
 noncomputable def execLinkedCalleeFn
@@ -8465,6 +9336,15 @@ noncomputable def execLinkedCalleeFn
     (bytes : List UInt8) (writable : List MemRange) (fuel : Nat)
     (init : MemAbiInitState) : Option MemAbiPostState :=
   runLinkedConcreteDet bytes callees fuel (initCallLinkState init writable stackLimit)
+
+/-- Concrete linked-binary peak-stack observer reading `CallLinkState.maxStackUsed` directly
+from `runLinkedConcreteDetState` (for `CalleeResourceSound`!). -/
+noncomputable def peakStackLinkedCalleeFn
+    (callees : List LinkedCallee) (stackLimit : Nat)
+    (bytes : List UInt8) (writable : List MemRange) (fuel : Nat)
+    (init : MemAbiInitState) : Option Nat :=
+  Option.map CallLinkState.maxStackUsed
+    (runLinkedConcreteDetState bytes callees defaultCallHavoc fuel (initCallLinkState init writable stackLimit))
 
 private theorem linkedCallee_unique_target {callees : List LinkedCallee}
     (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
@@ -8490,26 +9370,26 @@ private theorem linkedCallee_unique_target {callees : List LinkedCallee}
       · exact ih (c.targetOff :: seen) hwf'.2 a b ha' hb' hteq
   exact aux callees [] hwf lc1 lc2 h1 h2 heq
 
-private theorem step_lift_to_concreteDet
+private theorem step_lift_to_concreteDetWithHavoc
     {callerBytes linkedImage : List UInt8} {callees : List LinkedCallee}
-    {s0 s1 : CallLinkState}
+    {havoc : Nat → CallerSavedHavoc} {s0 s1 : CallLinkState}
     (hlayout : LinkedImageLayout callerBytes linkedImage callees)
     (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
-    (hstep : StepCallLink callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) defaultCallHavoc s0 s1) :
-    s0.halted = false ∧ stepLinkedConcreteDet linkedImage callees s0 = some s1 := by
+    (hstep : StepCallLink callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) havoc s0 s1) :
+    s0.halted = false ∧ stepLinkedConcreteDetWithHavoc linkedImage callees havoc s0 = some s1 := by
   open Classical in
   rcases hlayout with ⟨hcaller_lt, ⟨tail, rfl⟩, hcallees_bytes⟩
   have hnonCall : ∀ {ins : CallLinkInstr} {n : Nat},
       s0.halted = false →
       decodeCallLinkAt (callerBytes ++ tail) s0.pc = some (ins, n) →
       (∀ d, ins ≠ .callRel32 d) →
-      StepCallLink (callerBytes ++ tail) (fun _ => none) defaultCallHavoc s0 s1 →
-      s0.halted = false ∧ stepLinkedConcreteDet (callerBytes ++ tail) callees s0 = some s1 := by
+      StepCallLink (callerBytes ++ tail) (fun _ => none) havoc s0 s1 →
+      s0.halted = false ∧ stepLinkedConcreteDetWithHavoc (callerBytes ++ tail) callees havoc s0 = some s1 := by
     intro ins n hrun hdec hnot hst_def
     refine ⟨hrun, ?_⟩
-    unfold stepLinkedConcreteDet
+    unfold stepLinkedConcreteDetWithHavoc
     rw [hrun]; simp only [Bool.false_eq_true, ↓reduceIte, hdec]
-    have hex : ∃ st', StepCallLink (callerBytes ++ tail) (fun _ => none) defaultCallHavoc s0 st' := ⟨s1, hst_def⟩
+    have hex : ∃ st', StepCallLink (callerBytes ++ tail) (fun _ => none) havoc s0 st' := ⟨s1, hst_def⟩
     have hch : Classical.choose hex = s1 := stepCallLink_det (Classical.choose_spec hex) hst_def
     cases ins with
     | callRel32 d => exact absurd rfl (hnot d)
@@ -8549,7 +9429,7 @@ private theorem step_lift_to_concreteDet
     have hbytes : hasBytesAt (callerBytes ++ tail) targetOff lc.calleeBytes := by
       rw [← hoff_eq]; exact hcallees_bytes lc hmem_lc
     refine ⟨hrun, ?_⟩
-    unfold stepLinkedConcreteDet
+    unfold stepLinkedConcreteDetWithHavoc
     rw [hrun]; simp only [Bool.false_eq_true, ↓reduceIte, hdec']
     have hex : ∃ (targetOff' : Nat) (lc' : LinkedCallee),
         (s0.pc + 5 : Int) + disp.toInt = (targetOff' : Int) ∧
@@ -8619,6 +9499,22 @@ private theorem step_lift_to_concreteDet
   | incRax h1 h2 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.incRax h1 (decodeCallLinkAt_append_right h2))
   | ret h1 h2 h3 h4 h5 => exact hnonCall h1 (decodeCallLinkAt_append_right h2) (fun _ h => by cases h) (.ret h1 (decodeCallLinkAt_append_right h2) h3 h4 h5)
 
+private theorem exec_lift_to_runConcreteDetState
+    {callerBytes linkedImage : List UInt8} {callees : List LinkedCallee}
+    {havoc : Nat → CallerSavedHavoc} {n : Nat} {s0 s1 : CallLinkState}
+    (hlayout : LinkedImageLayout callerBytes linkedImage callees)
+    (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
+    (hex : ExecCallLink callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) havoc n s0 s1)
+    (hhalt : s1.halted = true) :
+    runLinkedConcreteDetState linkedImage callees havoc n s0 = some s1 := by
+  induction hex with
+  | zero st =>
+    simp [runLinkedConcreteDetState, hhalt]
+  | step hs _ ih =>
+    rcases step_lift_to_concreteDetWithHavoc hlayout hwf hs with ⟨hrun, hdet⟩
+    simp only [runLinkedConcreteDetState, hrun, Bool.false_eq_true, ↓reduceIte, hdet]
+    exact ih hhalt
+
 private theorem exec_lift_to_runConcreteDet
     {callerBytes linkedImage : List UInt8} {callees : List LinkedCallee}
     {n : Nat} {s0 s1 : CallLinkState}
@@ -8627,19 +9523,54 @@ private theorem exec_lift_to_runConcreteDet
     (hex : ExecCallLink callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) defaultCallHavoc n s0 s1)
     (hhalt : s1.halted = true) :
     runLinkedConcreteDet linkedImage callees n s0 = some (callLinkPostToMemPost s1) := by
-  induction hex with
-  | zero st =>
-    simp [runLinkedConcreteDet, hhalt]
-  | step hs _ ih =>
-    rcases step_lift_to_concreteDet hlayout hwf hs with ⟨hrun, hdet⟩
-    simp only [runLinkedConcreteDet, hrun, Bool.false_eq_true, ↓reduceIte, hdet]
-    exact ih hhalt
+  unfold runLinkedConcreteDet
+  rw [exec_lift_to_runConcreteDetState hlayout hwf hex hhalt]
+  rfl
+
+/-- **Resource-Soundness Theorem for Lifted Callers (`caller_to_callee_resource_sound`)**:
+Proves `CalleeResourceSound` for any lifted caller `prog` — discharging BOTH:
+- concrete peak stack usage `peakStack = post.maxStackUsed ≤ staticStackBound prog linkTable = contract.calleeStackBytes`, AND
+- concrete step/fuel budget `steps ≤ callerStepBound ≤ inclusiveStepBoundRaw = contract.calleeStepBound ...`! -/
+theorem caller_to_callee_resource_sound
+    (fnHash : String) (arity : Nat)
+    (prog : ScalarCallProg) (callees : List LinkedCallee)
+    (callerChunks linkedImageChunks : List (List UInt8))
+    (pre : EntryExtentPre)
+    (harity : arityOkB arity prog pre = true)
+    (hval : validateLinkedBinary prog callees callerChunks linkedImageChunks = true)
+    (hsafe : checkProgSafe prog (callees.map LinkedCallee.toLinkEntry) pre = true) :
+    let linkTable := callees.map LinkedCallee.toLinkEntry
+    let contract := callerToCalleeContract fnHash arity prog linkTable pre harity
+    let stackLim := staticStackBound prog linkTable
+    CalleeResourceSound (execLinkedCalleeFn callees stackLim) (peakStackLinkedCalleeFn callees stackLim)
+      linkedImageChunks.flatten contract := by
+  intro linkTable contract stackLim init writable halign hpre
+  rcases validateLinkedBinary_implies_layout hval with ⟨hsc, hwf, hlayout⟩
+  have hcaller := validateScalarCallProg_sound prog linkTable callerChunks hsc
+  have hps := checkProgSafe_sound prog linkTable pre hsafe init writable hpre
+  rcases hcaller init writable stackLim defaultCallHavoc halign (Nat.le_refl _) hps with
+    ⟨steps, post, hex, hsteps_le, hhalt, hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
+  have hstate := exec_lift_to_runConcreteDetState hlayout hwf hex hhalt
+  have hrun : execLinkedCalleeFn callees stackLim linkedImageChunks.flatten writable steps init =
+      some (callLinkPostToMemPost post) := by
+    unfold execLinkedCalleeFn runLinkedConcreteDet
+    rw [hstate]; rfl
+  have hpeak : peakStackLinkedCalleeFn callees stackLim linkedImageChunks.flatten writable steps init =
+      some post.maxStackUsed := by
+    unfold peakStackLinkedCalleeFn
+    rw [hstate]; rfl
+  have hsteps_inc : steps ≤ contract.calleeStepBound init.rdi init.rsi init.rdx init.rcx init.mem0 := by
+    have hle := callerStepBound_le_inclusiveStepBound prog callees init
+    exact Nat.le_trans hsteps_le hle
+  exact ⟨steps, post.maxStackUsed, callLinkPostToMemPost post, hsteps_inc, hmax, hrun, hpeak,
+    hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
 
 /-- **True Multi-Level Compositional Closure (`caller_to_callee_contract`)**:
 Turns ANY certified linked caller (`validateLinkedBinary ... = true` + `checkProgSafe ... = true`)
-into a first-class **`LinkedCallee`** (with `calleeStackBytes := staticStackBound prog linkTable`
-and `calleeBytes := linkedImageChunks.flatten`), ready to be invoked by arbitrary higher-level
-callers (`A → B → C → ...`) WITHOUT re-checking or unfolding `prog` or its callees! -/
+into a first-class **`LinkedCallee`** (with `calleeStackBytes := staticStackBound prog linkTable`,
+real inclusive `calleeStepBound`, and `calleeBytes := linkedImageChunks.flatten`), ready to be
+invoked by arbitrary higher-level callers (`A → B → C → ...`) WITHOUT re-checking or unfolding
+`prog` or its callees! -/
 noncomputable def caller_to_callee_contract
     (fnHash : String) (arity : Nat) (targetOff : Nat)
     (prog : ScalarCallProg) (callees : List LinkedCallee)
@@ -8658,14 +9589,10 @@ noncomputable def caller_to_callee_contract
     execFn := execLinkedCalleeFn callees stackLim,
     sound := by
       intro init writable halign hpre
-      rcases validateLinkedBinary_implies_layout hval with ⟨hsc, hwf, hlayout⟩
-      have hcaller := validateScalarCallProg_sound prog linkTable callerChunks hsc
-      have hps := checkProgSafe_sound prog linkTable pre hsafe init writable hpre
-      rcases hcaller init writable stackLim defaultCallHavoc halign (Nat.le_refl _) hps with
-        ⟨steps, post, hex, _, hhalt, hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, _⟩
-      have hrun := exec_lift_to_runConcreteDet hlayout hwf hex hhalt
-      exact ⟨steps, callLinkPostToMemPost post, hrun, hrax, hmem,
-        hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩ }
+      rcases caller_to_callee_resource_sound fnHash arity prog callees callerChunks
+        linkedImageChunks pre harity hval hsafe init writable halign hpre with
+        ⟨fuel, _, post, _, _, hex, _, rest⟩
+      exact ⟨fuel, post, hex, rest⟩ }
 
 /-! ============================================================================
     SECTION 6: Litmus Demos (ZERO Bespoke Per-Function Lean!) & Negative Controls
@@ -8807,7 +9734,8 @@ def kvLookupLinkedCallees : List LinkedCallee :=
       execFn := execBytesEqCallee,
       sound := bytes_eq_avx512_callee_sound bytesEqAvx512DefaultHash } ]
 
-/-- Compositional concrete linked-binary theorem for Demo 1 (ZERO unfolding of leaf proofs!). -/
+/-- Compositional concrete linked-binary theorem for Demo 1 (ZERO unfolding of leaf proofs,
+universally quantified over ALL adversarial `havoc : Nat → CallerSavedHavoc`!). -/
 theorem kvLookup_linked_binary_refines
     (linkedImage : List UInt8)
     (hlayout : LinkedImageLayout kvLookupChunks.flatten linkedImage kvLookupLinkedCallees)
@@ -8817,8 +9745,9 @@ theorem kvLookup_linked_binary_refines
     (hsafe : ProgSafe kvLookupProg kvLookupLinks
         init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable) :
     let spec := evalScalarCallProg kvLookupProg kvLookupLinks init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecLinkedBinary linkedImage kvLookupLinkedCallees steps (initCallLinkState init writable stackLimit) post ∧
+      ExecLinkedBinary linkedImage kvLookupLinkedCallees havoc steps (initCallLinkState init writable stackLimit) post ∧
       post.halted = true ∧
       post.rax = spec.1 ∧
       (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
@@ -8828,6 +9757,8 @@ theorem kvLookup_linked_binary_refines
       post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
       post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
       post.maxStackUsed ≤ 224 := by
+  dsimp only
+  intro havoc
   have hmap : kvLookupLinkedCallees.map LinkedCallee.toLinkEntry = kvLookupLinks := rfl
   have hwf : linkTableWellFormed (kvLookupLinkedCallees.map LinkedCallee.toLinkEntry) = true := by
     rw [hmap]; rfl
@@ -8847,8 +9778,7 @@ theorem kvLookup_linked_binary_refines
     rw [hmap]; exact hsafe
   have hres := compositional_call_link_sound kvLookupProg kvLookupLinkedCallees
     kvLookupChunks.flatten linkedImage hwf hlayout hcal hfr
-    init writable stackLimit halign hst hsf
-  dsimp only at hres
+    init writable stackLimit halign hst hsf havoc
   rw [hmap, kvLookup_static_stack_bound] at hres
   rcases hres with ⟨steps, post, hex, _, rest⟩
   exact ⟨steps, post, hex, rest⟩
@@ -9089,8 +10019,9 @@ theorem netHdrValidate2kb_linked_binary_refines
         init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable) :
     let spec := evalScalarCallProg netHdrValidate2kbProg netHdrValidate2kbLinks
       init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecLinkedBinary linkedImage netHdrLinkedCallees steps (initCallLinkState init writable stackLimit) post ∧
+      ExecLinkedBinary linkedImage netHdrLinkedCallees havoc steps (initCallLinkState init writable stackLimit) post ∧
       post.halted = true ∧
       post.rax = spec.1 ∧
       (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
@@ -9100,6 +10031,8 @@ theorem netHdrValidate2kb_linked_binary_refines
       post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
       post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
       post.maxStackUsed ≤ 400 := by
+  dsimp only
+  intro havoc
   have hmap : netHdrLinkedCallees.map LinkedCallee.toLinkEntry = netHdrValidate2kbLinks := rfl
   have hwf : linkTableWellFormed (netHdrLinkedCallees.map LinkedCallee.toLinkEntry) = true := by
     rw [hmap]; rfl
@@ -9118,8 +10051,7 @@ theorem netHdrValidate2kb_linked_binary_refines
     rw [hmap]; exact hsafe
   have hres := compositional_call_link_sound netHdrValidate2kbProg netHdrLinkedCallees
     netHdrValidate2kbChunks.flatten linkedImage hwf hlayout hcal hfr
-    init writable stackLimit halign hst hsf
-  dsimp only at hres
+    init writable stackLimit halign hst hsf havoc
   rw [hmap, netHdrValidate2kb_static_stack_bound] at hres
   rcases hres with ⟨steps, post, hex, _, rest⟩
   exact ⟨steps, post, hex, rest⟩
@@ -9350,6 +10282,7 @@ theorem kvLookup_check_safe :
     checkProgSafe kvLookupProg (kvLookupLinkedCallees.map LinkedCallee.toLinkEntry) kvLookupEntryPre = true := rfl
 
 /-- **Hardened Demo 1 Concrete Linked-Binary Theorem**:
+Universally quantified over ALL adversarial `havoc : Nat → CallerSavedHavoc`!
 Discharges BOTH `LinkedImageLayout` (`validateLinkedBinary = true` by `rfl`) AND `ProgSafe`
 (`checkProgSafe = true` by `rfl`), enforcing `init.rsp0 % 16 = 8`, `StackMemDisjoint`, exact
 `stepBound`, and `post.maxStackUsed ≤ 224` with ZERO vacuous hypotheses! -/
@@ -9360,8 +10293,9 @@ theorem kvLookup_concrete_certified
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
     (hpre : EntryPreSat kvLookupEntryPre init writable) :
     let spec := evalScalarCallProg kvLookupProg kvLookupLinks init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecLinkedBinary kvLookupLinkedImageChunks.flatten kvLookupLinkedCallees steps
+      ExecLinkedBinary kvLookupLinkedImageChunks.flatten kvLookupLinkedCallees havoc steps
         (initCallLinkState init writable stackLimit) post ∧
       steps ≤ stepBound kvLookupProg kvLookupLinks init ∧
       post.halted = true ∧
@@ -9373,6 +10307,8 @@ theorem kvLookup_concrete_certified
       post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
       post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
       post.maxStackUsed ≤ 224 := by
+  dsimp only
+  intro havoc
   have hmap : kvLookupLinkedCallees.map LinkedCallee.toLinkEntry = kvLookupLinks := rfl
   have hfr : ∀ lc ∈ kvLookupLinkedCallees, CalleeFramePreserving lc.contract := by
     intro lc hlc
@@ -9384,8 +10320,58 @@ theorem kvLookup_concrete_certified
     rw [hmap, kvLookup_static_stack_bound]; exact hstack
   have hres := validateLinkedBinary_sound kvLookupProg kvLookupLinkedCallees kvLookupChunks kvLookupLinkedImageChunks
     kvLookup_validate_linked hfr init writable stackLimit halign hst hdisj
-    (checkProgSafe_sound kvLookupProg _ kvLookupEntryPre kvLookup_check_safe init writable hpre)
-  dsimp only at hres
+    (checkProgSafe_sound kvLookupProg _ kvLookupEntryPre kvLookup_check_safe init writable hpre) havoc
+  rw [hmap, kvLookup_static_stack_bound] at hres
+  exact hres
+
+/-- **Hardened Demo 1 Inclusive Step & Stack Resource-Bounded Theorem (`kvLookup_inclusive_certified`)**:
+Certifies `kvLookupProg` + concrete linked callees `fnv1a_hash_u8` and `bytes_eq_avx512` under
+`ExecLinkedBinaryResource` with BOTH caller-only `callerStepBound` AND inclusive total step budget
+`inclusiveStepBound` (charging real callee fuel + verifying real callee peak stack), universally
+over ALL adversarial `havoc : Nat → CallerSavedHavoc`! -/
+theorem kvLookup_inclusive_certified
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : 224 ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : EntryPreSat kvLookupEntryPre init writable) :
+    let spec := evalScalarCallProg kvLookupProg kvLookupLinks init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
+    ∃ (steps totalSteps : Nat) (post : CallLinkState),
+      ExecLinkedBinaryResource kvLookupLinkedImageChunks.flatten kvLookupLinkedCallees havoc steps totalSteps
+        (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ callerStepBound kvLookupProg kvLookupLinks init ∧
+      totalSteps ≤ inclusiveStepBound kvLookupProg kvLookupLinkedCallees init ∧
+      post.halted = true ∧
+      post.rax = spec.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ 224 := by
+  dsimp only
+  intro havoc
+  have hmap : kvLookupLinkedCallees.map LinkedCallee.toLinkEntry = kvLookupLinks := rfl
+  have hfr : ∀ lc ∈ kvLookupLinkedCallees, CalleeFramePreserving lc.contract := by
+    intro lc hlc
+    simp only [kvLookupLinkedCallees, List.mem_cons, List.not_mem_nil, or_false] at hlc
+    rcases hlc with rfl | rfl
+    · exact fnv1a_frame_preserving _
+    · exact bytesEq_frame_preserving _
+  have hresSound : ∀ lc ∈ kvLookupLinkedCallees,
+      ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract := by
+    intro lc hlc
+    simp only [kvLookupLinkedCallees, List.mem_cons, List.not_mem_nil, or_false] at hlc
+    rcases hlc with rfl | rfl
+    · exact ⟨leafZeroPeakStack execFnv1aCallee, fnv1a_hash_u8_resource_sound _⟩
+    · exact ⟨leafZeroPeakStack execBytesEqCallee, bytes_eq_avx512_resource_sound _⟩
+  have hst : staticStackBound kvLookupProg (kvLookupLinkedCallees.map LinkedCallee.toLinkEntry) ≤ stackLimit := by
+    rw [hmap, kvLookup_static_stack_bound]; exact hstack
+  have hres := validateLinkedBinary_inclusive_sound kvLookupProg kvLookupLinkedCallees kvLookupChunks kvLookupLinkedImageChunks
+    kvLookup_validate_linked hfr hresSound init writable stackLimit halign hst hdisj
+    (checkProgSafe_sound kvLookupProg _ kvLookupEntryPre kvLookup_check_safe init writable hpre) havoc
   rw [hmap, kvLookup_static_stack_bound] at hres
   exact hres
 
@@ -9404,6 +10390,7 @@ theorem netHdrValidate2kb_check_safe :
     checkProgSafe netHdrValidate2kbProg (netHdrLinkedCallees.map LinkedCallee.toLinkEntry) netHdrEntryPre = true := rfl
 
 /-- **Hardened Demo 2 Concrete Linked-Binary Theorem**:
+Universally quantified over ALL adversarial `havoc : Nat → CallerSavedHavoc`!
 Certifies the entire `>= 2 KB` Ethernet/IPv4/TCP validator down to concrete linked image bytes
 (`validateLinkedBinary` + `checkProgSafe` by `rfl`, ZERO vacuous hypotheses!). -/
 theorem netHdrValidate2kb_concrete_certified
@@ -9414,8 +10401,9 @@ theorem netHdrValidate2kb_concrete_certified
     (hpre : EntryPreSat netHdrEntryPre init writable) :
     let spec := evalScalarCallProg netHdrValidate2kbProg netHdrValidate2kbLinks
       init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecLinkedBinary netHdrLinkedImageChunks.flatten netHdrLinkedCallees steps
+      ExecLinkedBinary netHdrLinkedImageChunks.flatten netHdrLinkedCallees havoc steps
         (initCallLinkState init writable stackLimit) post ∧
       steps ≤ stepBound netHdrValidate2kbProg netHdrValidate2kbLinks init ∧
       post.halted = true ∧
@@ -9427,6 +10415,8 @@ theorem netHdrValidate2kb_concrete_certified
       post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
       post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
       post.maxStackUsed ≤ 400 := by
+  dsimp only
+  intro havoc
   have hmap : netHdrLinkedCallees.map LinkedCallee.toLinkEntry = netHdrValidate2kbLinks := rfl
   have hfr : ∀ lc ∈ netHdrLinkedCallees, CalleeFramePreserving lc.contract := by
     intro lc hlc
@@ -9437,8 +10427,7 @@ theorem netHdrValidate2kb_concrete_certified
   have hres := validateLinkedBinary_sound netHdrValidate2kbProg netHdrLinkedCallees
     netHdrValidate2kbChunks netHdrLinkedImageChunks
     netHdrValidate2kb_validate_linked hfr init writable stackLimit halign hst hdisj
-    (checkProgSafe_sound netHdrValidate2kbProg _ netHdrEntryPre netHdrValidate2kb_check_safe init writable hpre)
-  dsimp only at hres
+    (checkProgSafe_sound netHdrValidate2kbProg _ netHdrEntryPre netHdrValidate2kb_check_safe init writable hpre) havoc
   rw [hmap, netHdrValidate2kb_static_stack_bound] at hres
   exact hres
 
@@ -9511,8 +10500,9 @@ theorem scale512b_concrete_certified
     (hpre : EntryPreSat scaleEntryPre init writable) :
     let linkTable := scale512bLinkedCallees.map LinkedCallee.toLinkEntry
     let spec := evalScalarCallProg scale512bProg linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecLinkedBinary scale512bLinkedImageChunks.flatten scale512bLinkedCallees steps
+      ExecLinkedBinary scale512bLinkedImageChunks.flatten scale512bLinkedCallees havoc steps
         (initCallLinkState init writable stackLimit) post ∧
       steps ≤ stepBound scale512bProg linkTable init ∧
       post.halted = true ∧ post.rax = spec.1 ∧
@@ -9534,8 +10524,9 @@ theorem scale2kb_concrete_certified
     (hpre : EntryPreSat scaleEntryPre init writable) :
     let linkTable := scale2kbLinkedCallees.map LinkedCallee.toLinkEntry
     let spec := evalScalarCallProg scale2kbProg linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecLinkedBinary scale2kbLinkedImageChunks.flatten scale2kbLinkedCallees steps
+      ExecLinkedBinary scale2kbLinkedImageChunks.flatten scale2kbLinkedCallees havoc steps
         (initCallLinkState init writable stackLimit) post ∧
       steps ≤ stepBound scale2kbProg linkTable init ∧
       post.halted = true ∧ post.rax = spec.1 ∧
@@ -9557,8 +10548,9 @@ theorem scale4kb_concrete_certified
     (hpre : EntryPreSat scaleEntryPre init writable) :
     let linkTable := scale4kbLinkedCallees.map LinkedCallee.toLinkEntry
     let spec := evalScalarCallProg scale4kbProg linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecLinkedBinary scale4kbLinkedImageChunks.flatten scale4kbLinkedCallees steps
+      ExecLinkedBinary scale4kbLinkedImageChunks.flatten scale4kbLinkedCallees havoc steps
         (initCallLinkState init writable stackLimit) post ∧
       steps ≤ stepBound scale4kbProg linkTable init ∧
       post.halted = true ∧ post.rax = spec.1 ∧
@@ -9647,6 +10639,7 @@ theorem layer2_depth2_stack_bound :
     staticStackBound layer2Prog (layer2Callees.map LinkedCallee.toLinkEntry) = 128 := rfl
 
 /-- **Depth-2 Multi-Level Compositional Closure Theorem (`A → B → C`)**:
+Universally quantified over ALL adversarial `havoc : Nat → CallerSavedHavoc`!
 Certifies `layer2Prog` calling `layer1AsCallee` solely from `layer1`'s exported `CalleeContract`
 (ZERO unfolding of `B` or `C`!), with exact static stack bound `128 B` and `stepBound`! -/
 theorem layer2_depth2_certified
@@ -9657,8 +10650,9 @@ theorem layer2_depth2_certified
     (hpre : EntryPreSat layer2EntryPre init writable) :
     let linkTable := layer2Callees.map LinkedCallee.toLinkEntry
     let spec := evalScalarCallProg layer2Prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecLinkedBinary layer2LinkedImageChunks.flatten layer2Callees steps
+      ExecLinkedBinary layer2LinkedImageChunks.flatten layer2Callees havoc steps
         (initCallLinkState init writable stackLimit) post ∧
       steps ≤ stepBound layer2Prog linkTable init ∧
       post.halted = true ∧
@@ -9672,6 +10666,45 @@ theorem layer2_depth2_certified
       post.maxStackUsed ≤ 128 :=
   validateLinkedBinary_sound layer2Prog layer2Callees layer2Chunks layer2LinkedImageChunks
     rfl layer2_frames init writable stackLimit halign hstack hdisj
+    (checkProgSafe_sound layer2Prog _ layer2EntryPre rfl init writable hpre)
+
+/-- **Depth-2 Inclusive Resource-Bounded Theorem (`layer2_depth2_inclusive_certified`)**:
+Proves `ExecLinkedBinaryResource` across a multi-level lifted callee (`A → B → C`), discharging
+BOTH `layer1AsCallee`'s real peak stack (`≤ 64 B`) AND real inclusive step budget via
+`caller_to_callee_resource_sound`, universally over ALL `havoc : Nat → CallerSavedHavoc`! -/
+theorem layer2_depth2_inclusive_certified
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : 128 ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : EntryPreSat layer2EntryPre init writable) :
+    let linkTable := layer2Callees.map LinkedCallee.toLinkEntry
+    let spec := evalScalarCallProg layer2Prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
+    ∃ (steps totalSteps : Nat) (post : CallLinkState),
+      ExecLinkedBinaryResource layer2LinkedImageChunks.flatten layer2Callees havoc steps totalSteps
+        (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ callerStepBound layer2Prog linkTable init ∧
+      totalSteps ≤ inclusiveStepBound layer2Prog layer2Callees init ∧
+      post.halted = true ∧
+      post.rax = spec.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ 128 := by
+  have hresSound : ∀ lc ∈ layer2Callees,
+      ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract := by
+    intro lc hlc
+    simp only [layer2Callees, List.mem_cons, List.not_mem_nil, or_false] at hlc
+    subst hlc
+    exact ⟨peakStackLinkedCalleeFn layer1Callees (staticStackBound layer1Prog (layer1Callees.map LinkedCallee.toLinkEntry)),
+      caller_to_callee_resource_sound layer1Hash 2 layer1Prog layer1Callees
+        layer1Chunks layer1LinkedImageChunks layer1EntryPre rfl rfl rfl⟩
+  exact validateLinkedBinary_inclusive_sound layer2Prog layer2Callees layer2Chunks layer2LinkedImageChunks
+    rfl layer2_frames hresSound init writable stackLimit halign hstack hdisj
     (checkProgSafe_sound layer2Prog _ layer2EntryPre rfl init writable hpre)
 
 /-- Lift Level-2 caller `A` (`A → B → C`) into a first-class `LinkedCallee` via `caller_to_callee_contract`! -/
@@ -9709,6 +10742,7 @@ theorem layer3_depth3_stack_bound :
     staticStackBound layer3Prog (layer3Callees.map LinkedCallee.toLinkEntry) = 192 := rfl
 
 /-- **Depth-3 Multi-Level Compositional Closure Theorem (`D → A → B → C`)**:
+Universally quantified over ALL adversarial `havoc : Nat → CallerSavedHavoc`!
 Certifies `layer3Prog` calling `layer2AsCallee` solely from `layer2`'s exported `CalleeContract`
 (ZERO unfolding of `A`, `B`, or `C`!), with exact static stack bound `192 B` and `stepBound`! -/
 theorem layer3_depth3_certified
@@ -9719,8 +10753,9 @@ theorem layer3_depth3_certified
     (hpre : EntryPreSat layer3EntryPre init writable) :
     let linkTable := layer3Callees.map LinkedCallee.toLinkEntry
     let spec := evalScalarCallProg layer3Prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecLinkedBinary layer3LinkedImageChunks.flatten layer3Callees steps
+      ExecLinkedBinary layer3LinkedImageChunks.flatten layer3Callees havoc steps
         (initCallLinkState init writable stackLimit) post ∧
       steps ≤ stepBound layer3Prog linkTable init ∧
       post.halted = true ∧

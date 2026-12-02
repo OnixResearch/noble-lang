@@ -45,8 +45,8 @@ namespace X86_64CheckEnvSem
     SECTION 1: ISA Profiles, Capability Bitmasks & Hardware Specification
     ============================================================================ -/
 
-/-- Canonical 9-bit capability request masks accepted by `noble_check_env_x86` and
-`noble_check_isa_profile_mask_x86`. Any bit `>= 9` fails closed (returns `0`). -/
+/-- Canonical 10-bit capability request masks accepted by `noble_check_env_x86` and
+`noble_check_isa_profile_mask_x86`. Any bit `>= 10` fails closed (returns `0`). -/
 def REQ_OSXSAVE  : BitVec 64 := 0x001#64  -- leaf 1 ECX bit 27
 def REQ_AVX      : BitVec 64 := 0x002#64  -- leaf 1 ECX bit 28
 def REQ_AVX2     : BitVec 64 := 0x004#64  -- leaf 7 subleaf 0 EBX bit 5
@@ -56,12 +56,13 @@ def REQ_AVX512F  : BitVec 64 := 0x020#64  -- leaf 7 subleaf 0 EBX bit 16
 def REQ_AVX512BW : BitVec 64 := 0x040#64  -- leaf 7 subleaf 0 EBX bit 30
 def REQ_XCR0_YMM : BitVec 64 := 0x080#64  -- (XCR0 & 0x06) == 0x06 (XMM + YMM)
 def REQ_XCR0_ZMM : BitVec 64 := 0x100#64  -- (XCR0 & 0xe6) == 0xe6 (XMM + YMM + opmask + ZMM)
+def REQ_POPCNT   : BitVec 64 := 0x200#64  -- leaf 1 ECX bit 23 (0x00800000; required by k1_avx2_lut popcnt)
 
 /-- Profile masks matching Noble PCC target profiles (`baseline_x86_64`, `avx2_ymm_xcr0`,
 `avx512_zmm_xcr0`). -/
 def PROFILE_BASELINE : BitVec 64 := 0x000#64
-def PROFILE_AVX2     : BitVec 64 := 0x087#64  -- OSXSAVE | AVX | AVX2 | XCR0_YMM
-def PROFILE_AVX512   : BitVec 64 := 0x1ff#64  -- OSXSAVE | AVX | AVX2 | BMI1 | BMI2 | AVX512F | AVX512BW | XCR0_YMM | XCR0_ZMM
+def PROFILE_AVX2     : BitVec 64 := 0x287#64  -- OSXSAVE | AVX | AVX2 | XCR0_YMM | POPCNT
+def PROFILE_AVX512   : BitVec 64 := 0x3ff#64  -- OSXSAVE | AVX | AVX2 | BMI1 | BMI2 | AVX512F | AVX512BW | XCR0_YMM | XCR0_ZMM | POPCNT
 
 /-- Target ISA profiles used by `noble-pcc` / NSSA-1.6 verified late-binding (`InstallOK`). -/
 inductive IsaProfile where
@@ -114,17 +115,19 @@ def CpuHwEnv.hasOsxsave (hw : CpuHwEnv) : Bool :=
 def CpuHwEnv.effectiveXcr0Lo (hw : CpuHwEnv) : BitVec 32 :=
   if hw.hasOsxsave then hw.xcr0Lo else 0#32
 
-/-- Pure specification of AVX2 + YMM XCR0 architectural eligibility from `(leaf1Ecx, leaf7Ebx, xcr0)`. -/
+/-- Pure specification of AVX2 + POPCNT + YMM XCR0 architectural eligibility from `(leaf1Ecx, leaf7Ebx, xcr0)`. -/
 def avx2Eligible (leaf1Ecx leaf7Ebx xcr0 : BitVec 32) : Prop :=
   bit32 leaf1Ecx 27 = true ∧
   bit32 leaf1Ecx 28 = true ∧
+  bit32 leaf1Ecx 23 = true ∧
   bit32 leaf7Ebx 5 = true ∧
   (xcr0 &&& 0x6#32) = 0x6#32
 
-/-- Pure specification of AVX-512 (F + BW + BMI1/2 + AVX2 + ZMM/opmask XCR0) eligibility. -/
+/-- Pure specification of AVX-512 (F + BW + BMI1/2 + AVX2 + POPCNT + ZMM/opmask XCR0) eligibility. -/
 def avx512Eligible (leaf1Ecx leaf7Ebx xcr0 : BitVec 32) : Prop :=
   bit32 leaf1Ecx 27 = true ∧
   bit32 leaf1Ecx 28 = true ∧
+  bit32 leaf1Ecx 23 = true ∧
   bit32 leaf7Ebx 5 = true ∧
   bit32 leaf7Ebx 3 = true ∧
   bit32 leaf7Ebx 8 = true ∧
@@ -144,7 +147,7 @@ def InstallOK (hw : CpuHwEnv) : IsaProfile → Prop
       hw.maxBasicLeaf.toNat ≥ 7 ∧
       avx512Eligible hw.leaf1Ecx hw.leaf7Ebx hw.xcr0Lo
 
-/-- Pure 9-bit availability mask derived from `(leaf1Ecx, leaf7Ebx, xcr0)`. -/
+/-- Pure 10-bit availability mask derived from `(leaf1Ecx, leaf7Ebx, xcr0)`. -/
 def availMask32 (leaf1Ecx leaf7Ebx xcr0 : BitVec 32) : BitVec 32 :=
   let b0 := (leaf1Ecx >>> 27) &&& 1#32
   let b1 := ((leaf1Ecx >>> 28) &&& 1#32) <<< 1
@@ -153,9 +156,10 @@ def availMask32 (leaf1Ecx leaf7Ebx xcr0 : BitVec 32) : BitVec 32 :=
   let b4 := ((leaf7Ebx >>> 8) &&& 1#32) <<< 4
   let b5 := ((leaf7Ebx >>> 16) &&& 1#32) <<< 5
   let b6 := ((leaf7Ebx >>> 30) &&& 1#32) <<< 6
+  let b9 := ((leaf1Ecx >>> 23) &&& 1#32) <<< 9
   let b7 := if (xcr0 &&& 0x6#32) == 0x6#32 then 0x80#32 else 0#32
   let b8 := if (xcr0 &&& 0xe6#32) == 0xe6#32 then 0x100#32 else 0#32
-  ((((((((0#32 ||| b0) ||| b1) ||| b2) ||| b3) ||| b4) ||| b5) ||| b6) ||| b7) ||| b8
+  (((((((((0#32 ||| b0) ||| b1) ||| b2) ||| b3) ||| b4) ||| b5) ||| b6) ||| b9) ||| b7) ||| b8
 
 /-- Pure specification of `check_isa_profile_mask(req_mask, leaf1_ecx, leaf7_ebx, xcr0)`. -/
 def checkIsaProfileMaskSpec (req : BitVec 64) (leaf1Ecx leaf7Ebx xcr0 : BitVec 32) : BitVec 64 :=
@@ -603,11 +607,12 @@ def sharedMaskChunkA : List UInt8 := [
   0x44, 0x89, 0xd1,  0xc1, 0xe9, 0x03,  0x83, 0xe1, 0x01,  0xc1, 0xe1, 0x03,  0x09, 0xc8
 ]
 
-/-- Shared 42-byte chunk B: extract BMI2, AVX512F, AVX512BW bits. -/
+/-- Shared 56-byte chunk B: extract BMI2, AVX512F, AVX512BW, and POPCNT (leaf 1 ECX bit 23 -> bit 9) bits. -/
 def sharedMaskChunkB : List UInt8 := [
   0x44, 0x89, 0xd1,  0xc1, 0xe9, 0x08,  0x83, 0xe1, 0x01,  0xc1, 0xe1, 0x04,  0x09, 0xc8,
   0x44, 0x89, 0xd1,  0xc1, 0xe9, 0x10,  0x83, 0xe1, 0x01,  0xc1, 0xe1, 0x05,  0x09, 0xc8,
-  0x44, 0x89, 0xd1,  0xc1, 0xe9, 0x1e,  0x83, 0xe1, 0x01,  0xc1, 0xe1, 0x06,  0x09, 0xc8
+  0x44, 0x89, 0xd1,  0xc1, 0xe9, 0x1e,  0x83, 0xe1, 0x01,  0xc1, 0xe1, 0x06,  0x09, 0xc8,
+  0x44, 0x89, 0xc9,  0xc1, 0xe9, 0x17,  0x83, 0xe1, 0x01,  0xc1, 0xe1, 0x09,  0x09, 0xc8
 ]
 
 /-- Shared 38-byte chunk C: check `XCR0_YMM (0x06)` and `XCR0_ZMM (0xe6)`. -/
@@ -665,29 +670,29 @@ def envEpilogueBytes : List UInt8 := [
   0xc3
 ]
 
-/-- Exact 160-byte PIC x86_64 machine code for `noble_check_isa_profile_mask_x86`. -/
+/-- Exact 174-byte PIC x86_64 machine code for `noble_check_isa_profile_mask_x86`. -/
 def nobleCheckIsaProfileMaskBytes : List UInt8 :=
   maskPrologueBytes ++ (sharedMaskChunkA ++ (sharedMaskChunkB ++ (sharedMaskChunkC ++ maskEpilogueBytes)))
 
-/-- Exact 225-byte live Ring-3/Ring-0 runnable PIC x86_64 machine code for `noble_check_env_x86`. -/
+/-- Exact 239-byte live Ring-3/Ring-0 runnable PIC x86_64 machine code for `noble_check_env_x86`. -/
 def nobleCheckEnvBytes : List UInt8 :=
   envProbeChunkA ++ (envProbeChunkB ++ (sharedMaskChunkA ++ (sharedMaskChunkB ++ (sharedMaskChunkC ++ envEpilogueBytes))))
 
 private theorem len_maskPrologue : maskPrologueBytes.length = 9 := by decide
 private theorem len_sharedMaskA : sharedMaskChunkA.length = 54 := by decide
-private theorem len_sharedMaskB : sharedMaskChunkB.length = 42 := by decide
+private theorem len_sharedMaskB : sharedMaskChunkB.length = 56 := by decide
 private theorem len_sharedMaskC : sharedMaskChunkC.length = 38 := by decide
 private theorem len_maskEpilogue : maskEpilogueBytes.length = 17 := by decide
 private theorem len_envProbeA : envProbeChunkA.length = 37 := by decide
 private theorem len_envProbeB : envProbeChunkB.length = 35 := by decide
 private theorem len_envEpilogue : envEpilogueBytes.length = 19 := by decide
 
-theorem nobleCheckIsaProfileMaskBytes_length : nobleCheckIsaProfileMaskBytes.length = 160 := by
+theorem nobleCheckIsaProfileMaskBytes_length : nobleCheckIsaProfileMaskBytes.length = 174 := by
   unfold nobleCheckIsaProfileMaskBytes
   simp only [List.length_append, len_maskPrologue, len_sharedMaskA, len_sharedMaskB,
     len_sharedMaskC, len_maskEpilogue]
 
-theorem nobleCheckEnvBytes_length : nobleCheckEnvBytes.length = 225 := by
+theorem nobleCheckEnvBytes_length : nobleCheckEnvBytes.length = 239 := by
   unfold nobleCheckEnvBytes
   simp only [List.length_append, len_envProbeA, len_envProbeB, len_sharedMaskA,
     len_sharedMaskB, len_sharedMaskC, len_envEpilogue]
@@ -837,7 +842,12 @@ def sharedMaskProgB (base : Nat) : List DecodedInst := [
   ⟨base + 0x1f, 3, .shr32EcxImm8 30⟩,
   ⟨base + 0x22, 3, .and32EcxImm32 1#32⟩,
   ⟨base + 0x25, 3, .shl32EcxImm8 6⟩,
-  ⟨base + 0x28, 2, .or32EaxEcx⟩
+  ⟨base + 0x28, 2, .or32EaxEcx⟩,
+  ⟨base + 0x2a, 3, .mov32 .ecx .r9d⟩,
+  ⟨base + 0x2d, 3, .shr32EcxImm8 23⟩,
+  ⟨base + 0x30, 3, .and32EcxImm32 1#32⟩,
+  ⟨base + 0x33, 3, .shl32EcxImm8 9⟩,
+  ⟨base + 0x36, 2, .or32EaxEcx⟩
 ]
 
 def sharedMaskProgC (base : Nat) : List DecodedInst := [
@@ -854,13 +864,13 @@ def sharedMaskProgC (base : Nat) : List DecodedInst := [
 ]
 
 def maskProgEpi : List DecodedInst := [
-  ⟨0x8f, 3, .and64RaxRdi⟩,
-  ⟨0x92, 3, .cmp64RaxRdi⟩,
-  ⟨0x95, 2, .jeRel8 3⟩,
-  ⟨0x97, 2, .xor32Self .eax⟩,
-  ⟨0x99, 1, .ret⟩,
-  ⟨0x9a, 5, .movImm32Eax 1#32⟩,
-  ⟨0x9f, 1, .ret⟩
+  ⟨0x9d, 3, .and64RaxRdi⟩,
+  ⟨0xa0, 3, .cmp64RaxRdi⟩,
+  ⟨0xa3, 2, .jeRel8 3⟩,
+  ⟨0xa5, 2, .xor32Self .eax⟩,
+  ⟨0xa7, 1, .ret⟩,
+  ⟨0xa8, 5, .movImm32Eax 1#32⟩,
+  ⟨0xad, 1, .ret⟩
 ]
 
 def envProgProbeA : List DecodedInst := [
@@ -895,35 +905,35 @@ def envProgProbeB : List DecodedInst := [
 ]
 
 def envProgEpi : List DecodedInst := [
-  ⟨0xce, 3, .and64RaxRdi⟩,
-  ⟨0xd1, 3, .cmp64RaxRdi⟩,
-  ⟨0xd4, 2, .jeRel8 4⟩,
-  ⟨0xd6, 2, .xor32Self .eax⟩,
-  ⟨0xd8, 1, .popRbx⟩,
-  ⟨0xd9, 1, .ret⟩,
-  ⟨0xda, 5, .movImm32Eax 1#32⟩,
-  ⟨0xdf, 1, .popRbx⟩,
-  ⟨0xe0, 1, .ret⟩
+  ⟨0xdc, 3, .and64RaxRdi⟩,
+  ⟨0xdf, 3, .cmp64RaxRdi⟩,
+  ⟨0xe2, 2, .jeRel8 4⟩,
+  ⟨0xe4, 2, .xor32Self .eax⟩,
+  ⟨0xe6, 1, .popRbx⟩,
+  ⟨0xe7, 1, .ret⟩,
+  ⟨0xe8, 5, .movImm32Eax 1#32⟩,
+  ⟨0xed, 1, .popRbx⟩,
+  ⟨0xee, 1, .ret⟩
 ]
 
 def maskProg : List DecodedInst :=
-  maskProgPro ++ (sharedMaskProgA 0x09 ++ (sharedMaskProgB 0x3f ++ (sharedMaskProgC 0x69 ++ maskProgEpi)))
+  maskProgPro ++ (sharedMaskProgA 0x09 ++ (sharedMaskProgB 0x3f ++ (sharedMaskProgC 0x77 ++ maskProgEpi)))
 
 def envProg : List DecodedInst :=
-  envProgProbeA ++ (envProgProbeB ++ (sharedMaskProgA 0x48 ++ (sharedMaskProgB 0x7e ++ (sharedMaskProgC 0xa8 ++ envProgEpi))))
+  envProgProbeA ++ (envProgProbeB ++ (sharedMaskProgA 0x48 ++ (sharedMaskProgB 0x7e ++ (sharedMaskProgC 0xb6 ++ envProgEpi))))
 
 private theorem dec_maskPro_exact : decodeStream 3 0x00 maskPrologueBytes = some maskProgPro := by decide
 private theorem dec_maskA_exact : decodeStream 20 0x09 sharedMaskChunkA = some (sharedMaskProgA 0x09) := by decide
-private theorem dec_maskB_exact : decodeStream 15 0x3f sharedMaskChunkB = some (sharedMaskProgB 0x3f) := by decide
-private theorem dec_maskC_exact : decodeStream 10 0x69 sharedMaskChunkC = some (sharedMaskProgC 0x69) := by decide
-private theorem dec_maskEpi_exact : decodeStream 7 0x8f maskEpilogueBytes = some maskProgEpi := by decide
+private theorem dec_maskB_exact : decodeStream 20 0x3f sharedMaskChunkB = some (sharedMaskProgB 0x3f) := by decide
+private theorem dec_maskC_exact : decodeStream 10 0x77 sharedMaskChunkC = some (sharedMaskProgC 0x77) := by decide
+private theorem dec_maskEpi_exact : decodeStream 7 0x9d maskEpilogueBytes = some maskProgEpi := by decide
 
 private theorem dec_envProbeA_exact : decodeStream 14 0x00 envProbeChunkA = some envProgProbeA := by decide
 private theorem dec_envProbeB_exact : decodeStream 11 0x25 envProbeChunkB = some envProgProbeB := by decide
 private theorem dec_envA_exact : decodeStream 20 0x48 sharedMaskChunkA = some (sharedMaskProgA 0x48) := by decide
-private theorem dec_envB_exact : decodeStream 15 0x7e sharedMaskChunkB = some (sharedMaskProgB 0x7e) := by decide
-private theorem dec_envC_exact : decodeStream 10 0xa8 sharedMaskChunkC = some (sharedMaskProgC 0xa8) := by decide
-private theorem dec_envEpi_exact : decodeStream 9 0xce envEpilogueBytes = some envProgEpi := by decide
+private theorem dec_envB_exact : decodeStream 20 0x7e sharedMaskChunkB = some (sharedMaskProgB 0x7e) := by decide
+private theorem dec_envC_exact : decodeStream 10 0xb6 sharedMaskChunkC = some (sharedMaskProgC 0xb6) := by decide
+private theorem dec_envEpi_exact : decodeStream 9 0xdc envEpilogueBytes = some envProgEpi := by decide
 
 theorem decode_nobleCheckIsaProfileMaskBytes :
     decodeProgram nobleCheckIsaProfileMaskBytes = some maskProg := by
@@ -970,25 +980,88 @@ private theorem bv32_mask1_cases (v : BitVec 32) (k : Nat) :
   · simp only [↓reduceIte]
     exact eq_of_beq h
 
-private theorem pack9_nat_eq (c0 c1 c2 c3 c4 c5 c6 c7 c8 : Bool) :
-    (BitVec.zeroExtend 64
-      ((((((((0#32
-        ||| (if c0 then 1#32 else 0#32))
-        ||| ((if c1 then 1#32 else 0#32) <<< 1))
-        ||| ((if c2 then 1#32 else 0#32) <<< 2))
-        ||| ((if c3 then 1#32 else 0#32) <<< 3))
-        ||| ((if c4 then 1#32 else 0#32) <<< 4))
-        ||| ((if c5 then 1#32 else 0#32) <<< 5))
-        ||| ((if c6 then 1#32 else 0#32) <<< 6))
-        ||| (if c7 then 0x80#32 else 0#32)
-        ||| (if c8 then 0x100#32 else 0#32))) =
-    BitVec.ofNat 64
+private theorem pack7_nat_eq (c0 c1 c2 c3 c4 c5 c6 : Bool) :
+    (((((((0#32
+      ||| (if c0 then 1#32 else 0#32))
+      ||| ((if c1 then 1#32 else 0#32) <<< 1))
+      ||| ((if c2 then 1#32 else 0#32) <<< 2))
+      ||| ((if c3 then 1#32 else 0#32) <<< 3))
+      ||| ((if c4 then 1#32 else 0#32) <<< 4))
+      ||| ((if c5 then 1#32 else 0#32) <<< 5))
+      ||| ((if c6 then 1#32 else 0#32) <<< 6)) =
+    BitVec.ofNat 32
       (c0.toNat + 2 * c1.toNat + 4 * c2.toNat + 8 * c3.toNat + 16 * c4.toNat +
-       32 * c5.toNat + 64 * c6.toNat + 128 * c7.toNat + 256 * c8.toNat) := by
+       32 * c5.toNat + 64 * c6.toNat) := by
   cases c0 <;> cases c1 <;> cases c2 <;> cases c3 <;> cases c4 <;>
-  cases c5 <;> cases c6 <;> cases c7 <;> cases c8 <;> decide
+  cases c5 <;> cases c6 <;> decide
 
-private theorem availMask64_as_pack9 (l1 l7 xcr0 : BitVec 32) :
+private theorem nat_lor_add_128 (lo m : Nat) (hlo : lo < 128) :
+    (lo ||| (128 * m)) = lo + 128 * m := by
+  apply Nat.eq_of_testBit_eq
+  intro k
+  rw [Nat.testBit_or]
+  by_cases hk : k < 7
+  · have hcase : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 := by omega
+    rcases hcase with rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    · simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.one_and_eq_mod_two, Nat.reducePow,
+        show (128 * m) / 1 % 2 = 0 by omega, show (lo + 128 * m) / 1 % 2 = lo / 1 % 2 by omega]; simp
+    · simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.one_and_eq_mod_two, Nat.reducePow,
+        show (128 * m) / 2 % 2 = 0 by omega, show (lo + 128 * m) / 2 % 2 = lo / 2 % 2 by omega]; simp
+    · simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.one_and_eq_mod_two, Nat.reducePow,
+        show (128 * m) / 4 % 2 = 0 by omega, show (lo + 128 * m) / 4 % 2 = lo / 4 % 2 by omega]; simp
+    · simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.one_and_eq_mod_two, Nat.reducePow,
+        show (128 * m) / 8 % 2 = 0 by omega, show (lo + 128 * m) / 8 % 2 = lo / 8 % 2 by omega]; simp
+    · simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.one_and_eq_mod_two, Nat.reducePow,
+        show (128 * m) / 16 % 2 = 0 by omega, show (lo + 128 * m) / 16 % 2 = lo / 16 % 2 by omega]; simp
+    · simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.one_and_eq_mod_two, Nat.reducePow,
+        show (128 * m) / 32 % 2 = 0 by omega, show (lo + 128 * m) / 32 % 2 = lo / 32 % 2 by omega]; simp
+    · simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.one_and_eq_mod_two, Nat.reducePow,
+        show (128 * m) / 64 % 2 = 0 by omega, show (lo + 128 * m) / 64 % 2 = lo / 64 % 2 by omega]; simp
+  · have hge : 7 ≤ k := by omega
+    have hpow : 2 ^ k = 128 * 2 ^ (k - 7) := by
+      have : 128 = 2 ^ 7 := rfl
+      rw [this, ← Nat.pow_add]; congr 1; omega
+    have hlo0 : lo / 2 ^ k = 0 := Nat.div_eq_of_lt (by
+      have : 1 ≤ 2 ^ (k - 7) := Nat.two_pow_pos (k - 7)
+      rw [hpow]; omega)
+    have hdiv1 : (128 * m) / 2 ^ k = m / 2 ^ (k - 7) := by
+      rw [hpow, Nat.mul_div_mul_left _ _ (by omega : 0 < 128)]
+    have hdiv2 : (lo + 128 * m) / 2 ^ k = m / 2 ^ (k - 7) := by
+      rw [hpow, ← Nat.div_div_eq_div_mul]
+      have h128 : (lo + 128 * m) / 128 = m := by omega
+      rw [h128]
+    simp [Nat.testBit, Nat.shiftRight_eq_div_pow, hlo0, hdiv1, hdiv2]
+
+private theorem hi3_or_nat_eq (lo : Nat) (hlo : lo < 128) (c7 c8 c9 : Bool) :
+    BitVec.zeroExtend 64
+      (((BitVec.ofNat 32 lo
+        ||| ((if c9 then 1#32 else 0#32) <<< 9))
+        ||| (if c7 then 0x80#32 else 0#32))
+        ||| (if c8 then 0x100#32 else 0#32)) =
+    BitVec.ofNat 64 (lo + 128 * c7.toNat + 256 * c8.toNat + 512 * c9.toNat) := by
+  have h1 : BitVec.ofNat 32 lo ||| ((if c9 then 1#32 else 0#32) <<< 9) |||
+      (if c7 then 0x80#32 else 0#32) ||| (if c8 then 0x100#32 else 0#32) =
+      BitVec.ofNat 32 lo |||
+      ((((if c9 then 1#32 else 0#32) <<< 9) ||| (if c7 then 0x80#32 else 0#32)) |||
+        (if c8 then 0x100#32 else 0#32)) := by
+    simp only [BitVec.or_assoc]
+  rw [h1]
+  have hhi : ((((if c9 then 1#32 else 0#32) <<< 9) ||| (if c7 then 0x80#32 else 0#32)) |||
+      (if c8 then 0x100#32 else 0#32)) =
+      BitVec.ofNat 32 (128 * (c7.toNat + 2 * c8.toNat + 4 * c9.toNat)) := by
+    cases c7 <;> cases c8 <;> cases c9 <;> decide
+  rw [hhi]
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.zeroExtend, BitVec.toNat_setWidth, BitVec.toNat_or, BitVec.toNat_ofNat]
+  have hbound : 128 * (c7.toNat + 2 * c8.toNat + 4 * c9.toNat) < 2 ^ 32 := by
+    cases c7 <;> cases c8 <;> cases c9 <;> decide
+  rw [Nat.mod_eq_of_lt (by omega : lo < 2 ^ 32), Nat.mod_eq_of_lt hbound, nat_lor_add_128 lo _ hlo]
+  have hlt64a : lo + 128 * (c7.toNat + 2 * c8.toNat + 4 * c9.toNat) < 2 ^ 64 := by omega
+  have hlt64b : lo + 128 * c7.toNat + 256 * c8.toNat + 512 * c9.toNat < 2 ^ 64 := by omega
+  rw [Nat.mod_eq_of_lt hlt64a, Nat.mod_eq_of_lt hlt64b]
+  omega
+
+private theorem availMask64_as_pack10 (l1 l7 xcr0 : BitVec 32) :
     BitVec.zeroExtend 64 (availMask32 l1 l7 xcr0) =
     BitVec.ofNat 64
       ((bit32 l1 27).toNat +
@@ -999,29 +1072,155 @@ private theorem availMask64_as_pack9 (l1 l7 xcr0 : BitVec 32) :
        32 * (bit32 l7 16).toNat +
        64 * (bit32 l7 30).toNat +
        128 * ((xcr0 &&& 0x6#32) == 0x6#32).toNat +
-       256 * ((xcr0 &&& 0xe6#32) == 0xe6#32).toNat) := by
+       256 * ((xcr0 &&& 0xe6#32) == 0xe6#32).toNat +
+       512 * (bit32 l1 23).toNat) := by
   unfold availMask32
+  dsimp only
   rw [bv32_mask1_cases l1 27, bv32_mask1_cases l1 28,
       bv32_mask1_cases l7 5, bv32_mask1_cases l7 3,
       bv32_mask1_cases l7 8, bv32_mask1_cases l7 16,
-      bv32_mask1_cases l7 30]
-  exact pack9_nat_eq _ _ _ _ _ _ _ _ _
+      bv32_mask1_cases l7 30, bv32_mask1_cases l1 23]
+  rw [pack7_nat_eq]
+  have hlo : (bit32 l1 27).toNat + 2 * (bit32 l1 28).toNat + 4 * (bit32 l7 5).toNat +
+      8 * (bit32 l7 3).toNat + 16 * (bit32 l7 8).toNat + 32 * (bit32 l7 16).toNat +
+      64 * (bit32 l7 30).toNat < 128 := by
+    cases bit32 l1 27 <;> cases bit32 l1 28 <;> cases bit32 l7 5 <;>
+    cases bit32 l7 3 <;> cases bit32 l7 8 <;> cases bit32 l7 16 <;> cases bit32 l7 30 <;> decide
+  exact hi3_or_nat_eq _ hlo _ _ _
 
-private theorem pack9_and_avx2_iff (c0 c1 c2 c3 c4 c5 c6 c7 c8 : Bool) :
+private theorem bv64_and_eq_self_iff (a b : BitVec 64) :
+    (a &&& b) = b ↔ ∀ i < 64, b.getLsbD i = true → a.getLsbD i = true := by
+  constructor
+  · intro h i hi hbi
+    have := congrArg (fun x : BitVec 64 => x.getLsbD i) h
+    simp only [BitVec.getLsbD_and, hbi, Bool.and_true] at this
+    exact this
+  · intro hall
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [BitVec.getLsbD_and]
+    cases hb : b.getLsbD i
+    · simp
+    · simp [hall i hi hb]
+
+private theorem pack10_testBit_0 (c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 : Bool) :
+    (c0.toNat + 2 * c1.toNat + 4 * c2.toNat + 8 * c3.toNat + 16 * c4.toNat +
+     32 * c5.toNat + 64 * c6.toNat + 128 * c7.toNat + 256 * c8.toNat + 512 * c9.toNat).testBit 0 = c0 := by
+  rw [Nat.testBit, Nat.shiftRight_eq_div_pow]
+  cases c0 <;> simp <;> omega
+
+private theorem pack10_testBit_1 (c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 : Bool) :
+    (c0.toNat + 2 * c1.toNat + 4 * c2.toNat + 8 * c3.toNat + 16 * c4.toNat +
+     32 * c5.toNat + 64 * c6.toNat + 128 * c7.toNat + 256 * c8.toNat + 512 * c9.toNat).testBit 1 = c1 := by
+  rw [Nat.testBit, Nat.shiftRight_eq_div_pow]
+  cases c0 <;> cases c1 <;> simp <;> omega
+
+private theorem pack10_testBit_2 (c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 : Bool) :
+    (c0.toNat + 2 * c1.toNat + 4 * c2.toNat + 8 * c3.toNat + 16 * c4.toNat +
+     32 * c5.toNat + 64 * c6.toNat + 128 * c7.toNat + 256 * c8.toNat + 512 * c9.toNat).testBit 2 = c2 := by
+  rw [Nat.testBit, Nat.shiftRight_eq_div_pow]
+  have h0 : c0.toNat ≤ 1 := by cases c0 <;> decide
+  have h1 : c1.toNat ≤ 1 := by cases c1 <;> decide
+  cases c2 <;> simp <;> omega
+
+private theorem pack10_testBit_7 (c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 : Bool) :
+    (c0.toNat + 2 * c1.toNat + 4 * c2.toNat + 8 * c3.toNat + 16 * c4.toNat +
+     32 * c5.toNat + 64 * c6.toNat + 128 * c7.toNat + 256 * c8.toNat + 512 * c9.toNat).testBit 7 = c7 := by
+  rw [Nat.testBit, Nat.shiftRight_eq_div_pow]
+  have h0 : c0.toNat ≤ 1 := by cases c0 <;> decide
+  have h1 : c1.toNat ≤ 1 := by cases c1 <;> decide
+  have h2 : c2.toNat ≤ 1 := by cases c2 <;> decide
+  have h3 : c3.toNat ≤ 1 := by cases c3 <;> decide
+  have h4 : c4.toNat ≤ 1 := by cases c4 <;> decide
+  have h5 : c5.toNat ≤ 1 := by cases c5 <;> decide
+  have h6 : c6.toNat ≤ 1 := by cases c6 <;> decide
+  cases c7 <;> simp <;> omega
+
+private theorem pack10_testBit_9 (c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 : Bool) :
+    (c0.toNat + 2 * c1.toNat + 4 * c2.toNat + 8 * c3.toNat + 16 * c4.toNat +
+     32 * c5.toNat + 64 * c6.toNat + 128 * c7.toNat + 256 * c8.toNat + 512 * c9.toNat).testBit 9 = c9 := by
+  rw [Nat.testBit, Nat.shiftRight_eq_div_pow]
+  have h0 : c0.toNat ≤ 1 := by cases c0 <;> decide
+  have h1 : c1.toNat ≤ 1 := by cases c1 <;> decide
+  have h2 : c2.toNat ≤ 1 := by cases c2 <;> decide
+  have h3 : c3.toNat ≤ 1 := by cases c3 <;> decide
+  have h4 : c4.toNat ≤ 1 := by cases c4 <;> decide
+  have h5 : c5.toNat ≤ 1 := by cases c5 <;> decide
+  have h6 : c6.toNat ≤ 1 := by cases c6 <;> decide
+  have h7 : c7.toNat ≤ 1 := by cases c7 <;> decide
+  have h8 : c8.toNat ≤ 1 := by cases c8 <;> decide
+  cases c9 <;> simp <;> omega
+
+private theorem avx2_profile_bits :
+    ∀ i < 64, PROFILE_AVX2.getLsbD i = true → i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 7 ∨ i = 9 := by
+  decide
+
+private theorem pack10_and_avx2_iff (c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 : Bool) :
     ((BitVec.ofNat 64
         (c0.toNat + 2 * c1.toNat + 4 * c2.toNat + 8 * c3.toNat + 16 * c4.toNat +
-         32 * c5.toNat + 64 * c6.toNat + 128 * c7.toNat + 256 * c8.toNat) &&& PROFILE_AVX2)
-      == PROFILE_AVX2) = (c0 && c1 && c2 && c7) := by
-  cases c0 <;> cases c1 <;> cases c2 <;> cases c3 <;> cases c4 <;>
-  cases c5 <;> cases c6 <;> cases c7 <;> cases c8 <;> decide
+         32 * c5.toNat + 64 * c6.toNat + 128 * c7.toNat + 256 * c8.toNat + 512 * c9.toNat) &&& PROFILE_AVX2)
+      == PROFILE_AVX2) = (c0 && c1 && c9 && c2 && c7) := by
+  apply Bool.eq_iff_iff.mpr
+  rw [beq_iff_eq, bv64_and_eq_self_iff]
+  simp only [BitVec.getLsbD_ofNat, Bool.and_eq_true]
+  constructor
+  · intro hall
+    have h0 := hall 0 (by omega) (by decide)
+    have h1 := hall 1 (by omega) (by decide)
+    have h2 := hall 2 (by omega) (by decide)
+    have h7 := hall 7 (by omega) (by decide)
+    have h9 := hall 9 (by omega) (by decide)
+    rw [pack10_testBit_0] at h0
+    rw [pack10_testBit_1] at h1
+    rw [pack10_testBit_2] at h2
+    rw [pack10_testBit_7] at h7
+    rw [pack10_testBit_9] at h9
+    exact ⟨⟨⟨⟨h0.2, h1.2⟩, h9.2⟩, h2.2⟩, h7.2⟩
+  · rintro ⟨⟨⟨⟨h0, h1⟩, h9⟩, h2⟩, h7⟩ i hi hbi
+    rcases avx2_profile_bits i hi hbi with rfl | rfl | rfl | rfl | rfl
+    · exact ⟨by decide, by rw [pack10_testBit_0]; exact h0⟩
+    · exact ⟨by decide, by rw [pack10_testBit_1]; exact h1⟩
+    · exact ⟨by decide, by rw [pack10_testBit_2]; exact h2⟩
+    · exact ⟨by decide, by rw [pack10_testBit_7]; exact h7⟩
+    · exact ⟨by decide, by rw [pack10_testBit_9]; exact h9⟩
 
-private theorem pack9_and_avx512_iff (c0 c1 c2 c3 c4 c5 c6 c7 c8 : Bool) :
+private theorem pack10_and_avx512_iff (c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 : Bool) :
     ((BitVec.ofNat 64
         (c0.toNat + 2 * c1.toNat + 4 * c2.toNat + 8 * c3.toNat + 16 * c4.toNat +
-         32 * c5.toNat + 64 * c6.toNat + 128 * c7.toNat + 256 * c8.toNat) &&& PROFILE_AVX512)
-      == PROFILE_AVX512) = (c0 && c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8) := by
-  cases c0 <;> cases c1 <;> cases c2 <;> cases c3 <;> cases c4 <;>
-  cases c5 <;> cases c6 <;> cases c7 <;> cases c8 <;> decide
+         32 * c5.toNat + 64 * c6.toNat + 128 * c7.toNat + 256 * c8.toNat + 512 * c9.toNat) &&& PROFILE_AVX512)
+      == PROFILE_AVX512) = (c0 && c1 && c9 && c2 && c3 && c4 && c5 && c6 && c7 && c8) := by
+  have h0 : c0.toNat ≤ 1 := by cases c0 <;> decide
+  have h1 : c1.toNat ≤ 1 := by cases c1 <;> decide
+  have h2 : c2.toNat ≤ 1 := by cases c2 <;> decide
+  have h3 : c3.toNat ≤ 1 := by cases c3 <;> decide
+  have h4 : c4.toNat ≤ 1 := by cases c4 <;> decide
+  have h5 : c5.toNat ≤ 1 := by cases c5 <;> decide
+  have h6 : c6.toNat ≤ 1 := by cases c6 <;> decide
+  have h7 : c7.toNat ≤ 1 := by cases c7 <;> decide
+  have h8 : c8.toNat ≤ 1 := by cases c8 <;> decide
+  have h9 : c9.toNat ≤ 1 := by cases c9 <;> decide
+  let s := c0.toNat + 2 * c1.toNat + 4 * c2.toNat + 8 * c3.toNat + 16 * c4.toNat +
+           32 * c5.toNat + 64 * c6.toNat + 128 * c7.toNat + 256 * c8.toNat + 512 * c9.toNat
+  have hs_le : s ≤ 1023 := by dsimp only [s]; omega
+  apply Bool.eq_iff_iff.mpr
+  rw [beq_iff_eq]
+  simp only [Bool.and_eq_true]
+  constructor
+  · intro heq
+    have hle : (BitVec.ofNat 64 s &&& PROFILE_AVX512).toNat ≤ (BitVec.ofNat 64 s).toNat := by
+      rw [BitVec.toNat_and]; exact Nat.and_le_left
+    rw [heq] at hle
+    have h1023 : PROFILE_AVX512.toNat = 1023 := rfl
+    rw [h1023, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at hle
+    have hseq : s = 1023 := by omega
+    have hb : ∀ b : Bool, b.toNat = 1 → b = true := by intro b hb; cases b <;> simp_all
+    dsimp only [s] at hseq
+    exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨hb c0 (by omega), hb c1 (by omega)⟩, hb c9 (by omega)⟩,
+      hb c2 (by omega)⟩, hb c3 (by omega)⟩, hb c4 (by omega)⟩,
+      hb c5 (by omega)⟩, hb c6 (by omega)⟩, hb c7 (by omega)⟩, hb c8 (by omega)⟩
+  · rintro ⟨⟨⟨⟨⟨⟨⟨⟨⟨e0, e1⟩, e9⟩, e2⟩, e3⟩, e4⟩, e5⟩, e6⟩, e7⟩, e8⟩
+    subst e0; subst e1; subst e2; subst e3; subst e4; subst e5; subst e6; subst e7; subst e8; subst e9
+    decide
 
 private theorem xcr0_zmm_implies_ymm (xcr0 : BitVec 32)
     (h : (xcr0 &&& 0xe6#32) = 0xe6#32) : (xcr0 &&& 0x6#32) = 0x6#32 := by
@@ -1030,9 +1229,9 @@ private theorem xcr0_zmm_implies_ymm (xcr0 : BitVec 32)
   rw [BitVec.and_assoc, h2] at h1
   exact h1
 
-private theorem availMask32_lt_512 (l1 l7 xcr0 : BitVec 32) :
-    (BitVec.zeroExtend 64 (availMask32 l1 l7 xcr0)).toNat < 512 := by
-  rw [availMask64_as_pack9]
+private theorem availMask32_lt_1024 (l1 l7 xcr0 : BitVec 32) :
+    (BitVec.zeroExtend 64 (availMask32 l1 l7 xcr0)).toNat < 1024 := by
+  rw [availMask64_as_pack10]
   simp only [BitVec.toNat_ofNat]
   have h0 : (bit32 l1 27).toNat ≤ 1 := by cases bit32 l1 27 <;> decide
   have h1 : (bit32 l1 28).toNat ≤ 1 := by cases bit32 l1 28 <;> decide
@@ -1043,6 +1242,7 @@ private theorem availMask32_lt_512 (l1 l7 xcr0 : BitVec 32) :
   have h6 : (bit32 l7 30).toNat ≤ 1 := by cases bit32 l7 30 <;> decide
   have h7 : ((xcr0 &&& 0x6#32) == 0x6#32).toNat ≤ 1 := by cases ((xcr0 &&& 0x6#32) == 0x6#32) <;> decide
   have h8 : ((xcr0 &&& 0xe6#32) == 0xe6#32).toNat ≤ 1 := by cases ((xcr0 &&& 0xe6#32) == 0xe6#32) <;> decide
+  have h9 : (bit32 l1 23).toNat ≤ 1 := by cases bit32 l1 23 <;> decide
   omega
 
 private theorem getLsbD_one_ne_zero {i : Nat} (hne : i ≠ 0) :
@@ -1160,15 +1360,15 @@ private theorem execProg_fuel_mono (prog : List DecodedInst) (hw : CpuHwEnv) {k 
             | some s' => rw [hst] at h; exact ih h (by omega)
 
 /-- Concrete branch-target lemmas so `simp only` never has to symbolically reduce `Int.toNat`. -/
-private theorem bt_74_5 : branchTarget 0x74 5 = some 0x79 := by decide
-private theorem bt_8a_5 : branchTarget 0x8a 5 = some 0x8f := by decide
-private theorem bt_97_3 : branchTarget 0x97 3 = some 0x9a := by decide
+private theorem bt_82_5 : branchTarget 0x82 5 = some 0x87 := by decide
+private theorem bt_98_5 : branchTarget 0x98 5 = some 0x9d := by decide
+private theorem bt_a5_3 : branchTarget 0xa5 3 = some 0xa8 := by decide
 private theorem bt_19_2f : branchTarget 0x19 0x2f = some 0x48 := by decide
 private theorem bt_2b_0c : branchTarget 0x2b 0x0c = some 0x37 := by decide
 private theorem bt_40_08 : branchTarget 0x40 0x08 = some 0x48 := by decide
-private theorem bt_b3_5 : branchTarget 0xb3 5 = some 0xb8 := by decide
-private theorem bt_c9_5 : branchTarget 0xc9 5 = some 0xce := by decide
-private theorem bt_d6_4 : branchTarget 0xd6 4 = some 0xda := by decide
+private theorem bt_c1_5 : branchTarget 0xc1 5 = some 0xc6 := by decide
+private theorem bt_d7_5 : branchTarget 0xd7 5 = some 0xdc := by decide
+private theorem bt_e4_4 : branchTarget 0xe4 4 = some 0xe8 := by decide
 
 /-- Lookup lemmas for `maskProg`. -/
 private theorem mlk_00 : lookupInst maskProg 0x00 = some (.mov32 .r9d .esi, 3) := by decide
@@ -1209,23 +1409,28 @@ private theorem mlk_5e : lookupInst maskProg 0x5e = some (.shr32EcxImm8 30, 3) :
 private theorem mlk_61 : lookupInst maskProg 0x61 = some (.and32EcxImm32 1#32, 3) := by decide
 private theorem mlk_64 : lookupInst maskProg 0x64 = some (.shl32EcxImm8 6, 3) := by decide
 private theorem mlk_67 : lookupInst maskProg 0x67 = some (.or32EaxEcx, 2) := by decide
-private theorem mlk_69 : lookupInst maskProg 0x69 = some (.mov32 .ecx .r11d, 3) := by decide
-private theorem mlk_6c : lookupInst maskProg 0x6c = some (.and32EcxImm32 0x6#32, 3) := by decide
-private theorem mlk_6f : lookupInst maskProg 0x6f = some (.cmp32EcxImm32 0x6#32, 3) := by decide
-private theorem mlk_72 : lookupInst maskProg 0x72 = some (.jneRel8 5, 2) := by decide
-private theorem mlk_74 : lookupInst maskProg 0x74 = some (.or32EaxImm32 0x80#32, 5) := by decide
-private theorem mlk_79 : lookupInst maskProg 0x79 = some (.mov32 .ecx .r11d, 3) := by decide
-private theorem mlk_7c : lookupInst maskProg 0x7c = some (.and32EcxImm32 0xe6#32, 6) := by decide
-private theorem mlk_82 : lookupInst maskProg 0x82 = some (.cmp32EcxImm32 0xe6#32, 6) := by decide
-private theorem mlk_88 : lookupInst maskProg 0x88 = some (.jneRel8 5, 2) := by decide
-private theorem mlk_8a : lookupInst maskProg 0x8a = some (.or32EaxImm32 0x100#32, 5) := by decide
-private theorem mlk_8f : lookupInst maskProg 0x8f = some (.and64RaxRdi, 3) := by decide
-private theorem mlk_92 : lookupInst maskProg 0x92 = some (.cmp64RaxRdi, 3) := by decide
-private theorem mlk_95 : lookupInst maskProg 0x95 = some (.jeRel8 3, 2) := by decide
-private theorem mlk_97 : lookupInst maskProg 0x97 = some (.xor32Self .eax, 2) := by decide
-private theorem mlk_99 : lookupInst maskProg 0x99 = some (.ret, 1) := by decide
-private theorem mlk_9a : lookupInst maskProg 0x9a = some (.movImm32Eax 1#32, 5) := by decide
-private theorem mlk_9f : lookupInst maskProg 0x9f = some (.ret, 1) := by decide
+private theorem mlk_69 : lookupInst maskProg 0x69 = some (.mov32 .ecx .r9d, 3) := by decide
+private theorem mlk_6c : lookupInst maskProg 0x6c = some (.shr32EcxImm8 23, 3) := by decide
+private theorem mlk_6f : lookupInst maskProg 0x6f = some (.and32EcxImm32 1#32, 3) := by decide
+private theorem mlk_72 : lookupInst maskProg 0x72 = some (.shl32EcxImm8 9, 3) := by decide
+private theorem mlk_75 : lookupInst maskProg 0x75 = some (.or32EaxEcx, 2) := by decide
+private theorem mlk_77 : lookupInst maskProg 0x77 = some (.mov32 .ecx .r11d, 3) := by decide
+private theorem mlk_7a : lookupInst maskProg 0x7a = some (.and32EcxImm32 0x6#32, 3) := by decide
+private theorem mlk_7d : lookupInst maskProg 0x7d = some (.cmp32EcxImm32 0x6#32, 3) := by decide
+private theorem mlk_80 : lookupInst maskProg 0x80 = some (.jneRel8 5, 2) := by decide
+private theorem mlk_82 : lookupInst maskProg 0x82 = some (.or32EaxImm32 0x80#32, 5) := by decide
+private theorem mlk_87 : lookupInst maskProg 0x87 = some (.mov32 .ecx .r11d, 3) := by decide
+private theorem mlk_8a : lookupInst maskProg 0x8a = some (.and32EcxImm32 0xe6#32, 6) := by decide
+private theorem mlk_90 : lookupInst maskProg 0x90 = some (.cmp32EcxImm32 0xe6#32, 6) := by decide
+private theorem mlk_96 : lookupInst maskProg 0x96 = some (.jneRel8 5, 2) := by decide
+private theorem mlk_98 : lookupInst maskProg 0x98 = some (.or32EaxImm32 0x100#32, 5) := by decide
+private theorem mlk_9d : lookupInst maskProg 0x9d = some (.and64RaxRdi, 3) := by decide
+private theorem mlk_a0 : lookupInst maskProg 0xa0 = some (.cmp64RaxRdi, 3) := by decide
+private theorem mlk_a3 : lookupInst maskProg 0xa3 = some (.jeRel8 3, 2) := by decide
+private theorem mlk_a5 : lookupInst maskProg 0xa5 = some (.xor32Self .eax, 2) := by decide
+private theorem mlk_a7 : lookupInst maskProg 0xa7 = some (.ret, 1) := by decide
+private theorem mlk_a8 : lookupInst maskProg 0xa8 = some (.movImm32Eax 1#32, 5) := by decide
+private theorem mlk_ad : lookupInst maskProg 0xad = some (.ret, 1) := by decide
 
 /-- Lookup lemmas for `envProg`. -/
 private theorem elk_00 : lookupInst envProg 0x00 = some (.pushRbx, 1) := by decide
@@ -1288,33 +1493,38 @@ private theorem elk_9d : lookupInst envProg 0x9d = some (.shr32EcxImm8 30, 3) :=
 private theorem elk_a0 : lookupInst envProg 0xa0 = some (.and32EcxImm32 1#32, 3) := by decide
 private theorem elk_a3 : lookupInst envProg 0xa3 = some (.shl32EcxImm8 6, 3) := by decide
 private theorem elk_a6 : lookupInst envProg 0xa6 = some (.or32EaxEcx, 2) := by decide
-private theorem elk_a8 : lookupInst envProg 0xa8 = some (.mov32 .ecx .r11d, 3) := by decide
-private theorem elk_ab : lookupInst envProg 0xab = some (.and32EcxImm32 0x6#32, 3) := by decide
-private theorem elk_ae : lookupInst envProg 0xae = some (.cmp32EcxImm32 0x6#32, 3) := by decide
-private theorem elk_b1 : lookupInst envProg 0xb1 = some (.jneRel8 5, 2) := by decide
-private theorem elk_b3 : lookupInst envProg 0xb3 = some (.or32EaxImm32 0x80#32, 5) := by decide
-private theorem elk_b8 : lookupInst envProg 0xb8 = some (.mov32 .ecx .r11d, 3) := by decide
-private theorem elk_bb : lookupInst envProg 0xbb = some (.and32EcxImm32 0xe6#32, 6) := by decide
-private theorem elk_c1 : lookupInst envProg 0xc1 = some (.cmp32EcxImm32 0xe6#32, 6) := by decide
-private theorem elk_c7 : lookupInst envProg 0xc7 = some (.jneRel8 5, 2) := by decide
-private theorem elk_c9 : lookupInst envProg 0xc9 = some (.or32EaxImm32 0x100#32, 5) := by decide
-private theorem elk_ce : lookupInst envProg 0xce = some (.and64RaxRdi, 3) := by decide
-private theorem elk_d1 : lookupInst envProg 0xd1 = some (.cmp64RaxRdi, 3) := by decide
-private theorem elk_d4 : lookupInst envProg 0xd4 = some (.jeRel8 4, 2) := by decide
-private theorem elk_d6 : lookupInst envProg 0xd6 = some (.xor32Self .eax, 2) := by decide
-private theorem elk_d8 : lookupInst envProg 0xd8 = some (.popRbx, 1) := by decide
-private theorem elk_d9 : lookupInst envProg 0xd9 = some (.ret, 1) := by decide
-private theorem elk_da : lookupInst envProg 0xda = some (.movImm32Eax 1#32, 5) := by decide
-private theorem elk_df : lookupInst envProg 0xdf = some (.popRbx, 1) := by decide
-private theorem elk_e0 : lookupInst envProg 0xe0 = some (.ret, 1) := by decide
+private theorem elk_a8 : lookupInst envProg 0xa8 = some (.mov32 .ecx .r9d, 3) := by decide
+private theorem elk_ab : lookupInst envProg 0xab = some (.shr32EcxImm8 23, 3) := by decide
+private theorem elk_ae : lookupInst envProg 0xae = some (.and32EcxImm32 1#32, 3) := by decide
+private theorem elk_b1 : lookupInst envProg 0xb1 = some (.shl32EcxImm8 9, 3) := by decide
+private theorem elk_b4 : lookupInst envProg 0xb4 = some (.or32EaxEcx, 2) := by decide
+private theorem elk_b6 : lookupInst envProg 0xb6 = some (.mov32 .ecx .r11d, 3) := by decide
+private theorem elk_b9 : lookupInst envProg 0xb9 = some (.and32EcxImm32 0x6#32, 3) := by decide
+private theorem elk_bc : lookupInst envProg 0xbc = some (.cmp32EcxImm32 0x6#32, 3) := by decide
+private theorem elk_bf : lookupInst envProg 0xbf = some (.jneRel8 5, 2) := by decide
+private theorem elk_c1 : lookupInst envProg 0xc1 = some (.or32EaxImm32 0x80#32, 5) := by decide
+private theorem elk_c6 : lookupInst envProg 0xc6 = some (.mov32 .ecx .r11d, 3) := by decide
+private theorem elk_c9 : lookupInst envProg 0xc9 = some (.and32EcxImm32 0xe6#32, 6) := by decide
+private theorem elk_cf : lookupInst envProg 0xcf = some (.cmp32EcxImm32 0xe6#32, 6) := by decide
+private theorem elk_d5 : lookupInst envProg 0xd5 = some (.jneRel8 5, 2) := by decide
+private theorem elk_d7 : lookupInst envProg 0xd7 = some (.or32EaxImm32 0x100#32, 5) := by decide
+private theorem elk_dc : lookupInst envProg 0xdc = some (.and64RaxRdi, 3) := by decide
+private theorem elk_df : lookupInst envProg 0xdf = some (.cmp64RaxRdi, 3) := by decide
+private theorem elk_e2 : lookupInst envProg 0xe2 = some (.jeRel8 4, 2) := by decide
+private theorem elk_e4 : lookupInst envProg 0xe4 = some (.xor32Self .eax, 2) := by decide
+private theorem elk_e6 : lookupInst envProg 0xe6 = some (.popRbx, 1) := by decide
+private theorem elk_e7 : lookupInst envProg 0xe7 = some (.ret, 1) := by decide
+private theorem elk_e8 : lookupInst envProg 0xe8 = some (.movImm32Eax 1#32, 5) := by decide
+private theorem elk_ed : lookupInst envProg 0xed = some (.popRbx, 1) := by decide
+private theorem elk_ee : lookupInst envProg 0xee = some (.ret, 1) := by decide
 
-/-- Execute `maskProg` from `pc = 0x09` to `0x69` (35 straight-line CPUID-bit instructions). -/
+/-- Execute `maskProg` from `pc = 0x09` to `0x77` (40 straight-line CPUID-bit instructions, incl. POPCNT). -/
 private theorem mask_eval_cpuid_bits (hw : CpuHwEnv) (s : CheckEnvState) (fuel : Nat)
     (hpc : s.pc = 0x09) (hnh : s.halted = false) :
     let l1 := BitVec.truncate 32 s.r9
     let l7 := BitVec.truncate 32 s.r10
     let acc : BitVec 32 :=
-      (((((((0#32
+      ((((((((0#32
         ||| ((l1 >>> 27) &&& 1#32))
         ||| (((l1 >>> 28) &&& 1#32) <<< 1))
         ||| (((l7 >>> 5) &&& 1#32) <<< 2))
@@ -1322,9 +1532,10 @@ private theorem mask_eval_cpuid_bits (hw : CpuHwEnv) (s : CheckEnvState) (fuel :
         ||| (((l7 >>> 8) &&& 1#32) <<< 4))
         ||| (((l7 >>> 16) &&& 1#32) <<< 5))
         ||| (((l7 >>> 30) &&& 1#32) <<< 6))
+        ||| (((l1 >>> 23) &&& 1#32) <<< 9))
     ∃ s1 : CheckEnvState,
-      execProg maskProg hw (fuel + 35) s = execProg maskProg hw fuel s1 ∧
-      s1.pc = 0x69 ∧ s1.halted = false ∧
+      execProg maskProg hw (fuel + 40) s = execProg maskProg hw fuel s1 ∧
+      s1.pc = 0x77 ∧ s1.halted = false ∧
       s1.rax = BitVec.zeroExtend 64 acc ∧
       s1.rdi = s.rdi ∧ s1.r9 = s.r9 ∧ s1.r10 = s.r10 ∧ s1.r11 = s.r11 ∧
       s1.rbx = s.rbx ∧ s1.rbp = s.rbp ∧ s1.r12 = s.r12 ∧ s1.r13 = s.r13 ∧
@@ -1341,24 +1552,26 @@ private theorem mask_eval_cpuid_bits (hw : CpuHwEnv) (s : CheckEnvState) (fuel :
     mlk_3f, mlk_42, mlk_45, mlk_48, mlk_4b,
     mlk_4d, mlk_50, mlk_53, mlk_56, mlk_59,
     mlk_5b, mlk_5e, mlk_61, mlk_64, mlk_67,
+    mlk_69, mlk_6c, mlk_6f, mlk_72, mlk_75,
     stepInst, readReg32, writeReg32, trunc32_zeroExtend64,
     Nat.reduceAdd, Nat.reduceMod, Bool.false_eq_true, ↓reduceIte]
   exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-- Execute `maskProg` from `pc = 0x69` to `ret` (at most 20 steps). -/
+/-- Execute `maskProg` from `pc = 0x77` to `ret` (at most 20 steps). -/
 private theorem mask_eval_xcr0_and_ret (hw : CpuHwEnv) (s : CheckEnvState)
     (l1 l7 xcr0 : BitVec 32)
-    (hpc : s.pc = 0x69) (hnh : s.halted = false)
+    (hpc : s.pc = 0x77) (hnh : s.halted = false)
     (hr11 : BitVec.truncate 32 s.r11 = xcr0)
     (hrax : s.rax = BitVec.zeroExtend 64
-      (((((((0#32
+      ((((((((0#32
         ||| ((l1 >>> 27) &&& 1#32))
         ||| (((l1 >>> 28) &&& 1#32) <<< 1))
         ||| (((l7 >>> 5) &&& 1#32) <<< 2))
         ||| (((l7 >>> 3) &&& 1#32) <<< 3))
         ||| (((l7 >>> 8) &&& 1#32) <<< 4))
         ||| (((l7 >>> 16) &&& 1#32) <<< 5))
-        ||| (((l7 >>> 30) &&& 1#32) <<< 6))) :
+        ||| (((l7 >>> 30) &&& 1#32) <<< 6))
+        ||| (((l1 >>> 23) &&& 1#32) <<< 9))) :
     ∃ post : CheckEnvState,
       execProg maskProg hw 20 s = some post ∧
       post.halted = true ∧
@@ -1379,17 +1592,17 @@ private theorem mask_eval_xcr0_and_ret (hw : CpuHwEnv) (s : CheckEnvState)
     cases hm : ((BitVec.zeroExtend 64 _ &&& _) == _)
     all_goals
       simp only [execProg, stepProg,
-        mlk_69, mlk_6c, mlk_6f, mlk_72, mlk_74,
-        mlk_79, mlk_7c, mlk_82, mlk_88, mlk_8a,
-        mlk_8f, mlk_92, mlk_95, mlk_97, mlk_99,
-        mlk_9a, mlk_9f,
-        stepInst, readReg32, writeReg32, bt_74_5, bt_8a_5, bt_97_3,
+        mlk_77, mlk_7a, mlk_7d, mlk_80, mlk_82,
+        mlk_87, mlk_8a, mlk_90, mlk_96, mlk_98,
+        mlk_9d, mlk_a0, mlk_a3, mlk_a5, mlk_a7,
+        mlk_a8, mlk_ad,
+        stepInst, readReg32, writeReg32, bt_82_5, bt_98_5, bt_a5_3,
         trunc32_zeroExtend64, hr11, hy, hz, hm,
         Nat.reduceAdd, Bool.false_eq_true, Bool.not_false, Bool.not_true, ↓reduceIte]
       exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- **Theorem 1 (`check_isa_profile_mask_sound`)**:
-Exact 160-byte `nobleCheckIsaProfileMaskBytes` executes in `<= 58` steps for ANY
+Exact 174-byte `nobleCheckIsaProfileMaskBytes` executes in `<= 63` steps for ANY
 `(req, leaf1_ecx, leaf7_ebx, xcr0)`, returns `checkIsaProfileMaskSpec req leaf1_ecx leaf7_ebx xcr0`,
 and preserves all System V AMD64 callee-saved registers (`rbx, rbp, r12..r15`), `rsp`, and `retPc`. -/
 theorem check_isa_profile_mask_sound
@@ -1401,7 +1614,7 @@ theorem check_isa_profile_mask_sound
       (BitVec.zeroExtend 64 l1) (BitVec.zeroExtend 64 l7) (BitVec.zeroExtend 64 xcr0)
       rbx0 rbp0 r12_0 r13_0 r14_0 r15_0 rsp0 retAddr baseStack
     ∃ post : CheckEnvState,
-      execCheckEnvBytes nobleCheckIsaProfileMaskBytes hw 58 init = some post ∧
+      execCheckEnvBytes nobleCheckIsaProfileMaskBytes hw 63 init = some post ∧
       post.rax = checkIsaProfileMaskSpec req l1 l7 xcr0 ∧
       sysvCalleeSavedPreserved init post retAddr := by
   intro init
@@ -1424,7 +1637,7 @@ theorem check_isa_profile_mask_sound
     exact ⟨_, rfl, rfl, rfl, rfl,
       trunc32_zeroExtend64 l1, trunc32_zeroExtend64 l7, trunc32_zeroExtend64 xcr0,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  rcases hpro 55 with ⟨s0, h0, hpc0, hnh0, hrdi0, hr9, hr10, hr11, hrbx0, hrbp0, hr12, hr13, hr14, hr15, hrsp0, hsm0⟩
+  rcases hpro 60 with ⟨s0, h0, hpc0, hnh0, hrdi0, hr9, hr10, hr11, hrbx0, hrbp0, hr12, hr13, hr14, hr15, hrsp0, hsm0⟩
   rcases mask_eval_cpuid_bits hw s0 20 hpc0 hnh0 with
     ⟨s1, h1, hpc1, hnh1, hrax1, hrdi1, _, _, hr11_1, hrbx1, hrbp1, hr12_1, hr13_1, hr14_1, hr15_1, hrsp1, hsm1⟩
   have hr11_1' : BitVec.truncate 32 s1.r11 = xcr0 := by rw [hr11_1]; exact hr11
@@ -1572,13 +1785,13 @@ private theorem env_probe_phase (hw : CpuHwEnv)
           by simp only [hlt1, hos, ↓reduceIte],
           rfl, rfl, rfl, rfl, rfl, rfl, by simp, by simp [hsubne]⟩
 
-/-- Phase 2 of `envProg` (`pc = 0x48 .. 0xa8`): 7 CPUID capability bits (35 steps). -/
+/-- Phase 2 of `envProg` (`pc = 0x48 .. 0xb6`): 8 CPUID capability bits incl. POPCNT (40 steps). -/
 private theorem env_eval_cpuid_bits (hw : CpuHwEnv) (s : CheckEnvState) (fuel : Nat)
     (hpc : s.pc = 0x48) (hnh : s.halted = false) :
     let l1 := BitVec.truncate 32 s.r9
     let l7 := BitVec.truncate 32 s.r10
     let acc : BitVec 32 :=
-      (((((((0#32
+      ((((((((0#32
         ||| ((l1 >>> 27) &&& 1#32))
         ||| (((l1 >>> 28) &&& 1#32) <<< 1))
         ||| (((l7 >>> 5) &&& 1#32) <<< 2))
@@ -1586,9 +1799,10 @@ private theorem env_eval_cpuid_bits (hw : CpuHwEnv) (s : CheckEnvState) (fuel : 
         ||| (((l7 >>> 8) &&& 1#32) <<< 4))
         ||| (((l7 >>> 16) &&& 1#32) <<< 5))
         ||| (((l7 >>> 30) &&& 1#32) <<< 6))
+        ||| (((l1 >>> 23) &&& 1#32) <<< 9))
     ∃ s1 : CheckEnvState,
-      execProg envProg hw (fuel + 35) s = execProg envProg hw fuel s1 ∧
-      s1.pc = 0xa8 ∧ s1.halted = false ∧
+      execProg envProg hw (fuel + 40) s = execProg envProg hw fuel s1 ∧
+      s1.pc = 0xb6 ∧ s1.halted = false ∧
       s1.rax = BitVec.zeroExtend 64 acc ∧
       s1.rdi = s.rdi ∧ s1.r9 = s.r9 ∧ s1.r10 = s.r10 ∧ s1.r11 = s.r11 ∧
       s1.rbp = s.rbp ∧ s1.r12 = s.r12 ∧ s1.r13 = s.r13 ∧
@@ -1606,25 +1820,27 @@ private theorem env_eval_cpuid_bits (hw : CpuHwEnv) (s : CheckEnvState) (fuel : 
     elk_7e, elk_81, elk_84, elk_87, elk_8a,
     elk_8c, elk_8f, elk_92, elk_95, elk_98,
     elk_9a, elk_9d, elk_a0, elk_a3, elk_a6,
+    elk_a8, elk_ab, elk_ae, elk_b1, elk_b4,
     stepInst, readReg32, writeReg32, trunc32_zeroExtend64,
     Nat.reduceAdd, Nat.reduceMod, Bool.false_eq_true, ↓reduceIte]
   exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-- Phase 3 of `envProg` (`pc = 0xa8 .. ret`): XCR0 YMM/ZMM bits, final compare,
+/-- Phase 3 of `envProg` (`pc = 0xb6 .. ret`): XCR0 YMM/ZMM bits, final compare,
 `popq %rbx`, and `retq` (at most 22 steps). -/
 private theorem env_eval_xcr0_pop_ret (hw : CpuHwEnv) (s : CheckEnvState)
     (l1 l7 xcr0 : BitVec 32)
-    (hpc : s.pc = 0xa8) (hnh : s.halted = false)
+    (hpc : s.pc = 0xb6) (hnh : s.halted = false)
     (hr11 : BitVec.truncate 32 s.r11 = xcr0)
     (hrax : s.rax = BitVec.zeroExtend 64
-      (((((((0#32
+      ((((((((0#32
         ||| ((l1 >>> 27) &&& 1#32))
         ||| (((l1 >>> 28) &&& 1#32) <<< 1))
         ||| (((l7 >>> 5) &&& 1#32) <<< 2))
         ||| (((l7 >>> 3) &&& 1#32) <<< 3))
         ||| (((l7 >>> 8) &&& 1#32) <<< 4))
         ||| (((l7 >>> 16) &&& 1#32) <<< 5))
-        ||| (((l7 >>> 30) &&& 1#32) <<< 6))) :
+        ||| (((l7 >>> 30) &&& 1#32) <<< 6))
+        ||| (((l1 >>> 23) &&& 1#32) <<< 9))) :
     ∃ post : CheckEnvState,
       execProg envProg hw 22 s = some post ∧
       post.halted = true ∧
@@ -1648,18 +1864,18 @@ private theorem env_eval_xcr0_pop_ret (hw : CpuHwEnv) (s : CheckEnvState)
     cases hm : ((BitVec.zeroExtend 64 _ &&& _) == _)
     all_goals
       simp only [execProg, stepProg,
-        elk_a8, elk_ab, elk_ae, elk_b1, elk_b3,
-        elk_b8, elk_bb, elk_c1, elk_c7, elk_c9,
-        elk_ce, elk_d1, elk_d4, elk_d6, elk_d8, elk_d9,
-        elk_da, elk_df, elk_e0,
-        stepInst, readReg32, writeReg32, bt_b3_5, bt_c9_5, bt_d6_4,
+        elk_b6, elk_b9, elk_bc, elk_bf, elk_c1,
+        elk_c6, elk_c9, elk_cf, elk_d5, elk_d7,
+        elk_dc, elk_df, elk_e2, elk_e4, elk_e6, elk_e7,
+        elk_e8, elk_ed, elk_ee,
+        stepInst, readReg32, writeReg32, bt_c1_5, bt_d7_5, bt_e4_4,
         trunc32_zeroExtend64, hr11, hy, hz, hm,
         Nat.reduceAdd, Bool.false_eq_true, Bool.not_false, Bool.not_true, ↓reduceIte]
       exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- **Master Execution Theorem (`noble_check_env_exec_sound`)**:
 For ANY hardware `hw : CpuHwEnv` and ANY request bitmask `req : BitVec 64`,
-225-byte `nobleCheckEnvBytes` executes without faulting in `<= 96` steps, returns
+239-byte `nobleCheckEnvBytes` executes without faulting in `<= 96` steps, returns
 `checkIsaProfileMaskSpec req hw.leaf1Ecx hw.leaf7Ebx hw.effectiveXcr0Lo`,
 executes `xgetbv` iff `hw.hasOsxsave = true`, and preserves ALL System V AMD64
 callee-saved registers (`rbx` across `cpuid`!, `rbp`, `r12..r15`), `rsp`, and `retPc`. -/
@@ -1677,7 +1893,7 @@ theorem noble_check_env_exec_sound
   unfold execCheckEnvBytes
   rw [decode_nobleCheckEnvBytes]
   dsimp only
-  rcases env_probe_phase hw req rbx0 rbp0 r12_0 r13_0 r14_0 r15_0 rsp0 retAddr baseStack 57 with
+  rcases env_probe_phase hw req rbx0 rbp0 r12_0 r13_0 r14_0 r15_0 rsp0 retAddr baseStack 62 with
     ⟨k, s1, hkle, hkexec, hpc1, hnh1, hrdi1, hr9_1, hr10_1, hr11_1, hxget1,
      hrbp1, hr12_1, hr13_1, hr14_1, hr15_1, hrsp1, hsmRbx, hsmRet⟩
   rcases env_eval_cpuid_bits hw s1 22 hpc1 hnh1 with
@@ -1687,7 +1903,7 @@ theorem noble_check_env_exec_sound
   rw [hr9_1, hr10_1] at hrax2
   rcases env_eval_xcr0_pop_ret hw s2 hw.leaf1Ecx hw.leaf7Ebx hw.effectiveXcr0Lo hpc2 hnh2 hr11_2' hrax2 with
     ⟨post, h3exec, hhalt, hraxP, hrbxP, hrbpP, hr12P, hr13P, hr14P, hr15P, hrspP, hretP, hxgetP⟩
-  have hcomb : execProg envProg hw (57 + k) init = some post := by
+  have hcomb : execProg envProg hw (62 + k) init = some post := by
     rw [hkexec, h2exec, h3exec]
   have h96 : execProg envProg hw 96 init = some post :=
     execProg_fuel_mono envProg hw hcomb (by omega)
@@ -1712,36 +1928,36 @@ private theorem check_spec_avx2_eq_one_iff (l1 l7 xcr0 : BitVec 32) :
     checkIsaProfileMaskSpec PROFILE_AVX2 l1 l7 xcr0 = 1#64 ↔ avx2Eligible l1 l7 xcr0 := by
   unfold checkIsaProfileMaskSpec avx2Eligible
   dsimp only
-  rw [availMask64_as_pack9, pack9_and_avx2_iff]
+  rw [availMask64_as_pack10, pack10_and_avx2_iff]
   constructor
   · intro h
-    cases hc : (bit32 l1 27 && bit32 l1 28 && bit32 l7 5 && ((xcr0 &&& 0x6#32) == 0x6#32))
+    cases hc : (bit32 l1 27 && bit32 l1 28 && bit32 l1 23 && bit32 l7 5 && ((xcr0 &&& 0x6#32) == 0x6#32))
     · rw [hc] at h; simp at h
     · simp only [Bool.and_eq_true, beq_iff_eq] at hc
-      exact ⟨hc.1.1.1, hc.1.1.2, hc.1.2, hc.2⟩
-  · rintro ⟨h0, h1, h2, h7⟩
+      exact ⟨hc.1.1.1.1, hc.1.1.1.2, hc.1.1.2, hc.1.2, hc.2⟩
+  · rintro ⟨h0, h1, h9, h2, h7⟩
     have hb7 : ((xcr0 &&& 0x6#32) == 0x6#32) = true := beq_iff_eq.mpr h7
-    simp [h0, h1, h2, hb7]
+    simp [h0, h1, h9, h2, hb7]
 
 private theorem check_spec_avx512_eq_one_iff (l1 l7 xcr0 : BitVec 32) :
     checkIsaProfileMaskSpec PROFILE_AVX512 l1 l7 xcr0 = 1#64 ↔ avx512Eligible l1 l7 xcr0 := by
   unfold checkIsaProfileMaskSpec avx512Eligible
   dsimp only
-  rw [availMask64_as_pack9, pack9_and_avx512_iff]
+  rw [availMask64_as_pack10, pack10_and_avx512_iff]
   constructor
   · intro h
-    cases hc : (bit32 l1 27 && bit32 l1 28 && bit32 l7 5 && bit32 l7 3 &&
+    cases hc : (bit32 l1 27 && bit32 l1 28 && bit32 l1 23 && bit32 l7 5 && bit32 l7 3 &&
                 bit32 l7 8 && bit32 l7 16 && bit32 l7 30 &&
                 ((xcr0 &&& 0x6#32) == 0x6#32) && ((xcr0 &&& 0xe6#32) == 0xe6#32))
     · rw [hc] at h; simp at h
     · simp only [Bool.and_eq_true, beq_iff_eq] at hc
-      exact ⟨hc.1.1.1.1.1.1.1.1, hc.1.1.1.1.1.1.1.2, hc.1.1.1.1.1.1.2,
-             hc.1.1.1.1.1.2, hc.1.1.1.1.2, hc.1.1.1.2, hc.1.1.2, hc.2⟩
-  · rintro ⟨h0, h1, h2, h3, h4, h5, h6, h8⟩
+      exact ⟨hc.1.1.1.1.1.1.1.1.1, hc.1.1.1.1.1.1.1.1.2, hc.1.1.1.1.1.1.1.2,
+             hc.1.1.1.1.1.1.2, hc.1.1.1.1.1.2, hc.1.1.1.1.2, hc.1.1.1.2, hc.1.1.2, hc.2⟩
+  · rintro ⟨h0, h1, h9, h2, h3, h4, h5, h6, h8⟩
     have h7 : (xcr0 &&& 0x6#32) = 0x6#32 := xcr0_zmm_implies_ymm xcr0 h8
     have hb7 : ((xcr0 &&& 0x6#32) == 0x6#32) = true := beq_iff_eq.mpr h7
     have hb8 : ((xcr0 &&& 0xe6#32) == 0xe6#32) = true := beq_iff_eq.mpr h8
-    simp [h0, h1, h2, h3, h4, h5, h6, hb7, hb8]
+    simp [h0, h1, h9, h2, h3, h4, h5, h6, hb7, hb8]
 
 /-- **Theorem 2 (`check_env_baseline_sound`)**:
 For `PROFILE_BASELINE = 0`, `noble_check_env_x86` ALWAYS returns `1#64` on ANY x86_64 hardware
@@ -1765,11 +1981,11 @@ theorem check_env_baseline_sound
   simp
 
 /-- **Theorem 3 (`check_env_avx2_sound`)**:
-Live 225-byte `nobleCheckEnvBytes` with `req = PROFILE_AVX2`:
+Live 239-byte `nobleCheckEnvBytes` with `req = PROFILE_AVX2`:
 - halts cleanly in `<= 96` steps without faulting,
 - preserves ALL System V AMD64 callee-saved registers (`rbx` across `cpuid`!, `rbp`, `r12..r15`), `rsp`, and `retPc`,
 - returns `post.rax = 1#64` **if and only if**
-  `OSXSAVE = 1 ∧ AVX = 1 ∧ AVX2 = 1 ∧ (XCR0 & 0x6 == 0x6)`. -/
+  `OSXSAVE = 1 ∧ AVX = 1 ∧ POPCNT = 1 ∧ AVX2 = 1 ∧ (XCR0 & 0x6 == 0x6)` (checking CPUID leaf 1 ECX bit 23 `POPCNT` required by `k1_avx2_lut`!). -/
 theorem check_env_avx2_sound
     (hw : CpuHwEnv)
     (rbx0 rbp0 r12_0 r13_0 r14_0 r15_0 rsp0 retAddr : BitVec 64)
@@ -1782,6 +1998,7 @@ theorem check_env_avx2_sound
       (post.rax = 1#64 ↔
         bit32 hw.leaf1Ecx 27 = true ∧
         bit32 hw.leaf1Ecx 28 = true ∧
+        bit32 hw.leaf1Ecx 23 = true ∧
         bit32 hw.leaf7Ebx 5 = true ∧
         (hw.xcr0Lo &&& 0x6#32) = 0x6#32) := by
   intro init
@@ -1791,19 +2008,19 @@ theorem check_env_avx2_sound
   rw [hrax, check_spec_avx2_eq_one_iff]
   unfold avx2Eligible CpuHwEnv.effectiveXcr0Lo CpuHwEnv.hasOsxsave
   constructor
-  · rintro ⟨h0, h1, h2, h7⟩
+  · rintro ⟨h0, h1, h9, h2, h7⟩
     rw [h0] at h7; simp only [↓reduceIte] at h7
-    exact ⟨h0, h1, h2, h7⟩
-  · rintro ⟨h0, h1, h2, h7⟩
-    refine ⟨h0, h1, h2, ?_⟩
+    exact ⟨h0, h1, h9, h2, h7⟩
+  · rintro ⟨h0, h1, h9, h2, h7⟩
+    refine ⟨h0, h1, h9, h2, ?_⟩
     rw [h0]; simp only [↓reduceIte]; exact h7
 
 /-- **Theorem 4 (`check_env_avx512_sound`)**:
-Live 225-byte `nobleCheckEnvBytes` with `req = PROFILE_AVX512`:
+Live 239-byte `nobleCheckEnvBytes` with `req = PROFILE_AVX512`:
 - halts cleanly in `<= 96` steps without faulting,
 - preserves ALL System V AMD64 callee-saved registers (`rbx` across `cpuid`!, `rbp`, `r12..r15`), `rsp`, and `retPc`,
 - returns `post.rax = 1#64` **if and only if**
-  `OSXSAVE = 1 ∧ AVX = 1 ∧ AVX2 = 1 ∧ BMI1 = 1 ∧ BMI2 = 1 ∧ AVX512F = 1 ∧ AVX512BW = 1 ∧ (XCR0 & 0xe6 == 0xe6)`. -/
+  `OSXSAVE = 1 ∧ AVX = 1 ∧ POPCNT = 1 ∧ AVX2 = 1 ∧ BMI1 = 1 ∧ BMI2 = 1 ∧ AVX512F = 1 ∧ AVX512BW = 1 ∧ (XCR0 & 0xe6 == 0xe6)`. -/
 theorem check_env_avx512_sound
     (hw : CpuHwEnv)
     (rbx0 rbp0 r12_0 r13_0 r14_0 r15_0 rsp0 retAddr : BitVec 64)
@@ -1816,6 +2033,7 @@ theorem check_env_avx512_sound
       (post.rax = 1#64 ↔
         bit32 hw.leaf1Ecx 27 = true ∧
         bit32 hw.leaf1Ecx 28 = true ∧
+        bit32 hw.leaf1Ecx 23 = true ∧
         bit32 hw.leaf7Ebx 5 = true ∧
         bit32 hw.leaf7Ebx 3 = true ∧
         bit32 hw.leaf7Ebx 8 = true ∧
@@ -1829,11 +2047,11 @@ theorem check_env_avx512_sound
   rw [hrax, check_spec_avx512_eq_one_iff]
   unfold avx512Eligible CpuHwEnv.effectiveXcr0Lo CpuHwEnv.hasOsxsave
   constructor
-  · rintro ⟨h0, h1, h2, h3, h4, h5, h6, h8⟩
+  · rintro ⟨h0, h1, h9, h2, h3, h4, h5, h6, h8⟩
     rw [h0] at h8; simp only [↓reduceIte] at h8
-    exact ⟨h0, h1, h2, h3, h4, h5, h6, h8⟩
-  · rintro ⟨h0, h1, h2, h3, h4, h5, h6, h8⟩
-    refine ⟨h0, h1, h2, h3, h4, h5, h6, ?_⟩
+    exact ⟨h0, h1, h9, h2, h3, h4, h5, h6, h8⟩
+  · rintro ⟨h0, h1, h9, h2, h3, h4, h5, h6, h8⟩
+    refine ⟨h0, h1, h9, h2, h3, h4, h5, h6, ?_⟩
     rw [h0]; simp only [↓reduceIte]; exact h8
 
 /-- **Theorem 5 (`check_env_fail_closed_when_xcr0_disabled`)**:
@@ -1882,7 +2100,7 @@ theorem check_env_fail_closed_when_xcr0_disabled
       have hone : checkIsaProfileMaskSpec PROFILE_AVX512 hw.leaf1Ecx hw.leaf7Ebx hw.effectiveXcr0Lo = 1#64 := by
         unfold checkIsaProfileMaskSpec; dsimp only; rw [hc]; rfl
       have helig := (check_spec_avx512_eq_one_iff hw.leaf1Ecx hw.leaf7Ebx hw.effectiveXcr0Lo).mp hone
-      rcases helig with ⟨h0, _, _, _, _, _, _, h8⟩
+      rcases helig with ⟨h0, _, _, _, _, _, _, _, h8⟩
       unfold CpuHwEnv.effectiveXcr0Lo CpuHwEnv.hasOsxsave at h8
       rw [h0] at h8; simp only [↓reduceIte] at h8
       exact hne h8
@@ -1901,7 +2119,7 @@ theorem check_env_fail_closed_when_xcr0_disabled
       have hone : checkIsaProfileMaskSpec PROFILE_AVX2 hw.leaf1Ecx hw.leaf7Ebx hw.effectiveXcr0Lo = 1#64 := by
         unfold checkIsaProfileMaskSpec; dsimp only; rw [hc]; rfl
       have helig := (check_spec_avx2_eq_one_iff hw.leaf1Ecx hw.leaf7Ebx hw.effectiveXcr0Lo).mp hone
-      rcases helig with ⟨h0, _, _, h7⟩
+      rcases helig with ⟨h0, _, _, _, h7⟩
       unfold CpuHwEnv.effectiveXcr0Lo CpuHwEnv.hasOsxsave at h7
       rw [h0] at h7; simp only [↓reduceIte] at h7
       exact hneYmm h7
@@ -1927,10 +2145,10 @@ theorem check_env_xgetbv_never_without_osxsave
   exact ⟨post, hex, by rw [hxget, hno]⟩
 
 /-- **Theorem 7 (`check_env_unknown_bits_fail_closed`)**:
-Any request bitmask setting an unknown/reserved capability bit (`req.toNat ≥ 512`) fails closed
+Any request bitmask setting an unknown/reserved capability bit (`req.toNat ≥ 1024`) fails closed
 and returns `0#64` on EVERY hardware environment. -/
 theorem check_env_unknown_bits_fail_closed
-    (hw : CpuHwEnv) (req : BitVec 64) (hunk : req.toNat ≥ 512)
+    (hw : CpuHwEnv) (req : BitVec 64) (hunk : req.toNat ≥ 1024)
     (rbx0 rbp0 r12_0 r13_0 r14_0 r15_0 rsp0 retAddr : BitVec 64)
     (baseStack : BitVec 64 → BitVec 64) :
     let init := initCheckEnvState req 0#64 0#64 0#64
@@ -1945,8 +2163,8 @@ theorem check_env_unknown_bits_fail_closed
   rw [hrax]
   unfold checkIsaProfileMaskSpec
   dsimp only
-  have hlt : (BitVec.zeroExtend 64 (availMask32 hw.leaf1Ecx hw.leaf7Ebx hw.effectiveXcr0Lo)).toNat < 512 :=
-    availMask32_lt_512 _ _ _
+  have hlt : (BitVec.zeroExtend 64 (availMask32 hw.leaf1Ecx hw.leaf7Ebx hw.effectiveXcr0Lo)).toNat < 1024 :=
+    availMask32_lt_1024 _ _ _
   have hne : (BitVec.zeroExtend 64 (availMask32 hw.leaf1Ecx hw.leaf7Ebx hw.effectiveXcr0Lo) &&& req) ≠ req := by
     intro heq
     have hle : (BitVec.zeroExtend 64 (availMask32 hw.leaf1Ecx hw.leaf7Ebx hw.effectiveXcr0Lo) &&& req).toNat ≤
@@ -1963,7 +2181,7 @@ Direct PCC bridge from verified boot/ISA guard to `InstallOK`:
 For ANY `profile : IsaProfile` (`baseline_x86_64`, `avx2_ymm_xcr0`, `avx512_zmm_xcr0`) and ANY
 hardware environment `hw`, if `nobleCheckEnvBytes` executes and returns `post.rax = 1#64`, then
 `InstallOK hw profile` holds (establishing the exact hardware eligibility precondition required to
-install `k1_base_scalar` / `k1_avx2_lut` / `resp_index_lf_avx512` / `bytes_eq_avx512`!). -/
+install `k1_base_scalar` / `k1_avx2_lut` (incl. `POPCNT`!) / `resp_index_lf_avx512` / `bytes_eq_avx512`!). -/
 theorem check_env_establishes_InstallOK
     (hw : CpuHwEnv) (profile : IsaProfile)
     (rbx0 rbp0 r12_0 r13_0 r14_0 r15_0 rsp0 retAddr : BitVec 64)
@@ -1982,7 +2200,7 @@ theorem check_env_establishes_InstallOK
         ⟨p', hex', _, hiff⟩
       rw [hex] at hex'
       injection hex' with hpeq; subst hpeq
-      rcases hiff.mp hok with ⟨h0, h1, h2, h7⟩
+      rcases hiff.mp hok with ⟨h0, h1, h9, h2, h7⟩
       have hge7 : hw.maxBasicLeaf.toNat ≥ 7 := by
         by_cases hlt7 : hw.maxBasicLeaf.toNat < 7
         · exfalso
@@ -1990,14 +2208,14 @@ theorem check_env_establishes_InstallOK
           simp only [hlt7, ↓reduceIte, bit32_zero_false] at h2
           cases h2
         · omega
-      exact ⟨hge7, h0, h1, h2, h7⟩
+      exact ⟨hge7, h0, h1, h9, h2, h7⟩
   | avx512_zmm_xcr0 =>
       simp only [isaProfileMask] at hex
       rcases check_env_avx512_sound hw rbx0 rbp0 r12_0 r13_0 r14_0 r15_0 rsp0 retAddr baseStack with
         ⟨p', hex', _, hiff⟩
       rw [hex] at hex'
       injection hex' with hpeq; subst hpeq
-      rcases hiff.mp hok with ⟨h0, h1, h2, h3, h4, h5, h6, h8⟩
+      rcases hiff.mp hok with ⟨h0, h1, h9, h2, h3, h4, h5, h6, h8⟩
       have hge7 : hw.maxBasicLeaf.toNat ≥ 7 := by
         by_cases hlt7 : hw.maxBasicLeaf.toNat < 7
         · exfalso
@@ -2005,7 +2223,7 @@ theorem check_env_establishes_InstallOK
           simp only [hlt7, ↓reduceIte, bit32_zero_false] at h2
           cases h2
         · omega
-      exact ⟨hge7, h0, h1, h2, h3, h4, h5, h6, h8⟩
+      exact ⟨hge7, h0, h1, h9, h2, h3, h4, h5, h6, h8⟩
 
 /-- **Theorem 9 (`check_env_install_ok_iff`)**:
 Complete bi-implication: `nobleCheckEnvBytes` returns `1#64` iff `InstallOK hw profile` holds,
@@ -2034,8 +2252,8 @@ theorem check_env_install_ok_iff
       · intro hok
         exact check_env_establishes_InstallOK hw .avx2_ymm_xcr0
           rbx0 rbp0 r12_0 r13_0 r14_0 r15_0 rsp0 retAddr baseStack post hex hok
-      · rintro ⟨_, h0, h1, h2, h7⟩
-        exact hiff.mpr ⟨h0, h1, h2, h7⟩
+      · rintro ⟨_, h0, h1, h9, h2, h7⟩
+        exact hiff.mpr ⟨h0, h1, h9, h2, h7⟩
   | avx512_zmm_xcr0 =>
       rcases check_env_avx512_sound hw rbx0 rbp0 r12_0 r13_0 r14_0 r15_0 rsp0 retAddr baseStack with
         ⟨post, hex, hsysv, hiff⟩
@@ -2044,22 +2262,34 @@ theorem check_env_install_ok_iff
       · intro hok
         exact check_env_establishes_InstallOK hw .avx512_zmm_xcr0
           rbx0 rbp0 r12_0 r13_0 r14_0 r15_0 rsp0 retAddr baseStack post hex hok
-      · rintro ⟨_, h0, h1, h2, h3, h4, h5, h6, h8⟩
-        exact hiff.mpr ⟨h0, h1, h2, h3, h4, h5, h6, h8⟩
+      · rintro ⟨_, h0, h1, h9, h2, h3, h4, h5, h6, h8⟩
+        exact hiff.mpr ⟨h0, h1, h9, h2, h3, h4, h5, h6, h8⟩
 
 /-! ============================================================================
     SECTION 9: Fail-Closed Negative Controls (Buggy Boot Guards Refuted!)
     ============================================================================ -/
 
-/-- Synthetic adversarial hardware: CPUID advertises full AVX-512 + AVX2 + OSXSAVE,
+/-- Synthetic adversarial hardware: CPUID advertises full AVX-512 + AVX2 + POPCNT + OSXSAVE,
 but OS left `XCR0 = 0x2` (SSE-only — YMM and ZMM states disabled!). -/
 def sseOnlyXcr0Hw : CpuHwEnv where
+  cpuid := fun leaf _ =>
+    if leaf == 0#32 then { eax := 0x10#32, ebx := 0x68747541#32, ecx := 0#32, edx := 0#32 }
+    else if leaf == 1#32 then { eax := 0#32, ebx := 0#32, ecx := 0x18800000#32, edx := 0#32 }
+    else if leaf == 7#32 then { eax := 0#32, ebx := 0x40010128#32, ecx := 0#32, edx := 0#32 }
+    else { eax := 0#32, ebx := 0#32, ecx := 0#32, edx := 0#32 }
+  xcr0Lo := 0x2#32
+  xcr0Hi := 0x0#32
+
+/-- Synthetic adversarial hardware: CPUID advertises OSXSAVE + AVX + AVX2 + BMI1/2 + AVX-512F/BW
+and OS enabled full YMM+ZMM XCR0 (`0xe6`), **BUT `CPUID.1:ECX.POPCNT[23] == 0`** (would `#UD` on
+`k1_avx2_lut`'s `popcnt` instruction!). -/
+def noPopcntAvx2Hw : CpuHwEnv where
   cpuid := fun leaf _ =>
     if leaf == 0#32 then { eax := 0x10#32, ebx := 0x68747541#32, ecx := 0#32, edx := 0#32 }
     else if leaf == 1#32 then { eax := 0#32, ebx := 0#32, ecx := 0x18000000#32, edx := 0#32 }
     else if leaf == 7#32 then { eax := 0#32, ebx := 0x40010128#32, ecx := 0#32, edx := 0#32 }
     else { eax := 0#32, ebx := 0#32, ecx := 0#32, edx := 0#32 }
-  xcr0Lo := 0x2#32
+  xcr0Lo := 0xe6#32
   xcr0Hi := 0x0#32
 
 /-- Synthetic legacy hardware: `OSXSAVE = 0` (`CPUID(1,0).ECX = 0`), so `xgetbv` raises `#UD`! -/
@@ -2081,7 +2311,7 @@ private theorem dec_buggy1 : decodeProgram buggyNoXcr0CheckBytes =
 
 /-- **Negative Control 1 (`neg_buggy_no_xcr0_check_refuted`)**:
 A guard that returns `1` without checking `XCR0` is mathematically refuted because on
-`sseOnlyXcr0Hw` (where CPUID advertises AVX2/AVX-512 but `XCR0 = 0x2`), `InstallOK` is FALSE! -/
+`sseOnlyXcr0Hw` (where CPUID advertises AVX2/AVX-512/POPCNT but `XCR0 = 0x2`), `InstallOK` is FALSE! -/
 theorem neg_buggy_no_xcr0_check_refuted :
     ¬ (∀ hw : CpuHwEnv, ∀ post : CheckEnvState,
         execCheckEnvBytes buggyNoXcr0CheckBytes hw 10
@@ -2101,7 +2331,7 @@ theorem neg_buggy_no_xcr0_check_refuted :
     exact ⟨_, rfl, rfl⟩
   rcases hex with ⟨post, hrun, hrax⟩
   have hok := hall sseOnlyXcr0Hw post hrun hrax
-  rcases hok with ⟨_, _, _, _, hxcr⟩
+  rcases hok with ⟨_, _, _, _, _, hxcr⟩
   have hne : (sseOnlyXcr0Hw.xcr0Lo &&& 0x6#32) ≠ 0x6#32 := by decide
   exact hne hxcr
 
@@ -2174,6 +2404,84 @@ theorem neg_buggy_unguarded_xgetbv_ud_refuted :
     trunc32_zeroExtend64, hno, Bool.and_false, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte]
   rfl
 
+/-- Buggy guard #4: checks `OSXSAVE | AVX | XCR0_YMM` cleanly (saving `rbx`), **but omits
+`CPUID.1:ECX.POPCNT[23]`** — erroneously accepting `noPopcntAvx2Hw` where `k1_avx2_lut`'s `popcnt`
+would `#UD`! -/
+def buggyNoPopcntCheckBytes : List UInt8 := [
+  0x53,                                    -- pushq %rbx
+  0xb8, 0x01, 0x00, 0x00, 0x00,            -- movl $1, %eax
+  0x31, 0xc9,                              -- xorl %ecx, %ecx
+  0x0f, 0xa2,                              -- cpuid
+  0x41, 0x89, 0xc9,                        -- movl %ecx, %r9d
+  0x41, 0xf7, 0xc1, 0x00, 0x00, 0x00, 0x08,-- testl $0x08000000, %r9d (OSXSAVE)
+  0x74, 0x0a,                              -- je fail
+  0x31, 0xc9,                              -- xorl %ecx, %ecx
+  0x0f, 0x01, 0xd0,                        -- xgetbv
+  0xb8, 0x01, 0x00, 0x00, 0x00,            -- movl $1, %eax (omits POPCNT check!)
+  0x5b,                                    -- popq %rbx
+  0xc3,                                    -- retq
+  0x31, 0xc0,                              -- fail: xorl %eax, %eax
+  0x5b,                                    -- popq %rbx
+  0xc3                                     -- retq
+]
+
+private theorem dec_buggy4 : decodeProgram buggyNoPopcntCheckBytes =
+    some [⟨0, 1, .pushRbx⟩, ⟨1, 5, .movImm32Eax 1#32⟩, ⟨6, 2, .xor32Self .ecx⟩,
+          ⟨8, 2, .cpuid⟩, ⟨10, 3, .mov32 .r9d .ecx⟩,
+          ⟨13, 7, .test32R9Imm32 0x08000000#32⟩, ⟨20, 2, .jeRel8 10⟩,
+          ⟨22, 2, .xor32Self .ecx⟩, ⟨24, 3, .xgetbv⟩,
+          ⟨27, 5, .movImm32Eax 1#32⟩, ⟨32, 1, .popRbx⟩, ⟨33, 1, .ret⟩,
+          ⟨34, 2, .xor32Self .eax⟩, ⟨36, 1, .popRbx⟩, ⟨37, 1, .ret⟩] := by decide
+
+/-- **Negative Control 4 (`neg_buggy_no_popcnt_check_refuted`)**:
+A guard that checks `OSXSAVE` + `xgetbv` without checking `CPUID.1:ECX.POPCNT[23]` is
+mathematically refuted on `noPopcntAvx2Hw` (where `OSXSAVE=AVX=AVX2=1, XCR0=0xe6`, but
+`POPCNT=0`, so `InstallOK noPopcntAvx2Hw .avx2_ymm_xcr0` is FALSE — while our verified
+`nobleCheckEnvBytes` properly fails closed and returns `0#64` for both AVX2 and AVX-512!). -/
+theorem neg_buggy_no_popcnt_check_refuted :
+    ¬ (∀ hw : CpuHwEnv, ∀ post : CheckEnvState,
+        execCheckEnvBytes buggyNoPopcntCheckBytes hw 20
+          (initCheckEnvState PROFILE_AVX2 0#64 0#64 0#64
+            0#64 0#64 0#64 0#64 0#64 0#64 0x7FFF0008#64 0x400000#64 (fun _ => 0#64)) = some post →
+        post.rax = 1#64 → InstallOK hw .avx2_ymm_xcr0) ∧
+    (∃ post : CheckEnvState,
+        execCheckEnvBytes nobleCheckEnvBytes noPopcntAvx2Hw 96
+          (initCheckEnvState PROFILE_AVX2 0#64 0#64 0#64
+            0#64 0#64 0#64 0#64 0#64 0#64 0x7FFF0008#64 0x400000#64 (fun _ => 0#64)) = some post ∧
+        post.rax = 0#64) ∧
+    (∃ post : CheckEnvState,
+        execCheckEnvBytes nobleCheckEnvBytes noPopcntAvx2Hw 96
+          (initCheckEnvState PROFILE_AVX512 0#64 0#64 0#64
+            0#64 0#64 0#64 0#64 0#64 0#64 0x7FFF0008#64 0x400000#64 (fun _ => 0#64)) = some post ∧
+        post.rax = 0#64) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hall
+    have hex : ∃ post : CheckEnvState,
+        execCheckEnvBytes buggyNoPopcntCheckBytes noPopcntAvx2Hw 20
+          (initCheckEnvState PROFILE_AVX2 0#64 0#64 0#64
+            0#64 0#64 0#64 0#64 0#64 0#64 0x7FFF0008#64 0x400000#64 (fun _ => 0#64)) = some post ∧
+        post.rax = 1#64 := by
+      unfold execCheckEnvBytes
+      rw [dec_buggy4]
+      simp only [execProg, stepProg, lookupInst, stepInst, readReg32, writeReg32,
+        initCheckEnvState, noPopcntAvx2Hw,
+        Bool.false_eq_true, beq_self_eq_true, ↓reduceIte]
+      exact ⟨_, rfl, rfl⟩
+    rcases hex with ⟨post, hrun, hrax⟩
+    have hok := hall noPopcntAvx2Hw post hrun hrax
+    rcases hok with ⟨_, _, _, hpopcnt, _, _⟩
+    have hfalse : bit32 noPopcntAvx2Hw.leaf1Ecx 23 = false := by decide
+    rw [hfalse] at hpopcnt
+    cases hpopcnt
+  · rcases noble_check_env_exec_sound noPopcntAvx2Hw PROFILE_AVX2
+        0#64 0#64 0#64 0#64 0#64 0#64 0x7FFF0008#64 0x400000#64 (fun _ => 0#64) with
+      ⟨post, hex, hrax, _, _⟩
+    exact ⟨post, hex, by rw [hrax]; decide⟩
+  · rcases noble_check_env_exec_sound noPopcntAvx2Hw PROFILE_AVX512
+        0#64 0#64 0#64 0#64 0#64 0#64 0x7FFF0008#64 0x400000#64 (fun _ => 0#64) with
+      ⟨post, hex, hrax, _, _⟩
+    exact ⟨post, hex, by rw [hrax]; decide⟩
+
 /-! ============================================================================
     SECTION 10: Pure-Kernel Axiom Audit
     ============================================================================ -/
@@ -2195,5 +2503,6 @@ theorem neg_buggy_unguarded_xgetbv_ud_refuted :
 #print axioms neg_buggy_no_xcr0_check_refuted
 #print axioms neg_buggy_rbx_clobber_refuted
 #print axioms neg_buggy_unguarded_xgetbv_ud_refuted
+#print axioms neg_buggy_no_popcnt_check_refuted
 
 end X86_64CheckEnvSem
