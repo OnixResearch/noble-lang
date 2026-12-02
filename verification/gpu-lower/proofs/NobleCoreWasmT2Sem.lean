@@ -5,11 +5,14 @@ Standalone pure Lean 4.35 formalization (`0 sorryAx`, `0` native `bv_decide` axi
 strictly `["propext", "Classical.choice", "Quot.sound"]`) proving:
 
 1. **Hourglass Top Half (`elaborateCore_sound`)**:
-   Mechanical elaboration of structured `Noble Core` (POD structs/enums, second-class borrows
-   `let`/`inout`/`sink`, POD-only `Arena<ρ>` + `Handle<T, ρ>`, rank-1 generics with explicit
-   `LayoutDict` hash dictionaries, defunctionalized closures, bounded `for`, and bounded
-   `step(State, Event)`) down to the first-order `Noble SSA` waist preserves semantics for ALL
-   `CoreExpr` programs via ONE universal theorem (zero bespoke per-instance proofs).
+   Mechanical elaboration of the `CoreExpr` `UInt32` expression subset (scalar `UInt32` ops +
+   `ite`, rank-1 POD layout queries `sizeofT`/`offsetofT` via explicit `LayoutDict` dictionaries,
+   defunctionalized closures `applyClosure` over `ClosureTag`, and statically bounded `for`
+   unrolling `boundedFor`) down to the first-order `Noble SSA` waist (`SsaExpr`) preserves
+   semantics for ALL `CoreExpr` programs via ONE universal theorem (zero bespoke per-instance
+   proofs). Auxiliary `BorrowMode`, `ArenaState`/`Handle`, and `FrameState`/`FrameEvent` types
+   model the surrounding POD arena/handle and `step(State, Event)` contracts encoded into
+   `CoreExpr` (a borrow-checking type system is not formalized inside `CoreExpr` itself).
 
 2. **OOM Success-Region Contract (`vec_push_success_region_sound` & `always_oom_cheat_refuted`)**:
    For ANY POD layout `T` (`u32`, `u64`, `KvEntry` 16B struct, or any `LayoutDict` with
@@ -27,7 +30,7 @@ strictly `["propext", "Classical.choice", "Quot.sound"]`) proving:
    explicit import-boundary capability policy, stack-machine semantics, and ONE generic symbolic
    stack validator certifying exact emitted `.wasm` bytecode bodies for 3 distinct `Vec<T>`
    instantiations (`u32`, `u64`, `KvEntry` 16B struct), the portable `frame_step` handler, and
-   a defunctionalized closure + bounded `for` loop — plus 5 fail-closed negative controls.
+   a defunctionalized closure + bounded `for` loop — plus 6 fail-closed negative controls.
 
 5. **Honest Verification Tier Disclosure**:
    Every certified WASM artifact carries `VerificationTier.T2_WASM_BYTECODE` with
@@ -613,7 +616,10 @@ inductive WasmInstr where
   | endOp
   deriving DecidableEq, Repr
 
-/-- Decode unsigned LEB128 (up to 5 bytes, WASM 1.0 spec). -/
+/-- Decode canonical unsigned 32-bit LEB128 (`u32`, up to 5 bytes, WASM 1.0 spec §5.2.2).
+    Rejects > 5 bytes, rejects any 5th byte (`fuel == 0`, `shift == 28`) with non-zero unused
+    upper bits (`(b.toNat &&& 0xF0) != 0`, equivalently `b.toNat ≥ 16`), and enforces exact
+    32-bit unsigned range (`val < 2^32`). -/
 def decodeUleb128Aux : Nat → Nat → Nat → List UInt8 → Option (Nat × List UInt8)
   | 0, _, _, _ => none
   | _, _, _, [] => none
@@ -621,12 +627,46 @@ def decodeUleb128Aux : Nat → Nat → Nat → List UInt8 → Option (Nat × Lis
       let low := b.toNat &&& 0x7F
       let acc' := acc ||| (low <<< shift)
       if (b.toNat &&& 0x80) == 0 then
-        some (acc', rest)
+        if fuel == 0 && (b.toNat &&& 0xF0) != 0 then
+          none
+        else if acc' < 4294967296 then
+          some (acc', rest)
+        else
+          none
       else
         decodeUleb128Aux fuel acc' (shift + 7) rest
 
 def decodeUleb128 (bs : List UInt8) : Option (Nat × List UInt8) :=
   decodeUleb128Aux 5 0 0 bs
+
+private theorem decodeUleb128Aux_lt_u32 :
+    ∀ fuel acc shift bs v rest,
+      decodeUleb128Aux fuel acc shift bs = some (v, rest) → v < 4294967296 := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro acc shift bs v rest h
+      simp [decodeUleb128Aux] at h
+  | succ f ih =>
+      intro acc shift bs v rest h
+      cases bs with
+      | nil => simp [decodeUleb128Aux] at h
+      | cons b bs' =>
+          unfold decodeUleb128Aux at h
+          dsimp only at h
+          split at h
+          · split at h
+            · cases h
+            · split at h
+              · cases h
+                assumption
+              · cases h
+          · exact ih _ _ _ _ _ h
+
+/-- Every unsigned 32-bit LEB128 value accepted by `decodeUleb128` lies strictly in `[0, 2^32)`. -/
+theorem decodeUleb128_lt_u32 (bs : List UInt8) (v : Nat) (rest : List UInt8)
+    (h : decodeUleb128 bs = some (v, rest)) : v < 4294967296 :=
+  decodeUleb128Aux_lt_u32 5 0 0 bs v rest h
 
 /-- Decode canonical signed 32-bit LEB128 (`s32`, up to 5 bytes, WASM 1.0 spec §5.2.2). -/
 def decodeSleb128Aux : Nat → Nat → Nat → List UInt8 → Option (UInt32 × List UInt8)
@@ -1192,7 +1232,7 @@ theorem cert_wasm_frame_step_rejected_invariance (st : FrameState) (ev : FrameEv
       coreFrameStepNextSeq = st.seq := congrArg FrameState.seq hInv
   exact ⟨congrArg some hAcc, congrArg some hCnt, congrArg some hKv, congrArg some hSeq⟩
 
-/-! ## 7. Fail-Closed Negative Controls (5 Independent Rejection Proofs) -/
+/-! ## 7. Fail-Closed Negative Controls (6 Independent Rejection Proofs) -/
 
 /-- Negative Control 1: Invalid WASM opcode `0xFF` rejected fail-closed. -/
 def badMod_invalidOpcode : WasmModuleT2 :=
@@ -1241,6 +1281,16 @@ theorem neg_wrong_layout_size_rejected :
       (elaborateCoreExpr (coreVecPushStatus layoutKvEntry)) = false := by
   decide
 
+/-- Negative Control 6: Malformed unsigned 32-bit LEB128 5th byte with non-zero unused upper bits
+    (`0x10`, bit 4 set → WASM 1.0 `extra bits in varint` / 33-bit overflow) rejected fail-closed! -/
+def badMod_malformedLeb128_5thByte : WasmModuleT2 :=
+  { imports := [], funcBodyBytes := [0x20, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0B] }
+
+theorem neg_malformed_leb128_5th_byte_rejected :
+    decodeWasmBytes [0x20, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0B] = none ∧
+    validateWasmT2 pureNoImportPolicy badMod_malformedLeb128_5thByte (.var 0) = false :=
+  ⟨rfl, rfl⟩
+
 /-! ## 8. Master Certificate Closure (for Single-Shot `leanexport` + `nanoda_bin` 8 MB Audit) -/
 
 /-- Master certificate bundling the entire Hourglass + `T2` WASM theorem closure so
@@ -1249,6 +1299,7 @@ theorem noble_core_wasm_t2_master_certificate :
     canonicalWasmT2Boundary.tier = .T2_WASM_BYTECODE ∧
     canonicalWasmT2Boundary.hostWasmJitOutsideLeanTcb = true ∧
     (∀ e env, evalSsaExpr env (elaborateCoreExpr e) = evalCoreExpr env e) ∧
+    (∀ bs v rest, decodeUleb128 bs = some (v, rest) → v < 4294967296) ∧
     (∀ locals, execWasmBody locals wasmMod_vec_push_status_u32.funcBodyBytes =
       some (evalCoreExpr locals (coreVecPushStatus layoutU32))) ∧
     (∀ locals, execWasmBody locals wasmMod_vec_push_status_u64.funcBodyBytes =
@@ -1285,9 +1336,12 @@ theorem noble_core_wasm_t2_master_certificate :
     (validateWasmT2 pureNoImportPolicy badMod_alwaysOomWasm
       (elaborateCoreExpr (coreVecPushStatus layoutKvEntry)) = false) ∧
     (validateWasmT2 pureNoImportPolicy wasmMod_vec_push_status_u32
-      (elaborateCoreExpr (coreVecPushStatus layoutKvEntry)) = false) :=
+      (elaborateCoreExpr (coreVecPushStatus layoutKvEntry)) = false) ∧
+    (decodeWasmBytes [0x20, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0B] = none ∧
+      validateWasmT2 pureNoImportPolicy badMod_malformedLeb128_5thByte (.var 0) = false) :=
   ⟨rfl, rfl,
    elaborateCore_sound,
+   decodeUleb128_lt_u32,
    cert_vec_push_status_u32,
    cert_vec_push_status_u64,
    cert_vec_push_status_kv_entry,
@@ -1303,6 +1357,7 @@ theorem noble_core_wasm_t2_master_certificate :
    neg_stack_underflow_rejected,
    neg_unauthorized_import_rejected,
    neg_always_oom_wasm_rejected.1,
-   neg_wrong_layout_size_rejected⟩
+   neg_wrong_layout_size_rejected,
+   neg_malformed_leb128_5th_byte_rejected⟩
 
 end NobleCoreWasmT2Sem

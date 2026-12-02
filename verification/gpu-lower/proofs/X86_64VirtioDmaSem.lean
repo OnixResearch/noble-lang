@@ -39,6 +39,8 @@ device memory model**:
    - `virtio_rx_consume_validate_sound`
    - `virtio_rx_recycle_avail_sound`
    - `virtio_rx_full_cycle_ownership_conserved`
+   - `virtio_rx_full_cycle_device_mem_isolated` (packet-buffer footprint isolation & zero writes to
+     any device-owned descriptor buffer or `used_ring` across all 3 stages)
    - `double_fetch_buggy_refuted` (124-byte real x86_64 double-fetch binary mathematically refuted
      under a concrete adversarial `devOracle` witnessing `out_len = 9000 > max_pkt_len = 1526`
      despite returning `1`!)
@@ -3490,19 +3492,93 @@ theorem virtio_rx_recycle_avail_is_safe :
     · have h2 := (hC2 hId hOwn).1; rw [h2] at hrax; exact absurd hrax (by decide)
   · have h1 := (hC1 (by omega)).1; rw [h1] at hrax; exact absurd hrax (by decide)
 
-/-! ### 6.3 Full-Cycle Compositional Ownership Conservation Theorem -/
+/-! ### 6.3 Full-Cycle Compositional Ownership Conservation & Footprint Isolation Theorems -/
 
-/-- Abstract verified packet-processing stage: operates ONLY on the CPU-owned packet buffer
-`pktBuf d` (leaving `owner_table`, `avail_ring`, and `shadow_avail_idx` strictly preserved) and
-requires `owner1 d = .cpu` (zero CPU packet access while device-owned!). -/
-structure VerifiedPktProcessor (availBase ownerBase shadowBase : BitVec 64) where
+/-- Abstract verified packet-processing stage with explicit **packet-buffer footprint isolation**:
+each descriptor `d : Fin 256` owns a non-wrapping packet buffer `[pktBufBase d, pktBufBase d + pktBufCap d)`
+that is pairwise disjoint from all other descriptor buffers (`d1 ≠ d2`) and disjoint from
+`owner_table`, `avail_ring`, `used_ring`, `shadow_avail_idx`, and `state_out`.
+When processing the selected CPU-owned descriptor `d` (`owner1 d = .cpu`), `step` may mutate ONLY
+bytes inside `[pktBufBase d, pktBufBase d + pktBufCap d)`: every byte outside that range retains
+its exact pre-step value (`preserves_outside_pkt_buf`). -/
+structure VerifiedPktProcessor
+    (usedBase availBase ownerBase shadowBase stateOutBase : BitVec 64) where
+  pktBufBase : Fin 256 → BitVec 64
+  pktBufCap  : Fin 256 → BitVec 64
   step : Mem → (d : Fin 256) → (pktLen : BitVec 64) → Mem
-  preservesOwner : ∀ m d len (j : Fin 256),
-    step m d len (ownerBase + BitVec.ofNat 64 j.val) = m (ownerBase + BitVec.ofNat 64 j.val)
-  preservesAvail : ∀ m d len a,
-    inRange a (availBase, AVAIL_RING_BYTES) → step m d len a = m a
-  preservesShadow : ∀ m d len a,
-    inRange a (shadowBase, SHADOW_IDX_BYTES) → step m d len a = m a
+  pktBufNoWrap : ∀ d : Fin 256, noWrapB (pktBufBase d, pktBufCap d) = true
+  pktBufPairwiseDisjoint : ∀ d1 d2 : Fin 256, d1 ≠ d2 →
+    rangesDisjointB (pktBufBase d1, pktBufCap d1) (pktBufBase d2, pktBufCap d2) = true
+  pktBufDisjointOwner : ∀ d : Fin 256,
+    rangesDisjointB (pktBufBase d, pktBufCap d) (ownerBase, OWNER_TABLE_BYTES) = true
+  pktBufDisjointAvail : ∀ d : Fin 256,
+    rangesDisjointB (pktBufBase d, pktBufCap d) (availBase, AVAIL_RING_BYTES) = true
+  pktBufDisjointUsed : ∀ d : Fin 256,
+    rangesDisjointB (pktBufBase d, pktBufCap d) (usedBase, USED_RING_BYTES) = true
+  pktBufDisjointShadow : ∀ d : Fin 256,
+    rangesDisjointB (pktBufBase d, pktBufCap d) (shadowBase, SHADOW_IDX_BYTES) = true
+  pktBufDisjointStateOut : ∀ d : Fin 256,
+    rangesDisjointB (pktBufBase d, pktBufCap d) (stateOutBase, STATE_OUT_BYTES) = true
+  preserves_outside_pkt_buf : ∀ m d len a,
+    ¬ inRange a (pktBufBase d, pktBufCap d) → step m d len a = m a
+
+theorem VerifiedPktProcessor.preservesOwner
+    {usedBase availBase ownerBase shadowBase stateOutBase : BitVec 64}
+    (proc : VerifiedPktProcessor usedBase availBase ownerBase shadowBase stateOutBase)
+    (hnwO : noWrapB (ownerBase, OWNER_TABLE_BYTES) = true)
+    (m : Mem) (d : Fin 256) (len : BitVec 64) (j : Fin 256) :
+    proc.step m d len (ownerBase + BitVec.ofNat 64 j.val) =
+      m (ownerBase + BitVec.ofNat 64 j.val) := by
+  apply proc.preserves_outside_pkt_buf
+  intro hInPkt
+  have hInOwn : inRange (ownerBase + BitVec.ofNat 64 j.val) (ownerBase, OWNER_TABLE_BYTES) :=
+    inRange_of_add_lt ownerBase j.val 256 (by omega) j.isLt
+  exact rangesDisjointB_sound _ _ _ (proc.pktBufNoWrap d) hnwO (proc.pktBufDisjointOwner d) hInPkt hInOwn
+
+theorem VerifiedPktProcessor.preservesAvail
+    {usedBase availBase ownerBase shadowBase stateOutBase : BitVec 64}
+    (proc : VerifiedPktProcessor usedBase availBase ownerBase shadowBase stateOutBase)
+    (hnwA : noWrapB (availBase, AVAIL_RING_BYTES) = true)
+    (m : Mem) (d : Fin 256) (len : BitVec 64) (a : BitVec 64)
+    (ha : inRange a (availBase, AVAIL_RING_BYTES)) :
+    proc.step m d len a = m a := by
+  apply proc.preserves_outside_pkt_buf
+  intro hInPkt
+  exact rangesDisjointB_sound _ _ _ (proc.pktBufNoWrap d) hnwA (proc.pktBufDisjointAvail d) hInPkt ha
+
+theorem VerifiedPktProcessor.preservesUsed
+    {usedBase availBase ownerBase shadowBase stateOutBase : BitVec 64}
+    (proc : VerifiedPktProcessor usedBase availBase ownerBase shadowBase stateOutBase)
+    (hnwU : noWrapB (usedBase, USED_RING_BYTES) = true)
+    (m : Mem) (d : Fin 256) (len : BitVec 64) (a : BitVec 64)
+    (ha : inRange a (usedBase, USED_RING_BYTES)) :
+    proc.step m d len a = m a := by
+  apply proc.preserves_outside_pkt_buf
+  intro hInPkt
+  exact rangesDisjointB_sound _ _ _ (proc.pktBufNoWrap d) hnwU (proc.pktBufDisjointUsed d) hInPkt ha
+
+theorem VerifiedPktProcessor.preservesShadow
+    {usedBase availBase ownerBase shadowBase stateOutBase : BitVec 64}
+    (proc : VerifiedPktProcessor usedBase availBase ownerBase shadowBase stateOutBase)
+    (hnwSh : noWrapB (shadowBase, SHADOW_IDX_BYTES) = true)
+    (m : Mem) (d : Fin 256) (len : BitVec 64) (a : BitVec 64)
+    (ha : inRange a (shadowBase, SHADOW_IDX_BYTES)) :
+    proc.step m d len a = m a := by
+  apply proc.preserves_outside_pkt_buf
+  intro hInPkt
+  exact rangesDisjointB_sound _ _ _ (proc.pktBufNoWrap d) hnwSh (proc.pktBufDisjointShadow d) hInPkt ha
+
+theorem VerifiedPktProcessor.preservesOtherPktBuf
+    {usedBase availBase ownerBase shadowBase stateOutBase : BitVec 64}
+    (proc : VerifiedPktProcessor usedBase availBase ownerBase shadowBase stateOutBase)
+    (m : Mem) (d j : Fin 256) (len : BitVec 64) (a : BitVec 64)
+    (hne : j ≠ d)
+    (ha : inRange a (proc.pktBufBase j, proc.pktBufCap j)) :
+    proc.step m d len a = m a := by
+  apply proc.preserves_outside_pkt_buf
+  intro hInPkt
+  exact rangesDisjointB_sound _ _ _ (proc.pktBufNoWrap d) (proc.pktBufNoWrap j)
+    (proc.pktBufPairwiseDisjoint d j hne.symm) hInPkt ha
 
 /-- **Flagship Theorem 3 (`virtio_rx_full_cycle_ownership_conserved`)**:
 Composes `virtio_rx_consume_validate` → `VerifiedPktProcessor` → `virtio_rx_recycle_avail`
@@ -3511,14 +3587,15 @@ for any valid device completion `(d, len)` under an arbitrary adversarial `devOr
 2. `owner1 d = .cpu` during packet processing (zero CPU access while device-owned!).
 3. Exact ownership round-trip conservation `owner2 = owner0`, `cpuOwnedCount owner2 = cpuOwnedCount owner0`,
    `deviceOwnedCount owner2 = deviceOwnedCount owner0`, never double-owned, well-formedness preserved.
-4. Zero double-fetch + `lfence` acquire ordering on consume AND strict `sfence` release barrier
-   ordering (`writeAvailRing < dmaReleaseBarrier < writeAvailIdx`) on recycle! -/
+4. Combined DMA safety & ordering (`zeroDoubleFetch`, `lfence` acquire, `sfence` release barrier)
+   AND strict packet-buffer footprint isolation (zero writes outside `pktBuf d` during processing,
+   zero writes to any device-owned descriptor buffer across all 3 stages)! -/
 theorem virtio_rx_full_cycle_ownership_conserved
     (initConsume : MemAbiInitState)
     (availBase shadowBase : BitVec 64)
     (devOracle : Nat → BitVec 64 → UInt8)
     (pollHyp : SingleCorePollModeHyp)
-    (proc : VerifiedPktProcessor availBase initConsume.rsi shadowBase)
+    (proc : VerifiedPktProcessor initConsume.rdi availBase initConsume.rsi shadowBase initConsume.rdx)
     (hpreC : virtioConsumePrecond initConsume pollHyp)
     (hWf0 : ownerTableWellFormed initConsume.mem0 initConsume.rsi)
     -- Non-wrapping & disjointness for recycle stage
@@ -3576,15 +3653,22 @@ theorem virtio_rx_full_cycle_ownership_conserved
       deviceOwnedCount owner2 = deviceOwnedCount owner0 ∧
       ownerTableWellFormed memProc ownerBase ∧
       ownerTableWellFormed postR.abi.mem ownerBase ∧
-      -- 3. Combined DMA safety & ordering across full cycle
+      -- 3. Combined DMA safety, ordering & packet-buffer footprint isolation across full cycle
       zeroDoubleFetch postC.trace ∧
       dmaAcquireOrdered postC.trace ∧
-      dmaReleaseBarrierOrdered postR.trace := by
+      dmaReleaseBarrierOrdered postR.trace ∧
+      memFramePreserved postC.abi.mem memProc [(proc.pktBufBase d, proc.pktBufCap d)] ∧
+      (∀ j : Fin 256, owner1 j = .device → ∀ a : BitVec 64,
+        inRange a (proc.pktBufBase j, proc.pktBufCap j) →
+          postC.abi.mem a = initConsume.mem0 a ∧
+          memProc a = initConsume.mem0 a ∧
+          postR.abi.mem a = initConsume.mem0 a) := by
   intro ownerBase elemId d cfgC cfgR writableC writableR
   rcases virtio_rx_consume_validate_sound initConsume devOracle pollHyp hpreC with
-    ⟨postC, hExecC, hZdfC, hAcqC, _, _, _, _, _, _, _, _, _, _, _, _, _, hC5⟩
+    ⟨postC, hExecC, hZdfC, hAcqC, hFrameC, _, _, _, _, _, _, _, _, _, _, _, _, hC5⟩
   rcases hC5 hNonEmpty hIdLt hDevOwned hLenOk with
     ⟨hRaxC, _, _, hOwnFlipC, hOwnOtherC, hOwnMapC, _, hOutIdC, _, _, _⟩
+  rcases hpreC with ⟨hp, _, _, hnwO, hnwS, hnwRZ, _, _, _, _, hdORZ, _⟩
   let pktLen := readU64 postC.abi.mem (initConsume.rdx + 16#64)
   let memProc := proc.step postC.abi.mem d pktLen
   let initRecycle : MemAbiInitState :=
@@ -3592,11 +3676,10 @@ theorem virtio_rx_full_cycle_ownership_conserved
       rdi := availBase, rsi := ownerBase, rdx := shadowBase,
       rcx := readU64 postC.abi.mem (initConsume.rdx + 8#64),
       mem0 := memProc }
-  have hpreR : virtioRecyclePrecond initRecycle pollHyp := by
-    rcases hpreC with ⟨hp, _, _, hnwO, _, hnwRZ, _, _, _, _, hdORZ, _⟩
-    exact ⟨hp, hnwA, hnwO, hnwSh, hnwRZ, hdAO, hdASh, hdOSh, hdARZ, hdORZ, hdShRZ⟩
+  have hpreR : virtioRecyclePrecond initRecycle pollHyp :=
+    ⟨hp, hnwA, hnwO, hnwSh, hnwRZ, hdAO, hdASh, hdOSh, hdARZ, hdORZ, hdShRZ⟩
   rcases virtio_rx_recycle_avail_sound initRecycle devOracle pollHyp hpreR with
-    ⟨postR, hExecR, _, _, _, _, _, _, _, _, _, _, _, hR3⟩
+    ⟨postR, hExecR, hFrameR, _, _, _, _, _, _, _, _, _, _, hR3⟩
   have hRcxEq : initRecycle.rcx = BitVec.zeroExtend 64 elemId := hOutIdC
   have hRcxLt : initRecycle.rcx.toNat < 256 := by
     rw [hRcxEq, BitVec.toNat_setWidth, Nat.mod_eq_of_lt (by omega)]; exact hIdLt
@@ -3606,13 +3689,13 @@ theorem virtio_rx_full_cycle_ownership_conserved
   have hMemProcOwn0 : memProc (ownerBase + initRecycle.rcx) = 0 := by
     rw [hRcxEq, hIdBvEq]
     dsimp only [memProc]
-    rw [proc.preservesOwner postC.abi.mem d pktLen d, ← hIdBvEq, hOwnFlipC]
+    rw [proc.preservesOwner hnwO postC.abi.mem d pktLen d, ← hIdBvEq, hOwnFlipC]
   rcases hR3 hRcxLt hMemProcOwn0 with
     ⟨hRaxR, _, hOrdR, hOwnFlipR, hOwnOtherR, hOwnMapR, _, _, _⟩
   have hOwnProcEq : ownerTableOf memProc ownerBase = ownerTableOf postC.abi.mem ownerBase := by
     funext j
     simp only [ownerTableOf, memProc]
-    rw [proc.preservesOwner postC.abi.mem d pktLen j]
+    rw [proc.preservesOwner hnwO postC.abi.mem d pktLen j]
   have hOwner0d : ownerTableOf initConsume.mem0 ownerBase d = .device := by
     simp only [ownerTableOf, ← hIdBvEq, ownerBase, elemId, hDevOwned, ownerOfByte]; rfl
   have hOwner1 : ownerTableOf memProc ownerBase =
@@ -3638,7 +3721,7 @@ theorem virtio_rx_full_cycle_ownership_conserved
   rw [← hOwner1] at hCounts1
   have hWf1 : ownerTableWellFormed memProc ownerBase := by
     intro j
-    dsimp only [memProc]; rw [proc.preservesOwner]
+    dsimp only [memProc]; rw [proc.preservesOwner hnwO]
     by_cases hjd : j.val = elemId.toNat
     · left; have : BitVec.ofNat 64 j.val = BitVec.zeroExtend 64 elemId := by rw [hjd]; exact hIdBvEq.symm
       rw [this, hOwnFlipC]
@@ -3652,11 +3735,291 @@ theorem virtio_rx_full_cycle_ownership_conserved
         rw [BitVec.toNat_ofNat, hjd, Nat.mod_eq_of_lt (by omega)]
       rw [hEqAddr]; exact hOwnFlipR
     · rw [hOwnOtherR j hjd]; exact hWf1 j
+  have hFrameProc : memFramePreserved postC.abi.mem memProc [(proc.pktBufBase d, proc.pktBufCap d)] := by
+    intro a ha
+    exact proc.preserves_outside_pkt_buf postC.abi.mem d pktLen a (ha _ (List.Mem.head _))
+  have hDevIso : ∀ j : Fin 256, ownerTableOf memProc ownerBase j = .device → ∀ a : BitVec 64,
+      inRange a (proc.pktBufBase j, proc.pktBufCap j) →
+        postC.abi.mem a = initConsume.mem0 a ∧
+        memProc a = initConsume.mem0 a ∧
+        postR.abi.mem a = initConsume.mem0 a := by
+    intro j hjDev a ha
+    have hne : j ≠ d := by
+      intro heq; rw [heq, hOwner1d] at hjDev; cases hjDev
+    have hNotO : ¬ inRange a (ownerBase, OWNER_TABLE_BYTES) :=
+      rangesDisjointB_sound _ _ a (proc.pktBufNoWrap j) hnwO (proc.pktBufDisjointOwner j) ha
+    have hNotS : ¬ inRange a (initConsume.rdx, STATE_OUT_BYTES) :=
+      rangesDisjointB_sound _ _ a (proc.pktBufNoWrap j) hnwS (proc.pktBufDisjointStateOut j) ha
+    have hNotA : ¬ inRange a (availBase, AVAIL_RING_BYTES) :=
+      rangesDisjointB_sound _ _ a (proc.pktBufNoWrap j) hnwA (proc.pktBufDisjointAvail j) ha
+    have hNotSh : ¬ inRange a (shadowBase, SHADOW_IDX_BYTES) :=
+      rangesDisjointB_sound _ _ a (proc.pktBufNoWrap j) hnwSh (proc.pktBufDisjointShadow j) ha
+    have hCeq : postC.abi.mem a = initConsume.mem0 a := by
+      apply hFrameC a
+      intro r hr
+      rcases List.mem_cons.mp hr with rfl | hr
+      · exact hNotO
+      · rcases List.mem_cons.mp hr with rfl | hr
+        · exact hNotS
+        · cases hr
+    have hPeq : memProc a = postC.abi.mem a :=
+      proc.preservesOtherPktBuf postC.abi.mem d j pktLen a hne ha
+    have hReq : postR.abi.mem a = memProc a := by
+      apply hFrameR a
+      intro r hr
+      rcases List.mem_cons.mp hr with rfl | hr
+      · exact hNotA
+      · rcases List.mem_cons.mp hr with rfl | hr
+        · exact hNotO
+        · rcases List.mem_cons.mp hr with rfl | hr
+          · exact hNotSh
+          · cases hr
+    exact ⟨hCeq, hPeq.trans hCeq, hReq.trans (hPeq.trans hCeq)⟩
   refine ⟨postC, postR, hExecC, hRaxC, hExecR, hRaxR,
     owner_count_conservation _, owner_count_conservation _, owner_count_conservation _,
     hOwner0d, hOwner1d, by rw [hOwner2]; exact hOwner0d, hOwner2,
     hCounts1.1, hCounts1.2, by rw [hOwner2], by rw [hOwner2],
-    hWf1, hWf2, hZdfC, hAcqC, hOrdR⟩
+    hWf1, hWf2, hZdfC, hAcqC, hOrdR, hFrameProc, hDevIso⟩
+
+/-- **Flagship Theorem 4 (`virtio_rx_full_cycle_device_mem_isolated`)**:
+Proves strict **device-owned memory isolation** across EVERY stage of the full VirtIO 1.0 RX cycle
+(`virtio_rx_consume_validate` → `VerifiedPktProcessor` → `virtio_rx_recycle_avail`):
+1. **Consume stage (0 → 1)**: ZERO writes to ANY descriptor buffer `pktBuf j` (all `j : Fin 256`).
+2. **Packet-processing stage (1 → 2)**: strict packet-buffer footprint isolation
+   (`memFramePreserved postC.abi.mem memProc [(proc.pktBufBase d, proc.pktBufCap d)]`),
+   guaranteeing ZERO writes to ANY device-owned descriptor buffer (`owner1 j = .device`).
+3. **Recycle stage (2 → 3)**: ZERO writes to ANY descriptor buffer `pktBuf j` (all `j : Fin 256`).
+4. **Full cycle (0 → 3)**:
+   - ZERO writes to ANY device-owned descriptor buffer (`owner1 j = .device`) at EVERY stage.
+   - ZERO writes to `used_ring` at EVERY stage.
+   - Combined full-cycle frame preservation outside
+     `[owner_table, state_out, pktBuf d, avail_ring, shadow_avail_idx]`. -/
+theorem virtio_rx_full_cycle_device_mem_isolated
+    (initConsume : MemAbiInitState)
+    (availBase shadowBase : BitVec 64)
+    (devOracle : Nat → BitVec 64 → UInt8)
+    (pollHyp : SingleCorePollModeHyp)
+    (proc : VerifiedPktProcessor initConsume.rdi availBase initConsume.rsi shadowBase initConsume.rdx)
+    (hpreC : virtioConsumePrecond initConsume pollHyp)
+    (hnwA : noWrapB (availBase, AVAIL_RING_BYTES) = true)
+    (hnwSh : noWrapB (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdAO : rangesDisjointB (availBase, AVAIL_RING_BYTES) (initConsume.rsi, OWNER_TABLE_BYTES) = true)
+    (hdASh : rangesDisjointB (availBase, AVAIL_RING_BYTES) (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdOSh : rangesDisjointB (initConsume.rsi, OWNER_TABLE_BYTES) (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdARZ : rangesDisjointB (availBase, AVAIL_RING_BYTES) (initConsume.rsp0 - 128#64, 128#64) = true)
+    (hdShRZ : rangesDisjointB (shadowBase, SHADOW_IDX_BYTES) (initConsume.rsp0 - 128#64, 128#64) = true)
+    (hdAU : rangesDisjointB (availBase, AVAIL_RING_BYTES) (initConsume.rdi, USED_RING_BYTES) = true)
+    (hdShU : rangesDisjointB (shadowBase, SHADOW_IDX_BYTES) (initConsume.rdi, USED_RING_BYTES) = true)
+    (hNonEmpty : readU16 (devOracle 0) (initConsume.rdi + 2#64) ≠ readU16 initConsume.mem0 initConsume.rdx)
+    (hIdLt : (readU32 (devOracle 1) (initConsume.rdi + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256)))).toNat < 256)
+    (hDevOwned : initConsume.mem0 (initConsume.rsi + BitVec.zeroExtend 64 (readU32 (devOracle 1) (initConsume.rdi + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256))))) = 1)
+    (hLenOk : (BitVec.zeroExtend 64 (readU32 (devOracle 2) (initConsume.rdi + BitVec.ofNat 64 (8 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256))))).toInt ≤ initConsume.rcx.toInt) :
+    let usedBase := initConsume.rdi
+    let ownerBase := initConsume.rsi
+    let stateOutBase := initConsume.rdx
+    let elemId := readU32 (devOracle 1) (usedBase + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 stateOutBase).toNat % 256)))
+    let d : Fin 256 := ⟨elemId.toNat, hIdLt⟩
+    let cfgC : DmaConfig :=
+      { usedRingBase := some usedBase, availRingBase := none,
+        mmioNotifyAddr := none, devOracle := devOracle }
+    let cfgR : DmaConfig :=
+      { usedRingBase := none, availRingBase := some availBase,
+        mmioNotifyAddr := none, devOracle := devOracle }
+    let writableC : List MemRange := [(ownerBase, OWNER_TABLE_BYTES), (stateOutBase, STATE_OUT_BYTES)]
+    let writableR : List MemRange :=
+      [(availBase, AVAIL_RING_BYTES), (ownerBase, OWNER_TABLE_BYTES), (shadowBase, SHADOW_IDX_BYTES)]
+    ∃ (postC postR : DmaPostState),
+      execVirtioDmaAbi cfgC virtioRxConsumeValidateBytes writableC 32 initConsume = some postC ∧
+      postC.abi.rax = 1#64 ∧
+      let pktLen := readU64 postC.abi.mem (stateOutBase + 16#64)
+      let memProc := proc.step postC.abi.mem d pktLen
+      let initRecycle : MemAbiInitState :=
+        { initConsume with
+          rdi := availBase, rsi := ownerBase, rdx := shadowBase,
+          rcx := readU64 postC.abi.mem (stateOutBase + 8#64),
+          mem0 := memProc }
+      execVirtioDmaAbi cfgR virtioRxRecycleAvailBytes writableR 24 initRecycle = some postR ∧
+      postR.abi.rax = 1#64 ∧
+      let owner1 := ownerTableOf memProc ownerBase
+      -- 1. Consume stage touches zero descriptor packet buffers
+      (∀ j : Fin 256, ∀ a : BitVec 64,
+        inRange a (proc.pktBufBase j, proc.pktBufCap j) →
+          postC.abi.mem a = initConsume.mem0 a) ∧
+      -- 2. Packet processor preserves every byte outside selected CPU-owned `pktBuf d`
+      memFramePreserved postC.abi.mem memProc [(proc.pktBufBase d, proc.pktBufCap d)] ∧
+      -- 3. Recycle stage touches zero descriptor packet buffers
+      (∀ j : Fin 256, ∀ a : BitVec 64,
+        inRange a (proc.pktBufBase j, proc.pktBufCap j) →
+          postR.abi.mem a = memProc a) ∧
+      -- 4. Zero writes to ANY device-owned descriptor buffer across ALL 3 stages
+      (∀ j : Fin 256, owner1 j = .device → ∀ a : BitVec 64,
+        inRange a (proc.pktBufBase j, proc.pktBufCap j) →
+          postC.abi.mem a = initConsume.mem0 a ∧
+          memProc a = initConsume.mem0 a ∧
+          postR.abi.mem a = initConsume.mem0 a) ∧
+      -- 5. Zero writes to `used_ring` across ALL 3 stages
+      (∀ a : BitVec 64, inRange a (usedBase, USED_RING_BYTES) →
+        postC.abi.mem a = initConsume.mem0 a ∧
+        memProc a = initConsume.mem0 a ∧
+        postR.abi.mem a = initConsume.mem0 a) ∧
+      -- 6. Full-cycle frame preservation outside `[owner_table, state_out, pktBuf d, avail_ring, shadow_avail_idx]`
+      memFramePreserved initConsume.mem0 postR.abi.mem
+        [(ownerBase, OWNER_TABLE_BYTES), (stateOutBase, STATE_OUT_BYTES),
+         (proc.pktBufBase d, proc.pktBufCap d), (availBase, AVAIL_RING_BYTES),
+         (shadowBase, SHADOW_IDX_BYTES)] := by
+  intro usedBase ownerBase stateOutBase elemId d cfgC cfgR writableC writableR
+  rcases virtio_rx_consume_validate_sound initConsume devOracle pollHyp hpreC with
+    ⟨postC, hExecC, _, _, hFrameC, _, _, _, _, _, _, _, _, _, _, _, _, hC5⟩
+  rcases hC5 hNonEmpty hIdLt hDevOwned hLenOk with
+    ⟨hRaxC, _, _, hOwnFlipC, _, hOwnMapC, _, hOutIdC, _, _, _⟩
+  rcases hpreC with ⟨hp, _, hnwU, hnwO, hnwS, hnwRZ, hdUO, hdUS, _, _, hdORZ, _⟩
+  let pktLen := readU64 postC.abi.mem (stateOutBase + 16#64)
+  let memProc := proc.step postC.abi.mem d pktLen
+  let initRecycle : MemAbiInitState :=
+    { initConsume with
+      rdi := availBase, rsi := ownerBase, rdx := shadowBase,
+      rcx := readU64 postC.abi.mem (stateOutBase + 8#64),
+      mem0 := memProc }
+  have hpreR : virtioRecyclePrecond initRecycle pollHyp :=
+    ⟨hp, hnwA, hnwO, hnwSh, hnwRZ, hdAO, hdASh, hdOSh, hdARZ, hdORZ, hdShRZ⟩
+  rcases virtio_rx_recycle_avail_sound initRecycle devOracle pollHyp hpreR with
+    ⟨postR, hExecR, hFrameR, _, _, _, _, _, _, _, _, _, _, hR3⟩
+  have hRcxEq : initRecycle.rcx = BitVec.zeroExtend 64 elemId := hOutIdC
+  have hRcxLt : initRecycle.rcx.toNat < 256 := by
+    rw [hRcxEq, BitVec.toNat_setWidth, Nat.mod_eq_of_lt (by omega)]; exact hIdLt
+  have hIdBvEq : BitVec.zeroExtend 64 elemId = BitVec.ofNat 64 d.val := by
+    apply BitVec.eq_of_toNat_eq
+    simp only [d, BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+  have hMemProcOwn0 : memProc (ownerBase + initRecycle.rcx) = 0 := by
+    rw [hRcxEq, hIdBvEq]
+    dsimp only [memProc]
+    rw [proc.preservesOwner hnwO postC.abi.mem d pktLen d, ← hIdBvEq, hOwnFlipC]
+  rcases hR3 hRcxLt hMemProcOwn0 with ⟨hRaxR, _, _, _, _, _, _, _, _⟩
+  have hOwnProcEq : ownerTableOf memProc ownerBase = ownerTableOf postC.abi.mem ownerBase := by
+    funext j
+    simp only [ownerTableOf, memProc]
+    rw [proc.preservesOwner hnwO postC.abi.mem d pktLen j]
+  have hOwner1 : ownerTableOf memProc ownerBase =
+      updateOwner (ownerTableOf initConsume.mem0 ownerBase) d .cpu := by
+    rw [hOwnProcEq]; exact hOwnMapC
+  have hOwner1d : ownerTableOf memProc ownerBase d = .cpu := by
+    rw [hOwner1]; simp [updateOwner]
+  have hConsumeBufIso : ∀ j : Fin 256, ∀ a : BitVec 64,
+      inRange a (proc.pktBufBase j, proc.pktBufCap j) →
+        postC.abi.mem a = initConsume.mem0 a := by
+    intro j a ha
+    have hNotO : ¬ inRange a (ownerBase, OWNER_TABLE_BYTES) :=
+      rangesDisjointB_sound _ _ a (proc.pktBufNoWrap j) hnwO (proc.pktBufDisjointOwner j) ha
+    have hNotS : ¬ inRange a (stateOutBase, STATE_OUT_BYTES) :=
+      rangesDisjointB_sound _ _ a (proc.pktBufNoWrap j) hnwS (proc.pktBufDisjointStateOut j) ha
+    apply hFrameC a
+    intro r hr
+    rcases List.mem_cons.mp hr with rfl | hr
+    · exact hNotO
+    · rcases List.mem_cons.mp hr with rfl | hr
+      · exact hNotS
+      · cases hr
+  have hFrameProc : memFramePreserved postC.abi.mem memProc [(proc.pktBufBase d, proc.pktBufCap d)] := by
+    intro a ha
+    exact proc.preserves_outside_pkt_buf postC.abi.mem d pktLen a (ha _ (List.Mem.head _))
+  have hRecycleBufIso : ∀ j : Fin 256, ∀ a : BitVec 64,
+      inRange a (proc.pktBufBase j, proc.pktBufCap j) →
+        postR.abi.mem a = memProc a := by
+    intro j a ha
+    have hNotA : ¬ inRange a (availBase, AVAIL_RING_BYTES) :=
+      rangesDisjointB_sound _ _ a (proc.pktBufNoWrap j) hnwA (proc.pktBufDisjointAvail j) ha
+    have hNotO : ¬ inRange a (ownerBase, OWNER_TABLE_BYTES) :=
+      rangesDisjointB_sound _ _ a (proc.pktBufNoWrap j) hnwO (proc.pktBufDisjointOwner j) ha
+    have hNotSh : ¬ inRange a (shadowBase, SHADOW_IDX_BYTES) :=
+      rangesDisjointB_sound _ _ a (proc.pktBufNoWrap j) hnwSh (proc.pktBufDisjointShadow j) ha
+    apply hFrameR a
+    intro r hr
+    rcases List.mem_cons.mp hr with rfl | hr
+    · exact hNotA
+    · rcases List.mem_cons.mp hr with rfl | hr
+      · exact hNotO
+      · rcases List.mem_cons.mp hr with rfl | hr
+        · exact hNotSh
+        · cases hr
+  have hDevIso : ∀ j : Fin 256, ownerTableOf memProc ownerBase j = .device → ∀ a : BitVec 64,
+      inRange a (proc.pktBufBase j, proc.pktBufCap j) →
+        postC.abi.mem a = initConsume.mem0 a ∧
+        memProc a = initConsume.mem0 a ∧
+        postR.abi.mem a = initConsume.mem0 a := by
+    intro j hjDev a ha
+    have hne : j ≠ d := by
+      intro heq; rw [heq, hOwner1d] at hjDev; cases hjDev
+    have hCeq := hConsumeBufIso j a ha
+    have hPeq := proc.preservesOtherPktBuf postC.abi.mem d j pktLen a hne ha
+    have hReq := hRecycleBufIso j a ha
+    exact ⟨hCeq, hPeq.trans hCeq, hReq.trans (hPeq.trans hCeq)⟩
+  have hUsedIso : ∀ a : BitVec 64, inRange a (usedBase, USED_RING_BYTES) →
+      postC.abi.mem a = initConsume.mem0 a ∧
+      memProc a = initConsume.mem0 a ∧
+      postR.abi.mem a = initConsume.mem0 a := by
+    intro a ha
+    have hNotO : ¬ inRange a (ownerBase, OWNER_TABLE_BYTES) :=
+      rangesDisjointB_sound _ _ a hnwU hnwO hdUO ha
+    have hNotS : ¬ inRange a (stateOutBase, STATE_OUT_BYTES) :=
+      rangesDisjointB_sound _ _ a hnwU hnwS hdUS ha
+    have hNotA : ¬ inRange a (availBase, AVAIL_RING_BYTES) :=
+      rangesDisjointB_sound _ _ a hnwU hnwA (rangesDisjointB_symm _ _ hdAU) ha
+    have hNotSh : ¬ inRange a (shadowBase, SHADOW_IDX_BYTES) :=
+      rangesDisjointB_sound _ _ a hnwU hnwSh (rangesDisjointB_symm _ _ hdShU) ha
+    have hCeq : postC.abi.mem a = initConsume.mem0 a := by
+      apply hFrameC a
+      intro r hr
+      rcases List.mem_cons.mp hr with rfl | hr
+      · exact hNotO
+      · rcases List.mem_cons.mp hr with rfl | hr
+        · exact hNotS
+        · cases hr
+    have hPeq : memProc a = postC.abi.mem a :=
+      proc.preservesUsed hnwU postC.abi.mem d pktLen a ha
+    have hReq : postR.abi.mem a = memProc a := by
+      apply hFrameR a
+      intro r hr
+      rcases List.mem_cons.mp hr with rfl | hr
+      · exact hNotA
+      · rcases List.mem_cons.mp hr with rfl | hr
+        · exact hNotO
+        · rcases List.mem_cons.mp hr with rfl | hr
+          · exact hNotSh
+          · cases hr
+    exact ⟨hCeq, hPeq.trans hCeq, hReq.trans (hPeq.trans hCeq)⟩
+  have hFullFrame : memFramePreserved initConsume.mem0 postR.abi.mem
+      [(ownerBase, OWNER_TABLE_BYTES), (stateOutBase, STATE_OUT_BYTES),
+       (proc.pktBufBase d, proc.pktBufCap d), (availBase, AVAIL_RING_BYTES),
+       (shadowBase, SHADOW_IDX_BYTES)] := by
+    intro a ha
+    have hNotO : ¬ inRange a (ownerBase, OWNER_TABLE_BYTES) := ha _ (by simp)
+    have hNotS : ¬ inRange a (stateOutBase, STATE_OUT_BYTES) := ha _ (by simp)
+    have hNotP : ¬ inRange a (proc.pktBufBase d, proc.pktBufCap d) := ha _ (by simp)
+    have hNotA : ¬ inRange a (availBase, AVAIL_RING_BYTES) := ha _ (by simp)
+    have hNotSh : ¬ inRange a (shadowBase, SHADOW_IDX_BYTES) := ha _ (by simp)
+    have hCeq : postC.abi.mem a = initConsume.mem0 a := by
+      apply hFrameC a
+      intro r hr
+      rcases List.mem_cons.mp hr with rfl | hr
+      · exact hNotO
+      · rcases List.mem_cons.mp hr with rfl | hr
+        · exact hNotS
+        · cases hr
+    have hPeq : memProc a = postC.abi.mem a :=
+      proc.preserves_outside_pkt_buf postC.abi.mem d pktLen a hNotP
+    have hReq : postR.abi.mem a = memProc a := by
+      apply hFrameR a
+      intro r hr
+      rcases List.mem_cons.mp hr with rfl | hr
+      · exact hNotA
+      · rcases List.mem_cons.mp hr with rfl | hr
+        · exact hNotO
+        · rcases List.mem_cons.mp hr with rfl | hr
+          · exact hNotSh
+          · cases hr
+    exact hReq.trans (hPeq.trans hCeq)
+  exact ⟨postC, postR, hExecC, hRaxC, hExecR, hRaxR,
+    hConsumeBufIso, hFrameProc, hRecycleBufIso, hDevIso, hUsedIso, hFullFrame⟩
 
 /-! ## 7. Mandatory Fail-Closed Adversarial Negative Controls & 16-Bit Wraparound Witnesses -/
 
