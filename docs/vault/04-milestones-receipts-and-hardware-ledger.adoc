@@ -302,11 +302,11 @@ Every production verification invocation (`verify-linked-pcc`, `verify-store-wor
 
 | `PINNED_CALL_LINK_SEMANTICS_BLAKE3` (`pcc_linked.rs`)
 | `noble-pcc-linked-semantics/v1` (10 modules: `NobleMemSem`..`X86_64CallLinkSem`, `X86_64ContractSwapSem`)
-| `971a85b53a2bb81ae11a7545768ff88d63c3ff6ec91f99faa02c003acadaf6f4`
+| `383eb4007143023a1098b98dc96569ea3dde4238f37d9cf3c19ae1a1fb64f1b8`
 
 | `PINNED_STORE_WORLD_SEMANTICS_BLAKE3` (`pcc_store_world.rs`)
 | `noble-pcc-store-world-semantics/v1` (10 modules: `NobleMemSem`..`X86_64CallLinkSem`, `X86_64StoreWorldSem`)
-| `6ff2da5eafb3afb59630a7f5b335feb693a5eceb6222b10f7dd3f74fbfc3fdb1`
+| `45dc225ce7ef050469ecaa8ed0814a5b808805de74e31b1bd2e5173ca9f3d098`
 
 | `PINNED_LEAF_CLOSURE_RESP_INDEX_LF_AVX512` (`pcc_leaf.rs`)
 | `noble-pcc-leaf-semantics/v1` (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64Avx2Sem`, `X86_64RespIndexSem`)
@@ -326,9 +326,30 @@ Every production verification invocation (`verify-linked-pcc`, `verify-store-wor
 
 | `PINNED_LEAF_CLOSURE_VIRTIO_RX_CONSUME_VALIDATE` (`pcc_leaf.rs`)
 | `noble-pcc-leaf-semantics/v1` (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`)
-| `cc655650e0aa87ffe3bb42f51e04a755ff45869533fd6240e109fc1e1a3ceed8`
+| `145877e069da0fcebd5b313317bf40363a0ed6016b5e4782b06e528f1737c7a2`
 
 | `PINNED_LEAF_CLOSURE_VIRTIO_RX_RECYCLE_AVAIL` (`pcc_leaf.rs`)
 | `noble-pcc-leaf-semantics/v1` (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`)
-| `cc655650e0aa87ffe3bb42f51e04a755ff45869533fd6240e109fc1e1a3ceed8`
+| `145877e069da0fcebd5b313317bf40363a0ed6016b5e4782b06e528f1737c7a2`
+|===
+
+== 4. Milestone `NSSA-2B` Verified Production Receipts (Completed 2026-12-02)
+
+All five `NSSA-2B` exit gates (`G1`–`G5`) passed under `lean4.35+nanoda-8MB+leanchecker-paranoid`, strict `8,388,608 B` `nanoda_bin` stack, pure axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`, `0 sorryAx`, `0` native axioms, and `0` `.olean` files committed:
+
+[cols="2,2,3", options="header"]
+|===
+| Deliverable / Receipt | Gate | Verified Metrics
+
+| Generic `.nssa` -> `StoreWorldProg` Acceptance + Zen 5 `PROT_NONE` Fuzz + Scaling + 3-Tier VirtIO (`verification/gpu-lower/receipts/nssa2b-generic-store-world-fuzz-receipt.json`)
+| `G1`, `G3`, `G4`, `G5`
+| `resp_cmd_router.nssa` (`3,984 B`, `5,686` Zen 5 `PROT_NONE` checks, `0` err, `15.04 ns/tx` PING / `16.47 ns/tx` SET, `nanoda=8,223 ms`, `paranoid=276.1 s`); `counter_ring_tx.nssa` (`3,046 B` linked calling `fnv1a_hash_u8` + `bytes_eq_avx512`, `6,088` stateful tx + `1,873` rejected-frame zero-mutation checks, `0` err, `20.21 ns/tx` INC, `nanoda=8,606 ms`, `paranoid=303.3 s`); both `inclusive_resource_verified=true` & `entry_pre_nonvacuous_verified=true`; 3-size `.nssa` scaling `862 B -> 2,562 B -> 5,112 B` (`5.93x` bytes -> `1.06x` `nanoda_bin` ms, constant `5,297` decls); `4/4` neg controls incl. unsat `@pre` rejected by Lean `sw_entry_pre_nonvacuous`; 3-tier VirtIO (`virtio_rx_full_cycle_3tier_device_mem_isolated` + `neg_forbidden_read_and_discard_refuted`) `nanoda=5,791 ms`, `paranoid=206.0 s`.
+
+| 7-Kernel Live Dual-VMM PVH Unikernel (`verification/gpu-lower/receipts/nssa2b-7kernel-unikernel-receipt.json`)
+| `G2`
+| `verified_exec_bytes` **`790 B -> 4,774 B`** (**+6.04x**, 7 consumer-verified slots in 2 hardware-`RX` pages = `8,192 B`, `0` W+X); **`unverified_text_bytes = 32,090 B`** on BOTH Cloud Hypervisor 54.0 and QEMU 11.1.2 KVM (**`-20,368 B`** vs `52,458 B` HW-56 baseline, `provenance_verified=true`); Slot 6 (`resp_cmd_router`, `3,984 B` @ `0x208000`) verified directly in final booted ELFs via `verify-store-world-pcc --ssa --vaddr --independent-kernel`; `13/13` live TCP RESP2 conformance + clean `SHUTDOWN` on both VMMs (`CH boot->ready=70.82 ms`, `QEMU=342.26 ms`, `noble_verified_kernels:7`, `noble_verified_rx_bytes:4774`, `noble_verified_cmd_router_calls=2043`); host Slot-6 tamper (`E_PCC_STORE_WORLD_VERIFICATION_FAILED`) + live guest `IN_GUEST_RX_HASH_MISMATCH` (`37.53 ms`, `executed_verified_kernels=0`) PASS.
+
+| Depth-3 Inclusive Resources & Non-Vacuity (`verification/gpu-lower/receipts/nssa15-pcc-linked-receipt.json`)
+| `G4`
+| All 4 callers (`kv_lookup_caller`, `net_hdr_validate_2kb`, `depth2_mid`, AND **`depth3_top`**) pass `lean4.35+nanoda-8MB+leanchecker-paranoid` with **`inclusive_resource_verified=true`** (via `caller_to_callee_contract_resource_sound`) and **`entry_pre_nonvacuous_verified=true`** (via `checkEntryExtentPreSat_sound_full`), `8/8` neg controls + `5,601` Zen 5 `PROT_NONE` checks (`0` err).
 |===
