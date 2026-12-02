@@ -1,0 +1,187 @@
+= Noble Type Theory, 6 Load-Bearing Theories, Settled Refusals & External Theory Assessment
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, type-theory, contracts, settled-decisions, inets, hourglass, external-review, roadmap
+:updated: 2026-12-02
+
+== 1. Foundational Rule: "Own Checkers for Lean's Logic, NEVER Own a Logic"
+
+Under Proof-Carrying Code (PCC), *Lean 4.35 is the type theory*. Noble's source language exists to make refinement proofs cheap, modular, and linear-time to check — *not* to duplicate a trusted soundness metatheory inside the compiler.
+
+When evaluating whether formal proofs should eventually move into Noble itself (`proofs_in_noble_fable_5_2.md`, user Q&A), three distinct options were separated and settled permanently:
+
+[cols="2,1,5",options="header"]
+|===
+| Option | Verdict | Rationale & Architectural Consequence
+
+| *Option A:* Noble becomes a dependent-type proof assistant replacing Lean
+| *NEVER*
+| Breaks the Hourglass: dependent `Pi`-types, universes, inductive families, and type-level evaluation are banned at the `Noble SSA` waist and erased before codegen, so Option A creates a second wider language beside the hourglass. Worse, it *grows* the TCB with an unproven logic, forfeits Lean's relative consistency proof (Carneiro 2019), three independent kernels (C++, `nanoda`, Lean4Lean), and the compounding neural-prover corpus (AlphaProof, DeepSeek-Prover, Kimina, Goedel-Prover). Because an AI agent rewarded on acceptance acts as an adversarial fuzzer for kernel bugs, Noble demands the most battle-tested kernel — never a bespoke logic.
+
+| *Option C:* Declarative specs, invariants, and untrusted proof hints inside Noble Core
+| *YES — NOW* (`db68d080`)
+| Adds *zero* opcodes, *zero* runtime bytes, and *zero* execution overhead (`erase_contracts_and_hints_zero_overhead` proved in `verification/gpu-lower/proofs/NobleHintCutSem.lean`). Uses Verus/Dafny-shaped declarative clauses (`requires`, `ensures`, `invariant`, `decreases`) which LLMs already synthesize reliably. Hints live as *untrusted sidecars outside `spec_id` and `contract_id`* (`hint_sidecar_contract_invariant`): a bad hint causes rejection + 1-turn repair, never unsoundness. *Bright red line:* never add `lemma { ... }`, proof terms, or tactics to Noble syntax (`E_LEMMA_SYNTAX_FORBIDDEN`); inductive spec lemmas remain in Lean keyed by `spec_id`.
+
+| *Option B:* Write the *checkers themselves* as ordinary Noble SSA programs
+| *YES — STAGED* (`26753560`)
+| Adds *zero* features to `Noble SSA` because checkers are ordinary bounded programs using the same `Arena`/`Handle`/loop primitives. Staged in strict order of real TCB ROI: *(1) Now/near-term:* port `noble-pcc`'s trusted Rust (`ELF64` loader auditor, `BLAKE3`, canonical serializer) into PCC-verified Noble SSA (`tools/noble-pcc-self/`, `verification/gpu-lower/proofs/X86_64PccTcbSem.lean`), cross-checked against Stage-0 Rust; *(2) Later:* native pre-filter checkers (strictly separate `checker_id` — *never* via a reflection axiom equating native acceptance to a Lean theorem, which is `Lean.ofReduceBool` in disguise); *(3) Last:* a fuel-bounded explicit-stack Lean export kernel (`accept \| reject \| out_of_fuel`, removing the `8 MiB` stack failure class and rustc/LLVM from the checker binary). Derived independently from the type-theory spec (never a transliteration of `nanoda`), advisory until proved, and *permanently forbidden from self-certifying* itself, `noble-lower`, or `NobleMemSem`.
+|===
+
+=== 1.1 Admission Rule for Language Features
+
+Admit a feature to `Noble Core` or `Noble SSA` *only* if it eliminates per-function proof burden or unlocks real verified systems or general-purpose code while preserving the tiny first-order waist. Every feature rejected from the canonical hashed representation stays either in an untrusted producer or permanently outside the language.
+
+== 2. The 6 Load-Bearing Theories
+
+Synthesized from the `theory_contracts` and `general_purpose_noble` adversarial reviews (`Fable 5.2` + `Astra 6.2`), Noble rests on exactly six load-bearing formal theories — deliberately choosing lightweight reflective checkers over heavyweight metatheory tar pits:
+
+=== Theory 1: Graded Assume-Guarantee Contracts & Directional Subsumption
+*Implemented in:* `verification/gpu-lower/proofs/X86_64ContractSwapSem.lean` (`bd550000`), `crates/noble-ssa/src/identity.rs` (`44763af3`), `tools/noble-spec-dossier/dossier.mjs` (`b857f449`).
+
+* *Exact Mathematical Framing (Corrected Overclaims):* Early drafts called stateless contract swapping a Mitchell–Plotkin existential or a refinement 2-category/fibration. Adversarial review (`theory_contracts_fable_5_2.md`, `theory_contracts_astra_6_2.md`) stripped the decoration: stateless contract linking is *assume-guarantee Hoare contracts over ordered monoids of coeffects and effects* plus Cardelli separate linking and Nix-style *early cutoff* (`contract_blake3`). A real Mitchell–Plotkin existential (`∃ repr, Inv(repr, abs)`) enters only with private mutable state (`NSSA-2` `World` / `repr_id`), and mechanizing a 2-category or fibration yields nothing beyond monotonicity of linking (`LinkSound`).
+* *Three Factored Judgments:* `CallerOK(K, Gamma, S)` (proved once against abstract import contracts `Gamma` without inspecting callee bytes), `InstallOK(E, L, slot, I, C)` (verifies hardware eligibility `E`, loaded bytes/rodata, and `I ⊨ C`), and `LinkSound` (composes them into concrete `ExecLinkedBinary`).
+* *Graded Product of Ordered Monoids:* Coeffects (contravariant: ISA feature set `∪`, stack `frame + max(callees)`) and effects (covariant: clobbers `∪`, steps `+`, read/write footprints `∪`, event alphabet `∪`, capabilities `∪`, OOM success region `⊇`, float mode `exact ⊑ approx`).
+* *Critical Traps Caught on `k1_base_scalar -> k1_avx2_lut`:*
+  . *Hardware eligibility is not a behavioral postcondition:* AVX2/AVX-512 require CPUID bits, `CR4.OSXSAVE`, `XCR0` (`[2:1]` for YMM, `[7:5]` for ZMM/opmask), and `CR0.TS=0`, else `#UD`/`#NM`. An AVX2 impl belongs in `impl_cert.isa_required` and is checked by `InstallOK` (and verified boot-time `noble_check_env_x86` in `verification/gpu-lower/proofs/X86_64CheckEnvSem.lean`, `f84d5edf`) — never smuggled behind a GPR-only contract.
+  . *Over-reads, private `.rodata` LUTs, and relocations:* Unmasked vector loads that read past the slice strengthen preconditions (unsound swap); LUTs in `.rodata` require loader-view immutability invariants; `call rel32` layout shifts mean callers are proved parametrically over layouts (or re-validated at link time) — boot-time selection is honestly called *verified late binding*, not live runtime patching (which additionally requires quiescence and state migration).
+  . *Trace refinement ≠ constant-time security:* Swapping a branchless scan for a LUT adds a cache side-channel; secret-handling code requires an explicit relational leakage grade, never inferred from functional refinement.
+
+=== Theory 2: Region Ownership + Second-Class Borrows + POD-Only Index-Based Handles
+*Implemented in:* `verification/gpu-lower/proofs/NobleAccBoundsSem.lean` (`2331f62b`), `verification/gpu-lower/proofs/X86_64StoreWorldSem.lean` (`24867b8e`).
+
+* *Why NOT Separation Logic:* Instead of a heavy separation-logic proof mode, Noble uses *linear/affine ghost tokens* with *region brands* (distinct brands are physically disjoint by construction via explicit non-wrapping physical layout premises) and *sorted interval lists* within a region. Disjointness reduces to an `O(k)` reflective adjacent sweep (`checkFootprintDisjoint`) with a single generic frame theorem and a two-point `RO`/`RW` lattice (no fractional permissions, since shared-memory multithreading is refused).
+* *Second-Class Borrows Only:* Hylo-style `let` (RO), `inout` (exclusive RW), and `sink` (move/consume) parameters. Because references are *never stored in memory*, Noble requires *zero lifetime variables*.
+* *POD-Only Index-Based Store Invariant:* Arenas and generational pools (`Handle<T, rho>`) store strictly plain-old-data (POD) values addressed by typed integer indices/generations — *zero raw pointers or capabilities are ever stored in memory*. Heap safety reduces completely to slice-bounds safety plus region linearity (zero new proof technology, zero GC root maps), and memory images stay bit-portable across `x86_64`, `aarch64`, `wasm32`, and pointer-free GPUs. Bump arenas need no dynamic liveness check while the arena capability lives; pools with individual free check generation stamps (returning `None` on stale handles). Ring-0 bare metal is simply a root program with no `Heap` capability.
+
+=== Theory 3: Abstraction-Carrying Code (ACC) — Reflective Farkas LIA + Micromega Integer Cuts + Bit-Op Bridges
+*Implemented in:* `verification/gpu-lower/proofs/NobleAccBoundsSem.lean` (`2331f62b`), `verification/gpu-lower/proofs/NobleHintCutSem.lean` (`db68d080`).
+
+* *Data-Only Witnesses Checked by `rfl`:* Rather than invoking `omega` or SMT solvers at verification time (which risks kernel blowup under `nanoda_bin`'s `8 MiB` stack), the untrusted AI/compiler emits per-block interval hints, decreasing loop variants, and Farkas LIA multipliers as plain data. A tiny Lean-proved reflective checker (`checkFarkasCert` + `checkAccProg`) discharges `EntryPre -> ProgSafe` via `rfl` in mathematical integers *before* wrapping machine pointer arithmetic (never post-wrap `off + len <= cap` checks!).
+* *Closing the Rational-vs-Integer Gap (`Micromega` Cuts):* Fable (`proofs_in_noble_fable_5_2.md`) caught that pure Farkas certificates are complete for linear *rational* arithmetic (`Q`), not *integers* (`Z`) — e.g., `2*i <= 2*n - 1 -> i <= n - 1` is unprovable by rational Farkas alone. `NobleHintCutSem.lean` (`db68d080`) adds Gomory/Micromega integer `divCut` steps (`integer_cut_solves_rational_gap`) and explicitly proves pure rational Farkas cannot discharge it.
+* *Bit-Operation Bridge Lemmas:* Linear arithmetic cannot express `i & (cap - 1)`, shifts, or `u16` VirtIO ring-index wraparound, and `bv_decide` is banned. Noble ships a fixed, reusable table of Lean-proved bridge lemmas (`and_mask_pow2_lt`, `u16_wrap_diff_bound`) invoked reflectively by the ACC checker.
+* *Structured 3-Way AI Repair Diagnostics (`noble-diag/v1`):* Checker failures return stable obligation IDs and distinguish `E_REFUTED` (with concrete replayable counterexample), `E_NOT_INDUCTIVE` (counterexample to loop induction), and `E_CERT_INVALID_STEP` / `E_CUT_NEEDED` (valid property, insufficient certificate hint), enabling 1-turn AI repair (`3/3` broken hints repaired and `nanoda_bin`-verified in `320 ms` in `tools/noble-hints/verify-noble-hints.mjs`).
+
+=== Theory 4: Finite-Trace Omnisemantics + Unified Linear Typestate Tokens
+*Implemented in:* `verification/gpu-lower/proofs/NobleOmniActorsSem.lean` (`169a7134`), `verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean` (`64ff53a5`).
+
+* *Why Omnisemantics Replaces ITrees:* Under nondeterministic external device or host reads (DMA completions, sockets), standard forward simulation breaks because the target can choose a different reply than an angelic witness. Finite-trace *Omnisemantics* (`omniExec` over observable `IoEvent` traces) requires *both* (1) at least one admissible environment response exists (preventing vacuity on impossible environments) and (2) the postcondition holds for *every* admissible response. This restores compositional forward simulation without coinductive Interaction Trees (`ITrees`).
+* *Unified Linear Typestate Tokens (Not Session Types):* Because a DMA device or remote peer is adversarial, there is no trusted dual to session-type. One linear token conservation law governs both bare-metal VirtIO DMA descriptors (`Free -> Avail -> Used(id, len) -> Free`, with conservation tying the token multiset to the ring) and general-purpose host I/O handles (`Closed -> Open -> PendingIO -> Ready -> Closed`, refuting use-after-close).
+* *Mandatory Copy-Out -> Validate -> Use:* `volatile` is neither a DMA fence nor an ownership discipline, and a used-ring descriptor is untrusted input. Device-owned memory admits adversarial fresh reads; types force a read-once `fetch : DevOwned -> CpuOwned` copy into private memory before validation and use, eliminating double-fetch (TOCTOU) bugs by construction.
+
+=== Theory 5: Rank-1 Parametric Generics + Content-Addressed Hash Dictionaries + OOM Success Regions
+*Implemented in:* `verification/gpu-lower/proofs/NobleCoreWasmT2Sem.lean` (`c4df9fda`), `verification/gpu-lower/proofs/NobleJsonPortableSem.lean` (`97109d1c`).
+
+* *Generics Strictly Above the Waist:* Rank-1 parametric modules (`Vec<T, rho>`, `HashMap<K, V, rho>`) live above the waist in `Noble Core` with explicit POD layout dictionaries `(size, align, stride)` and explicit operation dictionaries referenced by `spec_id` hash (`Eq<K>#<hash>`, `Hash<K>#<hash>` — zero traits, zero coherence/orphan rules). One generic soundness theorem (`elaborateCore_sound`) proves elaboration to first-order `Noble SSA` preserves evaluation.
+* *Erased Artifact Keys vs. Branded Typing Identity:* Monomorphized instances cache in the CA store by `(core_hash, layout_dict_hash, op_dict_spec_ids, target)`, *erasing* ghost region brands (`rho`, lengths) so cache reuse hits across regions while preserving `op_dict_spec_ids` inside `repr_id` to prevent dictionary incoherence.
+* *Explicit OOM Success Regions:* Allowing `"Ok(spec) or Err(OOM)"` on every call is trivially gamed by an implementation that always returns `Err(OOM)`. Contracts therefore carry an explicit `oom_success_region` predicate (e.g., `if size <= B and free >= f(size) then Ok`) that mathematically refutes vacuous OOM cheats.
+
+=== Theory 6: Total `step(State, Event)` + Share-Nothing Linear Actors + Disjoint `par_for` + Narrowed Interaction-Net Bridge
+*Implemented in:* `verification/gpu-lower/proofs/NobleOmniActorsSem.lean` (`169a7134`).
+
+* *Total `step(State, Event)` Without `Diverges`:* Long-lived servers, UIs, and poll loops never need unbounded recursion or a `Diverges` escape hatch inside the total core. Each handler is a total, bounded `step(State, Event) -> (State', Actions, Status)` preserving an inductive invariant and per-step budget across arbitrary finite event traces (`finite_service_trace`).
+* *Race-Free Concurrency by Construction:*
+  . *Share-nothing linear-message actors:* Sending a buffer transfers linear ownership; post-send sender mutation is statically refuted, with bounded mailbox conservation.
+  . *Disjoint `par_for` (`ParTask`):* Models *both* write footprints and read footprints (since disjoint writes can still race through reads!). Under read/write footprint disjointness, `ParTask` proves schedule-independent commutation and deterministic final memory.
+  . *Narrowed Interaction-Net Bridge:* Connects non-series-parallel dataflow pipelines to `proofs/inets/InteractionNets.lean` strictly under *region-linear active-pair confluence* (explicit read/write footprints, *zero implicit `DUP` on buffers*).
+
+== 3. Settled Architectural Refusals & Why
+
+Every refusal below was debated across `strategy_*`, `ouroboros_*`, `arch_*`, `fable_drop_llvm.md`, `theory_contracts_*`, and `general_purpose_noble_*` reviews and settled with concrete engineering and mathematical reasons:
+
+[cols="2,5",options="header"]
+|===
+| Refused Alternative | Why It Was Rejected (and What Replaced It)
+
+| *Concatenative Noble v0 on the critical path* (frozen at tag `v0-final` = `fc72d994` -> commit `bf3f4403`)
+| Keeping v0 as a mandatory frontend would require a costly simulation proof from stack rows, quotations, captures, and stack-join ownership into SSA values, while still forcing systems programmers to encode DMA lifetimes via stack shuffles. SSA already won engineering requirements (Alive2, Merkle canonicalization, LSP, compositional `call`). Historical v0 crates were archived at `v0-final`; `proofs/foundation/` and `proofs/inets/` stay strictly out of SSA checker dependencies and individual lemmas (`PackedLayout`, `RegionProtocol`, `Binary32`) are cherry-picked purely on merit.
+
+| *Self-hosting v0 in Noble SSA (or claiming self-hosting shrinks the TCB)*
+| `ouroboros_fable_5_2.md`, `ouroboros_astra_6_2.md`, `arch_fable_5_2.md`: A reproducible fixed point `blake3(noble1) == blake3(noble2)` proves *determinism*, not correctness (defeating Ken Thompson's trusting-trust attack requires diverse double-compiling with an independent host compiler like Rust). Under per-artifact PCC the compiler is *already untrusted*, so self-hosting adds zero logical TCB reduction (dogfooding only) while distorting a systems/kernel IR into a compiler-writing language. Rewriting *trusted* `noble-pcc` components (ELF parser, BLAKE3, canonical serializer) in Noble SSA *does* shrink the TCB.
+
+| *LLVM inside the hot-path PCC TCB (or blindly deleting LLVM everywhere)*
+| `fable_drop_llvm.md`: Once binary translation validation covers a kernel class, LLVM is an untrusted oracle — not a trust issue. However, LLVM `opt -O3 + llc` adds 50–500 ms latency, injects `nsw`/`nuw`/poison/`undef` mismatches against Noble's total wrapping semantics, and emits heavily vectorised/unrolled code that defeats local validation. *Settled policy:* demote LLVM to an optional untrusted performance yardstick / unverified cold-path oracle; use direct `noble-lower` emitters (1–5 ms, total semantics, structurally checkable output) for the PCC hot path.
+
+| *Charon / Aeneas dual-toolchain for cold-path glue*
+| `AGENTS.md §1`: Maintaining a second Rust->Charon->Aeneas->Lean verification pipeline (which still trusts `rustc` + LLVM for the running binary!) for cold boot/PCI glue doubles toolchain complexity without delivering exact-byte assurance. Instead, cold glue stays behind an explicit FFI contract boundary while absolute `unverified_text_bytes` shrinks monotonically as Noble SSA expands.
+
+| *Tracing garbage collection*
+| Language-wide refusal: destroys bounded memory, region linearity, deterministic timing, and portable pointer-free memory images, and forces GC root maps into every target validator. Replaced by linear regions, POD-only arenas/generational pools, and explicit `Heap` capability.
+
+| *`async`/`await` heap task runtimes & shared-memory multithreading*
+| Byte-level weak-memory concurrency proofs are research-grade, and implicit heap futures violate bounded-stack/zero-ambient-heap invariants. Replaced by total `step(State, Event)`, share-nothing linear-message actors, and disjoint `par_for`.
+
+| *Coinductive ITrees, LTS open-module refinement (DimSum/CompCertO), & mechanized 2-categories*
+| Lean has no native codata and `eutt`/LTS reasoning is a multi-year tar pit (Vellvm, DimSum). Finite-trace Omnisemantics + inductive `step` invariants + Hoare-style graded contracts deliver every needed property with linear `nanoda_bin` checking.
+
+| *E-graphs / equality saturation / SAT solvers inside `noble-pcc`*
+| Untrusted producers (`noble-lower`, `tools/noble-linkset/solve.mjs`, offline `egglog-worker`) may run e-graphs or branch-and-bound search freely, but `noble-pcc` checks only tiny deterministic data witnesses (`rfl`, linear `checkLocked`).
+
+| *`bv_decide`, `native_decide`, `Lean.ofReduceBool` in canonical PCC proofs*
+| `native_decide` trusts the unverified Lean compiler binary; `bv_decide` drags native decision axioms and blows up on 64-bit mul/div/loops. All exported PCC theorems MUST satisfy `#print axioms ⊆ ["propext", "Classical.choice", "Quot.sound"]` (`abd9b9ed` eliminated remaining `native_decide` via pure `rfl`).
+
+| *Implicit inference, traits/orphan rules, overloading, macros, exceptions, human surface syntax*
+| Trashed from canonical hashed Core: explicit types/ownership/dictionaries/sum-typed returns keep verification local and unambiguous while untrusted agent tooling can still synthesize/sugar views offline before hashing.
+|===
+
+== 4. Exact Role of `OnixResearch/inets` (and Linkset Resolver Split)
+
+Noble vendors `proofs/inets/InteractionNets.lean` (`1.93 MiB`, zero-Mathlib Lean 4.35, proving strong confluence, unique normal forms in exact step counts, simultaneous firing of independent pairs, compaction, and thread-machine work/time refinement). When evaluating whether `inets` should power Noble's dependency graph and build/verification scheduler, both Fable 5.2 and Astra 6.2 (`depgraph_inets_fable_5_2.md`, `depgraph_inets_astra_6_2.md`) reached a *100% unanimous, narrow verdict*:
+
+[cols="2,1,5",options="header"]
+|===
+| Proposed `inets` Use | Verdict | Exact Mathematical & Engineering Reason
+
+| *(a) Static linkset resolution*
+| *NO*
+| Confluence is the *absence* of choice; linkset selection is an *AND-OR choice problem* under global NP-complete constraints (0–1 knapsack / set cover on RX pages), stateful `repr_id` coherence, and policy revocations. Rewriting cannot choose feasible budgets.
+
+| *(b) Build / PCC verification scheduling*
+| *NO*
+| Proof jobs are coarse pure functions of hashed inputs; a content-keyed work queue handles shared demand refcounts and deduplication directly. *Sharp math catch (Fable):* under exact-step-count strong confluence, speculative `ERA` cancellation saves *zero* interaction steps in the model, cannot preempt an OS process, and must not cancel a proof job still demanded by a second root.
+
+| *(c) Reactive UI / incremental computation*
+| *NO*
+| Net reduction is linear and consumptive, leaving no retained dependency trace to memoize across input revisions. Use the CA store as a memo table + reverse-dependency dirty marking (Salsa-style) instead.
+
+| *(d) Region-linear runtime dataflow pipelines*
+| *YES (narrowly)*
+| When a dynamic, non-series-parallel runtime pipeline lowers through `NobleOmniActorsSem.lean` to disjoint region-linear active pairs (zero implicit `DUP` on buffers), `InteractionNets.lean` delivers *schedule-independence and exact work/span grades as a theorem* without proving interleavings per pipeline.
+|===
+
+=== 4.1 Resulting 3-Authority Linkset Architecture (`D1` `5bf8264b` + `D2` `8f184023`)
+
+Because callees belong to the *implementation* rather than the contract (an AND-OR graph, not a pre-existing DAG) and global RX-page feasibility is NP-complete, linkset resolution is split into three distinct authorities:
+
+. *`resolve` (Untrusted — `tools/noble-linkset/solve.mjs`, `8f184023`):* Memoized AND-OR walk with C5 pre-filtering, min-stack DP pruning, `ReprUnionFind` over `repr_id`, capped branch-and-bound for RX/heap budgets (returning `NeedPin` / `E_LINKSET_SEARCH_BUDGET` with conflict witnesses — never a false `UNSAT`), and `E_LINKSET_EXPANSION_LIMIT` guarding against polymorphic recursion (`f<T> -> f<Vec<T>>`). Deterministic across 100 shuffled catalog orders.
+. *`checkLocked` (Trusted — `crates/noble-pcc/src/linkset.rs` + `verification/gpu-lower/proofs/NobleLinksetSem.lean`, `5bf8264b`):* Zero search, zero `noble-lower` dependency. Enforces rules C1–C7: exact per-call-site closure, pointwise edge subsumption (absent guarantee = `⊤`), strict rank acyclicity (rejecting mutually-assuming `X`/`Y` cycles that would void stack/termination bounds), `repr_id` coherence on stateful diamonds, admission, distinct final RX pages + nested vs. sequential stack accounting, and canonical encoding.
+. *`authorizeNow` (Live Admission — `noble-pcc admit-linkset`):* Evaluates hardware eligibility (`InstallOK`) and fresh revocations *outside* immutable `linkset_blake3`, so revoked builds remain byte-reproducible historically while failing live installation. Heterogeneous multi-fabric systems compose via explicit `system_linkset` `PackedLayout` wire ports (`T1` treats `T2`/`T3` peers as adversarial via copy-out/validate); raw cross-fabric `call` fails closed with `E_LINKSET_CROSS_FABRIC_CALL`.
+
+== 5. Why `--target` Enters Strictly Below the `Noble SSA` Waist
+
+Settled in user architecture Q&A (`transcript.jsonl` steps 5744–5747): *neither `Spec Dossier`, `Noble Core`, nor `Noble SSA` knows the target hardware.* `--target` enters strictly *below the waist* at lowering (`noble-lower`), linkset resolution (`noble-linkset`), and admission (`noble-pcc` `InstallOK`), for three concrete reasons:
+
+. *Distinct silicon encodings:* A browser executes `wasm32`, an AMD Zen 5 server executes `x86_64`, a SiFive board executes `riscv64`, and an FPGA loads SystemVerilog/RTL.
+. *Hardware crash prevention (`InstallOK`):* Even within `x86_64`, an AVX-512 binary faults (`#UD`/`#NM`) on a baseline CPU or a VM where `XCR0` has not enabled vector state. Targeting a concrete hardware profile (backed by verified boot-time `check_env`) ensures only hardware-safe binaries are admitted.
+. *Fabric-specific resource budgets:* Stack bytes and RX pages apply to CPUs; LUT6/BRAM/`II` apply to FPGAs; linear-memory pages apply to `wasm32`. Multi-fabric apps resolve a single `system_linkset` across fabrics over typed wire ports, or ship fat bundles selected at boot by `check_env`.
+
+== 6. External Theory Review of `5d4655ae` — Assessment & 4-Point Roadmap
+
+An independent source-level theory review at commit `5d4655ae` (`transcript.jsonl` step 6466) audited Noble's native refinement, bounds, ownership, actor, Core/WASM, and hardware Lean modules.
+
+=== 6.1 Validated Foundations & Honest Claim Boundary
+
+* *Zero logical inconsistencies found* across inspected core theories; checked certificates (`CheckerAccepts -> RequiredProperty`), untrusted AI/compiler producers, pure-kernel `rfl` reflection, and strict 3-axiom discipline were confirmed mathematically defensible.
+* *Substantive general theorems validated (beyond worked examples):*
+  * `X86_64CallLinkSem.validateLinkedBinary_sound` (universal `∀ havoc` over caller-saved registers/flags, full memory and frame preservation, callee-saved preservation, stack/step bounds, and actual `post.halted = true` modeled termination — not mere fuel exhaustion).
+  * `X86_64CallLinkSem.checkProgSafe_sound` and `NobleAccBoundsSem.checkAccProg_discharges_ProgSafe` (requiring actual physical non-wrapping region separation, not mere distinct region names).
+  * `NobleOmniActorsSem.omniExec` (non-vacuous adversarial nondeterminism requiring ≥1 admissible reply and quantifying over all admissible replies) and `ParTask` (accounting for *both* write and read footprints for parallel commutation).
+* *Defensible claim boundary today:* _"Noble provides substantive, compositional verification for supported program fragments, including functional correctness, memory safety, termination, and selected resource properties under explicit contracts and execution models."_ The review explicitly cautioned against claiming whole-language soundness across all targets, conflating bounded per-step totality + invariant preservation with full *service liveness* (scheduling/fairness/message delivery), or omitting execution-model correspondence obligations (full WASM module linking/JIT, RISC-V microarchitectural memory stalls, SystemVerilog-to-Lean RTL semantic equivalence).
+
+=== 6.2 Four Prioritized Theoretical Improvements (Shaping `NSSA-2B+`)
+
+Converging directly with Round-4/Round-5 Fable & Astra audits, the external theory review established four exact theorem-level priorities:
+
+. *One Composed End-to-End Acceptance Theorem for a Named Stateful Fragment (Highest Priority):* Move beyond hardcoded `verify-store-world-pcc` programs to generic `.nssa -> StoreWorldProg` (`verify-store-world-pcc --ssa`), proving one composed theorem connecting consumer-parsed source, content-addressed `ssa_blake3`, loader-view ELF bytes, safety checking, and concrete execution: `ConsumerParses(src) ∧ LoaderViewExtracts(elf) ∧ CheckSafe ∧ ValidateLinked ⇒ Exec(elf) refines Eval(src)`.
+. *Execution Correspondence & 3-Tier Memory Ownership Precision (`X86_64VirtioDmaSem.lean`):* Upgrade `VerifiedPktProcessor` beyond write-only isolation (`memFramePreserved`) to explicitly distinguish and prove all three ownership properties: *(a) write restriction*, *(b) read-dependence restriction* (output depends solely on CPU-owned `[bufPtr, bufPtr + pktLen)`), and *(c) execution-level issued-access restriction* (every memory load/store address issued stays inside CPU-owned memory).
+. *Consistent Resource Units & Depth-Composing Inclusive Bounds:* Keep interpreter transitions, executed ISA instructions, processor cycles, and wall-clock time strictly distinct; propagate `CalleeResourceSound` and `inclusive_resource_verified` cleanly across `X86_64StoreWorldSem` and nested depth-2/depth-3 certified callers (never absorbing partial resource coverage into a generic `"verified"` label).
+. *Contract Quality & Non-Vacuity as First-Class Obligations:* Enforce explicit entry-contract satisfiability witnesses (`∃ init writable, EntryPreSat pre init writable`) alongside Dual-Spec Dossiers and `100%` mutation kill rates so perfectly checked proofs of weak or vacuous contracts cannot pass admission.

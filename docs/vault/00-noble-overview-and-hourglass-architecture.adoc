@@ -1,0 +1,225 @@
+= Noble Overview, Hourglass Architecture, 4-Layer CA Identity & 3-Crate TCB
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, architecture, hourglass, pcc, blake3, ca-store, tcb, unikernel, roadmap
+:updated: 2026-12-02
+
+== 1. Core Thesis & Honest Integration Status
+
+Noble (`OnixResearch/noble-lang`) is an *AI-authored, general-purpose, ISA-agnostic and execution-fabric-agnostic, total, UB-free, content-addressed multi-target language* built on an *Hourglass Architecture* with *Proof-Carrying Code (PCC)* down to exact target artifacts.
+
+Its governing principle is *"One Language, One Proof Pipeline"*:
+
+* *Untrusted compilers & AI producers* (`crates/noble-lower`, AI synthesis/superoptimization loops) may emit aggressive SIMD schedules, register/slot layouts, RTL schedules, or data-only proof witnesses freely.
+* *A minimal trusted consumer* (`crates/noble-pcc`, `#![forbid(unsafe_code)]`, zero dependency on `noble-lower`) independently parses canonical source and loader-view artifacts, binds a hash-pinned consumer-owned theorem statement, and verifies it in *pure Lean 4.35* (`["propext", "Classical.choice", "Quot.sound"]` only — `0 sorryAx`, `0` native `bv_decide` / `Lean.ofReduceBool` axioms), independently re-checked by the Rust Lean kernel `nanoda_bin` under a strict `8 MiB` stack (`ulimit -s 8192`) and `leanchecker-paranoid --fresh`.
+* *Humans audit specifications, not implementations.* Specifications are frozen before implementation agents run via signed Dual-Spec Dossiers (`tools/noble-spec-dossier/`) backed by independent dual-spec differential agreement and a `100%` mutation kill-rate gate.
+
+=== 1.1 Honest Integration Status Matrix (HEAD `9d66070b`)
+
+Noble strictly separates *Production End-to-End Rust ↔ Lean Wired* pipelines from *Standalone Verified Prototype Modules* so standalone theorems are never conflated with consumer-wired binary admission:
+
+[cols="2,2,4",options="header"]
+|===
+| Integration Tier | Components / Milestones | Actual Pipeline & Trust Boundary
+
+| *Production End-to-End* (Rust `noble-lower` -> ELF -> `noble-pcc` -> Lean / `nanoda_bin` 8 MiB + `leanchecker-paranoid --fresh`)
+| `NSSA-1.5` scalar linked callers (`X86_64CallLinkSem.lean`); `NSSA-1.6` contract-bound late binding (`X86_64ContractSwapSem.lean`); `NSSA-2A` `StoreWorld` mutable KV/wire transactions (`X86_64StoreWorldSem.lean`); `HW-56` 6-kernel live Cloud Hypervisor + QEMU KVM PVH unikernel
+| Untrusted Rust emitter -> loader-view ELF64 -> consumer-owned `noble-pcc` (`verify-linked-pcc`, `verify-store-world-pcc`, `verify-leaf-pcc`) -> dual Lean kernels + live AMD Zen 5 `PROT_NONE` silicon fuzzing. Linked callers resolve callees via `CalleeRegistry` (`--callee-store`), while `refinement_store` serves Alive2/pinned refinement records.
+
+| *Linkset Policy / Structural Interop* (JS <-> Rust `noble-pcc`; Standalone Lean)
+| `D1`/`D2` Linkset Checker & Solver (`NobleLinksetSem.lean`, `crates/noble-pcc/src/linkset.rs`, `tools/noble-linkset/solve.mjs`)
+| Live JS<->Rust `check-linkset` / `admit-linkset` interop distinguishing `structural_policy_ok` from receipt-backed `admitted`; standalone Lean `NobleLinksetSem` conditional on per-node `CertHolds`.
+
+| *Portable Browser WASM* (`T2_PORTABLE_BYTECODE`)
+| Pure-Noble Browser WASM MVP (`tools/noble-wasm-unikernel/`)
+| Compiled directly via `tools/noble-wasm-unikernel/nssa-to-wasm.mjs` (there is *no* `noble-lower --target wasm32` backend yet). Browser/host WASM JIT stays explicitly outside the Lean TCB.
+
+| *Standalone Verified Research / Target Prototypes*
+| `NobleAccBoundsSem`, `NobleCoreWasmT2Sem`, `NobleOmniActorsSem`, `NobleHintCutSem`, `Riscv64InOrderSem`, `FpgaRtlPipelineSem`, `NobleJsonPortableSem`, `X86_64PccTcbSem`, `X86_64CheckEnvSem`
+| Pure Lean 4.35 + `nanoda_bin` 8 MiB + `leanchecker-paranoid --fresh` verified against dedicated `.mjs` harnesses; pending future Rust `noble-lower` / `noble-pcc` CLI integration.
+|===
+
+== 2. The Hourglass Architecture
+
+Both *AI-only general-purpose authorship* and *multi-target byte-level PCC* converge on one structural shape: a *narrow, first-order hourglass*. The *#1 architectural mistake to avoid* is widening the waist (growing `NobleMemSem` into a general-purpose surface language), because every feature added at the waist multiplies across every target validator and turns proof cost from additive (`functions + targets`) into multiplicative (`functions × targets × instances`).
+
+[source,text]
+----
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │ ABOVE THE WAIST (100% Target-Free, Hardware-Blind, Portable)            │
+  │                                                                         │
+  │  1. Spec Dossier (`spec_id`, tools/noble-spec-dossier/):                │
+  │     Pure mathematical spec (Int, Seq, Map, ADTs), decision tables,      │
+  │     dual-spec equivalence + minimal distinguishing counterexample,      │
+  │     100% mutation kill gate (E_SPEC_MUTANT_SURVIVED), human signature.  │
+  │                                                                         │
+  │  2. Noble Core (tools/noble-core/, NobleCoreWasmT2Sem.lean):            │
+  │     Structured POD structs/enums, rank-1 generics + POD layout dicts,   │
+  │     second-class let/inout/sink borrows, Arena/Handle<T, rho>,          │
+  │     defunctionalized closures, bounded loops, total step(State, Event). │
+  │     Functional proofs live here ONCE, never mentioning a target ISA.    │
+  └──────────────────────────────────┬──────────────────────────────────────┘
+                                     │
+                     Single generic soundness theorem
+                         (`elaborateCore_sound`)
+                                     ▼
+  ═══════════════════════════════════════════════════════════════════════════
+    NARROW WAIST: Noble SSA / NobleMemSem (STILL 100% TARGET-FREE!)
+    Tiny first-order, monomorphic, total, UB-free, pointer-free SSA IR;
+    explicit regions, spans, contracts, sparse grades; linear `nanoda_bin`.
+  ═══════════════════════════════════════════════════════════════════════════
+                                     │
+  ─────────── `--target` ENTERS STRICTLY HERE (BELOW THE WAIST) ────────────
+         `noble-lower` (on CA-store miss) + `noble-linkset solve`
+                     + `noble-pcc` (`InstallOK`)
+                                     │
+      ┌──────────────┬───────────────┼──────────────┬──────────────┐
+      ▼              ▼               ▼              ▼              ▼
+  OoO & In-Order  FPGA / RTL      Portable      GPUs / TPUs /   Dataflow /
+   CPUs & DSPs   Hardware Pipes   Bytecode     Systolic Accel  Interaction-Net
+  T1_NATIVE_BYTES T1_RTL_HARDWARE T2_PORTABLE_  T3_ACCEL_IR   (OnixResearch/
+  x86_64,aarch64, AXI4-Stream SV   BYTECODE     PTX, SPIR-V    inets bridge,
+  riscv64,rv32    II, LUT/BRAM     wasm32       par_for,       outside pcc
+  (steps vs WCET) exact cycles    (JIT in TCB)  exact/approx   mandatory deps)
+----
+
+=== 2.1 Layer Responsibilities & Honest `T1` / `T2` / `T3` Verification Tiers
+
+Every verified `impl_cert` MUST declare its honest verification tier and residual TCB assumptions (`crates/noble-ssa/src/identity.rs` rejects missing residual assumptions with `E_CERT_INVALID_STEP` and illegal OoO exact-cycle claims with `E_SUBSUMPTION_VIOLATED`):
+
+[cols="2,2,2,3",options="header"]
+|===
+| Verification Tier | Target Fabrics | Permitted Timing / Resource Grades | Mandatory Residual TCB Disclosure
+
+| `T1_NATIVE_BYTES` (OoO CPUs)
+| `x86_64`, `aarch64`
+| `max_steps` (modeled instruction/step counts ONLY; `exact_cycles_wcet` is *forbidden* on out-of-order silicon)
+| Physical ISA silicon fidelity + cold-path boot/PCI/VMM shell outside verified `.text`.
+
+| `T1_NATIVE_BYTES` (In-Order CPUs & DSPs)
+| `riscv64` (`rv64im`), `rv32`, VLIW
+| `max_steps` and *exact* `exact_cycles_wcet` (under an explicit instruction-cost model)
+| Physical in-order processor/memory configuration satisfying the modeled instruction costs + boot glue.
+
+| `T1_RTL_HARDWARE`
+| FPGAs / deterministic hardware pipelines (AXI4-Stream, POD BRAM)
+| `exact_cycles_wcet`, initiation interval (`II`), `lut_budget`, `bram_bytes`
+| Synthesis / place-and-route toolchain under timing closure, plus correspondence of emitted SystemVerilog to the clocked Lean pipeline model.
+
+| `T2_PORTABLE_BYTECODE`
+| WebAssembly 1.0 (`wasm32`)
+| `max_steps`, linear-memory page budget
+| Host/browser WASM JIT compiler, VM runtime, and JS/host import shims explicitly *outside* the Lean TCB.
+
+| `T3_ACCEL_IR`
+| GPUs / TPUs / systolic accelerators (`PTX`, `SPIR-V`)
+| `max_steps`, explicit `float_mode` (`exact` fixed reduction tree vs. `approx` relational error bound), pure bounded data-parallel `par_for`
+| Closed vendor backend compiler (`ptxas` / `libnvidia-ptxjitcompiler.so` / SPIR-V compiler), driver, and hardware scheduling explicitly *outside* the Lean TCB.
+|===
+
+=== 2.2 Dual-Spec Dossiers & Spec/Impl Author Separation (`tools/noble-spec-dossier/`)
+
+Formal verification proves *implementation refines specification*, never *specification matches human intent*. Moreover, AI agents rewarded when a checker accepts behave as adversarial spec gamers (weakened postconditions, unsatisfiable preconditions, or vacuous `"always return Err(OOM)"`). Noble closes this with a fail-closed front gate (`b857f449`):
+
+. *Dual-Spec Equivalence & Shrinking:* Two independent AI-authored executable specs (`spec_A`, `spec_B`) are differentially tested across exhaustive boundary cases and seeded random sweeps; any disagreement automatically shrinks to a *minimal distinguishing concrete input `(input, out_A, out_B)`* for human adjudication (`E_REFUTED`).
+. *100% Mutation Kill-Rate Gate:* Deliberately broken mutants (`reject-all`, `accept-truncation`, `mutate-on-reject`, `always-return-oom`, `wrong-checksum-accept`) execute against the candidate spec; any surviving mutant fails closed with `E_SPEC_MUTANT_SURVIVED`.
+. *Human-Signable Spec Dossier & Freeze:* A canonical JSON + Markdown dossier (`dossier_blake3`) binds the natural-language requirement, ordered decision table (`NeedMore` / `Invalid` / `TableFull` / `Accepted`), satisfiability witnesses, mutation kill rate, external oracle vectors (e.g., RFC vectors), capability manifest, OOM success region, and `T1`/`T2`/`T3` assumption ledger. Humans review and sign the dossier hash — *not* raw SSA or AI-written prose decoupled from the AST.
+. *Spec/Impl Separation of Duties:* Once frozen, `impl_agent` write attempts to `spec_id`, `pure_spec_ast`, or the dossier fail closed with `E_SPEC_WRITE_FORBIDDEN`.
+. *Three Canonical Views of One Core:* (a) *Hashed form* (structured, fully explicit — the sole identity), (b) *Agent view* (compact text with local aliases resolved to hashes by an untrusted tool), and (c) *Human view* (rendered Spec Dossiers and decision tables).
+
+== 3. 4-Layer Unison-Style BLAKE3 Content-Addressed Identity
+
+Every behavioral truth, portable interface, target ABI, and concrete verified artifact is indexed across four decoupled, domain-separated BLAKE3 layers implemented bit-for-bit identically in Rust (`crates/noble-ssa/src/identity.rs`) and JS (`tools/noble-spec-dossier/dossier.mjs`, `tools/noble-linkset/solve.mjs`, unified in `44763af3`):
+
+[source,text]
+----
+Layer 1: spec_id     = BLAKE3("noble-spec/v1",
+                         canon{ pure_spec_ast, spec_sem_id })
+Layer 2: contract_id = BLAKE3("noble-contract/v1",
+                         canon{ spec_id, types, ownership, capabilities,
+                                sparse_grades, oom_success_region })
+Layer 3: abi_id      = BLAKE3("noble-abi/v1",
+                         canon{ contract_id, target, calling_conv,
+                                max_stack_bytes, allowed_clobbers })
+Layer 4: impl_cert   = BLAKE3("noble-impl-cert/v1",
+                         canon{ abi_id, artifact_blake3, core_sem_id,
+                                target_sem_id, checker_id, verification_tier,
+                                residual_assumptions, isa_required,
+                                callee_assumptions, repr_id? })
+----
+
+Two linkset-level domains complement the 4 layers without polluting portable identity:
+
+* `repr_id = BLAKE3("noble-repr/v1", canon{ layout, abstraction_relation, op_dict_spec_ids })` — enforces stateful representation coherence across `new`/`insert`/`get`/`drop` sharing a live container token or `Handle<T, rho>` (preventing dictionary incoherence such as inserting with `fnv1a` and probing with `siphash`).
+* `linkset_blake3` (`"noble-linkset/v1"`) — freezes a closed, canonically sorted selection manifest (`root`, `nodes`, per-site edges, `repr_id` assignment, rank witness) independently of live revocation policy epochs.
+
+=== 3.1 Why 4 Layers Instead of 3 (and Why Not Hash Lean `Expr`)
+
+* *Why `abi_id` was split out of `contract_id`:* Early `NSSA-1.6` drafts put `max_stack_bytes` and register clobbers inside `contract_id`. Fable & Astra (`general_purpose_noble_*.md`) caught the flaw immediately: baking x86 stack bytes into `contract_id` would force caller recertification per target and freeze x86 calling convention as the meaning of a portable component. Separating `abi_id` lets one portable `spec_id` and `contract_id` span `x86_64`, `riscv64`, `wasm32`, `fpga-rtl`, and `nvptx64` without re-approving behavior.
+* *Why Noble hashes canonical Noble IR/JSON, never Lean `Expr`:* Pretty-printed Lean and elaborated `Expr`s are unstable across auxiliary names, match compilation, and toolchain versions, and by-name references are a TOCTOU hole. Hashing canonical sorted-key Noble structures with one consumer-owned denotation gives deterministic identity, executable reference specs, and free differential fuzzing. Hash equality is an *operational lookup* under a cryptographic assumption, never a Lean axiom asserting BLAKE3 injectivity.
+* *Why evidence is keyed separately from behavior:* Keying certificates by `(impl, contract, sem_hash, checker_hash)` means upgrading a semantics module or re-running a checker costs a mechanical recheck while leaving stable `spec_id` and `contract_id` hashes intact.
+
+=== 3.2 Sparse-Grade Invariance & Directional Subsumption (`c_new ⊑ c_old`)
+
+* *Sparse-Grade Invariance:* Adding a new optional grade field to the schema must never re-hash existing contracts. Absent or `null` optional grades are stripped from the canonical preimage before hashing. Crucially, absence has *asymmetric semantics*: absent on the *requirement* side means "no requirement", while absent on the *guarantee* side means "unknown / `⊤`" (never `0`!). Treating a missing guarantee as compatible is a soundness hole (`E_SUBSUMPTION_VIOLATED`).
+* *Directional Subsumption (`c_new ⊑ c_old`):* BLAKE3 equality is discrete, whereas refinement is a preorder. Pointwise directional subsumption restores the consequence rule without needing an undecidable semantic equivalence checker:
+  . *Contravariant inputs / costs:* `pre_old ⇒ pre_new` (weaker precondition), `caps_new ⊆ caps_old`, `clobbers_new ⊆ clobbers_old`, `max_stack_new ≤ max_stack_old`, `max_steps_new ≤ max_steps_old`, `isa_required_new ⊆ host_profile` (checked at `InstallOK`).
+  . *Covariant outputs / guarantees:* `post_new ⇒ post_old` (stronger postcondition), `oom_success_region_new ⊇ oom_success_region_old`, and `exact ⊑ approx` for floating-point modes.
+  . Checked subsumption emits a content-addressed `subsumption_blake3` edge (`Sub(H_new, H_old)`), enabling *zero-trust late binding / hot-swapping* (`InstallOK`) and an open marketplace of third-party verified `std` implementations behind stable `spec_id` hashes.
+
+=== 3.3 Dependencies & Contract-Driven Synthesis (Zero Semver Churn)
+
+Adding a dependency in Noble replaces Cargo/npm's *"import Alice's package `^2.4` and trust Alice + 40 transitive maintainers"* with *"depend on a contract hash, never an author"*:
+
+. *Reference the contract hash in code:* `use @contract#a3c3979e... as byte_class_scanner` (zero I/O caps, exact behavioral `spec_id`). Renaming, formatting, or moving files invalidates zero proofs (`nssa_merkle` alpha-normalizes binders and handles mutual intra-module recursion canonically via Tarjan SCC hashing).
+. *Resolve a verified lockfile (untrusted):* `noble-linkset solve --root app.nssa --target x86_64-avx2 --policy policy.json -o linkset.json` selects eligible `impl_cert`s from the CA store and freezes an immutable `linkset_blake3`. Pinning a 10× faster third-party implementation requires zero app edits and zero caller re-verification.
+. *Zero-trust admission (trusted):* `noble-pcc check-linkset` + `admit-linkset` verify per-site closure, edge subsumption, strict rank acyclicity, stateful `repr_id` coherence, RX page & nested stack budgets, `InstallOK` hardware eligibility, and fresh revocations (kept *outside* immutable `linkset_blake3` so historical builds stay reproducible while revoked binaries are refused at install time).
+
+*Contract-driven program synthesis:* Because a frozen `contract_id` + `Spec Dossier` is a machine-checkable obligation, callers can invoke a contract *before any implementation exists*. On a CA-store miss, racing untrusted AI agents synthesize `.nssa` code plus untrusted loop/cut hints against *only* the `contract_id`, callee contracts, and `--target`. `noble-pcc` + `nanoda_bin` reject broken candidates with structured diagnostics (`E_REFUTED`, `E_NOT_INDUCTIVE`, `E_CUT_NEEDED`) until `impl ⊨ contract_id` proves and enters the CA store. Afterward, background AI optimizers can continuously race to produce faster SIMD or `II=1` FPGA replacements behind the same `contract_id`.
+
+*Honest synthesis boundary:* For well-specified components (parsers, wire protocols, crypto, `Vec`/`HashMap`, KV stores, JSON, VirtIO drivers, math kernels), the contract completely pins behavior. For open-ended or aesthetic software (games, UI look-and-feel), the contract pins the *hard safety & capability guardrails* (memory safety, zero UB, bounded frame time, capability confinement such as zero `Net`/`FS` access) while AI makes creative choices inside those guardrails.
+
+== 4. 3-Crate TCB Architecture (`NSSA-0` Cutover)
+
+Replacing the monolithic `tools/noble-gpu-lower`, the workspace (`Cargo.toml`) enforces a clean 3-crate split with `[workspace.lints.rust] unsafe_code = "forbid"` (`#![forbid(unsafe_code)]` in every crate root) and only three external Cargo dependencies (`blake3`, `serde`, `serde_json`):
+
+[cols="2,2,4",options="header"]
+|===
+| Crate / Path | Trust Role | Responsibility & Dependency Rule
+
+| `crates/noble-ssa`
+| *Mixed (Untrusted frontend; minimal parser/AST/hashing subset transitively in TCB)*
+| Canonical SSA AST/parser (`pcc_ssa.rs`, `nssa_call_ir.rs`, `ssa_surface.rs`), Unison-style alpha-normalized BLAKE3 Merkle hashing (`nssa_merkle.rs`), 4-layer canonical identity (`identity.rs`), `CalleeRegistry`/`ContractRegistry`, static affine/bounds checks (`affine_check.rs`). Depends only on `blake3`, `serde`, `serde_json`.
+
+| `crates/noble-pcc`
+| *TRUSTED Rust (minimal)*
+| Loader-view ELF64 extractor (`pcc_elf.rs`, `verify_elf.rs`), `refinement_store.rs` (Alive2/pinned refinements), exclusive consumer-owned hash-pinned Lean theorem/statement binders (`pcc_leaf.rs`, `pcc_linked.rs`, `pcc_store_world.rs`, `pcc_report.rs`), D1 linkset checker (`linkset.rs`), and pinned Lean 4.35 + `nanoda_bin` (8 MiB) + `leanchecker-paranoid --fresh` runner. *Strict one-way dependency boundary:* depends ONLY on `noble-ssa`, `blake3`, `serde`, `serde_json` — *NEVER* on `noble-lower`.
+
+| `crates/noble-lower`
+| *100% Untrusted*
+| x86_64/AVX2/AVX-512 kernel emitters (`avx2_emit.rs`, `emit_kernels.rs`, `nssa_call_emit.rs`, `store_world_emit.rs`), PVH unikernel builder (`unikernel.rs`, `unikernel_net.rs`, `unikernel_resp.rs`), GPU/PTX/MLIR/MLX emitters, data-only witnesses. *NEVER* emits authoritative Lean source or proof tactics.
+
+| `verification/gpu-lower/proofs/` (target `lean/Noble/`)
+| *TRUSTED Semantics (minimal)*
+| Formal Lean 4.35 semantics of `NobleMemSem`, x86_64/AVX-512 & pluggable target subsets, System V ABI, compositional call/link/StoreWorld rules, reflective ACC, Omnisemantics, and `NobleLinksetSem`.
+
+| `tools/noble-spec-dossier/`, `tools/noble-core/`, `tools/noble-linkset/`, `tools/noble-hints/`, `tools/noble-wasm-unikernel/`
+| *Spec Front-Gate, Untrusted Hourglass Frontend, D2 Solver & `T2` WASM Target*
+| Dual-spec dossier & mutation engine, rank-1 `Noble Core` elaborator, untrusted AND-OR linkset solver (`solve.mjs`), hint-repair loop, and direct `.nssa -> .wasm` browser unikernel compiler (`nssa-to-wasm.mjs`).
+|===
+
+=== 4.1 The Statement-Binding Rule & Honest Transitive TCB Disclosure
+
+Round-8 (`nssa1_fable_5_2.md`, `nssa1_astra_6_2.md`) and Round-3/4/5 codebase audits established two non-negotiable TCB invariants:
+
+. *Consumer-Owned Statement Binding:* A proof kernel can validly verify a proof of the *wrong* theorem, and a lying compiler could emit a valid Lean stub for program A while shipping an ELF for program B. Therefore, `noble-pcc` exclusively owns and generates the top-level theorem statement (pinned by compiled-in semantics BLAKE3 hash) directly from (a) the independently requested `.nssa` source, (b) executable `PT_LOAD` loader-view bytes extracted from the delivered ELF (never trusting section names alone, rejecting `PT_DYNAMIC`/`PT_INTERP`/relocations on static PVH `--vaddr` checks, enforcing `p_paddr == p_vaddr`), and (c) hash-keyed registry entries (`CalleeRegistry`/`ContractRegistry`). `noble-pcc` *never* calls `noble-lower` to ask what bytes meant and *never* accepts producer-supplied Lean tactics.
+. *Honest Transitive TCB Disclosure for `noble-ssa`:* Because `noble-pcc` imports the minimal parser/AST/identity subset of `crates/noble-ssa` (`pcc_ssa.rs`, `nssa_call_ir.rs`, `nssa_merkle.rs`, `identity.rs`) to independently parse `.nssa` source and bind statements, that imported subset is *transitively part of the statement-binding TCB* (`3eaa45f1` enforced this split). It must stay minimal, `#![forbid(unsafe_code)]`, and strictly free of codegen, ELF emission, or Lean proof generation.
+. *Sandbox & Dual-Kernel Hygiene (`b2aa50f7`, `9d66070b`):* `noble-pcc` stages only explicitly admitted closure `.olean` modules into a private read-only directory (`0o500`) so untrusted `--olean-dir` paths never enter `LEAN_PATH`, requires `["propext", "Classical.choice", "Quot.sound"]` only, enforces `nanoda_bin` under strict `8 MiB` stack (`stack_size_bytes: 8388608`, `unpermitted_axiom_hard_error: true`) + `leanchecker-paranoid --fresh`, and refuses `--register-store` unless pinned trust is active (`E_PCC_REGISTER_REQUIRES_PINNED_TRUST`). Every new x86_64 codegen path also requires `>= 5,000` live AMD Zen 5 `PROT_NONE` guard-page silicon checks plus fail-closed negative controls.
+
+== 5. Pure Ring-0 Bare-Metal PVH Unikernel Model & Monotonic `unverified_text_bytes` Gate
+
+Noble targets HFT/SmartNIC-style *bare-metal Ring-0 x86_64 PVH unikernels* (`XEN_ELFNOTE_PHYS32_ENTRY`) booting directly under Cloud Hypervisor 54.0 and QEMU KVM with zero Linux, zero BIOS, and zero libc:
+
+* *No Ring 3 <-> Ring 0 `syscall` Detour:* Adding OS privilege-ring traps to the bare-metal PVH unikernel destroys microsecond packet latency without establishing functional or DMA correctness. Instead, memory protection relies on *4 KiB hardware W^X* (`CR0.WP=1`, `EFER.NXE=1`, `0` W+X pages), *unmapped `P=0` guard pages*, *in-guest BLAKE3 RX self-verification* before opening Modern VirtIO 1.0 PCI MMIO networking (tampered RX fails closed with `IN_GUEST_RX_HASH_MISMATCH`), verified `check_env` CPUID/OSXSAVE/`XCR0` gating, and progressively replacing C hot-path code with PCC-verified Noble SSA under an explicit single-core poll-mode `IF=0` hypothesis.
+* *Explicit FFI Cold-Path Shell:* Cold-path glue (early boot, PCI enumeration, VirtIO feature negotiation, host/OS shims) stays behind an explicit FFI contract boundary rather than introducing a second Charon/Aeneas verification toolchain.
+* *Monotonic Absolute `unverified_text_bytes` Gate (Why Never a Percentage Ratio):* Early `NSSA-2` plans proposed gating CI on `verified_bytes / total_text_bytes`. Fable (`nssa1_fable_5_2.md`) exposed a fatal Goodhart bug: `NSSA-1`'s stack-slot template emits ~`27 B` per binary op (7–9× larger than register-allocated code), so *bloating* verified codegen would artificially inflate a verified-byte percentage without verifying a single byte of remaining C! Noble therefore permanently replaced the ratio gate with *consumer-derived absolute `unverified_text_bytes`* (`crates/noble-pcc/src/pcc_report.rs`, `47bba86e`, `abd9b9ed`, `9d66070b`): CI publishes exact merged executable `PT_LOAD` coverage from verified `noble-pcc` receipts and *fails closed if absolute `unverified_text_bytes` increases*.
