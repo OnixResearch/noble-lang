@@ -1,0 +1,189 @@
+{
+  "milestone": "NSSA-2B",
+  "title": "100% Pure-Noble-SSA Browser WASM Unikernel MVP (Zero C, Zero Clang, Zero wasm-ld)",
+  "timestamp_utc": "2026-12-02T00:00:29.331Z",
+  "all_passed": true,
+  "total_checks": 10,
+  "passed_checks": 10,
+  "build": {
+    "compiler": "../nssa-to-wasm.mjs",
+    "c_lines": 0,
+    "clang_used": false,
+    "wasm_ld_used": false,
+    "nssa_source_file": "pure_unikernel.nssa",
+    "nssa_lines": 1883,
+    "nssa_blake3": "2759a94aa410c14a2114e6f1a242b550069f0b75662cd2fdf9ee80685066b6c7",
+    "wasm_file": "pure-noble-unikernel.wasm",
+    "wasm_bytes": 13820,
+    "wasm_blake3": "cc88aa301b3d9bd23a9b335e309279f747ae227f7a207efbcb94a9f0e6a5d8f8",
+    "compile_ms": 13.939,
+    "exports": [
+      "unikernel_init",
+      "unikernel_on_eth_frame"
+    ]
+  },
+  "benchmarks": {
+    "iters": 5000,
+    "tcp_ping_us_per_req": 1.84,
+    "tcp_ping_req_per_sec": 543785,
+    "udp_get_us_per_req": 2.42,
+    "udp_get_req_per_sec": 413635
+  },
+  "http_endpoints": [
+    {
+      "path": "/pure-noble-mvp/",
+      "status": 200,
+      "content_type": "text/html; charset=utf-8",
+      "bytes": 30353
+    },
+    {
+      "path": "/pure-noble-mvp/index.html",
+      "status": 200,
+      "content_type": "text/html; charset=utf-8",
+      "bytes": 30353
+    },
+    {
+      "path": "/pure-noble-mvp/pure-vm.mjs",
+      "status": 200,
+      "content_type": "text/javascript; charset=utf-8",
+      "bytes": 30658
+    },
+    {
+      "path": "/pure-noble-mvp/pure_unikernel.nssa",
+      "status": 200,
+      "content_type": "text/plain; charset=utf-8",
+      "bytes": 78246
+    },
+    {
+      "path": "/pure-noble-mvp/pure-noble-unikernel.wasm",
+      "status": 200,
+      "content_type": "application/wasm",
+      "bytes": 13820
+    }
+  ],
+  "final_guest_stats": {
+    "magic": "NOBLESSA",
+    "guestMac": "52:54:00:4e:4f:42",
+    "guestIp": "10.0.2.15",
+    "rx_frames": 11118,
+    "tx_frames": 11103,
+    "arp_replies": 1,
+    "icmp_replies": 2,
+    "udp_kv_ops": 5509,
+    "tcp_kv_ops": 5585,
+    "kv_ops": 11093,
+    "kv_live_keys": 14,
+    "rejected_frames": 9,
+    "ip_id_counter": 11103,
+    "tcp_state": "CLOSED",
+    "tcp_peer_port": 41011,
+    "tcp_snd_nxt": 1313117798,
+    "tcp_rcv_nxt": 704928970,
+    "tcp_syn_acks": 3,
+    "tcp_fins": 3,
+    "kv_capacity": 256
+  },
+  "checks": [
+    {
+      "name": "pure_nssa_direct_compile",
+      "ok": true,
+      "c_lines": 0,
+      "clang_invocations": 0,
+      "wasm_ld_invocations": 0,
+      "nssa_lines": 1883,
+      "wasm_bytes": 13820,
+      "compile_ms": 13.939,
+      "exports": [
+        "unikernel_init",
+        "unikernel_on_eth_frame"
+      ],
+      "wasm_blake3": "cc88aa301b3d9bd23a9b335e309279f747ae227f7a207efbcb94a9f0e6a5d8f8"
+    },
+    {
+      "name": "boot_unikernel_init",
+      "ok": true,
+      "boot_ms": 0.057,
+      "instantiate_ms": 3.181,
+      "guest_mac": "52:54:00:4e:4f:42",
+      "guest_ip": "10.0.2.15",
+      "kv_capacity": 256
+    },
+    {
+      "name": "l2_arp_resolve",
+      "ok": true,
+      "guest_mac": "52:54:00:4e:4f:42",
+      "guest_ip": "10.0.2.15",
+      "reply_bytes": 42,
+      "rtt_us": 385.93
+    },
+    {
+      "name": "l3_icmp_echo",
+      "ok": true,
+      "even_bytes": 20,
+      "odd_bytes": 21,
+      "ip_csum_ok": true,
+      "icmp_csum_ok": true,
+      "rtt_us_even": 42.14,
+      "rtt_us_odd": 22.34
+    },
+    {
+      "name": "l4_udp_kv",
+      "ok": true,
+      "commands_verified": 9,
+      "ip_csum_ok": true,
+      "udp_csum_ok": true,
+      "resp2_and_inline": true
+    },
+    {
+      "name": "l4_tcp_handshake_kv_fin",
+      "ok": true,
+      "connections_opened": 2,
+      "fin_ack_verified": true,
+      "batch_keys_tested": 24,
+      "tombstone_reuse_ok": true,
+      "info_verified": true,
+      "live_keys_after": 14
+    },
+    {
+      "name": "negative_controls_fail_closed",
+      "ok": true,
+      "cases_tested": 9,
+      "cases": [
+        "truncated_eth",
+        "unsupported_ethertype",
+        "truncated_arp",
+        "bad_ipv4_vihl",
+        "truncated_ipv4_totlen",
+        "bad_ipv4_checksum",
+        "bad_icmp_checksum",
+        "bad_udp_checksum",
+        "bad_tcp_checksum"
+      ],
+      "rejected_frames_delta": 9,
+      "kv_state_invariant": true
+    },
+    {
+      "name": "throughput_benchmark",
+      "ok": true,
+      "iters": 5000,
+      "tcp_ping_us_per_req": 1.84,
+      "tcp_ping_req_per_sec": 543785,
+      "udp_get_us_per_req": 2.42,
+      "udp_get_req_per_sec": 413635
+    },
+    {
+      "name": "offline_zero_cdn_audit",
+      "ok": true,
+      "files_checked": [
+        "index.html",
+        "pure-vm.mjs",
+        "pure_unikernel.nssa"
+      ]
+    },
+    {
+      "name": "serve_mjs_http_200",
+      "ok": true,
+      "endpoints": 5
+    }
+  ]
+}

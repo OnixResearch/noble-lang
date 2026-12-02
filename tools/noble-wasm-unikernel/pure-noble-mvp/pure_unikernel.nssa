@@ -1,0 +1,1882 @@
+// =============================================================================
+// NSSA-2B: 100% Pure-Noble-SSA Networked Browser WASM Unikernel MVP
+// =============================================================================
+// Compiles DIRECTLY to WebAssembly 1.0 (`pure-noble-unikernel.wasm`) via
+// `../nssa-to-wasm.mjs` — ZERO lines of C, ZERO Clang/LLVM, ZERO `wasm-ld`!
+//
+// Full L2/L3/L4 + RESP2/Inline KV stack implemented in pure Noble SSA:
+//   - L2 Ethernet framing & big-endian EtherType demux
+//   - ARP (0x0806) Request -> Reply (MAC 52:54:00:4e:4f:42, IP 10.0.2.15)
+//   - IPv4 (0x0800) validation + RFC 1071 header checksum verify & emit
+//   - ICMP (proto 1) Echo Request -> Echo Reply + RFC 1071 checksum verify & emit
+//   - UDP (proto 17, port 6379) RESP2/Inline KV + RFC 1071 pseudo-header checksum
+//   - TCP (proto 6, port 6379) SYN/SYN-ACK, PSH+ACK RESP2/Inline KV, FIN/FIN-ACK
+//     with RFC 1071 pseudo-header checksum verify & emit
+//   - Open-addressed 256-slot x 64 B (16 KB) KV table with 64-bit FNV-1a hashing
+//     and constant-time XOR-OR byte-slice key equality
+//   - Fail-closed malformed/truncated/bad-checksum frame rejection with zero KV mutation
+//
+// %world (buf i64, 2112 words = 16,896 B):
+//   [0]  magic (0x4e4f424c45535341 = "NOBLESSA")
+//   [1]  guest_mac (0x00005254004e4f42 = 52:54:00:4e:4f:42)
+//   [2]  guest_ip  (0x0a00020f = 10.0.2.15)
+//   [3]  rx_frames
+//   [4]  tx_frames
+//   [5]  arp_replies
+//   [6]  icmp_replies
+//   [7]  udp_kv_ops
+//   [8]  tcp_kv_ops
+//   [9]  kv_ops
+//   [10] kv_live_keys
+//   [11] rejected_frames
+//   [12] ip_id_counter
+//   [13] tcp_isn_counter
+//   [14] tcp_state (0=CLOSED, 1=ESTABLISHED)
+//   [15] tcp_peer_ip
+//   [16] tcp_peer_port
+//   [17] tcp_snd_nxt
+//   [18] tcp_rcv_nxt
+//   [19] tcp_syn_acks
+//   [20] tcp_fins
+//   [21] last_cmd_kind (1=PING,2=SET,3=GET,4=DEL,5=DBSIZE,6=INFO)
+//   [22] kv_capacity (256)
+//   [23] kv_table_word_offset (64)
+//   [32..63] internal pure-SSA per-frame scratch registers
+//   [64..2111] 256 KV slots x 8 i64 words (64 B/slot = 16 KB):
+//     +0: meta = state(0=EMPTY,1=OCCUPIED,2=TOMBSTONE) | (key_len<<8) | (val_len<<16)
+//     +1..+3: key bytes [0..24) little-endian
+//     +4..+7: val bytes [0..32) little-endian
+// =============================================================================
+
+fn unikernel_init(buf %world) -> i64 {
+  for %zi = 0..2112 {
+    buf.store %world, %zi, 0
+  }
+  buf.store %world, 0, 0x4e4f424c45535341
+  buf.store %world, 1, 0x00005254004e4f42
+  buf.store %world, 2, 0x0a00020f
+  buf.store %world, 12, 1
+  buf.store %world, 13, 0x4e420000
+  buf.store %world, 22, 256
+  buf.store %world, 23, 64
+  ret 0
+}
+
+fn unikernel_on_eth_frame(buf %world, buf.u8 %rx_frame, %rx_len: i64, buf.u8 %tx_frame, %tx_cap: i64) -> i64 {
+  // Increment rx_frames counter
+  %e_rx0 = buf.load %world, 3
+  %e_rx1 = i64.add %e_rx0, 1
+  buf.store %world, 3, %e_rx1
+
+  // Reset per-frame scratch registers
+  buf.store %world, 32, 0   // scr_tx_len
+  buf.store %world, 33, 0   // scr_rejected
+  buf.store %world, 39, 0   // scr_reply_len
+  buf.store %world, 52, 0   // scr_kv_mode (0=none, 1=UDP, 2=TCP_KV, 3=TCP_CTRL)
+
+  %e_guest_ip = buf.load %world, 2
+
+  // ---------------------------------------------------------------------------
+  // Section 1: L2 Ethernet Header Validation (14 bytes)
+  // ---------------------------------------------------------------------------
+  %e_len_ok = i64.ge %rx_len, 14
+  if %e_len_ok {
+    %e_et_hi = buf.load.u8 %rx_frame, 12
+    %e_et_lo = buf.load.u8 %rx_frame, 13
+    %e_et_sh = i64.shl %e_et_hi, 8
+    %e_ethertype = i64.or %e_et_sh, %e_et_lo
+
+    %e_is_arp = i64.eq %e_ethertype, 0x0806
+    %e_is_ipv4 = i64.eq %e_ethertype, 0x0800
+
+    // -------------------------------------------------------------------------
+    // Section 2: L2 ARP (0x0806) Request -> Reply
+    // -------------------------------------------------------------------------
+    if %e_is_arp {
+      %a_rx_ok = i64.ge %rx_len, 42
+      %a_tx_ok = i64.ge %tx_cap, 42
+      %a_sz_ok = i64.and %a_rx_ok, %a_tx_ok
+      if %a_sz_ok {
+        %a_ht_hi = buf.load.u8 %rx_frame, 14
+        %a_ht_lo = buf.load.u8 %rx_frame, 15
+        %a_ht_s = i64.shl %a_ht_hi, 8
+        %a_htype = i64.or %a_ht_s, %a_ht_lo
+
+        %a_pt_hi = buf.load.u8 %rx_frame, 16
+        %a_pt_lo = buf.load.u8 %rx_frame, 17
+        %a_pt_s = i64.shl %a_pt_hi, 8
+        %a_ptype = i64.or %a_pt_s, %a_pt_lo
+
+        %a_hlen = buf.load.u8 %rx_frame, 18
+        %a_plen = buf.load.u8 %rx_frame, 19
+
+        %a_op_hi = buf.load.u8 %rx_frame, 20
+        %a_op_lo = buf.load.u8 %rx_frame, 21
+        %a_op_s = i64.shl %a_op_hi, 8
+        %a_oper = i64.or %a_op_s, %a_op_lo
+
+        %a_ht_ok = i64.eq %a_htype, 1
+        %a_pt_ok = i64.eq %a_ptype, 0x0800
+        %a_hl_ok = i64.eq %a_hlen, 6
+        %a_pl_ok = i64.eq %a_plen, 4
+        %a_v1 = i64.and %a_ht_ok, %a_pt_ok
+        %a_v2 = i64.and %a_hl_ok, %a_pl_ok
+        %a_hdr_ok = i64.and %a_v1, %a_v2
+
+        if %a_hdr_ok {
+          // Target IPv4 address at rx_frame[38..42]
+          %a_t0 = buf.load.u8 %rx_frame, 38
+          %a_t1 = buf.load.u8 %rx_frame, 39
+          %a_t2 = buf.load.u8 %rx_frame, 40
+          %a_t3 = buf.load.u8 %rx_frame, 41
+          %a_t0s = i64.shl %a_t0, 24
+          %a_t1s = i64.shl %a_t1, 16
+          %a_t2s = i64.shl %a_t2, 8
+          %a_t01 = i64.or %a_t0s, %a_t1s
+          %a_t23 = i64.or %a_t2s, %a_t3
+          %a_tpa = i64.or %a_t01, %a_t23
+
+          %a_is_req = i64.eq %a_oper, 1
+          %a_for_me = i64.eq %a_tpa, %e_guest_ip
+          %a_do_rep = i64.and %a_is_req, %a_for_me
+          if %a_do_rep {
+            // Ethernet dst MAC = requester src MAC rx[6..12]
+            for %a_mi = 0..6 {
+              %a_sidx = i64.add %a_mi, 6
+              %a_mb = buf.load.u8 %rx_frame, %a_sidx
+              buf.store.u8 %tx_frame, %a_mi, %a_mb
+            }
+            // Ethernet src MAC = 52:54:00:4e:4f:42
+            buf.store.u8 %tx_frame, 6, 0x52
+            buf.store.u8 %tx_frame, 7, 0x54
+            buf.store.u8 %tx_frame, 8, 0x00
+            buf.store.u8 %tx_frame, 9, 0x4e
+            buf.store.u8 %tx_frame, 10, 0x4f
+            buf.store.u8 %tx_frame, 11, 0x42
+            // EtherType = 0x0806
+            buf.store.u8 %tx_frame, 12, 0x08
+            buf.store.u8 %tx_frame, 13, 0x06
+            // ARP Reply header
+            buf.store.u8 %tx_frame, 14, 0x00
+            buf.store.u8 %tx_frame, 15, 0x01
+            buf.store.u8 %tx_frame, 16, 0x08
+            buf.store.u8 %tx_frame, 17, 0x00
+            buf.store.u8 %tx_frame, 18, 6
+            buf.store.u8 %tx_frame, 19, 4
+            buf.store.u8 %tx_frame, 20, 0x00
+            buf.store.u8 %tx_frame, 21, 0x02
+            // SHA = guest MAC 52:54:00:4e:4f:42
+            buf.store.u8 %tx_frame, 22, 0x52
+            buf.store.u8 %tx_frame, 23, 0x54
+            buf.store.u8 %tx_frame, 24, 0x00
+            buf.store.u8 %tx_frame, 25, 0x4e
+            buf.store.u8 %tx_frame, 26, 0x4f
+            buf.store.u8 %tx_frame, 27, 0x42
+            // SPA = guest IP 10.0.2.15
+            buf.store.u8 %tx_frame, 28, 10
+            buf.store.u8 %tx_frame, 29, 0
+            buf.store.u8 %tx_frame, 30, 2
+            buf.store.u8 %tx_frame, 31, 15
+            // THA = requester SHA rx[22..28], TPA = requester SPA rx[28..32]
+            for %a_ti = 0..10 {
+              %a_ridx = i64.add %a_ti, 22
+              %a_widx = i64.add %a_ti, 32
+              %a_tb = buf.load.u8 %rx_frame, %a_ridx
+              buf.store.u8 %tx_frame, %a_widx, %a_tb
+            }
+            %a_cnt0 = buf.load %world, 5
+            %a_cnt1 = i64.add %a_cnt0, 1
+            buf.store %world, 5, %a_cnt1
+            buf.store %world, 32, 42
+          }
+        } else {
+          buf.store %world, 33, 1
+        }
+      } else {
+        buf.store %world, 33, 1
+      }
+    } else {
+      // -----------------------------------------------------------------------
+      // Section 3: L3 IPv4 (0x0800) Validation & RFC 1071 Header Checksum
+      // -----------------------------------------------------------------------
+      if %e_is_ipv4 {
+        %ip_len_ok = i64.ge %rx_len, 34
+        if %ip_len_ok {
+          %ip_vihl = buf.load.u8 %rx_frame, 14
+          %ip_vihl_ok = i64.eq %ip_vihl, 0x45
+
+          %ip_tl_hi = buf.load.u8 %rx_frame, 16
+          %ip_tl_lo = buf.load.u8 %rx_frame, 17
+          %ip_tl_s = i64.shl %ip_tl_hi, 8
+          %ip_tot_len = i64.or %ip_tl_s, %ip_tl_lo
+
+          %ip_tl_min = i64.ge %ip_tot_len, 20
+          %ip_frame_need = i64.add %ip_tot_len, 14
+          %ip_tl_fit = i64.le %ip_frame_need, %rx_len
+          %ip_b1 = i64.and %ip_vihl_ok, %ip_tl_min
+          %ip_hdr_shape_ok = i64.and %ip_b1, %ip_tl_fit
+
+          if %ip_hdr_shape_ok {
+            // Verify RFC 1071 IPv4 header checksum over rx_frame[14..34)
+            %ip_raw = iterate 20 (%ip_ci, %ip_cacc = 0) {
+              %ip_coff = i64.add %ip_ci, 14
+              %ip_cb = buf.load.u8 %rx_frame, %ip_coff
+              %ip_codd = i64.and %ip_ci, 1
+              %ip_ccontrib = if %ip_codd {
+                yield %ip_cb
+              } else {
+                %ip_chi = i64.shl %ip_cb, 8
+                yield %ip_chi
+              }
+              %ip_cnext = i64.add %ip_cacc, %ip_ccontrib
+              yield %ip_cnext
+            }
+            %ip_lo1 = i64.and %ip_raw, 0xffff
+            %ip_hi1 = i64.shr %ip_raw, 16
+            %ip_s1 = i64.add %ip_lo1, %ip_hi1
+            %ip_lo2 = i64.and %ip_s1, 0xffff
+            %ip_hi2 = i64.shr %ip_s1, 16
+            %ip_s2 = i64.add %ip_lo2, %ip_hi2
+            %ip_inv = i64.xor %ip_s2, 0xffff
+            %ip_csum = i64.and %ip_inv, 0xffff
+            %ip_csum_ok = i64.eq %ip_csum, 0
+
+            if %ip_csum_ok {
+              // Parse src_ip rx[26..30] and dst_ip rx[30..34]
+              %ip_s0 = buf.load.u8 %rx_frame, 26
+              %ip_s1b = buf.load.u8 %rx_frame, 27
+              %ip_s2b = buf.load.u8 %rx_frame, 28
+              %ip_s3 = buf.load.u8 %rx_frame, 29
+              %ip_s0s = i64.shl %ip_s0, 24
+              %ip_s1s = i64.shl %ip_s1b, 16
+              %ip_s2s = i64.shl %ip_s2b, 8
+              %ip_sa = i64.or %ip_s0s, %ip_s1s
+              %ip_sb = i64.or %ip_s2s, %ip_s3
+              %ip_src = i64.or %ip_sa, %ip_sb
+
+              %ip_d0 = buf.load.u8 %rx_frame, 30
+              %ip_d1 = buf.load.u8 %rx_frame, 31
+              %ip_d2 = buf.load.u8 %rx_frame, 32
+              %ip_d3 = buf.load.u8 %rx_frame, 33
+              %ip_d0s = i64.shl %ip_d0, 24
+              %ip_d1s = i64.shl %ip_d1, 16
+              %ip_d2s = i64.shl %ip_d2, 8
+              %ip_da = i64.or %ip_d0s, %ip_d1s
+              %ip_db = i64.or %ip_d2s, %ip_d3
+              %ip_dst = i64.or %ip_da, %ip_db
+
+              %ip_for_me = i64.eq %ip_dst, %e_guest_ip
+              if %ip_for_me {
+                %ip_proto = buf.load.u8 %rx_frame, 23
+                %ip_l4_len = i64.sub %ip_tot_len, 20
+                buf.store %world, 34, 34
+                buf.store %world, 35, %ip_l4_len
+
+                // Save src IP octets sum for L4 pseudo-headers: (s0<<8|s1) + (s2<<8|s3)
+                %ip_sp_hi_s = i64.shl %ip_s0, 8
+                %ip_sp_hi = i64.or %ip_sp_hi_s, %ip_s1b
+                %ip_sp_lo_s = i64.shl %ip_s2b, 8
+                %ip_sp_lo = i64.or %ip_sp_lo_s, %ip_s3
+                %ip_dp_hi_s = i64.shl %ip_d0, 8
+                %ip_dp_hi = i64.or %ip_dp_hi_s, %ip_d1
+                %ip_dp_lo_s = i64.shl %ip_d2, 8
+                %ip_dp_lo = i64.or %ip_dp_lo_s, %ip_d3
+                %ip_ps1 = i64.add %ip_sp_hi, %ip_sp_lo
+                %ip_ps2 = i64.add %ip_dp_hi, %ip_dp_lo
+                %ip_pseudo_ips = i64.add %ip_ps1, %ip_ps2
+                buf.store %world, 63, %ip_pseudo_ips
+
+                %ip_is_icmp = i64.eq %ip_proto, 1
+                %ip_is_udp = i64.eq %ip_proto, 17
+                %ip_is_tcp = i64.eq %ip_proto, 6
+
+                // -------------------------------------------------------------
+                // Section 3A: ICMP Echo Request (proto 1, type 8) -> Echo Reply
+                // -------------------------------------------------------------
+                if %ip_is_icmp {
+                  %ic_min_ok = i64.ge %ip_l4_len, 8
+                  %ic_out_len = i64.add %ip_l4_len, 34
+                  %ic_cap_ok = i64.le %ic_out_len, %tx_cap
+                  %ic_sz_ok = i64.and %ic_min_ok, %ic_cap_ok
+                  if %ic_sz_ok {
+                    // Verify RFC 1071 ICMP checksum over rx_frame[34..34+l4_len)
+                    %ic_raw = iterate %ip_l4_len (%ic_ci, %ic_cacc = 0) {
+                      %ic_coff = i64.add %ic_ci, 34
+                      %ic_cb = buf.load.u8 %rx_frame, %ic_coff
+                      %ic_codd = i64.and %ic_ci, 1
+                      %ic_ccontrib = if %ic_codd {
+                        yield %ic_cb
+                      } else {
+                        %ic_chi = i64.shl %ic_cb, 8
+                        yield %ic_chi
+                      }
+                      %ic_cnext = i64.add %ic_cacc, %ic_ccontrib
+                      yield %ic_cnext
+                    }
+                    %ic_lo1 = i64.and %ic_raw, 0xffff
+                    %ic_hi1 = i64.shr %ic_raw, 16
+                    %ic_s1 = i64.add %ic_lo1, %ic_hi1
+                    %ic_lo2 = i64.and %ic_s1, 0xffff
+                    %ic_hi2 = i64.shr %ic_s1, 16
+                    %ic_s2 = i64.add %ic_lo2, %ic_hi2
+                    %ic_lo3 = i64.and %ic_s2, 0xffff
+                    %ic_hi3 = i64.shr %ic_s2, 16
+                    %ic_s3 = i64.add %ic_lo3, %ic_hi3
+                    %ic_inv = i64.xor %ic_s3, 0xffff
+                    %ic_csum = i64.and %ic_inv, 0xffff
+                    %ic_csum_ok = i64.eq %ic_csum, 0
+
+                    if %ic_csum_ok {
+                      %ic_type = buf.load.u8 %rx_frame, 34
+                      %ic_code = buf.load.u8 %rx_frame, 35
+                      %ic_t_ok = i64.eq %ic_type, 8
+                      %ic_c_ok = i64.eq %ic_code, 0
+                      %ic_do_rep = i64.and %ic_t_ok, %ic_c_ok
+                      if %ic_do_rep {
+                        // L2 Ethernet header
+                        for %ic_mi = 0..6 {
+                          %ic_ms = i64.add %ic_mi, 6
+                          %ic_mb = buf.load.u8 %rx_frame, %ic_ms
+                          buf.store.u8 %tx_frame, %ic_mi, %ic_mb
+                        }
+                        buf.store.u8 %tx_frame, 6, 0x52
+                        buf.store.u8 %tx_frame, 7, 0x54
+                        buf.store.u8 %tx_frame, 8, 0x00
+                        buf.store.u8 %tx_frame, 9, 0x4e
+                        buf.store.u8 %tx_frame, 10, 0x4f
+                        buf.store.u8 %tx_frame, 11, 0x42
+                        buf.store.u8 %tx_frame, 12, 0x08
+                        buf.store.u8 %tx_frame, 13, 0x00
+
+                        // L3 IPv4 header
+                        %ic_ipid = buf.load %world, 12
+                        %ic_ipid_next = i64.add %ic_ipid, 1
+                        buf.store %world, 12, %ic_ipid_next
+
+                        %ic_ip_tl_hi = i64.shr %ip_tot_len, 8
+                        %ic_ip_tl_lo = i64.and %ip_tot_len, 0xff
+                        %ic_id_hi = i64.shr %ic_ipid, 8
+                        %ic_id_lo = i64.and %ic_ipid, 0xff
+                        buf.store.u8 %tx_frame, 14, 0x45
+                        buf.store.u8 %tx_frame, 15, 0x00
+                        buf.store.u8 %tx_frame, 16, %ic_ip_tl_hi
+                        buf.store.u8 %tx_frame, 17, %ic_ip_tl_lo
+                        buf.store.u8 %tx_frame, 18, %ic_id_hi
+                        buf.store.u8 %tx_frame, 19, %ic_id_lo
+                        buf.store.u8 %tx_frame, 20, 0x40
+                        buf.store.u8 %tx_frame, 21, 0x00
+                        buf.store.u8 %tx_frame, 22, 64
+                        buf.store.u8 %tx_frame, 23, 1
+                        buf.store.u8 %tx_frame, 24, 0
+                        buf.store.u8 %tx_frame, 25, 0
+                        buf.store.u8 %tx_frame, 26, 10
+                        buf.store.u8 %tx_frame, 27, 0
+                        buf.store.u8 %tx_frame, 28, 2
+                        buf.store.u8 %tx_frame, 29, 15
+                        buf.store.u8 %tx_frame, 30, %ip_s0
+                        buf.store.u8 %tx_frame, 31, %ip_s1b
+                        buf.store.u8 %tx_frame, 32, %ip_s2b
+                        buf.store.u8 %tx_frame, 33, %ip_s3
+
+                        // Fresh RFC 1071 IPv4 header checksum
+                        %ic_iph_raw = iterate 20 (%ic_hi, %ic_hacc = 0) {
+                          %ic_hoff = i64.add %ic_hi, 14
+                          %ic_hb = buf.load.u8 %tx_frame, %ic_hoff
+                          %ic_hodd = i64.and %ic_hi, 1
+                          %ic_hc = if %ic_hodd {
+                            yield %ic_hb
+                          } else {
+                            %ic_hsh = i64.shl %ic_hb, 8
+                            yield %ic_hsh
+                          }
+                          %ic_hn = i64.add %ic_hacc, %ic_hc
+                          yield %ic_hn
+                        }
+                        %ic_hlo1 = i64.and %ic_iph_raw, 0xffff
+                        %ic_hhi1 = i64.shr %ic_iph_raw, 16
+                        %ic_hs1 = i64.add %ic_hlo1, %ic_hhi1
+                        %ic_hlo2 = i64.and %ic_hs1, 0xffff
+                        %ic_hhi2 = i64.shr %ic_hs1, 16
+                        %ic_hs2 = i64.add %ic_hlo2, %ic_hhi2
+                        %ic_hinv = i64.xor %ic_hs2, 0xffff
+                        %ic_hsum = i64.and %ic_hinv, 0xffff
+                        %ic_hsum_hi = i64.shr %ic_hsum, 8
+                        %ic_hsum_lo = i64.and %ic_hsum, 0xff
+                        buf.store.u8 %tx_frame, 24, %ic_hsum_hi
+                        buf.store.u8 %tx_frame, 25, %ic_hsum_lo
+
+                        // Copy ICMP body & switch type 8 -> 0, zero csum
+                        for %ic_bi = 0..%ip_l4_len {
+                          %ic_boff = i64.add %ic_bi, 34
+                          %ic_bb = buf.load.u8 %rx_frame, %ic_boff
+                          buf.store.u8 %tx_frame, %ic_boff, %ic_bb
+                        }
+                        buf.store.u8 %tx_frame, 34, 0
+                        buf.store.u8 %tx_frame, 35, 0
+                        buf.store.u8 %tx_frame, 36, 0
+                        buf.store.u8 %tx_frame, 37, 0
+
+                        // Fresh RFC 1071 ICMP checksum
+                        %ic_oraw = iterate %ip_l4_len (%ic_oi, %ic_oacc = 0) {
+                          %ic_ooff = i64.add %ic_oi, 34
+                          %ic_ob = buf.load.u8 %tx_frame, %ic_ooff
+                          %ic_oodd = i64.and %ic_oi, 1
+                          %ic_oc = if %ic_oodd {
+                            yield %ic_ob
+                          } else {
+                            %ic_osh = i64.shl %ic_ob, 8
+                            yield %ic_osh
+                          }
+                          %ic_on = i64.add %ic_oacc, %ic_oc
+                          yield %ic_on
+                        }
+                        %ic_olo1 = i64.and %ic_oraw, 0xffff
+                        %ic_ohi1 = i64.shr %ic_oraw, 16
+                        %ic_os1 = i64.add %ic_olo1, %ic_ohi1
+                        %ic_olo2 = i64.and %ic_os1, 0xffff
+                        %ic_ohi2 = i64.shr %ic_os1, 16
+                        %ic_os2 = i64.add %ic_olo2, %ic_ohi2
+                        %ic_olo3 = i64.and %ic_os2, 0xffff
+                        %ic_ohi3 = i64.shr %ic_os2, 16
+                        %ic_os3 = i64.add %ic_olo3, %ic_ohi3
+                        %ic_oinv = i64.xor %ic_os3, 0xffff
+                        %ic_osum = i64.and %ic_oinv, 0xffff
+                        %ic_osum_hi = i64.shr %ic_osum, 8
+                        %ic_osum_lo = i64.and %ic_osum, 0xff
+                        buf.store.u8 %tx_frame, 36, %ic_osum_hi
+                        buf.store.u8 %tx_frame, 37, %ic_osum_lo
+
+                        %ic_cnt0 = buf.load %world, 6
+                        %ic_cnt1 = i64.add %ic_cnt0, 1
+                        buf.store %world, 6, %ic_cnt1
+                        buf.store %world, 32, %ic_out_len
+                      }
+                    } else {
+                      buf.store %world, 33, 1
+                    }
+                  } else {
+                    buf.store %world, 33, 1
+                  }
+                } else {
+                  // -----------------------------------------------------------
+                  // Section 3B: UDP (proto 17, dst port 6379)
+                  // -----------------------------------------------------------
+                  if %ip_is_udp {
+                    %u_min_ok = i64.ge %ip_l4_len, 8
+                    if %u_min_ok {
+                      %u_sp_hi = buf.load.u8 %rx_frame, 34
+                      %u_sp_lo = buf.load.u8 %rx_frame, 35
+                      %u_sp_s = i64.shl %u_sp_hi, 8
+                      %u_src_port = i64.or %u_sp_s, %u_sp_lo
+
+                      %u_dp_hi = buf.load.u8 %rx_frame, 36
+                      %u_dp_lo = buf.load.u8 %rx_frame, 37
+                      %u_dp_s = i64.shl %u_dp_hi, 8
+                      %u_dst_port = i64.or %u_dp_s, %u_dp_lo
+
+                      %u_ln_hi = buf.load.u8 %rx_frame, 38
+                      %u_ln_lo = buf.load.u8 %rx_frame, 39
+                      %u_ln_s = i64.shl %u_ln_hi, 8
+                      %u_udp_len = i64.or %u_ln_s, %u_ln_lo
+
+                      %u_cs_hi = buf.load.u8 %rx_frame, 40
+                      %u_cs_lo = buf.load.u8 %rx_frame, 41
+                      %u_cs_s = i64.shl %u_cs_hi, 8
+                      %u_udp_csum = i64.or %u_cs_s, %u_cs_lo
+
+                      %u_l1 = i64.ge %u_udp_len, 8
+                      %u_l2 = i64.le %u_udp_len, %ip_l4_len
+                      %u_len_ok = i64.and %u_l1, %u_l2
+
+                      if %u_len_ok {
+                        // Verify RFC 1071 UDP checksum if non-zero
+                        %u_has_csum = i64.ne %u_udp_csum, 0
+                        %u_csum_ok = if %u_has_csum {
+                          %u_init1 = i64.add %ip_pseudo_ips, 17
+                          %u_init2 = i64.add %u_init1, %u_udp_len
+                          %u_raw = iterate %u_udp_len (%u_ci, %u_cacc = %u_init2) {
+                            %u_coff = i64.add %u_ci, 34
+                            %u_cb = buf.load.u8 %rx_frame, %u_coff
+                            %u_codd = i64.and %u_ci, 1
+                            %u_cc = if %u_codd {
+                              yield %u_cb
+                            } else {
+                              %u_csh = i64.shl %u_cb, 8
+                              yield %u_csh
+                            }
+                            %u_cn = i64.add %u_cacc, %u_cc
+                            yield %u_cn
+                          }
+                          %u_lo1 = i64.and %u_raw, 0xffff
+                          %u_hi1 = i64.shr %u_raw, 16
+                          %u_s1 = i64.add %u_lo1, %u_hi1
+                          %u_lo2 = i64.and %u_s1, 0xffff
+                          %u_hi2 = i64.shr %u_s1, 16
+                          %u_s2 = i64.add %u_lo2, %u_hi2
+                          %u_lo3 = i64.and %u_s2, 0xffff
+                          %u_hi3 = i64.shr %u_s2, 16
+                          %u_s3 = i64.add %u_lo3, %u_hi3
+                          %u_inv = i64.xor %u_s3, 0xffff
+                          %u_fin = i64.and %u_inv, 0xffff
+                          %u_z = i64.eq %u_fin, 0
+                          yield %u_z
+                        } else {
+                          yield 1
+                        }
+
+                        if %u_csum_ok {
+                          %u_port_ok = i64.eq %u_dst_port, 6379
+                          if %u_port_ok {
+                            %u_plen = i64.sub %u_udp_len, 8
+                            %u_has_p = i64.gt %u_plen, 0
+                            if %u_has_p {
+                              buf.store %world, 36, 42
+                              buf.store %world, 37, %u_plen
+                              buf.store %world, 38, 42
+                              buf.store %world, 52, 1
+                              buf.store %world, 58, %u_src_port
+                            }
+                          }
+                        } else {
+                          buf.store %world, 33, 1
+                        }
+                      } else {
+                        buf.store %world, 33, 1
+                      }
+                    } else {
+                      buf.store %world, 33, 1
+                    }
+                  } else {
+                    // ---------------------------------------------------------
+                    // Section 3C: TCP (proto 6, dst port 6379)
+                    // ---------------------------------------------------------
+                    if %ip_is_tcp {
+                      %t_min_ok = i64.ge %ip_l4_len, 20
+                      if %t_min_ok {
+                        %t_sp_hi = buf.load.u8 %rx_frame, 34
+                        %t_sp_lo = buf.load.u8 %rx_frame, 35
+                        %t_sp_s = i64.shl %t_sp_hi, 8
+                        %t_src_port = i64.or %t_sp_s, %t_sp_lo
+
+                        %t_dp_hi = buf.load.u8 %rx_frame, 36
+                        %t_dp_lo = buf.load.u8 %rx_frame, 37
+                        %t_dp_s = i64.shl %t_dp_hi, 8
+                        %t_dst_port = i64.or %t_dp_s, %t_dp_lo
+
+                        %t_q0 = buf.load.u8 %rx_frame, 38
+                        %t_q1 = buf.load.u8 %rx_frame, 39
+                        %t_q2 = buf.load.u8 %rx_frame, 40
+                        %t_q3 = buf.load.u8 %rx_frame, 41
+                        %t_q0s = i64.shl %t_q0, 24
+                        %t_q1s = i64.shl %t_q1, 16
+                        %t_q2s = i64.shl %t_q2, 8
+                        %t_qa = i64.or %t_q0s, %t_q1s
+                        %t_qb = i64.or %t_q2s, %t_q3
+                        %t_seq = i64.or %t_qa, %t_qb
+
+                        %t_doff_raw = buf.load.u8 %rx_frame, 46
+                        %t_doff_nib = i64.shr %t_doff_raw, 4
+                        %t_doff = i64.shl %t_doff_nib, 2
+                        %t_flags = buf.load.u8 %rx_frame, 47
+
+                        %t_d1 = i64.ge %t_doff, 20
+                        %t_d2 = i64.le %t_doff, %ip_l4_len
+                        %t_doff_ok = i64.and %t_d1, %t_d2
+
+                        if %t_doff_ok {
+                          // Verify mandatory RFC 1071 TCP pseudo-header + segment checksum
+                          %t_init1 = i64.add %ip_pseudo_ips, 6
+                          %t_init2 = i64.add %t_init1, %ip_l4_len
+                          %t_raw = iterate %ip_l4_len (%t_ci, %t_cacc = %t_init2) {
+                            %t_coff = i64.add %t_ci, 34
+                            %t_cb = buf.load.u8 %rx_frame, %t_coff
+                            %t_codd = i64.and %t_ci, 1
+                            %t_cc = if %t_codd {
+                              yield %t_cb
+                            } else {
+                              %t_csh = i64.shl %t_cb, 8
+                              yield %t_csh
+                            }
+                            %t_cn = i64.add %t_cacc, %t_cc
+                            yield %t_cn
+                          }
+                          %t_lo1 = i64.and %t_raw, 0xffff
+                          %t_hi1 = i64.shr %t_raw, 16
+                          %t_s1 = i64.add %t_lo1, %t_hi1
+                          %t_lo2 = i64.and %t_s1, 0xffff
+                          %t_hi2 = i64.shr %t_s1, 16
+                          %t_s2 = i64.add %t_lo2, %t_hi2
+                          %t_lo3 = i64.and %t_s2, 0xffff
+                          %t_hi3 = i64.shr %t_s2, 16
+                          %t_s3 = i64.add %t_lo3, %t_hi3
+                          %t_inv = i64.xor %t_s3, 0xffff
+                          %t_csum = i64.and %t_inv, 0xffff
+                          %t_csum_ok = i64.eq %t_csum, 0
+
+                          if %t_csum_ok {
+                            %t_port_ok = i64.eq %t_dst_port, 6379
+                            if %t_port_ok {
+                              buf.store %world, 58, %t_src_port
+                              buf.store %world, 59, %t_seq
+                              buf.store %world, 61, %t_flags
+
+                              %t_is_rst = i64.and %t_flags, 4
+                              %t_is_syn = i64.and %t_flags, 2
+                              %t_is_ack = i64.and %t_flags, 16
+                              %t_is_fin = i64.and %t_flags, 1
+                              %t_plen = i64.sub %ip_l4_len, %t_doff
+
+                              if %t_is_rst {
+                                buf.store %world, 14, 0
+                              } else {
+                                %t_has_syn = i64.ne %t_is_syn, 0
+                                %t_no_ack = i64.eq %t_is_ack, 0
+                                %t_pure_syn = i64.and %t_has_syn, %t_no_ack
+                                if %t_pure_syn {
+                                  // SYN -> SYN+ACK
+                                  %t_isn = buf.load %world, 13
+                                  %t_isn_inc = i64.add %t_isn, 0x10000
+                                  %t_isn_next = i64.and %t_isn_inc, 0xffffffff
+                                  buf.store %world, 13, %t_isn_next
+
+                                  %t_rcv1 = i64.add %t_seq, 1
+                                  %t_rcv_nxt = i64.and %t_rcv1, 0xffffffff
+                                  %t_snd1 = i64.add %t_isn, 1
+                                  %t_snd_nxt = i64.and %t_snd1, 0xffffffff
+
+                                  buf.store %world, 14, 1
+                                  buf.store %world, 15, %ip_src
+                                  buf.store %world, 16, %t_src_port
+                                  buf.store %world, 17, %t_snd_nxt
+                                  buf.store %world, 18, %t_rcv_nxt
+
+                                  %t_sa0 = buf.load %world, 19
+                                  %t_sa1 = i64.add %t_sa0, 1
+                                  buf.store %world, 19, %t_sa1
+
+                                  buf.store %world, 60, %t_isn
+                                  buf.store %world, 62, %t_rcv_nxt
+                                  buf.store %world, 61, 0x12
+                                  buf.store %world, 52, 3
+                                } else {
+                                  if %t_is_fin {
+                                    // FIN -> FIN+ACK
+                                    %t_f_snd = buf.load %world, 17
+                                    %t_f_snd1 = i64.add %t_f_snd, 1
+                                    %t_f_snd_nxt = i64.and %t_f_snd1, 0xffffffff
+                                    %t_f_a0 = i64.add %t_seq, %t_plen
+                                    %t_f_a1 = i64.add %t_f_a0, 1
+                                    %t_f_ack = i64.and %t_f_a1, 0xffffffff
+
+                                    buf.store %world, 14, 0
+                                    buf.store %world, 17, %t_f_snd_nxt
+                                    buf.store %world, 18, %t_f_ack
+
+                                    %t_fn0 = buf.load %world, 20
+                                    %t_fn1 = i64.add %t_fn0, 1
+                                    buf.store %world, 20, %t_fn1
+
+                                    buf.store %world, 60, %t_f_snd
+                                    buf.store %world, 62, %t_f_ack
+                                    buf.store %world, 61, 0x11
+                                    buf.store %world, 52, 3
+                                  } else {
+                                    %t_has_data = i64.gt %t_plen, 0
+                                    if %t_has_data {
+                                      // PSH+ACK data -> RESP2/Inline KV
+                                      %t_poff = i64.add 34, %t_doff
+                                      buf.store %world, 36, %t_poff
+                                      buf.store %world, 37, %t_plen
+                                      buf.store %world, 38, 54
+                                      buf.store %world, 52, 2
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          } else {
+                            buf.store %world, 33, 1
+                          }
+                        } else {
+                          buf.store %world, 33, 1
+                        }
+                      } else {
+                        buf.store %world, 33, 1
+                      }
+                    } else {
+                      // Unsupported IPv4 L4 protocol
+                      buf.store %world, 33, 1
+                    }
+                  }
+                }
+              }
+            } else {
+              // Bad IPv4 header checksum
+              buf.store %world, 33, 1
+            }
+          } else {
+            // Bad IPv4 version/IHL or truncated totalLen
+            buf.store %world, 33, 1
+          }
+        } else {
+          // Truncated IPv4 frame (< 34 bytes)
+          buf.store %world, 33, 1
+        }
+      } else {
+        // Unsupported EtherType
+        buf.store %world, 33, 1
+      }
+    }
+  } else {
+    // Truncated Ethernet frame (< 14 bytes)
+    buf.store %world, 33, 1
+  }
+
+  // ---------------------------------------------------------------------------
+  // Section 4: Shared Pure-Noble RESP2 / Inline Parser & Open-Addressed KV Engine
+  // Runs when scr_kv_mode == 1 (UDP) or scr_kv_mode == 2 (TCP)
+  // ---------------------------------------------------------------------------
+  %kv_mode = buf.load %world, 52
+  %kv_is_u = i64.eq %kv_mode, 1
+  %kv_is_t = i64.eq %kv_mode, 2
+  %kv_run = i64.or %kv_is_u, %kv_is_t
+
+  if %kv_run {
+    %p_off = buf.load %world, 36
+    %p_len = buf.load %world, 37
+    %r_off = buf.load %world, 38
+
+    // Reset token descriptors:
+    //   cmd: world[54]=off, world[55]=len
+    //   key: world[41]=off, world[42]=len
+    //   val: world[43]=off, world[44]=len
+    //   arg_count: world[53]
+    buf.store %world, 53, 0
+    buf.store %world, 54, 0
+    buf.store %world, 55, 0
+    buf.store %world, 41, 0
+    buf.store %world, 42, 0
+    buf.store %world, 43, 0
+    buf.store %world, 44, 0
+    buf.store %world, 56, 0  // parse state
+    buf.store %world, 57, 0  // bulk_len / remaining
+
+    %p_b0 = buf.load.u8 %rx_frame, %p_off
+    %p_is_resp = i64.eq %p_b0, 42  // '*'
+
+    if %p_is_resp {
+      // RESP2 array parser: *N\r\n$L1\r\nTOK1\r\n$L2\r\nTOK2\r\n...
+      // state 0: skip *N\r\n until '\n' -> 1
+      // state 1: expect '$' -> reset bulk_len=0 -> 2
+      // state 2: read digits until '\n'; bind token; if len==0 -> 4 else -> 3
+      // state 3: consume bulk bytes (rem--) until 0 -> 4
+      // state 4: skip trailing \r\n until '\n' -> 1
+      for %p_i = 0..%p_len {
+        %p_idx = i64.add %p_off, %p_i
+        %p_ch = buf.load.u8 %rx_frame, %p_idx
+        %p_st = buf.load %world, 56
+
+        %p_s0 = i64.eq %p_st, 0
+        if %p_s0 {
+          %p_nl0 = i64.eq %p_ch, 10
+          if %p_nl0 {
+            buf.store %world, 56, 1
+          }
+        } else {
+          %p_s1 = i64.eq %p_st, 1
+          if %p_s1 {
+            %p_dol = i64.eq %p_ch, 36
+            if %p_dol {
+              buf.store %world, 57, 0
+              buf.store %world, 56, 2
+            }
+          } else {
+            %p_s2 = i64.eq %p_st, 2
+            if %p_s2 {
+              %p_ge0 = i64.ge %p_ch, 48
+              %p_le9 = i64.le %p_ch, 57
+              %p_isd = i64.and %p_ge0, %p_le9
+              if %p_isd {
+                %p_bl0 = buf.load %world, 57
+                %p_bl10 = i64.mul %p_bl0, 10
+                %p_dig = i64.sub %p_ch, 48
+                %p_bl1 = i64.add %p_bl10, %p_dig
+                buf.store %world, 57, %p_bl1
+              } else {
+                %p_nl2 = i64.eq %p_ch, 10
+                if %p_nl2 {
+                  %p_bl = buf.load %world, 57
+                  %p_tok_start = i64.add %p_idx, 1
+                  %p_ai = buf.load %world, 53
+                  %p_a0 = i64.eq %p_ai, 0
+                  if %p_a0 {
+                    buf.store %world, 54, %p_tok_start
+                    buf.store %world, 55, %p_bl
+                  } else {
+                    %p_a1 = i64.eq %p_ai, 1
+                    if %p_a1 {
+                      buf.store %world, 41, %p_tok_start
+                      buf.store %world, 42, %p_bl
+                    } else {
+                      %p_a2 = i64.eq %p_ai, 2
+                      if %p_a2 {
+                        buf.store %world, 43, %p_tok_start
+                        buf.store %world, 44, %p_bl
+                      }
+                    }
+                  }
+                  %p_ai_next = i64.add %p_ai, 1
+                  buf.store %world, 53, %p_ai_next
+                  %p_bl_gt0 = i64.gt %p_bl, 0
+                  if %p_bl_gt0 {
+                    buf.store %world, 56, 3
+                  } else {
+                    buf.store %world, 56, 4
+                  }
+                }
+              }
+            } else {
+              %p_s3 = i64.eq %p_st, 3
+              if %p_s3 {
+                %p_rem0 = buf.load %world, 57
+                %p_rem1 = i64.sub %p_rem0, 1
+                buf.store %world, 57, %p_rem1
+                %p_rem_z = i64.le %p_rem1, 0
+                if %p_rem_z {
+                  buf.store %world, 56, 4
+                }
+              } else {
+                // state 4: skip trailing \r\n
+                %p_nl4 = i64.eq %p_ch, 10
+                if %p_nl4 {
+                  buf.store %world, 56, 1
+                }
+              }
+            }
+          }
+        }
+      }
+    } else {
+      // Inline text command parser: `SET btc 98500\r\n`
+      // state 0: skipping spaces/tabs/CR; state 1: in token; state 2: done (hit LF)
+      for %pi_i = 0..%p_len {
+        %pi_idx = i64.add %p_off, %pi_i
+        %pi_ch = buf.load.u8 %rx_frame, %pi_idx
+        %pi_st = buf.load %world, 56
+
+        %pi_is_lf = i64.eq %pi_ch, 10
+        %pi_is_sp = i64.eq %pi_ch, 32
+        %pi_is_tb = i64.eq %pi_ch, 9
+        %pi_is_cr = i64.eq %pi_ch, 13
+        %pi_ws1 = i64.or %pi_is_sp, %pi_is_tb
+        %pi_ws = i64.or %pi_ws1, %pi_is_cr
+
+        %pi_s0 = i64.eq %pi_st, 0
+        if %pi_s0 {
+          if %pi_is_lf {
+            buf.store %world, 56, 2
+          } else {
+            %pi_nws = i64.eq %pi_ws, 0
+            if %pi_nws {
+              %pi_ai = buf.load %world, 53
+              %pi_a0 = i64.eq %pi_ai, 0
+              if %pi_a0 {
+                buf.store %world, 54, %pi_idx
+                buf.store %world, 55, 1
+              } else {
+                %pi_a1 = i64.eq %pi_ai, 1
+                if %pi_a1 {
+                  buf.store %world, 41, %pi_idx
+                  buf.store %world, 42, 1
+                } else {
+                  %pi_a2 = i64.eq %pi_ai, 2
+                  if %pi_a2 {
+                    buf.store %world, 43, %pi_idx
+                    buf.store %world, 44, 1
+                  }
+                }
+              }
+              buf.store %world, 56, 1
+            }
+          }
+        } else {
+          %pi_s1 = i64.eq %pi_st, 1
+          if %pi_s1 {
+            %pi_end_tok = i64.or %pi_is_lf, %pi_ws
+            if %pi_end_tok {
+              %pi_ai2 = buf.load %world, 53
+              %pi_ai2n = i64.add %pi_ai2, 1
+              buf.store %world, 53, %pi_ai2n
+              if %pi_is_lf {
+                buf.store %world, 56, 2
+              } else {
+                buf.store %world, 56, 0
+              }
+            } else {
+              %pi_ai3 = buf.load %world, 53
+              %pi_b0 = i64.eq %pi_ai3, 0
+              if %pi_b0 {
+                %pi_l0 = buf.load %world, 55
+                %pi_l0n = i64.add %pi_l0, 1
+                buf.store %world, 55, %pi_l0n
+              } else {
+                %pi_b1 = i64.eq %pi_ai3, 1
+                if %pi_b1 {
+                  %pi_l1 = buf.load %world, 42
+                  %pi_l1n = i64.add %pi_l1, 1
+                  buf.store %world, 42, %pi_l1n
+                } else {
+                  %pi_b2 = i64.eq %pi_ai3, 2
+                  if %pi_b2 {
+                    %pi_l2 = buf.load %world, 44
+                    %pi_l2n = i64.add %pi_l2, 1
+                    buf.store %world, 44, %pi_l2n
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      // Close trailing token if payload ended without '\n'
+      %pi_fst = buf.load %world, 56
+      %pi_in_tok = i64.eq %pi_fst, 1
+      if %pi_in_tok {
+        %pi_fai = buf.load %world, 53
+        %pi_fain = i64.add %pi_fai, 1
+        buf.store %world, 53, %pi_fain
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Command Identification (case-insensitive ASCII: PING/SET/GET/DEL/DBSIZE/INFO)
+    // -------------------------------------------------------------------------
+    %c_argc = buf.load %world, 53
+    %c_off = buf.load %world, 54
+    %c_len = buf.load %world, 55
+    buf.store %world, 40, 0  // cmd_id = 0 (ERR)
+
+    %c_has = i64.ge %c_argc, 1
+    if %c_has {
+      %c_end = i64.add %c_off, %c_len
+      %c_inb = i64.le %c_end, %rx_len
+      if %c_inb {
+        // Pack up to 6 uppercased command bytes into one i64 (%c_sig)
+        %c_scan_n = if %c_len {
+          %c_le6 = i64.le %c_len, 6
+          %c_m = if %c_le6 { yield %c_len } else { yield 6 }
+          yield %c_m
+        } else {
+          yield 0
+        }
+        %c_sig = iterate %c_scan_n (%c_i, %c_acc = 0) {
+          %c_pos = i64.add %c_off, %c_i
+          %c_raw = buf.load.u8 %rx_frame, %c_pos
+          %c_glo = i64.ge %c_raw, 97
+          %c_llo = i64.le %c_raw, 122
+          %c_islo = i64.and %c_glo, %c_llo
+          %c_up = if %c_islo {
+            %c_u = i64.sub %c_raw, 32
+            yield %c_u
+          } else {
+            yield %c_raw
+          }
+          %c_sh = i64.shl %c_acc, 8
+          %c_nx = i64.or %c_sh, %c_up
+          yield %c_nx
+        }
+
+        // Compare (c_len, c_sig):
+        //   PING   = len 4, 0x50494e47
+        //   SET    = len 3, 0x534554
+        //   GET    = len 3, 0x474554
+        //   DEL    = len 3, 0x44454c
+        //   DBSIZE = len 6, 0x444253495a45
+        //   INFO   = len 4, 0x494e464f
+        %c_l3 = i64.eq %c_len, 3
+        %c_l4 = i64.eq %c_len, 4
+        %c_l6 = i64.eq %c_len, 6
+
+        %c_m_ping = i64.eq %c_sig, 0x50494e47
+        %c_is_ping = i64.and %c_l4, %c_m_ping
+        if %c_is_ping { buf.store %world, 40, 1 }
+
+        %c_m_set = i64.eq %c_sig, 0x534554
+        %c_is_set = i64.and %c_l3, %c_m_set
+        if %c_is_set { buf.store %world, 40, 2 }
+
+        %c_m_get = i64.eq %c_sig, 0x474554
+        %c_is_get = i64.and %c_l3, %c_m_get
+        if %c_is_get { buf.store %world, 40, 3 }
+
+        %c_m_del = i64.eq %c_sig, 0x44454c
+        %c_is_del = i64.and %c_l3, %c_m_del
+        if %c_is_del { buf.store %world, 40, 4 }
+
+        %c_m_dbs = i64.eq %c_sig, 0x444253495a45
+        %c_is_dbs = i64.and %c_l6, %c_m_dbs
+        if %c_is_dbs { buf.store %world, 40, 5 }
+
+        %c_m_inf = i64.eq %c_sig, 0x494e464f
+        %c_is_inf = i64.and %c_l4, %c_m_inf
+        if %c_is_inf { buf.store %world, 40, 6 }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // KV Table Lookup (FNV-1a Hash + 256-Slot Linear Probe + Byte-Slice Eq)
+    // Runs for SET (2), GET (3), DEL (4) when key is valid (1..24 bytes)
+    // -------------------------------------------------------------------------
+    %k_cmd = buf.load %world, 40
+    %k_off = buf.load %world, 41
+    %k_len = buf.load %world, 42
+    %k_voff = buf.load %world, 43
+    %k_vlen = buf.load %world, 44
+
+    %k_c2 = i64.eq %k_cmd, 2
+    %k_c3 = i64.eq %k_cmd, 3
+    %k_c4 = i64.eq %k_cmd, 4
+    %k_c23 = i64.or %k_c2, %k_c3
+    %k_needs_lookup = i64.or %k_c23, %k_c4
+
+    %k_arg_ok = i64.ge %c_argc, 2
+    %k_len_lo = i64.ge %k_len, 1
+    %k_len_hi = i64.le %k_len, 24
+    %k_end = i64.add %k_off, %k_len
+    %k_inb = i64.le %k_end, %rx_len
+    %k_v1 = i64.and %k_arg_ok, %k_len_lo
+    %k_v2 = i64.and %k_len_hi, %k_inb
+    %k_key_valid = i64.and %k_v1, %k_v2
+
+    buf.store %world, 47, 0    // scr_kv_found = 0
+    buf.store %world, 48, -1   // scr_kv_slot = -1
+    buf.store %world, 49, -1   // scr_kv_free_slot = -1
+    buf.store %world, 50, 0    // scr_kv_done = 0
+
+    %k_do_lookup = i64.and %k_needs_lookup, %k_key_valid
+    if %k_do_lookup {
+      // 64-bit FNV-1a hash over rx_frame[k_off .. k_off + k_len)
+      %k_hash = iterate %k_len (%k_hi, %k_hacc = 0xcbf29ce484222325) {
+        %k_hpos = i64.add %k_off, %k_hi
+        %k_hb = buf.load.u8 %rx_frame, %k_hpos
+        %k_hx = i64.xor %k_hacc, %k_hb
+        %k_hn = i64.mul %k_hx, 0x100000001b3
+        yield %k_hn
+      }
+      buf.store %world, 51, %k_hash
+      %k_start = i64.and %k_hash, 255
+
+      // Open-addressed linear probe over 256 slots
+      for %k_pr = 0..256 {
+        %k_done = buf.load %world, 50
+        %k_go = i64.eq %k_done, 0
+        if %k_go {
+          %k_sraw = i64.add %k_start, %k_pr
+          %k_slot = i64.and %k_sraw, 255
+          %k_smul = i64.shl %k_slot, 3
+          %k_base = i64.add 64, %k_smul
+          %k_meta = buf.load %world, %k_base
+          %k_st = i64.and %k_meta, 255
+
+          %k_is_empty = i64.eq %k_st, 0
+          if %k_is_empty {
+            %k_fr0 = buf.load %world, 49
+            %k_no_fr = i64.lt %k_fr0, 0
+            if %k_no_fr {
+              buf.store %world, 49, %k_slot
+            }
+            buf.store %world, 50, 1
+          } else {
+            %k_is_tomb = i64.eq %k_st, 2
+            if %k_is_tomb {
+              %k_fr1 = buf.load %world, 49
+              %k_no_fr1 = i64.lt %k_fr1, 0
+              if %k_no_fr1 {
+                buf.store %world, 49, %k_slot
+              }
+            } else {
+              // OCCUPIED slot: compare key_len and constant-time byte-slice equality
+              %k_skl_s = i64.shr %k_meta, 8
+              %k_skl = i64.and %k_skl_s, 255
+              %k_lmatch = i64.eq %k_skl, %k_len
+              if %k_lmatch {
+                %k_diff = iterate %k_len (%k_bi, %k_dacc = 0) {
+                  %k_rxp = i64.add %k_off, %k_bi
+                  %k_rxb = buf.load.u8 %rx_frame, %k_rxp
+                  %k_wrel = i64.shr %k_bi, 3
+                  %k_w1 = i64.add %k_base, 1
+                  %k_widx = i64.add %k_w1, %k_wrel
+                  %k_word = buf.load %world, %k_widx
+                  %k_bmod = i64.and %k_bi, 7
+                  %k_bsh = i64.shl %k_bmod, 3
+                  %k_wsh = i64.shr %k_word, %k_bsh
+                  %k_slb = i64.and %k_wsh, 255
+                  %k_x = i64.xor %k_rxb, %k_slb
+                  %k_dn = i64.or %k_dacc, %k_x
+                  yield %k_dn
+                }
+                %k_eq = i64.eq %k_diff, 0
+                if %k_eq {
+                  buf.store %world, 47, 1
+                  buf.store %world, 48, %k_slot
+                  buf.store %world, 50, 1
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Execute KV Command & Encode RESP2 Wire Reply into tx_frame[r_off..)
+    // -------------------------------------------------------------------------
+    %r_cap_rem = i64.sub %tx_cap, %r_off
+    %r_has_room = i64.ge %r_cap_rem, 128
+
+    if %r_has_room {
+      buf.store %world, 21, %k_cmd
+
+      // 1. PING -> "+PONG\r\n" (7 bytes)
+      %r_c1 = i64.eq %k_cmd, 1
+      if %r_c1 {
+        %r1_0 = i64.add %r_off, 0
+        %r1_1 = i64.add %r_off, 1
+        %r1_2 = i64.add %r_off, 2
+        %r1_3 = i64.add %r_off, 3
+        %r1_4 = i64.add %r_off, 4
+        %r1_5 = i64.add %r_off, 5
+        %r1_6 = i64.add %r_off, 6
+        buf.store.u8 %tx_frame, %r1_0, 43   // '+'
+        buf.store.u8 %tx_frame, %r1_1, 80   // 'P'
+        buf.store.u8 %tx_frame, %r1_2, 79   // 'O'
+        buf.store.u8 %tx_frame, %r1_3, 78   // 'N'
+        buf.store.u8 %tx_frame, %r1_4, 71   // 'G'
+        buf.store.u8 %tx_frame, %r1_5, 13   // '\r'
+        buf.store.u8 %tx_frame, %r1_6, 10   // '\n'
+        buf.store %world, 39, 7
+        %r1_ops0 = buf.load %world, 9
+        %r1_ops1 = i64.add %r1_ops0, 1
+        buf.store %world, 9, %r1_ops1
+      } else {
+        // 2. SET k v -> "+OK\r\n" (5 bytes) or "-ERR ...\r\n"
+        %r_c2 = i64.eq %k_cmd, 2
+        if %r_c2 {
+          %r2_argc_ok = i64.ge %c_argc, 3
+          %r2_vlo = i64.ge %k_vlen, 0
+          %r2_vhi = i64.le %k_vlen, 32
+          %r2_vend = i64.add %k_voff, %k_vlen
+          %r2_vinb = i64.le %r2_vend, %rx_len
+          %r2_va = i64.and %r2_argc_ok, %k_key_valid
+          %r2_vb = i64.and %r2_vlo, %r2_vhi
+          %r2_vc = i64.and %r2_va, %r2_vb
+          %r2_valid = i64.and %r2_vc, %r2_vinb
+
+          if %r2_valid {
+            %r2_found = buf.load %world, 47
+            %r2_fslot = buf.load %world, 48
+            %r2_eslot = buf.load %world, 49
+            %r2_target = if %r2_found { yield %r2_fslot } else { yield %r2_eslot }
+            %r2_has_slot = i64.ge %r2_target, 0
+
+            if %r2_has_slot {
+              %r2_smul = i64.shl %r2_target, 3
+              %r2_base = i64.add 64, %r2_smul
+              // Clear words +1..+7 before packing key & val bytes
+              for %r2_ci = 0..7 {
+                %r2_c1 = i64.add %r2_base, 1
+                %r2_cw = i64.add %r2_c1, %r2_ci
+                buf.store %world, %r2_cw, 0
+              }
+              // Pack key bytes into words +1..+3
+              for %r2_ki = 0..%k_len {
+                %r2_kpos = i64.add %k_off, %r2_ki
+                %r2_kb = buf.load.u8 %rx_frame, %r2_kpos
+                %r2_kwrel = i64.shr %r2_ki, 3
+                %r2_kw1 = i64.add %r2_base, 1
+                %r2_kwidx = i64.add %r2_kw1, %r2_kwrel
+                %r2_kold = buf.load %world, %r2_kwidx
+                %r2_kmod = i64.and %r2_ki, 7
+                %r2_ksh = i64.shl %r2_kmod, 3
+                %r2_kpart = i64.shl %r2_kb, %r2_ksh
+                %r2_knew = i64.or %r2_kold, %r2_kpart
+                buf.store %world, %r2_kwidx, %r2_knew
+              }
+              // Pack val bytes into words +4..+7
+              for %r2_vi = 0..%k_vlen {
+                %r2_vpos = i64.add %k_voff, %r2_vi
+                %r2_vb2 = buf.load.u8 %rx_frame, %r2_vpos
+                %r2_vwrel = i64.shr %r2_vi, 3
+                %r2_vw4 = i64.add %r2_base, 4
+                %r2_vwidx = i64.add %r2_vw4, %r2_vwrel
+                %r2_vold = buf.load %world, %r2_vwidx
+                %r2_vmod = i64.and %r2_vi, 7
+                %r2_vsh = i64.shl %r2_vmod, 3
+                %r2_vpart = i64.shl %r2_vb2, %r2_vsh
+                %r2_vnew = i64.or %r2_vold, %r2_vpart
+                buf.store %world, %r2_vwidx, %r2_vnew
+              }
+              // Commit slot metadata: 1 | (key_len<<8) | (val_len<<16)
+              %r2_klsh = i64.shl %k_len, 8
+              %r2_vlsh = i64.shl %k_vlen, 16
+              %r2_m0 = i64.or 1, %r2_klsh
+              %r2_meta = i64.or %r2_m0, %r2_vlsh
+              buf.store %world, %r2_base, %r2_meta
+
+              %r2_is_new = i64.eq %r2_found, 0
+              if %r2_is_new {
+                %r2_lk0 = buf.load %world, 10
+                %r2_lk1 = i64.add %r2_lk0, 1
+                buf.store %world, 10, %r2_lk1
+              }
+
+              // Write "+OK\r\n"
+              %r2_o0 = i64.add %r_off, 0
+              %r2_o1 = i64.add %r_off, 1
+              %r2_o2 = i64.add %r_off, 2
+              %r2_o3 = i64.add %r_off, 3
+              %r2_o4 = i64.add %r_off, 4
+              buf.store.u8 %tx_frame, %r2_o0, 43  // '+'
+              buf.store.u8 %tx_frame, %r2_o1, 79  // 'O'
+              buf.store.u8 %tx_frame, %r2_o2, 75  // 'K'
+              buf.store.u8 %tx_frame, %r2_o3, 13  // '\r'
+              buf.store.u8 %tx_frame, %r2_o4, 10  // '\n'
+              buf.store %world, 39, 5
+
+              %r2_ops0 = buf.load %world, 9
+              %r2_ops1 = i64.add %r2_ops0, 1
+              buf.store %world, 9, %r2_ops1
+            } else {
+              // "-ERR full\r\n" (11 bytes)
+              %r2f_0 = i64.add %r_off, 0
+              %r2f_1 = i64.add %r_off, 1
+              %r2f_2 = i64.add %r_off, 2
+              %r2f_3 = i64.add %r_off, 3
+              %r2f_4 = i64.add %r_off, 4
+              %r2f_5 = i64.add %r_off, 5
+              %r2f_6 = i64.add %r_off, 6
+              %r2f_7 = i64.add %r_off, 7
+              %r2f_8 = i64.add %r_off, 8
+              %r2f_9 = i64.add %r_off, 9
+              %r2f_10 = i64.add %r_off, 10
+              buf.store.u8 %tx_frame, %r2f_0, 45   // '-'
+              buf.store.u8 %tx_frame, %r2f_1, 69   // 'E'
+              buf.store.u8 %tx_frame, %r2f_2, 82   // 'R'
+              buf.store.u8 %tx_frame, %r2f_3, 82   // 'R'
+              buf.store.u8 %tx_frame, %r2f_4, 32   // ' '
+              buf.store.u8 %tx_frame, %r2f_5, 102  // 'f'
+              buf.store.u8 %tx_frame, %r2f_6, 117  // 'u'
+              buf.store.u8 %tx_frame, %r2f_7, 108  // 'l'
+              buf.store.u8 %tx_frame, %r2f_8, 108  // 'l'
+              buf.store.u8 %tx_frame, %r2f_9, 13   // '\r'
+              buf.store.u8 %tx_frame, %r2f_10, 10  // '\n'
+              buf.store %world, 39, 11
+            }
+          } else {
+            // "-ERR arg\r\n" (10 bytes)
+            %r2e_0 = i64.add %r_off, 0
+            %r2e_1 = i64.add %r_off, 1
+            %r2e_2 = i64.add %r_off, 2
+            %r2e_3 = i64.add %r_off, 3
+            %r2e_4 = i64.add %r_off, 4
+            %r2e_5 = i64.add %r_off, 5
+            %r2e_6 = i64.add %r_off, 6
+            %r2e_7 = i64.add %r_off, 7
+            %r2e_8 = i64.add %r_off, 8
+            %r2e_9 = i64.add %r_off, 9
+            buf.store.u8 %tx_frame, %r2e_0, 45   // '-'
+            buf.store.u8 %tx_frame, %r2e_1, 69   // 'E'
+            buf.store.u8 %tx_frame, %r2e_2, 82   // 'R'
+            buf.store.u8 %tx_frame, %r2e_3, 82   // 'R'
+            buf.store.u8 %tx_frame, %r2e_4, 32   // ' '
+            buf.store.u8 %tx_frame, %r2e_5, 97   // 'a'
+            buf.store.u8 %tx_frame, %r2e_6, 114  // 'r'
+            buf.store.u8 %tx_frame, %r2e_7, 103  // 'g'
+            buf.store.u8 %tx_frame, %r2e_8, 13   // '\r'
+            buf.store.u8 %tx_frame, %r2e_9, 10   // '\n'
+            buf.store %world, 39, 10
+          }
+        } else {
+          // 3. GET k -> "$len\r\nval\r\n" or "$-1\r\n"
+          %r_c3 = i64.eq %k_cmd, 3
+          if %r_c3 {
+            %r3_found = buf.load %world, 47
+            if %r3_found {
+              %r3_slot = buf.load %world, 48
+              %r3_smul = i64.shl %r3_slot, 3
+              %r3_base = i64.add 64, %r3_smul
+              %r3_meta = buf.load %world, %r3_base
+              %r3_vls = i64.shr %r3_meta, 16
+              %r3_vlen = i64.and %r3_vls, 255
+
+              // Write '$' + 1 or 2 decimal digits (0..32) + "\r\n"
+              buf.store.u8 %tx_frame, %r_off, 36  // '$'
+              %r3_ge10 = i64.ge %r3_vlen, 10
+              %r3_cur = if %r3_ge10 {
+                %r3_tens = i64.div_u %r3_vlen, 10
+                %r3_ones = i64.rem_u %r3_vlen, 10
+                %r3_d0 = i64.add %r3_tens, 48
+                %r3_d1 = i64.add %r3_ones, 48
+                %r3_p1 = i64.add %r_off, 1
+                %r3_p2 = i64.add %r_off, 2
+                %r3_p3 = i64.add %r_off, 3
+                %r3_p4 = i64.add %r_off, 4
+                buf.store.u8 %tx_frame, %r3_p1, %r3_d0
+                buf.store.u8 %tx_frame, %r3_p2, %r3_d1
+                buf.store.u8 %tx_frame, %r3_p3, 13
+                buf.store.u8 %tx_frame, %r3_p4, 10
+                %r3_n1 = i64.add %r_off, 5
+                yield %r3_n1
+              } else {
+                %r3_sd = i64.add %r3_vlen, 48
+                %r3_q1 = i64.add %r_off, 1
+                %r3_q2 = i64.add %r_off, 2
+                %r3_q3 = i64.add %r_off, 3
+                buf.store.u8 %tx_frame, %r3_q1, %r3_sd
+                buf.store.u8 %tx_frame, %r3_q2, 13
+                buf.store.u8 %tx_frame, %r3_q3, 10
+                %r3_n2 = i64.add %r_off, 4
+                yield %r3_n2
+              }
+
+              // Unpack value bytes from world[base+4..base+7]
+              for %r3_vi = 0..%r3_vlen {
+                %r3_wrel = i64.shr %r3_vi, 3
+                %r3_w4 = i64.add %r3_base, 4
+                %r3_widx = i64.add %r3_w4, %r3_wrel
+                %r3_word = buf.load %world, %r3_widx
+                %r3_bmod = i64.and %r3_vi, 7
+                %r3_bsh = i64.shl %r3_bmod, 3
+                %r3_wsh = i64.shr %r3_word, %r3_bsh
+                %r3_vb = i64.and %r3_wsh, 255
+                %r3_wpos = i64.add %r3_cur, %r3_vi
+                buf.store.u8 %tx_frame, %r3_wpos, %r3_vb
+              }
+              %r3_e0 = i64.add %r3_cur, %r3_vlen
+              %r3_e1 = i64.add %r3_e0, 1
+              buf.store.u8 %tx_frame, %r3_e0, 13
+              buf.store.u8 %tx_frame, %r3_e1, 10
+              %r3_end = i64.add %r3_e0, 2
+              %r3_rlen = i64.sub %r3_end, %r_off
+              buf.store %world, 39, %r3_rlen
+            } else {
+              // "$-1\r\n" (5 bytes)
+              %r3n_0 = i64.add %r_off, 0
+              %r3n_1 = i64.add %r_off, 1
+              %r3n_2 = i64.add %r_off, 2
+              %r3n_3 = i64.add %r_off, 3
+              %r3n_4 = i64.add %r_off, 4
+              buf.store.u8 %tx_frame, %r3n_0, 36  // '$'
+              buf.store.u8 %tx_frame, %r3n_1, 45  // '-'
+              buf.store.u8 %tx_frame, %r3n_2, 49  // '1'
+              buf.store.u8 %tx_frame, %r3n_3, 13  // '\r'
+              buf.store.u8 %tx_frame, %r3n_4, 10  // '\n'
+              buf.store %world, 39, 5
+            }
+            %r3_ops0 = buf.load %world, 9
+            %r3_ops1 = i64.add %r3_ops0, 1
+            buf.store %world, 9, %r3_ops1
+          } else {
+            // 4. DEL k -> ":1\r\n" or ":0\r\n"
+            %r_c4 = i64.eq %k_cmd, 4
+            if %r_c4 {
+              %r4_found = buf.load %world, 47
+              %r4_digit = if %r4_found {
+                %r4_slot = buf.load %world, 48
+                %r4_smul = i64.shl %r4_slot, 3
+                %r4_base = i64.add 64, %r4_smul
+                buf.store %world, %r4_base, 2  // TOMBSTONE
+                for %r4_ci = 0..7 {
+                  %r4_c1 = i64.add %r4_base, 1
+                  %r4_cw = i64.add %r4_c1, %r4_ci
+                  buf.store %world, %r4_cw, 0
+                }
+                %r4_lk0 = buf.load %world, 10
+                %r4_lk1 = i64.sub %r4_lk0, 1
+                buf.store %world, 10, %r4_lk1
+                yield 49  // '1'
+              } else {
+                yield 48  // '0'
+              }
+              %r4_0 = i64.add %r_off, 0
+              %r4_1 = i64.add %r_off, 1
+              %r4_2 = i64.add %r_off, 2
+              %r4_3 = i64.add %r_off, 3
+              buf.store.u8 %tx_frame, %r4_0, 58   // ':'
+              buf.store.u8 %tx_frame, %r4_1, %r4_digit
+              buf.store.u8 %tx_frame, %r4_2, 13   // '\r'
+              buf.store.u8 %tx_frame, %r4_3, 10   // '\n'
+              buf.store %world, 39, 4
+              %r4_ops0 = buf.load %world, 9
+              %r4_ops1 = i64.add %r4_ops0, 1
+              buf.store %world, 9, %r4_ops1
+            } else {
+              // 5. DBSIZE -> ":<n>\r\n" (supports 0..999)
+              %r_c5 = i64.eq %k_cmd, 5
+              if %r_c5 {
+                %r5_n = buf.load %world, 10
+                buf.store.u8 %tx_frame, %r_off, 58  // ':'
+                %r5_ge100 = i64.ge %r5_n, 100
+                %r5_end = if %r5_ge100 {
+                  %r5_h = i64.div_u %r5_n, 100
+                  %r5_r = i64.rem_u %r5_n, 100
+                  %r5_t = i64.div_u %r5_r, 10
+                  %r5_o = i64.rem_u %r5_r, 10
+                  %r5_ch = i64.add %r5_h, 48
+                  %r5_ct = i64.add %r5_t, 48
+                  %r5_co = i64.add %r5_o, 48
+                  %r5_p1 = i64.add %r_off, 1
+                  %r5_p2 = i64.add %r_off, 2
+                  %r5_p3 = i64.add %r_off, 3
+                  %r5_p4 = i64.add %r_off, 4
+                  %r5_p5 = i64.add %r_off, 5
+                  buf.store.u8 %tx_frame, %r5_p1, %r5_ch
+                  buf.store.u8 %tx_frame, %r5_p2, %r5_ct
+                  buf.store.u8 %tx_frame, %r5_p3, %r5_co
+                  buf.store.u8 %tx_frame, %r5_p4, 13
+                  buf.store.u8 %tx_frame, %r5_p5, 10
+                  yield 6
+                } else {
+                  %r5_ge10 = i64.ge %r5_n, 10
+                  %r5_e2 = if %r5_ge10 {
+                    %r5_t2 = i64.div_u %r5_n, 10
+                    %r5_o2 = i64.rem_u %r5_n, 10
+                    %r5_ct2 = i64.add %r5_t2, 48
+                    %r5_co2 = i64.add %r5_o2, 48
+                    %r5_q1 = i64.add %r_off, 1
+                    %r5_q2 = i64.add %r_off, 2
+                    %r5_q3 = i64.add %r_off, 3
+                    %r5_q4 = i64.add %r_off, 4
+                    buf.store.u8 %tx_frame, %r5_q1, %r5_ct2
+                    buf.store.u8 %tx_frame, %r5_q2, %r5_co2
+                    buf.store.u8 %tx_frame, %r5_q3, 13
+                    buf.store.u8 %tx_frame, %r5_q4, 10
+                    yield 5
+                  } else {
+                    %r5_co1 = i64.add %r5_n, 48
+                    %r5_z1 = i64.add %r_off, 1
+                    %r5_z2 = i64.add %r_off, 2
+                    %r5_z3 = i64.add %r_off, 3
+                    buf.store.u8 %tx_frame, %r5_z1, %r5_co1
+                    buf.store.u8 %tx_frame, %r5_z2, 13
+                    buf.store.u8 %tx_frame, %r5_z3, 10
+                    yield 4
+                  }
+                  yield %r5_e2
+                }
+                buf.store %world, 39, %r5_end
+                %r5_ops0 = buf.load %world, 9
+                %r5_ops1 = i64.add %r5_ops0, 1
+                buf.store %world, 9, %r5_ops1
+              } else {
+                // 6. INFO -> "$48\r\nnoble_ssa:pure_wasm_mvp\r\nc_lines:0\r\nkv_cap:256\r\n\r\n" (55 bytes)
+                %r_c6 = i64.eq %k_cmd, 6
+                if %r_c6 {
+                  %r6_0 = i64.add %r_off, 0
+                  %r6_1 = i64.add %r_off, 1
+                  %r6_2 = i64.add %r_off, 2
+                  %r6_3 = i64.add %r_off, 3
+                  %r6_4 = i64.add %r_off, 4
+                  %r6_5 = i64.add %r_off, 5
+                  %r6_6 = i64.add %r_off, 6
+                  %r6_7 = i64.add %r_off, 7
+                  %r6_8 = i64.add %r_off, 8
+                  %r6_9 = i64.add %r_off, 9
+                  %r6_10 = i64.add %r_off, 10
+                  %r6_11 = i64.add %r_off, 11
+                  %r6_12 = i64.add %r_off, 12
+                  %r6_13 = i64.add %r_off, 13
+                  %r6_14 = i64.add %r_off, 14
+                  %r6_15 = i64.add %r_off, 15
+                  %r6_16 = i64.add %r_off, 16
+                  %r6_17 = i64.add %r_off, 17
+                  %r6_18 = i64.add %r_off, 18
+                  %r6_19 = i64.add %r_off, 19
+                  %r6_20 = i64.add %r_off, 20
+                  %r6_21 = i64.add %r_off, 21
+                  %r6_22 = i64.add %r_off, 22
+                  %r6_23 = i64.add %r_off, 23
+                  %r6_24 = i64.add %r_off, 24
+                  %r6_25 = i64.add %r_off, 25
+                  %r6_26 = i64.add %r_off, 26
+                  %r6_27 = i64.add %r_off, 27
+                  %r6_28 = i64.add %r_off, 28
+                  %r6_29 = i64.add %r_off, 29
+                  %r6_30 = i64.add %r_off, 30
+                  %r6_31 = i64.add %r_off, 31
+                  %r6_32 = i64.add %r_off, 32
+                  %r6_33 = i64.add %r_off, 33
+                  %r6_34 = i64.add %r_off, 34
+                  %r6_35 = i64.add %r_off, 35
+                  %r6_36 = i64.add %r_off, 36
+                  %r6_37 = i64.add %r_off, 37
+                  %r6_38 = i64.add %r_off, 38
+                  %r6_39 = i64.add %r_off, 39
+                  %r6_40 = i64.add %r_off, 40
+                  %r6_41 = i64.add %r_off, 41
+                  %r6_42 = i64.add %r_off, 42
+                  %r6_43 = i64.add %r_off, 43
+                  %r6_44 = i64.add %r_off, 44
+                  %r6_45 = i64.add %r_off, 45
+                  %r6_46 = i64.add %r_off, 46
+                  %r6_47 = i64.add %r_off, 47
+                  %r6_48 = i64.add %r_off, 48
+                  %r6_49 = i64.add %r_off, 49
+                  %r6_50 = i64.add %r_off, 50
+                  %r6_51 = i64.add %r_off, 51
+                  %r6_52 = i64.add %r_off, 52
+                  %r6_53 = i64.add %r_off, 53
+                  %r6_54 = i64.add %r_off, 54
+                  // "$48\r\n"
+                  buf.store.u8 %tx_frame, %r6_0, 36
+                  buf.store.u8 %tx_frame, %r6_1, 52
+                  buf.store.u8 %tx_frame, %r6_2, 56
+                  buf.store.u8 %tx_frame, %r6_3, 13
+                  buf.store.u8 %tx_frame, %r6_4, 10
+                  // "noble_ssa:pure_wasm_mvp\r\n"
+                  buf.store.u8 %tx_frame, %r6_5, 110
+                  buf.store.u8 %tx_frame, %r6_6, 111
+                  buf.store.u8 %tx_frame, %r6_7, 98
+                  buf.store.u8 %tx_frame, %r6_8, 108
+                  buf.store.u8 %tx_frame, %r6_9, 101
+                  buf.store.u8 %tx_frame, %r6_10, 95
+                  buf.store.u8 %tx_frame, %r6_11, 115
+                  buf.store.u8 %tx_frame, %r6_12, 115
+                  buf.store.u8 %tx_frame, %r6_13, 97
+                  buf.store.u8 %tx_frame, %r6_14, 58
+                  buf.store.u8 %tx_frame, %r6_15, 112
+                  buf.store.u8 %tx_frame, %r6_16, 117
+                  buf.store.u8 %tx_frame, %r6_17, 114
+                  buf.store.u8 %tx_frame, %r6_18, 101
+                  buf.store.u8 %tx_frame, %r6_19, 95
+                  buf.store.u8 %tx_frame, %r6_20, 119
+                  buf.store.u8 %tx_frame, %r6_21, 97
+                  buf.store.u8 %tx_frame, %r6_22, 115
+                  buf.store.u8 %tx_frame, %r6_23, 109
+                  buf.store.u8 %tx_frame, %r6_24, 95
+                  buf.store.u8 %tx_frame, %r6_25, 109
+                  buf.store.u8 %tx_frame, %r6_26, 118
+                  buf.store.u8 %tx_frame, %r6_27, 112
+                  buf.store.u8 %tx_frame, %r6_28, 13
+                  buf.store.u8 %tx_frame, %r6_29, 10
+                  // "c_lines:0\r\n"
+                  buf.store.u8 %tx_frame, %r6_30, 99
+                  buf.store.u8 %tx_frame, %r6_31, 95
+                  buf.store.u8 %tx_frame, %r6_32, 108
+                  buf.store.u8 %tx_frame, %r6_33, 105
+                  buf.store.u8 %tx_frame, %r6_34, 110
+                  buf.store.u8 %tx_frame, %r6_35, 101
+                  buf.store.u8 %tx_frame, %r6_36, 115
+                  buf.store.u8 %tx_frame, %r6_37, 58
+                  buf.store.u8 %tx_frame, %r6_38, 48
+                  buf.store.u8 %tx_frame, %r6_39, 13
+                  buf.store.u8 %tx_frame, %r6_40, 10
+                  // "kv_cap:256\r\n\r\n"
+                  buf.store.u8 %tx_frame, %r6_41, 107
+                  buf.store.u8 %tx_frame, %r6_42, 118
+                  buf.store.u8 %tx_frame, %r6_43, 95
+                  buf.store.u8 %tx_frame, %r6_44, 99
+                  buf.store.u8 %tx_frame, %r6_45, 97
+                  buf.store.u8 %tx_frame, %r6_46, 112
+                  buf.store.u8 %tx_frame, %r6_47, 58
+                  buf.store.u8 %tx_frame, %r6_48, 50
+                  buf.store.u8 %tx_frame, %r6_49, 53
+                  buf.store.u8 %tx_frame, %r6_50, 54
+                  buf.store.u8 %tx_frame, %r6_51, 13
+                  buf.store.u8 %tx_frame, %r6_52, 10
+                  buf.store.u8 %tx_frame, %r6_53, 13
+                  buf.store.u8 %tx_frame, %r6_54, 10
+                  buf.store %world, 39, 55
+                  %r6_ops0 = buf.load %world, 9
+                  %r6_ops1 = i64.add %r6_ops0, 1
+                  buf.store %world, 9, %r6_ops1
+                } else {
+                  // Unknown command -> "-ERR cmd\r\n" (10 bytes)
+                  %r0_0 = i64.add %r_off, 0
+                  %r0_1 = i64.add %r_off, 1
+                  %r0_2 = i64.add %r_off, 2
+                  %r0_3 = i64.add %r_off, 3
+                  %r0_4 = i64.add %r_off, 4
+                  %r0_5 = i64.add %r_off, 5
+                  %r0_6 = i64.add %r_off, 6
+                  %r0_7 = i64.add %r_off, 7
+                  %r0_8 = i64.add %r_off, 8
+                  %r0_9 = i64.add %r_off, 9
+                  buf.store.u8 %tx_frame, %r0_0, 45   // '-'
+                  buf.store.u8 %tx_frame, %r0_1, 69   // 'E'
+                  buf.store.u8 %tx_frame, %r0_2, 82   // 'R'
+                  buf.store.u8 %tx_frame, %r0_3, 82   // 'R'
+                  buf.store.u8 %tx_frame, %r0_4, 32   // ' '
+                  buf.store.u8 %tx_frame, %r0_5, 99   // 'c'
+                  buf.store.u8 %tx_frame, %r0_6, 109  // 'm'
+                  buf.store.u8 %tx_frame, %r0_7, 100  // 'd'
+                  buf.store.u8 %tx_frame, %r0_8, 13   // '\r'
+                  buf.store.u8 %tx_frame, %r0_9, 10   // '\n'
+                  buf.store %world, 39, 10
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Section 5: Shared Pure-Noble L2/L3/L4 Reply Framing (UDP / TCP) & Checksums
+  // ---------------------------------------------------------------------------
+  %f_mode = buf.load %world, 52
+  %f_active = i64.gt %f_mode, 0
+  if %f_active {
+    %f_rlen = buf.load %world, 39
+    %f_peer_port = buf.load %world, 58
+    %f_pseudo_ips = buf.load %world, 63
+
+    %f_is_udp = i64.eq %f_mode, 1
+    %f_is_tcp_kv = i64.eq %f_mode, 2
+    %f_is_tcp_ctrl = i64.eq %f_mode, 3
+
+    %f_l4_hdr_len = if %f_is_udp { yield 8 } else { yield 20 }
+    %f_l4_len = i64.add %f_l4_hdr_len, %f_rlen
+    %f_ip_tot = i64.add 20, %f_l4_len
+    %f_eth_tot = i64.add 14, %f_ip_tot
+    %f_proto = if %f_is_udp { yield 17 } else { yield 6 }
+
+    %f_need_data = i64.or %f_is_udp, %f_is_tcp_kv
+    %f_has_data = i64.gt %f_rlen, 0
+    %f_ok_data = if %f_need_data { yield %f_has_data } else { yield 1 }
+    %f_cap_ok = i64.le %f_eth_tot, %tx_cap
+    %f_emit = i64.and %f_ok_data, %f_cap_ok
+
+    if %f_emit {
+      // L2 Ethernet Header (dst = rx_frame[6..12], src = 52:54:00:4e:4f:42, type = 0x0800)
+      for %f_mi = 0..6 {
+        %f_ms = i64.add %f_mi, 6
+        %f_mb = buf.load.u8 %rx_frame, %f_ms
+        buf.store.u8 %tx_frame, %f_mi, %f_mb
+      }
+      buf.store.u8 %tx_frame, 6, 0x52
+      buf.store.u8 %tx_frame, 7, 0x54
+      buf.store.u8 %tx_frame, 8, 0x00
+      buf.store.u8 %tx_frame, 9, 0x4e
+      buf.store.u8 %tx_frame, 10, 0x4f
+      buf.store.u8 %tx_frame, 11, 0x42
+      buf.store.u8 %tx_frame, 12, 0x08
+      buf.store.u8 %tx_frame, 13, 0x00
+
+      // L3 IPv4 Header (src = 10.0.2.15, dst = rx_frame[26..30])
+      %f_ipid = buf.load %world, 12
+      %f_ipid_n = i64.add %f_ipid, 1
+      buf.store %world, 12, %f_ipid_n
+
+      %f_tl_hi = i64.shr %f_ip_tot, 8
+      %f_tl_lo = i64.and %f_ip_tot, 0xff
+      %f_id_hi = i64.shr %f_ipid, 8
+      %f_id_lo = i64.and %f_ipid, 0xff
+      %f_dst0 = buf.load.u8 %rx_frame, 26
+      %f_dst1 = buf.load.u8 %rx_frame, 27
+      %f_dst2 = buf.load.u8 %rx_frame, 28
+      %f_dst3 = buf.load.u8 %rx_frame, 29
+
+      buf.store.u8 %tx_frame, 14, 0x45
+      buf.store.u8 %tx_frame, 15, 0x00
+      buf.store.u8 %tx_frame, 16, %f_tl_hi
+      buf.store.u8 %tx_frame, 17, %f_tl_lo
+      buf.store.u8 %tx_frame, 18, %f_id_hi
+      buf.store.u8 %tx_frame, 19, %f_id_lo
+      buf.store.u8 %tx_frame, 20, 0x40
+      buf.store.u8 %tx_frame, 21, 0x00
+      buf.store.u8 %tx_frame, 22, 64
+      buf.store.u8 %tx_frame, 23, %f_proto
+      buf.store.u8 %tx_frame, 24, 0
+      buf.store.u8 %tx_frame, 25, 0
+      buf.store.u8 %tx_frame, 26, 10
+      buf.store.u8 %tx_frame, 27, 0
+      buf.store.u8 %tx_frame, 28, 2
+      buf.store.u8 %tx_frame, 29, 15
+      buf.store.u8 %tx_frame, 30, %f_dst0
+      buf.store.u8 %tx_frame, 31, %f_dst1
+      buf.store.u8 %tx_frame, 32, %f_dst2
+      buf.store.u8 %tx_frame, 33, %f_dst3
+
+      // Fresh RFC 1071 IPv4 Header Checksum
+      %f_iph_raw = iterate 20 (%f_hi, %f_hacc = 0) {
+        %f_hoff = i64.add %f_hi, 14
+        %f_hb = buf.load.u8 %tx_frame, %f_hoff
+        %f_hodd = i64.and %f_hi, 1
+        %f_hc = if %f_hodd {
+          yield %f_hb
+        } else {
+          %f_hsh = i64.shl %f_hb, 8
+          yield %f_hsh
+        }
+        %f_hn = i64.add %f_hacc, %f_hc
+        yield %f_hn
+      }
+      %f_hlo1 = i64.and %f_iph_raw, 0xffff
+      %f_hhi1 = i64.shr %f_iph_raw, 16
+      %f_hs1 = i64.add %f_hlo1, %f_hhi1
+      %f_hlo2 = i64.and %f_hs1, 0xffff
+      %f_hhi2 = i64.shr %f_hs1, 16
+      %f_hs2 = i64.add %f_hlo2, %f_hhi2
+      %f_hinv = i64.xor %f_hs2, 0xffff
+      %f_hsum = i64.and %f_hinv, 0xffff
+      %f_hsum_hi = i64.shr %f_hsum, 8
+      %f_hsum_lo = i64.and %f_hsum, 0xff
+      buf.store.u8 %tx_frame, 24, %f_hsum_hi
+      buf.store.u8 %tx_frame, 25, %f_hsum_lo
+
+      // L4 Header (UDP or TCP)
+      %f_dp_hi = i64.shr %f_peer_port, 8
+      %f_dp_lo = i64.and %f_peer_port, 0xff
+      // src port = 6379 = 0x18eb
+      buf.store.u8 %tx_frame, 34, 0x18
+      buf.store.u8 %tx_frame, 35, 0xeb
+      buf.store.u8 %tx_frame, 36, %f_dp_hi
+      buf.store.u8 %tx_frame, 37, %f_dp_lo
+
+      if %f_is_udp {
+        %f_ul_hi = i64.shr %f_l4_len, 8
+        %f_ul_lo = i64.and %f_l4_len, 0xff
+        buf.store.u8 %tx_frame, 38, %f_ul_hi
+        buf.store.u8 %tx_frame, 39, %f_ul_lo
+        buf.store.u8 %tx_frame, 40, 0
+        buf.store.u8 %tx_frame, 41, 0
+        %f_uops0 = buf.load %world, 7
+        %f_uops1 = i64.add %f_uops0, 1
+        buf.store %world, 7, %f_uops1
+      } else {
+        // TCP header (20 bytes)
+        %f_tseq = if %f_is_tcp_ctrl {
+          %f_csq = buf.load %world, 60
+          yield %f_csq
+        } else {
+          %f_dsq = buf.load %world, 17
+          %f_dsq1 = i64.add %f_dsq, %f_rlen
+          %f_dsqn = i64.and %f_dsq1, 0xffffffff
+          buf.store %world, 17, %f_dsqn
+          yield %f_dsq
+        }
+        %f_tack = if %f_is_tcp_ctrl {
+          %f_cak = buf.load %world, 62
+          yield %f_cak
+        } else {
+          %f_rxsq = buf.load %world, 59
+          %f_rxpl = buf.load %world, 37
+          %f_dak0 = i64.add %f_rxsq, %f_rxpl
+          %f_dak = i64.and %f_dak0, 0xffffffff
+          buf.store %world, 18, %f_dak
+          yield %f_dak
+        }
+        %f_tflg = if %f_is_tcp_ctrl {
+          %f_cfl = buf.load %world, 61
+          yield %f_cfl
+        } else {
+          yield 0x18  // PSH + ACK
+        }
+
+        %f_sq0 = i64.shr %f_tseq, 24
+        %f_sq1s = i64.shr %f_tseq, 16
+        %f_sq1 = i64.and %f_sq1s, 0xff
+        %f_sq2s = i64.shr %f_tseq, 8
+        %f_sq2 = i64.and %f_sq2s, 0xff
+        %f_sq3 = i64.and %f_tseq, 0xff
+
+        %f_ak0 = i64.shr %f_tack, 24
+        %f_ak1s = i64.shr %f_tack, 16
+        %f_ak1 = i64.and %f_ak1s, 0xff
+        %f_ak2s = i64.shr %f_tack, 8
+        %f_ak2 = i64.and %f_ak2s, 0xff
+        %f_ak3 = i64.and %f_tack, 0xff
+
+        buf.store.u8 %tx_frame, 38, %f_sq0
+        buf.store.u8 %tx_frame, 39, %f_sq1
+        buf.store.u8 %tx_frame, 40, %f_sq2
+        buf.store.u8 %tx_frame, 41, %f_sq3
+        buf.store.u8 %tx_frame, 42, %f_ak0
+        buf.store.u8 %tx_frame, 43, %f_ak1
+        buf.store.u8 %tx_frame, 44, %f_ak2
+        buf.store.u8 %tx_frame, 45, %f_ak3
+        buf.store.u8 %tx_frame, 46, 0x50  // data offset = 5 (20 B)
+        buf.store.u8 %tx_frame, 47, %f_tflg
+        buf.store.u8 %tx_frame, 48, 0xff  // window = 65535
+        buf.store.u8 %tx_frame, 49, 0xff
+        buf.store.u8 %tx_frame, 50, 0     // checksum (filled below)
+        buf.store.u8 %tx_frame, 51, 0
+        buf.store.u8 %tx_frame, 52, 0     // urgent ptr
+        buf.store.u8 %tx_frame, 53, 0
+
+        if %f_is_tcp_kv {
+          %f_tops0 = buf.load %world, 8
+          %f_tops1 = i64.add %f_tops0, 1
+          buf.store %world, 8, %f_tops1
+        }
+      }
+
+      // Fresh RFC 1071 L4 Checksum (IPv4 pseudo-header + L4 header + payload)
+      %f_l4_init1 = i64.add %f_pseudo_ips, %f_proto
+      %f_l4_init2 = i64.add %f_l4_init1, %f_l4_len
+      %f_l4_raw = iterate %f_l4_len (%f_li, %f_lacc = %f_l4_init2) {
+        %f_loff = i64.add %f_li, 34
+        %f_lb = buf.load.u8 %tx_frame, %f_loff
+        %f_lodd = i64.and %f_li, 1
+        %f_lc = if %f_lodd {
+          yield %f_lb
+        } else {
+          %f_lsh = i64.shl %f_lb, 8
+          yield %f_lsh
+        }
+        %f_ln = i64.add %f_lacc, %f_lc
+        yield %f_ln
+      }
+      %f_llo1 = i64.and %f_l4_raw, 0xffff
+      %f_lhi1 = i64.shr %f_l4_raw, 16
+      %f_ls1 = i64.add %f_llo1, %f_lhi1
+      %f_llo2 = i64.and %f_ls1, 0xffff
+      %f_lhi2 = i64.shr %f_ls1, 16
+      %f_ls2 = i64.add %f_llo2, %f_lhi2
+      %f_llo3 = i64.and %f_ls2, 0xffff
+      %f_lhi3 = i64.shr %f_ls2, 16
+      %f_ls3 = i64.add %f_llo3, %f_lhi3
+      %f_linv = i64.xor %f_ls3, 0xffff
+      %f_lsum0 = i64.and %f_linv, 0xffff
+      // RFC 768: UDP checksum 0x0000 transmits as 0xffff
+      %f_lsum_z = i64.eq %f_lsum0, 0
+      %f_udp_fix = i64.and %f_is_udp, %f_lsum_z
+      %f_lsum = if %f_udp_fix { yield 0xffff } else { yield %f_lsum0 }
+      %f_lsum_hi = i64.shr %f_lsum, 8
+      %f_lsum_lo = i64.and %f_lsum, 0xff
+
+      if %f_is_udp {
+        buf.store.u8 %tx_frame, 40, %f_lsum_hi
+        buf.store.u8 %tx_frame, 41, %f_lsum_lo
+      } else {
+        buf.store.u8 %tx_frame, 50, %f_lsum_hi
+        buf.store.u8 %tx_frame, 51, %f_lsum_lo
+      }
+
+      buf.store %world, 32, %f_eth_tot
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Section 6: Finalize Telemetry & Return tx_len
+  // ---------------------------------------------------------------------------
+  %z_rej = buf.load %world, 33
+  %z_ret = if %z_rej {
+    %z_rc0 = buf.load %world, 11
+    %z_rc1 = i64.add %z_rc0, 1
+    buf.store %world, 11, %z_rc1
+    yield 0
+  } else {
+    %z_tlen = buf.load %world, 32
+    %z_has_tx = i64.gt %z_tlen, 0
+    if %z_has_tx {
+      %z_tc0 = buf.load %world, 4
+      %z_tc1 = i64.add %z_tc0, 1
+      buf.store %world, 4, %z_tc1
+    }
+    yield %z_tlen
+  }
+  ret %z_ret
+}
