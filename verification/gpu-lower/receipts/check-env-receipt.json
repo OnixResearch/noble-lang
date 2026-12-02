@@ -1,0 +1,355 @@
+{
+  "schema": "noble-check-env-isa-guard-receipt/v1",
+  "milestone": "CHECK-ENV-ISA-GUARD",
+  "title": "Verified x86_64 Boot/ISA & XCR0 Eligibility Guard (`check_env` -> `InstallOK`)",
+  "verification_tier": "T1_NATIVE_BYTES",
+  "status": "PASS",
+  "timestamp_utc": "2026-12-02T02:40:11.448Z",
+  "host": "aspen3",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "total_wall_ms": 87742.5,
+  "proof_module": {
+    "path": "verification/gpu-lower/proofs/X86_64CheckEnvSem.lean",
+    "sha256": "236c53753c9b60826c8909f7cc4dbd7e2208e0c5ef28c111c9f0cbe2eb86ef92",
+    "line_count": 2200,
+    "exported_theorem_count": 17,
+    "theorems": [
+      "X86_64CheckEnvSem.nobleCheckIsaProfileMaskBytes_length",
+      "X86_64CheckEnvSem.nobleCheckEnvBytes_length",
+      "X86_64CheckEnvSem.decode_nobleCheckIsaProfileMaskBytes",
+      "X86_64CheckEnvSem.decode_nobleCheckEnvBytes",
+      "X86_64CheckEnvSem.check_isa_profile_mask_sound",
+      "X86_64CheckEnvSem.noble_check_env_exec_sound",
+      "X86_64CheckEnvSem.check_env_baseline_sound",
+      "X86_64CheckEnvSem.check_env_avx2_sound",
+      "X86_64CheckEnvSem.check_env_avx512_sound",
+      "X86_64CheckEnvSem.check_env_fail_closed_when_xcr0_disabled",
+      "X86_64CheckEnvSem.check_env_xgetbv_never_without_osxsave",
+      "X86_64CheckEnvSem.check_env_unknown_bits_fail_closed",
+      "X86_64CheckEnvSem.check_env_establishes_InstallOK",
+      "X86_64CheckEnvSem.check_env_install_ok_iff",
+      "X86_64CheckEnvSem.neg_buggy_no_xcr0_check_refuted",
+      "X86_64CheckEnvSem.neg_buggy_rbx_clobber_refuted",
+      "X86_64CheckEnvSem.neg_buggy_unguarded_xgetbv_ud_refuted"
+    ],
+    "negative_controls": [
+      "X86_64CheckEnvSem.neg_buggy_no_xcr0_check_refuted",
+      "X86_64CheckEnvSem.neg_buggy_rbx_clobber_refuted",
+      "X86_64CheckEnvSem.neg_buggy_unguarded_xgetbv_ud_refuted"
+    ]
+  },
+  "formal_verification": {
+    "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+    "lean_bin_dir": "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin",
+    "lean_compile_ms": 9541.5,
+    "lean_warnings": 0,
+    "sorry_count": 0,
+    "native_axioms": 0,
+    "permitted_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "observed_axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "theorem_axioms": {
+      "X86_64CheckEnvSem.nobleCheckIsaProfileMaskBytes_length": [
+        "propext"
+      ],
+      "X86_64CheckEnvSem.nobleCheckEnvBytes_length": [
+        "propext"
+      ],
+      "X86_64CheckEnvSem.decode_nobleCheckIsaProfileMaskBytes": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64CheckEnvSem.decode_nobleCheckEnvBytes": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64CheckEnvSem.check_isa_profile_mask_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64CheckEnvSem.noble_check_env_exec_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64CheckEnvSem.check_env_baseline_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64CheckEnvSem.check_env_avx2_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64CheckEnvSem.check_env_avx512_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64CheckEnvSem.check_env_fail_closed_when_xcr0_disabled": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64CheckEnvSem.check_env_xgetbv_never_without_osxsave": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64CheckEnvSem.check_env_unknown_bits_fail_closed": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64CheckEnvSem.check_env_establishes_InstallOK": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64CheckEnvSem.check_env_install_ok_iff": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64CheckEnvSem.neg_buggy_no_xcr0_check_refuted": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64CheckEnvSem.neg_buggy_rbx_clobber_refuted": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64CheckEnvSem.neg_buggy_unguarded_xgetbv_ud_refuted": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ]
+    },
+    "leanexport": {
+      "status": "PASS",
+      "wall_ms": 1034.7,
+      "export_lines": 416156,
+      "export_bytes": 20817300,
+      "exported_roots": 17
+    },
+    "nanoda_bin": {
+      "status": "PASS",
+      "ulimit_s_kb": 8192,
+      "stack_size_bytes": 8388608,
+      "unpermitted_axiom_hard_error": true,
+      "declarations_checked": 2907,
+      "wall_ms": 25342.7,
+      "stdout": "Checked 2907 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "leanchecker_paranoid_fresh": {
+      "status": "PASS",
+      "wall_ms": 51401.3
+    },
+    "proofs_dir_olean_count": 0
+  },
+  "kernels": {
+    "noble_check_isa_profile_mask_x86": {
+      "bytes": 160,
+      "hex": "4189f14189d24189cb31c04489c9c1e91b83e10109c84489c9c1e91c83e101d1e109c84489d1c1e90583e101c1e10209c84489d1c1e90383e101c1e10309c84489d1c1e90883e101c1e10409c84489d1c1e91083e101c1e10509c84489d1c1e91e83e101c1e10609c84489d983e10683f90675050d800000004489d981e1e600000081f9e600000075050d000100004821f84839f8740331c0c3b801000000c3",
+      "sha256": "5eec2edd3ded428f8feb4829e61f3412721908b807d7a0beaa2b991daffc96ba",
+      "lean_llvm_match": true,
+      "stack_bytes": 0,
+      "relocations": 0,
+      "rodata_bytes": 0,
+      "llvm_mc_disassembly_count": 55,
+      "disassembly": [
+        "00: 41 89 f1                 movl\t%esi, %r9d",
+        "03: 41 89 d2                 movl\t%edx, %r10d",
+        "06: 41 89 cb                 movl\t%ecx, %r11d",
+        "09: 31 c0                    xorl\t%eax, %eax",
+        "0b: 44 89 c9                 movl\t%r9d, %ecx",
+        "0e: c1 e9 1b                 shrl\t$0x1b, %ecx",
+        "11: 83 e1 01                 andl\t$0x1, %ecx",
+        "14: 09 c8                    orl\t%ecx, %eax",
+        "16: 44 89 c9                 movl\t%r9d, %ecx",
+        "19: c1 e9 1c                 shrl\t$0x1c, %ecx",
+        "1c: 83 e1 01                 andl\t$0x1, %ecx",
+        "1f: d1 e1                    shll\t%ecx",
+        "21: 09 c8                    orl\t%ecx, %eax",
+        "23: 44 89 d1                 movl\t%r10d, %ecx",
+        "26: c1 e9 05                 shrl\t$0x5, %ecx",
+        "29: 83 e1 01                 andl\t$0x1, %ecx",
+        "2c: c1 e1 02                 shll\t$0x2, %ecx",
+        "2f: 09 c8                    orl\t%ecx, %eax",
+        "31: 44 89 d1                 movl\t%r10d, %ecx",
+        "34: c1 e9 03                 shrl\t$0x3, %ecx",
+        "37: 83 e1 01                 andl\t$0x1, %ecx",
+        "3a: c1 e1 03                 shll\t$0x3, %ecx",
+        "3d: 09 c8                    orl\t%ecx, %eax",
+        "3f: 44 89 d1                 movl\t%r10d, %ecx",
+        "42: c1 e9 08                 shrl\t$0x8, %ecx",
+        "45: 83 e1 01                 andl\t$0x1, %ecx",
+        "48: c1 e1 04                 shll\t$0x4, %ecx",
+        "4b: 09 c8                    orl\t%ecx, %eax",
+        "4d: 44 89 d1                 movl\t%r10d, %ecx",
+        "50: c1 e9 10                 shrl\t$0x10, %ecx",
+        "53: 83 e1 01                 andl\t$0x1, %ecx",
+        "56: c1 e1 05                 shll\t$0x5, %ecx",
+        "59: 09 c8                    orl\t%ecx, %eax",
+        "5b: 44 89 d1                 movl\t%r10d, %ecx",
+        "5e: c1 e9 1e                 shrl\t$0x1e, %ecx",
+        "61: 83 e1 01                 andl\t$0x1, %ecx",
+        "64: c1 e1 06                 shll\t$0x6, %ecx",
+        "67: 09 c8                    orl\t%ecx, %eax",
+        "69: 44 89 d9                 movl\t%r11d, %ecx",
+        "6c: 83 e1 06                 andl\t$0x6, %ecx",
+        "6f: 83 f9 06                 cmpl\t$0x6, %ecx",
+        "72: 75 05                    jne\t0x79 <noble_check_isa_profile_mask_x86+0x79>",
+        "74: 0d 80 00 00 00           orl\t$0x80, %eax",
+        "79: 44 89 d9                 movl\t%r11d, %ecx",
+        "7c: 81 e1 e6 00 00 00        andl\t$0xe6, %ecx",
+        "82: 81 f9 e6 00 00 00        cmpl\t$0xe6, %ecx",
+        "88: 75 05                    jne\t0x8f <noble_check_isa_profile_mask_x86+0x8f>",
+        "8a: 0d 00 01 00 00           orl\t$0x100, %eax            # imm = 0x100",
+        "8f: 48 21 f8                 andq\t%rdi, %rax",
+        "92: 48 39 f8                 cmpq\t%rdi, %rax",
+        "95: 74 03                    je\t0x9a <noble_check_isa_profile_mask_x86+0x9a>",
+        "97: 31 c0                    xorl\t%eax, %eax",
+        "99: c3                       retq",
+        "9a: b8 01 00 00 00           movl\t$0x1, %eax",
+        "9f: c3                       retq"
+      ]
+    },
+    "noble_check_env_x86": {
+      "bytes": 225,
+      "hex": "5331c031c90fa24189c04531c94531d24531db4183f801722fb80100000031c90fa24189c94183f807720cb80700000031c90fa24189da41f7c100000008740831c90f01d04189c331c04489c9c1e91b83e10109c84489c9c1e91c83e101d1e109c84489d1c1e90583e101c1e10209c84489d1c1e90383e101c1e10309c84489d1c1e90883e101c1e10409c84489d1c1e91083e101c1e10509c84489d1c1e91e83e101c1e10609c84489d983e10683f90675050d800000004489d981e1e600000081f9e600000075050d000100004821f84839f8740431c05bc3b8010000005bc3",
+      "sha256": "159fbd89ca0f70167156c03e17412241fcd28a36e75e83fe664b681753577a2d",
+      "lean_llvm_match": true,
+      "stack_bytes": 8,
+      "rbx_saved_across_cpuid": true,
+      "xgetbv_guarded_by_osxsave": true,
+      "relocations": 0,
+      "rodata_bytes": 0,
+      "llvm_mc_disassembly_count": 79,
+      "disassembly": [
+        "00: 53                       pushq\t%rbx",
+        "01: 31 c0                    xorl\t%eax, %eax",
+        "03: 31 c9                    xorl\t%ecx, %ecx",
+        "05: 0f a2                    cpuid",
+        "07: 41 89 c0                 movl\t%eax, %r8d",
+        "0a: 45 31 c9                 xorl\t%r9d, %r9d",
+        "0d: 45 31 d2                 xorl\t%r10d, %r10d",
+        "10: 45 31 db                 xorl\t%r11d, %r11d",
+        "13: 41 83 f8 01              cmpl\t$0x1, %r8d",
+        "17: 72 2f                    jb\t0x48 <noble_check_env_x86+0x48>",
+        "19: b8 01 00 00 00           movl\t$0x1, %eax",
+        "1e: 31 c9                    xorl\t%ecx, %ecx",
+        "20: 0f a2                    cpuid",
+        "22: 41 89 c9                 movl\t%ecx, %r9d",
+        "25: 41 83 f8 07              cmpl\t$0x7, %r8d",
+        "29: 72 0c                    jb\t0x37 <noble_check_env_x86+0x37>",
+        "2b: b8 07 00 00 00           movl\t$0x7, %eax",
+        "30: 31 c9                    xorl\t%ecx, %ecx",
+        "32: 0f a2                    cpuid",
+        "34: 41 89 da                 movl\t%ebx, %r10d",
+        "37: 41 f7 c1 00 00 00 08     testl\t$0x8000000, %r9d        # imm = 0x8000000",
+        "3e: 74 08                    je\t0x48 <noble_check_env_x86+0x48>",
+        "40: 31 c9                    xorl\t%ecx, %ecx",
+        "42: 0f 01 d0                 xgetbv",
+        "45: 41 89 c3                 movl\t%eax, %r11d",
+        "48: 31 c0                    xorl\t%eax, %eax",
+        "4a: 44 89 c9                 movl\t%r9d, %ecx",
+        "4d: c1 e9 1b                 shrl\t$0x1b, %ecx",
+        "50: 83 e1 01                 andl\t$0x1, %ecx",
+        "53: 09 c8                    orl\t%ecx, %eax",
+        "55: 44 89 c9                 movl\t%r9d, %ecx",
+        "58: c1 e9 1c                 shrl\t$0x1c, %ecx",
+        "5b: 83 e1 01                 andl\t$0x1, %ecx",
+        "5e: d1 e1                    shll\t%ecx",
+        "60: 09 c8                    orl\t%ecx, %eax",
+        "62: 44 89 d1                 movl\t%r10d, %ecx",
+        "65: c1 e9 05                 shrl\t$0x5, %ecx",
+        "68: 83 e1 01                 andl\t$0x1, %ecx",
+        "6b: c1 e1 02                 shll\t$0x2, %ecx",
+        "6e: 09 c8                    orl\t%ecx, %eax",
+        "70: 44 89 d1                 movl\t%r10d, %ecx",
+        "73: c1 e9 03                 shrl\t$0x3, %ecx",
+        "76: 83 e1 01                 andl\t$0x1, %ecx",
+        "79: c1 e1 03                 shll\t$0x3, %ecx",
+        "7c: 09 c8                    orl\t%ecx, %eax",
+        "7e: 44 89 d1                 movl\t%r10d, %ecx",
+        "81: c1 e9 08                 shrl\t$0x8, %ecx",
+        "84: 83 e1 01                 andl\t$0x1, %ecx",
+        "87: c1 e1 04                 shll\t$0x4, %ecx",
+        "8a: 09 c8                    orl\t%ecx, %eax",
+        "8c: 44 89 d1                 movl\t%r10d, %ecx",
+        "8f: c1 e9 10                 shrl\t$0x10, %ecx",
+        "92: 83 e1 01                 andl\t$0x1, %ecx",
+        "95: c1 e1 05                 shll\t$0x5, %ecx",
+        "98: 09 c8                    orl\t%ecx, %eax",
+        "9a: 44 89 d1                 movl\t%r10d, %ecx",
+        "9d: c1 e9 1e                 shrl\t$0x1e, %ecx",
+        "a0: 83 e1 01                 andl\t$0x1, %ecx",
+        "a3: c1 e1 06                 shll\t$0x6, %ecx",
+        "a6: 09 c8                    orl\t%ecx, %eax",
+        "a8: 44 89 d9                 movl\t%r11d, %ecx",
+        "ab: 83 e1 06                 andl\t$0x6, %ecx",
+        "ae: 83 f9 06                 cmpl\t$0x6, %ecx",
+        "b1: 75 05                    jne\t0xb8 <noble_check_env_x86+0xb8>",
+        "b3: 0d 80 00 00 00           orl\t$0x80, %eax",
+        "b8: 44 89 d9                 movl\t%r11d, %ecx",
+        "bb: 81 e1 e6 00 00 00        andl\t$0xe6, %ecx",
+        "c1: 81 f9 e6 00 00 00        cmpl\t$0xe6, %ecx",
+        "c7: 75 05                    jne\t0xce <noble_check_env_x86+0xce>",
+        "c9: 0d 00 01 00 00           orl\t$0x100, %eax            # imm = 0x100",
+        "ce: 48 21 f8                 andq\t%rdi, %rax",
+        "d1: 48 39 f8                 cmpq\t%rdi, %rax",
+        "d4: 74 04                    je\t0xda <noble_check_env_x86+0xda>",
+        "d6: 31 c0                    xorl\t%eax, %eax",
+        "d8: 5b                       popq\t%rbx",
+        "d9: c3                       retq",
+        "da: b8 01 00 00 00           movl\t$0x1, %eax",
+        "df: 5b                       popq\t%rbx",
+        "e0: c3                       retq"
+      ]
+    }
+  },
+  "silicon_verification": {
+    "wx_code_mapping": "mmap(3*4KB) -> lo PROT_NONE + center RW(0xCC fill -> memcpy -> mprotect RX) + hi PROT_NONE",
+    "abi_checked_regs": [
+      "rbx",
+      "rbp",
+      "r12",
+      "r13",
+      "r14",
+      "r15",
+      "rsp"
+    ],
+    "host_max_basic_leaf": 16,
+    "host_leaf1_ecx_hex": "0x7ed8320b",
+    "host_leaf7_ebx_hex": "0xf1bf97ab",
+    "host_xcr0_lo_hex": "0x000002e7",
+    "live_check_env_baseline": 1,
+    "live_check_env_avx2": 1,
+    "live_check_env_avx512": 1,
+    "live_check_env_unknown_high_bit": 0,
+    "live_env_checks": 571,
+    "pure_mask_fuzz_checks": 11600,
+    "total_silicon_checks": 12171,
+    "xcr0_disabled_adversarial_rejects": 9,
+    "mismatches": 0,
+    "abi_clobbers": 0,
+    "sigsegv_count": 0,
+    "bench_iters": 100000,
+    "bench_acc": 100000,
+    "ns_per_check_env_call": 112.11
+  }
+}

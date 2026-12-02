@@ -88,6 +88,10 @@ async function main() {
     htmlSrc.includes('Runtime-Tested Pure Noble (Browser WASM)'),
     'index.html missing runtime-tested WASM trust badge',
   );
+  assert(
+    htmlSrc.includes('T1_NATIVE_BYTES') && htmlSrc.includes('T2_PORTABLE_BYTECODE'),
+    'index.html missing honest T1_NATIVE_BYTES / T2_PORTABLE_BYTECODE tier badges',
+  );
   const expectedLinks = [
     '../../index.html',
     '../../pure-noble-mvp/index.html',
@@ -109,7 +113,7 @@ async function main() {
     nav_links_verified: expectedLinks.length,
     honest_trust_badges_present: true,
   });
-  console.log('[PASS 1/5] Offline zero-CDN audit + honest trust badges + 5 nav links verified');
+  console.log('[PASS 1/6] Offline zero-CDN audit + honest T1/T2 trust badges + 5 nav links verified');
 
   // -------------------------------------------------------------------------
   // 2. Real Repo Receipt Parity Check (Zero Fabricated Numbers)
@@ -160,7 +164,149 @@ async function main() {
     hw54_elf_bytes: BARE_METAL_SCORECARD.elfBytes,
   });
   console.log(
-    `[PASS 2/5] Real repo receipt parity verified (512B->64KB: 8.99s->17.27s, ~${NSSA15_SCALING_SUMMARY.slope512bTo64kbMsPerKb} ms/KB)`,
+    `[PASS 2/6] Real repo receipt parity verified (512B->64KB: 8.99s->17.27s, ~${NSSA15_SCALING_SUMMARY.slope512bTo64kbMsPerKb} ms/KB)`,
+  );
+
+  // -------------------------------------------------------------------------
+  // 2B. Newly Landed 7-Milestone Real Disk Receipt Parity Audit
+  // -------------------------------------------------------------------------
+  const milestoneReceiptPaths = {
+    nssa16: 'verification/gpu-lower/receipts/nssa16-contract-swap-receipt.json',
+    nssa3a: 'verification/gpu-lower/receipts/nssa3a-virtio-dma-receipt.json',
+    hw55: 'verification/gpu-lower/receipts/hw55-4kernel-unikernel-receipt.json',
+    nobleCore: 'tools/noble-core/receipts/noble-core-hourglass-receipt.json',
+    omniActors: 'verification/gpu-lower/receipts/omni-actors-receipt.json',
+    specDossier: 'tools/noble-spec-dossier/receipts/spec-dossier-receipt.json',
+    checkEnv: 'verification/gpu-lower/receipts/check-env-receipt.json',
+  };
+
+  const loadedMilestones = {};
+  const milestoneReceiptMeta = {};
+  for (const [key, rel] of Object.entries(milestoneReceiptPaths)) {
+    const abs = path.join(repoRoot, rel);
+    assert(fs.existsSync(abs), `Missing newly landed receipt on disk: ${rel}`);
+    loadedMilestones[key] = JSON.parse(fs.readFileSync(abs, 'utf8'));
+    milestoneReceiptMeta[key] = { path: rel, ...shaBlake3File(abs) };
+  }
+
+  // NSSA-1.6 parity
+  const r16 = loadedMilestones.nssa16;
+  assert(r16.status === 'PASS', 'nssa16 receipt status != PASS');
+  const sp64 = `${r16.zen5_silicon_verification.benchmark_65536b.speedup_avx2_over_base}×`;
+  assert(htmlSrc.includes(sp64), `index.html missing NSSA-1.6 speedup ${sp64}`);
+  assert(
+    htmlSrc.includes(r16.caller_invariance.caller_ssa_blake3.slice(0, 12)),
+    'index.html missing NSSA-1.6 caller_ssa_blake3 prefix',
+  );
+  assert(
+    htmlSrc.includes(r16.contract.contract_blake3.slice(0, 12)),
+    'index.html missing NSSA-1.6 contract_blake3 prefix',
+  );
+  assert(
+    htmlSrc.includes('E_PCC_CONTRACT_ISA_UNSUPPORTED'),
+    'index.html missing NSSA-1.6 InstallOK baseline rejection code',
+  );
+
+  // NSSA-3A parity
+  const r3a = loadedMilestones.nssa3a;
+  assert(r3a.status === 'PASS', 'nssa3a receipt status != PASS');
+  const mCycles = `${r3a.silicon_fuzz.million_cycles_per_sec.toFixed(2)}M cycles/s`;
+  const nsCycle = `${r3a.silicon_fuzz.ns_per_cycle.toFixed(2)} ns/cycle`;
+  assert(htmlSrc.includes(mCycles), `index.html missing NSSA-3A ${mCycles}`);
+  assert(htmlSrc.includes(nsCycle), `index.html missing NSSA-3A ${nsCycle}`);
+  assert(
+    htmlSrc.includes(r3a.silicon_fuzz.full_cycles.toLocaleString('en-US')),
+    'index.html missing NSSA-3A Zen 5 PROT_NONE full cycles',
+  );
+
+  // HW-55 parity
+  const r55 = loadedMilestones.hw55;
+  assert(r55.status === 'PASS', 'hw55 receipt status != PASS');
+  const hw55Req = `${(r55.live_cloud_hypervisor_4kernel.benchmark.set_pipe64.ops_per_sec / 1000).toFixed(1)}k req/s`;
+  const hw55P50 = `${r55.live_cloud_hypervisor_4kernel.benchmark.ping_single.p50_us} µs p50`;
+  assert(htmlSrc.includes(hw55Req), `index.html missing HW-55 ${hw55Req}`);
+  assert(htmlSrc.includes(hw55P50), `index.html missing HW-55 ${hw55P50}`);
+  assert(
+    r55.live_security_and_loadbearing_controls.in_guest_4slot_rx_blake3_tamper_controls.length === 4 &&
+      htmlSrc.includes('4/4 TAMPER HALTS'),
+    'index.html missing HW-55 4/4 slot tamper halts',
+  );
+
+  // Noble Core + T2 WASM parity
+  const rCore = loadedMilestones.nobleCore;
+  assert(rCore.verdict === 'PASS', 'noble-core receipt verdict != PASS');
+  const matchStr = `${rCore.lean_wasm_byte_crosscheck.functions_matched}/${rCore.lean_wasm_byte_crosscheck.total_functions}`;
+  const bunStr = `${rCore.live_bun_wasm_execution.total_differential_checks.toLocaleString('en-US')}/${rCore.live_bun_wasm_execution.total_differential_checks.toLocaleString('en-US')}`;
+  assert(htmlSrc.includes(`${matchStr} Match`), `index.html missing Noble Core ${matchStr}`);
+  assert(htmlSrc.includes(bunStr), `index.html missing Noble Core ${bunStr}`);
+  assert(
+    htmlSrc.includes(`${rCore.lean_kernel_verification.nanoda_ms} ms nanoda_bin`),
+    'index.html missing Noble Core nanoda_bin timing',
+  );
+
+  // NobleOmniActorsSem parity
+  const rOmni = loadedMilestones.omniActors;
+  assert(rOmni.status === 'PASS', 'omni-actors receipt status != PASS');
+  const omniThms = `${rOmni.proof_module.exported_theorem_count}/${rOmni.proof_module.exported_theorem_count} Theorems`;
+  assert(htmlSrc.includes(omniThms), `index.html missing NobleOmniActorsSem ${omniThms}`);
+  assert(
+    htmlSrc.includes(`${rOmni.formal_verification.nanoda_bin.wall_ms} ms nanoda_bin`),
+    'index.html missing NobleOmniActorsSem nanoda_bin timing',
+  );
+  assert(htmlSrc.includes('OnixResearch/inets'), 'index.html missing OnixResearch/inets bridge reference');
+
+  // 4-Layer Spec Dossier parity
+  const rSpec = loadedMilestones.specDossier;
+  assert(rSpec.status === 'PASS', 'spec-dossier receipt status != PASS');
+  assert(
+    htmlSrc.includes(`${rSpec.checks_passed}/${rSpec.checks_total} PASS`),
+    'index.html missing Spec Dossier 7/7 PASS',
+  );
+  assert(
+    htmlSrc.includes(`${rSpec.checks[4].killed_count}/${rSpec.checks[4].total_mutants} (100%) mutation kill rate`),
+    'index.html missing Spec Dossier 5/5 (100%) mutation kill rate',
+  );
+  assert(
+    htmlSrc.includes(`${Object.keys(rSpec.identity_layers.abi_ids).length} target fabrics`),
+    'index.html missing Spec Dossier 6 target fabrics',
+  );
+
+  // Verified check_env ISA Guard parity
+  const rEnv = loadedMilestones.checkEnv;
+  assert(rEnv.status === 'PASS', 'check-env receipt status != PASS');
+  const envThms = `${rEnv.proof_module.exported_theorem_count}/${rEnv.proof_module.exported_theorem_count} Theorems`;
+  const envChecks = `${rEnv.silicon_verification.total_silicon_checks.toLocaleString('en-US')} Zen 5 Checks`;
+  assert(htmlSrc.includes(envThms), `index.html missing check_env ${envThms}`);
+  assert(htmlSrc.includes(envChecks), `index.html missing check_env ${envChecks}`);
+  assert(
+    htmlSrc.includes(`${rEnv.kernels.noble_check_env_x86.bytes} B live`),
+    'index.html missing check_env 225 B live size',
+  );
+  assert(
+    htmlSrc.includes(rEnv.silicon_verification.host_xcr0_lo_hex),
+    'index.html missing check_env live Zen 5 XCR0 hex',
+  );
+  assert(
+    htmlSrc.includes('check_env_establishes_InstallOK'),
+    'index.html missing check_env_establishes_InstallOK theorem reference',
+  );
+
+  checks.push({
+    name: 'newly_landed_7_receipts_parity_and_tier_badges',
+    ok: true,
+    receipts_verified: Object.keys(milestoneReceiptPaths).length,
+    honest_tier_badges: ['T1_NATIVE_BYTES', 'T2_PORTABLE_BYTECODE', '4-LAYER CA IDENTITY'],
+    nssa16_speedup_64kb: r16.zen5_silicon_verification.benchmark_65536b.speedup_avx2_over_base,
+    nssa3a_million_cycles_per_sec: r3a.silicon_fuzz.million_cycles_per_sec,
+    hw55_set_pipe64_ops_per_sec: r55.live_cloud_hypervisor_4kernel.benchmark.set_pipe64.ops_per_sec,
+    noble_core_bun_checks: rCore.live_bun_wasm_execution.total_differential_checks,
+    omni_actors_theorems: rOmni.proof_module.exported_theorem_count,
+    spec_dossier_checks: `${rSpec.checks_passed}/${rSpec.checks_total}`,
+    check_env_theorems: rEnv.proof_module.exported_theorem_count,
+    check_env_silicon_checks: rEnv.silicon_verification.total_silicon_checks,
+  });
+  console.log(
+    `[PASS 3/6] Newly landed 7-milestone real disk receipt parity verified (NSSA-1.6 ${sp64}, NSSA-3A ${mCycles}, HW-55 ${hw55Req}, Core ${matchStr}, Omni ${omniThms}, Dossier 7/7, check_env ${envThms})`,
   );
 
   // -------------------------------------------------------------------------
@@ -233,7 +379,7 @@ async function main() {
     snake_us_per_frame: s.usPerFrame,
   });
   console.log(
-    `[PASS 3/5] 8/8 Live Pure-Noble WASM benchmarks PASS in ${liveBench.totalSuiteMs} ms ` +
+    `[PASS 4/6] 8/8 Live Pure-Noble WASM benchmarks PASS in ${liveBench.totalSuiteMs} ms ` +
       `(unikernel=${u.tcpPingReqPerSec.toLocaleString()} req/s, rwkv=${r.tokensPerSec.toLocaleString()} tok/s, snake=${s.theoreticalFps.toLocaleString()} FPS)`,
   );
 
@@ -254,7 +400,7 @@ async function main() {
     scaling_svg_bytes: textEncoder.encode(scalingSvg).byteLength,
     throughput_svg_bytes: textEncoder.encode(throughputSvg).byteLength,
   });
-  console.log('[PASS 4/5] Offline SVG linear-scaling & throughput charts verified');
+  console.log('[PASS 5/6] Offline SVG linear-scaling & throughput charts verified');
 
   // -------------------------------------------------------------------------
   // 5. `serve.mjs` HTTP 200 Serving + Live Over-HTTP Benchmark Check
@@ -315,7 +461,7 @@ async function main() {
       over_http_live_benchmarks_passed: `${httpBench.passedArtifacts}/${httpBench.totalArtifacts}`,
     });
     console.log(
-      `[PASS 5/5] serve.mjs HTTP 200 verified (${httpEndpoints.length} endpoints) + live over-HTTP 8/8 suite PASS`,
+      `[PASS 6/6] serve.mjs HTTP 200 verified (${httpEndpoints.length} endpoints) + live over-HTTP 8/8 suite PASS`,
     );
   } finally {
     server.stop(true);
@@ -340,6 +486,7 @@ async function main() {
       'dashboard.mjs': shaBlake3File(path.join(__dirname, 'dashboard.mjs')),
     },
     receipt_provenance: RECEIPT_PROVENANCE,
+    newly_landed_milestone_receipts: milestoneReceiptMeta,
     live_wasm_benchmarks: {
       total_artifacts: liveBench.totalArtifacts,
       passed_artifacts: liveBench.passedArtifacts,

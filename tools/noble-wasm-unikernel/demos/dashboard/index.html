@@ -806,6 +806,124 @@
       border-radius: 4px;
       border: 1px solid var(--border);
     }
+
+    /* ================= SECTION 4: NEW VERIFIED RECEIPT CARDS ================= */
+    .filter-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .filter-btn {
+      appearance: none;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--panel-soft);
+      color: var(--text-soft);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 6px;
+      transition: border-color 0.15s, color 0.15s, background 0.15s;
+    }
+
+    .filter-btn:hover {
+      border-color: var(--accent);
+      color: #f8fafc;
+    }
+
+    .filter-btn.active {
+      border-color: rgba(52, 211, 153, 0.55);
+      background: var(--green-soft);
+      color: var(--green);
+    }
+
+    .milestones-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    @media (max-width: 980px) {
+      .milestones-grid { grid-template-columns: 1fr; }
+    }
+
+    .card.milestone-card[hidden] {
+      display: none;
+    }
+
+    .card.milestone-span2 {
+      grid-column: span 2;
+    }
+
+    @media (max-width: 980px) {
+      .card.milestone-span2 { grid-column: span 1; }
+    }
+
+    .badge-t1 {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: var(--green-soft);
+      border: 1px solid rgba(52, 211, 153, 0.5);
+      color: var(--green);
+      white-space: nowrap;
+    }
+
+    .badge-t2 {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: var(--amber-soft);
+      border: 1px solid rgba(251, 191, 36, 0.5);
+      color: var(--amber);
+      white-space: nowrap;
+    }
+
+    .badge-ca {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: var(--purple-soft);
+      border: 1px solid rgba(167, 139, 250, 0.5);
+      color: var(--purple);
+      white-space: nowrap;
+    }
+
+    .receipt-kpi-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .mini-svg-wrap {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #080d14;
+      border: 1px solid var(--border);
+    }
   </style>
 </head>
 <body>
@@ -858,6 +976,7 @@
       <div class="trust-card proved">
         <div class="trust-head">
           <span class="badge-proved">● Lean + nanoda_bin Formally Proved (x86_64)</span>
+          <span class="badge-t1">T1_NATIVE_BYTES</span>
           <span class="mono muted" style="font-size:11px;">0 sorryAx · 0 native bv_decide · 8 MB stack</span>
         </div>
         <p class="trust-desc">
@@ -872,13 +991,14 @@
       <div class="trust-card wasm">
         <div class="trust-head">
           <span class="badge-wasm">▲ Runtime-Tested Pure Noble (Browser WASM)</span>
-          <span class="mono muted" style="font-size:11px;">0 C · 0 Clang/LLVM · Live In-Tab Execution</span>
+          <span class="badge-t2">T2_PORTABLE_BYTECODE</span>
+          <span class="mono muted" style="font-size:11px;">0 C · 0 Clang/LLVM · Host JIT Outside Lean TCB</span>
         </div>
         <p class="trust-desc">
-          100% pure Noble SSA (<code>.nssa</code>) lowered directly to WebAssembly 1.0 by
-          <code>nssa-to-wasm.mjs</code> and validated live in this browser tab by deterministic conformance &amp;
-          differential checks. Clearly distinct from x86_64 PCC: the browser JS/WASM JIT runtime stays inside the
-          browser target's TCB.
+          100% pure Noble SSA (<code>.nssa</code>) &amp; <code>Noble Core</code> lowered directly to WebAssembly 1.0 by
+          <code>nssa-to-wasm.mjs</code> / <code>noble-core.mjs</code> (with <code>T2_PORTABLE_BYTECODE</code> Lean
+          bytecode validation on <code>NobleCoreWasmT2Sem</code>) and live in-tab differential execution. Clearly distinct
+          from <code>T1_NATIVE_BYTES</code>: the browser/Bun JS/WASM JIT runtime stays explicitly outside the Lean TCB.
         </p>
       </div>
     </section>
@@ -1152,12 +1272,304 @@
       </div>
     </section>
 
+    <!-- SECTION 4: NEWLY LANDED VERIFIED MILESTONE RECEIPTS (REAL COMMITTED DISK RECEIPTS) -->
+    <section id="verified-milestones-section" aria-label="Newly Landed Verified Milestone Receipts">
+      <div class="section-head">
+        <div class="section-title">
+          <span class="section-num">4</span>
+          <span>Verified Architecture, Silicon &amp; Multi-Tier Receipts (7 Committed Disk Receipts)</span>
+        </div>
+        <div class="filter-bar" role="group" aria-label="Filter receipts by honest verification tier">
+          <button type="button" class="filter-btn active" data-tier-filter="all">All (7)</button>
+          <button type="button" class="filter-btn" data-tier-filter="T1_NATIVE_BYTES">T1_NATIVE_BYTES (5)</button>
+          <button type="button" class="filter-btn" data-tier-filter="T2_PORTABLE_BYTECODE">T2_PORTABLE_BYTECODE (1)</button>
+          <button type="button" class="filter-btn" data-tier-filter="4LAYER_IDENTITY">4-Layer Identity (1)</button>
+        </div>
+      </div>
+
+      <div class="milestones-grid" id="verified-milestones-grid">
+        <!-- Milestone 1: NSSA-1.6 Contract Swap -->
+        <article class="card milestone-card" data-tier="T1_NATIVE_BYTES" id="card-nssa16">
+          <div class="card-top">
+            <div>
+              <div class="card-title">NSSA-1.6 · Verified Late-Binding Contract Swap</div>
+              <div class="card-subtitle">Zero-trust scalar → bitmask → AVX2 swap behind immutable <code>contract_blake3</code></div>
+            </div>
+            <span class="badge-t1">● T1_NATIVE_BYTES</span>
+          </div>
+
+          <div class="receipt-kpi-row">
+            <div>
+              <div class="hero-metric emerald">81.62×</div>
+              <div class="metric-sub">scalar → AVX2 speedup @ 64 KB (67.537 vs 0.827 GB/s · 80.05× @ 4 KB)</div>
+            </div>
+            <span class="badge-pass">6/6 NEG CONTROLS</span>
+          </div>
+
+          <!-- Offline inline SVG speedup visualization -->
+          <div class="mini-svg-wrap">
+            <svg viewBox="0 0 460 88" width="100%" role="img" aria-label="NSSA-1.6 64KB throughput comparison across three contract-equivalent implementations">
+              <text x="4" y="14" fill="#cbd5e1" font-size="10" font-family="ui-monospace, monospace">k1_base_scalar (101 B)</text>
+              <text x="456" y="14" text-anchor="end" fill="#94a3b8" font-size="10" font-family="ui-monospace, monospace">0.827 GB/s · 79,198 ns (1.00×)</text>
+              <rect x="4" y="18" width="452" height="7" rx="3.5" fill="#131c29" />
+              <rect x="4" y="18" width="6" height="7" rx="3.5" fill="#64748b" />
+
+              <text x="4" y="42" fill="#cbd5e1" font-size="10" font-family="ui-monospace, monospace">k1_fast_bitmask (69 B)</text>
+              <text x="456" y="42" text-anchor="end" fill="#38bdf8" font-size="10" font-family="ui-monospace, monospace">2.660 GB/s · 24,638 ns (3.21×)</text>
+              <rect x="4" y="46" width="452" height="7" rx="3.5" fill="#131c29" />
+              <rect x="4" y="46" width="18" height="7" rx="3.5" fill="#38bdf8" />
+
+              <text x="4" y="70" fill="#f8fafc" font-size="10" font-weight="700" font-family="ui-monospace, monospace">k1_avx2_lut (231 B)</text>
+              <text x="456" y="70" text-anchor="end" fill="#34d399" font-size="10" font-weight="700" font-family="ui-monospace, monospace">67.537 GB/s · 970.38 ns (81.62×)</text>
+              <rect x="4" y="74" width="452" height="7" rx="3.5" fill="#131c29" />
+              <rect x="4" y="74" width="452" height="7" rx="3.5" fill="#34d399" />
+            </svg>
+          </div>
+
+          <div class="meta-strip">
+            <span>caller_ssa_blake3: <b>ebc8ebb5fcc2…</b> (identical 3/3)</span>
+            <span>contract_blake3: <b>a3c3979e072b…</b></span>
+            <span>stack: <b>104 B</b></span>
+            <span>Zen 5 execs: <b>16,500</b> (0 err)</span>
+          </div>
+
+          <div class="checklist" style="font-size:10.5px;">
+            <div>✓ <b>InstallOK Baseline Guard:</b> <code>k1_avx2_lut</code> on baseline rejected via <code>E_PCC_CONTRACT_ISA_UNSUPPORTED</code></div>
+            <div>✓ <b>Pure Lean 4.35 + nanoda_bin 8 MB:</b> <code>X86_64ContractSwapSem</code> (<code>0 sorryAx</code>, <code>0</code> native axioms)</div>
+          </div>
+
+          <div class="card-footer">
+            <span class="muted">verification/gpu-lower/receipts/nssa16-contract-swap-receipt.json</span>
+            <span class="strong-green">PASS</span>
+          </div>
+        </article>
+
+        <!-- Milestone 2: NSSA-3A Adversarial VirtIO DMA -->
+        <article class="card milestone-card" data-tier="T1_NATIVE_BYTES" id="card-nssa3a">
+          <div class="card-top">
+            <div>
+              <div class="card-title">NSSA-3A · Adversarial VirtIO 1.0 Split-Ring DMA</div>
+              <div class="card-subtitle">Zero double-fetch <code>lfence</code> consume + <code>sfence</code> recycle hot path</div>
+            </div>
+            <span class="badge-t1">● T1_NATIVE_BYTES</span>
+          </div>
+
+          <div class="receipt-kpi-row">
+            <div>
+              <div class="hero-metric emerald">91.95M cycles/s</div>
+              <div class="metric-sub">10.88 ns/cycle (10.875 ns exact over 1,048,576 full consume+recycle cycles)</div>
+            </div>
+            <span class="badge-pass">6,515 PROT_NONE</span>
+          </div>
+
+          <div class="meta-strip">
+            <span>consume: <b>119 B</b> (<code>lfence</code>)</span>
+            <span>recycle: <b>84 B</b> (<code>sfence</code>)</span>
+            <span>kernel calls: <b>13,362</b></span>
+            <span>mismatches / clobbers: <b>0 / 0</b></span>
+          </div>
+
+          <div class="checklist" style="font-size:10.5px;">
+            <div>✓ <b>Adversarial DMA Safety:</b> <code>virtio_rx_full_cycle_ownership_conserved</code> + <code>u16</code> <code>65535→0</code> wraparound</div>
+            <div>✓ <b>Fail-Closed Refutations:</b> <code>double_fetch_buggy_refuted</code> &amp; <code>recycle_missing_sfence_refuted</code></div>
+            <div>✓ <b>Independent Kernels:</b> <code>nanoda_bin</code> 8 MB <b>22.80 s</b> (<code>3,831</code> decls) · <code>leanchecker-paranoid</code> PASS</div>
+          </div>
+
+          <div class="card-footer">
+            <span class="muted">verification/gpu-lower/receipts/nssa3a-virtio-dma-receipt.json</span>
+            <span class="strong-green">PASS</span>
+          </div>
+        </article>
+
+        <!-- Milestone 3: HW-55 4-Kernel Live Cloud Hypervisor PVH Unikernel -->
+        <article class="card milestone-card" data-tier="T1_NATIVE_BYTES" id="card-hw55">
+          <div class="card-top">
+            <div>
+              <div class="card-title">HW-55 · 4-Kernel Live Cloud Hypervisor PVH Unikernel</div>
+              <div class="card-subtitle">Ring-0 bare-metal VirtIO 1.0 modern MMIO with 4-slot verified RX page</div>
+            </div>
+            <span class="badge-t1">● T1_NATIVE_BYTES</span>
+          </div>
+
+          <div class="receipt-kpi-row">
+            <div>
+              <div class="hero-metric emerald">950.6k req/s</div>
+              <div class="metric-sub">12.44 µs p50 PING (11.62 µs min) · 883.6k GET P=64 · 26.39 ms cold boot</div>
+            </div>
+            <span class="badge-pass">4/4 TAMPER HALTS</span>
+          </div>
+
+          <div class="meta-strip">
+            <span>verified .text: <b>587 B</b> (4 slots)</span>
+            <span>ELF64: <b>80,776 B</b> (0 W^X)</span>
+            <span>HW: <b>CR0.WP=1 · EFER.NXE=1 · XCR0=0xe7</b></span>
+          </div>
+
+          <div class="checklist" style="font-size:10.5px;">
+            <div>✓ <b>4/4 Slot Tamper Halts:</b> <code>resp_index_lf_avx512</code> (191 B), <code>fnv1a_hash_u8</code> (47 B), <code>bytes_eq_avx512</code> (134 B), <code>rfc1071_cksum_u8</code> (215 B)</div>
+            <div>✓ <b>Dual Hypervisor Live 13/13:</b> Cloud Hypervisor 54.0 (<code>tap0</code>) + QEMU 11.1.2 KVM + 2/2 stub ablations FAIL</div>
+          </div>
+
+          <div class="card-footer">
+            <span class="muted">verification/gpu-lower/receipts/hw55-4kernel-unikernel-receipt.json</span>
+            <span class="strong-green">PASS</span>
+          </div>
+        </article>
+
+        <!-- Milestone 4: Noble Core + T2 WASM Validator -->
+        <article class="card milestone-card" data-tier="T2_PORTABLE_BYTECODE" id="card-noble-core">
+          <div class="card-top">
+            <div>
+              <div class="card-title">Noble Core Hourglass + T2 WASM Bytecode Validator</div>
+              <div class="card-subtitle">Structured rank-1 <code>Noble Core</code> → <code>Noble SSA</code> → certified WASM 1.0</div>
+            </div>
+            <span class="badge-t2">▲ T2_PORTABLE_BYTECODE</span>
+          </div>
+
+          <div class="receipt-kpi-row">
+            <div>
+              <div class="hero-metric" style="color:var(--amber);">13/13 Match</div>
+              <div class="metric-sub">3,500/3,500 live Bun checks (0 mismatches) · 313 ms nanoda_bin (8 MB)</div>
+            </div>
+            <span class="badge-pass">8/8 NEG CONTROLS</span>
+          </div>
+
+          <div class="meta-strip">
+            <span>CA-store warm hits: <b>4</b> (0 re-lowers / 0 re-proves)</span>
+            <span>OOM / stale-handle / reject: <b>544 / 601 / 750</b></span>
+            <span>decls: <b>2,791</b></span>
+          </div>
+
+          <div class="checklist" style="font-size:10.5px;">
+            <div>✓ <b>Honest T2 TCB Disclosure:</b> Lean + <code>nanoda_bin</code> certify Core→SSA &amp; WASM 1.0 bytecode; <b>host WASM JIT outside Lean TCB</b></div>
+            <div>✓ <b>Proofs:</b> <code>NobleCoreWasmT2Sem</code> (<code>elaborateCore_sound</code>, <code>always_oom_cheat_refuted</code>, <code>validateCoreToWasmT2_sound</code>)</div>
+          </div>
+
+          <div class="card-footer">
+            <span class="muted">tools/noble-core/receipts/noble-core-hourglass-receipt.json</span>
+            <span class="strong-green">PASS</span>
+          </div>
+        </article>
+
+        <!-- Milestone 5: NobleOmniActorsSem -->
+        <article class="card milestone-card" data-tier="T1_NATIVE_BYTES" id="card-omni-actors">
+          <div class="card-top">
+            <div>
+              <div class="card-title">NobleOmniActorsSem · Theories #4, #6 &amp; Interaction Nets</div>
+              <div class="card-subtitle">Omnisemantics + Linear Typestate Tokens + Linear Actors + Disjoint <code>par_for</code></div>
+            </div>
+            <span class="badge-t1">● T1_NATIVE_BYTES</span>
+          </div>
+
+          <div class="receipt-kpi-row">
+            <div>
+              <div class="hero-metric emerald">37/37 Theorems</div>
+              <div class="metric-sub">324.5 ms nanoda_bin (8 MB, 2,207 decls) · 48.29 s leanchecker-paranoid</div>
+            </div>
+            <span class="badge-pass">6/6 NEG CONTROLS</span>
+          </div>
+
+          <div class="meta-strip">
+            <span>Omnisemantics: <b>11</b></span>
+            <span>Linear Tokens: <b>8</b></span>
+            <span>Actors + Services: <b>8</b></span>
+            <span>par_for + inets bridge: <b>10</b></span>
+          </div>
+
+          <div class="checklist" style="font-size:10.5px;">
+            <div>✓ <b>OnixResearch/inets Bridge:</b> <code>inet_region_active_pair_confluent</code>, <code>inet_batch_schedule_confluent</code>, <code>dup_writable_region_refuted</code></div>
+            <div>✓ <b>Fail-Closed Refutations:</b> <code>use_after_send_refuted</code>, <code>use_after_close_refuted</code>, <code>overlapping_par_for_rejected</code>, <code>double_fetch_disallowed</code></div>
+          </div>
+
+          <div class="card-footer">
+            <span class="muted">verification/gpu-lower/receipts/omni-actors-receipt.json</span>
+            <span class="strong-green">PASS</span>
+          </div>
+        </article>
+
+        <!-- Milestone 6: 4-Layer Spec Dossier -->
+        <article class="card milestone-card" data-tier="4LAYER_IDENTITY" id="card-spec-dossier">
+          <div class="card-top">
+            <div>
+              <div class="card-title">4-Layer BLAKE3 Identity &amp; Dual-Spec Mutation Dossier</div>
+              <div class="card-subtitle"><code>spec_id</code> → <code>contract_id</code> → <code>abi_id</code> → <code>impl_cert</code> + 100% mutation kill gate</div>
+            </div>
+            <span class="badge-ca">◆ 4-LAYER CA IDENTITY</span>
+          </div>
+
+          <div class="receipt-kpi-row">
+            <div>
+              <div class="hero-metric purple">7/7 PASS</div>
+              <div class="metric-sub">5/5 (100%) mutation kill rate · 6 target fabrics · 1,519 dual-spec cases</div>
+            </div>
+            <span class="badge-pass">37 ms TOTAL</span>
+          </div>
+
+          <div class="meta-strip">
+            <span>spec_id: <b>661af4c39ad9…</b></span>
+            <span>contract_id: <b>3df449633471…</b></span>
+            <span>shrunk: <b>8199 → 140</b></span>
+            <span>subsumption dims: <b>10</b></span>
+          </div>
+
+          <div class="checklist" style="font-size:10.5px;">
+            <div>✓ <b>6 Multi-Fabric ABIs:</b> <code>x86_64_sysv</code>, <code>riscv64_inorder</code>, <code>fpga_rtl_axi4stream</code>, <code>wasm32_unknown</code>, <code>nvptx64_cuda</code>, <code>inet_region_linear</code></div>
+            <div>✓ <b>Fail-Closed Gates:</b> <code>E_SPEC_MUTANT_SURVIVED</code>, <code>E_SUBSUMPTION_VIOLATED</code>, <code>E_SPEC_WRITE_FORBIDDEN</code> (6/6 repair codes)</div>
+          </div>
+
+          <div class="card-footer">
+            <span class="muted">tools/noble-spec-dossier/receipts/spec-dossier-receipt.json</span>
+            <span class="strong-green">PASS</span>
+          </div>
+        </article>
+
+        <!-- Milestone 7: Verified check_env ISA Guard (Span-2 Featured Card) -->
+        <article class="card milestone-card milestone-span2" data-tier="T1_NATIVE_BYTES" id="card-check-env">
+          <div class="card-top">
+            <div>
+              <div class="card-title">Verified Boot/ISA &amp; XCR0 Guard (`X86_64CheckEnvSem.lean` · `check_env` → `InstallOK`)</div>
+              <div class="card-subtitle">Turns trusted x86_64 <code>cpuid</code> + <code>xgetbv</code> boot glue into a formally checked hardware eligibility precondition</div>
+            </div>
+            <span class="badge-t1">● T1_NATIVE_BYTES</span>
+          </div>
+
+          <div class="receipt-kpi-row">
+            <div>
+              <div class="hero-metric emerald">17/17 Theorems · 12,171 Zen 5 Checks</div>
+              <div class="metric-sub">225 B live <code>noble_check_env_x86</code> (112.11 ns/call) + 160 B pure mask · 0 mismatches · 0 ABI clobbers (`rbx` preserved across `cpuid`)</div>
+            </div>
+            <span class="badge-pass">3/3 NEG CONTROLS</span>
+          </div>
+
+          <div class="meta-strip">
+            <span>Zen 5 Live Hardware: <b>max_leaf=16 · XCR0=0x000002e7</b> → <b>baseline=1, avx2=1, avx512=1</b></span>
+            <span>nanoda_bin 8 MB: <b>25.34 s</b> (<code>2,907</code> decls)</span>
+            <span>leanchecker-paranoid: <b>51.40 s</b></span>
+            <span>LLVM 21.1.8 match: <b>100%</b></span>
+          </div>
+
+          <div class="checklist" style="font-size:10.5px;">
+            <div>✓ <b>Exact Hardware Biconditionals:</b> <code>check_env_avx2_sound</code> (<code>OSXSAVE ∧ AVX ∧ AVX2 ∧ XCR0&amp;0x6==0x6</code>), <code>check_env_avx512_sound</code> (<code>+BMI1/2 ∧ AVX512F/BW ∧ XCR0&amp;0xe6==0xe6</code>), <code>check_env_establishes_InstallOK</code></div>
+            <div>✓ <b>Fail-Closed Architectural Safety:</b> <code>check_env_fail_closed_when_xcr0_disabled</code> (returns <code>0</code> even if CPUID advertises AVX2/AVX-512), <code>check_env_xgetbv_never_without_osxsave</code> (prevents <code>#UD</code>), plus <code>neg_buggy_no_xcr0_check_refuted</code>, <code>neg_buggy_rbx_clobber_refuted</code>, <code>neg_buggy_unguarded_xgetbv_ud_refuted</code></div>
+          </div>
+
+          <div class="card-footer">
+            <span class="muted">verification/gpu-lower/receipts/check-env-receipt.json</span>
+            <span class="strong-green">PASS</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
     <!-- FOOTER -->
     <footer class="footer">
       <div>
         <strong>Noble Multi-Target Dashboard</strong> · 100% offline (<code>0</code> external URLs, <code>0</code> npm/CDN deps) ·
         Sources: <code>nssa15-scaling-perf-receipt.json</code>, <code>nssa15-pcc-linked-receipt.json</code>,
-        <code>hw54-loadbearing-virtio1-receipt.json</code>, <code>hw55{a,b,c}-*-receipt.json</code>
+        <code>nssa16-contract-swap-receipt.json</code>, <code>nssa3a-virtio-dma-receipt.json</code>,
+        <code>hw54-loadbearing-virtio1-receipt.json</code>, <code>hw55-4kernel-unikernel-receipt.json</code>,
+        <code>noble-core-hourglass-receipt.json</code>, <code>omni-actors-receipt.json</code>,
+        <code>spec-dossier-receipt.json</code>, <code>check-env-receipt.json</code>
       </div>
       <div style="display:flex;gap:12px;flex-wrap:wrap;">
         <a class="card-link" href="../../index.html">Studio</a>
@@ -1170,5 +1582,21 @@
   </main>
 
   <script type="module" src="./dashboard.mjs"></script>
+  <script>
+    (() => {
+      const buttons = document.querySelectorAll('[data-tier-filter]');
+      const cards = document.querySelectorAll('#verified-milestones-grid .milestone-card');
+      for (const btn of buttons) {
+        btn.addEventListener('click', () => {
+          const tier = btn.getAttribute('data-tier-filter') || 'all';
+          for (const b of buttons) b.classList.toggle('active', b === btn);
+          for (const card of cards) {
+            const match = tier === 'all' || card.getAttribute('data-tier') === tier;
+            card.hidden = !match;
+          }
+        });
+      }
+    })();
+  </script>
 </body>
 </html>
