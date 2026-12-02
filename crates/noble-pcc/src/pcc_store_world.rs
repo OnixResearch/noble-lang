@@ -63,6 +63,26 @@ pub const PCC_STORE_WORLD_STMT_DOMAIN: &str = "noble-pcc-store-world-stmt/v1";
 /// Domain tag for hashing the `X86_64StoreWorldSem` Lean source closure.
 pub const PCC_STORE_WORLD_SEMANTICS_DOMAIN: &str = "noble-pcc-store-world-semantics/v1";
 
+/// Compiled-in cryptographic BLAKE3 pin of the `X86_64StoreWorldSem` Lean 4.35 semantics source
+/// closure (`STORE_WORLD_LEAN_MODULES` under `verification/gpu-lower/proofs/`).
+///
+/// Update this single constant whenever any module in `STORE_WORLD_LEAN_MODULES` is updated on
+/// `main`. Any `--proof-dir` whose semantics closure hash disagrees is rejected fail-closed with
+/// `E_PCC_SEMANTICS_PIN_MISMATCH` unless `--allow-unpinned-semantics` is explicitly passed (which
+/// marks `trust_model = "unpinned-dev"`).
+pub const PINNED_STORE_WORLD_SEMANTICS_BLAKE3: &str =
+    "59d661f2b1f9bbadf10232e58d77cb2610914c12373e8e1121e539a8c631b5c2";
+
+/// Schema tag for the base `.olean` cache sidecar manifest written by `ensure_store_world_oleans`.
+pub const STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA: &str = "noble-pcc-storeworld-base-oleans/v1";
+
+/// Filename of the cryptographic sidecar manifest stored inside the StoreWorld base `.olean` cache dir.
+pub const STORE_WORLD_BASE_OLEANS_MANIFEST_FILENAME: &str = "base-oleans-manifest.json";
+
+/// Domain tag for authenticating `StoreWorldBaseOleansManifest`.
+pub const STORE_WORLD_BASE_OLEANS_MANIFEST_DOMAIN: &str =
+    "noble-pcc-storeworld-base-oleans-manifest/v1";
+
 /// Strict 8 MB stack size enforced for `nanoda_bin` (`AGENTS.md §5.1`).
 pub const STORE_WORLD_NANODA_STACK_BYTES: u64 = 8_388_608;
 
@@ -695,19 +715,20 @@ pub fn render_store_world_pcc_lean_module(
          \x20\x20(hpre : SWEntryPreSat {entry_pre_ident} init writable) :\n\
          \x20\x20let linkTable := swLinkedCallees.map LinkedCallee.toLinkEntry\n\
          \x20\x20let spec := evalStoreWorldProg {prog_ident} linkTable init.rdi init.rsi init.rdx init.rcx init.mem0\n\
-         \x20\x20∃ (steps : Nat) (post : CallLinkState),\n\
-         \x20\x20\x20\x20ExecStoreWorldLinked swLinkedImageChunks.flatten swLinkedCallees steps\n\
-         \x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit) post ∧\n\
-         \x20\x20\x20\x20steps ≤ swStepBound {prog_ident} linkTable init ∧\n\
-         \x20\x20\x20\x20post.halted = true ∧\n\
-         \x20\x20\x20\x20post.rax = spec.1 ∧\n\
-         \x20\x20\x20\x20(∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧\n\
-         \x20\x20\x20\x20memFramePreserved init.mem0 post.mem writable ∧\n\
-         \x20\x20\x20\x20post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧\n\
-         \x20\x20\x20\x20post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧\n\
-         \x20\x20\x20\x20post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧\n\
-         \x20\x20\x20\x20post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧\n\
-         \x20\x20\x20\x20post.maxStackUsed ≤ {static_stack} := by\n\
+         \x20\x20∀ (havoc : Nat → CallerSavedHavoc),\n\
+         \x20\x20\x20\x20∃ (steps : Nat) (post : CallLinkState),\n\
+         \x20\x20\x20\x20\x20\x20ExecStoreWorldLinked swLinkedImageChunks.flatten swLinkedCallees havoc steps\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit) post ∧\n\
+         \x20\x20\x20\x20\x20\x20steps ≤ swStepBound {prog_ident} linkTable init ∧\n\
+         \x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+         \x20\x20\x20\x20\x20\x20post.rax = spec.1 ∧\n\
+         \x20\x20\x20\x20\x20\x20(∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧\n\
+         \x20\x20\x20\x20\x20\x20memFramePreserved init.mem0 post.mem writable ∧\n\
+         \x20\x20\x20\x20\x20\x20post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧\n\
+         \x20\x20\x20\x20\x20\x20post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧\n\
+         \x20\x20\x20\x20\x20\x20post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧\n\
+         \x20\x20\x20\x20\x20\x20post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧\n\
+         \x20\x20\x20\x20\x20\x20post.maxStackUsed ≤ {static_stack} := by\n\
          \x20\x20have hstack' : swStaticStackBound {prog_ident} (swLinkedCallees.map LinkedCallee.toLinkEntry) ≤ stackLimit := by\n\
          \x20\x20\x20\x20rw [sw_static_stack_bound]; exact hstack\n\
          \x20\x20have hsafe := checkStoreWorldSafe_sound {prog_ident} (swLinkedCallees.map LinkedCallee.toLinkEntry) {entry_pre_ident}\n\
@@ -863,12 +884,248 @@ fn run_cmd_timeout(
     })
 }
 
+/// Cryptographic sidecar manifest (`base-oleans-manifest.json`) authenticating every base
+/// `STORE_WORLD_LEAN_MODULES` `.olean` in a cache directory against `semantics_blake3` and
+/// `lean_binary_sha256`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreWorldBaseOleansManifest {
+    pub schema: String,
+    pub semantics_blake3: String,
+    pub lean_binary_sha256: String,
+    pub modules: BTreeMap<String, String>,
+    pub manifest_blake3: String,
+}
+
+/// Compute canonical domain-separated BLAKE3 over `StoreWorldBaseOleansManifest` fields.
+pub fn compute_store_world_base_oleans_manifest_blake3(
+    semantics_blake3: &str,
+    lean_binary_sha256: &str,
+    modules: &BTreeMap<String, String>,
+) -> String {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(semantics_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(lean_binary_sha256.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&(modules.len() as u64).to_le_bytes());
+    for (k, v) in modules {
+        buf.extend_from_slice(k.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(v.as_bytes());
+        buf.push(0);
+    }
+    blake3_domain(STORE_WORLD_BASE_OLEANS_MANIFEST_DOMAIN, &buf)
+}
+
+/// Verify compiled-in `PINNED_STORE_WORLD_SEMANTICS_BLAKE3` (and optional `--expected-source-closure`).
+///
+/// Rejects any `--proof-dir` whose semantics closure hash disagrees fail-closed with
+/// `E_PCC_SEMANTICS_PIN_MISMATCH` unless `trust.allow_unpinned_semantics == true`.
+/// Returns `Ok(true)` when `semantics_blake3 == PINNED_STORE_WORLD_SEMANTICS_BLAKE3`, or
+/// `Ok(false)` when explicitly opted into `--allow-unpinned-semantics` on a non-pinned closure.
+pub fn verify_store_world_semantics_pin(
+    semantics_blake3: &str,
+    trust: &LeanTrustOptions,
+) -> Result<bool, PccElfError> {
+    if let Some(ref explicit) = trust.expected_source_closure {
+        let norm = explicit.trim().to_ascii_lowercase();
+        if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(PccElfError::new(
+                "E_PCC_SEMANTICS_PIN_MISMATCH",
+                format!("invalid --expected-source-closure digest `{explicit}` (expected 64 hex chars)"),
+            ));
+        }
+        if semantics_blake3 != norm {
+            return Err(PccElfError::new(
+                "E_PCC_SEMANTICS_PIN_MISMATCH",
+                format!(
+                    "proof-dir semantics_blake3 ({semantics_blake3}) disagrees with --expected-source-closure ({norm})"
+                ),
+            ));
+        }
+    }
+
+    let matches_pin = semantics_blake3 == PINNED_STORE_WORLD_SEMANTICS_BLAKE3;
+    if !matches_pin && !trust.allow_unpinned_semantics {
+        return Err(PccElfError::new(
+            "E_PCC_SEMANTICS_PIN_MISMATCH",
+            format!(
+                "proof-dir semantics_blake3 ({semantics_blake3}) disagrees with compiled-in PINNED_STORE_WORLD_SEMANTICS_BLAKE3 ({PINNED_STORE_WORLD_SEMANTICS_BLAKE3}); pass --allow-unpinned-semantics only for unpinned-dev runs"
+            ),
+        ));
+    }
+    Ok(matches_pin)
+}
+
+/// Compute honest `trust_model` label for `VerifyStoreWorldPccReceipt`, unified with `pcc_linked.rs`.
+pub fn compute_store_world_trust_model(
+    independent_kernel: bool,
+    semantics_pinned: bool,
+    allow_unpinned_semantics: bool,
+    allow_unpinned_lean: bool,
+) -> String {
+    if !semantics_pinned || allow_unpinned_semantics || allow_unpinned_lean {
+        "unpinned-dev".to_string()
+    } else if independent_kernel {
+        "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
+    } else {
+        "lean4.35-only".to_string()
+    }
+}
+
+fn check_store_world_pinned_olean_expectations(
+    mod_name: &str,
+    actual_hash: &str,
+    trust: &LeanTrustOptions,
+) -> Result<(), PccElfError> {
+    let has_pins = !trust.expected_olean_blake3.is_empty();
+    if trust.require_pinned_oleans && !has_pins {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+            "pinned .olean verification required (--require-pinned-oleans), but no --expected-olean-blake3 pins were supplied",
+        ));
+    }
+    if has_pins {
+        let Some(expected_hash) = trust.expected_olean_blake3.get(mod_name) else {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+                format!("expected_olean_blake3 pin table missing module `{mod_name}`"),
+            ));
+        };
+        if actual_hash != expected_hash {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+                format!(
+                    "module `{mod_name}.olean` BLAKE3 ({actual_hash}) disagrees with pinned expected BLAKE3 ({expected_hash})"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verify `base-oleans-manifest.json` and EVERY base `.olean` file in `olean_dir` fail-closed.
+///
+/// Rejects bare `.olean`s, symlinked `.olean`/manifest files, corrupt JSON, mismatched
+/// `semantics_blake3` / `lean_binary_sha256` / `manifest_blake3`, or any byte mismatch with
+/// `E_PCC_OLEAN_CACHE_TAMPERED` (and enforces `trust.expected_olean_blake3` /
+/// `trust.require_pinned_oleans` with `E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED`).
+pub fn verify_store_world_base_oleans_manifest(
+    olean_dir: &Path,
+    expected_semantics_blake3: &str,
+    expected_lean_binary_sha256: &str,
+    trust: &LeanTrustOptions,
+) -> Result<StoreWorldBaseOleansManifest, PccElfError> {
+    let manifest_path = olean_dir.join(STORE_WORLD_BASE_OLEANS_MANIFEST_FILENAME);
+    let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!(
+                "missing cryptographic base `.olean` manifest {} (refusing bare/unmanifested `.olean` files)",
+                manifest_path.display()
+            ),
+        )
+    })?;
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.is_file() {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!(
+                "base `.olean` manifest {} must be a regular non-symlink file",
+                manifest_path.display()
+            ),
+        ));
+    }
+
+    let raw = fs::read_to_string(&manifest_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!("failed reading base `.olean` manifest {}: {e}", manifest_path.display()),
+        )
+    })?;
+    let manifest: StoreWorldBaseOleansManifest = serde_json::from_str(&raw).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!("malformed base `.olean` manifest {}: {e}", manifest_path.display()),
+        )
+    })?;
+
+    let expected_manifest_hash = compute_store_world_base_oleans_manifest_blake3(
+        &manifest.semantics_blake3,
+        &manifest.lean_binary_sha256,
+        &manifest.modules,
+    );
+    if manifest.schema != STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA
+        || manifest.semantics_blake3 != expected_semantics_blake3
+        || manifest.lean_binary_sha256 != expected_lean_binary_sha256
+        || manifest.manifest_blake3 != expected_manifest_hash
+        || manifest.modules.len() != STORE_WORLD_LEAN_MODULES.len()
+    {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!(
+                "base `.olean` manifest at {} failed semantics_blake3/lean_binary_sha256/integrity check (expected semantics={}, manifest semantics={})",
+                manifest_path.display(),
+                expected_semantics_blake3,
+                manifest.semantics_blake3
+            ),
+        ));
+    }
+
+    for &mod_name in STORE_WORLD_LEAN_MODULES {
+        let Some(recorded_hash) = manifest.modules.get(mod_name) else {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("base `.olean` manifest missing module `{mod_name}`"),
+            ));
+        };
+        let olean_path = olean_dir.join(format!("{mod_name}.olean"));
+        let meta = fs::symlink_metadata(&olean_path).map_err(|_| {
+            PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("base `.olean` cache missing `{mod_name}.olean` listed in manifest"),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!(
+                    "base `.olean` {} must be a regular non-symlink file",
+                    olean_path.display()
+                ),
+            ));
+        }
+        let bytes = fs::read(&olean_path).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("failed reading `{}`: {e}", olean_path.display()),
+            )
+        })?;
+        let actual_hash = blake3::hash(&bytes).to_hex().to_string();
+        if actual_hash != *recorded_hash {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!(
+                    "tampered base `.olean` `{mod_name}.olean`: manifest expected {recorded_hash}, actual BLAKE3 is {actual_hash}"
+                ),
+            ));
+        }
+        check_store_world_pinned_olean_expectations(mod_name, &actual_hash, trust)?;
+    }
+
+    Ok(manifest)
+}
+
 fn ensure_store_world_oleans(
     proof_dir: &Path,
     lean_bin: &Path,
+    lean_binary_sha256: &str,
     semantics_blake3: &str,
     explicit_olean_dir: Option<&Path>,
     sandbox: &StoreWorldSandbox,
+    trust: &LeanTrustOptions,
 ) -> Result<PathBuf, PccElfError> {
     let olean_dir = match explicit_olean_dir {
         Some(p) => {
@@ -882,7 +1139,8 @@ fn ensure_store_world_oleans(
         }
         None => {
             let root = resolve_private_olean_cache_root()?;
-            let dir = root.join(format!("storeworld_{}", &semantics_blake3[..16]));
+            let lean_tag = &lean_binary_sha256[..lean_binary_sha256.len().min(12)];
+            let dir = root.join(format!("storeworld_v2_{}_{lean_tag}", &semantics_blake3[..16]));
             fs::create_dir_all(&dir).map_err(|e| {
                 PccElfError::new(
                     "E_PCC_TEMP_IO",
@@ -894,19 +1152,28 @@ fn ensure_store_world_oleans(
         }
     };
 
+    let manifest_path = olean_dir.join(STORE_WORLD_BASE_OLEANS_MANIFEST_FILENAME);
+    let has_any_existing_olean = STORE_WORLD_LEAN_MODULES
+        .iter()
+        .any(|m| fs::symlink_metadata(olean_dir.join(format!("{m}.olean"))).is_ok());
+
+    if fs::symlink_metadata(&manifest_path).is_ok() || has_any_existing_olean {
+        // NEVER blindly trust bare or mtime-based `.olean` files: authenticate every module against
+        // `base-oleans-manifest.json` + `semantics_blake3` + `lean_binary_sha256` (+ optional pins)!
+        verify_store_world_base_oleans_manifest(
+            &olean_dir,
+            semantics_blake3,
+            lean_binary_sha256,
+            trust,
+        )?;
+        return Ok(olean_dir);
+    }
+
+    // Fresh empty directory: build all base `.olean`s cleanly and write authenticated sidecar manifest.
+    let mut modules: BTreeMap<String, String> = BTreeMap::new();
     for &mod_name in STORE_WORLD_LEAN_MODULES {
         let src_path = proof_dir.join(format!("{mod_name}.lean"));
         let olean_path = olean_dir.join(format!("{mod_name}.olean"));
-        let up_to_date = match (fs::metadata(&src_path), fs::metadata(&olean_path)) {
-            (Ok(sm), Ok(om)) => match (sm.modified(), om.modified()) {
-                (Ok(st), Ok(ot)) => st <= ot,
-                _ => false,
-            },
-            _ => false,
-        };
-        if up_to_date {
-            continue;
-        }
         let tmp_olean = olean_dir.join(format!(
             ".{mod_name}.olean.tmp.{}.{}",
             std::process::id(),
@@ -946,6 +1213,19 @@ fn ensure_store_world_oleans(
                 Some(format!("{}\n{}", out.stdout, out.stderr)),
             ));
         }
+        let compiled_bytes = fs::read(&tmp_olean).map_err(|e| {
+            let _ = fs::remove_file(&tmp_olean);
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed reading compiled `{mod_name}.olean`: {e}"),
+            )
+        })?;
+        let actual_hash = blake3::hash(&compiled_bytes).to_hex().to_string();
+        if let Err(err) = check_store_world_pinned_olean_expectations(mod_name, &actual_hash, trust)
+        {
+            let _ = fs::remove_file(&tmp_olean);
+            return Err(err);
+        }
         fs::rename(&tmp_olean, &olean_path).map_err(|e| {
             let _ = fs::remove_file(&tmp_olean);
             PccElfError::new(
@@ -953,7 +1233,45 @@ fn ensure_store_world_oleans(
                 format!("failed moving `{mod_name}.olean` into place: {e}"),
             )
         })?;
+        modules.insert(mod_name.to_string(), actual_hash);
     }
+
+    let manifest_blake3 = compute_store_world_base_oleans_manifest_blake3(
+        semantics_blake3,
+        lean_binary_sha256,
+        &modules,
+    );
+    let manifest = StoreWorldBaseOleansManifest {
+        schema: STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA.to_string(),
+        semantics_blake3: semantics_blake3.to_string(),
+        lean_binary_sha256: lean_binary_sha256.to_string(),
+        modules,
+        manifest_blake3,
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed serializing base olean manifest: {e}"),
+        )
+    })?;
+    let tmp_manifest = olean_dir.join(format!(
+        ".{STORE_WORLD_BASE_OLEANS_MANIFEST_FILENAME}.tmp.{}.{}",
+        std::process::id(),
+        STORE_WORLD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&tmp_manifest, format!("{manifest_json}\n")).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed writing base olean manifest tmp: {e}"),
+        )
+    })?;
+    fs::rename(&tmp_manifest, &manifest_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_manifest);
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed renaming base olean manifest into place: {e}"),
+        )
+    })?;
 
     Ok(olean_dir)
 }
@@ -1346,15 +1664,18 @@ pub fn run_verify_store_world_pcc(
     )?;
     let stmt_blake3 = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_src.as_bytes());
     let semantics_blake3 = compute_store_world_semantics_blake3(&args.proof_dir)?;
+    let semantics_pinned = verify_store_world_semantics_pin(&semantics_blake3, &args.trust)?;
 
     let verified_toolchain = resolve_and_verify_lean_toolchain(&args.lean_bin, &args.trust)?;
     let sandbox = StoreWorldSandbox::create(args.program.canonical_name())?;
     let olean_dir = ensure_store_world_oleans(
         &args.proof_dir,
         &verified_toolchain.lean_bin,
+        &verified_toolchain.lean_binary_sha256,
         &semantics_blake3,
         args.olean_dir.as_deref(),
         &sandbox,
+        &args.trust,
     )?;
 
     let mod_name = "StoreWorldPccVerify";
@@ -1422,18 +1743,19 @@ pub fn run_verify_store_world_pcc(
         None
     };
 
-    let trust_model = if independent_kernel_recheck.is_some() {
-        "lean4.35+nanoda_bin-8mb+leanchecker-paranoid-fresh".to_string()
-    } else {
-        "lean4.35-only".to_string()
-    };
+    let trust_model = compute_store_world_trust_model(
+        independent_kernel_recheck.is_some(),
+        semantics_pinned,
+        args.trust.allow_unpinned_semantics,
+        args.trust.allow_unpinned_lean,
+    );
 
     let linked_text_blake3 = hash_pcc_text_bytes(linked_image_bytes);
     let raw_linked_text_blake3 = blake3::hash(linked_image_bytes).to_hex().to_string();
 
     Ok(VerifyStoreWorldPccReceipt {
         schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
-        status: "ok".to_string(),
+        status: "verified".to_string(),
         verified: true,
         trust_model,
         program: args.program.canonical_name().to_string(),
@@ -1508,7 +1830,253 @@ mod tests {
         .expect("render");
         assert!(src.contains("validateStoreWorldLinked_sound"));
         assert!(src.contains("checkStoreWorldSafe_sound"));
+        assert!(src.contains("∀ (havoc : Nat → CallerSavedHavoc)"));
+        assert!(src.contains("ExecStoreWorldLinked swLinkedImageChunks.flatten swLinkedCallees havoc steps"));
         assert!(src.contains("#print axioms sw_store_world_pcc_sound"));
         assert!(src.contains("0x53, 0xc3"));
+    }
+
+    #[test]
+    fn pinned_store_world_semantics_blake3_matches_head_and_rejects_mismatch_fail_closed() {
+        let proof_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../verification/gpu-lower/proofs");
+        let computed = compute_store_world_semantics_blake3(&proof_dir)
+            .expect("compute store-world semantics closure");
+        assert_eq!(
+            computed, PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+            "PINNED_STORE_WORLD_SEMANTICS_BLAKE3 must match HEAD verification/gpu-lower/proofs/"
+        );
+
+        let strict = LeanTrustOptions::default();
+        assert!(verify_store_world_semantics_pin(&computed, &strict).expect("pinned passes"));
+
+        let fake_sem = blake3::hash(b"tampered-store-world-lean-semantics")
+            .to_hex()
+            .to_string();
+        let err = verify_store_world_semantics_pin(&fake_sem, &strict)
+            .expect_err("must reject unpinned/mismatched semantics closure");
+        assert_eq!(err.code, "E_PCC_SEMANTICS_PIN_MISMATCH");
+
+        let dev_opt = LeanTrustOptions {
+            allow_unpinned_semantics: true,
+            ..LeanTrustOptions::default()
+        };
+        let pinned = verify_store_world_semantics_pin(&fake_sem, &dev_opt)
+            .expect("explicit --allow-unpinned-semantics opts into dev mode");
+        assert!(!pinned);
+        assert_eq!(
+            compute_store_world_trust_model(true, pinned, dev_opt.allow_unpinned_semantics, false),
+            "unpinned-dev"
+        );
+    }
+
+    #[test]
+    fn store_world_trust_model_is_honest_and_unified_with_linked() {
+        assert_eq!(
+            compute_store_world_trust_model(false, true, false, false),
+            "lean4.35-only"
+        );
+        assert!(
+            !compute_store_world_trust_model(false, true, false, false).contains("nanoda"),
+            "lean4.35-only trust_model MUST NEVER claim nanoda!"
+        );
+        assert_eq!(
+            compute_store_world_trust_model(true, true, false, false),
+            "lean4.35+nanoda-8MB+leanchecker-paranoid"
+        );
+        assert_eq!(
+            compute_store_world_trust_model(true, false, true, false),
+            "unpinned-dev"
+        );
+        assert_eq!(
+            compute_store_world_trust_model(true, true, true, false),
+            "unpinned-dev"
+        );
+        assert_eq!(
+            compute_store_world_trust_model(true, true, false, true),
+            "unpinned-dev"
+        );
+    }
+
+    #[test]
+    fn store_world_base_olean_cache_rejects_bare_tampered_stale_symlink_and_unpinned_oleans() {
+        let sandbox = StoreWorldSandbox::create("base_olean_manifest_test").expect("sandbox");
+        let olean_dir = sandbox.cwd.join("oleans");
+        fs::create_dir_all(&olean_dir).expect("mkdir oleans");
+        let proof_dir = sandbox.cwd.join("proofs");
+        fs::create_dir_all(&proof_dir).expect("mkdir proofs");
+
+        for &m in STORE_WORLD_LEAN_MODULES {
+            fs::write(proof_dir.join(format!("{m}.lean")), format!("-- {m} v1\n"))
+                .expect("write lean src");
+        }
+        let sem_v1 = compute_store_world_semantics_blake3(&proof_dir).expect("sem v1");
+        let lean_sha = blake3::hash(b"lean-4.35-binary-digest").to_hex().to_string();
+
+        // 1. Bare `.olean` without `base-oleans-manifest.json` -> E_PCC_OLEAN_CACHE_TAMPERED!
+        fs::write(olean_dir.join("NobleMemSem.olean"), b"BARE_FORGED_OLEAN")
+            .expect("write bare olean");
+        let err_bare = ensure_store_world_oleans(
+            &proof_dir,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v1,
+            Some(&olean_dir),
+            &sandbox,
+            &LeanTrustOptions::default(),
+        )
+        .expect_err("must reject bare unmanifested .olean");
+        assert_eq!(err_bare.code, "E_PCC_OLEAN_CACHE_TAMPERED");
+
+        // 2. Populate valid manifested `.olean` set -> PASS!
+        let mut modules = BTreeMap::new();
+        for &m in STORE_WORLD_LEAN_MODULES {
+            let payload = format!("VALID_SW_OLEAN_{m}_V1");
+            let p = olean_dir.join(format!("{m}.olean"));
+            fs::write(&p, payload.as_bytes()).expect("write olean");
+            modules.insert(
+                m.to_string(),
+                blake3::hash(payload.as_bytes()).to_hex().to_string(),
+            );
+        }
+        let manifest_blake3 =
+            compute_store_world_base_oleans_manifest_blake3(&sem_v1, &lean_sha, &modules);
+        let manifest = StoreWorldBaseOleansManifest {
+            schema: STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA.to_string(),
+            semantics_blake3: sem_v1.clone(),
+            lean_binary_sha256: lean_sha.clone(),
+            modules: modules.clone(),
+            manifest_blake3,
+        };
+        fs::write(
+            olean_dir.join(STORE_WORLD_BASE_OLEANS_MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .expect("write manifest");
+
+        let hit_dir = ensure_store_world_oleans(
+            &proof_dir,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v1,
+            Some(&olean_dir),
+            &sandbox,
+            &LeanTrustOptions::default(),
+        )
+        .expect("authentic manifested olean cache hits");
+        assert_eq!(hit_dir, olean_dir);
+
+        // 3. Mutate ONE `.lean` source file -> stale cache rejected fail-closed!
+        fs::write(
+            proof_dir.join("X86_64StoreWorldSem.lean"),
+            "-- X86_64StoreWorldSem MUTATED v2\n",
+        )
+        .expect("mutate lean src");
+        let sem_v2 = compute_store_world_semantics_blake3(&proof_dir).expect("sem v2");
+        assert_ne!(sem_v1, sem_v2);
+        let err_stale = ensure_store_world_oleans(
+            &proof_dir,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v2,
+            Some(&olean_dir),
+            &sandbox,
+            &LeanTrustOptions::default(),
+        )
+        .expect_err("must reject stale warm --olean-dir after .lean source mutation");
+        assert_eq!(err_stale.code, "E_PCC_OLEAN_CACHE_TAMPERED");
+
+        // 4. Enforce `require_pinned_oleans` and `expected_olean_blake3` fail-closed!
+        let err_unauth = ensure_store_world_oleans(
+            &proof_dir,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v1,
+            Some(&olean_dir),
+            &sandbox,
+            &LeanTrustOptions {
+                require_pinned_oleans: true,
+                ..LeanTrustOptions::default()
+            },
+        )
+        .expect_err("require_pinned_oleans without table must reject");
+        assert_eq!(err_unauth.code, "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED");
+
+        let mut wrong_pins = modules.clone();
+        wrong_pins.insert(
+            "X86_64StoreWorldSem".to_string(),
+            blake3::hash(b"wrong-sw-pin").to_hex().to_string(),
+        );
+        let err_pin_mismatch = ensure_store_world_oleans(
+            &proof_dir,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v1,
+            Some(&olean_dir),
+            &sandbox,
+            &LeanTrustOptions {
+                expected_olean_blake3: wrong_pins,
+                require_pinned_oleans: true,
+                ..LeanTrustOptions::default()
+            },
+        )
+        .expect_err("mismatched expected_olean_blake3 must reject");
+        assert_eq!(err_pin_mismatch.code, "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED");
+
+        ensure_store_world_oleans(
+            &proof_dir,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v1,
+            Some(&olean_dir),
+            &sandbox,
+            &LeanTrustOptions {
+                expected_olean_blake3: modules,
+                require_pinned_oleans: true,
+                ..LeanTrustOptions::default()
+            },
+        )
+        .expect("exact pinned oleans pass");
+
+        // 5. Symlinked `.olean` rejected fail-closed!
+        #[cfg(unix)]
+        {
+            let sw_olean = olean_dir.join("X86_64StoreWorldSem.olean");
+            let alt_file = sandbox.cwd.join("alt_sw.olean");
+            fs::copy(&sw_olean, &alt_file).expect("copy alt");
+            fs::remove_file(&sw_olean).expect("rm orig");
+            std::os::unix::fs::symlink(&alt_file, &sw_olean).expect("symlink");
+            let err_sym = ensure_store_world_oleans(
+                &proof_dir,
+                Path::new("/nonexistent/lean"),
+                &lean_sha,
+                &sem_v1,
+                Some(&olean_dir),
+                &sandbox,
+                &LeanTrustOptions::default(),
+            )
+            .expect_err("symlinked olean must reject");
+            assert_eq!(err_sym.code, "E_PCC_OLEAN_CACHE_TAMPERED");
+            fs::remove_file(&sw_olean).expect("rm symlink");
+            fs::copy(&alt_file, &sw_olean).expect("restore orig");
+        }
+
+        // 6. Tamper 1 byte of cached `.olean` -> E_PCC_OLEAN_CACHE_TAMPERED!
+        fs::write(
+            olean_dir.join("X86_64StoreWorldSem.olean"),
+            b"TAMPERED_SW_OLEAN_BYTES",
+        )
+        .expect("tamper olean");
+        let err_tamper = ensure_store_world_oleans(
+            &proof_dir,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v1,
+            Some(&olean_dir),
+            &sandbox,
+            &LeanTrustOptions::default(),
+        )
+        .expect_err("must reject tampered olean bytes");
+        assert_eq!(err_tamper.code, "E_PCC_OLEAN_CACHE_TAMPERED");
     }
 }

@@ -1519,11 +1519,51 @@ fn compute_expected_static_stack(prog: &ScalarCallProg, callees: &[VerifiedLinke
     8 + prog.frame_bytes + max_callee
 }
 
+/// Returns `true` when every callee in `parsed.callees` is a built-in proved leaf kernel whose
+/// `CalleeResourceSound` theorem is proved in `X86_64CallLinkSem.lean` / `X86_64ContractSwapSem.lean`,
+/// allowing consumer statement generation to emit the companion `_inclusive_resource_sound` theorem
+/// invoking `validateLinkedBinary_inclusive_sound` (`totalSteps ≤ inclusiveStepBound`).
+pub fn all_callees_support_inclusive_resource_sound(parsed: &ParsedScalarCallFn) -> bool {
+    parsed.callees.iter().all(|c| {
+        matches!(
+            c.origin,
+            CalleeOrigin::Builtin {
+                kind: BuiltinCalleeKind::Fnv1aHashU8
+                    | BuiltinCalleeKind::BytesEqAvx512
+                    | BuiltinCalleeKind::Rfc1071CksumU8
+                    | BuiltinCalleeKind::K1BaseScalar
+                    | BuiltinCalleeKind::K1FastBitmask
+                    | BuiltinCalleeKind::K1Avx2Lut
+            }
+        )
+    })
+}
+
+/// Fail-closed gate for `--register-store`: registering a caller into a persistent callee store
+/// requires `--independent-kernel` (`nanoda_bin` 8 MB + `leanchecker-paranoid --fresh`) UNLESS
+/// `--allow-unpinned-semantics` is explicitly set (preventing un-rechecked lean-only callers from
+/// entering the trusted callee store).
+pub fn validate_register_store_gate(
+    register_store: Option<&Path>,
+    independent_kernel: bool,
+    trust: &LeanTrustOptions,
+) -> Result<(), PccElfError> {
+    if register_store.is_some() && !independent_kernel && !trust.allow_unpinned_semantics {
+        return Err(PccElfError::new(
+            "E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL",
+            "--register-store requires --independent-kernel (nanoda_bin 8 MB + leanchecker-paranoid --fresh) before admitting a caller into a persistent callee store; pass --allow-unpinned-semantics only for unpinned-dev runs",
+        ));
+    }
+    Ok(())
+}
+
 /// Consumer-owned Lean 4.35 verification module renderer (EXCLUSIVE to `noble-pcc`!).
 ///
 /// Binds the consumer-parsed `ScalarCallProg` + `EntryExtentPre` directly against the
 /// loader-view `PT_LOAD` bytes extracted from the ELF64 binary, proving:
 /// - `validateLinkedBinary_sound` (`ExecLinkedBinary` on the real extracted linked image!)
+/// - Companion `validateLinkedBinary_inclusive_sound` (`ExecLinkedBinaryResource` +
+///   `totalSteps ≤ inclusiveStepBound`) whenever every callee is a built-in proved leaf kernel
 /// - `checkProgSafe_sound` (`EntryPreSat → ProgSafe`)
 /// - Exact `staticStackBound`
 /// - When `export_lifted_callee == true`, ALSO exports `caller_to_callee_contract` so
@@ -1609,6 +1649,7 @@ pub fn render_consumer_linked_pcc_lean(
 
     // 4. LinkedCallees (bound strictly to trusted leaf proofs or imported certified caller `.olean`s!)
     let mut frame_proofs: Vec<String> = Vec::with_capacity(parsed.callees.len());
+    let mut resource_proofs: Option<Vec<String>> = Some(Vec::with_capacity(parsed.callees.len()));
     out.push_str(&format!("noncomputable def {mod_prefix}LinkedCallees : List LinkedCallee := [\n"));
     for (idx, (callee, &target_off)) in parsed
         .callees
@@ -1624,61 +1665,79 @@ pub fn render_consumer_linked_pcc_lean(
                     BuiltinCalleeKind::K1BaseScalar
                     | BuiltinCalleeKind::K1FastBitmask
                     | BuiltinCalleeKind::K1Avx2Lut => {
-                        let ctor = match kind {
-                            BuiltinCalleeKind::K1BaseScalar => {
-                                "X86_64ContractSwapSem.k1BaseLinkedCallee"
-                            }
-                            BuiltinCalleeKind::K1FastBitmask => {
-                                "X86_64ContractSwapSem.k1FastLinkedCallee"
-                            }
-                            BuiltinCalleeKind::K1Avx2Lut => {
-                                "X86_64ContractSwapSem.k1Avx2LinkedCallee"
-                            }
+                        let (ctor, res_proof) = match kind {
+                            BuiltinCalleeKind::K1BaseScalar => (
+                                "X86_64ContractSwapSem.k1BaseLinkedCallee",
+                                format!(
+                                    "⟨_, X86_64ContractSwapSem.k1_base_resource_sound \"{link_hash}\"⟩"
+                                ),
+                            ),
+                            BuiltinCalleeKind::K1FastBitmask => (
+                                "X86_64ContractSwapSem.k1FastLinkedCallee",
+                                format!(
+                                    "⟨_, X86_64ContractSwapSem.k1_fast_resource_sound \"{link_hash}\"⟩"
+                                ),
+                            ),
+                            BuiltinCalleeKind::K1Avx2Lut => (
+                                "X86_64ContractSwapSem.k1Avx2LinkedCallee",
+                                format!(
+                                    "⟨_, X86_64ContractSwapSem.k1_avx2_resource_sound \"{link_hash}\" (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64)⟩"
+                                ),
+                            ),
                             _ => unreachable!(),
                         };
                         out.push_str(&format!("  {ctor} {target_off} \"{link_hash}\"{comma}\n"));
                         frame_proofs.push(format!(
                             "X86_64ContractSwapSem.byteClassScanner_frame_preserving \"{link_hash}\""
                         ));
+                        if let Some(ref mut rp) = resource_proofs {
+                            rp.push(res_proof);
+                        }
                     }
                     _ => {
-                        let (contract_fn, bytes_ident, exec_ident, sound_fn, frame_fn) = match kind
-                        {
-                            BuiltinCalleeKind::Fnv1aHashU8 => (
-                                "fnv1aHashU8Contract",
-                                "X86_64Fnv1aSem.fnv1aHashU8Bytes",
-                                "execFnv1aCallee",
-                                "fnv1a_hash_u8_callee_sound",
-                                "fnv1a_frame_preserving",
-                            ),
-                            BuiltinCalleeKind::BytesEqAvx512 => (
-                                "bytesEqAvx512Contract",
-                                "X86_64MemEqSem.bytesEqAvx512Bytes",
-                                "execBytesEqCallee",
-                                "bytes_eq_avx512_callee_sound",
-                                "bytesEq_frame_preserving",
-                            ),
-                            BuiltinCalleeKind::Rfc1071CksumU8 => (
-                                "rfc1071CksumU8Contract",
-                                "X86_64CksumSem.rfc1071CksumBytes",
-                                "execCksumCallee",
-                                "rfc1071_cksum_u8_callee_sound",
-                                "rfc1071_frame_preserving",
-                            ),
-                            BuiltinCalleeKind::RespIndexLfAvx512 => {
-                                return Err(PccElfError::new(
-                                    "E_PCC_LINKED_UNSUPPORTED_CALLEE",
-                                    "resp_index_lf_avx512 writes memory and requires explicit writable-frame lifting",
-                                ));
-                            }
-                            BuiltinCalleeKind::K1BaseScalar
-                            | BuiltinCalleeKind::K1FastBitmask
-                            | BuiltinCalleeKind::K1Avx2Lut => unreachable!(),
-                        };
+                        let (contract_fn, bytes_ident, exec_ident, sound_fn, frame_fn, res_fn) =
+                            match kind {
+                                BuiltinCalleeKind::Fnv1aHashU8 => (
+                                    "fnv1aHashU8Contract",
+                                    "X86_64Fnv1aSem.fnv1aHashU8Bytes",
+                                    "execFnv1aCallee",
+                                    "fnv1a_hash_u8_callee_sound",
+                                    "fnv1a_frame_preserving",
+                                    "fnv1a_hash_u8_resource_sound",
+                                ),
+                                BuiltinCalleeKind::BytesEqAvx512 => (
+                                    "bytesEqAvx512Contract",
+                                    "X86_64MemEqSem.bytesEqAvx512Bytes",
+                                    "execBytesEqCallee",
+                                    "bytes_eq_avx512_callee_sound",
+                                    "bytesEq_frame_preserving",
+                                    "bytes_eq_avx512_resource_sound",
+                                ),
+                                BuiltinCalleeKind::Rfc1071CksumU8 => (
+                                    "rfc1071CksumU8Contract",
+                                    "X86_64CksumSem.rfc1071CksumBytes",
+                                    "execCksumCallee",
+                                    "rfc1071_cksum_u8_callee_sound",
+                                    "rfc1071_frame_preserving",
+                                    "rfc1071_cksum_u8_resource_sound",
+                                ),
+                                BuiltinCalleeKind::RespIndexLfAvx512 => {
+                                    return Err(PccElfError::new(
+                                        "E_PCC_LINKED_UNSUPPORTED_CALLEE",
+                                        "resp_index_lf_avx512 writes memory and requires explicit writable-frame lifting",
+                                    ));
+                                }
+                                BuiltinCalleeKind::K1BaseScalar
+                                | BuiltinCalleeKind::K1FastBitmask
+                                | BuiltinCalleeKind::K1Avx2Lut => unreachable!(),
+                            };
                         out.push_str(&format!(
                             "  {{ targetOff := {target_off},\n    contract := {contract_fn} (fnHash := \"{link_hash}\"),\n    calleeBytes := {bytes_ident},\n    execFn := {exec_ident},\n    sound := {sound_fn} (fnHash := \"{link_hash}\") }}{comma}\n"
                         ));
                         frame_proofs.push(format!("{frame_fn} \"{link_hash}\""));
+                        if let Some(ref mut rp) = resource_proofs {
+                            rp.push(format!("⟨_, {res_fn} \"{link_hash}\"⟩"));
+                        }
                     }
                 }
             }
@@ -1693,6 +1752,7 @@ pub fn render_consumer_linked_pcc_lean(
                     "  {lean_linked_callee_fn} {target_off}{comma}\n"
                 ));
                 frame_proofs.push(lean_frame_theorem.clone());
+                resource_proofs = None;
             }
         }
     }
@@ -1776,6 +1836,68 @@ pub fn render_consumer_linked_pcc_lean(
          \x20\x20exact hres\n\n"
     ));
 
+    // 7B. Companion inclusive resource-soundness theorem (`validateLinkedBinary_inclusive_sound`)
+    //     whenever every callee is a built-in proved leaf kernel (bounding `totalSteps ≤ inclusiveStepBound`)!
+    if let Some(ref res_proofs) = resource_proofs {
+        out.push_str(&format!(
+            "theorem {mod_prefix}_callees_resource_sound :\n  ∀ lc ∈ {mod_prefix}LinkedCallees, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract := by\n"
+        ));
+        if res_proofs.is_empty() {
+            out.push_str("  intro lc hlc\n  cases hlc\n\n");
+        } else if res_proofs.len() == 1 {
+            out.push_str(&format!(
+                "  intro lc hlc\n  simp only [{mod_prefix}LinkedCallees, List.mem_cons, List.not_mem_nil, or_false] at hlc\n  subst hlc\n  exact {}\n\n",
+                res_proofs[0]
+            ));
+        } else {
+            let disj_pattern = vec!["rfl"; res_proofs.len()].join(" | ");
+            out.push_str(&format!(
+                "  intro lc hlc\n  simp only [{mod_prefix}LinkedCallees, List.mem_cons, List.not_mem_nil, or_false] at hlc\n  rcases hlc with {disj_pattern}\n"
+            ));
+            for rp in res_proofs {
+                out.push_str(&format!("  · exact {rp}\n"));
+            }
+            out.push('\n');
+        }
+
+        out.push_str(&format!(
+            "theorem {mod_prefix}_inclusive_resource_sound\n\
+             \x20\x20(init : MemAbiInitState)\n\
+             \x20\x20(writable : List MemRange)\n\
+             \x20\x20(stackLimit : Nat)\n\
+             \x20\x20(halign : init.rsp0.toNat % 16 = 8)\n\
+             \x20\x20(hstack : {static_stack} ≤ stackLimit)\n\
+             \x20\x20(hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
+             \x20\x20(hpre : EntryPreSat {mod_prefix}EntryPre init writable) :\n\
+             \x20\x20let linkTable := {mod_prefix}LinkedCallees.map LinkedCallee.toLinkEntry\n\
+             \x20\x20let spec := evalScalarCallProg {mod_prefix}Prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0\n\
+             \x20\x20∀ (havoc : Nat → CallerSavedHavoc),\n\
+             \x20\x20\x20\x20∃ (steps totalSteps : Nat) (post : CallLinkState),\n\
+             \x20\x20\x20\x20\x20\x20ExecLinkedBinaryResource {mod_prefix}LinkedImageChunks.flatten {mod_prefix}LinkedCallees havoc steps totalSteps\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit) post ∧\n\
+             \x20\x20\x20\x20\x20\x20steps ≤ callerStepBound {mod_prefix}Prog linkTable init ∧\n\
+             \x20\x20\x20\x20\x20\x20totalSteps ≤ inclusiveStepBound {mod_prefix}Prog {mod_prefix}LinkedCallees init ∧\n\
+             \x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+             \x20\x20\x20\x20\x20\x20post.rax = spec.1 ∧\n\
+             \x20\x20\x20\x20\x20\x20(∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧\n\
+             \x20\x20\x20\x20\x20\x20memFramePreserved init.mem0 post.mem writable ∧\n\
+             \x20\x20\x20\x20\x20\x20post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧\n\
+             \x20\x20\x20\x20\x20\x20post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧\n\
+             \x20\x20\x20\x20\x20\x20post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧\n\
+             \x20\x20\x20\x20\x20\x20post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧\n\
+             \x20\x20\x20\x20\x20\x20post.maxStackUsed ≤ {static_stack} := by\n\
+             \x20\x20have hstack' : staticStackBound {mod_prefix}Prog ({mod_prefix}LinkedCallees.map LinkedCallee.toLinkEntry) ≤ stackLimit := by\n\
+             \x20\x20\x20\x20rw [{mod_prefix}_static_stack_bound]; exact hstack\n\
+             \x20\x20have hsafe := checkProgSafe_sound {mod_prefix}Prog ({mod_prefix}LinkedCallees.map LinkedCallee.toLinkEntry) {mod_prefix}EntryPre\n\
+             \x20\x20\x20\x20{mod_prefix}_prog_safe init writable hpre\n\
+             \x20\x20have hres := validateLinkedBinary_inclusive_sound {mod_prefix}Prog {mod_prefix}LinkedCallees {mod_prefix}CallerChunks {mod_prefix}LinkedImageChunks\n\
+             \x20\x20\x20\x20{mod_prefix}_linked_validated {mod_prefix}_callees_frame_preserving {mod_prefix}_callees_resource_sound init writable stackLimit halign hstack' hdisj hsafe\n\
+             \x20\x20dsimp only at hres\n\
+             \x20\x20rw [{mod_prefix}_static_stack_bound] at hres\n\
+             \x20\x20exact hres\n\n"
+        ));
+    }
+
     // 8. Optional multi-level lifting (`caller_to_callee_contract`) for Depth-3+ composition!
     if export_lifted_callee {
         let arity = parsed.params.len();
@@ -1799,6 +1921,11 @@ pub fn render_consumer_linked_pcc_lean(
     }
 
     out.push_str(&format!("#print axioms {mod_prefix}_linked_binary_sound\n"));
+    if resource_proofs.is_some() {
+        out.push_str(&format!(
+            "#print axioms {mod_prefix}_inclusive_resource_sound\n"
+        ));
+    }
     Ok((out, static_stack))
 }
 
@@ -2398,7 +2525,7 @@ fn parse_nanoda_checked_count(stdout: &str) -> Option<usize> {
 
 fn inspect_export_closure(
     export_path: &Path,
-    required_theorem: &str,
+    required_theorems: &[&str],
 ) -> Result<(String, usize, String, Vec<String>), PccElfError> {
     let raw_bytes = fs::read(export_path).map_err(|e| {
         PccElfError::new(
@@ -2488,11 +2615,13 @@ fn inspect_export_closure(
             "leanexport NDJSON missing meta.format.version",
         )
     })?;
-    if !found_theorems.contains(required_theorem) {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!("export closure omits required theorem `{required_theorem}`"),
-        ));
+    for &required_theorem in required_theorems {
+        if !found_theorems.contains(required_theorem) {
+            return Err(PccElfError::new(
+                "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                format!("export closure omits required theorem `{required_theorem}`"),
+            ));
+        }
     }
     let forbidden: Vec<String> = axioms
         .iter()
@@ -2522,7 +2651,7 @@ fn run_independent_nanoda_strict_8mb(
     lean_bin: &Path,
     olean_paths: &[&Path],
     mod_name: &str,
-    theorem_name: &str,
+    required_theorems: &[&str],
     sandbox: &LinkedSandbox,
     timeout_ms: u64,
     trust: &LeanTrustOptions,
@@ -2560,11 +2689,14 @@ fn run_independent_nanoda_strict_8mb(
         .with_lean_details(leanchecker_paranoid_ms, Vec::new(), Some(lc_combined)));
     }
 
-    // Step 2: Run pinned `leanexport <mod_name> -- <theorem_name>` -> `nanoda_bin` (strict 8 MB stack).
+    // Step 2: Run pinned `leanexport <mod_name> -- <required_theorems...>` -> `nanoda_bin` (strict 8 MB stack).
     let export_path = sandbox.root.join(format!("{mod_name}.export.ndjson"));
 
     let mut exp_cmd = Command::new(&ind_tools.leanexport_bin);
-    exp_cmd.arg(mod_name).arg("--").arg(theorem_name);
+    exp_cmd.arg(mod_name).arg("--");
+    for &thm in required_theorems {
+        exp_cmd.arg(thm);
+    }
     apply_scrubbed_lean_env_with_paths(
         &mut exp_cmd,
         lean_bin,
@@ -2593,7 +2725,7 @@ fn run_independent_nanoda_strict_8mb(
     })?;
 
     let (format_version, exported_bytes, export_blake3, axioms) =
-        inspect_export_closure(&export_path, theorem_name)?;
+        inspect_export_closure(&export_path, required_theorems)?;
 
     let cfg_path = sandbox.root.join("nanoda_8mb.json");
     let cfg = serde_json::json!({
@@ -2685,6 +2817,13 @@ pub fn run_verify_linked_pcc_with_profile(
     args: &VerifyLinkedPccArgs,
     target_profile: TargetIsaProfile,
 ) -> Result<VerifyLinkedPccReceipt, PccElfError> {
+    // Step 0: Enforce `--register-store` independent-kernel gate fail-closed before invoking Lean!
+    validate_register_store_gate(
+        args.register_store.as_deref(),
+        args.independent_kernel,
+        &args.trust,
+    )?;
+
     // Step 1: Compute semantics closure BLAKE3, enforce compiled-in `PINNED_CALL_LINK_SEMANTICS_BLAKE3`
     // fail-closed (`E_PCC_SEMANTICS_PIN_MISMATCH`), load trusted callee store (7 built-in leaf
     // kernels + any certified callers), and verify EVERY imported certified caller's `.olean`
@@ -2857,19 +2996,41 @@ pub fn run_verify_linked_pcc_with_profile(
         .with_lean_details(lean_ms, Vec::new(), Some(combined)));
     }
 
-    // Step 7: Strict pure-kernel axiom audit (`⊆ ["propext", "Classical.choice", "Quot.sound"]`).
+    // Step 7: Strict pure-kernel axiom audit (`⊆ ["propext", "Classical.choice", "Quot.sound"]`)
+    // on BOTH `_linked_binary_sound` AND (when emitted) companion `_inclusive_resource_sound`.
     let theorem_name = format!("{mod_name}_linked_binary_sound");
-    let axioms = parse_and_validate_pure_kernel_axioms(&lean_out.stdout, &theorem_name)?;
+    let inclusive_theorem_name = all_callees_support_inclusive_resource_sound(&parsed)
+        .then(|| format!("{mod_name}_inclusive_resource_sound"));
+    let mut axiom_set: BTreeSet<String> =
+        parse_and_validate_pure_kernel_axioms(&lean_out.stdout, &theorem_name)?
+            .into_iter()
+            .collect();
+    if let Some(ref inc_thm) = inclusive_theorem_name {
+        for ax in parse_and_validate_pure_kernel_axioms(&lean_out.stdout, inc_thm)? {
+            axiom_set.insert(ax);
+        }
+    }
+    let axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
+        .iter()
+        .filter(|a| axiom_set.contains(**a))
+        .map(|a| (*a).to_string())
+        .collect();
 
-    // Step 8: Optional independent Rust Lean kernel `nanoda_bin` (strict 8 MB stack!).
+    // Step 8: Optional independent Rust Lean kernel `nanoda_bin` (strict 8 MB stack!) +
+    // `leanchecker-paranoid --fresh`, exporting BOTH `_linked_binary_sound` and (when emitted)
+    // `_inclusive_resource_sound`.
     let independent_kernel_recheck = if args.independent_kernel {
         let mut exp_paths = lean_paths.clone();
         exp_paths.push(sandbox.cwd.as_path());
+        let mut required_theorems: Vec<&str> = vec![theorem_name.as_str()];
+        if let Some(ref inc_thm) = inclusive_theorem_name {
+            required_theorems.push(inc_thm.as_str());
+        }
         let report = run_independent_nanoda_strict_8mb(
             &verified_tc.lean_bin,
             &exp_paths,
             &mod_name,
-            &theorem_name,
+            &required_theorems,
             &sandbox,
             args.timeout_ms,
             &args.trust,
@@ -2880,6 +3041,13 @@ pub fn run_verify_linked_pcc_with_profile(
     };
 
     // Step 9: Optional registration into trusted callee store (for Depth-3+ composition!).
+    // Re-assert fail-closed gate (belt-and-suspenders: never admit lean-only callers into
+    // persistent store unless `--independent-kernel` or explicit `--allow-unpinned-semantics`).
+    validate_register_store_gate(
+        args.register_store.as_deref(),
+        args.independent_kernel && independent_kernel_recheck.is_some(),
+        &args.trust,
+    )?;
     let mut registered_in_store = false;
     let mut registered_lean_module = None;
     if let Some(ref store_path) = args.register_store {
@@ -3090,11 +3258,121 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
         .expect("render");
         assert!(stack >= 8 + parsed.prog.frame_bytes + 8);
         assert!(lean.contains("validateLinkedBinary_sound"));
+        assert!(lean.contains("validateLinkedBinary_inclusive_sound"));
+        assert!(lean.contains("NoblePccLinked_0123456789abcdef_inclusive_resource_sound"));
+        assert!(lean.contains("inclusiveStepBound"));
+        assert!(lean.contains("#print axioms NoblePccLinked_0123456789abcdef_linked_binary_sound"));
+        assert!(lean.contains("#print axioms NoblePccLinked_0123456789abcdef_inclusive_resource_sound"));
+        assert!(!lean.contains("leafZeroPeakStack"));
         assert!(lean.contains("checkProgSafe_sound"));
         assert!(lean.contains("caller_to_callee_contract"));
         assert!(lean.contains("StackMemDisjoint"));
         assert!(lean.contains("stepBound"));
         assert!(!lean.contains("import Lean"));
+    }
+
+    #[test]
+    fn register_store_requires_independent_kernel_unless_allow_unpinned_semantics() {
+        let store = Path::new("/tmp/test-callee-store.json");
+        let strict = LeanTrustOptions::default();
+
+        // Fail closed when --register-store is requested without --independent-kernel!
+        let err = validate_register_store_gate(Some(store), false, &strict)
+            .expect_err("register-store without --independent-kernel MUST fail closed");
+        assert_eq!(err.code, "E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL");
+
+        // Passes when --independent-kernel is enabled.
+        validate_register_store_gate(Some(store), true, &strict)
+            .expect("register-store with --independent-kernel passes");
+
+        // Passes when --allow-unpinned-semantics is explicitly set (unpinned-dev).
+        let dev = LeanTrustOptions {
+            allow_unpinned_semantics: true,
+            ..LeanTrustOptions::default()
+        };
+        validate_register_store_gate(Some(store), false, &dev)
+            .expect("register-store with --allow-unpinned-semantics opts into dev mode");
+
+        // Passes when --register-store is not requested.
+        validate_register_store_gate(None, false, &strict)
+            .expect("no register-store passes without independent-kernel");
+    }
+
+    #[test]
+    fn inclusive_resource_sound_emitted_for_builtin_leaves_and_omitted_for_lifted_callers() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let bcs_hash = noble_ssa::nssa_call_ir::BYTE_CLASS_SCANNER_CONTRACT_BLAKE3;
+        let src = format!(
+            "@pre readable_slice 0 2 1048576\n\
+             @pre writable_const 1 8\n\
+             fn scan_wire(buf.u8 %buf, buf %out_stats, %n: i64) -> i64 {{\n\
+               %cnt = call @contract#{} (%buf, %out_stats, %n)\n\
+               ret %cnt\n\
+             }}\n",
+            bcs_hash
+        );
+        for (impl_name, expected_thm) in [
+            ("k1_base_scalar", "X86_64ContractSwapSem.k1_base_resource_sound"),
+            ("k1_fast_bitmask", "X86_64ContractSwapSem.k1_fast_resource_sound"),
+            ("k1_avx2_lut", "X86_64ContractSwapSem.k1_avx2_resource_sound"),
+        ] {
+            let mut overrides = BTreeMap::new();
+            overrides.insert(bcs_hash.to_string(), impl_name.to_string());
+            let parsed =
+                parse_nssa_call_fn_with_contract_impls(&src, &reg, &overrides).expect("parse");
+            assert!(all_callees_support_inclusive_resource_sound(&parsed));
+            let (lean, _) = render_consumer_linked_pcc_lean(
+                "TestIncLeaf",
+                &parsed,
+                &[256],
+                &[0x90u8; 32],
+                &[0x90u8; 64],
+                &"11".repeat(32),
+                false,
+            )
+            .expect("render");
+            assert!(lean.contains("theorem TestIncLeaf_inclusive_resource_sound"));
+            assert!(lean.contains("validateLinkedBinary_inclusive_sound"));
+            assert!(lean.contains(expected_thm));
+            assert!(lean.contains("#print axioms TestIncLeaf_inclusive_resource_sound"));
+            assert!(!lean.contains("leafZeroPeakStack"));
+        }
+
+        // Lifted CertifiedCaller callee -> omits `_inclusive_resource_sound` cleanly!
+        let mut lifted = parse_nssa_call_fn(
+            "@pre readable_const 0 16\n@pre readable_slice 0 1 1024\n\
+             fn mid_demo(buf.u8 %buf, %n: i64) -> i64 {\n\
+               %h = call @fnv1a_hash_u8#4aff7e77c88a4e97(%buf, %n)\n\
+               ret %h\n\
+             }\n",
+            &reg,
+        )
+        .expect("parse");
+        let inner = lifted.clone();
+        lifted.callees[0].origin = CalleeOrigin::CertifiedCaller {
+            depth: 2,
+            lean_module: "NoblePccLinked_deadbeef01234567".to_string(),
+            lean_linked_callee_fn: "NoblePccLinked_deadbeef01234567_as_linked_callee".to_string(),
+            lean_frame_theorem: "NoblePccLinked_deadbeef01234567_lifted_frame_preserving"
+                .to_string(),
+            olean_dir: None,
+            olean_blake3: None,
+            parsed_fn: Box::new(inner),
+        };
+        assert!(!all_callees_support_inclusive_resource_sound(&lifted));
+        let (lean_lifted, _) = render_consumer_linked_pcc_lean(
+            "TestDepth3",
+            &lifted,
+            &[256],
+            &[0x90u8; 32],
+            &[0x90u8; 64],
+            &"22".repeat(32),
+            false,
+        )
+        .expect("render depth3");
+        assert!(lean_lifted.contains("theorem TestDepth3_linked_binary_sound"));
+        assert!(!lean_lifted.contains("TestDepth3_inclusive_resource_sound"));
+        assert!(!lean_lifted.contains("#print axioms TestDepth3_inclusive_resource_sound"));
     }
 
     #[test]

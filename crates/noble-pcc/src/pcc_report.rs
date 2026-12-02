@@ -13,11 +13,16 @@
 //!   `PT_LOAD` segments (`E_PCC_WX_SEGMENT`), and executable `PT_GNU_STACK`
 //!   (`E_PCC_EXEC_STACK_FORBIDDEN`).
 //! - Accepts ONLY independently verified `noble-pcc` receipts (`VerifyLinkedPccReceipt`,
-//!   `VerifyMemPccReceipt`, `VerifyElfPccReceipt`) — NEVER unsigned producer manifests —
-//!   re-verifies that every claimed `[vaddr_start, vaddr_end)` lies strictly inside a `PF_X`
-//!   `PT_LOAD` segment and matches the actual ELF bytes, and computes the **exact deduplicated
-//!   set union** of verified ranges so aliased/overlapping symbols can NEVER be subtracted twice
-//!   and padding always counts as unverified.
+//!   `VerifyStoreWorldPccReceipt`, `VerifyMemPccReceipt`, `VerifyElfPccReceipt`) — NEVER unsigned
+//!   producer manifests — re-verifies that every claimed `[vaddr_start, vaddr_end)` lies strictly
+//!   inside a `PF_X` `PT_LOAD` segment and matches the actual ELF bytes, and computes the **exact
+//!   deduplicated set union** of verified ranges so aliased/overlapping symbols can NEVER be
+//!   subtracted twice and padding always counts as unverified.
+//! - Under `--require-independent-kernel`, enforces compiled-in toolchain SHA-256 pins (`lean`,
+//!   `leanexport`, `nanoda_bin`, `leanchecker-paranoid`) and compiled-in Lean semantics BLAKE3
+//!   pins fail-closed (`E_PCC_UNPINNED_TOOL_RECEIPT`, `E_PCC_UNPINNED_SEMANTICS_RECEIPT`).
+//!   **Honest trust disclosure:** offline JSON receipt ingestion still relies on a trusted receipt
+//!   transport channel or in-process verification (offline JSON files are not HSM-signed).
 //! - Enforces the binding CI monotonicity gate (`check-coverage-gate`): fails closed with
 //!   `E_PCC_UNVERIFIED_BYTES_REGRESSION` whenever `current.unverified_text_bytes > baseline.unverified_text_bytes`.
 
@@ -31,9 +36,21 @@ use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::hex_to_bytes;
 use noble_ssa::pcc_ssa::{hash_pcc_text_bytes, PccElfError};
 
-use crate::pcc_elf::{VerifyElfPccReceipt, PCC_PROOF_SCHEMA};
-use crate::pcc_linked::{VerifyLinkedPccReceipt, PCC_LINKED_RECEIPT_SCHEMA};
-use crate::pcc_mem::{VerifyMemPccReceipt, PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3};
+use crate::pcc_elf::{
+    VerifyElfPccReceipt, PCC_PROOF_SCHEMA, PINNED_LEANCHECKER_PARANOID_435_SHA256,
+    PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
+};
+use crate::pcc_linked::{
+    VerifyLinkedPccReceipt, PCC_LINKED_RECEIPT_SCHEMA, PINNED_CALL_LINK_SEMANTICS_BLAKE3,
+};
+use crate::pcc_mem::{
+    VerifyMemPccReceipt, ANCHORED_AVX2_SOURCE_CLOSURE, ANCHORED_AVX512_SOURCE_CLOSURE,
+    ANCHORED_SOURCE_CLOSURE, PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3,
+};
+use crate::pcc_store_world::{
+    VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA,
+    PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+};
 
 /// Schema tag for consumer-derived loader-view ELF64 coverage reports.
 pub const PCC_COVERAGE_REPORT_SCHEMA: &str = "noble-pcc-coverage-report/v1";
@@ -46,6 +63,31 @@ pub const PCC_IMAGE_ID_DOMAIN: &str = "noble-pcc-image-id/v1";
 
 /// Domain tag for per-function verified `contract_hash` BLAKE3 digest.
 pub const PCC_CONTRACT_HASH_DOMAIN: &str = "noble-pcc-contract-hash/v1";
+
+/// Domain tag for canonical StoreWorld program-specification identity when synthesizing
+/// `VerifiedFunctionRecord.ssa_blake3` from a `VerifyStoreWorldPccReceipt`.
+pub const PCC_STORE_WORLD_PROGRAM_SPEC_DOMAIN: &str = "noble-pcc-store-world-program/v1";
+
+/// Compiled-in BLAKE3 pin of `verify-mem-pcc --proof-mode resp-index-avx512` semantics closure
+/// (`noble-pcc-mem-semantics/v6-resp-index-avx512`) on `HEAD`.
+pub const PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3: &str =
+    "f01d0daa0ab13ae6277d9105f3261b39cf8049898c6db1b7c525a96d0ecfba12";
+
+/// Compiled-in raw BLAKE3 pin of `verification/gpu-lower/proofs/X86_64Fnv1aSem.lean` on `HEAD`.
+pub const PINNED_LEAF_FNV1A_SEMANTICS_BLAKE3: &str =
+    "4732a547d1b8b2d369429c5a6f1e4a71bc6403fc1b493c83fb180e7a4ff7161b";
+
+/// Compiled-in raw BLAKE3 pin of `verification/gpu-lower/proofs/X86_64MemEqSem.lean` on `HEAD`.
+pub const PINNED_LEAF_MEM_EQ_SEMANTICS_BLAKE3: &str =
+    "156442dec7c8a537921ee83cdb7a1f1e04797e0c278dfe85985399fc3e0694d0";
+
+/// Compiled-in raw BLAKE3 pin of `verification/gpu-lower/proofs/X86_64CksumSem.lean` on `HEAD`.
+pub const PINNED_LEAF_CKSUM_SEMANTICS_BLAKE3: &str =
+    "ae7d34d30af7b0cfe70b2b94ccb949085744ccd8504104a5dfd5063a734063c4";
+
+/// Compiled-in raw BLAKE3 pin of `verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean` on `HEAD`.
+pub const PINNED_LEAF_VIRTIO_DMA_SEMANTICS_BLAKE3: &str =
+    "9fbc1aee293cf96f68e663b71a252b3c10902e9c416d6bf1a93ca5a0332ac27b";
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
@@ -103,8 +145,9 @@ pub struct VerifiedFunctionRecord {
     pub stack_bound: Option<u64>,
     pub step_bound: Option<u64>,
     pub callee_hashes: Vec<String>,
-    /// True ONLY when this receipt carried a passing independent-kernel recheck
-    /// (`nanoda_bin` 8 MB stack + `leanchecker-paranoid --fresh`) on a pinned trust root.
+    /// True ONLY when this receipt was ingested under `--require-independent-kernel`, carried a
+    /// passing independent-kernel recheck (`nanoda_bin` 8 MB stack + `leanchecker-paranoid --fresh`),
+    /// AND matched compiled-in toolchain SHA-256 & Lean semantics BLAKE3 pins.
     #[serde(default)]
     pub independent_kernel_verified: bool,
 }
@@ -117,8 +160,13 @@ pub struct CoverageReport {
     pub total_exec_bytes: u64,
     pub verified_exec_bytes: u64,
     pub unverified_text_bytes: u64,
-    /// True ONLY when `verified_functions` is non-empty AND every ingested receipt passed
-    /// independent-kernel (`nanoda_bin` + `leanchecker-paranoid`) provenance checks.
+    /// True ONLY when `verified_functions` is non-empty AND every ingested receipt passed BOTH
+    /// `--require-independent-kernel` (`nanoda_bin` 8 MB + `leanchecker-paranoid --fresh`) AND
+    /// compiled-in toolchain SHA-256 / Lean semantics BLAKE3 pin checks.
+    ///
+    /// **Honest trust disclosure:** offline JSON receipt ingestion still relies on a trusted
+    /// receipt transport channel or in-process verification (offline JSON receipts are not
+    /// asymmetrically HSM-signed).
     #[serde(default)]
     pub provenance_verified: bool,
     pub exec_segments: Vec<ExecSegmentRange>,
@@ -763,9 +811,127 @@ fn validate_receipt_pure_axioms(axioms: &[String], fn_name: &str) -> Result<(), 
     Ok(())
 }
 
+fn is_pinned_linked_or_leaf_semantics(semantics_blake3: &str) -> bool {
+    matches!(
+        semantics_blake3,
+        PINNED_CALL_LINK_SEMANTICS_BLAKE3
+            | PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3
+            | PINNED_LEAF_FNV1A_SEMANTICS_BLAKE3
+            | PINNED_LEAF_MEM_EQ_SEMANTICS_BLAKE3
+            | PINNED_LEAF_CKSUM_SEMANTICS_BLAKE3
+            | PINNED_LEAF_VIRTIO_DMA_SEMANTICS_BLAKE3
+    )
+}
+
+fn is_pinned_store_world_semantics(semantics_blake3: &str) -> bool {
+    semantics_blake3 == PINNED_STORE_WORLD_SEMANTICS_BLAKE3
+}
+
+fn is_pinned_mem_semantics(semantics_blake3: &str) -> bool {
+    semantics_blake3 == PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3
+        || [
+            ANCHORED_SOURCE_CLOSURE,
+            ANCHORED_AVX2_SOURCE_CLOSURE,
+            ANCHORED_AVX512_SOURCE_CLOSURE,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|pin| semantics_blake3 == pin)
+}
+
+struct StrictProvenanceCheck<'a> {
+    receipt_kind: &'a str,
+    fn_name: &'a str,
+    trust_model: &'a str,
+    semantics_blake3: &'a str,
+    semantics_pinned: bool,
+    lean_binary_sha256: &'a str,
+    ind_recheck: Option<IndRecheckFields<'a>>,
+    require_independent_kernel: bool,
+}
+
+struct IndRecheckFields<'a> {
+    nanoda_passed: bool,
+    leanchecker_paranoid_passed: bool,
+    nanoda_declarations_checked: usize,
+    export_blake3: &'a str,
+    leanexport_sha256: &'a str,
+    nanoda_sha256: &'a str,
+    leanchecker_paranoid_sha256: &'a str,
+    axioms: &'a [String],
+}
+
+fn enforce_receipt_provenance(check: &StrictProvenanceCheck<'_>) -> Result<bool, PccElfError> {
+    let mut has_ind_pass = false;
+    let mut tools_pinned = false;
+
+    if let Some(ref ind) = check.ind_recheck {
+        validate_non_placeholder_digest(
+            ind.export_blake3,
+            "independent_kernel_recheck.export_blake3",
+        )?;
+        validate_non_placeholder_digest(
+            ind.leanexport_sha256,
+            "independent_kernel_recheck.leanexport_sha256",
+        )?;
+        validate_non_placeholder_digest(
+            ind.nanoda_sha256,
+            "independent_kernel_recheck.nanoda_sha256",
+        )?;
+        if ind.leanchecker_paranoid_passed || !ind.leanchecker_paranoid_sha256.is_empty() {
+            validate_non_placeholder_digest(
+                ind.leanchecker_paranoid_sha256,
+                "independent_kernel_recheck.leanchecker_paranoid_sha256",
+            )?;
+        }
+        validate_receipt_pure_axioms(ind.axioms, check.fn_name)?;
+        has_ind_pass = ind.nanoda_passed
+            && ind.leanchecker_paranoid_passed
+            && ind.nanoda_declarations_checked > 0
+            && check.trust_model != "unpinned-dev";
+        tools_pinned = check.lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256
+            && ind.leanexport_sha256 == PINNED_LEANEXPORT_435_SHA256
+            && ind.nanoda_sha256 == PINNED_NANODA_435_SHA256
+            && ind.leanchecker_paranoid_sha256 == PINNED_LEANCHECKER_PARANOID_435_SHA256;
+    }
+
+    if check.require_independent_kernel {
+        if !has_ind_pass {
+            return Err(PccElfError::new(
+                "E_PCC_INDEPENDENT_KERNEL_REQUIRED",
+                format!(
+                    "{} receipt for `{}` lacks verified independent-kernel provenance (nanoda_bin + leanchecker-paranoid on pinned trust root)",
+                    check.receipt_kind, check.fn_name
+                ),
+            ));
+        }
+        if !check.semantics_pinned {
+            return Err(PccElfError::new(
+                "E_PCC_UNPINNED_SEMANTICS_RECEIPT",
+                format!(
+                    "{} receipt for `{}` carries unpinned semantics_blake3 `{}` (does not match any compiled-in semantics pin)",
+                    check.receipt_kind, check.fn_name, check.semantics_blake3
+                ),
+            ));
+        }
+        if !tools_pinned {
+            return Err(PccElfError::new(
+                "E_PCC_UNPINNED_TOOL_RECEIPT",
+                format!(
+                    "{} receipt for `{}` carries unpinned toolchain SHA-256 digest(s) (lean/leanexport/nanoda_bin/leanchecker-paranoid must match compiled-in Lean 4.35 pins)",
+                    check.receipt_kind, check.fn_name
+                ),
+            ));
+        }
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Parse an independently verified `noble-pcc` receipt JSON (`VerifyLinkedPccReceipt`,
-/// `VerifyMemPccReceipt`, or `VerifyElfPccReceipt`) and bind it strictly against the ELF's
-/// loader-view `PF_X` `PT_LOAD` bytes.
+/// `VerifyStoreWorldPccReceipt`, `VerifyMemPccReceipt`, or `VerifyElfPccReceipt`) and bind it
+/// strictly against the ELF's loader-view `PF_X` `PT_LOAD` bytes.
 ///
 /// Rejects unsigned producer manifests (`LinkedCallWitness`, arbitrary JSON), forged placeholder
 /// digests (`E_PCC_PLACEHOLDER_DIGEST`), forbidden axioms (`E_PCC_FORBIDDEN_AXIOM`), and any
@@ -779,7 +945,8 @@ pub fn extract_verified_record_from_receipt_json(
 }
 
 /// Parse and authenticate a `noble-pcc` verification receipt JSON with optional strict
-/// independent-kernel (`nanoda_bin` + `leanchecker-paranoid`) provenance enforcement.
+/// independent-kernel (`nanoda_bin` + `leanchecker-paranoid`) and compiled-in tool/semantics
+/// pin provenance enforcement.
 pub fn extract_verified_record_from_receipt_json_with_options(
     elf_bytes: &[u8],
     loader_view: &LoaderViewElf,
@@ -825,33 +992,27 @@ pub fn extract_verified_record_from_receipt_json_with_options(
             validate_non_placeholder_digest(&receipt.lean_binary_sha256, "lean_binary_sha256")?;
             validate_receipt_pure_axioms(&receipt.axioms, &receipt.fn_name)?;
 
-            let independent_kernel_verified = if let Some(ref ind) = receipt.independent_kernel_recheck {
-                validate_non_placeholder_digest(&ind.export_blake3, "independent_kernel_recheck.export_blake3")?;
-                validate_non_placeholder_digest(&ind.leanexport_sha256, "independent_kernel_recheck.leanexport_sha256")?;
-                validate_non_placeholder_digest(&ind.nanoda_sha256, "independent_kernel_recheck.nanoda_sha256")?;
-                if ind.leanchecker_paranoid_passed || !ind.leanchecker_paranoid_sha256.is_empty() {
-                    validate_non_placeholder_digest(
-                        &ind.leanchecker_paranoid_sha256,
-                        "independent_kernel_recheck.leanchecker_paranoid_sha256",
-                    )?;
-                }
-                validate_receipt_pure_axioms(&ind.axioms, &receipt.fn_name)?;
-                ind.nanoda_passed
-                    && ind.leanchecker_paranoid_passed
-                    && ind.nanoda_declarations_checked > 0
-                    && receipt.trust_model != "unpinned-dev"
-            } else {
-                false
-            };
-            if require_independent_kernel && !independent_kernel_verified {
-                return Err(PccElfError::new(
-                    "E_PCC_INDEPENDENT_KERNEL_REQUIRED",
-                    format!(
-                        "linked PCC receipt for `{}` lacks verified independent-kernel provenance (nanoda_bin + leanchecker-paranoid on pinned trust root)",
-                        receipt.fn_name
-                    ),
-                ));
-            }
+            let independent_kernel_verified = enforce_receipt_provenance(&StrictProvenanceCheck {
+                receipt_kind: "linked PCC",
+                fn_name: &receipt.fn_name,
+                trust_model: &receipt.trust_model,
+                semantics_blake3: &receipt.semantics_blake3,
+                semantics_pinned: is_pinned_linked_or_leaf_semantics(&receipt.semantics_blake3),
+                lean_binary_sha256: &receipt.lean_binary_sha256,
+                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
+                    IndRecheckFields {
+                        nanoda_passed: ind.nanoda_passed,
+                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                        export_blake3: &ind.export_blake3,
+                        leanexport_sha256: &ind.leanexport_sha256,
+                        nanoda_sha256: &ind.nanoda_sha256,
+                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
+                        axioms: &ind.axioms,
+                    }
+                }),
+                require_independent_kernel,
+            })?;
 
             let expected_bytes = hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
                 PccElfError::new(
@@ -938,6 +1099,128 @@ pub fn extract_verified_record_from_receipt_json_with_options(
                 independent_kernel_verified,
             })
         }
+        PCC_STORE_WORLD_RECEIPT_SCHEMA => {
+            let receipt: VerifyStoreWorldPccReceipt = serde_json::from_value(val).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!("malformed VerifyStoreWorldPccReceipt JSON: {e}"),
+                )
+            })?;
+            if !receipt.verified || receipt.status != "verified" {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "StoreWorld PCC receipt for `{}` is not verified (status=`{}`, verified={})",
+                        receipt.fn_name, receipt.status, receipt.verified
+                    ),
+                ));
+            }
+            validate_non_placeholder_digest(&receipt.stmt_blake3, "stmt_blake3")?;
+            validate_non_placeholder_digest(&receipt.semantics_blake3, "semantics_blake3")?;
+            validate_non_placeholder_digest(&receipt.lean_binary_sha256, "lean_binary_sha256")?;
+            validate_receipt_pure_axioms(&receipt.axioms, &receipt.fn_name)?;
+
+            let independent_kernel_verified = enforce_receipt_provenance(&StrictProvenanceCheck {
+                receipt_kind: "StoreWorld PCC",
+                fn_name: &receipt.fn_name,
+                trust_model: &receipt.trust_model,
+                semantics_blake3: &receipt.semantics_blake3,
+                semantics_pinned: is_pinned_store_world_semantics(&receipt.semantics_blake3),
+                lean_binary_sha256: &receipt.lean_binary_sha256,
+                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
+                    IndRecheckFields {
+                        nanoda_passed: ind.nanoda_passed,
+                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                        export_blake3: &ind.export_blake3,
+                        leanexport_sha256: &ind.leanexport_sha256,
+                        nanoda_sha256: &ind.nanoda_sha256,
+                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
+                        axioms: &ind.axioms,
+                    }
+                }),
+                require_independent_kernel,
+            })?;
+
+            let expected_bytes = hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!("invalid verified_linked_text_hex in StoreWorld receipt: {e}"),
+                )
+            })?;
+            if expected_bytes.len() != receipt.linked_text_len {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "StoreWorld receipt linked_text_len ({}) != decoded hex len ({})",
+                        receipt.linked_text_len,
+                        expected_bytes.len()
+                    ),
+                ));
+            }
+            let actual_raw_blake3 = blake3::hash(&expected_bytes).to_hex().to_string();
+            if actual_raw_blake3 != receipt.raw_linked_text_blake3
+                || hash_pcc_text_bytes(&expected_bytes) != receipt.linked_text_blake3
+            {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "StoreWorld receipt `{}` internal BLAKE3 self-check failed",
+                        receipt.fn_name
+                    ),
+                ));
+            }
+            if receipt.vaddr_end.saturating_sub(receipt.vaddr_start) != expected_bytes.len() as u64
+            {
+                return Err(PccElfError::new(
+                    "E_PCC_INVALID_VERIFIED_RANGE",
+                    format!(
+                        "StoreWorld receipt vaddr range [0x{:x}, 0x{:x}) length disagrees with linked_text_len ({})",
+                        receipt.vaddr_start,
+                        receipt.vaddr_end,
+                        expected_bytes.len()
+                    ),
+                ));
+            }
+            let elf_slice = slice_exec_vaddr_bytes(
+                elf_bytes,
+                &loader_view.exec_segments,
+                receipt.vaddr_start,
+                receipt.vaddr_end,
+            )?;
+            if elf_slice != expected_bytes.as_slice() {
+                return Err(PccElfError::new(
+                    "E_PCC_RECEIPT_BYTES_MISMATCH",
+                    format!(
+                        "ELF PF_X bytes at [0x{:x}, 0x{:x}) disagree with verified StoreWorld receipt for `{}`",
+                        receipt.vaddr_start, receipt.vaddr_end, receipt.fn_name
+                    ),
+                ));
+            }
+
+            let mut callee_set: BTreeSet<String> = BTreeSet::new();
+            for c in &receipt.callees {
+                callee_set.insert(c.ssa_blake3.clone());
+            }
+            let program_spec_blake3 =
+                blake3_domain(PCC_STORE_WORLD_PROGRAM_SPEC_DOMAIN, receipt.program.as_bytes());
+            Ok(VerifiedFunctionRecord {
+                fn_name: receipt.fn_name,
+                vaddr_start: receipt.vaddr_start,
+                vaddr_end: receipt.vaddr_end,
+                code_blake3: actual_raw_blake3,
+                ssa_blake3: program_spec_blake3.clone(),
+                contract_hash: compute_contract_hash(
+                    &program_spec_blake3,
+                    &receipt.stmt_blake3,
+                    &receipt.semantics_blake3,
+                ),
+                stack_bound: Some(receipt.static_stack_bound_bytes as u64),
+                step_bound: None,
+                callee_hashes: callee_set.into_iter().collect(),
+                independent_kernel_verified,
+            })
+        }
         PCC_MEM_PROOF_SCHEMA | PCC_MEM_PROOF_SCHEMA_V3 => {
             let receipt: VerifyMemPccReceipt = serde_json::from_value(val).map_err(|e| {
                 PccElfError::new(
@@ -960,31 +1243,27 @@ pub fn extract_verified_record_from_receipt_json_with_options(
             validate_non_placeholder_digest(&receipt.lean_binary_sha256, "lean_binary_sha256")?;
             validate_receipt_pure_axioms(&receipt.axioms, &receipt.fn_name)?;
 
-            let independent_kernel_verified = if let Some(ref ind) = receipt.independent_kernel_recheck {
-                validate_non_placeholder_digest(&ind.export_blake3, "independent_kernel_recheck.export_blake3")?;
-                validate_non_placeholder_digest(&ind.leanexport_sha256, "independent_kernel_recheck.leanexport_sha256")?;
-                validate_non_placeholder_digest(&ind.nanoda_sha256, "independent_kernel_recheck.nanoda_sha256")?;
-                validate_non_placeholder_digest(
-                    &ind.leanchecker_paranoid_sha256,
-                    "independent_kernel_recheck.leanchecker_paranoid_sha256",
-                )?;
-                validate_receipt_pure_axioms(&ind.axioms, &receipt.fn_name)?;
-                ind.nanoda_passed
-                    && ind.leanchecker_paranoid_passed
-                    && ind.nanoda_declarations_checked > 0
-                    && receipt.trust_model != "unpinned-dev"
-            } else {
-                false
-            };
-            if require_independent_kernel && !independent_kernel_verified {
-                return Err(PccElfError::new(
-                    "E_PCC_INDEPENDENT_KERNEL_REQUIRED",
-                    format!(
-                        "mem PCC receipt for `{}` lacks verified independent-kernel provenance (nanoda_bin + leanchecker-paranoid)",
-                        receipt.fn_name
-                    ),
-                ));
-            }
+            let independent_kernel_verified = enforce_receipt_provenance(&StrictProvenanceCheck {
+                receipt_kind: "mem PCC",
+                fn_name: &receipt.fn_name,
+                trust_model: &receipt.trust_model,
+                semantics_blake3: &receipt.semantics_blake3,
+                semantics_pinned: is_pinned_mem_semantics(&receipt.semantics_blake3),
+                lean_binary_sha256: &receipt.lean_binary_sha256,
+                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
+                    IndRecheckFields {
+                        nanoda_passed: ind.nanoda_passed,
+                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                        export_blake3: &ind.export_blake3,
+                        leanexport_sha256: &ind.leanexport_sha256,
+                        nanoda_sha256: &ind.nanoda_sha256,
+                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
+                        axioms: &ind.axioms,
+                    }
+                }),
+                require_independent_kernel,
+            })?;
 
             let expected_bytes = hex_to_bytes(&receipt.verified_text_bytes_hex).map_err(|e| {
                 PccElfError::new(
@@ -1955,7 +2234,7 @@ mod tests {
             depth: 2,
             ssa_blake3: blake3::hash(b"id_fn:ssa:real").to_hex().to_string(),
             stmt_blake3: blake3::hash(b"id_fn:stmt:real").to_hex().to_string(),
-            semantics_blake3: blake3::hash(b"id_fn:sem:real").to_hex().to_string(),
+            semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
             caller_len: 8,
             linked_text_len: 8,
             frame_bytes: 16,
@@ -1967,7 +2246,7 @@ mod tests {
             vaddr_end: Some(0x1018),
             static_step_bound: Some(14),
             callees: Vec::new(),
-            lean_binary_sha256: blake3::hash(b"lean-4.35-real").to_hex().to_string(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
             lean_ms: 10,
             axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
             independent_kernel_recheck: Some(crate::pcc_linked::LinkedNanodaReport {
@@ -1977,28 +2256,106 @@ mod tests {
                 nanoda_stack_size_bytes: 8_388_608,
                 leanchecker_paranoid_passed: true,
                 leanchecker_paranoid_ms: 55,
-                leanchecker_paranoid_sha256: blake3::hash(b"leanchecker-paranoid-bin")
-                    .to_hex()
-                    .to_string(),
+                leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
                 leanexport_ms: 15,
                 exported_bytes: 65536,
                 export_blake3: blake3::hash(b"export-ndjson").to_hex().to_string(),
                 export_format_version: "3.1.0".to_string(),
                 axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
-                leanexport_sha256: blake3::hash(b"leanexport-bin").to_hex().to_string(),
-                nanoda_sha256: blake3::hash(b"nanoda-bin").to_hex().to_string(),
+                leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
             }),
             registered_in_store: false,
             registered_lean_module: None,
         };
 
-        // 1. Authentic receipt with independent_kernel_recheck passes strict mode & sets provenance_verified=true!
+        // 1. Authentic receipt carrying compiled-in tool & semantics pins passes strict mode & sets provenance_verified=true!
         let ok_json = serde_json::to_string(&mk_valid_receipt()).unwrap();
         let rec_ok = extract_verified_record_from_receipt_json_with_options(&elf, &lv, &ok_json, true)
-            .expect("authentic independent-kernel receipt passes");
+            .expect("authentic compiled-in pinned independent-kernel receipt passes");
         assert!(rec_ok.independent_kernel_verified);
         let rep_ok = compute_coverage_report(&elf, vec![rec_ok]).unwrap();
         assert!(rep_ok.provenance_verified);
+
+        // 1B. Without `--require-independent-kernel`, provenance_verified MUST remain false!
+        let rec_nonstrict =
+            extract_verified_record_from_receipt_json_with_options(&elf, &lv, &ok_json, false)
+                .expect("non-strict ingestion succeeds");
+        assert!(!rec_nonstrict.independent_kernel_verified);
+        let rep_nonstrict = compute_coverage_report(&elf, vec![rec_nonstrict]).unwrap();
+        assert!(!rep_nonstrict.provenance_verified);
+
+        // 1C. Synthetic fake tool hashes (e.g. `blake3("lean-4.35-bin")`) MUST fail closed under
+        //     `--require-independent-kernel` with `E_PCC_UNPINNED_TOOL_RECEIPT`!
+        let mut fake_lean = mk_valid_receipt();
+        fake_lean.lean_binary_sha256 = blake3::hash(b"lean-4.35-bin").to_hex().to_string();
+        let err_fake_lean = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&fake_lean).unwrap(),
+            true,
+        )
+        .expect_err("synthetic fake lean_binary_sha256 must fail closed");
+        assert_eq!(err_fake_lean.code, "E_PCC_UNPINNED_TOOL_RECEIPT");
+
+        let mut fake_nanoda = mk_valid_receipt();
+        fake_nanoda
+            .independent_kernel_recheck
+            .as_mut()
+            .unwrap()
+            .nanoda_sha256 = blake3::hash(b"nanoda-bin").to_hex().to_string();
+        let err_fake_nanoda = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&fake_nanoda).unwrap(),
+            true,
+        )
+        .expect_err("synthetic fake nanoda_sha256 must fail closed");
+        assert_eq!(err_fake_nanoda.code, "E_PCC_UNPINNED_TOOL_RECEIPT");
+
+        let mut fake_leanexport = mk_valid_receipt();
+        fake_leanexport
+            .independent_kernel_recheck
+            .as_mut()
+            .unwrap()
+            .leanexport_sha256 = blake3::hash(b"leanexport-bin").to_hex().to_string();
+        let err_fake_exp = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&fake_leanexport).unwrap(),
+            true,
+        )
+        .expect_err("synthetic fake leanexport_sha256 must fail closed");
+        assert_eq!(err_fake_exp.code, "E_PCC_UNPINNED_TOOL_RECEIPT");
+
+        let mut fake_paranoid = mk_valid_receipt();
+        fake_paranoid
+            .independent_kernel_recheck
+            .as_mut()
+            .unwrap()
+            .leanchecker_paranoid_sha256 =
+            blake3::hash(b"leanchecker-paranoid-bin").to_hex().to_string();
+        let err_fake_par = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&fake_paranoid).unwrap(),
+            true,
+        )
+        .expect_err("synthetic fake leanchecker_paranoid_sha256 must fail closed");
+        assert_eq!(err_fake_par.code, "E_PCC_UNPINNED_TOOL_RECEIPT");
+
+        // 1D. Unpinned `semantics_blake3` MUST fail closed under `--require-independent-kernel`
+        //     with `E_PCC_UNPINNED_SEMANTICS_RECEIPT`!
+        let mut fake_sem = mk_valid_receipt();
+        fake_sem.semantics_blake3 = blake3::hash(b"id_fn:sem:unpinned").to_hex().to_string();
+        let err_unpinned_sem = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&fake_sem).unwrap(),
+            true,
+        )
+        .expect_err("unpinned semantics_blake3 must fail closed");
+        assert_eq!(err_unpinned_sem.code, "E_PCC_UNPINNED_SEMANTICS_RECEIPT");
 
         // 2. Placeholder digests ("0000...", "bbbb...", empty) MUST fail closed with E_PCC_PLACEHOLDER_DIGEST!
         for bad_digest in ["0".repeat(64), "b".repeat(64), "ab".repeat(32), String::new()] {
@@ -2053,6 +2410,139 @@ mod tests {
         )
         .expect_err("missing leanchecker-paranoid pass must reject in strict mode");
         assert_eq!(err_par.code, "E_PCC_INDEPENDENT_KERNEL_REQUIRED");
+    }
+
+    #[test]
+    fn store_world_receipt_ingestion_binds_bytes_and_enforces_compiled_in_pins() {
+        let mut exec = vec![0x90u8; 96];
+        let fn_bytes = [0x53u8, 0x48, 0x83, 0xec, 0x60, 0x48, 0x83, 0xc4, 0x60, 0x5b, 0xc3, 0x90];
+        exec[32..44].copy_from_slice(&fn_bytes);
+        let elf = make_standard_exec_elf(&exec);
+        let lv = parse_elf64_loader_view(&elf).expect("loader view");
+        let raw_hash = blake3::hash(&fn_bytes).to_hex().to_string();
+        let dom_hash = hash_pcc_text_bytes(&fn_bytes);
+
+        let mk_sw_receipt = || VerifyStoreWorldPccReceipt {
+            schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            program: "wire_echo_be".to_string(),
+            fn_name: "wire_echo_be".to_string(),
+            stmt_blake3: blake3::hash(b"wire_echo_be:stmt").to_hex().to_string(),
+            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            caller_len: fn_bytes.len(),
+            linked_text_len: fn_bytes.len(),
+            frame_bytes: 96,
+            static_stack_bound_bytes: 104,
+            linked_text_blake3: dom_hash.clone(),
+            raw_linked_text_blake3: raw_hash.clone(),
+            verified_linked_text_hex: bytes_to_hex(&fn_bytes),
+            vaddr_start: 0x1020,
+            vaddr_end: 0x102c,
+            callees: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 42,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            independent_kernel_recheck: Some(
+                crate::pcc_store_world::StoreWorldIndependentKernelReport {
+                    nanoda_passed: true,
+                    nanoda_ms: 120,
+                    nanoda_declarations_checked: 4100,
+                    nanoda_stack_size_bytes: 8_388_608,
+                    leanexport_ms: 30,
+                    exported_bytes: 131072,
+                    export_blake3: blake3::hash(b"sw-export-ndjson").to_hex().to_string(),
+                    export_format_version: "3.1.0".to_string(),
+                    axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                    leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                    nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                    leanchecker_paranoid_passed: true,
+                    leanchecker_paranoid_ms: 210,
+                    leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256
+                        .to_string(),
+                },
+            ),
+        };
+
+        // 1. Authentic pinned StoreWorld receipt passes strict mode & sets provenance_verified=true!
+        let rec_ok = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_sw_receipt()).unwrap(),
+            true,
+        )
+        .expect("authentic pinned StoreWorld receipt passes");
+        assert_eq!(rec_ok.fn_name, "wire_echo_be");
+        assert_eq!(rec_ok.vaddr_start, 0x1020);
+        assert_eq!(rec_ok.vaddr_end, 0x102c);
+        assert_eq!(rec_ok.stack_bound, Some(104));
+        assert!(rec_ok.independent_kernel_verified);
+        let rep = compute_coverage_report(&elf, vec![rec_ok]).unwrap();
+        assert_eq!(rep.verified_exec_bytes, 12);
+        assert!(rep.provenance_verified);
+
+        // 2. Unpinned semantics hash rejected fail-closed with E_PCC_UNPINNED_SEMANTICS_RECEIPT!
+        let mut bad_sem = mk_sw_receipt();
+        bad_sem.semantics_blake3 = PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string();
+        let err_sem = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&bad_sem).unwrap(),
+            true,
+        )
+        .expect_err("wrong semantics pin for StoreWorld receipt must fail closed");
+        assert_eq!(err_sem.code, "E_PCC_UNPINNED_SEMANTICS_RECEIPT");
+
+        // 3. Synthetic fake tool hash rejected fail-closed with E_PCC_UNPINNED_TOOL_RECEIPT!
+        let mut bad_tool = mk_sw_receipt();
+        bad_tool
+            .independent_kernel_recheck
+            .as_mut()
+            .unwrap()
+            .nanoda_sha256 = blake3::hash(b"fake-nanoda").to_hex().to_string();
+        let err_tool = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&bad_tool).unwrap(),
+            true,
+        )
+        .expect_err("fake tool hash for StoreWorld receipt must fail closed");
+        assert_eq!(err_tool.code, "E_PCC_UNPINNED_TOOL_RECEIPT");
+
+        // 4. Legacy status="ok" rejected fail-closed with E_PCC_UNVERIFIED_RECEIPT!
+        let mut legacy_status = mk_sw_receipt();
+        legacy_status.status = "ok".to_string();
+        let err_status = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&legacy_status).unwrap(),
+            false,
+        )
+        .expect_err("status != verified must fail closed");
+        assert_eq!(err_status.code, "E_PCC_UNVERIFIED_RECEIPT");
+    }
+
+    #[test]
+    fn pinned_hw56_leaf_semantics_digests_match_head() {
+        let proof_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../verification/gpu-lower/proofs");
+        let resp_sem = crate::pcc_mem::compute_mem_semantics_blake3_for_mode(
+            &proof_dir,
+            crate::pcc_mem::ProofMode::RespIndexAvx512,
+        )
+        .expect("compute resp-index-avx512 semantics");
+        assert_eq!(resp_sem, PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3);
+        for (file, pin) in [
+            ("X86_64Fnv1aSem.lean", PINNED_LEAF_FNV1A_SEMANTICS_BLAKE3),
+            ("X86_64MemEqSem.lean", PINNED_LEAF_MEM_EQ_SEMANTICS_BLAKE3),
+            ("X86_64CksumSem.lean", PINNED_LEAF_CKSUM_SEMANTICS_BLAKE3),
+            ("X86_64VirtioDmaSem.lean", PINNED_LEAF_VIRTIO_DMA_SEMANTICS_BLAKE3),
+        ] {
+            let raw = fs::read(proof_dir.join(file)).expect("read leaf lean file");
+            let actual = blake3::hash(&raw).to_hex().to_string();
+            assert_eq!(actual, pin, "leaf semantics pin mismatch for {file}");
+        }
     }
 
     #[test]

@@ -347,7 +347,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
                     "status": "error",
                     "verified": false,
                     "error_code": "E_USAGE",
-                    "error": "verify-store-world-pcc requires --program <wire_echo_be|kv_wire_tx> --elf <LINKED.so> --witness <WITNESS.json> [--elf-symbol <SYM>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel]"
+                    "error": "verify-store-world-pcc requires --program <wire_echo_be|kv_wire_tx> --elf <LINKED.so> --witness <WITNESS.json> [--elf-symbol <SYM>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel] [--allow-unpinned-semantics]"
                 })
             );
             std::process::exit(2);
