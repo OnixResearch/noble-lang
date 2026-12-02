@@ -2,8 +2,10 @@
   "schema": "noble-hw56-6kernel-virtio-unikernel-receipt/v1",
   "milestone": "HW-56",
   "status": "PASS",
-  "generated_at_utc": "2026-12-02T13:18:28.875Z",
-  "total_wall_ms": 962355.2,
+  "git_commit": "8679c02f3d122bf401cac64cc490f30e76d7020e",
+  "noble_pcc_sha256": "b3f58b689d9805571fa09c9348a8fdc4e1ff0deb9ab4ac155dcd7da4dee9b6aa",
+  "generated_at_utc": "2026-12-02T15:55:42.468Z",
+  "total_wall_ms": 1783114.4,
   "host_environment": {
     "kvm_available": true,
     "cloud_hypervisor_version": "cloud-hypervisor v54.0.0",
@@ -34,24 +36,42 @@
         "fn_name": "resp_index_lf_avx512",
         "text_bytes": 191,
         "text_blake3": "b9121db447ad32af9bcc1e9270ea30e7ebb9cb223795439cbe85b2a77c0cc920",
-        "lean_verification": {
-          "module": "X86_64RespIndexSem",
-          "theorem": "X86_64RespIndexSem.resp_index_lf_avx512_unbounded_refines",
+        "pcc_leaf_receipt": {
+          "schema": "noble-pcc-leaf-verify/v1",
+          "status": "verified",
+          "verified": true,
           "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
-          "nanoda_passed": true,
-          "nanoda_ms": 2303,
-          "nanoda_declarations_checked": 4135,
-          "nanoda_report": {
+          "leaf_name": "resp_index_lf_avx512",
+          "fn_name": "resp_index_lf_avx512",
+          "elf_path": "/tmp/ag-hw56-leaf-pcc-935Nts/noble-hw56-6kern-ch-tap0.elf",
+          "elf_blake3": "ac95e8ce329ae37e48406f4ded9c7c39d5a436d2be29296f27123216c412b083",
+          "vaddr_start": 2146304,
+          "vaddr_end": 2146495,
+          "text_size_bytes": 191,
+          "text_bytes_hex": "31c04885d20f8eb30000004885c90f8eaa00000041b80a00000062d27d487ac04531c94989d04983e0c0743b62b17f486f0c0f62f1754874c8c461fb93d14d85d2741bf34d0fbcda4d01cb4c891cc648ffc04839c87464c4c2a8f3ca75e54983c1404d39c172c54989d04d29c8744c49c7c2ffffffff41bb400000004d29c3c442a3f7d2c4c1fb92d262b17fca6f0c0f62f1754a74c8c461fb93d14d85d2741bf34d0fbcda4d01cb4c891cc648ffc04839c87407c4c2a8f3ca75e5c5f877c3",
+          "text_blake3": "b9121db447ad32af9bcc1e9270ea30e7ebb9cb223795439cbe85b2a77c0cc920",
+          "ssa_blake3": "396fb79bba1157ab1284c8192d17c7ee3add9c0266838490a36ba380ee570a4e",
+          "stmt_blake3": "22cedb3dc4de33b35808722b8c829782527e89e03d9e657b8a8db954c6c5dac1",
+          "semantics_blake3": "a90c0c8071d1d42f56890d84ad4d4f41d41d0155b2f3b6f3e923aa639d5378b4",
+          "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+          "lean_ms": 684,
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "static_stack_bound_bytes": 0,
+          "independent_kernel_recheck": {
             "nanoda_passed": true,
-            "nanoda_ms": 2303,
-            "nanoda_declarations_checked": 4135,
+            "nanoda_ms": 2646,
+            "nanoda_declarations_checked": 4286,
             "nanoda_stack_size_bytes": 8388608,
             "leanchecker_paranoid_passed": true,
-            "leanchecker_paranoid_ms": 130604,
+            "leanchecker_paranoid_ms": 137406,
             "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
-            "leanexport_ms": 1449,
-            "exported_bytes": 30432563,
-            "export_blake3": "21ee508274eb73e9eacba2127ef265deadd05911c5e44eb95bf3b940df3799f6",
+            "leanexport_ms": 1539,
+            "exported_bytes": 29954552,
+            "export_blake3": "dfce158e336f5f3438e2ddddc74dd1a083ce459758f3a1e4981628537c1883aa",
             "export_format_version": "3.1.0",
             "axioms": [
               "propext",
@@ -60,16 +80,7 @@
             ],
             "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
             "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770"
-          },
-          "leanchecker_paranoid_passed": true,
-          "leanchecker_paranoid_ms": 130604,
-          "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
-          "axioms": [
-            "propext",
-            "Classical.choice",
-            "Quot.sound"
-          ],
-          "native_axioms_count": 0
+          }
         }
       },
       {
@@ -78,56 +89,51 @@
         "fn_name": "fnv1a_hash_u8",
         "text_bytes": 47,
         "text_blake3": "7fbc66de9f69a261873c796289b198d13065a7e016d93b4c8f556eb6792ddf43",
-        "lean_verification": {
-          "module": "X86_64Fnv1aSem",
-          "check_module": "Check_fnv1a",
-          "theorem": "X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines",
-          "emitted_bytes_eq_theorem": "emittedBytes_eq_proved",
-          "emitted_bytes_eq_proof_method": "rfl",
-          "audited_theorem_roots": [
-            "X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines",
-            "emittedBytes_eq_proved"
-          ],
-          "bytes_ident": "X86_64Fnv1aSem.fnv1aHashU8Bytes",
-          "emitted_bytes_match_lean_proved": true,
+        "pcc_leaf_receipt": {
+          "schema": "noble-pcc-leaf-verify/v1",
+          "status": "verified",
+          "verified": true,
           "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
-          "lean_ms": 2931,
-          "semantics_blake3": "4732a547d1b8b2d369429c5a6f1e4a71bc6403fc1b493c83fb180e7a4ff7161b",
-          "stmt_blake3": "c59f554e8e586cc23e00b10193c751561d1040cba7ebe87478f644fc3a4f96ec",
-          "nanoda_passed": true,
-          "nanoda_ms": 714,
-          "nanoda_declarations_checked": 3212,
-          "emitted_bytes_eq_nanoda_passed": true,
-          "nanoda_report": {
+          "leaf_name": "fnv1a_hash_u8",
+          "fn_name": "fnv1a_hash_u8",
+          "elf_path": "/tmp/ag-hw56-leaf-pcc-935Nts/noble-hw56-6kern-ch-tap0.elf",
+          "elf_blake3": "ac95e8ce329ae37e48406f4ded9c7c39d5a436d2be29296f27123216c412b083",
+          "vaddr_start": 2146816,
+          "vaddr_end": 2146863,
+          "text_size_bytes": 47,
+          "text_bytes_hex": "48b825232284e49cf2cb4885f67e1f49b8b30100000001000031c90fb6140f4831d0490fafc048ffc14839f172edc3",
+          "text_blake3": "7fbc66de9f69a261873c796289b198d13065a7e016d93b4c8f556eb6792ddf43",
+          "ssa_blake3": "e56cd8f06dd8facc149b4a08ae5a7ec77d8b8a39ccf5b57d34a346584337143d",
+          "stmt_blake3": "8e78627912e55fecef8a44c0a363405554a552621a3d3fe416576ae2e3b1ce8e",
+          "semantics_blake3": "658b7a15650814960020feaba35078b259225eca1037c7e394402772aa1e6ac1",
+          "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+          "lean_ms": 643,
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "static_stack_bound_bytes": 0,
+          "independent_kernel_recheck": {
             "nanoda_passed": true,
-            "nanoda_ms": 714,
+            "nanoda_ms": 786,
             "nanoda_declarations_checked": 3212,
             "nanoda_stack_size_bytes": 8388608,
             "leanchecker_paranoid_passed": true,
-            "leanchecker_paranoid_ms": 106068,
+            "leanchecker_paranoid_ms": 112123,
             "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
-            "leanexport_ms": 1055,
-            "exported_bytes": 16804169,
-            "export_blake3": "a3b6a37689328c389a842e7c6eb60298147fd9ebc0a9549f76cf583b864900a3",
+            "leanexport_ms": 1106,
+            "exported_bytes": 16804190,
+            "export_blake3": "12b179bb64ea06d44d2838487ebc06ed3d28c2c0d1671d3fbeda321160b2a6d6",
             "export_format_version": "3.1.0",
             "axioms": [
+              "propext",
               "Classical.choice",
-              "Quot.sound",
-              "propext"
+              "Quot.sound"
             ],
             "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
             "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770"
-          },
-          "leanchecker_paranoid_passed": true,
-          "leanchecker_paranoid_ms": 106068,
-          "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
-          "axioms": [
-            "Classical.choice",
-            "Quot.sound",
-            "propext"
-          ],
-          "emitted_bytes_eq_axioms": [],
-          "native_axioms_count": 0
+          }
         }
       },
       {
@@ -136,56 +142,51 @@
         "fn_name": "bytes_eq_avx512",
         "text_bytes": 134,
         "text_blake3": "a23d4a786ad006b36f0a10b8927b3c52da07de4f93e41f075e8abdb592ac8d6f",
-        "lean_verification": {
-          "module": "X86_64MemEqSem",
-          "check_module": "Check_bytes_eq",
-          "theorem": "X86_64MemEqSem.bytes_eq_avx512_unbounded_refines",
-          "emitted_bytes_eq_theorem": "emittedBytes_eq_proved",
-          "emitted_bytes_eq_proof_method": "rfl",
-          "audited_theorem_roots": [
-            "X86_64MemEqSem.bytes_eq_avx512_unbounded_refines",
-            "emittedBytes_eq_proved"
-          ],
-          "bytes_ident": "X86_64MemEqSem.bytesEqAvx512Bytes",
-          "emitted_bytes_match_lean_proved": true,
+        "pcc_leaf_receipt": {
+          "schema": "noble-pcc-leaf-verify/v1",
+          "status": "verified",
+          "verified": true,
           "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
-          "lean_ms": 28307,
-          "semantics_blake3": "156442dec7c8a537921ee83cdb7a1f1e04797e0c278dfe85985399fc3e0694d0",
-          "stmt_blake3": "def4b4e2bcad23d491835c447d4daf6ed149cae1a08459e18b092825ba1d6fa7",
-          "nanoda_passed": true,
-          "nanoda_ms": 1368,
-          "nanoda_declarations_checked": 3476,
-          "emitted_bytes_eq_nanoda_passed": true,
-          "nanoda_report": {
+          "leaf_name": "bytes_eq_avx512",
+          "fn_name": "bytes_eq_avx512",
+          "elf_path": "/tmp/ag-hw56-leaf-pcc-935Nts/noble-hw56-6kern-ch-tap0.elf",
+          "elf_blake3": "ac95e8ce329ae37e48406f4ded9c7c39d5a436d2be29296f27123216c412b083",
+          "vaddr_start": 2147328,
+          "vaddr_end": 2147462,
+          "text_size_bytes": 134,
+          "text_bytes_hex": "4885d27e754531c04989d24983e2c0742862b17f486f040762b17f486f0c0662f17d4874c9c461fb93c94983f9ff75504983c0404d39d072d84989d24d29c2743649c7c1ffffffffb9400000004c29d149d3e9c4c1fb92d162b17fca6f040762b17fca6f0c0662f17d4874c9c461fb93c94983f9ff7509c5f877b801000000c3c5f87731c0c3",
+          "text_blake3": "a23d4a786ad006b36f0a10b8927b3c52da07de4f93e41f075e8abdb592ac8d6f",
+          "ssa_blake3": "e5006b64722d7adacd5d5f622c1e941f9f0a2e49fe8138952aad25c072cca629",
+          "stmt_blake3": "bbef06cc729849c6d9c237c291d3230029980c44e5150ba797eb090204f7593b",
+          "semantics_blake3": "d44c623d8f78883cd8c6981c8186d80f264f3463d64f3497002757f6417d8a42",
+          "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+          "lean_ms": 664,
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "static_stack_bound_bytes": 0,
+          "independent_kernel_recheck": {
             "nanoda_passed": true,
-            "nanoda_ms": 1368,
+            "nanoda_ms": 1439,
             "nanoda_declarations_checked": 3476,
             "nanoda_stack_size_bytes": 8388608,
             "leanchecker_paranoid_passed": true,
-            "leanchecker_paranoid_ms": 166177,
+            "leanchecker_paranoid_ms": 161533,
             "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
-            "leanexport_ms": 1114,
-            "exported_bytes": 17331164,
-            "export_blake3": "1932edfad22607063b8df1c673c25ab31d7895dac3de8acff709ad716265c9aa",
+            "leanexport_ms": 1126,
+            "exported_bytes": 17331171,
+            "export_blake3": "14744daf238266b061108bff7542eedb439d6c6caf55c9c467cabce17ff195b6",
             "export_format_version": "3.1.0",
             "axioms": [
+              "propext",
               "Classical.choice",
-              "Quot.sound",
-              "propext"
+              "Quot.sound"
             ],
             "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
             "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770"
-          },
-          "leanchecker_paranoid_passed": true,
-          "leanchecker_paranoid_ms": 166177,
-          "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
-          "axioms": [
-            "Classical.choice",
-            "Quot.sound",
-            "propext"
-          ],
-          "emitted_bytes_eq_axioms": [],
-          "native_axioms_count": 0
+          }
         }
       },
       {
@@ -194,56 +195,51 @@
         "fn_name": "rfc1071_cksum_u8",
         "text_bytes": 215,
         "text_blake3": "944bc483b348e19cf23ce823e79ac3124cb1368c4ee6a11c62a69d66e168c0ca",
-        "lean_verification": {
-          "module": "X86_64CksumSem",
-          "check_module": "Check_cksum",
-          "theorem": "X86_64CksumSem.rfc1071_cksum_u8_unbounded_refines",
-          "emitted_bytes_eq_theorem": "emittedBytes_eq_proved",
-          "emitted_bytes_eq_proof_method": "rfl",
-          "audited_theorem_roots": [
-            "X86_64CksumSem.rfc1071_cksum_u8_unbounded_refines",
-            "emittedBytes_eq_proved"
-          ],
-          "bytes_ident": "X86_64CksumSem.rfc1071CksumBytes",
-          "emitted_bytes_match_lean_proved": true,
+        "pcc_leaf_receipt": {
+          "schema": "noble-pcc-leaf-verify/v1",
+          "status": "verified",
+          "verified": true,
           "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
-          "lean_ms": 26662,
-          "semantics_blake3": "ae7d34d30af7b0cfe70b2b94ccb949085744ccd8504104a5dfd5063a734063c4",
-          "stmt_blake3": "d15b318e06c4631d656540ba831a6a116ca53cdd88a4e5df214b8489dd3c317b",
-          "nanoda_passed": true,
-          "nanoda_ms": 5735,
-          "nanoda_declarations_checked": 3946,
-          "emitted_bytes_eq_nanoda_passed": true,
-          "nanoda_report": {
+          "leaf_name": "rfc1071_cksum_u8",
+          "fn_name": "rfc1071_cksum_u8",
+          "elf_path": "/tmp/ag-hw56-leaf-pcc-935Nts/noble-hw56-6kern-ch-tap0.elf",
+          "elf_blake3": "ac95e8ce329ae37e48406f4ded9c7c39d5a436d2be29296f27123216c412b083",
+          "vaddr_start": 2147840,
+          "vaddr_end": 2148055,
+          "text_size_bytes": 215,
+          "text_bytes_hex": "31c04531c04989f14983e1e04d39c873204a0304074a134407084a134407104a134407184883d0004983c0204d39c872e04989f14983e1f84d39c873114a0304074883d0004983c0084d39c872ef4989f14983e1fe4d39c87315420fb70c074801c84883d0004983c0024d39c872eb4939f0730c420fb60c074801c84883d0004889c148c1e92001c883d00089c1c1e91025ffff000001c889c1c1e91025ffff000001c889c1c1e908c1e00809c825ffff00004801d04889c148c1e91025ffff00004801c889c1c1e91025ffff000001c835ffff0000c3",
+          "text_blake3": "944bc483b348e19cf23ce823e79ac3124cb1368c4ee6a11c62a69d66e168c0ca",
+          "ssa_blake3": "bc59a6755f706f093966241b9893cc2fdff7151b0a74bfd46f0c0ea2701b280e",
+          "stmt_blake3": "134500219390cb1ee130fe19f5a6221e09ec4bee6e4a2611e015eabb4e4995b6",
+          "semantics_blake3": "b4dc49263ba0bba7f82eb2855949ae0a72d98389d16e51b9ed2a077551c33d01",
+          "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+          "lean_ms": 654,
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "static_stack_bound_bytes": 0,
+          "independent_kernel_recheck": {
             "nanoda_passed": true,
-            "nanoda_ms": 5735,
+            "nanoda_ms": 5382,
             "nanoda_declarations_checked": 3946,
             "nanoda_stack_size_bytes": 8388608,
             "leanchecker_paranoid_passed": true,
-            "leanchecker_paranoid_ms": 121521,
+            "leanchecker_paranoid_ms": 120370,
             "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
-            "leanexport_ms": 2031,
-            "exported_bytes": 41930382,
-            "export_blake3": "697d7b5c27ea4bf770ab48f99b40deec04b9977062938f812fca781b1974f03e",
+            "leanexport_ms": 1770,
+            "exported_bytes": 41930411,
+            "export_blake3": "de6ffe7e8f65f1797b79efe890b5d4f2c4cb2f28e6b2a9c95faeb2c3b9830014",
             "export_format_version": "3.1.0",
             "axioms": [
+              "propext",
               "Classical.choice",
-              "Quot.sound",
-              "propext"
+              "Quot.sound"
             ],
             "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
             "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770"
-          },
-          "leanchecker_paranoid_passed": true,
-          "leanchecker_paranoid_ms": 121521,
-          "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
-          "axioms": [
-            "Classical.choice",
-            "Quot.sound",
-            "propext"
-          ],
-          "emitted_bytes_eq_axioms": [],
-          "native_axioms_count": 0
+          }
         }
       },
       {
@@ -252,56 +248,51 @@
         "fn_name": "virtio_rx_consume_validate",
         "text_bytes": 119,
         "text_blake3": "a8d8c2dc2ad708e55dc4947230266c7d762299c049ed40ff59e225542325e1d6",
-        "lean_verification": {
-          "module": "X86_64VirtioDmaSem",
-          "check_module": "Check_virtio_consume",
-          "theorem": "X86_64VirtioDmaSem.virtio_rx_consume_validate_sound",
-          "emitted_bytes_eq_theorem": "emittedBytes_eq_proved",
-          "emitted_bytes_eq_proof_method": "rfl",
-          "audited_theorem_roots": [
-            "X86_64VirtioDmaSem.virtio_rx_consume_validate_sound",
-            "emittedBytes_eq_proved"
-          ],
-          "bytes_ident": "X86_64VirtioDmaSem.virtioRxConsumeValidateBytes",
-          "emitted_bytes_match_lean_proved": true,
+        "pcc_leaf_receipt": {
+          "schema": "noble-pcc-leaf-verify/v1",
+          "status": "verified",
+          "verified": true,
           "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
-          "lean_ms": 7849,
-          "semantics_blake3": "9fbc1aee293cf96f68e663b71a252b3c10902e9c416d6bf1a93ca5a0332ac27b",
-          "stmt_blake3": "09b21cf890138261f1da0d1b8cf8f2d37d6dbe98c231a6b1a36febd913905bc3",
-          "nanoda_passed": true,
-          "nanoda_ms": 1590,
-          "nanoda_declarations_checked": 3578,
-          "emitted_bytes_eq_nanoda_passed": true,
-          "nanoda_report": {
+          "leaf_name": "virtio_rx_consume_validate",
+          "fn_name": "virtio_rx_consume_validate",
+          "elf_path": "/tmp/ag-hw56-leaf-pcc-935Nts/noble-hw56-6kern-ch-tap0.elf",
+          "elf_blake3": "ac95e8ce329ae37e48406f4ded9c7c39d5a436d2be29296f27123216c412b083",
+          "vaddr_start": 2148352,
+          "vaddr_end": 2148471,
+          "text_size_bytes": 119,
+          "text_bytes_hex": "0fb74702440fb7024439c0744f0faee84589c14181e1ff000000468b54cf04468b5ccf084181fa000100007332420fb6041683f80175304939cb7f3342c604160041ffc04181e0ffff00004c89024c8952084c895a10b801000000c331c0c348c7c0ffffffffc348c7c0feffffffc348c7c0fdffffffc3",
+          "text_blake3": "a8d8c2dc2ad708e55dc4947230266c7d762299c049ed40ff59e225542325e1d6",
+          "ssa_blake3": "0ffda9fa58417001120fc8ca44ba90a244113b9b76dc309e58b752fa5efea231",
+          "stmt_blake3": "06dbe0c7fdeb45b28ab64bd18d40dd493b3719eef76a1512468689a71409cd78",
+          "semantics_blake3": "cc655650e0aa87ffe3bb42f51e04a755ff45869533fd6240e109fc1e1a3ceed8",
+          "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+          "lean_ms": 654,
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "static_stack_bound_bytes": 0,
+          "independent_kernel_recheck": {
             "nanoda_passed": true,
-            "nanoda_ms": 1590,
+            "nanoda_ms": 1700,
             "nanoda_declarations_checked": 3578,
             "nanoda_stack_size_bytes": 8388608,
             "leanchecker_paranoid_passed": true,
-            "leanchecker_paranoid_ms": 109905,
+            "leanchecker_paranoid_ms": 115069,
             "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
-            "leanexport_ms": 1197,
-            "exported_bytes": 17474355,
-            "export_blake3": "7058a574c537226170a1a26412c1e04fde32d3d10a191ee6c8dddb9a1be6f6a6",
+            "leanexport_ms": 1258,
+            "exported_bytes": 17474367,
+            "export_blake3": "5102c158242f595106b4adb01fb7e02005ec6e6ff7c965165fb81b764e708641",
             "export_format_version": "3.1.0",
             "axioms": [
+              "propext",
               "Classical.choice",
-              "Quot.sound",
-              "propext"
+              "Quot.sound"
             ],
             "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
             "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770"
-          },
-          "leanchecker_paranoid_passed": true,
-          "leanchecker_paranoid_ms": 109905,
-          "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
-          "axioms": [
-            "Classical.choice",
-            "Quot.sound",
-            "propext"
-          ],
-          "emitted_bytes_eq_axioms": [],
-          "native_axioms_count": 0
+          }
         }
       },
       {
@@ -310,62 +301,57 @@
         "fn_name": "virtio_rx_recycle_avail",
         "text_bytes": 84,
         "text_blake3": "2852a9914d71fbcd89309127b5be24f14aa64dd7ae2430a4e9a39fd0fc3f0fe0",
-        "lean_verification": {
-          "module": "X86_64VirtioDmaSem",
-          "check_module": "Check_virtio_recycle",
-          "theorem": "X86_64VirtioDmaSem.virtio_rx_recycle_avail_sound",
-          "emitted_bytes_eq_theorem": "emittedBytes_eq_proved",
-          "emitted_bytes_eq_proof_method": "rfl",
-          "audited_theorem_roots": [
-            "X86_64VirtioDmaSem.virtio_rx_recycle_avail_sound",
-            "emittedBytes_eq_proved"
-          ],
-          "bytes_ident": "X86_64VirtioDmaSem.virtioRxRecycleAvailBytes",
-          "emitted_bytes_match_lean_proved": true,
+        "pcc_leaf_receipt": {
+          "schema": "noble-pcc-leaf-verify/v1",
+          "status": "verified",
+          "verified": true,
           "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
-          "lean_ms": 609,
-          "semantics_blake3": "9fbc1aee293cf96f68e663b71a252b3c10902e9c416d6bf1a93ca5a0332ac27b",
-          "stmt_blake3": "c398d33e7200634ef3314a62502e1e016d0b4ea1202d51c8a2c16ae877d53295",
-          "nanoda_passed": true,
-          "nanoda_ms": 1266,
-          "nanoda_declarations_checked": 3316,
-          "emitted_bytes_eq_nanoda_passed": true,
-          "nanoda_report": {
+          "leaf_name": "virtio_rx_recycle_avail",
+          "fn_name": "virtio_rx_recycle_avail",
+          "elf_path": "/tmp/ag-hw56-leaf-pcc-935Nts/noble-hw56-6kern-ch-tap0.elf",
+          "elf_blake3": "ac95e8ce329ae37e48406f4ded9c7c39d5a436d2be29296f27123216c412b083",
+          "vaddr_start": 2148864,
+          "vaddr_end": 2148948,
+          "text_size_bytes": 84,
+          "text_bytes_hex": "4881f900010000733b0fb6040e85c0753bc6040e01440fb7024589c14181e1ff0000006642894c4f040faef841ffc04181e0ffff000066448947024c8902b801000000c348c7c0ffffffffc348c7c0feffffffc3",
+          "text_blake3": "2852a9914d71fbcd89309127b5be24f14aa64dd7ae2430a4e9a39fd0fc3f0fe0",
+          "ssa_blake3": "946d81e3c291ef78cd809aa7050522e5094a4a9a9b2b044599b2ae9cb37feb84",
+          "stmt_blake3": "f0d8dfcc57e5f5ac019fe255c29fe19cc021725c1854187f36fe608a7961fe2e",
+          "semantics_blake3": "cc655650e0aa87ffe3bb42f51e04a755ff45869533fd6240e109fc1e1a3ceed8",
+          "lean_binary_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+          "lean_ms": 644,
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "static_stack_bound_bytes": 0,
+          "independent_kernel_recheck": {
             "nanoda_passed": true,
-            "nanoda_ms": 1266,
+            "nanoda_ms": 1338,
             "nanoda_declarations_checked": 3316,
             "nanoda_stack_size_bytes": 8388608,
             "leanchecker_paranoid_passed": true,
-            "leanchecker_paranoid_ms": 115304,
+            "leanchecker_paranoid_ms": 110677,
             "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
-            "leanexport_ms": 1084,
-            "exported_bytes": 15047011,
-            "export_blake3": "1316a47dc2052afc4644d55c76e3235882e1d86351004812cc1ae7c14bdee027",
+            "leanexport_ms": 1137,
+            "exported_bytes": 15047020,
+            "export_blake3": "6776956770c2f29418ff52efe274fe92918480667eba8c9d35310309d1fb7d67",
             "export_format_version": "3.1.0",
             "axioms": [
+              "propext",
               "Classical.choice",
-              "Quot.sound",
-              "propext"
+              "Quot.sound"
             ],
             "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
             "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770"
-          },
-          "leanchecker_paranoid_passed": true,
-          "leanchecker_paranoid_ms": 115304,
-          "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
-          "axioms": [
-            "Classical.choice",
-            "Quot.sound",
-            "propext"
-          ],
-          "emitted_bytes_eq_axioms": [],
-          "native_axioms_count": 0
+          }
         }
       }
     ]
   },
   "monotonic_coverage_gate": {
-    "authoritative_source": "noble-pcc coverage-report --require-independent-kernel + check-coverage-gate --require-verified-slots 6 --min-verified-exec-bytes 790 (loader-view PF_X PT_LOAD)",
+    "authoritative_source": "noble-pcc verify-leaf-pcc (final PVH ELF) -> coverage-report --require-independent-kernel -> check-coverage-gate --require-verified-slots 6 --min-verified-exec-bytes 790 --require-provenance",
     "baseline_4kernel_loader_view_report": {
       "schema": "noble-pcc-coverage-report/v1",
       "image_id": "ea76d85fffa4e2abc98e55c7c1c1fe6a969e976eaf1a01ecb67bc16197cf1298",
@@ -406,8 +392,8 @@
           "vaddr_start": 2154496,
           "vaddr_end": 2154687,
           "code_blake3": "1d823bea0ade3006df3d14677a16b532aabc415bcf5746f5aea131cf417a1320",
-          "ssa_blake3": "59b617b121619ce2439b724f599506900ead856a5f9cf52a0c003a166e0fad25",
-          "contract_hash": "d73ddaaf4ec224aac62dcb552bea918dbcd4be798652d085ce0ad019fdac4a84",
+          "ssa_blake3": "396fb79bba1157ab1284c8192d17c7ee3add9c0266838490a36ba380ee570a4e",
+          "contract_hash": "e6b7a588952e1dd2c2a7f63e802d429e0811e15fffc233d617afa45b57badd59",
           "stack_bound": 0,
           "step_bound": null,
           "callee_hashes": [],
@@ -418,8 +404,8 @@
           "vaddr_start": 2155520,
           "vaddr_end": 2155567,
           "code_blake3": "4aff7e77c88a4e9775a1dee5b0f42f2211a6bebdbf502f668df13ca25c708858",
-          "ssa_blake3": "3cb4a574ecf498f5f87cc773217bc6e0b1eaf3ce71b33866b2517c7b009ac2c0",
-          "contract_hash": "b487d9fc951c17a2fbeaa1309f0d20c98ad9bf9fb4ebbda727cc95ea0555248a",
+          "ssa_blake3": "e56cd8f06dd8facc149b4a08ae5a7ec77d8b8a39ccf5b57d34a346584337143d",
+          "contract_hash": "044a61e4d84ef5b5475d8fe70eb5674d22cff35a85f52dc0ef504275bfe5f217",
           "stack_bound": 0,
           "step_bound": null,
           "callee_hashes": [],
@@ -430,8 +416,8 @@
           "vaddr_start": 2156544,
           "vaddr_end": 2156678,
           "code_blake3": "1686a304de07f40a0ec2e736d7f3aeb2642c7791875d5e1671c5d4d89e23f8f8",
-          "ssa_blake3": "5931cb43bcb72de223e33c682c37bb5b5ef01d0f8e5f740781d6ae4d09362140",
-          "contract_hash": "29bfd7922af23406af553f6b492f557e73dd246f9c001354465bf44088a3101b",
+          "ssa_blake3": "e5006b64722d7adacd5d5f622c1e941f9f0a2e49fe8138952aad25c072cca629",
+          "contract_hash": "5893adc1cb908406a39116766a5636c7a9c40b1ad2ff5e2de93dc763648cb094",
           "stack_bound": 0,
           "step_bound": null,
           "callee_hashes": [],
@@ -442,8 +428,8 @@
           "vaddr_start": 2157568,
           "vaddr_end": 2157783,
           "code_blake3": "19d7c52c719b4bbbb35eff4f45f5c3dd0becddec8ef57a212317e7df048f63d6",
-          "ssa_blake3": "8e76de35d9a9468c664bfcf52a3be7479df8d41ecc8e1733b724699f675b5677",
-          "contract_hash": "74f179b718ee065f56fbb7392fc4af9f2ec5b14b4f92408900685a6366de9781",
+          "ssa_blake3": "bc59a6755f706f093966241b9893cc2fdff7151b0a74bfd46f0c0ea2701b280e",
+          "contract_hash": "9bb03f4c666d9f2b65ee865d0d95dc85924fa9d9abc5584267d7857f92b0a5bd",
           "stack_bound": 0,
           "step_bound": null,
           "callee_hashes": [],
@@ -499,8 +485,8 @@
           "vaddr_start": 2146304,
           "vaddr_end": 2146495,
           "code_blake3": "1d823bea0ade3006df3d14677a16b532aabc415bcf5746f5aea131cf417a1320",
-          "ssa_blake3": "59b617b121619ce2439b724f599506900ead856a5f9cf52a0c003a166e0fad25",
-          "contract_hash": "d73ddaaf4ec224aac62dcb552bea918dbcd4be798652d085ce0ad019fdac4a84",
+          "ssa_blake3": "396fb79bba1157ab1284c8192d17c7ee3add9c0266838490a36ba380ee570a4e",
+          "contract_hash": "e6b7a588952e1dd2c2a7f63e802d429e0811e15fffc233d617afa45b57badd59",
           "stack_bound": 0,
           "step_bound": null,
           "callee_hashes": [],
@@ -511,8 +497,8 @@
           "vaddr_start": 2146816,
           "vaddr_end": 2146863,
           "code_blake3": "4aff7e77c88a4e9775a1dee5b0f42f2211a6bebdbf502f668df13ca25c708858",
-          "ssa_blake3": "3cb4a574ecf498f5f87cc773217bc6e0b1eaf3ce71b33866b2517c7b009ac2c0",
-          "contract_hash": "b487d9fc951c17a2fbeaa1309f0d20c98ad9bf9fb4ebbda727cc95ea0555248a",
+          "ssa_blake3": "e56cd8f06dd8facc149b4a08ae5a7ec77d8b8a39ccf5b57d34a346584337143d",
+          "contract_hash": "044a61e4d84ef5b5475d8fe70eb5674d22cff35a85f52dc0ef504275bfe5f217",
           "stack_bound": 0,
           "step_bound": null,
           "callee_hashes": [],
@@ -523,8 +509,8 @@
           "vaddr_start": 2147328,
           "vaddr_end": 2147462,
           "code_blake3": "1686a304de07f40a0ec2e736d7f3aeb2642c7791875d5e1671c5d4d89e23f8f8",
-          "ssa_blake3": "5931cb43bcb72de223e33c682c37bb5b5ef01d0f8e5f740781d6ae4d09362140",
-          "contract_hash": "29bfd7922af23406af553f6b492f557e73dd246f9c001354465bf44088a3101b",
+          "ssa_blake3": "e5006b64722d7adacd5d5f622c1e941f9f0a2e49fe8138952aad25c072cca629",
+          "contract_hash": "5893adc1cb908406a39116766a5636c7a9c40b1ad2ff5e2de93dc763648cb094",
           "stack_bound": 0,
           "step_bound": null,
           "callee_hashes": [],
@@ -535,8 +521,8 @@
           "vaddr_start": 2147840,
           "vaddr_end": 2148055,
           "code_blake3": "19d7c52c719b4bbbb35eff4f45f5c3dd0becddec8ef57a212317e7df048f63d6",
-          "ssa_blake3": "8e76de35d9a9468c664bfcf52a3be7479df8d41ecc8e1733b724699f675b5677",
-          "contract_hash": "74f179b718ee065f56fbb7392fc4af9f2ec5b14b4f92408900685a6366de9781",
+          "ssa_blake3": "bc59a6755f706f093966241b9893cc2fdff7151b0a74bfd46f0c0ea2701b280e",
+          "contract_hash": "9bb03f4c666d9f2b65ee865d0d95dc85924fa9d9abc5584267d7857f92b0a5bd",
           "stack_bound": 0,
           "step_bound": null,
           "callee_hashes": [],
@@ -547,8 +533,8 @@
           "vaddr_start": 2148352,
           "vaddr_end": 2148471,
           "code_blake3": "d4f7329bb55dbac8b1570183a1425d38dfeeb6bd734018f5c955ab4d6b49389d",
-          "ssa_blake3": "c1d08a2b9943b176761fc7991493fdaaea4c3b0ccbb0126c27950276118d81a1",
-          "contract_hash": "487c56ed57db57e8a58fbf984d3d446c70bbf847bc1472744851975cd2c9ae5a",
+          "ssa_blake3": "0ffda9fa58417001120fc8ca44ba90a244113b9b76dc309e58b752fa5efea231",
+          "contract_hash": "a6f56b104d18668c39e0142b384768fc48b3a7a267480c12cada9776a73b8afb",
           "stack_bound": 0,
           "step_bound": null,
           "callee_hashes": [],
@@ -559,8 +545,8 @@
           "vaddr_start": 2148864,
           "vaddr_end": 2148948,
           "code_blake3": "3c4ef0248426a2240b1ba04ef99aec628723fe44d92a2dd030e3f2cdff2da134",
-          "ssa_blake3": "b6c064ea6513ebe2fb00fc1086e0804389a22322ca981fdd2561297316815e5f",
-          "contract_hash": "0fdbdfc4c823d609c65e53622431ac236b8b19f784ff0f9b347de88591a58d98",
+          "ssa_blake3": "946d81e3c291ef78cd809aa7050522e5094a4a9a9b2b044599b2ae9cb37feb84",
+          "contract_hash": "71663fdb450410056eb508a6b61b1b6fca3666cb250932439e649560e64cef1f",
           "stack_bound": 0,
           "step_bound": null,
           "callee_hashes": [],
@@ -690,7 +676,7 @@
       "added_verified_ranges": [],
       "removed_verified_ranges": [],
       "error_code": "E_PCC_VERIFIED_SLOTS_BELOW_MIN",
-      "error": "current report has 4 verified function slots, below required minimum 6"
+      "error": "current report has 4 distinct merged non-overlapping verified slots, below required minimum 6"
     },
     "diagnostic_elf_text_section_4kernel_bytes": 54218,
     "diagnostic_elf_text_section_6kernel_bytes": 45082,
@@ -730,10 +716,10 @@
   "live_cloud_hypervisor_6kernel": {
     "transport": "virtio_pci_modern_mmio",
     "boot": {
-      "cold_boot_to_ready_ms": 35.928,
-      "cold_boot_to_first_pong_ms": 42.385,
+      "cold_boot_to_ready_ms": 33.049,
+      "cold_boot_to_first_pong_ms": 45.23,
       "ready_telemetry": {
-        "mac": "2e:32:1c:b7:a1:c3",
+        "mac": "2e:1f:d6:70:6e:eb",
         "ip": "172.16.2.54",
         "port": 6379,
         "transport": "virtio_pci_modern_mmio",
@@ -760,7 +746,7 @@
         "bmi1": true,
         "bmi2": true,
         "wx_4kb_pagetables": true,
-        "boot_cycles": 14463990
+        "boot_cycles": 12627870
       }
     },
     "conformance": {
@@ -778,7 +764,7 @@
         "fnv1a_precond_rejects": "0",
         "memeq_calls": "2010",
         "memeq_precond_rejects": "0",
-        "cksum_calls": "544",
+        "cksum_calls": "542",
         "verified_kernels_count": "6",
         "verified_kernels": "resp_index_lf_avx512,fnv1a_hash_u8,bytes_eq_avx512,rfc1071_cksum_u8,virtio_rx_consume_validate,virtio_rx_recycle_avail",
         "noble_verified_rx_bytes": "98273",
@@ -790,73 +776,73 @@
       "ok": true,
       "ping_single": {
         "ops": 500,
-        "min_us": 14.44,
-        "p50_us": 16.35,
-        "p95_us": 21.74,
-        "p99_us": 28.58,
-        "max_us": 40.91,
-        "mean_us": 17.2,
-        "ops_per_sec": 57409.1
+        "min_us": 11.19,
+        "p50_us": 12.67,
+        "p95_us": 18.94,
+        "p99_us": 37.09,
+        "max_us": 1043.37,
+        "mean_us": 15.71,
+        "ops_per_sec": 62912.8
       },
       "set_single": {
         "ops": 500,
-        "min_us": 15.91,
-        "p50_us": 17.93,
-        "p95_us": 22.78,
-        "p99_us": 37.07,
-        "max_us": 1064.54,
-        "mean_us": 20.8,
-        "ops_per_sec": 47110.9
+        "min_us": 14,
+        "p50_us": 18.18,
+        "p95_us": 24.92,
+        "p99_us": 61.45,
+        "max_us": 742.74,
+        "mean_us": 22.17,
+        "ops_per_sec": 44038.9
       },
       "get_single": {
         "ops": 500,
-        "min_us": 15.68,
-        "p50_us": 17.2,
-        "p95_us": 21.48,
-        "p99_us": 40.08,
-        "max_us": 725.31,
-        "mean_us": 19.55,
-        "ops_per_sec": 50169
+        "min_us": 14.68,
+        "p50_us": 16.27,
+        "p95_us": 22.39,
+        "p99_us": 39.69,
+        "max_us": 638.17,
+        "mean_us": 18.95,
+        "ops_per_sec": 51466.5
       },
       "set_pipe16": {
         "pipeline": 16,
         "batches": 320,
         "total_cmds": 5120,
-        "elapsed_ms": 12.08,
-        "ops_per_sec": 423900.9,
-        "batch_p50_us": 23.08,
-        "batch_p95_us": 29.14,
-        "batch_p99_us": 41.34
+        "elapsed_ms": 9.89,
+        "ops_per_sec": 517695.3,
+        "batch_p50_us": 19.57,
+        "batch_p95_us": 23.98,
+        "batch_p99_us": 44.28
       },
       "get_pipe16": {
         "pipeline": 16,
         "batches": 320,
         "total_cmds": 5120,
-        "elapsed_ms": 9.97,
-        "ops_per_sec": 513326.3,
-        "batch_p50_us": 24.25,
-        "batch_p95_us": 33.1,
-        "batch_p99_us": 47.32
+        "elapsed_ms": 10.03,
+        "ops_per_sec": 510416.6,
+        "batch_p50_us": 22.43,
+        "batch_p95_us": 32.86,
+        "batch_p99_us": 65.69
       },
       "set_pipe64": {
         "pipeline": 64,
         "batches": 100,
         "total_cmds": 6400,
-        "elapsed_ms": 7.32,
-        "ops_per_sec": 874636.7,
-        "batch_p50_us": 45.59,
-        "batch_p95_us": 66.24,
-        "batch_p99_us": 81.17
+        "elapsed_ms": 10.55,
+        "ops_per_sec": 606739.8,
+        "batch_p50_us": 50.59,
+        "batch_p95_us": 94.62,
+        "batch_p99_us": 1407.23
       },
       "get_pipe64": {
         "pipeline": 64,
         "batches": 100,
         "total_cmds": 6400,
-        "elapsed_ms": 7.59,
-        "ops_per_sec": 843565.2,
-        "batch_p50_us": 54.98,
-        "batch_p95_us": 74.22,
-        "batch_p99_us": 95.36
+        "elapsed_ms": 7.81,
+        "ops_per_sec": 819546.6,
+        "batch_p50_us": 50.45,
+        "batch_p95_us": 75.99,
+        "batch_p99_us": 341.72
       }
     },
     "clean_shutdown": {
@@ -871,10 +857,10 @@
         "fnv1a_precond_rejects": 0,
         "memeq_calls": 25986,
         "memeq_precond_rejects": 0,
-        "cksum_calls": 11694,
+        "cksum_calls": 11692,
         "cksum_precond_rejects": 0,
-        "virtio_consume_calls": 3090489,
-        "virtio_recycle_calls": 3033,
+        "virtio_consume_calls": 3508657,
+        "virtio_recycle_calls": 3031,
         "virtio_consume_rejects": 0,
         "virtio_recycle_rejects": 0,
         "k1_calls": 0,
@@ -893,8 +879,8 @@
     "device_flags": "virtio-net-pci,disable-legacy=on",
     "transport": "virtio_pci_modern_mmio",
     "boot": {
-      "cold_boot_to_ready_ms": 127.143,
-      "cold_boot_to_first_pong_ms": 127.815,
+      "cold_boot_to_ready_ms": 129.835,
+      "cold_boot_to_first_pong_ms": 130.556,
       "ready_telemetry": {
         "mac": "52:54:00:12:34:56",
         "ip": "10.0.2.15",
@@ -923,7 +909,7 @@
         "bmi1": true,
         "bmi2": true,
         "wx_4kb_pagetables": true,
-        "boot_cycles": 10415130
+        "boot_cycles": 10891260
       }
     },
     "conformance": {
@@ -963,7 +949,7 @@
         "memeq_precond_rejects": 0,
         "cksum_calls": 592,
         "cksum_precond_rejects": 0,
-        "virtio_consume_calls": 1417747,
+        "virtio_consume_calls": 1534214,
         "virtio_recycle_calls": 155,
         "virtio_consume_rejects": 0,
         "virtio_recycle_rejects": 0,
@@ -993,7 +979,7 @@
         "kernel": "resp_index_lf_avx512",
         "diagnostic_mode": "tamper-rx-hash",
         "passed": true,
-        "wall_ms": 35.031,
+        "wall_ms": 40.398,
         "never_opened_network": true,
         "event": {
           "event": "IN_GUEST_RX_HASH_MISMATCH",
@@ -1011,7 +997,7 @@
         "kernel": "fnv1a_hash_u8",
         "diagnostic_mode": "tamper-fnv1a",
         "passed": true,
-        "wall_ms": 44.261,
+        "wall_ms": 35.196,
         "never_opened_network": true,
         "event": {
           "event": "IN_GUEST_RX_HASH_MISMATCH",
@@ -1029,7 +1015,7 @@
         "kernel": "bytes_eq_avx512",
         "diagnostic_mode": "tamper-bytes-eq",
         "passed": true,
-        "wall_ms": 40.495,
+        "wall_ms": 39.3,
         "never_opened_network": true,
         "event": {
           "event": "IN_GUEST_RX_HASH_MISMATCH",
@@ -1047,7 +1033,7 @@
         "kernel": "rfc1071_cksum_u8",
         "diagnostic_mode": "tamper-cksum",
         "passed": true,
-        "wall_ms": 42.209,
+        "wall_ms": 28.674,
         "never_opened_network": true,
         "event": {
           "event": "IN_GUEST_RX_HASH_MISMATCH",
@@ -1065,7 +1051,7 @@
         "kernel": "virtio_rx_consume_validate",
         "diagnostic_mode": "tamper-virtio-consume",
         "passed": true,
-        "wall_ms": 38.665,
+        "wall_ms": 43.953,
         "never_opened_network": true,
         "event": {
           "event": "IN_GUEST_RX_HASH_MISMATCH",
@@ -1083,7 +1069,7 @@
         "kernel": "virtio_rx_recycle_avail",
         "diagnostic_mode": "tamper-virtio-recycle",
         "passed": true,
-        "wall_ms": 39.428,
+        "wall_ms": 42.049,
         "never_opened_network": true,
         "event": {
           "event": "IN_GUEST_RX_HASH_MISMATCH",

@@ -618,7 +618,9 @@ pub fn render_leaf_verification_lean(leaf: LeafKernel, extracted_bytes: &[u8]) -
     let byte_list = emit_lean_byte_list(extracted_bytes);
     format!(
         "import {mod_name}\n\n\
+         set_option maxRecDepth 4096 in\n\
          def emittedBytes_{tag} : List UInt8 := {byte_list}\n\n\
+         set_option maxRecDepth 4096 in\n\
          theorem emittedBytes_eq_proved : emittedBytes_{tag} = {bytes_ident} := rfl\n\n\
          #print axioms {thm_ident}\n\
          #print axioms emittedBytes_eq_proved\n",

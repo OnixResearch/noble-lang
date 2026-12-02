@@ -2312,6 +2312,7 @@ mod tests {
             lean_binary_sha256: blake3::hash(b"lean-4.35-bin").to_hex().to_string(),
             lean_ms: 10,
             axioms: vec!["propext".to_string()],
+            inclusive_resource_verified: true,
             independent_kernel_recheck: None,
             registered_in_store: false,
             registered_lean_module: None,
@@ -2368,6 +2369,7 @@ mod tests {
             lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
             lean_ms: 10,
             axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            inclusive_resource_verified: true,
             independent_kernel_recheck: Some(crate::pcc_linked::LinkedNanodaReport {
                 nanoda_passed: true,
                 nanoda_ms: 42,
