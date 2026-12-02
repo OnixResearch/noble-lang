@@ -47,11 +47,11 @@ use crate::pcc_elf::{
 use crate::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
 
 /// Compiled-in BLAKE3 anchor for the frozen zero-library-axiom unbounded memory semantics source closure
-/// (`NobleMemSem.lean` = `b5816d72...`, `X86_64MemSem.lean` = `c0a4da0a...`, `X86_64LoopInv.lean` = `3235192a...`).
+/// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`).
 /// Enforced fail-closed (`E_PCC_SOURCE_CLOSURE_MISMATCH`) in `ProofMode::Unbounded` unless overridden
 /// via `--expected-source-closure <hex>` or explicitly opted out via `--allow-unpinned-lean`.
 pub const ANCHORED_SOURCE_CLOSURE: Option<&str> =
-    Some("5482bd1ccc473caf5e1ab4b33b207c554c3469759594deea00e52c70b13463d1");
+    Some("8c3f5f8fbf61dd59741b241b34b893794f976743cfa6b6d611434bf6715d2660");
 
 /// Compiled-in deterministic, path-independent BLAKE3 `.olean` anchors for `ANCHORED_SOURCE_CLOSURE`
 /// compiled by `PINNED_LEAN_435_BINARY_SHA256`. Automatically enforced in `ProofMode::Unbounded`
@@ -60,7 +60,7 @@ pub const ANCHORED_SOURCE_CLOSURE: Option<&str> =
 pub const ANCHORED_UNBOUNDED_OLEAN_BLAKE3: &[(&str, &str)] = &[
     (
         "NobleMemSem",
-        "49d451148d7b3f88cb86d7afe948f6f57ff3a2bd3a8d21c84d4da8b956aabd84",
+        "6e09f9c8c39ad907f1a072eee527434177f49fbab8461c084321face56f000c7",
     ),
     (
         "X86_64MemSem",
@@ -73,15 +73,15 @@ pub const ANCHORED_UNBOUNDED_OLEAN_BLAKE3: &[(&str, &str)] = &[
 ];
 
 /// Compiled-in BLAKE3 anchor for the 4-module AVX2 pure-kernel unbounded source closure
-/// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`, `X86_64Avx2Sem.lean` @ HW-51A).
+/// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`, `X86_64Avx2Sem.lean`).
 pub const ANCHORED_AVX2_SOURCE_CLOSURE: Option<&str> =
-    Some("74f46cf00ed27a65d1209bcc1e856829a1b57e9d85e0c15d176890a745ccf8a1");
+    Some("92ba9aaf290d149254622938bb288f00b2c5f6f9f243b9c9c2611fd9cb2e39f9");
 
 /// Compiled-in deterministic BLAKE3 `.olean` anchors for `ProofMode::Avx2Unbounded`.
 pub const ANCHORED_AVX2_OLEAN_BLAKE3: &[(&str, &str)] = &[
     (
         "NobleMemSem",
-        "49d451148d7b3f88cb86d7afe948f6f57ff3a2bd3a8d21c84d4da8b956aabd84",
+        "6e09f9c8c39ad907f1a072eee527434177f49fbab8461c084321face56f000c7",
     ),
     (
         "X86_64MemSem",
@@ -98,15 +98,15 @@ pub const ANCHORED_AVX2_OLEAN_BLAKE3: &[(&str, &str)] = &[
 ];
 
 /// Compiled-in BLAKE3 anchor for the 4-module AVX-512BW full-u8 pure-kernel unbounded source closure
-/// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`, `X86_64Avx2Sem.lean` @ HW-51A).
+/// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`, `X86_64Avx2Sem.lean`).
 pub const ANCHORED_AVX512_SOURCE_CLOSURE: Option<&str> =
-    Some("807ba343b08cb1cb94f1568016da247d0b26b698a1a0c0b11b60e5fef78ab96a");
+    Some("4e4d42d02f27c7a9a36c8f6f2e8a7ff67d974f9bccec855e937665bfa299868d");
 
 /// Compiled-in deterministic BLAKE3 `.olean` anchors for `ProofMode::Avx512Unbounded`.
 pub const ANCHORED_AVX512_OLEAN_BLAKE3: &[(&str, &str)] = &[
     (
         "NobleMemSem",
-        "49d451148d7b3f88cb86d7afe948f6f57ff3a2bd3a8d21c84d4da8b956aabd84",
+        "6e09f9c8c39ad907f1a072eee527434177f49fbab8461c084321face56f000c7",
     ),
     (
         "X86_64MemSem",
@@ -121,6 +121,9 @@ pub const ANCHORED_AVX512_OLEAN_BLAKE3: &[(&str, &str)] = &[
         "359faee2b8ca614a758c6b3897419995332117ec29c84de62ac52fe9cbff4f3c",
     ),
 ];
+
+/// Strict 8 MiB stack size enforced for `nanoda_bin` (`AGENTS.md §5.1`).
+pub const MEM_NANODA_STRICT_STACK_BYTES: u64 = 8_388_608;
 
 pub const PCC_MEM_PROOF_SCHEMA: &str = "noble-pcc-mem-btv/v2";
 pub const PCC_MEM_PROOF_SCHEMA_V3: &str = "noble-pcc-mem-btv/v3";
@@ -225,6 +228,7 @@ pub struct IndependentKernelRecheckReport {
     pub nanoda_passed: bool,
     pub nanoda_ms: u64,
     pub nanoda_declarations_checked: usize,
+    pub nanoda_stack_size_bytes: u64,
     pub leanchecker_paranoid_passed: bool,
     pub leanchecker_paranoid_ms: u64,
     pub leanexport_ms: u64,
@@ -2184,7 +2188,7 @@ fn run_nanoda_on_export_file(
         "export_file_path": export_path.display().to_string(),
         "use_stdin": false,
         "num_threads": 1,
-        "stack_size_bytes": 268_435_456u64,
+        "stack_size_bytes": MEM_NANODA_STRICT_STACK_BYTES,
         "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
         "unpermitted_axiom_hard_error": true,
         "unsafe_permit_all_axioms": false,
@@ -2272,6 +2276,7 @@ pub fn run_verify_nanoda_export(
         "nanoda_passed": true,
         "nanoda_ms": nanoda_ms,
         "nanoda_declarations_checked": checked,
+        "stack_size_bytes": MEM_NANODA_STRICT_STACK_BYTES,
         "exported_bytes": closure.exported_bytes,
         "export_blake3": closure.export_blake3,
         "export_format_version": closure.format_version,
@@ -2987,6 +2992,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
                 nanoda_passed: true,
                 nanoda_ms,
                 nanoda_declarations_checked,
+                nanoda_stack_size_bytes: MEM_NANODA_STRICT_STACK_BYTES,
                 leanchecker_paranoid_passed: true,
                 leanchecker_paranoid_ms,
                 leanexport_ms,
@@ -3904,7 +3910,7 @@ pub fn run_verify_mem_pcc(
     let max_admissible_len_str = proof_scope.max_admissible_len_str();
 
     Ok(VerifyMemPccReceipt {
-        status: "ok".to_string(),
+        status: "verified".to_string(),
         verified: true,
         schema: note.schema,
         proof_mode: effective_mode,
@@ -4630,5 +4636,33 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn anchored_mem_source_closures_match_head() {
+        let proof_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/gpu-lower/proofs");
+        let unbounded = compute_mem_semantics_blake3_for_mode(&proof_dir, ProofMode::Unbounded)
+            .expect("compute Unbounded closure");
+        assert_eq!(
+            ANCHORED_SOURCE_CLOSURE,
+            Some(unbounded.as_str()),
+            "ANCHORED_SOURCE_CLOSURE out of sync with HEAD"
+        );
+        let avx2 = compute_mem_semantics_blake3_for_mode(&proof_dir, ProofMode::Avx2Unbounded)
+            .expect("compute Avx2Unbounded closure");
+        assert_eq!(
+            ANCHORED_AVX2_SOURCE_CLOSURE,
+            Some(avx2.as_str()),
+            "ANCHORED_AVX2_SOURCE_CLOSURE out of sync with HEAD"
+        );
+        let avx512 = compute_mem_semantics_blake3_for_mode(&proof_dir, ProofMode::Avx512Unbounded)
+            .expect("compute Avx512Unbounded closure");
+        assert_eq!(
+            ANCHORED_AVX512_SOURCE_CLOSURE,
+            Some(avx512.as_str()),
+            "ANCHORED_AVX512_SOURCE_CLOSURE out of sync with HEAD"
+        );
+        assert_eq!(MEM_NANODA_STRICT_STACK_BYTES, 8_388_608);
     }
 }

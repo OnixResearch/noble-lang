@@ -15,6 +15,7 @@ pub mod cli;
 pub mod equiv;
 pub mod linkset;
 pub mod pcc_elf;
+pub mod pcc_leaf;
 pub mod pcc_linked;
 pub mod pcc_mem;
 pub mod pcc_report;

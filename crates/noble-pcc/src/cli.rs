@@ -11,6 +11,10 @@ use crate::pcc_elf::{
     parse_expected_olean_blake3_csv, run_prove_elf_btv, run_verify_elf_pcc, LeanTrustOptions,
     PccElfError, ProveElfBtvArgs, VerifyElfPccArgs, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR,
 };
+use crate::pcc_leaf::{
+    parse_vaddr_dec_or_hex, run_verify_leaf_pcc, LeafElfTarget, LeafKernel, VerifyLeafPccArgs,
+    DEFAULT_LEAF_LEAN_TIMEOUT_MS,
+};
 use crate::pcc_linked::{
     run_verify_linked_pcc, VerifyLinkedPccArgs, DEFAULT_LINKED_LEAN_TIMEOUT_MS,
 };
@@ -1021,6 +1025,142 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             }
             true
         }
+        "verify-leaf-pcc" => {
+            let leaf_raw = match cli_arg_val(rest, "--leaf") {
+                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
+                _ => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-leaf-pcc requires --leaf <resp_index_lf_avx512|fnv1a_hash_u8|bytes_eq_avx512|rfc1071_cksum_u8|virtio_rx_consume_validate|virtio_rx_recycle_avail> --elf <PATH> (--vaddr <HEX_OR_DEC> | --symbol <SYM>) [--out <RECEIPT.json>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel]"})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let leaf = match LeafKernel::parse_cli(&leaf_raw) {
+                Ok(l) => l,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let elf_path = match cli_arg_val(rest, "--elf") {
+                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+                _ => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-leaf-pcc requires --elf <PATH>"})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let vaddr_arg = cli_arg_val(rest, "--vaddr");
+            let sym_arg = cli_arg_val(rest, "--symbol");
+            let target = match (vaddr_arg, sym_arg) {
+                (Some(raw_v), None) if !raw_v.trim().is_empty() && !raw_v.starts_with("--") => {
+                    match parse_vaddr_dec_or_hex(&raw_v) {
+                        Ok(v) => LeafElfTarget::Vaddr(v),
+                        Err(err) => {
+                            println!(
+                                "{}",
+                                serde_json::json!({"status":"error","verified":false,"error_code":err.code,"error":err.message})
+                            );
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                (None, Some(sym)) if !sym.trim().is_empty() && !sym.starts_with("--") => {
+                    LeafElfTarget::Symbol(sym)
+                }
+                (Some(_), Some(_)) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-leaf-pcc accepts either --vaddr or --symbol, not both"})
+                    );
+                    std::process::exit(2);
+                }
+                _ => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-leaf-pcc requires either --vaddr <HEX_OR_DEC> or --symbol <SYM>"})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let proof_dir = PathBuf::from(
+                cli_arg_val(rest, "--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+            );
+            let lean_bin = PathBuf::from(
+                cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+            );
+            let olean_dir = cli_arg_val(rest, "--olean-dir").map(PathBuf::from);
+            let out_path = cli_arg_val(rest, "--out").map(PathBuf::from);
+            if cli_has_flag(rest, "--out")
+                && out_path
+                    .as_deref()
+                    .and_then(|p| p.to_str())
+                    .is_none_or(|v| v.trim().is_empty() || v.starts_with("--"))
+            {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-leaf-pcc --out requires <RECEIPT.json>"})
+                );
+                std::process::exit(2);
+            }
+            let independent_kernel = cli_has_flag(rest, "--independent-kernel");
+            let timeout_ms = cli_arg_val(rest, "--timeout-ms")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(DEFAULT_LEAF_LEAN_TIMEOUT_MS);
+            let trust = match parse_lean_trust_options(rest) {
+                Ok(t) => t,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let largs = VerifyLeafPccArgs {
+                leaf,
+                elf_path,
+                target,
+                proof_dir,
+                lean_bin,
+                olean_dir,
+                out_path,
+                independent_kernel,
+                timeout_ms,
+                trust,
+            };
+            match run_verify_leaf_pcc(&largs) {
+                Ok(receipt) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "rejected",
+                            "verified": false,
+                            "error_code": err.code,
+                            "error": err.message,
+                            "lean_ms": err.lean_ms.unwrap_or(0),
+                            "axioms": err.axioms,
+                            "lean_output": err.lean_output,
+                        }))
+                        .unwrap_or_default()
+                    );
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
         "verify-nanoda-export" => {
             let export_path = match cli_arg_val(rest, "--export") {
                 Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
@@ -1197,9 +1337,11 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             } else {
                 None
             };
+            let require_provenance = cli_has_flag(rest, "--require-provenance");
             let gate_opts = CoverageGateOptions {
                 require_verified_slots,
                 min_verified_exec_bytes,
+                require_provenance,
             };
             match run_check_coverage_gate_with_options(&current_path, &baseline_path, &gate_opts) {
                 Ok(report) => {

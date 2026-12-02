@@ -40,6 +40,9 @@ use crate::pcc_elf::{
     VerifyElfPccReceipt, PCC_PROOF_SCHEMA, PINNED_LEANCHECKER_PARANOID_435_SHA256,
     PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
 };
+use crate::pcc_leaf::{
+    is_pinned_leaf_semantics, VerifyLeafPccReceipt, PCC_LEAF_RECEIPT_SCHEMA,
+};
 use crate::pcc_linked::{
     VerifyLinkedPccReceipt, PCC_LINKED_RECEIPT_SCHEMA, PINNED_CALL_LINK_SEMANTICS_BLAKE3,
 };
@@ -51,6 +54,10 @@ use crate::pcc_store_world::{
     VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA,
     PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
 };
+
+/// Strict 8 MiB `nanoda_bin` stack limit enforced across ALL schemas under
+/// `--require-independent-kernel` (`E_PCC_NANODA_STACK_LIMIT_MISMATCH` if violated).
+pub const REQUIRED_NANODA_STACK_BYTES: u64 = 8_388_608;
 
 /// Schema tag for consumer-derived loader-view ELF64 coverage reports.
 pub const PCC_COVERAGE_REPORT_SCHEMA: &str = "noble-pcc-coverage-report/v1";
@@ -72,22 +79,6 @@ pub const PCC_STORE_WORLD_PROGRAM_SPEC_DOMAIN: &str = "noble-pcc-store-world-pro
 /// (`noble-pcc-mem-semantics/v6-resp-index-avx512`) on `HEAD`.
 pub const PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3: &str =
     "f01d0daa0ab13ae6277d9105f3261b39cf8049898c6db1b7c525a96d0ecfba12";
-
-/// Compiled-in raw BLAKE3 pin of `verification/gpu-lower/proofs/X86_64Fnv1aSem.lean` on `HEAD`.
-pub const PINNED_LEAF_FNV1A_SEMANTICS_BLAKE3: &str =
-    "4732a547d1b8b2d369429c5a6f1e4a71bc6403fc1b493c83fb180e7a4ff7161b";
-
-/// Compiled-in raw BLAKE3 pin of `verification/gpu-lower/proofs/X86_64MemEqSem.lean` on `HEAD`.
-pub const PINNED_LEAF_MEM_EQ_SEMANTICS_BLAKE3: &str =
-    "156442dec7c8a537921ee83cdb7a1f1e04797e0c278dfe85985399fc3e0694d0";
-
-/// Compiled-in raw BLAKE3 pin of `verification/gpu-lower/proofs/X86_64CksumSem.lean` on `HEAD`.
-pub const PINNED_LEAF_CKSUM_SEMANTICS_BLAKE3: &str =
-    "ae7d34d30af7b0cfe70b2b94ccb949085744ccd8504104a5dfd5063a734063c4";
-
-/// Compiled-in raw BLAKE3 pin of `verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean` on `HEAD`.
-pub const PINNED_LEAF_VIRTIO_DMA_SEMANTICS_BLAKE3: &str =
-    "9fbc1aee293cf96f68e663b71a252b3c10902e9c416d6bf1a93ca5a0332ac27b";
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
@@ -177,12 +168,14 @@ pub struct CoverageReport {
 /// Optional fail-closed coverage floor constraints for `noble-pcc check-coverage-gate`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CoverageGateOptions {
-    /// Minimum number of verified function slots required in `current`
+    /// Minimum number of distinct merged non-overlapping verified intervals required in `current`
     /// (`E_PCC_VERIFIED_SLOTS_BELOW_MIN` if fewer).
     pub require_verified_slots: Option<usize>,
     /// Minimum deduplicated `verified_exec_bytes` required in `current`
     /// (`E_PCC_VERIFIED_BYTES_BELOW_MIN` if fewer).
     pub min_verified_exec_bytes: Option<u64>,
+    /// Require `current.provenance_verified == true` (`E_PCC_PROVENANCE_REQUIRED` otherwise).
+    pub require_provenance: bool,
 }
 
 /// Result emitted by `noble-pcc check-coverage-gate`.
@@ -811,16 +804,8 @@ fn validate_receipt_pure_axioms(axioms: &[String], fn_name: &str) -> Result<(), 
     Ok(())
 }
 
-fn is_pinned_linked_or_leaf_semantics(semantics_blake3: &str) -> bool {
-    matches!(
-        semantics_blake3,
-        PINNED_CALL_LINK_SEMANTICS_BLAKE3
-            | PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3
-            | PINNED_LEAF_FNV1A_SEMANTICS_BLAKE3
-            | PINNED_LEAF_MEM_EQ_SEMANTICS_BLAKE3
-            | PINNED_LEAF_CKSUM_SEMANTICS_BLAKE3
-            | PINNED_LEAF_VIRTIO_DMA_SEMANTICS_BLAKE3
-    )
+fn is_pinned_linked_semantics(semantics_blake3: &str) -> bool {
+    semantics_blake3 == PINNED_CALL_LINK_SEMANTICS_BLAKE3
 }
 
 fn is_pinned_store_world_semantics(semantics_blake3: &str) -> bool {
@@ -854,6 +839,7 @@ struct IndRecheckFields<'a> {
     nanoda_passed: bool,
     leanchecker_paranoid_passed: bool,
     nanoda_declarations_checked: usize,
+    nanoda_stack_size_bytes: u64,
     export_blake3: &'a str,
     leanexport_sha256: &'a str,
     nanoda_sha256: &'a str,
@@ -885,9 +871,21 @@ fn enforce_receipt_provenance(check: &StrictProvenanceCheck<'_>) -> Result<bool,
             )?;
         }
         validate_receipt_pure_axioms(ind.axioms, check.fn_name)?;
+        if check.require_independent_kernel
+            && ind.nanoda_stack_size_bytes != REQUIRED_NANODA_STACK_BYTES
+        {
+            return Err(PccElfError::new(
+                "E_PCC_NANODA_STACK_LIMIT_MISMATCH",
+                format!(
+                    "{} receipt for `{}` reports nanoda_stack_size_bytes={} (required strict 8 MiB = {REQUIRED_NANODA_STACK_BYTES})",
+                    check.receipt_kind, check.fn_name, ind.nanoda_stack_size_bytes
+                ),
+            ));
+        }
         has_ind_pass = ind.nanoda_passed
             && ind.leanchecker_paranoid_passed
             && ind.nanoda_declarations_checked > 0
+            && ind.nanoda_stack_size_bytes == REQUIRED_NANODA_STACK_BYTES
             && check.trust_model != "unpinned-dev";
         tools_pinned = check.lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256
             && ind.leanexport_sha256 == PINNED_LEANEXPORT_435_SHA256
@@ -997,13 +995,14 @@ pub fn extract_verified_record_from_receipt_json_with_options(
                 fn_name: &receipt.fn_name,
                 trust_model: &receipt.trust_model,
                 semantics_blake3: &receipt.semantics_blake3,
-                semantics_pinned: is_pinned_linked_or_leaf_semantics(&receipt.semantics_blake3),
+                semantics_pinned: is_pinned_linked_semantics(&receipt.semantics_blake3),
                 lean_binary_sha256: &receipt.lean_binary_sha256,
                 ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
                     IndRecheckFields {
                         nanoda_passed: ind.nanoda_passed,
                         leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
                         nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
                         export_blake3: &ind.export_blake3,
                         leanexport_sha256: &ind.leanexport_sha256,
                         nanoda_sha256: &ind.nanoda_sha256,
@@ -1132,6 +1131,7 @@ pub fn extract_verified_record_from_receipt_json_with_options(
                         nanoda_passed: ind.nanoda_passed,
                         leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
                         nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
                         export_blake3: &ind.export_blake3,
                         leanexport_sha256: &ind.leanexport_sha256,
                         nanoda_sha256: &ind.nanoda_sha256,
@@ -1255,6 +1255,7 @@ pub fn extract_verified_record_from_receipt_json_with_options(
                         nanoda_passed: ind.nanoda_passed,
                         leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
                         nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
                         export_blake3: &ind.export_blake3,
                         leanexport_sha256: &ind.leanexport_sha256,
                         nanoda_sha256: &ind.nanoda_sha256,
@@ -1320,6 +1321,116 @@ pub fn extract_verified_record_from_receipt_json_with_options(
                 } else {
                     None
                 },
+                callee_hashes: Vec::new(),
+                independent_kernel_verified,
+            })
+        }
+        PCC_LEAF_RECEIPT_SCHEMA => {
+            let receipt: VerifyLeafPccReceipt = serde_json::from_value(val).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!("malformed VerifyLeafPccReceipt JSON: {e}"),
+                )
+            })?;
+            if !receipt.verified || receipt.status != "verified" {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "leaf PCC receipt for `{}` is not verified (status=`{}`, verified={})",
+                        receipt.fn_name, receipt.status, receipt.verified
+                    ),
+                ));
+            }
+            validate_non_placeholder_digest(&receipt.ssa_blake3, "ssa_blake3")?;
+            validate_non_placeholder_digest(&receipt.stmt_blake3, "stmt_blake3")?;
+            validate_non_placeholder_digest(&receipt.semantics_blake3, "semantics_blake3")?;
+            validate_non_placeholder_digest(&receipt.lean_binary_sha256, "lean_binary_sha256")?;
+            validate_receipt_pure_axioms(&receipt.axioms, &receipt.fn_name)?;
+
+            let independent_kernel_verified = enforce_receipt_provenance(&StrictProvenanceCheck {
+                receipt_kind: "leaf PCC",
+                fn_name: &receipt.fn_name,
+                trust_model: &receipt.trust_model,
+                semantics_blake3: &receipt.semantics_blake3,
+                semantics_pinned: is_pinned_leaf_semantics(
+                    &receipt.leaf_name,
+                    &receipt.semantics_blake3,
+                ),
+                lean_binary_sha256: &receipt.lean_binary_sha256,
+                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
+                    IndRecheckFields {
+                        nanoda_passed: ind.nanoda_passed,
+                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
+                        export_blake3: &ind.export_blake3,
+                        leanexport_sha256: &ind.leanexport_sha256,
+                        nanoda_sha256: &ind.nanoda_sha256,
+                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
+                        axioms: &ind.axioms,
+                    }
+                }),
+                require_independent_kernel,
+            })?;
+
+            let expected_bytes = hex_to_bytes(&receipt.text_bytes_hex).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!("invalid text_bytes_hex in leaf receipt: {e}"),
+                )
+            })?;
+            if expected_bytes.len() != receipt.text_size_bytes
+                || hash_pcc_text_bytes(&expected_bytes) != receipt.text_blake3
+            {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "leaf PCC receipt `{}` internal byte/hash self-check failed",
+                        receipt.fn_name
+                    ),
+                ));
+            }
+            if receipt.vaddr_end.saturating_sub(receipt.vaddr_start) != expected_bytes.len() as u64
+            {
+                return Err(PccElfError::new(
+                    "E_PCC_INVALID_VERIFIED_RANGE",
+                    format!(
+                        "leaf PCC receipt vaddr range [0x{:x}, 0x{:x}) length disagrees with text_size_bytes ({})",
+                        receipt.vaddr_start,
+                        receipt.vaddr_end,
+                        expected_bytes.len()
+                    ),
+                ));
+            }
+            let elf_slice = slice_exec_vaddr_bytes(
+                elf_bytes,
+                &loader_view.exec_segments,
+                receipt.vaddr_start,
+                receipt.vaddr_end,
+            )?;
+            if elf_slice != expected_bytes.as_slice() {
+                return Err(PccElfError::new(
+                    "E_PCC_RECEIPT_BYTES_MISMATCH",
+                    format!(
+                        "ELF PF_X bytes at [0x{:x}, 0x{:x}) disagree with verified leaf PCC receipt for `{}`",
+                        receipt.vaddr_start, receipt.vaddr_end, receipt.fn_name
+                    ),
+                ));
+            }
+            let code_blake3 = blake3::hash(&expected_bytes).to_hex().to_string();
+            Ok(VerifiedFunctionRecord {
+                fn_name: receipt.fn_name,
+                vaddr_start: receipt.vaddr_start,
+                vaddr_end: receipt.vaddr_end,
+                code_blake3,
+                ssa_blake3: receipt.ssa_blake3.clone(),
+                contract_hash: compute_contract_hash(
+                    &receipt.ssa_blake3,
+                    &receipt.stmt_blake3,
+                    &receipt.semantics_blake3,
+                ),
+                stack_bound: Some(receipt.static_stack_bound_bytes),
+                step_bound: None,
                 callee_hashes: Vec::new(),
                 independent_kernel_verified,
             })
@@ -1714,13 +1825,21 @@ pub fn check_coverage_gate_with_options(
         }))
     };
 
+    if options.require_provenance && !current.provenance_verified {
+        return fail_with(
+            "E_PCC_PROVENANCE_REQUIRED",
+            "current report does not satisfy provenance_verified == true (requires --require-independent-kernel with pinned Lean 4.35 + strict 8 MiB nanoda_bin + leanchecker-paranoid --fresh)"
+                .to_string(),
+        );
+    }
+
     if let Some(min_slots) = options.require_verified_slots {
-        if current.verified_functions.len() < min_slots {
+        let distinct_slots = current.merged_verified_ranges.len();
+        if distinct_slots < min_slots {
             return fail_with(
                 "E_PCC_VERIFIED_SLOTS_BELOW_MIN",
                 format!(
-                    "current report has {} verified function slots, below required minimum {min_slots}",
-                    current.verified_functions.len()
+                    "current report has {distinct_slots} distinct merged non-overlapping verified slots, below required minimum {min_slots}"
                 ),
             );
         }
@@ -2533,15 +2652,14 @@ mod tests {
         )
         .expect("compute resp-index-avx512 semantics");
         assert_eq!(resp_sem, PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3);
-        for (file, pin) in [
-            ("X86_64Fnv1aSem.lean", PINNED_LEAF_FNV1A_SEMANTICS_BLAKE3),
-            ("X86_64MemEqSem.lean", PINNED_LEAF_MEM_EQ_SEMANTICS_BLAKE3),
-            ("X86_64CksumSem.lean", PINNED_LEAF_CKSUM_SEMANTICS_BLAKE3),
-            ("X86_64VirtioDmaSem.lean", PINNED_LEAF_VIRTIO_DMA_SEMANTICS_BLAKE3),
-        ] {
-            let raw = fs::read(proof_dir.join(file)).expect("read leaf lean file");
-            let actual = blake3::hash(&raw).to_hex().to_string();
-            assert_eq!(actual, pin, "leaf semantics pin mismatch for {file}");
+        for &leaf in crate::pcc_leaf::LeafKernel::ALL {
+            let closure = crate::pcc_leaf::compute_leaf_semantics_blake3(&proof_dir, leaf)
+                .expect("compute leaf transitive closure");
+            assert!(
+                is_pinned_leaf_semantics(leaf.canonical_name(), &closure),
+                "leaf transitive closure pin mismatch for `{}`",
+                leaf.canonical_name()
+            );
         }
     }
 
@@ -2561,9 +2679,10 @@ mod tests {
             callee_hashes: Vec::new(),
             independent_kernel_verified: true,
         };
-        let baseline = compute_coverage_report(&elf_big, vec![rec_base]).unwrap();
+        let baseline = compute_coverage_report(&elf_big, vec![rec_base.clone()]).unwrap();
         assert_eq!(baseline.verified_exec_bytes, 64);
         assert_eq!(baseline.unverified_text_bytes, 36);
+        assert!(baseline.provenance_verified);
 
         // Attacker shrinks binary to 20 bytes AND omits all receipts (0 verified, 20 unverified <= 36!).
         let exec_small = vec![0x90u8; 20];
@@ -2585,10 +2704,51 @@ mod tests {
             &CoverageGateOptions {
                 require_verified_slots: Some(2),
                 min_verified_exec_bytes: None,
+                require_provenance: false,
             },
         )
         .expect_err("fewer verified slots than floor must reject");
         assert_eq!(err_slots.error.code, "E_PCC_VERIFIED_SLOTS_BELOW_MIN");
+
+        // Duplicate receipts for the SAME range MUST NOT satisfy require_verified_slots=2!
+        let dup_rec = VerifiedFunctionRecord {
+            fn_name: "slot0_dup".to_string(),
+            ..rec_base.clone()
+        };
+        let dup_report = compute_coverage_report(&elf_big, vec![rec_base.clone(), dup_rec]).unwrap();
+        assert_eq!(dup_report.verified_functions.len(), 2);
+        assert_eq!(dup_report.merged_verified_ranges.len(), 1);
+        let err_dup_slots = check_coverage_gate_with_options(
+            &dup_report,
+            &baseline,
+            &CoverageGateOptions {
+                require_verified_slots: Some(2),
+                min_verified_exec_bytes: None,
+                require_provenance: false,
+            },
+        )
+        .expect_err("duplicate receipts for same range must NOT inflate verified slot count");
+        assert_eq!(err_dup_slots.error.code, "E_PCC_VERIFIED_SLOTS_BELOW_MIN");
+
+        // require_provenance rejects provenance_verified == false fail-closed!
+        let unverified_prov_rec = VerifiedFunctionRecord {
+            independent_kernel_verified: false,
+            ..rec_base
+        };
+        let unprov_report =
+            compute_coverage_report(&elf_big, vec![unverified_prov_rec]).unwrap();
+        assert!(!unprov_report.provenance_verified);
+        let err_prov = check_coverage_gate_with_options(
+            &unprov_report,
+            &baseline,
+            &CoverageGateOptions {
+                require_verified_slots: Some(1),
+                min_verified_exec_bytes: Some(64),
+                require_provenance: true,
+            },
+        )
+        .expect_err("unprovenanced report must reject under --require-provenance");
+        assert_eq!(err_prov.error.code, "E_PCC_PROVENANCE_REQUIRED");
 
         // Explicit min_verified_exec_bytes floor rejects fail-closed!
         let err_bytes = check_coverage_gate_with_options(
@@ -2597,21 +2757,259 @@ mod tests {
             &CoverageGateOptions {
                 require_verified_slots: Some(1),
                 min_verified_exec_bytes: Some(128),
+                require_provenance: false,
             },
         )
         .expect_err("fewer verified bytes than floor must reject");
         assert_eq!(err_bytes.error.code, "E_PCC_VERIFIED_BYTES_BELOW_MIN");
 
-        // Meeting both floors passes cleanly!
+        // Meeting all floors including require_provenance passes cleanly!
         let ok = check_coverage_gate_with_options(
             &baseline,
             &baseline,
             &CoverageGateOptions {
                 require_verified_slots: Some(1),
                 min_verified_exec_bytes: Some(64),
+                require_provenance: true,
             },
         )
-        .expect("meeting slot and byte floors passes");
+        .expect("meeting slot, byte, and provenance floors passes");
         assert!(ok.passed);
+    }
+
+    #[test]
+    fn native_mem_leaf_and_elf_receipts_round_trip_and_enforce_strict_8mib_stack() {
+        let mut exec = vec![0x90u8; 160];
+        let fn_bytes = [0x48u8, 0x89, 0xf8, 0xc3, 0x90, 0x90, 0x90, 0x90];
+        exec[16..24].copy_from_slice(&fn_bytes);
+        let elf = make_standard_exec_elf(&exec);
+        let lv = parse_elf64_loader_view(&elf).expect("loader view");
+        let elf_blake3 = blake3::hash(&elf).to_hex().to_string();
+        let dom_hash = hash_pcc_text_bytes(&fn_bytes);
+
+        // (a) Native VerifyMemPccReceipt (status="verified", nanoda_stack_size_bytes=8_388_608)
+        let mk_mem_receipt = |stack_bytes: u64| VerifyMemPccReceipt {
+            status: "verified".to_string(),
+            verified: true,
+            schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+            proof_mode: crate::pcc_mem::ProofMode::RespIndexAvx512,
+            proof_scope: crate::refinement_store::ProofScope::Unbounded {
+                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+            },
+            max_admissible_len_str: None,
+            error_code: None,
+            error: None,
+            fn_name: "resp_index_lf_avx512".to_string(),
+            elf_path: "test.so".to_string(),
+            text_section: ".text".to_string(),
+            text_file_offset: 0x1010,
+            text_size_bytes: fn_bytes.len(),
+            text_bytes_hex: bytes_to_hex(&fn_bytes),
+            verified_text_bytes_hex: bytes_to_hex(&fn_bytes),
+            text_blake3: dom_hash.clone(),
+            ssa_blake3: blake3::hash(b"mem:ssa").to_hex().to_string(),
+            semantics_blake3: PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3.to_string(),
+            proof_cache_key: blake3::hash(b"mem:cache").to_hex().to_string(),
+            assurance_tier: "Tier A".to_string(),
+            bounded_lengths: Vec::new(),
+            max_unroll: 0,
+            fuel: 0,
+            writable_buf_params: Vec::new(),
+            frame_condition_proved: true,
+            requires_avx2_popcnt: false,
+            requires_avx512bw: true,
+            lean_version: "Lean 4.35.0".to_string(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            libleanshared_sha256: String::new(),
+            libinit_shared_sha256: String::new(),
+            nix_store_anchored: true,
+            source_closure_anchored: true,
+            olean_manifest_pinned: true,
+            olean_module_blake3: std::collections::BTreeMap::new(),
+            lean_ms: 100,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            standard_axioms_count: 2,
+            consumer_native_axioms_count: 0,
+            library_native_axioms_count: 0,
+            total_axioms_count: 2,
+            audit_nonce: "deadbeef".to_string(),
+            stmt_blake3: blake3::hash(b"mem:stmt").to_hex().to_string(),
+            olean_cache_mode: "authenticated".to_string(),
+            independent_kernel_recheck: Some(crate::pcc_mem::IndependentKernelRecheckReport {
+                nanoda_passed: true,
+                nanoda_ms: 50,
+                nanoda_declarations_checked: 2000,
+                nanoda_stack_size_bytes: stack_bytes,
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: 70,
+                leanexport_ms: 20,
+                exported_bytes: 32768,
+                export_blake3: blake3::hash(b"mem:export").to_hex().to_string(),
+                export_format_version: "3.1.0".to_string(),
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+            }),
+            tcb_disclosure: crate::pcc_elf::build_mem_tcb_disclosure(
+                "Lean 4.35.0",
+                PINNED_LEAN_435_BINARY_SHA256,
+                "",
+                "",
+                true,
+                true,
+                true,
+                false,
+                true,
+                false,
+                true,
+                true,
+            ),
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+        };
+
+        let mem_rec = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_mem_receipt(REQUIRED_NANODA_STACK_BYTES)).unwrap(),
+            true,
+        )
+        .expect("native VerifyMemPccReceipt must round-trip in strict mode");
+        assert!(mem_rec.independent_kernel_verified);
+        let mem_cov = compute_coverage_report(&elf, vec![mem_rec]).unwrap();
+        assert!(mem_cov.provenance_verified);
+        assert_eq!(mem_cov.verified_exec_bytes, 8);
+
+        // Wrong stack limit (256 MiB) in VerifyMemPccReceipt MUST fail with E_PCC_NANODA_STACK_LIMIT_MISMATCH!
+        let mem_bad_stack = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_mem_receipt(268_435_456)).unwrap(),
+            true,
+        )
+        .expect_err("256 MiB stack limit must fail closed in strict mode");
+        assert_eq!(mem_bad_stack.code, "E_PCC_NANODA_STACK_LIMIT_MISMATCH");
+
+        // (b) Native VerifyLeafPccReceipt (status="verified", nanoda_stack_size_bytes=8_388_608)
+        let mk_leaf_receipt = |stack_bytes: u64, sem: &str| VerifyLeafPccReceipt {
+            schema: PCC_LEAF_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            leaf_name: "fnv1a_hash_u8".to_string(),
+            fn_name: "fnv1a_hash_u8".to_string(),
+            elf_path: "unikernel.elf".to_string(),
+            elf_blake3: elf_blake3.clone(),
+            vaddr_start: 0x1010,
+            vaddr_end: 0x1018,
+            text_size_bytes: fn_bytes.len(),
+            text_bytes_hex: bytes_to_hex(&fn_bytes),
+            text_blake3: dom_hash.clone(),
+            ssa_blake3: blake3::hash(b"leaf:ssa").to_hex().to_string(),
+            stmt_blake3: blake3::hash(b"leaf:stmt").to_hex().to_string(),
+            semantics_blake3: sem.to_string(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 42,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            static_stack_bound_bytes: 0,
+            independent_kernel_recheck: Some(crate::pcc_leaf::LeafIndependentKernelReport {
+                nanoda_passed: true,
+                nanoda_ms: 88,
+                nanoda_declarations_checked: 1500,
+                nanoda_stack_size_bytes: stack_bytes,
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: 95,
+                leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                leanexport_ms: 12,
+                exported_bytes: 40960,
+                export_blake3: blake3::hash(b"leaf:export").to_hex().to_string(),
+                export_format_version: "3.1.0".to_string(),
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+            }),
+        };
+
+        let leaf_rec = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_leaf_receipt(
+                REQUIRED_NANODA_STACK_BYTES,
+                crate::pcc_leaf::PINNED_LEAF_CLOSURE_FNV1A_HASH_U8,
+            ))
+            .unwrap(),
+            true,
+        )
+        .expect("native VerifyLeafPccReceipt must round-trip in strict mode");
+        assert!(leaf_rec.independent_kernel_verified);
+        let leaf_cov = compute_coverage_report(&elf, vec![leaf_rec]).unwrap();
+        assert!(leaf_cov.provenance_verified);
+        assert_eq!(leaf_cov.verified_exec_bytes, 8);
+
+        // Wrong nanoda_stack_size_bytes (256 MiB or 0) MUST fail with E_PCC_NANODA_STACK_LIMIT_MISMATCH!
+        for bad_stack in [268_435_456u64, 0u64] {
+            let err_stack = extract_verified_record_from_receipt_json_with_options(
+                &elf,
+                &lv,
+                &serde_json::to_string(&mk_leaf_receipt(
+                    bad_stack,
+                    crate::pcc_leaf::PINNED_LEAF_CLOSURE_FNV1A_HASH_U8,
+                ))
+                .unwrap(),
+                true,
+            )
+            .expect_err("non-8MiB nanoda stack limit must fail closed");
+            assert_eq!(err_stack.code, "E_PCC_NANODA_STACK_LIMIT_MISMATCH");
+        }
+
+        // Cross-leaf semantics hash MUST fail closed with E_PCC_UNPINNED_SEMANTICS_RECEIPT!
+        let err_cross = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_leaf_receipt(
+                REQUIRED_NANODA_STACK_BYTES,
+                crate::pcc_leaf::PINNED_LEAF_CLOSURE_RFC1071_CKSUM_U8,
+            ))
+            .unwrap(),
+            true,
+        )
+        .expect_err("cross-leaf semantics hash must fail closed");
+        assert_eq!(err_cross.code, "E_PCC_UNPINNED_SEMANTICS_RECEIPT");
+
+        // (c) Native VerifyElfPccReceipt (status="verified") round-trips cleanly in non-strict mode!
+        let elf_receipt = VerifyElfPccReceipt {
+            status: "verified".to_string(),
+            verified: true,
+            schema: PCC_PROOF_SCHEMA.to_string(),
+            error_code: None,
+            error: None,
+            fn_name: "id_scalar".to_string(),
+            elf_path: "scalar.so".to_string(),
+            text_section: ".text".to_string(),
+            text_file_offset: 0x1010,
+            text_size_bytes: fn_bytes.len(),
+            verified_text_bytes_hex: bytes_to_hex(&fn_bytes),
+            text_bytes_hex: bytes_to_hex(&fn_bytes),
+            text_blake3: dom_hash,
+            ssa_blake3: blake3::hash(b"scalar:ssa").to_hex().to_string(),
+            semantics_blake3: blake3::hash(b"scalar:sem").to_hex().to_string(),
+            proof_cache_key: blake3::hash(b"scalar:cache").to_hex().to_string(),
+            assurance_tier: "Tier A".to_string(),
+            lean_version: "Lean 4.35.0".to_string(),
+            lean_ms: 12,
+            axioms: vec!["propext".to_string()],
+            trust_model: "data_only_v2_loader_view_consumer_reconstructed_lean_kernel".to_string(),
+        };
+        let elf_json = serde_json::to_string(&elf_receipt).unwrap();
+        let elf_rec = extract_verified_record_from_receipt_json_with_options(&elf, &lv, &elf_json, false)
+            .expect("native VerifyElfPccReceipt must round-trip in non-strict mode");
+        assert!(!elf_rec.independent_kernel_verified);
+        assert_eq!(elf_rec.vaddr_start, 0x1010);
+        assert_eq!(elf_rec.vaddr_end, 0x1018);
+
+        let err_elf_strict =
+            extract_verified_record_from_receipt_json_with_options(&elf, &lv, &elf_json, true)
+                .expect_err("scalar VerifyElfPccReceipt lacks independent_kernel_recheck");
+        assert_eq!(err_elf_strict.code, "E_PCC_INDEPENDENT_KERNEL_REQUIRED");
     }
 }

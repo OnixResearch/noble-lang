@@ -1356,15 +1356,48 @@ fn extract_loader_view_symbol_text(
     for ph in &elf.phdrs {
         if ph.p_type == PT_DYNAMIC {
             found_pt_dynamic = true;
+            if ph.p_memsz != ph.p_filesz {
+                return Err(PccElfError::new(
+                    "E_PCC_LOADER_VIEW_MISMATCH",
+                    format!(
+                        "PT_DYNAMIC has p_memsz ({}) != p_filesz ({})",
+                        ph.p_memsz, ph.p_filesz
+                    ),
+                ));
+            }
             let off = usize::try_from(ph.p_offset).map_err(|_| {
                 PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_DYNAMIC offset overflow")
             })?;
             let sz = usize::try_from(ph.p_filesz).map_err(|_| {
                 PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_DYNAMIC filesz overflow")
             })?;
-            let dyn_slice = elf_bytes.get(off..off + sz).ok_or_else(|| {
+            let dyn_end = off.checked_add(sz).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_LOADER_VIEW_MISMATCH",
+                    "PT_DYNAMIC file range overflow",
+                )
+            })?;
+            let dyn_slice = elf_bytes.get(off..dyn_end).ok_or_else(|| {
                 PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_DYNAMIC out of file bounds")
             })?;
+            let mapped_dyn_slice =
+                vaddr_range_to_file_slice(elf_bytes, &elf.phdrs, ph.p_vaddr, ph.p_filesz)
+                    .ok_or_else(|| {
+                        PccElfError::new(
+                            "E_PCC_LOADER_VIEW_MISMATCH",
+                            format!(
+                                "PT_DYNAMIC range [0x{:x}, 0x{:x}) is not mapped by any PT_LOAD segment",
+                                ph.p_vaddr,
+                                ph.p_vaddr.saturating_add(ph.p_filesz)
+                            ),
+                        )
+                    })?;
+            if mapped_dyn_slice != dyn_slice {
+                return Err(PccElfError::new(
+                    "E_PCC_LOADER_VIEW_MISMATCH",
+                    "PT_LOAD mapped bytes at PT_DYNAMIC p_vaddr disagree with PT_DYNAMIC file slice",
+                ));
+            }
             scan_dynamic_entries(dyn_slice, &mut dyn_info)?;
         }
     }
@@ -4952,7 +4985,7 @@ pub fn run_verify_elf_pcc(
     );
 
     Ok(VerifyElfPccReceipt {
-        status: "ok".to_string(),
+        status: "verified".to_string(),
         verified: true,
         schema: PCC_PROOF_SCHEMA.to_string(),
         error_code: None,
@@ -6542,5 +6575,64 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
         assert_eq!(stdout, expected);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pt_dynamic_loader_view_mismatch_fails_closed() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+        let base = build_synthetic_elf64_dyn("sum_ab", &code, &SyntheticDynOpts::default());
+        // Baseline synthetic ET_DYN passes.
+        assert_eq!(extract_elf_symbol_text(&base, "sum_ab").unwrap().bytes, code);
+
+        // Locate PT_DYNAMIC program header inside `base` (phoff = 64, phentsize = 56, phnum = 5).
+        let phoff = u64::from_le_bytes(base[32..40].try_into().unwrap()) as usize;
+        let phentsize = u16::from_le_bytes(base[54..56].try_into().unwrap()) as usize;
+        let phnum = u16::from_le_bytes(base[56..58].try_into().unwrap()) as usize;
+        let mut pt_dyn_base = None;
+        for i in 0..phnum {
+            let off = phoff + i * phentsize;
+            let p_type = u32::from_le_bytes(base[off..off + 4].try_into().unwrap());
+            if p_type == PT_DYNAMIC {
+                pt_dyn_base = Some(off);
+                break;
+            }
+        }
+        let dyn_ph = pt_dyn_base.expect("PT_DYNAMIC phdr must exist");
+        let dyn_file_off = u64::from_le_bytes(base[dyn_ph + 8..dyn_ph + 16].try_into().unwrap()) as usize;
+        let dyn_vaddr = u64::from_le_bytes(base[dyn_ph + 16..dyn_ph + 24].try_into().unwrap());
+        let dyn_filesz = u64::from_le_bytes(base[dyn_ph + 32..dyn_ph + 40].try_into().unwrap()) as usize;
+
+        // Attack A: Dual-view PT_DYNAMIC smuggling!
+        // Keep benign dynamic table at a non-PT_LOAD file offset pointed to by `PT_DYNAMIC.p_offset`,
+        // while overwriting the PT_LOAD-mapped bytes at `PT_DYNAMIC.p_vaddr` with a malicious `DT_INIT`!
+        let mut split_dyn = base.clone();
+        let benign_copy_off = split_dyn.len();
+        let benign_dyn_bytes = split_dyn[dyn_file_off..dyn_file_off + dyn_filesz].to_vec();
+        split_dyn.extend_from_slice(&benign_dyn_bytes);
+        // Point PT_DYNAMIC.p_offset at the benign copy while PT_DYNAMIC.p_vaddr still points into PT_LOAD.
+        split_dyn[dyn_ph + 8..dyn_ph + 16].copy_from_slice(&(benign_copy_off as u64).to_le_bytes());
+        // Mutate the PT_LOAD-mapped dynamic table (e.g., inject DT_INIT at the first entry).
+        split_dyn[dyn_file_off..dyn_file_off + 8].copy_from_slice(&DT_INIT.to_le_bytes());
+        split_dyn[dyn_file_off + 8..dyn_file_off + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+
+        let err_split = extract_elf_symbol_text(&split_dyn, "sum_ab")
+            .expect_err("PT_DYNAMIC file slice vs PT_LOAD mapped bytes mismatch must fail closed");
+        assert_eq!(err_split.code, "E_PCC_LOADER_VIEW_MISMATCH");
+
+        // Attack B: PT_DYNAMIC p_memsz != p_filesz -> E_PCC_LOADER_VIEW_MISMATCH
+        let mut bad_memsz = base.clone();
+        bad_memsz[dyn_ph + 40..dyn_ph + 48]
+            .copy_from_slice(&((dyn_filesz as u64) + 16).to_le_bytes());
+        let err_memsz = extract_elf_symbol_text(&bad_memsz, "sum_ab")
+            .expect_err("PT_DYNAMIC p_memsz != p_filesz must fail closed");
+        assert_eq!(err_memsz.code, "E_PCC_LOADER_VIEW_MISMATCH");
+
+        // Attack C: PT_DYNAMIC p_vaddr outside any PT_LOAD segment -> E_PCC_LOADER_VIEW_MISMATCH
+        let mut unmapped_dyn = base.clone();
+        unmapped_dyn[dyn_ph + 16..dyn_ph + 24]
+            .copy_from_slice(&(dyn_vaddr + 0x90000).to_le_bytes());
+        let err_unmapped = extract_elf_symbol_text(&unmapped_dyn, "sum_ab")
+            .expect_err("unmapped PT_DYNAMIC p_vaddr must fail closed");
+        assert_eq!(err_unmapped.code, "E_PCC_LOADER_VIEW_MISMATCH");
     }
 }

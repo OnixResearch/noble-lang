@@ -23,6 +23,7 @@ fn print_usage() {
          \n\
          Subcommands:\n\
            verify-elf-pcc          Verify scalar ELF64 PCC certificate in Lean 4.35\n\
+           verify-leaf-pcc         Verify one of the 6 HW-56 proved leaf kernels directly against a final ELF64 (--vaddr or --symbol) + nanoda_bin 8MB + leanchecker-paranoid\n\
            verify-linked-pcc       Verify compositional linked ELF64 binary (validateLinkedBinary + checkProgSafe + nanoda_bin 8MB + --target-profile)\n\
            verify-store-world-pcc  Verify NSSA-2A StoreWorld linked ELF64 binary (validateStoreWorldLinked_sound + checkStoreWorldSafe_sound + nanoda_bin 8MB + leanchecker-paranoid)\n\
            check-linkset           Verify locked linkset manifest C1–C4, C6–C7 + noble-linkset/v1 BLAKE3 integrity\n\
