@@ -1,3 +1,18 @@
+# Noble CI Workflow (Standard ubuntu-24.04 Runners)
+#
+# Runs Rust workspace build/test/clippy, TCB boundary enforcement, release `noble-pcc`
+# artifact handoff, ALL fast Bun verification suites (including live JS<->Rust `noble-pcc`
+# interop in `tools/noble-linkset/verify-linkset-solve.mjs`), focused external-review JS
+# regression guards (`noble-core` ULEB128 overflow + `noble-json` AST mutation fail-closed),
+# and zero-`.olean` hygiene checks.
+#
+# Note on Nix/Lean/KVM proof-replay jobs:
+# Full Lean 4.35.0 + `nanoda_bin` (8 MB stack) + `leanchecker-paranoid --fresh` + live
+# Cloud Hypervisor/QEMU KVM PVH unikernel replay (`milestone-56`, `milestone-nssa2-*`, etc.)
+# requires the pinned Nix Lean 4.35.0 toolchain (~2 GB closure) and `/dev/kvm`, so it is
+# executed on dedicated self-hosted Nix/KVM runners rather than standard GitHub ubuntu-24.04
+# PR runners.
+
 name: Noble CI (Rust Workspace, Clippy, Bun Verification & Hygiene)
 
 on:
@@ -14,7 +29,7 @@ concurrency:
 
 jobs:
   rust-workspace:
-    name: Rust workspace build, tests, clippy & TCB boundary
+    name: Rust workspace build, tests, clippy, TCB boundary & release noble-pcc
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -61,8 +76,20 @@ jobs:
           fi
           echo "PASS: noble-pcc has zero dependency on noble-lower"
 
+      - name: Build release noble-pcc binary for downstream Bun interop suites
+        run: cargo build --release -p noble-pcc
+
+      - name: Upload release noble-pcc binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: noble-pcc-release
+          path: target/release/noble-pcc
+          if-no-files-found: error
+          retention-days: 1
+
   bun-and-hygiene:
-    name: Bun verification suites & zero-.olean hygiene
+    name: Bun verification suites, JS regressions & zero-.olean hygiene
+    needs: rust-workspace
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -70,6 +97,18 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+
+      - name: Download release noble-pcc binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: noble-pcc-release
+          path: target/release
+
+      - name: Verify downloaded noble-pcc binary is executable
+        run: |
+          chmod +x target/release/noble-pcc
+          test -x target/release/noble-pcc
+          ls -la target/release/noble-pcc
 
       - name: Set up pinned Bun 1.3.10
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -79,7 +118,9 @@ jobs:
       - name: Run Spec Dossier verification suite
         run: bun tools/noble-spec-dossier/verify-spec-dossier.mjs
 
-      - name: Run D2 Linkset Solver verification suite
+      - name: Run D2 Linkset Solver verification suite (live JS<->Rust noble-pcc interop)
+        env:
+          NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
         run: bun tools/noble-linkset/verify-linkset-solve.mjs
 
       - name: Run Pure-Noble Browser WASM Unikernel MVP suite
@@ -87,6 +128,65 @@ jobs:
 
       - name: Run Noble Studio Dashboard verification suite
         run: bun tools/noble-wasm-unikernel/demos/dashboard/verify-dashboard.mjs
+
+      - name: Regression guard — noble-core 5th-byte ULEB128 overflow fail-closed (WASM cross-check)
+        run: |
+          bun -e '
+            import assert from "node:assert/strict";
+            import {
+              buildStandaloneWasmModule,
+              decodeWasmBodyBytes,
+              validateWasmT2,
+            } from "./tools/noble-core/noble-core.mjs";
+
+            const overflowBody = new Uint8Array([0x20, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0b]);
+            const decBad = decodeWasmBodyBytes(overflowBody);
+            assert.equal(decBad.ok, false, "5th-byte ULEB128 overflow must be rejected by decodeWasmBodyBytes");
+            assert.equal(decBad.diagnostic?.code, "E_WASM_BAD_OPCODE");
+
+            const valBad = validateWasmT2({ imports: [], bodyBytes: overflowBody }, { op: "var", index: 0 });
+            assert.equal(valBad.ok, false, "5th-byte ULEB128 overflow must be rejected by validateWasmT2");
+            assert.equal(valBad.diagnostic?.code, "E_WASM_BAD_OPCODE");
+
+            const badWasm = buildStandaloneWasmModule([{ name: "bad", arity: 1, bodyBytes: overflowBody }]);
+            assert.equal(WebAssembly.validate(badWasm), false, "Host WebAssembly.validate must also reject 5th-byte ULEB128 overflow");
+
+            const goodBody = new Uint8Array([0x20, 0x00, 0x0b]);
+            const valGood = validateWasmT2({ imports: [], bodyBytes: goodBody }, { op: "var", index: 0 });
+            assert.equal(valGood.ok, true, "Canonical local.get 0 positive control must pass validateWasmT2");
+            const goodWasm = buildStandaloneWasmModule([{ name: "good", arity: 1, bodyBytes: goodBody }]);
+            assert.equal(WebAssembly.validate(goodWasm), true, "Canonical local.get 0 positive control must pass WebAssembly.validate");
+
+            console.log("PASS: noble-core 5th-byte ULEB128 overflow rejected fail-closed & matches WebAssembly.validate === false");
+          '
+
+      - name: Regression guard — noble-json strict AST mutation fail-closed
+        run: |
+          bun -e '
+            import assert from "node:assert/strict";
+            import {
+              CANONICAL_JSON_NCORE_SOURCE,
+              lowerCoreToNobleSsa,
+            } from "./tools/noble-json/noble-json.mjs";
+
+            const canonicalSsa = lowerCoreToNobleSsa(CANONICAL_JSON_NCORE_SOURCE);
+            assert.equal(canonicalSsa.ssaModule.schema, "noble-ssa/v1", "Canonical JSON .ncore source must lower cleanly");
+
+            assert.ok(
+              CANONICAL_JSON_NCORE_SOURCE.includes("if len == 0 {"),
+              "Canonical JSON .ncore source must contain `if len == 0 {`"
+            );
+            const mutatedSource = CANONICAL_JSON_NCORE_SOURCE.replace("if len == 0 {", "if len == 1 {");
+            assert.notEqual(mutatedSource, CANONICAL_JSON_NCORE_SOURCE);
+
+            assert.throws(
+              () => lowerCoreToNobleSsa(mutatedSource),
+              /E_JSON_UNSUPPORTED_SOURCE_MUTATION/,
+              "Mutating `if len == 0` -> `if len == 1` must fail closed with E_JSON_UNSUPPORTED_SOURCE_MUTATION"
+            );
+
+            console.log("PASS: noble-json strict AST mutation (`if len == 0` -> `if len == 1`) rejected fail-closed with E_JSON_UNSUPPORTED_SOURCE_MUTATION");
+          '
 
       - name: Enforce zero stray .olean files in proof directories
         run: |

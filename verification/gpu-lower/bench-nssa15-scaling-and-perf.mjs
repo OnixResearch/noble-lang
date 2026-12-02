@@ -38,8 +38,19 @@ const RECEIPTS_DIR = path.join(VERIF_DIR, 'receipts');
 const RECEIPT_PATH = path.join(RECEIPTS_DIR, 'nssa15-scaling-perf-receipt.json');
 
 const NSSA1_EXAMPLES_DIR = path.join(REPO_ROOT, 'tools', 'noble-nssa1-call', 'examples');
-const TARGET_DIR = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target-nssa1';
-const CLI_BIN = path.join(TARGET_DIR, 'release', 'noble-nssa1-call');
+function resolveCargoReleaseBin(envVar, binName) {
+  const candidates = [
+    process.env[envVar],
+    process.env.CARGO_TARGET_DIR ? path.join(process.env.CARGO_TARGET_DIR, 'release', binName) : null,
+    path.join(REPO_ROOT, 'target', 'release', binName),
+    process.env.HOME ? path.join(process.env.HOME, '.cargo-target', 'release', binName) : null,
+  ].filter(Boolean);
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  return candidates[0] || path.join(REPO_ROOT, 'target', 'release', binName);
+}
+const CLI_BIN = resolveCargoReleaseBin('NOBLE_NSSA1_CALL_BIN', 'noble-nssa1-call');
 
 const CLANG_BIN =
   process.env.NOBLE_CLANG_BIN ||

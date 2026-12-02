@@ -55,13 +55,21 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
-const TARGET_ROOT = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target-ch6k';
-const NOBLE_LOWER_BIN =
-  process.env.NOBLE_LOWER_BIN ||
-  path.join(TARGET_ROOT, 'release', 'noble-lower');
-const NOBLE_PCC_BIN =
-  process.env.NOBLE_PCC_BIN ||
-  path.join(TARGET_ROOT, 'release', 'noble-pcc');
+function resolveCargoReleaseBin(envVar, binName) {
+  const candidates = [
+    process.env[envVar],
+    process.env.CARGO_TARGET_DIR ? path.join(process.env.CARGO_TARGET_DIR, 'release', binName) : null,
+    path.join(REPO_ROOT, 'target', 'release', binName),
+    process.env.HOME ? path.join(process.env.HOME, '.cargo-target', 'release', binName) : null,
+  ].filter(Boolean);
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  return candidates[0] || path.join(REPO_ROOT, 'target', 'release', binName);
+}
+
+const NOBLE_LOWER_BIN = resolveCargoReleaseBin('NOBLE_LOWER_BIN', 'noble-lower');
+const NOBLE_PCC_BIN = resolveCargoReleaseBin('NOBLE_PCC_BIN', 'noble-pcc');
 const LLVM21_BIN =
   process.env.NOBLE_LLVM21_BIN_DIR ||
   process.env.NOBLE_LLVM21_BIN ||
@@ -88,10 +96,14 @@ const QEMU_BIN =
 
 const PINNED_LEAN_435_SHA256 =
   'f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c';
+const PINNED_LEANEXPORT_435_SHA256 =
+  'beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f';
 const PINNED_NANODA_435_SHA256 =
   '42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770';
 const PINNED_LEANCHECKER_PARANOID_435_SHA256 =
   'ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea';
+const UNIFIED_TRUST_MODEL = 'lean4.35+nanoda-8MB+leanchecker-paranoid';
+const PERMITTED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 const MAX_RESP_UNIKERNEL_ELF_BYTES = 81920; // < 80 KB
 
 const CH_TAP_NAME = 'tap0';
@@ -227,6 +239,54 @@ function sha256FileHex(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
+function isNativeAxiom(ax) {
+  return ax === 'Lean.ofReduceBool' || ax === 'Lean.trustCompiler' || ax.includes('ReduceBool');
+}
+
+function countNativeAxioms(axioms) {
+  return (axioms || []).filter((ax) => isNativeAxiom(String(ax))).length;
+}
+
+function parseAndAuditPrintAxioms(stdout, requiredTheorems, label) {
+  const byTheorem = {};
+  const depRe = /'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]/g;
+  let m;
+  while ((m = depRe.exec(stdout)) !== null) {
+    byTheorem[m[1]] = m[2]
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  const noneRe = /'([^']+)'\s+does not depend on any axioms/g;
+  while ((m = noneRe.exec(stdout)) !== null) {
+    byTheorem[m[1]] = [];
+  }
+  const unionSet = new Set();
+  for (const thm of requiredTheorems) {
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(byTheorem, thm),
+      `${label}: missing #print axioms output for '${thm}'.\nRAW:\n${stdout}`,
+    );
+    for (const ax of byTheorem[thm]) {
+      unionSet.add(ax);
+    }
+  }
+  const union = Array.from(unionSet).sort();
+  const disallowed = union.filter((ax) => !PERMITTED_AXIOMS.has(ax));
+  const nativeAxiomsCount = countNativeAxioms(union);
+  assert.equal(
+    disallowed.length,
+    0,
+    `${label}: forbidden axiom(s) detected: [${disallowed.join(', ')}]`,
+  );
+  assert.equal(
+    nativeAxiomsCount,
+    0,
+    `${label}: native axiom(s) detected (count=${nativeAxiomsCount})`,
+  );
+  return { byTheorem, union, native_axioms_count: nativeAxiomsCount };
+}
+
 function writeVerifiedKernelReceiptJson({
   outPath,
   fnName,
@@ -249,11 +309,32 @@ function writeVerifiedKernelReceiptJson({
     textBlake3,
     `${fnName}: domain text_blake3 mismatch`,
   );
+  assert.equal(nanodaReport.nanoda_passed, true, `${fnName}: nanoda_passed must be true`);
+  assert.equal(
+    nanodaReport.leanchecker_paranoid_passed,
+    true,
+    `${fnName}: leanchecker_paranoid_passed must be true`,
+  );
+  assert.equal(
+    nanodaReport.leanexport_sha256,
+    PINNED_LEANEXPORT_435_SHA256,
+    `${fnName}: leanexport_sha256 must match pinned Lean 4.35`,
+  );
+  assert.equal(
+    nanodaReport.nanoda_sha256,
+    PINNED_NANODA_435_SHA256,
+    `${fnName}: nanoda_sha256 must match pinned Lean 4.35`,
+  );
+  assert.equal(
+    nanodaReport.leanchecker_paranoid_sha256,
+    PINNED_LEANCHECKER_PARANOID_435_SHA256,
+    `${fnName}: leanchecker_paranoid_sha256 must match pinned Lean 4.35`,
+  );
   const receipt = {
     schema: 'noble-pcc-linked-verify/v1',
     status: 'verified',
     verified: true,
-    trust_model: 'tier0-independent-kernel',
+    trust_model: UNIFIED_TRUST_MODEL,
     fn_name: fnName,
     depth: 1,
     ssa_blake3: ssaBlake3,
@@ -516,13 +597,12 @@ async function spawnUnikernelUntilReady(bin, args, label) {
   }
 }
 
-const paranoidCache = new Map();
-
 /**
- * Compiles a Lean proof module into private oleanDir (/tmp/ch6k-olean-*), verifies exact byte-list
- * equality against `expectedHex` inside Lean 4.35, checks `#print axioms` (0 sorryAx / 0 native),
- * exports the flagship theorem via `leanexport`, and re-checks with BOTH `nanoda_bin` (strict 8 MB stack)
- * AND `leanchecker-paranoid --fresh`!
+ * Compiles a Lean proof module into private oleanDir (/tmp/r2w3-olean-hw56-*), verifies exact
+ * byte-list equality against `expectedHex` inside Lean 4.35 using PURE KERNEL `rfl` (ZERO
+ * `native_decide`, ZERO `Lean.ofReduceBool`!), parses `#print axioms` on BOTH the named leaf
+ * theorem AND `emittedBytes_eq_proved`, exports BOTH theorem roots via `leanexport`, and re-checks
+ * BOTH roots with `nanoda_bin` (strict 8 MB stack) AND `leanchecker-paranoid --fresh`!
  */
 function verifyLeafLeanModule({
   moduleName,
@@ -554,32 +634,41 @@ function verifyLeafLeanModule({
   }
 
   const suffix = tag || moduleName;
-  const checkLean = path.join(workDir, `Check_${suffix}.lean`);
+  const checkModName = `Check_${suffix}`;
+  const checkLean = path.join(workDir, `${checkModName}.lean`);
+  const checkOlean = path.join(oleanDir, `${checkModName}.olean`);
+  const eqTheoremName = 'emittedBytes_eq_proved';
   const hexBytes = [];
   for (let i = 0; i < expectedHex.length; i += 2) {
     hexBytes.push(`0x${expectedHex.slice(i, i + 2)}`);
   }
   const checkSrc =
     `import ${moduleName}\n` +
-    `def emittedBytes : List UInt8 := [${hexBytes.join(', ')}]\n` +
-    `theorem emitted_eq_proved : emittedBytes = ${bytesIdent} := by native_decide\n` +
-    `#print axioms ${theoremName}\n`;
+    `set_option maxRecDepth 4096 in\n` +
+    `def emittedBytes_${suffix} : List UInt8 := [${hexBytes.join(', ')}]\n` +
+    `set_option maxRecDepth 4096 in\n` +
+    `theorem ${eqTheoremName} : emittedBytes_${suffix} = ${bytesIdent} := rfl\n` +
+    `#print axioms ${theoremName}\n` +
+    `#print axioms ${eqTheoremName}\n`;
+  assert.ok(!checkSrc.includes('native_decide'), 'native_decide is strictly forbidden in HW-56 byte-equality checks');
   fs.writeFileSync(checkLean, checkSrc, 'utf8');
   const stmtBlake3 = blake3DomainHex('noble-pcc-stmt/v1', Buffer.from(checkSrc, 'utf8'));
-  const chk = runCmd(LEAN_BIN, [checkLean], { env: leanEnv });
+  const chk = runCmd(LEAN_BIN, ['-R', workDir, '-o', checkOlean, checkLean], { env: leanEnv });
   assert.equal(
     chk.status,
     0,
-    `Byte equality / axiom check failed for ${moduleName}.${bytesIdent}:\n${chk.stdout}\n${chk.stderr}`,
+    `Pure-rfl byte equality / axiom check failed for ${moduleName}.${bytesIdent}:\n${chk.stdout}\n${chk.stderr}`,
   );
-  assert.ok(
-    !chk.stdout.includes('sorryAx') && !chk.stdout.includes('ofReduceBool'),
-    `Forbidden axiom detected in ${theoremName}:\n${chk.stdout}`,
+  const auditedAxioms = parseAndAuditPrintAxioms(
+    chk.stdout,
+    [theoremName, eqTheoremName],
+    `${checkModName}(${theoremName} + ${eqTheoremName})`,
   );
 
-  // Export flagship theorem and re-check with `nanoda_bin` (strict 8 MB stack) via `noble-pcc`
-  const exp = runCmd(LEANEXPORT_BIN, [moduleName, '--', theoremName], { env: leanEnv });
-  assert.equal(exp.status, 0, `leanexport failed for ${theoremName}: ${exp.stderr}`);
+  // Export BOTH theorem roots (leaf theorem AND emittedBytes_eq_proved) and re-check with
+  // `nanoda_bin` (strict 8 MB stack) via `noble-pcc verify-nanoda-export`!
+  const exp = runCmd(LEANEXPORT_BIN, [checkModName, '--', theoremName, eqTheoremName], { env: leanEnv });
+  assert.equal(exp.status, 0, `leanexport failed for ${checkModName} (${theoremName}, ${eqTheoremName}): ${exp.stderr}`);
   const ndjsonPath = path.join(workDir, `${suffix}.ndjson`);
   fs.writeFileSync(ndjsonPath, exp.stdout, 'utf8');
 
@@ -606,50 +695,91 @@ function verifyLeafLeanModule({
   assert.equal(nanodaJ.nanoda_passed, true);
   assert.equal(nanodaJ.nanoda_sha256, PINNED_NANODA_435_SHA256);
 
-  let paraMs;
-  if (paranoidCache.has(moduleName)) {
-    paraMs = paranoidCache.get(moduleName);
-  } else {
-    const paraRes = runCmd(LEANCHECKER_PARANOID_BIN, ['--fresh', moduleName], { env: leanEnv });
-    assert.equal(
-      paraRes.status,
-      0,
-      `leanchecker-paranoid --fresh failed on ${moduleName}:\n${paraRes.stdout}\n${paraRes.stderr}`,
-    );
-    paraMs = paraRes.wall_ms;
-    paranoidCache.set(moduleName, paraMs);
-  }
+  const nanodaEqRes = runCmd(
+    NOBLE_PCC_BIN,
+    [
+      'verify-nanoda-export',
+      '--export',
+      ndjsonPath,
+      '--theorem',
+      eqTheoremName,
+      '--lean-bin',
+      LEAN_BIN,
+    ],
+    { env: verifyEnv },
+  );
+  assert.equal(
+    nanodaEqRes.status,
+    0,
+    `nanoda_bin failed on ${eqTheoremName} (${checkModName}):\n${nanodaEqRes.stdout}\n${nanodaEqRes.stderr}`,
+  );
+  const nanodaEqJ = parseJsonOrThrow(nanodaEqRes.stdout, `verify-nanoda-export(${eqTheoremName})`);
+  assert.equal(nanodaEqJ.verified, true);
+  assert.equal(nanodaEqJ.nanoda_passed, true);
+  assert.equal(nanodaEqJ.nanoda_sha256, PINNED_NANODA_435_SHA256);
+
+  // Re-check the entire `Check_${suffix}` module (importing `${moduleName}` + `emittedBytes_eq_proved`)
+  // from scratch via `leanchecker-paranoid --fresh`!
+  const paraRes = runCmd(LEANCHECKER_PARANOID_BIN, ['--fresh', checkModName], { env: leanEnv });
+  assert.equal(
+    paraRes.status,
+    0,
+    `leanchecker-paranoid --fresh failed on ${checkModName}:\n${paraRes.stdout}\n${paraRes.stderr}`,
+  );
+  const paraMs = Math.max(0, Math.round(paraRes.wall_ms));
+
+  const leanexportSha256 = sha256FileHex(LEANEXPORT_BIN);
+  const paranoidSha256 = sha256FileHex(LEANCHECKER_PARANOID_BIN);
+  assert.equal(leanexportSha256, PINNED_LEANEXPORT_435_SHA256, 'leanexport SHA-256 mismatch');
+  assert.equal(paranoidSha256, PINNED_LEANCHECKER_PARANOID_435_SHA256, 'leanchecker-paranoid SHA-256 mismatch');
+
+  const combinedAxioms = Array.from(
+    new Set([...auditedAxioms.union, ...(nanodaJ.axioms || []), ...(nanodaEqJ.axioms || [])]),
+  ).sort();
+  const dynamicNativeAxiomsCount = countNativeAxioms(combinedAxioms);
+  assert.equal(dynamicNativeAxiomsCount, 0, `${checkModName}: unexpected native axioms in ${JSON.stringify(combinedAxioms)}`);
 
   const nanodaReport = {
-    nanoda_passed: nanodaJ.nanoda_passed,
-    nanoda_ms: nanodaJ.nanoda_ms,
+    nanoda_passed: nanodaJ.nanoda_passed && nanodaEqJ.nanoda_passed,
+    nanoda_ms: Math.max(0, Math.round(nanodaJ.nanoda_ms)),
     nanoda_declarations_checked: nanodaJ.nanoda_declarations_checked,
     nanoda_stack_size_bytes: 8388608,
+    leanchecker_paranoid_passed: true,
+    leanchecker_paranoid_ms: paraMs,
+    leanchecker_paranoid_sha256: paranoidSha256,
     leanexport_ms: Math.max(0, Math.round(exp.wall_ms)),
     exported_bytes: nanodaJ.exported_bytes,
     export_blake3: nanodaJ.export_blake3,
     export_format_version: nanodaJ.export_format_version,
-    axioms: nanodaJ.axioms,
-    leanexport_sha256: sha256FileHex(LEANEXPORT_BIN),
+    axioms: combinedAxioms,
+    leanexport_sha256: leanexportSha256,
     nanoda_sha256: nanodaJ.nanoda_sha256,
   };
 
   return {
     module: moduleName,
+    check_module: checkModName,
     theorem: theoremName,
+    emitted_bytes_eq_theorem: eqTheoremName,
+    emitted_bytes_eq_proof_method: 'rfl',
+    audited_theorem_roots: [theoremName, eqTheoremName],
     bytes_ident: bytesIdent,
     emitted_bytes_match_lean_proved: true,
+    trust_model: UNIFIED_TRUST_MODEL,
     lean_ms: Math.max(0, Math.round(compWallMs + chk.wall_ms)),
     semantics_blake3: semanticsBlake3,
     stmt_blake3: stmtBlake3,
-    nanoda_passed: true,
-    nanoda_ms: nanodaJ.nanoda_ms,
-    nanoda_declarations_checked: nanodaJ.nanoda_declarations_checked,
+    nanoda_passed: nanodaReport.nanoda_passed,
+    nanoda_ms: nanodaReport.nanoda_ms,
+    nanoda_declarations_checked: nanodaReport.nanoda_declarations_checked,
+    emitted_bytes_eq_nanoda_passed: nanodaEqJ.nanoda_passed,
     nanoda_report: nanodaReport,
     leanchecker_paranoid_passed: true,
     leanchecker_paranoid_ms: paraMs,
-    axioms: nanodaJ.axioms,
-    native_axioms_count: 0,
+    leanchecker_paranoid_sha256: paranoidSha256,
+    axioms: combinedAxioms,
+    emitted_bytes_eq_axioms: auditedAxioms.byTheorem[eqTheoremName],
+    native_axioms_count: dynamicNativeAxiomsCount,
   };
 }
 
@@ -692,7 +822,7 @@ async function main() {
   const chVer = runCmd(CLOUD_HYPERVISOR_BIN, ['--version']).stdout.trim();
   const qemuVer = runCmd(QEMU_BIN, ['--version']).stdout.split('\n')[0].trim();
 
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch6k-olean-hw56-'));
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'r2w3-olean-hw56-'));
   const privateCacheDir = path.join(workDir, 'private_olean_cache');
   const leafOleanDir = path.join(workDir, 'leaf_oleans');
   fs.mkdirSync(privateCacheDir, { mode: 0o700 });
@@ -1005,10 +1135,16 @@ async function main() {
     // bound directly to exact `.text.noble_verified` virtual addresses inside each live PVH ELF!
     const riNanodaReport = {
       nanoda_passed: verifyRiJ.independent_kernel_recheck.nanoda_passed,
-      nanoda_ms: verifyRiJ.independent_kernel_recheck.nanoda_ms,
+      nanoda_ms: Math.max(0, Math.round(verifyRiJ.independent_kernel_recheck.nanoda_ms)),
       nanoda_declarations_checked: verifyRiJ.independent_kernel_recheck.nanoda_declarations_checked,
       nanoda_stack_size_bytes: 8388608,
-      leanexport_ms: verifyRiJ.independent_kernel_recheck.leanexport_ms,
+      leanchecker_paranoid_passed: verifyRiJ.independent_kernel_recheck.leanchecker_paranoid_passed,
+      leanchecker_paranoid_ms: Math.max(
+        0,
+        Math.round(verifyRiJ.independent_kernel_recheck.leanchecker_paranoid_ms),
+      ),
+      leanchecker_paranoid_sha256: verifyRiJ.independent_kernel_recheck.leanchecker_paranoid_sha256,
+      leanexport_ms: Math.max(0, Math.round(verifyRiJ.independent_kernel_recheck.leanexport_ms)),
       exported_bytes: verifyRiJ.independent_kernel_recheck.exported_bytes,
       export_blake3: verifyRiJ.independent_kernel_recheck.export_blake3,
       export_format_version: verifyRiJ.independent_kernel_recheck.export_format_version,
@@ -1137,18 +1273,20 @@ async function main() {
       receipt6Args.push('--receipt', rPath);
     }
 
-    // Run trusted `noble-pcc coverage-report` with ALL authentic per-slot `--receipt` arguments!
+    // Run trusted `noble-pcc coverage-report --require-independent-kernel` with ALL authentic per-slot `--receipt` arguments!
     const report4Path = path.join(workDir, 'coverage-report-4kernel.json');
     const report6Path = path.join(workDir, 'coverage-report-6kernel.json');
     const cov4Res = runCmd(NOBLE_PCC_BIN, [
       'coverage-report',
       '--elf', chElf4Path,
+      '--require-independent-kernel',
       ...receipt4Args,
       '--out', report4Path,
     ]);
     assert.equal(cov4Res.status, 0, `noble-pcc coverage-report(4-kernel) failed:\n${cov4Res.stdout}\n${cov4Res.stderr}`);
     const cov4J = parseJsonOrThrow(cov4Res.stdout, 'coverage-report(4-kernel)');
     assert.equal(cov4J.schema, 'noble-pcc-coverage-report/v1');
+    assert.equal(cov4J.provenance_verified, true, '4-kernel coverage-report MUST set provenance_verified=true');
     assert.equal(cov4J.verified_exec_bytes, 587, `4-kernel coverage-report MUST credit 587 B verified_exec_bytes, got ${cov4J.verified_exec_bytes}`);
     assert.equal(cov4J.verified_functions.length, 4, `4-kernel coverage-report MUST contain 4 verified_functions, got ${cov4J.verified_functions.length}`);
     assert.equal(cov4J.merged_verified_ranges.length, 4);
@@ -1157,12 +1295,14 @@ async function main() {
     const cov6Res = runCmd(NOBLE_PCC_BIN, [
       'coverage-report',
       '--elf', chElf6Path,
+      '--require-independent-kernel',
       ...receipt6Args,
       '--out', report6Path,
     ]);
     assert.equal(cov6Res.status, 0, `noble-pcc coverage-report(6-kernel) failed:\n${cov6Res.stdout}\n${cov6Res.stderr}`);
     const cov6J = parseJsonOrThrow(cov6Res.stdout, 'coverage-report(6-kernel)');
     assert.equal(cov6J.schema, 'noble-pcc-coverage-report/v1');
+    assert.equal(cov6J.provenance_verified, true, '6-kernel coverage-report MUST set provenance_verified=true');
     assert.equal(cov6J.verified_exec_bytes, 790, `6-kernel coverage-report MUST credit 790 B verified_exec_bytes, got ${cov6J.verified_exec_bytes}`);
     assert.equal(cov6J.verified_functions.length, 6, `6-kernel coverage-report MUST contain 6 verified_functions, got ${cov6J.verified_functions.length}`);
     assert.equal(cov6J.merged_verified_ranges.length, 6);
@@ -1175,10 +1315,13 @@ async function main() {
     );
 
     // Run trusted `noble-pcc check-coverage-gate` (real 6-kernel ELF vs real 4-kernel ELF baseline)
+    // enforcing BOTH strict monotonicity AND slot/byte floors (`--require-verified-slots 6 --min-verified-exec-bytes 790`)!
     const gateVs4Res = runCmd(NOBLE_PCC_BIN, [
       'check-coverage-gate',
       '--current', report6Path,
       '--baseline', report4Path,
+      '--require-verified-slots', '6',
+      '--min-verified-exec-bytes', '790',
     ]);
     assert.equal(gateVs4Res.status, 0, `check-coverage-gate(6k vs 4k) failed:\n${gateVs4Res.stdout}\n${gateVs4Res.stderr}`);
     const gateVs4J = parseJsonOrThrow(gateVs4Res.stdout, 'check-coverage-gate(6k vs 4k)');
@@ -1187,7 +1330,7 @@ async function main() {
     assert.equal(gateVs4J.new_unverified_text_bytes, cov6J.unverified_text_bytes);
     assert.ok(gateVs4J.delta_bytes < 0, `Expected strict negative delta_bytes, got ${gateVs4J.delta_bytes}`);
 
-    // Negative control: reversed gate (real 4-kernel as current vs real 6-kernel as baseline) MUST fail closed!
+    // Negative control 1: reversed gate (real 4-kernel as current vs real 6-kernel as baseline) MUST fail closed!
     const gateRegRes = runCmd(NOBLE_PCC_BIN, [
       'check-coverage-gate',
       '--current', report4Path,
@@ -1198,6 +1341,19 @@ async function main() {
     assert.equal(gateRegJ.passed, false);
     assert.equal(gateRegJ.error_code, 'E_PCC_UNVERIFIED_BYTES_REGRESSION');
     assert.ok(gateRegJ.delta_bytes > 0);
+
+    // Negative control 2: slot/byte floor enforcement rejects 4-kernel report when 6 slots / 790 B are required!
+    const gateFloorRes = runCmd(NOBLE_PCC_BIN, [
+      'check-coverage-gate',
+      '--current', report4Path,
+      '--baseline', report4Path,
+      '--require-verified-slots', '6',
+      '--min-verified-exec-bytes', '790',
+    ]);
+    assert.notEqual(gateFloorRes.status, 0, 'Floor-gated coverage check MUST reject 4-kernel report');
+    const gateFloorJ = parseJsonOrThrow(gateFloorRes.stdout, 'check-coverage-gate(floor control)');
+    assert.equal(gateFloorJ.passed, false);
+    assert.equal(gateFloorJ.error_code, 'E_PCC_VERIFIED_SLOTS_BELOW_MIN');
 
     console.log(
       `  [OK] noble-hw56-6kern-ch-tap0.elf: ${chBuild6J.elf_audit.elf_size_bytes} B (< 80 KB), 0 W+X, 6 slots (790 B proved), Xen PVH=${chBuild6J.elf_audit.pvh_phys32_entry_hex}`,
@@ -1521,13 +1677,16 @@ async function main() {
             lean_verification: {
               module: 'X86_64RespIndexSem',
               theorem: 'X86_64RespIndexSem.resp_index_lf_avx512_unbounded_refines',
+              trust_model: UNIFIED_TRUST_MODEL,
               nanoda_passed: verifyRiJ.independent_kernel_recheck.nanoda_passed,
-              nanoda_ms: verifyRiJ.independent_kernel_recheck.nanoda_ms,
+              nanoda_ms: riNanodaReport.nanoda_ms,
               nanoda_declarations_checked: verifyRiJ.independent_kernel_recheck.nanoda_declarations_checked,
+              nanoda_report: riNanodaReport,
               leanchecker_paranoid_passed: verifyRiJ.independent_kernel_recheck.leanchecker_paranoid_passed,
-              leanchecker_paranoid_ms: verifyRiJ.independent_kernel_recheck.leanchecker_paranoid_ms,
+              leanchecker_paranoid_ms: riNanodaReport.leanchecker_paranoid_ms,
+              leanchecker_paranoid_sha256: verifyRiJ.independent_kernel_recheck.leanchecker_paranoid_sha256,
               axioms: verifyRiJ.independent_kernel_recheck.axioms,
-              native_axioms_count: 0,
+              native_axioms_count: countNativeAxioms(verifyRiJ.independent_kernel_recheck.axioms),
             },
           },
           {
@@ -1573,11 +1732,12 @@ async function main() {
         ],
       },
       monotonic_coverage_gate: {
-        authoritative_source: 'noble-pcc coverage-report + check-coverage-gate (loader-view PF_X PT_LOAD)',
+        authoritative_source: 'noble-pcc coverage-report --require-independent-kernel + check-coverage-gate --require-verified-slots 6 --min-verified-exec-bytes 790 (loader-view PF_X PT_LOAD)',
         baseline_4kernel_loader_view_report: cov4J,
         current_6kernel_loader_view_report: cov6J,
         check_coverage_gate_vs_4kernel_elf: gateVs4J,
         regression_negative_control: gateRegJ,
+        floor_negative_control: gateFloorJ,
         diagnostic_elf_text_section_4kernel_bytes: chBuild4J.elf_text_section_bytes_diagnostic,
         diagnostic_elf_text_section_6kernel_bytes: chBuild6J.elf_text_section_bytes_diagnostic,
         diagnostic_elf_text_section_delta_bytes:
