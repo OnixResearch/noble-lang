@@ -54,6 +54,7 @@ use crate::pcc_elf::{
     resolve_private_olean_cache_root, LeanTrustOptions, MAX_PCC_LINKED_TEXT_BYTES,
     PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBLEANSHARED_435_SHA256,
 };
+use crate::pcc_leaf::extract_static_pvh_vaddr_bytes;
 
 /// Schema tag for `verify-store-world-pcc` verification receipts.
 pub const PCC_STORE_WORLD_RECEIPT_SCHEMA: &str = "noble-pcc-store-world-verify/v1";
@@ -75,7 +76,7 @@ pub const PCC_STORE_WORLD_SEMANTICS_DOMAIN: &str = "noble-pcc-store-world-semant
 /// `E_PCC_SEMANTICS_PIN_MISMATCH` unless `--allow-unpinned-semantics` is explicitly passed (which
 /// marks `trust_model = "unpinned-dev"`).
 pub const PINNED_STORE_WORLD_SEMANTICS_BLAKE3: &str =
-    "6ff2da5eafb3afb59630a7f5b335feb693a5eceb6222b10f7dd3f74fbfc3fdb1";
+    "45dc225ce7ef050469ecaa8ed0814a5b808805de74e31b1bd2e5173ca9f3d098";
 
 /// Schema tag for the base `.olean` cache sidecar manifest written by `ensure_store_world_oleans`.
 pub const STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA: &str = "noble-pcc-storeworld-base-oleans/v1";
@@ -256,6 +257,10 @@ pub struct VerifyStoreWorldPccArgs {
     pub elf_path: PathBuf,
     pub witness_path: PathBuf,
     pub elf_symbol: Option<String>,
+    /// Optional static PVH `ET_EXEC` virtual address (`--vaddr <HEX_OR_DEC>`).
+    /// When set, extracts exact `PF_X && !PF_W` bytes at `[vaddr, vaddr + linked_text_len)`
+    /// under `enforce_static_pvh_vaddr_policy` instead of `--elf-symbol`.
+    pub vaddr: Option<u64>,
     pub proof_dir: PathBuf,
     pub lean_bin: PathBuf,
     pub olean_dir: Option<PathBuf>,
@@ -323,6 +328,15 @@ pub struct VerifyStoreWorldPccReceipt {
     pub lean_binary_sha256: String,
     pub lean_ms: u64,
     pub axioms: Vec<String>,
+    /// Honest disclosure of whether `sw_inclusive_resource_sound` (`validateStoreWorldLinked_inclusive_sound`)
+    /// was generated, axiom-audited, and dual-kernel verified (`totalSteps ≤ swInclusiveStepBound`).
+    #[serde(default)]
+    pub inclusive_resource_verified: bool,
+    /// Honest disclosure of whether `sw_entry_pre_nonvacuous` (`checkSWEntryPreSat_sound_full`)
+    /// was generated, axiom-audited, and dual-kernel verified, proving the program's entry
+    /// precondition + stack alignment/disjointness is constructively satisfiable (non-vacuous).
+    #[serde(default)]
+    pub entry_pre_nonvacuous_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub independent_kernel_recheck: Option<StoreWorldIndependentKernelReport>,
 }
@@ -1030,6 +1044,7 @@ fn render_store_world_pcc_lean_module_inner(
          \x20\x20List LinkedCallee := [\n",
     );
     let mut frame_proofs: Vec<String> = Vec::with_capacity(callees.len());
+    let mut resource_proofs: Vec<String> = Vec::with_capacity(callees.len());
     for (idx, c) in callees.iter().enumerate() {
         let comma = if idx + 1 < callees.len() { "," } else { "" };
         match c.name.as_str() {
@@ -1039,6 +1054,10 @@ fn render_store_world_pcc_lean_module_inner(
                     c.target_offset, c.raw_text_blake3, c.raw_text_blake3
                 ));
                 frame_proofs.push(format!("fnv1a_frame_preserving \"{}\"", c.raw_text_blake3));
+                resource_proofs.push(format!(
+                    "⟨_, fnv1a_hash_u8_resource_sound \"{}\"⟩",
+                    c.raw_text_blake3
+                ));
             }
             "bytes_eq_avx512" => {
                 out.push_str(&format!(
@@ -1046,6 +1065,10 @@ fn render_store_world_pcc_lean_module_inner(
                     c.target_offset, c.raw_text_blake3, c.raw_text_blake3
                 ));
                 frame_proofs.push(format!("bytesEq_frame_preserving \"{}\"", c.raw_text_blake3));
+                resource_proofs.push(format!(
+                    "⟨_, bytes_eq_avx512_resource_sound_any_vec \"{}\" ymmInit zmmHiInit kInit⟩",
+                    c.raw_text_blake3
+                ));
             }
             "rfc1071_cksum_u8" => {
                 out.push_str(&format!(
@@ -1053,6 +1076,10 @@ fn render_store_world_pcc_lean_module_inner(
                     c.target_offset, c.raw_text_blake3, c.raw_text_blake3
                 ));
                 frame_proofs.push(format!("rfc1071_frame_preserving \"{}\"", c.raw_text_blake3));
+                resource_proofs.push(format!(
+                    "⟨_, rfc1071_cksum_u8_resource_sound \"{}\"⟩",
+                    c.raw_text_blake3
+                ));
             }
             other => {
                 return Err(PccElfError::new(
@@ -1189,7 +1216,86 @@ fn render_store_world_pcc_lean_module_inner(
          \x20\x20exact hres\n\n"
     ));
 
+    // 5B. Callee resource-soundness discharge + companion inclusive resource-soundness theorem
+    //     (`validateStoreWorldLinked_inclusive_sound`, bounding `totalSteps ≤ swInclusiveStepBound`,
+    //     unit: modeled x86_64 machine instructions / abstract steps — NOT OoO CPU cycles!)
+    out.push_str(
+        "theorem sw_callees_resource_sound\n\
+         \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+         \x20\x20∀ lc ∈ swLinkedCallees ymmInit zmmHiInit kInit, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract := by\n",
+    );
+    if resource_proofs.is_empty() {
+        out.push_str("  intro lc hlc\n  cases hlc\n\n");
+    } else if resource_proofs.len() == 1 {
+        out.push_str(&format!(
+            "  intro lc hlc\n  simp only [swLinkedCallees, List.mem_cons, List.not_mem_nil, or_false] at hlc\n  subst hlc\n  exact {}\n\n",
+            resource_proofs[0]
+        ));
+    } else {
+        let disj = vec!["rfl"; resource_proofs.len()].join(" | ");
+        out.push_str(&format!(
+            "  intro lc hlc\n  simp only [swLinkedCallees, List.mem_cons, List.not_mem_nil, or_false] at hlc\n  rcases hlc with {disj}\n"
+        ));
+        for rp in &resource_proofs {
+            out.push_str(&format!("  · exact {rp}\n"));
+        }
+        out.push('\n');
+    }
+
+    out.push_str(&format!(
+        "theorem sw_inclusive_resource_sound\n\
+         \x20\x20(ymmInit : YmmReg → Ymm)\n\
+         \x20\x20(zmmHiInit : YmmReg → BitVec 256)\n\
+         \x20\x20(kInit : KReg → BitVec 64)\n\
+         \x20\x20(init : MemAbiInitState)\n\
+         \x20\x20(writable : List MemRange)\n\
+         \x20\x20(stackLimit : Nat)\n\
+         \x20\x20(halign : init.rsp0.toNat % 16 = 8)\n\
+         \x20\x20(hstack : {static_stack} ≤ stackLimit)\n\
+         \x20\x20(hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
+         \x20\x20(hpre : SWEntryPreSat {entry_pre_ident} init writable) :\n\
+         \x20\x20let linkTable := (swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry\n\
+         \x20\x20let spec := evalStoreWorldProg {prog_ident} linkTable init.rdi init.rsi init.rdx init.rcx init.mem0\n\
+         \x20\x20∀ (havoc : Nat → CallerSavedHavoc),\n\
+         \x20\x20\x20\x20∃ (steps totalSteps : Nat) (post : CallLinkState),\n\
+         \x20\x20\x20\x20\x20\x20ExecStoreWorldLinkedWithRes swLinkedImageChunks.flatten (swLinkedCallees ymmInit zmmHiInit kInit) havoc steps totalSteps\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit) post ∧\n\
+         \x20\x20\x20\x20\x20\x20steps ≤ swStepBound {prog_ident} linkTable init ∧\n\
+         \x20\x20\x20\x20\x20\x20totalSteps ≤ swInclusiveStepBound {prog_ident} linkTable init ∧\n\
+         \x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+         \x20\x20\x20\x20\x20\x20post.rax = spec.1 ∧\n\
+         \x20\x20\x20\x20\x20\x20(∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧\n\
+         \x20\x20\x20\x20\x20\x20memFramePreserved init.mem0 post.mem writable ∧\n\
+         \x20\x20\x20\x20\x20\x20post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧\n\
+         \x20\x20\x20\x20\x20\x20post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧\n\
+         \x20\x20\x20\x20\x20\x20post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧\n\
+         \x20\x20\x20\x20\x20\x20post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧\n\
+         \x20\x20\x20\x20\x20\x20post.maxStackUsed ≤ {static_stack} := by\n\
+         \x20\x20have hstack' : swStaticStackBound {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) ≤ stackLimit := by\n\
+         \x20\x20\x20\x20rw [sw_static_stack_bound ymmInit zmmHiInit kInit]; exact hstack\n\
+         \x20\x20have hsafe := checkStoreWorldSafe_sound {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) {entry_pre_ident}\n\
+         \x20\x20\x20\x20(sw_check_safe ymmInit zmmHiInit kInit) init writable hpre\n\
+         \x20\x20have hres := validateStoreWorldLinked_inclusive_sound {prog_ident} (swLinkedCallees ymmInit zmmHiInit kInit) swCallerChunks swLinkedImageChunks\n\
+         \x20\x20\x20\x20(sw_validate_linked ymmInit zmmHiInit kInit) (sw_callees_frame_preserving ymmInit zmmHiInit kInit) (sw_callees_resource_sound ymmInit zmmHiInit kInit) init writable stackLimit halign hstack' hdisj hsafe\n\
+         \x20\x20dsimp only at hres\n\
+         \x20\x20rw [sw_static_stack_bound ymmInit zmmHiInit kInit] at hres\n\
+         \x20\x20exact hres\n\n"
+    ));
+
+    // 6. Constructive non-vacuity witness (`checkSWEntryPreSat_sound_full`):
+    //    proves `SWEntryPreSat` + stack alignment/disjointness is inhabited!
+    out.push_str(&format!(
+        "theorem sw_entry_pre_nonvacuous :\n\
+         \x20\x20∃ (init : MemAbiInitState) (writable : List MemRange),\n\
+         \x20\x20\x20\x20init.rsp0.toNat % 16 = 8 ∧\n\
+         \x20\x20\x20\x20StackMemDisjoint init.rsp0 {static_stack} init.readable writable ∧\n\
+         \x20\x20\x20\x20SWEntryPreSat {entry_pre_ident} init writable :=\n\
+         \x20\x20checkSWEntryPreSat_sound_full {entry_pre_ident} {static_stack} (by decide) rfl\n\n"
+    ));
+
     out.push_str("#print axioms sw_store_world_pcc_sound\n");
+    out.push_str("#print axioms sw_inclusive_resource_sound\n");
+    out.push_str("#print axioms sw_entry_pre_nonvacuous\n");
     Ok(out)
 }
 
@@ -2046,7 +2152,7 @@ fn parse_nanoda_checked_count(stdout: &str) -> Option<usize> {
 
 fn inspect_export_closure(
     export_path: &Path,
-    required_theorem: &str,
+    required_theorems: &[&str],
 ) -> Result<(String, usize, String, Vec<String>), PccElfError> {
     let raw_bytes = fs::read(export_path).map_err(|e| {
         PccElfError::new(
@@ -2138,11 +2244,13 @@ fn inspect_export_closure(
             "leanexport NDJSON missing meta.format.version",
         )
     })?;
-    if !found_theorems.contains(required_theorem) {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!("export closure omits required theorem `{required_theorem}`"),
-        ));
+    for req in required_theorems {
+        if !found_theorems.contains(*req) {
+            return Err(PccElfError::new(
+                "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                format!("export closure omits required theorem `{req}`"),
+            ));
+        }
     }
     let forbidden: Vec<String> = axioms
         .iter()
@@ -2173,7 +2281,7 @@ fn run_independent_dual_kernel_recheck(
     lean_bin: &Path,
     olean_paths: &[&Path],
     mod_name: &str,
-    theorem_name: &str,
+    required_theorems: &[&str],
     sandbox: &StoreWorldSandbox,
     timeout_ms: u64,
     trust: &LeanTrustOptions,
@@ -2183,7 +2291,10 @@ fn run_independent_dual_kernel_recheck(
 
     // Step 1: `leanexport`
     let mut exp_cmd = Command::new(&ind_tools.leanexport_bin);
-    exp_cmd.arg(mod_name).arg("--").arg(theorem_name);
+    exp_cmd.arg(mod_name).arg("--");
+    for req in required_theorems {
+        exp_cmd.arg(req);
+    }
     apply_scrubbed_lean_env_with_paths(
         &mut exp_cmd,
         lean_bin,
@@ -2212,7 +2323,7 @@ fn run_independent_dual_kernel_recheck(
     })?;
 
     let (format_version, exported_bytes, export_blake3, axioms) =
-        inspect_export_closure(&export_path, theorem_name)?;
+        inspect_export_closure(&export_path, required_theorems)?;
 
     // Step 2: `nanoda_bin` (strict 8 MB stack)
     let cfg_path = sandbox.root.join("nanoda_8mb.json");
@@ -2346,12 +2457,37 @@ pub fn run_verify_store_world_pcc(
         )
     })?;
 
+    let extract_store_world_bytes = |symbol: &str| -> Result<(u64, Vec<u8>), PccElfError> {
+        if let Some(vaddr_start) = args.vaddr {
+            if witness.linked_text_len == 0 || witness.linked_text_len > MAX_PCC_LINKED_TEXT_BYTES {
+                return Err(PccElfError::new(
+                    "E_PCC_WITNESS_MISMATCH",
+                    format!(
+                        "StoreWorld witness linked_text_len ({}) outside [1, {MAX_PCC_LINKED_TEXT_BYTES}] for --vaddr",
+                        witness.linked_text_len
+                    ),
+                ));
+            }
+            let (_vaddr_end, bytes) =
+                extract_static_pvh_vaddr_bytes(&elf_bytes, vaddr_start, witness.linked_text_len)?;
+            Ok((vaddr_start, bytes))
+        } else {
+            let extracted = extract_elf_symbol_text_with_max_bytes(
+                &elf_bytes,
+                symbol,
+                MAX_PCC_LINKED_TEXT_BYTES,
+            )?;
+            Ok((extracted.vaddr, extracted.bytes))
+        }
+    };
+
     let (
         program_label,
         default_symbol,
         ssa_blake3,
         sandbox_tag,
-        extracted,
+        vaddr_start,
+        linked_image_vec,
         verified_callees,
         lean_src,
     ) = match &args.spec {
@@ -2360,15 +2496,11 @@ pub fn run_verify_store_world_pcc(
                 .elf_symbol
                 .as_deref()
                 .unwrap_or_else(|| program.canonical_name());
-            let extracted = extract_elf_symbol_text_with_max_bytes(
-                &elf_bytes,
-                symbol,
-                MAX_PCC_LINKED_TEXT_BYTES,
-            )?;
+            let (vaddr_start, bytes) = extract_store_world_bytes(symbol)?;
             let verified_callees =
-                validate_store_world_witness(*program, &witness, extracted.bytes.len())?;
-            let caller_bytes = &extracted.bytes[..witness.caller_len];
-            let linked_image_bytes = &extracted.bytes[..];
+                validate_store_world_witness(*program, &witness, bytes.len())?;
+            let caller_bytes = &bytes[..witness.caller_len];
+            let linked_image_bytes = &bytes[..];
             let lean_src = render_store_world_pcc_lean_module(
                 *program,
                 caller_bytes,
@@ -2380,7 +2512,8 @@ pub fn run_verify_store_world_pcc(
                 symbol.to_string(),
                 None,
                 program.canonical_name().to_string(),
-                extracted,
+                vaddr_start,
+                bytes,
                 verified_callees,
                 lean_src,
             )
@@ -2400,15 +2533,11 @@ pub fn run_verify_store_world_pcc(
                 .as_deref()
                 .unwrap_or(&parsed.fn_name)
                 .to_string();
-            let extracted = extract_elf_symbol_text_with_max_bytes(
-                &elf_bytes,
-                &symbol,
-                MAX_PCC_LINKED_TEXT_BYTES,
-            )?;
+            let (vaddr_start, bytes) = extract_store_world_bytes(&symbol)?;
             let verified_callees =
-                validate_store_world_ssa_witness(&parsed, &witness, extracted.bytes.len())?;
-            let caller_bytes = &extracted.bytes[..witness.caller_len];
-            let linked_image_bytes = &extracted.bytes[..];
+                validate_store_world_ssa_witness(&parsed, &witness, bytes.len())?;
+            let caller_bytes = &bytes[..witness.caller_len];
+            let linked_image_bytes = &bytes[..];
             let lean_src = render_store_world_ssa_pcc_lean_module(
                 &parsed,
                 caller_bytes,
@@ -2430,13 +2559,14 @@ pub fn run_verify_store_world_pcc(
                 } else {
                     tag
                 },
-                extracted,
+                vaddr_start,
+                bytes,
                 verified_callees,
                 lean_src,
             )
         }
     };
-    let linked_image_bytes = &extracted.bytes[..];
+    let linked_image_bytes = &linked_image_vec[..];
 
     let stmt_blake3 = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_src.as_bytes());
     let canonical_proof_dir = canonicalize_store_world_proof_dir(&args.proof_dir)?;
@@ -2464,7 +2594,6 @@ pub fn run_verify_store_world_pcc(
     )?;
 
     let mod_name = "StoreWorldPccVerify";
-    let theorem_name = "sw_store_world_pcc_sound";
     let lean_path = sandbox.src.join(format!("{mod_name}.lean"));
     let mod_olean_path = sandbox.out_olean.join(format!("{mod_name}.olean"));
     fs::write(&lean_path, &lean_src).map_err(|e| {
@@ -2514,14 +2643,29 @@ pub fn run_verify_store_world_pcc(
         .with_lean_details(lean_out.elapsed_ms, Vec::new(), Some(combined)));
     }
 
-    let axioms = parse_and_validate_pure_kernel_axioms(&lean_out.stdout, theorem_name)?;
+    let required_theorems = [
+        "sw_store_world_pcc_sound",
+        "sw_inclusive_resource_sound",
+        "sw_entry_pre_nonvacuous",
+    ];
+    let mut axiom_set: BTreeSet<String> = BTreeSet::new();
+    for thm in &required_theorems {
+        for ax in parse_and_validate_pure_kernel_axioms(&lean_out.stdout, thm)? {
+            axiom_set.insert(ax);
+        }
+    }
+    let axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
+        .iter()
+        .filter(|a| axiom_set.contains(**a))
+        .map(|a| (*a).to_string())
+        .collect();
 
     let independent_kernel_recheck = if args.independent_kernel {
         Some(run_independent_dual_kernel_recheck(
             &verified_toolchain.lean_bin,
             &olean_paths,
             mod_name,
-            theorem_name,
+            &required_theorems,
             &sandbox,
             args.timeout_ms,
             &args.trust,
@@ -2557,12 +2701,14 @@ pub fn run_verify_store_world_pcc(
         linked_text_blake3,
         raw_linked_text_blake3,
         verified_linked_text_hex: bytes_to_hex(linked_image_bytes),
-        vaddr_start: extracted.vaddr,
-        vaddr_end: extracted.vaddr.saturating_add(extracted.bytes.len() as u64),
+        vaddr_start,
+        vaddr_end: vaddr_start.saturating_add(linked_image_bytes.len() as u64),
         callees: verified_callees,
         lean_binary_sha256: verified_toolchain.lean_binary_sha256,
         lean_ms: lean_out.elapsed_ms,
         axioms,
+        inclusive_resource_verified: true,
+        entry_pre_nonvacuous_verified: true,
         independent_kernel_recheck,
     })
 }

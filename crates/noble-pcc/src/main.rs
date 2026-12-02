@@ -407,6 +407,36 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
         }
     };
     let elf_symbol = cli_arg_val(rest, "--elf-symbol");
+    let vaddr = match cli_arg_val(rest, "--vaddr") {
+        Some(raw) => match noble_pcc::pcc_leaf::parse_vaddr_dec_or_hex(&raw) {
+            Ok(v) => Some(v),
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "verified": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                    })
+                );
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+    if elf_symbol.is_some() && vaddr.is_some() {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "error",
+                "verified": false,
+                "error_code": "E_USAGE",
+                "error": "verify-store-world-pcc: --elf-symbol and --vaddr are mutually exclusive"
+            })
+        );
+        std::process::exit(2);
+    }
     let proof_dir = PathBuf::from(
         cli_arg_val(rest, "--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
     );
@@ -438,6 +468,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
         elf_path,
         witness_path,
         elf_symbol,
+        vaddr,
         proof_dir,
         lean_bin,
         olean_dir,

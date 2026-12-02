@@ -79,7 +79,7 @@ pub const PCC_LINKED_SEMANTICS_DOMAIN: &str = "noble-pcc-linked-semantics/v1";
 /// `E_PCC_SEMANTICS_PIN_MISMATCH` unless `--allow-unpinned-semantics` is explicitly passed (which
 /// marks `trust_model = "unpinned-dev"`).
 pub const PINNED_CALL_LINK_SEMANTICS_BLAKE3: &str =
-    "971a85b53a2bb81ae11a7545768ff88d63c3ff6ec91f99faa02c003acadaf6f4";
+    "383eb4007143023a1098b98dc96569ea3dde4238f37d9cf3c19ae1a1fb64f1b8";
 
 /// Schema tag for the base `.olean` cache sidecar manifest written by `ensure_call_link_oleans`.
 pub const BASE_OLEANS_MANIFEST_SCHEMA: &str = "noble-pcc-calllink-base-oleans/v1";
@@ -258,10 +258,15 @@ pub struct VerifyLinkedPccReceipt {
     pub lean_ms: u64,
     pub axioms: Vec<String>,
     /// Honest disclosure of whether `_inclusive_resource_sound` (`validateLinkedBinary_inclusive_sound`)
-    /// was generated, axiom-audited, and verified (`true` for built-in leaf callees; `false` when
-    /// skipped for imported certified callers).
+    /// was generated, axiom-audited, and verified (`true` for built-in leaf callees and lifted
+    /// `CertifiedCaller` callees exporting `caller_to_callee_contract_resource_sound`).
     #[serde(default)]
     pub inclusive_resource_verified: bool,
+    /// Honest disclosure of whether `_entry_pre_nonvacuous` (`checkEntryExtentPreSat_sound_full`)
+    /// was generated, axiom-audited, and dual-kernel verified, proving the caller's entry
+    /// precondition + stack alignment/disjointness is constructively satisfiable (non-vacuous).
+    #[serde(default)]
+    pub entry_pre_nonvacuous_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub independent_kernel_recheck: Option<LinkedNanodaReport>,
     pub registered_in_store: bool,
@@ -1694,14 +1699,15 @@ fn compute_expected_static_stack(prog: &ScalarCallProg, callees: &[VerifiedLinke
     8 + prog.frame_bytes + max_callee
 }
 
-/// Returns `true` when every callee in `parsed.callees` is a built-in proved leaf kernel whose
-/// `CalleeResourceSound` theorem is proved in `X86_64CallLinkSem.lean` / `X86_64ContractSwapSem.lean`,
-/// allowing consumer statement generation to emit the companion `_inclusive_resource_sound` theorem
-/// invoking `validateLinkedBinary_inclusive_sound` (`totalSteps ≤ inclusiveStepBound`).
+/// Returns `true` when every callee in `parsed.callees` carries a proved `CalleeResourceSound`
+/// theorem (either a built-in proved leaf kernel or a lifted `CertifiedCaller` exporting
+/// `caller_to_callee_contract_resource_sound`), allowing consumer statement generation to emit
+/// the companion `_inclusive_resource_sound` theorem invoking `validateLinkedBinary_inclusive_sound`
+/// (`totalSteps ≤ inclusiveStepBound`).
 pub fn all_callees_support_inclusive_resource_sound(parsed: &ParsedScalarCallFn) -> bool {
     parsed.callees.iter().all(|c| {
         matches!(
-            c.origin,
+            &c.origin,
             CalleeOrigin::Builtin {
                 kind: BuiltinCalleeKind::Fnv1aHashU8
                     | BuiltinCalleeKind::BytesEqAvx512
@@ -1709,6 +1715,9 @@ pub fn all_callees_support_inclusive_resource_sound(parsed: &ParsedScalarCallFn)
                     | BuiltinCalleeKind::K1BaseScalar
                     | BuiltinCalleeKind::K1FastBitmask
                     | BuiltinCalleeKind::K1Avx2Lut
+            } | CalleeOrigin::CertifiedCaller {
+                lean_resource_theorem: Some(_),
+                ..
             }
         )
     })
@@ -1979,6 +1988,7 @@ pub fn render_consumer_linked_pcc_lean(
             CalleeOrigin::CertifiedCaller {
                 lean_linked_callee_fn,
                 lean_frame_theorem,
+                lean_resource_theorem,
                 ..
             } => {
                 validate_carrier_fn_name(lean_linked_callee_fn)?;
@@ -1987,7 +1997,14 @@ pub fn render_consumer_linked_pcc_lean(
                     "  {lean_linked_callee_fn} {target_off} ymmInit zmmHiInit kInit{comma}\n"
                 ));
                 frame_proofs.push(format!("{lean_frame_theorem} ymmInit zmmHiInit kInit"));
-                resource_proofs = None;
+                if let Some(res_thm) = lean_resource_theorem {
+                    validate_carrier_fn_name(res_thm)?;
+                    if let Some(ref mut rp) = resource_proofs {
+                        rp.push(format!("{res_thm} {target_off} ymmInit zmmHiInit kInit"));
+                    }
+                } else {
+                    resource_proofs = None;
+                }
             }
         }
     }
@@ -2217,9 +2234,35 @@ pub fn render_consumer_linked_pcc_lean(
              \x20\x20\x20\x20{mod_prefix}Prog ({mod_prefix}LinkedCallees ymmInit zmmHiInit kInit) {mod_prefix}CallerChunks {mod_prefix}LinkedImageChunks {mod_prefix}EntryPre\n\
              \x20\x20\x20\x20{mod_prefix}_arity_ok ({mod_prefix}_linked_validated ymmInit zmmHiInit kInit) ({mod_prefix}_prog_safe ymmInit zmmHiInit kInit) ({mod_prefix}_callees_frame_preserving ymmInit zmmHiInit kInit)\n\n"
         ));
+        out.push_str(&format!(
+            "theorem {mod_prefix}_lifted_resource_sound (targetOff : Nat)\n\
+             \x20\x20(ymmInit : YmmReg → Ymm := fun _ => 0#256)\n\
+             \x20\x20(zmmHiInit : YmmReg → BitVec 256 := fun _ => 0#256)\n\
+             \x20\x20(kInit : KReg → BitVec 64 := fun _ => 0#64) :\n\
+             \x20\x20∃ peakFn, CalleeResourceSound\n\
+             \x20\x20\x20\x20(({mod_prefix}_as_linked_callee targetOff ymmInit zmmHiInit kInit).execFn)\n\
+             \x20\x20\x20\x20peakFn\n\
+             \x20\x20\x20\x20(({mod_prefix}_as_linked_callee targetOff ymmInit zmmHiInit kInit).calleeBytes)\n\
+             \x20\x20\x20\x20(({mod_prefix}_as_linked_callee targetOff ymmInit zmmHiInit kInit).contract) :=\n\
+             \x20\x20caller_to_callee_contract_resource_sound \"{raw_linked_blake3}\" {arity} targetOff\n\
+             \x20\x20\x20\x20{mod_prefix}Prog ({mod_prefix}LinkedCallees ymmInit zmmHiInit kInit) {mod_prefix}CallerChunks {mod_prefix}LinkedImageChunks {mod_prefix}EntryPre\n\
+             \x20\x20\x20\x20{mod_prefix}_arity_ok ({mod_prefix}_linked_validated ymmInit zmmHiInit kInit) ({mod_prefix}_prog_safe ymmInit zmmHiInit kInit) ({mod_prefix}_callees_frame_preserving ymmInit zmmHiInit kInit)\n\n"
+        ));
     }
 
+    // 9. Constructive non-vacuity witness: proves `EntryPreSat` + stack alignment/disjointness
+    //    is actually inhabited (`∃ init writable, ...`) so the soundness theorem cannot hold vacuously!
+    out.push_str(&format!(
+        "theorem {mod_prefix}_entry_pre_nonvacuous :\n\
+         \x20\x20∃ (init : MemAbiInitState) (writable : List MemRange),\n\
+         \x20\x20\x20\x20init.rsp0.toNat % 16 = 8 ∧\n\
+         \x20\x20\x20\x20StackMemDisjoint init.rsp0 {static_stack} init.readable writable ∧\n\
+         \x20\x20\x20\x20EntryPreSat {mod_prefix}EntryPre init writable :=\n\
+         \x20\x20checkEntryExtentPreSat_sound_full {mod_prefix}EntryPre {static_stack} (by decide) rfl\n\n"
+    ));
+
     out.push_str(&format!("#print axioms {mod_prefix}_linked_binary_sound\n"));
+    out.push_str(&format!("#print axioms {mod_prefix}_entry_pre_nonvacuous\n"));
     if resource_proofs.is_some() {
         out.push_str(&format!(
             "#print axioms {mod_prefix}_inclusive_resource_sound\n"
@@ -3567,14 +3610,18 @@ pub fn run_verify_linked_pcc_with_profile(
     }
 
     // Step 7: Strict pure-kernel axiom audit (`⊆ ["propext", "Classical.choice", "Quot.sound"]`)
-    // on BOTH `_linked_binary_sound` AND (when emitted) companion `_inclusive_resource_sound`.
+    // on `_linked_binary_sound`, `_entry_pre_nonvacuous`, AND (when emitted) `_inclusive_resource_sound`.
     let theorem_name = format!("{mod_name}_linked_binary_sound");
+    let nonvac_theorem_name = format!("{mod_name}_entry_pre_nonvacuous");
     let inclusive_theorem_name = all_callees_support_inclusive_resource_sound(&parsed)
         .then(|| format!("{mod_name}_inclusive_resource_sound"));
     let mut axiom_set: BTreeSet<String> =
         parse_and_validate_pure_kernel_axioms(&lean_out.stdout, &theorem_name)?
             .into_iter()
             .collect();
+    for ax in parse_and_validate_pure_kernel_axioms(&lean_out.stdout, &nonvac_theorem_name)? {
+        axiom_set.insert(ax);
+    }
     if let Some(ref inc_thm) = inclusive_theorem_name {
         for ax in parse_and_validate_pure_kernel_axioms(&lean_out.stdout, inc_thm)? {
             axiom_set.insert(ax);
@@ -3587,10 +3634,11 @@ pub fn run_verify_linked_pcc_with_profile(
         .collect();
 
     // Step 8: Optional independent Rust Lean kernel `nanoda_bin` (strict 8 MB stack!) +
-    // `leanchecker-paranoid --fresh`, exporting BOTH `_linked_binary_sound` and (when emitted)
-    // `_inclusive_resource_sound` using fresh-first `LEAN_PATH = [out_olean, staged_base]`.
+    // `leanchecker-paranoid --fresh`, exporting `_linked_binary_sound`, `_entry_pre_nonvacuous`,
+    // and (when emitted) `_inclusive_resource_sound` using fresh-first `LEAN_PATH = [out_olean, staged_base]`.
     let independent_kernel_recheck = if args.independent_kernel {
-        let mut required_theorems: Vec<&str> = vec![theorem_name.as_str()];
+        let mut required_theorems: Vec<&str> =
+            vec![theorem_name.as_str(), nonvac_theorem_name.as_str()];
         if let Some(ref inc_thm) = inclusive_theorem_name {
             required_theorems.push(inc_thm.as_str());
         }
@@ -3672,6 +3720,7 @@ pub fn run_verify_linked_pcc_with_profile(
                 lean_module: mod_name.clone(),
                 lean_linked_callee_fn: format!("{mod_name}_as_linked_callee"),
                 lean_frame_theorem: format!("{mod_name}_lifted_frame_preserving"),
+                lean_resource_theorem: Some(format!("{mod_name}_lifted_resource_sound")),
                 olean_dir: Some(canon_olean_dir.display().to_string()),
                 olean_blake3: Some(olean_blake3.clone()),
                 parsed_fn: Box::new(parsed.clone()),
@@ -3746,6 +3795,7 @@ pub fn run_verify_linked_pcc_with_profile(
         lean_ms,
         axioms,
         inclusive_resource_verified,
+        entry_pre_nonvacuous_verified: true,
         independent_kernel_recheck,
         registered_in_store,
         registered_lean_module,
@@ -4016,7 +4066,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             assert!(!lean.contains("leafZeroPeakStack"));
         }
 
-        // Lifted CertifiedCaller callee -> omits `_inclusive_resource_sound` cleanly!
+        // Legacy lifted CertifiedCaller callee (lean_resource_theorem: None) -> omits `_inclusive_resource_sound` cleanly!
         let mut lifted = parse_nssa_call_fn(
             "@pre readable_const 0 16\n@pre readable_slice 0 1 1024\n\
              fn mid_demo(buf.u8 %buf, %n: i64) -> i64 {\n\
@@ -4033,6 +4083,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             lean_linked_callee_fn: "NoblePccLinked_deadbeef01234567_as_linked_callee".to_string(),
             lean_frame_theorem: "NoblePccLinked_deadbeef01234567_lifted_frame_preserving"
                 .to_string(),
+            lean_resource_theorem: None,
             olean_dir: None,
             olean_blake3: None,
             parsed_fn: Box::new(inner),
@@ -4049,8 +4100,35 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
         )
         .expect("render depth3");
         assert!(lean_lifted.contains("theorem TestDepth3_linked_binary_sound"));
+        assert!(lean_lifted.contains("theorem TestDepth3_entry_pre_nonvacuous"));
         assert!(!lean_lifted.contains("TestDepth3_inclusive_resource_sound"));
         assert!(!lean_lifted.contains("#print axioms TestDepth3_inclusive_resource_sound"));
+
+        // NSSA-2B lifted CertifiedCaller callee (lean_resource_theorem: Some) -> emits `_inclusive_resource_sound`!
+        if let CalleeOrigin::CertifiedCaller {
+            ref mut lean_resource_theorem,
+            ..
+        } = lifted.callees[0].origin
+        {
+            *lean_resource_theorem =
+                Some("NoblePccLinked_deadbeef01234567_lifted_resource_sound".to_string());
+        }
+        assert!(all_callees_support_inclusive_resource_sound(&lifted));
+        let (lean_lifted_inc, _) = render_consumer_linked_pcc_lean(
+            "TestDepth3Inc",
+            &lifted,
+            &[256],
+            &[0x90u8; 32],
+            &[0x90u8; 64],
+            &"22".repeat(32),
+            true,
+        )
+        .expect("render depth3 inclusive");
+        assert!(lean_lifted_inc.contains("theorem TestDepth3Inc_inclusive_resource_sound"));
+        assert!(lean_lifted_inc.contains("theorem TestDepth3Inc_lifted_resource_sound"));
+        assert!(lean_lifted_inc.contains("caller_to_callee_contract_resource_sound"));
+        assert!(lean_lifted_inc.contains("#print axioms TestDepth3Inc_inclusive_resource_sound"));
+        assert!(lean_lifted_inc.contains("#print axioms TestDepth3Inc_entry_pre_nonvacuous"));
     }
 
     #[test]
@@ -4086,6 +4164,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
                 lean_module: mod_name.clone(),
                 lean_linked_callee_fn: format!("{mod_name}_as_linked_callee"),
                 lean_frame_theorem: format!("{mod_name}_lifted_frame_preserving"),
+                lean_resource_theorem: None,
                 olean_dir: Some(sandbox.cwd.display().to_string()),
                 olean_blake3: Some(legit_olean_hash.clone()),
                 parsed_fn: Box::new(parsed.clone()),
@@ -4970,6 +5049,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
                 lean_module: mod_name.clone(),
                 lean_linked_callee_fn: format!("{mod_name}_as_linked_callee"),
                 lean_frame_theorem: format!("{mod_name}_lifted_frame_preserving"),
+                lean_resource_theorem: None,
                 olean_dir: Some(sandbox.cwd.display().to_string()),
                 olean_blake3: Some(olean_hash.clone()),
                 parsed_fn: Box::new(parsed.clone()),

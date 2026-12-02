@@ -180,6 +180,10 @@ pub enum CalleeOrigin {
         lean_linked_callee_fn: String,
         /// Lean identifier of the `CalleeFramePreserving` theorem inside `lean_module`.
         lean_frame_theorem: String,
+        /// Optional Lean identifier of the `CalleeResourceSound` theorem inside `lean_module`
+        /// (produced by `caller_to_callee_contract_resource_sound` for depth-3+ inclusive bounds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lean_resource_theorem: Option<String>,
         /// Optional directory holding the compiled `.olean` for `lean_module`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         olean_dir: Option<String>,

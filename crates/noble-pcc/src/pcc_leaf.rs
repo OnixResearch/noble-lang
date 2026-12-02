@@ -133,12 +133,12 @@ pub const PINNED_LEAF_CLOSURE_RFC1071_CKSUM_U8: &str =
 /// Compiled-in full transitive closure BLAKE3 pin for `virtio_rx_consume_validate`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`).
 pub const PINNED_LEAF_CLOSURE_VIRTIO_RX_CONSUME_VALIDATE: &str =
-    "cc655650e0aa87ffe3bb42f51e04a755ff45869533fd6240e109fc1e1a3ceed8";
+    "145877e069da0fcebd5b313317bf40363a0ed6016b5e4782b06e528f1737c7a2";
 
 /// Compiled-in full transitive closure BLAKE3 pin for `virtio_rx_recycle_avail`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`).
 pub const PINNED_LEAF_CLOSURE_VIRTIO_RX_RECYCLE_AVAIL: &str =
-    "cc655650e0aa87ffe3bb42f51e04a755ff45869533fd6240e109fc1e1a3ceed8";
+    "145877e069da0fcebd5b313317bf40363a0ed6016b5e4782b06e528f1737c7a2";
 
 /// Union of all 9 Lean modules appearing across the 6 HW-56 leaf closures.
 const ALL_LEAF_CACHE_MODULES: &[&str] = &[
@@ -733,6 +733,26 @@ pub fn enforce_static_pvh_vaddr_policy(elf_bytes: &[u8]) -> Result<(), PccElfErr
     }
 
     Ok(())
+}
+
+/// Extract exact loader-view executable bytes at `[vaddr_start, vaddr_start + expected_len)`
+/// from a static PVH `ET_EXEC` ELF64, enforcing the full static-PVH policy (`ET_EXEC`, zero
+/// `PT_DYNAMIC`/`PT_INTERP`/relocation sections, `p_paddr == p_vaddr` and pairwise physical
+/// non-overlap across every `PT_LOAD` segment, `PF_X && !PF_W`, non-executable `PT_GNU_STACK`).
+pub(crate) fn extract_static_pvh_vaddr_bytes(
+    elf_bytes: &[u8],
+    vaddr_start: u64,
+    expected_len: usize,
+) -> Result<(u64, Vec<u8>), PccElfError> {
+    enforce_static_pvh_vaddr_policy(elf_bytes)?;
+    let loader_view = parse_elf64_loader_view(elf_bytes)?;
+    let (vaddr_end, slice) = slice_wx_clean_exec_vaddr(
+        elf_bytes,
+        &loader_view.exec_segments,
+        vaddr_start,
+        expected_len,
+    )?;
+    Ok((vaddr_end, slice.to_vec()))
 }
 
 /// Extract exact loader-view executable bytes for `leaf` from `elf_bytes` via either
