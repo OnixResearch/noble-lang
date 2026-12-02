@@ -1,0 +1,190 @@
+{
+  "schema": "noble-json-portable-receipt/v1",
+  "track": "Track-C-noble-json-portable",
+  "status": "PASS",
+  "generated_at_utc": "2026-12-02T03:13:02.076Z",
+  "single_source_lowering": {
+    "source_language": "Noble Core (.ncore) -> first-order Noble SSA (.nssa)",
+    "core_blake3": "cbdf9fe165bb86c48801b810407d1804bf551959e106f0744f94f8705b6f8aee",
+    "ssa_blake3": "0a18d29a30921a39eccdbd136d3ba79d8c991ba3bf6b977a5935c5735f23e489",
+    "alpha_rename_invariance_verified": true,
+    "mechanically_lowered_targets": [
+      "x86_64 (T1_NATIVE_BYTES)",
+      "wasm32 (T2_PORTABLE_BYTECODE)"
+    ],
+    "x86_bytes_locked_to_lean": true,
+    "wasm_int_body_locked_to_lean": true,
+    "clang_used_for_wasm": false
+  },
+  "four_layer_identity": {
+    "spec_sem_id": "6d26a488b7658c3a0796b4e22aaaa76f35727720dc90a0fc30ebb6e7b12493e9",
+    "spec_id": "5d6f852e01be125d6ee35b6134052af9096ce963ddb5bbc725809bc50c356c2a",
+    "contract_id": "126798156f2c57fc4604698ba2114dd24c16f353278d32f37579507a32ff5b35",
+    "abi_id_x86": "968f1c5a9698209a9460c04c9a10c994fd4944407b9078ac8e8122e00bcc4dfe",
+    "abi_id_wasm": "7f112f92bb8fc9f2a29977f23dac87307d75e63bbd1601a7880b6d2ba30f419f",
+    "impl_cert_t1": {
+      "ok": true,
+      "layer": 4,
+      "domain": "noble-impl-cert/v1",
+      "impl_cert": {
+        "abi_id": "968f1c5a9698209a9460c04c9a10c994fd4944407b9078ac8e8122e00bcc4dfe",
+        "artifact_blake3": "8d1cde013b399905f05568f1e6aed64c289c748324fe262a12cfdbdfb26c431a",
+        "canonical_tier": "T1_NATIVE_BYTES",
+        "checker_id": "f1bed4948ba8c3fcae08dbd087e221fe2e0c009dbe1bd19cbe0afb6e4422848f",
+        "core_sem_id": "761e5a67922ff2774976d275297084a5c2ca820230c73ecde8a2f7bcda102c26",
+        "isa_required": [
+          "x86_64-base"
+        ],
+        "residual_assumptions": [
+          "Out-of-order x86_64 timing grade is strictly bounded instruction/step count (<= 240 steps); exact cycle-WCET is intentionally omitted",
+          "x86_64 ISA subset operational model matches AMD Zen 5 silicon (corroborated by >= 5,000 live PROT_NONE hardware fuzz vectors)"
+        ],
+        "target_sem_id": "c45c61814938c58461d014785f4754f1aa126cc1fd0754ffb600449c68400241",
+        "verification_tier": "T1_NATIVE_BYTES"
+      },
+      "impl_cert_blake3": "c99e6073038cdd41c489cc945012dd73d2f1b9d3c5351c74f455425e821d7da2",
+      "canonical_json": "{\"abi_id\":\"968f1c5a9698209a9460c04c9a10c994fd4944407b9078ac8e8122e00bcc4dfe\",\"artifact_blake3\":\"8d1cde013b399905f05568f1e6aed64c289c748324fe262a12cfdbdfb26c431a\",\"canonical_tier\":\"T1_NATIVE_BYTES\",\"checker_id\":\"f1bed4948ba8c3fcae08dbd087e221fe2e0c009dbe1bd19cbe0afb6e4422848f\",\"core_sem_id\":\"761e5a67922ff2774976d275297084a5c2ca820230c73ecde8a2f7bcda102c26\",\"isa_required\":[\"x86_64-base\"],\"residual_assumptions\":[\"Out-of-order x86_64 timing grade is strictly bounded instruction/step count (<= 240 steps); exact cycle-WCET is intentionally omitted\",\"x86_64 ISA subset operational model matches AMD Zen 5 silicon (corroborated by >= 5,000 live PROT_NONE hardware fuzz vectors)\"],\"target_sem_id\":\"c45c61814938c58461d014785f4754f1aa126cc1fd0754ffb600449c68400241\",\"verification_tier\":\"T1_NATIVE_BYTES\"}"
+    },
+    "impl_cert_t2": {
+      "ok": true,
+      "layer": 4,
+      "domain": "noble-impl-cert/v1",
+      "impl_cert": {
+        "abi_id": "7f112f92bb8fc9f2a29977f23dac87307d75e63bbd1601a7880b6d2ba30f419f",
+        "artifact_blake3": "844b1e151d64aff2c7ca3ca7fe4ec5fc55d46facabef45e5c2f8aa5f9d6d432d",
+        "canonical_tier": "T2_PORTABLE_BYTECODE",
+        "checker_id": "f1bed4948ba8c3fcae08dbd087e221fe2e0c009dbe1bd19cbe0afb6e4422848f",
+        "core_sem_id": "761e5a67922ff2774976d275297084a5c2ca820230c73ecde8a2f7bcda102c26",
+        "isa_required": [
+          "wasm32-mvp"
+        ],
+        "residual_assumptions": [
+          "Host WebAssembly JIT/runtime (Bun/JavaScriptCore/V8) is explicitly outside the Lean 4.35 TCB",
+          "Linear memory sandbox isolation relies on the host WASM engine in addition to Lean guarded-load proof"
+        ],
+        "target_sem_id": "d1b0e64adda429f694c0076f6e03bfe5cfce011013cae9a3bd000ffd4b712686",
+        "verification_tier": "T2_PORTABLE_BYTECODE"
+      },
+      "impl_cert_blake3": "70c7e2401cd35c907107e339aeb13af88685b2266bd017f871f6dfbf8cfbf19b",
+      "canonical_json": "{\"abi_id\":\"7f112f92bb8fc9f2a29977f23dac87307d75e63bbd1601a7880b6d2ba30f419f\",\"artifact_blake3\":\"844b1e151d64aff2c7ca3ca7fe4ec5fc55d46facabef45e5c2f8aa5f9d6d432d\",\"canonical_tier\":\"T2_PORTABLE_BYTECODE\",\"checker_id\":\"f1bed4948ba8c3fcae08dbd087e221fe2e0c009dbe1bd19cbe0afb6e4422848f\",\"core_sem_id\":\"761e5a67922ff2774976d275297084a5c2ca820230c73ecde8a2f7bcda102c26\",\"isa_required\":[\"wasm32-mvp\"],\"residual_assumptions\":[\"Host WebAssembly JIT/runtime (Bun/JavaScriptCore/V8) is explicitly outside the Lean 4.35 TCB\",\"Linear memory sandbox isolation relies on the host WASM engine in addition to Lean guarded-load proof\"],\"target_sem_id\":\"d1b0e64adda429f694c0076f6e03bfe5cfce011013cae9a3bd000ffd4b712686\",\"verification_tier\":\"T2_PORTABLE_BYTECODE\"}"
+    }
+  },
+  "spec_dossier": {
+    "title": "Noble Portable RFC 8259 JSON Subset (x86_64 T1 + wasm32 T2 from One spec_id)",
+    "requirement_id": "REQ-NOBLE-JSON-PORTABLE-001",
+    "dossier_blake3": "ec381e74fd1cb49e10c61cfa3019c6bb2bf61bdfc62901899a353ec22ef081d5",
+    "frozen": true,
+    "dual_spec_cases": 237,
+    "dual_spec_agreed": true,
+    "dual_spec_agreement_blake3": "0685851b0f87dee8c6a4842a2d9be722668e1ff1754f263e86f896ef27450a39",
+    "mutation_total": 6,
+    "mutation_killed": 6,
+    "mutation_kill_rate": 1,
+    "mutants": [
+      {
+        "id": "leading_zero_accept",
+        "killed": true,
+        "killed_by": "edge_5"
+      },
+      {
+        "id": "unescaped_quote_accept",
+        "killed": true,
+        "killed_by": "edge_24"
+      },
+      {
+        "id": "truncated_accept",
+        "killed": true,
+        "killed_by": "edge_0"
+      },
+      {
+        "id": "reject_all",
+        "killed": true,
+        "killed_by": "edge_0"
+      },
+      {
+        "id": "mutate_arena_on_reject",
+        "killed": true,
+        "killed_by": "edge_5"
+      },
+      {
+        "id": "trailing_garbage_accept",
+        "killed": true,
+        "killed_by": "edge_34"
+      }
+    ],
+    "fail_closed_controls": {
+      "E_SPEC_MUTANT_SURVIVED": true,
+      "E_SPEC_WRITE_FORBIDDEN": true,
+      "E_SUBSUMPTION_VIOLATED": true
+    }
+  },
+  "targets": {
+    "t1_x86_64": {
+      "verification_tier": "T1_NATIVE_BYTES",
+      "code_bytes": 187,
+      "instruction_count": 54,
+      "blake3": "8d1cde013b399905f05568f1e6aed64c289c748324fe262a12cfdbdfb26c431a",
+      "max_stack_bytes": 0,
+      "max_steps": 240,
+      "exact_cycles_wcet_claimed": false,
+      "llvm_mc_disassembly_clean": true,
+      "live_zen5_prot_none_fuzz": {
+        "total": 5542,
+        "mismatches": 0,
+        "clobbers": 0,
+        "mutations": 0,
+        "hi_flush": 2770,
+        "lo_flush": 2750,
+        "zero_len_guard": 22,
+        "accepted": 3888,
+        "need_more": 25,
+        "invalid": 1629,
+        "bench_ns_per_call": 7.634,
+        "bench_sink": 0,
+        "runtime_ms": 2.73
+      }
+    },
+    "t2_wasm32": {
+      "verification_tier": "T2_PORTABLE_BYTECODE",
+      "host_wasm_jit_outside_lean_tcb": true,
+      "wasm_module_bytes": 3504,
+      "wasm_module_blake3": "844b1e151d64aff2c7ca3ca7fe4ec5fc55d46facabef45e5c2f8aa5f9d6d432d",
+      "proved_int_body_bytes": 247,
+      "proved_int_body_blake3": "b7c23cadff198920772a144ac7841aa20e66d64af64acd58f7d40436622587f1",
+      "live_bun_rfc8259_vectors": {
+        "total": 2584,
+        "accepted": 1525,
+        "need_more": 526,
+        "invalid": 533,
+        "mismatches": 0,
+        "live_roundtrip_checks": 1525,
+        "rejected_arena_invariance_checks": 1059,
+        "rejected_arena_mutations": 0,
+        "runtime_ms": 1971.51
+      }
+    }
+  },
+  "lean_kernel_verification": {
+    "module": "verification/gpu-lower/proofs/NobleJsonPortableSem.lean",
+    "file_blake3": "6ae24fca3dc35556871d4ed105d24083ff83776138367087266835da7a2a6c21",
+    "lean_version": "4.35.0",
+    "lean_compile_ms": 9936.43,
+    "exported_theorems_audited": 14,
+    "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "sorry_count": 0,
+    "native_axiom_count": 0,
+    "leanexport_lines": 657519,
+    "leanexport_ms": 1271.62,
+    "nanoda_bin_8mb_pass": true,
+    "nanoda_bin_stack_bytes": 8388608,
+    "nanoda_bin_decls": 3936,
+    "nanoda_bin_ms": 3104.24,
+    "leanchecker_paranoid_fresh_pass": true,
+    "leanchecker_paranoid_ms": 50121.97,
+    "leaked_olean_count": 0
+  }
+}
