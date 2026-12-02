@@ -1,0 +1,164 @@
+= Noble Audit Postmortems & TCB Invariants (HW-45 through Round-5 Audits)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, audit, postmortem, tcb, pcc, elf, olean, lean, nanoda, invariants, security, checklist
+:updated: 2026-12-02
+
+== 1. Purpose & Core Soundness Principle
+
+This note catalogs every concrete bug class caught across Noble's adversarial verification history:
+
+* Pre-`NSSA-1` hardware/PCC audits (`GPU-HW-45` through `GPU-HW-54`, commits `7d7622dc` -> `cefba601` -> `1821024b` -> `692e78b3` -> `610e2a15` -> `27bad9e7`),
+* The external codebase review of `fcec59f1` and external formal-theory review of `5d4655ae`,
+* Five consecutive dual-reviewer adversarial codebase audits (`fcec59f1` R1 -> `fba5e18a` R2 -> `22d77b75` R3 -> `5d4655ae` R4 -> `f97b3720` R5 -> `9d66070b` HEAD).
+
+**Single Unifying Lesson:** Almost zero defects came from false Lean theorems passing the kernel. Nearly every P0/P1 failure occurred in the **glue around Lean**—where the source hashed, the `.olean` imported, the bytes extracted from an ELF, the physical memory loaded by the VMM, and the receipt ingested by coverage or admission stopped referring to the exact same object.
+
+== 2. Foundational Pre-`NSSA-1` Postmortems (`GPU-HW-45` .. `GPU-HW-54`)
+
+These early catches established Noble's baseline PCC TCB rules and MUST never regress:
+
+* **`HW-45` / `45C` (`7d7622dc`):**
+  ** **Defect:** Producer-supplied `lean_proof_tactic` enabled arbitrary `IO` elaboration execution and `#print axioms` namespace shadowing (`namespace E; inductive noble_btv_sound`); `.symtab`/section view could diverge from `PT_LOAD`/`DT_SYMTAB`; `DT_NEEDED`/`DT_INIT`/`DT_FINI`/`DT_RELR`/`STT_GNU_IFUNC`/`DT_TEXTREL` could run unverified code or patch `.text`.
+  ** **Fix:** Deleted producer Lean tactics permanently (data-only witnesses + consumer-owned theorem statements); bound symbols via `PT_LOAD` + `DT_SYMTAB`/`DT_STRTAB`; rejected dynamic constructors/relocations/IFUNC/W+X; required full System V ABI postcondition + `Option Bool` poison flags + mandatory `--expected-ssa`.
+* **`HW-47` / `48` (`cefba601`):**
+  ** **Defect:** Bounded-`n ∈ {0,1,2,4}` backdoor (`cmp rdx, 5; jae`) laundered as unqualified `#H_fast ⊑ #H_ref` while benchmarking 1 MiB; shared temporary-dir `.olean` cache bypass; JS `Number` (binary64) rounded `2^62 - 1` (`4611686018427387903`) up to excluded `2^62` (`4611686018427388000`).
+  ** **Fix:** Proved symbolic `∀ n < 2^62` loop invariants with proved non-refinement negative control (`neg_n_ge_5_*`); enforced `ProofScope` on store lookup; moved caches to private `0o700` dirs; serialized 64-bit bounds as canonical decimal strings.
+* **`HW-49` / `50` / `51` (`1821024b` -> `610e2a15`):**
+  ** **Defect:** Pinning only the `lean` launcher missed `libleanshared.so`, `LD_PRELOAD`/`LEAN_PATH`, and toolchain relocation; checked-call trampoline hashed source bytes *before* `memcpy` (double-fetch race); corrupt-NDJSON negative control tested the parser rather than kernel typechecking; Nix wrapper stripped `-march=native` from Clang baselines.
+  ** **Fix:** SHA-256-pinned `lean`, `libleanshared.so`, `leanexport`, `nanoda_bin`, `leanchecker-paranoid` + `env_clear()` + anchored immutable toolchain paths; copied bytes -> `mprotect(RX)` -> hashed mapped RX copy; added well-formed semantic negative controls; mandated `NIX_ENFORCE_NO_NATIVE=0` for benchmarks.
+* **`HW-52` / `53` / `54` (`27bad9e7`):**
+  ** **Defect:** `K1` scanner was decorative in the RESP server (`ctrl_stat == 0` rarely fired); diagnostic write-fault `CR2 = 0x202000` disagreed with stated `.text.noble_verified = 0x205000`; legacy virtio-pci I/O BAR0 could not boot on Cloud Hypervisor.
+  ** **Fix:** Replaced decorative skip with load-bearing `resp_index_lf_avx512` (verified via stub ablation: `13/13 -> 0/13`); reconciled exact linker layout; migrated to modern VirtIO 1.0 PCI MMIO (`VERSION_1`).
+
+== 3. Class 1 — `.olean` Cache, `LEAN_PATH` & Source-TOCTOU Bugs
+
+=== 3.1 Bare `.olean` Reuse by File Existence (`fcec59f1` External Review #1 + R1 P0)
+* **Failure:** `ensure_call_link_oleans` in `crates/noble-pcc/src/pcc_linked.rs` skipped compilation purely via `if olean_path.exists() { continue; }` while hashing the *current* `.lean` files as `semantics_blake3`. Explicit `--olean-dir` caches silently replayed stale semantics under the new source hash, and CLI flags `--expected-olean-blake3` / `--require-pinned-oleans` were parsed but ignored.
+* **Fix (`3eaa45f1`):** Compiled in `PINNED_CALL_LINK_SEMANTICS_BLAKE3`, required `base-oleans-manifest.json` matching source/tool digests and per-module BLAKE3 hashes (rejecting symlinks), and enforced `--expected-olean-blake3` / `--require-pinned-oleans`.
+
+=== 3.2 Mtime-Only StoreWorld Cache & Unpinned Semantics (R2 N2 / P0)
+* **Failure:** When `crates/noble-pcc/src/pcc_store_world.rs` landed, it repeated the Round-1 defect: `semantics_blake3` was never checked against a compiled-in pin, `ensure_store_world_oleans` reused `.olean`s on `source_mtime <= olean_mtime` with no manifest or pin options, and `trust_model` ignored `--allow-unpinned-lean`.
+* **Fix (`6f11cc7c`):** Added compiled-in `PINNED_STORE_WORLD_SEMANTICS_BLAKE3` (`6ff2da5e…`), manifested `.olean` validation, CLI pin enforcement, and honest `unpinned-dev` / `lean4.35-only` / `lean4.35+nanoda-8MB+leanchecker-paranoid` labels.
+
+=== 3.3 Raw `--olean-dir` Shadowing Consumer `out_dir` on `LEAN_PATH` (R4 Astra P1 #1 & R5 F2 / Astra P1 #2)
+* **Failure (Leaf, R4):** `crates/noble-pcc/src/pcc_leaf.rs` placed raw `base_olean_dir` *before* the fresh consumer `out_dir` on `LEAN_PATH`. Both `leanexport` and `leanchecker-paranoid` resolve module names along `LEAN_PATH` first-match, so any rogue `.olean` sitting in `--olean-dir` shadowed the freshly compiled statement module while passing theorem-name checks.
+* **Fix (Leaf, `b2aa50f7`):** Copy *only* enumerated `closure_modules()` into a private `0o500` `staged_base` directory (`0o400` files) after verifying bytes, and construct `LEAN_PATH = [out_olean, staged_base]` (`build_leaf_lean_paths`). Raw `--olean-dir` never enters `LEAN_PATH`.
+* **Sibling Defect (Linked, R5 F2 / Astra P1 #2):** `crates/noble-pcc/src/pcc_linked.rs` retained `lean_paths = [base_olean_dir, callee_olean_dirs...]` with `sandbox.cwd` appended *last*, and named modules `NoblePccLinked_<blake3(linked_bytes)[..16]>` (keyed on bytes, not SSA/preconditions). Re-verifying identical bytes already in `--callee-store` after tightening a precondition replayed the stale registered `.olean` and overwrote the store entry as `nanoda`-verified.
+* **Standing Invariant:** Every verifier (`pcc_leaf`, `pcc_linked`, `pcc_store_world`, `pcc_mem`) MUST stage only enumerated admitted `.olean`s into a private `0o500` dir and place the fresh consumer `out_dir` **strictly first** on `LEAN_PATH`.
+
+=== 3.4 Relative `DEFAULT_PROOF_DIR` Breaking After Sandbox `chdir` (R4 Astra + R5 F5)
+* **Failure:** `DEFAULT_PROOF_DIR` (`verification/gpu-lower/proofs`) is relative. Hashing succeeded from the repo root, then cold compilation `chdir`ed into the private sandbox and failed to find relative `.lean` paths (masked whenever harnesses passed absolute paths).
+* **Fix (`b2aa50f7` in `pcc_leaf.rs`; must hold everywhere):** Always `fs::canonicalize` `--proof-dir` and `--olean-dir` before creating or entering any sandbox.
+
+=== 3.5 Cold-Build Disk TOCTOU vs In-Memory Pinned `src_snapshot/` (R5 Astra P1 #4 -> Closed in `9d66070b`)
+* **Failure:** `pcc_leaf.rs` hashed `proof_dir` against the compiled-in pin, then reopened external disk `.lean` paths during cold compilation and again during staging. A concurrent modification to the proof tree between hash and compile could compile unpinned code while recording the compiled-in `semantics_blake3`.
+* **Fix (`9d66070b`):** Read every module in `closure_modules()` into memory **once** (`BTreeMap<String, Vec<u8>>`), compute per-module and closure hashes strictly from those in-memory bytes, verify the compiled-in pin, materialize those exact bytes into a private `src_snapshot/` directory (`0o400` files, `0o500` dir via checked `set_mode_checked`), and pass `-R <src_snapshot>` to Lean. Never reopen external disk `.lean` files.
+
+=== 3.6 Unkeyed `.olean` Manifests (R2 N8 / R3 P2-5)
+* **Boundary:** Recomputing `manifest_blake3` from manifest fields catches accidental staleness and single-file corruption, but cannot prevent a same-UID writer from co-replacing both `.olean` and `base-oleans-manifest.json`. High-assurance verification MUST pass `--require-pinned-oleans` with externally trusted per-module digests or perform a cold build from `src_snapshot/`.
+
+== 4. Class 2 — ELF Loader-View & PVH Placement Bugs
+
+=== 4.1 `PT_DYNAMIC` File-Offset vs Mapped `p_vaddr` Split View (R3 Astra P1 #2 -> Closed in `4760ecb8`)
+* **Failure:** `crates/noble-pcc/src/pcc_elf.rs` verified `DT_SYMTAB` and `DT_STRTAB` against their mapped `PT_LOAD` slices, but read `PT_DYNAMIC` solely from `(p_offset, p_filesz)` without verifying `p_memsz == p_filesz` or checking byte equality with the slice mapped at `p_vaddr`. A crafted ELF could show clean relocation tables at `p_offset` while exposing patching relocations to the dynamic loader at `p_vaddr`.
+* **Fix (`4760ecb8`):** Require `p_memsz == p_filesz`, map `PT_DYNAMIC`'s `[p_vaddr, p_vaddr + p_filesz)` through file-backed `PT_LOAD` segments, assert byte-for-byte equality with the file slice before scanning dynamic entries, and add dual-view/memsz/unmapped negative tests.
+
+=== 4.2 `--vaddr` Admitting `ET_DYN` and Relocation Tables (R4 Astra P1 #2 -> Closed in `b2aa50f7`)
+* **Failure:** `verify-leaf-pcc --vaddr` extracted bytes via `parse_elf64_loader_view` (`crates/noble-pcc/src/pcc_report.rs`), which allowed `ET_DYN` and ignored `PT_DYNAMIC`, `PT_INTERP`, and relocation sections (`SHT_REL`, `SHT_RELA`, `SHT_RELR`, `SHT_DYNAMIC`). A strict receipt could certify pre-relocation on-disk bytes.
+* **Fix (`b2aa50f7`):** Enforced `enforce_static_pvh_vaddr_policy` before extraction: require `ET_EXEC`, reject `PT_DYNAMIC`/`PT_INTERP` and relocation/dynamic section types (while continuing to support stripped ELFs with `e_shnum == 0`).
+
+=== 4.3 Non-Exec `PT_LOAD` Physically Aliasing Verified `PF_X` Slots (R5 F1 + Astra P1 #1 -> Closed in `9d66070b`)
+* **Failure:** `enforce_static_pvh_vaddr_policy` initially required `p_paddr == p_vaddr` *only* when `PF_X` was set, while `pcc_report.rs` checked segment overlap only in virtual address space. Because PVH loaders (e.g., Cloud Hypervisor's `linux-loader`) copy every `PT_LOAD` sequentially to `p_paddr`, a non-exec `R` or `RW` `PT_LOAD` with a disjoint `p_vaddr` and colliding `p_paddr` could overwrite verified `PF_X` slots in guest physical RAM while earning `provenance_verified: true`.
+* **Fix (`9d66070b`):** Drop the `PF_X` filter—enforce `p_paddr == p_vaddr` on **every** `PT_LOAD` (`E_PCC_LEAF_PADDR_VADDR_MISMATCH`), check `p_paddr.checked_add(p_memsz)` for overflow, and sort + verify pairwise physical non-overlap across all `PT_LOAD` segments with `p_memsz > 0` (`E_PCC_LEAF_PADDR_OVERLAP`), with negative tests for both `PF_R` and `PF_R|PF_W` aliasing segments.
+
+=== 4.4 Section-Header `.text` vs Authoritative `PF_X` `PT_LOAD` & Page Quantization (R1 A, R2 N5, R3 P2-8)
+* **Failure:** Early HW-56 (`fcec59f1`) ran `coverage-report` with no `--receipt` flags (`verified_exec_bytes: 0`), compared a hand-written JS baseline (`58,848 B`, section `.text`) against loader-view `PF_X` (`57,344 B`), and used `.text` `sh_size` (which drops to `0` if section headers are stripped). Even after binding receipts, `p_filesz` is 4 KiB page-quantized (`61,440 -> 53,248 B` = `-8,192 B` two-page shrink vs `+203 B` newly verified code), meaning up to `4,095 B` of unverified C can hide inside page slack if only `unverified_text_bytes` is checked.
+* **Fix (`dbcffad8`, `5d4655ae`, `797f24e6`):** Demote section `.text` to diagnostic-only; compute `unverified_text_bytes` strictly from `PF_X` `PT_LOAD` minus the canonical union of verified ranges; gate on **both** monotonic `unverified_text_bytes` AND explicit floors (`--min-verified-exec-bytes`, `--require-verified-slots`, `--require-provenance`) across BOTH Cloud Hypervisor and QEMU ELFs; always separate image-shrinkage bytes from newly verified code bytes in reporting.
+
+== 5. Class 3 — Trust-Chain, Receipt & Store Provenance Bugs
+
+=== 5.1 JS-Authored Receipts, `Check_<tag>.lean`, and `native_decide` Stubs (R1 A, R2 N1/N4, R3 P1 -> Closed in `4760ecb8` / `5d4655ae` / `797f24e6`)
+* **Failure Chain:**
+  1. **R1:** `load_and_verify_proved_extra_kernel` (`crates/noble-lower/src/unikernel.rs`) trusted `.note.noble.proof` metadata and returned *before* checking canonical bytes.
+  2. **R2:** `milestone-56-6kernel-virtio-unikernel.mjs` fabricated `noble-pcc-linked-verify/v1` receipts in JS (`writeVerifiedKernelReceiptJson`), hardcoded `native_axioms_count: 0`, and checked slots 1–5 with JS-written `Check_<tag>.lean` using `by native_decide` without exporting the equality theorem to `nanoda_bin`.
+  3. **R3:** Replaced `native_decide` with `rfl`, but still authored `Check_<tag>.lean` and receipts in JS and pinned 4 single-file leaf hashes ignoring transitive imports (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`).
+* **Fix (`4760ecb8`, `5d4655ae`, `797f24e6`):** Implemented 100% consumer-owned `noble-pcc verify-leaf-pcc` (`crates/noble-pcc/src/pcc_leaf.rs`) with transitive `PINNED_LEAF_CLOSURE_*` pins, pure `rfl` statements, and dual-kernel export of both roots; deleted JS receipt/Lean writers and single-file pins; verified all 12/12 CH + QEMU slots directly from final ELFs plus 6/6 host (`E_PCC_LEAF_BYTES_MISMATCH`) and guest (`IN_GUEST_RX_HASH_MISMATCH`) tamper controls.
+
+=== 5.2 `pcc_mem.rs` `256 MiB` vs Claimed `8 MiB` `nanoda_bin` Stack Mismatch (R3 Astra P1 #1A -> Closed in `4760ecb8`)
+* **Failure:** `run_nanoda_on_export_file` in `crates/noble-pcc/src/pcc_mem.rs` wrote `"stack_size_bytes": 268_435_456` (256 MiB) into the `nanoda_bin` config used by all 6 HW-56 slots, while the JS harness stamped `8388608` into the committed receipt and `pcc_report.rs` neither parsed nor checked stack size.
+* **Fix (`4760ecb8`):** Standardized `8_388_608` across all four verifiers (`pcc_mem`, `pcc_leaf`, `pcc_linked`, `pcc_store_world`), made `nanoda_stack_size_bytes: u64` mandatory (no `serde(default)`), and enforced `REQUIRED_NANODA_STACK_BYTES` (`E_PCC_NANODA_STACK_LIMIT_MISMATCH`) in `crates/noble-pcc/src/pcc_report.rs`.
+
+=== 5.3 `status: "ok"` vs `"verified"` Round-Trip Break & `trust_model` Drift (R2 P2, R3 Astra, R5 F9)
+* **Failure:** `pcc_mem.rs` and `pcc_elf.rs` emitted `status: "ok"` while `pcc_report.rs` required `"verified"`, breaking native receipt ingestion; `milestone-nssa2-rust-pcc-store-world.mjs` asserted an obsolete `trust_model` string; `pcc_report.rs` checked `trust_model != "unpinned-dev"` instead of exact strict equality, allowing `"lean4.35-only"` or custom strings if `ind_recheck` fields were populated.
+* **Fix (`4760ecb8`, `262647a3`, `9d66070b`):** Unified all verifiers to `status: "verified"` and canonical `trust_model` strings; enforced exact `trust_model == "lean4.35+nanoda-8MB+leanchecker-paranoid"` and `lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256` under `--require-independent-kernel`.
+
+=== 5.4 Custom `--expected-lean-sha256` Bypassing Release Pin & `--register-store` Provenance (R3 P2-6, R4 P2-5, R5 Astra P1 #5)
+* **Failure:**
+  * Initially, `--register-store` permitted persistence without `--independent-kernel` or under `--allow-unpinned-semantics`/`--allow-unpinned-lean`, and store loading did not reject `unpinned-dev` callees (closed in `8679c02f` / `b2aa50f7`).
+  * In R5 (Astra P1 #5), passing `--expected-lean-sha256 <custom>` overrode `PINNED_LEAN_435_BINARY_SHA256` while `compute_*_trust_model` checked only `!allow_unpinned_*`, allowing an alternative Lean binary to be classified and registered under the strict release `trust_model`.
+* **Fix (`9d66070b` in `pcc_leaf.rs`; required in `pcc_linked.rs` & `pcc_store_world.rs`):** Require `lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256` inside `compute_*_trust_model`, downgrading any custom binary digest to `"unpinned-dev"` and blocking `--register-store`.
+
+=== 5.5 `CalleeOrigin::Builtin` Disk-Store Smuggling (R5 Astra P1 #3)
+* **Failure:** `crates/noble-ssa/src/nssa_call_ir.rs` excluded `CalleeOrigin::Builtin` when *saving* `CalleeStoreFile`, but store *loading* deserialized any record from disk without rejecting `Builtin` origin. In `crates/noble-pcc/src/pcc_linked.rs`, sidecar, independent-kernel, and pinned-trust checks ran only for `CertifiedCaller`, letting a disk-supplied `Builtin` bypass admission and inject arbitrary `isa_required`.
+* **Fix Invariant:** Store deserialization MUST reject any non-`CertifiedCaller` record loaded from disk (built-ins come strictly from compiled-in registry constructors, never JSON).
+
+=== 5.6 `pcc_report.rs` Trusting Unverified JSON Fields, Synthetic Fixtures & Misclassified Lean Errors (R1–R5)
+* **Failures:**
+  * Accepted unverified `provenance_verified` booleans, adjacent unmerged ranges, duplicate slot receipts, and impossible leaf receipts (e.g., an 8-byte fixture labeled `fnv1a_hash_u8` vs canonical 47 B, or synthetic `0x50 + i` bytes).
+  * `classify_leaf_lean_failure` returned `E_PCC_LEAF_BYTES_MISMATCH` whenever stderr/stdout contained the string `emittedBytes_eq_proved`, misclassifying `maximum recursion depth` or missing-module errors as byte mismatches (R5 F8).
+  * NSSA-1.5/1.6/2A receipts omitted `git_commit` and `noble_pcc_sha256`, allowing stale post-edit receipts to look current (R4 Fable P1 / R5 F3).
+* **Fixes (`b2aa50f7`, `9e9aec2f`, `9d66070b`):** Recompute `elf_blake3`, canonical per-leaf length, `ssa_blake3`, `stmt_blake3`, exact ELF bytes, canonical merged range union, and `provenance_verified` from verified records; use real 47-byte `fnv1aHashU8Bytes` in tests; match `E_PCC_LEAF_BYTES_MISMATCH` strictly on `rfl`/definitional/`type mismatch` diagnostics; record `git_commit` + `noble_pcc_sha256` in every receipt.
+
+=== 5.7 `refinement_store.rs` Bounded-Unroll Scope Override & TOCTOU Double-Read (External Review `fcec59f1` -> Closed in `3eaa45f1`)
+* **Failure:** Registering an Alive2 record copied caller-provided `proof_scope`, and resolution checked that field *before* checking the recorded `unroll=K` limit—letting a bounded check be consumed as unbounded. Separately, resolution verified the store file digest on one read and then re-opened the file on disk to resolve (TOCTOU double-read).
+* **Fix (`3eaa45f1`):** Compute the effective bound as `min(source_unroll, target_unroll)`, reject wider scope on both registration and resolution, check actual call length against both constraints, and resolve strictly from a single verified in-memory store snapshot.
+
+=== 5.8 Lifted Caller Effect/ISA Drift & Hardware Eligibility Mismatches (R1 P1 -> Closed in `1830a23d` / `3eaa45f1` / `dbcffad8`)
+* **Failure:** `pcc_linked.rs` hardcoded `memory_effect: ReadOnly` on registered callers even when invoking writing `K1` callees, and omitted `memory_effect` and `isa_required` from the callee digest. Simultaneously, `X86_64CheckEnvSem.lean` checked AVX2 without `POPCNT` (leaf 1 ECX bit 23), while the unikernel boot probe checked AVX-512 without `BMI1`/`BMI2` (leaf 7 EBX bits 3 & 8) required by `resp_index_lf_avx512`.
+* **Fix:** Compose `memory_effect` and `isa_required` transitively over callees and bind both into the callee digest; add `POPCNT` to `X86_64CheckEnvSem` and `BMI1`/`BMI2` to the unikernel fail-closed boot probe.
+
+== 6. Class 4 — Frontend, Parser & Target-Validator Bugs
+
+=== 6.1 WASM 5th-Byte ULEB128 Overflow (`20 80 80 80 80 10 0b`) (External Review #3 `fcec59f1` -> Closed in `8ed49726`)
+* **Failure:** Function body `20 80 80 80 80 10 0b` encodes `local.get` with a 32-bit unsigned LEB128 immediate whose 5th byte has invalid upper bit `0x10` (`> 0x0f`). The JS decoder (`tools/noble-core/noble-core.mjs`) capped byte count at 5 but truncated via JS bitwise arithmetic to `0`, accepting the body (`ok: true`) while `WebAssembly.validate` rejected it (`extra bits in varint`). Meanwhile, Lean (`NobleCoreWasmT2Sem.lean`) decoded into unbounded `Nat`, disagreeing with both JS and the WASM spec.
+* **Fix (`8ed49726`):** Enforced 5th-byte upper-bit mask (`byte <= 0x0f` / `< 2^32`) in both JS and Lean, proved a Lean reduction refutation on `20 80 80 80 80 10 0b`, and added a live `WebAssembly.validate` differential regression to `.github/workflows/noble-ci.yml`.
+
+=== 6.2 JSON `if len == 0` -> `1` Ignored AST Mutation (External Review #2 `fcec59f1` -> Closed in `44763af3`)
+* **Failure:** Mutating `if len == 0` to `if len == 1` in the canonical JSON Core source changed the source hash, yet `lowerCoreToNobleSsa` (`tools/noble-json/noble-json.mjs`) emitted identical x86 and WASM bytes—and `buildJsonPortableArtifacts` returned `impl_cert_t1.ok: true`, `impl_cert_t2.ok: true`, and `100%` mutation kill rate! Root cause: the lowerer plucked constants from fixed AST positions into a hardcoded template without checking control-flow predicates.
+* **Fix (`44763af3`):** Recursively assert complete normalized AST structural equality before lowering (fail-closed rejection on any unsupported edit), added the `len == 0 -> 1` regression to CI, and explicitly documented template-recognizer scope. **Key lesson:** a fresh hash and 100% synthetic mutation kill rate prove nothing if the lowerer ignores the AST nodes being hashed.
+
+=== 6.3 `nssa_call_ir.rs` Silent Trailing Source & Nonterminal `ret` (R3 Astra -> Closed in `8679c02f`)
+* **Failure:** `crates/noble-ssa/src/nssa_call_ir.rs` returned immediately after closing the first function's `}` without asserting EOF exhaustion, and allowed statements after `ret` or nested `ret` inside branches—so a verified receipt could silently omit trailing functions or dead code in the submitted file.
+* **Fix (`8679c02f`):** Enforced whole-input exhaustion (`E_CALL_TRAILING_SOURCE`) and strict terminal-only `ret` (`E_CALL_UNREACHABLE_AFTER_RET`) with unit negative controls.
+
+=== 6.4 D1/D2 Linkset Schema Divergence, Fabric Check & `structural_policy_ok` vs `admitted` (External Review #4 + R1 E/P0 -> Closed in `44763af3`)
+* **Failure:**
+  1. JS `tools/noble-linkset/solve.mjs`, Rust `crates/noble-pcc/src/linkset.rs`, and Lean `NobleLinksetSem.lean` had three incompatible schemas and hash domains (`noble-policy/v1` vs `noble-admit-policy/v1`, incompatible `repr_id` fields), so unmodified solver output could not even parse under Rust `deny_unknown_fields`.
+  2. Rust and Lean checked callee fabric against the *site declaration* rather than the *caller node's fabric*.
+  3. Rust `admit-linkset` returned `admitted: true` after checking manifest consistency and policy JSON without discharging `CertHolds` against actual implementation certificates.
+* **Fix (`44763af3`):** Unified JS↔Rust wire schema and canonical hashing with live CLI interop (`39` CLI calls, `20` hash matches) in CI; enforced caller-vs-callee fabric equality across JS, Rust, and Lean; separated `structural_policy_ok` (`admitted: false` without receipt-backed certificates) from real certificate-backed admission.
+
+=== 6.5 `noble-ssa` Trusted Subset Sharing a Crate with `Command::new` / Clang (R1 Hygiene -> Closed in `3eaa45f1`)
+* **Failure:** `noble-pcc` transitively linked all of `noble-ssa`, which included `std::process::Command`, env-selected Clang invocation, and C codegen.
+* **Fix (`3eaa45f1`):** Moved subprocess and C/native lowering code out of `crates/noble-ssa` into `crates/noble-lower`, kept `#![forbid(unsafe_code)]`, and enforced zero `Command::new`/`std::process`/`clang` in `crates/noble-ssa/src` via unit test.
+
+== 7. Never-Regress Swarm & Audit Invariant Checklist
+
+Copy-paste or recall this 15-point checklist into every swarm implementation brief and pre-merge audit prompt:
+
+1. **Consumer-Owned Statement & Receipt Binding:** `noble-pcc` alone renders theorem statements from parsed inputs and writes receipts. Never allow `noble-lower`, JS harnesses, or ELF notes to author Lean proof statements, `status: "verified"` receipts, or axiom counts.
+2. **In-Memory Pinned `src_snapshot/` (Zero Disk TOCTOU):** Read every `.lean` module in the transitive closure into memory once, hash and compare against a compiled-in `PINNED_*_SEMANTICS_BLAKE3`, write those exact bytes into a private `0o500`/`0o400` `src_snapshot/`, and compile with `-R <src_snapshot>`.
+3. **Staged `LEAN_PATH` Order (`[out_olean, staged_base]`):** Never pass raw `--olean-dir` or callee store dirs on `LEAN_PATH`. Stage *only* enumerated, manifest-verified `.olean` files into a private `0o500` dir and place the fresh consumer `out_dir` strictly **first**.
+4. **Canonicalize Before Sandbox `chdir`:** Always `fs::canonicalize` `--proof-dir` and `--olean-dir` before entering any sandbox directory so relative defaults never break cold builds.
+5. **Exact Tool-Pin Equality in `trust_model` & Registration:** Require `!allow_unpinned_semantics && !allow_unpinned_lean && lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256` for the strict `trust_model` (`"lean4.35+nanoda-8MB+leanchecker-paranoid"`). Custom `--expected-lean-sha256` MUST downgrade to `"unpinned-dev"` and fail `--register-store`.
+6. **Strict 8 MiB `nanoda_bin` + Fresh `leanchecker-paranoid` Sentinel:** Configure `stack_size_bytes: 8_388_608` in *every* runner, require `nanoda_stack_size_bytes == 8_388_608` (no `serde(default)`) during receipt ingestion, and require `--fresh --verbose` with a module-specific stdout sentinel and zero error diagnostics.
+7. **Reject Disk-Smuggled `Builtin` Origins & Unpinned Callees:** Store deserialization MUST reject any non-`CertifiedCaller` record loaded from disk and reject any `CertifiedCaller` lacking strict pinned dual-kernel trust.
+8. **Static-PVH Physical Non-Overlap Across ALL `PT_LOAD`s:** On `--vaddr` / PVH ELFs, require `ET_EXEC`, zero `PT_DYNAMIC`/`PT_INTERP`/relocation sections, `p_paddr == p_vaddr` on **every** `PT_LOAD` (exec and non-exec alike), checked `p_paddr + p_memsz`, and pairwise physical non-overlap.
+9. **`PT_DYNAMIC` Mapped-Byte Equality:** On dynamic ELFs, enforce `p_memsz == p_filesz` and byte-for-byte equality between `PT_DYNAMIC` file bytes and its mapped `PT_LOAD` slice at `p_vaddr` before scanning dynamic entries or relocations.
+10. **Authoritative Loader-View Coverage & Recomputed Gate Invariants:** Derive `unverified_text_bytes` strictly from `PF_X` `PT_LOAD` minus the recomputed canonical union of verified ranges (never `.text` `sh_size`). Recompute `provenance_verified`, merged range counts, canonical leaf lengths, `elf_blake3`, `ssa_blake3`, and `stmt_blake3` during ingestion—never trust disk booleans or synthetic byte fixtures.
+11. **Every Claimed Boot Image Verified + Host/Guest Tamper Controls:** If a milestone boots both Cloud Hypervisor and QEMU ELFs, run `verify-leaf-pcc --independent-kernel` on *both* final ELFs and require exact error-code negative controls (`E_PCC_LEAF_BYTES_MISMATCH` strictly on `rfl`/type mismatch, never on recursion-depth/module errors).
+12. **Single-Read Verified Snapshots & Non-Widening Scope:** Never double-read a mutable store file between digest verification and lookup, and never let a caller-supplied scope override a tighter recorded unroll/bound limit.
+13. **Whole-Input Parser Exhaustion & Structural AST Fidelity:** Reject trailing tokens after top-level `}` (`E_CALL_TRAILING_SOURCE`) and dead code after `ret` (`E_CALL_UNREACHABLE_AFTER_RET`). Any template lowerer MUST reject any AST deviation outside its supported structure and bind its hash to the exact lowered AST.
+14. **Exact Width & Spec Parity on Target Decoders:** Enforce bit-width limits (e.g., WASM 5th-byte ULEB128 `<= 0x0f`) identically in JS/Rust and Lean, and test malformed encodings against the real runtime (`WebAssembly.validate`, live Zen 5 silicon) in CI.
+15. **Commit-Bound Receipts & Honest Labels:** Record `git_commit` and `noble_pcc_sha256` in every milestone receipt; never label structural/policy checks as `admitted: true` without resolved certificates; keep `crates/noble-ssa` free of `Command::new`/compilers.

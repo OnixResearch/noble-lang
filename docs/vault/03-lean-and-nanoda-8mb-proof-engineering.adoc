@@ -1,0 +1,126 @@
+= Lean 4.35, Strict 8 MiB `nanoda_bin` & Formal Proof Engineering Playbook
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, lean, nanoda, leanchecker, proof-engineering, stack-8mb, rfl, soundness, axioms, universal-quantification, memory-model
+:updated: 2026-12-02
+
+== 1. Pure-Kernel Axiom Law & Dual-Independent-Checker Discipline
+
+Every canonical Noble PCC proof MUST satisfy three non-negotiable kernel invariants:
+
+1. **Strict Standard-Axiom Subset:** `#print axioms` on **every** exported root theorem MUST be a subset of `{propext, Classical.choice, Quot.sound}`:
+   * `0 sorryAx`
+   * `0 Lean.ofReduceBool` / `0 Lean.trustCompiler`
+   * `0 native_decide` and `0 bv_decide` in any exported theorem dependency cone
+2. **Independent Dual-Kernel Replay:** Every production verification (`--independent-kernel`) exports all required roots via `leanexport`, checks the exported NDJSON closure with the independent Rust kernel **`nanoda_bin`** under strict 8 MiB stack (`stack_size_bytes: 8_388_608`, `unpermitted_axiom_hard_error: true`), AND replays the `.olean` in a fresh C++ kernel process via **`leanchecker-paranoid --fresh --verbose`**.
+3. **Dynamic Multi-Root Axiom & Sentinel Auditing:**
+   * Never hardcode `native_axioms_count: 0`, and never print/export only the library theorem while discharging byte equality with `native_decide` (the Round-2 HW-56 defect).
+   * Always emit `#print axioms` for **every** exported root (e.g., BOTH `<prefix>_linked_binary_sound` and `<prefix>_inclusive_resource_sound`, or BOTH `emittedBytes_eq_proved` and the leaf theorem), parse every root's axiom list dynamically in Rust, and require both roots to appear as theorem declarations in the `leanexport` NDJSON closure.
+   * For `leanchecker-paranoid --fresh --verbose`, exit code `0` alone is insufficient: assert the module-specific stdout sentinel and reject listed error diagnostics.
+
+**Standing Closure Hygiene (`bv_decide` Residual):** Even when exported root cones are 100% axiom-clean, avoid leaving unused `bv_decide` helper lemmas inside pinned semantics files (as still exist in `verification/gpu-lower/proofs/X86_64LoopInv.lean` and `X86_64MemSem.lean`). Replace bit-vector tactics with pure arithmetic/bit lemmas (as done in `NobleMemSem.lean` in commit `1830a23d`) so module-level and theorem-cone purity match.
+
+== 2. Surviving Strict 8 MiB Stack (`ulimit -s 8192`) & Achieving Linear `O(N)` Scaling
+
+`nanoda_bin` runs with a hard `8_388_608`-byte (`8 MiB`) thread stack limit. Naive Lean 4 proof terms that pass `lean` under default Linux/C++ stacks routinely crash `nanoda_bin` with stack overflows. Three structural engineering patterns solve this permanently:
+
+=== 2.1 Factor Per-Instruction Decode & Step Lemmas into Top-Level `private theorem`s
+* **Problem:** Monolithic proof blocks that inline instruction decoding, PC lookup, and per-instruction register/stack preservation produce deeply nested proof ASTs whose recursive typechecking depth blows `nanoda_bin`'s 8 MiB stack.
+* **Pattern:** Hoist every recurring decode-prefix, lookup, and preservation step into its own top-level `private theorem`:
+  * Decode monotonicity helpers (`decode0F_prefix_mono`, `decodeRexW81_prefix_mono`, `decodeRexW8B_prefix_mono`, `decodeRexW89_prefix_mono`, `decodeRexW0F_prefix_mono`, `decodeRexWD3_prefix_mono` in `verification/gpu-lower/proofs/X86_64CallLinkSem.lean`).
+  * Per-PC instruction lookups (`find_k1Fast_0`, `find_k1Fast_2`, … in `verification/gpu-lower/proofs/X86_64ContractSwapSem.lean`).
+  * Per-instruction state/stack preservation (`execFnv1aInstr_preserves_stack`, `execMemEqInstr_preserves_rsp`, `execCksumInstr_preserves_rsp`, `execRespIndexInstr_preserves_rsp`).
+* **Result:** `nanoda_bin` typechecks each factored constant independently with bounded stack frames, then composes tiny constant references in the top-level theorem.
+
+=== 2.2 `List (List UInt8)` 32-Byte Chunking for Linear `O(N)` Scaling to 64 KB
+* **Problem:** Encoding a 65 KB machine-code image as a single flat `List UInt8` creates a 65,000-deep spine of `List.cons` applications, causing stack overflow during elaboration, export, and `nanoda_bin` kernel reduction.
+* **Pattern (`f031f08a`, `pcc_linked.rs` `LEAN_CODE_CHUNK_BYTES = 32`, `pcc_store_world.rs` `STORE_WORLD_LEAN_CHUNK_BYTES = 32`):**
+  * Split caller and linked-image byte arrays into `List (List UInt8)` chunks of at most `32` bytes each (`fmt_lean_chunks`).
+  * Write streaming byte-slice validators (`validateScalarCallProg`, `validateCallerPrefix`, `validateCalleesStream`, `validateStoreWorldLinked`) that advance chunk-by-chunk with constant local depth.
+* **Measured Scaling Evidence (`verification/gpu-lower/receipts/nssa15-scaling-perf-receipt.json`, strict 8 MiB `nanoda_bin`, `semantics_blake3 = 971a85b5…`):**
+  ** `baseline_0b` (`True := trivial` control): `0 B` caller / `0 B` linked — Lean `600.1 ms`, `nanoda_bin` 8 MiB `3.5 ms`.
+  ** `scale_512b` (3 rounds; includes ~9.7 s library closure floor): `603 B` caller / `871 B` linked — Lean `1,121.8 ms`, `nanoda_bin` 8 MiB `9,688.8 ms`.
+  ** `scale_2kb` (14 rounds): `2,099 B` caller / `2,375 B` linked — Lean `1,410.9 ms`, `nanoda_bin` 8 MiB `9,938.0 ms` (step slope `170.6 ms/KB`).
+  ** `scale_4kb` (29 rounds): `4,139 B` caller / `4,407 B` linked — Lean `1,812.6 ms`, `nanoda_bin` 8 MiB `10,045.2 ms` (step slope `53.8 ms/KB`).
+  ** `scale_16kb` (120 rounds): `16,515 B` caller / `16,791 B` linked — Lean `4,324.2 ms`, `nanoda_bin` 8 MiB `11,313.8 ms` (step slope `105.0 ms/KB`).
+  ** `scale_64kb` (480 rounds): `65,475 B` caller / `65,751 B` linked — Lean `16,102.0 ms`, `nanoda_bin` 8 MiB `17,078.9 ms` (step slope `120.6 ms/KB`; **zero stack overflow at 64 KB under strict 8 MiB `nanoda_bin`**).
+
+* **Honest Reporting Note (Round-5 Audit F4):** The ~9.69 s `scale_512b` number is the one-time library-closure checking floor, not a zero-byte intercept (`baseline_0b` is `3.5 ms`). Future scaling gates should also run through production `noble-lower -> ELF -> noble-pcc --independent-kernel` with `leanchecker-paranoid` and report branch/call-site counts alongside byte size.
+
+=== 2.3 `set_option maxRecDepth 4096 in` for Flat Leaf Byte Lists (`>= 191 B`)
+* **Problem:** Leaf byte equality theorems (`emittedBytes_eq_proved : emittedBytes_<tag> = <provedBytes> := rfl`) and `decodeProgram` checks over flat `List UInt8` payloads `>= 191 B` (e.g., `resp_index_lf_avx512` 191 B, `bytes_eq_avx512` 217 B, `k1_avx2` 231 B) exceed Lean's default `maxRecDepth` during elaboration or kernel reduction.
+* **Pattern (`pcc_leaf.rs`, `pcc_linked.rs`, `pcc_store_world.rs`, `X86_64ContractSwapSem.lean`):**
+  * Scope `set_option maxRecDepth 4096 in` directly on byte-list definitions and `rfl` / `decide` validation theorems (never globally relax limits when a scoped option suffices).
+  * When reducing 64-bit `BitVec` literals in tactics, prefer `with_reducible rfl` (commit `ddbf8f56`) to prevent `Nat.rec` blowup on large negative/64-bit constants.
+
+== 3. Pure-Kernel Reflection Architecture (`rfl` + Generic Soundness Theorems)
+
+Noble's core proof pattern separates **one-time generic semantic soundness** from **per-artifact reflective validation**:
+
+[source]
+----
+CheckerAccepts(prog, bytes) = true   ==>   SemanticRefinement(prog, bytes)
+  [discharged per artifact by `rfl`]         [proved ONCE in pure Lean kernel]
+----
+
+* **Why `:= rfl` is strong, not weak (confirmed by external theory review of `5d4655ae`):**
+  * All semantic reasoning lives in the generic library theorems:
+    * `X86_64CallLinkSem.validateLinkedBinary_sound` (refinement, frame, callee-saved regs, RSP/retAddr, termination `post.halted = true`, step/stack bounds)
+    * `X86_64CallLinkSem.validateLinkedBinary_inclusive_sound` (adds inclusive caller + callee fuel accounting)
+    * `X86_64CallLinkSem.checkProgSafe_sound` (discharges `ProgSafe` from declarative `EntryPreSat`)
+    * `X86_64StoreWorldSem.validateStoreWorldLinked_sound` & `checkStoreWorldSafe_sound`
+    * `NobleAccBoundsSem.checkAccProg_discharges_ProgSafe`
+  * Because `validateLinkedBinary` and `checkProgSafe` are total executable Lean functions, `= true := rfl` forces the Lean kernel (and `nanoda_bin`) to run the validator on the exact extracted loader-view bytes with **zero bespoke per-function Lean proof** and **zero native-evaluation axioms**.
+* **Statement Ownership:** `noble-pcc` constructs the per-artifact `.lean` module from independently parsed `.nssa` + loader-view ELF bytes and hashes the exact source as `stmt_blake3`. The untrusted compiler (`noble-lower`) supplies only data witnesses (offsets, hashes, layouts)—never Lean syntax or proof tactics.
+
+== 4. Universal Quantification Hygiene & O(1) Congruence Transport
+
+Three subtle theorem-statement traps were caught and fixed across Rounds 1–4. Treat all three as permanent design rules:
+
+=== 4.1 Universal Havoc (`∀ havoc`) vs Angelic Existential Havoc (`∃ hv`)
+* **Trap (R1 CallLink, R2 StoreWorld):** Putting `{hv : CallerSavedHavoc}` as an implicit constructor parameter inside `StepLinkedBinary.concreteCall` / `StepStoreWorldLinked.concreteCall` made the top-level theorem prove `∃ steps post, Exec...`—meaning there existed *some* favorable choice of post-call caller-saved registers (in StoreWorld, literally all-zero `defaultHavoc`!) that made the caller succeed.
+* **Fix (`1830a23d`, `0ef46d02`):** Parameterize both the single-step and multi-step execution relations by an explicit schedule `havoc : Nat → CallerSavedHavoc`, apply `let hv := havoc st.callCount` at each call, and quantify `∀ (havoc : Nat → CallerSavedHavoc)` **strictly outside** `∃ steps post`.
+
+=== 4.2 Universal Initial SIMD State via Closed-Term `rfl` + O(1) `_validate_congr` / `sw_validate_congr`
+* **Trap (R1–R3):**
+  1. Hardcoding `(fun _ => 0#256)` / `(fun _ => 0#64)` into linked callee adapters restricted the linked theorem to zero-initialized `YMM`/`ZMM`-high/`k` registers even when the leaf theorems were already universal.
+  2. Conversely, running `validateLinkedBinary prog (LinkedCallees ymmInit zmmHiInit kInit) ... = true := rfl` directly under open free variables `(ymmInit, zmmHiInit, kInit)` forces kernel reduction under lambda binders, risking blowup and 8 MiB stack exhaustion.
+* **Solution (`8679c02f`, `crates/noble-pcc/src/pcc_linked.rs`, `crates/noble-pcc/src/pcc_store_world.rs`):**
+  1. Run heavy byte validation **once** on a closed zero-vector term:
+     `theorem <p>_linked_validated_closed : validateLinkedBinary prog (LinkedCallees zero…) callerChunks imageChunks = true := rfl`
+  2. Prove by instant `rfl` that neither the link table (`<p>_link_table_eq`) nor the callee byte stream (`<p>_callees_stream_eq`) depends on `(ymmInit, zmmHiInit, kInit)`.
+  3. Transport closed validation to universally quantified `(ymmInit, zmmHiInit, kInit)` in **O(1)** via an abstract congruence lemma (`<p>_validate_congr` / `sw_validate_congr`) that rewrites `toLinkEntry` and case-splits once on `validateScalarCallProg` / `validateCallerPrefix`:
+     `(<p>_validate_congr ... (<p>_link_table_eq ...) (<p>_callees_stream_eq ...)).trans <p>_linked_validated_closed`
+  4. Apply `checkProgSafe_sound` and `validateLinkedBinary_sound` / `validateStoreWorldLinked_sound` under the universal `(ymmInit, zmmHiInit, kInit)` binders.
+
+=== 4.3 Non-Vacuous Execution-Derived Peak-Stack Observers (`execK1MemPeakStack`) vs `leafZeroPeakStack`
+* **Trap (R2 N7):** `leafZeroPeakStack` returned `some 0` on every successful execution without inspecting `rsp` or pushes—making the peak-stack bound tautological.
+* **Fix (`0ef46d02`):** Deleted `leafZeroPeakStack` completely (guarded by negative unit assertions in `pcc_linked.rs`). Replaced it with instruction-stepping observers (`execFnv1aLoopPeakStack`, `execMemEqLoopPeakStack`, `execCksumLoopPeakStack`, `execRespIndexLoopPeakStack`, `execK1MemPeakStack`) that replay decoded instructions and track `max(curPeak, rsp0 - rsp)` across all control-flow paths.
+* **Decisive Non-Vacuity Proof (`X86_64ContractSwapSem.lean`):** On `k1BaseBytes`, `execK1MemPeakStack` derives **`some 0`** on the early-exit `n = 0` branch and **`some 8`** on the `n > 0` branch (where `push rbx` executes), while `k1FastBytes` proves **`some 0`** on all paths.
+* **Remaining Tightening (Tracked for `NSSA-2B`):** Eliminate the existential `∃ peakFn` hypothesis in the link-level `validateLinkedBinary_inclusive_sound` interface so the exported linked theorem itself names the canonical execution observer rather than allowing arbitrary observers on future callees.
+
+== 5. Memory Ownership, Resource Units & Formal Theory Standards
+
+Mined directly from the external formal-theory review of `5d4655ae` and Rounds 3–5 audits—apply these precision rules to every new Lean theory and theorem claim:
+
+=== 5.1 Three-Tier Memory Ownership Precision
+Never conflate these three distinct properties in theorem statements, docstrings, or roadmaps:
+
+* **Tier 1 — Write Restriction (Frame Preservation):** Memory outside the permitted write footprint is identical in the post-state (`∀ a ∉ W, post.mem a = init.mem a`). Established by `X86_64CallLinkSem`, `X86_64StoreWorldSem`, and `X86_64VirtioDmaSem.VerifiedPktProcessor` (post-`8ed49726`). Does **not** prevent reading outside the buffer.
+* **Tier 2 — Read-Dependence Restriction:** Changing memory outside the permitted read footprint `R` cannot change the return value or final written state. Established by `ParTask` in `NobleOmniActorsSem.lean` (enabling commutation proofs). Still does **not** prevent an implementation from issuing a load to a forbidden address and discarding the result.
+* **Tier 3 — Issued-Access Restriction:** Execution traces never issue a memory read or write outside the authorized region (preventing `PROT_NONE` faults, MMIO side effects, and DMA data races). Required for any literal claim that CPU code "never accesses device-owned memory" (target upgrade for `VerifiedPktProcessor` in `NSSA-2B`).
+
+=== 5.2 Resource Unit Discipline
+Never silently convert between four distinct quantities without an explicit proved bridge:
+
+1. **Modeled interpreter transitions:** e.g., caller-only `stepBound` (`call` = `args.length + 2`) vs inclusive `inclusiveStepBound` (`caller + calleeFuel`).
+2. **Executed ISA instructions:** requires every callee and nested certified caller to discharge `CalleeResourceSound` (currently `inclusive_resource_verified: false` for depth-2+ imported callers, and not yet ported to `X86_64StoreWorldSem`).
+3. **Processor cycles:** provable strictly against an explicit cycle-cost model on deterministic in-order CPUs/DSPs (`Riscv64InOrderSem`) or clocked RTL (`FpgaRtlPipelineSem`)—**never** claim cycle-WCET on out-of-order `x86_64`.
+4. **Wall-clock elapsed time:** empirical benchmark measurement only, never a theorem consequence on OoO silicon.
+
+=== 5.3 Contract Quality, Non-Vacuity, Nondeterminism & Liveness
+* **Satisfiability (Non-Vacuity) Witnesses:** Every theorem guarded by `EntryPre` MUST be paired with a concrete satisfiability proof (`∃ init writable, EntryPreSat …`, such as `kvLookup_entryPre_inhabited` and the StoreWorld KV witness) AND spec totality (`unboundedPrecond → ∃ spec, evalSpec = some spec`). A checked proof over an empty precondition or stuck spec proves nothing.
+* **Explicit Termination (`post.halted = true`):** Always require the fueled interpreter to reach a halted post-state, never an implication conditional on non-exhaustion.
+* **Omnisemantic Nondeterminism (`omniExec`):** For adversarial external/device reads, require **both** (a) at least one admissible response exists (preventing vacuity) and (b) the postcondition holds for **all** admissible responses (preventing angelic environment choice).
+* **Totality vs Service Liveness:** Proving bounded per-step handler termination + invariant preservation (`NobleOmniActorsSem` finite service trace) is compatible with an always-on server, but does **not** prove scheduling fairness, message delivery, non-starvation, or unbounded progress. Formulate persistent services as *safe, bounded transitions + explicit fairness/liveness assumptions*.
+* **One Composed Acceptance Theorem (North Star for `NSSA-2B`):** Prefer connecting existing formal fragments (`source AST -> ssa_blake3 -> loader-view ELF bytes -> execution semantics -> dual-kernel replay`) under a single composed acceptance theorem rather than adding standalone zero-import research modules with duplicate decoders.
