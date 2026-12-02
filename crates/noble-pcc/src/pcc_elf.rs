@@ -261,6 +261,9 @@ pub struct LeanTrustOptions {
     /// Explicit opt-in to bypass default `PINNED_LEAN_435_BINARY_SHA256` /
     /// `PINNED_LIBLEANSHARED_435_SHA256` pinning (default: `false`, strict fail-closed).
     pub allow_unpinned_lean: bool,
+    /// Explicit opt-in to bypass compiled-in semantics closure pinning (e.g.
+    /// `PINNED_CALL_LINK_SEMANTICS_BLAKE3`); marks `trust_model = "unpinned-dev"` (default: `false`).
+    pub allow_unpinned_semantics: bool,
     /// Optional expected 64-hex BLAKE3 digest of the Lean semantics source closure.
     /// Fails closed with `E_PCC_SOURCE_CLOSURE_MISMATCH` if the proof library sources differ.
     pub expected_source_closure: Option<String>,

@@ -69,6 +69,26 @@ pub const PCC_LINKED_STMT_DOMAIN: &str = "noble-pcc-linked-stmt/v1";
 /// Domain tag for hashing the `X86_64CallLinkSem` Lean source closure.
 pub const PCC_LINKED_SEMANTICS_DOMAIN: &str = "noble-pcc-linked-semantics/v1";
 
+/// Compiled-in cryptographic BLAKE3 pin of the `X86_64CallLinkSem` + `X86_64ContractSwapSem`
+/// Lean 4.35 semantics source closure (`CALL_LINK_LEAN_MODULES` under
+/// `verification/gpu-lower/proofs/`).
+///
+/// Update this single constant whenever any module in `CALL_LINK_LEAN_MODULES` is updated on
+/// `main`. Any `--proof-dir` whose semantics closure hash disagrees is rejected fail-closed with
+/// `E_PCC_SEMANTICS_PIN_MISMATCH` unless `--allow-unpinned-semantics` is explicitly passed (which
+/// marks `trust_model = "unpinned-dev"`).
+pub const PINNED_CALL_LINK_SEMANTICS_BLAKE3: &str =
+    "cbbbe785c7730c6f2bf7ff7b8616f0de2a297997989722416dbc1bc5b660da32";
+
+/// Schema tag for the base `.olean` cache sidecar manifest written by `ensure_call_link_oleans`.
+pub const BASE_OLEANS_MANIFEST_SCHEMA: &str = "noble-pcc-calllink-base-oleans/v1";
+
+/// Filename of the cryptographic sidecar manifest stored inside the base `.olean` cache dir.
+pub const BASE_OLEANS_MANIFEST_FILENAME: &str = "base-oleans-manifest.json";
+
+/// Domain tag for authenticating `BaseOleansManifest`.
+pub const BASE_OLEANS_MANIFEST_DOMAIN: &str = "noble-pcc-calllink-base-oleans-manifest/v1";
+
 /// Domain tag for hashing a certified callee's exported contract digest.
 pub const PCC_CALLEE_CONTRACT_DOMAIN: &str = "noble-pcc-callee-contract/v1";
 
@@ -89,6 +109,9 @@ pub const DEFAULT_LINKED_LEAN_TIMEOUT_MS: u64 = 120_000;
 
 /// Default `.olean` build timeout (ms) for building the `X86_64CallLinkSem` closure.
 const LINKED_OLEAN_BUILD_TIMEOUT_MS: u64 = 300_000;
+
+/// Minimum timeout (ms) for full `--fresh` independent-kernel replay (`leanchecker-paranoid` + `nanoda_bin`).
+const LINKED_INDEPENDENT_KERNEL_TIMEOUT_MS: u64 = 600_000;
 
 /// Strict topological order of Lean modules required by `X86_64CallLinkSem` + `X86_64ContractSwapSem`.
 pub const CALL_LINK_LEAN_MODULES: &[&str] = &[
@@ -181,13 +204,20 @@ pub struct VerifiedLinkedCalleeInfo {
     pub contract_max_stack_bytes: Option<usize>,
 }
 
-/// Independent `nanoda_bin` (strict 8 MB stack) recheck report for linked PCC verification.
+/// Independent `nanoda_bin` (strict 8 MB stack) + `leanchecker-paranoid --fresh` recheck report
+/// for linked PCC verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkedNanodaReport {
     pub nanoda_passed: bool,
     pub nanoda_ms: u64,
     pub nanoda_declarations_checked: usize,
     pub nanoda_stack_size_bytes: u64,
+    #[serde(default)]
+    pub leanchecker_paranoid_passed: bool,
+    #[serde(default)]
+    pub leanchecker_paranoid_ms: u64,
+    #[serde(default)]
+    pub leanchecker_paranoid_sha256: String,
     pub leanexport_ms: u64,
     pub exported_bytes: usize,
     pub export_blake3: String,
@@ -326,6 +356,9 @@ pub struct CalleeOleanBinding {
 }
 
 /// Compute a canonical domain-separated BLAKE3 digest of a certified callee's exported contract.
+///
+/// Cryptographically commits to `memory_effect` AND `isa_required` in addition to stack/arity/
+/// hashes/preconditions so neither can be tampered in persisted callee stores.
 pub fn compute_callee_contract_digest(rec: &CalleeRecord) -> Result<String, PccElfError> {
     let mut buf = Vec::new();
     buf.extend_from_slice(rec.canonical_name.as_bytes());
@@ -333,6 +366,10 @@ pub fn compute_callee_contract_digest(rec: &CalleeRecord) -> Result<String, PccE
     buf.extend_from_slice(&(rec.depth as u64).to_le_bytes());
     buf.extend_from_slice(&(rec.arity as u64).to_le_bytes());
     buf.extend_from_slice(&(rec.static_stack_bytes as u64).to_le_bytes());
+    buf.push(rec.memory_effect.canonical_tag());
+    buf.push(0);
+    buf.extend_from_slice(rec.isa_required.as_str().as_bytes());
+    buf.push(0);
     buf.extend_from_slice(rec.ssa_blake3.as_bytes());
     buf.push(0);
     buf.extend_from_slice(rec.raw_text_blake3.as_bytes());
@@ -356,6 +393,67 @@ pub fn compute_callee_contract_digest(rec: &CalleeRecord) -> Result<String, PccE
         buf.extend_from_slice(parsed_fn.canonical_ssa_blake3.as_bytes());
     }
     Ok(blake3_domain(PCC_CALLEE_CONTRACT_DOMAIN, &buf))
+}
+
+fn combine_memory_effects(a: CalleeMemoryEffect, b: CalleeMemoryEffect) -> CalleeMemoryEffect {
+    match (a, b) {
+        (CalleeMemoryEffect::ReadOnly, other) | (other, CalleeMemoryEffect::ReadOnly) => other,
+        (CalleeMemoryEffect::WritesOutOffsetsU64, _)
+        | (_, CalleeMemoryEffect::WritesOutOffsetsU64) => CalleeMemoryEffect::WritesOutOffsetsU64,
+        (CalleeMemoryEffect::WritesOutStatsU64, CalleeMemoryEffect::WritesOutStatsU64) => {
+            CalleeMemoryEffect::WritesOutStatsU64
+        }
+    }
+}
+
+fn derive_resolved_callee_memory_effect(
+    callee: &noble_ssa::nssa_call_ir::ResolvedCallee,
+    registry: Option<&CalleeRegistry>,
+) -> CalleeMemoryEffect {
+    if let Some(reg) = registry {
+        if let Some(rec) = reg.all().iter().find(|r| {
+            r.ssa_blake3 == callee.ssa_blake3 && r.raw_text_blake3 == callee.raw_text_blake3
+        }) {
+            return rec.memory_effect;
+        }
+    }
+    match &callee.origin {
+        CalleeOrigin::Builtin { kind } => match kind {
+            BuiltinCalleeKind::Fnv1aHashU8
+            | BuiltinCalleeKind::BytesEqAvx512
+            | BuiltinCalleeKind::Rfc1071CksumU8 => CalleeMemoryEffect::ReadOnly,
+            BuiltinCalleeKind::RespIndexLfAvx512 => CalleeMemoryEffect::WritesOutOffsetsU64,
+            BuiltinCalleeKind::K1BaseScalar
+            | BuiltinCalleeKind::K1FastBitmask
+            | BuiltinCalleeKind::K1Avx2Lut => CalleeMemoryEffect::WritesOutStatsU64,
+        },
+        CalleeOrigin::CertifiedCaller { parsed_fn, .. } => {
+            derive_caller_memory_effect_opt(parsed_fn, registry)
+        }
+    }
+}
+
+fn derive_caller_memory_effect_opt(
+    parsed: &ParsedScalarCallFn,
+    registry: Option<&CalleeRegistry>,
+) -> CalleeMemoryEffect {
+    let mut effect = CalleeMemoryEffect::ReadOnly;
+    for callee in &parsed.callees {
+        effect = combine_memory_effects(
+            effect,
+            derive_resolved_callee_memory_effect(callee, registry),
+        );
+    }
+    effect
+}
+
+/// Transitively derive a lifted caller's `CalleeMemoryEffect` from all callees it invokes.
+/// Never hardcodes `ReadOnly` when any transitive callee performs memory writes.
+pub fn derive_caller_memory_effect(
+    parsed: &ParsedScalarCallFn,
+    registry: &CalleeRegistry,
+) -> CalleeMemoryEffect {
+    derive_caller_memory_effect_opt(parsed, Some(registry))
 }
 
 /// Compute the composite cryptographic binding digest tying a persisted `.olean` file to
@@ -473,6 +571,36 @@ pub fn verify_certified_callee_olean_binding(
             format!(
                 "certified callee `{}` parsed_fn SSA hash ({}) disagrees with record ssa_blake3 ({})",
                 rec.canonical_name, parsed_fn.canonical_ssa_blake3, rec.ssa_blake3
+            ),
+        ));
+    }
+
+    // Fail closed if serialized `isa_required` or `memory_effect` was downgraded/tampered
+    // relative to the callees transitively invoked by `parsed_fn`.
+    let expected_isa = parsed_fn
+        .callees
+        .iter()
+        .map(|c| c.isa_required)
+        .max()
+        .unwrap_or(IsaRequirement::BaselineX86_64);
+    if rec.isa_required != expected_isa {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            format!(
+                "certified callee `{}` serialized isa_required (`{}`) disagrees with derived callee ISA requirement (`{}`)",
+                rec.canonical_name,
+                rec.isa_required.as_str(),
+                expected_isa.as_str()
+            ),
+        ));
+    }
+    let expected_mem_effect = derive_caller_memory_effect_opt(parsed_fn, None);
+    if rec.memory_effect != expected_mem_effect {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            format!(
+                "certified callee `{}` serialized memory_effect ({:?}) disagrees with derived transitive memory effect ({:?})",
+                rec.canonical_name, rec.memory_effect, expected_mem_effect
             ),
         ));
     }
@@ -1812,12 +1940,252 @@ fn run_cmd_timeout(
     })
 }
 
+/// Cryptographic sidecar manifest (`base-oleans-manifest.json`) authenticating every base
+/// `CALL_LINK_LEAN_MODULES` `.olean` in a cache directory against `semantics_blake3` and
+/// `lean_binary_sha256`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseOleansManifest {
+    pub schema: String,
+    pub semantics_blake3: String,
+    pub lean_binary_sha256: String,
+    pub modules: BTreeMap<String, String>,
+    pub manifest_blake3: String,
+}
+
+/// Compute canonical domain-separated BLAKE3 over `BaseOleansManifest` fields.
+pub fn compute_base_oleans_manifest_blake3(
+    semantics_blake3: &str,
+    lean_binary_sha256: &str,
+    modules: &BTreeMap<String, String>,
+) -> String {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(BASE_OLEANS_MANIFEST_SCHEMA.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(semantics_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(lean_binary_sha256.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&(modules.len() as u64).to_le_bytes());
+    for (k, v) in modules {
+        buf.extend_from_slice(k.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(v.as_bytes());
+        buf.push(0);
+    }
+    blake3_domain(BASE_OLEANS_MANIFEST_DOMAIN, &buf)
+}
+
+/// Verify compiled-in `PINNED_CALL_LINK_SEMANTICS_BLAKE3` (and optional `--expected-source-closure`).
+///
+/// Rejects any `--proof-dir` whose semantics closure hash disagrees fail-closed with
+/// `E_PCC_SEMANTICS_PIN_MISMATCH` unless `trust.allow_unpinned_semantics == true`.
+/// Returns `Ok(true)` when `semantics_blake3 == PINNED_CALL_LINK_SEMANTICS_BLAKE3`, or
+/// `Ok(false)` when explicitly opted into `--allow-unpinned-semantics` on a non-pinned closure.
+pub fn verify_call_link_semantics_pin(
+    semantics_blake3: &str,
+    trust: &LeanTrustOptions,
+) -> Result<bool, PccElfError> {
+    if let Some(ref explicit) = trust.expected_source_closure {
+        let norm = explicit.trim().to_ascii_lowercase();
+        if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(PccElfError::new(
+                "E_PCC_SEMANTICS_PIN_MISMATCH",
+                format!("invalid --expected-source-closure digest `{explicit}` (expected 64 hex chars)"),
+            ));
+        }
+        if semantics_blake3 != norm {
+            return Err(PccElfError::new(
+                "E_PCC_SEMANTICS_PIN_MISMATCH",
+                format!(
+                    "proof-dir semantics_blake3 ({semantics_blake3}) disagrees with --expected-source-closure ({norm})"
+                ),
+            ));
+        }
+    }
+
+    let matches_pin = semantics_blake3 == PINNED_CALL_LINK_SEMANTICS_BLAKE3;
+    if !matches_pin && !trust.allow_unpinned_semantics {
+        return Err(PccElfError::new(
+            "E_PCC_SEMANTICS_PIN_MISMATCH",
+            format!(
+                "proof-dir semantics_blake3 ({semantics_blake3}) disagrees with compiled-in PINNED_CALL_LINK_SEMANTICS_BLAKE3 ({PINNED_CALL_LINK_SEMANTICS_BLAKE3}); pass --allow-unpinned-semantics only for unpinned-dev runs"
+            ),
+        ));
+    }
+    Ok(matches_pin)
+}
+
+/// Compute honest `trust_model` label for `VerifyLinkedPccReceipt`.
+pub fn compute_linked_trust_model(
+    independent_kernel: bool,
+    semantics_pinned: bool,
+    allow_unpinned_semantics: bool,
+    allow_unpinned_lean: bool,
+) -> String {
+    if !semantics_pinned || allow_unpinned_semantics || allow_unpinned_lean {
+        "unpinned-dev".to_string()
+    } else if independent_kernel {
+        "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
+    } else {
+        "lean4.35-only".to_string()
+    }
+}
+
+fn check_pinned_olean_expectations(
+    mod_name: &str,
+    actual_hash: &str,
+    trust: &LeanTrustOptions,
+) -> Result<(), PccElfError> {
+    let has_pins = !trust.expected_olean_blake3.is_empty();
+    if trust.require_pinned_oleans && !has_pins {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+            "pinned .olean verification required (--require-pinned-oleans), but no --expected-olean-blake3 pins were supplied",
+        ));
+    }
+    if has_pins {
+        let Some(expected_hash) = trust.expected_olean_blake3.get(mod_name) else {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+                format!(
+                    "expected_olean_blake3 pin table missing module `{mod_name}`"
+                ),
+            ));
+        };
+        if actual_hash != expected_hash {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+                format!(
+                    "module `{mod_name}.olean` BLAKE3 ({actual_hash}) disagrees with pinned expected BLAKE3 ({expected_hash})"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verify `base-oleans-manifest.json` and EVERY base `.olean` file in `olean_dir` fail-closed.
+///
+/// Rejects bare `.olean`s, symlinked `.olean`/manifest files, corrupt JSON, mismatched
+/// `semantics_blake3` / `lean_binary_sha256` / `manifest_blake3`, or any byte mismatch with
+/// `E_PCC_OLEAN_CACHE_TAMPERED` (and enforces `trust.expected_olean_blake3` /
+/// `trust.require_pinned_oleans` with `E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED`).
+pub fn verify_base_oleans_manifest(
+    olean_dir: &Path,
+    expected_semantics_blake3: &str,
+    expected_lean_binary_sha256: &str,
+    trust: &LeanTrustOptions,
+) -> Result<BaseOleansManifest, PccElfError> {
+    let manifest_path = olean_dir.join(BASE_OLEANS_MANIFEST_FILENAME);
+    let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!(
+                "missing cryptographic base `.olean` manifest {} (refusing bare/unmanifested `.olean` files)",
+                manifest_path.display()
+            ),
+        )
+    })?;
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.is_file() {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!(
+                "base `.olean` manifest {} must be a regular non-symlink file",
+                manifest_path.display()
+            ),
+        ));
+    }
+
+    let raw = fs::read_to_string(&manifest_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!("failed reading base `.olean` manifest {}: {e}", manifest_path.display()),
+        )
+    })?;
+    let manifest: BaseOleansManifest = serde_json::from_str(&raw).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!("malformed base `.olean` manifest {}: {e}", manifest_path.display()),
+        )
+    })?;
+
+    let expected_manifest_hash = compute_base_oleans_manifest_blake3(
+        &manifest.semantics_blake3,
+        &manifest.lean_binary_sha256,
+        &manifest.modules,
+    );
+    if manifest.schema != BASE_OLEANS_MANIFEST_SCHEMA
+        || manifest.semantics_blake3 != expected_semantics_blake3
+        || manifest.lean_binary_sha256 != expected_lean_binary_sha256
+        || manifest.manifest_blake3 != expected_manifest_hash
+        || manifest.modules.len() != CALL_LINK_LEAN_MODULES.len()
+    {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!(
+                "base `.olean` manifest at {} failed semantics_blake3/lean_binary_sha256/integrity check (expected semantics={}, manifest semantics={})",
+                manifest_path.display(),
+                expected_semantics_blake3,
+                manifest.semantics_blake3
+            ),
+        ));
+    }
+
+    for &mod_name in CALL_LINK_LEAN_MODULES {
+        let Some(recorded_hash) = manifest.modules.get(mod_name) else {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("base `.olean` manifest missing module `{mod_name}`"),
+            ));
+        };
+        let olean_path = olean_dir.join(format!("{mod_name}.olean"));
+        let meta = fs::symlink_metadata(&olean_path).map_err(|_| {
+            PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!(
+                    "base `.olean` cache missing `{mod_name}.olean` listed in manifest"
+                ),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!(
+                    "base `.olean` {} must be a regular non-symlink file",
+                    olean_path.display()
+                ),
+            ));
+        }
+        let bytes = fs::read(&olean_path).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("failed reading `{}`: {e}", olean_path.display()),
+            )
+        })?;
+        let actual_hash = blake3::hash(&bytes).to_hex().to_string();
+        if actual_hash != *recorded_hash {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!(
+                    "tampered base `.olean` `{mod_name}.olean`: manifest expected {recorded_hash}, actual BLAKE3 is {actual_hash}"
+                ),
+            ));
+        }
+        check_pinned_olean_expectations(mod_name, &actual_hash, trust)?;
+    }
+
+    Ok(manifest)
+}
+
 fn ensure_call_link_oleans(
     proof_dir: &Path,
     lean_bin: &Path,
+    lean_binary_sha256: &str,
     semantics_blake3: &str,
     explicit_olean_dir: Option<&Path>,
     sandbox: &LinkedSandbox,
+    trust: &LeanTrustOptions,
 ) -> Result<PathBuf, PccElfError> {
     let olean_dir = match explicit_olean_dir {
         Some(p) => {
@@ -1831,7 +2199,8 @@ fn ensure_call_link_oleans(
         }
         None => {
             let root = resolve_private_olean_cache_root()?;
-            let dir = root.join(format!("calllink_{}", &semantics_blake3[..16]));
+            let lean_tag = &lean_binary_sha256[..lean_binary_sha256.len().min(12)];
+            let dir = root.join(format!("calllink_v2_{}_{lean_tag}", &semantics_blake3[..16]));
             fs::create_dir_all(&dir).map_err(|e| {
                 PccElfError::new(
                     "E_PCC_TEMP_IO",
@@ -1843,11 +2212,22 @@ fn ensure_call_link_oleans(
         }
     };
 
+    let manifest_path = olean_dir.join(BASE_OLEANS_MANIFEST_FILENAME);
+    let has_any_existing_olean = CALL_LINK_LEAN_MODULES
+        .iter()
+        .any(|m| fs::symlink_metadata(olean_dir.join(format!("{m}.olean"))).is_ok());
+
+    if fs::symlink_metadata(&manifest_path).is_ok() || has_any_existing_olean {
+        // NEVER blindly trust bare or stale `.olean` files: authenticate every module against
+        // `base-oleans-manifest.json` + `semantics_blake3` + `lean_binary_sha256` (+ optional pins)!
+        verify_base_oleans_manifest(&olean_dir, semantics_blake3, lean_binary_sha256, trust)?;
+        return Ok(olean_dir);
+    }
+
+    // Fresh empty directory: build all base `.olean`s cleanly and write authenticated sidecar manifest.
+    let mut modules: BTreeMap<String, String> = BTreeMap::new();
     for &mod_name in CALL_LINK_LEAN_MODULES {
         let olean_path = olean_dir.join(format!("{mod_name}.olean"));
-        if olean_path.exists() {
-            continue;
-        }
         let src_path = proof_dir.join(format!("{mod_name}.lean"));
         let tmp_olean = olean_dir.join(format!(
             ".{mod_name}.olean.tmp.{}.{}",
@@ -1888,6 +2268,18 @@ fn ensure_call_link_oleans(
                 Some(format!("{}\n{}", out.stdout, out.stderr)),
             ));
         }
+        let compiled_bytes = fs::read(&tmp_olean).map_err(|e| {
+            let _ = fs::remove_file(&tmp_olean);
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed reading compiled `{mod_name}.olean`: {e}"),
+            )
+        })?;
+        let actual_hash = blake3::hash(&compiled_bytes).to_hex().to_string();
+        if let Err(err) = check_pinned_olean_expectations(mod_name, &actual_hash, trust) {
+            let _ = fs::remove_file(&tmp_olean);
+            return Err(err);
+        }
         fs::rename(&tmp_olean, &olean_path).map_err(|e| {
             let _ = fs::remove_file(&tmp_olean);
             PccElfError::new(
@@ -1895,7 +2287,42 @@ fn ensure_call_link_oleans(
                 format!("failed moving `{mod_name}.olean` into place: {e}"),
             )
         })?;
+        modules.insert(mod_name.to_string(), actual_hash);
     }
+
+    let manifest_blake3 =
+        compute_base_oleans_manifest_blake3(semantics_blake3, lean_binary_sha256, &modules);
+    let manifest = BaseOleansManifest {
+        schema: BASE_OLEANS_MANIFEST_SCHEMA.to_string(),
+        semantics_blake3: semantics_blake3.to_string(),
+        lean_binary_sha256: lean_binary_sha256.to_string(),
+        modules,
+        manifest_blake3,
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed serializing base olean manifest: {e}"),
+        )
+    })?;
+    let tmp_manifest = olean_dir.join(format!(
+        ".{BASE_OLEANS_MANIFEST_FILENAME}.tmp.{}.{}",
+        std::process::id(),
+        LINKED_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&tmp_manifest, format!("{manifest_json}\n")).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed writing base olean manifest tmp: {e}"),
+        )
+    })?;
+    fs::rename(&tmp_manifest, &manifest_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_manifest);
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed renaming base olean manifest into place: {e}"),
+        )
+    })?;
 
     Ok(olean_dir)
 }
@@ -2088,8 +2515,8 @@ fn inspect_export_closure(
     Ok((format_version, exported_bytes, export_blake3, ordered))
 }
 
-/// Run `leanexport` + `nanoda_bin` under **strict 8 MB stack (`stack_size_bytes: 8_388_608`)**
-/// and `unpermitted_axiom_hard_error: true`!
+/// Run `leanchecker-paranoid --fresh` AND `leanexport` + `nanoda_bin` under **strict 8 MB stack
+/// (`stack_size_bytes: 8_388_608`)** and `unpermitted_axiom_hard_error: true`!
 fn run_independent_nanoda_strict_8mb(
     lean_bin: &Path,
     olean_paths: &[&Path],
@@ -2100,6 +2527,39 @@ fn run_independent_nanoda_strict_8mb(
     trust: &LeanTrustOptions,
 ) -> Result<LinkedNanodaReport, PccElfError> {
     let ind_tools = resolve_and_verify_independent_kernel_tools(lean_bin, trust)?;
+
+    let ind_timeout = timeout_ms.max(LINKED_INDEPENDENT_KERNEL_TIMEOUT_MS);
+
+    // Step 1: Run pinned `leanchecker-paranoid --fresh --verbose <mod_name>` (matching pcc_mem.rs & AGENTS.md §5.1).
+    let mut lc_cmd = Command::new(&ind_tools.leanchecker_paranoid_bin);
+    lc_cmd.args(["--fresh", "--verbose", mod_name]);
+    apply_scrubbed_lean_env_with_paths(
+        &mut lc_cmd,
+        lean_bin,
+        &sandbox.cwd,
+        &sandbox.home,
+        &sandbox.tmp,
+        olean_paths,
+    );
+    let lc_out = run_cmd_timeout(lc_cmd, ind_timeout, "leanchecker-paranoid --fresh")?;
+    let leanchecker_paranoid_ms = lc_out.elapsed_ms;
+    let lc_combined = format!("{}\n{}", lc_out.stdout, lc_out.stderr);
+    let expected_lc_sentinel = format!("replaying {mod_name} with --fresh");
+    if !lc_out.success
+        || lc_out.exit_code != Some(0)
+        || !lc_out.stdout.contains(&expected_lc_sentinel)
+    {
+        return Err(PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            format!(
+                "pinned `leanchecker-paranoid --fresh` rejected `{mod_name}` (exit {:?})",
+                lc_out.exit_code
+            ),
+        )
+        .with_lean_details(leanchecker_paranoid_ms, Vec::new(), Some(lc_combined)));
+    }
+
+    // Step 2: Run pinned `leanexport <mod_name> -- <theorem_name>` -> `nanoda_bin` (strict 8 MB stack).
     let export_path = sandbox.root.join(format!("{mod_name}.export.ndjson"));
 
     let mut exp_cmd = Command::new(&ind_tools.leanexport_bin);
@@ -2188,6 +2648,9 @@ fn run_independent_nanoda_strict_8mb(
         nanoda_ms: nan_out.elapsed_ms,
         nanoda_declarations_checked: checked,
         nanoda_stack_size_bytes: NANODA_STRICT_STACK_BYTES,
+        leanchecker_paranoid_passed: true,
+        leanchecker_paranoid_ms,
+        leanchecker_paranoid_sha256: ind_tools.leanchecker_paranoid_sha256,
         leanexport_ms: exp_out.elapsed_ms,
         exported_bytes,
         export_blake3,
@@ -2221,11 +2684,13 @@ pub fn run_verify_linked_pcc_with_profile(
     args: &VerifyLinkedPccArgs,
     target_profile: TargetIsaProfile,
 ) -> Result<VerifyLinkedPccReceipt, PccElfError> {
-    // Step 1: Compute semantics closure BLAKE3, load trusted callee store (7 built-in leaf
+    // Step 1: Compute semantics closure BLAKE3, enforce compiled-in `PINNED_CALL_LINK_SEMANTICS_BLAKE3`
+    // fail-closed (`E_PCC_SEMANTICS_PIN_MISMATCH`), load trusted callee store (7 built-in leaf
     // kernels + any certified callers), and verify EVERY imported certified caller's `.olean`
     // digest + cryptographic binding `(ssa_blake3, text_blake3, contract_digest,
     // semantics_closure_blake3)` BEFORE any `.olean` directory ever enters `LEAN_PATH`!
     let semantics_blake3 = compute_call_link_semantics_blake3(&args.proof_dir)?;
+    let semantics_pinned = verify_call_link_semantics_pin(&semantics_blake3, &args.trust)?;
     let mut registry = CalleeRegistry::with_builtin_and_store(args.callee_store.as_deref())
         .map_err(|e| PccElfError::new(e.code, e.message))?;
 
@@ -2327,15 +2792,17 @@ pub fn run_verify_linked_pcc_with_profile(
     let stmt_blake3 = blake3_domain(PCC_LINKED_STMT_DOMAIN, lean_stmt.as_bytes());
     debug_assert_eq!(static_stack_bound_bytes, expected_stack);
 
-    // Step 6: Verify SHA-256-pinned Lean 4.35 toolchain & compile `X86_64CallLinkSem` `.olean`s.
+    // Step 6: Verify SHA-256-pinned Lean 4.35 toolchain & compile/authenticate `X86_64CallLinkSem` `.olean`s.
     let verified_tc = resolve_and_verify_lean_toolchain(&args.lean_bin, &args.trust)?;
     let sandbox = LinkedSandbox::create("verify")?;
     let base_olean_dir = ensure_call_link_oleans(
         &args.proof_dir,
         &verified_tc.lean_bin,
+        &verified_tc.lean_binary_sha256,
         &semantics_blake3,
         args.olean_dir.as_deref(),
         &sandbox,
+        &args.trust,
     )?;
 
     // Write consumer-generated Lean module into isolated sandbox `cwd` (required by `lean -o`).
@@ -2464,7 +2931,7 @@ pub fn run_verify_linked_pcc_with_profile(
             text_blake3: linked_text_blake3.clone(),
             arity: parsed.params.len(),
             static_stack_bytes: static_stack_bound_bytes,
-            memory_effect: CalleeMemoryEffect::ReadOnly,
+            memory_effect: derive_caller_memory_effect(&parsed, &registry),
             precond_summary: format!("EntryExtentPre(depth={})", parsed.depth),
             isa_required: parsed
                 .callees
@@ -2493,14 +2960,18 @@ pub fn run_verify_linked_pcc_with_profile(
         registered_lean_module = Some(mod_name);
     }
 
+    let trust_model = compute_linked_trust_model(
+        args.independent_kernel,
+        semantics_pinned,
+        args.trust.allow_unpinned_semantics,
+        args.trust.allow_unpinned_lean,
+    );
+
     Ok(VerifyLinkedPccReceipt {
         schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
         status: "verified".to_string(),
         verified: true,
-        trust_model: format!(
-            "consumer-owned-statement-binder + loader-view-PT_LOAD + pure-Lean-4.35 + nanoda-8MB + verified-late-binding ({})",
-            target_profile.as_str()
-        ),
+        trust_model,
         fn_name: parsed.fn_name,
         depth: parsed.depth,
         ssa_blake3: parsed.canonical_ssa_blake3,
@@ -2982,5 +3453,355 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
         )
         .expect_err("must reject stack overflow over contract max");
         assert_eq!(err_stk.code, "E_PCC_CONTRACT_STACK_EXCEEDED");
+    }
+
+    #[test]
+    fn pinned_call_link_semantics_blake3_matches_head_and_rejects_mismatch_fail_closed() {
+        let proof_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../verification/gpu-lower/proofs");
+        let computed = compute_call_link_semantics_blake3(&proof_dir)
+            .expect("compute call-link semantics closure");
+        assert_eq!(
+            computed, PINNED_CALL_LINK_SEMANTICS_BLAKE3,
+            "PINNED_CALL_LINK_SEMANTICS_BLAKE3 must match HEAD verification/gpu-lower/proofs/"
+        );
+
+        // Positive: pinned hash passes under strict default trust options.
+        let strict = LeanTrustOptions::default();
+        assert!(verify_call_link_semantics_pin(&computed, &strict).expect("pinned passes"));
+
+        // Negative: tampered/mismatched semantics hash rejected fail-closed with E_PCC_SEMANTICS_PIN_MISMATCH!
+        let fake_sem = blake3::hash(b"tampered-lean-semantics").to_hex().to_string();
+        let err = verify_call_link_semantics_pin(&fake_sem, &strict)
+            .expect_err("must reject unpinned/mismatched semantics closure");
+        assert_eq!(err.code, "E_PCC_SEMANTICS_PIN_MISMATCH");
+
+        // Explicit opt-in `--allow-unpinned-semantics` permits dev run and marks trust_model="unpinned-dev"!
+        let dev_opt = LeanTrustOptions {
+            allow_unpinned_semantics: true,
+            ..LeanTrustOptions::default()
+        };
+        let pinned = verify_call_link_semantics_pin(&fake_sem, &dev_opt)
+            .expect("explicit --allow-unpinned-semantics opts into dev mode");
+        assert!(!pinned);
+        assert_eq!(
+            compute_linked_trust_model(true, pinned, dev_opt.allow_unpinned_semantics, false),
+            "unpinned-dev"
+        );
+    }
+
+    #[test]
+    fn trust_model_is_honest_across_lean_only_independent_and_unpinned_dev() {
+        assert_eq!(
+            compute_linked_trust_model(false, true, false, false),
+            "lean4.35-only"
+        );
+        assert!(
+            !compute_linked_trust_model(false, true, false, false).contains("nanoda"),
+            "lean4.35-only trust_model MUST NEVER claim nanoda!"
+        );
+        assert_eq!(
+            compute_linked_trust_model(true, true, false, false),
+            "lean4.35+nanoda-8MB+leanchecker-paranoid"
+        );
+        assert_eq!(
+            compute_linked_trust_model(true, false, true, false),
+            "unpinned-dev"
+        );
+        assert_eq!(
+            compute_linked_trust_model(true, true, true, false),
+            "unpinned-dev"
+        );
+        assert_eq!(
+            compute_linked_trust_model(true, true, false, true),
+            "unpinned-dev"
+        );
+    }
+
+    #[test]
+    fn base_olean_cache_rejects_bare_tampered_stale_source_and_unpinned_oleans() {
+        let sandbox = LinkedSandbox::create("base_olean_manifest_test").expect("sandbox");
+        let olean_dir = sandbox.cwd.join("oleans");
+        fs::create_dir_all(&olean_dir).expect("mkdir oleans");
+        let proof_dir = sandbox.cwd.join("proofs");
+        fs::create_dir_all(&proof_dir).expect("mkdir proofs");
+
+        // Synthesize a fake proof_dir with all CALL_LINK_LEAN_MODULES source files.
+        for &m in CALL_LINK_LEAN_MODULES {
+            fs::write(proof_dir.join(format!("{m}.lean")), format!("-- {m} v1\n"))
+                .expect("write lean src");
+        }
+        let sem_v1 = compute_call_link_semantics_blake3(&proof_dir).expect("sem v1");
+        let lean_sha = blake3::hash(b"lean-4.35-binary-digest").to_hex().to_string();
+
+        // 1. Bare `.olean` without `base-oleans-manifest.json` -> E_PCC_OLEAN_CACHE_TAMPERED!
+        fs::write(olean_dir.join("NobleMemSem.olean"), b"BARE_FORGED_OLEAN")
+            .expect("write bare olean");
+        let err_bare = ensure_call_link_oleans(
+            &proof_dir,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v1,
+            Some(&olean_dir),
+            &sandbox,
+            &LeanTrustOptions::default(),
+        )
+        .expect_err("must reject bare unmanifested .olean");
+        assert_eq!(err_bare.code, "E_PCC_OLEAN_CACHE_TAMPERED");
+
+        // 2. Populate valid manifested `.olean` set -> verify_base_oleans_manifest & ensure_call_link_oleans PASS!
+        let mut modules = BTreeMap::new();
+        for &m in CALL_LINK_LEAN_MODULES {
+            let payload = format!("VALID_OLEAN_{m}_V1");
+            let p = olean_dir.join(format!("{m}.olean"));
+            fs::write(&p, payload.as_bytes()).expect("write olean");
+            modules.insert(
+                m.to_string(),
+                blake3::hash(payload.as_bytes()).to_hex().to_string(),
+            );
+        }
+        let manifest_blake3 = compute_base_oleans_manifest_blake3(&sem_v1, &lean_sha, &modules);
+        let manifest = BaseOleansManifest {
+            schema: BASE_OLEANS_MANIFEST_SCHEMA.to_string(),
+            semantics_blake3: sem_v1.clone(),
+            lean_binary_sha256: lean_sha.clone(),
+            modules: modules.clone(),
+            manifest_blake3,
+        };
+        fs::write(
+            olean_dir.join(BASE_OLEANS_MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .expect("write manifest");
+
+        let hit_dir = ensure_call_link_oleans(
+            &proof_dir,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v1,
+            Some(&olean_dir),
+            &sandbox,
+            &LeanTrustOptions::default(),
+        )
+        .expect("authentic manifested olean cache hits");
+        assert_eq!(hit_dir, olean_dir);
+
+        // 3. Mutate ONE `.lean` source file under the warm `--olean-dir` -> semantics_blake3 changes ->
+        //    ensure_call_link_oleans MUST reject stale `.olean` fail-closed (NEVER import stale `.olean`)!
+        fs::write(
+            proof_dir.join("X86_64CallLinkSem.lean"),
+            "-- X86_64CallLinkSem MUTATED v2\n",
+        )
+        .expect("mutate lean src");
+        let sem_v2 = compute_call_link_semantics_blake3(&proof_dir).expect("sem v2");
+        assert_ne!(sem_v1, sem_v2);
+        let err_stale = ensure_call_link_oleans(
+            &proof_dir,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v2,
+            Some(&olean_dir),
+            &sandbox,
+            &LeanTrustOptions::default(),
+        )
+        .expect_err("must reject stale warm --olean-dir after .lean source mutation");
+        assert_eq!(err_stale.code, "E_PCC_OLEAN_CACHE_TAMPERED");
+
+        // 4. Enforce `require_pinned_oleans` and `expected_olean_blake3` fail-closed!
+        let req_pins_no_table = LeanTrustOptions {
+            require_pinned_oleans: true,
+            ..LeanTrustOptions::default()
+        };
+        let err_unauth = ensure_call_link_oleans(
+            &proof_dir,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v1,
+            Some(&olean_dir),
+            &sandbox,
+            &req_pins_no_table,
+        )
+        .expect_err("require_pinned_oleans without table must reject");
+        assert_eq!(err_unauth.code, "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED");
+
+        let mut wrong_pins = modules.clone();
+        wrong_pins.insert(
+            "X86_64CallLinkSem".to_string(),
+            blake3::hash(b"wrong-pin").to_hex().to_string(),
+        );
+        let err_pin_mismatch = ensure_call_link_oleans(
+            &proof_dir,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v1,
+            Some(&olean_dir),
+            &sandbox,
+            &LeanTrustOptions {
+                expected_olean_blake3: wrong_pins,
+                require_pinned_oleans: true,
+                ..LeanTrustOptions::default()
+            },
+        )
+        .expect_err("mismatched expected_olean_blake3 must reject");
+        assert_eq!(err_pin_mismatch.code, "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED");
+
+        // Matching expected_olean_blake3 passes!
+        ensure_call_link_oleans(
+            &proof_dir,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v1,
+            Some(&olean_dir),
+            &sandbox,
+            &LeanTrustOptions {
+                expected_olean_blake3: modules,
+                require_pinned_oleans: true,
+                ..LeanTrustOptions::default()
+            },
+        )
+        .expect("exact pinned oleans pass");
+
+        // 5. Tamper 1 byte of a cached `.olean` -> E_PCC_OLEAN_CACHE_TAMPERED!
+        fs::write(
+            olean_dir.join("X86_64CallLinkSem.olean"),
+            b"TAMPERED_OLEAN_BYTES",
+        )
+        .expect("tamper olean");
+        let err_tamper = ensure_call_link_oleans(
+            &proof_dir,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v1,
+            Some(&olean_dir),
+            &sandbox,
+            &LeanTrustOptions::default(),
+        )
+        .expect_err("must reject tampered olean bytes");
+        assert_eq!(err_tamper.code, "E_PCC_OLEAN_CACHE_TAMPERED");
+    }
+
+    #[test]
+    fn lifted_caller_derives_transitive_memory_effect_and_digest_binds_isa_and_memory_effect() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let bcs_hash = noble_ssa::nssa_call_ir::BYTE_CLASS_SCANNER_CONTRACT_BLAKE3;
+        let src = format!(
+            "@pre readable_slice 0 2 1048576\n\
+             @pre writable_const 1 8\n\
+             fn scan_wire(buf.u8 %buf, buf %out_stats, %n: i64) -> i64 {{\n\
+               %cnt = call @contract#{} (%buf, %out_stats, %n)\n\
+               ret %cnt\n\
+             }}\n",
+            bcs_hash
+        );
+        let mut overrides = BTreeMap::new();
+        overrides.insert(bcs_hash.to_string(), "k1_avx2_lut".to_string());
+        let parsed = parse_nssa_call_fn_with_contract_impls(&src, &reg, &overrides).expect("parse");
+
+        // 1. Transitive memory_effect MUST be WritesOutStatsU64 (NOT hardcoded ReadOnly!).
+        let derived_effect = derive_caller_memory_effect(&parsed, &reg);
+        assert_eq!(derived_effect, CalleeMemoryEffect::WritesOutStatsU64);
+
+        let text_bytes = vec![0x90u8; 64];
+        let raw_text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
+        let text_blake3 = hash_pcc_text_bytes(&text_bytes);
+        let mod_name = format!("NoblePccLinked_{}", &raw_text_blake3[..16]);
+        let semantics_blake3 = PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string();
+
+        let sandbox = LinkedSandbox::create("isa_mem_effect_digest_test").expect("sandbox");
+        let olean_path = sandbox.cwd.join(format!("{mod_name}.olean"));
+        let olean_bytes = b"VALID_SCAN_WIRE_OLEAN";
+        fs::write(&olean_path, olean_bytes).expect("write olean");
+        let olean_hash = blake3::hash(olean_bytes).to_hex().to_string();
+
+        let mut rec = CalleeRecord {
+            origin: CalleeOrigin::CertifiedCaller {
+                depth: parsed.depth,
+                lean_module: mod_name.clone(),
+                lean_linked_callee_fn: format!("{mod_name}_as_linked_callee"),
+                lean_frame_theorem: format!("{mod_name}_lifted_frame_preserving"),
+                olean_dir: Some(sandbox.cwd.display().to_string()),
+                olean_blake3: Some(olean_hash.clone()),
+                parsed_fn: Box::new(parsed.clone()),
+            },
+            canonical_name: parsed.fn_name.clone(),
+            depth: parsed.depth,
+            ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            raw_text_blake3: raw_text_blake3.clone(),
+            lean_contract_ident: format!("{mod_name}.{mod_name}_as_linked_callee"),
+            lean_theorem: format!("{mod_name}.{mod_name}_linked_binary_sound"),
+            canonical_ssa_source: src,
+            text_bytes,
+            text_hex: bytes_to_hex(&[0x90u8; 64]),
+            text_blake3,
+            arity: parsed.params.len(),
+            static_stack_bytes: 8 + parsed.prog.frame_bytes + 16,
+            memory_effect: derived_effect,
+            precond_summary: format!("EntryExtentPre(depth={})", parsed.depth),
+            isa_required: IsaRequirement::Avx2YmmXcr0,
+        };
+        let digest_orig = compute_callee_contract_digest(&rec).expect("digest orig");
+        let binding =
+            write_callee_olean_binding(&sandbox.cwd, &rec, &olean_hash, &semantics_blake3)
+                .expect("write binding");
+        rec.precond_summary = format!(
+            "EntryExtentPre(depth={};binding={})",
+            parsed.depth, binding.binding_blake3
+        );
+        verify_certified_callee_olean_binding(&rec, &semantics_blake3)
+            .expect("authentic record passes");
+
+        // 2. Downgrading `isa_required` changes contract digest AND fails closed!
+        let mut rec_bad_isa = rec.clone();
+        rec_bad_isa.isa_required = IsaRequirement::BaselineX86_64;
+        let digest_bad_isa = compute_callee_contract_digest(&rec_bad_isa).expect("digest bad isa");
+        assert_ne!(
+            digest_orig, digest_bad_isa,
+            "compute_callee_contract_digest MUST bind isa_required"
+        );
+        let err_isa = verify_certified_callee_olean_binding(&rec_bad_isa, &semantics_blake3)
+            .expect_err("tampered isa_required must fail closed");
+        assert_eq!(err_isa.code, "E_PCC_LINKED_OLEAN_HASH_MISMATCH");
+
+        // 3. Downgrading `memory_effect` to ReadOnly changes contract digest AND fails closed!
+        let mut rec_bad_mem = rec.clone();
+        rec_bad_mem.memory_effect = CalleeMemoryEffect::ReadOnly;
+        let digest_bad_mem = compute_callee_contract_digest(&rec_bad_mem).expect("digest bad mem");
+        assert_ne!(
+            digest_orig, digest_bad_mem,
+            "compute_callee_contract_digest MUST bind memory_effect"
+        );
+        let err_mem = verify_certified_callee_olean_binding(&rec_bad_mem, &semantics_blake3)
+            .expect_err("tampered memory_effect must fail closed");
+        assert_eq!(err_mem.code, "E_PCC_LINKED_OLEAN_HASH_MISMATCH");
+    }
+
+    #[test]
+    fn noble_ssa_source_tree_contains_zero_command_new_or_clang_invocations() {
+        let ssa_src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../noble-ssa/src");
+        let mut checked = 0usize;
+        for entry in fs::read_dir(&ssa_src_dir).expect("read crates/noble-ssa/src") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            let src = fs::read_to_string(&path).expect("read noble-ssa .rs");
+            assert!(
+                !src.contains("Command::new"),
+                "TCB VIOLATION: `{}` contains `Command::new`!",
+                path.display()
+            );
+            assert!(
+                !src.contains("std::process::Command"),
+                "TCB VIOLATION: `{}` imports `std::process::Command`!",
+                path.display()
+            );
+            assert!(
+                !src.contains("clang-wrapper") && !src.contains("NOBLE_CLANG_BIN"),
+                "TCB VIOLATION: `{}` contains clang invocation config!",
+                path.display()
+            );
+            checked += 1;
+        }
+        assert!(checked >= 5, "expected to audit >= 5 noble-ssa source files");
     }
 }

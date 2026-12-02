@@ -19,7 +19,10 @@ use crate::pcc_mem::{
     ProveMemBtvArgs, VerifyMemPccArgs, DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS, DEFAULT_MEM_FUEL,
     DEFAULT_MEM_LEAN_TIMEOUT_MS, DEFAULT_MEM_UNROLL,
 };
-use crate::pcc_report::{run_check_coverage_gate, run_coverage_report, CoverageReportArgs};
+use crate::pcc_report::{
+    run_check_coverage_gate_with_options, run_coverage_report, CoverageGateOptions,
+    CoverageReportArgs,
+};
 use crate::refinement_store::{
     parse_u64_dec_or_hex, resolve_and_check_call, run_propagate_hash, run_register_refinement,
     run_resolve_pinned, ProofScope, PropagateHashArgs, RegisterRefinementArgs,
@@ -59,6 +62,7 @@ pub fn parse_lean_trust_options(args: &[String]) -> Result<LeanTrustOptions, Pcc
     let expected_lean_sha256 = cli_arg_val(args, "--expected-lean-sha256");
     let expected_libleanshared_sha256 = cli_arg_val(args, "--expected-libleanshared-sha256");
     let allow_unpinned_lean = cli_has_flag(args, "--allow-unpinned-lean");
+    let allow_unpinned_semantics = cli_has_flag(args, "--allow-unpinned-semantics");
     let expected_source_closure = cli_arg_val(args, "--expected-source-closure");
     let expected_olean_blake3 = match cli_arg_val(args, "--expected-olean-blake3") {
         Some(raw) => parse_expected_olean_blake3_csv(&raw)?,
@@ -69,6 +73,7 @@ pub fn parse_lean_trust_options(args: &[String]) -> Result<LeanTrustOptions, Pcc
         expected_lean_sha256,
         expected_libleanshared_sha256,
         allow_unpinned_lean,
+        allow_unpinned_semantics,
         expected_source_closure,
         expected_olean_blake3,
         require_pinned_oleans,
@@ -1110,10 +1115,12 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
                 );
                 std::process::exit(2);
             }
+            let require_independent_kernel = cli_has_flag(rest, "--require-independent-kernel");
             let cargs = CoverageReportArgs {
                 elf_path,
                 receipt_paths,
                 out_path,
+                require_independent_kernel,
             };
             match run_coverage_report(&cargs) {
                 Ok(report) => {
@@ -1158,7 +1165,43 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
                     std::process::exit(2);
                 }
             };
-            match run_check_coverage_gate(&current_path, &baseline_path) {
+            let require_verified_slots = if cli_has_flag(rest, "--require-verified-slots") {
+                match cli_arg_val(rest, "--require-verified-slots")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    Some(v) => Some(v),
+                    None => {
+                        println!(
+                            "{}",
+                            serde_json::json!({"status":"error","passed":false,"error_code":"E_USAGE","error":"check-coverage-gate --require-verified-slots requires <usize>"})
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                None
+            };
+            let min_verified_exec_bytes = if cli_has_flag(rest, "--min-verified-exec-bytes") {
+                match cli_arg_val(rest, "--min-verified-exec-bytes")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    Some(v) => Some(v),
+                    None => {
+                        println!(
+                            "{}",
+                            serde_json::json!({"status":"error","passed":false,"error_code":"E_USAGE","error":"check-coverage-gate --min-verified-exec-bytes requires <u64>"})
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                None
+            };
+            let gate_opts = CoverageGateOptions {
+                require_verified_slots,
+                min_verified_exec_bytes,
+            };
+            match run_check_coverage_gate_with_options(&current_path, &baseline_path, &gate_opts) {
                 Ok(report) => {
                     println!(
                         "{}",

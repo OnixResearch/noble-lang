@@ -950,6 +950,11 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
     if stripped_noalias {
         preconditions.push("--noble-affine-noalias-disjoint".to_string());
     }
+    validate_proof_scope_against_unroll_preconditions(
+        &args.fn_name,
+        &preconditions,
+        args.proof_scope.as_ref(),
+    )?;
 
     let proof_payload = json!({
         "prover": DEFAULT_PROVER,
@@ -1092,10 +1097,115 @@ fn check_record_preconditions(rec: &RefinementRecord) -> Result<(), RefinementEr
     Ok(())
 }
 
+fn extract_bounded_unroll_limit(preconditions: &[String]) -> Result<Option<u64>, RefinementError> {
+    let mut min_bound: Option<u64> = None;
+    for pre in preconditions {
+        for prefix in ["--src-unroll=", "--tgt-unroll="] {
+            if let Some(raw_u) = pre.strip_prefix(prefix) {
+                let u = raw_u.parse::<u64>().map_err(|_| {
+                    RefinementError::new(
+                        "E_PRECONDITION_MISMATCH",
+                        format!("malformed unroll precondition `{pre}`"),
+                    )
+                })?;
+                min_bound = Some(min_bound.map_or(u, |cur| cur.min(u)));
+            }
+        }
+    }
+    Ok(min_bound)
+}
+
+/// Fail closed if a record or registration claims a `proof_scope` wider than an actual
+/// bounded `--src-unroll=<U>` / `--tgt-unroll=<U>` check.
+fn validate_proof_scope_against_unroll_preconditions(
+    fn_name: &str,
+    preconditions: &[String],
+    proof_scope: Option<&ProofScope>,
+) -> Result<Option<u64>, RefinementError> {
+    let unroll_bound = extract_bounded_unroll_limit(preconditions)?;
+    if let (Some(u), Some(scope)) = (unroll_bound, proof_scope) {
+        match scope {
+            ProofScope::Unbounded { .. } => {
+                return Err(RefinementError::new(
+                    "E_REFINEMENT_SCOPE_EXCEEDED",
+                    format!(
+                        "refinement for `{fn_name}` was checked under bounded unroll limit {u} and cannot claim ProofScope::Unbounded"
+                    ),
+                )
+                .with_details(json!({
+                    "fn_name": fn_name,
+                    "bounded_unroll_limit": u,
+                    "proof_scope": scope,
+                })));
+            }
+            ProofScope::LoopFree => {
+                return Err(RefinementError::new(
+                    "E_REFINEMENT_SCOPE_EXCEEDED",
+                    format!(
+                        "refinement for `{fn_name}` was checked under bounded unroll limit {u} and cannot claim ProofScope::LoopFree"
+                    ),
+                )
+                .with_details(json!({
+                    "fn_name": fn_name,
+                    "bounded_unroll_limit": u,
+                    "proof_scope": scope,
+                })));
+            }
+            ProofScope::Bounded { lengths } => {
+                if let Some(&excess) = lengths.iter().find(|&&l| l > u) {
+                    return Err(RefinementError::new(
+                        "E_REFINEMENT_SCOPE_EXCEEDED",
+                        format!(
+                            "refinement for `{fn_name}` claims bounded length {excess} exceeding actual unroll limit {u}"
+                        ),
+                    )
+                    .with_details(json!({
+                        "fn_name": fn_name,
+                        "bounded_unroll_limit": u,
+                        "excess_claimed_len": excess,
+                        "proof_scope": scope,
+                    })));
+                }
+            }
+        }
+    }
+    Ok(unroll_bound)
+}
+
 fn check_call_len_scope(rec: &RefinementRecord, call_len: Option<u64>) -> Result<(), RefinementError> {
+    // Always fail closed if `proof_scope` claims wider than an actual bounded unroll check!
+    let unroll_bound = validate_proof_scope_against_unroll_preconditions(
+        &rec.fn_name,
+        &rec.preconditions,
+        rec.proof_scope.as_ref(),
+    )?;
+
     let Some(n) = call_len else {
         return Ok(());
     };
+
+    // Enforce BOTH `proof_scope` AND any bounded unroll limit — never allow `proof_scope` to
+    // override or widen past an actual `--src-unroll=<U>` / `--tgt-unroll=<U>` check!
+    if let Some(u) = unroll_bound {
+        if n > u {
+            return Err(RefinementError::new(
+                "E_REFINEMENT_SCOPE_EXCEEDED",
+                format!(
+                    "call length {n} exceeds bounded unroll limit {u} for `{}` (re-prove without bounded unroll)",
+                    rec.fn_name
+                ),
+            )
+            .with_details(json!({
+                "fn_name": rec.fn_name,
+                "call_len": n,
+                "bounded_unroll_limit": u,
+                "proof_scope": rec.proof_scope,
+                "target_ref_hash": rec.target_ref_hash,
+                "impl_fast_hash": rec.impl_fast_hash,
+            })));
+        }
+    }
+
     if let Some(scope) = &rec.proof_scope {
         if !scope.admits_call_len(n) {
             return Err(RefinementError::new(
@@ -1116,41 +1226,16 @@ fn check_call_len_scope(rec: &RefinementRecord, call_len: Option<u64>) -> Result
                 "impl_fast_hash": rec.impl_fast_hash,
             })));
         }
-        return Ok(());
-    }
-    // Legacy record without explicit `proof_scope`: fail closed if bounded via `--src-unroll=<U>` and `n > U`.
-    for pre in &rec.preconditions {
-        if let Some(raw_u) = pre.strip_prefix("--src-unroll=") {
-            if let Ok(u) = raw_u.parse::<u64>() {
-                if n > u {
-                    return Err(RefinementError::new(
-                        "E_REFINEMENT_SCOPE_EXCEEDED",
-                        format!(
-                            "call length {n} exceeds legacy bounded unroll limit {u} for `{}` (re-prove with ProofScope::Unbounded)",
-                            rec.fn_name
-                        ),
-                    )
-                    .with_details(json!({
-                        "fn_name": rec.fn_name,
-                        "call_len": n,
-                        "legacy_unroll_bound": u,
-                        "target_ref_hash": rec.target_ref_hash,
-                        "impl_fast_hash": rec.impl_fast_hash,
-                    })));
-                }
-            }
-        }
     }
     Ok(())
 }
 
-/// Resolves a pinned verified implementation for `#H_ref` from `<STORE.json>`, enforcing:
-/// 1. Full store & per-record BLAKE3 integrity (`E_STORE_TAMPERED`)
-/// 2. Strict directional asymmetry `impl ⊑ ref` (`E_REFINEMENT_DIRECTION`)
-/// 3. Exact target triple + target CPU match (`E_TARGET_MISMATCH`)
-/// 4. Strict prover & precondition match (`E_PRECONDITION_MISMATCH`)
-pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementError> {
-    let store = load_and_verify_store(&args.store_path)?;
+/// Resolves a pinned verified implementation for `#H_ref` from an already-loaded, digest-verified
+/// in-memory `RefinementStore` snapshot (zero second disk read / zero TOCTOU!).
+fn resolve_pinned_in_store(
+    store: &RefinementStore,
+    args: &ResolvePinnedArgs,
+) -> Result<(Value, RefinementRecord), RefinementError> {
     let ref_q = normalize_hex_hash(&args.ref_hash, "ref-hash")?;
     let pin_q = match &args.pin {
         Some(p) => Some(normalize_hex_hash(p, "pin")?),
@@ -1256,7 +1341,7 @@ pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementE
             .as_ref()
             .map(ProofScope::format_relation_op)
             .unwrap_or_else(|| "⊑".to_string());
-        return Ok(json!({
+        let val = json!({
             "status": "ok",
             "verified": true,
             "pinned": true,
@@ -1275,7 +1360,8 @@ pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementE
             "call_len_checked_str": args.call_len.map(|n| n.to_string()),
             "scope_admitted": true,
             "record": rec,
-        }));
+        });
+        return Ok((val, rec.clone()));
     }
 
     // No explicit `--pin`: locate verified refinements targeting `ref_q`.
@@ -1351,7 +1437,7 @@ pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementE
         .as_ref()
         .map(ProofScope::format_relation_op)
         .unwrap_or_else(|| "⊑".to_string());
-    Ok(json!({
+    let val = json!({
         "status": "ok",
         "verified": true,
         "pinned": false,
@@ -1370,7 +1456,19 @@ pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementE
         "call_len_checked_str": args.call_len.map(|n| n.to_string()),
         "scope_admitted": true,
         "record": rec,
-    }))
+    });
+    Ok((val, rec.clone()))
+}
+
+/// Resolves a pinned verified implementation for `#H_ref` from `<STORE.json>`, enforcing:
+/// 1. Full store & per-record BLAKE3 integrity (`E_STORE_TAMPERED`)
+/// 2. Strict directional asymmetry `impl ⊑ ref` (`E_REFINEMENT_DIRECTION`)
+/// 3. Exact target triple + target CPU match (`E_TARGET_MISMATCH`)
+/// 4. Strict prover & precondition match (`E_PRECONDITION_MISMATCH`)
+pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementError> {
+    let store = load_and_verify_store(&args.store_path)?;
+    let (val, _) = resolve_pinned_in_store(&store, args)?;
+    Ok(val)
 }
 
 // ---------------------------------------------------------------------------
@@ -1441,26 +1539,22 @@ pub fn resolve_and_check_call(args: &ResolveAndCheckCallArgs) -> Result<Value, R
         }
     }
 
-    // Resolve the directed record via the exact same directionality/target/precondition logic,
-    // mapping any tamper error to `E_REFINEMENT_TAMPERED`.
-    let resolved_val = run_resolve_pinned(&ResolvePinnedArgs {
-        store_path: args.store_path.clone(),
-        ref_hash: args.target_hash.clone(),
-        pin: args.pin.clone(),
-        target_cpu: args.target_cpu.clone(),
-        target_triple: args.target_triple.clone(),
-        // Precondition 2: Exact u64 length scope (`E_REFINEMENT_SCOPE_EXCEEDED`)
-        call_len: Some(args.rdx_len),
-    })
+    // Resolve the directed record directly from the already-loaded, digest-verified in-memory
+    // `store` snapshot (eliminating TOCTOU double-read from disk!), mapping any tamper error to
+    // `E_REFINEMENT_TAMPERED`.
+    let (_resolved_val, rec) = resolve_pinned_in_store(
+        &store,
+        &ResolvePinnedArgs {
+            store_path: args.store_path.clone(),
+            ref_hash: args.target_hash.clone(),
+            pin: args.pin.clone(),
+            target_cpu: args.target_cpu.clone(),
+            target_triple: args.target_triple.clone(),
+            // Precondition 2: Exact u64 length scope (`E_REFINEMENT_SCOPE_EXCEEDED`)
+            call_len: Some(args.rdx_len),
+        },
+    )
     .map_err(map_store_tamper_to_refinement_tampered)?;
-
-    let rec: RefinementRecord = serde_json::from_value(resolved_val["record"].clone())
-        .map_err(|e| {
-            RefinementError::new(
-                "E_REFINEMENT_TAMPERED",
-                format!("failed decoding resolved refinement record: {e}"),
-            )
-        })?;
 
     if let Some(exp_stmt) = &args.expected_stmt_blake3 {
         let norm = normalize_hex_hash(exp_stmt, "expected-stmt-blake3")?;
@@ -2525,5 +2619,104 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
         })
         .unwrap_err();
         assert_eq!(err_tamper.code, "E_REFINEMENT_TAMPERED");
+    }
+
+    #[test]
+    fn bounded_unroll_precondition_cannot_be_widened_by_proof_scope_and_in_memory_snapshot_has_no_toctou() {
+        let tmp = TempDirGuard::new("noble_ref_unroll_toctou").unwrap();
+        let h_ref = "c1".repeat(32);
+        let h_fast = "d2".repeat(32);
+
+        // 1. A record checked under `--src-unroll=16` claiming `ProofScope::Unbounded` MUST fail closed!
+        let mut rec_widened = sample_record(&h_ref, &h_fast, "native");
+        rec_widened.preconditions.push("--src-unroll=16".to_string());
+        rec_widened.preconditions.push("--tgt-unroll=16".to_string());
+        rec_widened.proof_scope = Some(ProofScope::default_unbounded());
+        rec_widened.record_blake3 = compute_record_blake3(&rec_widened);
+        let widened_store = write_sample_store(&tmp.path, vec![rec_widened]);
+
+        let err_widened = run_resolve_pinned(&ResolvePinnedArgs {
+            store_path: widened_store.clone(),
+            ref_hash: h_ref.clone(),
+            pin: Some(h_fast.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            call_len: Some(4), // Even for n <= 16, widened ProofScope::Unbounded MUST fail closed!
+        })
+        .unwrap_err();
+        assert_eq!(err_widened.code, "E_REFINEMENT_SCOPE_EXCEEDED");
+
+        let err_widened_none = run_resolve_pinned(&ResolvePinnedArgs {
+            store_path: widened_store,
+            ref_hash: h_ref.clone(),
+            pin: Some(h_fast.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            call_len: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_widened_none.code, "E_REFINEMENT_SCOPE_EXCEEDED");
+
+        // 2. A record with `--src-unroll=16` and `ProofScope::Bounded { lengths: [4, 32] }` MUST fail closed!
+        let mut rec_excess_bounded = sample_record(&h_ref, &h_fast, "native");
+        rec_excess_bounded.preconditions.push("--src-unroll=16".to_string());
+        rec_excess_bounded.proof_scope = Some(ProofScope::Bounded {
+            lengths: vec![4, 32],
+        });
+        rec_excess_bounded.record_blake3 = compute_record_blake3(&rec_excess_bounded);
+        let excess_store = write_sample_store(&tmp.path, vec![rec_excess_bounded]);
+        let err_excess = run_resolve_pinned(&ResolvePinnedArgs {
+            store_path: excess_store,
+            ref_hash: h_ref.clone(),
+            pin: Some(h_fast.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            call_len: Some(4),
+        })
+        .unwrap_err();
+        assert_eq!(err_excess.code, "E_REFINEMENT_SCOPE_EXCEEDED");
+
+        // 3. A consistent bounded record (`--src-unroll=16` + `Bounded { [0, 4, 16] }`) admits 16 and rejects 17.
+        let mut rec_ok = sample_record(&h_ref, &h_fast, "native");
+        rec_ok.preconditions.push("--src-unroll=16".to_string());
+        rec_ok.preconditions.push("--tgt-unroll=16".to_string());
+        rec_ok.proof_scope = Some(ProofScope::Bounded {
+            lengths: vec![0, 4, 16],
+        });
+        rec_ok.record_blake3 = compute_record_blake3(&rec_ok);
+        let ok_store_path = write_sample_store(&tmp.path, vec![rec_ok]);
+        let loaded_store = load_and_verify_store(&ok_store_path).unwrap();
+
+        // Delete the file on disk after loading: `resolve_pinned_in_store` MUST resolve strictly
+        // from the in-memory verified snapshot without touching disk (zero TOCTOU)!
+        std::fs::remove_file(&ok_store_path).unwrap();
+        let (val_ok, resolved_rec) = resolve_pinned_in_store(
+            &loaded_store,
+            &ResolvePinnedArgs {
+                store_path: ok_store_path.clone(),
+                ref_hash: h_ref.clone(),
+                pin: Some(h_fast.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                call_len: Some(16),
+            },
+        )
+        .expect("in-memory snapshot resolves without re-reading deleted file");
+        assert_eq!(val_ok["verified"], true);
+        assert_eq!(resolved_rec.impl_fast_hash, h_fast);
+
+        let err_gt = resolve_pinned_in_store(
+            &loaded_store,
+            &ResolvePinnedArgs {
+                store_path: ok_store_path,
+                ref_hash: h_ref,
+                pin: Some(h_fast),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                call_len: Some(17),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_gt.code, "E_REFINEMENT_SCOPE_EXCEEDED");
     }
 }

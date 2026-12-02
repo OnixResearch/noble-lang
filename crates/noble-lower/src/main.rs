@@ -37,6 +37,7 @@ use noble_lower::lower_mlir::{emit_mlir, parse_mlir_scalar_to_egg_expr};
 use noble_lower::lower_mlx::{emit_mlx, parse_mlx_metal_to_egg_expr, parse_mlx_py_to_egg_expr};
 use noble_lower::lower_noble_native::{
     lower_noble_module_to_native_llvm, lower_noble_to_native_llvm_with_buffers, parse_noble_module,
+    run_build_nssa, BuildNssaArgs,
 };
 use noble_lower::lower_rwkv7_1b5::build_rwkv7_1b5_artifact;
 use noble_lower::lower_rwkv7_1b5_fast::build_rwkv7_1b5_fast_artifact;
@@ -49,7 +50,7 @@ use noble_lower::nssa_call_ir::{
     eval_scalar_call_fn, hex_to_bytes, parse_nssa_call_fn_with_contract_impls, CalleeRegistry,
 };
 use noble_lower::nssa_merkle::hash_nssa_source;
-use noble_lower::nssa_module::{lower_nssa_module_to_llvm, run_build_nssa, BuildNssaArgs};
+use noble_lower::nssa_module::lower_nssa_module_to_llvm;
 use noble_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
 use noble_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
