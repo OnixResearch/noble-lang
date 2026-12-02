@@ -1,0 +1,253 @@
+{
+  "milestone": "NSSA-2B",
+  "title": "Generic Consumer-Owned .nssa StoreWorld Dual-Kernel PCC, AMD Zen 5 PROT_NONE Silicon Fuzzing, O(N) Scaling, Fail-Closed Negative Controls & 3-Tier VirtIO Ownership",
+  "timestamp_utc": "2026-12-02T21:50:54.741Z",
+  "git_commit": "2b89cdcaa721e4659daf3b2b1a72354287e3448b",
+  "host": "aspen3",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "noble_lower_sha256": "79f6347a4a84452710bc5a9e0cd84e8d32c0acc5c3f95142a3f1c859e8a1cb9e",
+  "noble_pcc_sha256": "2958190146b4788c2273e00e8f309a80f60c4d168f1ccc18d06dd2ac3fe8009c",
+  "olean_files_in_proofs_dir": 0,
+  "unseen_generic_kernels": {
+    "resp_cmd_router": {
+      "ssa_path": "kernels/nssa2/resp_cmd_router.nssa",
+      "ssa_blake3": "4e57675ed42c35aa2b20fac550bc182915f6950bd8e3232c8023a8466e9856da",
+      "status": "verified",
+      "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+      "caller_len": 3984,
+      "linked_text_len": 3984,
+      "frame_bytes": 848,
+      "static_stack_bound_bytes": 856,
+      "linked_text_blake3": "3eeb90c9416a6f5f5bf1a64445569cca23e47c9c04e999e47657d2a9869da1a7",
+      "inclusive_resource_verified": true,
+      "entry_pre_nonvacuous_verified": true,
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "lean_ms": 9712,
+      "independent_kernel_recheck": {
+        "nanoda_passed": true,
+        "nanoda_ms": 8223,
+        "nanoda_decls": 5297,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanchecker_paranoid_passed": true,
+        "leanchecker_paranoid_ms": 276086
+      }
+    },
+    "counter_ring_tx": {
+      "ssa_path": "kernels/nssa2/counter_ring_tx.nssa",
+      "ssa_blake3": "e069a731575e57c15096c7a68c5307b7d8d5a219e395457ee922946dc699e57f",
+      "status": "verified",
+      "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+      "caller_len": 2863,
+      "linked_text_len": 3046,
+      "frame_bytes": 560,
+      "static_stack_bound_bytes": 576,
+      "linked_text_blake3": "d30ce3eee3efc601719937ec915dea7f9fe804258c301e3f08a5cc4c85964fcd",
+      "callees": [
+        {
+          "callee_idx": 0,
+          "name": "fnv1a_hash_u8",
+          "ssa_blake3": "8e0f023e72f46726fd3e153f74f383f6980c586b5ecddbaaa8544639d65de2fe",
+          "raw_text_blake3": "4aff7e77c88a4e9775a1dee5b0f42f2211a6bebdbf502f668df13ca25c708858",
+          "text_blake3": "7fbc66de9f69a261873c796289b198d13065a7e016d93b4c8f556eb6792ddf43",
+          "target_offset": 2864,
+          "byte_len": 47,
+          "arity": 2,
+          "static_stack_bytes": 0
+        },
+        {
+          "callee_idx": 1,
+          "name": "bytes_eq_avx512",
+          "ssa_blake3": "b5048a4b7185e806de500d9d063831b38520c495114d5f4e056c3fa243befd7d",
+          "raw_text_blake3": "1686a304de07f40a0ec2e736d7f3aeb2642c7791875d5e1671c5d4d89e23f8f8",
+          "text_blake3": "a23d4a786ad006b36f0a10b8927b3c52da07de4f93e41f075e8abdb592ac8d6f",
+          "target_offset": 2912,
+          "byte_len": 134,
+          "arity": 3,
+          "static_stack_bytes": 0
+        }
+      ],
+      "inclusive_resource_verified": true,
+      "entry_pre_nonvacuous_verified": true,
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "lean_ms": 4045,
+      "independent_kernel_recheck": {
+        "nanoda_passed": true,
+        "nanoda_ms": 8606,
+        "nanoda_decls": 6497,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanchecker_paranoid_passed": true,
+        "leanchecker_paranoid_ms": 303329
+      }
+    }
+  },
+  "zen5_prot_none_silicon_fuzz": {
+    "resp_cmd_router": {
+      "total_cases": 5686,
+      "hi_flush_cases": 2843,
+      "lo_flush_cases": 2843,
+      "ok_ping": 524,
+      "ok_get": 592,
+      "ok_set": 681,
+      "ok_del": 640,
+      "ok_info": 552,
+      "ok_shutdown": 542,
+      "need_more": 672,
+      "err_invalid": 1483,
+      "tail_untouched_checked": 5686,
+      "mismatches": 0,
+      "abi_clobbers": 0,
+      "sigsegv": 0,
+      "zen5_ns_per_tx": {
+        "ping_ns": 15.039,
+        "set_ns": 16.472,
+        "shutdown_ns": 15.36,
+        "err_ns": 11.689
+      }
+    },
+    "counter_ring_tx": {
+      "total_tx": 6088,
+      "hi_flush_tx": 3044,
+      "lo_flush_tx": 3044,
+      "inc_ok": 2226,
+      "read_hit": 1228,
+      "read_miss": 308,
+      "reset_hit": 761,
+      "reset_miss": 238,
+      "partial_need_more": 615,
+      "invalid_frame": 309,
+      "table_full": 403,
+      "rejected_invariance_checked": 1873,
+      "mismatches": 0,
+      "abi_clobbers": 0,
+      "sigsegv": 0,
+      "zen5_ns_per_tx": {
+        "inc_hit_k8_ns": 20.206,
+        "read_hit_k8_ns": 20.793,
+        "read_hit_k32_ns": 41.555,
+        "reject_invalid_ns": 4.271
+      }
+    },
+    "bench_iters_per_run": 200000,
+    "bench_runs": 3,
+    "sink_checksum": 107528380800000
+  },
+  "generic_nssa_3size_scaling": {
+    "rows": [
+      {
+        "label": "small_0_8kb",
+        "fn_name": "sw_scale_small",
+        "rounds": 3,
+        "caller_len": 862,
+        "linked_text_len": 862,
+        "lean_ms": 1097,
+        "nanoda_ms": 4981,
+        "nanoda_decls": 5297,
+        "paranoid_ms": 306375,
+        "status": "verified"
+      },
+      {
+        "label": "medium_2_5kb",
+        "fn_name": "sw_scale_medium",
+        "rounds": 13,
+        "caller_len": 2562,
+        "linked_text_len": 2562,
+        "lean_ms": 4097,
+        "nanoda_ms": 7746,
+        "nanoda_decls": 5297,
+        "paranoid_ms": 300012,
+        "status": "verified"
+      },
+      {
+        "label": "large_5_0kb",
+        "fn_name": "sw_scale_large",
+        "rounds": 28,
+        "caller_len": 5112,
+        "linked_text_len": 5112,
+        "lean_ms": 5041,
+        "nanoda_ms": 5261,
+        "nanoda_decls": 5297,
+        "paranoid_ms": 291601,
+        "status": "verified"
+      }
+    ],
+    "caller_byte_ratio_large_over_small": 5.93,
+    "nanoda_8mb_ratio_large_over_small": 1.056,
+    "linear_scaling_verified": true
+  },
+  "negative_controls": [
+    {
+      "id": "neg_a_1byte_text_tamper",
+      "rejected": true,
+      "error_code": "E_PCC_STORE_WORLD_VERIFICATION_FAILED"
+    },
+    {
+      "id": "neg_b_1byte_oob_read_mutation",
+      "rejected": true,
+      "error_code": "E_PCC_STORE_WORLD_VERIFICATION_FAILED"
+    },
+    {
+      "id": "neg_c_witness_tactic_smuggling",
+      "rejected": true,
+      "error_code": "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN"
+    },
+    {
+      "id": "neg_d_unsatisfiable_entry_pre_nonvacuous",
+      "rejected": true,
+      "error_code": "E_PCC_STORE_WORLD_VERIFICATION_FAILED",
+      "mechanism": "Lean sw_entry_pre_nonvacuous (checkSWEntryPreSat rfl failure on conflicting arg_bounds [10..20] ∩ [0..5])"
+    }
+  ],
+  "virtio_3tier_dual_kernel": {
+    "module": "X86_64VirtioDmaSem",
+    "sha256": "12d708356225e0915f7b69ddd8298b41179b9d5dec34daedda917cfbb4758fc4",
+    "lean_build_ms": 22433.1,
+    "theorems_audited": [
+      "X86_64VirtioDmaSem.virtio_rx_full_cycle_3tier_device_mem_isolated",
+      "X86_64VirtioDmaSem.echoXorPktProcessor3Tier_inhabited_nonvacuous",
+      "X86_64VirtioDmaSem.fnv1aReadOnlyPktProcessor3Tier",
+      "X86_64VirtioDmaSem.neg_forbidden_read_and_discard_refuted"
+    ],
+    "axioms_by_theorem": {
+      "X86_64VirtioDmaSem.virtio_rx_full_cycle_3tier_device_mem_isolated": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64VirtioDmaSem.echoXorPktProcessor3Tier_inhabited_nonvacuous": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64VirtioDmaSem.fnv1aReadOnlyPktProcessor3Tier": [
+        "propext",
+        "Quot.sound"
+      ],
+      "X86_64VirtioDmaSem.neg_forbidden_read_and_discard_refuted": [
+        "propext",
+        "Quot.sound"
+      ]
+    },
+    "axioms_union": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "permitted_axioms_only": true,
+    "leanexport_ms": 1823.7,
+    "export_bytes": 25288197,
+    "nanoda_8mb_passed": true,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_8mb_ms": 5790.6,
+    "leanchecker_paranoid_passed": true,
+    "leanchecker_paranoid_ms": 206032.3
+  },
+  "verdict": "PASS"
+}
