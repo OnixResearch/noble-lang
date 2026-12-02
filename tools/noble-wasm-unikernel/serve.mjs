@@ -130,6 +130,23 @@ export function startDevServer({ host = '127.0.0.1', port = 8088, rootDir = __di
         );
       }
 
+      // Allowlisted read-only route for canonical shared BLAKE3 module imported by `/nssa-to-wasm.mjs`
+      if (reqPath === '/noble-spec-dossier/blake3.mjs') {
+        const sharedB3 = path.resolve(resolvedRoot, '..', 'noble-spec-dossier', 'blake3.mjs');
+        if (!fs.existsSync(sharedB3)) {
+          return new Response('Not Found', { status: 404 });
+        }
+        const bytes = fs.readFileSync(sharedB3);
+        return new Response(bytes, {
+          status: 200,
+          headers: {
+            'Content-Type': MIME_TYPES['.mjs'],
+            'Content-Length': String(bytes.byteLength),
+            ...COMMON_HEADERS,
+          },
+        });
+      }
+
       if (reqPath.endsWith('/')) reqPath += 'index.html';
 
       // Strict path traversal guard
@@ -185,6 +202,7 @@ if (import.meta.main) {
         ['/unikernel.html', 'text/html'],
         ['/noble-vm.mjs', 'text/javascript'],
         ['/nssa-to-wasm.mjs', 'text/javascript'],
+        ['/noble-spec-dossier/blake3.mjs', 'text/javascript'],
         ['/protocols/resp.mjs', 'text/javascript'],
         ['/noble-kernels.wasm', 'application/wasm'],
         ['/noble-resp.wasm', 'application/wasm'],

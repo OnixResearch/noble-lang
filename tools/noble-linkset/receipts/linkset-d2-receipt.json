@@ -4,18 +4,24 @@
   "status": "PASS",
   "tests_passed": 7,
   "tests_total": 7,
-  "total_elapsed_ms": 330.31,
+  "total_elapsed_ms": 543.92,
+  "rust_d1_interop": {
+    "binary": "/home/brittonr/.cargo-target-fix4/release/noble-pcc",
+    "cli_invocations": 39,
+    "identical_blake3_matches": 20,
+    "unified_protocol_verified": true
+  },
   "results": {
-    "1. 100 Shuffled Registry Orders (Byte-Identical Determinism)": {
-      "elapsed_ms": 137.95,
+    "1. 100 Shuffled Registry Orders (Byte-Identical Determinism + Rust D1 Interop)": {
+      "elapsed_ms": 242.73,
       "shuffles": 100,
       "identical_hashes": 100,
       "identical_canonical_bytes": 100,
-      "linkset_blake3": "c20d6cd4293ed1dfe7476d16786ca1a4b23ad3644a252c9e57d3de1868ba2eef",
+      "linkset_blake3": "53c0f29c43cdf1878482d80404d9b85080e65269f9244140587390781642b687",
       "registry_root": "afd235000d2a766b0bb6ca4713f85bc1300c0afb6fa91564129c6056816dc570"
     },
     "2. Brute-Force Feasibility Oracle (80 Random AND-OR Instances)": {
-      "elapsed_ms": 173.28,
+      "elapsed_ms": 228.33,
       "instances_tested": 80,
       "agreements": 80,
       "sat_instances": 32,
@@ -24,8 +30,8 @@
       "false_unsat": 0,
       "invalid_manifests": 0
     },
-    "3. 4 KB RX Page Knapsack (Astra) & Set-Cover Family + NeedPin": {
-      "elapsed_ms": 3.78,
+    "3. 4 KB RX Page Knapsack (Astra) & Set-Cover Family + NeedPin + Rust D1 Interop": {
+      "elapsed_ms": 11.92,
       "knapsack_rx_bytes": 3072,
       "knapsack_distinct_rx_pages": 1,
       "knapsack_pruned_rx": 1,
@@ -34,35 +40,35 @@
       "pinned_matches_optimal_hash": true,
       "set_cover_distinct_rx_pages": 2
     },
-    "4. Stateful Coherence & Dictionary Incoherence Diamonds": {
-      "elapsed_ms": 2.96,
+    "4. Stateful Coherence & Dictionary Incoherence Diamonds + Rust D1 Interop": {
+      "elapsed_ms": 11.89,
       "meet_semilattice_selected_avx2_64": true,
       "meet_coherence_backtracks": 1,
-      "dict_incoherence_code": "E_LINKSET_COHERENCE_UNSAT",
+      "dict_incoherence_code": "E_LINKSET_REPR_MISMATCH",
       "dict_incoherence_reason": "dict_incoherence",
       "dict_conflict_chains_named": [
         "get_siphash",
         "insert_fnv1a"
       ],
-      "layout_mismatch_code": "E_LINKSET_COHERENCE_UNSAT",
+      "layout_mismatch_code": "E_LINKSET_REPR_MISMATCH",
       "layout_mismatch_reason": "repr_layout_mismatch",
       "independent_origins_passed": true,
-      "independent_origins_linkset_blake3": "f32c38a292d3aed0b6776da8966146c500085d7de654f0714b55bb6229413594"
+      "independent_origins_linkset_blake3": "6da9810a6e57e349b4174744b96bd00c61bae9e25caa1bb1934de26080686bb8"
     },
-    "5. Leaf Revocation & Zero Caller Proof Invalidation": {
-      "elapsed_ms": 2.71,
-      "epoch1_linkset_blake3": "185c8d66abf428ab37f8a5ce5136fe32a75ddf341c4f7ce56d229f5567e4d444",
-      "epoch2_linkset_blake3": "5dbb642032c9530b2cf4f875b658a91e6712e574681cc74e6f20d6a4f9c2e555",
+    "5. Leaf Revocation & Zero Caller Proof Invalidation + Rust D1 Interop": {
+      "elapsed_ms": 10.69,
+      "epoch1_linkset_blake3": "22ca1d050884dd58e61dd187bbbb59bed1eeeca267bd9636eb409e829feb3cc6",
+      "epoch2_linkset_blake3": "b30f12cc9e61708ef329d5bd563348a38716bb0c081eac965a06436c53f3b39a",
       "historical_hash_immutable": true,
       "old_lock_refusal_code": "E_LINKSET_REVOKED_CERT",
       "caller_reverifications": 0,
       "unrelated_component_hash_untouched": true
     },
-    "6. Polymorphic Recursion Guard & Multi-Fabric system_linkset": {
-      "elapsed_ms": 3.88,
+    "6. Polymorphic Recursion Guard & Multi-Fabric system_linkset + Rust D1 Interop": {
+      "elapsed_ms": 10.9,
       "poly_recursion_code": "E_LINKSET_EXPANSION_LIMIT",
       "cross_fabric_call_code": "E_LINKSET_CROSS_FABRIC_CALL",
-      "system_linkset_blake3": "c9b662b5437b2722d13ae1933a2db88c5b0f77eb0fde573bc73ed545085b0e23",
+      "system_linkset_blake3": "2003f34a79e5cf42522b9b20a3e2cee24ab7ba2718ed6e2f15fb83a8ab0aa216",
       "system_fabrics": [
         "wasm32",
         "x86_64",
@@ -71,10 +77,11 @@
       "wire_links_verified": 2,
       "wire_mismatch_rejected_code": "E_LINKSET_WIRE_PORT_MISMATCH"
     },
-    "7. All 15 D1 Negative Controls (Mutated + Recomputed Hash)": {
-      "elapsed_ms": 5.55,
-      "total_controls": 15,
-      "rejected_fail_closed": 15,
+    "7. All 16 D1 Negative Controls (Mutated + Recomputed Hash + Live Rust D1 Parity)": {
+      "elapsed_ms": 27.17,
+      "total_controls": 16,
+      "rejected_fail_closed": 16,
+      "rust_d1_parity_controls": 16,
       "raw_hash_tamper_rejected": "E_LINKSET_HASH_MISMATCH",
       "controls": [
         {
@@ -83,22 +90,25 @@
           "validator": "checkLocked",
           "expected_code": "E_LINKSET_CYCLE",
           "actual_code": "E_LINKSET_CYCLE",
+          "rust_verified_same_code": true,
           "passed": true
         },
         {
           "id": 2,
           "name": "neg_repr_mismatch",
           "validator": "checkLocked",
-          "expected_code": "E_LINKSET_COHERENCE_UNSAT",
-          "actual_code": "E_LINKSET_COHERENCE_UNSAT",
+          "expected_code": "E_LINKSET_REPR_MISMATCH",
+          "actual_code": "E_LINKSET_REPR_MISMATCH",
+          "rust_verified_same_code": true,
           "passed": true
         },
         {
           "id": 3,
           "name": "neg_dict_incoherence",
           "validator": "checkLocked",
-          "expected_code": "E_LINKSET_COHERENCE_UNSAT",
-          "actual_code": "E_LINKSET_COHERENCE_UNSAT",
+          "expected_code": "E_LINKSET_REPR_MISMATCH",
+          "actual_code": "E_LINKSET_REPR_MISMATCH",
+          "rust_verified_same_code": true,
           "passed": true
         },
         {
@@ -107,30 +117,34 @@
           "validator": "checkLocked",
           "expected_code": "E_LINKSET_STACK_EXCEEDED",
           "actual_code": "E_LINKSET_STACK_EXCEEDED",
+          "rust_verified_same_code": true,
           "passed": true
         },
         {
           "id": 5,
           "name": "neg_absent_step_grade",
           "validator": "checkLocked",
-          "expected_code": "E_LINKSET_GRADE_VIOLATION",
-          "actual_code": "E_LINKSET_GRADE_VIOLATION",
+          "expected_code": "E_LINKSET_ABSENT_STEP_GRADE",
+          "actual_code": "E_LINKSET_ABSENT_STEP_GRADE",
+          "rust_verified_same_code": true,
           "passed": true
         },
         {
           "id": 6,
           "name": "neg_extra_clobber",
           "validator": "checkLocked",
-          "expected_code": "E_LINKSET_CLOBBER_VIOLATION",
-          "actual_code": "E_LINKSET_CLOBBER_VIOLATION",
+          "expected_code": "E_LINKSET_EXTRA_CLOBBER",
+          "actual_code": "E_LINKSET_EXTRA_CLOBBER",
+          "rust_verified_same_code": true,
           "passed": true
         },
         {
           "id": 7,
           "name": "neg_cap_leak",
           "validator": "checkLocked",
-          "expected_code": "E_LINKSET_CAP_VIOLATION",
-          "actual_code": "E_LINKSET_CAP_VIOLATION",
+          "expected_code": "E_LINKSET_CAP_LEAK",
+          "actual_code": "E_LINKSET_CAP_LEAK",
+          "rust_verified_same_code": true,
           "passed": true
         },
         {
@@ -139,6 +153,7 @@
           "validator": "authorizeNow",
           "expected_code": "E_LINKSET_TIER_DISALLOWED",
           "actual_code": "E_LINKSET_TIER_DISALLOWED",
+          "rust_verified_same_code": true,
           "passed": true
         },
         {
@@ -147,6 +162,7 @@
           "validator": "authorizeNow",
           "expected_code": "E_LINKSET_REVOKED_CERT",
           "actual_code": "E_LINKSET_REVOKED_CERT",
+          "rust_verified_same_code": true,
           "passed": true
         },
         {
@@ -155,6 +171,7 @@
           "validator": "authorizeNow",
           "expected_code": "E_LINKSET_ISA_UNSUPPORTED",
           "actual_code": "E_LINKSET_ISA_UNSUPPORTED",
+          "rust_verified_same_code": true,
           "passed": true
         },
         {
@@ -163,6 +180,7 @@
           "validator": "checkLocked",
           "expected_code": "E_LINKSET_RX_BUDGET_EXCEEDED",
           "actual_code": "E_LINKSET_RX_BUDGET_EXCEEDED",
+          "rust_verified_same_code": true,
           "passed": true
         },
         {
@@ -171,14 +189,16 @@
           "validator": "checkLocked",
           "expected_code": "E_LINKSET_UNREACHABLE_NODE",
           "actual_code": "E_LINKSET_UNREACHABLE_NODE",
+          "rust_verified_same_code": true,
           "passed": true
         },
         {
           "id": 13,
           "name": "neg_unsorted_nodes",
           "validator": "checkLocked",
-          "expected_code": "E_LINKSET_NOT_CANONICAL",
-          "actual_code": "E_LINKSET_NOT_CANONICAL",
+          "expected_code": "E_LINKSET_UNSORTED_NODES",
+          "actual_code": "E_LINKSET_UNSORTED_NODES",
+          "rust_verified_same_code": true,
           "passed": true
         },
         {
@@ -187,18 +207,29 @@
           "validator": "checkLocked",
           "expected_code": "E_LINKSET_CROSS_FABRIC_CALL",
           "actual_code": "E_LINKSET_CROSS_FABRIC_CALL",
+          "rust_verified_same_code": true,
           "passed": true
         },
         {
           "id": 15,
+          "name": "neg_cross_fabric_site_declared_callee",
+          "validator": "checkLocked",
+          "expected_code": "E_LINKSET_CROSS_FABRIC_CALL",
+          "actual_code": "E_LINKSET_CROSS_FABRIC_CALL",
+          "rust_verified_same_code": true,
+          "passed": true
+        },
+        {
+          "id": 16,
           "name": "neg_banned_checker",
           "validator": "authorizeNow",
           "expected_code": "E_LINKSET_BANNED_CHECKER",
           "actual_code": "E_LINKSET_BANNED_CHECKER",
+          "rust_verified_same_code": true,
           "passed": true
         }
       ]
     }
   },
-  "receipt_blake3": "8792babe0dd41e8a6d8b36ca804348f6605bb0713770765ec30c9e7afa6f8904"
+  "receipt_blake3": "ac32e112698c0fc5e39835e95a65454c9232dd671f93bc3332437e8543a8b88e"
 }

@@ -134,7 +134,14 @@ fn vec_push_status<T: Pod, ρ>(
   assert(origPushFn.core_blake3 === alphaPushFn.core_blake3, "Alpha-renaming must preserve core_blake3");
   assert(origPushFn.spec_id === alphaPushFn.spec_id, "Alpha-renaming must preserve spec_id");
   assert(origPushFn.contract_id === alphaPushFn.contract_id, "Alpha-renaming must preserve contract_id");
-  console.log(`[PASS] Alpha-normalized BLAKE3 identity invariant: core_blake3=${origPushFn.core_blake3.slice(0, 16)}...`);
+
+  // Function-name independence check (no `vec_push_` prefix heuristic!)
+  const renamedFnSource = alphaRenamedSource.replace("fn vec_push_status", "fn arena_alloc_status");
+  const renamedPushFn = parseNobleCore(renamedFnSource).functions.find((f) => f.name === "arena_alloc_status");
+  assert(origPushFn.core_blake3 === renamedPushFn.core_blake3, "Function renaming must preserve core_blake3");
+  assert(origPushFn.spec_id === renamedPushFn.spec_id, "Function renaming must preserve spec_id");
+  assert(origPushFn.contract_id === renamedPushFn.contract_id, "Function renaming must preserve contract_id (no name prefix heuristic!)");
+  console.log(`[PASS] Alpha-normalized & name-independent canonical noble-spec/v1 + noble-contract/v1 identity: spec_id=${origPushFn.spec_id.slice(0, 16)}...`);
 
   /* -----------------------------------------------------------------------
    * 2. CA-Store Caching Demonstration by (core_blake3, layout_hash, wasm32)
@@ -520,6 +527,21 @@ fn vec_push_status<T: Pod, ρ>(
   const ncLayoutMismatch = validateWasmT2({ imports: [], bodyBytes: compiledVec.u32.status.bodyBytes }, targetKvSsa, []);
   assert(!ncLayoutMismatch.ok && ncLayoutMismatch.diagnostic.code === "E_CERT_INVALID_STEP", "Layout mismatch must fail closed");
   negativeControls.push({ name: "wasm_layout_size_mismatch", expected_code: "E_CERT_INVALID_STEP", actual_code: ncLayoutMismatch.diagnostic.code, category: ncLayoutMismatch.diagnostic.category, passed: true });
+
+  // NC-9: Malformed ULEB128 5th byte overflow (`20 80 80 80 80 10 0b`) rejected by BOTH Noble validator & WebAssembly.validate!
+  const badLebBody = Uint8Array.from([0x20, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0b]);
+  const badLebWasm = buildStandaloneWasmModule([{ name: "bad_leb", arity: 1, bodyBytes: badLebBody }]);
+  assert(WebAssembly.validate(badLebWasm) === false, "WebAssembly.validate must reject 5th-byte ULEB128 overflow");
+  const ncBadLeb = validateWasmT2({ imports: [], bodyBytes: badLebBody }, { kind: "param", index: 0 }, []);
+  assert(!ncBadLeb.ok && ncBadLeb.diagnostic.code === "E_WASM_BAD_OPCODE", "5th-byte ULEB128 overflow must fail closed with E_WASM_BAD_OPCODE");
+  negativeControls.push({
+    name: "wasm_uleb128_5th_byte_overflow",
+    expected_code: "E_WASM_BAD_OPCODE",
+    actual_code: ncBadLeb.diagnostic.code,
+    category: ncBadLeb.diagnostic.category,
+    webassembly_validate: false,
+    passed: true,
+  });
 
   console.log(`[PASS] Fail-closed negative controls: ${negativeControls.length}/${negativeControls.length} rejected with exact E_* codes`);
 

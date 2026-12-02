@@ -941,6 +941,14 @@ private theorem TargetFabric.beq_trans {a b c : TargetFabric}
     (h1 : (a == b) = true) (h2 : (b == c) = true) : (a == c) = true := by
   cases a <;> cases b <;> cases c <;> simp [BEq.beq, TargetFabric.beq] at h1 h2 ⊢
 
+private theorem TargetFabric.beq_symm {a b : TargetFabric}
+    (h : (a == b) = true) : (b == a) = true := by
+  cases a <;> cases b <;> simp [BEq.beq, TargetFabric.beq] at h ⊢
+
+private theorem TargetFabric.beq_eq {a b : TargetFabric}
+    (h : (a == b) = true) : a = b := by
+  cases a <;> cases b <;> simp [BEq.beq, TargetFabric.beq] at h ⊢
+
 theorem nodeAbiSubsumes_trans_assumed {n' n : LinkNode} {assumed : AssumedAbi}
     (hsub : nodeAbiSubsumes n' n = true)
     (hass : abiSubsumes n assumed = true) :
@@ -1030,6 +1038,7 @@ def checkEdgeLocked (L : Linkset) (_eIdx : Nat) (e : LinkEdge) : Bool :=
       | some assumed =>
           let c2 :=
             (callee.contractId == assumed.expectedContractId) &&
+            (caller.targetFabric == callee.targetFabric) &&
             abiSubsumes callee assumed &&
             listSubsetStr assumed.caps caller.caps
           let c3 := callee.rank < caller.rank
@@ -1176,6 +1185,15 @@ def ResourcesBounded (L : Linkset) : Prop :=
   L.nodes.size ≤ L.maxInstances ∧
   (∀ i n, L.nodes.get? i = some n → ∀ pg ∈ n.rxPages, L.distinctRxPages.contains pg = true)
 
+/-- Every call edge connects nodes targeting the EXACT same execution fabric (no raw cross-fabric
+    calls even if a call site declares the callee's fabric!). -/
+def SameFabricEdges (L : Linkset) : Prop :=
+  ∀ e nu nv,
+    EdgeIn L e →
+    L.nodes.get? e.callerIdx = some nu →
+    L.nodes.get? e.calleeIdx = some nv →
+    nu.targetFabric = nv.targetFabric
+
 /-! ### Internal Decomposed Proof Lemmas (keeping nanoda_bin stack shallow!) -/
 
 private structure LockedParts (L : Linkset) : Prop where
@@ -1248,7 +1266,7 @@ private theorem edge_properties {L : Linkset} (hp : LockedParts L)
   have hss := node_sites_sorted hp hu
   have hlk := lookupSite_of_mem_sorted hss hmem
   simp only [checkEdgeLocked, hu, hv, hlk, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hchk
-  rcases hchk with ⟨⟨⟨⟨⟨hc, habi⟩, hcaps⟩, hrank⟩, _⟩, hstack⟩
+  rcases hchk with ⟨⟨⟨⟨⟨⟨hc, _⟩, habi⟩, hcaps⟩, hrank⟩, _⟩, hstack⟩
   exact ⟨hc, habi, hcaps, hrank, hstack⟩
 
 private theorem edge_callee_exists {L : Linkset} (hp : LockedParts L)
@@ -1474,6 +1492,22 @@ theorem linkset_check_resources_bounded (L : Linkset) (policy : AdmitPolicy)
   simp only [checkNodeLocked, Bool.and_eq_true] at hchk
   exact allRxInDistinct_sound hchk.2.2 pg hpg
 
+/-- Companion Theorem: every edge in a checked linkset connects caller & callee on the exact
+    same target execution fabric (rejects cross-fabric calls even if site declares callee fabric). -/
+theorem linkset_check_same_fabric (L : Linkset) (policy : AdmitPolicy)
+    (hcheck : L.check policy = true) :
+    SameFabricEdges L := by
+  simp only [Linkset.check, Bool.and_eq_true] at hcheck
+  have hp := unpack_checkLocked hcheck.1
+  intro e nu nv ⟨eIdx, he⟩ hu hv
+  have hchk := checkEdgeLocked_of_parts hp he
+  simp only [checkEdgeLocked, hu, hv] at hchk
+  cases hlk : lookupSite e.siteId nu.calleeAssumptions with
+  | none => simp [hlk] at hchk
+  | some assumed =>
+    simp only [hlk, Bool.and_eq_true] at hchk
+    exact TargetFabric.beq_eq hchk.1.1.1.1.1.2
+
 /-! ### Flagship Theorem 2: Zero-Reproof Leaf Swap (`swap_leaf_preserves_check`) -/
 
 /-- Replace node at `idx` in `L` with `n'`. -/
@@ -1665,9 +1699,16 @@ theorem swap_leaf_preserves_check (ContractOK : LinkNode → Prop)
           | none => simp [hlk] at hce
           | some assumed =>
             simp only [hlk, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hce ⊢
-            rcases hce with ⟨⟨⟨⟨⟨hcid, habi⟩, hcaps⟩, hrank⟩, hc4⟩, hstk⟩
-            refine ⟨⟨⟨⟨⟨?_, ?_⟩, hcaps⟩, ?_⟩, ?_⟩, ?_⟩
+            rcases hce with ⟨⟨⟨⟨⟨⟨hcid, hfab⟩, habi⟩, hcaps⟩, hrank⟩, hc4⟩, hstk⟩
+            have hsubFab : (n'.targetFabric == n.targetFabric) = true := by
+              have hs := hswap.subsumes
+              simp only [nodeAbiSubsumes, Bool.and_eq_true] at hs
+              exact hs.1.1.1.1.1
+            have hfabEq : n.targetFabric = n'.targetFabric :=
+              (TargetFabric.beq_eq hsubFab).symm
+            refine ⟨⟨⟨⟨⟨⟨?_, ?_⟩, ?_⟩, hcaps⟩, ?_⟩, ?_⟩, ?_⟩
             · rw [hswap.sameContract]; exact hcid
+            · rw [← hfabEq]; exact hfab
             · exact nodeAbiSubsumes_trans_assumed hswap.subsumes habi
             · rw [hswap.sameRank]; exact hrank
             · rw [hswap.sameRepr]; exact hc4
@@ -2137,6 +2178,46 @@ def negCrossFabricCallLinkset : Linkset :=
     { diamLeaf' with targetFabric := .wasm32 }
 
 theorem neg_cross_fabric_call : negCrossFabricCallLinkset.check defaultPolicy = false := rfl
+
+-- 14b. Cross-fabric call where caller's site explicitly declares callee's fabric (`x86_64` caller
+--      with `assumed.targetFabric = .wasm32` calling `.wasm32` callee) MUST STILL FAIL CLOSED!
+private def diamInsertWasmSite : LinkNode :=
+  { diamInsert' with
+      calleeAssumptions :=
+        [ (0, { expectedContractId := "ctr_kv_slot"
+              , targetFabric := .wasm32
+              , maxStackBytes := 64
+              , allowedClobbers := ["r10", "r11"]
+              , stepGrade := some 64
+              , caps := ["Net"]
+              , oomSuccessRegion := 512
+              , callerLiveStack := 48
+              , callOverhead := 16 })
+        ]
+  }
+
+private def diamGetWasmSite : LinkNode :=
+  { diamGet' with
+      calleeAssumptions :=
+        [ (0, { expectedContractId := "ctr_kv_slot"
+              , targetFabric := .wasm32
+              , maxStackBytes := 64
+              , allowedClobbers := ["r10"]
+              , stepGrade := some 64
+              , caps := ["Net"]
+              , oomSuccessRegion := 512
+              , callerLiveStack := 32
+              , callOverhead := 16 })
+        ]
+  }
+
+def negCrossFabricSiteDeclaredCalleeLinkset : Linkset :=
+  let s1 := sharedStateDiamondLinkset.replaceNode 0 { diamLeaf' with targetFabric := .wasm32 }
+  let s2 := s1.replaceNode 1 diamInsertWasmSite
+  s2.replaceNode 2 diamGetWasmSite
+
+theorem neg_cross_fabric_site_declared_callee :
+    negCrossFabricSiteDeclaredCalleeLinkset.check defaultPolicy = false := rfl
 
 -- 15. Banned `checker_id` (`neg_banned_checker`) -> fails C5
 def negBannedCheckerLinkset : Linkset :=

@@ -675,6 +675,22 @@ async function main() {
     assert(built.x86.blake3 === builtRenamed.x86.blake3, "x86_64 bytes must be alpha-rename invariant");
     assert(built.wasm.wasmBlake3 === builtRenamed.wasm.wasmBlake3, "wasm32 bytes must be alpha-rename invariant");
 
+    // Regression test (#205): changing `if len == 0 {` -> `if len == 1 {` MUST fail closed
+    // with `E_JSON_UNSUPPORTED_SOURCE_MUTATION` (NEVER silently emit unchanged x86/WASM bytes!)
+    const mutatedLenSource = CANONICAL_JSON_NCORE_SOURCE.replace("if len == 0 {", "if len == 1 {");
+    assert(mutatedLenSource !== CANONICAL_JSON_NCORE_SOURCE, "Mutation target `if len == 0 {` not found");
+    let mutationRejected = false;
+    try {
+      buildJsonPortableArtifacts(mutatedLenSource);
+    } catch (err) {
+      assert(
+        String(err.message).includes("E_JSON_UNSUPPORTED_SOURCE_MUTATION"),
+        `Expected E_JSON_UNSUPPORTED_SOURCE_MUTATION, got: ${err.message}`,
+      );
+      mutationRejected = true;
+    }
+    assert(mutationRejected, "Mutated source `if len == 0` -> `if len == 1` MUST fail closed!");
+
     // Verify exact byte-for-byte match against `NobleJsonPortableSem.lean`
     const leanSrc = fs.readFileSync(LEAN_PROOF_PATH, "utf8");
     const leanX86Bytes = extractLeanByteList(leanSrc, "x86_json_int_bytes");

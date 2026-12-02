@@ -29,6 +29,7 @@ import {
   computeSpecId,
   computeContractId,
   computeAbiId,
+  computeReprId,
   buildImplCert,
   checkSubsumption,
   enforceSpecWriteSeparation,
@@ -619,12 +620,80 @@ function main() {
   });
   assert(!badT2NoAssumptions.ok && badT2NoAssumptions.diagnostic.code === 'E_CERT_INVALID_STEP', 'T2 without residual_assumptions must fail closed!');
 
-  record('2. 4-Layer Identity + Sparse-Grade Invariance + Multi-Fabric Tiers (T1/T1_RTL/T2/T3) + Fail-Closed Timing/TCB Controls', {
+  // (c) Cross-language Rust (`crates/noble-ssa/src/identity.rs`) <-> JS (`dossier.mjs`) golden vector parity!
+  const goldenSpec = computeSpecId({
+    pure_spec_ast: {
+      name: 'golden_fnv1a_u8',
+      params: [{ name: 'buf', type: 'Slice<u8, ro>' }],
+      returns: 'u64',
+    },
+    spec_sem_id: 'noble-spec-sem/v1:total-step-transition',
+  });
+  const goldenContract = computeContractId({
+    spec_id: goldenSpec.spec_id,
+    types: { buf: 'Slice<u8>', ret: 'u64' },
+    ownership: { buf: 'ro' },
+    capabilities: ['mem.region.ro'],
+    sparse_grades: { max_steps: 512 },
+    oom_success_region: { min_guaranteed_capacity: 8, max_entry_bytes: 32, min_free_arena_bytes: 256 },
+  });
+  const goldenAbi = computeAbiId({
+    contract_id: goldenContract.contract_id,
+    target: 'x86_64-linux-sysv',
+    calling_conv: 'sysv64',
+    max_stack_bytes: 64,
+    allowed_clobbers: ['rcx', 'rax', 'rax'],
+  });
+  const goldenRepr = computeReprId({
+    layout: { kind: 'open_addr_pod_v1', cap: 1024, slot_bytes: 32 },
+    abstraction_relation: 'OpenAddrMapRel_v1',
+    dict_op_spec_ids: { hash: goldenSpec.spec_id, eq: 'e'.repeat(64) },
+  });
+  const goldenCert = buildImplCert({
+    abi_id: goldenAbi.abi_id,
+    artifact_blake3: blake3Domain('noble-artifact-x86/v1', 'golden-bytes'),
+    core_sem_id: 'noble-core-sem/v1',
+    target_sem_id: 'noble-x86_64-sem/v1',
+    checker_id: 'lean-4.35.0+nanoda_bin+leanchecker-paranoid',
+    verification_tier: 'T1_NATIVE_BYTES',
+    residual_assumptions: ['x86_64 silicon matches Lean model'],
+    isa_required: ['avx2', 'x86_64'],
+    target: 'x86_64-linux-sysv',
+    sparse_grades: { max_steps: 400 },
+  });
+  assert(
+    goldenSpec.spec_id === 'b716363e9339858eb457f5079692d627e05c05e448bb36ccf25534421a31e0e6',
+    `Rust/JS golden spec_id mismatch: ${goldenSpec.spec_id}`,
+  );
+  assert(
+    goldenContract.contract_id === '875b3acad666098577d788621ac099cdc5ea8a5f6cbccf43eac0aa9725978292',
+    `Rust/JS golden contract_id mismatch: ${goldenContract.contract_id}`,
+  );
+  assert(
+    goldenAbi.abi_id === '530f3595dbdc5ab5de4a7bf0f35878537a1f6b0e9a309a7d581e50c40ca5a558',
+    `Rust/JS golden abi_id mismatch: ${goldenAbi.abi_id}`,
+  );
+  assert(
+    goldenRepr.repr_id === 'cdd88331e4f809e08325234487769a7355069cc8d2fcc15b98eb33e76c795a5d',
+    `Rust/JS golden repr_id mismatch: ${goldenRepr.repr_id}`,
+  );
+  assert(
+    goldenCert.ok && goldenCert.impl_cert_blake3 === 'e8a2101bd8c195a93c070b3605220e40abe6b30482ac5c361c6bc123718360a0',
+    `Rust/JS golden impl_cert_blake3 mismatch: ${goldenCert.impl_cert_blake3}`,
+  );
+
+  record('2. 4-Layer Identity + Sparse-Grade Invariance + Multi-Fabric Tiers (T1/T1_RTL/T2/T3) + Rust/JS Golden Parity', {
     spec_id: specLayer.spec_id,
     contract_id: contractLayer.contract_id,
     abi_count: 6,
     certs_verified: 5,
     negative_controls_passed: 2,
+    rust_js_golden_parity: true,
+    golden_spec_id: goldenSpec.spec_id,
+    golden_contract_id: goldenContract.contract_id,
+    golden_abi_id: goldenAbi.abi_id,
+    golden_repr_id: goldenRepr.repr_id,
+    golden_impl_cert_blake3: goldenCert.impl_cert_blake3,
   });
 
   /* -----------------------------------------------------------------------

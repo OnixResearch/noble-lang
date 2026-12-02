@@ -1,21 +1,22 @@
 {
   "milestone": "LINKSET-D1",
   "title": "Trusted Linkset Checker (NobleLinksetSem.lean + crates/noble-pcc/src/linkset.rs)",
-  "timestamp_utc": "2026-12-02T02:54:50.311Z",
+  "timestamp_utc": "2026-12-02T04:13:11.162Z",
   "host": "aspen3",
   "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
   "status": "PASS",
   "proof_module": {
     "path": "verification/gpu-lower/proofs/NobleLinksetSem.lean",
-    "sha256": "9677dc8f45a1356430881c97dd063a925618148ac8d270c4e4f02b92c8f20278",
-    "line_count": 2149,
-    "exported_theorem_count": 25,
+    "sha256": "fe1cedfc68a9137c759d84d098f1e1a20a48540d71ab775d000dba2084f0e692",
+    "line_count": 2230,
+    "exported_theorem_count": 27,
     "flagship_theorems": [
       "NobleLinksetSem.linkset_check_sound",
       "NobleLinksetSem.swap_leaf_preserves_check",
       "NobleLinksetSem.linkset_check_all_reachable",
       "NobleLinksetSem.linkset_check_admitted",
-      "NobleLinksetSem.linkset_check_resources_bounded"
+      "NobleLinksetSem.linkset_check_resources_bounded",
+      "NobleLinksetSem.linkset_check_same_fabric"
     ],
     "positive_witness_theorems": [
       "NobleLinksetSem.shared_state_diamond_accepted",
@@ -39,14 +40,15 @@
       "NobleLinksetSem.neg_unreachable_node",
       "NobleLinksetSem.neg_unsorted_nodes",
       "NobleLinksetSem.neg_cross_fabric_call",
+      "NobleLinksetSem.neg_cross_fabric_site_declared_callee",
       "NobleLinksetSem.neg_banned_checker"
     ],
-    "negative_control_count": 16
+    "negative_control_count": 17
   },
   "formal_verification": {
     "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
     "lean_store_dir": "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0",
-    "lean_compile_ms": 2480.5,
+    "lean_compile_ms": 3486.3,
     "lean_warnings": 0,
     "sorry_count": 0,
     "native_axioms": 0,
@@ -81,6 +83,10 @@
         "Quot.sound"
       ],
       "NobleLinksetSem.linkset_check_resources_bounded": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleLinksetSem.linkset_check_same_fabric": [
         "propext",
         "Quot.sound"
       ],
@@ -143,6 +149,9 @@
       "NobleLinksetSem.neg_cross_fabric_call": [
         "propext"
       ],
+      "NobleLinksetSem.neg_cross_fabric_site_declared_callee": [
+        "propext"
+      ],
       "NobleLinksetSem.neg_banned_checker": [
         "propext"
       ]
@@ -152,19 +161,19 @@
       "ulimit_s_kb": 8192,
       "stack_size_bytes": 8388608,
       "unpermitted_axiom_hard_error": true,
-      "leanexport_ms": 513,
-      "export_lines": 175224,
-      "export_bytes": 8981653,
-      "nanoda_ms": 674.8,
+      "leanexport_ms": 654.4,
+      "export_lines": 177152,
+      "export_bytes": 9077763,
+      "nanoda_ms": 842.1,
       "nanoda_runs_ms": [
-        674.8
+        842.1
       ],
-      "declarations_checked": 2229,
-      "stdout": "Checked 2229 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+      "declarations_checked": 2237,
+      "stdout": "Checked 2237 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
     },
     "leanchecker_paranoid_fresh": {
       "status": "PASS",
-      "wall_ms": 46145.6
+      "wall_ms": 54393
     },
     "proofs_dir_olean_count": 0
   },
@@ -174,23 +183,23 @@
     "ulimit_s_kb": 8192,
     "stack_size_bytes": 8388608,
     "gate_max_exponent": 1.15,
-    "exponent_128_to_1024": 0.9827,
-    "exponent_16_to_1024": 0.7272,
-    "exponent_ols_16_128_1024": 0.7272,
+    "exponent_128_to_1024": 0.9556,
+    "exponent_16_to_1024": 0.6656,
+    "exponent_ols_16_128_1024": 0.6656,
     "points": [
       {
         "nodes_v": 16,
         "edges_e": 15,
         "distinct_rx_pages": 4,
-        "lean_compile_ms": 348.2,
-        "leanexport_ms": 466.5,
-        "export_lines": 121852,
-        "export_bytes": 6258093,
-        "nanoda_8mb_ms": 214.3,
+        "lean_compile_ms": 491.3,
+        "leanexport_ms": 633.1,
+        "export_lines": 122080,
+        "export_bytes": 6268721,
+        "nanoda_8mb_ms": 301.3,
         "nanoda_8mb_runs_ms": [
-          208.1,
-          214.3,
-          229.7
+          287.4,
+          301.3,
+          319
         ],
         "declarations_checked": 2038,
         "stack_overflow": false
@@ -199,15 +208,15 @@
         "nodes_v": 128,
         "edges_e": 127,
         "distinct_rx_pages": 32,
-        "lean_compile_ms": 1722,
-        "leanexport_ms": 455.8,
-        "export_lines": 126289,
-        "export_bytes": 6461551,
-        "nanoda_8mb_ms": 571.4,
+        "lean_compile_ms": 2019.4,
+        "leanexport_ms": 492.2,
+        "export_lines": 126517,
+        "export_bytes": 6472088,
+        "nanoda_8mb_ms": 658.1,
         "nanoda_8mb_runs_ms": [
-          560.6,
-          571.4,
-          609.4
+          657.8,
+          658.1,
+          691.1
         ],
         "declarations_checked": 2052,
         "stack_overflow": false
@@ -216,15 +225,15 @@
         "nodes_v": 1024,
         "edges_e": 1023,
         "distinct_rx_pages": 256,
-        "lean_compile_ms": 15654.9,
-        "leanexport_ms": 590.8,
-        "export_lines": 161581,
-        "export_bytes": 8079728,
-        "nanoda_8mb_ms": 4409.7,
+        "lean_compile_ms": 17716.9,
+        "leanexport_ms": 586.2,
+        "export_lines": 161809,
+        "export_bytes": 8090270,
+        "nanoda_8mb_ms": 4800.3,
         "nanoda_8mb_runs_ms": [
-          4316.1,
-          4409.7,
-          4642.1
+          4788.5,
+          4800.3,
+          4854.5
         ],
         "declarations_checked": 2164,
         "stack_overflow": false
@@ -232,13 +241,14 @@
     ]
   },
   "rust_noble_pcc_cli": {
-    "binary": "/home/brittonr/.cargo-target-linkset-d1/debug/noble-pcc",
+    "binary": "/home/brittonr/.cargo-target-fix4/release/noble-pcc",
     "check_linkset_pass": true,
     "admit_linkset_pass": true,
-    "linkset_blake3": "16ff6581299c8bc1aef16ad00dd08a70872a698b62ecd17eabfad7c483bf8da2",
+    "linkset_blake3": "de511eb098fab44e80b2b949e2ac88fb6c4ef63415f4bcce8e15e907cb392484",
     "historical_hash_invariant_under_revocation": true,
     "revoked_error_code": "E_LINKSET_REVOKED_CERT",
     "tampered_error_code": "E_LINKSET_HASH_MISMATCH",
-    "cross_fabric_error_code": "E_LINKSET_CROSS_FABRIC_CALL"
+    "cross_fabric_error_code": "E_LINKSET_CROSS_FABRIC_CALL",
+    "cross_fabric_site_declared_error_code": "E_LINKSET_CROSS_FABRIC_CALL"
   }
 }

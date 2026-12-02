@@ -17,7 +17,8 @@
  *  7. All 15 D1 Negative Controls (mutated manifest + recomputed untrusted hash -> 15/15 fail-closed!)
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -26,17 +27,127 @@ import {
   SOLVER_ID,
   authorizeNow,
   authorizeSystemNow,
+  canonicalPageId,
   checkEdgeSubsumption,
   checkLocked,
   checkSystemLinkset,
   computeLinksetBlake3,
+  computePolicyBlake3,
   computeReprId,
   solveLinkset,
   solveSystemLinkset,
+  toAdmitPolicyJson,
 } from './solve.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const RECEIPT_PATH = join(__dirname, 'receipts', 'linkset-d2-receipt.json');
+const RUST_NOBLE_PCC_BIN =
+  process.env.NOBLE_PCC_BIN || '/home/brittonr/.cargo-target-fix4/release/noble-pcc';
+
+let RUST_INTEROP_WORK_DIR = null;
+let RUST_INTEROP_CALLS = 0;
+let RUST_INTEROP_HASH_MATCHES = 0;
+
+function getRustWorkDir() {
+  if (!RUST_INTEROP_WORK_DIR) {
+    RUST_INTEROP_WORK_DIR = mkdtempSync('/tmp/noble-linkset-interop-');
+  }
+  return RUST_INTEROP_WORK_DIR;
+}
+
+function assertRustCheckParity(manifest, tag, expectedOk, expectedCode = null) {
+  assert(
+    existsSync(RUST_NOBLE_PCC_BIN),
+    `Compiled Rust noble-pcc binary missing at ${RUST_NOBLE_PCC_BIN}`,
+  );
+  const workDir = getRustWorkDir();
+  const mPath = join(workDir, `${tag}.manifest.json`);
+  writeFileSync(mPath, JSON.stringify(manifest, null, 2));
+  const res = spawnSync(RUST_NOBLE_PCC_BIN, ['check-linkset', mPath], { encoding: 'utf8' });
+  RUST_INTEROP_CALLS++;
+  let parsed;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch (err) {
+    throw new Error(`Rust noble-pcc check-linkset (${tag}) non-JSON stdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+  }
+  if (expectedOk) {
+    assert(
+      res.status === 0 && parsed.verified === true,
+      `Rust check-linkset unexpectedly rejected ${tag}: ${JSON.stringify(parsed)}`,
+    );
+    assert(
+      parsed.linkset_blake3 === manifest.linkset_blake3,
+      `Rust/JS linkset_blake3 MISMATCH on ${tag}: rust=${parsed.linkset_blake3} vs js=${manifest.linkset_blake3}`,
+    );
+    RUST_INTEROP_HASH_MATCHES++;
+  } else {
+    assert(
+      res.status === 1 && parsed.verified === false,
+      `Rust check-linkset unexpectedly accepted negative control ${tag}: ${JSON.stringify(parsed)}`,
+    );
+    if (expectedCode) {
+      assert(
+        parsed.error_code === expectedCode,
+        `Rust check-linkset error_code mismatch on ${tag}: expected ${expectedCode}, got ${parsed.error_code} (${parsed.error})`,
+      );
+    }
+  }
+  return parsed;
+}
+
+function assertRustAdmitParity(manifest, policy, targetProfile, tag, expectedOk, expectedCode = null) {
+  assert(
+    existsSync(RUST_NOBLE_PCC_BIN),
+    `Compiled Rust noble-pcc binary missing at ${RUST_NOBLE_PCC_BIN}`,
+  );
+  const workDir = getRustWorkDir();
+  const mPath = join(workDir, `${tag}.manifest.json`);
+  const pPath = join(workDir, `${tag}.policy.json`);
+  const admitPol = toAdmitPolicyJson(policy, targetProfile);
+  writeFileSync(mPath, JSON.stringify(manifest, null, 2));
+  writeFileSync(pPath, JSON.stringify(admitPol, null, 2));
+  const res = spawnSync(RUST_NOBLE_PCC_BIN, ['admit-linkset', mPath, '--policy', pPath], { encoding: 'utf8' });
+  RUST_INTEROP_CALLS++;
+  let parsed;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch (err) {
+    throw new Error(`Rust noble-pcc admit-linkset (${tag}) non-JSON stdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+  }
+  if (expectedOk) {
+    assert(
+      res.status === 0 &&
+        parsed.status === 'structural_policy_ok' &&
+        parsed.structural_policy_ok === true &&
+        parsed.admitted === false &&
+        parsed.certificate_bundles_verified === false,
+      `Rust admit-linkset unexpected status on ${tag}: ${JSON.stringify(parsed)}`,
+    );
+    assert(
+      parsed.linkset_blake3 === manifest.linkset_blake3,
+      `Rust/JS admit linkset_blake3 MISMATCH on ${tag}`,
+    );
+    const jsPolHash = computePolicyBlake3(admitPol);
+    assert(
+      parsed.policy_blake3 === jsPolHash,
+      `Rust/JS policy_blake3 MISMATCH on ${tag}: rust=${parsed.policy_blake3} vs js=${jsPolHash}`,
+    );
+    RUST_INTEROP_HASH_MATCHES++;
+  } else {
+    assert(
+      res.status === 1 && parsed.admitted === false,
+      `Rust admit-linkset unexpectedly admitted negative control ${tag}: ${JSON.stringify(parsed)}`,
+    );
+    if (expectedCode) {
+      assert(
+        parsed.error_code === expectedCode,
+        `Rust admit-linkset error_code mismatch on ${tag}: expected ${expectedCode}, got ${parsed.error_code} (${parsed.error})`,
+      );
+    }
+  }
+  return parsed;
+}
 
 function assert(cond, msg) {
   if (!cond) {
@@ -345,6 +456,9 @@ function runTest1ShuffledDeterminism() {
       refHash = res.linkset_blake3;
       refJson = res.canonical_manifest_json;
       refRegRoot = res.resolution_record.registry_root;
+      // Live Rust D1 check-linkset + admit-linkset parity on unmodified D2 manifest!
+      assertRustCheckParity(res.manifest, 'test1_diamond', true);
+      assertRustAdmitParity(res.manifest, policy, targetProfile, 'test1_diamond', true);
     } else {
       assert(res.linkset_blake3 === refHash, `Shuffle ${i} linkset_blake3 drifted!`);
       assert(res.canonical_manifest_json === refJson, `Shuffle ${i} canonical_manifest_json drifted!`);
@@ -659,7 +773,7 @@ function runTest2BruteForceOracle() {
       // Detect true DAG sharing (node with in-degree >= 2)
       const inDeg = new Map();
       for (const e of solverRes.manifest.edges) {
-        inDeg.set(e.callee_node_id, (inDeg.get(e.callee_node_id) ?? 0) + 1);
+        inDeg.set(e.callee_idx, (inDeg.get(e.callee_idx) ?? 0) + 1);
       }
       if (Array.from(inDeg.values()).some((d) => d >= 2)) {
         dagSharedInstances++;
@@ -812,6 +926,10 @@ function runTest3RxKnapsackAndSetCover() {
   assert(solved.check_locked.metrics.total_distinct_rx_bytes === 3072, 'Expected 3072 B total distinct RX');
   assert(solved.check_locked.metrics.distinct_rx_pages === 1, 'Expected 1 distinct RX page');
   assert(solved.stats.pruned_rx >= 1, 'Expected greedy fast_X+Y to be pruned by RX budget');
+  // Live Rust D1 interop on unmodified RX knapsack manifest!
+  const rustKnap = assertRustCheckParity(solved.manifest, 'test3_rx_knapsack', true);
+  assert(rustKnap.distinct_rx_pages === 1 && rustKnap.total_rx_bytes === 3072, 'Rust RX knapsack metrics mismatch');
+  assertRustAdmitParity(solved.manifest, tightPolicy, profile, 'test3_rx_knapsack', true);
 
   // 3b. Low searchBudgetSteps -> structured NeedPin / E_LINKSET_SEARCH_BUDGET (NEVER false UNSAT!)
   const lowBudgetRes = solveLinkset({
@@ -918,6 +1036,7 @@ function runTest3RxKnapsackAndSetCover() {
   });
   assert(setCoverRes.ok, `Set-cover B&B failed: ${setCoverRes.code}`);
   assert(setCoverRes.check_locked.metrics.distinct_rx_pages === 2, 'Expected exactly 2 distinct mapped RX pages');
+  assertRustCheckParity(setCoverRes.manifest, 'test3_set_cover', true);
 
   return {
     knapsack_rx_bytes: solved.check_locked.metrics.total_distinct_rx_bytes,
@@ -1057,6 +1176,8 @@ function runTest4StatefulCoherenceDiamonds() {
   const meetNodes = new Set(meetRes.manifest.nodes.map((n) => n.impl_id));
   assert(meetNodes.has(kvAvx2Id) && !meetNodes.has(kvScalarId), 'Expected meet-semilattice <=64 AVX2 provider');
   assert(meetRes.stats.pruned_coherence >= 1, 'Expected Union-Find coherence backtrack from scalar to AVX2');
+  assertRustCheckParity(meetRes.manifest, 'test4_meet_diamond', true);
+  assertRustAdmitParity(meetRes.manifest, policy, profile, 'test4_meet_diamond', true);
 
   // --- 4b. Dictionary incoherence diamond (`fnv1a`-insert vs `siphash`-get on shared origin) ---
   const specDictRoot = makeSpecId('dict_diamond_root');
@@ -1143,8 +1264,8 @@ function runTest4StatefulCoherenceDiamonds() {
   });
   assert(!dictConflictRes.ok, 'fnv1a-insert / siphash-get on shared origin MUST fail closed');
   assert(
-    dictConflictRes.code === 'E_LINKSET_COHERENCE_UNSAT',
-    `Expected E_LINKSET_COHERENCE_UNSAT, got ${dictConflictRes.code}`,
+    dictConflictRes.code === 'E_LINKSET_REPR_MISMATCH',
+    `Expected E_LINKSET_REPR_MISMATCH, got ${dictConflictRes.code}`,
   );
   assert(
     dictConflictRes.conflict_witness?.reason === 'dict_incoherence',
@@ -1162,7 +1283,7 @@ function runTest4StatefulCoherenceDiamonds() {
     'Conflict witness MUST name BOTH conflicting requirement chains (insert_fnv1a & get_siphash)',
   );
 
-  // --- 4c. Layout mismatch diamond on shared origin -> E_LINKSET_COHERENCE_UNSAT (`repr_layout_mismatch`) ---
+  // --- 4c. Layout mismatch diamond on shared origin -> E_LINKSET_REPR_MISMATCH (`repr_layout_mismatch`) ---
   const reprAltLayout = computeReprId({
     layout: { kind: 'robin_hood_v2', cap: 2048 },
     abstraction_relation: 'KvMapRel',
@@ -1180,9 +1301,9 @@ function runTest4StatefulCoherenceDiamonds() {
   });
   assert(
     !layoutConflictRes.ok &&
-      layoutConflictRes.code === 'E_LINKSET_COHERENCE_UNSAT' &&
+      layoutConflictRes.code === 'E_LINKSET_REPR_MISMATCH' &&
       layoutConflictRes.conflict_witness?.reason === 'repr_layout_mismatch',
-    'Layout mismatch on shared origin MUST fail closed with E_LINKSET_COHERENCE_UNSAT (repr_layout_mismatch)',
+    'Layout mismatch on shared origin MUST fail closed with E_LINKSET_REPR_MISMATCH (repr_layout_mismatch)',
   );
 
   // --- 4d. Two genuinely independent state origins using distinct providers PASS! ---
@@ -1197,6 +1318,8 @@ function runTest4StatefulCoherenceDiamonds() {
     policy,
   });
   assert(indepRes.ok, `Two independent origins must PASS, got ${indepRes.code}: ${indepRes.message}`);
+  const rustIndep = assertRustCheckParity(indepRes.manifest, 'test4_indep_origins', true);
+  assert(rustIndep.coherent_state_origins === 2, 'Rust expected 2 independent coherent origins');
 
   return {
     meet_semilattice_selected_avx2_64: true,
@@ -1355,6 +1478,9 @@ function runTest5LeafRevocation() {
   const historicalHashRecomputed = computeLinksetBlake3(netV1.manifest).linkset_blake3;
   assert(historicalHashBefore === historicalHashRecomputed, 'Historical linkset_blake3 must remain immutable');
   assert(checkLocked(netV1.manifest).ok, 'Historical locked manifest remains structurally valid');
+  // Live Rust D1 parity on Epoch 1 manifest + Epoch 2 post-freeze revocation!
+  assertRustCheckParity(netV1.manifest, 'test5_net_v1', true);
+  assertRustAdmitParity(netV1.manifest, policyEpoch1, profile, 'test5_net_v1_epoch1', true);
 
   // 2. authorizeNow refuses old lock under Epoch 2 live policy with E_LINKSET_REVOKED_CERT
   const oldAuthEpoch2 = authorizeNow(netV1.manifest, policyEpoch2, profile);
@@ -1364,11 +1490,14 @@ function runTest5LeafRevocation() {
     `Expected E_LINKSET_REVOKED_CERT, got ${oldAuthEpoch2.code}`,
   );
   assert(netV1.linkset_blake3 === historicalHashBefore, 'authorizeNow must NOT mutate linkset_blake3');
+  assertRustAdmitParity(netV1.manifest, policyEpoch2, profile, 'test5_net_v1_epoch2_revoked', false, 'E_LINKSET_REVOKED_CERT');
 
   // 3. Re-solve under Epoch 2 selects k1_fast_bitmask with ZERO caller re-verifications!
   const netV2 = solveLinkset({ rootAbiId: abiNetRoot, registrySnapshot: registry, targetProfile: profile, policy: policyEpoch2 });
   const cryptoV2 = solveLinkset({ rootAbiId: abiCryptoRoot, registrySnapshot: registry, targetProfile: profile, policy: policyEpoch2 });
   assert(netV2.ok && cryptoV2.ok, 'Epoch 2 re-solve must succeed');
+  assertRustCheckParity(netV2.manifest, 'test5_net_v2_swapped', true);
+  assertRustAdmitParity(netV2.manifest, policyEpoch2, profile, 'test5_net_v2_swapped', true);
   assert(netV2.manifest.nodes.some((n) => n.impl_id === k1FastBitmaskId), 'Epoch 2 must select k1_fast_bitmask');
   assert(!netV2.manifest.nodes.some((n) => n.impl_id === k1Avx2LutId), 'Epoch 2 must not contain revoked leaf');
 
@@ -1674,6 +1803,12 @@ function runTest6PolyRecAndHeterogeneousSystem() {
   const sysCheck = checkSystemLinkset(sysRes.system_manifest);
   const sysAuth = authorizeSystemNow(sysRes.system_manifest, policiesByComp, profilesByComp);
   assert(sysCheck.ok && sysAuth.ok, 'checkSystemLinkset and authorizeSystemNow must PASS');
+  // Live Rust D1 parity on all 3 heterogeneous single-fabric component manifests!
+  for (const c of sysRes.system_manifest.components) {
+    const subM = sysRes.system_manifest.component_manifests[c.component_id];
+    assertRustCheckParity(subM, `test6_comp_${c.component_id}`, true);
+    assertRustAdmitParity(subM, policiesByComp[c.component_id], profilesByComp[c.component_id], `test6_comp_${c.component_id}`, true);
+  }
 
   // Wire port mismatch negative control
   const badWireRes = solveSystemLinkset({
@@ -1822,7 +1957,10 @@ function runTest7All15D1NegativeControls() {
   });
   assert(baseSolved.ok, 'Base manifest for Test 7 must solve cleanly');
   const baseManifest = baseSolved.manifest;
+  assertRustCheckParity(baseManifest, 'test7_base', true);
+  assertRustAdmitParity(baseManifest, basePolicy, baseProfile, 'test7_base', true);
 
+  const findNodeIdx = (m, abiId) => m.nodes.findIndex((n) => n.abi_id === abiId);
   const findNode = (m, abiId) => m.nodes.find((n) => n.abi_id === abiId);
   const results = [];
 
@@ -1837,43 +1975,87 @@ function runTest7All15D1NegativeControls() {
     recomputeManifestHash(m);
 
     const outcome = mode === 'checkLocked' ? checkLocked(m) : authorizeNow(m, pol, prof);
-    assert(!outcome.ok, `Negative control ${id} (${name}) unexpectedly PASSED!`);
+    assert(!outcome.ok, `Negative control ${id} (${name}) unexpectedly PASSED in JS!`);
     assert(
       outcome.code === expectedCode,
       `Negative control ${id} (${name}): expected ${expectedCode}, got ${outcome.code} (${outcome.message})`,
     );
-    results.push({ id, name, validator: mode, expected_code: expectedCode, actual_code: outcome.code, passed: true });
+
+    // Live Rust D1 `noble-pcc` parity check on the EXACT SAME mutated JSON manifest!
+    if (mode === 'checkLocked') {
+      assertRustCheckParity(m, `test7_neg_${id}_${name}`, false, expectedCode);
+    } else {
+      assertRustAdmitParity(m, pol, prof, `test7_neg_${id}_${name}`, false, expectedCode);
+    }
+
+    results.push({
+      id,
+      name,
+      validator: mode,
+      expected_code: expectedCode,
+      actual_code: outcome.code,
+      rust_verified_same_code: true,
+      passed: true,
+    });
   }
 
   // 1. Mutually-assuming X/Y cycle (neg_xy_cycle)
   runNeg(1, 'neg_xy_cycle', 'E_LINKSET_CYCLE', 'checkLocked', (m) => {
-    const ins = findNode(m, abiInsert);
-    const get = findNode(m, abiGet);
-    // Make ins -> get and get -> ins mutually recursive
-    ins.callee_assumptions = [{ site_id: 's_loop_get', assumed_abi_id: abiGet, assumed_abi: { ...get, repr_id: null }, state_token: null, call_overhead_bytes: 8 }];
-    get.callee_assumptions = [{ site_id: 's_loop_ins', assumed_abi_id: abiInsert, assumed_abi: { ...ins, repr_id: null }, state_token: null, call_overhead_bytes: 8 }];
+    const insIdx = findNodeIdx(m, abiInsert);
+    const getIdx = findNodeIdx(m, abiGet);
+    const ins = m.nodes[insIdx];
+    const get = m.nodes[getIdx];
+    ins.callee_assumptions = [
+      {
+        site_id: 0,
+        expected_contract_id: get.contract_id,
+        expected_spec_id: get.spec_id,
+        assumed_abi_id: get.abi_id,
+        target_fabric: 'x86_64',
+        max_stack_bytes: 64,
+        allowed_clobbers: ['rax'],
+        step_grade: 100,
+        caps: [],
+        oom_success_region: 0,
+        caller_live_stack: 16,
+        call_overhead: 8,
+      },
+    ];
+    get.callee_assumptions = [
+      {
+        site_id: 0,
+        expected_contract_id: ins.contract_id,
+        expected_spec_id: ins.spec_id,
+        assumed_abi_id: ins.abi_id,
+        target_fabric: 'x86_64',
+        max_stack_bytes: 64,
+        allowed_clobbers: ['rax'],
+        step_grade: 100,
+        caps: ['Net'],
+        oom_success_region: 0,
+        caller_live_stack: 16,
+        call_overhead: 8,
+      },
+    ];
     m.edges.push(
-      { caller_node_id: ins.node_id, site_id: 's_loop_get', callee_node_id: get.node_id, state_token: null, subsumption_blake3: '0'.repeat(64) },
-      { caller_node_id: get.node_id, site_id: 's_loop_ins', callee_node_id: ins.node_id, state_token: null, subsumption_blake3: '0'.repeat(64) },
+      { caller_idx: insIdx, site_id: 0, callee_idx: getIdx },
+      { caller_idx: getIdx, site_id: 0, callee_idx: insIdx },
     );
-    m.edges.sort((a, b) =>
-      (a.caller_node_id < b.caller_node_id ? -1 : a.caller_node_id > b.caller_node_id ? 1 : 0) ||
-      (a.site_id < b.site_id ? -1 : a.site_id > b.site_id ? 1 : 0),
-    );
+    m.edges.sort((a, b) => a.caller_idx - b.caller_idx || a.site_id - b.site_id);
   });
 
   // 2. insert and get with different repr_id on one state origin (neg_repr_mismatch)
-  runNeg(2, 'neg_repr_mismatch', 'E_LINKSET_COHERENCE_UNSAT', 'checkLocked', (m) => {
+  runNeg(2, 'neg_repr_mismatch', 'E_LINKSET_REPR_MISMATCH', 'checkLocked', (m) => {
     const get = findNode(m, abiGet);
     get.repr_id = reprOtherLayout.repr_id;
-    get.repr_spec = reprOtherLayout.spec;
+    get.repr_descriptor = reprOtherLayout.spec;
   });
 
   // 3. Same generic container with two hash spec_ids exchanging a handle (neg_dict_incoherence)
-  runNeg(3, 'neg_dict_incoherence', 'E_LINKSET_COHERENCE_UNSAT', 'checkLocked', (m) => {
+  runNeg(3, 'neg_dict_incoherence', 'E_LINKSET_REPR_MISMATCH', 'checkLocked', (m) => {
     const get = findNode(m, abiGet);
     get.repr_id = reprOtherDict.repr_id;
-    get.repr_spec = reprOtherDict.spec;
+    get.repr_descriptor = reprOtherDict.spec;
   });
 
   // 4. Callee stack = assumed + 8 (neg_stack_exceeded)
@@ -1883,19 +2065,19 @@ function runTest7All15D1NegativeControls() {
   });
 
   // 5. Missing step grade on guarantee side when required (neg_absent_step_grade)
-  runNeg(5, 'neg_absent_step_grade', 'E_LINKSET_GRADE_VIOLATION', 'checkLocked', (m) => {
+  runNeg(5, 'neg_absent_step_grade', 'E_LINKSET_ABSENT_STEP_GRADE', 'checkLocked', (m) => {
     const ins = findNode(m, abiInsert);
-    ins.step_grade = null; // absent = unconstrained ⊤, NEVER 0!
+    delete ins.step_grade; // absent = unconstrained ⊤, NEVER 0!
   });
 
   // 6. Extra clobbered register (neg_extra_clobber)
-  runNeg(6, 'neg_extra_clobber', 'E_LINKSET_CLOBBER_VIOLATION', 'checkLocked', (m) => {
+  runNeg(6, 'neg_extra_clobber', 'E_LINKSET_EXTRA_CLOBBER', 'checkLocked', (m) => {
     const ins = findNode(m, abiInsert);
     ins.clobbers = ['r15', 'rax']; // sorted, contains forbidden r15!
   });
 
   // 7. DMA needed where only {Net} is granted (neg_cap_leak) + per-arm cap non-unioning check!
-  runNeg(7, 'neg_cap_leak', 'E_LINKSET_CAP_VIOLATION', 'checkLocked', (m) => {
+  runNeg(7, 'neg_cap_leak', 'E_LINKSET_CAP_LEAK', 'checkLocked', (m) => {
     const ins = findNode(m, abiInsert);
     ins.caps = ['DMA', 'Net']; // sorted, DMA not granted on edge!
   });
@@ -1905,7 +2087,8 @@ function runTest7All15D1NegativeControls() {
   getNodeArmB.caps = ['Net']; // s_get grants caps: [] (even though sibling s_insert grants ['Net']!)
   recomputeManifestHash(armBLeak);
   const armBCheck = checkLocked(armBLeak);
-  assert(!armBCheck.ok && armBCheck.code === 'E_LINKSET_CAP_VIOLATION', 'Cross-arm cap union leak must fail closed');
+  assert(!armBCheck.ok && armBCheck.code === 'E_LINKSET_CAP_LEAK', 'Cross-arm cap union leak must fail closed');
+  assertRustCheckParity(armBLeak, 'test7_neg_7b_arm_b_cap_leak', false, 'E_LINKSET_CAP_LEAK');
 
   // 8. T2 impl under a T1-only policy (neg_tier_disallowed)
   runNeg(8, 'neg_tier_disallowed', 'E_LINKSET_TIER_DISALLOWED', 'authorizeNow', (m) => {
@@ -1928,21 +2111,20 @@ function runTest7All15D1NegativeControls() {
   // 11. Distinct RX pages = budget + 1 (neg_rx_budget_exceeded)
   runNeg(11, 'neg_rx_budget_exceeded', 'E_LINKSET_RX_BUDGET_EXCEEDED', 'checkLocked', (m) => {
     const get = findNode(m, abiGet);
-    get.rx_page_ids = ['p2']; // now {p0, p1, p2} = 3 > budget 2!
+    get.rx_pages = [canonicalPageId('p2')]; // now {p0, p1, p2} = 3 > budget 2!
   });
 
   // 12. Unreachable extra node (neg_unreachable_node)
   runNeg(12, 'neg_unreachable_node', 'E_LINKSET_UNREACHABLE_NODE', 'checkLocked', (m) => {
     const extra = deepClone(findNode(m, abiGet));
-    extra.node_id = 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff';
-    extra.impl_id = extra.node_id;
-    extra.rx_page_ids = ['p1'];
+    extra.impl_id = 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff';
+    extra.rx_pages = [canonicalPageId('p1')];
     m.nodes.push(extra);
-    m.nodes.sort((a, b) => (a.node_id < b.node_id ? -1 : a.node_id > b.node_id ? 1 : 0));
+    // Keep strictly sorted (impl_id 'ffff...' is strictly last, so existing indices unchanged!)
   });
 
   // 13. Permuted / unsorted node order (neg_unsorted_nodes)
-  runNeg(13, 'neg_unsorted_nodes', 'E_LINKSET_NOT_CANONICAL', 'checkLocked', (m) => {
+  runNeg(13, 'neg_unsorted_nodes', 'E_LINKSET_UNSORTED_NODES', 'checkLocked', (m) => {
     m.nodes.reverse();
   });
 
@@ -1952,23 +2134,37 @@ function runTest7All15D1NegativeControls() {
     get.target_fabric = 'wasm32';
   });
 
+  // 14b. Cross-fabric call where caller's site explicitly declares callee's fabric (P0 audit catch!)
+  runNeg(15, 'neg_cross_fabric_site_declared_callee', 'E_LINKSET_CROSS_FABRIC_CALL', 'checkLocked', (m) => {
+    const get = findNode(m, abiGet);
+    const root = findNode(m, abiRoot);
+    get.target_fabric = 'wasm32';
+    for (const site of root.callee_assumptions) {
+      if (site.assumed_abi_id === abiGet) {
+        site.target_fabric = 'wasm32';
+      }
+    }
+  });
+
   // 15. Banned checker_id (neg_banned_checker)
-  runNeg(15, 'neg_banned_checker', 'E_LINKSET_BANNED_CHECKER', 'authorizeNow', (m, pol) => {
+  runNeg(16, 'neg_banned_checker', 'E_LINKSET_BANNED_CHECKER', 'authorizeNow', (m, pol) => {
     const get = findNode(m, abiGet);
     get.checker_id = 'deprecated_checker_v0';
     pol.bannedCheckers = ['deprecated_checker_v0'];
   });
 
-  // Bonus: Raw hash tamper without recompute -> E_LINKSET_HASH_MISMATCH
+  // Bonus: Raw hash tamper without recompute -> E_LINKSET_HASH_MISMATCH (JS + Rust!)
   const tampered = deepClone(baseManifest);
   tampered.nodes[0].max_stack_bytes = 9999; // NOT recomputed
   const tamperCheck = checkLocked(tampered);
   assert(!tamperCheck.ok && tamperCheck.code === 'E_LINKSET_HASH_MISMATCH', 'Tampered hash must fail closed');
+  assertRustCheckParity(tampered, 'test7_tampered_hash', false, 'E_LINKSET_HASH_MISMATCH');
 
-  assert(results.length === 15, 'Expected exactly 15 D1 negative controls');
+  assert(results.length === 16, 'Expected 16 D1 negative controls (15 + site-declared cross-fabric)');
   return {
     total_controls: results.length,
     rejected_fail_closed: results.filter((r) => r.passed).length,
+    rust_d1_parity_controls: results.filter((r) => r.rust_verified_same_code).length,
     raw_hash_tamper_rejected: tamperCheck.code,
     controls: results,
   };
@@ -1979,44 +2175,57 @@ function runTest7All15D1NegativeControls() {
  * ========================================================================= */
 function main() {
   const t0 = performance.now();
+  try {
+    const tests = [
+      ['1. 100 Shuffled Registry Orders (Byte-Identical Determinism + Rust D1 Interop)', runTest1ShuffledDeterminism],
+      ['2. Brute-Force Feasibility Oracle (80 Random AND-OR Instances)', runTest2BruteForceOracle],
+      ['3. 4 KB RX Page Knapsack (Astra) & Set-Cover Family + NeedPin + Rust D1 Interop', runTest3RxKnapsackAndSetCover],
+      ['4. Stateful Coherence & Dictionary Incoherence Diamonds + Rust D1 Interop', runTest4StatefulCoherenceDiamonds],
+      ['5. Leaf Revocation & Zero Caller Proof Invalidation + Rust D1 Interop', runTest5LeafRevocation],
+      ['6. Polymorphic Recursion Guard & Multi-Fabric system_linkset + Rust D1 Interop', runTest6PolyRecAndHeterogeneousSystem],
+      ['7. All 16 D1 Negative Controls (Mutated + Recomputed Hash + Live Rust D1 Parity)', runTest7All15D1NegativeControls],
+    ];
 
-  const tests = [
-    ['1. 100 Shuffled Registry Orders (Byte-Identical Determinism)', runTest1ShuffledDeterminism],
-    ['2. Brute-Force Feasibility Oracle (80 Random AND-OR Instances)', runTest2BruteForceOracle],
-    ['3. 4 KB RX Page Knapsack (Astra) & Set-Cover Family + NeedPin', runTest3RxKnapsackAndSetCover],
-    ['4. Stateful Coherence & Dictionary Incoherence Diamonds', runTest4StatefulCoherenceDiamonds],
-    ['5. Leaf Revocation & Zero Caller Proof Invalidation', runTest5LeafRevocation],
-    ['6. Polymorphic Recursion Guard & Multi-Fabric system_linkset', runTest6PolyRecAndHeterogeneousSystem],
-    ['7. All 15 D1 Negative Controls (Mutated + Recomputed Hash)', runTest7All15D1NegativeControls],
-  ];
+    const summary = {};
+    for (const [label, fn] of tests) {
+      const ts = performance.now();
+      const res = fn();
+      const ms = Math.round((performance.now() - ts) * 100) / 100;
+      console.log(`[PASS] ${label} (${ms}ms)`);
+      summary[label] = { elapsed_ms: ms, ...res };
+    }
 
-  const summary = {};
-  for (const [label, fn] of tests) {
-    const ts = performance.now();
-    const res = fn();
-    const ms = Math.round((performance.now() - ts) * 100) / 100;
-    console.log(`[PASS] ${label} (${ms}ms)`);
-    summary[label] = { elapsed_ms: ms, ...res };
+    const totalMs = Math.round((performance.now() - t0) * 100) / 100;
+
+    const receipt = {
+      schema: 'noble-linkset-d2-receipt/v1',
+      solver_id: SOLVER_ID,
+      status: 'PASS',
+      tests_passed: tests.length,
+      tests_total: tests.length,
+      total_elapsed_ms: totalMs,
+      rust_d1_interop: {
+        binary: RUST_NOBLE_PCC_BIN,
+        cli_invocations: RUST_INTEROP_CALLS,
+        identical_blake3_matches: RUST_INTEROP_HASH_MATCHES,
+        unified_protocol_verified: true,
+      },
+      results: summary,
+    };
+    receipt.receipt_blake3 = blake3Domain('noble-linkset-d2-receipt/v1', canonicalJson(receipt));
+
+    mkdirSync(dirname(RECEIPT_PATH), { recursive: true });
+    writeFileSync(RECEIPT_PATH, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
+
+    console.log(
+      `\n[ALL PASS] ${tests.length}/${tests.length} D2 linkset solver checks + ${RUST_INTEROP_CALLS} live Rust noble-pcc CLI interop checks passed in ${totalMs}ms`,
+    );
+    console.log(`[RECEIPT]  ${RECEIPT_PATH} (receipt_blake3=${receipt.receipt_blake3.slice(0, 16)}...)`);
+  } finally {
+    if (RUST_INTEROP_WORK_DIR) {
+      rmSync(RUST_INTEROP_WORK_DIR, { recursive: true, force: true });
+    }
   }
-
-  const totalMs = Math.round((performance.now() - t0) * 100) / 100;
-
-  const receipt = {
-    schema: 'noble-linkset-d2-receipt/v1',
-    solver_id: SOLVER_ID,
-    status: 'PASS',
-    tests_passed: tests.length,
-    tests_total: tests.length,
-    total_elapsed_ms: totalMs,
-    results: summary,
-  };
-  receipt.receipt_blake3 = blake3Domain('noble-linkset-d2-receipt/v1', canonicalJson(receipt));
-
-  mkdirSync(dirname(RECEIPT_PATH), { recursive: true });
-  writeFileSync(RECEIPT_PATH, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
-
-  console.log(`\n[ALL PASS] ${tests.length}/${tests.length} D2 linkset solver checks passed in ${totalMs}ms`);
-  console.log(`[RECEIPT]  ${RECEIPT_PATH} (receipt_blake3=${receipt.receipt_blake3.slice(0, 16)}...)`);
 }
 
 main();

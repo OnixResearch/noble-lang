@@ -42,8 +42,10 @@ const NANODA_BIN = path.join(LEAN_DIR, 'nanoda_bin');
 const LEANCHECKER_BIN = path.join(LEAN_DIR, 'leanchecker-paranoid');
 
 const CARGO_TARGET_DIR =
-  process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target-linkset-d1';
-const NOBLE_PCC_BIN = path.join(CARGO_TARGET_DIR, 'debug', 'noble-pcc');
+  process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target-fix4';
+const NOBLE_PCC_BIN = fs.existsSync(path.join(CARGO_TARGET_DIR, 'release', 'noble-pcc'))
+  ? path.join(CARGO_TARGET_DIR, 'release', 'noble-pcc')
+  : path.join(CARGO_TARGET_DIR, 'debug', 'noble-pcc');
 
 const PROOFS_DIR = path.join(REPO_ROOT, 'verification', 'gpu-lower', 'proofs');
 const PROOF_PATH = path.join(PROOFS_DIR, 'NobleLinksetSem.lean');
@@ -65,6 +67,7 @@ const FLAGSHIP_THEOREMS = [
   'NobleLinksetSem.linkset_check_all_reachable',
   'NobleLinksetSem.linkset_check_admitted',
   'NobleLinksetSem.linkset_check_resources_bounded',
+  'NobleLinksetSem.linkset_check_same_fabric',
 ];
 
 const POSITIVE_WITNESS_THEOREMS = [
@@ -90,6 +93,7 @@ const NEGATIVE_CONTROL_THEOREMS = [
   'NobleLinksetSem.neg_unreachable_node',
   'NobleLinksetSem.neg_unsorted_nodes',
   'NobleLinksetSem.neg_cross_fabric_call',
+  'NobleLinksetSem.neg_cross_fabric_site_declared_callee',
   'NobleLinksetSem.neg_banned_checker',
 ];
 
@@ -605,11 +609,14 @@ function runRustCliE2E(workDir) {
   const lockedHash = checkJson.linkset_blake3;
   assert.equal(lockedHash.length, 64);
 
-  // 2. admit-linkset PASS
+  // 2. admit-linkset PASS (honestly reports structural_policy_ok without resolved per-node cert bundles!)
   const rAdmit = runCmd(NOBLE_PCC_BIN, ['admit-linkset', manifestPath, '--policy', policyOkPath]);
   assert.equal(rAdmit.status, 0, `admit-linkset failed:\n${rAdmit.stdout}\n${rAdmit.stderr}`);
   const admitJson = JSON.parse(rAdmit.stdout);
-  assert.equal(admitJson.admitted, true);
+  assert.equal(admitJson.status, 'structural_policy_ok');
+  assert.equal(admitJson.structural_policy_ok, true);
+  assert.equal(admitJson.admitted, false);
+  assert.equal(admitJson.certificate_bundles_verified, false);
   assert.equal(admitJson.linkset_blake3, lockedHash);
 
   // 3. Post-freeze revocation: check-linkset STILL passes with identical linkset_blake3; admit-linkset rejects E_LINKSET_REVOKED_CERT
@@ -639,6 +646,17 @@ function runRustCliE2E(workDir) {
   assert.equal(rCross.status, 1);
   assert.equal(JSON.parse(rCross.stdout).error_code, 'E_LINKSET_CROSS_FABRIC_CALL');
 
+  // 6. Cross-fabric call where caller's site explicitly declares callee fabric STILL rejected!
+  const crossSite = structuredClone(diamond);
+  crossSite.nodes[0].target_fabric = 'wasm32';
+  crossSite.nodes[1].callee_assumptions[0].target_fabric = 'wasm32';
+  crossSite.nodes[2].callee_assumptions[0].target_fabric = 'wasm32';
+  const crossSitePath = path.join(workDir, 'cross-fabric-site.json');
+  fs.writeFileSync(crossSitePath, JSON.stringify(crossSite, null, 2));
+  const rCrossSite = runCmd(NOBLE_PCC_BIN, ['check-linkset', crossSitePath]);
+  assert.equal(rCrossSite.status, 1);
+  assert.equal(JSON.parse(rCrossSite.stdout).error_code, 'E_LINKSET_CROSS_FABRIC_CALL');
+
   return {
     binary: NOBLE_PCC_BIN,
     check_linkset_pass: true,
@@ -648,6 +666,7 @@ function runRustCliE2E(workDir) {
     revoked_error_code: 'E_LINKSET_REVOKED_CERT',
     tampered_error_code: 'E_LINKSET_HASH_MISMATCH',
     cross_fabric_error_code: 'E_LINKSET_CROSS_FABRIC_CALL',
+    cross_fabric_site_declared_error_code: 'E_LINKSET_CROSS_FABRIC_CALL',
   };
 }
 

@@ -28,16 +28,19 @@
  */
 
 import {
+  DOMAIN_REPR,
   VERIFICATION_TIERS,
   blake3Domain,
   canonicalJson,
   canonicalizeValue,
   classifyTargetFabric,
+  computeReprId,
 } from '../noble-spec-dossier/dossier.mjs';
+
+export { DOMAIN_REPR, computeReprId };
 
 export const SOLVER_ID = 'noble-linkset-solver/v1';
 export const DOMAIN_LINKSET = 'noble-linkset/v1';
-export const DOMAIN_REPR = 'noble-repr/v1';
 export const DOMAIN_RESOLUTION = 'noble-resolution/v1';
 export const DOMAIN_SYSTEM_LINKSET = 'noble-system-linkset/v1';
 export const DOMAIN_REGISTRY_ROOT = 'noble-registry-root/v1';
@@ -51,27 +54,35 @@ export const DEFAULT_MAX_INSTANCES = 256;
 export const DEFAULT_SEARCH_BUDGET_STEPS = 50000;
 
 export const LINKSET_ERROR_CODES = Object.freeze({
-  E_LINKSET_SCHEMA_INVALID: 'Malformed linkset manifest or solver input',
+  E_LINKSET_SCHEMA: 'Malformed linkset manifest or solver input',
   E_LINKSET_HASH_MISMATCH: 'Manifest linkset_blake3 does not match canonical manifest bytes',
-  E_LINKSET_UNRESOLVED_SITE: 'Call site missing outgoing edge, duplicate edge, or undeclared site',
-  E_LINKSET_UNREACHABLE_NODE: 'Manifest contains node(s) unreachable from root_node_id',
-  E_LINKSET_CYCLE: 'Dependency cycle detected (rank(callee) >= rank(caller))',
-  E_LINKSET_COHERENCE_UNSAT: 'Stateful coherence / repr_id mismatch across shared StateOrigin',
-  E_LINKSET_STACK_EXCEEDED: 'Callee or root peak stack exceeds declared ABI/root stack bound',
-  E_LINKSET_GRADE_VIOLATION: 'Missing or exceeded sparse timing/step grade on edge',
-  E_LINKSET_CLOBBER_VIOLATION: 'Callee clobbers register(s) forbidden by assumed ABI',
-  E_LINKSET_CAP_VIOLATION: 'Callee or call edge requires undelegated capability',
-  E_LINKSET_OOM_VIOLATION: 'Callee narrows assumed OOM success region',
-  E_LINKSET_SPEC_MISMATCH: 'Callee spec_id does not match assumed ABI spec_id',
+  E_LINKSET_REPR_HASH_MISMATCH: 'Node repr_id does not match canonical noble-repr/v1 descriptor',
+  E_LINKSET_UNSORTED_NODES: 'Manifest nodes not strictly sorted/duplicate-free by impl_id',
+  E_LINKSET_UNSORTED_EDGES: 'Manifest edges not strictly sorted/duplicate-free by (caller_idx, site_id)',
+  E_LINKSET_UNSORTED_SITES: 'Node callee_assumptions not strictly sorted/duplicate-free by site_id',
+  E_LINKSET_NON_CANONICAL: 'Manifest set field (clobbers/caps/isa_required/rx_pages) unsorted or duplicate',
+  E_LINKSET_INVALID_ROOT: 'root_idx out of range or nodes empty',
+  E_LINKSET_UNBOUND_SITE: 'Call site missing outgoing edge',
+  E_LINKSET_DANGLING_EDGE: 'Edge references out-of-range node or undeclared call site',
+  E_LINKSET_UNREACHABLE_NODE: 'Manifest contains node(s) unreachable from root_idx',
+  E_LINKSET_CONTRACT_MISMATCH: 'Callee spec_id / contract_id does not match assumed site contract',
   E_LINKSET_CROSS_FABRIC_CALL: 'Direct raw call across incompatible execution fabrics forbidden',
+  E_LINKSET_STACK_EXCEEDED: 'Callee or root peak stack exceeds declared ABI/root stack bound',
+  E_LINKSET_ABSENT_STEP_GRADE: 'Callee omits required step_grade (None = unconstrained top, never 0)',
+  E_LINKSET_STEP_GRADE_EXCEEDED: 'Callee step_grade exceeds assumed site step_grade bound',
+  E_LINKSET_EXTRA_CLOBBER: 'Callee clobbers register(s) forbidden by assumed ABI',
+  E_LINKSET_CAP_LEAK: 'Callee or call edge requires undelegated capability',
+  E_LINKSET_OOM_REGION_SHRUNK: 'Callee narrows assumed OOM success region',
+  E_LINKSET_CYCLE: 'Dependency cycle detected (rank(callee) >= rank(caller))',
+  E_LINKSET_REPR_MISMATCH: 'Stateful coherence / repr_id mismatch across shared StateOrigin',
+  E_LINKSET_RX_BUDGET_EXCEEDED: 'Distinct RX pages or code bytes exceed rx_page_budget',
+  E_LINKSET_HEAP_BUDGET_EXCEEDED: 'Sum of arena bytes exceeds heap_budget',
+  E_LINKSET_INSTANCE_LIMIT_EXCEEDED: 'Instantiation count exceeds max_instances',
   E_LINKSET_TIER_DISALLOWED: 'Node verification tier disallowed by live admission policy',
-  E_LINKSET_REVOKED_CERT: 'Node impl_cert is revoked under live admission policy',
-  E_LINKSET_ISA_UNSUPPORTED: 'Node requires ISA feature(s) absent from target hardware profile',
   E_LINKSET_BANNED_CHECKER: 'Node proof checker_id is banned under live admission policy',
-  E_LINKSET_RX_BUDGET_EXCEEDED: 'Distinct RX pages or code bytes exceed rxPageBudget',
-  E_LINKSET_HEAP_BUDGET_EXCEEDED: 'Sum of arena bytes exceeds heapBudget',
-  E_LINKSET_EXPANSION_LIMIT: 'Instantiation count or polymorphic recursion depth exceeds maxInstances',
-  E_LINKSET_NOT_CANONICAL: 'Manifest nodes, edges, sites, or sets are unsorted or contain duplicates',
+  E_LINKSET_REVOKED_CERT: 'Node impl_id is revoked under live admission policy',
+  E_LINKSET_ISA_UNSUPPORTED: 'Node requires ISA feature(s) absent from target hardware profile',
+  E_LINKSET_EXPANSION_LIMIT: 'Polymorphic recursion depth or instantiation limit exceeded',
   E_LINKSET_SEARCH_BUDGET: 'Search step budget exhausted before proving UNSAT (NeedPin)',
   E_LINKSET_UNSAT: 'No feasible linkset satisfies all constraints',
   E_LINKSET_WIRE_PORT_MISMATCH: 'Cross-fabric wire port PackedLayout / direction / spec mismatch',
@@ -106,6 +117,34 @@ function isStrictlySortedUniqueStrings(arr) {
   return true;
 }
 
+function isStrictlySortedUniqueU64(arr) {
+  if (!Array.isArray(arr)) return false;
+  for (let i = 0; i < arr.length; i++) {
+    if (!Number.isInteger(arr[i]) || arr[i] < 0) return false;
+    if (i > 0 && !(arr[i - 1] < arr[i])) return false;
+  }
+  return true;
+}
+
+/** Deterministic canonical u64 page ID matching Rust `rx_pages: Vec<u64>`. */
+export function canonicalPageId(page) {
+  if (typeof page === 'number' && Number.isSafeInteger(page) && page >= 0) {
+    return page;
+  }
+  const hex = blake3Domain('noble-rx-page/v1', String(page));
+  return Number.parseInt(hex.slice(0, 13), 16);
+}
+
+/** Deterministic canonical u64 StateOrigin token matching Rust `state_token: Option<u64>`. */
+export function canonicalStateToken(tok) {
+  if (tok === null || tok === undefined) return null;
+  if (typeof tok === 'number' && Number.isSafeInteger(tok) && tok >= 0) {
+    return tok;
+  }
+  const hex = blake3Domain('noble-state-origin/v1', String(tok));
+  return Number.parseInt(hex.slice(0, 13), 16);
+}
+
 export function normalizeFabric(fabric) {
   if (typeof fabric !== 'string' || fabric.trim().length === 0) {
     return '';
@@ -119,59 +158,144 @@ export function normalizeTier(tier) {
   return meta ? meta.canonical_tier : null;
 }
 
-/**
- * Compute canonical `noble-repr/v1` representation identity:
- *   repr_id = BLAKE3("noble-repr/v1", canon{layout, abstraction_relation, dict_op_spec_ids})
- */
-export function computeReprId({ layout, abstraction_relation, dict_op_spec_ids = {} }) {
-  if (!layout || (typeof layout !== 'object' && typeof layout !== 'string')) {
-    throw new Error('computeReprId requires layout (object or non-empty string)');
+function canonicalizeOomForWire(oom) {
+  if (oom === null || oom === undefined) return 0;
+  if (typeof oom === 'number') return oom;
+  if (typeof oom === 'object') {
+    const out = {};
+    if (oom.min_guaranteed_capacity !== undefined && oom.min_guaranteed_capacity !== null) {
+      out.min_guaranteed_capacity = oom.min_guaranteed_capacity;
+    }
+    if (oom.max_entry_bytes !== undefined && oom.max_entry_bytes !== null) {
+      out.max_entry_bytes = oom.max_entry_bytes;
+    }
+    if (oom.min_free_arena_bytes !== undefined && oom.min_free_arena_bytes !== null) {
+      out.min_free_arena_bytes = oom.min_free_arena_bytes;
+    }
+    if (Object.keys(out).length === 0) return 0;
+    return out;
   }
-  if (typeof abstraction_relation !== 'string' || abstraction_relation.length === 0) {
-    throw new Error('computeReprId requires non-empty abstraction_relation string');
-  }
-  let normDictOps;
-  if (Array.isArray(dict_op_spec_ids)) {
-    normDictOps = sortedUniqueStrings(dict_op_spec_ids);
-  } else if (dict_op_spec_ids && typeof dict_op_spec_ids === 'object') {
-    normDictOps = canonicalizeValue(dict_op_spec_ids);
-  } else {
-    throw new Error('computeReprId dict_op_spec_ids must be an object map or string array');
-  }
+  return 0;
+}
 
-  const spec = canonicalizeValue({
-    layout,
-    abstraction_relation,
-    dict_op_spec_ids: normDictOps,
-  });
-  const canonical_json = JSON.stringify(spec);
-  const repr_id = blake3Domain(DOMAIN_REPR, canonical_json);
-  return {
-    domain: DOMAIN_REPR,
-    repr_id,
-    spec,
-    canonical_json,
+function stripNullOptional(obj) {
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined && v !== null) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function canonicalizeSiteForWire(s) {
+  const base = {
+    site_id: s.site_id,
+    expected_contract_id: s.expected_contract_id,
+    target_fabric: s.target_fabric,
+    max_stack_bytes: s.max_stack_bytes,
+    allowed_clobbers: s.allowed_clobbers ?? [],
+    caps: s.caps ?? [],
+    oom_success_region: canonicalizeOomForWire(s.oom_success_region),
+    caller_live_stack: s.caller_live_stack ?? 0,
+    call_overhead: s.call_overhead ?? 0,
   };
+  if (s.expected_spec_id !== undefined && s.expected_spec_id !== null) {
+    base.expected_spec_id = s.expected_spec_id;
+  }
+  if (s.assumed_abi_id !== undefined && s.assumed_abi_id !== null) {
+    base.assumed_abi_id = s.assumed_abi_id;
+  }
+  if (s.step_grade !== undefined && s.step_grade !== null) {
+    base.step_grade = s.step_grade;
+  }
+  if (s.expected_repr_id !== undefined && s.expected_repr_id !== null) {
+    base.expected_repr_id = s.expected_repr_id;
+  }
+  return canonicalizeValue(base);
+}
+
+function canonicalizeNodeForWire(n) {
+  const base = {
+    impl_id: n.impl_id,
+    contract_id: n.contract_id,
+    abi_id: n.abi_id,
+    target_fabric: n.target_fabric,
+    tier: n.tier,
+    isa_required: n.isa_required ?? [],
+    checker_id: n.checker_id,
+    max_stack_bytes: n.max_stack_bytes,
+    live_stack_bytes: n.live_stack_bytes ?? 0,
+    clobbers: n.clobbers ?? [],
+    caps: n.caps ?? [],
+    oom_success_region: canonicalizeOomForWire(n.oom_success_region),
+    rx_pages: n.rx_pages ?? [],
+    arena_bytes: n.arena_bytes ?? 0,
+    rank: n.rank,
+    callee_assumptions: (n.callee_assumptions ?? []).map(canonicalizeSiteForWire),
+  };
+  if (n.spec_id !== undefined && n.spec_id !== null) base.spec_id = n.spec_id;
+  if (n.artifact_blake3 !== undefined && n.artifact_blake3 !== null) {
+    base.artifact_blake3 = n.artifact_blake3;
+  }
+  if (n.receipt_blake3 !== undefined && n.receipt_blake3 !== null) {
+    base.receipt_blake3 = n.receipt_blake3;
+  }
+  if (n.step_grade !== undefined && n.step_grade !== null) base.step_grade = n.step_grade;
+  if (n.repr_id !== undefined && n.repr_id !== null) base.repr_id = n.repr_id;
+  if (n.repr_descriptor !== undefined && n.repr_descriptor !== null) {
+    base.repr_descriptor = canonicalizeValue(n.repr_descriptor);
+  }
+  if (n.rx_bytes !== undefined && n.rx_bytes !== null && n.rx_bytes !== 0) {
+    base.rx_bytes = n.rx_bytes;
+  }
+  return canonicalizeValue(base);
+}
+
+function canonicalizeEdgeForWire(e) {
+  const base = {
+    caller_idx: e.caller_idx,
+    site_id: e.site_id,
+    callee_idx: e.callee_idx,
+  };
+  if (e.state_token !== undefined && e.state_token !== null) base.state_token = e.state_token;
+  if (e.subsumption_blake3 !== undefined && e.subsumption_blake3 !== null) {
+    base.subsumption_blake3 = e.subsumption_blake3;
+  }
+  return canonicalizeValue(base);
 }
 
 /**
- * Compute canonical immutable `linkset_blake3` over ONLY immutable structural manifest fields.
+ * Compute canonical immutable `noble-linkset/v1` core matching Rust
+ * `crates/noble-pcc/src/linkset.rs:CanonicalLinksetPayload` bit-for-bit!
  * Policy epoch, live revocations, solver_id, and registry_root are NEVER hashed into `linkset_blake3`.
  */
 export function extractImmutableManifestCore(manifest) {
   if (!manifest || typeof manifest !== 'object') {
     throw new Error('extractImmutableManifestCore requires manifest object');
   }
-  return {
+  const core = {
     schema: manifest.schema,
-    root_abi_id: manifest.root_abi_id,
-    root_node_id: manifest.root_node_id,
-    target_fabric: manifest.target_fabric,
-    budgets: manifest.budgets,
-    nodes: manifest.nodes,
-    edges: manifest.edges,
-    state_token_aliases: manifest.state_token_aliases ?? [],
+    root_idx: manifest.root_idx,
+    nodes: (manifest.nodes ?? []).map(canonicalizeNodeForWire),
+    edges: (manifest.edges ?? []).map(canonicalizeEdgeForWire),
+    rx_page_budget: manifest.rx_page_budget,
+    heap_budget: manifest.heap_budget,
+    max_instances: manifest.max_instances,
   };
+  if (manifest.rx_page_size !== undefined && manifest.rx_page_size !== null) {
+    core.rx_page_size = manifest.rx_page_size;
+  }
+  if (manifest.rx_byte_budget !== undefined && manifest.rx_byte_budget !== null) {
+    core.rx_byte_budget = manifest.rx_byte_budget;
+  }
+  if (manifest.root_max_stack_bytes !== undefined && manifest.root_max_stack_bytes !== null) {
+    core.root_max_stack_bytes = manifest.root_max_stack_bytes;
+  }
+  if (Array.isArray(manifest.state_token_aliases) && manifest.state_token_aliases.length > 0) {
+    core.state_token_aliases = manifest.state_token_aliases;
+  }
+  return canonicalizeValue(core);
 }
 
 export function computeLinksetBlake3(manifest) {
@@ -183,12 +307,50 @@ export function computeLinksetBlake3(manifest) {
   };
 }
 
-export function computePolicyId(policy, targetProfile = null) {
-  const payload = canonicalizeValue({
-    policy: normalizePolicyForHash(policy),
-    target_profile: targetProfile ? normalizeTargetProfile(targetProfile) : null,
+/**
+ * Build canonical Rust `AdmitPolicy` wire JSON matching `crates/noble-pcc/src/linkset.rs:AdmitPolicy`.
+ */
+export function toAdmitPolicyJson(livePolicy = {}, targetProfile = null) {
+  const rawTiers =
+    livePolicy.allowed_tiers ?? livePolicy.allowedTiers ?? ['T1_NATIVE_BYTES'];
+  const allowed_tiers = sortedUniqueStrings(
+    rawTiers.map((t) => {
+      const ct = normalizeTier(t);
+      if (!ct) throw new Error(`Unknown verification tier in policy: ${t}`);
+      return ct;
+    }),
+  );
+  const banned_checkers = sortedUniqueStrings(
+    livePolicy.banned_checkers ?? livePolicy.bannedCheckers ?? [],
+  );
+  const revoked_impls = sortedUniqueStrings(
+    livePolicy.revoked_impls ?? livePolicy.revokedCerts ?? livePolicy.revoked_certs ?? [],
+  );
+  const rawIsa =
+    livePolicy.isa_profile ??
+    targetProfile?.isaFeatures ??
+    targetProfile?.isa_features ??
+    [];
+  const isa_profile = sortedUniqueStrings(rawIsa);
+  return canonicalizeValue({
+    allowed_tiers,
+    banned_checkers,
+    revoked_impls,
+    isa_profile,
   });
-  return blake3Domain(DOMAIN_POLICY, JSON.stringify(payload));
+}
+
+/**
+ * Computes canonical `noble-policy/v1` digest matching `crates/noble-pcc/src/linkset.rs:compute_policy_blake3`
+ * bit-for-bit!
+ */
+export function computePolicyBlake3(livePolicy = {}, targetProfile = null) {
+  const admitPol = toAdmitPolicyJson(livePolicy, targetProfile);
+  return blake3Domain(DOMAIN_POLICY, canonicalJson(admitPol));
+}
+
+export function computePolicyId(policy, targetProfile = null) {
+  return computePolicyBlake3(policy, targetProfile);
 }
 
 export function computeResolutionRecord({
@@ -317,51 +479,63 @@ function normalizeOomRegion(oom) {
 }
 
 function checkOomSubsumption(calleeOom, assumedOom) {
-  if (!assumedOom) return { ok: true };
-  if (!calleeOom) {
-    return { ok: false, reason: 'callee drops assumed OOM success region' };
+  const c = canonicalizeOomForWire(calleeOom);
+  const a = canonicalizeOomForWire(assumedOom);
+  if (typeof c === 'number' && typeof a === 'number') {
+    return c >= a
+      ? { ok: true }
+      : { ok: false, reason: `callee oom_success_region (${c}) < assumed (${a})` };
+  }
+  if (typeof c === 'object' && typeof a === 'number') {
+    if (a === 0) return { ok: true };
+    if (c.min_guaranteed_capacity !== undefined && c.min_guaranteed_capacity >= a) {
+      return { ok: true };
+    }
+    return { ok: false, reason: `callee structured oom_success_region does not cover scalar ${a}` };
+  }
+  if (typeof c === 'number' && typeof a === 'object') {
+    return { ok: false, reason: 'callee drops assumed structured OOM success region' };
   }
   if (
-    assumedOom.min_guaranteed_capacity !== undefined &&
-    (calleeOom.min_guaranteed_capacity === undefined ||
-      calleeOom.min_guaranteed_capacity < assumedOom.min_guaranteed_capacity)
+    a.min_guaranteed_capacity !== undefined &&
+    (c.min_guaranteed_capacity === undefined || c.min_guaranteed_capacity < a.min_guaranteed_capacity)
   ) {
     return {
       ok: false,
-      reason: `callee min_guaranteed_capacity (${calleeOom.min_guaranteed_capacity ?? 'none'}) < assumed (${assumedOom.min_guaranteed_capacity})`,
+      reason: `callee min_guaranteed_capacity (${c.min_guaranteed_capacity ?? 'none'}) < assumed (${a.min_guaranteed_capacity})`,
     };
   }
   if (
-    assumedOom.max_entry_bytes !== undefined &&
-    (calleeOom.max_entry_bytes === undefined || calleeOom.max_entry_bytes < assumedOom.max_entry_bytes)
+    a.max_entry_bytes !== undefined &&
+    (c.max_entry_bytes === undefined || c.max_entry_bytes < a.max_entry_bytes)
   ) {
     return {
       ok: false,
-      reason: `callee max_entry_bytes (${calleeOom.max_entry_bytes ?? 'none'}) < assumed (${assumedOom.max_entry_bytes})`,
+      reason: `callee max_entry_bytes (${c.max_entry_bytes ?? 'none'}) < assumed (${a.max_entry_bytes})`,
     };
   }
   if (
-    assumedOom.min_free_arena_bytes !== undefined &&
-    (calleeOom.min_free_arena_bytes === undefined ||
-      calleeOom.min_free_arena_bytes > assumedOom.min_free_arena_bytes)
+    a.min_free_arena_bytes !== undefined &&
+    (c.min_free_arena_bytes === undefined || c.min_free_arena_bytes > a.min_free_arena_bytes)
   ) {
     return {
       ok: false,
-      reason: `callee min_free_arena_bytes (${calleeOom.min_free_arena_bytes ?? 'none'}) > assumed (${assumedOom.min_free_arena_bytes})`,
+      reason: `callee min_free_arena_bytes (${c.min_free_arena_bytes ?? 'none'}) > assumed (${a.min_free_arena_bytes})`,
     };
   }
   return { ok: true };
 }
 
 /**
- * Rule C2: Exact edge subsumption check `abi(callee) ⊑ assumed` + per-edge delegated capabilities.
+ * Rule C2: Exact edge subsumption check `abi(callee) ⊑ assumed` + caller/callee fabric equality
+ * + per-edge delegated capabilities.
  */
 export function checkEdgeSubsumption(callee, assumed, caller = null) {
   if (!callee || !assumed) {
-    return { ok: false, code: 'E_LINKSET_SCHEMA_INVALID', reason: 'Missing callee or assumed ABI' };
+    return { ok: false, code: 'E_LINKSET_SCHEMA', reason: 'Missing callee or assumed ABI' };
   }
 
-  // 1. Target fabric equality (raw cross-fabric call forbidden!)
+  // 1. Target fabric equality across caller, assumed site, AND callee (raw cross-fabric call forbidden!)
   const calleeFabric = normalizeFabric(callee.target_fabric);
   const assumedFabric = assumed.target_fabric ? normalizeFabric(assumed.target_fabric) : calleeFabric;
   const callerFabric = caller ? normalizeFabric(caller.target_fabric) : assumedFabric;
@@ -374,13 +548,23 @@ export function checkEdgeSubsumption(callee, assumed, caller = null) {
     };
   }
 
-  // 2. Behavioral spec_id equality
-  if (assumed.spec_id && callee.spec_id !== assumed.spec_id) {
+  // 2. Behavioral spec_id / contract_id match
+  const expSpec = assumed.expected_spec_id ?? assumed.spec_id ?? null;
+  if (expSpec) {
+    if (callee.spec_id !== expSpec) {
+      return {
+        ok: false,
+        code: 'E_LINKSET_CONTRACT_MISMATCH',
+        reason: `spec_id mismatch: callee=${callee.spec_id} != assumed=${expSpec}`,
+        detail: { callee_spec_id: callee.spec_id, assumed_spec_id: expSpec },
+      };
+    }
+  } else if (assumed.expected_contract_id && callee.contract_id !== assumed.expected_contract_id) {
     return {
       ok: false,
-      code: 'E_LINKSET_SPEC_MISMATCH',
-      reason: `spec_id mismatch: callee=${callee.spec_id} != assumed=${assumed.spec_id}`,
-      detail: { callee_spec_id: callee.spec_id, assumed_spec_id: assumed.spec_id },
+      code: 'E_LINKSET_CONTRACT_MISMATCH',
+      reason: `contract_id mismatch: callee=${callee.contract_id} != assumed=${assumed.expected_contract_id}`,
+      detail: { callee_contract_id: callee.contract_id, assumed_contract_id: assumed.expected_contract_id },
     };
   }
 
@@ -398,14 +582,14 @@ export function checkEdgeSubsumption(callee, assumed, caller = null) {
     };
   }
 
-  // 4. Clobbers subset: callee.clobbers ⊆ assumed.clobbers
-  const assumedClobbers = new Set(assumed.clobbers ?? assumed.allowed_clobbers ?? []);
+  // 4. Clobbers subset: callee.clobbers ⊆ assumed.allowed_clobbers
+  const assumedClobbers = new Set(assumed.allowed_clobbers ?? assumed.clobbers ?? []);
   const calleeClobbers = callee.clobbers ?? callee.allowed_clobbers ?? [];
   const extraClobbers = calleeClobbers.filter((r) => !assumedClobbers.has(r));
   if (extraClobbers.length > 0) {
     return {
       ok: false,
-      code: 'E_LINKSET_CLOBBER_VIOLATION',
+      code: 'E_LINKSET_EXTRA_CLOBBER',
       reason: `Callee clobbers forbidden register(s): ${extraClobbers.join(', ')}`,
       detail: { extra_clobbers: extraClobbers },
     };
@@ -419,7 +603,7 @@ export function checkEdgeSubsumption(callee, assumed, caller = null) {
     if (calleeStep === null || calleeStep === undefined) {
       return {
         ok: false,
-        code: 'E_LINKSET_GRADE_VIOLATION',
+        code: 'E_LINKSET_ABSENT_STEP_GRADE',
         reason: `Assumed ABI requires step_grade <= ${assumedStep}, but callee supplies none (unconstrained ⊤)`,
         detail: { assumed_step_grade: assumedStep, callee_step_grade: null, kind: 'absent_step_grade' },
       };
@@ -427,7 +611,7 @@ export function checkEdgeSubsumption(callee, assumed, caller = null) {
     if (calleeStep > assumedStep) {
       return {
         ok: false,
-        code: 'E_LINKSET_GRADE_VIOLATION',
+        code: 'E_LINKSET_STEP_GRADE_EXCEEDED',
         reason: `Callee step_grade ${calleeStep} > assumed ${assumedStep}`,
         detail: { assumed_step_grade: assumedStep, callee_step_grade: calleeStep, kind: 'step_grade_exceeded' },
       };
@@ -442,7 +626,7 @@ export function checkEdgeSubsumption(callee, assumed, caller = null) {
   if (extraCalleeCaps.length > 0) {
     return {
       ok: false,
-      code: 'E_LINKSET_CAP_VIOLATION',
+      code: 'E_LINKSET_CAP_LEAK',
       reason: `Callee requires undelegated capability(ies): ${extraCalleeCaps.join(', ')}`,
       detail: { extra_caps: extraCalleeCaps, assumed_caps: assumedCapsArr, callee_caps: calleeCaps },
     };
@@ -453,7 +637,7 @@ export function checkEdgeSubsumption(callee, assumed, caller = null) {
     if (undelegatedByCaller.length > 0) {
       return {
         ok: false,
-        code: 'E_LINKSET_CAP_VIOLATION',
+        code: 'E_LINKSET_CAP_LEAK',
         reason: `Call site attempts to delegate capability(ies) not held by caller: ${undelegatedByCaller.join(', ')}`,
         detail: { undelegated_caps: undelegatedByCaller, caller_caps: caller.caps, assumed_caps: assumedCapsArr },
       };
@@ -465,29 +649,30 @@ export function checkEdgeSubsumption(callee, assumed, caller = null) {
   if (!oomCheck.ok) {
     return {
       ok: false,
-      code: 'E_LINKSET_OOM_VIOLATION',
+      code: 'E_LINKSET_OOM_REGION_SHRUNK',
       reason: oomCheck.reason,
       detail: { callee_oom: callee.oom_success_region, assumed_oom: assumed.oom_success_region },
     };
   }
 
   // 8. Explicit repr_id requirement on assumed ABI (if pinned at the site)
-  if (assumed.repr_id !== null && assumed.repr_id !== undefined) {
-    if (callee.repr_id !== assumed.repr_id) {
+  const expRepr = assumed.expected_repr_id ?? assumed.repr_id ?? null;
+  if (expRepr !== null && expRepr !== undefined) {
+    if (callee.repr_id !== expRepr) {
       return {
         ok: false,
-        code: 'E_LINKSET_COHERENCE_UNSAT',
-        reason: `Callee repr_id ${callee.repr_id ?? 'null'} != assumed repr_id ${assumed.repr_id}`,
-        detail: { callee_repr_id: callee.repr_id ?? null, assumed_repr_id: assumed.repr_id },
+        code: 'E_LINKSET_REPR_MISMATCH',
+        reason: `Callee repr_id ${callee.repr_id ?? 'null'} != assumed repr_id ${expRepr}`,
+        detail: { callee_repr_id: callee.repr_id ?? null, assumed_repr_id: expRepr },
       };
     }
   }
 
   const edgeWitness = canonicalizeValue({
-    assumed_abi_id: assumed.abi_id ?? null,
+    assumed_abi_id: assumed.assumed_abi_id ?? assumed.abi_id ?? null,
     callee_abi_id: callee.abi_id,
     callee_impl_id: callee.impl_id,
-    spec_id: callee.spec_id,
+    spec_id: callee.spec_id ?? null,
     target_fabric: calleeFabric,
   });
   const subsumption_blake3 = blake3Domain(DOMAIN_SUBSUMPTION, JSON.stringify(edgeWitness));
@@ -571,7 +756,7 @@ export class ReprUnionFind {
     if (reprId === null || reprId === undefined) {
       return {
         ok: false,
-        code: 'E_LINKSET_COHERENCE_UNSAT',
+        code: 'E_LINKSET_REPR_MISMATCH',
         reason: 'stateful_missing_repr_id',
         state_token: token,
         repr_id_a: null,
@@ -592,7 +777,7 @@ export class ReprUnionFind {
     }
     return {
       ok: false,
-      code: 'E_LINKSET_COHERENCE_UNSAT',
+      code: 'E_LINKSET_REPR_MISMATCH',
       reason: classifyReprMismatch(existing, chainEntry),
       state_token: token,
       repr_id_a: existing.repr_id,
@@ -611,7 +796,7 @@ export class ReprUnionFind {
     if (bA && bB && bA.repr_id !== bB.repr_id) {
       return {
         ok: false,
-        code: 'E_LINKSET_COHERENCE_UNSAT',
+        code: 'E_LINKSET_REPR_MISMATCH',
         reason: classifyReprMismatch(bA, bB.chain),
         state_token: `${tokenA}==${tokenB}`,
         repr_id_a: bA.repr_id,
@@ -837,29 +1022,30 @@ export function canonicalizeRegistry(registrySnapshot, defaultCallOverhead = DEF
  * ========================================================================= */
 
 function computeRxUsage(nodes, rxPageSize) {
-  const distinctPageIds = new Set();
+  const distinctPages = new Set();
   let unpagedRxBytes = 0;
   let totalDistinctRxBytes = 0;
   for (const n of nodes) {
     const rxBytes = n.rx_bytes ?? 0;
     totalDistinctRxBytes += rxBytes;
-    const pages = n.rx_page_ids ?? [];
+    const pages = n.rx_pages ?? n.rx_page_ids ?? [];
     if (pages.length > 0) {
-      for (const p of pages) distinctPageIds.add(p);
+      for (const p of pages) distinctPages.add(canonicalPageId(p));
     } else {
       unpagedRxBytes += rxBytes;
     }
   }
   const unpagedPages = unpagedRxBytes === 0 ? 0 : Math.ceil(unpagedRxBytes / rxPageSize);
   return {
-    distinct_rx_page_ids: Array.from(distinctPageIds).sort(cmpStr),
-    distinct_rx_pages: distinctPageIds.size + unpagedPages,
+    distinct_rx_page_ids: Array.from(distinctPages).sort((a, b) => a - b),
+    distinct_rx_pages: distinctPages.size + unpagedPages,
     total_distinct_rx_bytes: totalDistinctRxBytes,
   };
 }
 
 /**
- * Independent structural & proof-level linkset checker (D1 Rules C1–C4, C6–C7 + hash integrity).
+ * Independent structural & proof-level linkset checker (Unified D1/D2 Rules C1–C4, C6–C7 + hash integrity).
+ * Mirrors `crates/noble-pcc/src/linkset.rs:check_locked` 1:1 (exact same schema, hash, and E_LINKSET_* codes!).
  * Does NOT depend on live policy epochs or revocations (those live strictly in `authorizeNow`).
  */
 export function checkLocked(manifest) {
@@ -871,114 +1057,88 @@ export function checkLocked(manifest) {
   });
 
   if (!manifest || typeof manifest !== 'object') {
-    return fail('E_LINKSET_SCHEMA_INVALID', 'Manifest must be an object');
+    return fail('E_LINKSET_SCHEMA', 'Manifest must be an object');
   }
   if (manifest.schema !== DOMAIN_LINKSET) {
-    return fail('E_LINKSET_SCHEMA_INVALID', `Expected schema ${DOMAIN_LINKSET}, got ${manifest.schema}`);
+    return fail('E_LINKSET_SCHEMA', `Expected schema ${DOMAIN_LINKSET}, got ${manifest.schema}`);
   }
-  // Ensure live policy fields never leaked into the immutable manifest core
   if (
     manifest.policy_epoch !== undefined ||
     manifest.revocations !== undefined ||
-    manifest.revoked_certs !== undefined
+    manifest.revoked_certs !== undefined ||
+    manifest.revoked_impls !== undefined
   ) {
     return fail(
-      'E_LINKSET_SCHEMA_INVALID',
+      'E_LINKSET_SCHEMA',
       'Immutable linkset manifest must NOT contain live policy_epoch or revocations',
     );
   }
-  if (typeof manifest.linkset_blake3 !== 'string' || manifest.linkset_blake3.length !== 64) {
-    return fail('E_LINKSET_SCHEMA_INVALID', 'Manifest missing 64-hex linkset_blake3');
+  const rxPageSize = manifest.rx_page_size ?? DEFAULT_RX_PAGE_SIZE;
+  if (!Number.isInteger(rxPageSize) || rxPageSize <= 0) {
+    return fail('E_LINKSET_SCHEMA', `Invalid rx_page_size: ${rxPageSize}`);
   }
 
   // Hash integrity check
   const { linkset_blake3: expectedHash } = computeLinksetBlake3(manifest);
-  if (manifest.linkset_blake3 !== expectedHash) {
-    return fail('E_LINKSET_HASH_MISMATCH', 'Manifest linkset_blake3 does not match canonical payload', {
-      declared: manifest.linkset_blake3,
-      expected: expectedHash,
-    });
+  if (manifest.linkset_blake3 !== undefined && manifest.linkset_blake3 !== null) {
+    if (manifest.linkset_blake3 !== expectedHash) {
+      return fail('E_LINKSET_HASH_MISMATCH', 'Manifest linkset_blake3 does not match canonical payload', {
+        declared: manifest.linkset_blake3,
+        expected: expectedHash,
+      });
+    }
   }
 
-  const { nodes, edges, budgets, root_node_id, target_fabric } = manifest;
-  if (!Array.isArray(nodes) || !Array.isArray(edges) || !budgets || typeof budgets !== 'object') {
-    return fail('E_LINKSET_SCHEMA_INVALID', 'Manifest missing nodes, edges, or budgets');
-  }
-  if (nodes.length === 0) {
-    return fail('E_LINKSET_SCHEMA_INVALID', 'Manifest must contain at least the root node');
+  const { nodes, edges, root_idx } = manifest;
+  if (!Array.isArray(nodes) || !Array.isArray(edges)) {
+    return fail('E_LINKSET_SCHEMA', 'Manifest missing nodes or edges arrays');
   }
 
-  // --- Rule C7: Canonicalization (strictly sorted, duplicate-free nodes, edges, sites, sets) ---
-  const nodeMap = new Map();
+  // Verify embedded repr_descriptor integrity against repr_id
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
-    if (!n || typeof n.node_id !== 'string' || n.node_id.length === 0) {
-      return fail('E_LINKSET_SCHEMA_INVALID', `Invalid node at index ${i}`);
-    }
-    if (i > 0 && !(nodes[i - 1].node_id < n.node_id)) {
-      return fail('E_LINKSET_NOT_CANONICAL', `Nodes not strictly sorted/unique at index ${i} (${n.node_id})`, {
-        prev_node_id: nodes[i - 1].node_id,
-        node_id: n.node_id,
-      });
-    }
-    if (
-      !isStrictlySortedUniqueStrings(n.isa_required ?? []) ||
-      !isStrictlySortedUniqueStrings(n.clobbers ?? []) ||
-      !isStrictlySortedUniqueStrings(n.caps ?? []) ||
-      !isStrictlySortedUniqueStrings(n.rx_page_ids ?? [])
-    ) {
-      return fail('E_LINKSET_NOT_CANONICAL', `Unsorted or duplicate set field on node ${n.node_id}`, {
-        node_id: n.node_id,
-      });
-    }
-    const sites = n.callee_assumptions ?? [];
-    if (!Array.isArray(sites)) {
-      return fail('E_LINKSET_SCHEMA_INVALID', `Invalid callee_assumptions on node ${n.node_id}`);
-    }
-    for (let j = 0; j < sites.length; j++) {
-      if (typeof sites[j].site_id !== 'string' || sites[j].site_id.length === 0) {
-        return fail('E_LINKSET_SCHEMA_INVALID', `Invalid site_id on node ${n.node_id}`);
-      }
-      if (j > 0 && !(sites[j - 1].site_id < sites[j].site_id)) {
-        return fail(
-          'E_LINKSET_NOT_CANONICAL',
-          `callee_assumptions not strictly sorted/unique on node ${n.node_id}`,
-          { node_id: n.node_id, site_id: sites[j].site_id },
-        );
-      }
-    }
-    // Verify repr_spec integrity if attached (prevents forged repr_id!)
-    if (n.repr_spec) {
-      const recomputed = computeReprId(n.repr_spec).repr_id;
+    if (n?.repr_descriptor) {
+      const recomputed = computeReprId(n.repr_descriptor).repr_id;
       if (recomputed !== n.repr_id) {
-        return fail('E_LINKSET_COHERENCE_UNSAT', `Node ${n.node_id} repr_id does not match repr_spec`, {
-          node_id: n.node_id,
-          declared_repr_id: n.repr_id,
+        return fail('E_LINKSET_REPR_HASH_MISMATCH', `Node[${i}] (${n.impl_id}) repr_id does not match repr_descriptor`, {
+          node_idx: i,
+          impl_id: n.impl_id,
+          declared_repr_id: n.repr_id ?? null,
           expected_repr_id: recomputed,
         });
       }
     }
-    nodeMap.set(n.node_id, n);
+  }
+
+  // --- Rule C7: Canonicalization (strictly sorted, duplicate-free nodes, edges, sites, sets) ---
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (!n || typeof n.impl_id !== 'string' || n.impl_id.length === 0) {
+      return fail('E_LINKSET_SCHEMA', `Invalid node at index ${i}`);
+    }
+    if (i > 0 && !(nodes[i - 1].impl_id < n.impl_id)) {
+      return fail('E_LINKSET_UNSORTED_NODES', `Nodes not strictly sorted/unique by impl_id at index ${i}`, {
+        prev_impl_id: nodes[i - 1].impl_id,
+        impl_id: n.impl_id,
+      });
+    }
   }
 
   for (let i = 0; i < edges.length; i++) {
     const e = edges[i];
     if (
       !e ||
-      typeof e.caller_node_id !== 'string' ||
-      typeof e.site_id !== 'string' ||
-      typeof e.callee_node_id !== 'string'
+      !Number.isInteger(e.caller_idx) ||
+      !Number.isInteger(e.site_id) ||
+      !Number.isInteger(e.callee_idx)
     ) {
-      return fail('E_LINKSET_SCHEMA_INVALID', `Invalid edge at index ${i}`);
+      return fail('E_LINKSET_SCHEMA', `Invalid edge at index ${i}`);
     }
     if (i > 0) {
       const prev = edges[i - 1];
-      const ord =
-        cmpStr(prev.caller_node_id, e.caller_node_id) ||
-        cmpStr(prev.site_id, e.site_id) ||
-        cmpStr(prev.callee_node_id, e.callee_node_id);
-      if (!(ord < 0)) {
-        return fail('E_LINKSET_NOT_CANONICAL', `Edges not strictly sorted/unique at index ${i}`, {
+      const cmp = prev.caller_idx - e.caller_idx || prev.site_id - e.site_id;
+      if (!(cmp < 0)) {
+        return fail('E_LINKSET_UNSORTED_EDGES', `Edges not strictly sorted/unique at index ${i}`, {
           prev_edge: prev,
           edge: e,
         });
@@ -986,241 +1146,220 @@ export function checkLocked(manifest) {
     }
   }
 
-  // --- Rule C1: Closure & Reachability ---
-  const rootNode = nodeMap.get(root_node_id);
-  if (!rootNode) {
-    return fail('E_LINKSET_SCHEMA_INVALID', `root_node_id "${root_node_id}" not found in nodes`);
-  }
-
-  const outEdgesByNode = new Map();
-  for (const n of nodes) outEdgesByNode.set(n.node_id, []);
-  const edgeByCallerSite = new Map();
-
-  for (const e of edges) {
-    if (!nodeMap.has(e.caller_node_id) || !nodeMap.has(e.callee_node_id)) {
-      return fail('E_LINKSET_SCHEMA_INVALID', `Edge references missing node: ${e.caller_node_id} -> ${e.callee_node_id}`);
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    const sites = n.callee_assumptions ?? [];
+    if (!Array.isArray(sites)) {
+      return fail('E_LINKSET_SCHEMA', `Invalid callee_assumptions on node ${n.impl_id}`);
     }
-    const key = `${e.caller_node_id}::${e.site_id}`;
-    if (edgeByCallerSite.has(key)) {
-      return fail('E_LINKSET_UNRESOLVED_SITE', `Duplicate outgoing edge for site ${key}`, {
-        caller_node_id: e.caller_node_id,
-        site_id: e.site_id,
+    for (let j = 0; j < sites.length; j++) {
+      if (!Number.isInteger(sites[j].site_id) || sites[j].site_id < 0) {
+        return fail('E_LINKSET_SCHEMA', `Invalid site_id on node ${n.impl_id}`);
+      }
+      if (j > 0 && !(sites[j - 1].site_id < sites[j].site_id)) {
+        return fail('E_LINKSET_UNSORTED_SITES', `callee_assumptions not strictly sorted on node ${n.impl_id}`, {
+          impl_id: n.impl_id,
+          site_id: sites[j].site_id,
+        });
+      }
+    }
+    if (
+      !isStrictlySortedUniqueStrings(n.clobbers ?? []) ||
+      !isStrictlySortedUniqueStrings(n.caps ?? []) ||
+      !isStrictlySortedUniqueStrings(n.isa_required ?? []) ||
+      !isStrictlySortedUniqueU64(n.rx_pages ?? [])
+    ) {
+      return fail('E_LINKSET_NON_CANONICAL', `Unsorted or duplicate set field on node ${n.impl_id}`, {
+        impl_id: n.impl_id,
       });
     }
-    edgeByCallerSite.set(key, e);
-    outEdgesByNode.get(e.caller_node_id).push(e);
-  }
-
-  for (const n of nodes) {
-    const declaredSites = new Set();
-    for (const s of n.callee_assumptions ?? []) {
-      declaredSites.add(s.site_id);
-      const key = `${n.node_id}::${s.site_id}`;
-      if (!edgeByCallerSite.has(key)) {
-        return fail('E_LINKSET_UNRESOLVED_SITE', `Missing outgoing edge for call site ${key}`, {
-          caller_node_id: n.node_id,
-          site_id: s.site_id,
-        });
-      }
-    }
-    for (const e of outEdgesByNode.get(n.node_id)) {
-      if (!declaredSites.has(e.site_id)) {
-        return fail('E_LINKSET_UNRESOLVED_SITE', `Edge references undeclared site ${n.node_id}::${e.site_id}`, {
-          caller_node_id: n.node_id,
-          site_id: e.site_id,
+    for (const site of sites) {
+      if (
+        !isStrictlySortedUniqueStrings(site.allowed_clobbers ?? []) ||
+        !isStrictlySortedUniqueStrings(site.caps ?? [])
+      ) {
+        return fail('E_LINKSET_NON_CANONICAL', `Unsorted allowed_clobbers/caps on node ${n.impl_id} site ${site.site_id}`, {
+          impl_id: n.impl_id,
+          site_id: site.site_id,
         });
       }
     }
   }
 
-  // BFS reachability from root_node_id
-  const reachable = new Set([root_node_id]);
-  const queue = [root_node_id];
+  // --- Rule C1a: Root bounds & 1-to-1 site-to-edge closure ---
+  if (nodes.length === 0 || !Number.isInteger(root_idx) || root_idx < 0 || root_idx >= nodes.length) {
+    return fail('E_LINKSET_INVALID_ROOT', `root_idx ${root_idx} out of range for ${nodes.length} nodes`);
+  }
+
+  const edgeBySite = new Map();
+  const adj = Array.from({ length: nodes.length }, () => []);
+  for (const e of edges) {
+    if (e.caller_idx < 0 || e.caller_idx >= nodes.length || e.callee_idx < 0 || e.callee_idx >= nodes.length) {
+      return fail('E_LINKSET_DANGLING_EDGE', `Edge references out-of-range node index`);
+    }
+    const caller = nodes[e.caller_idx];
+    if (!(caller.callee_assumptions ?? []).some((s) => s.site_id === e.site_id)) {
+      return fail('E_LINKSET_DANGLING_EDGE', `Edge (${e.caller_idx}, site=${e.site_id}) has no matching call site`);
+    }
+    const key = `${e.caller_idx}::${e.site_id}`;
+    if (edgeBySite.has(key)) {
+      return fail('E_LINKSET_UNSORTED_EDGES', `Duplicate edge for ${key}`);
+    }
+    edgeBySite.set(key, e);
+    adj[e.caller_idx].push(e.callee_idx);
+  }
+
+  for (let u = 0; u < nodes.length; u++) {
+    for (const s of nodes[u].callee_assumptions ?? []) {
+      const key = `${u}::${s.site_id}`;
+      if (!edgeBySite.has(key)) {
+        return fail('E_LINKSET_UNBOUND_SITE', `Node[${u}] (${nodes[u].impl_id}) site ${s.site_id} has no outgoing edge`);
+      }
+    }
+  }
+
+  // --- Rule C1b: Exact reachability from root_idx ---
+  const visited = new Array(nodes.length).fill(false);
+  visited[root_idx] = true;
+  const queue = [root_idx];
   while (queue.length > 0) {
-    const cur = queue.shift();
-    for (const e of outEdgesByNode.get(cur)) {
-      if (!reachable.has(e.callee_node_id)) {
-        reachable.add(e.callee_node_id);
-        queue.push(e.callee_node_id);
+    const u = queue.shift();
+    for (const v of adj[u]) {
+      if (!visited[v]) {
+        visited[v] = true;
+        queue.push(v);
       }
     }
   }
-  if (reachable.size !== nodes.length) {
-    const unreachable = nodes.filter((n) => !reachable.has(n.node_id)).map((n) => n.node_id);
-    return fail(
-      'E_LINKSET_UNREACHABLE_NODE',
-      `Manifest contains ${unreachable.length} unreachable node(s): ${unreachable.join(', ')}`,
-      { unreachable_nodes: unreachable },
-    );
-  }
-
-  // --- Rule C3: Acyclicity via Strict Rank (rank(callee) < rank(caller)) ---
-  for (const n of nodes) {
-    if (!Number.isInteger(n.rank) || n.rank < 0) {
-      return fail('E_LINKSET_CYCLE', `Node ${n.node_id} has invalid rank ${n.rank}`);
-    }
-  }
-  for (const e of edges) {
-    const caller = nodeMap.get(e.caller_node_id);
-    const callee = nodeMap.get(e.callee_node_id);
-    if (!(callee.rank < caller.rank)) {
-      return fail(
-        'E_LINKSET_CYCLE',
-        `Strict rank violated on edge ${caller.node_id} (rank ${caller.rank}) -> ${callee.node_id} (rank ${callee.rank})`,
-        {
-          caller_node_id: caller.node_id,
-          caller_rank: caller.rank,
-          callee_node_id: callee.node_id,
-          callee_rank: callee.rank,
-          site_id: e.site_id,
-        },
-      );
-    }
-  }
-
-  // --- Rule C2: Edge Subsumption + Same Fabric ---
-  const manifestFabric = normalizeFabric(target_fabric);
-  for (const n of nodes) {
-    if (normalizeFabric(n.target_fabric) !== manifestFabric) {
-      return fail(
-        'E_LINKSET_CROSS_FABRIC_CALL',
-        `Node ${n.node_id} fabric "${n.target_fabric}" != manifest fabric "${manifestFabric}"`,
-        { node_id: n.node_id, node_fabric: n.target_fabric, manifest_fabric: manifestFabric },
-      );
-    }
-  }
-  for (const e of edges) {
-    const caller = nodeMap.get(e.caller_node_id);
-    const callee = nodeMap.get(e.callee_node_id);
-    const site = caller.callee_assumptions.find((s) => s.site_id === e.site_id);
-    const sub = checkEdgeSubsumption(callee, site.assumed_abi, caller);
-    if (!sub.ok) {
-      return fail(sub.code, `Edge ${caller.node_id}::${e.site_id} -> ${callee.node_id}: ${sub.reason}`, {
-        caller_node_id: caller.node_id,
-        site_id: e.site_id,
-        callee_node_id: callee.node_id,
-        ...(sub.detail ?? {}),
+  for (let i = 0; i < visited.length; i++) {
+    if (!visited[i]) {
+      return fail('E_LINKSET_UNREACHABLE_NODE', `Node[${i}] (${nodes[i].impl_id}) is unreachable from root_idx ${root_idx}`, {
+        unreachable_idx: i,
+        impl_id: nodes[i].impl_id,
       });
     }
   }
 
-  // --- Rule C4: Stateful Coherence (`repr_id`) via Union-Find ---
+  // --- Rules C2 (Subsumption + Caller/Callee Fabric), C3 (Strict Rank), C4 (Stateful Coherence) ---
   const uf = new ReprUnionFind();
   for (const pair of manifest.state_token_aliases ?? []) {
     if (Array.isArray(pair) && pair.length === 2) {
-      const uRes = uf.union(pair[0], pair[1]);
-      if (!uRes.ok) {
-        return fail(uRes.code, `Conflicting repr_id across aliased state tokens ${pair[0]} == ${pair[1]}`, uRes);
-      }
+      uf.union(pair[0], pair[1]);
     }
   }
+
   for (const e of edges) {
-    const caller = nodeMap.get(e.caller_node_id);
-    const callee = nodeMap.get(e.callee_node_id);
-    const site = caller.callee_assumptions.find((s) => s.site_id === e.site_id);
-    const token = e.state_token ?? site.state_token ?? null;
-    if (token !== null && token !== undefined) {
-      const chainEntry = {
-        caller_node_id: caller.node_id,
+    const caller = nodes[e.caller_idx];
+    const callee = nodes[e.callee_idx];
+    const assumed = caller.callee_assumptions.find((s) => s.site_id === e.site_id);
+
+    // C3: Strict rank acyclicity
+    if (!Number.isInteger(caller.rank) || !Number.isInteger(callee.rank) || callee.rank >= caller.rank) {
+      return fail('E_LINKSET_CYCLE', `Strict rank violated on edge ${caller.impl_id} (rank ${caller.rank}) -> ${callee.impl_id} (rank ${callee.rank})`, {
+        caller_impl_id: caller.impl_id,
+        caller_rank: caller.rank,
+        callee_impl_id: callee.impl_id,
+        callee_rank: callee.rank,
         site_id: e.site_id,
-        callee_node_id: callee.node_id,
+      });
+    }
+
+    // C2: Edge subsumption + caller/callee fabric + delegated caps
+    const sub = checkEdgeSubsumption(callee, assumed, caller);
+    if (!sub.ok) {
+      return fail(sub.code, `Edge ${caller.impl_id}[site ${e.site_id}] -> ${callee.impl_id}: ${sub.reason}`, {
+        caller_impl_id: caller.impl_id,
+        site_id: e.site_id,
+        callee_impl_id: callee.impl_id,
+        ...(sub.detail ?? {}),
+      });
+    }
+
+    // C4: Stateful coherence (`repr_id`)
+    if (e.state_token !== undefined && e.state_token !== null) {
+      const bindRes = uf.bindRepr(e.state_token, callee.repr_id ?? null, {
+        caller_impl_id: caller.impl_id,
+        site_id: e.site_id,
+        callee_impl_id: callee.impl_id,
         repr_id: callee.repr_id ?? null,
-        repr_spec: callee.repr_spec ?? null,
-      };
-      const bindRes = uf.bindRepr(token, callee.repr_id ?? null, chainEntry);
+        repr_spec: callee.repr_descriptor ?? null,
+      });
       if (!bindRes.ok) {
-        return fail(
-          'E_LINKSET_COHERENCE_UNSAT',
-          `Stateful coherence violation on StateOrigin "${token}" (${bindRes.reason}): ${bindRes.repr_id_a} vs ${bindRes.repr_id_b}`,
-          bindRes,
-        );
+        return fail('E_LINKSET_REPR_MISMATCH', `Stateful coherence violation on StateOrigin ${e.state_token} (${bindRes.reason})`, bindRes);
       }
     }
   }
 
   // --- Rule C6: Resource Sums (Instances, Distinct RX Pages/Bytes, Heap Arenas, Peak Stack) ---
-  const maxInstances = budgets.max_instances ?? DEFAULT_MAX_INSTANCES;
-  if (nodes.length > maxInstances) {
-    return fail(
-      'E_LINKSET_EXPANSION_LIMIT',
-      `Node count ${nodes.length} exceeds max_instances ${maxInstances}`,
-      { node_count: nodes.length, max_instances: maxInstances },
-    );
+  if (nodes.length > manifest.max_instances) {
+    return fail('E_LINKSET_INSTANCE_LIMIT_EXCEEDED', `Node count ${nodes.length} exceeds max_instances ${manifest.max_instances}`);
   }
 
-  const rxPageSize = budgets.rx_page_size ?? DEFAULT_RX_PAGE_SIZE;
   const rxUsage = computeRxUsage(nodes, rxPageSize);
-  if (budgets.rx_page_budget !== null && budgets.rx_page_budget !== undefined) {
-    if (rxUsage.distinct_rx_pages > budgets.rx_page_budget) {
-      return fail(
-        'E_LINKSET_RX_BUDGET_EXCEEDED',
-        `Distinct RX pages ${rxUsage.distinct_rx_pages} exceeds rx_page_budget ${budgets.rx_page_budget}`,
-        { ...rxUsage, rx_page_budget: budgets.rx_page_budget },
-      );
-    }
+  if (rxUsage.distinct_rx_pages > manifest.rx_page_budget) {
+    return fail('E_LINKSET_RX_BUDGET_EXCEEDED', `Distinct RX pages ${rxUsage.distinct_rx_pages} exceeds rx_page_budget ${manifest.rx_page_budget}`, {
+      ...rxUsage,
+      rx_page_budget: manifest.rx_page_budget,
+    });
   }
-  if (budgets.rx_byte_budget !== null && budgets.rx_byte_budget !== undefined) {
-    if (rxUsage.total_distinct_rx_bytes > budgets.rx_byte_budget) {
-      return fail(
-        'E_LINKSET_RX_BUDGET_EXCEEDED',
-        `Total distinct RX bytes ${rxUsage.total_distinct_rx_bytes} exceeds rx_byte_budget ${budgets.rx_byte_budget}`,
-        { ...rxUsage, rx_byte_budget: budgets.rx_byte_budget },
-      );
-    }
+  if (
+    manifest.rx_byte_budget !== undefined &&
+    manifest.rx_byte_budget !== null &&
+    rxUsage.total_distinct_rx_bytes > manifest.rx_byte_budget
+  ) {
+    return fail('E_LINKSET_RX_BUDGET_EXCEEDED', `Total RX bytes ${rxUsage.total_distinct_rx_bytes} exceeds rx_byte_budget ${manifest.rx_byte_budget}`, {
+      ...rxUsage,
+      rx_byte_budget: manifest.rx_byte_budget,
+    });
   }
 
   let totalArenaBytes = 0;
   for (const n of nodes) totalArenaBytes += n.arena_bytes ?? 0;
-  if (budgets.heap_budget !== null && budgets.heap_budget !== undefined && totalArenaBytes > budgets.heap_budget) {
-    return fail(
-      'E_LINKSET_HEAP_BUDGET_EXCEEDED',
-      `Total arena bytes ${totalArenaBytes} exceeds heap_budget ${budgets.heap_budget}`,
-      { total_arena_bytes: totalArenaBytes, heap_budget: budgets.heap_budget },
-    );
+  if (totalArenaBytes > manifest.heap_budget) {
+    return fail('E_LINKSET_HEAP_BUDGET_EXCEEDED', `Total arena bytes ${totalArenaBytes} exceeds heap_budget ${manifest.heap_budget}`, {
+      total_arena_bytes: totalArenaBytes,
+      heap_budget: manifest.heap_budget,
+    });
   }
 
-  // Peak stack bound: post-order by ascending rank (nested calls add; sequential siblings take max!)
-  const defaultOverhead = budgets.call_overhead_bytes ?? DEFAULT_CALL_OVERHEAD_BYTES;
-  const nodesByRank = [...nodes].sort((a, b) => a.rank - b.rank || cmpStr(a.node_id, b.node_id));
-  const peakStack = new Map();
-  for (const n of nodesByRank) {
-    const out = outEdgesByNode.get(n.node_id);
-    const live = n.frame_live_bytes ?? 0;
-    let peak;
-    if (out.length === 0) {
-      peak = Math.max(live, n.max_stack_bytes ?? 0);
-    } else {
-      peak = live;
-      for (const e of out) {
-        const site = n.callee_assumptions.find((s) => s.site_id === e.site_id);
-        const overhead = site?.call_overhead_bytes ?? defaultOverhead;
-        const depth = live + overhead + peakStack.get(e.callee_node_id);
-        if (depth > peak) peak = depth;
-      }
+  // Bottom-up exact DAG peak stack in ascending rank order (nested calls add; siblings take max!)
+  const order = Array.from({ length: nodes.length }, (_, i) => i).sort((a, b) => nodes[a].rank - nodes[b].rank);
+  const peakStack = new Array(nodes.length).fill(0);
+  for (const uIdx of order) {
+    const node = nodes[uIdx];
+    let peak = node.live_stack_bytes ?? 0;
+    for (const site of node.callee_assumptions ?? []) {
+      const edge = edgeBySite.get(`${uIdx}::${site.site_id}`);
+      const callTotal = (site.caller_live_stack ?? 0) + (site.call_overhead ?? 0) + peakStack[edge.callee_idx];
+      if (callTotal > peak) peak = callTotal;
     }
-    peakStack.set(n.node_id, peak);
-    if (n.max_stack_bytes !== null && n.max_stack_bytes !== undefined && peak > n.max_stack_bytes) {
-      return fail(
-        'E_LINKSET_STACK_EXCEEDED',
-        `Node ${n.node_id} peak stack ${peak} B exceeds declared max_stack_bytes ${n.max_stack_bytes} B`,
-        { node_id: n.node_id, peak_stack: peak, max_stack_bytes: n.max_stack_bytes },
-      );
+    if (peak > node.max_stack_bytes) {
+      return fail('E_LINKSET_STACK_EXCEEDED', `Node ${node.impl_id} peak stack ${peak} B exceeds max_stack_bytes ${node.max_stack_bytes} B`, {
+        impl_id: node.impl_id,
+        peak_stack: peak,
+        max_stack_bytes: node.max_stack_bytes,
+      });
     }
+    peakStack[uIdx] = peak;
   }
 
-  const rootPeakStack = peakStack.get(root_node_id);
-  const rootMaxStack = budgets.root_max_stack_bytes ?? rootNode.max_stack_bytes;
-  if (rootMaxStack !== null && rootMaxStack !== undefined && rootPeakStack > rootMaxStack) {
-    return fail(
-      'E_LINKSET_STACK_EXCEEDED',
-      `Root peak stack ${rootPeakStack} B exceeds root_max_stack_bytes ${rootMaxStack} B`,
-      { root_node_id, root_peak_stack: rootPeakStack, root_max_stack_bytes: rootMaxStack },
-    );
+  const rootPeakStack = peakStack[root_idx];
+  const rootNode = nodes[root_idx];
+  const rootMaxStack =
+    manifest.root_max_stack_bytes !== undefined && manifest.root_max_stack_bytes !== null
+      ? Math.min(manifest.root_max_stack_bytes, rootNode.max_stack_bytes)
+      : rootNode.max_stack_bytes;
+  if (rootPeakStack > rootMaxStack) {
+    return fail('E_LINKSET_STACK_EXCEEDED', `Root peak stack ${rootPeakStack} B exceeds root max_stack_bytes ${rootMaxStack} B`, {
+      root_idx,
+      root_peak_stack: rootPeakStack,
+      root_max_stack_bytes: rootMaxStack,
+    });
   }
 
   return {
     ok: true,
-    linkset_blake3: manifest.linkset_blake3,
+    linkset_blake3: expectedHash,
     metrics: {
       node_count: nodes.length,
       edge_count: edges.length,
@@ -1234,11 +1373,12 @@ export function checkLocked(manifest) {
 }
 
 /**
- * Independent live admission checker (D1 Rule C5).
+ * Independent live admission checker (Unified D1/D2 Rule C5).
+ * Mirrors `crates/noble-pcc/src/linkset.rs:authorize_now` 1:1 (exact same `policy_blake3` & error codes!).
  * Strictly separated from `checkLocked` so revocations, banned checkers, allowed tiers,
  * and hardware ISA profiles NEVER mutate the historical `linkset_blake3`!
  */
-export function authorizeNow(manifest, livePolicy, targetProfile) {
+export function authorizeNow(manifest, livePolicy, targetProfile = null) {
   const fail = (code, message, detail = {}) => ({
     ok: false,
     code,
@@ -1247,71 +1387,73 @@ export function authorizeNow(manifest, livePolicy, targetProfile) {
     detail: canonicalizeValue(detail),
   });
 
-  if (!manifest || !Array.isArray(manifest.nodes)) {
-    return fail('E_LINKSET_SCHEMA_INVALID', 'Manifest missing nodes');
+  const locked = checkLocked(manifest);
+  if (!locked.ok) {
+    return fail(locked.code, locked.message, locked.detail);
   }
-  const pol = normalizePolicy(livePolicy);
-  const prof = normalizeTargetProfile(targetProfile);
-  const profIsaSet = new Set(prof.isa_features);
 
-  if (normalizeFabric(manifest.target_fabric) !== prof.fabric) {
-    return fail(
-      'E_LINKSET_CROSS_FABRIC_CALL',
-      `Manifest fabric "${manifest.target_fabric}" incompatible with target profile "${prof.fabric}"`,
-      { manifest_fabric: manifest.target_fabric, profile_fabric: prof.fabric },
-    );
+  const admitPol = toAdmitPolicyJson(livePolicy, targetProfile);
+  const allowedTiersSet = new Set(admitPol.allowed_tiers);
+  const bannedCheckersSet = new Set(admitPol.banned_checkers);
+  const revokedImplsSet = new Set(admitPol.revoked_impls);
+  const profIsaSet = new Set(admitPol.isa_profile);
+
+  if (targetProfile) {
+    const prof = normalizeTargetProfile(targetProfile);
+    const rootFabric = normalizeFabric(manifest.nodes[manifest.root_idx].target_fabric);
+    if (rootFabric !== prof.fabric) {
+      return fail(
+        'E_LINKSET_CROSS_FABRIC_CALL',
+        `Manifest fabric "${rootFabric}" incompatible with target profile "${prof.fabric}"`,
+        { manifest_fabric: rootFabric, profile_fabric: prof.fabric },
+      );
+    }
   }
 
   for (const n of manifest.nodes) {
     const tier = normalizeTier(n.tier);
-    if (!tier || !pol.allowedTiersSet.has(tier)) {
+    if (!tier || !allowedTiersSet.has(tier)) {
       return fail(
         'E_LINKSET_TIER_DISALLOWED',
-        `Node ${n.node_id} tier "${n.tier}" disallowed by policy (allowed: ${pol.allowedTiers.join(', ')})`,
-        { node_id: n.node_id, impl_id: n.impl_id, tier: n.tier, allowed_tiers: pol.allowedTiers },
+        `Node ${n.impl_id} tier "${n.tier}" disallowed by policy (allowed: ${admitPol.allowed_tiers.join(', ')})`,
+        { impl_id: n.impl_id, tier: n.tier, allowed_tiers: admitPol.allowed_tiers },
       );
     }
-    if (pol.bannedCheckersSet.has(n.checker_id)) {
+    if (bannedCheckersSet.has(n.checker_id)) {
       return fail(
         'E_LINKSET_BANNED_CHECKER',
-        `Node ${n.node_id} checker_id "${n.checker_id}" is banned under live policy`,
-        { node_id: n.node_id, impl_id: n.impl_id, checker_id: n.checker_id },
+        `Node ${n.impl_id} checker_id "${n.checker_id}" is banned under live policy`,
+        { impl_id: n.impl_id, checker_id: n.checker_id },
       );
     }
-    if (pol.revokedCertsSet.has(n.impl_id)) {
+    if (revokedImplsSet.has(n.impl_id)) {
       return fail(
         'E_LINKSET_REVOKED_CERT',
-        `Node ${n.node_id} impl_id "${n.impl_id}" is revoked under live policy`,
-        { node_id: n.node_id, impl_id: n.impl_id },
+        `Node ${n.impl_id} impl_id is revoked under live policy`,
+        { impl_id: n.impl_id },
       );
     }
     const missingIsa = (n.isa_required ?? []).filter((f) => !profIsaSet.has(f));
     if (missingIsa.length > 0) {
       return fail(
         'E_LINKSET_ISA_UNSUPPORTED',
-        `Node ${n.node_id} requires ISA feature(s) absent from target profile: ${missingIsa.join(', ')}`,
-        { node_id: n.node_id, impl_id: n.impl_id, missing_isa: missingIsa, profile_isa: prof.isa_features },
+        `Node ${n.impl_id} requires ISA feature(s) absent from target profile: ${missingIsa.join(', ')}`,
+        { impl_id: n.impl_id, missing_isa: missingIsa, profile_isa: admitPol.isa_profile },
       );
     }
   }
 
-  // Optional live budget tightening check
-  const rxUsage = computeRxUsage(manifest.nodes, pol.rxPageSize);
-  if (
-    rxUsage.distinct_rx_pages > pol.rxPageBudget ||
-    (pol.rxByteBudget !== null && rxUsage.total_distinct_rx_bytes > pol.rxByteBudget)
-  ) {
-    return fail(
-      'E_LINKSET_RX_BUDGET_EXCEEDED',
-      `Manifest exceeds live RX policy budget (${rxUsage.distinct_rx_pages}/${pol.rxPageBudget} pages, ${rxUsage.total_distinct_rx_bytes}/${pol.rxByteBudget ?? pol.rxPageBudget * pol.rxPageSize} B)`,
-      { ...rxUsage, rx_page_budget: pol.rxPageBudget, rx_byte_budget: pol.rxByteBudget },
-    );
-  }
-
+  const policy_blake3 = computePolicyBlake3(admitPol);
   return {
     ok: true,
-    linkset_blake3: manifest.linkset_blake3,
-    policy_id: computePolicyId(livePolicy, targetProfile),
+    status: 'structural_policy_ok',
+    structural_policy_ok: true,
+    admitted: false,
+    certificate_bundles_verified: false,
+    linkset_blake3: locked.linkset_blake3,
+    policy_blake3,
+    policy_id: policy_blake3,
+    admit_policy: admitPol,
     admitted_nodes: manifest.nodes.length,
   };
 }
@@ -2214,7 +2356,7 @@ export function solveLinkset({
       unsatCode = 'E_LINKSET_EXPANSION_LIMIT';
       unsatWitness = lastExpansionConflict;
     } else if (lastCoherenceConflict && stats.pruned_coherence > 0 && stats.pruned_rx === 0 && stats.pruned_heap === 0) {
-      unsatCode = 'E_LINKSET_COHERENCE_UNSAT';
+      unsatCode = 'E_LINKSET_REPR_MISMATCH';
       unsatWitness = lastCoherenceConflict;
     } else if (lastSiteRejectCode && stats.pruned_no_candidates > 0 && stats.pruned_rx === 0 && stats.pruned_stack === 0 && stats.pruned_cycle === 0) {
       unsatCode = lastSiteRejectCode;
@@ -2240,7 +2382,7 @@ export function solveLinkset({
     };
   }
 
-  // --- Phase 5: Canonical Strict Rank Assignment & Manifest Emission ---
+  // --- Phase 5: Canonical Strict Rank Assignment & Unified Rust D1 / JS D2 Manifest Emission ---
   const solNodes = foundSolution.nodes;
   const solEdges = Array.from(foundSolution.edges.values());
 
@@ -2263,86 +2405,168 @@ export function solveLinkset({
   }
   for (const id of solNodes.keys()) computeRank(id);
 
-  // Build canonically sorted nodes & edges
-  const manifestNodes = Array.from(solNodes.values())
-    .map((n) =>
-      canonicalizeValue({
-        node_id: n.impl_id,
-        impl_id: n.impl_id,
-        spec_id: n.spec_id,
-        contract_id: n.contract_id,
-        abi_id: n.abi_id,
-        artifact_blake3: n.artifact_blake3,
-        target_fabric: n.target_fabric,
-        tier: n.tier,
-        isa_required: n.isa_required,
-        checker_id: n.checker_id,
-        max_stack_bytes: n.max_stack_bytes,
-        frame_live_bytes: n.frame_live_bytes,
-        clobbers: n.clobbers,
-        step_grade: n.step_grade,
-        caps: n.caps,
-        oom_success_region: n.oom_success_region,
-        repr_id: n.repr_id,
-        repr_spec: n.repr_spec,
-        rx_bytes: n.rx_bytes,
-        rx_page_ids: n.rx_page_ids,
-        arena_bytes: n.arena_bytes,
-        rank: rankMap.get(n.impl_id),
-        callee_assumptions: n.callee_assumptions.map((s) => ({
-          site_id: s.site_id,
-          assumed_abi_id: s.assumed_abi_id,
-          assumed_abi: s.assumed_abi,
-          state_token: s.state_token,
-          call_overhead_bytes: s.call_overhead_bytes,
-        })),
-      }),
-    )
-    .sort((a, b) => cmpStr(a.node_id, b.node_id));
-
-  const manifestEdges = solEdges
-    .map((e) =>
-      canonicalizeValue({
-        caller_node_id: e.caller_id,
-        site_id: e.site_id,
-        callee_node_id: e.callee_id,
-        state_token: e.state_token,
-        subsumption_blake3: e.subsumption_blake3,
-      }),
-    )
-    .sort(
-      (a, b) =>
-        cmpStr(a.caller_node_id, b.caller_node_id) ||
-        cmpStr(a.site_id, b.site_id) ||
-        cmpStr(a.callee_node_id, b.callee_node_id),
-    );
-
-  // Filter state_token_aliases to only tokens actually referenced in this linkset
-  const usedTokens = new Set();
-  for (const e of manifestEdges) {
-    if (e.state_token) usedTokens.add(e.state_token);
+  // Strictly sort selected nodes by impl_id so indices match Rust D1 `nodes: Vec<LinkNode>`!
+  const sortedSolNodes = Array.from(solNodes.values()).sort((a, b) => cmpStr(a.impl_id, b.impl_id));
+  const idxByImplId = new Map();
+  for (let i = 0; i < sortedSolNodes.length; i++) {
+    idxByImplId.set(sortedSolNodes[i].impl_id, i);
   }
-  const activeAliases = reg.stateTokenAliases.filter(([a, b]) => usedTokens.has(a) || usedTokens.has(b));
+  const rootIdx = idxByImplId.get(foundSolution.rootImplId);
 
-  const manifestCore = canonicalizeValue({
-    schema: DOMAIN_LINKSET,
-    root_abi_id: rootAbiId,
-    root_node_id: foundSolution.rootImplId,
-    target_fabric: prof.fabric,
-    budgets: {
-      rx_page_size: pol.rxPageSize,
-      rx_page_budget: pol.rxPageBudget,
-      rx_byte_budget: pol.rxByteBudget,
-      heap_budget: pol.heapBudget,
-      max_instances: pol.maxInstances,
-      root_max_stack_bytes: rootAbi.max_stack_bytes,
-      call_overhead_bytes: pol.callOverheadBytes,
-    },
-    nodes: manifestNodes,
-    edges: manifestEdges,
-    state_token_aliases: activeAliases,
+  // Map per-node string site_ids deterministically to strictly-sorted u64 site_ids (0, 1, 2, ...)
+  const siteIdMapByCaller = new Map(); // `${impl_id}::${raw_site_id}` -> u64 site_id
+
+  const manifestNodes = sortedSolNodes.map((n) => {
+    const isLeaf = n.callee_assumptions.length === 0;
+    const liveStackBytes = isLeaf
+      ? Math.max(n.frame_live_bytes ?? 0, n.max_stack_bytes ?? 0)
+      : (n.frame_live_bytes ?? 0);
+
+    // Map rx_page_ids / rx_pages to strictly-sorted unique u64 array
+    const rxPagesSet = new Set();
+    for (const p of n.rx_page_ids ?? []) {
+      rxPagesSet.add(canonicalPageId(p));
+    }
+    const rxPagesSorted = Array.from(rxPagesSet).sort((a, b) => a - b);
+
+    const canonicalSites = n.callee_assumptions.map((s, sIdx) => {
+      const numericSiteId = /^\d+$/.test(s.site_id) ? Number.parseInt(s.site_id, 10) : sIdx;
+      siteIdMapByCaller.set(`${n.impl_id}::${s.site_id}`, numericSiteId);
+      const assumed = s.assumed_abi;
+      const siteObj = {
+        site_id: numericSiteId,
+        expected_contract_id: assumed.contract_id ?? assumed.abi_id ?? assumed.spec_id ?? '',
+        target_fabric: assumed.target_fabric || n.target_fabric,
+        max_stack_bytes: assumed.max_stack_bytes ?? n.max_stack_bytes,
+        allowed_clobbers: sortedUniqueStrings(assumed.clobbers ?? assumed.allowed_clobbers ?? []),
+        caps: sortedUniqueStrings(assumed.caps ?? []),
+        oom_success_region: canonicalizeOomForWire(assumed.oom_success_region),
+        caller_live_stack: liveStackBytes,
+        call_overhead: s.call_overhead_bytes ?? pol.callOverheadBytes,
+      };
+      if (assumed.spec_id) siteObj.expected_spec_id = assumed.spec_id;
+      if (s.assumed_abi_id ?? assumed.abi_id) {
+        siteObj.assumed_abi_id = s.assumed_abi_id ?? assumed.abi_id;
+      }
+      if (assumed.step_grade !== null && assumed.step_grade !== undefined) {
+        siteObj.step_grade = assumed.step_grade;
+      }
+      if (assumed.repr_id !== null && assumed.repr_id !== undefined) {
+        siteObj.expected_repr_id = assumed.repr_id;
+      }
+      return siteObj;
+    });
+    // Ensure strictly sorted by numeric site_id (if raw numeric site_ids had collisions, fall back to 0..k-1)
+    let sitesStrictlyOrdered = true;
+    for (let j = 1; j < canonicalSites.length; j++) {
+      if (!(canonicalSites[j - 1].site_id < canonicalSites[j].site_id)) {
+        sitesStrictlyOrdered = false;
+        break;
+      }
+    }
+    if (!sitesStrictlyOrdered) {
+      for (let j = 0; j < canonicalSites.length; j++) {
+        canonicalSites[j].site_id = j;
+        siteIdMapByCaller.set(`${n.impl_id}::${n.callee_assumptions[j].site_id}`, j);
+      }
+    }
+
+    const nodeObj = {
+      impl_id: n.impl_id,
+      spec_id: n.spec_id,
+      contract_id: n.contract_id,
+      abi_id: n.abi_id,
+      target_fabric: n.target_fabric,
+      tier: n.tier,
+      isa_required: n.isa_required,
+      checker_id: n.checker_id,
+      max_stack_bytes: n.max_stack_bytes,
+      live_stack_bytes: liveStackBytes,
+      clobbers: n.clobbers,
+      caps: n.caps,
+      oom_success_region: canonicalizeOomForWire(n.oom_success_region),
+      rx_pages: rxPagesSorted,
+      arena_bytes: n.arena_bytes,
+      rank: rankMap.get(n.impl_id),
+      callee_assumptions: canonicalSites,
+    };
+    if (n.artifact_blake3 !== null && n.artifact_blake3 !== undefined) {
+      nodeObj.artifact_blake3 = n.artifact_blake3;
+    }
+    if (n.step_grade !== null && n.step_grade !== undefined) {
+      nodeObj.step_grade = n.step_grade;
+    }
+    if (n.repr_id !== null && n.repr_id !== undefined) {
+      nodeObj.repr_id = n.repr_id;
+    }
+    if (
+      n.repr_spec &&
+      typeof n.repr_spec === 'object' &&
+      n.repr_spec.dict_op_spec_ids &&
+      !Array.isArray(n.repr_spec.dict_op_spec_ids)
+    ) {
+      nodeObj.repr_descriptor = canonicalizeValue(n.repr_spec);
+    }
+    if (n.rx_bytes && n.rx_bytes > 0) {
+      nodeObj.rx_bytes = n.rx_bytes;
+    }
+    return canonicalizeNodeForWire(nodeObj);
   });
 
+  const manifestEdges = solEdges
+    .map((e) => {
+      const callerIdx = idxByImplId.get(e.caller_id);
+      const calleeIdx = idxByImplId.get(e.callee_id);
+      const siteId = siteIdMapByCaller.get(`${e.caller_id}::${e.site_id}`);
+      const tok = canonicalStateToken(e.state_token);
+      const edgeObj = {
+        caller_idx: callerIdx,
+        site_id: siteId,
+        callee_idx: calleeIdx,
+      };
+      if (tok !== null) edgeObj.state_token = tok;
+      if (e.subsumption_blake3) edgeObj.subsumption_blake3 = e.subsumption_blake3;
+      return canonicalizeEdgeForWire(edgeObj);
+    })
+    .sort((a, b) => a.caller_idx - b.caller_idx || a.site_id - b.site_id);
+
+  // Filter state_token_aliases to only canonical tokens referenced in this linkset
+  const usedRawTokens = new Set();
+  for (const e of solEdges) {
+    if (e.state_token !== null && e.state_token !== undefined) usedRawTokens.add(e.state_token);
+  }
+  const activeAliases = reg.stateTokenAliases
+    .filter(([a, b]) => usedRawTokens.has(a) || usedRawTokens.has(b))
+    .map(([a, b]) => {
+      const ca = canonicalStateToken(a);
+      const cb = canonicalStateToken(b);
+      return ca <= cb ? [ca, cb] : [cb, ca];
+    })
+    .sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+
+  const manifestDraft = {
+    schema: DOMAIN_LINKSET,
+    root_idx: rootIdx,
+    nodes: manifestNodes,
+    edges: manifestEdges,
+    rx_page_budget: pol.rxPageBudget,
+    heap_budget: pol.heapBudget,
+    max_instances: pol.maxInstances,
+  };
+  if (pol.rxPageSize !== DEFAULT_RX_PAGE_SIZE) {
+    manifestDraft.rx_page_size = pol.rxPageSize;
+  }
+  if (pol.rxByteBudget !== null && pol.rxByteBudget !== undefined) {
+    manifestDraft.rx_byte_budget = pol.rxByteBudget;
+  }
+  if (rootAbi.max_stack_bytes !== null && rootAbi.max_stack_bytes !== undefined) {
+    manifestDraft.root_max_stack_bytes = rootAbi.max_stack_bytes;
+  }
+  if (activeAliases.length > 0) {
+    manifestDraft.state_token_aliases = activeAliases;
+  }
+
+  const manifestCore = extractImmutableManifestCore(manifestDraft);
   const { linkset_blake3, canonical_json } = computeLinksetBlake3(manifestCore);
   const manifest = {
     ...manifestCore,

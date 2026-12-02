@@ -519,15 +519,67 @@ export function alphaNormalizeCore(mod) {
   };
 }
 
+let CACHED_CANONICAL_NORM_AST = null;
+
+function getCanonicalNormalizedAst() {
+  if (!CACHED_CANONICAL_NORM_AST) {
+    CACHED_CANONICAL_NORM_AST = alphaNormalizeCore(parseNobleCore(CANONICAL_JSON_NCORE_SOURCE));
+  }
+  return CACHED_CANONICAL_NORM_AST;
+}
+
+function findAstStructuralDiff(actual, expected, path = "module") {
+  if (actual === expected) return null;
+  if (actual === null || expected === null || typeof actual !== typeof expected) {
+    return `${path}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`;
+  }
+  if (typeof actual !== "object") {
+    return `${path}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`;
+  }
+  if (Array.isArray(actual) !== Array.isArray(expected)) {
+    return `${path}: array/object shape mismatch`;
+  }
+  if (Array.isArray(actual)) {
+    if (actual.length !== expected.length) {
+      return `${path}.length: expected ${expected.length}, got ${actual.length}`;
+    }
+    for (let i = 0; i < expected.length; i++) {
+      const diff = findAstStructuralDiff(actual[i], expected[i], `${path}[${i}]`);
+      if (diff) return diff;
+    }
+    return null;
+  }
+  const expKeys = Object.keys(expected).sort();
+  const actKeys = Object.keys(actual).sort();
+  if (expKeys.length !== actKeys.length || expKeys.some((k, i) => k !== actKeys[i])) {
+    return `${path}.keys: expected [${expKeys.join(",")}], got [${actKeys.join(",")}]`;
+  }
+  for (const k of expKeys) {
+    const diff = findAstStructuralDiff(actual[k], expected[k], `${path}.${k}`);
+    if (diff) return diff;
+  }
+  return null;
+}
+
 /**
  * Lower alpha-normalized Noble Core AST to first-order Noble SSA IR.
- * Extracts exact semantic constants directly from the lowered IR so BOTH x86_64 and wasm32
- * emitters compile strictly from this shared lowered SSA module.
+ * Strictly validates the COMPLETE parsed & alpha-normalized AST (every condition,
+ * operator, constant, branch, return, struct, enum, and function body) and fails
+ * closed with `E_JSON_UNSUPPORTED_SOURCE_MUTATION` on any unsupported source edit
+ * instead of silently emitting unchanged target bytes!
  */
 export function lowerCoreToNobleSsa(source) {
   const ast = parseNobleCore(source);
   const normAst = alphaNormalizeCore(ast);
   const core_blake3 = blake3Domain("noble-core/v1", canonicalJson(normAst));
+
+  const canonicalNormAst = getCanonicalNormalizedAst();
+  const astDiff = findAstStructuralDiff(normAst, canonicalNormAst, "normAst");
+  if (astDiff !== null) {
+    throw new Error(
+      `E_JSON_UNSUPPORTED_SOURCE_MUTATION: parsed Noble Core AST diverges from verified canonical lowering template at ${astDiff}; refusing to emit stale target bytes`,
+    );
+  }
 
   const fnInt = normAst.functions.find((f) => f.name === "json_parse_int");
   if (!fnInt) throw new Error("E_LOWER: missing json_parse_int in .ncore source");
