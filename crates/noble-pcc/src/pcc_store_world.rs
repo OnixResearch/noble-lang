@@ -621,6 +621,7 @@ pub fn render_store_world_pcc_lean_module(
     out.push_str("import X86_64StoreWorldSem\n\n");
     out.push_str("open NobleMemSem\n");
     out.push_str("open X86_64MemSem\n");
+    out.push_str("open X86_64Avx2Sem\n");
     out.push_str("open X86_64CallLinkSem\n");
     out.push_str("open X86_64StoreWorldSem\n\n");
     out.push_str("set_option maxRecDepth 4096\n\n");
@@ -634,55 +635,105 @@ pub fn render_store_world_pcc_lean_module(
     out.push_str(&format_lean_byte_chunks(linked_image_bytes));
     out.push_str("\n\n");
 
-    // 2. Consumer-owned trusted callee contracts at untrusted witness offsets
-    out.push_str("def swLinkedCallees : List LinkedCallee := [\n");
+    // 2. Consumer-owned trusted callee contracts at untrusted witness offsets, parameterized
+    //    universally over arbitrary incoming SIMD/opmask state `(ymmInit, zmmHiInit, kInit)`!
+    out.push_str(
+        "def swLinkedCallees\n\
+         \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+         \x20\x20List LinkedCallee := [\n",
+    );
     let mut frame_proofs: Vec<String> = Vec::with_capacity(callees.len());
     for (idx, c) in callees.iter().enumerate() {
         let comma = if idx + 1 < callees.len() { "," } else { "" };
-        let (contract_fn, bytes_ident, exec_ident, sound_fn, frame_fn) = match c.name.as_str() {
-            "fnv1a_hash_u8" => (
-                "fnv1aHashU8Contract",
-                "X86_64Fnv1aSem.fnv1aHashU8Bytes",
-                "execFnv1aCallee",
-                "fnv1a_hash_u8_callee_sound",
-                "fnv1a_frame_preserving",
-            ),
-            "bytes_eq_avx512" => (
-                "bytesEqAvx512Contract",
-                "X86_64MemEqSem.bytesEqAvx512Bytes",
-                "execBytesEqCallee",
-                "bytes_eq_avx512_callee_sound",
-                "bytesEq_frame_preserving",
-            ),
+        match c.name.as_str() {
+            "fnv1a_hash_u8" => {
+                out.push_str(&format!(
+                    "  {{ targetOff := {},\n    contract := fnv1aHashU8Contract (fnHash := \"{}\"),\n    calleeBytes := X86_64Fnv1aSem.fnv1aHashU8Bytes,\n    execFn := execFnv1aCallee,\n    sound := fnv1a_hash_u8_callee_sound (fnHash := \"{}\") }}{comma}\n",
+                    c.target_offset, c.raw_text_blake3, c.raw_text_blake3
+                ));
+                frame_proofs.push(format!("fnv1a_frame_preserving \"{}\"", c.raw_text_blake3));
+            }
+            "bytes_eq_avx512" => {
+                out.push_str(&format!(
+                    "  {{ targetOff := {},\n    contract := bytesEqAvx512Contract (fnHash := \"{}\"),\n    calleeBytes := X86_64MemEqSem.bytesEqAvx512Bytes,\n    execFn := execBytesEqCalleeWithVec ymmInit zmmHiInit kInit,\n    sound := bytes_eq_avx512_callee_sound_any_vec \"{}\" ymmInit zmmHiInit kInit }}{comma}\n",
+                    c.target_offset, c.raw_text_blake3, c.raw_text_blake3
+                ));
+                frame_proofs.push(format!("bytesEq_frame_preserving \"{}\"", c.raw_text_blake3));
+            }
             other => {
                 return Err(PccElfError::new(
                     "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
                     format!("unsupported StoreWorld callee `{other}`"),
                 ));
             }
-        };
-        out.push_str(&format!(
-            "  {{ targetOff := {},\n    contract := {contract_fn} (fnHash := \"{}\"),\n    calleeBytes := {bytes_ident},\n    execFn := {exec_ident},\n    sound := {sound_fn} (fnHash := \"{}\") }}{comma}\n",
-            c.target_offset, c.raw_text_blake3, c.raw_text_blake3
-        ));
-        frame_proofs.push(format!("{frame_fn} \"{}\"", c.raw_text_blake3));
+        }
     }
     out.push_str("]\n\n");
 
-    // 3. Reflective validations via `rfl` (ZERO per-function tactics!)
+    // 3. Reflective validations via `rfl` (ZERO per-function tactics; closed-term `rfl` +
+    //    O(1) congruence over `(ymmInit, zmmHiInit, kInit)` so large programs stay O(N) and
+    //    well within strict 8 MB `nanoda_bin` stack!)
+    out.push_str(
+        "theorem sw_link_table_eq\n\
+         \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+         \x20\x20(swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry =\n\
+         \x20\x20(swLinkedCallees (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64)).map LinkedCallee.toLinkEntry := rfl\n\n",
+    );
+    out.push_str(
+        "theorem sw_callees_stream_eq\n\
+         \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64)\n\
+         \x20\x20(cur : List UInt8) (rest : List (List UInt8)) (pc : Nat) :\n\
+         \x20\x20validateCalleesStream (swLinkedCallees ymmInit zmmHiInit kInit) cur rest pc =\n\
+         \x20\x20validateCalleesStream (swLinkedCallees (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64)) cur rest pc := rfl\n\n",
+    );
     out.push_str(&format!(
-        "theorem sw_validate_linked :\n  validateStoreWorldLinked {prog_ident} swLinkedCallees swCallerChunks swLinkedImageChunks = true := rfl\n\n"
+        "theorem sw_validate_linked_closed :\n\
+         \x20\x20validateStoreWorldLinked {prog_ident} (swLinkedCallees (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64)) swCallerChunks swLinkedImageChunks = true := rfl\n\n"
+    ));
+    out.push_str(
+        "private theorem sw_validate_congr\n\
+         \x20\x20(prog : StoreWorldProg) (c1 c2 : List LinkedCallee)\n\
+         \x20\x20(callerChunks linkedImageChunks : List (List UInt8))\n\
+         \x20\x20(hmap : c1.map LinkedCallee.toLinkEntry = c2.map LinkedCallee.toLinkEntry)\n\
+         \x20\x20(hstream : ∀ cur rest pc, validateCalleesStream c1 cur rest pc = validateCalleesStream c2 cur rest pc) :\n\
+         \x20\x20validateStoreWorldLinked prog c1 callerChunks linkedImageChunks =\n\
+         \x20\x20validateStoreWorldLinked prog c2 callerChunks linkedImageChunks := by\n\
+         \x20\x20unfold validateStoreWorldLinked\n\
+         \x20\x20dsimp only\n\
+         \x20\x20rw [hmap]\n\
+         \x20\x20cases validateStoreWorldProg prog (c2.map LinkedCallee.toLinkEntry) callerChunks with\n\
+         \x20\x20| false => rfl\n\
+         \x20\x20| true =>\n\
+         \x20\x20\x20\x20cases validateStoreWorldCallerPrefix prog (c2.map LinkedCallee.toLinkEntry) linkedImageChunks with\n\
+         \x20\x20\x20\x20| err => rfl\n\
+         \x20\x20\x20\x20| ok cur3 rest3 pc3 => exact hstream cur3 rest3 pc3\n\n",
+    );
+    out.push_str(&format!(
+        "theorem sw_validate_linked\n\
+         \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+         \x20\x20validateStoreWorldLinked {prog_ident} (swLinkedCallees ymmInit zmmHiInit kInit) swCallerChunks swLinkedImageChunks = true :=\n\
+         \x20\x20(sw_validate_congr {prog_ident} (swLinkedCallees ymmInit zmmHiInit kInit) (swLinkedCallees (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64)) swCallerChunks swLinkedImageChunks (sw_link_table_eq ymmInit zmmHiInit kInit) (sw_callees_stream_eq ymmInit zmmHiInit kInit)).trans sw_validate_linked_closed\n\n"
     ));
     out.push_str(&format!(
-        "theorem sw_check_safe :\n  checkStoreWorldSafe {prog_ident} (swLinkedCallees.map LinkedCallee.toLinkEntry) {entry_pre_ident} = true := rfl\n\n"
+        "theorem sw_check_safe\n\
+         \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+         \x20\x20checkStoreWorldSafe {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) {entry_pre_ident} = true := by\n\
+         \x20\x20rw [sw_link_table_eq ymmInit zmmHiInit kInit]\n\
+         \x20\x20rfl\n\n"
     ));
     out.push_str(&format!(
-        "theorem sw_static_stack_bound :\n  swStaticStackBound {prog_ident} (swLinkedCallees.map LinkedCallee.toLinkEntry) = {static_stack} := rfl\n\n"
+        "theorem sw_static_stack_bound\n\
+         \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+         \x20\x20swStaticStackBound {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) = {static_stack} := by\n\
+         \x20\x20rw [sw_link_table_eq ymmInit zmmHiInit kInit]\n\
+         \x20\x20rfl\n\n"
     ));
 
     // 4. Callee frame-preservation discharge
     out.push_str(
-        "theorem sw_callees_frame_preserving :\n  ∀ lc ∈ swLinkedCallees, CalleeFramePreserving lc.contract := by\n",
+        "theorem sw_callees_frame_preserving\n\
+         \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+         \x20\x20∀ lc ∈ swLinkedCallees ymmInit zmmHiInit kInit, CalleeFramePreserving lc.contract := by\n",
     );
     if frame_proofs.is_empty() {
         out.push_str("  intro lc hlc\n  cases hlc\n\n");
@@ -703,9 +754,13 @@ pub fn render_store_world_pcc_lean_module(
     }
 
     // 5. Top-level concrete linked-binary certification theorem combining
-    //    `validateStoreWorldLinked_sound` + `checkStoreWorldSafe_sound` on actual ELF bytes!
+    //    `validateStoreWorldLinked_sound` + `checkStoreWorldSafe_sound` on actual ELF bytes,
+    //    quantified UNIVERSALLY over arbitrary incoming vector & opmask state `(ymmInit, zmmHiInit, kInit)`!
     out.push_str(&format!(
         "theorem sw_store_world_pcc_sound\n\
+         \x20\x20(ymmInit : YmmReg → Ymm)\n\
+         \x20\x20(zmmHiInit : YmmReg → BitVec 256)\n\
+         \x20\x20(kInit : KReg → BitVec 64)\n\
          \x20\x20(init : MemAbiInitState)\n\
          \x20\x20(writable : List MemRange)\n\
          \x20\x20(stackLimit : Nat)\n\
@@ -713,11 +768,11 @@ pub fn render_store_world_pcc_lean_module(
          \x20\x20(hstack : {static_stack} ≤ stackLimit)\n\
          \x20\x20(hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
          \x20\x20(hpre : SWEntryPreSat {entry_pre_ident} init writable) :\n\
-         \x20\x20let linkTable := swLinkedCallees.map LinkedCallee.toLinkEntry\n\
+         \x20\x20let linkTable := (swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry\n\
          \x20\x20let spec := evalStoreWorldProg {prog_ident} linkTable init.rdi init.rsi init.rdx init.rcx init.mem0\n\
          \x20\x20∀ (havoc : Nat → CallerSavedHavoc),\n\
          \x20\x20\x20\x20∃ (steps : Nat) (post : CallLinkState),\n\
-         \x20\x20\x20\x20\x20\x20ExecStoreWorldLinked swLinkedImageChunks.flatten swLinkedCallees havoc steps\n\
+         \x20\x20\x20\x20\x20\x20ExecStoreWorldLinked swLinkedImageChunks.flatten (swLinkedCallees ymmInit zmmHiInit kInit) havoc steps\n\
          \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit) post ∧\n\
          \x20\x20\x20\x20\x20\x20steps ≤ swStepBound {prog_ident} linkTable init ∧\n\
          \x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
@@ -729,14 +784,14 @@ pub fn render_store_world_pcc_lean_module(
          \x20\x20\x20\x20\x20\x20post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧\n\
          \x20\x20\x20\x20\x20\x20post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧\n\
          \x20\x20\x20\x20\x20\x20post.maxStackUsed ≤ {static_stack} := by\n\
-         \x20\x20have hstack' : swStaticStackBound {prog_ident} (swLinkedCallees.map LinkedCallee.toLinkEntry) ≤ stackLimit := by\n\
-         \x20\x20\x20\x20rw [sw_static_stack_bound]; exact hstack\n\
-         \x20\x20have hsafe := checkStoreWorldSafe_sound {prog_ident} (swLinkedCallees.map LinkedCallee.toLinkEntry) {entry_pre_ident}\n\
-         \x20\x20\x20\x20sw_check_safe init writable hpre\n\
-         \x20\x20have hres := validateStoreWorldLinked_sound {prog_ident} swLinkedCallees swCallerChunks swLinkedImageChunks\n\
-         \x20\x20\x20\x20sw_validate_linked sw_callees_frame_preserving init writable stackLimit halign hstack' hdisj hsafe\n\
+         \x20\x20have hstack' : swStaticStackBound {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) ≤ stackLimit := by\n\
+         \x20\x20\x20\x20rw [sw_static_stack_bound ymmInit zmmHiInit kInit]; exact hstack\n\
+         \x20\x20have hsafe := checkStoreWorldSafe_sound {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) {entry_pre_ident}\n\
+         \x20\x20\x20\x20(sw_check_safe ymmInit zmmHiInit kInit) init writable hpre\n\
+         \x20\x20have hres := validateStoreWorldLinked_sound {prog_ident} (swLinkedCallees ymmInit zmmHiInit kInit) swCallerChunks swLinkedImageChunks\n\
+         \x20\x20\x20\x20(sw_validate_linked ymmInit zmmHiInit kInit) (sw_callees_frame_preserving ymmInit zmmHiInit kInit) init writable stackLimit halign hstack' hdisj hsafe\n\
          \x20\x20dsimp only at hres\n\
-         \x20\x20rw [sw_static_stack_bound] at hres\n\
+         \x20\x20rw [sw_static_stack_bound ymmInit zmmHiInit kInit] at hres\n\
          \x20\x20exact hres\n\n"
     ));
 
@@ -1830,10 +1885,50 @@ mod tests {
         .expect("render");
         assert!(src.contains("validateStoreWorldLinked_sound"));
         assert!(src.contains("checkStoreWorldSafe_sound"));
+        assert!(src.contains("theorem sw_store_world_pcc_sound\n  (ymmInit : YmmReg → Ymm)"));
         assert!(src.contains("∀ (havoc : Nat → CallerSavedHavoc)"));
-        assert!(src.contains("ExecStoreWorldLinked swLinkedImageChunks.flatten swLinkedCallees havoc steps"));
+        assert!(src.contains("ExecStoreWorldLinked swLinkedImageChunks.flatten (swLinkedCallees ymmInit zmmHiInit kInit) havoc steps"));
         assert!(src.contains("#print axioms sw_store_world_pcc_sound"));
         assert!(src.contains("0x53, 0xc3"));
+
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let fnv = reg.find_by_name("fnv1a_hash_u8").expect("fnv");
+        let beq = reg.find_by_name("bytes_eq_avx512").expect("beq");
+        let kv_callees = vec![
+            VerifiedStoreWorldCalleeInfo {
+                callee_idx: 0,
+                name: fnv.canonical_name.clone(),
+                ssa_blake3: fnv.ssa_blake3.clone(),
+                raw_text_blake3: fnv.raw_text_blake3.clone(),
+                text_blake3: fnv.text_blake3.clone(),
+                target_offset: 2848,
+                byte_len: fnv.text_bytes.len(),
+                arity: fnv.arity,
+                static_stack_bytes: fnv.static_stack_bytes,
+            },
+            VerifiedStoreWorldCalleeInfo {
+                callee_idx: 1,
+                name: beq.canonical_name.clone(),
+                ssa_blake3: beq.ssa_blake3.clone(),
+                raw_text_blake3: beq.raw_text_blake3.clone(),
+                text_blake3: beq.text_blake3.clone(),
+                target_offset: 2896,
+                byte_len: beq.text_bytes.len(),
+                arity: beq.arity,
+                static_stack_bytes: beq.static_stack_bytes,
+            },
+        ];
+        let kv_src = render_store_world_pcc_lean_module(
+            StoreWorldProgram::KvWireTx,
+            &[0x53, 0xc3],
+            &[0x53, 0xc3],
+            &kv_callees,
+        )
+        .expect("render kv_wire_tx");
+        assert!(kv_src.contains("execBytesEqCalleeWithVec ymmInit zmmHiInit kInit"));
+        assert!(kv_src.contains("bytes_eq_avx512_callee_sound_any_vec"));
+        assert!(!kv_src.contains("execBytesEqCallee,"));
+        assert!(!kv_src.contains("bytes_eq_avx512_callee_sound ("));
     }
 
     #[test]

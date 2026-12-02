@@ -247,6 +247,12 @@ pub struct CalleeRecord {
     /// Hardware ISA eligibility requirement (attached to implementation, NOT `contract_blake3`).
     #[serde(default)]
     pub isa_required: IsaRequirement,
+    /// Whether this persisted callee entry passed independent kernel recheck (`nanoda_bin` 8 MB + `leanchecker-paranoid --fresh`).
+    #[serde(default)]
+    pub independent_kernel_verified: bool,
+    /// Honest verification trust model recorded when this callee entry was certified.
+    #[serde(default)]
+    pub trust_model: String,
 }
 
 impl CalleeRecord {
@@ -747,6 +753,8 @@ impl CalleeRegistry {
             memory_effect,
             precond_summary: precond_summary.to_string(),
             isa_required,
+            independent_kernel_verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
         };
         let idx = self.records.len();
         self.records.push(record);
@@ -1937,6 +1945,14 @@ impl<'a> Parser<'a> {
         }
 
         let (stmts, ret_opt) = self.parse_block(true)?;
+        if let Some((line_no, trailing)) = self.lines.get(self.pos) {
+            return Err(CallError::new(
+                "E_CALL_TRAILING_SOURCE",
+                format!(
+                    "line {line_no}: unexpected trailing source after function closing `}}`: `{trailing}`"
+                ),
+            ));
+        }
         let ret_slot = ret_opt.ok_or_else(|| {
             CallError::new("E_CALL_PARSE", "function body missing `ret <operand>`")
         })?;
@@ -1984,8 +2000,33 @@ impl<'a> Parser<'a> {
                 return Ok((stmts, yield_or_ret));
             }
             if line.starts_with("} else") {
+                if is_top_level {
+                    return Err(CallError::new(
+                        "E_CALL_TRAILING_SOURCE",
+                        format!(
+                            "line {line_no}: unexpected trailing source after function closing `}}`: `{line}`"
+                        ),
+                    ));
+                }
                 self.pos -= 1;
                 return Ok((stmts, yield_or_ret));
+            }
+            if is_top_level && line.starts_with('}') {
+                return Err(CallError::new(
+                    "E_CALL_TRAILING_SOURCE",
+                    format!(
+                        "line {line_no}: unexpected trailing source after function closing `}}`: `{line}`"
+                    ),
+                ));
+            }
+
+            if is_top_level && yield_or_ret.is_some() {
+                return Err(CallError::new(
+                    "E_CALL_UNREACHABLE_AFTER_RET",
+                    format!(
+                        "line {line_no}: statement `{line}` after terminal `ret` is unreachable"
+                    ),
+                ));
             }
 
             if let Some(arg) = line.strip_prefix("ret ") {
@@ -3182,5 +3223,71 @@ fn renamed_completely(buf.u8 %data_ptr, %len_bytes: i64) -> i64 {
         )
         .expect_err("arity mismatch");
         assert_eq!(err2.code, "E_CALL_ARITY_MISMATCH");
+    }
+
+    #[test]
+    fn trailing_source_and_unreachable_after_ret_fail_closed() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+
+        // (a1) Trailing extra function after `}` -> E_CALL_TRAILING_SOURCE
+        let extra_fn = r#"
+fn first(%x: i64) -> i64 {
+  ret %x
+}
+fn second(%y: i64) -> i64 {
+  ret %y
+}
+"#;
+        let err_extra_fn =
+            parse_nssa_call_fn(extra_fn, &reg).expect_err("trailing function must fail closed");
+        assert_eq!(err_extra_fn.code, "E_CALL_TRAILING_SOURCE");
+
+        // (a2) Trailing garbage token on next line or same line after `}` -> E_CALL_TRAILING_SOURCE
+        let garbage_next = "fn ok(%x: i64) -> i64 {\n  ret %x\n}\ngarbage_token\n";
+        let err_garbage =
+            parse_nssa_call_fn(garbage_next, &reg).expect_err("trailing garbage must fail closed");
+        assert_eq!(err_garbage.code, "E_CALL_TRAILING_SOURCE");
+
+        let garbage_same_line = "fn ok(%x: i64) -> i64 {\n  ret %x\n} trailing_junk\n";
+        let err_same_line = parse_nssa_call_fn(garbage_same_line, &reg)
+            .expect_err("same-line trailing token after `}` must fail closed");
+        assert_eq!(err_same_line.code, "E_CALL_TRAILING_SOURCE");
+
+        // (b) Trailing comments and blank lines after `}` still succeed!
+        let trailing_comments = r#"
+fn ok(%x: i64) -> i64 {
+  %y = i64.add %x, 1
+  ret %y
+} // inline comment on closing brace
+
+// trailing comment line 1
+   // indented trailing comment line 2
+
+"#;
+        let parsed = parse_nssa_call_fn(trailing_comments, &reg)
+            .expect("trailing comments/blank lines must succeed");
+        assert_eq!(parsed.fn_name, "ok");
+
+        // (c1) Instruction after `ret` before `}` -> E_CALL_UNREACHABLE_AFTER_RET
+        let stmt_after_ret = r#"
+fn dead_code(%x: i64) -> i64 {
+  ret %x
+  %y = i64.add %x, 1
+}
+"#;
+        let err_dead = parse_nssa_call_fn(stmt_after_ret, &reg)
+            .expect_err("statement after ret must fail closed");
+        assert_eq!(err_dead.code, "E_CALL_UNREACHABLE_AFTER_RET");
+
+        // (c2) Second `ret` after `ret` before `}` -> E_CALL_UNREACHABLE_AFTER_RET
+        let double_ret = r#"
+fn double_ret(%x: i64) -> i64 {
+  ret %x
+  ret 0
+}
+"#;
+        let err_double_ret = parse_nssa_call_fn(double_ret, &reg)
+            .expect_err("second ret must fail closed");
+        assert_eq!(err_double_ret.code, "E_CALL_UNREACHABLE_AFTER_RET");
     }
 }
