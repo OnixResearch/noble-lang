@@ -49,6 +49,7 @@ use crate::pcc_elf::{
     apply_scrubbed_lean_env_with_paths, extract_elf_symbol_text_with_max_bytes,
     resolve_and_verify_independent_kernel_tools, resolve_and_verify_lean_toolchain,
     resolve_private_olean_cache_root, LeanTrustOptions, MAX_PCC_LINKED_TEXT_BYTES,
+    PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBLEANSHARED_435_SHA256,
 };
 
 /// Schema tag for `verify-store-world-pcc` verification receipts.
@@ -561,9 +562,17 @@ pub fn validate_store_world_witness(
 // Consumer-Owned Hash-Pinned Lean 4.35 Statement Generator
 // ============================================================================
 
-/// Compute BLAKE3 over the complete `X86_64StoreWorldSem` Lean semantics source closure.
-pub fn compute_store_world_semantics_blake3(proof_dir: &Path) -> Result<String, PccElfError> {
+/// Read and hash the complete `STORE_WORLD_LEAN_MODULES` Lean semantics source closure in memory
+/// ONCE (`BTreeMap<mod_name, source_bytes>`), returning `(semantics_blake3, source_snapshot)`.
+///
+/// Cold `.olean` builds materialize these exact pinned in-memory bytes into a private read-only
+/// sandbox `src_snapshot/` directory (`0o400` files inside `0o500` dir) so zero TOCTOU can occur
+/// between hashing `proof_dir` and compiling `.olean`s.
+pub fn read_and_hash_store_world_semantics_snapshot(
+    proof_dir: &Path,
+) -> Result<(String, BTreeMap<String, Vec<u8>>), PccElfError> {
     let mut buf = Vec::new();
+    let mut snapshot = BTreeMap::new();
     for &mod_name in STORE_WORLD_LEAN_MODULES {
         let path = proof_dir.join(format!("{mod_name}.lean"));
         let bytes = fs::read(&path).map_err(|e| {
@@ -576,8 +585,14 @@ pub fn compute_store_world_semantics_blake3(proof_dir: &Path) -> Result<String, 
         buf.push(0);
         buf.extend_from_slice(&bytes);
         buf.push(0);
+        snapshot.insert(mod_name.to_string(), bytes);
     }
-    Ok(blake3_domain(PCC_STORE_WORLD_SEMANTICS_DOMAIN, &buf))
+    Ok((blake3_domain(PCC_STORE_WORLD_SEMANTICS_DOMAIN, &buf), snapshot))
+}
+
+/// Compute BLAKE3 over the complete `X86_64StoreWorldSem` Lean semantics source closure.
+pub fn compute_store_world_semantics_blake3(proof_dir: &Path) -> Result<String, PccElfError> {
+    read_and_hash_store_world_semantics_snapshot(proof_dir).map(|(hash, _)| hash)
 }
 
 fn format_lean_byte_chunks(bytes: &[u8]) -> String {
@@ -817,6 +832,11 @@ struct StoreWorldSandbox {
     cwd: PathBuf,
     home: PathBuf,
     tmp: PathBuf,
+    src: PathBuf,
+    src_snapshot: PathBuf,
+    out_olean: PathBuf,
+    staged_base: PathBuf,
+    build_stage: PathBuf,
 }
 
 impl StoreWorldSandbox {
@@ -827,7 +847,22 @@ impl StoreWorldSandbox {
         let cwd = root.join("cwd");
         let home = root.join("home");
         let tmp = root.join("tmp");
-        for dir in [&root, &cwd, &home, &tmp] {
+        let src = root.join("src");
+        let src_snapshot = root.join("src_snapshot");
+        let out_olean = root.join("olean");
+        let staged_base = root.join("staged_base");
+        let build_stage = root.join("build_stage");
+        for dir in [
+            &root,
+            &cwd,
+            &home,
+            &tmp,
+            &src,
+            &src_snapshot,
+            &out_olean,
+            &staged_base,
+            &build_stage,
+        ] {
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             builder.mode(0o700);
@@ -844,17 +879,83 @@ impl StoreWorldSandbox {
             cwd,
             home,
             tmp,
+            src,
+            src_snapshot,
+            out_olean,
+            staged_base,
+            build_stage,
         })
     }
 }
 
 impl Drop for StoreWorldSandbox {
     fn drop(&mut self) {
-        set_mode(&self.cwd, 0o700);
-        set_mode(&self.home, 0o700);
-        set_mode(&self.root, 0o700);
+        for dir in [
+            &self.cwd,
+            &self.home,
+            &self.tmp,
+            &self.src,
+            &self.src_snapshot,
+            &self.out_olean,
+            &self.staged_base,
+            &self.build_stage,
+            &self.root,
+        ] {
+            set_mode(dir, 0o700);
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// Canonicalize `proof_dir` before switching `cwd` into the isolated sandbox so relative
+/// paths (such as default `verification/gpu-lower/proofs`) work cleanly on cold caches.
+pub fn canonicalize_store_world_proof_dir(proof_dir: &Path) -> Result<PathBuf, PccElfError> {
+    fs::canonicalize(proof_dir).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_PROOF_LIB_MISSING",
+            format!(
+                "failed canonicalizing proof_dir `{}`: {e}",
+                proof_dir.display()
+            ),
+        )
+    })
+}
+
+/// Build the strict `LEAN_PATH` search order for `StoreWorld` verification: freshly compiled
+/// consumer module output directory (`out_olean`) FIRST, followed ONLY by the private read-only
+/// admitted base staging directory (`staged_base`). Raw `--olean-dir` NEVER enters `LEAN_PATH`.
+pub fn build_store_world_lean_paths<'a>(
+    out_olean: &'a Path,
+    staged_base: &'a Path,
+) -> [&'a Path; 2] {
+    [out_olean, staged_base]
+}
+
+/// Write the pinned in-memory `STORE_WORLD_LEAN_MODULES` source snapshot into a private read-only
+/// sandbox `src_snapshot/` directory (`0o400` files inside `0o500` dir) for zero-TOCTOU cold builds.
+pub fn materialize_readonly_store_world_source_snapshot(
+    source_snapshot: &BTreeMap<String, Vec<u8>>,
+    snapshot_dir: &Path,
+) -> Result<(), PccElfError> {
+    set_mode(snapshot_dir, 0o700);
+    for &mod_name in STORE_WORLD_LEAN_MODULES {
+        let bytes = source_snapshot.get(mod_name).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_PROOF_LIB_MISSING",
+                format!("pinned in-memory StoreWorld source snapshot missing `{mod_name}.lean`"),
+            )
+        })?;
+        let dst = snapshot_dir.join(format!("{mod_name}.lean"));
+        fs::write(&dst, bytes).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed writing source snapshot `{}`: {e}", dst.display()),
+            )
+        })?;
+        set_mode(&dst, 0o400);
+    }
+    set_mode(snapshot_dir, 0o500);
+    Ok(())
 }
 
 struct CmdOut {
@@ -1015,14 +1116,49 @@ pub fn verify_store_world_semantics_pin(
     Ok(matches_pin)
 }
 
+fn is_pinned_release_lean_trust(
+    trust: &LeanTrustOptions,
+    resolved_lean_binary_sha256: &str,
+) -> bool {
+    if trust.allow_unpinned_lean {
+        return false;
+    }
+    if let Some(ref explicit) = trust.expected_lean_sha256 {
+        if !explicit
+            .trim()
+            .eq_ignore_ascii_case(PINNED_LEAN_435_BINARY_SHA256)
+        {
+            return false;
+        }
+    }
+    if let Some(ref explicit_lib) = trust.expected_libleanshared_sha256 {
+        if !explicit_lib
+            .trim()
+            .eq_ignore_ascii_case(PINNED_LIBLEANSHARED_435_SHA256)
+        {
+            return false;
+        }
+    }
+    resolved_lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256
+}
+
 /// Compute honest `trust_model` label for `VerifyStoreWorldPccReceipt`, unified with `pcc_linked.rs`.
+///
+/// Requires strict pinned release Lean 4.35 (`lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256`,
+/// zero `--allow-unpinned-semantics`, zero `--allow-unpinned-lean`, and zero non-release
+/// `--expected-lean-sha256`/`--expected-libleanshared-sha256` override) to claim
+/// `"lean4.35+nanoda-8MB+leanchecker-paranoid"` or `"lean4.35-only"`; otherwise downgrades
+/// honestly to `"unpinned-dev"`.
 pub fn compute_store_world_trust_model(
     independent_kernel: bool,
     semantics_pinned: bool,
-    allow_unpinned_semantics: bool,
-    allow_unpinned_lean: bool,
+    trust: &LeanTrustOptions,
+    lean_binary_sha256: &str,
 ) -> String {
-    if !semantics_pinned || allow_unpinned_semantics || allow_unpinned_lean {
+    if !semantics_pinned
+        || trust.allow_unpinned_semantics
+        || !is_pinned_release_lean_trust(trust, lean_binary_sha256)
+    {
         "unpinned-dev".to_string()
     } else if independent_kernel {
         "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
@@ -1173,8 +1309,82 @@ pub fn verify_store_world_base_oleans_manifest(
     Ok(manifest)
 }
 
+/// Authenticate and stage ONLY the explicitly admitted `STORE_WORLD_LEAN_MODULES` `.olean`s
+/// from `olean_dir` (verified against `base-oleans-manifest.json` + optional
+/// `--expected-olean-blake3` pins) into private read-only `staged_base_dir` (`0o400` files inside
+/// `0o500` dir). Any extra/rogue `.olean` (such as `StoreWorldPccVerify.olean`) sitting in
+/// `--olean-dir` is NEVER staged and NEVER placed on `LEAN_PATH`.
+pub fn stage_admitted_store_world_base_oleans(
+    olean_dir: &Path,
+    expected_semantics_blake3: &str,
+    expected_lean_binary_sha256: &str,
+    trust: &LeanTrustOptions,
+    staged_base_dir: &Path,
+) -> Result<(), PccElfError> {
+    let manifest = verify_store_world_base_oleans_manifest(
+        olean_dir,
+        expected_semantics_blake3,
+        expected_lean_binary_sha256,
+        trust,
+    )?;
+    set_mode(staged_base_dir, 0o700);
+
+    for &mod_name in STORE_WORLD_LEAN_MODULES {
+        let Some(recorded_hash) = manifest.modules.get(mod_name) else {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("base `.olean` manifest missing module `{mod_name}`"),
+            ));
+        };
+        let olean_path = olean_dir.join(format!("{mod_name}.olean"));
+        let meta = fs::symlink_metadata(&olean_path).map_err(|_| {
+            PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("base `.olean` cache missing `{mod_name}.olean` listed in manifest"),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!(
+                    "base `.olean` {} must be a regular non-symlink file",
+                    olean_path.display()
+                ),
+            ));
+        }
+        let bytes = fs::read(&olean_path).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("failed reading `{}`: {e}", olean_path.display()),
+            )
+        })?;
+        let actual_hash = blake3::hash(&bytes).to_hex().to_string();
+        if actual_hash != *recorded_hash {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!(
+                    "tampered base `.olean` `{mod_name}.olean`: manifest expected {recorded_hash}, actual BLAKE3 is {actual_hash}"
+                ),
+            ));
+        }
+        check_store_world_pinned_olean_expectations(mod_name, &actual_hash, trust)?;
+
+        let staged_path = staged_base_dir.join(format!("{mod_name}.olean"));
+        fs::write(&staged_path, &bytes).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed staging `{mod_name}.olean`: {e}"),
+            )
+        })?;
+        set_mode(&staged_path, 0o400);
+    }
+
+    set_mode(staged_base_dir, 0o500);
+    Ok(())
+}
+
 fn ensure_store_world_oleans(
-    proof_dir: &Path,
+    source_snapshot: &BTreeMap<String, Vec<u8>>,
     lean_bin: &Path,
     lean_binary_sha256: &str,
     semantics_blake3: &str,
@@ -1190,7 +1400,12 @@ fn ensure_store_world_oleans(
                     format!("failed creating olean dir {}: {e}", p.display()),
                 )
             })?;
-            p.to_path_buf()
+            fs::canonicalize(p).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed canonicalizing olean dir {}: {e}", p.display()),
+                )
+            })?
         }
         None => {
             let root = resolve_private_olean_cache_root()?;
@@ -1203,7 +1418,7 @@ fn ensure_store_world_oleans(
                 )
             })?;
             set_mode(&dir, 0o700);
-            dir
+            fs::canonicalize(&dir).unwrap_or(dir)
         }
     };
 
@@ -1224,11 +1439,16 @@ fn ensure_store_world_oleans(
         return Ok(olean_dir);
     }
 
-    // Fresh empty directory: build all base `.olean`s cleanly and write authenticated sidecar manifest.
+    // Fresh empty cache: materialize the exact pinned in-memory source snapshot into a private
+    // read-only sandbox `src_snapshot/` dir (`0o400` files in `0o500` dir) for zero-TOCTOU builds,
+    // and isolate incremental dependency lookup strictly to `sandbox.build_stage`.
+    materialize_readonly_store_world_source_snapshot(source_snapshot, &sandbox.src_snapshot)?;
+
     let mut modules: BTreeMap<String, String> = BTreeMap::new();
     for &mod_name in STORE_WORLD_LEAN_MODULES {
-        let src_path = proof_dir.join(format!("{mod_name}.lean"));
+        let src_path = sandbox.src_snapshot.join(format!("{mod_name}.lean"));
         let olean_path = olean_dir.join(format!("{mod_name}.olean"));
+        let build_stage_olean = sandbox.build_stage.join(format!("{mod_name}.olean"));
         let tmp_olean = olean_dir.join(format!(
             ".{mod_name}.olean.tmp.{}.{}",
             std::process::id(),
@@ -1236,7 +1456,7 @@ fn ensure_store_world_oleans(
         ));
         let mut cmd = Command::new(lean_bin);
         cmd.arg("-R")
-            .arg(proof_dir)
+            .arg(&sandbox.src_snapshot)
             .arg("-o")
             .arg(&tmp_olean)
             .arg(&src_path);
@@ -1246,7 +1466,7 @@ fn ensure_store_world_oleans(
             &sandbox.cwd,
             &sandbox.home,
             &sandbox.tmp,
-            &[olean_dir.as_path()],
+            &[sandbox.build_stage.as_path()],
         );
         let out = run_cmd_timeout(
             cmd,
@@ -1288,6 +1508,13 @@ fn ensure_store_world_oleans(
                 format!("failed moving `{mod_name}.olean` into place: {e}"),
             )
         })?;
+        fs::write(&build_stage_olean, &compiled_bytes).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed staging compiled dependency `{mod_name}.olean`: {e}"),
+            )
+        })?;
+        set_mode(&build_stage_olean, 0o400);
         modules.insert(mod_name.to_string(), actual_hash);
     }
 
@@ -1718,13 +1945,15 @@ pub fn run_verify_store_world_pcc(
         &verified_callees,
     )?;
     let stmt_blake3 = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_src.as_bytes());
-    let semantics_blake3 = compute_store_world_semantics_blake3(&args.proof_dir)?;
+    let canonical_proof_dir = canonicalize_store_world_proof_dir(&args.proof_dir)?;
+    let (semantics_blake3, source_snapshot) =
+        read_and_hash_store_world_semantics_snapshot(&canonical_proof_dir)?;
     let semantics_pinned = verify_store_world_semantics_pin(&semantics_blake3, &args.trust)?;
 
     let verified_toolchain = resolve_and_verify_lean_toolchain(&args.lean_bin, &args.trust)?;
     let sandbox = StoreWorldSandbox::create(args.program.canonical_name())?;
-    let olean_dir = ensure_store_world_oleans(
-        &args.proof_dir,
+    let base_olean_dir = ensure_store_world_oleans(
+        &source_snapshot,
         &verified_toolchain.lean_bin,
         &verified_toolchain.lean_binary_sha256,
         &semantics_blake3,
@@ -1732,11 +1961,18 @@ pub fn run_verify_store_world_pcc(
         &sandbox,
         &args.trust,
     )?;
+    stage_admitted_store_world_base_oleans(
+        &base_olean_dir,
+        &semantics_blake3,
+        &verified_toolchain.lean_binary_sha256,
+        &args.trust,
+        &sandbox.staged_base,
+    )?;
 
     let mod_name = "StoreWorldPccVerify";
     let theorem_name = "sw_store_world_pcc_sound";
-    let lean_path = sandbox.root.join(format!("{mod_name}.lean"));
-    let mod_olean_path = sandbox.root.join(format!("{mod_name}.olean"));
+    let lean_path = sandbox.src.join(format!("{mod_name}.lean"));
+    let mod_olean_path = sandbox.out_olean.join(format!("{mod_name}.olean"));
     fs::write(&lean_path, &lean_src).map_err(|e| {
         PccElfError::new(
             "E_PCC_TEMP_IO",
@@ -1745,10 +1981,13 @@ pub fn run_verify_store_world_pcc(
     })?;
     set_mode(&lean_path, 0o400);
 
+    // Freshly compiled consumer module dir (`sandbox.out_olean`) MUST precede `sandbox.staged_base`
+    // in `LEAN_PATH`, and raw `--olean-dir` MUST NEVER appear on `LEAN_PATH`.
+    let olean_paths = build_store_world_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
     let mut lean_cmd = Command::new(&verified_toolchain.lean_bin);
     lean_cmd
         .arg("-R")
-        .arg(&sandbox.root)
+        .arg(&sandbox.src)
         .arg("-o")
         .arg(&mod_olean_path)
         .arg(&lean_path);
@@ -1758,7 +1997,7 @@ pub fn run_verify_store_world_pcc(
         &sandbox.cwd,
         &sandbox.home,
         &sandbox.tmp,
-        &[sandbox.root.as_path(), olean_dir.as_path()],
+        &olean_paths,
     );
     let lean_out = run_cmd_timeout(lean_cmd, args.timeout_ms, "lean StoreWorldPccVerify")?;
     set_mode(&lean_path, 0o600);
@@ -1787,7 +2026,7 @@ pub fn run_verify_store_world_pcc(
     let independent_kernel_recheck = if args.independent_kernel {
         Some(run_independent_dual_kernel_recheck(
             &verified_toolchain.lean_bin,
-            &[sandbox.root.as_path(), olean_dir.as_path()],
+            &olean_paths,
             mod_name,
             theorem_name,
             &sandbox,
@@ -1801,8 +2040,8 @@ pub fn run_verify_store_world_pcc(
     let trust_model = compute_store_world_trust_model(
         independent_kernel_recheck.is_some(),
         semantics_pinned,
-        args.trust.allow_unpinned_semantics,
-        args.trust.allow_unpinned_lean,
+        &args.trust,
+        &verified_toolchain.lean_binary_sha256,
     );
 
     let linked_text_blake3 = hash_pcc_text_bytes(linked_image_bytes);
@@ -1960,36 +2199,83 @@ mod tests {
             .expect("explicit --allow-unpinned-semantics opts into dev mode");
         assert!(!pinned);
         assert_eq!(
-            compute_store_world_trust_model(true, pinned, dev_opt.allow_unpinned_semantics, false),
+            compute_store_world_trust_model(true, pinned, &dev_opt, PINNED_LEAN_435_BINARY_SHA256),
             "unpinned-dev"
         );
     }
 
     #[test]
     fn store_world_trust_model_is_honest_and_unified_with_linked() {
+        let strict = LeanTrustOptions::default();
+        let dev_sem = LeanTrustOptions {
+            allow_unpinned_semantics: true,
+            ..LeanTrustOptions::default()
+        };
+        let dev_lean = LeanTrustOptions {
+            allow_unpinned_lean: true,
+            ..LeanTrustOptions::default()
+        };
         assert_eq!(
-            compute_store_world_trust_model(false, true, false, false),
+            compute_store_world_trust_model(false, true, &strict, PINNED_LEAN_435_BINARY_SHA256),
             "lean4.35-only"
         );
         assert!(
-            !compute_store_world_trust_model(false, true, false, false).contains("nanoda"),
+            !compute_store_world_trust_model(false, true, &strict, PINNED_LEAN_435_BINARY_SHA256)
+                .contains("nanoda"),
             "lean4.35-only trust_model MUST NEVER claim nanoda!"
         );
         assert_eq!(
-            compute_store_world_trust_model(true, true, false, false),
+            compute_store_world_trust_model(true, true, &strict, PINNED_LEAN_435_BINARY_SHA256),
             "lean4.35+nanoda-8MB+leanchecker-paranoid"
         );
         assert_eq!(
-            compute_store_world_trust_model(true, false, true, false),
+            compute_store_world_trust_model(true, false, &dev_sem, PINNED_LEAN_435_BINARY_SHA256),
             "unpinned-dev"
         );
         assert_eq!(
-            compute_store_world_trust_model(true, true, true, false),
+            compute_store_world_trust_model(true, true, &dev_sem, PINNED_LEAN_435_BINARY_SHA256),
             "unpinned-dev"
         );
         assert_eq!(
-            compute_store_world_trust_model(true, true, false, true),
+            compute_store_world_trust_model(true, true, &dev_lean, PINNED_LEAN_435_BINARY_SHA256),
             "unpinned-dev"
+        );
+    }
+
+    #[test]
+    fn store_world_custom_expected_lean_sha256_downgrades_trust_model_to_unpinned_dev() {
+        let custom_sha = "cd".repeat(32);
+        assert_ne!(custom_sha, PINNED_LEAN_435_BINARY_SHA256);
+
+        let custom_trust = LeanTrustOptions {
+            expected_lean_sha256: Some(custom_sha.clone()),
+            ..LeanTrustOptions::default()
+        };
+        assert_eq!(
+            compute_store_world_trust_model(true, true, &custom_trust, &custom_sha),
+            "unpinned-dev"
+        );
+        assert_eq!(
+            compute_store_world_trust_model(false, true, &custom_trust, &custom_sha),
+            "unpinned-dev"
+        );
+        assert_eq!(
+            compute_store_world_trust_model(true, true, &LeanTrustOptions::default(), &custom_sha),
+            "unpinned-dev"
+        );
+
+        let explicit_release = LeanTrustOptions {
+            expected_lean_sha256: Some(PINNED_LEAN_435_BINARY_SHA256.to_string()),
+            ..LeanTrustOptions::default()
+        };
+        assert_eq!(
+            compute_store_world_trust_model(
+                true,
+                true,
+                &explicit_release,
+                PINNED_LEAN_435_BINARY_SHA256
+            ),
+            "lean4.35+nanoda-8MB+leanchecker-paranoid"
         );
     }
 
@@ -1998,6 +2284,7 @@ mod tests {
         let sandbox = StoreWorldSandbox::create("base_olean_manifest_test").expect("sandbox");
         let olean_dir = sandbox.cwd.join("oleans");
         fs::create_dir_all(&olean_dir).expect("mkdir oleans");
+        let canon_olean_dir = fs::canonicalize(&olean_dir).expect("canonicalize oleans");
         let proof_dir = sandbox.cwd.join("proofs");
         fs::create_dir_all(&proof_dir).expect("mkdir proofs");
 
@@ -2005,14 +2292,15 @@ mod tests {
             fs::write(proof_dir.join(format!("{m}.lean")), format!("-- {m} v1\n"))
                 .expect("write lean src");
         }
-        let sem_v1 = compute_store_world_semantics_blake3(&proof_dir).expect("sem v1");
+        let (sem_v1, snap_v1) =
+            read_and_hash_store_world_semantics_snapshot(&proof_dir).expect("sem v1");
         let lean_sha = blake3::hash(b"lean-4.35-binary-digest").to_hex().to_string();
 
         // 1. Bare `.olean` without `base-oleans-manifest.json` -> E_PCC_OLEAN_CACHE_TAMPERED!
         fs::write(olean_dir.join("NobleMemSem.olean"), b"BARE_FORGED_OLEAN")
             .expect("write bare olean");
         let err_bare = ensure_store_world_oleans(
-            &proof_dir,
+            &snap_v1,
             Path::new("/nonexistent/lean"),
             &lean_sha,
             &sem_v1,
@@ -2050,7 +2338,7 @@ mod tests {
         .expect("write manifest");
 
         let hit_dir = ensure_store_world_oleans(
-            &proof_dir,
+            &snap_v1,
             Path::new("/nonexistent/lean"),
             &lean_sha,
             &sem_v1,
@@ -2059,7 +2347,7 @@ mod tests {
             &LeanTrustOptions::default(),
         )
         .expect("authentic manifested olean cache hits");
-        assert_eq!(hit_dir, olean_dir);
+        assert_eq!(hit_dir, canon_olean_dir);
 
         // 3. Mutate ONE `.lean` source file -> stale cache rejected fail-closed!
         fs::write(
@@ -2067,10 +2355,11 @@ mod tests {
             "-- X86_64StoreWorldSem MUTATED v2\n",
         )
         .expect("mutate lean src");
-        let sem_v2 = compute_store_world_semantics_blake3(&proof_dir).expect("sem v2");
+        let (sem_v2, snap_v2) =
+            read_and_hash_store_world_semantics_snapshot(&proof_dir).expect("sem v2");
         assert_ne!(sem_v1, sem_v2);
         let err_stale = ensure_store_world_oleans(
-            &proof_dir,
+            &snap_v2,
             Path::new("/nonexistent/lean"),
             &lean_sha,
             &sem_v2,
@@ -2083,7 +2372,7 @@ mod tests {
 
         // 4. Enforce `require_pinned_oleans` and `expected_olean_blake3` fail-closed!
         let err_unauth = ensure_store_world_oleans(
-            &proof_dir,
+            &snap_v1,
             Path::new("/nonexistent/lean"),
             &lean_sha,
             &sem_v1,
@@ -2103,7 +2392,7 @@ mod tests {
             blake3::hash(b"wrong-sw-pin").to_hex().to_string(),
         );
         let err_pin_mismatch = ensure_store_world_oleans(
-            &proof_dir,
+            &snap_v1,
             Path::new("/nonexistent/lean"),
             &lean_sha,
             &sem_v1,
@@ -2119,7 +2408,7 @@ mod tests {
         assert_eq!(err_pin_mismatch.code, "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED");
 
         ensure_store_world_oleans(
-            &proof_dir,
+            &snap_v1,
             Path::new("/nonexistent/lean"),
             &lean_sha,
             &sem_v1,
@@ -2142,7 +2431,7 @@ mod tests {
             fs::remove_file(&sw_olean).expect("rm orig");
             std::os::unix::fs::symlink(&alt_file, &sw_olean).expect("symlink");
             let err_sym = ensure_store_world_oleans(
-                &proof_dir,
+                &snap_v1,
                 Path::new("/nonexistent/lean"),
                 &lean_sha,
                 &sem_v1,
@@ -2163,7 +2452,7 @@ mod tests {
         )
         .expect("tamper olean");
         let err_tamper = ensure_store_world_oleans(
-            &proof_dir,
+            &snap_v1,
             Path::new("/nonexistent/lean"),
             &lean_sha,
             &sem_v1,
@@ -2173,5 +2462,132 @@ mod tests {
         )
         .expect_err("must reject tampered olean bytes");
         assert_eq!(err_tamper.code, "E_PCC_OLEAN_CACHE_TAMPERED");
+    }
+
+    #[test]
+    fn store_world_staged_base_excludes_rogue_oleans_and_lean_path_is_fresh_first() {
+        let sandbox = StoreWorldSandbox::create("staged_base_test").expect("sandbox");
+        let olean_dir = sandbox.cwd.join("raw_sw_oleans");
+        let proof_dir = sandbox.cwd.join("proofs");
+        fs::create_dir_all(&olean_dir).expect("mkdir raw_sw_oleans");
+        fs::create_dir_all(&proof_dir).expect("mkdir proofs");
+
+        for &m in STORE_WORLD_LEAN_MODULES {
+            fs::write(proof_dir.join(format!("{m}.lean")), format!("-- {m} v1\n"))
+                .expect("write lean src");
+        }
+        let (sem_hash, snap) =
+            read_and_hash_store_world_semantics_snapshot(&proof_dir).expect("snapshot");
+        let lean_sha = PINNED_LEAN_435_BINARY_SHA256.to_string();
+
+        let mut modules = BTreeMap::new();
+        for &m in STORE_WORLD_LEAN_MODULES {
+            let payload = format!("AUTH_SW_{m}");
+            fs::write(olean_dir.join(format!("{m}.olean")), payload.as_bytes())
+                .expect("write base olean");
+            modules.insert(
+                m.to_string(),
+                blake3::hash(payload.as_bytes()).to_hex().to_string(),
+            );
+        }
+        let manifest_blake3 =
+            compute_store_world_base_oleans_manifest_blake3(&sem_hash, &lean_sha, &modules);
+        let manifest = StoreWorldBaseOleansManifest {
+            schema: STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA.to_string(),
+            semantics_blake3: sem_hash.clone(),
+            lean_binary_sha256: lean_sha.clone(),
+            modules,
+            manifest_blake3,
+        };
+        fs::write(
+            olean_dir.join(STORE_WORLD_BASE_OLEANS_MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .expect("write manifest");
+
+        // Plant a rogue `StoreWorldPccVerify.olean` in `--olean-dir`!
+        fs::write(
+            olean_dir.join("StoreWorldPccVerify.olean"),
+            b"ROGUE_FORGED_STORE_WORLD_VERIFY_OLEAN",
+        )
+        .expect("plant rogue StoreWorldPccVerify.olean");
+
+        stage_admitted_store_world_base_oleans(
+            &olean_dir,
+            &sem_hash,
+            &lean_sha,
+            &LeanTrustOptions::default(),
+            &sandbox.staged_base,
+        )
+        .expect("stage admitted store-world base oleans");
+
+        // (a) Only STORE_WORLD_LEAN_MODULES are staged; rogue `StoreWorldPccVerify.olean` is NEVER staged!
+        for &m in STORE_WORLD_LEAN_MODULES {
+            assert!(
+                sandbox.staged_base.join(format!("{m}.olean")).is_file(),
+                "admitted base module `{m}.olean` must be staged"
+            );
+        }
+        assert!(
+            !sandbox
+                .staged_base
+                .join("StoreWorldPccVerify.olean")
+                .exists(),
+            "rogue StoreWorldPccVerify.olean in --olean-dir MUST NEVER enter staged_base"
+        );
+        #[cfg(unix)]
+        {
+            let dir_mode = fs::metadata(&sandbox.staged_base)
+                .expect("staged_base meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o500);
+            let file_mode = fs::metadata(sandbox.staged_base.join("X86_64StoreWorldSem.olean"))
+                .expect("staged file meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o400);
+        }
+
+        // (b) `build_store_world_lean_paths` puts `out_olean` STRICTLY BEFORE `staged_base`
+        //     and NEVER includes raw `--olean-dir`.
+        let paths = build_store_world_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], sandbox.out_olean.as_path());
+        assert_eq!(paths[1], sandbox.staged_base.as_path());
+        assert_ne!(paths[0], olean_dir.as_path());
+        assert_ne!(paths[1], olean_dir.as_path());
+
+        // (c) Zero-TOCTOU cold snapshot keeps pinned in-memory bytes as 0o400/0o500 even after disk mutation!
+        fs::write(
+            proof_dir.join("X86_64StoreWorldSem.lean"),
+            "-- POST-HASH TOCTOU TAMPER\n",
+        )
+        .expect("mutate proof_dir");
+        materialize_readonly_store_world_source_snapshot(&snap, &sandbox.src_snapshot)
+            .expect("materialize snapshot");
+        assert_eq!(
+            fs::read_to_string(sandbox.src_snapshot.join("X86_64StoreWorldSem.lean"))
+                .expect("read snap"),
+            "-- X86_64StoreWorldSem v1\n"
+        );
+        #[cfg(unix)]
+        {
+            let snap_dir_mode = fs::metadata(&sandbox.src_snapshot)
+                .expect("src_snapshot meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(snap_dir_mode, 0o500);
+            let snap_file_mode =
+                fs::metadata(sandbox.src_snapshot.join("X86_64StoreWorldSem.lean"))
+                    .expect("src_snapshot file meta")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+            assert_eq!(snap_file_mode, 0o400);
+        }
     }
 }

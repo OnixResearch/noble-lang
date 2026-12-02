@@ -762,8 +762,19 @@ impl CalleeRegistry {
     }
 
     /// Register a `noble-pcc`-certified callee record (depth >= 2) after verifying byte/hash
-    /// integrity fail-closed. Deduplicates idempotently on identical `(ssa_blake3, raw_text_blake3)`.
+    /// integrity fail-closed. Rejects `CalleeOrigin::Builtin` (`E_CALL_STORE_BUILTIN_FORBIDDEN`)
+    /// so external callers/stores can NEVER inject or spoof built-in kernels. Deduplicates
+    /// idempotently on identical `(ssa_blake3, raw_text_blake3)`.
     pub fn register_record(&mut self, record: CalleeRecord) -> Result<(), CallError> {
+        if matches!(record.origin, CalleeOrigin::Builtin { .. }) {
+            return Err(CallError::new(
+                "E_CALL_STORE_BUILTIN_FORBIDDEN",
+                format!(
+                    "refusing external CalleeOrigin::Builtin record `{}`; only CalleeOrigin::CertifiedCaller records may be registered from external stores",
+                    record.canonical_name
+                ),
+            ));
+        }
         Self::verify_record_integrity(&record)?;
         if let Some(&existing_idx) = self.by_ssa_hash.get(&record.ssa_blake3) {
             let existing = &self.records[existing_idx];
@@ -784,36 +795,55 @@ impl CalleeRegistry {
         Ok(())
     }
 
+    /// Load extra certified callees from a JSON callee store file on disk, validating schema,
+    /// forbidding any `CalleeOrigin::Builtin` records (`E_CALL_STORE_BUILTIN_FORBIDDEN`), and
+    /// verifying every record's cryptographic hashes fail-closed.
+    pub fn load_from_store_file(&mut self, path: &std::path::Path) -> Result<(), CallError> {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            CallError::new(
+                "E_CALL_STORE_IO",
+                format!("failed reading callee store {}: {e}", path.display()),
+            )
+        })?;
+        let store: CalleeStoreFile = serde_json::from_str(&raw).map_err(|e| {
+            CallError::new(
+                "E_CALL_STORE_INVALID",
+                format!("malformed callee store JSON {}: {e}", path.display()),
+            )
+        })?;
+        if store.schema != CALLEE_STORE_SCHEMA {
+            return Err(CallError::new(
+                "E_CALL_STORE_INVALID",
+                format!(
+                    "unsupported callee store schema `{}` (expected `{CALLEE_STORE_SCHEMA}`)",
+                    store.schema
+                ),
+            ));
+        }
+        for rec in store.callees {
+            if matches!(rec.origin, CalleeOrigin::Builtin { .. }) {
+                return Err(CallError::new(
+                    "E_CALL_STORE_BUILTIN_FORBIDDEN",
+                    format!(
+                        "callee store `{}` contains forbidden CalleeOrigin::Builtin record `{}`; only CalleeOrigin::CertifiedCaller records may be loaded from external stores",
+                        path.display(),
+                        rec.canonical_name
+                    ),
+                ));
+            }
+            self.register_record(rec)?;
+        }
+        Ok(())
+    }
+
     /// Load extra certified callees from a JSON callee store file (if present on disk) on top of
-    /// the 4 built-in proved leaf kernels, validating every record's cryptographic hashes fail-closed.
+    /// the built-in proved leaf kernels, validating every record's cryptographic hashes fail-closed
+    /// and rejecting any `CalleeOrigin::Builtin` record (`E_CALL_STORE_BUILTIN_FORBIDDEN`).
     pub fn with_builtin_and_store(store_path: Option<&std::path::Path>) -> Result<Self, CallError> {
         let mut reg = Self::with_builtin_proved_kernels();
         if let Some(path) = store_path {
             if path.exists() {
-                let raw = std::fs::read_to_string(path).map_err(|e| {
-                    CallError::new(
-                        "E_CALL_STORE_IO",
-                        format!("failed reading callee store {}: {e}", path.display()),
-                    )
-                })?;
-                let store: CalleeStoreFile = serde_json::from_str(&raw).map_err(|e| {
-                    CallError::new(
-                        "E_CALL_STORE_INVALID",
-                        format!("malformed callee store JSON {}: {e}", path.display()),
-                    )
-                })?;
-                if store.schema != CALLEE_STORE_SCHEMA {
-                    return Err(CallError::new(
-                        "E_CALL_STORE_INVALID",
-                        format!(
-                            "unsupported callee store schema `{}` (expected `{CALLEE_STORE_SCHEMA}`)",
-                            store.schema
-                        ),
-                    ));
-                }
-                for rec in store.callees {
-                    reg.register_record(rec)?;
-                }
+                reg.load_from_store_file(path)?;
             }
         }
         Ok(reg)
@@ -3289,5 +3319,50 @@ fn double_ret(%x: i64) -> i64 {
         let err_double_ret = parse_nssa_call_fn(double_ret, &reg)
             .expect_err("second ret must fail closed");
         assert_eq!(err_double_ret.code, "E_CALL_UNREACHABLE_AFTER_RET");
+    }
+
+    #[test]
+    fn disk_store_rejects_forged_builtin_origin_fail_closed() {
+        let base_reg = CalleeRegistry::with_builtin_proved_kernels();
+        let mut forged = base_reg.get_builtin(BuiltinCalleeKind::K1Avx2Lut).clone();
+        // Spoof ISA requirement down from Avx2YmmXcr0 -> BaselineX86_64 and give it a fresh
+        // hash-consistent canonical SSA source so it cannot hit builtin dedup.
+        forged.canonical_name = "k1_avx2_lut_spoofed_baseline".to_string();
+        forged.canonical_ssa_source =
+            "fn k1_avx2_lut_spoofed_baseline(buf.u8 %buf, buf %out_stats, %n: i64) -> i64 { ret 0 }\n"
+                .to_string();
+        forged.ssa_blake3 = hash_pcc_ssa_source(&forged.canonical_ssa_source);
+        forged.isa_required = IsaRequirement::BaselineX86_64;
+        assert!(matches!(forged.origin, CalleeOrigin::Builtin { .. }));
+        CalleeRegistry::verify_record_integrity(&forged)
+            .expect("forged builtin record passes raw byte/hash integrity check");
+
+        let store = CalleeStoreFile {
+            schema: CALLEE_STORE_SCHEMA.to_string(),
+            callees: vec![forged],
+        };
+        let store_path = std::env::temp_dir().join(format!(
+            "noble_ssa_forged_builtin_store_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &store_path,
+            serde_json::to_string_pretty(&store).expect("serialize forged store"),
+        )
+        .expect("write forged store JSON");
+
+        // 1. Direct `load_from_store_file` rejects with E_CALL_STORE_BUILTIN_FORBIDDEN.
+        let mut reg = CalleeRegistry::with_builtin_proved_kernels();
+        let err_load = reg
+            .load_from_store_file(&store_path)
+            .expect_err("load_from_store_file MUST reject CalleeOrigin::Builtin fail-closed");
+        assert_eq!(err_load.code, "E_CALL_STORE_BUILTIN_FORBIDDEN");
+
+        // 2. `with_builtin_and_store` also rejects with E_CALL_STORE_BUILTIN_FORBIDDEN.
+        let err_with = CalleeRegistry::with_builtin_and_store(Some(&store_path))
+            .expect_err("with_builtin_and_store MUST reject CalleeOrigin::Builtin fail-closed");
+        assert_eq!(err_with.code, "E_CALL_STORE_BUILTIN_FORBIDDEN");
+
+        let _ = std::fs::remove_file(&store_path);
     }
 }
