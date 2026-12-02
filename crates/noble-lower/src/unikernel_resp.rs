@@ -82,6 +82,9 @@ void noble_resp_register_kv_kernels(
 /* Registers optional checksum call counter callback so INFO reports live cksum_calls. */
 void noble_resp_set_cksum_counter_fn(noble_u64_counter_fn fn);
 
+/* Sets the active count of verified hot-path kernels reported in INFO telemetry (4 or 6). */
+void noble_resp_set_verified_kernels_count(uint32_t count);
+
 /* Sets the active VirtIO transport label reported in INFO telemetry. */
 void noble_resp_set_transport(const char *transport_name);
 
@@ -188,6 +191,7 @@ static noble_resp_index_fn  g_resp_index_fn;
 static noble_fnv1a_hash_fn  g_fnv1a_fn;
 static noble_bytes_eq_fn    g_bytes_eq_fn;
 static noble_u64_counter_fn g_cksum_counter_fn;
+static uint32_t             g_verified_kernels_count;
 static int                  g_is_verified_indexer;
 static const char          *g_transport_name = "unknown";
 static noble_resp_stats_t   g_stats;
@@ -803,6 +807,7 @@ static int rw_write_int(resp_writer_t *w, uint64_t v) {
     return 1;
 }
 
+__attribute__((cold))
 static size_t build_info_payload(uint8_t *out, size_t cap) {
     resp_writer_t w;
     w.buf = out;
@@ -840,8 +845,13 @@ static size_t build_info_payload(uint8_t *out, size_t cap) {
         if (g_fnv1a_fn != (noble_fnv1a_hash_fn)0 &&
             g_bytes_eq_fn != (noble_bytes_eq_fn)0 &&
             g_cksum_counter_fn != (noble_u64_counter_fn)0) {
-            (void)rw_write_cstr(&w, "\r\nverified_kernels_count:4");
+            uint32_t vcount = (g_verified_kernels_count >= 4u) ? g_verified_kernels_count : 4u;
+            (void)rw_write_cstr(&w, "\r\nverified_kernels_count:");
+            (void)rw_write_u64(&w, (uint64_t)vcount);
             (void)rw_write_cstr(&w, "\r\nverified_kernels:resp_index_lf_avx512,fnv1a_hash_u8,bytes_eq_avx512,rfc1071_cksum_u8");
+            if (vcount >= 6u) {
+                (void)rw_write_cstr(&w, ",virtio_rx_consume_validate,virtio_rx_recycle_avail");
+            }
         }
         if (g_k1_fn != (noble_k1_scan_fn)0) {
             (void)rw_write_cstr(&w, "\r\nk1_calls:");
@@ -1322,6 +1332,7 @@ void noble_resp_engine_init(
     g_fnv1a_fn = (noble_fnv1a_hash_fn)0;
     g_bytes_eq_fn = (noble_bytes_eq_fn)0;
     g_cksum_counter_fn = (noble_u64_counter_fn)0;
+    g_verified_kernels_count = 0u;
     g_is_verified_indexer = is_verified_indexer ? 1 : 0;
     resp_memset(&g_stats, 0u, sizeof(g_stats));
 }
@@ -1335,6 +1346,10 @@ void noble_resp_register_kv_kernels(
 
 void noble_resp_set_cksum_counter_fn(noble_u64_counter_fn fn) {
     g_cksum_counter_fn = fn;
+}
+
+void noble_resp_set_verified_kernels_count(uint32_t count) {
+    g_verified_kernels_count = count;
 }
 
 void noble_resp_set_transport(const char *transport_name) {
@@ -1899,6 +1914,14 @@ int main(void) {
     assert(strstr((char *)g_tx, "verified_kernels_count:4") != NULL);
     assert(strstr((char *)g_tx, "cmds_served:") != NULL);
     assert(strstr((char *)g_tx, "live_keys:") != NULL);
+
+    /* 9b. HW-56 6-kernel mode INFO telemetry verification */
+    noble_resp_set_verified_kernels_count(6u);
+    n = send_cstr(0, "*1\r\n$4\r\nINFO\r\n", &cl, &sh);
+    assert(n > 32 && g_tx[0] == '$');
+    g_tx[n] = '\0';
+    assert(strstr((char *)g_tx, "verified_kernels_count:6") != NULL);
+    assert(strstr((char *)g_tx, "virtio_rx_consume_validate,virtio_rx_recycle_avail") != NULL);
 
     noble_resp_stats_t st;
     noble_resp_get_stats(&st);

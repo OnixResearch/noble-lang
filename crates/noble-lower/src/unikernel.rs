@@ -338,7 +338,9 @@ pub struct VerifiedKernelPayload {
     pub fn_name: String,
     pub text_bytes: Vec<u8>,
     pub text_blake3: String,
-    pub ssa_blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssa_blake3: Option<String>,
+    pub loader_verification_role: String,
     pub proof_schema: String,
     pub verified_axioms: Vec<String>,
     pub requires_avx512bw: bool,
@@ -371,7 +373,10 @@ pub struct UnikernelElfAudit {
     pub verified_section_vaddr: u64,
     pub verified_section_vaddr_hex: String,
     pub verified_section_size: u64,
-    pub unverified_text_bytes: u64,
+    /// Diagnostic-only ELF `.text` section header `sh_size`.
+    /// Authoritative `unverified_text_bytes` is computed strictly from loader-view `PF_X` `PT_LOAD`
+    /// segments by `noble-pcc coverage-report`.
+    pub elf_text_section_bytes_diagnostic: u64,
     pub verified_k1_exact_match: bool,
     pub verified_k5_exact_match: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -386,6 +391,7 @@ pub struct BuildUnikernelReceipt {
     pub status: String,
     pub built: bool,
     pub schema: String,
+    pub loader_verification_role: String,
     pub mode: String,
     pub diagnostic_mode: String,
     pub output_path: String,
@@ -394,7 +400,9 @@ pub struct BuildUnikernelReceipt {
     pub gateway_ip: String,
     pub verified_kernels_count: usize,
     pub verified_total_text_bytes: usize,
-    pub unverified_text_bytes: u64,
+    /// Diagnostic-only ELF `.text` section header `sh_size`.
+    /// Authoritative `unverified_text_bytes` is reported strictly by `noble-pcc coverage-report`.
+    pub elf_text_section_bytes_diagnostic: u64,
     pub k1_fn_name: String,
     pub k1_text_bytes: usize,
     pub k1_text_blake3: String,
@@ -640,7 +648,8 @@ pub fn load_and_verify_pcc_kernel(
         fn_name: fn_name.to_string(),
         text_bytes: extracted.bytes,
         text_blake3: actual_text_blake3,
-        ssa_blake3: note.ssa_blake3,
+        ssa_blake3: Some(note.ssa_blake3),
+        loader_verification_role: "byte_integrity_and_hash_checked".to_string(),
         proof_schema: note.schema,
         verified_axioms: note.verified_axioms,
         requires_avx512bw: true,
@@ -658,17 +667,22 @@ pub struct ProvedExtraKernelSpec<'a> {
     pub label: &'a str,
 }
 
-/// Fail-closed loader for the 3 additional `nanoda_bin`-proved Noble kernels
-/// (`fnv1a_hash_u8`, `bytes_eq_avx512`, `rfc1071_cksum_u8`) packed into the 4-slot
-/// hardware-`RX` `.text.noble_verified` page (1,024 B per slot).
+/// Fail-closed byte-integrity & digest loader for additional proved Noble kernels
+/// (`fnv1a_hash_u8`, `bytes_eq_avx512`, `rfc1071_cksum_u8`, `virtio_rx_consume_validate`,
+/// `virtio_rx_recycle_avail`) packed into the hardware-`RX` `.text.noble_verified` page.
 ///
-/// Enforces:
+/// Trust role: `byte_integrity_and_hash_checked` only (`noble-lower` is untrusted and does NOT
+/// run Lean; `noble-pcc` / Lean 4.35 + `nanoda_bin` + `leanchecker-paranoid` own proof
+/// certification).
+///
+/// Enforces unconditionally (whether or not `.note.noble.proof` is present):
 /// 1. Full loader-view ELF64 symbol extraction & hardening (`extract_elf_symbol_text`).
 /// 2. Length within `[1, UNIKERNEL_VERIFIED_4SLOT_BYTES]`.
 /// 3. Exact BLAKE3(`"noble-pcc-text/v1\0" || .text`) match against caller-pinned digest.
-/// 4. Proof provenance: if `.note.noble.proof` v3 is present, validates the full carrier &
-///    standard axioms; otherwise requires byte-for-byte equality against the exact canonical
-///    `nanoda_bin`-proved machine code (`X86_64Fnv1aSem` / `X86_64MemEqSem` / `X86_64CksumSem`).
+/// 4. Byte-for-byte equality and canonical BLAKE3 match against `spec.canonical_proved_bytes`
+///    (NEVER bypassed by a self-declared `.note.noble.proof`!).
+/// 5. If `.note.noble.proof` is present, additionally validates its carrier grammar, schema,
+///    symbol name, standard axioms, and exact byte/digest agreement.
 pub fn load_and_verify_proved_extra_kernel(
     elf_bytes: &[u8],
     spec: &ProvedExtraKernelSpec<'_>,
@@ -700,6 +714,19 @@ pub fn load_and_verify_proved_extra_kernel(
             "E_UNIKERNEL_TEXT_HASH_MISMATCH",
             format!(
                 "{label}: extracted `.text` BLAKE3 `{actual_text_blake3}` != expected `{expected_norm}`"
+            ),
+        ));
+    }
+
+    // ALWAYS verify exact extracted PT_LOAD bytes AND canonical BLAKE3 against the pinned
+    // canonical proved byte sequence across BOTH note-present and no-note branches!
+    let canonical_blake3 = blake3_domain(PCC_TEXT_DOMAIN, canonical_proved_bytes);
+    if extracted.bytes.as_slice() != canonical_proved_bytes || actual_text_blake3 != canonical_blake3
+    {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+            format!(
+                "{label}: extracted `.text` bytes/BLAKE3 do not match canonical proved `{canonical_proof_theorem}` (expected canonical BLAKE3 `{canonical_blake3}`, got `{actual_text_blake3}`)"
             ),
         ));
     }
@@ -742,32 +769,27 @@ pub fn load_and_verify_proved_extra_kernel(
             fn_name: fn_name.to_string(),
             text_bytes: extracted.bytes,
             text_blake3: actual_text_blake3,
-            ssa_blake3: note.ssa_blake3,
-            proof_schema: note.schema,
+            ssa_blake3: Some(note.ssa_blake3),
+            loader_verification_role: "byte_integrity_and_hash_checked".to_string(),
+            proof_schema: format!("byte_integrity_and_hash_checked+note:{}", note.schema),
             verified_axioms: note.verified_axioms,
             requires_avx512bw,
             max_admissible_len,
         });
     }
 
-    // No embedded v3 proof note: fail closed unless `.text` matches the exact canonical
-    // `nanoda_bin`-proved machine bytes byte-for-byte!
-    if extracted.bytes.as_slice() != canonical_proved_bytes {
-        return Err(PccElfError::new(
-            "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
-            format!(
-                "{label}: `.text` bytes do not match canonical nanoda-proved `{canonical_proof_theorem}` and no `.note.noble.proof` carrier is present"
-            ),
-        ));
-    }
-
+    // No embedded v3 proof note: extracted bytes matched canonical proved bytes & BLAKE3 above.
+    // Do NOT fabricate ssa_blake3 or pretend Lean ran inside noble-lower.
     Ok(VerifiedKernelPayload {
         fn_name: fn_name.to_string(),
         text_bytes: extracted.bytes,
         text_blake3: actual_text_blake3,
-        ssa_blake3: String::new(),
-        proof_schema: canonical_proof_theorem.to_string(),
-        verified_axioms: STANDARD_LEAN_AXIOMS.iter().map(|s| (*s).to_string()).collect(),
+        ssa_blake3: None,
+        loader_verification_role: "byte_integrity_and_hash_checked".to_string(),
+        proof_schema: format!(
+            "byte_integrity_and_hash_checked (canonical:{canonical_proof_theorem})"
+        ),
+        verified_axioms: Vec::new(),
         requires_avx512bw,
         max_admissible_len,
     })
@@ -1062,10 +1084,12 @@ fn validate_pvh_unikernel_elf_inner(
         ));
     }
 
-    // Locate `.text` (unverified C/boot code size) & `.text.noble_verified` when section headers are present
+    // Locate diagnostic `.text` section header `sh_size` (non-authoritative; authoritative
+    // `unverified_text_bytes` is computed strictly by `noble-pcc coverage-report`) &
+    // `.text.noble_verified` when section headers are present.
     let mut verified_section_vaddr = 0u64;
     let mut verified_section_size = 0u64;
-    let mut unverified_text_bytes = 0u64;
+    let mut elf_text_section_bytes_diagnostic = 0u64;
     let mut verified_k1_exact_match = expected_k1.is_none();
     let mut verified_k5_exact_match = expected_k5.is_none();
     let mut verified_4slot_exact_match: Option<[bool; 4]> = expected_4slots.map(|_| [false; 4]);
@@ -1088,7 +1112,8 @@ fn validate_pvh_unikernel_elf_inner(
                     let sh_name = read_u32_le(elf_bytes, sh_off).unwrap() as usize;
                     let name = read_cstr(shstr_bytes, sh_name).unwrap_or("");
                     if name == ".text" {
-                        unverified_text_bytes = read_u64_le(elf_bytes, sh_off + 32).unwrap();
+                        elf_text_section_bytes_diagnostic =
+                            read_u64_le(elf_bytes, sh_off + 32).unwrap();
                     }
                     if name == ".text.noble_verified" {
                         let sh_flags = read_u64_le(elf_bytes, sh_off + 8).unwrap();
@@ -1255,7 +1280,7 @@ fn validate_pvh_unikernel_elf_inner(
         verified_section_vaddr,
         verified_section_vaddr_hex: format!("0x{verified_section_vaddr:08x}"),
         verified_section_size,
-        unverified_text_bytes,
+        elf_text_section_bytes_diagnostic,
         verified_k1_exact_match,
         verified_k5_exact_match,
         verified_4slot_exact_match,
@@ -2954,6 +2979,7 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
   uint32_t max_leaf = eax;
 
   int has_popcnt = 0, has_osxsave = 0, has_avx = 0;
+  int has_bmi1 = 0, has_bmi2 = 0;
   int has_avx2 = 0, has_avx512f = 0, has_avx512bw = 0;
   uint64_t xcr0 = 0;
 
@@ -2965,7 +2991,9 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
   }
   if (max_leaf >= 7u) {
     cpuid_leaf(7u, 0u, &eax, &ebx, &ecx, &edx);
+    has_bmi1     = (ebx & (1u << 3)) != 0u;
     has_avx2     = (ebx & (1u << 5)) != 0u;
+    has_bmi2     = (ebx & (1u << 8)) != 0u;
     has_avx512f  = (ebx & (1u << 16)) != 0u;
     has_avx512bw = (ebx & (1u << 30)) != 0u;
   }
@@ -3113,11 +3141,15 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
   }
 #endif
 
-  if (!has_popcnt || !has_osxsave || !has_avx || !has_avx2 || !has_avx512f ||
-      !has_avx512bw || (xcr0 & 0xE7ULL) != 0xE7ULL) {
+  if (!has_popcnt || !has_osxsave || !has_avx || !has_bmi1 || !has_bmi2 ||
+      !has_avx2 || !has_avx512f || !has_avx512bw || (xcr0 & 0xE7ULL) != 0xE7ULL) {
     com1_puts("{\"event\":\"HARDWARE_ISA_MISSING\",\"xcr0\":\"");
     com1_put_hex64(xcr0);
-    com1_puts("\",\"avx512bw\":");
+    com1_puts("\",\"bmi1\":");
+    com1_puts(has_bmi1 ? "true" : "false");
+    com1_puts(",\"bmi2\":");
+    com1_puts(has_bmi2 ? "true" : "false");
+    com1_puts(",\"avx512bw\":");
     com1_puts(has_avx512bw ? "true" : "false");
     com1_puts(",\"executed_verified_kernels\":0}\n");
     vm_poweroff();
@@ -3149,6 +3181,7 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
 #endif
   noble_resp_set_cksum_counter_fn(noble_net_get_cksum_calls);
 #if NOBLE_HAS_6KERNELS
+  noble_resp_set_verified_kernels_count(6u);
 #if NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_STUB_VIRTIO_CONSUME
   noble_net_register_virtio_rx_kernels(
       stub_virtio_rx_consume_empty,
@@ -3158,6 +3191,8 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
       (noble_virtio_rx_consume_fn)(uintptr_t)noble_virtio_consume_verified_rx,
       (noble_virtio_rx_recycle_fn)(uintptr_t)noble_virtio_recycle_verified_rx);
 #endif
+#else
+  noble_resp_set_verified_kernels_count(4u);
 #endif
 #elif NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_STUB_CKSUM
   noble_net_register_cksum_fn(stub_rfc1071_cksum_dead);
@@ -3232,7 +3267,7 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
   com1_puts(",\"cr0_wp\":"); com1_put_u64((final_cr0 >> 16) & 1ULL);
   com1_puts(",\"efer_nxe\":"); com1_put_u64((final_efer >> 11) & 1ULL);
   com1_puts(",\"xcr0\":\""); com1_put_hex64(xcr0);
-  com1_puts("\",\"wx_4kb_pagetables\":true,\"boot_cycles\":");
+  com1_puts("\",\"bmi1\":true,\"bmi2\":true,\"wx_4kb_pagetables\":true,\"boot_cycles\":");
   com1_put_u64(boot_cycles);
   com1_puts("}\n");
   com1_flush();
@@ -3377,6 +3412,8 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
   com1_puts(",\"xcr0\":\""); com1_put_hex64(xcr0); com1_puts("\"");
   com1_puts(",\"cpuid\":{\"popcnt\":"); com1_puts(has_popcnt ? "true" : "false");
   com1_puts(",\"osxsave\":"); com1_puts(has_osxsave ? "true" : "false");
+  com1_puts(",\"bmi1\":"); com1_puts(has_bmi1 ? "true" : "false");
+  com1_puts(",\"bmi2\":"); com1_puts(has_bmi2 ? "true" : "false");
   com1_puts(",\"avx2\":"); com1_puts(has_avx2 ? "true" : "false");
   com1_puts(",\"avx512f\":"); com1_puts(has_avx512f ? "true" : "false");
   com1_puts(",\"avx512bw\":"); com1_puts(has_avx512bw ? "true" : "false");
@@ -4097,7 +4134,7 @@ pub fn run_build_unikernel(
         })?;
 
         let verified_text_vaddr = elf_audit.verified_section_vaddr_hex.clone();
-        let unverified_text_bytes = elf_audit.unverified_text_bytes;
+        let elf_text_section_bytes_diagnostic = elf_audit.elf_text_section_bytes_diagnostic;
         let (verified_kernels_count, verified_total_text_bytes) = if let Some(ref sk) = six_kernels {
             (
                 6usize,
@@ -4132,6 +4169,7 @@ pub fn run_build_unikernel(
             status: "ok".to_string(),
             built: true,
             schema: "noble-pvh-unikernel/v1".to_string(),
+            loader_verification_role: "byte_integrity_and_hash_checked".to_string(),
             mode: args.mode.as_str().to_string(),
             diagnostic_mode: args.diagnostic_mode.as_str().to_string(),
             output_path: args.output_path.display().to_string(),
@@ -4140,25 +4178,31 @@ pub fn run_build_unikernel(
             gateway_ip: format_ipv4_octets(args.gateway_ip),
             verified_kernels_count,
             verified_total_text_bytes,
-            unverified_text_bytes,
+            elf_text_section_bytes_diagnostic,
             k1_fn_name: k1.as_ref().map_or_else(String::new, |p| p.fn_name.clone()),
             k1_text_bytes: k1.as_ref().map_or(0, |p| p.text_bytes.len()),
             k1_text_blake3: k1.as_ref().map_or_else(String::new, |p| p.text_blake3.clone()),
-            k1_ssa_blake3: k1.as_ref().map_or_else(String::new, |p| p.ssa_blake3.clone()),
+            k1_ssa_blake3: k1
+                .as_ref()
+                .and_then(|p| p.ssa_blake3.clone())
+                .unwrap_or_default(),
             k1_axioms: k1
                 .as_ref()
                 .map_or_else(Vec::new, |p| p.verified_axioms.clone()),
             k5_fn_name: k5.as_ref().map_or_else(String::new, |p| p.fn_name.clone()),
             k5_text_bytes: k5.as_ref().map_or(0, |p| p.text_bytes.len()),
             k5_text_blake3: k5.as_ref().map_or_else(String::new, |p| p.text_blake3.clone()),
-            k5_ssa_blake3: k5.as_ref().map_or_else(String::new, |p| p.ssa_blake3.clone()),
+            k5_ssa_blake3: k5
+                .as_ref()
+                .and_then(|p| p.ssa_blake3.clone())
+                .unwrap_or_default(),
             k5_axioms: k5
                 .as_ref()
                 .map_or_else(Vec::new, |p| p.verified_axioms.clone()),
             resp_index_fn_name: resp_index.as_ref().map(|r| r.fn_name.clone()),
             resp_index_text_bytes: resp_index.as_ref().map(|r| r.text_bytes.len()),
             resp_index_text_blake3: resp_index.as_ref().map(|r| r.text_blake3.clone()),
-            resp_index_ssa_blake3: resp_index.as_ref().map(|r| r.ssa_blake3.clone()),
+            resp_index_ssa_blake3: resp_index.as_ref().and_then(|r| r.ssa_blake3.clone()),
             resp_index_axioms: resp_index.as_ref().map(|r| r.verified_axioms.clone()),
             fnv1a_fn_name: fnv1a_kernel.as_ref().map(|r| r.fn_name.clone()),
             fnv1a_text_bytes: fnv1a_kernel.as_ref().map(|r| r.text_bytes.len()),
@@ -4586,12 +4630,13 @@ mod tests {
         .expect("build-unikernel 4-kernel resp-server must succeed");
 
         assert!(rec4.built);
+        assert_eq!(rec4.loader_verification_role, "byte_integrity_and_hash_checked");
         assert_eq!(rec4.verified_kernels_count, 4);
         assert_eq!(rec4.verified_total_text_bytes, 191 + 47 + 134 + 215);
         assert_eq!(rec4.elf_audit.verified_4slot_exact_match, Some([true, true, true, true]));
         assert!(rec4.elf_audit.elf_size_bytes < UNIKERNEL_RESP_MAX_ELF_BYTES);
         assert_eq!(rec4.elf_audit.wx_segments_count, 0);
-        assert!(rec4.unverified_text_bytes > 0);
+        assert!(rec4.elf_text_section_bytes_diagnostic > 0);
         assert_eq!(rec4.fnv1a_text_blake3.as_deref(), Some(fnv_b3.as_str()));
         assert_eq!(rec4.bytes_eq_text_blake3.as_deref(), Some(eq_b3.as_str()));
         assert_eq!(rec4.cksum_text_blake3.as_deref(), Some(ck_b3.as_str()));
@@ -4651,6 +4696,7 @@ mod tests {
         .expect("build-unikernel 6-kernel resp-server must succeed");
 
         assert!(rec6.built);
+        assert_eq!(rec6.loader_verification_role, "byte_integrity_and_hash_checked");
         assert_eq!(rec6.verified_kernels_count, 6);
         assert_eq!(rec6.verified_total_text_bytes, 191 + 47 + 134 + 215 + 119 + 84);
         assert_eq!(
@@ -4660,14 +4706,118 @@ mod tests {
         assert!(rec6.elf_audit.elf_size_bytes < UNIKERNEL_RESP_MAX_ELF_BYTES);
         assert_eq!(rec6.elf_audit.wx_segments_count, 0);
         assert!(
-            rec6.unverified_text_bytes < rec4.unverified_text_bytes,
-            "6-kernel unverified_text_bytes ({}) must strictly decrease vs 4-kernel ({})",
-            rec6.unverified_text_bytes,
-            rec4.unverified_text_bytes
+            rec6.elf_text_section_bytes_diagnostic < rec4.elf_text_section_bytes_diagnostic,
+            "6-kernel diagnostic .text ({}) must strictly decrease vs 4-kernel ({})",
+            rec6.elf_text_section_bytes_diagnostic,
+            rec4.elf_text_section_bytes_diagnostic
         );
         assert_eq!(rec6.virtio_consume_text_blake3.as_deref(), Some(vc_b3.as_str()));
         assert_eq!(rec6.virtio_recycle_text_blake3.as_deref(), Some(vr_b3.as_str()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proved_extra_kernel_loader_rejects_forged_note_with_noncanonical_bytes_and_reports_honest_role()
+    {
+        let canonical_fnv = emit_fnv1a_text(Fnv1aParams {
+            offset_basis: FNV1A_STD_OFFSET_BASIS,
+            prime: FNV1A_STD_PRIME,
+        });
+        let canonical_b3 = blake3_domain(PCC_TEXT_DOMAIN, &canonical_fnv);
+
+        // 1. Positive (no note): canonical bytes match -> accepted with honest role, no fake ssa_blake3/axioms
+        let raw_so = package_pic_text_as_elf64_so(DEFAULT_FNV1A_FN, &canonical_fnv).unwrap();
+        let loaded = load_and_verify_proved_extra_kernel(
+            &raw_so,
+            &ProvedExtraKernelSpec {
+                fn_name: DEFAULT_FNV1A_FN,
+                expected_text_blake3: &canonical_b3,
+                canonical_proved_bytes: &canonical_fnv,
+                canonical_proof_theorem: "X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines",
+                requires_avx512bw: false,
+                max_admissible_len: 4_611_686_018_427_387_903,
+                label: "FNV1A",
+            },
+        )
+        .expect("canonical FNV1a without note must succeed");
+        assert_eq!(loaded.loader_verification_role, "byte_integrity_and_hash_checked");
+        assert_eq!(loaded.ssa_blake3, None);
+        assert!(loaded.verified_axioms.is_empty());
+
+        // 2. Negative control: forged non-canonical bytes + self-declared valid `.note.noble.proof` v3!
+        //    MUST NEVER bypass the canonical proved-bytes check!
+        let mut forged_bytes = canonical_fnv.clone();
+        forged_bytes[0] ^= 0x01;
+        let forged_b3 = blake3_domain(PCC_TEXT_DOMAIN, &forged_bytes);
+        let forged_raw_so =
+            package_pic_text_as_elf64_so(DEFAULT_FNV1A_FN, &forged_bytes).unwrap();
+        let forged_note = NoblePccMemProofNote {
+            schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+            fn_name: DEFAULT_FNV1A_FN.to_string(),
+            text_bytes_hex: bytes_to_hex(&forged_bytes),
+            text_blake3: forged_b3.clone(),
+            ssa_source: "fn fnv1a_hash_u8(buf.u8 %input, %n: i64) -> i64 { ret 0 }".to_string(),
+            ssa_blake3: blake3_domain("noble-pcc-ssa/v1", b"forged_fnv1a"),
+            bounded_lengths: vec![],
+            max_unroll: 0,
+            fuel: 0,
+            writable_buf_params: vec![],
+            lean_version: "4.35.0".to_string(),
+            verified_axioms: vec![
+                "propext".to_string(),
+                "Classical.choice".to_string(),
+                "Quot.sound".to_string(),
+            ],
+            proof_cache_key: "forged".to_string(),
+            assurance_tier: "tier0-independent-kernel".to_string(),
+            frame_condition_proved: true,
+            btv_proved: true,
+            proof_scope: Some(ProofScope::Unbounded {
+                max_admissible_len: 4_611_686_018_427_387_903,
+            }),
+            unbounded_loop_spec: None,
+            requires_avx2_popcnt: Some(false),
+            requires_avx512bw: Some(false),
+        };
+        let forged_pcc_so = embed_mem_pcc_note_in_elf(&forged_raw_so, &forged_note).unwrap();
+        let err = load_and_verify_proved_extra_kernel(
+            &forged_pcc_so,
+            &ProvedExtraKernelSpec {
+                fn_name: DEFAULT_FNV1A_FN,
+                expected_text_blake3: &forged_b3,
+                canonical_proved_bytes: &canonical_fnv,
+                canonical_proof_theorem: "X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines",
+                requires_avx512bw: false,
+                max_admissible_len: 4_611_686_018_427_387_903,
+                label: "FNV1A",
+            },
+        )
+        .expect_err("forged note with non-canonical bytes MUST fail closed");
+        assert_eq!(err.code, "E_UNIKERNEL_UNVERIFIED_PAYLOAD");
+
+        // 3. Positive (with note): canonical bytes + valid note -> succeeds with Some(ssa_blake3)
+        let mut valid_note = forged_note;
+        valid_note.text_bytes_hex = bytes_to_hex(&canonical_fnv);
+        valid_note.text_blake3 = canonical_b3.clone();
+        let canonical_pcc_so = embed_mem_pcc_note_in_elf(&raw_so, &valid_note).unwrap();
+        let loaded_with_note = load_and_verify_proved_extra_kernel(
+            &canonical_pcc_so,
+            &ProvedExtraKernelSpec {
+                fn_name: DEFAULT_FNV1A_FN,
+                expected_text_blake3: &canonical_b3,
+                canonical_proved_bytes: &canonical_fnv,
+                canonical_proof_theorem: "X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines",
+                requires_avx512bw: false,
+                max_admissible_len: 4_611_686_018_427_387_903,
+                label: "FNV1A",
+            },
+        )
+        .expect("canonical FNV1a with valid note must succeed");
+        assert_eq!(
+            loaded_with_note.loader_verification_role,
+            "byte_integrity_and_hash_checked"
+        );
+        assert_eq!(loaded_with_note.ssa_blake3, Some(valid_note.ssa_blake3));
     }
 }
