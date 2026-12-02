@@ -1,0 +1,433 @@
+{
+  "milestone": "NOBLE-RISCV64-INORDER-WCET",
+  "title": "Second Real ISA (`rv64im` In-Order CPU) with Exact Provable Cycle-WCET Grades Behind Shared Portable `spec_id`",
+  "timestamp_utc": "2026-12-02T02:34:56.697Z",
+  "host": "aspen3",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "status": "PASS",
+  "verification_tier": "T1_NATIVE_BYTES",
+  "target_fabric": "riscv64-inorder",
+  "calling_convention": "riscv64-lp64",
+  "isa_required": [
+    "rv64i",
+    "rv64m"
+  ],
+  "timing_grade_model": {
+    "exact_cycle_wcet_provable": true,
+    "honest_fabric_separation": {
+      "riscv64_inorder": "exact_cycles_wcet",
+      "x86_64_ooo": "max_steps_only (exact_cycles_wcet rejected with E_SUBSUMPTION_VIOLATED)"
+    },
+    "instr_cycles": {
+      "alu_and_upper_imm": 1,
+      "lbu": 2,
+      "mul": 3,
+      "branch_taken": 2,
+      "branch_not_taken": 1,
+      "jal_jalr_ret": 2
+    }
+  },
+  "kernels": {
+    "rv64_fnv1a_hash_u8": {
+      "canonical_nssa": "fn fnv1a_hash_u8(buf.u8 %input, %n: i64) -> i64 {\n  %h_fin = iterate %n (%i, %h = 0xcbf29ce484222325) {\n    %b = buf.load.u8 %input, %i\n    %x = i64.xor %h, %b\n    %m = i64.mul %x, 0x100000001b3\n    yield %m\n  }\n  ret %h_fin\n}",
+      "ssa_blake3": "143904f8027c3042245a6e38261626b6223f1c0597ac9b3e8e02312eba992e10",
+      "spec_id": "2533bf8ba11299ff79174deb1263a70a619e3a2b57a3f4198bd97823d517cd46",
+      "contract_id": "8f364153d4c226b7479f617753a701e927dd0bce2cee5bb7e53b7c82f346b919",
+      "abi_id_riscv64": "5623ac7742699c23705f379ddf05ddac69f9873cfd2bdf3d7dafd707c0afbea6",
+      "abi_id_x86_64_same_spec": "fa36b150735a64005e6b8c0db73b52db5cc4842f5a43a1956729aa1b3747ce4f",
+      "artifact_blake3": "210f0c432fe3dac12ba8ba3ded36aaa565ebc325167850779a6e6d93a341d766",
+      "impl_cert": {
+        "abi_id": "5623ac7742699c23705f379ddf05ddac69f9873cfd2bdf3d7dafd707c0afbea6",
+        "artifact_blake3": "210f0c432fe3dac12ba8ba3ded36aaa565ebc325167850779a6e6d93a341d766",
+        "canonical_tier": "T1_NATIVE_BYTES",
+        "checker_id": "lean-4.35.0+nanoda_bin-8MB+leanchecker-paranoid",
+        "core_sem_id": "noble-ssa-sem/v1",
+        "isa_required": [
+          "rv64i",
+          "rv64m"
+        ],
+        "residual_assumptions": [
+          "Deterministic single-issue in-order rv64im core matching instrCycles (ALU=1, lbu=2, mul=3, branch_taken=2, branch_not_taken=1, jalr=2)"
+        ],
+        "target_sem_id": "Riscv64InOrderSem/rv64im-v1",
+        "verification_tier": "T1_NATIVE_BYTES"
+      },
+      "word_count": 20,
+      "byte_length": 80,
+      "max_stack_bytes": 0,
+      "callee_saved_preserved": [
+        "sp",
+        "ra",
+        "s0",
+        "s1",
+        "s2",
+        "s3",
+        "s4",
+        "s5",
+        "s6",
+        "s7",
+        "s8",
+        "s9",
+        "s10",
+        "s11"
+      ],
+      "exact_cycles_formula": "len == 0 ? 13 : 15 + 9 * len",
+      "wcet_cycles_formula": "15 + 9 * len",
+      "wcet_setup_cycles": 15,
+      "wcet_per_byte_cycles": 9,
+      "words_hex": [
+        "0xcbf2a2b7",
+        "0xce428293",
+        "0x00b29293",
+        "0x4212e293",
+        "0x00b29293",
+        "0x0882e293",
+        "0x00a29293",
+        "0x3252e293",
+        "0x02058463",
+        "0x00100313",
+        "0x02831313",
+        "0x1b336313",
+        "0x00b503b3",
+        "0x00054e03",
+        "0x01c2c2b3",
+        "0x026282b3",
+        "0x00150513",
+        "0xfe7518e3",
+        "0x00028513",
+        "0x00008067"
+      ],
+      "llvm_mc_disassembly": [
+        "lui\tt0, 835370",
+        "addi\tt0, t0, -796",
+        "slli\tt0, t0, 11",
+        "ori\tt0, t0, 1057",
+        "slli\tt0, t0, 11",
+        "ori\tt0, t0, 136",
+        "slli\tt0, t0, 10",
+        "ori\tt0, t0, 805",
+        "beqz\ta1, 40",
+        "li\tt1, 1",
+        "slli\tt1, t1, 40",
+        "ori\tt1, t1, 435",
+        "add\tt2, a0, a1",
+        "lbu\tt3, 0(a0)",
+        "xor\tt0, t0, t3",
+        "mul\tt0, t0, t1",
+        "addi\ta0, a0, 1",
+        "bne\ta0, t2, -16",
+        "mv\ta0, t0",
+        "ret"
+      ]
+    },
+    "rv64_byte_class_scanner": {
+      "canonical_nssa": "fn byte_class_scanner(buf.u8 %input, %n: i64) -> i64 {\n  %cnt = iterate %n (%i, %acc = 0) {\n    %b = buf.load.u8 %input, %i\n    %in_lo = i64.ult %b, 64\n    %bit = i64.and (i64.shr 0x04002c1000002400, %b), 1\n    %hit = i64.and %in_lo, %bit\n    %next = i64.add %acc, %hit\n    yield %next\n  }\n  ret %cnt\n}",
+      "ssa_blake3": "1df749c5b43a81c55146636fd207cb028ecdb92d8c562934cf991f467239139f",
+      "spec_id": "6effc480f9f2857ad6dc686f50e87b0d661bea4099d16fbb00c2464d1c27ce24",
+      "contract_id": "4d9abeac99527086ff080f758fb5ed108e87e2ce03ff539f4448c602799a8a6a",
+      "abi_id_riscv64": "28b71e4854b3e4a9b81b84dba03d4221600ad24e56d2a56e338ca5e08d73b0fa",
+      "artifact_blake3": "5b1f9bb6664ef52b982c54409b2d79659bcb9d3658c02e35c12dcd8ffc92c5c3",
+      "impl_cert": {
+        "abi_id": "28b71e4854b3e4a9b81b84dba03d4221600ad24e56d2a56e338ca5e08d73b0fa",
+        "artifact_blake3": "5b1f9bb6664ef52b982c54409b2d79659bcb9d3658c02e35c12dcd8ffc92c5c3",
+        "canonical_tier": "T1_NATIVE_BYTES",
+        "checker_id": "lean-4.35.0+nanoda_bin-8MB+leanchecker-paranoid",
+        "core_sem_id": "noble-ssa-sem/v1",
+        "isa_required": [
+          "rv64i",
+          "rv64m"
+        ],
+        "residual_assumptions": [
+          "Deterministic single-issue in-order rv64im core matching instrCycles (ALU=1, lbu=2, mul=3, branch_taken=2, branch_not_taken=1, jalr=2)"
+        ],
+        "target_sem_id": "Riscv64InOrderSem/rv64im-v1",
+        "verification_tier": "T1_NATIVE_BYTES"
+      },
+      "word_count": 19,
+      "byte_length": 76,
+      "max_stack_bytes": 0,
+      "callee_saved_preserved": [
+        "sp",
+        "ra",
+        "s0",
+        "s1",
+        "s2",
+        "s3",
+        "s4",
+        "s5",
+        "s6",
+        "s7",
+        "s8",
+        "s9",
+        "s10",
+        "s11"
+      ],
+      "exact_cycles_formula": "len == 0 ? 6 : 12 + 7 * len + 2 * count(byte < 64)",
+      "wcet_cycles_formula": "12 + 9 * len",
+      "wcet_setup_cycles": 12,
+      "wcet_per_byte_cycles": 9,
+      "words_hex": [
+        "0x00000313",
+        "0x04058063",
+        "0x040032b7",
+        "0xc1028293",
+        "0x01629293",
+        "0x0092e293",
+        "0x00a29293",
+        "0x00b503b3",
+        "0x04000f13",
+        "0x00100f93",
+        "0x00054e03",
+        "0x01ee7863",
+        "0x01c2deb3",
+        "0x01fefeb3",
+        "0x01d30333",
+        "0x00150513",
+        "0xfe7514e3",
+        "0x00030513",
+        "0x00008067"
+      ],
+      "llvm_mc_disassembly": [
+        "li\tt1, 0",
+        "beqz\ta1, 64",
+        "lui\tt0, 16387",
+        "addi\tt0, t0, -1008",
+        "slli\tt0, t0, 22",
+        "ori\tt0, t0, 9",
+        "slli\tt0, t0, 10",
+        "add\tt2, a0, a1",
+        "li\tt5, 64",
+        "li\tt6, 1",
+        "lbu\tt3, 0(a0)",
+        "bgeu\tt3, t5, 16",
+        "srl\tt4, t0, t3",
+        "and\tt4, t4, t6",
+        "add\tt1, t1, t4",
+        "addi\ta0, a0, 1",
+        "bne\ta0, t2, -24",
+        "mv\ta0, t1",
+        "ret"
+      ]
+    }
+  },
+  "llvm_mc_cross_check": {
+    "bin": "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin/llvm-mc",
+    "triple": "riscv64",
+    "mattr": "+m",
+    "total_words_verified": 39,
+    "invalid_opcode_negative_control": "PASS (0xffffffff rejected)"
+  },
+  "independent_js_simulator_fuzz": {
+    "status": "PASS",
+    "wall_ms": 60753.7,
+    "runs_per_kernel": 5120,
+    "total_executions": 10240,
+    "fnv1a": {
+      "mismatches": 0,
+      "wcet_violations": 0,
+      "abi_clobbers": 0,
+      "max_len": 4096,
+      "max_cycles": 36879,
+      "max_wcet": 36879
+    },
+    "k1": {
+      "mismatches": 0,
+      "wcet_violations": 0,
+      "abi_clobbers": 0,
+      "max_len": 4096,
+      "max_cycles": 36876,
+      "max_wcet": 36876,
+      "tight_wcet_hits": 2049,
+      "strict_sub_wcet_hits": 3068
+    },
+    "negative_controls": {
+      "illegal_opcode_0xffffffff_faulted": true,
+      "rogue_s0_clobber_detected": true,
+      "x86_64_ooo_exact_wcet_rejected": true
+    }
+  },
+  "proof_module": {
+    "path": "verification/gpu-lower/proofs/Riscv64InOrderSem.lean",
+    "sha256": "2b4836b855fafbe476c6d278ed7016de5a1346d7c9b55bb574b8855ff0866197",
+    "line_count": 2024,
+    "exported_theorem_count": 21,
+    "theorem_groups": {
+      "portable_specs_and_bitmask": [
+        "Riscv64InOrderSem.fnv1aSpec_eq_list",
+        "Riscv64InOrderSem.byteClassCountSpec_eq_list",
+        "Riscv64InOrderSem.countLt64_le",
+        "Riscv64InOrderSem.bitmask_shift_lt64",
+        "Riscv64InOrderSem.isRespControlByte_ge64"
+      ],
+      "rv64im_machine_and_cycles": [
+        "Riscv64InOrderSem.readReg_writeReg_eq",
+        "Riscv64InOrderSem.readReg_writeReg_ne",
+        "Riscv64InOrderSem.readReg_zero",
+        "Riscv64InOrderSem.writeReg_zero",
+        "Riscv64InOrderSem.execInstrCycles_le_instrCycles",
+        "Riscv64InOrderSem.inSpan_add_of_lt"
+      ],
+      "rv64_fnv1a_kernel": [
+        "Riscv64InOrderSem.rv64_fnv1a_sound",
+        "Riscv64InOrderSem.rv64_fnv1a_exact_cycles"
+      ],
+      "rv64_k1_scanner_kernel": [
+        "Riscv64InOrderSem.rv64_k1_sound",
+        "Riscv64InOrderSem.rv64_k1_exact_cycles"
+      ],
+      "cross_isa_portability": [
+        "Riscv64InOrderSem.rv64_and_x86_same_spec"
+      ],
+      "fail_closed_negative_controls": [
+        "Riscv64InOrderSem.tampered_invalid_opcode_rejected",
+        "Riscv64InOrderSem.tampered_prime_refuted",
+        "Riscv64InOrderSem.exceeded_wcet_budget_rejected",
+        "Riscv64InOrderSem.callee_saved_s0_clobber_rejected",
+        "Riscv64InOrderSem.ooo_x86_exact_wcet_claim_rejected"
+      ]
+    },
+    "fail_closed_negative_controls": [
+      "Riscv64InOrderSem.tampered_invalid_opcode_rejected",
+      "Riscv64InOrderSem.tampered_prime_refuted",
+      "Riscv64InOrderSem.exceeded_wcet_budget_rejected",
+      "Riscv64InOrderSem.callee_saved_s0_clobber_rejected",
+      "Riscv64InOrderSem.ooo_x86_exact_wcet_claim_rejected"
+    ]
+  },
+  "formal_verification": {
+    "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+    "lean_bin_dir": "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin",
+    "lean_compile_ms": 3640.4,
+    "lean_warnings": 0,
+    "sorry_count": 0,
+    "native_axioms": 0,
+    "permitted_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "observed_axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "axiom_audit_ms": 148.7,
+    "theorem_axioms": {
+      "Riscv64InOrderSem.fnv1aSpec_eq_list": [
+        "propext",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.byteClassCountSpec_eq_list": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.countLt64_le": [
+        "propext",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.bitmask_shift_lt64": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.isRespControlByte_ge64": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.readReg_writeReg_eq": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.readReg_writeReg_ne": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.writeReg_zero": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.execInstrCycles_le_instrCycles": [
+        "propext",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.inSpan_add_of_lt": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.rv64_fnv1a_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.rv64_fnv1a_exact_cycles": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.rv64_k1_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.rv64_k1_exact_cycles": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.rv64_and_x86_same_spec": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.tampered_invalid_opcode_rejected": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.tampered_prime_refuted": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.exceeded_wcet_budget_rejected": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.callee_saved_s0_clobber_rejected": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Riscv64InOrderSem.readReg_zero": [],
+      "Riscv64InOrderSem.ooo_x86_exact_wcet_claim_rejected": []
+    },
+    "leanexport": {
+      "status": "PASS",
+      "wall_ms": 696.6,
+      "export_lines": 239369,
+      "export_bytes": 12193515,
+      "exported_roots": 21
+    },
+    "nanoda_bin": {
+      "status": "PASS",
+      "ulimit_s_kb": 8192,
+      "stack_size_bytes": 8388608,
+      "unpermitted_axiom_hard_error": true,
+      "declarations_checked": 3117,
+      "wall_ms": 1162.9,
+      "stdout": "Checked 3117 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "leanchecker_paranoid_fresh": {
+      "status": "PASS",
+      "wall_ms": 47483.1
+    },
+    "proofs_dir_olean_count": 0
+  }
+}
