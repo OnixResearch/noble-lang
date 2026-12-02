@@ -62,7 +62,8 @@ use noble_lower::unikernel::{
     parse_ipv4_octets, run_build_unikernel, BuildUnikernelArgs, UnikernelDiagnosticMode,
     UnikernelMode, DEFAULT_BYTES_EQ_FN, DEFAULT_CKSUM_FN, DEFAULT_CLANG_BIN, DEFAULT_FNV1A_FN,
     DEFAULT_GATEWAY_IP, DEFAULT_GUEST_IP, DEFAULT_K1_FN, DEFAULT_K5_FN, DEFAULT_LLD_BIN,
-    DEFAULT_RESP_INDEX_FN, DEFAULT_VIRTIO_CONSUME_FN, DEFAULT_VIRTIO_RECYCLE_FN,
+    DEFAULT_RESP_CMD_ROUTER_FN, DEFAULT_RESP_INDEX_FN, DEFAULT_VIRTIO_CONSUME_FN,
+    DEFAULT_VIRTIO_RECYCLE_FN,
 };
 use noble_lower::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
 use serde::Deserialize;
@@ -1959,7 +1960,10 @@ fn main() {
         }
         return;
     }
-    if args.get(1).map(String::as_str) == Some("build-unikernel") {
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("build-unikernel" | "build-pvh-unikernel")
+    ) {
         let rest = &args[2..];
         let fnv1a_pcc_path = cli_arg_val(rest, "--fnv1a-pcc")
             .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
@@ -1996,11 +2000,20 @@ fn main() {
             .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
         let virtio_recycle_fn_name = cli_arg_val(rest, "--virtio-recycle-fn")
             .unwrap_or_else(|| DEFAULT_VIRTIO_RECYCLE_FN.to_string());
+        let resp_cmd_router_pcc_path = cli_arg_val(rest, "--resp-cmd-router-elf")
+            .or_else(|| cli_arg_val(rest, "--resp-cmd-router-pcc"))
+            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+            .map(PathBuf::from);
+        let resp_cmd_router_expected_blake3 = cli_arg_val(rest, "--resp-cmd-router-expected-blake3")
+            .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
+        let resp_cmd_router_fn_name = cli_arg_val(rest, "--resp-cmd-router-fn")
+            .unwrap_or_else(|| DEFAULT_RESP_CMD_ROUTER_FN.to_string());
         let is_4kernel_cli = fnv1a_pcc_path.is_some()
             || bytes_eq_pcc_path.is_some()
             || cksum_pcc_path.is_some()
             || virtio_consume_pcc_path.is_some()
-            || virtio_recycle_pcc_path.is_some();
+            || virtio_recycle_pcc_path.is_some()
+            || resp_cmd_router_pcc_path.is_some();
 
         let k1_pcc_path = cli_arg_val(rest, "--k1-pcc")
             .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
@@ -2100,7 +2113,9 @@ fn main() {
             },
             None => UnikernelMode::SelfTest,
         };
-        let diagnostic_mode = match cli_arg_val(rest, "--diagnostic-mode") {
+        let diagnostic_mode = match cli_arg_val(rest, "--diagnostic-mode")
+            .or_else(|| cli_arg_val(rest, "--diagnostic"))
+        {
             Some(raw) => match UnikernelDiagnosticMode::parse_cli(&raw) {
                 Ok(m) => m,
                 Err(err) => {
@@ -2148,6 +2163,9 @@ fn main() {
             virtio_recycle_pcc_path,
             virtio_recycle_expected_blake3,
             virtio_recycle_fn_name,
+            resp_cmd_router_pcc_path,
+            resp_cmd_router_expected_blake3,
+            resp_cmd_router_fn_name,
             guest_ip,
             gateway_ip,
             output_path,

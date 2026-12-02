@@ -48,6 +48,22 @@ typedef int64_t (*noble_bytes_eq_fn)(const uint8_t *a, const uint8_t *b, int64_t
 /* Optional u64 counter provider callback (e.g. noble_net_get_cksum_calls for INFO telemetry). */
 typedef uint64_t (*noble_u64_counter_fn)(void);
 
+/* Load-bearing consumer-verified Noble SSA RESP2 command router ABI (NSSA-2B, 3,984 B StoreWorld
+ * `kernels/nssa2/resp_cmd_router.nssa`, certified by `noble-pcc verify-store-world-pcc`):
+ *   %rdi = req      : readable span [req, req + req_len), 0 <= req_len <= 4096
+ *   %rsi = req_len
+ *   %rdx = out_meta : writable 64 B packed big-endian metadata record (disjoint from req)
+ *   %rcx = unused
+ * Returns %rax = (cmd_tag << 8) | status
+ *   status : 0 = OK, 1 = NEED_MORE, 2 = ERR
+ *   cmd_tag: 1 = PING, 2 = GET, 3 = SET, 4 = DEL, 5 = INFO, 6 = SHUTDOWN
+ */
+typedef int64_t (*noble_resp_cmd_router_fn)(
+    const uint8_t *req,
+    uint64_t req_len,
+    uint8_t *out_meta,
+    uint64_t unused);
+
 typedef struct {
     uint64_t k1_calls;
     uint64_t k1_ctrl_bytes;
@@ -65,6 +81,9 @@ typedef struct {
     uint64_t k1_fast_skips;
     uint64_t slab_compactions;
     uint64_t table_rehashes;
+    uint64_t verified_cmd_router_calls;
+    uint64_t verified_cmd_router_hits;
+    uint64_t cmd_router_precond_rejects;
 } noble_resp_stats_t;
 
 /* Initializes static zero-alloc KV store & binds Noble's load-bearing resp_index_lf_avx512
@@ -82,8 +101,13 @@ void noble_resp_register_kv_kernels(
 /* Registers optional checksum call counter callback so INFO reports live cksum_calls. */
 void noble_resp_set_cksum_counter_fn(noble_u64_counter_fn fn);
 
-/* Sets the active count of verified hot-path kernels reported in INFO telemetry (4 or 6). */
+/* Sets the active count of verified hot-path kernels reported in INFO telemetry (4, 6 or 7). */
 void noble_resp_set_verified_kernels_count(uint32_t count);
+
+/* Registers Noble's consumer-verified RESP2 command router (7-kernel mode) together with the
+ * total number of proved bytes in the hardware-RX `.text.noble_verified` pages (INFO telemetry).
+ * Only effective when compiled with -DNOBLE_VERIFIED_CMD_ROUTER. */
+void noble_resp_register_cmd_router(noble_resp_cmd_router_fn router_fn, uint64_t verified_rx_bytes);
 
 /* Sets the active VirtIO transport label reported in INFO telemetry. */
 void noble_resp_set_transport(const char *transport_name);
@@ -184,17 +208,20 @@ static noble_resp_arg_t   g_parsed_args[NOBLE_RESP_MAX_ARGS];
 static uint8_t            g_info_scratch[1024];
 
 /* Dedicated static .bss output buffers strictly disjoint from conn->rx_buf and %rsp stack. */
-static int64_t             g_k1_out_stats[2];
-static uint64_t            g_lf_offsets[NOBLE_RESP_MAX_OFFSETS] __attribute__((aligned(64)));
-static noble_k1_scan_fn     g_k1_fn;
-static noble_resp_index_fn  g_resp_index_fn;
-static noble_fnv1a_hash_fn  g_fnv1a_fn;
-static noble_bytes_eq_fn    g_bytes_eq_fn;
-static noble_u64_counter_fn g_cksum_counter_fn;
-static uint32_t             g_verified_kernels_count;
-static int                  g_is_verified_indexer;
-static const char          *g_transport_name = "unknown";
-static noble_resp_stats_t   g_stats;
+static int64_t                  g_k1_out_stats[2];
+static uint64_t                 g_lf_offsets[NOBLE_RESP_MAX_OFFSETS] __attribute__((aligned(64)));
+static uint8_t                  g_cmd_router_meta[64] __attribute__((aligned(64)));
+static noble_k1_scan_fn         g_k1_fn;
+static noble_resp_index_fn      g_resp_index_fn;
+static noble_fnv1a_hash_fn      g_fnv1a_fn;
+static noble_bytes_eq_fn        g_bytes_eq_fn;
+static noble_u64_counter_fn     g_cksum_counter_fn;
+static noble_resp_cmd_router_fn g_cmd_router_fn;
+static uint64_t                 g_verified_rx_bytes;
+static uint32_t                 g_verified_kernels_count;
+static int                      g_is_verified_indexer;
+static const char              *g_transport_name = "unknown";
+static noble_resp_stats_t       g_stats;
 
 /* ============================================================================
  * Freestanding Memory & String Primitives (zero libc dependencies)
@@ -463,6 +490,34 @@ static int noble_invoke_verified_resp_index(
         *out_count = (size_t)ucnt;
     }
     return 1;
+}
+
+__attribute__((noinline))
+static uint32_t noble_invoke_verified_cmd_router(const uint8_t *req, size_t req_len) {
+    if (g_cmd_router_fn == (noble_resp_cmd_router_fn)0) {
+        return 0u;
+    }
+    size_t probe_len = (req_len > 4096u) ? 4096u : req_len;
+    uint64_t in_lo = (uint64_t)(uintptr_t)req;
+    uint64_t out_lo = (uint64_t)(uintptr_t)&g_cmd_router_meta[0];
+    uint64_t in_hi = 0ULL;
+    uint64_t out_hi = 0ULL;
+    if (__builtin_add_overflow(in_lo, (uint64_t)probe_len, &in_hi) ||
+        __builtin_add_overflow(out_lo, 64ULL, &out_hi) ||
+        noble_ranges_overlap_u64(in_lo, in_hi, out_lo, out_hi)) {
+        g_stats.cmd_router_precond_rejects++;
+        return 0u;
+    }
+    int64_t rc = g_cmd_router_fn(req, (uint64_t)probe_len, g_cmd_router_meta, 0ULL);
+    g_stats.verified_cmd_router_calls++;
+    uint64_t urc = (uint64_t)rc;
+    uint32_t status = (uint32_t)(urc & 0xFFULL);
+    uint32_t tag = (uint32_t)((urc >> 8) & 0xFFULL);
+    if (status == 0u && tag >= 1u && tag <= 6u) {
+        g_stats.verified_cmd_router_hits++;
+        return tag;
+    }
+    return 0u;
 }
 
 /* ============================================================================
@@ -852,6 +907,15 @@ static size_t build_info_payload(uint8_t *out, size_t cap) {
             if (vcount >= 6u) {
                 (void)rw_write_cstr(&w, ",virtio_rx_consume_validate,virtio_rx_recycle_avail");
             }
+            if (vcount >= 7u) {
+                (void)rw_write_cstr(&w, ",resp_cmd_router");
+                (void)rw_write_cstr(&w, "\r\nnoble_verified_kernels:");
+                (void)rw_write_u64(&w, (uint64_t)vcount);
+            }
+        }
+        if (g_cmd_router_fn != (noble_resp_cmd_router_fn)0) {
+            (void)rw_write_cstr(&w, "\r\nnoble_verified_cmd_router_calls:");
+            (void)rw_write_u64(&w, g_stats.verified_cmd_router_calls);
         }
         if (g_k1_fn != (noble_k1_scan_fn)0) {
             (void)rw_write_cstr(&w, "\r\nk1_calls:");
@@ -877,7 +941,7 @@ static size_t build_info_payload(uint8_t *out, size_t cap) {
         (void)rw_write_u64(&w, g_stats.k1_precond_rejects);
     }
     (void)rw_write_cstr(&w, "\r\nnoble_verified_rx_bytes:");
-    (void)rw_write_u64(&w, g_stats.rx_bytes);
+    (void)rw_write_u64(&w, (g_verified_rx_bytes > 0ULL) ? g_verified_rx_bytes : g_stats.rx_bytes);
     (void)rw_write_cstr(&w, "\r\ncmds_served:");
     (void)rw_write_u64(&w, g_stats.cmds_served);
     (void)rw_write_cstr(&w, "\r\nlive_keys:");
@@ -1112,6 +1176,7 @@ static int resp_parse_frame_indexed(
  * ============================================================================ */
 static int resp_dispatch_cmd(
     uint32_t argc,
+    uint32_t routed_cmd_tag,
     resp_writer_t *w,
     int *out_close,
     int *out_shutdown) {
@@ -1122,7 +1187,7 @@ static int resp_dispatch_cmd(
     const noble_resp_arg_t *cmd = &g_parsed_args[0];
     size_t saved_tx_len = w->len;
 
-    if (resp_cmd_eq(cmd, "PING")) {
+    if (routed_cmd_tag == 1u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "PING"))) {
         int ok = 0;
         if (argc == 1u) {
             ok = rw_write_raw(w, "+PONG\r\n", 7u);
@@ -1137,7 +1202,7 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
-    if (resp_cmd_eq(cmd, "ECHO")) {
+    if (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "ECHO")) {
         int ok = 0;
         if (argc == 2u) {
             ok = rw_write_bulk(w, g_parsed_args[1].ptr, g_parsed_args[1].len);
@@ -1152,7 +1217,7 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
-    if (resp_cmd_eq(cmd, "SET")) {
+    if (routed_cmd_tag == 3u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "SET"))) {
         if (argc < 3u) {
             if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'set' command\r\n")) {
                 w->len = saved_tx_len;
@@ -1175,7 +1240,7 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
-    if (resp_cmd_eq(cmd, "GET")) {
+    if (routed_cmd_tag == 2u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "GET"))) {
         if (argc != 2u) {
             if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'get' command\r\n")) {
                 w->len = saved_tx_len;
@@ -1200,7 +1265,7 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
-    if (resp_cmd_eq(cmd, "DEL")) {
+    if (routed_cmd_tag == 4u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "DEL"))) {
         if (argc < 2u) {
             if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'del' command\r\n")) {
                 w->len = saved_tx_len;
@@ -1223,7 +1288,7 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
-    if (resp_cmd_eq(cmd, "MGET")) {
+    if (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "MGET")) {
         if (argc < 2u) {
             if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'mget' command\r\n")) {
                 w->len = saved_tx_len;
@@ -1260,7 +1325,7 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
-    if (resp_cmd_eq(cmd, "DBSIZE")) {
+    if (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "DBSIZE")) {
         if (!rw_write_int(w, (uint64_t)g_live_keys)) {
             w->len = saved_tx_len;
             return 0;
@@ -1269,7 +1334,7 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
-    if (resp_cmd_eq(cmd, "INFO")) {
+    if (routed_cmd_tag == 5u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "INFO"))) {
         g_stats.cmds_served++;
         size_t info_len = build_info_payload(g_info_scratch, sizeof(g_info_scratch));
         if (!rw_write_bulk(w, g_info_scratch, info_len)) {
@@ -1280,7 +1345,7 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
-    if (resp_cmd_eq(cmd, "QUIT")) {
+    if (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "QUIT")) {
         if (!rw_write_raw(w, "+OK\r\n", 5u)) {
             w->len = saved_tx_len;
             return 0;
@@ -1292,7 +1357,7 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
-    if (resp_cmd_eq(cmd, "SHUTDOWN")) {
+    if (routed_cmd_tag == 6u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "SHUTDOWN"))) {
         if (!rw_write_raw(w, "+OK\r\n", 5u)) {
             w->len = saved_tx_len;
             return 0;
@@ -1332,6 +1397,8 @@ void noble_resp_engine_init(
     g_fnv1a_fn = (noble_fnv1a_hash_fn)0;
     g_bytes_eq_fn = (noble_bytes_eq_fn)0;
     g_cksum_counter_fn = (noble_u64_counter_fn)0;
+    g_cmd_router_fn = (noble_resp_cmd_router_fn)0;
+    g_verified_rx_bytes = 0ULL;
     g_verified_kernels_count = 0u;
     g_is_verified_indexer = is_verified_indexer ? 1 : 0;
     resp_memset(&g_stats, 0u, sizeof(g_stats));
@@ -1352,6 +1419,11 @@ void noble_resp_set_verified_kernels_count(uint32_t count) {
     g_verified_kernels_count = count;
 }
 
+void noble_resp_register_cmd_router(noble_resp_cmd_router_fn router_fn, uint64_t verified_rx_bytes) {
+    g_cmd_router_fn = router_fn;
+    g_verified_rx_bytes = verified_rx_bytes;
+}
+
 void noble_resp_set_transport(const char *transport_name) {
     g_transport_name = (transport_name != (const char *)0) ? transport_name : "unknown";
 }
@@ -1366,7 +1438,7 @@ void noble_resp_on_close(uint32_t conn_id) {
 
 void noble_resp_get_stats(noble_resp_stats_t *out_stats) {
     if (out_stats != (noble_resp_stats_t *)0) {
-        *out_stats = g_stats;
+        resp_memcpy(out_stats, &g_stats, sizeof(g_stats));
     }
 }
 
@@ -1464,9 +1536,15 @@ size_t noble_resp_on_rx(
                 break;
             }
 
+            uint32_t routed_cmd_tag = 0u;
+            if (g_cmd_router_fn != (noble_resp_cmd_router_fn)0 &&
+                conn->rx_buf[cursor] == (uint8_t)'*') {
+                routed_cmd_tag = noble_invoke_verified_cmd_router(conn->rx_buf + cursor, consumed);
+            }
+
             int c_close = 0;
             int c_shut = 0;
-            if (!resp_dispatch_cmd(argc, &writer, &c_close, &c_shut)) {
+            if (!resp_dispatch_cmd(argc, routed_cmd_tag, &writer, &c_close, &c_shut)) {
                 if (writer.len == 0u) {
                     /* Single reply exceeds entire tx_cap: fail closed cleanly */
                     (void)rw_write_cstr(&writer, "-ERR reply too large\r\n");
