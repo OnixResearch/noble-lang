@@ -118,3 +118,13 @@ Distinguish strictly between **Production Rust ↔ Lean Wired** pipelines and **
    - **NEVER** commit `.olean` files into proof directories (build `.olean`s into private cache or `/tmp/...`).
    - **NEVER** `git push` unless explicitly requested by the user.
    - Always hold narrow Kiln claims before editing shared repo paths and release them upon completion.
+
+---
+
+## 6. Durable Engineering Memory (Committed Source-First Mneme Vault)
+
+1. **Source-First Vault (`docs/vault/*.adoc` → `project:noble`):** After every completed milestone, audit round, or major architectural decision, record verified receipts, settled decisions, and postmortems in the corresponding aggregate-only AsciiDoc note under `docs/vault/` (with valid `= <Title>`, `:scope: noble` header, and **zero** host-local absolute paths such as `/home/`, `/Users/`, or `/tmp/`), commit it alongside code and receipts, and sync it into the local Mneme workspace via `scripts/sync-mneme-vault.sh` (which enforces the fail-closed hygiene gate and imports idempotently under `noble-vault:<stem>:<sha256_16>`). Use `scripts/sync-mneme-vault.sh --check-hygiene-only` or `--dry-run` in CI and pre-commit checks.
+2. **Mandatory Pre-Work & Pre-Swarm Recall:** Before starting a milestone, modifying TCB code (`crates/noble-ssa`, `crates/noble-pcc`, `verification/gpu-lower/proofs/`), or spawning swarm workers, query `project:noble` via `mneme_recall` (or read `docs/vault/02-audit-postmortems-and-tcb-invariants.adoc`) and inject all relevant "Never-Regress" TCB invariants directly into worker briefs.
+3. **Adversarial Audit Continuity:** Attach the recalled invariant checklist from `docs/vault/02-audit-postmortems-and-tcb-invariants.adoc` to every adversarial Fable/Astra audit prompt so audits systematically test cross-module consistency and new regressions rather than rehashing already-settled architectural boundaries.
+4. **Direction & Proposal Discipline:** Track active milestone direction and honest capability boundaries in `docs/vault/05-nssa2b-direction-and-open-boundaries.adoc` alongside Mneme's `direction`/`proposal` lifecycle. Never call `mneme_accept` on unverified claims — acceptance requires passing dual-kernel verification (`nanoda_bin` under 8 MiB stack + `leanchecker-paranoid --fresh`) and required hardware/fuzzing gates first.
+5. **MCP Scope Note:** MCP-level `mneme_recall` requires `"project:noble"` to be listed in the principal's `mneme-session.json` scopes. Local vault ingestion via `scripts/sync-mneme-vault.sh` invokes the local `mneme` CLI directly (`--scope project:noble`) and does not require an active MCP session token.
