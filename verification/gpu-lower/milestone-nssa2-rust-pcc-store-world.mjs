@@ -40,10 +40,12 @@ function resolveBin(name) {
     candidates.push(path.join(process.env.CARGO_TARGET_DIR, 'release', name));
     candidates.push(path.join(process.env.CARGO_TARGET_DIR, 'debug', name));
   }
-  candidates.push(path.join('/home/brittonr/.cargo-target-fix5', 'release', name));
-  candidates.push(path.join('/home/brittonr/.cargo-target-fix5', 'debug', name));
   candidates.push(path.join(REPO_ROOT, 'target', 'release', name));
   candidates.push(path.join(REPO_ROOT, 'target', 'debug', name));
+  if (process.env.HOME) {
+    candidates.push(path.join(process.env.HOME, '.cargo-target', 'release', name));
+    candidates.push(path.join(process.env.HOME, '.cargo-target', 'debug', name));
+  }
   for (const p of candidates) {
     if (fs.existsSync(p)) return p;
   }

@@ -1535,22 +1535,22 @@
 
           <div class="receipt-kpi-row">
             <div>
-              <div class="hero-metric emerald">17/17 Theorems · 12,171 Zen 5 Checks</div>
-              <div class="metric-sub">225 B live <code>noble_check_env_x86</code> (112.11 ns/call) + 160 B pure mask · 0 mismatches · 0 ABI clobbers (`rbx` preserved across `cpuid`)</div>
+              <div class="hero-metric emerald">18/18 Theorems · 14,234 Zen 5 Checks</div>
+              <div class="metric-sub">239 B live <code>noble_check_env_x86</code> (120.41 ns/call) + 174 B pure mask · 0 mismatches · 0 ABI clobbers (`rbx` preserved across `cpuid`)</div>
             </div>
-            <span class="badge-pass">3/3 NEG CONTROLS</span>
+            <span class="badge-pass">4/4 NEG CONTROLS</span>
           </div>
 
           <div class="meta-strip">
             <span>Zen 5 Live Hardware: <b>max_leaf=16 · XCR0=0x000002e7</b> → <b>baseline=1, avx2=1, avx512=1</b></span>
-            <span>nanoda_bin 8 MB: <b>25.34 s</b> (<code>2,907</code> decls)</span>
-            <span>leanchecker-paranoid: <b>51.40 s</b></span>
+            <span>nanoda_bin 8 MB: <b>22.73 s</b> (<code>3,010</code> decls)</span>
+            <span>leanchecker-paranoid: <b>45.13 s</b></span>
             <span>LLVM 21.1.8 match: <b>100%</b></span>
           </div>
 
           <div class="checklist" style="font-size:10.5px;">
-            <div>✓ <b>Exact Hardware Biconditionals:</b> <code>check_env_avx2_sound</code> (<code>OSXSAVE ∧ AVX ∧ AVX2 ∧ XCR0&amp;0x6==0x6</code>), <code>check_env_avx512_sound</code> (<code>+BMI1/2 ∧ AVX512F/BW ∧ XCR0&amp;0xe6==0xe6</code>), <code>check_env_establishes_InstallOK</code></div>
-            <div>✓ <b>Fail-Closed Architectural Safety:</b> <code>check_env_fail_closed_when_xcr0_disabled</code> (returns <code>0</code> even if CPUID advertises AVX2/AVX-512), <code>check_env_xgetbv_never_without_osxsave</code> (prevents <code>#UD</code>), plus <code>neg_buggy_no_xcr0_check_refuted</code>, <code>neg_buggy_rbx_clobber_refuted</code>, <code>neg_buggy_unguarded_xgetbv_ud_refuted</code></div>
+            <div>✓ <b>Exact Hardware Biconditionals:</b> <code>check_env_avx2_sound</code> (<code>OSXSAVE ∧ AVX ∧ AVX2 ∧ POPCNT ∧ XCR0&amp;0x6==0x6</code>), <code>check_env_avx512_sound</code> (<code>+BMI1/2 ∧ AVX512F/BW ∧ XCR0&amp;0xe6==0xe6</code>), <code>check_env_establishes_InstallOK</code></div>
+            <div>✓ <b>Fail-Closed Architectural Safety:</b> <code>check_env_fail_closed_when_xcr0_disabled</code> (returns <code>0</code> even if CPUID advertises AVX2/AVX-512), <code>check_env_xgetbv_never_without_osxsave</code> (prevents <code>#UD</code>), plus <code>neg_buggy_no_xcr0_check_refuted</code>, <code>neg_buggy_rbx_clobber_refuted</code>, <code>neg_buggy_unguarded_xgetbv_ud_refuted</code>, <code>neg_buggy_no_popcnt_check_refuted</code></div>
           </div>
 
           <div class="card-footer">

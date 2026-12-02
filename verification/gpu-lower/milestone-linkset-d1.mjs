@@ -42,7 +42,10 @@ const NANODA_BIN = path.join(LEAN_DIR, 'nanoda_bin');
 const LEANCHECKER_BIN = path.join(LEAN_DIR, 'leanchecker-paranoid');
 
 const CARGO_TARGET_DIR =
-  process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target-fix4';
+  process.env.CARGO_TARGET_DIR ||
+  (fs.existsSync(path.join(REPO_ROOT, 'target', 'release', 'noble-pcc'))
+    ? path.join(REPO_ROOT, 'target')
+    : path.join(process.env.HOME || '/home/brittonr', '.cargo-target'));
 const NOBLE_PCC_BIN = fs.existsSync(path.join(CARGO_TARGET_DIR, 'release', 'noble-pcc'))
   ? path.join(CARGO_TARGET_DIR, 'release', 'noble-pcc')
   : path.join(CARGO_TARGET_DIR, 'debug', 'noble-pcc');

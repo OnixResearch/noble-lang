@@ -78,7 +78,7 @@ pub const PCC_LINKED_SEMANTICS_DOMAIN: &str = "noble-pcc-linked-semantics/v1";
 /// `E_PCC_SEMANTICS_PIN_MISMATCH` unless `--allow-unpinned-semantics` is explicitly passed (which
 /// marks `trust_model = "unpinned-dev"`).
 pub const PINNED_CALL_LINK_SEMANTICS_BLAKE3: &str =
-    "cbbbe785c7730c6f2bf7ff7b8616f0de2a297997989722416dbc1bc5b660da32";
+    "240f6493329ecf29d7c2fca4fa2f08c0dc55cc8ba1782acf7e54eaac4b5ed17c";
 
 /// Schema tag for the base `.olean` cache sidecar manifest written by `ensure_call_link_oleans`.
 pub const BASE_OLEANS_MANIFEST_SCHEMA: &str = "noble-pcc-calllink-base-oleans/v1";
@@ -1751,19 +1751,20 @@ pub fn render_consumer_linked_pcc_lean(
          \x20\x20(hpre : EntryPreSat {mod_prefix}EntryPre init writable) :\n\
          \x20\x20let linkTable := {mod_prefix}LinkedCallees.map LinkedCallee.toLinkEntry\n\
          \x20\x20let spec := evalScalarCallProg {mod_prefix}Prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0\n\
-         \x20\x20∃ (steps : Nat) (post : CallLinkState),\n\
-         \x20\x20\x20\x20ExecLinkedBinary {mod_prefix}LinkedImageChunks.flatten {mod_prefix}LinkedCallees steps\n\
-         \x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit) post ∧\n\
-         \x20\x20\x20\x20steps ≤ stepBound {mod_prefix}Prog linkTable init ∧\n\
-         \x20\x20\x20\x20post.halted = true ∧\n\
-         \x20\x20\x20\x20post.rax = spec.1 ∧\n\
-         \x20\x20\x20\x20(∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧\n\
-         \x20\x20\x20\x20memFramePreserved init.mem0 post.mem writable ∧\n\
-         \x20\x20\x20\x20post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧\n\
-         \x20\x20\x20\x20post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧\n\
-         \x20\x20\x20\x20post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧\n\
-         \x20\x20\x20\x20post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧\n\
-         \x20\x20\x20\x20post.maxStackUsed ≤ {static_stack} := by\n\
+         \x20\x20∀ (havoc : Nat → CallerSavedHavoc),\n\
+         \x20\x20\x20\x20∃ (steps : Nat) (post : CallLinkState),\n\
+         \x20\x20\x20\x20\x20\x20ExecLinkedBinary {mod_prefix}LinkedImageChunks.flatten {mod_prefix}LinkedCallees havoc steps\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit) post ∧\n\
+         \x20\x20\x20\x20\x20\x20steps ≤ stepBound {mod_prefix}Prog linkTable init ∧\n\
+         \x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+         \x20\x20\x20\x20\x20\x20post.rax = spec.1 ∧\n\
+         \x20\x20\x20\x20\x20\x20(∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧\n\
+         \x20\x20\x20\x20\x20\x20memFramePreserved init.mem0 post.mem writable ∧\n\
+         \x20\x20\x20\x20\x20\x20post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧\n\
+         \x20\x20\x20\x20\x20\x20post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧\n\
+         \x20\x20\x20\x20\x20\x20post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧\n\
+         \x20\x20\x20\x20\x20\x20post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧\n\
+         \x20\x20\x20\x20\x20\x20post.maxStackUsed ≤ {static_stack} := by\n\
          \x20\x20have hstack' : staticStackBound {mod_prefix}Prog ({mod_prefix}LinkedCallees.map LinkedCallee.toLinkEntry) ≤ stackLimit := by\n\
          \x20\x20\x20\x20rw [{mod_prefix}_static_stack_bound]; exact hstack\n\
          \x20\x20have hsafe := checkProgSafe_sound {mod_prefix}Prog ({mod_prefix}LinkedCallees.map LinkedCallee.toLinkEntry) {mod_prefix}EntryPre\n\

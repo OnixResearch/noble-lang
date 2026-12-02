@@ -270,18 +270,19 @@ theorem ${modName}_concrete_certified
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
     (hpre : EntryPreSat scaleEntryPre init writable) :
     let spec := evalScalarCallProg ${modName}Prog ${modName}Links init.rdi init.rsi init.rdx init.rcx init.mem0
-    ∃ (steps : Nat) (post : CallLinkState),
-      ExecLinkedBinary ${modName}LinkedChunks.flatten ${modName}Callees steps
-        (initCallLinkState init writable stackLimit) post ∧
-      steps ≤ stepBound ${modName}Prog ${modName}Links init ∧
-      post.halted = true ∧ post.rax = spec.1 ∧
-      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
-      memFramePreserved init.mem0 post.mem writable ∧
-      post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
-      post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
-      post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
-      post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
-      post.maxStackUsed ≤ 96 := by
+    ∀ (havoc : Nat → CallerSavedHavoc),
+      ∃ (steps : Nat) (post : CallLinkState),
+        ExecLinkedBinary ${modName}LinkedChunks.flatten ${modName}Callees havoc steps
+          (initCallLinkState init writable stackLimit) post ∧
+        steps ≤ stepBound ${modName}Prog ${modName}Links init ∧
+        post.halted = true ∧ post.rax = spec.1 ∧
+        (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+        memFramePreserved init.mem0 post.mem writable ∧
+        post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+        post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+        post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+        post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+        post.maxStackUsed ≤ 96 := by
   have hst : staticStackBound ${modName}Prog (${modName}Callees.map LinkedCallee.toLinkEntry) ≤ stackLimit := by
     rw [show ${modName}Callees.map LinkedCallee.toLinkEntry = ${modName}Links from rfl, ${modName}_static_stack_bound]
     exact hstack

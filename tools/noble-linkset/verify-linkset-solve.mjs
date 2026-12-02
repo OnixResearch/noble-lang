@@ -40,9 +40,21 @@ import {
 } from './solve.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = join(__dirname, '..', '..');
 const RECEIPT_PATH = join(__dirname, 'receipts', 'linkset-d2-receipt.json');
-const RUST_NOBLE_PCC_BIN =
-  process.env.NOBLE_PCC_BIN || '/home/brittonr/.cargo-target-fix4/release/noble-pcc';
+function resolveNoblePccBin() {
+  const candidates = [
+    process.env.NOBLE_PCC_BIN,
+    process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, 'release', 'noble-pcc') : null,
+    join(REPO_ROOT, 'target', 'release', 'noble-pcc'),
+    process.env.HOME ? join(process.env.HOME, '.cargo-target', 'release', 'noble-pcc') : null,
+  ].filter(Boolean);
+  for (const cand of candidates) {
+    if (existsSync(cand)) return cand;
+  }
+  return candidates[0] || join(REPO_ROOT, 'target', 'release', 'noble-pcc');
+}
+const RUST_NOBLE_PCC_BIN = resolveNoblePccBin();
 
 let RUST_INTEROP_WORK_DIR = null;
 let RUST_INTEROP_CALLS = 0;
