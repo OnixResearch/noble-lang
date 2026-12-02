@@ -31,6 +31,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -975,9 +976,15 @@ function main() {
     `[PASS] Live AMD Zen 5 W^X + PROT_NONE Execution of noble-pcc-accepted bytes: ${zen.total_checks} checks (${zen.kv_checks} kv + ${zen.net_checks} net + ${zen.depth3_checks} depth3 + 1 det), 0 mismatches, 0 ABI errors, depth3 det=${zen.det_depth3_hex} matches Rust interpreter!`,
   );
 
+  const gitCommitRes = spawnSync('git', ['-C', REPO_ROOT, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
+  const gitCommit = gitCommitRes.status === 0 ? gitCommitRes.stdout.trim() : 'unknown';
+  const noblePccSha256 = crypto.createHash('sha256').update(fs.readFileSync(NOBLE_PCC_BIN)).digest('hex');
+
   const receipt = {
     schema: 'noble-nssa15-pcc-linked-receipt/v1',
     status: 'verified',
+    git_commit: gitCommit,
+    noble_pcc_sha256: noblePccSha256,
     trust_model: kvVer.json.trust_model,
     semantics_blake3: kvVer.json.semantics_blake3,
     timestamp_utc: new Date().toISOString(),

@@ -35,6 +35,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -841,11 +842,17 @@ async function main() {
     `      65536 B RESP: base=${silicon.benchmark_65536b.k1_base_scalar_ns}ns (${silicon.benchmark_65536b.k1_base_scalar_gbps} GB/s) -> fast=${silicon.benchmark_65536b.k1_fast_bitmask_ns}ns (${silicon.benchmark_65536b.k1_fast_bitmask_gbps} GB/s, ${silicon.benchmark_65536b.speedup_fast_over_base}x) -> avx2=${silicon.benchmark_65536b.k1_avx2_lut_ns}ns (${silicon.benchmark_65536b.k1_avx2_lut_gbps} GB/s, ${silicon.benchmark_65536b.speedup_avx2_over_base}x over base, ${silicon.benchmark_65536b.speedup_avx2_over_fast}x over fast)`,
   );
 
+  const gitCommitRes = spawnSync('git', ['-C', REPO_ROOT, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
+  const gitCommit = gitCommitRes.status === 0 ? gitCommitRes.stdout.trim() : 'unknown';
+  const noblePccSha256 = crypto.createHash('sha256').update(fs.readFileSync(NOBLE_PCC_BIN)).digest('hex');
+
   // Write canonical receipt JSON
   const receipt = {
     schema: 'noble-nssa16-contract-swap-receipt/v1',
     milestone: 'NSSA-1.6',
     status: 'PASS',
+    git_commit: gitCommit,
+    noble_pcc_sha256: noblePccSha256,
     trust_model: vBase.trust_model,
     semantics_blake3: vBase.semantics_blake3,
     inclusive_resource_verified:

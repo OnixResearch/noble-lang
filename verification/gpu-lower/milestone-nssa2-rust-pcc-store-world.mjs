@@ -876,9 +876,15 @@ function main() {
     const leakedOleans = fs.readdirSync(PROOF_DIR).filter((f) => f.endsWith('.olean'));
     assert.equal(leakedOleans.length, 0, `Leaked .olean files in proofs/: ${leakedOleans.join(', ')}`);
 
+    const gitCommitRes = spawnSync('git', ['-C', REPO_ROOT, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
+    const gitCommit = gitCommitRes.status === 0 ? gitCommitRes.stdout.trim() : 'unknown';
+    const noblePccSha256 = crypto.createHash('sha256').update(fs.readFileSync(NOBLE_PCC_BIN)).digest('hex');
+
     const receipt = {
       milestone: 'NSSA-2A-RUST-PCC',
       status: pccKv.status,
+      git_commit: gitCommit,
+      noble_pcc_sha256: noblePccSha256,
       trust_model: pccKv.trust_model,
       semantics_blake3: pccKv.semantics_blake3,
       title: 'End-to-End Untrusted Rust `noble-lower compile-store-world` -> Consumer `noble-pcc verify-store-world-pcc` (`X86_64StoreWorldSem` + `nanoda_bin` 8 MB + `leanchecker-paranoid --fresh`) + AMD Zen 5 PROT_NONE Execution',

@@ -37,9 +37,9 @@ const textEncoder = new TextEncoder();
  * ========================================================================= */
 
 export const RECEIPT_PROVENANCE = {
-  repoCommit: '6cf14da8',
-  scalingCommit: 'f031f08a',
-  linkedPccCommit: '3fc01c04',
+  repoCommit: 'f97b3720',
+  scalingCommit: '262647a3',
+  linkedPccCommit: '262647a3',
   cpuModel: 'AMD RYZEN AI MAX+ 395 w/ Radeon 8060S (Zen 5)',
   leanVersion: 'Lean 4.35.0',
   nanodaStackBytes: 8388608,
