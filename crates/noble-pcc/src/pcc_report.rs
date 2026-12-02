@@ -1203,16 +1203,20 @@ pub fn extract_verified_record_from_receipt_json_with_options(
             for c in &receipt.callees {
                 callee_set.insert(c.ssa_blake3.clone());
             }
-            let program_spec_blake3 =
-                blake3_domain(PCC_STORE_WORLD_PROGRAM_SPEC_DOMAIN, receipt.program.as_bytes());
+            let effective_ssa_blake3 = if let Some(ref ssa_hash) = receipt.ssa_blake3 {
+                validate_non_placeholder_digest(ssa_hash, "ssa_blake3")?;
+                ssa_hash.clone()
+            } else {
+                blake3_domain(PCC_STORE_WORLD_PROGRAM_SPEC_DOMAIN, receipt.program.as_bytes())
+            };
             Ok(VerifiedFunctionRecord {
                 fn_name: receipt.fn_name,
                 vaddr_start: receipt.vaddr_start,
                 vaddr_end: receipt.vaddr_end,
                 code_blake3: actual_raw_blake3,
-                ssa_blake3: program_spec_blake3.clone(),
+                ssa_blake3: effective_ssa_blake3.clone(),
                 contract_hash: compute_contract_hash(
-                    &program_spec_blake3,
+                    &effective_ssa_blake3,
                     &receipt.stmt_blake3,
                     &receipt.semantics_blake3,
                 ),
@@ -2643,6 +2647,7 @@ mod tests {
             trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
             program: "wire_echo_be".to_string(),
             fn_name: "wire_echo_be".to_string(),
+            ssa_blake3: None,
             stmt_blake3: blake3::hash(b"wire_echo_be:stmt").to_hex().to_string(),
             semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
             caller_len: fn_bytes.len(),

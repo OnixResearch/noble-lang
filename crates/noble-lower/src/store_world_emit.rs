@@ -22,6 +22,10 @@
 use serde::{Deserialize, Serialize};
 
 use noble_ssa::nssa_call_ir::{CallError, CalleeRegistry, LoadWidth, ScalarBinOp};
+pub use noble_ssa::nssa_store_world_ir::{
+    parse_store_world_ssa, seq_sw_stmts, MemRegionClass, StoreWidth, StoreWorldSsaProgram,
+    StoreWorldStmt,
+};
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
 
 use crate::nssa_call_emit::{
@@ -65,145 +69,17 @@ impl StoreWorldProgramKind {
     }
 }
 
-/// Width selector for mutable little-endian and packed big-endian stores.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StoreWidth {
-    U8,
-    U16,
-    U32,
-    U64,
-}
-
-/// Memory region class tag on every load/store (`ram` vs `mmioVolatile`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MemRegionClass {
-    Ram,
-    MmioVolatile,
-}
-
-/// Untrusted compiler AST mirroring `StoreWorldStmt`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StoreWorldStmt {
-    Nop,
-    SetConst {
-        dst: usize,
-        imm: u64,
-    },
-    Copy {
-        dst: usize,
-        src: usize,
-    },
-    BinOp {
-        op: ScalarBinOp,
-        dst: usize,
-        lhs: usize,
-        rhs: usize,
-    },
-    Load {
-        rc: MemRegionClass,
-        width: LoadWidth,
-        dst: usize,
-        base: usize,
-        idx: usize,
-    },
-    LoadBE {
-        rc: MemRegionClass,
-        width: LoadWidth,
-        dst: usize,
-        base: usize,
-        idx: usize,
-    },
-    Store {
-        rc: MemRegionClass,
-        width: StoreWidth,
-        base: usize,
-        idx: usize,
-        val: usize,
-    },
-    StoreBE {
-        rc: MemRegionClass,
-        width: StoreWidth,
-        base: usize,
-        idx: usize,
-        val: usize,
-    },
-    Call {
-        dst: usize,
-        callee_idx: usize,
-        callee_hash: String,
-        args: Vec<usize>,
-    },
-    IfNz {
-        cond: usize,
-        then_body: Box<StoreWorldStmt>,
-        else_body: Box<StoreWorldStmt>,
-    },
-    ForLoop {
-        count_slot: usize,
-        iter_slot: usize,
-        body: Box<StoreWorldStmt>,
-    },
-    Pair(Box<StoreWorldStmt>, Box<StoreWorldStmt>),
-}
-
-impl StoreWorldStmt {
-    pub fn stmt_count(&self) -> usize {
-        match self {
-            Self::Nop => 0,
-            Self::SetConst { .. }
-            | Self::Copy { .. }
-            | Self::BinOp { .. }
-            | Self::Load { .. }
-            | Self::LoadBE { .. }
-            | Self::Store { .. }
-            | Self::StoreBE { .. }
-            | Self::Call { .. } => 1,
-            Self::IfNz {
-                then_body,
-                else_body,
-                ..
-            } => 1 + then_body.stmt_count() + else_body.stmt_count(),
-            Self::ForLoop { body, .. } => 1 + body.stmt_count(),
-            Self::Pair(a, b) => a.stmt_count() + b.stmt_count(),
-        }
-    }
-}
-
-/// Build a balanced binary `Pair` tree (`O(log N)` AST depth).
-fn seq_sw_stmts_fuel(fuel: usize, stmts: &[StoreWorldStmt]) -> StoreWorldStmt {
-    match stmts {
-        [] => StoreWorldStmt::Nop,
-        [single] => single.clone(),
-        _ if fuel == 0 => {
-            let mut acc = stmts[0].clone();
-            for s in &stmts[1..] {
-                acc = StoreWorldStmt::Pair(Box::new(acc), Box::new(s.clone()));
-            }
-            acc
-        }
-        _ => {
-            let mid = stmts.len() / 2;
-            let left = seq_sw_stmts_fuel(fuel - 1, &stmts[..mid]);
-            let right = seq_sw_stmts_fuel(fuel - 1, &stmts[mid..]);
-            StoreWorldStmt::Pair(Box::new(left), Box::new(right))
-        }
-    }
-}
-
-pub fn seq_sw_stmts(stmts: Vec<StoreWorldStmt>) -> StoreWorldStmt {
-    seq_sw_stmts_fuel(16, &stmts)
-}
-
 /// Untrusted compiler representation of a complete `StoreWorld` function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreWorldProg {
-    pub program: StoreWorldProgramKind,
+    pub program: String,
     pub fn_name: String,
     pub num_slots: usize,
     pub frame_bytes: usize,
     pub ret_slot: usize,
     pub body: StoreWorldStmt,
     pub callee_names: Vec<String>,
+    pub ssa_blake3: Option<String>,
 }
 
 /// Strictly data-only callee layout entry inside `StoreWorldWitness`.
@@ -234,6 +110,8 @@ pub struct StoreWorldWitness {
     pub frame_bytes: usize,
     pub static_stack_bound_bytes: usize,
     pub callees: Vec<StoreWorldCalleeWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssa_blake3: Option<String>,
 }
 
 /// Full untrusted compiled & linked `StoreWorld` artifact produced by `noble-lower`.
@@ -242,6 +120,8 @@ pub struct StoreWorldWitness {
 pub struct CompiledStoreWorldArtifact {
     pub program: String,
     pub fn_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssa_blake3: Option<String>,
     pub num_slots: usize,
     pub frame_bytes: usize,
     pub static_stack_bound_bytes: usize,
@@ -261,6 +141,9 @@ pub struct CompiledStoreWorldArtifact {
     #[serde(skip)]
     pub elf_bytes: Vec<u8>,
 }
+
+/// Type alias for generic `.nssa` -> linked ELF `StoreWorld` compilation output.
+pub type StoreWorldCompiledOutput = CompiledStoreWorldArtifact;
 
 // ============================================================================
 // Exact x86_64 Instruction Encoders (System V AMD64 PIC, StoreWorld Extension)
@@ -652,13 +535,14 @@ pub fn build_wire_echo_be_prog() -> StoreWorldProg {
     ]);
 
     StoreWorldProg {
-        program: StoreWorldProgramKind::WireEchoBe,
+        program: StoreWorldProgramKind::WireEchoBe.canonical_name().to_string(),
         fn_name: "wire_echo_be".to_string(),
         num_slots: 12,
         frame_bytes: 96,
         ret_slot: 11,
         body,
         callee_names: Vec::new(),
+        ssa_blake3: None,
     }
 }
 
@@ -1352,13 +1236,14 @@ pub fn build_kv_wire_tx_prog(reg: &CalleeRegistry) -> Result<StoreWorldProg, Cal
     ]);
 
     Ok(StoreWorldProg {
-        program: StoreWorldProgramKind::KvWireTx,
+        program: StoreWorldProgramKind::KvWireTx.canonical_name().to_string(),
         fn_name: "kv_wire_tx".to_string(),
         num_slots: 44,
         frame_bytes: 352,
         ret_slot: KV_S_RET,
         body,
         callee_names: vec!["fnv1a_hash_u8".to_string(), "bytes_eq_avx512".to_string()],
+        ssa_blake3: None,
     })
 }
 
@@ -1380,6 +1265,64 @@ pub fn compile_store_world_program(
         }
     }
     compile_and_link_store_world(&prog, &reg)
+}
+
+/// Compile and link ANY valid consumer-authored `StoreWorld` `.nssa` program into a standalone
+/// `-nostdlib` PIC ELF64 `.so` + strictly data-only `StoreWorldWitness` (zero Lean emission!).
+pub fn compile_store_world_ssa_to_linked_elf(
+    ssa_src: &str,
+    fn_name_override: Option<&str>,
+) -> Result<StoreWorldCompiledOutput, CallError> {
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let parsed: StoreWorldSsaProgram = parse_store_world_ssa(ssa_src, &reg)?;
+    let fn_name = match fn_name_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => custom.to_string(),
+        None => parsed.fn_name.clone(),
+    };
+    let prog = StoreWorldProg {
+        program: format!("ssa:{}", parsed.fn_name),
+        fn_name,
+        num_slots: parsed.num_slots,
+        frame_bytes: parsed.frame_bytes,
+        ret_slot: parsed.ret_slot,
+        body: parsed.body,
+        callee_names: parsed
+            .callees
+            .iter()
+            .map(|c| c.canonical_name.clone())
+            .collect(),
+        ssa_blake3: Some(parsed.ssa_blake3),
+    };
+    compile_and_link_store_world(&prog, &reg)
+}
+
+fn sw_max_callee_call_stack_witness(
+    stmt: &StoreWorldStmt,
+    callees: &[StoreWorldCalleeWitness],
+) -> usize {
+    match stmt {
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::SetConst { .. }
+        | StoreWorldStmt::Copy { .. }
+        | StoreWorldStmt::BinOp { .. }
+        | StoreWorldStmt::Load { .. }
+        | StoreWorldStmt::LoadBE { .. }
+        | StoreWorldStmt::Store { .. }
+        | StoreWorldStmt::StoreBE { .. } => 0,
+        StoreWorldStmt::Call { callee_idx, .. } => callees
+            .get(*callee_idx)
+            .map(|c| 8 + c.static_stack_bytes)
+            .unwrap_or(0),
+        StoreWorldStmt::IfNz {
+            then_body,
+            else_body,
+            ..
+        } => sw_max_callee_call_stack_witness(then_body, callees)
+            .max(sw_max_callee_call_stack_witness(else_body, callees)),
+        StoreWorldStmt::ForLoop { body, .. } => sw_max_callee_call_stack_witness(body, callees),
+        StoreWorldStmt::Pair(a, b) => sw_max_callee_call_stack_witness(a, callees)
+            .max(sw_max_callee_call_stack_witness(b, callees)),
+    }
 }
 
 /// Generic untrusted `StoreWorld` x86_64 PIC compiler + `call rel32` linker + ELF64 packager.
@@ -1486,11 +1429,7 @@ pub fn compile_and_link_store_world(
         .collect();
     let elf_bytes = package_linked_pic_elf64_so(&prog.fn_name, &linked_text_bytes, &extra_syms)?;
 
-    let max_callee_call_stack = witness_callees
-        .iter()
-        .map(|c| 8 + c.static_stack_bytes)
-        .max()
-        .unwrap_or(0);
+    let max_callee_call_stack = sw_max_callee_call_stack_witness(&prog.body, &witness_callees);
     let static_stack_bound_bytes = 8 + prog.frame_bytes + max_callee_call_stack;
     let caller_blake3 = hash_pcc_text_bytes(&caller_bytes);
     let linked_text_blake3 = hash_pcc_text_bytes(&linked_text_bytes);
@@ -1498,18 +1437,20 @@ pub fn compile_and_link_store_world(
 
     let witness = StoreWorldWitness {
         schema: STORE_WORLD_WITNESS_SCHEMA.to_string(),
-        program: prog.program.canonical_name().to_string(),
+        program: prog.program.clone(),
         fn_name: prog.fn_name.clone(),
         caller_len: caller_bytes.len(),
         linked_text_len: linked_text_bytes.len(),
         frame_bytes: prog.frame_bytes,
         static_stack_bound_bytes,
         callees: witness_callees,
+        ssa_blake3: prog.ssa_blake3.clone(),
     };
 
     Ok(CompiledStoreWorldArtifact {
-        program: prog.program.canonical_name().to_string(),
+        program: prog.program.clone(),
         fn_name: prog.fn_name.clone(),
+        ssa_blake3: prog.ssa_blake3.clone(),
         num_slots: prog.num_slots,
         frame_bytes: prog.frame_bytes,
         static_stack_bound_bytes,
@@ -1615,5 +1556,134 @@ mod tests {
         let json = serde_json::to_string(&art.witness).expect("serialize witness");
         let back: StoreWorldWitness = serde_json::from_str(&json).expect("deserialize witness");
         assert_eq!(back, art.witness);
+    }
+
+    #[test]
+    fn compile_and_eval_unseen_resp_cmd_router_and_counter_ring_tx_ssa() {
+        use noble_ssa::nssa_store_world_ir::eval_store_world_ssa;
+        use std::collections::BTreeMap;
+
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+
+        // 1. RESP2 command router (`kernels/nssa2/resp_cmd_router.nssa`)
+        let resp_src = include_str!("../../../kernels/nssa2/resp_cmd_router.nssa");
+        let resp_art = compile_store_world_ssa_to_linked_elf(resp_src, None)
+            .expect("compile resp_cmd_router.nssa");
+        assert_eq!(resp_art.program, "ssa:resp_cmd_router");
+        assert_eq!(resp_art.fn_name, "resp_cmd_router");
+        assert!(resp_art.ssa_blake3.as_deref().is_some_and(|h| h.len() == 64));
+        assert_eq!(resp_art.witness.callees.len(), 0);
+        let resp_extracted = noble_pcc::pcc_elf::extract_elf_symbol_text_with_max_bytes(
+            &resp_art.elf_bytes,
+            "resp_cmd_router",
+            noble_pcc::pcc_elf::MAX_PCC_LINKED_TEXT_BYTES,
+        )
+        .expect("extract resp_cmd_router ELF");
+        assert_eq!(resp_extracted.bytes, resp_art.linked_text_bytes);
+
+        let resp_parsed = parse_store_world_ssa(resp_src, &reg).expect("parse resp_cmd_router");
+        let cases: &[(&[u8], u64)] = &[
+            (b"*1\r\n$4\r\nPING\r\n", 0x100),
+            (b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n", 0x200),
+            (b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n", 0x300),
+            (b"*2\r\n$3\r\nDEL\r\n$1\r\nk\r\n", 0x400),
+            (b"*1\r\n$4\r\nINFO\r\n", 0x500),
+            (b"*1\r\n$8\r\nSHUTDOWN\r\n", 0x600),
+            (b"*1\r\n$4\r\nPI", 0x001),        // NEED_MORE
+            (b"+OK\r\n\r\n\r\n\r\n", 0x002), // ERR
+        ];
+        for &(wire, expected) in cases {
+            let mut mem = BTreeMap::new();
+            let req_addr = 0x10000u64;
+            let meta_addr = 0x20000u64;
+            for (i, &b) in wire.iter().enumerate() {
+                mem.insert(req_addr + i as u64, b);
+            }
+            let got = eval_store_world_ssa(
+                &resp_parsed,
+                [req_addr, wire.len() as u64, meta_addr, 0],
+                &mut mem,
+            )
+            .expect("eval resp_cmd_router");
+            assert_eq!(got, expected, "RESP wire {:?} mismatch", String::from_utf8_lossy(wire));
+            assert_eq!(mem.get(&meta_addr).copied(), Some(0x52));
+            assert_eq!(mem.get(&(meta_addr + 1)).copied(), Some(0x50));
+        }
+
+        // 2. Counter Ring Wire Transaction (`kernels/nssa2/counter_ring_tx.nssa`)
+        let cr_src = include_str!("../../../kernels/nssa2/counter_ring_tx.nssa");
+        let cr_art = compile_store_world_ssa_to_linked_elf(cr_src, None)
+            .expect("compile counter_ring_tx.nssa");
+        assert_eq!(cr_art.program, "ssa:counter_ring_tx");
+        assert_eq!(cr_art.fn_name, "counter_ring_tx");
+        assert_eq!(cr_art.witness.callees.len(), 2);
+        assert_eq!(cr_art.witness.callees[0].name, "fnv1a_hash_u8");
+        assert_eq!(cr_art.witness.callees[1].name, "bytes_eq_avx512");
+        let cr_extracted = noble_pcc::pcc_elf::extract_elf_symbol_text_with_max_bytes(
+            &cr_art.elf_bytes,
+            "counter_ring_tx",
+            noble_pcc::pcc_elf::MAX_PCC_LINKED_TEXT_BYTES,
+        )
+        .expect("extract counter_ring_tx ELF");
+        assert_eq!(cr_extracted.bytes, cr_art.linked_text_bytes);
+
+        let cr_parsed = parse_store_world_ssa(cr_src, &reg).expect("parse counter_ring_tx");
+        let mut mem = BTreeMap::new();
+        let tbl = 0x40000u64;
+        let frm = 0x80000u64;
+        let mask = 15u64;
+        let write_frame = |m: &mut BTreeMap<u64, u8>, magic: u16, op: u8, delta: u64, key: &[u8]| {
+            let mut f = Vec::new();
+            f.extend_from_slice(&magic.to_be_bytes());
+            f.push(op);
+            f.push(key.len() as u8);
+            f.extend_from_slice(&delta.to_be_bytes());
+            f.extend_from_slice(key);
+            for (i, &b) in f.iter().enumerate() {
+                m.insert(frm + i as u64, b);
+            }
+            f.len() as u64
+        };
+        // Rejected frame (bad magic) leaves table completely untouched!
+        let bad_len = write_frame(&mut mem, 0x0000, 1, 5, b"hits");
+        let before_tbl: BTreeMap<u64, u8> = mem
+            .range(tbl..tbl + 1024)
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        assert_eq!(
+            eval_store_world_ssa(&cr_parsed, [tbl, mask, frm, bad_len], &mut mem).unwrap(),
+            2
+        );
+        let after_tbl: BTreeMap<u64, u8> = mem
+            .range(tbl..tbl + 1024)
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        assert_eq!(before_tbl, after_tbl, "rejected frame MUST leave table untouched");
+
+        // INC_OR_CREATE (+10), INC_OR_CREATE (+7 -> 17), READ (-> 17), RESET (-> 0), READ (-> 0)
+        let l1 = write_frame(&mut mem, 0x4352, 1, 10, b"hits");
+        assert_eq!(
+            eval_store_world_ssa(&cr_parsed, [tbl, mask, frm, l1], &mut mem).unwrap(),
+            (10 << 8) | 4
+        );
+        let l2 = write_frame(&mut mem, 0x4352, 1, 7, b"hits");
+        assert_eq!(
+            eval_store_world_ssa(&cr_parsed, [tbl, mask, frm, l2], &mut mem).unwrap(),
+            (17 << 8) | 4
+        );
+        let l3 = write_frame(&mut mem, 0x4352, 2, 0, b"hits");
+        assert_eq!(
+            eval_store_world_ssa(&cr_parsed, [tbl, mask, frm, l3], &mut mem).unwrap(),
+            (17 << 8) | 4
+        );
+        let l4 = write_frame(&mut mem, 0x4352, 3, 0, b"hits");
+        assert_eq!(
+            eval_store_world_ssa(&cr_parsed, [tbl, mask, frm, l4], &mut mem).unwrap(),
+            4
+        );
+        assert_eq!(
+            eval_store_world_ssa(&cr_parsed, [tbl, mask, frm, l3], &mut mem).unwrap(),
+            4
+        );
     }
 }

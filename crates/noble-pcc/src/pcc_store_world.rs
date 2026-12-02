@@ -43,6 +43,9 @@ use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::CalleeRegistry;
+use noble_ssa::nssa_store_world_ir::{
+    parse_store_world_ssa, StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt,
+};
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
 use crate::pcc_elf::{
@@ -124,6 +127,7 @@ const ALLOWED_WITNESS_KEYS: &[&str] = &[
     "frame_bytes",
     "static_stack_bound_bytes",
     "callees",
+    "ssa_blake3",
 ];
 
 const ALLOWED_WITNESS_CALLEE_KEYS: &[&str] = &[
@@ -232,12 +236,23 @@ pub struct StoreWorldWitness {
     pub frame_bytes: usize,
     pub static_stack_bound_bytes: usize,
     pub callees: Vec<StoreWorldCalleeWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssa_blake3: Option<String>,
+}
+
+/// Consumer-owned specification source for `verify-store-world-pcc`:
+/// either a canonical built-in program (`--program wire_echo_be|kv_wire_tx`) or an
+/// arbitrary consumer-supplied `.nssa` source file (`--ssa <FILE.nssa>`).
+#[derive(Clone, Debug)]
+pub enum StoreWorldVerifySpec {
+    Builtin(StoreWorldProgram),
+    SsaFile(PathBuf),
 }
 
 /// CLI / library request for `noble-pcc verify-store-world-pcc`.
 #[derive(Clone, Debug)]
 pub struct VerifyStoreWorldPccArgs {
-    pub program: StoreWorldProgram,
+    pub spec: StoreWorldVerifySpec,
     pub elf_path: PathBuf,
     pub witness_path: PathBuf,
     pub elf_symbol: Option<String>,
@@ -291,6 +306,8 @@ pub struct VerifyStoreWorldPccReceipt {
     pub trust_model: String,
     pub program: String,
     pub fn_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssa_blake3: Option<String>,
     pub stmt_blake3: String,
     pub semantics_blake3: String,
     pub caller_len: usize,
@@ -558,6 +575,190 @@ pub fn validate_store_world_witness(
     Ok(verified_callees)
 }
 
+/// Validate an untrusted `StoreWorldWitness` against a consumer-parsed `StoreWorldSsaProgram`,
+/// trusted builtin `CalleeRegistry`, and extracted loader-view ELF length.
+pub fn validate_store_world_ssa_witness(
+    parsed: &StoreWorldSsaProgram,
+    witness: &StoreWorldWitness,
+    extracted_len: usize,
+) -> Result<Vec<VerifiedStoreWorldCalleeInfo>, PccElfError> {
+    let expected_program = format!("ssa:{}", parsed.fn_name);
+    if witness.program != expected_program {
+        return Err(PccElfError::new(
+            "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+            format!(
+                "witness program `{}` disagrees with consumer-parsed `{expected_program}`",
+                witness.program
+            ),
+        ));
+    }
+    if let Some(ref w_ssa) = witness.ssa_blake3 {
+        if w_ssa != &parsed.ssa_blake3 {
+            return Err(PccElfError::new(
+                "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                format!(
+                    "witness ssa_blake3 ({w_ssa}) disagrees with consumer-parsed ssa_blake3 ({})",
+                    parsed.ssa_blake3
+                ),
+            ));
+        }
+    }
+    if witness.frame_bytes != parsed.frame_bytes {
+        return Err(PccElfError::new(
+            "E_PCC_STORE_WORLD_STACK_BOUND_MISMATCH",
+            format!(
+                "witness frame_bytes ({}) disagrees with consumer-parsed frame_bytes ({})",
+                witness.frame_bytes, parsed.frame_bytes
+            ),
+        ));
+    }
+    let expected_stack = parsed.static_stack_bound_bytes();
+    if witness.static_stack_bound_bytes != expected_stack {
+        return Err(PccElfError::new(
+            "E_PCC_STORE_WORLD_STACK_BOUND_MISMATCH",
+            format!(
+                "witness static_stack_bound_bytes ({}) disagrees with consumer-parsed staticStackBound ({expected_stack})",
+                witness.static_stack_bound_bytes
+            ),
+        ));
+    }
+    if witness.caller_len == 0 || witness.caller_len > extracted_len {
+        return Err(PccElfError::new(
+            "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+            format!(
+                "witness caller_len ({}) out of bounds for extracted ELF PT_LOAD length ({extracted_len})",
+                witness.caller_len
+            ),
+        ));
+    }
+    if witness.linked_text_len != extracted_len {
+        return Err(PccElfError::new(
+            "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+            format!(
+                "witness linked_text_len ({}) disagrees with extracted ELF PT_LOAD length ({extracted_len})",
+                witness.linked_text_len
+            ),
+        ));
+    }
+    if witness.callees.len() != parsed.callees.len() {
+        return Err(PccElfError::new(
+            "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+            format!(
+                "witness callee count ({}) disagrees with consumer-parsed ({})",
+                witness.callees.len(),
+                parsed.callees.len()
+            ),
+        ));
+    }
+
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let mut verified_callees = Vec::with_capacity(parsed.callees.len());
+    let mut prev_end = witness.caller_len;
+
+    for (idx, (expected_callee, w_callee)) in parsed
+        .callees
+        .iter()
+        .zip(witness.callees.iter())
+        .enumerate()
+    {
+        if w_callee.callee_idx != idx {
+            return Err(PccElfError::new(
+                "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                format!(
+                    "witness callees[{idx}].callee_idx = {} (expected {idx})",
+                    w_callee.callee_idx
+                ),
+            ));
+        }
+        if w_callee.name != expected_callee.canonical_name {
+            return Err(PccElfError::new(
+                "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
+                format!(
+                    "witness callees[{idx}].name = `{}` (expected `{}`)",
+                    w_callee.name, expected_callee.canonical_name
+                ),
+            ));
+        }
+        let rec = reg
+            .find_by_name(&expected_callee.canonical_name)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
+                    format!(
+                        "trusted builtin callee `{}` missing from registry",
+                        expected_callee.canonical_name
+                    ),
+                )
+            })?;
+        CalleeRegistry::verify_record_integrity(rec)
+            .map_err(|e| PccElfError::new("E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH", e.message))?;
+
+        if w_callee.raw_text_blake3 != rec.raw_text_blake3
+            || w_callee.ssa_blake3 != rec.ssa_blake3
+            || w_callee.text_blake3 != rec.text_blake3
+            || expected_callee.raw_text_blake3 != rec.raw_text_blake3
+        {
+            return Err(PccElfError::new(
+                "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
+                format!(
+                    "witness callee[{idx}] (`{}`) BLAKE3 hash disagrees with trusted store",
+                    w_callee.name
+                ),
+            ));
+        }
+        if w_callee.arity != rec.arity || w_callee.byte_len != rec.text_bytes.len() {
+            return Err(PccElfError::new(
+                "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
+                format!(
+                    "witness callee[{idx}] arity/len ({}/{}) disagrees with trusted store ({}/{})",
+                    w_callee.arity,
+                    w_callee.byte_len,
+                    rec.arity,
+                    rec.text_bytes.len()
+                ),
+            ));
+        }
+        if w_callee.static_stack_bytes != rec.static_stack_bytes {
+            return Err(PccElfError::new(
+                "E_PCC_STORE_WORLD_STACK_BOUND_MISMATCH",
+                format!(
+                    "witness callee[{idx}] static_stack_bytes ({}) disagrees with trusted store ({})",
+                    w_callee.static_stack_bytes, rec.static_stack_bytes
+                ),
+            ));
+        }
+        if w_callee.target_offset < prev_end
+            || w_callee
+                .target_offset
+                .checked_add(rec.text_bytes.len())
+                .is_none_or(|end| end > extracted_len)
+        {
+            return Err(PccElfError::new(
+                "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                format!(
+                    "witness callee[{idx}] offset range [{}, +{}) invalid for extracted ELF length {extracted_len}",
+                    w_callee.target_offset,
+                    rec.text_bytes.len()
+                ),
+            ));
+        }
+        prev_end = w_callee.target_offset + rec.text_bytes.len();
+        verified_callees.push(VerifiedStoreWorldCalleeInfo {
+            callee_idx: idx,
+            name: rec.canonical_name.clone(),
+            ssa_blake3: rec.ssa_blake3.clone(),
+            raw_text_blake3: rec.raw_text_blake3.clone(),
+            text_blake3: rec.text_blake3.clone(),
+            target_offset: w_callee.target_offset,
+            byte_len: rec.text_bytes.len(),
+            arity: rec.arity,
+            static_stack_bytes: rec.static_stack_bytes,
+        });
+    }
+
+    Ok(verified_callees)
+}
+
 // ============================================================================
 // Consumer-Owned Hash-Pinned Lean 4.35 Statement Generator
 // ============================================================================
@@ -617,20 +818,177 @@ fn format_lean_byte_chunks(bytes: &[u8]) -> String {
     out
 }
 
-/// Generate the consumer-owned Lean 4.35 verification module binding
-/// `X86_64StoreWorldSem.validateStoreWorldLinked_sound` AND
-/// `X86_64StoreWorldSem.checkStoreWorldSafe_sound` directly to the **ACTUAL extracted
-/// loader-view ELF bytes**!
-pub fn render_store_world_pcc_lean_module(
-    program: StoreWorldProgram,
+fn fmt_lean_sw_stmt(stmt: &StoreWorldStmt, out: &mut String, indent: usize) {
+    match stmt {
+        StoreWorldStmt::Nop => out.push_str(".nop"),
+        StoreWorldStmt::SetConst { dst, imm } => {
+            out.push_str(&format!(".setConst {dst} (0x{imm:016x}#64)"));
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            out.push_str(&format!(".copy {dst} {src}"));
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            out.push_str(&format!(".binOp {} {dst} {lhs} {rhs}", op.lean_ctor()));
+        }
+        StoreWorldStmt::Load {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            out.push_str(&format!(
+                ".load {} {} {dst} {base} {idx}",
+                rc.lean_ctor(),
+                width.lean_ctor()
+            ));
+        }
+        StoreWorldStmt::LoadBE {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            out.push_str(&format!(
+                ".loadBE {} {} {dst} {base} {idx}",
+                rc.lean_ctor(),
+                width.lean_ctor()
+            ));
+        }
+        StoreWorldStmt::Store {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            out.push_str(&format!(
+                ".store {} {} {base} {idx} {val}",
+                rc.lean_ctor(),
+                width.lean_ctor()
+            ));
+        }
+        StoreWorldStmt::StoreBE {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            out.push_str(&format!(
+                ".storeBE {} {} {base} {idx} {val}",
+                rc.lean_ctor(),
+                width.lean_ctor()
+            ));
+        }
+        StoreWorldStmt::Call {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => {
+            out.push_str(&format!(".call {dst} {callee_idx} \"{callee_hash}\" ["));
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&a.to_string());
+            }
+            out.push(']');
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            let pad = " ".repeat(indent);
+            out.push_str(&format!(".ifNz {cond}\n{pad}("));
+            fmt_lean_sw_stmt(then_body, out, indent + 2);
+            out.push_str(&format!(")\n{pad}("));
+            fmt_lean_sw_stmt(else_body, out, indent + 2);
+            out.push(')');
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            let pad = " ".repeat(indent);
+            out.push_str(&format!(".forLoop {count_slot} {iter_slot}\n{pad}("));
+            fmt_lean_sw_stmt(body, out, indent + 2);
+            out.push(')');
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            let pad = " ".repeat(indent);
+            out.push_str(".pair\n");
+            out.push_str(&format!("{pad}("));
+            fmt_lean_sw_stmt(a, out, indent + 2);
+            out.push_str(&format!(")\n{pad}("));
+            fmt_lean_sw_stmt(b, out, indent + 2);
+            out.push(')');
+        }
+    }
+}
+
+fn fmt_lean_sw_entry_pre(pre: &StoreWorldEntryPre, out: &mut String) -> Result<(), PccElfError> {
+    out.push_str("  readableConst := [");
+    for (i, &(a, n)) in pre.readable_const.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("({a}, {n})"));
+    }
+    out.push_str("]\n  writableConst := [");
+    for (i, &(a, n)) in pre.writable_const.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("({a}, {n})"));
+    }
+    out.push_str("]\n  readableSlices := [");
+    for (i, &(p, l, m)) in pre.readable_slices.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("({p}, {l}, {m})"));
+    }
+    out.push_str("]\n  writableTables := [");
+    for (i, t) in pre.writable_tables.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let shift = t
+            .stride_shift()
+            .map_err(|e| PccElfError::new("E_PCC_STORE_WORLD_INVALID_PRE", e.message))?;
+        out.push_str(&format!(
+            "{{ baseArgIdx := {}, maskArgIdx := {}, strideShift := {shift}, maxMask := {} }}",
+            t.ptr_arg, t.cap_arg, t.max_cap
+        ));
+    }
+    out.push_str("]\n  argBounds := [");
+    for (i, &(a, lo, hi)) in pre.arg_bounds.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("({a}, {lo}, {hi})"));
+    }
+    out.push_str(&format!(
+        "]\n  hasWorldToken := {}\n",
+        if pre.has_world_token { "true" } else { "false" }
+    ));
+    Ok(())
+}
+
+fn render_store_world_pcc_lean_module_inner(
+    parsed_defs: Option<&StoreWorldSsaProgram>,
+    prog_ident: &str,
+    entry_pre_ident: &str,
+    static_stack: usize,
     caller_bytes: &[u8],
     linked_image_bytes: &[u8],
     callees: &[VerifiedStoreWorldCalleeInfo],
 ) -> Result<String, PccElfError> {
-    let prog_ident = program.lean_prog_ident();
-    let entry_pre_ident = program.lean_entry_pre_ident();
-    let static_stack = program.expected_static_stack_bound_bytes();
-
     let mut out = String::with_capacity(linked_image_bytes.len() * 6 + 4096);
     out.push_str("/- Consumer-owned hash-pinned Noble PCC verification module (`verify-store-world-pcc`). -/\n");
     out.push_str("import X86_64StoreWorldSem\n\n");
@@ -640,6 +998,20 @@ pub fn render_store_world_pcc_lean_module(
     out.push_str("open X86_64CallLinkSem\n");
     out.push_str("open X86_64StoreWorldSem\n\n");
     out.push_str("set_option maxRecDepth 4096\n\n");
+
+    // 0. Optional consumer-parsed `StoreWorldProg` + `StoreWorldEntryPre` (`--ssa` mode)
+    if let Some(parsed) = parsed_defs {
+        out.push_str(&format!(
+            "def {prog_ident} : StoreWorldProg where\n  numSlots := {}\n  frameBytes := {}\n  retSlot := {}\n  body :=\n    ",
+            parsed.num_slots, parsed.frame_bytes, parsed.ret_slot
+        ));
+        fmt_lean_sw_stmt(&parsed.body, &mut out, 6);
+        out.push_str("\n\n");
+
+        out.push_str(&format!("def {entry_pre_ident} : StoreWorldEntryPre where\n"));
+        fmt_lean_sw_entry_pre(&parsed.entry_pre, &mut out)?;
+        out.push('\n');
+    }
 
     // 1. Actual extracted loader-view ELF caller & linked-image byte chunks
     out.push_str("def swCallerChunks : List (List UInt8) :=\n");
@@ -674,6 +1046,13 @@ pub fn render_store_world_pcc_lean_module(
                     c.target_offset, c.raw_text_blake3, c.raw_text_blake3
                 ));
                 frame_proofs.push(format!("bytesEq_frame_preserving \"{}\"", c.raw_text_blake3));
+            }
+            "rfc1071_cksum_u8" => {
+                out.push_str(&format!(
+                    "  {{ targetOff := {},\n    contract := rfc1071CksumU8Contract (fnHash := \"{}\"),\n    calleeBytes := X86_64CksumSem.rfc1071CksumBytes,\n    execFn := execCksumCallee,\n    sound := rfc1071_cksum_u8_callee_sound (fnHash := \"{}\") }}{comma}\n",
+                    c.target_offset, c.raw_text_blake3, c.raw_text_blake3
+                ));
+                frame_proofs.push(format!("rfc1071_frame_preserving \"{}\"", c.raw_text_blake3));
             }
             other => {
                 return Err(PccElfError::new(
@@ -812,6 +1191,47 @@ pub fn render_store_world_pcc_lean_module(
 
     out.push_str("#print axioms sw_store_world_pcc_sound\n");
     Ok(out)
+}
+
+/// Generate the consumer-owned Lean 4.35 verification module binding
+/// `X86_64StoreWorldSem.validateStoreWorldLinked_sound` AND
+/// `X86_64StoreWorldSem.checkStoreWorldSafe_sound` directly to the **ACTUAL extracted
+/// loader-view ELF bytes** for a canonical built-in `StoreWorldProgram`.
+pub fn render_store_world_pcc_lean_module(
+    program: StoreWorldProgram,
+    caller_bytes: &[u8],
+    linked_image_bytes: &[u8],
+    callees: &[VerifiedStoreWorldCalleeInfo],
+) -> Result<String, PccElfError> {
+    render_store_world_pcc_lean_module_inner(
+        None,
+        program.lean_prog_ident(),
+        program.lean_entry_pre_ident(),
+        program.expected_static_stack_bound_bytes(),
+        caller_bytes,
+        linked_image_bytes,
+        callees,
+    )
+}
+
+/// Generate the consumer-owned Lean 4.35 verification module directly from an independently
+/// consumer-parsed `StoreWorldSsaProgram` (`--ssa` mode), emitting `def swParsedProg` +
+/// `def swParsedEntryPre` + exact universal `sw_store_world_pcc_sound` theorem over actual ELF bytes.
+pub fn render_store_world_ssa_pcc_lean_module(
+    parsed: &StoreWorldSsaProgram,
+    caller_bytes: &[u8],
+    linked_image_bytes: &[u8],
+    callees: &[VerifiedStoreWorldCalleeInfo],
+) -> Result<String, PccElfError> {
+    render_store_world_pcc_lean_module_inner(
+        Some(parsed),
+        "swParsedProg",
+        "swParsedEntryPre",
+        parsed.static_stack_bound_bytes(),
+        caller_bytes,
+        linked_image_bytes,
+        callees,
+    )
 }
 
 // ============================================================================
@@ -1925,25 +2345,99 @@ pub fn run_verify_store_world_pcc(
             format!("failed reading ELF `{}`: {e}", args.elf_path.display()),
         )
     })?;
-    let symbol = args
-        .elf_symbol
-        .as_deref()
-        .unwrap_or_else(|| args.program.canonical_name());
-    let extracted =
-        extract_elf_symbol_text_with_max_bytes(&elf_bytes, symbol, MAX_PCC_LINKED_TEXT_BYTES)?;
 
-    let verified_callees =
-        validate_store_world_witness(args.program, &witness, extracted.bytes.len())?;
-
-    let caller_bytes = &extracted.bytes[..witness.caller_len];
+    let (
+        program_label,
+        default_symbol,
+        ssa_blake3,
+        sandbox_tag,
+        extracted,
+        verified_callees,
+        lean_src,
+    ) = match &args.spec {
+        StoreWorldVerifySpec::Builtin(program) => {
+            let symbol = args
+                .elf_symbol
+                .as_deref()
+                .unwrap_or_else(|| program.canonical_name());
+            let extracted = extract_elf_symbol_text_with_max_bytes(
+                &elf_bytes,
+                symbol,
+                MAX_PCC_LINKED_TEXT_BYTES,
+            )?;
+            let verified_callees =
+                validate_store_world_witness(*program, &witness, extracted.bytes.len())?;
+            let caller_bytes = &extracted.bytes[..witness.caller_len];
+            let linked_image_bytes = &extracted.bytes[..];
+            let lean_src = render_store_world_pcc_lean_module(
+                *program,
+                caller_bytes,
+                linked_image_bytes,
+                &verified_callees,
+            )?;
+            (
+                program.canonical_name().to_string(),
+                symbol.to_string(),
+                None,
+                program.canonical_name().to_string(),
+                extracted,
+                verified_callees,
+                lean_src,
+            )
+        }
+        StoreWorldVerifySpec::SsaFile(ssa_path) => {
+            let ssa_raw = fs::read_to_string(ssa_path).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_IO",
+                    format!("failed reading StoreWorld SSA `{}`: {e}", ssa_path.display()),
+                )
+            })?;
+            let reg = CalleeRegistry::with_builtin_proved_kernels();
+            let parsed = parse_store_world_ssa(&ssa_raw, &reg)
+                .map_err(|e| PccElfError::new(e.code, e.message))?;
+            let symbol = args
+                .elf_symbol
+                .as_deref()
+                .unwrap_or(&parsed.fn_name)
+                .to_string();
+            let extracted = extract_elf_symbol_text_with_max_bytes(
+                &elf_bytes,
+                &symbol,
+                MAX_PCC_LINKED_TEXT_BYTES,
+            )?;
+            let verified_callees =
+                validate_store_world_ssa_witness(&parsed, &witness, extracted.bytes.len())?;
+            let caller_bytes = &extracted.bytes[..witness.caller_len];
+            let linked_image_bytes = &extracted.bytes[..];
+            let lean_src = render_store_world_ssa_pcc_lean_module(
+                &parsed,
+                caller_bytes,
+                linked_image_bytes,
+                &verified_callees,
+            )?;
+            let tag: String = parsed
+                .fn_name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take(32)
+                .collect();
+            (
+                format!("ssa:{}", parsed.fn_name),
+                symbol,
+                Some(parsed.ssa_blake3),
+                if tag.is_empty() {
+                    "ssa".to_string()
+                } else {
+                    tag
+                },
+                extracted,
+                verified_callees,
+                lean_src,
+            )
+        }
+    };
     let linked_image_bytes = &extracted.bytes[..];
 
-    let lean_src = render_store_world_pcc_lean_module(
-        args.program,
-        caller_bytes,
-        linked_image_bytes,
-        &verified_callees,
-    )?;
     let stmt_blake3 = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_src.as_bytes());
     let canonical_proof_dir = canonicalize_store_world_proof_dir(&args.proof_dir)?;
     let (semantics_blake3, source_snapshot) =
@@ -1951,7 +2445,7 @@ pub fn run_verify_store_world_pcc(
     let semantics_pinned = verify_store_world_semantics_pin(&semantics_blake3, &args.trust)?;
 
     let verified_toolchain = resolve_and_verify_lean_toolchain(&args.lean_bin, &args.trust)?;
-    let sandbox = StoreWorldSandbox::create(args.program.canonical_name())?;
+    let sandbox = StoreWorldSandbox::create(&sandbox_tag)?;
     let base_olean_dir = ensure_store_world_oleans(
         &source_snapshot,
         &verified_toolchain.lean_bin,
@@ -2013,8 +2507,7 @@ pub fn run_verify_store_world_pcc(
         return Err(PccElfError::new(
             "E_PCC_STORE_WORLD_VERIFICATION_FAILED",
             format!(
-                "Lean 4.35 rejected consumer-owned StoreWorld proof for `{}` (exit {:?})",
-                args.program.canonical_name(),
+                "Lean 4.35 rejected consumer-owned StoreWorld proof for `{program_label}` (exit {:?})",
                 lean_out.exit_code
             ),
         )
@@ -2052,8 +2545,9 @@ pub fn run_verify_store_world_pcc(
         status: "verified".to_string(),
         verified: true,
         trust_model,
-        program: args.program.canonical_name().to_string(),
-        fn_name: symbol.to_string(),
+        program: program_label,
+        fn_name: default_symbol,
+        ssa_blake3,
         stmt_blake3,
         semantics_blake3,
         caller_len: witness.caller_len,
@@ -2107,6 +2601,7 @@ mod tests {
             frame_bytes: 336, // forged! must be 352
             static_stack_bound_bytes: 368,
             callees: Vec::new(),
+            ssa_blake3: None,
         };
         let err = validate_store_world_witness(StoreWorldProgram::KvWireTx, &forged, 3030)
             .expect_err("forged frame_bytes MUST be rejected");
@@ -2589,5 +3084,52 @@ mod tests {
                     & 0o777;
             assert_eq!(snap_file_mode, 0o400);
         }
+    }
+
+    #[test]
+    fn ssa_mode_renders_consumer_owned_prog_and_rejects_forged_ssa_blake3() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let src = r#"
+@pre readable_slice 0 1 256
+@pre writable_const 2 16
+fn tiny_be(buf.u8 %in_b, %len: i64, buf.u8 %out_b, %u: i64) -> i64 {
+  %c0 = const 0
+  %c4 = const 4
+  %short = i64.ult %len, %c4
+  let mut %res = 0
+  if %short {
+    %res = const 1
+  } else {
+    %v = buf.load_be.u32 %in_b, %c0
+    buf.store_be.u32 %out_b, %c0, %v
+    %res = copy %v
+  }
+  ret %res
+}
+"#;
+        let parsed = parse_store_world_ssa(src, &reg).expect("parse tiny_be");
+        let lean = render_store_world_ssa_pcc_lean_module(&parsed, &[0x53, 0xc3], &[0x53, 0xc3], &[])
+            .expect("render ssa lean module");
+        assert!(lean.contains("def swParsedProg : StoreWorldProg where"));
+        assert!(lean.contains("def swParsedEntryPre : StoreWorldEntryPre where"));
+        assert!(lean.contains("validateStoreWorldLinked swParsedProg"));
+        assert!(lean.contains("checkStoreWorldSafe swParsedProg"));
+        assert!(lean.contains("∀ (havoc : Nat → CallerSavedHavoc)"));
+        assert!(lean.contains("#print axioms sw_store_world_pcc_sound"));
+
+        let bad_witness = StoreWorldWitness {
+            schema: STORE_WORLD_WITNESS_SCHEMA.to_string(),
+            program: "ssa:tiny_be".to_string(),
+            fn_name: "tiny_be".to_string(),
+            caller_len: 2,
+            linked_text_len: 2,
+            frame_bytes: parsed.frame_bytes,
+            static_stack_bound_bytes: parsed.static_stack_bound_bytes(),
+            callees: Vec::new(),
+            ssa_blake3: Some("00".repeat(32)),
+        };
+        let err = validate_store_world_ssa_witness(&parsed, &bad_witness, 2)
+            .expect_err("forged ssa_blake3 in witness must be rejected");
+        assert_eq!(err.code, "E_PCC_STORE_WORLD_WITNESS_MISMATCH");
     }
 }

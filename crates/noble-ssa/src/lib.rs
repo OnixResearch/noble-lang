@@ -11,6 +11,7 @@ pub mod ir;
 pub mod nssa_call_ir;
 pub mod nssa_merkle;
 pub mod nssa_module;
+pub mod nssa_store_world_ir;
 pub mod pcc_ssa;
 pub mod ssa_surface;
 

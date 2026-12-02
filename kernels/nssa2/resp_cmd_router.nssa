@@ -1,0 +1,233 @@
+// NSSA-2B Unseen Stateful Kernel 1: RESP2 Wire Command Parser & Router
+//
+// Independently parsed by consumer-owned `noble-pcc verify-store-world-pcc --ssa`
+// (zero hardcoded Lean program!) and verified down to exact loader-view ELF64 bytes.
+//
+// Input:
+//   %req      : RESP2 wire request buffer (`readable_slice 0 1 4096`)
+//   %req_len  : available wire byte length (`<= 4096`)
+//   %out_meta : 64-byte packed big-endian metadata output buffer (`writable_const 2 64`)
+//   %unused   : reserved ABI arg
+//
+// Packed big-endian metadata written to `%out_meta`:
+//   [0..2)   u16 BE : magic 0x5250 ("RP")
+//   [2..4)   u16 BE : status (0=OK, 1=NEED_MORE, 2=ERR)
+//   [4..8)   u32 BE : command tag (0=NONE, 1=PING, 2=GET, 3=SET, 4=DEL, 5=INFO, 6=SHUTDOWN)
+//   [8..12)  u32 BE : RESP2 array arity (0 on error/need_more)
+//   [12..16) u32 BE : command bulk length (0 on error/need_more)
+//   [16..24) u64 BE : input req_len
+//   [24..32) u64 BE : command payload offset (8 on OK, 0 otherwise)
+//   [32..40) u64 BE : command ASCII word (BE u32/u64 on OK, 0 otherwise)
+//
+// Return value: `(cmd_tag << 8) | status`
+@pre readable_slice 0 1 4096
+@pre writable_const 2 64
+fn resp_cmd_router(buf.u8 %req, %req_len: i64, buf.u8 %out_meta, %unused: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c10 = const 10
+  %c11 = const 11
+  %c12 = const 12
+  %c13 = const 13
+  %c14 = const 14
+  %c16 = const 16
+  %c18 = const 18
+  %c24 = const 24
+  %c32 = const 32
+
+  %ch_star = const 0x2a
+  %ch_dollar = const 0x24
+  %ch_cr = const 0x0d
+  %ch_lf = const 0x0a
+  %ch_0 = const 0x30
+  %ch_crlf = const 0x0d0a
+
+  %magic_rp = const 0x5250
+  %word_ping = const 0x50494e47
+  %word_info = const 0x494e464f
+  %word_shutdown = const 0x53485554444f574e
+  %hi_ge = const 0x4745
+  %hi_se = const 0x5345
+  %hi_de = const 0x4445
+  %ch_t = const 0x54
+  %ch_l = const 0x4c
+
+  let mut %status = 2
+  let mut %cmd_tag = 0
+  let mut %arity = 0
+  let mut %cmd_len = 0
+  let mut %payload_off = 0
+  let mut %cmd_word = 0
+
+  %short_hdr = i64.ult %req_len, %c8
+  if %short_hdr {
+    %status = const 1
+  } else {
+    %b0 = buf.load.u8 %req, %c0
+    %b1 = buf.load.u8 %req, %c1
+    %b2 = buf.load.u8 %req, %c2
+    %b3 = buf.load.u8 %req, %c3
+    %b4 = buf.load.u8 %req, %c4
+    %b5 = buf.load.u8 %req, %c5
+    %b6 = buf.load.u8 %req, %c6
+    %b7 = buf.load.u8 %req, %c7
+
+    %ok0 = i64.eq %b0, %ch_star
+    %ok2 = i64.eq %b2, %ch_cr
+    %ok3 = i64.eq %b3, %ch_lf
+    %ok4 = i64.eq %b4, %ch_dollar
+    %ok6 = i64.eq %b6, %ch_cr
+    %ok7 = i64.eq %b7, %ch_lf
+
+    %f01 = i64.and %ok0, %ok2
+    %f02 = i64.and %f01, %ok3
+    %f03 = i64.and %f02, %ok4
+    %f04 = i64.and %f03, %ok6
+    %hdr_ok = i64.and %f04, %ok7
+
+    if %hdr_ok {
+      %ar = i64.sub %b1, %ch_0
+      %cl = i64.sub %b5, %ch_0
+
+      %is_len3 = i64.eq %cl, %c3
+      if %is_len3 {
+        %need13 = i64.ult %req_len, %c13
+        if %need13 {
+          %status = const 1
+        } else {
+          %w2 = buf.load_be.u16 %req, %c8
+          %w3 = buf.load.u8 %req, %c10
+          %crlf3 = buf.load_be.u16 %req, %c11
+          %crlf3_ok = i64.eq %crlf3, %ch_crlf
+          if %crlf3_ok {
+            %w2_sh = i64.shl %w2, %c8
+            %word3 = i64.or %w2_sh, %w3
+
+            // GET: arity == 2, "GE" + 'T'
+            %is_ge = i64.eq %w2, %hi_ge
+            %is_t = i64.eq %w3, %ch_t
+            %is_ar2 = i64.eq %ar, %c2
+            %g0 = i64.and %is_ge, %is_t
+            %is_get = i64.and %g0, %is_ar2
+            if %is_get {
+              %status = const 0
+              %cmd_tag = const 2
+              %arity = copy %ar
+              %cmd_len = const 3
+              %payload_off = const 8
+              %cmd_word = copy %word3
+            } else {
+              // SET: arity == 3, "SE" + 'T'
+              %is_se = i64.eq %w2, %hi_se
+              %is_ar3 = i64.eq %ar, %c3
+              %s0 = i64.and %is_se, %is_t
+              %is_set = i64.and %s0, %is_ar3
+              if %is_set {
+                %status = const 0
+                %cmd_tag = const 3
+                %arity = copy %ar
+                %cmd_len = const 3
+                %payload_off = const 8
+                %cmd_word = copy %word3
+              } else {
+                // DEL: arity == 2, "DE" + 'L'
+                %is_de = i64.eq %w2, %hi_de
+                %is_l = i64.eq %w3, %ch_l
+                %d0 = i64.and %is_de, %is_l
+                %is_del = i64.and %d0, %is_ar2
+                if %is_del {
+                  %status = const 0
+                  %cmd_tag = const 4
+                  %arity = copy %ar
+                  %cmd_len = const 3
+                  %payload_off = const 8
+                  %cmd_word = copy %word3
+                }
+              }
+            }
+          }
+        }
+      } else {
+        %is_len4 = i64.eq %cl, %c4
+        if %is_len4 {
+          %need14 = i64.ult %req_len, %c14
+          if %need14 {
+            %status = const 1
+          } else {
+            %w4 = buf.load_be.u32 %req, %c8
+            %crlf4 = buf.load_be.u16 %req, %c12
+            %crlf4_ok = i64.eq %crlf4, %ch_crlf
+            %is_ar1 = i64.eq %ar, %c1
+            %ok4_hdr = i64.and %crlf4_ok, %is_ar1
+            if %ok4_hdr {
+              %is_ping = i64.eq %w4, %word_ping
+              if %is_ping {
+                %status = const 0
+                %cmd_tag = const 1
+                %arity = copy %ar
+                %cmd_len = const 4
+                %payload_off = const 8
+                %cmd_word = copy %w4
+              } else {
+                %is_info = i64.eq %w4, %word_info
+                if %is_info {
+                  %status = const 0
+                  %cmd_tag = const 5
+                  %arity = copy %ar
+                  %cmd_len = const 4
+                  %payload_off = const 8
+                  %cmd_word = copy %w4
+                }
+              }
+            }
+          }
+        } else {
+          %is_len8 = i64.eq %cl, %c8
+          if %is_len8 {
+            %need18 = i64.ult %req_len, %c18
+            if %need18 {
+              %status = const 1
+            } else {
+              %w8 = buf.load_be.u64 %req, %c8
+              %crlf8 = buf.load_be.u16 %req, %c16
+              %crlf8_ok = i64.eq %crlf8, %ch_crlf
+              %is_ar1b = i64.eq %ar, %c1
+              %is_shut_w = i64.eq %w8, %word_shutdown
+              %sh0 = i64.and %crlf8_ok, %is_ar1b
+              %is_shut = i64.and %sh0, %is_shut_w
+              if %is_shut {
+                %status = const 0
+                %cmd_tag = const 6
+                %arity = copy %ar
+                %cmd_len = const 8
+                %payload_off = const 8
+                %cmd_word = copy %w8
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Write packed big-endian metadata record to `%out_meta[0..40)`.
+  buf.store_be.u16 %out_meta, %c0, %magic_rp
+  buf.store_be.u16 %out_meta, %c2, %status
+  buf.store_be.u32 %out_meta, %c4, %cmd_tag
+  buf.store_be.u32 %out_meta, %c8, %arity
+  buf.store_be.u32 %out_meta, %c12, %cmd_len
+  buf.store_be.u64 %out_meta, %c16, %req_len
+  buf.store_be.u64 %out_meta, %c24, %payload_off
+  buf.store_be.u64 %out_meta, %c32, %cmd_word
+
+  %tag_sh = i64.shl %cmd_tag, %c8
+  %ret_val = i64.or %tag_sh, %status
+  ret %ret_val
+}

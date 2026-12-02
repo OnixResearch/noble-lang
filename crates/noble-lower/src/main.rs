@@ -55,7 +55,8 @@ use noble_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
 use noble_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
 use noble_lower::store_world_emit::{
-    compile_store_world_program, store_world_text_hex_diagnostic, StoreWorldProgramKind,
+    compile_store_world_program, compile_store_world_ssa_to_linked_elf,
+    store_world_text_hex_diagnostic, StoreWorldProgramKind,
 };
 use noble_lower::unikernel::{
     parse_ipv4_octets, run_build_unikernel, BuildUnikernelArgs, UnikernelDiagnosticMode,
@@ -565,44 +566,70 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("compile-store-world") {
         let rest = &args[2..];
-        let program_raw = match cli_arg_val(rest, "--program") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_USAGE",
-                        "error": "compile-store-world requires --program <wire_echo_be|kv_wire_tx> [--out-elf <OUT.so>] [--out-witness <WITNESS.json>] [--out-bin <RAW.bin>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
-                    })
-                );
-                std::process::exit(2);
-            }
-        };
-        let kind = match StoreWorldProgramKind::parse_cli(&program_raw) {
-            Ok(k) => k,
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                );
-                std::process::exit(2);
-            }
-        };
+        let ssa_path = cli_arg_val(rest, "--ssa")
+            .or_else(|| cli_arg_val(rest, "--nssa"))
+            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+            .map(PathBuf::from);
+        let program_raw = cli_arg_val(rest, "--program")
+            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"));
+        if ssa_path.is_some() == program_raw.is_some() {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "code": "E_USAGE",
+                    "error": "compile-store-world requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx> [--out-elf <OUT.so>] [--out-witness <WITNESS.json>] [--out-bin <RAW.bin>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
+                })
+            );
+            std::process::exit(2);
+        }
         let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
         let out_witness = cli_arg_val(rest, "--out-witness").map(PathBuf::from);
         let out_bin = cli_arg_val(rest, "--out-bin").map(PathBuf::from);
         let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
         let fn_name_override = cli_arg_val(rest, "--fn-name");
 
-        let artifact = match compile_store_world_program(kind, fn_name_override.as_deref()) {
-            Ok(a) => a,
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                );
-                std::process::exit(1);
+        let artifact = if let Some(ref sp) = ssa_path {
+            let ssa_src = match std::fs::read_to_string(sp) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status": "error", "code": "E_STORE_WORLD_IO", "error": format!("failed reading {}: {e}", sp.display())})
+                    );
+                    std::process::exit(1);
+                }
+            };
+            match compile_store_world_ssa_to_linked_elf(&ssa_src, fn_name_override.as_deref()) {
+                Ok(a) => a,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                    );
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            let kind = match StoreWorldProgramKind::parse_cli(program_raw.as_deref().unwrap_or("")) {
+                Ok(k) => k,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            match compile_store_world_program(kind, fn_name_override.as_deref()) {
+                Ok(a) => a,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                    );
+                    std::process::exit(1);
+                }
             }
         };
         if let Some(ref p) = out_elf {

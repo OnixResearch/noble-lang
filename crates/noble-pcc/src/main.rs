@@ -12,7 +12,7 @@ use noble_pcc::pcc_linked::{
     DEFAULT_LINKED_LEAN_TIMEOUT_MS,
 };
 use noble_pcc::pcc_store_world::{
-    run_verify_store_world_pcc, StoreWorldProgram, VerifyStoreWorldPccArgs,
+    run_verify_store_world_pcc, StoreWorldProgram, StoreWorldVerifySpec, VerifyStoreWorldPccArgs,
     DEFAULT_STORE_WORLD_LEAN_TIMEOUT_MS,
 };
 use noble_ssa::nssa_call_ir::TargetIsaProfile;
@@ -339,34 +339,41 @@ fn dispatch_admit_linkset(rest: &[String]) {
 }
 
 fn dispatch_verify_store_world_pcc(rest: &[String]) {
-    let program_raw = match cli_arg_val(rest, "--program") {
-        Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
-        _ => {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "error",
-                    "verified": false,
-                    "error_code": "E_USAGE",
-                    "error": "verify-store-world-pcc requires --program <wire_echo_be|kv_wire_tx> --elf <LINKED.so> --witness <WITNESS.json> [--elf-symbol <SYM>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel] [--allow-unpinned-semantics]"
-                })
-            );
-            std::process::exit(2);
-        }
-    };
-    let program = match StoreWorldProgram::parse_cli(&program_raw) {
-        Ok(p) => p,
-        Err(err) => {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "rejected",
-                    "verified": false,
-                    "error_code": err.code,
-                    "error": err.message,
-                })
-            );
-            std::process::exit(2);
+    let ssa_path = cli_arg_val(rest, "--ssa")
+        .or_else(|| cli_arg_val(rest, "--nssa"))
+        .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+        .map(PathBuf::from);
+    let program_raw = cli_arg_val(rest, "--program")
+        .filter(|p| !p.trim().is_empty() && !p.starts_with("--"));
+    if ssa_path.is_some() == program_raw.is_some() {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "error",
+                "verified": false,
+                "error_code": "E_USAGE",
+                "error": "verify-store-world-pcc requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx>, plus --elf <LINKED.so> --witness <WITNESS.json> [--elf-symbol <SYM>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel] [--allow-unpinned-semantics]"
+            })
+        );
+        std::process::exit(2);
+    }
+    let spec = if let Some(sp) = ssa_path {
+        StoreWorldVerifySpec::SsaFile(sp)
+    } else {
+        match StoreWorldProgram::parse_cli(program_raw.as_deref().unwrap_or("")) {
+            Ok(p) => StoreWorldVerifySpec::Builtin(p),
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "rejected",
+                        "verified": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                    })
+                );
+                std::process::exit(2);
+            }
         }
     };
     let elf_path = match cli_arg_val(rest, "--elf") {
@@ -427,7 +434,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
         }
     };
     let sw_args = VerifyStoreWorldPccArgs {
-        program,
+        spec,
         elf_path,
         witness_path,
         elf_symbol,
