@@ -245,6 +245,56 @@ function countNativeAxioms(axioms) {
   return (axioms || []).filter((ax) => isNativeAxiom(String(ax))).length;
 }
 
+function runCmdAsync(bin, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const t0 = performance.now();
+    const proc = spawn(bin, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      ...opts,
+    });
+    let stdout = '';
+    let stderr = '';
+    proc.stdout.setEncoding('utf8');
+    proc.stderr.setEncoding('utf8');
+    proc.stdout.on('data', (d) => {
+      stdout += d;
+    });
+    proc.stderr.on('data', (d) => {
+      stderr += d;
+    });
+    proc.on('error', reject);
+    proc.on('close', (code, signal) => {
+      resolve({
+        status: code ?? -1,
+        signal: signal || null,
+        stdout,
+        stderr,
+        wall_ms: Number((performance.now() - t0).toFixed(3)),
+      });
+    });
+  });
+}
+
+function validateLeafPccReceipt(receipt, { leaf, outPath }) {
+  assert.equal(receipt.schema, 'noble-pcc-leaf-verify/v1');
+  assert.equal(receipt.status, 'verified');
+  assert.equal(receipt.verified, true);
+  assert.equal(receipt.trust_model, UNIFIED_TRUST_MODEL);
+  assert.equal(receipt.lean_binary_sha256, PINNED_LEAN_435_SHA256);
+  assert.equal(countNativeAxioms(receipt.axioms), 0, `${leaf}: unexpected native axiom`);
+  const ind = receipt.independent_kernel_recheck;
+  assert.ok(ind, `${leaf}: missing independent_kernel_recheck`);
+  assert.equal(ind.nanoda_passed, true);
+  assert.equal(ind.nanoda_stack_size_bytes, STRICT_NANODA_STACK_BYTES);
+  assert.equal(ind.leanchecker_paranoid_passed, true);
+  assert.equal(ind.leanexport_sha256, PINNED_LEANEXPORT_435_SHA256);
+  assert.equal(ind.nanoda_sha256, PINNED_NANODA_435_SHA256);
+  assert.equal(ind.leanchecker_paranoid_sha256, PINNED_LEANCHECKER_PARANOID_435_SHA256);
+  assert.equal(countNativeAxioms(ind.axioms), 0, `${leaf}: unexpected native axiom in recheck`);
+  assert.ok(fs.existsSync(outPath), `${leaf}: missing raw noble-pcc receipt at ${outPath}`);
+  return receipt;
+}
+
 /**
  * Consumer-owned final-ELF leaf PCC verification via `noble-pcc verify-leaf-pcc`.
  * Zero JS-authored Lean statements and zero JS-authored receipts: `noble-pcc` itself extracts
@@ -283,23 +333,40 @@ function verifyFinalElfLeafPcc({ leaf, elfPath, vaddr, outPath, oleanDir, verify
     `noble-pcc verify-leaf-pcc(${leaf} @ ${vaddrHex}) failed:\n${res.stdout}\n${res.stderr}`,
   );
   const receipt = parseJsonOrThrow(res.stdout, `verify-leaf-pcc(${leaf})`);
-  assert.equal(receipt.schema, 'noble-pcc-leaf-verify/v1');
-  assert.equal(receipt.status, 'verified');
-  assert.equal(receipt.verified, true);
-  assert.equal(receipt.trust_model, UNIFIED_TRUST_MODEL);
-  assert.equal(receipt.lean_binary_sha256, PINNED_LEAN_435_SHA256);
-  assert.equal(countNativeAxioms(receipt.axioms), 0, `${leaf}: unexpected native axiom`);
-  const ind = receipt.independent_kernel_recheck;
-  assert.ok(ind, `${leaf}: missing independent_kernel_recheck`);
-  assert.equal(ind.nanoda_passed, true);
-  assert.equal(ind.nanoda_stack_size_bytes, STRICT_NANODA_STACK_BYTES);
-  assert.equal(ind.leanchecker_paranoid_passed, true);
-  assert.equal(ind.leanexport_sha256, PINNED_LEANEXPORT_435_SHA256);
-  assert.equal(ind.nanoda_sha256, PINNED_NANODA_435_SHA256);
-  assert.equal(ind.leanchecker_paranoid_sha256, PINNED_LEANCHECKER_PARANOID_435_SHA256);
-  assert.equal(countNativeAxioms(ind.axioms), 0, `${leaf}: unexpected native axiom in recheck`);
-  assert.ok(fs.existsSync(outPath), `${leaf}: missing raw noble-pcc receipt at ${outPath}`);
-  return receipt;
+  return validateLeafPccReceipt(receipt, { leaf, outPath });
+}
+
+async function verifyFinalElfLeafPccAsync({ leaf, elfPath, vaddr, outPath, oleanDir, verifyEnv }) {
+  const vaddrHex = `0x${vaddr.toString(16)}`;
+  const res = await runCmdAsync(
+    NOBLE_PCC_BIN,
+    [
+      'verify-leaf-pcc',
+      '--leaf',
+      leaf,
+      '--elf',
+      elfPath,
+      '--vaddr',
+      vaddrHex,
+      '--proof-dir',
+      PROOF_DIR,
+      '--olean-dir',
+      oleanDir,
+      '--lean-bin',
+      LEAN_BIN,
+      '--independent-kernel',
+      '--out',
+      outPath,
+    ],
+    { env: verifyEnv },
+  );
+  assert.equal(
+    res.status,
+    0,
+    `noble-pcc verify-leaf-pcc(${leaf} @ ${vaddrHex}) failed:\n${res.stdout}\n${res.stderr}`,
+  );
+  const receipt = parseJsonOrThrow(res.stdout, `verify-leaf-pcc(${leaf})`);
+  return validateLeafPccReceipt(receipt, { leaf, outPath });
 }
 
 function extractLeanByteListHex(leanSrc, defName) {
@@ -790,30 +857,17 @@ async function main() {
 
     const base4Vaddr = Number(chBuild4J.elf_audit.verified_section_vaddr);
     const base6Vaddr = Number(chBuild6J.elf_audit.verified_section_vaddr);
+    const baseQemu6Vaddr = Number(qemuBuild6J.elf_audit.verified_section_vaddr);
     assert.ok(base4Vaddr > 0 && base4Vaddr % 4096 === 0, `Invalid 4-kernel verified_section_vaddr: ${base4Vaddr}`);
     assert.ok(base6Vaddr > 0 && base6Vaddr % 4096 === 0, `Invalid 6-kernel verified_section_vaddr: ${base6Vaddr}`);
+    assert.ok(baseQemu6Vaddr > 0 && baseQemu6Vaddr % 4096 === 0, `Invalid QEMU 6-kernel verified_section_vaddr: ${baseQemu6Vaddr}`);
 
-    const receipt4Args = [];
-    for (let i = 0; i < 4; i++) {
-      const spec = leafSpecs[i];
-      const vaddrStart = base4Vaddr + i * 1024;
-      const rPath = path.join(workDir, `pcc-leaf-4kern-slot${i}-${spec.leaf}.json`);
-      const rJ = verifyFinalElfLeafPcc({
-        leaf: spec.leaf,
-        elfPath: chElf4Path,
-        vaddr: vaddrStart,
-        outPath: rPath,
-        oleanDir: leafOleanDir,
-        verifyEnv,
-      });
-      assert.equal(rJ.text_size_bytes, spec.expectedBytes);
-      assert.equal(rJ.text_blake3, spec.expectedBlake3);
-      receipt4Args.push('--receipt', rPath);
-    }
-
+    // Sequentially verify CH 6-kernel slots 0..4 first so all 6 distinct leaf modules warm
+    // `leafOleanDir` with zero concurrent cache writes; then verify CH slot 5, CH 4-kernel
+    // baseline slots 0..3, and ALL 6 QEMU KVM PVH ELF slots in parallel over the warm read-only manifest!
     const receipt6Args = [];
     const slot6LeafReceipts = [];
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 5; i++) {
       const spec = leafSpecs[i];
       const vaddrStart = base6Vaddr + i * 512;
       const rPath = path.join(workDir, `pcc-leaf-6kern-slot${i}-${spec.leaf}.json`);
@@ -831,13 +885,90 @@ async function main() {
       receipt6Args.push('--receipt', rPath);
       const ind = rJ.independent_kernel_recheck;
       console.log(
-        `  [PASS] Slot ${i} ${spec.leaf.padEnd(26)} (${String(rJ.text_size_bytes).padStart(3)} B @ 0x${vaddrStart.toString(16)}): nanoda_bin 8MiB PASS (${ind.nanoda_declarations_checked} decls, ${ind.nanoda_ms}ms) + leanchecker-paranoid PASS | blake3=${rJ.text_blake3.slice(0, 16)}...`,
+        `  [PASS] CH   Slot ${i} ${spec.leaf.padEnd(26)} (${String(rJ.text_size_bytes).padStart(3)} B @ 0x${vaddrStart.toString(16)}): nanoda_bin 8MiB PASS (${ind.nanoda_declarations_checked} decls, ${ind.nanoda_ms}ms) + leanchecker-paranoid PASS | blake3=${rJ.text_blake3.slice(0, 16)}...`,
       );
     }
 
-    // Run trusted `noble-pcc coverage-report --require-independent-kernel` with ALL raw `noble-pcc` receipts!
+    // Now all 6 leaf base modules are authenticated in `leafOleanDir` — verify CH slot 5,
+    // CH 4-kernel baseline slots 0..3, and ALL 6 QEMU 6-kernel slots concurrently!
+    const chSlot5Spec = leafSpecs[5];
+    const chSlot5Path = path.join(workDir, `pcc-leaf-6kern-slot5-${chSlot5Spec.leaf}.json`);
+    const ch4Paths = Array.from({ length: 4 }, (_, i) =>
+      path.join(workDir, `pcc-leaf-4kern-slot${i}-${leafSpecs[i].leaf}.json`),
+    );
+    const qemu6Paths = Array.from({ length: 6 }, (_, i) =>
+      path.join(workDir, `pcc-leaf-qemu-6kern-slot${i}-${leafSpecs[i].leaf}.json`),
+    );
+
+    const [chSlot5Receipt, ch4Receipts, qemu6Receipts] = await Promise.all([
+      verifyFinalElfLeafPccAsync({
+        leaf: chSlot5Spec.leaf,
+        elfPath: chElf6Path,
+        vaddr: base6Vaddr + 5 * 512,
+        outPath: chSlot5Path,
+        oleanDir: leafOleanDir,
+        verifyEnv,
+      }),
+      Promise.all(
+        Array.from({ length: 4 }, (_, i) =>
+          verifyFinalElfLeafPccAsync({
+            leaf: leafSpecs[i].leaf,
+            elfPath: chElf4Path,
+            vaddr: base4Vaddr + i * 1024,
+            outPath: ch4Paths[i],
+            oleanDir: leafOleanDir,
+            verifyEnv,
+          }),
+        ),
+      ),
+      Promise.all(
+        Array.from({ length: 6 }, (_, i) =>
+          verifyFinalElfLeafPccAsync({
+            leaf: leafSpecs[i].leaf,
+            elfPath: qemuElf6Path,
+            vaddr: baseQemu6Vaddr + i * 512,
+            outPath: qemu6Paths[i],
+            oleanDir: leafOleanDir,
+            verifyEnv,
+          }),
+        ),
+      ),
+    ]);
+
+    assert.equal(chSlot5Receipt.text_size_bytes, chSlot5Spec.expectedBytes);
+    assert.equal(chSlot5Receipt.text_blake3, chSlot5Spec.expectedBlake3);
+    slot6LeafReceipts.push({ spec: chSlot5Spec, receipt: chSlot5Receipt });
+    receipt6Args.push('--receipt', chSlot5Path);
+    console.log(
+      `  [PASS] CH   Slot 5 ${chSlot5Spec.leaf.padEnd(26)} (${String(chSlot5Receipt.text_size_bytes).padStart(3)} B @ 0x${(base6Vaddr + 5 * 512).toString(16)}): nanoda_bin 8MiB PASS (${chSlot5Receipt.independent_kernel_recheck.nanoda_declarations_checked} decls, ${chSlot5Receipt.independent_kernel_recheck.nanoda_ms}ms) + leanchecker-paranoid PASS | blake3=${chSlot5Receipt.text_blake3.slice(0, 16)}...`,
+    );
+
+    const receipt4Args = [];
+    for (let i = 0; i < 4; i++) {
+      assert.equal(ch4Receipts[i].text_size_bytes, leafSpecs[i].expectedBytes);
+      assert.equal(ch4Receipts[i].text_blake3, leafSpecs[i].expectedBlake3);
+      receipt4Args.push('--receipt', ch4Paths[i]);
+    }
+
+    const receiptQemu6Args = [];
+    const slotQemu6LeafReceipts = [];
+    for (let i = 0; i < 6; i++) {
+      const spec = leafSpecs[i];
+      const rJ = qemu6Receipts[i];
+      assert.equal(rJ.text_size_bytes, spec.expectedBytes);
+      assert.equal(rJ.text_blake3, spec.expectedBlake3);
+      slotQemu6LeafReceipts.push({ spec, receipt: rJ });
+      receiptQemu6Args.push('--receipt', qemu6Paths[i]);
+      const ind = rJ.independent_kernel_recheck;
+      console.log(
+        `  [PASS] QEMU Slot ${i} ${spec.leaf.padEnd(26)} (${String(rJ.text_size_bytes).padStart(3)} B @ 0x${(baseQemu6Vaddr + i * 512).toString(16)}): nanoda_bin 8MiB PASS (${ind.nanoda_declarations_checked} decls, ${ind.nanoda_ms}ms) + leanchecker-paranoid PASS | blake3=${rJ.text_blake3.slice(0, 16)}...`,
+      );
+    }
+
+    // Run trusted `noble-pcc coverage-report --require-independent-kernel` on ALL THREE final PVH ELFs!
     const report4Path = path.join(workDir, 'coverage-report-4kernel.json');
     const report6Path = path.join(workDir, 'coverage-report-6kernel.json');
+    const reportQemu6Path = path.join(workDir, 'coverage-report-qemu-6kernel.json');
     const cov4Res = runCmd(NOBLE_PCC_BIN, [
       'coverage-report',
       '--elf', chElf4Path,
@@ -870,6 +1001,22 @@ async function main() {
     assert.equal(cov6J.merged_verified_ranges.length, 6);
     assert.equal(cov6J.verified_exec_bytes - cov4J.verified_exec_bytes, 203);
     assert.equal(cov6J.unverified_text_bytes, cov6J.total_exec_bytes - 790);
+
+    const covQemu6Res = runCmd(NOBLE_PCC_BIN, [
+      'coverage-report',
+      '--elf', qemuElf6Path,
+      '--require-independent-kernel',
+      ...receiptQemu6Args,
+      '--out', reportQemu6Path,
+    ]);
+    assert.equal(covQemu6Res.status, 0, `noble-pcc coverage-report(QEMU 6-kernel) failed:\n${covQemu6Res.stdout}\n${covQemu6Res.stderr}`);
+    const covQemu6J = parseJsonOrThrow(covQemu6Res.stdout, 'coverage-report(QEMU 6-kernel)');
+    assert.equal(covQemu6J.schema, 'noble-pcc-coverage-report/v1');
+    assert.equal(covQemu6J.provenance_verified, true, 'QEMU 6-kernel coverage-report MUST set provenance_verified=true');
+    assert.equal(covQemu6J.verified_exec_bytes, 790, `QEMU 6-kernel coverage-report MUST credit 790 B, got ${covQemu6J.verified_exec_bytes}`);
+    assert.equal(covQemu6J.verified_functions.length, 6);
+    assert.equal(covQemu6J.merged_verified_ranges.length, 6);
+    assert.equal(covQemu6J.unverified_text_bytes, covQemu6J.total_exec_bytes - 790);
 
     assert.ok(
       cov6J.unverified_text_bytes < cov4J.unverified_text_bytes,
@@ -1169,6 +1316,42 @@ async function main() {
       ]);
       assert.equal(tBuild.status, 0, `build ${spec.mode} failed:\n${tBuild.stdout}\n${tBuild.stderr}`);
 
+      // Host-side consumer negative control: `noble-pcc verify-leaf-pcc` MUST reject the
+      // tampered PVH ELF slot fail-closed with `E_PCC_LEAF_BYTES_MISMATCH`!
+      const tBuildJ = parseJsonOrThrow(tBuild.stdout, `build ${spec.mode}`);
+      const tSlotVaddr = Number(tBuildJ.elf_audit.verified_section_vaddr) + spec.slot * 512;
+      const tLeafPccRes = runCmd(
+        NOBLE_PCC_BIN,
+        [
+          'verify-leaf-pcc',
+          '--leaf',
+          spec.kernel,
+          '--elf',
+          tElf,
+          '--vaddr',
+          `0x${tSlotVaddr.toString(16)}`,
+          '--proof-dir',
+          PROOF_DIR,
+          '--olean-dir',
+          leafOleanDir,
+          '--lean-bin',
+          LEAN_BIN,
+        ],
+        { env: verifyEnv },
+      );
+      assert.notEqual(
+        tLeafPccRes.status,
+        0,
+        `verify-leaf-pcc MUST reject tampered ELF (${spec.mode}) fail-closed`,
+      );
+      const tLeafPccJ = parseJsonOrThrow(tLeafPccRes.stdout, `verify-leaf-pcc(${spec.mode})`);
+      assert.equal(tLeafPccJ.verified, false);
+      assert.equal(
+        tLeafPccJ.error_code,
+        'E_PCC_LEAF_BYTES_MISMATCH',
+        `Expected E_PCC_LEAF_BYTES_MISMATCH for ${spec.mode}, got ${tLeafPccJ.error_code}`,
+      );
+
       const tRun = runCmd(
         CLOUD_HYPERVISOR_BIN,
         ['--kernel', tElf, '--cpus', 'boot=1', '--memory', 'size=128M', '--serial', 'tty', '--console', 'off'],
@@ -1189,12 +1372,14 @@ async function main() {
         kernel: spec.kernel,
         diagnostic_mode: spec.mode,
         passed: true,
+        host_verify_leaf_pcc_rejected: true,
+        host_verify_leaf_pcc_error_code: tLeafPccJ.error_code,
         wall_ms: tRun.wall_ms,
         never_opened_network: true,
         event: ev,
       });
       console.log(
-        `  [PASS] Tamper Slot ${spec.slot} (${spec.kernel}): IN_GUEST_RX_HASH_MISMATCH (${spec.failField}=false, 0 kernels executed, halted before VirtIO in ${tRun.wall_ms}ms)`,
+        `  [PASS] Tamper Slot ${spec.slot} (${spec.kernel}): verify-leaf-pcc -> ${tLeafPccJ.error_code} + IN_GUEST_RX_HASH_MISMATCH (${spec.failField}=false, 0 kernels executed, halted before VirtIO in ${tRun.wall_ms}ms)`,
       );
     }
 
@@ -1245,6 +1430,7 @@ async function main() {
         authoritative_source: 'noble-pcc verify-leaf-pcc (final PVH ELF) -> coverage-report --require-independent-kernel -> check-coverage-gate --require-verified-slots 6 --min-verified-exec-bytes 790 --require-provenance',
         baseline_4kernel_loader_view_report: cov4J,
         current_6kernel_loader_view_report: cov6J,
+        qemu_6kernel_loader_view_report: covQemu6J,
         check_coverage_gate_vs_4kernel_elf: gateVs4J,
         regression_negative_control: gateRegJ,
         floor_negative_control: gateFloorJ,
@@ -1252,6 +1438,20 @@ async function main() {
         diagnostic_elf_text_section_6kernel_bytes: chBuild6J.elf_text_section_bytes_diagnostic,
         diagnostic_elf_text_section_delta_bytes:
           chBuild6J.elf_text_section_bytes_diagnostic - chBuild4J.elf_text_section_bytes_diagnostic,
+      },
+      qemu_verified_6slot_rx_page: {
+        loader_view_verified_exec_bytes: covQemu6J.verified_exec_bytes,
+        loader_view_unverified_text_bytes: covQemu6J.unverified_text_bytes,
+        provenance_verified: covQemu6J.provenance_verified,
+        elf_blake3: qemuBuild6J.elf_audit.elf_blake3,
+        slots: slotQemu6LeafReceipts.map(({ spec, receipt: leafReceipt }) => ({
+          slot: spec.slot,
+          offset_hex: spec.offsetHex,
+          fn_name: leafReceipt.fn_name,
+          text_bytes: leafReceipt.text_size_bytes,
+          text_blake3: leafReceipt.text_blake3,
+          pcc_leaf_receipt: leafReceipt,
+        })),
       },
       unikernel_elf: {
         loader_verification_role: chBuild6J.loader_verification_role,
