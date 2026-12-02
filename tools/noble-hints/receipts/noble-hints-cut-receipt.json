@@ -1,0 +1,352 @@
+{
+  "schema_version": "noble-hints-cut-receipt/v1",
+  "generated_at_utc": "2026-12-02T02:37:02.898Z",
+  "red_line_fable_s4_enforced": {
+    "zero_lemma_tactic_syntax_in_noble": true,
+    "declarative_contracts_only": [
+      "requires",
+      "ensures",
+      "grades"
+    ],
+    "untrusted_hint_sidecar_outside_contract_id": true,
+    "forbidden_syntax_error_code": "E_LEMMA_SYNTAX_FORBIDDEN"
+  },
+  "toolchain": {
+    "lean_bin_dir": "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin",
+    "bun_bin": "/nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun",
+    "zero_npm_deps": true
+  },
+  "micromega_integer_cut_checks": {
+    "rational_gap_2i_le_2n_sub_1_pure_farkas_fails": true,
+    "rational_gap_2i_le_2n_sub_1_div_cut_passes": true,
+    "gomory_cut_2x_le_3_passes": true,
+    "parity_cut_even_eq_odd_passes": true,
+    "case_split_integer_enum_passes": true
+  },
+  "ghost_erasure_and_contract_invariance": {
+    "functions_verified": 3,
+    "zero_extra_erased_bytes_all": true,
+    "spec_id_invariant_to_hint_rewrite_all": true,
+    "contract_id_invariant_to_hint_rewrite_all": true,
+    "alpha_rename_spec_and_contract_invariant": true,
+    "per_function": [
+      {
+        "function": "sum_prefix_loop",
+        "spec_id": "be9baa4254ed653a168870f7d1520548b92d33485287c75c09f9569a4ad092f7",
+        "contract_id": "6d58664f65d435254378e0ba47fbed7c1cc1c047e34039d6c33d766b0eb0e815",
+        "exec_blake3": "4a878f19d8eae685a9f325e51b34be5abfbe30c696b827f3662e16a5d8683adc",
+        "erased_bytes": 158,
+        "exec_instr_count": 8,
+        "zero_extra_erased_bytes": true,
+        "spec_id_invariant": true,
+        "contract_id_invariant": true,
+        "hint_sidecar_hashes_distinct": [
+          "4057d6cfb76420b4a81f808b30cabd1102d5197d6c92d276c60f043e313bfc1c",
+          "2ca5067abb7d252fa264db5366130393a09d28e198ea6adc3204f6e1b11a1db9",
+          "ab7d39b131d5d56b01dd94430acba251dcca93d8aefd7a1baabe0f3a147a4b92"
+        ]
+      },
+      {
+        "function": "countdown_copy_loop",
+        "spec_id": "40c15f35c7a8cc72883e902420b02aca49fe2a349d314a220f96fea6f095c8eb",
+        "contract_id": "138a848f76d506c11aa669b95bdb869e21ec7811e90d6f28305cd312fc374488",
+        "exec_blake3": "33e8c1c633c3c2153e96b651fd2fc63560ff6554cff9475a74195ff68ea5b0f3",
+        "erased_bytes": 173,
+        "exec_instr_count": 8,
+        "zero_extra_erased_bytes": true,
+        "spec_id_invariant": true,
+        "contract_id_invariant": true,
+        "hint_sidecar_hashes_distinct": [
+          "e69782e3bb8584fb6a4809a58be6e1c74896c6d59087fbc9d437b56cb2384df7",
+          "2ca5067abb7d252fa264db5366130393a09d28e198ea6adc3204f6e1b11a1db9",
+          "ab7d39b131d5d56b01dd94430acba251dcca93d8aefd7a1baabe0f3a147a4b92"
+        ]
+      },
+      {
+        "function": "stride2_bounded_scan",
+        "spec_id": "1bc212203d8ada240acb1ad9413dc8f47d0e97b0ad7720ee133b29289907f1cd",
+        "contract_id": "7214bb5216b7e44107beba4ad1717386373b8de69d76a17feecb54ba13b681e9",
+        "exec_blake3": "38c6783c4610e3b9f9a5c20f7791f450ef8b79d401a9f20f836f1f097466b7ee",
+        "erased_bytes": 136,
+        "exec_instr_count": 6,
+        "zero_extra_erased_bytes": true,
+        "spec_id_invariant": true,
+        "contract_id_invariant": true,
+        "hint_sidecar_hashes_distinct": [
+          "46c86f620ce147ff2bc8dd695c750a70bc08a8de99eb84c4637163d26df74701",
+          "692fd5961cff2f880cf41efd8c309991e361cf67d30621cde9fa8dfeeef2a2a6",
+          "437ac3047b5980335a572ee74f43402db577f178a4233d43b0d176160e8247dc"
+        ]
+      }
+    ]
+  },
+  "live_one_turn_ai_repair_loop": {
+    "scenarios_passed": 3,
+    "scenarios_total": 3,
+    "max_turns": 1,
+    "all_contract_ids_preserved": true,
+    "all_erased_nssa_identical": true,
+    "scenarios": [
+      {
+        "scenario_id": "case_1_weak_invariant",
+        "function": "sum_prefix_loop",
+        "description": "Weak AI invariant drops `acc == i`, failing postcondition `ensures acc == n` with integer CTI.",
+        "turns_to_verify": 1,
+        "turn_0_status": "FAILED",
+        "turn_0_primary_diagnostic": {
+          "code": "E_NOT_INDUCTIVE",
+          "vc_kind": "exit[0]",
+          "unsatisfied_constraint": "-n + acc <= 0",
+          "path_condition": [
+            "-i <= 0",
+            "i - n <= 0",
+            "-i + n <= 0"
+          ],
+          "cti": {
+            "i": 0,
+            "n": 0,
+            "acc": 1
+          },
+          "cti_domain": "int",
+          "repair_guidance": "Strengthen loop invariant in HintSidecar to preserve relational state across iterations.",
+          "function": "sum_prefix_loop"
+        },
+        "turn_0_residual_count": 2,
+        "turn_1_repair_actions": [
+          "strengthened_invariant_from_step_conservation"
+        ],
+        "turn_1_status": "VERIFIED",
+        "spec_id": "be9baa4254ed653a168870f7d1520548b92d33485287c75c09f9569a4ad092f7",
+        "contract_id": "6d58664f65d435254378e0ba47fbed7c1cc1c047e34039d6c33d766b0eb0e815",
+        "exec_blake3": "4a878f19d8eae685a9f325e51b34be5abfbe30c696b827f3662e16a5d8683adc",
+        "erased_bytes": 158,
+        "initial_hint_sidecar_blake3": "4057d6cfb76420b4a81f808b30cabd1102d5197d6c92d276c60f043e313bfc1c",
+        "repaired_hint_sidecar_blake3": "8c83a2f657d9cbc20ff2d8108e4f67273fc1441ca4294d5e5f08516d94c456e8",
+        "contract_id_preserved": true,
+        "erased_nssa_bit_for_bit_identical": true,
+        "uses_micromega_div_cut": false
+      },
+      {
+        "scenario_id": "case_2_non_decreasing_variant",
+        "function": "countdown_copy_loop",
+        "description": "Buggy AI ranking measure guesses `decreases idx` (increasing!) instead of `decreases rem`.",
+        "turns_to_verify": 1,
+        "turn_0_status": "FAILED",
+        "turn_0_primary_diagnostic": {
+          "code": "E_VARIANT_NOT_DECREASING",
+          "vc_kind": "variant_decrease",
+          "unsatisfied_constraint": "2 <= 0",
+          "path_condition": [
+            "-idx <= 0",
+            "-rem <= 0",
+            "idx + rem - cap <= 0",
+            "-idx - rem + cap <= 0",
+            "-rem + 1 <= 0"
+          ],
+          "cti": {
+            "idx": 0,
+            "rem": 1,
+            "cap": 1
+          },
+          "cti_domain": "int",
+          "repair_guidance": "Ranking measure does not strictly decrease or stay non-negative under loop step updates.",
+          "function": "countdown_copy_loop"
+        },
+        "turn_0_residual_count": 1,
+        "turn_1_repair_actions": [
+          "replaced_ranking_measure_with_strictly_decreasing_variant"
+        ],
+        "turn_1_status": "VERIFIED",
+        "spec_id": "40c15f35c7a8cc72883e902420b02aca49fe2a349d314a220f96fea6f095c8eb",
+        "contract_id": "138a848f76d506c11aa669b95bdb869e21ec7811e90d6f28305cd312fc374488",
+        "exec_blake3": "33e8c1c633c3c2153e96b651fd2fc63560ff6554cff9475a74195ff68ea5b0f3",
+        "erased_bytes": 173,
+        "initial_hint_sidecar_blake3": "e69782e3bb8584fb6a4809a58be6e1c74896c6d59087fbc9d437b56cb2384df7",
+        "repaired_hint_sidecar_blake3": "0b71184ef248b8d2fce66ec59e302b834766e1947c6e062f1fae286130575ae6",
+        "contract_id_preserved": true,
+        "erased_nssa_bit_for_bit_identical": true,
+        "uses_micromega_div_cut": false
+      },
+      {
+        "scenario_id": "case_3_missing_integer_cut",
+        "function": "stride2_bounded_scan",
+        "description": "Guard `2*i <= 2*n - 1` requires Micromega Gomory `divCut(k=2)` to prove `i <= n - 1`; pure rational Farkas fails with fractional CTI `i = 0.5, n = 1`.",
+        "turns_to_verify": 1,
+        "turn_0_status": "FAILED",
+        "turn_0_primary_diagnostic": {
+          "code": "E_CUT_NEEDED",
+          "vc_kind": "step[1]",
+          "unsatisfied_constraint": "i - n + 1 <= 0",
+          "path_condition": [
+            "-i <= 0",
+            "i - n <= 0",
+            "2*i - 2*n + 1 <= 0"
+          ],
+          "cti": {
+            "i": 0,
+            "n": 0.5
+          },
+          "cti_domain": "rational_gap",
+          "repair_guidance": "True over Int (0 integer CTIs) but refuted over Q by fractional CTI; synthesize Micromega Gomory divCut/parityCut/caseSplit.",
+          "function": "stride2_bounded_scan"
+        },
+        "turn_0_residual_count": 3,
+        "turn_1_repair_actions": [
+          "enabled_micromega_gomory_divCut_synthesis"
+        ],
+        "turn_1_status": "VERIFIED",
+        "spec_id": "1bc212203d8ada240acb1ad9413dc8f47d0e97b0ad7720ee133b29289907f1cd",
+        "contract_id": "7214bb5216b7e44107beba4ad1717386373b8de69d76a17feecb54ba13b681e9",
+        "exec_blake3": "38c6783c4610e3b9f9a5c20f7791f450ef8b79d401a9f20f836f1f097466b7ee",
+        "erased_bytes": 136,
+        "initial_hint_sidecar_blake3": "46c86f620ce147ff2bc8dd695c750a70bc08a8de99eb84c4637163d26df74701",
+        "repaired_hint_sidecar_blake3": "f1f43f5eb1d60883af5cfce53f6f468c24e639d1d511c6032e51b84cf725f372",
+        "contract_id_preserved": true,
+        "erased_nssa_bit_for_bit_identical": true,
+        "uses_micromega_div_cut": true
+      }
+    ]
+  },
+  "negative_controls": {
+    "js_passed": 9,
+    "js_total": 9,
+    "lean_proved": 5,
+    "js_cases": [
+      {
+        "name": "red_line_lemma_block_rejected",
+        "expected_code": "E_LEMMA_SYNTAX_FORBIDDEN",
+        "actual_code": "E_LEMMA_SYNTAX_FORBIDDEN",
+        "passed": true
+      },
+      {
+        "name": "red_line_proof_block_rejected",
+        "expected_code": "E_LEMMA_SYNTAX_FORBIDDEN",
+        "actual_code": "E_LEMMA_SYNTAX_FORBIDDEN",
+        "passed": true
+      },
+      {
+        "name": "lying_invariant_rejected",
+        "expected_code": "E_NOT_INDUCTIVE",
+        "actual_code": "E_NOT_INDUCTIVE",
+        "passed": true
+      },
+      {
+        "name": "non_decreasing_variant_rejected",
+        "expected_code": "E_VARIANT_NOT_DECREASING",
+        "actual_code": "E_VARIANT_NOT_DECREASING",
+        "passed": true
+      },
+      {
+        "name": "pure_farkas_rational_gap_rejected",
+        "expected_code": "E_CUT_NEEDED",
+        "actual_code": "E_CUT_NEEDED",
+        "passed": true
+      },
+      {
+        "name": "invalid_div_cut_non_divisible_rejected",
+        "expected_code": "CERT_FALSE",
+        "actual_code": "CERT_FALSE",
+        "passed": true
+      },
+      {
+        "name": "invalid_div_cut_zero_divisor_rejected",
+        "expected_code": "CERT_FALSE",
+        "actual_code": "CERT_FALSE",
+        "passed": true
+      },
+      {
+        "name": "bad_parity_cut_even_const_rejected",
+        "expected_code": "CERT_FALSE",
+        "actual_code": "CERT_FALSE",
+        "passed": true
+      },
+      {
+        "name": "tampered_ensures_rejected",
+        "expected_code": "E_NOT_INDUCTIVE",
+        "actual_code": "E_NOT_INDUCTIVE",
+        "passed": true
+      }
+    ]
+  },
+  "lean_kernel_verification": {
+    "module": "NobleHintCutSem",
+    "lean_file": "verification/gpu-lower/proofs/NobleHintCutSem.lean",
+    "lean_file_blake3": "09b8747d7b478acbceb348d66b1028104f413db097f122a59ddb6bb4e7f2667b",
+    "lean_compile_ms": 1473,
+    "leanexport_ms": 590,
+    "export_bytes": 6937670,
+    "export_blake3": "26c2541d7b71fac0bc3056a99a120a1aa852754dbd359b5b8316986e638d93a3",
+    "nanoda_passed": true,
+    "nanoda_ms": 425,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_declarations_checked": 2330,
+    "leanchecker_paranoid_fresh_passed": true,
+    "leanchecker_paranoid_ms": 46227,
+    "permitted_axioms_only": true,
+    "axioms_by_theorem": {
+      "NobleHintCutSem.checkIntCutCert_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleHintCutSem.integer_cut_solves_rational_gap": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleHintCutSem.pure_farkas_cannot_prove_rational_gap": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleHintCutSem.gomory_cut_2x_le_3": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleHintCutSem.parity_cut_refutes_even_eq_odd": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleHintCutSem.case_split_discharges_integer_enum": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleHintCutSem.hint_sidecar_contract_invariant": [],
+      "NobleHintCutSem.erase_contracts_and_hints_zero_overhead": [
+        "propext"
+      ],
+      "NobleHintCutSem.verify_annotated_loop_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleHintCutSem.noble_hints_cut_master_certificate": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ]
+    },
+    "lean_negative_controls_proved": 5
+  },
+  "live_repaired_sidecars_lean_bridge": {
+    "module": "LiveRepairedSidecars",
+    "repaired_functions_kernel_checked": [
+      "sum_prefix_loop",
+      "countdown_copy_loop",
+      "stride2_bounded_scan"
+    ],
+    "lean_compile_ms": 360,
+    "nanoda_passed": true,
+    "nanoda_ms": 320,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_declarations_checked": 2029,
+    "leanchecker_paranoid_fresh_passed": true,
+    "leanchecker_paranoid_ms": 45477
+  },
+  "proofs_dir_olean_count": 0,
+  "total_harness_ms": 95931,
+  "verdict": "PASS"
+}
