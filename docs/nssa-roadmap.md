@@ -88,3 +88,95 @@ noble/
 - **Device/DMA Semantics:** Formalize explicit CPU-owned vs device-owned descriptor/buffer states, adversarial fresh-read DMA semantics, ordered observable MMIO/DMA writes, and mandatory copy-out → validate → use (zero double-fetch) under an explicit single-core poll-mode `IF=0` hypothesis.
 - **VirtIO Hot Path:** Implement and PCC-verify the VirtIO 1.0 split-ring RX/TX hot path (`consume used ring -> validate descriptor ID/len -> process verified transaction -> recycle to avail ring`), including ring wraparound and malformed/out-of-range device completions.
 - **Exit Gate:** Live Cloud Hypervisor KVM execution trace proving every fast-path instruction between used-ring read and avail-ring write executes inside PCC-proven bytes, with remaining boot/PCI/device/hypervisor assumptions documented explicitly.
+
+---
+
+## 5. AI-Only General-Purpose Hourglass + CA-Store Architecture
+
+To scale Noble from a verified bare-metal kernel pipeline into a **general-purpose, AI-authored, ISA-agnostic and execution-fabric-agnostic language** without inflating the Lean 4.35 / `nanoda_bin` Trusted Computing Base, Noble adopts an **Hourglass + Content-Addressed (CA) Store Architecture** built on **six load-bearing theories**, a **four-layer cryptographic identity**, and **Dual-Spec Dossiers**.
+
+### 5.1 The Hourglass Architecture (ISA- & Fabric-Agnostic)
+
+```text
+  Above the Waist:  Noble Core (structured POD structs/enums, let/inout/sink borrows,
+                    region-branded Arena/Handle<T, ρ>, rank-1 generics + layout dicts,
+                    defunctionalized closures, bounded for, total step(State, Event))
+                                     │
+                     Single generic soundness theorem (elaborateCore_sound)
+                                     ▼
+  Narrow Waist:     Noble SSA / NobleMemSem (tiny first-order, total, UB-free SSA IR;
+                    explicit regions, spans, contracts, sparse grades; linear nanoda_bin)
+                                     │
+                 Pluggable generic target/fabric validators (zero bespoke per-fn Lean)
+         ┌───────────────┬───────────┴──────────┬──────────────────┬──────────────────┐
+         ▼               ▼                      ▼                  ▼                  ▼
+   OoO & In-Order     FPGA / RTL             Portable           GPUs / TPUs /     Dataflow /
+    CPUs & DSPs     Hardware Pipes           Bytecode          Systolic Accel    Interaction-Net
+  (T1_NATIVE_BYTES) (T1_RTL_HARDWARE)  (T2_PORTABLE_BYTECODE)  (T3_ACCEL_IR)    (OnixResearch/inets)
+```
+
+Every target and execution fabric plugs behind the **exact same portable `spec_id` and `contract_id`**:
+- **Out-of-order CPUs (`x86_64`, `aarch64`) — `T1_NATIVE_BYTES`:** Verified down to exact machine bytes; timing grades use **step/instruction counts only** (never fake cycle-WCET claims on out-of-order silicon).
+- **In-order / deterministic CPUs & DSPs (`riscv64`, `rv32`, VLIW) — `T1_NATIVE_BYTES`:** Verified down to exact machine bytes; **exact cycle-WCET grades** are provable and permitted.
+- **FPGAs / hardware pipelines — `T1_RTL_HARDWARE`:** Verified to deterministic RTL pipelines with **exact cycle latency**, **initiation interval (`II`)**, **LUT/BRAM resource grades**, and POD-only streaming buffers.
+- **Portable bytecode (`wasm32`) — `T2_PORTABLE_BYTECODE`:** Verified to exact WebAssembly 1.0 bytecode semantics; host/browser JIT compiler and VM runtime are explicitly disclosed outside the Lean TCB.
+- **GPUs / TPUs / systolic accelerators (`PTX`, `SPIR-V`) — `T3_ACCEL_IR`:** Verified to structured accelerator IR for pure data-parallel `par_for` with explicit **`exact`/`approx` float grades**; vendor backend compiler (`ptxas`/SPIR-V compiler) and driver remain explicitly outside the Lean TCB.
+- **Verified Dataflow / Interaction-Net Coordination Fabric (`OnixResearch/inets`):** Noble's byte-identically vendored `proofs/inets/InteractionNets.lean` (`1.93 MB`, zero-Mathlib Lean 4.35 — proving strong confluence, unique normal forms in exact step counts, simultaneous firing of independent pairs, compaction, and thread-machine work/time refinement) serves as Noble's verified dataflow/interaction-net coordination fabric for **dynamic non-series-parallel pipelines, speculative erasure, and bit-reproducible reductions**, plugged into the 4-layer CA store. Per `AGENTS.md §1`, `proofs/inets/` stays **strictly outside `noble-pcc`'s mandatory SSA checker dependencies** and connects strictly through the narrowed region-linear active-pair bridge.
+
+### 5.2 The 6 Load-Bearing Theories
+
+1. **Graded Contracts & Directional Subsumption:**
+   - Sparse, content-addressed contract grades (`max_steps`, fabric-conditional `exact_cycles_wcet`, `initiation_interval_cycles`, `lut_budget`, `bram_bytes`, `float_mode`, capabilities, stack/clobber bounds, and explicit `oom_success_region`). Absent/unconstrained grades are omitted from canonical hashing (**sparse-grade invariance**).
+   - Pointwise directional subsumption (`c_new ⊑ c_old`: weaker precondition, subset effects/clobbers, tighter stack/grades, `exact ⊑ approx` floats, wider OOM success region) emits a cryptographic `subsumption_blake3` edge enabling zero-trust implementation hot-swapping.
+2. **Region Ownership + POD-Only Handles + Second-Class Borrows:**
+   - Region-branded sorted interval ownership (`O(k)` reflective `checkFootprintDisjoint`), `split_at`/`join`, and second-class `let`/`inout`/`sink` borrows.
+   - **POD-only index-based store invariant:** Bump arenas and generational pools (`Handle<T, ρ>`) store strictly POD data addressed by typed integer indices/generations — **zero raw pointers stored in memory**, reducing every handle dereference to slice-bounds + region linearity.
+3. **Abstraction-Carrying Code (ACC) / Reflective Farkas LIA:**
+   - The untrusted compiler / AI agent emits per-block interval hints, ownership facts, decreasing loop variants, and Farkas LIA multipliers as **plain data** (zero tactics).
+   - A tiny reflective Lean checker (`checkFarkasCert` + `checkAccProg` + fixed bit-op bridge lemmas such as `and_mask_pow2_lt` and `u16_wrap_diff_bound`) discharges `EntryPre → ProgSafe` by `rfl` with **zero `omega` invocations at verification time** and emits structured 3-way AI repair diagnostics (`E_REFUTED`, `E_NOT_INDUCTIVE`, `E_CERT_INVALID_STEP`).
+4. **Omnisemantics + Unified Linear Typestate Tokens:**
+   - Finite-trace Omnisemantics (`omniExec` over observable `IoEvent` traces) universally quantifies over all admissible external device/host replies, restoring compositional forward simulation under nondeterministic I/O without coinductive ITrees.
+   - A single linear token conservation law governs both bare-metal VirtIO DMA descriptors (`Free → Avail → Used(id, len) → Free`, zero double-fetch) and general-purpose host I/O handles (`Closed → Open → PendingIO → Ready → Closed`, use-after-close refuted).
+5. **Rank-1 Generics + Content-Addressed Hash Dictionaries:**
+   - Rank-1 parametric modules (`Vec<T, ρ>`) above the waist in `Noble Core` take explicit POD layout dictionaries `(size, align, stride)` and elaborate to first-order `Noble SSA` via a single reusable proof (`elaborateCore_sound`).
+   - Compiled artifacts and proofs are cached in the CA store by `(core_hash, layout_hash, target)`, so repeated instantiations incur zero re-lowering and zero re-proving; explicit **OOM success-region** theorems mathematically refute vacuous `"always return Err(OOM)"` cheats.
+6. **Total `step(State, Event)` + Share-Nothing Linear Actors + Disjoint `par_for` + Narrowed Interaction-Net Bridge:**
+   - Long-lived services are structured as total, bounded `step(State, Event)` transitions preserving an inductive invariant across arbitrary finite event traces (no `Diverges` in core).
+   - Concurrency is strictly race-free by construction via **share-nothing linear-message actors** (ownership transfer on send, post-send sender mutation refuted, bounded mailbox conservation) and **disjoint `par_for`** (schedule-independent deterministic final memory).
+   - Non-series-parallel dataflow pipelines connect to `OnixResearch/inets` (`proofs/inets/InteractionNets.lean`) under Fable's narrowed **region-linear active-pair confluence** discipline: region-indexed linear agents with explicit read/write footprints and **zero implicit `DUP` on buffers**.
+
+### 5.3 4-Layer Content-Addressed Identity & Honest `T1`/`T2`/`T3` Verification Tiers
+
+Every artifact in the CA store is indexed across four decoupled cryptographic layers (`tools/noble-spec-dossier/dossier.mjs`):
+
+| Layer | Formula / Schema | Scope & Invariance |
+|---|---|---|
+| **1. `spec_id`** | `BLAKE3("noble-spec/v1", canon{pure_spec_ast, spec_sem_id})` | 100% target-, ISA-, and fabric-agnostic behavioral truth. Frozen via Spec Dossier before impl agents run. |
+| **2. `contract_id`** | `BLAKE3("noble-contract/v1", canon{spec_id, types, ownership, capabilities, sparse_grades, oom_success_region})` | Portable across ISAs/fabrics; absent/null optional grades are stripped (**sparse-grade invariance**). |
+| **3. `abi_id`** | `BLAKE3("noble-abi/v1", canon{contract_id, target, calling_conv, max_stack_bytes, allowed_clobbers})` | Target-specific calling convention, stack bound, and clobber mask (`x86_64`, `riscv64`, `fpga-rtl`, `wasm32`, `nvptx64`, `inet`). |
+| **4. `impl_cert`** | `{ abi_id, artifact_blake3, core_sem_id, target_sem_id, checker_id, verification_tier, residual_assumptions, isa_required }` | Concrete verified implementation binding with mandatory honest tier & residual-TCB assumption disclosure. |
+
+| Verification Tier | Target Fabric | Timing / Resource Grades | Residual TCB Disclosure |
+|---|---|---|---|
+| **`T1_NATIVE_BYTES`** | OoO CPUs (`x86_64`, `aarch64`); In-order CPUs & DSPs (`riscv64`, `rv32`, VLIW) | OoO: `max_steps` only (exact cycle-WCET forbidden); In-order: `exact_cycles_wcet` allowed | Hardware ISA silicon + cold-path boot/PCI shell outside verified `.text` |
+| **`T1_RTL_HARDWARE`** | FPGAs / hardware pipelines (AXI4-Stream, POD BRAM) | `exact_cycles_wcet`, initiation interval (`II`), `lut_budget`, `bram_bytes` | Synthesis / place-and-route toolchain under timing closure |
+| **`T2_PORTABLE_BYTECODE`** | WebAssembly 1.0 (`wasm32`) | `max_steps` | Host/browser WASM JIT compiler & VM runtime explicitly outside Lean TCB |
+| **`T3_ACCEL_IR`** | GPUs / TPUs / systolic accelerators (`PTX`, `SPIR-V`) | `max_steps`, `float_mode` (`exact` / `approx`) | Vendor backend compiler (`ptxas`/SPIR-V compiler) & driver outside Lean TCB |
+
+### 5.4 Dual-Spec Dossiers & Spec/Impl Separation of Duties (`tools/noble-spec-dossier/`)
+
+Because formal verification proves *implementation refines specification* rather than *specification matches human intent*, Noble enforces a fail-closed specification front gate before implementation agents run:
+- **Dual-Spec Equivalence & Minimal Distinguishing Examples:** Two independent AI-authored executable specs (`spec_A`, `spec_B`) are differentially tested across exhaustive boundary cases and seeded random sweeps; any discrepancy is automatically shrunk to a **minimal distinguishing concrete input `(input, out_A, out_B)`** for human adjudication (`E_REFUTED`).
+- **100% Mutation Kill-Rate Gate:** Deliberately broken mutants (`reject-all`, `accept-truncation`, `mutate-on-reject`, `always-return-oom`, `wrong-checksum-accept`) are executed against the spec; any surviving mutant fails closed with **`E_SPEC_MUTANT_SURVIVED`**.
+- **Human-Signable Spec Dossier & Freeze:** A canonical JSON + Markdown dossier (`dossier_blake3`) captures the hash-bound requirement, ordered decision table (`NeedMore` / `Invalid` / `TableFull` / `Accepted`), satisfiability witnesses, mutation kill rate, external oracle vectors, capability manifest, OOM success region, and `T1`/`T2`/`T3` assumption ledger. Once signed and frozen, `impl_agent` write attempts to `spec_id` or the dossier fail closed with **`E_SPEC_WRITE_FORBIDDEN`**.
+- **Structured 3-Way AI Repair Diagnostics (`noble-diag/v1`):** `E_REFUTED`, `E_NOT_INDUCTIVE`, `E_CERT_INVALID_STEP`, `E_SPEC_MUTANT_SURVIVED`, `E_SUBSUMPTION_VIOLATED`, and `E_SPEC_WRITE_FORBIDDEN`.
+
+### 5.5 Explicit Architectural Refusal List
+
+To keep the TCB small, predictable, and strictly linear in `nanoda_bin` (8 MB stack), Noble explicitly refuses:
+- **Tracing garbage collection** (language-wide — destroys bounded memory, region linearity, and deterministic timing).
+- **Async/await heap-allocated task runtimes** (language-wide — use total `step(State, Event)` + share-nothing linear actors).
+- **Shared-memory multithreading / lock-based data races** (language-wide — use linear-message actors and disjoint `par_for`).
+- **Coinductive Interaction Trees (ITrees)** in the core proof kernel (use finite-trace Omnisemantics + inductive `step` invariants).
+- **E-graphs / equality saturation inside `noble-pcc`** (untrusted optimizers may use e-graphs offline, but `noble-pcc` checks only tiny deterministic data witnesses / Farkas certificates).
+- **`bv_decide` / native axioms** in canonical PCC proofs (language-wide — strictly `["propext", "Classical.choice", "Quot.sound"]`).

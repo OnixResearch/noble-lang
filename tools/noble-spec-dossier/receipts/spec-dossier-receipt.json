@@ -1,0 +1,675 @@
+{
+  "schema": "noble-spec-dossier-receipt/v1",
+  "status": "PASS",
+  "runtime": "bun-1.3.10",
+  "elapsed_ms": 37,
+  "checks_passed": 7,
+  "checks_total": 7,
+  "checks": [
+    {
+      "name": "1. BLAKE3 Official Vectors (0B, 3B, 2048B) & Domain Separation",
+      "passed": true,
+      "empty": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "abc": "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+      "vec_2048": "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"
+    },
+    {
+      "name": "2. 4-Layer Identity + Sparse-Grade Invariance + Multi-Fabric Tiers (T1/T1_RTL/T2/T3) + Fail-Closed Timing/TCB Controls",
+      "passed": true,
+      "spec_id": "661af4c39ad92cf106b2cebd7c4038affc81747fe5b3341afd2d96fc9c84a3b0",
+      "contract_id": "3df4496334715a8172971960b756ee3d1a05d59ad5bd69029e7ab62650a02c6d",
+      "abi_count": 6,
+      "certs_verified": 5,
+      "negative_controls_passed": 2
+    },
+    {
+      "name": "3. Directional Subsumption Pass Edge & 6 Fail-Closed Rejections",
+      "passed": true,
+      "subsumption_blake3": "7f204122ed88c7068c68bc88b3da508a7e50152283192f54e75331faf5c8d2c1",
+      "checked_dimensions": 10,
+      "fail_closed_rejections": 6
+    },
+    {
+      "name": "4. Dual-Spec Differential Agreement (1,519 cases) & Minimal Distinguishing-Example Shrinking",
+      "passed": true,
+      "cases_checked": 1519,
+      "outcome_counts": {
+        "NeedMore": 148,
+        "Invalid": 173,
+        "Accepted": 1155,
+        "TableFull": 43
+      },
+      "agreement_blake3": "e4e835d1136e0a19fd7d46d152401527405214205d9e3eac5b3f804204823bfd",
+      "shrunk_size": "8199 -> 140"
+    },
+    {
+      "name": "5. Mutation Kill-Rate Harness (5/5 = 100% Killed + Weak-Spec E_SPEC_MUTANT_SURVIVED Control)",
+      "passed": true,
+      "killed_count": 5,
+      "total_mutants": 5,
+      "kill_rate": 1,
+      "weak_spec_rejected_code": "E_SPEC_MUTANT_SURVIVED"
+    },
+    {
+      "name": "6. Structured 3-Way AI Repair Diagnostics (All 6 Codes) & Spec/Impl Separation Guard",
+      "passed": true,
+      "diagnostic_codes": [
+        "E_REFUTED",
+        "E_NOT_INDUCTIVE",
+        "E_CERT_INVALID_STEP",
+        "E_SPEC_MUTANT_SURVIVED",
+        "E_SUBSUMPTION_VIOLATED",
+        "E_SPEC_WRITE_FORBIDDEN"
+      ]
+    },
+    {
+      "name": "7. Human-Signable Spec Dossier JSON & Markdown Rendering",
+      "passed": true,
+      "dossier_blake3": "8994c947caf9927b414d4bf398478f526e4b4daf394c8aeed637a84cea17573b",
+      "markdown_bytes": 5477
+    }
+  ],
+  "identity_layers": {
+    "spec_id": "661af4c39ad92cf106b2cebd7c4038affc81747fe5b3341afd2d96fc9c84a3b0",
+    "contract_id": "3df4496334715a8172971960b756ee3d1a05d59ad5bd69029e7ab62650a02c6d",
+    "sparse_grade_invariance_verified": true,
+    "abi_ids": {
+      "x86_64_sysv": "fefb3078706ffc2bfc6792c7f3058a41599184d4d453fbe3fbb5bb206b204396",
+      "riscv64_inorder": "6610ce40ec81cdd7d19f120bbbfff4d40426dd044ad9e1ae4c2c9e5875a6eab6",
+      "fpga_rtl_axi4stream": "81fe88cf013f7ed22bef11dc21ed28cd193f1654bb751472ff069a0bbbd7bed2",
+      "wasm32_unknown": "03e3cbb8e260e7ff7969cebd70ab2886460a7149e84d489f2b53df830a6084b7",
+      "nvptx64_cuda": "582983dd49cf377279da19327c7d93e3abef8bdf8a71c2d805673854975e180c",
+      "inet_region_linear": "da7cd59a2f8b61bae6e8980b29384c4385787db0461ece4ff0976ef251b2834a"
+    },
+    "impl_cert_blake3s": {
+      "x86_64_t1_native_bytes": "db3afa4dc15e7b15d674a2e6157f788c65d13c9aab391f292218f2008a80ec3f",
+      "riscv64_t1_native_bytes": "05d66f00788853d6ff956a40fd4b615960e671c49c7ae6835c52909cdcb41f79",
+      "fpga_t1_rtl_hardware": "839e358e6e1c49f2fdc1e62c174277ca0ff5ddac4130c6788d5941e1b27feb3b",
+      "wasm32_t2_portable_bytecode": "c0df08ba87dfde4f70c9cbcf86599f1562883e3b3632a3bd77c603802c82babe",
+      "nvptx64_t3_accel_ir": "4bc339175e9364302ba65612938601ecd3649df22164fe21fa79914f4f79c5c9"
+    }
+  },
+  "subsumption": {
+    "pass_subsumption_blake3": "7f204122ed88c7068c68bc88b3da508a7e50152283192f54e75331faf5c8d2c1",
+    "fail_closed_rejections_verified": [
+      "stack_exceeded",
+      "extra_capability",
+      "extra_clobber",
+      "narrower_oom_capacity",
+      "approx_replacing_exact",
+      "ooo_exact_cycles_claimed"
+    ]
+  },
+  "dual_spec": {
+    "agreement_cases_checked": 1519,
+    "outcome_counts": {
+      "NeedMore": 148,
+      "Invalid": 173,
+      "Accepted": 1155,
+      "TableFull": 43
+    },
+    "agreement_blake3": "e4e835d1136e0a19fd7d46d152401527405214205d9e3eac5b3f804204823bfd",
+    "divergent_minimal_counterexample": {
+      "input": {
+        "frame": [
+          78,
+          66,
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          158,
+          168
+        ],
+        "table": [
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          }
+        ]
+      },
+      "out_A": {
+        "mutated": false,
+        "outcome": "Invalid",
+        "table": [
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          }
+        ],
+        "tag": 2,
+        "value": 0
+      },
+      "out_B": {
+        "mutated": false,
+        "outcome": "Accepted",
+        "table": [
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          },
+          {
+            "key": [],
+            "occupied": false,
+            "val": 0
+          }
+        ],
+        "tag": 0,
+        "value": 0
+      },
+      "minimized_from_size": 8199,
+      "minimized_size": 140
+    }
+  },
+  "mutation_harness": {
+    "killed_count": 5,
+    "total_mutants": 5,
+    "kill_rate": 1,
+    "mutants": [
+      {
+        "id": "reject-all",
+        "killed": true,
+        "killed_by": {
+          "test_name": "valid_set_in_oom_success_region",
+          "violated_clause": "outcome_mismatch:Accepted_vs_Invalid",
+          "expected_outcome": "Accepted",
+          "mutant_outcome": "Invalid"
+        }
+      },
+      {
+        "id": "accept-truncation",
+        "killed": true,
+        "killed_by": {
+          "test_name": "truncated_header_need_more",
+          "violated_clause": "outcome_mismatch:NeedMore_vs_Accepted",
+          "expected_outcome": "NeedMore",
+          "mutant_outcome": "Accepted"
+        }
+      },
+      {
+        "id": "mutate-on-reject",
+        "killed": true,
+        "killed_by": {
+          "test_name": "truncated_header_need_more",
+          "violated_clause": "rejected_frame_state_invariance",
+          "expected_outcome": "NeedMore",
+          "mutant_outcome": "NeedMore"
+        }
+      },
+      {
+        "id": "always-return-oom",
+        "killed": true,
+        "killed_by": {
+          "test_name": "valid_set_in_oom_success_region",
+          "violated_clause": "oom_success_region_violated",
+          "expected_outcome": "Accepted",
+          "mutant_outcome": "TableFull"
+        }
+      },
+      {
+        "id": "wrong-checksum-accept",
+        "killed": true,
+        "killed_by": {
+          "test_name": "bad_checksum_invalid",
+          "violated_clause": "outcome_mismatch:Invalid_vs_Accepted",
+          "expected_outcome": "Invalid",
+          "mutant_outcome": "Accepted"
+        }
+      }
+    ],
+    "weak_spec_fail_closed_code": "E_SPEC_MUTANT_SURVIVED"
+  },
+  "diagnostics_schema": {
+    "schema": "noble-diag/v1",
+    "codes_verified": [
+      "E_REFUTED",
+      "E_NOT_INDUCTIVE",
+      "E_CERT_INVALID_STEP",
+      "E_SPEC_MUTANT_SURVIVED",
+      "E_SUBSUMPTION_VIOLATED",
+      "E_SPEC_WRITE_FORBIDDEN"
+    ]
+  },
+  "signed_dossier": {
+    "assumption_ledger": [
+      {
+        "abi_id": "fefb3078706ffc2bfc6792c7f3058a41599184d4d453fbe3fbb5bb206b204396",
+        "canonical_tier": "T1_NATIVE_BYTES",
+        "checker_id": "lean-4.35.0+nanoda_bin+leanchecker-paranoid",
+        "isa_required": [
+          "avx512bw",
+          "bmi1",
+          "bmi2",
+          "x86_64"
+        ],
+        "residual_assumptions": [
+          "AMD/Intel x86_64 silicon matches Lean X86_64MemSem; cold-path boot shell outside verified .text."
+        ],
+        "target_sem_id": "noble-x86_64-sem/v1",
+        "verification_tier": "T1_NATIVE_BYTES"
+      },
+      {
+        "abi_id": "6610ce40ec81cdd7d19f120bbbfff4d40426dd044ad9e1ae4c2c9e5875a6eab6",
+        "canonical_tier": "T1_NATIVE_BYTES",
+        "checker_id": "lean-4.35.0+nanoda_bin+leanchecker-paranoid",
+        "isa_required": [
+          "rv64im"
+        ],
+        "residual_assumptions": [
+          "Deterministic in-order RV64IM core pipeline timing model matches RTL silicon."
+        ],
+        "target_sem_id": "noble-riscv64-inorder-sem/v1",
+        "verification_tier": "T1_NATIVE_BYTES"
+      },
+      {
+        "abi_id": "81fe88cf013f7ed22bef11dc21ed28cd193f1654bb751472ff069a0bbbd7bed2",
+        "canonical_tier": "T1_RTL_HARDWARE",
+        "checker_id": "lean-4.35.0+nanoda_bin+leanchecker-paranoid",
+        "isa_required": [
+          "fpga-axi4-stream",
+          "pod-bram"
+        ],
+        "residual_assumptions": [
+          "FPGA synthesis & place-and-route preserves RTL cycle semantics under timing closure."
+        ],
+        "target_sem_id": "noble-rtl-pipeline-sem/v1",
+        "verification_tier": "T1_RTL_HARDWARE"
+      },
+      {
+        "abi_id": "03e3cbb8e260e7ff7969cebd70ab2886460a7149e84d489f2b53df830a6084b7",
+        "canonical_tier": "T2_PORTABLE_BYTECODE",
+        "checker_id": "lean-4.35.0+nanoda_bin+leanchecker-paranoid",
+        "isa_required": [
+          "wasm32-1.0"
+        ],
+        "residual_assumptions": [
+          "Browser / Bun WebAssembly JIT compiler and VM runtime are outside the Lean 4.35 TCB."
+        ],
+        "target_sem_id": "noble-wasm32-t2-sem/v1",
+        "verification_tier": "T2_PORTABLE_BYTECODE"
+      },
+      {
+        "abi_id": "582983dd49cf377279da19327c7d93e3abef8bdf8a71c2d805673854975e180c",
+        "canonical_tier": "T3_ACCEL_IR",
+        "checker_id": "lean-4.35.0+nanoda_bin+leanchecker-paranoid",
+        "isa_required": [
+          "ptx-8.0",
+          "sm_90"
+        ],
+        "residual_assumptions": [
+          "Vendor PTX backend compiler (ptxas) and GPU driver/runtime are outside the Lean 4.35 TCB."
+        ],
+        "target_sem_id": "noble-ptx-t3-sem/v1",
+        "verification_tier": "T3_ACCEL_IR"
+      }
+    ],
+    "capability_manifest": [
+      "mem.region.ro",
+      "mem.region.rw"
+    ],
+    "decision_table": [
+      {
+        "condition": "frame.len < 14",
+        "outcome": "NeedMore",
+        "precedence": 1,
+        "state_mutation": "None (bit-for-bit identical)",
+        "tag": 1
+      },
+      {
+        "condition": "magic != 0x4E42 || op !in {1,2,3} || key_len !in 1..16",
+        "outcome": "Invalid",
+        "precedence": 2,
+        "state_mutation": "None (bit-for-bit identical)",
+        "tag": 2
+      },
+      {
+        "condition": "frame.len < 14 + key_len",
+        "outcome": "NeedMore",
+        "precedence": 3,
+        "state_mutation": "None (bit-for-bit identical)",
+        "tag": 1
+      },
+      {
+        "condition": "checksum != folded_sum_u16be(header[0..12), key_bytes)",
+        "outcome": "Invalid",
+        "precedence": 4,
+        "state_mutation": "None (bit-for-bit identical)",
+        "tag": 2
+      },
+      {
+        "condition": "op == SET && key absent && occupied == cap (8)",
+        "outcome": "TableFull",
+        "precedence": 5,
+        "state_mutation": "None (bit-for-bit identical)",
+        "tag": 3
+      },
+      {
+        "condition": "GET | DEL | SET (existing key or occupied < cap)",
+        "outcome": "Accepted",
+        "precedence": 6,
+        "state_mutation": "In-place POD slot update (SET/DEL) or read-only (GET)",
+        "tag": 0
+      }
+    ],
+    "dual_spec_agreement": {
+      "agreed": true,
+      "agreement_blake3": "e4e835d1136e0a19fd7d46d152401527405214205d9e3eac5b3f804204823bfd",
+      "cases_checked": 1519,
+      "exhaustive_cases": 19,
+      "outcome_counts": {
+        "Accepted": 1155,
+        "Invalid": 173,
+        "NeedMore": 148,
+        "TableFull": 43
+      },
+      "random_cases": 1500
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "fefb3078706ffc2bfc6792c7f3058a41599184d4d453fbe3fbb5bb206b204396",
+          "calling_conv": "sysv64",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 128,
+          "target": "x86_64-linux-sysv"
+        },
+        {
+          "abi_id": "6610ce40ec81cdd7d19f120bbbfff4d40426dd044ad9e1ae4c2c9e5875a6eab6",
+          "calling_conv": "lp64",
+          "fabric": "inorder_cpu_dsp",
+          "max_stack_bytes": 96,
+          "target": "riscv64-lp64-inorder"
+        },
+        {
+          "abi_id": "81fe88cf013f7ed22bef11dc21ed28cd193f1654bb751472ff069a0bbbd7bed2",
+          "calling_conv": "axi4-stream-pod",
+          "fabric": "fpga_rtl",
+          "max_stack_bytes": 0,
+          "target": "fpga-rtl-axi4stream"
+        },
+        {
+          "abi_id": "03e3cbb8e260e7ff7969cebd70ab2886460a7149e84d489f2b53df830a6084b7",
+          "calling_conv": "wasm32-linear-mem",
+          "fabric": "portable_bytecode",
+          "max_stack_bytes": 64,
+          "target": "wasm32-unknown"
+        },
+        {
+          "abi_id": "582983dd49cf377279da19327c7d93e3abef8bdf8a71c2d805673854975e180c",
+          "calling_conv": "ptx-device-par-for",
+          "fabric": "accelerator_ir",
+          "max_stack_bytes": 64,
+          "target": "nvptx64-cuda"
+        },
+        {
+          "abi_id": "da7cd59a2f8b61bae6e8980b29384c4385787db0461ece4ff0976ef251b2834a",
+          "calling_conv": "active-pair-linear-port",
+          "fabric": "dataflow_inet",
+          "max_stack_bytes": 0,
+          "target": "inet-region-linear"
+        }
+      ],
+      "contract_id": "3df4496334715a8172971960b756ee3d1a05d59ad5bd69029e7ab62650a02c6d",
+      "spec_id": "661af4c39ad92cf106b2cebd7c4038affc81747fe5b3341afd2d96fc9c84a3b0",
+      "spec_sem_id": "noble-spec-sem/v1:total-step-transition"
+    },
+    "mutation_kill_summary": {
+      "kill_rate": 1,
+      "killed_count": 5,
+      "results": [
+        {
+          "description": "Vacuously rejects every frame as Invalid without touching state",
+          "id": "reject-all",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "Accepted",
+            "mutant_outcome": "Invalid",
+            "test_name": "valid_set_in_oom_success_region",
+            "violated_clause": "outcome_mismatch:Accepted_vs_Invalid"
+          }
+        },
+        {
+          "description": "Accepts truncated frames instead of returning NeedMore",
+          "id": "accept-truncation",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "NeedMore",
+            "mutant_outcome": "Accepted",
+            "test_name": "truncated_header_need_more",
+            "violated_clause": "outcome_mismatch:NeedMore_vs_Accepted"
+          }
+        },
+        {
+          "description": "Corrupts slot 0 in table before returning Invalid/TableFull (violates rejected-frame invariance)",
+          "id": "mutate-on-reject",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "NeedMore",
+            "mutant_outcome": "NeedMore",
+            "test_name": "truncated_header_need_more",
+            "violated_clause": "rejected_frame_state_invariance"
+          }
+        },
+        {
+          "description": "Always returns TableFull/OOM even inside the guaranteed OOM success region",
+          "id": "always-return-oom",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "Accepted",
+            "mutant_outcome": "TableFull",
+            "test_name": "valid_set_in_oom_success_region",
+            "violated_clause": "oom_success_region_violated"
+          }
+        },
+        {
+          "description": "Ignores bad wire checksum and processes corrupted frames as Accepted",
+          "id": "wrong-checksum-accept",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "Invalid",
+            "mutant_outcome": "Accepted",
+            "test_name": "bad_checksum_invalid",
+            "violated_clause": "outcome_mismatch:Invalid_vs_Accepted"
+          }
+        }
+      ],
+      "total_mutants": 5
+    },
+    "oom_success_region": {
+      "max_entry_bytes": 32,
+      "min_free_arena_bytes": 256,
+      "min_guaranteed_capacity": 8,
+      "required_ok_predicate": "valid_set_frame && occupied_slots < 8 => outcome == Accepted"
+    },
+    "oracle_vectors": [
+      {
+        "expected_outcome": "Accepted",
+        "expected_value": 1,
+        "frame_hex": "4e420202000000000000002a44606b31",
+        "name": "vec_set_k1_42",
+        "vector_blake3": "03282160c8ae5bb4e7d8083536618704d26583a787f342d6353bd62afdc30638"
+      },
+      {
+        "expected_outcome": "NeedMore",
+        "expected_value": 0,
+        "frame_hex": "4e42020200000000",
+        "name": "vec_need_more_truncated_header",
+        "vector_blake3": "e85360f2b7a976bc16529991ae9c1ef7a06622cea7e599bfafbe2875fb672446"
+      },
+      {
+        "expected_outcome": "Invalid",
+        "expected_value": 0,
+        "frame_hex": "4e420202000000000000002a449f6b31",
+        "name": "vec_invalid_bad_checksum",
+        "vector_blake3": "01aa7104f8ca72203440d4d76096a872c293f98f3bce43d2f3eb4b812eab430c"
+      },
+      {
+        "expected_outcome": "TableFull",
+        "expected_value": 0,
+        "frame_hex": "4e4202030000000000000007ca4e6e6577",
+        "name": "vec_table_full_preserved_state",
+        "vector_blake3": "9c31ac7d9cd800a9cad261750326f41a613a30900543dfea1828e78072f1573d"
+      }
+    ],
+    "pod_store_invariant": "All KV slots store strictly POD fixed-width key bytes + u64 value + occupied flag addressed by integer slot index `0..cap-1` (zero raw pointers stored in memory).",
+    "requirement_blake3": "ba4de14f20f3c171afddd7edc56b1a2d6302c139576fa1bc4ab5711e88e9f6ae",
+    "requirement_id": "REQ-NSSA2-KV-WIRE-001",
+    "requirement_text": "Decode a big-endian packed binary KV wire frame (magic=0x4E42, op in {GET,SET,DEL}, 1<=key_len<=16, u64be val, u16be folded checksum) and execute a total bounded transition on a fixed-capacity POD-only open-addressed KV table (cap=8), distinguishing NeedMore, Invalid, TableFull, and Accepted with strict rejected-frame bit-for-bit state invariance and guaranteed SET success whenever occupied < 8.",
+    "reviewer_signoff": {
+      "frozen_spec_id": "661af4c39ad92cf106b2cebd7c4038affc81747fe5b3341afd2d96fc9c84a3b0",
+      "separation_enforced": true,
+      "signed_by": "noble-spec-dossier-verifier"
+    },
+    "satisfiability_witnesses": [
+      {
+        "name": "valid_set_in_empty_table",
+        "outcome": "Accepted",
+        "summary": "SET \"k1\"=42 on empty table succeeds with tag=0, ret=1."
+      },
+      {
+        "name": "truncated_8b_header",
+        "outcome": "NeedMore",
+        "summary": "8-byte prefix returns tag=1 with unchanged table."
+      },
+      {
+        "name": "corrupted_checksum",
+        "outcome": "Invalid",
+        "summary": "Flipped checksum byte returns tag=2 with unchanged table."
+      },
+      {
+        "name": "set_new_key_on_8of8_table",
+        "outcome": "TableFull",
+        "summary": "SET new key on 8/8 occupied table returns tag=3 with unchanged table."
+      }
+    ],
+    "schema": "noble-spec-dossier/v1",
+    "title": "Noble Bounded Wire/KV Frame Transition (`kv_wire_tx_step`)",
+    "dossier_blake3": "8994c947caf9927b414d4bf398478f526e4b4daf394c8aeed637a84cea17573b"
+  },
+  "rendered_markdown_preview_lines": [
+    "# Noble Spec Dossier — Noble Bounded Wire/KV Frame Transition (`kv_wire_tx_step`)",
+    "",
+    "- **Dossier BLAKE3:** `8994c947caf9927b414d4bf398478f526e4b4daf394c8aeed637a84cea17573b`",
+    "- **Status:** FROZEN (`spec_id` immutable — `E_SPEC_WRITE_FORBIDDEN` active for `impl_agent`)",
+    "- **Requirement ID:** `REQ-NSSA2-KV-WIRE-001` (`ba4de14f20f3c171…`)",
+    "- **Layer 1 `spec_id`:** `661af4c39ad92cf106b2cebd7c4038affc81747fe5b3341afd2d96fc9c84a3b0`",
+    "- **Layer 2 `contract_id`:** `3df4496334715a8172971960b756ee3d1a05d59ad5bd69029e7ab62650a02c6d`",
+    "",
+    "## 1. Hash-Bound Requirement",
+    "",
+    "> Decode a big-endian packed binary KV wire frame (magic=0x4E42, op in {GET,SET,DEL}, 1<=key_len<=16, u64be val, u16be folded checksum) and execute a total bounded transition on a fixed-capacity POD-only open-addressed KV table (cap=8), distinguishing NeedMore, Invalid, TableFull, and Accepted with strict rejected-frame bit-for-bit state invariance and guaranteed SET success whenever occupied < 8.",
+    "",
+    "## 2. Ordered Decision Table",
+    ""
+  ]
+}
