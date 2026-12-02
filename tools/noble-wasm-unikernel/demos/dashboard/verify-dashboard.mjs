@@ -163,8 +163,10 @@ async function main() {
     hw54_cold_boot_ms: BARE_METAL_SCORECARD.coldBootToReadyMs,
     hw54_elf_bytes: BARE_METAL_SCORECARD.elfBytes,
   });
+  const firstPtS = (NSSA15_SCALING_POINTS[0].nanoda8mbMs / 1000).toFixed(2);
+  const lastPtS = (NSSA15_SCALING_POINTS[NSSA15_SCALING_POINTS.length - 1].nanoda8mbMs / 1000).toFixed(2);
   console.log(
-    `[PASS 2/6] Real repo receipt parity verified (512B->64KB: 8.99s->17.27s, ~${NSSA15_SCALING_SUMMARY.slope512bTo64kbMsPerKb} ms/KB)`,
+    `[PASS 2/6] Real repo receipt parity verified (512B->64KB: ${firstPtS}s->${lastPtS}s, ~${NSSA15_SCALING_SUMMARY.slope512bTo64kbMsPerKb} ms/KB)`,
   );
 
   // -------------------------------------------------------------------------
@@ -390,8 +392,14 @@ async function main() {
   const throughputSvg = renderThroughputCompareSvg(u.tcpPingReqPerSec);
   assert(scalingSvg.startsWith('<svg ') && scalingSvg.endsWith('</svg>'), 'Invalid scaling SVG');
   assert(throughputSvg.startsWith('<svg ') && throughputSvg.endsWith('</svg>'), 'Invalid throughput SVG');
-  assert(scalingSvg.includes('8.99s') && scalingSvg.includes('17.27s'), 'Scaling SVG missing endpoint labels');
-  assert(scalingSvg.includes('130.7 ms / KB'), 'Scaling SVG missing linear slope callout');
+  assert(
+    scalingSvg.includes(`${firstPtS}s`) && scalingSvg.includes(`${lastPtS}s`),
+    `Scaling SVG missing endpoint labels (${firstPtS}s / ${lastPtS}s)`,
+  );
+  assert(
+    scalingSvg.includes(`${NSSA15_SCALING_SUMMARY.slope512bTo64kbMsPerKb} ms / KB`),
+    `Scaling SVG missing linear slope callout (${NSSA15_SCALING_SUMMARY.slope512bTo64kbMsPerKb} ms / KB)`,
+  );
   assert(!externalUrlRegex.test(scalingSvg) && !externalUrlRegex.test(throughputSvg), 'External URL found in SVG');
 
   checks.push({

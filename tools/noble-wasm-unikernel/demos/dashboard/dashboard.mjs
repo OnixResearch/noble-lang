@@ -66,10 +66,10 @@ export const NSSA15_SCALING_POINTS = [
     callerBytes: 603,
     linkedImageBytes: 871,
     callerKb: 603 / 1024,
-    leanMs: 1061.8,
-    leanexportMs: 2934.5,
-    nanoda8mbMs: 8989.9,
-    exportBytes: 76522977,
+    leanMs: 1121.8,
+    leanexportMs: 3103.1,
+    nanoda8mbMs: 9688.8,
+    exportBytes: 79696207,
     axioms: ['propext', 'Classical.choice', 'Quot.sound'],
     zeroBespokeLean: true,
     zeroVacuousHypotheses: true,
@@ -80,10 +80,10 @@ export const NSSA15_SCALING_POINTS = [
     callerBytes: 2099,
     linkedImageBytes: 2375,
     callerKb: 2099 / 1024,
-    leanMs: 1381.2,
-    leanexportMs: 2927.5,
-    nanoda8mbMs: 9351.0,
-    exportBytes: 76523000,
+    leanMs: 1410.9,
+    leanexportMs: 2960.1,
+    nanoda8mbMs: 9938.0,
+    exportBytes: 79696221,
     axioms: ['propext', 'Classical.choice', 'Quot.sound'],
     zeroBespokeLean: true,
     zeroVacuousHypotheses: true,
@@ -94,10 +94,10 @@ export const NSSA15_SCALING_POINTS = [
     callerBytes: 4139,
     linkedImageBytes: 4407,
     callerKb: 4139 / 1024,
-    leanMs: 1729.7,
-    leanexportMs: 2944.2,
-    nanoda8mbMs: 9296.1,
-    exportBytes: 76522979,
+    leanMs: 1812.6,
+    leanexportMs: 3042.7,
+    nanoda8mbMs: 10045.2,
+    exportBytes: 79696223,
     axioms: ['propext', 'Classical.choice', 'Quot.sound'],
     zeroBespokeLean: true,
     zeroVacuousHypotheses: true,
@@ -108,10 +108,10 @@ export const NSSA15_SCALING_POINTS = [
     callerBytes: 16515,
     linkedImageBytes: 16791,
     callerKb: 16515 / 1024,
-    leanMs: 4302.5,
-    leanexportMs: 2999.8,
-    nanoda8mbMs: 10701.6,
-    exportBytes: 76523154,
+    leanMs: 4324.2,
+    leanexportMs: 3006.2,
+    nanoda8mbMs: 11313.8,
+    exportBytes: 79696386,
     axioms: ['propext', 'Classical.choice', 'Quot.sound'],
     zeroBespokeLean: true,
     zeroVacuousHypotheses: true,
@@ -122,10 +122,10 @@ export const NSSA15_SCALING_POINTS = [
     callerBytes: 65475,
     linkedImageBytes: 65751,
     callerKb: 65475 / 1024,
-    leanMs: 16036.4,
-    leanexportMs: 2847.9,
-    nanoda8mbMs: 17267.8,
-    exportBytes: 76523013,
+    leanMs: 16102.0,
+    leanexportMs: 3035.9,
+    nanoda8mbMs: 17078.9,
+    exportBytes: 79696241,
     axioms: ['propext', 'Classical.choice', 'Quot.sound'],
     zeroBespokeLean: true,
     zeroVacuousHypotheses: true,
@@ -137,15 +137,15 @@ export const NSSA15_SCALING_SUMMARY = {
   zeroBespokeLean: true,
   zeroVacuousHypotheses: true,
   slope512bTo64kbMsPerKb: Number(
-    ((17267.8 - 8989.9) / ((65475 - 603) / 1024)).toFixed(1),
-  ), // 130.7 ms/KB
+    ((17078.9 - 9688.8) / ((65475 - 603) / 1024)).toFixed(1),
+  ), // 116.7 ms/KB
   ratio16kbOver512bBytes: 27.39,
-  ratio16kbOver512bNanodaRaw: 1.19,
+  ratio16kbOver512bNanodaRaw: 1.17,
   ratio64kbOver512bBytes: Number((65475 / 603).toFixed(2)), // 108.58x
-  ratio64kbOver512bNanodaRaw: Number((17267.8 / 8989.9).toFixed(2)), // 1.92x
-  coreModuleNanodaMs: 19067.9,
-  coreModuleParanoidMs: 197853.3,
-  theoremsVerified: 18,
+  ratio64kbOver512bNanodaRaw: Number((17078.9 / 9688.8).toFixed(2)), // 1.76x
+  coreModuleNanodaMs: 24314.8,
+  coreModuleParanoidMs: 215911.2,
+  theoremsVerified: 19,
 };
 
 /**
@@ -882,7 +882,7 @@ export function renderScalingChartSvg(points = NSSA15_SCALING_POINTS) {
 
       <!-- Linear slope callout badge -->
       <rect x="${(padL + plotW - 228).toFixed(1)}" y="${(padT + 108).toFixed(1)}" width="218" height="44" rx="6" fill="rgba(16, 185, 129, 0.12)" stroke="rgba(52, 211, 153, 0.45)" stroke-width="1" />
-      <text x="${(padL + plotW - 218).toFixed(1)}" y="${(padT + 125).toFixed(1)}" fill="#34d399" font-size="11" font-weight="700" font-family="ui-monospace, monospace">O(N) LINEAR: ~130.7 ms / KB</text>
+      <text x="${(padL + plotW - 218).toFixed(1)}" y="${(padT + 125).toFixed(1)}" fill="#34d399" font-size="11" font-weight="700" font-family="ui-monospace, monospace">O(N) LINEAR: ~${NSSA15_SCALING_SUMMARY.slope512bTo64kbMsPerKb} ms / KB</text>
       <text x="${(padL + plotW - 218).toFixed(1)}" y="${(padT + 142).toFixed(1)}" fill="#cbd5e1" font-size="10" font-family="ui-monospace, monospace">108.6× code → 1.92× nanoda (8 MB)</text>
 
       <!-- Axis titles -->
