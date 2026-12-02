@@ -56,7 +56,7 @@ const LEAN_BIN =
   '/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean';
 
 const PINNED_CALL_LINK_SEMANTICS_BLAKE3 =
-  '971a85b53a2bb81ae11a7545768ff88d63c3ff6ec91f99faa02c003acadaf6f4';
+  '383eb4007143023a1098b98dc96569ea3dde4238f37d9cf3c19ae1a1fb64f1b8';
 
 const PROOF_DIR = path.join(REPO_ROOT, 'verification', 'gpu-lower', 'proofs');
 const RECEIPT_PATH = path.join(

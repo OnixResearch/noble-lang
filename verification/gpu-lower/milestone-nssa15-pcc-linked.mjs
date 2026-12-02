@@ -52,7 +52,7 @@ const LEAN_BIN =
   '/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean';
 
 const PINNED_CALL_LINK_SEMANTICS_BLAKE3 =
-  '971a85b53a2bb81ae11a7545768ff88d63c3ff6ec91f99faa02c003acadaf6f4';
+  '383eb4007143023a1098b98dc96569ea3dde4238f37d9cf3c19ae1a1fb64f1b8';
 const PERMITTED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 
 const KERNELS_DIR = path.join(REPO_ROOT, 'kernels', 'nssa1');
@@ -633,6 +633,7 @@ function main() {
   assert.equal(kvVer.json.trust_model, 'lean4.35+nanoda-8MB+leanchecker-paranoid');
   assert.equal(kvVer.json.semantics_blake3, PINNED_CALL_LINK_SEMANTICS_BLAKE3);
   assert.equal(kvVer.json.inclusive_resource_verified, true);
+  assert.equal(kvVer.json.entry_pre_nonvacuous_verified, true);
   assert.equal(kvVer.json.depth, 2);
   for (const ax of kvVer.json.axioms) assert.ok(PERMITTED_AXIOMS.has(ax), `kv_lookup_caller forbidden axiom: ${ax}`);
   assert.equal(kvVer.json.independent_kernel_recheck.nanoda_passed, true);
@@ -661,6 +662,7 @@ function main() {
   assert.equal(netVer.json.trust_model, 'lean4.35+nanoda-8MB+leanchecker-paranoid');
   assert.equal(netVer.json.semantics_blake3, PINNED_CALL_LINK_SEMANTICS_BLAKE3);
   assert.equal(netVer.json.inclusive_resource_verified, true);
+  assert.equal(netVer.json.entry_pre_nonvacuous_verified, true);
   assert.ok(netVer.json.caller_len >= 2048, 'net_hdr_validate_2kb caller must be >= 2 KB');
   assert.equal(netVer.json.depth, 2);
   for (const ax of netVer.json.axioms) assert.ok(PERMITTED_AXIOMS.has(ax), `net_hdr_validate_2kb forbidden axiom: ${ax}`);
@@ -692,6 +694,7 @@ function main() {
   assert.equal(midVer.json.trust_model, 'lean4.35+nanoda-8MB+leanchecker-paranoid');
   assert.equal(midVer.json.semantics_blake3, PINNED_CALL_LINK_SEMANTICS_BLAKE3);
   assert.equal(midVer.json.inclusive_resource_verified, true);
+  assert.equal(midVer.json.entry_pre_nonvacuous_verified, true);
   assert.equal(midVer.json.depth, 2);
   assert.equal(midVer.json.registered_in_store, true);
   for (const ax of midVer.json.axioms) assert.ok(PERMITTED_AXIOMS.has(ax), `depth2_mid forbidden axiom: ${ax}`);
@@ -720,7 +723,8 @@ function main() {
   assert.equal(topVer.json.verified, true);
   assert.equal(topVer.json.trust_model, 'lean4.35+nanoda-8MB+leanchecker-paranoid');
   assert.equal(topVer.json.semantics_blake3, PINNED_CALL_LINK_SEMANTICS_BLAKE3);
-  assert.equal(topVer.json.inclusive_resource_verified, false);
+  assert.equal(topVer.json.inclusive_resource_verified, true);
+  assert.equal(topVer.json.entry_pre_nonvacuous_verified, true);
   assert.equal(topVer.json.depth, 3);
   for (const ax of topVer.json.axioms) assert.ok(PERMITTED_AXIOMS.has(ax), `depth3_top forbidden axiom: ${ax}`);
   assert.equal(
