@@ -1,0 +1,235 @@
+{
+  "schema_version": "noble-core-hourglass-receipt/v1",
+  "generated_at_utc": "2026-12-02T01:50:52.238Z",
+  "verification_tier": "T2_WASM_BYTECODE",
+  "honest_tcb_disclosure": {
+    "tier": "T2_WASM_BYTECODE",
+    "core_to_ssa_verified_by_lean": true,
+    "wasm_1_0_bytecode_verified_by_lean": true,
+    "host_wasm_jit_outside_lean_tcb": true,
+    "note": "Lean 4.35 + nanoda_bin (8 MB stack) + leanchecker-paranoid --fresh certify Core->SSA elaboration and exact WASM 1.0 bytecode semantics; the browser/Bun WASM JIT remains outside the Lean TCB."
+  },
+  "toolchain": {
+    "lean_bin_dir": "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin",
+    "bun_bin": "/nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun",
+    "clang_used": false,
+    "wasm_ld_used": false,
+    "zero_npm_deps": true
+  },
+  "canonical_identities": {
+    "vec_push_status": {
+      "core_blake3": "5f550aabd15582ebad7ba9d938813dd8e73abe4b212f3a2bcc132ef8439fce82",
+      "spec_id": "072f5a74a96332e0f55857465e809a5f3118b903fc2c7647f1e2f564c5316655",
+      "contract_id": "83a66391f5fd0535b1d786d60e55cde50c77985aa3908b11c718dec8ff6e2d7b",
+      "alpha_rename_invariant": true
+    },
+    "frame_step_status": {
+      "core_blake3": "6d4a5fa9c9b0c26f08db3dd8c9c8a30c06ed8b56b345d61c82e9bfb98aa0a622",
+      "spec_id": "9050b88bca06a3848ff6df4d019c3ad689a8bd17910c43d95743640e92708b8b",
+      "contract_id": "ab4419d9e7647a226e4c0e3bf4169a43812ce677a44e0c2aaf97135adaac495d"
+    },
+    "bounded_for_mix": {
+      "core_blake3": "06f9d6d446e9c6ab3fc15303817d4a643008f94aeab3a96fd8a301370a585098",
+      "spec_id": "4f4bf06be7bc676b13103ed595bc9cb3949fb3d6e220e913c21b78d397166514",
+      "contract_id": "7bc052eda2934dd2ce74dc2480f8758935203ee7436b68670a611885f4f6abaa"
+    }
+  },
+  "ca_store_caching": {
+    "cold_misses": 3,
+    "warm_hits": 4,
+    "alpha_renamed_cache_hit": true,
+    "re_lowerings_on_warm_pass": 0,
+    "re_provings_on_warm_pass": 0,
+    "vec_u32_ca_key": "84beea13a0d5ab66cdf1641520f34e5079ff3ac873845dbc46c20a45a06921f5",
+    "vec_u64_ca_key": "d1b0848092736a9228b4c89ea45eede0493c587fbaf88365180f9af94f2d3de7",
+    "vec_kv_entry_ca_key": "30b8ac83551464078efe552c85dae92daad314f5c6edac43549fb6bb32bc0a04"
+  },
+  "live_bun_wasm_execution": {
+    "total_differential_checks": 3500,
+    "total_mismatches": 0,
+    "oom_success_region_checks": 544,
+    "stale_handle_rejection_checks": 601,
+    "rejected_frame_invariance_checks": 750,
+    "vec_instantiations": {
+      "u32": {
+        "elem_size_bytes": 4,
+        "elem_align_bytes": 4,
+        "layout_hash": "c43092b7551e96e20333a783565c9eb61ed394d1e89865a5272095d4c64723ee",
+        "status_body_bytes": 27,
+        "bundle_wasm_bytes": 219,
+        "bundle_wasm_blake3": "958afd291f9ed5f824f5476a0542fb5697eb138247eb3f660d16e71f327c3ded",
+        "live_bun_diff_checks": 700,
+        "mismatches": 0,
+        "verification_tier": "T2_WASM_BYTECODE"
+      },
+      "u64": {
+        "elem_size_bytes": 8,
+        "elem_align_bytes": 8,
+        "layout_hash": "daf335dad07fc5804efc080b9a2d5f3b1f928fd007fe314f8609e905ca788378",
+        "status_body_bytes": 27,
+        "bundle_wasm_bytes": 219,
+        "bundle_wasm_blake3": "1bc883309d5810a989b498d9e4bfc02e74f0c6592bd255a69045e8a3bfe28bd9",
+        "live_bun_diff_checks": 700,
+        "mismatches": 0,
+        "verification_tier": "T2_WASM_BYTECODE"
+      },
+      "KvEntry": {
+        "elem_size_bytes": 16,
+        "elem_align_bytes": 8,
+        "layout_hash": "56d9de72f5edd64702f94e51748e7893d0d23476b45c23f7b1351062f2b1df2e",
+        "status_body_bytes": 27,
+        "bundle_wasm_bytes": 257,
+        "bundle_wasm_blake3": "a8c400d3dbbbf23cf2c9ce4a2dfe5a020000f4ac152f1e630e10c54d15a6cd72",
+        "live_bun_diff_checks": 700,
+        "mismatches": 0,
+        "verification_tier": "T2_WASM_BYTECODE"
+      }
+    },
+    "process_frame_step": {
+      "bundle_wasm_bytes": 358,
+      "bundle_wasm_blake3": "e422727ba08c8a5cae19040dea4e3834c8ad5c75e8afb1809afa04fb88b8e4ea",
+      "live_bun_diff_checks": 1000,
+      "mismatches": 0,
+      "status_distribution": {
+        "accepted": 250,
+        "need_more": 250,
+        "invalid": 500
+      },
+      "rejected_frame_invariance_verified": true,
+      "verification_tier": "T2_WASM_BYTECODE"
+    },
+    "bounded_for_mix": {
+      "body_bytes": 27,
+      "wasm_bytes": 75,
+      "wasm_blake3": "5df6a7a07b3502437d93c2528eee0ba9d477c2d7d4a2a8b3ec8380c0b7c5db34",
+      "live_bun_diff_checks": 400,
+      "mismatches": 0,
+      "verification_tier": "T2_WASM_BYTECODE"
+    }
+  },
+  "lean_wasm_byte_crosscheck": {
+    "functions_matched": 13,
+    "total_functions": 13,
+    "exact_byte_for_byte_match": true
+  },
+  "negative_controls": {
+    "passed": 8,
+    "total": 8,
+    "cases": [
+      {
+        "name": "non_pod_struct_field",
+        "expected_code": "E_CORE_NON_POD_FIELD",
+        "actual_code": "E_CORE_NON_POD_FIELD",
+        "category": "CORE_ELAB_ERROR",
+        "passed": true
+      },
+      {
+        "name": "unbounded_while_loop",
+        "expected_code": "E_CORE_UNBOUNDED_LOOP",
+        "actual_code": "E_CORE_UNBOUNDED_LOOP",
+        "category": "CORE_ELAB_ERROR",
+        "passed": true
+      },
+      {
+        "name": "aliased_inout_borrow",
+        "expected_code": "E_CORE_BORROW_ALIAS",
+        "actual_code": "E_CORE_BORROW_ALIAS",
+        "category": "CORE_ELAB_ERROR",
+        "passed": true
+      },
+      {
+        "name": "wasm_bad_opcode",
+        "expected_code": "E_WASM_BAD_OPCODE",
+        "actual_code": "E_WASM_BAD_OPCODE",
+        "category": "CERT_INVALID",
+        "passed": true
+      },
+      {
+        "name": "wasm_stack_underflow",
+        "expected_code": "E_WASM_STACK_UNDERFLOW",
+        "actual_code": "E_WASM_STACK_UNDERFLOW",
+        "category": "CERT_INVALID",
+        "passed": true
+      },
+      {
+        "name": "wasm_unauthorized_import",
+        "expected_code": "E_WASM_UNAUTHORIZED_IMPORT",
+        "actual_code": "E_WASM_UNAUTHORIZED_IMPORT",
+        "category": "CERT_INVALID",
+        "passed": true
+      },
+      {
+        "name": "always_oom_cheat_refuted",
+        "expected_code": "E_OOM_SUCCESS_REGION_VIOLATED",
+        "actual_code": "E_OOM_SUCCESS_REGION_VIOLATED",
+        "category": "REFUTED",
+        "wasm_validator_code": "E_CERT_INVALID_STEP",
+        "passed": true
+      },
+      {
+        "name": "wasm_layout_size_mismatch",
+        "expected_code": "E_CERT_INVALID_STEP",
+        "actual_code": "E_CERT_INVALID_STEP",
+        "category": "CERT_INVALID",
+        "passed": true
+      }
+    ]
+  },
+  "lean_kernel_verification": {
+    "module": "NobleCoreWasmT2Sem",
+    "lean_file": "verification/gpu-lower/proofs/NobleCoreWasmT2Sem.lean",
+    "lean_file_blake3": "d8d5c841c7a4d6c4b57fef07840a55ec0167c2253192945bff6f0d62dc2fa8bf",
+    "lean_compile_ms": 1793,
+    "leanexport_ms": 562,
+    "export_bytes": 8474347,
+    "export_blake3": "1492d52dd4a7e429719af55624375cf6211ba66e827f500648396f987f4993da",
+    "nanoda_passed": true,
+    "nanoda_ms": 313,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_declarations_checked": 2791,
+    "leanchecker_paranoid_fresh_passed": true,
+    "leanchecker_paranoid_ms": 44032,
+    "permitted_axioms_only": true,
+    "axioms_by_theorem": {
+      "NobleCoreWasmT2Sem.elaborateCore_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleCoreWasmT2Sem.vec_push_success_region_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleCoreWasmT2Sem.always_oom_cheat_refuted": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleCoreWasmT2Sem.frame_step_rejected_invariance": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleCoreWasmT2Sem.validateWasmT2_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleCoreWasmT2Sem.validateCoreToWasmT2_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleCoreWasmT2Sem.noble_core_wasm_t2_master_certificate": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ]
+    },
+    "lean_negative_controls_proved": 5
+  },
+  "proofs_dir_olean_count": 0,
+  "total_harness_ms": 47008,
+  "verdict": "PASS"
+}
