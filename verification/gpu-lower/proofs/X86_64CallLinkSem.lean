@@ -10305,6 +10305,488 @@ noncomputable def caller_to_callee_contract
         ⟨fuel, _, post, _, _, hex, _, rest⟩
       exact ⟨fuel, post, hex, rest⟩ }
 
+/-- Direct `CalleeResourceSound` witness for any lifted `caller_to_callee_contract` callee,
+unlocking `inclusive_resource_verified = true` for Depth-3+ callers importing certified callers
+without unfolding the lifted callee's body! -/
+theorem caller_to_callee_contract_resource_sound
+    (fnHash : String) (arity : Nat) (targetOff : Nat)
+    (prog : ScalarCallProg) (callees : List LinkedCallee)
+    (callerChunks linkedImageChunks : List (List UInt8))
+    (pre : EntryExtentPre)
+    (harity : arityOkB arity prog pre = true)
+    (hval : validateLinkedBinary prog callees callerChunks linkedImageChunks = true)
+    (hsafe : checkProgSafe prog (callees.map LinkedCallee.toLinkEntry) pre = true)
+    (hframes : ∀ lc ∈ callees, CalleeFramePreserving lc.contract) :
+    let lc := caller_to_callee_contract fnHash arity targetOff prog callees
+      callerChunks linkedImageChunks pre harity hval hsafe hframes
+    ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract :=
+  ⟨peakStackLinkedCalleeFn callees (staticStackBound prog (callees.map LinkedCallee.toLinkEntry)),
+    caller_to_callee_resource_sound fnHash arity prog callees callerChunks linkedImageChunks pre
+      harity hval hsafe⟩
+
+/-- **Depth-Composing Inclusive Resource Soundness (`caller_to_callee_inclusive_resource_sound`)**:
+Given a certified caller whose callees are frame-preserving and resource-sound (`hres`),
+combines BOTH:
+1. `∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract` for the lifted
+   `caller_to_callee_contract` callee (with execution-derived `peakStackLinkedCalleeFn` bounded by
+   `staticStackBound prog linkTable` and `calleeStepBound := inclusiveStepBoundRaw`), AND
+2. Full `ExecLinkedBinaryResource` inclusive-step soundness (unit: modeled x86_64 instructions /
+   abstract steps, never OoO CPU cycles) directly bounded by the lifted contract's
+   `calleeStepBound` and `calleeStackBytes`, universally over all `havoc : Nat → CallerSavedHavoc`! -/
+theorem caller_to_callee_inclusive_resource_sound
+    (fnHash : String) (arity : Nat) (targetOff : Nat)
+    (prog : ScalarCallProg) (callees : List LinkedCallee)
+    (callerChunks linkedImageChunks : List (List UInt8))
+    (pre : EntryExtentPre)
+    (harity : arityOkB arity prog pre = true)
+    (hval : validateLinkedBinary prog callees callerChunks linkedImageChunks = true)
+    (hsafe : checkProgSafe prog (callees.map LinkedCallee.toLinkEntry) pre = true)
+    (hframes : ∀ lc ∈ callees, CalleeFramePreserving lc.contract)
+    (hres : ∀ lc ∈ callees, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract) :
+    let lc := caller_to_callee_contract fnHash arity targetOff prog callees
+      callerChunks linkedImageChunks pre harity hval hsafe hframes
+    (∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract) ∧
+    (∀ (init : MemAbiInitState) (writable : List MemRange),
+      init.rsp0.toNat % 16 = 8 →
+      StackMemDisjoint init.rsp0 lc.contract.calleeStackBytes init.readable writable →
+      lc.contract.precond init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable →
+      ∀ (havoc : Nat → CallerSavedHavoc),
+      ∃ (steps totalSteps : Nat) (post : CallLinkState),
+        ExecLinkedBinaryResource lc.calleeBytes callees havoc steps totalSteps
+          (initCallLinkState init writable lc.contract.calleeStackBytes) post ∧
+        steps ≤ callerStepBound prog (callees.map LinkedCallee.toLinkEntry) init ∧
+        totalSteps ≤ lc.contract.calleeStepBound init.rdi init.rsi init.rdx init.rcx init.mem0 ∧
+        post.halted = true ∧
+        post.rax = lc.contract.specRet init.rdi init.rsi init.rdx init.rcx init.mem0 ∧
+        (∀ addr : BitVec 64, post.mem addr = lc.contract.specMem init.rdi init.rsi init.rdx init.rcx init.mem0 addr) ∧
+        memFramePreserved init.mem0 post.mem writable ∧
+        post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+        post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+        post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+        post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+        post.maxStackUsed ≤ lc.contract.calleeStackBytes) := by
+  refine ⟨caller_to_callee_contract_resource_sound fnHash arity targetOff prog callees
+    callerChunks linkedImageChunks pre harity hval hsafe hframes, ?_⟩
+  intro init writable halign hdisj hpre havoc
+  have hps := checkProgSafe_sound prog (callees.map LinkedCallee.toLinkEntry) pre hsafe init writable hpre
+  exact validateLinkedBinary_inclusive_sound prog callees callerChunks linkedImageChunks
+    hval hframes hres init writable (staticStackBound prog (callees.map LinkedCallee.toLinkEntry))
+    halign (Nat.le_refl _) hdisj hps havoc
+
+/-! ============================================================================
+    SECTION 5E: Constructive Non-Vacuity Satisfiability Checker (`checkEntryExtentPreSat`)
+    ============================================================================ -/
+
+theorem foldl_max_ge {α : Type} (l : List α) (p : α → Bool) (f : α → Nat) (init : Nat) :
+    init ≤ l.foldl (fun acc x => if p x then Nat.max acc (f x) else acc) init := by
+  induction l generalizing init with
+  | nil => exact Nat.le_refl init
+  | cons a tl ih =>
+    simp only [List.foldl]
+    have hstep : init ≤ (if p a then Nat.max init (f a) else init) := by
+      split
+      · exact Nat.le_max_left init (f a)
+      · exact Nat.le_refl init
+    exact Nat.le_trans hstep (ih _)
+
+theorem foldl_max_mem {α : Type} (l : List α) (p : α → Bool) (f : α → Nat) (init : Nat)
+    {x : α} (hx : x ∈ l) (hp : p x = true) :
+    f x ≤ l.foldl (fun acc y => if p y then Nat.max acc (f y) else acc) init := by
+  induction l generalizing init with
+  | nil => cases hx
+  | cons a tl ih =>
+    simp only [List.foldl]
+    rcases List.mem_cons.mp hx with rfl | htl
+    · rw [hp]; simp only [↓reduceIte]
+      exact Nat.le_trans (Nat.le_max_right init (f x)) (foldl_max_ge tl p f _)
+    · exact ih _ htl
+
+theorem foldl_min_le {α : Type} (l : List α) (p : α → Bool) (f : α → Nat) (init : Nat) :
+    l.foldl (fun acc x => if p x then Nat.min acc (f x) else acc) init ≤ init := by
+  induction l generalizing init with
+  | nil => exact Nat.le_refl init
+  | cons a tl ih =>
+    simp only [List.foldl]
+    have hstep : (if p a then Nat.min init (f a) else init) ≤ init := by
+      split
+      · exact Nat.min_le_left init (f a)
+      · exact Nat.le_refl init
+    exact Nat.le_trans (ih _) hstep
+
+theorem foldl_min_mem {α : Type} (l : List α) (p : α → Bool) (f : α → Nat) (init : Nat)
+    {x : α} (hx : x ∈ l) (hp : p x = true) :
+    l.foldl (fun acc y => if p y then Nat.min acc (f y) else acc) init ≤ f x := by
+  induction l generalizing init with
+  | nil => cases hx
+  | cons a tl ih =>
+    simp only [List.foldl]
+    rcases List.mem_cons.mp hx with rfl | htl
+    · rw [hp]; simp only [↓reduceIte]
+      exact Nat.le_trans (foldl_min_le tl p f _) (Nat.min_le_right init (f x))
+    · exact ih _ htl
+
+theorem inRangeSpanB_self (base len : BitVec 64) :
+    inRangeSpanB base len.toNat (base, len) = true := by
+  unfold inRangeSpanB
+  have hof : BitVec.ofNat 64 len.toNat = len :=
+    BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt len.isLt])
+  simp only [hof, Bool.and_eq_true, BitVec.ule, decide_eq_true_eq]
+  refine ⟨Nat.le_refl _, ?_⟩
+  have hsub1 : base - base = 0#64 := BitVec.sub_self base
+  rw [hsub1]
+  exact Nat.zero_le _
+
+theorem spanInRanges_of_mem {base len : BitVec 64} {ranges : List MemRange}
+    (hnoWrap : noWrapB (base, len) = true) (hmem : (base, len) ∈ ranges) :
+    spanInRanges base len ranges := by
+  refine ⟨hnoWrap, Or.inr ?_⟩
+  exact (inAnyRangeSpanB_iff_exists base len.toNat ranges).mpr ⟨(base, len), hmem, inRangeSpanB_self base len⟩
+
+theorem noWrapB_of_lt_2_62 {r : MemRange} (h1 : r.1.toNat < 2 ^ 62) (h2 : r.2.toNat < 2 ^ 62) :
+    noWrapB r = true :=
+  (noWrapB_iff_add_lt r).mpr (Or.inr (by omega))
+
+/-- Canonical aligned high stack pointer (`rsp0 = 0xF000000000000008#64`, `rsp0 % 16 = 8`),
+strictly above `[0, 2^63)` for any `stackLimit ≤ 2^60`! -/
+def nonVacHighRsp0 : BitVec 64 := 0xF000000000000008#64
+
+theorem nonVacHighRsp0_aligned : nonVacHighRsp0.toNat % 16 = 8 := by decide
+
+private theorem highRsp0_sub_toNat {stackLimit : Nat} (hlim : stackLimit ≤ 2 ^ 60) :
+    (nonVacHighRsp0 - BitVec.ofNat 64 stackLimit).toNat = 0xF000000000000008 - stackLimit := by
+  have hconst : nonVacHighRsp0.toNat = 0xF000000000000008 := rfl
+  have hst : stackLimit % 2 ^ 64 = stackLimit := Nat.mod_eq_of_lt (by omega)
+  rw [BitVec.toNat_sub, BitVec.toNat_ofNat, hst, hconst]
+  have hmod : 2 ^ 64 - stackLimit + 0xF000000000000008 =
+      2 ^ 64 + (0xF000000000000008 - stackLimit) := by omega
+  rw [hmod, Nat.add_mod_left, Nat.mod_eq_of_lt (by omega)]
+
+theorem rangesDisjointB_highStack {r : MemRange} {stackLimit : Nat}
+    (h1 : r.1.toNat < 2 ^ 62) (h2 : r.2.toNat < 2 ^ 62) (hlim : stackLimit ≤ 2 ^ 60) :
+    rangesDisjointB r (stackRange nonVacHighRsp0 stackLimit) = true := by
+  unfold rangesDisjointB stackRange
+  by_cases hz : r.2 = 0#64
+  · simp [hz]
+  · have hnz : r.2.toNat ≠ 0 := fun h => hz (BitVec.eq_of_toNat_eq (by simpa using h))
+    have hsub1 : (r.2 - 1#64).toNat = r.2.toNat - 1 := by
+      rw [BitVec.toNat_sub]; simp; omega
+    have hadd : (r.1 + (r.2 - 1#64)).toNat = r.1.toNat + (r.2.toNat - 1) := by
+      rw [BitVec.toNat_add, hsub1, Nat.mod_eq_of_lt (by omega)]
+    have hsr := highRsp0_sub_toNat hlim
+    simp only [Bool.or_eq_true, BitVec.ult, decide_eq_true_eq]
+    left; right
+    rw [hadd, hsr]
+    omega
+
+theorem stackMemDisjoint_highStack {readable writable : List MemRange} {stackLimit : Nat}
+    (hlim : stackLimit ≤ 2 ^ 60)
+    (hr : ∀ r ∈ readable, r.1.toNat < 2 ^ 62 ∧ r.2.toNat < 2 ^ 62)
+    (hw : ∀ r ∈ writable, r.1.toNat < 2 ^ 62 ∧ r.2.toNat < 2 ^ 62) :
+    StackMemDisjoint nonVacHighRsp0 stackLimit readable writable := by
+  have hconst : nonVacHighRsp0.toNat = 0xF000000000000008 := rfl
+  refine ⟨by omega, by omega, ?_, ?_, ?_⟩
+  · apply (noWrapB_iff_add_lt _).mpr
+    right
+    unfold stackRange
+    dsimp only
+    rw [highRsp0_sub_toNat hlim, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    omega
+  · intro r hmem
+    rcases hr r hmem with ⟨h1, h2⟩
+    exact ⟨noWrapB_of_lt_2_62 h1 h2, rangesDisjointB_highStack h1 h2 hlim⟩
+  · intro r hmem
+    rcases hw r hmem with ⟨h1, h2⟩
+    exact ⟨noWrapB_of_lt_2_62 h1 h2, rangesDisjointB_highStack h1 h2 hlim⟩
+
+/-- Whether argument index `i` is used as a memory pointer base in `pre : EntryExtentPre`. -/
+def epIsPtrArg (pre : EntryExtentPre) (i : Nat) : Bool :=
+  pre.readableConst.any (fun p => p.1 == i) ||
+  pre.writableConst.any (fun p => p.1 == i) ||
+  pre.readableSlices.any (fun s => s.1 == i) ||
+  pre.readableTables.any (fun t => t.baseArgIdx == i)
+
+/-- Tightened lower bound for argument `i` induced by `pre.argBounds`. -/
+def epArgLo (pre : EntryExtentPre) (i : Nat) : Nat :=
+  pre.argBounds.foldl (fun acc b => if b.1 == i then Nat.max acc b.2.1 else acc) 0
+
+/-- Tightened upper bound for argument `i` induced by `pre.argBounds`, `readableSlices`,
+`readableTables`, and `< 2^62` non-wrap headroom when `i` is a pointer argument. -/
+def epArgHi (pre : EntryExtentPre) (i : Nat) : Nat :=
+  let h0 := if epIsPtrArg pre i then 2 ^ 62 - 1 else 2 ^ 64 - 1
+  let h1 := pre.argBounds.foldl (fun acc b => if b.1 == i then Nat.min acc b.2.2 else acc) h0
+  let h2 := pre.readableSlices.foldl (fun acc s => if s.2.1 == i then Nat.min acc s.2.2 else acc) h1
+  pre.readableTables.foldl (fun acc t => if t.maskArgIdx == i then Nat.min acc t.maxMask else acc) h2
+
+/-- Concrete constructive witness value for argument `i ∈ {0, 1, 2, 3}` (prefers distinct
+non-overlapping concrete addresses `0x100000 * (i + 1)` for pointer arguments whenever admitted). -/
+def epWitnessArgVal (pre : EntryExtentPre) (i : Nat) : Nat :=
+  let lo := epArgLo pre i
+  let hi := epArgHi pre i
+  let pref := (i + 1) * 0x100000
+  if epIsPtrArg pre i && decide (lo ≤ pref) && decide (pref ≤ hi) then pref else lo
+
+/-- **Decidable Constructive Non-Vacuity Checker (`checkEntryExtentPreSat`)**:
+Checks that every `readableConst`, `writableConst`, `readableSlices`, `readableTables`, and
+`argBounds` clause in `pre : EntryExtentPre` is mutually consistent and realizable without
+64-bit pointer wraparound or conflicting bounds! -/
+def checkEntryExtentPreSat (pre : EntryExtentPre) : Bool :=
+  pre.readableConst.all (fun p => decide (p.2 < 2 ^ 62)) &&
+  pre.writableConst.all (fun p => decide (p.2 < 2 ^ 62)) &&
+  pre.readableSlices.all (fun s => decide (s.2.2 < 2 ^ 62)) &&
+  pre.readableTables.all (fun t =>
+    decide (t.strideShift < 30) && decide ((t.maxMask + 1) * (2 ^ t.strideShift) < 2 ^ 62)) &&
+  pre.argBounds.all (fun b =>
+    decide (b.2.1 ≤ b.2.2) && (decide (b.1 < 4) || decide (b.2.1 == 0))) &&
+  decide (epArgLo pre 0 ≤ epArgHi pre 0) &&
+  decide (epArgLo pre 1 ≤ epArgHi pre 1) &&
+  decide (epArgLo pre 2 ≤ epArgHi pre 2) &&
+  decide (epArgLo pre 3 ≤ epArgHi pre 3)
+
+private theorem epWitnessArgVal_bounds {pre : EntryExtentPre} {i : Nat}
+    (hle : epArgLo pre i ≤ epArgHi pre i) :
+    epArgLo pre i ≤ epWitnessArgVal pre i ∧ epWitnessArgVal pre i ≤ epArgHi pre i := by
+  dsimp only [epWitnessArgVal]
+  by_cases hcond : (epIsPtrArg pre i && decide (epArgLo pre i ≤ (i + 1) * 0x100000) &&
+      decide ((i + 1) * 0x100000 ≤ epArgHi pre i)) = true
+  · simp only [hcond, ↓reduceIte]
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+    exact ⟨hcond.1.2, hcond.2⟩
+  · simp only [hcond]
+    exact ⟨Nat.le_refl _, hle⟩
+
+private theorem epArgHi_le_init (pre : EntryExtentPre) (i : Nat) :
+    epArgHi pre i ≤ (if epIsPtrArg pre i then 2 ^ 62 - 1 else 2 ^ 64 - 1) := by
+  unfold epArgHi
+  exact Nat.le_trans (foldl_min_le _ _ _ _)
+    (Nat.le_trans (foldl_min_le _ _ _ _) (foldl_min_le _ _ _ _))
+
+private theorem epArgHi_le_2_64 (pre : EntryExtentPre) (i : Nat) :
+    epArgHi pre i < 2 ^ 64 := by
+  have h := epArgHi_le_init pre i
+  split at h <;> omega
+
+private theorem epArgHi_ptr_lt (pre : EntryExtentPre) (i : Nat) (hptr : epIsPtrArg pre i = true) :
+    epArgHi pre i < 2 ^ 62 := by
+  have h := epArgHi_le_init pre i
+  rw [hptr] at h; simp only [↓reduceIte] at h; omega
+
+private theorem epArgLo_ge_bound {pre : EntryExtentPre} {b : Nat × Nat × Nat}
+    (hb : b ∈ pre.argBounds) : b.2.1 ≤ epArgLo pre b.1 :=
+  foldl_max_mem pre.argBounds (fun x => x.1 == b.1) (fun x => x.2.1) 0 hb (beq_self_eq_true _)
+
+private theorem epArgHi_le_bound {pre : EntryExtentPre} {b : Nat × Nat × Nat}
+    (hb : b ∈ pre.argBounds) : epArgHi pre b.1 ≤ b.2.2 := by
+  unfold epArgHi
+  exact Nat.le_trans (foldl_min_le _ _ _ _)
+    (Nat.le_trans (foldl_min_le _ _ _ _)
+      (foldl_min_mem pre.argBounds (fun x => x.1 == b.1) (fun x => x.2.2) _ hb (beq_self_eq_true _)))
+
+private theorem epArgHi_le_slice {pre : EntryExtentPre} {s : Nat × Nat × Nat}
+    (hs : s ∈ pre.readableSlices) : epArgHi pre s.2.1 ≤ s.2.2 := by
+  unfold epArgHi
+  exact Nat.le_trans (foldl_min_le _ _ _ _)
+    (foldl_min_mem pre.readableSlices (fun x => x.2.1 == s.2.1) (fun x => x.2.2) _ hs (beq_self_eq_true _))
+
+private theorem epArgHi_le_table {pre : EntryExtentPre} {t : TableExtentSpec}
+    (ht : t ∈ pre.readableTables) : epArgHi pre t.maskArgIdx ≤ t.maxMask := by
+  unfold epArgHi
+  exact foldl_min_mem pre.readableTables (fun x => x.maskArgIdx == t.maskArgIdx) (fun x => x.maxMask) _ ht (beq_self_eq_true _)
+
+private theorem ep_argAt4_toNat (pre : EntryExtentPre)
+    (h0 : epArgLo pre 0 ≤ epArgHi pre 0) (h1 : epArgLo pre 1 ≤ epArgHi pre 1)
+    (h2 : epArgLo pre 2 ≤ epArgHi pre 2) (h3 : epArgLo pre 3 ≤ epArgHi pre 3)
+    (idx : Nat) :
+    (argAt4 (BitVec.ofNat 64 (epWitnessArgVal pre 0)) (BitVec.ofNat 64 (epWitnessArgVal pre 1))
+            (BitVec.ofNat 64 (epWitnessArgVal pre 2)) (BitVec.ofNat 64 (epWitnessArgVal pre 3)) idx).toNat =
+    if idx < 4 then epWitnessArgVal pre idx else 0 := by
+  match idx with
+  | 0 =>
+    have hlt : epWitnessArgVal pre 0 < 2 ^ 64 := Nat.lt_of_le_of_lt (epWitnessArgVal_bounds h0).2 (epArgHi_le_2_64 pre 0)
+    simp [argAt4, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
+  | 1 =>
+    have hlt : epWitnessArgVal pre 1 < 2 ^ 64 := Nat.lt_of_le_of_lt (epWitnessArgVal_bounds h1).2 (epArgHi_le_2_64 pre 1)
+    simp [argAt4, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
+  | 2 =>
+    have hlt : epWitnessArgVal pre 2 < 2 ^ 64 := Nat.lt_of_le_of_lt (epWitnessArgVal_bounds h2).2 (epArgHi_le_2_64 pre 2)
+    simp [argAt4, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
+  | 3 =>
+    have hlt : epWitnessArgVal pre 3 < 2 ^ 64 := Nat.lt_of_le_of_lt (epWitnessArgVal_bounds h3).2 (epArgHi_le_2_64 pre 3)
+    simp [argAt4, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
+  | n + 4 => simp [argAt4, show ¬(n + 4 < 4) by omega]
+
+private theorem ep_ptr_toNat_lt {pre : EntryExtentPre}
+    (h0 : epArgLo pre 0 ≤ epArgHi pre 0) (h1 : epArgLo pre 1 ≤ epArgHi pre 1)
+    (h2 : epArgLo pre 2 ≤ epArgHi pre 2) (h3 : epArgLo pre 3 ≤ epArgHi pre 3)
+    {idx : Nat} (hptr : epIsPtrArg pre idx = true) :
+    (argAt4 (BitVec.ofNat 64 (epWitnessArgVal pre 0)) (BitVec.ofNat 64 (epWitnessArgVal pre 1))
+            (BitVec.ofNat 64 (epWitnessArgVal pre 2)) (BitVec.ofNat 64 (epWitnessArgVal pre 3)) idx).toNat < 2 ^ 62 := by
+  rw [ep_argAt4_toNat pre h0 h1 h2 h3 idx]
+  match idx with
+  | 0 => exact Nat.lt_of_le_of_lt (epWitnessArgVal_bounds h0).2 (epArgHi_ptr_lt pre 0 hptr)
+  | 1 => exact Nat.lt_of_le_of_lt (epWitnessArgVal_bounds h1).2 (epArgHi_ptr_lt pre 1 hptr)
+  | 2 => exact Nat.lt_of_le_of_lt (epWitnessArgVal_bounds h2).2 (epArgHi_ptr_lt pre 2 hptr)
+  | 3 => exact Nat.lt_of_le_of_lt (epWitnessArgVal_bounds h3).2 (epArgHi_ptr_lt pre 3 hptr)
+  | n + 4 => simp [show ¬(n + 4 < 4) by omega]
+
+private theorem readU64_zero_mem_pub (addr : BitVec 64) : readU64 (fun _ => 0) addr = 0#64 := by
+  simp [readU64]
+
+/-- **Full Constructive Non-Vacuity Theorem (`checkEntryExtentPreSat_sound_full`)**:
+Whenever `checkEntryExtentPreSat pre = true` (discharged by `rfl`!), constructively produces
+a concrete aligned (`rsp0 % 16 = 8`), stack-disjoint (`StackMemDisjoint` for any
+`stackLimit ≤ 2^60`), non-wrapping machine state satisfying `EntryPreSat pre init writable`! -/
+theorem checkEntryExtentPreSat_sound_full
+    (pre : EntryExtentPre) (stackLimit : Nat) (hstack : stackLimit ≤ 2 ^ 60)
+    (h : checkEntryExtentPreSat pre = true) :
+    ∃ (init : MemAbiInitState) (writable : List MemRange),
+      init.rsp0.toNat % 16 = 8 ∧
+      StackMemDisjoint init.rsp0 stackLimit init.readable writable ∧
+      EntryPreSat pre init writable := by
+  unfold checkEntryExtentPreSat at h
+  simp only [Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨hrc, hwc⟩, hsl⟩, htbl⟩, hab⟩, h0⟩, h1⟩, h2⟩, h3⟩
+  let a0 := BitVec.ofNat 64 (epWitnessArgVal pre 0)
+  let a1 := BitVec.ofNat 64 (epWitnessArgVal pre 1)
+  let a2 := BitVec.ofNat 64 (epWitnessArgVal pre 2)
+  let a3 := BitVec.ofNat 64 (epWitnessArgVal pre 3)
+  let writable : List MemRange :=
+    pre.writableConst.map (fun p => (argAt4 a0 a1 a2 a3 p.1, BitVec.ofNat 64 p.2))
+  let readable : List MemRange :=
+    pre.readableConst.map (fun p => (argAt4 a0 a1 a2 a3 p.1, BitVec.ofNat 64 p.2)) ++
+    pre.readableSlices.map (fun s => (argAt4 a0 a1 a2 a3 s.1, argAt4 a0 a1 a2 a3 s.2.1)) ++
+    pre.readableTables.map (fun t =>
+      (argAt4 a0 a1 a2 a3 t.baseArgIdx,
+       BitVec.ofNat 64 (((argAt4 a0 a1 a2 a3 t.maskArgIdx).toNat + 1) * (2 ^ t.strideShift))))
+  let init : MemAbiInitState :=
+    { rdi := a0, rsi := a1, rdx := a2, rcx := a3,
+      rax0 := 0#64, r8_0 := 0#64, r9_0 := 0#64, r10_0 := 0#64, r11_0 := 0#64,
+      rbx0 := 0#64, rbp0 := 0#64, r12_0 := 0#64, r13_0 := 0#64, r14_0 := 0#64, r15_0 := 0#64,
+      rsp0 := nonVacHighRsp0, retAddr := 0x400000#64,
+      zf0 := none, sf0 := none, of0 := none, cf0 := none,
+      mem0 := fun _ => 0, readable := readable }
+  have harg_le_hi : ∀ idx, (argAt4 a0 a1 a2 a3 idx).toNat ≤ epArgHi pre idx ∨ idx ≥ 4 := by
+    intro idx
+    rw [ep_argAt4_toNat pre h0 h1 h2 h3 idx]
+    match idx with
+    | 0 => exact Or.inl (epWitnessArgVal_bounds h0).2
+    | 1 => exact Or.inl (epWitnessArgVal_bounds h1).2
+    | 2 => exact Or.inl (epWitnessArgVal_bounds h2).2
+    | 3 => exact Or.inl (epWitnessArgVal_bounds h3).2
+    | _ + 4 => exact Or.inr (by omega)
+  have hslice_len : ∀ s ∈ pre.readableSlices, (argAt4 a0 a1 a2 a3 s.2.1).toNat ≤ s.2.2 := by
+    intro s hs
+    rcases harg_le_hi s.2.1 with hle | hge
+    · exact Nat.le_trans hle (epArgHi_le_slice hs)
+    · rw [ep_argAt4_toNat pre h0 h1 h2 h3 s.2.1]; simp [show ¬(s.2.1 < 4) by omega]
+  have htbl_mask : ∀ t ∈ pre.readableTables, (argAt4 a0 a1 a2 a3 t.maskArgIdx).toNat ≤ t.maxMask := by
+    intro t ht
+    rcases harg_le_hi t.maskArgIdx with hle | hge
+    · exact Nat.le_trans hle (epArgHi_le_table ht)
+    · rw [ep_argAt4_toNat pre h0 h1 h2 h3 t.maskArgIdx]; simp [show ¬(t.maskArgIdx < 4) by omega]
+  have hw_lt : ∀ r ∈ writable, r.1.toNat < 2 ^ 62 ∧ r.2.toNat < 2 ^ 62 := by
+    intro r hr
+    rcases List.mem_map.mp hr with ⟨p, hp, rfl⟩
+    have hptr : epIsPtrArg pre p.1 = true := by
+      unfold epIsPtrArg; simp only [Bool.or_eq_true, List.any_eq_true, beq_iff_eq]
+      left; left; right; exact ⟨p, hp, rfl⟩
+    have hsz : p.2 < 2 ^ 62 := hwc p hp
+    refine ⟨ep_ptr_toNat_lt h0 h1 h2 h3 hptr, ?_⟩
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; exact hsz
+  have hr_lt : ∀ r ∈ readable, r.1.toNat < 2 ^ 62 ∧ r.2.toNat < 2 ^ 62 := by
+    intro r hr
+    simp only [readable, List.mem_append, List.mem_map] at hr
+    rcases hr with (⟨p, hp, rfl⟩ | ⟨s, hs, rfl⟩) | ⟨t, ht, rfl⟩
+    · have hptr : epIsPtrArg pre p.1 = true := by
+        unfold epIsPtrArg; simp only [Bool.or_eq_true, List.any_eq_true, beq_iff_eq]
+        left; left; left; exact ⟨p, hp, rfl⟩
+      have hsz : p.2 < 2 ^ 62 := hrc p hp
+      refine ⟨ep_ptr_toNat_lt h0 h1 h2 h3 hptr, ?_⟩
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; exact hsz
+    · have hptr : epIsPtrArg pre s.1 = true := by
+        unfold epIsPtrArg; simp only [Bool.or_eq_true, List.any_eq_true, beq_iff_eq]
+        left; right; exact ⟨s, hs, rfl⟩
+      have hlen_le := hslice_len s hs
+      have hmax_lt : s.2.2 < 2 ^ 62 := hsl s hs
+      exact ⟨ep_ptr_toNat_lt h0 h1 h2 h3 hptr, Nat.lt_of_le_of_lt hlen_le hmax_lt⟩
+    · have hptr : epIsPtrArg pre t.baseArgIdx = true := by
+        unfold epIsPtrArg; simp only [Bool.or_eq_true, List.any_eq_true, beq_iff_eq]
+        right; exact ⟨t, ht, rfl⟩
+      have hm_le := htbl_mask t ht
+      have hprod_lt : (t.maxMask + 1) * 2 ^ t.strideShift < 2 ^ 62 := (htbl t ht).2
+      have hspan_lt : ((argAt4 a0 a1 a2 a3 t.maskArgIdx).toNat + 1) * 2 ^ t.strideShift < 2 ^ 62 :=
+        Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ (Nat.add_le_add_right hm_le 1)) hprod_lt
+      refine ⟨ep_ptr_toNat_lt h0 h1 h2 h3 hptr, ?_⟩
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; exact hspan_lt
+  refine ⟨init, writable, nonVacHighRsp0_aligned, stackMemDisjoint_highStack hstack hr_lt hw_lt, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro p hp
+    have hmem : (argAt4 a0 a1 a2 a3 p.1, BitVec.ofNat 64 p.2) ∈ readable := by
+      simp only [readable, List.mem_append, List.mem_map]
+      left; left; exact ⟨p, hp, rfl⟩
+    rcases hr_lt _ hmem with ⟨h1', h2'⟩
+    exact ⟨hrc p hp, spanInRanges_of_mem (noWrapB_of_lt_2_62 h1' h2') hmem⟩
+  · intro p hp
+    have hmem : (argAt4 a0 a1 a2 a3 p.1, BitVec.ofNat 64 p.2) ∈ writable :=
+      List.mem_map.mpr ⟨p, hp, rfl⟩
+    rcases hw_lt _ hmem with ⟨h1', h2'⟩
+    exact ⟨hwc p hp, noWrapB_of_lt_2_62 h1' h2', hmem⟩
+  · intro s hs
+    have hmem : (argAt4 a0 a1 a2 a3 s.1, argAt4 a0 a1 a2 a3 s.2.1) ∈ readable := by
+      simp only [readable, List.mem_append, List.mem_map]
+      left; right; exact ⟨s, hs, rfl⟩
+    rcases hr_lt _ hmem with ⟨h1', h2'⟩
+    exact ⟨hsl s hs, hslice_len s hs, spanInRanges_of_mem (noWrapB_of_lt_2_62 h1' h2') hmem⟩
+  · intro t ht
+    have hmem : (argAt4 a0 a1 a2 a3 t.baseArgIdx,
+        BitVec.ofNat 64 (((argAt4 a0 a1 a2 a3 t.maskArgIdx).toNat + 1) * 2 ^ t.strideShift)) ∈ readable := by
+      simp only [readable, List.mem_append, List.mem_map]
+      right; exact ⟨t, ht, rfl⟩
+    rcases hr_lt _ hmem with ⟨h1', h2'⟩
+    refine ⟨(htbl t ht).1, htbl_mask t ht, (htbl t ht).2,
+      spanInRanges_of_mem (noWrapB_of_lt_2_62 h1' h2') hmem, ?_⟩
+    cases t.indirPtrOff <;> cases t.indirLenOff
+    · trivial
+    · trivial
+    · trivial
+    · intro idx _ _
+      simp only [init, readU64_zero_mem_pub, spanInRanges]
+      exact fun _ => ⟨by simp [noWrapB], Or.inl trivial⟩
+  · intro b hb
+    rcases hab b hb with ⟨hlo_hi, hidx_ok⟩
+    rw [ep_argAt4_toNat pre h0 h1 h2 h3 b.1]
+    rcases hidx_ok with hlt4 | hlo0
+    · simp only [hlt4, ↓reduceIte]
+      have hbounds : epArgLo pre b.1 ≤ epWitnessArgVal pre b.1 ∧ epWitnessArgVal pre b.1 ≤ epArgHi pre b.1 := by
+        match hb1 : b.1 with
+        | 0 => exact epWitnessArgVal_bounds h0
+        | 1 => exact epWitnessArgVal_bounds h1
+        | 2 => exact epWitnessArgVal_bounds h2
+        | 3 => exact epWitnessArgVal_bounds h3
+        | _ + 4 => omega
+      exact ⟨Nat.le_trans (epArgLo_ge_bound hb) hbounds.1, Nat.le_trans hbounds.2 (epArgHi_le_bound hb)⟩
+    · by_cases hlt4 : b.1 < 4
+      · simp only [hlt4, ↓reduceIte]
+        have hbounds : epArgLo pre b.1 ≤ epWitnessArgVal pre b.1 ∧ epWitnessArgVal pre b.1 ≤ epArgHi pre b.1 := by
+          match hb1 : b.1 with
+          | 0 => exact epWitnessArgVal_bounds h0
+          | 1 => exact epWitnessArgVal_bounds h1
+          | 2 => exact epWitnessArgVal_bounds h2
+          | 3 => exact epWitnessArgVal_bounds h3
+          | _ + 4 => omega
+        exact ⟨Nat.le_trans (epArgLo_ge_bound hb) hbounds.1, Nat.le_trans hbounds.2 (epArgHi_le_bound hb)⟩
+      · simp only [hlt4, ↓reduceIte]
+        exact ⟨by omega, Nat.zero_le _⟩
+
+/-- **Constructive Non-Vacuity Theorem (`checkEntryExtentPreSat_sound`)**:
+Whenever `checkEntryExtentPreSat pre = true` (discharged by `rfl`!), `EntryPreSat pre` is
+constructively inhabited (`∃ init writable, EntryPreSat pre init writable`)! -/
+theorem checkEntryExtentPreSat_sound
+    (pre : EntryExtentPre) (h : checkEntryExtentPreSat pre = true) :
+    ∃ (init : MemAbiInitState) (writable : List MemRange),
+      EntryPreSat pre init writable := by
+  rcases checkEntryExtentPreSat_sound_full pre 4096 (by decide) h with ⟨init, writable, _, _, hpre⟩
+  exact ⟨init, writable, hpre⟩
+
 /-! ============================================================================
     SECTION 6: Litmus Demos (ZERO Bespoke Per-Function Lean!) & Negative Controls
     ============================================================================ -/
@@ -11482,6 +11964,44 @@ theorem layer3_depth3_certified
     rfl layer3_frames init writable stackLimit halign hstack hdisj
     (checkProgSafe_sound layer3Prog _ layer3EntryPre rfl init writable hpre)
 
+/-- **Depth-3 Inclusive Resource-Bounded Theorem (`layer3_depth3_inclusive_certified`)**:
+Proves `ExecLinkedBinaryResource` across a Depth-3 compositional chain (`D → A → B → C`),
+discharging `layer2AsCallee`'s `CalleeResourceSound` via `caller_to_callee_contract_resource_sound`
+without unfolding `A`, `B`, or `C`, universally over ALL `havoc : Nat → CallerSavedHavoc`! -/
+theorem layer3_depth3_inclusive_certified
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : 192 ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : EntryPreSat layer3EntryPre init writable) :
+    let linkTable := layer3Callees.map LinkedCallee.toLinkEntry
+    let spec := evalScalarCallProg layer3Prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
+    ∃ (steps totalSteps : Nat) (post : CallLinkState),
+      ExecLinkedBinaryResource layer3LinkedImageChunks.flatten layer3Callees havoc steps totalSteps
+        (initCallLinkState init writable stackLimit) post ∧
+      steps ≤ callerStepBound layer3Prog linkTable init ∧
+      totalSteps ≤ inclusiveStepBound layer3Prog layer3Callees init ∧
+      post.halted = true ∧
+      post.rax = spec.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ 192 := by
+  have hresSound : ∀ lc ∈ layer3Callees,
+      ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract := by
+    intro lc hlc
+    simp only [layer3Callees, List.mem_cons, List.not_mem_nil, or_false] at hlc
+    subst hlc
+    exact caller_to_callee_contract_resource_sound layer2Hash 2 layer3CalleeOff layer2Prog
+      layer2Callees layer2Chunks layer2LinkedImageChunks layer2EntryPre rfl rfl rfl layer2_frames
+  exact validateLinkedBinary_inclusive_sound layer3Prog layer3Callees layer3Chunks layer3LinkedImageChunks
+    rfl layer3_frames hresSound init writable stackLimit halign hstack hdisj
+    (checkProgSafe_sound layer3Prog _ layer3EntryPre rfl init writable hpre)
+
 /-! ### Hardened Fail-Closed Negative Controls (NSSA-1.5 — All Machine-Proved by `rfl`!) -/
 
 /-- Negative Control 9: 1-bit tamper inside a linked callee's `.text` bytes -> rejected by `validateLinkedBinary`! -/
@@ -11621,6 +12141,21 @@ theorem netHdrValidate2kb_entryPre_inhabited :
     simp only [netHdrEntryPre, List.mem_cons, List.not_mem_nil, or_false] at hs
     subst hs
     exact ⟨by decide, by decide, ⟨by decide, Or.inr (by decide)⟩⟩
+
+/-- Reflective non-vacuity checks via `checkEntryExtentPreSat` (discharged by `rfl`!). -/
+theorem kvLookup_entryPre_nonvacuous : checkEntryExtentPreSat kvLookupEntryPre = true := rfl
+theorem netHdr_entryPre_nonvacuous : checkEntryExtentPreSat netHdrEntryPre = true := rfl
+theorem layer3_entryPre_nonvacuous : checkEntryExtentPreSat layer3EntryPre = true := rfl
+
+/-- Negative Control 17 (`neg_unsat_entryExtentPre_rejected`):
+An unsatisfiable `EntryExtentPre` requesting `size >= 2^62` is REJECTED fail-closed (`false := rfl`)! -/
+theorem neg_unsat_entryExtentPre_rejected :
+    checkEntryExtentPreSat { readableConst := [(0, 2 ^ 62)] } = false := rfl
+
+/-- Negative Control 18 (`neg_unsat_entryExtentPre_bounds_rejected`):
+An unsatisfiable `EntryExtentPre` with contradictory `argBounds` (`lo = 10, hi = 5`) is REJECTED! -/
+theorem neg_unsat_entryExtentPre_bounds_rejected :
+    checkEntryExtentPreSat { argBounds := [(0, 10, 5)] } = false := rfl
 
 end HardenedDemos
 
