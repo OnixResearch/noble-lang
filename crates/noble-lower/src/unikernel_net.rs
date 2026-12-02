@@ -97,6 +97,17 @@ const char *noble_virtio_net_transport(void);
 /* Optional MMIO page-table mapper callback registered by unikernel.c before noble_virtio_net_init. */
 void noble_net_register_mmio_map_cb(noble_mmio_map_fn map_fn);
 
+/* Optional nanoda-verified Noble RFC 1071 Internet Checksum kernel (X86_64CksumSem.lean, 215B PIC):
+ *   %rdi = data     : readable span [data, data + n)
+ *   %rsi = n        : 0 <= n < 2^30
+ *   %rdx = init_sum : 0 <= init_sum < 2^32
+ * Returns %rax in 0..65535 = exact RFC 1071 16-bit one's-complement checksum.
+ */
+typedef uint64_t (*noble_rfc1071_cksum_fn)(const uint8_t *data, int64_t n, uint64_t init_sum);
+void noble_net_register_cksum_fn(noble_rfc1071_cksum_fn fn);
+uint64_t noble_net_get_cksum_calls(void);
+uint64_t noble_net_get_cksum_precond_rejects(void);
+
 /* Polls virtio-net RX/TX rings & runs Ethernet/ARP/IPv4/ICMP/TCP server until
  * `*out_shutdown` is requested (returns 0) or fatal error.
  */
@@ -206,6 +217,17 @@ const char *noble_virtio_net_transport(void);
 /* Optional MMIO page-table mapper callback registered by unikernel.c before noble_virtio_net_init. */
 void noble_net_register_mmio_map_cb(noble_mmio_map_fn map_fn);
 
+/* Optional nanoda-verified Noble RFC 1071 Internet Checksum kernel (X86_64CksumSem.lean, 215B PIC):
+ *   %rdi = data     : readable span [data, data + n)
+ *   %rsi = n        : 0 <= n < 2^30
+ *   %rdx = init_sum : 0 <= init_sum < 2^32
+ * Returns %rax in 0..65535 = exact RFC 1071 16-bit one's-complement checksum.
+ */
+typedef uint64_t (*noble_rfc1071_cksum_fn)(const uint8_t *data, int64_t n, uint64_t init_sum);
+void noble_net_register_cksum_fn(noble_rfc1071_cksum_fn fn);
+uint64_t noble_net_get_cksum_calls(void);
+uint64_t noble_net_get_cksum_precond_rejects(void);
+
 /* Polls virtio-net RX/TX rings & runs Ethernet/ARP/IPv4/ICMP/TCP server until
  * `*out_shutdown` is requested (returns 0) or fatal error.
  */
@@ -300,6 +322,27 @@ static inline int32_t tcp_seq_diff(uint32_t a, uint32_t b) {
     return (int32_t)(a - b);
 }
 
+#define NOBLE_CKSUM_MAX_LEN (1ULL << 30)
+
+static noble_rfc1071_cksum_fn g_noble_cksum_fn = NULL;
+static uint64_t g_noble_cksum_calls = 0ULL;
+static uint64_t g_noble_cksum_precond_rejects = 0ULL;
+
+void noble_net_register_cksum_fn(noble_rfc1071_cksum_fn fn) {
+    g_noble_cksum_fn = fn;
+    g_noble_cksum_calls = 0ULL;
+    g_noble_cksum_precond_rejects = 0ULL;
+}
+
+uint64_t noble_net_get_cksum_calls(void) {
+    return g_noble_cksum_calls;
+}
+
+uint64_t noble_net_get_cksum_precond_rejects(void) {
+    return g_noble_cksum_precond_rejects;
+}
+
+#ifndef NOBLE_VERIFIED_CKSUM_ONLY
 static uint32_t csum_add_bytes(uint32_t sum, const uint8_t *buf, size_t len) {
     size_t i = 0;
     while (i + 1u < len) {
@@ -318,9 +361,33 @@ static uint16_t csum_finish(uint32_t sum) {
     }
     return (uint16_t)(~sum & 0xFFFFu);
 }
+#endif
+
+/* Routes IPv4 header, ICMP echo, and TCP segment RFC 1071 checksums through Noble's
+ * nanoda-proved rfc1071_cksum_u8 kernel whenever registered, enforcing call-contract
+ * preconditions (0 <= n < 2^30, 0 <= init_sum < 2^32, non-wrapping span [buf, buf+n)). */
+__attribute__((noinline))
+static uint16_t noble_cksum16(const uint8_t *buf, size_t len, uint32_t init_sum) {
+    if (g_noble_cksum_fn != NULL) {
+        uint64_t n = (uint64_t)len;
+        uint64_t in_lo = (uint64_t)(uintptr_t)buf;
+        uint64_t in_hi = 0ULL;
+        if (n < NOBLE_CKSUM_MAX_LEN && !__builtin_add_overflow(in_lo, n, &in_hi)) {
+            uint64_t res = g_noble_cksum_fn(buf, (int64_t)n, (uint64_t)init_sum);
+            g_noble_cksum_calls++;
+            return (uint16_t)(res & 0xFFFFu);
+        }
+        g_noble_cksum_precond_rejects++;
+    }
+#ifdef NOBLE_VERIFIED_CKSUM_ONLY
+    return 0xFFFFu;
+#else
+    return csum_finish(csum_add_bytes(init_sum, buf, len));
+#endif
+}
 
 static uint16_t ipv4_hdr_csum(const uint8_t *hdr, size_t ihl_bytes) {
-    return csum_finish(csum_add_bytes(0u, hdr, ihl_bytes));
+    return noble_cksum16(hdr, ihl_bytes, 0u);
 }
 
 static uint16_t tcp_ipv4_csum(
@@ -328,13 +395,14 @@ static uint16_t tcp_ipv4_csum(
     const uint8_t dst_ip[4],
     const uint8_t *tcp_seg,
     size_t tcp_len) {
-    uint32_t sum = 0u;
-    sum = csum_add_bytes(sum, src_ip, 4u);
-    sum = csum_add_bytes(sum, dst_ip, 4u);
-    sum += 6u; /* IPPROTO_TCP */
-    sum += (uint32_t)tcp_len;
-    sum = csum_add_bytes(sum, tcp_seg, tcp_len);
-    return csum_finish(sum);
+    uint32_t pseudo = 0u;
+    pseudo += ((uint32_t)src_ip[0] << 8) | (uint32_t)src_ip[1];
+    pseudo += ((uint32_t)src_ip[2] << 8) | (uint32_t)src_ip[3];
+    pseudo += ((uint32_t)dst_ip[0] << 8) | (uint32_t)dst_ip[1];
+    pseudo += ((uint32_t)dst_ip[2] << 8) | (uint32_t)dst_ip[3];
+    pseudo += 6u; /* IPPROTO_TCP */
+    pseudo += (uint32_t)tcp_len;
+    return noble_cksum16(tcp_seg, tcp_len, pseudo);
 }
 
 /* =========================================================================
@@ -608,7 +676,7 @@ static void handle_icmp(
         st->rx_bad_frames++;
         return;
     }
-    if (csum_finish(csum_add_bytes(0u, icmp, icmp_len)) != 0u) {
+    if (noble_cksum16(icmp, icmp_len, 0u) != 0u) {
         st->rx_bad_frames++;
         return;
     }
@@ -648,7 +716,7 @@ static void handle_icmp(
     rep[1] = 0u;
     rep[2] = 0u;
     rep[3] = 0u;
-    wr_be16(rep + 2u, csum_finish(csum_add_bytes(0u, rep, icmp_len)));
+    wr_be16(rep + 2u, noble_cksum16(rep, icmp_len, 0u));
 
     emit_eth_wrapper(st, emit_frame, emit_ctx, f, eth_total);
 }
@@ -2405,6 +2473,23 @@ static void assert_valid_ipv4_tcp(const uint8_t *f, size_t len) {
     assert(tcp_csum_verify(ip + 12, ip + 16, tcp, tcp_len) == 0);
 }
 
+static uint64_t mock_noble_rfc1071_cksum(const uint8_t *data, int64_t n, uint64_t init_sum) {
+    uint64_t sum = init_sum;
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t b = (uint64_t)data[i];
+        sum += ((i & 1) == 0) ? (b << 8) : b;
+    }
+    while ((sum >> 16) != 0ULL) {
+        sum = (sum & 0xFFFFULL) + (sum >> 16);
+    }
+    return (~sum) & 0xFFFFULL;
+}
+
+static uint64_t stub_noble_cksum_dead(const uint8_t *data, int64_t n, uint64_t init_sum) {
+    (void)data; (void)n; (void)init_sum;
+    return 0xDEADULL;
+}
+
 int main(void) {
     for (size_t i = 0; i < 4000; i++) {
         g_large_pattern[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
@@ -2426,6 +2511,9 @@ int main(void) {
     noble_net_state_t st;
     noble_net_state_init(&st, GUEST_MAC, &cfg);
     noble_net_set_close_cb(&st, mock_on_close);
+    noble_net_register_cksum_fn(mock_noble_rfc1071_cksum);
+    assert(noble_net_get_cksum_calls() == 0);
+    assert(noble_net_get_cksum_precond_rejects() == 0);
 
     /* 1. ARP request -> exact valid ARP reply */
     {
@@ -2774,6 +2862,20 @@ int main(void) {
         assert_valid_ipv4_tcp(cap.frames[0], cap.lens[0]);
         assert(memcmp(cap.frames[0] + 54, "+OK\r\n", 5) == 0);
         assert(cap.frames[1][34 + 13] == 0x11);
+    }
+
+    assert(noble_net_get_cksum_calls() > 100);
+    assert(noble_net_get_cksum_precond_rejects() == 0);
+
+    /* 5. Load-bearing cksum ablation: stub returning 0xDEAD MUST drop valid TCP SYN! */
+    {
+        uint8_t pkt[1600];
+        capture_t cap = {0};
+        noble_net_register_cksum_fn(stub_noble_cksum_dead);
+        size_t n = build_tcp_frame(pkt, PEER_IP, 46000, 6379, 900001u, 0, 0x02, NULL, 0);
+        assert(noble_net_process_eth_frame(&st, pkt, n, cap_emit, &cap) == 0);
+        assert(cap.count == 0);
+        assert(noble_net_get_cksum_calls() == 1);
     }
 
     printf("ALL_PROTOCOL_TESTS_PASS rx_calls=%d close_calls=%d\n", g_rx_calls, g_close_calls);

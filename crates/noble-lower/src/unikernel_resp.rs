@@ -30,12 +30,34 @@ typedef int64_t (*noble_resp_index_fn)(
     int64_t n,
     int64_t max_offsets);
 
+/* Load-bearing Noble 64-bit FNV-1a key hasher ABI (X86_64Fnv1aSem.lean, 47B PIC):
+ *   %rdi = input : readable span [input, input + n)
+ *   %rsi = n     : 0 <= n < 2^62
+ * Returns %rax : 64-bit FNV-1a hash (offset = 0xcbf29ce484222325, prime = 0x100000001b3).
+ */
+typedef uint64_t (*noble_fnv1a_hash_fn)(const uint8_t *input, int64_t n);
+
+/* Load-bearing Noble AVX-512BW 64B/iter key equality ABI (X86_64MemEqSem.lean, 134B PIC):
+ *   %rdi = a : readable span [a, a + n)
+ *   %rsi = b : readable span [b, b + n)
+ *   %rdx = n : 0 <= n < 2^62
+ * Returns %rax = 1 iff ∀ i < n, a[i] == b[i], else 0. Pure read-only.
+ */
+typedef int64_t (*noble_bytes_eq_fn)(const uint8_t *a, const uint8_t *b, int64_t n);
+
+/* Optional u64 counter provider callback (e.g. noble_net_get_cksum_calls for INFO telemetry). */
+typedef uint64_t (*noble_u64_counter_fn)(void);
+
 typedef struct {
     uint64_t k1_calls;
     uint64_t k1_ctrl_bytes;
     uint64_t index_calls;
     uint64_t index_lf_found;
     uint64_t index_precond_rejects;
+    uint64_t fnv1a_calls;
+    uint64_t fnv1a_precond_rejects;
+    uint64_t memeq_calls;
+    uint64_t memeq_precond_rejects;
     uint64_t rx_bytes;
     uint64_t cmds_served;
     uint64_t live_keys;
@@ -51,6 +73,14 @@ void noble_resp_engine_init(
     noble_resp_index_fn resp_index_fn,
     noble_k1_scan_fn k1_opt_fn,
     int is_verified_indexer);
+
+/* Registers Noble's nanoda-proved FNV-1a key hasher & AVX-512BW key equality kernels. */
+void noble_resp_register_kv_kernels(
+    noble_fnv1a_hash_fn fnv1a_fn,
+    noble_bytes_eq_fn bytes_eq_fn);
+
+/* Registers optional checksum call counter callback so INFO reports live cksum_calls. */
+void noble_resp_set_cksum_counter_fn(noble_u64_counter_fn fn);
 
 /* Sets the active VirtIO transport label reported in INFO telemetry. */
 void noble_resp_set_transport(const char *transport_name);
@@ -153,11 +183,14 @@ static uint8_t            g_info_scratch[1024];
 /* Dedicated static .bss output buffers strictly disjoint from conn->rx_buf and %rsp stack. */
 static int64_t             g_k1_out_stats[2];
 static uint64_t            g_lf_offsets[NOBLE_RESP_MAX_OFFSETS] __attribute__((aligned(64)));
-static noble_k1_scan_fn    g_k1_fn;
-static noble_resp_index_fn g_resp_index_fn;
-static int                 g_is_verified_indexer;
-static const char         *g_transport_name = "unknown";
-static noble_resp_stats_t  g_stats;
+static noble_k1_scan_fn     g_k1_fn;
+static noble_resp_index_fn  g_resp_index_fn;
+static noble_fnv1a_hash_fn  g_fnv1a_fn;
+static noble_bytes_eq_fn    g_bytes_eq_fn;
+static noble_u64_counter_fn g_cksum_counter_fn;
+static int                  g_is_verified_indexer;
+static const char          *g_transport_name = "unknown";
+static noble_resp_stats_t   g_stats;
 
 /* ============================================================================
  * Freestanding Memory & String Primitives (zero libc dependencies)
@@ -197,6 +230,7 @@ static void resp_memset(void *dst, uint8_t val, size_t n) {
     }
 }
 
+#ifndef NOBLE_VERIFIED_KV_ONLY
 NOBLE_NO_BUILTIN
 static int resp_memcmp(const void *a, const void *b, size_t n) {
     const uint8_t *pa = (const uint8_t *)a;
@@ -208,6 +242,7 @@ static int resp_memcmp(const void *a, const void *b, size_t n) {
     }
     return 0;
 }
+#endif
 
 static size_t resp_cstr_len(const char *s) {
     size_t n = 0u;
@@ -429,13 +464,53 @@ static int noble_invoke_verified_resp_index(
 /* ============================================================================
  * Static Zero-Alloc Open-Addressed FNV-1a KV Store + Semispace Slab GC
  * ============================================================================ */
+__attribute__((noinline))
 static uint64_t kv_fnv1a_64(const uint8_t *data, size_t len) {
+    if (g_fnv1a_fn != (noble_fnv1a_hash_fn)0) {
+        uint64_t n = (uint64_t)len;
+        uint64_t in_lo = (uint64_t)(uintptr_t)data;
+        uint64_t in_hi = 0ULL;
+        if (n < NOBLE_K1_MAX_LEN && !__builtin_add_overflow(in_lo, n, &in_hi)) {
+            uint64_t h = g_fnv1a_fn(data, (int64_t)n);
+            g_stats.fnv1a_calls++;
+            return h;
+        }
+        g_stats.fnv1a_precond_rejects++;
+    }
+#ifdef NOBLE_VERIFIED_KV_ONLY
+    return 14695981039346656037ULL;
+#else
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < len; i++) {
         h ^= (uint64_t)data[i];
         h *= 1099511628211ULL;
     }
     return h;
+#endif
+}
+
+__attribute__((noinline))
+static int kv_key_eq(const uint8_t *a, const uint8_t *b, size_t len) {
+    if (g_bytes_eq_fn != (noble_bytes_eq_fn)0) {
+        uint64_t n = (uint64_t)len;
+        uint64_t a_lo = (uint64_t)(uintptr_t)a;
+        uint64_t b_lo = (uint64_t)(uintptr_t)b;
+        uint64_t a_hi = 0ULL;
+        uint64_t b_hi = 0ULL;
+        if (n < NOBLE_K1_MAX_LEN &&
+            !__builtin_add_overflow(a_lo, n, &a_hi) &&
+            !__builtin_add_overflow(b_lo, n, &b_hi)) {
+            int64_t eq = g_bytes_eq_fn(a, b, (int64_t)n);
+            g_stats.memeq_calls++;
+            return (eq != 0) ? 1 : 0;
+        }
+        g_stats.memeq_precond_rejects++;
+    }
+#ifdef NOBLE_VERIFIED_KV_ONLY
+    return 0;
+#else
+    return resp_memcmp(a, b, len) == 0;
+#endif
 }
 
 static void kv_compact_semispace(void) {
@@ -513,7 +588,7 @@ static int kv_find_slot(const uint8_t *key, size_t key_len, uint64_t hash, uint3
         if (st == KV_SLOT_LIVE &&
             g_kv_table[idx].hash == hash &&
             (size_t)g_kv_table[idx].key_len == key_len &&
-            resp_memcmp(slab + g_kv_table[idx].key_off, key, key_len) == 0) {
+            kv_key_eq(slab + g_kv_table[idx].key_off, key, key_len)) {
             *out_slot = idx;
             return 1;
         }
@@ -555,7 +630,7 @@ static int kv_set(const uint8_t *key, size_t key_len, const uint8_t *val, size_t
         }
         if (g_kv_table[idx].hash == hash &&
             (size_t)g_kv_table[idx].key_len == key_len &&
-            resp_memcmp(g_kv_slabs[g_active_space] + g_kv_table[idx].key_off, key, key_len) == 0) {
+            kv_key_eq(g_kv_slabs[g_active_space] + g_kv_table[idx].key_off, key, key_len)) {
             target_slot = idx;
             found = 1;
             break;
@@ -746,6 +821,28 @@ static size_t build_info_payload(uint8_t *out, size_t cap) {
         (void)rw_write_u64(&w, g_stats.index_lf_found);
         (void)rw_write_cstr(&w, "\r\nindex_precond_rejects:");
         (void)rw_write_u64(&w, g_stats.index_precond_rejects);
+        if (g_fnv1a_fn != (noble_fnv1a_hash_fn)0) {
+            (void)rw_write_cstr(&w, "\r\nfnv1a_calls:");
+            (void)rw_write_u64(&w, g_stats.fnv1a_calls);
+            (void)rw_write_cstr(&w, "\r\nfnv1a_precond_rejects:");
+            (void)rw_write_u64(&w, g_stats.fnv1a_precond_rejects);
+        }
+        if (g_bytes_eq_fn != (noble_bytes_eq_fn)0) {
+            (void)rw_write_cstr(&w, "\r\nmemeq_calls:");
+            (void)rw_write_u64(&w, g_stats.memeq_calls);
+            (void)rw_write_cstr(&w, "\r\nmemeq_precond_rejects:");
+            (void)rw_write_u64(&w, g_stats.memeq_precond_rejects);
+        }
+        if (g_cksum_counter_fn != (noble_u64_counter_fn)0) {
+            (void)rw_write_cstr(&w, "\r\ncksum_calls:");
+            (void)rw_write_u64(&w, g_cksum_counter_fn());
+        }
+        if (g_fnv1a_fn != (noble_fnv1a_hash_fn)0 &&
+            g_bytes_eq_fn != (noble_bytes_eq_fn)0 &&
+            g_cksum_counter_fn != (noble_u64_counter_fn)0) {
+            (void)rw_write_cstr(&w, "\r\nverified_kernels_count:4");
+            (void)rw_write_cstr(&w, "\r\nverified_kernels:resp_index_lf_avx512,fnv1a_hash_u8,bytes_eq_avx512,rfc1071_cksum_u8");
+        }
         if (g_k1_fn != (noble_k1_scan_fn)0) {
             (void)rw_write_cstr(&w, "\r\nk1_calls:");
             (void)rw_write_u64(&w, g_stats.k1_calls);
@@ -1222,8 +1319,22 @@ void noble_resp_engine_init(
     g_k1_out_stats[1] = 0;
     g_resp_index_fn = resp_index_fn;
     g_k1_fn = k1_opt_fn;
+    g_fnv1a_fn = (noble_fnv1a_hash_fn)0;
+    g_bytes_eq_fn = (noble_bytes_eq_fn)0;
+    g_cksum_counter_fn = (noble_u64_counter_fn)0;
     g_is_verified_indexer = is_verified_indexer ? 1 : 0;
     resp_memset(&g_stats, 0u, sizeof(g_stats));
+}
+
+void noble_resp_register_kv_kernels(
+    noble_fnv1a_hash_fn fnv1a_fn,
+    noble_bytes_eq_fn bytes_eq_fn) {
+    g_fnv1a_fn = fnv1a_fn;
+    g_bytes_eq_fn = bytes_eq_fn;
+}
+
+void noble_resp_set_cksum_counter_fn(noble_u64_counter_fn fn) {
+    g_cksum_counter_fn = fn;
 }
 
 void noble_resp_set_transport(const char *transport_name) {
@@ -1550,6 +1661,26 @@ static int64_t stub_resp_index_zero(
     return 0;
 }
 
+static uint64_t mock_fnv1a_hash_u8(const uint8_t *input, int64_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (int64_t i = 0; i < n; i++) {
+        h ^= (uint64_t)input[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int64_t mock_bytes_eq_avx512(const uint8_t *a, const uint8_t *b, int64_t n) {
+    for (int64_t i = 0; i < n; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+static uint64_t mock_cksum_calls(void) {
+    return 42ULL;
+}
+
 static uint8_t g_tx[262144];
 static uint8_t g_rx[262144];
 
@@ -1574,8 +1705,10 @@ int main(void) {
     assert(stub_st.index_lf_found == 0);
     assert(stub_st.cmds_served == 0);
 
-    /* Now bind real offset-array indexer (ZERO C '\n' scanning!) */
+    /* Now bind real offset-array indexer + FNV-1a + AVX-512 bytes_eq + cksum counter */
     noble_resp_engine_init(mock_resp_index_lf, NULL, 1);
+    noble_resp_register_kv_kernels(mock_fnv1a_hash_u8, mock_bytes_eq_avx512);
+    noble_resp_set_cksum_counter_fn(mock_cksum_calls);
     noble_resp_set_transport("virtio_pci_modern_mmio");
 
     /* 1. PING, PING msg, inline PING, case-insensitive pInG */
@@ -1760,6 +1893,10 @@ int main(void) {
     assert(strstr((char *)g_tx, "index_calls:") != NULL);
     assert(strstr((char *)g_tx, "index_lf_found:") != NULL);
     assert(strstr((char *)g_tx, "index_precond_rejects:0") != NULL);
+    assert(strstr((char *)g_tx, "fnv1a_calls:") != NULL);
+    assert(strstr((char *)g_tx, "memeq_calls:") != NULL);
+    assert(strstr((char *)g_tx, "cksum_calls:42") != NULL);
+    assert(strstr((char *)g_tx, "verified_kernels_count:4") != NULL);
     assert(strstr((char *)g_tx, "cmds_served:") != NULL);
     assert(strstr((char *)g_tx, "live_keys:") != NULL);
 
@@ -1768,6 +1905,10 @@ int main(void) {
     assert(st.index_calls > 100);
     assert(st.index_lf_found > 5000);
     assert(st.index_precond_rejects == 0);
+    assert(st.fnv1a_calls > 1000);
+    assert(st.fnv1a_precond_rejects == 0);
+    assert(st.memeq_calls > 1000);
+    assert(st.memeq_precond_rejects == 0);
     assert(st.slab_compactions > 0);
     assert(st.table_rehashes > 0);
 

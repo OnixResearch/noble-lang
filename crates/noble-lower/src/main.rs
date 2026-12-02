@@ -55,8 +55,9 @@ use noble_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
 use noble_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
 use noble_lower::unikernel::{
     parse_ipv4_octets, run_build_unikernel, BuildUnikernelArgs, UnikernelDiagnosticMode,
-    UnikernelMode, DEFAULT_CLANG_BIN, DEFAULT_GATEWAY_IP, DEFAULT_GUEST_IP, DEFAULT_K1_FN,
-    DEFAULT_K5_FN, DEFAULT_LLD_BIN, DEFAULT_RESP_INDEX_FN,
+    UnikernelMode, DEFAULT_BYTES_EQ_FN, DEFAULT_CKSUM_FN, DEFAULT_CLANG_BIN, DEFAULT_FNV1A_FN,
+    DEFAULT_GATEWAY_IP, DEFAULT_GUEST_IP, DEFAULT_K1_FN, DEFAULT_K5_FN, DEFAULT_LLD_BIN,
+    DEFAULT_RESP_INDEX_FN,
 };
 use noble_lower::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
 use serde::Deserialize;
@@ -1756,46 +1757,72 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("build-unikernel") {
         let rest = &args[2..];
-        let k1_pcc_path = match cli_arg_val(rest, "--k1-pcc") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
+        let fnv1a_pcc_path = cli_arg_val(rest, "--fnv1a-pcc")
+            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+            .map(PathBuf::from);
+        let fnv1a_expected_blake3 = cli_arg_val(rest, "--fnv1a-expected-blake3")
+            .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
+        let fnv1a_fn_name =
+            cli_arg_val(rest, "--fnv1a-fn").unwrap_or_else(|| DEFAULT_FNV1A_FN.to_string());
+        let bytes_eq_pcc_path = cli_arg_val(rest, "--bytes-eq-pcc")
+            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+            .map(PathBuf::from);
+        let bytes_eq_expected_blake3 = cli_arg_val(rest, "--bytes-eq-expected-blake3")
+            .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
+        let bytes_eq_fn_name =
+            cli_arg_val(rest, "--bytes-eq-fn").unwrap_or_else(|| DEFAULT_BYTES_EQ_FN.to_string());
+        let cksum_pcc_path = cli_arg_val(rest, "--cksum-pcc")
+            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+            .map(PathBuf::from);
+        let cksum_expected_blake3 = cli_arg_val(rest, "--cksum-expected-blake3")
+            .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
+        let cksum_fn_name =
+            cli_arg_val(rest, "--cksum-fn").unwrap_or_else(|| DEFAULT_CKSUM_FN.to_string());
+        let is_4kernel_cli = fnv1a_pcc_path.is_some()
+            || bytes_eq_pcc_path.is_some()
+            || cksum_pcc_path.is_some();
+
+        let k1_pcc_path = cli_arg_val(rest, "--k1-pcc")
+            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+            .map(PathBuf::from);
+        let k1_expected_blake3 = cli_arg_val(rest, "--k1-expected-blake3")
+            .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
+        let k5_pcc_path = cli_arg_val(rest, "--k5-pcc")
+            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+            .map(PathBuf::from);
+        let k5_expected_blake3 = cli_arg_val(rest, "--k5-expected-blake3")
+            .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
+
+        if !is_4kernel_cli {
+            if k1_pcc_path.is_none() {
                 println!(
                     "{}",
-                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k1-pcc <PATH> --k1-expected-blake3 <HEX> --k5-pcc <PATH> --k5-expected-blake3 <HEX> --output <PATH> [--mode <selftest|resp-server>] [--diagnostic-mode <normal|wx-write-fault|guard-read-fault|tamper-rx-hash>] [--clang <PATH>] [--lld <PATH>]"})
+                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k1-pcc <PATH> --k1-expected-blake3 <HEX> --k5-pcc <PATH> --k5-expected-blake3 <HEX> --output <PATH> [--mode <selftest|resp-server>] [--diagnostic-mode <normal|wx-write-fault|guard-read-fault|tamper-rx-hash|stub-indexer|stub-cksum>] [--clang <PATH>] [--lld <PATH>]"})
                 );
                 std::process::exit(2);
             }
-        };
-        let k1_expected_blake3 = match cli_arg_val(rest, "--k1-expected-blake3") {
-            Some(h) if !h.trim().is_empty() && !h.starts_with("--") => h,
-            _ => {
+            if k1_expected_blake3.is_none() {
                 println!(
                     "{}",
                     serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k1-expected-blake3 <HEX>"})
                 );
                 std::process::exit(2);
             }
-        };
-        let k5_pcc_path = match cli_arg_val(rest, "--k5-pcc") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
+            if k5_pcc_path.is_none() {
                 println!(
                     "{}",
                     serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k5-pcc <PATH>"})
                 );
                 std::process::exit(2);
             }
-        };
-        let k5_expected_blake3 = match cli_arg_val(rest, "--k5-expected-blake3") {
-            Some(h) if !h.trim().is_empty() && !h.starts_with("--") => h,
-            _ => {
+            if k5_expected_blake3.is_none() {
                 println!(
                     "{}",
                     serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k5-expected-blake3 <HEX>"})
                 );
                 std::process::exit(2);
             }
-        };
+        }
         let output_path = match cli_arg_val(rest, "--output") {
             Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
             _ => {
@@ -1886,6 +1913,15 @@ fn main() {
             resp_index_pcc_path,
             resp_index_expected_blake3,
             resp_index_fn_name,
+            fnv1a_pcc_path,
+            fnv1a_expected_blake3,
+            fnv1a_fn_name,
+            bytes_eq_pcc_path,
+            bytes_eq_expected_blake3,
+            bytes_eq_fn_name,
+            cksum_pcc_path,
+            cksum_expected_blake3,
+            cksum_fn_name,
             guest_ip,
             gateway_ip,
             output_path,

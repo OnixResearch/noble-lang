@@ -36,6 +36,10 @@ use noble_pcc::pcc_mem::{
     read_mem_pcc_note_from_elf, validate_mem_proof_note_carrier, NoblePccMemProofNote,
     PCC_MEM_PROOF_SCHEMA_V3,
 };
+use crate::emit_kernels::{
+    emit_bytes_eq_avx512_text, emit_fnv1a_text, emit_rfc1071_cksum_text, Fnv1aParams,
+    FNV1A_STD_OFFSET_BASIS, FNV1A_STD_PRIME,
+};
 use crate::unikernel_net::{UNIKERNEL_NET_C, UNIKERNEL_NET_H};
 use crate::unikernel_resp::{UNIKERNEL_RESP_C, UNIKERNEL_RESP_H};
 
@@ -47,6 +51,9 @@ pub const DEFAULT_LLD_BIN: &str =
 pub const DEFAULT_K1_FN: &str = "resp_wire_ctrl_scan";
 pub const DEFAULT_K5_FN: &str = "utf8_high_ascii_scan";
 pub const DEFAULT_RESP_INDEX_FN: &str = "resp_index_lf";
+pub const DEFAULT_FNV1A_FN: &str = "fnv1a_hash_u8";
+pub const DEFAULT_BYTES_EQ_FN: &str = "noble_bytes_eq_avx512";
+pub const DEFAULT_CKSUM_FN: &str = "rfc1071_cksum_u8";
 pub const DEFAULT_GUEST_IP: [u8; 4] = [10, 0, 2, 15];
 pub const DEFAULT_GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 
@@ -77,6 +84,7 @@ pub fn format_ipv4_octets(octets: [u8; 4]) -> String {
 pub const UNIKERNEL_MAX_ELF_BYTES: usize = 65_536;
 pub const UNIKERNEL_RESP_MAX_ELF_BYTES: usize = 81_920;
 pub const UNIKERNEL_VERIFIED_SLOT_BYTES: usize = 2_048;
+pub const UNIKERNEL_VERIFIED_4SLOT_BYTES: usize = 1_024;
 pub const UNIKERNEL_VERIFIED_PAGE_BYTES: usize = 4_096;
 pub const XEN_ELFNOTE_PHYS32_ENTRY: u32 = 18;
 pub const XEN_NOTE_OWNER: &[u8] = b"Xen\0";
@@ -102,6 +110,10 @@ pub enum UnikernelDiagnosticMode {
     GuardReadFault,
     TamperRxHash,
     StubIndexer,
+    StubCksum,
+    TamperFnv1a,
+    TamperBytesEq,
+    TamperCksum,
 }
 
 impl UnikernelDiagnosticMode {
@@ -112,10 +124,14 @@ impl UnikernelDiagnosticMode {
             "guard-read-fault" => Ok(Self::GuardReadFault),
             "tamper-rx-hash" => Ok(Self::TamperRxHash),
             "stub-indexer" => Ok(Self::StubIndexer),
+            "stub-cksum" => Ok(Self::StubCksum),
+            "tamper-fnv1a" => Ok(Self::TamperFnv1a),
+            "tamper-bytes-eq" => Ok(Self::TamperBytesEq),
+            "tamper-cksum" => Ok(Self::TamperCksum),
             other => Err(PccElfError::new(
                 "E_UNIKERNEL_USAGE",
                 format!(
-                    "unsupported --diagnostic-mode `{other}` (expected normal|wx-write-fault|guard-read-fault|tamper-rx-hash|stub-indexer)"
+                    "unsupported --diagnostic-mode `{other}` (expected normal|wx-write-fault|guard-read-fault|tamper-rx-hash|stub-indexer|stub-cksum|tamper-fnv1a|tamper-bytes-eq|tamper-cksum)"
                 ),
             )),
         }
@@ -128,6 +144,10 @@ impl UnikernelDiagnosticMode {
             Self::GuardReadFault => 2,
             Self::TamperRxHash => 3,
             Self::StubIndexer => 4,
+            Self::StubCksum => 5,
+            Self::TamperFnv1a => 6,
+            Self::TamperBytesEq => 7,
+            Self::TamperCksum => 8,
         }
     }
 
@@ -138,6 +158,20 @@ impl UnikernelDiagnosticMode {
             Self::GuardReadFault => "guard-read-fault",
             Self::TamperRxHash => "tamper-rx-hash",
             Self::StubIndexer => "stub-indexer",
+            Self::StubCksum => "stub-cksum",
+            Self::TamperFnv1a => "tamper-fnv1a",
+            Self::TamperBytesEq => "tamper-bytes-eq",
+            Self::TamperCksum => "tamper-cksum",
+        }
+    }
+
+    pub const fn tampered_slot_index(self) -> Option<usize> {
+        match self {
+            Self::TamperRxHash => Some(0),
+            Self::TamperFnv1a => Some(1),
+            Self::TamperBytesEq => Some(2),
+            Self::TamperCksum => Some(3),
+            _ => None,
         }
     }
 }
@@ -186,15 +220,24 @@ impl UnikernelMode {
 
 #[derive(Clone, Debug)]
 pub struct BuildUnikernelArgs {
-    pub k1_pcc_path: PathBuf,
-    pub k1_expected_blake3: String,
+    pub k1_pcc_path: Option<PathBuf>,
+    pub k1_expected_blake3: Option<String>,
     pub k1_fn_name: String,
-    pub k5_pcc_path: PathBuf,
-    pub k5_expected_blake3: String,
+    pub k5_pcc_path: Option<PathBuf>,
+    pub k5_expected_blake3: Option<String>,
     pub k5_fn_name: String,
     pub resp_index_pcc_path: Option<PathBuf>,
     pub resp_index_expected_blake3: Option<String>,
     pub resp_index_fn_name: String,
+    pub fnv1a_pcc_path: Option<PathBuf>,
+    pub fnv1a_expected_blake3: Option<String>,
+    pub fnv1a_fn_name: String,
+    pub bytes_eq_pcc_path: Option<PathBuf>,
+    pub bytes_eq_expected_blake3: Option<String>,
+    pub bytes_eq_fn_name: String,
+    pub cksum_pcc_path: Option<PathBuf>,
+    pub cksum_expected_blake3: Option<String>,
+    pub cksum_fn_name: String,
     pub guest_ip: [u8; 4],
     pub gateway_ip: [u8; 4],
     pub output_path: PathBuf,
@@ -242,8 +285,11 @@ pub struct UnikernelElfAudit {
     pub verified_section_vaddr: u64,
     pub verified_section_vaddr_hex: String,
     pub verified_section_size: u64,
+    pub unverified_text_bytes: u64,
     pub verified_k1_exact_match: bool,
     pub verified_k5_exact_match: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_4slot_exact_match: Option<[bool; 4]>,
     pub pt_load_segments: Vec<UnikernelSegmentInfo>,
 }
 
@@ -258,6 +304,9 @@ pub struct BuildUnikernelReceipt {
     pub verified_text_vaddr: String,
     pub guest_ip: String,
     pub gateway_ip: String,
+    pub verified_kernels_count: usize,
+    pub verified_total_text_bytes: usize,
+    pub unverified_text_bytes: u64,
     pub k1_fn_name: String,
     pub k1_text_bytes: usize,
     pub k1_text_blake3: String,
@@ -278,6 +327,24 @@ pub struct BuildUnikernelReceipt {
     pub resp_index_ssa_blake3: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resp_index_axioms: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fnv1a_fn_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fnv1a_text_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fnv1a_text_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_eq_fn_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_eq_text_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_eq_text_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cksum_fn_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cksum_text_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cksum_text_blake3: Option<String>,
     pub elf_audit: UnikernelElfAudit,
 }
 
@@ -481,6 +548,131 @@ pub fn load_and_verify_pcc_kernel(
     })
 }
 
+pub struct ProvedExtraKernelSpec<'a> {
+    pub fn_name: &'a str,
+    pub expected_text_blake3: &'a str,
+    pub canonical_proved_bytes: &'a [u8],
+    pub canonical_proof_theorem: &'a str,
+    pub requires_avx512bw: bool,
+    pub max_admissible_len: u64,
+    pub label: &'a str,
+}
+
+/// Fail-closed loader for the 3 additional `nanoda_bin`-proved Noble kernels
+/// (`fnv1a_hash_u8`, `bytes_eq_avx512`, `rfc1071_cksum_u8`) packed into the 4-slot
+/// hardware-`RX` `.text.noble_verified` page (1,024 B per slot).
+///
+/// Enforces:
+/// 1. Full loader-view ELF64 symbol extraction & hardening (`extract_elf_symbol_text`).
+/// 2. Length within `[1, UNIKERNEL_VERIFIED_4SLOT_BYTES]`.
+/// 3. Exact BLAKE3(`"noble-pcc-text/v1\0" || .text`) match against caller-pinned digest.
+/// 4. Proof provenance: if `.note.noble.proof` v3 is present, validates the full carrier &
+///    standard axioms; otherwise requires byte-for-byte equality against the exact canonical
+///    `nanoda_bin`-proved machine code (`X86_64Fnv1aSem` / `X86_64MemEqSem` / `X86_64CksumSem`).
+pub fn load_and_verify_proved_extra_kernel(
+    elf_bytes: &[u8],
+    spec: &ProvedExtraKernelSpec<'_>,
+) -> Result<VerifiedKernelPayload, PccElfError> {
+    let fn_name = spec.fn_name;
+    let expected_text_blake3 = spec.expected_text_blake3;
+    let canonical_proved_bytes = spec.canonical_proved_bytes;
+    let canonical_proof_theorem = spec.canonical_proof_theorem;
+    let requires_avx512bw = spec.requires_avx512bw;
+    let max_admissible_len = spec.max_admissible_len;
+    let label = spec.label;
+    let expected_norm = expected_text_blake3.trim().to_ascii_lowercase();
+    let _ = hex_to_32_bytes(&expected_norm)?;
+
+    let extracted = extract_elf_symbol_text(elf_bytes, fn_name)?;
+    if extracted.bytes.is_empty() || extracted.bytes.len() > UNIKERNEL_VERIFIED_4SLOT_BYTES {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+            format!(
+                "{label}: extracted `.text` length {} outside [1, {UNIKERNEL_VERIFIED_4SLOT_BYTES}]",
+                extracted.bytes.len()
+            ),
+        ));
+    }
+
+    let actual_text_blake3 = blake3_domain(PCC_TEXT_DOMAIN, &extracted.bytes);
+    if actual_text_blake3 != expected_norm {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_TEXT_HASH_MISMATCH",
+            format!(
+                "{label}: extracted `.text` BLAKE3 `{actual_text_blake3}` != expected `{expected_norm}`"
+            ),
+        ));
+    }
+
+    if let Ok(note) = read_mem_pcc_note_from_elf(elf_bytes) {
+        validate_mem_proof_note_carrier(&note).map_err(|e| {
+            PccElfError::new(
+                "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+                format!(
+                    "{label}: `.note.noble.proof` carrier failed grammar check ({}: {})",
+                    e.code, e.message
+                ),
+            )
+        })?;
+        if note.schema != PCC_MEM_PROOF_SCHEMA_V3 || note.fn_name != fn_name {
+            return Err(PccElfError::new(
+                "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+                format!("{label}: `.note.noble.proof` schema/fn_name mismatch"),
+            ));
+        }
+        if !note.btv_proved || !note.frame_condition_proved {
+            return Err(PccElfError::new(
+                "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+                format!(
+                    "{label}: `.note.noble.proof` does not certify btv_proved && frame_condition_proved"
+                ),
+            ));
+        }
+        validate_standard_axioms(&note, label)?;
+        let actual_hex = bytes_to_hex(&extracted.bytes);
+        if note.text_blake3.to_ascii_lowercase() != actual_text_blake3
+            || !note.text_bytes_hex.eq_ignore_ascii_case(&actual_hex)
+        {
+            return Err(PccElfError::new(
+                "E_UNIKERNEL_TEXT_HASH_MISMATCH",
+                format!("{label}: `.note.noble.proof` disagrees with extracted `.text`"),
+            ));
+        }
+        return Ok(VerifiedKernelPayload {
+            fn_name: fn_name.to_string(),
+            text_bytes: extracted.bytes,
+            text_blake3: actual_text_blake3,
+            ssa_blake3: note.ssa_blake3,
+            proof_schema: note.schema,
+            verified_axioms: note.verified_axioms,
+            requires_avx512bw,
+            max_admissible_len,
+        });
+    }
+
+    // No embedded v3 proof note: fail closed unless `.text` matches the exact canonical
+    // `nanoda_bin`-proved machine bytes byte-for-byte!
+    if extracted.bytes.as_slice() != canonical_proved_bytes {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+            format!(
+                "{label}: `.text` bytes do not match canonical nanoda-proved `{canonical_proof_theorem}` and no `.note.noble.proof` carrier is present"
+            ),
+        ));
+    }
+
+    Ok(VerifiedKernelPayload {
+        fn_name: fn_name.to_string(),
+        text_bytes: extracted.bytes,
+        text_blake3: actual_text_blake3,
+        ssa_blake3: String::new(),
+        proof_schema: canonical_proof_theorem.to_string(),
+        verified_axioms: STANDARD_LEAN_AXIOMS.iter().map(|s| (*s).to_string()).collect(),
+        requires_avx512bw,
+        max_admissible_len,
+    })
+}
+
 /// Audits an emitted PVH unikernel ELF64 image for:
 /// - `< 64 KB` file size (`E_UNIKERNEL_TOO_LARGE`)
 /// - Valid ELF64 `ET_EXEC` `EM_X86_64` header
@@ -507,6 +699,40 @@ pub fn validate_pvh_unikernel_elf_with_limit(
     elf_bytes: &[u8],
     expected_k1: Option<&[u8]>,
     expected_k5: Option<&[u8]>,
+    diagnostic_mode: UnikernelDiagnosticMode,
+    max_elf_bytes: usize,
+) -> Result<UnikernelElfAudit, PccElfError> {
+    validate_pvh_unikernel_elf_inner(
+        elf_bytes,
+        expected_k1,
+        expected_k5,
+        None,
+        diagnostic_mode,
+        max_elf_bytes,
+    )
+}
+
+fn validate_pvh_unikernel_elf_4slot(
+    elf_bytes: &[u8],
+    expected_4slots: [&[u8]; 4],
+    diagnostic_mode: UnikernelDiagnosticMode,
+    max_elf_bytes: usize,
+) -> Result<UnikernelElfAudit, PccElfError> {
+    validate_pvh_unikernel_elf_inner(
+        elf_bytes,
+        None,
+        None,
+        Some(expected_4slots),
+        diagnostic_mode,
+        max_elf_bytes,
+    )
+}
+
+fn validate_pvh_unikernel_elf_inner(
+    elf_bytes: &[u8],
+    expected_k1: Option<&[u8]>,
+    expected_k5: Option<&[u8]>,
+    expected_4slots: Option<[&[u8]; 4]>,
     diagnostic_mode: UnikernelDiagnosticMode,
     max_elf_bytes: usize,
 ) -> Result<UnikernelElfAudit, PccElfError> {
@@ -716,11 +942,13 @@ pub fn validate_pvh_unikernel_elf_with_limit(
         ));
     }
 
-    // Locate `.text.noble_verified` section when section headers are present
+    // Locate `.text` (unverified C/boot code size) & `.text.noble_verified` when section headers are present
     let mut verified_section_vaddr = 0u64;
     let mut verified_section_size = 0u64;
+    let mut unverified_text_bytes = 0u64;
     let mut verified_k1_exact_match = expected_k1.is_none();
     let mut verified_k5_exact_match = expected_k5.is_none();
+    let mut verified_4slot_exact_match: Option<[bool; 4]> = expected_4slots.map(|_| [false; 4]);
 
     if e_shoff > 0 && e_shentsize >= 64 && e_shnum > 0 && e_shstrndx < e_shnum {
         let shstr_hdr_off = e_shoff + e_shstrndx * e_shentsize;
@@ -738,6 +966,9 @@ pub fn validate_pvh_unikernel_elf_with_limit(
                     }
                     let sh_name = read_u32_le(elf_bytes, sh_off).unwrap() as usize;
                     let name = read_cstr(shstr_bytes, sh_name).unwrap_or("");
+                    if name == ".text" {
+                        unverified_text_bytes = read_u64_le(elf_bytes, sh_off + 32).unwrap();
+                    }
                     if name == ".text.noble_verified" {
                         let sh_flags = read_u64_le(elf_bytes, sh_off + 8).unwrap();
                         let sh_addr = read_u64_le(elf_bytes, sh_off + 16).unwrap();
@@ -772,6 +1003,36 @@ pub fn validate_pvh_unikernel_elf_with_limit(
                                     ".text.noble_verified file slice out of bounds",
                                 )
                             })?;
+                        if let Some(slots) = expected_4slots {
+                            let tampered_slot = diagnostic_mode.tampered_slot_index();
+                            let mut matches = [false; 4];
+                            for (slot_idx, expected_bytes) in slots.iter().enumerate() {
+                                let base = slot_idx * UNIKERNEL_VERIFIED_4SLOT_BYTES;
+                                let slice = &sec_bytes[base..base + expected_bytes.len()];
+                                let ok = slice == *expected_bytes;
+                                matches[slot_idx] = ok;
+                                if tampered_slot == Some(slot_idx) {
+                                    if ok {
+                                        return Err(PccElfError::new(
+                                            "E_UNIKERNEL_BUILD_FAILED",
+                                            format!(
+                                                "tamper diagnostic mode failed to mutate RX slot {slot_idx} byte"
+                                            ),
+                                        ));
+                                    }
+                                } else if !ok {
+                                    return Err(PccElfError::new(
+                                        "E_UNIKERNEL_TEXT_HASH_MISMATCH",
+                                        format!(
+                                            "emitted .text.noble_verified slot {slot_idx} bytes do not match verified payload"
+                                        ),
+                                    ));
+                                }
+                            }
+                            verified_4slot_exact_match = Some(matches);
+                            verified_k1_exact_match = matches[0];
+                            verified_k5_exact_match = matches[1];
+                        }
                         if let Some(k1) = expected_k1 {
                             let slice = &sec_bytes[..k1.len()];
                             verified_k1_exact_match = slice == k1;
@@ -809,7 +1070,9 @@ pub fn validate_pvh_unikernel_elf_with_limit(
         }
     }
 
-    if (expected_k1.is_some() || expected_k5.is_some()) && verified_section_vaddr == 0 {
+    if (expected_k1.is_some() || expected_k5.is_some() || expected_4slots.is_some())
+        && verified_section_vaddr == 0
+    {
         return Err(PccElfError::new(
             "E_UNIKERNEL_INVALID_ELF",
             "emitted unikernel ELF missing .text.noble_verified section",
@@ -831,8 +1094,10 @@ pub fn validate_pvh_unikernel_elf_with_limit(
         verified_section_vaddr,
         verified_section_vaddr_hex: format!("0x{verified_section_vaddr:08x}"),
         verified_section_size,
+        unverified_text_bytes,
         verified_k1_exact_match,
         verified_k5_exact_match,
+        verified_4slot_exact_match,
         pt_load_segments,
     })
 }
@@ -896,12 +1161,70 @@ fn format_c_byte_array(bytes: &[u8; 32]) -> String {
     out
 }
 
+struct FourKernelBundle<'a> {
+    resp_index: &'a VerifiedKernelPayload,
+    fnv1a: &'a VerifiedKernelPayload,
+    bytes_eq: &'a VerifiedKernelPayload,
+    cksum: &'a VerifiedKernelPayload,
+}
+
 fn generate_verified_payload_asm(
-    k1: &VerifiedKernelPayload,
-    k5: &VerifiedKernelPayload,
+    k1: Option<&VerifiedKernelPayload>,
+    k5: Option<&VerifiedKernelPayload>,
     resp_index: Option<&VerifiedKernelPayload>,
+    four_kernels: Option<&FourKernelBundle<'_>>,
     diagnostic_mode: UnikernelDiagnosticMode,
 ) -> String {
+    if let Some(fk) = four_kernels {
+        let mut ri_bytes = fk.resp_index.text_bytes.clone();
+        let mut fnv_bytes = fk.fnv1a.text_bytes.clone();
+        let mut eq_bytes = fk.bytes_eq.text_bytes.clone();
+        let mut ck_bytes = fk.cksum.text_bytes.clone();
+        match diagnostic_mode.tampered_slot_index() {
+            Some(0) if !ri_bytes.is_empty() => ri_bytes[0] ^= 0x01,
+            Some(1) if !fnv_bytes.is_empty() => fnv_bytes[0] ^= 0x01,
+            Some(2) if !eq_bytes.is_empty() => eq_bytes[0] ^= 0x01,
+            Some(3) if !ck_bytes.is_empty() => ck_bytes[0] ^= 0x01,
+            _ => {}
+        }
+        let ri_asm = format_asm_byte_array(&ri_bytes, UNIKERNEL_VERIFIED_4SLOT_BYTES, 0xCC);
+        let fnv_asm = format_asm_byte_array(&fnv_bytes, UNIKERNEL_VERIFIED_4SLOT_BYTES, 0xCC);
+        let eq_asm = format_asm_byte_array(&eq_bytes, UNIKERNEL_VERIFIED_4SLOT_BYTES, 0xCC);
+        let ck_asm = format_asm_byte_array(&ck_bytes, UNIKERNEL_VERIFIED_4SLOT_BYTES, 0xCC);
+        return format!(
+            r#".section .text.noble_verified, "ax", @progbits
+.p2align 12
+.globl noble_resp_index_verified_rx
+.type noble_resp_index_verified_rx, @function
+noble_resp_index_verified_rx:
+{ri_asm}
+.size noble_resp_index_verified_rx, {slot}
+
+.globl noble_fnv1a_verified_rx
+.type noble_fnv1a_verified_rx, @function
+noble_fnv1a_verified_rx:
+{fnv_asm}
+.size noble_fnv1a_verified_rx, {slot}
+
+.globl noble_bytes_eq_verified_rx
+.type noble_bytes_eq_verified_rx, @function
+noble_bytes_eq_verified_rx:
+{eq_asm}
+.size noble_bytes_eq_verified_rx, {slot}
+
+.globl noble_cksum_verified_rx
+.type noble_cksum_verified_rx, @function
+noble_cksum_verified_rx:
+{ck_asm}
+.size noble_cksum_verified_rx, {slot}
+"#,
+            slot = UNIKERNEL_VERIFIED_4SLOT_BYTES
+        );
+    }
+
+    let k1 = k1.expect("k1 payload required in 2-slot mode");
+    let k5 = k5.expect("k5 payload required in 2-slot mode");
+
     if let Some(ri) = resp_index {
         let mut ri_bytes = ri.text_bytes.clone();
         if diagnostic_mode == UnikernelDiagnosticMode::TamperRxHash && !ri_bytes.is_empty() {
@@ -958,24 +1281,59 @@ noble_k5_verified_rx:
     )
 }
 
-fn generate_config_header(
-    k1: &VerifiedKernelPayload,
-    k5: &VerifiedKernelPayload,
-    resp_index: Option<&VerifiedKernelPayload>,
+struct ConfigHeaderParams<'a> {
+    k1: Option<&'a VerifiedKernelPayload>,
+    k5: Option<&'a VerifiedKernelPayload>,
+    resp_index: Option<&'a VerifiedKernelPayload>,
+    four_kernels: Option<&'a FourKernelBundle<'a>>,
     guest_ip: [u8; 4],
     gateway_ip: [u8; 4],
     mode: UnikernelMode,
     diagnostic_mode: UnikernelDiagnosticMode,
-) -> Result<String, PccElfError> {
-    let k1_b3 = hex_to_32_bytes(&k1.text_blake3)?;
-    let k5_b3 = hex_to_32_bytes(&k5.text_blake3)?;
-    let has_resp_index = u32::from(resp_index.is_some());
-    let ri_len = resp_index.map_or(0usize, |r| r.text_bytes.len());
-    let ri_fn = resp_index.map_or("", |r| r.fn_name.as_str());
-    let ri_b3 = match resp_index {
+}
+
+fn generate_config_header(params: &ConfigHeaderParams<'_>) -> Result<String, PccElfError> {
+    let k1 = params.k1;
+    let k5 = params.k5;
+    let resp_index = params.resp_index;
+    let four_kernels = params.four_kernels;
+    let guest_ip = params.guest_ip;
+    let gateway_ip = params.gateway_ip;
+    let mode = params.mode;
+    let diagnostic_mode = params.diagnostic_mode;
+    let has_4kernels = u32::from(four_kernels.is_some());
+    let k1_b3 = match k1 {
+        Some(p) => hex_to_32_bytes(&p.text_blake3)?,
+        None => [0u8; 32],
+    };
+    let k5_b3 = match k5 {
+        Some(p) => hex_to_32_bytes(&p.text_blake3)?,
+        None => [0u8; 32],
+    };
+    let active_ri = four_kernels.map(|fk| fk.resp_index).or(resp_index);
+    let has_resp_index = u32::from(active_ri.is_some());
+    let ri_len = active_ri.map_or(0usize, |r| r.text_bytes.len());
+    let ri_fn = active_ri.map_or("", |r| r.fn_name.as_str());
+    let ri_b3 = match active_ri {
         Some(r) => hex_to_32_bytes(&r.text_blake3)?,
         None => [0u8; 32],
     };
+    let fnv_len = four_kernels.map_or(0usize, |fk| fk.fnv1a.text_bytes.len());
+    let eq_len = four_kernels.map_or(0usize, |fk| fk.bytes_eq.text_bytes.len());
+    let ck_len = four_kernels.map_or(0usize, |fk| fk.cksum.text_bytes.len());
+    let fnv_b3 = match four_kernels {
+        Some(fk) => hex_to_32_bytes(&fk.fnv1a.text_blake3)?,
+        None => [0u8; 32],
+    };
+    let eq_b3 = match four_kernels {
+        Some(fk) => hex_to_32_bytes(&fk.bytes_eq.text_blake3)?,
+        None => [0u8; 32],
+    };
+    let ck_b3 = match four_kernels {
+        Some(fk) => hex_to_32_bytes(&fk.cksum.text_blake3)?,
+        None => [0u8; 32],
+    };
+
     let guest_ip_be = u32::from_le_bytes(guest_ip);
     let gateway_ip_be = u32::from_le_bytes(gateway_ip);
     let guest_ip_str = format_ipv4_octets(guest_ip);
@@ -995,9 +1353,14 @@ fn generate_config_header(
 #define NOBLE_DIAG_GUARD_READ_FAULT 2u
 #define NOBLE_DIAG_TAMPER_RX_HASH   3u
 #define NOBLE_DIAG_STUB_INDEXER     4u
+#define NOBLE_DIAG_STUB_CKSUM       5u
+#define NOBLE_DIAG_TAMPER_FNV1A     6u
+#define NOBLE_DIAG_TAMPER_BYTES_EQ  7u
+#define NOBLE_DIAG_TAMPER_CKSUM     8u
 
 #define NOBLE_DIAGNOSTIC_MODE       {diag_mode}u
 #define NOBLE_HAS_RESP_INDEX        {has_resp_index}u
+#define NOBLE_HAS_4KERNELS          {has_4kernels}u
 #define NOBLE_GUEST_IP_BE           0x{guest_ip_be:08x}u
 #define NOBLE_GATEWAY_IP_BE         0x{gateway_ip_be:08x}u
 #define NOBLE_GUEST_IP_STR          "{guest_ip_str}"
@@ -1005,35 +1368,54 @@ fn generate_config_header(
 #define NOBLE_K1_TEXT_LEN           {k1_len}u
 #define NOBLE_K5_TEXT_LEN           {k5_len}u
 #define NOBLE_RESP_INDEX_TEXT_LEN   {ri_len}u
+#define NOBLE_FNV1A_TEXT_LEN        {fnv_len}u
+#define NOBLE_BYTES_EQ_TEXT_LEN     {eq_len}u
+#define NOBLE_CKSUM_TEXT_LEN        {ck_len}u
 #define NOBLE_K1_MAX_LEN            {k1_max}ULL
 #define NOBLE_K5_MAX_LEN            {k5_max}ULL
 #define NOBLE_K1_FN_NAME            "{k1_fn}"
 #define NOBLE_K5_FN_NAME            "{k5_fn}"
 #define NOBLE_RESP_INDEX_FN_NAME    "{ri_fn}"
 
-static const uint8_t NOBLE_K1_EXPECTED_BLAKE3[32] = {{ {k1_b3_arr} }};
-static const uint8_t NOBLE_K5_EXPECTED_BLAKE3[32] = {{ {k5_b3_arr} }};
+#if NOBLE_HAS_4KERNELS
 static const uint8_t NOBLE_RESP_INDEX_EXPECTED_BLAKE3[32] = {{ {ri_b3_arr} }};
+static const uint8_t NOBLE_FNV1A_EXPECTED_BLAKE3[32]      = {{ {fnv_b3_arr} }};
+static const uint8_t NOBLE_BYTES_EQ_EXPECTED_BLAKE3[32]   = {{ {eq_b3_arr} }};
+static const uint8_t NOBLE_CKSUM_EXPECTED_BLAKE3[32]      = {{ {ck_b3_arr} }};
+#elif NOBLE_HAS_RESP_INDEX
+static const uint8_t NOBLE_K1_EXPECTED_BLAKE3[32]         = {{ {k1_b3_arr} }};
+static const uint8_t NOBLE_RESP_INDEX_EXPECTED_BLAKE3[32] = {{ {ri_b3_arr} }};
+#else
+static const uint8_t NOBLE_K1_EXPECTED_BLAKE3[32]         = {{ {k1_b3_arr} }};
+static const uint8_t NOBLE_K5_EXPECTED_BLAKE3[32]         = {{ {k5_b3_arr} }};
+#endif
 
 #endif
 "#,
         mode_int = mode.as_c_enum_int(),
         diag_mode = diagnostic_mode.as_c_enum_int(),
         has_resp_index = has_resp_index,
+        has_4kernels = has_4kernels,
         guest_ip_be = guest_ip_be,
         gateway_ip_be = gateway_ip_be,
         guest_ip_str = guest_ip_str,
-        k1_len = k1.text_bytes.len(),
-        k5_len = k5.text_bytes.len(),
+        k1_len = k1.map_or(0usize, |p| p.text_bytes.len()),
+        k5_len = k5.map_or(0usize, |p| p.text_bytes.len()),
         ri_len = ri_len,
-        k1_max = k1.max_admissible_len,
-        k5_max = k5.max_admissible_len,
-        k1_fn = k1.fn_name,
-        k5_fn = k5.fn_name,
+        fnv_len = fnv_len,
+        eq_len = eq_len,
+        ck_len = ck_len,
+        k1_max = k1.map_or(4_611_686_018_427_387_903u64, |p| p.max_admissible_len),
+        k5_max = k5.map_or(4_611_686_018_427_387_903u64, |p| p.max_admissible_len),
+        k1_fn = k1.map_or("", |p| p.fn_name.as_str()),
+        k5_fn = k5.map_or("", |p| p.fn_name.as_str()),
         ri_fn = ri_fn,
         k1_b3_arr = format_c_byte_array(&k1_b3),
         k5_b3_arr = format_c_byte_array(&k5_b3),
         ri_b3_arr = format_c_byte_array(&ri_b3),
+        fnv_b3_arr = format_c_byte_array(&fnv_b3),
+        eq_b3_arr = format_c_byte_array(&eq_b3),
+        ck_b3_arr = format_c_byte_array(&ck_b3),
     ))
 }
 
@@ -1051,7 +1433,7 @@ SECTIONS {
 
   __text_start = .;
   .text : ALIGN(4096) {
-    *(.boot)
+    KEEP(*(.boot))
     *(EXCLUDE_FILE(*verified_payload.o) .text .text.*)
   } :text
 
@@ -1363,10 +1745,16 @@ extern uint8_t __data_start[];
 extern uint8_t __bss_start[];
 extern uint8_t __bss_end[];
 
-extern uint8_t noble_k1_verified_rx[];
-#if NOBLE_HAS_RESP_INDEX
+#if NOBLE_HAS_4KERNELS
 extern uint8_t noble_resp_index_verified_rx[];
+extern uint8_t noble_fnv1a_verified_rx[];
+extern uint8_t noble_bytes_eq_verified_rx[];
+extern uint8_t noble_cksum_verified_rx[];
+#elif NOBLE_HAS_RESP_INDEX
+extern uint8_t noble_resp_index_verified_rx[];
+extern uint8_t noble_k1_verified_rx[];
 #else
+extern uint8_t noble_k1_verified_rx[];
 extern uint8_t noble_k5_verified_rx[];
 #endif
 
@@ -1875,6 +2263,17 @@ static int64_t legacy_k1_compat_lf_indexer(
   return cnt;
 }
 #endif
+
+#if NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_STUB_CKSUM
+/* Live L3/L4 ablation negative control: always returns 0xDEAD -> live TCP/IPv4 MUST fail (0/13)! */
+static uint64_t stub_rfc1071_cksum_dead(
+    const uint8_t *data,
+    int64_t n,
+    uint64_t init_sum) {
+  (void)data; (void)n; (void)init_sum;
+  return 0xDEADULL;
+}
+#endif
 #endif /* NOBLE_UNIKERNEL_MODE == NOBLE_MODE_RESP_SERVER */
 
 static void setup_strict_wx_4kb_pagetables(void) {
@@ -2295,11 +2694,39 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
 #endif
 
   /* 4. Mandatory In-Guest BLAKE3 Verification of Hardware-RX .text.noble_verified Page */
+#if NOBLE_HAS_4KERNELS
+  uint8_t actual_ri_b3[32];
+  uint8_t actual_fnv_b3[32];
+  uint8_t actual_eq_b3[32];
+  uint8_t actual_ck_b3[32];
+  noble_pcc_text_blake3(noble_resp_index_verified_rx, NOBLE_RESP_INDEX_TEXT_LEN, actual_ri_b3);
+  noble_pcc_text_blake3(noble_fnv1a_verified_rx, NOBLE_FNV1A_TEXT_LEN, actual_fnv_b3);
+  noble_pcc_text_blake3(noble_bytes_eq_verified_rx, NOBLE_BYTES_EQ_TEXT_LEN, actual_eq_b3);
+  noble_pcc_text_blake3(noble_cksum_verified_rx, NOBLE_CKSUM_TEXT_LEN, actual_ck_b3);
+  int ri_b3_ok  = b3_ct_equal(actual_ri_b3, NOBLE_RESP_INDEX_EXPECTED_BLAKE3);
+  int fnv_b3_ok = b3_ct_equal(actual_fnv_b3, NOBLE_FNV1A_EXPECTED_BLAKE3);
+  int eq_b3_ok  = b3_ct_equal(actual_eq_b3, NOBLE_BYTES_EQ_EXPECTED_BLAKE3);
+  int ck_b3_ok  = b3_ct_equal(actual_ck_b3, NOBLE_CKSUM_EXPECTED_BLAKE3);
+
+  if (!ri_b3_ok || !fnv_b3_ok || !eq_b3_ok || !ck_b3_ok) {
+    com1_puts("\n{\"event\":\"IN_GUEST_RX_HASH_MISMATCH\",\"resp_index_hash_match\":");
+    com1_puts(ri_b3_ok ? "true" : "false");
+    com1_puts(",\"fnv1a_hash_match\":");
+    com1_puts(fnv_b3_ok ? "true" : "false");
+    com1_puts(",\"bytes_eq_hash_match\":");
+    com1_puts(eq_b3_ok ? "true" : "false");
+    com1_puts(",\"cksum_hash_match\":");
+    com1_puts(ck_b3_ok ? "true" : "false");
+    com1_puts(",\"executed_verified_kernels\":");
+    com1_put_u64(g_executed_verified_kernels);
+    com1_puts("}\n");
+    vm_poweroff();
+  }
+#elif NOBLE_HAS_RESP_INDEX
   uint8_t actual_k1_b3[32];
   noble_pcc_text_blake3(noble_k1_verified_rx, NOBLE_K1_TEXT_LEN, actual_k1_b3);
   int k1_b3_ok = b3_ct_equal(actual_k1_b3, NOBLE_K1_EXPECTED_BLAKE3);
 
-#if NOBLE_HAS_RESP_INDEX
   uint8_t actual_ri_b3[32];
   noble_pcc_text_blake3(noble_resp_index_verified_rx, NOBLE_RESP_INDEX_TEXT_LEN, actual_ri_b3);
   int ri_b3_ok = b3_ct_equal(actual_ri_b3, NOBLE_RESP_INDEX_EXPECTED_BLAKE3);
@@ -2319,6 +2746,10 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
     vm_poweroff();
   }
 #else
+  uint8_t actual_k1_b3[32];
+  noble_pcc_text_blake3(noble_k1_verified_rx, NOBLE_K1_TEXT_LEN, actual_k1_b3);
+  int k1_b3_ok = b3_ct_equal(actual_k1_b3, NOBLE_K1_EXPECTED_BLAKE3);
+
   uint8_t actual_k5_b3[32];
   noble_pcc_text_blake3(noble_k5_verified_rx, NOBLE_K5_TEXT_LEN, actual_k5_b3);
   int k5_b3_ok = b3_ct_equal(actual_k5_b3, NOBLE_K5_EXPECTED_BLAKE3);
@@ -2364,6 +2795,20 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
       (noble_k1_scan_fn)(uintptr_t)noble_k1_verified_rx,
       0);
 #endif
+#if NOBLE_HAS_4KERNELS
+  noble_resp_register_kv_kernels(
+      (noble_fnv1a_hash_fn)(uintptr_t)noble_fnv1a_verified_rx,
+      (noble_bytes_eq_fn)(uintptr_t)noble_bytes_eq_verified_rx);
+#if NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_STUB_CKSUM
+  noble_net_register_cksum_fn(stub_rfc1071_cksum_dead);
+#else
+  noble_net_register_cksum_fn((noble_rfc1071_cksum_fn)(uintptr_t)noble_cksum_verified_rx);
+#endif
+  noble_resp_set_cksum_counter_fn(noble_net_get_cksum_calls);
+#elif NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_STUB_CKSUM
+  noble_net_register_cksum_fn(stub_rfc1071_cksum_dead);
+  noble_resp_set_cksum_counter_fn(noble_net_get_cksum_calls);
+#endif
   noble_net_register_global_close_cb(noble_resp_on_close);
   noble_net_register_mmio_map_cb(noble_map_mmio_region);
 
@@ -2385,16 +2830,30 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
   com1_put_mac(mac);
   com1_puts("\",\"ip\":\"" NOBLE_GUEST_IP_STR "\",\"port\":6379,\"transport\":\"");
   com1_puts(transport);
-  com1_puts("\",\"k1_rx_blake3\":\"");
-  com1_put_hex_bytes(actual_k1_b3, 32u);
-#if NOBLE_HAS_RESP_INDEX
+#if NOBLE_HAS_4KERNELS
   com1_puts("\",\"resp_index_rx_blake3\":\"");
   com1_put_hex_bytes(actual_ri_b3, 32u);
-  com1_puts("\",\"verified_kernel\":\"nanoda_avx512_resp_index_lf");
+  com1_puts("\",\"fnv1a_rx_blake3\":\"");
+  com1_put_hex_bytes(actual_fnv_b3, 32u);
+  com1_puts("\",\"bytes_eq_rx_blake3\":\"");
+  com1_put_hex_bytes(actual_eq_b3, 32u);
+  com1_puts("\",\"cksum_rx_blake3\":\"");
+  com1_put_hex_bytes(actual_ck_b3, 32u);
+  com1_puts("\",\"verified_kernel\":\"nanoda_avx512_resp_index_lf\",\"verified_kernels_count\":4");
+  com1_puts(",\"verified_kernels\":[\"resp_index_lf_avx512\",\"fnv1a_hash_u8\",\"bytes_eq_avx512\",\"rfc1071_cksum_u8\"]");
+  com1_puts(",\"in_guest_4slot_rx_blake3_verified\":true");
+#elif NOBLE_HAS_RESP_INDEX
+  com1_puts("\",\"k1_rx_blake3\":\"");
+  com1_put_hex_bytes(actual_k1_b3, 32u);
+  com1_puts("\",\"resp_index_rx_blake3\":\"");
+  com1_put_hex_bytes(actual_ri_b3, 32u);
+  com1_puts("\",\"verified_kernel\":\"nanoda_avx512_resp_index_lf\"");
 #else
-  com1_puts("\",\"verified_kernel\":\"nanoda_avx512_k1");
+  com1_puts("\",\"k1_rx_blake3\":\"");
+  com1_put_hex_bytes(actual_k1_b3, 32u);
+  com1_puts("\",\"verified_kernel\":\"nanoda_avx512_k1\"");
 #endif
-  com1_puts("\",\"cr0_wp\":"); com1_put_u64((final_cr0 >> 16) & 1ULL);
+  com1_puts(",\"cr0_wp\":"); com1_put_u64((final_cr0 >> 16) & 1ULL);
   com1_puts(",\"efer_nxe\":"); com1_put_u64((final_efer >> 11) & 1ULL);
   com1_puts(",\"xcr0\":\""); com1_put_hex64(xcr0);
   com1_puts("\",\"wx_4kb_pagetables\":true,\"boot_cycles\":");
@@ -2420,6 +2879,12 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
   com1_puts("\",\"index_calls\":"); com1_put_u64(rstats.index_calls);
   com1_puts(",\"index_lf_found\":"); com1_put_u64(rstats.index_lf_found);
   com1_puts(",\"index_precond_rejects\":"); com1_put_u64(rstats.index_precond_rejects);
+  com1_puts(",\"fnv1a_calls\":"); com1_put_u64(rstats.fnv1a_calls);
+  com1_puts(",\"fnv1a_precond_rejects\":"); com1_put_u64(rstats.fnv1a_precond_rejects);
+  com1_puts(",\"memeq_calls\":"); com1_put_u64(rstats.memeq_calls);
+  com1_puts(",\"memeq_precond_rejects\":"); com1_put_u64(rstats.memeq_precond_rejects);
+  com1_puts(",\"cksum_calls\":"); com1_put_u64(noble_net_get_cksum_calls());
+  com1_puts(",\"cksum_precond_rejects\":"); com1_put_u64(noble_net_get_cksum_precond_rejects());
   com1_puts(",\"k1_calls\":"); com1_put_u64(rstats.k1_calls);
   com1_puts(",\"k1_ctrl_bytes\":"); com1_put_u64(rstats.k1_ctrl_bytes);
   com1_puts(",\"rx_bytes\":"); com1_put_u64(rstats.rx_bytes);
@@ -2616,36 +3081,19 @@ fn run_tool(bin: &Path, args: &[&str], label: &str) -> Result<(), PccElfError> {
 }
 
 /// Builds, links, and post-link-audits a bare-metal x86_64 PVH direct-boot unikernel ELF64
-/// embedding the two verified AVX-512BW `.pcc.so` kernels (`K1` and `K5`).
+/// embedding either 2 verified AVX-512BW kernels (`K1`/`K5` or `resp_index`/`K1`) or ALL 4
+/// `nanoda`-proved kernels (`resp_index_lf_avx512`, `fnv1a_hash_u8`, `bytes_eq_avx512`,
+/// `rfc1071_cksum_u8`) packed into the 4 KB hardware-`RX` `.text.noble_verified` page.
 pub fn run_build_unikernel(
     args: &BuildUnikernelArgs,
 ) -> Result<BuildUnikernelReceipt, PccElfError> {
-    let k1_elf_bytes = std::fs::read(&args.k1_pcc_path).map_err(|e| {
-        PccElfError::new(
-            "E_UNIKERNEL_IO",
-            format!("failed reading K1 PCC ELF {}: {e}", args.k1_pcc_path.display()),
-        )
-    })?;
-    let k5_elf_bytes = std::fs::read(&args.k5_pcc_path).map_err(|e| {
-        PccElfError::new(
-            "E_UNIKERNEL_IO",
-            format!("failed reading K5 PCC ELF {}: {e}", args.k5_pcc_path.display()),
-        )
-    })?;
+    let any_extra = args.fnv1a_pcc_path.is_some()
+        || args.fnv1a_expected_blake3.is_some()
+        || args.bytes_eq_pcc_path.is_some()
+        || args.bytes_eq_expected_blake3.is_some()
+        || args.cksum_pcc_path.is_some()
+        || args.cksum_expected_blake3.is_some();
 
-    // Fail-closed host verification of BOTH .pcc.so artifacts BEFORE compiling anything!
-    let k1 = load_and_verify_pcc_kernel(
-        &k1_elf_bytes,
-        &args.k1_fn_name,
-        &args.k1_expected_blake3,
-        "K1",
-    )?;
-    let k5 = load_and_verify_pcc_kernel(
-        &k5_elf_bytes,
-        &args.k5_fn_name,
-        &args.k5_expected_blake3,
-        "K5",
-    )?;
     let resp_index = match (&args.resp_index_pcc_path, &args.resp_index_expected_blake3) {
         (Some(p), Some(expected)) => {
             let ri_bytes = std::fs::read(p).map_err(|e| {
@@ -2670,6 +3118,185 @@ pub fn run_build_unikernel(
         }
     };
 
+    let (fnv1a_kernel, bytes_eq_kernel, cksum_kernel) = if any_extra {
+        if args.mode != UnikernelMode::RespServer {
+            return Err(PccElfError::new(
+                "E_UNIKERNEL_USAGE",
+                "4-kernel mode (--fnv1a-pcc / --bytes-eq-pcc / --cksum-pcc) requires --mode resp-server",
+            ));
+        }
+        let ri = resp_index.as_ref().ok_or_else(|| {
+            PccElfError::new(
+                "E_UNIKERNEL_USAGE",
+                "4-kernel mode requires --resp-index-pcc and --resp-index-expected-blake3 alongside --fnv1a-pcc, --bytes-eq-pcc, and --cksum-pcc",
+            )
+        })?;
+        if ri.text_bytes.len() > UNIKERNEL_VERIFIED_4SLOT_BYTES {
+            return Err(PccElfError::new(
+                "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+                format!(
+                    "RESP_INDEX length {} exceeds 4-slot limit ({UNIKERNEL_VERIFIED_4SLOT_BYTES} bytes)",
+                    ri.text_bytes.len()
+                ),
+            ));
+        }
+        let (fnv_p, fnv_b3) = match (&args.fnv1a_pcc_path, &args.fnv1a_expected_blake3) {
+            (Some(p), Some(b)) => (p, b),
+            _ => {
+                return Err(PccElfError::new(
+                    "E_UNIKERNEL_USAGE",
+                    "4-kernel mode requires both --fnv1a-pcc and --fnv1a-expected-blake3",
+                ));
+            }
+        };
+        let (eq_p, eq_b3) = match (&args.bytes_eq_pcc_path, &args.bytes_eq_expected_blake3) {
+            (Some(p), Some(b)) => (p, b),
+            _ => {
+                return Err(PccElfError::new(
+                    "E_UNIKERNEL_USAGE",
+                    "4-kernel mode requires both --bytes-eq-pcc and --bytes-eq-expected-blake3",
+                ));
+            }
+        };
+        let (ck_p, ck_b3) = match (&args.cksum_pcc_path, &args.cksum_expected_blake3) {
+            (Some(p), Some(b)) => (p, b),
+            _ => {
+                return Err(PccElfError::new(
+                    "E_UNIKERNEL_USAGE",
+                    "4-kernel mode requires both --cksum-pcc and --cksum-expected-blake3",
+                ));
+            }
+        };
+
+        let fnv_elf = std::fs::read(fnv_p).map_err(|e| {
+            PccElfError::new(
+                "E_UNIKERNEL_IO",
+                format!("failed reading FNV-1a PCC ELF {}: {e}", fnv_p.display()),
+            )
+        })?;
+        let eq_elf = std::fs::read(eq_p).map_err(|e| {
+            PccElfError::new(
+                "E_UNIKERNEL_IO",
+                format!("failed reading bytes-eq PCC ELF {}: {e}", eq_p.display()),
+            )
+        })?;
+        let ck_elf = std::fs::read(ck_p).map_err(|e| {
+            PccElfError::new(
+                "E_UNIKERNEL_IO",
+                format!("failed reading rfc1071-cksum PCC ELF {}: {e}", ck_p.display()),
+            )
+        })?;
+
+        let canonical_fnv = emit_fnv1a_text(Fnv1aParams {
+            offset_basis: FNV1A_STD_OFFSET_BASIS,
+            prime: FNV1A_STD_PRIME,
+        });
+        let canonical_eq = emit_bytes_eq_avx512_text();
+        let canonical_ck = emit_rfc1071_cksum_text();
+
+        let fnv = load_and_verify_proved_extra_kernel(
+            &fnv_elf,
+            &ProvedExtraKernelSpec {
+                fn_name: &args.fnv1a_fn_name,
+                expected_text_blake3: fnv_b3,
+                canonical_proved_bytes: &canonical_fnv,
+                canonical_proof_theorem: "X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines",
+                requires_avx512bw: false,
+                max_admissible_len: 4_611_686_018_427_387_903,
+                label: "FNV1A",
+            },
+        )?;
+        let eq = load_and_verify_proved_extra_kernel(
+            &eq_elf,
+            &ProvedExtraKernelSpec {
+                fn_name: &args.bytes_eq_fn_name,
+                expected_text_blake3: eq_b3,
+                canonical_proved_bytes: &canonical_eq,
+                canonical_proof_theorem: "X86_64MemEqSem.bytes_eq_avx512_unbounded_refines",
+                requires_avx512bw: true,
+                max_admissible_len: 4_611_686_018_427_387_903,
+                label: "BYTES_EQ",
+            },
+        )?;
+        let ck = load_and_verify_proved_extra_kernel(
+            &ck_elf,
+            &ProvedExtraKernelSpec {
+                fn_name: &args.cksum_fn_name,
+                expected_text_blake3: ck_b3,
+                canonical_proved_bytes: &canonical_ck,
+                canonical_proof_theorem: "X86_64CksumSem.rfc1071_cksum_u8_unbounded_refines",
+                requires_avx512bw: false,
+                max_admissible_len: (1u64 << 30) - 1,
+                label: "RFC1071_CKSUM",
+            },
+        )?;
+        (Some(fnv), Some(eq), Some(ck))
+    } else {
+        (None, None, None)
+    };
+
+    let k1 = match (&args.k1_pcc_path, &args.k1_expected_blake3) {
+        (Some(p), Some(expected)) => {
+            let bytes = std::fs::read(p).map_err(|e| {
+                PccElfError::new(
+                    "E_UNIKERNEL_IO",
+                    format!("failed reading K1 PCC ELF {}: {e}", p.display()),
+                )
+            })?;
+            Some(load_and_verify_pcc_kernel(
+                &bytes,
+                &args.k1_fn_name,
+                expected,
+                "K1",
+            )?)
+        }
+        (None, None) if any_extra => None,
+        _ => {
+            return Err(PccElfError::new(
+                "E_UNIKERNEL_USAGE",
+                "--k1-pcc and --k1-expected-blake3 are required in 2-slot mode",
+            ));
+        }
+    };
+    let k5 = match (&args.k5_pcc_path, &args.k5_expected_blake3) {
+        (Some(p), Some(expected)) => {
+            let bytes = std::fs::read(p).map_err(|e| {
+                PccElfError::new(
+                    "E_UNIKERNEL_IO",
+                    format!("failed reading K5 PCC ELF {}: {e}", p.display()),
+                )
+            })?;
+            Some(load_and_verify_pcc_kernel(
+                &bytes,
+                &args.k5_fn_name,
+                expected,
+                "K5",
+            )?)
+        }
+        (None, None) if any_extra => None,
+        _ => {
+            return Err(PccElfError::new(
+                "E_UNIKERNEL_USAGE",
+                "--k5-pcc and --k5-expected-blake3 are required in 2-slot mode",
+            ));
+        }
+    };
+
+    let four_kernels = match (
+        resp_index.as_ref(),
+        fnv1a_kernel.as_ref(),
+        bytes_eq_kernel.as_ref(),
+        cksum_kernel.as_ref(),
+    ) {
+        (Some(ri), Some(fnv), Some(eq), Some(ck)) => Some(FourKernelBundle {
+            resp_index: ri,
+            fnv1a: fnv,
+            bytes_eq: eq,
+            cksum: ck,
+        }),
+        _ => None,
+    };
+
     let build_dir = make_private_build_dir()?;
     let res = (|| -> Result<BuildUnikernelReceipt, PccElfError> {
         let boot_s = build_dir.join("boot.S");
@@ -2688,7 +3315,13 @@ pub fn run_build_unikernel(
         })?;
         std::fs::write(
             &payload_s,
-            generate_verified_payload_asm(&k1, &k5, resp_index.as_ref(), args.diagnostic_mode),
+            generate_verified_payload_asm(
+                k1.as_ref(),
+                k5.as_ref(),
+                resp_index.as_ref(),
+                four_kernels.as_ref(),
+                args.diagnostic_mode,
+            ),
         )
         .map_err(|e| {
             PccElfError::new(
@@ -2698,15 +3331,16 @@ pub fn run_build_unikernel(
         })?;
         std::fs::write(
             &cfg_h,
-            generate_config_header(
-                &k1,
-                &k5,
-                resp_index.as_ref(),
-                args.guest_ip,
-                args.gateway_ip,
-                args.mode,
-                args.diagnostic_mode,
-            )?,
+            generate_config_header(&ConfigHeaderParams {
+                k1: k1.as_ref(),
+                k5: k5.as_ref(),
+                resp_index: resp_index.as_ref(),
+                four_kernels: four_kernels.as_ref(),
+                guest_ip: args.guest_ip,
+                gateway_ip: args.gateway_ip,
+                mode: args.mode,
+                diagnostic_mode: args.diagnostic_mode,
+            })?,
         )
         .map_err(|e| {
             PccElfError::new(
@@ -2815,6 +3449,8 @@ pub fn run_build_unikernel(
             "-fno-stack-protector",
             "-fno-asynchronous-unwind-tables",
             "-fno-unwind-tables",
+            "-ffunction-sections",
+            "-fdata-sections",
             "-U_FORTIFY_SOURCE",
             "-fno-pic",
             "-fno-pie",
@@ -2846,10 +3482,16 @@ pub fn run_build_unikernel(
 
         if args.mode == UnikernelMode::RespServer {
             let mut net_args: Vec<&str> = freestanding_c_flags.to_vec();
+            if four_kernels.is_some() {
+                net_args.push("-DNOBLE_VERIFIED_CKSUM_ONLY");
+            }
             net_args.extend([net_c_str.as_str(), "-o", net_o_str.as_str()]);
             run_tool(&args.clang_bin, &net_args, "clang(unikernel_net.c)")?;
 
             let mut resp_args: Vec<&str> = freestanding_c_flags.to_vec();
+            if four_kernels.is_some() {
+                resp_args.push("-DNOBLE_VERIFIED_KV_ONLY");
+            }
             resp_args.extend([resp_c_str.as_str(), "-o", resp_o_str.as_str()]);
             run_tool(&args.clang_bin, &resp_args, "clang(unikernel_resp.c)")?;
 
@@ -2863,6 +3505,7 @@ pub fn run_build_unikernel(
             "elf_x86_64",
             "-static",
             "-nostdlib",
+            "--gc-sections",
             "--build-id=none",
             "-z",
             "max-page-size=4096",
@@ -2882,17 +3525,39 @@ pub fn run_build_unikernel(
         })?;
 
         // Post-link pure safe Rust ELF64 audit (PVH note, strict W^X, size cap, verified bytes!)
-        let (expected_slot0, expected_slot1) = match resp_index.as_ref() {
-            Some(ri) => (Some(ri.text_bytes.as_slice()), Some(k1.text_bytes.as_slice())),
-            None => (Some(k1.text_bytes.as_slice()), Some(k5.text_bytes.as_slice())),
+        let elf_audit = if let Some(ref fk) = four_kernels {
+            validate_pvh_unikernel_elf_4slot(
+                &elf_bytes,
+                [
+                    fk.resp_index.text_bytes.as_slice(),
+                    fk.fnv1a.text_bytes.as_slice(),
+                    fk.bytes_eq.text_bytes.as_slice(),
+                    fk.cksum.text_bytes.as_slice(),
+                ],
+                args.diagnostic_mode,
+                args.mode.max_elf_bytes(),
+            )?
+        } else {
+            let k1_ref = k1.as_ref().expect("k1 present in 2-slot mode");
+            let k5_ref = k5.as_ref().expect("k5 present in 2-slot mode");
+            let (expected_slot0, expected_slot1) = match resp_index.as_ref() {
+                Some(ri) => (
+                    Some(ri.text_bytes.as_slice()),
+                    Some(k1_ref.text_bytes.as_slice()),
+                ),
+                None => (
+                    Some(k1_ref.text_bytes.as_slice()),
+                    Some(k5_ref.text_bytes.as_slice()),
+                ),
+            };
+            validate_pvh_unikernel_elf_with_limit(
+                &elf_bytes,
+                expected_slot0,
+                expected_slot1,
+                args.diagnostic_mode,
+                args.mode.max_elf_bytes(),
+            )?
         };
-        let elf_audit = validate_pvh_unikernel_elf_with_limit(
-            &elf_bytes,
-            expected_slot0,
-            expected_slot1,
-            args.diagnostic_mode,
-            args.mode.max_elf_bytes(),
-        )?;
 
         if let Some(parent) = args.output_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -2915,6 +3580,27 @@ pub fn run_build_unikernel(
         })?;
 
         let verified_text_vaddr = elf_audit.verified_section_vaddr_hex.clone();
+        let unverified_text_bytes = elf_audit.unverified_text_bytes;
+        let (verified_kernels_count, verified_total_text_bytes) = if let Some(ref fk) = four_kernels {
+            (
+                4usize,
+                fk.resp_index.text_bytes.len()
+                    + fk.fnv1a.text_bytes.len()
+                    + fk.bytes_eq.text_bytes.len()
+                    + fk.cksum.text_bytes.len(),
+            )
+        } else if let Some(ref ri) = resp_index {
+            (
+                2usize,
+                ri.text_bytes.len() + k1.as_ref().map_or(0, |p| p.text_bytes.len()),
+            )
+        } else {
+            (
+                2usize,
+                k1.as_ref().map_or(0, |p| p.text_bytes.len())
+                    + k5.as_ref().map_or(0, |p| p.text_bytes.len()),
+            )
+        };
         Ok(BuildUnikernelReceipt {
             status: "ok".to_string(),
             built: true,
@@ -2925,21 +3611,37 @@ pub fn run_build_unikernel(
             verified_text_vaddr,
             guest_ip: format_ipv4_octets(args.guest_ip),
             gateway_ip: format_ipv4_octets(args.gateway_ip),
-            k1_fn_name: k1.fn_name,
-            k1_text_bytes: k1.text_bytes.len(),
-            k1_text_blake3: k1.text_blake3,
-            k1_ssa_blake3: k1.ssa_blake3,
-            k1_axioms: k1.verified_axioms,
-            k5_fn_name: k5.fn_name,
-            k5_text_bytes: k5.text_bytes.len(),
-            k5_text_blake3: k5.text_blake3,
-            k5_ssa_blake3: k5.ssa_blake3,
-            k5_axioms: k5.verified_axioms,
+            verified_kernels_count,
+            verified_total_text_bytes,
+            unverified_text_bytes,
+            k1_fn_name: k1.as_ref().map_or_else(String::new, |p| p.fn_name.clone()),
+            k1_text_bytes: k1.as_ref().map_or(0, |p| p.text_bytes.len()),
+            k1_text_blake3: k1.as_ref().map_or_else(String::new, |p| p.text_blake3.clone()),
+            k1_ssa_blake3: k1.as_ref().map_or_else(String::new, |p| p.ssa_blake3.clone()),
+            k1_axioms: k1
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.verified_axioms.clone()),
+            k5_fn_name: k5.as_ref().map_or_else(String::new, |p| p.fn_name.clone()),
+            k5_text_bytes: k5.as_ref().map_or(0, |p| p.text_bytes.len()),
+            k5_text_blake3: k5.as_ref().map_or_else(String::new, |p| p.text_blake3.clone()),
+            k5_ssa_blake3: k5.as_ref().map_or_else(String::new, |p| p.ssa_blake3.clone()),
+            k5_axioms: k5
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.verified_axioms.clone()),
             resp_index_fn_name: resp_index.as_ref().map(|r| r.fn_name.clone()),
             resp_index_text_bytes: resp_index.as_ref().map(|r| r.text_bytes.len()),
             resp_index_text_blake3: resp_index.as_ref().map(|r| r.text_blake3.clone()),
             resp_index_ssa_blake3: resp_index.as_ref().map(|r| r.ssa_blake3.clone()),
             resp_index_axioms: resp_index.as_ref().map(|r| r.verified_axioms.clone()),
+            fnv1a_fn_name: fnv1a_kernel.as_ref().map(|r| r.fn_name.clone()),
+            fnv1a_text_bytes: fnv1a_kernel.as_ref().map(|r| r.text_bytes.len()),
+            fnv1a_text_blake3: fnv1a_kernel.as_ref().map(|r| r.text_blake3.clone()),
+            bytes_eq_fn_name: bytes_eq_kernel.as_ref().map(|r| r.fn_name.clone()),
+            bytes_eq_text_bytes: bytes_eq_kernel.as_ref().map(|r| r.text_bytes.len()),
+            bytes_eq_text_blake3: bytes_eq_kernel.as_ref().map(|r| r.text_blake3.clone()),
+            cksum_fn_name: cksum_kernel.as_ref().map(|r| r.fn_name.clone()),
+            cksum_text_bytes: cksum_kernel.as_ref().map(|r| r.text_bytes.len()),
+            cksum_text_blake3: cksum_kernel.as_ref().map(|r| r.text_blake3.clone()),
             elf_audit,
         })
     })();
@@ -3155,15 +3857,24 @@ mod tests {
         std::fs::write(&k5_path, &k5_so).unwrap();
 
         let receipt = run_build_unikernel(&BuildUnikernelArgs {
-            k1_pcc_path: k1_path.clone(),
-            k1_expected_blake3: k1_b3.clone(),
+            k1_pcc_path: Some(k1_path.clone()),
+            k1_expected_blake3: Some(k1_b3.clone()),
             k1_fn_name: DEFAULT_K1_FN.to_string(),
-            k5_pcc_path: k5_path.clone(),
-            k5_expected_blake3: k5_b3.clone(),
+            k5_pcc_path: Some(k5_path.clone()),
+            k5_expected_blake3: Some(k5_b3.clone()),
             k5_fn_name: DEFAULT_K5_FN.to_string(),
             resp_index_pcc_path: None,
             resp_index_expected_blake3: None,
             resp_index_fn_name: DEFAULT_RESP_INDEX_FN.to_string(),
+            fnv1a_pcc_path: None,
+            fnv1a_expected_blake3: None,
+            fnv1a_fn_name: DEFAULT_FNV1A_FN.to_string(),
+            bytes_eq_pcc_path: None,
+            bytes_eq_expected_blake3: None,
+            bytes_eq_fn_name: DEFAULT_BYTES_EQ_FN.to_string(),
+            cksum_pcc_path: None,
+            cksum_expected_blake3: None,
+            cksum_fn_name: DEFAULT_CKSUM_FN.to_string(),
             guest_ip: DEFAULT_GUEST_IP,
             gateway_ip: DEFAULT_GATEWAY_IP,
             output_path: out_path.clone(),
@@ -3188,22 +3899,31 @@ mod tests {
         // Also test --mode resp-server builds compact (< 80 KB), strict W^X PVH ELF64!
         let resp_out_path = dir.join("noble-resp-unikernel.elf");
         let resp_receipt = run_build_unikernel(&BuildUnikernelArgs {
-            k1_pcc_path: k1_path,
-            k1_expected_blake3: k1_b3.clone(),
+            k1_pcc_path: Some(k1_path),
+            k1_expected_blake3: Some(k1_b3.clone()),
             k1_fn_name: DEFAULT_K1_FN.to_string(),
-            k5_pcc_path: k5_path,
-            k5_expected_blake3: k5_b3.clone(),
+            k5_pcc_path: Some(k5_path),
+            k5_expected_blake3: Some(k5_b3.clone()),
             k5_fn_name: DEFAULT_K5_FN.to_string(),
             resp_index_pcc_path: None,
             resp_index_expected_blake3: None,
             resp_index_fn_name: DEFAULT_RESP_INDEX_FN.to_string(),
+            fnv1a_pcc_path: None,
+            fnv1a_expected_blake3: None,
+            fnv1a_fn_name: DEFAULT_FNV1A_FN.to_string(),
+            bytes_eq_pcc_path: None,
+            bytes_eq_expected_blake3: None,
+            bytes_eq_fn_name: DEFAULT_BYTES_EQ_FN.to_string(),
+            cksum_pcc_path: None,
+            cksum_expected_blake3: None,
+            cksum_fn_name: DEFAULT_CKSUM_FN.to_string(),
             guest_ip: [172, 16, 2, 54],
             gateway_ip: [172, 16, 2, 1],
             output_path: resp_out_path,
             mode: UnikernelMode::RespServer,
             diagnostic_mode: UnikernelDiagnosticMode::Normal,
-            clang_bin: clang,
-            lld_bin: lld,
+            clang_bin: clang.clone(),
+            lld_bin: lld.clone(),
         })
         .expect("build-unikernel resp-server must succeed");
 
@@ -3218,6 +3938,108 @@ mod tests {
         assert!(resp_receipt.elf_audit.verified_k5_exact_match);
         assert_eq!(resp_receipt.k1_text_blake3, k1_b3);
         assert_eq!(resp_receipt.k5_text_blake3, k5_b3);
+
+        // Also test 4-kernel resp-server build (4 x 1,024 B slots in 4 KB RX .text.noble_verified)!
+        let ri_bytes = crate::avx2_emit::emit_resp_index_avx512_text(10);
+        let ri_raw = package_pic_text_as_elf64_so(DEFAULT_RESP_INDEX_FN, &ri_bytes).unwrap();
+        let ri_b3 = blake3_domain(PCC_TEXT_DOMAIN, &ri_bytes);
+        let ri_note = NoblePccMemProofNote {
+            schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+            fn_name: DEFAULT_RESP_INDEX_FN.to_string(),
+            text_bytes_hex: bytes_to_hex(&ri_bytes),
+            text_blake3: ri_b3.clone(),
+            ssa_source: "fn resp_index_lf(buf.u8 %input, buf %out_offsets, %n: i64, %max_offsets: i64) -> i64 { ret 0 }".to_string(),
+            ssa_blake3: blake3_domain("noble-pcc-ssa/v1", b"resp_index_lf"),
+            bounded_lengths: vec![],
+            max_unroll: 0,
+            fuel: 0,
+            writable_buf_params: vec!["%out_offsets".to_string()],
+            lean_version: "4.35.0".to_string(),
+            verified_axioms: vec![
+                "propext".to_string(),
+                "Classical.choice".to_string(),
+                "Quot.sound".to_string(),
+            ],
+            proof_cache_key: "test-4kern".to_string(),
+            assurance_tier: "tier0-independent-kernel".to_string(),
+            frame_condition_proved: true,
+            btv_proved: true,
+            proof_scope: Some(ProofScope::Unbounded {
+                max_admissible_len: 4_611_686_018_427_387_903,
+            }),
+            unbounded_loop_spec: Some(UnboundedLoopSpec {
+                loop_bound_param: "%n".to_string(),
+                invariant_kind: "x86_64_avx512_bmi_resp_index_pure_kernel_v1".to_string(),
+                max_admissible_len: 4_611_686_018_427_387_903,
+                max_admissible_len_str: Some("4611686018427387903".to_string()),
+                writable_words: 1,
+            }),
+            requires_avx2_popcnt: Some(false),
+            requires_avx512bw: Some(true),
+        };
+        let ri_pcc_so = embed_mem_pcc_note_in_elf(&ri_raw, &ri_note).unwrap();
+        let fnv_bytes = emit_fnv1a_text(Fnv1aParams {
+            offset_basis: FNV1A_STD_OFFSET_BASIS,
+            prime: FNV1A_STD_PRIME,
+        });
+        let fnv_so = package_pic_text_as_elf64_so(DEFAULT_FNV1A_FN, &fnv_bytes).unwrap();
+        let fnv_b3 = blake3_domain(PCC_TEXT_DOMAIN, &fnv_bytes);
+        let eq_bytes = emit_bytes_eq_avx512_text();
+        let eq_so = package_pic_text_as_elf64_so(DEFAULT_BYTES_EQ_FN, &eq_bytes).unwrap();
+        let eq_b3 = blake3_domain(PCC_TEXT_DOMAIN, &eq_bytes);
+        let ck_bytes = emit_rfc1071_cksum_text();
+        let ck_so = package_pic_text_as_elf64_so(DEFAULT_CKSUM_FN, &ck_bytes).unwrap();
+        let ck_b3 = blake3_domain(PCC_TEXT_DOMAIN, &ck_bytes);
+
+        let ri_path = dir.join("resp_index.pcc.so");
+        let fnv_path = dir.join("fnv1a.so");
+        let eq_path = dir.join("bytes_eq.so");
+        let ck_path = dir.join("cksum.so");
+        let out4_path = dir.join("noble-4kernel.elf");
+        std::fs::write(&ri_path, &ri_pcc_so).unwrap();
+        std::fs::write(&fnv_path, &fnv_so).unwrap();
+        std::fs::write(&eq_path, &eq_so).unwrap();
+        std::fs::write(&ck_path, &ck_so).unwrap();
+
+        let rec4 = run_build_unikernel(&BuildUnikernelArgs {
+            k1_pcc_path: None,
+            k1_expected_blake3: None,
+            k1_fn_name: DEFAULT_K1_FN.to_string(),
+            k5_pcc_path: None,
+            k5_expected_blake3: None,
+            k5_fn_name: DEFAULT_K5_FN.to_string(),
+            resp_index_pcc_path: Some(ri_path),
+            resp_index_expected_blake3: Some(ri_b3.clone()),
+            resp_index_fn_name: DEFAULT_RESP_INDEX_FN.to_string(),
+            fnv1a_pcc_path: Some(fnv_path),
+            fnv1a_expected_blake3: Some(fnv_b3.clone()),
+            fnv1a_fn_name: DEFAULT_FNV1A_FN.to_string(),
+            bytes_eq_pcc_path: Some(eq_path),
+            bytes_eq_expected_blake3: Some(eq_b3.clone()),
+            bytes_eq_fn_name: DEFAULT_BYTES_EQ_FN.to_string(),
+            cksum_pcc_path: Some(ck_path),
+            cksum_expected_blake3: Some(ck_b3.clone()),
+            cksum_fn_name: DEFAULT_CKSUM_FN.to_string(),
+            guest_ip: [172, 16, 2, 54],
+            gateway_ip: [172, 16, 2, 1],
+            output_path: out4_path,
+            mode: UnikernelMode::RespServer,
+            diagnostic_mode: UnikernelDiagnosticMode::Normal,
+            clang_bin: clang,
+            lld_bin: lld,
+        })
+        .expect("build-unikernel 4-kernel resp-server must succeed");
+
+        assert!(rec4.built);
+        assert_eq!(rec4.verified_kernels_count, 4);
+        assert_eq!(rec4.verified_total_text_bytes, 191 + 47 + 134 + 215);
+        assert_eq!(rec4.elf_audit.verified_4slot_exact_match, Some([true, true, true, true]));
+        assert!(rec4.elf_audit.elf_size_bytes < UNIKERNEL_RESP_MAX_ELF_BYTES);
+        assert_eq!(rec4.elf_audit.wx_segments_count, 0);
+        assert!(rec4.unverified_text_bytes > 0);
+        assert_eq!(rec4.fnv1a_text_blake3.as_deref(), Some(fnv_b3.as_str()));
+        assert_eq!(rec4.bytes_eq_text_blake3.as_deref(), Some(eq_b3.as_str()));
+        assert_eq!(rec4.cksum_text_blake3.as_deref(), Some(ck_b3.as_str()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

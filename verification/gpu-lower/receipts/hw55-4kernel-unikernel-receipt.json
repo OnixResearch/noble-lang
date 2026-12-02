@@ -1,0 +1,462 @@
+{
+  "schema": "noble-hw55-4kernel-unikernel-receipt/v1",
+  "milestone": "GPU-HW-55",
+  "status": "PASS",
+  "generated_at_utc": "2026-12-02T00:57:21.093Z",
+  "total_wall_ms": 739278.13,
+  "host_environment": {
+    "kvm_available": true,
+    "cloud_hypervisor_version": "cloud-hypervisor v54.0.0",
+    "qemu_version": "QEMU emulator version 11.1.2",
+    "cloud_hypervisor_network": {
+      "bridge": "br-chv (172.16.2.1/24)",
+      "tap": "tap0",
+      "guest_ip": "172.16.2.54",
+      "port": 6379,
+      "zero_slirp_nat": true
+    }
+  },
+  "verified_4slot_rx_page": {
+    "page_bytes": 4096,
+    "slot_bytes": 1024,
+    "slot_count": 4,
+    "verified_total_text_bytes": 587,
+    "unverified_text_bytes": 58848,
+    "slots": [
+      {
+        "slot": 0,
+        "offset_hex": "0x000",
+        "fn_name": "resp_index_lf_avx512",
+        "text_bytes": 191,
+        "text_blake3": "b9121db447ad32af9bcc1e9270ea30e7ebb9cb223795439cbe85b2a77c0cc920",
+        "lean_verification": {
+          "module": "X86_64RespIndexSem",
+          "theorem": "X86_64RespIndexSem.resp_index_lf_avx512_unbounded_refines",
+          "nanoda_passed": true,
+          "nanoda_ms": 2445,
+          "nanoda_declarations_checked": 4135,
+          "leanchecker_paranoid_passed": true,
+          "leanchecker_paranoid_ms": 142908,
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "native_axioms_count": 0
+        }
+      },
+      {
+        "slot": 1,
+        "offset_hex": "0x400",
+        "fn_name": "fnv1a_hash_u8",
+        "text_bytes": 47,
+        "text_blake3": "7fbc66de9f69a261873c796289b198d13065a7e016d93b4c8f556eb6792ddf43",
+        "lean_verification": {
+          "module": "X86_64Fnv1aSem",
+          "theorem": "X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines",
+          "bytes_ident": "X86_64Fnv1aSem.fnv1aHashU8Bytes",
+          "emitted_bytes_match_lean_proved": true,
+          "nanoda_passed": true,
+          "nanoda_ms": 824,
+          "nanoda_declarations_checked": 3210,
+          "leanchecker_paranoid_passed": true,
+          "leanchecker_paranoid_ms": 114918.824,
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "native_axioms_count": 0
+        }
+      },
+      {
+        "slot": 2,
+        "offset_hex": "0x800",
+        "fn_name": "bytes_eq_avx512",
+        "text_bytes": 134,
+        "text_blake3": "a23d4a786ad006b36f0a10b8927b3c52da07de4f93e41f075e8abdb592ac8d6f",
+        "lean_verification": {
+          "module": "X86_64MemEqSem",
+          "theorem": "X86_64MemEqSem.bytes_eq_avx512_unbounded_refines",
+          "bytes_ident": "X86_64MemEqSem.bytesEqAvx512Bytes",
+          "emitted_bytes_match_lean_proved": true,
+          "nanoda_passed": true,
+          "nanoda_ms": 1449,
+          "nanoda_declarations_checked": 3474,
+          "leanchecker_paranoid_passed": true,
+          "leanchecker_paranoid_ms": 167448.738,
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "native_axioms_count": 0
+        }
+      },
+      {
+        "slot": 3,
+        "offset_hex": "0xc00",
+        "fn_name": "rfc1071_cksum_u8",
+        "text_bytes": 215,
+        "text_blake3": "944bc483b348e19cf23ce823e79ac3124cb1368c4ee6a11c62a69d66e168c0ca",
+        "lean_verification": {
+          "module": "X86_64CksumSem",
+          "theorem": "X86_64CksumSem.rfc1071_cksum_u8_unbounded_refines",
+          "bytes_ident": "X86_64CksumSem.rfc1071CksumBytes",
+          "emitted_bytes_match_lean_proved": true,
+          "nanoda_passed": true,
+          "nanoda_ms": 5503,
+          "nanoda_declarations_checked": 3944,
+          "leanchecker_paranoid_passed": true,
+          "leanchecker_paranoid_ms": 118895.324,
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "native_axioms_count": 0
+        }
+      }
+    ]
+  },
+  "unikernel_elf": {
+    "cloud_hypervisor_elf_size_bytes": 80776,
+    "qemu_elf_size_bytes": 80776,
+    "elf_size_budget_bytes": 81920,
+    "wx_segments_count": 0,
+    "pvh_phys32_entry_hex": "0x00200000",
+    "verified_text_vaddr": "0x0020f000",
+    "elf_blake3": "3524690d2977cb874fdb75f799a8d2cfb3065d1e0a17a3b03544d1517c87a022",
+    "verified_4slot_exact_match": [
+      true,
+      true,
+      true,
+      true
+    ],
+    "unverified_text_bytes": 58848,
+    "llvm_readelf_audit": {
+      "pt_load_lines": [
+        "LOAD           0x001000 0x0000000000200000 0x0000000000200000 0x010000 0x010000 R E 0x1000",
+        "LOAD           0x011000 0x0000000000210000 0x0000000000210000 0x000a98 0x000a98 R   0x1000",
+        "LOAD           0x012000 0x0000000000211000 0x0000000000211000 0x000008 0x4e6d80 RW  0x1000"
+      ],
+      "wx_pt_load_count": 0,
+      "xen_pvh_note_confirmed": true,
+      "verified_section_line": "[ 2] .text.noble_verified PROGBITS     000000000020f000 010000 001000 00  AX  0   0 4096"
+    }
+  },
+  "live_cloud_hypervisor_4kernel": {
+    "transport": "virtio_pci_modern_mmio",
+    "boot": {
+      "cold_boot_to_ready_ms": 26.385,
+      "cold_boot_to_first_pong_ms": 31.3,
+      "ready_telemetry": {
+        "mac": "2e:a3:9e:fb:6e:78",
+        "ip": "172.16.2.54",
+        "port": 6379,
+        "transport": "virtio_pci_modern_mmio",
+        "resp_index_rx_blake3": "b9121db447ad32af9bcc1e9270ea30e7ebb9cb223795439cbe85b2a77c0cc920",
+        "fnv1a_rx_blake3": "7fbc66de9f69a261873c796289b198d13065a7e016d93b4c8f556eb6792ddf43",
+        "bytes_eq_rx_blake3": "a23d4a786ad006b36f0a10b8927b3c52da07de4f93e41f075e8abdb592ac8d6f",
+        "cksum_rx_blake3": "944bc483b348e19cf23ce823e79ac3124cb1368c4ee6a11c62a69d66e168c0ca",
+        "verified_kernel": "nanoda_avx512_resp_index_lf",
+        "verified_kernels_count": 4,
+        "verified_kernels": [
+          "resp_index_lf_avx512",
+          "fnv1a_hash_u8",
+          "bytes_eq_avx512",
+          "rfc1071_cksum_u8"
+        ],
+        "in_guest_4slot_rx_blake3_verified": true,
+        "cr0_wp": 1,
+        "efer_nxe": 1,
+        "xcr0": "0xe7",
+        "wx_4kb_pagetables": true,
+        "boot_cycles": 11489400
+      }
+    },
+    "conformance": {
+      "ok": true,
+      "passed": 13,
+      "total": 13,
+      "info": {
+        "noble_unikernel": "pvh_x86_64",
+        "verified_kernel": "nanoda_avx512_resp_index_lf",
+        "transport": "virtio_pci_modern_mmio",
+        "index_calls": "123",
+        "index_lf_found": "15037",
+        "index_precond_rejects": "0",
+        "fnv1a_calls": "3019",
+        "fnv1a_precond_rejects": "0",
+        "memeq_calls": "2010",
+        "memeq_precond_rejects": "0",
+        "cksum_calls": "542",
+        "verified_kernels_count": "4",
+        "verified_kernels": "resp_index_lf_avx512,fnv1a_hash_u8,bytes_eq_avx512,rfc1071_cksum_u8",
+        "noble_verified_rx_bytes": "98273",
+        "cmds_served": "2042",
+        "live_keys": "0"
+      }
+    },
+    "benchmark": {
+      "ok": true,
+      "ping_single": {
+        "ops": 500,
+        "min_us": 11.62,
+        "p50_us": 12.44,
+        "p95_us": 16.73,
+        "p99_us": 20.87,
+        "max_us": 38.06,
+        "mean_us": 13.18,
+        "ops_per_sec": 75001.8
+      },
+      "set_single": {
+        "ops": 500,
+        "min_us": 13.29,
+        "p50_us": 16.8,
+        "p95_us": 24.13,
+        "p99_us": 41.18,
+        "max_us": 1261.75,
+        "mean_us": 20.73,
+        "ops_per_sec": 47294.3
+      },
+      "get_single": {
+        "ops": 500,
+        "min_us": 14.05,
+        "p50_us": 19.57,
+        "p95_us": 24.35,
+        "p99_us": 39.58,
+        "max_us": 750.12,
+        "mean_us": 22.04,
+        "ops_per_sec": 44454
+      },
+      "set_pipe16": {
+        "pipeline": 16,
+        "batches": 320,
+        "total_cmds": 5120,
+        "elapsed_ms": 11.38,
+        "ops_per_sec": 450087.7,
+        "batch_p50_us": 26.87,
+        "batch_p95_us": 40.79,
+        "batch_p99_us": 69.99
+      },
+      "get_pipe16": {
+        "pipeline": 16,
+        "batches": 320,
+        "total_cmds": 5120,
+        "elapsed_ms": 11.71,
+        "ops_per_sec": 437171.6,
+        "batch_p50_us": 22.25,
+        "batch_p95_us": 36.57,
+        "batch_p99_us": 100.67
+      },
+      "set_pipe64": {
+        "pipeline": 64,
+        "batches": 100,
+        "total_cmds": 6400,
+        "elapsed_ms": 6.73,
+        "ops_per_sec": 950577,
+        "batch_p50_us": 40.08,
+        "batch_p95_us": 57.85,
+        "batch_p99_us": 78.62
+      },
+      "get_pipe64": {
+        "pipeline": 64,
+        "batches": 100,
+        "total_cmds": 6400,
+        "elapsed_ms": 7.24,
+        "ops_per_sec": 883610.9,
+        "batch_p50_us": 48.23,
+        "batch_p95_us": 84.34,
+        "batch_p99_us": 232.88
+      }
+    },
+    "clean_shutdown": {
+      "exit_code": 0,
+      "shutdown_telemetry": {
+        "serve_rc": 0,
+        "transport": "virtio_pci_modern_mmio",
+        "index_calls": 2797,
+        "index_lf_found": 162279,
+        "index_precond_rejects": 0,
+        "fnv1a_calls": 27059,
+        "fnv1a_precond_rejects": 0,
+        "memeq_calls": 25986,
+        "memeq_precond_rejects": 0,
+        "cksum_calls": 11692,
+        "cksum_precond_rejects": 0,
+        "k1_calls": 0,
+        "k1_ctrl_bytes": 0,
+        "rx_bytes": 1023173,
+        "cmds_served": 26616,
+        "live_keys": 64,
+        "k1_fast_skips": 0,
+        "k1_precond_rejects": 0,
+        "slab_compactions": 0,
+        "table_rehashes": 0
+      }
+    }
+  },
+  "live_qemu_kvm_4kernel": {
+    "device_flags": "virtio-net-pci,disable-legacy=on",
+    "transport": "virtio_pci_modern_mmio",
+    "boot": {
+      "cold_boot_to_ready_ms": 123.55,
+      "cold_boot_to_first_pong_ms": 124.232,
+      "ready_telemetry": {
+        "mac": "52:54:00:12:34:56",
+        "ip": "10.0.2.15",
+        "port": 6379,
+        "transport": "virtio_pci_modern_mmio",
+        "resp_index_rx_blake3": "b9121db447ad32af9bcc1e9270ea30e7ebb9cb223795439cbe85b2a77c0cc920",
+        "fnv1a_rx_blake3": "7fbc66de9f69a261873c796289b198d13065a7e016d93b4c8f556eb6792ddf43",
+        "bytes_eq_rx_blake3": "a23d4a786ad006b36f0a10b8927b3c52da07de4f93e41f075e8abdb592ac8d6f",
+        "cksum_rx_blake3": "944bc483b348e19cf23ce823e79ac3124cb1368c4ee6a11c62a69d66e168c0ca",
+        "verified_kernel": "nanoda_avx512_resp_index_lf",
+        "verified_kernels_count": 4,
+        "verified_kernels": [
+          "resp_index_lf_avx512",
+          "fnv1a_hash_u8",
+          "bytes_eq_avx512",
+          "rfc1071_cksum_u8"
+        ],
+        "in_guest_4slot_rx_blake3_verified": true,
+        "cr0_wp": 1,
+        "efer_nxe": 1,
+        "xcr0": "0xe7",
+        "wx_4kb_pagetables": true,
+        "boot_cycles": 10579980
+      }
+    },
+    "conformance": {
+      "ok": true,
+      "passed": 13,
+      "total": 13,
+      "info": {
+        "noble_unikernel": "pvh_x86_64",
+        "verified_kernel": "nanoda_avx512_resp_index_lf",
+        "transport": "virtio_pci_modern_mmio",
+        "index_calls": "123",
+        "index_lf_found": "15037",
+        "index_precond_rejects": "0",
+        "fnv1a_calls": "3019",
+        "fnv1a_precond_rejects": "0",
+        "memeq_calls": "2010",
+        "memeq_precond_rejects": "0",
+        "cksum_calls": "544",
+        "verified_kernels_count": "4",
+        "verified_kernels": "resp_index_lf_avx512,fnv1a_hash_u8,bytes_eq_avx512,rfc1071_cksum_u8",
+        "noble_verified_rx_bytes": "98273",
+        "cmds_served": "2042",
+        "live_keys": "0"
+      }
+    },
+    "clean_shutdown": {
+      "exit_code": 0,
+      "shutdown_telemetry": {
+        "serve_rc": 0,
+        "transport": "virtio_pci_modern_mmio",
+        "index_calls": 125,
+        "index_lf_found": 15043,
+        "index_precond_rejects": 0,
+        "fnv1a_calls": 3019,
+        "fnv1a_precond_rejects": 0,
+        "memeq_calls": 2010,
+        "memeq_precond_rejects": 0,
+        "cksum_calls": 590,
+        "cksum_precond_rejects": 0,
+        "k1_calls": 0,
+        "k1_ctrl_bytes": 0,
+        "rx_bytes": 98305,
+        "cmds_served": 2044,
+        "live_keys": 0,
+        "k1_fast_skips": 0,
+        "k1_precond_rejects": 0,
+        "slab_compactions": 0,
+        "table_rehashes": 0
+      }
+    }
+  },
+  "live_security_and_loadbearing_controls": {
+    "ablation_stub_indexer": {
+      "passed": true,
+      "hypervisor": "qemu-kvm-modern",
+      "conformance_passed": 0,
+      "conformance_total": 13,
+      "detail": "Timed out waiting for RESP reply after 1000ms"
+    },
+    "ablation_stub_cksum": {
+      "passed": true,
+      "hypervisor": "cloud-hypervisor-tap0",
+      "conformance_passed": 0,
+      "conformance_total": 13,
+      "detail": "TCP connect timeout to 172.16.2.54:6379 after 1500ms"
+    },
+    "in_guest_4slot_rx_blake3_tamper_controls": [
+      {
+        "slot": 0,
+        "kernel": "resp_index_lf_avx512",
+        "diagnostic_mode": "tamper-rx-hash",
+        "passed": true,
+        "wall_ms": 36.811,
+        "never_opened_network": true,
+        "event": {
+          "event": "IN_GUEST_RX_HASH_MISMATCH",
+          "resp_index_hash_match": false,
+          "fnv1a_hash_match": true,
+          "bytes_eq_hash_match": true,
+          "cksum_hash_match": true,
+          "executed_verified_kernels": 0
+        }
+      },
+      {
+        "slot": 1,
+        "kernel": "fnv1a_hash_u8",
+        "diagnostic_mode": "tamper-fnv1a",
+        "passed": true,
+        "wall_ms": 34.834,
+        "never_opened_network": true,
+        "event": {
+          "event": "IN_GUEST_RX_HASH_MISMATCH",
+          "resp_index_hash_match": true,
+          "fnv1a_hash_match": false,
+          "bytes_eq_hash_match": true,
+          "cksum_hash_match": true,
+          "executed_verified_kernels": 0
+        }
+      },
+      {
+        "slot": 2,
+        "kernel": "bytes_eq_avx512",
+        "diagnostic_mode": "tamper-bytes-eq",
+        "passed": true,
+        "wall_ms": 39.627,
+        "never_opened_network": true,
+        "event": {
+          "event": "IN_GUEST_RX_HASH_MISMATCH",
+          "resp_index_hash_match": true,
+          "fnv1a_hash_match": true,
+          "bytes_eq_hash_match": false,
+          "cksum_hash_match": true,
+          "executed_verified_kernels": 0
+        }
+      },
+      {
+        "slot": 3,
+        "kernel": "rfc1071_cksum_u8",
+        "diagnostic_mode": "tamper-cksum",
+        "passed": true,
+        "wall_ms": 38.704,
+        "never_opened_network": true,
+        "event": {
+          "event": "IN_GUEST_RX_HASH_MISMATCH",
+          "resp_index_hash_match": true,
+          "fnv1a_hash_match": true,
+          "bytes_eq_hash_match": true,
+          "cksum_hash_match": false,
+          "executed_verified_kernels": 0
+        }
+      }
+    ]
+  }
+}
