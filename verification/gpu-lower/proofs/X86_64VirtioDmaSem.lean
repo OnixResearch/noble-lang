@@ -4739,4 +4739,824 @@ theorem recycle_wraparound_65535_to_0
   rw [hSh] at hAIdx hShOut
   exact ⟨post, hexec, hRax, hAIdx, hShOut⟩
 
+/-! ## 8. Three-Tier Memory Ownership Precision (`NSSA-2B` Pillar 3)
+
+Separates and formally proves all three distinct tiers of packet-processor memory isolation:
+- **Tier 1 (Write restriction — `tier1WriteIsolated`)**: every byte outside the CPU-owned packet
+  slice `[bufPtr, bufPtr + pktLen)` is unchanged (`mem' a = m a`).
+- **Tier 2 (Read-dependence / non-interference — `tier2ReadIndependent`)**: any two memories
+  agreeing on every byte inside `[bufPtr, bufPtr + pktLen)` yield identical return values,
+  identical post-state bytes inside `[bufPtr, bufPtr + pktLen)`, and identical issued-access
+  traces (device-owned memory cannot influence outputs or control/memory behavior).
+- **Tier 3 (Execution-level issued-access restriction — `tier3AccessesInCpuBuf`)**: every single
+  memory read or write issued in the execution trace lies strictly inside `[bufPtr, bufPtr + pktLen)`
+  without 64-bit unsigned wraparound.
+
+Includes:
+- `VerifiedPktProcessor3Tier` + clean `VirtioRxRingLayout` bridge to `VerifiedPktProcessor`,
+- Constructive non-vacuous inhabitants (`echoXorPktProcessor3Tier`, `fnv1aReadOnlyPktProcessor3Tier`),
+- Full-cycle 3-tier theorem (`virtio_rx_full_cycle_3tier_device_mem_isolated`), and
+- Strict-separation negative control (`neg_forbidden_read_and_discard_refuted`) proving that
+  Tier-1 + Tier-2 alone do NOT prevent forbidden read-and-discard accesses to device memory. -/
+
+/-! ### 8.1 Explicit Issued-Access Trace Model & 3-Tier Predicates -/
+
+/-- Kind of an individual memory access issued by a packet processor. -/
+inductive AccessKind where
+  | read
+  | write
+  deriving DecidableEq, Repr
+
+/-- A single concrete memory access `(kind, addr, width)` issued during packet-processor execution. -/
+structure IssuedAccess where
+  kind  : AccessKind
+  addr  : BitVec 64
+  width : Nat
+  deriving DecidableEq, Repr
+
+/-- Propositional membership of a single byte address `a` in the non-wrapping CPU-owned slice
+`[bufPtr, bufPtr + pktLen)`. -/
+def byteInCpuBuf (a : BitVec 64) (bufPtr : BitVec 64) (pktLen : Nat) : Prop :=
+  bufPtr.toNat ≤ a.toNat ∧
+  a.toNat < bufPtr.toNat + pktLen ∧
+  bufPtr.toNat + pktLen ≤ 2 ^ 64
+
+/-- Every byte `[acc.addr, acc.addr + acc.width)` of an issued memory access lies strictly inside
+the non-wrapping CPU-owned slice `[bufPtr, bufPtr + pktLen)` (with `0 < acc.width`). -/
+def accessInsideCpuBuf (acc : IssuedAccess) (bufPtr : BitVec 64) (pktLen : Nat) : Prop :=
+  0 < acc.width ∧
+  bufPtr.toNat ≤ acc.addr.toNat ∧
+  acc.addr.toNat + acc.width ≤ bufPtr.toNat + pktLen ∧
+  bufPtr.toNat + pktLen ≤ 2 ^ 64
+
+/-- Byte address `a` falls within the byte span `[acc.addr, acc.addr + acc.width)` accessed by `acc`. -/
+def accessTouchesAddr (acc : IssuedAccess) (a : BitVec 64) : Prop :=
+  ∃ k : Nat, k < acc.width ∧ acc.addr + BitVec.ofNat 64 k = a
+
+private theorem noWrapB_toNat_le (base cap : BitVec 64)
+    (hnw : noWrapB (base, cap) = true) :
+    base.toNat + cap.toNat ≤ 2 ^ 64 := by
+  simp only [noWrapB, Bool.or_eq_true, beq_iff_eq, BitVec.ule, decide_eq_true_eq] at hnw
+  have hb := base.isLt
+  have hc := cap.isLt
+  rcases hnw with h0 | hle
+  · have hcap0 : cap.toNat = 0 := by rw [h0]; rfl
+    omega
+  · simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat] at hle
+    by_cases hcap0 : cap.toNat = 0
+    · omega
+    · omega
+
+theorem inRange_of_byteInCpuBuf_le
+    {a base cap : BitVec 64} {pktLen : Nat}
+    (hlen : pktLen ≤ cap.toNat)
+    (hIn : byteInCpuBuf a base pktLen) :
+    inRange a (base, cap) := by
+  rcases hIn with ⟨hge, hlt, hnw⟩
+  simp only [inRange, inRangeB, BitVec.ult, decide_eq_true_eq, BitVec.toNat_sub]
+  have ha := a.isLt
+  have hb := base.isLt
+  have hc := cap.isLt
+  omega
+
+theorem inRange_iff_byteInCpuBuf
+    (a base cap : BitVec 64)
+    (hnw : noWrapB (base, cap) = true) :
+    inRange a (base, cap) ↔ byteInCpuBuf a base cap.toNat := by
+  constructor
+  · intro hIn
+    have hle := noWrapB_toNat_le base cap hnw
+    simp only [inRange, inRangeB, BitVec.ult, decide_eq_true_eq, BitVec.toNat_sub] at hIn
+    have ha := a.isLt
+    have hb := base.isLt
+    have hc := cap.isLt
+    exact ⟨by omega, by omega, hle⟩
+  · exact inRange_of_byteInCpuBuf_le (Nat.le_refl _)
+
+theorem accessInsideCpuBuf_byte_in_buf
+    {acc : IssuedAccess} {bufPtr : BitVec 64} {pktLen : Nat} {a : BitVec 64}
+    (hAcc : accessInsideCpuBuf acc bufPtr pktLen)
+    (hTouch : accessTouchesAddr acc a) :
+    byteInCpuBuf a bufPtr pktLen := by
+  rcases hAcc with ⟨_, hge, hle, hnw⟩
+  rcases hTouch with ⟨k, hk, rfl⟩
+  have hAddNat : (acc.addr + BitVec.ofNat 64 k).toNat = acc.addr.toNat + k := by
+    rw [BitVec.toNat_add, BitVec.toNat_ofNat]
+    have h1 : k % 2 ^ 64 = k := Nat.mod_eq_of_lt (by omega)
+    rw [h1]
+    exact Nat.mod_eq_of_lt (by omega)
+  exact ⟨by omega, by omega, hnw⟩
+
+theorem accessInsideCpuBuf_not_touches_outside
+    {acc : IssuedAccess} {bufPtr : BitVec 64} {pktLen : Nat} {a : BitVec 64}
+    (hAcc : accessInsideCpuBuf acc bufPtr pktLen)
+    (hNotIn : ¬ byteInCpuBuf a bufPtr pktLen) :
+    ¬ accessTouchesAddr acc a :=
+  fun hTouch => hNotIn (accessInsideCpuBuf_byte_in_buf hAcc hTouch)
+
+theorem accessInsideCpuBuf_not_touches_disjoint_range
+    {acc : IssuedAccess} {bufPtr cap : BitVec 64} {pktLen : Nat} {r : MemRange} {a : BitVec 64}
+    (hnwBuf : noWrapB (bufPtr, cap) = true)
+    (hnwR : noWrapB r = true)
+    (hDisj : rangesDisjointB (bufPtr, cap) r = true)
+    (hLen : pktLen ≤ cap.toNat)
+    (hAcc : accessInsideCpuBuf acc bufPtr pktLen)
+    (ha : inRange a r) :
+    ¬ accessTouchesAddr acc a := by
+  intro hTouch
+  have hInBuf := accessInsideCpuBuf_byte_in_buf hAcc hTouch
+  have hInCap := inRange_of_byteInCpuBuf_le hLen hInBuf
+  exact rangesDisjointB_sound _ _ a hnwBuf hnwR hDisj hInCap ha
+
+/-- **Tier 1 (Write restriction)**: every address outside `[bufPtr, bufPtr + pktLen)` retains
+its exact pre-execution byte value (`mem' a = m a`). -/
+def tier1WriteIsolated
+    (run : BitVec 64 → Nat → Mem → BitVec 64 × Mem × List IssuedAccess) : Prop :=
+  ∀ (bufPtr : BitVec 64) (pktLen : Nat) (m : Mem) (a : BitVec 64),
+    ¬ byteInCpuBuf a bufPtr pktLen → (run bufPtr pktLen m).2.1 a = m a
+
+/-- **Tier 2 (Read-dependence / non-interference restriction)**: any two memories agreeing on
+every byte in `[bufPtr, bufPtr + pktLen)` produce identical return values, identical post-state
+bytes inside `[bufPtr, bufPtr + pktLen)`, and identical issued-access traces. -/
+def tier2ReadIndependent
+    (run : BitVec 64 → Nat → Mem → BitVec 64 × Mem × List IssuedAccess) : Prop :=
+  ∀ (bufPtr : BitVec 64) (pktLen : Nat) (m1 m2 : Mem),
+    (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen → m1 a = m2 a) →
+    (run bufPtr pktLen m1).1 = (run bufPtr pktLen m2).1 ∧
+    (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen →
+      (run bufPtr pktLen m1).2.1 a = (run bufPtr pktLen m2).2.1 a) ∧
+    (run bufPtr pktLen m1).2.2 = (run bufPtr pktLen m2).2.2
+
+/-- **Tier 3 (Execution-level issued-access restriction)**: every single load or store recorded in
+the execution trace lies strictly inside `[bufPtr, bufPtr + pktLen)` without wrapping. -/
+def tier3AccessesInCpuBuf
+    (run : BitVec 64 → Nat → Mem → BitVec 64 × Mem × List IssuedAccess) : Prop :=
+  ∀ (bufPtr : BitVec 64) (pktLen : Nat) (m : Mem) (acc : IssuedAccess),
+    acc ∈ (run bufPtr pktLen m).2.2 → accessInsideCpuBuf acc bufPtr pktLen
+
+/-- **3-Tier Verified Packet Processor (`VerifiedPktProcessor3Tier`)**:
+Upgrades write-only isolation (`VerifiedPktProcessor`) with explicit return value, post-memory,
+and issued-access trace satisfying all three memory-ownership isolation tiers simultaneously:
+1. `write_isolated` (Tier 1): no writes outside `[bufPtr, bufPtr + pktLen)`.
+2. `read_independent` (Tier 2): no data/trace dependence on bytes outside `[bufPtr, bufPtr + pktLen)`.
+3. `accesses_in_cpu_buf` (Tier 3): every issued read/write stays strictly inside `[bufPtr, bufPtr + pktLen)`. -/
+structure VerifiedPktProcessor3Tier where
+  run : BitVec 64 → Nat → Mem → BitVec 64 × Mem × List IssuedAccess
+  write_isolated : tier1WriteIsolated run
+  read_independent : tier2ReadIndependent run
+  accesses_in_cpu_buf : tier3AccessesInCpuBuf run
+
+/-- Disjoint VirtIO 1.0 split-ring descriptor buffer layout separated from processor logic so any
+`VerifiedPktProcessor3Tier` composes cleanly with any valid ring/buffer allocation. -/
+structure VirtioRxRingLayout
+    (usedBase availBase ownerBase shadowBase stateOutBase : BitVec 64) where
+  pktBufBase : Fin 256 → BitVec 64
+  pktBufCap  : Fin 256 → BitVec 64
+  pktBufNoWrap : ∀ d : Fin 256, noWrapB (pktBufBase d, pktBufCap d) = true
+  pktBufPairwiseDisjoint : ∀ d1 d2 : Fin 256, d1 ≠ d2 →
+    rangesDisjointB (pktBufBase d1, pktBufCap d1) (pktBufBase d2, pktBufCap d2) = true
+  pktBufDisjointOwner : ∀ d : Fin 256,
+    rangesDisjointB (pktBufBase d, pktBufCap d) (ownerBase, OWNER_TABLE_BYTES) = true
+  pktBufDisjointAvail : ∀ d : Fin 256,
+    rangesDisjointB (pktBufBase d, pktBufCap d) (availBase, AVAIL_RING_BYTES) = true
+  pktBufDisjointUsed : ∀ d : Fin 256,
+    rangesDisjointB (pktBufBase d, pktBufCap d) (usedBase, USED_RING_BYTES) = true
+  pktBufDisjointShadow : ∀ d : Fin 256,
+    rangesDisjointB (pktBufBase d, pktBufCap d) (shadowBase, SHADOW_IDX_BYTES) = true
+  pktBufDisjointStateOut : ∀ d : Fin 256,
+    rangesDisjointB (pktBufBase d, pktBufCap d) (stateOutBase, STATE_OUT_BYTES) = true
+
+/-- Extract the underlying `VirtioRxRingLayout` from a legacy `VerifiedPktProcessor`. -/
+def VerifiedPktProcessor.toLayout
+    {usedBase availBase ownerBase shadowBase stateOutBase : BitVec 64}
+    (proc : VerifiedPktProcessor usedBase availBase ownerBase shadowBase stateOutBase) :
+    VirtioRxRingLayout usedBase availBase ownerBase shadowBase stateOutBase :=
+  { pktBufBase := proc.pktBufBase
+    pktBufCap := proc.pktBufCap
+    pktBufNoWrap := proc.pktBufNoWrap
+    pktBufPairwiseDisjoint := proc.pktBufPairwiseDisjoint
+    pktBufDisjointOwner := proc.pktBufDisjointOwner
+    pktBufDisjointAvail := proc.pktBufDisjointAvail
+    pktBufDisjointUsed := proc.pktBufDisjointUsed
+    pktBufDisjointShadow := proc.pktBufDisjointShadow
+    pktBufDisjointStateOut := proc.pktBufDisjointStateOut }
+
+/-- Clean bridge from `VerifiedPktProcessor3Tier` + `VirtioRxRingLayout` to `VerifiedPktProcessor`
+so all existing full-cycle theorems compose directly without modification.
+Clamping `pktLen` to `pktBufCap d` ensures unconditional write isolation and is a no-op whenever
+`pktLen.toNat ≤ (layout.pktBufCap d).toNat` (as validated by `virtio_rx_consume_validate`). -/
+def VerifiedPktProcessor3Tier.toVerifiedPktProcessor
+    {usedBase availBase ownerBase shadowBase stateOutBase : BitVec 64}
+    (proc : VerifiedPktProcessor3Tier)
+    (layout : VirtioRxRingLayout usedBase availBase ownerBase shadowBase stateOutBase) :
+    VerifiedPktProcessor usedBase availBase ownerBase shadowBase stateOutBase :=
+  { pktBufBase := layout.pktBufBase
+    pktBufCap := layout.pktBufCap
+    step := fun m d len =>
+      (proc.run (layout.pktBufBase d) (Nat.min len.toNat (layout.pktBufCap d).toNat) m).2.1
+    pktBufNoWrap := layout.pktBufNoWrap
+    pktBufPairwiseDisjoint := layout.pktBufPairwiseDisjoint
+    pktBufDisjointOwner := layout.pktBufDisjointOwner
+    pktBufDisjointAvail := layout.pktBufDisjointAvail
+    pktBufDisjointUsed := layout.pktBufDisjointUsed
+    pktBufDisjointShadow := layout.pktBufDisjointShadow
+    pktBufDisjointStateOut := layout.pktBufDisjointStateOut
+    preserves_outside_pkt_buf := fun m d len a hNotIn => by
+      apply proc.write_isolated
+      intro hInMin
+      exact hNotIn (inRange_of_byteInCpuBuf_le (Nat.min_le_right _ _) hInMin) }
+
+/-! ### 8.2 Concrete Verified 3-Tier Processor Inhabitants (Constructive Non-Vacuity) -/
+
+private theorem addr_add_ofNat_toNat
+    {bufPtr : BitVec 64} {n pktLen : Nat}
+    (hn : n < pktLen) (hnw : bufPtr.toNat + pktLen ≤ 2 ^ 64) :
+    (bufPtr + BitVec.ofNat 64 n).toNat = bufPtr.toNat + n := by
+  rw [BitVec.toNat_add, BitVec.toNat_ofNat]
+  have h1 : n % 2 ^ 64 = n := Nat.mod_eq_of_lt (by omega)
+  rw [h1]
+  exact Nat.mod_eq_of_lt (by omega)
+
+private theorem addr_in_cpu_buf
+    {bufPtr : BitVec 64} {n pktLen : Nat}
+    (hn : n < pktLen) (hnw : bufPtr.toNat + pktLen ≤ 2 ^ 64) :
+    byteInCpuBuf (bufPtr + BitVec.ofNat 64 n) bufPtr pktLen := by
+  have hNat := addr_add_ofNat_toNat hn hnw
+  exact ⟨by omega, by omega, hnw⟩
+
+private theorem addr_access_in_cpu_buf
+    (k : AccessKind) {bufPtr : BitVec 64} {n pktLen : Nat}
+    (hn : n < pktLen) (hnw : bufPtr.toNat + pktLen ≤ 2 ^ 64) :
+    accessInsideCpuBuf (IssuedAccess.mk k (bufPtr + BitVec.ofNat 64 n) 1) bufPtr pktLen := by
+  have hNat := addr_add_ofNat_toNat hn hnw
+  simp only [accessInsideCpuBuf]
+  exact ⟨by omega, by omega, by omega, hnw⟩
+
+/-- Descending byte loop for `echoXorPktProcessor3Tier`: reads every byte in `[bufPtr, bufPtr + n)`,
+XORs it with `mask`, accumulates a byte-sum in `acc`, writes the transformed byte back in-place,
+and records both `.read` and `.write` `IssuedAccess` entries. -/
+def echoXorLoop (mask : UInt8) (bufPtr : BitVec 64) :
+    Nat → BitVec 64 → Mem → List IssuedAccess → BitVec 64 × Mem × List IssuedAccess
+  | 0, acc, m, trRev => (acc, m, trRev.reverse)
+  | n + 1, acc, m, trRev =>
+      let addr := bufPtr + BitVec.ofNat 64 n
+      let b := m addr
+      let b' := b ^^^ mask
+      let acc' := acc + BitVec.zeroExtend 64 b'.toBitVec
+      let m' := writeU8 m addr b'
+      let trRev' := IssuedAccess.mk .write addr 1 :: IssuedAccess.mk .read addr 1 :: trRev
+      echoXorLoop mask bufPtr n acc' m' trRev'
+
+/-- Top-level execution function for `echoXorPktProcessor3Tier` (fails closed without issuing
+any memory access if `[bufPtr, bufPtr + pktLen)` would wrap 64-bit address space). -/
+def echoXorRun (mask : UInt8) (bufPtr : BitVec 64) (pktLen : Nat) (m : Mem) :
+    BitVec 64 × Mem × List IssuedAccess :=
+  if bufPtr.toNat + pktLen ≤ 2 ^ 64 then
+    echoXorLoop mask bufPtr pktLen 0#64 m []
+  else
+    (0#64, m, [])
+
+private theorem echoXorLoop_write_isolated
+    (mask : UInt8) (bufPtr : BitVec 64) (pktLen : Nat)
+    (hnw : bufPtr.toNat + pktLen ≤ 2 ^ 64) :
+    ∀ n ≤ pktLen, ∀ acc m trRev a,
+      ¬ byteInCpuBuf a bufPtr pktLen →
+      (echoXorLoop mask bufPtr n acc m trRev).2.1 a = m a := by
+  intro n
+  induction n with
+  | zero => intro _ _ _ _ _ _; rfl
+  | succ k ih =>
+      intro hle acc m trRev a hNotIn
+      simp only [echoXorLoop]
+      rw [ih (by omega) _ _ _ a hNotIn]
+      have hInAddr : byteInCpuBuf (bufPtr + BitVec.ofNat 64 k) bufPtr pktLen :=
+        addr_in_cpu_buf (by omega) hnw
+      have hne : a ≠ bufPtr + BitVec.ofNat 64 k := fun heq => hNotIn (heq ▸ hInAddr)
+      simp [writeU8, beq_false_of_ne hne]
+
+private theorem echoXorLoop_read_independent
+    (mask : UInt8) (bufPtr : BitVec 64) (pktLen : Nat)
+    (hnw : bufPtr.toNat + pktLen ≤ 2 ^ 64) :
+    ∀ n ≤ pktLen, ∀ acc m1 m2 trRev,
+      (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen → m1 a = m2 a) →
+      (echoXorLoop mask bufPtr n acc m1 trRev).1 = (echoXorLoop mask bufPtr n acc m2 trRev).1 ∧
+      (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen →
+        (echoXorLoop mask bufPtr n acc m1 trRev).2.1 a =
+          (echoXorLoop mask bufPtr n acc m2 trRev).2.1 a) ∧
+      (echoXorLoop mask bufPtr n acc m1 trRev).2.2 =
+        (echoXorLoop mask bufPtr n acc m2 trRev).2.2 := by
+  intro n
+  induction n with
+  | zero =>
+      intro _ _ _ _ _ hAgree
+      exact ⟨rfl, hAgree, rfl⟩
+  | succ k ih =>
+      intro hle acc m1 m2 trRev hAgree
+      simp only [echoXorLoop]
+      have hInAddr : byteInCpuBuf (bufPtr + BitVec.ofNat 64 k) bufPtr pktLen :=
+        addr_in_cpu_buf (by omega) hnw
+      have hByteEq : m1 (bufPtr + BitVec.ofNat 64 k) = m2 (bufPtr + BitVec.ofNat 64 k) :=
+        hAgree _ hInAddr
+      rw [hByteEq]
+      apply ih (by omega)
+      intro a ha
+      simp only [writeU8]
+      by_cases hEq : a = bufPtr + BitVec.ofNat 64 k
+      · subst hEq; simp
+      · simp [beq_false_of_ne hEq, hAgree a ha]
+
+private theorem echoXorLoop_accesses_in_cpu_buf
+    (mask : UInt8) (bufPtr : BitVec 64) (pktLen : Nat)
+    (hnw : bufPtr.toNat + pktLen ≤ 2 ^ 64) :
+    ∀ n ≤ pktLen, ∀ acc m trRev,
+      (∀ x ∈ trRev, accessInsideCpuBuf x bufPtr pktLen) →
+      ∀ x ∈ (echoXorLoop mask bufPtr n acc m trRev).2.2,
+        accessInsideCpuBuf x bufPtr pktLen := by
+  intro n
+  induction n with
+  | zero =>
+      intro _ _ _ _ hTr x hx
+      exact hTr x (List.mem_reverse.mp hx)
+  | succ k ih =>
+      intro hle acc m trRev hTr x hx
+      simp only [echoXorLoop] at hx
+      apply ih (by omega) _ _ _ _ x hx
+      intro y hy
+      rcases List.mem_cons.mp hy with rfl | hy
+      · exact addr_access_in_cpu_buf .write (by omega) hnw
+      · rcases List.mem_cons.mp hy with rfl | hy
+        · exact addr_access_in_cpu_buf .read (by omega) hnw
+        · exact hTr y hy
+
+/-- Concrete **read-write** verified 3-tier packet processor inhabitant (`echoXorPktProcessor3Tier`):
+proves `VerifiedPktProcessor3Tier` is constructively inhabited by a stateful, data-dependent
+processor issuing both `.read` and `.write` memory accesses. -/
+def echoXorPktProcessor3Tier (mask : UInt8) : VerifiedPktProcessor3Tier where
+  run := echoXorRun mask
+  write_isolated := by
+    intro bufPtr pktLen m a hNotIn
+    unfold echoXorRun
+    split
+    · next hnw => exact echoXorLoop_write_isolated mask bufPtr pktLen hnw pktLen (Nat.le_refl _) 0#64 m [] a hNotIn
+    · rfl
+  read_independent := by
+    intro bufPtr pktLen m1 m2 hAgree
+    unfold echoXorRun
+    split
+    · next hnw => exact echoXorLoop_read_independent mask bufPtr pktLen hnw pktLen (Nat.le_refl _) 0#64 m1 m2 [] hAgree
+    · exact ⟨rfl, hAgree, rfl⟩
+  accesses_in_cpu_buf := by
+    intro bufPtr pktLen m acc hMem
+    unfold echoXorRun at hMem
+    split at hMem
+    · next hnw =>
+        exact echoXorLoop_accesses_in_cpu_buf mask bufPtr pktLen hnw pktLen (Nat.le_refl _) 0#64 m []
+          (fun _ h => by cases h) acc hMem
+    · cases hMem
+
+/-- Non-vacuity witness showing `echoXorPktProcessor3Tier 0x5a` genuinely reads, mutates, returns a
+non-zero checksum, and emits a non-empty trace of `.read` and `.write` accesses on a 2-byte packet. -/
+theorem echoXorPktProcessor3Tier_inhabited_nonvacuous :
+    let proc := echoXorPktProcessor3Tier (0x5a : UInt8)
+    let res := proc.run 0x40000#64 2 emptyMem
+    res.1 = 0xb4#64 ∧
+    res.2.1 0x40000#64 = 0x5a ∧
+    res.2.1 0x40001#64 = 0x5a ∧
+    res.2.1 0x40002#64 = 0 ∧
+    res.2.2.length = 4 := by
+  decide
+
+/-- Descending byte loop for `fnv1aReadOnlyPktProcessor3Tier`: hashes `[bufPtr, bufPtr + n)`
+with FNV-1a 64-bit prime (`0x100000001b3`), leaving memory untouched and recording `.read` accesses. -/
+def fnv1aReadOnlyLoop (bufPtr : BitVec 64) :
+    Nat → BitVec 64 → Mem → List IssuedAccess → BitVec 64 × Mem × List IssuedAccess
+  | 0, h, m, trRev => (h, m, trRev.reverse)
+  | n + 1, h, m, trRev =>
+      let addr := bufPtr + BitVec.ofNat 64 n
+      let h' := (h ^^^ BitVec.zeroExtend 64 (m addr).toBitVec) * 0x100000001b3#64
+      let trRev' := IssuedAccess.mk .read addr 1 :: trRev
+      fnv1aReadOnlyLoop bufPtr n h' m trRev'
+
+def fnv1aReadOnlyRun (bufPtr : BitVec 64) (pktLen : Nat) (m : Mem) :
+    BitVec 64 × Mem × List IssuedAccess :=
+  if bufPtr.toNat + pktLen ≤ 2 ^ 64 then
+    fnv1aReadOnlyLoop bufPtr pktLen 0xcbf29ce484222325#64 m []
+  else
+    (0xcbf29ce484222325#64, m, [])
+
+private theorem fnv1aReadOnlyLoop_mem_eq (bufPtr : BitVec 64) :
+    ∀ n h m trRev, (fnv1aReadOnlyLoop bufPtr n h m trRev).2.1 = m := by
+  intro n
+  induction n with
+  | zero => intro _ _ _; rfl
+  | succ k ih => intro h m trRev; exact ih _ m _
+
+private theorem fnv1aReadOnlyLoop_read_independent
+    (bufPtr : BitVec 64) (pktLen : Nat) (hnw : bufPtr.toNat + pktLen ≤ 2 ^ 64) :
+    ∀ n ≤ pktLen, ∀ h m1 m2 trRev,
+      (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen → m1 a = m2 a) →
+      (fnv1aReadOnlyLoop bufPtr n h m1 trRev).1 = (fnv1aReadOnlyLoop bufPtr n h m2 trRev).1 ∧
+      (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen →
+        (fnv1aReadOnlyLoop bufPtr n h m1 trRev).2.1 a =
+          (fnv1aReadOnlyLoop bufPtr n h m2 trRev).2.1 a) ∧
+      (fnv1aReadOnlyLoop bufPtr n h m1 trRev).2.2 =
+        (fnv1aReadOnlyLoop bufPtr n h m2 trRev).2.2 := by
+  intro n
+  induction n with
+  | zero => intro _ _ _ _ _ hAgree; exact ⟨rfl, hAgree, rfl⟩
+  | succ k ih =>
+      intro hle h m1 m2 trRev hAgree
+      simp only [fnv1aReadOnlyLoop]
+      have hInAddr : byteInCpuBuf (bufPtr + BitVec.ofNat 64 k) bufPtr pktLen :=
+        addr_in_cpu_buf (by omega) hnw
+      rw [hAgree _ hInAddr]
+      exact ih (by omega) _ m1 m2 _ hAgree
+
+private theorem fnv1aReadOnlyLoop_accesses_in_cpu_buf
+    (bufPtr : BitVec 64) (pktLen : Nat) (hnw : bufPtr.toNat + pktLen ≤ 2 ^ 64) :
+    ∀ n ≤ pktLen, ∀ h m trRev,
+      (∀ x ∈ trRev, accessInsideCpuBuf x bufPtr pktLen) →
+      ∀ x ∈ (fnv1aReadOnlyLoop bufPtr n h m trRev).2.2,
+        accessInsideCpuBuf x bufPtr pktLen := by
+  intro n
+  induction n with
+  | zero =>
+      intro _ _ _ _ hTr x hx
+      exact hTr x (List.mem_reverse.mp hx)
+  | succ k ih =>
+      intro hle h m trRev hTr x hx
+      simp only [fnv1aReadOnlyLoop] at hx
+      apply ih (by omega) _ _ _ _ x hx
+      intro y hy
+      rcases List.mem_cons.mp hy with rfl | hy
+      · exact addr_access_in_cpu_buf .read (by omega) hnw
+      · exact hTr y hy
+
+/-- Concrete **read-only** verified 3-tier packet processor inhabitant (`fnv1aReadOnlyPktProcessor3Tier`). -/
+def fnv1aReadOnlyPktProcessor3Tier : VerifiedPktProcessor3Tier where
+  run := fnv1aReadOnlyRun
+  write_isolated := by
+    intro bufPtr pktLen m a _
+    unfold fnv1aReadOnlyRun
+    split
+    · rw [fnv1aReadOnlyLoop_mem_eq]
+    · rfl
+  read_independent := by
+    intro bufPtr pktLen m1 m2 hAgree
+    unfold fnv1aReadOnlyRun
+    split
+    · next hnw => exact fnv1aReadOnlyLoop_read_independent bufPtr pktLen hnw pktLen (Nat.le_refl _) _ m1 m2 [] hAgree
+    · exact ⟨rfl, hAgree, rfl⟩
+  accesses_in_cpu_buf := by
+    intro bufPtr pktLen m acc hMem
+    unfold fnv1aReadOnlyRun at hMem
+    split at hMem
+    · next hnw =>
+        exact fnv1aReadOnlyLoop_accesses_in_cpu_buf bufPtr pktLen hnw pktLen (Nat.le_refl _) _ m []
+          (fun _ h => by cases h) acc hMem
+    · cases hMem
+
+/-! ### 8.3 Full-Cycle 3-Tier Device-Memory Isolation Theorem -/
+
+private theorem zeroExtend32_toInt_eq_toNat (x : BitVec 32) :
+    (BitVec.zeroExtend 64 x).toInt = ((BitVec.zeroExtend 64 x).toNat : Int) := by
+  have hx := x.isLt
+  have hNat : (BitVec.zeroExtend 64 x).toNat = x.toNat := by
+    rw [BitVec.toNat_setWidth, Nat.mod_eq_of_lt (by omega)]
+  rw [BitVec.toInt_eq_toNat_cond]
+  have hlt : 2 * (BitVec.zeroExtend 64 x).toNat < 2 ^ 64 := by omega
+  simp only [hlt, ↓reduceIte]
+
+/-- **Flagship Theorem 5 (`virtio_rx_full_cycle_3tier_device_mem_isolated`)**:
+Connects `virtio_rx_consume_validate` (acquiring CPU ownership of `[bufPtr, bufPtr + pktLen)` via
+`lfence`) → `VerifiedPktProcessor3Tier` → `virtio_rx_recycle_avail` (releasing ownership via
+`sfence`) under an arbitrary adversarial `devOracle`, simultaneously proving:
+1. **Descriptor-ownership conservation & DMA ordering** across stages `0 → 1 → 2` (`#cpu + #device = 256`,
+   `owner0 d = .device`, `owner1 d = .cpu`, `owner2 d = .device`, `owner2 = owner0`, `zeroDoubleFetch`,
+   `dmaAcquireOrdered`, `dmaReleaseBarrierOrdered`).
+2. **Tier 1 (Write restriction)**: every byte outside `[bufPtr, bufPtr + pktLen)` is unmutated by
+   packet processing; every device-owned descriptor buffer (`owner1 j = .device`) and `used_ring`
+   are unmutated across ALL 3 stages; full-cycle frame preservation holds.
+3. **Tier 2 (Read-dependence / non-interference)**: arbitrarily modifying ANY bytes outside the
+   CPU-owned packet slice `[bufPtr, bufPtr + pktLen)` — and specifically arbitrarily modifying any
+   device-owned descriptor buffer `pktBuf j` (`owner1 j = .device`) — leaves the processor's return
+   value, written packet bytes, and issued-access trace 100% invariant.
+4. **Tier 3 (Execution-level issued-access restriction)**: every issued read or write in `procTrace`
+   lies strictly inside `[bufPtr, bufPtr + pktLen)` without wrapping, guaranteeing ZERO issued
+   reads or writes to ANY byte in any device-owned descriptor buffer, `used_ring`, `avail_ring`,
+   `owner_table`, `shadow_avail_idx`, or `state_out`. -/
+theorem virtio_rx_full_cycle_3tier_device_mem_isolated
+    (initConsume : MemAbiInitState)
+    (availBase shadowBase : BitVec 64)
+    (devOracle : Nat → BitVec 64 → UInt8)
+    (pollHyp : SingleCorePollModeHyp)
+    (layout : VirtioRxRingLayout initConsume.rdi availBase initConsume.rsi shadowBase initConsume.rdx)
+    (proc : VerifiedPktProcessor3Tier)
+    (hpreC : virtioConsumePrecond initConsume pollHyp)
+    (hWf0 : ownerTableWellFormed initConsume.mem0 initConsume.rsi)
+    (hCapFits : ∀ j : Fin 256, initConsume.rcx.toInt ≤ ((layout.pktBufCap j).toNat : Int))
+    -- Non-wrapping & disjointness for recycle stage
+    (hnwA : noWrapB (availBase, AVAIL_RING_BYTES) = true)
+    (hnwSh : noWrapB (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdAO : rangesDisjointB (availBase, AVAIL_RING_BYTES) (initConsume.rsi, OWNER_TABLE_BYTES) = true)
+    (hdASh : rangesDisjointB (availBase, AVAIL_RING_BYTES) (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdOSh : rangesDisjointB (initConsume.rsi, OWNER_TABLE_BYTES) (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdARZ : rangesDisjointB (availBase, AVAIL_RING_BYTES) (initConsume.rsp0 - 128#64, 128#64) = true)
+    (hdShRZ : rangesDisjointB (shadowBase, SHADOW_IDX_BYTES) (initConsume.rsp0 - 128#64, 128#64) = true)
+    (hdAU : rangesDisjointB (availBase, AVAIL_RING_BYTES) (initConsume.rdi, USED_RING_BYTES) = true)
+    (hdShU : rangesDisjointB (shadowBase, SHADOW_IDX_BYTES) (initConsume.rdi, USED_RING_BYTES) = true)
+    -- Valid completion witness from adversarial device oracle
+    (hNonEmpty : readU16 (devOracle 0) (initConsume.rdi + 2#64) ≠ readU16 initConsume.mem0 initConsume.rdx)
+    (hIdLt : (readU32 (devOracle 1) (initConsume.rdi + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256)))).toNat < 256)
+    (hDevOwned : initConsume.mem0 (initConsume.rsi + BitVec.zeroExtend 64 (readU32 (devOracle 1) (initConsume.rdi + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256))))) = 1)
+    (hLenOk : (BitVec.zeroExtend 64 (readU32 (devOracle 2) (initConsume.rdi + BitVec.ofNat 64 (8 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256))))).toInt ≤ initConsume.rcx.toInt) :
+    let usedBase := initConsume.rdi
+    let ownerBase := initConsume.rsi
+    let stateOutBase := initConsume.rdx
+    let elemId := readU32 (devOracle 1) (usedBase + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 stateOutBase).toNat % 256)))
+    let d : Fin 256 := ⟨elemId.toNat, hIdLt⟩
+    let cfgC : DmaConfig :=
+      { usedRingBase := some usedBase, availRingBase := none,
+        mmioNotifyAddr := none, devOracle := devOracle }
+    let cfgR : DmaConfig :=
+      { usedRingBase := none, availRingBase := some availBase,
+        mmioNotifyAddr := none, devOracle := devOracle }
+    let writableC : List MemRange := [(ownerBase, OWNER_TABLE_BYTES), (stateOutBase, STATE_OUT_BYTES)]
+    let writableR : List MemRange :=
+      [(availBase, AVAIL_RING_BYTES), (ownerBase, OWNER_TABLE_BYTES), (shadowBase, SHADOW_IDX_BYTES)]
+    ∃ (postC postR : DmaPostState),
+      execVirtioDmaAbi cfgC virtioRxConsumeValidateBytes writableC 32 initConsume = some postC ∧
+      postC.abi.rax = 1#64 ∧
+      let pktLen := readU64 postC.abi.mem (stateOutBase + 16#64)
+      let bufPtr := layout.pktBufBase d
+      let procRes := proc.run bufPtr pktLen.toNat postC.abi.mem
+      let retVal := procRes.1
+      let memProc := procRes.2.1
+      let procTrace := procRes.2.2
+      let initRecycle : MemAbiInitState :=
+        { initConsume with
+          rdi := availBase, rsi := ownerBase, rdx := shadowBase,
+          rcx := readU64 postC.abi.mem (stateOutBase + 8#64),
+          mem0 := memProc }
+      execVirtioDmaAbi cfgR virtioRxRecycleAvailBytes writableR 24 initRecycle = some postR ∧
+      postR.abi.rax = 1#64 ∧
+      pktLen.toNat ≤ (layout.pktBufCap d).toNat ∧
+      let owner0 := ownerTableOf initConsume.mem0 ownerBase
+      let owner1 := ownerTableOf memProc ownerBase
+      let owner2 := ownerTableOf postR.abi.mem ownerBase
+      -- 1. Ownership conservation & DMA ordering
+      cpuOwnedCount owner0 + deviceOwnedCount owner0 = 256 ∧
+      cpuOwnedCount owner1 + deviceOwnedCount owner1 = 256 ∧
+      cpuOwnedCount owner2 + deviceOwnedCount owner2 = 256 ∧
+      owner0 d = .device ∧
+      owner1 d = .cpu ∧
+      owner2 d = .device ∧
+      owner2 = owner0 ∧
+      cpuOwnedCount owner1 = cpuOwnedCount owner0 + 1 ∧
+      deviceOwnedCount owner1 + 1 = deviceOwnedCount owner0 ∧
+      cpuOwnedCount owner2 = cpuOwnedCount owner0 ∧
+      deviceOwnedCount owner2 = deviceOwnedCount owner0 ∧
+      ownerTableWellFormed memProc ownerBase ∧
+      ownerTableWellFormed postR.abi.mem ownerBase ∧
+      zeroDoubleFetch postC.trace ∧
+      dmaAcquireOrdered postC.trace ∧
+      dmaReleaseBarrierOrdered postR.trace ∧
+      -- 2. (a) Tier 1 — Write restriction (device-owned memory unmutated across all 3 stages)
+      (∀ a : BitVec 64, ¬ byteInCpuBuf a bufPtr pktLen.toNat →
+        memProc a = postC.abi.mem a) ∧
+      (∀ j : Fin 256, owner1 j = .device → ∀ a : BitVec 64,
+        inRange a (layout.pktBufBase j, layout.pktBufCap j) →
+          postC.abi.mem a = initConsume.mem0 a ∧
+          memProc a = initConsume.mem0 a ∧
+          postR.abi.mem a = initConsume.mem0 a) ∧
+      (∀ a : BitVec 64, inRange a (usedBase, USED_RING_BYTES) →
+        postC.abi.mem a = initConsume.mem0 a ∧
+        memProc a = initConsume.mem0 a ∧
+        postR.abi.mem a = initConsume.mem0 a) ∧
+      memFramePreserved initConsume.mem0 postR.abi.mem
+        [(ownerBase, OWNER_TABLE_BYTES), (stateOutBase, STATE_OUT_BYTES),
+         (layout.pktBufBase d, layout.pktBufCap d), (availBase, AVAIL_RING_BYTES),
+         (shadowBase, SHADOW_IDX_BYTES)] ∧
+      -- 3. (b) Tier 2 — Read-dependence / non-interference of all device-owned memory
+      (∀ mAlt : Mem,
+        (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen.toNat → mAlt a = postC.abi.mem a) →
+        (proc.run bufPtr pktLen.toNat mAlt).1 = retVal ∧
+        (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen.toNat →
+          (proc.run bufPtr pktLen.toNat mAlt).2.1 a = memProc a) ∧
+        (proc.run bufPtr pktLen.toNat mAlt).2.2 = procTrace) ∧
+      (∀ j : Fin 256, owner1 j = .device → ∀ mAlt : Mem,
+        (∀ a : BitVec 64, ¬ inRange a (layout.pktBufBase j, layout.pktBufCap j) →
+          mAlt a = postC.abi.mem a) →
+        (proc.run bufPtr pktLen.toNat mAlt).1 = retVal ∧
+        (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen.toNat →
+          (proc.run bufPtr pktLen.toNat mAlt).2.1 a = memProc a) ∧
+        (proc.run bufPtr pktLen.toNat mAlt).2.2 = procTrace) ∧
+      -- 4. (c) Tier 3 — Execution-level issued-access restriction (zero device-memory accesses)
+      (∀ acc ∈ procTrace, accessInsideCpuBuf acc bufPtr pktLen.toNat) ∧
+      (∀ j : Fin 256, owner1 j = .device → ∀ a : BitVec 64,
+        inRange a (layout.pktBufBase j, layout.pktBufCap j) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (usedBase, USED_RING_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (availBase, AVAIL_RING_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (ownerBase, OWNER_TABLE_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (shadowBase, SHADOW_IDX_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (stateOutBase, STATE_OUT_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) := by
+  intro usedBase ownerBase stateOutBase elemId d cfgC cfgR writableC writableR
+  let proc1 : VerifiedPktProcessor usedBase availBase ownerBase shadowBase stateOutBase :=
+    proc.toVerifiedPktProcessor layout
+  rcases virtio_rx_full_cycle_ownership_conserved initConsume availBase shadowBase devOracle
+      pollHyp proc1 hpreC hWf0 hnwA hnwSh hdAO hdASh hdOSh hdARZ hdShRZ
+      hNonEmpty hIdLt hDevOwned hLenOk with
+    ⟨postC, postR, hExecC, hRaxC, hExecR, hRaxR,
+     hCons0, hCons1, hCons2, hOwn0d, hOwn1d, hOwn2d, hOwn2Eq,
+     hCpu1, hDev1, hCpu2, hDev2, hWf1, hWf2,
+     hZdfC, hAcqC, hOrdR, _, hDevIso⟩
+  rcases virtio_rx_full_cycle_device_mem_isolated initConsume availBase shadowBase devOracle
+      pollHyp proc1 hpreC hnwA hnwSh hdAO hdASh hdOSh hdARZ hdShRZ hdAU hdShU
+      hNonEmpty hIdLt hDevOwned hLenOk with
+    ⟨postC', postR', hExecC', _, hExecR', _, _, _, _, _, hUsedIso', hFullFrame'⟩
+  have hPostCEq : postC' = postC := Option.some.inj (hExecC'.symm.trans hExecC)
+  rw [hPostCEq] at hExecR' hUsedIso'
+  have hPostREq : postR' = postR := Option.some.inj (hExecR'.symm.trans hExecR)
+  rw [hPostREq] at hUsedIso' hFullFrame'
+  -- Derive `pktLen.toNat ≤ (layout.pktBufCap d).toNat` from validated `elemLen ≤s max_pkt_len`
+  rcases virtio_rx_consume_validate_sound initConsume devOracle pollHyp hpreC with
+    ⟨postC2, hExecC2, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hC5⟩
+  have hPostC2Eq : postC2 = postC := Option.some.inj (hExecC2.symm.trans hExecC)
+  rw [hPostC2Eq] at hC5
+  rcases hC5 hNonEmpty hIdLt hDevOwned hLenOk with
+    ⟨_, _, _, _, _, _, _, _, hOutLenC, _, hLenLeMax⟩
+  have hPktLenLe : (readU64 postC.abi.mem (stateOutBase + 16#64)).toNat ≤ (layout.pktBufCap d).toNat := by
+    have hCapD := hCapFits d
+    have hIntEq : (readU64 postC.abi.mem (initConsume.rdx + 16#64)).toInt =
+        ((readU64 postC.abi.mem (initConsume.rdx + 16#64)).toNat : Int) := by
+      rw [hOutLenC]
+      exact zeroExtend32_toInt_eq_toNat _
+    dsimp only [stateOutBase]
+    omega
+  -- Since `pktLen.toNat ≤ (layout.pktBufCap d).toNat`, `proc1.step` equals `(proc.run ...).2.1`!
+  have hStepEq :
+      proc1.step postC.abi.mem d (readU64 postC.abi.mem (stateOutBase + 16#64)) =
+      (proc.run (layout.pktBufBase d) (readU64 postC.abi.mem (stateOutBase + 16#64)).toNat
+        postC.abi.mem).2.1 := by
+    simp only [proc1, VerifiedPktProcessor3Tier.toVerifiedPktProcessor, Nat.min_eq_left hPktLenLe]
+  rw [hStepEq] at hExecR hCons1 hOwn1d hCpu1 hDev1 hWf1 hDevIso hUsedIso'
+  rcases hpreC with ⟨_, _, hnwU, hnwO, hnwS, _, _, _, _, _, _, _⟩
+  let pktLen := readU64 postC.abi.mem (stateOutBase + 16#64)
+  let bufPtr := layout.pktBufBase d
+  let procTrace := (proc.run bufPtr pktLen.toNat postC.abi.mem).2.2
+  have hTier1Slice : ∀ a : BitVec 64, ¬ byteInCpuBuf a bufPtr pktLen.toNat →
+      (proc.run bufPtr pktLen.toNat postC.abi.mem).2.1 a = postC.abi.mem a :=
+    proc.write_isolated bufPtr pktLen.toNat postC.abi.mem
+  have hTier2Gen : ∀ mAlt : Mem,
+      (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen.toNat → mAlt a = postC.abi.mem a) →
+      (proc.run bufPtr pktLen.toNat mAlt).1 = (proc.run bufPtr pktLen.toNat postC.abi.mem).1 ∧
+      (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen.toNat →
+        (proc.run bufPtr pktLen.toNat mAlt).2.1 a =
+          (proc.run bufPtr pktLen.toNat postC.abi.mem).2.1 a) ∧
+      (proc.run bufPtr pktLen.toNat mAlt).2.2 = procTrace :=
+    fun mAlt hAgree => proc.read_independent bufPtr pktLen.toNat mAlt postC.abi.mem hAgree
+  have hTier2DevBuf : ∀ j : Fin 256,
+      ownerTableOf (proc.run bufPtr pktLen.toNat postC.abi.mem).2.1 ownerBase j = .device →
+      ∀ mAlt : Mem,
+        (∀ a : BitVec 64, ¬ inRange a (layout.pktBufBase j, layout.pktBufCap j) →
+          mAlt a = postC.abi.mem a) →
+        (proc.run bufPtr pktLen.toNat mAlt).1 = (proc.run bufPtr pktLen.toNat postC.abi.mem).1 ∧
+        (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen.toNat →
+          (proc.run bufPtr pktLen.toNat mAlt).2.1 a =
+            (proc.run bufPtr pktLen.toNat postC.abi.mem).2.1 a) ∧
+        (proc.run bufPtr pktLen.toNat mAlt).2.2 = procTrace := by
+    intro j hjDev mAlt hAltOut
+    have hne : j ≠ d := by
+      intro heq; rw [heq, hOwn1d] at hjDev; cases hjDev
+    apply hTier2Gen mAlt
+    intro a ha
+    apply hAltOut a
+    have hInD : inRange a (layout.pktBufBase d, layout.pktBufCap d) :=
+      inRange_of_byteInCpuBuf_le hPktLenLe ha
+    exact rangesDisjointB_sound _ _ a (layout.pktBufNoWrap d) (layout.pktBufNoWrap j)
+      (layout.pktBufPairwiseDisjoint d j hne.symm) hInD
+  have hTier3Trace : ∀ acc ∈ procTrace, accessInsideCpuBuf acc bufPtr pktLen.toNat :=
+    proc.accesses_in_cpu_buf bufPtr pktLen.toNat postC.abi.mem
+  have hTier3DevBuf : ∀ j : Fin 256,
+      ownerTableOf (proc.run bufPtr pktLen.toNat postC.abi.mem).2.1 ownerBase j = .device →
+      ∀ a : BitVec 64, inRange a (layout.pktBufBase j, layout.pktBufCap j) →
+      ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a := by
+    intro j hjDev a ha acc hMem
+    have hne : j ≠ d := by
+      intro heq; rw [heq, hOwn1d] at hjDev; cases hjDev
+    exact accessInsideCpuBuf_not_touches_disjoint_range
+      (layout.pktBufNoWrap d) (layout.pktBufNoWrap j)
+      (layout.pktBufPairwiseDisjoint d j hne.symm) hPktLenLe (hTier3Trace acc hMem) ha
+  have hTier3Used : ∀ a : BitVec 64, inRange a (usedBase, USED_RING_BYTES) →
+      ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a :=
+    fun a ha acc hMem => accessInsideCpuBuf_not_touches_disjoint_range
+      (layout.pktBufNoWrap d) hnwU (layout.pktBufDisjointUsed d) hPktLenLe (hTier3Trace acc hMem) ha
+  have hTier3Avail : ∀ a : BitVec 64, inRange a (availBase, AVAIL_RING_BYTES) →
+      ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a :=
+    fun a ha acc hMem => accessInsideCpuBuf_not_touches_disjoint_range
+      (layout.pktBufNoWrap d) hnwA (layout.pktBufDisjointAvail d) hPktLenLe (hTier3Trace acc hMem) ha
+  have hTier3Owner : ∀ a : BitVec 64, inRange a (ownerBase, OWNER_TABLE_BYTES) →
+      ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a :=
+    fun a ha acc hMem => accessInsideCpuBuf_not_touches_disjoint_range
+      (layout.pktBufNoWrap d) hnwO (layout.pktBufDisjointOwner d) hPktLenLe (hTier3Trace acc hMem) ha
+  have hTier3Shadow : ∀ a : BitVec 64, inRange a (shadowBase, SHADOW_IDX_BYTES) →
+      ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a :=
+    fun a ha acc hMem => accessInsideCpuBuf_not_touches_disjoint_range
+      (layout.pktBufNoWrap d) hnwSh (layout.pktBufDisjointShadow d) hPktLenLe (hTier3Trace acc hMem) ha
+  have hTier3StateOut : ∀ a : BitVec 64, inRange a (stateOutBase, STATE_OUT_BYTES) →
+      ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a :=
+    fun a ha acc hMem => accessInsideCpuBuf_not_touches_disjoint_range
+      (layout.pktBufNoWrap d) hnwS (layout.pktBufDisjointStateOut d) hPktLenLe (hTier3Trace acc hMem) ha
+  exact ⟨postC, postR, hExecC, hRaxC, hExecR, hRaxR, hPktLenLe,
+    hCons0, hCons1, hCons2, hOwn0d, hOwn1d, hOwn2d, hOwn2Eq,
+    hCpu1, hDev1, hCpu2, hDev2, hWf1, hWf2,
+    hZdfC, hAcqC, hOrdR,
+    hTier1Slice, hDevIso, hUsedIso', hFullFrame',
+    hTier2Gen, hTier2DevBuf,
+    hTier3Trace, hTier3DevBuf, hTier3Used, hTier3Avail, hTier3Owner, hTier3Shadow, hTier3StateOut⟩
+
+/-! ### 8.4 Negative Counterexample Refuting Tier-1+Tier-2-Only (`neg_forbidden_read_and_discard_refuted`) -/
+
+/-- Concrete malicious/buggy processor that issues a forbidden 1-byte load to a device-owned
+address `devAddr` (recording `IssuedAccess.mk .read devAddr 1` in its issued-access trace) and
+discards the loaded value (returning `0#64` and leaving memory completely unchanged). -/
+def forbiddenReadAndDiscardProc (devAddr : BitVec 64)
+    (_bufPtr : BitVec 64) (_pktLen : Nat) (m : Mem) :
+    BitVec 64 × Mem × List IssuedAccess :=
+  let _discarded : UInt8 := m devAddr
+  (0#64, m, [IssuedAccess.mk .read devAddr 1])
+
+private theorem forbiddenReadAndDiscard_tier1 (devAddr : BitVec 64) :
+    tier1WriteIsolated (forbiddenReadAndDiscardProc devAddr) := by
+  intro _ _ _ _ _
+  rfl
+
+private theorem forbiddenReadAndDiscard_tier2 (devAddr : BitVec 64) :
+    tier2ReadIndependent (forbiddenReadAndDiscardProc devAddr) := by
+  intro _ _ _ _ hAgree
+  exact ⟨rfl, hAgree, rfl⟩
+
+private theorem forbiddenReadAndDiscard_refuted_tier3
+    (devAddr bufPtr : BitVec 64) (pktLen : Nat) (m : Mem)
+    (hForbidden : ¬ byteInCpuBuf devAddr bufPtr pktLen) :
+    ¬ (∀ acc ∈ (forbiddenReadAndDiscardProc devAddr bufPtr pktLen m).2.2,
+        accessInsideCpuBuf acc bufPtr pktLen) := by
+  intro hAll
+  have hAcc : accessInsideCpuBuf (IssuedAccess.mk .read devAddr 1) bufPtr pktLen :=
+    hAll (IssuedAccess.mk .read devAddr 1) (List.Mem.head _)
+  have hTouch : accessTouchesAddr (IssuedAccess.mk .read devAddr 1) devAddr :=
+    ⟨0, Nat.zero_lt_one, by simp⟩
+  exact hForbidden (accessInsideCpuBuf_byte_in_buf hAcc hTouch)
+
+/-- **Mandatory Negative Control (`neg_forbidden_read_and_discard_refuted`)**:
+Mathematically proves that **Tier 3 is strictly stronger than Tier 1 + Tier 2 combined**:
+1. Universally, for ANY forbidden address `devAddr ∉ [bufPtr, bufPtr + pktLen)`,
+   `forbiddenReadAndDiscardProc devAddr` **SATISFIES** Tier 1 (write restriction) AND
+   **SATISFIES** Tier 2 (read-dependence / non-interference), yet is **REFUTED** by Tier 3!
+2. Concretely witnessed on `devAddr = 0x50000#64` outside CPU buffer `[0x40000#64, 0x40040#64)`.
+3. Strict hierarchy corollary: `∃ run, tier1WriteIsolated run ∧ tier2ReadIndependent run ∧ ¬ tier3AccessesInCpuBuf run`. -/
+theorem neg_forbidden_read_and_discard_refuted :
+    (∀ (devAddr bufPtr : BitVec 64) (pktLen : Nat) (m : Mem),
+      ¬ byteInCpuBuf devAddr bufPtr pktLen →
+        tier1WriteIsolated (forbiddenReadAndDiscardProc devAddr) ∧
+        tier2ReadIndependent (forbiddenReadAndDiscardProc devAddr) ∧
+        ¬ (∀ acc ∈ (forbiddenReadAndDiscardProc devAddr bufPtr pktLen m).2.2,
+            accessInsideCpuBuf acc bufPtr pktLen) ∧
+        ¬ tier3AccessesInCpuBuf (forbiddenReadAndDiscardProc devAddr)) ∧
+    (let devAddr : BitVec 64 := 0x50000#64
+     let bufPtr : BitVec 64 := 0x40000#64
+     let pktLen : Nat := 64
+     tier1WriteIsolated (forbiddenReadAndDiscardProc devAddr) ∧
+     tier2ReadIndependent (forbiddenReadAndDiscardProc devAddr) ∧
+     ¬ (∀ acc ∈ (forbiddenReadAndDiscardProc devAddr bufPtr pktLen emptyMem).2.2,
+          accessInsideCpuBuf acc bufPtr pktLen) ∧
+     ¬ tier3AccessesInCpuBuf (forbiddenReadAndDiscardProc devAddr)) ∧
+    (∃ run : BitVec 64 → Nat → Mem → BitVec 64 × Mem × List IssuedAccess,
+      tier1WriteIsolated run ∧ tier2ReadIndependent run ∧ ¬ tier3AccessesInCpuBuf run) := by
+  have hUniv : ∀ (devAddr bufPtr : BitVec 64) (pktLen : Nat) (m : Mem),
+      ¬ byteInCpuBuf devAddr bufPtr pktLen →
+        tier1WriteIsolated (forbiddenReadAndDiscardProc devAddr) ∧
+        tier2ReadIndependent (forbiddenReadAndDiscardProc devAddr) ∧
+        ¬ (∀ acc ∈ (forbiddenReadAndDiscardProc devAddr bufPtr pktLen m).2.2,
+            accessInsideCpuBuf acc bufPtr pktLen) ∧
+        ¬ tier3AccessesInCpuBuf (forbiddenReadAndDiscardProc devAddr) := by
+    intro devAddr bufPtr pktLen m hForb
+    have hRef := forbiddenReadAndDiscard_refuted_tier3 devAddr bufPtr pktLen m hForb
+    exact ⟨forbiddenReadAndDiscard_tier1 devAddr,
+           forbiddenReadAndDiscard_tier2 devAddr,
+           hRef,
+           fun hT3 => hRef (hT3 bufPtr pktLen m)⟩
+  have hForbConcrete : ¬ byteInCpuBuf 0x50000#64 0x40000#64 64 := by
+    intro ⟨_, hlt, _⟩
+    exact absurd hlt (by decide)
+  have hConcrete := hUniv 0x50000#64 0x40000#64 64 emptyMem hForbConcrete
+  exact ⟨hUniv, hConcrete,
+    ⟨forbiddenReadAndDiscardProc 0x50000#64, hConcrete.1, hConcrete.2.1, hConcrete.2.2.2⟩⟩
+
 end X86_64VirtioDmaSem
