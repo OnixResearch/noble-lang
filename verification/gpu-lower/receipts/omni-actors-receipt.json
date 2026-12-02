@@ -1,0 +1,235 @@
+{
+  "milestone": "NOBLE-THEORIES-4-6-INET",
+  "title": "Omnisemantics + Unified Linear Typestate Tokens (DMA & Host I/O) + Total Reactive Services + Linear Actors + Disjoint par_for + Region-Linear Interaction-Net Bridge",
+  "timestamp_utc": "2026-12-02T01:55:40.823Z",
+  "host": "aspen3",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "status": "PASS",
+  "proof_module": {
+    "path": "verification/gpu-lower/proofs/NobleOmniActorsSem.lean",
+    "sha256": "5c4e8627f697f64d8404d458a947ac4e7090641abd7620d207196b43c0476dc3",
+    "line_count": 2032,
+    "exported_theorem_count": 37,
+    "theorem_groups": {
+      "theory_4a_omnisemantics": [
+        "NobleOmniActorsSem.omni_conseq",
+        "NobleOmniActorsSem.omni_seq",
+        "NobleOmniActorsSem.omni_if",
+        "NobleOmniActorsSem.omni_loop",
+        "NobleOmniActorsSem.omni_sound_for_concrete",
+        "NobleOmniActorsSem.omni_refinement_sound",
+        "NobleOmniActorsSem.omni_refinement_seq",
+        "NobleOmniActorsSem.omni_refinement_if",
+        "NobleOmniActorsSem.omni_refinement_extRead",
+        "NobleOmniActorsSem.omni_refinement_loop",
+        "NobleOmniActorsSem.omni_dma_rx_cycle_sound"
+      ],
+      "theory_4b_linear_typestate_tokens": [
+        "NobleOmniActorsSem.token_ledger_conservation",
+        "NobleOmniActorsSem.dma_token_conservation",
+        "NobleOmniActorsSem.dma_trace_conservation",
+        "NobleOmniActorsSem.double_fetch_disallowed",
+        "NobleOmniActorsSem.host_init_inv",
+        "NobleOmniActorsSem.host_handle_lifecycle_sound",
+        "NobleOmniActorsSem.host_trace_lifecycle_sound",
+        "NobleOmniActorsSem.use_after_close_refuted"
+      ],
+      "theory_6a_reactive_services": [
+        "NobleOmniActorsSem.service_trace_invariant",
+        "NobleOmniActorsSem.service_stream_append"
+      ],
+      "theory_6b_linear_actors": [
+        "NobleOmniActorsSem.owner_transfer_sound",
+        "NobleOmniActorsSem.mailbox_conservation",
+        "NobleOmniActorsSem.actor_trace_conservation",
+        "NobleOmniActorsSem.actor_race_freedom",
+        "NobleOmniActorsSem.use_after_send_refuted",
+        "NobleOmniActorsSem.mailbox_leak_refuted"
+      ],
+      "theory_6c_disjoint_par_for": [
+        "NobleOmniActorsSem.Span.disjointBool_sound",
+        "NobleOmniActorsSem.BernsteinDisjoint.symm",
+        "NobleOmniActorsSem.par_task_commute",
+        "NobleOmniActorsSem.par_for_schedule_independent",
+        "NobleOmniActorsSem.overlapping_par_for_rejected"
+      ],
+      "inet_region_linear_bridge": [
+        "NobleOmniActorsSem.dup_writable_region_refuted",
+        "NobleOmniActorsSem.ActivePairsDisjoint.symm",
+        "NobleOmniActorsSem.inet_region_active_pair_confluent",
+        "NobleOmniActorsSem.inet_region_strong_confluent",
+        "NobleOmniActorsSem.inet_batch_schedule_confluent"
+      ]
+    },
+    "fail_closed_negative_controls": [
+      "NobleOmniActorsSem.use_after_send_refuted",
+      "NobleOmniActorsSem.use_after_close_refuted",
+      "NobleOmniActorsSem.overlapping_par_for_rejected",
+      "NobleOmniActorsSem.mailbox_leak_refuted",
+      "NobleOmniActorsSem.double_fetch_disallowed",
+      "NobleOmniActorsSem.dup_writable_region_refuted"
+    ]
+  },
+  "formal_verification": {
+    "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+    "lean_bin_dir": "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin",
+    "lean_compile_ms": 1728.2,
+    "lean_warnings": 0,
+    "sorry_count": 0,
+    "native_axioms": 0,
+    "permitted_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "observed_axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "axiom_audit_ms": 141.2,
+    "theorem_axioms": {
+      "NobleOmniActorsSem.omni_conseq": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.omni_seq": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.omni_if": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.omni_loop": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.omni_sound_for_concrete": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.omni_refinement_sound": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.omni_refinement_seq": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.omni_refinement_if": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.omni_refinement_loop": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.omni_dma_rx_cycle_sound": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.token_ledger_conservation": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.dma_token_conservation": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.dma_trace_conservation": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.host_init_inv": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.host_handle_lifecycle_sound": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.host_trace_lifecycle_sound": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.service_trace_invariant": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.service_stream_append": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.owner_transfer_sound": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.mailbox_conservation": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.actor_trace_conservation": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.use_after_send_refuted": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.mailbox_leak_refuted": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.Span.disjointBool_sound": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.par_task_commute": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.par_for_schedule_independent": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.overlapping_par_for_rejected": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.dup_writable_region_refuted": [
+        "propext"
+      ],
+      "NobleOmniActorsSem.inet_region_active_pair_confluent": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.inet_region_strong_confluent": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.inet_batch_schedule_confluent": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOmniActorsSem.omni_refinement_extRead": [],
+      "NobleOmniActorsSem.double_fetch_disallowed": [],
+      "NobleOmniActorsSem.use_after_close_refuted": [],
+      "NobleOmniActorsSem.actor_race_freedom": [],
+      "NobleOmniActorsSem.BernsteinDisjoint.symm": [],
+      "NobleOmniActorsSem.ActivePairsDisjoint.symm": []
+    },
+    "leanexport": {
+      "status": "PASS",
+      "wall_ms": 588.8,
+      "export_lines": 166242,
+      "export_bytes": 8597289,
+      "exported_roots": 37
+    },
+    "nanoda_bin": {
+      "status": "PASS",
+      "ulimit_s_kb": 8192,
+      "stack_size_bytes": 8388608,
+      "unpermitted_axiom_hard_error": true,
+      "declarations_checked": 2207,
+      "wall_ms": 324.5,
+      "stdout": "Checked 2207 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "leanchecker_paranoid_fresh": {
+      "status": "PASS",
+      "wall_ms": 48287.8
+    },
+    "proofs_dir_olean_count": 0
+  }
+}
