@@ -49,7 +49,7 @@ use crate::pcc_elf::{
     apply_scrubbed_lean_env_with_paths, emit_lean_byte_list,
     extract_elf_symbol_text_with_max_bytes, resolve_and_verify_independent_kernel_tools,
     resolve_and_verify_lean_toolchain, resolve_private_olean_cache_root, LeanTrustOptions,
-    MAX_PCC_TEXT_BYTES,
+    MAX_PCC_TEXT_BYTES, PINNED_LEAN_435_BINARY_SHA256,
 };
 use crate::pcc_report::{parse_elf64_loader_view, ExecSegmentRange};
 
@@ -486,8 +486,10 @@ fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
 ///   on `ET_DYN` / `ET_REL` / any non-`ET_EXEC` image)
 /// - Zero `PT_DYNAMIC` (`2`) or `PT_INTERP` (`3`) program headers
 ///   (`E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN`)
-/// - On every executable `PT_LOAD` (`PF_X`) segment, `p_paddr == p_vaddr`
-///   (`E_PCC_LEAF_PADDR_VADDR_MISMATCH`)
+/// - On EVERY `PT_LOAD` segment (executable AND non-executable), `p_paddr == p_vaddr`
+///   (`E_PCC_LEAF_PADDR_VADDR_MISMATCH`), `p_paddr + p_memsz` does not overflow, and all
+///   `PT_LOAD` segments with `p_memsz > 0` are pairwise disjoint in guest physical address
+///   space `[p_paddr, p_paddr + p_memsz)` (`E_PCC_LEAF_PADDR_OVERLAP`)
 /// - When section headers are present (`e_shnum > 0` or extended `e_shoff != 0`), zero
 ///   `SHT_RELA` (`4`), `SHT_REL` (`9`), `SHT_RELR` (`19`), or `SHT_DYNAMIC` (`6`) sections
 ///   (`E_PCC_LEAF_RELOC_FORBIDDEN`); cleanly stripped static ELFs (`e_shnum == 0 && e_shoff == 0`)
@@ -605,16 +607,19 @@ pub fn enforce_static_pvh_vaddr_policy(elf_bytes: &[u8]) -> Result<(), PccElfErr
         ));
     }
 
+    let mut pt_load_paddr_ranges: Vec<(u64, u64, usize)> = Vec::new();
     for i in 0..phnum {
         let base = phoff + i * phentsize;
         let p_type = read_u32_le(elf_bytes, base)
             .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_type"))?;
-        let p_flags = read_u32_le(elf_bytes, base + 4)
+        let _p_flags = read_u32_le(elf_bytes, base + 4)
             .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_flags"))?;
         let p_vaddr = read_u64_le(elf_bytes, base + 16)
             .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_vaddr"))?;
         let p_paddr = read_u64_le(elf_bytes, base + 24)
             .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_paddr"))?;
+        let p_memsz = read_u64_le(elf_bytes, base + 40)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_memsz"))?;
         if matches!(p_type, PT_DYNAMIC | PT_INTERP) {
             return Err(PccElfError::new(
                 "E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN",
@@ -623,11 +628,38 @@ pub fn enforce_static_pvh_vaddr_policy(elf_bytes: &[u8]) -> Result<(), PccElfErr
                 ),
             ));
         }
-        if p_type == PT_LOAD && (p_flags & PF_X) != 0 && p_paddr != p_vaddr {
+        if p_type == PT_LOAD {
+            if p_paddr != p_vaddr {
+                return Err(PccElfError::new(
+                    "E_PCC_LEAF_PADDR_VADDR_MISMATCH",
+                    format!(
+                        "PT_LOAD segment {i} has p_paddr (0x{p_paddr:x}) != p_vaddr (0x{p_vaddr:x}); static PVH --vaddr requires p_paddr == p_vaddr on every PT_LOAD segment"
+                    ),
+                ));
+            }
+            let paddr_end = p_paddr.checked_add(p_memsz).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_LEAF_PADDR_OVERLAP",
+                    format!(
+                        "PT_LOAD segment {i} physical range p_paddr (0x{p_paddr:x}) + p_memsz (0x{p_memsz:x}) overflows u64"
+                    ),
+                )
+            })?;
+            if p_memsz > 0 {
+                pt_load_paddr_ranges.push((p_paddr, paddr_end, i));
+            }
+        }
+    }
+
+    pt_load_paddr_ranges.sort_by_key(|&(start, end, idx)| (start, end, idx));
+    for win in pt_load_paddr_ranges.windows(2) {
+        let (s0, e0, i0) = win[0];
+        let (s1, e1, i1) = win[1];
+        if s1 < e0 {
             return Err(PccElfError::new(
-                "E_PCC_LEAF_PADDR_VADDR_MISMATCH",
+                "E_PCC_LEAF_PADDR_OVERLAP",
                 format!(
-                    "executable PT_LOAD segment {i} has p_paddr (0x{p_paddr:x}) != p_vaddr (0x{p_vaddr:x}); static PVH --vaddr requires p_paddr == p_vaddr"
+                    "PT_LOAD segment {i0} physical range [0x{s0:x}, 0x{e0:x}) overlaps PT_LOAD segment {i1} [0x{s1:x}, 0x{e1:x}) in guest physical address space"
                 ),
             ));
         }
@@ -776,13 +808,14 @@ fn compute_single_module_source_hash(mod_name: &str, bytes: &[u8]) -> String {
     blake3_domain(LEAF_MODULE_SOURCE_DOMAIN, &buf)
 }
 
-/// Compute the canonical domain-tagged (`noble-pcc-leaf-semantics/v1`) BLAKE3 hash over
-/// EVERY module in `leaf.closure_modules()` (`mod_name || NUL || source_bytes || NUL`).
-pub fn compute_leaf_semantics_blake3(
+/// Read EVERY module in `leaf.closure_modules()` into memory ONCE so hashing, pin checks,
+/// cold `.olean` compilation, and staging operate strictly on the exact same in-memory bytes
+/// (zero-TOCTOU).
+pub fn read_leaf_closure_sources(
     proof_dir: &Path,
     leaf: LeafKernel,
-) -> Result<String, PccElfError> {
-    let mut buf = Vec::new();
+) -> Result<BTreeMap<String, Vec<u8>>, PccElfError> {
+    let mut sources = BTreeMap::new();
     for &mod_name in leaf.closure_modules() {
         let path = proof_dir.join(format!("{mod_name}.lean"));
         let bytes = fs::read(&path).map_err(|e| {
@@ -791,12 +824,98 @@ pub fn compute_leaf_semantics_blake3(
                 format!("failed reading {}: {e}", path.display()),
             )
         })?;
+        sources.insert(mod_name.to_string(), bytes);
+    }
+    Ok(sources)
+}
+
+/// Compute the canonical domain-tagged (`noble-pcc-leaf-semantics/v1`) BLAKE3 hash strictly
+/// from an in-memory closure source map (`mod_name || NUL || source_bytes || NUL`).
+pub fn compute_leaf_semantics_blake3_from_sources(
+    leaf: LeafKernel,
+    sources: &BTreeMap<String, Vec<u8>>,
+) -> Result<String, PccElfError> {
+    let mut buf = Vec::new();
+    for &mod_name in leaf.closure_modules() {
+        let bytes = sources.get(mod_name).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_PROOF_LIB_MISSING",
+                format!(
+                    "in-memory leaf source snapshot missing required closure module `{mod_name}`"
+                ),
+            )
+        })?;
         buf.extend_from_slice(mod_name.as_bytes());
         buf.push(0);
-        buf.extend_from_slice(&bytes);
+        buf.extend_from_slice(bytes);
         buf.push(0);
     }
     Ok(blake3_domain(PCC_LEAF_SEMANTICS_DOMAIN, &buf))
+}
+
+/// Compute the canonical domain-tagged (`noble-pcc-leaf-semantics/v1`) BLAKE3 hash over
+/// EVERY module in `leaf.closure_modules()` (`mod_name || NUL || source_bytes || NUL`).
+pub fn compute_leaf_semantics_blake3(
+    proof_dir: &Path,
+    leaf: LeafKernel,
+) -> Result<String, PccElfError> {
+    let sources = read_leaf_closure_sources(proof_dir, leaf)?;
+    compute_leaf_semantics_blake3_from_sources(leaf, &sources)
+}
+
+/// Materialize the exact in-memory pinned `sources` for `leaf.closure_modules()` into a
+/// private read-only sandbox directory `snapshot_dir` (`0o400` files, `0o500` dir) for
+/// zero-TOCTOU cold Lean compilation.
+///
+/// Refuses to write if `sources` diverges from `expected_semantics_blake3` or contains any
+/// unexpected/extra module outside `leaf.closure_modules()`.
+pub fn write_pinned_source_snapshot(
+    leaf: LeafKernel,
+    sources: &BTreeMap<String, Vec<u8>>,
+    expected_semantics_blake3: &str,
+    snapshot_dir: &Path,
+) -> Result<(), PccElfError> {
+    let closure = leaf.closure_modules();
+    let actual_semantics = compute_leaf_semantics_blake3_from_sources(leaf, sources)?;
+    if actual_semantics != expected_semantics_blake3 {
+        return Err(PccElfError::new(
+            "E_PCC_SEMANTICS_PIN_MISMATCH",
+            format!(
+                "in-memory source snapshot for `{}` diverged from hashed closure ({actual_semantics} != {expected_semantics_blake3})",
+                leaf.canonical_name()
+            ),
+        ));
+    }
+    if sources.len() != closure.len() {
+        return Err(PccElfError::new(
+            "E_PCC_SEMANTICS_PIN_MISMATCH",
+            format!(
+                "in-memory source snapshot for `{}` has {} modules (expected exact closure of {} modules)",
+                leaf.canonical_name(),
+                sources.len(),
+                closure.len()
+            ),
+        ));
+    }
+    set_mode_checked(snapshot_dir, 0o700)?;
+    for &mod_name in closure {
+        let bytes = sources.get(mod_name).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_PROOF_LIB_MISSING",
+                format!("in-memory source snapshot missing `{mod_name}`"),
+            )
+        })?;
+        let dst = snapshot_dir.join(format!("{mod_name}.lean"));
+        fs::write(&dst, bytes).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed writing pinned source snapshot {}: {e}", dst.display()),
+            )
+        })?;
+        set_mode_checked(&dst, 0o400)?;
+    }
+    set_mode_checked(snapshot_dir, 0o500)?;
+    Ok(())
 }
 
 /// Verify compiled-in leaf closure pin (and optional `--expected-source-closure`).
@@ -842,13 +961,21 @@ pub fn verify_leaf_semantics_pin(
 }
 
 /// Compute honest `trust_model` label unified with `pcc_linked.rs` and `pcc_store_world.rs`.
+///
+/// Requires pinned semantics, zero unpinned opt-ins, AND exact `PINNED_LEAN_435_BINARY_SHA256`
+/// (so `--expected-lean-sha256 <custom>` honestly downgrades to `"unpinned-dev"`).
 pub fn compute_leaf_trust_model(
     independent_kernel: bool,
     semantics_pinned: bool,
+    lean_binary_sha256: &str,
     allow_unpinned_semantics: bool,
     allow_unpinned_lean: bool,
 ) -> String {
-    if !semantics_pinned || allow_unpinned_semantics || allow_unpinned_lean {
+    if !semantics_pinned
+        || allow_unpinned_semantics
+        || allow_unpinned_lean
+        || lean_binary_sha256 != PINNED_LEAN_435_BINARY_SHA256
+    {
         "unpinned-dev".to_string()
     } else if independent_kernel {
         "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
@@ -901,12 +1028,30 @@ pub fn compute_leaf_stmt_blake3(lean_source: &str) -> String {
 // ============================================================================
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) {
+fn set_mode_best_effort(path: &Path, mode: u32) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
 }
 
 #[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) {}
+fn set_mode_best_effort(_path: &Path, _mode: u32) {}
+
+#[cfg(unix)]
+fn set_mode_checked(path: &Path, mode: u32) -> Result<(), PccElfError> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!(
+                "failed setting permissions 0o{mode:o} on {}: {e}",
+                path.display()
+            ),
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn set_mode_checked(_path: &Path, _mode: u32) -> Result<(), PccElfError> {
+    Ok(())
+}
 
 struct LeafSandbox {
     root: PathBuf,
@@ -914,6 +1059,7 @@ struct LeafSandbox {
     home: PathBuf,
     tmp: PathBuf,
     src: PathBuf,
+    src_snapshot: PathBuf,
     out_olean: PathBuf,
     staged_base: PathBuf,
     build_stage: PathBuf,
@@ -928,6 +1074,7 @@ impl LeafSandbox {
         let home = root.join("home");
         let tmp = root.join("tmp");
         let src = root.join("src");
+        let src_snapshot = root.join("src_snapshot");
         let out_olean = root.join("olean");
         let staged_base = root.join("staged_base");
         let build_stage = root.join("build_stage");
@@ -937,6 +1084,7 @@ impl LeafSandbox {
             &home,
             &tmp,
             &src,
+            &src_snapshot,
             &out_olean,
             &staged_base,
             &build_stage,
@@ -950,7 +1098,7 @@ impl LeafSandbox {
                     format!("failed creating sandbox dir {}: {e}", dir.display()),
                 )
             })?;
-            set_mode(dir, 0o700);
+            set_mode_checked(dir, 0o700)?;
         }
         Ok(Self {
             root,
@@ -958,6 +1106,7 @@ impl LeafSandbox {
             home,
             tmp,
             src,
+            src_snapshot,
             out_olean,
             staged_base,
             build_stage,
@@ -972,12 +1121,13 @@ impl Drop for LeafSandbox {
             &self.home,
             &self.tmp,
             &self.src,
+            &self.src_snapshot,
             &self.out_olean,
             &self.staged_base,
             &self.build_stage,
             &self.root,
         ] {
-            set_mode(dir, 0o700);
+            set_mode_best_effort(dir, 0o700);
         }
         let _ = fs::remove_dir_all(&self.root);
     }
@@ -1005,31 +1155,31 @@ pub fn build_leaf_lean_paths<'a>(out_olean: &'a Path, staged_base: &'a Path) -> 
 }
 
 /// Copy ONLY the explicitly admitted closure `.olean` modules (`leaf.closure_modules()`, each
-/// authenticated against `leaf-base-oleans-manifest.json` + optional `--expected-olean-blake3`
-/// pins) from `olean_dir` into private `staged_base_dir`, then lock `staged_base_dir` to `0o500`.
+/// authenticated against `leaf-base-oleans-manifest.json` using the exact in-memory pinned
+/// `closure_sources` + optional `--expected-olean-blake3` pins) from `olean_dir` into private
+/// `staged_base_dir`, then lock `staged_base_dir` to `0o500`.
 ///
 /// Any extra/rogue `.olean` files present in `olean_dir` (e.g. `NoblePccLeaf_<tag>.olean`) are
-/// NEVER copied and NEVER placed on `LEAN_PATH`.
-pub fn stage_admitted_leaf_base_oleans(
+/// NEVER copied and NEVER placed on `LEAN_PATH`. External disk `.lean` files are NEVER re-read.
+pub fn stage_admitted_leaf_base_oleans_from_sources(
     olean_dir: &Path,
-    proof_dir: &Path,
+    closure_sources: &BTreeMap<String, Vec<u8>>,
     leaf: LeafKernel,
     expected_lean_binary_sha256: &str,
     trust: &LeanTrustOptions,
     staged_base_dir: &Path,
 ) -> Result<(), PccElfError> {
     let manifest = load_and_verify_leaf_oleans_manifest(olean_dir, expected_lean_binary_sha256)?;
-    set_mode(staged_base_dir, 0o700);
+    set_mode_checked(staged_base_dir, 0o700)?;
 
     for &mod_name in leaf.closure_modules() {
-        let src_path = proof_dir.join(format!("{mod_name}.lean"));
-        let src_bytes = fs::read(&src_path).map_err(|e| {
+        let src_bytes = closure_sources.get(mod_name).ok_or_else(|| {
             PccElfError::new(
                 "E_PCC_PROOF_LIB_MISSING",
-                format!("failed reading {}: {e}", src_path.display()),
+                format!("in-memory leaf source snapshot missing required closure module `{mod_name}`"),
             )
         })?;
-        let expected_src_hash = compute_single_module_source_hash(mod_name, &src_bytes);
+        let expected_src_hash = compute_single_module_source_hash(mod_name, src_bytes);
         let Some(recorded_src) = manifest.module_sources.get(mod_name) else {
             return Err(PccElfError::new(
                 "E_PCC_OLEAN_CACHE_TAMPERED",
@@ -1090,11 +1240,36 @@ pub fn stage_admitted_leaf_base_oleans(
                 format!("failed staging `{mod_name}.olean`: {e}"),
             )
         })?;
-        set_mode(&staged_path, 0o400);
+        set_mode_checked(&staged_path, 0o400)?;
     }
 
-    set_mode(staged_base_dir, 0o500);
+    set_mode_checked(staged_base_dir, 0o500)?;
     Ok(())
+}
+
+/// Copy ONLY the explicitly admitted closure `.olean` modules (`leaf.closure_modules()`, each
+/// authenticated against `leaf-base-oleans-manifest.json` + optional `--expected-olean-blake3`
+/// pins) from `olean_dir` into private `staged_base_dir`, then lock `staged_base_dir` to `0o500`.
+///
+/// Any extra/rogue `.olean` files present in `olean_dir` (e.g. `NoblePccLeaf_<tag>.olean`) are
+/// NEVER copied and NEVER placed on `LEAN_PATH`.
+pub fn stage_admitted_leaf_base_oleans(
+    olean_dir: &Path,
+    proof_dir: &Path,
+    leaf: LeafKernel,
+    expected_lean_binary_sha256: &str,
+    trust: &LeanTrustOptions,
+    staged_base_dir: &Path,
+) -> Result<(), PccElfError> {
+    let closure_sources = read_leaf_closure_sources(proof_dir, leaf)?;
+    stage_admitted_leaf_base_oleans_from_sources(
+        olean_dir,
+        &closure_sources,
+        leaf,
+        expected_lean_binary_sha256,
+        trust,
+        staged_base_dir,
+    )
 }
 
 struct CmdOut {
@@ -1393,25 +1568,36 @@ pub fn verify_leaf_closure_oleans_manifest(
     Ok(manifest)
 }
 
-fn compute_shared_leaf_cache_key(proof_dir: &Path, leaf: LeafKernel) -> Result<String, PccElfError> {
+fn compute_shared_leaf_cache_key(
+    proof_dir: &Path,
+    closure_sources: &BTreeMap<String, Vec<u8>>,
+    semantics_blake3: &str,
+) -> String {
     let mut buf = Vec::new();
     let mut found_all = true;
     for &mod_name in ALL_LEAF_CACHE_MODULES {
-        let p = proof_dir.join(format!("{mod_name}.lean"));
-        if let Ok(bytes) = fs::read(&p) {
+        if let Some(bytes) = closure_sources.get(mod_name) {
             buf.extend_from_slice(mod_name.as_bytes());
             buf.push(0);
-            buf.extend_from_slice(&bytes);
+            buf.extend_from_slice(bytes);
             buf.push(0);
         } else {
-            found_all = false;
+            let p = proof_dir.join(format!("{mod_name}.lean"));
+            if let Ok(bytes) = fs::read(&p) {
+                buf.extend_from_slice(mod_name.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(&bytes);
+                buf.push(0);
+            } else {
+                found_all = false;
+            }
         }
     }
     if !found_all {
         // Fallback for minimal synthetic proof dirs containing only this leaf's closure.
-        return compute_leaf_semantics_blake3(proof_dir, leaf);
+        return semantics_blake3.to_string();
     }
-    Ok(blake3_domain("noble-pcc-leaf-shared-cache/v1", &buf))
+    blake3_domain("noble-pcc-leaf-shared-cache/v1", &buf)
 }
 
 fn write_leaf_oleans_manifest_atomic(
@@ -1460,8 +1646,11 @@ fn write_leaf_oleans_manifest_atomic(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ensure_leaf_closure_oleans(
-    proof_dir: &Path,
+    canon_proof_dir: &Path,
+    closure_sources: &BTreeMap<String, Vec<u8>>,
+    semantics_blake3: &str,
     leaf: LeafKernel,
     lean_bin: &Path,
     lean_binary_sha256: &str,
@@ -1469,7 +1658,6 @@ fn ensure_leaf_closure_oleans(
     sandbox: &LeafSandbox,
     trust: &LeanTrustOptions,
 ) -> Result<PathBuf, PccElfError> {
-    let canon_proof_dir = canonicalize_leaf_proof_dir(proof_dir)?;
     let olean_dir = match explicit_olean_dir {
         Some(p) => {
             fs::create_dir_all(p).map_err(|e| {
@@ -1487,7 +1675,8 @@ fn ensure_leaf_closure_oleans(
         }
         None => {
             let root = resolve_private_olean_cache_root()?;
-            let shared_key = compute_shared_leaf_cache_key(&canon_proof_dir, leaf)?;
+            let shared_key =
+                compute_shared_leaf_cache_key(canon_proof_dir, closure_sources, semantics_blake3);
             let lean_tag = &lean_binary_sha256[..lean_binary_sha256.len().min(12)];
             let dir = root.join(format!("leaf_v1_{}_{lean_tag}", &shared_key[..16]));
             fs::create_dir_all(&dir).map_err(|e| {
@@ -1496,7 +1685,7 @@ fn ensure_leaf_closure_oleans(
                     format!("failed creating private olean cache dir {}: {e}", dir.display()),
                 )
             })?;
-            set_mode(&dir, 0o700);
+            set_mode_checked(&dir, 0o700)?;
             fs::canonicalize(&dir).unwrap_or(dir)
         }
     };
@@ -1526,15 +1715,15 @@ fn ensure_leaf_closure_oleans(
     };
 
     let mut compiled_any = false;
+    let mut snapshot_materialized = false;
     for &mod_name in leaf.closure_modules() {
-        let src_path = canon_proof_dir.join(format!("{mod_name}.lean"));
-        let src_bytes = fs::read(&src_path).map_err(|e| {
+        let src_bytes = closure_sources.get(mod_name).ok_or_else(|| {
             PccElfError::new(
                 "E_PCC_PROOF_LIB_MISSING",
-                format!("failed reading {}: {e}", src_path.display()),
+                format!("in-memory leaf source snapshot missing required closure module `{mod_name}`"),
             )
         })?;
-        let expected_src_hash = compute_single_module_source_hash(mod_name, &src_bytes);
+        let expected_src_hash = compute_single_module_source_hash(mod_name, src_bytes);
         let olean_path = olean_dir.join(format!("{mod_name}.olean"));
         let build_stage_olean = sandbox.build_stage.join(format!("{mod_name}.olean"));
 
@@ -1549,8 +1738,7 @@ fn ensure_leaf_closure_oleans(
                 return Err(PccElfError::new(
                     "E_PCC_OLEAN_CACHE_TAMPERED",
                     format!(
-                        "cached `{mod_name}.olean` source digest ({recorded_src}) disagrees with `{}` ({expected_src_hash})",
-                        src_path.display()
+                        "cached `{mod_name}.olean` source digest ({recorded_src}) disagrees with pinned source snapshot ({expected_src_hash})"
                     ),
                 ));
             }
@@ -1605,6 +1793,20 @@ fn ensure_leaf_closure_oleans(
             ));
         }
 
+        // Materialize the exact in-memory pinned bytes into read-only `sandbox.src_snapshot`
+        // (`0o400` files, `0o500` dir) once before any cold Lean compilation so external disk
+        // `.lean` files are NEVER re-opened during compilation (zero-TOCTOU).
+        if !snapshot_materialized {
+            write_pinned_source_snapshot(
+                leaf,
+                closure_sources,
+                semantics_blake3,
+                &sandbox.src_snapshot,
+            )?;
+            snapshot_materialized = true;
+        }
+        let snapshot_src_path = sandbox.src_snapshot.join(format!("{mod_name}.lean"));
+
         let tmp_olean = olean_dir.join(format!(
             ".{mod_name}.olean.tmp.{}.{}",
             std::process::id(),
@@ -1612,10 +1814,10 @@ fn ensure_leaf_closure_oleans(
         ));
         let mut cmd = Command::new(lean_bin);
         cmd.arg("-R")
-            .arg(&canon_proof_dir)
+            .arg(&sandbox.src_snapshot)
             .arg("-o")
             .arg(&tmp_olean)
-            .arg(&src_path);
+            .arg(&snapshot_src_path);
         apply_scrubbed_lean_env_with_paths(
             &mut cmd,
             lean_bin,
@@ -1911,16 +2113,17 @@ fn validate_leanchecker_paranoid_output(
 fn classify_leaf_lean_failure(stdout: &str, stderr: &str) -> &'static str {
     let combined = format!("{stdout}\n{stderr}");
     let lower = combined.to_ascii_lowercase();
-    let is_env_or_name_err = lower.contains("unknown module")
+    let is_non_mismatch_err = lower.contains("unknown module")
         || lower.contains("unknown constant")
         || lower.contains("unknown identifier")
         || lower.contains("object file")
-        || lower.contains("corrupt");
-    if !is_env_or_name_err
-        && (lower.contains("type mismatch")
-            || lower.contains("definitionally equal")
-            || combined.contains("emittedBytes_eq_proved"))
-    {
+        || lower.contains("corrupt")
+        || lower.contains("maximum recursion depth")
+        || lower.contains("deterministic timeout")
+        || lower.contains("heartbeat");
+    let has_mismatch_diag =
+        lower.contains("type mismatch") || lower.contains("definitionally equal");
+    if !is_non_mismatch_err && has_mismatch_diag {
         "E_PCC_LEAF_BYTES_MISMATCH"
     } else {
         "E_PCC_LEAN_CHECK_FAILED"
@@ -2112,26 +2315,33 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
     let text_bytes_hex = bytes_to_hex(&extracted_bytes);
     let text_blake3 = hash_pcc_text_bytes(&extracted_bytes);
 
-    // 2. Canonicalize `proof_dir` before switching cwd into sandbox, and verify pinned Lean 4.35
-    //    toolchain + full transitive closure BLAKE3 pin.
+    // 2. Canonicalize `proof_dir` before switching cwd into sandbox, read EVERY closure module
+    //    into memory ONCE (zero-TOCTOU), and verify pinned Lean 4.35 toolchain + full transitive
+    //    closure BLAKE3 pin on those exact in-memory bytes.
     let canonical_proof_dir = canonicalize_leaf_proof_dir(&args.proof_dir)?;
     let verified_tc = resolve_and_verify_lean_toolchain(&args.lean_bin, &args.trust)?;
-    let semantics_blake3 = compute_leaf_semantics_blake3(&canonical_proof_dir, args.leaf)?;
+    let closure_sources = read_leaf_closure_sources(&canonical_proof_dir, args.leaf)?;
+    let semantics_blake3 =
+        compute_leaf_semantics_blake3_from_sources(args.leaf, &closure_sources)?;
     let semantics_pinned = verify_leaf_semantics_pin(args.leaf, &semantics_blake3, &args.trust)?;
     let trust_model = compute_leaf_trust_model(
         args.independent_kernel,
         semantics_pinned,
+        &verified_tc.lean_binary_sha256,
         args.trust.allow_unpinned_semantics,
         args.trust.allow_unpinned_lean,
     );
     let ssa_blake3 = compute_leaf_ssa_blake3(args.leaf, &semantics_blake3);
 
-    // 3. Ensure shared manifested `.olean` cache for the leaf's topological closure, then copy
-    //    ONLY the explicitly admitted base modules (`leaf.closure_modules()`) into a private
-    //    read-only (`0o500`) staging directory so raw `--olean-dir` NEVER enters `LEAN_PATH`.
+    // 3. Ensure shared manifested `.olean` cache for the leaf's topological closure using strictly
+    //    the in-memory `closure_sources` (cold compilation writes `0o400`/`0o500` `src_snapshot/`),
+    //    then copy ONLY the explicitly admitted base modules (`leaf.closure_modules()`) into a
+    //    private read-only (`0o500`) staging directory so raw `--olean-dir` NEVER enters `LEAN_PATH`.
     let sandbox = LeafSandbox::create(args.leaf.canonical_name())?;
     let base_olean_dir = ensure_leaf_closure_oleans(
         &canonical_proof_dir,
+        &closure_sources,
+        &semantics_blake3,
         args.leaf,
         &verified_tc.lean_bin,
         &verified_tc.lean_binary_sha256,
@@ -2139,9 +2349,9 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         &sandbox,
         &args.trust,
     )?;
-    stage_admitted_leaf_base_oleans(
+    stage_admitted_leaf_base_oleans_from_sources(
         &base_olean_dir,
-        &canonical_proof_dir,
+        &closure_sources,
         args.leaf,
         &verified_tc.lean_binary_sha256,
         &args.trust,
@@ -2160,7 +2370,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
             format!("failed writing consumer leaf Lean module: {e}"),
         )
     })?;
-    set_mode(&lean_file, 0o400);
+    set_mode_checked(&lean_file, 0o400)?;
 
     // Freshly compiled consumer module dir (`sandbox.out_olean`) MUST precede `sandbox.staged_base`
     // in `LEAN_PATH`, and raw `base_olean_dir` MUST NEVER appear on `LEAN_PATH`.
@@ -2181,7 +2391,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         &olean_paths,
     );
     let lean_out = run_cmd_timeout(lean_cmd, args.timeout_ms, "lean (verify-leaf-pcc)")?;
-    set_mode(&lean_file, 0o600);
+    set_mode_checked(&lean_file, 0o600)?;
     if !lean_out.success || lean_out.exit_code != Some(0) {
         let err_code = classify_leaf_lean_failure(&lean_out.stdout, &lean_out.stderr);
         let msg = if err_code == "E_PCC_LEAF_BYTES_MISMATCH" {
@@ -2403,16 +2613,30 @@ mod tests {
         };
         assert!(!verify_leaf_semantics_pin(leaf, &bad, &unpinned_trust).unwrap());
         assert_eq!(
-            compute_leaf_trust_model(true, false, true, false),
+            compute_leaf_trust_model(true, false, PINNED_LEAN_435_BINARY_SHA256, true, false),
             "unpinned-dev"
         );
         assert_eq!(
-            compute_leaf_trust_model(true, true, false, false),
+            compute_leaf_trust_model(true, true, PINNED_LEAN_435_BINARY_SHA256, false, false),
             "lean4.35+nanoda-8MB+leanchecker-paranoid"
         );
         assert_eq!(
-            compute_leaf_trust_model(false, true, false, false),
+            compute_leaf_trust_model(false, true, PINNED_LEAN_435_BINARY_SHA256, false, false),
             "lean4.35-only"
+        );
+        // Custom Lean binary SHA-256 (e.g. via --expected-lean-sha256) MUST downgrade honestly to unpinned-dev!
+        let custom_lean_sha = blake3::hash(b"custom-lean-binary").to_hex().to_string();
+        assert_eq!(
+            compute_leaf_trust_model(true, true, &custom_lean_sha, false, false),
+            "unpinned-dev"
+        );
+        assert_eq!(
+            compute_leaf_trust_model(false, true, &custom_lean_sha, false, false),
+            "unpinned-dev"
+        );
+        assert_eq!(
+            compute_leaf_trust_model(true, true, PINNED_LEAN_435_BINARY_SHA256, false, true),
+            "unpinned-dev"
         );
     }
 
@@ -2698,8 +2922,90 @@ mod tests {
             classify_leaf_lean_failure("", "error: maximum recursion depth reached"),
             "E_PCC_LEAN_CHECK_FAILED"
         );
+        // Fable F8: unrelated error (e.g. maximum recursion depth) when stdout prints
+        // `'emittedBytes_eq_proved' does not depend on any axioms` MUST stay E_PCC_LEAN_CHECK_FAILED!
+        assert_eq!(
+            classify_leaf_lean_failure(
+                "'emittedBytes_eq_proved' does not depend on any axioms\n",
+                "error: maximum recursion depth has been reached",
+            ),
+            "E_PCC_LEAN_CHECK_FAILED"
+        );
+        assert_eq!(
+            classify_leaf_lean_failure(
+                "'emittedBytes_eq_proved' does not depend on any axioms\n",
+                "error: deterministic timeout",
+            ),
+            "E_PCC_LEAN_CHECK_FAILED"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_pinned_source_snapshot_writes_exact_bytes_and_refuses_divergence() {
+        let leaf = LeafKernel::Fnv1aHashU8;
+        let mut sources = BTreeMap::new();
+        for &m in leaf.closure_modules() {
+            sources.insert(
+                m.to_string(),
+                format!("-- exact pinned source for {m}\ndef marker_{m} : Nat := 42\n").into_bytes(),
+            );
+        }
+        let expected_hash =
+            compute_leaf_semantics_blake3_from_sources(leaf, &sources).expect("hash snapshot");
+        let sandbox = LeafSandbox::create("snapshot_test").unwrap();
+
+        write_pinned_source_snapshot(leaf, &sources, &expected_hash, &sandbox.src_snapshot)
+            .expect("valid pinned source snapshot must materialize cleanly");
+
+        // Every closure file exists with exact byte equality and 0o400 permissions, dir is 0o500.
+        for &m in leaf.closure_modules() {
+            let p = sandbox.src_snapshot.join(format!("{m}.lean"));
+            let written = fs::read(&p).expect("read snapshotted module");
+            assert_eq!(written, sources[m]);
+            #[cfg(unix)]
+            {
+                let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o400, "snapshotted `{m}.lean` must be 0o400");
+            }
+        }
+        #[cfg(unix)]
+        {
+            let dir_mode = fs::metadata(&sandbox.src_snapshot)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o500, "src_snapshot dir must be locked 0o500");
+        }
+
+        // Divergent bytes (e.g. 1-byte mutation vs hashed closure) MUST fail closed!
+        let mut tampered = sources.clone();
+        tampered
+            .get_mut("X86_64Fnv1aSem")
+            .unwrap()
+            .extend_from_slice(b"-- evil\n");
+        let sandbox2 = LeafSandbox::create("snapshot_tamper").unwrap();
+        let err_div =
+            write_pinned_source_snapshot(leaf, &tampered, &expected_hash, &sandbox2.src_snapshot)
+                .expect_err("divergent source map must fail closed");
+        assert_eq!(err_div.code, "E_PCC_SEMANTICS_PIN_MISMATCH");
+        assert!(
+            fs::read_dir(&sandbox2.src_snapshot)
+                .unwrap()
+                .next()
+                .is_none(),
+            "failed snapshot must not write partial files"
+        );
+
+        // Extra rogue module outside closure MUST fail closed!
+        let mut with_extra = sources.clone();
+        with_extra.insert("RogueExtra".to_string(), b"-- rogue\n".to_vec());
+        let err_extra =
+            write_pinned_source_snapshot(leaf, &with_extra, &expected_hash, &sandbox2.src_snapshot)
+                .expect_err("extra rogue module outside closure must fail closed");
+        assert_eq!(err_extra.code, "E_PCC_SEMANTICS_PIN_MISMATCH");
     }
 
     #[test]
@@ -2834,5 +3140,196 @@ mod tests {
         )
         .expect_err("p_paddr != p_vaddr must fail closed on --vaddr");
         assert_eq!(err_paddr.code, "E_PCC_LEAF_PADDR_VADDR_MISMATCH");
+    }
+
+    #[test]
+    fn leaf_vaddr_rejects_non_exec_paddr_aliasing_and_accepts_disjoint_3_segment_pvh() {
+        struct PtLoadSpec {
+            flags: u32,
+            offset: u64,
+            vaddr: u64,
+            paddr: u64,
+            filesz: u64,
+            memsz: u64,
+        }
+
+        fn build_multi_pt_load_elf(segs: &[PtLoadSpec], exec_payload: &[u8]) -> Vec<u8> {
+            let phoff = 64u64;
+            let phentsize = 56u16;
+            let phnum = segs.len() as u16;
+            let mut max_end = (phoff as usize) + segs.len() * (phentsize as usize);
+            for s in segs {
+                if s.filesz > 0 {
+                    max_end = max_end.max((s.offset + s.filesz) as usize);
+                }
+            }
+            let mut buf = vec![0u8; max_end.max(0x1000 + exec_payload.len())];
+            buf[0..4].copy_from_slice(&ELF_MAGIC);
+            buf[4] = ELFCLASS64;
+            buf[5] = ELFDATA2LSB;
+            buf[6] = EV_CURRENT;
+            buf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+            buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+            buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            buf[24..32].copy_from_slice(&segs[0].vaddr.to_le_bytes());
+            buf[32..40].copy_from_slice(&phoff.to_le_bytes());
+            buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+            buf[54..56].copy_from_slice(&phentsize.to_le_bytes());
+            buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+
+            for (idx, s) in segs.iter().enumerate() {
+                let base = (phoff as usize) + idx * (phentsize as usize);
+                buf[base..base + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+                buf[base + 4..base + 8].copy_from_slice(&s.flags.to_le_bytes());
+                buf[base + 8..base + 16].copy_from_slice(&s.offset.to_le_bytes());
+                buf[base + 16..base + 24].copy_from_slice(&s.vaddr.to_le_bytes());
+                buf[base + 24..base + 32].copy_from_slice(&s.paddr.to_le_bytes());
+                buf[base + 32..base + 40].copy_from_slice(&s.filesz.to_le_bytes());
+                buf[base + 40..base + 48].copy_from_slice(&s.memsz.to_le_bytes());
+                buf[base + 48..base + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+            }
+
+            let exec_off = segs[0].offset as usize;
+            buf[exec_off..exec_off + exec_payload.len()].copy_from_slice(exec_payload);
+            buf
+        }
+
+        let payload = vec![0x90u8; 64];
+
+        // (a1) Non-exec R / R|W PT_LOAD with disjoint p_vaddr whose p_paddr aliases the verified
+        //      PF_X slot MUST fail closed with E_PCC_LEAF_PADDR_VADDR_MISMATCH!
+        for non_exec_flags in [4u32, 4u32 | PF_W] {
+            let aliasing_elf = build_multi_pt_load_elf(
+                &[
+                    PtLoadSpec {
+                        flags: 4 | PF_X,
+                        offset: 0x1000,
+                        vaddr: 0x10_0000,
+                        paddr: 0x10_0000,
+                        filesz: 64,
+                        memsz: 64,
+                    },
+                    PtLoadSpec {
+                        flags: non_exec_flags,
+                        offset: 0x2000,
+                        vaddr: 0x20_0000, // disjoint vaddr
+                        paddr: 0x10_0000, // aliases PF_X slot in guest physical memory!
+                        filesz: 64,
+                        memsz: 64,
+                    },
+                ],
+                &payload,
+            );
+            let err = extract_leaf_bytes_from_elf(
+                &aliasing_elf,
+                LeafKernel::Fnv1aHashU8,
+                &LeafElfTarget::Vaddr(0x10_0000),
+            )
+            .expect_err("non-exec PT_LOAD physical aliasing must fail closed");
+            assert_eq!(err.code, "E_PCC_LEAF_PADDR_VADDR_MISMATCH");
+        }
+
+        // (a2) Non-exec R|W PT_LOAD with p_paddr == p_vaddr overlapping the PF_X physical range
+        //      [0x10_0000, 0x10_0040) MUST fail closed with E_PCC_LEAF_PADDR_OVERLAP!
+        let overlap_elf = build_multi_pt_load_elf(
+            &[
+                PtLoadSpec {
+                    flags: 4 | PF_X,
+                    offset: 0x1000,
+                    vaddr: 0x10_0000,
+                    paddr: 0x10_0000,
+                    filesz: 64,
+                    memsz: 64,
+                },
+                PtLoadSpec {
+                    flags: 4 | PF_W,
+                    offset: 0x2000,
+                    vaddr: 0x10_0020,
+                    paddr: 0x10_0020,
+                    filesz: 64,
+                    memsz: 64,
+                },
+            ],
+            &payload,
+        );
+        let err_overlap = extract_leaf_bytes_from_elf(
+            &overlap_elf,
+            LeafKernel::Fnv1aHashU8,
+            &LeafElfTarget::Vaddr(0x10_0000),
+        )
+        .expect_err("overlapping PT_LOAD physical ranges must fail closed");
+        assert_eq!(err_overlap.code, "E_PCC_LEAF_PADDR_OVERLAP");
+
+        // (a3) Non-exec PT_LOAD whose p_paddr + p_memsz overflows u64 -> E_PCC_LEAF_PADDR_OVERLAP!
+        let overflow_elf = build_multi_pt_load_elf(
+            &[
+                PtLoadSpec {
+                    flags: 4 | PF_X,
+                    offset: 0x1000,
+                    vaddr: 0x10_0000,
+                    paddr: 0x10_0000,
+                    filesz: 64,
+                    memsz: 64,
+                },
+                PtLoadSpec {
+                    flags: 4,
+                    offset: 0x2000,
+                    vaddr: u64::MAX - 16,
+                    paddr: u64::MAX - 16,
+                    filesz: 0,
+                    memsz: 64,
+                },
+            ],
+            &payload,
+        );
+        let err_ovf = extract_leaf_bytes_from_elf(
+            &overflow_elf,
+            LeafKernel::Fnv1aHashU8,
+            &LeafElfTarget::Vaddr(0x10_0000),
+        )
+        .expect_err("overflowing PT_LOAD p_paddr + p_memsz must fail closed");
+        assert_eq!(err_ovf.code, "E_PCC_LEAF_PADDR_OVERLAP");
+
+        // (b) Valid 3-segment static PVH ELF (PF_R|PF_X, PF_R, PF_R|PF_W all having
+        //     p_paddr == p_vaddr and pairwise disjoint physical ranges) PASSES cleanly!
+        let valid_3seg = build_multi_pt_load_elf(
+            &[
+                PtLoadSpec {
+                    flags: 4 | PF_X,
+                    offset: 0x1000,
+                    vaddr: 0x10_0000,
+                    paddr: 0x10_0000,
+                    filesz: 64,
+                    memsz: 64,
+                },
+                PtLoadSpec {
+                    flags: 4,
+                    offset: 0x2000,
+                    vaddr: 0x10_1000,
+                    paddr: 0x10_1000,
+                    filesz: 64,
+                    memsz: 64,
+                },
+                PtLoadSpec {
+                    flags: 4 | PF_W,
+                    offset: 0x3000,
+                    vaddr: 0x10_2000,
+                    paddr: 0x10_2000,
+                    filesz: 64,
+                    memsz: 0x2000, // includes BSS tail still disjoint from 0x10_0000 & 0x10_1000
+                },
+            ],
+            &payload,
+        );
+        let (name, vs, ve, out) = extract_leaf_bytes_from_elf(
+            &valid_3seg,
+            LeafKernel::Fnv1aHashU8,
+            &LeafElfTarget::Vaddr(0x10_0000),
+        )
+        .expect("valid 3-segment static PVH ELF must pass cleanly");
+        assert_eq!(name, "fnv1a_hash_u8");
+        assert_eq!(vs, 0x10_0000);
+        assert_eq!(ve, 0x10_0000 + 47);
+        assert_eq!(out.len(), 47);
     }
 }

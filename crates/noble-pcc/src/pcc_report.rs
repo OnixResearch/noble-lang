@@ -887,7 +887,7 @@ fn enforce_receipt_provenance(check: &StrictProvenanceCheck<'_>) -> Result<bool,
             && ind.leanchecker_paranoid_passed
             && ind.nanoda_declarations_checked > 0
             && ind.nanoda_stack_size_bytes == REQUIRED_NANODA_STACK_BYTES
-            && check.trust_model != "unpinned-dev";
+            && check.trust_model == "lean4.35+nanoda-8MB+leanchecker-paranoid";
         tools_pinned = check.lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256
             && ind.leanexport_sha256 == PINNED_LEANEXPORT_435_SHA256
             && ind.nanoda_sha256 == PINNED_NANODA_435_SHA256
@@ -2877,11 +2877,21 @@ mod tests {
         let mut exec = vec![0x90u8; 160];
         let fn_bytes = [0x48u8, 0x89, 0xf8, 0xc3, 0x90, 0x90, 0x90, 0x90];
         exec[16..24].copy_from_slice(&fn_bytes);
-        // Authentic 47-byte slice for `fnv1a_hash_u8` at [0x1020, 0x104f)
-        let mut fnv1a_bytes = [0x90u8; 47];
-        for (i, b) in fnv1a_bytes.iter_mut().enumerate() {
-            *b = 0x50u8.wrapping_add(i as u8);
-        }
+        // Exact real 47-byte proved `X86_64Fnv1aSem.fnv1aHashU8Bytes` at [0x1020, 0x104f)
+        let fnv1a_bytes: [u8; 47] = [
+            0x48, 0xB8, 0x25, 0x23, 0x22, 0x84, 0xE4, 0x9C, 0xF2, 0xCB, // movabs rax, 0xcbf29ce484222325
+            0x48, 0x85, 0xF6, // test rsi, rsi
+            0x7E, 0x1F, // jle +31
+            0x49, 0xB8, 0xB3, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, // movabs r8, 0x100000001b3
+            0x31, 0xC9, // xor ecx, ecx
+            0x0F, 0xB6, 0x14, 0x0F, // movzx edx, byte ptr [rdi + rcx]
+            0x48, 0x31, 0xD0, // xor rax, rdx
+            0x49, 0x0F, 0xAF, 0xC0, // imul rax, r8
+            0x48, 0xFF, 0xC1, // inc rcx
+            0x48, 0x39, 0xF1, // cmp rcx, rsi
+            0x72, 0xED, // jb -19
+            0xC3, // ret
+        ];
         exec[32..79].copy_from_slice(&fnv1a_bytes);
         let elf = make_standard_exec_elf(&exec);
         let lv = parse_elf64_loader_view(&elf).expect("loader view");
@@ -3158,6 +3168,42 @@ mod tests {
         )
         .expect_err("cross-leaf semantics hash must fail closed");
         assert_eq!(err_cross.code, "E_PCC_UNPINNED_SEMANTICS_RECEIPT");
+
+        // Fable F9: strict `--require-independent-kernel` MUST require exact
+        // `trust_model == "lean4.35+nanoda-8MB+leanchecker-paranoid"` AND pinned Lean SHA-256,
+        // rejecting `"lean4.35-only"`, `"custom-model"`, and `"unpinned-dev"` even when
+        // `independent_kernel_recheck` is fully populated!
+        for bad_trust_model in ["lean4.35-only", "custom-model", "unpinned-dev"] {
+            let mut bad_tm = mk_leaf_receipt(
+                REQUIRED_NANODA_STACK_BYTES,
+                crate::pcc_leaf::PINNED_LEAF_CLOSURE_FNV1A_HASH_U8,
+            );
+            bad_tm.trust_model = bad_trust_model.to_string();
+            let err_tm = extract_verified_record_from_receipt_json_with_options(
+                &elf,
+                &lv,
+                &serde_json::to_string(&bad_tm).unwrap(),
+                true,
+            )
+            .expect_err("non-pinned trust_model must fail closed in strict mode");
+            assert_eq!(
+                err_tm.code, "E_PCC_INDEPENDENT_KERNEL_REQUIRED",
+                "expected E_PCC_INDEPENDENT_KERNEL_REQUIRED for trust_model={bad_trust_model}"
+            );
+        }
+        let mut bad_lean_sha = mk_leaf_receipt(
+            REQUIRED_NANODA_STACK_BYTES,
+            crate::pcc_leaf::PINNED_LEAF_CLOSURE_FNV1A_HASH_U8,
+        );
+        bad_lean_sha.lean_binary_sha256 = blake3::hash(b"custom-lean-sha").to_hex().to_string();
+        let err_lean_sha = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&bad_lean_sha).unwrap(),
+            true,
+        )
+        .expect_err("unpinned lean_binary_sha256 in leaf receipt must fail closed in strict mode");
+        assert_eq!(err_lean_sha.code, "E_PCC_UNPINNED_TOOL_RECEIPT");
 
         // (c) Native VerifyElfPccReceipt (status="verified") round-trips cleanly in non-strict mode!
         let elf_receipt = VerifyElfPccReceipt {
