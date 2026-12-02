@@ -41,8 +41,9 @@ use crate::pcc_elf::{
     PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
 };
 use crate::pcc_leaf::{
-    compute_leaf_ssa_blake3, compute_leaf_stmt_blake3, is_pinned_leaf_semantics,
-    render_leaf_verification_lean, LeafKernel, VerifyLeafPccReceipt, PCC_LEAF_RECEIPT_SCHEMA,
+    compute_leaf_ssa_blake3, compute_leaf_stmt_blake3, enforce_static_pvh_vaddr_policy,
+    is_pinned_leaf_semantics, render_leaf_verification_lean, LeafKernel, VerifyLeafPccReceipt,
+    PCC_LEAF_RECEIPT_SCHEMA,
 };
 use crate::pcc_linked::{
     VerifyLinkedPccReceipt, PCC_LINKED_RECEIPT_SCHEMA, PINNED_CALL_LINK_SEMANTICS_BLAKE3,
@@ -52,7 +53,7 @@ use crate::pcc_mem::{
     ANCHORED_SOURCE_CLOSURE, PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3,
 };
 use crate::pcc_store_world::{
-    VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA,
+    StoreWorldExtractionMode, VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA,
     PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
 };
 
@@ -1119,6 +1120,35 @@ pub fn extract_verified_record_from_receipt_json_with_options(
             validate_non_placeholder_digest(&receipt.semantics_blake3, "semantics_blake3")?;
             validate_non_placeholder_digest(&receipt.lean_binary_sha256, "lean_binary_sha256")?;
             validate_receipt_pure_axioms(&receipt.axioms, &receipt.fn_name)?;
+
+            let actual_elf_blake3 = blake3::hash(elf_bytes).to_hex().to_string();
+            if (require_independent_kernel || !receipt.elf_blake3.is_empty())
+                && receipt.elf_blake3 != actual_elf_blake3
+            {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_RECEIPT_ELF_MISMATCH",
+                    format!(
+                        "StoreWorld PCC receipt `{}` elf_blake3 (`{}`) disagrees with target ELF (`{actual_elf_blake3}`)",
+                        receipt.fn_name, receipt.elf_blake3
+                    ),
+                ));
+            }
+            match receipt.extraction_mode {
+                Some(StoreWorldExtractionMode::StaticPvhVaddr) => {
+                    enforce_static_pvh_vaddr_policy(elf_bytes)?;
+                }
+                Some(StoreWorldExtractionMode::DynamicSymbol) => {}
+                None if require_independent_kernel => {
+                    return Err(PccElfError::new(
+                        "E_PCC_REPORT_RECEIPT_ELF_MISMATCH",
+                        format!(
+                            "StoreWorld PCC receipt `{}` missing required extraction_mode under strict provenance mode",
+                            receipt.fn_name
+                        ),
+                    ));
+                }
+                None => {}
+            }
 
             let independent_kernel_verified = enforce_receipt_provenance(&StrictProvenanceCheck {
                 receipt_kind: "StoreWorld PCC",
@@ -2638,6 +2668,7 @@ mod tests {
         let fn_bytes = [0x53u8, 0x48, 0x83, 0xec, 0x60, 0x48, 0x83, 0xc4, 0x60, 0x5b, 0xc3, 0x90];
         exec[32..44].copy_from_slice(&fn_bytes);
         let elf = make_standard_exec_elf(&exec);
+        let elf_blake3 = blake3::hash(&elf).to_hex().to_string();
         let lv = parse_elf64_loader_view(&elf).expect("loader view");
         let raw_hash = blake3::hash(&fn_bytes).to_hex().to_string();
         let dom_hash = hash_pcc_text_bytes(&fn_bytes);
@@ -2652,6 +2683,8 @@ mod tests {
             ssa_blake3: None,
             stmt_blake3: blake3::hash(b"wire_echo_be:stmt").to_hex().to_string(),
             semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            elf_blake3: elf_blake3.clone(),
+            extraction_mode: Some(StoreWorldExtractionMode::DynamicSymbol),
             caller_len: fn_bytes.len(),
             linked_text_len: fn_bytes.len(),
             frame_bytes: 96,
@@ -2744,6 +2777,55 @@ mod tests {
         )
         .expect_err("status != verified must fail closed");
         assert_eq!(err_status.code, "E_PCC_UNVERIFIED_RECEIPT");
+
+        // 5. Wrong `elf_blake3` MUST fail closed with E_PCC_REPORT_RECEIPT_ELF_MISMATCH!
+        let mut wrong_elf = mk_sw_receipt();
+        wrong_elf.elf_blake3 = blake3::hash(b"other-elf-image").to_hex().to_string();
+        let err_elf = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&wrong_elf).unwrap(),
+            true,
+        )
+        .expect_err("mismatched elf_blake3 must fail closed");
+        assert_eq!(err_elf.code, "E_PCC_REPORT_RECEIPT_ELF_MISMATCH");
+
+        // 6. `static_pvh_vaddr` receipt applied to an ET_DYN ELF MUST fail closed even when
+        //    the executable bytes AND elf_blake3 match!
+        let mut dyn_elf = elf.clone();
+        dyn_elf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        let dyn_lv = parse_elf64_loader_view(&dyn_elf).expect("loader view for ET_DYN");
+        let mut pvh_on_dyn = mk_sw_receipt();
+        pvh_on_dyn.elf_blake3 = blake3::hash(&dyn_elf).to_hex().to_string();
+        pvh_on_dyn.extraction_mode = Some(StoreWorldExtractionMode::StaticPvhVaddr);
+        let err_dyn = extract_verified_record_from_receipt_json_with_options(
+            &dyn_elf,
+            &dyn_lv,
+            &serde_json::to_string(&pvh_on_dyn).unwrap(),
+            true,
+        )
+        .expect_err("static_pvh_vaddr receipt on ET_DYN ELF must fail closed");
+        assert_eq!(err_dyn.code, "E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN");
+
+        // 7. `static_pvh_vaddr` receipt applied to an ET_EXEC ELF with `p_paddr != p_vaddr`
+        //    MUST fail closed even when the executable bytes AND elf_blake3 match!
+        let mut bad_paddr_elf = elf.clone();
+        bad_paddr_elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        // PHDR 0 starts at offset 64; p_paddr is at PHDR+24 = offset 88.
+        bad_paddr_elf[88..96].copy_from_slice(&0x9999_0000u64.to_le_bytes());
+        let bad_paddr_lv =
+            parse_elf64_loader_view(&bad_paddr_elf).expect("loader view for mismatched p_paddr");
+        let mut pvh_on_bad_paddr = mk_sw_receipt();
+        pvh_on_bad_paddr.elf_blake3 = blake3::hash(&bad_paddr_elf).to_hex().to_string();
+        pvh_on_bad_paddr.extraction_mode = Some(StoreWorldExtractionMode::StaticPvhVaddr);
+        let err_paddr = extract_verified_record_from_receipt_json_with_options(
+            &bad_paddr_elf,
+            &bad_paddr_lv,
+            &serde_json::to_string(&pvh_on_bad_paddr).unwrap(),
+            true,
+        )
+        .expect_err("static_pvh_vaddr receipt on p_paddr != p_vaddr ELF must fail closed");
+        assert_eq!(err_paddr.code, "E_PCC_LEAF_PADDR_VADDR_MISMATCH");
     }
 
     #[test]

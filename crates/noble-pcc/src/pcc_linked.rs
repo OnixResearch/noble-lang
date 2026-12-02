@@ -370,10 +370,164 @@ pub struct CalleeOleanBinding {
     pub binding_blake3: String,
 }
 
+/// Authenticated in-memory `.olean` bytes with a private constructor so staging and
+/// `--register-store` publication can ONLY consume bytes that were either freshly compiled in a
+/// private sandbox or authenticated against a cryptographic BLAKE3 pin (making destination re-read
+/// a Rust compile error).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedOleanBytes {
+    bytes: Vec<u8>,
+    blake3: String,
+}
+
+impl VerifiedOleanBytes {
+    /// Read and hash an `.olean` produced inside a private sandbox directory.
+    pub(crate) fn from_private_sandbox_build(path: &Path) -> Result<Self, PccElfError> {
+        let bytes = fs::read(path).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!(
+                    "failed reading private sandbox olean `{}`: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        let blake3 = blake3::hash(&bytes).to_hex().to_string();
+        Ok(Self { bytes, blake3 })
+    }
+
+    /// Authenticate `.olean` bytes against an expected BLAKE3 digest fail-closed.
+    pub(crate) fn from_authenticated_bytes(
+        bytes: Vec<u8>,
+        expected_blake3: &str,
+        err_code: &'static str,
+        context: &str,
+    ) -> Result<Self, PccElfError> {
+        let actual = blake3::hash(&bytes).to_hex().to_string();
+        if actual != expected_blake3 {
+            return Err(PccElfError::new(
+                err_code,
+                format!(
+                    "{context}: expected BLAKE3 {expected_blake3}, actual BLAKE3 is {actual}"
+                ),
+            ));
+        }
+        Ok(Self {
+            bytes,
+            blake3: actual,
+        })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn blake3(&self) -> &str {
+        &self.blake3
+    }
+}
+
+/// Consumer-derived canonical Lean identifiers for a `CalleeOrigin::CertifiedCaller`.
+///
+/// Constructible ONLY from a validated `lean_module` (and checked against disk records via
+/// `derive_and_validate`), NEVER directly from untrusted disk strings. The Lean renderer accepts
+/// `&CanonicalCalleeIdentifiers` so unvalidated/swapped `lean_linked_callee_fn`,
+/// `lean_frame_theorem`, or `lean_resource_theorem` identifiers are a Rust compile error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanonicalCalleeIdentifiers {
+    lean_module: String,
+    lean_linked_callee_fn: String,
+    lean_frame_theorem: String,
+    lean_resource_theorem: String,
+}
+
+impl CanonicalCalleeIdentifiers {
+    /// Derive canonical lifted Lean identifiers strictly from a validated `lean_module`.
+    pub fn from_validated_module(lean_module: &str) -> Result<Self, PccElfError> {
+        validate_carrier_fn_name(lean_module)?;
+        Ok(Self {
+            lean_module: lean_module.to_string(),
+            lean_linked_callee_fn: format!("{lean_module}_as_linked_callee"),
+            lean_frame_theorem: format!("{lean_module}_lifted_frame_preserving"),
+            lean_resource_theorem: format!("{lean_module}_lifted_resource_sound"),
+        })
+    }
+
+    /// Derive canonical identifiers from `lean_module` and fail-closed with
+    /// `E_PCC_CALLEE_BINDING_MISMATCH` if any persisted record field deviates or omits
+    /// `lean_resource_theorem`.
+    pub fn derive_and_validate(
+        lean_module: &str,
+        record_linked_callee_fn: &str,
+        record_frame_theorem: &str,
+        record_resource_theorem: Option<&str>,
+    ) -> Result<Self, PccElfError> {
+        let canon = Self::from_validated_module(lean_module).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_CALLEE_BINDING_MISMATCH",
+                format!("invalid certified callee lean_module `{lean_module}`: {}", e.message),
+            )
+        })?;
+        if record_linked_callee_fn != canon.lean_linked_callee_fn {
+            return Err(PccElfError::new(
+                "E_PCC_CALLEE_BINDING_MISMATCH",
+                format!(
+                    "certified callee `{lean_module}` lean_linked_callee_fn `{record_linked_callee_fn}` disagrees with canonical `{}`",
+                    canon.lean_linked_callee_fn
+                ),
+            ));
+        }
+        if record_frame_theorem != canon.lean_frame_theorem {
+            return Err(PccElfError::new(
+                "E_PCC_CALLEE_BINDING_MISMATCH",
+                format!(
+                    "certified callee `{lean_module}` lean_frame_theorem `{record_frame_theorem}` disagrees with canonical `{}`",
+                    canon.lean_frame_theorem
+                ),
+            ));
+        }
+        match record_resource_theorem {
+            Some(res) if res == canon.lean_resource_theorem => Ok(canon),
+            Some(res) => Err(PccElfError::new(
+                "E_PCC_CALLEE_BINDING_MISMATCH",
+                format!(
+                    "certified callee `{lean_module}` lean_resource_theorem `{res}` disagrees with canonical `{}`",
+                    canon.lean_resource_theorem
+                ),
+            )),
+            None => Err(PccElfError::new(
+                "E_PCC_CALLEE_BINDING_MISMATCH",
+                format!(
+                    "certified callee `{lean_module}` missing required lean_resource_theorem `{}`",
+                    canon.lean_resource_theorem
+                ),
+            )),
+        }
+    }
+
+    pub fn lean_module(&self) -> &str {
+        &self.lean_module
+    }
+
+    pub fn lean_linked_callee_fn(&self) -> &str {
+        &self.lean_linked_callee_fn
+    }
+
+    pub fn lean_frame_theorem(&self) -> &str {
+        &self.lean_frame_theorem
+    }
+
+    pub fn lean_resource_theorem(&self) -> &str {
+        &self.lean_resource_theorem
+    }
+}
+
 /// Compute a canonical domain-separated BLAKE3 digest of a certified callee's exported contract.
 ///
-/// Cryptographically commits to `memory_effect` AND `isa_required` in addition to stack/arity/
-/// hashes/preconditions so neither can be tampered in persisted callee stores.
+/// Exhaustively destructures EVERY field of `CalleeOrigin::CertifiedCaller` (zero `..` wildcard)
+/// so adding a new field is a Rust compile error until hashed, and cryptographically commits to
+/// `memory_effect`, `isa_required`, `depth`, `lean_module`, `lean_linked_callee_fn`,
+/// `lean_frame_theorem`, `lean_resource_theorem`, and `parsed_fn`.
 pub fn compute_callee_contract_digest(rec: &CalleeRecord) -> Result<String, PccElfError> {
     let mut buf = Vec::new();
     buf.extend_from_slice(rec.canonical_name.as_bytes());
@@ -395,17 +549,57 @@ pub fn compute_callee_contract_digest(rec: &CalleeRecord) -> Result<String, PccE
     buf.push(0);
     buf.extend_from_slice(rec.lean_theorem.as_bytes());
     buf.push(0);
-    if let CalleeOrigin::CertifiedCaller { parsed_fn, .. } = &rec.origin {
-        let pre_bytes = serde_json::to_vec(&parsed_fn.entry_pre).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
-                format!("failed serializing callee entry_pre for contract digest: {e}"),
-            )
-        })?;
-        buf.extend_from_slice(&(pre_bytes.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&pre_bytes);
-        buf.push(0);
-        buf.extend_from_slice(parsed_fn.canonical_ssa_blake3.as_bytes());
+    match &rec.origin {
+        CalleeOrigin::Builtin { kind } => {
+            buf.push(0);
+            buf.extend_from_slice(format!("{kind:?}").as_bytes());
+        }
+        CalleeOrigin::CertifiedCaller {
+            depth,
+            lean_module,
+            lean_linked_callee_fn,
+            lean_frame_theorem,
+            lean_resource_theorem,
+            olean_dir,
+            olean_blake3,
+            parsed_fn,
+        } => {
+            buf.push(1);
+            buf.extend_from_slice(&(*depth as u64).to_le_bytes());
+            buf.extend_from_slice(lean_module.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(lean_linked_callee_fn.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(lean_frame_theorem.as_bytes());
+            buf.push(0);
+            match lean_resource_theorem {
+                Some(res_thm) => {
+                    buf.push(1);
+                    buf.extend_from_slice(res_thm.as_bytes());
+                }
+                None => {
+                    buf.push(0);
+                }
+            }
+            buf.push(0);
+            // `olean_dir` is a host-local path and `olean_blake3` is separately bound by
+            // `compute_callee_olean_binding_blake3`; explicitly bind them with ZERO `..` wildcard.
+            let _ = (olean_dir, olean_blake3);
+
+            let pre_bytes = serde_json::to_vec(&parsed_fn.entry_pre).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+                    format!("failed serializing callee entry_pre for contract digest: {e}"),
+                )
+            })?;
+            buf.extend_from_slice(&(pre_bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&pre_bytes);
+            buf.push(0);
+            buf.extend_from_slice(parsed_fn.fn_name.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&(parsed_fn.depth as u64).to_le_bytes());
+            buf.extend_from_slice(parsed_fn.canonical_ssa_blake3.as_bytes());
+        }
     }
     Ok(blake3_domain(PCC_CALLEE_CONTRACT_DOMAIN, &buf))
 }
@@ -574,13 +768,63 @@ pub fn write_callee_olean_binding(
     Ok(binding)
 }
 
+/// Atomically publish an already-verified private-sandbox `.olean` into `store_olean_dir`.
+///
+/// Accepts `&VerifiedOleanBytes` and `&CanonicalCalleeIdentifiers` so callers can NEVER publish
+/// unverified bytes or re-read the destination directory after writing.
+pub fn publish_verified_callee_olean(
+    store_olean_dir: &Path,
+    canon_ids: &CanonicalCalleeIdentifiers,
+    verified_olean: &VerifiedOleanBytes,
+) -> Result<(), PccElfError> {
+    let dest_olean = store_olean_dir.join(format!("{}.olean", canon_ids.lean_module()));
+    let tmp_olean = store_olean_dir.join(format!(
+        ".{}.olean.tmp.{}.{}",
+        canon_ids.lean_module(),
+        std::process::id(),
+        LINKED_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&tmp_olean, verified_olean.as_bytes()).map_err(|e| {
+        let _ = fs::remove_file(&tmp_olean);
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed staging verified callee olean for publication: {e}"),
+        )
+    })?;
+    fs::rename(&tmp_olean, &dest_olean).map_err(|e| {
+        let _ = fs::remove_file(&tmp_olean);
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed publishing verified callee olean into store: {e}"),
+        )
+    })?;
+    Ok(())
+}
+
 /// Authenticated in-memory `.olean` payload for an explicitly admitted `CertifiedCaller`
 /// ready to be staged into the private read-only sandbox `staged_base/` directory (zero TOCTOU).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedCalleeOlean {
     pub lean_module: String,
-    pub olean_blake3: String,
-    pub olean_bytes: Vec<u8>,
+    olean: VerifiedOleanBytes,
+}
+
+impl AdmittedCalleeOlean {
+    pub fn from_verified(lean_module: String, olean: VerifiedOleanBytes) -> Self {
+        Self { lean_module, olean }
+    }
+
+    pub fn olean(&self) -> &VerifiedOleanBytes {
+        &self.olean
+    }
+
+    pub fn olean_blake3(&self) -> &str {
+        self.olean.blake3()
+    }
+
+    pub fn olean_bytes(&self) -> &[u8] {
+        self.olean.as_bytes()
+    }
 }
 
 /// Strictly verify a persisted `CertifiedCaller`'s `.olean` file BEFORE staging it into the
@@ -632,11 +876,14 @@ pub fn verify_and_read_certified_callee_olean_binding_with_trust(
     trust: &LeanTrustOptions,
 ) -> Result<(PathBuf, AdmittedCalleeOlean), PccElfError> {
     let CalleeOrigin::CertifiedCaller {
+        depth,
         lean_module,
+        lean_linked_callee_fn,
+        lean_frame_theorem,
+        lean_resource_theorem,
         olean_dir,
         olean_blake3,
         parsed_fn,
-        ..
     } = &rec.origin
     else {
         return Err(PccElfError::new(
@@ -644,6 +891,16 @@ pub fn verify_and_read_certified_callee_olean_binding_with_trust(
             "verify_certified_callee_olean_binding called on non-CertifiedCaller",
         ));
     };
+    let _ = depth;
+
+    // Enforce consumer-derived canonical identifiers fail-closed (`E_PCC_CALLEE_BINDING_MISMATCH`)
+    // BEFORE trusting any persisted theorem/callee names from disk!
+    let _canon_ids = CanonicalCalleeIdentifiers::derive_and_validate(
+        lean_module,
+        lean_linked_callee_fn,
+        lean_frame_theorem,
+        lean_resource_theorem.as_deref(),
+    )?;
 
     CalleeRegistry::verify_record_integrity(rec).map_err(|e| {
         PccElfError::new(
@@ -751,15 +1008,13 @@ pub fn verify_and_read_certified_callee_olean_binding_with_trust(
             ),
         )
     })?;
-    let actual_olean_hash = blake3::hash(&olean_bytes).to_hex().to_string();
-    if actual_olean_hash != expected_olean_hash {
-        return Err(PccElfError::new(
-            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
-            format!(
-                "forged or tampered callee olean `{lean_module}.olean`: expected BLAKE3 {expected_olean_hash}, got {actual_olean_hash}"
-            ),
-        ));
-    }
+    let verified_olean = VerifiedOleanBytes::from_authenticated_bytes(
+        olean_bytes,
+        expected_olean_hash,
+        "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+        &format!("forged or tampered callee olean `{lean_module}.olean`"),
+    )?;
+    let actual_olean_hash = verified_olean.blake3().to_string();
 
     let binding_path = Path::new(dir).join(format!("{lean_module}.olean.binding.json"));
     let binding_meta = fs::symlink_metadata(&binding_path).map_err(|e| {
@@ -878,11 +1133,7 @@ pub fn verify_and_read_certified_callee_olean_binding_with_trust(
 
     Ok((
         PathBuf::from(dir),
-        AdmittedCalleeOlean {
-            lean_module: lean_module.clone(),
-            olean_blake3: actual_olean_hash,
-            olean_bytes,
-        },
+        AdmittedCalleeOlean::from_verified(lean_module.clone(), verified_olean),
     ))
 }
 
@@ -1785,6 +2036,32 @@ pub fn validate_register_store_gate(
     Ok(())
 }
 
+/// Emit a single lifted `CertifiedCaller` entry strictly from consumer-derived
+/// `&CanonicalCalleeIdentifiers` (NEVER raw untrusted disk strings).
+fn render_certified_callee_lean_entry(
+    canon: &CanonicalCalleeIdentifiers,
+    target_off: usize,
+    comma: &str,
+    out: &mut String,
+    frame_proofs: &mut Vec<String>,
+    resource_proofs: &mut Option<Vec<String>>,
+) {
+    out.push_str(&format!(
+        "  {} {target_off} ymmInit zmmHiInit kInit{comma}\n",
+        canon.lean_linked_callee_fn()
+    ));
+    frame_proofs.push(format!(
+        "{} ymmInit zmmHiInit kInit",
+        canon.lean_frame_theorem()
+    ));
+    if let Some(ref mut rp) = resource_proofs {
+        rp.push(format!(
+            "{} {target_off} ymmInit zmmHiInit kInit",
+            canon.lean_resource_theorem()
+        ));
+    }
+}
+
 /// Consumer-owned Lean 4.35 verification module renderer (EXCLUSIVE to `noble-pcc`!).
 ///
 /// Binds the consumer-parsed `ScalarCallProg` + `EntryExtentPre` directly against the
@@ -1986,25 +2263,29 @@ pub fn render_consumer_linked_pcc_lean(
                 }
             }
             CalleeOrigin::CertifiedCaller {
+                depth: _,
+                lean_module,
                 lean_linked_callee_fn,
                 lean_frame_theorem,
                 lean_resource_theorem,
-                ..
+                olean_dir: _,
+                olean_blake3: _,
+                parsed_fn: _,
             } => {
-                validate_carrier_fn_name(lean_linked_callee_fn)?;
-                validate_carrier_fn_name(lean_frame_theorem)?;
-                out.push_str(&format!(
-                    "  {lean_linked_callee_fn} {target_off} ymmInit zmmHiInit kInit{comma}\n"
-                ));
-                frame_proofs.push(format!("{lean_frame_theorem} ymmInit zmmHiInit kInit"));
-                if let Some(res_thm) = lean_resource_theorem {
-                    validate_carrier_fn_name(res_thm)?;
-                    if let Some(ref mut rp) = resource_proofs {
-                        rp.push(format!("{res_thm} {target_off} ymmInit zmmHiInit kInit"));
-                    }
-                } else {
-                    resource_proofs = None;
-                }
+                let canon_ids = CanonicalCalleeIdentifiers::derive_and_validate(
+                    lean_module,
+                    lean_linked_callee_fn,
+                    lean_frame_theorem,
+                    lean_resource_theorem.as_deref(),
+                )?;
+                render_certified_callee_lean_entry(
+                    &canon_ids,
+                    target_off,
+                    comma,
+                    &mut out,
+                    &mut frame_proofs,
+                    &mut resource_proofs,
+                );
             }
         }
     }
@@ -2268,6 +2549,14 @@ pub fn render_consumer_linked_pcc_lean(
             "#print axioms {mod_prefix}_inclusive_resource_sound\n"
         ));
     }
+    if export_lifted_callee {
+        out.push_str(&format!(
+            "#print axioms {mod_prefix}_lifted_frame_preserving\n"
+        ));
+        out.push_str(&format!(
+            "#print axioms {mod_prefix}_lifted_resource_sound\n"
+        ));
+    }
     Ok((out, static_stack))
 }
 
@@ -2276,12 +2565,19 @@ pub fn render_consumer_linked_pcc_lean(
 // ============================================================================
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) {
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+fn set_mode_checked(path: &Path, mode: u32) -> Result<(), PccElfError> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed setting permissions 0o{mode:o} on `{}`: {e}", path.display()),
+        )
+    })
 }
 
 #[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) {}
+fn set_mode_checked(_path: &Path, _mode: u32) -> Result<(), PccElfError> {
+    Ok(())
+}
 
 struct LinkedSandbox {
     root: PathBuf,
@@ -2328,7 +2624,7 @@ impl LinkedSandbox {
                     format!("failed creating sandbox dir {}: {e}", dir.display()),
                 )
             })?;
-            set_mode(dir, 0o700);
+            set_mode_checked(dir, 0o700)?;
         }
         Ok(Self {
             root,
@@ -2357,7 +2653,7 @@ impl Drop for LinkedSandbox {
             &self.build_stage,
             &self.root,
         ] {
-            set_mode(dir, 0o700);
+            let _ = set_mode_checked(dir, 0o700);
         }
         let _ = fs::remove_dir_all(&self.root);
     }
@@ -2391,7 +2687,7 @@ pub fn materialize_readonly_call_link_source_snapshot(
     source_snapshot: &BTreeMap<String, Vec<u8>>,
     snapshot_dir: &Path,
 ) -> Result<(), PccElfError> {
-    set_mode(snapshot_dir, 0o700);
+    set_mode_checked(snapshot_dir, 0o700)?;
     for &mod_name in CALL_LINK_LEAN_MODULES {
         let bytes = source_snapshot.get(mod_name).ok_or_else(|| {
             PccElfError::new(
@@ -2406,9 +2702,9 @@ pub fn materialize_readonly_call_link_source_snapshot(
                 format!("failed writing source snapshot `{}`: {e}", dst.display()),
             )
         })?;
-        set_mode(&dst, 0o400);
+        set_mode_checked(&dst, 0o400)?;
     }
-    set_mode(snapshot_dir, 0o500);
+    set_mode_checked(snapshot_dir, 0o500)?;
     Ok(())
 }
 
@@ -2632,14 +2928,13 @@ fn check_pinned_olean_expectations(
 ///
 /// Rejects bare `.olean`s, symlinked `.olean`/manifest files, corrupt JSON, mismatched
 /// `semantics_blake3` / `lean_binary_sha256` / `manifest_blake3`, or any byte mismatch with
-/// `E_PCC_OLEAN_CACHE_TAMPERED` (and enforces `trust.expected_olean_blake3` /
-/// `trust.require_pinned_oleans` with `E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED`).
-pub fn verify_base_oleans_manifest(
+/// Verify `base-oleans-manifest.json` and read each base `.olean` ONCE into `VerifiedOleanBytes`.
+fn verify_and_read_base_oleans_manifest(
     olean_dir: &Path,
     expected_semantics_blake3: &str,
     expected_lean_binary_sha256: &str,
     trust: &LeanTrustOptions,
-) -> Result<BaseOleansManifest, PccElfError> {
+) -> Result<(BaseOleansManifest, BTreeMap<String, VerifiedOleanBytes>), PccElfError> {
     let manifest_path = olean_dir.join(BASE_OLEANS_MANIFEST_FILENAME);
     let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|_| {
         PccElfError::new(
@@ -2695,6 +2990,7 @@ pub fn verify_base_oleans_manifest(
         ));
     }
 
+    let mut verified_map: BTreeMap<String, VerifiedOleanBytes> = BTreeMap::new();
     for &mod_name in CALL_LINK_LEAN_MODULES {
         let Some(recorded_hash) = manifest.modules.get(mod_name) else {
             return Err(PccElfError::new(
@@ -2726,19 +3022,105 @@ pub fn verify_base_oleans_manifest(
                 format!("failed reading `{}`: {e}", olean_path.display()),
             )
         })?;
-        let actual_hash = blake3::hash(&bytes).to_hex().to_string();
-        if actual_hash != *recorded_hash {
-            return Err(PccElfError::new(
+        let verified = VerifiedOleanBytes::from_authenticated_bytes(
+            bytes,
+            recorded_hash,
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            &format!("tampered base `.olean` `{mod_name}.olean`"),
+        )?;
+        check_pinned_olean_expectations(mod_name, verified.blake3(), trust)?;
+        verified_map.insert(mod_name.to_string(), verified);
+    }
+
+    Ok((manifest, verified_map))
+}
+
+/// `E_PCC_OLEAN_CACHE_TAMPERED` (and enforces `trust.expected_olean_blake3` /
+/// `trust.require_pinned_oleans` with `E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED`).
+pub fn verify_base_oleans_manifest(
+    olean_dir: &Path,
+    expected_semantics_blake3: &str,
+    expected_lean_binary_sha256: &str,
+    trust: &LeanTrustOptions,
+) -> Result<BaseOleansManifest, PccElfError> {
+    verify_and_read_base_oleans_manifest(
+        olean_dir,
+        expected_semantics_blake3,
+        expected_lean_binary_sha256,
+        trust,
+    )
+    .map(|(manifest, _)| manifest)
+}
+
+/// Stage ONLY already-verified in-memory `VerifiedOleanBytes` for `CALL_LINK_LEAN_MODULES` and
+/// explicitly admitted `CertifiedCaller`s into private read-only `staged_base_dir` (`0o400` files
+/// inside `0o500` dir). Never touches or re-reads any external cache directory!
+pub fn stage_admitted_linked_oleans_from_verified(
+    base_oleans: &BTreeMap<String, VerifiedOleanBytes>,
+    admitted_callees: &[AdmittedCalleeOlean],
+    exclude_mod_name: Option<&str>,
+    staged_base_dir: &Path,
+) -> Result<(), PccElfError> {
+    set_mode_checked(staged_base_dir, 0o700)?;
+
+    for &mod_name in CALL_LINK_LEAN_MODULES {
+        let verified = base_oleans.get(mod_name).ok_or_else(|| {
+            PccElfError::new(
                 "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("verified base `.olean` map missing module `{mod_name}`"),
+            )
+        })?;
+        let staged_path = staged_base_dir.join(format!("{mod_name}.olean"));
+        fs::write(&staged_path, verified.as_bytes()).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed staging `{mod_name}.olean`: {e}"),
+            )
+        })?;
+        set_mode_checked(&staged_path, 0o400)?;
+    }
+
+    let mut staged_callees: BTreeMap<String, String> = BTreeMap::new();
+    for callee in admitted_callees {
+        if exclude_mod_name.is_some_and(|ex| ex == callee.lean_module) {
+            continue;
+        }
+        if CALL_LINK_LEAN_MODULES.contains(&callee.lean_module.as_str()) {
+            return Err(PccElfError::new(
+                "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
                 format!(
-                    "tampered base `.olean` `{mod_name}.olean`: manifest expected {recorded_hash}, actual BLAKE3 is {actual_hash}"
+                    "certified callee module `{}` collides with reserved base semantics module",
+                    callee.lean_module
                 ),
             ));
         }
-        check_pinned_olean_expectations(mod_name, &actual_hash, trust)?;
+        let verified = callee.olean();
+        if let Some(prev_hash) = staged_callees.get(&callee.lean_module) {
+            if prev_hash != verified.blake3() {
+                return Err(PccElfError::new(
+                    "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+                    format!(
+                        "conflicting admitted callee `.olean` hashes for `{}` ({prev_hash} vs {})",
+                        callee.lean_module,
+                        verified.blake3()
+                    ),
+                ));
+            }
+            continue;
+        }
+        let staged_path = staged_base_dir.join(format!("{}.olean", callee.lean_module));
+        fs::write(&staged_path, verified.as_bytes()).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed staging certified callee `{}.olean`: {e}", callee.lean_module),
+            )
+        })?;
+        set_mode_checked(&staged_path, 0o400)?;
+        staged_callees.insert(callee.lean_module.clone(), verified.blake3().to_string());
     }
 
-    Ok(manifest)
+    set_mode_checked(staged_base_dir, 0o500)?;
+    Ok(())
 }
 
 /// Authenticate and stage ONLY:
@@ -2760,113 +3142,18 @@ pub fn stage_admitted_linked_oleans(
     exclude_mod_name: Option<&str>,
     staged_base_dir: &Path,
 ) -> Result<(), PccElfError> {
-    let manifest = verify_base_oleans_manifest(
+    let (_manifest, verified_base) = verify_and_read_base_oleans_manifest(
         base_olean_dir,
         expected_semantics_blake3,
         expected_lean_binary_sha256,
         trust,
     )?;
-    set_mode(staged_base_dir, 0o700);
-
-    for &mod_name in CALL_LINK_LEAN_MODULES {
-        let Some(recorded_hash) = manifest.modules.get(mod_name) else {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("base `.olean` manifest missing module `{mod_name}`"),
-            ));
-        };
-        let olean_path = base_olean_dir.join(format!("{mod_name}.olean"));
-        let meta = fs::symlink_metadata(&olean_path).map_err(|_| {
-            PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("base `.olean` cache missing `{mod_name}.olean` listed in manifest"),
-            )
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!(
-                    "base `.olean` {} must be a regular non-symlink file",
-                    olean_path.display()
-                ),
-            ));
-        }
-        let bytes = fs::read(&olean_path).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("failed reading `{}`: {e}", olean_path.display()),
-            )
-        })?;
-        let actual_hash = blake3::hash(&bytes).to_hex().to_string();
-        if actual_hash != *recorded_hash {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!(
-                    "tampered base `.olean` `{mod_name}.olean`: manifest expected {recorded_hash}, actual BLAKE3 is {actual_hash}"
-                ),
-            ));
-        }
-        check_pinned_olean_expectations(mod_name, &actual_hash, trust)?;
-
-        let staged_path = staged_base_dir.join(format!("{mod_name}.olean"));
-        fs::write(&staged_path, &bytes).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed staging `{mod_name}.olean`: {e}"),
-            )
-        })?;
-        set_mode(&staged_path, 0o400);
-    }
-
-    let mut staged_callees: BTreeMap<String, String> = BTreeMap::new();
-    for callee in admitted_callees {
-        if exclude_mod_name.is_some_and(|ex| ex == callee.lean_module) {
-            continue;
-        }
-        if CALL_LINK_LEAN_MODULES.contains(&callee.lean_module.as_str()) {
-            return Err(PccElfError::new(
-                "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
-                format!(
-                    "certified callee module `{}` collides with reserved base semantics module",
-                    callee.lean_module
-                ),
-            ));
-        }
-        let actual_hash = blake3::hash(&callee.olean_bytes).to_hex().to_string();
-        if actual_hash != callee.olean_blake3 {
-            return Err(PccElfError::new(
-                "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
-                format!(
-                    "admitted callee `{}` in-memory .olean hash ({actual_hash}) disagrees with expected ({})",
-                    callee.lean_module, callee.olean_blake3
-                ),
-            ));
-        }
-        if let Some(prev_hash) = staged_callees.get(&callee.lean_module) {
-            if prev_hash != &callee.olean_blake3 {
-                return Err(PccElfError::new(
-                    "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
-                    format!(
-                        "conflicting admitted callee `.olean` hashes for `{}` ({prev_hash} vs {})",
-                        callee.lean_module, callee.olean_blake3
-                    ),
-                ));
-            }
-            continue;
-        }
-        let staged_path = staged_base_dir.join(format!("{}.olean", callee.lean_module));
-        fs::write(&staged_path, &callee.olean_bytes).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed staging certified callee `{}.olean`: {e}", callee.lean_module),
-            )
-        })?;
-        set_mode(&staged_path, 0o400);
-        staged_callees.insert(callee.lean_module.clone(), callee.olean_blake3.clone());
-    }
-
-    set_mode(staged_base_dir, 0o500);
-    Ok(())
+    stage_admitted_linked_oleans_from_verified(
+        &verified_base,
+        admitted_callees,
+        exclude_mod_name,
+        staged_base_dir,
+    )
 }
 
 fn ensure_call_link_oleans(
@@ -2877,7 +3164,7 @@ fn ensure_call_link_oleans(
     explicit_olean_dir: Option<&Path>,
     sandbox: &LinkedSandbox,
     trust: &LeanTrustOptions,
-) -> Result<PathBuf, PccElfError> {
+) -> Result<BTreeMap<String, VerifiedOleanBytes>, PccElfError> {
     let olean_dir = match explicit_olean_dir {
         Some(p) => {
             fs::create_dir_all(p).map_err(|e| {
@@ -2903,7 +3190,7 @@ fn ensure_call_link_oleans(
                     format!("failed creating private olean cache dir {}: {e}", dir.display()),
                 )
             })?;
-            set_mode(&dir, 0o700);
+            set_mode_checked(&dir, 0o700)?;
             fs::canonicalize(&dir).unwrap_or(dir)
         }
     };
@@ -2914,24 +3201,33 @@ fn ensure_call_link_oleans(
         .any(|m| fs::symlink_metadata(olean_dir.join(format!("{m}.olean"))).is_ok());
 
     if fs::symlink_metadata(&manifest_path).is_ok() || has_any_existing_olean {
-        // NEVER blindly trust bare or stale `.olean` files: authenticate every module against
-        // `base-oleans-manifest.json` + `semantics_blake3` + `lean_binary_sha256` (+ optional pins)!
-        verify_base_oleans_manifest(&olean_dir, semantics_blake3, lean_binary_sha256, trust)?;
-        return Ok(olean_dir);
+        // NEVER blindly trust bare or stale `.olean` files: authenticate every module ONCE into
+        // `VerifiedOleanBytes` against `base-oleans-manifest.json` + `semantics_blake3` +
+        // `lean_binary_sha256` (+ optional pins)!
+        let (_manifest, verified_map) = verify_and_read_base_oleans_manifest(
+            &olean_dir,
+            semantics_blake3,
+            lean_binary_sha256,
+            trust,
+        )?;
+        return Ok(verified_map);
     }
 
     // Fresh empty cache: materialize the exact pinned in-memory source snapshot into a private
-    // read-only sandbox `src_snapshot/` dir (`0o400` files in `0o500` dir) for zero-TOCTOU builds,
-    // and isolate incremental dependency lookup strictly to `sandbox.build_stage`.
+    // read-only sandbox `src_snapshot/` dir (`0o400` files in `0o500` dir) for zero-TOCTOU builds.
+    // Compile EVERY `.olean` inside private `sandbox.build_stage`, read & hash from private
+    // `sandbox.build_stage` BEFORE atomically publishing to `olean_dir`, and return those
+    // `VerifiedOleanBytes` directly (ZERO re-read from `olean_dir`!).
     materialize_readonly_call_link_source_snapshot(source_snapshot, &sandbox.src_snapshot)?;
 
     let mut modules: BTreeMap<String, String> = BTreeMap::new();
+    let mut verified_map: BTreeMap<String, VerifiedOleanBytes> = BTreeMap::new();
     for &mod_name in CALL_LINK_LEAN_MODULES {
         let olean_path = olean_dir.join(format!("{mod_name}.olean"));
         let src_path = sandbox.src_snapshot.join(format!("{mod_name}.lean"));
         let build_stage_olean = sandbox.build_stage.join(format!("{mod_name}.olean"));
-        let tmp_olean = olean_dir.join(format!(
-            ".{mod_name}.olean.tmp.{}.{}",
+        let private_tmp_olean = sandbox.build_stage.join(format!(
+            ".{mod_name}.olean.compile.{}.{}",
             std::process::id(),
             LINKED_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -2939,7 +3235,7 @@ fn ensure_call_link_oleans(
         cmd.arg("-R")
             .arg(&sandbox.src_snapshot)
             .arg("-o")
-            .arg(&tmp_olean)
+            .arg(&private_tmp_olean)
             .arg(&src_path);
         apply_scrubbed_lean_env_with_paths(
             &mut cmd,
@@ -2955,11 +3251,11 @@ fn ensure_call_link_oleans(
             &format!("lean -o {mod_name}.olean"),
         )?;
         if !out.success || out.exit_code != Some(0) {
-            let _ = fs::remove_file(&tmp_olean);
+            let _ = fs::remove_file(&private_tmp_olean);
             return Err(PccElfError::new(
                 "E_PCC_PROOF_LIB_BUILD_FAILED",
                 format!(
-                    "failed compiling `{mod_name}.lean` into private olean cache (exit {:?})",
+                    "failed compiling `{mod_name}.lean` into private sandbox build_stage (exit {:?})",
                     out.exit_code
                 ),
             )
@@ -2969,33 +3265,42 @@ fn ensure_call_link_oleans(
                 Some(format!("{}\n{}", out.stdout, out.stderr)),
             ));
         }
-        let compiled_bytes = fs::read(&tmp_olean).map_err(|e| {
-            let _ = fs::remove_file(&tmp_olean);
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed reading compiled `{mod_name}.olean`: {e}"),
-            )
-        })?;
-        let actual_hash = blake3::hash(&compiled_bytes).to_hex().to_string();
-        if let Err(err) = check_pinned_olean_expectations(mod_name, &actual_hash, trust) {
-            let _ = fs::remove_file(&tmp_olean);
+        let verified = VerifiedOleanBytes::from_private_sandbox_build(&private_tmp_olean)?;
+        if let Err(err) = check_pinned_olean_expectations(mod_name, verified.blake3(), trust) {
+            let _ = fs::remove_file(&private_tmp_olean);
             return Err(err);
         }
-        fs::rename(&tmp_olean, &olean_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_olean);
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed moving `{mod_name}.olean` into place: {e}"),
-            )
-        })?;
-        fs::write(&build_stage_olean, &compiled_bytes).map_err(|e| {
+        fs::rename(&private_tmp_olean, &build_stage_olean).map_err(|e| {
+            let _ = fs::remove_file(&private_tmp_olean);
             PccElfError::new(
                 "E_PCC_TEMP_IO",
                 format!("failed staging compiled dependency `{mod_name}.olean`: {e}"),
             )
         })?;
-        set_mode(&build_stage_olean, 0o400);
-        modules.insert(mod_name.to_string(), actual_hash);
+        set_mode_checked(&build_stage_olean, 0o400)?;
+
+        // Atomically publish the already-verified private bytes to external `olean_dir`.
+        let pub_tmp = olean_dir.join(format!(
+            ".{mod_name}.olean.tmp.{}.{}",
+            std::process::id(),
+            LINKED_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&pub_tmp, verified.as_bytes()).map_err(|e| {
+            let _ = fs::remove_file(&pub_tmp);
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed writing published `{mod_name}.olean` tmp: {e}"),
+            )
+        })?;
+        fs::rename(&pub_tmp, &olean_path).map_err(|e| {
+            let _ = fs::remove_file(&pub_tmp);
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed moving `{mod_name}.olean` into cache: {e}"),
+            )
+        })?;
+        modules.insert(mod_name.to_string(), verified.blake3().to_string());
+        verified_map.insert(mod_name.to_string(), verified);
     }
 
     let manifest_blake3 =
@@ -3032,7 +3337,7 @@ fn ensure_call_link_oleans(
         )
     })?;
 
-    Ok(olean_dir)
+    Ok(verified_map)
 }
 
 fn is_pure_kernel_axiom(ax: &str) -> bool {
@@ -3225,6 +3530,34 @@ fn inspect_export_closure(
     Ok((format_version, exported_bytes, export_blake3, ordered))
 }
 
+pub(crate) fn validate_leanchecker_paranoid_output(
+    mod_name: &str,
+    stdout: &str,
+    stderr: &str,
+) -> Result<(), String> {
+    let expected_sentinel = format!("replaying {mod_name} with --fresh");
+    if !stdout.contains(&expected_sentinel) {
+        return Err(format!(
+            "missing expected leanchecker-paranoid sentinel `{expected_sentinel}`"
+        ));
+    }
+    let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    for forbidden in [
+        "error:",
+        "unknown module",
+        "unknown constant",
+        "unknown declaration",
+        "panic",
+    ] {
+        if combined_lower.contains(forbidden) {
+            return Err(format!(
+                "leanchecker-paranoid output contained unexpected diagnostic `{forbidden}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Run `leanchecker-paranoid --fresh` AND `leanexport` + `nanoda_bin` under **strict 8 MB stack
 /// (`stack_size_bytes: 8_388_608`)** and `unpermitted_axiom_hard_error: true`!
 fn run_independent_nanoda_strict_8mb(
@@ -3240,7 +3573,7 @@ fn run_independent_nanoda_strict_8mb(
 
     let ind_timeout = timeout_ms.max(LINKED_INDEPENDENT_KERNEL_TIMEOUT_MS);
 
-    // Step 1: Run pinned `leanchecker-paranoid --fresh --verbose <mod_name>` (matching pcc_mem.rs & AGENTS.md §5.1).
+    // Step 1: Run pinned `leanchecker-paranoid --fresh --verbose <mod_name>` (matching pcc_leaf.rs & AGENTS.md §5.1).
     let mut lc_cmd = Command::new(&ind_tools.leanchecker_paranoid_bin);
     lc_cmd.args(["--fresh", "--verbose", mod_name]);
     apply_scrubbed_lean_env_with_paths(
@@ -3254,16 +3587,23 @@ fn run_independent_nanoda_strict_8mb(
     let lc_out = run_cmd_timeout(lc_cmd, ind_timeout, "leanchecker-paranoid --fresh")?;
     let leanchecker_paranoid_ms = lc_out.elapsed_ms;
     let lc_combined = format!("{}\n{}", lc_out.stdout, lc_out.stderr);
-    let expected_lc_sentinel = format!("replaying {mod_name} with --fresh");
-    if !lc_out.success
-        || lc_out.exit_code != Some(0)
-        || !lc_out.stdout.contains(&expected_lc_sentinel)
-    {
+    if !lc_out.success || lc_out.exit_code != Some(0) {
         return Err(PccElfError::new(
             "E_PCC_INDEPENDENT_KERNEL_FAILED",
             format!(
                 "pinned `leanchecker-paranoid --fresh` rejected `{mod_name}` (exit {:?})",
                 lc_out.exit_code
+            ),
+        )
+        .with_lean_details(leanchecker_paranoid_ms, Vec::new(), Some(lc_combined)));
+    }
+    if let Err(reason) =
+        validate_leanchecker_paranoid_output(mod_name, &lc_out.stdout, &lc_out.stderr)
+    {
+        return Err(PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            format!(
+                "pinned `leanchecker-paranoid --fresh` sentinel/diagnostic check failed for `{mod_name}`: {reason}"
             ),
         )
         .with_lean_details(leanchecker_paranoid_ms, Vec::new(), Some(lc_combined)));
@@ -3530,7 +3870,7 @@ pub fn run_verify_linked_pcc_with_profile(
     // `--olean-dir` and raw callee-store `oleans/` directories NEVER enter `LEAN_PATH`!
     let verified_tc = resolve_and_verify_lean_toolchain(&args.lean_bin, &args.trust)?;
     let sandbox = LinkedSandbox::create("verify")?;
-    let base_olean_dir = ensure_call_link_oleans(
+    let verified_base_oleans = ensure_call_link_oleans(
         &source_snapshot,
         &verified_tc.lean_bin,
         &verified_tc.lean_binary_sha256,
@@ -3546,11 +3886,8 @@ pub fn run_verify_linked_pcc_with_profile(
         )
     });
     let exclude_self = (!parsed_imports_self).then_some(mod_name.as_str());
-    stage_admitted_linked_oleans(
-        &base_olean_dir,
-        &semantics_blake3,
-        &verified_tc.lean_binary_sha256,
-        &args.trust,
+    stage_admitted_linked_oleans_from_verified(
+        &verified_base_oleans,
         &admitted_callees,
         exclude_self,
         &sandbox.staged_base,
@@ -3566,7 +3903,7 @@ pub fn run_verify_linked_pcc_with_profile(
             format!("failed writing consumer Lean file: {e}"),
         )
     })?;
-    set_mode(&lean_file, 0o400);
+    set_mode_checked(&lean_file, 0o400)?;
     let compiled_olean = sandbox.out_olean.join(format!("{mod_name}.olean"));
 
     let lean_paths = build_linked_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
@@ -3587,7 +3924,7 @@ pub fn run_verify_linked_pcc_with_profile(
     );
 
     let lean_out = run_cmd_timeout(lean_cmd, args.timeout_ms, "lean (linked PCC)")?;
-    set_mode(&lean_file, 0o600);
+    set_mode_checked(&lean_file, 0o600)?;
     let lean_ms = lean_out.elapsed_ms;
     let combined = format!("{}\n{}", lean_out.stdout, lean_out.stderr);
     if !lean_out.success || lean_out.exit_code != Some(0) {
@@ -3610,11 +3947,15 @@ pub fn run_verify_linked_pcc_with_profile(
     }
 
     // Step 7: Strict pure-kernel axiom audit (`⊆ ["propext", "Classical.choice", "Quot.sound"]`)
-    // on `_linked_binary_sound`, `_entry_pre_nonvacuous`, AND (when emitted) `_inclusive_resource_sound`.
+    // on `_linked_binary_sound`, `_entry_pre_nonvacuous`, (when emitted) `_inclusive_resource_sound`,
+    // AND (when `--register-store`) BOTH `_lifted_frame_preserving` AND `_lifted_resource_sound`.
     let theorem_name = format!("{mod_name}_linked_binary_sound");
     let nonvac_theorem_name = format!("{mod_name}_entry_pre_nonvacuous");
     let inclusive_theorem_name = all_callees_support_inclusive_resource_sound(&parsed)
         .then(|| format!("{mod_name}_inclusive_resource_sound"));
+    let lifted_canon = export_lifted
+        .then(|| CanonicalCalleeIdentifiers::from_validated_module(&mod_name))
+        .transpose()?;
     let mut axiom_set: BTreeSet<String> =
         parse_and_validate_pure_kernel_axioms(&lean_out.stdout, &theorem_name)?
             .into_iter()
@@ -3627,6 +3968,20 @@ pub fn run_verify_linked_pcc_with_profile(
             axiom_set.insert(ax);
         }
     }
+    if let Some(ref canon) = lifted_canon {
+        for ax in parse_and_validate_pure_kernel_axioms(
+            &lean_out.stdout,
+            canon.lean_frame_theorem(),
+        )? {
+            axiom_set.insert(ax);
+        }
+        for ax in parse_and_validate_pure_kernel_axioms(
+            &lean_out.stdout,
+            canon.lean_resource_theorem(),
+        )? {
+            axiom_set.insert(ax);
+        }
+    }
     let axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
         .iter()
         .filter(|a| axiom_set.contains(**a))
@@ -3635,12 +3990,18 @@ pub fn run_verify_linked_pcc_with_profile(
 
     // Step 8: Optional independent Rust Lean kernel `nanoda_bin` (strict 8 MB stack!) +
     // `leanchecker-paranoid --fresh`, exporting `_linked_binary_sound`, `_entry_pre_nonvacuous`,
-    // and (when emitted) `_inclusive_resource_sound` using fresh-first `LEAN_PATH = [out_olean, staged_base]`.
+    // (when emitted) `_inclusive_resource_sound`, AND (when `--register-store`) BOTH
+    // `_lifted_frame_preserving` and `_lifted_resource_sound` using fresh-first
+    // `LEAN_PATH = [out_olean, staged_base]`.
     let independent_kernel_recheck = if args.independent_kernel {
         let mut required_theorems: Vec<&str> =
             vec![theorem_name.as_str(), nonvac_theorem_name.as_str()];
         if let Some(ref inc_thm) = inclusive_theorem_name {
             required_theorems.push(inc_thm.as_str());
+        }
+        if let Some(ref canon) = lifted_canon {
+            required_theorems.push(canon.lean_frame_theorem());
+            required_theorems.push(canon.lean_resource_theorem());
         }
         let report = run_independent_nanoda_strict_8mb(
             &verified_tc.lean_bin,
@@ -3687,6 +4048,17 @@ pub fn run_verify_linked_pcc_with_profile(
     let mut registered_in_store = false;
     let mut registered_lean_module = None;
     if let Some(ref store_path) = args.register_store {
+        let canon_ids = lifted_canon.as_ref().ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_CALLEE_BINDING_MISMATCH",
+                "missing consumer-derived CanonicalCalleeIdentifiers for --register-store",
+            )
+        })?;
+        // Read & hash `compiled_olean` strictly from private `sandbox.out_olean` FIRST
+        // (ZERO re-read from external `store_olean_dir`!).
+        let verified_olean = VerifiedOleanBytes::from_private_sandbox_build(&compiled_olean)?;
+        let olean_blake3 = verified_olean.blake3().to_string();
+
         let store_olean_dir = store_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -3698,29 +4070,14 @@ pub fn run_verify_linked_pcc_with_profile(
                 format!("failed creating store olean dir: {e}"),
             )
         })?;
-        let dest_olean = store_olean_dir.join(format!("{mod_name}.olean"));
-        fs::copy(&compiled_olean, &dest_olean).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed persisting verified callee olean: {e}"),
-            )
-        })?;
-        let olean_bytes = fs::read(&dest_olean).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed reading persisted callee olean: {e}"),
-            )
-        })?;
-        let olean_blake3 = blake3::hash(&olean_bytes).to_hex().to_string();
-
         let canon_olean_dir = fs::canonicalize(&store_olean_dir).unwrap_or(store_olean_dir);
         let mut rec = CalleeRecord {
             origin: CalleeOrigin::CertifiedCaller {
                 depth: parsed.depth,
-                lean_module: mod_name.clone(),
-                lean_linked_callee_fn: format!("{mod_name}_as_linked_callee"),
-                lean_frame_theorem: format!("{mod_name}_lifted_frame_preserving"),
-                lean_resource_theorem: Some(format!("{mod_name}_lifted_resource_sound")),
+                lean_module: canon_ids.lean_module().to_string(),
+                lean_linked_callee_fn: canon_ids.lean_linked_callee_fn().to_string(),
+                lean_frame_theorem: canon_ids.lean_frame_theorem().to_string(),
+                lean_resource_theorem: Some(canon_ids.lean_resource_theorem().to_string()),
                 olean_dir: Some(canon_olean_dir.display().to_string()),
                 olean_blake3: Some(olean_blake3.clone()),
                 parsed_fn: Box::new(parsed.clone()),
@@ -3729,8 +4086,12 @@ pub fn run_verify_linked_pcc_with_profile(
             depth: parsed.depth,
             ssa_blake3: parsed.canonical_ssa_blake3.clone(),
             raw_text_blake3: raw_linked_blake3.clone(),
-            lean_contract_ident: format!("{mod_name}.{mod_name}_as_linked_callee"),
-            lean_theorem: format!("{mod_name}.{theorem_name}"),
+            lean_contract_ident: format!(
+                "{}.{}",
+                canon_ids.lean_module(),
+                canon_ids.lean_linked_callee_fn()
+            ),
+            lean_theorem: format!("{}.{theorem_name}", canon_ids.lean_module()),
             canonical_ssa_source: ssa_source,
             text_bytes: linked_image_bytes.to_vec(),
             text_hex: bytes_to_hex(linked_image_bytes),
@@ -3751,9 +4112,10 @@ pub fn run_verify_linked_pcc_with_profile(
         let binding = write_callee_olean_binding(
             &canon_olean_dir,
             &rec,
-            &olean_blake3,
+            verified_olean.blake3(),
             &semantics_blake3,
         )?;
+        publish_verified_callee_olean(&canon_olean_dir, canon_ids, &verified_olean)?;
         rec.precond_summary = format!(
             "EntryExtentPre(depth={};binding={})",
             parsed.depth, binding.binding_blake3
@@ -4066,7 +4428,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             assert!(!lean.contains("leafZeroPeakStack"));
         }
 
-        // Legacy lifted CertifiedCaller callee (lean_resource_theorem: None) -> omits `_inclusive_resource_sound` cleanly!
+        // Strict NSSA-2B+: CertifiedCaller callee missing `lean_resource_theorem` MUST reject fail-closed!
         let mut lifted = parse_nssa_call_fn(
             "@pre readable_const 0 16\n@pre readable_slice 0 1 1024\n\
              fn mid_demo(buf.u8 %buf, %n: i64) -> i64 {\n\
@@ -4089,7 +4451,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             parsed_fn: Box::new(inner),
         };
         assert!(!all_callees_support_inclusive_resource_sound(&lifted));
-        let (lean_lifted, _) = render_consumer_linked_pcc_lean(
+        let err_missing_res = render_consumer_linked_pcc_lean(
             "TestDepth3",
             &lifted,
             &[256],
@@ -4098,13 +4460,11 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             &"22".repeat(32),
             false,
         )
-        .expect("render depth3");
-        assert!(lean_lifted.contains("theorem TestDepth3_linked_binary_sound"));
-        assert!(lean_lifted.contains("theorem TestDepth3_entry_pre_nonvacuous"));
-        assert!(!lean_lifted.contains("TestDepth3_inclusive_resource_sound"));
-        assert!(!lean_lifted.contains("#print axioms TestDepth3_inclusive_resource_sound"));
+        .expect_err("CertifiedCaller with lean_resource_theorem: None must reject fail-closed");
+        assert_eq!(err_missing_res.code, "E_PCC_CALLEE_BINDING_MISMATCH");
 
-        // NSSA-2B lifted CertifiedCaller callee (lean_resource_theorem: Some) -> emits `_inclusive_resource_sound`!
+        // NSSA-2B lifted CertifiedCaller callee (canonical `lean_resource_theorem: Some`) ->
+        // emits `_inclusive_resource_sound` AND `#print axioms` for both lifted roots when exporting!
         if let CalleeOrigin::CertifiedCaller {
             ref mut lean_resource_theorem,
             ..
@@ -4129,6 +4489,8 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
         assert!(lean_lifted_inc.contains("caller_to_callee_contract_resource_sound"));
         assert!(lean_lifted_inc.contains("#print axioms TestDepth3Inc_inclusive_resource_sound"));
         assert!(lean_lifted_inc.contains("#print axioms TestDepth3Inc_entry_pre_nonvacuous"));
+        assert!(lean_lifted_inc.contains("#print axioms TestDepth3Inc_lifted_frame_preserving"));
+        assert!(lean_lifted_inc.contains("#print axioms TestDepth3Inc_lifted_resource_sound"));
     }
 
     #[test]
@@ -4164,7 +4526,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
                 lean_module: mod_name.clone(),
                 lean_linked_callee_fn: format!("{mod_name}_as_linked_callee"),
                 lean_frame_theorem: format!("{mod_name}_lifted_frame_preserving"),
-                lean_resource_theorem: None,
+                lean_resource_theorem: Some(format!("{mod_name}_lifted_resource_sound")),
                 olean_dir: Some(sandbox.cwd.display().to_string()),
                 olean_blake3: Some(legit_olean_hash.clone()),
                 parsed_fn: Box::new(parsed.clone()),
@@ -4715,7 +5077,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
         )
         .expect("write manifest");
 
-        let hit_dir = ensure_call_link_oleans(
+        let hit_oleans = ensure_call_link_oleans(
             &snap_v1,
             Path::new("/nonexistent/lean"),
             &lean_sha,
@@ -4725,7 +5087,15 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             &LeanTrustOptions::default(),
         )
         .expect("authentic manifested olean cache hits");
-        assert_eq!(hit_dir, canon_olean_dir);
+        let _ = &canon_olean_dir;
+        assert_eq!(hit_oleans.len(), CALL_LINK_LEAN_MODULES.len());
+        for (&m, h) in CALL_LINK_LEAN_MODULES.iter().zip(
+            CALL_LINK_LEAN_MODULES
+                .iter()
+                .map(|m| modules.get(*m).expect("module hash")),
+        ) {
+            assert_eq!(hit_oleans.get(m).expect("verified olean").blake3(), h);
+        }
 
         // 3. Mutate ONE `.lean` source file under the warm `--olean-dir` -> semantics_blake3 changes ->
         //    ensure_call_link_oleans MUST reject stale `.olean` fail-closed (NEVER import stale `.olean`)!
@@ -4896,16 +5266,26 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
         .expect("write stale self olean");
 
         let admitted = vec![
-            AdmittedCalleeOlean {
-                lean_module: legit_callee.to_string(),
-                olean_blake3: legit_hash,
-                olean_bytes: legit_bytes.clone(),
-            },
-            AdmittedCalleeOlean {
-                lean_module: stale_self.to_string(),
-                olean_blake3: stale_self_hash,
-                olean_bytes: stale_self_bytes,
-            },
+            AdmittedCalleeOlean::from_verified(
+                legit_callee.to_string(),
+                VerifiedOleanBytes::from_authenticated_bytes(
+                    legit_bytes.clone(),
+                    &legit_hash,
+                    "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+                    "test legit callee",
+                )
+                .expect("verified legit callee"),
+            ),
+            AdmittedCalleeOlean::from_verified(
+                stale_self.to_string(),
+                VerifiedOleanBytes::from_authenticated_bytes(
+                    stale_self_bytes,
+                    &stale_self_hash,
+                    "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+                    "test stale self callee",
+                )
+                .expect("verified stale self"),
+            ),
         ];
 
         stage_admitted_linked_oleans(
@@ -5049,7 +5429,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
                 lean_module: mod_name.clone(),
                 lean_linked_callee_fn: format!("{mod_name}_as_linked_callee"),
                 lean_frame_theorem: format!("{mod_name}_lifted_frame_preserving"),
-                lean_resource_theorem: None,
+                lean_resource_theorem: Some(format!("{mod_name}_lifted_resource_sound")),
                 olean_dir: Some(sandbox.cwd.display().to_string()),
                 olean_blake3: Some(olean_hash.clone()),
                 parsed_fn: Box::new(parsed.clone()),
@@ -5136,5 +5516,137 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             checked += 1;
         }
         assert!(checked >= 5, "expected to audit >= 5 noble-ssa source files");
+    }
+
+    #[test]
+    fn mutated_certified_callee_identifiers_and_resource_theorem_reject_fail_closed() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let src = r#"
+@pre readable_const 0 16
+@pre readable_slice 0 1 1024
+fn mid_p11(buf.u8 %buf, %n: i64) -> i64 {
+  %h = call @fnv1a_hash_u8#4aff7e77c88a4e97(%buf, %n)
+  ret %h
+}
+"#;
+        let parsed = parse_nssa_call_fn(src, &reg).expect("parse");
+        let text_bytes = vec![0x90u8; 64];
+        let raw_text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
+        let text_blake3 = hash_pcc_text_bytes(&text_bytes);
+        let mod_name = format!("NoblePccLinked_{}", &raw_text_blake3[..16]);
+        let semantics_blake3 = "34".repeat(32);
+
+        let sandbox = LinkedSandbox::create("p11_binding_test").expect("sandbox");
+        let olean_path = sandbox.cwd.join(format!("{mod_name}.olean"));
+        let olean_bytes = b"VALID_P11_OLEAN_BYTES";
+        fs::write(&olean_path, olean_bytes).expect("write olean");
+        let olean_hash = blake3::hash(olean_bytes).to_hex().to_string();
+
+        let mut rec = CalleeRecord {
+            origin: CalleeOrigin::CertifiedCaller {
+                depth: parsed.depth,
+                lean_module: mod_name.clone(),
+                lean_linked_callee_fn: format!("{mod_name}_as_linked_callee"),
+                lean_frame_theorem: format!("{mod_name}_lifted_frame_preserving"),
+                lean_resource_theorem: Some(format!("{mod_name}_lifted_resource_sound")),
+                olean_dir: Some(sandbox.cwd.display().to_string()),
+                olean_blake3: Some(olean_hash.clone()),
+                parsed_fn: Box::new(parsed.clone()),
+            },
+            canonical_name: parsed.fn_name.clone(),
+            depth: parsed.depth,
+            ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            raw_text_blake3: raw_text_blake3.clone(),
+            lean_contract_ident: format!("{mod_name}.{mod_name}_as_linked_callee"),
+            lean_theorem: format!("{mod_name}.{mod_name}_linked_binary_sound"),
+            canonical_ssa_source: src.to_string(),
+            text_bytes,
+            text_hex: bytes_to_hex(&[0x90u8; 64]),
+            text_blake3,
+            arity: parsed.params.len(),
+            static_stack_bytes: 8 + parsed.prog.frame_bytes + 8,
+            memory_effect: CalleeMemoryEffect::ReadOnly,
+            precond_summary: format!("EntryExtentPre(depth={})", parsed.depth),
+            isa_required: IsaRequirement::BaselineX86_64,
+            independent_kernel_verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+        };
+        let digest_orig = compute_callee_contract_digest(&rec).expect("digest orig");
+        let binding =
+            write_callee_olean_binding(&sandbox.cwd, &rec, &olean_hash, &semantics_blake3)
+                .expect("write binding");
+        rec.precond_summary = format!(
+            "EntryExtentPre(depth={};binding={})",
+            parsed.depth, binding.binding_blake3
+        );
+        verify_certified_callee_olean_binding(&rec, &semantics_blake3)
+            .expect("canonical record passes");
+
+        // 1. Mutating `lean_resource_theorem` changes contract digest AND rejects fail-closed!
+        let mut bad_res = rec.clone();
+        if let CalleeOrigin::CertifiedCaller {
+            ref mut lean_resource_theorem,
+            ..
+        } = bad_res.origin
+        {
+            *lean_resource_theorem = Some("EvilTheorem_resource_sound".to_string());
+        }
+        assert_ne!(
+            compute_callee_contract_digest(&bad_res).expect("digest bad_res"),
+            digest_orig
+        );
+        let err_res = verify_certified_callee_olean_binding(&bad_res, &semantics_blake3)
+            .expect_err("mutated lean_resource_theorem must reject");
+        assert_eq!(err_res.code, "E_PCC_CALLEE_BINDING_MISMATCH");
+
+        // 2. Setting `lean_resource_theorem` to None changes contract digest AND rejects fail-closed!
+        let mut none_res = rec.clone();
+        if let CalleeOrigin::CertifiedCaller {
+            ref mut lean_resource_theorem,
+            ..
+        } = none_res.origin
+        {
+            *lean_resource_theorem = None;
+        }
+        assert_ne!(
+            compute_callee_contract_digest(&none_res).expect("digest none_res"),
+            digest_orig
+        );
+        let err_none = verify_certified_callee_olean_binding(&none_res, &semantics_blake3)
+            .expect_err("None lean_resource_theorem must reject");
+        assert_eq!(err_none.code, "E_PCC_CALLEE_BINDING_MISMATCH");
+
+        // 3. Swapping `lean_frame_theorem` changes contract digest AND rejects fail-closed!
+        let mut bad_frame = rec.clone();
+        if let CalleeOrigin::CertifiedCaller {
+            ref mut lean_frame_theorem,
+            ..
+        } = bad_frame.origin
+        {
+            *lean_frame_theorem = format!("{mod_name}_other_frame");
+        }
+        assert_ne!(
+            compute_callee_contract_digest(&bad_frame).expect("digest bad_frame"),
+            digest_orig
+        );
+        let err_frame = verify_certified_callee_olean_binding(&bad_frame, &semantics_blake3)
+            .expect_err("swapped lean_frame_theorem must reject");
+        assert_eq!(err_frame.code, "E_PCC_CALLEE_BINDING_MISMATCH");
+
+        // 4. Paranoid output validator rejects stderr errors even when sentinel is present:
+        validate_leanchecker_paranoid_output(
+            &mod_name,
+            &format!("replaying {mod_name} with --fresh\n"),
+            "",
+        )
+        .expect("clean paranoid output passes");
+        assert!(
+            validate_leanchecker_paranoid_output(
+                &mod_name,
+                &format!("replaying {mod_name} with --fresh\n"),
+                "error: kernel mismatch",
+            )
+            .is_err()
+        );
     }
 }

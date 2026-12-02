@@ -10,7 +10,7 @@
 //! 100% aligned with `X86_64StoreWorldSem.lean` (`StoreWidth`, `MemRegionClass`,
 //! `StoreWorldStmt`, `StoreWorldProg`, `StoreWorldEntryPre`, `evalStoreWorldProg`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +25,9 @@ pub const STORE_WORLD_SSA_DOMAIN: &str = "noble-pcc-store-world-ssa/v1";
 
 /// Maximum permitted `StoreWorld` `.nssa` source size (1 MiB).
 pub const MAX_STORE_WORLD_SSA_BYTES: usize = 1024 * 1024;
+
+/// Maximum permitted recursive `if`/`for` control-flow nesting depth (`E_SW_NESTING_TOO_DEEP`).
+pub const MAX_SW_NESTING_DEPTH: usize = 64;
 
 /// Maximum loop iterations permitted in the pure Rust reference evaluator `eval_store_world_ssa`
 /// (prevents runaway test evaluation on adversarial 64-bit counts).
@@ -345,6 +348,12 @@ impl Default for StoreWorldEntryPre {
     }
 }
 
+/// Zero-sized private proof witness that `StoreWorldSsaProgram` passed `SwParser`'s
+/// definite-assignment and nesting-depth checks. Because this field is private, external code
+/// cannot construct `StoreWorldSsaProgram` directly by bypassing `parse_store_world_ssa`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CheckedDefInit(());
+
 /// Complete consumer-parsed, alpha-normalized `StoreWorld` SSA program.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreWorldSsaProgram {
@@ -356,6 +365,8 @@ pub struct StoreWorldSsaProgram {
     pub entry_pre: StoreWorldEntryPre,
     pub callees: Vec<ResolvedCallee>,
     pub ssa_blake3: String,
+    #[serde(skip)]
+    def_init_checked: CheckedDefInit,
 }
 
 impl StoreWorldSsaProgram {
@@ -650,6 +661,8 @@ struct SwParser<'a> {
     pos: usize,
     registry: &'a CalleeRegistry,
     slots: BTreeMap<String, usize>,
+    defined: BTreeSet<String>,
+    nesting_depth: usize,
     next_slot: usize,
     callees: Vec<ResolvedCallee>,
     callee_by_hash: BTreeMap<String, usize>,
@@ -669,6 +682,8 @@ impl<'a> SwParser<'a> {
             pos: 0,
             registry,
             slots: BTreeMap::new(),
+            defined: BTreeSet::new(),
+            nesting_depth: 0,
             next_slot: 4, // slots 0..3 reserved for System V args (rdi, rsi, rdx, rcx)
             callees: Vec::new(),
             callee_by_hash: BTreeMap::new(),
@@ -681,22 +696,31 @@ impl<'a> SwParser<'a> {
         s
     }
 
-    fn get_or_alloc_var(&mut self, name: &str, line_no: usize) -> Result<usize, CallError> {
+    fn define_var(&mut self, name: &str, line_no: usize) -> Result<usize, CallError> {
         let key = validate_var_name(name, line_no)?;
-        if let Some(&s) = self.slots.get(&key) {
-            return Ok(s);
-        }
-        let s = self.next_slot;
-        self.next_slot += 1;
-        self.slots.insert(key, s);
-        Ok(s)
+        let slot = if let Some(&s) = self.slots.get(&key) {
+            s
+        } else {
+            let s = self.next_slot;
+            self.next_slot += 1;
+            self.slots.insert(key.clone(), s);
+            s
+        };
+        self.defined.insert(key);
+        Ok(slot)
     }
 
     fn lookup_var(&self, name: &str, line_no: usize) -> Result<usize, CallError> {
         let key = validate_var_name(name, line_no)?;
+        if !self.defined.contains(&key) {
+            return Err(CallError::new(
+                "E_SW_UNINIT_VAR",
+                format!("line {line_no}: read of unassigned SSA variable `{name}`"),
+            ));
+        }
         self.slots.get(&key).copied().ok_or_else(|| {
             CallError::new(
-                "E_SW_PARSE",
+                "E_SW_UNINIT_VAR",
                 format!("line {line_no}: undefined SSA variable `{name}`"),
             )
         })
@@ -981,6 +1005,7 @@ impl<'a> SwParser<'a> {
                     format!("line {line_no}: duplicate parameter `{vname}`"),
                 ));
             }
+            self.defined.insert(vname);
         }
 
         let (stmts, ret_opt) = self.parse_block(true)?;
@@ -1017,6 +1042,7 @@ impl<'a> SwParser<'a> {
             entry_pre,
             callees: self.callees.clone(),
             ssa_blake3,
+            def_init_checked: CheckedDefInit(()),
         })
     }
 
@@ -1144,46 +1170,43 @@ impl<'a> SwParser<'a> {
         }
 
         if let Some(rest) = rhs.strip_prefix("buf.load_be.") {
-            let dst = self.get_or_alloc_var(lhs, line_no)?;
-            self.parse_buf_load(true, dst, rest, line_no, stmts)?;
+            self.parse_buf_load(true, lhs, rest, line_no, stmts)?;
             return Ok(());
         }
 
         if let Some(rest) = rhs.strip_prefix("buf.load.") {
-            let dst = self.get_or_alloc_var(lhs, line_no)?;
-            self.parse_buf_load(false, dst, rest, line_no, stmts)?;
+            self.parse_buf_load(false, lhs, rest, line_no, stmts)?;
             return Ok(());
         }
 
         if let Some(rest) = rhs.strip_prefix("i64.") {
-            let dst = self.get_or_alloc_var(lhs, line_no)?;
-            self.parse_i64_binop(dst, rest, line_no, stmts)?;
+            self.parse_i64_binop(lhs, rest, line_no, stmts)?;
             return Ok(());
         }
 
         if let Some(imm_str) = rhs.strip_prefix("const ") {
             let imm = parse_u64_imm(imm_str.trim(), line_no)?;
-            let dst = self.get_or_alloc_var(lhs, line_no)?;
+            let dst = self.define_var(lhs, line_no)?;
             stmts.push(StoreWorldStmt::SetConst { dst, imm });
             return Ok(());
         }
 
         if let Some(src_str) = rhs.strip_prefix("copy ") {
             let src = self.lookup_var(src_str.trim(), line_no)?;
-            let dst = self.get_or_alloc_var(lhs, line_no)?;
+            let dst = self.define_var(lhs, line_no)?;
             stmts.push(StoreWorldStmt::Copy { dst, src });
             return Ok(());
         }
 
         if rhs.starts_with('%') {
             let src = self.lookup_var(rhs, line_no)?;
-            let dst = self.get_or_alloc_var(lhs, line_no)?;
+            let dst = self.define_var(lhs, line_no)?;
             stmts.push(StoreWorldStmt::Copy { dst, src });
             return Ok(());
         }
 
         let imm = parse_u64_imm(rhs, line_no)?;
-        let dst = self.get_or_alloc_var(lhs, line_no)?;
+        let dst = self.define_var(lhs, line_no)?;
         stmts.push(StoreWorldStmt::SetConst { dst, imm });
         Ok(())
     }
@@ -1243,7 +1266,7 @@ impl<'a> SwParser<'a> {
         }
 
         let (callee_idx, callee_hash) = self.resolve_callee(hash_selector, arg_slots.len())?;
-        let dst = self.get_or_alloc_var(lhs, line_no)?;
+        let dst = self.define_var(lhs, line_no)?;
         Ok(StoreWorldStmt::Call {
             dst,
             callee_idx,
@@ -1255,7 +1278,7 @@ impl<'a> SwParser<'a> {
     fn parse_buf_load(
         &mut self,
         is_be: bool,
-        dst: usize,
+        lhs: &str,
         rest: &str,
         line_no: usize,
         stmts: &mut Vec<StoreWorldStmt>,
@@ -1292,6 +1315,7 @@ impl<'a> SwParser<'a> {
         }
         let base = self.resolve_operand(parts[0], line_no, stmts)?;
         let idx = self.resolve_operand(parts[1], line_no, stmts)?;
+        let dst = self.define_var(lhs, line_no)?;
         if is_be {
             stmts.push(StoreWorldStmt::LoadBE {
                 rc,
@@ -1374,7 +1398,7 @@ impl<'a> SwParser<'a> {
 
     fn parse_i64_binop(
         &mut self,
-        dst: usize,
+        lhs_var: &str,
         rest: &str,
         line_no: usize,
         stmts: &mut Vec<StoreWorldStmt>,
@@ -1421,6 +1445,7 @@ impl<'a> SwParser<'a> {
                 ));
             }
         };
+        let dst = self.define_var(lhs_var, line_no)?;
         stmts.push(StoreWorldStmt::BinOp {
             op,
             dst,
@@ -1436,6 +1461,14 @@ impl<'a> SwParser<'a> {
         line_no: usize,
         outer_stmts: &mut Vec<StoreWorldStmt>,
     ) -> Result<StoreWorldStmt, CallError> {
+        if self.nesting_depth >= MAX_SW_NESTING_DEPTH {
+            return Err(CallError::new(
+                "E_SW_NESTING_TOO_DEEP",
+                format!(
+                    "line {line_no}: control-flow nesting depth exceeds maximum {MAX_SW_NESTING_DEPTH}"
+                ),
+            ));
+        }
         let cond_str = rest
             .strip_suffix('{')
             .ok_or_else(|| {
@@ -1446,19 +1479,46 @@ impl<'a> SwParser<'a> {
             })?
             .trim();
         let cond = self.resolve_operand(cond_str, line_no, outer_stmts)?;
-        let (then_stmts, _) = self.parse_block(false)?;
+
+        let pre_defined = self.defined.clone();
+        self.nesting_depth += 1;
+        let then_res = self.parse_block(false);
+        let (then_stmts, _) = match then_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.nesting_depth -= 1;
+                return Err(e);
+            }
+        };
+        let then_defined = self.defined.clone();
 
         let else_body = if let Some((_, next_line)) = self.lines.get(self.pos) {
             if next_line == "} else {" {
                 self.pos += 1;
-                let (else_stmts, _) = self.parse_block(false)?;
+                self.defined = pre_defined.clone();
+                let else_res = self.parse_block(false);
+                let (else_stmts, _) = match else_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.nesting_depth -= 1;
+                        return Err(e);
+                    }
+                };
+                let else_defined = self.defined.clone();
+                self.defined = then_defined
+                    .intersection(&else_defined)
+                    .cloned()
+                    .collect();
                 seq_sw_stmts(else_stmts)
             } else {
+                self.defined = pre_defined;
                 StoreWorldStmt::Nop
             }
         } else {
+            self.defined = pre_defined;
             StoreWorldStmt::Nop
         };
+        self.nesting_depth -= 1;
 
         Ok(StoreWorldStmt::IfNz {
             cond,
@@ -1473,6 +1533,14 @@ impl<'a> SwParser<'a> {
         line_no: usize,
         outer_stmts: &mut Vec<StoreWorldStmt>,
     ) -> Result<StoreWorldStmt, CallError> {
+        if self.nesting_depth >= MAX_SW_NESTING_DEPTH {
+            return Err(CallError::new(
+                "E_SW_NESTING_TOO_DEEP",
+                format!(
+                    "line {line_no}: control-flow nesting depth exceeds maximum {MAX_SW_NESTING_DEPTH}"
+                ),
+            ));
+        }
         let header = rest
             .strip_suffix('{')
             .ok_or_else(|| {
@@ -1495,14 +1563,21 @@ impl<'a> SwParser<'a> {
             )
         })?;
         let count_slot = self.resolve_operand(count_tok.trim(), line_no, outer_stmts)?;
-        let iter_slot = self.get_or_alloc_var(iter_raw.trim(), line_no)?;
+        let pre_defined = self.defined.clone();
+        let iter_slot = self.define_var(iter_raw.trim(), line_no)?;
         if iter_slot == count_slot {
+            self.defined = pre_defined;
             return Err(CallError::new(
                 "E_SW_PARSE",
                 format!("line {line_no}: `for` iterator slot must differ from count slot"),
             ));
         }
-        let (body_stmts, _) = self.parse_block(false)?;
+        self.nesting_depth += 1;
+        let body_res = self.parse_block(false);
+        self.nesting_depth -= 1;
+        let (body_stmts, _) = body_res?;
+        // Restore pre-loop defined set (sound for 0-trip loops).
+        self.defined = pre_defined;
         Ok(StoreWorldStmt::ForLoop {
             count_slot,
             iter_slot,
@@ -1998,5 +2073,108 @@ fn hash_and_store(buf.u8 %tbl, %mask: i64, buf.u8 %buf, %len: i64) -> i64 {
             mem_read_be(&mem, bucket_addr + 8, LoadWidth::U64),
             expected_sum
         );
+    }
+
+    #[test]
+    fn parser_enforces_definite_assignment_and_nesting_cap() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+
+        // (a) Fable's `fn leak` (variable assigned only in `if` without `else`, read in `ret`)
+        let if_leak = r#"
+fn leak(%a: i64) -> i64 {
+  if %a {
+    %x = const 7
+  }
+  ret %x
+}
+"#;
+        let err_a = parse_store_world_ssa(if_leak, &reg)
+            .expect_err("conditionally assigned var in if-without-else must reject");
+        assert_eq!(err_a.code, "E_SW_UNINIT_VAR");
+
+        // Also check if/else where only one branch assigns `%x` rejects, while both branches assigning succeeds:
+        let if_else_one_branch = r#"
+fn leak_else(%a: i64) -> i64 {
+  if %a {
+    %x = const 7
+  } else {
+    %y = const 9
+  }
+  ret %x
+}
+"#;
+        let err_a2 = parse_store_world_ssa(if_else_one_branch, &reg)
+            .expect_err("var assigned in only one branch must reject");
+        assert_eq!(err_a2.code, "E_SW_UNINIT_VAR");
+
+        let if_else_both = r#"
+fn ok_both(%a: i64) -> i64 {
+  if %a {
+    %x = const 7
+  } else {
+    %x = const 9
+  }
+  ret %x
+}
+"#;
+        parse_store_world_ssa(if_else_both, &reg)
+            .expect("var assigned in both then and else branches is definitely assigned");
+
+        // (b) 0-trip `for` local read rejects with E_SW_UNINIT_VAR
+        let for_leak = r#"
+fn for_leak(%n: i64) -> i64 {
+  for %i in 0..%n {
+    %local = i64.add %i, 1
+  }
+  ret %local
+}
+"#;
+        let err_b = parse_store_world_ssa(for_leak, &reg)
+            .expect_err("local assigned inside potentially 0-trip for loop must reject");
+        assert_eq!(err_b.code, "E_SW_UNINIT_VAR");
+
+        // (c) Binary op self-read (`%x = i64.add %x, %c0`) rejects with E_SW_UNINIT_VAR
+        let self_read = r#"
+fn self_read(%a: i64) -> i64 {
+  %c0 = const 0
+  %x = i64.add %x, %c0
+  ret %x
+}
+"#;
+        let err_c = parse_store_world_ssa(self_read, &reg)
+            .expect_err("binary op self-read of unassigned dst must reject");
+        assert_eq!(err_c.code, "E_SW_UNINIT_VAR");
+
+        // (d) 65-deep nested `if` rejects with E_SW_NESTING_TOO_DEEP (64-deep passes)
+        let mk_nested_if = |depth: usize| -> String {
+            let mut s = String::from("fn deep(%a: i64) -> i64 {\n  let mut %r = 0\n");
+            for _ in 0..depth {
+                s.push_str("  if %a {\n");
+            }
+            s.push_str("  %r = const 1\n");
+            for _ in 0..depth {
+                s.push_str("  }\n");
+            }
+            s.push_str("  ret %r\n}\n");
+            s
+        };
+        parse_store_world_ssa(&mk_nested_if(MAX_SW_NESTING_DEPTH), &reg)
+            .expect("64-deep nested if should be permitted");
+        let err_d = parse_store_world_ssa(&mk_nested_if(MAX_SW_NESTING_DEPTH + 1), &reg)
+            .expect_err("65-deep nested if must reject");
+        assert_eq!(err_d.code, "E_SW_NESTING_TOO_DEEP");
+
+        // (e) Real production kernels parse cleanly!
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for rel in [
+            "kernels/nssa2/resp_cmd_router.nssa",
+            "kernels/nssa2/counter_ring_tx.nssa",
+        ] {
+            let path = repo_root.join(rel);
+            let src = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed reading {}: {e}", path.display()));
+            parse_store_world_ssa(&src, &reg)
+                .unwrap_or_else(|e| panic!("{} must parse cleanly: {e}", path.display()));
+        }
     }
 }
