@@ -1,0 +1,204 @@
+{
+  "schema": "noble-linkset-d2-receipt/v1",
+  "solver_id": "noble-linkset-solver/v1",
+  "status": "PASS",
+  "tests_passed": 7,
+  "tests_total": 7,
+  "total_elapsed_ms": 330.31,
+  "results": {
+    "1. 100 Shuffled Registry Orders (Byte-Identical Determinism)": {
+      "elapsed_ms": 137.95,
+      "shuffles": 100,
+      "identical_hashes": 100,
+      "identical_canonical_bytes": 100,
+      "linkset_blake3": "c20d6cd4293ed1dfe7476d16786ca1a4b23ad3644a252c9e57d3de1868ba2eef",
+      "registry_root": "afd235000d2a766b0bb6ca4713f85bc1300c0afb6fa91564129c6056816dc570"
+    },
+    "2. Brute-Force Feasibility Oracle (80 Random AND-OR Instances)": {
+      "elapsed_ms": 173.28,
+      "instances_tested": 80,
+      "agreements": 80,
+      "sat_instances": 32,
+      "unsat_instances": 48,
+      "dag_shared_sat_instances": 10,
+      "false_unsat": 0,
+      "invalid_manifests": 0
+    },
+    "3. 4 KB RX Page Knapsack (Astra) & Set-Cover Family + NeedPin": {
+      "elapsed_ms": 3.78,
+      "knapsack_rx_bytes": 3072,
+      "knapsack_distinct_rx_pages": 1,
+      "knapsack_pruned_rx": 1,
+      "low_budget_status": "NeedPin",
+      "low_budget_code": "E_LINKSET_SEARCH_BUDGET",
+      "pinned_matches_optimal_hash": true,
+      "set_cover_distinct_rx_pages": 2
+    },
+    "4. Stateful Coherence & Dictionary Incoherence Diamonds": {
+      "elapsed_ms": 2.96,
+      "meet_semilattice_selected_avx2_64": true,
+      "meet_coherence_backtracks": 1,
+      "dict_incoherence_code": "E_LINKSET_COHERENCE_UNSAT",
+      "dict_incoherence_reason": "dict_incoherence",
+      "dict_conflict_chains_named": [
+        "get_siphash",
+        "insert_fnv1a"
+      ],
+      "layout_mismatch_code": "E_LINKSET_COHERENCE_UNSAT",
+      "layout_mismatch_reason": "repr_layout_mismatch",
+      "independent_origins_passed": true,
+      "independent_origins_linkset_blake3": "f32c38a292d3aed0b6776da8966146c500085d7de654f0714b55bb6229413594"
+    },
+    "5. Leaf Revocation & Zero Caller Proof Invalidation": {
+      "elapsed_ms": 2.71,
+      "epoch1_linkset_blake3": "185c8d66abf428ab37f8a5ce5136fe32a75ddf341c4f7ce56d229f5567e4d444",
+      "epoch2_linkset_blake3": "5dbb642032c9530b2cf4f875b658a91e6712e574681cc74e6f20d6a4f9c2e555",
+      "historical_hash_immutable": true,
+      "old_lock_refusal_code": "E_LINKSET_REVOKED_CERT",
+      "caller_reverifications": 0,
+      "unrelated_component_hash_untouched": true
+    },
+    "6. Polymorphic Recursion Guard & Multi-Fabric system_linkset": {
+      "elapsed_ms": 3.88,
+      "poly_recursion_code": "E_LINKSET_EXPANSION_LIMIT",
+      "cross_fabric_call_code": "E_LINKSET_CROSS_FABRIC_CALL",
+      "system_linkset_blake3": "c9b662b5437b2722d13ae1933a2db88c5b0f77eb0fde573bc73ed545085b0e23",
+      "system_fabrics": [
+        "wasm32",
+        "x86_64",
+        "fpga_rtl"
+      ],
+      "wire_links_verified": 2,
+      "wire_mismatch_rejected_code": "E_LINKSET_WIRE_PORT_MISMATCH"
+    },
+    "7. All 15 D1 Negative Controls (Mutated + Recomputed Hash)": {
+      "elapsed_ms": 5.55,
+      "total_controls": 15,
+      "rejected_fail_closed": 15,
+      "raw_hash_tamper_rejected": "E_LINKSET_HASH_MISMATCH",
+      "controls": [
+        {
+          "id": 1,
+          "name": "neg_xy_cycle",
+          "validator": "checkLocked",
+          "expected_code": "E_LINKSET_CYCLE",
+          "actual_code": "E_LINKSET_CYCLE",
+          "passed": true
+        },
+        {
+          "id": 2,
+          "name": "neg_repr_mismatch",
+          "validator": "checkLocked",
+          "expected_code": "E_LINKSET_COHERENCE_UNSAT",
+          "actual_code": "E_LINKSET_COHERENCE_UNSAT",
+          "passed": true
+        },
+        {
+          "id": 3,
+          "name": "neg_dict_incoherence",
+          "validator": "checkLocked",
+          "expected_code": "E_LINKSET_COHERENCE_UNSAT",
+          "actual_code": "E_LINKSET_COHERENCE_UNSAT",
+          "passed": true
+        },
+        {
+          "id": 4,
+          "name": "neg_stack_exceeded",
+          "validator": "checkLocked",
+          "expected_code": "E_LINKSET_STACK_EXCEEDED",
+          "actual_code": "E_LINKSET_STACK_EXCEEDED",
+          "passed": true
+        },
+        {
+          "id": 5,
+          "name": "neg_absent_step_grade",
+          "validator": "checkLocked",
+          "expected_code": "E_LINKSET_GRADE_VIOLATION",
+          "actual_code": "E_LINKSET_GRADE_VIOLATION",
+          "passed": true
+        },
+        {
+          "id": 6,
+          "name": "neg_extra_clobber",
+          "validator": "checkLocked",
+          "expected_code": "E_LINKSET_CLOBBER_VIOLATION",
+          "actual_code": "E_LINKSET_CLOBBER_VIOLATION",
+          "passed": true
+        },
+        {
+          "id": 7,
+          "name": "neg_cap_leak",
+          "validator": "checkLocked",
+          "expected_code": "E_LINKSET_CAP_VIOLATION",
+          "actual_code": "E_LINKSET_CAP_VIOLATION",
+          "passed": true
+        },
+        {
+          "id": 8,
+          "name": "neg_tier_disallowed",
+          "validator": "authorizeNow",
+          "expected_code": "E_LINKSET_TIER_DISALLOWED",
+          "actual_code": "E_LINKSET_TIER_DISALLOWED",
+          "passed": true
+        },
+        {
+          "id": 9,
+          "name": "neg_revoked_cert",
+          "validator": "authorizeNow",
+          "expected_code": "E_LINKSET_REVOKED_CERT",
+          "actual_code": "E_LINKSET_REVOKED_CERT",
+          "passed": true
+        },
+        {
+          "id": 10,
+          "name": "neg_isa_unsupported",
+          "validator": "authorizeNow",
+          "expected_code": "E_LINKSET_ISA_UNSUPPORTED",
+          "actual_code": "E_LINKSET_ISA_UNSUPPORTED",
+          "passed": true
+        },
+        {
+          "id": 11,
+          "name": "neg_rx_budget_exceeded",
+          "validator": "checkLocked",
+          "expected_code": "E_LINKSET_RX_BUDGET_EXCEEDED",
+          "actual_code": "E_LINKSET_RX_BUDGET_EXCEEDED",
+          "passed": true
+        },
+        {
+          "id": 12,
+          "name": "neg_unreachable_node",
+          "validator": "checkLocked",
+          "expected_code": "E_LINKSET_UNREACHABLE_NODE",
+          "actual_code": "E_LINKSET_UNREACHABLE_NODE",
+          "passed": true
+        },
+        {
+          "id": 13,
+          "name": "neg_unsorted_nodes",
+          "validator": "checkLocked",
+          "expected_code": "E_LINKSET_NOT_CANONICAL",
+          "actual_code": "E_LINKSET_NOT_CANONICAL",
+          "passed": true
+        },
+        {
+          "id": 14,
+          "name": "neg_cross_fabric_call",
+          "validator": "checkLocked",
+          "expected_code": "E_LINKSET_CROSS_FABRIC_CALL",
+          "actual_code": "E_LINKSET_CROSS_FABRIC_CALL",
+          "passed": true
+        },
+        {
+          "id": 15,
+          "name": "neg_banned_checker",
+          "validator": "authorizeNow",
+          "expected_code": "E_LINKSET_BANNED_CHECKER",
+          "actual_code": "E_LINKSET_BANNED_CHECKER",
+          "passed": true
+        }
+      ]
+    }
+  },
+  "receipt_blake3": "8792babe0dd41e8a6d8b36ca804348f6605bb0713770765ec30c9e7afa6f8904"
+}
