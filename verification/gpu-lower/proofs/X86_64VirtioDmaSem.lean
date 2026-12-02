@@ -1,0 +1,4379 @@
+import NobleMemSem
+import X86_64MemSem
+import X86_64LoopInv
+
+/-!
+# Adversarial Volatile/DMA Memory Model & VirtIO 1.0 Split-Ring RX Hot-Path Formal Proof (`NSSA-3A`)
+
+Pure Lean 4.35 kernel formalization and byte-exact x86_64 soundness proof for the VirtIO 1.0
+split-virtqueue RX hot path (`QSIZE = 256`, `mask = 255`) under an **adversarial volatile/DMA
+device memory model**:
+
+1. **Adversarial Volatile/DMA Memory Model**:
+   - Descriptor ownership map `owner : Fin 256 → DescOwner` (`cpu | device`) with algebraic
+     conservation (`cpuOwnedCount owner + deviceOwnedCount owner = 256`).
+   - Explicit **adversarial device oracle (`devOracle : Nat → BitVec 64 → UInt8`)**: EVERY read
+     targeting device-writable DMA memory (`used.idx`, `used.ring[slot].id`, `used.ring[slot].len`)
+     draws from a fresh adversarial byte snapshot indexed by `dmaReadSeq : Nat` — NEVER from
+     sequential CPU RAM!
+   - Explicit **observable DMA event trace (`List DmaEvent`)**: `readUsedIdx`, `dmaAcquire`
+     (`lfence`), `readUsedElem`, `writeAvailRing`, `dmaReleaseBarrier` (`sfence`), `writeAvailIdx`,
+     and `mmioNotify`.
+   - Explicit **single-core poll-mode `IF=0` hypothesis** (`SingleCorePollModeHyp`) and fail-closed
+     **zero red-zone enforcement** (`rsp` never addressed negatively; `stackAlloc = 0`).
+
+2. **Real Standalone PIC x86_64 VirtIO 1.0 Split-Ring Kernels (0 `.rodata`, 0 relocs, 0 spills)**:
+   - `virtio_rx_consume_validate` (**119 bytes**): reads `used->idx` once, issues `lfence`
+     (`dmaAcquire`), reads `used->ring[slot].id` and `.len` ONCE each (copy-out → validate → use,
+     zero double-fetch!), validates `id < 256`, `owner[id] == device`, `len ≤ max_pkt_len`,
+     rejects malformed completions fail-closed (`-1`, `-2`, `-3`) without mutating `owner_table`
+     or `state_out`, and on valid completion transitions `owner[id] : device → cpu` and advances
+     `last_used_idx` with exact 16-bit wraparound (`65535 → 0`).
+   - `virtio_rx_recycle_avail` (**84 bytes**): validates `desc_id < 256` (unsigned: rejects
+     negative and `≥ 256`) and `owner[desc_id] == cpu`, transitions `owner[desc_id] : cpu → device`,
+     writes `avail->ring[slot] = (u16)desc_id`, issues hardware **`sfence` (`0F AE F8`)**
+     strictly before writing `avail->idx = (u16)(avail_idx + 1)` (exact 16-bit wraparound
+     `65535 → 0`), and updates `*shadow_avail_idx`.
+
+3. **Flagship Pure-Kernel Theorems (0 `sorryAx`, 0 native axioms, `nanoda_bin` 8 MB stack PASS)**:
+   - `virtio_rx_consume_validate_sound`
+   - `virtio_rx_recycle_avail_sound`
+   - `virtio_rx_full_cycle_ownership_conserved`
+   - `double_fetch_buggy_refuted` (124-byte real x86_64 double-fetch binary mathematically refuted
+     under a concrete adversarial `devOracle` witnessing `out_len = 9000 > max_pkt_len = 1526`
+     despite returning `1`!)
+   - `recycle_missing_sfence_refuted` (84-byte `sfence -> nop;nop;nop` tamper refuted!)
+-/
+
+namespace X86_64VirtioDmaSem
+
+open NobleMemSem X86_64MemSem X86_64LoopInv
+
+/-! ## 1. VirtIO 1.0 Split-Virtqueue Constants, Ownership & Single-Core Poll Hypothesis -/
+
+def QSIZE : Nat := 256
+def QMASK : Nat := 255
+def USED_RING_BYTES : BitVec 64 := 2052#64   -- u16 flags + u16 idx + 256 * {u32 id, u32 len}
+def AVAIL_RING_BYTES : BitVec 64 := 516#64   -- u16 flags + u16 idx + 256 * u16
+def OWNER_TABLE_BYTES : BitVec 64 := 256#64  -- 256 * u8 (0 = cpu, 1 = device)
+def STATE_OUT_BYTES : BitVec 64 := 24#64     -- 3 * u64: [last_used_idx, out_id, out_len]
+def SHADOW_IDX_BYTES : BitVec 64 := 8#64     -- 1 * u64: [shadow_avail_idx]
+
+/-- Ownership state of a VirtIO split-ring descriptor buffer. -/
+inductive DescOwner where
+  | cpu
+  | device
+  deriving DecidableEq, Repr
+
+/-- Explicit single-core poll-mode bare-metal hypothesis (`IF=0`, no concurrent core/IRQ mutating
+CPU-owned rings/ownership table, no red-zone usage). -/
+structure SingleCorePollModeHyp where
+  interruptsDisabled  : Bool
+  singleCoreExclusive : Bool
+  noRedZoneAccess     : Bool
+  deriving DecidableEq, Repr
+
+/-- Canonical satisfied poll-mode Ring-0 hypothesis. -/
+def pollModeIF0 : SingleCorePollModeHyp :=
+  { interruptsDisabled := true, singleCoreExclusive := true, noRedZoneAccess := true }
+
+def SingleCorePollModeHyp.valid (h : SingleCorePollModeHyp) : Prop :=
+  h.interruptsDisabled = true ∧ h.singleCoreExclusive = true ∧ h.noRedZoneAccess = true
+
+/-- Decode byte-encoded descriptor ownership (`0 = cpu`, `1 = device`) from `owner_table`. -/
+def ownerOfByte (b : UInt8) : DescOwner :=
+  if b == 1 then .device else .cpu
+
+/-- Functional view `Fin 256 → DescOwner` of the 256-byte `owner_table` in memory `mem`. -/
+def ownerTableOf (mem : Mem) (ownerBase : BitVec 64) : Fin 256 → DescOwner :=
+  fun i => ownerOfByte (mem (ownerBase + BitVec.ofNat 64 i.val))
+
+/-- Well-formedness of the 256-byte `owner_table` (every entry is strictly `0` or `1`). -/
+def ownerTableWellFormed (mem : Mem) (ownerBase : BitVec 64) : Prop :=
+  ∀ i : Fin 256,
+    mem (ownerBase + BitVec.ofNat 64 i.val) = 0 ∨ mem (ownerBase + BitVec.ofNat 64 i.val) = 1
+
+/-- Update one descriptor's ownership in a functional ownership map. -/
+def updateOwner (owner : Fin 256 → DescOwner) (d : Fin 256) (v : DescOwner) : Fin 256 → DescOwner :=
+  fun i => if i = d then v else owner i
+
+/-- Count descriptors with ownership `target` in indices `[0, n)`. -/
+def countOwnerBelow (owner : Fin 256 → DescOwner) (target : DescOwner) : Nat → Nat
+  | 0 => 0
+  | n + 1 =>
+      let prev := countOwnerBelow owner target n
+      if h : n < 256 then
+        prev + (if owner ⟨n, h⟩ = target then 1 else 0)
+      else prev
+
+def cpuOwnedCount (owner : Fin 256 → DescOwner) : Nat :=
+  countOwnerBelow owner .cpu 256
+
+def deviceOwnedCount (owner : Fin 256 → DescOwner) : Nat :=
+  countOwnerBelow owner .device 256
+
+private theorem countOwnerBelow_sum (owner : Fin 256 → DescOwner) :
+    ∀ n ≤ 256, countOwnerBelow owner .cpu n + countOwnerBelow owner .device n = n := by
+  intro n
+  induction n with
+  | zero => intro _; rfl
+  | succ k ih =>
+      intro hk
+      have hlt : k < 256 := by omega
+      simp only [countOwnerBelow, hlt, ↓reduceDIte]
+      have hprev := ih (by omega)
+      cases owner ⟨k, hlt⟩ <;> simp <;> omega
+
+private theorem countOwnerBelow_ge_elem (owner : Fin 256 → DescOwner) (d : Fin 256)
+    (target : DescOwner) :
+    ∀ n ≤ 256, d.val < n →
+      (if owner d = target then 1 else 0) ≤ countOwnerBelow owner target n := by
+  intro n
+  induction n with
+  | zero => intro _ h; omega
+  | succ k ih =>
+      intro hk hd
+      have hlt : k < 256 := by omega
+      simp only [countOwnerBelow, hlt, ↓reduceDIte]
+      by_cases hdk : d.val = k
+      · have hdeq : (⟨k, hlt⟩ : Fin 256) = d := Fin.ext hdk.symm
+        rw [hdeq]; omega
+      · have hprev := ih (by omega) (by omega)
+        omega
+
+private theorem countOwnerBelow_update_eq (owner : Fin 256 → DescOwner) (d : Fin 256)
+    (v target : DescOwner) :
+    ∀ n ≤ 256,
+      countOwnerBelow (updateOwner owner d v) target n =
+        if d.val < n then
+          countOwnerBelow owner target n
+            + (if v = target then 1 else 0)
+            - (if owner d = target then 1 else 0)
+        else
+          countOwnerBelow owner target n := by
+  intro n
+  induction n with
+  | zero =>
+      intro _
+      simp [countOwnerBelow]
+  | succ k ih =>
+      intro hk
+      have hlt : k < 256 := by omega
+      have hprev := ih (by omega)
+      simp only [countOwnerBelow, hlt, ↓reduceDIte]
+      by_cases hdk : d.val = k
+      · have hdeq : (⟨k, hlt⟩ : Fin 256) = d := Fin.ext hdk.symm
+        have hd_not_lt : ¬ (d.val < k) := by omega
+        have hd_lt_succ : d.val < k + 1 := by omega
+        simp only [hd_not_lt, ↓reduceIte] at hprev
+        rw [hprev]
+        simp only [hd_lt_succ, updateOwner, hdeq, ↓reduceIte]
+        cases owner d <;> cases v <;> cases target <;> simp <;> omega
+      · have hdne : (⟨k, hlt⟩ : Fin 256) ≠ d := fun h => hdk (congrArg Fin.val h).symm
+        simp only [updateOwner, hdne, ↓reduceIte]
+        by_cases hd_lt : d.val < k
+        · have hd_lt_succ : d.val < k + 1 := by omega
+          simp only [hd_lt, ↓reduceIte] at hprev
+          rw [hprev]
+          simp only [hd_lt_succ, ↓reduceIte]
+          have hge := countOwnerBelow_ge_elem owner d target k (by omega) hd_lt
+          omega
+        · have hd_not_succ : ¬ (d.val < k + 1) := by omega
+          simp only [hd_lt, ↓reduceIte] at hprev
+          rw [hprev]
+          simp only [hd_not_succ, ↓reduceIte]
+
+theorem owner_count_conservation (owner : Fin 256 → DescOwner) :
+    cpuOwnedCount owner + deviceOwnedCount owner = 256 :=
+  countOwnerBelow_sum owner 256 (Nat.le_refl 256)
+
+theorem owner_update_to_cpu_counts (owner : Fin 256 → DescOwner) (d : Fin 256)
+    (hdev : owner d = .device) :
+    cpuOwnedCount (updateOwner owner d .cpu) = cpuOwnedCount owner + 1 ∧
+    deviceOwnedCount (updateOwner owner d .cpu) + 1 = deviceOwnedCount owner := by
+  have h1 := countOwnerBelow_update_eq owner d .cpu .cpu 256 (Nat.le_refl 256)
+  have h2 := countOwnerBelow_update_eq owner d .cpu .device 256 (Nat.le_refl 256)
+  have hge := countOwnerBelow_ge_elem owner d .device 256 (Nat.le_refl 256) d.isLt
+  simp only [hdev, ↓reduceIte] at hge
+  have hdlt : d.val < 256 := d.isLt
+  simp only [cpuOwnedCount, deviceOwnedCount, hdlt, hdev, ↓reduceIte,
+    reduceCtorEq] at h1 h2 ⊢
+  omega
+
+theorem owner_update_to_device_counts (owner : Fin 256 → DescOwner) (d : Fin 256)
+    (hcpu : owner d = .cpu) :
+    deviceOwnedCount (updateOwner owner d .device) = deviceOwnedCount owner + 1 ∧
+    cpuOwnedCount (updateOwner owner d .device) + 1 = cpuOwnedCount owner := by
+  have h1 := countOwnerBelow_update_eq owner d .device .device 256 (Nat.le_refl 256)
+  have h2 := countOwnerBelow_update_eq owner d .device .cpu 256 (Nat.le_refl 256)
+  have hge := countOwnerBelow_ge_elem owner d .cpu 256 (Nat.le_refl 256) d.isLt
+  simp only [hcpu, ↓reduceIte] at hge
+  have hdlt : d.val < 256 := d.isLt
+  simp only [cpuOwnedCount, deviceOwnedCount, hdlt, hcpu, ↓reduceIte,
+    reduceCtorEq] at h1 h2 ⊢
+  omega
+
+/-! ## 2. Adversarial Volatile/DMA Memory Model & Observable Event Trace -/
+
+/-- Field selector within a VirtIO `struct virtq_used_elem { u32 id; u32 len; }`. -/
+inductive UsedField where
+  | id
+  | len
+  deriving DecidableEq, Repr
+
+/-- Observable hardware DMA/MMIO & barrier event trace emitted during x86_64 execution. -/
+inductive DmaEvent where
+  | readUsedIdx       (addr : BitVec 64) (val : BitVec 16)
+  | dmaAcquire        -- hardware `lfence` (`0F AE E8`)
+  | readUsedElem      (slot : Nat) (field : UsedField) (addr : BitVec 64) (val : BitVec 32)
+  | writeAvailRing    (slot : Nat) (addr : BitVec 64) (descId : BitVec 16)
+  | dmaReleaseBarrier -- hardware `sfence` (`0F AE F8`)
+  | writeAvailIdx     (addr : BitVec 64) (newIdx : BitVec 16)
+  | mmioNotify        (addr : BitVec 64) (queueIdx : BitVec 16)
+  deriving DecidableEq, Repr
+
+/-- Adversarial device oracle & DMA region configuration.
+Every read from `usedRingBase` draws from `devOracle dmaReadSeq` (a fresh adversarial memory
+snapshot per read event) rather than CPU RAM! -/
+structure DmaConfig where
+  usedRingBase   : Option (BitVec 64)
+  availRingBase  : Option (BitVec 64)
+  mmioNotifyAddr : Option (BitVec 64)
+  devOracle      : Nat → BitVec 64 → UInt8
+
+/-- Count how many times `used->idx` was read in trace `tr`. -/
+def countReadUsedIdx : List DmaEvent → Nat
+  | [] => 0
+  | .readUsedIdx _ _ :: rest => 1 + countReadUsedIdx rest
+  | _ :: rest => countReadUsedIdx rest
+
+/-- Count how many times `used->ring[slot].id` was read in trace `tr`. -/
+def countReadUsedId : List DmaEvent → Nat
+  | [] => 0
+  | .readUsedElem _ .id _ _ :: rest => 1 + countReadUsedId rest
+  | _ :: rest => countReadUsedId rest
+
+/-- Count how many times `used->ring[slot].len` was read in trace `tr`. -/
+def countReadUsedLen : List DmaEvent → Nat
+  | [] => 0
+  | .readUsedElem _ .len _ _ :: rest => 1 + countReadUsedLen rest
+  | _ :: rest => countReadUsedLen rest
+
+/-- Zero double-fetch invariant: `used.idx`, `used.ring[slot].id`, and `used.ring[slot].len` are
+each read AT MOST ONCE along the entire execution trace! -/
+def zeroDoubleFetch (tr : List DmaEvent) : Prop :=
+  countReadUsedIdx tr ≤ 1 ∧ countReadUsedId tr ≤ 1 ∧ countReadUsedLen tr ≤ 1
+
+/-- DMA acquire ordering: every `readUsedElem` occurs strictly after a `dmaAcquire` (`lfence`),
+which itself occurs strictly after `readUsedIdx`. -/
+def dmaAcquireOrdered (tr : List DmaEvent) : Prop :=
+  ∀ (k : Nat) (slot : Nat) (fld : UsedField) (addr : BitVec 64) (val : BitVec 32),
+    tr[k]? = some (DmaEvent.readUsedElem slot fld addr val) →
+    ∃ (i j : Nat) (aIdx : BitVec 64) (vIdx : BitVec 16),
+      i < j ∧ j < k ∧
+      tr[i]? = some (DmaEvent.readUsedIdx aIdx vIdx) ∧
+      tr[j]? = some DmaEvent.dmaAcquire
+
+/-- DMA release barrier ordering: `dmaReleaseBarrier` (`sfence`) occurs STRICTLY AFTER
+`writeAvailRing` and STRICTLY BEFORE `writeAvailIdx`! -/
+def dmaReleaseBarrierOrdered (tr : List DmaEvent) : Prop :=
+  ∃ (i j k : Nat) (slot : Nat) (aRing : BitVec 64) (dId : BitVec 16)
+    (aIdx : BitVec 64) (nIdx : BitVec 16),
+    i < j ∧ j < k ∧
+    tr[i]? = some (DmaEvent.writeAvailRing slot aRing dId) ∧
+    tr[j]? = some DmaEvent.dmaReleaseBarrier ∧
+    tr[k]? = some (DmaEvent.writeAvailIdx aIdx nIdx)
+
+/-- Full x86_64 + Adversarial DMA execution state. -/
+structure DmaState where
+  memSt          : MemState
+  dmaReadSeq     : Nat
+  traceRev       : List DmaEvent
+  redZoneClean   : Bool
+
+/-- Post-execution state returned upon clean `ret` (`0xC3`). -/
+structure DmaPostState where
+  abi        : MemAbiPostState
+  trace      : List DmaEvent
+  dmaReadSeq : Nat
+
+@[simp] def initDmaState (writable : List MemRange) (init : MemAbiInitState) : DmaState :=
+  { memSt := initMemStateFromAbi writable init,
+    dmaReadSeq := 0,
+    traceRev := [],
+    redZoneClean := true }
+
+/-- Check if effective address `ea` uses `%rsp` or lands in the 128-byte red zone `[rsp0-128, rsp0)`. -/
+@[simp] def isRedZoneAccess (st : DmaState) (ea : MemAddr) (addr : BitVec 64) (w : Nat) : Bool :=
+  (match ea.base with | some .rsp => true | _ => false) ||
+  (match ea.index with | some (.rsp, _) => true | _ => false) ||
+  inRangeSpanB addr w (st.memSt.rsp0 - 128#64, 128#64)
+
+/-- Check if a read of width `w` at `addr` targets device-writable `usedRingBase`. -/
+@[simp] def targetsUsedRing (cfg : DmaConfig) (addr : BitVec 64) (w : Nat) : Bool :=
+  match cfg.usedRingBase with
+  | none => false
+  | some ubase => inRangeSpanB addr w (ubase, USED_RING_BYTES)
+
+/-- Read 1 byte with authorization, red-zone check, and adversarial DMA oracle dispatch. -/
+def readMem8Dma (cfg : DmaConfig) (st : DmaState) (ea : MemAddr) : BitVec 8 × DmaState :=
+  let addr := evalMemAddr st.memSt ea
+  let rz := isRedZoneAccess st ea addr 1
+  let inCaller := canReadCaller st.memSt addr 1
+  let fault' := st.memSt.fault || !inCaller || rz
+  if targetsUsedRing cfg addr 1 then
+    let v := readU8Bv (cfg.devOracle st.dmaReadSeq) addr
+    (v, { st with
+          memSt := { st.memSt with fault := fault' },
+          dmaReadSeq := st.dmaReadSeq + 1,
+          redZoneClean := st.redZoneClean && !rz })
+  else
+    let v := readU8Bv st.memSt.mem addr
+    (v, { st with
+          memSt := { st.memSt with fault := fault' },
+          redZoneClean := st.redZoneClean && !rz })
+
+/-- Read 2 bytes (little-endian `u16`) with adversarial DMA oracle dispatch & `readUsedIdx` tracing. -/
+def readMem16Dma (cfg : DmaConfig) (st : DmaState) (ea : MemAddr) : BitVec 16 × DmaState :=
+  let addr := evalMemAddr st.memSt ea
+  let rz := isRedZoneAccess st ea addr 2
+  let inCaller := canReadCaller st.memSt addr 2
+  let fault' := st.memSt.fault || !inCaller || rz
+  match cfg.usedRingBase with
+  | some ubase =>
+      if inRangeSpanB addr 2 (ubase, USED_RING_BYTES) then
+        let evMem := cfg.devOracle st.dmaReadSeq
+        let v := readU16 evMem addr
+        let off := (addr - ubase).toNat
+        let tr' := if off == 2 then (.readUsedIdx addr v) :: st.traceRev else st.traceRev
+        (v, { memSt := { st.memSt with fault := fault' },
+              dmaReadSeq := st.dmaReadSeq + 1,
+              traceRev := tr',
+              redZoneClean := st.redZoneClean && !rz })
+      else
+        (readU16 st.memSt.mem addr,
+         { st with
+           memSt := { st.memSt with fault := fault' },
+           redZoneClean := st.redZoneClean && !rz })
+  | none =>
+      (readU16 st.memSt.mem addr,
+       { st with
+         memSt := { st.memSt with fault := fault' },
+         redZoneClean := st.redZoneClean && !rz })
+
+/-- Read 4 bytes (little-endian `u32`) with adversarial DMA oracle dispatch & `readUsedElem` tracing. -/
+def readMem32Dma (cfg : DmaConfig) (st : DmaState) (ea : MemAddr) : BitVec 32 × DmaState :=
+  let addr := evalMemAddr st.memSt ea
+  let rz := isRedZoneAccess st ea addr 4
+  let inCaller := canReadCaller st.memSt addr 4
+  let fault' := st.memSt.fault || !inCaller || rz
+  match cfg.usedRingBase with
+  | some ubase =>
+      if inRangeSpanB addr 4 (ubase, USED_RING_BYTES) then
+        let evMem := cfg.devOracle st.dmaReadSeq
+        let v := readU32 evMem addr
+        let off := (addr - ubase).toNat
+        let tr' :=
+          if 4 ≤ off && off < 2052 && (off - 4) % 8 == 0 then
+            (.readUsedElem ((off - 4) / 8) .id addr v) :: st.traceRev
+          else if 8 ≤ off && off < 2052 && (off - 8) % 8 == 0 then
+            (.readUsedElem ((off - 8) / 8) .len addr v) :: st.traceRev
+          else st.traceRev
+        (v, { memSt := { st.memSt with fault := fault' },
+              dmaReadSeq := st.dmaReadSeq + 1,
+              traceRev := tr',
+              redZoneClean := st.redZoneClean && !rz })
+      else
+        (readU32 st.memSt.mem addr,
+         { st with
+           memSt := { st.memSt with fault := fault' },
+           redZoneClean := st.redZoneClean && !rz })
+  | none =>
+      (readU32 st.memSt.mem addr,
+       { st with
+         memSt := { st.memSt with fault := fault' },
+         redZoneClean := st.redZoneClean && !rz })
+
+/-- Write 1 byte with fail-closed frame authorization & zero red-zone check. -/
+def writeMem8Dma (st : DmaState) (ea : MemAddr) (v : BitVec 8) : DmaState :=
+  let addr := evalMemAddr st.memSt ea
+  let rz := isRedZoneAccess st ea addr 1
+  let inCaller := inAnyRangeSpanB addr 1 st.memSt.writable && !rz
+  let mem' := writeU8BvCond inCaller st.memSt.mem addr v
+  { st with
+    memSt := { st.memSt with mem := mem', fault := st.memSt.fault || !inCaller },
+    redZoneClean := st.redZoneClean && !rz }
+
+/-- Write 2 bytes (little-endian `u16`) with frame authorization & observable `avail_ring`/MMIO tracing. -/
+def writeMem16Dma (cfg : DmaConfig) (st : DmaState) (ea : MemAddr) (v : BitVec 16) : DmaState :=
+  let addr := evalMemAddr st.memSt ea
+  let rz := isRedZoneAccess st ea addr 2
+  let inCaller := inAnyRangeSpanB addr 2 st.memSt.writable && !rz
+  let mem' := writeU16Cond inCaller st.memSt.mem addr v
+  let tr' :=
+    if !inCaller then st.traceRev
+    else
+      match cfg.availRingBase with
+      | some abase =>
+          if inRangeSpanB addr 2 (abase, AVAIL_RING_BYTES) then
+            let off := (addr - abase).toNat
+            if off == 2 then (.writeAvailIdx addr v) :: st.traceRev
+            else if 4 ≤ off && off < 516 && (off - 4) % 2 == 0 then
+              (.writeAvailRing ((off - 4) / 2) addr v) :: st.traceRev
+            else st.traceRev
+          else
+            match cfg.mmioNotifyAddr with
+            | some maddr => if addr == maddr then (.mmioNotify addr v) :: st.traceRev else st.traceRev
+            | none => st.traceRev
+      | none =>
+          match cfg.mmioNotifyAddr with
+          | some maddr => if addr == maddr then (.mmioNotify addr v) :: st.traceRev else st.traceRev
+          | none => st.traceRev
+  { st with
+    memSt := { st.memSt with mem := mem', fault := st.memSt.fault || !inCaller },
+    traceRev := tr',
+    redZoneClean := st.redZoneClean && !rz }
+
+/-- Write 8 bytes (little-endian `u64`) with frame authorization & zero red-zone check. -/
+def writeMem64Dma (st : DmaState) (ea : MemAddr) (v : BitVec 64) : DmaState :=
+  let addr := evalMemAddr st.memSt ea
+  let rz := isRedZoneAccess st ea addr 8
+  let inCaller := inAnyRangeSpanB addr 8 st.memSt.writable && !rz
+  let mem' := writeU64Cond inCaller st.memSt.mem addr v
+  { st with
+    memSt := { st.memSt with mem := mem', fault := st.memSt.fault || !inCaller },
+    redZoneClean := st.redZoneClean && !rz }
+
+/-! ## 3. Compact Byte-Level x86_64 VirtIO DMA Instruction Set, Decoder & Execution -/
+
+/-- Decoded x86_64 instruction set for standalone PIC VirtIO 1.0 split-ring hot-path code,
+including explicit hardware memory barriers `lfence` (`0F AE E8`) and `sfence` (`0F AE F8`). -/
+inductive VirtioDmaInstr where
+  | loadZx16  (dst : Reg) (ea : MemAddr)
+  | loadZx8   (dst : Reg) (ea : MemAddr)
+  | load32    (dst : Reg) (ea : MemAddr)
+  | store8Imm (ea : MemAddr) (imm : BitVec 8)
+  | store16   (ea : MemAddr) (src : Reg)
+  | store64   (ea : MemAddr) (src : Reg)
+  | mov32RR   (dst src : Reg)
+  | mov32Imm  (dst : Reg) (imm : BitVec 32)
+  | mov64Imm  (dst : Reg) (imm : BitVec 64)
+  | xor32RR   (dst src : Reg)
+  | and32Imm  (dst : Reg) (imm : BitVec 32)
+  | inc32R    (dst : Reg)
+  | cmp32RR   (lhs rhs : Reg)
+  | cmp64RR   (lhs rhs : Reg)
+  | cmp32Imm  (lhs : Reg) (imm : BitVec 32)
+  | cmp64Imm  (lhs : Reg) (imm : BitVec 64)
+  | test32RR  (lhs rhs : Reg)
+  | jcc       (cc : CondCode) (targetPc : Nat)
+  | lfence
+  | sfence
+  | nop
+  | ret
+  deriving DecidableEq, Repr
+
+structure DecodedVirtioInstr where
+  offset : Nat
+  nextPc : Nat
+  instr  : VirtioDmaInstr
+  deriving DecidableEq, Repr
+
+/-- Fail-closed raw x86_64 machine-byte decoder for VirtIO DMA hot-path instructions.
+Rejects unknown opcodes, RIP-relative addressing, truncated immediates, and out-of-range branches. -/
+def decodeVirtioDmaInstrAt (pc totalLen : Nat) (bs : List UInt8) :
+    Option (DecodedVirtioInstr × List UInt8) :=
+  match bs with
+  | [] => none
+  | b0 :: rest0 =>
+      let b0n := b0.toNat
+      if b0n == 0xC3 then
+        some (⟨pc, pc + 1, .ret⟩, rest0)
+      else if b0n == 0x90 then
+        some (⟨pc, pc + 1, .nop⟩, rest0)
+      else if b0n / 16 == 7 then
+        match condCodeOfNat (b0n - 0x70), rest0 with
+        | some cc, relB :: rest1 =>
+            match addRel8 (pc + 2) relB.toNat totalLen with
+            | some tgt => some (⟨pc, pc + 2, .jcc cc tgt⟩, rest1)
+            | none => none
+        | _, _ => none
+      else
+        let has66 := b0n == 0x66
+        let after66 := if has66 then rest0 else b0 :: rest0
+        let pfx66Len := if has66 then 1 else 0
+        match after66 with
+        | [] => none
+        | b1 :: rest1 =>
+            let b1n := b1.toNat
+            let isRex := b1n / 16 == 4
+            let rexW  := isRex && ((b1n / 8) % 2 == 1)
+            let rexR  := isRex && ((b1n / 4) % 2 == 1)
+            let rexX  := isRex && ((b1n / 2) % 2 == 1)
+            let rexB  := isRex && (b1n % 2 == 1)
+            let pfxLen := pfx66Len + (if isRex then 1 else 0)
+            let body := if isRex then rest1 else b1 :: rest1
+            let mkReg (rb : Bool) (c3 : Nat) : Reg := regOfNat ((if rb then 8 else 0) + c3)
+            match body with
+            | opB :: afterOp =>
+                match opB.toNat with
+                | 0x0F =>
+                    if has66 then none
+                    else
+                      match afterOp with
+                      | 0xAE :: 0xE8 :: rest2 =>
+                          if isRex then none
+                          else some (⟨pc, pc + 3, .lfence⟩, rest2)
+                      | 0xAE :: 0xF8 :: rest2 =>
+                          if isRex then none
+                          else some (⟨pc, pc + 3, .sfence⟩, rest2)
+                      | 0xB6 :: afterOp2 =>
+                          match decodeModRM rexX rexB afterOp2 with
+                          | some (reg3, .inr ea, m, r) =>
+                              some (⟨pc, pc + pfxLen + 2 + m, .loadZx8 (mkReg rexR reg3) ea⟩, r)
+                          | _ => none
+                      | 0xB7 :: afterOp2 =>
+                          match decodeModRM rexX rexB afterOp2 with
+                          | some (reg3, .inr ea, m, r) =>
+                              some (⟨pc, pc + pfxLen + 2 + m, .loadZx16 (mkReg rexR reg3) ea⟩, r)
+                          | _ => none
+                      | _ => none
+                | 0x89 =>
+                    match decodeModRM rexX rexB afterOp with
+                    | some (reg3, .inl rm3, m, r) =>
+                        if has66 || rexW then none
+                        else some (⟨pc, pc + pfxLen + 1 + m,
+                          .mov32RR (mkReg rexB rm3) (mkReg rexR reg3)⟩, r)
+                    | some (reg3, .inr ea, m, r) =>
+                        if has66 && !rexW then
+                          some (⟨pc, pc + pfxLen + 1 + m, .store16 ea (mkReg rexR reg3)⟩, r)
+                        else if !has66 && rexW then
+                          some (⟨pc, pc + pfxLen + 1 + m, .store64 ea (mkReg rexR reg3)⟩, r)
+                        else none
+                    | none => none
+                | 0x8B =>
+                    if has66 || rexW then none
+                    else
+                      match decodeModRM rexX rexB afterOp with
+                      | some (reg3, .inr ea, m, r) =>
+                          some (⟨pc, pc + pfxLen + 1 + m, .load32 (mkReg rexR reg3) ea⟩, r)
+                      | _ => none
+                | 0xC6 =>
+                    if has66 then none
+                    else
+                      match decodeModRM rexX rexB afterOp with
+                      | some (0, .inr ea, m, immB :: r) =>
+                          some (⟨pc, pc + pfxLen + 2 + m, .store8Imm ea immB.toBitVec⟩, r)
+                      | _ => none
+                | 0xC7 =>
+                    if has66 || !rexW then none
+                    else
+                      match decodeModRM rexX rexB afterOp with
+                      | some (0, .inl rm3, m, afterM) =>
+                          match readU32Imm afterM with
+                          | some (u32, r) =>
+                              some (⟨pc, pc + pfxLen + 5 + m,
+                                .mov64Imm (mkReg rexB rm3) (signExt32To64 u32)⟩, r)
+                          | none => none
+                      | _ => none
+                | 0xB8 =>
+                    if has66 || rexW then none
+                    else
+                      match readU32Imm afterOp with
+                      | some (u32, r) =>
+                          some (⟨pc, pc + pfxLen + 5,
+                            .mov32Imm (mkReg rexB 0) (BitVec.ofNat 32 u32)⟩, r)
+                      | none => none
+                | 0x31 =>
+                    if has66 || rexW then none
+                    else
+                      match decodeModRM rexX rexB afterOp with
+                      | some (reg3, .inl rm3, m, r) =>
+                          some (⟨pc, pc + pfxLen + 1 + m,
+                            .xor32RR (mkReg rexB rm3) (mkReg rexR reg3)⟩, r)
+                      | _ => none
+                | 0x39 =>
+                    if has66 then none
+                    else
+                      match decodeModRM rexX rexB afterOp with
+                      | some (reg3, .inl rm3, m, r) =>
+                          let ins :=
+                            if rexW then .cmp64RR (mkReg rexB rm3) (mkReg rexR reg3)
+                            else .cmp32RR (mkReg rexB rm3) (mkReg rexR reg3)
+                          some (⟨pc, pc + pfxLen + 1 + m, ins⟩, r)
+                      | _ => none
+                | 0x85 =>
+                    if has66 || rexW then none
+                    else
+                      match decodeModRM rexX rexB afterOp with
+                      | some (reg3, .inl rm3, m, r) =>
+                          some (⟨pc, pc + pfxLen + 1 + m,
+                            .test32RR (mkReg rexB rm3) (mkReg rexR reg3)⟩, r)
+                      | _ => none
+                | 0x81 =>
+                    if has66 then none
+                    else
+                      match decodeModRM rexX rexB afterOp with
+                      | some (4, .inl rm3, m, afterM) =>
+                          if rexW then none
+                          else
+                            match readU32Imm afterM with
+                            | some (u32, r) =>
+                                some (⟨pc, pc + pfxLen + 5 + m,
+                                  .and32Imm (mkReg rexB rm3) (BitVec.ofNat 32 u32)⟩, r)
+                            | none => none
+                      | some (7, .inl rm3, m, afterM) =>
+                          match readU32Imm afterM with
+                          | some (u32, r) =>
+                              let ins :=
+                                if rexW then .cmp64Imm (mkReg rexB rm3) (signExt32To64 u32)
+                                else .cmp32Imm (mkReg rexB rm3) (BitVec.ofNat 32 u32)
+                              some (⟨pc, pc + pfxLen + 5 + m, ins⟩, r)
+                          | none => none
+                      | _ => none
+                | 0x83 =>
+                    if has66 || rexW then none
+                    else
+                      match decodeModRM rexX rexB afterOp with
+                      | some (7, .inl rm3, m, immB :: r) =>
+                          let imm32 := BitVec.extractLsb' 0 32 (signExt8To64 immB.toNat)
+                          some (⟨pc, pc + pfxLen + 2 + m, .cmp32Imm (mkReg rexB rm3) imm32⟩, r)
+                      | _ => none
+                | 0xFF =>
+                    if has66 || rexW then none
+                    else
+                      match decodeModRM rexX rexB afterOp with
+                      | some (0, .inl rm3, m, r) =>
+                          some (⟨pc, pc + pfxLen + 1 + m, .inc32R (mkReg rexB rm3)⟩, r)
+                      | _ => none
+                | _ => none
+            | [] => none
+
+/-- Fuel-based total program decoder over raw x86_64 machine bytes. -/
+def decodeVirtioDmaLoop : Nat → Nat → Nat → List UInt8 → Option (List DecodedVirtioInstr)
+  | _, _, _, [] => some []
+  | 0, _, _, _ :: _ => none
+  | f + 1, pc, totalLen, b :: bs =>
+      match decodeVirtioDmaInstrAt pc totalLen (b :: bs) with
+      | none => none
+      | some (di, rest) =>
+          match decodeVirtioDmaLoop f di.nextPc totalLen rest with
+          | none => none
+          | some tail => some (di :: tail)
+
+def decodeVirtioDmaProgram (bytes : List UInt8) : Option (List DecodedVirtioInstr) :=
+  decodeVirtioDmaLoop bytes.length 0 bytes.length bytes
+
+@[simp] def findVirtioInstr : List DecodedVirtioInstr → Nat → Option DecodedVirtioInstr
+  | [], _ => none
+  | d :: rest, pc => if d.offset == pc then some d else findVirtioInstr rest pc
+
+/-- Execute a single non-branch, non-ret instruction under the adversarial DMA memory model. -/
+@[simp] def execVirtioDmaInstr (cfg : DmaConfig) (st : DmaState) : VirtioDmaInstr → Option DmaState
+  | .loadZx16 dst ea =>
+      let (v, st1) := readMem16Dma cfg st ea
+      some { st1 with memSt := setReg64 st1.memSt dst (BitVec.zeroExtend 64 v) }
+  | .loadZx8 dst ea =>
+      let (v, st1) := readMem8Dma cfg st ea
+      some { st1 with memSt := setReg64 st1.memSt dst (BitVec.zeroExtend 64 v) }
+  | .load32 dst ea =>
+      let (v, st1) := readMem32Dma cfg st ea
+      some { st1 with memSt := setReg32 st1.memSt dst v }
+  | .store8Imm ea imm =>
+      some (writeMem8Dma st ea imm)
+  | .store16 ea src =>
+      some (writeMem16Dma cfg st ea (getReg16 st.memSt src))
+  | .store64 ea src =>
+      some (writeMem64Dma st ea (getReg64 st.memSt src))
+  | .mov32RR dst src =>
+      some { st with memSt := setReg32 st.memSt dst (getReg32 st.memSt src) }
+  | .mov32Imm dst imm =>
+      some { st with memSt := setReg32 st.memSt dst imm }
+  | .mov64Imm dst imm =>
+      some { st with memSt := setReg64 st.memSt dst imm }
+  | .xor32RR dst src =>
+      let r := getReg32 st.memSt dst ^^^ getReg32 st.memSt src
+      some { st with memSt := { setReg32 st.memSt dst r with flags := logicFlags r } }
+  | .and32Imm dst imm =>
+      let r := getReg32 st.memSt dst &&& imm
+      some { st with memSt := { setReg32 st.memSt dst r with flags := logicFlags r } }
+  | .inc32R dst =>
+      let a := getReg32 st.memSt dst
+      let fl := addFlags a 1#32
+      some { st with memSt := { setReg32 st.memSt dst (a + 1#32) with
+                                flags := { fl with cf := st.memSt.flags.cf } } }
+  | .cmp32RR lhs rhs =>
+      some { st with memSt := { st.memSt with
+                                flags := subFlags (getReg32 st.memSt lhs) (getReg32 st.memSt rhs) } }
+  | .cmp64RR lhs rhs =>
+      some { st with memSt := { st.memSt with
+                                flags := subFlags (getReg64 st.memSt lhs) (getReg64 st.memSt rhs) } }
+  | .cmp32Imm lhs imm =>
+      some { st with memSt := { st.memSt with flags := subFlags (getReg32 st.memSt lhs) imm } }
+  | .cmp64Imm lhs imm =>
+      some { st with memSt := { st.memSt with flags := subFlags (getReg64 st.memSt lhs) imm } }
+  | .test32RR lhs rhs =>
+      some { st with memSt := { st.memSt with
+                                flags := logicFlags (getReg32 st.memSt lhs &&& getReg32 st.memSt rhs) } }
+  | .lfence =>
+      some { st with traceRev := .dmaAcquire :: st.traceRev }
+  | .sfence =>
+      some { st with traceRev := .dmaReleaseBarrier :: st.traceRev }
+  | .nop => some st
+  | .jcc _ _ => none
+  | .ret => none
+
+/-- Fuel-bounded execution loop (strictly fail-closed on fault, red-zone access, stack imbalance,
+poison flag read, invalid PC, or fuel exhaustion). -/
+def execVirtioDmaLoop (cfg : DmaConfig) :
+    Nat → List DecodedVirtioInstr → Nat → BitVec 64 → DmaState → Option DmaPostState
+  | 0, _, _, _, _ => none
+  | fuel + 1, prog, pc, retAddr, st =>
+      match findVirtioInstr prog pc with
+      | none => none
+      | some d =>
+          match d.instr with
+          | .ret =>
+              if !st.memSt.rspDirty && st.memSt.stack.isEmpty && st.memSt.stackAlloc == 0 &&
+                 !st.memSt.fault && st.redZoneClean then
+                some {
+                  abi := {
+                    rax := st.memSt.rax, rbx := st.memSt.rbx, rbp := st.memSt.rbp,
+                    r12 := st.memSt.r12, r13 := st.memSt.r13,
+                    r14 := st.memSt.r14, r15 := st.memSt.r15,
+                    rsp := st.memSt.rsp + 8#64, retPc := retAddr,
+                    flags := st.memSt.flags, mem := st.memSt.mem
+                  },
+                  trace := st.traceRev.reverse,
+                  dmaReadSeq := st.dmaReadSeq
+                }
+              else none
+          | .jcc cc targetPc =>
+              match evalCond cc st.memSt.flags with
+              | none => none
+              | some taken =>
+                  execVirtioDmaLoop cfg fuel prog (if taken then targetPc else d.nextPc) retAddr st
+          | ins =>
+              match execVirtioDmaInstr cfg st ins with
+              | none => none
+              | some st' => execVirtioDmaLoop cfg fuel prog d.nextPc retAddr st'
+
+/-- Top-level fail-closed System V AMD64 + Adversarial DMA execution semantics. -/
+def execVirtioDmaAbi (cfg : DmaConfig) (bytes : List UInt8) (writable : List MemRange)
+    (fuel : Nat) (init : MemAbiInitState) : Option DmaPostState :=
+  match decodeVirtioDmaProgram bytes with
+  | none => none
+  | some prog => execVirtioDmaLoop cfg fuel prog 0 init.retAddr (initDmaState writable init)
+
+/-! ### Universal Caller-Memory Frame Preservation Meta-Theorem -/
+
+private theorem setReg64_mem_eq (st : MemState) (r : Reg) (v : BitVec 64) :
+    (setReg64 st r v).mem = st.mem := by
+  cases r <;> rfl
+
+private theorem setReg64_writable_eq (st : MemState) (r : Reg) (v : BitVec 64) :
+    (setReg64 st r v).writable = st.writable := by
+  cases r <;> rfl
+
+private theorem inRangeSpanB_byte_in_range {addr : BitVec 64} {w k : Nat} {r : MemRange}
+    (hwLt : w < 2 ^ 64) (hk : k < w) (hsp : inRangeSpanB addr w r = true) :
+    inRangeSpanB (addr + BitVec.ofNat 64 k) 1 r = true := by
+  simp only [inRangeSpanB, Bool.and_eq_true, BitVec.ule, decide_eq_true_eq] at hsp ⊢
+  have hwNat : (BitVec.ofNat 64 w).toNat = w := by
+    simp only [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt hwLt
+  have hkNat : (BitVec.ofNat 64 k).toNat = k := by
+    simp only [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+  have h1Nat : (1#64 : BitVec 64).toNat = 1 := rfl
+  have hleW : BitVec.ofNat 64 w ≤ r.2 := hsp.1
+  have hwLeR : w ≤ r.2.toNat := by rw [← hwNat]; exact hsp.1
+  have hle1 : (1#64 : BitVec 64) ≤ r.2 := by
+    show (1#64 : BitVec 64).toNat ≤ r.2.toNat; omega
+  have hsubW : (r.2 - BitVec.ofNat 64 w).toNat = r.2.toNat - w := by
+    rw [BitVec.toNat_sub_of_le hleW, hwNat]
+  have hsub1 : (r.2 - 1#64).toNat = r.2.toNat - 1 := by
+    rw [BitVec.toNat_sub_of_le hle1, h1Nat]
+  have hre : (addr + BitVec.ofNat 64 k) - r.1 = (addr - r.1) + BitVec.ofNat 64 k := by
+    bv_omega
+  have hr2 : r.2.toNat < 2 ^ 64 := r.2.isLt
+  rw [hsubW] at hsp
+  refine ⟨hle1, ?_⟩
+  rw [hre, hsub1, BitVec.toNat_add, hkNat]
+  have hnoOv : (addr - r.1).toNat + k < 2 ^ 64 := by omega
+  rw [Nat.mod_eq_of_lt hnoOv]
+  omega
+
+private theorem inAnyRangeSpanB_byte_in_ranges {addr : BitVec 64} {w k : Nat} {ranges : List MemRange}
+    (hwLt : w < 2 ^ 64) (hk : k < w) (h : inAnyRangeSpanB addr w ranges = true) :
+    inAnyRangeSpanB (addr + BitVec.ofNat 64 k) 1 ranges = true := by
+  induction ranges with
+  | nil => simp [inAnyRangeSpanB] at h
+  | cons r rs ih =>
+      simp only [inAnyRangeSpanB, Bool.or_eq_true] at h ⊢
+      rcases h with h1 | h2
+      · exact Or.inl (inRangeSpanB_byte_in_range hwLt hk h1)
+      · exact Or.inr (ih h2)
+
+private theorem writeU8BvCond_preserves_frame (ok : Bool) (m : Mem) (addr : BitVec 64)
+    (v : BitVec 8) (ranges : List MemRange)
+    (hok : ok = true → inAnyRangeSpanB addr 1 ranges = true) :
+    memFramePreserved m (writeU8BvCond ok m addr v) ranges := by
+  intro a hout
+  simp only [writeU8BvCond, writeU8Cond]
+  cases hokb : ok
+  · rfl
+  · by_cases ha : a = addr
+    · subst ha
+      rcases inAnyRangeSpanB_exists (hok hokb) with ⟨r, hr, hsp⟩
+      have hin : inRange a r := by
+        simp only [inRangeSpanB, Bool.and_eq_true, BitVec.ule, decide_eq_true_eq] at hsp
+        simp only [inRange, inRangeB, BitVec.ult, decide_eq_true_eq]
+        have hle1 : (1#64 : BitVec 64) ≤ r.2 := hsp.1
+        have hsub1 : (r.2 - 1#64).toNat = r.2.toNat - 1 := by
+          rw [BitVec.toNat_sub_of_le hle1]; rfl
+        have h1 : (1#64 : BitVec 64).toNat = 1 := rfl
+        rw [hsub1] at hsp
+        omega
+      exact absurd hin (hout r hr)
+    · have hbeq : (a == addr) = false := beq_false_of_ne ha
+      simp [hbeq]
+
+private theorem writeU16Cond_preserves_frame (ok : Bool) (m : Mem) (addr : BitVec 64)
+    (v : BitVec 16) (ranges : List MemRange)
+    (hok : ok = true → inAnyRangeSpanB addr 2 ranges = true) :
+    memFramePreserved m (writeU16Cond ok m addr v) ranges := by
+  unfold writeU16Cond
+  apply memFramePreserved_trans
+  · apply writeU8BvCond_preserves_frame ok m addr (BitVec.extractLsb' 0 8 v) ranges
+    intro ht
+    have hb := inAnyRangeSpanB_byte_in_ranges (w := 2) (k := 0) (by omega) (by omega) (hok ht)
+    simpa using hb
+  · exact writeU8BvCond_preserves_frame ok _ (addr + 1#64) (BitVec.extractLsb' 8 8 v) ranges
+      (fun ht => inAnyRangeSpanB_byte_in_ranges (w := 2) (k := 1) (by omega) (by omega) (hok ht))
+
+private theorem writeU64Cond_preserves_frame (ok : Bool) (m : Mem) (addr : BitVec 64)
+    (v : BitVec 64) (ranges : List MemRange)
+    (hok : ok = true → inAnyRangeSpanB addr 8 ranges = true) :
+    memFramePreserved m (writeU64Cond ok m addr v) ranges := by
+  unfold writeU64Cond
+  apply memFramePreserved_trans
+  · apply writeU8BvCond_preserves_frame ok m addr (BitVec.extractLsb' 0 8 v) ranges
+    intro ht
+    have hb := inAnyRangeSpanB_byte_in_ranges (w := 8) (k := 0) (by omega) (by omega) (hok ht)
+    simpa using hb
+  apply memFramePreserved_trans
+  · exact writeU8BvCond_preserves_frame ok _ (addr + 1#64) (BitVec.extractLsb' 8 8 v) ranges
+      (fun ht => inAnyRangeSpanB_byte_in_ranges (w := 8) (k := 1) (by omega) (by omega) (hok ht))
+  apply memFramePreserved_trans
+  · exact writeU8BvCond_preserves_frame ok _ (addr + 2#64) (BitVec.extractLsb' 16 8 v) ranges
+      (fun ht => inAnyRangeSpanB_byte_in_ranges (w := 8) (k := 2) (by omega) (by omega) (hok ht))
+  apply memFramePreserved_trans
+  · exact writeU8BvCond_preserves_frame ok _ (addr + 3#64) (BitVec.extractLsb' 24 8 v) ranges
+      (fun ht => inAnyRangeSpanB_byte_in_ranges (w := 8) (k := 3) (by omega) (by omega) (hok ht))
+  apply memFramePreserved_trans
+  · exact writeU8BvCond_preserves_frame ok _ (addr + 4#64) (BitVec.extractLsb' 32 8 v) ranges
+      (fun ht => inAnyRangeSpanB_byte_in_ranges (w := 8) (k := 4) (by omega) (by omega) (hok ht))
+  apply memFramePreserved_trans
+  · exact writeU8BvCond_preserves_frame ok _ (addr + 5#64) (BitVec.extractLsb' 40 8 v) ranges
+      (fun ht => inAnyRangeSpanB_byte_in_ranges (w := 8) (k := 5) (by omega) (by omega) (hok ht))
+  apply memFramePreserved_trans
+  · exact writeU8BvCond_preserves_frame ok _ (addr + 6#64) (BitVec.extractLsb' 48 8 v) ranges
+      (fun ht => inAnyRangeSpanB_byte_in_ranges (w := 8) (k := 6) (by omega) (by omega) (hok ht))
+  exact writeU8BvCond_preserves_frame ok _ (addr + 7#64) (BitVec.extractLsb' 56 8 v) ranges
+    (fun ht => inAnyRangeSpanB_byte_in_ranges (w := 8) (k := 7) (by omega) (by omega) (hok ht))
+
+theorem execVirtioDmaInstr_preserves_frame {cfg : DmaConfig} {st st' : DmaState}
+    {ins : VirtioDmaInstr} (h : execVirtioDmaInstr cfg st ins = some st') :
+    memFramePreserved st.memSt.mem st'.memSt.mem st.memSt.writable ∧
+    st'.memSt.writable = st.memSt.writable := by
+  cases ins with
+  | loadZx16 dst ea =>
+      simp only [execVirtioDmaInstr, Option.some.injEq] at h; subst h
+      unfold readMem16Dma
+      cases cfg.usedRingBase with
+      | none =>
+          dsimp only
+          rw [setReg64_mem_eq, setReg64_writable_eq]
+          exact ⟨memFramePreserved_refl _ _, rfl⟩
+      | some u =>
+          dsimp only
+          split <;> (dsimp only; rw [setReg64_mem_eq, setReg64_writable_eq]; exact ⟨memFramePreserved_refl _ _, rfl⟩)
+  | loadZx8 dst ea =>
+      simp only [execVirtioDmaInstr, Option.some.injEq] at h; subst h
+      unfold readMem8Dma
+      dsimp only
+      split <;> (dsimp only; rw [setReg64_mem_eq, setReg64_writable_eq]; exact ⟨memFramePreserved_refl _ _, rfl⟩)
+  | load32 dst ea =>
+      simp only [execVirtioDmaInstr, Option.some.injEq] at h; subst h
+      unfold readMem32Dma
+      cases cfg.usedRingBase with
+      | none =>
+          dsimp only [setReg32]
+          rw [setReg64_mem_eq, setReg64_writable_eq]
+          exact ⟨memFramePreserved_refl _ _, rfl⟩
+      | some u =>
+          dsimp only
+          split <;> (dsimp only [setReg32]; rw [setReg64_mem_eq, setReg64_writable_eq]; exact ⟨memFramePreserved_refl _ _, rfl⟩)
+  | store8Imm ea imm =>
+      simp only [execVirtioDmaInstr, Option.some.injEq] at h; subst h
+      refine ⟨?_, rfl⟩
+      apply writeU8BvCond_preserves_frame
+      intro hok; simp only [Bool.and_eq_true] at hok; exact hok.1
+  | store16 ea src =>
+      simp only [execVirtioDmaInstr, Option.some.injEq] at h; subst h
+      refine ⟨?_, rfl⟩
+      apply writeU16Cond_preserves_frame
+      intro hok; simp only [Bool.and_eq_true] at hok; exact hok.1
+  | store64 ea src =>
+      simp only [execVirtioDmaInstr, Option.some.injEq] at h; subst h
+      refine ⟨?_, rfl⟩
+      apply writeU64Cond_preserves_frame
+      intro hok; simp only [Bool.and_eq_true] at hok; exact hok.1
+  | mov32RR dst _ | mov32Imm dst _ | xor32RR dst _ | and32Imm dst _ | inc32R dst =>
+      simp only [execVirtioDmaInstr, Option.some.injEq] at h; subst h
+      dsimp only [setReg32]
+      rw [setReg64_mem_eq, setReg64_writable_eq]
+      exact ⟨memFramePreserved_refl _ _, rfl⟩
+  | mov64Imm dst _ =>
+      simp only [execVirtioDmaInstr, Option.some.injEq] at h; subst h
+      dsimp only
+      rw [setReg64_mem_eq, setReg64_writable_eq]
+      exact ⟨memFramePreserved_refl _ _, rfl⟩
+  | cmp32RR _ _ | cmp64RR _ _ | cmp32Imm _ _ | cmp64Imm _ _ | test32RR _ _
+  | lfence | sfence | nop =>
+      simp only [execVirtioDmaInstr, Option.some.injEq] at h; subst h
+      exact ⟨memFramePreserved_refl _ _, rfl⟩
+  | jcc _ _ | ret => simp [execVirtioDmaInstr] at h
+
+/-- Universal caller-memory frame preservation theorem: EVERY successful DMA execution leaves
+every byte outside `writable` untouched! -/
+theorem execVirtioDmaLoop_frame_preserved {cfg : DmaConfig} {fuel : Nat}
+    {prog : List DecodedVirtioInstr} {pc : Nat} {retAddr : BitVec 64}
+    {st : DmaState} {post : DmaPostState}
+    (h : execVirtioDmaLoop cfg fuel prog pc retAddr st = some post) :
+    memFramePreserved st.memSt.mem post.abi.mem st.memSt.writable := by
+  induction fuel generalizing pc st with
+  | zero => simp [execVirtioDmaLoop] at h
+  | succ f ih =>
+      simp only [execVirtioDmaLoop] at h
+      cases hf : findVirtioInstr prog pc with
+      | none => rw [hf] at h; cases h
+      | some d =>
+          rw [hf] at h; dsimp only at h
+          cases hins : d.instr with
+          | ret =>
+              rw [hins] at h; dsimp only at h
+              split at h
+              · injection h with h'; subst h'; exact memFramePreserved_refl _ _
+              · cases h
+          | jcc cc tgt =>
+              rw [hins] at h; dsimp only at h
+              cases hc : evalCond cc st.memSt.flags with
+              | none => rw [hc] at h; cases h
+              | some b => rw [hc] at h; dsimp only at h; exact ih h
+          | loadZx16 _ _ | loadZx8 _ _ | load32 _ _ | store8Imm _ _ | store16 _ _ | store64 _ _
+          | mov32RR _ _ | mov32Imm _ _ | mov64Imm _ _ | xor32RR _ _ | and32Imm _ _ | inc32R _
+          | cmp32RR _ _ | cmp64RR _ _ | cmp32Imm _ _ | cmp64Imm _ _ | test32RR _ _
+          | lfence | sfence | nop =>
+              simp only [hins] at h
+              cases hstep : execVirtioDmaInstr cfg st _ with
+              | none => rw [hstep] at h; cases h
+              | some st' =>
+                  rw [hstep] at h; dsimp only at h
+                  have ⟨hfr, hwr⟩ := execVirtioDmaInstr_preserves_frame hstep
+                  have hrest := ih h
+                  rw [hwr] at hrest
+                  exact memFramePreserved_trans hfr hrest
+
+theorem execVirtioDmaAbi_frame_preserved {cfg : DmaConfig} {bytes : List UInt8}
+    {writable : List MemRange} {fuel : Nat} {init : MemAbiInitState} {post : DmaPostState}
+    (h : execVirtioDmaAbi cfg bytes writable fuel init = some post) :
+    memFramePreserved init.mem0 post.abi.mem writable := by
+  unfold execVirtioDmaAbi at h
+  cases hd : decodeVirtioDmaProgram bytes with
+  | none => simp only [hd] at h; cases h
+  | some prog =>
+      simp only [hd] at h
+      exact execVirtioDmaLoop_frame_preserved h
+
+/-! ### Clean Single-Step Reduction Lemmas (O(1) Proof Term Size for `nanoda_bin`) -/
+
+private theorem step_loadZx16 {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {dst : Reg} {ea : MemAddr}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .loadZx16 dst ea⟩) :
+    let p := readMem16Dma cfg st ea
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { p.2 with memSt := setReg64 p.2.memSt dst (BitVec.zeroExtend 64 p.1) } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_loadZx8 {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {dst : Reg} {ea : MemAddr}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .loadZx8 dst ea⟩) :
+    let p := readMem8Dma cfg st ea
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { p.2 with memSt := setReg64 p.2.memSt dst (BitVec.zeroExtend 64 p.1) } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_load32 {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {dst : Reg} {ea : MemAddr}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .load32 dst ea⟩) :
+    let p := readMem32Dma cfg st ea
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { p.2 with memSt := setReg32 p.2.memSt dst p.1 } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_store8Imm {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {ea : MemAddr} {imm : BitVec 8}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .store8Imm ea imm⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr (writeMem8Dma st ea imm) := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_store16 {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {ea : MemAddr} {src : Reg}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .store16 ea src⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        (writeMem16Dma cfg st ea (getReg16 st.memSt src)) := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_store64 {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {ea : MemAddr} {src : Reg}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .store64 ea src⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        (writeMem64Dma st ea (getReg64 st.memSt src)) := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_mov32RR {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {dst src : Reg}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .mov32RR dst src⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { st with memSt := setReg32 st.memSt dst (getReg32 st.memSt src) } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_mov32Imm {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {dst : Reg} {imm : BitVec 32}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .mov32Imm dst imm⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { st with memSt := setReg32 st.memSt dst imm } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_mov64Imm {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {dst : Reg} {imm : BitVec 64}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .mov64Imm dst imm⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { st with memSt := setReg64 st.memSt dst imm } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_xor32RR {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {dst src : Reg}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .xor32RR dst src⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { st with memSt := { setReg32 st.memSt dst (getReg32 st.memSt dst ^^^ getReg32 st.memSt src) with
+                             flags := logicFlags (getReg32 st.memSt dst ^^^ getReg32 st.memSt src) } } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_and32Imm {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {dst : Reg} {imm : BitVec 32}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .and32Imm dst imm⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { st with memSt := { setReg32 st.memSt dst (getReg32 st.memSt dst &&& imm) with
+                             flags := logicFlags (getReg32 st.memSt dst &&& imm) } } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_inc32R {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {dst : Reg}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .inc32R dst⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { st with memSt := { setReg32 st.memSt dst (getReg32 st.memSt dst + 1#32) with
+                             flags := { addFlags (getReg32 st.memSt dst) 1#32 with
+                                        cf := st.memSt.flags.cf } } } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_cmp32RR {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {lhs rhs : Reg}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .cmp32RR lhs rhs⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { st with memSt := { st.memSt with
+                             flags := subFlags (getReg32 st.memSt lhs) (getReg32 st.memSt rhs) } } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_cmp64RR {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {lhs rhs : Reg}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .cmp64RR lhs rhs⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { st with memSt := { st.memSt with
+                             flags := subFlags (getReg64 st.memSt lhs) (getReg64 st.memSt rhs) } } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_cmp32Imm {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {lhs : Reg} {imm : BitVec 32}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .cmp32Imm lhs imm⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { st with memSt := { st.memSt with flags := subFlags (getReg32 st.memSt lhs) imm } } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_cmp64Imm {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {lhs : Reg} {imm : BitVec 64}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .cmp64Imm lhs imm⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { st with memSt := { st.memSt with flags := subFlags (getReg64 st.memSt lhs) imm } } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_test32RR {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {lhs rhs : Reg}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .test32RR lhs rhs⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { st with memSt := { st.memSt with
+                             flags := logicFlags (getReg32 st.memSt lhs &&& getReg32 st.memSt rhs) } } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_lfence {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .lfence⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { st with traceRev := .dmaAcquire :: st.traceRev } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_sfence {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .sfence⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr
+        { st with traceRev := .dmaReleaseBarrier :: st.traceRev } := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_nop {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .nop⟩) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog nextPc retAddr st := by
+  simp only [execVirtioDmaLoop, hf, execVirtioDmaInstr]
+
+private theorem step_jcc {cfg : DmaConfig} {fuel pc nextPc targetPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    {cc : CondCode} {taken : Bool}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .jcc cc targetPc⟩)
+    (hc : evalCond cc st.memSt.flags = some taken) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      execVirtioDmaLoop cfg fuel prog (if taken then targetPc else nextPc) retAddr st := by
+  simp only [execVirtioDmaLoop, hf, hc]
+
+private theorem step_ret_ok {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .ret⟩)
+    (hd : st.memSt.rspDirty = false) (hs : st.memSt.stack = [])
+    (ha : st.memSt.stackAlloc = 0) (hfl : st.memSt.fault = false)
+    (hrz : st.redZoneClean = true) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st =
+      some {
+        abi := {
+          rax := st.memSt.rax, rbx := st.memSt.rbx, rbp := st.memSt.rbp,
+          r12 := st.memSt.r12, r13 := st.memSt.r13,
+          r14 := st.memSt.r14, r15 := st.memSt.r15,
+          rsp := st.memSt.rsp + 8#64, retPc := retAddr,
+          flags := st.memSt.flags, mem := st.memSt.mem
+        },
+        trace := st.traceRev.reverse,
+        dmaReadSeq := st.dmaReadSeq
+      } := by
+  simp only [execVirtioDmaLoop, hf, hd, hs, ha, hfl, hrz, List.isEmpty_nil,
+    beq_self_eq_true, Bool.not_false, Bool.and_true, ↓reduceIte]
+
+private theorem step_ret_fault {cfg : DmaConfig} {fuel pc nextPc : Nat}
+    {prog : List DecodedVirtioInstr} {retAddr : BitVec 64} {st : DmaState}
+    (hf : findVirtioInstr prog pc = some ⟨pc, nextPc, .ret⟩)
+    (hfl : st.memSt.fault = true) :
+    execVirtioDmaLoop cfg (fuel + 1) prog pc retAddr st = none := by
+  simp only [execVirtioDmaLoop, hf, hfl, Bool.not_true, Bool.and_false, Bool.false_and,
+    Bool.false_eq_true, ↓reduceIte]
+
+/-! ## 4. Real Standalone PIC x86_64 Machine Binaries & Factored Decode Proofs -/
+
+/-- Kernel 1: `virtio_rx_consume_validate` (**119 bytes** standalone PIC x86_64,
+0 `.rodata`, 0 relocs, 0 stack spills, 0 callee-saved clobbers, `lfence` DMA acquire). -/
+def virtioRxConsumeValidateBytes : List UInt8 :=
+  [ 0x0f, 0xb7, 0x47, 0x02,                   -- 0x00: movzwl 2(%rdi), %eax
+    0x44, 0x0f, 0xb7, 0x02,                   -- 0x04: movzwl (%rdx), %r8d
+    0x44, 0x39, 0xc0,                         -- 0x08: cmpl   %r8d, %eax
+    0x74, 0x4f,                               -- 0x0b: je     0x5c
+    0x0f, 0xae, 0xe8,                         -- 0x0d: lfence
+    0x45, 0x89, 0xc1,                         -- 0x10: movl   %r8d, %r9d
+    0x41, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00, -- 0x13: andl   $0xff, %r9d
+    0x46, 0x8b, 0x54, 0xcf, 0x04,             -- 0x1a: movl   4(%rdi,%r9,8), %r10d
+    0x46, 0x8b, 0x5c, 0xcf, 0x08,             -- 0x1f: movl   8(%rdi,%r9,8), %r11d
+    0x41, 0x81, 0xfa, 0x00, 0x01, 0x00, 0x00, -- 0x24: cmpl   $0x100, %r10d
+    0x73, 0x32,                               -- 0x2b: jae    0x5f
+    0x42, 0x0f, 0xb6, 0x04, 0x16,             -- 0x2d: movzbl (%rsi,%r10), %eax
+    0x83, 0xf8, 0x01,                         -- 0x32: cmpl   $1, %eax
+    0x75, 0x30,                               -- 0x35: jne    0x67
+    0x49, 0x39, 0xcb,                         -- 0x37: cmpq   %rcx, %r11
+    0x7f, 0x33,                               -- 0x3a: jg     0x6f
+    0x42, 0xc6, 0x04, 0x16, 0x00,             -- 0x3c: movb   $0, (%rsi,%r10)
+    0x41, 0xff, 0xc0,                         -- 0x41: incl   %r8d
+    0x41, 0x81, 0xe0, 0xff, 0xff, 0x00, 0x00, -- 0x44: andl   $0xffff, %r8d
+    0x4c, 0x89, 0x02,                         -- 0x4b: movq   %r8, (%rdx)
+    0x4c, 0x89, 0x52, 0x08,                   -- 0x4e: movq   %r10, 8(%rdx)
+    0x4c, 0x89, 0x5a, 0x10,                   -- 0x52: movq   %r11, 16(%rdx)
+    0xb8, 0x01, 0x00, 0x00, 0x00,             -- 0x56: movl   $1, %eax
+    0xc3,                                     -- 0x5b: retq
+    0x31, 0xc0,                               -- 0x5c: xorl   %eax, %eax
+    0xc3,                                     -- 0x5e: retq
+    0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, -- 0x5f: movq   $-1, %rax
+    0xc3,                                     -- 0x66: retq
+    0x48, 0xc7, 0xc0, 0xfe, 0xff, 0xff, 0xff, -- 0x67: movq   $-2, %rax
+    0xc3,                                     -- 0x6e: retq
+    0x48, 0xc7, 0xc0, 0xfd, 0xff, 0xff, 0xff, -- 0x6f: movq   $-3, %rax
+    0xc3 ]                                    -- 0x76: retq
+
+/-- Kernel 2: `virtio_rx_recycle_avail` (**84 bytes** standalone PIC x86_64,
+0 `.rodata`, 0 relocs, 0 stack spills, 0 callee-saved clobbers, `sfence` DMA release barrier). -/
+def virtioRxRecycleAvailBytes : List UInt8 :=
+  [ 0x48, 0x81, 0xf9, 0x00, 0x01, 0x00, 0x00, -- 0x00: cmpq   $0x100, %rcx
+    0x73, 0x3b,                               -- 0x07: jae    0x44
+    0x0f, 0xb6, 0x04, 0x0e,                   -- 0x09: movzbl (%rsi,%rcx), %eax
+    0x85, 0xc0,                               -- 0x0d: testl  %eax, %eax
+    0x75, 0x3b,                               -- 0x0f: jne    0x4c
+    0xc6, 0x04, 0x0e, 0x01,                   -- 0x11: movb   $1, (%rsi,%rcx)
+    0x44, 0x0f, 0xb7, 0x02,                   -- 0x15: movzwl (%rdx), %r8d
+    0x45, 0x89, 0xc1,                         -- 0x19: movl   %r8d, %r9d
+    0x41, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00, -- 0x1c: andl   $0xff, %r9d
+    0x66, 0x42, 0x89, 0x4c, 0x4f, 0x04,       -- 0x23: movw   %cx, 4(%rdi,%r9,2)
+    0x0f, 0xae, 0xf8,                         -- 0x29: sfence
+    0x41, 0xff, 0xc0,                         -- 0x2c: incl   %r8d
+    0x41, 0x81, 0xe0, 0xff, 0xff, 0x00, 0x00, -- 0x2f: andl   $0xffff, %r8d
+    0x66, 0x44, 0x89, 0x47, 0x02,             -- 0x36: movw   %r8w, 2(%rdi)
+    0x4c, 0x89, 0x02,                         -- 0x3b: movq   %r8, (%rdx)
+    0xb8, 0x01, 0x00, 0x00, 0x00,             -- 0x3e: movl   $1, %eax
+    0xc3,                                     -- 0x43: retq
+    0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, -- 0x44: movq   $-1, %rax
+    0xc3,                                     -- 0x4b: retq
+    0x48, 0xc7, 0xc0, 0xfe, 0xff, 0xff, 0xff, -- 0x4c: movq   $-2, %rax
+    0xc3 ]                                    -- 0x53: retq
+
+/-- Adversarial Negative Control 1 (**124 bytes**): buggy double-fetch variant of
+`virtio_rx_consume_validate` that re-reads `used->ring[slot].len` at `0x52` AFTER validating `len`! -/
+def virtioRxConsumeDoubleFetchBuggyBytes : List UInt8 :=
+  [ 0x0f, 0xb7, 0x47, 0x02,                   -- 0x00: movzwl 2(%rdi), %eax
+    0x44, 0x0f, 0xb7, 0x02,                   -- 0x04: movzwl (%rdx), %r8d
+    0x44, 0x39, 0xc0,                         -- 0x08: cmpl   %r8d, %eax
+    0x74, 0x54,                               -- 0x0b: je     0x61
+    0x0f, 0xae, 0xe8,                         -- 0x0d: lfence
+    0x45, 0x89, 0xc1,                         -- 0x10: movl   %r8d, %r9d
+    0x41, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00, -- 0x13: andl   $0xff, %r9d
+    0x46, 0x8b, 0x54, 0xcf, 0x04,             -- 0x1a: movl   4(%rdi,%r9,8), %r10d
+    0x46, 0x8b, 0x5c, 0xcf, 0x08,             -- 0x1f: movl   8(%rdi,%r9,8), %r11d (FETCH #1)
+    0x41, 0x81, 0xfa, 0x00, 0x01, 0x00, 0x00, -- 0x24: cmpl   $0x100, %r10d
+    0x73, 0x37,                               -- 0x2b: jae    0x64
+    0x42, 0x0f, 0xb6, 0x04, 0x16,             -- 0x2d: movzbl (%rsi,%r10), %eax
+    0x83, 0xf8, 0x01,                         -- 0x32: cmpl   $1, %eax
+    0x75, 0x35,                               -- 0x35: jne    0x6c
+    0x49, 0x39, 0xcb,                         -- 0x37: cmpq   %rcx, %r11
+    0x7f, 0x38,                               -- 0x3a: jg     0x74
+    0x42, 0xc6, 0x04, 0x16, 0x00,             -- 0x3c: movb   $0, (%rsi,%r10)
+    0x41, 0xff, 0xc0,                         -- 0x41: incl   %r8d
+    0x41, 0x81, 0xe0, 0xff, 0xff, 0x00, 0x00, -- 0x44: andl   $0xffff, %r8d
+    0x4c, 0x89, 0x02,                         -- 0x4b: movq   %r8, (%rdx)
+    0x4c, 0x89, 0x52, 0x08,                   -- 0x4e: movq   %r10, 8(%rdx)
+    0x46, 0x8b, 0x5c, 0xcf, 0x08,             -- 0x52: movl   8(%rdi,%r9,8), %r11d (BUGGY FETCH #2!)
+    0x4c, 0x89, 0x5a, 0x10,                   -- 0x57: movq   %r11, 16(%rdx)
+    0xb8, 0x01, 0x00, 0x00, 0x00,             -- 0x5b: movl   $1, %eax
+    0xc3,                                     -- 0x60: retq
+    0x31, 0xc0,                               -- 0x61: xorl   %eax, %eax
+    0xc3,                                     -- 0x63: retq
+    0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, -- 0x64: movq   $-1, %rax
+    0xc3,                                     -- 0x6b: retq
+    0x48, 0xc7, 0xc0, 0xfe, 0xff, 0xff, 0xff, -- 0x6c: movq   $-2, %rax
+    0xc3,                                     -- 0x73: retq
+    0x48, 0xc7, 0xc0, 0xfd, 0xff, 0xff, 0xff, -- 0x74: movq   $-3, %rax
+    0xc3 ]                                    -- 0x7b: retq
+
+/-- Adversarial Negative Control 2 (**84 bytes**): `virtio_rx_recycle_avail` with `sfence`
+(`0F AE F8` at `0x29`) tampered to `nop; nop; nop` (`90 90 90`). -/
+def virtioRxRecycleNoSfenceBuggyBytes : List UInt8 :=
+  [ 0x48, 0x81, 0xf9, 0x00, 0x01, 0x00, 0x00,
+    0x73, 0x3b,
+    0x0f, 0xb6, 0x04, 0x0e,
+    0x85, 0xc0,
+    0x75, 0x3b,
+    0xc6, 0x04, 0x0e, 0x01,
+    0x44, 0x0f, 0xb7, 0x02,
+    0x45, 0x89, 0xc1,
+    0x41, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00,
+    0x66, 0x42, 0x89, 0x4c, 0x4f, 0x04,
+    0x90, 0x90, 0x90,                         -- 0x29: TAMPERED! nop; nop; nop (missing sfence!)
+    0x41, 0xff, 0xc0,
+    0x41, 0x81, 0xe0, 0xff, 0xff, 0x00, 0x00,
+    0x66, 0x44, 0x89, 0x47, 0x02,
+    0x4c, 0x89, 0x02,
+    0xb8, 0x01, 0x00, 0x00, 0x00,
+    0xc3,
+    0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff,
+    0xc3,
+    0x48, 0xc7, 0xc0, 0xfe, 0xff, 0xff, 0xff,
+    0xc3 ]
+
+/-- Decoded instruction list for `virtioRxConsumeValidateBytes`. -/
+def consumeDecoded : List DecodedVirtioInstr :=
+  [ ⟨0x00, 0x04, .loadZx16 .rax { base := some .rdi, index := none, disp := some 2#64 }⟩,
+    ⟨0x04, 0x08, .loadZx16 .r8 { base := some .rdx, index := none, disp := none }⟩,
+    ⟨0x08, 0x0b, .cmp32RR .rax .r8⟩,
+    ⟨0x0b, 0x0d, .jcc .e 0x5c⟩,
+    ⟨0x0d, 0x10, .lfence⟩,
+    ⟨0x10, 0x13, .mov32RR .r9 .r8⟩,
+    ⟨0x13, 0x1a, .and32Imm .r9 0xff#32⟩,
+    ⟨0x1a, 0x1f, .load32 .r10 { base := some .rdi, index := some (.r9, 3), disp := some 4#64 }⟩,
+    ⟨0x1f, 0x24, .load32 .r11 { base := some .rdi, index := some (.r9, 3), disp := some 8#64 }⟩,
+    ⟨0x24, 0x2b, .cmp32Imm .r10 0x100#32⟩,
+    ⟨0x2b, 0x2d, .jcc .ae 0x5f⟩,
+    ⟨0x2d, 0x32, .loadZx8 .rax { base := some .rsi, index := some (.r10, 0), disp := none }⟩,
+    ⟨0x32, 0x35, .cmp32Imm .rax 1#32⟩,
+    ⟨0x35, 0x37, .jcc .ne 0x67⟩,
+    ⟨0x37, 0x3a, .cmp64RR .r11 .rcx⟩,
+    ⟨0x3a, 0x3c, .jcc .g 0x6f⟩,
+    ⟨0x3c, 0x41, .store8Imm { base := some .rsi, index := some (.r10, 0), disp := none } 0#8⟩,
+    ⟨0x41, 0x44, .inc32R .r8⟩,
+    ⟨0x44, 0x4b, .and32Imm .r8 0xffff#32⟩,
+    ⟨0x4b, 0x4e, .store64 { base := some .rdx, index := none, disp := none } .r8⟩,
+    ⟨0x4e, 0x52, .store64 { base := some .rdx, index := none, disp := some 8#64 } .r10⟩,
+    ⟨0x52, 0x56, .store64 { base := some .rdx, index := none, disp := some 16#64 } .r11⟩,
+    ⟨0x56, 0x5b, .mov32Imm .rax 1#32⟩,
+    ⟨0x5b, 0x5c, .ret⟩,
+    ⟨0x5c, 0x5e, .xor32RR .rax .rax⟩,
+    ⟨0x5e, 0x5f, .ret⟩,
+    ⟨0x5f, 0x66, .mov64Imm .rax (signExt32To64 0xffffffff)⟩,
+    ⟨0x66, 0x67, .ret⟩,
+    ⟨0x67, 0x6e, .mov64Imm .rax (signExt32To64 0xfffffffe)⟩,
+    ⟨0x6e, 0x6f, .ret⟩,
+    ⟨0x6f, 0x76, .mov64Imm .rax (signExt32To64 0xfffffffd)⟩,
+    ⟨0x76, 0x77, .ret⟩ ]
+
+/-! ### Factored Per-Instruction Decode Theorems for `consume` (`nanoda_bin` 8 MB stack safe!) -/
+
+private theorem dec_c00 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x00 119 (0x0f :: 0xb7 :: 0x47 :: 0x02 :: rest) =
+      some (⟨0x00, 0x04, .loadZx16 .rax { base := some .rdi, index := none, disp := some 2#64 }⟩, rest) := rfl
+private theorem dec_c04 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x04 119 (0x44 :: 0x0f :: 0xb7 :: 0x02 :: rest) =
+      some (⟨0x04, 0x08, .loadZx16 .r8 { base := some .rdx, index := none, disp := none }⟩, rest) := rfl
+private theorem dec_c08 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x08 119 (0x44 :: 0x39 :: 0xc0 :: rest) =
+      some (⟨0x08, 0x0b, .cmp32RR .rax .r8⟩, rest) := rfl
+private theorem dec_c0b (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x0b 119 (0x74 :: 0x4f :: rest) =
+      some (⟨0x0b, 0x0d, .jcc .e 0x5c⟩, rest) := rfl
+private theorem dec_c0d (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x0d 119 (0x0f :: 0xae :: 0xe8 :: rest) =
+      some (⟨0x0d, 0x10, .lfence⟩, rest) := rfl
+private theorem dec_c10 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x10 119 (0x45 :: 0x89 :: 0xc1 :: rest) =
+      some (⟨0x10, 0x13, .mov32RR .r9 .r8⟩, rest) := rfl
+private theorem dec_c13 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x13 119 (0x41 :: 0x81 :: 0xe1 :: 0xff :: 0x00 :: 0x00 :: 0x00 :: rest) =
+      some (⟨0x13, 0x1a, .and32Imm .r9 0xff#32⟩, rest) := rfl
+private theorem dec_c1a (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x1a 119 (0x46 :: 0x8b :: 0x54 :: 0xcf :: 0x04 :: rest) =
+      some (⟨0x1a, 0x1f, .load32 .r10 { base := some .rdi, index := some (.r9, 3), disp := some 4#64 }⟩, rest) := rfl
+private theorem dec_c1f (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x1f 119 (0x46 :: 0x8b :: 0x5c :: 0xcf :: 0x08 :: rest) =
+      some (⟨0x1f, 0x24, .load32 .r11 { base := some .rdi, index := some (.r9, 3), disp := some 8#64 }⟩, rest) := rfl
+private theorem dec_c24 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x24 119 (0x41 :: 0x81 :: 0xfa :: 0x00 :: 0x01 :: 0x00 :: 0x00 :: rest) =
+      some (⟨0x24, 0x2b, .cmp32Imm .r10 0x100#32⟩, rest) := rfl
+private theorem dec_c2b (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x2b 119 (0x73 :: 0x32 :: rest) =
+      some (⟨0x2b, 0x2d, .jcc .ae 0x5f⟩, rest) := rfl
+private theorem dec_c2d (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x2d 119 (0x42 :: 0x0f :: 0xb6 :: 0x04 :: 0x16 :: rest) =
+      some (⟨0x2d, 0x32, .loadZx8 .rax { base := some .rsi, index := some (.r10, 0), disp := none }⟩, rest) := rfl
+private theorem dec_c32 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x32 119 (0x83 :: 0xf8 :: 0x01 :: rest) =
+      some (⟨0x32, 0x35, .cmp32Imm .rax 1#32⟩, rest) := rfl
+private theorem dec_c35 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x35 119 (0x75 :: 0x30 :: rest) =
+      some (⟨0x35, 0x37, .jcc .ne 0x67⟩, rest) := rfl
+private theorem dec_c37 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x37 119 (0x49 :: 0x39 :: 0xcb :: rest) =
+      some (⟨0x37, 0x3a, .cmp64RR .r11 .rcx⟩, rest) := rfl
+private theorem dec_c3a (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x3a 119 (0x7f :: 0x33 :: rest) =
+      some (⟨0x3a, 0x3c, .jcc .g 0x6f⟩, rest) := rfl
+private theorem dec_c3c (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x3c 119 (0x42 :: 0xc6 :: 0x04 :: 0x16 :: 0x00 :: rest) =
+      some (⟨0x3c, 0x41, .store8Imm { base := some .rsi, index := some (.r10, 0), disp := none } 0#8⟩, rest) := rfl
+private theorem dec_c41 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x41 119 (0x41 :: 0xff :: 0xc0 :: rest) =
+      some (⟨0x41, 0x44, .inc32R .r8⟩, rest) := rfl
+private theorem dec_c44 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x44 119 (0x41 :: 0x81 :: 0xe0 :: 0xff :: 0xff :: 0x00 :: 0x00 :: rest) =
+      some (⟨0x44, 0x4b, .and32Imm .r8 0xffff#32⟩, rest) := rfl
+private theorem dec_c4b (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x4b 119 (0x4c :: 0x89 :: 0x02 :: rest) =
+      some (⟨0x4b, 0x4e, .store64 { base := some .rdx, index := none, disp := none } .r8⟩, rest) := rfl
+private theorem dec_c4e (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x4e 119 (0x4c :: 0x89 :: 0x52 :: 0x08 :: rest) =
+      some (⟨0x4e, 0x52, .store64 { base := some .rdx, index := none, disp := some 8#64 } .r10⟩, rest) := rfl
+private theorem dec_c52 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x52 119 (0x4c :: 0x89 :: 0x5a :: 0x10 :: rest) =
+      some (⟨0x52, 0x56, .store64 { base := some .rdx, index := none, disp := some 16#64 } .r11⟩, rest) := rfl
+private theorem dec_c56 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x56 119 (0xb8 :: 0x01 :: 0x00 :: 0x00 :: 0x00 :: rest) =
+      some (⟨0x56, 0x5b, .mov32Imm .rax 1#32⟩, rest) := rfl
+private theorem dec_c5b (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x5b 119 (0xc3 :: rest) = some (⟨0x5b, 0x5c, .ret⟩, rest) := rfl
+private theorem dec_c5c (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x5c 119 (0x31 :: 0xc0 :: rest) =
+      some (⟨0x5c, 0x5e, .xor32RR .rax .rax⟩, rest) := rfl
+private theorem dec_c5e (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x5e 119 (0xc3 :: rest) = some (⟨0x5e, 0x5f, .ret⟩, rest) := rfl
+private theorem dec_c5f (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x5f 119 (0x48 :: 0xc7 :: 0xc0 :: 0xff :: 0xff :: 0xff :: 0xff :: rest) =
+      some (⟨0x5f, 0x66, .mov64Imm .rax (signExt32To64 0xffffffff)⟩, rest) := rfl
+private theorem dec_c66 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x66 119 (0xc3 :: rest) = some (⟨0x66, 0x67, .ret⟩, rest) := rfl
+private theorem dec_c67 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x67 119 (0x48 :: 0xc7 :: 0xc0 :: 0xfe :: 0xff :: 0xff :: 0xff :: rest) =
+      some (⟨0x67, 0x6e, .mov64Imm .rax (signExt32To64 0xfffffffe)⟩, rest) := rfl
+private theorem dec_c6e (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x6e 119 (0xc3 :: rest) = some (⟨0x6e, 0x6f, .ret⟩, rest) := rfl
+private theorem dec_c6f (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x6f 119 (0x48 :: 0xc7 :: 0xc0 :: 0xfd :: 0xff :: 0xff :: 0xff :: rest) =
+      some (⟨0x6f, 0x76, .mov64Imm .rax (signExt32To64 0xfffffffd)⟩, rest) := rfl
+private theorem dec_c76 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x76 119 (0xc3 :: rest) = some (⟨0x76, 0x77, .ret⟩, rest) := rfl
+
+private theorem decodeVirtioDmaLoop_step {f pc totalLen : Nat} {b : UInt8} {bs rest : List UInt8}
+    {di : DecodedVirtioInstr} {tail : List DecodedVirtioInstr}
+    (h1 : decodeVirtioDmaInstrAt pc totalLen (b :: bs) = some (di, rest))
+    (h2 : decodeVirtioDmaLoop f di.nextPc totalLen rest = some tail) :
+    decodeVirtioDmaLoop (f + 1) pc totalLen (b :: bs) = some (di :: tail) := by
+  simp only [decodeVirtioDmaLoop, h1, h2]
+
+theorem decodeVirtioDmaProgram_consume :
+    decodeVirtioDmaProgram virtioRxConsumeValidateBytes = some consumeDecoded := by
+  unfold decodeVirtioDmaProgram virtioRxConsumeValidateBytes consumeDecoded
+  change decodeVirtioDmaLoop 119 0 119 _ = some _
+  apply decodeVirtioDmaLoop_step (dec_c00 _)
+  apply decodeVirtioDmaLoop_step (dec_c04 _)
+  apply decodeVirtioDmaLoop_step (dec_c08 _)
+  apply decodeVirtioDmaLoop_step (dec_c0b _)
+  apply decodeVirtioDmaLoop_step (dec_c0d _)
+  apply decodeVirtioDmaLoop_step (dec_c10 _)
+  apply decodeVirtioDmaLoop_step (dec_c13 _)
+  apply decodeVirtioDmaLoop_step (dec_c1a _)
+  apply decodeVirtioDmaLoop_step (dec_c1f _)
+  apply decodeVirtioDmaLoop_step (dec_c24 _)
+  apply decodeVirtioDmaLoop_step (dec_c2b _)
+  apply decodeVirtioDmaLoop_step (dec_c2d _)
+  apply decodeVirtioDmaLoop_step (dec_c32 _)
+  apply decodeVirtioDmaLoop_step (dec_c35 _)
+  apply decodeVirtioDmaLoop_step (dec_c37 _)
+  apply decodeVirtioDmaLoop_step (dec_c3a _)
+  apply decodeVirtioDmaLoop_step (dec_c3c _)
+  apply decodeVirtioDmaLoop_step (dec_c41 _)
+  apply decodeVirtioDmaLoop_step (dec_c44 _)
+  apply decodeVirtioDmaLoop_step (dec_c4b _)
+  apply decodeVirtioDmaLoop_step (dec_c4e _)
+  apply decodeVirtioDmaLoop_step (dec_c52 _)
+  apply decodeVirtioDmaLoop_step (dec_c56 _)
+  apply decodeVirtioDmaLoop_step (dec_c5b _)
+  apply decodeVirtioDmaLoop_step (dec_c5c _)
+  apply decodeVirtioDmaLoop_step (dec_c5e _)
+  apply decodeVirtioDmaLoop_step (dec_c5f _)
+  apply decodeVirtioDmaLoop_step (dec_c66 _)
+  apply decodeVirtioDmaLoop_step (dec_c67 _)
+  apply decodeVirtioDmaLoop_step (dec_c6e _)
+  apply decodeVirtioDmaLoop_step (dec_c6f _)
+  apply decodeVirtioDmaLoop_step (dec_c76 _)
+  rfl
+
+/-- Decoded instruction list for `virtioRxRecycleAvailBytes`. -/
+def recycleDecoded : List DecodedVirtioInstr :=
+  [ ⟨0x00, 0x07, .cmp64Imm .rcx (signExt32To64 0x100)⟩,
+    ⟨0x07, 0x09, .jcc .ae 0x44⟩,
+    ⟨0x09, 0x0d, .loadZx8 .rax { base := some .rsi, index := some (.rcx, 0), disp := none }⟩,
+    ⟨0x0d, 0x0f, .test32RR .rax .rax⟩,
+    ⟨0x0f, 0x11, .jcc .ne 0x4c⟩,
+    ⟨0x11, 0x15, .store8Imm { base := some .rsi, index := some (.rcx, 0), disp := none } 1#8⟩,
+    ⟨0x15, 0x19, .loadZx16 .r8 { base := some .rdx, index := none, disp := none }⟩,
+    ⟨0x19, 0x1c, .mov32RR .r9 .r8⟩,
+    ⟨0x1c, 0x23, .and32Imm .r9 0xff#32⟩,
+    ⟨0x23, 0x29, .store16 { base := some .rdi, index := some (.r9, 1), disp := some 4#64 } .rcx⟩,
+    ⟨0x29, 0x2c, .sfence⟩,
+    ⟨0x2c, 0x2f, .inc32R .r8⟩,
+    ⟨0x2f, 0x36, .and32Imm .r8 0xffff#32⟩,
+    ⟨0x36, 0x3b, .store16 { base := some .rdi, index := none, disp := some 2#64 } .r8⟩,
+    ⟨0x3b, 0x3e, .store64 { base := some .rdx, index := none, disp := none } .r8⟩,
+    ⟨0x3e, 0x43, .mov32Imm .rax 1#32⟩,
+    ⟨0x43, 0x44, .ret⟩,
+    ⟨0x44, 0x4b, .mov64Imm .rax (signExt32To64 0xffffffff)⟩,
+    ⟨0x4b, 0x4c, .ret⟩,
+    ⟨0x4c, 0x53, .mov64Imm .rax (signExt32To64 0xfffffffe)⟩,
+    ⟨0x53, 0x54, .ret⟩ ]
+
+/-! ### Factored Per-Instruction Decode Theorems for `recycle` -/
+
+private theorem dec_r00 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x00 84 (0x48 :: 0x81 :: 0xf9 :: 0x00 :: 0x01 :: 0x00 :: 0x00 :: rest) =
+      some (⟨0x00, 0x07, .cmp64Imm .rcx (signExt32To64 0x100)⟩, rest) := rfl
+private theorem dec_r07 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x07 84 (0x73 :: 0x3b :: rest) =
+      some (⟨0x07, 0x09, .jcc .ae 0x44⟩, rest) := rfl
+private theorem dec_r09 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x09 84 (0x0f :: 0xb6 :: 0x04 :: 0x0e :: rest) =
+      some (⟨0x09, 0x0d, .loadZx8 .rax { base := some .rsi, index := some (.rcx, 0), disp := none }⟩, rest) := rfl
+private theorem dec_r0d (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x0d 84 (0x85 :: 0xc0 :: rest) =
+      some (⟨0x0d, 0x0f, .test32RR .rax .rax⟩, rest) := rfl
+private theorem dec_r0f (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x0f 84 (0x75 :: 0x3b :: rest) =
+      some (⟨0x0f, 0x11, .jcc .ne 0x4c⟩, rest) := rfl
+private theorem dec_r11 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x11 84 (0xc6 :: 0x04 :: 0x0e :: 0x01 :: rest) =
+      some (⟨0x11, 0x15, .store8Imm { base := some .rsi, index := some (.rcx, 0), disp := none } 1#8⟩, rest) := rfl
+private theorem dec_r15 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x15 84 (0x44 :: 0x0f :: 0xb7 :: 0x02 :: rest) =
+      some (⟨0x15, 0x19, .loadZx16 .r8 { base := some .rdx, index := none, disp := none }⟩, rest) := rfl
+private theorem dec_r19 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x19 84 (0x45 :: 0x89 :: 0xc1 :: rest) =
+      some (⟨0x19, 0x1c, .mov32RR .r9 .r8⟩, rest) := rfl
+private theorem dec_r1c (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x1c 84 (0x41 :: 0x81 :: 0xe1 :: 0xff :: 0x00 :: 0x00 :: 0x00 :: rest) =
+      some (⟨0x1c, 0x23, .and32Imm .r9 0xff#32⟩, rest) := rfl
+private theorem dec_r23 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x23 84 (0x66 :: 0x42 :: 0x89 :: 0x4c :: 0x4f :: 0x04 :: rest) =
+      some (⟨0x23, 0x29, .store16 { base := some .rdi, index := some (.r9, 1), disp := some 4#64 } .rcx⟩, rest) := rfl
+private theorem dec_r29 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x29 84 (0x0f :: 0xae :: 0xf8 :: rest) =
+      some (⟨0x29, 0x2c, .sfence⟩, rest) := rfl
+private theorem dec_r2c (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x2c 84 (0x41 :: 0xff :: 0xc0 :: rest) =
+      some (⟨0x2c, 0x2f, .inc32R .r8⟩, rest) := rfl
+private theorem dec_r2f (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x2f 84 (0x41 :: 0x81 :: 0xe0 :: 0xff :: 0xff :: 0x00 :: 0x00 :: rest) =
+      some (⟨0x2f, 0x36, .and32Imm .r8 0xffff#32⟩, rest) := rfl
+private theorem dec_r36 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x36 84 (0x66 :: 0x44 :: 0x89 :: 0x47 :: 0x02 :: rest) =
+      some (⟨0x36, 0x3b, .store16 { base := some .rdi, index := none, disp := some 2#64 } .r8⟩, rest) := rfl
+private theorem dec_r3b (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x3b 84 (0x4c :: 0x89 :: 0x02 :: rest) =
+      some (⟨0x3b, 0x3e, .store64 { base := some .rdx, index := none, disp := none } .r8⟩, rest) := rfl
+private theorem dec_r3e (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x3e 84 (0xb8 :: 0x01 :: 0x00 :: 0x00 :: 0x00 :: rest) =
+      some (⟨0x3e, 0x43, .mov32Imm .rax 1#32⟩, rest) := rfl
+private theorem dec_r43 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x43 84 (0xc3 :: rest) = some (⟨0x43, 0x44, .ret⟩, rest) := rfl
+private theorem dec_r44 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x44 84 (0x48 :: 0xc7 :: 0xc0 :: 0xff :: 0xff :: 0xff :: 0xff :: rest) =
+      some (⟨0x44, 0x4b, .mov64Imm .rax (signExt32To64 0xffffffff)⟩, rest) := rfl
+private theorem dec_r4b (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x4b 84 (0xc3 :: rest) = some (⟨0x4b, 0x4c, .ret⟩, rest) := rfl
+private theorem dec_r4c (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x4c 84 (0x48 :: 0xc7 :: 0xc0 :: 0xfe :: 0xff :: 0xff :: 0xff :: rest) =
+      some (⟨0x4c, 0x53, .mov64Imm .rax (signExt32To64 0xfffffffe)⟩, rest) := rfl
+private theorem dec_r53 (rest : List UInt8) :
+    decodeVirtioDmaInstrAt 0x53 84 (0xc3 :: rest) = some (⟨0x53, 0x54, .ret⟩, rest) := rfl
+
+theorem decodeVirtioDmaProgram_recycle :
+    decodeVirtioDmaProgram virtioRxRecycleAvailBytes = some recycleDecoded := by
+  unfold decodeVirtioDmaProgram virtioRxRecycleAvailBytes recycleDecoded
+  change decodeVirtioDmaLoop 84 0 84 _ = some _
+  apply decodeVirtioDmaLoop_step (dec_r00 _)
+  apply decodeVirtioDmaLoop_step (dec_r07 _)
+  apply decodeVirtioDmaLoop_step (dec_r09 _)
+  apply decodeVirtioDmaLoop_step (dec_r0d _)
+  apply decodeVirtioDmaLoop_step (dec_r0f _)
+  apply decodeVirtioDmaLoop_step (dec_r11 _)
+  apply decodeVirtioDmaLoop_step (dec_r15 _)
+  apply decodeVirtioDmaLoop_step (dec_r19 _)
+  apply decodeVirtioDmaLoop_step (dec_r1c _)
+  apply decodeVirtioDmaLoop_step (dec_r23 _)
+  apply decodeVirtioDmaLoop_step (dec_r29 _)
+  apply decodeVirtioDmaLoop_step (dec_r2c _)
+  apply decodeVirtioDmaLoop_step (dec_r2f _)
+  apply decodeVirtioDmaLoop_step (dec_r36 _)
+  apply decodeVirtioDmaLoop_step (dec_r3b _)
+  apply decodeVirtioDmaLoop_step (dec_r3e _)
+  apply decodeVirtioDmaLoop_step (dec_r43 _)
+  apply decodeVirtioDmaLoop_step (dec_r44 _)
+  apply decodeVirtioDmaLoop_step (dec_r4b _)
+  apply decodeVirtioDmaLoop_step (dec_r4c _)
+  apply decodeVirtioDmaLoop_step (dec_r53 _)
+  rfl
+
+/-! ## 5. Reusable Range, Address & BitVec Arithmetic Lemmas -/
+
+private theorem inRangeSpanB_add_of_bounds (base : BitVec 64) (off w len : Nat)
+    (hlen : len < 2 ^ 64) (hsum : off + w ≤ len) :
+    inRangeSpanB (base + BitVec.ofNat 64 off) w (base, BitVec.ofNat 64 len) = true := by
+  simp only [inRangeSpanB, Bool.and_eq_true, BitVec.ule, decide_eq_true_eq]
+  have hre : base + BitVec.ofNat 64 off - base = BitVec.ofNat 64 off := by bv_omega
+  rw [hre]
+  have hw : (BitVec.ofNat 64 w).toNat = w := by
+    simp only [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+  have hl : (BitVec.ofNat 64 len).toNat = len := by
+    simp only [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt hlen
+  have ho : (BitVec.ofNat 64 off).toNat = off := by
+    simp only [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+  constructor
+  · rw [hw, hl]; omega
+  · have hle : BitVec.ofNat 64 w ≤ BitVec.ofNat 64 len := by
+      show (BitVec.ofNat 64 w).toNat ≤ (BitVec.ofNat 64 len).toNat
+      rw [hw, hl]; omega
+    rw [BitVec.toNat_sub_of_le hle, hw, hl, ho]; omega
+
+private theorem not_inRangeSpanB_of_disjoint (r1 r2 : MemRange) (addr : BitVec 64) (w : Nat)
+    (hwPos : 0 < w) (hwLt : w < 2 ^ 64)
+    (h1 : noWrapB r1 = true) (h2 : noWrapB r2 = true)
+    (hdisj : rangesDisjointB r1 r2 = true)
+    (hin : inRangeSpanB addr w r1 = true) :
+    inRangeSpanB addr w r2 = false := by
+  cases h : inRangeSpanB addr w r2
+  · rfl
+  · exfalso
+    have hwNat : (BitVec.ofNat 64 w).toNat = w := by
+      simp only [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt hwLt
+    have hin1 : inRange addr r1 := by
+      simp only [inRangeSpanB, Bool.and_eq_true, BitVec.ule, decide_eq_true_eq] at hin
+      simp only [inRange, inRangeB, BitVec.ult, decide_eq_true_eq]
+      rw [BitVec.toNat_sub_of_le hin.1, hwNat] at hin
+      omega
+    have hin2 : inRange addr r2 := by
+      simp only [inRangeSpanB, Bool.and_eq_true, BitVec.ule, decide_eq_true_eq] at h
+      simp only [inRange, inRangeB, BitVec.ult, decide_eq_true_eq]
+      rw [BitVec.toNat_sub_of_le h.1, hwNat] at h
+      omega
+    exact rangesDisjointB_sound r1 r2 addr h1 h2 hdisj hin1 hin2
+
+private theorem rangesDisjointB_symm (r1 r2 : MemRange)
+    (h : rangesDisjointB r1 r2 = true) : rangesDisjointB r2 r1 = true := by
+  simp only [rangesDisjointB, Bool.or_eq_true] at h ⊢
+  rcases h with ((h1 | h2) | h3) | h4
+  · exact Or.inl (Or.inl (Or.inr h1))
+  · exact Or.inl (Or.inl (Or.inl h2))
+  · exact Or.inr h3
+  · exact Or.inl (Or.inr h4)
+
+/-! ### Memory Read-After-Write & Non-Aliasing Lemmas -/
+
+private theorem writeU8_eq (m : Mem) (a : BitVec 64) (v : UInt8) :
+    writeU8 m a v a = v := by
+  simp [writeU8]
+
+private theorem writeU8_ne (m : Mem) (a b : BitVec 64) (v : UInt8) (hne : b ≠ a) :
+    writeU8 m a v b = m b := by
+  have hb : (b == a) = false := beq_false_of_ne hne
+  simp [writeU8, hb]
+
+private theorem writeU8Bv_eq (m : Mem) (a : BitVec 64) (v : BitVec 8) :
+    writeU8Bv m a v a = UInt8.ofBitVec v := writeU8_eq m a _
+
+private theorem writeU8Bv_ne (m : Mem) (a b : BitVec 64) (v : BitVec 8) (hne : b ≠ a) :
+    writeU8Bv m a v b = m b := writeU8_ne m a b _ hne
+
+private theorem writeU16_at_ne (m : Mem) (a b : BitVec 64) (v : BitVec 16)
+    (h0 : b ≠ a) (h1 : b ≠ a + 1#64) :
+    writeU16 m a v b = m b := by
+  unfold writeU16
+  rw [writeU8Bv_ne _ _ _ _ h1, writeU8Bv_ne _ _ _ _ h0]
+
+private theorem writeU64_at_ne (m : Mem) (a b : BitVec 64) (v : BitVec 64)
+    (h : ∀ k : Nat, k < 8 → b ≠ a + BitVec.ofNat 64 k) :
+    writeU64 m a v b = m b := by
+  unfold writeU64
+  have h0 : b ≠ a := by simpa using h 0 (by omega)
+  rw [writeU8Bv_ne _ _ _ _ (h 7 (by omega)),
+      writeU8Bv_ne _ _ _ _ (h 6 (by omega)),
+      writeU8Bv_ne _ _ _ _ (h 5 (by omega)),
+      writeU8Bv_ne _ _ _ _ (h 4 (by omega)),
+      writeU8Bv_ne _ _ _ _ (h 3 (by omega)),
+      writeU8Bv_ne _ _ _ _ (h 2 (by omega)),
+      writeU8Bv_ne _ _ _ _ (h 1 (by omega)),
+      writeU8Bv_ne _ _ _ _ h0]
+
+private theorem getLsbD_bv_shl {w : Nat} (x k : BitVec w) (i : Nat) :
+    (x <<< k).getLsbD i = (decide (i < w) && decide (k.toNat ≤ i) && x.getLsbD (i - k.toNat)) := by
+  change (x <<< k.toNat).getLsbD i = _
+  rw [BitVec.getLsbD_shiftLeft]
+  by_cases h1 : i < w <;> by_cases h2 : k.toNat ≤ i <;> simp [h1, h2]
+
+private theorem readU16_writeU16_self (m : Mem) (a : BitVec 64) (v : BitVec 16) :
+    readU16 (writeU16 m a v) a = v := by
+  unfold readU16 writeU16
+  have hne01 : a ≠ a + 1#64 := by bv_omega
+  rw [writeU8Bv_ne _ (a + 1#64) a _ hne01, writeU8Bv_eq, writeU8Bv_eq]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_or, getLsbD_bv_shl, BitVec.getLsbD_setWidth,
+    BitVec.getLsbD_extractLsb', hi, decide_true, Bool.true_and]
+  have h8 : (8#16 : BitVec 16).toNat = 8 := rfl
+  rw [h8]
+  by_cases c0 : i < 8
+  · simp [c0, show ¬ (8 ≤ i) by omega]
+  · simp [c0, show 8 ≤ i by omega, show i - 8 < 8 by omega, show i - 8 < 16 by omega,
+      show 8 + (i - 8) = i by omega]
+
+private theorem readU64_writeU64_self (m : Mem) (a : BitVec 64) (v : BitVec 64) :
+    readU64 (writeU64 m a v) a = v := by
+  have hb (k : Nat) (hk : k < 8) :
+      (writeU64 m a v (a + BitVec.ofNat 64 k)).toBitVec = BitVec.extractLsb' (8 * k) 8 v := by
+    unfold writeU64
+    have hne (i j : Nat) (hi : i < 8) (hj : j < 8) (hij : i ≠ j) :
+        a + BitVec.ofNat 64 i ≠ a + BitVec.ofNat 64 j := by
+      intro heq
+      have : BitVec.ofNat 64 i = BitVec.ofNat 64 j := by bv_omega
+      have := congrArg BitVec.toNat this
+      simp only [BitVec.toNat_ofNat] at this
+      rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at this
+      exact hij this
+    have hne0 (j : Nat) (hj : j < 8) (h0 : 0 ≠ j) : a ≠ a + BitVec.ofNat 64 j := by
+      have h := hne 0 j (by omega) hj h0
+      rw [show BitVec.ofNat 64 0 = 0#64 from rfl, BitVec.add_zero] at h
+      exact h
+    match k, hk with
+    | 0, _ =>
+        simp only [BitVec.add_zero]
+        rw [writeU8Bv_ne _ _ _ _ (hne0 7 (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne0 6 (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne0 5 (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne0 4 (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne0 3 (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne0 2 (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne0 1 (by omega) (by omega)),
+            writeU8Bv_eq, UInt8.toBitVec_ofBitVec]
+    | 1, _ =>
+        rw [writeU8Bv_ne _ _ _ _ (hne 1 7 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 1 6 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 1 5 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 1 4 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 1 3 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 1 2 (by omega) (by omega) (by omega)),
+            writeU8Bv_eq, UInt8.toBitVec_ofBitVec]
+    | 2, _ =>
+        rw [writeU8Bv_ne _ _ _ _ (hne 2 7 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 2 6 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 2 5 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 2 4 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 2 3 (by omega) (by omega) (by omega)),
+            writeU8Bv_eq, UInt8.toBitVec_ofBitVec]
+    | 3, _ =>
+        rw [writeU8Bv_ne _ _ _ _ (hne 3 7 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 3 6 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 3 5 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 3 4 (by omega) (by omega) (by omega)),
+            writeU8Bv_eq, UInt8.toBitVec_ofBitVec]
+    | 4, _ =>
+        rw [writeU8Bv_ne _ _ _ _ (hne 4 7 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 4 6 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 4 5 (by omega) (by omega) (by omega)),
+            writeU8Bv_eq, UInt8.toBitVec_ofBitVec]
+    | 5, _ =>
+        rw [writeU8Bv_ne _ _ _ _ (hne 5 7 (by omega) (by omega) (by omega)),
+            writeU8Bv_ne _ _ _ _ (hne 5 6 (by omega) (by omega) (by omega)),
+            writeU8Bv_eq, UInt8.toBitVec_ofBitVec]
+    | 6, _ =>
+        rw [writeU8Bv_ne _ _ _ _ (hne 6 7 (by omega) (by omega) (by omega)),
+            writeU8Bv_eq, UInt8.toBitVec_ofBitVec]
+    | 7, _ =>
+        rw [writeU8Bv_eq, UInt8.toBitVec_ofBitVec]
+  unfold readU64
+  have h0 : (writeU64 m a v a).toBitVec = BitVec.extractLsb' 0 8 v := by
+    have h := hb 0 (by omega)
+    rw [show BitVec.ofNat 64 0 = 0#64 from rfl, BitVec.add_zero] at h
+    exact h
+  rw [h0, hb 1 (by omega), hb 2 (by omega), hb 3 (by omega),
+      hb 4 (by omega), hb 5 (by omega), hb 6 (by omega), hb 7 (by omega)]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_or, getLsbD_bv_shl, BitVec.getLsbD_setWidth,
+    BitVec.getLsbD_extractLsb', hi, decide_true, Bool.true_and]
+  have h8 : (8#64 : BitVec 64).toNat = 8 := rfl
+  have h16 : (16#64 : BitVec 64).toNat = 16 := rfl
+  have h24 : (24#64 : BitVec 64).toNat = 24 := rfl
+  have h32 : (32#64 : BitVec 64).toNat = 32 := rfl
+  have h40 : (40#64 : BitVec 64).toNat = 40 := rfl
+  have h48 : (48#64 : BitVec 64).toNat = 48 := rfl
+  have h56 : (56#64 : BitVec 64).toNat = 56 := rfl
+  rw [h8, h16, h24, h32, h40, h48, h56]
+  by_cases c0 : i < 8
+  · simp [c0, show ¬ (8 ≤ i) by omega, show ¬ (16 ≤ i) by omega,
+      show ¬ (24 ≤ i) by omega, show ¬ (32 ≤ i) by omega,
+      show ¬ (40 ≤ i) by omega, show ¬ (48 ≤ i) by omega,
+      show ¬ (56 ≤ i) by omega]
+  · by_cases c1 : i < 16
+    · simp [c0, show 8 ≤ i by omega, show i - 8 < 8 by omega, show i - 8 < 64 by omega,
+        show ¬ (16 ≤ i) by omega, show ¬ (24 ≤ i) by omega,
+        show ¬ (32 ≤ i) by omega, show ¬ (40 ≤ i) by omega,
+        show ¬ (48 ≤ i) by omega, show ¬ (56 ≤ i) by omega,
+        show 8 + (i - 8) = i by omega]
+    · by_cases c2 : i < 24
+      · simp [c0, show 8 ≤ i by omega, show ¬ (i - 8 < 8) by omega,
+          show 16 ≤ i by omega, show i - 16 < 8 by omega, show i - 16 < 64 by omega,
+          show ¬ (24 ≤ i) by omega, show ¬ (32 ≤ i) by omega,
+          show ¬ (40 ≤ i) by omega, show ¬ (48 ≤ i) by omega,
+          show ¬ (56 ≤ i) by omega, show 16 + (i - 16) = i by omega]
+      · by_cases c3 : i < 32
+        · simp [c0, show 8 ≤ i by omega, show ¬ (i - 8 < 8) by omega,
+            show 16 ≤ i by omega, show ¬ (i - 16 < 8) by omega,
+            show 24 ≤ i by omega, show i - 24 < 8 by omega, show i - 24 < 64 by omega,
+            show ¬ (32 ≤ i) by omega, show ¬ (40 ≤ i) by omega,
+            show ¬ (48 ≤ i) by omega, show ¬ (56 ≤ i) by omega,
+            show 24 + (i - 24) = i by omega]
+        · by_cases c4 : i < 40
+          · simp [c0, show 8 ≤ i by omega, show ¬ (i - 8 < 8) by omega,
+              show 16 ≤ i by omega, show ¬ (i - 16 < 8) by omega,
+              show 24 ≤ i by omega, show ¬ (i - 24 < 8) by omega,
+              show 32 ≤ i by omega, show i - 32 < 8 by omega, show i - 32 < 64 by omega,
+              show ¬ (40 ≤ i) by omega, show ¬ (48 ≤ i) by omega,
+              show ¬ (56 ≤ i) by omega, show 32 + (i - 32) = i by omega]
+          · by_cases c5 : i < 48
+            · simp [c0, show 8 ≤ i by omega, show ¬ (i - 8 < 8) by omega,
+                show 16 ≤ i by omega, show ¬ (i - 16 < 8) by omega,
+                show 24 ≤ i by omega, show ¬ (i - 24 < 8) by omega,
+                show 32 ≤ i by omega, show ¬ (i - 32 < 8) by omega,
+                show 40 ≤ i by omega, show i - 40 < 8 by omega, show i - 40 < 64 by omega,
+                show ¬ (48 ≤ i) by omega, show ¬ (56 ≤ i) by omega,
+                show 40 + (i - 40) = i by omega]
+            · by_cases c6 : i < 56
+              · simp [c0, show 8 ≤ i by omega, show ¬ (i - 8 < 8) by omega,
+                  show 16 ≤ i by omega, show ¬ (i - 16 < 8) by omega,
+                  show 24 ≤ i by omega, show ¬ (i - 24 < 8) by omega,
+                  show 32 ≤ i by omega, show ¬ (i - 32 < 8) by omega,
+                  show 40 ≤ i by omega, show ¬ (i - 40 < 8) by omega,
+                  show 48 ≤ i by omega, show i - 48 < 8 by omega, show i - 48 < 64 by omega,
+                  show ¬ (56 ≤ i) by omega, show 48 + (i - 48) = i by omega]
+              · simp [c0, show 8 ≤ i by omega, show ¬ (i - 8 < 8) by omega,
+                  show 16 ≤ i by omega, show ¬ (i - 16 < 8) by omega,
+                  show 24 ≤ i by omega, show ¬ (i - 24 < 8) by omega,
+                  show 32 ≤ i by omega, show ¬ (i - 32 < 8) by omega,
+                  show 40 ≤ i by omega, show ¬ (i - 40 < 8) by omega,
+                  show 48 ≤ i by omega, show ¬ (i - 48 < 8) by omega,
+                  show 56 ≤ i by omega, show i - 56 < 8 by omega, show i - 56 < 64 by omega,
+                  show 56 + (i - 56) = i by omega]
+
+private theorem readU64_writeU64_disjoint (m : Mem) (a b v : BitVec 64)
+    (h : ∀ j k : Nat, j < 8 → k < 8 → b + BitVec.ofNat 64 j ≠ a + BitVec.ofNat 64 k) :
+    readU64 (writeU64 m a v) b = readU64 m b := by
+  unfold readU64
+  have hne0 (k : Nat) (hk : k < 8) : b ≠ a + BitVec.ofNat 64 k := by
+    simpa using h 0 k (by omega) hk
+  rw [writeU64_at_ne m a b v hne0,
+      writeU64_at_ne m a (b + 1#64) v (h 1 · (by omega)),
+      writeU64_at_ne m a (b + 2#64) v (h 2 · (by omega)),
+      writeU64_at_ne m a (b + 3#64) v (h 3 · (by omega)),
+      writeU64_at_ne m a (b + 4#64) v (h 4 · (by omega)),
+      writeU64_at_ne m a (b + 5#64) v (h 5 · (by omega)),
+      writeU64_at_ne m a (b + 6#64) v (h 6 · (by omega)),
+      writeU64_at_ne m a (b + 7#64) v (h 7 · (by omega))]
+
+private theorem readU16_writeU16_disjoint (m : Mem) (a b : BitVec 64) (v : BitVec 16)
+    (h : ∀ j k : Nat, j < 2 → k < 2 → b + BitVec.ofNat 64 j ≠ a + BitVec.ofNat 64 k) :
+    readU16 (writeU16 m a v) b = readU16 m b := by
+  unfold readU16
+  have h00 : b ≠ a := by simpa using h 0 0 (by omega) (by omega)
+  have h01 : b ≠ a + 1#64 := by simpa using h 0 1 (by omega) (by omega)
+  have h10 : b + 1#64 ≠ a := by simpa using h 1 0 (by omega) (by omega)
+  have h11 : b + 1#64 ≠ a + 1#64 := h 1 1 (by omega) (by omega)
+  rw [writeU16_at_ne m a b v h00 h01, writeU16_at_ne m a (b + 1#64) v h10 h11]
+
+private theorem readU16_writeU64_disjoint (m : Mem) (a b : BitVec 64) (v : BitVec 64)
+    (h : ∀ j k : Nat, j < 2 → k < 8 → b + BitVec.ofNat 64 j ≠ a + BitVec.ofNat 64 k) :
+    readU16 (writeU64 m a v) b = readU16 m b := by
+  unfold readU16
+  have h0 (k : Nat) (hk : k < 8) : b ≠ a + BitVec.ofNat 64 k := by
+    simpa using h 0 k (by omega) hk
+  rw [writeU64_at_ne m a b v h0,
+      writeU64_at_ne m a (b + 1#64) v (h 1 · (by omega))]
+
+private theorem bytes_ne_of_disjoint_ranges {r1 r2 : MemRange} {a b : BitVec 64}
+    (h1 : noWrapB r1 = true) (h2 : noWrapB r2 = true)
+    (hd : rangesDisjointB r1 r2 = true)
+    (ha : inRange a r1) (hb : inRange b r2) : a ≠ b := by
+  intro heq; subst heq
+  exact rangesDisjointB_sound r1 r2 a h1 h2 hd ha hb
+
+private theorem inRange_of_add_lt (base : BitVec 64) (off len : Nat)
+    (hlen : len < 2 ^ 64) (hlt : off < len) :
+    inRange (base + BitVec.ofNat 64 off) (base, BitVec.ofNat 64 len) := by
+  simp only [inRange, inRangeB, BitVec.ult, decide_eq_true_eq]
+  have hre : base + BitVec.ofNat 64 off - base = BitVec.ofNat 64 off := by bv_omega
+  rw [hre, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt hlen]
+  exact hlt
+
+/-! ### BitVec Condition-Flag & 16-Bit Wraparound Lemmas -/
+
+private theorem evalCond_e_subFlags32 (a b : BitVec 32) :
+    evalCond .e (subFlags a b) = some (a == b) := by
+  simp only [evalCond, subFlags, Option.some.injEq]
+  by_cases h : a = b
+  · subst h; simp
+  · have hsub : a - b ≠ 0#32 := fun heq => h (by bv_omega)
+    simp [beq_false_of_ne h, beq_false_of_ne hsub]
+
+private theorem evalCond_ne_subFlags32 (a b : BitVec 32) :
+    evalCond .ne (subFlags a b) = some (a != b) := by
+  simp only [evalCond, subFlags, Option.some.injEq]
+  by_cases h : a = b
+  · subst h; simp
+  · have hsub : a - b ≠ 0#32 := fun heq => h (by bv_omega)
+    simp [beq_false_of_ne h, beq_false_of_ne hsub, bne]
+
+private theorem evalCond_ae_subFlags32 (a b : BitVec 32) :
+    evalCond .ae (subFlags a b) = some (decide (b.toNat ≤ a.toNat)) := by
+  simp only [evalCond, subFlags, Option.some.injEq, BitVec.ult]
+  by_cases h : a.toNat < b.toNat
+  · simp [h, show ¬ (b.toNat ≤ a.toNat) by omega]
+  · simp [h, show b.toNat ≤ a.toNat by omega]
+
+private theorem evalCond_ae_subFlags64 (a b : BitVec 64) :
+    evalCond .ae (subFlags a b) = some (decide (b.toNat ≤ a.toNat)) := by
+  simp only [evalCond, subFlags, Option.some.injEq, BitVec.ult]
+  by_cases h : a.toNat < b.toNat
+  · simp [h, show ¬ (b.toNat ≤ a.toNat) by omega]
+  · simp [h, show b.toNat ≤ a.toNat by omega]
+
+private theorem evalCond_ne_logicFlags32_self (a : BitVec 32) :
+    evalCond .ne (logicFlags (a &&& a)) = some (a != 0#32) := by
+  simp only [evalCond, logicFlags, BitVec.and_self, bne]
+
+private theorem evalCond_g_subFlags64 (a b : BitVec 64) :
+    evalCond .g (subFlags a b) = some (decide (b.toInt < a.toInt)) := by
+  simp only [evalCond, subFlags, Option.some.injEq]
+  have ha : a.toInt < 2 ^ 63 ∧ -(2 ^ 63) ≤ a.toInt := ⟨BitVec.toInt_lt, BitVec.le_toInt a⟩
+  have hb : b.toInt < 2 ^ 63 ∧ -(2 ^ 63) ≤ b.toInt := ⟨BitVec.toInt_lt, BitVec.le_toInt b⟩
+  have hmsb (x : BitVec 64) : x.msb = decide (x.toInt < 0) := by
+    rw [BitVec.msb_eq_decide, BitVec.toInt_eq_toNat_cond]
+    have hx := x.isLt
+    split <;> simp <;> omega
+  have hz : (a - b == 0#64) = decide (a.toInt = b.toInt) := by
+    by_cases heq : a = b
+    · subst heq; simp
+    · have hne : a.toInt ≠ b.toInt := fun hi => heq (BitVec.eq_of_toInt_eq hi)
+      have hsub : a - b ≠ 0#64 := fun hs => heq (by bv_omega)
+      simp [beq_false_of_ne hsub, hne]
+  have hsubInt : (a - b).toInt =
+      if a.toInt - b.toInt < -(2 ^ 63) then a.toInt - b.toInt + 2 ^ 64
+      else if a.toInt - b.toInt < 2 ^ 63 then a.toInt - b.toInt
+      else a.toInt - b.toInt - 2 ^ 64 := by
+    rw [BitVec.toInt_sub, Int.bmod_def]
+    split
+    · omega
+    · split <;> omega
+  rw [hz, hmsb (a - b), hmsb a, hmsb b, hsubInt]
+  by_cases c1 : a.toInt - b.toInt < -(2 ^ 63)
+  · simp only [c1, ↓reduceIte]
+    have hgt : ¬ (b.toInt < a.toInt) := by omega
+    have heq : ¬ (a.toInt = b.toInt) := by omega
+    have ha0 : a.toInt < 0 := by omega
+    have hb0 : ¬ (b.toInt < 0) := by omega
+    simp [hgt, heq, ha0, hb0]
+  · simp only [c1, ↓reduceIte]
+    by_cases c2 : a.toInt - b.toInt < 2 ^ 63
+    · simp only [c2, ↓reduceIte]
+      by_cases hlt : b.toInt < a.toInt <;> by_cases heq : a.toInt = b.toInt <;>
+        by_cases ha0 : a.toInt < 0 <;> by_cases hb0 : b.toInt < 0 <;>
+        by_cases hs0 : a.toInt - b.toInt < 0 <;> simp [hlt, heq, ha0, hb0, hs0] <;> omega
+    · simp only [c2, ↓reduceIte]
+      have hgt : b.toInt < a.toInt := by omega
+      have heq : ¬ (a.toInt = b.toInt) := by omega
+      have ha0 : ¬ (a.toInt < 0) := by omega
+      have hb0 : b.toInt < 0 := by omega
+      simp [hgt, heq, ha0, hb0]
+
+private theorem bv32_and_ff_toNat (x : BitVec 16) :
+    (BitVec.zeroExtend 32 x &&& 0xff#32).toNat = x.toNat % 256 := by
+  have hx : x.toNat < 65536 := x.isLt
+  have hff : (0xff#32 : BitVec 32) = BitVec.ofNat 32 (2 ^ 8 - 1) := rfl
+  rw [hff, BitVec.toNat_and, BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+  rw [Nat.mod_eq_of_lt (by omega : x.toNat < 2 ^ 32),
+      Nat.mod_eq_of_lt (by omega : 2 ^ 8 - 1 < 2 ^ 32)]
+  exact Nat.and_two_pow_sub_one_eq_mod x.toNat 8
+
+private theorem bv32_inc_and_ffff_toNat (x : BitVec 16) :
+    ((BitVec.zeroExtend 32 x + 1#32) &&& 0xffff#32).toNat = (x.toNat + 1) % 65536 := by
+  have hx : x.toNat < 65536 := x.isLt
+  have hffff : (0xffff#32 : BitVec 32) = BitVec.ofNat 32 (2 ^ 16 - 1) := rfl
+  rw [hffff, BitVec.toNat_and, BitVec.toNat_add, BitVec.toNat_setWidth, BitVec.toNat_ofNat,
+      BitVec.toNat_ofNat]
+  rw [Nat.mod_eq_of_lt (by omega : x.toNat < 2 ^ 32),
+      Nat.mod_eq_of_lt (by omega : 1 < 2 ^ 32),
+      Nat.mod_eq_of_lt (by omega : x.toNat + 1 < 2 ^ 32),
+      Nat.mod_eq_of_lt (by omega : 2 ^ 16 - 1 < 2 ^ 32)]
+  exact Nat.and_two_pow_sub_one_eq_mod (x.toNat + 1) 16
+
+private theorem bv64_zext_u32_shl3 (slot : Nat) (hslot : slot < 256) :
+    (BitVec.ofNat 64 slot <<< 3#64) = BitVec.ofNat 64 (8 * slot) := by
+  apply BitVec.eq_of_toNat_eq
+  change (BitVec.ofNat 64 slot <<< (3#64 : BitVec 64).toNat).toNat = _
+  rw [show (3#64 : BitVec 64).toNat = 3 from rfl, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat,
+      BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : slot < 2 ^ 64), Nat.shiftLeft_eq,
+      Nat.mod_eq_of_lt (by omega : slot * 2 ^ 3 < 2 ^ 64),
+      Nat.mod_eq_of_lt (by omega : 8 * slot < 2 ^ 64)]
+  omega
+
+private theorem bv64_zext_u32_shl1 (slot : Nat) (hslot : slot < 256) :
+    (BitVec.ofNat 64 slot <<< 1#64) = BitVec.ofNat 64 (2 * slot) := by
+  apply BitVec.eq_of_toNat_eq
+  change (BitVec.ofNat 64 slot <<< (1#64 : BitVec 64).toNat).toNat = _
+  rw [show (1#64 : BitVec 64).toNat = 1 from rfl, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat,
+      BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : slot < 2 ^ 64), Nat.shiftLeft_eq,
+      Nat.mod_eq_of_lt (by omega : slot * 2 ^ 1 < 2 ^ 64),
+      Nat.mod_eq_of_lt (by omega : 2 * slot < 2 ^ 64)]
+  omega
+
+private theorem signExt32To64_neg1 : signExt32To64 0xffffffff = (-1 : BitVec 64) := by decide
+private theorem signExt32To64_neg2 : signExt32To64 0xfffffffe = (-2 : BitVec 64) := by decide
+private theorem signExt32To64_neg3 : signExt32To64 0xfffffffd = (-3 : BitVec 64) := by decide
+private theorem signExt32To64_256  : signExt32To64 0x100 = 256#64 := by decide
+
+private theorem extract32_zext64_8 (b : BitVec 8) :
+    BitVec.extractLsb' 0 32 (BitVec.zeroExtend 64 b) = BitVec.zeroExtend 32 b := by
+  apply BitVec.eq_of_toNat_eq; have hb := b.isLt
+  simp only [BitVec.extractLsb', BitVec.toNat_ofNat, BitVec.toNat_setWidth, Nat.shiftRight_zero]
+  rw [Nat.mod_eq_of_lt (by omega : b.toNat < 2 ^ 64),
+      Nat.mod_eq_of_lt (by omega : b.toNat < 2 ^ 32)]
+
+private theorem extract32_zext64_16 (x : BitVec 16) :
+    BitVec.extractLsb' 0 32 (BitVec.zeroExtend 64 x) = BitVec.zeroExtend 32 x := by
+  apply BitVec.eq_of_toNat_eq; have hx := x.isLt
+  simp only [BitVec.extractLsb', BitVec.toNat_ofNat, BitVec.toNat_setWidth, Nat.shiftRight_zero]
+  rw [Nat.mod_eq_of_lt (by omega : x.toNat < 2 ^ 64),
+      Nat.mod_eq_of_lt (by omega : x.toNat < 2 ^ 32)]
+
+private theorem extract32_zext64_32 (x : BitVec 32) :
+    BitVec.extractLsb' 0 32 (BitVec.zeroExtend 64 x) = x := by
+  apply BitVec.eq_of_toNat_eq; have hx := x.isLt
+  simp only [BitVec.extractLsb', BitVec.toNat_ofNat, BitVec.toNat_setWidth, Nat.shiftRight_zero]
+  rw [Nat.mod_eq_of_lt (by omega : x.toNat < 2 ^ 64),
+      Nat.mod_eq_of_lt (by omega : x.toNat < 2 ^ 32)]
+
+/-! ## 6. Flagship Pure-Kernel Theorems -/
+
+/-! ### 6.1 Kernel 1: `virtio_rx_consume_validate_sound` -/
+
+/-- Memory-layout & single-core poll-mode precondition for `virtio_rx_consume_validate`. -/
+def virtioConsumePrecond (init : MemAbiInitState) (pollHyp : SingleCorePollModeHyp) : Prop :=
+  let usedR  : MemRange := (init.rdi, USED_RING_BYTES)
+  let ownerR : MemRange := (init.rsi, OWNER_TABLE_BYTES)
+  let stateR : MemRange := (init.rdx, STATE_OUT_BYTES)
+  let rzR    : MemRange := (init.rsp0 - 128#64, 128#64)
+  pollHyp.valid ∧
+  init.readable = [usedR] ∧
+  noWrapB usedR = true ∧
+  noWrapB ownerR = true ∧
+  noWrapB stateR = true ∧
+  noWrapB rzR = true ∧
+  rangesDisjointB usedR ownerR = true ∧
+  rangesDisjointB usedR stateR = true ∧
+  rangesDisjointB ownerR stateR = true ∧
+  rangesDisjointB usedR rzR = true ∧
+  rangesDisjointB ownerR rzR = true ∧
+  rangesDisjointB stateR rzR = true
+
+/-- Top-level DMA safety property for any candidate `virtio_rx_consume_validate` binary:
+under ANY adversarial `devOracle`, zero double-fetch holds, AND whenever it returns `1`
+(`VALID_PKT`), the committed `out_id < 256` and `out_len ≤s max_pkt_len`! -/
+def virtioConsumeValidateSafe (bytes : List UInt8) : Prop :=
+  ∀ (init : MemAbiInitState) (devOracle : Nat → BitVec 64 → UInt8)
+    (pollHyp : SingleCorePollModeHyp),
+    virtioConsumePrecond init pollHyp →
+    let cfg : DmaConfig :=
+      { usedRingBase := some init.rdi, availRingBase := none,
+        mmioNotifyAddr := none, devOracle := devOracle }
+    let writable : List MemRange := [(init.rsi, OWNER_TABLE_BYTES), (init.rdx, STATE_OUT_BYTES)]
+    ∃ post : DmaPostState,
+      execVirtioDmaAbi cfg bytes writable 32 init = some post ∧
+      zeroDoubleFetch post.trace ∧
+      dmaAcquireOrdered post.trace ∧
+      (post.abi.rax = 1#64 →
+        (readU64 post.abi.mem (init.rdx + 8#64)).toNat < 256 ∧
+        (readU64 post.abi.mem (init.rdx + 16#64)).toInt ≤ init.rcx.toInt)
+
+/-- **Flagship Theorem 1 (`virtio_rx_consume_validate_sound`)**:
+For EVERY universally quantified System V AMD64 initial state `init` (arbitrary GPRs, arbitrary
+Intel SDM poison flags, arbitrary CPU memory `mem0`, arbitrary `max_pkt_len`), EVERY adversarial
+device oracle `devOracle : Nat → BitVec 64 → UInt8`, and EVERY valid `SingleCorePollModeHyp`:
+1. Zero double-fetch (`used.idx`, `used.ring[slot].id`, `used.ring[slot].len` read AT MOST ONCE!)
+   and strict `lfence` (`dmaAcquire`) ordering before element reads.
+2. Exact 5-way behavior: empty (`0`), out-of-range `id >= 256` (`-1`), duplicate/non-device-owned
+   (`-2`), oversized `len > max_pkt_len` (`-3`) ALL leave `owner_table` and `state_out` untouched!
+   Valid completion (`1`) flips ONLY `owner_table[id]` from `1 -> 0` (`device -> cpu`), advances
+   `*last_used_idx` with exact 16-bit wraparound `(lastUsed + 1) % 65536` (`65535 → 0`), and
+   writes validated `(id, len)` satisfying `id < 256 ∧ len ≤s max_pkt_len` into `state_out[1..2]`.
+3. Frame preservation outside `[owner_table, state_out]`, all 6 callee-saved GPRs + `rsp = rsp0+8`
+   strictly preserved, zero red-zone accesses! -/
+theorem virtio_rx_consume_validate_sound
+    (init : MemAbiInitState)
+    (devOracle : Nat → BitVec 64 → UInt8)
+    (pollHyp : SingleCorePollModeHyp)
+    (hpre : virtioConsumePrecond init pollHyp) :
+    let usedBase := init.rdi
+    let ownerBase := init.rsi
+    let stateOutBase := init.rdx
+    let maxPktLen := init.rcx
+    let cfg : DmaConfig :=
+      { usedRingBase := some usedBase, availRingBase := none,
+        mmioNotifyAddr := none, devOracle := devOracle }
+    let writable : List MemRange := [(ownerBase, OWNER_TABLE_BYTES), (stateOutBase, STATE_OUT_BYTES)]
+    let lastUsed := readU16 init.mem0 stateOutBase
+    let usedIdx := readU16 (devOracle 0) (usedBase + 2#64)
+    let slot := lastUsed.toNat % 256
+    let idAddr := usedBase + BitVec.ofNat 64 (4 + 8 * slot)
+    let lenAddr := usedBase + BitVec.ofNat 64 (8 + 8 * slot)
+    let elemId := readU32 (devOracle 1) idAddr
+    let elemLen := readU32 (devOracle 2) lenAddr
+    ∃ post : DmaPostState,
+      execVirtioDmaAbi cfg virtioRxConsumeValidateBytes writable 32 init = some post ∧
+      zeroDoubleFetch post.trace ∧
+      dmaAcquireOrdered post.trace ∧
+      memFramePreserved init.mem0 post.abi.mem writable ∧
+      post.abi.rbx = init.rbx0 ∧
+      post.abi.rbp = init.rbp0 ∧
+      post.abi.r12 = init.r12_0 ∧
+      post.abi.r13 = init.r13_0 ∧
+      post.abi.r14 = init.r14_0 ∧
+      post.abi.r15 = init.r15_0 ∧
+      post.abi.rsp = init.rsp0 + 8#64 ∧
+      post.abi.retPc = init.retAddr ∧
+      (usedIdx = lastUsed →
+        post.abi.rax = 0#64 ∧ post.abi.mem = init.mem0 ∧
+        post.trace = [.readUsedIdx (usedBase + 2#64) usedIdx] ∧ post.dmaReadSeq = 1) ∧
+      (usedIdx ≠ lastUsed → 256 ≤ elemId.toNat →
+        post.abi.rax = (-1 : BitVec 64) ∧ post.abi.mem = init.mem0 ∧ post.dmaReadSeq = 3) ∧
+      (usedIdx ≠ lastUsed → elemId.toNat < 256 →
+        init.mem0 (ownerBase + BitVec.zeroExtend 64 elemId) ≠ 1 →
+        post.abi.rax = (-2 : BitVec 64) ∧ post.abi.mem = init.mem0 ∧ post.dmaReadSeq = 3) ∧
+      (usedIdx ≠ lastUsed → elemId.toNat < 256 →
+        init.mem0 (ownerBase + BitVec.zeroExtend 64 elemId) = 1 →
+        maxPktLen.toInt < (BitVec.zeroExtend 64 elemLen).toInt →
+        post.abi.rax = (-3 : BitVec 64) ∧ post.abi.mem = init.mem0 ∧ post.dmaReadSeq = 3) ∧
+      (usedIdx ≠ lastUsed → ∀ hIdLt : elemId.toNat < 256,
+        init.mem0 (ownerBase + BitVec.zeroExtend 64 elemId) = 1 →
+        (BitVec.zeroExtend 64 elemLen).toInt ≤ maxPktLen.toInt →
+        post.abi.rax = 1#64 ∧
+        post.dmaReadSeq = 3 ∧
+        post.trace = [.readUsedIdx (usedBase + 2#64) usedIdx,
+                      .dmaAcquire,
+                      .readUsedElem slot .id idAddr elemId,
+                      .readUsedElem slot .len lenAddr elemLen] ∧
+        post.abi.mem (ownerBase + BitVec.zeroExtend 64 elemId) = 0 ∧
+        (∀ j : Fin 256, j.val ≠ elemId.toNat →
+          post.abi.mem (ownerBase + BitVec.ofNat 64 j.val) =
+            init.mem0 (ownerBase + BitVec.ofNat 64 j.val)) ∧
+        ownerTableOf post.abi.mem ownerBase =
+          updateOwner (ownerTableOf init.mem0 ownerBase) ⟨elemId.toNat, hIdLt⟩ .cpu ∧
+        readU64 post.abi.mem stateOutBase = BitVec.ofNat 64 ((lastUsed.toNat + 1) % 65536) ∧
+        readU64 post.abi.mem (stateOutBase + 8#64) = BitVec.zeroExtend 64 elemId ∧
+        readU64 post.abi.mem (stateOutBase + 16#64) = BitVec.zeroExtend 64 elemLen ∧
+        (readU64 post.abi.mem (stateOutBase + 8#64)).toNat < 256 ∧
+        (readU64 post.abi.mem (stateOutBase + 16#64)).toInt ≤ maxPktLen.toInt) := by
+  intro usedBase ownerBase stateOutBase maxPktLen cfg writable lastUsed usedIdx slot idAddr lenAddr elemId elemLen
+  rcases hpre with ⟨_, hrd, hnwU, hnwO, hnwS, hnwRZ, hdUO, hdUS, hdOS, hdURZ, hdORZ, hdSRZ⟩
+  let usedR  : MemRange := (usedBase, USED_RING_BYTES)
+  let ownerR : MemRange := (ownerBase, OWNER_TABLE_BYTES)
+  let stateR : MemRange := (stateOutBase, STATE_OUT_BYTES)
+  let rzR    : MemRange := (init.rsp0 - 128#64, 128#64)
+  -- Authorization & non-red-zone facts for all fixed accesses
+  have hInU_idx : inRangeSpanB (usedBase + 2#64) 2 usedR = true :=
+    inRangeSpanB_add_of_bounds usedBase 2 2 2052 (by omega) (by omega)
+  have hNotRZ_idx : inRangeSpanB (usedBase + 2#64) 2 rzR = false :=
+    not_inRangeSpanB_of_disjoint usedR rzR _ 2 (by omega) (by omega) hnwU hnwRZ hdURZ hInU_idx
+  have hOff_idx : (usedBase + 2#64 - usedBase).toNat = 2 := by
+    have : usedBase + 2#64 - usedBase = 2#64 := by bv_omega
+    rw [this]; rfl
+  have hInS_0_2 : inRangeSpanB stateOutBase 2 stateR = true := by
+    have h := inRangeSpanB_add_of_bounds stateOutBase 0 2 24 (by omega) (by omega)
+    rw [show BitVec.ofNat 64 0 = 0#64 from rfl, BitVec.add_zero] at h
+    exact h
+  have hNotU_s0 : inRangeSpanB stateOutBase 2 usedR = false :=
+    not_inRangeSpanB_of_disjoint stateR usedR _ 2 (by omega) (by omega) hnwS hnwU
+      (rangesDisjointB_symm usedR stateR hdUS) hInS_0_2
+  have hNotRZ_s0 : inRangeSpanB stateOutBase 2 rzR = false :=
+    not_inRangeSpanB_of_disjoint stateR rzR _ 2 (by omega) (by omega) hnwS hnwRZ hdSRZ hInS_0_2
+  -- Start execution from pc = 0x00
+  have hdec := decodeVirtioDmaProgram_consume
+  -- Step 1..3: load used.idx, load last_used_idx, cmp32
+  have hStep012 : ∀ f,
+      execVirtioDmaLoop cfg (f + 4) consumeDecoded 0x00 init.retAddr (initDmaState writable init) =
+      let st3 : DmaState :=
+        { memSt := { initMemStateFromAbi writable init with
+                     rax := BitVec.zeroExtend 64 usedIdx,
+                     r8 := BitVec.zeroExtend 64 lastUsed,
+                     flags := subFlags (BitVec.zeroExtend 32 usedIdx) (BitVec.zeroExtend 32 lastUsed) },
+          dmaReadSeq := 1,
+          traceRev := [.readUsedIdx (usedBase + 2#64) usedIdx],
+          redZoneClean := true }
+      execVirtioDmaLoop cfg (f + 1) consumeDecoded 0x0b init.retAddr st3 := by
+    intro f
+    rw [show f + 4 = (f + 3) + 1 by omega]
+    rw [step_loadZx16 (by rfl : findVirtioInstr consumeDecoded 0x00 =
+          some ⟨0x00, 0x04, .loadZx16 .rax { base := some .rdi, index := none, disp := some 2#64 }⟩)]
+    have hread1 : readMem16Dma cfg (initDmaState writable init)
+        { base := some .rdi, index := none, disp := some 2#64 } =
+        (usedIdx,
+         { memSt := initMemStateFromAbi writable init,
+           dmaReadSeq := 1,
+           traceRev := [.readUsedIdx (usedBase + 2#64) usedIdx],
+           redZoneClean := true }) := by
+      unfold readMem16Dma
+      simp only [cfg, initDmaState, initMemStateFromAbi, evalMemAddr, getReg64,
+        isRedZoneAccess, canReadCaller, hrd, inAnyRangeSpanB, hInU_idx, hNotRZ_idx, hOff_idx,
+        Bool.or_false, Bool.true_or, Bool.not_true, Bool.not_false, Bool.and_true,
+        ↓reduceIte, beq_self_eq_true, usedBase, usedIdx, usedR, rzR]
+    dsimp only; rw [hread1]
+    rw [show f + 3 = (f + 2) + 1 by omega]
+    rw [step_loadZx16 (by rfl : findVirtioInstr consumeDecoded 0x04 =
+          some ⟨0x04, 0x08, .loadZx16 .r8 { base := some .rdx, index := none, disp := none }⟩)]
+    have hread2 : readMem16Dma cfg
+        { memSt := setReg64 (initMemStateFromAbi writable init) .rax (BitVec.zeroExtend 64 usedIdx),
+          dmaReadSeq := 1,
+          traceRev := [.readUsedIdx (usedBase + 2#64) usedIdx],
+          redZoneClean := true }
+        { base := some .rdx, index := none, disp := none } =
+        (lastUsed,
+         { memSt := setReg64 (initMemStateFromAbi writable init) .rax (BitVec.zeroExtend 64 usedIdx),
+           dmaReadSeq := 1,
+           traceRev := [.readUsedIdx (usedBase + 2#64) usedIdx],
+           redZoneClean := true }) := by
+      unfold readMem16Dma
+      simp only [cfg, setReg64, initMemStateFromAbi, evalMemAddr, getReg64,
+        isRedZoneAccess, canReadCaller, writable, inAnyRangeSpanB, hInS_0_2, hNotU_s0, hNotRZ_s0,
+        Bool.or_false, Bool.or_true, Bool.not_true, Bool.not_false, Bool.and_true,
+        Bool.false_eq_true, ↓reduceIte, stateOutBase, lastUsed, usedR, stateR, rzR]
+    dsimp only; rw [hread2]
+    rw [show f + 2 = (f + 1) + 1 by omega]
+    rw [step_cmp32RR (by rfl : findVirtioInstr consumeDecoded 0x08 =
+          some ⟨0x08, 0x0b, .cmp32RR .rax .r8⟩)]
+    simp only [setReg64, getReg32, getReg64, extract32_zext64_16]
+  -- Now split on usedIdx = lastUsed
+  by_cases hEmpty : usedIdx = lastUsed
+  · -- Case 1: Empty ring -> return 0
+    have hEq32 : (BitVec.zeroExtend 32 usedIdx == BitVec.zeroExtend 32 lastUsed) = true := by
+      rw [hEmpty]; simp
+    have hExec : execVirtioDmaAbi cfg virtioRxConsumeValidateBytes writable 32 init =
+        some {
+          abi := { rax := 0#64, rbx := init.rbx0, rbp := init.rbp0,
+                   r12 := init.r12_0, r13 := init.r13_0, r14 := init.r14_0, r15 := init.r15_0,
+                   rsp := init.rsp0 + 8#64, retPc := init.retAddr,
+                   flags := logicFlags 0#32, mem := init.mem0 },
+          trace := [.readUsedIdx (usedBase + 2#64) usedIdx],
+          dmaReadSeq := 1 } := by
+      unfold execVirtioDmaAbi; rw [hdec]; dsimp only
+      change execVirtioDmaLoop cfg (28 + 4) consumeDecoded 0x00 init.retAddr (initDmaState writable init) = _
+      rw [hStep012 28]
+      dsimp only
+      rw [step_jcc (by rfl : findVirtioInstr consumeDecoded 0x0b = some ⟨0x0b, 0x0d, .jcc .e 0x5c⟩)
+            (by rw [evalCond_e_subFlags32, hEq32])]
+      simp only [↓reduceIte]
+      change execVirtioDmaLoop cfg (27 + 1) _ _ _ _ = _
+      rw [step_xor32RR (by rfl : findVirtioInstr consumeDecoded 0x5c = some ⟨0x5c, 0x5e, .xor32RR .rax .rax⟩)]
+      change execVirtioDmaLoop cfg (26 + 1) _ _ _ _ = _
+      rw [step_ret_ok (by rfl : findVirtioInstr consumeDecoded 0x5e = some ⟨0x5e, 0x5f, .ret⟩)
+            rfl rfl rfl rfl rfl]
+      simp [setReg32, setReg64, getReg32, getReg64, BitVec.xor_self]
+    refine ⟨_, hExec, ?_, ?_, memFramePreserved_refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩
+    · simp [zeroDoubleFetch, countReadUsedIdx, countReadUsedId, countReadUsedLen]
+    · intro k sl fl a v hk; cases k <;> simp at hk
+    · intro _; exact ⟨rfl, rfl, rfl, rfl⟩
+    · intro hne; exact absurd hEmpty hne
+    · intro hne; exact absurd hEmpty hne
+    · intro hne; exact absurd hEmpty hne
+    · intro hne; exact absurd hEmpty hne
+  · -- Non-empty ring: lfence, compute slot, read id and len ONCE EACH!
+    have hNe32 : (BitVec.zeroExtend 32 usedIdx == BitVec.zeroExtend 32 lastUsed) = false := by
+      apply beq_false_of_ne
+      intro heq
+      apply hEmpty
+      apply BitVec.eq_of_toNat_eq
+      have h1 := congrArg BitVec.toNat heq
+      have hu := usedIdx.isLt; have hl := lastUsed.isLt
+      simp only [BitVec.toNat_setWidth] at h1
+      rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at h1
+      exact h1
+    have hSlotLt : slot < 256 := Nat.mod_lt _ (by omega)
+    have hInU_id : inRangeSpanB idAddr 4 usedR = true :=
+      inRangeSpanB_add_of_bounds usedBase (4 + 8 * slot) 4 2052 (by omega) (by omega)
+    have hNotRZ_id : inRangeSpanB idAddr 4 rzR = false :=
+      not_inRangeSpanB_of_disjoint usedR rzR _ 4 (by omega) (by omega) hnwU hnwRZ hdURZ hInU_id
+    have hOff_id : (idAddr - usedBase).toNat = 4 + 8 * slot := by
+      have : idAddr - usedBase = BitVec.ofNat 64 (4 + 8 * slot) := by dsimp only [idAddr]; bv_omega
+      rw [this, BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+    have hInU_len : inRangeSpanB lenAddr 4 usedR = true :=
+      inRangeSpanB_add_of_bounds usedBase (8 + 8 * slot) 4 2052 (by omega) (by omega)
+    have hNotRZ_len : inRangeSpanB lenAddr 4 rzR = false :=
+      not_inRangeSpanB_of_disjoint usedR rzR _ 4 (by omega) (by omega) hnwU hnwRZ hdURZ hInU_len
+    have hOff_len : (lenAddr - usedBase).toNat = 8 + 8 * slot := by
+      have : lenAddr - usedBase = BitVec.ofNat 64 (8 + 8 * slot) := by dsimp only [lenAddr]; bv_omega
+      rw [this, BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+    have hIdAddrEq : usedBase + (BitVec.ofNat 64 slot <<< 3#64) + 4#64 = idAddr := by
+      rw [bv64_zext_u32_shl3 slot hSlotLt]
+      dsimp only [idAddr]
+      have h4 : BitVec.ofNat 64 (4 + 8 * slot) = BitVec.ofNat 64 (8 * slot) + 4#64 := by
+        apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_ofNat, BitVec.toNat_add]
+        omega
+      rw [h4, BitVec.add_assoc]
+    have hLenAddrEq : usedBase + (BitVec.ofNat 64 slot <<< 3#64) + 8#64 = lenAddr := by
+      rw [bv64_zext_u32_shl3 slot hSlotLt]
+      dsimp only [lenAddr]
+      have h8 : BitVec.ofNat 64 (8 + 8 * slot) = BitVec.ofNat 64 (8 * slot) + 8#64 := by
+        apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_ofNat, BitVec.toNat_add]
+        omega
+      rw [h8, BitVec.add_assoc]
+    have hSlotBv : BitVec.zeroExtend 64 (BitVec.zeroExtend 32 lastUsed &&& 0xff#32) = BitVec.ofNat 64 slot := by
+      apply BitVec.eq_of_toNat_eq
+      rw [BitVec.toNat_setWidth, bv32_and_ff_toNat, BitVec.toNat_ofNat]
+    -- Common trace after reading id and len
+    let trAfterReadsRev : List DmaEvent :=
+      [.readUsedElem slot .len lenAddr elemLen,
+       .readUsedElem slot .id idAddr elemId,
+       .dmaAcquire,
+       .readUsedIdx (usedBase + 2#64) usedIdx]
+    have hTrZdf : zeroDoubleFetch trAfterReadsRev.reverse := by
+      simp [trAfterReadsRev, zeroDoubleFetch, countReadUsedIdx, countReadUsedId, countReadUsedLen]
+    have hTrAcq : dmaAcquireOrdered trAfterReadsRev.reverse := by
+      intro k sl fl a v hk
+      match k with
+      | 0 => simp [trAfterReadsRev] at hk
+      | 1 => simp [trAfterReadsRev] at hk
+      | 2 => exact ⟨0, 1, usedBase + 2#64, usedIdx, by omega, by omega, rfl, rfl⟩
+      | 3 => exact ⟨0, 1, usedBase + 2#64, usedIdx, by omega, by omega, rfl, rfl⟩
+      | k + 4 => simp [trAfterReadsRev] at hk
+    -- Step from pc = 0x0b through pc = 0x2b (after cmp $0x100, %r10d)
+    have hStepTo2b : ∀ f,
+        execVirtioDmaLoop cfg (f + 11) consumeDecoded 0x00 init.retAddr (initDmaState writable init) =
+        let st2b : DmaState :=
+          { memSt := { initMemStateFromAbi writable init with
+                       rax := BitVec.zeroExtend 64 usedIdx,
+                       r8  := BitVec.zeroExtend 64 lastUsed,
+                       r9  := BitVec.ofNat 64 slot,
+                       r10 := BitVec.zeroExtend 64 elemId,
+                       r11 := BitVec.zeroExtend 64 elemLen,
+                       flags := subFlags elemId 0x100#32 },
+            dmaReadSeq := 3,
+            traceRev := trAfterReadsRev,
+            redZoneClean := true }
+        execVirtioDmaLoop cfg (f + 1) consumeDecoded 0x2b init.retAddr st2b := by
+      intro f
+      rw [show f + 11 = (f + 7) + 4 by omega, hStep012 (f + 7)]
+      dsimp only
+      rw [step_jcc (by rfl : findVirtioInstr consumeDecoded 0x0b = some ⟨0x0b, 0x0d, .jcc .e 0x5c⟩)
+            (by rw [evalCond_e_subFlags32, hNe32])]
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      rw [show f + 7 = (f + 6) + 1 by omega]
+      rw [step_lfence (by rfl : findVirtioInstr consumeDecoded 0x0d = some ⟨0x0d, 0x10, .lfence⟩)]
+      rw [show f + 6 = (f + 5) + 1 by omega]
+      rw [step_mov32RR (by rfl : findVirtioInstr consumeDecoded 0x10 = some ⟨0x10, 0x13, .mov32RR .r9 .r8⟩)]
+      rw [show f + 5 = (f + 4) + 1 by omega]
+      rw [step_and32Imm (by rfl : findVirtioInstr consumeDecoded 0x13 = some ⟨0x13, 0x1a, .and32Imm .r9 0xff#32⟩)]
+      simp only [setReg32, setReg64, getReg32, getReg64, extract32_zext64_16, extract32_zext64_32, hSlotBv]
+      rw [show f + 4 = (f + 3) + 1 by omega]
+      rw [step_load32 (by rfl : findVirtioInstr consumeDecoded 0x1a =
+            some ⟨0x1a, 0x1f, .load32 .r10 { base := some .rdi, index := some (.r9, 3), disp := some 4#64 }⟩)]
+      have hreadId : ∀ fls, readMem32Dma cfg
+          { memSt := { initMemStateFromAbi writable init with
+                       rax := BitVec.zeroExtend 64 usedIdx,
+                       r8 := BitVec.zeroExtend 64 lastUsed,
+                       r9 := BitVec.ofNat 64 slot,
+                       flags := fls },
+            dmaReadSeq := 1,
+            traceRev := [.dmaAcquire, .readUsedIdx (usedBase + 2#64) usedIdx],
+            redZoneClean := true }
+          { base := some .rdi, index := some (.r9, 3), disp := some 4#64 } =
+          (elemId,
+           { memSt := { initMemStateFromAbi writable init with
+                        rax := BitVec.zeroExtend 64 usedIdx,
+                        r8 := BitVec.zeroExtend 64 lastUsed,
+                        r9 := BitVec.ofNat 64 slot,
+                        flags := fls },
+             dmaReadSeq := 2,
+             traceRev := [.readUsedElem slot .id idAddr elemId,
+                          .dmaAcquire, .readUsedIdx (usedBase + 2#64) usedIdx],
+             redZoneClean := true }) := by
+        intro fls
+        unfold readMem32Dma
+        simp only [cfg, evalMemAddr, getReg64, initMemStateFromAbi, hIdAddrEq,
+          isRedZoneAccess, canReadCaller, hrd, inAnyRangeSpanB, hInU_id, hNotRZ_id, hOff_id,
+          Bool.or_false, Bool.true_or, Bool.not_true, Bool.not_false, Bool.and_true, ↓reduceIte,
+          usedBase, idAddr, elemId, usedR, rzR]
+        have hc1 : (4 ≤ 4 + 8 * slot && 4 + 8 * slot < 2052 && (4 + 8 * slot - 4) % 8 == 0) = true := by
+          have : 4 ≤ 4 + 8 * slot := by omega
+          have : 4 + 8 * slot < 2052 := by omega
+          have : (4 + 8 * slot - 4) % 8 = 0 := by omega
+          simp [*]
+        have hdiv : (4 + 8 * slot - 4) / 8 = slot := by omega
+        simp only [hc1, ↓reduceIte, hdiv]
+      dsimp only; rw [hreadId]
+      simp only [setReg32, setReg64]
+      rw [show f + 3 = (f + 2) + 1 by omega]
+      rw [step_load32 (by rfl : findVirtioInstr consumeDecoded 0x1f =
+            some ⟨0x1f, 0x24, .load32 .r11 { base := some .rdi, index := some (.r9, 3), disp := some 8#64 }⟩)]
+      have hreadLen : ∀ fls, readMem32Dma cfg
+          { memSt := { initMemStateFromAbi writable init with
+                       rax := BitVec.zeroExtend 64 usedIdx,
+                       r8 := BitVec.zeroExtend 64 lastUsed,
+                       r9 := BitVec.ofNat 64 slot,
+                       r10 := BitVec.zeroExtend 64 elemId,
+                       flags := fls },
+            dmaReadSeq := 2,
+            traceRev := [.readUsedElem slot .id idAddr elemId,
+                         .dmaAcquire, .readUsedIdx (usedBase + 2#64) usedIdx],
+            redZoneClean := true }
+          { base := some .rdi, index := some (.r9, 3), disp := some 8#64 } =
+          (elemLen,
+           { memSt := { initMemStateFromAbi writable init with
+                        rax := BitVec.zeroExtend 64 usedIdx,
+                        r8 := BitVec.zeroExtend 64 lastUsed,
+                        r9 := BitVec.ofNat 64 slot,
+                        r10 := BitVec.zeroExtend 64 elemId,
+                        flags := fls },
+             dmaReadSeq := 3,
+             traceRev := trAfterReadsRev,
+             redZoneClean := true }) := by
+        intro fls
+        unfold readMem32Dma
+        simp only [cfg, evalMemAddr, getReg64, initMemStateFromAbi, hLenAddrEq,
+          isRedZoneAccess, canReadCaller, hrd, inAnyRangeSpanB, hInU_len, hNotRZ_len, hOff_len,
+          Bool.or_false, Bool.true_or, Bool.not_true, Bool.not_false, Bool.and_true, ↓reduceIte,
+          usedBase, lenAddr, elemLen, usedR, rzR, trAfterReadsRev]
+        have hc1 : (4 ≤ 8 + 8 * slot && 8 + 8 * slot < 2052 && (8 + 8 * slot - 4) % 8 == 0) = false := by
+          have : (8 + 8 * slot - 4) % 8 = 4 := by omega
+          simp [this]
+        have hc2 : (8 ≤ 8 + 8 * slot && 8 + 8 * slot < 2052 && (8 + 8 * slot - 8) % 8 == 0) = true := by
+          have : 8 ≤ 8 + 8 * slot := by omega
+          have : 8 + 8 * slot < 2052 := by omega
+          have : (8 + 8 * slot - 8) % 8 = 0 := by omega
+          simp [*]
+        have hdiv : (8 + 8 * slot - 8) / 8 = slot := by omega
+        simp only [hc1, hc2, Bool.false_eq_true, ↓reduceIte, hdiv]
+      dsimp only; rw [hreadLen]
+      simp only [setReg32, setReg64]
+      rw [show f + 2 = (f + 1) + 1 by omega]
+      rw [step_cmp32Imm (by rfl : findVirtioInstr consumeDecoded 0x24 =
+            some ⟨0x24, 0x2b, .cmp32Imm .r10 0x100#32⟩)]
+      simp only [getReg32, getReg64, extract32_zext64_32]
+    -- Now split on elemId.toNat < 256
+    by_cases hIdLt : elemId.toNat < 256
+    · -- elemId < 256: branch at 0x2b NOT taken! Read owner_table[elemId]
+      have hJaeFalse : evalCond .ae (subFlags elemId 0x100#32) = some false := by
+        rw [evalCond_ae_subFlags32]
+        have h256 : (0x100#32 : BitVec 32).toNat = 256 := rfl
+        rw [h256]; simp [show ¬ (256 ≤ elemId.toNat) by omega]
+      have hIdBvEq : BitVec.zeroExtend 64 elemId = BitVec.ofNat 64 elemId.toNat := by
+        apply BitVec.eq_of_toNat_eq
+        simp only [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+      have hInO_id : inRangeSpanB (ownerBase + BitVec.zeroExtend 64 elemId) 1 ownerR = true := by
+        rw [hIdBvEq]; exact inRangeSpanB_add_of_bounds ownerBase elemId.toNat 1 256 (by omega) (by omega)
+      have hNotU_o : inRangeSpanB (ownerBase + BitVec.zeroExtend 64 elemId) 1 usedR = false :=
+        not_inRangeSpanB_of_disjoint ownerR usedR _ 1 (by omega) (by omega) hnwO hnwU
+          (rangesDisjointB_symm usedR ownerR hdUO) hInO_id
+      have hNotRZ_o : inRangeSpanB (ownerBase + BitVec.zeroExtend 64 elemId) 1 rzR = false :=
+        not_inRangeSpanB_of_disjoint ownerR rzR _ 1 (by omega) (by omega) hnwO hnwRZ hdORZ hInO_id
+      let ownerByte : UInt8 := init.mem0 (ownerBase + BitVec.zeroExtend 64 elemId)
+      have hStepTo35 : ∀ f,
+          execVirtioDmaLoop cfg (f + 14) consumeDecoded 0x00 init.retAddr (initDmaState writable init) =
+          let st35 : DmaState :=
+            { memSt := { initMemStateFromAbi writable init with
+                         rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                         r8  := BitVec.zeroExtend 64 lastUsed,
+                         r9  := BitVec.ofNat 64 slot,
+                         r10 := BitVec.zeroExtend 64 elemId,
+                         r11 := BitVec.zeroExtend 64 elemLen,
+                         flags := subFlags (BitVec.zeroExtend 32 ownerByte.toBitVec) 1#32 },
+              dmaReadSeq := 3,
+              traceRev := trAfterReadsRev,
+              redZoneClean := true }
+          execVirtioDmaLoop cfg (f + 1) consumeDecoded 0x35 init.retAddr st35 := by
+        intro f
+        rw [show f + 14 = (f + 3) + 11 by omega, hStepTo2b (f + 3)]
+        dsimp only
+        rw [step_jcc (by rfl : findVirtioInstr consumeDecoded 0x2b = some ⟨0x2b, 0x2d, .jcc .ae 0x5f⟩) hJaeFalse]
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        rw [show f + 3 = (f + 2) + 1 by omega]
+        rw [step_loadZx8 (by rfl : findVirtioInstr consumeDecoded 0x2d =
+              some ⟨0x2d, 0x32, .loadZx8 .rax { base := some .rsi, index := some (.r10, 0), disp := none }⟩)]
+        have hreadOwn : readMem8Dma cfg
+            { memSt := { initMemStateFromAbi writable init with
+                         rax := BitVec.zeroExtend 64 usedIdx,
+                         r8 := BitVec.zeroExtend 64 lastUsed,
+                         r9 := BitVec.ofNat 64 slot,
+                         r10 := BitVec.zeroExtend 64 elemId,
+                         r11 := BitVec.zeroExtend 64 elemLen,
+                         flags := subFlags elemId 0x100#32 },
+              dmaReadSeq := 3, traceRev := trAfterReadsRev, redZoneClean := true }
+            { base := some .rsi, index := some (.r10, 0), disp := none } =
+            (ownerByte.toBitVec,
+             { memSt := { initMemStateFromAbi writable init with
+                          rax := BitVec.zeroExtend 64 usedIdx,
+                          r8 := BitVec.zeroExtend 64 lastUsed,
+                          r9 := BitVec.ofNat 64 slot,
+                          r10 := BitVec.zeroExtend 64 elemId,
+                          r11 := BitVec.zeroExtend 64 elemLen,
+                          flags := subFlags elemId 0x100#32 },
+               dmaReadSeq := 3, traceRev := trAfterReadsRev, redZoneClean := true }) := by
+          unfold readMem8Dma
+          simp only [cfg, evalMemAddr, getReg64, initMemStateFromAbi, targetsUsedRing,
+            isRedZoneAccess, canReadCaller, writable, inAnyRangeSpanB, hInO_id, hNotU_o, hNotRZ_o,
+            Bool.or_false, Bool.or_true, Bool.true_or, Bool.not_true, Bool.not_false, Bool.and_true,
+            Bool.false_eq_true, ↓reduceIte, readU8Bv, ownerBase, ownerByte, ownerR, usedR, rzR]
+        dsimp only; rw [hreadOwn]
+        rw [show f + 2 = (f + 1) + 1 by omega]
+        rw [step_cmp32Imm (by rfl : findVirtioInstr consumeDecoded 0x32 =
+              some ⟨0x32, 0x35, .cmp32Imm .rax 1#32⟩)]
+        simp only [setReg64, getReg32, getReg64, extract32_zext64_8]
+      -- Split on ownerByte = 1
+      by_cases hOwn1 : ownerByte = 1
+      · -- ownerByte = 1 (device-owned): check len <= maxPktLen!
+        have hJneFalse : evalCond .ne (subFlags (BitVec.zeroExtend 32 ownerByte.toBitVec) 1#32) = some false := by
+          rw [evalCond_ne_subFlags32, hOwn1]; rfl
+        by_cases hLenOk : (BitVec.zeroExtend 64 elemLen).toInt ≤ maxPktLen.toInt
+        · -- Case 5: VALID_PKT!
+          have hJgFalse : evalCond .g (subFlags (BitVec.zeroExtend 64 elemLen) maxPktLen) = some false := by
+            rw [evalCond_g_subFlags64]
+            simp only [show ¬ (maxPktLen.toInt < (BitVec.zeroExtend 64 elemLen).toInt) by omega, decide_false]
+          have hInS0 : inRangeSpanB stateOutBase 8 stateR = true := by
+            have h := inRangeSpanB_add_of_bounds stateOutBase 0 8 24 (by omega) (by omega)
+            rw [show BitVec.ofNat 64 0 = 0#64 from rfl, BitVec.add_zero] at h
+            exact h
+          have hInS8 : inRangeSpanB (stateOutBase + 8#64) 8 stateR = true :=
+            inRangeSpanB_add_of_bounds stateOutBase 8 8 24 (by omega) (by omega)
+          have hInS16 : inRangeSpanB (stateOutBase + 16#64) 8 stateR = true :=
+            inRangeSpanB_add_of_bounds stateOutBase 16 8 24 (by omega) (by omega)
+          have hNotRZ_s0_8 : inRangeSpanB stateOutBase 8 rzR = false :=
+            not_inRangeSpanB_of_disjoint stateR rzR _ 8 (by omega) (by omega) hnwS hnwRZ hdSRZ hInS0
+          have hNotRZ_s8 : inRangeSpanB (stateOutBase + 8#64) 8 rzR = false :=
+            not_inRangeSpanB_of_disjoint stateR rzR _ 8 (by omega) (by omega) hnwS hnwRZ hdSRZ hInS8
+          have hNotRZ_s16 : inRangeSpanB (stateOutBase + 16#64) 8 rzR = false :=
+            not_inRangeSpanB_of_disjoint stateR rzR _ 8 (by omega) (by omega) hnwS hnwRZ hdSRZ hInS16
+          let nextLastUsed : BitVec 64 := BitVec.ofNat 64 ((lastUsed.toNat + 1) % 65536)
+          let mem1 : Mem := writeU8Bv init.mem0 (ownerBase + BitVec.zeroExtend 64 elemId) 0#8
+          let mem2 : Mem := writeU64 mem1 stateOutBase nextLastUsed
+          let mem3 : Mem := writeU64 mem2 (stateOutBase + 8#64) (BitVec.zeroExtend 64 elemId)
+          let mem4 : Mem := writeU64 mem3 (stateOutBase + 16#64) (BitVec.zeroExtend 64 elemLen)
+          have hNextEq : BitVec.zeroExtend 64 ((BitVec.zeroExtend 32 lastUsed + 1#32) &&& 0xffff#32) = nextLastUsed := by
+            apply BitVec.eq_of_toNat_eq
+            rw [BitVec.toNat_setWidth, bv32_inc_and_ffff_toNat]
+            simp only [nextLastUsed, BitVec.toNat_ofNat]
+          have hExec : execVirtioDmaAbi cfg virtioRxConsumeValidateBytes writable 32 init =
+              some {
+                abi := { rax := 1#64, rbx := init.rbx0, rbp := init.rbp0,
+                         r12 := init.r12_0, r13 := init.r13_0, r14 := init.r14_0, r15 := init.r15_0,
+                         rsp := init.rsp0 + 8#64, retPc := init.retAddr,
+                         flags := logicFlags ((BitVec.zeroExtend 32 lastUsed + 1#32) &&& 0xffff#32),
+                         mem := mem4 },
+                trace := trAfterReadsRev.reverse,
+                dmaReadSeq := 3 } := by
+            unfold execVirtioDmaAbi; rw [hdec]; dsimp only
+            change execVirtioDmaLoop cfg (18 + 14) consumeDecoded 0x00 init.retAddr (initDmaState writable init) = _
+            rw [hStepTo35 18]
+            dsimp only
+            rw [step_jcc (by rfl : findVirtioInstr consumeDecoded 0x35 = some ⟨0x35, 0x37, .jcc .ne 0x67⟩) hJneFalse]
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            change execVirtioDmaLoop cfg (17 + 1) _ _ _ _ = _
+            rw [step_cmp64RR (by rfl : findVirtioInstr consumeDecoded 0x37 = some ⟨0x37, 0x3a, .cmp64RR .r11 .rcx⟩)]
+            simp only [getReg64]
+            change execVirtioDmaLoop cfg (16 + 1) _ _ _ _ = _
+            rw [step_jcc (by rfl : findVirtioInstr consumeDecoded 0x3a = some ⟨0x3a, 0x3c, .jcc .g 0x6f⟩) hJgFalse]
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            change execVirtioDmaLoop cfg (15 + 1) _ _ _ _ = _
+            rw [step_store8Imm (by rfl : findVirtioInstr consumeDecoded 0x3c =
+                  some ⟨0x3c, 0x41, .store8Imm { base := some .rsi, index := some (.r10, 0), disp := none } 0#8⟩)]
+            have hW1 : ∀ fls, writeMem8Dma
+                { memSt := { initMemStateFromAbi writable init with
+                             rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                             r8 := BitVec.zeroExtend 64 lastUsed, r9 := BitVec.ofNat 64 slot,
+                             r10 := BitVec.zeroExtend 64 elemId, r11 := BitVec.zeroExtend 64 elemLen,
+                             flags := fls },
+                  dmaReadSeq := 3, traceRev := trAfterReadsRev, redZoneClean := true }
+                { base := some .rsi, index := some (.r10, 0), disp := none } 0#8 =
+                { memSt := { initMemStateFromAbi writable init with
+                             rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                             r8 := BitVec.zeroExtend 64 lastUsed, r9 := BitVec.ofNat 64 slot,
+                             r10 := BitVec.zeroExtend 64 elemId, r11 := BitVec.zeroExtend 64 elemLen,
+                             flags := fls, mem := mem1 },
+                  dmaReadSeq := 3, traceRev := trAfterReadsRev, redZoneClean := true } := by
+              intro fls; unfold writeMem8Dma
+              simp only [evalMemAddr, getReg64, initMemStateFromAbi, isRedZoneAccess, writable,
+                inAnyRangeSpanB, hInO_id, hNotRZ_o, Bool.or_false, Bool.true_or, Bool.not_false,
+                Bool.not_true, Bool.and_true, writeU8BvCond, writeU8Cond_true,
+                ownerBase, ownerR, rzR, mem1, writeU8Bv]
+            rw [hW1]
+            change execVirtioDmaLoop cfg (14 + 1) _ _ _ _ = _
+            rw [step_inc32R (by rfl : findVirtioInstr consumeDecoded 0x41 = some ⟨0x41, 0x44, .inc32R .r8⟩)]
+            change execVirtioDmaLoop cfg (13 + 1) _ _ _ _ = _
+            rw [step_and32Imm (by rfl : findVirtioInstr consumeDecoded 0x44 = some ⟨0x44, 0x4b, .and32Imm .r8 0xffff#32⟩)]
+            simp only [setReg32, setReg64, getReg32, getReg64, extract32_zext64_16, extract32_zext64_32, hNextEq]
+            change execVirtioDmaLoop cfg (12 + 1) _ _ _ _ = _
+            rw [step_store64 (by rfl : findVirtioInstr consumeDecoded 0x4b =
+                  some ⟨0x4b, 0x4e, .store64 { base := some .rdx, index := none, disp := none } .r8⟩)]
+            have hW2 : ∀ fls, writeMem64Dma
+                { memSt := { initMemStateFromAbi writable init with
+                             rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                             r8 := nextLastUsed, r9 := BitVec.ofNat 64 slot,
+                             r10 := BitVec.zeroExtend 64 elemId, r11 := BitVec.zeroExtend 64 elemLen,
+                             flags := fls, mem := mem1 },
+                  dmaReadSeq := 3, traceRev := trAfterReadsRev, redZoneClean := true }
+                { base := some .rdx, index := none, disp := none } nextLastUsed =
+                { memSt := { initMemStateFromAbi writable init with
+                             rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                             r8 := nextLastUsed, r9 := BitVec.ofNat 64 slot,
+                             r10 := BitVec.zeroExtend 64 elemId, r11 := BitVec.zeroExtend 64 elemLen,
+                             flags := fls, mem := mem2 },
+                  dmaReadSeq := 3, traceRev := trAfterReadsRev, redZoneClean := true } := by
+              intro fls; unfold writeMem64Dma
+              simp only [evalMemAddr, getReg64, initMemStateFromAbi, isRedZoneAccess, writable,
+                inAnyRangeSpanB, hInS0, hNotRZ_s0_8, Bool.or_false, Bool.or_true, Bool.not_false,
+                Bool.not_true, Bool.and_true, writeU64Cond, writeU8BvCond, writeU8Cond_true,
+                stateOutBase, stateR, rzR, mem2, writeU64, writeU8Bv]
+            simp only [getReg64]; rw [hW2]
+            change execVirtioDmaLoop cfg (11 + 1) _ _ _ _ = _
+            rw [step_store64 (by rfl : findVirtioInstr consumeDecoded 0x4e =
+                  some ⟨0x4e, 0x52, .store64 { base := some .rdx, index := none, disp := some 8#64 } .r10⟩)]
+            have hW3 : ∀ fls, writeMem64Dma
+                { memSt := { initMemStateFromAbi writable init with
+                             rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                             r8 := nextLastUsed, r9 := BitVec.ofNat 64 slot,
+                             r10 := BitVec.zeroExtend 64 elemId, r11 := BitVec.zeroExtend 64 elemLen,
+                             flags := fls, mem := mem2 },
+                  dmaReadSeq := 3, traceRev := trAfterReadsRev, redZoneClean := true }
+                { base := some .rdx, index := none, disp := some 8#64 } (BitVec.zeroExtend 64 elemId) =
+                { memSt := { initMemStateFromAbi writable init with
+                             rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                             r8 := nextLastUsed, r9 := BitVec.ofNat 64 slot,
+                             r10 := BitVec.zeroExtend 64 elemId, r11 := BitVec.zeroExtend 64 elemLen,
+                             flags := fls, mem := mem3 },
+                  dmaReadSeq := 3, traceRev := trAfterReadsRev, redZoneClean := true } := by
+              intro fls; unfold writeMem64Dma
+              simp only [evalMemAddr, getReg64, initMemStateFromAbi, isRedZoneAccess, writable,
+                inAnyRangeSpanB, hInS8, hNotRZ_s8, Bool.or_false, Bool.or_true, Bool.not_false,
+                Bool.not_true, Bool.and_true, writeU64Cond, writeU8BvCond, writeU8Cond_true,
+                stateOutBase, stateR, rzR, mem3, writeU64, writeU8Bv]
+            simp only [getReg64]; rw [hW3]
+            change execVirtioDmaLoop cfg (10 + 1) _ _ _ _ = _
+            rw [step_store64 (by rfl : findVirtioInstr consumeDecoded 0x52 =
+                  some ⟨0x52, 0x56, .store64 { base := some .rdx, index := none, disp := some 16#64 } .r11⟩)]
+            have hW4 : ∀ fls, writeMem64Dma
+                { memSt := { initMemStateFromAbi writable init with
+                             rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                             r8 := nextLastUsed, r9 := BitVec.ofNat 64 slot,
+                             r10 := BitVec.zeroExtend 64 elemId, r11 := BitVec.zeroExtend 64 elemLen,
+                             flags := fls, mem := mem3 },
+                  dmaReadSeq := 3, traceRev := trAfterReadsRev, redZoneClean := true }
+                { base := some .rdx, index := none, disp := some 16#64 } (BitVec.zeroExtend 64 elemLen) =
+                { memSt := { initMemStateFromAbi writable init with
+                             rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                             r8 := nextLastUsed, r9 := BitVec.ofNat 64 slot,
+                             r10 := BitVec.zeroExtend 64 elemId, r11 := BitVec.zeroExtend 64 elemLen,
+                             flags := fls, mem := mem4 },
+                  dmaReadSeq := 3, traceRev := trAfterReadsRev, redZoneClean := true } := by
+              intro fls; unfold writeMem64Dma
+              simp only [evalMemAddr, getReg64, initMemStateFromAbi, isRedZoneAccess, writable,
+                inAnyRangeSpanB, hInS16, hNotRZ_s16, Bool.or_false, Bool.or_true, Bool.not_false,
+                Bool.not_true, Bool.and_true, writeU64Cond, writeU8BvCond, writeU8Cond_true,
+                stateOutBase, stateR, rzR, mem4, writeU64, writeU8Bv]
+            simp only [getReg64]; rw [hW4]
+            change execVirtioDmaLoop cfg (9 + 1) _ _ _ _ = _
+            rw [step_mov32Imm (by rfl : findVirtioInstr consumeDecoded 0x56 = some ⟨0x56, 0x5b, .mov32Imm .rax 1#32⟩)]
+            change execVirtioDmaLoop cfg (8 + 1) _ _ _ _ = _
+            rw [step_ret_ok (by rfl : findVirtioInstr consumeDecoded 0x5b = some ⟨0x5b, 0x5c, .ret⟩)
+                  rfl rfl rfl rfl rfl]
+            rfl
+          -- Prove post-state memory equalities on owner_table and state_out
+          have hOwnDisjS (i : Nat) (hi : i < 256) (off k : Nat) (hoff : off + k < 24) :
+              ownerBase + BitVec.ofNat 64 i ≠ stateOutBase + BitVec.ofNat 64 (off + k) :=
+            bytes_ne_of_disjoint_ranges hnwO hnwS hdOS
+              (inRange_of_add_lt ownerBase i 256 (by omega) hi)
+              (inRange_of_add_lt stateOutBase (off + k) 24 (by omega) hoff)
+          have hMem4_owner (i : Nat) (hi : i < 256) :
+              mem4 (ownerBase + BitVec.ofNat 64 i) = mem1 (ownerBase + BitVec.ofNat 64 i) := by
+            dsimp only [mem4, mem3, mem2]
+            rw [writeU64_at_ne _ _ _ _ (fun k hk => by
+                  have := hOwnDisjS i hi 16 k (by omega)
+                  have hre : stateOutBase + 16#64 + BitVec.ofNat 64 k = stateOutBase + BitVec.ofNat 64 (16 + k) := by bv_omega
+                  rw [hre]; exact this),
+                writeU64_at_ne _ _ _ _ (fun k hk => by
+                  have := hOwnDisjS i hi 8 k (by omega)
+                  have hre : stateOutBase + 8#64 + BitVec.ofNat 64 k = stateOutBase + BitVec.ofNat 64 (8 + k) := by bv_omega
+                  rw [hre]; exact this),
+                writeU64_at_ne _ _ _ _ (fun k hk => by
+                  have := hOwnDisjS i hi 0 k (by omega)
+                  simpa using this)]
+          have hOwnFlip : mem4 (ownerBase + BitVec.zeroExtend 64 elemId) = 0 := by
+            rw [hIdBvEq, hMem4_owner elemId.toNat hIdLt]
+            dsimp only [mem1]; rw [hIdBvEq, writeU8Bv_eq]; rfl
+          have hOwnOther : ∀ j : Fin 256, j.val ≠ elemId.toNat →
+              mem4 (ownerBase + BitVec.ofNat 64 j.val) = init.mem0 (ownerBase + BitVec.ofNat 64 j.val) := by
+            intro j hj
+            rw [hMem4_owner j.val j.isLt]
+            dsimp only [mem1]; rw [hIdBvEq]
+            apply writeU8Bv_ne
+            intro heq
+            have hbv : BitVec.ofNat 64 j.val = BitVec.ofNat 64 elemId.toNat := by bv_omega
+            have hnat := congrArg BitVec.toNat hbv
+            simp only [BitVec.toNat_ofNat] at hnat
+            rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at hnat
+            exact hj hnat
+          have hOwnMap : ownerTableOf mem4 ownerBase =
+              updateOwner (ownerTableOf init.mem0 ownerBase) ⟨elemId.toNat, hIdLt⟩ .cpu := by
+            funext j
+            by_cases hjeq : j = ⟨elemId.toNat, hIdLt⟩
+            · subst hjeq
+              simp only [ownerTableOf, updateOwner, ↓reduceIte]
+              rw [← hIdBvEq, hOwnFlip]; rfl
+            · have hne : j.val ≠ elemId.toNat := fun h => hjeq (Fin.ext h)
+              simp only [ownerTableOf, updateOwner, hjeq, ↓reduceIte]
+              rw [hOwnOther j hne]
+          have hStOffNe (o1 o2 j k : Nat) (hj : j < 8) (hk : k < 8) (hdisj : o1 + j ≠ o2 + k)
+              (h1 : o1 + j < 24) (h2 : o2 + k < 24) :
+              (stateOutBase + BitVec.ofNat 64 o1) + BitVec.ofNat 64 j ≠
+              (stateOutBase + BitVec.ofNat 64 o2) + BitVec.ofNat 64 k := by
+            intro heq
+            have hbv : BitVec.ofNat 64 (o1 + j) = BitVec.ofNat 64 (o2 + k) := by bv_omega
+            have hnat := congrArg BitVec.toNat hbv
+            simp only [BitVec.toNat_ofNat] at hnat
+            rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at hnat
+            exact hdisj hnat
+          have hOut0 : readU64 mem4 stateOutBase = nextLastUsed := by
+            dsimp only [mem4, mem3, mem2]
+            rw [readU64_writeU64_disjoint _ _ _ _ (fun j k hj hk => by
+                  simpa using hStOffNe 0 16 j k hj hk (by omega) (by omega) (by omega)),
+                readU64_writeU64_disjoint _ _ _ _ (fun j k hj hk => by
+                  simpa using hStOffNe 0 8 j k hj hk (by omega) (by omega) (by omega)),
+                readU64_writeU64_self]
+          have hOut1 : readU64 mem4 (stateOutBase + 8#64) = BitVec.zeroExtend 64 elemId := by
+            dsimp only [mem4, mem3]
+            rw [readU64_writeU64_disjoint _ _ _ _ (fun j k hj hk =>
+                  hStOffNe 8 16 j k hj hk (by omega) (by omega) (by omega)),
+                readU64_writeU64_self]
+          have hOut2 : readU64 mem4 (stateOutBase + 16#64) = BitVec.zeroExtend 64 elemLen := by
+            dsimp only [mem4]; exact readU64_writeU64_self _ _ _
+          have hOut1Lt : (readU64 mem4 (stateOutBase + 8#64)).toNat < 256 := by
+            rw [hOut1, BitVec.toNat_setWidth, Nat.mod_eq_of_lt (by omega)]; exact hIdLt
+          have hOut2Le : (readU64 mem4 (stateOutBase + 16#64)).toInt ≤ maxPktLen.toInt := by
+            rw [hOut2]; exact hLenOk
+          refine ⟨_, hExec, hTrZdf, hTrAcq, execVirtioDmaAbi_frame_preserved hExec,
+            rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩
+          · intro he; exact absurd he hEmpty
+          · intro _ hge; omega
+          · intro _ _ hne; exact absurd hOwn1 hne
+          · intro _ _ _ hgt; omega
+          · intro _ _ _ _
+            exact ⟨rfl, rfl, rfl, hOwnFlip, hOwnOther, hOwnMap, hOut0, hOut1, hOut2, hOut1Lt, hOut2Le⟩
+        · -- Case 4: Oversized len > max_pkt_len -> return -3, mem untouched!
+          have hJgTrue : evalCond .g (subFlags (BitVec.zeroExtend 64 elemLen) maxPktLen) = some true := by
+            rw [evalCond_g_subFlags64]
+            simp only [show maxPktLen.toInt < (BitVec.zeroExtend 64 elemLen).toInt by omega, decide_true]
+          have hExec : execVirtioDmaAbi cfg virtioRxConsumeValidateBytes writable 32 init =
+              some {
+                abi := { rax := (-3 : BitVec 64), rbx := init.rbx0, rbp := init.rbp0,
+                         r12 := init.r12_0, r13 := init.r13_0, r14 := init.r14_0, r15 := init.r15_0,
+                         rsp := init.rsp0 + 8#64, retPc := init.retAddr,
+                         flags := subFlags (BitVec.zeroExtend 64 elemLen) maxPktLen, mem := init.mem0 },
+                trace := trAfterReadsRev.reverse,
+                dmaReadSeq := 3 } := by
+            unfold execVirtioDmaAbi; rw [hdec]; dsimp only
+            change execVirtioDmaLoop cfg (18 + 14) consumeDecoded 0x00 init.retAddr (initDmaState writable init) = _
+            rw [hStepTo35 18]
+            dsimp only
+            rw [step_jcc (by rfl : findVirtioInstr consumeDecoded 0x35 = some ⟨0x35, 0x37, .jcc .ne 0x67⟩) hJneFalse]
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            change execVirtioDmaLoop cfg (17 + 1) _ _ _ _ = _
+            rw [step_cmp64RR (by rfl : findVirtioInstr consumeDecoded 0x37 = some ⟨0x37, 0x3a, .cmp64RR .r11 .rcx⟩)]
+            simp only [getReg64]
+            change execVirtioDmaLoop cfg (16 + 1) _ _ _ _ = _
+            rw [step_jcc (by rfl : findVirtioInstr consumeDecoded 0x3a = some ⟨0x3a, 0x3c, .jcc .g 0x6f⟩) hJgTrue]
+            simp only [↓reduceIte]
+            change execVirtioDmaLoop cfg (15 + 1) _ _ _ _ = _
+            rw [step_mov64Imm (by rfl : findVirtioInstr consumeDecoded 0x6f =
+                  some ⟨0x6f, 0x76, .mov64Imm .rax (signExt32To64 0xfffffffd)⟩)]
+            change execVirtioDmaLoop cfg (14 + 1) _ _ _ _ = _
+            rw [step_ret_ok (by rfl : findVirtioInstr consumeDecoded 0x76 = some ⟨0x76, 0x77, .ret⟩)
+                  rfl rfl rfl rfl rfl]
+            simp only [setReg64, initMemStateFromAbi, signExt32To64_neg3]
+            rfl
+          refine ⟨_, hExec, hTrZdf, hTrAcq, memFramePreserved_refl _ _,
+            rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩
+          · intro he; exact absurd he hEmpty
+          · intro _ hge; omega
+          · intro _ _ hne; exact absurd hOwn1 hne
+          · intro _ _ _ _; exact ⟨rfl, rfl, rfl⟩
+          · intro _ _ _ hle; exact absurd hle hLenOk
+      · -- Case 3: owner_table[id] != 1 (not device-owned) -> return -2, mem untouched!
+        have hJneTrue : evalCond .ne (subFlags (BitVec.zeroExtend 32 ownerByte.toBitVec) 1#32) = some true := by
+          rw [evalCond_ne_subFlags32]
+          have hne32 : BitVec.zeroExtend 32 ownerByte.toBitVec ≠ 1#32 := by
+            intro heq; apply hOwn1
+            apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+            have h1 := congrArg BitVec.toNat heq
+            have hb := ownerByte.toBitVec.isLt
+            simp only [BitVec.toNat_setWidth] at h1
+            rw [Nat.mod_eq_of_lt (by omega)] at h1
+            exact h1
+          simp [bne, beq_false_of_ne hne32]
+        have hExec : execVirtioDmaAbi cfg virtioRxConsumeValidateBytes writable 32 init =
+            some {
+              abi := { rax := (-2 : BitVec 64), rbx := init.rbx0, rbp := init.rbp0,
+                       r12 := init.r12_0, r13 := init.r13_0, r14 := init.r14_0, r15 := init.r15_0,
+                       rsp := init.rsp0 + 8#64, retPc := init.retAddr,
+                       flags := subFlags (BitVec.zeroExtend 32 ownerByte.toBitVec) 1#32, mem := init.mem0 },
+              trace := trAfterReadsRev.reverse,
+              dmaReadSeq := 3 } := by
+          unfold execVirtioDmaAbi; rw [hdec]; dsimp only
+          change execVirtioDmaLoop cfg (18 + 14) consumeDecoded 0x00 init.retAddr (initDmaState writable init) = _
+          rw [hStepTo35 18]
+          dsimp only
+          rw [step_jcc (by rfl : findVirtioInstr consumeDecoded 0x35 = some ⟨0x35, 0x37, .jcc .ne 0x67⟩) hJneTrue]
+          simp only [↓reduceIte]
+          change execVirtioDmaLoop cfg (17 + 1) _ _ _ _ = _
+          rw [step_mov64Imm (by rfl : findVirtioInstr consumeDecoded 0x67 =
+                some ⟨0x67, 0x6e, .mov64Imm .rax (signExt32To64 0xfffffffe)⟩)]
+          change execVirtioDmaLoop cfg (16 + 1) _ _ _ _ = _
+          rw [step_ret_ok (by rfl : findVirtioInstr consumeDecoded 0x6e = some ⟨0x6e, 0x6f, .ret⟩)
+                rfl rfl rfl rfl rfl]
+          simp [setReg64]
+        refine ⟨_, hExec, hTrZdf, hTrAcq, memFramePreserved_refl _ _,
+          rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩
+        · intro he; exact absurd he hEmpty
+        · intro _ hge; omega
+        · intro _ _ _; exact ⟨rfl, rfl, rfl⟩
+        · intro _ _ heq; exact absurd heq hOwn1
+        · intro _ _ heq; exact absurd heq hOwn1
+    · -- Case 2: elemId >= 256 -> return -1, mem untouched!
+      have hJaeTrue : evalCond .ae (subFlags elemId 0x100#32) = some true := by
+        rw [evalCond_ae_subFlags32]
+        have h256 : (0x100#32 : BitVec 32).toNat = 256 := rfl
+        rw [h256]; simp [show 256 ≤ elemId.toNat by omega]
+      have hExec : execVirtioDmaAbi cfg virtioRxConsumeValidateBytes writable 32 init =
+          some {
+            abi := { rax := (-1 : BitVec 64), rbx := init.rbx0, rbp := init.rbp0,
+                     r12 := init.r12_0, r13 := init.r13_0, r14 := init.r14_0, r15 := init.r15_0,
+                     rsp := init.rsp0 + 8#64, retPc := init.retAddr,
+                     flags := subFlags elemId 0x100#32, mem := init.mem0 },
+            trace := trAfterReadsRev.reverse,
+            dmaReadSeq := 3 } := by
+        unfold execVirtioDmaAbi; rw [hdec]; dsimp only
+        change execVirtioDmaLoop cfg (21 + 11) consumeDecoded 0x00 init.retAddr (initDmaState writable init) = _
+        rw [hStepTo2b 21]
+        dsimp only
+        rw [step_jcc (by rfl : findVirtioInstr consumeDecoded 0x2b = some ⟨0x2b, 0x2d, .jcc .ae 0x5f⟩) hJaeTrue]
+        simp only [↓reduceIte]
+        change execVirtioDmaLoop cfg (20 + 1) _ _ _ _ = _
+        rw [step_mov64Imm (by rfl : findVirtioInstr consumeDecoded 0x5f =
+              some ⟨0x5f, 0x66, .mov64Imm .rax (signExt32To64 0xffffffff)⟩)]
+        change execVirtioDmaLoop cfg (19 + 1) _ _ _ _ = _
+        rw [step_ret_ok (by rfl : findVirtioInstr consumeDecoded 0x66 = some ⟨0x66, 0x67, .ret⟩)
+              rfl rfl rfl rfl rfl]
+        simp [setReg64]
+      refine ⟨_, hExec, hTrZdf, hTrAcq, memFramePreserved_refl _ _,
+        rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩
+      · intro he; exact absurd he hEmpty
+      · intro _ _; exact ⟨rfl, rfl, rfl⟩
+      · intro _ hlt; exact absurd hlt hIdLt
+      · intro _ hlt; exact absurd hlt hIdLt
+      · intro _ hlt; exact absurd hlt hIdLt
+
+/-- Corollary: `virtioRxConsumeValidateBytes` satisfies `virtioConsumeValidateSafe`. -/
+theorem virtio_rx_consume_validate_is_safe :
+    virtioConsumeValidateSafe virtioRxConsumeValidateBytes := by
+  intro init devOracle pollHyp hpre
+  rcases virtio_rx_consume_validate_sound init devOracle pollHyp hpre with
+    ⟨post, hexec, hzdf, hacq, _, _, _, _, _, _, _, _, _, hC1, hC2, hC3, hC4, hC5⟩
+  refine ⟨post, hexec, hzdf, hacq, ?_⟩
+  intro hrax
+  let lastUsed := readU16 init.mem0 init.rdx
+  let usedIdx := readU16 (devOracle 0) (init.rdi + 2#64)
+  let slot := lastUsed.toNat % 256
+  let elemId := readU32 (devOracle 1) (init.rdi + BitVec.ofNat 64 (4 + 8 * slot))
+  let elemLen := readU32 (devOracle 2) (init.rdi + BitVec.ofNat 64 (8 + 8 * slot))
+  by_cases hE : usedIdx = lastUsed
+  · have h0 := (hC1 hE).1; rw [h0] at hrax; exact absurd hrax (by decide)
+  · by_cases hId : elemId.toNat < 256
+    · by_cases hOwn : init.mem0 (init.rsi + BitVec.zeroExtend 64 elemId) = 1
+      · by_cases hLen : (BitVec.zeroExtend 64 elemLen).toInt ≤ init.rcx.toInt
+        · have h5 := hC5 hE hId hOwn hLen
+          exact ⟨h5.2.2.2.2.2.2.2.2.2.1, h5.2.2.2.2.2.2.2.2.2.2⟩
+        · have hGt : init.rcx.toInt < (BitVec.zeroExtend 64 elemLen).toInt := by omega
+          have h3 := (hC4 hE hId hOwn hGt).1
+          rw [h3] at hrax; exact absurd hrax (by decide)
+      · have h2 := (hC3 hE hId hOwn).1; rw [h2] at hrax; exact absurd hrax (by decide)
+    · have hGe : 256 ≤ elemId.toNat := by omega
+      have h1 := (hC2 hE hGe).1
+      rw [h1] at hrax; exact absurd hrax (by decide)
+
+/-! ### 6.2 Kernel 2: `virtio_rx_recycle_avail_sound` -/
+
+/-- Memory-layout & single-core poll-mode precondition for `virtio_rx_recycle_avail`. -/
+def virtioRecyclePrecond (init : MemAbiInitState) (pollHyp : SingleCorePollModeHyp) : Prop :=
+  let availR  : MemRange := (init.rdi, AVAIL_RING_BYTES)
+  let ownerR  : MemRange := (init.rsi, OWNER_TABLE_BYTES)
+  let shadowR : MemRange := (init.rdx, SHADOW_IDX_BYTES)
+  let rzR     : MemRange := (init.rsp0 - 128#64, 128#64)
+  pollHyp.valid ∧
+  noWrapB availR = true ∧
+  noWrapB ownerR = true ∧
+  noWrapB shadowR = true ∧
+  noWrapB rzR = true ∧
+  rangesDisjointB availR ownerR = true ∧
+  rangesDisjointB availR shadowR = true ∧
+  rangesDisjointB ownerR shadowR = true ∧
+  rangesDisjointB availR rzR = true ∧
+  rangesDisjointB ownerR rzR = true ∧
+  rangesDisjointB shadowR rzR = true
+
+/-- Top-level DMA release-barrier & ownership safety property for `virtio_rx_recycle_avail`. -/
+def virtioRecycleAvailSafe (bytes : List UInt8) : Prop :=
+  ∀ (init : MemAbiInitState) (devOracle : Nat → BitVec 64 → UInt8)
+    (pollHyp : SingleCorePollModeHyp),
+    virtioRecyclePrecond init pollHyp →
+    let cfg : DmaConfig :=
+      { usedRingBase := none, availRingBase := some init.rdi,
+        mmioNotifyAddr := none, devOracle := devOracle }
+    let writable : List MemRange :=
+      [(init.rdi, AVAIL_RING_BYTES), (init.rsi, OWNER_TABLE_BYTES), (init.rdx, SHADOW_IDX_BYTES)]
+    ∃ post : DmaPostState,
+      execVirtioDmaAbi cfg bytes writable 24 init = some post ∧
+      (post.abi.rax = 1#64 → dmaReleaseBarrierOrdered post.trace)
+
+/-- **Flagship Theorem 2 (`virtio_rx_recycle_avail_sound`)**:
+For EVERY initial state `init`, EVERY `desc_id = init.rcx`, and EVERY valid `SingleCorePollModeHyp`:
+1. Out-of-range `desc_id >= 256` (including negative `int64_t`) returns `-1`, zero mutations, empty trace.
+2. Already device-owned (`owner[desc_id] != 0`) returns `-2`, zero mutations, empty trace.
+3. Valid CPU-owned `desc_id < 256` returns `1`, flips ONLY `owner[desc_id] : 0 → 1` (`cpu → device`),
+   writes `avail->ring[slot] = (u16)desc_id`, issues hardware **`sfence` (`dmaReleaseBarrier`)**
+   STRICTLY AFTER `writeAvailRing` and STRICTLY BEFORE `writeAvailIdx`, writes
+   `avail->idx = (u16)((shadowAvail + 1) % 65536)` (exact `65535 → 0` wraparound!), updates
+   `*shadow_avail_idx`, preserves frame outside `[avail_ring, owner_table, shadow_avail_idx]`,
+   and preserves all 6 callee-saved GPRs + `rsp = rsp0 + 8` with zero red-zone accesses! -/
+theorem virtio_rx_recycle_avail_sound
+    (init : MemAbiInitState)
+    (devOracle : Nat → BitVec 64 → UInt8)
+    (pollHyp : SingleCorePollModeHyp)
+    (hpre : virtioRecyclePrecond init pollHyp) :
+    let availBase := init.rdi
+    let ownerBase := init.rsi
+    let shadowBase := init.rdx
+    let descId := init.rcx
+    let cfg : DmaConfig :=
+      { usedRingBase := none, availRingBase := some availBase,
+        mmioNotifyAddr := none, devOracle := devOracle }
+    let writable : List MemRange :=
+      [(availBase, AVAIL_RING_BYTES), (ownerBase, OWNER_TABLE_BYTES), (shadowBase, SHADOW_IDX_BYTES)]
+    let shadowAvail := readU16 init.mem0 shadowBase
+    let slot := shadowAvail.toNat % 256
+    let ringAddr := availBase + BitVec.ofNat 64 (4 + 2 * slot)
+    let nextAvail16 : BitVec 16 := BitVec.ofNat 16 ((shadowAvail.toNat + 1) % 65536)
+    let nextAvail64 : BitVec 64 := BitVec.ofNat 64 ((shadowAvail.toNat + 1) % 65536)
+    ∃ post : DmaPostState,
+      execVirtioDmaAbi cfg virtioRxRecycleAvailBytes writable 24 init = some post ∧
+      memFramePreserved init.mem0 post.abi.mem writable ∧
+      post.abi.rbx = init.rbx0 ∧
+      post.abi.rbp = init.rbp0 ∧
+      post.abi.r12 = init.r12_0 ∧
+      post.abi.r13 = init.r13_0 ∧
+      post.abi.r14 = init.r14_0 ∧
+      post.abi.r15 = init.r15_0 ∧
+      post.abi.rsp = init.rsp0 + 8#64 ∧
+      post.abi.retPc = init.retAddr ∧
+      (256 ≤ descId.toNat →
+        post.abi.rax = (-1 : BitVec 64) ∧ post.abi.mem = init.mem0 ∧ post.trace = []) ∧
+      (descId.toNat < 256 → init.mem0 (ownerBase + descId) ≠ 0 →
+        post.abi.rax = (-2 : BitVec 64) ∧ post.abi.mem = init.mem0 ∧ post.trace = []) ∧
+      (∀ hIdLt : descId.toNat < 256, init.mem0 (ownerBase + descId) = 0 →
+        post.abi.rax = 1#64 ∧
+        post.trace = [.writeAvailRing slot ringAddr (BitVec.extractLsb' 0 16 descId),
+                      .dmaReleaseBarrier,
+                      .writeAvailIdx (availBase + 2#64) nextAvail16] ∧
+        dmaReleaseBarrierOrdered post.trace ∧
+        post.abi.mem (ownerBase + descId) = 1 ∧
+        (∀ j : Fin 256, j.val ≠ descId.toNat →
+          post.abi.mem (ownerBase + BitVec.ofNat 64 j.val) =
+            init.mem0 (ownerBase + BitVec.ofNat 64 j.val)) ∧
+        ownerTableOf post.abi.mem ownerBase =
+          updateOwner (ownerTableOf init.mem0 ownerBase) ⟨descId.toNat, hIdLt⟩ .device ∧
+        readU16 post.abi.mem ringAddr = BitVec.extractLsb' 0 16 descId ∧
+        readU16 post.abi.mem (availBase + 2#64) = nextAvail16 ∧
+        readU64 post.abi.mem shadowBase = nextAvail64) := by
+  intro availBase ownerBase shadowBase descId cfg writable shadowAvail slot ringAddr nextAvail16 nextAvail64
+  rcases hpre with ⟨_, hnwA, hnwO, hnwSh, hnwRZ, hdAO, hdASh, hdOSh, hdARZ, hdORZ, hdShRZ⟩
+  let availR  : MemRange := (availBase, AVAIL_RING_BYTES)
+  let ownerR  : MemRange := (ownerBase, OWNER_TABLE_BYTES)
+  let shadowR : MemRange := (shadowBase, SHADOW_IDX_BYTES)
+  let rzR     : MemRange := (init.rsp0 - 128#64, 128#64)
+  have hdec := decodeVirtioDmaProgram_recycle
+  by_cases hIdLt : descId.toNat < 256
+  · have hJaeFalse : evalCond .ae (subFlags descId (signExt32To64 0x100)) = some false := by
+      rw [signExt32To64_256, evalCond_ae_subFlags64]
+      have h256 : (256#64 : BitVec 64).toNat = 256 := rfl
+      rw [h256]; simp [show ¬ (256 ≤ descId.toNat) by omega]
+    have hDescBvEq : descId = BitVec.ofNat 64 descId.toNat := by
+      apply BitVec.eq_of_toNat_eq
+      simp only [BitVec.toNat_ofNat]; rw [Nat.mod_eq_of_lt (by omega)]
+    have hInO_id : inRangeSpanB (ownerBase + descId) 1 ownerR = true := by
+      rw [hDescBvEq]; exact inRangeSpanB_add_of_bounds ownerBase descId.toNat 1 256 (by omega) (by omega)
+    have hNotRZ_o : inRangeSpanB (ownerBase + descId) 1 rzR = false :=
+      not_inRangeSpanB_of_disjoint ownerR rzR _ 1 (by omega) (by omega) hnwO hnwRZ hdORZ hInO_id
+    let ownerByte : UInt8 := init.mem0 (ownerBase + descId)
+    have hStepTo0f : ∀ f,
+        execVirtioDmaLoop cfg (f + 5) recycleDecoded 0x00 init.retAddr (initDmaState writable init) =
+        let st0f : DmaState :=
+          { memSt := { initMemStateFromAbi writable init with
+                       rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                       flags := logicFlags (BitVec.zeroExtend 32 ownerByte.toBitVec &&&
+                                            BitVec.zeroExtend 32 ownerByte.toBitVec) },
+            dmaReadSeq := 0, traceRev := [], redZoneClean := true }
+        execVirtioDmaLoop cfg (f + 1) recycleDecoded 0x0f init.retAddr st0f := by
+      intro f
+      rw [show f + 5 = (f + 4) + 1 by omega]
+      rw [step_cmp64Imm (by rfl : findVirtioInstr recycleDecoded 0x00 =
+            some ⟨0x00, 0x07, .cmp64Imm .rcx (signExt32To64 0x100)⟩)]
+      simp only [initDmaState, getReg64]
+      rw [show f + 4 = (f + 3) + 1 by omega]
+      rw [step_jcc (by rfl : findVirtioInstr recycleDecoded 0x07 = some ⟨0x07, 0x09, .jcc .ae 0x44⟩) hJaeFalse]
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      rw [show f + 3 = (f + 2) + 1 by omega]
+      rw [step_loadZx8 (by rfl : findVirtioInstr recycleDecoded 0x09 =
+            some ⟨0x09, 0x0d, .loadZx8 .rax { base := some .rsi, index := some (.rcx, 0), disp := none }⟩)]
+      have hreadOwn : ∀ fls, readMem8Dma cfg
+          { memSt := { initMemStateFromAbi writable init with flags := fls },
+            dmaReadSeq := 0, traceRev := [], redZoneClean := true }
+          { base := some .rsi, index := some (.rcx, 0), disp := none } =
+          (ownerByte.toBitVec,
+           { memSt := { initMemStateFromAbi writable init with flags := fls },
+             dmaReadSeq := 0, traceRev := [], redZoneClean := true }) := by
+        intro fls; unfold readMem8Dma
+        simp only [cfg, evalMemAddr, getReg64, initMemStateFromAbi, targetsUsedRing,
+          isRedZoneAccess, canReadCaller, writable, inAnyRangeSpanB, hInO_id, hNotRZ_o,
+          Bool.or_false, Bool.or_true, Bool.true_or, Bool.not_true, Bool.not_false, Bool.and_true,
+          Bool.false_eq_true, ↓reduceIte, readU8Bv, ownerBase, descId, ownerByte, ownerR, rzR]
+      dsimp only; rw [hreadOwn]
+      rw [show f + 2 = (f + 1) + 1 by omega]
+      rw [step_test32RR (by rfl : findVirtioInstr recycleDecoded 0x0d = some ⟨0x0d, 0x0f, .test32RR .rax .rax⟩)]
+      simp only [setReg64, getReg32, getReg64, extract32_zext64_8]
+    by_cases hOwn0 : ownerByte = 0
+    · -- Case 3: Valid CPU-owned descriptor -> recycle to avail ring with `sfence`!
+      have hJneFalse : evalCond .ne (logicFlags (BitVec.zeroExtend 32 ownerByte.toBitVec &&&
+                                                 BitVec.zeroExtend 32 ownerByte.toBitVec)) = some false := by
+        rw [evalCond_ne_logicFlags32_self, hOwn0]; rfl
+      have hSlotLt : slot < 256 := Nat.mod_lt _ (by omega)
+      have hInSh_2 : inRangeSpanB shadowBase 2 shadowR = true := by
+        have h := inRangeSpanB_add_of_bounds shadowBase 0 2 8 (by omega) (by omega)
+        rw [show BitVec.ofNat 64 0 = 0#64 from rfl, BitVec.add_zero] at h
+        exact h
+      have hInSh_8 : inRangeSpanB shadowBase 8 shadowR = true := by
+        have h := inRangeSpanB_add_of_bounds shadowBase 0 8 8 (by omega) (by omega)
+        rw [show BitVec.ofNat 64 0 = 0#64 from rfl, BitVec.add_zero] at h
+        exact h
+      have hNotRZ_sh2 : inRangeSpanB shadowBase 2 rzR = false :=
+        not_inRangeSpanB_of_disjoint shadowR rzR _ 2 (by omega) (by omega) hnwSh hnwRZ hdShRZ hInSh_2
+      have hNotRZ_sh8 : inRangeSpanB shadowBase 8 rzR = false :=
+        not_inRangeSpanB_of_disjoint shadowR rzR _ 8 (by omega) (by omega) hnwSh hnwRZ hdShRZ hInSh_8
+      have hInA_ring : inRangeSpanB ringAddr 2 availR = true :=
+        inRangeSpanB_add_of_bounds availBase (4 + 2 * slot) 2 516 (by omega) (by omega)
+      have hNotRZ_ring : inRangeSpanB ringAddr 2 rzR = false :=
+        not_inRangeSpanB_of_disjoint availR rzR _ 2 (by omega) (by omega) hnwA hnwRZ hdARZ hInA_ring
+      have hInA_idx : inRangeSpanB (availBase + 2#64) 2 availR = true :=
+        inRangeSpanB_add_of_bounds availBase 2 2 516 (by omega) (by omega)
+      have hNotRZ_aidx : inRangeSpanB (availBase + 2#64) 2 rzR = false :=
+        not_inRangeSpanB_of_disjoint availR rzR _ 2 (by omega) (by omega) hnwA hnwRZ hdARZ hInA_idx
+      have hOff_ring : (ringAddr - availBase).toNat = 4 + 2 * slot := by
+        have : ringAddr - availBase = BitVec.ofNat 64 (4 + 2 * slot) := by dsimp only [ringAddr]; bv_omega
+        rw [this, BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+      have hOff_aidx : (availBase + 2#64 - availBase).toNat = 2 := by
+        have : availBase + 2#64 - availBase = 2#64 := by bv_omega
+        rw [this]; rfl
+      have hRingAddrEq : availBase + (BitVec.ofNat 64 slot <<< 1#64) + 4#64 = ringAddr := by
+        rw [bv64_zext_u32_shl1 slot hSlotLt]
+        dsimp only [ringAddr]
+        have h4 : BitVec.ofNat 64 (4 + 2 * slot) = BitVec.ofNat 64 (2 * slot) + 4#64 := by
+          apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_ofNat, BitVec.toNat_add]; omega
+        rw [h4, BitVec.add_assoc]
+      have hSlotBv : BitVec.zeroExtend 64 (BitVec.zeroExtend 32 shadowAvail &&& 0xff#32) = BitVec.ofNat 64 slot := by
+        apply BitVec.eq_of_toNat_eq
+        rw [BitVec.toNat_setWidth, bv32_and_ff_toNat, BitVec.toNat_ofNat]
+      have hNextEq : BitVec.zeroExtend 64 ((BitVec.zeroExtend 32 shadowAvail + 1#32) &&& 0xffff#32) = nextAvail64 := by
+        apply BitVec.eq_of_toNat_eq
+        rw [BitVec.toNat_setWidth, bv32_inc_and_ffff_toNat]
+        simp only [nextAvail64, BitVec.toNat_ofNat]
+      have hNext16Eq : BitVec.extractLsb' 0 16 nextAvail64 = nextAvail16 := by
+        apply BitVec.eq_of_toNat_eq
+        simp only [nextAvail64, nextAvail16, BitVec.extractLsb', BitVec.toNat_ofNat, Nat.shiftRight_zero]
+        rw [Nat.mod_eq_of_lt (by omega : (shadowAvail.toNat + 1) % 65536 < 2 ^ 64),
+            Nat.mod_eq_of_lt (by omega : (shadowAvail.toNat + 1) % 65536 < 65536)]
+      let mem1 : Mem := writeU8Bv init.mem0 (ownerBase + descId) 1#8
+      let mem2 : Mem := writeU16 mem1 ringAddr (BitVec.extractLsb' 0 16 descId)
+      let mem3 : Mem := writeU16 mem2 (availBase + 2#64) nextAvail16
+      let mem4 : Mem := writeU64 mem3 shadowBase nextAvail64
+      have hReadSh1 : readU16 mem1 shadowBase = shadowAvail := by
+        unfold readU16 shadowAvail
+        have hne0 : shadowBase ≠ ownerBase + descId := by
+          rw [hDescBvEq]
+          have hr0 : inRange shadowBase shadowR := by
+            have h := inRange_of_add_lt shadowBase 0 8 (by omega) (by omega)
+            rw [show BitVec.ofNat 64 0 = 0#64 from rfl, BitVec.add_zero] at h
+            exact h
+          exact bytes_ne_of_disjoint_ranges hnwSh hnwO (rangesDisjointB_symm ownerR shadowR hdOSh)
+            hr0 (inRange_of_add_lt ownerBase descId.toNat 256 (by omega) hIdLt)
+        have hne1 : shadowBase + 1#64 ≠ ownerBase + descId := by
+          rw [hDescBvEq]
+          exact bytes_ne_of_disjoint_ranges hnwSh hnwO (rangesDisjointB_symm ownerR shadowR hdOSh)
+            (inRange_of_add_lt shadowBase 1 8 (by omega) (by omega))
+            (inRange_of_add_lt ownerBase descId.toNat 256 (by omega) hIdLt)
+        dsimp only [mem1]
+        rw [writeU8Bv_ne _ _ _ _ hne0, writeU8Bv_ne _ _ _ _ hne1]
+        rfl
+      let trFinal : List DmaEvent :=
+        [.writeAvailRing slot ringAddr (BitVec.extractLsb' 0 16 descId),
+         .dmaReleaseBarrier,
+         .writeAvailIdx (availBase + 2#64) nextAvail16]
+      have hExec : execVirtioDmaAbi cfg virtioRxRecycleAvailBytes writable 24 init =
+          some {
+            abi := { rax := 1#64, rbx := init.rbx0, rbp := init.rbp0,
+                     r12 := init.r12_0, r13 := init.r13_0, r14 := init.r14_0, r15 := init.r15_0,
+                     rsp := init.rsp0 + 8#64, retPc := init.retAddr,
+                     flags := logicFlags ((BitVec.zeroExtend 32 shadowAvail + 1#32) &&& 0xffff#32),
+                     mem := mem4 },
+            trace := trFinal,
+            dmaReadSeq := 0 } := by
+        unfold execVirtioDmaAbi; rw [hdec]; dsimp only
+        change execVirtioDmaLoop cfg (19 + 5) recycleDecoded 0x00 init.retAddr (initDmaState writable init) = _
+        rw [hStepTo0f 19]
+        dsimp only
+        rw [step_jcc (by rfl : findVirtioInstr recycleDecoded 0x0f = some ⟨0x0f, 0x11, .jcc .ne 0x4c⟩) hJneFalse]
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        change execVirtioDmaLoop cfg (18 + 1) _ _ _ _ = _
+        rw [step_store8Imm (by rfl : findVirtioInstr recycleDecoded 0x11 =
+              some ⟨0x11, 0x15, .store8Imm { base := some .rsi, index := some (.rcx, 0), disp := none } 1#8⟩)]
+        have hW1 : ∀ fls, writeMem8Dma
+            { memSt := { initMemStateFromAbi writable init with
+                         rax := BitVec.zeroExtend 64 ownerByte.toBitVec, flags := fls },
+              dmaReadSeq := 0, traceRev := [], redZoneClean := true }
+            { base := some .rsi, index := some (.rcx, 0), disp := none } 1#8 =
+            { memSt := { initMemStateFromAbi writable init with
+                         rax := BitVec.zeroExtend 64 ownerByte.toBitVec, flags := fls, mem := mem1 },
+              dmaReadSeq := 0, traceRev := [], redZoneClean := true } := by
+          intro fls; unfold writeMem8Dma
+          simp only [evalMemAddr, getReg64, initMemStateFromAbi, isRedZoneAccess, writable,
+            inAnyRangeSpanB, hInO_id, hNotRZ_o, Bool.or_false, Bool.or_true, Bool.true_or,
+            Bool.not_false, Bool.not_true, Bool.and_true, writeU8BvCond, writeU8Cond_true,
+            ownerBase, descId, ownerR, rzR, mem1, writeU8Bv]
+        rw [hW1]
+        change execVirtioDmaLoop cfg (17 + 1) _ _ _ _ = _
+        rw [step_loadZx16 (by rfl : findVirtioInstr recycleDecoded 0x15 =
+              some ⟨0x15, 0x19, .loadZx16 .r8 { base := some .rdx, index := none, disp := none }⟩)]
+        have hRsh : ∀ fls, readMem16Dma cfg
+            { memSt := { initMemStateFromAbi writable init with
+                         rax := BitVec.zeroExtend 64 ownerByte.toBitVec, flags := fls, mem := mem1 },
+              dmaReadSeq := 0, traceRev := [], redZoneClean := true }
+            { base := some .rdx, index := none, disp := none } =
+            (shadowAvail,
+             { memSt := { initMemStateFromAbi writable init with
+                          rax := BitVec.zeroExtend 64 ownerByte.toBitVec, flags := fls, mem := mem1 },
+               dmaReadSeq := 0, traceRev := [], redZoneClean := true }) := by
+          intro fls; unfold readMem16Dma
+          simp only [cfg, evalMemAddr, getReg64, initMemStateFromAbi, isRedZoneAccess, canReadCaller,
+            writable, inAnyRangeSpanB, hInSh_2, hNotRZ_sh2, Bool.or_false, Bool.or_true,
+            Bool.not_true, Bool.not_false, Bool.and_true, hReadSh1, shadowBase, shadowR, rzR]
+        dsimp only; rw [hRsh]
+        change execVirtioDmaLoop cfg (16 + 1) _ _ _ _ = _
+        rw [step_mov32RR (by rfl : findVirtioInstr recycleDecoded 0x19 = some ⟨0x19, 0x1c, .mov32RR .r9 .r8⟩)]
+        change execVirtioDmaLoop cfg (15 + 1) _ _ _ _ = _
+        rw [step_and32Imm (by rfl : findVirtioInstr recycleDecoded 0x1c = some ⟨0x1c, 0x23, .and32Imm .r9 0xff#32⟩)]
+        simp only [setReg32, setReg64, getReg32, getReg64, extract32_zext64_16, extract32_zext64_32, hSlotBv]
+        change execVirtioDmaLoop cfg (14 + 1) _ _ _ _ = _
+        rw [step_store16 (by rfl : findVirtioInstr recycleDecoded 0x23 =
+              some ⟨0x23, 0x29, .store16 { base := some .rdi, index := some (.r9, 1), disp := some 4#64 } .rcx⟩)]
+        have hW2 : ∀ fls, writeMem16Dma cfg
+            { memSt := { initMemStateFromAbi writable init with
+                         rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                         r8 := BitVec.zeroExtend 64 shadowAvail, r9 := BitVec.ofNat 64 slot,
+                         flags := fls, mem := mem1 },
+              dmaReadSeq := 0, traceRev := [], redZoneClean := true }
+            { base := some .rdi, index := some (.r9, 1), disp := some 4#64 }
+            (BitVec.extractLsb' 0 16 descId) =
+            { memSt := { initMemStateFromAbi writable init with
+                         rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                         r8 := BitVec.zeroExtend 64 shadowAvail, r9 := BitVec.ofNat 64 slot,
+                         flags := fls, mem := mem2 },
+              dmaReadSeq := 0,
+              traceRev := [.writeAvailRing slot ringAddr (BitVec.extractLsb' 0 16 descId)],
+              redZoneClean := true } := by
+          intro fls; unfold writeMem16Dma
+          simp only [cfg, evalMemAddr, getReg64, initMemStateFromAbi, hRingAddrEq,
+            isRedZoneAccess, writable, inAnyRangeSpanB, hInA_ring, hNotRZ_ring, hOff_ring,
+            Bool.or_false, Bool.true_or, Bool.not_false, Bool.not_true, Bool.and_true,
+            ↓reduceIte, writeU16Cond, writeU8BvCond, writeU8Cond_true,
+            availBase, ringAddr, availR, rzR, mem2, writeU16, writeU8Bv]
+          have hne2 : (4 + 2 * slot == 2) = false := by
+            apply beq_false_of_ne; omega
+          have hcond : (4 ≤ 4 + 2 * slot && 4 + 2 * slot < 516 && (4 + 2 * slot - 4) % 2 == 0) = true := by
+            have : 4 ≤ 4 + 2 * slot := by omega
+            have : 4 + 2 * slot < 516 := by omega
+            have : (4 + 2 * slot - 4) % 2 = 0 := by omega
+            simp [*]
+          have hdiv : (4 + 2 * slot - 4) / 2 = slot := by omega
+          simp only [hne2, Bool.false_eq_true, ↓reduceIte, hcond, hdiv]
+        simp only [getReg16, getReg64]
+        rw [show BitVec.extractLsb' 0 16 (initMemStateFromAbi writable init).rcx =
+                 BitVec.extractLsb' 0 16 descId from rfl, hW2]
+        change execVirtioDmaLoop cfg (13 + 1) _ _ _ _ = _
+        rw [step_sfence (by rfl : findVirtioInstr recycleDecoded 0x29 = some ⟨0x29, 0x2c, .sfence⟩)]
+        change execVirtioDmaLoop cfg (12 + 1) _ _ _ _ = _
+        rw [step_inc32R (by rfl : findVirtioInstr recycleDecoded 0x2c = some ⟨0x2c, 0x2f, .inc32R .r8⟩)]
+        change execVirtioDmaLoop cfg (11 + 1) _ _ _ _ = _
+        rw [step_and32Imm (by rfl : findVirtioInstr recycleDecoded 0x2f = some ⟨0x2f, 0x36, .and32Imm .r8 0xffff#32⟩)]
+        simp only [setReg32, setReg64, getReg32, getReg64, extract32_zext64_16, extract32_zext64_32, hNextEq]
+        change execVirtioDmaLoop cfg (10 + 1) _ _ _ _ = _
+        rw [step_store16 (by rfl : findVirtioInstr recycleDecoded 0x36 =
+              some ⟨0x36, 0x3b, .store16 { base := some .rdi, index := none, disp := some 2#64 } .r8⟩)]
+        have hW3 : ∀ fls, writeMem16Dma cfg
+            { memSt := { initMemStateFromAbi writable init with
+                         rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                         r8 := nextAvail64, r9 := BitVec.ofNat 64 slot,
+                         flags := fls, mem := mem2 },
+              dmaReadSeq := 0,
+              traceRev := [.dmaReleaseBarrier,
+                           .writeAvailRing slot ringAddr (BitVec.extractLsb' 0 16 descId)],
+              redZoneClean := true }
+            { base := some .rdi, index := none, disp := some 2#64 } nextAvail16 =
+            { memSt := { initMemStateFromAbi writable init with
+                         rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                         r8 := nextAvail64, r9 := BitVec.ofNat 64 slot,
+                         flags := fls, mem := mem3 },
+              dmaReadSeq := 0,
+              traceRev := [.writeAvailIdx (availBase + 2#64) nextAvail16,
+                           .dmaReleaseBarrier,
+                           .writeAvailRing slot ringAddr (BitVec.extractLsb' 0 16 descId)],
+              redZoneClean := true } := by
+          intro fls; unfold writeMem16Dma
+          simp only [cfg, evalMemAddr, getReg64, initMemStateFromAbi,
+            isRedZoneAccess, writable, inAnyRangeSpanB, hInA_idx, hNotRZ_aidx, hOff_aidx,
+            Bool.or_false, Bool.true_or, Bool.not_false, Bool.not_true, Bool.and_true,
+            beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, writeU16Cond, writeU8BvCond, writeU8Cond_true,
+            availBase, availR, rzR, mem3, writeU16, writeU8Bv]
+        simp only [getReg16, getReg64, hNext16Eq]; rw [hW3]
+        change execVirtioDmaLoop cfg (9 + 1) _ _ _ _ = _
+        rw [step_store64 (by rfl : findVirtioInstr recycleDecoded 0x3b =
+              some ⟨0x3b, 0x3e, .store64 { base := some .rdx, index := none, disp := none } .r8⟩)]
+        have hW4 : ∀ fls, writeMem64Dma
+            { memSt := { initMemStateFromAbi writable init with
+                         rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                         r8 := nextAvail64, r9 := BitVec.ofNat 64 slot,
+                         flags := fls, mem := mem3 },
+              dmaReadSeq := 0,
+              traceRev := [.writeAvailIdx (availBase + 2#64) nextAvail16,
+                           .dmaReleaseBarrier,
+                           .writeAvailRing slot ringAddr (BitVec.extractLsb' 0 16 descId)],
+              redZoneClean := true }
+            { base := some .rdx, index := none, disp := none } nextAvail64 =
+            { memSt := { initMemStateFromAbi writable init with
+                         rax := BitVec.zeroExtend 64 ownerByte.toBitVec,
+                         r8 := nextAvail64, r9 := BitVec.ofNat 64 slot,
+                         flags := fls, mem := mem4 },
+              dmaReadSeq := 0,
+              traceRev := [.writeAvailIdx (availBase + 2#64) nextAvail16,
+                           .dmaReleaseBarrier,
+                           .writeAvailRing slot ringAddr (BitVec.extractLsb' 0 16 descId)],
+              redZoneClean := true } := by
+          intro fls; unfold writeMem64Dma
+          simp only [evalMemAddr, getReg64, initMemStateFromAbi, isRedZoneAccess, writable,
+            inAnyRangeSpanB, hInSh_8, hNotRZ_sh8, Bool.or_false, Bool.or_true, Bool.not_false,
+            Bool.not_true, Bool.and_true, writeU64Cond, writeU8BvCond, writeU8Cond_true,
+            shadowBase, shadowR, rzR, mem4, writeU64, writeU8Bv]
+        simp only [getReg64]; rw [hW4]
+        change execVirtioDmaLoop cfg (8 + 1) _ _ _ _ = _
+        rw [step_mov32Imm (by rfl : findVirtioInstr recycleDecoded 0x3e = some ⟨0x3e, 0x43, .mov32Imm .rax 1#32⟩)]
+        change execVirtioDmaLoop cfg (7 + 1) _ _ _ _ = _
+        rw [step_ret_ok (by rfl : findVirtioInstr recycleDecoded 0x43 = some ⟨0x43, 0x44, .ret⟩)
+              rfl rfl rfl rfl rfl]
+        rfl
+      -- Post-state memory equalities
+      have hOwnDisjA (i : Nat) (hi : i < 256) (off : Nat) (hoff : off < 516) :
+          ownerBase + BitVec.ofNat 64 i ≠ availBase + BitVec.ofNat 64 off :=
+        bytes_ne_of_disjoint_ranges hnwO hnwA (rangesDisjointB_symm availR ownerR hdAO)
+          (inRange_of_add_lt ownerBase i 256 (by omega) hi)
+          (inRange_of_add_lt availBase off 516 (by omega) hoff)
+      have hOwnDisjSh (i : Nat) (hi : i < 256) (k : Nat) (hk : k < 8) :
+          ownerBase + BitVec.ofNat 64 i ≠ shadowBase + BitVec.ofNat 64 k :=
+        bytes_ne_of_disjoint_ranges hnwO hnwSh hdOSh
+          (inRange_of_add_lt ownerBase i 256 (by omega) hi)
+          (inRange_of_add_lt shadowBase k 8 (by omega) hk)
+      have hADisjSh (off : Nat) (hoff : off < 516) (k : Nat) (hk : k < 8) :
+          availBase + BitVec.ofNat 64 off ≠ shadowBase + BitVec.ofNat 64 k :=
+        bytes_ne_of_disjoint_ranges hnwA hnwSh hdASh
+          (inRange_of_add_lt availBase off 516 (by omega) hoff)
+          (inRange_of_add_lt shadowBase k 8 (by omega) hk)
+      have hMem4_owner (i : Nat) (hi : i < 256) :
+          mem4 (ownerBase + BitVec.ofNat 64 i) = mem1 (ownerBase + BitVec.ofNat 64 i) := by
+        dsimp only [mem4, mem3, mem2]
+        have h3eq : availBase + 2#64 + 1#64 = availBase + BitVec.ofNat 64 3 := by bv_omega
+        have h5eq : ringAddr + 1#64 = availBase + BitVec.ofNat 64 (5 + 2 * slot) := by
+          dsimp only [ringAddr]; bv_omega
+        rw [writeU64_at_ne _ _ _ _ (fun k hk => hOwnDisjSh i hi k hk),
+            writeU16_at_ne _ _ _ _
+              (hOwnDisjA i hi 2 (by omega))
+              (by rw [h3eq]; exact hOwnDisjA i hi 3 (by omega)),
+            writeU16_at_ne _ _ _ _
+              (hOwnDisjA i hi (4 + 2 * slot) (by omega))
+              (by rw [h5eq]; exact hOwnDisjA i hi (5 + 2 * slot) (by omega))]
+      have hOwnFlip : mem4 (ownerBase + descId) = 1 := by
+        have hm := hMem4_owner descId.toNat hIdLt
+        rw [← hDescBvEq] at hm
+        rw [hm]; exact writeU8Bv_eq _ _ _
+      have hOwnOther : ∀ j : Fin 256, j.val ≠ descId.toNat →
+          mem4 (ownerBase + BitVec.ofNat 64 j.val) = init.mem0 (ownerBase + BitVec.ofNat 64 j.val) := by
+        intro j hj
+        rw [hMem4_owner j.val j.isLt]
+        dsimp only [mem1]; rw [hDescBvEq]
+        apply writeU8Bv_ne
+        intro heq
+        have hbv : BitVec.ofNat 64 j.val = BitVec.ofNat 64 descId.toNat := by bv_omega
+        have hnat := congrArg BitVec.toNat hbv
+        simp only [BitVec.toNat_ofNat] at hnat
+        rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at hnat
+        exact hj hnat
+      have hOwnMap : ownerTableOf mem4 ownerBase =
+          updateOwner (ownerTableOf init.mem0 ownerBase) ⟨descId.toNat, hIdLt⟩ .device := by
+        funext j
+        by_cases hjeq : j = ⟨descId.toNat, hIdLt⟩
+        · subst hjeq
+          simp only [ownerTableOf, updateOwner, ↓reduceIte]
+          rw [← hDescBvEq, hOwnFlip]; rfl
+        · have hne : j.val ≠ descId.toNat := fun h => hjeq (Fin.ext h)
+          simp only [ownerTableOf, updateOwner, hjeq, ↓reduceIte]
+          rw [hOwnOther j hne]
+      have hRingRead : readU16 mem4 ringAddr = BitVec.extractLsb' 0 16 descId := by
+        dsimp only [mem4, mem3, mem2]
+        rw [readU16_writeU64_disjoint _ _ _ _ (fun j k hj hk => by
+              have hre : ringAddr + BitVec.ofNat 64 j = availBase + BitVec.ofNat 64 (4 + 2 * slot + j) := by
+                dsimp only [ringAddr]; bv_omega
+              rw [hre]; exact hADisjSh (4 + 2 * slot + j) (by omega) k hk),
+            readU16_writeU16_disjoint _ _ _ _ (fun j k hj hk => by
+              intro heq
+              have hbv : BitVec.ofNat 64 (4 + 2 * slot + j) = BitVec.ofNat 64 (2 + k) := by
+                dsimp only [ringAddr] at heq; bv_omega
+              have hnat := congrArg BitVec.toNat hbv
+              simp only [BitVec.toNat_ofNat] at hnat
+              rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at hnat
+              omega),
+            readU16_writeU16_self]
+      have hIdxRead : readU16 mem4 (availBase + 2#64) = nextAvail16 := by
+        dsimp only [mem4, mem3]
+        rw [readU16_writeU64_disjoint _ _ _ _ (fun j k hj hk => by
+              have hre : availBase + 2#64 + BitVec.ofNat 64 j = availBase + BitVec.ofNat 64 (2 + j) := by bv_omega
+              rw [hre]; exact hADisjSh (2 + j) (by omega) k hk),
+            readU16_writeU16_self]
+      have hShRead : readU64 mem4 shadowBase = nextAvail64 := by
+        dsimp only [mem4]; exact readU64_writeU64_self _ _ _
+      have hOrd : dmaReleaseBarrierOrdered trFinal :=
+        ⟨0, 1, 2, slot, ringAddr, BitVec.extractLsb' 0 16 descId, availBase + 2#64, nextAvail16,
+         by omega, by omega, rfl, rfl, rfl⟩
+      refine ⟨_, hExec, execVirtioDmaAbi_frame_preserved hExec,
+        rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_⟩
+      · intro hge; omega
+      · intro _ hne; exact absurd hOwn0 hne
+      · intro _ _
+        exact ⟨rfl, rfl, hOrd, hOwnFlip, hOwnOther, hOwnMap, hRingRead, hIdxRead, hShRead⟩
+    · -- Case 2: Already device-owned (owner != 0) -> return -2, mem untouched, trace = []!
+      have hJneTrue : evalCond .ne (logicFlags (BitVec.zeroExtend 32 ownerByte.toBitVec &&&
+                                                BitVec.zeroExtend 32 ownerByte.toBitVec)) = some true := by
+        rw [evalCond_ne_logicFlags32_self]
+        have hne32 : BitVec.zeroExtend 32 ownerByte.toBitVec ≠ 0#32 := by
+          intro heq; apply hOwn0
+          apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+          have h1 := congrArg BitVec.toNat heq
+          have hb := ownerByte.toBitVec.isLt
+          simp only [BitVec.toNat_setWidth] at h1
+          rw [Nat.mod_eq_of_lt (by omega)] at h1
+          exact h1
+        simp [bne, beq_false_of_ne hne32]
+      have hExec : execVirtioDmaAbi cfg virtioRxRecycleAvailBytes writable 24 init =
+          some {
+            abi := { rax := (-2 : BitVec 64), rbx := init.rbx0, rbp := init.rbp0,
+                     r12 := init.r12_0, r13 := init.r13_0, r14 := init.r14_0, r15 := init.r15_0,
+                     rsp := init.rsp0 + 8#64, retPc := init.retAddr,
+                     flags := logicFlags (BitVec.zeroExtend 32 ownerByte.toBitVec &&&
+                                          BitVec.zeroExtend 32 ownerByte.toBitVec),
+                     mem := init.mem0 },
+            trace := [], dmaReadSeq := 0 } := by
+        unfold execVirtioDmaAbi; rw [hdec]; dsimp only
+        change execVirtioDmaLoop cfg (19 + 5) recycleDecoded 0x00 init.retAddr (initDmaState writable init) = _
+        rw [hStepTo0f 19]
+        dsimp only
+        rw [step_jcc (by rfl : findVirtioInstr recycleDecoded 0x0f = some ⟨0x0f, 0x11, .jcc .ne 0x4c⟩) hJneTrue]
+        simp only [↓reduceIte]
+        change execVirtioDmaLoop cfg (18 + 1) _ _ _ _ = _
+        rw [step_mov64Imm (by rfl : findVirtioInstr recycleDecoded 0x4c =
+              some ⟨0x4c, 0x53, .mov64Imm .rax (signExt32To64 0xfffffffe)⟩)]
+        change execVirtioDmaLoop cfg (17 + 1) _ _ _ _ = _
+        rw [step_ret_ok (by rfl : findVirtioInstr recycleDecoded 0x53 = some ⟨0x53, 0x54, .ret⟩)
+              rfl rfl rfl rfl rfl]
+        simp [setReg64]
+      refine ⟨_, hExec, memFramePreserved_refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_⟩
+      · intro hge; omega
+      · intro _ _; exact ⟨rfl, rfl, rfl⟩
+      · intro _ h0; exact absurd h0 hOwn0
+  · -- Case 1: desc_id >= 256 (or negative int64_t) -> return -1, mem untouched, trace = []!
+    have hJaeTrue : evalCond .ae (subFlags descId (signExt32To64 0x100)) = some true := by
+      rw [signExt32To64_256, evalCond_ae_subFlags64]
+      have h256 : (256#64 : BitVec 64).toNat = 256 := rfl
+      rw [h256]; simp [show 256 ≤ descId.toNat by omega]
+    have hExec : execVirtioDmaAbi cfg virtioRxRecycleAvailBytes writable 24 init =
+        some {
+          abi := { rax := (-1 : BitVec 64), rbx := init.rbx0, rbp := init.rbp0,
+                   r12 := init.r12_0, r13 := init.r13_0, r14 := init.r14_0, r15 := init.r15_0,
+                   rsp := init.rsp0 + 8#64, retPc := init.retAddr,
+                   flags := subFlags descId (signExt32To64 0x100), mem := init.mem0 },
+          trace := [], dmaReadSeq := 0 } := by
+      unfold execVirtioDmaAbi; rw [hdec]; dsimp only
+      change execVirtioDmaLoop cfg (23 + 1) recycleDecoded 0x00 init.retAddr (initDmaState writable init) = _
+      rw [step_cmp64Imm (by rfl : findVirtioInstr recycleDecoded 0x00 =
+            some ⟨0x00, 0x07, .cmp64Imm .rcx (signExt32To64 0x100)⟩)]
+      simp only [initDmaState, initMemStateFromAbi, getReg64]
+      change execVirtioDmaLoop cfg (22 + 1) _ _ _ _ = _
+      rw [step_jcc (by rfl : findVirtioInstr recycleDecoded 0x07 = some ⟨0x07, 0x09, .jcc .ae 0x44⟩) hJaeTrue]
+      simp only [↓reduceIte]
+      change execVirtioDmaLoop cfg (21 + 1) _ _ _ _ = _
+      rw [step_mov64Imm (by rfl : findVirtioInstr recycleDecoded 0x44 =
+            some ⟨0x44, 0x4b, .mov64Imm .rax (signExt32To64 0xffffffff)⟩)]
+      change execVirtioDmaLoop cfg (20 + 1) _ _ _ _ = _
+      rw [step_ret_ok (by rfl : findVirtioInstr recycleDecoded 0x4b = some ⟨0x4b, 0x4c, .ret⟩)
+            rfl rfl rfl rfl rfl]
+      simp only [setReg64, signExt32To64_neg1]
+      rfl
+    refine ⟨_, hExec, memFramePreserved_refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_⟩
+    · intro _; exact ⟨rfl, rfl, rfl⟩
+    · intro hlt; exact absurd hlt hIdLt
+    · intro hlt; exact absurd hlt hIdLt
+
+theorem virtio_rx_recycle_avail_is_safe :
+    virtioRecycleAvailSafe virtioRxRecycleAvailBytes := by
+  intro init devOracle pollHyp hpre
+  rcases virtio_rx_recycle_avail_sound init devOracle pollHyp hpre with
+    ⟨post, hexec, _, _, _, _, _, _, _, _, _, hC1, hC2, hC3⟩
+  refine ⟨post, hexec, ?_⟩
+  intro hrax
+  by_cases hId : init.rcx.toNat < 256
+  · by_cases hOwn : init.mem0 (init.rsi + init.rcx) = 0
+    · exact (hC3 hId hOwn).2.2.1
+    · have h2 := (hC2 hId hOwn).1; rw [h2] at hrax; exact absurd hrax (by decide)
+  · have h1 := (hC1 (by omega)).1; rw [h1] at hrax; exact absurd hrax (by decide)
+
+/-! ### 6.3 Full-Cycle Compositional Ownership Conservation Theorem -/
+
+/-- Abstract verified packet-processing stage: operates ONLY on the CPU-owned packet buffer
+`pktBuf d` (leaving `owner_table`, `avail_ring`, and `shadow_avail_idx` strictly preserved) and
+requires `owner1 d = .cpu` (zero CPU packet access while device-owned!). -/
+structure VerifiedPktProcessor (availBase ownerBase shadowBase : BitVec 64) where
+  step : Mem → (d : Fin 256) → (pktLen : BitVec 64) → Mem
+  preservesOwner : ∀ m d len (j : Fin 256),
+    step m d len (ownerBase + BitVec.ofNat 64 j.val) = m (ownerBase + BitVec.ofNat 64 j.val)
+  preservesAvail : ∀ m d len a,
+    inRange a (availBase, AVAIL_RING_BYTES) → step m d len a = m a
+  preservesShadow : ∀ m d len a,
+    inRange a (shadowBase, SHADOW_IDX_BYTES) → step m d len a = m a
+
+/-- **Flagship Theorem 3 (`virtio_rx_full_cycle_ownership_conserved`)**:
+Composes `virtio_rx_consume_validate` → `VerifiedPktProcessor` → `virtio_rx_recycle_avail`
+for any valid device completion `(d, len)` under an arbitrary adversarial `devOracle`, proving:
+1. Descriptor ownership invariant `#cpu_owned + #device_owned = 256` at EVERY stage (`0, 1, 2`).
+2. `owner1 d = .cpu` during packet processing (zero CPU access while device-owned!).
+3. Exact ownership round-trip conservation `owner2 = owner0`, `cpuOwnedCount owner2 = cpuOwnedCount owner0`,
+   `deviceOwnedCount owner2 = deviceOwnedCount owner0`, never double-owned, well-formedness preserved.
+4. Zero double-fetch + `lfence` acquire ordering on consume AND strict `sfence` release barrier
+   ordering (`writeAvailRing < dmaReleaseBarrier < writeAvailIdx`) on recycle! -/
+theorem virtio_rx_full_cycle_ownership_conserved
+    (initConsume : MemAbiInitState)
+    (availBase shadowBase : BitVec 64)
+    (devOracle : Nat → BitVec 64 → UInt8)
+    (pollHyp : SingleCorePollModeHyp)
+    (proc : VerifiedPktProcessor availBase initConsume.rsi shadowBase)
+    (hpreC : virtioConsumePrecond initConsume pollHyp)
+    (hWf0 : ownerTableWellFormed initConsume.mem0 initConsume.rsi)
+    -- Non-wrapping & disjointness for recycle stage
+    (hnwA : noWrapB (availBase, AVAIL_RING_BYTES) = true)
+    (hnwSh : noWrapB (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdAO : rangesDisjointB (availBase, AVAIL_RING_BYTES) (initConsume.rsi, OWNER_TABLE_BYTES) = true)
+    (hdASh : rangesDisjointB (availBase, AVAIL_RING_BYTES) (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdOSh : rangesDisjointB (initConsume.rsi, OWNER_TABLE_BYTES) (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdARZ : rangesDisjointB (availBase, AVAIL_RING_BYTES) (initConsume.rsp0 - 128#64, 128#64) = true)
+    (hdShRZ : rangesDisjointB (shadowBase, SHADOW_IDX_BYTES) (initConsume.rsp0 - 128#64, 128#64) = true)
+    -- Valid completion witness from adversarial device oracle
+    (hNonEmpty : readU16 (devOracle 0) (initConsume.rdi + 2#64) ≠ readU16 initConsume.mem0 initConsume.rdx)
+    (hIdLt : (readU32 (devOracle 1) (initConsume.rdi + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256)))).toNat < 256)
+    (hDevOwned : initConsume.mem0 (initConsume.rsi + BitVec.zeroExtend 64 (readU32 (devOracle 1) (initConsume.rdi + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256))))) = 1)
+    (hLenOk : (BitVec.zeroExtend 64 (readU32 (devOracle 2) (initConsume.rdi + BitVec.ofNat 64 (8 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256))))).toInt ≤ initConsume.rcx.toInt) :
+    let ownerBase := initConsume.rsi
+    let elemId := readU32 (devOracle 1) (initConsume.rdi + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256)))
+    let d : Fin 256 := ⟨elemId.toNat, hIdLt⟩
+    let cfgC : DmaConfig :=
+      { usedRingBase := some initConsume.rdi, availRingBase := none,
+        mmioNotifyAddr := none, devOracle := devOracle }
+    let cfgR : DmaConfig :=
+      { usedRingBase := none, availRingBase := some availBase,
+        mmioNotifyAddr := none, devOracle := devOracle }
+    let writableC : List MemRange := [(ownerBase, OWNER_TABLE_BYTES), (initConsume.rdx, STATE_OUT_BYTES)]
+    let writableR : List MemRange :=
+      [(availBase, AVAIL_RING_BYTES), (ownerBase, OWNER_TABLE_BYTES), (shadowBase, SHADOW_IDX_BYTES)]
+    ∃ (postC postR : DmaPostState),
+      execVirtioDmaAbi cfgC virtioRxConsumeValidateBytes writableC 32 initConsume = some postC ∧
+      postC.abi.rax = 1#64 ∧
+      let pktLen := readU64 postC.abi.mem (initConsume.rdx + 16#64)
+      let memProc := proc.step postC.abi.mem d pktLen
+      let initRecycle : MemAbiInitState :=
+        { initConsume with
+          rdi := availBase, rsi := ownerBase, rdx := shadowBase,
+          rcx := readU64 postC.abi.mem (initConsume.rdx + 8#64),
+          mem0 := memProc }
+      execVirtioDmaAbi cfgR virtioRxRecycleAvailBytes writableR 24 initRecycle = some postR ∧
+      postR.abi.rax = 1#64 ∧
+      let owner0 := ownerTableOf initConsume.mem0 ownerBase
+      let owner1 := ownerTableOf memProc ownerBase
+      let owner2 := ownerTableOf postR.abi.mem ownerBase
+      -- 1. Ownership conservation at EVERY stage
+      cpuOwnedCount owner0 + deviceOwnedCount owner0 = 256 ∧
+      cpuOwnedCount owner1 + deviceOwnedCount owner1 = 256 ∧
+      cpuOwnedCount owner2 + deviceOwnedCount owner2 = 256 ∧
+      -- 2. Strict CPU ownership during processing & exact round-trip conservation
+      owner0 d = .device ∧
+      owner1 d = .cpu ∧
+      owner2 d = .device ∧
+      owner2 = owner0 ∧
+      cpuOwnedCount owner1 = cpuOwnedCount owner0 + 1 ∧
+      deviceOwnedCount owner1 + 1 = deviceOwnedCount owner0 ∧
+      cpuOwnedCount owner2 = cpuOwnedCount owner0 ∧
+      deviceOwnedCount owner2 = deviceOwnedCount owner0 ∧
+      ownerTableWellFormed memProc ownerBase ∧
+      ownerTableWellFormed postR.abi.mem ownerBase ∧
+      -- 3. Combined DMA safety & ordering across full cycle
+      zeroDoubleFetch postC.trace ∧
+      dmaAcquireOrdered postC.trace ∧
+      dmaReleaseBarrierOrdered postR.trace := by
+  intro ownerBase elemId d cfgC cfgR writableC writableR
+  rcases virtio_rx_consume_validate_sound initConsume devOracle pollHyp hpreC with
+    ⟨postC, hExecC, hZdfC, hAcqC, _, _, _, _, _, _, _, _, _, _, _, _, _, hC5⟩
+  rcases hC5 hNonEmpty hIdLt hDevOwned hLenOk with
+    ⟨hRaxC, _, _, hOwnFlipC, hOwnOtherC, hOwnMapC, _, hOutIdC, _, _, _⟩
+  let pktLen := readU64 postC.abi.mem (initConsume.rdx + 16#64)
+  let memProc := proc.step postC.abi.mem d pktLen
+  let initRecycle : MemAbiInitState :=
+    { initConsume with
+      rdi := availBase, rsi := ownerBase, rdx := shadowBase,
+      rcx := readU64 postC.abi.mem (initConsume.rdx + 8#64),
+      mem0 := memProc }
+  have hpreR : virtioRecyclePrecond initRecycle pollHyp := by
+    rcases hpreC with ⟨hp, _, _, hnwO, _, hnwRZ, _, _, _, _, hdORZ, _⟩
+    exact ⟨hp, hnwA, hnwO, hnwSh, hnwRZ, hdAO, hdASh, hdOSh, hdARZ, hdORZ, hdShRZ⟩
+  rcases virtio_rx_recycle_avail_sound initRecycle devOracle pollHyp hpreR with
+    ⟨postR, hExecR, _, _, _, _, _, _, _, _, _, _, _, hR3⟩
+  have hRcxEq : initRecycle.rcx = BitVec.zeroExtend 64 elemId := hOutIdC
+  have hRcxLt : initRecycle.rcx.toNat < 256 := by
+    rw [hRcxEq, BitVec.toNat_setWidth, Nat.mod_eq_of_lt (by omega)]; exact hIdLt
+  have hIdBvEq : BitVec.zeroExtend 64 elemId = BitVec.ofNat 64 d.val := by
+    apply BitVec.eq_of_toNat_eq
+    simp only [d, BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+  have hMemProcOwn0 : memProc (ownerBase + initRecycle.rcx) = 0 := by
+    rw [hRcxEq, hIdBvEq]
+    dsimp only [memProc]
+    rw [proc.preservesOwner postC.abi.mem d pktLen d, ← hIdBvEq, hOwnFlipC]
+  rcases hR3 hRcxLt hMemProcOwn0 with
+    ⟨hRaxR, _, hOrdR, hOwnFlipR, hOwnOtherR, hOwnMapR, _, _, _⟩
+  have hOwnProcEq : ownerTableOf memProc ownerBase = ownerTableOf postC.abi.mem ownerBase := by
+    funext j
+    simp only [ownerTableOf, memProc]
+    rw [proc.preservesOwner postC.abi.mem d pktLen j]
+  have hOwner0d : ownerTableOf initConsume.mem0 ownerBase d = .device := by
+    simp only [ownerTableOf, ← hIdBvEq, ownerBase, elemId, hDevOwned, ownerOfByte]; rfl
+  have hOwner1 : ownerTableOf memProc ownerBase =
+      updateOwner (ownerTableOf initConsume.mem0 ownerBase) d .cpu := by
+    rw [hOwnProcEq]; exact hOwnMapC
+  have hOwner1d : ownerTableOf memProc ownerBase d = .cpu := by
+    rw [hOwner1]; simp [updateOwner]
+  have hRcxFin : (⟨initRecycle.rcx.toNat, hRcxLt⟩ : Fin 256) = d := by
+    apply Fin.ext
+    show initRecycle.rcx.toNat = elemId.toNat
+    rw [hRcxEq, BitVec.toNat_setWidth, Nat.mod_eq_of_lt (by omega)]
+  have hOwner2 : ownerTableOf postR.abi.mem ownerBase = ownerTableOf initConsume.mem0 ownerBase := by
+    funext j
+    have hstep := congrFun hOwnMapR j
+    change ownerTableOf postR.abi.mem ownerBase j =
+      updateOwner (ownerTableOf memProc ownerBase) ⟨initRecycle.rcx.toNat, hRcxLt⟩ .device j at hstep
+    rw [hRcxFin, hOwner1] at hstep
+    rw [hstep]
+    by_cases hjd : j = d
+    · subst hjd; simp [updateOwner, hOwner0d]
+    · simp [updateOwner, hjd]
+  have hCounts1 := owner_update_to_cpu_counts (ownerTableOf initConsume.mem0 ownerBase) d hOwner0d
+  rw [← hOwner1] at hCounts1
+  have hWf1 : ownerTableWellFormed memProc ownerBase := by
+    intro j
+    dsimp only [memProc]; rw [proc.preservesOwner]
+    by_cases hjd : j.val = elemId.toNat
+    · left; have : BitVec.ofNat 64 j.val = BitVec.zeroExtend 64 elemId := by rw [hjd]; exact hIdBvEq.symm
+      rw [this, hOwnFlipC]
+    · rw [hOwnOtherC j hjd]; exact hWf0 j
+  have hWf2 : ownerTableWellFormed postR.abi.mem ownerBase := by
+    intro j
+    by_cases hjd : j.val = initRecycle.rcx.toNat
+    · right
+      have hEqAddr : BitVec.ofNat 64 j.val = initRecycle.rcx := by
+        apply BitVec.eq_of_toNat_eq
+        rw [BitVec.toNat_ofNat, hjd, Nat.mod_eq_of_lt (by omega)]
+      rw [hEqAddr]; exact hOwnFlipR
+    · rw [hOwnOtherR j hjd]; exact hWf1 j
+  refine ⟨postC, postR, hExecC, hRaxC, hExecR, hRaxR,
+    owner_count_conservation _, owner_count_conservation _, owner_count_conservation _,
+    hOwner0d, hOwner1d, by rw [hOwner2]; exact hOwner0d, hOwner2,
+    hCounts1.1, hCounts1.2, by rw [hOwner2], by rw [hOwner2],
+    hWf1, hWf2, hZdfC, hAcqC, hOrdR⟩
+
+/-! ## 7. Mandatory Fail-Closed Adversarial Negative Controls & 16-Bit Wraparound Witnesses -/
+
+/-! ### 7.1 Adversarial Double-Fetch Bug Refutation (`double_fetch_buggy_refuted`) -/
+
+def buggyConsumeDecoded : List DecodedVirtioInstr :=
+  [ ⟨0x00, 0x04, .loadZx16 .rax { base := some .rdi, index := none, disp := some 2#64 }⟩,
+    ⟨0x04, 0x08, .loadZx16 .r8 { base := some .rdx, index := none, disp := none }⟩,
+    ⟨0x08, 0x0b, .cmp32RR .rax .r8⟩,
+    ⟨0x0b, 0x0d, .jcc .e 0x61⟩,
+    ⟨0x0d, 0x10, .lfence⟩,
+    ⟨0x10, 0x13, .mov32RR .r9 .r8⟩,
+    ⟨0x13, 0x1a, .and32Imm .r9 0xff#32⟩,
+    ⟨0x1a, 0x1f, .load32 .r10 { base := some .rdi, index := some (.r9, 3), disp := some 4#64 }⟩,
+    ⟨0x1f, 0x24, .load32 .r11 { base := some .rdi, index := some (.r9, 3), disp := some 8#64 }⟩,
+    ⟨0x24, 0x2b, .cmp32Imm .r10 0x100#32⟩,
+    ⟨0x2b, 0x2d, .jcc .ae 0x64⟩,
+    ⟨0x2d, 0x32, .loadZx8 .rax { base := some .rsi, index := some (.r10, 0), disp := none }⟩,
+    ⟨0x32, 0x35, .cmp32Imm .rax 1#32⟩,
+    ⟨0x35, 0x37, .jcc .ne 0x6c⟩,
+    ⟨0x37, 0x3a, .cmp64RR .r11 .rcx⟩,
+    ⟨0x3a, 0x3c, .jcc .g 0x74⟩,
+    ⟨0x3c, 0x41, .store8Imm { base := some .rsi, index := some (.r10, 0), disp := none } 0#8⟩,
+    ⟨0x41, 0x44, .inc32R .r8⟩,
+    ⟨0x44, 0x4b, .and32Imm .r8 0xffff#32⟩,
+    ⟨0x4b, 0x4e, .store64 { base := some .rdx, index := none, disp := none } .r8⟩,
+    ⟨0x4e, 0x52, .store64 { base := some .rdx, index := none, disp := some 8#64 } .r10⟩,
+    ⟨0x52, 0x57, .load32 .r11 { base := some .rdi, index := some (.r9, 3), disp := some 8#64 }⟩,
+    ⟨0x57, 0x5b, .store64 { base := some .rdx, index := none, disp := some 16#64 } .r11⟩,
+    ⟨0x5b, 0x60, .mov32Imm .rax 1#32⟩,
+    ⟨0x60, 0x61, .ret⟩,
+    ⟨0x61, 0x63, .xor32RR .rax .rax⟩,
+    ⟨0x63, 0x64, .ret⟩,
+    ⟨0x64, 0x6b, .mov64Imm .rax (signExt32To64 0xffffffff)⟩,
+    ⟨0x6b, 0x6c, .ret⟩,
+    ⟨0x6c, 0x73, .mov64Imm .rax (signExt32To64 0xfffffffe)⟩,
+    ⟨0x73, 0x74, .ret⟩,
+    ⟨0x74, 0x7b, .mov64Imm .rax (signExt32To64 0xfffffffd)⟩,
+    ⟨0x7b, 0x7c, .ret⟩ ]
+
+private theorem dec_b00 (r : List UInt8) : decodeVirtioDmaInstrAt 0x00 124 (0x0f :: 0xb7 :: 0x47 :: 0x02 :: r) = some (⟨0x00, 0x04, .loadZx16 .rax { base := some .rdi, index := none, disp := some 2#64 }⟩, r) := rfl
+private theorem dec_b04 (r : List UInt8) : decodeVirtioDmaInstrAt 0x04 124 (0x44 :: 0x0f :: 0xb7 :: 0x02 :: r) = some (⟨0x04, 0x08, .loadZx16 .r8 { base := some .rdx, index := none, disp := none }⟩, r) := rfl
+private theorem dec_b08 (r : List UInt8) : decodeVirtioDmaInstrAt 0x08 124 (0x44 :: 0x39 :: 0xc0 :: r) = some (⟨0x08, 0x0b, .cmp32RR .rax .r8⟩, r) := rfl
+private theorem dec_b0b (r : List UInt8) : decodeVirtioDmaInstrAt 0x0b 124 (0x74 :: 0x54 :: r) = some (⟨0x0b, 0x0d, .jcc .e 0x61⟩, r) := rfl
+private theorem dec_b0d (r : List UInt8) : decodeVirtioDmaInstrAt 0x0d 124 (0x0f :: 0xae :: 0xe8 :: r) = some (⟨0x0d, 0x10, .lfence⟩, r) := rfl
+private theorem dec_b10 (r : List UInt8) : decodeVirtioDmaInstrAt 0x10 124 (0x45 :: 0x89 :: 0xc1 :: r) = some (⟨0x10, 0x13, .mov32RR .r9 .r8⟩, r) := rfl
+private theorem dec_b13 (r : List UInt8) : decodeVirtioDmaInstrAt 0x13 124 (0x41 :: 0x81 :: 0xe1 :: 0xff :: 0x00 :: 0x00 :: 0x00 :: r) = some (⟨0x13, 0x1a, .and32Imm .r9 0xff#32⟩, r) := rfl
+private theorem dec_b1a (r : List UInt8) : decodeVirtioDmaInstrAt 0x1a 124 (0x46 :: 0x8b :: 0x54 :: 0xcf :: 0x04 :: r) = some (⟨0x1a, 0x1f, .load32 .r10 { base := some .rdi, index := some (.r9, 3), disp := some 4#64 }⟩, r) := rfl
+private theorem dec_b1f (r : List UInt8) : decodeVirtioDmaInstrAt 0x1f 124 (0x46 :: 0x8b :: 0x5c :: 0xcf :: 0x08 :: r) = some (⟨0x1f, 0x24, .load32 .r11 { base := some .rdi, index := some (.r9, 3), disp := some 8#64 }⟩, r) := rfl
+private theorem dec_b24 (r : List UInt8) : decodeVirtioDmaInstrAt 0x24 124 (0x41 :: 0x81 :: 0xfa :: 0x00 :: 0x01 :: 0x00 :: 0x00 :: r) = some (⟨0x24, 0x2b, .cmp32Imm .r10 0x100#32⟩, r) := rfl
+private theorem dec_b2b (r : List UInt8) : decodeVirtioDmaInstrAt 0x2b 124 (0x73 :: 0x37 :: r) = some (⟨0x2b, 0x2d, .jcc .ae 0x64⟩, r) := rfl
+private theorem dec_b2d (r : List UInt8) : decodeVirtioDmaInstrAt 0x2d 124 (0x42 :: 0x0f :: 0xb6 :: 0x04 :: 0x16 :: r) = some (⟨0x2d, 0x32, .loadZx8 .rax { base := some .rsi, index := some (.r10, 0), disp := none }⟩, r) := rfl
+private theorem dec_b32 (r : List UInt8) : decodeVirtioDmaInstrAt 0x32 124 (0x83 :: 0xf8 :: 0x01 :: r) = some (⟨0x32, 0x35, .cmp32Imm .rax 1#32⟩, r) := rfl
+private theorem dec_b35 (r : List UInt8) : decodeVirtioDmaInstrAt 0x35 124 (0x75 :: 0x35 :: r) = some (⟨0x35, 0x37, .jcc .ne 0x6c⟩, r) := rfl
+private theorem dec_b37 (r : List UInt8) : decodeVirtioDmaInstrAt 0x37 124 (0x49 :: 0x39 :: 0xcb :: r) = some (⟨0x37, 0x3a, .cmp64RR .r11 .rcx⟩, r) := rfl
+private theorem dec_b3a (r : List UInt8) : decodeVirtioDmaInstrAt 0x3a 124 (0x7f :: 0x38 :: r) = some (⟨0x3a, 0x3c, .jcc .g 0x74⟩, r) := rfl
+private theorem dec_b3c (r : List UInt8) : decodeVirtioDmaInstrAt 0x3c 124 (0x42 :: 0xc6 :: 0x04 :: 0x16 :: 0x00 :: r) = some (⟨0x3c, 0x41, .store8Imm { base := some .rsi, index := some (.r10, 0), disp := none } 0#8⟩, r) := rfl
+private theorem dec_b41 (r : List UInt8) : decodeVirtioDmaInstrAt 0x41 124 (0x41 :: 0xff :: 0xc0 :: r) = some (⟨0x41, 0x44, .inc32R .r8⟩, r) := rfl
+private theorem dec_b44 (r : List UInt8) : decodeVirtioDmaInstrAt 0x44 124 (0x41 :: 0x81 :: 0xe0 :: 0xff :: 0xff :: 0x00 :: 0x00 :: r) = some (⟨0x44, 0x4b, .and32Imm .r8 0xffff#32⟩, r) := rfl
+private theorem dec_b4b (r : List UInt8) : decodeVirtioDmaInstrAt 0x4b 124 (0x4c :: 0x89 :: 0x02 :: r) = some (⟨0x4b, 0x4e, .store64 { base := some .rdx, index := none, disp := none } .r8⟩, r) := rfl
+private theorem dec_b4e (r : List UInt8) : decodeVirtioDmaInstrAt 0x4e 124 (0x4c :: 0x89 :: 0x52 :: 0x08 :: r) = some (⟨0x4e, 0x52, .store64 { base := some .rdx, index := none, disp := some 8#64 } .r10⟩, r) := rfl
+private theorem dec_b52 (r : List UInt8) : decodeVirtioDmaInstrAt 0x52 124 (0x46 :: 0x8b :: 0x5c :: 0xcf :: 0x08 :: r) = some (⟨0x52, 0x57, .load32 .r11 { base := some .rdi, index := some (.r9, 3), disp := some 8#64 }⟩, r) := rfl
+private theorem dec_b57 (r : List UInt8) : decodeVirtioDmaInstrAt 0x57 124 (0x4c :: 0x89 :: 0x5a :: 0x10 :: r) = some (⟨0x57, 0x5b, .store64 { base := some .rdx, index := none, disp := some 16#64 } .r11⟩, r) := rfl
+private theorem dec_b5b (r : List UInt8) : decodeVirtioDmaInstrAt 0x5b 124 (0xb8 :: 0x01 :: 0x00 :: 0x00 :: 0x00 :: r) = some (⟨0x5b, 0x60, .mov32Imm .rax 1#32⟩, r) := rfl
+private theorem dec_b60 (r : List UInt8) : decodeVirtioDmaInstrAt 0x60 124 (0xc3 :: r) = some (⟨0x60, 0x61, .ret⟩, r) := rfl
+private theorem dec_b61 (r : List UInt8) : decodeVirtioDmaInstrAt 0x61 124 (0x31 :: 0xc0 :: r) = some (⟨0x61, 0x63, .xor32RR .rax .rax⟩, r) := rfl
+private theorem dec_b63 (r : List UInt8) : decodeVirtioDmaInstrAt 0x63 124 (0xc3 :: r) = some (⟨0x63, 0x64, .ret⟩, r) := rfl
+private theorem dec_b64 (r : List UInt8) : decodeVirtioDmaInstrAt 0x64 124 (0x48 :: 0xc7 :: 0xc0 :: 0xff :: 0xff :: 0xff :: 0xff :: r) = some (⟨0x64, 0x6b, .mov64Imm .rax (signExt32To64 0xffffffff)⟩, r) := rfl
+private theorem dec_b6b (r : List UInt8) : decodeVirtioDmaInstrAt 0x6b 124 (0xc3 :: r) = some (⟨0x6b, 0x6c, .ret⟩, r) := rfl
+private theorem dec_b6c (r : List UInt8) : decodeVirtioDmaInstrAt 0x6c 124 (0x48 :: 0xc7 :: 0xc0 :: 0xfe :: 0xff :: 0xff :: 0xff :: r) = some (⟨0x6c, 0x73, .mov64Imm .rax (signExt32To64 0xfffffffe)⟩, r) := rfl
+private theorem dec_b73 (r : List UInt8) : decodeVirtioDmaInstrAt 0x73 124 (0xc3 :: r) = some (⟨0x73, 0x74, .ret⟩, r) := rfl
+private theorem dec_b74 (r : List UInt8) : decodeVirtioDmaInstrAt 0x74 124 (0x48 :: 0xc7 :: 0xc0 :: 0xfd :: 0xff :: 0xff :: 0xff :: r) = some (⟨0x74, 0x7b, .mov64Imm .rax (signExt32To64 0xfffffffd)⟩, r) := rfl
+private theorem dec_b7b (r : List UInt8) : decodeVirtioDmaInstrAt 0x7b 124 (0xc3 :: r) = some (⟨0x7b, 0x7c, .ret⟩, r) := rfl
+
+theorem decodeVirtioDmaProgram_buggy :
+    decodeVirtioDmaProgram virtioRxConsumeDoubleFetchBuggyBytes = some buggyConsumeDecoded := by
+  unfold decodeVirtioDmaProgram virtioRxConsumeDoubleFetchBuggyBytes buggyConsumeDecoded
+  change decodeVirtioDmaLoop 124 0 124 _ = some _
+  apply decodeVirtioDmaLoop_step (dec_b00 _)
+  apply decodeVirtioDmaLoop_step (dec_b04 _)
+  apply decodeVirtioDmaLoop_step (dec_b08 _)
+  apply decodeVirtioDmaLoop_step (dec_b0b _)
+  apply decodeVirtioDmaLoop_step (dec_b0d _)
+  apply decodeVirtioDmaLoop_step (dec_b10 _)
+  apply decodeVirtioDmaLoop_step (dec_b13 _)
+  apply decodeVirtioDmaLoop_step (dec_b1a _)
+  apply decodeVirtioDmaLoop_step (dec_b1f _)
+  apply decodeVirtioDmaLoop_step (dec_b24 _)
+  apply decodeVirtioDmaLoop_step (dec_b2b _)
+  apply decodeVirtioDmaLoop_step (dec_b2d _)
+  apply decodeVirtioDmaLoop_step (dec_b32 _)
+  apply decodeVirtioDmaLoop_step (dec_b35 _)
+  apply decodeVirtioDmaLoop_step (dec_b37 _)
+  apply decodeVirtioDmaLoop_step (dec_b3a _)
+  apply decodeVirtioDmaLoop_step (dec_b3c _)
+  apply decodeVirtioDmaLoop_step (dec_b41 _)
+  apply decodeVirtioDmaLoop_step (dec_b44 _)
+  apply decodeVirtioDmaLoop_step (dec_b4b _)
+  apply decodeVirtioDmaLoop_step (dec_b4e _)
+  apply decodeVirtioDmaLoop_step (dec_b52 _)
+  apply decodeVirtioDmaLoop_step (dec_b57 _)
+  apply decodeVirtioDmaLoop_step (dec_b5b _)
+  apply decodeVirtioDmaLoop_step (dec_b60 _)
+  apply decodeVirtioDmaLoop_step (dec_b61 _)
+  apply decodeVirtioDmaLoop_step (dec_b63 _)
+  apply decodeVirtioDmaLoop_step (dec_b64 _)
+  apply decodeVirtioDmaLoop_step (dec_b6b _)
+  apply decodeVirtioDmaLoop_step (dec_b6c _)
+  apply decodeVirtioDmaLoop_step (dec_b73 _)
+  apply decodeVirtioDmaLoop_step (dec_b74 _)
+  apply decodeVirtioDmaLoop_step (dec_b7b _)
+  rfl
+
+/-- Concrete adversarial DMA oracle that exploits the double-fetch TOCTOU bug:
+- Read #0 (`used.idx`): returns `1`
+- Read #1 (`used.ring[0].id`): returns `7`
+- Read #2 (`used.ring[0].len` — first fetch, validated!): returns `64` (`≤ 1526` PASS!)
+- Read #3 (`used.ring[0].len` — buggy second fetch!): returns `9000` (`> 1526` OVERFLOW!) -/
+def adversarialToctouOracle : Nat → BitVec 64 → UInt8
+  | 0 => writeU16 emptyMem (0x10000#64 + 2#64) 1#16
+  | 1 => writeU32 emptyMem (0x10000#64 + 4#64) 7#32
+  | 2 => writeU32 emptyMem (0x10000#64 + 8#64) 64#32
+  | _ => writeU32 emptyMem (0x10000#64 + 8#64) 9000#32
+
+/-- Concrete initial CPU state for the adversarial double-fetch refutation witness:
+`used = 0x10000`, `owner = 0x20000` (`owner[7] = 1`), `state_out = 0x30000` (`last_used = 0`),
+`max_pkt_len = 1526`. -/
+def buggyInitState : MemAbiInitState :=
+  defaultMemAbiInit 0x10000#64 0x20000#64 0x30000#64 1526#64
+    (writeU8 emptyMem (0x20000#64 + 7#64) 1)
+    [(0x10000#64, USED_RING_BYTES)]
+
+private theorem buggyInit_precond : virtioConsumePrecond buggyInitState pollModeIF0 := by
+  refine ⟨⟨rfl, rfl, rfl⟩, rfl, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+/-- **Mandatory Fail-Closed Adversarial Negative Control (`double_fetch_buggy_refuted`)**:
+1. Constructively witnesses that `virtioRxConsumeDoubleFetchBuggyBytes` returns `post.rax = 1`
+   (`VALID_PKT`) under `adversarialToctouOracle` YET commits `out_len = 9000 > max_pkt_len = 1526`
+   and performs `2` reads of `used.ring[0].len`!
+2. Mathematically refutes `virtioConsumeValidateSafe virtioRxConsumeDoubleFetchBuggyBytes`! -/
+theorem double_fetch_buggy_refuted :
+    (∃ post : DmaPostState,
+      execVirtioDmaAbi
+        { usedRingBase := some 0x10000#64, availRingBase := none,
+          mmioNotifyAddr := none, devOracle := adversarialToctouOracle }
+        virtioRxConsumeDoubleFetchBuggyBytes
+        [(0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, STATE_OUT_BYTES)]
+        32 buggyInitState = some post ∧
+      post.abi.rax = 1#64 ∧
+      readU64 post.abi.mem (0x30000#64 + 16#64) = 9000#64 ∧
+      (1526#64 : BitVec 64).toInt < (readU64 post.abi.mem (0x30000#64 + 16#64)).toInt ∧
+      countReadUsedLen post.trace = 2) ∧
+    ¬ virtioConsumeValidateSafe virtioRxConsumeDoubleFetchBuggyBytes := by
+  let cfg : DmaConfig :=
+    { usedRingBase := some 0x10000#64, availRingBase := none,
+      mmioNotifyAddr := none, devOracle := adversarialToctouOracle }
+  let wr : List MemRange := [(0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, STATE_OUT_BYTES)]
+  let m0 : Mem := writeU8 emptyMem (0x20000#64 + 7#64) 1
+  let m1 : Mem := writeU8Bv m0 (0x20000#64 + 7#64) 0#8
+  let m2 : Mem := writeU64 m1 0x30000#64 1#64
+  let m3 : Mem := writeU64 m2 (0x30000#64 + 8#64) 7#64
+  let m4 : Mem := writeU64 m3 (0x30000#64 + 16#64) 9000#64
+  let tr1 : List DmaEvent := [.readUsedIdx (0x10000#64 + 2#64) 1#16]
+  let tr2 : List DmaEvent := .dmaAcquire :: tr1
+  let tr3 : List DmaEvent := .readUsedElem 0 .id (0x10000#64 + 4#64) 7#32 :: tr2
+  let tr4 : List DmaEvent := .readUsedElem 0 .len (0x10000#64 + 8#64) 64#32 :: tr3
+  let tr5 : List DmaEvent := .readUsedElem 0 .len (0x10000#64 + 8#64) 9000#32 :: tr4
+  let stBase : MemState := initMemStateFromAbi wr buggyInitState
+  have hExecPost : execVirtioDmaAbi cfg virtioRxConsumeDoubleFetchBuggyBytes wr 32 buggyInitState =
+      some {
+        abi := { rax := 1#64, rbx := 0#64, rbp := 0#64,
+                 r12 := 0#64, r13 := 0#64, r14 := 0#64, r15 := 0#64,
+                 rsp := 0x00007FFFFFFFE000#64 + 8#64, retPc := 0x0000000000401000#64,
+                 flags := logicFlags ((0#32 + 1#32) &&& 0xffff#32), mem := m4 },
+        trace := tr5.reverse,
+        dmaReadSeq := 4 } := by
+    unfold execVirtioDmaAbi; rw [decodeVirtioDmaProgram_buggy]; dsimp only
+    change execVirtioDmaLoop cfg (31 + 1) buggyConsumeDecoded 0 buggyInitState.retAddr
+      { memSt := stBase, dmaReadSeq := 0, traceRev := [], redZoneClean := true } = _
+    rw [step_loadZx16 (by rfl : findVirtioInstr buggyConsumeDecoded 0x00 = some ⟨0x00, 0x04, .loadZx16 .rax { base := some .rdi, index := none, disp := some 2#64 }⟩)]
+    have hr0 : readMem16Dma cfg { memSt := stBase, dmaReadSeq := 0, traceRev := [], redZoneClean := true }
+        { base := some .rdi, index := none, disp := some 2#64 } =
+        (1#16, { memSt := stBase, dmaReadSeq := 1, traceRev := tr1, redZoneClean := true }) := by
+      unfold readMem16Dma
+      simp only [cfg, stBase, wr, buggyInitState, defaultMemAbiInit, initMemStateFromAbi,
+        adversarialToctouOracle, evalMemAddr, getReg64, isRedZoneAccess, canReadCaller, tr1]
+      have h16 : readU16 (writeU16 emptyMem (0x10000#64 + 2#64) 1#16) (0x10000#64 + 2#64) = 1#16 :=
+        readU16_writeU16_self _ _ _
+      have hsp : inRangeSpanB (0x10000#64 + 2#64) 2 (0x10000#64, USED_RING_BYTES) = true := by decide
+      have hcan : inAnyRangeSpanB (0x10000#64 + 2#64) 2 [(0x10000#64, USED_RING_BYTES)] = true := by decide
+      have hrz : inRangeSpanB (0x10000#64 + 2#64) 2 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      have hoff : (0x10000#64 + 2#64 - 0x10000#64).toNat = 2 := by decide
+      simp only [h16, hsp, hcan, hrz, hoff, Bool.or_false, Bool.true_or,
+        Bool.not_true, Bool.not_false, Bool.and_true, beq_self_eq_true, ↓reduceIte]
+    dsimp only; rw [hr0]
+    change execVirtioDmaLoop cfg (30 + 1) _ _ _ _ = _
+    rw [step_loadZx16 (by rfl : findVirtioInstr buggyConsumeDecoded 0x04 = some ⟨0x04, 0x08, .loadZx16 .r8 { base := some .rdx, index := none, disp := none }⟩)]
+    have hr1 : readMem16Dma cfg
+        { memSt := { stBase with rax := 1#64 }, dmaReadSeq := 1, traceRev := tr1, redZoneClean := true }
+        { base := some .rdx, index := none, disp := none } =
+        (0#16, { memSt := { stBase with rax := 1#64 }, dmaReadSeq := 1, traceRev := tr1, redZoneClean := true }) := by
+      unfold readMem16Dma
+      simp only [cfg, stBase, wr, buggyInitState, defaultMemAbiInit, initMemStateFromAbi,
+        evalMemAddr, getReg64, isRedZoneAccess, canReadCaller]
+      have h16 : readU16 (writeU8 emptyMem (0x20000#64 + 7#64) 1) 0x30000#64 = 0#16 := by decide
+      have hsp : inRangeSpanB 0x30000#64 2 (0x10000#64, USED_RING_BYTES) = false := by decide
+      have hcan : inAnyRangeSpanB 0x30000#64 2 [(0x10000#64, USED_RING_BYTES)] = false := by decide
+      have hcanW : inAnyRangeSpanB 0x30000#64 2 [(0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, STATE_OUT_BYTES)] = true := by decide
+      have hrz : inRangeSpanB 0x30000#64 2 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      simp only [h16, hsp, hcan, hcanW, hrz, Bool.false_eq_true, ↓reduceIte,
+        Bool.or_false, Bool.false_or, Bool.not_true, Bool.not_false, Bool.and_true]
+    dsimp only [setReg64]; rw [show BitVec.zeroExtend 64 1#16 = 1#64 from rfl, hr1]
+    dsimp only [setReg64]; rw [show BitVec.zeroExtend 64 0#16 = 0#64 from rfl]
+    change execVirtioDmaLoop cfg (29 + 1) _ _ _ _ = _
+    rw [step_cmp32RR (by rfl : findVirtioInstr buggyConsumeDecoded 0x08 = some ⟨0x08, 0x0b, .cmp32RR .rax .r8⟩)]
+    dsimp only [getReg32, getReg64]
+    change execVirtioDmaLoop cfg (28 + 1) _ _ _ _ = _
+    rw [step_jcc (taken := false)
+          (by rfl : findVirtioInstr buggyConsumeDecoded 0x0b = some ⟨0x0b, 0x0d, .jcc .e 0x61⟩)
+          (by decide)]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    change execVirtioDmaLoop cfg (27 + 1) _ _ _ _ = _
+    rw [step_lfence (by rfl : findVirtioInstr buggyConsumeDecoded 0x0d = some ⟨0x0d, 0x10, .lfence⟩)]
+    change execVirtioDmaLoop cfg (26 + 1) _ _ _ _ = _
+    rw [step_mov32RR (by rfl : findVirtioInstr buggyConsumeDecoded 0x10 = some ⟨0x10, 0x13, .mov32RR .r9 .r8⟩)]
+    change execVirtioDmaLoop cfg (25 + 1) _ _ _ _ = _
+    rw [step_and32Imm (by rfl : findVirtioInstr buggyConsumeDecoded 0x13 = some ⟨0x13, 0x1a, .and32Imm .r9 0xff#32⟩)]
+    dsimp only [setReg32, setReg64, getReg32, getReg64]
+    change execVirtioDmaLoop cfg (24 + 1) _ _ _ _ = _
+    rw [step_load32 (by rfl : findVirtioInstr buggyConsumeDecoded 0x1a = some ⟨0x1a, 0x1f, .load32 .r10 { base := some .rdi, index := some (.r9, 3), disp := some 4#64 }⟩)]
+    have hr2 : ∀ fls, readMem32Dma cfg
+        { memSt := { stBase with rax := 1#64, r8 := 0#64, r9 := 0#64, flags := fls },
+          dmaReadSeq := 1, traceRev := tr2, redZoneClean := true }
+        { base := some .rdi, index := some (.r9, 3), disp := some 4#64 } =
+        (7#32, { memSt := { stBase with rax := 1#64, r8 := 0#64, r9 := 0#64, flags := fls },
+                 dmaReadSeq := 2, traceRev := tr3, redZoneClean := true }) := by
+      intro fls; unfold readMem32Dma
+      simp only [cfg, stBase, wr, buggyInitState, defaultMemAbiInit, initMemStateFromAbi,
+        adversarialToctouOracle, evalMemAddr, getReg64, isRedZoneAccess, canReadCaller, tr3, tr2]
+      have haddr : 0x10000#64 + (0#64 <<< 3#64) + 4#64 = 0x10000#64 + 4#64 := by decide
+      have h32 : readU32 (writeU32 emptyMem (0x10000#64 + 4#64) 7#32) (0x10000#64 + 4#64) = 7#32 := by decide
+      have hsp : inRangeSpanB (0x10000#64 + 4#64) 4 (0x10000#64, USED_RING_BYTES) = true := by decide
+      have hrz : inRangeSpanB (0x10000#64 + 4#64) 4 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      have hoff : (0x10000#64 + 4#64 - 0x10000#64).toNat = 4 := by decide
+      simp only [haddr, h32, hsp, hrz, hoff, inAnyRangeSpanB,
+        Bool.or_false, Bool.true_or, Bool.not_true, Bool.not_false, Bool.and_true, ↓reduceIte]
+      rfl
+    dsimp only
+    rw [show BitVec.zeroExtend 64 (BitVec.extractLsb' 0 32 (BitVec.zeroExtend 64 (BitVec.extractLsb' 0 32 0#64)) &&& 255#32) = 0#64 from rfl,
+        hr2]
+    dsimp only [setReg32, setReg64]
+    rw [show BitVec.zeroExtend 64 7#32 = 7#64 from rfl]
+    change execVirtioDmaLoop cfg (23 + 1) _ _ _ _ = _
+    rw [step_load32 (by rfl : findVirtioInstr buggyConsumeDecoded 0x1f = some ⟨0x1f, 0x24, .load32 .r11 { base := some .rdi, index := some (.r9, 3), disp := some 8#64 }⟩)]
+    have hr3 : ∀ fls, readMem32Dma cfg
+        { memSt := { stBase with rax := 1#64, r8 := 0#64, r9 := 0#64, r10 := 7#64, flags := fls },
+          dmaReadSeq := 2, traceRev := tr3, redZoneClean := true }
+        { base := some .rdi, index := some (.r9, 3), disp := some 8#64 } =
+        (64#32, { memSt := { stBase with rax := 1#64, r8 := 0#64, r9 := 0#64, r10 := 7#64, flags := fls },
+                  dmaReadSeq := 3, traceRev := tr4, redZoneClean := true }) := by
+      intro fls; unfold readMem32Dma
+      simp only [cfg, stBase, wr, buggyInitState, defaultMemAbiInit, initMemStateFromAbi,
+        adversarialToctouOracle, evalMemAddr, getReg64, isRedZoneAccess, canReadCaller, tr4, tr3]
+      have haddr : 0x10000#64 + (0#64 <<< 3#64) + 8#64 = 0x10000#64 + 8#64 := by decide
+      have h32 : readU32 (writeU32 emptyMem (0x10000#64 + 8#64) 64#32) (0x10000#64 + 8#64) = 64#32 := by decide
+      have hsp : inRangeSpanB (0x10000#64 + 8#64) 4 (0x10000#64, USED_RING_BYTES) = true := by decide
+      have hrz : inRangeSpanB (0x10000#64 + 8#64) 4 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      have hoff : (0x10000#64 + 8#64 - 0x10000#64).toNat = 8 := by decide
+      simp only [haddr, h32, hsp, hrz, hoff, inAnyRangeSpanB,
+        Bool.or_false, Bool.true_or, Bool.not_true, Bool.not_false, Bool.and_true, ↓reduceIte]
+      rfl
+    dsimp only; rw [hr3]
+    dsimp only [setReg32, setReg64]
+    rw [show BitVec.zeroExtend 64 64#32 = 64#64 from rfl]
+    change execVirtioDmaLoop cfg (22 + 1) _ _ _ _ = _
+    rw [step_cmp32Imm (by rfl : findVirtioInstr buggyConsumeDecoded 0x24 = some ⟨0x24, 0x2b, .cmp32Imm .r10 0x100#32⟩)]
+    dsimp only [getReg32, getReg64]
+    change execVirtioDmaLoop cfg (21 + 1) _ _ _ _ = _
+    rw [step_jcc (taken := false)
+          (by rfl : findVirtioInstr buggyConsumeDecoded 0x2b = some ⟨0x2b, 0x2d, .jcc .ae 0x64⟩)
+          (by decide)]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    change execVirtioDmaLoop cfg (20 + 1) _ _ _ _ = _
+    rw [step_loadZx8 (by rfl : findVirtioInstr buggyConsumeDecoded 0x2d = some ⟨0x2d, 0x32, .loadZx8 .rax { base := some .rsi, index := some (.r10, 0), disp := none }⟩)]
+    have hr4 : ∀ fls, readMem8Dma cfg
+        { memSt := { stBase with rax := 1#64, r8 := 0#64, r9 := 0#64, r10 := 7#64, r11 := 64#64, flags := fls },
+          dmaReadSeq := 3, traceRev := tr4, redZoneClean := true }
+        { base := some .rsi, index := some (.r10, 0), disp := none } =
+        (1#8, { memSt := { stBase with rax := 1#64, r8 := 0#64, r9 := 0#64, r10 := 7#64, r11 := 64#64, flags := fls },
+                dmaReadSeq := 3, traceRev := tr4, redZoneClean := true }) := by
+      intro fls; unfold readMem8Dma
+      simp only [cfg, stBase, wr, buggyInitState, defaultMemAbiInit, initMemStateFromAbi,
+        evalMemAddr, getReg64, targetsUsedRing, isRedZoneAccess, canReadCaller, readU8Bv]
+      have ht : inRangeSpanB (0x20000#64 + 7#64) 1 (0x10000#64, USED_RING_BYTES) = false := by decide
+      have hw : inAnyRangeSpanB (0x20000#64 + 7#64) 1 [(0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, STATE_OUT_BYTES)] = true := by decide
+      have hrz : inRangeSpanB (0x20000#64 + 7#64) 1 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      simp only [ht, hw, hrz, writeU8_eq, Bool.false_eq_true, ↓reduceIte,
+        Bool.or_false, Bool.or_true, Bool.not_true]
+      rfl
+    dsimp only; rw [hr4]
+    dsimp only [setReg64]; rw [show BitVec.zeroExtend 64 1#8 = 1#64 from rfl]
+    change execVirtioDmaLoop cfg (19 + 1) _ _ _ _ = _
+    rw [step_cmp32Imm (by rfl : findVirtioInstr buggyConsumeDecoded 0x32 = some ⟨0x32, 0x35, .cmp32Imm .rax 1#32⟩)]
+    dsimp only [getReg32, getReg64]
+    change execVirtioDmaLoop cfg (18 + 1) _ _ _ _ = _
+    rw [step_jcc (taken := false)
+          (by rfl : findVirtioInstr buggyConsumeDecoded 0x35 = some ⟨0x35, 0x37, .jcc .ne 0x6c⟩)
+          (by decide)]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    change execVirtioDmaLoop cfg (17 + 1) _ _ _ _ = _
+    rw [step_cmp64RR (by rfl : findVirtioInstr buggyConsumeDecoded 0x37 = some ⟨0x37, 0x3a, .cmp64RR .r11 .rcx⟩)]
+    dsimp only [getReg64]
+    change execVirtioDmaLoop cfg (16 + 1) _ _ _ _ = _
+    rw [step_jcc (taken := false)
+          (by rfl : findVirtioInstr buggyConsumeDecoded 0x3a = some ⟨0x3a, 0x3c, .jcc .g 0x74⟩)
+          (by decide)]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    change execVirtioDmaLoop cfg (15 + 1) _ _ _ _ = _
+    rw [step_store8Imm (by rfl : findVirtioInstr buggyConsumeDecoded 0x3c = some ⟨0x3c, 0x41, .store8Imm { base := some .rsi, index := some (.r10, 0), disp := none } 0#8⟩)]
+    have hw1 : ∀ fls, writeMem8Dma
+        { memSt := { stBase with rax := 1#64, r8 := 0#64, r9 := 0#64, r10 := 7#64, r11 := 64#64, flags := fls },
+          dmaReadSeq := 3, traceRev := tr4, redZoneClean := true }
+        { base := some .rsi, index := some (.r10, 0), disp := none } 0#8 =
+        { memSt := { stBase with rax := 1#64, r8 := 0#64, r9 := 0#64, r10 := 7#64, r11 := 64#64, flags := fls, mem := m1 },
+          dmaReadSeq := 3, traceRev := tr4, redZoneClean := true } := by
+      intro fls; unfold writeMem8Dma
+      simp only [stBase, wr, buggyInitState, defaultMemAbiInit, initMemStateFromAbi,
+        evalMemAddr, getReg64, isRedZoneAccess]
+      have hcan : inAnyRangeSpanB (0x20000#64 + 7#64) 1 [(0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, STATE_OUT_BYTES)] = true := by decide
+      have hrz : inRangeSpanB (0x20000#64 + 7#64) 1 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      simp only [hcan, hrz, Bool.or_false, Bool.not_true, Bool.not_false, Bool.and_true,
+        writeU8BvCond, writeU8Cond_true, m1, m0, writeU8Bv]
+    rw [hw1]
+    change execVirtioDmaLoop cfg (14 + 1) _ _ _ _ = _
+    rw [step_inc32R (by rfl : findVirtioInstr buggyConsumeDecoded 0x41 = some ⟨0x41, 0x44, .inc32R .r8⟩)]
+    change execVirtioDmaLoop cfg (13 + 1) _ _ _ _ = _
+    rw [step_and32Imm (by rfl : findVirtioInstr buggyConsumeDecoded 0x44 = some ⟨0x44, 0x4b, .and32Imm .r8 0xffff#32⟩)]
+    dsimp only [setReg32, setReg64, getReg32, getReg64]
+    rw [show BitVec.zeroExtend 64 (BitVec.extractLsb' 0 32 (BitVec.zeroExtend 64 (BitVec.extractLsb' 0 32 0#64 + 1#32)) &&& 0xffff#32) = 1#64 from rfl]
+    change execVirtioDmaLoop cfg (12 + 1) _ _ _ _ = _
+    rw [step_store64 (by rfl : findVirtioInstr buggyConsumeDecoded 0x4b = some ⟨0x4b, 0x4e, .store64 { base := some .rdx, index := none, disp := none } .r8⟩)]
+    have hw2 : ∀ fls, writeMem64Dma
+        { memSt := { stBase with rax := 1#64, r8 := 1#64, r9 := 0#64, r10 := 7#64, r11 := 64#64, flags := fls, mem := m1 },
+          dmaReadSeq := 3, traceRev := tr4, redZoneClean := true }
+        { base := some .rdx, index := none, disp := none } 1#64 =
+        { memSt := { stBase with rax := 1#64, r8 := 1#64, r9 := 0#64, r10 := 7#64, r11 := 64#64, flags := fls, mem := m2 },
+          dmaReadSeq := 3, traceRev := tr4, redZoneClean := true } := by
+      intro fls; unfold writeMem64Dma
+      simp only [stBase, wr, buggyInitState, defaultMemAbiInit, initMemStateFromAbi,
+        evalMemAddr, getReg64, isRedZoneAccess]
+      have hcan : inAnyRangeSpanB 0x30000#64 8 [(0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, STATE_OUT_BYTES)] = true := by decide
+      have hrz : inRangeSpanB 0x30000#64 8 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      simp only [hcan, hrz, Bool.or_false, Bool.not_true, Bool.not_false, Bool.and_true,
+        writeU64Cond, writeU8BvCond, writeU8Cond_true, m2, writeU64, writeU8Bv]
+    dsimp only [getReg64]; rw [hw2]
+    change execVirtioDmaLoop cfg (11 + 1) _ _ _ _ = _
+    rw [step_store64 (by rfl : findVirtioInstr buggyConsumeDecoded 0x4e = some ⟨0x4e, 0x52, .store64 { base := some .rdx, index := none, disp := some 8#64 } .r10⟩)]
+    have hw3 : ∀ fls, writeMem64Dma
+        { memSt := { stBase with rax := 1#64, r8 := 1#64, r9 := 0#64, r10 := 7#64, r11 := 64#64, flags := fls, mem := m2 },
+          dmaReadSeq := 3, traceRev := tr4, redZoneClean := true }
+        { base := some .rdx, index := none, disp := some 8#64 } 7#64 =
+        { memSt := { stBase with rax := 1#64, r8 := 1#64, r9 := 0#64, r10 := 7#64, r11 := 64#64, flags := fls, mem := m3 },
+          dmaReadSeq := 3, traceRev := tr4, redZoneClean := true } := by
+      intro fls; unfold writeMem64Dma
+      simp only [stBase, wr, buggyInitState, defaultMemAbiInit, initMemStateFromAbi,
+        evalMemAddr, getReg64, isRedZoneAccess]
+      have hcan : inAnyRangeSpanB (0x30000#64 + 8#64) 8 [(0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, STATE_OUT_BYTES)] = true := by decide
+      have hrz : inRangeSpanB (0x30000#64 + 8#64) 8 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      simp only [hcan, hrz, Bool.or_false, Bool.not_true, Bool.not_false, Bool.and_true,
+        writeU64Cond, writeU8BvCond, writeU8Cond_true, m3, writeU64, writeU8Bv]
+    dsimp only [getReg64]; rw [hw3]
+    change execVirtioDmaLoop cfg (10 + 1) _ _ _ _ = _
+    -- BUGGY SECOND FETCH AT 0x52!! Reads 9000 from adversarialToctouOracle 3!
+    rw [step_load32 (by rfl : findVirtioInstr buggyConsumeDecoded 0x52 = some ⟨0x52, 0x57, .load32 .r11 { base := some .rdi, index := some (.r9, 3), disp := some 8#64 }⟩)]
+    have hr5 : ∀ fls, readMem32Dma cfg
+        { memSt := { stBase with rax := 1#64, r8 := 1#64, r9 := 0#64, r10 := 7#64, r11 := 64#64, flags := fls, mem := m3 },
+          dmaReadSeq := 3, traceRev := tr4, redZoneClean := true }
+        { base := some .rdi, index := some (.r9, 3), disp := some 8#64 } =
+        (9000#32, { memSt := { stBase with rax := 1#64, r8 := 1#64, r9 := 0#64, r10 := 7#64, r11 := 64#64, flags := fls, mem := m3 },
+                    dmaReadSeq := 4, traceRev := tr5, redZoneClean := true }) := by
+      intro fls; unfold readMem32Dma
+      simp only [cfg, stBase, wr, buggyInitState, defaultMemAbiInit, initMemStateFromAbi,
+        adversarialToctouOracle, evalMemAddr, getReg64, isRedZoneAccess, canReadCaller, tr5, tr4]
+      have haddr : 0x10000#64 + (0#64 <<< 3#64) + 8#64 = 0x10000#64 + 8#64 := by decide
+      have h32 : readU32 (writeU32 emptyMem (0x10000#64 + 8#64) 9000#32) (0x10000#64 + 8#64) = 9000#32 := by decide
+      have hsp : inRangeSpanB (0x10000#64 + 8#64) 4 (0x10000#64, USED_RING_BYTES) = true := by decide
+      have hrz : inRangeSpanB (0x10000#64 + 8#64) 4 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      have hoff : (0x10000#64 + 8#64 - 0x10000#64).toNat = 8 := by decide
+      simp only [haddr, h32, hsp, hrz, hoff, inAnyRangeSpanB,
+        Bool.or_false, Bool.true_or, Bool.not_true, Bool.not_false, Bool.and_true, ↓reduceIte]
+      rfl
+    dsimp only; rw [hr5]
+    dsimp only [setReg32, setReg64]
+    rw [show BitVec.zeroExtend 64 9000#32 = 9000#64 from rfl]
+    change execVirtioDmaLoop cfg (9 + 1) _ _ _ _ = _
+    rw [step_store64 (by rfl : findVirtioInstr buggyConsumeDecoded 0x57 = some ⟨0x57, 0x5b, .store64 { base := some .rdx, index := none, disp := some 16#64 } .r11⟩)]
+    have hw4 : ∀ fls, writeMem64Dma
+        { memSt := { stBase with rax := 1#64, r8 := 1#64, r9 := 0#64, r10 := 7#64, r11 := 9000#64, flags := fls, mem := m3 },
+          dmaReadSeq := 4, traceRev := tr5, redZoneClean := true }
+        { base := some .rdx, index := none, disp := some 16#64 } 9000#64 =
+        { memSt := { stBase with rax := 1#64, r8 := 1#64, r9 := 0#64, r10 := 7#64, r11 := 9000#64, flags := fls, mem := m4 },
+          dmaReadSeq := 4, traceRev := tr5, redZoneClean := true } := by
+      intro fls; unfold writeMem64Dma
+      simp only [stBase, wr, buggyInitState, defaultMemAbiInit, initMemStateFromAbi,
+        evalMemAddr, getReg64, isRedZoneAccess]
+      have hcan : inAnyRangeSpanB (0x30000#64 + 16#64) 8 [(0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, STATE_OUT_BYTES)] = true := by decide
+      have hrz : inRangeSpanB (0x30000#64 + 16#64) 8 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      simp only [hcan, hrz, Bool.or_false, Bool.not_true, Bool.not_false, Bool.and_true,
+        writeU64Cond, writeU8BvCond, writeU8Cond_true, m4, writeU64, writeU8Bv]
+    dsimp only [getReg64]; rw [hw4]
+    change execVirtioDmaLoop cfg (8 + 1) _ _ _ _ = _
+    rw [step_mov32Imm (by rfl : findVirtioInstr buggyConsumeDecoded 0x5b = some ⟨0x5b, 0x60, .mov32Imm .rax 1#32⟩)]
+    change execVirtioDmaLoop cfg (7 + 1) _ _ _ _ = _
+    rw [step_ret_ok (by rfl : findVirtioInstr buggyConsumeDecoded 0x60 = some ⟨0x60, 0x61, .ret⟩)
+          rfl rfl rfl rfl rfl]
+    rfl
+  have hLen9000 : readU64 m4 (0x30000#64 + 16#64) = 9000#64 := readU64_writeU64_self _ _ _
+  have hCnt2 : countReadUsedLen tr5.reverse = 2 := rfl
+  refine ⟨⟨_, hExecPost, rfl, hLen9000, by rw [hLen9000]; decide, hCnt2⟩, ?_⟩
+  intro hSafe
+  rcases hSafe buggyInitState adversarialToctouOracle pollModeIF0 buggyInit_precond with
+    ⟨post', hExec', hZdf', _, _⟩
+  have heq : post' = _ := Option.some.inj (hExec'.symm.trans hExecPost)
+  rw [heq] at hZdf'
+  have hle : countReadUsedLen tr5.reverse ≤ 1 := hZdf'.2.2
+  rw [hCnt2] at hle
+  omega
+
+/-! ### 7.2 Missing `sfence` Tamper Refutation (`recycle_missing_sfence_refuted`) -/
+
+def noSfenceRecycleDecoded : List DecodedVirtioInstr :=
+  [ ⟨0x00, 0x07, .cmp64Imm .rcx (signExt32To64 0x100)⟩,
+    ⟨0x07, 0x09, .jcc .ae 0x44⟩,
+    ⟨0x09, 0x0d, .loadZx8 .rax { base := some .rsi, index := some (.rcx, 0), disp := none }⟩,
+    ⟨0x0d, 0x0f, .test32RR .rax .rax⟩,
+    ⟨0x0f, 0x11, .jcc .ne 0x4c⟩,
+    ⟨0x11, 0x15, .store8Imm { base := some .rsi, index := some (.rcx, 0), disp := none } 1#8⟩,
+    ⟨0x15, 0x19, .loadZx16 .r8 { base := some .rdx, index := none, disp := none }⟩,
+    ⟨0x19, 0x1c, .mov32RR .r9 .r8⟩,
+    ⟨0x1c, 0x23, .and32Imm .r9 0xff#32⟩,
+    ⟨0x23, 0x29, .store16 { base := some .rdi, index := some (.r9, 1), disp := some 4#64 } .rcx⟩,
+    ⟨0x29, 0x2a, .nop⟩,
+    ⟨0x2a, 0x2b, .nop⟩,
+    ⟨0x2b, 0x2c, .nop⟩,
+    ⟨0x2c, 0x2f, .inc32R .r8⟩,
+    ⟨0x2f, 0x36, .and32Imm .r8 0xffff#32⟩,
+    ⟨0x36, 0x3b, .store16 { base := some .rdi, index := none, disp := some 2#64 } .r8⟩,
+    ⟨0x3b, 0x3e, .store64 { base := some .rdx, index := none, disp := none } .r8⟩,
+    ⟨0x3e, 0x43, .mov32Imm .rax 1#32⟩,
+    ⟨0x43, 0x44, .ret⟩,
+    ⟨0x44, 0x4b, .mov64Imm .rax (signExt32To64 0xffffffff)⟩,
+    ⟨0x4b, 0x4c, .ret⟩,
+    ⟨0x4c, 0x53, .mov64Imm .rax (signExt32To64 0xfffffffe)⟩,
+    ⟨0x53, 0x54, .ret⟩ ]
+
+private theorem dec_n29 (r : List UInt8) : decodeVirtioDmaInstrAt 0x29 84 (0x90 :: r) = some (⟨0x29, 0x2a, .nop⟩, r) := rfl
+private theorem dec_n2a (r : List UInt8) : decodeVirtioDmaInstrAt 0x2a 84 (0x90 :: r) = some (⟨0x2a, 0x2b, .nop⟩, r) := rfl
+private theorem dec_n2b (r : List UInt8) : decodeVirtioDmaInstrAt 0x2b 84 (0x90 :: r) = some (⟨0x2b, 0x2c, .nop⟩, r) := rfl
+
+theorem decodeVirtioDmaProgram_no_sfence :
+    decodeVirtioDmaProgram virtioRxRecycleNoSfenceBuggyBytes = some noSfenceRecycleDecoded := by
+  unfold decodeVirtioDmaProgram virtioRxRecycleNoSfenceBuggyBytes noSfenceRecycleDecoded
+  change decodeVirtioDmaLoop 84 0 84 _ = some _
+  apply decodeVirtioDmaLoop_step (dec_r00 _)
+  apply decodeVirtioDmaLoop_step (dec_r07 _)
+  apply decodeVirtioDmaLoop_step (dec_r09 _)
+  apply decodeVirtioDmaLoop_step (dec_r0d _)
+  apply decodeVirtioDmaLoop_step (dec_r0f _)
+  apply decodeVirtioDmaLoop_step (dec_r11 _)
+  apply decodeVirtioDmaLoop_step (dec_r15 _)
+  apply decodeVirtioDmaLoop_step (dec_r19 _)
+  apply decodeVirtioDmaLoop_step (dec_r1c _)
+  apply decodeVirtioDmaLoop_step (dec_r23 _)
+  apply decodeVirtioDmaLoop_step (dec_n29 _)
+  apply decodeVirtioDmaLoop_step (dec_n2a _)
+  apply decodeVirtioDmaLoop_step (dec_n2b _)
+  apply decodeVirtioDmaLoop_step (dec_r2c _)
+  apply decodeVirtioDmaLoop_step (dec_r2f _)
+  apply decodeVirtioDmaLoop_step (dec_r36 _)
+  apply decodeVirtioDmaLoop_step (dec_r3b _)
+  apply decodeVirtioDmaLoop_step (dec_r3e _)
+  apply decodeVirtioDmaLoop_step (dec_r43 _)
+  apply decodeVirtioDmaLoop_step (dec_r44 _)
+  apply decodeVirtioDmaLoop_step (dec_r4b _)
+  apply decodeVirtioDmaLoop_step (dec_r4c _)
+  apply decodeVirtioDmaLoop_step (dec_r53 _)
+  rfl
+
+/-- **Fail-Closed Negative Control 2 (`recycle_missing_sfence_refuted`)**:
+Replacing `sfence` (`0F AE F8`) with `nop; nop; nop` (`90 90 90`) still returns `1`,
+yet emits `[writeAvailRing, writeAvailIdx]` with ZERO `dmaReleaseBarrier` — mathematically
+refuting `virtioRecycleAvailSafe virtioRxRecycleNoSfenceBuggyBytes`! -/
+theorem recycle_missing_sfence_refuted :
+    ¬ virtioRecycleAvailSafe virtioRxRecycleNoSfenceBuggyBytes := by
+  intro hSafe
+  let init0 := defaultMemAbiInit 0x10000#64 0x20000#64 0x30000#64 7#64 emptyMem []
+  have hpre0 : virtioRecyclePrecond init0 pollModeIF0 :=
+    ⟨⟨rfl, rfl, rfl⟩, by decide, by decide, by decide, by decide,
+     by decide, by decide, by decide, by decide, by decide, by decide⟩
+  let cfg : DmaConfig :=
+    { usedRingBase := none, availRingBase := some 0x10000#64,
+      mmioNotifyAddr := none, devOracle := fun _ => emptyMem }
+  let wr : List MemRange :=
+    [(0x10000#64, AVAIL_RING_BYTES), (0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, SHADOW_IDX_BYTES)]
+  rcases hSafe init0 (fun _ => emptyMem) pollModeIF0 hpre0 with ⟨post, hExec, hOrd⟩
+  let stBase : MemState := initMemStateFromAbi wr init0
+  let m1 : Mem := writeU8Bv emptyMem (0x20000#64 + 7#64) 1#8
+  let m2 : Mem := writeU16 m1 (0x10000#64 + 4#64) 7#16
+  let m3 : Mem := writeU16 m2 (0x10000#64 + 2#64) 1#16
+  let m4 : Mem := writeU64 m3 0x30000#64 1#64
+  let tr1 : List DmaEvent := [.writeAvailRing 0 (0x10000#64 + 4#64) 7#16]
+  let tr2 : List DmaEvent := .writeAvailIdx (0x10000#64 + 2#64) 1#16 :: tr1
+  have hExecP : execVirtioDmaAbi cfg virtioRxRecycleNoSfenceBuggyBytes wr 24 init0 =
+      some {
+        abi := { rax := 1#64, rbx := 0#64, rbp := 0#64,
+                 r12 := 0#64, r13 := 0#64, r14 := 0#64, r15 := 0#64,
+                 rsp := 0x00007FFFFFFFE000#64 + 8#64, retPc := 0x0000000000401000#64,
+                 flags := logicFlags ((0#32 + 1#32) &&& 0xffff#32), mem := m4 },
+        trace := tr2.reverse,
+        dmaReadSeq := 0 } := by
+    unfold execVirtioDmaAbi; rw [decodeVirtioDmaProgram_no_sfence]; dsimp only
+    change execVirtioDmaLoop cfg (23 + 1) noSfenceRecycleDecoded 0 init0.retAddr
+      { memSt := stBase, dmaReadSeq := 0, traceRev := [], redZoneClean := true } = _
+    rw [step_cmp64Imm (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x00 = some ⟨0x00, 0x07, .cmp64Imm .rcx (signExt32To64 0x100)⟩)]
+    dsimp only [getReg64]
+    change execVirtioDmaLoop cfg (22 + 1) _ _ _ _ = _
+    rw [step_jcc (taken := false)
+          (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x07 = some ⟨0x07, 0x09, .jcc .ae 0x44⟩)
+          (by decide)]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    change execVirtioDmaLoop cfg (21 + 1) _ _ _ _ = _
+    rw [step_loadZx8 (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x09 = some ⟨0x09, 0x0d, .loadZx8 .rax { base := some .rsi, index := some (.rcx, 0), disp := none }⟩)]
+    have hr0 : ∀ fls, readMem8Dma cfg
+        { memSt := { stBase with flags := fls }, dmaReadSeq := 0, traceRev := [], redZoneClean := true }
+        { base := some .rsi, index := some (.rcx, 0), disp := none } =
+        (0#8, { memSt := { stBase with flags := fls }, dmaReadSeq := 0, traceRev := [], redZoneClean := true }) := by
+      intro fls; unfold readMem8Dma
+      simp only [cfg, stBase, wr, init0, defaultMemAbiInit, initMemStateFromAbi,
+        evalMemAddr, getReg64, targetsUsedRing, isRedZoneAccess, canReadCaller, readU8Bv, emptyMem]
+      have hw : inAnyRangeSpanB (0x20000#64 + 7#64) 1 [(0x10000#64, AVAIL_RING_BYTES), (0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, SHADOW_IDX_BYTES)] = true := by decide
+      have hrz : inRangeSpanB (0x20000#64 + 7#64) 1 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      simp only [hw, hrz, Bool.or_false, Bool.or_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+      rfl
+    dsimp only; rw [hr0]
+    dsimp only [setReg64]; rw [show BitVec.zeroExtend 64 0#8 = 0#64 from rfl]
+    change execVirtioDmaLoop cfg (20 + 1) _ _ _ _ = _
+    rw [step_test32RR (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x0d = some ⟨0x0d, 0x0f, .test32RR .rax .rax⟩)]
+    dsimp only [getReg32, getReg64]
+    change execVirtioDmaLoop cfg (19 + 1) _ _ _ _ = _
+    rw [step_jcc (taken := false)
+          (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x0f = some ⟨0x0f, 0x11, .jcc .ne 0x4c⟩)
+          (by decide)]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    change execVirtioDmaLoop cfg (18 + 1) _ _ _ _ = _
+    rw [step_store8Imm (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x11 = some ⟨0x11, 0x15, .store8Imm { base := some .rsi, index := some (.rcx, 0), disp := none } 1#8⟩)]
+    have hw1 : ∀ fls, writeMem8Dma
+        { memSt := { stBase with rax := 0#64, flags := fls }, dmaReadSeq := 0, traceRev := [], redZoneClean := true }
+        { base := some .rsi, index := some (.rcx, 0), disp := none } 1#8 =
+        { memSt := { stBase with rax := 0#64, flags := fls, mem := m1 }, dmaReadSeq := 0, traceRev := [], redZoneClean := true } := by
+      intro fls; unfold writeMem8Dma
+      simp only [stBase, wr, init0, defaultMemAbiInit, initMemStateFromAbi, evalMemAddr, getReg64, isRedZoneAccess]
+      have hcan : inAnyRangeSpanB (0x20000#64 + 7#64) 1 [(0x10000#64, AVAIL_RING_BYTES), (0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, SHADOW_IDX_BYTES)] = true := by decide
+      have hrz : inRangeSpanB (0x20000#64 + 7#64) 1 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      simp only [hcan, hrz, Bool.or_false, Bool.not_true, Bool.not_false, Bool.and_true,
+        writeU8BvCond, writeU8Cond_true, m1, writeU8Bv]
+    rw [hw1]
+    change execVirtioDmaLoop cfg (17 + 1) _ _ _ _ = _
+    rw [step_loadZx16 (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x15 = some ⟨0x15, 0x19, .loadZx16 .r8 { base := some .rdx, index := none, disp := none }⟩)]
+    have hr1 : ∀ fls, readMem16Dma cfg
+        { memSt := { stBase with rax := 0#64, flags := fls, mem := m1 }, dmaReadSeq := 0, traceRev := [], redZoneClean := true }
+        { base := some .rdx, index := none, disp := none } =
+        (0#16, { memSt := { stBase with rax := 0#64, flags := fls, mem := m1 }, dmaReadSeq := 0, traceRev := [], redZoneClean := true }) := by
+      intro fls; unfold readMem16Dma
+      simp only [cfg, stBase, wr, init0, defaultMemAbiInit, initMemStateFromAbi,
+        evalMemAddr, getReg64, isRedZoneAccess, canReadCaller]
+      have h16 : readU16 m1 0x30000#64 = 0#16 := by decide
+      have hcan : inAnyRangeSpanB 0x30000#64 2 [(0x10000#64, AVAIL_RING_BYTES), (0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, SHADOW_IDX_BYTES)] = true := by decide
+      have hrz : inRangeSpanB 0x30000#64 2 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      simp only [h16, hcan, hrz, Bool.or_false, Bool.or_true, Bool.not_true, Bool.not_false, Bool.and_true]
+    dsimp only; rw [hr1]
+    dsimp only [setReg64]; rw [show BitVec.zeroExtend 64 0#16 = 0#64 from rfl]
+    change execVirtioDmaLoop cfg (16 + 1) _ _ _ _ = _
+    rw [step_mov32RR (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x19 = some ⟨0x19, 0x1c, .mov32RR .r9 .r8⟩)]
+    change execVirtioDmaLoop cfg (15 + 1) _ _ _ _ = _
+    rw [step_and32Imm (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x1c = some ⟨0x1c, 0x23, .and32Imm .r9 0xff#32⟩)]
+    dsimp only [setReg32, setReg64, getReg32, getReg64]
+    rw [show BitVec.zeroExtend 64 (BitVec.extractLsb' 0 32 (BitVec.zeroExtend 64 (BitVec.extractLsb' 0 32 0#64)) &&& 255#32) = 0#64 from rfl]
+    change execVirtioDmaLoop cfg (14 + 1) _ _ _ _ = _
+    rw [step_store16 (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x23 = some ⟨0x23, 0x29, .store16 { base := some .rdi, index := some (.r9, 1), disp := some 4#64 } .rcx⟩)]
+    have hw2 : ∀ fls, writeMem16Dma cfg
+        { memSt := { stBase with rax := 0#64, r8 := 0#64, r9 := 0#64, flags := fls, mem := m1 },
+          dmaReadSeq := 0, traceRev := [], redZoneClean := true }
+        { base := some .rdi, index := some (.r9, 1), disp := some 4#64 } 7#16 =
+        { memSt := { stBase with rax := 0#64, r8 := 0#64, r9 := 0#64, flags := fls, mem := m2 },
+          dmaReadSeq := 0, traceRev := tr1, redZoneClean := true } := by
+      intro fls; unfold writeMem16Dma
+      simp only [cfg, stBase, wr, init0, defaultMemAbiInit, initMemStateFromAbi,
+        evalMemAddr, getReg64, isRedZoneAccess, tr1]
+      have haddr : 0x10000#64 + (0#64 <<< 1#64) + 4#64 = 0x10000#64 + 4#64 := by decide
+      have hsp : inRangeSpanB (0x10000#64 + 4#64) 2 (0x10000#64, AVAIL_RING_BYTES) = true := by decide
+      have hcan : inAnyRangeSpanB (0x10000#64 + 4#64) 2 [(0x10000#64, AVAIL_RING_BYTES), (0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, SHADOW_IDX_BYTES)] = true := by decide
+      have hrz : inRangeSpanB (0x10000#64 + 4#64) 2 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      have hoff : (0x10000#64 + 4#64 - 0x10000#64).toNat = 4 := by decide
+      simp only [haddr, hsp, hcan, hrz, hoff, Bool.or_false, Bool.not_true, Bool.not_false,
+        Bool.and_true, Bool.false_eq_true, ↓reduceIte, writeU16Cond, writeU8BvCond, writeU8Cond_true,
+        m2, writeU16, writeU8Bv]
+      rfl
+    dsimp only [getReg16, getReg64]
+    rw [show BitVec.extractLsb' 0 16 stBase.rcx = 7#16 from rfl, hw2]
+    change execVirtioDmaLoop cfg (13 + 1) _ _ _ _ = _
+    rw [step_nop (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x29 = some ⟨0x29, 0x2a, .nop⟩)]
+    change execVirtioDmaLoop cfg (12 + 1) _ _ _ _ = _
+    rw [step_nop (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x2a = some ⟨0x2a, 0x2b, .nop⟩)]
+    change execVirtioDmaLoop cfg (11 + 1) _ _ _ _ = _
+    rw [step_nop (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x2b = some ⟨0x2b, 0x2c, .nop⟩)]
+    change execVirtioDmaLoop cfg (10 + 1) _ _ _ _ = _
+    rw [step_inc32R (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x2c = some ⟨0x2c, 0x2f, .inc32R .r8⟩)]
+    change execVirtioDmaLoop cfg (9 + 1) _ _ _ _ = _
+    rw [step_and32Imm (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x2f = some ⟨0x2f, 0x36, .and32Imm .r8 0xffff#32⟩)]
+    dsimp only [setReg32, setReg64, getReg32, getReg64]
+    rw [show BitVec.zeroExtend 64 (BitVec.extractLsb' 0 32 (BitVec.zeroExtend 64 (BitVec.extractLsb' 0 32 0#64 + 1#32)) &&& 0xffff#32) = 1#64 from rfl]
+    change execVirtioDmaLoop cfg (8 + 1) _ _ _ _ = _
+    rw [step_store16 (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x36 = some ⟨0x36, 0x3b, .store16 { base := some .rdi, index := none, disp := some 2#64 } .r8⟩)]
+    have hw3 : ∀ fls, writeMem16Dma cfg
+        { memSt := { stBase with rax := 0#64, r8 := 1#64, r9 := 0#64, flags := fls, mem := m2 },
+          dmaReadSeq := 0, traceRev := tr1, redZoneClean := true }
+        { base := some .rdi, index := none, disp := some 2#64 } 1#16 =
+        { memSt := { stBase with rax := 0#64, r8 := 1#64, r9 := 0#64, flags := fls, mem := m3 },
+          dmaReadSeq := 0, traceRev := tr2, redZoneClean := true } := by
+      intro fls; unfold writeMem16Dma
+      simp only [cfg, stBase, wr, init0, defaultMemAbiInit, initMemStateFromAbi,
+        evalMemAddr, getReg64, isRedZoneAccess, tr2, tr1]
+      have hsp : inRangeSpanB (0x10000#64 + 2#64) 2 (0x10000#64, AVAIL_RING_BYTES) = true := by decide
+      have hcan : inAnyRangeSpanB (0x10000#64 + 2#64) 2 [(0x10000#64, AVAIL_RING_BYTES), (0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, SHADOW_IDX_BYTES)] = true := by decide
+      have hrz : inRangeSpanB (0x10000#64 + 2#64) 2 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      have hoff : (0x10000#64 + 2#64 - 0x10000#64).toNat = 2 := by decide
+      simp only [hsp, hcan, hrz, hoff, Bool.or_false, Bool.not_true, Bool.not_false,
+        Bool.and_true, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, writeU16Cond,
+        writeU8BvCond, writeU8Cond_true, m3, writeU16, writeU8Bv]
+    dsimp only [getReg16, getReg64]
+    rw [show BitVec.extractLsb' 0 16 1#64 = 1#16 from rfl, hw3]
+    change execVirtioDmaLoop cfg (7 + 1) _ _ _ _ = _
+    rw [step_store64 (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x3b = some ⟨0x3b, 0x3e, .store64 { base := some .rdx, index := none, disp := none } .r8⟩)]
+    have hw4 : ∀ fls, writeMem64Dma
+        { memSt := { stBase with rax := 0#64, r8 := 1#64, r9 := 0#64, flags := fls, mem := m3 },
+          dmaReadSeq := 0, traceRev := tr2, redZoneClean := true }
+        { base := some .rdx, index := none, disp := none } 1#64 =
+        { memSt := { stBase with rax := 0#64, r8 := 1#64, r9 := 0#64, flags := fls, mem := m4 },
+          dmaReadSeq := 0, traceRev := tr2, redZoneClean := true } := by
+      intro fls; unfold writeMem64Dma
+      simp only [stBase, wr, init0, defaultMemAbiInit, initMemStateFromAbi, evalMemAddr, getReg64, isRedZoneAccess]
+      have hcan : inAnyRangeSpanB 0x30000#64 8 [(0x10000#64, AVAIL_RING_BYTES), (0x20000#64, OWNER_TABLE_BYTES), (0x30000#64, SHADOW_IDX_BYTES)] = true := by decide
+      have hrz : inRangeSpanB 0x30000#64 8 (0x00007FFFFFFFE000#64 - 128#64, 128#64) = false := by decide
+      simp only [hcan, hrz, Bool.or_false, Bool.not_true, Bool.not_false, Bool.and_true,
+        writeU64Cond, writeU8BvCond, writeU8Cond_true, m4, writeU64, writeU8Bv]
+    dsimp only [getReg64]; rw [hw4]
+    change execVirtioDmaLoop cfg (6 + 1) _ _ _ _ = _
+    rw [step_mov32Imm (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x3e = some ⟨0x3e, 0x43, .mov32Imm .rax 1#32⟩)]
+    change execVirtioDmaLoop cfg (5 + 1) _ _ _ _ = _
+    rw [step_ret_ok (by rfl : findVirtioInstr noSfenceRecycleDecoded 0x43 = some ⟨0x43, 0x44, .ret⟩)
+          rfl rfl rfl rfl rfl]
+    rfl
+  have heq : post = _ := Option.some.inj (hExec.symm.trans hExecP)
+  rw [heq] at hOrd
+  rcases hOrd rfl with ⟨i, j, k, _, _, _, _, _, hij, hjk, _, _, hk⟩
+  -- trace `tr2.reverse` has length 2, so i < j < k implies k >= 2 -> tr[k]? = none!
+  match k with
+  | 0 | 1 => omega
+  | k' + 2 => simp [tr2, tr1] at hk
+
+/-! ### 7.3 Explicit 16-Bit Wraparound (`65535 → 0`) Corollaries -/
+
+/-- Explicit 16-bit wraparound witness (`last_used_idx = 65535 → 0`) for `virtio_rx_consume_validate`. -/
+theorem consume_wraparound_65535_to_0
+    (init : MemAbiInitState) (devOracle : Nat → BitVec 64 → UInt8) (pollHyp : SingleCorePollModeHyp)
+    (hpre : virtioConsumePrecond init pollHyp)
+    (hLast : readU16 init.mem0 init.rdx = 65535#16)
+    (hUsed : readU16 (devOracle 0) (init.rdi + 2#64) = 0#16)
+    (hIdLt : (readU32 (devOracle 1) (init.rdi + BitVec.ofNat 64 (4 + 8 * 255))).toNat < 256)
+    (hOwn : init.mem0 (init.rsi + BitVec.zeroExtend 64 (readU32 (devOracle 1) (init.rdi + BitVec.ofNat 64 (4 + 8 * 255)))) = 1)
+    (hLen : (BitVec.zeroExtend 64 (readU32 (devOracle 2) (init.rdi + BitVec.ofNat 64 (8 + 8 * 255)))).toInt ≤ init.rcx.toInt) :
+    ∃ post : DmaPostState,
+      execVirtioDmaAbi
+        { usedRingBase := some init.rdi, availRingBase := none, mmioNotifyAddr := none, devOracle := devOracle }
+        virtioRxConsumeValidateBytes [(init.rsi, OWNER_TABLE_BYTES), (init.rdx, STATE_OUT_BYTES)] 32 init = some post ∧
+      post.abi.rax = 1#64 ∧
+      readU64 post.abi.mem init.rdx = 0#64 := by
+  rcases virtio_rx_consume_validate_sound init devOracle pollHyp hpre with
+    ⟨post, hexec, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hC5⟩
+  have hMod : (readU16 init.mem0 init.rdx).toNat % 256 = 255 := by rw [hLast]; rfl
+  have hNe : readU16 (devOracle 0) (init.rdi + 2#64) ≠ readU16 init.mem0 init.rdx := by
+    rw [hUsed, hLast]; decide
+  rw [← hMod] at hIdLt hOwn hLen
+  rcases hC5 hNe hIdLt hOwn hLen with ⟨hRax, _, _, _, _, _, hWrap, _, _, _, _⟩
+  rw [hLast] at hWrap
+  exact ⟨post, hexec, hRax, hWrap⟩
+
+/-- Explicit 16-bit wraparound witness (`shadow_avail_idx = 65535 → 0`) for `virtio_rx_recycle_avail`. -/
+theorem recycle_wraparound_65535_to_0
+    (init : MemAbiInitState) (devOracle : Nat → BitVec 64 → UInt8) (pollHyp : SingleCorePollModeHyp)
+    (hpre : virtioRecyclePrecond init pollHyp)
+    (hSh : readU16 init.mem0 init.rdx = 65535#16)
+    (hIdLt : init.rcx.toNat < 256)
+    (hOwn : init.mem0 (init.rsi + init.rcx) = 0) :
+    ∃ post : DmaPostState,
+      execVirtioDmaAbi
+        { usedRingBase := none, availRingBase := some init.rdi, mmioNotifyAddr := none, devOracle := devOracle }
+        virtioRxRecycleAvailBytes
+        [(init.rdi, AVAIL_RING_BYTES), (init.rsi, OWNER_TABLE_BYTES), (init.rdx, SHADOW_IDX_BYTES)] 24 init = some post ∧
+      post.abi.rax = 1#64 ∧
+      readU16 post.abi.mem (init.rdi + 2#64) = 0#16 ∧
+      readU64 post.abi.mem init.rdx = 0#64 := by
+  rcases virtio_rx_recycle_avail_sound init devOracle pollHyp hpre with
+    ⟨post, hexec, _, _, _, _, _, _, _, _, _, _, _, hR3⟩
+  rcases hR3 hIdLt hOwn with ⟨hRax, _, _, _, _, _, _, hAIdx, hShOut⟩
+  rw [hSh] at hAIdx hShOut
+  exact ⟨post, hexec, hRax, hAIdx, hShOut⟩
+
+end X86_64VirtioDmaSem
