@@ -59,11 +59,23 @@ use crate::pcc_elf::{
 /// Schema tag for `verify-linked-pcc` verification receipts.
 pub const PCC_LINKED_RECEIPT_SCHEMA: &str = "noble-pcc-linked-verify/v1";
 
+/// Schema tag for persisted `.olean` callee cryptographic binding sidecars.
+pub const CALLEE_OLEAN_BINDING_SCHEMA: &str = "noble-pcc-callee-olean-binding/v1";
+
 /// Domain tag for hashing consumer-generated Lean statement text (`stmt_blake3`).
 pub const PCC_LINKED_STMT_DOMAIN: &str = "noble-pcc-linked-stmt/v1";
 
 /// Domain tag for hashing the `X86_64CallLinkSem` Lean source closure.
 pub const PCC_LINKED_SEMANTICS_DOMAIN: &str = "noble-pcc-linked-semantics/v1";
+
+/// Domain tag for hashing a certified callee's exported contract digest.
+pub const PCC_CALLEE_CONTRACT_DOMAIN: &str = "noble-pcc-callee-contract/v1";
+
+/// Domain tag for binding a persisted callee `.olean` to `(ssa_blake3, text_blake3, contract_digest, semantics_closure_blake3)`.
+pub const PCC_CALLEE_OLEAN_BINDING_DOMAIN: &str = "noble-pcc-linked-olean-binding/v1";
+
+/// Maximum feasible stack headroom ceiling used by `validate_entry_extent_pre_non_vacuous` (64 MiB).
+pub const DEFAULT_MAX_FEASIBLE_STACK_BYTES: usize = 64 * 1024 * 1024;
 
 /// Strict 8 MB stack size enforced for `nanoda_bin` (`AGENTS.md §5.1`).
 pub const NANODA_STRICT_STACK_BYTES: u64 = 8_388_608;
@@ -186,6 +198,12 @@ pub struct VerifyLinkedPccReceipt {
     pub linked_text_blake3: String,
     pub raw_linked_text_blake3: String,
     pub verified_linked_text_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vaddr_start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vaddr_end: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_step_bound: Option<u64>,
     pub callees: Vec<VerifiedLinkedCalleeInfo>,
     pub lean_binary_sha256: String,
     pub lean_ms: u64,
@@ -265,6 +283,704 @@ pub fn parse_linked_witness_data_only(raw_json: &str) -> Result<LinkedCallWitnes
             format!("invalid LinkedCallWitness structure: {e}"),
         )
     })
+}
+
+// ============================================================================
+// Round-9 TCB Hygiene: Hardened `.olean` Callee Binding, Non-Vacuous `EntryExtentPre`,
+// and Witness Stack-Bound Verification
+// ============================================================================
+
+/// Persisted consumer-owned cryptographic binding sidecar (`<lean_module>.olean.binding.json`)
+/// pinning a certified caller's `.olean` to `(ssa_blake3, text_blake3, contract_digest,
+/// semantics_closure_blake3)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalleeOleanBinding {
+    pub schema: String,
+    pub lean_module: String,
+    pub olean_blake3: String,
+    pub ssa_blake3: String,
+    pub text_blake3: String,
+    pub raw_text_blake3: String,
+    pub contract_digest: String,
+    pub semantics_closure_blake3: String,
+    pub binding_blake3: String,
+}
+
+/// Compute a canonical domain-separated BLAKE3 digest of a certified callee's exported contract.
+pub fn compute_callee_contract_digest(rec: &CalleeRecord) -> Result<String, PccElfError> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(rec.canonical_name.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&(rec.depth as u64).to_le_bytes());
+    buf.extend_from_slice(&(rec.arity as u64).to_le_bytes());
+    buf.extend_from_slice(&(rec.static_stack_bytes as u64).to_le_bytes());
+    buf.extend_from_slice(rec.ssa_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(rec.raw_text_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(rec.text_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(rec.lean_contract_ident.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(rec.lean_theorem.as_bytes());
+    buf.push(0);
+    if let CalleeOrigin::CertifiedCaller { parsed_fn, .. } = &rec.origin {
+        let pre_bytes = serde_json::to_vec(&parsed_fn.entry_pre).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+                format!("failed serializing callee entry_pre for contract digest: {e}"),
+            )
+        })?;
+        buf.extend_from_slice(&(pre_bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&pre_bytes);
+        buf.push(0);
+        buf.extend_from_slice(parsed_fn.canonical_ssa_blake3.as_bytes());
+    }
+    Ok(blake3_domain(PCC_CALLEE_CONTRACT_DOMAIN, &buf))
+}
+
+/// Compute the composite cryptographic binding digest tying a persisted `.olean` file to
+/// `(ssa_blake3, text_blake3, contract_digest, semantics_closure_blake3, lean_module)`.
+pub fn compute_callee_olean_binding_blake3(
+    olean_blake3: &str,
+    ssa_blake3: &str,
+    text_blake3: &str,
+    contract_digest: &str,
+    semantics_closure_blake3: &str,
+    lean_module: &str,
+) -> String {
+    let mut buf = Vec::new();
+    for part in [
+        olean_blake3,
+        ssa_blake3,
+        text_blake3,
+        contract_digest,
+        semantics_closure_blake3,
+        lean_module,
+    ] {
+        buf.extend_from_slice(part.as_bytes());
+        buf.push(0);
+    }
+    blake3_domain(PCC_CALLEE_OLEAN_BINDING_DOMAIN, &buf)
+}
+
+/// Persist the `.olean` cryptographic binding sidecar next to `<lean_module>.olean`.
+pub fn write_callee_olean_binding(
+    olean_dir: &Path,
+    rec: &CalleeRecord,
+    olean_blake3: &str,
+    semantics_closure_blake3: &str,
+) -> Result<CalleeOleanBinding, PccElfError> {
+    let CalleeOrigin::CertifiedCaller { lean_module, .. } = &rec.origin else {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            "cannot write .olean binding for non-CertifiedCaller record",
+        ));
+    };
+    let contract_digest = compute_callee_contract_digest(rec)?;
+    let binding_blake3 = compute_callee_olean_binding_blake3(
+        olean_blake3,
+        &rec.ssa_blake3,
+        &rec.text_blake3,
+        &contract_digest,
+        semantics_closure_blake3,
+        lean_module,
+    );
+    let binding = CalleeOleanBinding {
+        schema: CALLEE_OLEAN_BINDING_SCHEMA.to_string(),
+        lean_module: lean_module.clone(),
+        olean_blake3: olean_blake3.to_string(),
+        ssa_blake3: rec.ssa_blake3.clone(),
+        text_blake3: rec.text_blake3.clone(),
+        raw_text_blake3: rec.raw_text_blake3.clone(),
+        contract_digest,
+        semantics_closure_blake3: semantics_closure_blake3.to_string(),
+        binding_blake3,
+    };
+    let binding_path = olean_dir.join(format!("{lean_module}.olean.binding.json"));
+    let json = serde_json::to_string_pretty(&binding).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed serializing callee olean binding: {e}"),
+        )
+    })?;
+    fs::write(&binding_path, format!("{json}\n")).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed writing {}: {e}", binding_path.display()),
+        )
+    })?;
+    Ok(binding)
+}
+
+/// Strictly verify a persisted `CertifiedCaller`'s `.olean` file BEFORE adding its directory
+/// to `LEAN_PATH`.
+///
+/// Enforces fail-closed (`E_PCC_LINKED_OLEAN_HASH_MISMATCH`):
+/// - `olean_dir` and `olean_blake3` MUST be present (never skipped)
+/// - `CalleeRegistry::verify_record_integrity(rec)` holds and `parsed_fn.canonical_ssa_blake3 == rec.ssa_blake3`
+/// - `lean_module` matches `NoblePccLinked_<raw_text_blake3[..16]>`
+/// - Actual `.olean` file bytes match `olean_blake3`
+/// - Persisted `<lean_module>.olean.binding.json` matches `(olean_blake3, ssa_blake3, text_blake3,
+///   raw_text_blake3, contract_digest, semantics_closure_blake3, binding_blake3)`
+pub fn verify_certified_callee_olean_binding(
+    rec: &CalleeRecord,
+    expected_semantics_blake3: &str,
+) -> Result<PathBuf, PccElfError> {
+    let CalleeOrigin::CertifiedCaller {
+        lean_module,
+        olean_dir,
+        olean_blake3,
+        parsed_fn,
+        ..
+    } = &rec.origin
+    else {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            "verify_certified_callee_olean_binding called on non-CertifiedCaller",
+        ));
+    };
+
+    CalleeRegistry::verify_record_integrity(rec).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            format!("certified callee `{}` record integrity failed: {e}", rec.canonical_name),
+        )
+    })?;
+
+    if parsed_fn.canonical_ssa_blake3 != rec.ssa_blake3 {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            format!(
+                "certified callee `{}` parsed_fn SSA hash ({}) disagrees with record ssa_blake3 ({})",
+                rec.canonical_name, parsed_fn.canonical_ssa_blake3, rec.ssa_blake3
+            ),
+        ));
+    }
+
+    if rec.raw_text_blake3.len() < 16 {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            format!(
+                "certified callee `{}` has invalid raw_text_blake3 `{}`",
+                rec.canonical_name, rec.raw_text_blake3
+            ),
+        ));
+    }
+    let expected_mod = format!("NoblePccLinked_{}", &rec.raw_text_blake3[..16]);
+    if *lean_module != expected_mod {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            format!(
+                "certified callee `{}` lean_module `{lean_module}` disagrees with hash-bound `{expected_mod}`",
+                rec.canonical_name
+            ),
+        ));
+    }
+
+    let (Some(dir), Some(expected_olean_hash)) = (olean_dir.as_deref(), olean_blake3.as_deref())
+    else {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            format!(
+                "certified callee `{}` missing required olean_dir or olean_blake3 pin",
+                rec.canonical_name
+            ),
+        ));
+    };
+
+    let olean_path = Path::new(dir).join(format!("{lean_module}.olean"));
+    let olean_bytes = fs::read(&olean_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            format!(
+                "missing certified callee olean {}: {e}",
+                olean_path.display()
+            ),
+        )
+    })?;
+    let actual_olean_hash = blake3::hash(&olean_bytes).to_hex().to_string();
+    if actual_olean_hash != expected_olean_hash {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            format!(
+                "forged or tampered callee olean `{lean_module}.olean`: expected BLAKE3 {expected_olean_hash}, got {actual_olean_hash}"
+            ),
+        ));
+    }
+
+    let binding_path = Path::new(dir).join(format!("{lean_module}.olean.binding.json"));
+    let binding_raw = fs::read_to_string(&binding_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            format!(
+                "missing callee olean cryptographic binding sidecar {}: {e}",
+                binding_path.display()
+            ),
+        )
+    })?;
+    let binding: CalleeOleanBinding = serde_json::from_str(&binding_raw).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            format!(
+                "malformed callee olean binding sidecar {}: {e}",
+                binding_path.display()
+            ),
+        )
+    })?;
+
+    let expected_contract_digest = compute_callee_contract_digest(rec)?;
+    let expected_binding_blake3 = compute_callee_olean_binding_blake3(
+        &actual_olean_hash,
+        &rec.ssa_blake3,
+        &rec.text_blake3,
+        &expected_contract_digest,
+        expected_semantics_blake3,
+        lean_module,
+    );
+
+    if binding.schema != CALLEE_OLEAN_BINDING_SCHEMA
+        || binding.lean_module != *lean_module
+        || binding.olean_blake3 != actual_olean_hash
+        || binding.ssa_blake3 != rec.ssa_blake3
+        || binding.text_blake3 != rec.text_blake3
+        || binding.raw_text_blake3 != rec.raw_text_blake3
+        || binding.contract_digest != expected_contract_digest
+        || binding.semantics_closure_blake3 != expected_semantics_blake3
+        || binding.binding_blake3 != expected_binding_blake3
+    {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            format!(
+                "callee olean `{lean_module}.olean` cryptographic binding mismatch (ssa/text/contract/semantics closure disagreement)"
+            ),
+        ));
+    }
+
+    if let Some(rest) = rec.precond_summary.split("binding=").nth(1) {
+        let pinned_binding = rest.split([')', ';', ' ']).next().unwrap_or("");
+        if pinned_binding != expected_binding_blake3 {
+            return Err(PccElfError::new(
+                "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+                format!(
+                    "callee `{}` precond_summary binding pin ({pinned_binding}) disagrees with verified olean binding ({expected_binding_blake3})",
+                    rec.canonical_name
+                ),
+            ));
+        }
+    }
+
+    Ok(PathBuf::from(dir))
+}
+
+/// Generic structural non-vacuity check on `EntryExtentPre` + feasible stack headroom.
+///
+/// Rejects vacuous or contradictory entry preconditions fail-closed with `E_PCC_VACUOUS_ENTRY_PRE`:
+/// - Any `argIdx >= 4` (outside System V AMD64 4-register `rdi/rsi/rdx/rcx` signature)
+/// - Any `argBounds` with `lo > hi`, or contradictory intersection across multiple `argBounds` /
+///   `readableSlices.maxLen` / `readableTables.maxMask`
+/// - Any extent violating Lean `EntryPreSatRaw` (`minBytes >= 2^62`, `maxLen >= 2^62`,
+///   `strideShift >= 30`, `(maxMask + 1) * 2^strideShift >= 2^62`) or wrapping 64-bit address space
+/// - Zero or infeasible stack headroom (`static_stack_bound < 8` or
+///   `static_stack_bound + 8 >= max_feasible_stack_bytes` or total extents + stack leave no
+///   disjoint 16-byte-aligned stack slot in 64-bit virtual address space)
+pub fn validate_entry_extent_pre_non_vacuous(
+    pre: &EntryExtentPre,
+    static_stack_bound: usize,
+    max_feasible_stack_bytes: usize,
+) -> Result<(), PccElfError> {
+    if static_stack_bound < 8
+        || static_stack_bound
+            .checked_add(8)
+            .is_none_or(|need| need >= max_feasible_stack_bytes)
+    {
+        return Err(PccElfError::new(
+            "E_PCC_VACUOUS_ENTRY_PRE",
+            format!(
+                "infeasible or zero stack headroom: static_stack_bound={static_stack_bound}, max_feasible_stack_bytes={max_feasible_stack_bytes}"
+            ),
+        ));
+    }
+
+    const LIMIT_2_62: u64 = 1u64 << 62;
+    const LIMIT_2_62_U128: u128 = 1u128 << 62;
+    const LIMIT_2_64_U128: u128 = 1u128 << 64;
+
+    let mut eff_lo = [0u64; 4];
+    let mut eff_hi = [u64::MAX; 4];
+
+    for &(arg_idx, lo, hi) in &pre.arg_bounds {
+        if arg_idx >= 4 {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!("argBounds references invalid argIdx {arg_idx} (must be < 4)"),
+            ));
+        }
+        if lo > hi {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!("vacuous argBounds on arg {arg_idx}: lo ({lo}) > hi ({hi})"),
+            ));
+        }
+        eff_lo[arg_idx] = eff_lo[arg_idx].max(lo);
+        eff_hi[arg_idx] = eff_hi[arg_idx].min(hi);
+        if eff_lo[arg_idx] > eff_hi[arg_idx] {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!(
+                    "contradictory argBounds intersection on arg {arg_idx}: effective [{}, {}] is empty",
+                    eff_lo[arg_idx], eff_hi[arg_idx]
+                ),
+            ));
+        }
+    }
+
+    for &(ptr_idx, len_idx, max_len) in &pre.readable_slices {
+        if ptr_idx >= 4 || len_idx >= 4 {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!(
+                    "readableSlices references invalid argIdx (ptr={ptr_idx}, len={len_idx}; must be < 4)"
+                ),
+            ));
+        }
+        if max_len >= LIMIT_2_62 {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!("vacuous readableSlices maxLen ({max_len}) >= 2^62"),
+            ));
+        }
+        eff_hi[len_idx] = eff_hi[len_idx].min(max_len);
+        if eff_lo[len_idx] > eff_hi[len_idx] {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!(
+                    "contradictory readableSlices maxLen ({max_len}) vs argBounds lower bound ({}) on len arg {len_idx}",
+                    eff_lo[len_idx]
+                ),
+            ));
+        }
+    }
+
+    for t in &pre.readable_tables {
+        if t.base_arg_idx >= 4 || t.mask_arg_idx >= 4 {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!(
+                    "readableTables references invalid argIdx (base={}, mask={}; must be < 4)",
+                    t.base_arg_idx, t.mask_arg_idx
+                ),
+            ));
+        }
+        if t.stride_shift >= 30 {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!("vacuous readableTables strideShift ({}) >= 30", t.stride_shift),
+            ));
+        }
+        let stride = 1u128 << t.stride_shift;
+        let max_span = (u128::from(t.max_mask) + 1).saturating_mul(stride);
+        if max_span >= LIMIT_2_62_U128 {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!(
+                    "vacuous readableTables span (maxMask={} + 1) * 2^{} >= 2^62",
+                    t.max_mask, t.stride_shift
+                ),
+            ));
+        }
+        eff_hi[t.mask_arg_idx] = eff_hi[t.mask_arg_idx].min(t.max_mask);
+        if eff_lo[t.mask_arg_idx] > eff_hi[t.mask_arg_idx] {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!(
+                    "contradictory readableTables maxMask ({}) vs argBounds lower bound ({}) on mask arg {}",
+                    t.max_mask, eff_lo[t.mask_arg_idx], t.mask_arg_idx
+                ),
+            ));
+        }
+    }
+
+    // Verify addressability (no-wrap) and aggregate footprint feasibility for stack disjointness.
+    let mut total_min_extent_bytes: u128 = 0;
+
+    for &(arg_idx, min_bytes) in &pre.readable_const {
+        if arg_idx >= 4 {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!("readableConst references invalid argIdx {arg_idx} (must be < 4)"),
+            ));
+        }
+        if min_bytes >= LIMIT_2_62 {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!("vacuous readableConst minBytes ({min_bytes}) >= 2^62"),
+            ));
+        }
+        if u128::from(eff_lo[arg_idx]) + u128::from(min_bytes) >= LIMIT_2_64_U128 {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!(
+                    "vacuous readableConst on arg {arg_idx}: min addr {} + minBytes {min_bytes} wraps 2^64",
+                    eff_lo[arg_idx]
+                ),
+            ));
+        }
+        total_min_extent_bytes = total_min_extent_bytes.saturating_add(u128::from(min_bytes));
+    }
+
+    for &(arg_idx, min_bytes) in &pre.writable_const {
+        if arg_idx >= 4 {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!("writableConst references invalid argIdx {arg_idx} (must be < 4)"),
+            ));
+        }
+        if min_bytes >= LIMIT_2_62 {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!("vacuous writableConst minBytes ({min_bytes}) >= 2^62"),
+            ));
+        }
+        if u128::from(eff_lo[arg_idx]) + u128::from(min_bytes) >= LIMIT_2_64_U128 {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!(
+                    "vacuous writableConst on arg {arg_idx}: min addr {} + minBytes {min_bytes} wraps 2^64",
+                    eff_lo[arg_idx]
+                ),
+            ));
+        }
+        total_min_extent_bytes = total_min_extent_bytes.saturating_add(u128::from(min_bytes));
+    }
+
+    for &(ptr_idx, len_idx, _) in &pre.readable_slices {
+        let min_len = eff_lo[len_idx];
+        if u128::from(eff_lo[ptr_idx]) + u128::from(min_len) >= LIMIT_2_64_U128 {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!(
+                    "vacuous readableSlices on ptr arg {ptr_idx}/len arg {len_idx}: min addr {} + min len {min_len} wraps 2^64",
+                    eff_lo[ptr_idx]
+                ),
+            ));
+        }
+        total_min_extent_bytes = total_min_extent_bytes.saturating_add(u128::from(min_len));
+    }
+
+    for t in &pre.readable_tables {
+        let stride = 1u128 << t.stride_shift;
+        let min_span = (u128::from(eff_lo[t.mask_arg_idx]) + 1).saturating_mul(stride);
+        if u128::from(eff_lo[t.base_arg_idx]) + min_span >= LIMIT_2_64_U128 {
+            return Err(PccElfError::new(
+                "E_PCC_VACUOUS_ENTRY_PRE",
+                format!(
+                    "vacuous readableTables on base arg {}: min addr {} + min span {min_span} wraps 2^64",
+                    t.base_arg_idx, eff_lo[t.base_arg_idx]
+                ),
+            ));
+        }
+        total_min_extent_bytes = total_min_extent_bytes.saturating_add(min_span);
+    }
+
+    // Ensure non-zero disjoint 16-byte-aligned stack headroom remains in 64-bit address space.
+    let stack_need = (static_stack_bound as u128) + 24;
+    if total_min_extent_bytes.saturating_add(stack_need) >= LIMIT_2_64_U128 {
+        return Err(PccElfError::new(
+            "E_PCC_VACUOUS_ENTRY_PRE",
+            "declared EntryExtentPre memory extents leave zero disjoint stack headroom in 64-bit address space",
+        ));
+    }
+
+    Ok(())
+}
+
+/// Validate an untrusted `LinkedCallWitness` + `EntryExtentPre` against the consumer-parsed
+/// `ParsedScalarCallFn` and extracted loader-view ELF length.
+///
+/// Enforces fail-closed:
+/// - `EntryExtentPre` structural non-vacuity (`E_PCC_VACUOUS_ENTRY_PRE`)
+/// - Exact callee count, indices, BLAKE3 hashes, arity, byte length, and callee stack bounds
+/// - Exact `frame_bytes` and `static_stack_bound_bytes` (rejecting under-claimed stack bounds
+///   like `bound - 1` with `E_PCC_LINKED_STACK_BOUND_MISMATCH`)
+/// - Exact `linked_text_len` and valid `caller_len`
+pub fn validate_linked_witness_and_entry_pre(
+    parsed: &ParsedScalarCallFn,
+    witness: &LinkedCallWitness,
+    extracted_len: usize,
+) -> Result<(Vec<usize>, Vec<VerifiedLinkedCalleeInfo>, usize), PccElfError> {
+    if witness.callees.len() != parsed.callees.len() {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_VERIFICATION_FAILED",
+            format!(
+                "witness callee count ({}) disagrees with consumer-parsed .nssa callee count ({})",
+                witness.callees.len(),
+                parsed.callees.len()
+            ),
+        ));
+    }
+
+    let mut resolved_offsets = Vec::with_capacity(parsed.callees.len());
+    let mut verified_callees = Vec::with_capacity(parsed.callees.len());
+    for (idx, (consumer_callee, w_callee)) in parsed
+        .callees
+        .iter()
+        .zip(witness.callees.iter())
+        .enumerate()
+    {
+        if w_callee.callee_idx != idx {
+            return Err(PccElfError::new(
+                "E_PCC_LINKED_WITNESS_MISMATCH",
+                format!(
+                    "witness callees[{idx}].callee_idx = {} (expected {idx})",
+                    w_callee.callee_idx
+                ),
+            ));
+        }
+        if w_callee.raw_text_blake3 != consumer_callee.raw_text_blake3
+            || w_callee.ssa_blake3 != consumer_callee.ssa_blake3
+            || w_callee.text_blake3 != consumer_callee.text_blake3
+        {
+            return Err(PccElfError::new(
+                "E_PCC_LINKED_CALLEE_HASH_MISMATCH",
+                format!(
+                    "witness callee[{idx}] (`{}`) BLAKE3 hash disagrees with trusted store for `{}` (witness raw={}, trusted raw={})",
+                    w_callee.name,
+                    consumer_callee.canonical_name,
+                    w_callee.raw_text_blake3,
+                    consumer_callee.raw_text_blake3
+                ),
+            ));
+        }
+        if w_callee.arity != consumer_callee.arity
+            || w_callee.byte_len != consumer_callee.text_bytes.len()
+        {
+            return Err(PccElfError::new(
+                "E_PCC_LINKED_CALLEE_HASH_MISMATCH",
+                format!(
+                    "witness callee[{idx}] arity/len ({}/{}) disagrees with trusted store ({}/{})",
+                    w_callee.arity,
+                    w_callee.byte_len,
+                    consumer_callee.arity,
+                    consumer_callee.text_bytes.len()
+                ),
+            ));
+        }
+        if w_callee.static_stack_bytes != consumer_callee.static_stack_bytes {
+            return Err(PccElfError::new(
+                "E_PCC_LINKED_STACK_BOUND_MISMATCH",
+                format!(
+                    "witness callee[{idx}] static_stack_bytes ({}) disagrees with trusted store ({})",
+                    w_callee.static_stack_bytes, consumer_callee.static_stack_bytes
+                ),
+            ));
+        }
+        resolved_offsets.push(w_callee.target_offset);
+        verified_callees.push(VerifiedLinkedCalleeInfo {
+            callee_idx: idx,
+            name: consumer_callee.canonical_name.clone(),
+            depth: consumer_callee.depth,
+            ssa_blake3: consumer_callee.ssa_blake3.clone(),
+            raw_text_blake3: consumer_callee.raw_text_blake3.clone(),
+            text_blake3: consumer_callee.text_blake3.clone(),
+            target_offset: w_callee.target_offset,
+            byte_len: consumer_callee.text_bytes.len(),
+            arity: consumer_callee.arity,
+            static_stack_bytes: consumer_callee.static_stack_bytes,
+        });
+    }
+
+    let expected_stack = compute_expected_static_stack(&parsed.prog, &verified_callees);
+
+    // Reject vacuous/contradictory EntryExtentPre declarations fail-closed before Lean invocation!
+    validate_entry_extent_pre_non_vacuous(
+        &parsed.entry_pre,
+        expected_stack,
+        DEFAULT_MAX_FEASIBLE_STACK_BYTES,
+    )?;
+
+    if witness.frame_bytes != parsed.prog.frame_bytes {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_STACK_BOUND_MISMATCH",
+            format!(
+                "witness frame_bytes ({}) disagrees with consumer-parsed frame_bytes ({})",
+                witness.frame_bytes, parsed.prog.frame_bytes
+            ),
+        ));
+    }
+
+    if witness.static_stack_bound_bytes != expected_stack {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_STACK_BOUND_MISMATCH",
+            format!(
+                "witness static_stack_bound_bytes ({}) disagrees with consumer-computed staticStackBound ({expected_stack})",
+                witness.static_stack_bound_bytes
+            ),
+        ));
+    }
+
+    if witness.caller_len == 0 || witness.caller_len > extracted_len {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_VERIFICATION_FAILED",
+            format!(
+                "witness caller_len ({}) out of bounds for extracted ELF PT_LOAD length ({extracted_len})",
+                witness.caller_len
+            ),
+        ));
+    }
+
+    if witness.linked_text_len != extracted_len {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_WITNESS_MISMATCH",
+            format!(
+                "witness linked_text_len ({}) disagrees with extracted ELF PT_LOAD length ({extracted_len})",
+                witness.linked_text_len
+            ),
+        ));
+    }
+
+    Ok((resolved_offsets, verified_callees, expected_stack))
+}
+
+fn static_stmt_step_bound_opt(stmt: &ScalarCallStmt) -> Option<u64> {
+    match stmt {
+        ScalarCallStmt::Nop => Some(0),
+        ScalarCallStmt::SetConst { .. } | ScalarCallStmt::Copy { .. } => Some(2),
+        ScalarCallStmt::BinOp { op, .. } => {
+            let core = match op {
+                noble_ssa::nssa_call_ir::ScalarBinOp::Eq
+                | noble_ssa::nssa_call_ir::ScalarBinOp::Ne
+                | noble_ssa::nssa_call_ir::ScalarBinOp::Ult
+                | noble_ssa::nssa_call_ir::ScalarBinOp::Ule
+                | noble_ssa::nssa_call_ir::ScalarBinOp::Slt
+                | noble_ssa::nssa_call_ir::ScalarBinOp::Sle => 3u64,
+                _ => 1u64,
+            };
+            Some(2 + core + 1)
+        }
+        ScalarCallStmt::Load { .. } => Some(4),
+        ScalarCallStmt::Call { args, .. } => Some(args.len() as u64 + 2),
+        ScalarCallStmt::IfNz {
+            then_body,
+            else_body,
+            ..
+        } => {
+            let t = static_stmt_step_bound_opt(then_body)?;
+            let e = static_stmt_step_bound_opt(else_body)?;
+            Some(3u64.checked_add(t.checked_add(1)?.max(e))?)
+        }
+        ScalarCallStmt::ForLoop { .. } => None,
+        ScalarCallStmt::Pair(a, b) => {
+            static_stmt_step_bound_opt(a)?.checked_add(static_stmt_step_bound_opt(b)?)
+        }
+    }
+}
+
+/// Compute a sound static upper bound on caller steps when loop-free (matches `X86_64CallLinkSem.stepBound`).
+pub fn compute_static_step_bound_opt(prog: &ScalarCallProg) -> Option<u64> {
+    let body = static_stmt_step_bound_opt(&prog.body)?;
+    6u64.checked_add(body)?.checked_add(4)
 }
 
 // ============================================================================
@@ -1217,42 +1933,20 @@ fn run_independent_nanoda_strict_8mb(
 pub fn run_verify_linked_pcc(
     args: &VerifyLinkedPccArgs,
 ) -> Result<VerifyLinkedPccReceipt, PccElfError> {
-    // Step 1: Load trusted callee store (4 built-in leaf kernels + any certified callers) &
-    // independently parse the consumer-requested `.nssa` source.
+    // Step 1: Compute semantics closure BLAKE3, load trusted callee store (4 built-in leaf
+    // kernels + any certified callers), and verify EVERY imported certified caller's `.olean`
+    // digest + cryptographic binding `(ssa_blake3, text_blake3, contract_digest,
+    // semantics_closure_blake3)` BEFORE any `.olean` directory ever enters `LEAN_PATH`!
+    let semantics_blake3 = compute_call_link_semantics_blake3(&args.proof_dir)?;
     let mut registry = CalleeRegistry::with_builtin_and_store(args.callee_store.as_deref())
         .map_err(|e| PccElfError::new(e.code, e.message))?;
 
-    // Verify `.olean` cryptographic integrity for any imported certified callers BEFORE use!
     let mut callee_olean_dirs: Vec<PathBuf> = Vec::new();
     for rec in registry.all() {
-        if let CalleeOrigin::CertifiedCaller {
-            lean_module,
-            olean_dir,
-            olean_blake3,
-            ..
-        } = &rec.origin
-        {
-            if let (Some(dir), Some(expected_hash)) = (olean_dir, olean_blake3) {
-                let p = Path::new(dir).join(format!("{lean_module}.olean"));
-                let bytes = fs::read(&p).map_err(|e| {
-                    PccElfError::new(
-                        "E_PCC_CALLEE_OLEAN_MISSING",
-                        format!("missing certified callee olean {}: {e}", p.display()),
-                    )
-                })?;
-                let actual = blake3::hash(&bytes).to_hex().to_string();
-                if actual != *expected_hash {
-                    return Err(PccElfError::new(
-                        "E_PCC_CALLEE_OLEAN_TAMPERED",
-                        format!(
-                            "certified callee olean `{lean_module}.olean` BLAKE3 mismatch: expected {expected_hash}, got {actual}"
-                        ),
-                    ));
-                }
-                let dir_buf = PathBuf::from(dir);
-                if !callee_olean_dirs.contains(&dir_buf) {
-                    callee_olean_dirs.push(dir_buf);
-                }
+        if matches!(rec.origin, CalleeOrigin::CertifiedCaller { .. }) {
+            let dir_buf = verify_certified_callee_olean_binding(rec, &semantics_blake3)?;
+            if !callee_olean_dirs.contains(&dir_buf) {
+                callee_olean_dirs.push(dir_buf);
             }
         }
     }
@@ -1301,97 +1995,24 @@ pub fn run_verify_linked_pcc(
         Err(err) => return Err(err),
     };
 
-    // Step 4: Bind witness callee layout hints against consumer-resolved trusted BLAKE3 callees.
-    if witness.callees.len() != parsed.callees.len() {
-        return Err(PccElfError::new(
-            "E_PCC_LINKED_VERIFICATION_FAILED",
-            format!(
-                "witness callee count ({}) disagrees with consumer-parsed .nssa callee count ({})",
-                witness.callees.len(),
-                parsed.callees.len()
-            ),
-        ));
-    }
+    // Step 4: Validate EntryExtentPre non-vacuity, witness stack bounds, and callee hashes
+    // against consumer-resolved trusted BLAKE3 callees.
+    // Note: We do NOT pre-check instruction byte contents in Rust — we hand the ACTUAL
+    // extracted ELF bytes straight into Lean's `validateLinkedBinary_sound` so Lean 4.35
+    // itself catches any tampered caller byte, tampered `call rel32`, tampered callee byte,
+    // or shifted offset!
+    let (resolved_offsets, verified_callees, expected_stack) =
+        validate_linked_witness_and_entry_pre(&parsed, &witness, extracted.bytes.len())?;
 
-    let mut resolved_offsets = Vec::with_capacity(parsed.callees.len());
-    let mut verified_callees = Vec::with_capacity(parsed.callees.len());
-    for (idx, (consumer_callee, w_callee)) in parsed
-        .callees
-        .iter()
-        .zip(witness.callees.iter())
-        .enumerate()
-    {
-        if w_callee.callee_idx != idx {
-            return Err(PccElfError::new(
-                "E_PCC_LINKED_WITNESS_MISMATCH",
-                format!(
-                    "witness callees[{idx}].callee_idx = {} (expected {idx})",
-                    w_callee.callee_idx
-                ),
-            ));
-        }
-        if w_callee.raw_text_blake3 != consumer_callee.raw_text_blake3
-            || w_callee.ssa_blake3 != consumer_callee.ssa_blake3
-            || w_callee.text_blake3 != consumer_callee.text_blake3
-        {
-            return Err(PccElfError::new(
-                "E_PCC_LINKED_CALLEE_HASH_MISMATCH",
-                format!(
-                    "witness callee[{idx}] (`{}`) BLAKE3 hash disagrees with trusted store for `{}` (witness raw={}, trusted raw={})",
-                    w_callee.name,
-                    consumer_callee.canonical_name,
-                    w_callee.raw_text_blake3,
-                    consumer_callee.raw_text_blake3
-                ),
-            ));
-        }
-        if w_callee.arity != consumer_callee.arity
-            || w_callee.byte_len != consumer_callee.text_bytes.len()
-        {
-            return Err(PccElfError::new(
-                "E_PCC_LINKED_CALLEE_HASH_MISMATCH",
-                format!(
-                    "witness callee[{idx}] arity/len ({}/{}) disagrees with trusted store ({}/{})",
-                    w_callee.arity,
-                    w_callee.byte_len,
-                    consumer_callee.arity,
-                    consumer_callee.text_bytes.len()
-                ),
-            ));
-        }
-        resolved_offsets.push(w_callee.target_offset);
-        verified_callees.push(VerifiedLinkedCalleeInfo {
-            callee_idx: idx,
-            name: consumer_callee.canonical_name.clone(),
-            depth: consumer_callee.depth,
-            ssa_blake3: consumer_callee.ssa_blake3.clone(),
-            raw_text_blake3: consumer_callee.raw_text_blake3.clone(),
-            text_blake3: consumer_callee.text_blake3.clone(),
-            target_offset: w_callee.target_offset,
-            byte_len: consumer_callee.text_bytes.len(),
-            arity: consumer_callee.arity,
-            static_stack_bytes: consumer_callee.static_stack_bytes,
-        });
-    }
-
-    // Slice caller prefix from the ACTUAL extracted ELF `PT_LOAD` bytes using witness `caller_len` hint.
-    // Note: We do NOT pre-check byte contents in Rust — we hand the ACTUAL extracted ELF bytes
-    // straight into Lean's `validateLinkedBinary_sound` so Lean 4.35 itself catches any tampered
-    // caller byte, tampered `call rel32`, tampered callee byte, or shifted offset!
-    if witness.caller_len == 0 || witness.caller_len > extracted.bytes.len() {
-        return Err(PccElfError::new(
-            "E_PCC_LINKED_VERIFICATION_FAILED",
-            format!(
-                "witness caller_len ({}) out of bounds for extracted ELF PT_LOAD length ({})",
-                witness.caller_len,
-                extracted.bytes.len()
-            ),
-        ));
-    }
     let caller_bytes = &extracted.bytes[..witness.caller_len];
     let linked_image_bytes = &extracted.bytes;
     let raw_linked_blake3 = blake3::hash(linked_image_bytes).to_hex().to_string();
     let linked_text_blake3 = hash_pcc_text_bytes(linked_image_bytes);
+    let vaddr_start = Some(extracted.vaddr);
+    let vaddr_end = extracted
+        .vaddr
+        .checked_add(linked_image_bytes.len() as u64);
+    let static_step_bound = compute_static_step_bound_opt(&parsed.prog);
 
     // Step 5: Consumer generates the hash-pinned Lean 4.35 statement itself!
     let mod_name = format!("NoblePccLinked_{}", &raw_linked_blake3[..16]);
@@ -1406,12 +2027,10 @@ pub fn run_verify_linked_pcc(
         export_lifted,
     )?;
     let stmt_blake3 = blake3_domain(PCC_LINKED_STMT_DOMAIN, lean_stmt.as_bytes());
-    let expected_stack = compute_expected_static_stack(&parsed.prog, &verified_callees);
     debug_assert_eq!(static_stack_bound_bytes, expected_stack);
 
     // Step 6: Verify SHA-256-pinned Lean 4.35 toolchain & compile `X86_64CallLinkSem` `.olean`s.
     let verified_tc = resolve_and_verify_lean_toolchain(&args.lean_bin, &args.trust)?;
-    let semantics_blake3 = compute_call_link_semantics_blake3(&args.proof_dir)?;
     let sandbox = LinkedSandbox::create("verify")?;
     let base_olean_dir = ensure_call_link_oleans(
         &args.proof_dir,
@@ -1524,19 +2143,15 @@ pub fn run_verify_linked_pcc(
         })?;
         let olean_blake3 = blake3::hash(&olean_bytes).to_hex().to_string();
 
-        let rec = CalleeRecord {
+        let canon_olean_dir = fs::canonicalize(&store_olean_dir).unwrap_or(store_olean_dir);
+        let mut rec = CalleeRecord {
             origin: CalleeOrigin::CertifiedCaller {
                 depth: parsed.depth,
                 lean_module: mod_name.clone(),
                 lean_linked_callee_fn: format!("{mod_name}_as_linked_callee"),
                 lean_frame_theorem: format!("{mod_name}_lifted_frame_preserving"),
-                olean_dir: Some(
-                    fs::canonicalize(&store_olean_dir)
-                        .unwrap_or(store_olean_dir)
-                        .display()
-                        .to_string(),
-                ),
-                olean_blake3: Some(olean_blake3),
+                olean_dir: Some(canon_olean_dir.display().to_string()),
+                olean_blake3: Some(olean_blake3.clone()),
                 parsed_fn: Box::new(parsed.clone()),
             },
             canonical_name: parsed.fn_name.clone(),
@@ -1554,6 +2169,16 @@ pub fn run_verify_linked_pcc(
             memory_effect: CalleeMemoryEffect::ReadOnly,
             precond_summary: format!("EntryExtentPre(depth={})", parsed.depth),
         };
+        let binding = write_callee_olean_binding(
+            &canon_olean_dir,
+            &rec,
+            &olean_blake3,
+            &semantics_blake3,
+        )?;
+        rec.precond_summary = format!(
+            "EntryExtentPre(depth={};binding={})",
+            parsed.depth, binding.binding_blake3
+        );
         registry
             .register_record(rec)
             .map_err(|e| PccElfError::new(e.code, e.message))?;
@@ -1582,6 +2207,9 @@ pub fn run_verify_linked_pcc(
         linked_text_blake3,
         raw_linked_text_blake3: raw_linked_blake3,
         verified_linked_text_hex: bytes_to_hex(linked_image_bytes),
+        vaddr_start,
+        vaddr_end,
+        static_step_bound,
         callees: verified_callees,
         lean_binary_sha256: verified_tc.lean_binary_sha256,
         lean_ms,
@@ -1689,5 +2317,208 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
         assert!(lean.contains("StackMemDisjoint"));
         assert!(lean.contains("stepBound"));
         assert!(!lean.contains("import Lean"));
+    }
+
+    #[test]
+    fn forged_olean_under_valid_callee_hash_name_is_rejected_fail_closed() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let src = r#"
+@pre readable_const 0 16
+@pre readable_slice 0 1 1024
+fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
+  %h = call @fnv1a_hash_u8#4aff7e77c88a4e97(%buf, %n)
+  %b0 = buf.load.u8 %buf, 0
+  %x = i64.xor %h, %salt
+  %y = i64.add %x, %b0
+  ret %y
+}
+"#;
+        let parsed = parse_nssa_call_fn(src, &reg).expect("parse");
+        let text_bytes = vec![0x90u8; 64];
+        let raw_text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
+        let text_blake3 = hash_pcc_text_bytes(&text_bytes);
+        let mod_name = format!("NoblePccLinked_{}", &raw_text_blake3[..16]);
+        let semantics_blake3 = "12".repeat(32);
+
+        let sandbox = LinkedSandbox::create("forged_olean_test").expect("sandbox");
+        let olean_path = sandbox.cwd.join(format!("{mod_name}.olean"));
+        let legit_olean_bytes = b"LEGIT_OLEAN_PAYLOAD_V1";
+        fs::write(&olean_path, legit_olean_bytes).expect("write legit olean");
+        let legit_olean_hash = blake3::hash(legit_olean_bytes).to_hex().to_string();
+
+        let mut rec = CalleeRecord {
+            origin: CalleeOrigin::CertifiedCaller {
+                depth: parsed.depth,
+                lean_module: mod_name.clone(),
+                lean_linked_callee_fn: format!("{mod_name}_as_linked_callee"),
+                lean_frame_theorem: format!("{mod_name}_lifted_frame_preserving"),
+                olean_dir: Some(sandbox.cwd.display().to_string()),
+                olean_blake3: Some(legit_olean_hash.clone()),
+                parsed_fn: Box::new(parsed.clone()),
+            },
+            canonical_name: parsed.fn_name.clone(),
+            depth: parsed.depth,
+            ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            raw_text_blake3: raw_text_blake3.clone(),
+            lean_contract_ident: format!("{mod_name}.{mod_name}_as_linked_callee"),
+            lean_theorem: format!("{mod_name}.{mod_name}_linked_binary_sound"),
+            canonical_ssa_source: src.to_string(),
+            text_bytes,
+            text_hex: bytes_to_hex(&[0x90u8; 64]),
+            text_blake3,
+            arity: parsed.params.len(),
+            static_stack_bytes: 8 + parsed.prog.frame_bytes + 8,
+            memory_effect: CalleeMemoryEffect::ReadOnly,
+            precond_summary: format!("EntryExtentPre(depth={})", parsed.depth),
+        };
+        let binding =
+            write_callee_olean_binding(&sandbox.cwd, &rec, &legit_olean_hash, &semantics_blake3)
+                .expect("write binding");
+        rec.precond_summary = format!(
+            "EntryExtentPre(depth={};binding={})",
+            parsed.depth, binding.binding_blake3
+        );
+
+        // Positive control: authentic `.olean` + matching `(ssa, text, contract, semantics)` passes.
+        verify_certified_callee_olean_binding(&rec, &semantics_blake3)
+            .expect("legit callee olean passes");
+
+        // Negative control 1A: Different semantics_closure_blake3 -> REJECT!
+        let wrong_sem = "ff".repeat(32);
+        let err_sem = verify_certified_callee_olean_binding(&rec, &wrong_sem)
+            .expect_err("must reject stale semantics closure");
+        assert_eq!(err_sem.code, "E_PCC_LINKED_OLEAN_HASH_MISMATCH");
+
+        // Negative control 1B: Forged `.olean` written under the exact same valid hash filename!
+        fs::write(&olean_path, b"FORGED_OLEAN_WITH_SORRY_AXIOM").expect("write forged olean");
+        let err_forged = verify_certified_callee_olean_binding(&rec, &semantics_blake3)
+            .expect_err("must reject forged olean under valid hash name");
+        assert_eq!(err_forged.code, "E_PCC_LINKED_OLEAN_HASH_MISMATCH");
+
+        // Negative control 1C: Attacker omits `olean_blake3` in CalleeStoreFile (fail-open attempt) -> REJECT!
+        fs::write(&olean_path, legit_olean_bytes).expect("restore legit olean");
+        let mut rec_missing_pin = rec.clone();
+        if let CalleeOrigin::CertifiedCaller {
+            ref mut olean_blake3,
+            ..
+        } = rec_missing_pin.origin
+        {
+            *olean_blake3 = None;
+        }
+        let err_unpinned = verify_certified_callee_olean_binding(&rec_missing_pin, &semantics_blake3)
+            .expect_err("must reject missing olean_blake3 pin");
+        assert_eq!(err_unpinned.code, "E_PCC_LINKED_OLEAN_HASH_MISMATCH");
+    }
+
+    #[test]
+    fn vacuous_entry_extent_pre_is_rejected_fail_closed() {
+        // Negative control 5A: lo > hi on argBounds -> E_PCC_VACUOUS_ENTRY_PRE
+        let pre_inverted = EntryExtentPre {
+            arg_bounds: vec![(1, 100, 50)],
+            ..EntryExtentPre::default()
+        };
+        let err = validate_entry_extent_pre_non_vacuous(
+            &pre_inverted,
+            64,
+            DEFAULT_MAX_FEASIBLE_STACK_BYTES,
+        )
+        .expect_err("must reject lo > hi");
+        assert_eq!(err.code, "E_PCC_VACUOUS_ENTRY_PRE");
+
+        // Negative control 5B: contradictory argBounds lower bound vs readableSlices maxLen
+        let pre_contra_maxlen = EntryExtentPre {
+            arg_bounds: vec![(1, 200, 500)],
+            readable_slices: vec![(0, 1, 100)],
+            ..EntryExtentPre::default()
+        };
+        let err2 = validate_entry_extent_pre_non_vacuous(
+            &pre_contra_maxlen,
+            64,
+            DEFAULT_MAX_FEASIBLE_STACK_BYTES,
+        )
+        .expect_err("must reject contradictory maxLen");
+        assert_eq!(err2.code, "E_PCC_VACUOUS_ENTRY_PRE");
+
+        // Negative control 5C: invalid argIdx >= 4
+        let pre_bad_arg = EntryExtentPre {
+            readable_const: vec![(4, 16)],
+            ..EntryExtentPre::default()
+        };
+        let err3 = validate_entry_extent_pre_non_vacuous(
+            &pre_bad_arg,
+            64,
+            DEFAULT_MAX_FEASIBLE_STACK_BYTES,
+        )
+        .expect_err("must reject argIdx >= 4");
+        assert_eq!(err3.code, "E_PCC_VACUOUS_ENTRY_PRE");
+
+        // Negative control 5D: zero feasible stack headroom
+        let pre_ok = EntryExtentPre {
+            arg_bounds: vec![(1, 0, 1024)],
+            readable_slices: vec![(0, 1, 1024)],
+            ..EntryExtentPre::default()
+        };
+        let err4 = validate_entry_extent_pre_non_vacuous(&pre_ok, 64, 64)
+            .expect_err("must reject zero stack headroom");
+        assert_eq!(err4.code, "E_PCC_VACUOUS_ENTRY_PRE");
+
+        // Positive control: structurally satisfiable EntryExtentPre passes cleanly.
+        validate_entry_extent_pre_non_vacuous(&pre_ok, 64, DEFAULT_MAX_FEASIBLE_STACK_BYTES)
+            .expect("satisfiable EntryExtentPre passes");
+    }
+
+    #[test]
+    fn under_claimed_static_stack_bound_in_witness_is_rejected_fail_closed() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let src = r#"
+@pre readable_const 0 16
+@pre readable_slice 0 1 1024
+fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
+  %h = call @fnv1a_hash_u8#4aff7e77c88a4e97(%buf, %n)
+  %b0 = buf.load.u8 %buf, 0
+  %x = i64.xor %h, %salt
+  %y = i64.add %x, %b0
+  ret %y
+}
+"#;
+        let parsed = parse_nssa_call_fn(src, &reg).expect("parse");
+        let callee = &parsed.callees[0];
+        let true_bound = 8 + parsed.prog.frame_bytes + (8 + callee.static_stack_bytes);
+        let linked_len = 256 + callee.text_bytes.len();
+
+        let make_witness = |claimed_bound: usize| LinkedCallWitness {
+            schema: LINKED_CALL_WITNESS_SCHEMA.to_string(),
+            fn_name: parsed.fn_name.clone(),
+            caller_len: 256,
+            linked_text_len: linked_len,
+            frame_bytes: parsed.prog.frame_bytes,
+            static_stack_bound_bytes: claimed_bound,
+            callees: vec![noble_ssa::nssa_call_ir::LinkedCalleeWitness {
+                callee_idx: 0,
+                name: callee.canonical_name.clone(),
+                ssa_blake3: callee.ssa_blake3.clone(),
+                raw_text_blake3: callee.raw_text_blake3.clone(),
+                text_blake3: callee.text_blake3.clone(),
+                target_offset: 256,
+                byte_len: callee.text_bytes.len(),
+                arity: callee.arity,
+                static_stack_bytes: callee.static_stack_bytes,
+            }],
+        };
+
+        // Positive control: exact bound passes.
+        let (_, _, bound) =
+            validate_linked_witness_and_entry_pre(&parsed, &make_witness(true_bound), linked_len)
+                .expect("exact stack bound passes");
+        assert_eq!(bound, true_bound);
+
+        // Negative control 6: under-claimed static_stack_bound (bound - 1) -> REJECT!
+        let err = validate_linked_witness_and_entry_pre(
+            &parsed,
+            &make_witness(true_bound - 1),
+            linked_len,
+        )
+        .expect_err("must reject under-claimed static_stack_bound");
+        assert_eq!(err.code, "E_PCC_LINKED_STACK_BOUND_MISMATCH");
     }
 }

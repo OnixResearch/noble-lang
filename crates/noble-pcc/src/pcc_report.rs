@@ -1,0 +1,1679 @@
+#![forbid(unsafe_code)]
+//! NSSA-2C: TRUSTED Consumer-Derived Loader-View ELF64 Coverage Report & CI Monotonicity Gate.
+//!
+//! **Strict TCB & Accounting Principles (`AGENTS.md §1, §3, §4`):**
+//! - Reads executable byte extents strictly from the **ELF64 loader view (`PF_X` `PT_LOAD`
+//!   program headers)** — NEVER trusting `.text` or any other ELF section headers (works even
+//!   on completely stripped `e_shoff == 0` binaries!).
+//! - Computes canonical `image_id` as a domain-separated BLAKE3 digest over consumed ELF64
+//!   header fields + `PT_LOAD`/`PT_NOTE` program header entries + `PT_LOAD` file bytes, so
+//!   appending a non-alloc trailer or editing section headers leaves `image_id` invariant while
+//!   any change to loaded bytes or program headers invalidates it.
+//! - Rejects overlapping `PT_LOAD` segments fail-closed (`E_PCC_OVERLAPPING_PT_LOAD`), W+X
+//!   `PT_LOAD` segments (`E_PCC_WX_SEGMENT`), and executable `PT_GNU_STACK`
+//!   (`E_PCC_EXEC_STACK_FORBIDDEN`).
+//! - Accepts ONLY independently verified `noble-pcc` receipts (`VerifyLinkedPccReceipt`,
+//!   `VerifyMemPccReceipt`, `VerifyElfPccReceipt`) — NEVER unsigned producer manifests —
+//!   re-verifies that every claimed `[vaddr_start, vaddr_end)` lies strictly inside a `PF_X`
+//!   `PT_LOAD` segment and matches the actual ELF bytes, and computes the **exact deduplicated
+//!   set union** of verified ranges so aliased/overlapping symbols can NEVER be subtracted twice
+//!   and padding always counts as unverified.
+//! - Enforces the binding CI monotonicity gate (`check-coverage-gate`): fails closed with
+//!   `E_PCC_UNVERIFIED_BYTES_REGRESSION` whenever `current.unverified_text_bytes > baseline.unverified_text_bytes`.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use noble_ssa::ir::blake3_domain;
+use noble_ssa::nssa_call_ir::hex_to_bytes;
+use noble_ssa::pcc_ssa::{hash_pcc_text_bytes, PccElfError};
+
+use crate::pcc_elf::{VerifyElfPccReceipt, PCC_PROOF_SCHEMA};
+use crate::pcc_linked::{VerifyLinkedPccReceipt, PCC_LINKED_RECEIPT_SCHEMA};
+use crate::pcc_mem::{VerifyMemPccReceipt, PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3};
+
+/// Schema tag for consumer-derived loader-view ELF64 coverage reports.
+pub const PCC_COVERAGE_REPORT_SCHEMA: &str = "noble-pcc-coverage-report/v1";
+
+/// Schema tag for `check-coverage-gate` CI monotonicity gate reports.
+pub const PCC_COVERAGE_GATE_SCHEMA: &str = "noble-pcc-coverage-gate/v1";
+
+/// Domain tag for canonical loader-view `image_id` BLAKE3 digest.
+pub const PCC_IMAGE_ID_DOMAIN: &str = "noble-pcc-image-id/v1";
+
+/// Domain tag for per-function verified `contract_hash` BLAKE3 digest.
+pub const PCC_CONTRACT_HASH_DOMAIN: &str = "noble-pcc-contract-hash/v1";
+
+const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const EV_CURRENT: u8 = 1;
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
+const EM_X86_64: u16 = 62;
+const ELF64_EHDR_SIZE: usize = 64;
+const ELF64_PHDR_MIN_SIZE: usize = 56;
+const PN_XNUM: u16 = 0xffff;
+
+const PT_LOAD: u32 = 1;
+const PT_NOTE: u32 = 4;
+const PT_GNU_STACK: u32 = 0x6474_e551;
+const PF_X: u32 = 0x1;
+const PF_W: u32 = 0x2;
+
+/// Half-open virtual-address byte range `[vaddr_start, vaddr_end)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct VaddrRange {
+    pub vaddr_start: u64,
+    pub vaddr_end: u64,
+}
+
+impl VaddrRange {
+    pub fn len(self) -> u64 {
+        self.vaddr_end.saturating_sub(self.vaddr_start)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.vaddr_start >= self.vaddr_end
+    }
+}
+
+/// Loader-view executable `PF_X` `PT_LOAD` segment descriptor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecSegmentRange {
+    pub p_vaddr: u64,
+    pub p_offset: u64,
+    pub p_filesz: u64,
+    pub p_memsz: u64,
+    pub p_flags: u32,
+}
+
+/// One independently verified function record bound to `[vaddr_start, vaddr_end)` inside `PF_X`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedFunctionRecord {
+    pub fn_name: String,
+    pub vaddr_start: u64,
+    pub vaddr_end: u64,
+    pub code_blake3: String,
+    pub ssa_blake3: String,
+    pub contract_hash: String,
+    pub stack_bound: Option<u64>,
+    pub step_bound: Option<u64>,
+    pub callee_hashes: Vec<String>,
+}
+
+/// Authoritative, canonical consumer-derived loader-view ELF64 coverage report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageReport {
+    pub schema: String,
+    pub image_id: String,
+    pub total_exec_bytes: u64,
+    pub verified_exec_bytes: u64,
+    pub unverified_text_bytes: u64,
+    pub exec_segments: Vec<ExecSegmentRange>,
+    pub merged_verified_ranges: Vec<VaddrRange>,
+    pub verified_functions: Vec<VerifiedFunctionRecord>,
+}
+
+/// Result emitted by `noble-pcc check-coverage-gate`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageGateReport {
+    pub schema: String,
+    pub status: String,
+    pub passed: bool,
+    pub baseline_image_id: String,
+    pub current_image_id: String,
+    pub old_unverified_text_bytes: u64,
+    pub new_unverified_text_bytes: u64,
+    pub delta_bytes: i64,
+    pub added_verified_ranges: Vec<VaddrRange>,
+    pub removed_verified_ranges: Vec<VaddrRange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Failure returned by `check_coverage_gate`, retaining full delta details on regression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoverageGateFailure {
+    pub error: PccElfError,
+    pub report: Option<CoverageGateReport>,
+}
+
+/// CLI/library arguments for `noble-pcc coverage-report`.
+#[derive(Clone, Debug)]
+pub struct CoverageReportArgs {
+    pub elf_path: PathBuf,
+    pub receipt_paths: Vec<PathBuf>,
+    pub out_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+struct RawPhdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+/// Parsed loader-view summary of an ELF64 executable or shared object (zero section-header trust).
+#[derive(Clone, Debug)]
+pub struct LoaderViewElf {
+    pub image_id: String,
+    pub total_exec_bytes: u64,
+    pub exec_segments: Vec<ExecSegmentRange>,
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_le_bytes(slice))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}
+
+fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+    let slice: [u8; 8] = bytes.get(off..off.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_le_bytes(slice))
+}
+
+/// Parse an ELF64 image strictly from its ELF header and Program Header Table (NEVER reading
+/// section headers or `.text`!).
+///
+/// Enforces fail-closed:
+/// - ELF64 little-endian `EM_X86_64`, `ET_EXEC` or `ET_DYN`
+/// - Zero W+X `PT_LOAD` segments (`E_PCC_WX_SEGMENT`)
+/// - Zero overlapping `PT_LOAD` segments (`E_PCC_OVERLAPPING_PT_LOAD`)
+/// - Zero executable `PT_GNU_STACK` (`E_PCC_EXEC_STACK_FORBIDDEN`)
+/// - All `PT_LOAD` `p_filesz <= p_memsz` and file slices in bounds
+pub fn parse_elf64_loader_view(bytes: &[u8]) -> Result<LoaderViewElf, PccElfError> {
+    if bytes.len() < ELF64_EHDR_SIZE {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("file too small ({} bytes) to be an ELF64 image", bytes.len()),
+        ));
+    }
+    if bytes[0..4] != ELF_MAGIC {
+        return Err(PccElfError::new("E_PCC_NOT_ELF64", "missing ELF magic bytes"));
+    }
+    if bytes[4] != ELFCLASS64 {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("unsupported ELF class {} (expected ELFCLASS64=2)", bytes[4]),
+        ));
+    }
+    if bytes[5] != ELFDATA2LSB {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("unsupported ELF endianness {} (expected ELFDATA2LSB=1)", bytes[5]),
+        ));
+    }
+    if bytes[6] != EV_CURRENT {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("unsupported ELF ident version {} (expected 1)", bytes[6]),
+        ));
+    }
+
+    let e_type = read_u16_le(bytes, 16)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_type"))?;
+    let e_machine = read_u16_le(bytes, 18)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_machine"))?;
+    let e_version = read_u32_le(bytes, 20)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_version"))?;
+    let e_entry = read_u64_le(bytes, 24)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_entry"))?;
+    let e_phoff = read_u64_le(bytes, 32)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phoff"))?;
+    let e_flags = read_u32_le(bytes, 48)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_flags"))?;
+    let e_ehsize = read_u16_le(bytes, 52)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_ehsize"))?;
+    let e_phentsize = read_u16_le(bytes, 54)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phentsize"))?;
+    let e_phnum = read_u16_le(bytes, 56)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phnum"))?;
+
+    if e_machine != EM_X86_64 {
+        return Err(PccElfError::new(
+            "E_PCC_UNSUPPORTED_ARCH",
+            format!("unsupported ELF machine {e_machine} (expected EM_X86_64={EM_X86_64})"),
+        ));
+    }
+    if !matches!(e_type, ET_EXEC | ET_DYN) {
+        return Err(PccElfError::new(
+            "E_PCC_UNSUPPORTED_ELF_TYPE",
+            format!("unsupported ELF e_type {e_type} (expected ET_EXEC=2 or ET_DYN=3)"),
+        ));
+    }
+    if usize::from(e_ehsize) < ELF64_EHDR_SIZE {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("invalid e_ehsize {e_ehsize} (expected >= {ELF64_EHDR_SIZE})"),
+        ));
+    }
+    if e_phoff == 0 || e_phnum == 0 {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "ELF64 image has no Program Header Table (e_phoff == 0 or e_phnum == 0)",
+        ));
+    }
+    if e_phnum == PN_XNUM {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "extended PN_XNUM program header count is unsupported in loader-view mode (requires section header 0)",
+        ));
+    }
+    let phentsize = usize::from(e_phentsize);
+    if phentsize < ELF64_PHDR_MIN_SIZE {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("invalid e_phentsize {phentsize} (expected >= {ELF64_PHDR_MIN_SIZE})"),
+        ));
+    }
+    let phoff = usize::try_from(e_phoff)
+        .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "e_phoff overflows usize"))?;
+    let phnum = usize::from(e_phnum);
+    let ph_table_bytes = phnum
+        .checked_mul(phentsize)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "program header table size overflow"))?;
+    let ph_table_end = phoff
+        .checked_add(ph_table_bytes)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "program header table end overflow"))?;
+    if ph_table_end > bytes.len() {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!(
+                "program header table exceeds file bounds ({ph_table_end} > {})",
+                bytes.len()
+            ),
+        ));
+    }
+
+    let mut phdrs = Vec::with_capacity(phnum);
+    for i in 0..phnum {
+        let base = phoff + i * phentsize;
+        let p_type = read_u32_le(bytes, base)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_type"))?;
+        let p_flags = read_u32_le(bytes, base + 4)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_flags"))?;
+        let p_offset = read_u64_le(bytes, base + 8)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_offset"))?;
+        let p_vaddr = read_u64_le(bytes, base + 16)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_vaddr"))?;
+        let p_paddr = read_u64_le(bytes, base + 24)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_paddr"))?;
+        let p_filesz = read_u64_le(bytes, base + 32)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_filesz"))?;
+        let p_memsz = read_u64_le(bytes, base + 40)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_memsz"))?;
+        let p_align = read_u64_le(bytes, base + 48)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_align"))?;
+        phdrs.push(RawPhdr {
+            p_type,
+            p_flags,
+            p_offset,
+            p_vaddr,
+            p_paddr,
+            p_filesz,
+            p_memsz,
+            p_align,
+        });
+    }
+
+    // Validate PT_LOAD and PT_GNU_STACK invariants fail-closed.
+    let mut load_vaddr_ranges: Vec<(usize, u64, u64)> = Vec::new();
+    let mut exec_segments: Vec<ExecSegmentRange> = Vec::new();
+    let mut load_count = 0usize;
+
+    for (idx, ph) in phdrs.iter().enumerate() {
+        match ph.p_type {
+            PT_LOAD => {
+                load_count += 1;
+                if (ph.p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
+                    return Err(PccElfError::new(
+                        "E_PCC_WX_SEGMENT",
+                        format!(
+                            "PT_LOAD segment {idx} (vaddr=0x{:x}) has forbidden W+X flags (0x{:x})",
+                            ph.p_vaddr, ph.p_flags
+                        ),
+                    ));
+                }
+                if ph.p_filesz > ph.p_memsz {
+                    return Err(PccElfError::new(
+                        "E_PCC_LOADER_VIEW_MISMATCH",
+                        format!(
+                            "PT_LOAD segment {idx} has p_filesz ({}) > p_memsz ({})",
+                            ph.p_filesz, ph.p_memsz
+                        ),
+                    ));
+                }
+                let seg_mem_end = ph.p_vaddr.checked_add(ph.p_memsz).ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_LOADER_VIEW_MISMATCH",
+                        format!("PT_LOAD segment {idx} vaddr+memsz overflow"),
+                    )
+                })?;
+                let file_off = usize::try_from(ph.p_offset).map_err(|_| {
+                    PccElfError::new("E_PCC_NOT_ELF64", "PT_LOAD p_offset overflows usize")
+                })?;
+                let file_sz = usize::try_from(ph.p_filesz).map_err(|_| {
+                    PccElfError::new("E_PCC_NOT_ELF64", "PT_LOAD p_filesz overflows usize")
+                })?;
+                let file_end = file_off.checked_add(file_sz).ok_or_else(|| {
+                    PccElfError::new("E_PCC_NOT_ELF64", "PT_LOAD file range overflow")
+                })?;
+                if file_end > bytes.len() {
+                    return Err(PccElfError::new(
+                        "E_PCC_NOT_ELF64",
+                        format!(
+                            "PT_LOAD segment {idx} file range [0x{file_off:x}, 0x{file_end:x}) exceeds file size {}",
+                            bytes.len()
+                        ),
+                    ));
+                }
+
+                // Reject ANY overlapping PT_LOAD virtual-address ranges!
+                if seg_mem_end > ph.p_vaddr {
+                    for &(prev_idx, prev_start, prev_end) in &load_vaddr_ranges {
+                        if ph.p_vaddr < prev_end && prev_start < seg_mem_end {
+                            return Err(PccElfError::new(
+                                "E_PCC_OVERLAPPING_PT_LOAD",
+                                format!(
+                                    "PT_LOAD segment {idx} [0x{:x}, 0x{seg_mem_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})",
+                                    ph.p_vaddr
+                                ),
+                            ));
+                        }
+                    }
+                    load_vaddr_ranges.push((idx, ph.p_vaddr, seg_mem_end));
+                }
+
+                if (ph.p_flags & PF_X) != 0 {
+                    exec_segments.push(ExecSegmentRange {
+                        p_vaddr: ph.p_vaddr,
+                        p_offset: ph.p_offset,
+                        p_filesz: ph.p_filesz,
+                        p_memsz: ph.p_memsz,
+                        p_flags: ph.p_flags,
+                    });
+                }
+            }
+            PT_GNU_STACK if (ph.p_flags & PF_X) != 0 => {
+                return Err(PccElfError::new(
+                    "E_PCC_EXEC_STACK_FORBIDDEN",
+                    format!(
+                        "PT_GNU_STACK segment {idx} has forbidden executable stack flag PF_X (flags=0x{:x})",
+                        ph.p_flags
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if load_count == 0 {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "ELF64 image contains zero PT_LOAD segments",
+        ));
+    }
+
+    exec_segments.sort_by_key(|s| (s.p_vaddr, s.p_offset));
+    let mut total_exec_bytes = 0u64;
+    for seg in &exec_segments {
+        total_exec_bytes = total_exec_bytes.checked_add(seg.p_filesz).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_LOADER_VIEW_MISMATCH",
+                "total executable PF_X byte count overflow",
+            )
+        })?;
+    }
+
+    // Compute canonical `image_id` = BLAKE3 over:
+    //   1. Consumed ELF64 header fields (excluding e_shoff/e_shentsize/e_shnum/e_shstrndx)
+    //   2. PT_LOAD & PT_NOTE program header entries
+    //   3. PT_LOAD file bytes
+    // Appending a non-alloc trailer or mutating section headers does NOT change `image_id`!
+    let mut hash_buf = Vec::new();
+    hash_buf.extend_from_slice(&bytes[0..16]); // e_ident
+    hash_buf.extend_from_slice(&e_type.to_le_bytes());
+    hash_buf.extend_from_slice(&e_machine.to_le_bytes());
+    hash_buf.extend_from_slice(&e_version.to_le_bytes());
+    hash_buf.extend_from_slice(&e_entry.to_le_bytes());
+    hash_buf.extend_from_slice(&e_flags.to_le_bytes());
+    hash_buf.extend_from_slice(&e_ehsize.to_le_bytes());
+    hash_buf.extend_from_slice(&e_phentsize.to_le_bytes());
+
+    let load_and_note: Vec<&RawPhdr> = phdrs
+        .iter()
+        .filter(|ph| matches!(ph.p_type, PT_LOAD | PT_NOTE))
+        .collect();
+    hash_buf.extend_from_slice(&(load_and_note.len() as u64).to_le_bytes());
+    for ph in &load_and_note {
+        hash_buf.extend_from_slice(&ph.p_type.to_le_bytes());
+        hash_buf.extend_from_slice(&ph.p_flags.to_le_bytes());
+        hash_buf.extend_from_slice(&ph.p_offset.to_le_bytes());
+        hash_buf.extend_from_slice(&ph.p_vaddr.to_le_bytes());
+        hash_buf.extend_from_slice(&ph.p_paddr.to_le_bytes());
+        hash_buf.extend_from_slice(&ph.p_filesz.to_le_bytes());
+        hash_buf.extend_from_slice(&ph.p_memsz.to_le_bytes());
+        hash_buf.extend_from_slice(&ph.p_align.to_le_bytes());
+    }
+
+    let load_phdrs: Vec<&RawPhdr> = phdrs.iter().filter(|ph| ph.p_type == PT_LOAD).collect();
+    hash_buf.extend_from_slice(&(load_phdrs.len() as u64).to_le_bytes());
+    for ph in &load_phdrs {
+        let off = ph.p_offset as usize;
+        let end = off + (ph.p_filesz as usize);
+        hash_buf.extend_from_slice(&ph.p_vaddr.to_le_bytes());
+        hash_buf.extend_from_slice(&ph.p_filesz.to_le_bytes());
+        hash_buf.extend_from_slice(&bytes[off..end]);
+    }
+
+    let image_id = blake3_domain(PCC_IMAGE_ID_DOMAIN, &hash_buf);
+
+    Ok(LoaderViewElf {
+        image_id,
+        total_exec_bytes,
+        exec_segments,
+    })
+}
+
+/// Compute canonical domain-separated `contract_hash` from receipt cryptographic anchors.
+pub fn compute_contract_hash(
+    ssa_blake3: &str,
+    stmt_or_key: &str,
+    semantics_blake3: &str,
+) -> String {
+    let mut buf = Vec::with_capacity(ssa_blake3.len() + stmt_or_key.len() + semantics_blake3.len() + 3);
+    buf.extend_from_slice(ssa_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(stmt_or_key.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(semantics_blake3.as_bytes());
+    blake3_domain(PCC_CONTRACT_HASH_DOMAIN, &buf)
+}
+
+/// Compute the exact deduplicated set union of half-open `[vaddr_start, vaddr_end)` ranges.
+///
+/// Merges overlapping and adjacent intervals so aliased/overlapping symbols can NEVER be
+/// double-counted or subtracted twice.
+pub fn merge_vaddr_ranges(ranges: &[VaddrRange]) -> Vec<VaddrRange> {
+    let mut non_empty: Vec<VaddrRange> = ranges
+        .iter()
+        .copied()
+        .filter(|r| r.vaddr_start < r.vaddr_end)
+        .collect();
+    non_empty.sort_by_key(|r| (r.vaddr_start, r.vaddr_end));
+
+    let mut merged: Vec<VaddrRange> = Vec::with_capacity(non_empty.len());
+    for r in non_empty {
+        if let Some(last) = merged.last_mut() {
+            if r.vaddr_start <= last.vaddr_end {
+                if r.vaddr_end > last.vaddr_end {
+                    last.vaddr_end = r.vaddr_end;
+                }
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    merged
+}
+
+/// Exact set difference `a \ b` of two sorted, merged `VaddrRange` sets.
+pub fn diff_vaddr_ranges(a: &[VaddrRange], b: &[VaddrRange]) -> Vec<VaddrRange> {
+    let a_merged = merge_vaddr_ranges(a);
+    let b_merged = merge_vaddr_ranges(b);
+    let mut out = Vec::new();
+    let mut bi = 0usize;
+
+    for seg in a_merged {
+        let mut cur = seg.vaddr_start;
+        while bi < b_merged.len() && b_merged[bi].vaddr_end <= cur {
+            bi += 1;
+        }
+        let mut j = bi;
+        while j < b_merged.len() && b_merged[j].vaddr_start < seg.vaddr_end {
+            let cut = b_merged[j];
+            if cut.vaddr_start > cur {
+                out.push(VaddrRange {
+                    vaddr_start: cur,
+                    vaddr_end: cut.vaddr_start.min(seg.vaddr_end),
+                });
+            }
+            cur = cur.max(cut.vaddr_end);
+            if cur >= seg.vaddr_end {
+                break;
+            }
+            j += 1;
+        }
+        if cur < seg.vaddr_end {
+            out.push(VaddrRange {
+                vaddr_start: cur,
+                vaddr_end: seg.vaddr_end,
+            });
+        }
+    }
+    out
+}
+
+fn slice_exec_vaddr_bytes<'a>(
+    elf_bytes: &'a [u8],
+    exec_segments: &[ExecSegmentRange],
+    vaddr_start: u64,
+    vaddr_end: u64,
+) -> Result<&'a [u8], PccElfError> {
+    if vaddr_start >= vaddr_end {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_VERIFIED_RANGE",
+            format!(
+                "invalid verified range [0x{vaddr_start:x}, 0x{vaddr_end:x}): start >= end"
+            ),
+        ));
+    }
+    for seg in exec_segments {
+        let seg_end = seg.p_vaddr.saturating_add(seg.p_filesz);
+        if vaddr_start >= seg.p_vaddr && vaddr_end <= seg_end {
+            let rel = vaddr_start - seg.p_vaddr;
+            let len = vaddr_end - vaddr_start;
+            let off = usize::try_from(seg.p_offset.checked_add(rel).ok_or_else(|| {
+                PccElfError::new("E_PCC_RANGE_OUTSIDE_PF_X", "file offset overflow")
+            })?)
+            .map_err(|_| PccElfError::new("E_PCC_RANGE_OUTSIDE_PF_X", "file offset overflows usize"))?;
+            let len_u = usize::try_from(len)
+                .map_err(|_| PccElfError::new("E_PCC_RANGE_OUTSIDE_PF_X", "range len overflows usize"))?;
+            let end = off
+                .checked_add(len_u)
+                .ok_or_else(|| PccElfError::new("E_PCC_RANGE_OUTSIDE_PF_X", "file slice end overflow"))?;
+            return elf_bytes.get(off..end).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_RANGE_OUTSIDE_PF_X",
+                    format!("verified range file slice [0x{off:x}, 0x{end:x}) exceeds ELF length"),
+                )
+            });
+        }
+    }
+    Err(PccElfError::new(
+        "E_PCC_RANGE_OUTSIDE_PF_X",
+        format!(
+            "verified range [0x{vaddr_start:x}, 0x{vaddr_end:x}) does not lie strictly inside any PF_X PT_LOAD segment"
+        ),
+    ))
+}
+
+fn map_file_offset_to_exec_vaddr(
+    exec_segments: &[ExecSegmentRange],
+    file_offset: u64,
+    byte_len: u64,
+) -> Result<VaddrRange, PccElfError> {
+    if byte_len == 0 {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_VERIFIED_RANGE",
+            "verified receipt has zero-length machine code",
+        ));
+    }
+    let file_end = file_offset.checked_add(byte_len).ok_or_else(|| {
+        PccElfError::new("E_PCC_RANGE_OUTSIDE_PF_X", "receipt file offset + len overflow")
+    })?;
+    for seg in exec_segments {
+        let seg_file_end = seg.p_offset.saturating_add(seg.p_filesz);
+        if file_offset >= seg.p_offset && file_end <= seg_file_end {
+            let rel = file_offset - seg.p_offset;
+            let vaddr_start = seg.p_vaddr.checked_add(rel).ok_or_else(|| {
+                PccElfError::new("E_PCC_RANGE_OUTSIDE_PF_X", "vaddr computation overflow")
+            })?;
+            let vaddr_end = vaddr_start.checked_add(byte_len).ok_or_else(|| {
+                PccElfError::new("E_PCC_RANGE_OUTSIDE_PF_X", "vaddr end overflow")
+            })?;
+            return Ok(VaddrRange {
+                vaddr_start,
+                vaddr_end,
+            });
+        }
+    }
+    Err(PccElfError::new(
+        "E_PCC_RANGE_OUTSIDE_PF_X",
+        format!(
+            "receipt file range [0x{file_offset:x}, 0x{file_end:x}) does not map into any PF_X PT_LOAD segment"
+        ),
+    ))
+}
+
+fn locate_unique_bytes_in_exec_segments(
+    elf_bytes: &[u8],
+    exec_segments: &[ExecSegmentRange],
+    needle: &[u8],
+) -> Result<VaddrRange, PccElfError> {
+    if needle.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_VERIFIED_RANGE",
+            "verified receipt machine bytes are empty",
+        ));
+    }
+    let mut hits: Vec<VaddrRange> = Vec::new();
+    for seg in exec_segments {
+        let off = seg.p_offset as usize;
+        let len = seg.p_filesz as usize;
+        let seg_bytes = &elf_bytes[off..off + len];
+        if needle.len() > seg_bytes.len() {
+            continue;
+        }
+        for pos in 0..=(seg_bytes.len() - needle.len()) {
+            if &seg_bytes[pos..pos + needle.len()] == needle {
+                let vaddr_start = seg.p_vaddr + (pos as u64);
+                let vaddr_end = vaddr_start + (needle.len() as u64);
+                hits.push(VaddrRange {
+                    vaddr_start,
+                    vaddr_end,
+                });
+            }
+        }
+    }
+    match hits.len() {
+        0 => Err(PccElfError::new(
+            "E_PCC_RECEIPT_BYTES_MISMATCH",
+            "verified receipt machine bytes do not match any bytes in ELF PF_X PT_LOAD segments",
+        )),
+        1 => Ok(hits[0]),
+        n => Err(PccElfError::new(
+            "E_PCC_AMBIGUOUS_RECEIPT_VADDR",
+            format!(
+                "receipt omits vaddr_start and its verified machine bytes appear {n} times in PF_X PT_LOAD"
+            ),
+        )),
+    }
+}
+
+/// Parse an independently verified `noble-pcc` receipt JSON (`VerifyLinkedPccReceipt`,
+/// `VerifyMemPccReceipt`, or `VerifyElfPccReceipt`) and bind it strictly against the ELF's
+/// loader-view `PF_X` `PT_LOAD` bytes.
+///
+/// Rejects unsigned producer manifests (`LinkedCallWitness`, arbitrary JSON) and any receipt
+/// with `verified != true` fail-closed with `E_PCC_UNVERIFIED_RECEIPT`.
+pub fn extract_verified_record_from_receipt_json(
+    elf_bytes: &[u8],
+    loader_view: &LoaderViewElf,
+    raw_json: &str,
+) -> Result<VerifiedFunctionRecord, PccElfError> {
+    let val: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_UNVERIFIED_RECEIPT",
+            format!("invalid JSON in PCC verification receipt: {e}"),
+        )
+    })?;
+    let schema = val
+        .get("schema")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_UNVERIFIED_RECEIPT",
+                "receipt missing `schema` string field (unsigned producer manifests are forbidden)",
+            )
+        })?;
+
+    match schema {
+        PCC_LINKED_RECEIPT_SCHEMA => {
+            let receipt: VerifyLinkedPccReceipt = serde_json::from_value(val).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!("malformed VerifyLinkedPccReceipt JSON: {e}"),
+                )
+            })?;
+            if !receipt.verified || receipt.status != "verified" {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "linked PCC receipt for `{}` is not verified (status=`{}`, verified={})",
+                        receipt.fn_name, receipt.status, receipt.verified
+                    ),
+                ));
+            }
+            let expected_bytes = hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!("invalid verified_linked_text_hex in receipt: {e}"),
+                )
+            })?;
+            if expected_bytes.len() != receipt.linked_text_len {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "receipt linked_text_len ({}) != decoded hex len ({})",
+                        receipt.linked_text_len,
+                        expected_bytes.len()
+                    ),
+                ));
+            }
+            let actual_raw_blake3 = blake3::hash(&expected_bytes).to_hex().to_string();
+            if actual_raw_blake3 != receipt.raw_linked_text_blake3
+                || hash_pcc_text_bytes(&expected_bytes) != receipt.linked_text_blake3
+            {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "receipt `{}` internal BLAKE3 self-check failed",
+                        receipt.fn_name
+                    ),
+                ));
+            }
+
+            let range = match (receipt.vaddr_start, receipt.vaddr_end) {
+                (Some(vs), Some(ve)) => {
+                    if ve.saturating_sub(vs) != expected_bytes.len() as u64 {
+                        return Err(PccElfError::new(
+                            "E_PCC_INVALID_VERIFIED_RANGE",
+                            format!(
+                                "receipt vaddr range [0x{vs:x}, 0x{ve:x}) length disagrees with linked_text_len ({})",
+                                expected_bytes.len()
+                            ),
+                        ));
+                    }
+                    let elf_slice =
+                        slice_exec_vaddr_bytes(elf_bytes, &loader_view.exec_segments, vs, ve)?;
+                    if elf_slice != expected_bytes.as_slice() {
+                        return Err(PccElfError::new(
+                            "E_PCC_RECEIPT_BYTES_MISMATCH",
+                            format!(
+                                "ELF PF_X bytes at [0x{vs:x}, 0x{ve:x}) disagree with verified linked receipt for `{}`",
+                                receipt.fn_name
+                            ),
+                        ));
+                    }
+                    VaddrRange {
+                        vaddr_start: vs,
+                        vaddr_end: ve,
+                    }
+                }
+                _ => locate_unique_bytes_in_exec_segments(
+                    elf_bytes,
+                    &loader_view.exec_segments,
+                    &expected_bytes,
+                )?,
+            };
+
+            let mut callee_set: BTreeSet<String> = BTreeSet::new();
+            for c in &receipt.callees {
+                callee_set.insert(c.ssa_blake3.clone());
+            }
+
+            Ok(VerifiedFunctionRecord {
+                fn_name: receipt.fn_name,
+                vaddr_start: range.vaddr_start,
+                vaddr_end: range.vaddr_end,
+                code_blake3: actual_raw_blake3,
+                ssa_blake3: receipt.ssa_blake3.clone(),
+                contract_hash: compute_contract_hash(
+                    &receipt.ssa_blake3,
+                    &receipt.stmt_blake3,
+                    &receipt.semantics_blake3,
+                ),
+                stack_bound: Some(receipt.static_stack_bound_bytes as u64),
+                step_bound: receipt.static_step_bound,
+                callee_hashes: callee_set.into_iter().collect(),
+            })
+        }
+        PCC_MEM_PROOF_SCHEMA | PCC_MEM_PROOF_SCHEMA_V3 => {
+            let receipt: VerifyMemPccReceipt = serde_json::from_value(val).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!("malformed VerifyMemPccReceipt JSON: {e}"),
+                )
+            })?;
+            if !receipt.verified || receipt.status != "verified" {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "mem PCC receipt for `{}` is not verified (status=`{}`, verified={})",
+                        receipt.fn_name, receipt.status, receipt.verified
+                    ),
+                ));
+            }
+            let expected_bytes = hex_to_bytes(&receipt.verified_text_bytes_hex).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!("invalid verified_text_bytes_hex in receipt: {e}"),
+                )
+            })?;
+            if expected_bytes.len() != receipt.text_size_bytes
+                || hash_pcc_text_bytes(&expected_bytes) != receipt.text_blake3
+            {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "mem PCC receipt `{}` internal byte/hash self-check failed",
+                        receipt.fn_name
+                    ),
+                ));
+            }
+            let range = map_file_offset_to_exec_vaddr(
+                &loader_view.exec_segments,
+                receipt.text_file_offset,
+                expected_bytes.len() as u64,
+            )?;
+            let elf_slice = slice_exec_vaddr_bytes(
+                elf_bytes,
+                &loader_view.exec_segments,
+                range.vaddr_start,
+                range.vaddr_end,
+            )?;
+            if elf_slice != expected_bytes.as_slice() {
+                return Err(PccElfError::new(
+                    "E_PCC_RECEIPT_BYTES_MISMATCH",
+                    format!(
+                        "ELF PF_X bytes at [0x{:x}, 0x{:x}) disagree with verified mem PCC receipt for `{}`",
+                        range.vaddr_start, range.vaddr_end, receipt.fn_name
+                    ),
+                ));
+            }
+            let code_blake3 = blake3::hash(&expected_bytes).to_hex().to_string();
+            Ok(VerifiedFunctionRecord {
+                fn_name: receipt.fn_name,
+                vaddr_start: range.vaddr_start,
+                vaddr_end: range.vaddr_end,
+                code_blake3,
+                ssa_blake3: receipt.ssa_blake3.clone(),
+                contract_hash: compute_contract_hash(
+                    &receipt.ssa_blake3,
+                    &receipt.stmt_blake3,
+                    &receipt.semantics_blake3,
+                ),
+                stack_bound: Some(0),
+                step_bound: if receipt.fuel > 0 {
+                    Some(receipt.fuel as u64)
+                } else {
+                    None
+                },
+                callee_hashes: Vec::new(),
+            })
+        }
+        PCC_PROOF_SCHEMA => {
+            let receipt: VerifyElfPccReceipt = serde_json::from_value(val).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!("malformed VerifyElfPccReceipt JSON: {e}"),
+                )
+            })?;
+            if !receipt.verified || receipt.status != "verified" {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "scalar ELF PCC receipt for `{}` is not verified (status=`{}`, verified={})",
+                        receipt.fn_name, receipt.status, receipt.verified
+                    ),
+                ));
+            }
+            let expected_bytes = hex_to_bytes(&receipt.verified_text_bytes_hex).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!("invalid verified_text_bytes_hex in receipt: {e}"),
+                )
+            })?;
+            if expected_bytes.len() != receipt.text_size_bytes
+                || hash_pcc_text_bytes(&expected_bytes) != receipt.text_blake3
+            {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "scalar ELF PCC receipt `{}` internal byte/hash self-check failed",
+                        receipt.fn_name
+                    ),
+                ));
+            }
+            let range = map_file_offset_to_exec_vaddr(
+                &loader_view.exec_segments,
+                receipt.text_file_offset,
+                expected_bytes.len() as u64,
+            )?;
+            let elf_slice = slice_exec_vaddr_bytes(
+                elf_bytes,
+                &loader_view.exec_segments,
+                range.vaddr_start,
+                range.vaddr_end,
+            )?;
+            if elf_slice != expected_bytes.as_slice() {
+                return Err(PccElfError::new(
+                    "E_PCC_RECEIPT_BYTES_MISMATCH",
+                    format!(
+                        "ELF PF_X bytes at [0x{:x}, 0x{:x}) disagree with verified scalar PCC receipt for `{}`",
+                        range.vaddr_start, range.vaddr_end, receipt.fn_name
+                    ),
+                ));
+            }
+            let code_blake3 = blake3::hash(&expected_bytes).to_hex().to_string();
+            Ok(VerifiedFunctionRecord {
+                fn_name: receipt.fn_name,
+                vaddr_start: range.vaddr_start,
+                vaddr_end: range.vaddr_end,
+                code_blake3,
+                ssa_blake3: receipt.ssa_blake3.clone(),
+                contract_hash: compute_contract_hash(
+                    &receipt.ssa_blake3,
+                    &receipt.proof_cache_key,
+                    &receipt.semantics_blake3,
+                ),
+                stack_bound: Some(0),
+                step_bound: None,
+                callee_hashes: Vec::new(),
+            })
+        }
+        other => Err(PccElfError::new(
+            "E_PCC_UNVERIFIED_RECEIPT",
+            format!(
+                "untrusted/unsupported receipt schema `{other}` (expected verified noble-pcc receipt; unsigned producer manifests are forbidden)"
+            ),
+        )),
+    }
+}
+
+/// Compute an authoritative loader-view `CoverageReport` from raw ELF64 bytes and a set of
+/// independently verified function records.
+///
+/// Re-verifies every record against the ELF's `PF_X` `PT_LOAD` segments (`code_blake3` must match
+/// exact loader-view ELF bytes!) and computes the exact deduplicated set union of verified ranges
+/// so aliased/overlapping ranges can NEVER be subtracted twice.
+pub fn compute_coverage_report(
+    elf_bytes: &[u8],
+    mut verified_functions: Vec<VerifiedFunctionRecord>,
+) -> Result<CoverageReport, PccElfError> {
+    let loader_view = parse_elf64_loader_view(elf_bytes)?;
+    let mut raw_ranges = Vec::with_capacity(verified_functions.len());
+
+    for rec in &mut verified_functions {
+        let slice = slice_exec_vaddr_bytes(
+            elf_bytes,
+            &loader_view.exec_segments,
+            rec.vaddr_start,
+            rec.vaddr_end,
+        )?;
+        let actual_code_blake3 = blake3::hash(slice).to_hex().to_string();
+        if actual_code_blake3 != rec.code_blake3 {
+            return Err(PccElfError::new(
+                "E_PCC_RECEIPT_BYTES_MISMATCH",
+                format!(
+                    "function `{}` [0x{:x}, 0x{:x}) code_blake3 mismatch: expected {}, got {}",
+                    rec.fn_name, rec.vaddr_start, rec.vaddr_end, rec.code_blake3, actual_code_blake3
+                ),
+            ));
+        }
+        rec.callee_hashes.sort();
+        rec.callee_hashes.dedup();
+        raw_ranges.push(VaddrRange {
+            vaddr_start: rec.vaddr_start,
+            vaddr_end: rec.vaddr_end,
+        });
+    }
+
+    verified_functions.sort_by(|a, b| {
+        (
+            a.vaddr_start,
+            a.vaddr_end,
+            &a.code_blake3,
+            &a.ssa_blake3,
+            &a.fn_name,
+        )
+            .cmp(&(
+                b.vaddr_start,
+                b.vaddr_end,
+                &b.code_blake3,
+                &b.ssa_blake3,
+                &b.fn_name,
+            ))
+    });
+
+    let merged_verified_ranges = merge_vaddr_ranges(&raw_ranges);
+    let mut verified_exec_bytes = 0u64;
+    for r in &merged_verified_ranges {
+        verified_exec_bytes = verified_exec_bytes.checked_add(r.len()).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_VERIFIED_RANGE",
+                "verified_exec_bytes summation overflow",
+            )
+        })?;
+    }
+
+    let unverified_text_bytes = loader_view
+        .total_exec_bytes
+        .checked_sub(verified_exec_bytes)
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_VERIFIED_RANGE",
+                format!(
+                    "verified_exec_bytes ({verified_exec_bytes}) exceeds total_exec_bytes ({})",
+                    loader_view.total_exec_bytes
+                ),
+            )
+        })?;
+
+    Ok(CoverageReport {
+        schema: PCC_COVERAGE_REPORT_SCHEMA.to_string(),
+        image_id: loader_view.image_id,
+        total_exec_bytes: loader_view.total_exec_bytes,
+        verified_exec_bytes,
+        unverified_text_bytes,
+        exec_segments: loader_view.exec_segments,
+        merged_verified_ranges,
+        verified_functions,
+    })
+}
+
+/// CLI entrypoint for `noble-pcc coverage-report`.
+pub fn run_coverage_report(args: &CoverageReportArgs) -> Result<CoverageReport, PccElfError> {
+    let elf_bytes = fs::read(&args.elf_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_ELF_IO",
+            format!("failed reading ELF {}: {e}", args.elf_path.display()),
+        )
+    })?;
+    let loader_view = parse_elf64_loader_view(&elf_bytes)?;
+    let mut records = Vec::with_capacity(args.receipt_paths.len());
+    for rp in &args.receipt_paths {
+        let raw = fs::read_to_string(rp).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_RECEIPT_IO",
+                format!("failed reading receipt {}: {e}", rp.display()),
+            )
+        })?;
+        let rec = extract_verified_record_from_receipt_json(&elf_bytes, &loader_view, &raw)?;
+        records.push(rec);
+    }
+    let report = compute_coverage_report(&elf_bytes, records)?;
+    if let Some(ref out_path) = args.out_path {
+        let json = serde_json::to_string_pretty(&report).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_REPORT_IO",
+                format!("failed serializing coverage report: {e}"),
+            )
+        })?;
+        fs::write(out_path, format!("{json}\n")).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_REPORT_IO",
+                format!("failed writing coverage report {}: {e}", out_path.display()),
+            )
+        })?;
+    }
+    Ok(report)
+}
+
+fn validate_coverage_report_invariants(
+    report: &CoverageReport,
+    label: &str,
+) -> Result<(), PccElfError> {
+    if report.schema != PCC_COVERAGE_REPORT_SCHEMA {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_COVERAGE_REPORT",
+            format!(
+                "{label} coverage report has unsupported schema `{}` (expected `{PCC_COVERAGE_REPORT_SCHEMA}`)",
+                report.schema
+            ),
+        ));
+    }
+    let mut prev_end: Option<u64> = None;
+    let mut merged_sum = 0u64;
+    for r in &report.merged_verified_ranges {
+        if r.vaddr_start >= r.vaddr_end {
+            return Err(PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                format!("{label} merged_verified_ranges contains empty/inverted range"),
+            ));
+        }
+        if let Some(pe) = prev_end {
+            if r.vaddr_start < pe {
+                return Err(PccElfError::new(
+                    "E_PCC_INVALID_COVERAGE_REPORT",
+                    format!("{label} merged_verified_ranges is unsorted or overlapping"),
+                ));
+            }
+        }
+        prev_end = Some(r.vaddr_end);
+        merged_sum = merged_sum.checked_add(r.len()).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                format!("{label} merged_verified_ranges byte sum overflow"),
+            )
+        })?;
+    }
+    if merged_sum != report.verified_exec_bytes {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_COVERAGE_REPORT",
+            format!(
+                "{label} verified_exec_bytes ({}) disagrees with merged_verified_ranges sum ({merged_sum})",
+                report.verified_exec_bytes
+            ),
+        ));
+    }
+    let expected_unverified = report
+        .total_exec_bytes
+        .checked_sub(report.verified_exec_bytes)
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                format!(
+                    "{label} verified_exec_bytes ({}) exceeds total_exec_bytes ({})",
+                    report.verified_exec_bytes, report.total_exec_bytes
+                ),
+            )
+        })?;
+    if report.unverified_text_bytes != expected_unverified {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_COVERAGE_REPORT",
+            format!(
+                "{label} unverified_text_bytes ({}) != total_exec_bytes - verified_exec_bytes ({expected_unverified})",
+                report.unverified_text_bytes
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Evaluate the CI monotonicity gate: fail closed with `E_PCC_UNVERIFIED_BYTES_REGRESSION` if
+/// `current.unverified_text_bytes > baseline.unverified_text_bytes`.
+pub fn check_coverage_gate(
+    current: &CoverageReport,
+    baseline: &CoverageReport,
+) -> Result<CoverageGateReport, Box<CoverageGateFailure>> {
+    validate_coverage_report_invariants(baseline, "baseline").map_err(|error| {
+        Box::new(CoverageGateFailure {
+            error,
+            report: None,
+        })
+    })?;
+    validate_coverage_report_invariants(current, "current").map_err(|error| {
+        Box::new(CoverageGateFailure {
+            error,
+            report: None,
+        })
+    })?;
+
+    let old_u = baseline.unverified_text_bytes;
+    let new_u = current.unverified_text_bytes;
+    let delta_i128 = i128::from(new_u) - i128::from(old_u);
+    let delta_bytes = i64::try_from(delta_i128).map_err(|_| {
+        Box::new(CoverageGateFailure {
+            error: PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                "unverified_text_bytes delta overflows i64",
+            ),
+            report: None,
+        })
+    })?;
+
+    let added_verified_ranges =
+        diff_vaddr_ranges(&current.merged_verified_ranges, &baseline.merged_verified_ranges);
+    let removed_verified_ranges =
+        diff_vaddr_ranges(&baseline.merged_verified_ranges, &current.merged_verified_ranges);
+
+    if new_u > old_u {
+        let err = PccElfError::new(
+            "E_PCC_UNVERIFIED_BYTES_REGRESSION",
+            format!(
+                "absolute unverified_text_bytes regressed by +{delta_bytes} bytes ({old_u} -> {new_u})"
+            ),
+        );
+        let report = CoverageGateReport {
+            schema: PCC_COVERAGE_GATE_SCHEMA.to_string(),
+            status: "rejected".to_string(),
+            passed: false,
+            baseline_image_id: baseline.image_id.clone(),
+            current_image_id: current.image_id.clone(),
+            old_unverified_text_bytes: old_u,
+            new_unverified_text_bytes: new_u,
+            delta_bytes,
+            added_verified_ranges,
+            removed_verified_ranges,
+            error_code: Some(err.code.clone()),
+            error: Some(err.message.clone()),
+        };
+        return Err(Box::new(CoverageGateFailure {
+            error: err,
+            report: Some(report),
+        }));
+    }
+
+    Ok(CoverageGateReport {
+        schema: PCC_COVERAGE_GATE_SCHEMA.to_string(),
+        status: "ok".to_string(),
+        passed: true,
+        baseline_image_id: baseline.image_id.clone(),
+        current_image_id: current.image_id.clone(),
+        old_unverified_text_bytes: old_u,
+        new_unverified_text_bytes: new_u,
+        delta_bytes,
+        added_verified_ranges,
+        removed_verified_ranges,
+        error_code: None,
+        error: None,
+    })
+}
+
+/// CLI entrypoint for `noble-pcc check-coverage-gate`.
+pub fn run_check_coverage_gate(
+    current_path: &Path,
+    baseline_path: &Path,
+) -> Result<CoverageGateReport, Box<CoverageGateFailure>> {
+    let current_raw = fs::read_to_string(current_path).map_err(|e| {
+        Box::new(CoverageGateFailure {
+            error: PccElfError::new(
+                "E_PCC_REPORT_IO",
+                format!("failed reading current report {}: {e}", current_path.display()),
+            ),
+            report: None,
+        })
+    })?;
+    let baseline_raw = fs::read_to_string(baseline_path).map_err(|e| {
+        Box::new(CoverageGateFailure {
+            error: PccElfError::new(
+                "E_PCC_REPORT_IO",
+                format!("failed reading baseline report {}: {e}", baseline_path.display()),
+            ),
+            report: None,
+        })
+    })?;
+    let current: CoverageReport = serde_json::from_str(&current_raw).map_err(|e| {
+        Box::new(CoverageGateFailure {
+            error: PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                format!("invalid JSON in current coverage report: {e}"),
+            ),
+            report: None,
+        })
+    })?;
+    let baseline: CoverageReport = serde_json::from_str(&baseline_raw).map_err(|e| {
+        Box::new(CoverageGateFailure {
+            error: PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                format!("invalid JSON in baseline coverage report: {e}"),
+            ),
+            report: None,
+        })
+    })?;
+    check_coverage_gate(&current, &baseline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noble_ssa::pcc_ssa::bytes_to_hex;
+
+    struct SynthPhdr {
+        p_type: u32,
+        p_flags: u32,
+        p_offset: u64,
+        p_vaddr: u64,
+        p_filesz: u64,
+        p_memsz: u64,
+    }
+
+    /// Synthesize a minimal stripped (`e_shoff == 0`, zero section headers!) ELF64 `ET_DYN`
+    /// binary from explicit program headers and file payload bytes.
+    fn build_stripped_elf64(phdrs: &[SynthPhdr], payload_segments: &[(u64, &[u8])]) -> Vec<u8> {
+        let phoff = ELF64_EHDR_SIZE as u64;
+        let phentsize = 56u16;
+        let phnum = phdrs.len() as u16;
+        let min_len = (phoff as usize) + (phnum as usize) * (phentsize as usize);
+        let mut max_end = min_len;
+        for &(off, data) in payload_segments {
+            max_end = max_end.max((off as usize) + data.len());
+        }
+        let mut buf = vec![0u8; max_end];
+
+        // ELF64 header (e_shoff == 0, e_shnum == 0 -> stripped!)
+        buf[0..4].copy_from_slice(&ELF_MAGIC);
+        buf[4] = ELFCLASS64;
+        buf[5] = ELFDATA2LSB;
+        buf[6] = EV_CURRENT;
+        buf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..32].copy_from_slice(&0x1000u64.to_le_bytes()); // e_entry
+        buf[32..40].copy_from_slice(&phoff.to_le_bytes());
+        buf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
+        buf[54..56].copy_from_slice(&phentsize.to_le_bytes());
+        buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+
+        for (i, ph) in phdrs.iter().enumerate() {
+            let base = (phoff as usize) + i * (phentsize as usize);
+            buf[base..base + 4].copy_from_slice(&ph.p_type.to_le_bytes());
+            buf[base + 4..base + 8].copy_from_slice(&ph.p_flags.to_le_bytes());
+            buf[base + 8..base + 16].copy_from_slice(&ph.p_offset.to_le_bytes());
+            buf[base + 16..base + 24].copy_from_slice(&ph.p_vaddr.to_le_bytes());
+            buf[base + 24..base + 32].copy_from_slice(&ph.p_vaddr.to_le_bytes()); // p_paddr
+            buf[base + 32..base + 40].copy_from_slice(&ph.p_filesz.to_le_bytes());
+            buf[base + 40..base + 48].copy_from_slice(&ph.p_memsz.to_le_bytes());
+            buf[base + 48..base + 56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+        }
+
+        for &(off, data) in payload_segments {
+            let start = off as usize;
+            buf[start..start + data.len()].copy_from_slice(data);
+        }
+        buf
+    }
+
+    fn make_standard_exec_elf(exec_bytes: &[u8]) -> Vec<u8> {
+        let phdrs = [
+            SynthPhdr {
+                p_type: PT_LOAD,
+                p_flags: 4, // R
+                p_offset: 0,
+                p_vaddr: 0x0,
+                p_filesz: 0x200,
+                p_memsz: 0x200,
+            },
+            SynthPhdr {
+                p_type: PT_LOAD,
+                p_flags: 4 | PF_X, // R+X
+                p_offset: 0x1000,
+                p_vaddr: 0x1000,
+                p_filesz: exec_bytes.len() as u64,
+                p_memsz: exec_bytes.len() as u64,
+            },
+            SynthPhdr {
+                p_type: PT_GNU_STACK,
+                p_flags: 4 | PF_W, // RW non-exec stack
+                p_offset: 0,
+                p_vaddr: 0,
+                p_filesz: 0,
+                p_memsz: 0,
+            },
+        ];
+        build_stripped_elf64(&phdrs, &[(0x1000, exec_bytes)])
+    }
+
+    #[test]
+    fn image_id_is_invariant_to_non_alloc_trailer_and_sensitive_to_pt_load_bytes() {
+        let exec = vec![0x90u8; 128];
+        let elf = make_standard_exec_elf(&exec);
+        let lv1 = parse_elf64_loader_view(&elf).expect("parse stripped elf");
+        assert_eq!(lv1.total_exec_bytes, 128);
+
+        // Append arbitrary non-alloc trailer bytes (simulating debug/proof trailer outside PT_LOAD)
+        let mut elf_with_trailer = elf.clone();
+        elf_with_trailer.extend_from_slice(b"NON_ALLOC_TRAILER_BYTES_SHOULD_NOT_CHANGE_IMAGE_ID");
+        let lv2 = parse_elf64_loader_view(&elf_with_trailer).expect("parse with trailer");
+        assert_eq!(
+            lv1.image_id, lv2.image_id,
+            "appending a non-alloc trailer outside PT_LOAD must NOT change image_id"
+        );
+
+        // When PT_LOAD does not map file offset 0 (e.g. PVH kernel), mutating unconsumed
+        // section-header fields (e_shoff/e_shnum) + appending a trailer also leaves image_id invariant.
+        let pvh_phdrs = [SynthPhdr {
+            p_type: PT_LOAD,
+            p_flags: 4 | PF_X,
+            p_offset: 0x1000,
+            p_vaddr: 0x100000,
+            p_filesz: exec.len() as u64,
+            p_memsz: exec.len() as u64,
+        }];
+        let pvh_elf = build_stripped_elf64(&pvh_phdrs, &[(0x1000, &exec)]);
+        let pvh1 = parse_elf64_loader_view(&pvh_elf).expect("parse pvh elf");
+        let mut pvh_mut = pvh_elf.clone();
+        pvh_mut[40..48].copy_from_slice(&0xdead_beefu64.to_le_bytes()); // e_shoff
+        pvh_mut[60..62].copy_from_slice(&7u16.to_le_bytes()); // e_shnum
+        pvh_mut.extend_from_slice(b"NON_ALLOC_TRAILER");
+        let pvh2 = parse_elf64_loader_view(&pvh_mut).expect("parse pvh with trailer");
+        assert_eq!(
+            pvh1.image_id, pvh2.image_id,
+            "mutating section-header fields and appending non-alloc trailer must NOT change image_id"
+        );
+
+        // Flip 1 byte inside PT_LOAD executable segment -> image_id MUST change!
+        let mut elf_tampered = elf.clone();
+        elf_tampered[0x1000 + 17] ^= 0x01;
+        let lv3 = parse_elf64_loader_view(&elf_tampered).expect("parse tampered");
+        assert_ne!(
+            lv1.image_id, lv3.image_id,
+            "flipping 1 byte inside PT_LOAD must change image_id"
+        );
+    }
+
+    #[test]
+    fn overlapping_pt_load_segments_rejected_fail_closed() {
+        let exec = vec![0xc3u8; 64];
+        let phdrs = [
+            SynthPhdr {
+                p_type: PT_LOAD,
+                p_flags: 4 | PF_X,
+                p_offset: 0x1000,
+                p_vaddr: 0x1000,
+                p_filesz: 64,
+                p_memsz: 64,
+            },
+            SynthPhdr {
+                p_type: PT_LOAD,
+                p_flags: 4, // Overlaps [0x1020, 0x1060) with segment 0 [0x1000, 0x1040)
+                p_offset: 0x1020,
+                p_vaddr: 0x1020,
+                p_filesz: 32,
+                p_memsz: 64,
+            },
+        ];
+        let elf = build_stripped_elf64(&phdrs, &[(0x1000, &exec)]);
+        let err = parse_elf64_loader_view(&elf).expect_err("must reject overlapping PT_LOAD");
+        assert_eq!(err.code, "E_PCC_OVERLAPPING_PT_LOAD");
+
+        let err2 = compute_coverage_report(&elf, Vec::new())
+            .expect_err("coverage report must reject overlapping PT_LOAD");
+        assert_eq!(err2.code, "E_PCC_OVERLAPPING_PT_LOAD");
+    }
+
+    #[test]
+    fn aliased_and_overlapping_verified_ranges_compute_exact_union_never_double_subtracted() {
+        // 100 bytes of PF_X: [0x1000, 0x1064)
+        // Imagine 3 overlapping/aliased verified records inside [0x1000, 0x1064):
+        //   fn_a:       [0x1000, 0x1040) (64 bytes)
+        //   fn_a_alias: [0x1000, 0x1040) (exact alias, 64 bytes — naive sum = 128 > 100!)
+        //   fn_b_inner: [0x1020, 0x1050) (48 bytes overlapping fn_a by 32 bytes)
+        //   fn_c_adj:   [0x1050, 0x1058) (8 bytes adjacent to fn_b_inner)
+        // Exact deduplicated union = [0x1000, 0x1058) = 88 bytes!
+        // Remaining 12 bytes [0x1058, 0x1064) = padding -> unverified_text_bytes = 12!
+        let mut exec = vec![0x90u8; 100];
+        for (i, b) in exec.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(1);
+        }
+        let elf = make_standard_exec_elf(&exec);
+
+        let mk_rec = |name: &str, start: u64, end: u64| VerifiedFunctionRecord {
+            fn_name: name.to_string(),
+            vaddr_start: start,
+            vaddr_end: end,
+            code_blake3: blake3::hash(&exec[(start - 0x1000) as usize..(end - 0x1000) as usize])
+                .to_hex()
+                .to_string(),
+            ssa_blake3: "aa".repeat(32),
+            contract_hash: "bb".repeat(32),
+            stack_bound: Some(16),
+            step_bound: Some(42),
+            callee_hashes: vec!["cc".repeat(32)],
+        };
+
+        let report = compute_coverage_report(
+            &elf,
+            vec![
+                mk_rec("fn_c_adj", 0x1050, 0x1058),
+                mk_rec("fn_a_alias", 0x1000, 0x1040),
+                mk_rec("fn_b_inner", 0x1020, 0x1050),
+                mk_rec("fn_a", 0x1000, 0x1040),
+            ],
+        )
+        .expect("exact union report");
+
+        assert_eq!(report.total_exec_bytes, 100);
+        assert_eq!(report.verified_exec_bytes, 88);
+        assert_eq!(report.unverified_text_bytes, 12);
+        assert_eq!(
+            report.merged_verified_ranges,
+            vec![VaddrRange {
+                vaddr_start: 0x1000,
+                vaddr_end: 0x1058,
+            }]
+        );
+        // Verified functions are canonically sorted by (vaddr_start, vaddr_end, ...).
+        assert_eq!(report.verified_functions.len(), 4);
+        assert_eq!(report.verified_functions[0].fn_name, "fn_a");
+        assert_eq!(report.verified_functions[1].fn_name, "fn_a_alias");
+        assert_eq!(report.verified_functions[2].fn_name, "fn_b_inner");
+        assert_eq!(report.verified_functions[3].fn_name, "fn_c_adj");
+    }
+
+    #[test]
+    fn coverage_gate_rejects_one_byte_unverified_regression_and_reports_exact_delta() {
+        let exec = vec![0x90u8; 100];
+        let elf = make_standard_exec_elf(&exec);
+
+        let rec_baseline = VerifiedFunctionRecord {
+            fn_name: "f".to_string(),
+            vaddr_start: 0x1000,
+            vaddr_end: 0x1040, // 64 verified, 36 unverified
+            code_blake3: blake3::hash(&exec[0..64]).to_hex().to_string(),
+            ssa_blake3: "11".repeat(32),
+            contract_hash: "22".repeat(32),
+            stack_bound: Some(24),
+            step_bound: None,
+            callee_hashes: Vec::new(),
+        };
+        let baseline = compute_coverage_report(&elf, vec![rec_baseline]).expect("baseline");
+        assert_eq!(baseline.unverified_text_bytes, 36);
+
+        // Regression by exactly 1 byte: 63 verified -> 37 unverified (+1 byte)!
+        let rec_regressed = VerifiedFunctionRecord {
+            fn_name: "f".to_string(),
+            vaddr_start: 0x1000,
+            vaddr_end: 0x103f, // 63 verified, 37 unverified
+            code_blake3: blake3::hash(&exec[0..63]).to_hex().to_string(),
+            ssa_blake3: "11".repeat(32),
+            contract_hash: "22".repeat(32),
+            stack_bound: Some(24),
+            step_bound: None,
+            callee_hashes: Vec::new(),
+        };
+        let current_regressed =
+            compute_coverage_report(&elf, vec![rec_regressed]).expect("current regressed");
+        assert_eq!(current_regressed.unverified_text_bytes, 37);
+
+        let fail = check_coverage_gate(&current_regressed, &baseline)
+            .expect_err("must fail closed on +1 byte unverified regression");
+        assert_eq!(fail.error.code, "E_PCC_UNVERIFIED_BYTES_REGRESSION");
+        let gate_rep = fail.report.expect("failure carries exact delta report");
+        assert!(!gate_rep.passed);
+        assert_eq!(gate_rep.old_unverified_text_bytes, 36);
+        assert_eq!(gate_rep.new_unverified_text_bytes, 37);
+        assert_eq!(gate_rep.delta_bytes, 1);
+        assert_eq!(
+            gate_rep.removed_verified_ranges,
+            vec![VaddrRange {
+                vaddr_start: 0x103f,
+                vaddr_end: 0x1040,
+            }]
+        );
+        assert!(gate_rep.added_verified_ranges.is_empty());
+
+        // Improvement by 16 bytes: 80 verified -> 20 unverified (-16 bytes) -> PASS!
+        let rec_improved = VerifiedFunctionRecord {
+            fn_name: "f".to_string(),
+            vaddr_start: 0x1000,
+            vaddr_end: 0x1050, // 80 verified, 20 unverified
+            code_blake3: blake3::hash(&exec[0..80]).to_hex().to_string(),
+            ssa_blake3: "11".repeat(32),
+            contract_hash: "22".repeat(32),
+            stack_bound: Some(24),
+            step_bound: None,
+            callee_hashes: Vec::new(),
+        };
+        let current_improved =
+            compute_coverage_report(&elf, vec![rec_improved]).expect("current improved");
+        let pass = check_coverage_gate(&current_improved, &baseline).expect("improvement passes");
+        assert!(pass.passed);
+        assert_eq!(pass.old_unverified_text_bytes, 36);
+        assert_eq!(pass.new_unverified_text_bytes, 20);
+        assert_eq!(pass.delta_bytes, -16);
+        assert_eq!(
+            pass.added_verified_ranges,
+            vec![VaddrRange {
+                vaddr_start: 0x1040,
+                vaddr_end: 0x1050,
+            }]
+        );
+        assert!(pass.removed_verified_ranges.is_empty());
+    }
+
+    #[test]
+    fn receipt_ingestion_rejects_unsigned_producer_manifests_and_binds_linked_receipt() {
+        let mut exec = vec![0x90u8; 96];
+        let fn_bytes = [0x48u8, 0x89, 0xf8, 0xc3, 0x90, 0x90, 0x90, 0x90];
+        exec[16..24].copy_from_slice(&fn_bytes);
+        let elf = make_standard_exec_elf(&exec);
+        let lv = parse_elf64_loader_view(&elf).expect("loader view");
+
+        // Unsigned producer witness manifest MUST be rejected fail-closed!
+        let producer_witness = r#"{
+            "schema": "noble-linked-call-witness/v1",
+            "fn_name": "untrusted",
+            "caller_len": 8,
+            "linked_text_len": 8,
+            "frame_bytes": 16,
+            "static_stack_bound_bytes": 24,
+            "callees": []
+        }"#;
+        let err = extract_verified_record_from_receipt_json(&elf, &lv, producer_witness)
+            .expect_err("must reject unsigned producer manifest");
+        assert_eq!(err.code, "E_PCC_UNVERIFIED_RECEIPT");
+
+        // Authentic VerifyLinkedPccReceipt JSON binds cleanly to [0x1010, 0x1018).
+        let raw_hash = blake3::hash(&fn_bytes).to_hex().to_string();
+        let dom_hash = hash_pcc_text_bytes(&fn_bytes);
+        let receipt = VerifyLinkedPccReceipt {
+            schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "consumer-owned".to_string(),
+            fn_name: "id_fn".to_string(),
+            depth: 2,
+            ssa_blake3: "aa".repeat(32),
+            stmt_blake3: "bb".repeat(32),
+            semantics_blake3: "cc".repeat(32),
+            caller_len: 8,
+            linked_text_len: 8,
+            frame_bytes: 16,
+            static_stack_bound_bytes: 24,
+            linked_text_blake3: dom_hash,
+            raw_linked_text_blake3: raw_hash.clone(),
+            verified_linked_text_hex: bytes_to_hex(&fn_bytes),
+            vaddr_start: Some(0x1010),
+            vaddr_end: Some(0x1018),
+            static_step_bound: Some(14),
+            callees: Vec::new(),
+            lean_binary_sha256: "dd".repeat(32),
+            lean_ms: 10,
+            axioms: vec!["propext".to_string()],
+            independent_kernel_recheck: None,
+            registered_in_store: false,
+            registered_lean_module: None,
+        };
+        let receipt_json = serde_json::to_string(&receipt).expect("serialize receipt");
+        let rec = extract_verified_record_from_receipt_json(&elf, &lv, &receipt_json)
+            .expect("bind linked receipt");
+        assert_eq!(rec.vaddr_start, 0x1010);
+        assert_eq!(rec.vaddr_end, 0x1018);
+        assert_eq!(rec.code_blake3, raw_hash);
+        assert_eq!(rec.stack_bound, Some(24));
+        assert_eq!(rec.step_bound, Some(14));
+
+        let report = compute_coverage_report(&elf, vec![rec]).expect("coverage report");
+        assert_eq!(report.total_exec_bytes, 96);
+        assert_eq!(report.verified_exec_bytes, 8);
+        assert_eq!(report.unverified_text_bytes, 88);
+    }
+}

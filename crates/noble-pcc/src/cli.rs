@@ -19,6 +19,7 @@ use crate::pcc_mem::{
     ProveMemBtvArgs, VerifyMemPccArgs, DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS, DEFAULT_MEM_FUEL,
     DEFAULT_MEM_LEAN_TIMEOUT_MS, DEFAULT_MEM_UNROLL,
 };
+use crate::pcc_report::{run_check_coverage_gate, run_coverage_report, CoverageReportArgs};
 use crate::refinement_store::{
     parse_u64_dec_or_hex, resolve_and_check_call, run_propagate_hash, run_register_refinement,
     run_resolve_pinned, ProofScope, PropagateHashArgs, RegisterRefinementArgs,
@@ -28,6 +29,26 @@ use crate::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations
 
 pub fn cli_arg_val(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+pub fn cli_arg_vals(args: &[String], flag: &str) -> Result<Vec<String>, String> {
+    let mut vals = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == flag {
+            let Some(next) = args.get(i + 1) else {
+                return Err(format!("{flag} requires a value"));
+            };
+            if next.trim().is_empty() || next.starts_with("--") {
+                return Err(format!("{flag} requires a non-flag value, got `{next}`"));
+            }
+            vals.push(next.clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(vals)
 }
 
 pub fn cli_has_flag(args: &[String], flag: &str) -> bool {
@@ -1050,6 +1071,118 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
                         }))
                         .unwrap_or_default()
                     );
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
+        "coverage-report" => {
+            let elf_path = match cli_arg_val(rest, "--elf") {
+                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+                _ => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","error_code":"E_USAGE","error":"coverage-report requires --elf <PATH.elf> [--receipt <RECEIPT.json>]... [--out <REPORT.json>]"})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let receipt_paths = match cli_arg_vals(rest, "--receipt") {
+                Ok(v) => v.into_iter().map(PathBuf::from).collect(),
+                Err(msg) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","error_code":"E_USAGE","error":msg})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let out_path = cli_arg_val(rest, "--out").map(PathBuf::from);
+            if cli_has_flag(rest, "--out")
+                && out_path
+                    .as_deref()
+                    .and_then(|p| p.to_str())
+                    .is_none_or(|v| v.trim().is_empty() || v.starts_with("--"))
+            {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","error_code":"E_USAGE","error":"coverage-report --out requires <REPORT.json>"})
+                );
+                std::process::exit(2);
+            }
+            let cargs = CoverageReportArgs {
+                elf_path,
+                receipt_paths,
+                out_path,
+            };
+            match run_coverage_report(&cargs) {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "rejected",
+                            "error_code": err.code,
+                            "error": err.message,
+                        }))
+                        .unwrap_or_default()
+                    );
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
+        "check-coverage-gate" => {
+            let current_path = match cli_arg_val(rest, "--current") {
+                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+                _ => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","passed":false,"error_code":"E_USAGE","error":"check-coverage-gate requires --current <REPORT.json> --baseline <BASELINE.json>"})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let baseline_path = match cli_arg_val(rest, "--baseline") {
+                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+                _ => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","passed":false,"error_code":"E_USAGE","error":"check-coverage-gate requires --baseline <BASELINE.json>"})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            match run_check_coverage_gate(&current_path, &baseline_path) {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                }
+                Err(fail) => {
+                    if let Some(ref gate_report) = fail.report {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(gate_report).unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "rejected",
+                                "passed": false,
+                                "error_code": fail.error.code,
+                                "error": fail.error.message,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    }
                     std::process::exit(1);
                 }
             }
