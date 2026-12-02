@@ -54,8 +54,73 @@ pub const DEFAULT_RESP_INDEX_FN: &str = "resp_index_lf";
 pub const DEFAULT_FNV1A_FN: &str = "fnv1a_hash_u8";
 pub const DEFAULT_BYTES_EQ_FN: &str = "noble_bytes_eq_avx512";
 pub const DEFAULT_CKSUM_FN: &str = "rfc1071_cksum_u8";
+pub const DEFAULT_VIRTIO_CONSUME_FN: &str = "virtio_rx_consume_validate";
+pub const DEFAULT_VIRTIO_RECYCLE_FN: &str = "virtio_rx_recycle_avail";
 pub const DEFAULT_GUEST_IP: [u8; 4] = [10, 0, 2, 15];
 pub const DEFAULT_GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
+
+/// Exact standalone PIC x86_64 machine bytes proved in
+/// `verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean` (`virtio_rx_consume_validate_sound`, 119 B).
+pub const CANONICAL_VIRTIO_RX_CONSUME_BYTES: [u8; 119] = [
+    0x0f, 0xb7, 0x47, 0x02,
+    0x44, 0x0f, 0xb7, 0x02,
+    0x44, 0x39, 0xc0,
+    0x74, 0x4f,
+    0x0f, 0xae, 0xe8,
+    0x45, 0x89, 0xc1,
+    0x41, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00,
+    0x46, 0x8b, 0x54, 0xcf, 0x04,
+    0x46, 0x8b, 0x5c, 0xcf, 0x08,
+    0x41, 0x81, 0xfa, 0x00, 0x01, 0x00, 0x00,
+    0x73, 0x32,
+    0x42, 0x0f, 0xb6, 0x04, 0x16,
+    0x83, 0xf8, 0x01,
+    0x75, 0x30,
+    0x49, 0x39, 0xcb,
+    0x7f, 0x33,
+    0x42, 0xc6, 0x04, 0x16, 0x00,
+    0x41, 0xff, 0xc0,
+    0x41, 0x81, 0xe0, 0xff, 0xff, 0x00, 0x00,
+    0x4c, 0x89, 0x02,
+    0x4c, 0x89, 0x52, 0x08,
+    0x4c, 0x89, 0x5a, 0x10,
+    0xb8, 0x01, 0x00, 0x00, 0x00,
+    0xc3,
+    0x31, 0xc0,
+    0xc3,
+    0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff,
+    0xc3,
+    0x48, 0xc7, 0xc0, 0xfe, 0xff, 0xff, 0xff,
+    0xc3,
+    0x48, 0xc7, 0xc0, 0xfd, 0xff, 0xff, 0xff,
+    0xc3,
+];
+
+/// Exact standalone PIC x86_64 machine bytes proved in
+/// `verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean` (`virtio_rx_recycle_avail_sound`, 84 B).
+pub const CANONICAL_VIRTIO_RX_RECYCLE_BYTES: [u8; 84] = [
+    0x48, 0x81, 0xf9, 0x00, 0x01, 0x00, 0x00,
+    0x73, 0x3b,
+    0x0f, 0xb6, 0x04, 0x0e,
+    0x85, 0xc0,
+    0x75, 0x3b,
+    0xc6, 0x04, 0x0e, 0x01,
+    0x44, 0x0f, 0xb7, 0x02,
+    0x45, 0x89, 0xc1,
+    0x41, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00,
+    0x66, 0x42, 0x89, 0x4c, 0x4f, 0x04,
+    0x0f, 0xae, 0xf8,
+    0x41, 0xff, 0xc0,
+    0x41, 0x81, 0xe0, 0xff, 0xff, 0x00, 0x00,
+    0x66, 0x44, 0x89, 0x47, 0x02,
+    0x4c, 0x89, 0x02,
+    0xb8, 0x01, 0x00, 0x00, 0x00,
+    0xc3,
+    0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff,
+    0xc3,
+    0x48, 0xc7, 0xc0, 0xfe, 0xff, 0xff, 0xff,
+    0xc3,
+];
 
 pub fn parse_ipv4_octets(raw: &str) -> Result<[u8; 4], PccElfError> {
     let parts: Vec<&str> = raw.trim().split('.').collect();
@@ -85,6 +150,7 @@ pub const UNIKERNEL_MAX_ELF_BYTES: usize = 65_536;
 pub const UNIKERNEL_RESP_MAX_ELF_BYTES: usize = 81_920;
 pub const UNIKERNEL_VERIFIED_SLOT_BYTES: usize = 2_048;
 pub const UNIKERNEL_VERIFIED_4SLOT_BYTES: usize = 1_024;
+pub const UNIKERNEL_VERIFIED_6SLOT_BYTES: usize = 512;
 pub const UNIKERNEL_VERIFIED_PAGE_BYTES: usize = 4_096;
 pub const XEN_ELFNOTE_PHYS32_ENTRY: u32 = 18;
 pub const XEN_NOTE_OWNER: &[u8] = b"Xen\0";
@@ -114,6 +180,9 @@ pub enum UnikernelDiagnosticMode {
     TamperFnv1a,
     TamperBytesEq,
     TamperCksum,
+    StubVirtioConsume,
+    TamperVirtioConsume,
+    TamperVirtioRecycle,
 }
 
 impl UnikernelDiagnosticMode {
@@ -128,10 +197,13 @@ impl UnikernelDiagnosticMode {
             "tamper-fnv1a" => Ok(Self::TamperFnv1a),
             "tamper-bytes-eq" => Ok(Self::TamperBytesEq),
             "tamper-cksum" => Ok(Self::TamperCksum),
+            "stub-virtio-consume" => Ok(Self::StubVirtioConsume),
+            "tamper-virtio-consume" => Ok(Self::TamperVirtioConsume),
+            "tamper-virtio-recycle" => Ok(Self::TamperVirtioRecycle),
             other => Err(PccElfError::new(
                 "E_UNIKERNEL_USAGE",
                 format!(
-                    "unsupported --diagnostic-mode `{other}` (expected normal|wx-write-fault|guard-read-fault|tamper-rx-hash|stub-indexer|stub-cksum|tamper-fnv1a|tamper-bytes-eq|tamper-cksum)"
+                    "unsupported --diagnostic-mode `{other}` (expected normal|wx-write-fault|guard-read-fault|tamper-rx-hash|stub-indexer|stub-cksum|tamper-fnv1a|tamper-bytes-eq|tamper-cksum|stub-virtio-consume|tamper-virtio-consume|tamper-virtio-recycle)"
                 ),
             )),
         }
@@ -148,6 +220,9 @@ impl UnikernelDiagnosticMode {
             Self::TamperFnv1a => 6,
             Self::TamperBytesEq => 7,
             Self::TamperCksum => 8,
+            Self::StubVirtioConsume => 9,
+            Self::TamperVirtioConsume => 10,
+            Self::TamperVirtioRecycle => 11,
         }
     }
 
@@ -162,6 +237,9 @@ impl UnikernelDiagnosticMode {
             Self::TamperFnv1a => "tamper-fnv1a",
             Self::TamperBytesEq => "tamper-bytes-eq",
             Self::TamperCksum => "tamper-cksum",
+            Self::StubVirtioConsume => "stub-virtio-consume",
+            Self::TamperVirtioConsume => "tamper-virtio-consume",
+            Self::TamperVirtioRecycle => "tamper-virtio-recycle",
         }
     }
 
@@ -171,6 +249,8 @@ impl UnikernelDiagnosticMode {
             Self::TamperFnv1a => Some(1),
             Self::TamperBytesEq => Some(2),
             Self::TamperCksum => Some(3),
+            Self::TamperVirtioConsume => Some(4),
+            Self::TamperVirtioRecycle => Some(5),
             _ => None,
         }
     }
@@ -238,6 +318,12 @@ pub struct BuildUnikernelArgs {
     pub cksum_pcc_path: Option<PathBuf>,
     pub cksum_expected_blake3: Option<String>,
     pub cksum_fn_name: String,
+    pub virtio_consume_pcc_path: Option<PathBuf>,
+    pub virtio_consume_expected_blake3: Option<String>,
+    pub virtio_consume_fn_name: String,
+    pub virtio_recycle_pcc_path: Option<PathBuf>,
+    pub virtio_recycle_expected_blake3: Option<String>,
+    pub virtio_recycle_fn_name: String,
     pub guest_ip: [u8; 4],
     pub gateway_ip: [u8; 4],
     pub output_path: PathBuf,
@@ -290,6 +376,8 @@ pub struct UnikernelElfAudit {
     pub verified_k5_exact_match: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_4slot_exact_match: Option<[bool; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_6slot_exact_match: Option<[bool; 6]>,
     pub pt_load_segments: Vec<UnikernelSegmentInfo>,
 }
 
@@ -345,6 +433,18 @@ pub struct BuildUnikernelReceipt {
     pub cksum_text_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cksum_text_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtio_consume_fn_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtio_consume_text_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtio_consume_text_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtio_recycle_fn_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtio_recycle_text_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtio_recycle_text_blake3: Option<String>,
     pub elf_audit: UnikernelElfAudit,
 }
 
@@ -707,6 +807,7 @@ pub fn validate_pvh_unikernel_elf_with_limit(
         expected_k1,
         expected_k5,
         None,
+        None,
         diagnostic_mode,
         max_elf_bytes,
     )
@@ -723,6 +824,24 @@ fn validate_pvh_unikernel_elf_4slot(
         None,
         None,
         Some(expected_4slots),
+        None,
+        diagnostic_mode,
+        max_elf_bytes,
+    )
+}
+
+fn validate_pvh_unikernel_elf_6slot(
+    elf_bytes: &[u8],
+    expected_6slots: [&[u8]; 6],
+    diagnostic_mode: UnikernelDiagnosticMode,
+    max_elf_bytes: usize,
+) -> Result<UnikernelElfAudit, PccElfError> {
+    validate_pvh_unikernel_elf_inner(
+        elf_bytes,
+        None,
+        None,
+        None,
+        Some(expected_6slots),
         diagnostic_mode,
         max_elf_bytes,
     )
@@ -733,6 +852,7 @@ fn validate_pvh_unikernel_elf_inner(
     expected_k1: Option<&[u8]>,
     expected_k5: Option<&[u8]>,
     expected_4slots: Option<[&[u8]; 4]>,
+    expected_6slots: Option<[&[u8]; 6]>,
     diagnostic_mode: UnikernelDiagnosticMode,
     max_elf_bytes: usize,
 ) -> Result<UnikernelElfAudit, PccElfError> {
@@ -949,6 +1069,7 @@ fn validate_pvh_unikernel_elf_inner(
     let mut verified_k1_exact_match = expected_k1.is_none();
     let mut verified_k5_exact_match = expected_k5.is_none();
     let mut verified_4slot_exact_match: Option<[bool; 4]> = expected_4slots.map(|_| [false; 4]);
+    let mut verified_6slot_exact_match: Option<[bool; 6]> = expected_6slots.map(|_| [false; 6]);
 
     if e_shoff > 0 && e_shentsize >= 64 && e_shnum > 0 && e_shstrndx < e_shnum {
         let shstr_hdr_off = e_shoff + e_shstrndx * e_shentsize;
@@ -1003,6 +1124,43 @@ fn validate_pvh_unikernel_elf_inner(
                                     ".text.noble_verified file slice out of bounds",
                                 )
                             })?;
+                        if let Some(slots) = expected_6slots {
+                            let tampered_slot = diagnostic_mode.tampered_slot_index();
+                            let mut matches = [false; 6];
+                            for (slot_idx, expected_bytes) in slots.iter().enumerate() {
+                                let base = slot_idx * UNIKERNEL_VERIFIED_6SLOT_BYTES;
+                                let slice = &sec_bytes[base..base + expected_bytes.len()];
+                                let ok = slice == *expected_bytes;
+                                matches[slot_idx] = ok;
+                                if tampered_slot == Some(slot_idx) {
+                                    if ok {
+                                        return Err(PccElfError::new(
+                                            "E_UNIKERNEL_BUILD_FAILED",
+                                            format!(
+                                                "tamper diagnostic mode failed to mutate 6-slot RX slot {slot_idx} byte"
+                                            ),
+                                        ));
+                                    }
+                                } else if !ok {
+                                    return Err(PccElfError::new(
+                                        "E_UNIKERNEL_TEXT_HASH_MISMATCH",
+                                        format!(
+                                            "emitted .text.noble_verified 6-slot slot {slot_idx} bytes do not match verified payload"
+                                        ),
+                                    ));
+                                }
+                            }
+                            let pad_start = 6 * UNIKERNEL_VERIFIED_6SLOT_BYTES;
+                            if sec_bytes[pad_start..].iter().any(|&b| b != 0xCC) {
+                                return Err(PccElfError::new(
+                                    "E_UNIKERNEL_INVALID_ELF",
+                                    "emitted .text.noble_verified trailing padding is not 0xCC INT3",
+                                ));
+                            }
+                            verified_6slot_exact_match = Some(matches);
+                            verified_k1_exact_match = matches[0];
+                            verified_k5_exact_match = matches[1];
+                        }
                         if let Some(slots) = expected_4slots {
                             let tampered_slot = diagnostic_mode.tampered_slot_index();
                             let mut matches = [false; 4];
@@ -1070,7 +1228,10 @@ fn validate_pvh_unikernel_elf_inner(
         }
     }
 
-    if (expected_k1.is_some() || expected_k5.is_some() || expected_4slots.is_some())
+    if (expected_k1.is_some()
+        || expected_k5.is_some()
+        || expected_4slots.is_some()
+        || expected_6slots.is_some())
         && verified_section_vaddr == 0
     {
         return Err(PccElfError::new(
@@ -1098,6 +1259,7 @@ fn validate_pvh_unikernel_elf_inner(
         verified_k1_exact_match,
         verified_k5_exact_match,
         verified_4slot_exact_match,
+        verified_6slot_exact_match,
         pt_load_segments,
     })
 }
@@ -1168,13 +1330,92 @@ struct FourKernelBundle<'a> {
     cksum: &'a VerifiedKernelPayload,
 }
 
+struct SixKernelBundle<'a> {
+    resp_index: &'a VerifiedKernelPayload,
+    fnv1a: &'a VerifiedKernelPayload,
+    bytes_eq: &'a VerifiedKernelPayload,
+    cksum: &'a VerifiedKernelPayload,
+    virtio_consume: &'a VerifiedKernelPayload,
+    virtio_recycle: &'a VerifiedKernelPayload,
+}
+
 fn generate_verified_payload_asm(
     k1: Option<&VerifiedKernelPayload>,
     k5: Option<&VerifiedKernelPayload>,
     resp_index: Option<&VerifiedKernelPayload>,
     four_kernels: Option<&FourKernelBundle<'_>>,
+    six_kernels: Option<&SixKernelBundle<'_>>,
     diagnostic_mode: UnikernelDiagnosticMode,
 ) -> String {
+    if let Some(sk) = six_kernels {
+        let mut ri_bytes = sk.resp_index.text_bytes.clone();
+        let mut fnv_bytes = sk.fnv1a.text_bytes.clone();
+        let mut eq_bytes = sk.bytes_eq.text_bytes.clone();
+        let mut ck_bytes = sk.cksum.text_bytes.clone();
+        let mut vc_bytes = sk.virtio_consume.text_bytes.clone();
+        let mut vr_bytes = sk.virtio_recycle.text_bytes.clone();
+        match diagnostic_mode.tampered_slot_index() {
+            Some(0) if !ri_bytes.is_empty() => ri_bytes[0] ^= 0x01,
+            Some(1) if !fnv_bytes.is_empty() => fnv_bytes[0] ^= 0x01,
+            Some(2) if !eq_bytes.is_empty() => eq_bytes[0] ^= 0x01,
+            Some(3) if !ck_bytes.is_empty() => ck_bytes[0] ^= 0x01,
+            Some(4) if !vc_bytes.is_empty() => vc_bytes[0] ^= 0x01,
+            Some(5) if !vr_bytes.is_empty() => vr_bytes[0] ^= 0x01,
+            _ => {}
+        }
+        let ri_asm = format_asm_byte_array(&ri_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
+        let fnv_asm = format_asm_byte_array(&fnv_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
+        let eq_asm = format_asm_byte_array(&eq_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
+        let ck_asm = format_asm_byte_array(&ck_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
+        let vc_asm = format_asm_byte_array(&vc_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
+        let vr_asm = format_asm_byte_array(&vr_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
+        let tail_pad = UNIKERNEL_VERIFIED_PAGE_BYTES - 6 * UNIKERNEL_VERIFIED_6SLOT_BYTES;
+        return format!(
+            r#".section .text.noble_verified, "ax", @progbits
+.p2align 12
+.globl noble_resp_index_verified_rx
+.type noble_resp_index_verified_rx, @function
+noble_resp_index_verified_rx:
+{ri_asm}
+.size noble_resp_index_verified_rx, {slot}
+
+.globl noble_fnv1a_verified_rx
+.type noble_fnv1a_verified_rx, @function
+noble_fnv1a_verified_rx:
+{fnv_asm}
+.size noble_fnv1a_verified_rx, {slot}
+
+.globl noble_bytes_eq_verified_rx
+.type noble_bytes_eq_verified_rx, @function
+noble_bytes_eq_verified_rx:
+{eq_asm}
+.size noble_bytes_eq_verified_rx, {slot}
+
+.globl noble_cksum_verified_rx
+.type noble_cksum_verified_rx, @function
+noble_cksum_verified_rx:
+{ck_asm}
+.size noble_cksum_verified_rx, {slot}
+
+.globl noble_virtio_consume_verified_rx
+.type noble_virtio_consume_verified_rx, @function
+noble_virtio_consume_verified_rx:
+{vc_asm}
+.size noble_virtio_consume_verified_rx, {slot}
+
+.globl noble_virtio_recycle_verified_rx
+.type noble_virtio_recycle_verified_rx, @function
+noble_virtio_recycle_verified_rx:
+{vr_asm}
+.size noble_virtio_recycle_verified_rx, {slot}
+
+  .fill {tail_pad}, 1, 0xcc
+"#,
+            slot = UNIKERNEL_VERIFIED_6SLOT_BYTES,
+            tail_pad = tail_pad,
+        );
+    }
+
     if let Some(fk) = four_kernels {
         let mut ri_bytes = fk.resp_index.text_bytes.clone();
         let mut fnv_bytes = fk.fnv1a.text_bytes.clone();
@@ -1286,6 +1527,7 @@ struct ConfigHeaderParams<'a> {
     k5: Option<&'a VerifiedKernelPayload>,
     resp_index: Option<&'a VerifiedKernelPayload>,
     four_kernels: Option<&'a FourKernelBundle<'a>>,
+    six_kernels: Option<&'a SixKernelBundle<'a>>,
     guest_ip: [u8; 4],
     gateway_ip: [u8; 4],
     mode: UnikernelMode,
@@ -1297,11 +1539,13 @@ fn generate_config_header(params: &ConfigHeaderParams<'_>) -> Result<String, Pcc
     let k5 = params.k5;
     let resp_index = params.resp_index;
     let four_kernels = params.four_kernels;
+    let six_kernels = params.six_kernels;
     let guest_ip = params.guest_ip;
     let gateway_ip = params.gateway_ip;
     let mode = params.mode;
     let diagnostic_mode = params.diagnostic_mode;
-    let has_4kernels = u32::from(four_kernels.is_some());
+    let has_6kernels = u32::from(six_kernels.is_some());
+    let has_4kernels = u32::from(four_kernels.is_some() || six_kernels.is_some());
     let k1_b3 = match k1 {
         Some(p) => hex_to_32_bytes(&p.text_blake3)?,
         None => [0u8; 32],
@@ -1310,7 +1554,19 @@ fn generate_config_header(params: &ConfigHeaderParams<'_>) -> Result<String, Pcc
         Some(p) => hex_to_32_bytes(&p.text_blake3)?,
         None => [0u8; 32],
     };
-    let active_ri = four_kernels.map(|fk| fk.resp_index).or(resp_index);
+    let active_ri = six_kernels
+        .map(|sk| sk.resp_index)
+        .or_else(|| four_kernels.map(|fk| fk.resp_index))
+        .or(resp_index);
+    let active_fnv = six_kernels
+        .map(|sk| sk.fnv1a)
+        .or_else(|| four_kernels.map(|fk| fk.fnv1a));
+    let active_eq = six_kernels
+        .map(|sk| sk.bytes_eq)
+        .or_else(|| four_kernels.map(|fk| fk.bytes_eq));
+    let active_ck = six_kernels
+        .map(|sk| sk.cksum)
+        .or_else(|| four_kernels.map(|fk| fk.cksum));
     let has_resp_index = u32::from(active_ri.is_some());
     let ri_len = active_ri.map_or(0usize, |r| r.text_bytes.len());
     let ri_fn = active_ri.map_or("", |r| r.fn_name.as_str());
@@ -1318,19 +1574,29 @@ fn generate_config_header(params: &ConfigHeaderParams<'_>) -> Result<String, Pcc
         Some(r) => hex_to_32_bytes(&r.text_blake3)?,
         None => [0u8; 32],
     };
-    let fnv_len = four_kernels.map_or(0usize, |fk| fk.fnv1a.text_bytes.len());
-    let eq_len = four_kernels.map_or(0usize, |fk| fk.bytes_eq.text_bytes.len());
-    let ck_len = four_kernels.map_or(0usize, |fk| fk.cksum.text_bytes.len());
-    let fnv_b3 = match four_kernels {
-        Some(fk) => hex_to_32_bytes(&fk.fnv1a.text_blake3)?,
+    let fnv_len = active_fnv.map_or(0usize, |p| p.text_bytes.len());
+    let eq_len = active_eq.map_or(0usize, |p| p.text_bytes.len());
+    let ck_len = active_ck.map_or(0usize, |p| p.text_bytes.len());
+    let vc_len = six_kernels.map_or(0usize, |sk| sk.virtio_consume.text_bytes.len());
+    let vr_len = six_kernels.map_or(0usize, |sk| sk.virtio_recycle.text_bytes.len());
+    let fnv_b3 = match active_fnv {
+        Some(p) => hex_to_32_bytes(&p.text_blake3)?,
         None => [0u8; 32],
     };
-    let eq_b3 = match four_kernels {
-        Some(fk) => hex_to_32_bytes(&fk.bytes_eq.text_blake3)?,
+    let eq_b3 = match active_eq {
+        Some(p) => hex_to_32_bytes(&p.text_blake3)?,
         None => [0u8; 32],
     };
-    let ck_b3 = match four_kernels {
-        Some(fk) => hex_to_32_bytes(&fk.cksum.text_blake3)?,
+    let ck_b3 = match active_ck {
+        Some(p) => hex_to_32_bytes(&p.text_blake3)?,
+        None => [0u8; 32],
+    };
+    let vc_b3 = match six_kernels {
+        Some(sk) => hex_to_32_bytes(&sk.virtio_consume.text_blake3)?,
+        None => [0u8; 32],
+    };
+    let vr_b3 = match six_kernels {
+        Some(sk) => hex_to_32_bytes(&sk.virtio_recycle.text_blake3)?,
         None => [0u8; 32],
     };
 
@@ -1344,50 +1610,63 @@ fn generate_config_header(params: &ConfigHeaderParams<'_>) -> Result<String, Pcc
 
 #include <stdint.h>
 
-#define NOBLE_MODE_SELFTEST         0u
-#define NOBLE_MODE_RESP_SERVER      1u
-#define NOBLE_UNIKERNEL_MODE        {mode_int}u
+#define NOBLE_MODE_SELFTEST              0u
+#define NOBLE_MODE_RESP_SERVER           1u
+#define NOBLE_UNIKERNEL_MODE             {mode_int}u
 
-#define NOBLE_DIAG_NORMAL           0u
-#define NOBLE_DIAG_WX_WRITE_FAULT   1u
-#define NOBLE_DIAG_GUARD_READ_FAULT 2u
-#define NOBLE_DIAG_TAMPER_RX_HASH   3u
-#define NOBLE_DIAG_STUB_INDEXER     4u
-#define NOBLE_DIAG_STUB_CKSUM       5u
-#define NOBLE_DIAG_TAMPER_FNV1A     6u
-#define NOBLE_DIAG_TAMPER_BYTES_EQ  7u
-#define NOBLE_DIAG_TAMPER_CKSUM     8u
+#define NOBLE_DIAG_NORMAL                0u
+#define NOBLE_DIAG_WX_WRITE_FAULT        1u
+#define NOBLE_DIAG_GUARD_READ_FAULT      2u
+#define NOBLE_DIAG_TAMPER_RX_HASH        3u
+#define NOBLE_DIAG_STUB_INDEXER          4u
+#define NOBLE_DIAG_STUB_CKSUM            5u
+#define NOBLE_DIAG_TAMPER_FNV1A          6u
+#define NOBLE_DIAG_TAMPER_BYTES_EQ       7u
+#define NOBLE_DIAG_TAMPER_CKSUM          8u
+#define NOBLE_DIAG_STUB_VIRTIO_CONSUME   9u
+#define NOBLE_DIAG_TAMPER_VIRTIO_CONSUME 10u
+#define NOBLE_DIAG_TAMPER_VIRTIO_RECYCLE 11u
 
-#define NOBLE_DIAGNOSTIC_MODE       {diag_mode}u
-#define NOBLE_HAS_RESP_INDEX        {has_resp_index}u
-#define NOBLE_HAS_4KERNELS          {has_4kernels}u
-#define NOBLE_GUEST_IP_BE           0x{guest_ip_be:08x}u
-#define NOBLE_GATEWAY_IP_BE         0x{gateway_ip_be:08x}u
-#define NOBLE_GUEST_IP_STR          "{guest_ip_str}"
+#define NOBLE_DIAGNOSTIC_MODE            {diag_mode}u
+#define NOBLE_HAS_RESP_INDEX             {has_resp_index}u
+#define NOBLE_HAS_4KERNELS               {has_4kernels}u
+#define NOBLE_HAS_6KERNELS               {has_6kernels}u
+#define NOBLE_GUEST_IP_BE                0x{guest_ip_be:08x}u
+#define NOBLE_GATEWAY_IP_BE              0x{gateway_ip_be:08x}u
+#define NOBLE_GUEST_IP_STR               "{guest_ip_str}"
 
-#define NOBLE_K1_TEXT_LEN           {k1_len}u
-#define NOBLE_K5_TEXT_LEN           {k5_len}u
-#define NOBLE_RESP_INDEX_TEXT_LEN   {ri_len}u
-#define NOBLE_FNV1A_TEXT_LEN        {fnv_len}u
-#define NOBLE_BYTES_EQ_TEXT_LEN     {eq_len}u
-#define NOBLE_CKSUM_TEXT_LEN        {ck_len}u
-#define NOBLE_K1_MAX_LEN            {k1_max}ULL
-#define NOBLE_K5_MAX_LEN            {k5_max}ULL
-#define NOBLE_K1_FN_NAME            "{k1_fn}"
-#define NOBLE_K5_FN_NAME            "{k5_fn}"
-#define NOBLE_RESP_INDEX_FN_NAME    "{ri_fn}"
+#define NOBLE_K1_TEXT_LEN                {k1_len}u
+#define NOBLE_K5_TEXT_LEN                {k5_len}u
+#define NOBLE_RESP_INDEX_TEXT_LEN        {ri_len}u
+#define NOBLE_FNV1A_TEXT_LEN             {fnv_len}u
+#define NOBLE_BYTES_EQ_TEXT_LEN          {eq_len}u
+#define NOBLE_CKSUM_TEXT_LEN             {ck_len}u
+#define NOBLE_VIRTIO_CONSUME_TEXT_LEN    {vc_len}u
+#define NOBLE_VIRTIO_RECYCLE_TEXT_LEN    {vr_len}u
+#define NOBLE_K1_MAX_LEN                 {k1_max}ULL
+#define NOBLE_K5_MAX_LEN                 {k5_max}ULL
+#define NOBLE_K1_FN_NAME                 "{k1_fn}"
+#define NOBLE_K5_FN_NAME                 "{k5_fn}"
+#define NOBLE_RESP_INDEX_FN_NAME         "{ri_fn}"
 
-#if NOBLE_HAS_4KERNELS
-static const uint8_t NOBLE_RESP_INDEX_EXPECTED_BLAKE3[32] = {{ {ri_b3_arr} }};
-static const uint8_t NOBLE_FNV1A_EXPECTED_BLAKE3[32]      = {{ {fnv_b3_arr} }};
-static const uint8_t NOBLE_BYTES_EQ_EXPECTED_BLAKE3[32]   = {{ {eq_b3_arr} }};
-static const uint8_t NOBLE_CKSUM_EXPECTED_BLAKE3[32]      = {{ {ck_b3_arr} }};
+#if NOBLE_HAS_6KERNELS
+static const uint8_t NOBLE_RESP_INDEX_EXPECTED_BLAKE3[32]     = {{ {ri_b3_arr} }};
+static const uint8_t NOBLE_FNV1A_EXPECTED_BLAKE3[32]          = {{ {fnv_b3_arr} }};
+static const uint8_t NOBLE_BYTES_EQ_EXPECTED_BLAKE3[32]       = {{ {eq_b3_arr} }};
+static const uint8_t NOBLE_CKSUM_EXPECTED_BLAKE3[32]          = {{ {ck_b3_arr} }};
+static const uint8_t NOBLE_VIRTIO_CONSUME_EXPECTED_BLAKE3[32] = {{ {vc_b3_arr} }};
+static const uint8_t NOBLE_VIRTIO_RECYCLE_EXPECTED_BLAKE3[32] = {{ {vr_b3_arr} }};
+#elif NOBLE_HAS_4KERNELS
+static const uint8_t NOBLE_RESP_INDEX_EXPECTED_BLAKE3[32]     = {{ {ri_b3_arr} }};
+static const uint8_t NOBLE_FNV1A_EXPECTED_BLAKE3[32]          = {{ {fnv_b3_arr} }};
+static const uint8_t NOBLE_BYTES_EQ_EXPECTED_BLAKE3[32]       = {{ {eq_b3_arr} }};
+static const uint8_t NOBLE_CKSUM_EXPECTED_BLAKE3[32]          = {{ {ck_b3_arr} }};
 #elif NOBLE_HAS_RESP_INDEX
-static const uint8_t NOBLE_K1_EXPECTED_BLAKE3[32]         = {{ {k1_b3_arr} }};
-static const uint8_t NOBLE_RESP_INDEX_EXPECTED_BLAKE3[32] = {{ {ri_b3_arr} }};
+static const uint8_t NOBLE_K1_EXPECTED_BLAKE3[32]             = {{ {k1_b3_arr} }};
+static const uint8_t NOBLE_RESP_INDEX_EXPECTED_BLAKE3[32]     = {{ {ri_b3_arr} }};
 #else
-static const uint8_t NOBLE_K1_EXPECTED_BLAKE3[32]         = {{ {k1_b3_arr} }};
-static const uint8_t NOBLE_K5_EXPECTED_BLAKE3[32]         = {{ {k5_b3_arr} }};
+static const uint8_t NOBLE_K1_EXPECTED_BLAKE3[32]             = {{ {k1_b3_arr} }};
+static const uint8_t NOBLE_K5_EXPECTED_BLAKE3[32]             = {{ {k5_b3_arr} }};
 #endif
 
 #endif
@@ -1396,6 +1675,7 @@ static const uint8_t NOBLE_K5_EXPECTED_BLAKE3[32]         = {{ {k5_b3_arr} }};
         diag_mode = diagnostic_mode.as_c_enum_int(),
         has_resp_index = has_resp_index,
         has_4kernels = has_4kernels,
+        has_6kernels = has_6kernels,
         guest_ip_be = guest_ip_be,
         gateway_ip_be = gateway_ip_be,
         guest_ip_str = guest_ip_str,
@@ -1405,6 +1685,8 @@ static const uint8_t NOBLE_K5_EXPECTED_BLAKE3[32]         = {{ {k5_b3_arr} }};
         fnv_len = fnv_len,
         eq_len = eq_len,
         ck_len = ck_len,
+        vc_len = vc_len,
+        vr_len = vr_len,
         k1_max = k1.map_or(4_611_686_018_427_387_903u64, |p| p.max_admissible_len),
         k5_max = k5.map_or(4_611_686_018_427_387_903u64, |p| p.max_admissible_len),
         k1_fn = k1.map_or("", |p| p.fn_name.as_str()),
@@ -1416,6 +1698,8 @@ static const uint8_t NOBLE_K5_EXPECTED_BLAKE3[32]         = {{ {k5_b3_arr} }};
         fnv_b3_arr = format_c_byte_array(&fnv_b3),
         eq_b3_arr = format_c_byte_array(&eq_b3),
         ck_b3_arr = format_c_byte_array(&ck_b3),
+        vc_b3_arr = format_c_byte_array(&vc_b3),
+        vr_b3_arr = format_c_byte_array(&vr_b3),
     ))
 }
 
@@ -1745,15 +2029,26 @@ extern uint8_t __data_start[];
 extern uint8_t __bss_start[];
 extern uint8_t __bss_end[];
 
-#if NOBLE_HAS_4KERNELS
+#if NOBLE_HAS_6KERNELS
+#define NOBLE_COLD_NOINLINE __attribute__((noinline))
+extern uint8_t noble_resp_index_verified_rx[];
+extern uint8_t noble_fnv1a_verified_rx[];
+extern uint8_t noble_bytes_eq_verified_rx[];
+extern uint8_t noble_cksum_verified_rx[];
+extern uint8_t noble_virtio_consume_verified_rx[];
+extern uint8_t noble_virtio_recycle_verified_rx[];
+#elif NOBLE_HAS_4KERNELS
+#define NOBLE_COLD_NOINLINE
 extern uint8_t noble_resp_index_verified_rx[];
 extern uint8_t noble_fnv1a_verified_rx[];
 extern uint8_t noble_bytes_eq_verified_rx[];
 extern uint8_t noble_cksum_verified_rx[];
 #elif NOBLE_HAS_RESP_INDEX
+#define NOBLE_COLD_NOINLINE
 extern uint8_t noble_resp_index_verified_rx[];
 extern uint8_t noble_k1_verified_rx[];
 #else
+#define NOBLE_COLD_NOINLINE
 extern uint8_t noble_k1_verified_rx[];
 extern uint8_t noble_k5_verified_rx[];
 #endif
@@ -1832,11 +2127,11 @@ static void com1_flush(void) {
   }
 }
 
-static void com1_puts(const char *s) {
+NOBLE_COLD_NOINLINE static void com1_puts(const char *s) {
   while (*s) com1_putc(*s++);
 }
 
-static void com1_put_u64(uint64_t v) {
+NOBLE_COLD_NOINLINE static void com1_put_u64(uint64_t v) {
   char buf[24];
   int n = 0;
   if (v == 0) {
@@ -1861,7 +2156,7 @@ static void com1_put_i64(int64_t v) {
 }
 #endif
 
-static void com1_put_hex64(uint64_t v) {
+NOBLE_COLD_NOINLINE static void com1_put_hex64(uint64_t v) {
   static const char HEX[] = "0123456789abcdef";
   com1_puts("0x");
   int started = 0;
@@ -1874,7 +2169,7 @@ static void com1_put_hex64(uint64_t v) {
   }
 }
 
-static void com1_put_hex_bytes(const uint8_t *b, size_t n) {
+NOBLE_COLD_NOINLINE static void com1_put_hex_bytes(const uint8_t *b, size_t n) {
   static const char HEX[] = "0123456789abcdef";
   for (size_t i = 0; i < n; i++) {
     com1_putc(HEX[(b[i] >> 4) & 0xFu]);
@@ -1883,7 +2178,7 @@ static void com1_put_hex_bytes(const uint8_t *b, size_t n) {
 }
 
 #if NOBLE_UNIKERNEL_MODE == NOBLE_MODE_RESP_SERVER
-static void com1_put_mac(const uint8_t mac[6]) {
+NOBLE_COLD_NOINLINE static void com1_put_mac(const uint8_t mac[6]) {
   static const char HEX[] = "0123456789abcdef";
   for (size_t i = 0; i < 6u; i++) {
     if (i > 0u) com1_putc(':');
@@ -2274,6 +2569,18 @@ static uint64_t stub_rfc1071_cksum_dead(
   return 0xDEADULL;
 }
 #endif
+
+#if NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_STUB_VIRTIO_CONSUME
+/* Live VirtIO RX ablation negative control: always returns 0 (empty) -> live RX MUST fail (0/13)! */
+static int64_t stub_virtio_rx_consume_empty(
+    const volatile void *used_ring,
+    uint8_t *owner_table,
+    uint64_t *state_out,
+    int64_t max_pkt_len) {
+  (void)used_ring; (void)owner_table; (void)state_out; (void)max_pkt_len;
+  return 0;
+}
+#endif
 #endif /* NOBLE_UNIKERNEL_MODE == NOBLE_MODE_RESP_SERVER */
 
 static void setup_strict_wx_4kb_pagetables(void) {
@@ -2378,7 +2685,7 @@ static inline void b3_store_le32(uint8_t *p, uint32_t v) {
   p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
-static void b3_g(uint32_t s[16], size_t a, size_t b, size_t c, size_t d, uint32_t mx, uint32_t my) {
+NOBLE_COLD_NOINLINE static void b3_g(uint32_t s[16], size_t a, size_t b, size_t c, size_t d, uint32_t mx, uint32_t my) {
   s[a] = s[a] + s[b] + mx;
   s[d] = b3_rotr32(s[d] ^ s[a], 16u);
   s[c] = s[c] + s[d];
@@ -2389,7 +2696,7 @@ static void b3_g(uint32_t s[16], size_t a, size_t b, size_t c, size_t d, uint32_
   s[b] = b3_rotr32(s[b] ^ s[c], 7u);
 }
 
-static void b3_compress(const uint32_t cv[8], const uint32_t block_words[16],
+NOBLE_COLD_NOINLINE static void b3_compress(const uint32_t cv[8], const uint32_t block_words[16],
                         uint64_t counter, uint32_t block_len, uint32_t flags, uint32_t out[16]) {
   uint32_t s[16];
   for (int i = 0; i < 8; i++) s[i] = cv[i];
@@ -2421,7 +2728,7 @@ static void b3_compress(const uint32_t cv[8], const uint32_t block_words[16],
   }
 }
 
-static void b3_chunk_cv(const uint8_t *chunk, size_t len, uint64_t chunk_counter,
+NOBLE_COLD_NOINLINE static void b3_chunk_cv(const uint8_t *chunk, size_t len, uint64_t chunk_counter,
                         int is_root, uint32_t out_cv[8]) {
   uint32_t cv[8];
   k_memcpy(cv, B3_IV, sizeof(cv));
@@ -2508,7 +2815,7 @@ static void noble_blake3_hash(const uint8_t *data, size_t len, uint8_t out32[32]
   }
 }
 
-static void noble_pcc_text_blake3(const uint8_t *rx_bytes, size_t len, uint8_t out32[32]) {
+NOBLE_COLD_NOINLINE static void noble_pcc_text_blake3(const uint8_t *rx_bytes, size_t len, uint8_t out32[32]) {
   static const char PCC_DOM[] = "noble-pcc-text/v1";
   const size_t dom_len = sizeof(PCC_DOM); /* includes trailing '\0' */
   uint8_t dom_buf[2048u + sizeof(PCC_DOM)];
@@ -2694,7 +3001,43 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
 #endif
 
   /* 4. Mandatory In-Guest BLAKE3 Verification of Hardware-RX .text.noble_verified Page */
-#if NOBLE_HAS_4KERNELS
+#if NOBLE_HAS_6KERNELS
+  typedef struct {
+    const uint8_t *rx_ptr;
+    size_t len;
+    const uint8_t *expected_b3;
+    const char *match_field;
+  } rx_slot_desc_t;
+  const rx_slot_desc_t rx_slots[6] = {
+    { noble_resp_index_verified_rx,     NOBLE_RESP_INDEX_TEXT_LEN,     NOBLE_RESP_INDEX_EXPECTED_BLAKE3,     "resp_index_hash_match"     },
+    { noble_fnv1a_verified_rx,          NOBLE_FNV1A_TEXT_LEN,          NOBLE_FNV1A_EXPECTED_BLAKE3,          "fnv1a_hash_match"          },
+    { noble_bytes_eq_verified_rx,       NOBLE_BYTES_EQ_TEXT_LEN,       NOBLE_BYTES_EQ_EXPECTED_BLAKE3,       "bytes_eq_hash_match"       },
+    { noble_cksum_verified_rx,          NOBLE_CKSUM_TEXT_LEN,          NOBLE_CKSUM_EXPECTED_BLAKE3,          "cksum_hash_match"          },
+    { noble_virtio_consume_verified_rx, NOBLE_VIRTIO_CONSUME_TEXT_LEN, NOBLE_VIRTIO_CONSUME_EXPECTED_BLAKE3, "virtio_consume_hash_match" },
+    { noble_virtio_recycle_verified_rx, NOBLE_VIRTIO_RECYCLE_TEXT_LEN, NOBLE_VIRTIO_RECYCLE_EXPECTED_BLAKE3, "virtio_recycle_hash_match" },
+  };
+  uint8_t actual_rx_b3[6][32];
+  int rx_b3_ok[6];
+  int all_6_ok = 1;
+  for (size_t si = 0u; si < 6u; si++) {
+    noble_pcc_text_blake3(rx_slots[si].rx_ptr, rx_slots[si].len, actual_rx_b3[si]);
+    rx_b3_ok[si] = b3_ct_equal(actual_rx_b3[si], rx_slots[si].expected_b3);
+    if (!rx_b3_ok[si]) all_6_ok = 0;
+  }
+  if (!all_6_ok) {
+    com1_puts("\n{\"event\":\"IN_GUEST_RX_HASH_MISMATCH\"");
+    for (size_t si = 0u; si < 6u; si++) {
+      com1_puts(",\"");
+      com1_puts(rx_slots[si].match_field);
+      com1_puts("\":");
+      com1_puts(rx_b3_ok[si] ? "true" : "false");
+    }
+    com1_puts(",\"executed_verified_kernels\":");
+    com1_put_u64(g_executed_verified_kernels);
+    com1_puts("}\n");
+    vm_poweroff();
+  }
+#elif NOBLE_HAS_4KERNELS
   uint8_t actual_ri_b3[32];
   uint8_t actual_fnv_b3[32];
   uint8_t actual_eq_b3[32];
@@ -2805,6 +3148,17 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
   noble_net_register_cksum_fn((noble_rfc1071_cksum_fn)(uintptr_t)noble_cksum_verified_rx);
 #endif
   noble_resp_set_cksum_counter_fn(noble_net_get_cksum_calls);
+#if NOBLE_HAS_6KERNELS
+#if NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_STUB_VIRTIO_CONSUME
+  noble_net_register_virtio_rx_kernels(
+      stub_virtio_rx_consume_empty,
+      (noble_virtio_rx_recycle_fn)(uintptr_t)noble_virtio_recycle_verified_rx);
+#else
+  noble_net_register_virtio_rx_kernels(
+      (noble_virtio_rx_consume_fn)(uintptr_t)noble_virtio_consume_verified_rx,
+      (noble_virtio_rx_recycle_fn)(uintptr_t)noble_virtio_recycle_verified_rx);
+#endif
+#endif
 #elif NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_STUB_CKSUM
   noble_net_register_cksum_fn(stub_rfc1071_cksum_dead);
   noble_resp_set_cksum_counter_fn(noble_net_get_cksum_calls);
@@ -2830,7 +3184,29 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
   com1_put_mac(mac);
   com1_puts("\",\"ip\":\"" NOBLE_GUEST_IP_STR "\",\"port\":6379,\"transport\":\"");
   com1_puts(transport);
-#if NOBLE_HAS_4KERNELS
+#if NOBLE_HAS_6KERNELS
+  {
+    static const char *const rx_b3_fields[6] = {
+      "resp_index_rx_blake3",
+      "fnv1a_rx_blake3",
+      "bytes_eq_rx_blake3",
+      "cksum_rx_blake3",
+      "virtio_consume_rx_blake3",
+      "virtio_recycle_rx_blake3",
+    };
+    com1_puts("\"");
+    for (size_t si = 0u; si < 6u; si++) {
+      com1_puts(",\"");
+      com1_puts(rx_b3_fields[si]);
+      com1_puts("\":\"");
+      com1_put_hex_bytes(actual_rx_b3[si], 32u);
+      com1_puts("\"");
+    }
+    com1_puts(",\"verified_kernel\":\"nanoda_avx512_resp_index_lf\",\"verified_kernels_count\":6");
+    com1_puts(",\"verified_kernels\":[\"resp_index_lf_avx512\",\"fnv1a_hash_u8\",\"bytes_eq_avx512\",\"rfc1071_cksum_u8\",\"virtio_rx_consume_validate\",\"virtio_rx_recycle_avail\"]");
+    com1_puts(",\"in_guest_6slot_rx_blake3_verified\":true");
+  }
+#elif NOBLE_HAS_4KERNELS
   com1_puts("\",\"resp_index_rx_blake3\":\"");
   com1_put_hex_bytes(actual_ri_b3, 32u);
   com1_puts("\",\"fnv1a_rx_blake3\":\"");
@@ -2885,6 +3261,10 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
   com1_puts(",\"memeq_precond_rejects\":"); com1_put_u64(rstats.memeq_precond_rejects);
   com1_puts(",\"cksum_calls\":"); com1_put_u64(noble_net_get_cksum_calls());
   com1_puts(",\"cksum_precond_rejects\":"); com1_put_u64(noble_net_get_cksum_precond_rejects());
+  com1_puts(",\"virtio_consume_calls\":"); com1_put_u64(noble_net_get_virtio_consume_calls());
+  com1_puts(",\"virtio_recycle_calls\":"); com1_put_u64(noble_net_get_virtio_recycle_calls());
+  com1_puts(",\"virtio_consume_rejects\":"); com1_put_u64(noble_net_get_virtio_consume_rejects());
+  com1_puts(",\"virtio_recycle_rejects\":"); com1_put_u64(noble_net_get_virtio_recycle_rejects());
   com1_puts(",\"k1_calls\":"); com1_put_u64(rstats.k1_calls);
   com1_puts(",\"k1_ctrl_bytes\":"); com1_put_u64(rstats.k1_ctrl_bytes);
   com1_puts(",\"rx_bytes\":"); com1_put_u64(rstats.rx_bytes);
@@ -3087,7 +3467,12 @@ fn run_tool(bin: &Path, args: &[&str], label: &str) -> Result<(), PccElfError> {
 pub fn run_build_unikernel(
     args: &BuildUnikernelArgs,
 ) -> Result<BuildUnikernelReceipt, PccElfError> {
-    let any_extra = args.fnv1a_pcc_path.is_some()
+    let any_virtio_extra = args.virtio_consume_pcc_path.is_some()
+        || args.virtio_consume_expected_blake3.is_some()
+        || args.virtio_recycle_pcc_path.is_some()
+        || args.virtio_recycle_expected_blake3.is_some();
+    let any_extra = any_virtio_extra
+        || args.fnv1a_pcc_path.is_some()
         || args.fnv1a_expected_blake3.is_some()
         || args.bytes_eq_pcc_path.is_some()
         || args.bytes_eq_expected_blake3.is_some()
@@ -3118,122 +3503,212 @@ pub fn run_build_unikernel(
         }
     };
 
-    let (fnv1a_kernel, bytes_eq_kernel, cksum_kernel) = if any_extra {
-        if args.mode != UnikernelMode::RespServer {
-            return Err(PccElfError::new(
-                "E_UNIKERNEL_USAGE",
-                "4-kernel mode (--fnv1a-pcc / --bytes-eq-pcc / --cksum-pcc) requires --mode resp-server",
-            ));
-        }
-        let ri = resp_index.as_ref().ok_or_else(|| {
-            PccElfError::new(
-                "E_UNIKERNEL_USAGE",
-                "4-kernel mode requires --resp-index-pcc and --resp-index-expected-blake3 alongside --fnv1a-pcc, --bytes-eq-pcc, and --cksum-pcc",
-            )
-        })?;
-        if ri.text_bytes.len() > UNIKERNEL_VERIFIED_4SLOT_BYTES {
-            return Err(PccElfError::new(
-                "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
-                format!(
-                    "RESP_INDEX length {} exceeds 4-slot limit ({UNIKERNEL_VERIFIED_4SLOT_BYTES} bytes)",
-                    ri.text_bytes.len()
-                ),
-            ));
-        }
-        let (fnv_p, fnv_b3) = match (&args.fnv1a_pcc_path, &args.fnv1a_expected_blake3) {
-            (Some(p), Some(b)) => (p, b),
-            _ => {
+    let (fnv1a_kernel, bytes_eq_kernel, cksum_kernel, virtio_consume_kernel, virtio_recycle_kernel) =
+        if any_extra {
+            if args.mode != UnikernelMode::RespServer {
                 return Err(PccElfError::new(
                     "E_UNIKERNEL_USAGE",
-                    "4-kernel mode requires both --fnv1a-pcc and --fnv1a-expected-blake3",
+                    "multi-kernel mode (--fnv1a-pcc / --bytes-eq-pcc / --cksum-pcc / --virtio-*-pcc) requires --mode resp-server",
                 ));
             }
-        };
-        let (eq_p, eq_b3) = match (&args.bytes_eq_pcc_path, &args.bytes_eq_expected_blake3) {
-            (Some(p), Some(b)) => (p, b),
-            _ => {
-                return Err(PccElfError::new(
+            let slot_cap = if any_virtio_extra {
+                UNIKERNEL_VERIFIED_6SLOT_BYTES
+            } else {
+                UNIKERNEL_VERIFIED_4SLOT_BYTES
+            };
+            let ri = resp_index.as_ref().ok_or_else(|| {
+                PccElfError::new(
                     "E_UNIKERNEL_USAGE",
-                    "4-kernel mode requires both --bytes-eq-pcc and --bytes-eq-expected-blake3",
-                ));
-            }
-        };
-        let (ck_p, ck_b3) = match (&args.cksum_pcc_path, &args.cksum_expected_blake3) {
-            (Some(p), Some(b)) => (p, b),
-            _ => {
+                    "multi-kernel mode requires --resp-index-pcc and --resp-index-expected-blake3 alongside --fnv1a-pcc, --bytes-eq-pcc, and --cksum-pcc",
+                )
+            })?;
+            if ri.text_bytes.len() > slot_cap {
                 return Err(PccElfError::new(
-                    "E_UNIKERNEL_USAGE",
-                    "4-kernel mode requires both --cksum-pcc and --cksum-expected-blake3",
+                    "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+                    format!(
+                        "RESP_INDEX length {} exceeds slot limit ({slot_cap} bytes)",
+                        ri.text_bytes.len()
+                    ),
                 ));
             }
+            let (fnv_p, fnv_b3) = match (&args.fnv1a_pcc_path, &args.fnv1a_expected_blake3) {
+                (Some(p), Some(b)) => (p, b),
+                _ => {
+                    return Err(PccElfError::new(
+                        "E_UNIKERNEL_USAGE",
+                        "multi-kernel mode requires both --fnv1a-pcc and --fnv1a-expected-blake3",
+                    ));
+                }
+            };
+            let (eq_p, eq_b3) = match (&args.bytes_eq_pcc_path, &args.bytes_eq_expected_blake3) {
+                (Some(p), Some(b)) => (p, b),
+                _ => {
+                    return Err(PccElfError::new(
+                        "E_UNIKERNEL_USAGE",
+                        "multi-kernel mode requires both --bytes-eq-pcc and --bytes-eq-expected-blake3",
+                    ));
+                }
+            };
+            let (ck_p, ck_b3) = match (&args.cksum_pcc_path, &args.cksum_expected_blake3) {
+                (Some(p), Some(b)) => (p, b),
+                _ => {
+                    return Err(PccElfError::new(
+                        "E_UNIKERNEL_USAGE",
+                        "multi-kernel mode requires both --cksum-pcc and --cksum-expected-blake3",
+                    ));
+                }
+            };
+
+            let fnv_elf = std::fs::read(fnv_p).map_err(|e| {
+                PccElfError::new(
+                    "E_UNIKERNEL_IO",
+                    format!("failed reading FNV-1a PCC ELF {}: {e}", fnv_p.display()),
+                )
+            })?;
+            let eq_elf = std::fs::read(eq_p).map_err(|e| {
+                PccElfError::new(
+                    "E_UNIKERNEL_IO",
+                    format!("failed reading bytes-eq PCC ELF {}: {e}", eq_p.display()),
+                )
+            })?;
+            let ck_elf = std::fs::read(ck_p).map_err(|e| {
+                PccElfError::new(
+                    "E_UNIKERNEL_IO",
+                    format!("failed reading rfc1071-cksum PCC ELF {}: {e}", ck_p.display()),
+                )
+            })?;
+
+            let canonical_fnv = emit_fnv1a_text(Fnv1aParams {
+                offset_basis: FNV1A_STD_OFFSET_BASIS,
+                prime: FNV1A_STD_PRIME,
+            });
+            let canonical_eq = emit_bytes_eq_avx512_text();
+            let canonical_ck = emit_rfc1071_cksum_text();
+
+            let fnv = load_and_verify_proved_extra_kernel(
+                &fnv_elf,
+                &ProvedExtraKernelSpec {
+                    fn_name: &args.fnv1a_fn_name,
+                    expected_text_blake3: fnv_b3,
+                    canonical_proved_bytes: &canonical_fnv,
+                    canonical_proof_theorem: "X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines",
+                    requires_avx512bw: false,
+                    max_admissible_len: 4_611_686_018_427_387_903,
+                    label: "FNV1A",
+                },
+            )?;
+            let eq = load_and_verify_proved_extra_kernel(
+                &eq_elf,
+                &ProvedExtraKernelSpec {
+                    fn_name: &args.bytes_eq_fn_name,
+                    expected_text_blake3: eq_b3,
+                    canonical_proved_bytes: &canonical_eq,
+                    canonical_proof_theorem: "X86_64MemEqSem.bytes_eq_avx512_unbounded_refines",
+                    requires_avx512bw: true,
+                    max_admissible_len: 4_611_686_018_427_387_903,
+                    label: "BYTES_EQ",
+                },
+            )?;
+            let ck = load_and_verify_proved_extra_kernel(
+                &ck_elf,
+                &ProvedExtraKernelSpec {
+                    fn_name: &args.cksum_fn_name,
+                    expected_text_blake3: ck_b3,
+                    canonical_proved_bytes: &canonical_ck,
+                    canonical_proof_theorem: "X86_64CksumSem.rfc1071_cksum_u8_unbounded_refines",
+                    requires_avx512bw: false,
+                    max_admissible_len: (1u64 << 30) - 1,
+                    label: "RFC1071_CKSUM",
+                },
+            )?;
+
+            let (vc, vr) = if any_virtio_extra {
+                let (vc_p, vc_b3) = match (
+                    &args.virtio_consume_pcc_path,
+                    &args.virtio_consume_expected_blake3,
+                ) {
+                    (Some(p), Some(b)) => (p, b),
+                    _ => {
+                        return Err(PccElfError::new(
+                            "E_UNIKERNEL_USAGE",
+                            "6-kernel mode requires both --virtio-consume-pcc and --virtio-consume-expected-blake3",
+                        ));
+                    }
+                };
+                let (vr_p, vr_b3) = match (
+                    &args.virtio_recycle_pcc_path,
+                    &args.virtio_recycle_expected_blake3,
+                ) {
+                    (Some(p), Some(b)) => (p, b),
+                    _ => {
+                        return Err(PccElfError::new(
+                            "E_UNIKERNEL_USAGE",
+                            "6-kernel mode requires both --virtio-recycle-pcc and --virtio-recycle-expected-blake3",
+                        ));
+                    }
+                };
+                let vc_elf = std::fs::read(vc_p).map_err(|e| {
+                    PccElfError::new(
+                        "E_UNIKERNEL_IO",
+                        format!("failed reading virtio-consume PCC ELF {}: {e}", vc_p.display()),
+                    )
+                })?;
+                let vr_elf = std::fs::read(vr_p).map_err(|e| {
+                    PccElfError::new(
+                        "E_UNIKERNEL_IO",
+                        format!("failed reading virtio-recycle PCC ELF {}: {e}", vr_p.display()),
+                    )
+                })?;
+                let vc = load_and_verify_proved_extra_kernel(
+                    &vc_elf,
+                    &ProvedExtraKernelSpec {
+                        fn_name: &args.virtio_consume_fn_name,
+                        expected_text_blake3: vc_b3,
+                        canonical_proved_bytes: &CANONICAL_VIRTIO_RX_CONSUME_BYTES,
+                        canonical_proof_theorem:
+                            "X86_64VirtioDmaSem.virtio_rx_consume_validate_sound",
+                        requires_avx512bw: false,
+                        max_admissible_len: 2048,
+                        label: "VIRTIO_RX_CONSUME",
+                    },
+                )?;
+                let vr = load_and_verify_proved_extra_kernel(
+                    &vr_elf,
+                    &ProvedExtraKernelSpec {
+                        fn_name: &args.virtio_recycle_fn_name,
+                        expected_text_blake3: vr_b3,
+                        canonical_proved_bytes: &CANONICAL_VIRTIO_RX_RECYCLE_BYTES,
+                        canonical_proof_theorem: "X86_64VirtioDmaSem.virtio_rx_recycle_avail_sound",
+                        requires_avx512bw: false,
+                        max_admissible_len: 256,
+                        label: "VIRTIO_RX_RECYCLE",
+                    },
+                )?;
+                for (name, len) in [
+                    ("FNV1A", fnv.text_bytes.len()),
+                    ("BYTES_EQ", eq.text_bytes.len()),
+                    ("RFC1071_CKSUM", ck.text_bytes.len()),
+                    ("VIRTIO_RX_CONSUME", vc.text_bytes.len()),
+                    ("VIRTIO_RX_RECYCLE", vr.text_bytes.len()),
+                ] {
+                    if len > UNIKERNEL_VERIFIED_6SLOT_BYTES {
+                        return Err(PccElfError::new(
+                            "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
+                            format!(
+                                "{name} length {len} exceeds 6-slot limit ({UNIKERNEL_VERIFIED_6SLOT_BYTES} bytes)"
+                            ),
+                        ));
+                    }
+                }
+                (Some(vc), Some(vr))
+            } else {
+                (None, None)
+            };
+
+            (Some(fnv), Some(eq), Some(ck), vc, vr)
+        } else {
+            (None, None, None, None, None)
         };
-
-        let fnv_elf = std::fs::read(fnv_p).map_err(|e| {
-            PccElfError::new(
-                "E_UNIKERNEL_IO",
-                format!("failed reading FNV-1a PCC ELF {}: {e}", fnv_p.display()),
-            )
-        })?;
-        let eq_elf = std::fs::read(eq_p).map_err(|e| {
-            PccElfError::new(
-                "E_UNIKERNEL_IO",
-                format!("failed reading bytes-eq PCC ELF {}: {e}", eq_p.display()),
-            )
-        })?;
-        let ck_elf = std::fs::read(ck_p).map_err(|e| {
-            PccElfError::new(
-                "E_UNIKERNEL_IO",
-                format!("failed reading rfc1071-cksum PCC ELF {}: {e}", ck_p.display()),
-            )
-        })?;
-
-        let canonical_fnv = emit_fnv1a_text(Fnv1aParams {
-            offset_basis: FNV1A_STD_OFFSET_BASIS,
-            prime: FNV1A_STD_PRIME,
-        });
-        let canonical_eq = emit_bytes_eq_avx512_text();
-        let canonical_ck = emit_rfc1071_cksum_text();
-
-        let fnv = load_and_verify_proved_extra_kernel(
-            &fnv_elf,
-            &ProvedExtraKernelSpec {
-                fn_name: &args.fnv1a_fn_name,
-                expected_text_blake3: fnv_b3,
-                canonical_proved_bytes: &canonical_fnv,
-                canonical_proof_theorem: "X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines",
-                requires_avx512bw: false,
-                max_admissible_len: 4_611_686_018_427_387_903,
-                label: "FNV1A",
-            },
-        )?;
-        let eq = load_and_verify_proved_extra_kernel(
-            &eq_elf,
-            &ProvedExtraKernelSpec {
-                fn_name: &args.bytes_eq_fn_name,
-                expected_text_blake3: eq_b3,
-                canonical_proved_bytes: &canonical_eq,
-                canonical_proof_theorem: "X86_64MemEqSem.bytes_eq_avx512_unbounded_refines",
-                requires_avx512bw: true,
-                max_admissible_len: 4_611_686_018_427_387_903,
-                label: "BYTES_EQ",
-            },
-        )?;
-        let ck = load_and_verify_proved_extra_kernel(
-            &ck_elf,
-            &ProvedExtraKernelSpec {
-                fn_name: &args.cksum_fn_name,
-                expected_text_blake3: ck_b3,
-                canonical_proved_bytes: &canonical_ck,
-                canonical_proof_theorem: "X86_64CksumSem.rfc1071_cksum_u8_unbounded_refines",
-                requires_avx512bw: false,
-                max_admissible_len: (1u64 << 30) - 1,
-                label: "RFC1071_CKSUM",
-            },
-        )?;
-        (Some(fnv), Some(eq), Some(ck))
-    } else {
-        (None, None, None)
-    };
 
     let k1 = match (&args.k1_pcc_path, &args.k1_expected_blake3) {
         (Some(p), Some(expected)) => {
@@ -3282,19 +3757,42 @@ pub fn run_build_unikernel(
         }
     };
 
-    let four_kernels = match (
+    let six_kernels = match (
         resp_index.as_ref(),
         fnv1a_kernel.as_ref(),
         bytes_eq_kernel.as_ref(),
         cksum_kernel.as_ref(),
+        virtio_consume_kernel.as_ref(),
+        virtio_recycle_kernel.as_ref(),
     ) {
-        (Some(ri), Some(fnv), Some(eq), Some(ck)) => Some(FourKernelBundle {
+        (Some(ri), Some(fnv), Some(eq), Some(ck), Some(vc), Some(vr)) => Some(SixKernelBundle {
             resp_index: ri,
             fnv1a: fnv,
             bytes_eq: eq,
             cksum: ck,
+            virtio_consume: vc,
+            virtio_recycle: vr,
         }),
         _ => None,
+    };
+
+    let four_kernels = if six_kernels.is_none() {
+        match (
+            resp_index.as_ref(),
+            fnv1a_kernel.as_ref(),
+            bytes_eq_kernel.as_ref(),
+            cksum_kernel.as_ref(),
+        ) {
+            (Some(ri), Some(fnv), Some(eq), Some(ck)) => Some(FourKernelBundle {
+                resp_index: ri,
+                fnv1a: fnv,
+                bytes_eq: eq,
+                cksum: ck,
+            }),
+            _ => None,
+        }
+    } else {
+        None
     };
 
     let build_dir = make_private_build_dir()?;
@@ -3320,6 +3818,7 @@ pub fn run_build_unikernel(
                 k5.as_ref(),
                 resp_index.as_ref(),
                 four_kernels.as_ref(),
+                six_kernels.as_ref(),
                 args.diagnostic_mode,
             ),
         )
@@ -3336,6 +3835,7 @@ pub fn run_build_unikernel(
                 k5: k5.as_ref(),
                 resp_index: resp_index.as_ref(),
                 four_kernels: four_kernels.as_ref(),
+                six_kernels: six_kernels.as_ref(),
                 guest_ip: args.guest_ip,
                 gateway_ip: args.gateway_ip,
                 mode: args.mode,
@@ -3482,14 +3982,17 @@ pub fn run_build_unikernel(
 
         if args.mode == UnikernelMode::RespServer {
             let mut net_args: Vec<&str> = freestanding_c_flags.to_vec();
-            if four_kernels.is_some() {
+            if four_kernels.is_some() || six_kernels.is_some() {
                 net_args.push("-DNOBLE_VERIFIED_CKSUM_ONLY");
+            }
+            if six_kernels.is_some() {
+                net_args.push("-DNOBLE_VERIFIED_VIRTIO_RX_ONLY");
             }
             net_args.extend([net_c_str.as_str(), "-o", net_o_str.as_str()]);
             run_tool(&args.clang_bin, &net_args, "clang(unikernel_net.c)")?;
 
             let mut resp_args: Vec<&str> = freestanding_c_flags.to_vec();
-            if four_kernels.is_some() {
+            if four_kernels.is_some() || six_kernels.is_some() {
                 resp_args.push("-DNOBLE_VERIFIED_KV_ONLY");
             }
             resp_args.extend([resp_c_str.as_str(), "-o", resp_o_str.as_str()]);
@@ -3525,7 +4028,21 @@ pub fn run_build_unikernel(
         })?;
 
         // Post-link pure safe Rust ELF64 audit (PVH note, strict W^X, size cap, verified bytes!)
-        let elf_audit = if let Some(ref fk) = four_kernels {
+        let elf_audit = if let Some(ref sk) = six_kernels {
+            validate_pvh_unikernel_elf_6slot(
+                &elf_bytes,
+                [
+                    sk.resp_index.text_bytes.as_slice(),
+                    sk.fnv1a.text_bytes.as_slice(),
+                    sk.bytes_eq.text_bytes.as_slice(),
+                    sk.cksum.text_bytes.as_slice(),
+                    sk.virtio_consume.text_bytes.as_slice(),
+                    sk.virtio_recycle.text_bytes.as_slice(),
+                ],
+                args.diagnostic_mode,
+                args.mode.max_elf_bytes(),
+            )?
+        } else if let Some(ref fk) = four_kernels {
             validate_pvh_unikernel_elf_4slot(
                 &elf_bytes,
                 [
@@ -3581,7 +4098,17 @@ pub fn run_build_unikernel(
 
         let verified_text_vaddr = elf_audit.verified_section_vaddr_hex.clone();
         let unverified_text_bytes = elf_audit.unverified_text_bytes;
-        let (verified_kernels_count, verified_total_text_bytes) = if let Some(ref fk) = four_kernels {
+        let (verified_kernels_count, verified_total_text_bytes) = if let Some(ref sk) = six_kernels {
+            (
+                6usize,
+                sk.resp_index.text_bytes.len()
+                    + sk.fnv1a.text_bytes.len()
+                    + sk.bytes_eq.text_bytes.len()
+                    + sk.cksum.text_bytes.len()
+                    + sk.virtio_consume.text_bytes.len()
+                    + sk.virtio_recycle.text_bytes.len(),
+            )
+        } else if let Some(ref fk) = four_kernels {
             (
                 4usize,
                 fk.resp_index.text_bytes.len()
@@ -3642,6 +4169,16 @@ pub fn run_build_unikernel(
             cksum_fn_name: cksum_kernel.as_ref().map(|r| r.fn_name.clone()),
             cksum_text_bytes: cksum_kernel.as_ref().map(|r| r.text_bytes.len()),
             cksum_text_blake3: cksum_kernel.as_ref().map(|r| r.text_blake3.clone()),
+            virtio_consume_fn_name: virtio_consume_kernel.as_ref().map(|r| r.fn_name.clone()),
+            virtio_consume_text_bytes: virtio_consume_kernel.as_ref().map(|r| r.text_bytes.len()),
+            virtio_consume_text_blake3: virtio_consume_kernel
+                .as_ref()
+                .map(|r| r.text_blake3.clone()),
+            virtio_recycle_fn_name: virtio_recycle_kernel.as_ref().map(|r| r.fn_name.clone()),
+            virtio_recycle_text_bytes: virtio_recycle_kernel.as_ref().map(|r| r.text_bytes.len()),
+            virtio_recycle_text_blake3: virtio_recycle_kernel
+                .as_ref()
+                .map(|r| r.text_blake3.clone()),
             elf_audit,
         })
     })();
@@ -3875,6 +4412,12 @@ mod tests {
             cksum_pcc_path: None,
             cksum_expected_blake3: None,
             cksum_fn_name: DEFAULT_CKSUM_FN.to_string(),
+            virtio_consume_pcc_path: None,
+            virtio_consume_expected_blake3: None,
+            virtio_consume_fn_name: DEFAULT_VIRTIO_CONSUME_FN.to_string(),
+            virtio_recycle_pcc_path: None,
+            virtio_recycle_expected_blake3: None,
+            virtio_recycle_fn_name: DEFAULT_VIRTIO_RECYCLE_FN.to_string(),
             guest_ip: DEFAULT_GUEST_IP,
             gateway_ip: DEFAULT_GATEWAY_IP,
             output_path: out_path.clone(),
@@ -3917,6 +4460,12 @@ mod tests {
             cksum_pcc_path: None,
             cksum_expected_blake3: None,
             cksum_fn_name: DEFAULT_CKSUM_FN.to_string(),
+            virtio_consume_pcc_path: None,
+            virtio_consume_expected_blake3: None,
+            virtio_consume_fn_name: DEFAULT_VIRTIO_CONSUME_FN.to_string(),
+            virtio_recycle_pcc_path: None,
+            virtio_recycle_expected_blake3: None,
+            virtio_recycle_fn_name: DEFAULT_VIRTIO_RECYCLE_FN.to_string(),
             guest_ip: [172, 16, 2, 54],
             gateway_ip: [172, 16, 2, 1],
             output_path: resp_out_path,
@@ -4008,25 +4557,31 @@ mod tests {
             k5_pcc_path: None,
             k5_expected_blake3: None,
             k5_fn_name: DEFAULT_K5_FN.to_string(),
-            resp_index_pcc_path: Some(ri_path),
+            resp_index_pcc_path: Some(ri_path.clone()),
             resp_index_expected_blake3: Some(ri_b3.clone()),
             resp_index_fn_name: DEFAULT_RESP_INDEX_FN.to_string(),
-            fnv1a_pcc_path: Some(fnv_path),
+            fnv1a_pcc_path: Some(fnv_path.clone()),
             fnv1a_expected_blake3: Some(fnv_b3.clone()),
             fnv1a_fn_name: DEFAULT_FNV1A_FN.to_string(),
-            bytes_eq_pcc_path: Some(eq_path),
+            bytes_eq_pcc_path: Some(eq_path.clone()),
             bytes_eq_expected_blake3: Some(eq_b3.clone()),
             bytes_eq_fn_name: DEFAULT_BYTES_EQ_FN.to_string(),
-            cksum_pcc_path: Some(ck_path),
+            cksum_pcc_path: Some(ck_path.clone()),
             cksum_expected_blake3: Some(ck_b3.clone()),
             cksum_fn_name: DEFAULT_CKSUM_FN.to_string(),
+            virtio_consume_pcc_path: None,
+            virtio_consume_expected_blake3: None,
+            virtio_consume_fn_name: DEFAULT_VIRTIO_CONSUME_FN.to_string(),
+            virtio_recycle_pcc_path: None,
+            virtio_recycle_expected_blake3: None,
+            virtio_recycle_fn_name: DEFAULT_VIRTIO_RECYCLE_FN.to_string(),
             guest_ip: [172, 16, 2, 54],
             gateway_ip: [172, 16, 2, 1],
             output_path: out4_path,
             mode: UnikernelMode::RespServer,
             diagnostic_mode: UnikernelDiagnosticMode::Normal,
-            clang_bin: clang,
-            lld_bin: lld,
+            clang_bin: clang.clone(),
+            lld_bin: lld.clone(),
         })
         .expect("build-unikernel 4-kernel resp-server must succeed");
 
@@ -4040,6 +4595,78 @@ mod tests {
         assert_eq!(rec4.fnv1a_text_blake3.as_deref(), Some(fnv_b3.as_str()));
         assert_eq!(rec4.bytes_eq_text_blake3.as_deref(), Some(eq_b3.as_str()));
         assert_eq!(rec4.cksum_text_blake3.as_deref(), Some(ck_b3.as_str()));
+
+        // Also test 6-kernel resp-server build (6 x 512 B slots + 1,024 B INT3 pad in 4 KB RX page)!
+        let vc_so = package_pic_text_as_elf64_so(
+            DEFAULT_VIRTIO_CONSUME_FN,
+            &CANONICAL_VIRTIO_RX_CONSUME_BYTES,
+        )
+        .unwrap();
+        let vc_b3 = blake3_domain(PCC_TEXT_DOMAIN, &CANONICAL_VIRTIO_RX_CONSUME_BYTES);
+        let vr_so = package_pic_text_as_elf64_so(
+            DEFAULT_VIRTIO_RECYCLE_FN,
+            &CANONICAL_VIRTIO_RX_RECYCLE_BYTES,
+        )
+        .unwrap();
+        let vr_b3 = blake3_domain(PCC_TEXT_DOMAIN, &CANONICAL_VIRTIO_RX_RECYCLE_BYTES);
+        let vc_path = dir.join("virtio_consume.so");
+        let vr_path = dir.join("virtio_recycle.so");
+        let out6_path = dir.join("noble-6kernel.elf");
+        std::fs::write(&vc_path, &vc_so).unwrap();
+        std::fs::write(&vr_path, &vr_so).unwrap();
+
+        let rec6 = run_build_unikernel(&BuildUnikernelArgs {
+            k1_pcc_path: None,
+            k1_expected_blake3: None,
+            k1_fn_name: DEFAULT_K1_FN.to_string(),
+            k5_pcc_path: None,
+            k5_expected_blake3: None,
+            k5_fn_name: DEFAULT_K5_FN.to_string(),
+            resp_index_pcc_path: Some(ri_path.clone()),
+            resp_index_expected_blake3: Some(ri_b3),
+            resp_index_fn_name: DEFAULT_RESP_INDEX_FN.to_string(),
+            fnv1a_pcc_path: Some(fnv_path.clone()),
+            fnv1a_expected_blake3: Some(fnv_b3),
+            fnv1a_fn_name: DEFAULT_FNV1A_FN.to_string(),
+            bytes_eq_pcc_path: Some(eq_path.clone()),
+            bytes_eq_expected_blake3: Some(eq_b3),
+            bytes_eq_fn_name: DEFAULT_BYTES_EQ_FN.to_string(),
+            cksum_pcc_path: Some(ck_path.clone()),
+            cksum_expected_blake3: Some(ck_b3),
+            cksum_fn_name: DEFAULT_CKSUM_FN.to_string(),
+            virtio_consume_pcc_path: Some(vc_path),
+            virtio_consume_expected_blake3: Some(vc_b3.clone()),
+            virtio_consume_fn_name: DEFAULT_VIRTIO_CONSUME_FN.to_string(),
+            virtio_recycle_pcc_path: Some(vr_path),
+            virtio_recycle_expected_blake3: Some(vr_b3.clone()),
+            virtio_recycle_fn_name: DEFAULT_VIRTIO_RECYCLE_FN.to_string(),
+            guest_ip: [172, 16, 2, 54],
+            gateway_ip: [172, 16, 2, 1],
+            output_path: out6_path,
+            mode: UnikernelMode::RespServer,
+            diagnostic_mode: UnikernelDiagnosticMode::Normal,
+            clang_bin: clang,
+            lld_bin: lld,
+        })
+        .expect("build-unikernel 6-kernel resp-server must succeed");
+
+        assert!(rec6.built);
+        assert_eq!(rec6.verified_kernels_count, 6);
+        assert_eq!(rec6.verified_total_text_bytes, 191 + 47 + 134 + 215 + 119 + 84);
+        assert_eq!(
+            rec6.elf_audit.verified_6slot_exact_match,
+            Some([true, true, true, true, true, true])
+        );
+        assert!(rec6.elf_audit.elf_size_bytes < UNIKERNEL_RESP_MAX_ELF_BYTES);
+        assert_eq!(rec6.elf_audit.wx_segments_count, 0);
+        assert!(
+            rec6.unverified_text_bytes < rec4.unverified_text_bytes,
+            "6-kernel unverified_text_bytes ({}) must strictly decrease vs 4-kernel ({})",
+            rec6.unverified_text_bytes,
+            rec4.unverified_text_bytes
+        );
+        assert_eq!(rec6.virtio_consume_text_blake3.as_deref(), Some(vc_b3.as_str()));
+        assert_eq!(rec6.virtio_recycle_text_blake3.as_deref(), Some(vr_b3.as_str()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

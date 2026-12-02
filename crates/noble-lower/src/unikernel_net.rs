@@ -108,6 +108,32 @@ void noble_net_register_cksum_fn(noble_rfc1071_cksum_fn fn);
 uint64_t noble_net_get_cksum_calls(void);
 uint64_t noble_net_get_cksum_precond_rejects(void);
 
+/* Optional nanoda-verified Noble VirtIO 1.0 split-ring RX kernels (X86_64VirtioDmaSem.lean):
+ *   1. virtio_rx_consume_validate (119 B PIC, lfence acquire, zero double-fetch):
+ *      %rdi = used_ring (2052 B), %rsi = owner_table (256 B), %rdx = state_out (24 B), %rcx = max_pkt_len
+ *      Returns: 0 = empty, 1 = valid, -1 = id>=256, -2 = owner!=device, -3 = len>max_pkt_len
+ *   2. virtio_rx_recycle_avail (84 B PIC, sfence release barrier):
+ *      %rdi = avail_ring (516 B), %rsi = owner_table (256 B), %rdx = shadow_avail_idx (8 B), %rcx = desc_id
+ *      Returns: 1 = recycled, -1 = id>=256, -2 = owner!=cpu
+ */
+typedef int64_t (*noble_virtio_rx_consume_fn)(
+    const volatile void *used_ring,
+    uint8_t *owner_table,
+    uint64_t *state_out,
+    int64_t max_pkt_len);
+typedef int64_t (*noble_virtio_rx_recycle_fn)(
+    volatile void *avail_ring,
+    uint8_t *owner_table,
+    uint64_t *shadow_avail_idx,
+    int64_t desc_id);
+void noble_net_register_virtio_rx_kernels(
+    noble_virtio_rx_consume_fn consume_fn,
+    noble_virtio_rx_recycle_fn recycle_fn);
+uint64_t noble_net_get_virtio_consume_calls(void);
+uint64_t noble_net_get_virtio_recycle_calls(void);
+uint64_t noble_net_get_virtio_consume_rejects(void);
+uint64_t noble_net_get_virtio_recycle_rejects(void);
+
 /* Polls virtio-net RX/TX rings & runs Ethernet/ARP/IPv4/ICMP/TCP server until
  * `*out_shutdown` is requested (returns 0) or fatal error.
  */
@@ -227,6 +253,32 @@ typedef uint64_t (*noble_rfc1071_cksum_fn)(const uint8_t *data, int64_t n, uint6
 void noble_net_register_cksum_fn(noble_rfc1071_cksum_fn fn);
 uint64_t noble_net_get_cksum_calls(void);
 uint64_t noble_net_get_cksum_precond_rejects(void);
+
+/* Optional nanoda-verified Noble VirtIO 1.0 split-ring RX kernels (X86_64VirtioDmaSem.lean):
+ *   1. virtio_rx_consume_validate (119 B PIC, lfence acquire, zero double-fetch):
+ *      %rdi = used_ring (2052 B), %rsi = owner_table (256 B), %rdx = state_out (24 B), %rcx = max_pkt_len
+ *      Returns: 0 = empty, 1 = valid, -1 = id>=256, -2 = owner!=device, -3 = len>max_pkt_len
+ *   2. virtio_rx_recycle_avail (84 B PIC, sfence release barrier):
+ *      %rdi = avail_ring (516 B), %rsi = owner_table (256 B), %rdx = shadow_avail_idx (8 B), %rcx = desc_id
+ *      Returns: 1 = recycled, -1 = id>=256, -2 = owner!=cpu
+ */
+typedef int64_t (*noble_virtio_rx_consume_fn)(
+    const volatile void *used_ring,
+    uint8_t *owner_table,
+    uint64_t *state_out,
+    int64_t max_pkt_len);
+typedef int64_t (*noble_virtio_rx_recycle_fn)(
+    volatile void *avail_ring,
+    uint8_t *owner_table,
+    uint64_t *shadow_avail_idx,
+    int64_t desc_id);
+void noble_net_register_virtio_rx_kernels(
+    noble_virtio_rx_consume_fn consume_fn,
+    noble_virtio_rx_recycle_fn recycle_fn);
+uint64_t noble_net_get_virtio_consume_calls(void);
+uint64_t noble_net_get_virtio_recycle_calls(void);
+uint64_t noble_net_get_virtio_consume_rejects(void);
+uint64_t noble_net_get_virtio_recycle_rejects(void);
 
 /* Polls virtio-net RX/TX rings & runs Ethernet/ARP/IPv4/ICMP/TCP server until
  * `*out_shutdown` is requested (returns 0) or fatal error.
@@ -1292,6 +1344,43 @@ static noble_virtio_dev_t g_virtio;
 static noble_net_state_t  g_serve_state;
 static noble_mmio_map_fn  g_mmio_map_cb = NULL;
 
+static noble_virtio_rx_consume_fn g_noble_virtio_consume_fn = NULL;
+static noble_virtio_rx_recycle_fn g_noble_virtio_recycle_fn = NULL;
+static uint64_t g_noble_virtio_consume_calls = 0ULL;
+static uint64_t g_noble_virtio_recycle_calls = 0ULL;
+static uint64_t g_noble_virtio_consume_rejects = 0ULL;
+static uint64_t g_noble_virtio_recycle_rejects = 0ULL;
+static uint8_t  g_rx_owner_table[256] __attribute__((aligned(64)));
+static uint64_t g_rx_consume_state[3] __attribute__((aligned(64)));
+static uint64_t g_rx_shadow_avail_idx __attribute__((aligned(64)));
+
+void noble_net_register_virtio_rx_kernels(
+    noble_virtio_rx_consume_fn consume_fn,
+    noble_virtio_rx_recycle_fn recycle_fn) {
+    g_noble_virtio_consume_fn = consume_fn;
+    g_noble_virtio_recycle_fn = recycle_fn;
+    g_noble_virtio_consume_calls = 0ULL;
+    g_noble_virtio_recycle_calls = 0ULL;
+    g_noble_virtio_consume_rejects = 0ULL;
+    g_noble_virtio_recycle_rejects = 0ULL;
+}
+
+uint64_t noble_net_get_virtio_consume_calls(void) {
+    return g_noble_virtio_consume_calls;
+}
+
+uint64_t noble_net_get_virtio_recycle_calls(void) {
+    return g_noble_virtio_recycle_calls;
+}
+
+uint64_t noble_net_get_virtio_consume_rejects(void) {
+    return g_noble_virtio_consume_rejects;
+}
+
+uint64_t noble_net_get_virtio_recycle_rejects(void) {
+    return g_noble_virtio_recycle_rejects;
+}
+
 void noble_net_register_mmio_map_cb(noble_mmio_map_fn map_fn) {
     g_mmio_map_cb = map_fn;
 }
@@ -1531,14 +1620,20 @@ static int vq_setup_modern(
 static char g_log_msg[192];
 static size_t g_log_pos = 0u;
 
-static void log_append_str(char *buf, size_t cap, size_t *pos, const char *s) {
+#ifdef NOBLE_VERIFIED_VIRTIO_RX_ONLY
+#define NOBLE_NET_COLD_NOINLINE __attribute__((noinline))
+#else
+#define NOBLE_NET_COLD_NOINLINE
+#endif
+
+NOBLE_NET_COLD_NOINLINE static void log_append_str(char *buf, size_t cap, size_t *pos, const char *s) {
     while (*s != '\0' && *pos + 1u < cap) {
         buf[(*pos)++] = *s++;
     }
     buf[*pos] = '\0';
 }
 
-static void log_append_hex(char *buf, size_t cap, size_t *pos, uint32_t val, int digits) {
+NOBLE_NET_COLD_NOINLINE static void log_append_hex(char *buf, size_t cap, size_t *pos, uint32_t val, int digits) {
     static const char k_hex[] = "0123456789abcdef";
     for (int i = digits - 1; i >= 0; i--) {
         if (*pos + 1u < cap) {
@@ -1548,7 +1643,7 @@ static void log_append_hex(char *buf, size_t cap, size_t *pos, uint32_t val, int
     buf[*pos] = '\0';
 }
 
-static void log_append_hex64(char *buf, size_t cap, size_t *pos, uint64_t val) {
+NOBLE_NET_COLD_NOINLINE static void log_append_hex64(char *buf, size_t cap, size_t *pos, uint64_t val) {
     uint32_t hi = (uint32_t)(val >> 32);
     uint32_t lo = (uint32_t)(val & 0xFFFFFFFFULL);
     if (hi != 0u) {
@@ -1572,6 +1667,14 @@ static void virtio_populate_rings(void) {
     }
     cpu_mb();
     g_virtio.rxq.avail->idx = n_rx;
+
+    for (uint16_t i = 0u; i < 256u; i++) {
+        g_rx_owner_table[i] = (i < n_rx) ? 1u : 0u;
+    }
+    g_rx_consume_state[0] = 0ULL;
+    g_rx_consume_state[1] = 0ULL;
+    g_rx_consume_state[2] = 0ULL;
+    g_rx_shadow_avail_idx = (uint64_t)n_rx;
 
     uint16_t n_tx = g_virtio.txq.qsz;
     if (n_tx > NOBLE_TX_BUFS) {
@@ -2000,23 +2103,37 @@ static int net_has_open_conns(const noble_net_state_t *st) {
 }
 
 /* Returns bit 0 = did_work, bit 1 = shutdown_requested. */
+#ifdef NOBLE_VERIFIED_VIRTIO_RX_ONLY
+__attribute__((noinline))
+#endif
 static int virtio_poll_rx_once(noble_net_state_t *st) {
     noble_vq_t *rxq = &g_virtio.rxq;
-    uint16_t mask = (uint16_t)(rxq->qsz - 1u);
     size_t hdr_len = (size_t)g_virtio.hdr_len;
     int shutdown_req = 0;
     int did_work = 0;
 
-    cpu_mb();
-    while (rxq->last_used_idx != rxq->used->idx) {
-        uint16_t u_slot = (uint16_t)(rxq->last_used_idx & mask);
-        uint32_t id = rxq->used->ring[u_slot].id;
-        uint32_t total_len = rxq->used->ring[u_slot].len;
-        rxq->last_used_idx++;
-        did_work = 1;
+#ifdef NOBLE_VERIFIED_VIRTIO_RX_ONLY
+    if (g_noble_virtio_consume_fn != NULL && g_noble_virtio_recycle_fn != NULL &&
+        rxq->qsz == 256u && rxq->n_bufs == 256u) {
+        for (;;) {
+            int64_t rc = g_noble_virtio_consume_fn(
+                (const volatile void *)rxq->used,
+                g_rx_owner_table,
+                g_rx_consume_state,
+                (int64_t)NOBLE_PKT_BUF_SIZE);
+            g_noble_virtio_consume_calls++;
+            if (rc == 0) {
+                break;
+            }
+            if (rc != 1) {
+                g_noble_virtio_consume_rejects++;
+                break;
+            }
+            uint32_t id = (uint32_t)g_rx_consume_state[1];
+            uint32_t total_len = (uint32_t)g_rx_consume_state[2];
+            did_work = 1;
 
-        if (id < rxq->n_bufs) {
-            if (total_len > hdr_len && total_len <= NOBLE_PKT_BUF_SIZE) {
+            if (total_len > hdr_len) {
                 int s = noble_net_process_eth_frame(
                     st,
                     &g_rx_bufs[id][hdr_len],
@@ -2028,22 +2145,119 @@ static int virtio_poll_rx_once(noble_net_state_t *st) {
                 }
             }
 
-            /* Immediately recycle RX descriptor back to device */
             rxq->desc[id].addr = (uint64_t)(uintptr_t)&g_rx_bufs[id][0];
             rxq->desc[id].len = NOBLE_PKT_BUF_SIZE;
             rxq->desc[id].flags = VIRTQ_DESC_F_WRITE;
             rxq->desc[id].next = 0u;
 
-            uint16_t a_slot = (uint16_t)(rxq->avail->idx & mask);
-            rxq->avail->ring[a_slot] = (uint16_t)id;
-            cpu_mb();
-            rxq->avail->idx++;
-        }
+            int64_t rrc = g_noble_virtio_recycle_fn(
+                (volatile void *)rxq->avail,
+                g_rx_owner_table,
+                &g_rx_shadow_avail_idx,
+                (int64_t)(uint64_t)id);
+            g_noble_virtio_recycle_calls++;
+            if (rrc != 1) {
+                g_noble_virtio_recycle_rejects++;
+            }
 
-        if (shutdown_req != 0) {
-            break;
+            if (shutdown_req != 0) {
+                break;
+            }
         }
     }
+#else
+    if (g_noble_virtio_consume_fn != NULL && g_noble_virtio_recycle_fn != NULL &&
+        rxq->qsz == 256u && rxq->n_bufs == 256u) {
+        for (;;) {
+            int64_t rc = g_noble_virtio_consume_fn(
+                (const volatile void *)rxq->used,
+                g_rx_owner_table,
+                g_rx_consume_state,
+                (int64_t)NOBLE_PKT_BUF_SIZE);
+            g_noble_virtio_consume_calls++;
+            if (rc == 0) {
+                break;
+            }
+            if (rc != 1) {
+                g_noble_virtio_consume_rejects++;
+                break;
+            }
+            uint32_t id = (uint32_t)g_rx_consume_state[1];
+            uint32_t total_len = (uint32_t)g_rx_consume_state[2];
+            did_work = 1;
+
+            if (total_len > hdr_len) {
+                int s = noble_net_process_eth_frame(
+                    st,
+                    &g_rx_bufs[id][hdr_len],
+                    (size_t)total_len - hdr_len,
+                    virtio_emit_frame_cb,
+                    NULL);
+                if (s != 0) {
+                    shutdown_req = 1;
+                }
+            }
+
+            rxq->desc[id].addr = (uint64_t)(uintptr_t)&g_rx_bufs[id][0];
+            rxq->desc[id].len = NOBLE_PKT_BUF_SIZE;
+            rxq->desc[id].flags = VIRTQ_DESC_F_WRITE;
+            rxq->desc[id].next = 0u;
+
+            int64_t rrc = g_noble_virtio_recycle_fn(
+                (volatile void *)rxq->avail,
+                g_rx_owner_table,
+                &g_rx_shadow_avail_idx,
+                (int64_t)(uint64_t)id);
+            g_noble_virtio_recycle_calls++;
+            if (rrc != 1) {
+                g_noble_virtio_recycle_rejects++;
+            }
+
+            if (shutdown_req != 0) {
+                break;
+            }
+        }
+    } else {
+        uint16_t mask = (uint16_t)(rxq->qsz - 1u);
+        cpu_mb();
+        while (rxq->last_used_idx != rxq->used->idx) {
+            uint16_t u_slot = (uint16_t)(rxq->last_used_idx & mask);
+            uint32_t id = rxq->used->ring[u_slot].id;
+            uint32_t total_len = rxq->used->ring[u_slot].len;
+            rxq->last_used_idx++;
+            did_work = 1;
+
+            if (id < rxq->n_bufs) {
+                if (total_len > hdr_len && total_len <= NOBLE_PKT_BUF_SIZE) {
+                    int s = noble_net_process_eth_frame(
+                        st,
+                        &g_rx_bufs[id][hdr_len],
+                        (size_t)total_len - hdr_len,
+                        virtio_emit_frame_cb,
+                        NULL);
+                    if (s != 0) {
+                        shutdown_req = 1;
+                    }
+                }
+
+                /* Immediately recycle RX descriptor back to device */
+                rxq->desc[id].addr = (uint64_t)(uintptr_t)&g_rx_bufs[id][0];
+                rxq->desc[id].len = NOBLE_PKT_BUF_SIZE;
+                rxq->desc[id].flags = VIRTQ_DESC_F_WRITE;
+                rxq->desc[id].next = 0u;
+
+                uint16_t a_slot = (uint16_t)(rxq->avail->idx & mask);
+                rxq->avail->ring[a_slot] = (uint16_t)id;
+                cpu_mb();
+                rxq->avail->idx++;
+            }
+
+            if (shutdown_req != 0) {
+                break;
+            }
+        }
+    }
+#endif
 
     if (did_work != 0) {
         cpu_mb();
