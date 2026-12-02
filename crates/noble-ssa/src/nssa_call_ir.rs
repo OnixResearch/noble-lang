@@ -89,6 +89,78 @@ pub enum BuiltinCalleeKind {
     BytesEqAvx512,
     Rfc1071CksumU8,
     RespIndexLfAvx512,
+    K1BaseScalar,
+    K1FastBitmask,
+    K1Avx2Lut,
+}
+
+/// Hardware ISA eligibility requirement attached strictly to a concrete implementation
+/// (`CalleeRecord`), NEVER hashed into the abstract behavioral `contract_blake3` (`NSSA-1.6`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsaRequirement {
+    /// Baseline x86_64 scalar instructions (runs on all x86_64 CPUs).
+    #[default]
+    BaselineX86_64,
+    /// Requires AVX2 256-bit YMM (`XCR0[2:1]=11b` + CPUID AVX2 + POPCNT).
+    Avx2YmmXcr0,
+    /// Requires AVX-512BW 512-bit ZMM (`XCR0[7:5,2:1]` + CPUID AVX512F/BW).
+    Avx512BwZmmXcr0,
+}
+
+impl IsaRequirement {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BaselineX86_64 => "baseline_x86_64",
+            Self::Avx2YmmXcr0 => "avx2_ymm_xcr0",
+            Self::Avx512BwZmmXcr0 => "avx512bw_zmm_xcr0",
+        }
+    }
+}
+
+/// Target hardware ISA capability profile checked by `noble-pcc verify-linked-pcc --target-profile`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TargetIsaProfile {
+    X86_64Baseline,
+    X86_64Avx2,
+    #[default]
+    X86_64Avx512,
+}
+
+impl TargetIsaProfile {
+    pub fn parse_cli(s: &str) -> Result<Self, CallError> {
+        match s.trim() {
+            "x86_64-baseline" => Ok(Self::X86_64Baseline),
+            "x86_64-avx2" => Ok(Self::X86_64Avx2),
+            "x86_64-avx512" => Ok(Self::X86_64Avx512),
+            other => Err(CallError::new(
+                "E_CALL_INVALID_TARGET_PROFILE",
+                format!(
+                    "unsupported --target-profile `{other}` (expected x86_64-baseline, x86_64-avx2, or x86_64-avx512)"
+                ),
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64Baseline => "x86_64-baseline",
+            Self::X86_64Avx2 => "x86_64-avx2",
+            Self::X86_64Avx512 => "x86_64-avx512",
+        }
+    }
+
+    /// `InstallOK(target, impl)`: true iff target hardware profile satisfies `req`.
+    pub fn satisfies(self, req: IsaRequirement) -> bool {
+        match self {
+            Self::X86_64Baseline => matches!(req, IsaRequirement::BaselineX86_64),
+            Self::X86_64Avx2 => {
+                matches!(req, IsaRequirement::BaselineX86_64 | IsaRequirement::Avx2YmmXcr0)
+            }
+            Self::X86_64Avx512 => true,
+        }
+    }
 }
 
 /// Origin of a registered callee: either one of the 4 formally proved leaf kernels (`depth = 1`)
@@ -127,6 +199,18 @@ pub enum CalleeMemoryEffect {
     ReadOnly,
     /// Callee writes `out_offsets[0 .. 8 * min(hits, max_offsets))` (param 1).
     WritesOutOffsetsU64,
+    /// Callee writes a single 8-byte little-endian count to `out_stats[0..8)` (param 1).
+    WritesOutStatsU64,
+}
+
+impl CalleeMemoryEffect {
+    pub fn canonical_tag(self) -> u8 {
+        match self {
+            Self::ReadOnly => 1,
+            Self::WritesOutOffsetsU64 => 2,
+            Self::WritesOutStatsU64 => 3,
+        }
+    }
 }
 
 /// Exported contract + verified machine bytes for a content-addressed callee in `CalleeRegistry`.
@@ -160,6 +244,9 @@ pub struct CalleeRecord {
     pub memory_effect: CalleeMemoryEffect,
     /// Human-readable precondition summary matching Lean `CalleeContract.precond`.
     pub precond_summary: String,
+    /// Hardware ISA eligibility requirement (attached to implementation, NOT `contract_blake3`).
+    #[serde(default)]
+    pub isa_required: IsaRequirement,
 }
 
 impl CalleeRecord {
@@ -198,6 +285,241 @@ pub const RESP_INDEX_LF_TEXT_HEX: &str = "31c04885d20f8eb30000004885c90f8eaa0000
 /// Schema tag for persisted certified callee stores (used for depth >= 3 composition).
 pub const CALLEE_STORE_SCHEMA: &str = "noble-pcc-callee-store/v1";
 
+/// Canonical `.nssa` source for `k1_base_scalar` (naive scalar equality-tree impl of `byte_class_scanner`).
+pub const K1_BASE_SCALAR_CANONICAL_SSA: &str = "fn k1_base_scalar(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {\n  // Naive scalar equality-tree RESP control byte counter (`k1BaseBytes`, 101 B)\n  %cnt = iterate %n (%i, %acc = 0) {\n    %b = buf.load.u8 %input, %i\n    %hit = i64.or (i64.eq %b, 10), (i64.or (i64.eq %b, 13), (i64.or (i64.eq %b, 36), (i64.or (i64.eq %b, 42), (i64.or (i64.eq %b, 43), (i64.or (i64.eq %b, 45), (i64.eq %b, 58))))))\n    %next = i64.add %acc, %hit\n    yield %next\n  }\n  buf.store %out_stats, 0, %cnt\n  ret %cnt\n}";
+
+/// Canonical `.nssa` source for `k1_fast_bitmask` (64-bit bitmask-shift impl of `byte_class_scanner`).
+pub const K1_FAST_BITMASK_CANONICAL_SSA: &str = "fn k1_fast_bitmask(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {\n  // 64-bit bitmask-shift RESP control byte counter (`k1FastBytes`, 69 B)\n  %cnt = iterate %n (%i, %acc = 0) {\n    %b = buf.load.u8 %input, %i\n    %in_lo = i64.ult %b, 64\n    %bit = i64.and (i64.shr 0x04002c1000002400, %b), 1\n    %hit = i64.and %in_lo, %bit\n    %next = i64.add %acc, %hit\n    yield %next\n  }\n  buf.store %out_stats, 0, %cnt\n  ret %cnt\n}";
+
+/// Canonical `.nssa` source for `k1_avx2_lut` (32-byte AVX2 `vpshufb` nibble-LUT SIMD impl of `byte_class_scanner`).
+pub const K1_AVX2_LUT_CANONICAL_SSA: &str = "fn k1_avx2_lut(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {\n  // 32B/iter AVX2 vpshufb nibble-LUT + popcnt RESP control byte counter (`k1Avx2Bytes`, 231 B)\n  %cnt = iterate %n (%i, %acc = 0) {\n    %b = buf.load.u8 %input, %i\n    %in_lo = i64.ult %b, 64\n    %bit = i64.and (i64.shr 0x04002c1000002400, %b), 1\n    %hit = i64.and %in_lo, %bit\n    %next = i64.add %acc, %hit\n    yield %next\n  }\n  buf.store %out_stats, 0, %cnt\n  ret %cnt\n}";
+
+/// Exact 101-byte standalone PIC `k1_base_scalar` machine code (`X86_64LoopInv.k1BaseBytes`).
+pub const K1_BASE_SCALAR_TEXT_HEX: &str = "4885d27e5a5331c00f1f8400000000000fb60f80f924410f94c080f92b410f94c180f93a410f94c280f92d410f94c380f90d0f94c34508c14508d34508cb80e1df80f90a0f94c108d94408d90fb6c94801c848ffc748ffca75b65b488906c331c0488906c3";
+
+/// Exact 69-byte standalone PIC `k1_fast_bitmask` machine code (`X86_64LoopInv.k1FastBytes`).
+pub const K1_FAST_BITMASK_TEXT_HEX: &str = "31c04885d27e3a49b800240000102c0004662e0f1f8400000000000f1f4400000fb60f4d89c149d3e94531d280f940410f92c24521ca4c01d048ffc748ffca75df488906c3";
+
+/// Exact 231-byte standalone PIC `k1_avx2_lut` machine code (`X86_64Avx2Sem.k1Avx2Bytes`).
+pub const K1_AVX2_LUT_TEXT_HEX: &str = "31c04885d20f8ed80000004531c04883fa200f829d000000b90f000000c5f96ec1c4e27d78c048b90000000002000000c4e1f96ec948b90000070200030000c4e1f96ed1c5f16ccac4e37538c901b901000204c5f96ed1c4e36d38d201c5e1efdb4889d14883e1e00f1f840000000000c4a17e6f2407c5d571d404c5dddbe0c4e27500e4c5d5dbe8c4e26d00edc5d5dbe4c5dd74e3c57dd7cc41f7d1f3450fb8c94c01c84983c0204939c872c3c5f8774939d0732e49b900240000102c000490420fb60c074531d280f940410f92c24d89cb49d3eb4521da4c01d049ffc04939d072dd488906c3";
+
+/// Domain separation tag for first-class content-addressed abstract behavioral contracts (`NSSA-1.6`).
+pub const PCC_CONTRACT_DOMAIN: &str = "noble-pcc-contract/v1";
+
+/// Canonical `contract_blake3` for `byte_class_scanner` (`X86_64ContractSwapSem.byteClassScannerContractHash`).
+pub const BYTE_CLASS_SCANNER_CONTRACT_BLAKE3: &str =
+    "a3c3979e072b2621d3341fbf2a59790fe08fe81a0321938d00cd8b86ae13f49d";
+
+/// Compute canonical domain-separated `contract_blake3` hashing ONLY behavioral interface fields
+/// (`contract_name`, `lean_contract_ident`, `arity`, `memory_effect`, `max_stack_bytes`,
+/// `entry_pre_summary`) — ZERO implementation code, ZERO machine bytes, and ZERO hardware ISA tags!
+pub fn compute_contract_blake3(
+    contract_name: &str,
+    lean_contract_ident: &str,
+    arity: usize,
+    memory_effect: CalleeMemoryEffect,
+    max_stack_bytes: usize,
+    entry_pre_summary: &str,
+) -> String {
+    let mut payload = Vec::with_capacity(256);
+    payload.extend_from_slice(contract_name.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(lean_contract_ident.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(&(arity as u64).to_le_bytes());
+    payload.push(memory_effect.canonical_tag());
+    payload.extend_from_slice(&(max_stack_bytes as u64).to_le_bytes());
+    payload.extend_from_slice(entry_pre_summary.as_bytes());
+    payload.push(0);
+    blake3_domain(PCC_CONTRACT_DOMAIN, &payload)
+}
+
+/// First-class content-addressed abstract behavioral contract (`NSSA-1.6`).
+///
+/// Binds callers strictly to behavioral semantics (`contract_blake3`) while allowing zero-trust
+/// verified late binding across any `nanoda_bin`-certified implementation in `admitted_impls`.
+/// Hardware ISA requirements live strictly on each `CalleeRecord`, NOT in `contract_blake3`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbstractContractRecord {
+    pub contract_name: String,
+    pub contract_blake3: String,
+    pub lean_contract_ident: String,
+    pub arity: usize,
+    pub memory_effect: CalleeMemoryEffect,
+    pub max_stack_bytes: usize,
+    pub entry_pre_summary: String,
+    /// Canonical names of `nanoda_bin`-certified implementations satisfying this contract.
+    pub admitted_impls: Vec<String>,
+}
+
+/// Registry of first-class canonical abstract behavioral contracts (`NSSA-1.6`).
+#[derive(Clone, Debug)]
+pub struct ContractRegistry {
+    contracts: Vec<AbstractContractRecord>,
+}
+
+impl ContractRegistry {
+    /// Construct the canonical contract registry covering `byte_class_scanner` (3 proved impls)
+    /// plus the 4 existing leaf kernel contracts.
+    pub fn builtin_contracts() -> Self {
+        let mut reg = Self {
+            contracts: Vec::new(),
+        };
+
+        reg.register(
+            "byte_class_scanner",
+            "X86_64ContractSwapSem.byteClassScannerContract",
+            3,
+            CalleeMemoryEffect::WritesOutStatsU64,
+            8,
+            "0 <= n < 2^62; readable [input, input + n); writable [out_stats, out_stats + 8)",
+            vec![
+                "k1_base_scalar".to_string(),
+                "k1_fast_bitmask".to_string(),
+                "k1_avx2_lut".to_string(),
+            ],
+            Some(BYTE_CLASS_SCANNER_CONTRACT_BLAKE3),
+        );
+
+        reg.register(
+            "fnv1a_hash_u8",
+            "X86_64CallLinkSem.fnv1aHashU8Contract",
+            2,
+            CalleeMemoryEffect::ReadOnly,
+            0,
+            "0 <= n < 2^62; readable [input, input + n)",
+            vec!["fnv1a_hash_u8".to_string()],
+            None,
+        );
+
+        reg.register(
+            "bytes_eq_avx512",
+            "X86_64CallLinkSem.bytesEqAvx512Contract",
+            3,
+            CalleeMemoryEffect::ReadOnly,
+            0,
+            "0 <= n < 2^62; readable [a, a + n) and [b, b + n)",
+            vec!["bytes_eq_avx512".to_string()],
+            None,
+        );
+
+        reg.register(
+            "rfc1071_cksum_u8",
+            "X86_64CallLinkSem.rfc1071CksumU8Contract",
+            3,
+            CalleeMemoryEffect::ReadOnly,
+            0,
+            "0 <= n < 2^30, 0 <= init_sum < 2^32; readable [data, data + n)",
+            vec!["rfc1071_cksum_u8".to_string()],
+            None,
+        );
+
+        reg.register(
+            "resp_index_lf_avx512",
+            "X86_64CallLinkSem.respIndexLfAvx512Contract",
+            4,
+            CalleeMemoryEffect::WritesOutOffsetsU64,
+            0,
+            "0 <= n < 2^62, 0 <= max_offsets < 2^59; readable [input, input+n), writable [out, out+8*max_offsets)",
+            vec!["resp_index_lf_avx512".to_string()],
+            None,
+        );
+
+        reg
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &mut self,
+        contract_name: &str,
+        lean_contract_ident: &str,
+        arity: usize,
+        memory_effect: CalleeMemoryEffect,
+        max_stack_bytes: usize,
+        entry_pre_summary: &str,
+        admitted_impls: Vec<String>,
+        expected_hash: Option<&str>,
+    ) {
+        let contract_blake3 = compute_contract_blake3(
+            contract_name,
+            lean_contract_ident,
+            arity,
+            memory_effect,
+            max_stack_bytes,
+            entry_pre_summary,
+        );
+        if let Some(exp) = expected_hash {
+            assert_eq!(
+                contract_blake3, exp,
+                "canonical contract `{contract_name}` BLAKE3 mismatch vs X86_64ContractSwapSem"
+            );
+        }
+        self.contracts.push(AbstractContractRecord {
+            contract_name: contract_name.to_string(),
+            contract_blake3,
+            lean_contract_ident: lean_contract_ident.to_string(),
+            arity,
+            memory_effect,
+            max_stack_bytes,
+            entry_pre_summary: entry_pre_summary.to_string(),
+            admitted_impls,
+        });
+    }
+
+    pub fn all(&self) -> &[AbstractContractRecord] {
+        &self.contracts
+    }
+
+    /// Resolve a contract strictly by BLAKE3 hash (full 64-hex or unique `>= 8` hex prefix).
+    pub fn resolve_by_hash(&self, hash_query: &str) -> Result<&AbstractContractRecord, CallError> {
+        let q = hash_query.trim().to_ascii_lowercase();
+        if q.len() < 8 || q.len() > 64 || !q.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CallError::new(
+                "E_CALL_UNKNOWN_CONTRACT",
+                format!(
+                    "invalid contract BLAKE3 selector `{hash_query}` (expected 8..=64 hex chars)"
+                ),
+            ));
+        }
+        let matches: Vec<&AbstractContractRecord> = self
+            .contracts
+            .iter()
+            .filter(|c| c.contract_blake3.starts_with(&q))
+            .collect();
+        match matches.len() {
+            0 => Err(CallError::new(
+                "E_CALL_UNKNOWN_CONTRACT",
+                format!("no registered abstract contract matches BLAKE3 `{hash_query}`"),
+            )),
+            1 => Ok(matches[0]),
+            n => Err(CallError::new(
+                "E_CALL_AMBIGUOUS_CONTRACT",
+                format!("ambiguous contract BLAKE3 prefix `{hash_query}` matched {n} contracts"),
+            )),
+        }
+    }
+
+    /// Resolve a contract by exact canonical name or BLAKE3 hash/prefix.
+    pub fn resolve_by_name_or_hash(
+        &self,
+        selector: &str,
+    ) -> Result<&AbstractContractRecord, CallError> {
+        let s = selector.trim();
+        if let Some(c) = self.contracts.iter().find(|c| c.contract_name == s) {
+            return Ok(c);
+        }
+        self.resolve_by_hash(s)
+    }
+
+    /// Check whether `impl_canonical_name` is admitted by `contract`.
+    pub fn admits_impl(contract: &AbstractContractRecord, impl_canonical_name: &str) -> bool {
+        contract
+            .admitted_impls
+            .iter()
+            .any(|name| name == impl_canonical_name)
+    }
+}
+
 /// Schema tag for strictly data-only untrusted link manifest witnesses emitted by `noble-lower`.
 /// Carries ZERO Lean source, ZERO proof tactics, and ZERO authoritative machine bytes.
 pub const LINKED_CALL_WITNESS_SCHEMA: &str = "noble-linked-call-witness/v1";
@@ -223,6 +545,9 @@ pub struct LinkedCalleeWitness {
     pub byte_len: usize,
     pub arity: usize,
     pub static_stack_bytes: usize,
+    /// Optional abstract behavioral contract BLAKE3 (`NSSA-1.6` verified late binding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_blake3: Option<String>,
 }
 
 /// Strictly data-only untrusted link manifest witness emitted by `noble-lower compile-linked-call`.
@@ -252,7 +577,8 @@ pub struct CalleeRegistry {
 }
 
 impl CalleeRegistry {
-    /// Construct the canonical registry pre-populated with our 4 already-proved Noble kernels.
+    /// Construct the canonical registry pre-populated with our 7 already-proved Noble kernels
+    /// (4 original leaf kernels + 3 `byte_class_scanner` contract implementations).
     pub fn with_builtin_proved_kernels() -> Self {
         let mut reg = Self {
             records: Vec::new(),
@@ -272,6 +598,7 @@ impl CalleeRegistry {
             0,
             CalleeMemoryEffect::ReadOnly,
             "0 <= n < 2^62; readable [input, input + n)",
+            IsaRequirement::BaselineX86_64,
         );
 
         reg.register_builtin(
@@ -287,6 +614,7 @@ impl CalleeRegistry {
             0,
             CalleeMemoryEffect::ReadOnly,
             "0 <= n < 2^62; readable [a, a + n) and [b, b + n)",
+            IsaRequirement::Avx512BwZmmXcr0,
         );
 
         reg.register_builtin(
@@ -302,6 +630,7 @@ impl CalleeRegistry {
             0,
             CalleeMemoryEffect::ReadOnly,
             "0 <= n < 2^30, 0 <= init_sum < 2^32; readable [data, data + n)",
+            IsaRequirement::BaselineX86_64,
         );
 
         reg.register_builtin(
@@ -317,6 +646,55 @@ impl CalleeRegistry {
             0,
             CalleeMemoryEffect::WritesOutOffsetsU64,
             "0 <= n < 2^62, 0 <= max_offsets < 2^59; readable [input, input+n), writable [out, out+8*max_offsets)",
+            IsaRequirement::Avx512BwZmmXcr0,
+        );
+
+        reg.register_builtin(
+            BuiltinCalleeKind::K1BaseScalar,
+            "k1_base_scalar",
+            "byteClassScannerContract",
+            "X86_64ContractSwapSem.k1_base_callee_sound",
+            K1_BASE_SCALAR_CANONICAL_SSA,
+            K1_BASE_SCALAR_TEXT_HEX,
+            101,
+            "8eb47303e105588033c27a895935d521a8083c89d9144cf978c52a6eaf5ed178",
+            3,
+            8,
+            CalleeMemoryEffect::WritesOutStatsU64,
+            "0 <= n < 2^62; readable [input, input + n); writable [out_stats, out_stats + 8)",
+            IsaRequirement::BaselineX86_64,
+        );
+
+        reg.register_builtin(
+            BuiltinCalleeKind::K1FastBitmask,
+            "k1_fast_bitmask",
+            "byteClassScannerContract",
+            "X86_64ContractSwapSem.k1_fast_callee_sound",
+            K1_FAST_BITMASK_CANONICAL_SSA,
+            K1_FAST_BITMASK_TEXT_HEX,
+            69,
+            "c4173211c0c276f9de62966e8b74fe1c5ad23a4aed9466dbf1a9728850543a50",
+            3,
+            0,
+            CalleeMemoryEffect::WritesOutStatsU64,
+            "0 <= n < 2^62; readable [input, input + n); writable [out_stats, out_stats + 8)",
+            IsaRequirement::BaselineX86_64,
+        );
+
+        reg.register_builtin(
+            BuiltinCalleeKind::K1Avx2Lut,
+            "k1_avx2_lut",
+            "byteClassScannerContract",
+            "X86_64ContractSwapSem.k1_avx2_callee_sound",
+            K1_AVX2_LUT_CANONICAL_SSA,
+            K1_AVX2_LUT_TEXT_HEX,
+            231,
+            "679bf300c16de684fec0af4e39823668b6b264f2422dec880bc37b3552680d50",
+            3,
+            0,
+            CalleeMemoryEffect::WritesOutStatsU64,
+            "0 <= n < 2^62; readable [input, input + n); writable [out_stats, out_stats + 8)",
+            IsaRequirement::Avx2YmmXcr0,
         );
 
         reg
@@ -337,6 +715,7 @@ impl CalleeRegistry {
         static_stack_bytes: usize,
         memory_effect: CalleeMemoryEffect,
         precond_summary: &str,
+        isa_required: IsaRequirement,
     ) {
         let text_bytes = hex_to_bytes(text_hex).expect("valid builtin callee hex");
         assert_eq!(
@@ -367,6 +746,7 @@ impl CalleeRegistry {
             static_stack_bytes,
             memory_effect,
             precond_summary: precond_summary.to_string(),
+            isa_required,
         };
         let idx = self.records.len();
         self.records.push(record);
@@ -466,6 +846,55 @@ impl CalleeRegistry {
     /// Return all registered callees in deterministic order.
     pub fn all(&self) -> &[CalleeRecord] {
         &self.records
+    }
+
+    /// Fetch a registered callee by canonical name.
+    pub fn find_by_name(&self, canonical_name: &str) -> Option<&CalleeRecord> {
+        self.records
+            .iter()
+            .find(|r| r.canonical_name == canonical_name)
+    }
+
+    /// Resolve a callee by canonical name OR BLAKE3 hash/prefix (without forcing arity yet),
+    /// verifying `.text` integrity fail-closed.
+    pub fn resolve_by_name_or_hash(&self, selector: &str) -> Result<&CalleeRecord, CallError> {
+        let s = selector.trim();
+        if let Some(rec) = self.find_by_name(s) {
+            Self::verify_record_integrity(rec)?;
+            return Ok(rec);
+        }
+        let q = s.to_ascii_lowercase();
+        if q.len() < 8 || q.len() > 64 || !q.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CallError::new(
+                "E_CALL_UNKNOWN_HASH",
+                format!(
+                    "no certified callee found matching `{selector}` (unknown name or invalid BLAKE3 selector)"
+                ),
+            ));
+        }
+        let matches: Vec<&CalleeRecord> = self
+            .records
+            .iter()
+            .filter(|rec| {
+                rec.ssa_blake3.starts_with(&q)
+                    || rec.raw_text_blake3.starts_with(&q)
+                    || rec.text_blake3.starts_with(&q)
+            })
+            .collect();
+        match matches.len() {
+            0 => Err(CallError::new(
+                "E_CALL_UNKNOWN_HASH",
+                format!("no certified callee found matching BLAKE3 hash `{selector}`"),
+            )),
+            1 => {
+                Self::verify_record_integrity(matches[0])?;
+                Ok(matches[0])
+            }
+            n => Err(CallError::new(
+                "E_CALL_AMBIGUOUS_HASH",
+                format!("ambiguous callee BLAKE3 prefix `{selector}` matched {n} records"),
+            )),
+        }
     }
 
     /// Fetch a built-in callee by kind.
@@ -866,10 +1295,23 @@ pub struct ResolvedCallee {
     pub arity: usize,
     pub static_stack_bytes: usize,
     pub text_bytes: Vec<u8>,
+    /// Optional abstract behavioral contract BLAKE3 when bound via `call @contract#<hash>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_blake3: Option<String>,
+    /// Contract's exported static stack ceiling (`Some(max_stack_bytes)` when contract-bound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_max_stack_bytes: Option<usize>,
+    /// Hardware ISA eligibility requirement of the selected implementation.
+    #[serde(default)]
+    pub isa_required: IsaRequirement,
 }
 
 impl ResolvedCallee {
-    fn from_record(callee_idx: usize, rec: &CalleeRecord) -> Self {
+    fn from_record(
+        callee_idx: usize,
+        rec: &CalleeRecord,
+        contract: Option<&AbstractContractRecord>,
+    ) -> Self {
         Self {
             callee_idx,
             origin: rec.origin.clone(),
@@ -882,7 +1324,24 @@ impl ResolvedCallee {
             arity: rec.arity,
             static_stack_bytes: rec.static_stack_bytes,
             text_bytes: rec.text_bytes.clone(),
+            contract_blake3: contract.map(|c| c.contract_blake3.clone()),
+            contract_max_stack_bytes: contract.map(|c| c.max_stack_bytes),
+            isa_required: rec.isa_required,
         }
+    }
+
+    /// Effective stack budget contributed by this callee to `staticStackBound` (contract ceiling
+    /// when contract-bound so caller stack bound is invariant across implementation swaps!).
+    pub fn effective_stack_bytes(&self) -> usize {
+        self.contract_max_stack_bytes
+            .unwrap_or(self.static_stack_bytes)
+    }
+
+    /// Expected `ScalarCallStmt::Call.callee_hash` for this link entry.
+    pub fn expected_call_hash(&self) -> &str {
+        self.contract_blake3
+            .as_deref()
+            .unwrap_or(&self.raw_text_blake3)
     }
 }
 
@@ -941,10 +1400,17 @@ pub fn compute_canonical_prog_blake3(
     buf.extend_from_slice(&(prog.ret_slot as u32).to_le_bytes());
     buf.extend_from_slice(&(callees.len() as u32).to_le_bytes());
     for c in callees {
-        buf.extend_from_slice(c.ssa_blake3.as_bytes());
-        buf.push(0);
-        buf.extend_from_slice(c.raw_text_blake3.as_bytes());
-        buf.push(0);
+        if let Some(contract_hash) = &c.contract_blake3 {
+            // Contract-bound calls commit ONLY to `contract_blake3` (invariant across impl swaps!).
+            buf.push(0xFC);
+            buf.extend_from_slice(contract_hash.as_bytes());
+            buf.push(0);
+        } else {
+            buf.extend_from_slice(c.ssa_blake3.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(c.raw_text_blake3.as_bytes());
+            buf.push(0);
+        }
     }
     // Commit entry_pre deterministically if non-empty (backwards-compatible hash for empty pre).
     if !entry_pre.is_empty() {
@@ -1068,14 +1534,20 @@ struct Parser<'a> {
     lines: Vec<(usize, String)>,
     pos: usize,
     registry: &'a CalleeRegistry,
+    contracts: ContractRegistry,
+    contract_impls: &'a BTreeMap<String, String>,
     slots: BTreeMap<String, usize>,
     next_slot: usize,
     callees: Vec<ResolvedCallee>,
-    callee_by_raw_hash: BTreeMap<String, usize>,
+    callee_by_link_key: BTreeMap<String, usize>,
 }
 
 impl<'a> Parser<'a> {
-    fn new(source: &str, registry: &'a CalleeRegistry) -> Self {
+    fn new(
+        source: &str,
+        registry: &'a CalleeRegistry,
+        contract_impls: &'a BTreeMap<String, String>,
+    ) -> Self {
         let mut lines = Vec::new();
         for (idx, raw) in source.lines().enumerate() {
             let stripped = strip_line_comment(raw).trim();
@@ -1087,10 +1559,12 @@ impl<'a> Parser<'a> {
             lines,
             pos: 0,
             registry,
+            contracts: ContractRegistry::builtin_contracts(),
+            contract_impls,
             slots: BTreeMap::new(),
             next_slot: 4, // slots 0..3 reserved for System V args (rdi, rsi, rdx, rcx)
             callees: Vec::new(),
-            callee_by_raw_hash: BTreeMap::new(),
+            callee_by_link_key: BTreeMap::new(),
         }
     }
 
@@ -1144,14 +1618,117 @@ impl<'a> Parser<'a> {
         arity: usize,
     ) -> Result<(usize, String), CallError> {
         let rec = self.registry.resolve_by_hash(hash_selector, arity)?;
-        if let Some(&idx) = self.callee_by_raw_hash.get(&rec.raw_text_blake3) {
+        let key = format!("raw:{}", rec.raw_text_blake3);
+        if let Some(&idx) = self.callee_by_link_key.get(&key) {
             return Ok((idx, rec.raw_text_blake3.clone()));
         }
         let idx = self.callees.len();
-        self.callees.push(ResolvedCallee::from_record(idx, rec));
-        self.callee_by_raw_hash
-            .insert(rec.raw_text_blake3.clone(), idx);
+        self.callees
+            .push(ResolvedCallee::from_record(idx, rec, None));
+        self.callee_by_link_key.insert(key, idx);
         Ok((idx, rec.raw_text_blake3.clone()))
+    }
+
+    fn resolve_contract_entry(
+        &mut self,
+        contract_hash_selector: &str,
+        arity: usize,
+    ) -> Result<(usize, String), CallError> {
+        let contract = self.contracts.resolve_by_hash(contract_hash_selector)?.clone();
+        if contract.arity != arity {
+            return Err(CallError::new(
+                "E_CALL_ARITY_MISMATCH",
+                format!(
+                    "contract `{}` (#{}) expects {} arguments, got {}",
+                    contract.contract_name,
+                    &contract.contract_blake3[..12],
+                    contract.arity,
+                    arity
+                ),
+            ));
+        }
+
+        let key = format!("contract:{}", contract.contract_blake3);
+        if let Some(&idx) = self.callee_by_link_key.get(&key) {
+            return Ok((idx, contract.contract_blake3));
+        }
+
+        // Find any explicit `--contract-impl <contract_name_or_hash>=<impl_name_or_hash>` override.
+        let mut selected_override: Option<&str> = None;
+        for (k, v) in self.contract_impls {
+            let kt = k.trim();
+            if kt == contract.contract_name
+                || (kt.len() >= 8
+                    && kt.bytes().all(|b| b.is_ascii_hexdigit())
+                    && contract
+                        .contract_blake3
+                        .starts_with(&kt.to_ascii_lowercase()))
+            {
+                selected_override = Some(v.as_str());
+                break;
+            }
+        }
+
+        let impl_selector = selected_override
+            .or_else(|| contract.admitted_impls.first().map(String::as_str))
+            .ok_or_else(|| {
+                CallError::new(
+                    "E_CALL_CONTRACT_IMPL_UNVERIFIED",
+                    format!(
+                        "contract `{}` has no admitted verified implementations",
+                        contract.contract_name
+                    ),
+                )
+            })?;
+
+        let rec = self.registry.resolve_by_name_or_hash(impl_selector).map_err(|e| {
+            CallError::new(
+                "E_CALL_CONTRACT_IMPL_UNVERIFIED",
+                format!(
+                    "contract `{}` selected unknown/unverified implementation `{impl_selector}`: {}",
+                    contract.contract_name, e.message
+                ),
+            )
+        })?;
+
+        if !ContractRegistry::admits_impl(&contract, &rec.canonical_name) {
+            return Err(CallError::new(
+                "E_CALL_CONTRACT_MISMATCH",
+                format!(
+                    "implementation `{}` does not satisfy contract `{}` (#{})",
+                    rec.canonical_name,
+                    contract.contract_name,
+                    &contract.contract_blake3[..12]
+                ),
+            ));
+        }
+        if rec.arity != contract.arity {
+            return Err(CallError::new(
+                "E_CALL_ARITY_MISMATCH",
+                format!(
+                    "implementation `{}` arity {} != contract `{}` arity {}",
+                    rec.canonical_name, rec.arity, contract.contract_name, contract.arity
+                ),
+            ));
+        }
+        if rec.static_stack_bytes > contract.max_stack_bytes {
+            return Err(CallError::new(
+                "E_CALL_CONTRACT_STACK_EXCEEDED",
+                format!(
+                    "implementation `{}` stack {} B exceeds contract `{}` ceiling {} B",
+                    rec.canonical_name,
+                    rec.static_stack_bytes,
+                    contract.contract_name,
+                    contract.max_stack_bytes
+                ),
+            ));
+        }
+
+        let idx = self.callees.len();
+        self.callees
+            .push(ResolvedCallee::from_record(idx, rec, Some(&contract)));
+        self.callee_by_link_key.insert(key, idx);
+        Ok((idx, contract.contract_blake3))
     }
 
     fn parse_pre_directive(
@@ -1549,8 +2126,8 @@ impl<'a> Parser<'a> {
             )
         })?;
         let target = call_expr[..open].trim();
-        let hash_selector = if let Some((_, h)) = target.split_once('#') {
-            h.trim()
+        let (target_label, hash_selector) = if let Some((lbl, h)) = target.split_once('#') {
+            (lbl.trim(), h.trim())
         } else {
             return Err(CallError::new(
                 "E_CALL_UNKNOWN_HASH",
@@ -1578,7 +2155,13 @@ impl<'a> Parser<'a> {
             ));
         }
 
-        let (callee_idx, callee_hash) = self.resolve_callee_entry(hash_selector, arg_slots.len())?;
+        let is_contract_binding =
+            target_label == "@contract" || target_label.starts_with("@contract:");
+        let (callee_idx, callee_hash) = if is_contract_binding {
+            self.resolve_contract_entry(hash_selector, arg_slots.len())?
+        } else {
+            self.resolve_callee_entry(hash_selector, arg_slots.len())?
+        };
         let dst = self.get_or_alloc_var(lhs)?;
         Ok(ScalarCallStmt::Call {
             dst,
@@ -2090,12 +2673,24 @@ fn parse_u64_imm(tok: &str, line_no: usize) -> Result<u64, CallError> {
     }
 }
 
-/// Parse a Noble SSA-with-`call` function and resolve every `call` site strictly by BLAKE3 hash.
+/// Parse a Noble SSA-with-`call` function and resolve every `call` site strictly by BLAKE3 hash
+/// (using default admitted implementations for any `@contract#<contract_blake3>` bindings).
 pub fn parse_nssa_call_fn(
     source: &str,
     registry: &CalleeRegistry,
 ) -> Result<ParsedScalarCallFn, CallError> {
-    let mut p = Parser::new(source, registry);
+    let empty = BTreeMap::new();
+    parse_nssa_call_fn_with_contract_impls(source, registry, &empty)
+}
+
+/// Parse a Noble SSA-with-`call` function with explicit verified late-binding overrides
+/// (`contract_name_or_blake3 -> impl_name_or_blake3`) for `@contract#<contract_blake3>` call sites.
+pub fn parse_nssa_call_fn_with_contract_impls(
+    source: &str,
+    registry: &CalleeRegistry,
+    contract_impls: &BTreeMap<String, String>,
+) -> Result<ParsedScalarCallFn, CallError> {
+    let mut p = Parser::new(source, registry, contract_impls);
     p.parse_function()
 }
 
@@ -2252,6 +2847,51 @@ pub fn eval_builtin_callee(
             }
             Ok(hits.len() as u64)
         }
+        BuiltinCalleeKind::K1BaseScalar
+        | BuiltinCalleeKind::K1FastBitmask
+        | BuiltinCalleeKind::K1Avx2Lut => {
+            if args.len() != 3 {
+                return Err(CallError::new(
+                    "E_CALL_ARITY_MISMATCH",
+                    format!("byte_class_scanner expects 3 args, got {}", args.len()),
+                ));
+            }
+            let input = args[0] as usize;
+            let out_stats = args[1] as usize;
+            let n_signed = args[2] as i64;
+            let mut count: u64 = 0;
+            if n_signed > 0 {
+                let n = n_signed as usize;
+                let slice = mem.get(input..input.saturating_add(n)).ok_or_else(|| {
+                    CallError::new(
+                        "E_CALL_OOB_MEM",
+                        format!(
+                            "byte_class_scanner input [{input}, +{n}) out of bounds ({})",
+                            mem.len()
+                        ),
+                    )
+                })?;
+                for &b in slice {
+                    if matches!(b, b'\n' | b'\r' | b'$' | b'*' | b'+' | b'-' | b':') {
+                        count += 1;
+                    }
+                }
+            }
+            let out_end = out_stats.checked_add(8).ok_or_else(|| {
+                CallError::new("E_CALL_OOB_MEM", "byte_class_scanner out_stats overflow")
+            })?;
+            if out_end > mem.len() {
+                return Err(CallError::new(
+                    "E_CALL_OOB_MEM",
+                    format!(
+                        "byte_class_scanner out_stats [{out_stats}, +8) out of bounds ({})",
+                        mem.len()
+                    ),
+                ));
+            }
+            mem[out_stats..out_end].copy_from_slice(&count.to_le_bytes());
+            Ok(count)
+        }
     }
 }
 
@@ -2335,12 +2975,12 @@ fn eval_stmt(
                     format!("callee index {callee_idx} out of range"),
                 )
             })?;
-            if callee.raw_text_blake3 != *callee_hash {
+            if callee.expected_call_hash() != callee_hash {
                 return Err(CallError::new(
                     "E_CALL_CALLEE_HASH_MISMATCH",
                     format!(
                         "call site hash `{callee_hash}` != linked callee hash `{}`",
-                        callee.raw_text_blake3
+                        callee.expected_call_hash()
                     ),
                 ));
             }
@@ -2396,16 +3036,102 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_registry_has_all_four_proved_kernels_with_exact_hashes() {
+    fn builtin_registry_has_all_seven_proved_kernels_with_exact_hashes() {
         let reg = CalleeRegistry::with_builtin_proved_kernels();
-        assert_eq!(reg.all().len(), 4);
+        assert_eq!(reg.all().len(), 7);
         assert_eq!(reg.get_builtin(BuiltinCalleeKind::Fnv1aHashU8).text_bytes.len(), 47);
         assert_eq!(reg.get_builtin(BuiltinCalleeKind::BytesEqAvx512).text_bytes.len(), 134);
         assert_eq!(reg.get_builtin(BuiltinCalleeKind::Rfc1071CksumU8).text_bytes.len(), 215);
         assert_eq!(reg.get_builtin(BuiltinCalleeKind::RespIndexLfAvx512).text_bytes.len(), 191);
+        assert_eq!(reg.get_builtin(BuiltinCalleeKind::K1BaseScalar).text_bytes.len(), 101);
+        assert_eq!(reg.get_builtin(BuiltinCalleeKind::K1FastBitmask).text_bytes.len(), 69);
+        assert_eq!(reg.get_builtin(BuiltinCalleeKind::K1Avx2Lut).text_bytes.len(), 231);
+        assert_eq!(
+            reg.get_builtin(BuiltinCalleeKind::K1BaseScalar).isa_required,
+            IsaRequirement::BaselineX86_64
+        );
+        assert_eq!(
+            reg.get_builtin(BuiltinCalleeKind::K1FastBitmask).isa_required,
+            IsaRequirement::BaselineX86_64
+        );
+        assert_eq!(
+            reg.get_builtin(BuiltinCalleeKind::K1Avx2Lut).isa_required,
+            IsaRequirement::Avx2YmmXcr0
+        );
         for rec in reg.all() {
             CalleeRegistry::verify_record_integrity(rec).expect("integrity ok");
         }
+    }
+
+    #[test]
+    fn contract_bound_caller_ssa_blake3_is_invariant_across_three_impls() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let contracts = ContractRegistry::builtin_contracts();
+        let bcs = contracts
+            .resolve_by_name_or_hash("byte_class_scanner")
+            .expect("byte_class_scanner contract");
+        assert_eq!(bcs.contract_blake3, BYTE_CLASS_SCANNER_CONTRACT_BLAKE3);
+        assert_eq!(bcs.max_stack_bytes, 8);
+
+        let src = format!(
+            "@pre readable_slice 0 2 1048576\n\
+             @pre writable_const 1 8\n\
+             fn scan_resp(buf.u8 %buf, buf %out_stats, %n: i64) -> i64 {{\n\
+               %cnt = call @contract#{} (%buf, %out_stats, %n)\n\
+               ret %cnt\n\
+             }}\n",
+            bcs.contract_blake3
+        );
+
+        let mut map_base = BTreeMap::new();
+        map_base.insert("byte_class_scanner".to_string(), "k1_base_scalar".to_string());
+        let mut map_fast = BTreeMap::new();
+        map_fast.insert(bcs.contract_blake3.clone(), "k1_fast_bitmask".to_string());
+        let mut map_avx2 = BTreeMap::new();
+        map_avx2.insert(bcs.contract_blake3[..16].to_string(), "k1_avx2_lut".to_string());
+
+        let p_base = parse_nssa_call_fn_with_contract_impls(&src, &reg, &map_base).expect("base");
+        let p_fast = parse_nssa_call_fn_with_contract_impls(&src, &reg, &map_fast).expect("fast");
+        let p_avx2 = parse_nssa_call_fn_with_contract_impls(&src, &reg, &map_avx2).expect("avx2");
+
+        // Identical caller_ssa_blake3 & contract_blake3 despite 3 distinct implementations!
+        assert_eq!(p_base.canonical_ssa_blake3, p_fast.canonical_ssa_blake3);
+        assert_eq!(p_fast.canonical_ssa_blake3, p_avx2.canonical_ssa_blake3);
+        assert_eq!(p_base.callees[0].canonical_name, "k1_base_scalar");
+        assert_eq!(p_fast.callees[0].canonical_name, "k1_fast_bitmask");
+        assert_eq!(p_avx2.callees[0].canonical_name, "k1_avx2_lut");
+        assert_ne!(p_base.callees[0].raw_text_blake3, p_fast.callees[0].raw_text_blake3);
+        assert_ne!(p_fast.callees[0].raw_text_blake3, p_avx2.callees[0].raw_text_blake3);
+
+        // Exact reference interpreter agreement across all 3 impls + out_stats write
+        let mut mem_a = b"*2\r\n$3\r\nGET\r\n+OK\r\n:42\r\n-ERR\r\n\0\0\0\0\0\0\0\0".to_vec();
+        let n = mem_a.len() - 8;
+        let out_off = n as u64;
+        let mut mem_b = mem_a.clone();
+        let mut mem_c = mem_a.clone();
+        let ra = eval_scalar_call_fn(&p_base, [0, out_off, n as u64, 0], &mut mem_a).expect("eval a");
+        let rb = eval_scalar_call_fn(&p_fast, [0, out_off, n as u64, 0], &mut mem_b).expect("eval b");
+        let rc = eval_scalar_call_fn(&p_avx2, [0, out_off, n as u64, 0], &mut mem_c).expect("eval c");
+        assert_eq!(ra, 17);
+        assert_eq!(ra, rb);
+        assert_eq!(rb, rc);
+        assert_eq!(mem_a, mem_b);
+        assert_eq!(mem_b, mem_c);
+        assert_eq!(u64::from_le_bytes(mem_a[n..n + 8].try_into().unwrap()), 17);
+
+        // Wrong-contract impl override fails closed
+        let mut map_wrong = BTreeMap::new();
+        map_wrong.insert("byte_class_scanner".to_string(), "fnv1a_hash_u8".to_string());
+        let err = parse_nssa_call_fn_with_contract_impls(&src, &reg, &map_wrong)
+            .expect_err("wrong contract impl");
+        assert_eq!(err.code, "E_CALL_CONTRACT_MISMATCH");
+
+        // ISA profile eligibility check
+        assert!(TargetIsaProfile::X86_64Baseline.satisfies(IsaRequirement::BaselineX86_64));
+        assert!(!TargetIsaProfile::X86_64Baseline.satisfies(IsaRequirement::Avx2YmmXcr0));
+        assert!(TargetIsaProfile::X86_64Avx2.satisfies(IsaRequirement::Avx2YmmXcr0));
+        assert!(!TargetIsaProfile::X86_64Avx2.satisfies(IsaRequirement::Avx512BwZmmXcr0));
+        assert!(TargetIsaProfile::X86_64Avx512.satisfies(IsaRequirement::Avx512BwZmmXcr0));
     }
 
     #[test]

@@ -46,7 +46,7 @@ use noble_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
 use noble_lower::lsp_server::{run_check_cli, run_lsp_stdio, CheckCliArgs};
 use noble_lower::nssa_call_emit::{compile_and_link_scalar_call, linked_text_hex_diagnostic};
 use noble_lower::nssa_call_ir::{
-    eval_scalar_call_fn, hex_to_bytes, parse_nssa_call_fn, CalleeRegistry,
+    eval_scalar_call_fn, hex_to_bytes, parse_nssa_call_fn_with_contract_impls, CalleeRegistry,
 };
 use noble_lower::nssa_merkle::hash_nssa_source;
 use noble_lower::nssa_module::{lower_nssa_module_to_llvm, run_build_nssa, BuildNssaArgs};
@@ -203,6 +203,41 @@ fn default_nssa_filename() -> String {
 
 fn default_nssa_dir() -> String {
     ".".to_string()
+}
+
+fn parse_contract_impl_flags(
+    rest: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut i = 0usize;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        let spec_opt = if arg == "--contract-impl" {
+            let val = rest
+                .get(i + 1)
+                .ok_or_else(|| "--contract-impl requires <contract>=<impl>".to_string())?;
+            i += 2;
+            Some(val.as_str())
+        } else if let Some(val) = arg.strip_prefix("--contract-impl=") {
+            i += 1;
+            Some(val)
+        } else {
+            i += 1;
+            None
+        };
+        if let Some(spec) = spec_opt {
+            let (contract_key, impl_val) = spec.split_once('=').ok_or_else(|| {
+                format!("invalid --contract-impl `{spec}` (expected <contract_name_or_blake3>=<impl_name_or_blake3>)")
+            })?;
+            if contract_key.trim().is_empty() || impl_val.trim().is_empty() {
+                return Err(format!(
+                    "invalid --contract-impl `{spec}`: both contract and impl must be non-empty"
+                ));
+            }
+            map.insert(contract_key.trim().to_string(), impl_val.trim().to_string());
+        }
+    }
+    Ok(map)
 }
 
 fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
@@ -524,14 +559,17 @@ fn main() {
     if try_dispatch_pcc_cli(&args) {
         return;
     }
-    if args.get(1).map(String::as_str) == Some("compile-linked-call") {
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("compile-linked-call") | Some("lower-call")
+    ) {
         let rest = &args[2..];
         let nssa_path = match cli_arg_val(rest, "--nssa").or_else(|| cli_arg_val(rest, "--ssa")) {
             Some(p) => PathBuf::from(p),
             None => {
                 println!(
                     "{}",
-                    serde_json::json!({"status":"error","code":"E_USAGE","error":"compile-linked-call requires --nssa <FILE.nssa> --out-elf <OUT.so> --out-witness <WITNESS.json> [--callee-store <STORE.json>] [--out-json <RECEIPT.json>]"})
+                    serde_json::json!({"status":"error","code":"E_USAGE","error":"compile-linked-call requires --nssa <FILE.nssa> --out-elf <OUT.so> --out-witness <WITNESS.json> [--contract-impl <CONTRACT>=<IMPL>] [--callee-store <STORE.json>] [--out-json <RECEIPT.json>]"})
                 );
                 std::process::exit(2);
             }
@@ -540,6 +578,16 @@ fn main() {
         let out_witness = cli_arg_val(rest, "--out-witness").map(PathBuf::from);
         let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
         let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
+        let contract_impls = match parse_contract_impl_flags(rest) {
+            Ok(m) => m,
+            Err(msg) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":"E_USAGE","error":msg})
+                );
+                std::process::exit(2);
+            }
+        };
 
         let source = match std::fs::read_to_string(&nssa_path) {
             Ok(s) => s,
@@ -561,7 +609,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let parsed = match parse_nssa_call_fn(&source, &reg) {
+        let parsed = match parse_nssa_call_fn_with_contract_impls(&source, &reg, &contract_impls) {
             Ok(p) => p,
             Err(err) => {
                 println!(
@@ -650,6 +698,16 @@ fn main() {
         let mem_hex = cli_arg_val(rest, "--mem-hex").unwrap_or_default();
         let args_raw = cli_arg_val(rest, "--args").unwrap_or_default();
         let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
+        let contract_impls = match parse_contract_impl_flags(rest) {
+            Ok(m) => m,
+            Err(msg) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","code":"E_USAGE","error":msg})
+                );
+                std::process::exit(2);
+            }
+        };
         let mut call_args = [0u64; 4];
         for (idx, tok) in args_raw.split(',').enumerate() {
             if idx >= 4 {
@@ -704,7 +762,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let parsed = match parse_nssa_call_fn(&source, &reg) {
+        let parsed = match parse_nssa_call_fn_with_contract_impls(&source, &reg, &contract_impls) {
             Ok(p) => p,
             Err(err) => {
                 println!(

@@ -43,9 +43,10 @@ use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
-    parse_nssa_call_fn, BuiltinCalleeKind, CalleeMemoryEffect, CalleeOrigin, CalleeRecord,
-    CalleeRegistry, EntryExtentPre, LinkedCallWitness, ParsedScalarCallFn, ScalarCallProg,
-    ScalarCallStmt, LINKED_CALL_WITNESS_SCHEMA,
+    parse_nssa_call_fn, parse_nssa_call_fn_with_contract_impls, BuiltinCalleeKind,
+    CalleeMemoryEffect, CalleeOrigin, CalleeRecord, CalleeRegistry, ContractRegistry,
+    EntryExtentPre, IsaRequirement, LinkedCallWitness, ParsedScalarCallFn, ScalarCallProg,
+    ScalarCallStmt, TargetIsaProfile, LINKED_CALL_WITNESS_SCHEMA,
 };
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
@@ -89,7 +90,7 @@ pub const DEFAULT_LINKED_LEAN_TIMEOUT_MS: u64 = 120_000;
 /// Default `.olean` build timeout (ms) for building the `X86_64CallLinkSem` closure.
 const LINKED_OLEAN_BUILD_TIMEOUT_MS: u64 = 300_000;
 
-/// Strict topological order of Lean modules required by `X86_64CallLinkSem`.
+/// Strict topological order of Lean modules required by `X86_64CallLinkSem` + `X86_64ContractSwapSem`.
 pub const CALL_LINK_LEAN_MODULES: &[&str] = &[
     "NobleMemSem",
     "X86_64MemSem",
@@ -100,6 +101,7 @@ pub const CALL_LINK_LEAN_MODULES: &[&str] = &[
     "X86_64CksumSem",
     "X86_64RespIndexSem",
     "X86_64CallLinkSem",
+    "X86_64ContractSwapSem",
 ];
 
 const ALLOWED_WITNESS_KEYS: &[&str] = &[
@@ -122,6 +124,7 @@ const ALLOWED_WITNESS_CALLEE_KEYS: &[&str] = &[
     "byte_len",
     "arity",
     "static_stack_bytes",
+    "contract_blake3",
 ];
 
 static LINKED_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -161,6 +164,21 @@ pub struct VerifiedLinkedCalleeInfo {
     pub byte_len: usize,
     pub arity: usize,
     pub static_stack_bytes: usize,
+    /// Abstract behavioral contract BLAKE3 when bound via `call @contract#<hash>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_blake3: Option<String>,
+    /// Selected implementation's canonical SSA BLAKE3 (`NSSA-1.6` verified late binding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_impl_ssa_blake3: Option<String>,
+    /// Selected implementation's domain-separated `.text` BLAKE3 (`NSSA-1.6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_impl_text_blake3: Option<String>,
+    /// Hardware ISA eligibility requirement of the verified implementation.
+    #[serde(default)]
+    pub isa_required: IsaRequirement,
+    /// Contract static stack ceiling (bytes) when contract-bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_max_stack_bytes: Option<usize>,
 }
 
 /// Independent `nanoda_bin` (strict 8 MB stack) recheck report for linked PCC verification.
@@ -796,6 +814,208 @@ pub fn validate_entry_extent_pre_non_vacuous(
     Ok(())
 }
 
+/// Resolve witness-selected concrete implementations for any `@contract#<contract_blake3>` call
+/// sites against `noble-pcc`'s trusted `ContractRegistry` + `CalleeRegistry`, enforcing fail-closed:
+/// - `E_PCC_CONTRACT_MISMATCH`: missing/forged `contract_blake3` or wrong-contract substitution
+/// - `E_PCC_CONTRACT_IMPL_UNVERIFIED`: unknown or unverified implementation not in trusted store
+/// - `E_PCC_CONTRACT_STACK_EXCEEDED`: implementation stack usage exceeds contract ceiling
+/// - `E_PCC_CONTRACT_ISA_UNSUPPORTED`: target profile (`InstallOK`) does not satisfy `isa_required`
+pub fn resolve_contract_bound_witness_impls(
+    ssa_source: &str,
+    default_parsed: &ParsedScalarCallFn,
+    witness: &LinkedCallWitness,
+    registry: &CalleeRegistry,
+    target_profile: TargetIsaProfile,
+) -> Result<ParsedScalarCallFn, PccElfError> {
+    if witness.callees.len() != default_parsed.callees.len() {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_VERIFICATION_FAILED",
+            format!(
+                "witness callee count ({}) disagrees with consumer-parsed .nssa callee count ({})",
+                witness.callees.len(),
+                default_parsed.callees.len()
+            ),
+        ));
+    }
+
+    let contracts = ContractRegistry::builtin_contracts();
+    let mut overrides: BTreeMap<String, String> = BTreeMap::new();
+    let mut has_contract_site = false;
+
+    for (idx, (consumer_callee, w_callee)) in default_parsed
+        .callees
+        .iter()
+        .zip(witness.callees.iter())
+        .enumerate()
+    {
+        if let Some(expected_contract_hash) = &consumer_callee.contract_blake3 {
+            has_contract_site = true;
+            match w_callee.contract_blake3.as_deref() {
+                Some(wh) if wh == expected_contract_hash => {}
+                other => {
+                    return Err(PccElfError::new(
+                        "E_PCC_CONTRACT_MISMATCH",
+                        format!(
+                            "witness callee[{idx}] contract_blake3 ({other:?}) disagrees with consumer-parsed contract `{expected_contract_hash}`"
+                        ),
+                    ));
+                }
+            }
+
+            let contract = contracts
+                .resolve_by_hash(expected_contract_hash)
+                .map_err(|e| PccElfError::new("E_PCC_CONTRACT_MISMATCH", e.message))?;
+
+            // Look up the witness's chosen implementation strictly in trusted `CalleeRegistry`.
+            let found_impl = registry.all().iter().find(|rec| {
+                rec.raw_text_blake3 == w_callee.raw_text_blake3
+                    || rec.ssa_blake3 == w_callee.ssa_blake3
+                    || rec.canonical_name == w_callee.name
+            });
+            let Some(impl_rec) = found_impl else {
+                return Err(PccElfError::new(
+                    "E_PCC_CONTRACT_IMPL_UNVERIFIED",
+                    format!(
+                        "witness callee[{idx}] (`{}`) for contract `{}` is unknown/unverified in trusted store",
+                        w_callee.name, contract.contract_name
+                    ),
+                ));
+            };
+            CalleeRegistry::verify_record_integrity(impl_rec)
+                .map_err(|e| PccElfError::new(e.code, e.message))?;
+
+            // Reject substituting an impl proved for a DIFFERENT contract (e.g. fnv1a into byte_class_scanner).
+            if !ContractRegistry::admits_impl(contract, &impl_rec.canonical_name) {
+                return Err(PccElfError::new(
+                    "E_PCC_CONTRACT_MISMATCH",
+                    format!(
+                        "implementation `{}` is NOT proved to satisfy contract `{}` (#{})",
+                        impl_rec.canonical_name,
+                        contract.contract_name,
+                        &contract.contract_blake3[..12]
+                    ),
+                ));
+            }
+
+            // Reject stack usage exceeding the contract's exported static stack ceiling.
+            if w_callee.static_stack_bytes > contract.max_stack_bytes
+                || impl_rec.static_stack_bytes > contract.max_stack_bytes
+            {
+                return Err(PccElfError::new(
+                    "E_PCC_CONTRACT_STACK_EXCEEDED",
+                    format!(
+                        "implementation `{}` stack usage (witness={} B, trusted={} B) exceeds contract `{}` ceiling ({} B)",
+                        impl_rec.canonical_name,
+                        w_callee.static_stack_bytes,
+                        impl_rec.static_stack_bytes,
+                        contract.contract_name,
+                        contract.max_stack_bytes
+                    ),
+                ));
+            }
+
+            // Enforce hardware ISA eligibility (`InstallOK(target_profile, impl_rec)`).
+            if !target_profile.satisfies(impl_rec.isa_required) {
+                return Err(PccElfError::new(
+                    "E_PCC_CONTRACT_ISA_UNSUPPORTED",
+                    format!(
+                        "implementation `{}` requires ISA `{}` which is unsupported by target profile `{}`",
+                        impl_rec.canonical_name,
+                        impl_rec.isa_required.as_str(),
+                        target_profile.as_str()
+                    ),
+                ));
+            }
+
+            overrides.insert(
+                expected_contract_hash.clone(),
+                impl_rec.canonical_name.clone(),
+            );
+        } else {
+            if let Some(spurious) = &w_callee.contract_blake3 {
+                return Err(PccElfError::new(
+                    "E_PCC_CONTRACT_MISMATCH",
+                    format!(
+                        "witness callee[{idx}] injected contract_blake3 `{spurious}` on a direct callee call site"
+                    ),
+                ));
+            }
+            if !target_profile.satisfies(consumer_callee.isa_required) {
+                return Err(PccElfError::new(
+                    "E_PCC_CONTRACT_ISA_UNSUPPORTED",
+                    format!(
+                        "callee `{}` requires ISA `{}` which is unsupported by target profile `{}`",
+                        consumer_callee.canonical_name,
+                        consumer_callee.isa_required.as_str(),
+                        target_profile.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+
+    if !has_contract_site {
+        return Ok(default_parsed.clone());
+    }
+
+    let reparsed = parse_nssa_call_fn_with_contract_impls(ssa_source, registry, &overrides)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+    if reparsed.canonical_ssa_blake3 != default_parsed.canonical_ssa_blake3 {
+        return Err(PccElfError::new(
+            "E_PCC_CONTRACT_MISMATCH",
+            "caller canonical_ssa_blake3 changed across contract implementation late binding",
+        ));
+    }
+    Ok(reparsed)
+}
+
+/// JSON payload for `noble-pcc list-contracts` printing canonical abstract behavioral contracts
+/// (`contract_blake3`) and their `nanoda_bin`-certified implementations + ISA requirements.
+pub fn list_contracts_json() -> serde_json::Value {
+    let contracts = ContractRegistry::builtin_contracts();
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let entries: Vec<serde_json::Value> = contracts
+        .all()
+        .iter()
+        .map(|c| {
+            let impls: Vec<serde_json::Value> = c
+                .admitted_impls
+                .iter()
+                .filter_map(|name| reg.find_by_name(name))
+                .map(|r| {
+                    serde_json::json!({
+                        "canonical_name": r.canonical_name,
+                        "ssa_blake3": r.ssa_blake3,
+                        "raw_text_blake3": r.raw_text_blake3,
+                        "text_blake3": r.text_blake3,
+                        "byte_len": r.text_bytes.len(),
+                        "static_stack_bytes": r.static_stack_bytes,
+                        "isa_required": r.isa_required.as_str(),
+                        "lean_theorem": r.lean_theorem,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "contract_name": c.contract_name,
+                "contract_blake3": c.contract_blake3,
+                "lean_contract_ident": c.lean_contract_ident,
+                "arity": c.arity,
+                "memory_effect": c.memory_effect,
+                "max_stack_bytes": c.max_stack_bytes,
+                "entry_pre_summary": c.entry_pre_summary,
+                "admitted_impls": impls,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "schema": "noble-pcc-contracts/v1",
+        "status": "ok",
+        "binding_model": "verified-late-binding",
+        "contract_count": entries.len(),
+        "contracts": entries,
+    })
+}
+
 /// Validate an untrusted `LinkedCallWitness` + `EntryExtentPre` against the consumer-parsed
 /// `ParsedScalarCallFn` and extracted loader-view ELF length.
 ///
@@ -867,6 +1087,15 @@ pub fn validate_linked_witness_and_entry_pre(
                 ),
             ));
         }
+        if w_callee.contract_blake3 != consumer_callee.contract_blake3 {
+            return Err(PccElfError::new(
+                "E_PCC_CONTRACT_MISMATCH",
+                format!(
+                    "witness callee[{idx}] contract_blake3 ({:?}) disagrees with consumer-parsed ({:?})",
+                    w_callee.contract_blake3, consumer_callee.contract_blake3
+                ),
+            ));
+        }
         if w_callee.static_stack_bytes != consumer_callee.static_stack_bytes {
             return Err(PccElfError::new(
                 "E_PCC_LINKED_STACK_BOUND_MISMATCH",
@@ -888,6 +1117,17 @@ pub fn validate_linked_witness_and_entry_pre(
             byte_len: consumer_callee.text_bytes.len(),
             arity: consumer_callee.arity,
             static_stack_bytes: consumer_callee.static_stack_bytes,
+            contract_blake3: consumer_callee.contract_blake3.clone(),
+            selected_impl_ssa_blake3: consumer_callee
+                .contract_blake3
+                .as_ref()
+                .map(|_| consumer_callee.ssa_blake3.clone()),
+            selected_impl_text_blake3: consumer_callee
+                .contract_blake3
+                .as_ref()
+                .map(|_| consumer_callee.text_blake3.clone()),
+            isa_required: consumer_callee.isa_required,
+            contract_max_stack_bytes: consumer_callee.contract_max_stack_bytes,
         });
     }
 
@@ -1145,7 +1385,7 @@ fn fmt_lean_chunks(def_name: &str, bytes: &[u8], out: &mut String) {
 fn compute_expected_static_stack(prog: &ScalarCallProg, callees: &[VerifiedLinkedCalleeInfo]) -> usize {
     let max_callee = callees
         .iter()
-        .map(|c| 8 + c.static_stack_bytes)
+        .map(|c| 8 + c.contract_max_stack_bytes.unwrap_or(c.static_stack_bytes))
         .max()
         .unwrap_or(0);
     8 + prog.frame_bytes + max_callee
@@ -1183,9 +1423,20 @@ pub fn render_consumer_linked_pcc_lean(
 
     let mut extra_imports: BTreeSet<String> = BTreeSet::new();
     for c in &parsed.callees {
-        if let CalleeOrigin::CertifiedCaller { lean_module, .. } = &c.origin {
-            validate_carrier_fn_name(lean_module)?;
-            extra_imports.insert(lean_module.clone());
+        match &c.origin {
+            CalleeOrigin::Builtin {
+                kind:
+                    BuiltinCalleeKind::K1BaseScalar
+                    | BuiltinCalleeKind::K1FastBitmask
+                    | BuiltinCalleeKind::K1Avx2Lut,
+            } => {
+                extra_imports.insert("X86_64ContractSwapSem".to_string());
+            }
+            CalleeOrigin::Builtin { .. } => {}
+            CalleeOrigin::CertifiedCaller { lean_module, .. } => {
+                validate_carrier_fn_name(lean_module)?;
+                extra_imports.insert(lean_module.clone());
+            }
         }
     }
 
@@ -1240,40 +1491,68 @@ pub fn render_consumer_linked_pcc_lean(
         let comma = if idx + 1 < parsed.callees.len() { "," } else { "" };
         match &callee.origin {
             CalleeOrigin::Builtin { kind } => {
-                let (contract_fn, bytes_ident, exec_ident, sound_fn, frame_fn) = match kind {
-                    BuiltinCalleeKind::Fnv1aHashU8 => (
-                        "fnv1aHashU8Contract",
-                        "X86_64Fnv1aSem.fnv1aHashU8Bytes",
-                        "execFnv1aCallee",
-                        "fnv1a_hash_u8_callee_sound",
-                        "fnv1a_frame_preserving",
-                    ),
-                    BuiltinCalleeKind::BytesEqAvx512 => (
-                        "bytesEqAvx512Contract",
-                        "X86_64MemEqSem.bytesEqAvx512Bytes",
-                        "execBytesEqCallee",
-                        "bytes_eq_avx512_callee_sound",
-                        "bytesEq_frame_preserving",
-                    ),
-                    BuiltinCalleeKind::Rfc1071CksumU8 => (
-                        "rfc1071CksumU8Contract",
-                        "X86_64CksumSem.rfc1071CksumBytes",
-                        "execCksumCallee",
-                        "rfc1071_cksum_u8_callee_sound",
-                        "rfc1071_frame_preserving",
-                    ),
-                    BuiltinCalleeKind::RespIndexLfAvx512 => {
-                        return Err(PccElfError::new(
-                            "E_PCC_LINKED_UNSUPPORTED_CALLEE",
-                            "resp_index_lf_avx512 writes memory and requires explicit writable-frame lifting",
+                let link_hash = callee.expected_call_hash();
+                match kind {
+                    BuiltinCalleeKind::K1BaseScalar
+                    | BuiltinCalleeKind::K1FastBitmask
+                    | BuiltinCalleeKind::K1Avx2Lut => {
+                        let ctor = match kind {
+                            BuiltinCalleeKind::K1BaseScalar => {
+                                "X86_64ContractSwapSem.k1BaseLinkedCallee"
+                            }
+                            BuiltinCalleeKind::K1FastBitmask => {
+                                "X86_64ContractSwapSem.k1FastLinkedCallee"
+                            }
+                            BuiltinCalleeKind::K1Avx2Lut => {
+                                "X86_64ContractSwapSem.k1Avx2LinkedCallee"
+                            }
+                            _ => unreachable!(),
+                        };
+                        out.push_str(&format!("  {ctor} {target_off} \"{link_hash}\"{comma}\n"));
+                        frame_proofs.push(format!(
+                            "X86_64ContractSwapSem.byteClassScanner_frame_preserving \"{link_hash}\""
                         ));
                     }
-                };
-                out.push_str(&format!(
-                    "  {{ targetOff := {target_off},\n    contract := {contract_fn} (fnHash := \"{}\"),\n    calleeBytes := {bytes_ident},\n    execFn := {exec_ident},\n    sound := {sound_fn} (fnHash := \"{}\") }}{comma}\n",
-                    callee.raw_text_blake3, callee.raw_text_blake3
-                ));
-                frame_proofs.push(format!("{frame_fn} \"{}\"", callee.raw_text_blake3));
+                    _ => {
+                        let (contract_fn, bytes_ident, exec_ident, sound_fn, frame_fn) = match kind
+                        {
+                            BuiltinCalleeKind::Fnv1aHashU8 => (
+                                "fnv1aHashU8Contract",
+                                "X86_64Fnv1aSem.fnv1aHashU8Bytes",
+                                "execFnv1aCallee",
+                                "fnv1a_hash_u8_callee_sound",
+                                "fnv1a_frame_preserving",
+                            ),
+                            BuiltinCalleeKind::BytesEqAvx512 => (
+                                "bytesEqAvx512Contract",
+                                "X86_64MemEqSem.bytesEqAvx512Bytes",
+                                "execBytesEqCallee",
+                                "bytes_eq_avx512_callee_sound",
+                                "bytesEq_frame_preserving",
+                            ),
+                            BuiltinCalleeKind::Rfc1071CksumU8 => (
+                                "rfc1071CksumU8Contract",
+                                "X86_64CksumSem.rfc1071CksumBytes",
+                                "execCksumCallee",
+                                "rfc1071_cksum_u8_callee_sound",
+                                "rfc1071_frame_preserving",
+                            ),
+                            BuiltinCalleeKind::RespIndexLfAvx512 => {
+                                return Err(PccElfError::new(
+                                    "E_PCC_LINKED_UNSUPPORTED_CALLEE",
+                                    "resp_index_lf_avx512 writes memory and requires explicit writable-frame lifting",
+                                ));
+                            }
+                            BuiltinCalleeKind::K1BaseScalar
+                            | BuiltinCalleeKind::K1FastBitmask
+                            | BuiltinCalleeKind::K1Avx2Lut => unreachable!(),
+                        };
+                        out.push_str(&format!(
+                            "  {{ targetOff := {target_off},\n    contract := {contract_fn} (fnHash := \"{link_hash}\"),\n    calleeBytes := {bytes_ident},\n    execFn := {exec_ident},\n    sound := {sound_fn} (fnHash := \"{link_hash}\") }}{comma}\n"
+                        ));
+                        frame_proofs.push(format!("{frame_fn} \"{link_hash}\""));
+                    }
+                }
             }
             CalleeOrigin::CertifiedCaller {
                 lean_linked_callee_fn,
@@ -1294,7 +1573,7 @@ pub fn render_consumer_linked_pcc_lean(
     let max_callee_stack = parsed
         .callees
         .iter()
-        .map(|c| 8 + c.static_stack_bytes)
+        .map(|c| 8 + c.effective_stack_bytes())
         .max()
         .unwrap_or(0);
     let static_stack = 8 + parsed.prog.frame_bytes + max_callee_stack;
@@ -1933,7 +2212,16 @@ fn run_independent_nanoda_strict_8mb(
 pub fn run_verify_linked_pcc(
     args: &VerifyLinkedPccArgs,
 ) -> Result<VerifyLinkedPccReceipt, PccElfError> {
-    // Step 1: Compute semantics closure BLAKE3, load trusted callee store (4 built-in leaf
+    run_verify_linked_pcc_with_profile(args, TargetIsaProfile::X86_64Avx512)
+}
+
+/// Consumer-owned zero-trust linked-ELF PCC verifier (`noble-pcc verify-linked-pcc`) with explicit
+/// target hardware ISA eligibility check (`--target-profile x86_64-baseline|x86_64-avx2|x86_64-avx512`).
+pub fn run_verify_linked_pcc_with_profile(
+    args: &VerifyLinkedPccArgs,
+    target_profile: TargetIsaProfile,
+) -> Result<VerifyLinkedPccReceipt, PccElfError> {
+    // Step 1: Compute semantics closure BLAKE3, load trusted callee store (7 built-in leaf
     // kernels + any certified callers), and verify EVERY imported certified caller's `.olean`
     // digest + cryptographic binding `(ssa_blake3, text_blake3, contract_digest,
     // semantics_closure_blake3)` BEFORE any `.olean` directory ever enters `LEAN_PATH`!
@@ -1957,7 +2245,7 @@ pub fn run_verify_linked_pcc(
             format!("failed reading {}: {e}", args.ssa_path.display()),
         )
     })?;
-    let parsed = parse_nssa_call_fn(&ssa_source, &registry)
+    let default_parsed = parse_nssa_call_fn(&ssa_source, &registry)
         .map_err(|e| PccElfError::new(e.code, e.message))?;
 
     // Step 2: Independently parse strictly data-only untrusted link witness.
@@ -1968,6 +2256,16 @@ pub fn run_verify_linked_pcc(
         )
     })?;
     let witness = parse_linked_witness_data_only(&witness_raw)?;
+
+    // Step 2B: Resolve & validate any `@contract#<contract_blake3>` verified late-binding impls
+    // fail-closed against trusted `ContractRegistry`, stack ceiling, and `target_profile` (`InstallOK`).
+    let parsed = resolve_contract_bound_witness_impls(
+        &ssa_source,
+        &default_parsed,
+        &witness,
+        &registry,
+        target_profile,
+    )?;
 
     // Step 3: Independently extract loader-view executable `PT_LOAD` bytes from `--elf`.
     let elf_bytes = fs::read(&args.elf_path).map_err(|e| {
@@ -2168,6 +2466,12 @@ pub fn run_verify_linked_pcc(
             static_stack_bytes: static_stack_bound_bytes,
             memory_effect: CalleeMemoryEffect::ReadOnly,
             precond_summary: format!("EntryExtentPre(depth={})", parsed.depth),
+            isa_required: parsed
+                .callees
+                .iter()
+                .map(|c| c.isa_required)
+                .max()
+                .unwrap_or(IsaRequirement::BaselineX86_64),
         };
         let binding = write_callee_olean_binding(
             &canon_olean_dir,
@@ -2193,8 +2497,10 @@ pub fn run_verify_linked_pcc(
         schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
         status: "verified".to_string(),
         verified: true,
-        trust_model: "consumer-owned-statement-binder + loader-view-PT_LOAD + pure-Lean-4.35 + nanoda-8MB"
-            .to_string(),
+        trust_model: format!(
+            "consumer-owned-statement-binder + loader-view-PT_LOAD + pure-Lean-4.35 + nanoda-8MB + verified-late-binding ({})",
+            target_profile.as_str()
+        ),
         fn_name: parsed.fn_name,
         depth: parsed.depth,
         ssa_blake3: parsed.canonical_ssa_blake3,
@@ -2370,6 +2676,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             static_stack_bytes: 8 + parsed.prog.frame_bytes + 8,
             memory_effect: CalleeMemoryEffect::ReadOnly,
             precond_summary: format!("EntryExtentPre(depth={})", parsed.depth),
+            isa_required: IsaRequirement::BaselineX86_64,
         };
         let binding =
             write_callee_olean_binding(&sandbox.cwd, &rec, &legit_olean_hash, &semantics_blake3)
@@ -2503,6 +2810,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
                 byte_len: callee.text_bytes.len(),
                 arity: callee.arity,
                 static_stack_bytes: callee.static_stack_bytes,
+                contract_blake3: None,
             }],
         };
 
@@ -2520,5 +2828,159 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
         )
         .expect_err("must reject under-claimed static_stack_bound");
         assert_eq!(err.code, "E_PCC_LINKED_STACK_BOUND_MISMATCH");
+    }
+
+    #[test]
+    fn contract_verified_late_binding_and_fail_closed_error_codes() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let contracts_json = list_contracts_json();
+        assert_eq!(contracts_json["status"], "ok");
+        assert_eq!(contracts_json["contract_count"], 5);
+
+        let bcs_hash = noble_ssa::nssa_call_ir::BYTE_CLASS_SCANNER_CONTRACT_BLAKE3;
+        let src = format!(
+            "@pre readable_slice 0 2 1048576\n\
+             @pre writable_const 1 8\n\
+             fn scan_wire(buf.u8 %buf, buf %out_stats, %n: i64) -> i64 {{\n\
+               %cnt = call @contract#{} (%buf, %out_stats, %n)\n\
+               ret %cnt\n\
+             }}\n",
+            bcs_hash
+        );
+        let default_parsed = parse_nssa_call_fn(&src, &reg).expect("default parse");
+
+        let make_witness_for = |impl_rec: &CalleeRecord,
+                                contract_field: Option<String>,
+                                stack_override: Option<usize>| {
+            let static_stack_bytes = stack_override.unwrap_or(impl_rec.static_stack_bytes);
+            let linked_len = 256 + impl_rec.text_bytes.len();
+            LinkedCallWitness {
+                schema: LINKED_CALL_WITNESS_SCHEMA.to_string(),
+                fn_name: default_parsed.fn_name.clone(),
+                caller_len: 256,
+                linked_text_len: linked_len,
+                frame_bytes: default_parsed.prog.frame_bytes,
+                static_stack_bound_bytes: 8 + default_parsed.prog.frame_bytes + (8 + 8),
+                callees: vec![noble_ssa::nssa_call_ir::LinkedCalleeWitness {
+                    callee_idx: 0,
+                    name: impl_rec.canonical_name.clone(),
+                    ssa_blake3: impl_rec.ssa_blake3.clone(),
+                    raw_text_blake3: impl_rec.raw_text_blake3.clone(),
+                    text_blake3: impl_rec.text_blake3.clone(),
+                    target_offset: 256,
+                    byte_len: impl_rec.text_bytes.len(),
+                    arity: impl_rec.arity,
+                    static_stack_bytes,
+                    contract_blake3: contract_field,
+                }],
+            }
+        };
+
+        // Positive controls: all 3 proved k1 impls pass under x86_64-avx2 with identical caller_ssa_blake3!
+        for kind in [
+            BuiltinCalleeKind::K1BaseScalar,
+            BuiltinCalleeKind::K1FastBitmask,
+            BuiltinCalleeKind::K1Avx2Lut,
+        ] {
+            let rec = reg.get_builtin(kind);
+            let w = make_witness_for(rec, Some(bcs_hash.to_string()), None);
+            let resolved = resolve_contract_bound_witness_impls(
+                &src,
+                &default_parsed,
+                &w,
+                &reg,
+                TargetIsaProfile::X86_64Avx2,
+            )
+            .expect("admitted k1 impl passes under x86_64-avx2");
+            assert_eq!(resolved.canonical_ssa_blake3, default_parsed.canonical_ssa_blake3);
+            let (lean_src, bound) = render_consumer_linked_pcc_lean(
+                "TestK1Swap",
+                &resolved,
+                &[256],
+                &[0x90u8; 32],
+                &[0x90u8; 64],
+                &"11".repeat(32),
+                false,
+            )
+            .expect("render lean");
+            assert!(lean_src.contains("import X86_64ContractSwapSem"));
+            assert_eq!(bound, 8 + resolved.prog.frame_bytes + 16);
+        }
+
+        // Hardware ISA gate (`InstallOK`): k1_avx2_lut rejected under x86_64-baseline, scalar passes!
+        let rec_avx2 = reg.get_builtin(BuiltinCalleeKind::K1Avx2Lut);
+        let w_avx2 = make_witness_for(rec_avx2, Some(bcs_hash.to_string()), None);
+        let err_isa = resolve_contract_bound_witness_impls(
+            &src,
+            &default_parsed,
+            &w_avx2,
+            &reg,
+            TargetIsaProfile::X86_64Baseline,
+        )
+        .expect_err("must reject AVX2 impl on x86_64-baseline");
+        assert_eq!(err_isa.code, "E_PCC_CONTRACT_ISA_UNSUPPORTED");
+
+        let rec_fast = reg.get_builtin(BuiltinCalleeKind::K1FastBitmask);
+        let w_fast = make_witness_for(rec_fast, Some(bcs_hash.to_string()), None);
+        resolve_contract_bound_witness_impls(
+            &src,
+            &default_parsed,
+            &w_fast,
+            &reg,
+            TargetIsaProfile::X86_64Baseline,
+        )
+        .expect("baseline k1_fast_bitmask passes under x86_64-baseline");
+
+        // Negative control A: wrong-contract substitution (`fnv1a_hash_u8` into `byte_class_scanner`) -> E_PCC_CONTRACT_MISMATCH
+        let rec_fnv = reg.get_builtin(BuiltinCalleeKind::Fnv1aHashU8);
+        let w_wrong_impl = make_witness_for(rec_fnv, Some(bcs_hash.to_string()), None);
+        let err_wrong = resolve_contract_bound_witness_impls(
+            &src,
+            &default_parsed,
+            &w_wrong_impl,
+            &reg,
+            TargetIsaProfile::X86_64Avx512,
+        )
+        .expect_err("must reject wrong-contract impl");
+        assert_eq!(err_wrong.code, "E_PCC_CONTRACT_MISMATCH");
+
+        // Negative control B: witness lies about `contract_blake3` -> E_PCC_CONTRACT_MISMATCH
+        let w_lie = make_witness_for(rec_fast, Some("00".repeat(32)), None);
+        let err_lie = resolve_contract_bound_witness_impls(
+            &src,
+            &default_parsed,
+            &w_lie,
+            &reg,
+            TargetIsaProfile::X86_64Avx512,
+        )
+        .expect_err("must reject forged contract_blake3");
+        assert_eq!(err_lie.code, "E_PCC_CONTRACT_MISMATCH");
+
+        // Negative control C: unknown/unverified impl -> E_PCC_CONTRACT_IMPL_UNVERIFIED
+        let mut w_unverified = make_witness_for(rec_fast, Some(bcs_hash.to_string()), None);
+        w_unverified.callees[0].name = "rogue_unproved_scanner".to_string();
+        w_unverified.callees[0].ssa_blake3 = "aa".repeat(32);
+        w_unverified.callees[0].raw_text_blake3 = "bb".repeat(32);
+        let err_unv = resolve_contract_bound_witness_impls(
+            &src,
+            &default_parsed,
+            &w_unverified,
+            &reg,
+            TargetIsaProfile::X86_64Avx512,
+        )
+        .expect_err("must reject unverified impl");
+        assert_eq!(err_unv.code, "E_PCC_CONTRACT_IMPL_UNVERIFIED");
+
+        // Negative control D: impl stack exceeds contract max_stack_bytes (8 B) -> E_PCC_CONTRACT_STACK_EXCEEDED
+        let w_stack = make_witness_for(rec_fast, Some(bcs_hash.to_string()), Some(64));
+        let err_stk = resolve_contract_bound_witness_impls(
+            &src,
+            &default_parsed,
+            &w_stack,
+            &reg,
+            TargetIsaProfile::X86_64Avx512,
+        )
+        .expect_err("must reject stack overflow over contract max");
+        assert_eq!(err_stk.code, "E_PCC_CONTRACT_STACK_EXCEEDED");
     }
 }

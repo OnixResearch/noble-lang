@@ -277,12 +277,15 @@ fn emit_stmt(
                     format!("callee index {callee_idx} missing from link table"),
                 )
             })?;
-            if entry.raw_text_blake3 != *callee_hash {
+            let expected_hash = entry
+                .contract_blake3
+                .as_deref()
+                .unwrap_or(&entry.raw_text_blake3);
+            if expected_hash != callee_hash {
                 return Err(CallError::new(
                     "E_CALL_CALLEE_HASH_MISMATCH",
                     format!(
-                        "call site hash `{callee_hash}` != link entry hash `{}`",
-                        entry.raw_text_blake3
+                        "call site hash `{callee_hash}` != link entry hash `{expected_hash}`"
                     ),
                 ));
             }
@@ -472,6 +475,7 @@ pub fn compile_and_link_scalar_call(
             byte_len: c.text_bytes.len(),
             arity: c.arity,
             static_stack_bytes: c.static_stack_bytes,
+            contract_blake3: c.contract_blake3.clone(),
         });
         cursor = align_up_16(cursor + c.text_bytes.len());
     }
@@ -518,7 +522,13 @@ pub fn compile_and_link_scalar_call(
         .collect();
     let elf_bytes = package_linked_pic_elf64_so(&parsed.fn_name, &linked_text_bytes, &extra_syms)?;
 
-    let static_stack_bound_bytes = compute_static_stack_bound(prog, &witness_callees);
+    let max_callee_call_stack = parsed
+        .callees
+        .iter()
+        .map(|c| 8 + c.effective_stack_bytes())
+        .max()
+        .unwrap_or(0);
+    let static_stack_bound_bytes = 8 + prog.frame_bytes + max_callee_call_stack;
     let caller_blake3 = hash_pcc_text_bytes(&caller_bytes);
     let linked_text_blake3 = hash_pcc_text_bytes(&linked_text_bytes);
     let raw_linked_text_blake3 = blake3::hash(&linked_text_bytes).to_hex().to_string();

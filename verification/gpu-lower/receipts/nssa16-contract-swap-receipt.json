@@ -1,0 +1,238 @@
+{
+  "schema": "noble-nssa16-contract-swap-receipt/v1",
+  "milestone": "NSSA-1.6",
+  "status": "PASS",
+  "binding_model": "verified-late-binding",
+  "terminology_note": "Boot/link-time implementation selection behind an immutable abstract contract hash (verified late binding, not live runtime hot-patching).",
+  "timestamp_utc": "2026-12-02T01:55:34.223Z",
+  "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "contract": {
+    "contract_name": "byte_class_scanner",
+    "contract_blake3": "a3c3979e072b2621d3341fbf2a59790fe08fe81a0321938d00cd8b86ae13f49d",
+    "lean_contract_ident": "X86_64ContractSwapSem.byteClassScannerContract",
+    "arity": 3,
+    "memory_effect": "writes_out_stats_u64",
+    "max_stack_bytes": 8,
+    "entry_pre_summary": "0 <= n < 2^62; readable [input, input + n); writable [out_stats, out_stats + 8)",
+    "isa_independent_contract_hash": true
+  },
+  "caller_invariance": {
+    "fn_name": "resp_ctrl_wire_audit",
+    "caller_ssa_blake3": "ebc8ebb5fcc2d43c8e343590ea3c2c5235b13838970142270c32fd331c4ffcc8",
+    "identical_caller_ssa_blake3_across_all_3_impls": true,
+    "identical_contract_blake3_across_all_3_impls": true,
+    "identical_static_stack_bound_bytes": 104,
+    "distinct_linked_text_blake3_count": 3
+  },
+  "certified_implementations": [
+    {
+      "label": "binary_a_k1_base_scalar",
+      "impl_name": "k1_base_scalar",
+      "isa_required": "baseline_x86_64",
+      "callee_byte_len": 101,
+      "callee_static_stack_bytes": 8,
+      "selected_impl_ssa_blake3": "2879d2a9f1b876118e661d72c44e69248b4b1df61739db4ca234c081d545de44",
+      "selected_impl_text_blake3": "13fef928a060ab35cd1059bef22b5f1a9f28797933fd25ce4174be56d0d15732",
+      "linked_text_len": 325,
+      "linked_text_blake3": "8207f2a10329f87461a96d574dd41acbd8110b878aeb264076f918bd6904eb91",
+      "stmt_blake3": "4303be660f55ecd390fd63c140a2274afabe4eb3bbd9de4d4b33b4a10460b12e",
+      "lean_ms": 976,
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "nanoda_8mb": {
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "export_blake3": "f88b0996400f84b1890ec6c8b7e4c7f738c805e85dc0d1ba03c719c9c496ed48",
+        "export_format_version": "3.1.0",
+        "exported_bytes": 51060683,
+        "leanexport_ms": 2294,
+        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+        "nanoda_declarations_checked": 5672,
+        "nanoda_ms": 4697,
+        "nanoda_passed": true,
+        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+        "nanoda_stack_size_bytes": 8388608
+      },
+      "verified_under_x86_64_avx2": true,
+      "verified_under_x86_64_baseline": true
+    },
+    {
+      "label": "binary_b_k1_fast_bitmask",
+      "impl_name": "k1_fast_bitmask",
+      "isa_required": "baseline_x86_64",
+      "callee_byte_len": 69,
+      "callee_static_stack_bytes": 0,
+      "selected_impl_ssa_blake3": "82741841a277a911c5b6962acf9bac9ed4a1b50f1c0f6a089064d2279d1a1f2c",
+      "selected_impl_text_blake3": "698acaec29274807fe09f11da41f10cb57214497451811715a068e4ed72e9ce7",
+      "linked_text_len": 293,
+      "linked_text_blake3": "82f382fbcfaca65b87fd9613d5ce9d7bc50d484b38c3e9a932f5bfd335a6eaea",
+      "stmt_blake3": "503f5ff72f21da5f5013645e3d226a8614c8e20510e0cba171d04ee935c38775",
+      "lean_ms": 906,
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "nanoda_8mb": {
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "export_blake3": "6b575ded8545e633a616bf639c2e69331ee22e5495881ca98a6af699e288983a",
+        "export_format_version": "3.1.0",
+        "exported_bytes": 50150619,
+        "leanexport_ms": 2213,
+        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+        "nanoda_declarations_checked": 5632,
+        "nanoda_ms": 5005,
+        "nanoda_passed": true,
+        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+        "nanoda_stack_size_bytes": 8388608
+      },
+      "verified_under_x86_64_avx2": true,
+      "verified_under_x86_64_baseline": true
+    },
+    {
+      "label": "binary_c_k1_avx2_lut",
+      "impl_name": "k1_avx2_lut",
+      "isa_required": "avx2_ymm_xcr0",
+      "callee_byte_len": 231,
+      "callee_static_stack_bytes": 0,
+      "selected_impl_ssa_blake3": "80616f9b2cd540fd0fddf6177104cc887bad797f0a7a9d3a550f37c47f52ac23",
+      "selected_impl_text_blake3": "81d1d6424771f671978913ee7ff012ca859d96cd809ade280bb2d92699fb8f56",
+      "linked_text_len": 455,
+      "linked_text_blake3": "cca70651dd783e46a7ce23f10a828282fd21ba7a1beb4aa3d6344b62392e1ba3",
+      "stmt_blake3": "5998c53bf0077c7047bdad58897b100c2388f7139fcc4f7ac034e9944184a30c",
+      "lean_ms": 976,
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "nanoda_8mb": {
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "export_blake3": "b10cce8f9702a36309ed7e471e2c0b4446e70ddad48f4b0943814db238e0db88",
+        "export_format_version": "3.1.0",
+        "exported_bytes": 82639617,
+        "leanexport_ms": 3262,
+        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+        "nanoda_declarations_checked": 6408,
+        "nanoda_ms": 10865,
+        "nanoda_passed": true,
+        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+        "nanoda_stack_size_bytes": 8388608
+      },
+      "verified_under_x86_64_avx2": true,
+      "verified_under_x86_64_baseline": false,
+      "baseline_rejection_code": "E_PCC_CONTRACT_ISA_UNSUPPORTED"
+    }
+  ],
+  "lean_module_verification": {
+    "module": "X86_64ContractSwapSem",
+    "key_theorems": [
+      "X86_64ContractSwapSem.byteClassScanner_frame_preserving",
+      "X86_64ContractSwapSem.k1_base_callee_sound",
+      "X86_64ContractSwapSem.k1_fast_callee_sound",
+      "X86_64ContractSwapSem.k1_avx2_callee_sound",
+      "X86_64ContractSwapSem.k1_three_impls_identical_contract",
+      "X86_64ContractSwapSem.contract_swap_preserves_linked_caller",
+      "X86_64ContractSwapSem.k1_hot_swap_base_to_avx2",
+      "X86_64ContractSwapSem.neg_wrong_contract_k2_refutes_byte_class_scanner",
+      "X86_64ContractSwapSem.neg_mutated_lut_refutes_byte_class_scanner",
+      "X86_64ContractSwapSem.neg_wrong_contract_hash_rejected_by_validator"
+    ],
+    "axioms_subset_of": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "sorry_count": 0,
+    "native_axioms_count": 0,
+    "nanoda_8mb_passed": true,
+    "leanchecker_paranoid_fresh_passed": true
+  },
+  "negative_controls": [
+    {
+      "id": "NC1_wrong_contract_substitution",
+      "description": "Substitute proved fnv1a_hash_u8 into byte_class_scanner contract slot",
+      "expected_code": "E_PCC_CONTRACT_MISMATCH",
+      "actual_code": "E_PCC_CONTRACT_MISMATCH",
+      "passed": true
+    },
+    {
+      "id": "NC2_tampered_impl_elf_bytes",
+      "description": "Flip 1 bit inside k1_avx2_lut machine bytes in ELF PT_LOAD",
+      "expected_code": "E_PCC_LINKED_VERIFICATION_FAILED",
+      "actual_code": "E_PCC_LINKED_VERIFICATION_FAILED",
+      "passed": true
+    },
+    {
+      "id": "NC3_witness_contract_blake3_lie",
+      "description": "Forge contract_blake3 inside untrusted witness JSON",
+      "expected_code": "E_PCC_CONTRACT_MISMATCH",
+      "actual_code": "E_PCC_CONTRACT_MISMATCH",
+      "passed": true
+    },
+    {
+      "id": "NC4_unknown_unverified_impl",
+      "description": "Claim an unknown/unverified implementation in witness JSON",
+      "expected_code": "E_PCC_CONTRACT_IMPL_UNVERIFIED",
+      "actual_code": "E_PCC_CONTRACT_IMPL_UNVERIFIED",
+      "passed": true
+    },
+    {
+      "id": "NC5_contract_stack_exceeded",
+      "description": "Claim callee static_stack_bytes (64 B) exceeding contract ceiling (8 B)",
+      "expected_code": "E_PCC_CONTRACT_STACK_EXCEEDED",
+      "actual_code": "E_PCC_CONTRACT_STACK_EXCEEDED",
+      "passed": true
+    },
+    {
+      "id": "NC6_isa_unsupported_on_baseline",
+      "description": "Attempt to install AVX2 k1_avx2_lut on x86_64-baseline target profile",
+      "expected_code": "E_PCC_CONTRACT_ISA_UNSUPPORTED",
+      "actual_code": "E_PCC_CONTRACT_ISA_UNSUPPORTED",
+      "passed": true
+    }
+  ],
+  "zen5_silicon_verification": {
+    "checks": 5500,
+    "total_binary_executions": 16500,
+    "mismatches": 0,
+    "abi_errors": 0,
+    "sigsegv": 0,
+    "benchmark_4096b": {
+      "k1_base_scalar_ns": 4881.27,
+      "k1_base_scalar_gbps": 0.839,
+      "k1_fast_bitmask_ns": 1439.2,
+      "k1_fast_bitmask_gbps": 2.846,
+      "k1_avx2_lut_ns": 60.97,
+      "k1_avx2_lut_gbps": 67.176,
+      "speedup_fast_over_base": 3.39,
+      "speedup_avx2_over_base": 80.05,
+      "speedup_avx2_over_fast": 23.6
+    },
+    "benchmark_65536b": {
+      "k1_base_scalar_ns": 79198.27,
+      "k1_base_scalar_gbps": 0.827,
+      "k1_fast_bitmask_ns": 24637.69,
+      "k1_fast_bitmask_gbps": 2.66,
+      "k1_avx2_lut_ns": 970.38,
+      "k1_avx2_lut_gbps": 67.537,
+      "speedup_fast_over_base": 3.21,
+      "speedup_avx2_over_base": 81.62,
+      "speedup_avx2_over_fast": 25.39
+    }
+  }
+}
