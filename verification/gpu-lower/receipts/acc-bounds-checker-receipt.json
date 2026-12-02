@@ -1,0 +1,146 @@
+{
+  "milestone": "NSSA-THEORIES-2-3-ACC-BOUNDS",
+  "title": "Unified Region-Branded Sorted-Interval Ownership, POD-Only Arenas/Handles & Reflective Farkas ACC Bounds Checker",
+  "timestamp_utc": "2026-12-02T02:22:53.001Z",
+  "host": "aspen3",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "proof_module": {
+    "path": "verification/gpu-lower/proofs/NobleAccBoundsSem.lean",
+    "sha256": "841835f17436a17908d9965ee95fb5b4da7269cf82010422687111a0f6218bcc",
+    "exported_theorems_count": 25,
+    "exported_theorems": [
+      "NobleAccBoundsSem.checkFootprintDisjoint_sound",
+      "NobleAccBoundsSem.split_at_preserves_disjoint",
+      "NobleAccBoundsSem.join_adjacent_sound",
+      "NobleAccBoundsSem.span_writeWidth_preserves_frame",
+      "NobleAccBoundsSem.disjoint_span_read_preserved",
+      "NobleAccBoundsSem.bump_handle_safe",
+      "NobleAccBoundsSem.bump_alloc_sound",
+      "NobleAccBoundsSem.bump_distinct_handles_disjoint",
+      "NobleAccBoundsSem.gen_pool_get_sound",
+      "NobleAccBoundsSem.gen_pool_stale_safe",
+      "NobleAccBoundsSem.gen_pool_free_invalidates",
+      "NobleAccBoundsSem.pod_handle_reduces_to_slice_bounds",
+      "NobleAccBoundsSem.checkFarkasCert_sound",
+      "NobleAccBoundsSem.and_mask_pow2_lt",
+      "NobleAccBoundsSem.u16_wrap_diff_bound",
+      "NobleAccBoundsSem.math_extent_implies_noWrap_and_inRange",
+      "NobleAccBoundsSem.checkAccProg_discharges_ProgSafe",
+      "NobleAccBoundsSem.ringBufCopyProg_safe",
+      "NobleAccBoundsSem.virtioDrainProg_safe",
+      "NobleAccBoundsSem.overlapping_rw_borrow_rejected",
+      "NobleAccBoundsSem.prewrap_extent_overflow_rejected",
+      "NobleAccBoundsSem.stale_gen_handle_returns_none",
+      "NobleAccBoundsSem.bogus_farkas_cert_rejected",
+      "NobleAccBoundsSem.non_decreasing_loop_variant_rejected",
+      "NobleAccBoundsSem.ro_span_store_rejected"
+    ],
+    "formal_verification": {
+      "lean_version": "4.35.0",
+      "lean_store_dir": "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0",
+      "lean_compile_ms": 6061.2,
+      "lean_warnings": 0,
+      "permitted_axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "observed_axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "sorry_count": 0,
+      "native_axioms": 0,
+      "leanexport": {
+        "status": "PASS",
+        "wall_ms": 1445.9,
+        "ndjson_lines": 405388
+      },
+      "nanoda_bin": {
+        "status": "PASS",
+        "ulimit_s_kb": 8192,
+        "stack_size_bytes": 8388608,
+        "unpermitted_axiom_hard_error": true,
+        "declarations_checked": 3407,
+        "wall_ms": 1956.3
+      },
+      "leanchecker_paranoid_fresh": {
+        "status": "PASS",
+        "wall_ms": 219629.6
+      }
+    }
+  },
+  "theories_covered": {
+    "theory_2_ownership_and_pod_handles": [
+      "RegionId / Perm / OwnedSpan sorted-interval O(k) checkFootprintDisjoint + checkFootprintDisjoint_sound",
+      "split_at_preserves_disjoint + join_adjacent_sound + span_writeWidth_preserves_frame + disjoint_span_read_preserved",
+      "PodTy (zero raw pointers) + BumpArena (bump_handle_safe, bump_alloc_sound, bump_distinct_handles_disjoint)",
+      "GenPool (gen_pool_get_sound, gen_pool_stale_safe, gen_pool_free_invalidates) + pod_handle_reduces_to_slice_bounds"
+    ],
+    "theory_3_reflective_acc_and_farkas": [
+      "Pure reflective Farkas-multiplier LIA checker (checkFarkasCert + checkFarkasCert_sound, rational scale + Chvatal-Gomory rounding, 0 omega at check time)",
+      "Fixed bit-op bridge table (and_mask_pow2_lt, u16_wrap_diff_bound, math_extent_implies_noWrap_and_inRange -> X86_64CallLinkSem.spanInRanges)",
+      "Certified abstract interpreter (checkAccProg, diagnoseAccProg) with 3-way AccDiag (ok | refuted | notInductive | certInvalidAt)",
+      "Flagship checkAccProg_discharges_ProgSafe + ringBufCopyProg_safe + virtioDrainProg_safe"
+    ]
+  },
+  "scaling_benchmark": [
+    {
+      "tier": "small",
+      "num_spans": 8,
+      "num_body_stmts": 12,
+      "num_farkas_certs": 21,
+      "lean_compile_ms": 715.8,
+      "leanexport_ms": 1206.9,
+      "nanoda_8mb_ms": 1266.5,
+      "nanoda_declarations_checked": 3125,
+      "ndjson_lines": 338859,
+      "passed": true
+    },
+    {
+      "tier": "medium",
+      "num_spans": 24,
+      "num_body_stmts": 36,
+      "num_farkas_certs": 53,
+      "lean_compile_ms": 957.4,
+      "leanexport_ms": 1196.2,
+      "nanoda_8mb_ms": 1241.4,
+      "nanoda_declarations_checked": 3125,
+      "ndjson_lines": 339246,
+      "passed": true
+    },
+    {
+      "tier": "large",
+      "num_spans": 48,
+      "num_body_stmts": 72,
+      "num_farkas_certs": 101,
+      "lean_compile_ms": 1391.6,
+      "leanexport_ms": 1128.2,
+      "nanoda_8mb_ms": 1373.4,
+      "nanoda_declarations_checked": 3125,
+      "ndjson_lines": 339823,
+      "passed": true
+    }
+  ],
+  "negative_controls": {
+    "lean_proved_count": 6,
+    "lean_proved_theorems": [
+      "NobleAccBoundsSem.overlapping_rw_borrow_rejected",
+      "NobleAccBoundsSem.prewrap_extent_overflow_rejected",
+      "NobleAccBoundsSem.stale_gen_handle_returns_none",
+      "NobleAccBoundsSem.bogus_farkas_cert_rejected",
+      "NobleAccBoundsSem.non_decreasing_loop_variant_rejected",
+      "NobleAccBoundsSem.ro_span_store_rejected"
+    ],
+    "live_tampered_overlap_rejected": {
+      "status": "REJECTED_AS_EXPECTED",
+      "exit_code": 1,
+      "wall_ms": 602.9
+    }
+  },
+  "hygiene": {
+    "olean_files_in_proof_dir": 0,
+    "private_cache_prefix": "/tmp/noble-acc-olean-*"
+  }
+}
