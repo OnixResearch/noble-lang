@@ -1,0 +1,150 @@
+{
+  "milestone": "NSSA-2A",
+  "title": "Mutable Stores, Packed Big-Endian Wire Views, Tagged Enums, Bounded Slices & Linear World State in Pure Lean 4.35",
+  "timestamp_utc": "2026-12-02T02:13:23.127Z",
+  "host": "aspen3",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "proof_module": {
+    "path": "verification/gpu-lower/proofs/X86_64StoreWorldSem.lean",
+    "sha256": "e38fd5b0215a4c77a4817e5c0735668fa0b99b6bdc8c1d75ff9a0a9c14d86435",
+    "lean_build_ms": 22208.5,
+    "warnings": 0,
+    "olean_files_in_proofs_dir": 0,
+    "exported_theorems_audited": 39,
+    "axioms_union": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "permitted_axioms_only": true,
+    "nanoda_8mb": {
+      "status": "PASS",
+      "leanexport_ms": 2775.3,
+      "nanoda_8mb_ms": 7934.9,
+      "export_lines": 1460730,
+      "export_bytes": 75832204
+    },
+    "leanchecker_paranoid_fresh": {
+      "status": "PASS",
+      "leanchecker_paranoid_ms": 216439.9
+    },
+    "negative_controls_verified_by_rfl": [
+      "neg_one_byte_past_writable_table_rejected",
+      "pos_last_byte_in_writable_table_accepted",
+      "neg_u64_one_byte_past_writable_table_rejected",
+      "neg_store_into_readonly_input_rejected",
+      "neg_swapped_callee_byte_rejected",
+      "neg_store_without_world_token_rejected",
+      "neg_mmio_volatile_store_rejected",
+      "neg_tampered_store_opcode_rejected"
+    ]
+  },
+  "verified_binaries": {
+    "kv_wire_tx_linked": {
+      "caller_bytes": 2846,
+      "linked_image_bytes": 3030,
+      "fnv1a_offset": 2848,
+      "bytes_eq_offset": 2896,
+      "static_stack_bound_bytes": 368,
+      "sha256": "f1349804e52b52df44547680dbb9d80f7271cf9467528c62a39e68d030c59eb0"
+    },
+    "wire_echo_be": {
+      "bytes": 366,
+      "static_stack_bound_bytes": 104,
+      "sha256": "9ee4ac6c8999c057515102801bee061775fcceb5bb26e4510b5f0648c556610e"
+    }
+  },
+  "write_heavy_nanoda_8mb_scaling": {
+    "rows": [
+      {
+        "label": "0b_baseline",
+        "caller_bytes": 0,
+        "linked_bytes": 0,
+        "lean_compile_ms": 529.8,
+        "leanexport_ms": 719.7,
+        "nanoda_8mb_ms": 3.4,
+        "export_lines": 29,
+        "axioms": [],
+        "status": "PASS"
+      },
+      {
+        "label": "2kb_write_heavy",
+        "caller_bytes": 2159,
+        "linked_bytes": 2207,
+        "lean_compile_ms": 1344.5,
+        "leanexport_ms": 2490.2,
+        "nanoda_8mb_ms": 5240.2,
+        "export_lines": 1199558,
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "status": "PASS"
+      },
+      {
+        "label": "8kb_write_heavy",
+        "caller_bytes": 8249,
+        "linked_bytes": 8303,
+        "lean_compile_ms": 3374.3,
+        "leanexport_ms": 2529.8,
+        "nanoda_8mb_ms": 5692,
+        "export_lines": 1199558,
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "status": "PASS"
+      }
+    ],
+    "baseline_nanoda_8mb_ms": 3.4,
+    "marginal_2kb_ms": 5236.8,
+    "marginal_8kb_ms": 5688.6,
+    "marginal_ms_per_kb_2kb": 2483.8,
+    "marginal_ms_per_kb_8kb": 706.2,
+    "caller_byte_ratio_8kb_over_2kb": 3.821,
+    "total_nanoda_ratio_8kb_over_2kb": 1.086,
+    "marginal_nanoda_ratio_8kb_over_2kb": 1.086,
+    "linear_scaling_verified": true
+  },
+  "zen5_prot_none_silicon_fuzz": {
+    "kv_wire_tx": {
+      "total_tx": 10090,
+      "hi_flush_tx": 5045,
+      "lo_flush_tx": 5045,
+      "set_ok": 3154,
+      "get_hit": 2018,
+      "get_miss": 1334,
+      "del_hit": 1000,
+      "del_miss": 698,
+      "partial_need_more": 1037,
+      "invalid_frame": 539,
+      "table_full": 310,
+      "rejected_invariance_checked": 1886,
+      "mismatches": 0,
+      "abi_clobbers": 0,
+      "sigsegv": 0
+    },
+    "wire_echo_be": {
+      "checks": 1024,
+      "mismatches": 0,
+      "abi_clobbers": 0,
+      "sigsegv": 0
+    },
+    "zen5_throughput": {
+      "iters_per_run": 200000,
+      "runs": 3,
+      "get_hit_k8_ns_per_tx": 17.526,
+      "get_hit_k8_mtx_per_sec": 57.058,
+      "get_hit_k32_ns_per_tx": 35.441,
+      "get_hit_k32_mtx_per_sec": 28.216,
+      "set_update_k8_ns_per_tx": 17.768,
+      "set_update_k8_mtx_per_sec": 56.28,
+      "reject_invalid_ns_per_tx": 3.416,
+      "reject_invalid_mtx_per_sec": 292.722,
+      "sink_checksum": 18446744073636033000
+    }
+  },
+  "verdict": "PASS"
+}
