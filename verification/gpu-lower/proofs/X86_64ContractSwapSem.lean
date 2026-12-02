@@ -123,6 +123,362 @@ def execK1MemCallee (bytes : List UInt8) (_writable : List MemRange) (fuel : Nat
     (init : MemAbiInitState) : Option MemAbiPostState :=
   execX86MemAbi bytes [(init.rsi, 8#64)] fuel { init with readable := [(init.rdi, init.rdx)] }
 
+/-- Execution-derived peak stack observer for `X86_64MemSem.execMemLoop`: tracks the maximum
+of BOTH abstract stack depth (`st.stack.length * 8 + st.stackAlloc`) AND exact `rsp`
+displacement (`(rsp0 - st.rsp).toNat`) across EVERY executed machine instruction! -/
+def execMemLoopPeakStack (fuel : Nat) (prog : List DecodedMemInstr) (pc : Nat)
+    (retAddr rsp0 : BitVec 64) (st : MemState) (peak : Nat := 0) : Option Nat :=
+  let curPeak := Nat.max peak (Nat.max (st.stack.length * 8 + st.stackAlloc) (rsp0 - st.rsp).toNat)
+  match fuel with
+  | 0 => none
+  | f + 1 =>
+      match findInstr prog pc with
+      | none => none
+      | some di =>
+          match di.instr with
+          | .ret =>
+              match st.rspDirty, st.stack, st.stackAlloc with
+              | false, [], 0 => cond st.fault none (some curPeak)
+              | _, _, _ => none
+          | .jmp target => execMemLoopPeakStack f prog target retAddr rsp0 st curPeak
+          | .jcc cc target =>
+              match evalCond cc st.flags with
+              | none => none
+              | some b =>
+                  cond b
+                    (execMemLoopPeakStack f prog target retAddr rsp0 st curPeak)
+                    (execMemLoopPeakStack f prog di.nextPc retAddr rsp0 st curPeak)
+          | other =>
+              match execMemInstr st other with
+              | none => none
+              | some st' => execMemLoopPeakStack f prog di.nextPc retAddr rsp0 st' curPeak
+
+/-- Narrowed-view execution-derived peak stack observer for `execK1MemCallee`
+(`k1BaseBytes` observes `0 B` on `n = 0` and `8 B` on `n > 0` due to `push rbx`;
+`k1FastBytes` observes `0 B` on all inputs!). -/
+def execK1MemPeakStack (bytes : List UInt8) (_writable : List MemRange) (fuel : Nat)
+    (init : MemAbiInitState) : Option Nat :=
+  match decodeProgram bytes with
+  | none => none
+  | some prog =>
+      execMemLoopPeakStack fuel prog 0 init.retAddr init.rsp0
+        (initMemStateFromAbi [(init.rsi, 8#64)] { init with readable := [(init.rdi, init.rdx)] }) 0
+
+private def reg8NoRsp : Reg8 → Bool
+  | .lo r => r != .rsp
+  | .hi r => r != .rsp
+
+/-- Static check that a decoded `X86MemInstr` never allocates stack (`push`, `sub rsp`, or
+writing `.rsp`); `.pop dst` with `dst ≠ .rsp` is permitted because it strictly shrinks stack
+depth by 8 B and restores `rsp := rsp + 8`. -/
+def k1MemInstrNonAlloc : X86MemInstr → Bool
+  | .aluRR _ _ dst _ => dst != .rsp
+  | .movImm _ dst _ => dst != .rsp
+  | .movRR _ dst _ => dst != .rsp
+  | .loadZx8 dst _ => dst != .rsp
+  | .shift _ _ dst _ => dst != .rsp
+  | .alu8RI _ dst _ => reg8NoRsp dst
+  | .alu8RR _ dst _ => reg8NoRsp dst
+  | .setcc _ dst => reg8NoRsp dst
+  | .movzx8 dst _ => dst != .rsp
+  | .inc _ dst => dst != .rsp
+  | .dec _ dst => dst != .rsp
+  | .pop dst => dst != .rsp
+  | .testRR _ _ _ | .store _ _ _ | .nop | .jcc _ _ | .jmp _ | .ret => true
+  | _ => false
+
+/-- Check that every instruction at offset `≥ minPc` is non-allocating and keeps control flow `≥ minPc`. -/
+def k1MemProgNonAllocFrom (minPc : Nat) (prog : List DecodedMemInstr) : Bool :=
+  prog.all fun di =>
+    if di.offset < minPc then true
+    else
+      k1MemInstrNonAlloc di.instr &&
+      decide (minPc ≤ di.nextPc) &&
+      match di.instr with
+      | .jmp tgt => decide (minPc ≤ tgt)
+      | .jcc _ tgt => decide (minPc ≤ tgt)
+      | _ => true
+
+private theorem mem_setReg64_stack_ne (st : MemState) (r : Reg) (v : BitVec 64) (hr : r ≠ .rsp) :
+    (setReg64 st r v).rsp = st.rsp ∧
+    (setReg64 st r v).stack = st.stack ∧
+    (setReg64 st r v).stackAlloc = st.stackAlloc := by
+  cases r with
+  | rsp => exact absurd rfl hr
+  | _ => exact ⟨rfl, rfl, rfl⟩
+
+private theorem mem_setReg8_stack_ne (st : MemState) (r : Reg8) (v : BitVec 8) (hr : reg8NoRsp r = true) :
+    (setReg8 st r v).rsp = st.rsp ∧
+    (setReg8 st r v).stack = st.stack ∧
+    (setReg8 st r v).stackAlloc = st.stackAlloc := by
+  cases r with
+  | lo reg =>
+      simp only [reg8NoRsp, bne_iff_ne] at hr
+      simp only [setReg8]
+      exact mem_setReg64_stack_ne st reg _ hr
+  | hi reg =>
+      simp only [reg8NoRsp, bne_iff_ne] at hr
+      simp only [setReg8]
+      exact mem_setReg64_stack_ne st reg _ hr
+
+private theorem mem_readMem8Checked_stack (st : MemState) (addr : BitVec 64) :
+    (readMem8Checked st addr).2.rsp = st.rsp ∧
+    (readMem8Checked st addr).2.stack = st.stack ∧
+    (readMem8Checked st addr).2.stackAlloc = st.stackAlloc := by
+  unfold readMem8Checked
+  split <;> exact ⟨rfl, rfl, rfl⟩
+
+private theorem mem_writeMem64Checked_stack (st : MemState) (addr v : BitVec 64) :
+    (writeMem64Checked st addr v).rsp = st.rsp ∧
+    (writeMem64Checked st addr v).stack = st.stack ∧
+    (writeMem64Checked st addr v).stackAlloc = st.stackAlloc := by
+  unfold writeMem64Checked
+  split <;> exact ⟨rfl, rfl, rfl⟩
+
+private theorem mem_writeMem32Checked_stack (st : MemState) (addr : BitVec 64) (v : BitVec 32) :
+    (writeMem32Checked st addr v).rsp = st.rsp ∧
+    (writeMem32Checked st addr v).stack = st.stack ∧
+    (writeMem32Checked st addr v).stackAlloc = st.stackAlloc := by
+  unfold writeMem32Checked
+  split <;> exact ⟨rfl, rfl, rfl⟩
+
+private theorem bv64_sub_sub_cancel_nat (rsp0 : BitVec 64) (n : Nat) (hn : n < 2 ^ 64) :
+    (rsp0 - (rsp0 - BitVec.ofNat 64 n)).toNat = n := by
+  have heq : rsp0 - (rsp0 - BitVec.ofNat 64 n) = BitVec.ofNat 64 n := by
+    bv_omega
+  rw [heq, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hn]
+
+private theorem bv64_sub_succ8_add8 (rsp0 : BitVec 64) (k : Nat) :
+    (rsp0 - BitVec.ofNat 64 ((k + 1) * 8)) + 8#64 = rsp0 - BitVec.ofNat 64 (k * 8) := by
+  have h : BitVec.ofNat 64 ((k + 1) * 8) = BitVec.ofNat 64 (k * 8) + 8#64 := by
+    apply BitVec.eq_of_toNat_eq
+    simp [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.add_mul, Nat.add_mod]
+  rw [h]
+  bv_omega
+
+private theorem execMemInstr_nonAlloc_inv {st st' : MemState} {ins : X86MemInstr}
+    {rsp0 : BitVec 64} {peak : Nat}
+    (hno : k1MemInstrNonAlloc ins = true)
+    (halloc : st.stackAlloc = 0)
+    (hrsp : st.rsp = rsp0 - BitVec.ofNat 64 (st.stack.length * 8))
+    (hpeak : st.stack.length * 8 ≤ peak)
+    (hex : execMemInstr st ins = some st') :
+    st'.stackAlloc = 0 ∧
+    st'.rsp = rsp0 - BitVec.ofNat 64 (st'.stack.length * 8) ∧
+    st'.stack.length * 8 ≤ peak := by
+  cases ins with
+  | aluRR sz op dst src =>
+      simp only [k1MemInstrNonAlloc, bne_iff_ne] at hno
+      have hsr : ∀ v, (setReg64 st dst v).rsp = st.rsp ∧
+          (setReg64 st dst v).stack = st.stack ∧ (setReg64 st dst v).stackAlloc = st.stackAlloc :=
+        fun v => mem_setReg64_stack_ne st dst v hno
+      cases sz <;> cases op <;> simp only [execMemInstr, setReg32] at hex
+      all_goals
+        first
+        | (cases hreg : regEqb dst src <;> rw [hreg] at hex <;> simp only [Option.some.injEq] at hex <;>
+            subst hex <;> simp only [hsr] <;> exact ⟨halloc, hrsp, hpeak⟩)
+        | (simp only [Option.some.injEq] at hex; subst hex; (try simp only [hsr]); exact ⟨halloc, hrsp, hpeak⟩)
+  | movImm sz dst imm =>
+      simp only [k1MemInstrNonAlloc, bne_iff_ne] at hno
+      have hsr : ∀ v, (setReg64 st dst v).rsp = st.rsp ∧
+          (setReg64 st dst v).stack = st.stack ∧ (setReg64 st dst v).stackAlloc = st.stackAlloc :=
+        fun v => mem_setReg64_stack_ne st dst v hno
+      cases sz <;> simp only [execMemInstr, setReg32, Option.some.injEq] at hex <;> subst hex <;>
+      · simp only [hsr]; exact ⟨halloc, hrsp, hpeak⟩
+  | movRR sz dst src =>
+      simp only [k1MemInstrNonAlloc, bne_iff_ne] at hno
+      have hsr : ∀ v, (setReg64 st dst v).rsp = st.rsp ∧
+          (setReg64 st dst v).stack = st.stack ∧ (setReg64 st dst v).stackAlloc = st.stackAlloc :=
+        fun v => mem_setReg64_stack_ne st dst v hno
+      cases sz <;> simp only [execMemInstr, setReg32, Option.some.injEq] at hex <;> subst hex <;>
+      · simp only [hsr]; exact ⟨halloc, hrsp, hpeak⟩
+  | loadZx8 dst ea =>
+      simp only [k1MemInstrNonAlloc, bne_iff_ne] at hno
+      simp only [execMemInstr, Option.some.injEq] at hex
+      subst hex
+      have hs := mem_setReg64_stack_ne (readMem8Checked st (evalMemAddr st ea)).2 dst
+        (BitVec.zeroExtend 64 (readMem8Checked st (evalMemAddr st ea)).1) hno
+      have hr := mem_readMem8Checked_stack st (evalMemAddr st ea)
+      exact ⟨(hs.2.2.trans hr.2.2).trans halloc,
+        by rw [hs.1, hr.1, hs.2.1, hr.2.1]; exact hrsp,
+        by rw [hs.2.1, hr.2.1]; exact hpeak⟩
+  | shift sz op dst cnt =>
+      simp only [k1MemInstrNonAlloc, bne_iff_ne] at hno
+      have hsr : ∀ v, (setReg64 st dst v).rsp = st.rsp ∧
+          (setReg64 st dst v).stack = st.stack ∧ (setReg64 st dst v).stackAlloc = st.stackAlloc :=
+        fun v => mem_setReg64_stack_ne st dst v hno
+      cases sz <;> cases cnt <;> simp only [execMemInstr, setReg32, setReg16, Option.some.injEq] at hex <;> subst hex <;>
+      · simp only [hsr]; exact ⟨halloc, hrsp, hpeak⟩
+  | alu8RI op dst imm =>
+      simp only [k1MemInstrNonAlloc] at hno
+      have hsr : ∀ v, (setReg8 st dst v).rsp = st.rsp ∧
+          (setReg8 st dst v).stack = st.stack ∧ (setReg8 st dst v).stackAlloc = st.stackAlloc :=
+        fun v => mem_setReg8_stack_ne st dst v hno
+      cases op <;> simp only [execMemInstr, Option.some.injEq] at hex <;> subst hex <;>
+      · (try simp only [hsr]); exact ⟨halloc, hrsp, hpeak⟩
+  | alu8RR op dst src =>
+      simp only [k1MemInstrNonAlloc] at hno
+      have hsr : ∀ v, (setReg8 st dst v).rsp = st.rsp ∧
+          (setReg8 st dst v).stack = st.stack ∧ (setReg8 st dst v).stackAlloc = st.stackAlloc :=
+        fun v => mem_setReg8_stack_ne st dst v hno
+      cases op <;> simp only [execMemInstr, Option.some.injEq] at hex <;> subst hex <;>
+      · (try simp only [hsr]); exact ⟨halloc, hrsp, hpeak⟩
+  | setcc cc dst =>
+      simp only [k1MemInstrNonAlloc] at hno
+      unfold execMemInstr at hex
+      dsimp only at hex
+      cases hc : evalCond cc st.flags with
+      | none => rw [hc] at hex; cases hex
+      | some b =>
+          rw [hc] at hex
+          simp only [Option.some.injEq] at hex; subst hex
+          have hs := mem_setReg8_stack_ne st dst (cond b 1#8 0#8) hno
+          exact ⟨hs.2.2.trans halloc, by rw [hs.1, hs.2.1]; exact hrsp, by rw [hs.2.1]; exact hpeak⟩
+  | movzx8 dst src =>
+      simp only [k1MemInstrNonAlloc, bne_iff_ne] at hno
+      simp only [execMemInstr, Option.some.injEq] at hex; subst hex
+      have hs := mem_setReg64_stack_ne st dst (BitVec.zeroExtend 64 (getReg8 st src)) hno
+      exact ⟨hs.2.2.trans halloc, by rw [hs.1, hs.2.1]; exact hrsp, by rw [hs.2.1]; exact hpeak⟩
+  | inc sz dst =>
+      simp only [k1MemInstrNonAlloc, bne_iff_ne] at hno
+      have hsr : ∀ v, (setReg64 st dst v).rsp = st.rsp ∧
+          (setReg64 st dst v).stack = st.stack ∧ (setReg64 st dst v).stackAlloc = st.stackAlloc :=
+        fun v => mem_setReg64_stack_ne st dst v hno
+      cases sz <;> simp only [execMemInstr, setReg32, Option.some.injEq] at hex <;> subst hex <;>
+      · simp only [hsr]; exact ⟨halloc, hrsp, hpeak⟩
+  | dec sz dst =>
+      simp only [k1MemInstrNonAlloc, bne_iff_ne] at hno
+      have hsr : ∀ v, (setReg64 st dst v).rsp = st.rsp ∧
+          (setReg64 st dst v).stack = st.stack ∧ (setReg64 st dst v).stackAlloc = st.stackAlloc :=
+        fun v => mem_setReg64_stack_ne st dst v hno
+      cases sz <;> simp only [execMemInstr, setReg32, Option.some.injEq] at hex <;> subst hex <;>
+      · simp only [hsr]; exact ⟨halloc, hrsp, hpeak⟩
+  | pop dst =>
+      simp only [k1MemInstrNonAlloc, bne_iff_ne] at hno
+      unfold execMemInstr at hex
+      dsimp only at hex
+      cases hrd : st.rspDirty with
+      | true => rw [hrd] at hex; cases hex
+      | false =>
+          rw [hrd] at hex
+          cases hst : st.stack with
+          | nil => rw [hst] at hex; cases hex
+          | cons v rest =>
+              rw [hst] at hex hrsp hpeak
+              simp only [List.length_cons] at hrsp hpeak
+              simp only [Option.some.injEq] at hex; subst hex
+              have hs := mem_setReg64_stack_ne { st with rsp := st.rsp + 8#64, stack := rest, rspDirty := false } dst v hno
+              refine ⟨hs.2.2.trans halloc, ?_, ?_⟩
+              · rw [hs.1, hs.2.1]; dsimp only; rw [hrsp]; exact bv64_sub_succ8_add8 rsp0 rest.length
+              · rw [hs.2.1]; dsimp only; omega
+  | testRR sz lhs rhs =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex <;> subst hex <;>
+        exact ⟨halloc, hrsp, hpeak⟩
+  | store sz ea src =>
+      cases sz with
+      | w32 =>
+          simp only [execMemInstr, Option.some.injEq] at hex; subst hex
+          have hw := mem_writeMem32Checked_stack st (evalMemAddr st ea) (getReg32 st src)
+          exact ⟨hw.2.2.trans halloc, by rw [hw.1, hw.2.1]; exact hrsp, by rw [hw.2.1]; exact hpeak⟩
+      | w64 =>
+          simp only [execMemInstr, Option.some.injEq] at hex; subst hex
+          have hw := mem_writeMem64Checked_stack st (evalMemAddr st ea) (getReg64 st src)
+          exact ⟨hw.2.2.trans halloc, by rw [hw.1, hw.2.1]; exact hrsp, by rw [hw.2.1]; exact hpeak⟩
+  | nop | jcc _ _ | jmp _ | ret =>
+      simp only [execMemInstr, Option.some.injEq] at hex; subst hex; exact ⟨halloc, hrsp, hpeak⟩
+  | _ => simp [k1MemInstrNonAlloc] at hno
+
+private theorem findInstr_mem_and_offset {prog : List DecodedMemInstr} {pc : Nat} {di : DecodedMemInstr}
+    (h : findInstr prog pc = some di) : di ∈ prog ∧ di.offset = pc := by
+  induction prog with
+  | nil => simp [findInstr] at h
+  | cons a rest ih =>
+      simp only [findInstr] at h
+      split at h
+      · rename_i heq
+        injection h with h; subst h
+        exact ⟨List.mem_cons_self .., eq_of_beq heq⟩
+      · rcases ih h with ⟨hm, ho⟩
+        exact ⟨List.mem_cons_of_mem _ hm, ho⟩
+
+private theorem execMemLoopPeakStack_of_nonAllocFrom :
+    ∀ (fuel : Nat) (prog : List DecodedMemInstr) (minPc pc : Nat) (retAddr rsp0 : BitVec 64)
+      (st : MemState) (peak : Nat) (post : MemAbiPostState),
+      k1MemProgNonAllocFrom minPc prog = true →
+      minPc ≤ pc →
+      peak < 2 ^ 64 →
+      st.stackAlloc = 0 →
+      st.rsp = rsp0 - BitVec.ofNat 64 (st.stack.length * 8) →
+      st.stack.length * 8 ≤ peak →
+      execMemLoop fuel prog pc retAddr st = some post →
+      execMemLoopPeakStack fuel prog pc retAddr rsp0 st peak = some peak
+  | 0, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hex => by simp [execMemLoop] at hex
+  | fuel + 1, prog, minPc, pc, retAddr, rsp0, st, peak, post, hno, hpc, hpkLt, halloc, hrsp, hle, hex => by
+      have hdisp : (rsp0 - st.rsp).toNat = st.stack.length * 8 := by
+        rw [hrsp]
+        exact bv64_sub_sub_cancel_nat rsp0 (st.stack.length * 8) (by omega)
+      have hcur : Nat.max peak (Nat.max (st.stack.length * 8 + st.stackAlloc) (rsp0 - st.rsp).toNat) = peak := by
+        rw [halloc, hdisp, Nat.add_zero]
+        simp only [Nat.max_def]
+        split <;> split <;> omega
+      unfold execMemLoop at hex
+      unfold execMemLoopPeakStack
+      dsimp only
+      rw [hcur]
+      cases hf : findInstr prog pc with
+      | none => rw [hf] at hex; cases hex
+      | some di =>
+          rw [hf] at hex
+          dsimp only at hex ⊢
+          rcases findInstr_mem_and_offset hf with ⟨hmem, hoff⟩
+          have hall := List.all_eq_true.mp hno di hmem
+          have hnotlt : ¬ di.offset < minPc := by omega
+          simp only [hnotlt, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at hall
+          rcases hall with ⟨⟨hinsNo, hnextGe⟩, htgtGe⟩
+          cases hins : di.instr with
+          | ret =>
+              rw [hins] at hex
+              dsimp only at hex ⊢
+              cases hrd : st.rspDirty <;> cases hstk : st.stack <;> cases ha : st.stackAlloc
+              · rw [hrd, hstk, ha] at hex
+                cases hflt : st.fault
+                · rfl
+                · rw [hflt] at hex; cases hex
+              all_goals
+                rw [hrd, hstk, ha] at hex
+                cases hex
+          | jmp target =>
+              rw [hins] at hex htgtGe
+              simp only [decide_eq_true_eq] at htgtGe
+              exact execMemLoopPeakStack_of_nonAllocFrom fuel prog minPc target retAddr rsp0 st peak post
+                hno htgtGe hpkLt halloc hrsp hle hex
+          | jcc cc target =>
+              rw [hins] at hex htgtGe
+              simp only [decide_eq_true_eq] at htgtGe
+              dsimp only at hex ⊢
+              cases hc : evalCond cc st.flags with
+              | none => rw [hc] at hex; cases hex
+              | some b =>
+                  rw [hc] at hex
+                  cases b with
+                  | true =>
+                      exact execMemLoopPeakStack_of_nonAllocFrom fuel prog minPc target retAddr rsp0 st peak post
+                        hno htgtGe hpkLt halloc hrsp hle hex
+                  | false =>
+                      exact execMemLoopPeakStack_of_nonAllocFrom fuel prog minPc di.nextPc retAddr rsp0 st peak post
+                        hno hnextGe hpkLt halloc hrsp hle hex
+          | _ =>
+              rw [hins] at hex
+              dsimp only at hex ⊢
+              rw [← hins] at hex ⊢
+              cases hst : execMemInstr st di.instr with
+              | none => rw [hst] at hex; cases hex
+              | some st' =>
+                  rw [hst] at hex
+                  rcases execMemInstr_nonAlloc_inv hinsNo halloc hrsp hle hst with ⟨halloc', hrsp', hle'⟩
+                  exact execMemLoopPeakStack_of_nonAllocFrom fuel prog minPc di.nextPc retAddr rsp0 st' peak post
+                    hno hnextGe hpkLt halloc' hrsp' hle' hex
+
 private theorem inAnyRangeSpanB_self8 (addr : BitVec 64) :
     inAnyRangeSpanB addr 8 [(addr, 8#64)] = true := by
   simp only [inAnyRangeSpanB, inRangeSpanB, BitVec.sub_self, Bool.or_false,
@@ -407,25 +763,32 @@ private theorem k1Fast_loop_run (rem : Nat) :
         hp_rbx.trans hrbx', hp_rbp.trans hrbp', hp_r12.trans hr12', hp_r13.trans hr13',
         hp_r14.trans hr14', hp_r15.trans hr15', hp_rsp.trans (by rw [hrsp']), hp_ret⟩
 
-/-- **Implementation 2 (`k1FastBytes`, 69 B 64-bit bitmask-shift)** satisfies `byteClassScannerContract`
-in **100% pure Lean 4.35 kernel** (ZERO `bv_decide` axioms)! -/
-theorem k1_fast_callee_sound (contractHash : String := byteClassScannerContractHash) :
-    CalleeSound execK1MemCallee k1FastBytes (byteClassScannerContract contractHash) := by
+private theorem k1Fast_nonAlloc_all : k1MemProgNonAllocFrom 0 k1FastDecoded = true := by
+  decide
+
+/-- **Implementation 2 Resource-Soundness (`k1_fast_resource_sound`, 69 B bitmask-shift)**:
+proves exact fuel `≤ linearFuel 64 32 n = calleeStepBound` AND execution-derived `peakStack = 0 ≤ 8`
+via `execK1MemPeakStack` in **100% pure Lean 4.35 kernel**! -/
+theorem k1_fast_resource_sound (contractHash : String := byteClassScannerContractHash) :
+    CalleeResourceSound execK1MemCallee execK1MemPeakStack k1FastBytes
+      (byteClassScannerContract contractHash) := by
   intro init _writable _halign hpre
   rcases hpre with ⟨hn, _, _, _⟩
   let st0 := initMemStateFromAbi [(init.rsi, 8#64)] { init with readable := [(init.rdi, init.rdx)] }
   have hex_top : ∀ f, execK1MemCallee k1FastBytes _writable f init =
       execMemLoop f k1FastDecoded 0 init.retAddr st0 := by
     intro f; unfold execK1MemCallee execX86MemAbi; rw [decodeProgram_k1FastBytes]; rfl
+  have hpeak_top : ∀ f, execK1MemPeakStack k1FastBytes _writable f init =
+      execMemLoopPeakStack f k1FastDecoded 0 init.retAddr init.rsp0 st0 0 := by
+    intro f; unfold execK1MemPeakStack; rw [decodeProgram_k1FastBytes]
   by_cases h0 : init.rdx.toNat = 0
   · have hzeq : init.rdx = 0#64 := bv64_toNat_zero_eq init.rdx h0
-    refine ⟨8, { rax := 0#64, rbx := init.rbx0, rbp := init.rbp0,
-                 r12 := init.r12_0, r13 := init.r13_0, r14 := init.r14_0, r15 := init.r15_0,
-                 rsp := init.rsp0 + 8#64, retPc := init.retAddr,
-                 flags := logicFlags (0#64 &&& 0#64),
-                 mem := writeU64 init.mem0 init.rsi 0#64 }, ?_, ?_, ?_,
-      rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-    · rw [hex_top]
+    have hloop : execMemLoop 8 k1FastDecoded 0 init.retAddr st0 =
+        some { rax := 0#64, rbx := init.rbx0, rbp := init.rbp0,
+               r12 := init.r12_0, r13 := init.r13_0, r14 := init.r14_0, r15 := init.r15_0,
+               rsp := init.rsp0 + 8#64, retPc := init.retAddr,
+               flags := logicFlags (0#64 &&& 0#64),
+               mem := writeU64 init.mem0 init.rsi 0#64 } := by
       rw [execMemLoop_step find_k1Fast_0]; dsimp only
       simp only [execMemInstr, regEqb, setReg64]
       rw [execMemLoop_step find_k1Fast_2]; dsimp only
@@ -433,6 +796,14 @@ theorem k1_fast_callee_sound (contractHash : String := byteClassScannerContractH
       rw [execMemLoop_step find_k1Fast_5]; dsimp only
       rw [bv64_test_jle_zero]; simp only [cond]
       exact k1Fast_epilogue 3 init.retAddr _ rfl rfl rfl rfl rfl
+    have hpeak : execK1MemPeakStack k1FastBytes _writable 8 init = some 0 := by
+      rw [hpeak_top]
+      exact execMemLoopPeakStack_of_nonAllocFrom 8 k1FastDecoded 0 0 init.retAddr init.rsp0 st0 0 _
+        k1Fast_nonAlloc_all (Nat.le_refl _) (by decide) rfl (by simp [st0]) (Nat.le_refl _) hloop
+    have hfuel_le : 8 ≤ (byteClassScannerContract contractHash).calleeStepBound init.rdi init.rsi init.rdx init.rcx init.mem0 := by
+      simp only [byteClassScannerContract, X86_64LoopInv.linearFuel]; omega
+    refine ⟨8, 0, _, hfuel_le, Nat.zero_le _, by rw [hex_top]; exact hloop, hpeak, ?_, ?_,
+      rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     · simp [byteClassScannerContract, h0, countRespRange, countPredRange]
     · intro addr; simp [byteClassScannerContract, h0, countRespRange, countPredRange]
   · have hpos : 0 < init.rdx.toNat := Nat.pos_of_ne_zero h0
@@ -459,11 +830,29 @@ theorem k1_fast_callee_sound (contractHash : String := byteClassScannerContractH
         init.rdi init.rdx (Nat.zero_add _) hpos (by simp [countRespRange, countPredRange])
         rfl rfl (by simp [st0]) (by simp [st0]) rfl rfl rfl rfl rfl with
       ⟨post, hloop, hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
-    refine ⟨(init.rdx.toNat * 11 + 2) + 6, post, ?_, ?_, ?_,
+    have hloop_full : execMemLoop ((init.rdx.toNat * 11 + 2) + 6) k1FastDecoded 0 init.retAddr st0 = some post := by
+      rw [hstep0]; exact hloop
+    have hpeak : execK1MemPeakStack k1FastBytes _writable ((init.rdx.toNat * 11 + 2) + 6) init = some 0 := by
+      rw [hpeak_top]
+      exact execMemLoopPeakStack_of_nonAllocFrom _ k1FastDecoded 0 0 init.retAddr init.rsp0 st0 0 post
+        k1Fast_nonAlloc_all (Nat.le_refl _) (by decide) rfl (by simp [st0]) (Nat.le_refl _) hloop_full
+    have hfuel_le : (init.rdx.toNat * 11 + 2) + 6 ≤
+        (byteClassScannerContract contractHash).calleeStepBound init.rdi init.rsi init.rdx init.rcx init.mem0 := by
+      simp only [byteClassScannerContract, X86_64LoopInv.linearFuel]; omega
+    refine ⟨(init.rdx.toNat * 11 + 2) + 6, 0, post, hfuel_le, Nat.zero_le _,
+      by rw [hex_top]; exact hloop_full, hpeak, ?_, ?_,
       hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
-    · rw [hex_top, hstep0]; exact hloop
     · simpa [byteClassScannerContract, st0] using hrax
     · intro addr; simpa [byteClassScannerContract, st0] using congrFun hmem addr
+
+/-- **Implementation 2 (`k1FastBytes`, 69 B 64-bit bitmask-shift)** satisfies `byteClassScannerContract`
+in **100% pure Lean 4.35 kernel** (ZERO `bv_decide` axioms)! -/
+theorem k1_fast_callee_sound (contractHash : String := byteClassScannerContractHash) :
+    CalleeSound execK1MemCallee k1FastBytes (byteClassScannerContract contractHash) := by
+  intro init writable halign hpre
+  rcases k1_fast_resource_sound contractHash init writable halign hpre with
+    ⟨fuel, _, post, _, _, hex, _, rest⟩
+  exact ⟨fuel, post, hex, rest⟩
 
 /-! ### 2B. Pure-Kernel Proof for `k1BaseBytes` (101 B, naive scalar equality-tree) -/
 
@@ -794,25 +1183,78 @@ private theorem k1Base_loop_run (rem : Nat) :
         hp_r14.trans (hr142.trans hr141), hp_r15.trans (hr152.trans hr151),
         hp_rsp.trans (by rw [hrsp2, hrsp1]), hp_ret⟩
 
-/-- **Implementation 1 (`k1BaseBytes`, 101 B naive scalar equality-tree)** satisfies
-`byteClassScannerContract` in **100% pure Lean 4.35 kernel** (ZERO `bv_decide` axioms)! -/
-theorem k1_base_callee_sound (contractHash : String := byteClassScannerContractHash) :
-    CalleeSound execK1MemCallee k1BaseBytes (byteClassScannerContract contractHash) := by
+private theorem k1Base_nonAlloc_from16 : k1MemProgNonAllocFrom 16 k1BaseDecoded = true := by
+  decide
+
+private theorem execMemLoopPeakStack_step {f : Nat} {prog : List DecodedMemInstr}
+    {pc : Nat} {retAddr rsp0 : BitVec 64} {st : MemState} {peak : Nat} {di : DecodedMemInstr}
+    (hf : findInstr prog pc = some di) :
+    execMemLoopPeakStack (f + 1) prog pc retAddr rsp0 st peak =
+      let curPeak := Nat.max peak (Nat.max (st.stack.length * 8 + st.stackAlloc) (rsp0 - st.rsp).toNat)
+      match di.instr with
+      | .ret =>
+          match st.rspDirty, st.stack, st.stackAlloc with
+          | false, [], 0 => cond st.fault none (some curPeak)
+          | _, _, _ => none
+      | .jmp target => execMemLoopPeakStack f prog target retAddr rsp0 st curPeak
+      | .jcc cc target =>
+          match evalCond cc st.flags with
+          | none => none
+          | some b =>
+              cond b
+                (execMemLoopPeakStack f prog target retAddr rsp0 st curPeak)
+                (execMemLoopPeakStack f prog di.nextPc retAddr rsp0 st curPeak)
+      | other =>
+          match execMemInstr st other with
+          | none => none
+          | some st' => execMemLoopPeakStack f prog di.nextPc retAddr rsp0 st' curPeak := by
+  change (let curPeak := Nat.max peak (Nat.max (st.stack.length * 8 + st.stackAlloc) (rsp0 - st.rsp).toNat)
+          match findInstr prog pc with
+          | none => none
+          | some di =>
+              match di.instr with
+              | .ret =>
+                  match st.rspDirty, st.stack, st.stackAlloc with
+                  | false, [], 0 => cond st.fault none (some curPeak)
+                  | _, _, _ => none
+              | .jmp target => execMemLoopPeakStack f prog target retAddr rsp0 st curPeak
+              | .jcc cc target =>
+                  match evalCond cc st.flags with
+                  | none => none
+                  | some b =>
+                      cond b
+                        (execMemLoopPeakStack f prog target retAddr rsp0 st curPeak)
+                        (execMemLoopPeakStack f prog di.nextPc retAddr rsp0 st curPeak)
+              | other =>
+                  match execMemInstr st other with
+                  | none => none
+                  | some st' => execMemLoopPeakStack f prog di.nextPc retAddr rsp0 st' curPeak) = _
+  rw [hf]
+
+/-- **Implementation 1 Resource-Soundness (`k1_base_resource_sound`, 101 B naive scalar)**:
+proves exact fuel `≤ linearFuel 64 32 n = calleeStepBound` AND **execution-derived peak stack**
+via `execK1MemPeakStack`: genuinely observes `peakStack = 0 B` when `rdx = 0` and
+`peakStack = 8 B` when `rdx > 0` (from `push rbx`!), both `≤ 8 = calleeStackBytes`! -/
+theorem k1_base_resource_sound (contractHash : String := byteClassScannerContractHash) :
+    CalleeResourceSound execK1MemCallee execK1MemPeakStack k1BaseBytes
+      (byteClassScannerContract contractHash) := by
   intro init _writable _halign hpre
   rcases hpre with ⟨hn, _, _, _⟩
   let st0 := initMemStateFromAbi [(init.rsi, 8#64)] { init with readable := [(init.rdi, init.rdx)] }
   have hex_top : ∀ f, execK1MemCallee k1BaseBytes _writable f init =
       execMemLoop f k1BaseDecoded 0 init.retAddr st0 := by
     intro f; unfold execK1MemCallee execX86MemAbi; rw [decodeProgram_k1BaseBytes]; rfl
+  have hpeak_top : ∀ f, execK1MemPeakStack k1BaseBytes _writable f init =
+      execMemLoopPeakStack f k1BaseDecoded 0 init.retAddr init.rsp0 st0 0 := by
+    intro f; unfold execK1MemPeakStack; rw [decodeProgram_k1BaseBytes]
   by_cases h0 : init.rdx.toNat = 0
   · have hzeq : init.rdx = 0#64 := bv64_toNat_zero_eq init.rdx h0
-    refine ⟨8, { rax := 0#64, rbx := init.rbx0, rbp := init.rbp0,
-                 r12 := init.r12_0, r13 := init.r13_0, r14 := init.r14_0, r15 := init.r15_0,
-                 rsp := init.rsp0 + 8#64, retPc := init.retAddr,
-                 flags := { zf := some true, sf := some false, of := some false, cf := some false },
-                 mem := writeU64 init.mem0 init.rsi 0#64 }, ?_, ?_, ?_,
-      rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-    · rw [hex_top]
+    have hloop : execMemLoop 8 k1BaseDecoded 0 init.retAddr st0 =
+        some { rax := 0#64, rbx := init.rbx0, rbp := init.rbp0,
+               r12 := init.r12_0, r13 := init.r13_0, r14 := init.r14_0, r15 := init.r15_0,
+               rsp := init.rsp0 + 8#64, retPc := init.retAddr,
+               flags := { zf := some true, sf := some false, of := some false, cf := some false },
+               mem := writeU64 init.mem0 init.rsi 0#64 } := by
       rw [execMemLoop_step find_k1Base_0]; dsimp only
       simp only [execMemInstr, getReg64, st0, initMemStateFromAbi, hzeq]
       rw [execMemLoop_step find_k1Base_3]; dsimp only
@@ -824,13 +1266,31 @@ theorem k1_base_callee_sound (contractHash : String := byteClassScannerContractH
         writeU64Cond_true, Bool.not_true, Bool.or_false]
       rw [execMemLoop_step find_k1Base_100]; dsimp only
       simp only [cond]
+    have hpeak : execK1MemPeakStack k1BaseBytes _writable 8 init = some 0 := by
+      rw [hpeak_top]
+      rw [execMemLoopPeakStack_step find_k1Base_0]; dsimp only
+      simp only [execMemInstr, getReg64, st0, initMemStateFromAbi, hzeq, BitVec.sub_self]
+      rw [execMemLoopPeakStack_step find_k1Base_3]; dsimp only
+      rw [bv64_test_jle_zero]; simp only [cond, BitVec.sub_self]
+      rw [execMemLoopPeakStack_step find_k1Base_95]; dsimp only
+      simp only [execMemInstr, regEqb, setReg64, BitVec.sub_self]
+      rw [execMemLoopPeakStack_step find_k1Base_97]; dsimp only
+      simp only [execMemInstr, evalMemAddr, getReg64, writeMem64Checked, inAnyRangeSpanB_self8,
+        writeU64Cond_true, Bool.not_true, Bool.or_false, BitVec.sub_self]
+      rw [execMemLoopPeakStack_step find_k1Base_100]; dsimp only
+      simp only [cond, BitVec.sub_self]; rfl
+    have hfuel_le : 8 ≤ (byteClassScannerContract contractHash).calleeStepBound init.rdi init.rsi init.rdx init.rcx init.mem0 := by
+      simp only [byteClassScannerContract, X86_64LoopInv.linearFuel]; omega
+    refine ⟨8, 0, _, hfuel_le, Nat.zero_le _, by rw [hex_top]; exact hloop, hpeak, ?_, ?_,
+      rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     · simp [byteClassScannerContract, h0, countRespRange, countPredRange]
     · intro addr; simp [byteClassScannerContract, h0, countRespRange, countPredRange]
   · have hpos : 0 < init.rdx.toNat := Nat.pos_of_ne_zero h0
+    let st16 : MemState :=
+      { st0 with rax := 0#64, rsp := init.rsp0 - 8#64, stack := [init.rbx0],
+                 flags := { zf := some true, sf := some false, of := some false, cf := some false } }
     have hstep0 : ∀ f, execMemLoop (f + 5) k1BaseDecoded 0 init.retAddr st0 =
-        execMemLoop f k1BaseDecoded 16 init.retAddr
-          { st0 with rax := 0#64, rsp := init.rsp0 - 8#64, stack := [init.rbx0],
-                     flags := { zf := some true, sf := some false, of := some false, cf := some false } } := by
+        execMemLoop f k1BaseDecoded 16 init.retAddr st16 := by
       intro f
       rw [execMemLoop_step find_k1Base_0]; dsimp only
       simp only [execMemInstr, getReg64, st0, initMemStateFromAbi]
@@ -842,18 +1302,49 @@ theorem k1_base_callee_sound (contractHash : String := byteClassScannerContractH
       simp only [execMemInstr, regEqb, setReg64]
       rw [execMemLoop_step find_k1Base_8]; dsimp only
       simp only [execMemInstr]
-    rcases k1Base_loop_run init.rdx.toNat 0 init.retAddr
-        { st0 with rax := 0#64, rsp := init.rsp0 - 8#64, stack := [init.rbx0],
-                   flags := { zf := some true, sf := some false, of := some false, cf := some false } }
-        init.rdi init.rdx init.rbx0 (Nat.zero_add _) hpos (by simp [countRespRange, countPredRange])
-        rfl rfl (by simp [st0]) (by simp [st0]) rfl rfl rfl rfl with
+      rfl
+    have hdisp8 : (init.rsp0 - (init.rsp0 - 8#64)).toNat = 8 :=
+      bv64_sub_sub_cancel_nat init.rsp0 8 (by decide)
+    have hpeakStep0 : ∀ f, execMemLoopPeakStack (f + 5) k1BaseDecoded 0 init.retAddr init.rsp0 st0 0 =
+        execMemLoopPeakStack f k1BaseDecoded 16 init.retAddr init.rsp0 st16 8 := by
+      intro f
+      rw [execMemLoopPeakStack_step find_k1Base_0]; dsimp only
+      simp only [execMemInstr, getReg64, st0, initMemStateFromAbi, BitVec.sub_self]
+      rw [execMemLoopPeakStack_step find_k1Base_3]; dsimp only
+      rw [bv64_test_jle_pos init.rdx hpos hn]; simp only [cond, BitVec.sub_self]
+      rw [execMemLoopPeakStack_step find_k1Base_5]; dsimp only
+      simp only [execMemInstr, getReg64, List.length_nil, Nat.ble, BitVec.sub_self]
+      rw [execMemLoopPeakStack_step find_k1Base_6]; dsimp only
+      simp only [execMemInstr, regEqb, setReg64, hdisp8]
+      rw [execMemLoopPeakStack_step find_k1Base_8]; dsimp only
+      simp only [execMemInstr, hdisp8]
+      rfl
+    rcases k1Base_loop_run init.rdx.toNat 0 init.retAddr st16
+        init.rdi init.rdx init.rbx0 (Nat.zero_add _) hpos (by simp [st16, countRespRange, countPredRange])
+        rfl rfl (by simp [st16, st0]) (by simp [st16, st0]) rfl rfl rfl rfl with
       ⟨post, hloop, hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
-    refine ⟨(init.rdx.toNat * 24 + 3) + 5, post, ?_, ?_, ?_,
+    have hpeak : execK1MemPeakStack k1BaseBytes _writable ((init.rdx.toNat * 24 + 3) + 5) init = some 8 := by
+      rw [hpeak_top, hpeakStep0]
+      exact execMemLoopPeakStack_of_nonAllocFrom _ k1BaseDecoded 16 16 init.retAddr init.rsp0 st16 8 post
+        k1Base_nonAlloc_from16 (Nat.le_refl _) (by decide) rfl rfl (Nat.le_refl _) hloop
+    have hfuel_le : (init.rdx.toNat * 24 + 3) + 5 ≤
+        (byteClassScannerContract contractHash).calleeStepBound init.rdi init.rsi init.rdx init.rcx init.mem0 := by
+      simp only [byteClassScannerContract, X86_64LoopInv.linearFuel]; omega
+    refine ⟨(init.rdx.toNat * 24 + 3) + 5, 8, post, hfuel_le, Nat.le_refl _,
+      by rw [hex_top, hstep0]; exact hloop, hpeak, ?_, ?_,
       hrbx, hrbp, hr12, hr13, hr14, hr15, ?_, hret⟩
-    · rw [hex_top, hstep0]; exact hloop
-    · simpa [byteClassScannerContract, st0] using hrax
-    · intro addr; simpa [byteClassScannerContract, st0] using congrFun hmem addr
-    · rw [hrsp]; simp only [BitVec.sub_add_cancel]
+    · simpa [byteClassScannerContract, st16, st0] using hrax
+    · intro addr; simpa [byteClassScannerContract, st16, st0] using congrFun hmem addr
+    · rw [hrsp]; simp only [st16, BitVec.sub_add_cancel]
+
+/-- **Implementation 1 (`k1BaseBytes`, 101 B naive scalar equality-tree)** satisfies
+`byteClassScannerContract` in **100% pure Lean 4.35 kernel** (ZERO `bv_decide` axioms)! -/
+theorem k1_base_callee_sound (contractHash : String := byteClassScannerContractHash) :
+    CalleeSound execK1MemCallee k1BaseBytes (byteClassScannerContract contractHash) := by
+  intro init writable halign hpre
+  rcases k1_base_resource_sound contractHash init writable halign hpre with
+    ⟨fuel, _, post, _, _, hex, _, rest⟩
+  exact ⟨fuel, post, hex, rest⟩
 
 /-! ============================================================================
     SECTION 3: Pure-Kernel `k1Avx2Bytes` (231 B AVX2 SIMD) Soundness
@@ -1446,14 +1937,222 @@ def execK1Avx2Callee (bytes : List UInt8) (writable : List MemRange) (fuel : Nat
     (init : MemAbiInitState) : Option MemAbiPostState :=
   execK1Avx2CalleeWithVec (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64) bytes writable fuel init
 
+/-- Execution-derived peak stack observer for `X86_64Avx2Sem.execAvx2Loop`: tracks maximum
+`(rsp0 - st.rsp).toNat` across EVERY executed scalar/AVX2 instruction step. -/
+def execAvx2LoopPeakStack : Nat → List DecodedAvx2Instr → Nat → BitVec 64 → BitVec 64 →
+    Avx2State → Nat → Option Nat
+  | 0, _, _, _, _, _, _ => none
+  | fuel + 1, prog, pc, retAddr, rsp0, st, peak =>
+      let curPeak := Nat.max peak (rsp0 - st.rsp).toNat
+      match findAvx2Instr prog pc with
+      | none => none
+      | some di =>
+          match di.instr with
+          | .ret => if st.fault || (st.rsp != st.rsp0) then none else some curPeak
+          | .jmp target => execAvx2LoopPeakStack fuel prog target retAddr rsp0 st curPeak
+          | .jcc cc target =>
+              match evalCond cc st.flags with
+              | none => none
+              | some b => execAvx2LoopPeakStack fuel prog (cond b target di.nextPc) retAddr rsp0 st curPeak
+          | other =>
+              match execAvx2Instr st other with
+              | none => none
+              | some st' => execAvx2LoopPeakStack fuel prog di.nextPc retAddr rsp0 st' curPeak
+
+/-- Narrowed-view execution-derived peak stack observer for `execK1Avx2CalleeWithVec` from
+arbitrary incoming vector & opmask state `(ymmInit, zmmHiInit, kInit)`. -/
+def execK1Avx2PeakStackWithVec
+    (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64)
+    (bytes : List UInt8) (_writable : List MemRange) (fuel : Nat)
+    (init : MemAbiInitState) : Option Nat :=
+  let init' : Avx2AbiInitState :=
+    { base := { init with readable := [(init.rdi, init.rdx)] },
+      ymmInit := ymmInit,
+      zmmHiInit := zmmHiInit,
+      kInit := kInit }
+  match decodeAvx2Program bytes with
+  | none => none
+  | some prog =>
+      execAvx2LoopPeakStack fuel prog 0 init.retAddr init.rsp0
+        (initAvx2StateFromAbi [(init.rsi, 8#64)] init') 0
+
+def execK1Avx2PeakStack (bytes : List UInt8) (writable : List MemRange) (fuel : Nat)
+    (init : MemAbiInitState) : Option Nat :=
+  execK1Avx2PeakStackWithVec (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64) bytes writable fuel init
+
+def avx2InstrNoRsp : Avx2Instr → Bool
+  | .xor32RR dst _ => dst != .rsp
+  | .xor64RR dst _ => dst != .rsp
+  | .and32RR dst _ => dst != .rsp
+  | .and64RI dst _ => dst != .rsp
+  | .add64RR dst _ => dst != .rsp
+  | .add64RI dst _ => dst != .rsp
+  | .sub64RR dst _ => dst != .rsp
+  | .not32R dst => dst != .rsp
+  | .not64R dst => dst != .rsp
+  | .inc64R dst => dst != .rsp
+  | .dec64R dst => dst != .rsp
+  | .mov32RI dst _ => dst != .rsp
+  | .mov64RR dst _ => dst != .rsp
+  | .mov64RI dst _ => dst != .rsp
+  | .movzblRM dst _ => dst != .rsp
+  | .shr64RCl dst => dst != .rsp
+  | .shl64RCl dst => dst != .rsp
+  | .setcc8 _ dst => dst != .rsp
+  | .popcnt32 dst _ => dst != .rsp
+  | .popcnt64 dst _ => dst != .rsp
+  | .vpmovmskb _ dst _ => dst != .rsp
+  | .kmovqToR64 dst _ => dst != .rsp
+  | .mov64MR _ _ | .test64RR _ _ | .cmp64RR _ _ | .cmp64RI _ _ | .cmp8RI _ _
+  | .nop | .jmp _ | .jcc _ _ | .ret
+  | .vmovdquLoad _ _ _ | .vmovdquStore _ _ _ | .vmovdqaLoad _ _ _ | .vmovdqaStore _ _ _
+  | .vmovdFromR32 _ _ | .vmovqFromR64 _ _ | .vpbroadcastb _ _ _ | .vpunpcklqdq _ _ _ _
+  | .vinserti128 _ _ _ _ | .vpxor _ _ _ _ | .vpor _ _ _ _ | .vpand _ _ _ _
+  | .vpcmpeqb _ _ _ _ | .vpsrlwImm _ _ _ _ | .vpshufb _ _ _ _ | .vzeroupper
+  | .kmovqFromR64 _ _ | .kmovqKK _ _ | .knotqKK _ _ => true
+  | _ => false
+
+def avx2ProgNoRsp (prog : List DecodedAvx2Instr) : Bool :=
+  prog.all (fun di => avx2InstrNoRsp di.instr)
+
+private theorem avx2_setGpr64_rsp_ne (st : Avx2State) (r : Reg) (v : BitVec 64) (hr : r ≠ .rsp) :
+    (setGpr64 st r v).rsp = st.rsp := by
+  cases r with
+  | rsp => exact absurd rfl hr
+  | _ => rfl
+
+private theorem execAvx2Instr_preserves_rsp {st st' : Avx2State} {ins : Avx2Instr}
+    (hno : avx2InstrNoRsp ins = true) (hex : execAvx2Instr st ins = some st') :
+    st'.rsp = st.rsp := by
+  cases ins with
+  | xor32RR dst _ | xor64RR dst _ | and32RR dst _ | and64RI dst _ | add64RR dst _ | add64RI dst _
+  | sub64RR dst _ | not32R dst | not64R dst | inc64R dst | dec64R dst | mov32RI dst _
+  | mov64RR dst _ | mov64RI dst _ | shr64RCl dst | shl64RCl dst | popcnt32 dst _ | popcnt64 dst _
+  | vpmovmskb _ dst _ | kmovqToR64 dst _ =>
+      simp only [avx2InstrNoRsp, bne_iff_ne] at hno
+      simp only [execAvx2Instr, setGpr32, Option.some.injEq] at hex
+      subst hex
+      exact avx2_setGpr64_rsp_ne st dst _ hno
+  | movzblRM dst ea =>
+      simp only [avx2InstrNoRsp, bne_iff_ne] at hno
+      unfold execAvx2Instr at hex; dsimp only at hex
+      split at hex
+      · simp only [Option.some.injEq] at hex; subst hex
+        exact avx2_setGpr64_rsp_ne st dst _ hno
+      · cases hex
+  | setcc8 cc dst =>
+      simp only [avx2InstrNoRsp, bne_iff_ne] at hno
+      unfold execAvx2Instr at hex; dsimp only at hex
+      cases hc : evalCond cc st.flags with
+      | none => rw [hc] at hex; cases hex
+      | some _ =>
+          rw [hc] at hex
+          simp only [Option.some.injEq] at hex; subst hex
+          exact avx2_setGpr64_rsp_ne st dst _ hno
+  | mov64MR _ _ =>
+      unfold execAvx2Instr at hex; dsimp only at hex
+      split at hex
+      · simp only [Option.some.injEq] at hex; subst hex; rfl
+      · cases hex
+  | vmovdquStore is256 _ _ | vmovdqaStore is256 _ _ =>
+      cases is256 <;> simp at hex <;> rcases hex with ⟨_, rfl⟩ <;> rfl
+  | test64RR _ _ | cmp64RR _ _ | cmp64RI _ _ | cmp8RI _ _ | nop
+  | vmovdFromR32 _ _ | vmovqFromR64 _ _ | vpsrlwImm _ _ _ _ | vzeroupper
+  | kmovqFromR64 _ _ | kmovqKK _ _ | knotqKK _ _ =>
+      simp only [execAvx2Instr, setYmm, setKreg, Option.some.injEq] at hex
+      subst hex; rfl
+  | vpbroadcastb _ _ src =>
+      cases src <;> unfold execAvx2Instr at hex <;> dsimp only at hex
+      · simp only [Option.some.injEq] at hex; subst hex; exact setYmm_rsp st _ _
+      · split at hex
+        · simp only [Option.some.injEq] at hex; subst hex; exact setYmm_rsp st _ _
+        · cases hex
+  | vmovdquLoad _ _ src | vmovdqaLoad _ _ src
+  | vpunpcklqdq _ _ _ src | vinserti128 _ _ _ src | vpxor _ _ _ src | vpor _ _ _ src
+  | vpand _ _ _ src | vpcmpeqb _ _ _ src | vpshufb _ _ _ src =>
+      unfold execAvx2Instr at hex; dsimp only at hex
+      split at hex
+      · cases hex
+      · simp only [Option.some.injEq] at hex; subst hex; exact setYmm_rsp st _ _
+  | jmp _ | jcc _ _ | ret =>
+      simp [execAvx2Instr] at hex
+  | _ => simp [avx2InstrNoRsp] at hno
+
+private theorem findAvx2Instr_mem {prog : List DecodedAvx2Instr} {pc : Nat} {di : DecodedAvx2Instr}
+    (h : findAvx2Instr prog pc = some di) : di ∈ prog := by
+  induction prog with
+  | nil => simp [findAvx2Instr] at h
+  | cons a rest ih =>
+      simp only [findAvx2Instr] at h
+      split at h
+      · injection h with h; subst h; exact List.mem_cons_self ..
+      · exact List.mem_cons_of_mem _ (ih h)
+
+private theorem execAvx2LoopPeakStack_of_noRsp :
+    ∀ (fuel : Nat) (prog : List DecodedAvx2Instr) (pc : Nat) (retAddr rsp0 : BitVec 64)
+      (st : Avx2State) (post : Avx2AbiPostState),
+      avx2ProgNoRsp prog = true →
+      st.rsp = rsp0 →
+      execAvx2Loop fuel prog pc retAddr st = some post →
+      execAvx2LoopPeakStack fuel prog pc retAddr rsp0 st 0 = some 0
+  | 0, _, _, _, _, _, _, _, _, hex => by simp [execAvx2Loop] at hex
+  | fuel + 1, prog, pc, retAddr, rsp0, st, post, hno, hrsp, hex => by
+      have hcur : Nat.max 0 (rsp0 - st.rsp).toNat = 0 := by simp [hrsp]
+      unfold execAvx2Loop at hex
+      unfold execAvx2LoopPeakStack
+      dsimp only
+      rw [hcur]
+      cases hf : findAvx2Instr prog pc with
+      | none => rw [hf] at hex; cases hex
+      | some di =>
+          rw [hf] at hex
+          dsimp only at hex ⊢
+          have hdin : avx2InstrNoRsp di.instr = true :=
+            List.all_eq_true.mp hno di (findAvx2Instr_mem hf)
+          cases hins : di.instr with
+          | ret =>
+              rw [hins] at hex
+              dsimp only at hex ⊢
+              split at hex
+              · cases hex
+              · rename_i hnf; simp [hnf]
+          | jmp target =>
+              rw [hins] at hex
+              exact execAvx2LoopPeakStack_of_noRsp fuel prog target retAddr rsp0 st post hno hrsp hex
+          | jcc cc target =>
+              rw [hins] at hex
+              dsimp only at hex ⊢
+              cases hc : evalCond cc st.flags with
+              | none => rw [hc] at hex; cases hex
+              | some b =>
+                  rw [hc] at hex
+                  exact execAvx2LoopPeakStack_of_noRsp fuel prog (cond b target di.nextPc) retAddr rsp0 st post hno hrsp hex
+          | _ =>
+              rw [hins] at hex
+              dsimp only at hex ⊢
+              rw [← hins] at hex ⊢
+              cases hst : execAvx2Instr st di.instr with
+              | none => rw [hst] at hex; cases hex
+              | some st' =>
+                  rw [hst] at hex
+                  have hrsp' := execAvx2Instr_preserves_rsp hdin hst
+                  exact execAvx2LoopPeakStack_of_noRsp fuel prog di.nextPc retAddr rsp0 st' post
+                    hno (hrsp'.trans hrsp) hex
+
+private theorem k1Avx2_prog_no_rsp : avx2ProgNoRsp k1Avx2ProgDecoded = true := by
+  decide
+
 /-- **Implementation 3 Resource-Soundness (`k1_avx2_resource_sound`)**:
 Universally quantified over **ANY** initial vector/opmask state `(ymmInit, zmmHiInit, kInit)`
-(NOT restricted to all-zero!), proves `k1Avx2Bytes` satisfies `CalleeResourceSound` (including
-`fuel = linearFuel 64 16 n ≤ linearFuel 64 32 n = calleeStepBound` and `peakStack = 0 ≤ 8`)! -/
+(NOT restricted to all-zero; defaulting to zero for single-arg convenience!), proves `k1Avx2Bytes`
+satisfies `CalleeResourceSound` with execution-derived peak stack observer `execK1Avx2PeakStackWithVec`
+(`fuel = linearFuel 64 16 n ≤ linearFuel 64 32 n = calleeStepBound` and `peakStack = 0 ≤ 8`)! -/
 theorem k1_avx2_resource_sound (contractHash : String := byteClassScannerContractHash)
-    (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :
+    (ymmInit : YmmReg → Ymm := fun _ => 0#256)
+    (zmmHiInit : YmmReg → BitVec 256 := fun _ => 0#256)
+    (kInit : KReg → BitVec 64 := fun _ => 0#64) :
     CalleeResourceSound (execK1Avx2CalleeWithVec ymmInit zmmHiInit kInit)
-      (leafZeroPeakStack (execK1Avx2CalleeWithVec ymmInit zmmHiInit kInit))
+      (execK1Avx2PeakStackWithVec ymmInit zmmHiInit kInit)
       k1Avx2Bytes (byteClassScannerContract contractHash) := by
   intro init writable _halign hpre
   rcases hpre with ⟨hn, ⟨hwrapIn, _⟩, _hwrapOut, _⟩
@@ -1492,14 +2191,19 @@ theorem k1_avx2_resource_sound (contractHash : String := byteClassScannerContrac
     rw [decodeAvx2Program_k1Avx2Bytes]
     dsimp only
     rw [hex2]; rfl
+  have hpeak : execK1Avx2PeakStackWithVec ymmInit zmmHiInit kInit k1Avx2Bytes writable
+      (linearFuel 64 16 init.rdx.toNat) init = some 0 := by
+    unfold execK1Avx2PeakStackWithVec
+    dsimp only
+    rw [decodeAvx2Program_k1Avx2Bytes]
+    exact execAvx2LoopPeakStack_of_noRsp _ _ _ _ _ _ post2 k1Avx2_prog_no_rsp rfl hex2
   have hfuel_le : linearFuel 64 16 init.rdx.toNat ≤
       (byteClassScannerContract contractHash).calleeStepBound init.rdi init.rsi init.rdx init.rcx init.mem0 := by
     simp only [byteClassScannerContract, X86_64LoopInv.linearFuel]
     omega
-  refine ⟨linearFuel 64 16 init.rdx.toNat, 0, liftAvx2Post post2, hfuel_le, Nat.zero_le _, hexCallee, ?_, ?_, ?_,
+  refine ⟨linearFuel 64 16 init.rdx.toNat, 0, liftAvx2Post post2, hfuel_le, Nat.zero_le _, hexCallee, hpeak, ?_, ?_,
     hrbx2.trans hrbx1, hrbp2.trans hrbp1, hr12_2.trans hr12_1, hr13_2.trans hr13_1,
     hr14_2.trans hr14_1, hr15_2.trans hr15_1, hrsp2.trans hrsp1, hret2.trans hret1⟩
-  · unfold leafZeroPeakStack; rw [hexCallee]; rfl
   · simpa [liftAvx2Post, byteClassScannerContract] using hrax2.trans hpost1_rax
   · intro addr
     simp only [liftAvx2Post, initAvx2StateFromAbi, byteClassScannerContract] at hmem2 ⊢
@@ -1509,7 +2213,9 @@ theorem k1_avx2_resource_sound (contractHash : String := byteClassScannerContrac
 satisfies the EXACT SAME `byteClassScannerContract` in **100% pure Lean 4.35 kernel**
 universally from **ANY** incoming vector & opmask state `(ymmInit, zmmHiInit, kInit)`! -/
 theorem k1_avx2_callee_sound (contractHash : String := byteClassScannerContractHash)
-    (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :
+    (ymmInit : YmmReg → Ymm := fun _ => 0#256)
+    (zmmHiInit : YmmReg → BitVec 256 := fun _ => 0#256)
+    (kInit : KReg → BitVec 64 := fun _ => 0#64) :
     CalleeSound (execK1Avx2CalleeWithVec ymmInit zmmHiInit kInit) k1Avx2Bytes
       (byteClassScannerContract contractHash) := by
   intro init writable halign hpre
@@ -2053,7 +2759,9 @@ theorem neg_wrong_contract_hash_rejected_by_validator :
     ============================================================================ -/
 
 #print axioms byteClassScanner_frame_preserving
+#print axioms k1_base_resource_sound
 #print axioms k1_base_callee_sound
+#print axioms k1_fast_resource_sound
 #print axioms k1_fast_callee_sound
 #print axioms k1_avx2_resource_sound
 #print axioms k1_avx2_callee_sound

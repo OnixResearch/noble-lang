@@ -1288,15 +1288,16 @@ def SWCallerRefinesAbstract (prog : StoreWorldProg) (linkTable : List LinkEntry)
 /-- Concrete linked-binary step relation: non-`call` instructions fetch & execute directly
 from `linkedImage` (including mutable `storeMem` & `bswap`), while `call rel32` looks up the
 concrete `LinkedCallee` at `targetOff`, checks its exact bytes sit at `linkedImage[targetOff..]`,
-and invokes its real concrete machine executor `lc.execFn lc.calleeBytes`! -/
-inductive StepStoreWorldLinked (linkedImage : List UInt8) (callees : List LinkedCallee) :
+invokes its real concrete machine executor `lc.execFn lc.calleeBytes`, and applies `havoc st.callCount`
+to all caller-saved registers + flags! -/
+inductive StepStoreWorldLinked (linkedImage : List UInt8) (callees : List LinkedCallee)
+    (havoc : Nat → CallerSavedHavoc) :
     CallLinkState → CallLinkState → Prop where
   | callerInstr {s0 s1 : CallLinkState}
       (h : StepStoreWorldNonCall linkedImage s0 s1) :
-      StepStoreWorldLinked linkedImage callees s0 s1
+      StepStoreWorldLinked linkedImage callees havoc s0 s1
   | concreteCall {st : CallLinkState} {disp : BitVec 32} {targetOff : Nat}
       {lc : LinkedCallee} {fuel : Nat} {cPost : MemAbiPostState}
-      {hv : CallerSavedHavoc}
       (hrun : st.halted = false)
       (hdec : decodeStoreWorldAt linkedImage st.pc = some (.base (.callRel32 disp), 5))
       (htarget : (st.pc + 5 : Int) + disp.toInt = (targetOff : Int))
@@ -1318,26 +1319,28 @@ inductive StepStoreWorldLinked (linkedImage : List UInt8) (callees : List Linked
         lc.execFn lc.calleeBytes st.writable fuel cInit = some cPost ∧
         cPost.rsp = st.rsp ∧
         cPost.retPc = BitVec.ofNat 64 (st.pc + 5)) :
-      StepStoreWorldLinked linkedImage callees st
-        { st with
-          rax := cPost.rax,
-          mem := cPost.mem,
-          rbx := cPost.rbx, rbp := cPost.rbp,
-          r12 := cPost.r12, r13 := cPost.r13, r14 := cPost.r14, r15 := cPost.r15,
-          rcx := hv.rcx, rdx := hv.rdx, rsi := hv.rsi, rdi := hv.rdi,
-          r8 := hv.r8, r9 := hv.r9, r10 := hv.r10, r11 := hv.r11,
-          flags := hv.flags,
-          maxStackUsed := Nat.max st.maxStackUsed (st.stackDepth + 8 + lc.contract.calleeStackBytes),
-          pc := st.pc + 5,
-          callCount := st.callCount + 1 }
+      StepStoreWorldLinked linkedImage callees havoc st
+        (let hv := havoc st.callCount
+         { st with
+           rax := cPost.rax,
+           mem := cPost.mem,
+           rbx := cPost.rbx, rbp := cPost.rbp,
+           r12 := cPost.r12, r13 := cPost.r13, r14 := cPost.r14, r15 := cPost.r15,
+           rcx := hv.rcx, rdx := hv.rdx, rsi := hv.rsi, rdi := hv.rdi,
+           r8 := hv.r8, r9 := hv.r9, r10 := hv.r10, r11 := hv.r11,
+           flags := hv.flags,
+           maxStackUsed := Nat.max st.maxStackUsed (st.stackDepth + 8 + lc.contract.calleeStackBytes),
+           pc := st.pc + 5,
+           callCount := st.callCount + 1 })
 
-inductive ExecStoreWorldLinked (linkedImage : List UInt8) (callees : List LinkedCallee) :
+inductive ExecStoreWorldLinked (linkedImage : List UInt8) (callees : List LinkedCallee)
+    (havoc : Nat → CallerSavedHavoc) :
     Nat → CallLinkState → CallLinkState → Prop where
-  | zero (st : CallLinkState) : ExecStoreWorldLinked linkedImage callees 0 st st
+  | zero (st : CallLinkState) : ExecStoreWorldLinked linkedImage callees havoc 0 st st
   | step {n : Nat} {s0 s1 s2 : CallLinkState}
-      (h1 : StepStoreWorldLinked linkedImage callees s0 s1)
-      (h2 : ExecStoreWorldLinked linkedImage callees n s1 s2) :
-      ExecStoreWorldLinked linkedImage callees (n + 1) s0 s2
+      (h1 : StepStoreWorldLinked linkedImage callees havoc s0 s1)
+      (h2 : ExecStoreWorldLinked linkedImage callees havoc n s1 s2) :
+      ExecStoreWorldLinked linkedImage callees havoc (n + 1) s0 s2
 
 private theorem decodeSW_0F_prefix_mono {bs tail : List UInt8} {ins : StoreWorldInstr} {n : Nat}
     (h : decodeSW_0F bs = some (ins, n)) : decodeSW_0F (bs ++ tail) = some (ins, n) := by
@@ -1455,7 +1458,7 @@ private theorem stepStoreWorld_lift_to_linked
     (hlayout : LinkedImageLayout callerBytes linkedImage callees)
     (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
     (hstep : StepStoreWorld callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) havoc s0 s1) :
-    StepStoreWorldLinked linkedImage callees s0 s1 := by
+    StepStoreWorldLinked linkedImage callees havoc s0 s1 := by
   rcases hlayout with ⟨hlen_lt, ⟨tail, rfl⟩, hcalleeBytes⟩
   cases hstep with
   | nonCall hb => exact .callerInstr (stepStoreWorldNonCall_append_right hb)
@@ -1513,8 +1516,8 @@ private theorem stepStoreWorld_lift_to_linked
     have hbytes_lc : hasBytesAt (callerBytes ++ tail) targetOff lc.calleeBytes := by
       rw [← hlc_off]; exact hcalleeBytes lc hlc_mem
     have hcc := StepStoreWorldLinked.concreteCall (linkedImage := callerBytes ++ tail) (callees := callees)
-      (st := s0) (disp := disp) (targetOff := targetOff) (lc := lc) (fuel := fuel)
-      (cPost := cPost) (hv := havoc s0.callCount)
+      (havoc := havoc) (st := s0) (disp := disp) (targetOff := targetOff) (lc := lc) (fuel := fuel)
+      (cPost := cPost)
       hrun hdec' htarget hlc_mem hlc_off hbytes_lc halign hlim hpre
       ⟨hexec, hrsp', hret⟩
     simpa [hrax, hmem', hrbx, hrbp, hr12, hr13, hr14, hr15, cInit] using hcc
@@ -1525,12 +1528,13 @@ private theorem execStoreWorld_lift_to_linked
     (hlayout : LinkedImageLayout callerBytes linkedImage callees)
     (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
     (hex : ExecStoreWorld callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) havoc n s0 s1) :
-    ExecStoreWorldLinked linkedImage callees n s0 s1 := by
+    ExecStoreWorldLinked linkedImage callees havoc n s0 s1 := by
   induction hex with
   | zero st => exact .zero st
   | step hs _ ih => exact .step (stepStoreWorld_lift_to_linked hlayout hwf hs) ih
 
 /-- **Compositional Stateful Linking Soundness Theorem (`compositional_storeWorld_link_sound`)**:
+Universally quantified over ALL adversarial `havoc : Nat → CallerSavedHavoc`!
 Lifts abstract-call refinement of a stateful `StoreWorldProg` caller binary into concrete
 linked-binary execution (`ExecStoreWorldLinked`), preserving exact memory frame outside
 `writable`, all 6 callee-saved GPRs, `rsp = rsp0 + 8`, `retPc`, `steps ≤ swStepBound`, and
@@ -1550,8 +1554,9 @@ theorem compositional_storeWorld_link_sound
         init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable) :
     let linkTable := callees.map LinkedCallee.toLinkEntry
     let spec := evalStoreWorldProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecStoreWorldLinked linkedImage callees steps (initCallLinkState init writable stackLimit) post ∧
+      ExecStoreWorldLinked linkedImage callees havoc steps (initCallLinkState init writable stackLimit) post ∧
       steps ≤ swStepBound prog linkTable init ∧
       post.halted = true ∧
       post.rax = spec.1 ∧
@@ -1566,12 +1571,10 @@ theorem compositional_storeWorld_link_sound
       post.rsp = init.rsp0 + 8#64 ∧
       post.retPc = init.retAddr ∧
       post.maxStackUsed ≤ swStaticStackBound prog linkTable := by
+  dsimp only
+  intro havoc
   let linkTable := callees.map LinkedCallee.toLinkEntry
-  let defaultHavoc : Nat → CallerSavedHavoc := fun _ =>
-    { rcx := 0#64, rdx := 0#64, rsi := 0#64, rdi := 0#64,
-      r8 := 0#64, r9 := 0#64, r10 := 0#64, r11 := 0#64,
-      flags := { zf := false, sf := false, of := false, cf := false } }
-  rcases hcaller init writable stackLimit defaultHavoc halign hstack hsafe with
+  rcases hcaller init writable stackLimit havoc halign hstack hsafe with
     ⟨steps, post, hex, hsteps, hhalt, hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
   have hlinked := execStoreWorld_lift_to_linked hlayout hwf hex
   have hframe_spec : memFramePreserved init.mem0
@@ -4183,6 +4186,7 @@ private theorem validateStoreWorldLinked_implies_layout
       · exact Bool.noConfusion hsc'
 
 /-- **Concrete Stateful Linked-Binary Reflective Soundness Theorem (`validateStoreWorldLinked_sound`)**:
+Universally quantified over ALL adversarial `havoc : Nat → CallerSavedHavoc`!
 Given `validateStoreWorldLinked prog callees callerChunks linkedImageChunks = true` (discharged
 by `rfl`!), `∀ lc ∈ callees, CalleeFramePreserving lc.contract`, `StackMemDisjoint`, and
 `SWProgSafe`, directly concludes full concrete linked-binary execution (`ExecStoreWorldLinked`),
@@ -4202,8 +4206,9 @@ theorem validateStoreWorldLinked_sound
         init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable) :
     let linkTable := callees.map LinkedCallee.toLinkEntry
     let spec := evalStoreWorldProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecStoreWorldLinked linkedImageChunks.flatten callees steps
+      ExecStoreWorldLinked linkedImageChunks.flatten callees havoc steps
         (initCallLinkState init writable stackLimit) post ∧
       steps ≤ swStepBound prog linkTable init ∧
       post.halted = true ∧
@@ -7309,8 +7314,9 @@ theorem kvWireTx_concrete_certified
     (hpre : SWEntryPreSat kvWireTxEntryPre init writable) :
     let spec := evalStoreWorldProg kvWireTxProg kvWireTxLinkTable
       init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecStoreWorldLinked kvWireTxLinkedImageChunks.flatten kvWireTxCallees steps
+      ExecStoreWorldLinked kvWireTxLinkedImageChunks.flatten kvWireTxCallees havoc steps
         (initCallLinkState init writable stackLimit) post ∧
       steps ≤ swStepBound kvWireTxProg kvWireTxLinkTable init ∧
       post.halted = true ∧
@@ -7983,14 +7989,16 @@ theorem kvWireTx_concrete_rejected_frame_invariance
     (hstack : 368 ≤ stackLimit)
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
     (hpre : SWEntryPreSat kvWireTxEntryPre init writable) :
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecStoreWorldLinked kvWireTxLinkedImageChunks.flatten kvWireTxCallees steps
+      ExecStoreWorldLinked kvWireTxLinkedImageChunks.flatten kvWireTxCallees havoc steps
         (initCallLinkState init writable stackLimit) post ∧
       post.halted = true ∧
       post.rax = (refKvWireTx init.rdi init.rsi init.rdx init.rcx init.mem0).1 ∧
       (∀ addr : BitVec 64, post.mem addr = (refKvWireTx init.rdi init.rsi init.rdx init.rcx init.mem0).2 addr) ∧
       (WireOutcome.ofTag (post.rax &&& 3#64) ≠ some .ok → ∀ addr : BitVec 64, post.mem addr = init.mem0 addr) := by
-  rcases kvWireTx_concrete_certified init writable stackLimit halign hstack hdisj hpre with
+  intro havoc
+  rcases kvWireTx_concrete_certified init writable stackLimit halign hstack hdisj hpre havoc with
     ⟨steps, post, hex, _, hhalt, hrax, hmem, _⟩
   refine ⟨steps, post, hex, hhalt, ?_, ?_, ?_⟩
   · rw [hrax, kvWireTx_refines_spec]
@@ -8080,8 +8088,9 @@ theorem wireEchoBE_concrete_certified
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
     (hpre : SWEntryPreSat wireEchoBEEntryPre init writable) :
     let spec := evalStoreWorldProg wireEchoBEProg [] init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecStoreWorldLinked wireEchoBEChunks.flatten [] steps
+      ExecStoreWorldLinked wireEchoBEChunks.flatten [] havoc steps
         (initCallLinkState init writable stackLimit) post ∧
       steps ≤ swStepBound wireEchoBEProg [] init ∧
       post.halted = true ∧
@@ -8089,11 +8098,13 @@ theorem wireEchoBE_concrete_certified
       (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
       memFramePreserved init.mem0 post.mem writable ∧
       post.maxStackUsed ≤ 104 := by
+  dsimp only
+  intro havoc
   have hsafe := checkStoreWorldSafe_sound wireEchoBEProg [] wireEchoBEEntryPre
     wireEchoBE_check_safe init writable hpre
   rcases validateStoreWorldLinked_sound wireEchoBEProg [] wireEchoBEChunks wireEchoBEChunks
       wireEchoBE_validate_linked (by simp) init writable stackLimit halign
-      (by change swStaticStackBound wireEchoBEProg [] ≤ stackLimit; exact hstack) hdisj hsafe with
+      (by change swStaticStackBound wireEchoBEProg [] ≤ stackLimit; exact hstack) hdisj hsafe havoc with
     ⟨steps, post, hex, hst, hhalt, hrax, hmem, hfr, _, _, _, _, _, _, _, _, hmax⟩
   exact ⟨steps, post, hex, hst, hhalt, hrax, hmem, hfr, hmax⟩
 
