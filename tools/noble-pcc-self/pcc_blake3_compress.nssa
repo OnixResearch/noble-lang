@@ -1,0 +1,96 @@
+// Noble PCC Self-Hosting Option B: BLAKE3 Quarter-Round Mixing Core (`G`)
+// Canonical Noble SSA source lowered mechanically to 149B standalone PIC x86_64
+// (`X86_64PccTcbSem.blake3GRoundBytes`) and independently proved in pure Lean 4.35
+// + `nanoda_bin` (8 MB stack) + `leanchecker-paranoid --fresh`.
+//
+// Implements the exact BLAKE3 quarter-round `G(state, a, b, c, d, mx, my)` (rotr 16, 12, 8, 7
+// modulo 2^32) in-place on a 16-word `u32` compression state buffer `[state, state + 64)`.
+//
+// System V AMD64 C ABI:
+//   int64_t blake3_g_round(uint32_t *state, uint64_t a, uint64_t b,
+//                          uint64_t c, uint64_t d, uint64_t mxy);
+//   %rdi = state : writable 64-byte buffer (16 x u32 little-endian)
+//   %rsi = a     : word index in [0, 16)
+//   %rdx = b     : word index in [0, 16)
+//   %rcx = c     : word index in [0, 16)
+//   %r8  = d     : word index in [0, 16)
+//   %r9  = mxy   : packed message words mx = (u32)(mxy & 0xffffffff), my = (u32)(mxy >> 32)
+//
+// Return codes (%rax):
+//    0 : OK — state[a, b, c, d] updated in-place per BLAKE3 spec Section 2.2
+//   -1 : E_INDEX_OOB — any of a, b, c, d >= 16 (zero memory reads or writes performed)
+
+@pre writable_bytes 0 64
+@pre no_stack_spills
+fn blake3_g_round(buf.u32 %state, %a: i64, %b: i64, %c: i64, %d: i64, %mxy: i64) -> i64 {
+  %c16 = const 16
+  %c32 = const 32
+  %rot16 = const 16
+  %rot12 = const 12
+  %rot8 = const 8
+  %rot7 = const 7
+
+  // Fail-closed bounds checks before touching state memory
+  %a_oob = i64.uge %a, %c16
+  if %a_oob {
+    ret -1
+  }
+  %b_oob = i64.uge %b, %c16
+  if %b_oob {
+    ret -1
+  }
+  %c_oob = i64.uge %c, %c16
+  if %c_oob {
+    ret -1
+  }
+  %d_oob = i64.uge %d, %c16
+  if %d_oob {
+    ret -1
+  }
+
+  // Half-round 1: mx = low32(mxy), rotations (16, 12)
+  %va0 = buf.load.u32 %state, %a
+  %vb0 = buf.load.u32 %state, %b
+  %va1_t = u32.add %va0, %vb0
+  %mx = u32.trunc %mxy
+  %va1 = u32.add %va1_t, %mx
+  buf.store.u32 %state, %a, %va1
+
+  %vd0 = buf.load.u32 %state, %d
+  %vd1_x = u32.xor %vd0, %va1
+  %vd1 = u32.rotr %vd1_x, %rot16
+  buf.store.u32 %state, %d, %vd1
+
+  %vc0 = buf.load.u32 %state, %c
+  %vc1 = u32.add %vc0, %vd1
+  buf.store.u32 %state, %c, %vc1
+
+  %vb1_in = buf.load.u32 %state, %b
+  %vb1_x = u32.xor %vb1_in, %vc1
+  %vb1 = u32.rotr %vb1_x, %rot12
+  buf.store.u32 %state, %b, %vb1
+
+  // Half-round 2: my = high32(mxy), rotations (8, 7)
+  %mxy_hi = i64.ushr %mxy, %c32
+  %my = u32.trunc %mxy_hi
+  %va2_in = buf.load.u32 %state, %a
+  %va2_t = u32.add %va2_in, %vb1
+  %va2 = u32.add %va2_t, %my
+  buf.store.u32 %state, %a, %va2
+
+  %vd2_in = buf.load.u32 %state, %d
+  %vd2_x = u32.xor %vd2_in, %va2
+  %vd2 = u32.rotr %vd2_x, %rot8
+  buf.store.u32 %state, %d, %vd2
+
+  %vc2_in = buf.load.u32 %state, %c
+  %vc2 = u32.add %vc2_in, %vd2
+  buf.store.u32 %state, %c, %vc2
+
+  %vb2_in = buf.load.u32 %state, %b
+  %vb2_x = u32.xor %vb2_in, %vc2
+  %vb2 = u32.rotr %vb2_x, %rot7
+  buf.store.u32 %state, %b, %vb2
+
+  ret 0
+}

@@ -1,0 +1,180 @@
+// Noble PCC Self-Hosting Option B: Loader-View ELF64 Security Auditor
+// Canonical Noble SSA source lowered mechanically to 355B standalone PIC x86_64
+// (`X86_64PccTcbSem.elf64LoaderAuditBytes`) and independently proved in pure Lean 4.35
+// + `nanoda_bin` (8 MB stack) + `leanchecker-paranoid --fresh`.
+//
+// System V AMD64 C ABI:
+//   int64_t elf64_loader_audit(const uint8_t *elf_ptr, uint64_t elf_len, uint64_t *out_range_ptr);
+//   %rdi = elf_ptr       : readable [elf_ptr, elf_ptr + elf_len)
+//   %rsi = elf_len       : byte length of ELF64 image
+//   %rdx = out_range_ptr : writable 16 bytes ([0..8) = p_offset, [8..16) = p_filesz on ACCEPT)
+//
+// Return codes (%rax):
+//    0 : ACCEPT — exact single executable PT_LOAD (p_offset, p_filesz) written to out_range_ptr
+//   -1 : E_BAD_HEADER      (elf_len < 64, bad magic/class/data/machine, phentsize != 56,
+//                           phnum == 0 || phnum > 16, phoff == 0, or phoff + phnum*56 > elf_len)
+//   -2 : E_WX_SEGMENT      (PT_LOAD with PF_W | PF_X)
+//   -3 : E_EXEC_STACK      (PT_GNU_STACK with PF_X)
+//   -4 : E_FORBIDDEN_PHDR  (PT_DYNAMIC=2, PT_INTERP=3, or PT_TLS=7)
+//   -5 : E_TRUNCATED_LOAD  (PT_LOAD with p_filesz > p_memsz or p_offset + p_filesz > elf_len)
+//   -6 : E_EXEC_LOAD_COUNT (exec_count != 1: zero or multiple PF_X PT_LOAD segments)
+//
+// Non-Self-Certification Rule: This Noble-compiled auditor is cross-checked against
+// Stage-0 Rust `noble-pcc` and certified by pure Lean 4.35 + `nanoda_bin`; it NEVER
+// certifies itself.
+
+@pre readable_slice 0 1 1073741824
+@pre writable_bytes 2 16
+@pre no_stack_spills
+fn elf64_loader_audit(buf.u8 %elf_ptr, %elf_len: i64, buf.u8 %out_range_ptr) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c7 = const 7
+  %c8 = const 8
+  %c16 = const 16
+  %c18 = const 18
+  %c32 = const 32
+  %c40 = const 40
+  %c54 = const 54
+  %c56 = const 56
+  %c62 = const 62
+  %c64 = const 64
+  %magic_expected = const 0x464c457f
+  %pt_gnu_stack = const 0x6474e551
+
+  // 1. Validate ELF64 header strictly before any out-of-bounds read
+  %too_small = i64.ult %elf_len, %c64
+  if %too_small {
+    ret -1
+  }
+  %magic = buf.load.u32 %elf_ptr, %c0
+  %bad_magic = i64.ne %magic, %magic_expected
+  if %bad_magic {
+    ret -1
+  }
+  %ei_class = buf.load.u8 %elf_ptr, %c4
+  %bad_class = i64.ne %ei_class, %c2
+  if %bad_class {
+    ret -1
+  }
+  %ei_data = buf.load.u8 %elf_ptr, %c5
+  %bad_data = i64.ne %ei_data, %c1
+  if %bad_data {
+    ret -1
+  }
+  %e_machine = buf.load.u16 %elf_ptr, %c18
+  %bad_machine = i64.ne %e_machine, %c62
+  if %bad_machine {
+    ret -1
+  }
+  %e_phentsize = buf.load.u16 %elf_ptr, %c54
+  %bad_phentsize = i64.ne %e_phentsize, %c56
+  if %bad_phentsize {
+    ret -1
+  }
+  %e_phnum = buf.load.u16 %elf_ptr, %c56
+  %zero_phnum = i64.eq %e_phnum, %c0
+  if %zero_phnum {
+    ret -1
+  }
+  %too_many_phdrs = i64.ugt %e_phnum, %c16
+  if %too_many_phdrs {
+    ret -1
+  }
+  %e_phoff = buf.load.u64 %elf_ptr, %c32
+  %zero_phoff = i64.eq %e_phoff, %c0
+  if %zero_phoff {
+    ret -1
+  }
+  // Overflow-free bounds check: e_phoff <= elf_len && e_phnum * 56 <= elf_len - e_phoff
+  %phoff_oob = i64.ugt %e_phoff, %elf_len
+  if %phoff_oob {
+    ret -1
+  }
+  %hdr_rem = i64.sub %elf_len, %e_phoff
+  %ph_table_bytes = i64.mul %e_phnum, %c56
+  %ph_table_oob = i64.ugt %ph_table_bytes, %hdr_rem
+  if %ph_table_oob {
+    ret -1
+  }
+
+  // 2. Audit all Program Headers (1 <= e_phnum <= 16)
+  %cur_ptr = i64.add %elf_ptr, %e_phoff
+  %exec_count = const 0
+  %exec_offset = const 0
+  %exec_filesz = const 0
+
+  for %i in 0..%e_phnum {
+    %p_type = buf.load.u32 %cur_ptr, %c0
+    %is_load = i64.eq %p_type, %c1
+    if %is_load {
+      %p_flags = buf.load.u32 %cur_ptr, %c4
+      %wx_bits = i64.and %p_flags, %c3
+      %is_wx = i64.eq %wx_bits, %c3
+      if %is_wx {
+        ret -2
+      }
+      %p_filesz = buf.load.u64 %cur_ptr, %c32
+      %p_memsz = buf.load.u64 %cur_ptr, %c40
+      %filesz_gt_memsz = i64.ugt %p_filesz, %p_memsz
+      if %filesz_gt_memsz {
+        ret -5
+      }
+      // Overflow-free check: p_offset <= elf_len && p_filesz <= elf_len - p_offset
+      %p_offset = buf.load.u64 %cur_ptr, %c8
+      %off_oob = i64.ugt %p_offset, %elf_len
+      if %off_oob {
+        ret -5
+      }
+      %seg_rem = i64.sub %elf_len, %p_offset
+      %seg_oob = i64.ugt %p_filesz, %seg_rem
+      if %seg_oob {
+        ret -5
+      }
+      %is_exec = i64.and %p_flags, %c1
+      %has_exec = i64.ne %is_exec, %c0
+      if %has_exec {
+        set %exec_count = i64.add %exec_count, %c1
+        set %exec_offset = %p_offset
+        set %exec_filesz = %p_filesz
+      }
+    }
+    %is_gnu_stack = i64.eq %p_type, %pt_gnu_stack
+    if %is_gnu_stack {
+      %stack_flags = buf.load.u32 %cur_ptr, %c4
+      %stack_exec = i64.and %stack_flags, %c1
+      %stack_is_exec = i64.ne %stack_exec, %c0
+      if %stack_is_exec {
+        ret -3
+      }
+    }
+    %is_dyn = i64.eq %p_type, %c2
+    if %is_dyn {
+      ret -4
+    }
+    %is_interp = i64.eq %p_type, %c3
+    if %is_interp {
+      ret -4
+    }
+    %is_tls = i64.eq %p_type, %c7
+    if %is_tls {
+      ret -4
+    }
+    set %cur_ptr = i64.add %cur_ptr, %c56
+  }
+
+  // 3. Require exact single executable PT_LOAD segment
+  %bad_exec_count = i64.ne %exec_count, %c1
+  if %bad_exec_count {
+    ret -6
+  }
+
+  // 4. Write verified (p_offset, p_filesz) to out_range_ptr and return ACCEPT (0)
+  buf.store.u64 %out_range_ptr, %c0, %exec_offset
+  buf.store.u64 %out_range_ptr, %c8, %exec_filesz
+  ret 0
+}

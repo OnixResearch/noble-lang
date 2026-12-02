@@ -1,0 +1,280 @@
+{
+  "schema": "noble-pcc-self-tcb-receipt/v1",
+  "milestone": "Option-B-noble-pcc-self-elf-b3",
+  "generated_at_utc": "2026-12-02T03:13:37.826Z",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "verification_tier": "T1_NATIVE_BYTES",
+  "stage0_rust_cross_checked": true,
+  "self_certification_prohibited": true,
+  "non_self_certification_policy": "A Noble-compiled checker NEVER certifies itself. Both x86_64 TCB kernels are proved in pure Lean 4.35 + nanoda_bin (8 MB) + leanchecker-paranoid --fresh and differentially cross-checked against Stage-0 Rust noble-pcc.",
+  "kernels": {
+    "elf64_loader_audit_x86": {
+      "nssa_path": "tools/noble-pcc-self/pcc_elf_audit.nssa",
+      "nssa_blake3": "9af7b8230e13e9f4f1da2bffcb07cc327a06e75dac77028fe78cd5e48105f668",
+      "bytes_len": 355,
+      "instructions_len": 94,
+      "code_blake3": "278120e392c3b76a35d8afe9c0a181d7824f7c56d7a41871092c027666c830fe",
+      "code_hex": "4883fe400f82290100008b073d7f454c460f851c0100000fb6470483f8020f850f0100000fb6470583f8010f85020100000fb7471283f83e0f85f50000000fb7473683f8380f85e80000000fb74f384885c90f84db0000004883f9100f87d10000004c8b47204d85c00f84c40000004939f00f87bb0000004889f04c29c04c6bc9384939c10f87a80000004901f84531d231ff4531db418b0083f80174313d51e57464741d83f8020f849d00000083f8030f849400000083f8070f848b000000eb54418b4004a9010000007576eb47418b40044189c14183e1034183f903745b4d8b48204d3b48287769498b40084839f077604989f14929c14d3948207754458b480441f7c101000000740a49ffc24889c74d8b58204983c03848ffc90f8573ffffff4983fa01753248893a4c895a0831c0c348c7c0ffffffffc348c7c0feffffffc348c7c0fdffffffc348c7c0fcffffffc348c7c0fbffffffc348c7c0faffffffc3",
+      "stack_spills": 0,
+      "callee_saved_clobbers": 0,
+      "llvm_mc_disassembly_sample": [
+        "cmpq\t$64, %rsi",
+        "jb\t297",
+        "movl\t(%rdi), %eax",
+        "cmpl\t$1179403647, %eax               # imm = 0x464C457F",
+        "jne\t284",
+        "movzbl\t4(%rdi), %eax",
+        "cmpl\t$2, %eax",
+        "jne\t271",
+        "movzbl\t5(%rdi), %eax",
+        "cmpl\t$1, %eax",
+        "jne\t258",
+        "movzwl\t18(%rdi), %eax"
+      ]
+    },
+    "blake3_g_round_x86": {
+      "nssa_path": "tools/noble-pcc-self/pcc_blake3_compress.nssa",
+      "nssa_blake3": "25aeec14b4460735d7dca63a73316e8efef0b70756f93c01126fc5a41a50bf11",
+      "bytes_len": 149,
+      "instructions_len": 43,
+      "code_blake3": "aacbf8346252657fbf374151b3d509e8feab4b73e9018757b1d1c6413ac41dda",
+      "code_hex": "4883fe100f83830000004883fa10737d4883f91073774983f81073718b04b70304974401c88904b7468b14874131c241c1ca1046891487448b1c8f4501d344891c8f448b14974531da41c1ca0c4489149749c1e9208b04b74401d04401c88904b7468b14874131c241c1ca0846891487448b1c8f4501d344891c8f448b14974531da41c1ca074489149731c0c348c7c0ffffffffc3",
+      "stack_spills": 0,
+      "callee_saved_clobbers": 0,
+      "llvm_mc_disassembly_sample": [
+        "cmpq\t$16, %rsi",
+        "jae\t131",
+        "cmpq\t$16, %rdx",
+        "jae\t125",
+        "cmpq\t$16, %rcx",
+        "jae\t119",
+        "cmpq\t$16, %r8",
+        "jae\t113",
+        "movl\t(%rdi,%rsi,4), %eax",
+        "addl\t(%rdi,%rdx,4), %eax",
+        "addl\t%r9d, %eax",
+        "movl\t%eax, (%rdi,%rsi,4)"
+      ]
+    }
+  },
+  "lean_proof": {
+    "module": "X86_64PccTcbSem",
+    "lean_file": "verification/gpu-lower/proofs/X86_64PccTcbSem.lean",
+    "lean_file_blake3": "8360a9fa5692a6bfeef2fbbed2e5751db2cffc391903d649eec943570339a7d0",
+    "lean_compile_ms": 15584.12,
+    "leanexport_ms": 1093.69,
+    "export_bytes": 22707386,
+    "export_blake3": "76be0c4980b5fea2f8c63f512820305a267567693f24d2ae0cd12c0599344434",
+    "nanoda_passed": true,
+    "nanoda_ms": 3008.23,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_declarations_checked": 3633,
+    "leanchecker_paranoid_fresh_passed": true,
+    "leanchecker_paranoid_ms": 48728.81,
+    "zero_olean_in_proof_dir": true,
+    "axioms_by_theorem": {
+      "X86_64PccTcbSem.elf64_audit_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64PccTcbSem.elf64_audit_rejects_wx_always": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64PccTcbSem.elf64_audit_rejects_exec_stack_always": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64PccTcbSem.elf64_audit_rejects_truncated_pt_load": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64PccTcbSem.blake3_g_round_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64PccTcbSem.blake3_g_round_distinct_spec": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64PccTcbSem.elf64_audit_tampered_wx_opcode_refuted": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64PccTcbSem.elf64_audit_tampered_exec_stack_refuted": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64PccTcbSem.blake3_g_round_tampered_rot15_refuted": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64PccTcbSem.blake3_g_round_tampered_oob_guard_refuted": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64PccTcbSem.noble_pcc_self_tcb_master_certificate": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ]
+    }
+  },
+  "zen5_prot_none_silicon_fuzz": {
+    "elf_checks": 5601,
+    "elf_mismatches": 0,
+    "elf_abi_errors": 0,
+    "elf_breakdown": {
+      "accept_0": 1999,
+      "err_1_header": 601,
+      "err_2_wx": 600,
+      "err_3_exec_stack": 600,
+      "err_4_forbidden_phdr": 600,
+      "err_5_truncated": 600,
+      "err_6_exec_count": 600
+    },
+    "real_elf": {
+      "ok": 1,
+      "ret": 0,
+      "p_offset": 176,
+      "p_filesz": 517
+    },
+    "b3_g_checks": 5100,
+    "b3_compress_checks": 502,
+    "b3_total_checks": 5602,
+    "b3_mismatches": 0,
+    "b3_abi_errors": 0,
+    "b3_empty_digest": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    "b3_abc_digest": "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+  },
+  "stage0_rust_differential_cross_check": {
+    "stage0_rust_binary": "/home/brittonr/.cargo-target/release/noble-pcc",
+    "stage0_rust_sha256": "729decfe440c909c48d2a8b3e547933cf799d9703896b438015bc2eed121c233",
+    "stage0_rust_cross_checked": true,
+    "self_certification_prohibited": true,
+    "total_cases": 14,
+    "exact_matches": 11,
+    "strict_bare_metal_hardened_cases": 3,
+    "mismatches": 0,
+    "cases": [
+      {
+        "case": "valid_synthetic_single_rx",
+        "noble_ret": 0,
+        "noble_p_offset": 256,
+        "noble_p_filesz": 576,
+        "stage0_rust_status": "ACCEPT",
+        "stage0_rust_p_offset": 256,
+        "stage0_rust_p_filesz": 576,
+        "stage0_rust_image_id": "615586a63a8de13ac2e0a53c3ec481cd74abce4340a40e1be845337d6907afa7",
+        "verdict_agreement": "EXACT_MATCH"
+      },
+      {
+        "case": "valid_synthetic_rx_with_note",
+        "noble_ret": 0,
+        "noble_p_offset": 768,
+        "noble_p_filesz": 384,
+        "stage0_rust_status": "ACCEPT",
+        "stage0_rust_p_offset": 768,
+        "stage0_rust_p_filesz": 384,
+        "stage0_rust_image_id": "f1e1c6f6e1f46e2f720acdeccb175fabf3ad568354cdc19fdb6d30753f2e885b",
+        "verdict_agreement": "EXACT_MATCH"
+      },
+      {
+        "case": "valid_real_compiled_elf64",
+        "noble_ret": 0,
+        "noble_p_offset": 176,
+        "noble_p_filesz": 517,
+        "stage0_rust_status": "ACCEPT",
+        "stage0_rust_p_offset": 176,
+        "stage0_rust_p_filesz": 517,
+        "stage0_rust_image_id": "61ea44f68f06c0cb86eb40c2b43a22a6553fee3234a397bad08219e8ed15861b",
+        "verdict_agreement": "EXACT_MATCH"
+      },
+      {
+        "case": "reject_bad_magic",
+        "noble_ret": -1,
+        "stage0_rust_status": "REJECT",
+        "stage0_rust_code": "E_PCC_NOT_ELF64",
+        "verdict_agreement": "EXACT_MATCH"
+      },
+      {
+        "case": "reject_bad_machine_aarch64",
+        "noble_ret": -1,
+        "stage0_rust_status": "REJECT",
+        "stage0_rust_code": "E_PCC_UNSUPPORTED_ARCH",
+        "verdict_agreement": "EXACT_MATCH"
+      },
+      {
+        "case": "reject_wx_pt_load",
+        "noble_ret": -2,
+        "stage0_rust_status": "REJECT",
+        "stage0_rust_code": "E_PCC_WX_SEGMENT",
+        "verdict_agreement": "EXACT_MATCH"
+      },
+      {
+        "case": "reject_exec_gnu_stack",
+        "noble_ret": -3,
+        "stage0_rust_status": "REJECT",
+        "stage0_rust_code": "E_PCC_EXEC_STACK_FORBIDDEN",
+        "verdict_agreement": "EXACT_MATCH"
+      },
+      {
+        "case": "reject_truncated_pt_load_filesz_gt_memsz",
+        "noble_ret": -5,
+        "stage0_rust_status": "REJECT",
+        "stage0_rust_code": "E_PCC_LOADER_VIEW_MISMATCH",
+        "verdict_agreement": "EXACT_MATCH"
+      },
+      {
+        "case": "reject_overflow_pt_load_64bit_wrap",
+        "noble_ret": -5,
+        "stage0_rust_status": "REJECT",
+        "stage0_rust_code": "E_PCC_NOT_ELF64",
+        "verdict_agreement": "EXACT_MATCH"
+      },
+      {
+        "case": "reject_no_exec_pt_load",
+        "noble_ret": -6,
+        "stage0_rust_status": "EXACT_EXEC_SEG_COUNT_MATCH",
+        "stage0_rust_exec_segments_count": 0,
+        "verdict_agreement": "EXACT_MATCH"
+      },
+      {
+        "case": "reject_two_exec_pt_loads",
+        "noble_ret": -6,
+        "stage0_rust_status": "EXACT_EXEC_SEG_COUNT_MATCH",
+        "stage0_rust_exec_segments_count": 2,
+        "verdict_agreement": "EXACT_MATCH"
+      },
+      {
+        "case": "reject_forbidden_pt_dynamic_strict_static",
+        "noble_ret": -4,
+        "stage0_rust_status": "ACCEPT_IN_COVERAGE_REPORT_ONLY",
+        "verdict_agreement": "NOBLE_STRICTLY_STRONGER_STATIC_BARE_METAL"
+      },
+      {
+        "case": "reject_forbidden_pt_tls_strict_static",
+        "noble_ret": -4,
+        "stage0_rust_status": "ACCEPT_IN_COVERAGE_REPORT_ONLY",
+        "verdict_agreement": "NOBLE_STRICTLY_STRONGER_STATIC_BARE_METAL"
+      },
+      {
+        "case": "reject_forbidden_pt_interp_strict_static",
+        "noble_ret": -4,
+        "stage0_rust_status": "ACCEPT_IN_COVERAGE_REPORT_ONLY",
+        "verdict_agreement": "NOBLE_STRICTLY_STRONGER_STATIC_BARE_METAL"
+      }
+    ],
+    "noble_lower_sample_elf": "real_noble_kernels.elf (static ELF64 embedding proved Noble x86_64 bytes)"
+  }
+}
