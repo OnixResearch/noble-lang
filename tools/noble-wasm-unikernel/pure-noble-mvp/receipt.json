@@ -1,7 +1,7 @@
 {
   "milestone": "NSSA-2B",
   "title": "100% Pure-Noble-SSA Browser WASM Unikernel MVP (Zero C, Zero Clang, Zero wasm-ld)",
-  "timestamp_utc": "2026-12-02T00:00:29.331Z",
+  "timestamp_utc": "2026-12-02T00:01:32.915Z",
   "all_passed": true,
   "total_checks": 10,
   "passed_checks": 10,
@@ -16,7 +16,7 @@
     "wasm_file": "pure-noble-unikernel.wasm",
     "wasm_bytes": 13820,
     "wasm_blake3": "cc88aa301b3d9bd23a9b335e309279f747ae227f7a207efbcb94a9f0e6a5d8f8",
-    "compile_ms": 13.939,
+    "compile_ms": 11.895,
     "exports": [
       "unikernel_init",
       "unikernel_on_eth_frame"
@@ -24,10 +24,10 @@
   },
   "benchmarks": {
     "iters": 5000,
-    "tcp_ping_us_per_req": 1.84,
-    "tcp_ping_req_per_sec": 543785,
-    "udp_get_us_per_req": 2.42,
-    "udp_get_req_per_sec": 413635
+    "tcp_ping_us_per_req": 1.96,
+    "tcp_ping_req_per_sec": 510644,
+    "udp_get_us_per_req": 2.12,
+    "udp_get_req_per_sec": 471483
   },
   "http_endpoints": [
     {
@@ -92,7 +92,7 @@
       "wasm_ld_invocations": 0,
       "nssa_lines": 1883,
       "wasm_bytes": 13820,
-      "compile_ms": 13.939,
+      "compile_ms": 11.895,
       "exports": [
         "unikernel_init",
         "unikernel_on_eth_frame"
@@ -102,8 +102,8 @@
     {
       "name": "boot_unikernel_init",
       "ok": true,
-      "boot_ms": 0.057,
-      "instantiate_ms": 3.181,
+      "boot_ms": 0.064,
+      "instantiate_ms": 3.896,
       "guest_mac": "52:54:00:4e:4f:42",
       "guest_ip": "10.0.2.15",
       "kv_capacity": 256
@@ -114,7 +114,7 @@
       "guest_mac": "52:54:00:4e:4f:42",
       "guest_ip": "10.0.2.15",
       "reply_bytes": 42,
-      "rtt_us": 385.93
+      "rtt_us": 311.82
     },
     {
       "name": "l3_icmp_echo",
@@ -123,8 +123,8 @@
       "odd_bytes": 21,
       "ip_csum_ok": true,
       "icmp_csum_ok": true,
-      "rtt_us_even": 42.14,
-      "rtt_us_odd": 22.34
+      "rtt_us_even": 41.86,
+      "rtt_us_odd": 24.03
     },
     {
       "name": "l4_udp_kv",
@@ -166,10 +166,10 @@
       "name": "throughput_benchmark",
       "ok": true,
       "iters": 5000,
-      "tcp_ping_us_per_req": 1.84,
-      "tcp_ping_req_per_sec": 543785,
-      "udp_get_us_per_req": 2.42,
-      "udp_get_req_per_sec": 413635
+      "tcp_ping_us_per_req": 1.96,
+      "tcp_ping_req_per_sec": 510644,
+      "udp_get_us_per_req": 2.12,
+      "udp_get_req_per_sec": 471483
     },
     {
       "name": "offline_zero_cdn_audit",
