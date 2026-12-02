@@ -8,7 +8,7 @@ Noble is a **single-language, single-proof-pipeline systems language (`Noble SSA
 
 1. **Unison-Style BLAKE3 Content-Addressed Functions & Proofs:**
    - Every Noble SSA function and module is identified by its canonical alpha-normalized BLAKE3 Merkle hash (`nssa_merkle`).
-   - Verified contracts, exact `.text` bytes, and `nanoda_bin` proofs live in a content-addressed store (`refinement_store`) keyed by `(ssa_blake3, text_blake3, proof_scope)`.
+   - Verified compositional linked callees resolve via `CalleeRegistry` (in `noble-ssa`/`noble-pcc`), while `refinement_store` serves Alive2/pinned refinement records keyed by `(ssa_blake3, text_blake3, proof_scope)`.
    - Renaming, formatting, or moving files invalidates **zero** proofs; compositional calls bind callees cryptographically by BLAKE3 hash; and the exact same BLAKE3 chain extends into Ring-0 bare-metal RX verification and browser WASM boot checks.
 2. **Proof-Carrying Code (PCC) Down to Exact Machine Bytes:**
    - The compiler (`noble-lower`) is **100% untrusted** (it can emit aggressive AVX-512BW, BMI1/BMI2, or AI-superoptimized schedules freely).
@@ -34,6 +34,24 @@ Noble is a **single-language, single-proof-pipeline systems language (`Noble SSA
 
 **Honest Gap:** The 4 proved x86_64 leaf kernels total `587 B` (`< 1%` of the `75.9 KB` bare-metal image). Crossing from a verified leaf-kernel collection to a scalable verified systems compiler requires `NSSA-1` → `NSSA-3` below.
 
+### 2.1 Current Integration Status Matrix
+
+To avoid conflating end-to-end Rust compiler/verifier wiring with standalone Lean research proofs, every verified module is tracked explicitly by integration tier:
+
+| Integration Tier | Modules / Milestones | Pipeline & Status |
+|---|---|---|
+| **Production End-to-End (Rust `noble-lower` → ELF → `noble-pcc` → Lean/`nanoda_bin`)** | **`NSSA-1.5`** scalar callers | `noble-lower compile-linked-call` → ELF64 `.so` + data-only witness → `noble-pcc verify-linked-pcc` (`X86_64CallLinkSem` + `nanoda_bin` 8 MB) |
+| **Production End-to-End (Rust `noble-lower` → ELF → `noble-pcc` → Lean/`nanoda_bin`)** | **`NSSA-1.6`** contract-bound late binding | `noble-lower compile-linked-call --contract-impl` → `noble-pcc verify-linked-pcc --target-profile` (`X86_64ContractSwapSem` + `CalleeRegistry`/`ContractRegistry`) |
+| **Production End-to-End (Rust `noble-lower` → ELF → `noble-pcc` → Lean/`nanoda_bin`)** | **`NSSA-2A`** `StoreWorld` mutable KV/wire transactions | `noble-lower compile-store-world` (`wire_echo_be` `366 B`, `kv_wire_tx` `3,030 B`) → `noble-pcc verify-store-world-pcc --independent-kernel` (`X86_64StoreWorldSem` + `nanoda_bin` 8 MB + `leanchecker-paranoid --fresh`) + live AMD Zen 5 `PROT_NONE` execution |
+| **Production End-to-End (Rust `noble-pcc` + Solver)** | **`D1/D2`** Linkset checker/solver | `tools/noble-linkset/solve.mjs` (D2 solver) + `noble-pcc check-linkset` / `admit-linkset` (D1 trusted Rust checker aligned with `NobleLinksetSem`) |
+| **Production End-to-End (Rust Unikernel + PCC Kernels)** | **`HW-56`** 6-kernel live Cloud Hypervisor / QEMU PVH unikernel | `noble-lower build-unikernel` wiring all 6 `nanoda_bin`-proved kernels (4 leaf kernels + VirtIO RX consume/recycle) live on Cloud Hypervisor & QEMU KVM |
+| **Portable Browser WASM (`T2_PORTABLE_BYTECODE`)** | Pure-Noble Browser WASM MVP (`tools/noble-wasm-unikernel/`) | Compiled directly via `tools/noble-wasm-unikernel/nssa-to-wasm.mjs` (NOT `noble-lower --target wasm32`; browser JIT remains outside Lean TCB) |
+| **Standalone Verified Research / Target Prototype Modules** *(Lean 4.35 + `nanoda_bin` verified against standalone harnesses; pending future Rust `noble-lower`/`noble-pcc` integration)* | `NobleAccBoundsSem`, `NobleCoreWasmT2Sem`, `NobleOmniActorsSem`, `NobleHintCutSem`, `Riscv64InOrderSem`, `FpgaRtlPipelineSem`, `NobleJsonPortableSem`, `X86_64PccTcbSem`, `X86_64CheckEnvSem` | Pure Lean 4.35 + `nanoda_bin` 8 MB verified via dedicated `.mjs` harnesses; NOT yet wired into production Rust `noble-lower` → `noble-pcc` CLI subcommands |
+
+> **Store & Target Honesty Notes:**
+> - Portable `wasm32` currently compiles via `tools/noble-wasm-unikernel/nssa-to-wasm.mjs` (there is no `noble-lower --target wasm32` backend yet).
+> - Compositional linked callers (`verify-linked-pcc`, `verify-store-world-pcc`) resolve callees through `CalleeRegistry` (plus `--callee-store` JSON), whereas `refinement_store` serves Alive2/pinned refinement records.
+
 ---
 
 ## 3. Target Crate & Directory Layout (`NSSA-0`)
@@ -42,9 +60,9 @@ Noble is a **single-language, single-proof-pipeline systems language (`Noble SSA
 noble/
 ├── Cargo.toml                  # Clean root workspace: noble-ssa, noble-lower, noble-pcc
 ├── crates/
-│   ├── noble-ssa/              # Canonical SSA AST/parser, Unison BLAKE3 Merkle store (nssa_merkle), linearity & bounds checks, target profiles (minimal parser/AST subset imported by noble-pcc is transitively part of the statement-binding TCB)
-│   ├── noble-lower/            # Untrusted: x86_64/AVX2/AVX-512, direct WASM 1.0, GPU/PTX emitters, PVH unikernel builder, data-only witnesses (ZERO Lean source emission)
-│   └── noble-pcc/              # TRUSTED (minimal, #![forbid(unsafe_code)]): loader-view ELF parser, BLAKE3 refinement_store, exclusive consumer-owned hash-pinned Lean statement binder, Lean/nanoda_bin/leanchecker-paranoid runner
+│   ├── noble-ssa/              # Canonical SSA AST/parser, Unison BLAKE3 Merkle store (nssa_merkle), CalleeRegistry/ContractRegistry, linearity & bounds checks, target profiles (minimal parser/AST subset imported by noble-pcc is transitively part of the statement-binding TCB)
+│   ├── noble-lower/            # Untrusted: x86_64/AVX2/AVX-512, StoreWorld, GPU/PTX emitters, PVH unikernel builder, data-only witnesses (ZERO Lean source emission; wasm32 currently lives in tools/noble-wasm-unikernel/nssa-to-wasm.mjs)
+│   └── noble-pcc/              # TRUSTED (minimal, #![forbid(unsafe_code)]): loader-view ELF parser, BLAKE3 refinement_store (Alive2/pinned refinements), exclusive consumer-owned hash-pinned Lean statement binder, linkset checker, Lean/nanoda_bin/leanchecker-paranoid runner
 ├── lean/Noble/                 # TRUSTED semantics (migrated cleanly after NSSA-0 stabilizes)
 ├── kernels/                    # Canonical .nssa source modules (indexed by BLAKE3)
 ├── tools/noble-wasm-unikernel/ # Reusable browser WASM unikernel & live SSA->WASM console
@@ -67,7 +85,7 @@ noble/
 
 ### `NSSA-1` — Generic Compositional `call` & Hash-Bound Linking (Make-or-Break Scaling Gate)
 - **Language / IR:** Add `call @callee#<ssa_blake3>(args...)` with exported callee contracts (input/output values, readable/writable spans, frame preservation, callee-saved ABI, static stack bound).
-- **Proof Architecture:** Build ONE reusable generic Lean validator + compositional linking theorem + static stack-bound theorem for scalar Noble SSA with `call`. Callees are resolved solely from their immutable BLAKE3-indexed contracts in `refinement_store` — **never** by reopening callee EVEX/x86 instruction traces.
+- **Proof Architecture:** Build ONE reusable generic Lean validator + compositional linking theorem + static stack-bound theorem for scalar Noble SSA with `call`. Callees are resolved solely from their immutable BLAKE3-indexed contracts in `CalleeRegistry` (while `refinement_store` serves Alive2/pinned refinements) — **never** by reopening callee EVEX/x86 instruction traces.
 - **Litmus Demo:** Hand `noble-lower` an unseen `>= 2 KB` caller:
   - Bounded KV lookup calling separately certified `fnv1a_hash_u8` + `bytes_eq_avx512`, and/or
   - Ethernet/IPv4/TCP header validator calling separately certified `rfc1071_cksum_u8`.
@@ -81,7 +99,7 @@ noble/
   - Length-indexed slices with linear/affine `split_at`/`join` disjointness checked via mathematical integers (`omega`) before wrapping machine pointer arithmetic.
   - Single linear `World` state threaded through bounded `poll_step` / `process_batch` handlers (no hidden mutable globals).
 - **Bare-Metal Verification Gate:** Prove one bounded wire decode + stateful fixed-capacity KV/packet transaction against an executable Lean reference spec (covering collisions, truncation, full table, and rejected-frame state invariance).
-- **Pure-Noble Browser WASM Unikernel MVP:** Compile a **100% pure Noble SSA** guest (L2/L3/L4 framing + protocol handler + stateful table — **0 lines of C, 0 Clang/LLVM**) directly via `noble-lower --target wasm32` into a standalone `.wasm` image running live in `tools/noble-wasm-unikernel/index.html`.
+- **Pure-Noble Browser WASM Unikernel MVP:** Compile a **100% pure Noble SSA** guest (L2/L3/L4 framing + protocol handler + stateful table — **0 lines of C, 0 Clang/LLVM**) directly via `tools/noble-wasm-unikernel/nssa-to-wasm.mjs` (portable JS/Bun compiler; not yet inside Rust `noble-lower`) into a standalone `.wasm` image running live in `tools/noble-wasm-unikernel/index.html`.
 - **CI Metric Gate:** Publish **absolute unverified `.text` bytes** (`unverified_text_bytes`) on every build and fail CI if absolute unverified `.text` bytes increase (preventing slot-template code bloat from gaming a percentage ratio).
 
 ### `NSSA-3` — Volatile/DMA Semantics & Verified VirtIO 1.0 Split-Ring Hot Path

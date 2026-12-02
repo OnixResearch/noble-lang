@@ -54,6 +54,9 @@ use noble_lower::nssa_module::lower_nssa_module_to_llvm;
 use noble_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
 use noble_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
+use noble_lower::store_world_emit::{
+    compile_store_world_program, store_world_text_hex_diagnostic, StoreWorldProgramKind,
+};
 use noble_lower::unikernel::{
     parse_ipv4_octets, run_build_unikernel, BuildUnikernelArgs, UnikernelDiagnosticMode,
     UnikernelMode, DEFAULT_BYTES_EQ_FN, DEFAULT_CKSUM_FN, DEFAULT_CLANG_BIN, DEFAULT_FNV1A_FN,
@@ -558,6 +561,121 @@ fn main() {
         return;
     }
     if try_dispatch_pcc_cli(&args) {
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("compile-store-world") {
+        let rest = &args[2..];
+        let program_raw = match cli_arg_val(rest, "--program") {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "code": "E_USAGE",
+                        "error": "compile-store-world requires --program <wire_echo_be|kv_wire_tx> [--out-elf <OUT.so>] [--out-witness <WITNESS.json>] [--out-bin <RAW.bin>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
+                    })
+                );
+                std::process::exit(2);
+            }
+        };
+        let kind = match StoreWorldProgramKind::parse_cli(&program_raw) {
+            Ok(k) => k,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                );
+                std::process::exit(2);
+            }
+        };
+        let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
+        let out_witness = cli_arg_val(rest, "--out-witness").map(PathBuf::from);
+        let out_bin = cli_arg_val(rest, "--out-bin").map(PathBuf::from);
+        let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
+        let fn_name_override = cli_arg_val(rest, "--fn-name");
+
+        let artifact = match compile_store_world_program(kind, fn_name_override.as_deref()) {
+            Ok(a) => a,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                );
+                std::process::exit(1);
+            }
+        };
+        if let Some(ref p) = out_elf {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if let Err(e) = std::fs::write(p, &artifact.elf_bytes) {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "code": "E_STORE_WORLD_IO", "error": format!("failed writing {}: {e}", p.display())})
+                );
+                std::process::exit(1);
+            }
+        }
+        if let Some(ref p) = out_bin {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if let Err(e) = std::fs::write(p, &artifact.linked_text_bytes) {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "code": "E_STORE_WORLD_IO", "error": format!("failed writing {}: {e}", p.display())})
+                );
+                std::process::exit(1);
+            }
+        }
+        if let Some(ref p) = out_witness {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            let wjson = serde_json::to_string_pretty(&artifact.witness).unwrap_or_default();
+            if let Err(e) = std::fs::write(p, &wjson) {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "code": "E_STORE_WORLD_IO", "error": format!("failed writing {}: {e}", p.display())})
+                );
+                std::process::exit(1);
+            }
+        }
+        let receipt = serde_json::json!({
+            "schema": "noble-lower-compile-store-world/v1",
+            "status": "ok",
+            "trust_role": "untrusted_compiler_zero_lean_emission",
+            "artifact": artifact,
+            "diagnostic_linked_text_hex": store_world_text_hex_diagnostic(&artifact),
+            "outputs": {
+                "elf_path": out_elf.as_ref().map(|p| p.display().to_string()),
+                "bin_path": out_bin.as_ref().map(|p| p.display().to_string()),
+                "witness_path": out_witness.as_ref().map(|p| p.display().to_string()),
+            }
+        });
+        let receipt_str = serde_json::to_string_pretty(&receipt).unwrap_or_default();
+        if let Some(ref p) = out_json {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if let Err(e) = std::fs::write(p, &receipt_str) {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "code": "E_STORE_WORLD_IO", "error": format!("failed writing {}: {e}", p.display())})
+                );
+                std::process::exit(1);
+            }
+        }
+        println!("{receipt_str}");
         return;
     }
     if matches!(

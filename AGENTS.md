@@ -50,8 +50,8 @@ Planned 3-crate split replacing `tools/noble-gpu-lower`:
 | Crate / Path | Trust Role | Responsibility |
 |---|---|---|
 | `crates/noble-ssa` | **Mixed (Untrusted frontend; minimal parser/AST subset transitively in TCB)** | Canonical SSA syntax, Unison-style alpha-normalized BLAKE3 Merkle function/module hashing (`nssa_merkle`), linearity & bounds checks, target profiles. **TCB Disclosure:** Because `noble-pcc` imports the minimal `noble-ssa` parser/AST subset (`pcc_ssa`, `nssa_call_ir`) to independently parse `.nssa` source and bind consumer-owned Lean theorem statements, that imported parser/AST subset is **transitively part of the statement-binding TCB** (and must remain minimal, `#![forbid(unsafe_code)]`, and free of codegen/ELF/Lean emission). |
-| `crates/noble-lower` | Untrusted | x86_64/AVX2/AVX-512, in-order CPU/FPGA/RTL, direct WebAssembly 1.0, GPU/PTX emitters, PVH unikernel builder, data-only proof/link/ACC witnesses (NEVER emits authoritative Lean source or proof tactics) |
-| `crates/noble-pcc` | **Trusted Rust (minimal)** | Loader-view ELF parser, content-addressed BLAKE3 proof/artifact store (`refinement_store`), consumer-owned Lean theorem/statement binder (pinned by hash; **never** calls `noble-lower` to ask what bytes meant; **never** accepts producer tactics), SHA-256-pinned Lean 4.35 + `nanoda_bin` + `leanchecker-paranoid` runner |
+| `crates/noble-lower` | Untrusted | x86_64/AVX2/AVX-512, `StoreWorld`, GPU/PTX emitters, PVH unikernel builder, data-only proof/link/StoreWorld witnesses (NEVER emits authoritative Lean source or proof tactics; note: portable `wasm32` currently compiles via `tools/noble-wasm-unikernel/nssa-to-wasm.mjs`, not `noble-lower --target wasm32`) |
+| `crates/noble-pcc` | **Trusted Rust (minimal)** | Loader-view ELF parser, `refinement_store` (Alive2/pinned refinements), `CalleeRegistry`/`ContractRegistry`-backed linked-ELF & `StoreWorld` consumer-owned Lean theorem/statement binders (pinned by hash; **never** calls `noble-lower` to ask what bytes meant; **never** accepts producer tactics), D1 linkset checker, SHA-256-pinned Lean 4.35 + `nanoda_bin` + `leanchecker-paranoid` runner |
 | `lean/Noble/` *(currently `verification/gpu-lower/proofs/`)* | **Trusted Semantics (minimal)** | Formal semantics of `NobleMemSem`, x86_64/AVX-512 & pluggable target subsets, System V ABI, compositional call/link rules, reflective ACC & Omnisemantics |
 | `tools/noble-core/` | Untrusted Hourglass frontend | Structured `Noble Core` parser, rank-1 layout-dictionary elaborator, and CA-store cache targeting `Noble SSA` / `wasm32` (`T2_PORTABLE_BYTECODE`) |
 | `tools/noble-spec-dossier/` | Spec Front-Gate & Identity Tooling | 4-layer BLAKE3 identity (`spec_id`/`contract_id`/`abi_id`/`impl_cert`), directional subsumption, Dual-Spec differential & shrinking engine, 100% mutation kill-rate harness, human-signable Spec Dossiers, and spec/impl separation enforcement |
@@ -59,6 +59,15 @@ Planned 3-crate split replacing `tools/noble-gpu-lower`:
 
 - **Rust Safety & Dependency Discipline:** `#![forbid(unsafe_code)]` across all Noble-owned Rust crates; zero gratuitous external Cargo/Nix/Lake dependencies.
 - **Statement Binding Rule:** The top-level PCC theorem statement schema is owned and generated solely by `noble-pcc` (pinned by hash) — never supplied by an untrusted compiler or agent.
+
+### Current Integration Status Matrix
+Distinguish strictly between **Production Rust ↔ Lean Wired** pipelines and **Standalone Verified Prototype Modules**:
+
+| Integration Status | Components / Lean Modules | Notes |
+|---|---|---|
+| **Production End-to-End (Rust `noble-lower` → ELF → `noble-pcc` → Lean/`nanoda_bin`)** | `NSSA-1.5` scalar callers (`X86_64CallLinkSem`), `NSSA-1.6` contract-bound late binding (`X86_64ContractSwapSem`), `NSSA-2A` `StoreWorld` mutable KV/wire transactions (`X86_64StoreWorldSem`: `compile-store-world` → `verify-store-world-pcc --independent-kernel`), `D1/D2` Linkset checker/solver (`NobleLinksetSem`), `HW-56` 6-kernel live Cloud Hypervisor/QEMU PVH unikernel | Full untrusted Rust emitter → loader-view ELF64 → consumer-owned `noble-pcc` → Lean 4.35 + `nanoda_bin` 8 MB (+ `leanchecker-paranoid --fresh`); linked callers resolve callees via `CalleeRegistry` while `refinement_store` serves Alive2/pinned refinements. |
+| **Portable Browser WASM (`T2_PORTABLE_BYTECODE`)** | Pure-Noble Browser WASM MVP (`tools/noble-wasm-unikernel/`) | Compiled via `tools/noble-wasm-unikernel/nssa-to-wasm.mjs` (NOT `noble-lower --target wasm32`); browser JIT outside Lean TCB. |
+| **Standalone Verified Research / Target Prototype Modules** | `NobleAccBoundsSem`, `NobleCoreWasmT2Sem`, `NobleOmniActorsSem`, `NobleHintCutSem`, `Riscv64InOrderSem`, `FpgaRtlPipelineSem`, `NobleJsonPortableSem`, `X86_64PccTcbSem`, `X86_64CheckEnvSem` | Pure Lean 4.35 + `nanoda_bin` verified against dedicated standalone `.mjs` harnesses; pending future Rust `noble-lower`/`noble-pcc` integration. |
 
 ---
 
@@ -70,13 +79,13 @@ Planned 3-crate split replacing `tools/noble-gpu-lower`:
    - Replace `tools/noble-gpu-lower` with `crates/noble-ssa` (owning `nssa_merkle` Unison-style BLAKE3 hashing), `crates/noble-lower`, and `crates/noble-pcc` (owning `refinement_store`); remove the host-local Wasmtime `/nix/store/26a8...` pin; retire the `GPU-HW-` prefix.
    - Wire all 4 already-proved Noble kernels (`resp_index_lf_avx512`, `bytes_eq_avx512`, `rfc1071_cksum_u8`, `fnv1a_hash_u8`) cleanly into the new layout.
 2. **`NSSA-1` — Generic Compositional `call` & Hash-Bound Linking (Make-or-Break Scaling Gate):**
-   - Any well-typed scalar Noble SSA function containing `call` (resolving callees by canonical BLAKE3 identity from `refinement_store`, zero re-verification of immutable callees!) compiles to x86_64 bytes plus a checked refinement proof with **zero bespoke per-function Lean** (one reusable Lean validator + linking theorem + static stack-bound theorem).
+   - Any well-typed scalar Noble SSA function containing `call` (resolving callees by canonical BLAKE3 identity from `CalleeRegistry`, while `refinement_store` serves Alive2/pinned refinements — zero re-verification of immutable callees!) compiles to x86_64 bytes plus a checked refinement proof with **zero bespoke per-function Lean** (one reusable Lean validator + linking theorem + static stack-bound theorem).
    - **Litmus Demo:** Hand `noble-lower` an unseen `>= 2 KB` caller (e.g., bounded KV lookup calling separately certified `fnv1a_hash_u8` + `bytes_eq_avx512`, or Ethernet/IPv4/TCP header validation calling `rfc1071_cksum_u8`) and certify the linked caller's result, frame, stack bound, and ABI **solely from exported callee contracts** — without unfolding callee instruction proofs.
    - **Kill Criterion:** Superlinear `nanoda_bin` check-time growth across 3 caller sizes, OR any hand-written per-function Lean proof.
 3. **`NSSA-2` — Packed Wire Views, Enums, Bounded Slices, Linear `World` State & Pure-Noble Browser WASM Unikernel MVP:**
    - Add packed big-endian views, tagged enums, length-indexed slices, and fixed-capacity mutable tables/state.
    - Prove bounded wire decode + stateful KV/packet transition agreement against an executable reference spec (handling collisions, truncation, full table, and rejected-frame invariance) across x86_64 and portable WASM.
-   - **Browser WASM Unikernel MVP:** Compile a **100% pure Noble SSA** guest (Ethernet/ARP/IPv4/ICMP/TCP-or-UDP + protocol handler + stateful table — **0 lines of C, 0 Clang/LLVM**) directly to a standalone `.wasm` image running live in `tools/noble-wasm-unikernel/index.html`.
+   - **Browser WASM Unikernel MVP:** Compile a **100% pure Noble SSA** guest (Ethernet/ARP/IPv4/ICMP/TCP-or-UDP + protocol handler + stateful table — **0 lines of C, 0 Clang/LLVM**) directly via `tools/noble-wasm-unikernel/nssa-to-wasm.mjs` to a standalone `.wasm` image running live in `tools/noble-wasm-unikernel/index.html`.
    - **CI Gate:** Publish **absolute unverified `.text` bytes** (`unverified_text_bytes`) on every build and fail CI if absolute unverified `.text` bytes increase (preventing slot-template code bloat from gaming a percentage ratio).
 4. **`NSSA-3` — Volatile/DMA Semantics & Verified VirtIO Split-Ring Hot Path:**
    - Formalize adversarial device/DMA memory semantics (fresh reads, observable write ordering, no double-fetch, CPU↔device descriptor ownership conservation).

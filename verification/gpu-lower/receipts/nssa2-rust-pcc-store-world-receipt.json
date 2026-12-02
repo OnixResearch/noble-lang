@@ -1,0 +1,157 @@
+{
+  "milestone": "NSSA-2A-RUST-PCC",
+  "title": "End-to-End Untrusted Rust `noble-lower compile-store-world` -> Consumer `noble-pcc verify-store-world-pcc` (`X86_64StoreWorldSem` + `nanoda_bin` 8 MB + `leanchecker-paranoid --fresh`) + AMD Zen 5 PROT_NONE Execution",
+  "timestamp_utc": "2026-12-02T04:17:54.765Z",
+  "host": "aspen3",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "olean_files_in_proofs_dir": 0,
+  "trust_model_checks": {
+    "without_independent_kernel_flag": "lean4.35-only",
+    "with_independent_kernel_flag": "lean4.35+nanoda_bin-8mb+leanchecker-paranoid-fresh"
+  },
+  "programs": {
+    "wire_echo_be": {
+      "compiler_trust_role": "untrusted_compiler_zero_lean_emission",
+      "caller_len": 366,
+      "linked_text_len": 366,
+      "frame_bytes": 96,
+      "static_stack_bound_bytes": 104,
+      "linked_text_blake3": "9b2adb4837278dae06fa6acd4d0ad02d0bc4a629c3f4602f4002d90d9b34bb76",
+      "raw_linked_text_blake3": "88beb62337018db0be488ca8946a98ed9326dbcc4440d4228948f5cb103e7a55",
+      "verified_text_sha256": "9ee4ac6c8999c057515102801bee061775fcceb5bb26e4510b5f0648c556610e",
+      "stmt_blake3": "c9712d83107d5fe7dca5ce79acf1f1b7d9776ac2f10823f940812ae094f27b0b",
+      "semantics_blake3": "4aa1f72f526f94af7d7a2cd36ff95970c41dc8f9f6b49145ca204c654cb1d73b",
+      "lean_ms": 1056,
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "independent_kernel_recheck": {
+        "nanoda_passed": true,
+        "nanoda_ms": 5658,
+        "nanoda_declarations_checked": 5158,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanexport_ms": 2666,
+        "exported_bytes": 52782110,
+        "export_blake3": "6f55420c2d0afd288cb6d06618ad44edb744684e5a1be084c980b18502136273",
+        "export_format_version": "3.1.0",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+        "leanchecker_paranoid_passed": true,
+        "leanchecker_paranoid_ms": 294559,
+        "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea"
+      }
+    },
+    "kv_wire_tx": {
+      "compiler_trust_role": "untrusted_compiler_zero_lean_emission",
+      "caller_len": 2846,
+      "linked_text_len": 3030,
+      "frame_bytes": 352,
+      "static_stack_bound_bytes": 368,
+      "callees": [
+        {
+          "name": "fnv1a_hash_u8",
+          "target_offset": 2848,
+          "byte_len": 47,
+          "raw_text_blake3": "4aff7e77c88a4e9775a1dee5b0f42f2211a6bebdbf502f668df13ca25c708858"
+        },
+        {
+          "name": "bytes_eq_avx512",
+          "target_offset": 2896,
+          "byte_len": 134,
+          "raw_text_blake3": "1686a304de07f40a0ec2e736d7f3aeb2642c7791875d5e1671c5d4d89e23f8f8"
+        }
+      ],
+      "linked_text_blake3": "7bf4eccacf13d0919533992c7e037f983348045bb55d13840bb5dc0b17b5a2ae",
+      "raw_linked_text_blake3": "110177e4c1ef529668081fb4cb6e67c9e2fd97417d5e88b4ccf0e74b40eca9ee",
+      "verified_text_sha256": "f1349804e52b52df44547680dbb9d80f7271cf9467528c62a39e68d030c59eb0",
+      "stmt_blake3": "da6a4a47a58b2adc7d878d8ac48c194cb50e6313ba3b3c2b6d07d5df2ead141d",
+      "semantics_blake3": "4aa1f72f526f94af7d7a2cd36ff95970c41dc8f9f6b49145ca204c654cb1d73b",
+      "lean_ms": 3815,
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "independent_kernel_recheck": {
+        "nanoda_passed": true,
+        "nanoda_ms": 8690,
+        "nanoda_declarations_checked": 6370,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanexport_ms": 3070,
+        "exported_bytes": 71279074,
+        "export_blake3": "2f667af38a96e7f461e7654ec6bceea84f2562c3e5f034417e06a967d72e1098",
+        "export_format_version": "3.1.0",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+        "leanchecker_paranoid_passed": true,
+        "leanchecker_paranoid_ms": 256412,
+        "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea"
+      }
+    }
+  },
+  "zen5_prot_none_silicon": {
+    "kv_wire_tx": {
+      "total_tx": 5268,
+      "set_ok": 1612,
+      "get_hit": 1012,
+      "get_miss": 750,
+      "del_hit": 481,
+      "del_miss": 350,
+      "partial_need_more": 583,
+      "invalid_frame": 309,
+      "table_full": 171,
+      "rejected_invariance_checked": 1063,
+      "mismatches": 0,
+      "abi_clobbers": 0,
+      "sigsegv": 0
+    },
+    "wire_echo_be": {
+      "checks": 512,
+      "mismatches": 0,
+      "abi_clobbers": 0,
+      "sigsegv": 0
+    }
+  },
+  "lying_compiler_negative_controls": [
+    {
+      "name": "tampered_store_opcode_in_elf",
+      "rejected": true,
+      "error_code": "E_PCC_STORE_WORLD_VERIFICATION_FAILED",
+      "elf_patch_offset": 6334
+    },
+    {
+      "name": "witness_tactic_smuggling",
+      "rejected": true,
+      "error_code": "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN"
+    },
+    {
+      "name": "swapped_callee_byte_in_elf",
+      "rejected": true,
+      "error_code": "E_PCC_STORE_WORLD_VERIFICATION_FAILED",
+      "elf_patch_offset": 6948
+    },
+    {
+      "name": "forged_frame_bytes_in_witness",
+      "rejected": true,
+      "error_code": "E_PCC_STORE_WORLD_STACK_BOUND_MISMATCH"
+    },
+    {
+      "name": "forged_callee_hash_in_witness",
+      "rejected": true,
+      "error_code": "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH"
+    }
+  ],
+  "verdict": "PASS"
+}
