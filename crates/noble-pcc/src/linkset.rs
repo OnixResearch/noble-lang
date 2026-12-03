@@ -2913,21 +2913,33 @@ fn validate_receipt_call_sites(
 }
 
 /// Enforce physically realizable embedded-callee geometry in production on
-/// `VerifyLinkedPccReceipt` and `VerifyStoreWorldPccReceipt` (R25 P2 #1):
+/// `VerifyLinkedPccReceipt` and `VerifyStoreWorldPccReceipt` (R25 P2 #1 + R26 P2 #2):
 /// 1. Every embedded child `(text_offset, text_size_bytes)` has non-zero size and checked
 ///    `end = text_offset + text_size_bytes <= parent_bytes.len()` (`E_LINKSET_INVALID_EMBEDDED_GEOMETRY`),
-/// 2. `blake3(&parent_bytes[off..end]) == callee.code_blake3` and
+/// 2. Sort and reject ANY pairwise overlapping child intervals in `O(n log n)` time
+///    (`E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES`) BEFORE hashing child slices (so total hashed
+///    bytes across all children is strictly bounded by `parent_bytes.len()`),
+/// 3. `blake3(&parent_bytes[off..end]) == callee.code_blake3` and
 ///    `hash_pcc_text_bytes(&parent_bytes[off..end]) == callee.text_blake3`
-///    (`E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH`),
-/// 3. All embedded child intervals `[off, end)` are pairwise non-overlapping in `O(n log n)` time
-///    (`E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES`).
+///    (`E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH`).
 fn validate_embedded_callee_geometry(
     receipt_kind: &str,
     fn_name: &str,
     parent_bytes: &[u8],
     embedded_callees: &[VerifiedEmbeddedCallee],
 ) -> Result<(), LinksetError> {
-    let mut intervals: Vec<(u64, u64, usize, &str)> = Vec::with_capacity(embedded_callees.len());
+    struct CheckedEmbeddedSpan<'a> {
+        off_u64: u64,
+        end_u64: u64,
+        off: usize,
+        end: usize,
+        idx: usize,
+        callee_name: &'a str,
+        code_blake3: &'a str,
+        text_blake3: &'a str,
+    }
+
+    let mut intervals: Vec<CheckedEmbeddedSpan<'_>> = Vec::with_capacity(embedded_callees.len());
     for (idx, callee) in embedded_callees.iter().enumerate() {
         let VerifiedEmbeddedCallee {
             fn_name: callee_name,
@@ -3003,30 +3015,49 @@ fn validate_embedded_callee_geometry(
             )
         })?;
 
-        let slice = &parent_bytes[off..end];
-        let actual_raw = blake3::hash(slice).to_hex().to_string();
-        let actual_dom = hash_pcc_text_bytes(slice);
-        if actual_raw != *code_blake3 || actual_dom != *text_blake3 {
-            return Err(LinksetError::new(
-                E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH,
-                format!(
-                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) slice [{off}..{end}) hash disagrees with receipt (actual raw=`{actual_raw}`, declared raw=`{code_blake3}`)"
-                ),
-            ));
-        }
-
-        intervals.push((off_u64, end_u64, idx, callee_name.as_str()));
+        intervals.push(CheckedEmbeddedSpan {
+            off_u64,
+            end_u64,
+            off,
+            end,
+            idx,
+            callee_name: callee_name.as_str(),
+            code_blake3: code_blake3.as_str(),
+            text_blake3: text_blake3.as_str(),
+        });
     }
 
-    intervals.sort_unstable_by_key(|&(start, end, idx, _)| (start, end, idx));
+    // Sort and reject overlapping child intervals BEFORE hashing each child slice (R26 P2 #2).
+    intervals.sort_unstable_by_key(|span| (span.off_u64, span.end_u64, span.idx));
     for win in intervals.windows(2) {
-        if win[0].1 > win[1].0 {
+        if win[0].end_u64 > win[1].off_u64 {
             return Err(LinksetError::new(
                 E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES,
                 format!(
                     "{receipt_kind} `{fn_name}` embedded callee[{}] (`{}`) [{}..{}) overlaps embedded callee[{}] (`{}`) [{}..{})",
-                    win[0].2, win[0].3, win[0].0, win[0].1,
-                    win[1].2, win[1].3, win[1].0, win[1].1
+                    win[0].idx,
+                    win[0].callee_name,
+                    win[0].off_u64,
+                    win[0].end_u64,
+                    win[1].idx,
+                    win[1].callee_name,
+                    win[1].off_u64,
+                    win[1].end_u64
+                ),
+            ));
+        }
+    }
+
+    for span in &intervals {
+        let slice = &parent_bytes[span.off..span.end];
+        let actual_raw = blake3::hash(slice).to_hex().to_string();
+        let actual_dom = hash_pcc_text_bytes(slice);
+        if actual_raw != span.code_blake3 || actual_dom != span.text_blake3 {
+            return Err(LinksetError::new(
+                E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH,
+                format!(
+                    "{receipt_kind} `{fn_name}` embedded callee[{}] (`{}`) slice [{}..{}) hash disagrees with receipt (actual raw=`{actual_raw}`, declared raw=`{}`)",
+                    span.idx, span.callee_name, span.off, span.end, span.code_blake3
                 ),
             ));
         }
@@ -12148,6 +12179,31 @@ mod tests {
         )
         .expect_err("overlapping embedded callees must fail closed");
         assert_eq!(err_overlap.code, E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES);
+
+        // 3b. R26 P2 #2: overlapping embedded callees with intentionally mismatched hashes MUST
+        //     still fail with `E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES` (proving sort + overlap
+        //     rejection executes BEFORE per-child BLAKE3 hashing!).
+        let overlap_mismatched_hash_callees = vec![
+            mk_linked_callee(0, "child_a", &ssa_a, &raw_b, &dom_b, off_a, child_a.len()),
+            mk_linked_callee(
+                1,
+                "child_a_overlap",
+                &ssa_a,
+                &raw_b,
+                &dom_b,
+                off_a + 2,
+                child_a.len() - 2,
+            ),
+        ];
+        let err_overlap_before_hash = verify_pcc_receipt_value(
+            &serde_json::to_value(mk_linked_receipt(overlap_mismatched_hash_callees)).unwrap(),
+            true,
+        )
+        .expect_err("overlapping embedded callees must reject before hashing");
+        assert_eq!(
+            err_overlap_before_hash.code,
+            E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES
+        );
 
         // 4. StoreWorld receipt also enforces production embedded geometry (`E_LINKSET_INVALID_EMBEDDED_GEOMETRY`
         //    and `E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH`)!

@@ -1804,28 +1804,6 @@ fn extract_elf_symbol_text_impl(
                             ),
                         )
                     })?;
-                for &(prev_idx, prev_start, prev_end, prev_page_start, prev_page_end) in
-                    &load_ranges
-                {
-                    if ph.p_vaddr < prev_end && prev_start < seg_end {
-                        return Err(PccElfError::new(
-                            "E_PCC_OVERLAPPING_PT_LOAD",
-                            format!(
-                                "PT_LOAD segment {idx} [0x{:x}, 0x{seg_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})",
-                                ph.p_vaddr
-                            ),
-                        ));
-                    }
-                    if page_start < prev_page_end && prev_page_start < page_end {
-                        return Err(PccElfError::new(
-                            "E_PCC_ELF_PAGE_OVERLAP",
-                            format!(
-                                "PT_LOAD segment {idx} page-rounded range [0x{page_start:x}, 0x{page_end:x}) (vaddr [0x{:x}, 0x{seg_end:x})) overlaps PT_LOAD segment {prev_idx} page-rounded range [0x{prev_page_start:x}, 0x{prev_page_end:x}) (vaddr [0x{prev_start:x}, 0x{prev_end:x}))",
-                                ph.p_vaddr
-                            ),
-                        ));
-                    }
-                }
                 load_ranges.push((idx, ph.p_vaddr, seg_end, page_start, page_end));
                 if (ph.p_flags & PF_X) != 0 {
                     exec_load_count += 1;
@@ -1847,6 +1825,35 @@ fn extract_elf_symbol_text_impl(
                 ));
             }
             _ => {}
+        }
+    }
+    // Reject overlapping PT_LOAD byte ranges (`E_PCC_OVERLAPPING_PT_LOAD`) AND overlapping
+    // 4 KiB page-rounded virtual ranges (`E_PCC_ELF_PAGE_OVERLAP`) in O(n log n) time (R26 P2 #3).
+    // Check exact byte overlaps in Pass 1 before 4 KiB page overlaps in Pass 2 so any byte
+    // overlap always reports `E_PCC_OVERLAPPING_PT_LOAD`.
+    load_ranges.sort_unstable_by_key(|&(idx, start, end, _, _)| (start, end, idx));
+    for win in load_ranges.windows(2) {
+        let (prev_idx, prev_start, prev_end, _, _) = win[0];
+        let (cur_idx, cur_start, cur_end, _, _) = win[1];
+        if prev_end > cur_start {
+            return Err(PccElfError::new(
+                "E_PCC_OVERLAPPING_PT_LOAD",
+                format!(
+                    "PT_LOAD segment {cur_idx} [0x{cur_start:x}, 0x{cur_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})"
+                ),
+            ));
+        }
+    }
+    for win in load_ranges.windows(2) {
+        let (prev_idx, prev_start, prev_end, prev_page_start, prev_page_end) = win[0];
+        let (cur_idx, cur_start, cur_end, cur_page_start, cur_page_end) = win[1];
+        if prev_page_end > cur_page_start {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_PAGE_OVERLAP",
+                format!(
+                    "PT_LOAD segment {cur_idx} page-rounded range [0x{cur_page_start:x}, 0x{cur_page_end:x}) (vaddr [0x{cur_start:x}, 0x{cur_end:x})) overlaps PT_LOAD segment {prev_idx} page-rounded range [0x{prev_page_start:x}, 0x{prev_page_end:x}) (vaddr [0x{prev_start:x}, 0x{prev_end:x}))"
+                ),
+            ));
         }
     }
     if exec_load_count > 1 {
