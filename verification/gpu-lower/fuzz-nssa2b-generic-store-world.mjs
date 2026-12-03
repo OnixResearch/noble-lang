@@ -1457,6 +1457,9 @@ function main() {
         LEAN_BIN,
         '--olean-dir',
         privateOleanDir,
+        '--require-pinned-oleans',
+        '--expected-olean-blake3',
+        baseOleanPinsCsv,
       ]);
       assert.notEqual(r.status, 0, 'Neg (a) 1-byte .text tamper MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg (a)');
@@ -1505,6 +1508,9 @@ function main() {
         LEAN_BIN,
         '--olean-dir',
         privateOleanDir,
+        '--require-pinned-oleans',
+        '--expected-olean-blake3',
+        baseOleanPinsCsv,
       ]);
       assert.notEqual(r.status, 0, 'Neg (b) 1-byte OOB read mutation MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg (b)');
@@ -1537,6 +1543,9 @@ function main() {
         LEAN_BIN,
         '--olean-dir',
         privateOleanDir,
+        '--require-pinned-oleans',
+        '--expected-olean-blake3',
+        baseOleanPinsCsv,
       ]);
       assert.notEqual(r.status, 0, 'Neg (c) smuggled tactic MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg (c)');
@@ -1592,6 +1601,9 @@ function main() {
         LEAN_BIN,
         '--olean-dir',
         privateOleanDir,
+        '--require-pinned-oleans',
+        '--expected-olean-blake3',
+        baseOleanPinsCsv,
       ]);
       assert.notEqual(r.status, 0, 'Neg (d) unsatisfiable @pre MUST be rejected by Lean checkSWEntryPreSat');
       const j = parseJsonStrict(r.stdout, 'Neg (d)');
@@ -1632,6 +1644,9 @@ function main() {
         LEAN_BIN,
         '--olean-dir',
         privateOleanDir,
+        '--require-pinned-oleans',
+        '--expected-olean-blake3',
+        baseOleanPinsCsv,
       ]);
       assert.notEqual(r.status, 0, 'Neg (e) uninitialized branch local MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg (e)');
@@ -1664,6 +1679,9 @@ function main() {
         LEAN_BIN,
         '--olean-dir',
         privateOleanDir,
+        '--require-pinned-oleans',
+        '--expected-olean-blake3',
+        baseOleanPinsCsv,
       ]);
       assert.notEqual(r.status, 0, 'Neg (f) forged witness stack bound MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg (f)');

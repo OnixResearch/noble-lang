@@ -162,7 +162,14 @@ function verifyLinked(opts) {
   }
   if (opts.elfSymbol) args.push('--elf-symbol', opts.elfSymbol);
   if (opts.calleeStore) args.push('--callee-store', opts.calleeStore);
+  if (opts.expectedCalleeStoreBlake3) {
+    args.push('--expected-callee-store-blake3', opts.expectedCalleeStoreBlake3);
+  }
+  if (opts.requirePinnedStore) args.push('--require-pinned-store');
   if (opts.registerStore) args.push('--register-store', opts.registerStore);
+  if (opts.expectedDestStoreBlake3) {
+    args.push('--expected-dest-store-blake3', opts.expectedDestStoreBlake3);
+  }
   if (opts.independentKernel) args.push('--independent-kernel');
   const r = runCmd(NOBLE_PCC_BIN, args);
   const json = parseJsonOrThrow(r.stdout, `verify-linked-pcc ${opts.ssaPath}`);
@@ -703,6 +710,7 @@ function main() {
     proofDir,
     oleanDir,
     registerStore: calleeStorePath,
+    expectedDestStoreBlake3: 'absent',
     independentKernel: true,
   });
   assert.equal(midVer.status, 0, `depth2_mid PCC failed:\n${JSON.stringify(midVer.json, null, 2)}`);
@@ -714,6 +722,11 @@ function main() {
   assert.equal(midVer.json.entry_pre_nonvacuous_verified, true);
   assert.equal(midVer.json.depth, 2);
   assert.equal(midVer.json.registered_in_store, true);
+  assert.match(
+    midVer.json.store_index_blake3 || '',
+    /^[0-9a-f]{64}$/,
+    'depth2_mid --register-store receipt MUST emit 64-hex store_index_blake3',
+  );
   for (const ax of midVer.json.axioms) assert.ok(PERMITTED_AXIOMS.has(ax), `depth2_mid forbidden axiom: ${ax}`);
   assert.equal(midVer.json.independent_kernel_recheck.nanoda_passed, true);
   assert.equal(midVer.json.independent_kernel_recheck.leanchecker_paranoid_passed, true);
@@ -733,6 +746,8 @@ function main() {
     proofDir,
     oleanDir,
     calleeStore: calleeStorePath,
+    expectedCalleeStoreBlake3: midVer.json.store_index_blake3,
+    requirePinnedStore: true,
     independentKernel: true,
   });
   assert.equal(topVer.status, 0, `depth3_top PCC failed:\n${JSON.stringify(topVer.json, null, 2)}`);

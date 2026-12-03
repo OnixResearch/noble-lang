@@ -746,7 +746,10 @@ function main() {
         '--lean-bin',
         LEAN_BIN,
         '--olean-dir',
-        OLEAN_DIR,
+        freshOleanDir,
+        '--require-pinned-oleans',
+        '--expected-olean-blake3',
+        baseOleanPinsCsv,
       ]);
       assert.notEqual(r.status, 0, 'Neg 1 tampered store opcode MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg 1');
@@ -779,7 +782,10 @@ function main() {
         '--lean-bin',
         LEAN_BIN,
         '--olean-dir',
-        OLEAN_DIR,
+        freshOleanDir,
+        '--require-pinned-oleans',
+        '--expected-olean-blake3',
+        baseOleanPinsCsv,
       ]);
       assert.notEqual(r.status, 0, 'Neg 2 smuggled tactic MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg 2');
@@ -812,7 +818,10 @@ function main() {
         '--lean-bin',
         LEAN_BIN,
         '--olean-dir',
-        OLEAN_DIR,
+        freshOleanDir,
+        '--require-pinned-oleans',
+        '--expected-olean-blake3',
+        baseOleanPinsCsv,
       ]);
       assert.notEqual(r.status, 0, 'Neg 3 swapped callee byte MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg 3');
@@ -845,7 +854,10 @@ function main() {
         '--lean-bin',
         LEAN_BIN,
         '--olean-dir',
-        OLEAN_DIR,
+        freshOleanDir,
+        '--require-pinned-oleans',
+        '--expected-olean-blake3',
+        baseOleanPinsCsv,
       ]);
       assert.notEqual(r.status, 0, 'Neg 4 forged frame_bytes MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg 4');
@@ -877,7 +889,10 @@ function main() {
         '--lean-bin',
         LEAN_BIN,
         '--olean-dir',
-        OLEAN_DIR,
+        freshOleanDir,
+        '--require-pinned-oleans',
+        '--expected-olean-blake3',
+        baseOleanPinsCsv,
       ]);
       assert.notEqual(r.status, 0, 'Neg 5 forged callee hash MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg 5');

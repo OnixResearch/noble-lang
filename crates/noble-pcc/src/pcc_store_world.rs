@@ -1259,7 +1259,7 @@ fn authenticate_transitive_sw_callees(
 
 /// Write bytes into a unique exclusive (`create_new(true)`) temporary file inside `dir`,
 /// using PID + wall-clock nanos + atomic counter (NEVER PID-only!).
-fn write_unique_exclusive_tmp(
+pub(crate) fn write_unique_exclusive_tmp(
     dir: &Path,
     prefix: &str,
     bytes: &[u8],
@@ -1306,7 +1306,7 @@ fn write_unique_exclusive_tmp(
 /// Publish an immutable file with atomic no-replace semantics (`hard_link` from unique exclusive
 /// temp file). If `dest` already exists, verifies byte-for-byte equality else fails closed with
 /// `E_SW_STORE_HASH_MISMATCH` without ever overwriting `dest` (`R9 P1 #3`).
-fn publish_immutable_no_replace(
+pub(crate) fn publish_immutable_no_replace(
     dir: &Path,
     dest: &Path,
     tmp_prefix: &str,

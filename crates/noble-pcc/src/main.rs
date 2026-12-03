@@ -44,20 +44,57 @@ fn print_usage() {
     );
 }
 
+fn parse_linked_ssa_arg(rest: &[String]) -> Result<Option<PathBuf>, PccElfError> {
+    let ssa = cli_arg_val_checked(rest, "--ssa")?;
+    let nssa = cli_arg_val_checked(rest, "--nssa")?;
+    match (ssa, nssa) {
+        (Some(_), Some(_)) => Err(PccElfError::new(
+            "E_USAGE",
+            "verify-linked-pcc: --ssa and --nssa are mutually exclusive aliases",
+        )),
+        (Some(p), None) | (None, Some(p)) => Ok(Some(PathBuf::from(p))),
+        (None, None) => Ok(None),
+    }
+}
+
 fn dispatch_verify_linked_pcc(rest: &[String]) {
-    let ssa_path = match cli_arg_val(rest, "--ssa").or_else(|| cli_arg_val(rest, "--nssa")) {
-        Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-        _ => {
+    let checked_arg = |flag: &str| -> Option<String> {
+        match cli_arg_val_checked(rest, flag) {
+            Ok(v) => v,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "verified": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                    })
+                );
+                std::process::exit(2);
+            }
+        }
+    };
+    let ssa_path = match parse_linked_ssa_arg(rest) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
             println!(
                 "{}",
-                serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-linked-pcc requires --ssa <FILE.nssa> --elf <LINKED.so> --witness <WITNESS.json> [--target-profile x86_64-baseline|x86_64-avx2|x86_64-avx512] [--callee-store <STORE.json>] [--register-store <STORE.json>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel]"})
+                serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-linked-pcc requires --ssa <FILE.nssa> --elf <LINKED.so> --witness <WITNESS.json> [--target-profile x86_64-baseline|x86_64-avx2|x86_64-avx512] [--callee-store <STORE.json>] [--expected-callee-store-blake3 <HEX>] [--require-pinned-store] [--allow-unpinned-callee-store] [--register-store <STORE.json>] [--expected-dest-store-blake3 <HEX|absent>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel]"})
+            );
+            std::process::exit(2);
+        }
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::json!({"status":"error","verified":false,"error_code":err.code,"error":err.message})
             );
             std::process::exit(2);
         }
     };
-    let elf_path = match cli_arg_val(rest, "--elf") {
-        Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-        _ => {
+    let elf_path = match checked_arg("--elf") {
+        Some(p) => PathBuf::from(p),
+        None => {
             println!(
                 "{}",
                 serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-linked-pcc requires --elf <LINKED.so>"})
@@ -65,9 +102,9 @@ fn dispatch_verify_linked_pcc(rest: &[String]) {
             std::process::exit(2);
         }
     };
-    let witness_path = match cli_arg_val(rest, "--witness") {
-        Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-        _ => {
+    let witness_path = match checked_arg("--witness") {
+        Some(p) => PathBuf::from(p),
+        None => {
             println!(
                 "{}",
                 serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-linked-pcc requires --witness <WITNESS.json>"})
@@ -75,7 +112,7 @@ fn dispatch_verify_linked_pcc(rest: &[String]) {
             std::process::exit(2);
         }
     };
-    let target_profile = match cli_arg_val(rest, "--target-profile") {
+    let target_profile = match checked_arg("--target-profile") {
         Some(s) => match TargetIsaProfile::parse_cli(&s) {
             Ok(p) => p,
             Err(err) => {
@@ -88,20 +125,39 @@ fn dispatch_verify_linked_pcc(rest: &[String]) {
         },
         None => TargetIsaProfile::X86_64Avx512,
     };
-    let elf_symbol = cli_arg_val(rest, "--elf-symbol");
+    let elf_symbol = checked_arg("--elf-symbol");
     let proof_dir = PathBuf::from(
-        cli_arg_val(rest, "--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+        checked_arg("--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
     );
     let lean_bin = PathBuf::from(
-        cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+        checked_arg("--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
     );
-    let olean_dir = cli_arg_val(rest, "--olean-dir").map(PathBuf::from);
-    let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
-    let register_store = cli_arg_val(rest, "--register-store").map(PathBuf::from);
+    let olean_dir = checked_arg("--olean-dir").map(PathBuf::from);
+    let callee_store = checked_arg("--callee-store").map(PathBuf::from);
+    let expected_callee_store_blake3 = checked_arg("--expected-callee-store-blake3");
+    let require_pinned_store = cli_has_flag(rest, "--require-pinned-store");
+    let allow_unpinned_callee_store = cli_has_flag(rest, "--allow-unpinned-callee-store");
+    let register_store = checked_arg("--register-store").map(PathBuf::from);
+    let expected_dest_store_blake3 = checked_arg("--expected-dest-store-blake3");
     let independent_kernel = cli_has_flag(rest, "--independent-kernel");
-    let timeout_ms = cli_arg_val(rest, "--timeout-ms")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_LINKED_LEAN_TIMEOUT_MS);
+    let timeout_ms = match checked_arg("--timeout-ms") {
+        Some(s) => match s.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "verified": false,
+                        "error_code": "E_USAGE",
+                        "error": format!("invalid --timeout-ms `{s}` (expected unsigned integer)")
+                    })
+                );
+                std::process::exit(2);
+            }
+        },
+        None => DEFAULT_LINKED_LEAN_TIMEOUT_MS,
+    };
     let trust = match parse_lean_trust_options(rest) {
         Ok(t) => t,
         Err(err) => {
@@ -121,7 +177,11 @@ fn dispatch_verify_linked_pcc(rest: &[String]) {
         lean_bin,
         olean_dir,
         callee_store,
+        expected_callee_store_blake3,
+        require_pinned_store,
+        allow_unpinned_callee_store,
         register_store,
+        expected_dest_store_blake3,
         independent_kernel,
         timeout_ms,
         trust,

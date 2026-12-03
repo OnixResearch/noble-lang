@@ -698,6 +698,9 @@ int main(int argc, char **argv) {
 function main() {
   fs.mkdirSync(RECEIPTS_DIR, { recursive: true });
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nssa15-bench-'));
+  // R12: bootstrap base `.olean` pins from a fresh private empty directory (never a warm unpinned dir).
+  const freshOleanDir = path.join(tmpDir, 'base-oleans');
+  fs.mkdirSync(freshOleanDir, { mode: 0o700 });
   const leanEnv = {
     ...process.env,
     PATH: `${LEAN_DIR}:${process.env.PATH || ''}`,
@@ -706,7 +709,7 @@ function main() {
 
   try {
     // 1. Compile & consumer-verify `kv_lookup_caller` + `net_hdr_validate_2kb` via `noble-lower` + `noble-pcc`
-    //    (populates authenticated base `.olean`s in OLEAN_DIR and pins `semantics_blake3` + `inclusive_resource_verified`)
+    //    (populates authenticated base `.olean`s in freshOleanDir and forwards authenticated pins)
     assert.ok(fs.existsSync(NOBLE_LOWER_BIN), `noble-lower binary missing at ${NOBLE_LOWER_BIN}`);
     assert.ok(fs.existsSync(NOBLE_PCC_BIN), `noble-pcc binary missing at ${NOBLE_PCC_BIN}`);
     fs.mkdirSync(OLEAN_DIR, { recursive: true });
@@ -714,6 +717,7 @@ function main() {
     const netBin = path.join(tmpDir, 'net_hdr_validate_2kb.bin');
     let semanticsBlake3 = null;
     let inclusiveResourceVerifiedAll = true;
+    let baseOleanPinsCsv = null;
 
     for (const [nssaFile, outBin] of [
       ['kv_lookup_caller.nssa', kvBin],
@@ -732,7 +736,7 @@ function main() {
         witPath,
       ]);
       assert.equal(c.status, 0, `noble-lower compile-linked-call ${nssaFile} failed:\n${c.stderr}\n${c.stdout}`);
-      const v = runCmd(NOBLE_PCC_BIN, [
+      const verifyArgs = [
         'verify-linked-pcc',
         '--ssa',
         ssaPath,
@@ -745,8 +749,12 @@ function main() {
         '--lean-bin',
         LEAN_BIN,
         '--olean-dir',
-        OLEAN_DIR,
-      ]);
+        freshOleanDir,
+      ];
+      if (baseOleanPinsCsv) {
+        verifyArgs.push('--require-pinned-oleans', '--expected-olean-blake3', baseOleanPinsCsv);
+      }
+      const v = runCmd(NOBLE_PCC_BIN, verifyArgs);
       assert.equal(v.status, 0, `noble-pcc verify-linked-pcc ${nssaFile} failed:\n${v.stderr}\n${v.stdout}`);
       const vj = JSON.parse(v.stdout);
       assert.equal(vj.status, 'verified');
@@ -755,6 +763,16 @@ function main() {
       assert.equal(vj.inclusive_resource_verified, true);
       for (const ax of vj.axioms) {
         assert.ok(PERMITTED_AXIOMS.has(ax), `${nssaFile}: unauthorized axiom ${ax}`);
+      }
+      if (!baseOleanPinsCsv) {
+        assert.ok(
+          vj.authenticated_base_olean_pins &&
+            Object.keys(vj.authenticated_base_olean_pins).length > 0,
+          `${nssaFile}: fresh cold verify-linked-pcc MUST emit authenticated_base_olean_pins`,
+        );
+        baseOleanPinsCsv = Object.entries(vj.authenticated_base_olean_pins)
+          .map(([mod, hash]) => `${mod}=${hash}`)
+          .join(',');
       }
       semanticsBlake3 = vj.semantics_blake3;
       inclusiveResourceVerifiedAll = inclusiveResourceVerifiedAll && vj.inclusive_resource_verified;

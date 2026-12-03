@@ -13,6 +13,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -671,6 +677,103 @@ pub struct LinkedCallWitness {
     pub callees: Vec<LinkedCalleeWitness>,
 }
 
+/// Expected prior on-disk state for atomic CAS commits into a scalar `CalleeRegistry` store (R12 P1 #3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CalleeStorePriorPin {
+    /// Destination store index file MUST NOT exist yet.
+    Absent,
+    /// Destination store index file MUST exist and match this exact BLAKE3 hex digest.
+    Exact(Blake3Hex),
+}
+
+/// Exclusive RAII lockfile guard serializing scalar `CalleeRegistry` store mutations (R12 P1 #3).
+///
+/// Acquired via exclusive `OpenOptions::create_new(true)` on `.callee-store.lock` inside the
+/// canonical store directory and released unconditionally on `Drop`.
+#[derive(Debug)]
+pub struct CalleeStoreLock {
+    canon_store_dir: PathBuf,
+    lock_path: PathBuf,
+}
+
+impl CalleeStoreLock {
+    pub fn acquire(
+        store_dir: &Path,
+        max_attempts: usize,
+        backoff: Duration,
+    ) -> Result<Self, CallError> {
+        if !store_dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(store_dir).map_err(|e| {
+                CallError::new(
+                    "E_CALL_STORE_IO",
+                    format!(
+                        "failed creating callee store dir {}: {e}",
+                        store_dir.display()
+                    ),
+                )
+            })?;
+        }
+        let canon_store_dir = std::fs::canonicalize(store_dir).map_err(|e| {
+            CallError::new(
+                "E_CALL_STORE_IO",
+                format!(
+                    "failed canonicalizing callee store dir {}: {e}",
+                    store_dir.display()
+                ),
+            )
+        })?;
+        let lock_path = canon_store_dir.join(".callee-store.lock");
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        for attempt in 0..max_attempts {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "pid={pid} ts_ns={nanos}");
+                    let _ = f.sync_all();
+                    return Ok(Self {
+                        canon_store_dir,
+                        lock_path,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if attempt + 1 < max_attempts {
+                        thread::sleep(backoff);
+                    }
+                }
+                Err(e) => {
+                    return Err(CallError::new(
+                        "E_CALL_STORE_IO",
+                        format!(
+                            "failed acquiring callee store lock {}: {e}",
+                            lock_path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Err(CallError::new(
+            "E_CALL_STORE_LOCK_BUSY",
+            format!(
+                "callee store lock {} remained busy after {max_attempts} attempts",
+                lock_path.display()
+            ),
+        ))
+    }
+}
+
+impl Drop for CalleeStoreLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
 /// Content-addressed BLAKE3 callee store (4 built-in proved leaf kernels + dynamically registered
 /// `noble-pcc`-certified callers for multi-level `A → B → C` composition).
 #[derive(Clone, Debug)]
@@ -892,20 +995,90 @@ impl CalleeRegistry {
         Ok(())
     }
 
-    /// Load extra certified callees from a JSON callee store file on disk, validating schema,
-    /// forbidding any `CalleeOrigin::Builtin` records (`E_CALL_STORE_BUILTIN_FORBIDDEN`), and
-    /// verifying every record's cryptographic hashes fail-closed.
-    pub fn load_from_store_file(&mut self, path: &std::path::Path) -> Result<(), CallError> {
-        let raw = std::fs::read_to_string(path).map_err(|e| {
+    /// Default filename when a directory path is passed for a scalar callee store.
+    pub const CALLEE_STORE_FILENAME: &'static str = "callee-store.json";
+
+    /// Resolve a user-supplied `--callee-store` or `--register-store` path (either a `.json` file
+    /// or a directory) into `(store_json_path, store_root_dir)`.
+    pub fn resolve_store_paths(path: &Path) -> (PathBuf, PathBuf) {
+        let is_json_file = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        if is_json_file {
+            let root = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            (path.to_path_buf(), root)
+        } else {
+            (path.join(Self::CALLEE_STORE_FILENAME), path.to_path_buf())
+        }
+    }
+
+    /// Read the current on-disk BLAKE3 digest of `store_json`, returning `Ok(None)` if absent
+    /// and rejecting symlinks or non-regular files fail-closed.
+    pub fn read_index_blake3_if_exists(store_json: &Path) -> Result<Option<String>, CallError> {
+        match std::fs::symlink_metadata(store_json) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CallError::new(
+                        "E_CALL_STORE_INVALID",
+                        format!(
+                            "callee store {} must be a regular non-symlink file",
+                            store_json.display()
+                        ),
+                    ));
+                }
+                let raw = std::fs::read(store_json).map_err(|e| {
+                    CallError::new(
+                        "E_CALL_STORE_IO",
+                        format!("failed reading callee store {}: {e}", store_json.display()),
+                    )
+                })?;
+                Ok(Some(blake3::hash(&raw).to_hex().to_string()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(CallError::new(
+                "E_CALL_STORE_IO",
+                format!("failed stat on callee store {}: {e}", store_json.display()),
+            )),
+        }
+    }
+
+    /// Load extra certified callees from a JSON callee store file on disk (single-read),
+    /// rejecting symlinks, validating schema, forbidding any `CalleeOrigin::Builtin` records
+    /// (`E_CALL_STORE_BUILTIN_FORBIDDEN`), verifying every record's cryptographic hashes
+    /// fail-closed, and returning the exact BLAKE3 digest of the raw on-disk JSON bytes (R12 P1 #1).
+    pub fn load_from_store_file_with_blake3(&mut self, path: &Path) -> Result<String, CallError> {
+        let (store_json, _) = Self::resolve_store_paths(path);
+        let meta = std::fs::symlink_metadata(&store_json).map_err(|e| {
             CallError::new(
                 "E_CALL_STORE_IO",
-                format!("failed reading callee store {}: {e}", path.display()),
+                format!("failed stat on callee store {}: {e}", store_json.display()),
             )
         })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CallError::new(
+                "E_CALL_STORE_INVALID",
+                format!(
+                    "callee store {} must be a regular non-symlink file",
+                    store_json.display()
+                ),
+            ));
+        }
+        let raw = std::fs::read_to_string(&store_json).map_err(|e| {
+            CallError::new(
+                "E_CALL_STORE_IO",
+                format!("failed reading callee store {}: {e}", store_json.display()),
+            )
+        })?;
+        let index_blake3 = blake3::hash(raw.as_bytes()).to_hex().to_string();
         let store: CalleeStoreFile = serde_json::from_str(&raw).map_err(|e| {
             CallError::new(
                 "E_CALL_STORE_INVALID",
-                format!("malformed callee store JSON {}: {e}", path.display()),
+                format!("malformed callee store JSON {}: {e}", store_json.display()),
             )
         })?;
         if store.schema != CALLEE_STORE_SCHEMA {
@@ -923,83 +1096,215 @@ impl CalleeRegistry {
                     "E_CALL_STORE_BUILTIN_FORBIDDEN",
                     format!(
                         "callee store `{}` contains forbidden CalleeOrigin::Builtin record `{}`; only CalleeOrigin::CertifiedCaller records may be loaded from external stores",
-                        path.display(),
+                        store_json.display(),
                         rec.canonical_name
                     ),
                 ));
             }
             self.register_record(rec)?;
         }
-        Ok(())
+        Ok(index_blake3)
+    }
+
+    /// Load extra certified callees from a JSON callee store file on disk, validating schema,
+    /// forbidding any `CalleeOrigin::Builtin` records (`E_CALL_STORE_BUILTIN_FORBIDDEN`), and
+    /// verifying every record's cryptographic hashes fail-closed.
+    pub fn load_from_store_file(&mut self, path: &Path) -> Result<(), CallError> {
+        self.load_from_store_file_with_blake3(path).map(|_| ())
+    }
+
+    /// Load extra certified callees from a JSON callee store file on top of the built-in proved
+    /// leaf kernels, returning BOTH the registry and the exact single-read BLAKE3 digest of the
+    /// external store index JSON (R12 P1 #1). Fails closed if `store_path` is `Some` and missing.
+    pub fn with_builtin_and_store_with_blake3(
+        store_path: Option<&Path>,
+    ) -> Result<(Self, Option<String>), CallError> {
+        let mut reg = Self::with_builtin_proved_kernels();
+        let b3 = match store_path {
+            Some(path) => Some(reg.load_from_store_file_with_blake3(path)?),
+            None => None,
+        };
+        Ok((reg, b3))
     }
 
     /// Load extra certified callees from a JSON callee store file (if present on disk) on top of
     /// the built-in proved leaf kernels, validating every record's cryptographic hashes fail-closed
     /// and rejecting any `CalleeOrigin::Builtin` record (`E_CALL_STORE_BUILTIN_FORBIDDEN`).
-    pub fn with_builtin_and_store(store_path: Option<&std::path::Path>) -> Result<Self, CallError> {
+    pub fn with_builtin_and_store(store_path: Option<&Path>) -> Result<Self, CallError> {
         let mut reg = Self::with_builtin_proved_kernels();
         if let Some(path) = store_path {
-            if path.exists() {
-                reg.load_from_store_file(path)?;
+            let (store_json, _) = Self::resolve_store_paths(path);
+            if std::fs::symlink_metadata(&store_json).is_ok() {
+                reg.load_from_store_file(&store_json)?;
             }
         }
         Ok(reg)
     }
 
-    /// Persist all non-builtin certified callee records to a JSON store file via an atomic
-    /// temp-file write + rename so interrupted writes never corrupt the existing store index.
-    pub fn save_certified_store(&self, store_path: &std::path::Path) -> Result<(), CallError> {
-        static STORE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    /// Atomically persist all non-builtin certified callee records to disk via exclusive lock +
+    /// prior-index CAS check + exclusive `create_new(true)` temp file + `sync_all()` + rename (R12 P1 #3).
+    ///
+    /// No public library caller can overwrite a scalar callee store index without holding
+    /// `CalleeStoreLock` and matching `expected_prior`.
+    pub fn commit_atomic_cas(
+        &self,
+        path: &Path,
+        expected_prior: &CalleeStorePriorPin,
+    ) -> Result<String, CallError> {
+        let (_store_json, root_dir) = Self::resolve_store_paths(path);
+        let lock = CalleeStoreLock::acquire(&root_dir, 100, Duration::from_millis(20))?;
+        self.commit_atomic_cas_with_lock(path, &lock, expected_prior)
+    }
 
+    /// Atomically persist all non-builtin certified callee records under an already-held
+    /// `CalleeStoreLock` for the same canonical store directory, verifying `expected_prior`
+    /// immediately before atomic rename (R12 P1 #3).
+    pub fn commit_atomic_cas_with_lock(
+        &self,
+        path: &Path,
+        lock: &CalleeStoreLock,
+        expected_prior: &CalleeStorePriorPin,
+    ) -> Result<String, CallError> {
+        let (store_json, root_dir) = Self::resolve_store_paths(path);
+        let canon_dir = std::fs::canonicalize(&root_dir).map_err(|e| {
+            CallError::new(
+                "E_CALL_STORE_IO",
+                format!(
+                    "failed canonicalizing callee store dir {}: {e}",
+                    root_dir.display()
+                ),
+            )
+        })?;
+        if canon_dir != lock.canon_store_dir {
+            return Err(CallError::new(
+                "E_CALL_STORE_LOCK_MISMATCH",
+                format!(
+                    "CalleeStoreLock directory ({}) does not match commit target directory ({})",
+                    lock.canon_store_dir.display(),
+                    canon_dir.display()
+                ),
+            ));
+        }
+        let store_json_name = store_json
+            .file_name()
+            .ok_or_else(|| CallError::new("E_CALL_STORE_INVALID", "invalid store JSON filename"))?;
+        let canon_store_json = canon_dir.join(store_json_name);
+        let current_blake3 = Self::read_index_blake3_if_exists(&canon_store_json)?;
+        match expected_prior {
+            CalleeStorePriorPin::Absent => {
+                if let Some(actual) = current_blake3 {
+                    return Err(CallError::new(
+                        "E_CALL_STORE_CONCURRENT_MODIFICATION",
+                        format!(
+                            "callee store index expected absent before commit, found BLAKE3 `{actual}`"
+                        ),
+                    ));
+                }
+            }
+            CalleeStorePriorPin::Exact(expected_hex) => {
+                if current_blake3.as_deref() != Some(expected_hex.as_str()) {
+                    return Err(CallError::new(
+                        "E_CALL_STORE_CONCURRENT_MODIFICATION",
+                        format!(
+                            "callee store index changed before commit (expected `{}`, current `{:?}`)",
+                            expected_hex.as_str(),
+                            current_blake3
+                        ),
+                    ));
+                }
+            }
+        }
+        self.save_certified_store_with_blake3(&canon_store_json)
+    }
+
+    /// Private unlocked writer; all public mutations MUST go through `commit_atomic_cas*`.
+    fn save_certified_store_with_blake3(&self, store_path: &Path) -> Result<String, CallError> {
+        static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let (store_json, parent) = Self::resolve_store_paths(store_path);
         let callees: Vec<CalleeRecord> = self
             .records
             .iter()
             .filter(|r| !matches!(r.origin, CalleeOrigin::Builtin { .. }))
             .cloned()
             .collect();
+        for rec in &callees {
+            Self::verify_record_integrity(rec)?;
+        }
         let store = CalleeStoreFile {
             schema: CALLEE_STORE_SCHEMA.to_string(),
             callees,
         };
-        let json = serde_json::to_string_pretty(&store)
-            .map_err(|e| CallError::new("E_CALL_STORE_IO", e.to_string()))?;
-        let parent = store_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        std::fs::create_dir_all(parent).map_err(|e| {
-            CallError::new(
-                "E_CALL_STORE_IO",
-                format!("failed creating store dir {}: {e}", parent.display()),
-            )
-        })?;
-        let file_name = store_path
+        let json = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&store)
+                .map_err(|e| CallError::new("E_CALL_STORE_IO", e.to_string()))?
+        );
+        let new_blake3 = blake3::hash(json.as_bytes()).to_hex().to_string();
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(&parent).map_err(|e| {
+                CallError::new(
+                    "E_CALL_STORE_IO",
+                    format!("failed creating store dir {}: {e}", parent.display()),
+                )
+            })?;
+        }
+        let file_name = store_json
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("callee-store.json");
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = STORE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{nanos}.{seq}"));
-        std::fs::write(&tmp_path, json).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
+            .unwrap_or(Self::CALLEE_STORE_FILENAME);
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut created_tmp: Option<PathBuf> = None;
+        for _ in 0..64 {
+            let seq = STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}.{seq}"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+            {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(json.as_bytes()).and_then(|()| f.sync_all()) {
+                        drop(f);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(CallError::new(
+                            "E_CALL_STORE_IO",
+                            format!("failed writing temp callee store {}: {e}", tmp_path.display()),
+                        ));
+                    }
+                    created_tmp = Some(tmp_path);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(CallError::new(
+                        "E_CALL_STORE_IO",
+                        format!("failed creating temp callee store {}: {e}", tmp_path.display()),
+                    ));
+                }
+            }
+        }
+        let tmp_path = created_tmp.ok_or_else(|| {
             CallError::new(
                 "E_CALL_STORE_IO",
-                format!("failed writing temp callee store {}: {e}", tmp_path.display()),
+                format!("exhausted retries creating unique temp callee store for `{file_name}`"),
             )
         })?;
-        std::fs::rename(&tmp_path, store_path).map_err(|e| {
+        std::fs::rename(&tmp_path, &store_json).map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
             CallError::new(
                 "E_CALL_STORE_IO",
                 format!(
                     "failed atomically renaming callee store into {}: {e}",
-                    store_path.display()
+                    store_json.display()
                 ),
             )
-        })
+        })?;
+        Ok(new_blake3)
     }
 
     /// Return all registered callees in deterministic order.

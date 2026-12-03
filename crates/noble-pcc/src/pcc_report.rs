@@ -2803,6 +2803,7 @@ mod tests {
             independent_kernel_recheck: None,
             registered_in_store: false,
             registered_lean_module: None,
+            store_index_blake3: None,
         };
         let receipt_json = serde_json::to_string(&receipt).expect("serialize receipt");
         let rec = extract_verified_record_from_receipt_json(&elf, &lv, &receipt_json)
@@ -2878,6 +2879,7 @@ mod tests {
             }),
             registered_in_store: false,
             registered_lean_module: None,
+            store_index_blake3: None,
         };
 
         // 1. Authentic receipt carrying compiled-in tool & semantics pins passes strict mode & sets provenance_verified=true!

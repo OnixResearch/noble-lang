@@ -1753,17 +1753,12 @@ fn write_leaf_oleans_manifest_atomic(
         )
     })?;
     let manifest_path = olean_dir.join(LEAF_BASE_OLEANS_MANIFEST_FILENAME);
-    let tmp_manifest = olean_dir.join(format!(
-        ".{LEAF_BASE_OLEANS_MANIFEST_FILENAME}.tmp.{}.{}",
-        std::process::id(),
-        LEAF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::write(&tmp_manifest, format!("{manifest_json}\n")).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed writing leaf olean manifest tmp: {e}"),
-        )
-    })?;
+    let manifest_payload = format!("{manifest_json}\n");
+    let tmp_manifest = crate::pcc_store_world::write_unique_exclusive_tmp(
+        olean_dir,
+        LEAF_BASE_OLEANS_MANIFEST_FILENAME,
+        manifest_payload.as_bytes(),
+    )?;
     fs::rename(&tmp_manifest, &manifest_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_manifest);
         PccElfError::new(
@@ -2060,19 +2055,13 @@ fn ensure_leaf_closure_oleans(
         })?;
         set_mode_checked(&build_stage_olean, 0o400)?;
 
-        // Atomically publish a COPY of the already-verified private bytes into `olean_dir`.
-        let pub_tmp = olean_dir.join(format!(
-            ".{mod_name}.olean.tmp.{}.{}",
-            std::process::id(),
-            LEAF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::write(&pub_tmp, verified.as_bytes()).map_err(|e| {
-            let _ = fs::remove_file(&pub_tmp);
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed writing published `{mod_name}.olean` tmp: {e}"),
-            )
-        })?;
+        // Atomically publish a COPY of the already-verified private bytes into `olean_dir`
+        // via exclusive `create_new(true)` temp file + `sync_all()` + rename (R12 P1 #2).
+        let pub_tmp = crate::pcc_store_world::write_unique_exclusive_tmp(
+            &olean_dir,
+            &format!("{mod_name}.olean"),
+            verified.as_bytes(),
+        )?;
         fs::rename(&pub_tmp, &olean_path).map_err(|e| {
             let _ = fs::remove_file(&pub_tmp);
             PccElfError::new(
