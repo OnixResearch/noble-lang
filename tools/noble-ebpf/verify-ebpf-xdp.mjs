@@ -36,7 +36,7 @@
  *   5. Runs 12,000 live differential packet fuzz cases (6,000 per kernel) executing the exact
  *      extracted ELF64 `xdp` bytecode against the consumer-owned canonical Noble spec
  *      (0 mismatches, 0 OOB).
- *   6. Runs 14 fail-closed negative & parser/ELF/provenance-hardening controls.
+ *   6. Runs 15 fail-closed negative & parser/ELF/provenance/nanoda-hardening controls.
  *   7. Re-verifies `git --no-replace-objects rev-parse HEAD === gitCommit` and
  *      `git --no-replace-objects status --porcelain === ""` immediately before writing
  *      `verification/gpu-lower/receipts/ebpf-xdp-t2-receipt.json` (release mode only).
@@ -584,6 +584,26 @@ function parseAndVerifyLlvmObjdumpXdpBytes(objdumpStdout, expectedFuncName, expe
     bytes: objdumpBytes,
     hex: objdumpHex,
   };
+}
+
+/**
+ * Parse the `nanoda_bin` checked-declaration summary from stdout and assert a
+ * strictly positive safe integer (`count > 0`) so an empty export printing
+ * `Checked 0 declarations with no errors` can never pass.
+ */
+function parseNanodaCheckedDeclarations(stdout) {
+  const text = typeof stdout === 'string' ? stdout : '';
+  const declMatch = text.match(/Checked\s+(\d+)\s+declarations\s+with\s+no\s+errors/);
+  if (!declMatch) {
+    throw new Error(`E_EBPF_NANODA_MISSING_SENTINEL: nanoda_bin missing checked sentinel:\n${text}`);
+  }
+  const count = Number.parseInt(declMatch[1], 10);
+  if (!Number.isSafeInteger(count) || count <= 0) {
+    throw new Error(
+      `E_EBPF_NANODA_ZERO_DECLS: nanoda_bin checked declaration count must be a positive safe integer (> 0), got ${declMatch[1]}:\n${text}`
+    );
+  }
+  return count;
 }
 
 /**
@@ -1143,9 +1163,7 @@ function main() {
       { env: leanEnv }
     );
     assert(nanodaRes.status === 0, `nanoda_bin (8 MiB) failed:\n${nanodaRes.stdout}\n${nanodaRes.stderr}`);
-    const declMatch = nanodaRes.stdout.match(/Checked\s+(\d+)\s+declarations\s+with\s+no\s+errors/);
-    assert(declMatch, `nanoda_bin missing checked sentinel:\n${nanodaRes.stdout}`);
-    const nanodaDeclarations = Number.parseInt(declMatch[1], 10);
+    const nanodaDeclarations = parseNanodaCheckedDeclarations(nanodaRes.stdout);
 
     // leanchecker-paranoid --fresh --verbose (check explicit completion sentinel, not exit code alone!)
     const paranoidRes = runCmd(
@@ -1970,6 +1988,40 @@ function main() {
           'E_EBPF_OBJDUMP_BYTES_MISMATCH',
         ],
         cases_checked: elfBindingCases.map((c) => c.label),
+        caught: true,
+      });
+    }
+
+    // NC-15: `nanoda_bin` reporting 0 checked declarations (empty export) is REJECTED (`E_EBPF_NANODA_ZERO_DECLS`)
+    {
+      const nanodaZeroCases = [
+        {
+          label: 'nanoda_zero_declarations',
+          expectedCode: 'E_EBPF_NANODA_ZERO_DECLS',
+          stdout: 'Checked 0 declarations with no errors',
+        },
+        {
+          label: 'nanoda_missing_sentinel',
+          expectedCode: 'E_EBPF_NANODA_MISSING_SENTINEL',
+          stdout: 'nanoda completed without checked declaration sentinel',
+        },
+      ];
+      for (const nc of nanodaZeroCases) {
+        let threw = null;
+        try {
+          parseNanodaCheckedDeclarations(nc.stdout);
+        } catch (err) {
+          threw = err;
+        }
+        assert(
+          threw && threw.message.includes(nc.expectedCode),
+          `Expected ${nc.expectedCode} for ${nc.label}, got: ${threw?.message || 'no error'}`
+        );
+      }
+      negativeControls.push({
+        name: 'nanoda_zero_checked_declarations_rejected',
+        diagnostic_code: 'E_EBPF_NANODA_ZERO_DECLS',
+        cases_checked: nanodaZeroCases.map((c) => c.label),
         caught: true,
       });
     }
