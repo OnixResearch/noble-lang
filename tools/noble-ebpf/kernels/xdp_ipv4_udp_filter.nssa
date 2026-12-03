@@ -1,0 +1,31 @@
+// Canonical Noble SSA XDP Packet Filter: `xdp_ipv4_udp_port_filter`
+// Ethernet (0x0800) -> IPv4 (version=4, ihl=5, proto=17 UDP) -> drop UDP dst_port 6379, else XDP_PASS.
+// Every packet read is explicitly dominated by a `pkt.guard_len` bounds check.
+
+fn xdp_ipv4_udp_port_filter(pkt: xdp_md) -> xdp_verdict {
+  pkt.guard_len 14, on_short xdp_pass
+  %ethertype = pkt.load_be.u16 12
+  if %ethertype != 0x0800 {
+    ret xdp_pass
+  }
+  pkt.guard_len 34, on_short xdp_pass
+  %ver_ihl = pkt.load_be.u8 14
+  %version = u64.rsh %ver_ihl, 4
+  if %version != 4 {
+    ret xdp_pass
+  }
+  %ihl = u64.and %ver_ihl, 0x0f
+  if %ihl != 5 {
+    ret xdp_pass
+  }
+  %proto = pkt.load_be.u8 23
+  if %proto != 17 {
+    ret xdp_pass
+  }
+  pkt.guard_len 42, on_short xdp_pass
+  %dst_port = pkt.load_be.u16 36
+  if %dst_port == 6379 {
+    ret xdp_drop
+  }
+  ret xdp_pass
+}

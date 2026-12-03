@@ -1,0 +1,44 @@
+// Canonical Noble SSA XDP Packet Filter: `xdp_resp_syn_guard`
+// Ethernet (0x0800) -> IPv4 (version=4, ihl=5, proto=6 TCP) -> TCP dst_port 6379 (RESP) ->
+// drop malformed SYN+FIN (flags & 0x03 == 0x03), malformed SYN+RST (flags & 0x06 == 0x06),
+// or pure SYN (flags == 0x02), else XDP_PASS.
+
+fn xdp_resp_syn_guard(pkt: xdp_md) -> xdp_verdict {
+  pkt.guard_len 14, on_short xdp_pass
+  %ethertype = pkt.load_be.u16 12
+  if %ethertype != 0x0800 {
+    ret xdp_pass
+  }
+  pkt.guard_len 34, on_short xdp_pass
+  %ver_ihl = pkt.load_be.u8 14
+  %version = u64.rsh %ver_ihl, 4
+  if %version != 4 {
+    ret xdp_pass
+  }
+  %ihl = u64.and %ver_ihl, 0x0f
+  if %ihl != 5 {
+    ret xdp_pass
+  }
+  %proto = pkt.load_be.u8 23
+  if %proto != 6 {
+    ret xdp_pass
+  }
+  pkt.guard_len 54, on_short xdp_pass
+  %dst_port = pkt.load_be.u16 36
+  if %dst_port != 6379 {
+    ret xdp_pass
+  }
+  %tcp_flags = pkt.load_be.u8 47
+  %syn_fin = u64.and %tcp_flags, 0x03
+  if %syn_fin == 0x03 {
+    ret xdp_drop
+  }
+  %syn_rst = u64.and %tcp_flags, 0x06
+  if %syn_rst == 0x06 {
+    ret xdp_drop
+  }
+  if %tcp_flags == 0x02 {
+    ret xdp_drop
+  }
+  ret xdp_pass
+}
