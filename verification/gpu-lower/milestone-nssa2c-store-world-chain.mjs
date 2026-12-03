@@ -812,8 +812,6 @@ function main() {
         PROOF_DIR,
         '--lean-bin',
         LEAN_BIN,
-        '--olean-dir',
-        PRIVATE_OLEAN_CACHE,
         '--register-store',
         calleeStoreDir,
         '--timeout-ms',
@@ -825,6 +823,11 @@ function main() {
     assert.equal(l1PccRes.status, 0, `L1 verify-store-world-pcc failed:\n${l1PccRes.stderr}\n${l1PccRes.stdout}`);
     const l1Pcc = parseJsonStrict(l1PccRes.stdout, 'L1 verify-store-world-pcc');
     assertStrictDualKernelReceipt(l1Pcc, 'kv_slot_commit');
+    assert.ok(
+      typeof l1Pcc.store_index_blake3 === 'string' && /^[0-9a-f]{64}$/.test(l1Pcc.store_index_blake3),
+      `L1 --register-store must return 64-hex store_index_blake3, got: ${l1Pcc.store_index_blake3}`
+    );
+    const storeIndexBlake3 = l1Pcc.store_index_blake3;
     const regStoreJson = parseJsonStrict(
       fs.readFileSync(path.join(calleeStoreDir, 'store-world-callees.json'), 'utf8'),
       'store-world-callees.json'
@@ -879,6 +882,9 @@ function main() {
         l2Wit,
         '--callee-store',
         calleeStoreDir,
+        '--expected-callee-store-blake3',
+        storeIndexBlake3,
+        '--require-pinned-store',
         '--proof-dir',
         PROOF_DIR,
         '--lean-bin',
@@ -982,8 +988,6 @@ function main() {
         PROOF_DIR,
         '--lean-bin',
         LEAN_BIN,
-        '--olean-dir',
-        PRIVATE_OLEAN_CACHE,
         '--register-store',
         unpinnedStore,
       ]);
@@ -1202,6 +1206,72 @@ function main() {
       assert.equal(j.error_code, 'E_PCC_STORE_WORLD_STACK_BOUND_MISMATCH');
       negControls.push({
         id: 'nc7_forged_witness_stack_bound',
+        rejected: true,
+        error_code: j.error_code,
+      });
+    }
+
+    // NC-8: Warm unpinned `--olean-dir` on `--register-store` (`E_PCC_REGISTER_UNPINNED_BASE_CACHE`)
+    {
+      const nc8StoreDir = path.join(tmpDir, 'nc8-unpinned-register-store');
+      fs.mkdirSync(nc8StoreDir, { recursive: true });
+      const r = runCmd(NOBLE_PCC_BIN, [
+        'verify-store-world-pcc',
+        '--ssa',
+        LAYER1_NSSA_PATH,
+        '--elf',
+        l1Elf,
+        '--witness',
+        l1Wit,
+        '--proof-dir',
+        PROOF_DIR,
+        '--lean-bin',
+        LEAN_BIN,
+        '--olean-dir',
+        PRIVATE_OLEAN_CACHE,
+        '--register-store',
+        nc8StoreDir,
+        '--independent-kernel',
+      ]);
+      assert.notEqual(r.status, 0, 'NC-8 warm unpinned --olean-dir on --register-store MUST be rejected');
+      const j = parseJsonStrict(r.stdout, 'NC-8');
+      assert.equal(j.verified, false);
+      assert.equal(j.error_code, 'E_PCC_REGISTER_UNPINNED_BASE_CACHE');
+      negControls.push({
+        id: 'nc8_register_store_unpinned_base_cache',
+        rejected: true,
+        error_code: j.error_code,
+      });
+    }
+
+    // NC-9: Wrong `--expected-callee-store-blake3` pin (`E_PCC_CALLEE_STORE_PIN_MISMATCH`)
+    {
+      const r = runCmd(NOBLE_PCC_BIN, [
+        'verify-store-world-pcc',
+        '--ssa',
+        LAYER2_NSSA_PATH,
+        '--elf',
+        l2Elf,
+        '--witness',
+        l2Wit,
+        '--callee-store',
+        calleeStoreDir,
+        '--expected-callee-store-blake3',
+        '0'.repeat(64),
+        '--require-pinned-store',
+        '--proof-dir',
+        PROOF_DIR,
+        '--lean-bin',
+        LEAN_BIN,
+        '--olean-dir',
+        PRIVATE_OLEAN_CACHE,
+      ]);
+      assert.notEqual(r.status, 0, 'NC-9 mismatched --expected-callee-store-blake3 MUST be rejected');
+      const j = parseJsonStrict(r.stdout, 'NC-9');
+      assert.equal(j.verified, false);
+      assert.equal(j.error_code, 'E_PCC_CALLEE_STORE_PIN_MISMATCH');
+      negControls.push({
+        id: 'nc9_wrong_expected_callee_store_blake3',
         rejected: true,
         error_code: j.error_code,
       });
