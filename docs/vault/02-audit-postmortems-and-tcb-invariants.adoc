@@ -1,8 +1,8 @@
-= Noble Audit Postmortems & TCB Invariants (HW-45 through Round-5 Audits)
+= Noble Audit Postmortems & TCB Invariants (HW-45 through Round-6 Audits)
 :scope: noble
 :repo: OnixResearch/noble-lang
 :tags: noble, audit, postmortem, tcb, pcc, elf, olean, lean, nanoda, invariants, security, checklist
-:updated: 2026-12-02
+:updated: 2026-12-03
 
 == 1. Purpose & Core Soundness Principle
 
@@ -10,7 +10,7 @@ This note catalogs every concrete bug class caught across Noble's adversarial ve
 
 * Pre-`NSSA-1` hardware/PCC audits (`GPU-HW-45` through `GPU-HW-54`, commits `7d7622dc` -> `cefba601` -> `1821024b` -> `692e78b3` -> `610e2a15` -> `27bad9e7`),
 * The external codebase review of `fcec59f1` and external formal-theory review of `5d4655ae`,
-* Five consecutive dual-reviewer adversarial codebase audits (`fcec59f1` R1 -> `fba5e18a` R2 -> `22d77b75` R3 -> `5d4655ae` R4 -> `f97b3720` R5 -> `9d66070b` HEAD).
+* Six consecutive dual-reviewer adversarial codebase audits (`fcec59f1` R1 -> `fba5e18a` R2 -> `22d77b75` R3 -> `5d4655ae` R4 -> `f97b3720` R5 -> `9d66070b` -> `899881f3` R6 -> `1bfb0f72`+ HEAD).
 
 **Single Unifying Lesson:** Almost zero defects came from false Lean theorems passing the kernel. Nearly every P0/P1 failure occurred in the **glue around Lean**—where the source hashed, the `.olean` imported, the bytes extracted from an ELF, the physical memory loaded by the VMM, and the receipt ingested by coverage or admission stopped referring to the exact same object.
 
@@ -143,9 +143,36 @@ These early catches established Noble's baseline PCC TCB rules and MUST never re
 * **Failure:** `noble-pcc` transitively linked all of `noble-ssa`, which included `std::process::Command`, env-selected Clang invocation, and C codegen.
 * **Fix (`3eaa45f1`):** Moved subprocess and C/native lowering code out of `crates/noble-ssa` into `crates/noble-lower`, kept `#![forbid(unsafe_code)]`, and enforced zero `Command::new`/`std::process`/`clang` in `crates/noble-ssa/src` via unit test.
 
+=== 6.6 Round-6 Adversarial Audit Postmortem (`899881f3` -> `1bfb0f72`, Dual Reviewers Fable 5.2 + Astra 6.2)
+
+The Round-6 audit of initial `NSSA-2B` (`899881f3`) uncovered 2 shared P0s and 5 P1s — and catalyzed Noble's binding **"Make Invalid States Unrepresentable (Types, Proofs & Compile-Time Errors Over Tests)"** rule (`b335e1dd` in `AGENTS.md §3`):
+
+* **`P0-1` (`stackMem := emptyMem` + Missing Definite Assignment -> Closed in `88369d6c`, `04d8da5d`, `6b126f9c`):**
+  ** **Failure:** `initCallLinkState` initialized `stackMem := emptyMem` (all zeros) while `FrameMatches` asserted every slot `0..numLocals` matched `initLocalMap` (also zeros), letting a program read an uninitialized branch-local variable on one path and pass Lean refinement (`0 == 0`) while real x86_64 silicon reads arbitrary garbage from `[rsp + offset]`.
+  ** **Compile-Time / Type-Level Fix:** Replaced `emptyMem` with a required non-default `(stackMem0 : Mem)` parameter on `initCallLinkState`; parameterized `FrameMatches` by `defInit` starting from `[0, 1, 2, 3]` and integrated `checkProgDefInit` / `checkSWProgDefInit` directly into `checkProgSafe` / `checkStoreWorldSafe` (with 4 `rfl` negative controls); added `SwParser` definite-assignment tracking (`defined: BTreeSet<String>`, `if`/`else` intersection, 0-trip `for` restore, `MAX_SW_NESTING_DEPTH = 64`) + private `CheckedDefInit` witness on `StoreWorldSsaProgram`; added 2 KB `0xA5A5A5A5DEADBEEF` stack poisoning per call in AMD Zen 5 silicon fuzzing.
+* **`P0-2` (`-O2 -> -Os` Flag Switch in `unikernel.rs` + Retained C Command-Router Fallbacks -> Closed in `05833871`):**
+  ** **Failure:** The 7-kernel unikernel build switched `clang` optimization from `-O2` (used in the 6-kernel baseline) to `-Os` (`unikernel.rs:4430`), inflating the reported `unverified_text_bytes` drop (`-20,368 B`) with compiler size shrinkage while leaving 6 C `resp_cmd_eq` fallback branches compiled into `unikernel_resp.c`.
+  ** **Compile-Time Fix:** Replaced mode-conditional optimization flags with a single unconditional `pub const UNIKERNEL_C_OPT_FLAG: &str = "-O2";` across all 2/4/6/7-kernel builds; passed `-DNOBLE_VERIFIED_CMD_ROUTER` to compile out all 6 C fallback arms (`-768 B` raw C `.text`, reclaiming 1 full 4 KB page -> honest equal-flag **`-3,984 B`**, `52,458 -> 48,474 B`); added live `--diagnostic stub-cmd-router` ablation (proving zero C fallback: `PING`/`SET`/`GET` -> `ERR unknown command`) and `--diagnostic wx-write-fault-page1` (`#PF`, `CR2 = 0x202000`, `cr0_wp = 1`, `efer_nxe = 1`).
+* **`P1-1` (`compute_callee_contract_digest` Wildcard `..` & Unaudited Resource Theorem -> Closed in `88369d6c`):**
+  ** **Failure:** `..` struct wildcard omitted `lean_module`, `lean_contract_theorem`, `lean_resource_theorem`, `stack_bound_bytes`, and `entry_pre_nonvacuous_verified` from callee digests; `--register-store` exported only `_lifted_frame_preserving` without auditing `_lifted_resource_sound`.
+  ** **Type-Level Fix:** Exhaustive struct destructuring (ZERO `..` wildcards) in `compute_callee_contract_digest`; introduced private-field `CanonicalCalleeIdentifiers` newtype (`E_PCC_CALLEE_BINDING_MISMATCH`); required `--register-store` to axiom-audit and `nanoda_bin`-export BOTH `_lifted_frame_preserving` AND `_lifted_resource_sound`.
+* **`P1-2` (`.olean` Destination Re-Read TOCTOU -> Closed in `88369d6c`):**
+  ** **Failure:** Cold cache builds wrote `.olean`s into shared cache dir then re-read them; `--register-store` hashed the destination copy after writing.
+  ** **Type-Level Fix:** Introduced private-field `VerifiedOleanBytes` newtype; cold builds compile inside `sandbox.build_stage` and hash private bytes before atomic cache publish; `--register-store` hashes `sandbox.out_olean` first.
+* **`P1-3` (`StoreWorld` Receipt/Report Policy Gap -> Closed in `88369d6c`):**
+  ** **Failure:** `VerifyStoreWorldPccReceipt` omitted `elf_blake3` and extraction mode; `pcc_report.rs` accepted receipts without checking `elf_blake3` or re-enforcing PVH policy.
+  ** **Type-Level Fix:** Closed `StoreWorldExtractionMode` enum (`StaticPvhVaddr` | `DynamicSymbol`) + `VerifiedStoreWorldSlice` + required `elf_blake3`/`extraction_mode` fields verified in `pcc_report.rs` (`E_PCC_REPORT_RECEIPT_ELF_MISMATCH`).
+* **`P1-4` (Existential `∃ peakFn` & Shallow Depth-3 Resource Lifting -> Closed in `04d8da5d`, `6b126f9c`):**
+  ** **Failure:** `CalleeResourceSound` hid peak stack behind an unconstrained `∃ peakFn`; `caller_to_callee_contract` used a shallow resource lift rather than truly-inclusive nested fuel.
+  ** **Proof-Level Fix:** Required concrete `peakStackFn` field directly on `LinkedCallee` (ZERO `∃ peakFn` existentials) and proved truly-inclusive nested-fuel Depth-3 lifting (`caller_to_callee_inclusive_contract`, `caller_to_callee_inclusive_contract_resource_sound`, `layer3_depth3_inclusive_certified`).
+* **`P1-5` (Self-Reported VirtIO Tier-3 Access Traces -> Closed in `fa18cee6`):**
+  ** **Failure:** `VerifiedPktProcessor3Tier` previously accepted a self-reported access list rather than deriving every memory access directly from decoded x86_64 instructions.
+  ** **Proof-Level Fix:** Built instruction-derived `stepX86MemLogged` / `execX86MemLogged` / `execX86MemAbiLogged` directly over `X86MemInstr` with trace completeness lemmas (`stepX86MemLogged_read_logged`, `stepX86MemLogged_write_logged`), instantiated on the verbatim 47 B `fnv1a_hash_u8` x86_64 binary (`fnv1aX86PktProcessor3Tier`, `virtio_rx_full_cycle_x86_3tier_device_mem_isolated`), plus a real 6 B x86_64 forbidden-load-and-discard counterexample (`forbiddenLoadDiscardX86Bytes`, `neg_x86_forbidden_load_and_discard_refuted`).
+* **Rust TCB Verification Policy (Settled 2026-12-02 — Option A Now, Option B Later):** Keep a single Lean 4.35 proof stack with strict `#![forbid(unsafe_code)]`, private-constructor newtypes, closed enums, and zero-`..` exhaustive matching in `crates/noble-pcc` (**Option A now**); defer an optional `#![no_std]` ELF64-parser Charon/Aeneas verification island until warranted (**Option B later**).
+
 == 7. Never-Regress Swarm & Audit Invariant Checklist
 
-Copy-paste or recall this 15-point checklist into every swarm implementation brief and pre-merge audit prompt:
+Copy-paste or recall this 18-point checklist into every swarm implementation brief and pre-merge audit prompt:
 
 1. **Consumer-Owned Statement & Receipt Binding:** `noble-pcc` alone renders theorem statements from parsed inputs and writes receipts. Never allow `noble-lower`, JS harnesses, or ELF notes to author Lean proof statements, `status: "verified"` receipts, or axiom counts.
 2. **In-Memory Pinned `src_snapshot/` (Zero Disk TOCTOU):** Read every `.lean` module in the transitive closure into memory once, hash and compare against a compiled-in `PINNED_*_SEMANTICS_BLAKE3`, write those exact bytes into a private `0o500`/`0o400` `src_snapshot/`, and compile with `-R <src_snapshot>`.
@@ -162,3 +189,6 @@ Copy-paste or recall this 15-point checklist into every swarm implementation bri
 13. **Whole-Input Parser Exhaustion & Structural AST Fidelity:** Reject trailing tokens after top-level `}` (`E_CALL_TRAILING_SOURCE`) and dead code after `ret` (`E_CALL_UNREACHABLE_AFTER_RET`). Any template lowerer MUST reject any AST deviation outside its supported structure and bind its hash to the exact lowered AST.
 14. **Exact Width & Spec Parity on Target Decoders:** Enforce bit-width limits (e.g., WASM 5th-byte ULEB128 `<= 0x0f`) identically in JS/Rust and Lean, and test malformed encodings against the real runtime (`WebAssembly.validate`, live Zen 5 silicon) in CI.
 15. **Commit-Bound Receipts & Honest Labels:** Record `git_commit` and `noble_pcc_sha256` in every milestone receipt; never label structural/policy checks as `admitted: true` without resolved certificates; keep `crates/noble-ssa` free of `Command::new`/compilers.
+16. **Make Invalid States Unrepresentable (Newtypes, Closed Enums, Zero `..` Wildcards):** Wrap validated/authenticated TCB values in private-constructor newtypes (`VerifiedOleanBytes`, `CanonicalCalleeIdentifiers`, `VerifiedStoreWorldSlice`, `CheckedDefInit`) and closed enums (`StoreWorldExtractionMode`); **forbid `..` struct wildcards** inside TCB digest, binding, serialization-check, and admission functions so adding any field is an immediate compile error.
+17. **Arbitrary `stackMem0`, Definite Assignment & Concrete `peakStackFn`:** Never default initial stack memory to `emptyMem` or hide peak stack behind unconstrained `∃ peakFn`; require `(stackMem0 : Mem)` and concrete `LinkedCallee.peakStackFn`, enforce definite assignment in both Rust parser and Lean safety checker, and poison stack frames (`0xA5A5A5A5DEADBEEF`) in live silicon fuzzing.
+18. **Equal-Flag Unikernel Baselines, `#ifdef` Fallback Removal & Instruction-Derived Traces:** Share compiler optimization flags via a single compile-time `const` across baseline and upgraded builds (`UNIKERNEL_C_OPT_FLAG = "-O2"`), compile out replaced C fallbacks via `#ifdef`, prove zero fallback via live stub ablation, and derive DMA/memory access traces strictly from decoded machine instructions (`execX86MemLogged`) rather than self-reported lists.

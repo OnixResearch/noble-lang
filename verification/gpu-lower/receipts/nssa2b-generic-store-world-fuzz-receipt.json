@@ -1,17 +1,22 @@
 {
   "milestone": "NSSA-2B",
-  "title": "Generic Consumer-Owned .nssa StoreWorld Dual-Kernel PCC, AMD Zen 5 PROT_NONE Silicon Fuzzing, O(N) Scaling, Fail-Closed Negative Controls & 3-Tier VirtIO Ownership",
-  "timestamp_utc": "2026-12-02T21:50:54.741Z",
-  "git_commit": "2b89cdcaa721e4659daf3b2b1a72354287e3448b",
+  "title": "Generic Consumer-Owned .nssa StoreWorld Dual-Kernel PCC, AMD Zen 5 Poisoned-Stack PROT_NONE Silicon Fuzzing, 3-Size Endpoint Check, Cause-Specific Negative Controls & X86-Derived 3-Tier VirtIO Ownership",
+  "timestamp_utc": "2026-12-03T02:07:57.167Z",
+  "git_commit": "1bfb0f723136ee8bef8c916738b5ac894752b60e",
+  "git_dirty": false,
   "host": "aspen3",
   "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
-  "noble_lower_sha256": "79f6347a4a84452710bc5a9e0cd84e8d32c0acc5c3f95142a3f1c859e8a1cb9e",
-  "noble_pcc_sha256": "2958190146b4788c2273e00e8f309a80f60c4d168f1ccc18d06dd2ac3fe8009c",
+  "noble_lower_sha256": "841223ae6f98e7ff736f5c5b7ee0860d787659ee1875e61c8be0a9dfa3254fff",
+  "noble_pcc_sha256": "77b218ec9f1f7bb0693d905a09418892fd26bc7c19a05304f4d77f076b9069ed",
   "olean_files_in_proofs_dir": 0,
   "unseen_generic_kernels": {
     "resp_cmd_router": {
       "ssa_path": "kernels/nssa2/resp_cmd_router.nssa",
       "ssa_blake3": "4e57675ed42c35aa2b20fac550bc182915f6950bd8e3232c8023a8466e9856da",
+      "stmt_blake3": "a21be6cd89b2b369231b4fe77274ac5176c0cf9ae79a2efde72ca3941356a117",
+      "semantics_blake3": "33d46405f34be1c0a5cfb7a56afeb7d3ecc870ae6e4c19d4bf7cf6032ab6cda6",
+      "elf_blake3": "af3308a1f01bdd0ac8b241ca6bd443f3d277b5ed0c282bc7f65bb04afcceb649",
+      "extraction_mode": "symbol",
       "status": "verified",
       "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
       "caller_len": 3984,
@@ -26,19 +31,24 @@
         "Classical.choice",
         "Quot.sound"
       ],
-      "lean_ms": 9712,
+      "lean_ms": 13425,
       "independent_kernel_recheck": {
         "nanoda_passed": true,
-        "nanoda_ms": 8223,
-        "nanoda_decls": 5297,
+        "nanoda_ms": 9343,
+        "nanoda_decls": 5314,
         "nanoda_stack_size_bytes": 8388608,
+        "export_blake3": "8c45d67acd1154ace15439b81675fadc6db7d630b49aa0709f7b7737cbf873ad",
         "leanchecker_paranoid_passed": true,
-        "leanchecker_paranoid_ms": 276086
+        "leanchecker_paranoid_ms": 289797
       }
     },
     "counter_ring_tx": {
       "ssa_path": "kernels/nssa2/counter_ring_tx.nssa",
       "ssa_blake3": "e069a731575e57c15096c7a68c5307b7d8d5a219e395457ee922946dc699e57f",
+      "stmt_blake3": "17e66fad0eee1b237d19c58d470384180959fb177073702e8b614701f71ad5db",
+      "semantics_blake3": "33d46405f34be1c0a5cfb7a56afeb7d3ecc870ae6e4c19d4bf7cf6032ab6cda6",
+      "elf_blake3": "429a15ec19294f2f2a1d79002d58d312e516fed2805cde4c56dcd28a46345fbc",
+      "extraction_mode": "symbol",
       "status": "verified",
       "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
       "caller_len": 2863,
@@ -77,14 +87,15 @@
         "Classical.choice",
         "Quot.sound"
       ],
-      "lean_ms": 4045,
+      "lean_ms": 4484,
       "independent_kernel_recheck": {
         "nanoda_passed": true,
-        "nanoda_ms": 8606,
-        "nanoda_decls": 6497,
+        "nanoda_ms": 15610,
+        "nanoda_decls": 6512,
         "nanoda_stack_size_bytes": 8388608,
+        "export_blake3": "2c63361eff49c4b276ddf16450ee57f70210998f62fc668282b2a42659680eaf",
         "leanchecker_paranoid_passed": true,
-        "leanchecker_paranoid_ms": 303329
+        "leanchecker_paranoid_ms": 290403
       }
     }
   },
@@ -106,10 +117,10 @@
       "abi_clobbers": 0,
       "sigsegv": 0,
       "zen5_ns_per_tx": {
-        "ping_ns": 15.039,
-        "set_ns": 16.472,
-        "shutdown_ns": 15.36,
-        "err_ns": 11.689
+        "ping_ns": 13.497,
+        "set_ns": 15.832,
+        "shutdown_ns": 14.938,
+        "err_ns": 11.37
       }
     },
     "counter_ring_tx": {
@@ -129,17 +140,19 @@
       "abi_clobbers": 0,
       "sigsegv": 0,
       "zen5_ns_per_tx": {
-        "inc_hit_k8_ns": 20.206,
-        "read_hit_k8_ns": 20.793,
-        "read_hit_k32_ns": 41.555,
-        "reject_invalid_ns": 4.271
+        "inc_hit_k8_ns": 19.732,
+        "read_hit_k8_ns": 23.054,
+        "read_hit_k32_ns": 39.236,
+        "reject_invalid_ns": 4.384
       }
     },
     "bench_iters_per_run": 200000,
     "bench_runs": 3,
-    "sink_checksum": 107528380800000
+    "sink_checksum": 107528380800000,
+    "stack_poison_sentinel_hex": "0xa5a5a5a5deadbeef",
+    "stack_poison_bytes_per_call": 2048
   },
-  "generic_nssa_3size_scaling": {
+  "generic_nssa_3size_endpoint_check": {
     "rows": [
       {
         "label": "small_0_8kb",
@@ -147,10 +160,10 @@
         "rounds": 3,
         "caller_len": 862,
         "linked_text_len": 862,
-        "lean_ms": 1097,
-        "nanoda_ms": 4981,
-        "nanoda_decls": 5297,
-        "paranoid_ms": 306375,
+        "lean_ms": 1532,
+        "nanoda_ms": 6189,
+        "nanoda_decls": 5314,
+        "paranoid_ms": 298104,
         "status": "verified"
       },
       {
@@ -159,10 +172,10 @@
         "rounds": 13,
         "caller_len": 2562,
         "linked_text_len": 2562,
-        "lean_ms": 4097,
-        "nanoda_ms": 7746,
-        "nanoda_decls": 5297,
-        "paranoid_ms": 300012,
+        "lean_ms": 3059,
+        "nanoda_ms": 5779,
+        "nanoda_decls": 5314,
+        "paranoid_ms": 337817,
         "status": "verified"
       },
       {
@@ -171,27 +184,28 @@
         "rounds": 28,
         "caller_len": 5112,
         "linked_text_len": 5112,
-        "lean_ms": 5041,
-        "nanoda_ms": 5261,
-        "nanoda_decls": 5297,
-        "paranoid_ms": 291601,
+        "lean_ms": 9469,
+        "nanoda_ms": 7991,
+        "nanoda_decls": 5314,
+        "paranoid_ms": 349481,
         "status": "verified"
       }
     ],
     "caller_byte_ratio_large_over_small": 5.93,
-    "nanoda_8mb_ratio_large_over_small": 1.056,
-    "linear_scaling_verified": true
+    "nanoda_8mb_ratio_large_over_small": 1.291,
+    "no_endpoint_blowup_observed": true,
+    "note": "3-size single-run endpoint ratio check (fixed base closure dominates declaration count; not an asymptotic proof)"
   },
   "negative_controls": [
     {
       "id": "neg_a_1byte_text_tamper",
       "rejected": true,
-      "error_code": "E_PCC_STORE_WORLD_VERIFICATION_FAILED"
+      "error_code": "E_PCC_SW_BYTES_MISMATCH"
     },
     {
       "id": "neg_b_1byte_oob_read_mutation",
       "rejected": true,
-      "error_code": "E_PCC_STORE_WORLD_VERIFICATION_FAILED"
+      "error_code": "E_PCC_SW_SAFETY_FAILED"
     },
     {
       "id": "neg_c_witness_tactic_smuggling",
@@ -201,19 +215,34 @@
     {
       "id": "neg_d_unsatisfiable_entry_pre_nonvacuous",
       "rejected": true,
-      "error_code": "E_PCC_STORE_WORLD_VERIFICATION_FAILED",
+      "error_code": "E_PCC_SW_NONVACUITY_FAILED",
       "mechanism": "Lean sw_entry_pre_nonvacuous (checkSWEntryPreSat rfl failure on conflicting arg_bounds [10..20] ∩ [0..5])"
+    },
+    {
+      "id": "neg_e_uninitialized_branch_local",
+      "rejected": true,
+      "error_code": "E_SW_UNINIT_VAR"
+    },
+    {
+      "id": "neg_f_forged_witness_stack_bound",
+      "rejected": true,
+      "error_code": "E_PCC_STORE_WORLD_STACK_BOUND_MISMATCH"
     }
   ],
   "virtio_3tier_dual_kernel": {
     "module": "X86_64VirtioDmaSem",
-    "sha256": "12d708356225e0915f7b69ddd8298b41179b9d5dec34daedda917cfbb4758fc4",
-    "lean_build_ms": 22433.1,
+    "sha256": "190d27b01e2a2a958a152ab8cb30327e0bc1b92772cc14b9b51ae7fe5cf27223",
+    "lean_build_ms": 19401.2,
     "theorems_audited": [
       "X86_64VirtioDmaSem.virtio_rx_full_cycle_3tier_device_mem_isolated",
       "X86_64VirtioDmaSem.echoXorPktProcessor3Tier_inhabited_nonvacuous",
       "X86_64VirtioDmaSem.fnv1aReadOnlyPktProcessor3Tier",
-      "X86_64VirtioDmaSem.neg_forbidden_read_and_discard_refuted"
+      "X86_64VirtioDmaSem.neg_forbidden_read_and_discard_refuted",
+      "X86_64VirtioDmaSem.stepX86MemLogged_read_logged",
+      "X86_64VirtioDmaSem.stepX86MemLogged_write_logged",
+      "X86_64VirtioDmaSem.virtio_rx_full_cycle_x86_3tier_device_mem_isolated",
+      "X86_64VirtioDmaSem.fnv1aX86PktProcessor3Tier_nonvacuous",
+      "X86_64VirtioDmaSem.neg_x86_forbidden_load_and_discard_refuted"
     ],
     "axioms_by_theorem": {
       "X86_64VirtioDmaSem.virtio_rx_full_cycle_3tier_device_mem_isolated": [
@@ -233,6 +262,28 @@
       "X86_64VirtioDmaSem.neg_forbidden_read_and_discard_refuted": [
         "propext",
         "Quot.sound"
+      ],
+      "X86_64VirtioDmaSem.stepX86MemLogged_read_logged": [
+        "propext",
+        "Quot.sound"
+      ],
+      "X86_64VirtioDmaSem.stepX86MemLogged_write_logged": [
+        "propext",
+        "Quot.sound"
+      ],
+      "X86_64VirtioDmaSem.virtio_rx_full_cycle_x86_3tier_device_mem_isolated": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64VirtioDmaSem.fnv1aX86PktProcessor3Tier_nonvacuous": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "X86_64VirtioDmaSem.neg_x86_forbidden_load_and_discard_refuted": [
+        "propext",
+        "Quot.sound"
       ]
     },
     "axioms_union": [
@@ -241,13 +292,13 @@
       "propext"
     ],
     "permitted_axioms_only": true,
-    "leanexport_ms": 1823.7,
-    "export_bytes": 25288197,
+    "leanexport_ms": 2085,
+    "export_bytes": 34684659,
     "nanoda_8mb_passed": true,
     "nanoda_stack_size_bytes": 8388608,
-    "nanoda_8mb_ms": 5790.6,
+    "nanoda_8mb_ms": 4081.4,
     "leanchecker_paranoid_passed": true,
-    "leanchecker_paranoid_ms": 206032.3
+    "leanchecker_paranoid_ms": 152582.2
   },
   "verdict": "PASS"
 }
