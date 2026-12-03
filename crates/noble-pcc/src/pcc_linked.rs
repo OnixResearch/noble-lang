@@ -79,7 +79,7 @@ pub const PCC_LINKED_SEMANTICS_DOMAIN: &str = "noble-pcc-linked-semantics/v1";
 /// `E_PCC_SEMANTICS_PIN_MISMATCH` unless `--allow-unpinned-semantics` is explicitly passed (which
 /// marks `trust_model = "unpinned-dev"`).
 pub const PINNED_CALL_LINK_SEMANTICS_BLAKE3: &str =
-    "383eb4007143023a1098b98dc96569ea3dde4238f37d9cf3c19ae1a1fb64f1b8";
+    "05f02cd7e01914224ee9d6925172cfeb38202f4c2a730951c73de52b95dee494";
 
 /// Schema tag for the base `.olean` cache sidecar manifest written by `ensure_call_link_oleans`.
 pub const BASE_OLEANS_MANIFEST_SCHEMA: &str = "noble-pcc-calllink-base-oleans/v1";
@@ -2182,7 +2182,7 @@ pub fn render_consumer_linked_pcc_lean(
                                     "X86_64ContractSwapSem.k1BaseLinkedCallee {target_off} \"{link_hash}\""
                                 ),
                                 format!(
-                                    "⟨_, X86_64ContractSwapSem.k1_base_resource_sound \"{link_hash}\"⟩"
+                                    "X86_64ContractSwapSem.k1_base_resource_sound \"{link_hash}\""
                                 ),
                             ),
                             BuiltinCalleeKind::K1FastBitmask => (
@@ -2190,7 +2190,7 @@ pub fn render_consumer_linked_pcc_lean(
                                     "X86_64ContractSwapSem.k1FastLinkedCallee {target_off} \"{link_hash}\""
                                 ),
                                 format!(
-                                    "⟨_, X86_64ContractSwapSem.k1_fast_resource_sound \"{link_hash}\"⟩"
+                                    "X86_64ContractSwapSem.k1_fast_resource_sound \"{link_hash}\""
                                 ),
                             ),
                             BuiltinCalleeKind::K1Avx2Lut => (
@@ -2198,7 +2198,7 @@ pub fn render_consumer_linked_pcc_lean(
                                     "X86_64ContractSwapSem.k1Avx2LinkedCallee {target_off} \"{link_hash}\" ymmInit zmmHiInit kInit"
                                 ),
                                 format!(
-                                    "⟨_, X86_64ContractSwapSem.k1_avx2_resource_sound \"{link_hash}\" ymmInit zmmHiInit kInit⟩"
+                                    "X86_64ContractSwapSem.k1_avx2_resource_sound \"{link_hash}\" ymmInit zmmHiInit kInit"
                                 ),
                             ),
                             _ => unreachable!(),
@@ -2213,22 +2213,23 @@ pub fn render_consumer_linked_pcc_lean(
                     }
                     BuiltinCalleeKind::BytesEqAvx512 => {
                         out.push_str(&format!(
-                            "  {{ targetOff := {target_off},\n    contract := bytesEqAvx512Contract (fnHash := \"{link_hash}\"),\n    calleeBytes := X86_64MemEqSem.bytesEqAvx512Bytes,\n    execFn := execBytesEqCalleeWithVec ymmInit zmmHiInit kInit,\n    sound := bytes_eq_avx512_callee_sound_any_vec \"{link_hash}\" ymmInit zmmHiInit kInit }}{comma}\n"
+                            "  {{ targetOff := {target_off},\n    contract := bytesEqAvx512Contract (fnHash := \"{link_hash}\"),\n    calleeBytes := X86_64MemEqSem.bytesEqAvx512Bytes,\n    execFn := execBytesEqCalleeWithVec ymmInit zmmHiInit kInit,\n    peakStackFn := execBytesEqPeakStackWithVec ymmInit zmmHiInit kInit,\n    sound := bytes_eq_avx512_callee_sound_any_vec \"{link_hash}\" ymmInit zmmHiInit kInit }}{comma}\n"
                         ));
                         frame_proofs.push(format!("bytesEq_frame_preserving \"{link_hash}\""));
                         if let Some(ref mut rp) = resource_proofs {
                             rp.push(format!(
-                                "⟨_, bytes_eq_avx512_resource_sound_any_vec \"{link_hash}\" ymmInit zmmHiInit kInit⟩"
+                                "bytes_eq_avx512_resource_sound_any_vec \"{link_hash}\" ymmInit zmmHiInit kInit"
                             ));
                         }
                     }
                     _ => {
-                        let (contract_fn, bytes_ident, exec_ident, sound_fn, frame_fn, res_fn) =
+                        let (contract_fn, bytes_ident, exec_ident, peak_ident, sound_fn, frame_fn, res_fn) =
                             match kind {
                                 BuiltinCalleeKind::Fnv1aHashU8 => (
                                     "fnv1aHashU8Contract",
                                     "X86_64Fnv1aSem.fnv1aHashU8Bytes",
                                     "execFnv1aCallee",
+                                    "execFnv1aPeakStack",
                                     "fnv1a_hash_u8_callee_sound",
                                     "fnv1a_frame_preserving",
                                     "fnv1a_hash_u8_resource_sound",
@@ -2237,6 +2238,7 @@ pub fn render_consumer_linked_pcc_lean(
                                     "rfc1071CksumU8Contract",
                                     "X86_64CksumSem.rfc1071CksumBytes",
                                     "execCksumCallee",
+                                    "execCksumPeakStack",
                                     "rfc1071_cksum_u8_callee_sound",
                                     "rfc1071_frame_preserving",
                                     "rfc1071_cksum_u8_resource_sound",
@@ -2253,11 +2255,11 @@ pub fn render_consumer_linked_pcc_lean(
                                 | BuiltinCalleeKind::K1Avx2Lut => unreachable!(),
                             };
                         out.push_str(&format!(
-                            "  {{ targetOff := {target_off},\n    contract := {contract_fn} (fnHash := \"{link_hash}\"),\n    calleeBytes := {bytes_ident},\n    execFn := {exec_ident},\n    sound := {sound_fn} (fnHash := \"{link_hash}\") }}{comma}\n"
+                            "  {{ targetOff := {target_off},\n    contract := {contract_fn} (fnHash := \"{link_hash}\"),\n    calleeBytes := {bytes_ident},\n    execFn := {exec_ident},\n    peakStackFn := {peak_ident},\n    sound := {sound_fn} (fnHash := \"{link_hash}\") }}{comma}\n"
                         ));
                         frame_proofs.push(format!("{frame_fn} \"{link_hash}\""));
                         if let Some(ref mut rp) = resource_proofs {
-                            rp.push(format!("⟨_, {res_fn} \"{link_hash}\"⟩"));
+                            rp.push(format!("{res_fn} \"{link_hash}\""));
                         }
                     }
                 }
@@ -2391,6 +2393,7 @@ pub fn render_consumer_linked_pcc_lean(
          \x20\x20(init : MemAbiInitState)\n\
          \x20\x20(writable : List MemRange)\n\
          \x20\x20(stackLimit : Nat)\n\
+         \x20\x20(stackMem0 : Mem)\n\
          \x20\x20(halign : init.rsp0.toNat % 16 = 8)\n\
          \x20\x20(hstack : {static_stack} ≤ stackLimit)\n\
          \x20\x20(hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
@@ -2400,7 +2403,7 @@ pub fn render_consumer_linked_pcc_lean(
          \x20\x20∀ (havoc : Nat → CallerSavedHavoc),\n\
          \x20\x20\x20\x20∃ (steps : Nat) (post : CallLinkState),\n\
          \x20\x20\x20\x20\x20\x20ExecLinkedBinary {mod_prefix}LinkedImageChunks.flatten ({mod_prefix}LinkedCallees ymmInit zmmHiInit kInit) havoc steps\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit) post ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit stackMem0) post ∧\n\
          \x20\x20\x20\x20\x20\x20steps ≤ stepBound {mod_prefix}Prog linkTable init ∧\n\
          \x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
          \x20\x20\x20\x20\x20\x20post.rax = spec.1 ∧\n\
@@ -2416,19 +2419,19 @@ pub fn render_consumer_linked_pcc_lean(
          \x20\x20have hsafe := checkProgSafe_sound {mod_prefix}Prog (({mod_prefix}LinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) {mod_prefix}EntryPre\n\
          \x20\x20\x20\x20({mod_prefix}_prog_safe ymmInit zmmHiInit kInit) init writable hpre\n\
          \x20\x20have hres := validateLinkedBinary_sound {mod_prefix}Prog ({mod_prefix}LinkedCallees ymmInit zmmHiInit kInit) {mod_prefix}CallerChunks {mod_prefix}LinkedImageChunks\n\
-         \x20\x20\x20\x20({mod_prefix}_linked_validated ymmInit zmmHiInit kInit) ({mod_prefix}_callees_frame_preserving ymmInit zmmHiInit kInit) init writable stackLimit halign hstack' hdisj hsafe\n\
+         \x20\x20\x20\x20({mod_prefix}_linked_validated ymmInit zmmHiInit kInit) ({mod_prefix}_callees_frame_preserving ymmInit zmmHiInit kInit) init writable stackLimit stackMem0 halign hstack' hdisj hsafe\n\
          \x20\x20dsimp only at hres\n\
          \x20\x20rw [{mod_prefix}_static_stack_bound ymmInit zmmHiInit kInit] at hres\n\
          \x20\x20exact hres\n\n"
     ));
 
     // 7B. Companion inclusive resource-soundness theorem (`validateLinkedBinary_inclusive_sound`)
-    //     whenever every callee is a built-in proved leaf kernel (bounding `totalSteps ≤ inclusiveStepBound`)!
+    //     with non-vacuous concrete `lc.peakStackFn` and truly-inclusive Depth-3+ nested fuel!
     if let Some(ref res_proofs) = resource_proofs {
         out.push_str(&format!(
             "theorem {mod_prefix}_callees_resource_sound\n\
              \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
-             \x20\x20∀ lc ∈ {mod_prefix}LinkedCallees ymmInit zmmHiInit kInit, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract := by\n"
+             \x20\x20∀ lc ∈ {mod_prefix}LinkedCallees ymmInit zmmHiInit kInit, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract := by\n"
         ));
         if res_proofs.is_empty() {
             out.push_str("  intro lc hlc\n  cases hlc\n\n");
@@ -2456,6 +2459,7 @@ pub fn render_consumer_linked_pcc_lean(
              \x20\x20(init : MemAbiInitState)\n\
              \x20\x20(writable : List MemRange)\n\
              \x20\x20(stackLimit : Nat)\n\
+             \x20\x20(stackMem0 : Mem)\n\
              \x20\x20(halign : init.rsp0.toNat % 16 = 8)\n\
              \x20\x20(hstack : {static_stack} ≤ stackLimit)\n\
              \x20\x20(hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
@@ -2465,7 +2469,7 @@ pub fn render_consumer_linked_pcc_lean(
              \x20\x20∀ (havoc : Nat → CallerSavedHavoc),\n\
              \x20\x20\x20\x20∃ (steps totalSteps : Nat) (post : CallLinkState),\n\
              \x20\x20\x20\x20\x20\x20ExecLinkedBinaryResource {mod_prefix}LinkedImageChunks.flatten ({mod_prefix}LinkedCallees ymmInit zmmHiInit kInit) havoc steps totalSteps\n\
-             \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit) post ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit stackMem0) post ∧\n\
              \x20\x20\x20\x20\x20\x20steps ≤ callerStepBound {mod_prefix}Prog linkTable init ∧\n\
              \x20\x20\x20\x20\x20\x20totalSteps ≤ inclusiveStepBound {mod_prefix}Prog ({mod_prefix}LinkedCallees ymmInit zmmHiInit kInit) init ∧\n\
              \x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
@@ -2482,15 +2486,21 @@ pub fn render_consumer_linked_pcc_lean(
              \x20\x20have hsafe := checkProgSafe_sound {mod_prefix}Prog (({mod_prefix}LinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) {mod_prefix}EntryPre\n\
              \x20\x20\x20\x20({mod_prefix}_prog_safe ymmInit zmmHiInit kInit) init writable hpre\n\
              \x20\x20have hres := validateLinkedBinary_inclusive_sound {mod_prefix}Prog ({mod_prefix}LinkedCallees ymmInit zmmHiInit kInit) {mod_prefix}CallerChunks {mod_prefix}LinkedImageChunks\n\
-             \x20\x20\x20\x20({mod_prefix}_linked_validated ymmInit zmmHiInit kInit) ({mod_prefix}_callees_frame_preserving ymmInit zmmHiInit kInit) ({mod_prefix}_callees_resource_sound ymmInit zmmHiInit kInit) init writable stackLimit halign hstack' hdisj hsafe\n\
+             \x20\x20\x20\x20({mod_prefix}_linked_validated ymmInit zmmHiInit kInit) ({mod_prefix}_callees_frame_preserving ymmInit zmmHiInit kInit) ({mod_prefix}_callees_resource_sound ymmInit zmmHiInit kInit) init writable stackLimit stackMem0 halign hstack' hdisj hsafe\n\
              \x20\x20dsimp only at hres\n\
              \x20\x20rw [{mod_prefix}_static_stack_bound ymmInit zmmHiInit kInit] at hres\n\
              \x20\x20exact hres\n\n"
         ));
     }
 
-    // 8. Optional multi-level lifting (`caller_to_callee_contract`) for Depth-3+ composition!
+    // 8. Optional multi-level lifting (`caller_to_callee_inclusive_contract`) for Depth-3+ composition!
     if export_lifted_callee {
+        if resource_proofs.is_none() {
+            return Err(PccElfError::new(
+                "E_PCC_CALLEE_BINDING_MISMATCH",
+                "exporting a lifted callee requires all callees to provide inclusive CalleeResourceSound",
+            ));
+        }
         let arity = parsed.params.len();
         out.push_str(&format!(
             "theorem {mod_prefix}_arity_ok :\n  arityOkB {arity} {mod_prefix}Prog {mod_prefix}EntryPre = true := rfl\n\n"
@@ -2511,23 +2521,23 @@ pub fn render_consumer_linked_pcc_lean(
              \x20\x20(ymmInit : YmmReg → Ymm := fun _ => 0#256)\n\
              \x20\x20(zmmHiInit : YmmReg → BitVec 256 := fun _ => 0#256)\n\
              \x20\x20(kInit : KReg → BitVec 64 := fun _ => 0#64) : LinkedCallee :=\n\
-             \x20\x20caller_to_callee_contract \"{raw_linked_blake3}\" {arity} targetOff\n\
+             \x20\x20caller_to_callee_inclusive_contract \"{raw_linked_blake3}\" {arity} targetOff\n\
              \x20\x20\x20\x20{mod_prefix}Prog ({mod_prefix}LinkedCallees ymmInit zmmHiInit kInit) {mod_prefix}CallerChunks {mod_prefix}LinkedImageChunks {mod_prefix}EntryPre\n\
-             \x20\x20\x20\x20{mod_prefix}_arity_ok ({mod_prefix}_linked_validated ymmInit zmmHiInit kInit) ({mod_prefix}_prog_safe ymmInit zmmHiInit kInit) ({mod_prefix}_callees_frame_preserving ymmInit zmmHiInit kInit)\n\n"
+             \x20\x20\x20\x20{mod_prefix}_arity_ok ({mod_prefix}_linked_validated ymmInit zmmHiInit kInit) ({mod_prefix}_prog_safe ymmInit zmmHiInit kInit) ({mod_prefix}_callees_frame_preserving ymmInit zmmHiInit kInit) ({mod_prefix}_callees_resource_sound ymmInit zmmHiInit kInit)\n\n"
         ));
         out.push_str(&format!(
             "theorem {mod_prefix}_lifted_resource_sound (targetOff : Nat)\n\
              \x20\x20(ymmInit : YmmReg → Ymm := fun _ => 0#256)\n\
              \x20\x20(zmmHiInit : YmmReg → BitVec 256 := fun _ => 0#256)\n\
              \x20\x20(kInit : KReg → BitVec 64 := fun _ => 0#64) :\n\
-             \x20\x20∃ peakFn, CalleeResourceSound\n\
+             \x20\x20CalleeResourceSound\n\
              \x20\x20\x20\x20(({mod_prefix}_as_linked_callee targetOff ymmInit zmmHiInit kInit).execFn)\n\
-             \x20\x20\x20\x20peakFn\n\
+             \x20\x20\x20\x20(({mod_prefix}_as_linked_callee targetOff ymmInit zmmHiInit kInit).peakStackFn)\n\
              \x20\x20\x20\x20(({mod_prefix}_as_linked_callee targetOff ymmInit zmmHiInit kInit).calleeBytes)\n\
              \x20\x20\x20\x20(({mod_prefix}_as_linked_callee targetOff ymmInit zmmHiInit kInit).contract) :=\n\
-             \x20\x20caller_to_callee_contract_resource_sound \"{raw_linked_blake3}\" {arity} targetOff\n\
+             \x20\x20caller_to_callee_inclusive_contract_resource_sound \"{raw_linked_blake3}\" {arity} targetOff\n\
              \x20\x20\x20\x20{mod_prefix}Prog ({mod_prefix}LinkedCallees ymmInit zmmHiInit kInit) {mod_prefix}CallerChunks {mod_prefix}LinkedImageChunks {mod_prefix}EntryPre\n\
-             \x20\x20\x20\x20{mod_prefix}_arity_ok ({mod_prefix}_linked_validated ymmInit zmmHiInit kInit) ({mod_prefix}_prog_safe ymmInit zmmHiInit kInit) ({mod_prefix}_callees_frame_preserving ymmInit zmmHiInit kInit)\n\n"
+             \x20\x20\x20\x20{mod_prefix}_arity_ok ({mod_prefix}_linked_validated ymmInit zmmHiInit kInit) ({mod_prefix}_prog_safe ymmInit zmmHiInit kInit) ({mod_prefix}_callees_frame_preserving ymmInit zmmHiInit kInit) ({mod_prefix}_callees_resource_sound ymmInit zmmHiInit kInit)\n\n"
         ));
     }
 
@@ -4263,7 +4273,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
         assert!(lean.contains("#print axioms NoblePccLinked_0123456789abcdef_inclusive_resource_sound"));
         assert!(!lean.contains("leafZeroPeakStack"));
         assert!(lean.contains("checkProgSafe_sound"));
-        assert!(lean.contains("caller_to_callee_contract"));
+        assert!(lean.contains("caller_to_callee_inclusive_contract"));
         assert!(lean.contains("StackMemDisjoint"));
         assert!(lean.contains("stepBound"));
         assert!(!lean.contains("import Lean"));
@@ -4486,7 +4496,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
         .expect("render depth3 inclusive");
         assert!(lean_lifted_inc.contains("theorem TestDepth3Inc_inclusive_resource_sound"));
         assert!(lean_lifted_inc.contains("theorem TestDepth3Inc_lifted_resource_sound"));
-        assert!(lean_lifted_inc.contains("caller_to_callee_contract_resource_sound"));
+        assert!(lean_lifted_inc.contains("caller_to_callee_inclusive_contract_resource_sound"));
         assert!(lean_lifted_inc.contains("#print axioms TestDepth3Inc_inclusive_resource_sound"));
         assert!(lean_lifted_inc.contains("#print axioms TestDepth3Inc_entry_pre_nonvacuous"));
         assert!(lean_lifted_inc.contains("#print axioms TestDepth3Inc_lifted_frame_preserving"));

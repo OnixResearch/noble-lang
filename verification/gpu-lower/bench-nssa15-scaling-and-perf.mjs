@@ -39,7 +39,7 @@ const RECEIPT_PATH = path.join(RECEIPTS_DIR, 'nssa15-scaling-perf-receipt.json')
 
 const KERNELS_DIR = path.join(REPO_ROOT, 'kernels', 'nssa1');
 const PINNED_CALL_LINK_SEMANTICS_BLAKE3 =
-  '383eb4007143023a1098b98dc96569ea3dde4238f37d9cf3c19ae1a1fb64f1b8';
+  '05f02cd7e01914224ee9d6925172cfeb38202f4c2a730951c73de52b95dee494';
 
 function resolveCargoReleaseBin(envVar, binName) {
   const candidates = [

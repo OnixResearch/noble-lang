@@ -77,7 +77,7 @@ pub const PCC_STORE_WORLD_SEMANTICS_DOMAIN: &str = "noble-pcc-store-world-semant
 /// `E_PCC_SEMANTICS_PIN_MISMATCH` unless `--allow-unpinned-semantics` is explicitly passed (which
 /// marks `trust_model = "unpinned-dev"`).
 pub const PINNED_STORE_WORLD_SEMANTICS_BLAKE3: &str =
-    "45dc225ce7ef050469ecaa8ed0814a5b808805de74e31b1bd2e5173ca9f3d098";
+    "33d46405f34be1c0a5cfb7a56afeb7d3ecc870ae6e4c19d4bf7cf6032ab6cda6";
 
 /// Schema tag for the base `.olean` cache sidecar manifest written by `ensure_store_world_oleans`.
 pub const STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA: &str = "noble-pcc-storeworld-base-oleans/v1";
@@ -1125,34 +1125,34 @@ fn render_store_world_pcc_lean_module_inner(
         match c.name.as_str() {
             "fnv1a_hash_u8" => {
                 out.push_str(&format!(
-                    "  {{ targetOff := {},\n    contract := fnv1aHashU8Contract (fnHash := \"{}\"),\n    calleeBytes := X86_64Fnv1aSem.fnv1aHashU8Bytes,\n    execFn := execFnv1aCallee,\n    sound := fnv1a_hash_u8_callee_sound (fnHash := \"{}\") }}{comma}\n",
+                    "  {{ targetOff := {},\n    contract := fnv1aHashU8Contract (fnHash := \"{}\"),\n    calleeBytes := X86_64Fnv1aSem.fnv1aHashU8Bytes,\n    execFn := execFnv1aCallee,\n    peakStackFn := execFnv1aPeakStack,\n    sound := fnv1a_hash_u8_callee_sound (fnHash := \"{}\") }}{comma}\n",
                     c.target_offset, c.raw_text_blake3, c.raw_text_blake3
                 ));
                 frame_proofs.push(format!("fnv1a_frame_preserving \"{}\"", c.raw_text_blake3));
                 resource_proofs.push(format!(
-                    "⟨_, fnv1a_hash_u8_resource_sound \"{}\"⟩",
+                    "fnv1a_hash_u8_resource_sound \"{}\"",
                     c.raw_text_blake3
                 ));
             }
             "bytes_eq_avx512" => {
                 out.push_str(&format!(
-                    "  {{ targetOff := {},\n    contract := bytesEqAvx512Contract (fnHash := \"{}\"),\n    calleeBytes := X86_64MemEqSem.bytesEqAvx512Bytes,\n    execFn := execBytesEqCalleeWithVec ymmInit zmmHiInit kInit,\n    sound := bytes_eq_avx512_callee_sound_any_vec \"{}\" ymmInit zmmHiInit kInit }}{comma}\n",
+                    "  {{ targetOff := {},\n    contract := bytesEqAvx512Contract (fnHash := \"{}\"),\n    calleeBytes := X86_64MemEqSem.bytesEqAvx512Bytes,\n    execFn := execBytesEqCalleeWithVec ymmInit zmmHiInit kInit,\n    peakStackFn := execBytesEqPeakStackWithVec ymmInit zmmHiInit kInit,\n    sound := bytes_eq_avx512_callee_sound_any_vec \"{}\" ymmInit zmmHiInit kInit }}{comma}\n",
                     c.target_offset, c.raw_text_blake3, c.raw_text_blake3
                 ));
                 frame_proofs.push(format!("bytesEq_frame_preserving \"{}\"", c.raw_text_blake3));
                 resource_proofs.push(format!(
-                    "⟨_, bytes_eq_avx512_resource_sound_any_vec \"{}\" ymmInit zmmHiInit kInit⟩",
+                    "bytes_eq_avx512_resource_sound_any_vec \"{}\" ymmInit zmmHiInit kInit",
                     c.raw_text_blake3
                 ));
             }
             "rfc1071_cksum_u8" => {
                 out.push_str(&format!(
-                    "  {{ targetOff := {},\n    contract := rfc1071CksumU8Contract (fnHash := \"{}\"),\n    calleeBytes := X86_64CksumSem.rfc1071CksumBytes,\n    execFn := execCksumCallee,\n    sound := rfc1071_cksum_u8_callee_sound (fnHash := \"{}\") }}{comma}\n",
+                    "  {{ targetOff := {},\n    contract := rfc1071CksumU8Contract (fnHash := \"{}\"),\n    calleeBytes := X86_64CksumSem.rfc1071CksumBytes,\n    execFn := execCksumCallee,\n    peakStackFn := execCksumPeakStack,\n    sound := rfc1071_cksum_u8_callee_sound (fnHash := \"{}\") }}{comma}\n",
                     c.target_offset, c.raw_text_blake3, c.raw_text_blake3
                 ));
                 frame_proofs.push(format!("rfc1071_frame_preserving \"{}\"", c.raw_text_blake3));
                 resource_proofs.push(format!(
-                    "⟨_, rfc1071_cksum_u8_resource_sound \"{}\"⟩",
+                    "rfc1071_cksum_u8_resource_sound \"{}\"",
                     c.raw_text_blake3
                 ));
             }
@@ -1260,6 +1260,7 @@ fn render_store_world_pcc_lean_module_inner(
          \x20\x20(init : MemAbiInitState)\n\
          \x20\x20(writable : List MemRange)\n\
          \x20\x20(stackLimit : Nat)\n\
+         \x20\x20(stackMem0 : Mem)\n\
          \x20\x20(halign : init.rsp0.toNat % 16 = 8)\n\
          \x20\x20(hstack : {static_stack} ≤ stackLimit)\n\
          \x20\x20(hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
@@ -1269,7 +1270,7 @@ fn render_store_world_pcc_lean_module_inner(
          \x20\x20∀ (havoc : Nat → CallerSavedHavoc),\n\
          \x20\x20\x20\x20∃ (steps : Nat) (post : CallLinkState),\n\
          \x20\x20\x20\x20\x20\x20ExecStoreWorldLinked swLinkedImageChunks.flatten (swLinkedCallees ymmInit zmmHiInit kInit) havoc steps\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit) post ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit stackMem0) post ∧\n\
          \x20\x20\x20\x20\x20\x20steps ≤ swStepBound {prog_ident} linkTable init ∧\n\
          \x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
          \x20\x20\x20\x20\x20\x20post.rax = spec.1 ∧\n\
@@ -1285,7 +1286,7 @@ fn render_store_world_pcc_lean_module_inner(
          \x20\x20have hsafe := checkStoreWorldSafe_sound {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) {entry_pre_ident}\n\
          \x20\x20\x20\x20(sw_check_safe ymmInit zmmHiInit kInit) init writable hpre\n\
          \x20\x20have hres := validateStoreWorldLinked_sound {prog_ident} (swLinkedCallees ymmInit zmmHiInit kInit) swCallerChunks swLinkedImageChunks\n\
-         \x20\x20\x20\x20(sw_validate_linked ymmInit zmmHiInit kInit) (sw_callees_frame_preserving ymmInit zmmHiInit kInit) init writable stackLimit halign hstack' hdisj hsafe\n\
+         \x20\x20\x20\x20(sw_validate_linked ymmInit zmmHiInit kInit) (sw_callees_frame_preserving ymmInit zmmHiInit kInit) init writable stackLimit stackMem0 halign hstack' hdisj hsafe\n\
          \x20\x20dsimp only at hres\n\
          \x20\x20rw [sw_static_stack_bound ymmInit zmmHiInit kInit] at hres\n\
          \x20\x20exact hres\n\n"
@@ -1293,11 +1294,11 @@ fn render_store_world_pcc_lean_module_inner(
 
     // 5B. Callee resource-soundness discharge + companion inclusive resource-soundness theorem
     //     (`validateStoreWorldLinked_inclusive_sound`, bounding `totalSteps ≤ swInclusiveStepBound`,
-    //     unit: modeled x86_64 machine instructions / abstract steps — NOT OoO CPU cycles!)
+    //     with concrete non-vacuous `lc.peakStackFn`, unit: modeled x86_64 machine instructions!)
     out.push_str(
         "theorem sw_callees_resource_sound\n\
          \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
-         \x20\x20∀ lc ∈ swLinkedCallees ymmInit zmmHiInit kInit, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract := by\n",
+         \x20\x20∀ lc ∈ swLinkedCallees ymmInit zmmHiInit kInit, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract := by\n",
     );
     if resource_proofs.is_empty() {
         out.push_str("  intro lc hlc\n  cases hlc\n\n");
@@ -1325,6 +1326,7 @@ fn render_store_world_pcc_lean_module_inner(
          \x20\x20(init : MemAbiInitState)\n\
          \x20\x20(writable : List MemRange)\n\
          \x20\x20(stackLimit : Nat)\n\
+         \x20\x20(stackMem0 : Mem)\n\
          \x20\x20(halign : init.rsp0.toNat % 16 = 8)\n\
          \x20\x20(hstack : {static_stack} ≤ stackLimit)\n\
          \x20\x20(hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
@@ -1334,7 +1336,7 @@ fn render_store_world_pcc_lean_module_inner(
          \x20\x20∀ (havoc : Nat → CallerSavedHavoc),\n\
          \x20\x20\x20\x20∃ (steps totalSteps : Nat) (post : CallLinkState),\n\
          \x20\x20\x20\x20\x20\x20ExecStoreWorldLinkedWithRes swLinkedImageChunks.flatten (swLinkedCallees ymmInit zmmHiInit kInit) havoc steps totalSteps\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit) post ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit stackMem0) post ∧\n\
          \x20\x20\x20\x20\x20\x20steps ≤ swStepBound {prog_ident} linkTable init ∧\n\
          \x20\x20\x20\x20\x20\x20totalSteps ≤ swInclusiveStepBound {prog_ident} linkTable init ∧\n\
          \x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
@@ -1351,7 +1353,7 @@ fn render_store_world_pcc_lean_module_inner(
          \x20\x20have hsafe := checkStoreWorldSafe_sound {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) {entry_pre_ident}\n\
          \x20\x20\x20\x20(sw_check_safe ymmInit zmmHiInit kInit) init writable hpre\n\
          \x20\x20have hres := validateStoreWorldLinked_inclusive_sound {prog_ident} (swLinkedCallees ymmInit zmmHiInit kInit) swCallerChunks swLinkedImageChunks\n\
-         \x20\x20\x20\x20(sw_validate_linked ymmInit zmmHiInit kInit) (sw_callees_frame_preserving ymmInit zmmHiInit kInit) (sw_callees_resource_sound ymmInit zmmHiInit kInit) init writable stackLimit halign hstack' hdisj hsafe\n\
+         \x20\x20\x20\x20(sw_validate_linked ymmInit zmmHiInit kInit) (sw_callees_frame_preserving ymmInit zmmHiInit kInit) (sw_callees_resource_sound ymmInit zmmHiInit kInit) init writable stackLimit stackMem0 halign hstack' hdisj hsafe\n\
          \x20\x20dsimp only at hres\n\
          \x20\x20rw [sw_static_stack_bound ymmInit zmmHiInit kInit] at hres\n\
          \x20\x20exact hres\n\n"
