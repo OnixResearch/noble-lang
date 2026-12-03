@@ -483,6 +483,7 @@ struct ResolvedSymbol {
 struct DynamicInfo {
     dt_symtab: Option<u64>,
     dt_strtab: Option<u64>,
+    dt_syment: Option<u64>,
     dt_rela: Option<u64>,
     dt_relasz: Option<u64>,
     dt_relaent: Option<u64>,
@@ -883,6 +884,7 @@ fn scan_dynamic_entries(dyn_bytes: &[u8], info: &mut DynamicInfo) -> Result<(), 
         ));
     }
     let count = dyn_bytes.len() / ELF64_DYN_SIZE;
+    let mut saw_dt_null = false;
     for i in 0..count {
         let base = i * ELF64_DYN_SIZE;
         let d_tag = read_i64_le(dyn_bytes, base).ok_or_else(|| {
@@ -892,6 +894,7 @@ fn scan_dynamic_entries(dyn_bytes: &[u8], info: &mut DynamicInfo) -> Result<(), 
             PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "truncated Elf64_Dyn.d_val")
         })?;
         if d_tag == DT_NULL {
+            saw_dt_null = true;
             break;
         }
         match d_tag {
@@ -967,13 +970,16 @@ fn scan_dynamic_entries(dyn_bytes: &[u8], info: &mut DynamicInfo) -> Result<(), 
             }
             DT_SYMTAB => info.dt_symtab = Some(d_val),
             DT_STRTAB => info.dt_strtab = Some(d_val),
-            DT_SYMENT if d_val != ELF64_SYM_SIZE as u64 => {
-                return Err(PccElfError::new(
-                    "E_PCC_ELF_BAD_SYM_STRIDE",
-                    format!(
-                        "ELF dynamic table sets noncanonical DT_SYMENT={d_val} (expected exact ABI size {ELF64_SYM_SIZE})"
-                    ),
-                ));
+            DT_SYMENT => {
+                if d_val != ELF64_SYM_SIZE as u64 {
+                    return Err(PccElfError::new(
+                        "E_PCC_ELF_BAD_SYM_STRIDE",
+                        format!(
+                            "ELF dynamic table sets noncanonical DT_SYMENT={d_val} (expected exact ABI size {ELF64_SYM_SIZE})"
+                        ),
+                    ));
+                }
+                info.dt_syment = Some(d_val);
             }
             DT_RELA => info.dt_rela = Some(d_val),
             DT_RELASZ => info.dt_relasz = Some(d_val),
@@ -1006,6 +1012,23 @@ fn scan_dynamic_entries(dyn_bytes: &[u8], info: &mut DynamicInfo) -> Result<(), 
             DT_PLTREL => info.dt_pltrel = Some(d_val),
             _ => {}
         }
+    }
+    if !saw_dt_null {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_DYNAMIC_UNTERMINATED",
+            format!(
+                "ELF dynamic table ({} bytes, {count} entries) exhausted without explicit DT_NULL (0) terminator",
+                dyn_bytes.len()
+            ),
+        ));
+    }
+    if info.dt_symtab.is_some() && info.dt_syment.is_none() {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_MISSING_DT_SYMENT",
+            format!(
+                "ELF dynamic table specifies DT_SYMTAB without required DT_SYMENT (expected {ELF64_SYM_SIZE})"
+            ),
+        ));
     }
     Ok(())
 }
@@ -1731,6 +1754,22 @@ fn extract_loader_view_symbol_text(
             "PT_DYNAMIC is missing required DT_SYMTAB entry",
         )
     })?;
+    let dt_syment = dyn_info.dt_syment.ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_ELF_MISSING_DT_SYMENT",
+            format!(
+                "PT_DYNAMIC specifies DT_SYMTAB (0x{dt_symtab:x}) without required DT_SYMENT (expected {ELF64_SYM_SIZE})"
+            ),
+        )
+    })?;
+    if dt_syment != ELF64_SYM_SIZE as u64 {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_SYM_STRIDE",
+            format!(
+                "PT_DYNAMIC sets noncanonical DT_SYMENT={dt_syment} (expected exact ABI size {ELF64_SYM_SIZE})"
+            ),
+        ));
+    }
     let dt_strtab = dyn_info.dt_strtab.ok_or_else(|| {
         PccElfError::new(
             "E_PCC_LOADER_VIEW_MISMATCH",
@@ -5928,6 +5967,9 @@ mod tests {
         split_dt_symtab: bool,
         split_dt_strtab: bool,
         omit_dt_symtab: bool,
+        omit_dt_syment: bool,
+        dt_syment_override: Option<u64>,
+        omit_dt_null: bool,
         overlapping_pt_load: bool,
         multiple_exec_segments: bool,
         exec_gnu_stack: bool,
@@ -5973,6 +6015,9 @@ mod tests {
                 split_dt_symtab: false,
                 split_dt_strtab: false,
                 omit_dt_symtab: false,
+                omit_dt_syment: false,
+                dt_syment_override: None,
+                omit_dt_null: false,
                 overlapping_pt_load: false,
                 multiple_exec_segments: false,
                 exec_gnu_stack: false,
@@ -6138,6 +6183,12 @@ mod tests {
             };
             dyn_entries.push((DT_SYMTAB, symtab_dt));
         }
+        if !opts.omit_dt_syment {
+            dyn_entries.push((
+                DT_SYMENT,
+                opts.dt_syment_override.unwrap_or(ELF64_SYM_SIZE as u64),
+            ));
+        }
         let strtab_dt = if opts.split_dt_strtab {
             (dynstr_off as u64) + 1
         } else {
@@ -6195,7 +6246,9 @@ mod tests {
         } else {
             None
         };
-        dyn_entries.push((DT_NULL, 0));
+        if !opts.omit_dt_null {
+            dyn_entries.push((DT_NULL, 0));
+        }
         let dyn_byte_len = dyn_entries.len() * ELF64_DYN_SIZE;
         elf.resize(dynamic_off + dyn_byte_len, 0);
 
@@ -8231,6 +8284,114 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 .code,
                 "E_PCC_ELF_BAD_SYM_STRIDE",
                 "expected E_PCC_ELF_BAD_SYM_STRIDE for .symtab sh_entsize={bad_entsize}"
+            );
+        }
+    }
+
+    #[test]
+    fn r21_pt_dynamic_requires_dt_null_terminator_and_mandatory_dt_syment() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+
+        // 0. Valid baseline with DT_SYMTAB + DT_SYMENT(24) + DT_STRTAB + DT_NULL succeeds.
+        let valid_elf = build_synthetic_elf64_dyn("sum_ab", &code, &SyntheticDynOpts::default());
+        assert_eq!(
+            extract_elf_symbol_text(&valid_elf, "sum_ab")
+                .expect("valid ET_DYN with DT_SYMENT=24 and DT_NULL must succeed")
+                .bytes,
+            code
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &valid_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect("valid loader-view ET_DYN with DT_SYMENT=24 and DT_NULL must succeed")
+            .bytes,
+            code
+        );
+
+        // 1. R20 P1 #5: PT_DYNAMIC exhausting without explicit DT_NULL (0) terminator MUST fail
+        //    closed with `E_PCC_ELF_DYNAMIC_UNTERMINATED`!
+        let unterminated_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                omit_dt_null: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&unterminated_elf, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_DYNAMIC_UNTERMINATED"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &unterminated_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_DYNAMIC_UNTERMINATED"
+        );
+
+        // 2. R18 residual: PT_DYNAMIC with DT_SYMTAB + DT_STRTAB + DT_NULL but missing DT_SYMENT
+        //    MUST fail closed with `E_PCC_ELF_MISSING_DT_SYMENT`!
+        let missing_syment_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                omit_dt_syment: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&missing_syment_elf, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_MISSING_DT_SYMENT"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &missing_syment_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_MISSING_DT_SYMENT"
+        );
+
+        // 3. Noncanonical DT_SYMENT (0, 16, 32) continues to fail closed with `E_PCC_ELF_BAD_SYM_STRIDE`.
+        for bad_syment in [0u64, 16u64, 32u64] {
+            let bad_syment_elf = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    dt_syment_override: Some(bad_syment),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&bad_syment_elf, "sum_ab")
+                    .unwrap_err()
+                    .code,
+                "E_PCC_ELF_BAD_SYM_STRIDE",
+                "expected E_PCC_ELF_BAD_SYM_STRIDE for DT_SYMENT={bad_syment}"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &bad_syment_elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                "E_PCC_ELF_BAD_SYM_STRIDE",
+                "expected E_PCC_ELF_BAD_SYM_STRIDE for DT_SYMENT={bad_syment}"
             );
         }
     }
