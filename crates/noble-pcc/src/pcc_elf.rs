@@ -115,7 +115,7 @@ const EM_X86_64: u16 = 62;
 const ELF64_EHDR_SIZE: usize = 64;
 const ELF64_PHDR_MIN_SIZE: usize = 56;
 const ELF64_SHDR_MIN_SIZE: usize = 64;
-const ELF64_SYM_MIN_SIZE: usize = 24;
+const ELF64_SYM_SIZE: usize = 24;
 const ELF64_RELA_SIZE: usize = 24;
 const ELF64_REL_SIZE: usize = 16;
 const ELF64_DYN_SIZE: usize = 16;
@@ -157,6 +157,7 @@ const DT_SYMTAB: i64 = 6;
 const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
 const DT_RELAENT: i64 = 9;
+const DT_SYMENT: i64 = 11;
 const DT_INIT: i64 = 12;
 const DT_FINI: i64 = 13;
 const DT_REL: i64 = 17;
@@ -181,6 +182,9 @@ const R_X86_64_64: u32 = 1;
 const R_X86_64_PC32: u32 = 2;
 const R_X86_64_GOT32: u32 = 3;
 const R_X86_64_PLT32: u32 = 4;
+/// Forbidden relocation with symbol-size-dependent write width (rejected fail-closed with
+/// `E_PCC_ELF_UNSUPPORTED_RELOCATION`).
+#[cfg(test)]
 const R_X86_64_COPY: u32 = 5;
 const R_X86_64_GLOB_DAT: u32 = 6;
 const R_X86_64_JUMP_SLOT: u32 = 7;
@@ -963,6 +967,14 @@ fn scan_dynamic_entries(dyn_bytes: &[u8], info: &mut DynamicInfo) -> Result<(), 
             }
             DT_SYMTAB => info.dt_symtab = Some(d_val),
             DT_STRTAB => info.dt_strtab = Some(d_val),
+            DT_SYMENT if d_val != ELF64_SYM_SIZE as u64 => {
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_BAD_SYM_STRIDE",
+                    format!(
+                        "ELF dynamic table sets noncanonical DT_SYMENT={d_val} (expected exact ABI size {ELF64_SYM_SIZE})"
+                    ),
+                ));
+            }
             DT_RELA => info.dt_rela = Some(d_val),
             DT_RELASZ => info.dt_relasz = Some(d_val),
             DT_RELAENT => {
@@ -998,6 +1010,32 @@ fn scan_dynamic_entries(dyn_bytes: &[u8], info: &mut DynamicInfo) -> Result<(), 
     Ok(())
 }
 
+fn validate_symtab_stride(
+    symtab: &Elf64ShdrFull<'_>,
+    table_label: &str,
+) -> Result<usize, PccElfError> {
+    let entsize = usize::try_from(symtab.sh_entsize).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_SYM_STRIDE",
+            format!(
+                "{table_label} sh_entsize ({}) overflows usize (required exact ABI stride={ELF64_SYM_SIZE})",
+                symtab.sh_entsize
+            ),
+        )
+    })?;
+    if entsize != ELF64_SYM_SIZE || !symtab.data.len().is_multiple_of(ELF64_SYM_SIZE) {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_SYM_STRIDE",
+            format!(
+                "invalid {table_label} geometry (size={}, sh_entsize={}, required exact ABI stride={ELF64_SYM_SIZE})",
+                symtab.data.len(),
+                symtab.sh_entsize
+            ),
+        ));
+    }
+    Ok(ELF64_SYM_SIZE)
+}
+
 fn find_symbol_in_table(
     elf: &Elf64Parsed<'_>,
     symtab: &Elf64ShdrFull<'_>,
@@ -1026,22 +1064,7 @@ fn find_symbol_in_table(
         .iter()
         .find(|s| s.sh_type == SHT_SYMTAB_SHNDX && s.sh_link as usize == symtab.index);
 
-    let entsize = if symtab.sh_entsize == 0 {
-        ELF64_SYM_MIN_SIZE
-    } else {
-        usize::try_from(symtab.sh_entsize).map_err(|_| {
-            PccElfError::new("E_PCC_SYMTAB_INVALID", "symtab sh_entsize overflows usize")
-        })?
-    };
-    if entsize != ELF64_SYM_MIN_SIZE || !symtab.data.len().is_multiple_of(entsize) {
-        return Err(PccElfError::new(
-            "E_PCC_SYMTAB_INVALID",
-            format!(
-                "invalid {table_label} geometry (size={}, entsize={entsize}, expected exact ABI size={ELF64_SYM_MIN_SIZE})",
-                symtab.data.len()
-            ),
-        ));
-    }
+    let entsize = validate_symtab_stride(symtab, table_label)?;
 
     let sym_count = symtab.data.len() / entsize;
     let mut name_hits = 0usize;
@@ -1170,58 +1193,62 @@ fn vaddr_range_to_file_slice<'a>(
     None
 }
 
-fn reloc_overlaps_fn(
+/// Maps every allowlisted x86_64 relocation type to its exact System V ABI write width in bytes.
+///
+/// `R_X86_64_COPY` (5) is deliberately excluded because its write width depends on symbol size
+/// and is unnecessary in PCC binaries; all non-allowlisted types return `None` and fail closed
+/// with `E_PCC_ELF_UNSUPPORTED_RELOCATION`.
+fn reloc_write_width_bytes(r_type: u32) -> Option<u64> {
+    match r_type {
+        R_X86_64_NONE => Some(0),
+        R_X86_64_64
+        | R_X86_64_GLOB_DAT
+        | R_X86_64_JUMP_SLOT
+        | R_X86_64_RELATIVE
+        | R_X86_64_PC64 => Some(8),
+        R_X86_64_PC32
+        | R_X86_64_GOT32
+        | R_X86_64_PLT32
+        | R_X86_64_GOTPCREL
+        | R_X86_64_32
+        | R_X86_64_32S
+        | R_X86_64_GOTPCRELX
+        | R_X86_64_REX_GOTPCRELX => Some(4),
+        _ => None,
+    }
+}
+
+fn reloc_write_interval_overlaps_fn(
     r_offset: u64,
+    r_end: u64,
+    write_width: u64,
     fn_start: u64,
     fn_end: u64,
-    text_sec_start: u64,
-    text_sec_end: u64,
 ) -> bool {
-    if r_offset >= fn_start && r_offset < fn_end {
-        return true;
-    }
-    // Also reject a relocation starting slightly before `fn_start` inside `.text` whose
-    // 8-byte write window spills into `[fn_start, fn_end)`.
-    r_offset >= text_sec_start
-        && r_offset < text_sec_end
-        && r_offset < fn_start
-        && r_offset.saturating_add(8) > fn_start
+    write_width > 0 && r_offset < fn_end && r_end > fn_start
 }
 
 fn classify_x86_64_reloc_type(
     r_type: u32,
     r_offset: u64,
     label: &str,
-) -> Result<(), PccElfError> {
-    match r_type {
-        R_X86_64_IRELATIVE => Err(PccElfError::new(
+) -> Result<u64, PccElfError> {
+    if r_type == R_X86_64_IRELATIVE {
+        return Err(PccElfError::new(
             "E_PCC_ELF_RESOLVER_RELOCATION",
             format!(
                 "relocation in `{label}` at r_offset=0x{r_offset:x} uses forbidden resolver-bearing R_X86_64_IRELATIVE ({R_X86_64_IRELATIVE})"
             ),
-        )),
-        R_X86_64_NONE
-        | R_X86_64_64
-        | R_X86_64_PC32
-        | R_X86_64_GOT32
-        | R_X86_64_PLT32
-        | R_X86_64_COPY
-        | R_X86_64_GLOB_DAT
-        | R_X86_64_JUMP_SLOT
-        | R_X86_64_RELATIVE
-        | R_X86_64_GOTPCREL
-        | R_X86_64_32
-        | R_X86_64_32S
-        | R_X86_64_PC64
-        | R_X86_64_GOTPCRELX
-        | R_X86_64_REX_GOTPCRELX => Ok(()),
-        other => Err(PccElfError::new(
+        ));
+    }
+    reloc_write_width_bytes(r_type).ok_or_else(|| {
+        PccElfError::new(
             "E_PCC_ELF_UNSUPPORTED_RELOCATION",
             format!(
-                "relocation in `{label}` at r_offset=0x{r_offset:x} uses unsupported/non-allowlisted x86_64 relocation type {other}"
+                "relocation in `{label}` at r_offset=0x{r_offset:x} uses unsupported/non-allowlisted x86_64 relocation type {r_type}"
             ),
-        )),
-    }
+        )
+    })
 }
 
 fn scan_symbol_table_for_ifunc(
@@ -1229,22 +1256,7 @@ fn scan_symbol_table_for_ifunc(
     symtab: &Elf64ShdrFull<'_>,
     table_label: &str,
 ) -> Result<(), PccElfError> {
-    let entsize = if symtab.sh_entsize == 0 {
-        ELF64_SYM_MIN_SIZE
-    } else {
-        usize::try_from(symtab.sh_entsize).map_err(|_| {
-            PccElfError::new("E_PCC_SYMTAB_INVALID", "symtab sh_entsize overflows usize")
-        })?
-    };
-    if entsize != ELF64_SYM_MIN_SIZE || !symtab.data.len().is_multiple_of(entsize) {
-        return Err(PccElfError::new(
-            "E_PCC_SYMTAB_INVALID",
-            format!(
-                "invalid {table_label} geometry (size={}, entsize={entsize}, expected exact ABI size={ELF64_SYM_MIN_SIZE})",
-                symtab.data.len()
-            ),
-        ));
-    }
+    let entsize = validate_symtab_stride(symtab, table_label)?;
     let strtab = elf
         .sections
         .get(symtab.sh_link as usize)
@@ -1293,22 +1305,8 @@ fn validate_reloc_referenced_symbol(
             ),
         )
     })?;
-    let st_entsize = if st.sh_entsize == 0 {
-        ELF64_SYM_MIN_SIZE
-    } else {
-        usize::try_from(st.sh_entsize).unwrap_or(0)
-    };
-    if st_entsize != ELF64_SYM_MIN_SIZE || !st.data.len().is_multiple_of(ELF64_SYM_MIN_SIZE) {
-        return Err(PccElfError::new(
-            "E_PCC_ELF_BAD_RELOC_SYMBOL",
-            format!(
-                "associated symbol table `{}` for `{label}` has invalid Elf64_Sym geometry (size={}, entsize={st_entsize})",
-                st.name,
-                st.data.len()
-            ),
-        ));
-    }
-    let sym_count = st.data.len() / ELF64_SYM_MIN_SIZE;
+    let st_entsize = validate_symtab_stride(st, st.name)?;
+    let sym_count = st.data.len() / st_entsize;
     let sym_idx = r_sym as usize;
     if sym_idx >= sym_count {
         return Err(PccElfError::new(
@@ -1319,7 +1317,7 @@ fn validate_reloc_referenced_symbol(
             ),
         ));
     }
-    let st_info = *st.data.get(sym_idx * ELF64_SYM_MIN_SIZE + 4).ok_or_else(|| {
+    let st_info = *st.data.get(sym_idx * st_entsize + 4).ok_or_else(|| {
         PccElfError::new(
             "E_PCC_ELF_BAD_RELOC_SYMBOL",
             format!("truncated Elf64_Sym[{r_sym}] in `{}`", st.name),
@@ -1343,7 +1341,7 @@ fn scan_reloc_table(
     entsize: usize,
     expected_entsize: usize,
     symtab: Option<&Elf64ShdrFull<'_>>,
-    fn_overlap: Option<(u64, u64, u64, u64)>,
+    fn_overlap: Option<(u64, u64)>,
     label: &str,
 ) -> Result<(), PccElfError> {
     if entsize != expected_entsize || !table_bytes.len().is_multiple_of(expected_entsize) {
@@ -1375,16 +1373,24 @@ fn scan_reloc_table(
         })?;
         let r_type = (r_info & 0xffff_ffff) as u32;
         let r_sym = (r_info >> 32) as u32;
-        classify_x86_64_reloc_type(r_type, r_offset, label)?;
+        let write_width = classify_x86_64_reloc_type(r_type, r_offset, label)?;
         if reloc_type_references_symbol(r_type) {
             validate_reloc_referenced_symbol(symtab, r_sym, r_type, r_offset, label)?;
         }
-        if let Some((fn_start, fn_end, text_sec_start, text_sec_end)) = fn_overlap {
-            if reloc_overlaps_fn(r_offset, fn_start, fn_end, text_sec_start, text_sec_end) {
+        let r_end = r_offset.checked_add(write_width).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_ELF_RELOC_OVERFLOW",
+                format!(
+                    "relocation in `{label}` at r_offset=0x{r_offset:x} (r_type={r_type}, width={write_width}) overflows 64-bit write interval"
+                ),
+            )
+        })?;
+        if let Some((fn_start, fn_end)) = fn_overlap {
+            if reloc_write_interval_overlaps_fn(r_offset, r_end, write_width, fn_start, fn_end) {
                 return Err(PccElfError::new(
                     "E_PCC_RELOC_IN_FUNC",
                     format!(
-                        "relocation in `{label}` targets r_offset=0x{r_offset:x} overlapping certified function range [0x{fn_start:x}, 0x{fn_end:x})"
+                        "relocation in `{label}` write interval [0x{r_offset:x}, 0x{r_end:x}) (r_type={r_type}, width={write_width}) overlaps certified function range [0x{fn_start:x}, 0x{fn_end:x})"
                     ),
                 ));
             }
@@ -2007,9 +2013,9 @@ fn extract_loader_view_symbol_text(
     }
 
     // 8. Scan ALL relocation sections (`SHT_RELA`, `SHT_REL`) and `PT_DYNAMIC` relocation tables.
-    let text_sec_start = sec.sh_addr;
-    let text_sec_end = sec.sh_addr.saturating_add(sec.sh_size);
-    let fn_overlap = Some((fn_start, fn_end, text_sec_start, text_sec_end));
+    //    Check exact ABI write-interval overlap `[r_offset, r_offset + width)` against
+    //    `[fn_start, fn_end)` independently of `.text` section boundaries.
+    let fn_overlap = Some((fn_start, fn_end));
 
     for rsec in &elf.sections {
         match rsec.sh_type {
@@ -2245,7 +2251,7 @@ fn extract_relocatable_symbol_text(
             ));
         }
         let fn_overlap = if rsec.sh_info as usize == sym.sec_idx {
-            Some((fn_start, fn_end, 0, sec.sh_size))
+            Some((fn_start, fn_end))
         } else {
             None
         };
@@ -5946,6 +5952,10 @@ mod tests {
         dt_relaent_override: Option<u64>,
         /// Optional raw bytes override for `.rela.dyn` (e.g., to test noncanonical 32-byte stride records).
         rela_raw_bytes_override: Option<Vec<u8>>,
+        /// Optional override for `.dynsym` `sh_entsize` (defaults to 24).
+        dynsym_sh_entsize_override: Option<u64>,
+        /// Optional override for `.symtab` `sh_entsize` (defaults to 24).
+        symtab_sh_entsize_override: Option<u64>,
     }
 
     impl Default for SyntheticDynOpts {
@@ -5980,6 +5990,8 @@ mod tests {
                 rela_sh_entsize_override: None,
                 dt_relaent_override: None,
                 rela_raw_bytes_override: None,
+                dynsym_sh_entsize_override: None,
+                symtab_sh_entsize_override: None,
             }
         }
     }
@@ -6337,7 +6349,7 @@ mod tests {
                 sh_link: 2,
                 sh_info: 1,
                 sh_addralign: 8,
-                sh_entsize: 24,
+                sh_entsize: opts.dynsym_sh_entsize_override.unwrap_or(24),
             },
             ShdrOwned {
                 sh_name: sh_dynstr_name,
@@ -6397,7 +6409,7 @@ mod tests {
                 sh_link: 7,
                 sh_info: 1,
                 sh_addralign: 8,
-                sh_entsize: 24,
+                sh_entsize: opts.symtab_sh_entsize_override.unwrap_or(24),
             },
             ShdrOwned {
                 sh_name: sh_strtab_name,
@@ -8005,5 +8017,221 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             .code,
             "E_PCC_ELF_BAD_RELOC_SYMBOL"
         );
+    }
+
+    #[test]
+    fn r19_p1_5_and_r18_p1_3_reloc_write_interval_copy_rejection_and_strict_sym_stride() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+        // Certified function sits at [0x1000, 0x1005) and `text_section_start == 0x1000`.
+        let fn_start: u64 = 0x1000;
+        let outside_vaddr: u64 = 0x2100;
+
+        // (a1) Relocation starting BEFORE `text_section_start` (`fn_start - 4 = 0x0ffc`) with an
+        //      8-byte `R_X86_64_RELATIVE` writes [0x0ffc, 0x1004), spilling 4 bytes into
+        //      [0x1000, 0x1005) -> MUST be rejected fail-closed with `E_PCC_RELOC_IN_FUNC`!
+        let spill_rela_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(fn_start - 4, u64::from(R_X86_64_RELATIVE))],
+                publish_dt_rela: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&spill_rela_elf, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_RELOC_IN_FUNC"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &spill_rela_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_RELOC_IN_FUNC"
+        );
+
+        // Also via loader-view `DT_JMPREL` (outside `.rela.dyn`)!
+        let spill_jmprel_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_jmprel_entries: vec![(
+                    fn_start - 4,
+                    (1u64 << 32) | u64::from(R_X86_64_JUMP_SLOT),
+                )],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &spill_jmprel_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_RELOC_IN_FUNC"
+        );
+
+        // (a2) 4-byte `R_X86_64_PC32` at `fn_start - 3` writes [0x0ffd, 0x1001) -> overlaps -> REJECT!
+        let spill_4b_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(
+                    fn_start - 3,
+                    (1u64 << 32) | u64::from(R_X86_64_PC32),
+                )],
+                publish_dt_rela: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &spill_4b_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_RELOC_IN_FUNC"
+        );
+
+        // (a3) 4-byte `R_X86_64_PC32` at `fn_start - 4` writes [0x0ffc, 0x1000) -> strictly disjoint!
+        let disjoint_4b_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(
+                    fn_start - 4,
+                    (1u64 << 32) | u64::from(R_X86_64_PC32),
+                )],
+                publish_dt_rela: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &disjoint_4b_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect("disjoint 4-byte reloc [fn_start-4, fn_start) must be accepted")
+            .bytes,
+            code
+        );
+
+        // (a4) Overflowing write interval (`r_offset = u64::MAX - 3` with 8-byte reloc) MUST fail
+        //      closed with `E_PCC_ELF_RELOC_OVERFLOW`!
+        let overflow_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(u64::MAX - 3, u64::from(R_X86_64_RELATIVE))],
+                publish_dt_rela: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &overflow_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_RELOC_OVERFLOW"
+        );
+
+        // (b) `R_X86_64_COPY` (5) MUST be rejected fail-closed with `E_PCC_ELF_UNSUPPORTED_RELOCATION`!
+        let copy_r_info = (1u64 << 32) | u64::from(R_X86_64_COPY);
+        let copy_rela_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(outside_vaddr, copy_r_info)],
+                publish_dt_rela: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&copy_rela_elf, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_UNSUPPORTED_RELOCATION"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &copy_rela_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_UNSUPPORTED_RELOCATION"
+        );
+
+        // (c) Symbol tables (`.dynsym` AND `.symtab`) declaring `sh_entsize == 0` or
+        //     `sh_entsize == 32` MUST be rejected fail-closed with `E_PCC_ELF_BAD_SYM_STRIDE`!
+        for bad_entsize in [0u64, 32u64] {
+            let bad_dynsym_elf = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    dynsym_sh_entsize_override: Some(bad_entsize),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&bad_dynsym_elf, "sum_ab")
+                    .unwrap_err()
+                    .code,
+                "E_PCC_ELF_BAD_SYM_STRIDE",
+                "expected E_PCC_ELF_BAD_SYM_STRIDE for .dynsym sh_entsize={bad_entsize}"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &bad_dynsym_elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                "E_PCC_ELF_BAD_SYM_STRIDE",
+                "expected E_PCC_ELF_BAD_SYM_STRIDE for .dynsym sh_entsize={bad_entsize}"
+            );
+
+            let bad_symtab_elf = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    symtab_sh_entsize_override: Some(bad_entsize),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&bad_symtab_elf, "sum_ab")
+                    .unwrap_err()
+                    .code,
+                "E_PCC_ELF_BAD_SYM_STRIDE",
+                "expected E_PCC_ELF_BAD_SYM_STRIDE for .symtab sh_entsize={bad_entsize}"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &bad_symtab_elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                "E_PCC_ELF_BAD_SYM_STRIDE",
+                "expected E_PCC_ELF_BAD_SYM_STRIDE for .symtab sh_entsize={bad_entsize}"
+            );
+        }
     }
 }

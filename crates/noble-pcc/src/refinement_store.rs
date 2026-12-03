@@ -253,32 +253,37 @@ pub const PINNED_LLVM21_OPT_SHA256: Option<&str> =
 pub const PINNED_ALIVE2_STORE_PREFIX: &str =
     "/nix/store/cmd2szycwm1v9y3fd5qb9xbyzzjcq18a-compiler-lab-alive2-llvm21-913e1556032ee70a9ebf147b5a0c7e10086b7490/";
 /// Compiled-in SHA-256 of the pinned Alive2 `alive-tv` release executable.
-/// `None` until populated from an installed pinned release binary; when `None`, any `alive-tv`
-/// run fails closed with `E_REFINEMENT_UNPINNED_PROVER` unless `allow_unpinned_prover: true` is
-/// explicitly opted in (which downgrades `prover_pinned = false`, `trust_model = "unpinned-dev"`).
+/// `None` until populated from an installed pinned release binary; when `None`:
+/// - `register-refinement` fails closed with `E_REFINEMENT_UNPINNED_PROVER` unless
+///   `allow_unpinned_prover: true` is explicitly opted in (which downgrades `prover_pinned = false`,
+///   `trust_model = "unpinned-dev"`), AND
+/// - default `run_resolve_pinned` / `resolve_and_check_call` fail closed with
+///   `E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED` (`verified: false`, `call_admitted: false`) unless
+///   an explicit consumer-trusted `TrustedRefinementStorePolicy` authenticates both the store
+///   snapshot and prover/opt SHA-256 pins.
 pub const PINNED_ALIVE2_BINARY_SHA256: Option<&str> = None;
 
 pub const E_REFINEMENT_UNPINNED_PROVER: &str = "E_REFINEMENT_UNPINNED_PROVER";
+pub const E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED: &str = "E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED";
 pub const E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE: &str = "E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE";
 pub const E_REFINEMENT_UNSUPPORTED_TARGET: &str = "E_REFINEMENT_UNSUPPORTED_TARGET";
 pub const TRUST_MODEL_PINNED_PROVER: &str = "pinned-prover";
 pub const TRUST_MODEL_UNPINNED_DEV: &str = "unpinned-dev";
 
-/// Explicit x86_64 target triples matching the `llvm_x86_64_ir` emitted by `.nssa` lowering.
-/// Any non-x86_64 triple (e.g. `aarch64-unknown-linux-gnu`, `wasm32-unknown-unknown`) is
-/// rejected fail-closed with `E_REFINEMENT_UNSUPPORTED_TARGET` BEFORE lowering or proving.
-pub const SUPPORTED_REFINEMENT_TARGET_TRIPLES: &[&str] = &[
-    "x86_64-unknown-linux-gnu",
-    "x86_64-pc-linux-gnu",
-    "x86_64-unknown-none-elf",
-];
+/// Exact target triple emitted by `.nssa` lowering (`ssa_surface` and `nssa_module` both emit
+/// `target triple = "x86_64-unknown-linux-gnu"`). Any other triple (including
+/// `x86_64-unknown-none-elf`, `x86_64-pc-linux-gnu`, `aarch64-unknown-linux-gnu`,
+/// `wasm32-unknown-unknown`) is rejected fail-closed with `E_REFINEMENT_UNSUPPORTED_TARGET`
+/// BEFORE lowering or proving so requested and proved target triples can NEVER diverge.
+pub const SUPPORTED_REFINEMENT_TARGET_TRIPLES: &[&str] = &[noble_ssa::ir::X86_64_TRIPLE];
 
 fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Validates that `target_triple` is in `SUPPORTED_REFINEMENT_TARGET_TRIPLES` (matching the
-/// emitted `llvm_x86_64_ir`), failing closed with `E_REFINEMENT_UNSUPPORTED_TARGET` otherwise.
+/// exact `target triple` emitted in `llvm_x86_64_ir`), failing closed with
+/// `E_REFINEMENT_UNSUPPORTED_TARGET` otherwise.
 pub fn validate_supported_refinement_target_triple(
     target_triple: &str,
 ) -> Result<(), RefinementError> {
@@ -288,7 +293,8 @@ pub fn validate_supported_refinement_target_triple(
     Err(RefinementError::new(
         E_REFINEMENT_UNSUPPORTED_TARGET,
         format!(
-            "unsupported refinement target triple `{target_triple}`: lowering emits x86_64 LLVM IR only (supported: {})",
+            "unsupported refinement target triple `{target_triple}`: lowering emits `{}` LLVM IR only (supported: {})",
+            noble_ssa::ir::X86_64_TRIPLE,
             SUPPORTED_REFINEMENT_TARGET_TRIPLES.join(", ")
         ),
     )
@@ -1171,6 +1177,7 @@ fn env_override_opt(key: &str) -> Option<String> {
 
 fn run_cmd_capture(bin: &str, args: &[&str]) -> Result<(i32, String, String), RefinementError> {
     let out = Command::new(bin)
+        .env_clear()
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1700,14 +1707,117 @@ pub fn run_register_refinement_with_options(
 // 2. `resolve-pinned`
 // ---------------------------------------------------------------------------
 
+/// Explicit consumer-trusted admission policy authenticating BOTH an external refinement store
+/// snapshot (`expected_store_blake3`) AND exact prover/optimizer binary SHA-256 pins
+/// (`pinned_prover_sha256`, `pinned_opt_sha256`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TrustedRefinementStorePolicy {
+    /// Expected full 64-hex BLAKE3 digest of the loaded `RefinementStore` snapshot.
+    pub expected_store_blake3: String,
+    /// Expected full 64-hex lowercase SHA-256 digest of the executed Alive2 (`alive-tv`) binary.
+    pub pinned_prover_sha256: String,
+    /// Expected full 64-hex lowercase SHA-256 digest of the executed LLVM `opt` binary.
+    pub pinned_opt_sha256: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ResolutionMode {
+enum PinPolicy<'a> {
+    /// Default compiled-in release pins (`PINNED_ALIVE2_BINARY_SHA256`, `PINNED_LLVM21_OPT_SHA256`).
+    /// Fails closed with `E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED` whenever either compiled-in pin
+    /// is `None`.
+    CompiledIn,
+    /// Explicit consumer-supplied pins validated alongside `expected_store_blake3`.
+    ConsumerTrusted {
+        pinned_prover_sha256: &'a str,
+        pinned_opt_sha256: &'a str,
+    },
+}
+
+struct ValidatedTrustedStorePolicy<'a> {
+    expected_store_blake3: String,
+    pins: PinPolicy<'a>,
+}
+
+fn validate_trusted_store_policy<'a>(
+    policy: &'a TrustedRefinementStorePolicy,
+) -> Result<ValidatedTrustedStorePolicy<'a>, RefinementError> {
+    let TrustedRefinementStorePolicy {
+        expected_store_blake3,
+        pinned_prover_sha256,
+        pinned_opt_sha256,
+    } = policy;
+
+    let norm_store = normalize_hex_hash(expected_store_blake3, "expected-store-blake3")?;
+    if norm_store.len() != 64 {
+        return Err(RefinementError::new(
+            "E_INVALID_HASH",
+            format!(
+                "TrustedRefinementStorePolicy.expected_store_blake3 `{expected_store_blake3}` must be a full 64-hex BLAKE3 digest"
+            ),
+        ));
+    }
+    if !is_valid_sha256_hex(pinned_prover_sha256) {
+        return Err(RefinementError::new(
+            E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED,
+            "TrustedRefinementStorePolicy.pinned_prover_sha256 must be a valid 64-hex lowercase SHA-256 digest",
+        )
+        .with_details(json!({
+            "tool_name": "alive-tv",
+            "verified": false,
+            "call_admitted": false,
+        })));
+    }
+    if !is_valid_sha256_hex(pinned_opt_sha256) {
+        return Err(RefinementError::new(
+            E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED,
+            "TrustedRefinementStorePolicy.pinned_opt_sha256 must be a valid 64-hex lowercase SHA-256 digest",
+        )
+        .with_details(json!({
+            "tool_name": "opt",
+            "verified": false,
+            "call_admitted": false,
+        })));
+    }
+    Ok(ValidatedTrustedStorePolicy {
+        expected_store_blake3: norm_store,
+        pins: PinPolicy::ConsumerTrusted {
+            pinned_prover_sha256: pinned_prover_sha256.as_str(),
+            pinned_opt_sha256: pinned_opt_sha256.as_str(),
+        },
+    })
+}
+
+fn verify_store_matches_expected_blake3(
+    store: &RefinementStore,
+    expected_store_blake3: &str,
+) -> Result<(), RefinementError> {
+    if store.store_blake3 != expected_store_blake3 {
+        return Err(RefinementError::new(
+            "E_STORE_TAMPERED",
+            format!(
+                "refinement store_blake3 {} != expected {}",
+                store.store_blake3, expected_store_blake3
+            ),
+        )
+        .with_details(json!({
+            "actual_store_blake3": store.store_blake3,
+            "expected_store_blake3": expected_store_blake3,
+            "verified": false,
+            "call_admitted": false,
+        })));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolutionMode<'a> {
     /// Production resolution / checked-call admission: strictly requires pinned release prover
     /// provenance (`prover_pinned == true`, `trust_model == "pinned-prover"`, valid 64-hex
-    /// compiled-in-pin-matching `prover_binary_sha256` & `opt_binary_sha256`, Nix-store-anchored
-    /// binary paths, and non-empty observed versions). Rejects diagnostic (`unpinned-dev`) and
-    /// legacy-unattested records fail-closed with `E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE`.
-    PinnedOnly,
+    /// pin-matching `prover_binary_sha256` & `opt_binary_sha256`, Nix-store-anchored binary paths,
+    /// and non-empty observed versions). Fails closed with `E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED`
+    /// if the effective prover/opt SHA-256 pin is `None`, and rejects diagnostic (`unpinned-dev`)
+    /// or legacy-unattested records fail-closed with `E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE`.
+    PinnedOnly(PinPolicy<'a>),
     /// Diagnostic-only inspection: permits reading diagnostic (`unpinned-dev`) or legacy records
     /// for debugging, NEVER sets `verified: true` and NEVER sets `call_admitted: true`.
     DiagnosticInspection,
@@ -1737,10 +1847,42 @@ fn reject_diagnostic_record(rec: &RefinementRecord, reason: &str) -> RefinementE
     }))
 }
 
+fn reject_prover_pin_not_configured(
+    rec: &RefinementRecord,
+    tool_name: &str,
+    reason: &str,
+) -> RefinementError {
+    RefinementError::new(
+        E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED,
+        format!(
+            "cannot admit refinement record for `{}`: {tool_name} release SHA-256 pin is not configured ({reason})",
+            rec.fn_name
+        ),
+    )
+    .with_details(json!({
+        "fn_name": rec.fn_name,
+        "tool_name": tool_name,
+        "target_ref_hash": rec.target_ref_hash,
+        "impl_fast_hash": rec.impl_fast_hash,
+        "prover_binary_path": rec.prover_binary_path,
+        "prover_binary_sha256": rec.prover_binary_sha256,
+        "opt_binary_path": rec.opt_binary_path,
+        "opt_binary_sha256": rec.opt_binary_sha256,
+        "reason": reason,
+        "verified": false,
+        "call_admitted": false,
+    }))
+}
+
 /// Strictly enforces pinned prover provenance for ordinary resolution and checked-call admission.
 /// Rejects diagnostic (`unpinned-dev` / `!prover_pinned`) and legacy-unattested records fail-closed
-/// with `E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE` (exhaustive destructuring, zero `..` wildcards).
-fn check_record_pinned_provenance(rec: &RefinementRecord) -> Result<(), RefinementError> {
+/// with `E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE`, and FAILS CLOSED with
+/// `E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED` whenever the effective `opt` or `alive-tv` SHA-256
+/// pin is `None` (exhaustive destructuring, zero `..` wildcards).
+fn check_record_pinned_provenance(
+    rec: &RefinementRecord,
+    pins: PinPolicy<'_>,
+) -> Result<(), RefinementError> {
     let RefinementRecord {
         fn_name: _,
         target_ref_hash: _,
@@ -1774,6 +1916,14 @@ fn check_record_pinned_provenance(rec: &RefinementRecord) -> Result<(), Refineme
         record_blake3: _,
     } = rec;
 
+    let (effective_prover_pin, effective_opt_pin) = match pins {
+        PinPolicy::CompiledIn => (PINNED_ALIVE2_BINARY_SHA256, PINNED_LLVM21_OPT_SHA256),
+        PinPolicy::ConsumerTrusted {
+            pinned_prover_sha256,
+            pinned_opt_sha256,
+        } => (Some(pinned_prover_sha256), Some(pinned_opt_sha256)),
+    };
+
     if !*prover_pinned {
         return Err(reject_diagnostic_record(
             rec,
@@ -1798,14 +1948,6 @@ fn check_record_pinned_provenance(rec: &RefinementRecord) -> Result<(), Refineme
             "record prover_binary_sha256 is not a valid 64-hex lowercase SHA-256 digest",
         ));
     }
-    if let Some(pinned_alive_sha) = PINNED_ALIVE2_BINARY_SHA256 {
-        if prover_sha != pinned_alive_sha {
-            return Err(reject_diagnostic_record(
-                rec,
-                "record prover_binary_sha256 does not match compiled-in PINNED_ALIVE2_BINARY_SHA256",
-            ));
-        }
-    }
     let Some(opt_sha) = opt_binary_sha256.as_deref() else {
         return Err(reject_diagnostic_record(
             rec,
@@ -1818,13 +1960,31 @@ fn check_record_pinned_provenance(rec: &RefinementRecord) -> Result<(), Refineme
             "record opt_binary_sha256 is not a valid 64-hex lowercase SHA-256 digest",
         ));
     }
-    if let Some(pinned_opt_sha) = PINNED_LLVM21_OPT_SHA256 {
-        if opt_sha != pinned_opt_sha {
-            return Err(reject_diagnostic_record(
-                rec,
-                "record opt_binary_sha256 does not match compiled-in PINNED_LLVM21_OPT_SHA256",
-            ));
-        }
+    let Some(pinned_opt_sha) = effective_opt_pin.filter(|s| is_valid_sha256_hex(s)) else {
+        return Err(reject_prover_pin_not_configured(
+            rec,
+            "opt",
+            "effective LLVM opt release SHA-256 pin is None (never skipping digest check)",
+        ));
+    };
+    if opt_sha != pinned_opt_sha {
+        return Err(reject_diagnostic_record(
+            rec,
+            "record opt_binary_sha256 does not match pinned opt SHA-256",
+        ));
+    }
+    let Some(pinned_alive_sha) = effective_prover_pin.filter(|s| is_valid_sha256_hex(s)) else {
+        return Err(reject_prover_pin_not_configured(
+            rec,
+            "alive-tv",
+            "effective Alive2 prover release SHA-256 pin is None (never skipping digest check; supply an authenticated TrustedRefinementStorePolicy or compile in PINNED_ALIVE2_BINARY_SHA256)",
+        ));
+    };
+    if prover_sha != pinned_alive_sha {
+        return Err(reject_diagnostic_record(
+            rec,
+            "record prover_binary_sha256 does not match pinned Alive2 prover SHA-256",
+        ));
     }
     let Some(prover_path) = prover_binary_path.as_deref() else {
         return Err(reject_diagnostic_record(
@@ -2045,7 +2205,7 @@ fn format_resolved_record_json(
     rec: &RefinementRecord,
     args: &ResolvePinnedArgs,
     explicit_pin: bool,
-    mode: ResolutionMode,
+    mode: ResolutionMode<'_>,
 ) -> Value {
     let rel_op = rec
         .proof_scope
@@ -2053,10 +2213,11 @@ fn format_resolved_record_json(
         .map(ProofScope::format_relation_op)
         .unwrap_or_else(|| "⊑".to_string());
     match mode {
-        ResolutionMode::PinnedOnly => json!({
+        ResolutionMode::PinnedOnly(pins) => json!({
             "status": "ok",
             "verified": true,
             "pinned": explicit_pin,
+            "store_authenticated": matches!(pins, PinPolicy::ConsumerTrusted { .. }),
             "diagnostic_only": false,
             "prover_pinned": rec.prover_pinned,
             "trust_model": rec.trust_model,
@@ -2104,19 +2265,33 @@ fn format_resolved_record_json(
 }
 
 /// Resolves a pinned verified implementation for `#H_ref` from an already-loaded, digest-verified
-/// in-memory `RefinementStore` snapshot (zero second disk read / zero TOCTOU!).
+/// in-memory `RefinementStore` snapshot (zero second disk read / zero TOCTOU!) using the
+/// supplied `PinPolicy`.
 fn resolve_pinned_in_store(
     store: &RefinementStore,
     args: &ResolvePinnedArgs,
+    pins: PinPolicy<'_>,
 ) -> Result<(Value, RefinementRecord), RefinementError> {
-    resolve_in_store_with_mode(store, args, ResolutionMode::PinnedOnly)
+    resolve_in_store_with_mode(store, args, ResolutionMode::PinnedOnly(pins))
+}
+
+#[cfg(test)]
+fn resolve_pinned_in_store_with_policy(
+    store: &RefinementStore,
+    args: &ResolvePinnedArgs,
+    policy: &TrustedRefinementStorePolicy,
+) -> Result<(Value, RefinementRecord), RefinementError> {
+    let validated = validate_trusted_store_policy(policy)?;
+    verify_store_matches_expected_blake3(store, &validated.expected_store_blake3)?;
+    resolve_pinned_in_store(store, args, validated.pins)
 }
 
 fn resolve_in_store_with_mode(
     store: &RefinementStore,
     args: &ResolvePinnedArgs,
-    mode: ResolutionMode,
+    mode: ResolutionMode<'_>,
 ) -> Result<(Value, RefinementRecord), RefinementError> {
+    validate_supported_refinement_target_triple(&args.target_triple)?;
     let ref_q = normalize_hex_hash(&args.ref_hash, "ref-hash")?;
     let pin_q = match &args.pin {
         Some(p) => Some(normalize_hex_hash(p, "pin")?),
@@ -2214,8 +2389,8 @@ fn resolve_in_store_with_mode(
                 format!("invalid direction `{}`", rec.direction),
             ));
         }
-        if matches!(mode, ResolutionMode::PinnedOnly) {
-            check_record_pinned_provenance(rec)?;
+        if let ResolutionMode::PinnedOnly(pins) = mode {
+            check_record_pinned_provenance(rec, pins)?;
         }
         check_record_preconditions(rec)?;
         check_call_len_scope(rec, args.call_len)?;
@@ -2295,8 +2470,8 @@ fn resolve_in_store_with_mode(
             format!("invalid direction `{}`", rec.direction),
         ));
     }
-    if matches!(mode, ResolutionMode::PinnedOnly) {
-        check_record_pinned_provenance(rec)?;
+    if let ResolutionMode::PinnedOnly(pins) = mode {
+        check_record_pinned_provenance(rec, pins)?;
     }
     check_record_preconditions(rec)?;
     check_call_len_scope(rec, args.call_len)?;
@@ -2305,15 +2480,34 @@ fn resolve_in_store_with_mode(
     Ok((val, rec.clone()))
 }
 
-/// Resolves a pinned verified implementation for `#H_ref` from `<STORE.json>`, enforcing:
+/// Resolves a pinned verified implementation for `#H_ref` from `<STORE.json>` using ONLY the
+/// compiled-in release prover pins (`PINNED_ALIVE2_BINARY_SHA256`, `PINNED_LLVM21_OPT_SHA256`),
+/// enforcing:
 /// 1. Full store & per-record BLAKE3 integrity (`E_STORE_TAMPERED`)
 /// 2. Strict directional asymmetry `impl ⊑ ref` (`E_REFINEMENT_DIRECTION`)
-/// 3. Exact target triple + target CPU match (`E_TARGET_MISMATCH`)
-/// 4. Strict pinned release prover provenance (`E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE`)
+/// 3. Exact target triple + target CPU match (`E_REFINEMENT_UNSUPPORTED_TARGET` / `E_TARGET_MISMATCH`)
+/// 4. Strict pinned release prover provenance (`E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED` when a
+///    compiled-in release pin is `None`, or `E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE` on mismatch)
 /// 5. Strict prover & precondition match (`E_PRECONDITION_MISMATCH`)
 pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementError> {
     let store = load_and_verify_store(&args.store_path)?;
-    let (val, _) = resolve_pinned_in_store(&store, args)?;
+    let (val, _) = resolve_pinned_in_store(&store, args, PinPolicy::CompiledIn)?;
+    Ok(val)
+}
+
+/// Consumer-trusted pinned resolution authenticating BOTH:
+/// 1. The loaded store snapshot (`store.store_blake3 == policy.expected_store_blake3`, failing
+///    closed with `E_STORE_TAMPERED` on mismatch), AND
+/// 2. Exact prover & optimizer binary SHA-256 digests (`record.prover_binary_sha256 ==
+///    policy.pinned_prover_sha256` and `record.opt_binary_sha256 == policy.pinned_opt_sha256`).
+pub fn run_resolve_pinned_with_policy(
+    args: &ResolvePinnedArgs,
+    policy: &TrustedRefinementStorePolicy,
+) -> Result<Value, RefinementError> {
+    let validated = validate_trusted_store_policy(policy)?;
+    let store = load_and_verify_store(&args.store_path)?;
+    verify_store_matches_expected_blake3(&store, &validated.expected_store_blake3)?;
+    let (val, _) = resolve_pinned_in_store(&store, args, validated.pins)?;
     Ok(val)
 }
 
@@ -2366,22 +2560,42 @@ fn map_store_tamper_to_refinement_tampered(mut err: RefinementError) -> Refineme
 }
 
 /// Atomically verifies ALL 5 invocation preconditions + cryptographic store/record integrity
-/// before admitting a call to a proved refinement implementation:
+/// using ONLY the compiled-in release prover pins (`PINNED_ALIVE2_BINARY_SHA256`,
+/// `PINNED_LLVM21_OPT_SHA256`) before admitting a call to a proved refinement implementation.
 ///
-/// 1. Record & store BLAKE3 integrity (`E_REFINEMENT_TAMPERED`) — catches hand-editing
-///    `Bounded -> Unbounded`, `stmt_blake3`, or any signed record/store field.
-/// 2. Exact `u64` length scope (`E_REFINEMENT_SCOPE_EXCEEDED`) — accepts `2^62 - 1`
-///    (`4611686018427387903`) and rejects `2^62` (`4611686018427387904`) and bounded gaps.
-/// 3. Output footprint `out_bytes >= required_out_bytes` (`E_CALL_PRECOND_OUT_BYTES`).
-/// 4. Non-wrapping 64-bit address spans (`rdi + rdx_len`, `rsi + out_bytes`, `rsp - stack_bytes`
-///    -> `E_CALL_PRECOND_WRAP`).
-/// 5. Pairwise disjointness: `[rdi, rdi + rdx_len)` vs `[rsi, rsi + out_bytes)`
-///    (`E_CALL_PRECOND_ALIASING`), and stack `[rsp - stack_bytes, rsp)` vs both buffers
-///    (`E_CALL_PRECOND_STACK_OVERLAP`).
+/// When a compiled-in prover release pin is `None`, fails closed with
+/// `E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED` (`verified: false`, `call_admitted: false`).
+/// Use `resolve_and_check_call_with_policy` to authenticate an external store snapshot and
+/// consumer-supplied prover/opt pins explicitly.
 pub fn resolve_and_check_call(args: &ResolveAndCheckCallArgs) -> Result<Value, RefinementError> {
+    resolve_and_check_call_impl(args, None)
+}
+
+/// Atomically verifies ALL 5 invocation preconditions + cryptographic store/record integrity
+/// under an explicit consumer-trusted `TrustedRefinementStorePolicy` authenticating BOTH:
+/// 1. `store.store_blake3 == policy.expected_store_blake3` (`E_REFINEMENT_TAMPERED` on mismatch),
+/// 2. `record.prover_binary_sha256 == policy.pinned_prover_sha256` AND
+///    `record.opt_binary_sha256 == policy.pinned_opt_sha256`.
+pub fn resolve_and_check_call_with_policy(
+    args: &ResolveAndCheckCallArgs,
+    policy: &TrustedRefinementStorePolicy,
+) -> Result<Value, RefinementError> {
+    let validated = validate_trusted_store_policy(policy)?;
+    resolve_and_check_call_impl(args, Some(validated))
+}
+
+fn resolve_and_check_call_impl(
+    args: &ResolveAndCheckCallArgs,
+    policy: Option<ValidatedTrustedStorePolicy<'_>>,
+) -> Result<Value, RefinementError> {
     // Precondition 1: Store + record BLAKE3 integrity (`E_REFINEMENT_TAMPERED`)
     let store = load_and_verify_store(&args.store_path)
         .map_err(map_store_tamper_to_refinement_tampered)?;
+
+    if let Some(pol) = &policy {
+        verify_store_matches_expected_blake3(&store, &pol.expected_store_blake3)
+            .map_err(map_store_tamper_to_refinement_tampered)?;
+    }
 
     if let Some(exp_store) = &args.expected_store_blake3 {
         let norm = normalize_hex_hash(exp_store, "expected-store-blake3")?;
@@ -2395,6 +2609,11 @@ pub fn resolve_and_check_call(args: &ResolveAndCheckCallArgs) -> Result<Value, R
             ));
         }
     }
+
+    let pins = match &policy {
+        Some(pol) => pol.pins,
+        None => PinPolicy::CompiledIn,
+    };
 
     // Resolve the directed record directly from the already-loaded, digest-verified in-memory
     // `store` snapshot (eliminating TOCTOU double-read from disk!), mapping any tamper error to
@@ -2410,6 +2629,7 @@ pub fn resolve_and_check_call(args: &ResolveAndCheckCallArgs) -> Result<Value, R
             // Precondition 2: Exact u64 length scope (`E_REFINEMENT_SCOPE_EXCEEDED`)
             call_len: Some(args.rdx_len),
         },
+        pins,
     )
     .map_err(map_store_tamper_to_refinement_tampered)?;
 
@@ -2964,13 +3184,21 @@ mod tests {
     use super::*;
     use noble_ssa::ir::X86_64_TRIPLE;
 
+    fn sample_opt_sha() -> String {
+        PINNED_LLVM21_OPT_SHA256
+            .map(str::to_string)
+            .unwrap_or_else(|| "44".repeat(32))
+    }
+
+    fn sample_alive_sha() -> String {
+        PINNED_ALIVE2_BINARY_SHA256
+            .map(str::to_string)
+            .unwrap_or_else(|| "55".repeat(32))
+    }
+
     fn sample_record(ref_h: &str, fast_h: &str, cpu: &str) -> RefinementRecord {
-        let opt_sha = PINNED_LLVM21_OPT_SHA256
-            .map(str::to_string)
-            .unwrap_or_else(|| "44".repeat(32));
-        let alive_sha = PINNED_ALIVE2_BINARY_SHA256
-            .map(str::to_string)
-            .unwrap_or_else(|| "55".repeat(32));
+        let opt_sha = sample_opt_sha();
+        let alive_sha = sample_alive_sha();
         let mut rec = RefinementRecord {
             fn_name: "rwkv_poly".to_string(),
             target_ref_hash: ref_h.to_string(),
@@ -3008,6 +3236,15 @@ mod tests {
         };
         rec.record_blake3 = compute_record_blake3(&rec);
         rec
+    }
+
+    fn sample_policy_for_store(store_path: &Path) -> TrustedRefinementStorePolicy {
+        let store = load_and_verify_store(store_path).unwrap();
+        TrustedRefinementStorePolicy {
+            expected_store_blake3: store.store_blake3,
+            pinned_prover_sha256: sample_alive_sha(),
+            pinned_opt_sha256: sample_opt_sha(),
+        }
     }
 
     fn sample_legacy_unattested_record(ref_h: &str, fast_h: &str, cpu: &str) -> RefinementRecord {
@@ -3081,42 +3318,53 @@ mod tests {
         let h_fast = "b".repeat(64);
         let store_path =
             write_sample_store(&tmp.path, vec![sample_record(&h_ref, &h_fast, "native")]);
+        let policy = sample_policy_for_store(&store_path);
 
-        // Forward resolution (#H_fast ⊑ #H_ref) succeeds with or without leading `#`
-        let ok = run_resolve_pinned(&ResolvePinnedArgs {
-            store_path: store_path.clone(),
-            ref_hash: format!("#{h_ref}"),
-            pin: Some(format!("#{h_fast}")),
-            target_cpu: "native".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            call_len: None,
-        })
+        // Forward resolution (#H_fast ⊑ #H_ref) succeeds with authenticated TrustedRefinementStorePolicy
+        let ok = run_resolve_pinned_with_policy(
+            &ResolvePinnedArgs {
+                store_path: store_path.clone(),
+                ref_hash: format!("#{h_ref}"),
+                pin: Some(format!("#{h_fast}")),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                call_len: None,
+            },
+            &policy,
+        )
         .unwrap();
         assert_eq!(ok["verified"], true);
+        assert_eq!(ok["store_authenticated"], true);
         assert_eq!(ok["direction"], "refines");
         assert_eq!(ok["impl_fast_hash"], h_fast);
 
         // Reverse direction (#H_ref ⊑ #H_fast) MUST fail closed with E_REFINEMENT_DIRECTION!
-        let rev_err = run_resolve_pinned(&ResolvePinnedArgs {
-            store_path: store_path.clone(),
-            ref_hash: h_fast.clone(),
-            pin: Some(h_ref.clone()),
-            target_cpu: "native".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            call_len: None,
-        })
+        let rev_err = run_resolve_pinned_with_policy(
+            &ResolvePinnedArgs {
+                store_path: store_path.clone(),
+                ref_hash: h_fast.clone(),
+                pin: Some(h_ref.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                call_len: None,
+            },
+            &policy,
+        )
         .unwrap_err();
         assert_eq!(rev_err.code, "E_REFINEMENT_DIRECTION");
 
         // Wrong target CPU MUST fail closed with E_TARGET_MISMATCH!
-        let cpu_err = run_resolve_pinned(&ResolvePinnedArgs {
-            store_path: store_path.clone(),
-            ref_hash: h_ref.clone(),
-            pin: Some(h_fast.clone()),
-            target_cpu: "skylake".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            call_len: None,
-        })
+        let cpu_err = run_resolve_pinned_with_policy(
+            &ResolvePinnedArgs {
+                store_path: store_path.clone(),
+                ref_hash: h_ref.clone(),
+                pin: Some(h_fast.clone()),
+                target_cpu: "skylake".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                call_len: None,
+            },
+            &policy,
+        )
         .unwrap_err();
         assert_eq!(cpu_err.code, "E_TARGET_MISMATCH");
 
@@ -3126,14 +3374,17 @@ mod tests {
         raw.replace_range(pos..pos + 1, "R");
         let tampered_path = tmp.path.join("tampered.json");
         std::fs::write(&tampered_path, raw).unwrap();
-        let tamper_err = run_resolve_pinned(&ResolvePinnedArgs {
-            store_path: tampered_path,
-            ref_hash: h_ref,
-            pin: Some(h_fast),
-            target_cpu: "native".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            call_len: None,
-        })
+        let tamper_err = run_resolve_pinned_with_policy(
+            &ResolvePinnedArgs {
+                store_path: tampered_path,
+                ref_hash: h_ref,
+                pin: Some(h_fast),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                call_len: None,
+            },
+            &policy,
+        )
         .unwrap_err();
         assert_eq!(tamper_err.code, "E_STORE_TAMPERED");
     }
@@ -3159,56 +3410,69 @@ mod tests {
             ProofScope::default_unbounded(),
         );
         let store_path = write_sample_store(&tmp.path, vec![rec_bounded, rec_unbounded]);
+        let policy = sample_policy_for_store(&store_path);
 
         // Bounded [0,1,2,4]: lengths 0, 2, 4 MUST pass; 3 and 1_048_576 MUST fail closed!
         for ok_len in [0u64, 1, 2, 4] {
-            let res = run_resolve_pinned(&ResolvePinnedArgs {
-                store_path: store_path.clone(),
-                ref_hash: h_ref_b.clone(),
-                pin: Some(h_fast_b.clone()),
-                target_cpu: "native".to_string(),
-                target_triple: X86_64_TRIPLE.to_string(),
-                call_len: Some(ok_len),
-            })
+            let res = run_resolve_pinned_with_policy(
+                &ResolvePinnedArgs {
+                    store_path: store_path.clone(),
+                    ref_hash: h_ref_b.clone(),
+                    pin: Some(h_fast_b.clone()),
+                    target_cpu: "native".to_string(),
+                    target_triple: X86_64_TRIPLE.to_string(),
+                    call_len: Some(ok_len),
+                },
+                &policy,
+            )
             .unwrap();
             assert_eq!(res["verified"], true);
             assert!(res["relation"].as_str().unwrap().contains("⊑[n∈{0,1,2,4}]"));
         }
         for bad_len in [3u64, 5, 1_048_576] {
-            let err = run_resolve_pinned(&ResolvePinnedArgs {
-                store_path: store_path.clone(),
-                ref_hash: h_ref_b.clone(),
-                pin: Some(h_fast_b.clone()),
-                target_cpu: "native".to_string(),
-                target_triple: X86_64_TRIPLE.to_string(),
-                call_len: Some(bad_len),
-            })
+            let err = run_resolve_pinned_with_policy(
+                &ResolvePinnedArgs {
+                    store_path: store_path.clone(),
+                    ref_hash: h_ref_b.clone(),
+                    pin: Some(h_fast_b.clone()),
+                    target_cpu: "native".to_string(),
+                    target_triple: X86_64_TRIPLE.to_string(),
+                    call_len: Some(bad_len),
+                },
+                &policy,
+            )
             .unwrap_err();
             assert_eq!(err.code, "E_REFINEMENT_SCOPE_EXCEEDED");
         }
 
         // Unbounded: 0, 3, 5, 1_048_576 MUST pass; > max_admissible_len MUST fail closed!
         for ok_len in [0u64, 3, 5, 1_048_576, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN] {
-            let res = run_resolve_pinned(&ResolvePinnedArgs {
+            let res = run_resolve_pinned_with_policy(
+                &ResolvePinnedArgs {
+                    store_path: store_path.clone(),
+                    ref_hash: h_ref_u.clone(),
+                    pin: Some(h_fast_u.clone()),
+                    target_cpu: "native".to_string(),
+                    target_triple: X86_64_TRIPLE.to_string(),
+                    call_len: Some(ok_len),
+                },
+                &policy,
+            )
+            .unwrap();
+            assert_eq!(res["verified"], true);
+            assert!(res["relation"].as_str().unwrap().contains("⊑[∀n≤"));
+        }
+        let over_err = run_resolve_pinned_with_policy(
+            &ResolvePinnedArgs {
                 store_path: store_path.clone(),
                 ref_hash: h_ref_u.clone(),
                 pin: Some(h_fast_u.clone()),
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
-                call_len: Some(ok_len),
-            })
-            .unwrap();
-            assert_eq!(res["verified"], true);
-            assert!(res["relation"].as_str().unwrap().contains("⊑[∀n≤"));
-        }
-        let over_err = run_resolve_pinned(&ResolvePinnedArgs {
-            store_path: store_path.clone(),
-            ref_hash: h_ref_u.clone(),
-            pin: Some(h_fast_u.clone()),
-            target_cpu: "native".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            call_len: Some(DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN + 1),
-        })
+                call_len: Some(DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN + 1),
+            },
+            &policy,
+        )
         .unwrap_err();
         assert_eq!(over_err.code, "E_REFINEMENT_SCOPE_EXCEEDED");
 
@@ -3378,126 +3642,145 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
         rec_b.record_blake3 = compute_record_blake3(&rec_b);
 
         let store_path = write_sample_store(&tmp.path, vec![rec_u, rec_b]);
+        let policy = sample_policy_for_store(&store_path);
 
-        // Valid call at exact boundary rdx_len = 2^62 - 1 (4611686018427387903) MUST pass!
-        let ok_max = resolve_and_check_call(&ResolveAndCheckCallArgs {
-            store_path: store_path.clone(),
-            target_hash: h_ref_u.clone(),
-            pin: Some(h_fast_u.clone()),
-            target_cpu: "native".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            rdi: 0x1000_0000,
-            rsi: 0x5000_0000_0000_0000,
-            rdx_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
-            out_bytes: 16,
-            required_out_bytes: None,
-            rsp: 0x7fff_ffff_0000_0000,
-            stack_bytes: DEFAULT_CALL_STACK_BYTES,
-            expected_stmt_blake3: Some(stmt_h.clone()),
-            expected_store_blake3: None,
-        })
+        // Valid call at exact boundary rdx_len = 2^62 - 1 (4611686018427387903) MUST pass with authenticated policy!
+        let ok_max = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: store_path.clone(),
+                target_hash: h_ref_u.clone(),
+                pin: Some(h_fast_u.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                rdi: 0x1000_0000,
+                rsi: 0x5000_0000_0000_0000,
+                rdx_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+                out_bytes: 16,
+                required_out_bytes: None,
+                rsp: 0x7fff_ffff_0000_0000,
+                stack_bytes: DEFAULT_CALL_STACK_BYTES,
+                expected_stmt_blake3: Some(stmt_h.clone()),
+                expected_store_blake3: None,
+            },
+            &policy,
+        )
         .unwrap();
         assert_eq!(ok_max["call_admitted"], true);
         assert_eq!(ok_max["max_admissible_len_str"], "4611686018427387903");
         assert_eq!(ok_max["call_contract"]["rdx_len_str"], "4611686018427387903");
 
         // Precondition 2: rdx_len = 2^62 (4611686018427387904) MUST fail with E_REFINEMENT_SCOPE_EXCEEDED!
-        let err_2_62 = resolve_and_check_call(&ResolveAndCheckCallArgs {
-            store_path: store_path.clone(),
-            target_hash: h_ref_u.clone(),
-            pin: Some(h_fast_u.clone()),
-            target_cpu: "native".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            rdi: 0x1000_0000,
-            rsi: 0x5000_0000_0000_0000,
-            rdx_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN + 1,
-            out_bytes: 16,
-            required_out_bytes: None,
-            rsp: 0x7fff_ffff_0000_0000,
-            stack_bytes: DEFAULT_CALL_STACK_BYTES,
-            expected_stmt_blake3: None,
-            expected_store_blake3: None,
-        })
+        let err_2_62 = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: store_path.clone(),
+                target_hash: h_ref_u.clone(),
+                pin: Some(h_fast_u.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                rdi: 0x1000_0000,
+                rsi: 0x5000_0000_0000_0000,
+                rdx_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN + 1,
+                out_bytes: 16,
+                required_out_bytes: None,
+                rsp: 0x7fff_ffff_0000_0000,
+                stack_bytes: DEFAULT_CALL_STACK_BYTES,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            },
+            &policy,
+        )
         .unwrap_err();
         assert_eq!(err_2_62.code, "E_REFINEMENT_SCOPE_EXCEEDED");
 
         // Precondition 3: out_bytes < required_out_bytes (8 < 16) -> E_CALL_PRECOND_OUT_BYTES
-        let err_out = resolve_and_check_call(&ResolveAndCheckCallArgs {
-            store_path: store_path.clone(),
-            target_hash: h_ref_u.clone(),
-            pin: Some(h_fast_u.clone()),
-            target_cpu: "native".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            rdi: 0x1000_0000,
-            rsi: 0x2000_0000,
-            rdx_len: 1024,
-            out_bytes: 8,
-            required_out_bytes: None,
-            rsp: 0x7fff_0000,
-            stack_bytes: 4096,
-            expected_stmt_blake3: None,
-            expected_store_blake3: None,
-        })
+        let err_out = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: store_path.clone(),
+                target_hash: h_ref_u.clone(),
+                pin: Some(h_fast_u.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                rdi: 0x1000_0000,
+                rsi: 0x2000_0000,
+                rdx_len: 1024,
+                out_bytes: 8,
+                required_out_bytes: None,
+                rsp: 0x7fff_0000,
+                stack_bytes: 4096,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            },
+            &policy,
+        )
         .unwrap_err();
         assert_eq!(err_out.code, "E_CALL_PRECOND_OUT_BYTES");
 
         // Precondition 4: address wrap (rdi + rdx_len overflows u64) -> E_CALL_PRECOND_WRAP
-        let err_wrap = resolve_and_check_call(&ResolveAndCheckCallArgs {
-            store_path: store_path.clone(),
-            target_hash: h_ref_u.clone(),
-            pin: Some(h_fast_u.clone()),
-            target_cpu: "native".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            rdi: u64::MAX - 10,
-            rsi: 0x2000_0000,
-            rdx_len: 64,
-            out_bytes: 16,
-            required_out_bytes: None,
-            rsp: 0x7fff_0000,
-            stack_bytes: 4096,
-            expected_stmt_blake3: None,
-            expected_store_blake3: None,
-        })
+        let err_wrap = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: store_path.clone(),
+                target_hash: h_ref_u.clone(),
+                pin: Some(h_fast_u.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                rdi: u64::MAX - 10,
+                rsi: 0x2000_0000,
+                rdx_len: 64,
+                out_bytes: 16,
+                required_out_bytes: None,
+                rsp: 0x7fff_0000,
+                stack_bytes: 4096,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            },
+            &policy,
+        )
         .unwrap_err();
         assert_eq!(err_wrap.code, "E_CALL_PRECOND_WRAP");
 
         // Precondition 5a: rdi/rsi aliasing -> E_CALL_PRECOND_ALIASING
-        let err_alias = resolve_and_check_call(&ResolveAndCheckCallArgs {
-            store_path: store_path.clone(),
-            target_hash: h_ref_u.clone(),
-            pin: Some(h_fast_u.clone()),
-            target_cpu: "native".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            rdi: 0x1000_0000,
-            rsi: 0x1000_0100,
-            rdx_len: 1024,
-            out_bytes: 16,
-            required_out_bytes: None,
-            rsp: 0x7fff_0000,
-            stack_bytes: 4096,
-            expected_stmt_blake3: None,
-            expected_store_blake3: None,
-        })
+        let err_alias = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: store_path.clone(),
+                target_hash: h_ref_u.clone(),
+                pin: Some(h_fast_u.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                rdi: 0x1000_0000,
+                rsi: 0x1000_0100,
+                rdx_len: 1024,
+                out_bytes: 16,
+                required_out_bytes: None,
+                rsp: 0x7fff_0000,
+                stack_bytes: 4096,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            },
+            &policy,
+        )
         .unwrap_err();
         assert_eq!(err_alias.code, "E_CALL_PRECOND_ALIASING");
 
         // Precondition 5b: stack overlaps output buffer -> E_CALL_PRECOND_STACK_OVERLAP
-        let err_stk = resolve_and_check_call(&ResolveAndCheckCallArgs {
-            store_path: store_path.clone(),
-            target_hash: h_ref_u.clone(),
-            pin: Some(h_fast_u.clone()),
-            target_cpu: "native".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            rdi: 0x1000_0000,
-            rsi: 0x7fff_f800,
-            rdx_len: 1024,
-            out_bytes: 16,
-            required_out_bytes: None,
-            rsp: 0x8000_0000,
-            stack_bytes: 4096,
-            expected_stmt_blake3: None,
-            expected_store_blake3: None,
-        })
+        let err_stk = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: store_path.clone(),
+                target_hash: h_ref_u.clone(),
+                pin: Some(h_fast_u.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                rdi: 0x1000_0000,
+                rsi: 0x7fff_f800,
+                rdx_len: 1024,
+                out_bytes: 16,
+                required_out_bytes: None,
+                rsp: 0x8000_0000,
+                stack_bytes: 4096,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            },
+            &policy,
+        )
         .unwrap_err();
         assert_eq!(err_stk.code, "E_CALL_PRECOND_STACK_OVERLAP");
 
@@ -3512,22 +3795,25 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
         );
         let forged_store = tmp.path.join("forged_unbounded.json");
         std::fs::write(&forged_store, raw_store).unwrap();
-        let err_tamper = resolve_and_check_call(&ResolveAndCheckCallArgs {
-            store_path: forged_store,
-            target_hash: h_ref_b,
-            pin: Some(h_fast_b),
-            target_cpu: "native".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            rdi: 0x1000_0000,
-            rsi: 0x2000_0000,
-            rdx_len: 1_048_576,
-            out_bytes: 16,
-            required_out_bytes: None,
-            rsp: 0x7fff_0000,
-            stack_bytes: 4096,
-            expected_stmt_blake3: None,
-            expected_store_blake3: None,
-        })
+        let err_tamper = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: forged_store,
+                target_hash: h_ref_b,
+                pin: Some(h_fast_b),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                rdi: 0x1000_0000,
+                rsi: 0x2000_0000,
+                rdx_len: 1_048_576,
+                out_bytes: 16,
+                required_out_bytes: None,
+                rsp: 0x7fff_0000,
+                stack_bytes: 4096,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            },
+            &policy,
+        )
         .unwrap_err();
         assert_eq!(err_tamper.code, "E_REFINEMENT_TAMPERED");
     }
@@ -3545,26 +3831,33 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
         rec_widened.proof_scope = Some(ProofScope::default_unbounded());
         rec_widened.record_blake3 = compute_record_blake3(&rec_widened);
         let widened_store = write_sample_store(&tmp.path, vec![rec_widened]);
+        let widened_policy = sample_policy_for_store(&widened_store);
 
-        let err_widened = run_resolve_pinned(&ResolvePinnedArgs {
-            store_path: widened_store.clone(),
-            ref_hash: h_ref.clone(),
-            pin: Some(h_fast.clone()),
-            target_cpu: "native".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            call_len: Some(4), // Even for n <= 16, widened ProofScope::Unbounded MUST fail closed!
-        })
+        let err_widened = run_resolve_pinned_with_policy(
+            &ResolvePinnedArgs {
+                store_path: widened_store.clone(),
+                ref_hash: h_ref.clone(),
+                pin: Some(h_fast.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                call_len: Some(4), // Even for n <= 16, widened ProofScope::Unbounded MUST fail closed!
+            },
+            &widened_policy,
+        )
         .unwrap_err();
         assert_eq!(err_widened.code, "E_REFINEMENT_SCOPE_EXCEEDED");
 
-        let err_widened_none = run_resolve_pinned(&ResolvePinnedArgs {
-            store_path: widened_store,
-            ref_hash: h_ref.clone(),
-            pin: Some(h_fast.clone()),
-            target_cpu: "native".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            call_len: None,
-        })
+        let err_widened_none = run_resolve_pinned_with_policy(
+            &ResolvePinnedArgs {
+                store_path: widened_store,
+                ref_hash: h_ref.clone(),
+                pin: Some(h_fast.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                call_len: None,
+            },
+            &widened_policy,
+        )
         .unwrap_err();
         assert_eq!(err_widened_none.code, "E_REFINEMENT_SCOPE_EXCEEDED");
 
@@ -3576,14 +3869,18 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
         });
         rec_excess_bounded.record_blake3 = compute_record_blake3(&rec_excess_bounded);
         let excess_store = write_sample_store(&tmp.path, vec![rec_excess_bounded]);
-        let err_excess = run_resolve_pinned(&ResolvePinnedArgs {
-            store_path: excess_store,
-            ref_hash: h_ref.clone(),
-            pin: Some(h_fast.clone()),
-            target_cpu: "native".to_string(),
-            target_triple: X86_64_TRIPLE.to_string(),
-            call_len: Some(4),
-        })
+        let excess_policy = sample_policy_for_store(&excess_store);
+        let err_excess = run_resolve_pinned_with_policy(
+            &ResolvePinnedArgs {
+                store_path: excess_store,
+                ref_hash: h_ref.clone(),
+                pin: Some(h_fast.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                call_len: Some(4),
+            },
+            &excess_policy,
+        )
         .unwrap_err();
         assert_eq!(err_excess.code, "E_REFINEMENT_SCOPE_EXCEEDED");
 
@@ -3596,12 +3893,13 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
         });
         rec_ok.record_blake3 = compute_record_blake3(&rec_ok);
         let ok_store_path = write_sample_store(&tmp.path, vec![rec_ok]);
+        let ok_policy = sample_policy_for_store(&ok_store_path);
         let loaded_store = load_and_verify_store(&ok_store_path).unwrap();
 
-        // Delete the file on disk after loading: `resolve_pinned_in_store` MUST resolve strictly
-        // from the in-memory verified snapshot without touching disk (zero TOCTOU)!
+        // Delete the file on disk after loading: `resolve_pinned_in_store_with_policy` MUST resolve
+        // strictly from the in-memory verified snapshot without touching disk (zero TOCTOU)!
         std::fs::remove_file(&ok_store_path).unwrap();
-        let (val_ok, resolved_rec) = resolve_pinned_in_store(
+        let (val_ok, resolved_rec) = resolve_pinned_in_store_with_policy(
             &loaded_store,
             &ResolvePinnedArgs {
                 store_path: ok_store_path.clone(),
@@ -3611,12 +3909,13 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
                 target_triple: X86_64_TRIPLE.to_string(),
                 call_len: Some(16),
             },
+            &ok_policy,
         )
         .expect("in-memory snapshot resolves without re-reading deleted file");
         assert_eq!(val_ok["verified"], true);
         assert_eq!(resolved_rec.impl_fast_hash, h_fast);
 
-        let err_gt = resolve_pinned_in_store(
+        let err_gt = resolve_pinned_in_store_with_policy(
             &loaded_store,
             &ResolvePinnedArgs {
                 store_path: ok_store_path,
@@ -3626,6 +3925,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
                 target_triple: X86_64_TRIPLE.to_string(),
                 call_len: Some(17),
             },
+            &ok_policy,
         )
         .unwrap_err();
         assert_eq!(err_gt.code, "E_REFINEMENT_SCOPE_EXCEEDED");
@@ -3653,7 +3953,8 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
         std::fs::write(&ref_nssa, nssa_src).unwrap();
         std::fs::write(&impl_nssa, nssa_src).unwrap();
 
-        // Create a fake unpinned `opt` and `alive-tv` script in temp dir
+        // Create a fake unpinned `opt` and `alive-tv` script in temp dir (pure POSIX builtins so
+        // it runs cleanly with `.env_clear()` and empty ambient PATH!).
         let fake_opt = tmp.path.join("opt");
         let fake_opt_body = format!(
             "#!/bin/sh\n\
@@ -3675,7 +3976,9 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
                  shift\n\
                fi\n\
              done\n\
-             cp \"$in_file\" \"$out_file\"\n",
+             while IFS= read -r line || [ -n \"$line\" ]; do\n\
+               printf '%s\\n' \"$line\"\n\
+             done < \"$in_file\" > \"$out_file\"\n",
             marker_path.display()
         );
         std::fs::write(&fake_opt, &fake_opt_body).unwrap();
@@ -4033,6 +4336,8 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
         let missing_nssa = tmp.path.join("does_not_exist.nssa");
 
         for bad_triple in [
+            "x86_64-unknown-none-elf",
+            "x86_64-pc-linux-gnu",
             "aarch64-unknown-linux-gnu",
             "wasm32-unknown-unknown",
             "riscv64gc-unknown-none-elf",
@@ -4073,25 +4378,221 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             );
         }
 
-        // Also verify a pre-populated store record carrying an unsupported non-x86_64 triple
-        // cannot be admitted at ordinary resolution!
+        // Also verify pre-populated store records carrying unsupported triples (including
+        // `x86_64-unknown-none-elf` and `aarch64-unknown-linux-gnu`) cannot be admitted!
         let h_ref = "ab".repeat(32);
         let h_fast = "cd".repeat(32);
-        let mut arm_rec = sample_record(&h_ref, &h_fast, "native");
-        arm_rec.target_triple = "aarch64-unknown-linux-gnu".to_string();
-        arm_rec.record_blake3 = compute_record_blake3(&arm_rec);
-        let arm_store = write_sample_store(&tmp.path, vec![arm_rec]);
+        for bad_triple in ["aarch64-unknown-linux-gnu", "x86_64-unknown-none-elf"] {
+            let mut bad_rec = sample_record(&h_ref, &h_fast, "native");
+            bad_rec.target_triple = bad_triple.to_string();
+            bad_rec.record_blake3 = compute_record_blake3(&bad_rec);
+            let bad_store = write_sample_store(&tmp.path, vec![bad_rec]);
+            let bad_policy = sample_policy_for_store(&bad_store);
 
-        let err_arm_res = run_resolve_pinned(&ResolvePinnedArgs {
-            store_path: arm_store,
-            ref_hash: h_ref,
-            pin: Some(h_fast),
+            let err_default = run_resolve_pinned(&ResolvePinnedArgs {
+                store_path: bad_store.clone(),
+                ref_hash: h_ref.clone(),
+                pin: Some(h_fast.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: bad_triple.to_string(),
+                call_len: None,
+            })
+            .unwrap_err();
+            assert_eq!(err_default.code, E_REFINEMENT_UNSUPPORTED_TARGET);
+
+            let err_policy = run_resolve_pinned_with_policy(
+                &ResolvePinnedArgs {
+                    store_path: bad_store,
+                    ref_hash: h_ref.clone(),
+                    pin: Some(h_fast.clone()),
+                    target_cpu: "native".to_string(),
+                    target_triple: bad_triple.to_string(),
+                    call_len: None,
+                },
+                &bad_policy,
+            )
+            .unwrap_err();
+            assert_eq!(err_policy.code, E_REFINEMENT_UNSUPPORTED_TARGET);
+        }
+        assert_eq!(
+            SUPPORTED_REFINEMENT_TARGET_TRIPLES,
+            &["x86_64-unknown-linux-gnu"]
+        );
+    }
+
+    #[test]
+    fn r19_p0_2_absent_prover_pin_fails_closed_at_default_resolution_and_call_admission_and_policy_authenticates()
+    {
+        assert!(
+            PINNED_ALIVE2_BINARY_SHA256.is_none(),
+            "this test asserts fail-closed behavior when compiled-in PINNED_ALIVE2_BINARY_SHA256 is None"
+        );
+        let tmp = TempDirGuard::new("noble_r19_p0_2_pin").unwrap();
+        let h_ref = "aa".repeat(32);
+        let h_fast = "bb".repeat(32);
+        let mut rec = sample_scoped_record(&h_ref, &h_fast, ProofScope::default_unbounded());
+        rec.required_out_bytes = Some(16);
+        rec.record_blake3 = compute_record_blake3(&rec);
+        let store_path = write_sample_store(&tmp.path, vec![rec]);
+        let valid_policy = sample_policy_for_store(&store_path);
+
+        // (a) Default `run_resolve_pinned` (with and without `--pin`) MUST fail closed with
+        //     `E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED` (`verified: false`, `call_admitted: false`)!
+        for pin_opt in [Some(h_fast.clone()), None] {
+            let err = run_resolve_pinned(&ResolvePinnedArgs {
+                store_path: store_path.clone(),
+                ref_hash: h_ref.clone(),
+                pin: pin_opt,
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                call_len: Some(64),
+            })
+            .unwrap_err();
+            assert_eq!(err.code, E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED);
+            let err_json = err.to_json();
+            assert_eq!(err_json["verified"], false);
+            assert_eq!(err_json["call_admitted"], false);
+        }
+
+        // (b) Default `resolve_and_check_call` MUST fail closed with
+        //     `E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED` (`verified: false`, `call_admitted: false`)!
+        let call_args = ResolveAndCheckCallArgs {
+            store_path: store_path.clone(),
+            target_hash: h_ref.clone(),
+            pin: Some(h_fast.clone()),
             target_cpu: "native".to_string(),
-            target_triple: "aarch64-unknown-linux-gnu".to_string(),
-            call_len: None,
-        })
-        .unwrap_err();
-        assert_eq!(err_arm_res.code, E_REFINEMENT_UNSUPPORTED_TARGET);
+            target_triple: X86_64_TRIPLE.to_string(),
+            rdi: 0x1000_0000,
+            rsi: 0x2000_0000,
+            rdx_len: 64,
+            out_bytes: 16,
+            required_out_bytes: None,
+            rsp: 0x7fff_0000,
+            stack_bytes: 4096,
+            expected_stmt_blake3: None,
+            expected_store_blake3: None,
+        };
+        let err_call = resolve_and_check_call(&call_args).unwrap_err();
+        assert_eq!(err_call.code, E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED);
+        let err_call_json = err_call.to_json();
+        assert_eq!(err_call_json["verified"], false);
+        assert_eq!(err_call_json["call_admitted"], false);
+
+        // (c) Consumer-authenticated `TrustedRefinementStorePolicy` with exact `store_blake3`,
+        //     `pinned_prover_sha256`, and `pinned_opt_sha256` succeeds cleanly!
+        let resolve_args = ResolvePinnedArgs {
+            store_path: store_path.clone(),
+            ref_hash: h_ref.clone(),
+            pin: Some(h_fast.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            call_len: Some(64),
+        };
+        let ok_res = run_resolve_pinned_with_policy(&resolve_args, &valid_policy).unwrap();
+        assert_eq!(ok_res["verified"], true);
+        assert_eq!(ok_res["store_authenticated"], true);
+
+        let ok_call = resolve_and_check_call_with_policy(&call_args, &valid_policy).unwrap();
+        assert_eq!(ok_call["verified"], true);
+        assert_eq!(ok_call["call_admitted"], true);
+
+        // (d) Wrong `expected_store_blake3` MUST fail closed (`E_STORE_TAMPERED` / `E_REFINEMENT_TAMPERED`)!
+        let wrong_store_policy = TrustedRefinementStorePolicy {
+            expected_store_blake3: "ff".repeat(32),
+            ..valid_policy.clone()
+        };
+        let err_bad_store_res =
+            run_resolve_pinned_with_policy(&resolve_args, &wrong_store_policy).unwrap_err();
+        assert_eq!(err_bad_store_res.code, "E_STORE_TAMPERED");
+        assert_eq!(err_bad_store_res.to_json()["verified"], false);
+        assert_eq!(err_bad_store_res.to_json()["call_admitted"], false);
+
+        let err_bad_store_call =
+            resolve_and_check_call_with_policy(&call_args, &wrong_store_policy).unwrap_err();
+        assert_eq!(err_bad_store_call.code, "E_REFINEMENT_TAMPERED");
+        assert_eq!(err_bad_store_call.to_json()["verified"], false);
+        assert_eq!(err_bad_store_call.to_json()["call_admitted"], false);
+
+        // (e) Wrong `pinned_prover_sha256` MUST fail closed (`E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE`)!
+        let wrong_prover_policy = TrustedRefinementStorePolicy {
+            pinned_prover_sha256: "ee".repeat(32),
+            ..valid_policy.clone()
+        };
+        let err_bad_prover_res =
+            run_resolve_pinned_with_policy(&resolve_args, &wrong_prover_policy).unwrap_err();
+        assert_eq!(
+            err_bad_prover_res.code,
+            E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE
+        );
+        assert_eq!(err_bad_prover_res.to_json()["verified"], false);
+
+        let err_bad_prover_call =
+            resolve_and_check_call_with_policy(&call_args, &wrong_prover_policy).unwrap_err();
+        assert_eq!(
+            err_bad_prover_call.code,
+            E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE
+        );
+        assert_eq!(err_bad_prover_call.to_json()["call_admitted"], false);
+
+        // (f) Wrong `pinned_opt_sha256` MUST fail closed (`E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE`)!
+        let wrong_opt_policy = TrustedRefinementStorePolicy {
+            pinned_opt_sha256: "dd".repeat(32),
+            ..valid_policy.clone()
+        };
+        let err_bad_opt_call =
+            resolve_and_check_call_with_policy(&call_args, &wrong_opt_policy).unwrap_err();
+        assert_eq!(
+            err_bad_opt_call.code,
+            E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE
+        );
+
+        // (g) Empty/invalid `pinned_prover_sha256` in policy MUST fail closed (`E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED`)!
+        let empty_prover_policy = TrustedRefinementStorePolicy {
+            pinned_prover_sha256: String::new(),
+            ..valid_policy
+        };
+        let err_empty_pin =
+            resolve_and_check_call_with_policy(&call_args, &empty_prover_policy).unwrap_err();
+        assert_eq!(err_empty_pin.code, E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r19_p2_2_run_cmd_capture_scrubs_ambient_environment() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDirGuard::new("noble_r19_p2_2_env").unwrap();
+        let probe = tmp.path.join("probe_env.sh");
+        std::fs::write(
+            &probe,
+            "#!/bin/sh\nprintf 'HOME=[%s]\\nUSER=[%s]\\nPATH=[%s]\\nLD_PRELOAD=[%s]\\n' \"$HOME\" \"$USER\" \"$PATH\" \"$LD_PRELOAD\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (rc, stdout, _stderr) =
+            run_cmd_capture(probe.to_str().unwrap(), &[]).expect("probe script must run");
+        assert_eq!(rc, 0);
+        assert!(
+            stdout.contains("HOME=[]\n"),
+            "ambient HOME must be scrubbed by env_clear(), got: {stdout}"
+        );
+        assert!(
+            stdout.contains("USER=[]\n"),
+            "ambient USER must be scrubbed by env_clear(), got: {stdout}"
+        );
+        assert!(
+            stdout.contains("LD_PRELOAD=[]\n"),
+            "ambient LD_PRELOAD must be scrubbed by env_clear(), got: {stdout}"
+        );
+        if let Ok(parent_path) = std::env::var("PATH") {
+            if !parent_path.is_empty() {
+                assert!(
+                    !stdout.contains(&format!("PATH=[{parent_path}]")),
+                    "ambient PATH must not be inherited by prover subprocesses, got: {stdout}"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]
