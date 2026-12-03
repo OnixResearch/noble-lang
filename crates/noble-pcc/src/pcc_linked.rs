@@ -219,6 +219,92 @@ pub struct VerifiedLinkedCalleeInfo {
     pub contract_max_stack_bytes: Option<usize>,
 }
 
+/// Verifier-emitted canonical call-site-to-callee binding in deterministic source order
+/// (`site_0`, `site_1`, ...) for exact 1-to-1 site-level linkset depgraph closure (R23 P1 #1).
+///
+/// Two genuine call sites invoking the same callee emit two distinct entries (`site_0`, `site_1`)
+/// pointing to that callee's index and hashes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifiedCallSiteInfo {
+    pub site_id: String,
+    pub callee_index: usize,
+    pub callee_fn: String,
+    pub callee_code_blake3: String,
+    pub callee_ssa_blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callee_contract_blake3: Option<String>,
+}
+
+/// Collect verifier-emitted canonical call-site entries (`site_0`, `site_1`, ...) directly from
+/// a consumer-parsed `ScalarCallStmt` in deterministic left-to-right source order (R23 P1 #1).
+pub fn collect_verified_linked_call_sites(
+    stmt: &ScalarCallStmt,
+    verified_callees: &[VerifiedLinkedCalleeInfo],
+) -> Result<Vec<VerifiedCallSiteInfo>, PccElfError> {
+    fn visit(
+        stmt: &ScalarCallStmt,
+        verified_callees: &[VerifiedLinkedCalleeInfo],
+        out: &mut Vec<VerifiedCallSiteInfo>,
+    ) -> Result<(), PccElfError> {
+        match stmt {
+            ScalarCallStmt::Nop
+            | ScalarCallStmt::SetConst { .. }
+            | ScalarCallStmt::Copy { .. }
+            | ScalarCallStmt::BinOp { .. }
+            | ScalarCallStmt::Load { .. } => Ok(()),
+            ScalarCallStmt::Call { callee_idx, .. } => {
+                let callee = verified_callees.get(*callee_idx).ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_LINKED_WITNESS_MISMATCH",
+                        format!(
+                            "call site {} references callee_idx {} out of bounds (callees.len() = {})",
+                            out.len(),
+                            callee_idx,
+                            verified_callees.len()
+                        ),
+                    )
+                })?;
+                if callee.callee_idx != *callee_idx {
+                    return Err(PccElfError::new(
+                        "E_PCC_LINKED_WITNESS_MISMATCH",
+                        format!(
+                            "verified_callees[{callee_idx}].callee_idx = {} (expected {callee_idx})",
+                            callee.callee_idx
+                        ),
+                    ));
+                }
+                let site_id = format!("site_{}", out.len());
+                out.push(VerifiedCallSiteInfo {
+                    site_id,
+                    callee_index: *callee_idx,
+                    callee_fn: callee.name.clone(),
+                    callee_code_blake3: callee.raw_text_blake3.clone(),
+                    callee_ssa_blake3: callee.ssa_blake3.clone(),
+                    callee_contract_blake3: callee.contract_blake3.clone(),
+                });
+                Ok(())
+            }
+            ScalarCallStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                visit(then_body, verified_callees, out)?;
+                visit(else_body, verified_callees, out)
+            }
+            ScalarCallStmt::ForLoop { body, .. } => visit(body, verified_callees, out),
+            ScalarCallStmt::Pair(a, b) => {
+                visit(a, verified_callees, out)?;
+                visit(b, verified_callees, out)
+            }
+        }
+    }
+
+    let mut sites = Vec::new();
+    visit(stmt, verified_callees, &mut sites)?;
+    Ok(sites)
+}
+
 /// Independent `nanoda_bin` (strict 8 MB stack) + `leanchecker-paranoid --fresh` recheck report
 /// for linked PCC verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +354,10 @@ pub struct VerifyLinkedPccReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub static_step_bound: Option<u64>,
     pub callees: Vec<VerifiedLinkedCalleeInfo>,
+    /// Verifier-emitted canonical call-site-to-callee map in deterministic source order
+    /// (`site_0`, `site_1`, ...) for exact 1-to-1 site-level linkset closure (R23 P1 #1).
+    #[serde(default)]
+    pub call_sites: Vec<VerifiedCallSiteInfo>,
     /// Complete sorted deduplicated transitive ISA feature set union across caller and ALL
     /// direct & transitive callees (preserving orthogonal features such as `avx2`, `popcnt`,
     /// `bmi1`, `bmi2`, `avx512bw`, `avx512f` without `.max()` loss, R19 P1 #2).
@@ -4990,6 +5080,8 @@ pub fn run_verify_linked_pcc_with_profile(
     }
 
     let inclusive_resource_verified = inclusive_theorem_name.is_some();
+    let verified_call_sites =
+        collect_verified_linked_call_sites(&parsed.prog.body, &verified_callees)?;
 
     Ok(VerifyLinkedPccReceipt {
         schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
@@ -5012,6 +5104,7 @@ pub fn run_verify_linked_pcc_with_profile(
         vaddr_end,
         static_step_bound,
         callees: verified_callees,
+        call_sites: verified_call_sites,
         transitive_isa_required,
         lean_binary_sha256: verified_tc.lean_binary_sha256,
         lean_ms,
@@ -7358,5 +7451,73 @@ fn orth_isa_caller(buf.u8 %in, buf.u8 %out, %n: i64, %max: i64) -> i64 {{
             ],
             "transitive ISA set union MUST preserve all orthogonal features plus OS XCR0 state (avx2, popcnt, bmi1, bmi2, avx512bw, avx512f, xcr0_ymm, xcr0_zmm, xcr0_opmask)"
         );
+    }
+
+    #[test]
+    fn r23_p1_1_collect_verified_linked_call_sites_preserves_multi_site_source_order() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let fnv = reg.find_by_name("fnv1a_hash_u8").expect("fnv1a_hash_u8");
+        let beq = reg
+            .find_by_name("bytes_eq_avx512")
+            .expect("bytes_eq_avx512");
+        let ssa_src = format!(
+            r#"
+@pre readable_slice 0 2 1024
+@pre readable_slice 1 2 1024
+fn two_hash_one_eq(buf.u8 %a, buf.u8 %b, %n: i64) -> i64 {{
+  %h1 = call @fnv1a_hash_u8#{}(%a, %n)
+  %eq = call @bytes_eq_avx512#{}(%a, %b, %n)
+  %h2 = call @fnv1a_hash_u8#{}(%b, %n)
+  %sum = i64.add %h1, %h2
+  %out = i64.add %sum, %eq
+  ret %out
+}}
+"#,
+            fnv.ssa_blake3, beq.ssa_blake3, fnv.ssa_blake3
+        );
+        let parsed = parse_nssa_call_fn(&ssa_src, &reg).expect("parse two_hash_one_eq");
+        assert_eq!(parsed.callees.len(), 2, "two distinct callees");
+        let verified_callees: Vec<VerifiedLinkedCalleeInfo> = parsed
+            .callees
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| VerifiedLinkedCalleeInfo {
+                callee_idx: idx,
+                name: c.canonical_name.clone(),
+                depth: c.depth,
+                ssa_blake3: c.ssa_blake3.clone(),
+                raw_text_blake3: c.raw_text_blake3.clone(),
+                text_blake3: c.text_blake3.clone(),
+                target_offset: 64 + idx * 256,
+                byte_len: c.text_bytes.len(),
+                arity: c.arity,
+                static_stack_bytes: c.static_stack_bytes,
+                contract_blake3: c.contract_blake3.clone(),
+                selected_impl_ssa_blake3: None,
+                selected_impl_text_blake3: None,
+                isa_required: c.isa_required,
+                contract_max_stack_bytes: c.contract_max_stack_bytes,
+            })
+            .collect();
+        let sites = collect_verified_linked_call_sites(&parsed.prog.body, &verified_callees)
+            .expect("collect call sites");
+        assert_eq!(sites.len(), 3, "two calls to fnv1a + one call to bytes_eq -> 3 sites");
+        assert_eq!(sites[0].site_id, "site_0");
+        assert_eq!(sites[0].callee_index, 0);
+        assert_eq!(sites[0].callee_fn, "fnv1a_hash_u8");
+        assert_eq!(sites[0].callee_code_blake3, fnv.raw_text_blake3);
+        assert_eq!(sites[0].callee_ssa_blake3, fnv.ssa_blake3);
+
+        assert_eq!(sites[1].site_id, "site_1");
+        assert_eq!(sites[1].callee_index, 1);
+        assert_eq!(sites[1].callee_fn, "bytes_eq_avx512");
+        assert_eq!(sites[1].callee_code_blake3, beq.raw_text_blake3);
+        assert_eq!(sites[1].callee_ssa_blake3, beq.ssa_blake3);
+
+        assert_eq!(sites[2].site_id, "site_2");
+        assert_eq!(sites[2].callee_index, 0);
+        assert_eq!(sites[2].callee_fn, "fnv1a_hash_u8");
+        assert_eq!(sites[2].callee_code_blake3, fnv.raw_text_blake3);
+        assert_eq!(sites[2].callee_ssa_blake3, fnv.ssa_blake3);
     }
 }

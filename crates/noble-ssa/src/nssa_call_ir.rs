@@ -2845,7 +2845,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let (stmts, ret_opt) = self.parse_block(true)?;
+        let (stmts, ret_opt) = self.parse_block(true, 0)?;
         if let Some((line_no, trailing)) = self.lines.get(self.pos) {
             return Err(CallError::new(
                 "E_CALL_TRAILING_SOURCE",
@@ -2890,7 +2890,16 @@ impl<'a> Parser<'a> {
     fn parse_block(
         &mut self,
         is_top_level: bool,
+        depth: usize,
     ) -> Result<(Vec<ScalarCallStmt>, Option<usize>), CallError> {
+        if depth > MAX_CALL_SSA_NESTING_DEPTH {
+            return Err(CallError::new(
+                "E_CALL_SSA_NESTING_LIMIT",
+                format!(
+                    "control-flow nesting depth ({depth}) exceeds MAX_CALL_SSA_NESTING_DEPTH ({MAX_CALL_SSA_NESTING_DEPTH})"
+                ),
+            ));
+        }
         let mut stmts = Vec::new();
         let mut yield_or_ret: Option<usize> = None;
 
@@ -2956,13 +2965,13 @@ impl<'a> Parser<'a> {
             }
 
             if let Some(rest) = line.strip_prefix("if ") {
-                let stmt = self.parse_if_stmt(rest, line_no, None, &mut stmts)?;
+                let stmt = self.parse_if_stmt(rest, line_no, None, &mut stmts, depth)?;
                 stmts.push(stmt);
                 continue;
             }
 
             if let Some(rest) = line.strip_prefix("for ") {
-                let stmt = self.parse_for_stmt(rest, line_no, &mut stmts)?;
+                let stmt = self.parse_for_stmt(rest, line_no, &mut stmts, depth)?;
                 stmts.push(stmt);
                 continue;
             }
@@ -2971,7 +2980,7 @@ impl<'a> Parser<'a> {
             if let Some((lhs_raw, rhs_raw)) = assign_line.split_once('=') {
                 let lhs = lhs_raw.trim();
                 let rhs = rhs_raw.trim();
-                self.parse_assignment(lhs, rhs, line_no, &mut stmts)?;
+                self.parse_assignment(lhs, rhs, line_no, &mut stmts, depth)?;
                 continue;
             }
 
@@ -2990,17 +2999,18 @@ impl<'a> Parser<'a> {
         rhs: &str,
         line_no: usize,
         stmts: &mut Vec<ScalarCallStmt>,
+        depth: usize,
     ) -> Result<(), CallError> {
         if let Some(rest) = rhs.strip_prefix("if ") {
             let dst = self.get_or_alloc_var(lhs)?;
-            let stmt = self.parse_if_stmt(rest, line_no, Some(dst), stmts)?;
+            let stmt = self.parse_if_stmt(rest, line_no, Some(dst), stmts, depth)?;
             stmts.push(stmt);
             return Ok(());
         }
 
         if let Some(rest) = rhs.strip_prefix("iterate ") {
             let dst = self.get_or_alloc_var(lhs)?;
-            self.parse_iterate_stmt(rest, line_no, dst, stmts)?;
+            self.parse_iterate_stmt(rest, line_no, dst, stmts, depth)?;
             return Ok(());
         }
 
@@ -3385,7 +3395,17 @@ impl<'a> Parser<'a> {
         line_no: usize,
         yield_dst: Option<usize>,
         outer_stmts: &mut Vec<ScalarCallStmt>,
+        depth: usize,
     ) -> Result<ScalarCallStmt, CallError> {
+        let next_depth = depth.saturating_add(1);
+        if next_depth > MAX_CALL_SSA_NESTING_DEPTH {
+            return Err(CallError::new(
+                "E_CALL_SSA_NESTING_LIMIT",
+                format!(
+                    "line {line_no}: `if` nesting depth ({next_depth}) exceeds MAX_CALL_SSA_NESTING_DEPTH ({MAX_CALL_SSA_NESTING_DEPTH})"
+                ),
+            ));
+        }
         let cond_str = rest
             .strip_suffix('{')
             .ok_or_else(|| {
@@ -3396,7 +3416,7 @@ impl<'a> Parser<'a> {
             })?
             .trim();
         let cond = self.resolve_operand(cond_str, line_no, outer_stmts)?;
-        let (mut then_stmts, then_yield) = self.parse_block(false)?;
+        let (mut then_stmts, then_yield) = self.parse_block(false, next_depth)?;
         if let Some(dst) = yield_dst {
             let y = then_yield.ok_or_else(|| {
                 CallError::new(
@@ -3410,7 +3430,7 @@ impl<'a> Parser<'a> {
         let else_body = if let Some((_, next_line)) = self.lines.get(self.pos) {
             if next_line == "} else {" {
                 self.pos += 1;
-                let (mut else_stmts, else_yield) = self.parse_block(false)?;
+                let (mut else_stmts, else_yield) = self.parse_block(false, next_depth)?;
                 if let Some(dst) = yield_dst {
                     let y = else_yield.ok_or_else(|| {
                         CallError::new(
@@ -3448,7 +3468,17 @@ impl<'a> Parser<'a> {
         rest: &str,
         line_no: usize,
         outer_stmts: &mut Vec<ScalarCallStmt>,
+        depth: usize,
     ) -> Result<ScalarCallStmt, CallError> {
+        let next_depth = depth.saturating_add(1);
+        if next_depth > MAX_CALL_SSA_NESTING_DEPTH {
+            return Err(CallError::new(
+                "E_CALL_SSA_NESTING_LIMIT",
+                format!(
+                    "line {line_no}: `for` nesting depth ({next_depth}) exceeds MAX_CALL_SSA_NESTING_DEPTH ({MAX_CALL_SSA_NESTING_DEPTH})"
+                ),
+            ));
+        }
         let header = rest
             .strip_suffix('{')
             .ok_or_else(|| {
@@ -3486,7 +3516,7 @@ impl<'a> Parser<'a> {
         } else {
             count_slot_raw
         };
-        let (body_stmts, _) = self.parse_block(false)?;
+        let (body_stmts, _) = self.parse_block(false, next_depth)?;
         Ok(ScalarCallStmt::ForLoop {
             count_slot,
             iter_slot,
@@ -3500,7 +3530,17 @@ impl<'a> Parser<'a> {
         line_no: usize,
         dst: usize,
         outer_stmts: &mut Vec<ScalarCallStmt>,
+        depth: usize,
     ) -> Result<(), CallError> {
+        let next_depth = depth.saturating_add(1);
+        if next_depth > MAX_CALL_SSA_NESTING_DEPTH {
+            return Err(CallError::new(
+                "E_CALL_SSA_NESTING_LIMIT",
+                format!(
+                    "line {line_no}: `iterate` nesting depth ({next_depth}) exceeds MAX_CALL_SSA_NESTING_DEPTH ({MAX_CALL_SSA_NESTING_DEPTH})"
+                ),
+            ));
+        }
         let header = rest
             .strip_suffix('{')
             .ok_or_else(|| {
@@ -3567,7 +3607,7 @@ impl<'a> Parser<'a> {
             src: init_slot,
         });
 
-        let (mut body_stmts, body_yield) = self.parse_block(false)?;
+        let (mut body_stmts, body_yield) = self.parse_block(false, next_depth)?;
         let next_slot = body_yield.ok_or_else(|| {
             CallError::new(
                 "E_CALL_PARSE",
@@ -3645,6 +3685,10 @@ fn parse_u64_imm(tok: &str, line_no: usize) -> Result<u64, CallError> {
         })
     }
 }
+
+/// Maximum allowed nested structured control-flow depth (`if`, `for`, `iterate`) in
+/// linked scalar `.nssa` parsing, preventing adversarial stack overflow in `noble-pcc` (R23 P1 #3).
+pub const MAX_CALL_SSA_NESTING_DEPTH: usize = 64;
 
 /// Parse a Noble SSA-with-`call` function and resolve every `call` site strictly by BLAKE3 hash
 /// (using default admitted implementations for any `@contract#<contract_blake3>` bindings).
@@ -4611,5 +4655,68 @@ fn id_plus_one(%x: i64) -> i64 {
         let err_iter = parse_nssa_call_fn(bad_iter_src, &reg)
             .expect_err("trailing tokens between `)` and `{` in iterate header MUST be rejected");
         assert_eq!(err_iter.code, "E_CALL_TRAILING_TOKENS_AFTER_ITERATE");
+    }
+
+    #[test]
+    fn r23_p1_3_call_ssa_parser_rejects_excessive_nesting_without_stack_overflow() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+
+        // 1. Depth-80 nested `if` statements MUST fail closed with `E_CALL_SSA_NESTING_LIMIT`.
+        let mut deep_if = String::from("fn deep_if(%x: i64) -> i64 {\n  %r = const 0\n");
+        for _ in 0..80 {
+            deep_if.push_str("  if %x {\n");
+        }
+        deep_if.push_str("  %r = const 1\n");
+        for _ in 0..80 {
+            deep_if.push_str("  }\n");
+        }
+        deep_if.push_str("  ret %r\n}\n");
+        let err_if = parse_nssa_call_fn(&deep_if, &reg)
+            .expect_err("depth-80 nested `if` MUST fail closed before stack overflow");
+        assert_eq!(err_if.code, "E_CALL_SSA_NESTING_LIMIT");
+
+        // 2. Depth-80 nested `iterate` loops MUST fail closed with `E_CALL_SSA_NESTING_LIMIT`.
+        let mut deep_iter = String::from("fn deep_iter(%n: i64) -> i64 {\n");
+        for i in 0..80 {
+            deep_iter.push_str(&format!("  %a{i} = iterate %n (%i{i}, %acc{i} = 0) {{\n"));
+        }
+        deep_iter.push_str("  yield 1\n");
+        for i in (0..80).rev() {
+            deep_iter.push_str("  }\n");
+            if i > 0 {
+                deep_iter.push_str(&format!("  yield %a{i}\n"));
+            }
+        }
+        deep_iter.push_str("  ret %a0\n}\n");
+        let err_iter = parse_nssa_call_fn(&deep_iter, &reg)
+            .expect_err("depth-80 nested `iterate` MUST fail closed before stack overflow");
+        assert_eq!(err_iter.code, "E_CALL_SSA_NESTING_LIMIT");
+
+        // 3. Depth-80 nested `for` loops MUST fail closed with `E_CALL_SSA_NESTING_LIMIT`.
+        let mut deep_for = String::from("fn deep_for(%n: i64) -> i64 {\n  %r = const 0\n");
+        for i in 0..80 {
+            deep_for.push_str(&format!("  for %i{i} in 0..%n {{\n"));
+        }
+        deep_for.push_str("  %r = i64.add %r, 1\n");
+        for _ in 0..80 {
+            deep_for.push_str("  }\n");
+        }
+        deep_for.push_str("  ret %r\n}\n");
+        let err_for = parse_nssa_call_fn(&deep_for, &reg)
+            .expect_err("depth-80 nested `for` MUST fail closed before stack overflow");
+        assert_eq!(err_for.code, "E_CALL_SSA_NESTING_LIMIT");
+
+        // 4. Depth == MAX_CALL_SSA_NESTING_DEPTH (64) nested `if` still parses cleanly!
+        let mut max_ok_if = String::from("fn max_ok_if(%x: i64) -> i64 {\n  %r = const 0\n");
+        for _ in 0..MAX_CALL_SSA_NESTING_DEPTH {
+            max_ok_if.push_str("  if %x {\n");
+        }
+        max_ok_if.push_str("  %r = const 1\n");
+        for _ in 0..MAX_CALL_SSA_NESTING_DEPTH {
+            max_ok_if.push_str("  }\n");
+        }
+        max_ok_if.push_str("  ret %r\n}\n");
+        parse_nssa_call_fn(&max_ok_if, &reg)
+            .expect("depth == MAX_CALL_SSA_NESTING_DEPTH must remain valid");
     }
 }

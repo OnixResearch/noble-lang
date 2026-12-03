@@ -1436,6 +1436,7 @@ mod tests {
             vaddr_start: text_vaddr,
             vaddr_end: text_vaddr + fn_bytes.len() as u64,
             callees: Vec::new(),
+            call_sites: Vec::new(),
             transitive_isa_required: Vec::new(),
             lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
             lean_ms: 42,

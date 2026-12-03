@@ -1213,6 +1213,7 @@ mod tests {
             vaddr_end: Some(0x20_0000 + code.len() as u64),
             static_step_bound: Some(16),
             callees: vec![],
+            call_sites: vec![],
             transitive_isa_required: vec![],
             lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
             lean_ms: 50,

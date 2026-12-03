@@ -53,6 +53,7 @@ use noble_ssa::nssa_store_world_ir::{
 };
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
+use crate::pcc_linked::VerifiedCallSiteInfo;
 use crate::pcc_elf::{
     apply_scrubbed_lean_env_with_paths, extract_elf_dynamic_symbol_text_loader_view_only,
     resolve_and_verify_independent_kernel_tools, resolve_and_verify_lean_toolchain,
@@ -229,6 +230,133 @@ impl StoreWorldProgram {
             Self::KvWireTx => &["fnv1a_hash_u8", "bytes_eq_avx512"],
         }
     }
+
+    /// Deterministic source-order callee indices for each static call site in a built-in
+    /// `StoreWorldProgram` (`wireEchoBEProg`: 0 sites; `kvWireTxProg`: `site_0` -> `fnv1a_hash_u8`,
+    /// `site_1` -> `bytes_eq_avx512`).
+    pub const fn expected_call_site_callee_indices(self) -> &'static [usize] {
+        match self {
+            Self::WireEchoBe => &[],
+            Self::KvWireTx => &[0, 1],
+        }
+    }
+}
+
+/// Collect verifier-emitted canonical call-site entries (`site_0`, `site_1`, ...) for a built-in
+/// `StoreWorldProgram` (R23 P1 #1).
+pub fn collect_verified_store_world_builtin_call_sites(
+    program: StoreWorldProgram,
+    verified_callees: &[VerifiedStoreWorldCalleeInfo],
+) -> Result<Vec<VerifiedCallSiteInfo>, PccElfError> {
+    let mut sites = Vec::with_capacity(program.expected_call_site_callee_indices().len());
+    for (site_idx, &callee_idx) in program
+        .expected_call_site_callee_indices()
+        .iter()
+        .enumerate()
+    {
+        let callee = verified_callees.get(callee_idx).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                format!(
+                    "built-in StoreWorld `{}` call site {site_idx} references callee_idx {callee_idx} out of bounds (callees.len() = {})",
+                    program.canonical_name(),
+                    verified_callees.len()
+                ),
+            )
+        })?;
+        if callee.callee_idx != callee_idx {
+            return Err(PccElfError::new(
+                "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                format!(
+                    "verified_callees[{callee_idx}].callee_idx = {} (expected {callee_idx})",
+                    callee.callee_idx
+                ),
+            ));
+        }
+        sites.push(VerifiedCallSiteInfo {
+            site_id: format!("site_{site_idx}"),
+            callee_index: callee_idx,
+            callee_fn: callee.name.clone(),
+            callee_code_blake3: callee.raw_text_blake3.clone(),
+            callee_ssa_blake3: callee.ssa_blake3.clone(),
+            callee_contract_blake3: None,
+        });
+    }
+    Ok(sites)
+}
+
+/// Collect verifier-emitted canonical call-site entries (`site_0`, `site_1`, ...) directly from
+/// a consumer-parsed `StoreWorldStmt` in deterministic left-to-right source order (R23 P1 #1).
+pub fn collect_verified_store_world_ssa_call_sites(
+    stmt: &StoreWorldStmt,
+    verified_callees: &[VerifiedStoreWorldCalleeInfo],
+) -> Result<Vec<VerifiedCallSiteInfo>, PccElfError> {
+    fn visit(
+        stmt: &StoreWorldStmt,
+        verified_callees: &[VerifiedStoreWorldCalleeInfo],
+        out: &mut Vec<VerifiedCallSiteInfo>,
+    ) -> Result<(), PccElfError> {
+        match stmt {
+            StoreWorldStmt::Nop
+            | StoreWorldStmt::SetConst { .. }
+            | StoreWorldStmt::Copy { .. }
+            | StoreWorldStmt::BinOp { .. }
+            | StoreWorldStmt::Load { .. }
+            | StoreWorldStmt::LoadBE { .. }
+            | StoreWorldStmt::Store { .. }
+            | StoreWorldStmt::StoreBE { .. } => Ok(()),
+            StoreWorldStmt::Call { callee_idx, .. }
+            | StoreWorldStmt::CallSW { callee_idx, .. } => {
+                let callee = verified_callees.get(*callee_idx).ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                        format!(
+                            "StoreWorld call site {} references callee_idx {} out of bounds (callees.len() = {})",
+                            out.len(),
+                            callee_idx,
+                            verified_callees.len()
+                        ),
+                    )
+                })?;
+                if callee.callee_idx != *callee_idx {
+                    return Err(PccElfError::new(
+                        "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                        format!(
+                            "verified_callees[{callee_idx}].callee_idx = {} (expected {callee_idx})",
+                            callee.callee_idx
+                        ),
+                    ));
+                }
+                let site_id = format!("site_{}", out.len());
+                out.push(VerifiedCallSiteInfo {
+                    site_id,
+                    callee_index: *callee_idx,
+                    callee_fn: callee.name.clone(),
+                    callee_code_blake3: callee.raw_text_blake3.clone(),
+                    callee_ssa_blake3: callee.ssa_blake3.clone(),
+                    callee_contract_blake3: None,
+                });
+                Ok(())
+            }
+            StoreWorldStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                visit(then_body, verified_callees, out)?;
+                visit(else_body, verified_callees, out)
+            }
+            StoreWorldStmt::ForLoop { body, .. } => visit(body, verified_callees, out),
+            StoreWorldStmt::Pair(a, b) => {
+                visit(a, verified_callees, out)?;
+                visit(b, verified_callees, out)
+            }
+        }
+    }
+
+    let mut sites = Vec::new();
+    visit(stmt, verified_callees, &mut sites)?;
+    Ok(sites)
 }
 
 /// Strictly data-only untrusted callee layout entry (`#[serde(deny_unknown_fields)]`).
@@ -416,6 +544,10 @@ pub struct VerifyStoreWorldPccReceipt {
     pub vaddr_start: u64,
     pub vaddr_end: u64,
     pub callees: Vec<VerifiedStoreWorldCalleeInfo>,
+    /// Verifier-emitted canonical call-site-to-callee map in deterministic source order
+    /// (`site_0`, `site_1`, ...) for exact 1-to-1 site-level linkset closure (R23 P1 #1).
+    #[serde(default)]
+    pub call_sites: Vec<VerifiedCallSiteInfo>,
     /// Complete sorted deduplicated transitive ISA feature set required by this StoreWorld
     /// function and all of its direct and transitive builtin + `ssa:...` callees (R19 P1 #2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5457,6 +5589,21 @@ pub fn run_verify_store_world_pcc_with_registration(
         sw_store.as_ref(),
     );
 
+    let verified_call_sites = match &args.spec {
+        StoreWorldVerifySpec::Builtin(program) => {
+            collect_verified_store_world_builtin_call_sites(*program, &verified_callees)?
+        }
+        StoreWorldVerifySpec::SsaFile(_) => {
+            let parsed = parsed_opt.as_ref().ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                    "missing parsed StoreWorldSsaProgram for call_sites emission",
+                )
+            })?;
+            collect_verified_store_world_ssa_call_sites(parsed.body(), &verified_callees)?
+        }
+    };
+
     Ok((
         VerifyStoreWorldPccReceipt {
             schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
@@ -5480,6 +5627,7 @@ pub fn run_verify_store_world_pcc_with_registration(
             vaddr_start,
             vaddr_end: vaddr_start.saturating_add(linked_image_bytes.len() as u64),
             callees: verified_callees,
+            call_sites: verified_call_sites,
             transitive_isa_required,
             lean_binary_sha256: verified_toolchain.lean_binary_sha256,
             lean_ms: lean_out.elapsed_ms,
@@ -7028,5 +7176,80 @@ fn sw_parent_mixed(buf.u8 %a, buf.u8 %b, %n: i64, buf.u8 %out) -> i64 {{
             ],
             "transitive StoreWorld ISA union must preserve orthogonal avx2+popcnt AND avx512bw+avx512f plus OS XCR0 state"
         );
+    }
+
+    #[test]
+    fn r23_p1_1_store_world_call_sites_emit_canonical_source_order_for_builtin_and_ssa() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let fnv = reg.find_by_name("fnv1a_hash_u8").expect("fnv1a_hash_u8");
+        let beq = reg
+            .find_by_name("bytes_eq_avx512")
+            .expect("bytes_eq_avx512");
+
+        // 1. Built-in `kv_wire_tx` emits `site_0` -> fnv1a_hash_u8, `site_1` -> bytes_eq_avx512.
+        let kv_callees = vec![
+            VerifiedStoreWorldCalleeInfo {
+                callee_idx: 0,
+                name: fnv.canonical_name.clone(),
+                builtin_kind: Some(BuiltinCalleeKind::Fnv1aHashU8),
+                ssa_blake3: fnv.ssa_blake3.clone(),
+                raw_text_blake3: fnv.raw_text_blake3.clone(),
+                text_blake3: fnv.text_blake3.clone(),
+                target_offset: 2848,
+                byte_len: fnv.text_bytes.len(),
+                arity: fnv.arity,
+                static_stack_bytes: fnv.static_stack_bytes,
+                isa_required: vec![],
+            },
+            VerifiedStoreWorldCalleeInfo {
+                callee_idx: 1,
+                name: beq.canonical_name.clone(),
+                builtin_kind: Some(BuiltinCalleeKind::BytesEqAvx512),
+                ssa_blake3: beq.ssa_blake3.clone(),
+                raw_text_blake3: beq.raw_text_blake3.clone(),
+                text_blake3: beq.text_blake3.clone(),
+                target_offset: 2896,
+                byte_len: beq.text_bytes.len(),
+                arity: beq.arity,
+                static_stack_bytes: beq.static_stack_bytes,
+                isa_required: vec!["avx512bw".to_string(), "avx512f".to_string()],
+            },
+        ];
+        let kv_sites =
+            collect_verified_store_world_builtin_call_sites(StoreWorldProgram::KvWireTx, &kv_callees)
+                .expect("kv_wire_tx builtin call sites");
+        assert_eq!(kv_sites.len(), 2);
+        assert_eq!(kv_sites[0].site_id, "site_0");
+        assert_eq!(kv_sites[0].callee_index, 0);
+        assert_eq!(kv_sites[0].callee_fn, "fnv1a_hash_u8");
+        assert_eq!(kv_sites[1].site_id, "site_1");
+        assert_eq!(kv_sites[1].callee_index, 1);
+        assert_eq!(kv_sites[1].callee_fn, "bytes_eq_avx512");
+
+        // 2. StoreWorld SSA with two distinct call sites invoking the SAME callee emits `site_0` & `site_1`.
+        let stmt = StoreWorldStmt::Pair(
+            Box::new(StoreWorldStmt::Call {
+                dst: 3,
+                callee_idx: 0,
+                callee_hash: Blake3Hex::parse(&fnv.ssa_blake3).expect("fnv hash"),
+                args: vec![0, 1],
+            }),
+            Box::new(StoreWorldStmt::Call {
+                dst: 4,
+                callee_idx: 0,
+                callee_hash: Blake3Hex::parse(&fnv.ssa_blake3).expect("fnv hash"),
+                args: vec![0, 1],
+            }),
+        );
+        let one_callee = vec![kv_callees[0].clone()];
+        let ssa_sites = collect_verified_store_world_ssa_call_sites(&stmt, &one_callee)
+            .expect("ssa dual-site call sites");
+        assert_eq!(ssa_sites.len(), 2);
+        assert_eq!(ssa_sites[0].site_id, "site_0");
+        assert_eq!(ssa_sites[0].callee_index, 0);
+        assert_eq!(ssa_sites[0].callee_code_blake3, fnv.raw_text_blake3);
+        assert_eq!(ssa_sites[1].site_id, "site_1");
+        assert_eq!(ssa_sites[1].callee_index, 0);
+        assert_eq!(ssa_sites[1].callee_code_blake3, fnv.raw_text_blake3);
     }
 }
