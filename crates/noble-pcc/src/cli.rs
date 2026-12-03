@@ -22,7 +22,7 @@ use crate::pcc_mem::{
 };
 use crate::pcc_report::{
     run_check_coverage_gate_with_options, run_coverage_report, CoverageGateOptions,
-    CoverageReportArgs,
+    CoverageReportArgs, StoreWorldCoveragePolicy,
 };
 use crate::refinement_store::{
     parse_u64_dec_or_hex, resolve_and_check_call, run_propagate_hash, run_register_refinement,
@@ -78,6 +78,59 @@ pub fn parse_lean_trust_options(args: &[String]) -> Result<LeanTrustOptions, Pcc
         expected_source_closure,
         expected_olean_blake3,
         require_pinned_oleans,
+    })
+}
+
+/// Parse `noble-pcc coverage-report` CLI flags into a validated `CoverageReportArgs`.
+pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs, PccElfError> {
+    let elf_path = match cli_arg_val(rest, "--elf") {
+        Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+        _ => {
+            return Err(PccElfError::new(
+                "E_USAGE",
+                "coverage-report requires --elf <PATH.elf> [--receipt <RECEIPT.json>]... [--out <REPORT.json>] [--require-independent-kernel] [--require-extraction-policy <strict-match-elf|static-pvh|dynamic-symbol>]",
+            ));
+        }
+    };
+    let receipt_paths = cli_arg_vals(rest, "--receipt")
+        .map(|v| v.into_iter().map(PathBuf::from).collect())
+        .map_err(|msg| PccElfError::new("E_USAGE", msg))?;
+    let out_path = cli_arg_val(rest, "--out").map(PathBuf::from);
+    if cli_has_flag(rest, "--out")
+        && out_path
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .is_none_or(|v| v.trim().is_empty() || v.starts_with("--"))
+    {
+        return Err(PccElfError::new(
+            "E_USAGE",
+            "coverage-report --out requires <REPORT.json>",
+        ));
+    }
+    let require_independent_kernel = cli_has_flag(rest, "--require-independent-kernel");
+    let extraction_policy = if cli_has_flag(rest, "--require-extraction-policy") {
+        let raw = cli_arg_val(rest, "--require-extraction-policy").ok_or_else(|| {
+            PccElfError::new(
+                "E_USAGE",
+                "coverage-report --require-extraction-policy requires <strict-match-elf|static-pvh|dynamic-symbol>",
+            )
+        })?;
+        if raw.trim().is_empty() || raw.starts_with("--") {
+            return Err(PccElfError::new(
+                "E_USAGE",
+                "coverage-report --require-extraction-policy requires <strict-match-elf|static-pvh|dynamic-symbol>",
+            ));
+        }
+        StoreWorldCoveragePolicy::parse_cli(&raw)?
+    } else {
+        StoreWorldCoveragePolicy::StrictMatchElf
+    };
+    Ok(CoverageReportArgs {
+        elf_path,
+        receipt_paths,
+        out_path,
+        require_independent_kernel,
+        extraction_policy,
     })
 }
 
@@ -1124,45 +1177,19 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             true
         }
         "coverage-report" => {
-            let elf_path = match cli_arg_val(rest, "--elf") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-                _ => {
+            let cargs = match parse_coverage_report_args(rest) {
+                Ok(c) => c,
+                Err(err) => {
                     println!(
                         "{}",
-                        serde_json::json!({"status":"error","error_code":"E_USAGE","error":"coverage-report requires --elf <PATH.elf> [--receipt <RECEIPT.json>]... [--out <REPORT.json>]"})
+                        serde_json::json!({
+                            "status": "error",
+                            "error_code": err.code,
+                            "error": err.message,
+                        })
                     );
                     std::process::exit(2);
                 }
-            };
-            let receipt_paths = match cli_arg_vals(rest, "--receipt") {
-                Ok(v) => v.into_iter().map(PathBuf::from).collect(),
-                Err(msg) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","error_code":"E_USAGE","error":msg})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let out_path = cli_arg_val(rest, "--out").map(PathBuf::from);
-            if cli_has_flag(rest, "--out")
-                && out_path
-                    .as_deref()
-                    .and_then(|p| p.to_str())
-                    .is_none_or(|v| v.trim().is_empty() || v.starts_with("--"))
-            {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error_code":"E_USAGE","error":"coverage-report --out requires <REPORT.json>"})
-                );
-                std::process::exit(2);
-            }
-            let require_independent_kernel = cli_has_flag(rest, "--require-independent-kernel");
-            let cargs = CoverageReportArgs {
-                elf_path,
-                receipt_paths,
-                out_path,
-                require_independent_kernel,
             };
             match run_coverage_report(&cargs) {
                 Ok(report) => {
@@ -1276,5 +1303,202 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pcc_elf::{
+        PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
+        PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
+    };
+    use crate::pcc_store_world::{
+        StoreWorldExtractionMode, StoreWorldIndependentKernelReport, VerifyStoreWorldPccReceipt,
+        PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+    };
+    use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
+
+    fn to_args(slice: &[&str]) -> Vec<String> {
+        slice.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn coverage_report_cli_parses_extraction_policy_and_rejects_invalid() {
+        let def = parse_coverage_report_args(&to_args(&["--elf", "a.elf"])).unwrap();
+        assert_eq!(def.extraction_policy, StoreWorldCoveragePolicy::StrictMatchElf);
+        assert_eq!(def.extraction_policy.as_str(), "strict-match-elf");
+
+        let p_strict = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "a.elf",
+            "--require-extraction-policy",
+            "strict-match-elf",
+        ]))
+        .unwrap();
+        assert_eq!(
+            p_strict.extraction_policy,
+            StoreWorldCoveragePolicy::StrictMatchElf
+        );
+
+        let p_static = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "a.elf",
+            "--require-extraction-policy",
+            "static-pvh",
+        ]))
+        .unwrap();
+        assert_eq!(
+            p_static.extraction_policy,
+            StoreWorldCoveragePolicy::RequireStaticPvhVaddr
+        );
+        assert_eq!(p_static.extraction_policy.as_str(), "static-pvh");
+
+        let p_dyn = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "a.elf",
+            "--require-extraction-policy",
+            "dynamic-symbol",
+        ]))
+        .unwrap();
+        assert_eq!(
+            p_dyn.extraction_policy,
+            StoreWorldCoveragePolicy::RequireDynamicSymbol
+        );
+        assert_eq!(p_dyn.extraction_policy.as_str(), "dynamic-symbol");
+
+        let err_bad = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "a.elf",
+            "--require-extraction-policy",
+            "bogus-policy",
+        ]))
+        .expect_err("invalid extraction policy must fail closed with E_USAGE");
+        assert_eq!(err_bad.code, "E_USAGE");
+
+        let err_missing = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "a.elf",
+            "--require-extraction-policy",
+        ]))
+        .expect_err("missing extraction policy value must fail closed with E_USAGE");
+        assert_eq!(err_missing.code, "E_USAGE");
+
+        let err_flag_val = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "a.elf",
+            "--require-extraction-policy",
+            "--require-independent-kernel",
+        ]))
+        .expect_err("flag-like extraction policy value must fail closed with E_USAGE");
+        assert_eq!(err_flag_val.code, "E_USAGE");
+    }
+
+    #[test]
+    fn coverage_report_cli_static_pvh_policy_rejects_dynamic_symbol_receipt() {
+        // Minimal valid ET_DYN ELF64 with one RX PT_LOAD segment at vaddr 0x1000.
+        let fn_bytes = [
+            0x53u8, 0x48, 0x83, 0xec, 0x60, 0x48, 0x83, 0xc4, 0x60, 0x5b, 0xc3, 0x90,
+        ];
+        let text_off: usize = 0x1000;
+        let text_vaddr: u64 = 0x1000;
+        let mut elf = vec![0u8; text_off + fn_bytes.len()];
+        elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        // Single PT_LOAD PF_R|PF_X
+        let b = 64usize;
+        elf[b..b + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[b + 4..b + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        elf[b + 8..b + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+        elf[b + 16..b + 24].copy_from_slice(&text_vaddr.to_le_bytes());
+        elf[b + 24..b + 32].copy_from_slice(&text_vaddr.to_le_bytes());
+        elf[b + 32..b + 40].copy_from_slice(&(fn_bytes.len() as u64).to_le_bytes());
+        elf[b + 40..b + 48].copy_from_slice(&(fn_bytes.len() as u64).to_le_bytes());
+        elf[b + 48..b + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[text_off..text_off + fn_bytes.len()].copy_from_slice(&fn_bytes);
+
+        let receipt = VerifyStoreWorldPccReceipt {
+            schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            program: "ssa:cli_policy_test".to_string(),
+            fn_name: "cli_policy_test".to_string(),
+            ssa_blake3: Some(blake3::hash(b"ssa:cli_policy_test").to_hex().to_string()),
+            stmt_blake3: blake3::hash(b"cli_policy_test:stmt").to_hex().to_string(),
+            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            elf_blake3: blake3::hash(&elf).to_hex().to_string(),
+            extraction_mode: Some(StoreWorldExtractionMode::DynamicSymbol),
+            caller_len: fn_bytes.len(),
+            linked_text_len: fn_bytes.len(),
+            frame_bytes: 96,
+            static_stack_bound_bytes: 104,
+            linked_text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            raw_linked_text_blake3: blake3::hash(&fn_bytes).to_hex().to_string(),
+            verified_linked_text_hex: bytes_to_hex(&fn_bytes),
+            vaddr_start: text_vaddr,
+            vaddr_end: text_vaddr + fn_bytes.len() as u64,
+            callees: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 42,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            independent_kernel_recheck: Some(StoreWorldIndependentKernelReport {
+                nanoda_passed: true,
+                nanoda_ms: 120,
+                nanoda_declarations_checked: 4100,
+                nanoda_stack_size_bytes: 8_388_608,
+                leanexport_ms: 30,
+                exported_bytes: 131072,
+                export_blake3: blake3::hash(b"cli-policy-export").to_hex().to_string(),
+                export_format_version: "3.1.0".to_string(),
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: 210,
+                leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+            }),
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-pcc-cli-policy-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let elf_path = tmp_dir.join("dyn.elf");
+        let receipt_path = tmp_dir.join("dyn_receipt.json");
+        std::fs::write(&elf_path, &elf).unwrap();
+        std::fs::write(&receipt_path, serde_json::to_string(&receipt).unwrap()).unwrap();
+
+        let args = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--receipt",
+            receipt_path.to_str().unwrap(),
+            "--require-extraction-policy",
+            "static-pvh",
+        ]))
+        .expect("parse coverage-report CLI args");
+        assert_eq!(
+            args.extraction_policy,
+            StoreWorldCoveragePolicy::RequireStaticPvhVaddr
+        );
+
+        let err = run_coverage_report(&args)
+            .expect_err("--require-extraction-policy static-pvh must reject DynamicSymbol receipt");
+        assert_eq!(err.code, "E_PCC_REPORT_POLICY_MISMATCH");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

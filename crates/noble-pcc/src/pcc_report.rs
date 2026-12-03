@@ -54,13 +54,28 @@ use crate::pcc_mem::{
     ANCHORED_SOURCE_CLOSURE, PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3,
 };
 use crate::pcc_store_world::{
-    StoreWorldExtractionMode, VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA,
+    render_store_world_pcc_lean_module, StoreWorldExtractionMode, StoreWorldProgram,
+    VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN,
     PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
 };
 
 /// Strict 8 MiB `nanoda_bin` stack limit enforced across ALL schemas under
 /// `--require-independent-kernel` (`E_PCC_NANODA_STACK_LIMIT_MISMATCH` if violated).
 pub const REQUIRED_NANODA_STACK_BYTES: u64 = 8_388_608;
+
+/// Maximum executable byte span allowed for static PVH StoreWorld extraction (256 KiB).
+/// Shares the single compile-time `const` with `pcc_elf::MAX_PCC_LINKED_TEXT_BYTES` and
+/// `verify-store-world-pcc --vaddr`.
+pub const MAX_STATIC_STORE_WORLD_BYTES: usize = MAX_PCC_LINKED_TEXT_BYTES;
+
+/// Realistic minimum compiled x86_64 code size for canonical built-in `wire_echo_be`
+/// (real `noble-lower` emission is 366 B; rejects impossible stub/synthetic fixtures such as
+/// 12-byte prologue/epilogue snippets under strict provenance).
+pub const MIN_BUILTIN_WIRE_ECHO_BE_BYTES: usize = 256;
+
+/// Realistic minimum compiled x86_64 code size for canonical built-in `kv_wire_tx`
+/// (real `noble-lower` emission is 3,030 B linked / 2,846 B caller + 2 callees).
+pub const MIN_BUILTIN_KV_WIRE_TX_BYTES: usize = 1_024;
 
 /// Schema tag for consumer-derived loader-view ELF64 coverage reports.
 pub const PCC_COVERAGE_REPORT_SCHEMA: &str = "noble-pcc-coverage-report/v1";
@@ -146,6 +161,26 @@ pub struct VerifiedFunctionRecord {
     pub independent_kernel_verified: bool,
 }
 
+/// Honest classification of what a `CoverageReport` actually establishes.
+///
+/// Offline JSON receipt ingestion (`noble-pcc coverage-report --receipt ...`) verifies ELF
+/// loader-view extraction, byte/range equality, and compiled-in tool/semantics pin consistency —
+/// NOT live in-process Lean kernel re-execution or an HSM-signed admission certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertEvidenceKind {
+    /// Offline JSON receipt consistency check against ELF loader-view bytes and compiled-in pins.
+    OfflineReceiptConsistencyOnly,
+}
+
+const fn default_cert_evidence_kind() -> CertEvidenceKind {
+    CertEvidenceKind::OfflineReceiptConsistencyOnly
+}
+
+const fn default_offline_receipt_consistency_only() -> bool {
+    true
+}
+
 /// Authoritative, canonical consumer-derived loader-view ELF64 coverage report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageReport {
@@ -160,9 +195,17 @@ pub struct CoverageReport {
     ///
     /// **Honest trust disclosure:** offline JSON receipt ingestion still relies on a trusted
     /// receipt transport channel or in-process verification (offline JSON receipts are not
-    /// asymmetrically HSM-signed).
+    /// asymmetrically HSM-signed); see `cert_evidence_kind` and `offline_receipt_consistency_only`.
     #[serde(default)]
     pub provenance_verified: bool,
+    /// Honest evidence classification distinguishing offline receipt/ELF consistency from live
+    /// kernel re-verification or signed admission certificates.
+    #[serde(default = "default_cert_evidence_kind")]
+    pub cert_evidence_kind: CertEvidenceKind,
+    /// Explicit boolean companion to `cert_evidence_kind`: always `true` for offline JSON receipt
+    /// coverage reports.
+    #[serde(default = "default_offline_receipt_consistency_only")]
+    pub offline_receipt_consistency_only: bool,
     pub exec_segments: Vec<ExecSegmentRange>,
     pub merged_verified_ranges: Vec<VaddrRange>,
     pub verified_functions: Vec<VerifiedFunctionRecord>,
@@ -208,7 +251,7 @@ pub struct CoverageGateFailure {
 }
 
 /// CLI/library arguments for `noble-pcc coverage-report`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoverageReportArgs {
     pub elf_path: PathBuf,
     pub receipt_paths: Vec<PathBuf>,
@@ -217,6 +260,10 @@ pub struct CoverageReportArgs {
     /// (`nanoda_bin` + `leanchecker-paranoid --fresh`) fail-closed with
     /// `E_PCC_INDEPENDENT_KERNEL_REQUIRED`.
     pub require_independent_kernel: bool,
+    /// Consumer-enforced StoreWorld extraction policy (`StrictMatchElf` by default; deployments
+    /// targeting static PVH unikernels can enforce `RequireStaticPvhVaddr` via
+    /// `--require-extraction-policy static-pvh`).
+    pub extraction_policy: StoreWorldCoveragePolicy,
 }
 
 #[derive(Clone, Debug)]
@@ -949,17 +996,42 @@ pub fn extract_verified_record_from_receipt_json(
 ///
 /// The consumer—NEVER the receipt's self-reported `extraction_mode`—decides which ELF loader
 /// invariants must hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StoreWorldCoveragePolicy {
     /// Enforce exact loader-view verification matching the target ELF:
     /// - Static PVH ELF (`enforce_static_pvh_vaddr_policy` passes): requires `StaticPvhVaddr`.
     /// - Dynamic ELF: requires `DynamicSymbol` with live `extract_elf_symbol_text_with_max_bytes`
     ///   re-extraction and exact `(vaddr, len, bytes)` equality.
+    #[default]
     StrictMatchElf,
     /// Require static PVH vaddr extraction (`StaticPvhVaddr`) + `enforce_static_pvh_vaddr_policy`.
     RequireStaticPvhVaddr,
     /// Require dynamic symbol extraction (`DynamicSymbol`) + live symbol re-extraction.
     RequireDynamicSymbol,
+}
+
+impl StoreWorldCoveragePolicy {
+    pub fn parse_cli(raw: &str) -> Result<Self, PccElfError> {
+        match raw.trim() {
+            "strict-match-elf" => Ok(Self::StrictMatchElf),
+            "static-pvh" => Ok(Self::RequireStaticPvhVaddr),
+            "dynamic-symbol" => Ok(Self::RequireDynamicSymbol),
+            other => Err(PccElfError::new(
+                "E_USAGE",
+                format!(
+                    "invalid --require-extraction-policy `{other}` (expected `strict-match-elf`, `static-pvh`, or `dynamic-symbol`)"
+                ),
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StrictMatchElf => "strict-match-elf",
+            Self::RequireStaticPvhVaddr => "static-pvh",
+            Self::RequireDynamicSymbol => "dynamic-symbol",
+        }
+    }
 }
 
 /// Parse and authenticate a `noble-pcc` verification receipt JSON with optional strict
@@ -1273,6 +1345,26 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                 Ok(())
             };
 
+            let enforce_static_len_cap = |len: usize, fn_name: &str| -> Result<(), PccElfError> {
+                if len == 0 {
+                    return Err(PccElfError::new(
+                        "E_PCC_INVALID_VERIFIED_RANGE",
+                        format!(
+                            "StoreWorld PCC receipt `{fn_name}` has empty static byte range (0 bytes)"
+                        ),
+                    ));
+                }
+                if len > MAX_STATIC_STORE_WORLD_BYTES {
+                    return Err(PccElfError::new(
+                        "E_PCC_REPORT_STATIC_LEN_EXCEEDED",
+                        format!(
+                            "StoreWorld PCC receipt `{fn_name}` static interval length ({len} B) exceeds MAX_STATIC_STORE_WORLD_BYTES ({MAX_STATIC_STORE_WORLD_BYTES} B)"
+                        ),
+                    ));
+                }
+                Ok(())
+            };
+
             match receipt.extraction_mode {
                 Some(StoreWorldExtractionMode::StaticPvhVaddr) => {
                     if sw_policy == StoreWorldCoveragePolicy::RequireDynamicSymbol {
@@ -1285,6 +1377,7 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                         ));
                     }
                     enforce_static_pvh_vaddr_policy(elf_bytes)?;
+                    enforce_static_len_cap(expected_bytes.len(), &receipt.fn_name)?;
                 }
                 Some(StoreWorldExtractionMode::DynamicSymbol) => {
                     if sw_policy == StoreWorldCoveragePolicy::RequireStaticPvhVaddr {
@@ -1320,10 +1413,99 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                         ));
                     }
                     // Even in non-strict mode, NEVER allow `None` to bypass loader policy:
-                    // must satisfy either static PVH vaddr policy or exact dynamic symbol extraction.
-                    if enforce_static_pvh_vaddr_policy(elf_bytes).is_err() {
+                    // must satisfy either static PVH vaddr policy (including 256 KiB cap) or
+                    // exact dynamic symbol extraction.
+                    if enforce_static_pvh_vaddr_policy(elf_bytes).is_ok() {
+                        enforce_static_len_cap(expected_bytes.len(), &receipt.fn_name)?;
+                    } else {
                         reverify_dynamic_symbol(&receipt.fn_name)?;
                     }
+                }
+            }
+
+            // Under strict provenance (`require_independent_kernel`), enforce canonical built-in
+            // StoreWorld program invariants (minimum realistic code length, frame/stack bounds,
+            // and consumer-recomputed `stmt_blake3`) so impossible stub fixtures (e.g., 12-byte
+            // prologue/epilogue claiming `wire_echo_be`) cannot obtain `independent_kernel_verified`.
+            if require_independent_kernel {
+                if let Ok(builtin_prog) = StoreWorldProgram::parse_cli(&receipt.program) {
+                    let min_bytes = match builtin_prog {
+                        StoreWorldProgram::WireEchoBe => MIN_BUILTIN_WIRE_ECHO_BE_BYTES,
+                        StoreWorldProgram::KvWireTx => MIN_BUILTIN_KV_WIRE_TX_BYTES,
+                    };
+                    if expected_bytes.len() < min_bytes {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_BUILTIN_CODE_TOO_SHORT",
+                            format!(
+                                "StoreWorld built-in `{}` receipt linked_text_len ({} B) is below minimum realistic canonical bound ({min_bytes} B); synthetic/stub fixtures cannot satisfy strict provenance",
+                                builtin_prog.canonical_name(),
+                                expected_bytes.len()
+                            ),
+                        ));
+                    }
+                    if receipt.caller_len == 0 || receipt.caller_len > expected_bytes.len() {
+                        return Err(PccElfError::new(
+                            "E_PCC_UNVERIFIED_RECEIPT",
+                            format!(
+                                "StoreWorld built-in `{}` receipt caller_len ({}) outside [1, {}]",
+                                builtin_prog.canonical_name(),
+                                receipt.caller_len,
+                                expected_bytes.len()
+                            ),
+                        ));
+                    }
+                    if receipt.frame_bytes != builtin_prog.expected_frame_bytes()
+                        || receipt.static_stack_bound_bytes
+                            != builtin_prog.expected_static_stack_bound_bytes()
+                    {
+                        return Err(PccElfError::new(
+                            "E_PCC_UNVERIFIED_RECEIPT",
+                            format!(
+                                "StoreWorld built-in `{}` receipt frame/stack ({}/{}) disagrees with canonical ({}/{})",
+                                builtin_prog.canonical_name(),
+                                receipt.frame_bytes,
+                                receipt.static_stack_bound_bytes,
+                                builtin_prog.expected_frame_bytes(),
+                                builtin_prog.expected_static_stack_bound_bytes()
+                            ),
+                        ));
+                    }
+                    let lean_src = render_store_world_pcc_lean_module(
+                        builtin_prog,
+                        &expected_bytes[..receipt.caller_len],
+                        &expected_bytes,
+                        &receipt.callees,
+                    )?;
+                    let expected_stmt =
+                        blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_src.as_bytes());
+                    if receipt.stmt_blake3 != expected_stmt {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_STMT_MISMATCH",
+                            format!(
+                                "StoreWorld built-in `{}` receipt stmt_blake3 ({}) disagrees with recomputed consumer Lean statement digest ({expected_stmt})",
+                                builtin_prog.canonical_name(),
+                                receipt.stmt_blake3
+                            ),
+                        ));
+                    }
+                } else if receipt.program.starts_with("ssa:") {
+                    if receipt.ssa_blake3.is_none() {
+                        return Err(PccElfError::new(
+                            "E_PCC_UNVERIFIED_RECEIPT",
+                            format!(
+                                "StoreWorld SSA receipt `{}` missing required ssa_blake3 under strict provenance",
+                                receipt.fn_name
+                            ),
+                        ));
+                    }
+                } else {
+                    return Err(PccElfError::new(
+                        "E_PCC_UNVERIFIED_RECEIPT",
+                        format!(
+                            "StoreWorld receipt `{}` has unknown program `{}` (expected built-in `wire_echo_be`/`kv_wire_tx` or `ssa:<name>`)",
+                            receipt.fn_name, receipt.program
+                        ),
+                    ));
                 }
             }
 
@@ -1731,12 +1913,31 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
     }
 }
 
-/// Read, authenticate, and bind one `noble-pcc` verification receipt file against `elf_bytes`.
+/// Read, authenticate, and bind one `noble-pcc` verification receipt file against `elf_bytes`
+/// under default `StoreWorldCoveragePolicy::StrictMatchElf`.
 pub fn ingest_receipt_file(
     elf_bytes: &[u8],
     loader_view: &LoaderViewElf,
     receipt_path: &Path,
     require_independent_kernel: bool,
+) -> Result<VerifiedFunctionRecord, PccElfError> {
+    ingest_receipt_file_with_policy(
+        elf_bytes,
+        loader_view,
+        receipt_path,
+        require_independent_kernel,
+        StoreWorldCoveragePolicy::StrictMatchElf,
+    )
+}
+
+/// Read, authenticate, and bind one `noble-pcc` verification receipt file against `elf_bytes`
+/// under an explicit consumer-chosen `StoreWorldCoveragePolicy`.
+pub fn ingest_receipt_file_with_policy(
+    elf_bytes: &[u8],
+    loader_view: &LoaderViewElf,
+    receipt_path: &Path,
+    require_independent_kernel: bool,
+    sw_policy: StoreWorldCoveragePolicy,
 ) -> Result<VerifiedFunctionRecord, PccElfError> {
     let raw = fs::read_to_string(receipt_path).map_err(|e| {
         PccElfError::new(
@@ -1744,12 +1945,36 @@ pub fn ingest_receipt_file(
             format!("failed reading receipt {}: {e}", receipt_path.display()),
         )
     })?;
-    extract_verified_record_from_receipt_json_with_options(
+    extract_verified_record_from_receipt_json_with_policy(
         elf_bytes,
         loader_view,
         &raw,
         require_independent_kernel,
+        sw_policy,
     )
+}
+
+/// Build an authoritative loader-view `CoverageReport` directly from ELF64 bytes and receipt
+/// JSON strings under an explicit consumer-chosen `StoreWorldCoveragePolicy`.
+pub fn build_coverage_report_with_policy(
+    elf_bytes: &[u8],
+    receipt_jsons: &[&str],
+    require_independent_kernel: bool,
+    sw_policy: StoreWorldCoveragePolicy,
+) -> Result<CoverageReport, PccElfError> {
+    let loader_view = parse_elf64_loader_view(elf_bytes)?;
+    let mut records = Vec::with_capacity(receipt_jsons.len());
+    for raw in receipt_jsons {
+        let rec = extract_verified_record_from_receipt_json_with_policy(
+            elf_bytes,
+            &loader_view,
+            raw,
+            require_independent_kernel,
+            sw_policy,
+        )?;
+        records.push(rec);
+    }
+    compute_coverage_report(elf_bytes, records)
 }
 
 /// Compute an authoritative loader-view `CoverageReport` from raw ELF64 bytes and a set of
@@ -1843,6 +2068,8 @@ pub fn compute_coverage_report(
         verified_exec_bytes,
         unverified_text_bytes,
         provenance_verified,
+        cert_evidence_kind: CertEvidenceKind::OfflineReceiptConsistencyOnly,
+        offline_receipt_consistency_only: true,
         exec_segments: loader_view.exec_segments,
         merged_verified_ranges,
         verified_functions,
@@ -1857,18 +2084,23 @@ pub fn run_coverage_report(args: &CoverageReportArgs) -> Result<CoverageReport, 
             format!("failed reading ELF {}: {e}", args.elf_path.display()),
         )
     })?;
-    let loader_view = parse_elf64_loader_view(&elf_bytes)?;
-    let mut records = Vec::with_capacity(args.receipt_paths.len());
+    let mut receipt_raws = Vec::with_capacity(args.receipt_paths.len());
     for rp in &args.receipt_paths {
-        let rec = ingest_receipt_file(
-            &elf_bytes,
-            &loader_view,
-            rp,
-            args.require_independent_kernel,
-        )?;
-        records.push(rec);
+        let raw = fs::read_to_string(rp).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_RECEIPT_IO",
+                format!("failed reading receipt {}: {e}", rp.display()),
+            )
+        })?;
+        receipt_raws.push(raw);
     }
-    let report = compute_coverage_report(&elf_bytes, records)?;
+    let receipt_refs: Vec<&str> = receipt_raws.iter().map(String::as_str).collect();
+    let report = build_coverage_report_with_policy(
+        &elf_bytes,
+        &receipt_refs,
+        args.require_independent_kernel,
+        args.extraction_policy,
+    )?;
     if let Some(ref out_path) = args.out_path {
         let json = serde_json::to_string_pretty(&report).map_err(|e| {
             PccElfError::new(
@@ -1935,6 +2167,17 @@ fn validate_coverage_report_invariants(
             format!(
                 "{label} provenance_verified ({}) disagrees with verified_functions independent_kernel_verified recomputation ({expected_provenance})",
                 report.provenance_verified
+            ),
+        ));
+    }
+    if !report.offline_receipt_consistency_only
+        || report.cert_evidence_kind != CertEvidenceKind::OfflineReceiptConsistencyOnly
+    {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_COVERAGE_REPORT",
+            format!(
+                "{label} coverage report claims non-offline certification evidence (`cert_evidence_kind={:?}`, `offline_receipt_consistency_only={}`) which offline coverage-report ingestion cannot establish",
+                report.cert_evidence_kind, report.offline_receipt_consistency_only
             ),
         ));
     }
@@ -2859,38 +3102,127 @@ mod tests {
         elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
         let elf_blake3 = blake3::hash(&elf).to_hex().to_string();
         let lv = parse_elf64_loader_view(&elf).expect("loader view for static PVH ET_EXEC");
-        let mk_sw_receipt = || {
+        let mk_sw_receipt_12b = || {
             mk_sw_receipt_for(
                 &elf_blake3,
                 Some(StoreWorldExtractionMode::StaticPvhVaddr),
             )
         };
 
-        // 1. Authentic pinned static PVH StoreWorld receipt passes strict mode & sets provenance_verified=true!
-        let rec_ok = extract_verified_record_from_receipt_json_with_options(
+        // 1a. Synthetic 12-byte `wire_echo_be` fixture:
+        //     - Positive EXTRACTION CONSISTENCY under non-strict mode (`require_independent_kernel=false`),
+        //       honestly marking `provenance_verified=false` and `offline_receipt_consistency_only=true`.
+        let rec_extract_only = extract_verified_record_from_receipt_json_with_options(
             &elf,
             &lv,
+            &serde_json::to_string(&mk_sw_receipt_12b()).unwrap(),
+            false,
+        )
+        .expect("12-byte synthetic fixture passes non-strict ELF extraction consistency");
+        assert_eq!(rec_extract_only.fn_name, "wire_echo_be");
+        assert_eq!(rec_extract_only.vaddr_start, 0x1020);
+        assert_eq!(rec_extract_only.vaddr_end, 0x102c);
+        assert_eq!(rec_extract_only.stack_bound, Some(104));
+        assert!(!rec_extract_only.independent_kernel_verified);
+        let rep_extract_only = compute_coverage_report(&elf, vec![rec_extract_only]).unwrap();
+        assert_eq!(rep_extract_only.verified_exec_bytes, 12);
+        assert!(!rep_extract_only.provenance_verified);
+        assert_eq!(
+            rep_extract_only.cert_evidence_kind,
+            CertEvidenceKind::OfflineReceiptConsistencyOnly
+        );
+        assert!(rep_extract_only.offline_receipt_consistency_only);
+
+        //     - NEGATIVE CERTIFICATION under strict mode (`require_independent_kernel=true`):
+        //       impossible 12-byte stub for canonical `wire_echo_be` (real is 366 B) MUST fail closed!
+        let err_stub = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_sw_receipt_12b()).unwrap(),
+            true,
+        )
+        .expect_err("12-byte synthetic wire_echo_be fixture MUST NOT pass strict provenance");
+        assert_eq!(err_stub.code, "E_PCC_REPORT_BUILTIN_CODE_TOO_SHORT");
+
+        // Build a realistic 366-byte `wire_echo_be` static PVH fixture with consumer-recomputed
+        // `stmt_blake3` to exercise strict provenance and all negative controls.
+        let mut real_len_bytes = vec![0x90u8; 366];
+        real_len_bytes[..fn_bytes.len()].copy_from_slice(&fn_bytes);
+        let mut exec_real = vec![0x90u8; 512];
+        exec_real[32..32 + real_len_bytes.len()].copy_from_slice(&real_len_bytes);
+        let mut elf_real = make_standard_exec_elf(&exec_real);
+        elf_real[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let elf_real_blake3 = blake3::hash(&elf_real).to_hex().to_string();
+        let lv_real = parse_elf64_loader_view(&elf_real).expect("loader view for 366B PVH ELF");
+        let real_lean_src = render_store_world_pcc_lean_module(
+            StoreWorldProgram::WireEchoBe,
+            &real_len_bytes,
+            &real_len_bytes,
+            &[],
+        )
+        .expect("render canonical wire_echo_be lean statement");
+        let real_stmt_blake3 =
+            blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, real_lean_src.as_bytes());
+        let mk_sw_receipt = || {
+            let mut r = mk_sw_receipt_for(
+                &elf_real_blake3,
+                Some(StoreWorldExtractionMode::StaticPvhVaddr),
+            );
+            r.stmt_blake3 = real_stmt_blake3.clone();
+            r.caller_len = real_len_bytes.len();
+            r.linked_text_len = real_len_bytes.len();
+            r.linked_text_blake3 = hash_pcc_text_bytes(&real_len_bytes);
+            r.raw_linked_text_blake3 = blake3::hash(&real_len_bytes).to_hex().to_string();
+            r.verified_linked_text_hex = bytes_to_hex(&real_len_bytes);
+            r.vaddr_start = 0x1020;
+            r.vaddr_end = 0x1020 + real_len_bytes.len() as u64;
+            r
+        };
+
+        // 1a-ii. Realistic-length `wire_echo_be` with forged `stmt_blake3` MUST fail closed!
+        let mut bad_stmt = mk_sw_receipt();
+        bad_stmt.stmt_blake3 = blake3::hash(b"wire_echo_be:forged-stmt")
+            .to_hex()
+            .to_string();
+        let err_stmt = extract_verified_record_from_receipt_json_with_options(
+            &elf_real,
+            &lv_real,
+            &serde_json::to_string(&bad_stmt).unwrap(),
+            true,
+        )
+        .expect_err("forged stmt_blake3 on built-in wire_echo_be must fail closed");
+        assert_eq!(err_stmt.code, "E_PCC_REPORT_STMT_MISMATCH");
+
+        // 1a-iii. Realistic-length (366 B) pinned static PVH `wire_echo_be` receipt with matching
+        //         consumer-recomputed `stmt_blake3` passes strict mode, while still honestly
+        //         disclosing `offline_receipt_consistency_only == true`.
+        let rec_ok = extract_verified_record_from_receipt_json_with_options(
+            &elf_real,
+            &lv_real,
             &serde_json::to_string(&mk_sw_receipt()).unwrap(),
             true,
         )
-        .expect("authentic pinned static PVH StoreWorld receipt passes");
+        .expect("realistic-length pinned static PVH StoreWorld receipt passes");
         assert_eq!(rec_ok.fn_name, "wire_echo_be");
         assert_eq!(rec_ok.vaddr_start, 0x1020);
-        assert_eq!(rec_ok.vaddr_end, 0x102c);
+        assert_eq!(rec_ok.vaddr_end, 0x1020 + 366);
         assert_eq!(rec_ok.stack_bound, Some(104));
         assert!(rec_ok.independent_kernel_verified);
-        let rep = compute_coverage_report(&elf, vec![rec_ok]).unwrap();
-        assert_eq!(rep.verified_exec_bytes, 12);
+        let rep = compute_coverage_report(&elf_real, vec![rec_ok]).unwrap();
+        assert_eq!(rep.verified_exec_bytes, 366);
         assert!(rep.provenance_verified);
+        assert_eq!(
+            rep.cert_evidence_kind,
+            CertEvidenceKind::OfflineReceiptConsistencyOnly
+        );
+        assert!(rep.offline_receipt_consistency_only);
 
         // 1b. Claiming `DynamicSymbol` on a static PVH ET_EXEC ELF MUST fail closed!
-        let dyn_on_pvh = mk_sw_receipt_for(
-            &elf_blake3,
-            Some(StoreWorldExtractionMode::DynamicSymbol),
-        );
+        let mut dyn_on_pvh = mk_sw_receipt();
+        dyn_on_pvh.extraction_mode = Some(StoreWorldExtractionMode::DynamicSymbol);
         let err_dyn_on_pvh = extract_verified_record_from_receipt_json_with_options(
-            &elf,
-            &lv,
+            &elf_real,
+            &lv_real,
             &serde_json::to_string(&dyn_on_pvh).unwrap(),
             true,
         )
@@ -2899,8 +3231,8 @@ mod tests {
 
         // 1c. Explicit consumer policy `RequireDynamicSymbol` rejects `StaticPvhVaddr`!
         let err_pol = extract_verified_record_from_receipt_json_with_policy(
-            &elf,
-            &lv,
+            &elf_real,
+            &lv_real,
             &serde_json::to_string(&mk_sw_receipt()).unwrap(),
             true,
             StoreWorldCoveragePolicy::RequireDynamicSymbol,
@@ -2912,8 +3244,8 @@ mod tests {
         let mut bad_sem = mk_sw_receipt();
         bad_sem.semantics_blake3 = PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string();
         let err_sem = extract_verified_record_from_receipt_json_with_options(
-            &elf,
-            &lv,
+            &elf_real,
+            &lv_real,
             &serde_json::to_string(&bad_sem).unwrap(),
             true,
         )
@@ -2928,8 +3260,8 @@ mod tests {
             .unwrap()
             .nanoda_sha256 = blake3::hash(b"fake-nanoda").to_hex().to_string();
         let err_tool = extract_verified_record_from_receipt_json_with_options(
-            &elf,
-            &lv,
+            &elf_real,
+            &lv_real,
             &serde_json::to_string(&bad_tool).unwrap(),
             true,
         )
@@ -2940,8 +3272,8 @@ mod tests {
         let mut legacy_status = mk_sw_receipt();
         legacy_status.status = "ok".to_string();
         let err_status = extract_verified_record_from_receipt_json_with_options(
-            &elf,
-            &lv,
+            &elf_real,
+            &lv_real,
             &serde_json::to_string(&legacy_status).unwrap(),
             false,
         )
@@ -2952,8 +3284,8 @@ mod tests {
         let mut wrong_elf = mk_sw_receipt();
         wrong_elf.elf_blake3 = blake3::hash(b"other-elf-image").to_hex().to_string();
         let err_elf = extract_verified_record_from_receipt_json_with_options(
-            &elf,
-            &lv,
+            &elf_real,
+            &lv_real,
             &serde_json::to_string(&wrong_elf).unwrap(),
             true,
         )
@@ -2962,7 +3294,7 @@ mod tests {
 
         // 6. `static_pvh_vaddr` receipt applied to an ET_DYN ELF MUST fail closed even when
         //    the executable bytes AND elf_blake3 match!
-        let mut dyn_elf = elf.clone();
+        let mut dyn_elf = elf_real.clone();
         dyn_elf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
         let dyn_lv = parse_elf64_loader_view(&dyn_elf).expect("loader view for ET_DYN");
         let mut pvh_on_dyn = mk_sw_receipt();
@@ -2979,7 +3311,7 @@ mod tests {
 
         // 7. `static_pvh_vaddr` receipt applied to an ET_EXEC ELF with `p_paddr != p_vaddr`
         //    MUST fail closed even when the executable bytes AND elf_blake3 match!
-        let mut bad_paddr_elf = elf.clone();
+        let mut bad_paddr_elf = elf_real.clone();
         bad_paddr_elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
         // PHDR 0 starts at offset 64; p_paddr is at PHDR+24 = offset 88.
         bad_paddr_elf[88..96].copy_from_slice(&0x9999_0000u64.to_le_bytes());
@@ -3264,18 +3596,39 @@ mod tests {
             ),
         };
 
-        // 1. Genuine dynamic ELF with matching PT_DYNAMIC symbol passes strict mode!
+        // 1a. Synthetic 12-byte DynamicSymbol fixture:
+        //     - Positive EXTRACTION CONSISTENCY under non-strict mode (`require_independent_kernel=false`):
+        //       symbol re-extraction succeeds, with `independent_kernel_verified=false` and
+        //       `offline_receipt_consistency_only=true`.
         let rec = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_dyn_receipt()).unwrap(),
+            false,
+        )
+        .expect("12-byte DynamicSymbol fixture passes non-strict ELF symbol extraction consistency");
+        assert_eq!(rec.fn_name, "wire_echo_be");
+        assert_eq!(rec.vaddr_start, vaddr);
+        assert_eq!(rec.vaddr_end, vaddr + fn_bytes.len() as u64);
+        assert!(!rec.independent_kernel_verified);
+        let rep = compute_coverage_report(&elf, vec![rec]).unwrap();
+        assert!(!rep.provenance_verified);
+        assert_eq!(
+            rep.cert_evidence_kind,
+            CertEvidenceKind::OfflineReceiptConsistencyOnly
+        );
+        assert!(rep.offline_receipt_consistency_only);
+
+        // 1b. NEGATIVE CERTIFICATION under strict mode (`require_independent_kernel=true`):
+        //     impossible 12-byte stub for built-in `wire_echo_be` MUST fail closed!
+        let err_stub = extract_verified_record_from_receipt_json_with_options(
             &elf,
             &lv,
             &serde_json::to_string(&mk_dyn_receipt()).unwrap(),
             true,
         )
-        .expect("genuine DynamicSymbol StoreWorld receipt passes");
-        assert_eq!(rec.fn_name, "wire_echo_be");
-        assert_eq!(rec.vaddr_start, vaddr);
-        assert_eq!(rec.vaddr_end, vaddr + fn_bytes.len() as u64);
-        assert!(rec.independent_kernel_verified);
+        .expect_err("12-byte synthetic DynamicSymbol wire_echo_be MUST fail strict provenance");
+        assert_eq!(err_stub.code, "E_PCC_REPORT_BUILTIN_CODE_TOO_SHORT");
 
         // 2. Wrong symbol name rejects fail-closed with E_PCC_REPORT_SYMBOL_MISMATCH!
         let mut wrong_sym = mk_dyn_receipt();
@@ -3317,6 +3670,125 @@ mod tests {
         )
         .expect_err("RequireStaticPvhVaddr must reject DynamicSymbol receipt");
         assert_eq!(err_pol.code, "E_PCC_REPORT_POLICY_MISMATCH");
+    }
+
+    #[test]
+    fn store_world_static_extraction_rejects_oversized_262145_byte_interval() {
+        let oversized_len = MAX_STATIC_STORE_WORLD_BYTES + 1;
+        assert_eq!(oversized_len, 262_145);
+        let exec = vec![0x90u8; oversized_len];
+        let mut elf = make_standard_exec_elf(&exec);
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let elf_blake3 = blake3::hash(&elf).to_hex().to_string();
+        let lv = parse_elf64_loader_view(&elf).expect("loader view for oversized PVH ELF");
+
+        let receipt = VerifyStoreWorldPccReceipt {
+            schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            program: "ssa:oversized_probe".to_string(),
+            fn_name: "oversized_probe".to_string(),
+            ssa_blake3: Some(blake3::hash(b"ssa:oversized_probe").to_hex().to_string()),
+            stmt_blake3: blake3::hash(b"oversized_probe:stmt").to_hex().to_string(),
+            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            elf_blake3,
+            extraction_mode: Some(StoreWorldExtractionMode::StaticPvhVaddr),
+            caller_len: oversized_len,
+            linked_text_len: oversized_len,
+            frame_bytes: 96,
+            static_stack_bound_bytes: 104,
+            linked_text_blake3: hash_pcc_text_bytes(&exec),
+            raw_linked_text_blake3: blake3::hash(&exec).to_hex().to_string(),
+            verified_linked_text_hex: bytes_to_hex(&exec),
+            vaddr_start: 0x1000,
+            vaddr_end: 0x1000 + oversized_len as u64,
+            callees: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 42,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            independent_kernel_recheck: Some(
+                crate::pcc_store_world::StoreWorldIndependentKernelReport {
+                    nanoda_passed: true,
+                    nanoda_ms: 120,
+                    nanoda_declarations_checked: 4100,
+                    nanoda_stack_size_bytes: 8_388_608,
+                    leanexport_ms: 30,
+                    exported_bytes: 131072,
+                    export_blake3: blake3::hash(b"sw-oversized-export").to_hex().to_string(),
+                    export_format_version: "3.1.0".to_string(),
+                    axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                    leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                    nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                    leanchecker_paranoid_passed: true,
+                    leanchecker_paranoid_ms: 210,
+                    leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256
+                        .to_string(),
+                },
+            ),
+        };
+        let raw = serde_json::to_string(&receipt).unwrap();
+
+        for strict in [false, true] {
+            let err = extract_verified_record_from_receipt_json_with_policy(
+                &elf,
+                &lv,
+                &raw,
+                strict,
+                StoreWorldCoveragePolicy::RequireStaticPvhVaddr,
+            )
+            .expect_err("262_145 B static StoreWorld interval MUST fail closed");
+            assert_eq!(err.code, "E_PCC_REPORT_STATIC_LEN_EXCEEDED");
+        }
+    }
+
+    #[test]
+    fn committed_hw56_and_nssa2b_coverage_reports_remain_compatible() {
+        let receipts_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../verification/gpu-lower/receipts");
+
+        // 1. Committed hw56 coverage reports deserialize cleanly with honest defaults & pass gate.
+        let hw56_raw =
+            fs::read_to_string(receipts_dir.join("hw56-6kernel-virtio-unikernel-receipt.json"))
+                .expect("read hw56 receipt");
+        let hw56_json: serde_json::Value = serde_json::from_str(&hw56_raw).unwrap();
+        let baseline: CoverageReport = serde_json::from_value(
+            hw56_json["monotonic_coverage_gate"]["baseline_4kernel_loader_view_report"].clone(),
+        )
+        .expect("deserialize committed hw56 baseline CoverageReport");
+        assert!(baseline.offline_receipt_consistency_only);
+        assert_eq!(
+            baseline.cert_evidence_kind,
+            CertEvidenceKind::OfflineReceiptConsistencyOnly
+        );
+        assert!(baseline.provenance_verified);
+        let gate = check_coverage_gate_with_options(
+            &baseline,
+            &baseline,
+            &CoverageGateOptions {
+                require_verified_slots: Some(4),
+                min_verified_exec_bytes: Some(587),
+                require_provenance: true,
+            },
+        )
+        .expect("committed hw56 baseline passes gate against itself");
+        assert!(gate.passed);
+
+        // 2. Committed nssa2b-7kernel-unikernel coverage report & StoreWorld SSA receipt schema parse cleanly.
+        let nssa2b_raw =
+            fs::read_to_string(receipts_dir.join("nssa2b-7kernel-unikernel-receipt.json"))
+                .expect("read nssa2b receipt");
+        let nssa2b_json: serde_json::Value = serde_json::from_str(&nssa2b_raw).unwrap();
+        let sw_receipt: VerifyStoreWorldPccReceipt = serde_json::from_value(
+            nssa2b_json["slot6_resp_cmd_router_pcc"]["cloud_hypervisor"]["receipt"].clone(),
+        )
+        .expect("deserialize committed nssa2b resp_cmd_router StoreWorld receipt");
+        assert_eq!(sw_receipt.program, "ssa:resp_cmd_router");
+        assert!(sw_receipt.ssa_blake3.is_some());
+        assert_eq!(sw_receipt.linked_text_len, 3984);
+        assert!(sw_receipt.linked_text_len <= MAX_STATIC_STORE_WORLD_BYTES);
     }
 
     #[test]
