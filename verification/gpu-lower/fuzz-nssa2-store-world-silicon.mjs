@@ -8,7 +8,7 @@
  * wire-view + tagged-enum (`WireOutcome`) PCC pipeline end-to-end:
  *
  * 1. Core `X86_64StoreWorldSem` independent kernel verification:
- *    - Isolated `.olean` build in `/tmp/nssa2a_olean` (0 `.olean` files in `proofs/`)
+ *    - Fresh private `0o700` `.olean` build from HEAD's `StoreWorld` closure (0 `.olean` files in `proofs/`)
  *    - `#print axioms` audit across ALL 39 exported theorems strictly subset of
  *      `["propext", "Classical.choice", "Quot.sound"]` (`0 sorryAx`, `0` native axioms)
  *    - `leanexport` + `nanoda_bin` under strict `ulimit -s 8192` (`stack_size_bytes: 8388608`,
@@ -66,7 +66,18 @@ const LEANEXPORT_BIN = path.join(LEAN_DIR, 'leanexport');
 const NANODA_BIN = path.join(LEAN_DIR, 'nanoda_bin');
 const LEANCHECKER_BIN = path.join(LEAN_DIR, 'leanchecker-paranoid');
 
-const OLEAN_DIR = process.env.NOBLE_NSSA2A_OLEAN_DIR || '/tmp/nssa2a_olean';
+const STORE_WORLD_LEAN_MODULES = [
+  'NobleMemSem',
+  'X86_64MemSem',
+  'X86_64LoopInv',
+  'X86_64Avx2Sem',
+  'X86_64Fnv1aSem',
+  'X86_64MemEqSem',
+  'X86_64CksumSem',
+  'X86_64RespIndexSem',
+  'X86_64CallLinkSem',
+  'X86_64StoreWorldSem',
+];
 const PERMITTED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 
 const CORE_THEOREMS = [
@@ -191,34 +202,17 @@ function parseAxioms(stdout, label) {
   return results;
 }
 
-function ensureOleans(leanEnv) {
-  fs.mkdirSync(OLEAN_DIR, { recursive: true });
-  const deps = [
-    'NobleMemSem',
-    'X86_64MemSem',
-    'X86_64LoopInv',
-    'X86_64Avx2Sem',
-    'X86_64Fnv1aSem',
-    'X86_64MemEqSem',
-    'X86_64CksumSem',
-    'X86_64CallLinkSem',
-    'X86_64StoreWorldSem',
-  ];
+function buildFreshStoreWorldBaseOleans(baseOleanDir, baseBuildEnv) {
   const buildMs = {};
-  for (const mod of deps) {
+  for (const mod of STORE_WORLD_LEAN_MODULES) {
     const src = path.join(PROOF_DIR, `${mod}.lean`);
-    const out = path.join(OLEAN_DIR, `${mod}.olean`);
-    const need = !fs.existsSync(out) || fs.statSync(src).mtimeMs > fs.statSync(out).mtimeMs;
-    if (need) {
-      const b = runCmd(LEAN_BIN, ['-R', PROOF_DIR, '-o', out, src], { env: leanEnv });
-      assert.equal(b.status, 0, `lean build ${mod} failed:\n${b.stderr}\n${b.stdout}`);
-      if (mod === 'X86_64StoreWorldSem') {
-        assert.equal((b.stdout + b.stderr).trim(), '', `X86_64StoreWorldSem emitted warnings:\n${b.stdout}\n${b.stderr}`);
-      }
-      buildMs[mod] = Number(b.elapsedMs.toFixed(1));
-    } else {
-      buildMs[mod] = 0;
+    const out = path.join(baseOleanDir, `${mod}.olean`);
+    const b = runCmd(LEAN_BIN, ['-R', PROOF_DIR, '-o', out, src], { env: baseBuildEnv });
+    assert.equal(b.status, 0, `lean build ${mod} failed:\n${b.stderr}\n${b.stdout}`);
+    if (mod === 'X86_64StoreWorldSem') {
+      assert.equal((b.stdout + b.stderr).trim(), '', `X86_64StoreWorldSem emitted warnings:\n${b.stdout}\n${b.stderr}`);
     }
+    buildMs[mod] = Number(b.elapsedMs.toFixed(1));
   }
   // Enforce zero .olean files left inside verification/gpu-lower/proofs/
   const leaked = fs.readdirSync(PROOF_DIR).filter((f) => f.endsWith('.olean'));
@@ -378,13 +372,15 @@ private theorem ${modName}_frames : ∀ lc ∈ ${modName}Callees, CalleeFramePre
 
 theorem ${modName}_concrete_certified
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8) (hstack : 80 ≤ stackLimit)
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
     (hpre : SWEntryPreSat writeHeavyEntryPre init writable) :
     let spec := evalStoreWorldProg ${progExpr} ${modName}Links init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecStoreWorldLinked ${modName}LinkedChunks.flatten ${modName}Callees steps
-        (initCallLinkState init writable stackLimit) post ∧
+      ExecStoreWorldLinked ${modName}LinkedChunks.flatten ${modName}Callees havoc steps
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
       steps ≤ swStepBound ${progExpr} ${modName}Links init ∧
       post.halted = true ∧ post.rax = spec.1 ∧
       (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
@@ -400,7 +396,7 @@ theorem ${modName}_concrete_certified
     rw [show ${modName}Callees.map LinkedCallee.toLinkEntry = ${modName}Links from rfl, ${modName}_static_stack_bound]
     exact hstack
   have hres := validateStoreWorldLinked_sound ${progExpr} ${modName}Callees ${modName}Chunks ${modName}LinkedChunks
-    ${modName}_validate_linked ${modName}_frames init writable stackLimit halign hst hdisj hsafe
+    ${modName}_validate_linked ${modName}_frames init writable stackLimit stackMem0 halign hst hdisj hsafe
   dsimp only at hres
   rw [show ${modName}Callees.map LinkedCallee.toLinkEntry = ${modName}Links from rfl, ${modName}_static_stack_bound] at hres
   exact hres
@@ -409,12 +405,12 @@ theorem ${modName}_concrete_certified
 `;
 }
 
-function runWriteHeavyScaling(bins, tmpDir, leanEnv) {
+function runWriteHeavyScaling(bins, tmpDir, baseOleanDir, leanEnv) {
   const stubDir = path.join(tmpDir, 'stubs');
-  fs.mkdirSync(stubDir, { recursive: true });
+  fs.mkdirSync(stubDir, { recursive: true, mode: 0o700 });
   const stubEnv = {
     ...leanEnv,
-    LEAN_PATH: `${stubDir}:${OLEAN_DIR}`,
+    LEAN_PATH: `${stubDir}:${baseOleanDir}`,
   };
 
   const cases = [
@@ -1105,26 +1101,38 @@ int main(int argc, char **argv) {
 `;
 
 function main() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nssa2a-fuzz-'));
+  fs.chmodSync(tmpDir, 0o700);
+  // R13: always build HEAD's StoreWorld closure into a fresh private 0o700 base dir (no mtime cache reuse),
+  // and put the fresh consumer output dir FIRST on `LEAN_PATH` (`[consumerOutDir, baseOleanDir]`).
+  const baseOleanDir = path.join(tmpDir, 'base-oleans');
+  const consumerOutDir = path.join(tmpDir, 'consumer-out');
+  fs.mkdirSync(baseOleanDir, { mode: 0o700 });
+  fs.mkdirSync(consumerOutDir, { mode: 0o700 });
+  const baseBuildEnv = {
+    ...process.env,
+    PATH: `${LEAN_DIR}:${process.env.PATH || ''}`,
+    LEAN_PATH: baseOleanDir,
+  };
   const leanEnv = {
     ...process.env,
     PATH: `${LEAN_DIR}:${process.env.PATH || ''}`,
-    LEAN_PATH: OLEAN_DIR,
+    LEAN_PATH: `${consumerOutDir}:${baseOleanDir}`,
   };
 
-  console.log('[1/6] Ensuring isolated Lean 4.35 .olean build in', OLEAN_DIR);
-  const buildMs = ensureOleans(leanEnv);
-
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nssa2a-fuzz-'));
   try {
+    console.log('[1/6] Building fresh private 0o700 Lean 4.35 StoreWorld .olean closure in', baseOleanDir);
+    const buildMs = buildFreshStoreWorldBaseOleans(baseOleanDir, baseBuildEnv);
+
     console.log('[2/6] Running #print axioms audit across all', CORE_THEOREMS.length, 'exported theorems');
-    const axFile = path.join(tmpDir, 'AuditAxioms.lean');
+    const axFile = path.join(consumerOutDir, 'AuditAxioms.lean');
     fs.writeFileSync(
       axFile,
       `import X86_64StoreWorldSem\nopen X86_64StoreWorldSem\n` +
         CORE_THEOREMS.map((t) => `#print axioms ${t}`).join('\n') +
         '\n'
     );
-    const axRes = runCmd(LEAN_BIN, [axFile], { env: leanEnv });
+    const axRes = runCmd(LEAN_BIN, ['-R', consumerOutDir, axFile], { env: leanEnv });
     assert.equal(axRes.status, 0, `Axiom audit failed:\n${axRes.stderr}\n${axRes.stdout}`);
     const axiomMap = parseAxioms(axRes.stdout, 'X86_64StoreWorldSem');
     assert.equal(
@@ -1139,10 +1147,10 @@ function main() {
     const paranoidCore = runLeancheckerParanoid('X86_64StoreWorldSem', leanEnv);
 
     console.log('[4/6] Extracting exact Lean-verified machine bytes (zero hand-transcription)');
-    const bins = extractVerifiedBinaries(tmpDir, leanEnv);
+    const bins = extractVerifiedBinaries(consumerOutDir, leanEnv);
 
     console.log('[5/6] Running write-heavy 0 B / 2 KB / 8 KB nanoda_bin 8 MB O(N) scaling sweep');
-    const scaling = runWriteHeavyScaling(bins, tmpDir, leanEnv);
+    const scaling = runWriteHeavyScaling(bins, tmpDir, baseOleanDir, leanEnv);
     assert.ok(scaling.linear_scaling_verified, `Write-heavy scaling exceeded linear bound: ${JSON.stringify(scaling)}`);
 
     console.log('[6/6] Running live AMD Zen 5 PROT_NONE silicon fuzzer (>= 10,000 KV tx + 1,024 BE echo + ns/tx bench)');

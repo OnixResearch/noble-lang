@@ -68,7 +68,18 @@ const LEANEXPORT_BIN = path.join(LEAN_DIR, 'leanexport');
 const NANODA_BIN = path.join(LEAN_DIR, 'nanoda_bin');
 const LEANCHECKER_BIN = path.join(LEAN_DIR, 'leanchecker-paranoid');
 
-const OLEAN_DIR = process.env.NOBLE_NSSA15_OLEAN_DIR || '/tmp/nssa15_olean';
+const CALL_LINK_LEAN_MODULES = [
+  'NobleMemSem',
+  'X86_64MemSem',
+  'X86_64LoopInv',
+  'X86_64Avx2Sem',
+  'X86_64Fnv1aSem',
+  'X86_64MemEqSem',
+  'X86_64CksumSem',
+  'X86_64RespIndexSem',
+  'X86_64CallLinkSem',
+  'X86_64ContractSwapSem',
+];
 const PERMITTED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 
 function runCmd(bin, args, opts = {}) {
@@ -207,29 +218,27 @@ function runLeancheckerParanoid(modName, leanEnv) {
   };
 }
 
-function ensureOleans(leanEnv) {
-  fs.mkdirSync(OLEAN_DIR, { recursive: true });
-  const deps = [
-    'NobleMemSem',
-    'X86_64MemSem',
-    'X86_64LoopInv',
-    'X86_64Avx2Sem',
-    'X86_64Fnv1aSem',
-    'X86_64MemEqSem',
-    'X86_64CksumSem',
-    'X86_64RespIndexSem',
-    'X86_64CallLinkSem',
-    'X86_64ContractSwapSem',
-  ];
-  for (const mod of deps) {
-    const src = path.join(PROOF_DIR, `${mod}.lean`);
-    const out = path.join(OLEAN_DIR, `${mod}.olean`);
-    const need = !fs.existsSync(out) || fs.statSync(src).mtimeMs > fs.statSync(out).mtimeMs;
-    if (need) {
-      const b = runCmd(LEAN_BIN, ['-R', PROOF_DIR, '-o', out, src], { env: leanEnv });
-      assert.equal(b.status, 0, `lean build ${mod} failed:\n${b.stderr}\n${b.stdout}`);
-    }
+function stageAuthenticatedCallLinkBaseOleans(freshOleanDir, stagedBaseDir, authenticatedPins) {
+  assert.ok(
+    authenticatedPins && typeof authenticatedPins === 'object',
+    'authenticated_base_olean_pins map is required to stage base .olean closure'
+  );
+  const expectedMods = [...CALL_LINK_LEAN_MODULES].sort();
+  const actualMods = Object.keys(authenticatedPins).sort();
+  assert.deepEqual(
+    actualMods,
+    expectedMods,
+    `authenticated_base_olean_pins module set mismatch: got [${actualMods.join(', ')}], expected [${expectedMods.join(', ')}]`
+  );
+  for (const mod of CALL_LINK_LEAN_MODULES) {
+    const src = path.join(freshOleanDir, `${mod}.olean`);
+    const dst = path.join(stagedBaseDir, `${mod}.olean`);
+    const st = fs.lstatSync(src);
+    assert.ok(st.isFile() && !st.isSymbolicLink(), `expected regular .olean file at ${src}`);
+    fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
   }
+  const leaked = fs.readdirSync(PROOF_DIR).filter((f) => f.endsWith('.olean'));
+  assert.equal(leaked.length, 0, `Leaked .olean files in proofs/: ${leaked.join(', ')}`);
 }
 
 function generateEmptyBaselineStub(modName) {
@@ -326,16 +335,17 @@ private theorem ${modName}_frames
 
 private theorem ${modName}_resource_sound
   (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :
-  ∀ lc ∈ ${modName}Callees ymmInit zmmHiInit kInit, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract := by
+  ∀ lc ∈ ${modName}Callees ymmInit zmmHiInit kInit, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract := by
   intro lc hlc
   simp only [${modName}Callees, mkScaleLinkedCalleesAt, List.mem_cons, List.not_mem_nil, or_false] at hlc
   rcases hlc with rfl | rfl
-  · exact ⟨_, fnv1a_hash_u8_resource_sound _⟩
-  · exact ⟨_, rfc1071_cksum_u8_resource_sound _⟩
+  · exact fnv1a_hash_u8_resource_sound _
+  · exact rfc1071_cksum_u8_resource_sound _
 
 theorem ${modName}_concrete_certified
     (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64)
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8) (hstack : 96 ≤ stackLimit)
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
     (hpre : EntryPreSat scaleEntryPre init writable) :
@@ -344,7 +354,7 @@ theorem ${modName}_concrete_certified
     ∀ (havoc : Nat → CallerSavedHavoc),
       ∃ (steps : Nat) (post : CallLinkState),
         ExecLinkedBinary ${modName}LinkedChunks.flatten (${modName}Callees ymmInit zmmHiInit kInit) havoc steps
-          (initCallLinkState init writable stackLimit) post ∧
+          (initCallLinkState init writable stackLimit stackMem0) post ∧
         steps ≤ stepBound ${modName}Prog linkTable init ∧
         post.halted = true ∧ post.rax = spec.1 ∧
         (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
@@ -358,7 +368,7 @@ theorem ${modName}_concrete_certified
     rw [${modName}_static_stack_bound ymmInit zmmHiInit kInit]
     exact hstack
   have hres := validateLinkedBinary_sound ${modName}Prog (${modName}Callees ymmInit zmmHiInit kInit) ${modName}Chunks ${modName}LinkedChunks
-    (${modName}_validate_linked ymmInit zmmHiInit kInit) (${modName}_frames ymmInit zmmHiInit kInit) init writable stackLimit halign hst hdisj
+    (${modName}_validate_linked ymmInit zmmHiInit kInit) (${modName}_frames ymmInit zmmHiInit kInit) init writable stackLimit stackMem0 halign hst hdisj
     (checkProgSafe_sound ${modName}Prog _ scaleEntryPre (${modName}_check_safe ymmInit zmmHiInit kInit) init writable hpre)
   dsimp only at hres
   rw [${modName}_static_stack_bound ymmInit zmmHiInit kInit] at hres
@@ -367,6 +377,7 @@ theorem ${modName}_concrete_certified
 theorem ${modName}_inclusive_resource_sound
     (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64)
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8) (hstack : 96 ≤ stackLimit)
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
     (hpre : EntryPreSat scaleEntryPre init writable) :
@@ -375,7 +386,7 @@ theorem ${modName}_inclusive_resource_sound
     ∀ (havoc : Nat → CallerSavedHavoc),
       ∃ (steps totalSteps : Nat) (post : CallLinkState),
         ExecLinkedBinaryResource ${modName}LinkedChunks.flatten (${modName}Callees ymmInit zmmHiInit kInit) havoc steps totalSteps
-          (initCallLinkState init writable stackLimit) post ∧
+          (initCallLinkState init writable stackLimit stackMem0) post ∧
         steps ≤ callerStepBound ${modName}Prog linkTable init ∧
         totalSteps ≤ inclusiveStepBound ${modName}Prog (${modName}Callees ymmInit zmmHiInit kInit) init ∧
         post.halted = true ∧ post.rax = spec.1 ∧
@@ -390,7 +401,7 @@ theorem ${modName}_inclusive_resource_sound
     rw [${modName}_static_stack_bound ymmInit zmmHiInit kInit]
     exact hstack
   have hres := validateLinkedBinary_inclusive_sound ${modName}Prog (${modName}Callees ymmInit zmmHiInit kInit) ${modName}Chunks ${modName}LinkedChunks
-    (${modName}_validate_linked ymmInit zmmHiInit kInit) (${modName}_frames ymmInit zmmHiInit kInit) (${modName}_resource_sound ymmInit zmmHiInit kInit) init writable stackLimit halign hst hdisj
+    (${modName}_validate_linked ymmInit zmmHiInit kInit) (${modName}_frames ymmInit zmmHiInit kInit) (${modName}_resource_sound ymmInit zmmHiInit kInit) init writable stackLimit stackMem0 halign hst hdisj
     (checkProgSafe_sound ${modName}Prog _ scaleEntryPre (${modName}_check_safe ymmInit zmmHiInit kInit) init writable hpre)
   dsimp only at hres
   rw [${modName}_static_stack_bound ymmInit zmmHiInit kInit] at hres
@@ -698,13 +709,20 @@ int main(int argc, char **argv) {
 function main() {
   fs.mkdirSync(RECEIPTS_DIR, { recursive: true });
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nssa15-bench-'));
-  // R12: bootstrap base `.olean` pins from a fresh private empty directory (never a warm unpinned dir).
+  fs.chmodSync(tmpDir, 0o700);
+  // R12/R13: bootstrap base `.olean` pins from a fresh private 0o700 empty directory (never a warm unpinned dir),
+  // stage ONLY the authenticated CALL_LINK closure into a fresh private 0o700 base dir, and put the fresh
+  // consumer output directory FIRST on `LEAN_PATH` (`[consumerOutDir, stagedBaseDir]`).
   const freshOleanDir = path.join(tmpDir, 'base-oleans');
+  const stagedBaseDir = path.join(tmpDir, 'staged-base-oleans');
+  const consumerOutDir = path.join(tmpDir, 'consumer-out');
   fs.mkdirSync(freshOleanDir, { mode: 0o700 });
+  fs.mkdirSync(stagedBaseDir, { mode: 0o700 });
+  fs.mkdirSync(consumerOutDir, { mode: 0o700 });
   const leanEnv = {
     ...process.env,
     PATH: `${LEAN_DIR}:${process.env.PATH || ''}`,
-    LEAN_PATH: `${OLEAN_DIR}:${tmpDir}:${PROOF_DIR}`,
+    LEAN_PATH: `${consumerOutDir}:${stagedBaseDir}`,
   };
 
   try {
@@ -712,11 +730,11 @@ function main() {
     //    (populates authenticated base `.olean`s in freshOleanDir and forwards authenticated pins)
     assert.ok(fs.existsSync(NOBLE_LOWER_BIN), `noble-lower binary missing at ${NOBLE_LOWER_BIN}`);
     assert.ok(fs.existsSync(NOBLE_PCC_BIN), `noble-pcc binary missing at ${NOBLE_PCC_BIN}`);
-    fs.mkdirSync(OLEAN_DIR, { recursive: true });
     const kvBin = path.join(tmpDir, 'kv_lookup_caller.bin');
     const netBin = path.join(tmpDir, 'net_hdr_validate_2kb.bin');
     let semanticsBlake3 = null;
     let inclusiveResourceVerifiedAll = true;
+    let authenticatedBaseOleanPins = null;
     let baseOleanPinsCsv = null;
 
     for (const [nssaFile, outBin] of [
@@ -770,7 +788,8 @@ function main() {
             Object.keys(vj.authenticated_base_olean_pins).length > 0,
           `${nssaFile}: fresh cold verify-linked-pcc MUST emit authenticated_base_olean_pins`,
         );
-        baseOleanPinsCsv = Object.entries(vj.authenticated_base_olean_pins)
+        authenticatedBaseOleanPins = vj.authenticated_base_olean_pins;
+        baseOleanPinsCsv = Object.entries(authenticatedBaseOleanPins)
           .map(([mod, hash]) => `${mod}=${hash}`)
           .join(',');
       }
@@ -779,7 +798,7 @@ function main() {
       fs.writeFileSync(outBin, Buffer.from(vj.verified_linked_text_hex, 'hex'));
     }
 
-    ensureOleans(leanEnv);
+    stageAuthenticatedCallLinkBaseOleans(freshOleanDir, stagedBaseDir, authenticatedBaseOleanPins);
 
     // 2. Independently verify ALL 19 exported hardened theorems of `X86_64CallLinkSem` via
     //    `#print axioms`, `leanexport` + `nanoda_bin` (strict 8 MB stack `ulimit -s 8192`),
@@ -810,9 +829,9 @@ function main() {
       'import X86_64CallLinkSem\n' +
       coreTheorems.map((t) => `#print axioms ${t}`).join('\n') +
       '\n';
-    const axAuditPath = path.join(tmpDir, 'AxiomAudit.lean');
+    const axAuditPath = path.join(consumerOutDir, 'AxiomAudit.lean');
     fs.writeFileSync(axAuditPath, axAuditSrc);
-    const axRes = runCmd(LEAN_BIN, ['-R', tmpDir, axAuditPath], { env: leanEnv });
+    const axRes = runCmd(LEAN_BIN, ['-R', consumerOutDir, axAuditPath], { env: leanEnv });
     assert.equal(axRes.status, 0, `Axiom audit failed:\n${axRes.stderr}\n${axRes.stdout}`);
     const coreAxioms = parseAxioms(axRes.stdout, 'X86_64CallLinkSem');
     assert.equal(
@@ -839,11 +858,11 @@ function main() {
       const { leanSrc, callerLen, linkedLen } = s.isBaseline
         ? generateEmptyBaselineStub(s.modName)
         : generateScalingStub(s.modName, s.nRounds);
-      const stubPath = path.join(tmpDir, `${s.modName}.lean`);
-      const stubOlean = path.join(tmpDir, `${s.modName}.olean`);
+      const stubPath = path.join(consumerOutDir, `${s.modName}.lean`);
+      const stubOlean = path.join(consumerOutDir, `${s.modName}.olean`);
       fs.writeFileSync(stubPath, leanSrc);
 
-      const leanRes = runCmd(LEAN_BIN, ['-R', tmpDir, '-o', stubOlean, stubPath], {
+      const leanRes = runCmd(LEAN_BIN, ['-R', consumerOutDir, '-o', stubOlean, stubPath], {
         env: leanEnv,
         timeoutMs: 240000,
       });
@@ -995,6 +1014,7 @@ function main() {
       core_module_verification: {
         module: 'X86_64CallLinkSem',
         semantics_blake3: semanticsBlake3,
+        authenticated_base_olean_pins: authenticatedBaseOleanPins,
         theorems_verified: coreTheorems,
         all_axioms_pure_lean_only: true,
         axioms: coreAxioms,
