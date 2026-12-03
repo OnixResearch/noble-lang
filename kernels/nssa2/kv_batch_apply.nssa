@@ -1,0 +1,25 @@
+// NSSA-2C Layer-2 Outer Mutable StoreWorld Caller: Packed-BE KV Batch Apply
+//
+// Calls certified mutable Layer-1 StoreWorld callee `kv_slot_commit` TWICE via `call_sw`,
+// threading the linear World token and writable 64-byte slot extent through both calls:
+//   - Input `%slot`: `@pre writable_const 0 64` (mutated in-place by `kv_slot_commit`)
+//   - Input `%wire`: `@pre readable_const 1 16`:
+//       [0..8)  u64 BE : initial value
+//       [8..16) u64 BE : per-step delta
+//
+// Returns: final value after two sequential `kv_slot_commit` commits (`val + 2 * delta`).
+@pre writable_const 0 64
+@pre readable_const 1 16
+fn kv_batch_apply(buf.u8 %slot, buf.u8 %wire) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c8 = const 8
+
+  %val = buf.load_be.u64 %wire, %c0
+  %delta = buf.load_be.u64 %wire, %c8
+
+  %v1 = call_sw @kv_slot_commit#5b26af26d917a49fa2a169d502776a20be43767382cff90f5f3c5a2cb2d71b34(%slot, %c1, %val, %delta)
+  %v2 = call_sw @kv_slot_commit#5b26af26d917a49fa2a169d502776a20be43767382cff90f5f3c5a2cb2d71b34(%slot, %c1, %v1, %delta)
+
+  ret %v2
+}

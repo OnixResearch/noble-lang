@@ -23,8 +23,9 @@ use serde::{Deserialize, Serialize};
 
 use noble_ssa::nssa_call_ir::{CallError, CalleeRegistry, LoadWidth, ScalarBinOp};
 pub use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, seq_sw_stmts, MemRegionClass, StoreWidth, StoreWorldSsaProgram,
-    StoreWorldStmt,
+    parse_store_world_ssa, parse_store_world_ssa_with_sw_store, seq_sw_stmts, MemRegionClass,
+    StoreWidth, StoreWorldCalleeStore, StoreWorldSsaProgram, StoreWorldStmt,
+    UnifiedStoreWorldCallee,
 };
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
 
@@ -255,7 +256,9 @@ pub fn sw_stmt_encoded_len(stmt: &StoreWorldStmt) -> usize {
         StoreWorldStmt::LoadBE { width, .. } => 16 + load_be_core_bytes(*width).len() + 8,
         StoreWorldStmt::Store { width, .. } => 24 + store_core_bytes(*width).len(),
         StoreWorldStmt::StoreBE { width, .. } => 24 + store_be_core_bytes(*width).len(),
-        StoreWorldStmt::Call { args, .. } => 8 * args.len() + 13,
+        StoreWorldStmt::Call { args, .. } | StoreWorldStmt::CallSW { args, .. } => {
+            8 * args.len() + 13
+        }
         StoreWorldStmt::IfNz {
             then_body,
             else_body,
@@ -339,6 +342,12 @@ fn emit_sw_stmt(
             out.extend_from_slice(store_be_core_bytes(*width));
         }
         StoreWorldStmt::Call {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        }
+        | StoreWorldStmt::CallSW {
             dst,
             callee_idx,
             callee_hash,
@@ -1267,33 +1276,30 @@ pub fn compile_store_world_program(
     compile_and_link_store_world(&prog, &reg)
 }
 
+/// Compile and link ANY valid consumer-authored `StoreWorld` `.nssa` program (including `call_sw`
+/// invocations of certified mutable `StoreWorld` callees from `sw_store`) into a standalone
+/// `-nostdlib` PIC ELF64 `.so` + strictly data-only `StoreWorldWitness` (zero Lean emission!).
+pub fn compile_store_world_ssa_with_sw_store(
+    ssa_src: &str,
+    fn_name_override: Option<&str>,
+    sw_store: Option<&StoreWorldCalleeStore>,
+) -> Result<StoreWorldCompiledOutput, CallError> {
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let parsed: StoreWorldSsaProgram = parse_store_world_ssa_with_sw_store(ssa_src, &reg, sw_store)?;
+    let fn_name = match fn_name_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => custom.to_string(),
+        None => parsed.fn_name().to_string(),
+    };
+    compile_and_link_parsed_store_world(&parsed, &fn_name, &reg, sw_store)
+}
+
 /// Compile and link ANY valid consumer-authored `StoreWorld` `.nssa` program into a standalone
 /// `-nostdlib` PIC ELF64 `.so` + strictly data-only `StoreWorldWitness` (zero Lean emission!).
 pub fn compile_store_world_ssa_to_linked_elf(
     ssa_src: &str,
     fn_name_override: Option<&str>,
 ) -> Result<StoreWorldCompiledOutput, CallError> {
-    let reg = CalleeRegistry::with_builtin_proved_kernels();
-    let parsed: StoreWorldSsaProgram = parse_store_world_ssa(ssa_src, &reg)?;
-    let fn_name = match fn_name_override.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(custom) => custom.to_string(),
-        None => parsed.fn_name.clone(),
-    };
-    let prog = StoreWorldProg {
-        program: format!("ssa:{}", parsed.fn_name),
-        fn_name,
-        num_slots: parsed.num_slots,
-        frame_bytes: parsed.frame_bytes,
-        ret_slot: parsed.ret_slot,
-        body: parsed.body,
-        callee_names: parsed
-            .callees
-            .iter()
-            .map(|c| c.canonical_name.clone())
-            .collect(),
-        ssa_blake3: Some(parsed.ssa_blake3),
-    };
-    compile_and_link_store_world(&prog, &reg)
+    compile_store_world_ssa_with_sw_store(ssa_src, fn_name_override, None)
 }
 
 fn sw_max_callee_call_stack_witness(
@@ -1309,10 +1315,12 @@ fn sw_max_callee_call_stack_witness(
         | StoreWorldStmt::LoadBE { .. }
         | StoreWorldStmt::Store { .. }
         | StoreWorldStmt::StoreBE { .. } => 0,
-        StoreWorldStmt::Call { callee_idx, .. } => callees
-            .get(*callee_idx)
-            .map(|c| 8 + c.static_stack_bytes)
-            .unwrap_or(0),
+        StoreWorldStmt::Call { callee_idx, .. } | StoreWorldStmt::CallSW { callee_idx, .. } => {
+            callees
+                .get(*callee_idx)
+                .map(|c| 8 + c.static_stack_bytes)
+                .unwrap_or(0)
+        }
         StoreWorldStmt::IfNz {
             then_body,
             else_body,
@@ -1325,39 +1333,110 @@ fn sw_max_callee_call_stack_witness(
     }
 }
 
+fn compile_and_link_parsed_store_world(
+    parsed: &StoreWorldSsaProgram,
+    fn_name: &str,
+    reg: &CalleeRegistry,
+    sw_store: Option<&StoreWorldCalleeStore>,
+) -> Result<CompiledStoreWorldArtifact, CallError> {
+    let unified = parsed.unified_link_callees();
+    let caller_len = PROLOGUE_LEN + sw_stmt_encoded_len(parsed.body()) + EPILOGUE_LEN;
+    let mut cursor = align_up_16(caller_len);
+    let mut witness_callees = Vec::with_capacity(unified.len());
+    let mut callee_text_blobs = Vec::with_capacity(unified.len());
+
+    for (idx, entry) in unified.iter().enumerate() {
+        if entry.callee_idx() != idx {
+            return Err(CallError::new(
+                "E_STORE_WORLD_EMIT",
+                format!(
+                    "non-contiguous unified callee index {} (expected {idx})",
+                    entry.callee_idx()
+                ),
+            ));
+        }
+        match entry {
+            UnifiedStoreWorldCallee::Builtin(c) => {
+                let rec = reg.find_by_name(&c.canonical_name).ok_or_else(|| {
+                    CallError::new(
+                        "E_STORE_WORLD_UNKNOWN_CALLEE",
+                        format!("builtin callee `{}` not found in registry", c.canonical_name),
+                    )
+                })?;
+                CalleeRegistry::verify_record_integrity(rec)?;
+                witness_callees.push(StoreWorldCalleeWitness {
+                    callee_idx: idx,
+                    name: rec.canonical_name.clone(),
+                    ssa_blake3: rec.ssa_blake3.clone(),
+                    raw_text_blake3: rec.raw_text_blake3.clone(),
+                    text_blake3: rec.text_blake3.clone(),
+                    target_offset: cursor,
+                    byte_len: rec.text_bytes.len(),
+                    arity: rec.arity,
+                    static_stack_bytes: rec.static_stack_bytes,
+                });
+                callee_text_blobs.push(rec.text_bytes.clone());
+                cursor = align_up_16(cursor + rec.text_bytes.len());
+            }
+            UnifiedStoreWorldCallee::StoreWorld(sw) => {
+                let store = sw_store.ok_or_else(|| {
+                    CallError::new(
+                        "E_STORE_WORLD_UNKNOWN_CALLEE",
+                        format!(
+                            "StoreWorld callee `{}` requires --callee-store",
+                            sw.canonical_name
+                        ),
+                    )
+                })?;
+                let rec = store
+                    .find_by_ssa_and_raw_hash(&sw.ssa_blake3, &sw.raw_text_blake3)
+                    .ok_or_else(|| {
+                        CallError::new(
+                            "E_STORE_WORLD_UNKNOWN_CALLEE",
+                            format!(
+                                "StoreWorld callee `{}` (ssa={}, raw={}) missing from callee store",
+                                sw.canonical_name, sw.ssa_blake3, sw.raw_text_blake3
+                            ),
+                        )
+                    })?;
+                StoreWorldCalleeStore::verify_record_integrity(rec)?;
+                witness_callees.push(StoreWorldCalleeWitness {
+                    callee_idx: idx,
+                    name: rec.canonical_name.clone(),
+                    ssa_blake3: rec.ssa_blake3.clone(),
+                    raw_text_blake3: rec.raw_text_blake3.clone(),
+                    text_blake3: rec.text_blake3.clone(),
+                    target_offset: cursor,
+                    byte_len: rec.text_bytes.len(),
+                    arity: rec.arity,
+                    static_stack_bytes: rec.static_stack_bytes,
+                });
+                callee_text_blobs.push(rec.text_bytes.clone());
+                cursor = align_up_16(cursor + rec.text_bytes.len());
+            }
+        }
+    }
+
+    emit_linked_store_world_artifact(
+        &format!("ssa:{}", parsed.fn_name()),
+        fn_name,
+        Some(parsed.ssa_blake3().to_string()),
+        parsed.num_slots(),
+        parsed.frame_bytes(),
+        parsed.ret_slot(),
+        parsed.body(),
+        caller_len,
+        cursor,
+        witness_callees,
+        callee_text_blobs,
+    )
+}
+
 /// Generic untrusted `StoreWorld` x86_64 PIC compiler + `call rel32` linker + ELF64 packager.
 pub fn compile_and_link_store_world(
     prog: &StoreWorldProg,
     reg: &CalleeRegistry,
 ) -> Result<CompiledStoreWorldArtifact, CallError> {
-    if prog.num_slots < 4 {
-        return Err(CallError::new(
-            "E_STORE_WORLD_EMIT",
-            format!("num_slots ({}) must be >= 4", prog.num_slots),
-        ));
-    }
-    if !prog.frame_bytes.is_multiple_of(16)
-        || prog.frame_bytes < prog.num_slots * 8
-        || prog.frame_bytes >= (1usize << 31)
-    {
-        return Err(CallError::new(
-            "E_STORE_WORLD_EMIT",
-            format!(
-                "invalid frame_bytes {} for {} slots",
-                prog.frame_bytes, prog.num_slots
-            ),
-        ));
-    }
-    if prog.ret_slot >= prog.num_slots {
-        return Err(CallError::new(
-            "E_STORE_WORLD_EMIT",
-            format!(
-                "ret_slot {} out of bounds for {} slots",
-                prog.ret_slot, prog.num_slots
-            ),
-        ));
-    }
-
     // Pass 1: Resolve callees and assign strictly ascending 16-byte-aligned target offsets.
     let caller_len = PROLOGUE_LEN + sw_stmt_encoded_len(&prog.body) + EPILOGUE_LEN;
     let mut cursor = align_up_16(caller_len);
@@ -1387,9 +1466,60 @@ pub fn compile_and_link_store_world(
         cursor = align_up_16(cursor + rec.text_bytes.len());
     }
 
+    emit_linked_store_world_artifact(
+        &prog.program,
+        &prog.fn_name,
+        prog.ssa_blake3.clone(),
+        prog.num_slots,
+        prog.frame_bytes,
+        prog.ret_slot,
+        &prog.body,
+        caller_len,
+        cursor,
+        witness_callees,
+        callee_text_blobs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_linked_store_world_artifact(
+    program: &str,
+    fn_name: &str,
+    ssa_blake3: Option<String>,
+    num_slots: usize,
+    frame_bytes: usize,
+    ret_slot: usize,
+    body: &StoreWorldStmt,
+    caller_len: usize,
+    cursor: usize,
+    witness_callees: Vec<StoreWorldCalleeWitness>,
+    callee_text_blobs: Vec<Vec<u8>>,
+) -> Result<CompiledStoreWorldArtifact, CallError> {
+    if num_slots < 4 {
+        return Err(CallError::new(
+            "E_STORE_WORLD_EMIT",
+            format!("num_slots ({num_slots}) must be >= 4"),
+        ));
+    }
+    if !frame_bytes.is_multiple_of(16)
+        || frame_bytes < num_slots * 8
+        || frame_bytes >= (1usize << 31)
+    {
+        return Err(CallError::new(
+            "E_STORE_WORLD_EMIT",
+            format!("invalid frame_bytes {frame_bytes} for {num_slots} slots"),
+        ));
+    }
+    if ret_slot >= num_slots {
+        return Err(CallError::new(
+            "E_STORE_WORLD_EMIT",
+            format!("ret_slot {ret_slot} out of bounds for {num_slots} slots"),
+        ));
+    }
+
     // Pass 2: Emit caller bytes (System V Prologue + Body + Epilogue) with patched rel32 calls.
     let mut caller_bytes = Vec::with_capacity(caller_len);
-    let frame_u32 = u32::try_from(prog.frame_bytes)
+    let frame_u32 = u32::try_from(frame_bytes)
         .map_err(|_| CallError::new("E_STORE_WORLD_EMIT", "frame_bytes exceeds u32"))?;
     caller_bytes.push(0x53); // push rbx
     caller_bytes.extend_from_slice(&[0x48, 0x81, 0xec]); // sub rsp, frame_bytes
@@ -1401,9 +1531,9 @@ pub fn compile_and_link_store_world(
     debug_assert_eq!(caller_bytes.len(), PROLOGUE_LEN);
 
     let mut call_sites = Vec::new();
-    emit_sw_stmt(&prog.body, &witness_callees, &mut caller_bytes, &mut call_sites)?;
+    emit_sw_stmt(body, &witness_callees, &mut caller_bytes, &mut call_sites)?;
 
-    emit_load_slot(&mut caller_bytes, MODRM_RAX, prog.ret_slot)?;
+    emit_load_slot(&mut caller_bytes, MODRM_RAX, ret_slot)?;
     caller_bytes.extend_from_slice(&[0x48, 0x81, 0xc4]); // add rsp, frame_bytes
     caller_bytes.extend_from_slice(&frame_u32.to_le_bytes());
     caller_bytes.push(0x5b); // pop rbx
@@ -1427,39 +1557,39 @@ pub fn compile_and_link_store_world(
             size: e.byte_len,
         })
         .collect();
-    let elf_bytes = package_linked_pic_elf64_so(&prog.fn_name, &linked_text_bytes, &extra_syms)?;
+    let elf_bytes = package_linked_pic_elf64_so(fn_name, &linked_text_bytes, &extra_syms)?;
 
-    let max_callee_call_stack = sw_max_callee_call_stack_witness(&prog.body, &witness_callees);
-    let static_stack_bound_bytes = 8 + prog.frame_bytes + max_callee_call_stack;
+    let max_callee_call_stack = sw_max_callee_call_stack_witness(body, &witness_callees);
+    let static_stack_bound_bytes = 8 + frame_bytes + max_callee_call_stack;
     let caller_blake3 = hash_pcc_text_bytes(&caller_bytes);
     let linked_text_blake3 = hash_pcc_text_bytes(&linked_text_bytes);
     let raw_linked_text_blake3 = blake3::hash(&linked_text_bytes).to_hex().to_string();
 
     let witness = StoreWorldWitness {
         schema: STORE_WORLD_WITNESS_SCHEMA.to_string(),
-        program: prog.program.clone(),
-        fn_name: prog.fn_name.clone(),
+        program: program.to_string(),
+        fn_name: fn_name.to_string(),
         caller_len: caller_bytes.len(),
         linked_text_len: linked_text_bytes.len(),
-        frame_bytes: prog.frame_bytes,
+        frame_bytes,
         static_stack_bound_bytes,
         callees: witness_callees,
-        ssa_blake3: prog.ssa_blake3.clone(),
+        ssa_blake3: ssa_blake3.clone(),
     };
 
     Ok(CompiledStoreWorldArtifact {
-        program: prog.program.clone(),
-        fn_name: prog.fn_name.clone(),
-        ssa_blake3: prog.ssa_blake3.clone(),
-        num_slots: prog.num_slots,
-        frame_bytes: prog.frame_bytes,
+        program: program.to_string(),
+        fn_name: fn_name.to_string(),
+        ssa_blake3,
+        num_slots,
+        frame_bytes,
         static_stack_bound_bytes,
         caller_len: caller_bytes.len(),
         linked_text_len: linked_text_bytes.len(),
         caller_blake3,
         linked_text_blake3,
         raw_linked_text_blake3,
-        stmt_count: prog.body.stmt_count(),
+        stmt_count: body.stmt_count(),
         call_site_count: call_sites.len(),
         witness,
         call_sites,
@@ -1685,5 +1815,112 @@ mod tests {
             eval_store_world_ssa(&cr_parsed, [tbl, mask, frm, l3], &mut mem).unwrap(),
             4
         );
+    }
+
+    #[test]
+    fn compile_and_link_two_layer_call_sw_chain_with_rel32_and_loader_view_elf() {
+        use noble_ssa::nssa_store_world_ir::{
+            eval_store_world_ssa, parse_store_world_ssa_with_sw_store, StoreWorldCalleeOrigin,
+            StoreWorldCalleeRecord, StoreWorldCalleeStore,
+        };
+        use std::collections::BTreeMap;
+
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let inner_src = include_str!("../../../kernels/nssa2/kv_slot_commit.nssa");
+        let inner_art = compile_store_world_ssa_to_linked_elf(inner_src, None)
+            .expect("compile Layer-1 kv_slot_commit.nssa");
+        let inner_parsed = parse_store_world_ssa(inner_src, &reg).expect("parse kv_slot_commit");
+
+        let mod_name = format!("NoblePccSW_{}", &inner_art.raw_linked_text_blake3[..16]);
+        let inner_rec = StoreWorldCalleeRecord {
+            origin: StoreWorldCalleeOrigin::CertifiedStoreWorld {
+                depth: inner_parsed.depth(),
+                lean_module: mod_name.clone(),
+                lean_callee_fn: format!("{mod_name}_as_sw_callee"),
+                lean_contract_theorem: format!("{mod_name}_lifted_contract"),
+                lean_frame_theorem: format!("{mod_name}_lifted_frame_preserving"),
+                lean_resource_theorem: format!("{mod_name}_lifted_resource_sound"),
+                olean_dir: None,
+                olean_blake3: None,
+                parsed_prog: Box::new(inner_parsed.clone()),
+            },
+            canonical_name: inner_parsed.fn_name().to_string(),
+            depth: inner_parsed.depth(),
+            arity: inner_parsed.arity(),
+            frame_bytes: inner_parsed.frame_bytes(),
+            static_stack_bytes: inner_parsed.static_stack_bound_bytes(),
+            isa_required: inner_parsed.derived_isa_required(),
+            ssa_blake3: inner_parsed.ssa_blake3().to_string(),
+            raw_text_blake3: inner_art.raw_linked_text_blake3.clone(),
+            text_blake3: inner_art.linked_text_blake3.clone(),
+            text_bytes: inner_art.linked_text_bytes.clone(),
+            text_hex: bytes_to_hex(&inner_art.linked_text_bytes),
+            entry_pre: inner_parsed.entry_pre().clone(),
+            independent_kernel_verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            semantics_closure_blake3: "aa".repeat(32),
+            dependency_sw_hashes: Vec::new(),
+        };
+        let mut sw_store = StoreWorldCalleeStore::new();
+        sw_store
+            .register_record(inner_rec)
+            .expect("register Layer-1 kv_slot_commit");
+
+        let outer_src = format!(
+            r#"
+@pre writable_const 0 64
+@pre readable_const 1 16
+fn kv_batch_apply(buf.u8 %slot, buf.u8 %wire) -> i64 {{
+  %c0 = const 0
+  %c1 = const 1
+  %c8 = const 8
+  %val = buf.load_be.u64 %wire, %c0
+  %delta = buf.load_be.u64 %wire, %c8
+  %v1 = call_sw @kv_slot_commit#{}(%slot, %c1, %val, %delta)
+  %v2 = call_sw @kv_slot_commit#{}(%slot, %c1, %v1, %delta)
+  ret %v2
+}}
+"#,
+            inner_art.raw_linked_text_blake3, inner_art.raw_linked_text_blake3
+        );
+
+        let outer_art = compile_store_world_ssa_with_sw_store(&outer_src, None, Some(&sw_store))
+            .expect("compile Layer-2 kv_batch_apply");
+        assert_eq!(outer_art.witness.callees.len(), 1);
+        assert_eq!(outer_art.witness.callees[0].name, "kv_slot_commit");
+        assert_eq!(
+            outer_art.witness.callees[0].raw_text_blake3,
+            inner_art.raw_linked_text_blake3
+        );
+        assert_eq!(outer_art.call_site_count, 2);
+        assert_eq!(
+            outer_art.static_stack_bound_bytes,
+            8 + outer_art.frame_bytes + 8 + inner_art.static_stack_bound_bytes
+        );
+
+        let extracted = noble_pcc::pcc_elf::extract_elf_symbol_text_with_max_bytes(
+            &outer_art.elf_bytes,
+            "kv_batch_apply",
+            noble_pcc::pcc_elf::MAX_PCC_LINKED_TEXT_BYTES,
+        )
+        .expect("extract Layer-2 ELF");
+        assert_eq!(extracted.bytes, outer_art.linked_text_bytes);
+
+        // Evaluate 2-layer chain via reference interpreter
+        let outer_parsed =
+            parse_store_world_ssa_with_sw_store(&outer_src, &reg, Some(&sw_store))
+                .expect("parse outer");
+        let mut mem = BTreeMap::new();
+        let slot_addr = 0x10000u64;
+        let wire_addr = 0x20000u64;
+        for (i, &b) in 100u64.to_be_bytes().iter().enumerate() {
+            mem.insert(wire_addr + i as u64, b);
+        }
+        for (i, &b) in 15u64.to_be_bytes().iter().enumerate() {
+            mem.insert(wire_addr + 8 + i as u64, b);
+        }
+        let res = eval_store_world_ssa(&outer_parsed, [slot_addr, wire_addr, 0, 0], &mut mem)
+            .expect("eval 2-layer chain");
+        assert_eq!(res, 130); // (100 + 15) + 15
     }
 }

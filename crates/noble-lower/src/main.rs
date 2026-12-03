@@ -55,8 +55,8 @@ use noble_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
 use noble_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
 use noble_lower::store_world_emit::{
-    compile_store_world_program, compile_store_world_ssa_to_linked_elf,
-    store_world_text_hex_diagnostic, StoreWorldProgramKind,
+    compile_store_world_program, compile_store_world_ssa_with_sw_store,
+    store_world_text_hex_diagnostic, StoreWorldCalleeStore, StoreWorldProgramKind,
 };
 use noble_lower::unikernel::{
     parse_ipv4_octets, run_build_unikernel, BuildUnikernelArgs, UnikernelDiagnosticMode,
@@ -579,16 +579,31 @@ fn main() {
                 serde_json::json!({
                     "status": "error",
                     "code": "E_USAGE",
-                    "error": "compile-store-world requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx> [--out-elf <OUT.so>] [--out-witness <WITNESS.json>] [--out-bin <RAW.bin>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
+                    "error": "compile-store-world requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx> [--callee-store <DIR_OR_JSON>] [--out-elf <OUT.so>] [--out-witness <WITNESS.json>] [--out-bin <RAW.bin>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
                 })
             );
             std::process::exit(2);
         }
+        let callee_store_path = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
         let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
         let out_witness = cli_arg_val(rest, "--out-witness").map(PathBuf::from);
         let out_bin = cli_arg_val(rest, "--out-bin").map(PathBuf::from);
         let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
         let fn_name_override = cli_arg_val(rest, "--fn-name");
+
+        let sw_store = match callee_store_path {
+            Some(ref p) => match StoreWorldCalleeStore::load_from_path(p) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                    );
+                    std::process::exit(1);
+                }
+            },
+            None => None,
+        };
 
         let artifact = if let Some(ref sp) = ssa_path {
             let ssa_src = match std::fs::read_to_string(sp) {
@@ -601,7 +616,11 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            match compile_store_world_ssa_to_linked_elf(&ssa_src, fn_name_override.as_deref()) {
+            match compile_store_world_ssa_with_sw_store(
+                &ssa_src,
+                fn_name_override.as_deref(),
+                sw_store.as_ref(),
+            ) {
                 Ok(a) => a,
                 Err(err) => {
                     println!(

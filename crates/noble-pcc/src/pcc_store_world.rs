@@ -44,7 +44,9 @@ use serde::{Deserialize, Serialize};
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::CalleeRegistry;
 use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt,
+    parse_store_world_ssa_with_sw_store, StoreWorldCalleeOrigin, StoreWorldCalleeRecord,
+    StoreWorldCalleeStore, StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt,
+    UnifiedStoreWorldCallee,
 };
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
@@ -77,7 +79,7 @@ pub const PCC_STORE_WORLD_SEMANTICS_DOMAIN: &str = "noble-pcc-store-world-semant
 /// `E_PCC_SEMANTICS_PIN_MISMATCH` unless `--allow-unpinned-semantics` is explicitly passed (which
 /// marks `trust_model = "unpinned-dev"`).
 pub const PINNED_STORE_WORLD_SEMANTICS_BLAKE3: &str =
-    "33d46405f34be1c0a5cfb7a56afeb7d3ecc870ae6e4c19d4bf7cf6032ab6cda6";
+    "24827ea408f5ba769b780c873ea66c54874a6f9c3158618f980aa60298d00a20";
 
 /// Schema tag for the base `.olean` cache sidecar manifest written by `ensure_store_world_oleans`.
 pub const STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA: &str = "noble-pcc-storeworld-base-oleans/v1";
@@ -88,6 +90,21 @@ pub const STORE_WORLD_BASE_OLEANS_MANIFEST_FILENAME: &str = "base-oleans-manifes
 /// Domain tag for authenticating `StoreWorldBaseOleansManifest`.
 pub const STORE_WORLD_BASE_OLEANS_MANIFEST_DOMAIN: &str =
     "noble-pcc-storeworld-base-oleans-manifest/v1";
+
+/// Domain tag for full contract+impl+semantics `StoreWorld` Lean module identity (`NoblePccSW_<hex16>`).
+pub const PCC_SW_MODULE_ID_DOMAIN: &str = "noble-sw-module/v1";
+
+/// Domain tag for core `StoreWorld` contract+impl identity digest (before Lean module derivation).
+pub const PCC_SW_CONTRACT_CORE_DOMAIN: &str = "noble-sw-contract-core/v1";
+
+/// Domain tag for exhaustive `StoreWorldCalleeRecord` contract digest (ZERO `..` wildcards).
+pub const PCC_SW_CONTRACT_DIGEST_DOMAIN: &str = "noble-sw-callee-contract/v1";
+
+/// Schema tag for persisted `StoreWorld` callee `.olean.binding.json` sidecars.
+pub const SW_OLEAN_BINDING_SCHEMA: &str = "noble-pcc-sw-olean-binding/v1";
+
+/// Domain tag for authenticating `StoreWorldOleanBinding` sidecars.
+pub const PCC_SW_OLEAN_BINDING_DOMAIN: &str = "noble-sw-olean-binding/v1";
 
 /// Strict 8 MB stack size enforced for `nanoda_bin` (`AGENTS.md §5.1`).
 pub const STORE_WORLD_NANODA_STACK_BYTES: u64 = 8_388_608;
@@ -265,6 +282,11 @@ pub struct VerifyStoreWorldPccArgs {
     pub proof_dir: PathBuf,
     pub lean_bin: PathBuf,
     pub olean_dir: Option<PathBuf>,
+    /// Optional certified `StoreWorld` callee store (`--callee-store <DIR_OR_JSON>`) for `call_sw`.
+    pub callee_store: Option<PathBuf>,
+    /// Optional certified `StoreWorld` registration store (`--register-store <DIR_OR_JSON>`).
+    /// Requires `--independent-kernel` and strict pinned Lean 4.35 + semantics trust!
+    pub register_store: Option<PathBuf>,
     pub independent_kernel: bool,
     pub timeout_ms: u64,
     pub trust: LeanTrustOptions,
@@ -381,6 +403,867 @@ pub struct VerifyStoreWorldPccReceipt {
     pub entry_pre_nonvacuous_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub independent_kernel_recheck: Option<StoreWorldIndependentKernelReport>,
+}
+
+/// Metadata emitted when `verify-store-world-pcc --register-store` atomically publishes a
+/// dual-kernel-verified `StoreWorld` callee record + authenticated `.olean` sidecar.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredStoreWorldCalleeReceipt {
+    pub lean_module: String,
+    pub olean_blake3: String,
+    pub contract_digest: String,
+    pub ssa_blake3: String,
+    pub raw_text_blake3: String,
+}
+
+// ============================================================================
+// NSSA-2C: Certified Mutable `StoreWorld` Callee Store Admission & Binding
+// ============================================================================
+
+/// Consumer-derived canonical Lean identifiers for a certified mutable `StoreWorld` callee.
+///
+/// Keyed by the FULL contract-and-implementation-and-semantics identity
+/// `BLAKE3("noble-sw-module/v1", contract_core_digest || linked_text_blake3 || semantics_blake3)[..16]`
+/// so two distinct verified contracts for identical machine bytes coexist cleanly without
+/// colliding or overwriting each other!
+///
+/// All fields are private so the Lean renderer and store publisher can NEVER consume raw
+/// unvalidated disk strings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanonicalStoreWorldCalleeIds {
+    lean_module: String,
+    lean_callee_fn: String,
+    lean_contract_theorem: String,
+    lean_frame_theorem: String,
+    lean_resource_theorem: String,
+}
+
+impl CanonicalStoreWorldCalleeIds {
+    /// Derive canonical Lean identifiers from `(contract_core_digest, linked_text_blake3, semantics_blake3)`.
+    pub fn from_identity_hashes(
+        contract_core_digest: &str,
+        linked_text_blake3: &str,
+        semantics_blake3: &str,
+    ) -> Result<Self, PccElfError> {
+        for (label, h) in [
+            ("contract_core_digest", contract_core_digest),
+            ("linked_text_blake3", linked_text_blake3),
+            ("semantics_blake3", semantics_blake3),
+        ] {
+            if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(PccElfError::new(
+                    "E_PCC_SW_CALLEE_BINDING_MISMATCH",
+                    format!("invalid {label} `{h}` (expected 64 hex chars)"),
+                ));
+            }
+        }
+        let mut buf = Vec::with_capacity(200);
+        buf.extend_from_slice(contract_core_digest.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(linked_text_blake3.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(semantics_blake3.as_bytes());
+        buf.push(0);
+        let id = blake3_domain(PCC_SW_MODULE_ID_DOMAIN, &buf);
+        let lean_module = format!("NoblePccSW_{}", &id[..16]);
+        Ok(Self {
+            lean_callee_fn: format!("{lean_module}_as_sw_callee"),
+            lean_contract_theorem: format!("{lean_module}_lifted_contract"),
+            lean_frame_theorem: format!("{lean_module}_lifted_frame_preserving"),
+            lean_resource_theorem: format!("{lean_module}_lifted_resource_sound"),
+            lean_module,
+        })
+    }
+
+    /// Derive canonical identifiers from the cryptographic identity triple and fail-closed with
+    /// `E_PCC_SW_CALLEE_BINDING_MISMATCH` if ANY persisted record field deviates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_and_validate(
+        contract_core_digest: &str,
+        linked_text_blake3: &str,
+        semantics_blake3: &str,
+        record_module: &str,
+        record_callee_fn: &str,
+        record_contract_theorem: &str,
+        record_frame_theorem: &str,
+        record_resource_theorem: &str,
+    ) -> Result<Self, PccElfError> {
+        let canon = Self::from_identity_hashes(
+            contract_core_digest,
+            linked_text_blake3,
+            semantics_blake3,
+        )?;
+        if record_module != canon.lean_module
+            || record_callee_fn != canon.lean_callee_fn
+            || record_contract_theorem != canon.lean_contract_theorem
+            || record_frame_theorem != canon.lean_frame_theorem
+            || record_resource_theorem != canon.lean_resource_theorem
+        {
+            return Err(PccElfError::new(
+                "E_PCC_SW_CALLEE_BINDING_MISMATCH",
+                format!(
+                    "StoreWorld callee Lean identifiers disagree with canonical identity `{}` (got module=`{record_module}`, fn=`{record_callee_fn}`, contract=`{record_contract_theorem}`, frame=`{record_frame_theorem}`, resource=`{record_resource_theorem}`)",
+                    canon.lean_module
+                ),
+            ));
+        }
+        Ok(canon)
+    }
+
+    pub fn lean_module(&self) -> &str {
+        &self.lean_module
+    }
+
+    pub fn lean_callee_fn(&self) -> &str {
+        &self.lean_callee_fn
+    }
+
+    pub fn lean_contract_theorem(&self) -> &str {
+        &self.lean_contract_theorem
+    }
+
+    pub fn lean_frame_theorem(&self) -> &str {
+        &self.lean_frame_theorem
+    }
+
+    pub fn lean_resource_theorem(&self) -> &str {
+        &self.lean_resource_theorem
+    }
+}
+
+/// Cryptographic sidecar (`<lean_module>.olean.binding.json`) authenticating a registered
+/// `StoreWorld` callee's `.olean` against its exact SSA, machine bytes, contract digest,
+/// semantics closure, and dual-kernel provenance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreWorldOleanBinding {
+    pub schema: String,
+    pub lean_module: String,
+    pub olean_blake3: String,
+    pub ssa_blake3: String,
+    pub text_blake3: String,
+    pub raw_text_blake3: String,
+    pub contract_digest: String,
+    pub semantics_closure_blake3: String,
+    pub independent_kernel_verified: bool,
+    pub trust_model: String,
+    pub binding_blake3: String,
+}
+
+/// Authenticated in-memory `.olean` + consumer-derived canonical IDs for an explicitly admitted
+/// `StoreWorld` callee ready for private `0o400`/`0o500` staging (zero TOCTOU!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedStoreWorldCalleeOlean {
+    canon_ids: CanonicalStoreWorldCalleeIds,
+    olean: VerifiedOleanBytes,
+}
+
+impl AdmittedStoreWorldCalleeOlean {
+    pub fn from_verified(
+        canon_ids: CanonicalStoreWorldCalleeIds,
+        olean: VerifiedOleanBytes,
+    ) -> Self {
+        Self { canon_ids, olean }
+    }
+
+    pub fn canon_ids(&self) -> &CanonicalStoreWorldCalleeIds {
+        &self.canon_ids
+    }
+
+    pub fn lean_module(&self) -> &str {
+        self.canon_ids.lean_module()
+    }
+
+    pub fn olean(&self) -> &VerifiedOleanBytes {
+        &self.olean
+    }
+}
+
+/// Encode `StoreWorldEntryPre` exhaustively (ZERO `..` wildcards!).
+fn encode_sw_entry_pre_for_digest(pre: &StoreWorldEntryPre, buf: &mut Vec<u8>) {
+    let StoreWorldEntryPre {
+        readable_const,
+        writable_const,
+        readable_slices,
+        writable_tables,
+        arg_bounds,
+        has_world_token,
+    } = pre;
+    buf.push(u8::from(*has_world_token));
+    buf.extend_from_slice(&(readable_const.len() as u64).to_le_bytes());
+    for &(a, n) in readable_const {
+        buf.extend_from_slice(&(a as u64).to_le_bytes());
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+    buf.extend_from_slice(&(writable_const.len() as u64).to_le_bytes());
+    for &(a, n) in writable_const {
+        buf.extend_from_slice(&(a as u64).to_le_bytes());
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+    buf.extend_from_slice(&(readable_slices.len() as u64).to_le_bytes());
+    for &(p, l, m) in readable_slices {
+        buf.extend_from_slice(&(p as u64).to_le_bytes());
+        buf.extend_from_slice(&(l as u64).to_le_bytes());
+        buf.extend_from_slice(&m.to_le_bytes());
+    }
+    buf.extend_from_slice(&(writable_tables.len() as u64).to_le_bytes());
+    for t in writable_tables {
+        let noble_ssa::nssa_store_world_ir::WritableTableExtent {
+            ptr_arg,
+            cap_arg,
+            elem_stride,
+            max_cap,
+        } = t;
+        buf.extend_from_slice(&(*ptr_arg as u64).to_le_bytes());
+        buf.extend_from_slice(&(*cap_arg as u64).to_le_bytes());
+        buf.extend_from_slice(&elem_stride.to_le_bytes());
+        buf.extend_from_slice(&max_cap.to_le_bytes());
+    }
+    buf.extend_from_slice(&(arg_bounds.len() as u64).to_le_bytes());
+    for &(a, lo, hi) in arg_bounds {
+        buf.extend_from_slice(&(a as u64).to_le_bytes());
+        buf.extend_from_slice(&lo.to_le_bytes());
+        buf.extend_from_slice(&hi.to_le_bytes());
+    }
+}
+
+/// Compute the core contract-and-implementation digest BEFORE Lean module ID derivation.
+pub fn compute_store_world_contract_core_digest(
+    parsed: &StoreWorldSsaProgram,
+    raw_text_blake3: &str,
+    text_blake3: &str,
+) -> String {
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(&(parsed.arity() as u64).to_le_bytes());
+    buf.extend_from_slice(&(parsed.frame_bytes() as u64).to_le_bytes());
+    buf.extend_from_slice(&(parsed.static_stack_bound_bytes() as u64).to_le_bytes());
+    buf.extend_from_slice(&(parsed.depth() as u64).to_le_bytes());
+    buf.extend_from_slice(parsed.derived_isa_required().as_str().as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(parsed.ssa_blake3().as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(raw_text_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(text_blake3.as_bytes());
+    buf.push(0);
+    encode_sw_entry_pre_for_digest(parsed.entry_pre(), &mut buf);
+    buf.extend_from_slice(&(parsed.sw_callees().len() as u64).to_le_bytes());
+    for c in parsed.sw_callees() {
+        buf.extend_from_slice(c.ssa_blake3.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(c.raw_text_blake3.as_bytes());
+        buf.push(0);
+    }
+    blake3_domain(PCC_SW_CONTRACT_CORE_DOMAIN, &buf)
+}
+
+/// Compute the exhaustive domain-separated BLAKE3 contract digest over EVERY field of
+/// `StoreWorldCalleeRecord` and `StoreWorldCalleeOrigin` (ZERO `..` wildcards!).
+pub fn compute_store_world_callee_contract_digest(
+    rec: &StoreWorldCalleeRecord,
+) -> Result<String, PccElfError> {
+    let StoreWorldCalleeRecord {
+        origin,
+        canonical_name,
+        depth,
+        arity,
+        frame_bytes,
+        static_stack_bytes,
+        isa_required,
+        ssa_blake3,
+        raw_text_blake3,
+        text_blake3,
+        text_bytes,
+        text_hex,
+        entry_pre,
+        independent_kernel_verified,
+        trust_model,
+        semantics_closure_blake3,
+        dependency_sw_hashes,
+    } = rec;
+
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(canonical_name.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&(*depth as u64).to_le_bytes());
+    buf.extend_from_slice(&(*arity as u64).to_le_bytes());
+    buf.extend_from_slice(&(*frame_bytes as u64).to_le_bytes());
+    buf.extend_from_slice(&(*static_stack_bytes as u64).to_le_bytes());
+    buf.extend_from_slice(isa_required.as_str().as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(ssa_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(raw_text_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(text_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&(text_bytes.len() as u64).to_le_bytes());
+    let _ = text_hex; // cryptographically equivalent to text_bytes (verified by verify_record_integrity)
+    encode_sw_entry_pre_for_digest(entry_pre, &mut buf);
+    buf.push(u8::from(*independent_kernel_verified));
+    buf.extend_from_slice(trust_model.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(semantics_closure_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&(dependency_sw_hashes.len() as u64).to_le_bytes());
+    for h in dependency_sw_hashes {
+        buf.extend_from_slice(h.as_bytes());
+        buf.push(0);
+    }
+
+    match origin {
+        StoreWorldCalleeOrigin::Builtin { name } => {
+            return Err(PccElfError::new(
+                "E_SW_STORE_BUILTIN_FORBIDDEN",
+                format!("cannot compute contract digest for forbidden Builtin `{name}`"),
+            ));
+        }
+        StoreWorldCalleeOrigin::CertifiedStoreWorld {
+            depth: origin_depth,
+            lean_module,
+            lean_callee_fn,
+            lean_contract_theorem,
+            lean_frame_theorem,
+            lean_resource_theorem,
+            olean_dir,
+            olean_blake3,
+            parsed_prog,
+        } => {
+            buf.push(1);
+            buf.extend_from_slice(&(*origin_depth as u64).to_le_bytes());
+            buf.extend_from_slice(lean_module.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(lean_callee_fn.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(lean_contract_theorem.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(lean_frame_theorem.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(lean_resource_theorem.as_bytes());
+            buf.push(0);
+            // `olean_dir` is host-local and `olean_blake3` is bound by `StoreWorldOleanBinding`;
+            // bind both explicitly with ZERO `..` wildcard.
+            let _ = (olean_dir, olean_blake3);
+            buf.extend_from_slice(parsed_prog.fn_name().as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&(parsed_prog.num_slots() as u64).to_le_bytes());
+            buf.extend_from_slice(&(parsed_prog.ret_slot() as u64).to_le_bytes());
+            buf.extend_from_slice(parsed_prog.ssa_blake3().as_bytes());
+            buf.push(0);
+        }
+    }
+
+    Ok(blake3_domain(PCC_SW_CONTRACT_DIGEST_DOMAIN, &buf))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_sw_olean_binding_blake3(
+    olean_blake3: &str,
+    ssa_blake3: &str,
+    text_blake3: &str,
+    raw_text_blake3: &str,
+    contract_digest: &str,
+    semantics_closure_blake3: &str,
+    lean_module: &str,
+    independent_kernel_verified: bool,
+    trust_model: &str,
+) -> String {
+    let ind_flag = if independent_kernel_verified { "1" } else { "0" };
+    let mut buf = Vec::with_capacity(512);
+    for part in [
+        SW_OLEAN_BINDING_SCHEMA,
+        olean_blake3,
+        ssa_blake3,
+        text_blake3,
+        raw_text_blake3,
+        contract_digest,
+        semantics_closure_blake3,
+        lean_module,
+        ind_flag,
+        trust_model,
+    ] {
+        buf.extend_from_slice(part.as_bytes());
+        buf.push(0);
+    }
+    blake3_domain(PCC_SW_OLEAN_BINDING_DOMAIN, &buf)
+}
+
+/// Fail-closed pre-flight gate for `--register-store` on `verify-store-world-pcc`.
+pub fn validate_sw_register_store_gate(
+    register_store: Option<&Path>,
+    independent_kernel: bool,
+    trust: &LeanTrustOptions,
+) -> Result<(), PccElfError> {
+    if register_store.is_none() {
+        return Ok(());
+    }
+    if !independent_kernel {
+        return Err(PccElfError::new(
+            "E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL",
+            "--register-store requires --independent-kernel (strict Lean 4.35 + nanoda_bin 8 MiB + leanchecker-paranoid --fresh)",
+        ));
+    }
+    if trust.allow_unpinned_semantics
+        || trust.allow_unpinned_lean
+        || !is_pinned_release_lean_trust(trust, PINNED_LEAN_435_BINARY_SHA256)
+    {
+        return Err(PccElfError::new(
+            "E_PCC_REGISTER_REQUIRES_PINNED_TRUST",
+            "--register-store requires strict pinned Lean 4.35 release trust and PINNED_STORE_WORLD_SEMANTICS_BLAKE3 (cannot combine with --allow-unpinned-semantics, --allow-unpinned-lean, or custom Lean binary pins)",
+        ));
+    }
+    Ok(())
+}
+
+/// Authenticate a persisted `StoreWorldCalleeRecord`'s `.olean` file and cryptographic binding
+/// sidecar ONCE into `AdmittedStoreWorldCalleeOlean` (zero TOCTOU, rejecting symlinks, `Builtin`
+/// origins, unpinned trust, and any digest/identifier mismatch fail-closed).
+pub fn verify_and_read_sw_callee_olean_binding_with_trust(
+    rec: &StoreWorldCalleeRecord,
+    expected_semantics_blake3: &str,
+    trust: &LeanTrustOptions,
+) -> Result<AdmittedStoreWorldCalleeOlean, PccElfError> {
+    let StoreWorldCalleeOrigin::CertifiedStoreWorld {
+        depth: _,
+        lean_module,
+        lean_callee_fn,
+        lean_contract_theorem,
+        lean_frame_theorem,
+        lean_resource_theorem,
+        olean_dir,
+        olean_blake3,
+        parsed_prog,
+    } = &rec.origin
+    else {
+        return Err(PccElfError::new(
+            "E_SW_STORE_BUILTIN_FORBIDDEN",
+            format!(
+                "StoreWorld callee `{}` has forbidden non-CertifiedStoreWorld origin",
+                rec.canonical_name
+            ),
+        ));
+    };
+
+    StoreWorldCalleeStore::verify_record_integrity(rec).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_SW_OLEAN_HASH_MISMATCH",
+            format!(
+                "StoreWorld callee `{}` integrity check failed: {}",
+                rec.canonical_name, e.message
+            ),
+        )
+    })?;
+
+    if !rec.independent_kernel_verified {
+        return Err(PccElfError::new(
+            "E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL",
+            format!(
+                "StoreWorld callee `{}` lacks independent_kernel_verified=true",
+                rec.canonical_name
+            ),
+        ));
+    }
+    if !(trust.allow_unpinned_semantics || trust.allow_unpinned_lean)
+        && rec.trust_model != "lean4.35+nanoda-8MB+leanchecker-paranoid"
+    {
+        return Err(PccElfError::new(
+            "E_PCC_UNPINNED_CALLEE_STORE_ENTRY",
+            format!(
+                "StoreWorld callee `{}` has non-pinned trust_model `{}` (strict mode requires `lean4.35+nanoda-8MB+leanchecker-paranoid`)",
+                rec.canonical_name, rec.trust_model
+            ),
+        ));
+    }
+    if rec.semantics_closure_blake3 != expected_semantics_blake3 {
+        return Err(PccElfError::new(
+            "E_PCC_SW_OLEAN_HASH_MISMATCH",
+            format!(
+                "StoreWorld callee `{}` semantics_closure_blake3 ({}) disagrees with current closure ({expected_semantics_blake3})",
+                rec.canonical_name, rec.semantics_closure_blake3
+            ),
+        ));
+    }
+
+    let core_digest = compute_store_world_contract_core_digest(
+        parsed_prog,
+        &rec.raw_text_blake3,
+        &rec.text_blake3,
+    );
+    let canon_ids = CanonicalStoreWorldCalleeIds::derive_and_validate(
+        &core_digest,
+        &rec.text_blake3,
+        expected_semantics_blake3,
+        lean_module,
+        lean_callee_fn,
+        lean_contract_theorem,
+        lean_frame_theorem,
+        lean_resource_theorem,
+    )?;
+
+    let (Some(dir), Some(expected_olean_hash)) = (olean_dir.as_deref(), olean_blake3.as_deref())
+    else {
+        return Err(PccElfError::new(
+            "E_PCC_SW_OLEAN_HASH_MISMATCH",
+            format!(
+                "StoreWorld callee `{}` missing required olean_dir or olean_blake3 pin",
+                rec.canonical_name
+            ),
+        ));
+    };
+
+    let olean_path = Path::new(dir).join(format!("{}.olean", canon_ids.lean_module()));
+    let olean_meta = fs::symlink_metadata(&olean_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_SW_OLEAN_HASH_MISMATCH",
+            format!("missing StoreWorld callee olean {}: {e}", olean_path.display()),
+        )
+    })?;
+    if olean_meta.file_type().is_symlink() || !olean_meta.is_file() {
+        return Err(PccElfError::new(
+            "E_PCC_SW_OLEAN_HASH_MISMATCH",
+            format!(
+                "StoreWorld callee olean {} must be a regular non-symlink file",
+                olean_path.display()
+            ),
+        ));
+    }
+    let olean_bytes = fs::read(&olean_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_SW_OLEAN_HASH_MISMATCH",
+            format!("failed reading StoreWorld callee olean {}: {e}", olean_path.display()),
+        )
+    })?;
+    let verified_olean = VerifiedOleanBytes::from_authenticated_bytes(
+        olean_bytes,
+        expected_olean_hash,
+        "E_PCC_SW_OLEAN_HASH_MISMATCH",
+        &format!("tampered StoreWorld callee olean `{}.olean`", canon_ids.lean_module()),
+    )?;
+
+    let binding_path =
+        Path::new(dir).join(format!("{}.olean.binding.json", canon_ids.lean_module()));
+    let binding_meta = fs::symlink_metadata(&binding_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_SW_OLEAN_HASH_MISMATCH",
+            format!(
+                "missing StoreWorld callee binding sidecar {}: {e}",
+                binding_path.display()
+            ),
+        )
+    })?;
+    if binding_meta.file_type().is_symlink() || !binding_meta.is_file() {
+        return Err(PccElfError::new(
+            "E_PCC_SW_OLEAN_HASH_MISMATCH",
+            format!(
+                "StoreWorld callee binding sidecar {} must be a regular non-symlink file",
+                binding_path.display()
+            ),
+        ));
+    }
+    let binding_raw = fs::read_to_string(&binding_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_SW_OLEAN_HASH_MISMATCH",
+            format!(
+                "failed reading StoreWorld callee binding sidecar {}: {e}",
+                binding_path.display()
+            ),
+        )
+    })?;
+    let binding: StoreWorldOleanBinding = serde_json::from_str(&binding_raw).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_SW_OLEAN_HASH_MISMATCH",
+            format!(
+                "malformed StoreWorld callee binding sidecar {}: {e}",
+                binding_path.display()
+            ),
+        )
+    })?;
+
+    let expected_contract_digest = compute_store_world_callee_contract_digest(rec)?;
+    let expected_binding_b3 = compute_sw_olean_binding_blake3(
+        verified_olean.blake3(),
+        &rec.ssa_blake3,
+        &rec.text_blake3,
+        &rec.raw_text_blake3,
+        &expected_contract_digest,
+        expected_semantics_blake3,
+        canon_ids.lean_module(),
+        rec.independent_kernel_verified,
+        &rec.trust_model,
+    );
+    if binding.schema != SW_OLEAN_BINDING_SCHEMA
+        || binding.lean_module != canon_ids.lean_module()
+        || binding.olean_blake3 != verified_olean.blake3()
+        || binding.ssa_blake3 != rec.ssa_blake3
+        || binding.text_blake3 != rec.text_blake3
+        || binding.raw_text_blake3 != rec.raw_text_blake3
+        || binding.contract_digest != expected_contract_digest
+        || binding.semantics_closure_blake3 != expected_semantics_blake3
+        || !binding.independent_kernel_verified
+        || binding.trust_model != rec.trust_model
+        || binding.binding_blake3 != expected_binding_b3
+    {
+        return Err(PccElfError::new(
+            "E_PCC_SW_OLEAN_HASH_MISMATCH",
+            format!(
+                "StoreWorld callee `{}` cryptographic binding sidecar mismatch",
+                canon_ids.lean_module()
+            ),
+        ));
+    }
+
+    Ok(AdmittedStoreWorldCalleeOlean::from_verified(
+        canon_ids,
+        verified_olean,
+    ))
+}
+
+/// Recursively authenticate all direct and transitive `StoreWorld` callees referenced by `parsed`
+/// from `sw_store` into in-memory `AdmittedStoreWorldCalleeOlean`s (returns direct callee map
+/// keyed by `callee_idx` plus deduplicated list of all transitive admitted `.olean`s to stage).
+fn authenticate_transitive_sw_callees(
+    parsed: &StoreWorldSsaProgram,
+    sw_store: Option<&StoreWorldCalleeStore>,
+    expected_semantics_blake3: &str,
+    trust: &LeanTrustOptions,
+) -> Result<
+    (
+        BTreeMap<usize, CanonicalStoreWorldCalleeIds>,
+        Vec<AdmittedStoreWorldCalleeOlean>,
+    ),
+    PccElfError,
+> {
+    if parsed.sw_callees().is_empty() {
+        return Ok((BTreeMap::new(), Vec::new()));
+    }
+    let store = sw_store.ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_SW_CALLEE_BINDING_MISMATCH",
+            "StoreWorld program invokes `call_sw` but --callee-store was not supplied",
+        )
+    })?;
+
+    let mut direct_ids: BTreeMap<usize, CanonicalStoreWorldCalleeIds> = BTreeMap::new();
+    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut admitted_all: Vec<AdmittedStoreWorldCalleeOlean> = Vec::new();
+    let mut worklist: Vec<(Option<usize>, String, String)> = parsed
+        .sw_callees()
+        .iter()
+        .map(|c| {
+            (
+                Some(c.callee_idx),
+                c.ssa_blake3.clone(),
+                c.raw_text_blake3.clone(),
+            )
+        })
+        .collect();
+
+    while let Some((direct_idx, ssa_b3, raw_b3)) = worklist.pop() {
+        let rec = store
+            .find_by_ssa_and_raw_hash(&ssa_b3, &raw_b3)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_SW_CALLEE_BINDING_MISMATCH",
+                    format!(
+                        "StoreWorld callee (ssa={ssa_b3}, raw={raw_b3}) missing from --callee-store"
+                    ),
+                )
+            })?;
+        let admitted = verify_and_read_sw_callee_olean_binding_with_trust(
+            rec,
+            expected_semantics_blake3,
+            trust,
+        )?;
+        if let Some(idx) = direct_idx {
+            direct_ids.insert(idx, admitted.canon_ids().clone());
+        }
+        let key = (ssa_b3, raw_b3);
+        if visited.insert(key) {
+            if let StoreWorldCalleeOrigin::CertifiedStoreWorld { parsed_prog, .. } = &rec.origin {
+                for child in parsed_prog.sw_callees() {
+                    worklist.push((
+                        None,
+                        child.ssa_blake3.clone(),
+                        child.raw_text_blake3.clone(),
+                    ));
+                }
+            }
+            admitted_all.push(admitted);
+        }
+    }
+
+    Ok((direct_ids, admitted_all))
+}
+
+/// Atomically publish a newly dual-kernel-verified `StoreWorld` callee's `.olean`, cryptographic
+/// binding sidecar, and updated store index (writing objects & sidecar to temp files first, then
+/// publishing the store index in ONE atomic rename!).
+#[allow(clippy::too_many_arguments)]
+fn publish_verified_sw_callee_to_store(
+    register_store_path: &Path,
+    canon_ids: &CanonicalStoreWorldCalleeIds,
+    verified_olean: &VerifiedOleanBytes,
+    parsed: &StoreWorldSsaProgram,
+    linked_image_bytes: &[u8],
+    semantics_blake3: &str,
+    trust_model: &str,
+) -> Result<(StoreWorldCalleeRecord, String), PccElfError> {
+    let (_store_json, store_root_dir) =
+        StoreWorldCalleeStore::resolve_store_paths(register_store_path);
+    fs::create_dir_all(&store_root_dir).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!(
+                "failed creating StoreWorld register-store dir {}: {e}",
+                store_root_dir.display()
+            ),
+        )
+    })?;
+    let canon_store_dir = fs::canonicalize(&store_root_dir).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!(
+                "failed canonicalizing StoreWorld register-store dir {}: {e}",
+                store_root_dir.display()
+            ),
+        )
+    })?;
+    let olean_sub_dir = canon_store_dir.join("oleans");
+    fs::create_dir_all(&olean_sub_dir).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!(
+                "failed creating StoreWorld oleans dir {}: {e}",
+                olean_sub_dir.display()
+            ),
+        )
+    })?;
+
+    let raw_text_blake3 = blake3::hash(linked_image_bytes).to_hex().to_string();
+    let text_blake3 = hash_pcc_text_bytes(linked_image_bytes);
+    let rec = StoreWorldCalleeRecord {
+        origin: StoreWorldCalleeOrigin::CertifiedStoreWorld {
+            depth: parsed.depth(),
+            lean_module: canon_ids.lean_module().to_string(),
+            lean_callee_fn: canon_ids.lean_callee_fn().to_string(),
+            lean_contract_theorem: canon_ids.lean_contract_theorem().to_string(),
+            lean_frame_theorem: canon_ids.lean_frame_theorem().to_string(),
+            lean_resource_theorem: canon_ids.lean_resource_theorem().to_string(),
+            olean_dir: Some(olean_sub_dir.display().to_string()),
+            olean_blake3: Some(verified_olean.blake3().to_string()),
+            parsed_prog: Box::new(parsed.clone()),
+        },
+        canonical_name: parsed.fn_name().to_string(),
+        depth: parsed.depth(),
+        arity: parsed.arity(),
+        frame_bytes: parsed.frame_bytes(),
+        static_stack_bytes: parsed.static_stack_bound_bytes(),
+        isa_required: parsed.derived_isa_required(),
+        ssa_blake3: parsed.ssa_blake3().to_string(),
+        raw_text_blake3: raw_text_blake3.clone(),
+        text_blake3: text_blake3.clone(),
+        text_bytes: linked_image_bytes.to_vec(),
+        text_hex: bytes_to_hex(linked_image_bytes),
+        entry_pre: parsed.entry_pre().clone(),
+        independent_kernel_verified: true,
+        trust_model: trust_model.to_string(),
+        semantics_closure_blake3: semantics_blake3.to_string(),
+        dependency_sw_hashes: parsed
+            .sw_callees()
+            .iter()
+            .map(|c| c.raw_text_blake3.clone())
+            .collect(),
+    };
+    StoreWorldCalleeStore::verify_record_integrity(&rec)
+        .map_err(|e| PccElfError::new("E_PCC_SW_CALLEE_BINDING_MISMATCH", e.message))?;
+
+    let contract_digest = compute_store_world_callee_contract_digest(&rec)?;
+    let binding_blake3 = compute_sw_olean_binding_blake3(
+        verified_olean.blake3(),
+        &rec.ssa_blake3,
+        &rec.text_blake3,
+        &rec.raw_text_blake3,
+        &contract_digest,
+        semantics_blake3,
+        canon_ids.lean_module(),
+        true,
+        trust_model,
+    );
+    let binding = StoreWorldOleanBinding {
+        schema: SW_OLEAN_BINDING_SCHEMA.to_string(),
+        lean_module: canon_ids.lean_module().to_string(),
+        olean_blake3: verified_olean.blake3().to_string(),
+        ssa_blake3: rec.ssa_blake3.clone(),
+        text_blake3: rec.text_blake3.clone(),
+        raw_text_blake3: rec.raw_text_blake3.clone(),
+        contract_digest: contract_digest.clone(),
+        semantics_closure_blake3: semantics_blake3.to_string(),
+        independent_kernel_verified: true,
+        trust_model: trust_model.to_string(),
+        binding_blake3,
+    };
+
+    // Step 1: Write `.olean` and `.olean.binding.json` to temp files, then atomically rename.
+    let seq = STORE_WORLD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let dest_olean = olean_sub_dir.join(format!("{}.olean", canon_ids.lean_module()));
+    let tmp_olean = olean_sub_dir.join(format!(
+        ".{}.olean.tmp.{pid}.{seq}",
+        canon_ids.lean_module()
+    ));
+    fs::write(&tmp_olean, verified_olean.as_bytes()).map_err(|e| {
+        let _ = fs::remove_file(&tmp_olean);
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed writing StoreWorld callee olean tmp: {e}"),
+        )
+    })?;
+    fs::rename(&tmp_olean, &dest_olean).map_err(|e| {
+        let _ = fs::remove_file(&tmp_olean);
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed publishing StoreWorld callee olean: {e}"),
+        )
+    })?;
+
+    let binding_json = serde_json::to_string_pretty(&binding).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed serializing StoreWorld olean binding: {e}"),
+        )
+    })?;
+    let dest_binding =
+        olean_sub_dir.join(format!("{}.olean.binding.json", canon_ids.lean_module()));
+    let tmp_binding = olean_sub_dir.join(format!(
+        ".{}.olean.binding.json.tmp.{pid}.{seq}",
+        canon_ids.lean_module()
+    ));
+    fs::write(&tmp_binding, format!("{binding_json}\n")).map_err(|e| {
+        let _ = fs::remove_file(&tmp_binding);
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed writing StoreWorld olean binding tmp: {e}"),
+        )
+    })?;
+    fs::rename(&tmp_binding, &dest_binding).map_err(|e| {
+        let _ = fs::remove_file(&tmp_binding);
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed publishing StoreWorld olean binding: {e}"),
+        )
+    })?;
+
+    // Step 2: Load existing store (if any), register new record, and atomically update index.
+    let mut store = StoreWorldCalleeStore::load_if_exists(register_store_path)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+    store
+        .register_record(rec.clone())
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+    store
+        .save_to_path(register_store_path)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+
+    Ok((rec, contract_digest))
 }
 
 // ============================================================================
@@ -644,13 +1527,15 @@ pub fn validate_store_world_witness(
 }
 
 /// Validate an untrusted `StoreWorldWitness` against a consumer-parsed `StoreWorldSsaProgram`,
-/// trusted builtin `CalleeRegistry`, and extracted loader-view ELF length.
-pub fn validate_store_world_ssa_witness(
+/// trusted builtin `CalleeRegistry` + optional certified `StoreWorldCalleeStore`, and extracted
+/// loader-view ELF length.
+pub fn validate_store_world_ssa_witness_with_sw_store(
     parsed: &StoreWorldSsaProgram,
     witness: &StoreWorldWitness,
     extracted_len: usize,
+    sw_store: Option<&StoreWorldCalleeStore>,
 ) -> Result<Vec<VerifiedStoreWorldCalleeInfo>, PccElfError> {
-    let expected_program = format!("ssa:{}", parsed.fn_name);
+    let expected_program = format!("ssa:{}", parsed.fn_name());
     if witness.program != expected_program {
         return Err(PccElfError::new(
             "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
@@ -660,32 +1545,34 @@ pub fn validate_store_world_ssa_witness(
             ),
         ));
     }
-    if witness.fn_name != parsed.fn_name {
+    if witness.fn_name != parsed.fn_name() {
         return Err(PccElfError::new(
             "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
             format!(
                 "witness fn_name `{}` disagrees with consumer-parsed `{}`",
-                witness.fn_name, parsed.fn_name
+                witness.fn_name,
+                parsed.fn_name()
             ),
         ));
     }
     if let Some(ref w_ssa) = witness.ssa_blake3 {
-        if w_ssa != &parsed.ssa_blake3 {
+        if w_ssa != parsed.ssa_blake3() {
             return Err(PccElfError::new(
                 "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
                 format!(
                     "witness ssa_blake3 ({w_ssa}) disagrees with consumer-parsed ssa_blake3 ({})",
-                    parsed.ssa_blake3
+                    parsed.ssa_blake3()
                 ),
             ));
         }
     }
-    if witness.frame_bytes != parsed.frame_bytes {
+    if witness.frame_bytes != parsed.frame_bytes() {
         return Err(PccElfError::new(
             "E_PCC_STORE_WORLD_STACK_BOUND_MISMATCH",
             format!(
                 "witness frame_bytes ({}) disagrees with consumer-parsed frame_bytes ({})",
-                witness.frame_bytes, parsed.frame_bytes
+                witness.frame_bytes,
+                parsed.frame_bytes()
             ),
         ));
     }
@@ -717,28 +1604,25 @@ pub fn validate_store_world_ssa_witness(
             ),
         ));
     }
-    if witness.callees.len() != parsed.callees.len() {
+    let unified = parsed.unified_link_callees();
+    if witness.callees.len() != unified.len() {
         return Err(PccElfError::new(
             "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
             format!(
                 "witness callee count ({}) disagrees with consumer-parsed ({})",
                 witness.callees.len(),
-                parsed.callees.len()
+                unified.len()
             ),
         ));
     }
 
     let reg = CalleeRegistry::with_builtin_proved_kernels();
-    let mut verified_callees = Vec::with_capacity(parsed.callees.len());
+    let mut verified_callees = Vec::with_capacity(unified.len());
     let mut prev_end = witness.caller_len;
 
-    for (idx, (expected_callee, w_callee)) in parsed
-        .callees
-        .iter()
-        .zip(witness.callees.iter())
-        .enumerate()
+    for (idx, (expected_callee, w_callee)) in unified.iter().zip(witness.callees.iter()).enumerate()
     {
-        if w_callee.callee_idx != idx {
+        if w_callee.callee_idx != idx || expected_callee.callee_idx() != idx {
             return Err(PccElfError::new(
                 "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
                 format!(
@@ -747,33 +1631,82 @@ pub fn validate_store_world_ssa_witness(
                 ),
             ));
         }
-        if w_callee.name != expected_callee.canonical_name {
+        if w_callee.name != expected_callee.canonical_name() {
             return Err(PccElfError::new(
                 "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
                 format!(
                     "witness callees[{idx}].name = `{}` (expected `{}`)",
-                    w_callee.name, expected_callee.canonical_name
+                    w_callee.name,
+                    expected_callee.canonical_name()
                 ),
             ));
         }
-        let rec = reg
-            .find_by_name(&expected_callee.canonical_name)
-            .ok_or_else(|| {
-                PccElfError::new(
-                    "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
-                    format!(
-                        "trusted builtin callee `{}` missing from registry",
-                        expected_callee.canonical_name
-                    ),
-                )
-            })?;
-        CalleeRegistry::verify_record_integrity(rec)
-            .map_err(|e| PccElfError::new("E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH", e.message))?;
 
-        if w_callee.raw_text_blake3 != rec.raw_text_blake3
-            || w_callee.ssa_blake3 != rec.ssa_blake3
-            || w_callee.text_blake3 != rec.text_blake3
-            || expected_callee.raw_text_blake3 != rec.raw_text_blake3
+        let (rec_name, rec_ssa, rec_raw, rec_text, rec_arity, rec_len, rec_stack) =
+            match expected_callee {
+                UnifiedStoreWorldCallee::Builtin(c) => {
+                    let rec = reg.find_by_name(&c.canonical_name).ok_or_else(|| {
+                        PccElfError::new(
+                            "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
+                            format!(
+                                "trusted builtin callee `{}` missing from registry",
+                                c.canonical_name
+                            ),
+                        )
+                    })?;
+                    CalleeRegistry::verify_record_integrity(rec).map_err(|e| {
+                        PccElfError::new("E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH", e.message)
+                    })?;
+                    (
+                        rec.canonical_name.clone(),
+                        rec.ssa_blake3.clone(),
+                        rec.raw_text_blake3.clone(),
+                        rec.text_blake3.clone(),
+                        rec.arity,
+                        rec.text_bytes.len(),
+                        rec.static_stack_bytes,
+                    )
+                }
+                UnifiedStoreWorldCallee::StoreWorld(sw) => {
+                    let store = sw_store.ok_or_else(|| {
+                        PccElfError::new(
+                            "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
+                            format!(
+                                "StoreWorld callee `{}` requires --callee-store",
+                                sw.canonical_name
+                            ),
+                        )
+                    })?;
+                    let rec = store
+                        .find_by_ssa_and_raw_hash(&sw.ssa_blake3, &sw.raw_text_blake3)
+                        .ok_or_else(|| {
+                            PccElfError::new(
+                                "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
+                                format!(
+                                    "StoreWorld callee `{}` missing from --callee-store",
+                                    sw.canonical_name
+                                ),
+                            )
+                        })?;
+                    StoreWorldCalleeStore::verify_record_integrity(rec).map_err(|e| {
+                        PccElfError::new("E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH", e.message)
+                    })?;
+                    (
+                        rec.canonical_name.clone(),
+                        rec.ssa_blake3.clone(),
+                        rec.raw_text_blake3.clone(),
+                        rec.text_blake3.clone(),
+                        rec.arity,
+                        rec.text_bytes.len(),
+                        rec.static_stack_bytes,
+                    )
+                }
+            };
+
+        if w_callee.raw_text_blake3 != rec_raw
+            || w_callee.ssa_blake3 != rec_ssa
+            || w_callee.text_blake3 != rec_text
+            || expected_callee.raw_text_blake3() != rec_raw
         {
             return Err(PccElfError::new(
                 "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
@@ -783,53 +1716,49 @@ pub fn validate_store_world_ssa_witness(
                 ),
             ));
         }
-        if w_callee.arity != rec.arity || w_callee.byte_len != rec.text_bytes.len() {
+        if w_callee.arity != rec_arity || w_callee.byte_len != rec_len {
             return Err(PccElfError::new(
                 "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
                 format!(
-                    "witness callee[{idx}] arity/len ({}/{}) disagrees with trusted store ({}/{})",
-                    w_callee.arity,
-                    w_callee.byte_len,
-                    rec.arity,
-                    rec.text_bytes.len()
+                    "witness callee[{idx}] arity/len ({}/{}) disagrees with trusted store ({rec_arity}/{rec_len})",
+                    w_callee.arity, w_callee.byte_len
                 ),
             ));
         }
-        if w_callee.static_stack_bytes != rec.static_stack_bytes {
+        if w_callee.static_stack_bytes != rec_stack {
             return Err(PccElfError::new(
                 "E_PCC_STORE_WORLD_STACK_BOUND_MISMATCH",
                 format!(
-                    "witness callee[{idx}] static_stack_bytes ({}) disagrees with trusted store ({})",
-                    w_callee.static_stack_bytes, rec.static_stack_bytes
+                    "witness callee[{idx}] static_stack_bytes ({}) disagrees with trusted store ({rec_stack})",
+                    w_callee.static_stack_bytes
                 ),
             ));
         }
         if w_callee.target_offset < prev_end
             || w_callee
                 .target_offset
-                .checked_add(rec.text_bytes.len())
+                .checked_add(rec_len)
                 .is_none_or(|end| end > extracted_len)
         {
             return Err(PccElfError::new(
                 "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
                 format!(
-                    "witness callee[{idx}] offset range [{}, +{}) invalid for extracted ELF length {extracted_len}",
-                    w_callee.target_offset,
-                    rec.text_bytes.len()
+                    "witness callee[{idx}] offset range [{}, +{rec_len}) invalid for extracted ELF length {extracted_len}",
+                    w_callee.target_offset
                 ),
             ));
         }
-        prev_end = w_callee.target_offset + rec.text_bytes.len();
+        prev_end = w_callee.target_offset + rec_len;
         verified_callees.push(VerifiedStoreWorldCalleeInfo {
             callee_idx: idx,
-            name: rec.canonical_name.clone(),
-            ssa_blake3: rec.ssa_blake3.clone(),
-            raw_text_blake3: rec.raw_text_blake3.clone(),
-            text_blake3: rec.text_blake3.clone(),
+            name: rec_name,
+            ssa_blake3: rec_ssa,
+            raw_text_blake3: rec_raw,
+            text_blake3: rec_text,
             target_offset: w_callee.target_offset,
-            byte_len: rec.text_bytes.len(),
-            arity: rec.arity,
-            static_stack_bytes: rec.static_stack_bytes,
+            byte_len: rec_len,
+            arity: rec_arity,
+            static_stack_bytes: rec_stack,
         });
     }
 
@@ -846,6 +1775,15 @@ pub fn validate_store_world_ssa_witness(
     }
 
     Ok(verified_callees)
+}
+
+/// Backwards-compatible wrapper for builtin-only `StoreWorldSsaProgram` witness validation.
+pub fn validate_store_world_ssa_witness(
+    parsed: &StoreWorldSsaProgram,
+    witness: &StoreWorldWitness,
+    extracted_len: usize,
+) -> Result<Vec<VerifiedStoreWorldCalleeInfo>, PccElfError> {
+    validate_store_world_ssa_witness_with_sw_store(parsed, witness, extracted_len, None)
 }
 
 // ============================================================================
@@ -986,6 +1924,21 @@ fn fmt_lean_sw_stmt(stmt: &StoreWorldStmt, out: &mut String, indent: usize) {
             }
             out.push(']');
         }
+        StoreWorldStmt::CallSW {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => {
+            out.push_str(&format!(".callSW {dst} {callee_idx} \"{callee_hash}\" ["));
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&a.to_string());
+            }
+            out.push(']');
+        }
         StoreWorldStmt::IfNz {
             cond,
             then_body,
@@ -1069,6 +2022,7 @@ fn fmt_lean_sw_entry_pre(pre: &StoreWorldEntryPre, out: &mut String) -> Result<(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_store_world_pcc_lean_module_inner(
     parsed_defs: Option<&StoreWorldSsaProgram>,
     prog_ident: &str,
@@ -1077,10 +2031,20 @@ fn render_store_world_pcc_lean_module_inner(
     caller_bytes: &[u8],
     linked_image_bytes: &[u8],
     callees: &[VerifiedStoreWorldCalleeInfo],
+    sw_callee_ids: &BTreeMap<usize, CanonicalStoreWorldCalleeIds>,
+    export_lifted: Option<(&CanonicalStoreWorldCalleeIds, &str, usize)>,
 ) -> Result<String, PccElfError> {
     let mut out = String::with_capacity(linked_image_bytes.len() * 6 + 4096);
     out.push_str("/- Consumer-owned hash-pinned Noble PCC verification module (`verify-store-world-pcc`). -/\n");
-    out.push_str("import X86_64StoreWorldSem\n\n");
+    out.push_str("import X86_64StoreWorldSem\n");
+    // Import every admitted certified mutable StoreWorld callee module (deduplicated).
+    let mut imported_sw_mods: BTreeSet<&str> = BTreeSet::new();
+    for canon in sw_callee_ids.values() {
+        if imported_sw_mods.insert(canon.lean_module()) {
+            out.push_str(&format!("import {}\n", canon.lean_module()));
+        }
+    }
+    out.push('\n');
     out.push_str("open NobleMemSem\n");
     out.push_str("open X86_64MemSem\n");
     out.push_str("open X86_64Avx2Sem\n");
@@ -1088,17 +2052,27 @@ fn render_store_world_pcc_lean_module_inner(
     out.push_str("open X86_64StoreWorldSem\n\n");
     out.push_str("set_option maxRecDepth 4096\n\n");
 
+    // When exporting a reusable `--register-store` callee module, scope all internal helper
+    // defs/theorems inside `namespace <lean_module>` so arbitrary multi-layer callers importing
+    // one or more certified `StoreWorld` callees NEVER collide on `swParsedProg`/`swLinkedCallees`!
+    let internal_ns = export_lifted.map(|(ids, _, _)| ids.lean_module());
+    if let Some(ns) = internal_ns {
+        out.push_str(&format!("namespace {ns}\n\n"));
+    }
+
     // 0. Optional consumer-parsed `StoreWorldProg` + `StoreWorldEntryPre` (`--ssa` mode)
     if let Some(parsed) = parsed_defs {
         out.push_str(&format!(
             "def {prog_ident} : StoreWorldProg where\n  numSlots := {}\n  frameBytes := {}\n  retSlot := {}\n  body :=\n    ",
-            parsed.num_slots, parsed.frame_bytes, parsed.ret_slot
+            parsed.num_slots(),
+            parsed.frame_bytes(),
+            parsed.ret_slot()
         ));
-        fmt_lean_sw_stmt(&parsed.body, &mut out, 6);
+        fmt_lean_sw_stmt(parsed.body(), &mut out, 6);
         out.push_str("\n\n");
 
         out.push_str(&format!("def {entry_pre_ident} : StoreWorldEntryPre where\n"));
-        fmt_lean_sw_entry_pre(&parsed.entry_pre, &mut out)?;
+        fmt_lean_sw_entry_pre(parsed.entry_pre(), &mut out)?;
         out.push('\n');
     }
 
@@ -1113,15 +2087,48 @@ fn render_store_world_pcc_lean_module_inner(
 
     // 2. Consumer-owned trusted callee contracts at untrusted witness offsets, parameterized
     //    universally over arbitrary incoming SIMD/opmask state `(ymmInit, zmmHiInit, kInit)`!
-    out.push_str(
-        "def swLinkedCallees\n\
+    let nc_prefix = if sw_callee_ids.is_empty() {
+        ""
+    } else {
+        "noncomputable "
+    };
+    out.push_str(&format!(
+        "{nc_prefix}def swLinkedCallees\n\
          \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
-         \x20\x20List LinkedCallee := [\n",
-    );
+         \x20\x20List LinkedCallee := [\n"
+    ));
     let mut frame_proofs: Vec<String> = Vec::with_capacity(callees.len());
     let mut resource_proofs: Vec<String> = Vec::with_capacity(callees.len());
+    let mut sw_pre_map_entries: Vec<(usize, String)> = Vec::new();
+    let mut sw_pre_sound_proofs: Vec<(usize, String)> = Vec::new();
     for (idx, c) in callees.iter().enumerate() {
         let comma = if idx + 1 < callees.len() { "," } else { "" };
+        if let Some(canon) = sw_callee_ids.get(&idx) {
+            let swc_expr = format!(
+                "({} {} ymmInit zmmHiInit kInit)",
+                canon.lean_callee_fn(),
+                c.target_offset
+            );
+            let swc_zero = format!(
+                "({} {} (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64))",
+                canon.lean_callee_fn(),
+                c.target_offset
+            );
+            out.push_str(&format!("  {swc_expr}.linked{comma}\n"));
+            frame_proofs.push(format!(
+                "{} {} ymmInit zmmHiInit kInit",
+                canon.lean_frame_theorem(),
+                c.target_offset
+            ));
+            resource_proofs.push(format!(
+                "{} {} ymmInit zmmHiInit kInit",
+                canon.lean_resource_theorem(),
+                c.target_offset
+            ));
+            sw_pre_map_entries.push((idx, format!("{swc_zero}.swEntryPre")));
+            sw_pre_sound_proofs.push((idx, format!("{swc_expr}.pre_sound")));
+            continue;
+        }
         match c.name.as_str() {
             "fnv1a_hash_u8" => {
                 out.push_str(&format!(
@@ -1165,6 +2172,39 @@ fn render_store_world_pcc_lean_module_inner(
         }
     }
     out.push_str("]\n\n");
+
+    let use_sw_pre_map = !sw_pre_map_entries.is_empty() || export_lifted.is_some();
+    if use_sw_pre_map {
+        out.push_str(&format!(
+            "{nc_prefix}def swPreMap : List (Nat × StoreWorldEntryPre) := [\n"
+        ));
+        for (i, (cidx, pre_expr)) in sw_pre_map_entries.iter().enumerate() {
+            let comma = if i + 1 < sw_pre_map_entries.len() {
+                ","
+            } else {
+                ""
+            };
+            out.push_str(&format!("  ({cidx}, {pre_expr}){comma}\n"));
+        }
+        out.push_str("]\n\n");
+
+        out.push_str(
+            "theorem sw_pre_map_sound\n\
+             \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+             \x20\x20SWPreMapSound ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) swPreMap := by\n",
+        );
+        if sw_pre_sound_proofs.is_empty() {
+            out.push_str("  exact SWPreMapSound.nil _\n\n");
+        } else {
+            out.push_str("  unfold swPreMap\n");
+            for (cidx, pre_prf) in &sw_pre_sound_proofs {
+                out.push_str(&format!(
+                    "  refine SWPreMapSound.cons (idx := {cidx}) (hget := rfl) (hpre := {pre_prf}) ?_\n"
+                ));
+            }
+            out.push_str("  exact SWPreMapSound.nil _\n\n");
+        }
+    }
 
     // 3. Reflective validations via `rfl` (ZERO per-function tactics; closed-term `rfl` +
     //    O(1) congruence over `(ymmInit, zmmHiInit, kInit)` so large programs stay O(N) and
@@ -1210,13 +2250,23 @@ fn render_store_world_pcc_lean_module_inner(
          \x20\x20validateStoreWorldLinked {prog_ident} (swLinkedCallees ymmInit zmmHiInit kInit) swCallerChunks swLinkedImageChunks = true :=\n\
          \x20\x20(sw_validate_congr {prog_ident} (swLinkedCallees ymmInit zmmHiInit kInit) (swLinkedCallees (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64)) swCallerChunks swLinkedImageChunks (sw_link_table_eq ymmInit zmmHiInit kInit) (sw_callees_stream_eq ymmInit zmmHiInit kInit)).trans sw_validate_linked_closed\n\n"
     ));
-    out.push_str(&format!(
-        "theorem sw_check_safe\n\
-         \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
-         \x20\x20checkStoreWorldSafe {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) {entry_pre_ident} = true := by\n\
-         \x20\x20rw [sw_link_table_eq ymmInit zmmHiInit kInit]\n\
-         \x20\x20rfl\n\n"
-    ));
+    if use_sw_pre_map {
+        out.push_str(&format!(
+            "theorem sw_check_safe\n\
+             \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+             \x20\x20checkStoreWorldSafeWithCallees {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) {entry_pre_ident} swPreMap = true := by\n\
+             \x20\x20rw [sw_link_table_eq ymmInit zmmHiInit kInit]\n\
+             \x20\x20rfl\n\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "theorem sw_check_safe\n\
+             \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+             \x20\x20checkStoreWorldSafe {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) {entry_pre_ident} = true := by\n\
+             \x20\x20rw [sw_link_table_eq ymmInit zmmHiInit kInit]\n\
+             \x20\x20rfl\n\n"
+        ));
+    }
     out.push_str(&format!(
         "theorem sw_static_stack_bound\n\
          \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
@@ -1249,8 +2299,18 @@ fn render_store_world_pcc_lean_module_inner(
         out.push('\n');
     }
 
+    let hsafe_discharge = if use_sw_pre_map {
+        format!(
+            "checkStoreWorldSafeWithCallees_sound {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) {entry_pre_ident} swPreMap\n    (sw_check_safe ymmInit zmmHiInit kInit) (sw_pre_map_sound ymmInit zmmHiInit kInit) init writable hpre"
+        )
+    } else {
+        format!(
+            "checkStoreWorldSafe_sound {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) {entry_pre_ident}\n    (sw_check_safe ymmInit zmmHiInit kInit) init writable hpre"
+        )
+    };
+
     // 5. Top-level concrete linked-binary certification theorem combining
-    //    `validateStoreWorldLinked_sound` + `checkStoreWorldSafe_sound` on actual ELF bytes,
+    //    `validateStoreWorldLinked_sound` + `checkStoreWorldSafe*_sound` on actual ELF bytes,
     //    quantified UNIVERSALLY over arbitrary incoming vector & opmask state `(ymmInit, zmmHiInit, kInit)`!
     out.push_str(&format!(
         "theorem sw_store_world_pcc_sound\n\
@@ -1283,8 +2343,7 @@ fn render_store_world_pcc_lean_module_inner(
          \x20\x20\x20\x20\x20\x20post.maxStackUsed ≤ {static_stack} := by\n\
          \x20\x20have hstack' : swStaticStackBound {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) ≤ stackLimit := by\n\
          \x20\x20\x20\x20rw [sw_static_stack_bound ymmInit zmmHiInit kInit]; exact hstack\n\
-         \x20\x20have hsafe := checkStoreWorldSafe_sound {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) {entry_pre_ident}\n\
-         \x20\x20\x20\x20(sw_check_safe ymmInit zmmHiInit kInit) init writable hpre\n\
+         \x20\x20have hsafe := {hsafe_discharge}\n\
          \x20\x20have hres := validateStoreWorldLinked_sound {prog_ident} (swLinkedCallees ymmInit zmmHiInit kInit) swCallerChunks swLinkedImageChunks\n\
          \x20\x20\x20\x20(sw_validate_linked ymmInit zmmHiInit kInit) (sw_callees_frame_preserving ymmInit zmmHiInit kInit) init writable stackLimit stackMem0 halign hstack' hdisj hsafe\n\
          \x20\x20dsimp only at hres\n\
@@ -1350,8 +2409,7 @@ fn render_store_world_pcc_lean_module_inner(
          \x20\x20\x20\x20\x20\x20post.maxStackUsed ≤ {static_stack} := by\n\
          \x20\x20have hstack' : swStaticStackBound {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) ≤ stackLimit := by\n\
          \x20\x20\x20\x20rw [sw_static_stack_bound ymmInit zmmHiInit kInit]; exact hstack\n\
-         \x20\x20have hsafe := checkStoreWorldSafe_sound {prog_ident} ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) {entry_pre_ident}\n\
-         \x20\x20\x20\x20(sw_check_safe ymmInit zmmHiInit kInit) init writable hpre\n\
+         \x20\x20have hsafe := {hsafe_discharge}\n\
          \x20\x20have hres := validateStoreWorldLinked_inclusive_sound {prog_ident} (swLinkedCallees ymmInit zmmHiInit kInit) swCallerChunks swLinkedImageChunks\n\
          \x20\x20\x20\x20(sw_validate_linked ymmInit zmmHiInit kInit) (sw_callees_frame_preserving ymmInit zmmHiInit kInit) (sw_callees_resource_sound ymmInit zmmHiInit kInit) init writable stackLimit stackMem0 halign hstack' hdisj hsafe\n\
          \x20\x20dsimp only at hres\n\
@@ -1370,9 +2428,112 @@ fn render_store_world_pcc_lean_module_inner(
          \x20\x20checkSWEntryPreSat_sound_full {entry_pre_ident} {static_stack} (by decide) rfl\n\n"
     ));
 
-    out.push_str("#print axioms sw_store_world_pcc_sound\n");
-    out.push_str("#print axioms sw_inclusive_resource_sound\n");
-    out.push_str("#print axioms sw_entry_pre_nonvacuous\n");
+    // 7. Optional NSSA-2C lifted `StoreWorldCallee` contract + frame + resource theorems
+    //    for `--register-store` (strictly using `&CanonicalStoreWorldCalleeIds`!).
+    if let Some((canon_ids, raw_linked_hash, arity)) = export_lifted {
+        let ns = canon_ids.lean_module();
+        out.push_str(&format!("end {ns}\n\n"));
+        let fn_ident = canon_ids.lean_callee_fn();
+        let contract_thm = canon_ids.lean_contract_theorem();
+        let frame_thm = canon_ids.lean_frame_theorem();
+        let res_thm = canon_ids.lean_resource_theorem();
+        out.push_str(&format!(
+            "noncomputable def {fn_ident}\n\
+             \x20\x20(targetOff : Nat)\n\
+             \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+             \x20\x20StoreWorldCallee :=\n\
+             \x20\x20store_world_to_callee_contract\n\
+             \x20\x20\x20\x20\"{raw_linked_hash}\"\n\
+             \x20\x20\x20\x20{arity}\n\
+             \x20\x20\x20\x20targetOff\n\
+             \x20\x20\x20\x20{ns}.{prog_ident}\n\
+             \x20\x20\x20\x20({ns}.swLinkedCallees ymmInit zmmHiInit kInit)\n\
+             \x20\x20\x20\x20{ns}.swCallerChunks\n\
+             \x20\x20\x20\x20{ns}.swLinkedImageChunks\n\
+             \x20\x20\x20\x20{ns}.{entry_pre_ident}\n\
+             \x20\x20\x20\x20{ns}.swPreMap\n\
+             \x20\x20\x20\x20rfl\n\
+             \x20\x20\x20\x20({ns}.sw_validate_linked ymmInit zmmHiInit kInit)\n\
+             \x20\x20\x20\x20({ns}.sw_check_safe ymmInit zmmHiInit kInit)\n\
+             \x20\x20\x20\x20({ns}.sw_pre_map_sound ymmInit zmmHiInit kInit)\n\
+             \x20\x20\x20\x20({ns}.sw_callees_frame_preserving ymmInit zmmHiInit kInit)\n\
+             \x20\x20\x20\x20({ns}.sw_callees_resource_sound ymmInit zmmHiInit kInit)\n\
+             \x20\x20\x20\x20rfl\n\
+             \x20\x20\x20\x20(by rw [{ns}.sw_static_stack_bound ymmInit zmmHiInit kInit]; decide)\n\n"
+        ));
+        out.push_str(&format!(
+            "theorem {frame_thm}\n\
+             \x20\x20(targetOff : Nat)\n\
+             \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+             \x20\x20CalleeFramePreserving ({fn_ident} targetOff ymmInit zmmHiInit kInit).linked.contract :=\n\
+             \x20\x20({fn_ident} targetOff ymmInit zmmHiInit kInit).frame_sound\n\n"
+        ));
+        out.push_str(&format!(
+            "theorem {res_thm}\n\
+             \x20\x20(targetOff : Nat)\n\
+             \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+             \x20\x20CalleeResourceSound\n\
+             \x20\x20\x20\x20({fn_ident} targetOff ymmInit zmmHiInit kInit).linked.execFn\n\
+             \x20\x20\x20\x20({fn_ident} targetOff ymmInit zmmHiInit kInit).linked.peakStackFn\n\
+             \x20\x20\x20\x20({fn_ident} targetOff ymmInit zmmHiInit kInit).linked.calleeBytes\n\
+             \x20\x20\x20\x20({fn_ident} targetOff ymmInit zmmHiInit kInit).linked.contract :=\n\
+             \x20\x20({fn_ident} targetOff ymmInit zmmHiInit kInit).res_sound\n\n"
+        ));
+        out.push_str(&format!(
+            "theorem {contract_thm}\n\
+             \x20\x20(targetOff : Nat)\n\
+             \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+             \x20\x20let swc := {fn_ident} targetOff ymmInit zmmHiInit kInit\n\
+             \x20\x20CalleeResourceSound swc.linked.execFn swc.linked.peakStackFn swc.linked.calleeBytes swc.linked.contract ∧\n\
+             \x20\x20(∀ (init : MemAbiInitState) (writable : List MemRange) (stackMem0 : Mem),\n\
+             \x20\x20\x20\x20init.rsp0.toNat % 16 = 8 →\n\
+             \x20\x20\x20\x20StackMemDisjoint init.rsp0 swc.linked.contract.calleeStackBytes init.readable writable →\n\
+             \x20\x20\x20\x20swc.linked.contract.precond init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable →\n\
+             \x20\x20\x20\x20∀ (havoc : Nat → CallerSavedHavoc),\n\
+             \x20\x20\x20\x20∃ (steps totalSteps : Nat) (post : CallLinkState),\n\
+             \x20\x20\x20\x20\x20\x20ExecStoreWorldLinkedWithRes swc.linked.calleeBytes ({ns}.swLinkedCallees ymmInit zmmHiInit kInit) havoc steps totalSteps\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable swc.linked.contract.calleeStackBytes stackMem0) post ∧\n\
+             \x20\x20\x20\x20\x20\x20steps ≤ swStepBound {ns}.{prog_ident} (({ns}.swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) init ∧\n\
+             \x20\x20\x20\x20\x20\x20totalSteps ≤ swc.linked.contract.calleeStepBound init.rdi init.rsi init.rdx init.rcx init.mem0 ∧\n\
+             \x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+             \x20\x20\x20\x20\x20\x20post.rax = swc.linked.contract.specRet init.rdi init.rsi init.rdx init.rcx init.mem0 ∧\n\
+             \x20\x20\x20\x20\x20\x20(∀ addr : BitVec 64, post.mem addr = swc.linked.contract.specMem init.rdi init.rsi init.rdx init.rcx init.mem0 addr) ∧\n\
+             \x20\x20\x20\x20\x20\x20memFramePreserved init.mem0 post.mem writable ∧\n\
+             \x20\x20\x20\x20\x20\x20post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧\n\
+             \x20\x20\x20\x20\x20\x20post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧\n\
+             \x20\x20\x20\x20\x20\x20post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧\n\
+             \x20\x20\x20\x20\x20\x20post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧\n\
+             \x20\x20\x20\x20\x20\x20post.maxStackUsed ≤ swc.linked.contract.calleeStackBytes) :=\n\
+             \x20\x20store_world_to_callee_resource_sound\n\
+             \x20\x20\x20\x20\"{raw_linked_hash}\"\n\
+             \x20\x20\x20\x20{arity}\n\
+             \x20\x20\x20\x20targetOff\n\
+             \x20\x20\x20\x20{ns}.{prog_ident}\n\
+             \x20\x20\x20\x20({ns}.swLinkedCallees ymmInit zmmHiInit kInit)\n\
+             \x20\x20\x20\x20{ns}.swCallerChunks\n\
+             \x20\x20\x20\x20{ns}.swLinkedImageChunks\n\
+             \x20\x20\x20\x20{ns}.{entry_pre_ident}\n\
+             \x20\x20\x20\x20{ns}.swPreMap\n\
+             \x20\x20\x20\x20rfl\n\
+             \x20\x20\x20\x20({ns}.sw_validate_linked ymmInit zmmHiInit kInit)\n\
+             \x20\x20\x20\x20({ns}.sw_check_safe ymmInit zmmHiInit kInit)\n\
+             \x20\x20\x20\x20({ns}.sw_pre_map_sound ymmInit zmmHiInit kInit)\n\
+             \x20\x20\x20\x20({ns}.sw_callees_frame_preserving ymmInit zmmHiInit kInit)\n\
+             \x20\x20\x20\x20({ns}.sw_callees_resource_sound ymmInit zmmHiInit kInit)\n\
+             \x20\x20\x20\x20rfl\n\
+             \x20\x20\x20\x20(by rw [{ns}.sw_static_stack_bound ymmInit zmmHiInit kInit]; decide)\n\n"
+        ));
+        out.push_str(&format!("#print axioms {ns}.sw_store_world_pcc_sound\n"));
+        out.push_str(&format!("#print axioms {ns}.sw_inclusive_resource_sound\n"));
+        out.push_str(&format!("#print axioms {ns}.sw_entry_pre_nonvacuous\n"));
+        out.push_str(&format!("#print axioms {frame_thm}\n"));
+        out.push_str(&format!("#print axioms {res_thm}\n"));
+        out.push_str(&format!("#print axioms {contract_thm}\n"));
+    } else {
+        out.push_str("#print axioms sw_store_world_pcc_sound\n");
+        out.push_str("#print axioms sw_inclusive_resource_sound\n");
+        out.push_str("#print axioms sw_entry_pre_nonvacuous\n");
+    }
     Ok(out)
 }
 
@@ -1394,18 +2555,23 @@ pub fn render_store_world_pcc_lean_module(
         caller_bytes,
         linked_image_bytes,
         callees,
+        &BTreeMap::new(),
+        None,
     )
 }
 
 /// Generate the consumer-owned Lean 4.35 verification module directly from an independently
-/// consumer-parsed `StoreWorldSsaProgram` (`--ssa` mode), emitting `def swParsedProg` +
-/// `def swParsedEntryPre` + exact universal `sw_store_world_pcc_sound` theorem over actual ELF bytes.
-pub fn render_store_world_ssa_pcc_lean_module(
+/// consumer-parsed `StoreWorldSsaProgram` (`--ssa` mode), supporting admitted mutable `StoreWorld`
+/// callees (`sw_callee_ids`) and optional `--register-store` lifted callee exports.
+pub fn render_store_world_ssa_pcc_lean_module_with_callees(
     parsed: &StoreWorldSsaProgram,
     caller_bytes: &[u8],
     linked_image_bytes: &[u8],
     callees: &[VerifiedStoreWorldCalleeInfo],
+    sw_callee_ids: &BTreeMap<usize, CanonicalStoreWorldCalleeIds>,
+    export_lifted: Option<(&CanonicalStoreWorldCalleeIds, &str)>,
 ) -> Result<String, PccElfError> {
+    let lifted_arg = export_lifted.map(|(ids, raw_h)| (ids, raw_h, parsed.arity()));
     render_store_world_pcc_lean_module_inner(
         Some(parsed),
         "swParsedProg",
@@ -1414,6 +2580,25 @@ pub fn render_store_world_ssa_pcc_lean_module(
         caller_bytes,
         linked_image_bytes,
         callees,
+        sw_callee_ids,
+        lifted_arg,
+    )
+}
+
+/// Backwards-compatible wrapper for builtin-only `--ssa` Lean module rendering.
+pub fn render_store_world_ssa_pcc_lean_module(
+    parsed: &StoreWorldSsaProgram,
+    caller_bytes: &[u8],
+    linked_image_bytes: &[u8],
+    callees: &[VerifiedStoreWorldCalleeInfo],
+) -> Result<String, PccElfError> {
+    render_store_world_ssa_pcc_lean_module_with_callees(
+        parsed,
+        caller_bytes,
+        linked_image_bytes,
+        callees,
+        &BTreeMap::new(),
+        None,
     )
 }
 
@@ -1446,6 +2631,7 @@ struct StoreWorldSandbox {
     src_snapshot: PathBuf,
     out_olean: PathBuf,
     staged_base: PathBuf,
+    staged_callees: PathBuf,
     build_stage: PathBuf,
 }
 
@@ -1461,6 +2647,7 @@ impl StoreWorldSandbox {
         let src_snapshot = root.join("src_snapshot");
         let out_olean = root.join("olean");
         let staged_base = root.join("staged_base");
+        let staged_callees = root.join("staged_callees");
         let build_stage = root.join("build_stage");
         for dir in [
             &root,
@@ -1471,6 +2658,7 @@ impl StoreWorldSandbox {
             &src_snapshot,
             &out_olean,
             &staged_base,
+            &staged_callees,
             &build_stage,
         ] {
             let mut builder = fs::DirBuilder::new();
@@ -1493,6 +2681,7 @@ impl StoreWorldSandbox {
             src_snapshot,
             out_olean,
             staged_base,
+            staged_callees,
             build_stage,
         })
     }
@@ -1508,6 +2697,7 @@ impl Drop for StoreWorldSandbox {
             &self.src_snapshot,
             &self.out_olean,
             &self.staged_base,
+            &self.staged_callees,
             &self.build_stage,
             &self.root,
         ] {
@@ -1531,14 +2721,52 @@ pub fn canonicalize_store_world_proof_dir(proof_dir: &Path) -> Result<PathBuf, P
     })
 }
 
-/// Build the strict `LEAN_PATH` search order for `StoreWorld` verification: freshly compiled
-/// consumer module output directory (`out_olean`) FIRST, followed ONLY by the private read-only
-/// admitted base staging directory (`staged_base`). Raw `--olean-dir` NEVER enters `LEAN_PATH`.
+/// Build the strict `LEAN_PATH` search order for `StoreWorld` verification:
+/// 1. Freshly compiled consumer module output directory (`out_olean`) strictly FIRST,
+/// 2. Private read-only admitted base staging directory (`staged_base`),
+/// 3. Private read-only admitted certified callee staging directory (`staged_callees`).
+///
+/// Raw `--olean-dir` and raw `--callee-store` directories NEVER enter `LEAN_PATH`.
 pub fn build_store_world_lean_paths<'a>(
     out_olean: &'a Path,
     staged_base: &'a Path,
-) -> [&'a Path; 2] {
-    [out_olean, staged_base]
+    staged_callees: &'a Path,
+) -> [&'a Path; 3] {
+    [out_olean, staged_base, staged_callees]
+}
+
+/// Stage ONLY already-authenticated in-memory `AdmittedStoreWorldCalleeOlean`s into private
+/// read-only `staged_callees_dir` (`0o400` files inside `0o500` dir). Never places raw
+/// `--callee-store` directories on `LEAN_PATH`.
+pub fn stage_admitted_sw_callee_oleans(
+    admitted: &[AdmittedStoreWorldCalleeOlean],
+    staged_callees_dir: &Path,
+) -> Result<(), PccElfError> {
+    set_mode_checked(staged_callees_dir, 0o700)?;
+    let mut staged: BTreeMap<&str, &str> = BTreeMap::new();
+    for item in admitted {
+        let mod_name = item.lean_module();
+        if let Some(&prev_b3) = staged.get(mod_name) {
+            if prev_b3 != item.olean().blake3() {
+                return Err(PccElfError::new(
+                    "E_PCC_SW_OLEAN_HASH_MISMATCH",
+                    format!("conflicting staged .olean digest for StoreWorld callee `{mod_name}`"),
+                ));
+            }
+            continue;
+        }
+        let dst = staged_callees_dir.join(format!("{mod_name}.olean"));
+        fs::write(&dst, item.olean().as_bytes()).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed staging StoreWorld callee `{mod_name}.olean`: {e}"),
+            )
+        })?;
+        set_mode_checked(&dst, 0o400)?;
+        staged.insert(mod_name, item.olean().blake3());
+    }
+    set_mode_checked(staged_callees_dir, 0o500)?;
+    Ok(())
 }
 
 /// Write the pinned in-memory `STORE_WORLD_LEAN_MODULES` source snapshot into a private read-only
@@ -2530,12 +3758,38 @@ fn run_independent_dual_kernel_recheck(
 
 /// Classify a Lean 4.35 `StoreWorldPccVerify` rejection into a deterministic machine-readable
 /// error code distinguishing machine-byte mismatch, safety failure, and non-vacuity failure.
+///
+/// Mirrors `pcc_leaf.rs::classify_leaf_lean_failure`: NEVER classifies recursion-depth, missing
+/// module/identifier, corrupt `.olean`, or timeout errors as byte/safety/non-vacuity mismatches;
+/// requires actual `rfl`/definitional/`type mismatch` diagnostics alongside the theorem name.
 pub fn classify_store_world_lean_failure(combined: &str) -> &'static str {
+    let lower = combined.to_ascii_lowercase();
+    let is_non_mismatch_err = lower.contains("unknown module")
+        || lower.contains("unknown constant")
+        || lower.contains("unknown identifier")
+        || lower.contains("object file")
+        || lower.contains("corrupt")
+        || lower.contains("maximum recursion depth")
+        || lower.contains("deterministic timeout")
+        || lower.contains("heartbeat");
+    let has_mismatch_diag = lower.contains("type mismatch")
+        || lower.contains("definitionally equal")
+        || lower.contains("tactic `rfl` failed")
+        || lower.contains("tactic 'rfl' failed")
+        || lower.contains("rfl failed")
+        || lower.contains("tactic `decide` failed")
+        || lower.contains("decide failed");
+    if is_non_mismatch_err || !has_mismatch_diag {
+        return "E_PCC_STORE_WORLD_VERIFICATION_FAILED";
+    }
     if combined.contains("sw_validate_linked_closed")
         || combined.contains("validateStoreWorldLinked")
     {
         "E_PCC_SW_BYTES_MISMATCH"
-    } else if combined.contains("sw_check_safe") || combined.contains("checkStoreWorldSafe") {
+    } else if combined.contains("sw_check_safe")
+        || combined.contains("checkStoreWorldSafe")
+        || combined.contains("checkStoreWorldSafeWithCallees")
+    {
         "E_PCC_SW_SAFETY_FAILED"
     } else if combined.contains("sw_entry_pre_nonvacuous")
         || combined.contains("checkSWEntryPreSat")
@@ -2551,15 +3805,37 @@ pub fn classify_store_world_lean_failure(combined: &str) -> &'static str {
 // ============================================================================
 
 /// Execute the full trusted consumer `verify-store-world-pcc` pipeline:
-/// 1. Parse strictly data-only witness (`#[serde(deny_unknown_fields)]`)
-/// 2. Extract loader-view executable `PT_LOAD` bytes from `--elf`
-/// 3. Cross-check witness against consumer-owned spec & trusted callee registry
-/// 4. Generate consumer-owned hash-pinned Lean 4.35 verification module over ACTUAL ELF bytes
-/// 5. Run SHA-256-pinned Lean 4.35 + pure-kernel axiom audit
-/// 6. When `--independent-kernel`, run BOTH `nanoda_bin` (8 MB stack) AND `leanchecker-paranoid --fresh`
+/// 1. Pre-flight check `--register-store` strict dual-kernel + pinned-trust gate
+/// 2. Parse strictly data-only witness (`#[serde(deny_unknown_fields)]`)
+/// 3. Extract loader-view executable `PT_LOAD` bytes from `--elf`
+/// 4. Authenticate semantics pin, Lean 4.35 toolchain, and any `--callee-store` SW callees
+/// 5. Generate consumer-owned hash-pinned Lean 4.35 verification module over ACTUAL ELF bytes
+/// 6. Run SHA-256-pinned Lean 4.35 + pure-kernel axiom audit (including lifted theorems on `--register-store`)
+/// 7. When `--independent-kernel`, run BOTH `nanoda_bin` (8 MB stack) AND `leanchecker-paranoid --fresh`
+/// 8. When `--register-store`, hash private `sandbox.out_olean` via `VerifiedOleanBytes` BEFORE atomic publish!
 pub fn run_verify_store_world_pcc(
     args: &VerifyStoreWorldPccArgs,
 ) -> Result<VerifyStoreWorldPccReceipt, PccElfError> {
+    run_verify_store_world_pcc_with_registration(args).map(|(receipt, _)| receipt)
+}
+
+/// Full trusted consumer `verify-store-world-pcc` returning both the canonical receipt and
+/// optional `--register-store` publication receipt.
+pub fn run_verify_store_world_pcc_with_registration(
+    args: &VerifyStoreWorldPccArgs,
+) -> Result<
+    (
+        VerifyStoreWorldPccReceipt,
+        Option<RegisteredStoreWorldCalleeReceipt>,
+    ),
+    PccElfError,
+> {
+    validate_sw_register_store_gate(
+        args.register_store.as_deref(),
+        args.independent_kernel,
+        &args.trust,
+    )?;
+
     let witness_raw = fs::read_to_string(&args.witness_path).map_err(|e| {
         PccElfError::new(
             "E_PCC_IO",
@@ -2575,6 +3851,19 @@ pub fn run_verify_store_world_pcc(
         )
     })?;
     let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
+
+    let canonical_proof_dir = canonicalize_store_world_proof_dir(&args.proof_dir)?;
+    let (semantics_blake3, source_snapshot) =
+        read_and_hash_store_world_semantics_snapshot(&canonical_proof_dir)?;
+    let semantics_pinned = verify_store_world_semantics_pin(&semantics_blake3, &args.trust)?;
+
+    let sw_store = match args.callee_store {
+        Some(ref p) => Some(
+            StoreWorldCalleeStore::load_from_path(p)
+                .map_err(|e| PccElfError::new(e.code, e.message))?,
+        ),
+        None => None,
+    };
 
     let extract_store_world_bytes = |symbol: &str| -> Result<VerifiedStoreWorldSlice, PccElfError> {
         if let Some(vaddr_start) = args.vaddr {
@@ -2617,9 +3906,18 @@ pub fn run_verify_store_world_pcc(
         sandbox_tag,
         verified_slice,
         verified_callees,
+        parsed_opt,
+        admitted_sw_oleans,
+        register_canon_ids,
         lean_src,
     ) = match &args.spec {
         StoreWorldVerifySpec::Builtin(program) => {
+            if args.register_store.is_some() {
+                return Err(PccElfError::new(
+                    "E_PCC_REGISTER_REQUIRES_SSA",
+                    "--register-store requires --ssa <FILE.nssa> (cannot register built-in --program)",
+                ));
+            }
             let symbol = args
                 .elf_symbol
                 .as_deref()
@@ -2642,6 +3940,9 @@ pub fn run_verify_store_world_pcc(
                 program.canonical_name().to_string(),
                 slice,
                 verified_callees,
+                None,
+                Vec::new(),
+                None,
                 lean_src,
             )
         }
@@ -2653,34 +3954,66 @@ pub fn run_verify_store_world_pcc(
                 )
             })?;
             let reg = CalleeRegistry::with_builtin_proved_kernels();
-            let parsed = parse_store_world_ssa(&ssa_raw, &reg)
+            let parsed = parse_store_world_ssa_with_sw_store(&ssa_raw, &reg, sw_store.as_ref())
                 .map_err(|e| PccElfError::new(e.code, e.message))?;
             let symbol = args
                 .elf_symbol
                 .as_deref()
-                .unwrap_or(&parsed.fn_name)
+                .unwrap_or_else(|| parsed.fn_name())
                 .to_string();
             let slice = extract_store_world_bytes(&symbol)?;
-            let verified_callees =
-                validate_store_world_ssa_witness(&parsed, &witness, slice.bytes.len())?;
+            let verified_callees = validate_store_world_ssa_witness_with_sw_store(
+                &parsed,
+                &witness,
+                slice.bytes.len(),
+                sw_store.as_ref(),
+            )?;
+            let (direct_sw_ids, admitted_sw_oleans) = authenticate_transitive_sw_callees(
+                &parsed,
+                sw_store.as_ref(),
+                &semantics_blake3,
+                &args.trust,
+            )?;
+            let raw_linked_hash = blake3::hash(&slice.bytes).to_hex().to_string();
+            let linked_text_b3 = hash_pcc_text_bytes(&slice.bytes);
+            let register_canon_ids = if args.register_store.is_some() {
+                let core_digest = compute_store_world_contract_core_digest(
+                    &parsed,
+                    &raw_linked_hash,
+                    &linked_text_b3,
+                );
+                Some(CanonicalStoreWorldCalleeIds::from_identity_hashes(
+                    &core_digest,
+                    &linked_text_b3,
+                    &semantics_blake3,
+                )?)
+            } else {
+                None
+            };
             let caller_bytes = &slice.bytes[..witness.caller_len];
             let linked_image_bytes = &slice.bytes[..];
-            let lean_src = render_store_world_ssa_pcc_lean_module(
+            let lean_src = render_store_world_ssa_pcc_lean_module_with_callees(
                 &parsed,
                 caller_bytes,
                 linked_image_bytes,
                 &verified_callees,
+                &direct_sw_ids,
+                register_canon_ids
+                    .as_ref()
+                    .map(|ids| (ids, raw_linked_hash.as_str())),
             )?;
             let tag: String = parsed
-                .fn_name
+                .fn_name()
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .take(32)
                 .collect();
+            let label = format!("ssa:{}", parsed.fn_name());
+            let ssa_b3 = parsed.ssa_blake3().to_string();
             (
-                format!("ssa:{}", parsed.fn_name),
+                label,
                 symbol,
-                Some(parsed.ssa_blake3),
+                Some(ssa_b3),
                 if tag.is_empty() {
                     "ssa".to_string()
                 } else {
@@ -2688,6 +4021,9 @@ pub fn run_verify_store_world_pcc(
                 },
                 slice,
                 verified_callees,
+                Some(parsed),
+                admitted_sw_oleans,
+                register_canon_ids,
                 lean_src,
             )
         }
@@ -2696,11 +4032,6 @@ pub fn run_verify_store_world_pcc(
     let linked_image_bytes = &verified_slice.bytes[..];
 
     let stmt_blake3 = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_src.as_bytes());
-    let canonical_proof_dir = canonicalize_store_world_proof_dir(&args.proof_dir)?;
-    let (semantics_blake3, source_snapshot) =
-        read_and_hash_store_world_semantics_snapshot(&canonical_proof_dir)?;
-    let semantics_pinned = verify_store_world_semantics_pin(&semantics_blake3, &args.trust)?;
-
     let verified_toolchain = resolve_and_verify_lean_toolchain(&args.lean_bin, &args.trust)?;
     let sandbox = StoreWorldSandbox::create(&sandbox_tag)?;
     let verified_base_oleans = ensure_store_world_oleans(
@@ -2716,8 +4047,12 @@ pub fn run_verify_store_world_pcc(
         &verified_base_oleans,
         &sandbox.staged_base,
     )?;
+    stage_admitted_sw_callee_oleans(&admitted_sw_oleans, &sandbox.staged_callees)?;
 
-    let mod_name = "StoreWorldPccVerify";
+    let mod_name: String = register_canon_ids
+        .as_ref()
+        .map(|ids| ids.lean_module().to_string())
+        .unwrap_or_else(|| "StoreWorldPccVerify".to_string());
     let lean_path = sandbox.src.join(format!("{mod_name}.lean"));
     let mod_olean_path = sandbox.out_olean.join(format!("{mod_name}.olean"));
     fs::write(&lean_path, &lean_src).map_err(|e| {
@@ -2728,9 +4063,13 @@ pub fn run_verify_store_world_pcc(
     })?;
     set_mode_checked(&lean_path, 0o400)?;
 
-    // Freshly compiled consumer module dir (`sandbox.out_olean`) MUST precede `sandbox.staged_base`
-    // in `LEAN_PATH`, and raw `--olean-dir` MUST NEVER appear on `LEAN_PATH`.
-    let olean_paths = build_store_world_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
+    // Strict staged `LEAN_PATH` order: `[out_olean, staged_base, staged_callees]`.
+    // Raw `--olean-dir` and raw `--callee-store` dirs NEVER appear on `LEAN_PATH`.
+    let olean_paths = build_store_world_lean_paths(
+        &sandbox.out_olean,
+        &sandbox.staged_base,
+        &sandbox.staged_callees,
+    );
     let mut lean_cmd = Command::new(&verified_toolchain.lean_bin);
     lean_cmd
         .arg("-R")
@@ -2768,11 +4107,25 @@ pub fn run_verify_store_world_pcc(
         .with_lean_details(lean_out.elapsed_ms, Vec::new(), Some(combined)));
     }
 
-    let required_theorems = [
-        "sw_store_world_pcc_sound",
-        "sw_inclusive_resource_sound",
-        "sw_entry_pre_nonvacuous",
-    ];
+    let required_theorems_owned: Vec<String> = if let Some(ref canon_ids) = register_canon_ids {
+        let ns = canon_ids.lean_module();
+        vec![
+            format!("{ns}.sw_store_world_pcc_sound"),
+            format!("{ns}.sw_inclusive_resource_sound"),
+            format!("{ns}.sw_entry_pre_nonvacuous"),
+            canon_ids.lean_frame_theorem().to_string(),
+            canon_ids.lean_resource_theorem().to_string(),
+            canon_ids.lean_contract_theorem().to_string(),
+        ]
+    } else {
+        vec![
+            "sw_store_world_pcc_sound".to_string(),
+            "sw_inclusive_resource_sound".to_string(),
+            "sw_entry_pre_nonvacuous".to_string(),
+        ]
+    };
+    let required_theorems: Vec<&str> = required_theorems_owned.iter().map(String::as_str).collect();
+
     let mut axiom_set: BTreeSet<String> = BTreeSet::new();
     for thm in &required_theorems {
         for ax in parse_and_validate_pure_kernel_axioms(&lean_out.stdout, thm)? {
@@ -2789,7 +4142,7 @@ pub fn run_verify_store_world_pcc(
         Some(run_independent_dual_kernel_recheck(
             &verified_toolchain.lean_bin,
             &olean_paths,
-            mod_name,
+            &mod_name,
             &required_theorems,
             &sandbox,
             args.timeout_ms,
@@ -2806,38 +4159,105 @@ pub fn run_verify_store_world_pcc(
         &verified_toolchain.lean_binary_sha256,
     );
 
+    // Post-verification strict admission re-check + atomic `--register-store` publication
+    // hashing private `sandbox.out_olean` via `VerifiedOleanBytes` BEFORE atomic publish!
+    let registered_receipt = if let Some(ref reg_store_path) = args.register_store {
+        if trust_model != "lean4.35+nanoda-8MB+leanchecker-paranoid"
+            || verified_toolchain.lean_binary_sha256 != PINNED_LEAN_435_BINARY_SHA256
+            || semantics_blake3 != PINNED_STORE_WORLD_SEMANTICS_BLAKE3
+        {
+            return Err(PccElfError::new(
+                "E_PCC_REGISTER_REQUIRES_PINNED_TRUST",
+                format!(
+                    "--register-store requires strict pinned dual-kernel trust (got trust_model=`{trust_model}`)"
+                ),
+            ));
+        }
+        let Some(ref ind) = independent_kernel_recheck else {
+            return Err(PccElfError::new(
+                "E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL",
+                "--register-store requires independent dual-kernel recheck report",
+            ));
+        };
+        if ind.nanoda_stack_size_bytes != STORE_WORLD_NANODA_STACK_BYTES
+            || !ind.nanoda_passed
+            || !ind.leanchecker_paranoid_passed
+        {
+            return Err(PccElfError::new(
+                "E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL",
+                "--register-store requires nanoda_bin 8 MiB + leanchecker-paranoid --fresh pass",
+            ));
+        }
+        let canon_ids = register_canon_ids.as_ref().ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_SW_CALLEE_BINDING_MISMATCH",
+                "missing consumer-derived CanonicalStoreWorldCalleeIds for --register-store",
+            )
+        })?;
+        let parsed = parsed_opt.as_ref().ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_REGISTER_REQUIRES_SSA",
+                "missing parsed StoreWorldSsaProgram for --register-store",
+            )
+        })?;
+        // Hash private `sandbox.out_olean/<mod>.olean` BEFORE atomic publish (ZERO destination re-read!)
+        let verified_olean = VerifiedOleanBytes::from_private_sandbox_build(&mod_olean_path)?;
+        let olean_b3 = verified_olean.blake3().to_string();
+        let (rec, contract_digest) = publish_verified_sw_callee_to_store(
+            reg_store_path,
+            canon_ids,
+            &verified_olean,
+            parsed,
+            linked_image_bytes,
+            &semantics_blake3,
+            &trust_model,
+        )?;
+        Some(RegisteredStoreWorldCalleeReceipt {
+            lean_module: canon_ids.lean_module().to_string(),
+            olean_blake3: olean_b3,
+            contract_digest,
+            ssa_blake3: rec.ssa_blake3,
+            raw_text_blake3: rec.raw_text_blake3,
+        })
+    } else {
+        None
+    };
+
     let linked_text_blake3 = hash_pcc_text_bytes(linked_image_bytes);
     let raw_linked_text_blake3 = blake3::hash(linked_image_bytes).to_hex().to_string();
 
-    Ok(VerifyStoreWorldPccReceipt {
-        schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
-        status: "verified".to_string(),
-        verified: true,
-        trust_model,
-        program: program_label,
-        fn_name: default_symbol,
-        ssa_blake3,
-        stmt_blake3,
-        semantics_blake3,
-        elf_blake3: verified_slice.elf_blake3,
-        extraction_mode: Some(verified_slice.extraction_mode),
-        caller_len: witness.caller_len,
-        linked_text_len: linked_image_bytes.len(),
-        frame_bytes: witness.frame_bytes,
-        static_stack_bound_bytes: witness.static_stack_bound_bytes,
-        linked_text_blake3,
-        raw_linked_text_blake3,
-        verified_linked_text_hex: bytes_to_hex(linked_image_bytes),
-        vaddr_start,
-        vaddr_end: vaddr_start.saturating_add(linked_image_bytes.len() as u64),
-        callees: verified_callees,
-        lean_binary_sha256: verified_toolchain.lean_binary_sha256,
-        lean_ms: lean_out.elapsed_ms,
-        axioms,
-        inclusive_resource_verified: true,
-        entry_pre_nonvacuous_verified: true,
-        independent_kernel_recheck,
-    })
+    Ok((
+        VerifyStoreWorldPccReceipt {
+            schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model,
+            program: program_label,
+            fn_name: default_symbol,
+            ssa_blake3,
+            stmt_blake3,
+            semantics_blake3,
+            elf_blake3: verified_slice.elf_blake3,
+            extraction_mode: Some(verified_slice.extraction_mode),
+            caller_len: witness.caller_len,
+            linked_text_len: linked_image_bytes.len(),
+            frame_bytes: witness.frame_bytes,
+            static_stack_bound_bytes: witness.static_stack_bound_bytes,
+            linked_text_blake3,
+            raw_linked_text_blake3,
+            verified_linked_text_hex: bytes_to_hex(linked_image_bytes),
+            vaddr_start,
+            vaddr_end: vaddr_start.saturating_add(linked_image_bytes.len() as u64),
+            callees: verified_callees,
+            lean_binary_sha256: verified_toolchain.lean_binary_sha256,
+            lean_ms: lean_out.elapsed_ms,
+            axioms,
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            independent_kernel_recheck,
+        },
+        registered_receipt,
+    ))
 }
 
 #[cfg(test)]
@@ -3327,13 +4747,19 @@ mod tests {
         }
 
         // (b) `build_store_world_lean_paths` puts `out_olean` STRICTLY BEFORE `staged_base`
-        //     and NEVER includes raw `--olean-dir`.
-        let paths = build_store_world_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
-        assert_eq!(paths.len(), 2);
+        //     and `staged_callees`, and NEVER includes raw `--olean-dir`.
+        let paths = build_store_world_lean_paths(
+            &sandbox.out_olean,
+            &sandbox.staged_base,
+            &sandbox.staged_callees,
+        );
+        assert_eq!(paths.len(), 3);
         assert_eq!(paths[0], sandbox.out_olean.as_path());
         assert_eq!(paths[1], sandbox.staged_base.as_path());
-        assert_ne!(paths[0], olean_dir.as_path());
-        assert_ne!(paths[1], olean_dir.as_path());
+        assert_eq!(paths[2], sandbox.staged_callees.as_path());
+        for p in paths {
+            assert_ne!(p, olean_dir.as_path());
+        }
 
         // (c) Zero-TOCTOU cold snapshot keeps pinned in-memory bytes as 0o400/0o500 even after disk mutation!
         fs::write(
@@ -3387,7 +4813,8 @@ fn tiny_be(buf.u8 %in_b, %len: i64, buf.u8 %out_b, %u: i64) -> i64 {
   ret %res
 }
 "#;
-        let parsed = parse_store_world_ssa(src, &reg).expect("parse tiny_be");
+        let parsed = noble_ssa::nssa_store_world_ir::parse_store_world_ssa(src, &reg)
+            .expect("parse tiny_be");
         let lean = render_store_world_ssa_pcc_lean_module(&parsed, &[0x53, 0xc3], &[0x53, 0xc3], &[])
             .expect("render ssa lean module");
         assert!(lean.contains("def swParsedProg : StoreWorldProg where"));
@@ -3403,7 +4830,7 @@ fn tiny_be(buf.u8 %in_b, %len: i64, buf.u8 %out_b, %u: i64) -> i64 {
             fn_name: "tiny_be".to_string(),
             caller_len: 2,
             linked_text_len: 2,
-            frame_bytes: parsed.frame_bytes,
+            frame_bytes: parsed.frame_bytes(),
             static_stack_bound_bytes: parsed.static_stack_bound_bytes(),
             callees: Vec::new(),
             ssa_blake3: Some("00".repeat(32)),
@@ -3415,7 +4842,7 @@ fn tiny_be(buf.u8 %in_b, %len: i64, buf.u8 %out_b, %u: i64) -> i64 {
         // Mismatched witness fn_name must reject fail-closed:
         let bad_fn_witness = StoreWorldWitness {
             fn_name: "spoofed_fn".to_string(),
-            ssa_blake3: Some(parsed.ssa_blake3.clone()),
+            ssa_blake3: Some(parsed.ssa_blake3().to_string()),
             ..bad_witness.clone()
         };
         let err_fn = validate_store_world_ssa_witness(&parsed, &bad_fn_witness, 2)
@@ -3425,7 +4852,7 @@ fn tiny_be(buf.u8 %in_b, %len: i64, buf.u8 %out_b, %u: i64) -> i64 {
         // Arbitrary trailing pad beyond caller_len when callees is empty must reject fail-closed:
         let padded_witness = StoreWorldWitness {
             linked_text_len: 10,
-            ssa_blake3: Some(parsed.ssa_blake3.clone()),
+            ssa_blake3: Some(parsed.ssa_blake3().to_string()),
             ..bad_witness
         };
         let err_pad = validate_store_world_ssa_witness(&parsed, &padded_witness, 10)
@@ -3453,9 +4880,238 @@ fn tiny_be(buf.u8 %in_b, %len: i64, buf.u8 %out_b, %u: i64) -> i64 {
             ),
             "E_PCC_SW_NONVACUITY_FAILED"
         );
+        // Astra R7 fix: recursion-depth or missing-module errors MUST NOT misclassify as byte mismatch!
+        assert_eq!(
+            classify_store_world_lean_failure(
+                "StoreWorldPccVerify.lean:42:0: error: maximum recursion depth reached in sw_validate_linked_closed"
+            ),
+            "E_PCC_STORE_WORLD_VERIFICATION_FAILED"
+        );
+        assert_eq!(
+            classify_store_world_lean_failure(
+                "error: unknown module `NoblePccSW_deadbeef` while checking sw_validate_linked_closed"
+            ),
+            "E_PCC_STORE_WORLD_VERIFICATION_FAILED"
+        );
         assert_eq!(
             classify_store_world_lean_failure("unknown lean error"),
             "E_PCC_STORE_WORLD_VERIFICATION_FAILED"
         );
+    }
+
+    #[test]
+    fn nssa2c_store_admission_coexistence_tamper_and_register_gates() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let strict = LeanTrustOptions::default();
+        let store_path = Path::new("/tmp/dummy_sw_store");
+
+        // 1. `--register-store` strict gate negative controls
+        assert_eq!(
+            validate_sw_register_store_gate(Some(store_path), false, &strict)
+                .expect_err("register-store without --independent-kernel MUST reject")
+                .code,
+            "E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL"
+        );
+        let unpinned_sem = LeanTrustOptions {
+            allow_unpinned_semantics: true,
+            ..LeanTrustOptions::default()
+        };
+        assert_eq!(
+            validate_sw_register_store_gate(Some(store_path), true, &unpinned_sem)
+                .expect_err("register-store with --allow-unpinned-semantics MUST reject")
+                .code,
+            "E_PCC_REGISTER_REQUIRES_PINNED_TRUST"
+        );
+        let unpinned_lean = LeanTrustOptions {
+            allow_unpinned_lean: true,
+            ..LeanTrustOptions::default()
+        };
+        assert_eq!(
+            validate_sw_register_store_gate(Some(store_path), true, &unpinned_lean)
+                .expect_err("register-store with --allow-unpinned-lean MUST reject")
+                .code,
+            "E_PCC_REGISTER_REQUIRES_PINNED_TRUST"
+        );
+        let custom_lean = LeanTrustOptions {
+            expected_lean_sha256: Some("ef".repeat(32)),
+            ..LeanTrustOptions::default()
+        };
+        assert_eq!(
+            validate_sw_register_store_gate(Some(store_path), true, &custom_lean)
+                .expect_err("register-store with custom lean sha256 MUST reject")
+                .code,
+            "E_PCC_REGISTER_REQUIRES_PINNED_TRUST"
+        );
+        validate_sw_register_store_gate(Some(store_path), true, &strict)
+            .expect("strict pinned dual-kernel register-store passes gate");
+
+        // 2. Coexistence test (Astra R7 P1 #2): two distinct contracts for IDENTICAL machine bytes
+        //    MUST receive distinct module names and coexist cleanly in the same store!
+        let src_contract_a = r#"
+@pre writable_const 0 16
+fn bump_a(buf.u8 %state, %delta: i64) -> i64 {
+  %c0 = const 0
+  %cur = buf.load_be.u64 %state, %c0
+  %next = i64.add %cur, %delta
+  buf.store_be.u64 %state, %c0, %next
+  ret %next
+}
+"#;
+        let src_contract_b = r#"
+@pre writable_const 0 32
+fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
+  %c0 = const 0
+  %cur = buf.load_be.u64 %state, %c0
+  %next = i64.add %cur, %delta
+  buf.store_be.u64 %state, %c0, %next
+  ret %next
+}
+"#;
+        let prog_a = noble_ssa::nssa_store_world_ir::parse_store_world_ssa(src_contract_a, &reg)
+            .expect("parse A");
+        let prog_b = noble_ssa::nssa_store_world_ir::parse_store_world_ssa(src_contract_b, &reg)
+            .expect("parse B");
+        let shared_bytes = vec![0x53u8, 0x90, 0x90, 0x5b, 0xc3];
+        let raw_b3 = blake3::hash(&shared_bytes).to_hex().to_string();
+        let text_b3 = hash_pcc_text_bytes(&shared_bytes);
+        let sem_b3 = PINNED_STORE_WORLD_SEMANTICS_BLAKE3;
+
+        let core_a = compute_store_world_contract_core_digest(&prog_a, &raw_b3, &text_b3);
+        let core_b = compute_store_world_contract_core_digest(&prog_b, &raw_b3, &text_b3);
+        assert_ne!(core_a, core_b, "distinct contracts must have distinct core digests");
+
+        let ids_a =
+            CanonicalStoreWorldCalleeIds::from_identity_hashes(&core_a, &text_b3, sem_b3)
+                .expect("ids A");
+        let ids_b =
+            CanonicalStoreWorldCalleeIds::from_identity_hashes(&core_b, &text_b3, sem_b3)
+                .expect("ids B");
+        assert_ne!(
+            ids_a.lean_module(),
+            ids_b.lean_module(),
+            "two distinct contracts for identical machine bytes MUST get distinct Lean module names!"
+        );
+
+        let sandbox = StoreWorldSandbox::create("coexist_test").expect("sandbox");
+        let reg_dir = sandbox.cwd.join("sw_store");
+        let olean_a_src = sandbox.out_olean.join("a.olean");
+        let olean_b_src = sandbox.out_olean.join("b.olean");
+        fs::write(&olean_a_src, b"FAKE_OLEAN_A").unwrap();
+        fs::write(&olean_b_src, b"FAKE_OLEAN_B").unwrap();
+        let vo_a = VerifiedOleanBytes::from_private_sandbox_build(&olean_a_src).unwrap();
+        let vo_b = VerifiedOleanBytes::from_private_sandbox_build(&olean_b_src).unwrap();
+
+        let (rec_a, _cd_a) = publish_verified_sw_callee_to_store(
+            &reg_dir,
+            &ids_a,
+            &vo_a,
+            &prog_a,
+            &shared_bytes,
+            sem_b3,
+            "lean4.35+nanoda-8MB+leanchecker-paranoid",
+        )
+        .expect("publish A");
+        let (rec_b, _cd_b) = publish_verified_sw_callee_to_store(
+            &reg_dir,
+            &ids_b,
+            &vo_b,
+            &prog_b,
+            &shared_bytes,
+            sem_b3,
+            "lean4.35+nanoda-8MB+leanchecker-paranoid",
+        )
+        .expect("publish B");
+
+        let loaded_store = StoreWorldCalleeStore::load_from_path(&reg_dir).expect("reload store");
+        assert_eq!(
+            loaded_store.all().len(),
+            2,
+            "both contracts for identical machine bytes MUST coexist in store!"
+        );
+        let adm_a = verify_and_read_sw_callee_olean_binding_with_trust(&rec_a, sem_b3, &strict)
+            .expect("verify A");
+        let adm_b = verify_and_read_sw_callee_olean_binding_with_trust(&rec_b, sem_b3, &strict)
+            .expect("verify B");
+        assert_eq!(adm_a.lean_module(), ids_a.lean_module());
+        assert_eq!(adm_b.lean_module(), ids_b.lean_module());
+
+        // 3. Stage admitted callees into private 0o500/0o400 staged_callees dir
+        stage_admitted_sw_callee_oleans(&[adm_a, adm_b], &sandbox.staged_callees)
+            .expect("stage callees");
+        assert!(sandbox
+            .staged_callees
+            .join(format!("{}.olean", ids_a.lean_module()))
+            .is_file());
+        assert!(sandbox
+            .staged_callees
+            .join(format!("{}.olean", ids_b.lean_module()))
+            .is_file());
+
+        // 4. Tamper sidecar olean digest -> E_PCC_SW_OLEAN_HASH_MISMATCH
+        let olean_a_disk = reg_dir
+            .join("oleans")
+            .join(format!("{}.olean", ids_a.lean_module()));
+        fs::write(&olean_a_disk, b"TAMPERED_OLEAN_A").unwrap();
+        let err_tamper = verify_and_read_sw_callee_olean_binding_with_trust(&rec_a, sem_b3, &strict)
+            .expect_err("tampered .olean MUST reject");
+        assert_eq!(err_tamper.code, "E_PCC_SW_OLEAN_HASH_MISMATCH");
+
+        // 5. Unpinned trust_model in record -> E_PCC_UNPINNED_CALLEE_STORE_ENTRY
+        let mut unpinned_rec = rec_b.clone();
+        unpinned_rec.trust_model = "unpinned-dev".to_string();
+        let err_unpinned =
+            verify_and_read_sw_callee_olean_binding_with_trust(&unpinned_rec, sem_b3, &strict)
+                .expect_err("unpinned-dev store entry MUST reject in strict mode");
+        assert_eq!(err_unpinned.code, "E_PCC_UNPINNED_CALLEE_STORE_ENTRY");
+
+        // 6. Rendered Lean for 2-layer caller + `--register-store` binds all lifted theorems!
+        let outer_src = format!(
+            r#"
+@pre writable_const 0 32
+fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
+  %r = call_sw @bump_b#{}(%buf, %d)
+  ret %r
+}}
+"#,
+            prog_b.ssa_blake3()
+        );
+        let outer_prog = parse_store_world_ssa_with_sw_store(&outer_src, &reg, Some(&loaded_store))
+            .expect("parse outer calling contract B by ssa_blake3");
+        let mut sw_ids_map = BTreeMap::new();
+        sw_ids_map.insert(0usize, ids_b.clone());
+        let verified_callees = vec![VerifiedStoreWorldCalleeInfo {
+            callee_idx: 0,
+            name: rec_b.canonical_name.clone(),
+            ssa_blake3: rec_b.ssa_blake3.clone(),
+            raw_text_blake3: rec_b.raw_text_blake3.clone(),
+            text_blake3: rec_b.text_blake3.clone(),
+            target_offset: 16,
+            byte_len: rec_b.text_bytes.len(),
+            arity: rec_b.arity,
+            static_stack_bytes: rec_b.static_stack_bytes,
+        }];
+        let outer_core =
+            compute_store_world_contract_core_digest(&outer_prog, &raw_b3, &text_b3);
+        let outer_ids =
+            CanonicalStoreWorldCalleeIds::from_identity_hashes(&outer_core, &text_b3, sem_b3)
+                .expect("outer ids");
+        let rendered = render_store_world_ssa_pcc_lean_module_with_callees(
+            &outer_prog,
+            &shared_bytes,
+            &shared_bytes,
+            &verified_callees,
+            &sw_ids_map,
+            Some((&outer_ids, &raw_b3)),
+        )
+        .expect("render 2-layer outer + lifted export");
+        assert!(rendered.contains(&format!("import {}", ids_b.lean_module())));
+        assert!(rendered.contains(".callSW "));
+        assert!(rendered.contains("checkStoreWorldSafeWithCallees"));
+        assert!(rendered.contains("SWPreMapSound.cons"));
+        assert!(rendered.contains("store_world_to_callee_contract"));
+        assert!(rendered.contains("store_world_to_callee_resource_sound"));
+        assert!(rendered.contains(&format!("#print axioms {}", outer_ids.lean_frame_theorem())));
+        assert!(rendered.contains(&format!("#print axioms {}", outer_ids.lean_resource_theorem())));
+        assert!(rendered.contains(&format!("#print axioms {}", outer_ids.lean_contract_theorem())));
     }
 }

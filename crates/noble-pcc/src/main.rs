@@ -12,8 +12,8 @@ use noble_pcc::pcc_linked::{
     DEFAULT_LINKED_LEAN_TIMEOUT_MS,
 };
 use noble_pcc::pcc_store_world::{
-    run_verify_store_world_pcc, StoreWorldProgram, StoreWorldVerifySpec, VerifyStoreWorldPccArgs,
-    DEFAULT_STORE_WORLD_LEAN_TIMEOUT_MS,
+    run_verify_store_world_pcc_with_registration, StoreWorldProgram, StoreWorldVerifySpec,
+    VerifyStoreWorldPccArgs, DEFAULT_STORE_WORLD_LEAN_TIMEOUT_MS,
 };
 use noble_ssa::nssa_call_ir::TargetIsaProfile;
 
@@ -352,7 +352,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
                 "status": "error",
                 "verified": false,
                 "error_code": "E_USAGE",
-                "error": "verify-store-world-pcc requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx>, plus --elf <LINKED.so> --witness <WITNESS.json> [--elf-symbol <SYM>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel] [--allow-unpinned-semantics]"
+                "error": "verify-store-world-pcc requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx>, plus --elf <LINKED.so> --witness <WITNESS.json> [--elf-symbol <SYM>] [--vaddr <ADDR>] [--callee-store <DIR_OR_JSON>] [--register-store <DIR_OR_JSON>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel] [--allow-unpinned-semantics]"
             })
         );
         std::process::exit(2);
@@ -444,6 +444,8 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
         cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
     );
     let olean_dir = cli_arg_val(rest, "--olean-dir").map(PathBuf::from);
+    let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
+    let register_store = cli_arg_val(rest, "--register-store").map(PathBuf::from);
     let independent_kernel = cli_has_flag(rest, "--independent-kernel");
     let timeout_ms = cli_arg_val(rest, "--timeout-ms")
         .and_then(|s| s.parse::<u64>().ok())
@@ -472,16 +474,30 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
         proof_dir,
         lean_bin,
         olean_dir,
+        callee_store,
+        register_store,
         independent_kernel,
         timeout_ms,
         trust,
     };
-    match run_verify_store_world_pcc(&sw_args) {
-        Ok(receipt) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&receipt).unwrap_or_default()
-            );
+    match run_verify_store_world_pcc_with_registration(&sw_args) {
+        Ok((receipt, registered)) => {
+            let mut val = serde_json::to_value(&receipt).unwrap_or_default();
+            if let (Some(obj), Some(reg)) = (val.as_object_mut(), registered) {
+                obj.insert(
+                    "registered_callee_module".to_string(),
+                    serde_json::Value::String(reg.lean_module),
+                );
+                obj.insert(
+                    "registered_callee_olean_blake3".to_string(),
+                    serde_json::Value::String(reg.olean_blake3),
+                );
+                obj.insert(
+                    "registered_callee_contract_digest".to_string(),
+                    serde_json::Value::String(reg.contract_digest),
+                );
+            }
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
         }
         Err(err) => {
             println!(

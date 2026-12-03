@@ -1,0 +1,43 @@
+// NSSA-2C Layer-1 Mutable StoreWorld Callee: Packed-BE KV Slot Commit
+//
+// Mutates a 64-byte KV slot buffer in-place under `@pre writable_const 0 64`:
+//   [0..8)   u64 BE : state (1 = OCCUPIED)
+//   [8..16)  u64 BE : value
+//   [16..24) u64 BE : monotonic version counter
+//   [24..32) u64 BE : last applied delta
+//
+// Arguments:
+//   %slot  : writable 64-byte slot buffer
+//   %op    : 1 = SET_ADD (value := val + delta), 0 = TOUCH_READ
+//   %val   : base value for SET_ADD
+//   %delta : delta to add for SET_ADD
+//
+// Returns: updated 64-bit value stored in `%slot[8..16)`.
+@pre writable_const 0 64
+@pre arg_bounds 1 0 1
+fn kv_slot_commit(buf.u8 %slot, %op: i64, %val: i64, %delta: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+
+  %ver0 = buf.load_be.u64 %slot, %c16
+  %ver1 = i64.add %ver0, %c1
+  let mut %out_val = 0
+
+  if %op {
+    %sum = i64.add %val, %delta
+    buf.store_be.u64 %slot, %c0, %c1
+    buf.store_be.u64 %slot, %c8, %sum
+    buf.store_be.u64 %slot, %c16, %ver1
+    buf.store_be.u64 %slot, %c24, %delta
+    %out_val = copy %sum
+  } else {
+    %cur = buf.load_be.u64 %slot, %c8
+    buf.store_be.u64 %slot, %c16, %ver1
+    %out_val = copy %cur
+  }
+
+  ret %out_val
+}
