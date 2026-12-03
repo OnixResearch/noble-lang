@@ -298,6 +298,7 @@ pub struct ProveElfBtvArgs {
     pub proof_dir: PathBuf,
     pub lean_bin: PathBuf,
     pub out_elf_path: Option<PathBuf>,
+    pub cold_verify: bool,
     pub trust: LeanTrustOptions,
 }
 
@@ -308,6 +309,7 @@ pub struct VerifyElfPccArgs {
     pub fn_name: String,
     pub proof_dir: PathBuf,
     pub lean_bin: PathBuf,
+    pub cold_verify: bool,
     pub trust: LeanTrustOptions,
 }
 
@@ -4959,34 +4961,39 @@ fn query_lean_version(lean_bin: &Path) -> Result<String, PccElfError> {
     Ok(ver)
 }
 
+struct ScalarOleansRequest<'a> {
+    proof_dir: &'a Path,
+    module_sources: &'a BTreeMap<String, Vec<u8>>,
+    lean_bin: &'a Path,
+    lean_version: &'a str,
+    lean_binary_sha256: &'a str,
+    semantics_blake3: &'a str,
+    cold_verify: bool,
+    trust: &'a LeanTrustOptions,
+}
+
 /// Compiles `NobleSsaSem.lean` and `X86_64Sem.lean` from the in-memory `module_sources` snapshot
 /// into a private `0700` BLAKE3-authenticated `.olean` cache keyed by
 /// `blake3(lean_version || lean_binary_sha256 || semantics_blake3)` (never `/tmp`!).
 fn ensure_proof_dir_oleans(
-    proof_dir: &Path,
-    module_sources: &BTreeMap<String, Vec<u8>>,
-    lean_bin: &Path,
-    lean_version: &str,
-    lean_binary_sha256: &str,
-    semantics_blake3: &str,
-    trust: &LeanTrustOptions,
+    req: &ScalarOleansRequest<'_>,
 ) -> Result<AuthenticatedOleanDir, PccElfError> {
     let modules = [
-        ("NobleSsaSem", proof_dir.join("NobleSsaSem.lean")),
-        ("X86_64Sem", proof_dir.join("X86_64Sem.lean")),
+        ("NobleSsaSem", req.proof_dir.join("NobleSsaSem.lean")),
+        ("X86_64Sem", req.proof_dir.join("X86_64Sem.lean")),
     ];
     ensure_authenticated_oleans(&EnsureOleansRequest {
         cache_prefix: "scalar-v2",
         modules: &modules,
-        module_sources,
-        lean_bin,
-        lean_version,
-        lean_binary_sha256,
-        source_blake3_closure: semantics_blake3,
-        expected_olean_blake3: &trust.expected_olean_blake3,
-        require_pinned_oleans: trust.require_pinned_oleans,
-        allow_unpinned_base_cache: trust.allow_unpinned_base_cache,
-        cold_verify: false,
+        module_sources: req.module_sources,
+        lean_bin: req.lean_bin,
+        lean_version: req.lean_version,
+        lean_binary_sha256: req.lean_binary_sha256,
+        source_blake3_closure: req.semantics_blake3,
+        expected_olean_blake3: &req.trust.expected_olean_blake3,
+        require_pinned_oleans: req.trust.require_pinned_oleans,
+        allow_unpinned_base_cache: req.trust.allow_unpinned_base_cache,
+        cold_verify: req.cold_verify,
         compile_timeout_ms: OLEAN_COMPILE_TIMEOUT_MS,
     })
 }
@@ -5071,6 +5078,7 @@ fn run_lean_btv_check(
     proof_dir: &Path,
     lean_bin: &Path,
     timeout_ms: u64,
+    cold_verify: bool,
     trust: &LeanTrustOptions,
 ) -> Result<LeanCheckResult, PccElfError> {
     let (verified_lean_bin, lean_binary_sha256) =
@@ -5078,15 +5086,16 @@ fn run_lean_btv_check(
     let (module_sources, semantics_blake3) = read_scalar_semantics_snapshot(proof_dir)?;
     enforce_scalar_source_closure_pin(&semantics_blake3, trust)?;
     let lean_version = query_lean_version(&verified_lean_bin)?;
-    let olean_dir = ensure_proof_dir_oleans(
+    let olean_dir = ensure_proof_dir_oleans(&ScalarOleansRequest {
         proof_dir,
-        &module_sources,
-        &verified_lean_bin,
-        &lean_version,
-        &lean_binary_sha256,
-        &semantics_blake3,
+        module_sources: &module_sources,
+        lean_bin: &verified_lean_bin,
+        lean_version: &lean_version,
+        lean_binary_sha256: &lean_binary_sha256,
+        semantics_blake3: &semantics_blake3,
+        cold_verify,
         trust,
-    )?;
+    })?;
 
     let sandbox = LeanSandbox::create("btv")?;
     olean_dir.stage_into_private_dir(&["NobleSsaSem", "X86_64Sem"], &sandbox.staged_base)?;
@@ -5187,6 +5196,7 @@ pub fn run_prove_elf_btv(args: &ProveElfBtvArgs) -> Result<ProveElfBtvReceipt, P
         &args.proof_dir,
         &args.lean_bin,
         DEFAULT_LEAN_TIMEOUT_MS,
+        args.cold_verify,
         &args.trust,
     )?;
     let proof_cache_key = compute_proof_cache_key(
@@ -5433,6 +5443,7 @@ pub fn run_verify_elf_pcc(
         &args.proof_dir,
         &args.lean_bin,
         DEFAULT_LEAN_TIMEOUT_MS,
+        args.cold_verify,
         &args.trust,
     )
     .map_err(|e| {
@@ -6749,6 +6760,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             fn_name: "sum_ab".to_string(),
             proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
             lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            cold_verify: false,
             trust: LeanTrustOptions::default(),
         })
         .unwrap_err();
@@ -6761,6 +6773,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             fn_name: "sum_ab".to_string(),
             proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
             lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            cold_verify: false,
             trust: LeanTrustOptions::default(),
         })
         .unwrap_err();
@@ -6793,6 +6806,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             fn_name: "sum_ab".to_string(),
             proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
             lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            cold_verify: false,
             trust: LeanTrustOptions::default(),
         })
         .unwrap_err();
@@ -6807,6 +6821,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             fn_name: "sum_ab".to_string(),
             proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
             lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            cold_verify: false,
             trust: LeanTrustOptions::default(),
         })
         .unwrap_err();

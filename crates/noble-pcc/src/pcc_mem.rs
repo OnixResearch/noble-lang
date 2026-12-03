@@ -51,6 +51,14 @@ use crate::pcc_elf::{
 use crate::pcc_report::{PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3, REQUIRED_NANODA_STACK_BYTES};
 use crate::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
 
+/// Compiled-in BLAKE3 anchor for the bounded memory semantics source closure
+/// (`NobleMemSem.lean`, `X86_64MemSem.lean` under `PCC_MEM_SEMANTICS_DOMAIN`).
+/// Enforced fail-closed pre-elaboration (`E_PCC_SEMANTICS_PIN_MISMATCH`) in `ProofMode::Bounded`
+/// unless overridden via `--expected-source-closure <hex>` or explicitly opted out via
+/// `--allow-unpinned-semantics` / `--allow-unpinned-lean`.
+pub const PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3: &str =
+    "6ddcf8098d0c318a7293d0a7703d5ae946c86154e4ae9c3893509c94cf4f977a";
+
 /// Compiled-in BLAKE3 anchor for the frozen zero-library-axiom unbounded memory semantics source closure
 /// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`).
 /// Enforced fail-closed (`E_PCC_SOURCE_CLOSURE_MISMATCH`) in `ProofMode::Unbounded` unless overridden
@@ -225,6 +233,19 @@ impl ProofMode {
             Self::Avx2Unbounded | Self::Avx512Unbounded | Self::RespIndexAvx512
         )
     }
+
+    /// Returns the exact symbolic step-fuel formula proved in the consumer-owned Lean theorem
+    /// for unbounded memory proof modes (`None` for `ProofMode::Bounded`, which proves a
+    /// concrete constant `fuel` bound in `X86_64MemSem.memAbiRefines`).
+    pub fn proved_symbolic_step_bound(self) -> Option<&'static str> {
+        match self {
+            Self::Bounded => None,
+            Self::Unbounded => Some("32 + 64*n"),
+            Self::Avx2Unbounded => Some("64 + 24*n"),
+            Self::Avx512Unbounded => Some("96 + 32*n"),
+            Self::RespIndexAvx512 => Some("600 + 10*n"),
+        }
+    }
 }
 
 /// Independent third-party Rust Lean 4 kernel (`nanoda_bin`) + `leanchecker-paranoid --fresh`
@@ -322,6 +343,8 @@ pub struct ProveMemBtvReceipt {
     pub bounded_lengths: Vec<u64>,
     pub max_unroll: usize,
     pub fuel: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbolic_step_bound: Option<String>,
     pub writable_buf_params: Vec<String>,
     pub frame_condition_proved: bool,
     pub requires_avx2_popcnt: bool,
@@ -376,6 +399,8 @@ pub struct VerifyMemPccReceipt {
     pub bounded_lengths: Vec<u64>,
     pub max_unroll: usize,
     pub fuel: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbolic_step_bound: Option<String>,
     pub writable_buf_params: Vec<String>,
     pub frame_condition_proved: bool,
     pub requires_avx2_popcnt: bool,
@@ -2681,6 +2706,9 @@ struct LeanMemCheckRequest<'a> {
 /// - If `--expected-source-closure` is supplied, requires exact match (`E_PCC_SOURCE_CLOSURE_MISMATCH`).
 /// - For `ProofMode::RespIndexAvx512`, enforces `PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3`
 ///   pre-elaboration (`E_PCC_SEMANTICS_PIN_MISMATCH`) unless `--allow-unpinned-semantics` is passed.
+/// - For `ProofMode::Bounded`, enforces `PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3` pre-elaboration
+///   (`E_PCC_SEMANTICS_PIN_MISMATCH`) unless `--allow-unpinned-semantics` or `--allow-unpinned-lean`
+///   is passed.
 /// - For `Unbounded` / `Avx2Unbounded` / `Avx512Unbounded`, enforces the respective compiled-in
 ///   `ANCHORED_*_SOURCE_CLOSURE` (`E_PCC_SOURCE_CLOSURE_MISMATCH`) unless `--allow-unpinned-lean`
 ///   or `--allow-unpinned-semantics` is passed.
@@ -2720,23 +2748,40 @@ fn enforce_mem_source_closure_pin(
     }
 
     if !trust.allow_unpinned_lean && !trust.allow_unpinned_semantics {
-        let expected_closure = match proof_mode {
-            ProofMode::Unbounded => ANCHORED_SOURCE_CLOSURE,
-            ProofMode::Avx2Unbounded => ANCHORED_AVX2_SOURCE_CLOSURE,
-            ProofMode::Avx512Unbounded => ANCHORED_AVX512_SOURCE_CLOSURE,
-            ProofMode::RespIndexAvx512 | ProofMode::Bounded => None,
-        };
-        if let Some(exp) = expected_closure {
-            if semantics_blake3 != exp {
-                return Err(PccElfError::new(
-                    "E_PCC_SOURCE_CLOSURE_MISMATCH",
-                    format!(
-                        "Lean memory semantics source closure {} != anchored expected {}",
-                        semantics_blake3, exp
-                    ),
-                ));
+        match proof_mode {
+            ProofMode::Bounded => {
+                if semantics_blake3 != PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3 {
+                    return Err(PccElfError::new(
+                        "E_PCC_SEMANTICS_PIN_MISMATCH",
+                        format!(
+                            "Lean bounded memory semantics source closure {} != compiled-in pin {} (pass --allow-unpinned-semantics for downgraded unpinned-dev diagnostics)",
+                            semantics_blake3, PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3
+                        ),
+                    ));
+                }
+                return Ok(true);
             }
-            return Ok(true);
+            ProofMode::Unbounded | ProofMode::Avx2Unbounded | ProofMode::Avx512Unbounded => {
+                let expected_closure = match proof_mode {
+                    ProofMode::Unbounded => ANCHORED_SOURCE_CLOSURE,
+                    ProofMode::Avx2Unbounded => ANCHORED_AVX2_SOURCE_CLOSURE,
+                    ProofMode::Avx512Unbounded => ANCHORED_AVX512_SOURCE_CLOSURE,
+                    ProofMode::RespIndexAvx512 | ProofMode::Bounded => None,
+                };
+                if let Some(exp) = expected_closure {
+                    if semantics_blake3 != exp {
+                        return Err(PccElfError::new(
+                            "E_PCC_SOURCE_CLOSURE_MISMATCH",
+                            format!(
+                                "Lean memory semantics source closure {} != anchored expected {}",
+                                semantics_blake3, exp
+                            ),
+                        ));
+                    }
+                    return Ok(true);
+                }
+            }
+            ProofMode::RespIndexAvx512 => {}
         }
     }
 
@@ -3161,22 +3206,214 @@ pub fn parse_bounds_csv(raw: &str) -> Result<Vec<u64>, PccElfError> {
     Ok(out)
 }
 
-pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, PccElfError> {
-    validate_carrier_fn_name(&args.fn_name)?;
-    if args.max_unroll > MAX_MEM_UNROLL {
+/// Recursively collects every `ForLoop` bound operand inside `stmts` (including nested loops
+/// and loops inside `Ite` branches).
+fn collect_mem_loop_bounds(stmts: &[PccMemStmt], out: &mut Vec<PccMemOperand>) {
+    for stmt in stmts {
+        match stmt {
+            PccMemStmt::ForLoop {
+                iter_var: _,
+                bound,
+                acc_inits: _,
+                body,
+                acc_yields: _,
+                final_dsts: _,
+            } => {
+                out.push(bound.clone());
+                collect_mem_loop_bounds(body, out);
+            }
+            PccMemStmt::Ite {
+                dst: _,
+                cond: _,
+                then_stmts,
+                then_yield: _,
+                else_stmts,
+                else_yield: _,
+            } => {
+                collect_mem_loop_bounds(then_stmts, out);
+                collect_mem_loop_bounds(else_stmts, out);
+            }
+            PccMemStmt::Bin {
+                dst: _,
+                op: _,
+                lhs: _,
+                rhs: _,
+            }
+            | PccMemStmt::Neg { dst: _, arg: _ }
+            | PccMemStmt::BufLoadU8 {
+                dst: _,
+                base: _,
+                idx: _,
+            }
+            | PccMemStmt::BufStoreU8 {
+                base: _,
+                idx: _,
+                val: _,
+            }
+            | PccMemStmt::BufLoad {
+                dst: _,
+                base: _,
+                idx: _,
+            }
+            | PccMemStmt::BufStore {
+                base: _,
+                idx: _,
+                val: _,
+            }
+            | PccMemStmt::SliceLoadU8 {
+                dst: _,
+                base: _,
+                len: _,
+                idx: _,
+            }
+            | PccMemStmt::SliceStoreU8 {
+                base: _,
+                len: _,
+                idx: _,
+                val: _,
+            }
+            | PccMemStmt::SliceLoad {
+                dst: _,
+                base: _,
+                len: _,
+                idx: _,
+            }
+            | PccMemStmt::SliceStore {
+                base: _,
+                len: _,
+                idx: _,
+                val: _,
+            } => {}
+        }
+    }
+}
+
+/// Computes the effective bounded lengths for `ProofMode::Bounded`:
+/// defaults empty lengths on looping functions to `[0, 1, 2, 4]`, and returns empty for
+/// loop-free functions.
+pub fn compute_effective_bounded_lengths(
+    ssa_fn: &PccMemFunction,
+    requested_lengths: &[u64],
+) -> Vec<u64> {
+    if ssa_fn.has_loop && requested_lengths.is_empty() {
+        vec![0, 1, 2, 4]
+    } else if ssa_fn.has_loop {
+        requested_lengths.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Validates bounded-mode unroll caps and per-loop bound constraints BEFORE rendering Lean:
+/// 1. Enforces `max_unroll <= MAX_MEM_UNROLL` and every `n` in `eff_bounds` `<= MAX_MEM_UNROLL`
+///    (`E_PCC_BOUND_TOO_LARGE`).
+/// 2. For any function containing loops, requires every `n` in `eff_bounds` to satisfy
+///    `n <= max_unroll` (`E_PCC_UNROLL_CAP_TOO_SMALL`) so `NobleMemSem.evalMemForLoopAux`
+///    never silently truncates iterations while claiming `ProofScope::Bounded { lengths }`.
+/// 3. Inspects EVERY `ForLoop` in `ssa_fn` (including nested/branch loops) and verifies that:
+///    - Every variable loop bound is the exact ABI scalar `i64` parameter quantified by
+///      `ssa_fn.loop_bound_param` (and within System V register params `0..4`) with non-empty
+///      `eff_bounds`, and
+///    - Every constant immediate loop bound satisfies `0 <= imm <= max_unroll`.
+///
+///    Otherwise fails closed with `E_PCC_UNBOUNDED_LOOP_PARAM`.
+pub fn validate_bounded_mem_loops(
+    ssa_fn: &PccMemFunction,
+    eff_bounds: &[u64],
+    max_unroll: usize,
+) -> Result<(), PccElfError> {
+    if max_unroll > MAX_MEM_UNROLL || eff_bounds.iter().any(|&n| n > MAX_MEM_UNROLL as u64) {
         return Err(PccElfError::new(
             "E_PCC_BOUND_TOO_LARGE",
+            format!("unroll/bound exceeds MAX_MEM_UNROLL ({MAX_MEM_UNROLL})"),
+        ));
+    }
+
+    let mut loop_bounds = Vec::new();
+    collect_mem_loop_bounds(&ssa_fn.stmts, &mut loop_bounds);
+    if !ssa_fn.has_loop && loop_bounds.is_empty() {
+        return Ok(());
+    }
+
+    if let Some(&bad_n) = eff_bounds.iter().find(|&&n| n > max_unroll as u64) {
+        return Err(PccElfError::new(
+            "E_PCC_UNROLL_CAP_TOO_SMALL",
             format!(
-                "max_unroll {} exceeds MAX_MEM_UNROLL ({MAX_MEM_UNROLL})",
-                args.max_unroll
+                "bounded length {bad_n} exceeds max_unroll ({max_unroll}); NobleMemSem loop unroll cap would silently truncate iterations"
             ),
         ));
     }
-    if args.fuel == 0 || args.fuel > MAX_MEM_FUEL {
+
+    if eff_bounds.is_empty()
+        && loop_bounds
+            .iter()
+            .any(|b| matches!(b, PccMemOperand::Var(_)))
+    {
         return Err(PccElfError::new(
-            "E_PCC_FUEL_INVALID",
-            format!("fuel {} must be in 1..={MAX_MEM_FUEL}", args.fuel),
+            "E_PCC_UNBOUNDED_LOOP_PARAM",
+            format!(
+                "function `{}` contains a variable-bound loop with empty bounded_lengths",
+                ssa_fn.name
+            ),
         ));
+    }
+
+    for bound in &loop_bounds {
+        match bound {
+            PccMemOperand::Var(vid) => {
+                let is_quantified_param = ssa_fn.loop_bound_param == Some(*vid)
+                    && *vid < ssa_fn.params.len()
+                    && *vid < 4
+                    && ssa_fn.params[*vid].kind == PccMemParamKind::I64;
+                if !is_quantified_param {
+                    return Err(PccElfError::new(
+                        "E_PCC_UNBOUNDED_LOOP_PARAM",
+                        format!(
+                            "function `{}` contains a loop with unconstrained bound variable id {vid} (only quantified scalar i64 loop_bound_param {:?} is bounded by eff_bounds)",
+                            ssa_fn.name, ssa_fn.loop_bound_param
+                        ),
+                    ));
+                }
+            }
+            PccMemOperand::Imm(imm) => {
+                if *imm < 0 || (*imm as u64) > max_unroll as u64 {
+                    return Err(PccElfError::new(
+                        "E_PCC_UNBOUNDED_LOOP_PARAM",
+                        format!(
+                            "function `{}` contains a loop with constant bound {imm} outside 0..={max_unroll}",
+                            ssa_fn.name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, PccElfError> {
+    validate_carrier_fn_name(&args.fn_name)?;
+    if args.proof_mode == ProofMode::Bounded {
+        if args.max_unroll > MAX_MEM_UNROLL
+            || args
+                .bounded_lengths
+                .iter()
+                .any(|&n| n > MAX_MEM_UNROLL as u64)
+        {
+            return Err(PccElfError::new(
+                "E_PCC_BOUND_TOO_LARGE",
+                format!(
+                    "max_unroll/bounds exceed MAX_MEM_UNROLL ({MAX_MEM_UNROLL})"
+                ),
+            ));
+        }
+        if args.fuel == 0 || args.fuel > MAX_MEM_FUEL {
+            return Err(PccElfError::new(
+                "E_PCC_FUEL_INVALID",
+                format!("fuel {} must be in 1..={MAX_MEM_FUEL}", args.fuel),
+            ));
+        }
     }
 
     let elf_bytes = fs::read(&args.elf_path).map_err(|e| {
@@ -3205,15 +3442,15 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
         proof_scope,
         unbounded_loop_spec,
         effective_bounds,
+        effective_max_unroll,
+        effective_fuel,
+        symbolic_step_bound,
         lean_module,
         stmt_blake3,
     ) = match args.proof_mode {
         ProofMode::Bounded => {
-            let eff_bounds = if ssa_fn.has_loop && args.bounded_lengths.is_empty() {
-                vec![0, 1, 2, 4]
-            } else {
-                args.bounded_lengths.clone()
-            };
+            let eff_bounds = compute_effective_bounded_lengths(&ssa_fn, &args.bounded_lengths);
+            validate_bounded_mem_loops(&ssa_fn, &eff_bounds, args.max_unroll)?;
             let scope = if ssa_fn.has_loop {
                 ProofScope::Bounded {
                     lengths: eff_bounds.clone(),
@@ -3235,6 +3472,9 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
                 scope,
                 None,
                 eff_bounds,
+                args.max_unroll,
+                args.fuel,
+                None,
                 lm,
                 sb,
             )
@@ -3255,6 +3495,11 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
                 scope,
                 Some(spec),
                 Vec::new(),
+                0,
+                0,
+                ProofMode::Unbounded
+                    .proved_symbolic_step_bound()
+                    .map(str::to_string),
                 lm,
                 sb,
             )
@@ -3276,6 +3521,11 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
                 scope,
                 Some(spec),
                 Vec::new(),
+                0,
+                0,
+                ProofMode::Avx2Unbounded
+                    .proved_symbolic_step_bound()
+                    .map(str::to_string),
                 lm,
                 sb,
             )
@@ -3297,6 +3547,11 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
                 scope,
                 Some(spec),
                 Vec::new(),
+                0,
+                0,
+                ProofMode::Avx512Unbounded
+                    .proved_symbolic_step_bound()
+                    .map(str::to_string),
                 lm,
                 sb,
             )
@@ -3318,6 +3573,11 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
                 scope,
                 Some(spec),
                 Vec::new(),
+                0,
+                0,
+                ProofMode::RespIndexAvx512
+                    .proved_symbolic_step_bound()
+                    .map(str::to_string),
                 lm,
                 sb,
             )
@@ -3367,8 +3627,8 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
         ssa_source,
         ssa_blake3: ssa_blake3.clone(),
         bounded_lengths: effective_bounds.clone(),
-        max_unroll: args.max_unroll,
-        fuel: args.fuel,
+        max_unroll: effective_max_unroll,
+        fuel: effective_fuel,
         writable_buf_params: writable_buf_params.clone(),
         lean_version: check.lean_version.clone(),
         verified_axioms: check.axioms.clone(),
@@ -3438,8 +3698,9 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
         proof_cache_key,
         assurance_tier,
         bounded_lengths: effective_bounds,
-        max_unroll: args.max_unroll,
-        fuel: args.fuel,
+        max_unroll: effective_max_unroll,
+        fuel: effective_fuel,
+        symbolic_step_bound,
         writable_buf_params,
         frame_condition_proved: true,
         requires_avx2_popcnt,
@@ -3732,32 +3993,6 @@ pub fn run_verify_mem_pcc(
         None => note_mode,
     };
 
-    let bounded_lengths = args
-        .bounded_lengths
-        .clone()
-        .unwrap_or_else(|| note.bounded_lengths.clone());
-    let max_unroll = args.max_unroll.unwrap_or(note.max_unroll);
-    let fuel = args.fuel.unwrap_or(note.fuel);
-    if max_unroll > MAX_MEM_UNROLL || bounded_lengths.iter().any(|&n| n > MAX_MEM_UNROLL as u64) {
-        return Err(verify_fail(
-            PccElfError::new(
-                "E_PCC_BOUND_TOO_LARGE",
-                format!("unroll/bound exceeds MAX_MEM_UNROLL ({MAX_MEM_UNROLL})"),
-            ),
-            Some(actual_text_blake3),
-            Some(expected_ssa_blake3),
-        ));
-    }
-    if fuel == 0 || fuel > MAX_MEM_FUEL {
-        return Err(verify_fail(
-            PccElfError::new(
-                "E_PCC_FUEL_INVALID",
-                format!("fuel {fuel} must be in 1..={MAX_MEM_FUEL}"),
-            ),
-            Some(actual_text_blake3),
-            Some(expected_ssa_blake3),
-        ));
-    }
     let writable_buf_params = ssa_fn.writable_buf_param_names();
     let audit_nonce = generate_audit_nonce_hex().map_err(|e| {
         verify_fail(
@@ -3768,13 +4003,54 @@ pub fn run_verify_mem_pcc(
     })?;
 
     // 4. Reconstruct consumer-owned Lean 4.35 theorem and independently re-verify in sandbox.
-    let (proof_scope, assurance_tier, lean_module, stmt_blake3) = match effective_mode {
+    //    Bounded mode validates `eff_bounds <= max_unroll`, per-loop bound parameters, and
+    //    `fuel in 1..=MAX_MEM_FUEL` BEFORE rendering/elaboration. Unbounded modes prove
+    //    symbolic linear fuel formulas and never claim an unused constant `fuel` or `bounded_lengths`.
+    let (
+        proof_scope,
+        assurance_tier,
+        lean_module,
+        stmt_blake3,
+        receipt_bounded_lengths,
+        receipt_max_unroll,
+        receipt_fuel,
+        symbolic_step_bound,
+    ) = match effective_mode {
         ProofMode::Bounded => {
-            let eff_bounds = if ssa_fn.has_loop && bounded_lengths.is_empty() {
-                vec![0, 1, 2, 4]
-            } else {
-                bounded_lengths.clone()
-            };
+            let raw_bounded_lengths = args
+                .bounded_lengths
+                .clone()
+                .unwrap_or_else(|| note.bounded_lengths.clone());
+            if raw_bounded_lengths.iter().any(|&n| n > MAX_MEM_UNROLL as u64) {
+                return Err(verify_fail(
+                    PccElfError::new(
+                        "E_PCC_BOUND_TOO_LARGE",
+                        format!("unroll/bound exceeds MAX_MEM_UNROLL ({MAX_MEM_UNROLL})"),
+                    ),
+                    Some(actual_text_blake3),
+                    Some(expected_ssa_blake3),
+                ));
+            }
+            let max_unroll = args.max_unroll.unwrap_or(note.max_unroll);
+            let fuel = args.fuel.unwrap_or(note.fuel);
+            let eff_bounds = compute_effective_bounded_lengths(&ssa_fn, &raw_bounded_lengths);
+            validate_bounded_mem_loops(&ssa_fn, &eff_bounds, max_unroll).map_err(|e| {
+                verify_fail(
+                    e,
+                    Some(actual_text_blake3.clone()),
+                    Some(expected_ssa_blake3.clone()),
+                )
+            })?;
+            if fuel == 0 || fuel > MAX_MEM_FUEL {
+                return Err(verify_fail(
+                    PccElfError::new(
+                        "E_PCC_FUEL_INVALID",
+                        format!("fuel {fuel} must be in 1..={MAX_MEM_FUEL}"),
+                    ),
+                    Some(actual_text_blake3),
+                    Some(expected_ssa_blake3),
+                ));
+            }
             let scope = if ssa_fn.has_loop {
                 ProofScope::Bounded {
                     lengths: eff_bounds.clone(),
@@ -3790,7 +4066,16 @@ pub fn run_verify_mem_pcc(
                 fuel,
                 &audit_nonce,
             );
-            (scope, PCC_MEM_ASSURANCE_TIER.to_string(), lm, sb)
+            (
+                scope,
+                PCC_MEM_ASSURANCE_TIER.to_string(),
+                lm,
+                sb,
+                eff_bounds,
+                max_unroll,
+                fuel,
+                None,
+            )
         }
         ProofMode::Unbounded => {
             let spec = derive_unbounded_loop_spec(&ssa_fn).map_err(|e| {
@@ -3815,7 +4100,18 @@ pub fn run_verify_mem_pcc(
                     Some(expected_ssa_blake3.clone()),
                 )
             })?;
-            (scope, PCC_MEM_ASSURANCE_TIER_UNBOUNDED.to_string(), lm, sb)
+            (
+                scope,
+                PCC_MEM_ASSURANCE_TIER_UNBOUNDED.to_string(),
+                lm,
+                sb,
+                Vec::new(),
+                0,
+                0,
+                ProofMode::Unbounded
+                    .proved_symbolic_step_bound()
+                    .map(str::to_string),
+            )
         }
         ProofMode::Avx2Unbounded => {
             let spec = derive_unbounded_loop_spec(&ssa_fn).map_err(|e| {
@@ -3845,6 +4141,12 @@ pub fn run_verify_mem_pcc(
                 PCC_MEM_ASSURANCE_TIER_AVX2_UNBOUNDED.to_string(),
                 lm,
                 sb,
+                Vec::new(),
+                0,
+                0,
+                ProofMode::Avx2Unbounded
+                    .proved_symbolic_step_bound()
+                    .map(str::to_string),
             )
         }
         ProofMode::Avx512Unbounded => {
@@ -3875,6 +4177,12 @@ pub fn run_verify_mem_pcc(
                 PCC_MEM_ASSURANCE_TIER_AVX512_UNBOUNDED.to_string(),
                 lm,
                 sb,
+                Vec::new(),
+                0,
+                0,
+                ProofMode::Avx512Unbounded
+                    .proved_symbolic_step_bound()
+                    .map(str::to_string),
             )
         }
         ProofMode::RespIndexAvx512 => {
@@ -3905,6 +4213,12 @@ pub fn run_verify_mem_pcc(
                 PCC_MEM_ASSURANCE_TIER_RESP_INDEX_AVX512.to_string(),
                 lm,
                 sb,
+                Vec::new(),
+                0,
+                0,
+                ProofMode::RespIndexAvx512
+                    .proved_symbolic_step_bound()
+                    .map(str::to_string),
             )
         }
     };
@@ -3987,9 +4301,10 @@ pub fn run_verify_mem_pcc(
         semantics_blake3: check.semantics_blake3,
         proof_cache_key,
         assurance_tier,
-        bounded_lengths,
-        max_unroll,
-        fuel,
+        bounded_lengths: receipt_bounded_lengths,
+        max_unroll: receipt_max_unroll,
+        fuel: receipt_fuel,
+        symbolic_step_bound,
         writable_buf_params,
         frame_condition_proved: true,
         requires_avx2_popcnt,
@@ -4033,6 +4348,7 @@ pub fn compute_mem_trust_model(
     trust: &LeanTrustOptions,
 ) -> String {
     let semantics_pinned = semantics_blake3 == PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3
+        || semantics_blake3 == PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3
         || [
             ANCHORED_SOURCE_CLOSURE,
             ANCHORED_AVX2_SOURCE_CLOSURE,
@@ -4775,6 +5091,12 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
             Some(avx512.as_str()),
             "ANCHORED_AVX512_SOURCE_CLOSURE out of sync with HEAD"
         );
+        let (_, bounded) = read_mem_semantics_snapshot(&proof_dir, ProofMode::Bounded)
+            .expect("compute Bounded closure snapshot");
+        assert_eq!(
+            bounded, PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+            "PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3 out of sync with HEAD"
+        );
         assert_eq!(MEM_NANODA_STRICT_STACK_BYTES, 8_388_608);
     }
 
@@ -4971,5 +5293,256 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
         )
         .expect_err("mismatched explicit --expected-source-closure must fail closed");
         assert_eq!(err_explicit.code, "E_PCC_SOURCE_CLOSURE_MISMATCH");
+    }
+
+    #[test]
+    fn r16_p1_2_bounded_mode_enforces_pre_elaboration_source_closure_pin() {
+        let proof_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/gpu-lower/proofs");
+        let (_, head_bounded) = read_mem_semantics_snapshot(&proof_dir, ProofMode::Bounded)
+            .expect("read HEAD bounded semantics snapshot");
+        assert_eq!(head_bounded, PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3);
+
+        let default_trust = LeanTrustOptions::default();
+
+        // 1. Exact compiled-in bounded pin passes pre-elaboration with anchored = true.
+        assert!(
+            enforce_mem_source_closure_pin(
+                ProofMode::Bounded,
+                PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+                &default_trust,
+            )
+            .expect("matching bounded pin must pass pre-elaboration")
+        );
+
+        // 2. Tampered bounded semantics snapshot fails closed BEFORE elaboration with E_PCC_SEMANTICS_PIN_MISMATCH.
+        let seq = MEM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tampered_dir = std::env::temp_dir().join(format!(
+            "noble-pcc-r16-bounded-pin-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tampered_dir);
+        fs::create_dir_all(&tampered_dir).unwrap();
+        let mut noble_mem = fs::read(proof_dir.join("NobleMemSem.lean")).unwrap();
+        noble_mem.extend_from_slice(b"\n-- tampered bounded semantics\n");
+        fs::write(tampered_dir.join("NobleMemSem.lean"), &noble_mem).unwrap();
+        fs::copy(
+            proof_dir.join("X86_64MemSem.lean"),
+            tampered_dir.join("X86_64MemSem.lean"),
+        )
+        .unwrap();
+
+        let (_, tampered_hash) = read_mem_semantics_snapshot(&tampered_dir, ProofMode::Bounded)
+            .expect("read tampered bounded snapshot");
+        assert_ne!(tampered_hash, PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3);
+
+        let err_pin = enforce_mem_source_closure_pin(
+            ProofMode::Bounded,
+            &tampered_hash,
+            &default_trust,
+        )
+        .expect_err("tampered bounded snapshot must fail closed pre-elaboration");
+        assert_eq!(err_pin.code, "E_PCC_SEMANTICS_PIN_MISMATCH");
+
+        // End-to-end pre-elaboration check through `run_lean_mem_btv_check` when pinned Lean exists:
+        // rejects BEFORE spawning Lean with `E_PCC_SEMANTICS_PIN_MISMATCH`!
+        let lean_bin = PathBuf::from(DEFAULT_LEAN_BIN);
+        if lean_bin.exists() {
+            let err_check = run_lean_mem_btv_check(&LeanMemCheckRequest {
+                lean_source: "theorem bogus : True := trivial",
+                proof_dir: &tampered_dir,
+                lean_bin: &lean_bin,
+                timeout_ms: 5_000,
+                proof_mode: ProofMode::Bounded,
+                cold_verify: true,
+                independent_kernel: false,
+                audit_nonce: "00000000000000000000000000000000",
+                stmt_blake3: &"11".repeat(32),
+                trust: &default_trust,
+            })
+            .expect_err("tampered bounded proof_dir must fail BEFORE Lean elaboration");
+            assert_eq!(err_check.code, "E_PCC_SEMANTICS_PIN_MISMATCH");
+        }
+
+        // 3. Diagnostic `--allow-unpinned-semantics` permits override (anchored = false)
+        //    and downgrades `compute_mem_trust_model` to `"unpinned-dev"`.
+        let allow_unpinned_sem = LeanTrustOptions {
+            allow_unpinned_semantics: true,
+            ..LeanTrustOptions::default()
+        };
+        assert!(
+            !enforce_mem_source_closure_pin(
+                ProofMode::Bounded,
+                &tampered_hash,
+                &allow_unpinned_sem,
+            )
+            .expect("--allow-unpinned-semantics permits diagnostic override")
+        );
+        assert_eq!(
+            compute_mem_trust_model(
+                PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+                PINNED_LEAN_435_BINARY_SHA256,
+                false,
+                None,
+                true,
+                &default_trust,
+            ),
+            "lean4.35-only"
+        );
+        assert_eq!(
+            compute_mem_trust_model(
+                &tampered_hash,
+                PINNED_LEAN_435_BINARY_SHA256,
+                false,
+                None,
+                true,
+                &allow_unpinned_sem,
+            ),
+            "unpinned-dev"
+        );
+
+        let _ = fs::remove_dir_all(&tampered_dir);
+    }
+
+    #[test]
+    fn r16_p1_3_bounded_unroll_cap_and_per_loop_bound_enforcement() {
+        let single_loop_src = r#"
+fn resp_sigil_scan(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %next = i64.add %acc, %b
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+"#;
+        let single_fn =
+            parse_pcc_mem_ssa_function(single_loop_src, "resp_sigil_scan").expect("parse single");
+
+        // (a) Explicit `[4]` with `max_unroll = 0` or `max_unroll = 3` fails closed (`E_PCC_UNROLL_CAP_TOO_SMALL`).
+        let err_zero = validate_bounded_mem_loops(&single_fn, &[4], 0)
+            .expect_err("explicit [4] with max_unroll=0 MUST fail closed");
+        assert_eq!(err_zero.code, "E_PCC_UNROLL_CAP_TOO_SMALL");
+
+        let err_three = validate_bounded_mem_loops(&single_fn, &[4], 3)
+            .expect_err("explicit [4] with max_unroll=3 MUST fail closed");
+        assert_eq!(err_three.code, "E_PCC_UNROLL_CAP_TOO_SMALL");
+
+        // (b) Implicit default `[0, 1, 2, 4]` with `max_unroll = 2` fails closed (`E_PCC_UNROLL_CAP_TOO_SMALL`).
+        let default_bounds = compute_effective_bounded_lengths(&single_fn, &[]);
+        assert_eq!(default_bounds, vec![0, 1, 2, 4]);
+        let err_default_small = validate_bounded_mem_loops(&single_fn, &default_bounds, 2)
+            .expect_err("implicit default [0,1,2,4] with max_unroll=2 MUST fail closed");
+        assert_eq!(err_default_small.code, "E_PCC_UNROLL_CAP_TOO_SMALL");
+
+        // (c) Multi-loop with distinct/unconstrained loop bound param fails closed (`E_PCC_UNBOUNDED_LOOP_PARAM`).
+        let multi_distinct_src = r#"
+fn dual_scan(buf.u8 %input, %n: i64, %m: i64) -> i64 {
+  %s1 = iterate %n (%i, %a1 = 0) {
+    %b1 = buf.load.u8 %input, %i
+    %n1 = i64.add %a1, %b1
+    yield %n1
+  }
+  %s2 = iterate %m (%j, %a2 = %s1) {
+    %b2 = buf.load.u8 %input, %j
+    %n2 = i64.add %a2, %b2
+    yield %n2
+  }
+  ret %s2
+}
+"#;
+        let multi_distinct_fn =
+            parse_pcc_mem_ssa_function(multi_distinct_src, "dual_scan").expect("parse multi");
+        let err_multi = validate_bounded_mem_loops(&multi_distinct_fn, &[0, 1, 2, 4], 4)
+            .expect_err("multi-loop with distinct unconstrained param MUST fail closed");
+        assert_eq!(err_multi.code, "E_PCC_UNBOUNDED_LOOP_PARAM");
+
+        // Computed local SSA variable bound (`%k = i64.add %n, 1`) also fails closed (`E_PCC_UNBOUNDED_LOOP_PARAM`).
+        let computed_bound_src = r#"
+fn computed_scan(buf.u8 %input, %n: i64) -> i64 {
+  %k = i64.add %n, 1
+  %s = iterate %k (%i, %a = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %a, %b
+    yield %nxt
+  }
+  ret %s
+}
+"#;
+        let computed_fn = parse_pcc_mem_ssa_function(computed_bound_src, "computed_scan")
+            .expect("parse computed");
+        let err_computed = validate_bounded_mem_loops(&computed_fn, &[0, 1, 2, 4], 4)
+            .expect_err("computed local loop bound MUST fail closed");
+        assert_eq!(err_computed.code, "E_PCC_UNBOUNDED_LOOP_PARAM");
+
+        // Constant loop bound exceeding `max_unroll` fails closed (`E_PCC_UNBOUNDED_LOOP_PARAM`).
+        let const_over_src = r#"
+fn const_scan(buf.u8 %input, %n: i64) -> i64 {
+  %s = iterate 5 (%i, %a = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %a, %b
+    yield %nxt
+  }
+  ret %s
+}
+"#;
+        let const_over_fn =
+            parse_pcc_mem_ssa_function(const_over_src, "const_scan").expect("parse const");
+        let err_const = validate_bounded_mem_loops(&const_over_fn, &[0, 1, 2, 4], 4)
+            .expect_err("constant loop bound 5 > max_unroll=4 MUST fail closed");
+        assert_eq!(err_const.code, "E_PCC_UNBOUNDED_LOOP_PARAM");
+
+        // (d) Valid `[0, 1, 2, 4]` with `max_unroll = 4` passes validation (single loop & shared-param multi-loop).
+        validate_bounded_mem_loops(&single_fn, &[0, 1, 2, 4], 4)
+            .expect("valid [0, 1, 2, 4] with max_unroll=4 must pass");
+
+        let multi_same_src = r#"
+fn dual_same(buf.u8 %input, %n: i64) -> i64 {
+  %s1 = iterate %n (%i, %a1 = 0) {
+    %b1 = buf.load.u8 %input, %i
+    %n1 = i64.add %a1, %b1
+    yield %n1
+  }
+  %s2 = iterate %n (%j, %a2 = %s1) {
+    %b2 = buf.load.u8 %input, %j
+    %n2 = i64.add %a2, %b2
+    yield %n2
+  }
+  ret %s2
+}
+"#;
+        let multi_same_fn =
+            parse_pcc_mem_ssa_function(multi_same_src, "dual_same").expect("parse dual same");
+        validate_bounded_mem_loops(&multi_same_fn, &[0, 1, 2, 4], 4)
+            .expect("multi-loop sharing quantified param %n with max_unroll=4 must pass");
+
+        // Verify Lean bounded renderer uses concrete `fuel` while unbounded modes expose exact symbolic bounds.
+        let (lean_bounded, _) = render_mem_btv_lean_module_with_nonce(
+            &[0xc3],
+            &single_fn,
+            &[0, 1, 2, 4],
+            4,
+            1024,
+            "00000000000000000000000000000000",
+        );
+        assert!(lean_bounded.contains("1024 init"));
+        assert_eq!(ProofMode::Bounded.proved_symbolic_step_bound(), None);
+        assert_eq!(
+            ProofMode::Unbounded.proved_symbolic_step_bound(),
+            Some("32 + 64*n")
+        );
+        assert_eq!(
+            ProofMode::Avx2Unbounded.proved_symbolic_step_bound(),
+            Some("64 + 24*n")
+        );
+        assert_eq!(
+            ProofMode::Avx512Unbounded.proved_symbolic_step_bound(),
+            Some("96 + 32*n")
+        );
+        assert_eq!(
+            ProofMode::RespIndexAvx512.proved_symbolic_step_bound(),
+            Some("600 + 10*n")
+        );
     }
 }

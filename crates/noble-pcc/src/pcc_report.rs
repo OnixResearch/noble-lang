@@ -50,9 +50,11 @@ use crate::pcc_linked::{
     VerifyLinkedPccReceipt, PCC_LINKED_RECEIPT_SCHEMA, PINNED_CALL_LINK_SEMANTICS_BLAKE3,
 };
 use crate::pcc_mem::{
-    VerifyMemPccReceipt, ANCHORED_AVX2_SOURCE_CLOSURE, ANCHORED_AVX512_SOURCE_CLOSURE,
+    ProofMode, VerifyMemPccReceipt, ANCHORED_AVX2_SOURCE_CLOSURE, ANCHORED_AVX512_SOURCE_CLOSURE,
     ANCHORED_SOURCE_CLOSURE, PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3,
+    PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
 };
+use crate::refinement_store::ProofScope;
 use crate::pcc_store_world::{
     render_store_world_pcc_lean_module, StoreWorldExtractionMode, StoreWorldProgram,
     VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN,
@@ -862,16 +864,14 @@ fn is_pinned_store_world_semantics(semantics_blake3: &str) -> bool {
     semantics_blake3 == PINNED_STORE_WORLD_SEMANTICS_BLAKE3
 }
 
-fn is_pinned_mem_semantics(semantics_blake3: &str) -> bool {
-    semantics_blake3 == PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3
-        || [
-            ANCHORED_SOURCE_CLOSURE,
-            ANCHORED_AVX2_SOURCE_CLOSURE,
-            ANCHORED_AVX512_SOURCE_CLOSURE,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|pin| semantics_blake3 == pin)
+fn is_pinned_mem_semantics_for_mode(proof_mode: ProofMode, semantics_blake3: &str) -> bool {
+    match proof_mode {
+        ProofMode::Bounded => semantics_blake3 == PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+        ProofMode::Unbounded => ANCHORED_SOURCE_CLOSURE == Some(semantics_blake3),
+        ProofMode::Avx2Unbounded => ANCHORED_AVX2_SOURCE_CLOSURE == Some(semantics_blake3),
+        ProofMode::Avx512Unbounded => ANCHORED_AVX512_SOURCE_CLOSURE == Some(semantics_blake3),
+        ProofMode::RespIndexAvx512 => semantics_blake3 == PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3,
+    }
 }
 
 struct StrictProvenanceCheck<'a> {
@@ -1579,7 +1579,10 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                 fn_name: &receipt.fn_name,
                 trust_model: &receipt.trust_model,
                 semantics_blake3: &receipt.semantics_blake3,
-                semantics_pinned: is_pinned_mem_semantics(&receipt.semantics_blake3),
+                semantics_pinned: is_pinned_mem_semantics_for_mode(
+                    receipt.proof_mode,
+                    &receipt.semantics_blake3,
+                ),
                 lean_binary_sha256: &receipt.lean_binary_sha256,
                 ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
                     IndRecheckFields {
@@ -1647,7 +1650,10 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                     &receipt.semantics_blake3,
                 ),
                 stack_bound: Some(0),
-                step_bound: if receipt.fuel > 0 {
+                step_bound: if receipt.proof_mode == ProofMode::Bounded
+                    && !matches!(receipt.proof_scope, ProofScope::Unbounded { .. })
+                    && receipt.fuel > 0
+                {
                     Some(receipt.fuel as u64)
                 } else {
                     None
@@ -3995,6 +4001,7 @@ mod tests {
             bounded_lengths: Vec::new(),
             max_unroll: 0,
             fuel: 0,
+            symbolic_step_bound: Some("600 + 10*n".to_string()),
             writable_buf_params: Vec::new(),
             frame_condition_proved: true,
             requires_avx2_popcnt: false,
@@ -4399,5 +4406,186 @@ mod tests {
         )
         .expect_err("forged provenance_verified=true on non-independent report must reject");
         assert_eq!(err_prov.error.code, "E_PCC_INVALID_COVERAGE_REPORT");
+    }
+
+    #[test]
+    fn r16_p1_4_unbounded_mem_receipt_never_publishes_constant_step_bound() {
+        let mut exec = vec![0x90u8; 64];
+        let fn_bytes = [0x48u8, 0x89, 0xF8, 0x48, 0x01, 0xF0, 0xC3, 0x90];
+        exec[16..24].copy_from_slice(&fn_bytes);
+        let elf = make_standard_exec_elf(&exec);
+        let lv = parse_elf64_loader_view(&elf).expect("loader view");
+        let dom_hash = hash_pcc_text_bytes(&fn_bytes);
+
+        let mk_receipt = |mode: ProofMode,
+                          scope: ProofScope,
+                          fuel: usize,
+                          semantics: &str,
+                          symbolic_step_bound: Option<String>| VerifyMemPccReceipt {
+            status: "verified".to_string(),
+            verified: true,
+            schema: if mode.is_unbounded() {
+                PCC_MEM_PROOF_SCHEMA_V3.to_string()
+            } else {
+                PCC_MEM_PROOF_SCHEMA.to_string()
+            },
+            proof_mode: mode,
+            proof_scope: scope,
+            max_admissible_len_str: None,
+            error_code: None,
+            error: None,
+            fn_name: "resp_index_lf_avx512".to_string(),
+            elf_path: "test.so".to_string(),
+            text_section: ".text".to_string(),
+            text_file_offset: 0x1010,
+            text_size_bytes: fn_bytes.len(),
+            text_bytes_hex: bytes_to_hex(&fn_bytes),
+            verified_text_bytes_hex: bytes_to_hex(&fn_bytes),
+            text_blake3: dom_hash.clone(),
+            ssa_blake3: blake3::hash(b"r16:mem:ssa").to_hex().to_string(),
+            semantics_blake3: semantics.to_string(),
+            proof_cache_key: blake3::hash(b"r16:mem:cache").to_hex().to_string(),
+            assurance_tier: "Tier A".to_string(),
+            bounded_lengths: if mode == ProofMode::Bounded {
+                vec![0, 1, 2, 4]
+            } else {
+                Vec::new()
+            },
+            max_unroll: if mode == ProofMode::Bounded { 4 } else { 0 },
+            fuel,
+            symbolic_step_bound,
+            writable_buf_params: Vec::new(),
+            frame_condition_proved: true,
+            requires_avx2_popcnt: mode.requires_avx2_popcnt(),
+            requires_avx512bw: mode.requires_avx512bw(),
+            lean_version: "Lean 4.35.0".to_string(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            libleanshared_sha256: String::new(),
+            libinit_shared_sha256: String::new(),
+            nix_store_anchored: true,
+            source_closure_anchored: true,
+            olean_manifest_pinned: true,
+            olean_module_blake3: std::collections::BTreeMap::new(),
+            lean_ms: 42,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            standard_axioms_count: 2,
+            consumer_native_axioms_count: 0,
+            library_native_axioms_count: 0,
+            total_axioms_count: 2,
+            audit_nonce: "deadbeef".to_string(),
+            stmt_blake3: blake3::hash(b"r16:mem:stmt").to_hex().to_string(),
+            olean_cache_mode: "authenticated".to_string(),
+            independent_kernel_recheck: Some(crate::pcc_mem::IndependentKernelRecheckReport {
+                nanoda_passed: true,
+                nanoda_ms: 50,
+                nanoda_declarations_checked: 2000,
+                nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: 70,
+                leanexport_ms: 20,
+                exported_bytes: 32768,
+                export_blake3: blake3::hash(b"r16:mem:export").to_hex().to_string(),
+                export_format_version: "3.1.0".to_string(),
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+            }),
+            tcb_disclosure: crate::pcc_elf::build_mem_tcb_disclosure(
+                "Lean 4.35.0",
+                PINNED_LEAN_435_BINARY_SHA256,
+                "",
+                "",
+                true,
+                true,
+                true,
+                false,
+                mode.is_unbounded(),
+                mode == ProofMode::Avx2Unbounded,
+                mode.requires_avx512bw(),
+                true,
+            ),
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+        };
+
+        // (a) Unbounded VerifyMemPccReceipt (even an older on-disk JSON carrying `fuel: 2048`)
+        //     MUST yield `VerifiedFunctionRecord.step_bound == None`!
+        let unbounded_legacy_fuel = mk_receipt(
+            ProofMode::RespIndexAvx512,
+            ProofScope::Unbounded {
+                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+            },
+            2048,
+            PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3,
+            Some("600 + 10*n".to_string()),
+        );
+        let rec_unbounded = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&unbounded_legacy_fuel).unwrap(),
+            true,
+        )
+        .expect("unbounded VerifyMemPccReceipt must ingest cleanly");
+        assert_eq!(
+            rec_unbounded.step_bound, None,
+            "unbounded memory receipt with legacy fuel: 2048 MUST publish step_bound == None"
+        );
+
+        // Even a mismatched Bounded mode claiming ProofScope::Unbounded with fuel: 2048 -> None!
+        let bounded_mode_unbounded_scope = mk_receipt(
+            ProofMode::Bounded,
+            ProofScope::Unbounded {
+                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+            },
+            2048,
+            PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+            None,
+        );
+        let rec_scope_unb = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&bounded_mode_unbounded_scope).unwrap(),
+            false,
+        )
+        .expect("bounded-mode/unbounded-scope non-strict ingestion");
+        assert_eq!(rec_scope_unb.step_bound, None);
+
+        // (b) Bounded VerifyMemPccReceipt with `fuel: 1024` yields `step_bound == Some(1024)`.
+        let bounded_receipt = mk_receipt(
+            ProofMode::Bounded,
+            ProofScope::Bounded {
+                lengths: vec![0, 1, 2, 4],
+            },
+            1024,
+            PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+            None,
+        );
+        let rec_bounded = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&bounded_receipt).unwrap(),
+            true,
+        )
+        .expect("bounded VerifyMemPccReceipt with pinned bounded semantics must ingest cleanly");
+        assert_eq!(rec_bounded.step_bound, Some(1024));
+
+        // (c) Cross-mode semantics pin substitution (bounded pin on Unbounded receipt) MUST fail closed!
+        let cross_mode = mk_receipt(
+            ProofMode::Unbounded,
+            ProofScope::Unbounded {
+                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+            },
+            0,
+            PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+            Some("32 + 64*n".to_string()),
+        );
+        let err_cross = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&cross_mode).unwrap(),
+            true,
+        )
+        .expect_err("cross-mode semantics pin substitution must fail closed in strict mode");
+        assert_eq!(err_cross.code, "E_PCC_UNPINNED_SEMANTICS_RECEIPT");
     }
 }

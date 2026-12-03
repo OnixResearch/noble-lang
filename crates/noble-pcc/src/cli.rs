@@ -277,6 +277,45 @@ pub fn parse_resolve_and_check_call_args(
 ///
 /// Returns `true` if `args[1]` matched a PCC subcommand (and was executed), or `false` if
 /// `args[1]` is not a `noble-pcc` subcommand.
+/// Strictly parse `verify-elf-pcc` arguments, including `--cold-verify` / `--no-olean-cache`
+/// (R16 P2 hygiene so scalar verification supports clean cold builds from pinned `src_snapshot/`).
+pub fn parse_verify_elf_pcc_args(rest: &[String]) -> Result<VerifyElfPccArgs, PccElfError> {
+    let elf_path = PathBuf::from(cli_arg_val_checked(rest, "--elf")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "verify-elf-pcc requires --elf <PATH> --expected-ssa <PATH> --fn <FN_NAME> [--proof-dir <DIR>] [--lean-bin <PATH>] [--cold-verify]",
+        )
+    })?);
+    let expected_ssa_path =
+        PathBuf::from(cli_arg_val_checked(rest, "--expected-ssa")?.ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_MISSING_EXPECTED_SSA",
+                "verify-elf-pcc requires non-empty --expected-ssa <PATH>",
+            )
+        })?);
+    let fn_name = cli_arg_val_checked(rest, "--fn")?.ok_or_else(|| {
+        PccElfError::new("E_USAGE", "verify-elf-pcc requires --fn <FN_NAME>")
+    })?;
+    let proof_dir = PathBuf::from(
+        cli_arg_val_checked(rest, "--proof-dir")?.unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+    );
+    let lean_bin = PathBuf::from(
+        cli_arg_val_checked(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+    );
+    let cold_verify =
+        cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
+    let trust = parse_lean_trust_options(rest)?;
+    Ok(VerifyElfPccArgs {
+        elf_path,
+        expected_ssa_path,
+        fn_name,
+        proof_dir,
+        lean_bin,
+        cold_verify,
+        trust,
+    })
+}
+
 /// Strictly parse `verify-leaf-pcc` arguments using `cli_arg_val_checked` on every value-taking
 /// flag so trailing valueless flags (e.g. `--symbol foo --vaddr`) or duplicate singleton flags
 /// ALWAYS fail closed with `E_USAGE` instead of silently selecting an alternate extraction policy
@@ -692,6 +731,8 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
                 cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
             );
             let out_elf_path = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
+            let cold_verify =
+                cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
             let trust = match parse_lean_trust_options(rest) {
                 Ok(t) => t,
                 Err(err) => {
@@ -709,6 +750,7 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
                 proof_dir,
                 lean_bin,
                 out_elf_path,
+                cold_verify,
                 trust,
             };
             match run_prove_elf_btv(&pargs) {
@@ -738,60 +780,22 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             true
         }
         "verify-elf-pcc" => {
-            let elf_path = match cli_arg_val(rest, "--elf") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-elf-pcc requires --elf <PATH> --expected-ssa <PATH> --fn <FN_NAME> [--proof-dir <DIR>] [--lean-bin <PATH>]"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let expected_ssa_path = match cli_arg_val(rest, "--expected-ssa") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","verified":false,"error_code":"E_PCC_MISSING_EXPECTED_SSA","error":"verify-elf-pcc requires non-empty --expected-ssa <PATH>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let fn_name = match cli_arg_val(rest, "--fn") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-elf-pcc requires --fn <FN_NAME>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let proof_dir = PathBuf::from(
-                cli_arg_val(rest, "--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
-            );
-            let lean_bin = PathBuf::from(
-                cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
-            );
-            let trust = match parse_lean_trust_options(rest) {
-                Ok(t) => t,
+            let vargs = match parse_verify_elf_pcc_args(rest) {
+                Ok(a) => a,
                 Err(err) => {
+                    let status = if err.code == "E_USAGE" {
+                        "error"
+                    } else {
+                        "rejected"
+                    };
                     println!(
                         "{}",
-                        serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
+                        serde_json::json!({"status":status,"verified":false,"error_code":err.code,"error":err.message})
                     );
                     std::process::exit(2);
                 }
             };
-            let vargs = VerifyElfPccArgs {
-                elf_path,
-                expected_ssa_path,
-                fn_name: fn_name.clone(),
-                proof_dir,
-                lean_bin,
-                trust,
-            };
+            let fn_name = vargs.fn_name.clone();
             match run_verify_elf_pcc(&vargs) {
                 Ok(receipt) => {
                     println!(
@@ -1718,5 +1722,37 @@ mod tests {
             ok_sym.target,
             LeafElfTarget::Symbol("fnv1a_hash_u8".to_string())
         );
+    }
+
+    #[test]
+    fn r16_p2_verify_elf_pcc_parses_cold_verify_flag() {
+        let base = [
+            "--elf",
+            "/tmp/sum_ab.so",
+            "--expected-ssa",
+            "/tmp/sum_ab.nssa",
+            "--fn",
+            "sum_ab",
+        ];
+
+        // Default: cold_verify == false
+        let parsed_default =
+            parse_verify_elf_pcc_args(&to_args(&base)).expect("default verify-elf-pcc must parse");
+        assert!(!parsed_default.cold_verify);
+        assert_eq!(parsed_default.fn_name, "sum_ab");
+
+        // Explicit --cold-verify -> cold_verify == true
+        let mut with_cold = base.to_vec();
+        with_cold.push("--cold-verify");
+        let parsed_cold = parse_verify_elf_pcc_args(&to_args(&with_cold))
+            .expect("--cold-verify on verify-elf-pcc must parse");
+        assert!(parsed_cold.cold_verify);
+
+        // Alias --no-olean-cache -> cold_verify == true
+        let mut with_no_cache = base.to_vec();
+        with_no_cache.push("--no-olean-cache");
+        let parsed_no_cache = parse_verify_elf_pcc_args(&to_args(&with_no_cache))
+            .expect("--no-olean-cache on verify-elf-pcc must parse");
+        assert!(parsed_no_cache.cold_verify);
     }
 }
