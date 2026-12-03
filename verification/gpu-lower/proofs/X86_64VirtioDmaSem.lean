@@ -5559,4 +5559,1814 @@ theorem neg_forbidden_read_and_discard_refuted :
   exact ⟨hUniv, hConcrete,
     ⟨forbiddenReadAndDiscardProc 0x50000#64, hConcrete.1, hConcrete.2.1, hConcrete.2.2.2⟩⟩
 
+/-! ## 9. Real Instruction-Derived x86_64 Memory-Access Trace & Verified Binary Instantiation (`P1-5`)
+
+Eliminates self-reported Tier-3 logs by deriving `List IssuedAccess` directly from decoded
+`X86_64MemSem.X86MemInstr` instructions during actual x86_64 machine-byte execution:
+1. `instrIssuedAccesses` exhaustively maps every `X86MemInstr` load/store/read-modify-write
+   instruction to its exact `(kind, evalMemAddr st ea, width)` accesses.
+2. `stepX86MemLogged`, `execX86MemLogged`, and `execX86MemAbiLogged` instrument `X86_64MemSem`
+   execution with instruction-derived traces, with proved soundness & completeness
+   (`execX86MemLogged_iff_execX86Mem`, `stepX86MemLogged_read_logged`,
+   `stepX86MemLogged_write_logged`, `stepX86MemLogged_mem_change_logged`).
+3. `VerifiedX86PktProcessor3Tier` binds Tier-3 isolation to actual x86_64 machine bytes
+   executed via `execX86MemAbiLogged`, instantiated constructively on the verbatim 47-byte
+   `fnv1a_hash_u8` x86_64 binary (`fnv1aX86PktProcessor3Tier`) and composed end-to-end in
+   `virtio_rx_full_cycle_x86_3tier_device_mem_isolated`.
+4. `neg_x86_forbidden_load_and_discard_refuted` refutes a real 6-byte x86_64 binary
+   (`movzbl (%rdx), %eax; xorl %eax, %eax; retq`) that satisfies Tier 1 & Tier 2 yet forcibly
+   emits `IssuedAccess.read 0x50000 1` under `execX86MemAbiLogged` / `execX86MemLogged`. -/
+
+/-! ### 9.1 Instruction-Level Memory-Access Trace Semantics over `X86_64MemSem` -/
+
+/-- Convenience constructor for a read `IssuedAccess`. -/
+@[simp] def IssuedAccess.read (addr : BitVec 64) (width : Nat) : IssuedAccess :=
+  ⟨.read, addr, width⟩
+
+/-- Convenience constructor for a write `IssuedAccess`. -/
+@[simp] def IssuedAccess.write (addr : BitVec 64) (width : Nat) : IssuedAccess :=
+  ⟨.write, addr, width⟩
+
+/-- Byte width of an `X86_64MemSem.OpSize` memory operand. -/
+@[simp] def opSizeBytes : OpSize → Nat
+  | .w32 => 4
+  | .w64 => 8
+
+/-- x86_64 execution state `(pc, memState)` for single-step and multi-step logged transitions. -/
+abbrev X86MemExecState := Nat × MemState
+
+/-- Exact memory accesses issued by a single decoded `X86_64MemSem.X86MemInstr` in state `st`.
+Every load emits `IssuedAccess.read (evalMemAddr st ea) w`, every store emits
+`IssuedAccess.write (evalMemAddr st ea) w`, every read-modify-write emits both in architectural
+order, and every non-memory instruction emits `[]`. -/
+@[simp] def instrIssuedAccesses (st : MemState) : X86MemInstr → List IssuedAccess
+  -- Memory loads
+  | .load sz _ ea        => [IssuedAccess.read (evalMemAddr st ea) (opSizeBytes sz)]
+  | .load16 _ ea         => [IssuedAccess.read (evalMemAddr st ea) 2]
+  | .load8 _ ea          => [IssuedAccess.read (evalMemAddr st ea) 1]
+  | .loadZx8 _ ea        => [IssuedAccess.read (evalMemAddr st ea) 1]
+  | .loadZx16 _ ea       => [IssuedAccess.read (evalMemAddr st ea) 2]
+  | .loadSx8 _ _ ea      => [IssuedAccess.read (evalMemAddr st ea) 1]
+  | .loadSx16 _ _ ea     => [IssuedAccess.read (evalMemAddr st ea) 2]
+  | .loadSxd _ ea        => [IssuedAccess.read (evalMemAddr st ea) 4]
+  -- Memory stores
+  | .store sz ea _       => [IssuedAccess.write (evalMemAddr st ea) (opSizeBytes sz)]
+  | .store16 ea _        => [IssuedAccess.write (evalMemAddr st ea) 2]
+  | .store8 ea _         => [IssuedAccess.write (evalMemAddr st ea) 1]
+  | .storeImm sz ea _    => [IssuedAccess.write (evalMemAddr st ea) (opSizeBytes sz)]
+  | .store16Imm ea _     => [IssuedAccess.write (evalMemAddr st ea) 2]
+  | .store8Imm ea _      => [IssuedAccess.write (evalMemAddr st ea) 1]
+  -- Memory-operand ALU / Test / Inc / Dec / Neg / Not / Imul / Cmov / Setcc
+  | .aluRM sz _ _ ea     => [IssuedAccess.read (evalMemAddr st ea) (opSizeBytes sz)]
+  | .aluMR sz op ea _    =>
+      let a := evalMemAddr st ea; let w := opSizeBytes sz
+      match op with
+      | .cmp => [IssuedAccess.read a w]
+      | _    => [IssuedAccess.read a w, IssuedAccess.write a w]
+  | .aluMI sz op ea _    =>
+      let a := evalMemAddr st ea; let w := opSizeBytes sz
+      match op with
+      | .cmp => [IssuedAccess.read a w]
+      | _    => [IssuedAccess.read a w, IssuedAccess.write a w]
+  | .alu8RM _ _ ea       => [IssuedAccess.read (evalMemAddr st ea) 1]
+  | .alu8MR op ea _      =>
+      let a := evalMemAddr st ea
+      match op with
+      | .cmp => [IssuedAccess.read a 1]
+      | _    => [IssuedAccess.read a 1, IssuedAccess.write a 1]
+  | .alu8MI op ea _      =>
+      let a := evalMemAddr st ea
+      match op with
+      | .cmp => [IssuedAccess.read a 1]
+      | _    => [IssuedAccess.read a 1, IssuedAccess.write a 1]
+  | .testMR sz ea _      => [IssuedAccess.read (evalMemAddr st ea) (opSizeBytes sz)]
+  | .testMI sz ea _      => [IssuedAccess.read (evalMemAddr st ea) (opSizeBytes sz)]
+  | .test8MR ea _        => [IssuedAccess.read (evalMemAddr st ea) 1]
+  | .test8MI ea _        => [IssuedAccess.read (evalMemAddr st ea) 1]
+  | .incM sz ea          => let a := evalMemAddr st ea; let w := opSizeBytes sz; [IssuedAccess.read a w, IssuedAccess.write a w]
+  | .decM sz ea          => let a := evalMemAddr st ea; let w := opSizeBytes sz; [IssuedAccess.read a w, IssuedAccess.write a w]
+  | .inc8M ea            => let a := evalMemAddr st ea; [IssuedAccess.read a 1, IssuedAccess.write a 1]
+  | .dec8M ea            => let a := evalMemAddr st ea; [IssuedAccess.read a 1, IssuedAccess.write a 1]
+  | .negM sz ea          => let a := evalMemAddr st ea; let w := opSizeBytes sz; [IssuedAccess.read a w, IssuedAccess.write a w]
+  | .neg8M ea            => let a := evalMemAddr st ea; [IssuedAccess.read a 1, IssuedAccess.write a 1]
+  | .notM sz ea          => let a := evalMemAddr st ea; let w := opSizeBytes sz; [IssuedAccess.read a w, IssuedAccess.write a w]
+  | .not8M ea            => let a := evalMemAddr st ea; [IssuedAccess.read a 1, IssuedAccess.write a 1]
+  | .imul2M sz _ ea      => [IssuedAccess.read (evalMemAddr st ea) (opSizeBytes sz)]
+  | .imul3M sz _ ea _    => [IssuedAccess.read (evalMemAddr st ea) (opSizeBytes sz)]
+  | .cmovM sz _ _ ea     => [IssuedAccess.read (evalMemAddr st ea) (opSizeBytes sz)]
+  | .setccM _ ea         => [IssuedAccess.write (evalMemAddr st ea) 1]
+  -- Non-memory instructions (register-only, control flow, abstract stack list)
+  | .movRR _ _ _ | .movImm _ _ _ | .mov8RR _ _ | .mov8Imm _ _
+  | .movzx8 _ _ | .movzx16 _ _ | .movsx8 _ _ _ | .movsx16 _ _ _ | .movsxd _ _
+  | .lea _ _ _
+  | .aluRR _ _ _ _ | .aluRI _ _ _ _ | .alu8RR _ _ _ | .alu8RI _ _ _
+  | .testRR _ _ _ | .testRI _ _ _ | .test8RR _ _ | .test8RI _ _
+  | .imul2 _ _ _ | .imul3 _ _ _ _
+  | .neg _ _ | .neg8 _ | .not _ _ | .not8 _
+  | .inc _ _ | .dec _ _ | .inc8 _ | .dec8 _
+  | .shift _ _ _ _ | .cmov _ _ _ _ | .setcc _ _
+  | .jcc _ _ | .jmp _ | .push _ | .pop _ | .nop | .ret => []
+
+/-- Target `(addr, width)` if `ins` performs a memory read in state `st`. -/
+@[simp] def instrReadAccess (st : MemState) : X86MemInstr → Option (BitVec 64 × Nat)
+  | .load sz _ ea     => some (evalMemAddr st ea, opSizeBytes sz)
+  | .load16 _ ea      => some (evalMemAddr st ea, 2)
+  | .load8 _ ea       => some (evalMemAddr st ea, 1)
+  | .loadZx8 _ ea     => some (evalMemAddr st ea, 1)
+  | .loadZx16 _ ea    => some (evalMemAddr st ea, 2)
+  | .loadSx8 _ _ ea   => some (evalMemAddr st ea, 1)
+  | .loadSx16 _ _ ea  => some (evalMemAddr st ea, 2)
+  | .loadSxd _ ea     => some (evalMemAddr st ea, 4)
+  | .aluRM sz _ _ ea  => some (evalMemAddr st ea, opSizeBytes sz)
+  | .aluMR sz _ ea _  => some (evalMemAddr st ea, opSizeBytes sz)
+  | .aluMI sz _ ea _  => some (evalMemAddr st ea, opSizeBytes sz)
+  | .alu8RM _ _ ea    => some (evalMemAddr st ea, 1)
+  | .alu8MR _ ea _    => some (evalMemAddr st ea, 1)
+  | .alu8MI _ ea _    => some (evalMemAddr st ea, 1)
+  | .testMR sz ea _   => some (evalMemAddr st ea, opSizeBytes sz)
+  | .testMI sz ea _   => some (evalMemAddr st ea, opSizeBytes sz)
+  | .test8MR ea _     => some (evalMemAddr st ea, 1)
+  | .test8MI ea _     => some (evalMemAddr st ea, 1)
+  | .incM sz ea       => some (evalMemAddr st ea, opSizeBytes sz)
+  | .decM sz ea       => some (evalMemAddr st ea, opSizeBytes sz)
+  | .inc8M ea         => some (evalMemAddr st ea, 1)
+  | .dec8M ea         => some (evalMemAddr st ea, 1)
+  | .negM sz ea       => some (evalMemAddr st ea, opSizeBytes sz)
+  | .neg8M ea         => some (evalMemAddr st ea, 1)
+  | .notM sz ea       => some (evalMemAddr st ea, opSizeBytes sz)
+  | .not8M ea         => some (evalMemAddr st ea, 1)
+  | .imul2M sz _ ea   => some (evalMemAddr st ea, opSizeBytes sz)
+  | .imul3M sz _ ea _ => some (evalMemAddr st ea, opSizeBytes sz)
+  | .cmovM sz _ _ ea  => some (evalMemAddr st ea, opSizeBytes sz)
+  | _                 => none
+
+/-- Target `(addr, width)` if `ins` performs a memory write in state `st`. -/
+@[simp] def instrWriteAccess (st : MemState) : X86MemInstr → Option (BitVec 64 × Nat)
+  | .store sz ea _    => some (evalMemAddr st ea, opSizeBytes sz)
+  | .store16 ea _     => some (evalMemAddr st ea, 2)
+  | .store8 ea _      => some (evalMemAddr st ea, 1)
+  | .storeImm sz ea _ => some (evalMemAddr st ea, opSizeBytes sz)
+  | .store16Imm ea _  => some (evalMemAddr st ea, 2)
+  | .store8Imm ea _   => some (evalMemAddr st ea, 1)
+  | .aluMR sz op ea _ => match op with | .cmp => none | _ => some (evalMemAddr st ea, opSizeBytes sz)
+  | .aluMI sz op ea _ => match op with | .cmp => none | _ => some (evalMemAddr st ea, opSizeBytes sz)
+  | .alu8MR op ea _   => match op with | .cmp => none | _ => some (evalMemAddr st ea, 1)
+  | .alu8MI op ea _   => match op with | .cmp => none | _ => some (evalMemAddr st ea, 1)
+  | .incM sz ea       => some (evalMemAddr st ea, opSizeBytes sz)
+  | .decM sz ea       => some (evalMemAddr st ea, opSizeBytes sz)
+  | .inc8M ea         => some (evalMemAddr st ea, 1)
+  | .dec8M ea         => some (evalMemAddr st ea, 1)
+  | .negM sz ea       => some (evalMemAddr st ea, opSizeBytes sz)
+  | .neg8M ea         => some (evalMemAddr st ea, 1)
+  | .notM sz ea       => some (evalMemAddr st ea, opSizeBytes sz)
+  | .not8M ea         => some (evalMemAddr st ea, 1)
+  | .setccM _ ea      => some (evalMemAddr st ea, 1)
+  | _                 => none
+
+/-- Single-step logged transition on a decoded `X86_64MemSem` program. -/
+def stepDecodedX86MemLogged (prog : List DecodedMemInstr)
+    (s1 s2 : X86MemExecState) (acc : List IssuedAccess) : Prop :=
+  ∃ di : DecodedMemInstr,
+    findInstr prog s1.1 = some di ∧
+    match di.instr with
+    | .ret => False
+    | .jmp target => s2.1 = target ∧ s2.2 = s1.2 ∧ acc = []
+    | .jcc cc target =>
+        ∃ b : Bool, evalCond cc s1.2.flags = some b ∧
+          s2.1 = (if b then target else di.nextPc) ∧ s2.2 = s1.2 ∧ acc = []
+    | ins =>
+        execMemInstr s1.2 ins = some s2.2 ∧
+        s2.1 = di.nextPc ∧
+        acc = instrIssuedAccesses s1.2 ins
+
+/-- Single-step logged transition directly over raw x86_64 machine bytes `code`. -/
+def stepX86MemLogged (code : List UInt8)
+    (s1 s2 : X86MemExecState) (acc : List IssuedAccess) : Prop :=
+  ∃ prog : List DecodedMemInstr,
+    decodeProgram code = some prog ∧
+    stepDecodedX86MemLogged prog s1 s2 acc
+
+/-- Reflexive-transitive `n`-step logged execution relation over raw x86_64 machine bytes `code`. -/
+inductive execX86MemLogged (code : List UInt8) :
+    Nat → X86MemExecState → X86MemExecState → List IssuedAccess → Prop where
+  | refl (s : X86MemExecState) :
+      execX86MemLogged code 0 s s []
+  | step {n : Nat} {s1 s2 s3 : X86MemExecState} {a1 a2 : List IssuedAccess}
+      (hStep : stepX86MemLogged code s1 s2 a1)
+      (hRest : execX86MemLogged code n s2 s3 a2) :
+      execX86MemLogged code (n + 1) s1 s3 (a1 ++ a2)
+
+/-- Fuel-bounded instrumented execution loop mirroring `X86_64MemSem.execMemLoop` identically,
+recording the exact instruction-derived `List IssuedAccess` along every step. -/
+@[simp] def execMemLoopLogged (fuel : Nat) (prog : List DecodedMemInstr) (pc : Nat)
+    (retAddr : BitVec 64) (st : MemState) : Option (MemAbiPostState × List IssuedAccess) :=
+  match fuel with
+  | 0 => none
+  | f + 1 =>
+      match findInstr prog pc with
+      | none => none
+      | some di =>
+          match di.instr with
+          | .ret =>
+              match st.rspDirty, st.stack, st.stackAlloc with
+              | false, [], 0 =>
+                  let post : MemAbiPostState := {
+                    rax   := st.rax
+                    rbx   := st.rbx
+                    rbp   := st.rbp
+                    r12   := st.r12
+                    r13   := st.r13
+                    r14   := st.r14
+                    r15   := st.r15
+                    rsp   := st.rsp + 8#64
+                    retPc := retAddr
+                    flags := st.flags
+                    mem   := st.mem
+                  }
+                  cond st.fault none (some (post, []))
+              | _, _, _ => none
+          | .jmp target => execMemLoopLogged f prog target retAddr st
+          | .jcc cc target =>
+              match evalCond cc st.flags with
+              | none => none
+              | some b =>
+                  cond b
+                    (execMemLoopLogged f prog target retAddr st)
+                    (execMemLoopLogged f prog di.nextPc retAddr st)
+          | other =>
+              match execMemInstr st other with
+              | none => none
+              | some st' =>
+                  match execMemLoopLogged f prog di.nextPc retAddr st' with
+                  | none => none
+                  | some (post, restAcc) => some (post, instrIssuedAccesses st other ++ restAcc)
+
+/-- Top-level instrumented System V AMD64 execution semantics over raw x86_64 machine bytes `code`. -/
+@[simp] def execX86MemAbiLogged (code : List UInt8) (writable : List MemRange) (fuel : Nat)
+    (init : MemAbiInitState) : Option (MemAbiPostState × List IssuedAccess) :=
+  match decodeProgram code with
+  | none => none
+  | some prog => execMemLoopLogged fuel prog 0 init.retAddr (initMemStateFromAbi writable init)
+
+/-! ### 9.2 Trace Soundness & Completeness Meta-Theorems -/
+
+theorem execMemLoopLogged_fst_eq_execMemLoop (fuel : Nat) (prog : List DecodedMemInstr)
+    (pc : Nat) (retAddr : BitVec 64) (st : MemState) :
+    (execMemLoopLogged fuel prog pc retAddr st).map Prod.fst =
+      execMemLoop fuel prog pc retAddr st := by
+  induction fuel generalizing pc st with
+  | zero => rfl
+  | succ f ih =>
+      simp only [execMemLoopLogged, execMemLoop]
+      cases hf : findInstr prog pc with
+      | none => rfl
+      | some di =>
+          dsimp only
+          cases di.instr with
+          | ret =>
+              dsimp only
+              cases st.rspDirty <;> cases st.stack <;> cases st.stackAlloc <;> cases st.fault <;> rfl
+          | jmp tgt => exact ih tgt st
+          | jcc cc tgt =>
+              dsimp only
+              cases hc : evalCond cc st.flags with
+              | none => rfl
+              | some b => cases b <;> exact ih _ st
+          | _ =>
+              dsimp only
+              cases hs : execMemInstr st _ with
+              | none => rfl
+              | some st' =>
+                  dsimp only
+                  have hrec := ih di.nextPc st'
+                  cases hl : execMemLoopLogged f prog di.nextPc retAddr st' with
+                  | none => rw [hl] at hrec; simpa using hrec
+                  | some p => rw [hl] at hrec; simpa using hrec
+
+theorem execX86MemAbiLogged_fst_eq_execX86MemAbi
+    (code : List UInt8) (writable : List MemRange) (fuel : Nat) (init : MemAbiInitState) :
+    (execX86MemAbiLogged code writable fuel init).map Prod.fst =
+      execX86MemAbi code writable fuel init := by
+  simp only [execX86MemAbiLogged, execX86MemAbi, execDecodedMemAbi]
+  cases decodeProgram code with
+  | none => rfl
+  | some prog => exact execMemLoopLogged_fst_eq_execMemLoop fuel prog 0 init.retAddr _
+
+/-- **Trace Soundness & Equivalence (`execX86MemLogged_iff_execX86Mem`)**:
+`execX86MemAbi` succeeds with `post` if and only if `execX86MemAbiLogged` succeeds with `(post, acc)`
+for some instruction-derived access trace `acc`. -/
+theorem execX86MemLogged_iff_execX86Mem
+    (code : List UInt8) (writable : List MemRange) (fuel : Nat)
+    (init : MemAbiInitState) (post : MemAbiPostState) :
+    execX86MemAbi code writable fuel init = some post ↔
+      ∃ acc : List IssuedAccess,
+        execX86MemAbiLogged code writable fuel init = some (post, acc) := by
+  have h := execX86MemAbiLogged_fst_eq_execX86MemAbi code writable fuel init
+  constructor
+  · intro hExec
+    rw [hExec] at h
+    cases hl : execX86MemAbiLogged code writable fuel init with
+    | none => rw [hl] at h; cases h
+    | some p =>
+        rw [hl] at h
+        simp only [Option.map_some, Option.some.injEq] at h
+        rcases p with ⟨post', acc⟩
+        simp only at h
+        subst h
+        exact ⟨acc, rfl⟩
+  · rintro ⟨acc, hLog⟩
+    rw [hLog] at h
+    simpa using h.symm
+
+/-- Bridge from `execMemLoopLogged` to the relational `execX86MemLogged` multi-step trace. -/
+theorem execMemLoopLogged_to_execX86MemLogged
+    {code : List UInt8} {prog : List DecodedMemInstr}
+    (hDec : decodeProgram code = some prog)
+    {fuel pc : Nat} {retAddr : BitVec 64} {st : MemState}
+    {post : MemAbiPostState} {acc : List IssuedAccess}
+    (hRun : execMemLoopLogged fuel prog pc retAddr st = some (post, acc)) :
+    ∃ (n : Nat) (sRet : X86MemExecState) (diRet : DecodedMemInstr),
+      n < fuel ∧
+      execX86MemLogged code n (pc, st) sRet acc ∧
+      findInstr prog sRet.1 = some diRet ∧
+      diRet.instr = .ret ∧
+      sRet.2.mem = post.mem ∧
+      sRet.2.rax = post.rax := by
+  induction fuel generalizing pc st acc with
+  | zero => simp [execMemLoopLogged] at hRun
+  | succ f ih =>
+      simp only [execMemLoopLogged] at hRun
+      cases hf : findInstr prog pc with
+      | none => rw [hf] at hRun; cases hRun
+      | some di =>
+          rw [hf] at hRun
+          dsimp only at hRun
+          cases hins : di.instr with
+          | ret =>
+              rw [hins] at hRun
+              dsimp only at hRun
+              cases hr : st.rspDirty <;> cases hs : st.stack <;> cases ha : st.stackAlloc <;>
+                cases hfl : st.fault <;>
+                simp only [hr, hs, ha, hfl, Bool.cond_true, Bool.cond_false] at hRun <;>
+                try (cases hRun; done)
+              injection hRun with hpair
+              injection hpair with hpost hacc
+              subst hpost; subst hacc
+              exact ⟨0, (pc, st), di, Nat.zero_lt_succ f,
+                execX86MemLogged.refl (pc, st), hf, hins, rfl, rfl⟩
+          | jmp tgt =>
+              rw [hins] at hRun
+              dsimp only at hRun
+              rcases ih hRun with ⟨n, sRet, diRet, hn, hExec, hfi, hret, hmem, hrax⟩
+              have hStep : stepX86MemLogged code (pc, st) (tgt, st) [] :=
+                ⟨prog, hDec, di, hf, by rw [hins]; exact ⟨rfl, rfl, rfl⟩⟩
+              exact ⟨n + 1, sRet, diRet, Nat.succ_lt_succ hn,
+                execX86MemLogged.step hStep hExec, hfi, hret, hmem, hrax⟩
+          | jcc cc tgt =>
+              rw [hins] at hRun
+              dsimp only at hRun
+              cases hc : evalCond cc st.flags with
+              | none => rw [hc] at hRun; cases hRun
+              | some b =>
+                  rw [hc] at hRun
+                  cases b
+                  · simp only [Bool.cond_false] at hRun
+                    rcases ih hRun with ⟨n, sRet, diRet, hn, hExec, hfi, hret, hmem, hrax⟩
+                    have hStep : stepX86MemLogged code (pc, st) (di.nextPc, st) [] :=
+                      ⟨prog, hDec, di, hf, by rw [hins]; exact ⟨false, hc, rfl, rfl, rfl⟩⟩
+                    exact ⟨n + 1, sRet, diRet, Nat.succ_lt_succ hn,
+                      execX86MemLogged.step hStep hExec, hfi, hret, hmem, hrax⟩
+                  · simp only [Bool.cond_true] at hRun
+                    rcases ih hRun with ⟨n, sRet, diRet, hn, hExec, hfi, hret, hmem, hrax⟩
+                    have hStep : stepX86MemLogged code (pc, st) (tgt, st) [] :=
+                      ⟨prog, hDec, di, hf, by rw [hins]; exact ⟨true, hc, rfl, rfl, rfl⟩⟩
+                    exact ⟨n + 1, sRet, diRet, Nat.succ_lt_succ hn,
+                      execX86MemLogged.step hStep hExec, hfi, hret, hmem, hrax⟩
+          | _ =>
+              simp only [hins] at hRun
+              cases hst' : execMemInstr st _ with
+              | none => rw [hst'] at hRun; cases hRun
+              | some st' =>
+                  rw [hst'] at hRun
+                  dsimp only at hRun
+                  cases hrec : execMemLoopLogged f prog di.nextPc retAddr st' with
+                  | none => rw [hrec] at hRun; cases hRun
+                  | some p =>
+                      rcases p with ⟨post', restAcc⟩
+                      rw [hrec] at hRun
+                      dsimp only at hRun
+                      injection hRun with hpair
+                      injection hpair with hpost hacc
+                      subst hpost; subst hacc
+                      rcases ih hrec with ⟨n, sRet, diRet, hn, hExec, hfi, hret, hmem, hrax⟩
+                      have hStep : stepX86MemLogged code (pc, st) (di.nextPc, st')
+                          (instrIssuedAccesses st di.instr) :=
+                        ⟨prog, hDec, di, hf, by rw [hins]; exact ⟨hst', rfl, rfl⟩⟩
+                      exact ⟨n + 1, sRet, diRet, Nat.succ_lt_succ hn,
+                        execX86MemLogged.step (by rw [← hins]; exact hStep) hExec,
+                        hfi, hret, hmem, hrax⟩
+
+theorem execX86MemAbiLogged_to_execX86MemLogged
+    {code : List UInt8} {writable : List MemRange} {fuel : Nat}
+    {init : MemAbiInitState} {post : MemAbiPostState} {acc : List IssuedAccess}
+    (hRun : execX86MemAbiLogged code writable fuel init = some (post, acc)) :
+    ∃ (n : Nat) (sRet : X86MemExecState),
+      n < fuel ∧
+      execX86MemLogged code n (0, initMemStateFromAbi writable init) sRet acc ∧
+      sRet.2.mem = post.mem ∧
+      sRet.2.rax = post.rax := by
+  simp only [execX86MemAbiLogged] at hRun
+  cases hDec : decodeProgram code with
+  | none => rw [hDec] at hRun; cases hRun
+  | some prog =>
+      rw [hDec] at hRun
+      rcases execMemLoopLogged_to_execX86MemLogged hDec hRun with
+        ⟨n, sRet, _, hn, hExec, _, _, hmem, hrax⟩
+      exact ⟨n, sRet, hn, hExec, hmem, hrax⟩
+
+private theorem instrReadAccess_mem_instrIssuedAccesses (st : MemState) (ins : X86MemInstr)
+    {addr : BitVec 64} {w : Nat} (h : instrReadAccess st ins = some (addr, w)) :
+    IssuedAccess.read addr w ∈ instrIssuedAccesses st ins := by
+  cases ins with
+  | aluMR _ op _ _ | aluMI _ op _ _ | alu8MR op _ _ | alu8MI op _ _ =>
+      cases op <;> simp only [instrReadAccess, Option.some.injEq, Prod.mk.injEq] at h <;>
+        rcases h with ⟨rfl, rfl⟩ <;> simp [instrIssuedAccesses]
+  | _ =>
+      simp only [instrReadAccess] at h
+      first
+      | (cases h; done)
+      | (injection h with hp; injection hp with ha hw; subst ha; subst hw;
+         simp [instrIssuedAccesses])
+
+private theorem instrWriteAccess_mem_instrIssuedAccesses (st : MemState) (ins : X86MemInstr)
+    {addr : BitVec 64} {w : Nat} (h : instrWriteAccess st ins = some (addr, w)) :
+    IssuedAccess.write addr w ∈ instrIssuedAccesses st ins := by
+  cases ins with
+  | aluMR _ op _ _ | aluMI _ op _ _ | alu8MR op _ _ | alu8MI op _ _ =>
+      cases op <;> simp only [instrWriteAccess] at h <;>
+        first
+        | (cases h; done)
+        | (injection h with hp; injection hp with ha hw; subst ha; subst hw;
+           simp [instrIssuedAccesses])
+  | _ =>
+      simp only [instrWriteAccess] at h
+      first
+      | (cases h; done)
+      | (injection h with hp; injection hp with ha hw; subst ha; subst hw;
+         simp [instrIssuedAccesses])
+
+/-- **Read-Trace Completeness (`stepX86MemLogged_read_logged`)**:
+Whenever a decoded x86_64 instruction at `s1.1` performs a memory read at `(addr, w)`,
+every `stepX86MemLogged` transition from `s1` MUST record `IssuedAccess.read addr w ∈ acc` —
+an x86_64 binary cannot omit any decoded load from its trace. -/
+theorem stepX86MemLogged_read_logged
+    {code : List UInt8} {prog : List DecodedMemInstr} {di : DecodedMemInstr}
+    {s1 s2 : X86MemExecState} {acc : List IssuedAccess} {addr : BitVec 64} {w : Nat}
+    (hDec : decodeProgram code = some prog)
+    (hFind : findInstr prog s1.1 = some di)
+    (hRead : instrReadAccess s1.2 di.instr = some (addr, w))
+    (hStep : stepX86MemLogged code s1 s2 acc) :
+    IssuedAccess.read addr w ∈ acc := by
+  rcases hStep with ⟨prog', hDec', di', hFind', hBody⟩
+  have hpeq : prog' = prog := Option.some.inj (hDec'.symm.trans hDec)
+  subst hpeq
+  have hdeq : di' = di := Option.some.inj (hFind'.symm.trans hFind)
+  rw [hdeq] at hBody
+  cases hins : di.instr with
+  | ret | jmp _ | jcc _ _ => rw [hins] at hRead; cases hRead
+  | _ =>
+      simp only [hins] at hBody
+      rw [hBody.2.2, ← hins]
+      exact instrReadAccess_mem_instrIssuedAccesses s1.2 di.instr hRead
+
+/-- **Write-Trace Completeness (`stepX86MemLogged_write_logged`)**:
+Whenever a decoded x86_64 instruction at `s1.1` performs a memory write at `(addr, w)`,
+every `stepX86MemLogged` transition from `s1` MUST record `IssuedAccess.write addr w ∈ acc` —
+an x86_64 binary cannot omit any decoded store from its trace. -/
+theorem stepX86MemLogged_write_logged
+    {code : List UInt8} {prog : List DecodedMemInstr} {di : DecodedMemInstr}
+    {s1 s2 : X86MemExecState} {acc : List IssuedAccess} {addr : BitVec 64} {w : Nat}
+    (hDec : decodeProgram code = some prog)
+    (hFind : findInstr prog s1.1 = some di)
+    (hWrite : instrWriteAccess s1.2 di.instr = some (addr, w))
+    (hStep : stepX86MemLogged code s1 s2 acc) :
+    IssuedAccess.write addr w ∈ acc := by
+  rcases hStep with ⟨prog', hDec', di', hFind', hBody⟩
+  have hpeq : prog' = prog := Option.some.inj (hDec'.symm.trans hDec)
+  subst hpeq
+  have hdeq : di' = di := Option.some.inj (hFind'.symm.trans hFind)
+  rw [hdeq] at hBody
+  cases hins : di.instr with
+  | ret | jmp _ | jcc _ _ => rw [hins] at hWrite; cases hWrite
+  | _ =>
+      simp only [hins] at hBody
+      rw [hBody.2.2, ← hins]
+      exact instrWriteAccess_mem_instrIssuedAccesses s1.2 di.instr hWrite
+
+private theorem writeU8Cond_ne_imp {ok : Bool} {m : Mem} {addr a : BitVec 64} {v : UInt8}
+    (h : writeU8Cond ok m addr v a ≠ m a) : a = addr := by
+  by_cases heq : a = addr
+  · exact heq
+  · exfalso
+    exact h (by simp [writeU8Cond, beq_false_of_ne heq])
+
+private theorem writeMem8Checked_ne_touches {st : MemState} {addr a : BitVec 64} {v : BitVec 8}
+    (h : (writeMem8Checked st addr v).mem a ≠ st.mem a) :
+    accessTouchesAddr (IssuedAccess.write addr 1) a := by
+  have hm : writeU8BvCond (inAnyRangeSpanB addr 1 st.writable) st.mem addr v a ≠ st.mem a := by
+    unfold writeMem8Checked at h
+    cases ha : st.stackAlloc <;> simp only [ha] at h <;> exact h
+  have heq := writeU8Cond_ne_imp hm
+  exact ⟨0, by simp [IssuedAccess.write], by simp [heq]⟩
+
+private theorem writeMem16Checked_ne_touches {st : MemState} {addr a : BitVec 64} {v : BitVec 16}
+    (h : (writeMem16Checked st addr v).mem a ≠ st.mem a) :
+    accessTouchesAddr (IssuedAccess.write addr 2) a := by
+  have hm : writeU16Cond (inAnyRangeSpanB addr 2 st.writable) st.mem addr v a ≠ st.mem a := by
+    unfold writeMem16Checked at h
+    cases ha : st.stackAlloc <;> simp only [ha] at h <;> exact h
+  simp only [writeU16Cond, writeU8BvCond, writeU8Cond] at hm
+  by_cases h1 : a = addr + 1#64
+  · exact ⟨1, by simp [IssuedAccess.write], h1.symm⟩
+  · simp only [beq_false_of_ne h1, Bool.and_false, Bool.cond_false] at hm
+    by_cases h0 : a = addr
+    · exact ⟨0, by simp [IssuedAccess.write], by simp [h0]⟩
+    · simp only [beq_false_of_ne h0, Bool.and_false, Bool.cond_false] at hm
+      exact absurd rfl hm
+
+private theorem writeMem32Checked_ne_touches {st : MemState} {addr a : BitVec 64} {v : BitVec 32}
+    (h : (writeMem32Checked st addr v).mem a ≠ st.mem a) :
+    accessTouchesAddr (IssuedAccess.write addr 4) a := by
+  have hm : writeU32Cond (inAnyRangeSpanB addr 4 st.writable) st.mem addr v a ≠ st.mem a := by
+    unfold writeMem32Checked at h
+    cases ha : st.stackAlloc <;> simp only [ha] at h <;> exact h
+  simp only [writeU32Cond, writeU8BvCond, writeU8Cond] at hm
+  by_cases h3 : a = addr + 3#64
+  · exact ⟨3, by simp [IssuedAccess.write], h3.symm⟩
+  · simp only [beq_false_of_ne h3, Bool.and_false, Bool.cond_false] at hm
+    by_cases h2 : a = addr + 2#64
+    · exact ⟨2, by simp [IssuedAccess.write], h2.symm⟩
+    · simp only [beq_false_of_ne h2, Bool.and_false, Bool.cond_false] at hm
+      by_cases h1 : a = addr + 1#64
+      · exact ⟨1, by simp [IssuedAccess.write], h1.symm⟩
+      · simp only [beq_false_of_ne h1, Bool.and_false, Bool.cond_false] at hm
+        by_cases h0 : a = addr
+        · exact ⟨0, by simp [IssuedAccess.write], by simp [h0]⟩
+        · simp only [beq_false_of_ne h0, Bool.and_false, Bool.cond_false] at hm
+          exact absurd rfl hm
+
+private theorem writeMem64Checked_ne_touches {st : MemState} {addr a : BitVec 64} {v : BitVec 64}
+    (h : (writeMem64Checked st addr v).mem a ≠ st.mem a) :
+    accessTouchesAddr (IssuedAccess.write addr 8) a := by
+  have hm : writeU64Cond (inAnyRangeSpanB addr 8 st.writable) st.mem addr v a ≠ st.mem a := by
+    unfold writeMem64Checked at h
+    cases ha : st.stackAlloc <;> simp only [ha] at h <;> exact h
+  simp only [writeU64Cond, writeU8BvCond, writeU8Cond] at hm
+  by_cases h7 : a = addr + 7#64
+  · exact ⟨7, by simp [IssuedAccess.write], h7.symm⟩
+  · simp only [beq_false_of_ne h7, Bool.and_false, Bool.cond_false] at hm
+    by_cases h6 : a = addr + 6#64
+    · exact ⟨6, by simp [IssuedAccess.write], h6.symm⟩
+    · simp only [beq_false_of_ne h6, Bool.and_false, Bool.cond_false] at hm
+      by_cases h5 : a = addr + 5#64
+      · exact ⟨5, by simp [IssuedAccess.write], h5.symm⟩
+      · simp only [beq_false_of_ne h5, Bool.and_false, Bool.cond_false] at hm
+        by_cases h4 : a = addr + 4#64
+        · exact ⟨4, by simp [IssuedAccess.write], h4.symm⟩
+        · simp only [beq_false_of_ne h4, Bool.and_false, Bool.cond_false] at hm
+          by_cases h3 : a = addr + 3#64
+          · exact ⟨3, by simp [IssuedAccess.write], h3.symm⟩
+          · simp only [beq_false_of_ne h3, Bool.and_false, Bool.cond_false] at hm
+            by_cases h2 : a = addr + 2#64
+            · exact ⟨2, by simp [IssuedAccess.write], h2.symm⟩
+            · simp only [beq_false_of_ne h2, Bool.and_false, Bool.cond_false] at hm
+              by_cases h1 : a = addr + 1#64
+              · exact ⟨1, by simp [IssuedAccess.write], h1.symm⟩
+              · simp only [beq_false_of_ne h1, Bool.and_false, Bool.cond_false] at hm
+                by_cases h0 : a = addr
+                · exact ⟨0, by simp [IssuedAccess.write], by simp [h0]⟩
+                · simp only [beq_false_of_ne h0, Bool.and_false, Bool.cond_false] at hm
+                  exact absurd rfl hm
+
+private theorem readMem8Checked_mem_eq (st : MemState) (addr : BitVec 64) :
+    (readMem8Checked st addr).2.mem = st.mem := by
+  unfold readMem8Checked; cases st.stackAlloc <;> rfl
+
+private theorem readMem16Checked_mem_eq (st : MemState) (addr : BitVec 64) :
+    (readMem16Checked st addr).2.mem = st.mem := by
+  unfold readMem16Checked; cases st.stackAlloc <;> rfl
+
+private theorem readMem32Checked_mem_eq (st : MemState) (addr : BitVec 64) :
+    (readMem32Checked st addr).2.mem = st.mem := by
+  unfold readMem32Checked; cases st.stackAlloc <;> rfl
+
+private theorem readMem64Checked_mem_eq (st : MemState) (addr : BitVec 64) :
+    (readMem64Checked st addr).2.mem = st.mem := by
+  unfold readMem64Checked; cases st.stackAlloc <;> rfl
+
+private theorem setReg8_mem_eq (st : MemState) (r : Reg8) (v : BitVec 8) :
+    (setReg8 st r v).mem = st.mem := by
+  cases r <;> exact setReg64_mem_eq st _ _
+
+private theorem execMemInstr_mem_change_logged {st st' : MemState} {ins : X86MemInstr} {a : BitVec 64}
+    (hExec : execMemInstr st ins = some st')
+    (hNe : st'.mem a ≠ st.mem a) :
+    ∃ x ∈ instrIssuedAccesses st ins, x.kind = .write ∧ accessTouchesAddr x a := by
+  cases ins with
+  | store sz ea _ | storeImm sz ea _ =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hExec <;> subst hExec
+      · exact ⟨_, List.Mem.head _, rfl, writeMem32Checked_ne_touches hNe⟩
+      · exact ⟨_, List.Mem.head _, rfl, writeMem64Checked_ne_touches hNe⟩
+  | store16 ea _ | store16Imm ea _ =>
+      simp only [execMemInstr, Option.some.injEq] at hExec; subst hExec
+      exact ⟨_, List.Mem.head _, rfl, writeMem16Checked_ne_touches hNe⟩
+  | store8 ea _ | store8Imm ea _ =>
+      simp only [execMemInstr, Option.some.injEq] at hExec; subst hExec
+      exact ⟨_, List.Mem.head _, rfl, writeMem8Checked_ne_touches hNe⟩
+  | aluMR sz op ea _ | aluMI sz op ea _ =>
+      cases sz <;> cases op <;> simp only [execMemInstr, Option.some.injEq] at hExec <;> subst hExec
+      all_goals first
+        | exact absurd (congrFun (readMem32Checked_mem_eq st _) a) hNe
+        | exact absurd (congrFun (readMem64Checked_mem_eq st _) a) hNe
+        | exact ⟨_, List.Mem.tail _ (List.Mem.head _), rfl,
+            writeMem32Checked_ne_touches (by rwa [readMem32Checked_mem_eq])⟩
+        | exact ⟨_, List.Mem.tail _ (List.Mem.head _), rfl,
+            writeMem64Checked_ne_touches (by rwa [readMem64Checked_mem_eq])⟩
+  | alu8MR op ea _ | alu8MI op ea _ =>
+      cases op <;> simp only [execMemInstr, Option.some.injEq] at hExec <;> subst hExec
+      all_goals first
+        | exact absurd (congrFun (readMem8Checked_mem_eq st _) a) hNe
+        | exact ⟨_, List.Mem.tail _ (List.Mem.head _), rfl,
+            writeMem8Checked_ne_touches (by rwa [readMem8Checked_mem_eq])⟩
+  | incM sz ea | decM sz ea | negM sz ea | notM sz ea =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hExec <;> subst hExec
+      · exact ⟨_, List.Mem.tail _ (List.Mem.head _), rfl,
+          writeMem32Checked_ne_touches (by rwa [readMem32Checked_mem_eq])⟩
+      · exact ⟨_, List.Mem.tail _ (List.Mem.head _), rfl,
+          writeMem64Checked_ne_touches (by rwa [readMem64Checked_mem_eq])⟩
+  | inc8M ea | dec8M ea | neg8M ea | not8M ea =>
+      simp only [execMemInstr, Option.some.injEq] at hExec; subst hExec
+      exact ⟨_, List.Mem.tail _ (List.Mem.head _), rfl,
+        writeMem8Checked_ne_touches (by rwa [readMem8Checked_mem_eq])⟩
+  | setccM cc ea =>
+      simp only [execMemInstr] at hExec
+      cases hc : evalCond cc st.flags <;> simp only [hc] at hExec
+      · cases hExec
+      · injection hExec with hst; subst hst
+        exact ⟨_, List.Mem.head _, rfl, writeMem8Checked_ne_touches hNe⟩
+  | movRR sz _ _ | movImm sz _ _ | movsx8 sz _ _ | movsx16 sz _ _ | lea sz _ _
+  | imul2 sz _ _ | imul3 sz _ _ _ | neg sz _ | not sz _ | inc sz _ | dec sz _ =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hExec <;> subst hExec <;>
+        exact absurd (congrFun (setReg64_mem_eq st _ _) a) hNe
+  | mov8RR _ _ | mov8Imm _ _ | neg8 _ | not8 _ | inc8 _ | dec8 _ =>
+      simp only [execMemInstr, Option.some.injEq] at hExec; subst hExec
+      exact absurd (congrFun (setReg8_mem_eq st _ _) a) hNe
+  | movzx8 _ _ | movzx16 _ _ | movsxd _ _ =>
+      simp only [execMemInstr, Option.some.injEq] at hExec; subst hExec
+      exact absurd (congrFun (setReg64_mem_eq st _ _) a) hNe
+  | aluRR sz op _ _ =>
+      cases sz <;> cases op <;> simp only [execMemInstr] at hExec <;>
+        (try split at hExec) <;> simp only [Option.some.injEq] at hExec <;> subst hExec <;>
+        first
+        | exact absurd rfl hNe
+        | exact absurd (congrFun (setReg64_mem_eq st _ _) a) hNe
+  | aluRI sz op dst _ =>
+      cases sz <;> cases op <;> cases dst <;> simp only [execMemInstr] at hExec <;>
+        (try split at hExec) <;> simp only [Option.some.injEq] at hExec <;> subst hExec <;>
+        exact absurd rfl hNe
+  | alu8RR op _ _ | alu8RI op _ _ =>
+      cases op <;> simp only [execMemInstr, Option.some.injEq] at hExec <;> subst hExec <;>
+        first
+        | exact absurd rfl hNe
+        | exact absurd (congrFun (setReg8_mem_eq st _ _) a) hNe
+  | testRR sz _ _ | testRI sz _ _ =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hExec <;> subst hExec <;>
+        exact absurd rfl hNe
+  | test8RR _ _ | test8RI _ _ | nop | jcc _ _ | jmp _ | ret =>
+      simp only [execMemInstr, Option.some.injEq] at hExec; subst hExec
+      exact absurd rfl hNe
+  | shift sz _ _ _ =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hExec <;> subst hExec <;>
+        exact absurd (congrFun (setReg64_mem_eq st _ _) a) hNe
+  | cmov sz cc _ _ =>
+      cases sz <;> simp only [execMemInstr] at hExec <;>
+        (cases hc : evalCond cc st.flags <;> simp only [hc] at hExec)
+      all_goals first
+        | (cases hExec; done)
+        | (injection hExec with hst; subst hst;
+           simp only [setReg32, setReg64_mem_eq] at hNe; exact absurd rfl hNe)
+  | setcc cc _ =>
+      simp only [execMemInstr] at hExec
+      cases hc : evalCond cc st.flags <;> simp only [hc] at hExec
+      · cases hExec
+      · injection hExec with hst; subst hst
+        exact absurd (congrFun (setReg8_mem_eq st _ _) a) hNe
+  | load sz _ _ | loadSx8 sz _ _ | loadSx16 sz _ _ | imul2M sz _ _ | imul3M sz _ _ _ =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hExec <;> subst hExec <;>
+        (simp only [setReg32, setReg64_mem_eq, readMem8Checked_mem_eq,
+          readMem16Checked_mem_eq, readMem32Checked_mem_eq, readMem64Checked_mem_eq] at hNe;
+         exact absurd rfl hNe)
+  | load16 _ _ | loadZx8 _ _ | loadZx16 _ _ | loadSxd _ _ =>
+      simp only [execMemInstr, Option.some.injEq] at hExec; subst hExec
+      simp only [setReg16, setReg64_mem_eq, readMem8Checked_mem_eq,
+        readMem16Checked_mem_eq, readMem32Checked_mem_eq] at hNe
+      exact absurd rfl hNe
+  | load8 _ _ =>
+      simp only [execMemInstr, Option.some.injEq] at hExec; subst hExec
+      simp only [setReg8_mem_eq, readMem8Checked_mem_eq] at hNe
+      exact absurd rfl hNe
+  | aluRM sz op _ _ =>
+      cases sz <;> cases op <;> simp only [execMemInstr, Option.some.injEq] at hExec <;> subst hExec <;>
+        (simp only [setReg32, setReg64_mem_eq, readMem32Checked_mem_eq, readMem64Checked_mem_eq] at hNe;
+         exact absurd rfl hNe)
+  | alu8RM op _ _ =>
+      cases op <;> simp only [execMemInstr, Option.some.injEq] at hExec <;> subst hExec <;>
+        (simp only [setReg8_mem_eq, readMem8Checked_mem_eq] at hNe; exact absurd rfl hNe)
+  | testMR sz _ _ | testMI sz _ _ =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hExec <;> subst hExec <;>
+        (simp only [readMem32Checked_mem_eq, readMem64Checked_mem_eq] at hNe; exact absurd rfl hNe)
+  | test8MR _ _ | test8MI _ _ =>
+      simp only [execMemInstr, Option.some.injEq] at hExec; subst hExec
+      simp only [readMem8Checked_mem_eq] at hNe; exact absurd rfl hNe
+  | cmovM sz cc _ _ =>
+      cases sz <;> simp only [execMemInstr] at hExec <;> split at hExec
+      all_goals first
+        | (cases hExec; done)
+        | (injection hExec with hst; subst hst;
+           simp only [setReg32, setReg64_mem_eq, readMem32Checked_mem_eq, readMem64Checked_mem_eq] at hNe;
+           exact absurd rfl hNe)
+  | push _ =>
+      simp only [execMemInstr] at hExec
+      split at hExec
+      · injection hExec with hst; subst hst; exact absurd rfl hNe
+      · cases hExec
+  | pop _ =>
+      simp only [execMemInstr] at hExec
+      split at hExec
+      · injection hExec with hst; subst hst
+        exact absurd (congrFun (setReg64_mem_eq _ _ _) a) hNe
+      · cases hExec
+
+/-- **Memory-Mutation Write-Trace Completeness (`stepX86MemLogged_mem_change_logged`)**:
+Any single-step mutation of byte `a` (`s2.2.mem a ≠ s1.2.mem a`) under `stepX86MemLogged`
+MUST be witnessed by an `IssuedAccess.write` entry in `acc` touching `a`. -/
+theorem stepX86MemLogged_mem_change_logged
+    {code : List UInt8} {s1 s2 : X86MemExecState} {acc : List IssuedAccess} {a : BitVec 64}
+    (hStep : stepX86MemLogged code s1 s2 acc)
+    (hNe : s2.2.mem a ≠ s1.2.mem a) :
+    ∃ x ∈ acc, x.kind = .write ∧ accessTouchesAddr x a := by
+  rcases hStep with ⟨prog, _, di, _, hBody⟩
+  cases hins : di.instr with
+  | ret => simp only [hins] at hBody
+  | jmp _ =>
+      simp only [hins] at hBody
+      rw [hBody.2.1] at hNe; exact absurd rfl hNe
+  | jcc _ _ =>
+      simp only [hins] at hBody
+      rcases hBody with ⟨_, _, _, hstEq, _⟩
+      rw [hstEq] at hNe; exact absurd rfl hNe
+  | _ =>
+      simp only [hins] at hBody
+      rw [hBody.2.2]
+      exact execMemInstr_mem_change_logged hBody.1 hNe
+
+/-! ### 9.3 Real x86_64 Binary 3-Tier Packet Processor (`VerifiedX86PktProcessor3Tier`) -/
+
+/-- Canonical System V AMD64 initial state for an x86_64 packet processor `(rdi = bufPtr, rsi = pktLen)`
+with read authorization strictly restricted to `[bufPtr, bufPtr + pktLen)`. -/
+@[simp] def mkX86PktInit (bufPtr : BitVec 64) (pktLen : Nat) (m : Mem) : MemAbiInitState :=
+  defaultMemAbiInit bufPtr (BitVec.ofNat 64 pktLen) 0#64 0#64 m
+    [(bufPtr, BitVec.ofNat 64 pktLen)]
+
+/-- **Real x86_64 Binary 3-Tier Verified Packet Processor (`VerifiedX86PktProcessor3Tier`)**:
+Upgrades `VerifiedPktProcessor3Tier` so that execution and the Tier-3 `List IssuedAccess` trace
+are derived directly from executing real x86_64 machine bytes `code : List UInt8` via
+`execX86MemAbiLogged` — making self-reported `[]` traces impossible! -/
+structure VerifiedX86PktProcessor3Tier where
+  code       : List UInt8
+  fuelOfLen  : Nat → Nat
+  writableOf : BitVec 64 → Nat → List MemRange
+  terminates :
+    ∀ (bufPtr : BitVec 64) (pktLen : Nat) (m : Mem),
+      bufPtr.toNat + pktLen ≤ 2 ^ 64 → pktLen < 2 ^ 62 →
+      ∃ post acc,
+        execX86MemAbiLogged code (writableOf bufPtr pktLen) (fuelOfLen pktLen)
+          (mkX86PktInit bufPtr pktLen m) = some (post, acc)
+  write_isolated :
+    ∀ (bufPtr : BitVec 64) (pktLen : Nat) (m : Mem) (post : MemAbiPostState)
+      (acc : List IssuedAccess),
+      bufPtr.toNat + pktLen ≤ 2 ^ 64 → pktLen < 2 ^ 62 →
+      execX86MemAbiLogged code (writableOf bufPtr pktLen) (fuelOfLen pktLen)
+        (mkX86PktInit bufPtr pktLen m) = some (post, acc) →
+      ∀ a : BitVec 64, ¬ byteInCpuBuf a bufPtr pktLen → post.mem a = m a
+  read_independent :
+    ∀ (bufPtr : BitVec 64) (pktLen : Nat) (m1 m2 : Mem)
+      (post1 post2 : MemAbiPostState) (acc1 acc2 : List IssuedAccess),
+      bufPtr.toNat + pktLen ≤ 2 ^ 64 → pktLen < 2 ^ 62 →
+      (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen → m1 a = m2 a) →
+      execX86MemAbiLogged code (writableOf bufPtr pktLen) (fuelOfLen pktLen)
+        (mkX86PktInit bufPtr pktLen m1) = some (post1, acc1) →
+      execX86MemAbiLogged code (writableOf bufPtr pktLen) (fuelOfLen pktLen)
+        (mkX86PktInit bufPtr pktLen m2) = some (post2, acc2) →
+      post1.rax = post2.rax ∧
+      (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen → post1.mem a = post2.mem a) ∧
+      acc1 = acc2
+  accesses_in_cpu_buf :
+    ∀ (bufPtr : BitVec 64) (pktLen : Nat) (m : Mem) (post : MemAbiPostState)
+      (acc : List IssuedAccess),
+      bufPtr.toNat + pktLen ≤ 2 ^ 64 → pktLen < 2 ^ 62 →
+      execX86MemAbiLogged code (writableOf bufPtr pktLen) (fuelOfLen pktLen)
+        (mkX86PktInit bufPtr pktLen m) = some (post, acc) →
+      ∀ x ∈ acc, accessInsideCpuBuf x bufPtr pktLen
+
+/-- Execute a `VerifiedX86PktProcessor3Tier` directly via `execX86MemAbiLogged`. -/
+def VerifiedX86PktProcessor3Tier.run (p : VerifiedX86PktProcessor3Tier)
+    (bufPtr : BitVec 64) (pktLen : Nat) (m : Mem) :
+    BitVec 64 × Mem × List IssuedAccess :=
+  if bufPtr.toNat + pktLen ≤ 2 ^ 64 ∧ pktLen < 2 ^ 62 then
+    match execX86MemAbiLogged p.code (p.writableOf bufPtr pktLen) (p.fuelOfLen pktLen)
+            (mkX86PktInit bufPtr pktLen m) with
+    | some (post, acc) => (post.rax, post.mem, acc)
+    | none => (0#64, m, [])
+  else
+    (0#64, m, [])
+
+/-- Bridge from a real x86_64 machine-code `VerifiedX86PktProcessor3Tier` to
+`VerifiedPktProcessor3Tier`. -/
+def VerifiedX86PktProcessor3Tier.toVerifiedPktProcessor3Tier
+    (p : VerifiedX86PktProcessor3Tier) : VerifiedPktProcessor3Tier where
+  run := p.run
+  write_isolated := by
+    intro bufPtr pktLen m a hNotIn
+    unfold VerifiedX86PktProcessor3Tier.run
+    split
+    · next hOk =>
+        cases hExec : execX86MemAbiLogged p.code (p.writableOf bufPtr pktLen) (p.fuelOfLen pktLen)
+            (mkX86PktInit bufPtr pktLen m) with
+        | none => rfl
+        | some res => exact p.write_isolated bufPtr pktLen m res.1 res.2 hOk.1 hOk.2 hExec a hNotIn
+    · rfl
+  read_independent := by
+    intro bufPtr pktLen m1 m2 hAgree
+    unfold VerifiedX86PktProcessor3Tier.run
+    split
+    · next hOk =>
+        rcases p.terminates bufPtr pktLen m1 hOk.1 hOk.2 with ⟨post1, acc1, h1⟩
+        rcases p.terminates bufPtr pktLen m2 hOk.1 hOk.2 with ⟨post2, acc2, h2⟩
+        rw [h1, h2]
+        exact p.read_independent bufPtr pktLen m1 m2 post1 post2 acc1 acc2 hOk.1 hOk.2 hAgree h1 h2
+    · exact ⟨rfl, hAgree, rfl⟩
+  accesses_in_cpu_buf := by
+    intro bufPtr pktLen m acc hMem
+    unfold VerifiedX86PktProcessor3Tier.run at hMem
+    split at hMem
+    · next hOk =>
+        cases hExec : execX86MemAbiLogged p.code (p.writableOf bufPtr pktLen) (p.fuelOfLen pktLen)
+            (mkX86PktInit bufPtr pktLen m) with
+        | none => rw [hExec] at hMem; cases hMem
+        | some res =>
+            rw [hExec] at hMem
+            exact p.accesses_in_cpu_buf bufPtr pktLen m res.1 res.2 hOk.1 hOk.2 hExec acc hMem
+    · cases hMem
+
+/-- **Full-Cycle Real-x86_64 3-Tier Device-Memory Isolation Theorem
+(`virtio_rx_full_cycle_x86_3tier_device_mem_isolated`)**:
+End-to-end composition of:
+1. `virtio_rx_consume_validate` (119-byte x86_64 DMA consume + `lfence`),
+2. **Real x86_64 binary `proc.code`** executed via `execX86MemAbiLogged` (producing an
+   instruction-derived `procTrace : List IssuedAccess`, impossible to forge), and
+3. `virtio_rx_recycle_avail` (84-byte x86_64 DMA recycle + `sfence`),
+proving full ownership conservation, DMA ordering, Tier-1 write isolation, Tier-2
+non-interference, and Tier-3 instruction-derived zero-device-access isolation! -/
+theorem virtio_rx_full_cycle_x86_3tier_device_mem_isolated
+    (initConsume : MemAbiInitState)
+    (availBase shadowBase : BitVec 64)
+    (devOracle : Nat → BitVec 64 → UInt8)
+    (pollHyp : SingleCorePollModeHyp)
+    (layout : VirtioRxRingLayout initConsume.rdi availBase initConsume.rsi shadowBase initConsume.rdx)
+    (proc : VerifiedX86PktProcessor3Tier)
+    (hpreC : virtioConsumePrecond initConsume pollHyp)
+    (hWf0 : ownerTableWellFormed initConsume.mem0 initConsume.rsi)
+    (hCapFits : ∀ j : Fin 256, initConsume.rcx.toInt ≤ ((layout.pktBufCap j).toNat : Int))
+    (hnwA : noWrapB (availBase, AVAIL_RING_BYTES) = true)
+    (hnwSh : noWrapB (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdAO : rangesDisjointB (availBase, AVAIL_RING_BYTES) (initConsume.rsi, OWNER_TABLE_BYTES) = true)
+    (hdASh : rangesDisjointB (availBase, AVAIL_RING_BYTES) (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdOSh : rangesDisjointB (initConsume.rsi, OWNER_TABLE_BYTES) (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdARZ : rangesDisjointB (availBase, AVAIL_RING_BYTES) (initConsume.rsp0 - 128#64, 128#64) = true)
+    (hdShRZ : rangesDisjointB (shadowBase, SHADOW_IDX_BYTES) (initConsume.rsp0 - 128#64, 128#64) = true)
+    (hdAU : rangesDisjointB (availBase, AVAIL_RING_BYTES) (initConsume.rdi, USED_RING_BYTES) = true)
+    (hdShU : rangesDisjointB (shadowBase, SHADOW_IDX_BYTES) (initConsume.rdi, USED_RING_BYTES) = true)
+    (hNonEmpty : readU16 (devOracle 0) (initConsume.rdi + 2#64) ≠ readU16 initConsume.mem0 initConsume.rdx)
+    (hIdLt : (readU32 (devOracle 1) (initConsume.rdi + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256)))).toNat < 256)
+    (hDevOwned : initConsume.mem0 (initConsume.rsi + BitVec.zeroExtend 64 (readU32 (devOracle 1) (initConsume.rdi + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256))))) = 1)
+    (hLenOk : (BitVec.zeroExtend 64 (readU32 (devOracle 2) (initConsume.rdi + BitVec.ofNat 64 (8 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256))))).toInt ≤ initConsume.rcx.toInt) :
+    let usedBase := initConsume.rdi
+    let ownerBase := initConsume.rsi
+    let stateOutBase := initConsume.rdx
+    let elemId := readU32 (devOracle 1) (usedBase + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 stateOutBase).toNat % 256)))
+    let d : Fin 256 := ⟨elemId.toNat, hIdLt⟩
+    let cfgC : DmaConfig :=
+      { usedRingBase := some usedBase, availRingBase := none,
+        mmioNotifyAddr := none, devOracle := devOracle }
+    let cfgR : DmaConfig :=
+      { usedRingBase := none, availRingBase := some availBase,
+        mmioNotifyAddr := none, devOracle := devOracle }
+    let writableC : List MemRange := [(ownerBase, OWNER_TABLE_BYTES), (stateOutBase, STATE_OUT_BYTES)]
+    let writableR : List MemRange :=
+      [(availBase, AVAIL_RING_BYTES), (ownerBase, OWNER_TABLE_BYTES), (shadowBase, SHADOW_IDX_BYTES)]
+    ∃ (postC postR : DmaPostState) (postP : MemAbiPostState) (procTrace : List IssuedAccess),
+      execVirtioDmaAbi cfgC virtioRxConsumeValidateBytes writableC 32 initConsume = some postC ∧
+      postC.abi.rax = 1#64 ∧
+      let pktLen := readU64 postC.abi.mem (stateOutBase + 16#64)
+      let bufPtr := layout.pktBufBase d
+      execX86MemAbiLogged proc.code (proc.writableOf bufPtr pktLen.toNat)
+        (proc.fuelOfLen pktLen.toNat) (mkX86PktInit bufPtr pktLen.toNat postC.abi.mem) =
+        some (postP, procTrace) ∧
+      let initRecycle : MemAbiInitState :=
+        { initConsume with
+          rdi := availBase, rsi := ownerBase, rdx := shadowBase,
+          rcx := readU64 postC.abi.mem (stateOutBase + 8#64),
+          mem0 := postP.mem }
+      execVirtioDmaAbi cfgR virtioRxRecycleAvailBytes writableR 24 initRecycle = some postR ∧
+      postR.abi.rax = 1#64 ∧
+      let owner0 := ownerTableOf initConsume.mem0 ownerBase
+      let owner1 := ownerTableOf postP.mem ownerBase
+      let owner2 := ownerTableOf postR.abi.mem ownerBase
+      -- Ownership conservation & DMA ordering
+      cpuOwnedCount owner0 + deviceOwnedCount owner0 = 256 ∧
+      cpuOwnedCount owner1 + deviceOwnedCount owner1 = 256 ∧
+      cpuOwnedCount owner2 + deviceOwnedCount owner2 = 256 ∧
+      owner0 d = .device ∧ owner1 d = .cpu ∧ owner2 d = .device ∧ owner2 = owner0 ∧
+      zeroDoubleFetch postC.trace ∧
+      dmaAcquireOrdered postC.trace ∧
+      dmaReleaseBarrierOrdered postR.trace ∧
+      -- Tier 1: write isolation
+      (∀ a : BitVec 64, ¬ byteInCpuBuf a bufPtr pktLen.toNat → postP.mem a = postC.abi.mem a) ∧
+      -- Tier 3: instruction-derived access trace strictly inside [bufPtr, bufPtr + pktLen)
+      -- with ZERO reads or writes to any device-owned buffer, used/avail ring, owner_table, shadow, or state_out
+      (∀ acc ∈ procTrace, accessInsideCpuBuf acc bufPtr pktLen.toNat) ∧
+      (∀ j : Fin 256, owner1 j = .device → ∀ a : BitVec 64,
+        inRange a (layout.pktBufBase j, layout.pktBufCap j) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (usedBase, USED_RING_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (availBase, AVAIL_RING_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (ownerBase, OWNER_TABLE_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (shadowBase, SHADOW_IDX_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (stateOutBase, STATE_OUT_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) := by
+  intro usedBase ownerBase stateOutBase elemId d cfgC cfgR writableC writableR
+  let proc3 : VerifiedPktProcessor3Tier := proc.toVerifiedPktProcessor3Tier
+  rcases virtio_rx_full_cycle_3tier_device_mem_isolated initConsume availBase shadowBase devOracle
+      pollHyp layout proc3 hpreC hWf0 hCapFits hnwA hnwSh hdAO hdASh hdOSh hdARZ hdShRZ hdAU hdShU
+      hNonEmpty hIdLt hDevOwned hLenOk with
+    ⟨postC, postR, hExecC, hRaxC, hExecR, hRaxR, hPktLenLe,
+     hCons0, hCons1, hCons2, hOwn0d, hOwn1d, hOwn2d, hOwn2Eq,
+     _, _, _, _, _, _,
+     hZdfC, hAcqC, hOrdR,
+     hT1, _, _, _, _, _,
+     hT3All, hT3Dev, hT3Used, hT3Avail, hT3Owner, hT3Shadow, hT3StateOut⟩
+  -- Derive `pktLen.toNat < 2^62` from `pktLen = zeroExtend 64 (elemLen : BitVec 32)`
+  rcases virtio_rx_consume_validate_sound initConsume devOracle pollHyp hpreC with
+    ⟨postC2, hExecC2, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hC5⟩
+  have hPostC2Eq : postC2 = postC := Option.some.inj (hExecC2.symm.trans hExecC)
+  rw [hPostC2Eq] at hC5
+  rcases hC5 hNonEmpty hIdLt hDevOwned hLenOk with ⟨_, _, _, _, _, _, _, _, hOutLenC, _, _⟩
+  let pktLen := readU64 postC.abi.mem (stateOutBase + 16#64)
+  let bufPtr := layout.pktBufBase d
+  have hPktLenLt62 : pktLen.toNat < 2 ^ 62 := by
+    have hEq : pktLen = BitVec.zeroExtend 64 (readU32 (devOracle 2)
+        (initConsume.rdi + BitVec.ofNat 64 (8 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256)))) :=
+      hOutLenC
+    rw [hEq, BitVec.toNat_setWidth]
+    have hlt32 := (readU32 (devOracle 2)
+      (initConsume.rdi + BitVec.ofNat 64 (8 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256)))).isLt
+    have hmod : (readU32 (devOracle 2)
+      (initConsume.rdi + BitVec.ofNat 64 (8 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256)))).toNat % 2 ^ 64 =
+      (readU32 (devOracle 2)
+      (initConsume.rdi + BitVec.ofNat 64 (8 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256)))).toNat :=
+      Nat.mod_eq_of_lt (by omega)
+    omega
+  have hBufNoWrap : bufPtr.toNat + pktLen.toNat ≤ 2 ^ 64 := by
+    have hCapNw := noWrapB_toNat_le (layout.pktBufBase d) (layout.pktBufCap d) (layout.pktBufNoWrap d)
+    have hLe : pktLen.toNat ≤ (layout.pktBufCap d).toNat := hPktLenLe
+    dsimp only [bufPtr]
+    omega
+  rcases proc.terminates bufPtr pktLen.toNat postC.abi.mem hBufNoWrap hPktLenLt62 with
+    ⟨postP, procTrace, hExecP⟩
+  have hRunEq : proc3.run bufPtr pktLen.toNat postC.abi.mem = (postP.rax, postP.mem, procTrace) := by
+    simp only [proc3, VerifiedX86PktProcessor3Tier.toVerifiedPktProcessor3Tier,
+      VerifiedX86PktProcessor3Tier.run, hBufNoWrap, hPktLenLt62, and_self, ↓reduceIte, hExecP]
+  rw [hRunEq] at hExecR hCons1 hOwn1d hT1 hT3All hT3Dev hT3Used hT3Avail hT3Owner hT3Shadow hT3StateOut
+  exact ⟨postC, postR, postP, procTrace,
+    hExecC, hRaxC, hExecP, hExecR, hRaxR,
+    hCons0, hCons1, hCons2, hOwn0d, hOwn1d, hOwn2d, hOwn2Eq,
+    hZdfC, hAcqC, hOrdR,
+    hT1, hT3All, hT3Dev, hT3Used, hT3Avail, hT3Owner, hT3Shadow, hT3StateOut⟩
+
+/-! ### 9.4 Concrete Real x86_64 Instantiation: Verbatim 47-Byte `fnv1a_hash_u8` Binary -/
+
+/-- Exact 47-byte standalone PIC x86_64 machine code of `fnv1a_hash_u8` (verbatim identical to
+`X86_64Fnv1aSem.fnv1aHashU8Bytes`):
+```
+0x00: 48 b8 25 23 22 84 e4 9c f2 cb  movabsq $0xcbf29ce484222325, %rax
+0x0a: 48 85 f6                       testq   %rsi, %rsi
+0x0d: 7e 1f                          jle     0x2e
+0x0f: 49 b8 b3 01 00 00 00 01 00 00  movabsq $0x00000100000001b3, %r8
+0x19: 31 c9                          xorl    %ecx, %ecx
+0x1b: 0f b6 14 0f                    movzbl  (%rdi,%rcx), %edx
+0x1f: 48 31 d0                       xorq    %rdx, %rax
+0x22: 49 0f af c0                    imulq   %r8, %rax
+0x26: 48 ff c1                       incq    %rcx
+0x29: 48 39 f1                       cmpq    %rsi, %rcx
+0x2c: 72 ed                          jb      0x1b
+0x2e: c3                             retq
+``` -/
+def fnv1aHashU8Bytes47 : List UInt8 :=
+  [0x48, 0xB8, 0x25, 0x23, 0x22, 0x84, 0xE4, 0x9C, 0xF2, 0xCB,
+   0x48, 0x85, 0xF6,
+   0x7E, 0x1F,
+   0x49, 0xB8, 0xB3, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+   0x31, 0xC9,
+   0x0F, 0xB6, 0x14, 0x0F,
+   0x48, 0x31, 0xD0,
+   0x49, 0x0F, 0xAF, 0xC0,
+   0x48, 0xFF, 0xC1,
+   0x48, 0x39, 0xF1,
+   0x72, 0xED,
+   0xC3]
+
+/-- Exact 12-instruction `X86_64MemSem.DecodedMemInstr` list decoded from `fnv1aHashU8Bytes47`. -/
+def fnv1aDecodedMemProg : List DecodedMemInstr := [
+  ⟨0x00, 0x0A, .movImm .w64 .rax 0xcbf29ce484222325#64⟩,
+  ⟨0x0A, 0x0D, .testRR .w64 .rsi .rsi⟩,
+  ⟨0x0D, 0x0F, .jcc .le 0x2E⟩,
+  ⟨0x0F, 0x19, .movImm .w64 .r8 0x00000100000001b3#64⟩,
+  ⟨0x19, 0x1B, .aluRR .w32 .xor .rcx .rcx⟩,
+  ⟨0x1B, 0x1F, .loadZx8 .rdx { base := some .rdi, index := some (.rcx, 0), disp := none }⟩,
+  ⟨0x1F, 0x22, .aluRR .w64 .xor .rax .rdx⟩,
+  ⟨0x22, 0x26, .imul2 .w64 .rax .r8⟩,
+  ⟨0x26, 0x29, .inc .w64 .rcx⟩,
+  ⟨0x29, 0x2C, .aluRR .w64 .cmp .rcx .rsi⟩,
+  ⟨0x2C, 0x2E, .jcc .b 0x1B⟩,
+  ⟨0x2E, 0x2F, .ret⟩
+]
+
+/-! Factored per-instruction decode lemmas for `fnv1aHashU8Bytes47` (low stack depth for `nanoda_bin`). -/
+
+private def fnv47Tail0A : List UInt8 :=
+  [0x48, 0x85, 0xF6, 0x7E, 0x1F,
+   0x49, 0xB8, 0xB3, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+   0x31, 0xC9, 0x0F, 0xB6, 0x14, 0x0F, 0x48, 0x31, 0xD0,
+   0x49, 0x0F, 0xAF, 0xC0, 0x48, 0xFF, 0xC1, 0x48, 0x39, 0xF1, 0x72, 0xED, 0xC3]
+private def fnv47Tail0D : List UInt8 :=
+  [0x7E, 0x1F, 0x49, 0xB8, 0xB3, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+   0x31, 0xC9, 0x0F, 0xB6, 0x14, 0x0F, 0x48, 0x31, 0xD0,
+   0x49, 0x0F, 0xAF, 0xC0, 0x48, 0xFF, 0xC1, 0x48, 0x39, 0xF1, 0x72, 0xED, 0xC3]
+private def fnv47Tail0F : List UInt8 :=
+  [0x49, 0xB8, 0xB3, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+   0x31, 0xC9, 0x0F, 0xB6, 0x14, 0x0F, 0x48, 0x31, 0xD0,
+   0x49, 0x0F, 0xAF, 0xC0, 0x48, 0xFF, 0xC1, 0x48, 0x39, 0xF1, 0x72, 0xED, 0xC3]
+private def fnv47Tail19 : List UInt8 :=
+  [0x31, 0xC9, 0x0F, 0xB6, 0x14, 0x0F, 0x48, 0x31, 0xD0,
+   0x49, 0x0F, 0xAF, 0xC0, 0x48, 0xFF, 0xC1, 0x48, 0x39, 0xF1, 0x72, 0xED, 0xC3]
+private def fnv47Tail1B : List UInt8 :=
+  [0x0F, 0xB6, 0x14, 0x0F, 0x48, 0x31, 0xD0,
+   0x49, 0x0F, 0xAF, 0xC0, 0x48, 0xFF, 0xC1, 0x48, 0x39, 0xF1, 0x72, 0xED, 0xC3]
+private def fnv47Tail1F : List UInt8 :=
+  [0x48, 0x31, 0xD0, 0x49, 0x0F, 0xAF, 0xC0, 0x48, 0xFF, 0xC1, 0x48, 0x39, 0xF1, 0x72, 0xED, 0xC3]
+private def fnv47Tail22 : List UInt8 :=
+  [0x49, 0x0F, 0xAF, 0xC0, 0x48, 0xFF, 0xC1, 0x48, 0x39, 0xF1, 0x72, 0xED, 0xC3]
+private def fnv47Tail26 : List UInt8 :=
+  [0x48, 0xFF, 0xC1, 0x48, 0x39, 0xF1, 0x72, 0xED, 0xC3]
+private def fnv47Tail29 : List UInt8 := [0x48, 0x39, 0xF1, 0x72, 0xED, 0xC3]
+private def fnv47Tail2C : List UInt8 := [0x72, 0xED, 0xC3]
+private def fnv47Tail2E : List UInt8 := [0xC3]
+
+set_option maxRecDepth 2000 in
+private theorem decodeOne_movabs_rax (pc totalLen : Nat) (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8)
+    (rest : List UInt8) :
+    decodeOne pc totalLen (0x48 :: 0xB8 :: b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: rest) =
+      some ({ offset := pc, nextPc := pc + 10,
+              instr := .movImm .w64 .rax (BitVec.ofNat 64
+                ((b0.toNat + b1.toNat * 256 + b2.toNat * 65536 + b3.toNat * 16777216) +
+                 (b4.toNat + b5.toNat * 256 + b6.toNat * 65536 + b7.toNat * 16777216) * 4294967296)) },
+            rest) := rfl
+
+set_option maxRecDepth 2000 in
+private theorem decodeOne_movabs_r8 (pc totalLen : Nat) (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8)
+    (rest : List UInt8) :
+    decodeOne pc totalLen (0x49 :: 0xB8 :: b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: rest) =
+      some ({ offset := pc, nextPc := pc + 10,
+              instr := .movImm .w64 .r8 (BitVec.ofNat 64
+                ((b0.toNat + b1.toNat * 256 + b2.toNat * 65536 + b3.toNat * 16777216) +
+                 (b4.toNat + b5.toNat * 256 + b6.toNat * 65536 + b7.toNat * 16777216) * 4294967296)) },
+            rest) := rfl
+
+private theorem dec_fnv47_00 :
+    decodeOne 0x00 47 fnv1aHashU8Bytes47 =
+      some (⟨0x00, 0x0A, .movImm .w64 .rax 0xcbf29ce484222325#64⟩, fnv47Tail0A) :=
+  decodeOne_movabs_rax 0x00 47 0x25 0x23 0x22 0x84 0xE4 0x9C 0xF2 0xCB fnv47Tail0A
+private theorem dec_fnv47_0A :
+    decodeOne 0x0A 47 fnv47Tail0A =
+      some (⟨0x0A, 0x0D, .testRR .w64 .rsi .rsi⟩, fnv47Tail0D) := rfl
+private theorem dec_fnv47_0D :
+    decodeOne 0x0D 47 fnv47Tail0D =
+      some (⟨0x0D, 0x0F, .jcc .le 0x2E⟩, fnv47Tail0F) := rfl
+private theorem dec_fnv47_0F :
+    decodeOne 0x0F 47 fnv47Tail0F =
+      some (⟨0x0F, 0x19, .movImm .w64 .r8 0x00000100000001b3#64⟩, fnv47Tail19) :=
+  decodeOne_movabs_r8 0x0F 47 0xB3 0x01 0x00 0x00 0x00 0x01 0x00 0x00 fnv47Tail19
+private theorem dec_fnv47_19 :
+    decodeOne 0x19 47 fnv47Tail19 =
+      some (⟨0x19, 0x1B, .aluRR .w32 .xor .rcx .rcx⟩, fnv47Tail1B) := rfl
+private theorem dec_fnv47_1B :
+    decodeOne 0x1B 47 fnv47Tail1B =
+      some (⟨0x1B, 0x1F, .loadZx8 .rdx { base := some .rdi, index := some (.rcx, 0), disp := none }⟩,
+        fnv47Tail1F) := rfl
+private theorem dec_fnv47_1F :
+    decodeOne 0x1F 47 fnv47Tail1F =
+      some (⟨0x1F, 0x22, .aluRR .w64 .xor .rax .rdx⟩, fnv47Tail22) := rfl
+private theorem dec_fnv47_22 :
+    decodeOne 0x22 47 fnv47Tail22 =
+      some (⟨0x22, 0x26, .imul2 .w64 .rax .r8⟩, fnv47Tail26) := rfl
+private theorem dec_fnv47_26 :
+    decodeOne 0x26 47 fnv47Tail26 =
+      some (⟨0x26, 0x29, .inc .w64 .rcx⟩, fnv47Tail29) := rfl
+private theorem dec_fnv47_29 :
+    decodeOne 0x29 47 fnv47Tail29 =
+      some (⟨0x29, 0x2C, .aluRR .w64 .cmp .rcx .rsi⟩, fnv47Tail2C) := rfl
+private theorem dec_fnv47_2C :
+    decodeOne 0x2C 47 fnv47Tail2C =
+      some (⟨0x2C, 0x2E, .jcc .b 0x1B⟩, fnv47Tail2E) := rfl
+private theorem dec_fnv47_2E :
+    decodeOne 0x2E 47 fnv47Tail2E =
+      some (⟨0x2E, 0x2F, .ret⟩, []) := rfl
+
+private theorem decodeLoop_cons_step {f pc totalLen : Nat} {b : UInt8} {bs rest : List UInt8}
+    {di : DecodedMemInstr} {tail : List DecodedMemInstr}
+    (h1 : decodeOne pc totalLen (b :: bs) = some (di, rest))
+    (h2 : decodeLoop f di.nextPc totalLen rest = some tail) :
+    decodeLoop (f + 1) pc totalLen (b :: bs) = some (di :: tail) := by
+  simp only [decodeLoop, h1, h2]
+
+theorem decodeProgram_fnv1aHashU8Bytes47 :
+    decodeProgram fnv1aHashU8Bytes47 = some fnv1aDecodedMemProg := by
+  unfold decodeProgram fnv1aDecodedMemProg
+  refine decodeLoop_cons_step dec_fnv47_00 ?_
+  refine decodeLoop_cons_step dec_fnv47_0A ?_
+  refine decodeLoop_cons_step dec_fnv47_0D ?_
+  refine decodeLoop_cons_step dec_fnv47_0F ?_
+  refine decodeLoop_cons_step dec_fnv47_19 ?_
+  refine decodeLoop_cons_step dec_fnv47_1B ?_
+  refine decodeLoop_cons_step dec_fnv47_1F ?_
+  refine decodeLoop_cons_step dec_fnv47_22 ?_
+  refine decodeLoop_cons_step dec_fnv47_26 ?_
+  refine decodeLoop_cons_step dec_fnv47_29 ?_
+  refine decodeLoop_cons_step dec_fnv47_2C ?_
+  refine decodeLoop_cons_step dec_fnv47_2E rfl
+
+/-- Structural-recursion helper for `fnv1aFoldFrom` (`prime` parametric so kernel `isDefEq` never
+unrolls `Nat.mul` on the 64-bit FNV prime `1099511628211`). -/
+def fnv1aFoldAux (prime : BitVec 64) (m : Mem) (bufPtr : BitVec 64) (rem : Nat) :
+    Nat → BitVec 64 → BitVec 64 :=
+  Nat.rec (fun _ h => h)
+    (fun _ ih idx h =>
+      ih (idx + 1) ((h ^^^ BitVec.zeroExtend 64 (m (bufPtr + BitVec.ofNat 64 idx)).toBitVec) * prime))
+    rem
+
+/-- Functional 64-bit FNV-1a forward fold starting at offset `idx` for `rem` remaining bytes. -/
+def fnv1aFoldFrom (m : Mem) (bufPtr : BitVec 64) (idx rem : Nat) (h : BitVec 64) : BitVec 64 :=
+  fnv1aFoldAux 0x00000100000001b3#64 m bufPtr rem idx h
+
+/-- Structural-recursion helper for `fnv1aExpectedTraceFrom` (`rem` first so Lean compiles to `Nat.rec`). -/
+def fnv1aExpectedTraceAux (bufPtr : BitVec 64) : Nat → Nat → List IssuedAccess
+  | 0, _ => []
+  | rem + 1, idx =>
+      IssuedAccess.read (bufPtr + BitVec.ofNat 64 idx) 1 ::
+        fnv1aExpectedTraceAux bufPtr rem (idx + 1)
+
+/-- Exact expected instruction-derived trace for `fnv1a_hash_u8` from offset `idx` for `rem` bytes. -/
+def fnv1aExpectedTraceFrom (bufPtr : BitVec 64) (idx rem : Nat) : List IssuedAccess :=
+  fnv1aExpectedTraceAux bufPtr rem idx
+
+private theorem inRangeSpanB_byte_at_idx {bufPtr : BitVec 64} {idx pktLen : Nat}
+    (hIdx : idx < pktLen) (hLen : pktLen < 2 ^ 62) :
+    inRangeSpanB (bufPtr + BitVec.ofNat 64 idx) 1 (bufPtr, BitVec.ofNat 64 pktLen) = true := by
+  simp only [inRangeSpanB, Bool.and_eq_true, BitVec.ule, decide_eq_true_eq]
+  have h1 : (1#64 : BitVec 64).toNat = 1 := rfl
+  have hLenNat : (BitVec.ofNat 64 pktLen).toNat = pktLen := by
+    simp only [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+  have hIdxNat : (BitVec.ofNat 64 idx).toNat = idx := by
+    simp only [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+  have hle1 : (1#64 : BitVec 64) ≤ BitVec.ofNat 64 pktLen := by
+    show (1#64 : BitVec 64).toNat ≤ (BitVec.ofNat 64 pktLen).toNat; omega
+  have hsub : (BitVec.ofNat 64 pktLen - 1#64).toNat = pktLen - 1 := by
+    rw [BitVec.toNat_sub_of_le hle1, hLenNat, h1]
+  have hre : (bufPtr + BitVec.ofNat 64 idx) - bufPtr = BitVec.ofNat 64 idx := by bv_omega
+  rw [hre, hsub, hIdxNat, hLenNat, h1]
+  omega
+
+private theorem fnv47_cmp_ult {idx pktLen : Nat} (hLt : idx < pktLen) (hLen : pktLen < 2 ^ 62) :
+    BitVec.ult (BitVec.ofNat 64 idx) (BitVec.ofNat 64 pktLen) = true := by
+  simp only [BitVec.ult, decide_eq_true_eq, BitVec.toNat_ofNat]
+  rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+  exact hLt
+
+private theorem fnv47_cmp_not_ult_eq (pktLen : Nat) :
+    BitVec.ult (BitVec.ofNat 64 pktLen) (BitVec.ofNat 64 pktLen) = false := by
+  simp [BitVec.ult]
+
+private theorem fnv47_test_pos_not_le {pktLen : Nat} (hPos : 0 < pktLen) (hLen : pktLen < 2 ^ 62) :
+    evalCond .le (logicFlags (BitVec.ofNat 64 pktLen &&& BitVec.ofNat 64 pktLen)) = some false := by
+  rw [BitVec.and_self]
+  have hNz : (BitVec.ofNat 64 pktLen == 0#64) = false := by
+    apply beq_false_of_ne
+    intro h
+    have ht := congrArg BitVec.toNat h
+    simp only [BitVec.toNat_ofNat] at ht
+    rw [Nat.mod_eq_of_lt (by omega)] at ht
+    change pktLen = 0 at ht
+    omega
+  have hMsb : (BitVec.ofNat 64 pktLen).msb = false := by
+    rw [BitVec.msb_eq_decide]
+    simp only [BitVec.toNat_ofNat, decide_eq_false_iff_not]
+    rw [Nat.mod_eq_of_lt (by omega)]
+    omega
+  simp [evalCond, logicFlags, hNz, hMsb]
+
+/-! O(1) single-step reduction lemmas for `execMemLoopLogged` (fast elaboration & 8 MiB `nanoda_bin`). -/
+
+private theorem stepLog_movImm64 {fuel pc nextPc : Nat} {prog : List DecodedMemInstr}
+    {retAddr : BitVec 64} {st : MemState} {dst : Reg} {imm : BitVec 64}
+    (hf : findInstr prog pc = some ⟨pc, nextPc, .movImm .w64 dst imm⟩) :
+    execMemLoopLogged (fuel + 1) prog pc retAddr st =
+      execMemLoopLogged fuel prog nextPc retAddr (setReg64 st dst imm) := by
+  simp only [execMemLoopLogged, hf, execMemInstr, instrIssuedAccesses, List.nil_append]
+  cases execMemLoopLogged fuel prog nextPc retAddr (setReg64 st dst imm) <;> rfl
+
+private theorem stepLog_testRR64 {fuel pc nextPc : Nat} {prog : List DecodedMemInstr}
+    {retAddr : BitVec 64} {st : MemState} {lhs rhs : Reg}
+    (hf : findInstr prog pc = some ⟨pc, nextPc, .testRR .w64 lhs rhs⟩) :
+    execMemLoopLogged (fuel + 1) prog pc retAddr st =
+      execMemLoopLogged fuel prog nextPc retAddr
+        { st with flags := logicFlags (getReg64 st lhs &&& getReg64 st rhs) } := by
+  simp only [execMemLoopLogged, hf, execMemInstr, instrIssuedAccesses, List.nil_append]
+  cases execMemLoopLogged fuel prog nextPc retAddr _ <;> rfl
+
+private theorem stepLog_xor32_self {fuel pc nextPc : Nat} {prog : List DecodedMemInstr}
+    {retAddr : BitVec 64} {st : MemState} {r : Reg}
+    (hf : findInstr prog pc = some ⟨pc, nextPc, .aluRR .w32 .xor r r⟩) :
+    execMemLoopLogged (fuel + 1) prog pc retAddr st =
+      execMemLoopLogged fuel prog nextPc retAddr
+        { setReg64 st r 0#64 with
+          flags := { zf := some true, sf := some false, of := some false, cf := some false } } := by
+  have hSelf : regEqb r r = true := by cases r <;> rfl
+  simp only [execMemLoopLogged, hf, execMemInstr, hSelf, instrIssuedAccesses, List.nil_append]
+  cases execMemLoopLogged fuel prog nextPc retAddr _ <;> rfl
+
+private theorem stepLog_xor64_ne {fuel pc nextPc : Nat} {prog : List DecodedMemInstr}
+    {retAddr : BitVec 64} {st : MemState} {dst src : Reg}
+    (hf : findInstr prog pc = some ⟨pc, nextPc, .aluRR .w64 .xor dst src⟩)
+    (hne : regEqb dst src = false) :
+    execMemLoopLogged (fuel + 1) prog pc retAddr st =
+      execMemLoopLogged fuel prog nextPc retAddr
+        { setReg64 st dst (getReg64 st dst ^^^ getReg64 st src) with
+          flags := logicFlags (getReg64 st dst ^^^ getReg64 st src) } := by
+  simp only [execMemLoopLogged, hf, execMemInstr, hne, aluEval, instrIssuedAccesses, List.nil_append]
+  cases execMemLoopLogged fuel prog nextPc retAddr _ <;> rfl
+
+private theorem stepLog_imul2_64 {fuel pc nextPc : Nat} {prog : List DecodedMemInstr}
+    {retAddr : BitVec 64} {st : MemState} {dst src : Reg}
+    (hf : findInstr prog pc = some ⟨pc, nextPc, .imul2 .w64 dst src⟩) :
+    let a := getReg64 st dst; let b := getReg64 st src; let r := a * b
+    let ov := BitVec.signExtend 128 a * BitVec.signExtend 128 b != BitVec.signExtend 128 r
+    execMemLoopLogged (fuel + 1) prog pc retAddr st =
+      execMemLoopLogged fuel prog nextPc retAddr
+        { setReg64 st dst r with flags := { zf := none, sf := none, of := some ov, cf := some ov } } := by
+  simp only [execMemLoopLogged, hf, execMemInstr, instrIssuedAccesses, List.nil_append]
+  cases execMemLoopLogged fuel prog nextPc retAddr _ <;> rfl
+
+private theorem stepLog_inc64 {fuel pc nextPc : Nat} {prog : List DecodedMemInstr}
+    {retAddr : BitVec 64} {st : MemState} {dst : Reg}
+    (hf : findInstr prog pc = some ⟨pc, nextPc, .inc .w64 dst⟩) :
+    let a := getReg64 st dst
+    execMemLoopLogged (fuel + 1) prog pc retAddr st =
+      execMemLoopLogged fuel prog nextPc retAddr
+        { setReg64 st dst (a + 1#64) with flags := { addFlags a 1#64 with cf := st.flags.cf } } := by
+  simp only [execMemLoopLogged, hf, execMemInstr, instrIssuedAccesses, List.nil_append]
+  cases execMemLoopLogged fuel prog nextPc retAddr _ <;> rfl
+
+private theorem stepLog_cmp64 {fuel pc nextPc : Nat} {prog : List DecodedMemInstr}
+    {retAddr : BitVec 64} {st : MemState} {lhs rhs : Reg}
+    (hf : findInstr prog pc = some ⟨pc, nextPc, .aluRR .w64 .cmp lhs rhs⟩) :
+    execMemLoopLogged (fuel + 1) prog pc retAddr st =
+      execMemLoopLogged fuel prog nextPc retAddr
+        { st with flags := subFlags (getReg64 st lhs) (getReg64 st rhs) } := by
+  simp only [execMemLoopLogged, hf, execMemInstr, aluEval, instrIssuedAccesses, List.nil_append]
+  cases execMemLoopLogged fuel prog nextPc retAddr _ <;> rfl
+
+private theorem stepLog_loadZx8 {fuel pc nextPc : Nat} {prog : List DecodedMemInstr}
+    {retAddr : BitVec 64} {st : MemState} {dst : Reg} {ea : MemAddr}
+    (hf : findInstr prog pc = some ⟨pc, nextPc, .loadZx8 dst ea⟩) :
+    let addr := evalMemAddr st ea
+    let p := readMem8Checked st addr
+    execMemLoopLogged (fuel + 1) prog pc retAddr st =
+      match execMemLoopLogged fuel prog nextPc retAddr (setReg64 p.2 dst (BitVec.zeroExtend 64 p.1)) with
+      | none => none
+      | some (post, restAcc) => some (post, IssuedAccess.read addr 1 :: restAcc) := by
+  simp only [execMemLoopLogged, hf, execMemInstr, instrIssuedAccesses, List.cons_append, List.nil_append]
+
+private theorem stepLog_jcc {fuel pc nextPc tgt : Nat} {prog : List DecodedMemInstr}
+    {retAddr : BitVec 64} {st : MemState} {cc : CondCode} {b : Bool}
+    (hf : findInstr prog pc = some ⟨pc, nextPc, .jcc cc tgt⟩)
+    (hc : evalCond cc st.flags = some b) :
+    execMemLoopLogged (fuel + 1) prog pc retAddr st =
+      execMemLoopLogged fuel prog (if b then tgt else nextPc) retAddr st := by
+  cases b <;> simp only [execMemLoopLogged, hf, hc, Bool.cond_true, Bool.cond_false, ↓reduceIte,
+    Bool.false_eq_true]
+
+private theorem stepLog_ret_ok {fuel pc nextPc : Nat} {prog : List DecodedMemInstr}
+    {retAddr : BitVec 64} {st : MemState}
+    (hf : findInstr prog pc = some ⟨pc, nextPc, .ret⟩)
+    (hr : st.rspDirty = false) (hs : st.stack = []) (ha : st.stackAlloc = 0) (hfl : st.fault = false) :
+    execMemLoopLogged (fuel + 1) prog pc retAddr st =
+      some ({
+        rax := st.rax, rbx := st.rbx, rbp := st.rbp,
+        r12 := st.r12, r13 := st.r13, r14 := st.r14, r15 := st.r15,
+        rsp := st.rsp + 8#64, retPc := retAddr, flags := st.flags, mem := st.mem
+      }, []) := by
+  simp only [execMemLoopLogged, hf, hr, hs, ha, hfl, Bool.cond_false]
+
+private theorem fnv47_find_00 : findInstr fnv1aDecodedMemProg 0x00 = some ⟨0x00, 0x0A, .movImm .w64 .rax 0xcbf29ce484222325#64⟩ := rfl
+private theorem fnv47_find_0A : findInstr fnv1aDecodedMemProg 0x0A = some ⟨0x0A, 0x0D, .testRR .w64 .rsi .rsi⟩ := rfl
+private theorem fnv47_find_0D : findInstr fnv1aDecodedMemProg 0x0D = some ⟨0x0D, 0x0F, .jcc .le 0x2E⟩ := rfl
+private theorem fnv47_find_0F : findInstr fnv1aDecodedMemProg 0x0F = some ⟨0x0F, 0x19, .movImm .w64 .r8 0x00000100000001b3#64⟩ := rfl
+private theorem fnv47_find_19 : findInstr fnv1aDecodedMemProg 0x19 = some ⟨0x19, 0x1B, .aluRR .w32 .xor .rcx .rcx⟩ := rfl
+private theorem fnv47_find_1B : findInstr fnv1aDecodedMemProg 0x1B = some ⟨0x1B, 0x1F, .loadZx8 .rdx { base := some .rdi, index := some (.rcx, 0), disp := none }⟩ := rfl
+private theorem fnv47_find_1F : findInstr fnv1aDecodedMemProg 0x1F = some ⟨0x1F, 0x22, .aluRR .w64 .xor .rax .rdx⟩ := rfl
+private theorem fnv47_find_22 : findInstr fnv1aDecodedMemProg 0x22 = some ⟨0x22, 0x26, .imul2 .w64 .rax .r8⟩ := rfl
+private theorem fnv47_find_26 : findInstr fnv1aDecodedMemProg 0x26 = some ⟨0x26, 0x29, .inc .w64 .rcx⟩ := rfl
+private theorem fnv47_find_29 : findInstr fnv1aDecodedMemProg 0x29 = some ⟨0x29, 0x2C, .aluRR .w64 .cmp .rcx .rsi⟩ := rfl
+private theorem fnv47_find_2C : findInstr fnv1aDecodedMemProg 0x2C = some ⟨0x2C, 0x2E, .jcc .b 0x1B⟩ := rfl
+private theorem fnv47_find_2E : findInstr fnv1aDecodedMemProg 0x2E = some ⟨0x2E, 0x2F, .ret⟩ := rfl
+
+private theorem fnv47_alu_4steps {fuel : Nat} {retAddr : BitVec 64} (st : MemState) :
+    execMemLoopLogged (fuel + 4) fnv1aDecodedMemProg 0x1F retAddr st =
+      execMemLoopLogged fuel fnv1aDecodedMemProg 0x2C retAddr
+        { st with
+          rax := (st.rax ^^^ st.rdx) * st.r8,
+          rcx := st.rcx + 1#64,
+          flags := subFlags (st.rcx + 1#64) st.rsi } := by
+  rw [stepLog_xor64_ne fnv47_find_1F rfl]
+  rw [stepLog_imul2_64 fnv47_find_22]
+  rw [stepLog_inc64 fnv47_find_26]
+  rw [stepLog_cmp64 fnv47_find_29]
+  rfl
+
+private theorem readMem8Checked_ok (st : MemState) (addr : BitVec 64)
+    (ha : st.stackAlloc = 0) (hf : st.fault = false) (hcan : canReadCaller st addr 1 = true) :
+    readMem8Checked st addr = (readU8Bv st.mem addr, st) := by
+  cases st
+  dsimp only at ha hf
+  subst ha
+  subst hf
+  simp only [readMem8Checked, hcan, Bool.not_true, Bool.or_false]
+
+private theorem fnv47_body_one_iter {fuel : Nat} {retAddr : BitVec 64}
+    (bufPtr : BitVec 64) (pktLen idx : Nat) (h : BitVec 64) (m : Mem) (st : MemState)
+    (hIdxLt : idx < pktLen) (hLen : pktLen < 2 ^ 62)
+    (hrdi : st.rdi = bufPtr) (hrsi : st.rsi = BitVec.ofNat 64 pktLen)
+    (hrcx : st.rcx = BitVec.ofNat 64 idx) (hrax : st.rax = h)
+    (hr8 : st.r8 = 0x00000100000001b3#64) (hmem : st.mem = m)
+    (hread : st.readable = [(bufPtr, BitVec.ofNat 64 pktLen)])
+    (hwrit : st.writable = []) (hstackAlloc : st.stackAlloc = 0)
+    (hfault : st.fault = false) :
+    execMemLoopLogged (fuel + 5) fnv1aDecodedMemProg 0x1B retAddr st =
+      (match execMemLoopLogged fuel fnv1aDecodedMemProg 0x2C retAddr
+          { st with
+            rax := (h ^^^ BitVec.zeroExtend 64 (m (bufPtr + BitVec.ofNat 64 idx)).toBitVec) *
+              0x00000100000001b3#64,
+            rcx := BitVec.ofNat 64 (idx + 1),
+            rdx := BitVec.zeroExtend 64 (m (bufPtr + BitVec.ofNat 64 idx)).toBitVec,
+            rsi := BitVec.ofNat 64 pktLen,
+            r8 := 0x00000100000001b3#64,
+            flags := subFlags (BitVec.ofNat 64 (idx + 1)) (BitVec.ofNat 64 pktLen) } with
+       | none => none
+       | some (post, restAcc) =>
+           some (post, IssuedAccess.read (bufPtr + BitVec.ofNat 64 idx) 1 :: restAcc)) := by
+  have hInSp : inRangeSpanB (bufPtr + BitVec.ofNat 64 idx) 1 (bufPtr, BitVec.ofNat 64 pktLen) = true :=
+    inRangeSpanB_byte_at_idx hIdxLt hLen
+  have hIncEq : BitVec.ofNat 64 idx + 1#64 = BitVec.ofNat 64 (idx + 1) := by
+    rw [← BitVec.ofNat_add]
+  have hFuel : fuel + 5 = (fuel + 4) + 1 := by omega
+  rw [hFuel, stepLog_loadZx8 fnv47_find_1B]
+  have hAddr : evalMemAddr st { base := some .rdi, index := some (.rcx, 0), disp := none } =
+      bufPtr + BitVec.ofNat 64 idx := by
+    simp only [evalMemAddr, getReg64, hrdi, hrcx]
+  have hCan : canReadCaller st (bufPtr + BitVec.ofNat 64 idx) 1 = true := by
+    simp only [canReadCaller, inAnyRangeSpanB, hread, hwrit, hInSp, Bool.or_false]
+  have hRead8 : readMem8Checked st (bufPtr + BitVec.ofNat 64 idx) =
+      ((m (bufPtr + BitVec.ofNat 64 idx)).toBitVec, st) := by
+    rw [readMem8Checked_ok st _ hstackAlloc hfault hCan, hmem]; rfl
+  rw [hAddr, hRead8, fnv47_alu_4steps]
+  dsimp only [setReg64]
+  rw [hrax, hr8, hrcx, hrsi, hIncEq]
+
+private theorem fnv47_jcc_exit {fuel : Nat} {retAddr : BitVec 64} {st : MemState}
+    (hCond : evalCond .b st.flags = some false)
+    (hrsp : st.rspDirty = false) (hstack : st.stack = [])
+    (hstackAlloc : st.stackAlloc = 0) (hfault : st.fault = false) :
+    execMemLoopLogged (fuel + 2) fnv1aDecodedMemProg 0x2C retAddr st =
+      some ({ rax := st.rax, rbx := st.rbx, rbp := st.rbp,
+              r12 := st.r12, r13 := st.r13, r14 := st.r14, r15 := st.r15,
+              rsp := st.rsp + 8#64, retPc := retAddr,
+              flags := st.flags, mem := st.mem }, []) := by
+  have h1 : fuel + 2 = (fuel + 1) + 1 := by omega
+  rw [h1, stepLog_jcc fnv47_find_2C hCond]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  exact stepLog_ret_ok fnv47_find_2E hrsp hstack hstackAlloc hfault
+
+private theorem fnv47_jcc_loop {fuel : Nat} {retAddr : BitVec 64} {st : MemState}
+    (hCond : evalCond .b st.flags = some true) :
+    execMemLoopLogged (fuel + 1) fnv1aDecodedMemProg 0x2C retAddr st =
+      execMemLoopLogged fuel fnv1aDecodedMemProg 0x1B retAddr st := by
+  rw [stepLog_jcc fnv47_find_2C hCond]
+  simp only [↓reduceIte]
+
+private theorem fnv1aFoldAux_succ (prime : BitVec 64) (m : Mem) (bufPtr : BitVec 64)
+    (idx rem : Nat) (h : BitVec 64) :
+    fnv1aFoldAux prime m bufPtr (rem + 1) idx h =
+      fnv1aFoldAux prime m bufPtr rem (idx + 1)
+        ((h ^^^ BitVec.zeroExtend 64 (m (bufPtr + BitVec.ofNat 64 idx)).toBitVec) * prime) := rfl
+
+private theorem fnv1aFoldFrom_succ (m : Mem) (bufPtr : BitVec 64) (idx rem : Nat) (h : BitVec 64) :
+    fnv1aFoldFrom m bufPtr idx (rem + 1) h =
+      fnv1aFoldFrom m bufPtr (idx + 1) rem
+        ((h ^^^ BitVec.zeroExtend 64 (m (bufPtr + BitVec.ofNat 64 idx)).toBitVec) *
+         0x00000100000001b3#64) :=
+  fnv1aFoldAux_succ 0x00000100000001b3#64 m bufPtr idx rem h
+
+private theorem fnv1aExpectedTraceFrom_succ (bufPtr : BitVec 64) (idx rem : Nat) :
+    fnv1aExpectedTraceFrom bufPtr idx (rem + 1) =
+      IssuedAccess.read (bufPtr + BitVec.ofNat 64 idx) 1 ::
+        fnv1aExpectedTraceFrom bufPtr (idx + 1) rem := rfl
+
+private theorem fnv47_body_step_loop (bufPtr : BitVec 64) (pktLen : Nat) (m : Mem)
+    (hLen : pktLen < 2 ^ 62) :
+    ∀ (rem idx : Nat) (h : BitVec 64) (st : MemState),
+      0 < rem → idx + rem = pktLen →
+      st.rdi = bufPtr →
+      st.rsi = BitVec.ofNat 64 pktLen →
+      st.rcx = BitVec.ofNat 64 idx →
+      st.rax = h →
+      st.r8 = 0x00000100000001b3#64 →
+      st.mem = m →
+      st.readable = [(bufPtr, BitVec.ofNat 64 pktLen)] →
+      st.writable = [] →
+      st.stackAlloc = 0 →
+      st.stack = [] →
+      st.rspDirty = false →
+      st.fault = false →
+      ∃ post : MemAbiPostState,
+        execMemLoopLogged (1 + 6 * rem) fnv1aDecodedMemProg 0x1B 0x0000000000401000#64 st =
+          some (post, fnv1aExpectedTraceFrom bufPtr idx rem) ∧
+        post.rax = fnv1aFoldFrom m bufPtr idx rem h ∧
+        post.mem = m := by
+  intro rem
+  induction rem with
+  | zero => intro _ _ _ hPos; omega
+  | succ r ih =>
+      intro idx h st _ hSum hrdi hrsi hrcx hrax hr8 hmem hread hwrit hstackAlloc hstack hrsp hfault
+      have hIdxLt : idx < pktLen := by omega
+      have hFuel : 1 + 6 * (r + 1) = ((1 + 6 * r) + 1) + 5 := by omega
+      rw [hFuel, fnv47_body_one_iter bufPtr pktLen idx h m st hIdxLt hLen
+        hrdi hrsi hrcx hrax hr8 hmem hread hwrit hstackAlloc hfault]
+      cases r with
+      | zero =>
+          have hEqLen : idx + 1 = pktLen := by omega
+          have hNotUlt : BitVec.ult (BitVec.ofNat 64 (idx + 1)) (BitVec.ofNat 64 pktLen) = false := by
+            rw [hEqLen]; exact fnv47_cmp_not_ult_eq pktLen
+          have hCond : evalCond .b (subFlags (BitVec.ofNat 64 (idx + 1)) (BitVec.ofNat 64 pktLen)) = some false := by
+            simp only [evalCond, subFlags, hNotUlt]
+          have hFuel2 : 1 + 6 * 0 + 1 = 0 + 2 := rfl
+          rw [hFuel2, fnv47_jcc_exit (fuel := 0)]
+          · rw [fnv1aExpectedTraceFrom_succ, fnv1aFoldFrom_succ]
+            exact ⟨_, rfl, rfl, hmem⟩
+          · exact hCond
+          · exact hrsp
+          · exact hstack
+          · exact hstackAlloc
+          · exact hfault
+      | succ r' =>
+          have hNextLt : idx + 1 < pktLen := by omega
+          have hUlt : BitVec.ult (BitVec.ofNat 64 (idx + 1)) (BitVec.ofNat 64 pktLen) = true :=
+            fnv47_cmp_ult hNextLt hLen
+          have hCond : evalCond .b (subFlags (BitVec.ofNat 64 (idx + 1)) (BitVec.ofNat 64 pktLen)) = some true := by
+            simp only [evalCond, subFlags, hUlt]
+          rw [fnv47_jcc_loop hCond]
+          rcases ih (idx + 1)
+              ((h ^^^ BitVec.zeroExtend 64 (m (bufPtr + BitVec.ofNat 64 idx)).toBitVec) *
+               0x00000100000001b3#64)
+              { st with
+                rax := (h ^^^ BitVec.zeroExtend 64 (m (bufPtr + BitVec.ofNat 64 idx)).toBitVec) *
+                  0x00000100000001b3#64,
+                rcx := BitVec.ofNat 64 (idx + 1),
+                rdx := BitVec.zeroExtend 64 (m (bufPtr + BitVec.ofNat 64 idx)).toBitVec,
+                rsi := BitVec.ofNat 64 pktLen,
+                r8 := 0x00000100000001b3#64,
+                flags := subFlags (BitVec.ofNat 64 (idx + 1)) (BitVec.ofNat 64 pktLen) }
+              (Nat.succ_pos r') (by omega) hrdi rfl rfl rfl rfl hmem hread hwrit
+              hstackAlloc hstack hrsp hfault with
+            ⟨post, hRec, hPostRax, hPostMem⟩
+          rw [hRec, fnv1aExpectedTraceFrom_succ, fnv1aFoldFrom_succ]
+          exact ⟨post, rfl, hPostRax, hPostMem⟩
+
+private theorem fnv47_entry_zero {fuel : Nat} (bufPtr : BitVec 64) (m : Mem) :
+    execMemLoopLogged (fuel + 4) fnv1aDecodedMemProg 0x00 (mkX86PktInit bufPtr 0 m).retAddr
+      (initMemStateFromAbi [] (mkX86PktInit bufPtr 0 m)) =
+      some ({ rax := 0xcbf29ce484222325#64, rbx := 0#64, rbp := 0#64,
+              r12 := 0#64, r13 := 0#64, r14 := 0#64, r15 := 0#64,
+              rsp := 0x00007fffffffe000#64 + 8#64, retPc := 0x0000000000401000#64,
+              flags := logicFlags (0#64 &&& 0#64), mem := m }, []) := by
+  have h1 : fuel + 4 = ((fuel + 1) + 1) + 1 + 1 := by omega
+  rw [h1, stepLog_movImm64 fnv47_find_00, stepLog_testRR64 fnv47_find_0A]
+  dsimp only [getReg64, setReg64, initMemStateFromAbi, mkX86PktInit, defaultMemAbiInit]
+  rw [stepLog_jcc (b := true) fnv47_find_0D rfl]
+  simp only [↓reduceIte]
+  exact stepLog_ret_ok fnv47_find_2E rfl rfl rfl rfl
+
+private theorem fnv47_entry_pos {fuel : Nat} (bufPtr : BitVec 64) (pktLen : Nat) (m : Mem)
+    (hNotLe : evalCond .le (logicFlags (BitVec.ofNat 64 pktLen &&& BitVec.ofNat 64 pktLen)) = some false) :
+    execMemLoopLogged (fuel + 5) fnv1aDecodedMemProg 0x00 (mkX86PktInit bufPtr pktLen m).retAddr
+      (initMemStateFromAbi [] (mkX86PktInit bufPtr pktLen m)) =
+      execMemLoopLogged fuel fnv1aDecodedMemProg 0x1B 0x0000000000401000#64
+        { initMemStateFromAbi [] (mkX86PktInit bufPtr pktLen m) with
+          rax := 0xcbf29ce484222325#64,
+          r8 := 0x00000100000001b3#64,
+          rcx := 0#64,
+          flags := logicFlags 0#64 } := by
+  have h1 : fuel + 5 = (((fuel + 1) + 1) + 1) + 1 + 1 := by omega
+  rw [h1, stepLog_movImm64 fnv47_find_00, stepLog_testRR64 fnv47_find_0A]
+  dsimp only [getReg64, setReg64, initMemStateFromAbi, mkX86PktInit, defaultMemAbiInit]
+  rw [stepLog_jcc fnv47_find_0D hNotLe]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  rw [stepLog_movImm64 fnv47_find_0F, stepLog_xor32_self fnv47_find_19]
+  rfl
+
+/-- Exact instrumented execution theorem for the verbatim 47-byte `fnv1a_hash_u8` x86_64 binary
+for ALL `bufPtr`, ALL `pktLen < 2^62`, and ALL initial memories `m`. -/
+theorem execX86MemAbiLogged_fnv1aHashU8Bytes47
+    (bufPtr : BitVec 64) (pktLen : Nat) (m : Mem) (hLen : pktLen < 2 ^ 62) :
+    ∃ post : MemAbiPostState,
+      execX86MemAbiLogged fnv1aHashU8Bytes47 [] (6 + 6 * pktLen) (mkX86PktInit bufPtr pktLen m) =
+        some (post, fnv1aExpectedTraceFrom bufPtr 0 pktLen) ∧
+      post.rax = fnv1aFoldFrom m bufPtr 0 pktLen 0xcbf29ce484222325#64 ∧
+      post.mem = m := by
+  simp only [execX86MemAbiLogged, decodeProgram_fnv1aHashU8Bytes47]
+  cases pktLen with
+  | zero =>
+      have hFuel0 : 6 + 6 * 0 = 2 + 4 := rfl
+      rw [hFuel0, fnv47_entry_zero (fuel := 2)]
+      exact ⟨_, rfl, rfl, rfl⟩
+  | succ k =>
+      have hNotLe := fnv47_test_pos_not_le (Nat.succ_pos k) hLen
+      have hFuel : 6 + 6 * (k + 1) = (1 + 6 * (k + 1)) + 5 := by omega
+      rw [hFuel, fnv47_entry_pos bufPtr (k + 1) m hNotLe]
+      exact fnv47_body_step_loop bufPtr (k + 1) m hLen (k + 1) 0 0xcbf29ce484222325#64 _
+        (Nat.succ_pos k) (Nat.zero_add (k + 1)) rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
+
+private theorem fnv1aFoldFrom_read_independent (bufPtr : BitVec 64) (pktLen : Nat)
+    (hnw : bufPtr.toNat + pktLen ≤ 2 ^ 64) (m1 m2 : Mem)
+    (hAgree : ∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen → m1 a = m2 a) :
+    ∀ (rem idx : Nat) (h : BitVec 64), idx + rem ≤ pktLen →
+      fnv1aFoldFrom m1 bufPtr idx rem h = fnv1aFoldFrom m2 bufPtr idx rem h := by
+  intro rem
+  induction rem with
+  | zero => intro _ _ _; rfl
+  | succ r ih =>
+      intro idx h hle
+      rw [fnv1aFoldFrom_succ, fnv1aFoldFrom_succ]
+      have hIn : byteInCpuBuf (bufPtr + BitVec.ofNat 64 idx) bufPtr pktLen :=
+        addr_in_cpu_buf (by omega) hnw
+      rw [hAgree _ hIn]
+      exact ih (idx + 1) _ (by omega)
+
+private theorem fnv1aExpectedTraceFrom_in_cpu_buf (bufPtr : BitVec 64) (pktLen : Nat)
+    (hnw : bufPtr.toNat + pktLen ≤ 2 ^ 64) :
+    ∀ (rem idx : Nat), idx + rem ≤ pktLen →
+      ∀ x ∈ fnv1aExpectedTraceFrom bufPtr idx rem, accessInsideCpuBuf x bufPtr pktLen := by
+  intro rem
+  induction rem with
+  | zero => intro _ _ _ hx; cases hx
+  | succ r ih =>
+      intro idx hle x hx
+      rcases List.mem_cons.mp hx with rfl | hx'
+      · exact addr_access_in_cpu_buf .read (by omega) hnw
+      · exact ih (idx + 1) (by omega) x hx'
+
+/-- **Constructive Real-x86_64 3-Tier Packet Processor (`fnv1aX86PktProcessor3Tier`)**:
+Instantiates `VerifiedX86PktProcessor3Tier` directly on the verbatim 47-byte `fnv1a_hash_u8`
+x86_64 machine code (`fnv1aHashU8Bytes47`), proving that every actual `movzbl (%rdi,%rcx), %edx`
+instruction executed by the 47-byte binary stays strictly inside `[bufPtr, bufPtr + pktLen)`. -/
+def fnv1aX86PktProcessor3Tier : VerifiedX86PktProcessor3Tier where
+  code := fnv1aHashU8Bytes47
+  fuelOfLen := fun n => 6 + 6 * n
+  writableOf := fun _ _ => []
+  terminates := by
+    intro bufPtr pktLen m _ hLen
+    rcases execX86MemAbiLogged_fnv1aHashU8Bytes47 bufPtr pktLen m hLen with ⟨post, hExec, _, _⟩
+    exact ⟨post, fnv1aExpectedTraceFrom bufPtr 0 pktLen, hExec⟩
+  write_isolated := by
+    intro bufPtr pktLen m post acc _ hLen hExec a _
+    rcases execX86MemAbiLogged_fnv1aHashU8Bytes47 bufPtr pktLen m hLen with ⟨post', hExec', _, hMem'⟩
+    have hEq := Option.some.inj (hExec.symm.trans hExec')
+    injection hEq with hP _
+    rw [hP, hMem']
+  read_independent := by
+    intro bufPtr pktLen m1 m2 post1 post2 acc1 acc2 hnw hLen hAgree h1 h2
+    rcases execX86MemAbiLogged_fnv1aHashU8Bytes47 bufPtr pktLen m1 hLen with ⟨p1, hp1, hRax1, hMem1⟩
+    rcases execX86MemAbiLogged_fnv1aHashU8Bytes47 bufPtr pktLen m2 hLen with ⟨p2, hp2, hRax2, hMem2⟩
+    have hEq1 := Option.some.inj (h1.symm.trans hp1)
+    have hEq2 := Option.some.inj (h2.symm.trans hp2)
+    injection hEq1 with hP1 hA1
+    injection hEq2 with hP2 hA2
+    rw [hP1, hP2, hA1, hA2, hRax1, hRax2, hMem1, hMem2]
+    exact ⟨fnv1aFoldFrom_read_independent bufPtr pktLen hnw m1 m2 hAgree pktLen 0 _ (by omega),
+           hAgree, rfl⟩
+  accesses_in_cpu_buf := by
+    intro bufPtr pktLen m post acc hnw hLen hExec x hx
+    rcases execX86MemAbiLogged_fnv1aHashU8Bytes47 bufPtr pktLen m hLen with ⟨p', hp', _, _⟩
+    have hEq := Option.some.inj (hExec.symm.trans hp')
+    injection hEq with _ hA
+    rw [hA] at hx
+    exact fnv1aExpectedTraceFrom_in_cpu_buf bufPtr pktLen hnw pktLen 0 (by omega) x hx
+
+/-- Concrete non-vacuity witness: running the real 47-byte `fnv1aHashU8Bytes47` binary via
+`execX86MemAbiLogged` on a 2-byte packet at `0x40000#64` emits the exact 2-entry
+instruction-derived trace `[IssuedAccess.read 0x40000 1, IssuedAccess.read 0x40001 1]`. -/
+theorem fnv1aX86PktProcessor3Tier_nonvacuous :
+    ∃ post : MemAbiPostState,
+      execX86MemAbiLogged fnv1aHashU8Bytes47 [] (6 + 6 * 2) (mkX86PktInit 0x40000#64 2 emptyMem) =
+        some (post, [IssuedAccess.read 0x40000#64 1, IssuedAccess.read 0x40001#64 1]) ∧
+      post.mem = emptyMem := by
+  rcases execX86MemAbiLogged_fnv1aHashU8Bytes47 0x40000#64 2 emptyMem (by omega) with
+    ⟨post, hExec, _, hMem⟩
+  exact ⟨post, hExec, hMem⟩
+
+/-! ### 9.5 Real x86_64 Machine-Code Negative Control (`neg_x86_forbidden_load_and_discard_refuted`) -/
+
+/-- Real 6-byte x86_64 machine code that loads 1 byte from `(%rdx)` (forbidden device address),
+immediately discards it by zeroing `%eax`, and returns `0`:
+```
+0x00: 0F B6 02    movzbl (%rdx), %eax
+0x03: 31 C0       xorl   %eax, %eax
+0x05: C3          retq
+``` -/
+def forbiddenLoadDiscardX86Bytes : List UInt8 :=
+  [0x0F, 0xB6, 0x02, 0x31, 0xC0, 0xC3]
+
+def forbiddenLoadDiscardDecodedProg : List DecodedMemInstr := [
+  ⟨0x00, 0x03, .loadZx8 .rax { base := some .rdx, index := none, disp := none }⟩,
+  ⟨0x03, 0x05, .aluRR .w32 .xor .rax .rax⟩,
+  ⟨0x05, 0x06, .ret⟩
+]
+
+private theorem dec_forb_00 :
+    decodeOne 0x00 6 forbiddenLoadDiscardX86Bytes =
+      some (⟨0x00, 0x03, .loadZx8 .rax { base := some .rdx, index := none, disp := none }⟩,
+        [0x31, 0xC0, 0xC3]) := rfl
+private theorem dec_forb_03 :
+    decodeOne 0x03 6 [0x31, 0xC0, 0xC3] =
+      some (⟨0x03, 0x05, .aluRR .w32 .xor .rax .rax⟩, [0xC3]) := rfl
+private theorem dec_forb_05 :
+    decodeOne 0x05 6 [0xC3] = some (⟨0x05, 0x06, .ret⟩, []) := rfl
+
+theorem decodeProgram_forbiddenLoadDiscardX86Bytes :
+    decodeProgram forbiddenLoadDiscardX86Bytes = some forbiddenLoadDiscardDecodedProg := by
+  unfold decodeProgram forbiddenLoadDiscardDecodedProg
+  refine decodeLoop_cons_step dec_forb_00 ?_
+  refine decodeLoop_cons_step dec_forb_03 ?_
+  refine decodeLoop_cons_step dec_forb_05 rfl
+
+/-- Initial state where `%rdx = devAddr` is hardware-readable (modeling Ring-0 flat memory
+without per-descriptor hardware isolation) alongside `[bufPtr, bufPtr + pktLen)`. -/
+@[simp] def mkForbiddenLoadInit (bufPtr : BitVec 64) (pktLen : Nat) (devAddr : BitVec 64)
+    (m : Mem) : MemAbiInitState :=
+  defaultMemAbiInit bufPtr (BitVec.ofNat 64 pktLen) devAddr 0#64 m
+    [(bufPtr, BitVec.ofNat 64 pktLen), (devAddr, 1#64)]
+
+private theorem inRangeSpanB_self_1 (addr : BitVec 64) :
+    inRangeSpanB addr 1 (addr, 1#64) = true := by
+  simp [inRangeSpanB]
+
+private theorem forb_find_00 : findInstr forbiddenLoadDiscardDecodedProg 0x00 =
+    some ⟨0x00, 0x03, .loadZx8 .rax { base := some .rdx, index := none, disp := none }⟩ := rfl
+private theorem forb_find_03 : findInstr forbiddenLoadDiscardDecodedProg 0x03 =
+    some ⟨0x03, 0x05, .aluRR .w32 .xor .rax .rax⟩ := rfl
+private theorem forb_find_05 : findInstr forbiddenLoadDiscardDecodedProg 0x05 =
+    some ⟨0x05, 0x06, .ret⟩ := rfl
+
+theorem execX86MemAbiLogged_forbiddenLoadDiscardX86
+    (bufPtr : BitVec 64) (pktLen : Nat) (devAddr : BitVec 64) (m : Mem) :
+    ∃ post : MemAbiPostState,
+      execX86MemAbiLogged forbiddenLoadDiscardX86Bytes [] 4
+        (mkForbiddenLoadInit bufPtr pktLen devAddr m) =
+        some (post, [IssuedAccess.read devAddr 1]) ∧
+      post.rax = 0#64 ∧
+      post.mem = m := by
+  have hSpan : inRangeSpanB devAddr 1 (devAddr, 1#64) = true := inRangeSpanB_self_1 devAddr
+  simp only [execX86MemAbiLogged, decodeProgram_forbiddenLoadDiscardX86Bytes]
+  rw [stepLog_loadZx8 forb_find_00]
+  have hAddr : evalMemAddr (initMemStateFromAbi [] (mkForbiddenLoadInit bufPtr pktLen devAddr m))
+      { base := some .rdx, index := none, disp := none } = devAddr := rfl
+  have hRead : readMem8Checked (initMemStateFromAbi [] (mkForbiddenLoadInit bufPtr pktLen devAddr m)) devAddr =
+      ((m devAddr).toBitVec, initMemStateFromAbi [] (mkForbiddenLoadInit bufPtr pktLen devAddr m)) := by
+    simp only [readMem8Checked, canReadCaller, inAnyRangeSpanB, readU8Bv,
+      initMemStateFromAbi, mkForbiddenLoadInit, defaultMemAbiInit, hSpan,
+      Bool.or_true, Bool.or_false, Bool.not_true]
+  rw [hAddr, hRead]
+  rw [stepLog_xor32_self forb_find_03]
+  rw [stepLog_ret_ok (fuel := 1) forb_find_05 rfl rfl rfl rfl]
+  exact ⟨_, rfl, rfl, rfl⟩
+
+/-- **Real x86_64 Machine-Code Negative Control (`neg_x86_forbidden_load_and_discard_refuted`)**:
+Mathematically proves over the REAL 6-byte x86_64 binary `forbiddenLoadDiscardX86Bytes`
+(`movzbl (%rdx), %eax; xorl %eax, %eax; retq`) at `devAddr = 0x50000#64` outside CPU buffer
+`[0x40000#64, 0x40040#64)` that:
+1. Its memory effect satisfies **Tier 1** (write-isolated: `post.mem = m` for every `m`), AND
+2. Its observable output satisfies **Tier 2** (read-independent: `post.rax = 0#64`, `post.mem = m`,
+   and trace `[IssuedAccess.read 0x50000#64 1]` are 100% invariant to arbitrary device-memory changes),
+3. YET **EVERY** `execX86MemAbiLogged` execution (and its `execX86MemLogged` multi-step trace)
+   **FORCIBLY** contains `IssuedAccess.read 0x50000#64 1` (impossible to dodge by returning `[]`!),
+   refuting `tier3AccessesInCpuBuf`! -/
+theorem neg_x86_forbidden_load_and_discard_refuted :
+    let devAddr : BitVec 64 := 0x50000#64
+    let bufPtr  : BitVec 64 := 0x40000#64
+    let pktLen  : Nat := 64
+    -- 1. Real x86_64 execution succeeds for EVERY memory `m`, satisfies Tier 1 & Tier 2,
+    --    and FORCIBLY emits `IssuedAccess.read 0x50000#64 1` in its instruction-derived trace:
+    (∀ (m : Mem) (post : MemAbiPostState) (acc : List IssuedAccess),
+      execX86MemAbiLogged forbiddenLoadDiscardX86Bytes [] 4
+        (mkForbiddenLoadInit bufPtr pktLen devAddr m) = some (post, acc) →
+        post.rax = 0#64 ∧
+        post.mem = m ∧
+        IssuedAccess.read devAddr 1 ∈ acc ∧
+        ¬ (∀ x ∈ acc, accessInsideCpuBuf x bufPtr pktLen)) ∧
+    -- 2. Tier 2 (read-independence across arbitrary device-memory mutations) holds on the real x86_64 binary:
+    (∀ (m1 m2 : Mem) (p1 p2 : MemAbiPostState) (a1 a2 : List IssuedAccess),
+      execX86MemAbiLogged forbiddenLoadDiscardX86Bytes [] 4
+        (mkForbiddenLoadInit bufPtr pktLen devAddr m1) = some (p1, a1) →
+      execX86MemAbiLogged forbiddenLoadDiscardX86Bytes [] 4
+        (mkForbiddenLoadInit bufPtr pktLen devAddr m2) = some (p2, a2) →
+      p1.rax = p2.rax ∧ a1 = a2) ∧
+    -- 3. Concrete witness: real `execX86MemLogged` multi-step trace forcibly contains `IssuedAccess.read 0x50000#64 1`:
+    (∃ (n : Nat) (sRet : X86MemExecState) (acc : List IssuedAccess),
+      execX86MemLogged forbiddenLoadDiscardX86Bytes n
+        (0, initMemStateFromAbi [] (mkForbiddenLoadInit bufPtr pktLen devAddr emptyMem)) sRet acc ∧
+      IssuedAccess.read devAddr 1 ∈ acc ∧
+      ¬ (∀ x ∈ acc, accessInsideCpuBuf x bufPtr pktLen)) := by
+  intro devAddr bufPtr pktLen
+  have hForb : ¬ byteInCpuBuf devAddr bufPtr pktLen := by
+    intro ⟨_, hlt, _⟩
+    exact absurd hlt (by decide)
+  have hRefute : ∀ x : IssuedAccess, x = IssuedAccess.read devAddr 1 →
+      ¬ accessInsideCpuBuf x bufPtr pktLen := by
+    intro x hx hIn
+    subst hx
+    have hTouch : accessTouchesAddr (IssuedAccess.read devAddr 1) devAddr :=
+      ⟨0, Nat.zero_lt_one, by simp⟩
+    exact hForb (accessInsideCpuBuf_byte_in_buf hIn hTouch)
+  refine ⟨?_, ?_, ?_⟩
+  · intro m post acc hExec
+    rcases execX86MemAbiLogged_forbiddenLoadDiscardX86 bufPtr pktLen devAddr m with
+      ⟨p', hp', hRax', hMem'⟩
+    have hEq := Option.some.inj (hExec.symm.trans hp')
+    injection hEq with hP hA
+    rw [hP, hA]
+    refine ⟨hRax', hMem', List.Mem.head _, ?_⟩
+    intro hAll
+    exact hRefute _ rfl (hAll _ (List.Mem.head _))
+  · intro m1 m2 p1 p2 a1 a2 h1 h2
+    rcases execX86MemAbiLogged_forbiddenLoadDiscardX86 bufPtr pktLen devAddr m1 with
+      ⟨p1', hp1', hRax1', _⟩
+    rcases execX86MemAbiLogged_forbiddenLoadDiscardX86 bufPtr pktLen devAddr m2 with
+      ⟨p2', hp2', hRax2', _⟩
+    have hEq1 := Option.some.inj (h1.symm.trans hp1')
+    have hEq2 := Option.some.inj (h2.symm.trans hp2')
+    injection hEq1 with hP1 hA1
+    injection hEq2 with hP2 hA2
+    rw [hP1, hP2, hA1, hA2, hRax1', hRax2']
+    exact ⟨rfl, rfl⟩
+  · rcases execX86MemAbiLogged_forbiddenLoadDiscardX86 bufPtr pktLen devAddr emptyMem with
+      ⟨post, hExec, _, _⟩
+    rcases execX86MemAbiLogged_to_execX86MemLogged hExec with ⟨n, sRet, _, hRel, _, _⟩
+    refine ⟨n, sRet, [IssuedAccess.read devAddr 1], hRel, List.Mem.head _, ?_⟩
+    intro hAll
+    exact hRefute _ rfl (hAll _ (List.Mem.head _))
+
 end X86_64VirtioDmaSem
