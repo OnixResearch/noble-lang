@@ -720,18 +720,25 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
         usize::from(phnum_raw)
     };
 
-    let mut phdrs = Vec::with_capacity(phnum);
-    if phoff_u64 != 0 && phnum > 0 {
-        if phentsize < ELF64_PHDR_MIN_SIZE {
+    let phdrs = if phnum == 0 {
+        Vec::new()
+    } else {
+        if phoff_u64 == 0 {
             return Err(PccElfError::new(
                 "E_PCC_NOT_ELF64",
-                format!("invalid e_phentsize {phentsize} (expected >= {ELF64_PHDR_MIN_SIZE})"),
+                format!("ELF64 declares {phnum} program headers with e_phoff == 0"),
+            ));
+        }
+        if phentsize != ELF64_PHDR_MIN_SIZE {
+            return Err(PccElfError::new(
+                "E_PCC_NOT_ELF64",
+                format!("invalid e_phentsize {phentsize} (expected {ELF64_PHDR_MIN_SIZE})"),
             ));
         }
         let phoff = usize::try_from(phoff_u64)
             .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "e_phoff overflows usize"))?;
         let ph_table_bytes = phnum
-            .checked_mul(phentsize)
+            .checked_mul(ELF64_PHDR_MIN_SIZE)
             .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "program header table overflow"))?;
         let ph_table_end = phoff
             .checked_add(ph_table_bytes)
@@ -745,8 +752,9 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
                 ),
             ));
         }
+        let mut phdrs = Vec::with_capacity(phnum);
         for i in 0..phnum {
-            let base = phoff + i * phentsize;
+            let base = phoff + i * ELF64_PHDR_MIN_SIZE;
             let p_type = read_u32_le(bytes, base)
                 .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_type"))?;
             let p_flags = read_u32_le(bytes, base + 4)
@@ -793,7 +801,8 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
                 p_align,
             });
         }
-    }
+        phdrs
+    };
 
     let shstr_hdr_off = shoff + shstrndx * shentsize;
     let shstr_file_off = read_u64_le(bytes, shstr_hdr_off + 24)
@@ -1094,65 +1103,61 @@ fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<DynamicInfo, PccElfError> {
 
 fn validate_dynamic_reloc_counts(info: &DynamicInfo) -> Result<(), PccElfError> {
     if let Some(cnt) = info.dt_relacount {
-        if cnt > 0 {
-            let relasz = match (info.dt_rela, info.dt_relasz) {
-                (Some(_), Some(sz)) => sz,
-                _ => {
-                    return Err(PccElfError::new(
-                        "E_PCC_ELF_BAD_RELACOUNT",
-                        format!(
-                            "ELF dynamic table sets DT_RELACOUNT={cnt} without required DT_RELA and DT_RELASZ"
-                        ),
-                    ));
-                }
-            };
-            let prefix_bytes = cnt.checked_mul(ELF64_RELA_SIZE as u64).ok_or_else(|| {
-                PccElfError::new(
-                    "E_PCC_ELF_BAD_RELACOUNT",
-                    format!(
-                        "ELF dynamic table DT_RELACOUNT={cnt} * {ELF64_RELA_SIZE} overflows u64"
-                    ),
-                )
-            })?;
-            if prefix_bytes > relasz {
+        let relasz = match (info.dt_rela, info.dt_relasz) {
+            (Some(_), Some(sz)) => sz,
+            _ => {
                 return Err(PccElfError::new(
                     "E_PCC_ELF_BAD_RELACOUNT",
                     format!(
-                        "ELF dynamic table DT_RELACOUNT={cnt} ({prefix_bytes} bytes) exceeds DT_RELASZ ({relasz} bytes)"
+                        "ELF dynamic table sets DT_RELACOUNT={cnt} without required DT_RELA and DT_RELASZ"
                     ),
                 ));
             }
+        };
+        let prefix_bytes = cnt.checked_mul(ELF64_RELA_SIZE as u64).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_ELF_BAD_RELACOUNT",
+                format!(
+                    "ELF dynamic table DT_RELACOUNT={cnt} * {ELF64_RELA_SIZE} overflows u64"
+                ),
+            )
+        })?;
+        if prefix_bytes > relasz {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_BAD_RELACOUNT",
+                format!(
+                    "ELF dynamic table DT_RELACOUNT={cnt} ({prefix_bytes} bytes) exceeds DT_RELASZ ({relasz} bytes)"
+                ),
+            ));
         }
     }
     if let Some(cnt) = info.dt_relcount {
-        if cnt > 0 {
-            let relsz = match (info.dt_rel, info.dt_relsz) {
-                (Some(_), Some(sz)) => sz,
-                _ => {
-                    return Err(PccElfError::new(
-                        "E_PCC_ELF_BAD_RELCOUNT",
-                        format!(
-                            "ELF dynamic table sets DT_RELCOUNT={cnt} without required DT_REL and DT_RELSZ"
-                        ),
-                    ));
-                }
-            };
-            let prefix_bytes = cnt.checked_mul(ELF64_REL_SIZE as u64).ok_or_else(|| {
-                PccElfError::new(
-                    "E_PCC_ELF_BAD_RELCOUNT",
-                    format!(
-                        "ELF dynamic table DT_RELCOUNT={cnt} * {ELF64_REL_SIZE} overflows u64"
-                    ),
-                )
-            })?;
-            if prefix_bytes > relsz {
+        let relsz = match (info.dt_rel, info.dt_relsz) {
+            (Some(_), Some(sz)) => sz,
+            _ => {
                 return Err(PccElfError::new(
                     "E_PCC_ELF_BAD_RELCOUNT",
                     format!(
-                        "ELF dynamic table DT_RELCOUNT={cnt} ({prefix_bytes} bytes) exceeds DT_RELSZ ({relsz} bytes)"
+                        "ELF dynamic table sets DT_RELCOUNT={cnt} without required DT_REL and DT_RELSZ"
                     ),
                 ));
             }
+        };
+        let prefix_bytes = cnt.checked_mul(ELF64_REL_SIZE as u64).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_ELF_BAD_RELCOUNT",
+                format!(
+                    "ELF dynamic table DT_RELCOUNT={cnt} * {ELF64_REL_SIZE} overflows u64"
+                ),
+            )
+        })?;
+        if prefix_bytes > relsz {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_BAD_RELCOUNT",
+                format!(
+                    "ELF dynamic table DT_RELCOUNT={cnt} ({prefix_bytes} bytes) exceeds DT_RELSZ ({relsz} bytes)"
+                ),
+            ));
         }
     }
     Ok(())
@@ -9094,31 +9099,35 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             );
         }
 
-        // (b) `DT_RELACOUNT = 1` with no `DT_RELA`/`DT_RELASZ` -> `E_PCC_ELF_BAD_RELACOUNT`.
-        let missing_rela_elf = build_synthetic_elf64_dyn(
-            "sum_ab",
-            &code,
-            &SyntheticDynOpts {
-                extra_dyn_entries: vec![(DT_RELACOUNT, 1)],
-                ..Default::default()
-            },
-        );
-        assert_eq!(
-            extract_elf_symbol_text(&missing_rela_elf, "sum_ab")
+        // (b) `DT_RELACOUNT = 0` or `1` with no `DT_RELA`/`DT_RELASZ` -> `E_PCC_ELF_BAD_RELACOUNT`.
+        for missing_cnt in [0u64, 1u64] {
+            let missing_rela_elf = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    extra_dyn_entries: vec![(DT_RELACOUNT, missing_cnt)],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&missing_rela_elf, "sum_ab")
+                    .unwrap_err()
+                    .code,
+                "E_PCC_ELF_BAD_RELACOUNT",
+                "expected E_PCC_ELF_BAD_RELACOUNT for DT_RELACOUNT={missing_cnt} without DT_RELA"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &missing_rela_elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
                 .unwrap_err()
                 .code,
-            "E_PCC_ELF_BAD_RELACOUNT"
-        );
-        assert_eq!(
-            extract_elf_dynamic_symbol_text_loader_view_only(
-                &missing_rela_elf,
-                "sum_ab",
-                MAX_PCC_TEXT_BYTES
-            )
-            .unwrap_err()
-            .code,
-            "E_PCC_ELF_BAD_RELACOUNT"
-        );
+                "E_PCC_ELF_BAD_RELACOUNT",
+                "expected loader-view E_PCC_ELF_BAD_RELACOUNT for DT_RELACOUNT={missing_cnt} without DT_RELA"
+            );
+        }
 
         // (c) `DT_RELACOUNT = 1` where entry 0 is `R_X86_64_GLOB_DAT` instead of `R_X86_64_RELATIVE`
         //     -> `E_PCC_ELF_BAD_RELACOUNT`.
@@ -9200,25 +9209,35 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             );
         }
 
-        //     (d2) `DT_RELCOUNT = 1` with no `DT_REL`/`DT_RELSZ` -> `E_PCC_ELF_BAD_RELCOUNT`.
-        let missing_rel_elf = build_synthetic_elf64_dyn(
-            "sum_ab",
-            &code,
-            &SyntheticDynOpts {
-                extra_dyn_entries: vec![(DT_RELCOUNT, 1)],
-                ..Default::default()
-            },
-        );
-        assert_eq!(
-            extract_elf_dynamic_symbol_text_loader_view_only(
-                &missing_rel_elf,
+        //     (d2) `DT_RELCOUNT = 0` or `1` with no `DT_REL`/`DT_RELSZ` -> `E_PCC_ELF_BAD_RELCOUNT`.
+        for missing_cnt in [0u64, 1u64] {
+            let missing_rel_elf = build_synthetic_elf64_dyn(
                 "sum_ab",
-                MAX_PCC_TEXT_BYTES
-            )
-            .unwrap_err()
-            .code,
-            "E_PCC_ELF_BAD_RELCOUNT"
-        );
+                &code,
+                &SyntheticDynOpts {
+                    extra_dyn_entries: vec![(DT_RELCOUNT, missing_cnt)],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&missing_rel_elf, "sum_ab")
+                    .unwrap_err()
+                    .code,
+                "E_PCC_ELF_BAD_RELCOUNT",
+                "expected E_PCC_ELF_BAD_RELCOUNT for DT_RELCOUNT={missing_cnt} without DT_REL"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &missing_rel_elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                "E_PCC_ELF_BAD_RELCOUNT",
+                "expected loader-view E_PCC_ELF_BAD_RELCOUNT for DT_RELCOUNT={missing_cnt} without DT_REL"
+            );
+        }
 
         //     (d3) `DT_RELCOUNT = 1` where entry 0 is `R_X86_64_GLOB_DAT` -> `E_PCC_ELF_BAD_RELCOUNT`.
         let wrong_type_rel_elf = build_synthetic_elf64_dyn(
@@ -9336,5 +9355,98 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             .bytes,
             code
         );
+
+        // (e4) Valid `DT_RELACOUNT = 0` WITH `DT_RELA`/`DT_RELASZ` and `DT_RELCOUNT = 0` WITH
+        //      `DT_REL`/`DT_RELSZ` are still accepted cleanly.
+        let valid_zero_relacount_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(outside_vaddr, glob_dat_r_info)],
+                publish_dt_rela: true,
+                extra_dyn_entries: vec![(DT_RELACOUNT, 0)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&valid_zero_relacount_elf, "sum_ab")
+                .expect("valid DT_RELACOUNT=0 with DT_RELA/DT_RELASZ must succeed")
+                .bytes,
+            code
+        );
+        let valid_zero_relcount_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_rel_entries: vec![(outside_vaddr, glob_dat_r_info)],
+                extra_dyn_entries: vec![(DT_RELCOUNT, 0)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &valid_zero_relcount_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect("valid DT_RELCOUNT=0 with DT_REL/DT_RELSZ must succeed")
+            .bytes,
+            code
+        );
+    }
+
+    #[test]
+    fn r23_p2_2_elf_phnum_validates_extent_before_allocation() {
+        // Build a tiny 192-byte ELF64 buffer (64B Ehdr + 2 * 64B Shdr) whose extended program
+        // header count (`e_phnum = PN_XNUM = 0xffff`, `shdr[0].sh_info = 0x1000_0000`) claims
+        // 268,435,456 program headers (~15 GiB of Elf64Phdr!). Validation MUST fail cleanly
+        // with `E_PCC_NOT_ELF64` BEFORE any `Vec::with_capacity(phnum)` allocation.
+        let build_tiny_xnum_elf = |phoff: u64, phentsize: u16, sh0_info_phnum: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; ELF64_EHDR_SIZE + 2 * ELF64_SHDR_MIN_SIZE];
+            buf[0..4].copy_from_slice(&ELF_MAGIC);
+            buf[4] = ELFCLASS64;
+            buf[5] = ELFDATA2LSB;
+            buf[6] = 1; // EV_CURRENT
+            buf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+            buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+            buf[32..40].copy_from_slice(&phoff.to_le_bytes());
+            buf[40..48].copy_from_slice(&(ELF64_EHDR_SIZE as u64).to_le_bytes()); // e_shoff = 64
+            buf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes()); // e_ehsize
+            buf[54..56].copy_from_slice(&phentsize.to_le_bytes());
+            buf[56..58].copy_from_slice(&PN_XNUM.to_le_bytes()); // e_phnum = 0xffff
+            buf[58..60].copy_from_slice(&(ELF64_SHDR_MIN_SIZE as u16).to_le_bytes()); // e_shentsize
+            buf[60..62].copy_from_slice(&2u16.to_le_bytes()); // e_shnum = 2
+            buf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx = 1
+            // Section header 0 starts at offset 64; sh_info is at +44..+48.
+            let sh0_base = ELF64_EHDR_SIZE;
+            buf[sh0_base + 44..sh0_base + 48].copy_from_slice(&sh0_info_phnum.to_le_bytes());
+            buf
+        };
+
+        // Case 1: e_phoff = 64, e_phentsize = 56, extended phnum = 0x1000_0000 -> bounds error, no OOM.
+        let oob_elf = build_tiny_xnum_elf(64, 56, 0x1000_0000);
+        let err_oob = parse_elf64_full(&oob_elf)
+            .expect_err("extended phnum=0x1000_0000 on tiny buffer must reject before allocation");
+        assert_eq!(err_oob.code, "E_PCC_NOT_ELF64");
+        assert_eq!(
+            extract_elf_symbol_text(&oob_elf, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_NOT_ELF64"
+        );
+
+        // Case 2: e_phoff = 0 with extended phnum = 0x1000_0000 -> also rejects before allocation.
+        let null_phoff_elf = build_tiny_xnum_elf(0, 56, 0x1000_0000);
+        let err_null = parse_elf64_full(&null_phoff_elf)
+            .expect_err("non-zero extended phnum with e_phoff=0 must reject before allocation");
+        assert_eq!(err_null.code, "E_PCC_NOT_ELF64");
+
+        // Case 3: non-56 e_phentsize (both < 56 and > 56) rejects before allocation.
+        for bad_phentsize in [0u16, 40u16, 64u16] {
+            let bad_ent_elf = build_tiny_xnum_elf(64, bad_phentsize, 0x1000_0000);
+            let err_ent = parse_elf64_full(&bad_ent_elf)
+                .expect_err("non-56 e_phentsize must reject before allocation");
+            assert_eq!(err_ent.code, "E_PCC_NOT_ELF64");
+        }
     }
 }

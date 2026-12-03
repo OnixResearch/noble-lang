@@ -33,7 +33,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
-use noble_ssa::nssa_call_ir::hex_to_bytes;
+use noble_ssa::nssa_call_ir::{
+    hex_to_bytes, BYTES_EQ_TEXT_HEX, FNV1A_TEXT_HEX, RESP_INDEX_LF_TEXT_HEX, RFC1071_CKSUM_TEXT_HEX,
+};
 use noble_ssa::pcc_ssa::{hash_pcc_text_bytes, PccElfError};
 
 use crate::pcc_elf::{
@@ -1052,6 +1054,19 @@ impl StoreWorldCoveragePolicy {
     }
 }
 
+/// Look up the canonical proved machine-code hex bytes for fixed built-in HW-56 leaves.
+///
+/// Exhaustive match over `LeafKernel` so adding any new leaf variant forces explicit handling.
+fn canonical_leaf_text_hex(leaf: LeafKernel) -> Option<&'static str> {
+    match leaf {
+        LeafKernel::Fnv1aHashU8 => Some(FNV1A_TEXT_HEX),
+        LeafKernel::BytesEqAvx512 => Some(BYTES_EQ_TEXT_HEX),
+        LeafKernel::Rfc1071CksumU8 => Some(RFC1071_CKSUM_TEXT_HEX),
+        LeafKernel::RespIndexLfAvx512 => Some(RESP_INDEX_LF_TEXT_HEX),
+        LeafKernel::VirtioRxConsumeValidate | LeafKernel::VirtioRxRecycleAvail => None,
+    }
+}
+
 /// Parse and authenticate a `noble-pcc` verification receipt JSON with optional strict
 /// independent-kernel (`nanoda_bin` + `leanchecker-paranoid`) and compiled-in tool/semantics
 /// pin provenance enforcement.
@@ -1788,6 +1803,24 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                         receipt.fn_name
                     ),
                 ));
+            }
+            if let Some(canonical_hex) = canonical_leaf_text_hex(leaf) {
+                let canonical_bytes = hex_to_bytes(canonical_hex).map_err(|e| {
+                    PccElfError::new(
+                        "E_PCC_LEAF_NONCANONICAL_BYTES",
+                        format!("internal canonical leaf hex decode error: {e}"),
+                    )
+                })?;
+                if expected_bytes != canonical_bytes {
+                    return Err(PccElfError::new(
+                        "E_PCC_LEAF_NONCANONICAL_BYTES",
+                        format!(
+                            "leaf PCC receipt `{}` machine-code bytes disagree with canonical proved `{}` bytes",
+                            receipt.fn_name,
+                            leaf.canonical_name()
+                        ),
+                    ));
+                }
             }
             let expected_ssa = compute_leaf_ssa_blake3(leaf, &receipt.semantics_blake3);
             if receipt.ssa_blake3 != expected_ssa {
@@ -4787,6 +4820,120 @@ mod tests {
                 err.code, "E_PCC_ELF_EMPTY_PT_LOAD",
                 "expected E_PCC_ELF_EMPTY_PT_LOAD for {label}"
             );
+        }
+    }
+
+    #[test]
+    fn r23_p1_2_strict_coverage_rejects_same_length_noncanonical_fixed_leaf() {
+        let fixed_leaves = [
+            (
+                LeafKernel::Fnv1aHashU8,
+                crate::pcc_leaf::PINNED_LEAF_CLOSURE_FNV1A_HASH_U8,
+            ),
+            (
+                LeafKernel::BytesEqAvx512,
+                crate::pcc_leaf::PINNED_LEAF_CLOSURE_BYTES_EQ_AVX512,
+            ),
+            (
+                LeafKernel::RespIndexLfAvx512,
+                crate::pcc_leaf::PINNED_LEAF_CLOSURE_RESP_INDEX_LF_AVX512,
+            ),
+            (
+                LeafKernel::Rfc1071CksumU8,
+                crate::pcc_leaf::PINNED_LEAF_CLOSURE_RFC1071_CKSUM_U8,
+            ),
+        ];
+
+        for (leaf, pinned_sem) in fixed_leaves {
+            let canonical_hex = canonical_leaf_text_hex(leaf)
+                .expect("fixed leaf must expose canonical proved bytes");
+            let canonical_bytes = hex_to_bytes(canonical_hex).expect("valid canonical hex");
+            assert_eq!(canonical_bytes.len(), leaf.expected_len());
+
+            // Build a same-length noncanonical payload (e.g. 47 bytes of NOP/RET for fnv1a_hash_u8,
+            // and 1-byte flipped payloads for all fixed leaves) with a 100% internally self-consistent
+            // VerifyLeafPccReceipt (matching length, elf_blake3, text_blake3, ssa_blake3, stmt_blake3
+            // rendered from the noncanonical bytes, pinned semantics/tool hashes, and 8 MiB stack).
+            let mut noncanonical_bytes = canonical_bytes.clone();
+            if leaf == LeafKernel::Fnv1aHashU8 {
+                noncanonical_bytes.fill(0x90);
+                noncanonical_bytes[46] = 0xc3;
+            } else {
+                noncanonical_bytes[0] ^= 0xff;
+            }
+            assert_ne!(noncanonical_bytes, canonical_bytes);
+            assert_eq!(noncanonical_bytes.len(), leaf.expected_len());
+
+            let offset = 0x20usize;
+            let mut exec = vec![0x90u8; offset + noncanonical_bytes.len() + 32];
+            exec[offset..offset + noncanonical_bytes.len()].copy_from_slice(&noncanonical_bytes);
+            let elf = make_standard_exec_elf(&exec);
+            let lv = parse_elf64_loader_view(&elf).expect("loader view");
+            let elf_blake3 = blake3::hash(&elf).to_hex().to_string();
+
+            let vaddr_start = 0x1000u64 + offset as u64;
+            let vaddr_end = vaddr_start + noncanonical_bytes.len() as u64;
+            let expected_ssa = compute_leaf_ssa_blake3(leaf, pinned_sem);
+            let expected_stmt =
+                compute_leaf_stmt_blake3(&render_leaf_verification_lean(leaf, &noncanonical_bytes));
+
+            let forged_receipt = VerifyLeafPccReceipt {
+                schema: PCC_LEAF_RECEIPT_SCHEMA.to_string(),
+                status: "verified".to_string(),
+                verified: true,
+                trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+                leaf_name: leaf.canonical_name().to_string(),
+                fn_name: leaf.canonical_name().to_string(),
+                elf_path: "unikernel.elf".to_string(),
+                elf_blake3,
+                vaddr_start,
+                vaddr_end,
+                text_size_bytes: noncanonical_bytes.len(),
+                text_bytes_hex: bytes_to_hex(&noncanonical_bytes),
+                text_blake3: hash_pcc_text_bytes(&noncanonical_bytes),
+                ssa_blake3: expected_ssa,
+                stmt_blake3: expected_stmt,
+                semantics_blake3: pinned_sem.to_string(),
+                lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+                lean_ms: 42,
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                static_stack_bound_bytes: 0,
+                base_olean_pins: std::collections::BTreeMap::new(),
+                authenticated_base_olean_pins: None,
+                independent_kernel_recheck: Some(crate::pcc_leaf::LeafIndependentKernelReport {
+                    nanoda_passed: true,
+                    nanoda_ms: 88,
+                    nanoda_declarations_checked: 1500,
+                    nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                    leanchecker_paranoid_passed: true,
+                    leanchecker_paranoid_ms: 95,
+                    leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                    leanexport_ms: 12,
+                    exported_bytes: 40960,
+                    export_blake3: blake3::hash(b"leaf:forged-export").to_hex().to_string(),
+                    export_format_version: "3.1.0".to_string(),
+                    axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                    leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                    nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                }),
+            };
+            let forged_json = serde_json::to_string(&forged_receipt).unwrap();
+
+            for require_independent_kernel in [true, false] {
+                let err = extract_verified_record_from_receipt_json_with_options(
+                    &elf,
+                    &lv,
+                    &forged_json,
+                    require_independent_kernel,
+                )
+                .expect_err("noncanonical fixed leaf receipt must fail closed");
+                assert_eq!(
+                    err.code,
+                    "E_PCC_LEAF_NONCANONICAL_BYTES",
+                    "expected E_PCC_LEAF_NONCANONICAL_BYTES for `{}` (strict={require_independent_kernel})",
+                    leaf.canonical_name()
+                );
+            }
         }
     }
 }
