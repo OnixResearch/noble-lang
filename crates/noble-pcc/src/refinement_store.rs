@@ -259,8 +259,47 @@ pub const PINNED_ALIVE2_STORE_PREFIX: &str =
 pub const PINNED_ALIVE2_BINARY_SHA256: Option<&str> = None;
 
 pub const E_REFINEMENT_UNPINNED_PROVER: &str = "E_REFINEMENT_UNPINNED_PROVER";
+pub const E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE: &str = "E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE";
+pub const E_REFINEMENT_UNSUPPORTED_TARGET: &str = "E_REFINEMENT_UNSUPPORTED_TARGET";
 pub const TRUST_MODEL_PINNED_PROVER: &str = "pinned-prover";
 pub const TRUST_MODEL_UNPINNED_DEV: &str = "unpinned-dev";
+
+/// Explicit x86_64 target triples matching the `llvm_x86_64_ir` emitted by `.nssa` lowering.
+/// Any non-x86_64 triple (e.g. `aarch64-unknown-linux-gnu`, `wasm32-unknown-unknown`) is
+/// rejected fail-closed with `E_REFINEMENT_UNSUPPORTED_TARGET` BEFORE lowering or proving.
+pub const SUPPORTED_REFINEMENT_TARGET_TRIPLES: &[&str] = &[
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-linux-gnu",
+    "x86_64-unknown-none-elf",
+];
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validates that `target_triple` is in `SUPPORTED_REFINEMENT_TARGET_TRIPLES` (matching the
+/// emitted `llvm_x86_64_ir`), failing closed with `E_REFINEMENT_UNSUPPORTED_TARGET` otherwise.
+pub fn validate_supported_refinement_target_triple(
+    target_triple: &str,
+) -> Result<(), RefinementError> {
+    if SUPPORTED_REFINEMENT_TARGET_TRIPLES.contains(&target_triple) {
+        return Ok(());
+    }
+    Err(RefinementError::new(
+        E_REFINEMENT_UNSUPPORTED_TARGET,
+        format!(
+            "unsupported refinement target triple `{target_triple}`: lowering emits x86_64 LLVM IR only (supported: {})",
+            SUPPORTED_REFINEMENT_TARGET_TRIPLES.join(", ")
+        ),
+    )
+    .with_details(json!({
+        "requested_target_triple": target_triple,
+        "supported_target_triples": SUPPORTED_REFINEMENT_TARGET_TRIPLES,
+        "verified": false,
+        "call_admitted": false,
+        "store_modified": false,
+    })))
+}
 
 static TMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -294,6 +333,7 @@ impl RefinementError {
         let mut obj = json!({
             "status": "rejected",
             "verified": false,
+            "call_admitted": false,
             "code": self.code,
             "error": self.message,
         });
@@ -581,8 +621,15 @@ pub fn verify_store_integrity(store: &RefinementStore) -> Result<(), RefinementE
             ));
         }
         if rec.prover_pinned {
-            if rec.prover_binary_sha256.is_none()
-                || rec.trust_model.as_deref() == Some(TRUST_MODEL_UNPINNED_DEV)
+            if rec
+                .prover_binary_sha256
+                .as_deref()
+                .is_none_or(|s| !is_valid_sha256_hex(s))
+                || rec
+                    .opt_binary_sha256
+                    .as_deref()
+                    .is_none_or(|s| !is_valid_sha256_hex(s))
+                || rec.trust_model.as_deref() != Some(TRUST_MODEL_PINNED_PROVER)
             {
                 return Err(RefinementError::new(
                     "E_STORE_TAMPERED",
@@ -742,15 +789,70 @@ struct TempDirGuard {
 
 impl TempDirGuard {
     fn new(prefix: &str) -> Result<Self, RefinementError> {
-        let seq = TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), seq));
-        std::fs::create_dir_all(&dir).map_err(|e| {
+        let dir = crate::pcc_elf::create_unique_private_sandbox_root(&std::env::temp_dir(), prefix)
+            .map_err(|e| {
+                RefinementError::new(
+                    "E_IO",
+                    format!(
+                        "failed exclusively creating private 0700 temp dir ({}): {}",
+                        e.code, e.message
+                    ),
+                )
+            })?;
+        Ok(Self { path: dir })
+    }
+
+    #[cfg(test)]
+    fn create_exclusive_private_dir(dir: &Path) -> Result<Self, RefinementError> {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(dir).map_err(|e| {
             RefinementError::new(
                 "E_IO",
-                format!("failed creating temp dir {}: {e}", dir.display()),
+                format!(
+                    "failed exclusively creating private 0700 temp dir {}: {e}",
+                    dir.display()
+                ),
             )
         })?;
-        Ok(Self { path: dir })
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+                let _ = std::fs::remove_dir(dir);
+                return Err(RefinementError::new(
+                    "E_IO",
+                    format!(
+                        "failed setting 0700 permissions on temp dir {}: {e}",
+                        dir.display()
+                    ),
+                ));
+            }
+            let meta = std::fs::symlink_metadata(dir).map_err(|e| {
+                let _ = std::fs::remove_dir(dir);
+                RefinementError::new(
+                    "E_IO",
+                    format!("failed stating temp dir {}: {e}", dir.display()),
+                )
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() || (meta.permissions().mode() & 0o777) != 0o700 {
+                let _ = std::fs::remove_dir(dir);
+                return Err(RefinementError::new(
+                    "E_IO",
+                    format!(
+                        "temp dir {} failed private 0700 verification",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+        Ok(Self {
+            path: dir.to_path_buf(),
+        })
     }
 }
 
@@ -774,6 +876,20 @@ pub struct RegisterRefinementOptions {
     /// Optional explicit `alive-tv` binary path override (treated as an override; fails closed
     /// with `E_REFINEMENT_UNPINNED_PROVER` unless `allow_unpinned_prover == true`).
     pub alive_bin_override: Option<PathBuf>,
+}
+
+/// Read-only on-disk binary provenance digest for a prover/optimizer tool (`alive-tv`, `opt`).
+/// Obtained purely by reading/hashing the file on disk — NEVER spawns a subprocess.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProverBinaryDigest {
+    pub tool_name: String,
+    pub requested_path: String,
+    pub canonical_path: String,
+    pub sha256: String,
+    pub nix_store_anchored: bool,
+    pub pinned_sha256_matched: bool,
+    pub env_overridden: bool,
+    pub pinned: bool,
 }
 
 /// Measured binary provenance for an executed prover/optimizer tool (`alive-tv`, `opt`, etc.).
@@ -804,7 +920,11 @@ fn normalize_observed_version(stdout: &str, stderr: &str) -> String {
         .collect::<Vec<_>>()
         .join(" | ");
     if joined.len() > 512 {
-        joined[..512].to_string()
+        let mut end = 512;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        joined[..end].to_string()
     } else {
         joined
     }
@@ -892,9 +1012,11 @@ fn capture_prover_version(tool_name: &str, canonical_str: &str) -> Result<String
     Ok(observed)
 }
 
-/// Measure a prover/LLVM binary on disk (canonical path, real SHA-256, `/nix/store` anchor,
-/// release SHA-256 pin match, and actual observed `--version` output).
-pub fn measure_prover_binary(path: &Path) -> Result<MeasuredProverBinary, RefinementError> {
+/// Pure read-only on-disk inspection of a prover/LLVM binary (canonical path, SHA-256 digest,
+/// `/nix/store` anchor, and compiled-in release SHA-256 pin check).
+///
+/// NEVER spawns `--version` or any subprocess, so it is always safe to call on untrusted paths.
+pub fn inspect_prover_binary_digest(path: &Path) -> Result<ProverBinaryDigest, RefinementError> {
     let tool_name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -913,17 +1035,73 @@ pub fn measure_prover_binary(path: &Path) -> Result<MeasuredProverBinary, Refine
         pinned_sha256_matched,
         pinned,
     ) = pre_measure_prover_file(&tool_name, path, expected_prefix, pinned_sha, false)?;
-    let version_observed = capture_prover_version(&tool_name, &canonical_str)?;
-    Ok(MeasuredProverBinary {
+    Ok(ProverBinaryDigest {
         tool_name,
         requested_path: path.display().to_string(),
         canonical_path: canonical_str,
         sha256,
-        version_observed,
         nix_store_anchored,
         pinned_sha256_matched,
         env_overridden: false,
         pinned,
+    })
+}
+
+/// Measure a prover/LLVM binary on disk (canonical path, real SHA-256, `/nix/store` anchor,
+/// release SHA-256 pin match, and actual observed `--version` output).
+///
+/// Enforces pin verification BEFORE spawning `--version`: refuses to execute `--version` on
+/// any unpinned binary with `E_REFINEMENT_UNPINNED_PROVER`. Use `inspect_prover_binary_digest`
+/// for pure read-only digest inspection, or `measure_prover_binary_with_options(path, true)`
+/// for explicit diagnostic opt-in.
+pub fn measure_prover_binary(path: &Path) -> Result<MeasuredProverBinary, RefinementError> {
+    measure_prover_binary_with_options(path, false)
+}
+
+/// Measure a prover/LLVM binary on disk with explicit diagnostic opt-in (`allow_unpinned_prover`).
+///
+/// Always computes and checks the on-disk SHA-256 pin BEFORE spawning `--version`, refusing
+/// unpinned binaries fail-closed with `E_REFINEMENT_UNPINNED_PROVER` unless
+/// `allow_unpinned_prover == true`.
+pub fn measure_prover_binary_with_options(
+    path: &Path,
+    allow_unpinned_prover: bool,
+) -> Result<MeasuredProverBinary, RefinementError> {
+    let digest = inspect_prover_binary_digest(path)?;
+    if !digest.pinned && !allow_unpinned_prover {
+        return Err(RefinementError::new(
+            E_REFINEMENT_UNPINNED_PROVER,
+            format!(
+                "refusing to execute `--version` on unpinned {} binary `{}` (sha256={}, nix_store_anchored={}, pinned_sha256_matched={}); use inspect_prover_binary_digest for read-only hashing or pass allow_unpinned_prover=true only for diagnostics",
+                digest.tool_name,
+                digest.canonical_path,
+                digest.sha256,
+                digest.nix_store_anchored,
+                digest.pinned_sha256_matched
+            ),
+        )
+        .with_details(json!({
+            "tool_name": digest.tool_name,
+            "requested_path": digest.requested_path,
+            "canonical_path": digest.canonical_path,
+            "sha256": digest.sha256,
+            "nix_store_anchored": digest.nix_store_anchored,
+            "pinned_sha256_matched": digest.pinned_sha256_matched,
+            "verified": false,
+            "call_admitted": false,
+        })));
+    }
+    let version_observed = capture_prover_version(&digest.tool_name, &digest.canonical_path)?;
+    Ok(MeasuredProverBinary {
+        tool_name: digest.tool_name,
+        requested_path: digest.requested_path,
+        canonical_path: digest.canonical_path,
+        sha256: digest.sha256,
+        version_observed,
+        nix_store_anchored: digest.nix_store_anchored,
+        pinned_sha256_matched: digest.pinned_sha256_matched,
+        env_overridden: digest.env_overridden,
+        pinned: digest.pinned,
     })
 }
 
@@ -1070,8 +1248,10 @@ struct LoweredNssaFn {
 fn lower_nssa_for_refinement(
     path: &Path,
     fn_name: &str,
+    target_triple: &str,
     role: &str,
 ) -> Result<LoweredNssaFn, RefinementError> {
+    validate_supported_refinement_target_triple(target_triple)?;
     let src = std::fs::read_to_string(path).map_err(|e| {
         RefinementError::new(
             "E_IO",
@@ -1178,6 +1358,9 @@ pub fn run_register_refinement_with_options(
 ) -> Result<Value, RefinementError> {
     let t0 = Instant::now();
 
+    // Validate target triple BEFORE touching disk, lowering LLVM x86_64 IR, or executing any prover!
+    validate_supported_refinement_target_triple(&args.target_triple)?;
+
     // Load and verify existing store first so a tampered store always fails closed.
     let mut store = if args.store_path.exists() {
         load_and_verify_store(&args.store_path)?
@@ -1185,8 +1368,14 @@ pub fn run_register_refinement_with_options(
         RefinementStore::empty()
     };
 
-    let lowered_ref = lower_nssa_for_refinement(&args.ref_path, &args.fn_name, "reference")?;
-    let lowered_impl = lower_nssa_for_refinement(&args.impl_path, &args.fn_name, "implementation")?;
+    let lowered_ref =
+        lower_nssa_for_refinement(&args.ref_path, &args.fn_name, &args.target_triple, "reference")?;
+    let lowered_impl = lower_nssa_for_refinement(
+        &args.impl_path,
+        &args.fn_name,
+        &args.target_triple,
+        "implementation",
+    )?;
 
     let (opt_path, opt_overridden) = if let Some(p) = &opts.opt_bin_override {
         (p.clone(), true)
@@ -1479,7 +1668,9 @@ pub fn run_register_refinement_with_options(
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     Ok(json!({
         "status": "ok",
-        "verified": true,
+        "verified": record.prover_pinned,
+        "diagnostic_only": !record.prover_pinned,
+        "admissible_for_pinned_resolution": record.prover_pinned,
         "outcome": "sound",
         "schema": REFINEMENT_STORE_SCHEMA,
         "store_path": args.store_path.display().to_string(),
@@ -1509,7 +1700,185 @@ pub fn run_register_refinement_with_options(
 // 2. `resolve-pinned`
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolutionMode {
+    /// Production resolution / checked-call admission: strictly requires pinned release prover
+    /// provenance (`prover_pinned == true`, `trust_model == "pinned-prover"`, valid 64-hex
+    /// compiled-in-pin-matching `prover_binary_sha256` & `opt_binary_sha256`, Nix-store-anchored
+    /// binary paths, and non-empty observed versions). Rejects diagnostic (`unpinned-dev`) and
+    /// legacy-unattested records fail-closed with `E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE`.
+    PinnedOnly,
+    /// Diagnostic-only inspection: permits reading diagnostic (`unpinned-dev`) or legacy records
+    /// for debugging, NEVER sets `verified: true` and NEVER sets `call_admitted: true`.
+    DiagnosticInspection,
+}
+
+fn reject_diagnostic_record(rec: &RefinementRecord, reason: &str) -> RefinementError {
+    RefinementError::new(
+        E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE,
+        format!(
+            "refinement record for `{}` is not admissible for pinned resolution or checked-call admission: {reason}",
+            rec.fn_name
+        ),
+    )
+    .with_details(json!({
+        "fn_name": rec.fn_name,
+        "target_ref_hash": rec.target_ref_hash,
+        "impl_fast_hash": rec.impl_fast_hash,
+        "prover_pinned": rec.prover_pinned,
+        "trust_model": rec.trust_model,
+        "prover_binary_path": rec.prover_binary_path,
+        "prover_binary_sha256": rec.prover_binary_sha256,
+        "opt_binary_path": rec.opt_binary_path,
+        "opt_binary_sha256": rec.opt_binary_sha256,
+        "reason": reason,
+        "verified": false,
+        "call_admitted": false,
+    }))
+}
+
+/// Strictly enforces pinned prover provenance for ordinary resolution and checked-call admission.
+/// Rejects diagnostic (`unpinned-dev` / `!prover_pinned`) and legacy-unattested records fail-closed
+/// with `E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE` (exhaustive destructuring, zero `..` wildcards).
+fn check_record_pinned_provenance(rec: &RefinementRecord) -> Result<(), RefinementError> {
+    let RefinementRecord {
+        fn_name: _,
+        target_ref_hash: _,
+        impl_fast_hash: _,
+        direction: _,
+        prover: _,
+        prover_version: _,
+        target_triple: _,
+        target_cpu: _,
+        fast_math: _,
+        preconditions: _,
+        alive2_summary: _,
+        ref_o3_llvm_blake3: _,
+        impl_o3_llvm_blake3: _,
+        proof_blake3: _,
+        assurance_tier: _,
+        pcc_proof_cache_key: _,
+        proof_scope: _,
+        stmt_blake3: _,
+        required_out_bytes: _,
+        requires_avx2_popcnt: _,
+        requires_avx512bw: _,
+        prover_binary_path,
+        prover_binary_sha256,
+        prover_version_observed,
+        opt_binary_path,
+        opt_binary_sha256,
+        opt_version_observed,
+        prover_pinned,
+        trust_model,
+        record_blake3: _,
+    } = rec;
+
+    if !*prover_pinned {
+        return Err(reject_diagnostic_record(
+            rec,
+            "record has prover_pinned=false (diagnostic or legacy-unattested record)",
+        ));
+    }
+    if trust_model.as_deref() != Some(TRUST_MODEL_PINNED_PROVER) {
+        return Err(reject_diagnostic_record(
+            rec,
+            "record trust_model is not `pinned-prover`",
+        ));
+    }
+    let Some(prover_sha) = prover_binary_sha256.as_deref() else {
+        return Err(reject_diagnostic_record(
+            rec,
+            "record is missing attested prover_binary_sha256",
+        ));
+    };
+    if !is_valid_sha256_hex(prover_sha) {
+        return Err(reject_diagnostic_record(
+            rec,
+            "record prover_binary_sha256 is not a valid 64-hex lowercase SHA-256 digest",
+        ));
+    }
+    if let Some(pinned_alive_sha) = PINNED_ALIVE2_BINARY_SHA256 {
+        if prover_sha != pinned_alive_sha {
+            return Err(reject_diagnostic_record(
+                rec,
+                "record prover_binary_sha256 does not match compiled-in PINNED_ALIVE2_BINARY_SHA256",
+            ));
+        }
+    }
+    let Some(opt_sha) = opt_binary_sha256.as_deref() else {
+        return Err(reject_diagnostic_record(
+            rec,
+            "record is missing attested opt_binary_sha256",
+        ));
+    };
+    if !is_valid_sha256_hex(opt_sha) {
+        return Err(reject_diagnostic_record(
+            rec,
+            "record opt_binary_sha256 is not a valid 64-hex lowercase SHA-256 digest",
+        ));
+    }
+    if let Some(pinned_opt_sha) = PINNED_LLVM21_OPT_SHA256 {
+        if opt_sha != pinned_opt_sha {
+            return Err(reject_diagnostic_record(
+                rec,
+                "record opt_binary_sha256 does not match compiled-in PINNED_LLVM21_OPT_SHA256",
+            ));
+        }
+    }
+    let Some(prover_path) = prover_binary_path.as_deref() else {
+        return Err(reject_diagnostic_record(
+            rec,
+            "record is missing attested prover_binary_path",
+        ));
+    };
+    if !prover_path.starts_with(PINNED_ALIVE2_STORE_PREFIX)
+        || prover_path.contains("/../")
+        || prover_path.ends_with("/..")
+    {
+        return Err(reject_diagnostic_record(
+            rec,
+            "record prover_binary_path is not anchored in PINNED_ALIVE2_STORE_PREFIX",
+        ));
+    }
+    let Some(opt_path) = opt_binary_path.as_deref() else {
+        return Err(reject_diagnostic_record(
+            rec,
+            "record is missing attested opt_binary_path",
+        ));
+    };
+    if !opt_path.starts_with(PINNED_LLVM21_STORE_PREFIX)
+        || opt_path.contains("/../")
+        || opt_path.ends_with("/..")
+    {
+        return Err(reject_diagnostic_record(
+            rec,
+            "record opt_binary_path is not anchored in PINNED_LLVM21_STORE_PREFIX",
+        ));
+    }
+    if prover_version_observed
+        .as_deref()
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        return Err(reject_diagnostic_record(
+            rec,
+            "record is missing non-empty prover_version_observed",
+        ));
+    }
+    if opt_version_observed
+        .as_deref()
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        return Err(reject_diagnostic_record(
+            rec,
+            "record is missing non-empty opt_version_observed",
+        ));
+    }
+    Ok(())
+}
+
 fn check_record_preconditions(rec: &RefinementRecord) -> Result<(), RefinementError> {
+    validate_supported_refinement_target_triple(&rec.target_triple)?;
     if rec.prover != DEFAULT_PROVER {
         return Err(RefinementError::new(
             "E_PRECONDITION_MISMATCH",
@@ -1564,7 +1933,9 @@ fn validate_proof_scope_against_unroll_preconditions(
     let unroll_bound = extract_bounded_unroll_limit(preconditions)?;
     if let (Some(u), Some(scope)) = (unroll_bound, proof_scope) {
         match scope {
-            ProofScope::Unbounded { .. } => {
+            ProofScope::Unbounded {
+                max_admissible_len: _,
+            } => {
                 return Err(RefinementError::new(
                     "E_REFINEMENT_SCOPE_EXCEEDED",
                     format!(
@@ -1669,11 +2040,82 @@ fn check_call_len_scope(rec: &RefinementRecord, call_len: Option<u64>) -> Result
     Ok(())
 }
 
+fn format_resolved_record_json(
+    store: &RefinementStore,
+    rec: &RefinementRecord,
+    args: &ResolvePinnedArgs,
+    explicit_pin: bool,
+    mode: ResolutionMode,
+) -> Value {
+    let rel_op = rec
+        .proof_scope
+        .as_ref()
+        .map(ProofScope::format_relation_op)
+        .unwrap_or_else(|| "⊑".to_string());
+    match mode {
+        ResolutionMode::PinnedOnly => json!({
+            "status": "ok",
+            "verified": true,
+            "pinned": explicit_pin,
+            "diagnostic_only": false,
+            "prover_pinned": rec.prover_pinned,
+            "trust_model": rec.trust_model,
+            "direction": rec.direction,
+            "store_blake3": store.store_blake3,
+            "target_ref_hash": rec.target_ref_hash,
+            "impl_fast_hash": rec.impl_fast_hash,
+            "target_ref_short": short_hash_tag(&rec.target_ref_hash),
+            "impl_fast_short": short_hash_tag(&rec.impl_fast_hash),
+            "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
+            "proof_scope": rec.proof_scope,
+            "requires_avx2_popcnt": rec.requires_avx2_popcnt.unwrap_or(false),
+            "requires_avx512bw": rec.requires_avx512bw.unwrap_or(false),
+            "max_admissible_len_str": rec.proof_scope.as_ref().and_then(ProofScope::max_admissible_len_str),
+            "call_len_checked": args.call_len,
+            "call_len_checked_str": args.call_len.map(|n| n.to_string()),
+            "scope_admitted": true,
+            "record": rec,
+        }),
+        ResolutionMode::DiagnosticInspection => json!({
+            "status": "diagnostic",
+            "verified": false,
+            "call_admitted": false,
+            "diagnostic_only": true,
+            "pinned": explicit_pin,
+            "prover_pinned": rec.prover_pinned,
+            "trust_model": rec.trust_model,
+            "direction": rec.direction,
+            "store_blake3": store.store_blake3,
+            "target_ref_hash": rec.target_ref_hash,
+            "impl_fast_hash": rec.impl_fast_hash,
+            "target_ref_short": short_hash_tag(&rec.target_ref_hash),
+            "impl_fast_short": short_hash_tag(&rec.impl_fast_hash),
+            "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
+            "proof_scope": rec.proof_scope,
+            "requires_avx2_popcnt": rec.requires_avx2_popcnt.unwrap_or(false),
+            "requires_avx512bw": rec.requires_avx512bw.unwrap_or(false),
+            "max_admissible_len_str": rec.proof_scope.as_ref().and_then(ProofScope::max_admissible_len_str),
+            "call_len_checked": args.call_len,
+            "call_len_checked_str": args.call_len.map(|n| n.to_string()),
+            "scope_admitted": false,
+            "record": rec,
+        }),
+    }
+}
+
 /// Resolves a pinned verified implementation for `#H_ref` from an already-loaded, digest-verified
 /// in-memory `RefinementStore` snapshot (zero second disk read / zero TOCTOU!).
 fn resolve_pinned_in_store(
     store: &RefinementStore,
     args: &ResolvePinnedArgs,
+) -> Result<(Value, RefinementRecord), RefinementError> {
+    resolve_in_store_with_mode(store, args, ResolutionMode::PinnedOnly)
+}
+
+fn resolve_in_store_with_mode(
+    store: &RefinementStore,
+    args: &ResolvePinnedArgs,
+    mode: ResolutionMode,
 ) -> Result<(Value, RefinementRecord), RefinementError> {
     let ref_q = normalize_hex_hash(&args.ref_hash, "ref-hash")?;
     let pin_q = match &args.pin {
@@ -1772,34 +2214,13 @@ fn resolve_pinned_in_store(
                 format!("invalid direction `{}`", rec.direction),
             ));
         }
+        if matches!(mode, ResolutionMode::PinnedOnly) {
+            check_record_pinned_provenance(rec)?;
+        }
         check_record_preconditions(rec)?;
         check_call_len_scope(rec, args.call_len)?;
 
-        let rel_op = rec
-            .proof_scope
-            .as_ref()
-            .map(ProofScope::format_relation_op)
-            .unwrap_or_else(|| "⊑".to_string());
-        let val = json!({
-            "status": "ok",
-            "verified": true,
-            "pinned": true,
-            "direction": rec.direction,
-            "store_blake3": store.store_blake3,
-            "target_ref_hash": rec.target_ref_hash,
-            "impl_fast_hash": rec.impl_fast_hash,
-            "target_ref_short": short_hash_tag(&rec.target_ref_hash),
-            "impl_fast_short": short_hash_tag(&rec.impl_fast_hash),
-            "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
-            "proof_scope": rec.proof_scope,
-            "requires_avx2_popcnt": rec.requires_avx2_popcnt.unwrap_or(false),
-            "requires_avx512bw": rec.requires_avx512bw.unwrap_or(false),
-            "max_admissible_len_str": rec.proof_scope.as_ref().and_then(ProofScope::max_admissible_len_str),
-            "call_len_checked": args.call_len,
-            "call_len_checked_str": args.call_len.map(|n| n.to_string()),
-            "scope_admitted": true,
-            "record": rec,
-        });
+        let val = format_resolved_record_json(store, rec, args, true, mode);
         return Ok((val, rec.clone()));
     }
 
@@ -1868,34 +2289,19 @@ fn resolve_pinned_in_store(
     }
 
     let rec = matching_target[0];
+    if rec.direction != REFINEMENT_DIRECTION_REFINES {
+        return Err(RefinementError::new(
+            "E_REFINEMENT_DIRECTION",
+            format!("invalid direction `{}`", rec.direction),
+        ));
+    }
+    if matches!(mode, ResolutionMode::PinnedOnly) {
+        check_record_pinned_provenance(rec)?;
+    }
     check_record_preconditions(rec)?;
     check_call_len_scope(rec, args.call_len)?;
 
-    let rel_op = rec
-        .proof_scope
-        .as_ref()
-        .map(ProofScope::format_relation_op)
-        .unwrap_or_else(|| "⊑".to_string());
-    let val = json!({
-        "status": "ok",
-        "verified": true,
-        "pinned": false,
-        "direction": rec.direction,
-        "store_blake3": store.store_blake3,
-        "target_ref_hash": rec.target_ref_hash,
-        "impl_fast_hash": rec.impl_fast_hash,
-        "target_ref_short": short_hash_tag(&rec.target_ref_hash),
-        "impl_fast_short": short_hash_tag(&rec.impl_fast_hash),
-        "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
-        "proof_scope": rec.proof_scope,
-        "requires_avx2_popcnt": rec.requires_avx2_popcnt.unwrap_or(false),
-        "requires_avx512bw": rec.requires_avx512bw.unwrap_or(false),
-        "max_admissible_len_str": rec.proof_scope.as_ref().and_then(ProofScope::max_admissible_len_str),
-        "call_len_checked": args.call_len,
-        "call_len_checked_str": args.call_len.map(|n| n.to_string()),
-        "scope_admitted": true,
-        "record": rec,
-    });
+    let val = format_resolved_record_json(store, rec, args, false, mode);
     Ok((val, rec.clone()))
 }
 
@@ -1903,10 +2309,22 @@ fn resolve_pinned_in_store(
 /// 1. Full store & per-record BLAKE3 integrity (`E_STORE_TAMPERED`)
 /// 2. Strict directional asymmetry `impl ⊑ ref` (`E_REFINEMENT_DIRECTION`)
 /// 3. Exact target triple + target CPU match (`E_TARGET_MISMATCH`)
-/// 4. Strict prover & precondition match (`E_PRECONDITION_MISMATCH`)
+/// 4. Strict pinned release prover provenance (`E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE`)
+/// 5. Strict prover & precondition match (`E_PRECONDITION_MISMATCH`)
 pub fn run_resolve_pinned(args: &ResolvePinnedArgs) -> Result<Value, RefinementError> {
     let store = load_and_verify_store(&args.store_path)?;
     let (val, _) = resolve_pinned_in_store(&store, args)?;
+    Ok(val)
+}
+
+/// Diagnostic-only inspection helper for reading refinement store records including
+/// `unpinned-dev` diagnostic or legacy-unattested records.
+///
+/// NEVER sets `verified: true` and NEVER sets `call_admitted: true` (`diagnostic_only: true`,
+/// `verified: false`, `call_admitted: false`).
+pub fn resolve_diagnostic_refinement(args: &ResolvePinnedArgs) -> Result<Value, RefinementError> {
+    let store = load_and_verify_store(&args.store_path)?;
+    let (val, _) = resolve_in_store_with_mode(&store, args, ResolutionMode::DiagnosticInspection)?;
     Ok(val)
 }
 
@@ -2547,6 +2965,52 @@ mod tests {
     use noble_ssa::ir::X86_64_TRIPLE;
 
     fn sample_record(ref_h: &str, fast_h: &str, cpu: &str) -> RefinementRecord {
+        let opt_sha = PINNED_LLVM21_OPT_SHA256
+            .map(str::to_string)
+            .unwrap_or_else(|| "44".repeat(32));
+        let alive_sha = PINNED_ALIVE2_BINARY_SHA256
+            .map(str::to_string)
+            .unwrap_or_else(|| "55".repeat(32));
+        let mut rec = RefinementRecord {
+            fn_name: "rwkv_poly".to_string(),
+            target_ref_hash: ref_h.to_string(),
+            impl_fast_hash: fast_h.to_string(),
+            direction: REFINEMENT_DIRECTION_REFINES.to_string(),
+            prover: DEFAULT_PROVER.to_string(),
+            prover_version: "Alive2 21.0-pinned-test".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            target_cpu: cpu.to_string(),
+            fast_math: false,
+            preconditions: DEFAULT_PRECONDITIONS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            alive2_summary: "Transformation seems to be correct! | 1 correct transformations | 0 incorrect transformations".to_string(),
+            ref_o3_llvm_blake3: "11".repeat(32),
+            impl_o3_llvm_blake3: "22".repeat(32),
+            proof_blake3: "33".repeat(32),
+            assurance_tier: None,
+            pcc_proof_cache_key: None,
+            proof_scope: None,
+            stmt_blake3: None,
+            required_out_bytes: None,
+            requires_avx2_popcnt: None,
+            requires_avx512bw: None,
+            prover_binary_path: Some(DEFAULT_ALIVE2_BIN.to_string()),
+            prover_binary_sha256: Some(alive_sha),
+            prover_version_observed: Some("Alive2 21.0-pinned-test".to_string()),
+            opt_binary_path: Some(format!("{DEFAULT_LLVM21_BIN_DIR}/opt")),
+            opt_binary_sha256: Some(opt_sha),
+            opt_version_observed: Some("LLVM version 21.1.8".to_string()),
+            prover_pinned: true,
+            trust_model: Some(TRUST_MODEL_PINNED_PROVER.to_string()),
+            record_blake3: String::new(),
+        };
+        rec.record_blake3 = compute_record_blake3(&rec);
+        rec
+    }
+
+    fn sample_legacy_unattested_record(ref_h: &str, fast_h: &str, cpu: &str) -> RefinementRecord {
         let mut rec = RefinementRecord {
             fn_name: "rwkv_poly".to_string(),
             target_ref_hash: ref_h.to_string(),
@@ -2567,7 +3031,7 @@ mod tests {
             proof_blake3: "33".repeat(32),
             assurance_tier: None,
             pcc_proof_cache_key: None,
-            proof_scope: None,
+            proof_scope: Some(ProofScope::LoopFree),
             stmt_blake3: None,
             required_out_bytes: None,
             requires_avx2_popcnt: None,
@@ -3238,6 +3702,23 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
         let expected_opt_sha = crate::pcc_elf::hash_file_sha256_hex(&fake_opt).unwrap();
         let expected_alive_sha = crate::pcc_elf::hash_file_sha256_hex(&fake_alive).unwrap();
 
+        // R18 P1 #2: Public `measure_prover_binary` MUST refuse to spawn `--version` on an
+        // unpinned binary BEFORE executing it, while pure read-only `inspect_prover_binary_digest`
+        // hashes it without spawning any subprocess!
+        let err_measure_opt = measure_prover_binary(&fake_opt).unwrap_err();
+        assert_eq!(err_measure_opt.code, E_REFINEMENT_UNPINNED_PROVER);
+        let err_measure_alive = measure_prover_binary(&fake_alive).unwrap_err();
+        assert_eq!(err_measure_alive.code, E_REFINEMENT_UNPINNED_PROVER);
+        assert!(
+            !marker_path.exists(),
+            "measure_prover_binary MUST NOT execute `--version` on unpinned binaries!"
+        );
+        let digest_alive = inspect_prover_binary_digest(&fake_alive)
+            .expect("read-only digest inspection must succeed without spawning subprocess");
+        assert_eq!(digest_alive.sha256, expected_alive_sha);
+        assert!(!digest_alive.pinned);
+        assert!(!marker_path.exists());
+
         // Also test real pinned LLVM 21.1.8 opt if present on this host
         let real_opt_path = PathBuf::from(format!("{DEFAULT_LLVM21_BIN_DIR}/opt"));
         if real_opt_path.exists() {
@@ -3319,7 +3800,9 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
         )
         .expect("explicit diagnostic opt-in must succeed on fake prover");
 
-        assert_eq!(res["verified"], true);
+        assert_eq!(res["verified"], false);
+        assert_eq!(res["diagnostic_only"], true);
+        assert_eq!(res["admissible_for_pinned_resolution"], false);
         assert_eq!(res["prover_pinned"], false);
         assert_eq!(res["trust_model"], TRUST_MODEL_UNPINNED_DEV);
         assert_eq!(res["prover_binary_sha256"], expected_alive_sha);
@@ -3357,6 +3840,73 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             Some("fake-opt 99.1-unpinned-test")
         );
 
+        // (c2) R18 P1 #2: A diagnostic `unpinned-dev` record MUST be rejected fail-closed at
+        //      ordinary `run_resolve_pinned` (with and without `--pin`) AND `resolve_and_check_call`!
+        let err_res_pinned = run_resolve_pinned(&ResolvePinnedArgs {
+            store_path: store_path.clone(),
+            ref_hash: rec.target_ref_hash.clone(),
+            pin: Some(rec.impl_fast_hash.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            call_len: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_res_pinned.code, E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE);
+        assert_eq!(err_res_pinned.to_json()["verified"], false);
+        assert_eq!(err_res_pinned.to_json()["call_admitted"], false);
+
+        let err_res_unpinned_no_pin = run_resolve_pinned(&ResolvePinnedArgs {
+            store_path: store_path.clone(),
+            ref_hash: rec.target_ref_hash.clone(),
+            pin: None,
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            call_len: None,
+        })
+        .unwrap_err();
+        assert_eq!(
+            err_res_unpinned_no_pin.code,
+            E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE
+        );
+
+        let err_call = resolve_and_check_call(&ResolveAndCheckCallArgs {
+            store_path: store_path.clone(),
+            target_hash: rec.target_ref_hash.clone(),
+            pin: Some(rec.impl_fast_hash.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            rdi: 0x1000_0000,
+            rsi: 0x2000_0000,
+            rdx_len: 16,
+            out_bytes: 16,
+            required_out_bytes: None,
+            rsp: 0x7fff_0000,
+            stack_bytes: 4096,
+            expected_stmt_blake3: None,
+            expected_store_blake3: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_call.code, E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE);
+        assert_eq!(err_call.to_json()["verified"], false);
+        assert_eq!(err_call.to_json()["call_admitted"], false);
+
+        // Diagnostic-only inspection helper can read the diagnostic record, but NEVER sets
+        // `verified: true` or `call_admitted: true`!
+        let diag_view = resolve_diagnostic_refinement(&ResolvePinnedArgs {
+            store_path: store_path.clone(),
+            ref_hash: rec.target_ref_hash.clone(),
+            pin: Some(rec.impl_fast_hash.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            call_len: None,
+        })
+        .expect("resolve_diagnostic_refinement may inspect diagnostic records");
+        assert_eq!(diag_view["diagnostic_only"], true);
+        assert_eq!(diag_view["verified"], false);
+        assert_eq!(diag_view["call_admitted"], false);
+        assert_eq!(diag_view["prover_pinned"], false);
+        assert_eq!(diag_view["trust_model"], TRUST_MODEL_UNPINNED_DEV);
+
         // (d) Tampering `prover_pinned: false -> true` or `trust_model: "unpinned-dev" -> "pinned-prover"`
         //     in store JSON MUST fail closed with E_STORE_TAMPERED!
         let raw_json = std::fs::read_to_string(&store_path).unwrap();
@@ -3371,5 +3921,247 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
         std::fs::write(&tampered_tm_path, tampered_tm).unwrap();
         let err_tamper_tm = load_and_verify_store(&tampered_tm_path).unwrap_err();
         assert_eq!(err_tamper_tm.code, "E_STORE_TAMPERED");
+    }
+
+    #[test]
+    fn r18_p1_2_legacy_unattested_and_unpinned_opt_records_rejected_at_resolution_and_call_admission()
+    {
+        let tmp = TempDirGuard::new("noble_r18_p1_2_legacy").unwrap();
+        let h_ref = "e1".repeat(32);
+        let h_fast = "f2".repeat(32);
+
+        // (a) Legacy record lacking `prover_pinned == true` / `trust_model == "pinned-prover"`
+        let legacy_rec = sample_legacy_unattested_record(&h_ref, &h_fast, "native");
+        let legacy_store = write_sample_store(&tmp.path, vec![legacy_rec]);
+
+        let err_res = run_resolve_pinned(&ResolvePinnedArgs {
+            store_path: legacy_store.clone(),
+            ref_hash: h_ref.clone(),
+            pin: Some(h_fast.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            call_len: Some(4),
+        })
+        .unwrap_err();
+        assert_eq!(err_res.code, E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE);
+        assert_eq!(err_res.to_json()["verified"], false);
+        assert_eq!(err_res.to_json()["call_admitted"], false);
+
+        let err_call = resolve_and_check_call(&ResolveAndCheckCallArgs {
+            store_path: legacy_store.clone(),
+            target_hash: h_ref.clone(),
+            pin: Some(h_fast.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            rdi: 0x1000_0000,
+            rsi: 0x2000_0000,
+            rdx_len: 16,
+            out_bytes: 16,
+            required_out_bytes: None,
+            rsp: 0x7fff_0000,
+            stack_bytes: 4096,
+            expected_stmt_blake3: None,
+            expected_store_blake3: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_call.code, E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE);
+        assert_eq!(err_call.to_json()["verified"], false);
+        assert_eq!(err_call.to_json()["call_admitted"], false);
+
+        // Diagnostic inspection still works for debugging and NEVER admits a call!
+        let diag = resolve_diagnostic_refinement(&ResolvePinnedArgs {
+            store_path: legacy_store,
+            ref_hash: h_ref.clone(),
+            pin: Some(h_fast.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            call_len: Some(4),
+        })
+        .expect("diagnostic helper may inspect legacy record");
+        assert_eq!(diag["diagnostic_only"], true);
+        assert_eq!(diag["verified"], false);
+        assert_eq!(diag["call_admitted"], false);
+
+        // (b) Forged record claiming `prover_pinned: true` + `trust_model: "pinned-prover"`
+        //     but with an `opt_binary_sha256` that does NOT match compiled-in `PINNED_LLVM21_OPT_SHA256`
+        //     MUST ALSO fail closed with `E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE`!
+        let mut wrong_opt_pin = sample_record(&h_ref, &h_fast, "native");
+        wrong_opt_pin.opt_binary_sha256 = Some("00".repeat(32));
+        wrong_opt_pin.record_blake3 = compute_record_blake3(&wrong_opt_pin);
+        let wrong_pin_store = write_sample_store(&tmp.path, vec![wrong_opt_pin]);
+
+        let err_wrong_opt = run_resolve_pinned(&ResolvePinnedArgs {
+            store_path: wrong_pin_store.clone(),
+            ref_hash: h_ref.clone(),
+            pin: Some(h_fast.clone()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            call_len: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_wrong_opt.code, E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE);
+
+        let err_wrong_opt_call = resolve_and_check_call(&ResolveAndCheckCallArgs {
+            store_path: wrong_pin_store,
+            target_hash: h_ref,
+            pin: Some(h_fast),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            rdi: 0x1000_0000,
+            rsi: 0x2000_0000,
+            rdx_len: 16,
+            out_bytes: 16,
+            required_out_bytes: None,
+            rsp: 0x7fff_0000,
+            stack_bytes: 4096,
+            expected_stmt_blake3: None,
+            expected_store_blake3: None,
+        })
+        .unwrap_err();
+        assert_eq!(
+            err_wrong_opt_call.code,
+            E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE
+        );
+    }
+
+    #[test]
+    fn r18_p1_4_rejects_non_x86_64_target_triple_before_lowering() {
+        let tmp = TempDirGuard::new("noble_r18_p1_4_target").unwrap();
+        let store_path = tmp.path.join("refinements.json");
+        // Deliberately point ref/impl to nonexistent files: target validation MUST fire BEFORE
+        // reading or lowering `.nssa` files!
+        let missing_nssa = tmp.path.join("does_not_exist.nssa");
+
+        for bad_triple in [
+            "aarch64-unknown-linux-gnu",
+            "wasm32-unknown-unknown",
+            "riscv64gc-unknown-none-elf",
+            "",
+        ] {
+            let err = run_register_refinement_with_options(
+                &RegisterRefinementArgs {
+                    store_path: store_path.clone(),
+                    ref_path: missing_nssa.clone(),
+                    impl_path: missing_nssa.clone(),
+                    fn_name: "rwkv7_offset_poly".to_string(),
+                    target_cpu: "native".to_string(),
+                    target_triple: bad_triple.to_string(),
+                    unroll: None,
+                    assurance_tier: None,
+                    pcc_proof_cache_key: None,
+                    proof_scope: Some(ProofScope::LoopFree),
+                    stmt_blake3: None,
+                    required_out_bytes: None,
+                    requires_avx2_popcnt: None,
+                    requires_avx512bw: None,
+                },
+                &RegisterRefinementOptions {
+                    allow_unpinned_prover: true,
+                    opt_bin_override: None,
+                    alive_bin_override: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code, E_REFINEMENT_UNSUPPORTED_TARGET,
+                "expected E_REFINEMENT_UNSUPPORTED_TARGET for `{bad_triple}`, got `{}`",
+                err.code
+            );
+            assert!(
+                !store_path.exists(),
+                "rejected target triple MUST NOT create store"
+            );
+        }
+
+        // Also verify a pre-populated store record carrying an unsupported non-x86_64 triple
+        // cannot be admitted at ordinary resolution!
+        let h_ref = "ab".repeat(32);
+        let h_fast = "cd".repeat(32);
+        let mut arm_rec = sample_record(&h_ref, &h_fast, "native");
+        arm_rec.target_triple = "aarch64-unknown-linux-gnu".to_string();
+        arm_rec.record_blake3 = compute_record_blake3(&arm_rec);
+        let arm_store = write_sample_store(&tmp.path, vec![arm_rec]);
+
+        let err_arm_res = run_resolve_pinned(&ResolvePinnedArgs {
+            store_path: arm_store,
+            ref_hash: h_ref,
+            pin: Some(h_fast),
+            target_cpu: "native".to_string(),
+            target_triple: "aarch64-unknown-linux-gnu".to_string(),
+            call_len: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_arm_res.code, E_REFINEMENT_UNSUPPORTED_TARGET);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r18_p1_6_temp_dir_exclusive_private_0700_rejects_preexisting_collision() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = TempDirGuard::new("noble_r18_p1_6_parent").unwrap();
+        let parent_meta = std::fs::symlink_metadata(&parent.path).unwrap();
+        assert!(parent_meta.is_dir());
+        assert!(!parent_meta.file_type().is_symlink());
+        assert_eq!(
+            parent_meta.permissions().mode() & 0o777,
+            0o700,
+            "TempDirGuard::new MUST create private 0o700 scratch directories"
+        );
+
+        // Pre-create a colliding directory with wider 0o755 permissions: exclusive creation MUST
+        // fail closed instead of silently reusing it!
+        let colliding = parent.path.join("preexisting_collision");
+        std::fs::create_dir(&colliding).unwrap();
+        std::fs::set_permissions(&colliding, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = TempDirGuard::create_exclusive_private_dir(&colliding)
+            .err()
+            .expect("exclusive creation MUST fail closed on pre-existing path collision");
+        assert_eq!(err.code, "E_IO");
+        // Verify the pre-existing directory was NOT modified or removed.
+        assert_eq!(
+            std::fs::symlink_metadata(&colliding)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        // Fresh non-colliding path MUST succeed with exact 0o700 permissions.
+        let fresh = parent.path.join("fresh_private_dir");
+        let guard = TempDirGuard::create_exclusive_private_dir(&fresh)
+            .expect("fresh path must create exclusive private 0700 dir");
+        let fresh_meta = std::fs::symlink_metadata(&guard.path).unwrap();
+        assert!(fresh_meta.is_dir());
+        assert!(!fresh_meta.file_type().is_symlink());
+        assert_eq!(fresh_meta.permissions().mode() & 0o777, 0o700);
+        drop(guard);
+        assert!(!fresh.exists());
+    }
+
+    #[test]
+    fn r18_p2_4_normalize_observed_version_utf8_safe_truncation() {
+        // Byte 512 falls inside a 4-byte UTF-8 character (`🦀` starts at byte 511, ends at 515)
+        let mut crossing_4b = "a".repeat(511);
+        crossing_4b.push_str("🦀🦀🦀");
+        let out_4b = normalize_observed_version(&crossing_4b, "");
+        assert_eq!(out_4b.len(), 511);
+        assert_eq!(out_4b, "a".repeat(511));
+
+        // 2-byte UTF-8 characters (`é` = 2 bytes; 300 chars = 600 bytes)
+        let two_byte = "é".repeat(300);
+        let out_2b = normalize_observed_version(&two_byte, "");
+        assert!(out_2b.len() <= 512);
+        assert_eq!(out_2b.len(), 512);
+        assert_eq!(out_2b, "é".repeat(256));
+
+        // 3-byte UTF-8 characters (`日` = 3 bytes; 200 chars = 600 bytes; 170 * 3 = 510 <= 512)
+        let three_byte = "日".repeat(200);
+        let out_3b = normalize_observed_version("", &three_byte);
+        assert!(out_3b.len() <= 512);
+        assert_eq!(out_3b.len(), 510);
+        assert_eq!(out_3b, "日".repeat(170));
     }
 }
