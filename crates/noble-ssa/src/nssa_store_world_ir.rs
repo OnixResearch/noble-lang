@@ -539,6 +539,58 @@ pub enum StoreWorldCalleeOrigin {
     },
 }
 
+/// Half-open verified non-padding machine-code byte subrange `[start_offset, end_offset)`
+/// relative to an artifact's base offset `0` (`R27 P1-B`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CodeBodySubrange {
+    pub start_offset: u64,
+    pub end_offset: u64,
+}
+
+/// Validate that `subranges` are strictly non-empty per entry (`start_offset < end_offset`),
+/// sorted, non-overlapping, and contained within `[0, total_len]`.
+pub fn validate_code_body_subranges(
+    subranges: &[CodeBodySubrange],
+    total_len: u64,
+    label: &str,
+) -> Result<(), CallError> {
+    let mut prev_end: Option<u64> = None;
+    for (idx, sub) in subranges.iter().enumerate() {
+        let CodeBodySubrange {
+            start_offset,
+            end_offset,
+        } = *sub;
+        if start_offset >= end_offset {
+            return Err(CallError::new(
+                "E_SW_STORE_INVALID",
+                format!(
+                    "{label} body_subranges[{idx}] has empty/inverted range [{start_offset}, {end_offset})"
+                ),
+            ));
+        }
+        if end_offset > total_len {
+            return Err(CallError::new(
+                "E_SW_STORE_INVALID",
+                format!(
+                    "{label} body_subranges[{idx}] [{start_offset}, {end_offset}) exceeds artifact length {total_len}"
+                ),
+            ));
+        }
+        if let Some(pe) = prev_end {
+            if start_offset < pe {
+                return Err(CallError::new(
+                    "E_SW_STORE_INVALID",
+                    format!(
+                        "{label} body_subranges[{idx}] [{start_offset}, {end_offset}) is unsorted or overlaps previous end {pe}"
+                    ),
+                ));
+            }
+        }
+        prev_end = Some(end_offset);
+    }
+    Ok(())
+}
+
 /// Content-addressed certified mutable `StoreWorld` callee record (`NSSA-2C`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -556,6 +608,11 @@ pub struct StoreWorldCalleeRecord {
     pub text_blake3: Blake3Hex,
     pub text_bytes: Vec<u8>,
     pub text_hex: String,
+    /// Exact non-padding verified machine-code byte subranges relative to this artifact's base `0`
+    /// (`[0, caller_len)` plus each direct child's translated `body_subranges`, sorted and
+    /// non-overlapping, excluding internal alignment padding gaps; `R27 P1-B`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_subranges: Vec<CodeBodySubrange>,
     pub entry_pre: StoreWorldEntryPre,
     pub independent_kernel_verified: bool,
     pub trust_model: String,
@@ -726,6 +783,7 @@ impl StoreWorldCalleeStore {
             text_blake3: a_text_blake3,
             text_bytes: a_text_bytes,
             text_hex: a_text_hex,
+            body_subranges: a_body_subranges,
             entry_pre: a_entry_pre,
             independent_kernel_verified: a_ind,
             trust_model: a_trust,
@@ -745,6 +803,7 @@ impl StoreWorldCalleeStore {
             text_blake3: b_text_blake3,
             text_bytes: b_text_bytes,
             text_hex: b_text_hex,
+            body_subranges: b_body_subranges,
             entry_pre: b_entry_pre,
             independent_kernel_verified: b_ind,
             trust_model: b_trust,
@@ -761,6 +820,7 @@ impl StoreWorldCalleeStore {
             || a_text_blake3 != b_text_blake3
             || a_text_bytes != b_text_bytes
             || a_text_hex != b_text_hex
+            || a_body_subranges != b_body_subranges
             || a_entry_pre != b_entry_pre
             || a_ind != b_ind
             || a_trust != b_trust
@@ -857,6 +917,7 @@ impl StoreWorldCalleeStore {
             text_blake3,
             text_bytes,
             text_hex,
+            body_subranges,
             entry_pre,
             independent_kernel_verified,
             trust_model,
@@ -930,6 +991,11 @@ impl StoreWorldCalleeStore {
                 format!("StoreWorld callee `{canonical_name}` text_hex disagrees with text_bytes"),
             ));
         }
+        validate_code_body_subranges(
+            body_subranges,
+            text_bytes.len() as u64,
+            &format!("StoreWorld callee `{canonical_name}`"),
+        )?;
         for t in &entry_pre.writable_tables {
             let _ = t.stride_shift()?;
         }
@@ -4385,6 +4451,10 @@ fn self_read(%a: i64) -> i64 {
             text_blake3: Blake3Hex::parse(&text_b3).expect("valid text_b3"),
             text_bytes: fake_bytes.to_vec(),
             text_hex: bytes_to_hex(fake_bytes),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: fake_bytes.len() as u64,
+            }],
             entry_pre: prog.entry_pre.clone(),
             independent_kernel_verified: true,
             trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),

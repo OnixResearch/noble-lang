@@ -1820,7 +1820,7 @@ mod tests {
     #[test]
     fn compile_and_link_two_layer_call_sw_chain_with_rel32_and_loader_view_elf() {
         use noble_ssa::nssa_store_world_ir::{
-            eval_store_world_ssa_with_store, parse_store_world_ssa_with_sw_store,
+            eval_store_world_ssa_with_store, parse_store_world_ssa_with_sw_store, CodeBodySubrange,
             StoreWorldCalleeOrigin, StoreWorldCalleeRecord, StoreWorldCalleeStore,
         };
         use std::collections::BTreeMap;
@@ -1857,6 +1857,10 @@ mod tests {
             text_blake3: Blake3Hex::parse(&inner_art.linked_text_blake3).expect("valid text"),
             text_bytes: inner_art.linked_text_bytes.clone(),
             text_hex: bytes_to_hex(&inner_art.linked_text_bytes),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: inner_art.linked_text_bytes.len() as u64,
+            }],
             entry_pre: inner_parsed.entry_pre().clone(),
             independent_kernel_verified: true,
             trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),

@@ -7112,6 +7112,10 @@ mod tests {
                 arity: 3,
                 static_stack_bytes: 0,
                 isa_required: vec!["avx512bw".to_string(), "avx512f".to_string()],
+                body_subranges: vec![crate::pcc_store_world::CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: beq_code.len() as u64,
+                }],
             }],
             call_sites: vec![VerifiedCallSiteInfo {
                 site_id: "site_0".to_string(),
@@ -8436,6 +8440,10 @@ mod tests {
                 arity: 2,
                 static_stack_bytes: 16,
                 isa_required: vec!["avx512bw".to_string(), "popcnt".to_string()],
+                body_subranges: vec![crate::pcc_store_world::CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: child_code.len() as u64,
+                }],
             }],
             call_sites: vec![VerifiedCallSiteInfo {
                 site_id: "site_0".to_string(),
@@ -10737,6 +10745,10 @@ mod tests {
                 arity: 2,
                 static_stack_bytes: 16,
                 isa_required: vec![],
+                body_subranges: vec![crate::pcc_store_world::CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: shared_child_code.len() as u64,
+                }],
             }],
         );
         let (mut node_parent_a, att_parent) =
@@ -12243,6 +12255,10 @@ mod tests {
                     arity: 1,
                     static_stack_bytes: 0,
                     isa_required: vec![],
+                    body_subranges: vec![crate::pcc_store_world::CodeBodySubrange {
+                        start_offset: 0,
+                        end_offset: byte_len as u64,
+                    }],
                 }],
                 call_sites: vec![VerifiedCallSiteInfo {
                     site_id: "site_0".to_string(),
