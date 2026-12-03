@@ -55,6 +55,13 @@ function parseIntLiteral(tok) {
   throw new Error(`Invalid integer literal: "${tok}"`);
 }
 
+function parseSignedOrUnsignedIntLiteral(tok) {
+  const s = tok.trim();
+  if (/^-0x[0-9a-fA-F]+$/.test(s)) return -Number.parseInt(s.slice(3), 16);
+  if (/^-[0-9]+$/.test(s)) return Number.parseInt(s, 10);
+  return parseIntLiteral(s);
+}
+
 function parseVerdict(tok) {
   const s = tok.trim();
   if (s === 'xdp_aborted') return 'aborted';
@@ -163,21 +170,37 @@ export function parseNssaXdpSource(source) {
       }
 
       // 4. %v = u64.rsh %src, <shift>
+      // Validate 64-bit shift bounds [0, 63] immediately at textual definition position
+      // so dead/unused out-of-range shifts fail closed at parse time.
       const rshMatch = line.match(/^%(?<dst>[a-zA-Z0-9_]+)\s*=\s*u64\.rsh\s+%(?<src>[a-zA-Z0-9_]+)\s*,\s*(?<imm>.+)$/);
       if (rshMatch) {
         const { dst, src, imm } = rshMatch.groups;
         if (!localEnv.has(src)) throw new Error(`Undefined SSA value %${src}`);
-        localEnv.set(dst, { tag: 'rshImm', expr: localEnv.get(src), shift: parseIntLiteral(imm) });
+        const shiftVal = parseSignedOrUnsignedIntLiteral(imm);
+        if (!Number.isSafeInteger(shiftVal) || shiftVal < 0 || shiftVal >= 64) {
+          throw new Error(
+            `E_EBPF_INVALID_SHIFT_OR_MASK: u64.rsh shift amount ${shiftVal} for %${dst} is outside valid 64-bit bounds [0, 63]`
+          );
+        }
+        localEnv.set(dst, { tag: 'rshImm', expr: localEnv.get(src), shift: shiftVal });
         idx += 1;
         continue;
       }
 
       // 5. %v = u64.and %src, <mask>
+      // Validate non-negative signed-32-bit mask bounds [0, 2147483647] immediately at
+      // textual definition position so dead/unused out-of-range masks fail closed at parse time.
       const andMatch = line.match(/^%(?<dst>[a-zA-Z0-9_]+)\s*=\s*u64\.and\s+%(?<src>[a-zA-Z0-9_]+)\s*,\s*(?<imm>.+)$/);
       if (andMatch) {
         const { dst, src, imm } = andMatch.groups;
         if (!localEnv.has(src)) throw new Error(`Undefined SSA value %${src}`);
-        localEnv.set(dst, { tag: 'andImm', expr: localEnv.get(src), mask: parseIntLiteral(imm) });
+        const maskVal = parseSignedOrUnsignedIntLiteral(imm);
+        if (!Number.isSafeInteger(maskVal) || maskVal < 0 || maskVal >= 2147483648) {
+          throw new Error(
+            `E_EBPF_INVALID_SHIFT_OR_MASK: u64.and mask literal ${maskVal} for %${dst} is outside valid non-negative int32 bounds [0, 2147483647]`
+          );
+        }
+        localEnv.set(dst, { tag: 'andImm', expr: localEnv.get(src), mask: maskVal });
         idx += 1;
         continue;
       }
