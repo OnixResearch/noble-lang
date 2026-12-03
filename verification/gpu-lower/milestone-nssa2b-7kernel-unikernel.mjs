@@ -41,16 +41,18 @@ function resolveBin(envVar, preferredCandidates) {
 }
 
 const NOBLE_LOWER_BIN = resolveBin('NOBLE_LOWER_BIN', [
-  '/home/brittonr/.cargo-target-nssa2b-p2/release/noble-lower',
   process.env.CARGO_TARGET_DIR ? path.join(process.env.CARGO_TARGET_DIR, 'release', 'noble-lower') : null,
   path.join(REPO_ROOT, 'target', 'release', 'noble-lower'),
   process.env.HOME ? path.join(process.env.HOME, '.cargo-target', 'release', 'noble-lower') : null,
 ]);
 const NOBLE_PCC_BIN = resolveBin('NOBLE_PCC_BIN', [
-  process.env.HOME ? path.join(process.env.HOME, '.cargo-target', 'release', 'noble-pcc') : null,
   process.env.CARGO_TARGET_DIR ? path.join(process.env.CARGO_TARGET_DIR, 'release', 'noble-pcc') : null,
+  process.env.HOME ? path.join(process.env.HOME, '.cargo-target', 'release', 'noble-pcc') : null,
   path.join(REPO_ROOT, 'target', 'release', 'noble-pcc'),
 ]);
+
+const ALLOW_DIRTY = process.argv.includes('--allow-dirty');
+const NO_WRITE_RECEIPT = process.argv.includes('--no-write-receipt');
 
 const LLVM21_BIN =
   process.env.NOBLE_LLVM21_BIN_DIR ||
@@ -622,7 +624,16 @@ async function main() {
   const qemuVer = runCmd(QEMU_BIN, ['--version']).stdout.split('\n')[0].trim();
   const gitCommitRes = runCmd('git', ['-C', REPO_ROOT, 'rev-parse', 'HEAD']);
   const gitCommit = gitCommitRes.status === 0 ? gitCommitRes.stdout.trim() : 'unknown';
+  const gitStatusRes = runCmd('git', ['-C', REPO_ROOT, 'status', '--porcelain']);
+  assert.equal(gitStatusRes.status, 0, `git status --porcelain failed: ${gitStatusRes.stderr}`);
+  const gitDirty = gitStatusRes.stdout.trim().length > 0;
+  if (gitDirty && !ALLOW_DIRTY) {
+    throw new Error(
+      `Refusing to generate canonical G2 receipt from dirty git tree (pass --allow-dirty ONLY for local dev testing):\n${gitStatusRes.stdout}`,
+    );
+  }
   const noblePccSha256 = sha256FileHex(NOBLE_PCC_BIN);
+  const nobleLowerSha256 = sha256FileHex(NOBLE_LOWER_BIN);
 
   const hw56Receipt = parseJsonOrThrow(fs.readFileSync(HW56_RECEIPT_PATH, 'utf8'), 'hw56 receipt');
   const hw56BaselineReport = hw56Receipt.monotonic_coverage_gate.current_6kernel_loader_view_report;
@@ -758,12 +769,12 @@ async function main() {
     );
 
     // ========================================================================
-    // STEP B: Build BOTH 7-Kernel PVH Unikernel ELFs (Cloud Hypervisor + QEMU)
-    //         & Consumer-Verify ALL 7 Slots Directly Inside BOTH Final ELFs!
+    // STEP B: Build Matched-`-O2` 6-Kernel Baseline + BOTH 7-Kernel PVH ELFs
+    //         & Consumer-Verify ALL Slots Directly Inside Final ELFs!
     // ========================================================================
-    console.log('\n=== [Step B] Build 7-Kernel PVH ELFs + Consumer-Verify ALL 7 Slots + Monotonicity Gate (G2) ===');
+    console.log('\n=== [Step B] Build Matched-`-O2` 6-Kernel Baseline + 7-Kernel PVH ELFs + Consumer-Verify ALL Slots (G2) ===');
 
-    const common7KernelArgs = [
+    const common6KernelArgs = [
       'build-pvh-unikernel',
       '--mode', 'resp-server',
       '--resp-index-pcc', riPccSo,
@@ -784,11 +795,34 @@ async function main() {
       '--virtio-recycle-pcc', emitVr.soPath,
       '--virtio-recycle-expected-blake3', emitVr.text_blake3,
       '--virtio-recycle-fn', 'virtio_rx_recycle_avail',
-      '--resp-cmd-router-elf', rcrSoPath,
-      '--resp-cmd-router-expected-blake3', rcrBlake3,
       '--clang', CLANG_BIN,
       '--lld', LLD_BIN,
     ];
+
+    const common7KernelArgs = [
+      ...common6KernelArgs,
+      '--resp-cmd-router-elf', rcrSoPath,
+      '--resp-cmd-router-expected-blake3', rcrBlake3,
+    ];
+
+    // Matched-`-O2` 6-kernel baseline build (identical `-O2` compiler flag!)
+    const chElf6Path = path.join(workDir, 'noble-nssa2b-6kern-ch-tap0.elf');
+    const chBuild6 = runCmd(NOBLE_LOWER_BIN, [
+      ...common6KernelArgs,
+      '--guest-ip', CH_GUEST_IP,
+      '--gateway-ip', CH_GATEWAY_IP,
+      '--output', chElf6Path,
+    ]);
+    assert.equal(chBuild6.status, 0, `build-pvh-unikernel(CH 6-kernel) failed:\n${chBuild6.stdout}\n${chBuild6.stderr}`);
+    const chBuild6J = parseJsonOrThrow(chBuild6.stdout, 'build-pvh-unikernel(CH 6-kernel)');
+    assert.equal(chBuild6J.built, true);
+    assert.equal(chBuild6J.c_opt_flag, '-O2');
+    assert.equal(chBuild6J.has_verified_cmd_router_only, false);
+    assert.equal(chBuild6J.verified_kernels_count, 6);
+    assert.equal(chBuild6J.verified_total_text_bytes, 790);
+    assert.equal(chBuild6J.verified_section_bytes, 4096);
+    assert.deepEqual(chBuild6J.elf_audit.verified_6slot_exact_match, [true, true, true, true, true, true]);
+    assert.equal(chBuild6J.elf_audit.wx_segments_count, 0);
 
     const chElf7Path = path.join(workDir, 'noble-nssa2b-7kern-ch-tap0.elf');
     const chBuild7 = runCmd(NOBLE_LOWER_BIN, [
@@ -800,12 +834,23 @@ async function main() {
     assert.equal(chBuild7.status, 0, `build-pvh-unikernel(CH 7-kernel) failed:\n${chBuild7.stdout}\n${chBuild7.stderr}`);
     const chBuild7J = parseJsonOrThrow(chBuild7.stdout, 'build-pvh-unikernel(CH 7-kernel)');
     assert.equal(chBuild7J.built, true);
+    assert.equal(chBuild7J.c_opt_flag, '-O2');
+    assert.equal(chBuild7J.has_verified_cmd_router_only, true);
     assert.equal(chBuild7J.verified_kernels_count, 7);
     assert.equal(chBuild7J.verified_total_text_bytes, 4774);
+    assert.equal(chBuild7J.verified_section_bytes, 8192);
     assert.equal(chBuild7J.elf_audit.verified_section_size, 8192);
     assert.deepEqual(chBuild7J.elf_audit.verified_7slot_exact_match, [true, true, true, true, true, true, true]);
     assert.equal(chBuild7J.resp_cmd_router_text_len, 3984);
     assert.equal(chBuild7J.resp_cmd_router_text_blake3, rcrBlake3);
+    assert.ok(
+      chBuild7J.c_text_section_bytes < chBuild6J.c_text_section_bytes,
+      `Equal-flag -O2 7-kernel .text (${chBuild7J.c_text_section_bytes}) MUST be < 6-kernel (${chBuild6J.c_text_section_bytes})`,
+    );
+    assert.ok(
+      chBuild7J.c_text_section_bytes < 45056,
+      `Equal-flag -O2 7-kernel .text (${chBuild7J.c_text_section_bytes}) MUST be < 45056 B to drop 1 C page`,
+    );
     assert.ok(chBuild7J.elf_audit.elf_size_bytes < MAX_RESP_UNIKERNEL_ELF_BYTES);
     assert.equal(chBuild7J.elf_audit.wx_segments_count, 0);
     const chReadelf7 = inspectElfWithReadelf(chElf7Path);
@@ -818,8 +863,11 @@ async function main() {
     assert.equal(qemuBuild7.status, 0, `build-pvh-unikernel(QEMU 7-kernel) failed:\n${qemuBuild7.stdout}\n${qemuBuild7.stderr}`);
     const qemuBuild7J = parseJsonOrThrow(qemuBuild7.stdout, 'build-pvh-unikernel(QEMU 7-kernel)');
     assert.equal(qemuBuild7J.built, true);
+    assert.equal(qemuBuild7J.c_opt_flag, '-O2');
+    assert.equal(qemuBuild7J.has_verified_cmd_router_only, true);
     assert.equal(qemuBuild7J.verified_kernels_count, 7);
     assert.equal(qemuBuild7J.verified_total_text_bytes, 4774);
+    assert.equal(qemuBuild7J.verified_section_bytes, 8192);
     assert.equal(qemuBuild7J.elf_audit.verified_section_size, 8192);
     assert.deepEqual(qemuBuild7J.elf_audit.verified_7slot_exact_match, [true, true, true, true, true, true, true]);
     const qemuReadelf7 = inspectElfWithReadelf(qemuElf7Path);
@@ -865,12 +913,16 @@ async function main() {
       );
     }
 
-    // Parallel warm verification for CH slot 5 + ALL 6 QEMU leaf slots
+    // Parallel warm verification for CH slot 5 + ALL 6 QEMU leaf slots + matched-`-O2` 6-kernel baseline slots
+    const baseCh6Vaddr = Number(chBuild6J.elf_audit.verified_section_vaddr);
     const chSlot5Path = path.join(workDir, `pcc-ch-slot5-${leafSpecs[5].leaf}.json`);
     const qemuLeafPaths = Array.from({ length: 6 }, (_, i) =>
       path.join(workDir, `pcc-qemu-slot${i}-${leafSpecs[i].leaf}.json`),
     );
-    const [chSlot5Receipt, qemuLeafReceipts] = await Promise.all([
+    const ch6LeafPaths = Array.from({ length: 6 }, (_, i) =>
+      path.join(workDir, `pcc-ch6-slot${i}-${leafSpecs[i].leaf}.json`),
+    );
+    const [chSlot5Receipt, qemuLeafReceipts, ch6LeafReceipts] = await Promise.all([
       verifyFinalElfLeafPccAsync({
         leaf: leafSpecs[5].leaf,
         elfPath: chElf7Path,
@@ -886,6 +938,18 @@ async function main() {
             elfPath: qemuElf7Path,
             vaddr: baseQemuVaddr + i * 512,
             outPath: qemuLeafPaths[i],
+            oleanDir: leafOleanDir,
+            verifyEnv,
+          }),
+        ),
+      ),
+      Promise.all(
+        Array.from({ length: 6 }, (_, i) =>
+          verifyFinalElfLeafPccAsync({
+            leaf: leafSpecs[i].leaf,
+            elfPath: chElf6Path,
+            vaddr: baseCh6Vaddr + i * 512,
+            outPath: ch6LeafPaths[i],
             oleanDir: leafOleanDir,
             verifyEnv,
           }),
@@ -957,7 +1021,27 @@ async function main() {
       `  [PASS] QEMU Slot 6 resp_cmd_router            (3984 B @ 0x${qemuSlot6Vaddr.toString(16)}): nanoda=${qemuSlot6Ind.nanoda_ms}ms + paranoid=${qemuSlot6Ind.leanchecker_paranoid_ms}ms | inclusive_res=${qemuSlot6Res.receipt.inclusive_resource_verified} nonvacuous=${qemuSlot6Res.receipt.entry_pre_nonvacuous_verified}`,
     );
 
-    // Coverage report + Gate G2 monotonicity check against HW-56 baseline (`52,458 B`) on BOTH ELFs!
+    // Coverage report on matched-`-O2` 6-kernel baseline + BOTH 7-kernel ELFs + Gate G2 monotonicity!
+    const ch6ReceiptArgs = [];
+    for (let i = 0; i < 6; i++) {
+      assert.equal(ch6LeafReceipts[i].text_size_bytes, leafSpecs[i].expectedBytes);
+      assert.equal(ch6LeafReceipts[i].text_blake3, leafSpecs[i].expectedBlake3);
+      ch6ReceiptArgs.push('--receipt', ch6LeafPaths[i]);
+    }
+    const reportCh6Path = path.join(workDir, 'coverage-report-ch-6kernel-o2.json');
+    const covCh6Res = runCmd(NOBLE_PCC_BIN, [
+      'coverage-report',
+      '--elf', chElf6Path,
+      '--require-independent-kernel',
+      ...ch6ReceiptArgs,
+      '--out', reportCh6Path,
+    ]);
+    assert.equal(covCh6Res.status, 0, `coverage-report(CH 6-kernel -O2) failed:\n${covCh6Res.stdout}\n${covCh6Res.stderr}`);
+    const covCh6J = parseJsonOrThrow(covCh6Res.stdout, 'coverage-report(CH 6-kernel -O2)');
+    assert.equal(covCh6J.provenance_verified, true);
+    assert.equal(covCh6J.verified_exec_bytes, 790);
+    assert.equal(covCh6J.verified_functions.length, 6);
+
     const reportCh7Path = path.join(workDir, 'coverage-report-ch-7kernel.json');
     const reportQemu7Path = path.join(workDir, 'coverage-report-qemu-7kernel.json');
 
@@ -1021,6 +1105,42 @@ async function main() {
     assert.equal(gateQemuJ.passed, true);
     assert.ok(gateQemuJ.delta_bytes < 0);
 
+    const sixCRegionBytes = covCh6J.total_exec_bytes - chBuild6J.verified_section_bytes;
+    const sevenCRegionBytes = covCh7J.total_exec_bytes - chBuild7J.verified_section_bytes;
+    const equalFlagO2Decomposition = {
+      c_opt_flag: '-O2',
+      six_kernel_c_opt_flag: chBuild6J.c_opt_flag,
+      seven_kernel_c_opt_flag: chBuild7J.c_opt_flag,
+      six_kernel_cflags: chBuild6J.cflags,
+      seven_kernel_cflags: chBuild7J.cflags,
+      six_kernel_has_verified_cmd_router_only: chBuild6J.has_verified_cmd_router_only,
+      seven_kernel_has_verified_cmd_router_only: chBuild7J.has_verified_cmd_router_only,
+      six_kernel_c_text_bytes: chBuild6J.c_text_section_bytes,
+      seven_kernel_c_text_bytes: chBuild7J.c_text_section_bytes,
+      c_text_section_delta: chBuild7J.c_text_section_bytes - chBuild6J.c_text_section_bytes,
+      six_kernel_c_region_bytes: sixCRegionBytes,
+      seven_kernel_c_region_bytes: sevenCRegionBytes,
+      c_region_delta: sevenCRegionBytes - sixCRegionBytes,
+      six_kernel_verified_section_bytes: chBuild6J.verified_section_bytes,
+      seven_kernel_verified_section_bytes: chBuild7J.verified_section_bytes,
+      verified_section_delta: chBuild7J.verified_section_bytes - chBuild6J.verified_section_bytes,
+      six_kernel_verified_bytes: covCh6J.verified_exec_bytes,
+      seven_kernel_verified_bytes: covCh7J.verified_exec_bytes,
+      verified_bytes_delta: covCh7J.verified_exec_bytes - covCh6J.verified_exec_bytes,
+      six_kernel_total_exec_bytes: covCh6J.total_exec_bytes,
+      seven_kernel_total_exec_bytes: covCh7J.total_exec_bytes,
+      six_kernel_unverified_text_bytes: covCh6J.unverified_text_bytes,
+      seven_kernel_unverified_text_bytes: covCh7J.unverified_text_bytes,
+      unverified_text_delta: covCh7J.unverified_text_bytes - covCh6J.unverified_text_bytes,
+    };
+    assert.equal(equalFlagO2Decomposition.six_kernel_c_opt_flag, '-O2');
+    assert.equal(equalFlagO2Decomposition.seven_kernel_c_opt_flag, '-O2');
+    assert.ok(equalFlagO2Decomposition.c_text_section_delta < 0);
+    assert.ok(equalFlagO2Decomposition.unverified_text_delta < 0);
+
+    console.log(
+      `  [PASS] Equal-Flag -O2 Decomposition: c_text ${equalFlagO2Decomposition.six_kernel_c_text_bytes} -> ${equalFlagO2Decomposition.seven_kernel_c_text_bytes} (${equalFlagO2Decomposition.c_text_section_delta} B) | c_region ${sixCRegionBytes} -> ${sevenCRegionBytes} (${equalFlagO2Decomposition.c_region_delta} B) | verified_sec ${chBuild6J.verified_section_bytes} -> ${chBuild7J.verified_section_bytes} (+${equalFlagO2Decomposition.verified_section_delta} B) | verified ${covCh6J.verified_exec_bytes} -> ${covCh7J.verified_exec_bytes} (+${equalFlagO2Decomposition.verified_bytes_delta} B) | unverified ${covCh6J.unverified_text_bytes} -> ${covCh7J.unverified_text_bytes} (${equalFlagO2Decomposition.unverified_text_delta} B)`,
+    );
     console.log(
       `  [PASS] Gate G2 CH:   verified_exec_bytes=4774 (+6.04x) | unverified_text_bytes: 52458 -> ${covCh7J.unverified_text_bytes} (delta=${gateChJ.delta_bytes} B) | provenance_verified=true`,
     );
@@ -1227,6 +1347,117 @@ async function main() {
     );
 
     // ========================================================================
+    // STEP F: Load-Bearing Ablation (`--diagnostic stub-cmd-router`) on Live
+    //         Cloud Hypervisor — Proves ZERO C Fallback for PING/SET/GET!
+    // ========================================================================
+    console.log('\n=== [Step F] Load-Bearing Ablation (`--diagnostic stub-cmd-router`) on Live Cloud Hypervisor ===');
+    const stubRouterElfPath = path.join(workDir, 'noble-nssa2b-stub-cmd-router.elf');
+    const stubRouterBuild = runCmd(NOBLE_LOWER_BIN, [
+      ...common7KernelArgs,
+      '--guest-ip', CH_GUEST_IP,
+      '--gateway-ip', CH_GATEWAY_IP,
+      '--diagnostic', 'stub-cmd-router',
+      '--output', stubRouterElfPath,
+    ]);
+    assert.equal(stubRouterBuild.status, 0, `build stub-cmd-router failed:\n${stubRouterBuild.stdout}\n${stubRouterBuild.stderr}`);
+    const stubRouterBuildJ = parseJsonOrThrow(stubRouterBuild.stdout, 'build stub-cmd-router');
+    assert.equal(stubRouterBuildJ.c_opt_flag, '-O2');
+    assert.equal(stubRouterBuildJ.has_verified_cmd_router_only, true);
+
+    activeVm = await spawnUnikernelUntilReady(
+      CLOUD_HYPERVISOR_BIN,
+      [
+        '--kernel', stubRouterElfPath,
+        '--cpus', 'boot=1',
+        '--memory', 'size=128M',
+        '--serial', 'tty',
+        '--console', 'off',
+        '--net', `tap=${CH_TAP_NAME},offload_tso=off,offload_ufo=off,offload_csum=off`,
+      ],
+      'Cloud Hypervisor stub-cmd-router',
+    );
+    let stubPingReply = null;
+    let stubSetReply = null;
+    let stubGetReply = null;
+    {
+      const deadline = Date.now() + 8000;
+      let client = null;
+      let lastErr = null;
+      while (Date.now() < deadline && !client) {
+        try {
+          client = await RespClient.connect(CH_GUEST_IP, RESP_PORT, 1000);
+        } catch (err) {
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      }
+      assert.ok(client, `Failed connecting to stub-cmd-router guest: ${lastErr?.message || lastErr}`);
+      try {
+        stubPingReply = await client.command('PING');
+        stubSetReply = await client.command('SET', 'ablation_k', 'ablation_v');
+        stubGetReply = await client.command('GET', 'ablation_k');
+      } finally {
+        client.close();
+      }
+    }
+    await activeVm.kill();
+    activeVm = null;
+    assert.equal(stubPingReply.type, 'error', `stub-cmd-router PING MUST fail, got ${JSON.stringify(stubPingReply)}`);
+    assert.ok(String(stubPingReply.value).includes('unknown command'), `Unexpected stub PING error: ${stubPingReply.value}`);
+    assert.equal(stubSetReply.type, 'error', `stub-cmd-router SET MUST fail, got ${JSON.stringify(stubSetReply)}`);
+    assert.ok(String(stubSetReply.value).includes('unknown command'), `Unexpected stub SET error: ${stubSetReply.value}`);
+    assert.equal(stubGetReply.type, 'error', `stub-cmd-router GET MUST fail, got ${JSON.stringify(stubGetReply)}`);
+    assert.ok(String(stubGetReply.value).includes('unknown command'), `Unexpected stub GET error: ${stubGetReply.value}`);
+    console.log(
+      `  [PASS] stub-cmd-router Ablation: live TCP PING="${stubPingReply.value}", SET="${stubSetReply.value}", GET="${stubGetReply.value}" (ZERO C fallback confirmed!)`,
+    );
+
+    // ========================================================================
+    // STEP G: Page-1 Hardware W^X Write-Fault (`--diagnostic wx-write-fault-page1`)
+    //         on Live Cloud Hypervisor — Proves Page 1 (0x208000) is Hardware RX!
+    // ========================================================================
+    console.log('\n=== [Step G] Page-1 Hardware W^X Write-Fault (`--diagnostic wx-write-fault-page1`) on Live Cloud Hypervisor ===');
+    const wxPage1ElfPath = path.join(workDir, 'noble-nssa2b-wx-write-fault-page1.elf');
+    const wxPage1Build = runCmd(NOBLE_LOWER_BIN, [
+      ...common7KernelArgs,
+      '--guest-ip', CH_GUEST_IP,
+      '--gateway-ip', CH_GATEWAY_IP,
+      '--diagnostic', 'wx-write-fault-page1',
+      '--output', wxPage1ElfPath,
+    ]);
+    assert.equal(wxPage1Build.status, 0, `build wx-write-fault-page1 failed:\n${wxPage1Build.stdout}\n${wxPage1Build.stderr}`);
+    const wxPage1BuildJ = parseJsonOrThrow(wxPage1Build.stdout, 'build wx-write-fault-page1');
+    const wxPage1ExpectedCr2 = BigInt(wxPage1BuildJ.resp_cmd_router_vaddr);
+    const wxPage1BasePlus4k = BigInt(wxPage1BuildJ.elf_audit.verified_section_vaddr) + 4096n;
+    assert.equal(
+      wxPage1ExpectedCr2,
+      wxPage1BasePlus4k,
+      `Expected Page-1 vaddr 0x${wxPage1BasePlus4k.toString(16)}, got ${wxPage1BuildJ.resp_cmd_router_vaddr}`,
+    );
+
+    const wxPage1Run = runCmd(
+      CLOUD_HYPERVISOR_BIN,
+      ['--kernel', wxPage1ElfPath, '--cpus', 'boot=1', '--memory', 'size=128M', '--serial', 'tty', '--console', 'off'],
+      { timeout: 15000, killSignal: 'SIGKILL' },
+    );
+    assert.equal(wxPage1Run.signal, null, `wx-write-fault-page1 killed by signal ${wxPage1Run.signal}`);
+    const wxPage1Ev = extractEventJson(wxPage1Run.stdout, 'HARDWARE_FAULT', 'CH wx-write-fault-page1');
+    assert.equal(wxPage1Ev.vector, 14, `Expected #PF vector 14, got ${wxPage1Ev.vector}`);
+    assert.equal(wxPage1Ev.err_code, 3, `Expected #PF err_code 3 (P=1, W=1), got ${wxPage1Ev.err_code}`);
+    assert.equal(
+      BigInt(wxPage1Ev.cr2),
+      wxPage1ExpectedCr2,
+      `Expected CR2=${wxPage1BuildJ.resp_cmd_router_vaddr}, got ${wxPage1Ev.cr2}`,
+    );
+    assert.equal(wxPage1Ev.cr0_wp, 1);
+    assert.equal(wxPage1Ev.efer_nxe, 1);
+    assert.equal(wxPage1Ev.executed_verified_kernels, 0);
+    assert.equal(wxPage1Run.stdout.includes('NOBLE_RESP_READY'), false);
+    console.log(
+      `  [PASS] wx-write-fault-page1: hardware #PF vector=14 err_code=3 CR2=${wxPage1Ev.cr2} (cr0_wp=1, efer_nxe=1, halted in ${wxPage1Run.wall_ms}ms)`,
+    );
+
+    // ========================================================================
     // Write Canonical NSSA-2B 7-Kernel Unikernel Receipt
     // ========================================================================
     const receipt = {
@@ -1235,7 +1466,9 @@ async function main() {
       gate: 'G2',
       status: 'PASS',
       git_commit: gitCommit,
+      git_dirty: gitDirty,
       noble_pcc_sha256: noblePccSha256,
+      noble_lower_sha256: nobleLowerSha256,
       generated_at_utc: new Date().toISOString(),
       total_wall_ms: Number((performance.now() - tStart).toFixed(2)),
       host_environment: {
@@ -1243,10 +1476,24 @@ async function main() {
         cloud_hypervisor_version: chVer,
         qemu_version: qemuVer,
       },
+      equal_flag_o2_decomposition: equalFlagO2Decomposition,
       coverage_gate_g2: {
         hw56_baseline_verified_exec_bytes: hw56BaselineReport.verified_exec_bytes,
         hw56_baseline_unverified_text_bytes: hw56BaselineReport.unverified_text_bytes,
+        matched_o2_6kernel_baseline: {
+          c_opt_flag: chBuild6J.c_opt_flag,
+          c_text_section_bytes: chBuild6J.c_text_section_bytes,
+          verified_section_bytes: chBuild6J.verified_section_bytes,
+          verified_exec_bytes: covCh6J.verified_exec_bytes,
+          total_exec_bytes: covCh6J.total_exec_bytes,
+          unverified_text_bytes: covCh6J.unverified_text_bytes,
+          provenance_verified: covCh6J.provenance_verified,
+        },
         cloud_hypervisor: {
+          c_opt_flag: chBuild7J.c_opt_flag,
+          c_text_section_bytes: chBuild7J.c_text_section_bytes,
+          verified_section_bytes: chBuild7J.verified_section_bytes,
+          has_verified_cmd_router_only: chBuild7J.has_verified_cmd_router_only,
           verified_exec_bytes: covCh7J.verified_exec_bytes,
           total_exec_bytes: covCh7J.total_exec_bytes,
           unverified_text_bytes: covCh7J.unverified_text_bytes,
@@ -1257,6 +1504,10 @@ async function main() {
           gate_result: gateChJ,
         },
         qemu_kvm: {
+          c_opt_flag: qemuBuild7J.c_opt_flag,
+          c_text_section_bytes: qemuBuild7J.c_text_section_bytes,
+          verified_section_bytes: qemuBuild7J.verified_section_bytes,
+          has_verified_cmd_router_only: qemuBuild7J.has_verified_cmd_router_only,
           verified_exec_bytes: covQemu7J.verified_exec_bytes,
           total_exec_bytes: covQemu7J.total_exec_bytes,
           unverified_text_bytes: covQemu7J.unverified_text_bytes,
@@ -1340,13 +1591,35 @@ async function main() {
           event: guestTamperEv,
         },
       },
+      stub_cmd_router_ablation: {
+        diagnostic_mode: 'stub-cmd-router',
+        c_opt_flag: stubRouterBuildJ.c_opt_flag,
+        has_verified_cmd_router_only: stubRouterBuildJ.has_verified_cmd_router_only,
+        ping_reply: stubPingReply,
+        set_reply: stubSetReply,
+        get_reply: stubGetReply,
+        conformance_failed_as_expected: true,
+      },
+      wx_write_fault_page1: {
+        diagnostic_mode: 'wx-write-fault-page1',
+        target_vaddr: wxPage1BuildJ.resp_cmd_router_vaddr,
+        halted_before_virtio: true,
+        wall_ms: wxPage1Run.wall_ms,
+        event: wxPage1Ev,
+      },
     };
 
-    fs.mkdirSync(path.dirname(RECEIPT_PATH), { recursive: true });
-    fs.writeFileSync(RECEIPT_PATH, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
-    console.log(
-      `\n=== NSSA-2B PILLAR 2 (GATE G2) PASS: 7 verified kernels (4,774 B) live on Cloud Hypervisor + QEMU KVM! Wrote ${RECEIPT_PATH} ===`,
-    );
+    if (!NO_WRITE_RECEIPT) {
+      fs.mkdirSync(path.dirname(RECEIPT_PATH), { recursive: true });
+      fs.writeFileSync(RECEIPT_PATH, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
+      console.log(
+        `\n=== NSSA-2B PILLAR 2 (GATE G2) PASS: 7 verified kernels (4,774 B) live on Cloud Hypervisor + QEMU KVM! Wrote ${RECEIPT_PATH} ===`,
+      );
+    } else {
+      console.log(
+        `\n=== NSSA-2B PILLAR 2 (GATE G2) PASS (--no-write-receipt): 7 verified kernels (4,774 B) live on Cloud Hypervisor + QEMU KVM! ===`,
+      );
+    }
   } finally {
     if (activeVm) await activeVm.kill();
     fs.rmSync(workDir, { recursive: true, force: true });

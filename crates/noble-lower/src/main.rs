@@ -2030,7 +2030,7 @@ fn main() {
             if k1_pcc_path.is_none() {
                 println!(
                     "{}",
-                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k1-pcc <PATH> --k1-expected-blake3 <HEX> --k5-pcc <PATH> --k5-expected-blake3 <HEX> --output <PATH> [--mode <selftest|resp-server>] [--diagnostic-mode <normal|wx-write-fault|guard-read-fault|tamper-rx-hash|stub-indexer|stub-cksum>] [--clang <PATH>] [--lld <PATH>]"})
+                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k1-pcc <PATH> --k1-expected-blake3 <HEX> --k5-pcc <PATH> --k5-expected-blake3 <HEX> --output <PATH> [--mode <selftest|resp-server>] [--diagnostic-mode <normal|wx-write-fault|wx-write-fault-page1|guard-read-fault|tamper-rx-hash|stub-indexer|stub-cksum|stub-virtio-consume|stub-cmd-router|tamper-resp-cmd-router>] [--clang <PATH>] [--lld <PATH>]"})
                 );
                 std::process::exit(2);
             }

@@ -1187,7 +1187,11 @@ static int resp_dispatch_cmd(
     const noble_resp_arg_t *cmd = &g_parsed_args[0];
     size_t saved_tx_len = w->len;
 
+#ifdef NOBLE_VERIFIED_CMD_ROUTER
+    if (routed_cmd_tag == 1u) {
+#else
     if (routed_cmd_tag == 1u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "PING"))) {
+#endif
         int ok = 0;
         if (argc == 1u) {
             ok = rw_write_raw(w, "+PONG\r\n", 7u);
@@ -1217,7 +1221,11 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
+#ifdef NOBLE_VERIFIED_CMD_ROUTER
+    if (routed_cmd_tag == 3u) {
+#else
     if (routed_cmd_tag == 3u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "SET"))) {
+#endif
         if (argc < 3u) {
             if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'set' command\r\n")) {
                 w->len = saved_tx_len;
@@ -1240,7 +1248,11 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
+#ifdef NOBLE_VERIFIED_CMD_ROUTER
+    if (routed_cmd_tag == 2u) {
+#else
     if (routed_cmd_tag == 2u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "GET"))) {
+#endif
         if (argc != 2u) {
             if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'get' command\r\n")) {
                 w->len = saved_tx_len;
@@ -1265,7 +1277,11 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
+#ifdef NOBLE_VERIFIED_CMD_ROUTER
+    if (routed_cmd_tag == 4u) {
+#else
     if (routed_cmd_tag == 4u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "DEL"))) {
+#endif
         if (argc < 2u) {
             if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'del' command\r\n")) {
                 w->len = saved_tx_len;
@@ -1334,7 +1350,11 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
+#ifdef NOBLE_VERIFIED_CMD_ROUTER
+    if (routed_cmd_tag == 5u) {
+#else
     if (routed_cmd_tag == 5u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "INFO"))) {
+#endif
         g_stats.cmds_served++;
         size_t info_len = build_info_payload(g_info_scratch, sizeof(g_info_scratch));
         if (!rw_write_bulk(w, g_info_scratch, info_len)) {
@@ -1357,7 +1377,11 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
+#ifdef NOBLE_VERIFIED_CMD_ROUTER
+    if (routed_cmd_tag == 6u) {
+#else
     if (routed_cmd_tag == 6u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "SHUTDOWN"))) {
+#endif
         if (!rw_write_raw(w, "+OK\r\n", 5u)) {
             w->len = saved_tx_len;
             return 0;
@@ -1537,10 +1561,37 @@ size_t noble_resp_on_rx(
             }
 
             uint32_t routed_cmd_tag = 0u;
+#ifdef NOBLE_VERIFIED_CMD_ROUTER
+            if (g_cmd_router_fn != (noble_resp_cmd_router_fn)0) {
+                int is_array_frame = (conn->rx_buf[cursor] == (uint8_t)'*') ? 1 : 0;
+                if (is_array_frame) {
+                    routed_cmd_tag = noble_invoke_verified_cmd_router(conn->rx_buf + cursor, consumed);
+                }
+                /* Multi-arg PING, inline PING, and multi-key DEL still route strictly
+                 * through the verified resp_cmd_router (ZERO C fallback for the 6 commands). */
+                if (routed_cmd_tag == 0u && argc > 0u) {
+                    const noble_resp_arg_t *c0 = &g_parsed_args[0];
+                    if (c0->len == 4u && (argc == 2u || !is_array_frame)) {
+                        uint8_t hdr14[14] = {
+                            '*', '1', '\r', '\n', '$', '4', '\r', '\n',
+                            c0->ptr[0], c0->ptr[1], c0->ptr[2], c0->ptr[3], '\r', '\n'
+                        };
+                        routed_cmd_tag = noble_invoke_verified_cmd_router(hdr14, 14u);
+                    } else if (c0->len == 3u && argc > 2u) {
+                        uint8_t hdr13[13] = {
+                            '*', '2', '\r', '\n', '$', '3', '\r', '\n',
+                            c0->ptr[0], c0->ptr[1], c0->ptr[2], '\r', '\n'
+                        };
+                        routed_cmd_tag = noble_invoke_verified_cmd_router(hdr13, 13u);
+                    }
+                }
+            }
+#else
             if (g_cmd_router_fn != (noble_resp_cmd_router_fn)0 &&
                 conn->rx_buf[cursor] == (uint8_t)'*') {
                 routed_cmd_tag = noble_invoke_verified_cmd_router(conn->rx_buf + cursor, consumed);
             }
+#endif
 
             int c_close = 0;
             int c_shut = 0;

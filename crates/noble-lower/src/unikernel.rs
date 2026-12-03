@@ -48,6 +48,11 @@ pub const DEFAULT_CLANG_BIN: &str =
 pub const DEFAULT_LLD_BIN: &str =
     "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/ld.lld";
 
+/// Single compile-time C optimization flag shared unconditionally across ALL unikernel
+/// kernel modes (2/4/6/7-kernel) so mode-conditional optimizer divergence is impossible
+/// by construction.
+pub const UNIKERNEL_C_OPT_FLAG: &str = "-O2";
+
 pub const DEFAULT_K1_FN: &str = "resp_wire_ctrl_scan";
 pub const DEFAULT_K5_FN: &str = "utf8_high_ascii_scan";
 pub const DEFAULT_RESP_INDEX_FN: &str = "resp_index_lf";
@@ -186,6 +191,8 @@ pub enum UnikernelDiagnosticMode {
     TamperVirtioConsume,
     TamperVirtioRecycle,
     TamperRespCmdRouter,
+    StubCmdRouter,
+    WxWriteFaultPage1,
 }
 
 impl UnikernelDiagnosticMode {
@@ -204,10 +211,12 @@ impl UnikernelDiagnosticMode {
             "tamper-virtio-consume" => Ok(Self::TamperVirtioConsume),
             "tamper-virtio-recycle" => Ok(Self::TamperVirtioRecycle),
             "tamper-resp-cmd-router" => Ok(Self::TamperRespCmdRouter),
+            "stub-cmd-router" => Ok(Self::StubCmdRouter),
+            "wx-write-fault-page1" => Ok(Self::WxWriteFaultPage1),
             other => Err(PccElfError::new(
                 "E_UNIKERNEL_USAGE",
                 format!(
-                    "unsupported --diagnostic-mode `{other}` (expected normal|wx-write-fault|guard-read-fault|tamper-rx-hash|stub-indexer|stub-cksum|tamper-fnv1a|tamper-bytes-eq|tamper-cksum|stub-virtio-consume|tamper-virtio-consume|tamper-virtio-recycle|tamper-resp-cmd-router)"
+                    "unsupported --diagnostic-mode `{other}` (expected normal|wx-write-fault|wx-write-fault-page1|guard-read-fault|tamper-rx-hash|stub-indexer|stub-cksum|tamper-fnv1a|tamper-bytes-eq|tamper-cksum|stub-virtio-consume|tamper-virtio-consume|tamper-virtio-recycle|tamper-resp-cmd-router|stub-cmd-router)"
                 ),
             )),
         }
@@ -228,6 +237,8 @@ impl UnikernelDiagnosticMode {
             Self::TamperVirtioConsume => 10,
             Self::TamperVirtioRecycle => 11,
             Self::TamperRespCmdRouter => 12,
+            Self::StubCmdRouter => 13,
+            Self::WxWriteFaultPage1 => 14,
         }
     }
 
@@ -246,6 +257,8 @@ impl UnikernelDiagnosticMode {
             Self::TamperVirtioConsume => "tamper-virtio-consume",
             Self::TamperVirtioRecycle => "tamper-virtio-recycle",
             Self::TamperRespCmdRouter => "tamper-resp-cmd-router",
+            Self::StubCmdRouter => "stub-cmd-router",
+            Self::WxWriteFaultPage1 => "wx-write-fault-page1",
         }
     }
 
@@ -412,6 +425,11 @@ pub struct BuildUnikernelReceipt {
     pub gateway_ip: String,
     pub verified_kernels_count: usize,
     pub verified_total_text_bytes: usize,
+    pub c_opt_flag: String,
+    pub cflags: Vec<String>,
+    pub c_text_section_bytes: u64,
+    pub verified_section_bytes: u64,
+    pub has_verified_cmd_router_only: bool,
     /// Diagnostic-only ELF `.text` section header `sh_size`.
     /// Authoritative `unverified_text_bytes` is reported strictly by `noble-pcc coverage-report`.
     pub elf_text_section_bytes_diagnostic: u64,
@@ -1937,6 +1955,8 @@ fn generate_config_header(params: &ConfigHeaderParams<'_>) -> Result<String, Pcc
 #define NOBLE_DIAG_TAMPER_VIRTIO_CONSUME 10u
 #define NOBLE_DIAG_TAMPER_VIRTIO_RECYCLE 11u
 #define NOBLE_DIAG_TAMPER_RESP_CMD_ROUTER 12u
+#define NOBLE_DIAG_STUB_CMD_ROUTER       13u
+#define NOBLE_DIAG_WX_WRITE_FAULT_PAGE1  14u
 
 #define NOBLE_DIAGNOSTIC_MODE            {diag_mode}u
 #define NOBLE_HAS_RESP_INDEX             {has_resp_index}u
@@ -2914,6 +2934,19 @@ static int64_t stub_virtio_rx_consume_empty(
   return 0;
 }
 #endif
+
+#if NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_STUB_CMD_ROUTER
+/* Live RESP command-router ablation negative control: always returns 0 (cmd_tag=0) ->
+ * live PING/SET/GET/DEL/INFO/SHUTDOWN MUST fail with -ERR unknown command! */
+static int64_t stub_resp_cmd_router_zero(
+    const uint8_t *req,
+    uint64_t req_len,
+    uint8_t *out_meta,
+    uint64_t unused) {
+  (void)req; (void)req_len; (void)out_meta; (void)unused;
+  return 0;
+}
+#endif
 #endif /* NOBLE_UNIKERNEL_MODE == NOBLE_MODE_RESP_SERVER */
 
 static void setup_strict_wx_4kb_pagetables(void) {
@@ -3338,6 +3371,18 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
     com1_puts("{\"event\":\"ERROR_NO_GUARD_FAULT\",\"executed_verified_kernels\":0}\n");
     vm_poweroff();
   }
+#elif NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_WX_WRITE_FAULT_PAGE1
+  {
+    /* Live Ring-0 write into Page 1 of hardware-RX .text.noble_verified (P=1, RW=0, CR0.WP=1 -> #PF!) */
+#if NOBLE_HAS_7KERNELS
+    volatile uint8_t *rx_page1_target = (volatile uint8_t *)noble_resp_cmd_router_verified_rx;
+#else
+    volatile uint8_t *rx_page1_target = (volatile uint8_t *)__noble_verified_start + 4096u;
+#endif
+    *rx_page1_target = 0x90u;
+    com1_puts("{\"event\":\"ERROR_NO_WX_PAGE1_FAULT\",\"executed_verified_kernels\":0}\n");
+    vm_poweroff();
+  }
 #endif
 
   /* 4. Mandatory In-Guest BLAKE3 Verification of Hardware-RX .text.noble_verified Page(s) */
@@ -3532,11 +3577,19 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
 #if NOBLE_HAS_6KERNELS
 #if NOBLE_HAS_7KERNELS
   noble_resp_set_verified_kernels_count(7u);
+#if NOBLE_DIAGNOSTIC_MODE == NOBLE_DIAG_STUB_CMD_ROUTER
+  noble_resp_register_cmd_router(
+      stub_resp_cmd_router_zero,
+      (uint64_t)(NOBLE_RESP_INDEX_TEXT_LEN + NOBLE_FNV1A_TEXT_LEN + NOBLE_BYTES_EQ_TEXT_LEN +
+                 NOBLE_CKSUM_TEXT_LEN + NOBLE_VIRTIO_CONSUME_TEXT_LEN +
+                 NOBLE_VIRTIO_RECYCLE_TEXT_LEN + NOBLE_RESP_CMD_ROUTER_TEXT_LEN));
+#else
   noble_resp_register_cmd_router(
       (noble_resp_cmd_router_fn)(uintptr_t)noble_resp_cmd_router_verified_rx,
       (uint64_t)(NOBLE_RESP_INDEX_TEXT_LEN + NOBLE_FNV1A_TEXT_LEN + NOBLE_BYTES_EQ_TEXT_LEN +
                  NOBLE_CKSUM_TEXT_LEN + NOBLE_VIRTIO_CONSUME_TEXT_LEN +
                  NOBLE_VIRTIO_RECYCLE_TEXT_LEN + NOBLE_RESP_CMD_ROUTER_TEXT_LEN));
+#endif
 #else
   noble_resp_set_verified_kernels_count(6u);
 #endif
@@ -4427,9 +4480,8 @@ pub fn run_build_unikernel(
             "clang(verified_payload.S)",
         )?;
 
-        let c_opt_flag = if seven_kernels.is_some() { "-Os" } else { "-O2" };
-        let freestanding_c_flags = [
-            c_opt_flag,
+        let base_c_flags = [
+            UNIKERNEL_C_OPT_FLAG,
             "-std=c11",
             "-ffreestanding",
             "-nostdlib",
@@ -4452,13 +4504,15 @@ pub fn run_build_unikernel(
             "-Wextra",
             "-Werror",
             "-Wno-unused-command-line-argument",
-            "-I",
-            &build_dir_str,
-            "-c",
         ];
+        let mut freestanding_c_flags: Vec<&str> = base_c_flags.to_vec();
+        freestanding_c_flags.extend(["-I", build_dir_str.as_str(), "-c"]);
+
+        let mut recorded_cflags: Vec<String> =
+            base_c_flags.iter().map(|s| (*s).to_string()).collect();
 
         // Compile unikernel.c (strict Ring-0 freestanding: no red-zone, no SSE/AVX in C harness)
-        let mut main_args: Vec<&str> = freestanding_c_flags.to_vec();
+        let mut main_args: Vec<&str> = freestanding_c_flags.clone();
         main_args.extend([main_c_str.as_str(), "-o", main_o_str.as_str()]);
         run_tool(&args.clang_bin, &main_args, "clang(unikernel.c)")?;
 
@@ -4468,20 +4522,30 @@ pub fn run_build_unikernel(
             main_o_str.as_str(),
         ];
 
+        let has_verified_cmd_router_only =
+            args.mode == UnikernelMode::RespServer && seven_kernels.is_some();
+
         if args.mode == UnikernelMode::RespServer {
-            let mut net_args: Vec<&str> = freestanding_c_flags.to_vec();
+            let mut net_args: Vec<&str> = freestanding_c_flags.clone();
             if four_kernels.is_some() || six_kernels.is_some() || seven_kernels.is_some() {
                 net_args.push("-DNOBLE_VERIFIED_CKSUM_ONLY");
+                recorded_cflags.push("-DNOBLE_VERIFIED_CKSUM_ONLY".to_string());
             }
             if six_kernels.is_some() || seven_kernels.is_some() {
                 net_args.push("-DNOBLE_VERIFIED_VIRTIO_RX_ONLY");
+                recorded_cflags.push("-DNOBLE_VERIFIED_VIRTIO_RX_ONLY".to_string());
             }
             net_args.extend([net_c_str.as_str(), "-o", net_o_str.as_str()]);
             run_tool(&args.clang_bin, &net_args, "clang(unikernel_net.c)")?;
 
-            let mut resp_args: Vec<&str> = freestanding_c_flags.to_vec();
+            let mut resp_args: Vec<&str> = freestanding_c_flags.clone();
             if four_kernels.is_some() || six_kernels.is_some() || seven_kernels.is_some() {
                 resp_args.push("-DNOBLE_VERIFIED_KV_ONLY");
+                recorded_cflags.push("-DNOBLE_VERIFIED_KV_ONLY".to_string());
+            }
+            if seven_kernels.is_some() {
+                resp_args.push("-DNOBLE_VERIFIED_CMD_ROUTER");
+                recorded_cflags.push("-DNOBLE_VERIFIED_CMD_ROUTER".to_string());
             }
             resp_args.extend([resp_c_str.as_str(), "-o", resp_o_str.as_str()]);
             run_tool(&args.clang_bin, &resp_args, "clang(unikernel_resp.c)")?;
@@ -4607,6 +4671,8 @@ pub fn run_build_unikernel(
             )
         });
         let elf_text_section_bytes_diagnostic = elf_audit.elf_text_section_bytes_diagnostic;
+        let c_text_section_bytes = elf_audit.elf_text_section_bytes_diagnostic;
+        let verified_section_bytes = elf_audit.verified_section_size;
         let (verified_kernels_count, verified_total_text_bytes) =
             if let Some(ref svk) = seven_kernels {
                 (
@@ -4662,6 +4728,11 @@ pub fn run_build_unikernel(
             gateway_ip: format_ipv4_octets(args.gateway_ip),
             verified_kernels_count,
             verified_total_text_bytes,
+            c_opt_flag: UNIKERNEL_C_OPT_FLAG.to_string(),
+            cflags: recorded_cflags,
+            c_text_section_bytes,
+            verified_section_bytes,
+            has_verified_cmd_router_only,
             elf_text_section_bytes_diagnostic,
             k1_fn_name: k1.as_ref().map_or_else(String::new, |p| p.fn_name.clone()),
             k1_text_bytes: k1.as_ref().map_or(0, |p| p.text_bytes.len()),
@@ -5275,11 +5346,30 @@ mod tests {
         assert!(rec7.resp_cmd_router_vaddr.is_some());
         assert!(rec7.elf_audit.elf_size_bytes < UNIKERNEL_RESP_MAX_ELF_BYTES);
         assert_eq!(rec7.elf_audit.wx_segments_count, 0);
+        assert_eq!(rec6.c_opt_flag, UNIKERNEL_C_OPT_FLAG);
+        assert_eq!(rec7.c_opt_flag, UNIKERNEL_C_OPT_FLAG);
+        assert!(!rec6.has_verified_cmd_router_only);
+        assert!(rec7.has_verified_cmd_router_only);
+        assert!(rec7.cflags.iter().any(|f| f == "-DNOBLE_VERIFIED_CMD_ROUTER"));
+        assert!(!rec6.cflags.iter().any(|f| f == "-DNOBLE_VERIFIED_CMD_ROUTER"));
+        assert_eq!(rec6.verified_section_bytes, 4096);
+        assert_eq!(rec7.verified_section_bytes, 8192);
+        eprintln!(
+            "EQUAL_FLAG_O2_UNIT_TEST: rec6.c_text_section_bytes={} rec7.c_text_section_bytes={} delta={}",
+            rec6.c_text_section_bytes,
+            rec7.c_text_section_bytes,
+            rec7.c_text_section_bytes as i64 - rec6.c_text_section_bytes as i64
+        );
         assert!(
-            rec7.elf_text_section_bytes_diagnostic < rec6.elf_text_section_bytes_diagnostic,
-            "7-kernel diagnostic .text ({}) must strictly decrease vs 6-kernel ({})",
-            rec7.elf_text_section_bytes_diagnostic,
-            rec6.elf_text_section_bytes_diagnostic
+            rec7.c_text_section_bytes < rec6.c_text_section_bytes,
+            "7-kernel equal-flag -O2 .text ({}) must strictly decrease vs 6-kernel ({})",
+            rec7.c_text_section_bytes,
+            rec6.c_text_section_bytes
+        );
+        assert!(
+            rec7.c_text_section_bytes < 45056,
+            "7-kernel equal-flag -O2 .text ({}) must drop strictly below 45,056 B (11 x 4,096 B) to reclaim 1 page",
+            rec7.c_text_section_bytes
         );
 
         let _ = std::fs::remove_dir_all(&dir);
