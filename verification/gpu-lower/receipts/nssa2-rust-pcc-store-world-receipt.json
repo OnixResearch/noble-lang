@@ -1,12 +1,12 @@
 {
   "milestone": "NSSA-2A-RUST-PCC",
   "status": "verified",
-  "git_commit": "a174063fc01963bb0c74973830c3147b14690802",
-  "noble_pcc_sha256": "77b218ec9f1f7bb0693d905a09418892fd26bc7c19a05304f4d77f076b9069ed",
+  "git_commit": "ab512cfc267bf5be0de05630f7e002bd8a0f4050",
+  "noble_pcc_sha256": "9cf90b66e8cc94ff7ffb9e2a34fff2569af43ef3899703bb72a533f486bd59d2",
   "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
-  "semantics_blake3": "33d46405f34be1c0a5cfb7a56afeb7d3ecc870ae6e4c19d4bf7cf6032ab6cda6",
+  "semantics_blake3": "24827ea408f5ba769b780c873ea66c54874a6f9c3158618f980aa60298d00a20",
   "title": "End-to-End Untrusted Rust `noble-lower compile-store-world` -> Consumer `noble-pcc verify-store-world-pcc` (`X86_64StoreWorldSem` + `nanoda_bin` 8 MB + `leanchecker-paranoid --fresh`) + AMD Zen 5 PROT_NONE Execution",
-  "timestamp_utc": "2026-12-03T02:00:26.890Z",
+  "timestamp_utc": "2026-12-03T04:36:16.587Z",
   "host": "aspen3",
   "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
   "olean_files_in_proofs_dir": 0,
@@ -27,32 +27,32 @@
       "raw_linked_text_blake3": "88beb62337018db0be488ca8946a98ed9326dbcc4440d4228948f5cb103e7a55",
       "verified_text_sha256": "9ee4ac6c8999c057515102801bee061775fcceb5bb26e4510b5f0648c556610e",
       "stmt_blake3": "8923b67fe5f2bbffce6476ae90497cac71118b14bd8d8d5d5ba10dbc24636212",
-      "semantics_blake3": "33d46405f34be1c0a5cfb7a56afeb7d3ecc870ae6e4c19d4bf7cf6032ab6cda6",
-      "lean_ms": 875,
+      "semantics_blake3": "24827ea408f5ba769b780c873ea66c54874a6f9c3158618f980aa60298d00a20",
+      "lean_ms": 1079,
       "axioms": [
         "propext",
         "Classical.choice",
         "Quot.sound"
       ],
       "independent_kernel_recheck": {
-        "nanoda_passed": true,
-        "nanoda_ms": 5053,
-        "nanoda_declarations_checked": 5321,
-        "nanoda_stack_size_bytes": 8388608,
-        "leanexport_ms": 2505,
-        "exported_bytes": 55967086,
-        "export_blake3": "f333b4fed3e4b55b19f9f20c3a8bcc7c829e560313842912783ed60d045f8b08",
-        "export_format_version": "3.1.0",
         "axioms": [
           "propext",
           "Classical.choice",
           "Quot.sound"
         ],
-        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
-        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+        "export_blake3": "9f0b23e583cf4cd4d09125acbd7c41045056d07747fd4ba729e30c9e1eccc6fc",
+        "export_format_version": "3.1.0",
+        "exported_bytes": 57168132,
+        "leanchecker_paranoid_ms": 318669,
         "leanchecker_paranoid_passed": true,
-        "leanchecker_paranoid_ms": 333596,
-        "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea"
+        "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
+        "leanexport_ms": 2961,
+        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+        "nanoda_declarations_checked": 5355,
+        "nanoda_ms": 6050,
+        "nanoda_passed": true,
+        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+        "nanoda_stack_size_bytes": 8388608
       }
     },
     "kv_wire_tx": {
@@ -81,32 +81,32 @@
       "raw_linked_text_blake3": "110177e4c1ef529668081fb4cb6e67c9e2fd97417d5e88b4ccf0e74b40eca9ee",
       "verified_text_sha256": "f1349804e52b52df44547680dbb9d80f7271cf9467528c62a39e68d030c59eb0",
       "stmt_blake3": "6027786f0d3d3f3a7a690ab661e0d3034e71a8909334939b6d0a0153d5795841",
-      "semantics_blake3": "33d46405f34be1c0a5cfb7a56afeb7d3ecc870ae6e4c19d4bf7cf6032ab6cda6",
-      "lean_ms": 4626,
+      "semantics_blake3": "24827ea408f5ba769b780c873ea66c54874a6f9c3158618f980aa60298d00a20",
+      "lean_ms": 4418,
       "axioms": [
         "propext",
         "Classical.choice",
         "Quot.sound"
       ],
       "independent_kernel_recheck": {
-        "nanoda_passed": true,
-        "nanoda_ms": 12245,
-        "nanoda_declarations_checked": 6567,
-        "nanoda_stack_size_bytes": 8388608,
-        "leanexport_ms": 3563,
-        "exported_bytes": 75891595,
-        "export_blake3": "67323828a97682507d615dc83a534a951b9f96ec3409d79732db64c4136a5a26",
-        "export_format_version": "3.1.0",
         "axioms": [
           "propext",
           "Classical.choice",
           "Quot.sound"
         ],
-        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
-        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+        "export_blake3": "568f1560ae75c69a240c446f0f502cf93212a09d2edd0549705eac40f22ae373",
+        "export_format_version": "3.1.0",
+        "exported_bytes": 77087184,
+        "leanchecker_paranoid_ms": 337169,
         "leanchecker_paranoid_passed": true,
-        "leanchecker_paranoid_ms": 343870,
-        "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea"
+        "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
+        "leanexport_ms": 3400,
+        "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+        "nanoda_declarations_checked": 6601,
+        "nanoda_ms": 19914,
+        "nanoda_passed": true,
+        "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+        "nanoda_stack_size_bytes": 8388608
       }
     }
   },

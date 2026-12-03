@@ -1,20 +1,20 @@
 {
   "milestone": "NSSA-2C",
   "title": "Mutable StoreWorld Certified Store Chaining (2-Layer Dual-Kernel PCC, AMD Zen 5 PROT_NONE + 2 KiB Poisoned-Stack Silicon Fuzzing & 7 Cause-Specific Fail-Closed Negative Controls)",
-  "timestamp_utc": "2026-12-03T04:04:30.985Z",
-  "git_commit": "6668048197a73c8363dbb16a0a66f119542fdf53",
+  "timestamp_utc": "2026-12-03T04:40:49.155Z",
+  "git_commit": "ab512cfc267bf5be0de05630f7e002bd8a0f4050",
   "git_dirty": false,
   "host": "aspen3",
   "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
-  "noble_lower_sha256": "426af884858c657c6f6abc9ceb779f1792d614c44bb3ad25a64905257e513c32",
-  "noble_pcc_sha256": "199bc8f40793d2604bfb4e6e2c3f5dada39fb3197a7b3c669d9bbe10a631a460",
+  "noble_lower_sha256": "605458efd413e0477dc55e943d0d49fe088c6e6dcb1b3c9cd95cb57cd3e5df9c",
+  "noble_pcc_sha256": "9cf90b66e8cc94ff7ffb9e2a34fff2569af43ef3899703bb72a533f486bd59d2",
   "semantics_blake3": "24827ea408f5ba769b780c873ea66c54874a6f9c3158618f980aa60298d00a20",
   "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
   "olean_files_in_proofs_dir": 0,
   "layer1_callee": {
     "ssa_path": "kernels/nssa2/kv_slot_commit.nssa",
-    "ssa_blake3": "dc013e90b99628e9f060317f0f215246c3c961e4f6a899c8d7acc0f5e7ff4997",
-    "stmt_blake3": "75e5de85fe7b4e9abc3dc378b6ed41d89bcaa4c9476284880ae860ab8e07746e",
+    "ssa_blake3": "4bb219fb6db78394d2dfd019af3ea8d49fb31c98e1c3cec017bb6f1a417562ec",
+    "stmt_blake3": "60e81557deff9af570fbe673481cdbb5e6b4411744a3bc5b888bb94250bff69b",
     "semantics_blake3": "24827ea408f5ba769b780c873ea66c54874a6f9c3158618f980aa60298d00a20",
     "elf_blake3": "26e887482a98546896aad322248e3210175808e45f22f678036a6910c646d884",
     "extraction_mode": "symbol",
@@ -33,25 +33,25 @@
       "Classical.choice",
       "Quot.sound"
     ],
-    "lean_ms": 1076,
+    "lean_ms": 1037,
     "independent_kernel_recheck": {
       "nanoda_passed": true,
-      "nanoda_ms": 5140,
+      "nanoda_ms": 6922,
       "nanoda_decls": 5501,
       "nanoda_stack_size_bytes": 8388608,
-      "export_blake3": "e9135bd4d7d6904cc98774de0fa05382514c54bf741c8c822ee86dfd48718eb9",
+      "export_blake3": "f036bdef4f5367d23a43eda664189522cd641f604b86e291c3f11399c499153a",
       "leanchecker_paranoid_passed": true,
-      "leanchecker_paranoid_ms": 269290
+      "leanchecker_paranoid_ms": 319660
     },
-    "registered_merkle_ssa_blake3": "dc013e90b99628e9f060317f0f215246c3c961e4f6a899c8d7acc0f5e7ff4997",
+    "registered_merkle_ssa_blake3": "4bb219fb6db78394d2dfd019af3ea8d49fb31c98e1c3cec017bb6f1a417562ec",
     "registered_raw_text_blake3": "5b26af26d917a49fa2a169d502776a20be43767382cff90f5f3c5a2cb2d71b34",
-    "registered_lean_module": "NoblePccSW_13e00b972a09c9d5",
-    "registered_olean_blake3": "b458910e99110abe820ef30c2993e6276f83fc6fc54bcb76f65728c9f6fa3e64"
+    "registered_lean_module": "NoblePccSW_dfb456c8dba3bade",
+    "registered_olean_blake3": "9159051b12b6861331deea4f84eff65d196b4964682b89a68b503ea2ff880a75"
   },
   "layer2_caller": {
     "ssa_path": "kernels/nssa2/kv_batch_apply.nssa",
-    "ssa_blake3": "69c9b214a441835147507bc8b4969d997decb3588cbc0707d930d34b95dfa4f0",
-    "stmt_blake3": "1bc139236d6f1bbe46ee6436b68ba5583af89b2817a33263a426bec0dcb6d81c",
+    "ssa_blake3": "72a86985764bdc8aaad53c74bfe9f9da17390c3c94f3fc0b555fc580fe3703e9",
+    "stmt_blake3": "2ff914f5efca7c37759fd8a6d2829a718129ef971df39ad8b2abbc2e445fdd58",
     "semantics_blake3": "24827ea408f5ba769b780c873ea66c54874a6f9c3158618f980aa60298d00a20",
     "elf_blake3": "c221a6f543afa45313b756663bfd8f288d22df3db53c40f890c3484b1c0c78e0",
     "extraction_mode": "symbol",
@@ -69,7 +69,7 @@
         "callee_idx": 0,
         "name": "kv_slot_commit",
         "raw_text_blake3": "5b26af26d917a49fa2a169d502776a20be43767382cff90f5f3c5a2cb2d71b34",
-        "ssa_blake3": "dc013e90b99628e9f060317f0f215246c3c961e4f6a899c8d7acc0f5e7ff4997",
+        "ssa_blake3": "4bb219fb6db78394d2dfd019af3ea8d49fb31c98e1c3cec017bb6f1a417562ec",
         "static_stack_bytes": 120,
         "target_offset": 272,
         "text_blake3": "4cb781f3c73e283df7cd134ee4d9cce991ff35d3a77d7d094f471f516dd72def"
@@ -82,15 +82,15 @@
       "Classical.choice",
       "Quot.sound"
     ],
-    "lean_ms": 1190,
+    "lean_ms": 1328,
     "independent_kernel_recheck": {
       "nanoda_passed": true,
-      "nanoda_ms": 5171,
-      "nanoda_decls": 5522,
+      "nanoda_ms": 7507,
+      "nanoda_decls": 5528,
       "nanoda_stack_size_bytes": 8388608,
-      "export_blake3": "55df810ffdfa7658a253ee1450bf380475e9def482f6d423b5dfe9f7536d5b63",
+      "export_blake3": "90151a97c252716d4c431dec0cc238db149bd86c55af404429e4b1d7c4eeceb4",
       "leanchecker_paranoid_passed": true,
-      "leanchecker_paranoid_ms": 291342
+      "leanchecker_paranoid_ms": 317236
     }
   },
   "zen5_prot_none_silicon_fuzz": {
@@ -105,8 +105,8 @@
       "abi_clobbers": 0,
       "sigsegv": 0,
       "zen5_ns_per_tx": {
-        "set_add_ns": 3.026,
-        "touch_read_ns": 2.42
+        "set_add_ns": 2.714,
+        "touch_read_ns": 2.163
       }
     },
     "kv_batch_apply": {
@@ -119,7 +119,7 @@
       "abi_clobbers": 0,
       "sigsegv": 0,
       "zen5_ns_per_tx": {
-        "batch_apply_2x_call_sw_ns": 8.519
+        "batch_apply_2x_call_sw_ns": 7.808
       }
     },
     "bench_iters_per_run": 200000,
@@ -165,6 +165,16 @@
       "id": "nc7_forged_witness_stack_bound",
       "rejected": true,
       "error_code": "E_PCC_STORE_WORLD_STACK_BOUND_MISMATCH"
+    },
+    {
+      "id": "nc8_register_store_unpinned_base_cache",
+      "rejected": true,
+      "error_code": "E_PCC_REGISTER_UNPINNED_BASE_CACHE"
+    },
+    {
+      "id": "nc9_wrong_expected_callee_store_blake3",
+      "rejected": true,
+      "error_code": "E_PCC_CALLEE_STORE_PIN_MISMATCH"
     }
   ],
   "verdict": "PASS"
