@@ -4,6 +4,7 @@
 // as a deterministic static tree for Cloudflare Pages (`site-dist`).
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -27,6 +28,7 @@ export const STUDIO_STATIC_FILES = [
   'studio.mjs',
   'nssa-to-wasm.mjs',
   'noble-vm.mjs',
+  'protocols/resp.mjs',
   'noble-http.wasm',
   'noble-resp.wasm',
   'noble-kernels.wasm',
@@ -55,16 +57,53 @@ export const STUDIO_STATIC_FILES = [
   'demos/rwkv/receipt.json',
 ];
 
-export function repositoryFile(root, file) {
-  if (path.posix.isAbsolute(file) || file === '..' || file.startsWith('../') || file.includes('\\') || /[\x00-\x1f\x7f]/.test(file)) {
-    throw new Error(`path outside repository: ${file}`);
+/**
+ * Shared ES modules outside `tools/noble-wasm-unikernel/` imported via relative URLs
+ * (e.g. `nssa-to-wasm.mjs` imports `../noble-spec-dossier/blake3.mjs`, which browsers
+ * resolve from `/nssa-to-wasm.mjs` to `/noble-spec-dossier/blake3.mjs`).
+ */
+export const SHARED_RUNTIME_ASSETS = [
+  {
+    subtreeRel: 'tools/noble-spec-dossier',
+    fileRel: 'blake3.mjs',
+    outRel: 'noble-spec-dossier/blake3.mjs',
+  },
+];
+
+export function repositoryFile(subtreeDir, file) {
+  if (
+    path.posix.isAbsolute(file) ||
+    file === '..' ||
+    file.startsWith('../') ||
+    file.includes('/../') ||
+    file.endsWith('/..') ||
+    file.includes('\\') ||
+    /[\x00-\x1f\x7f]/.test(file)
+  ) {
+    throw new Error(`path outside allowed subtree: ${file}`);
   }
-  const rootReal = realpathSync(root);
-  const absolute = realpathSync(path.join(root, file));
-  if (absolute !== rootReal && !absolute.startsWith(rootReal + path.sep)) {
-    throw new Error(`symlink outside repository: ${file}`);
+  const subtreeReal = realpathSync(subtreeDir);
+  const absolute = realpathSync(path.join(subtreeReal, file));
+  if (absolute !== subtreeReal && !absolute.startsWith(subtreeReal + path.sep)) {
+    throw new Error(`symlink outside allowed subtree: ${file}`);
   }
   return absolute;
+}
+
+export function assertSafeOutDir(resolvedRoot, resolvedOut) {
+  const rootReal = realpathSync(resolvedRoot);
+  const normalizedOut = path.resolve(resolvedOut);
+  const parsed = path.parse(normalizedOut);
+  if (normalizedOut === parsed.root) {
+    throw new Error(`refusing to remove filesystem root as outDir: ${normalizedOut}`);
+  }
+  const homeDir = os.homedir();
+  if (homeDir && normalizedOut === path.resolve(homeDir)) {
+    throw new Error(`refusing to remove home directory as outDir: ${normalizedOut}`);
+  }
+  if (normalizedOut === rootReal || rootReal.startsWith(normalizedOut + path.sep)) {
+    throw new Error(`refusing to remove repository root or ancestor as outDir: ${normalizedOut}`);
+  }
 }
 
 function buildStaticHeaders() {
@@ -90,15 +129,17 @@ function buildStaticHeaders() {
   ].join('\n');
 }
 
-function buildStaticStoreEntries(studioDir) {
+function buildStaticStoreEntries(checkedFiles) {
   const byHash = new Map();
   const items = [];
-  const kernelsDir = path.join(studioDir, 'kernels');
 
   for (const prog of PROGRAMS) {
-    const filePath = path.join(kernelsDir, prog.kernelFile);
-    if (!existsSync(filePath)) continue;
-    const source = readFileSync(filePath, 'utf8');
+    const key = `kernels/${prog.kernelFile}`;
+    const rawBytes = checkedFiles.get(key);
+    if (!rawBytes) {
+      throw new Error(`missing allowlisted kernel source required by PROGRAMS: ${key}`);
+    }
+    const source = rawBytes.toString('utf8');
     const id = computeAlphaNormalizedBlake3(source);
     const entry = {
       programId: prog.id,
@@ -129,6 +170,7 @@ export function buildSite({ root = ROOT, outDir, revision = 'main' } = {}) {
   const resolvedRoot = path.resolve(root);
   const studioDir = repositoryFile(resolvedRoot, STUDIO_REL_ROOT);
   const resolvedOut = path.resolve(outDir);
+  assertSafeOutDir(resolvedRoot, resolvedOut);
 
   if (existsSync(resolvedOut)) {
     rmSync(resolvedOut, { recursive: true, force: true });
@@ -148,17 +190,37 @@ export function buildSite({ root = ROOT, outDir, revision = 'main' } = {}) {
     });
   };
 
+  const checkedFiles = new Map();
   for (const relPath of STUDIO_STATIC_FILES) {
-    const src = repositoryFile(resolvedRoot, `${STUDIO_REL_ROOT}/${relPath}`);
+    const src = repositoryFile(studioDir, relPath);
     const st = statSync(src);
     if (!st.isFile()) {
       throw new Error(`expected file for static asset: ${relPath}`);
     }
-    writeOutput(relPath, readFileSync(src));
+    const rawBytes = readFileSync(src);
+    checkedFiles.set(relPath, rawBytes);
+    let outBytes = rawBytes;
+    if (relPath === 'nssa-to-wasm.mjs') {
+      const rewritten = rawBytes
+        .toString('utf8')
+        .replace("'../noble-spec-dossier/blake3.mjs'", "'./noble-spec-dossier/blake3.mjs'");
+      outBytes = Buffer.from(rewritten, 'utf8');
+    }
+    writeOutput(relPath, outBytes);
   }
 
-  // Pre-build static content-addressed BLAKE3 store JSON endpoints (`/store/index.json` + `/store/<hash>`)
-  const store = buildStaticStoreEntries(studioDir);
+  for (const asset of SHARED_RUNTIME_ASSETS) {
+    const subtreeDir = repositoryFile(resolvedRoot, asset.subtreeRel);
+    const src = repositoryFile(subtreeDir, asset.fileRel);
+    const st = statSync(src);
+    if (!st.isFile()) {
+      throw new Error(`expected file for shared runtime asset: ${asset.subtreeRel}/${asset.fileRel}`);
+    }
+    writeOutput(asset.outRel, readFileSync(src));
+  }
+
+  // Pre-build static content-addressed BLAKE3 store JSON endpoints strictly from already-checked bytes
+  const store = buildStaticStoreEntries(checkedFiles);
   writeOutput(
     'store/index.json',
     JSON.stringify(
