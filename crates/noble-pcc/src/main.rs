@@ -1,13 +1,16 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use noble_pcc::cli::{
     cli_arg_val_checked, cli_arg_vals, cli_has_flag, parse_lean_trust_options, try_dispatch_pcc_cli,
 };
 use noble_pcc::linkset::{
-    authorize_now, authorize_now_with_receipts, check_locked, AdmitPolicy, LinksetManifest,
-    NodeReceiptAttestation,
+    authorize_now, authorize_now_with_offline_bundles, authorize_now_with_receipts, check_locked,
+    AdmitPolicy, LinksetManifest, NodeReceiptAttestation, OfflineNodeReceiptConsistency,
+    PccReceiptBundle, TrustedBundleCommitmentEntry, E_LINKSET_RECEIPT_MISMATCH,
+    E_LINKSET_UNVERIFIED_RECEIPT,
 };
 use noble_pcc::pcc_elf::{PccElfError, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR};
 use noble_pcc::pcc_linked::{
@@ -35,7 +38,7 @@ fn print_usage() {
            verify-linked-pcc       Verify compositional linked ELF64 binary (validateLinkedBinary + checkProgSafe + nanoda_bin 8MB + --target-profile)\n\
            verify-store-world-pcc  Verify NSSA-2A StoreWorld linked ELF64 binary (validateStoreWorldLinked_sound + checkStoreWorldSafe_sound + nanoda_bin 8MB + leanchecker-paranoid)\n\
            check-linkset           Verify locked linkset manifest C1–C4, C6–C7 + noble-linkset/v1 BLAKE3 integrity\n\
-           admit-linkset           Verify locked linkset + C5 runtime policy admission (--policy <POLICY.json> [--receipt-bundle <BUNDLE.json>]... [--require-independent-kernel]) without mutating linkset_blake3\n\
+           admit-linkset           Verify locked linkset + C5 runtime policy admission (--policy <POLICY.json> [--receipt-bundle <BUNDLE.json>]... [--trusted-commitments <COMMITMENTS.json>] [--require-independent-kernel]) without mutating linkset_blake3\n\
            list-contracts          List canonical content-addressed abstract contracts (contract_blake3) & admitted implementations\n\
            coverage-report         Emit canonical loader-view ELF64 PF_X coverage report from verified PCC receipts\n\
            check-coverage-gate     Fail-closed CI monotonicity gate on absolute unverified_text_bytes\n\
@@ -295,6 +298,105 @@ fn dispatch_check_linkset(rest: &[String]) {
     }
 }
 
+fn execute_admit_linkset_bundles(
+    manifest: &LinksetManifest,
+    policy: &AdmitPolicy,
+    raw_bundles: &[String],
+    trusted_commitments: Option<&[TrustedBundleCommitmentEntry]>,
+    require_independent_kernel: bool,
+) -> Result<noble_pcc::linkset::AdmitReceipt, noble_pcc::linkset::LinksetError> {
+    if raw_bundles.is_empty() {
+        // Structural/policy-only check: NEVER returns `admitted: true` or
+        // `certificate_bundles_verified: true`.
+        return authorize_now(manifest, policy);
+    }
+
+    let Some(commitments) = trusted_commitments else {
+        // Unanchored offline JSON bundles MUST NEVER establish live admission!
+        // Returns `admitted: false, certificate_bundles_verified: false,
+        // offline_receipt_consistency_ok: true, admission_authority: "offline-json-consistency-only"`.
+        let mut offline = Vec::with_capacity(raw_bundles.len());
+        for raw_bundle in raw_bundles {
+            offline.push(
+                OfflineNodeReceiptConsistency::verify_offline_receipt_bundle_json(
+                    raw_bundle,
+                    require_independent_kernel,
+                )?,
+            );
+        }
+        return authorize_now_with_offline_bundles(
+            manifest,
+            policy,
+            &offline,
+            require_independent_kernel,
+        );
+    };
+
+    // Consumer-trusted external commitment admission: every bundle MUST match a unique
+    // consumer-trusted commitment entry (required `expected_receipt_envelope_blake3` +
+    // required `TrustedNodeCommitment`).
+    let mut by_impl: BTreeMap<String, &TrustedBundleCommitmentEntry> = BTreeMap::new();
+    for entry in commitments {
+        if entry.node.impl_id.trim().is_empty() {
+            return Err(noble_pcc::linkset::LinksetError::new(
+                E_LINKSET_RECEIPT_MISMATCH,
+                "trusted commitment entry has empty node.impl_id",
+            ));
+        }
+        if by_impl.insert(entry.node.impl_id.clone(), entry).is_some() {
+            return Err(noble_pcc::linkset::LinksetError::new(
+                E_LINKSET_RECEIPT_MISMATCH,
+                format!(
+                    "duplicate trusted commitment entry for impl_id `{}`",
+                    entry.node.impl_id
+                ),
+            ));
+        }
+    }
+
+    let mut attestations = Vec::with_capacity(raw_bundles.len());
+    for raw_bundle in raw_bundles {
+        let parsed: PccReceiptBundle = serde_json::from_str(raw_bundle).map_err(|e| {
+            noble_pcc::linkset::LinksetError::new(
+                E_LINKSET_UNVERIFIED_RECEIPT,
+                format!("invalid PCC receipt bundle JSON: {e}"),
+            )
+        })?;
+        let Some(entry) = by_impl.remove(parsed.impl_id.as_str()) else {
+            return Err(noble_pcc::linkset::LinksetError::new(
+                E_LINKSET_RECEIPT_MISMATCH,
+                format!(
+                    "no unused consumer-trusted commitment entry found for receipt bundle impl_id `{}`",
+                    parsed.impl_id
+                ),
+            ));
+        };
+        let TrustedBundleCommitmentEntry {
+            expected_receipt_envelope_blake3,
+            node,
+        } = entry;
+        let att = NodeReceiptAttestation::verify_from_trusted_commitment_bundle_json(
+            raw_bundle,
+            expected_receipt_envelope_blake3,
+            node,
+            require_independent_kernel,
+        )?;
+        attestations.push(att);
+    }
+
+    if !by_impl.is_empty() {
+        let unused: Vec<&String> = by_impl.keys().collect();
+        return Err(noble_pcc::linkset::LinksetError::new(
+            E_LINKSET_RECEIPT_MISMATCH,
+            format!(
+                "consumer-trusted commitments contain unmatched impl_id entries: {unused:?}"
+            ),
+        ));
+    }
+
+    authorize_now_with_receipts(manifest, policy, &attestations, require_independent_kernel)
+}
+
 fn dispatch_admit_linkset(rest: &[String]) {
     let Some(manifest_path) = rest.first().filter(|s| !s.trim().is_empty() && !s.starts_with("--"))
     else {
@@ -304,7 +406,7 @@ fn dispatch_admit_linkset(rest: &[String]) {
                 "status": "error",
                 "admitted": false,
                 "error_code": "E_USAGE",
-                "error": "admit-linkset requires <MANIFEST.json> --policy <POLICY.json> [--receipt-bundle <BUNDLE.json>]... [--require-independent-kernel]"
+                "error": "admit-linkset requires <MANIFEST.json> --policy <POLICY.json> [--receipt-bundle <BUNDLE.json>]... [--trusted-commitments <COMMITMENTS.json>] [--require-independent-kernel]"
             })
         );
         std::process::exit(2);
@@ -352,6 +454,33 @@ fn dispatch_admit_linkset(rest: &[String]) {
             std::process::exit(2);
         }
     };
+    let trusted_commitments_path = match cli_arg_val_checked(flags, "--trusted-commitments") {
+        Ok(p) => p,
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "admitted": false,
+                    "error_code": err.code,
+                    "error": err.message,
+                })
+            );
+            std::process::exit(2);
+        }
+    };
+    if trusted_commitments_path.is_some() && bundle_paths.is_empty() {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "error",
+                "admitted": false,
+                "error_code": "E_USAGE",
+                "error": "admit-linkset: --trusted-commitments requires one or more --receipt-bundle <BUNDLE.json> inputs"
+            })
+        );
+        std::process::exit(2);
+    }
     let require_independent_kernel = cli_has_flag(flags, "--require-independent-kernel");
 
     let raw_manifest = match std::fs::read_to_string(manifest_path) {
@@ -415,36 +544,7 @@ fn dispatch_admit_linkset(rest: &[String]) {
         }
     };
 
-    if bundle_paths.is_empty() {
-        // Structural/policy-only check: NEVER returns `admitted: true` or
-        // `certificate_bundles_verified: true`!
-        match authorize_now(&manifest, &policy) {
-            Ok(receipt) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                );
-            }
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "rejected",
-                        "admitted": false,
-                        "error_code": err.code,
-                        "error": err.message,
-                    }))
-                    .unwrap_or_default()
-                );
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-
-    // Genuine receipt-backed admission: every bundle MUST pass consumer PCC verification into a
-    // sealed `NodeReceiptAttestation` before calling `authorize_now_with_receipts`.
-    let mut attestations = Vec::with_capacity(bundle_paths.len());
+    let mut raw_bundles = Vec::with_capacity(bundle_paths.len());
     for bp in &bundle_paths {
         let raw_bundle = match std::fs::read_to_string(bp) {
             Ok(s) => s,
@@ -461,30 +561,53 @@ fn dispatch_admit_linkset(rest: &[String]) {
                 std::process::exit(2);
             }
         };
-        match NodeReceiptAttestation::verify_from_receipt_bundle_json(
-            &raw_bundle,
-            None,
-            require_independent_kernel,
-        ) {
-            Ok(att) => attestations.push(att),
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "rejected",
-                        "admitted": false,
-                        "error_code": err.code,
-                        "error": err.message,
-                    }))
-                    .unwrap_or_default()
-                );
-                std::process::exit(1);
-            }
-        }
+        raw_bundles.push(raw_bundle);
     }
 
-    match authorize_now_with_receipts(&manifest, &policy, &attestations, require_independent_kernel)
-    {
+    let trusted_commitments: Option<Vec<TrustedBundleCommitmentEntry>> =
+        match trusted_commitments_path {
+            None => None,
+            Some(cp) => {
+                let raw_commitments = match std::fs::read_to_string(&cp) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "error",
+                                "admitted": false,
+                                "error_code": "E_IO",
+                                "error": format!("failed reading trusted commitments `{cp}`: {e}")
+                            })
+                        );
+                        std::process::exit(2);
+                    }
+                };
+                match serde_json::from_str::<Vec<TrustedBundleCommitmentEntry>>(&raw_commitments) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "rejected",
+                                "admitted": false,
+                                "error_code": "E_COMMITMENTS_PARSE",
+                                "error": format!("invalid trusted commitments JSON: {e}")
+                            })
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+        };
+
+    match execute_admit_linkset_bundles(
+        &manifest,
+        &policy,
+        &raw_bundles,
+        trusted_commitments.as_deref(),
+        require_independent_kernel,
+    ) {
         Ok(receipt) => {
             println!(
                 "{}",
@@ -995,5 +1118,239 @@ mod tests {
         ]))
         .expect_err("duplicate --nssa alongside --ssa MUST fail with E_USAGE");
         assert_eq!(err_dup_nssa.code, "E_USAGE");
+    }
+
+    #[test]
+    fn cli_admit_linkset_separates_offline_bundles_from_trusted_commitment_admission() {
+        use noble_pcc::linkset::{
+            compute_linkset_blake3, compute_pcc_receipt_blake3, compute_receipt_envelope_blake3,
+            LinkNode, NodeReceiptBinding, OomSuccessRegion, TargetFabric, TrustedNodeCommitment,
+            VerifyTier, ADMISSION_AUTHORITY_LIVE_TRUSTED_COMMITMENT,
+            ADMISSION_AUTHORITY_OFFLINE_CONSISTENCY_ONLY, ADMISSION_AUTHORITY_STRUCTURAL_ONLY,
+            LINKSET_SCHEMA, PCC_CHECKER_ID_LEAN435_V1, PCC_RECEIPT_BUNDLE_SCHEMA,
+            PCC_TRUST_MODEL_DUAL_KERNEL,
+        };
+        use noble_pcc::pcc_elf::{
+            PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
+            PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
+        };
+        use noble_pcc::pcc_linked::{
+            LinkedNanodaReport, VerifyLinkedPccReceipt, PCC_LINKED_RECEIPT_SCHEMA,
+            PINNED_CALL_LINK_SEMANTICS_BLAKE3,
+        };
+        use noble_pcc::pcc_report::REQUIRED_NANODA_STACK_BYTES;
+        use noble_ssa::ir::blake3_domain;
+        use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
+
+        let code = &[0x48u8, 0x89, 0xf8, 0xc3];
+        let code_blake3 = blake3::hash(code).to_hex().to_string();
+        let node = LinkNode {
+            impl_id: "impl_cli_root".to_string(),
+            spec_id: None,
+            contract_id: "ctr_cli_root".to_string(),
+            abi_id: "abi_cli_root".to_string(),
+            artifact_blake3: Some(code_blake3.clone()),
+            receipt_blake3: None,
+            target_fabric: TargetFabric::X86_64,
+            tier: VerifyTier::T1NativeBytes,
+            isa_required: vec!["avx2".to_string()],
+            checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
+            max_stack_bytes: 32,
+            live_stack_bytes: 16,
+            clobbers: vec!["r10".to_string()],
+            step_grade: Some(16),
+            caps: vec![],
+            oom_success_region: OomSuccessRegion::Scalar(0),
+            repr_id: None,
+            repr_descriptor: None,
+            rx_pages: vec![1],
+            rx_bytes: 0,
+            arena_bytes: 0,
+            rank: 0,
+            callee_assumptions: vec![],
+        };
+        let mut manifest = LinksetManifest {
+            schema: LINKSET_SCHEMA.to_string(),
+            root_idx: 0,
+            nodes: vec![node.clone()],
+            edges: vec![],
+            rx_page_budget: 1,
+            rx_page_size: None,
+            rx_byte_budget: None,
+            heap_budget: 0,
+            max_instances: 1,
+            root_max_stack_bytes: None,
+            state_token_aliases: vec![],
+            linkset_blake3: None,
+        };
+        manifest.linkset_blake3 = Some(compute_linkset_blake3(&manifest));
+
+        let policy = AdmitPolicy {
+            allowed_tiers: vec![VerifyTier::T1NativeBytes],
+            banned_checkers: vec![],
+            revoked_impls: vec![],
+            isa_profile: vec!["avx2".to_string()],
+        };
+
+        let receipt = VerifyLinkedPccReceipt {
+            schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: PCC_TRUST_MODEL_DUAL_KERNEL.to_string(),
+            fn_name: node.impl_id.clone(),
+            depth: 1,
+            ssa_blake3: blake3_domain("noble-test-cli-ssa/v1", b"cli_root"),
+            stmt_blake3: blake3_domain("noble-test-cli-stmt/v1", code),
+            semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
+            caller_len: code.len(),
+            linked_text_len: code.len(),
+            frame_bytes: 16,
+            static_stack_bound_bytes: 32,
+            linked_text_blake3: hash_pcc_text_bytes(code),
+            raw_linked_text_blake3: code_blake3.clone(),
+            verified_linked_text_hex: bytes_to_hex(code),
+            vaddr_start: Some(0x20_0000),
+            vaddr_end: Some(0x20_0000 + code.len() as u64),
+            static_step_bound: Some(16),
+            callees: vec![],
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 50,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            base_olean_pins: BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: Some(LinkedNanodaReport {
+                nanoda_passed: true,
+                nanoda_ms: 10,
+                nanoda_declarations_checked: 16,
+                nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: 40,
+                leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                leanexport_ms: 5,
+                exported_bytes: 512,
+                export_blake3: blake3_domain("noble-test-cli-exp/v1", code),
+                export_format_version: "3.1.2".to_string(),
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+            }),
+            registered_in_store: false,
+            registered_lean_module: None,
+            store_index_blake3: None,
+        };
+        let pcc_receipt = serde_json::to_value(&receipt).expect("serialize receipt");
+        let receipt_blake3 = compute_pcc_receipt_blake3(&pcc_receipt).expect("receipt hash");
+        let impl_cert_blake3 = blake3_domain("noble-impl-cert/v1", b"cli-root-layer4");
+        let binding = NodeReceiptBinding {
+            impl_id: node.impl_id.clone(),
+            contract_id: node.contract_id.clone(),
+            abi_id: node.abi_id.clone(),
+            expected_artifact_blake3: code_blake3.clone(),
+            impl_cert_blake3: impl_cert_blake3.clone(),
+            isa_required: node.isa_required.clone(),
+            max_stack_bytes: node.max_stack_bytes,
+            clobbers: node.clobbers.clone(),
+            step_grade: node.step_grade,
+        };
+        let env_blake3 = compute_receipt_envelope_blake3(
+            &binding,
+            &code_blake3,
+            PCC_LINKED_RECEIPT_SCHEMA,
+            &receipt_blake3,
+            PCC_CHECKER_ID_LEAN435_V1,
+            VerifyTier::T1NativeBytes,
+        )
+        .expect("envelope hash");
+        let bundle = PccReceiptBundle {
+            schema: PCC_RECEIPT_BUNDLE_SCHEMA.to_string(),
+            impl_id: node.impl_id.clone(),
+            contract_id: node.contract_id.clone(),
+            abi_id: node.abi_id.clone(),
+            artifact_blake3: code_blake3.clone(),
+            impl_cert_blake3,
+            receipt_envelope_blake3: env_blake3.clone(),
+            isa_required: node.isa_required.clone(),
+            max_stack_bytes: node.max_stack_bytes,
+            clobbers: node.clobbers.clone(),
+            step_grade: node.step_grade,
+            pcc_receipt,
+        };
+        let raw_bundle = serde_json::to_string(&bundle).expect("serialize bundle");
+
+        // 1. Structural-only (no bundles)
+        let r_struct =
+            execute_admit_linkset_bundles(&manifest, &policy, &[], None, true).expect("structural");
+        assert!(!r_struct.admitted);
+        assert!(!r_struct.certificate_bundles_verified);
+        assert!(!r_struct.offline_receipt_consistency_ok);
+        assert_eq!(
+            r_struct.admission_authority,
+            ADMISSION_AUTHORITY_STRUCTURAL_ONLY
+        );
+
+        // 2. Unanchored `--receipt-bundle` WITHOUT `--trusted-commitments` -> NEVER `admitted: true`!
+        let r_offline = execute_admit_linkset_bundles(
+            &manifest,
+            &policy,
+            std::slice::from_ref(&raw_bundle),
+            None,
+            true,
+        )
+        .expect("offline consistency");
+        assert_eq!(r_offline.status, "offline_receipt_consistency_ok");
+        assert!(!r_offline.admitted);
+        assert!(!r_offline.certificate_bundles_verified);
+        assert!(r_offline.offline_receipt_consistency_ok);
+        assert_eq!(
+            r_offline.admission_authority,
+            ADMISSION_AUTHORITY_OFFLINE_CONSISTENCY_ONLY
+        );
+        assert_eq!(r_offline.locked.receipt_backed_nodes, 0);
+        assert_eq!(r_offline.locked.offline_consistent_nodes, 1);
+
+        // 3. Consumer-trusted commitment -> live `admitted: true`!
+        let commitments = vec![TrustedBundleCommitmentEntry {
+            expected_receipt_envelope_blake3: env_blake3,
+            node: TrustedNodeCommitment {
+                impl_id: node.impl_id,
+                contract_id: node.contract_id,
+                abi_id: node.abi_id,
+                artifact_blake3: code_blake3,
+            },
+        }];
+        let r_live = execute_admit_linkset_bundles(
+            &manifest,
+            &policy,
+            std::slice::from_ref(&raw_bundle),
+            Some(&commitments),
+            true,
+        )
+        .expect("trusted commitment live admission");
+        assert_eq!(r_live.status, "admitted");
+        assert!(r_live.admitted);
+        assert!(r_live.certificate_bundles_verified);
+        assert!(!r_live.offline_receipt_consistency_ok);
+        assert_eq!(
+            r_live.admission_authority,
+            ADMISSION_AUTHORITY_LIVE_TRUSTED_COMMITMENT
+        );
+        assert_eq!(r_live.locked.receipt_backed_nodes, 1);
+        assert_eq!(r_live.locked.offline_consistent_nodes, 0);
+
+        // 4. Tampered commitment digest -> REJECTED!
+        let mut bad_commitments = commitments;
+        bad_commitments[0].expected_receipt_envelope_blake3 =
+            blake3_domain("noble-test-bad-commit/v1", b"wrong");
+        let err = execute_admit_linkset_bundles(
+            &manifest,
+            &policy,
+            std::slice::from_ref(&raw_bundle),
+            Some(&bad_commitments),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, E_LINKSET_RECEIPT_MISMATCH);
     }
 }
