@@ -30,8 +30,7 @@ pub use noble_ssa::identity::{ReprDescriptor, DOMAIN_REPR as REPR_HASH_DOMAIN};
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
     hex_to_bytes, BuiltinCalleeKind, CalleeRegistry, ContractRegistry, IsaRequirement,
-    TargetIsaProfile, BYTES_EQ_TEXT_HEX, FNV1A_TEXT_HEX, RESP_INDEX_LF_TEXT_HEX,
-    RFC1071_CKSUM_TEXT_HEX,
+    TargetIsaProfile,
 };
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
@@ -40,9 +39,10 @@ use crate::pcc_elf::{
     PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
 };
 use crate::pcc_leaf::{
-    compute_leaf_ssa_blake3, compute_leaf_stmt_blake3, is_pinned_leaf_semantics,
-    render_leaf_verification_lean, run_verify_leaf_pcc, LeafKernel, VerifyLeafPccArgs,
-    VerifyLeafPccReceipt, PCC_LEAF_RECEIPT_SCHEMA,
+    canonical_leaf_text_hex, compute_leaf_ssa_blake3, compute_leaf_stmt_blake3,
+    is_pinned_leaf_semantics, render_leaf_verification_lean, run_verify_leaf_pcc, LeafKernel,
+    VerifyLeafPccArgs, VerifyLeafPccReceipt, LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL,
+    LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR, PCC_LEAF_RECEIPT_SCHEMA,
 };
 use crate::pcc_linked::{
     run_verify_linked_pcc_with_profile, VerifiedCallSiteInfo, VerifyLinkedPccArgs,
@@ -127,6 +127,7 @@ pub const E_LINKSET_UNPROVED_RESOURCE_BOUND: &str = "E_LINKSET_UNPROVED_RESOURCE
 pub const E_LINKSET_ISA_UNPROVED_OR_MISMATCH: &str = "E_LINKSET_ISA_UNPROVED_OR_MISMATCH";
 pub const E_LINKSET_BINDING_MISMATCH: &str = "E_LINKSET_BINDING_MISMATCH";
 pub const E_LINKSET_LEAF_CANONICAL_BYTES_MISSING: &str = "E_LINKSET_LEAF_CANONICAL_BYTES_MISSING";
+pub const E_LINKSET_LEAF_NONCANONICAL_BYTES: &str = "E_LINKSET_LEAF_NONCANONICAL_BYTES";
 pub const E_LINKSET_TARGET_FABRIC_MISMATCH: &str = "E_LINKSET_TARGET_FABRIC_MISMATCH";
 pub const E_LINKSET_ROOT_STACK_EXCEEDED: &str = "E_LINKSET_ROOT_STACK_EXCEEDED";
 pub const E_LINKSET_RX_BUDGET_BELOW_VERIFIED_BYTES: &str =
@@ -139,6 +140,7 @@ pub const E_LINKSET_EMBEDDED_CALLEE_SEMANTIC_MISMATCH: &str =
 pub const E_LINKSET_UNVERIFIED_MANIFEST_EDGE: &str = "E_LINKSET_UNVERIFIED_MANIFEST_EDGE";
 pub const E_LINKSET_CALL_SITE_COUNT_MISMATCH: &str = "E_LINKSET_CALL_SITE_COUNT_MISMATCH";
 pub const E_LINKSET_CALL_SITE_MISMATCH: &str = "E_LINKSET_CALL_SITE_MISMATCH";
+pub const E_LINKSET_INVALID_CALL_SITE_ORDINAL: &str = "E_LINKSET_INVALID_CALL_SITE_ORDINAL";
 pub const E_LINKSET_MISSING_SSA_BLAKE3: &str = "E_LINKSET_MISSING_SSA_BLAKE3";
 pub const E_LINKSET_SURPLUS_ATTESTATION: &str = "E_LINKSET_SURPLUS_ATTESTATION";
 
@@ -639,11 +641,7 @@ impl InProcessVerifiedWitness {
         &self,
         require_independent_kernel: bool,
     ) -> Result<DerivedInProcessNodeIdentity, LinksetError> {
-        let parsed = verify_pcc_receipt_value(
-            &self.receipt_json,
-            require_independent_kernel,
-            ReceiptVerificationOrigin::InProcess,
-        )?;
+        let parsed = verify_pcc_receipt_value(&self.receipt_json, require_independent_kernel)?;
         derive_in_process_node_identity_from_parsed(&parsed)
     }
 }
@@ -1096,11 +1094,7 @@ impl NodeReceiptAttestation {
             receipt_json,
             _sealed: (),
         } = witness;
-        let parsed = verify_pcc_receipt_value(
-            &receipt_json,
-            require_independent_kernel,
-            ReceiptVerificationOrigin::InProcess,
-        )?;
+        let parsed = verify_pcc_receipt_value(&receipt_json, require_independent_kernel)?;
         let derived = derive_in_process_node_identity_from_parsed(&parsed)?;
         if binding.target_fabric != derived.target_fabric {
             return Err(LinksetError::new(
@@ -2687,16 +2681,6 @@ fn leaf_proved_isa(leaf: LeafKernel) -> BTreeSet<String> {
     isa
 }
 
-fn canonical_leaf_text_hex(leaf: LeafKernel) -> Option<&'static str> {
-    match leaf {
-        LeafKernel::Fnv1aHashU8 => Some(FNV1A_TEXT_HEX),
-        LeafKernel::BytesEqAvx512 => Some(BYTES_EQ_TEXT_HEX),
-        LeafKernel::Rfc1071CksumU8 => Some(RFC1071_CKSUM_TEXT_HEX),
-        LeafKernel::RespIndexLfAvx512 => Some(RESP_INDEX_LF_TEXT_HEX),
-        LeafKernel::VirtioRxConsumeValidate | LeafKernel::VirtioRxRecycleAvail => None,
-    }
-}
-
 /// Look up the canonical `CalleeRegistry` SSA digest (`noble-pcc-ssa/v1`) for one of the 4
 /// HW-56 proved leaf kernels registered as built-in callees (`fnv1a_hash_u8`, `bytes_eq_avx512`,
 /// `rfc1071_cksum_u8`, `resp_index_lf_avx512`).
@@ -2806,20 +2790,11 @@ fn canonical_site_id_label(site_id: u64) -> String {
     format!("site_{site_id}")
 }
 
-fn is_canonical_site_id_label(label: &str) -> bool {
-    let Some(num_str) = label.strip_prefix("site_") else {
-        return false;
-    };
-    let Ok(n) = num_str.parse::<u64>() else {
-        return false;
-    };
-    canonical_site_id_label(n) == label
-}
-
 /// Validate verifier-emitted `call_sites` on `VerifyLinkedPccReceipt` / `VerifyStoreWorldPccReceipt`
-/// against `embedded_callees` (R23 P1 #1):
+/// against `embedded_callees` (R23 P1 #1 + R24 P2 #1):
 /// - Rejects missing/stripped `call_sites` whenever `!embedded_callees.is_empty()`,
-/// - Rejects duplicate or non-canonical `site_id` labels,
+/// - Requires exact sequential producer ordinal `site.site_id == format!("site_{idx}")`
+///   (`E_LINKSET_INVALID_CALL_SITE_ORDINAL` on sparse, out-of-order, duplicate, or non-canonical labels),
 /// - Rejects out-of-bounds `callee_index` or hash/fn/contract disagreement against `embedded_callees`,
 /// - Requires every entry in `embedded_callees` to be referenced by at least one verified call site.
 fn validate_receipt_call_sites(
@@ -2848,11 +2823,10 @@ fn validate_receipt_call_sites(
         ));
     }
 
-    let mut seen_site_ids: BTreeSet<&str> = BTreeSet::new();
     let mut referenced_callees: BTreeSet<usize> = BTreeSet::new();
     let mut validated: Vec<VerifiedCallSiteInfo> = Vec::with_capacity(raw_sites.len());
 
-    for site in raw_sites {
+    for (idx, site) in raw_sites.iter().enumerate() {
         let VerifiedCallSiteInfo {
             site_id,
             callee_index,
@@ -2862,19 +2836,12 @@ fn validate_receipt_call_sites(
             callee_contract_blake3,
         } = site;
 
-        if !is_canonical_site_id_label(site_id) {
+        let expected_site_id = canonical_site_id_label(idx as u64);
+        if site_id != &expected_site_id {
             return Err(LinksetError::new(
-                E_LINKSET_CALL_SITE_MISMATCH,
+                E_LINKSET_INVALID_CALL_SITE_ORDINAL,
                 format!(
-                    "{receipt_kind} `{fn_name}` contains non-canonical call site_id `{site_id}` (expected `site_<u64>`)"
-                ),
-            ));
-        }
-        if !seen_site_ids.insert(site_id.as_str()) {
-            return Err(LinksetError::new(
-                E_LINKSET_CALL_SITE_MISMATCH,
-                format!(
-                    "{receipt_kind} `{fn_name}` contains duplicate call site_id `{site_id}`"
+                    "{receipt_kind} `{fn_name}` call_sites[{idx}] has site_id `{site_id}` (expected exact sequential ordinal `{expected_site_id}`)"
                 ),
             ));
         }
@@ -2944,7 +2911,6 @@ fn validate_receipt_call_sites(
 fn verify_pcc_receipt_value(
     val: &serde_json::Value,
     require_independent_kernel: bool,
-    origin: ReceiptVerificationOrigin,
 ) -> Result<ParsedVerifiedPccReceipt, LinksetError> {
     let schema = val
         .get("schema")
@@ -3461,40 +3427,34 @@ fn verify_pcc_receipt_value(
                     ),
                 ));
             }
-            match canonical_leaf_text_hex(leaf) {
-                Some(expected_hex) => {
-                    let expected_bytes = hex_to_bytes(expected_hex).map_err(|e| {
-                        LinksetError::new(
-                            E_LINKSET_UNVERIFIED_RECEIPT,
-                            format!("internal canonical leaf hex decode error: {e}"),
-                        )
-                    })?;
-                    if code_bytes != expected_bytes {
-                        return Err(LinksetError::new(
-                            E_LINKSET_UNVERIFIED_RECEIPT,
-                            format!(
-                                "leaf receipt `{}` machine-code bytes disagree with canonical proved `{}` bytes",
-                                receipt.fn_name,
-                                leaf.canonical_name()
-                            ),
-                        ));
-                    }
+            if let Some(ref mode) = receipt.extraction_mode {
+                if mode != LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR
+                    && mode != LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL
+                {
+                    return Err(LinksetError::new(
+                        E_LINKSET_UNVERIFIED_RECEIPT,
+                        format!(
+                            "leaf receipt `{}` carries unrecognized extraction_mode `{mode}`",
+                            receipt.fn_name
+                        ),
+                    ));
                 }
-                None => {
-                    // R19 P0 #1 / R18 P0-1 VirtIO leaf hardening: NEVER silently skip canonical
-                    // byte comparison on non-in-process (offline / external commitment) leaf
-                    // receipts when `pcc_leaf.rs` does not expose canonical proved bytes!
-                    if !matches!(origin, ReceiptVerificationOrigin::InProcess) {
-                        return Err(LinksetError::new(
-                            E_LINKSET_LEAF_CANONICAL_BYTES_MISSING,
-                            format!(
-                                "non-in-process leaf receipt `{}` (`{}`) cannot be verified without canonical proved bytes from pcc_leaf.rs",
-                                receipt.fn_name,
-                                leaf.canonical_name()
-                            ),
-                        ));
-                    }
-                }
+            }
+            let expected_bytes = hex_to_bytes(canonical_leaf_text_hex(leaf)).map_err(|e| {
+                LinksetError::new(
+                    E_LINKSET_LEAF_NONCANONICAL_BYTES,
+                    format!("internal canonical leaf hex decode error: {e}"),
+                )
+            })?;
+            if code_bytes != expected_bytes {
+                return Err(LinksetError::new(
+                    E_LINKSET_LEAF_NONCANONICAL_BYTES,
+                    format!(
+                        "leaf receipt `{}` machine-code bytes disagree with canonical proved `{}` bytes",
+                        receipt.fn_name,
+                        leaf.canonical_name()
+                    ),
+                ));
             }
             if receipt.vaddr_end.checked_sub(receipt.vaddr_start) != Some(leaf.expected_len() as u64)
             {
@@ -3864,7 +3824,7 @@ fn verify_pcc_receipt_value_with_binding_origin(
         proved_isa_required: receipt_proved_isa_required,
         embedded_callees,
         verified_call_sites,
-    } = verify_pcc_receipt_value(pcc_receipt, require_independent_kernel, origin)?;
+    } = verify_pcc_receipt_value(pcc_receipt, require_independent_kernel)?;
     let receipt_blake3 = compute_pcc_receipt_blake3(pcc_receipt)?;
 
     if *target_fabric != verified_target_fabric {
@@ -5547,6 +5507,7 @@ pub fn admit_linkset_with_receipts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noble_ssa::nssa_call_ir::{BYTES_EQ_TEXT_HEX, FNV1A_TEXT_HEX, RESP_INDEX_LF_TEXT_HEX};
     use serde_json::json;
 
     fn default_policy() -> AdmitPolicy {
@@ -6270,6 +6231,7 @@ mod tests {
             fn_name: leaf.canonical_name().to_string(),
             elf_path: "unikernel.elf".to_string(),
             elf_blake3: blake3_domain("noble-test-elf/v1", b"unikernel"),
+            extraction_mode: Some(LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR.to_string()),
             vaddr_start: 0x20_5000,
             vaddr_end: 0x20_5000 + code_bytes.len() as u64,
             text_size_bytes: code_bytes.len(),
@@ -6759,6 +6721,7 @@ mod tests {
             fn_name: "fnv1a_hash_u8".to_string(),
             elf_path: "unikernel.elf".to_string(),
             elf_blake3: blake3_domain("noble-test-elf/v1", b"unikernel"),
+            extraction_mode: Some(LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR.to_string()),
             vaddr_start: 0x20_5000,
             vaddr_end: 0x20_5000 + fake_8byte_code.len() as u64,
             text_size_bytes: fake_8byte_code.len(),
@@ -6822,7 +6785,7 @@ mod tests {
             verify_offline_receipt_json(&nop_json, &nop_binding, true)
                 .unwrap_err()
                 .code,
-            E_LINKSET_UNVERIFIED_RECEIPT
+            E_LINKSET_LEAF_NONCANONICAL_BYTES
         );
 
         // Also reject tampered ssa_blake3 / stmt_blake3 on real 47-byte fnv1a_hash_u8!
@@ -7968,8 +7931,10 @@ mod tests {
             E_LINKSET_TARGET_FABRIC_MISMATCH
         );
 
-        // 7. Non-in-process VirtIO leaf receipts (canonical_bytes == None in pcc_leaf.rs) MUST be
-        //    rejected fail-closed with E_LINKSET_LEAF_CANONICAL_BYTES_MISSING!
+        // 7. R24 P1 #2: Both VirtIO leaves now pin exact canonical proved bytes in `pcc_leaf.rs`
+        //    (119 B `virtio_rx_consume_validate`, 84 B `virtio_rx_recycle_avail`)!
+        //    Forged same-length NOP VirtIO leaf receipts MUST fail closed with
+        //    `E_LINKSET_LEAF_NONCANONICAL_BYTES`, while exact canonical VirtIO leaf receipts pass!
         for virtio_leaf in [
             LeafKernel::VirtioRxConsumeValidate,
             LeafKernel::VirtioRxRecycleAvail,
@@ -7996,10 +7961,10 @@ mod tests {
                 verify_offline_receipt_json(&virtio_json, &virtio_binding, true)
                     .unwrap_err()
                     .code,
-                E_LINKSET_LEAF_CANONICAL_BYTES_MISSING
+                E_LINKSET_LEAF_NONCANONICAL_BYTES
             );
 
-            // Also reject on consumer-trusted external commitment path (still non-in-process)!
+            // Also reject on consumer-trusted external commitment path!
             let mut virtio_node = make_shared_state_diamond().nodes[0].clone();
             virtio_node.impl_id = virtio_binding.impl_id.clone();
             virtio_node.artifact_blake3 = Some(virtio_binding.expected_artifact_blake3.clone());
@@ -8023,8 +7988,22 @@ mod tests {
                 )
                 .unwrap_err()
                 .code,
-                E_LINKSET_LEAF_CANONICAL_BYTES_MISSING
+                E_LINKSET_LEAF_NONCANONICAL_BYTES
             );
+
+            // Authentic canonical VirtIO bytes pass offline verification cleanly!
+            let real_virtio_bytes = hex_to_bytes(canonical_leaf_text_hex(virtio_leaf))
+                .expect("canonical virtio bytes");
+            assert_eq!(real_virtio_bytes.len(), virtio_leaf.expected_len());
+            let real_virtio_receipt =
+                make_canonical_leaf_receipt(virtio_leaf, &real_virtio_bytes);
+            let real_virtio_json =
+                serde_json::to_string(&real_virtio_receipt).expect("real virtio json");
+            let mut real_virtio_binding = virtio_binding.clone();
+            real_virtio_binding.expected_artifact_blake3 =
+                blake3::hash(&real_virtio_bytes).to_hex().to_string();
+            verify_offline_receipt_json(&real_virtio_json, &real_virtio_binding, true)
+                .expect("canonical VirtIO leaf receipt must verify cleanly");
         }
     }
 
@@ -11771,5 +11750,96 @@ mod tests {
         w_ssa_some
             .derive_node_identity(true)
             .expect("ssa: program with explicit non-placeholder ssa_blake3 succeeds");
+
+        // 6. R22 whitespace-trimmed digest residual: `" " + valid_64_hex` MUST fail closed!
+        let padded_ssa = format!(" {}", blake3_domain("noble-test-sw-ssa/v1", b"custom_tx"));
+        let w_ssa_padded = InProcessVerifiedWitness::from_store_world_receipt(&mk_sw(
+            "ssa:custom_tx",
+            Some(padded_ssa),
+        ))
+        .expect("serialize padded ssa receipt");
+        assert_eq!(
+            w_ssa_padded.derive_node_identity(true).unwrap_err().code,
+            E_LINKSET_UNVERIFIED_RECEIPT
+        );
+    }
+
+    #[test]
+    fn r24_p2_1_rejects_sparse_out_of_order_and_duplicate_call_site_ordinals() {
+        let code_a = blake3_domain("noble-r24-p2-1-code/v1", b"callee_a");
+        let ssa_a = blake3_domain("noble-r24-p2-1-ssa/v1", b"callee_a");
+        let code_b = blake3_domain("noble-r24-p2-1-code/v1", b"callee_b");
+        let ssa_b = blake3_domain("noble-r24-p2-1-ssa/v1", b"callee_b");
+        let embedded = vec![
+            VerifiedEmbeddedCallee {
+                fn_name: "callee_a".to_string(),
+                code_blake3: code_a.clone(),
+                text_blake3: blake3_domain("noble-r24-p2-1-text/v1", b"callee_a"),
+                ssa_blake3: ssa_a.clone(),
+                contract_blake3: None,
+                text_offset: Some(64),
+                text_size_bytes: Some(47),
+            },
+            VerifiedEmbeddedCallee {
+                fn_name: "callee_b".to_string(),
+                code_blake3: code_b.clone(),
+                text_blake3: blake3_domain("noble-r24-p2-1-text/v1", b"callee_b"),
+                ssa_blake3: ssa_b.clone(),
+                contract_blake3: None,
+                text_offset: Some(128),
+                text_size_bytes: Some(134),
+            },
+        ];
+
+        let mk_site = |site_id: &str, callee_index: usize| {
+            let (fn_name, code_h, ssa_h) = if callee_index == 0 {
+                ("callee_a", &code_a, &ssa_a)
+            } else {
+                ("callee_b", &code_b, &ssa_b)
+            };
+            VerifiedCallSiteInfo {
+                site_id: site_id.to_string(),
+                callee_index,
+                callee_fn: fn_name.to_string(),
+                callee_code_blake3: code_h.clone(),
+                callee_ssa_blake3: ssa_h.clone(),
+                callee_contract_blake3: None,
+            }
+        };
+
+        // Sequential `site_0`, `site_1` passes cleanly!
+        let ok = validate_receipt_call_sites(
+            "linked PCC receipt",
+            "caller",
+            &[mk_site("site_0", 0), mk_site("site_1", 1)],
+            &embedded,
+            true,
+        )
+        .expect("exact sequential site_0, site_1 must pass");
+        assert_eq!(ok.len(), 2);
+
+        // Sparse (`site_0`, `site_2`), out-of-order (`site_1`, `site_0`), duplicate (`site_0`, `site_0`),
+        // and non-canonical (`site_00`, `site_1`) MUST ALL fail closed with `E_LINKSET_INVALID_CALL_SITE_ORDINAL`!
+        let bad_cases = [
+            ("sparse", vec![mk_site("site_0", 0), mk_site("site_2", 1)]),
+            ("out_of_order", vec![mk_site("site_1", 1), mk_site("site_0", 0)]),
+            ("duplicate", vec![mk_site("site_0", 0), mk_site("site_0", 1)]),
+            ("leading_zero", vec![mk_site("site_00", 0), mk_site("site_1", 1)]),
+            ("offset_start", vec![mk_site("site_1", 0), mk_site("site_2", 1)]),
+        ];
+        for (label, sites) in bad_cases {
+            let err = validate_receipt_call_sites(
+                "linked PCC receipt",
+                "caller",
+                &sites,
+                &embedded,
+                true,
+            )
+            .expect_err("non-sequential call site ordinal must fail closed");
+            assert_eq!(
+                err.code, E_LINKSET_INVALID_CALL_SITE_ORDINAL,
+                "expected E_LINKSET_INVALID_CALL_SITE_ORDINAL for case `{label}`"
+            );
+        }
     }
 }

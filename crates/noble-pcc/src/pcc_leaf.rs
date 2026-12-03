@@ -43,6 +43,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
+use noble_ssa::nssa_call_ir::{
+    BYTES_EQ_TEXT_HEX, FNV1A_TEXT_HEX, RESP_INDEX_LF_TEXT_HEX, RFC1071_CKSUM_TEXT_HEX,
+};
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
 use crate::pcc_elf::{
@@ -57,6 +60,20 @@ use crate::pcc_report::{parse_elf64_loader_view, ExecSegmentRange};
 
 /// Schema tag for `verify-leaf-pcc` verification receipts.
 pub const PCC_LEAF_RECEIPT_SCHEMA: &str = "noble-pcc-leaf-verify/v1";
+
+/// Extraction mode recorded when `verify-leaf-pcc` extracts bytes via static PVH `--vaddr`.
+pub const LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR: &str = "static_pvh_vaddr";
+
+/// Extraction mode recorded when `verify-leaf-pcc` extracts bytes via dynamic `--symbol`.
+pub const LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL: &str = "dynamic_symbol";
+
+/// Canonical proved 119-byte standalone PIC x86_64 machine code for `virtio_rx_consume_validate`
+/// (`X86_64VirtioDmaSem.virtioRxConsumeValidateBytes`).
+pub const VIRTIO_RX_CONSUME_VALIDATE_TEXT_HEX: &str = "0fb74702440fb7024439c0744f0faee84589c14181e1ff000000468b54cf04468b5ccf084181fa000100007332420fb6041683f80175304939cb7f3342c604160041ffc04181e0ffff00004c89024c8952084c895a10b801000000c331c0c348c7c0ffffffffc348c7c0feffffffc348c7c0fdffffffc3";
+
+/// Canonical proved 84-byte standalone PIC x86_64 machine code for `virtio_rx_recycle_avail`
+/// (`X86_64VirtioDmaSem.virtioRxRecycleAvailBytes`).
+pub const VIRTIO_RX_RECYCLE_AVAIL_TEXT_HEX: &str = "4881f900010000733b0fb6040e85c0753bc6040e01440fb7024589c14181e1ff0000006642894c4f040faef841ffc04181e0ffff000066448947024c8902b801000000c348c7c0ffffffffc348c7c0feffffffc3";
 
 /// Domain tag for hashing a leaf's full topological Lean source closure (`semantics_blake3`).
 pub const PCC_LEAF_SEMANTICS_DOMAIN: &str = "noble-pcc-leaf-semantics/v1";
@@ -307,6 +324,20 @@ impl LeafKernel {
     }
 }
 
+/// Single-source-of-truth canonical proved machine-code hex bytes for ALL 6 HW-56 leaf kernels.
+///
+/// Exhaustive match over `LeafKernel` so adding any new leaf variant forces explicit handling.
+pub const fn canonical_leaf_text_hex(leaf: LeafKernel) -> &'static str {
+    match leaf {
+        LeafKernel::Fnv1aHashU8 => FNV1A_TEXT_HEX,
+        LeafKernel::BytesEqAvx512 => BYTES_EQ_TEXT_HEX,
+        LeafKernel::Rfc1071CksumU8 => RFC1071_CKSUM_TEXT_HEX,
+        LeafKernel::RespIndexLfAvx512 => RESP_INDEX_LF_TEXT_HEX,
+        LeafKernel::VirtioRxConsumeValidate => VIRTIO_RX_CONSUME_VALIDATE_TEXT_HEX,
+        LeafKernel::VirtioRxRecycleAvail => VIRTIO_RX_RECYCLE_AVAIL_TEXT_HEX,
+    }
+}
+
 /// Returns `true` iff `leaf_name` is a known HW-56 proved leaf AND `semantics_blake3`
 /// matches its compiled-in full transitive closure BLAKE3 pin.
 pub fn is_pinned_leaf_semantics(leaf_name: &str, semantics_blake3: &str) -> bool {
@@ -370,6 +401,10 @@ pub struct VerifyLeafPccReceipt {
     pub fn_name: String,
     pub elf_path: String,
     pub elf_blake3: String,
+    /// Producer ELF extraction mode used by `verify-leaf-pcc`: `"static_pvh_vaddr"` (`--vaddr`)
+    /// or `"dynamic_symbol"` (`--symbol`). Re-applied fail-closed during coverage ingestion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction_mode: Option<String>,
     pub vaddr_start: u64,
     pub vaddr_end: u64,
     pub text_size_bytes: usize,
@@ -2654,6 +2689,11 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         None
     };
 
+    let extraction_mode = Some(match &args.target {
+        LeafElfTarget::Vaddr(_) => LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR.to_string(),
+        LeafElfTarget::Symbol(_) => LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL.to_string(),
+    });
+
     let receipt = VerifyLeafPccReceipt {
         schema: PCC_LEAF_RECEIPT_SCHEMA.to_string(),
         status: "verified".to_string(),
@@ -2663,6 +2703,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         fn_name,
         elf_path: args.elf_path.display().to_string(),
         elf_blake3,
+        extraction_mode,
         vaddr_start,
         vaddr_end,
         text_size_bytes: extracted_bytes.len(),
@@ -2760,6 +2801,43 @@ mod tests {
             "unknown_leaf",
             PINNED_LEAF_CLOSURE_FNV1A_HASH_U8
         ));
+    }
+
+    #[test]
+    fn all_six_canonical_leaf_text_hex_have_exact_expected_lengths() {
+        for &leaf in LeafKernel::ALL {
+            let hex = canonical_leaf_text_hex(leaf);
+            let decoded = noble_ssa::nssa_call_ir::hex_to_bytes(hex)
+                .expect("canonical leaf text hex must decode cleanly");
+            assert_eq!(
+                decoded.len(),
+                leaf.expected_len(),
+                "canonical_leaf_text_hex length mismatch for `{}`",
+                leaf.canonical_name()
+            );
+            assert!(
+                hex.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "canonical_leaf_text_hex for `{}` must be lowercase hex",
+                leaf.canonical_name()
+            );
+        }
+        assert_eq!(
+            noble_ssa::nssa_call_ir::hex_to_bytes(canonical_leaf_text_hex(
+                LeafKernel::VirtioRxConsumeValidate
+            ))
+            .unwrap()
+            .len(),
+            119
+        );
+        assert_eq!(
+            noble_ssa::nssa_call_ir::hex_to_bytes(canonical_leaf_text_hex(
+                LeafKernel::VirtioRxRecycleAvail
+            ))
+            .unwrap()
+            .len(),
+            84
+        );
     }
 
     #[test]

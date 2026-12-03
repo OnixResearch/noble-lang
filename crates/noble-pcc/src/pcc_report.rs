@@ -33,20 +33,19 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
-use noble_ssa::nssa_call_ir::{
-    hex_to_bytes, BYTES_EQ_TEXT_HEX, FNV1A_TEXT_HEX, RESP_INDEX_LF_TEXT_HEX, RFC1071_CKSUM_TEXT_HEX,
-};
+use noble_ssa::nssa_call_ir::hex_to_bytes;
 use noble_ssa::pcc_ssa::{hash_pcc_text_bytes, PccElfError};
 
 use crate::pcc_elf::{
     extract_elf_symbol_text_with_max_bytes, VerifyElfPccReceipt, MAX_PCC_LINKED_TEXT_BYTES,
-    PCC_PROOF_SCHEMA, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
-    PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
+    MAX_PCC_TEXT_BYTES, PCC_PROOF_SCHEMA, PINNED_LEANCHECKER_PARANOID_435_SHA256,
+    PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
 };
 use crate::pcc_leaf::{
-    compute_leaf_ssa_blake3, compute_leaf_stmt_blake3, enforce_static_pvh_vaddr_policy,
-    is_pinned_leaf_semantics, render_leaf_verification_lean, LeafKernel, VerifyLeafPccReceipt,
-    PCC_LEAF_RECEIPT_SCHEMA,
+    canonical_leaf_text_hex, compute_leaf_ssa_blake3, compute_leaf_stmt_blake3,
+    enforce_static_pvh_vaddr_policy, is_pinned_leaf_semantics, render_leaf_verification_lean,
+    LeafKernel, VerifyLeafPccReceipt, LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL,
+    LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR, PCC_LEAF_RECEIPT_SCHEMA,
 };
 use crate::pcc_linked::{
     VerifyLinkedPccReceipt, PCC_LINKED_RECEIPT_SCHEMA, PINNED_CALL_LINK_SEMANTICS_BLAKE3,
@@ -71,6 +70,11 @@ pub const REQUIRED_NANODA_STACK_BYTES: u64 = 8_388_608;
 /// Shares the single compile-time `const` with `pcc_elf::MAX_PCC_LINKED_TEXT_BYTES` and
 /// `verify-store-world-pcc --vaddr`.
 pub const MAX_STATIC_STORE_WORLD_BYTES: usize = MAX_PCC_LINKED_TEXT_BYTES;
+
+/// Hard upper bound (64 MiB) on cumulative `PT_LOAD` mapped file bytes hashed by
+/// `parse_elf64_loader_view` (further capped at `2 * elf_bytes.len()` to defeat aliased-segment
+/// amplification fail-closed with `E_PCC_ELF_HASH_BUDGET_EXCEEDED`).
+pub const MAX_ELF_LOADER_HASH_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Realistic minimum compiled x86_64 code size for canonical built-in `wire_echo_be`
 /// (real `noble-lower` emission is 366 B; rejects impossible stub/synthetic fixtures such as
@@ -157,8 +161,14 @@ pub struct VerifiedFunctionRecord {
     pub contract_hash: String,
     pub stack_bound: Option<u64>,
     /// Unconditional static step upper bound (valid for ALL admissible inputs; `None` whenever a
-    /// proof is bounded to specific lengths or has only a symbolic/unbounded step bound).
+    /// proof is bounded to specific lengths, has non-empty linked callees, or has only a
+    /// symbolic/unbounded step bound).
     pub step_bound: Option<u64>,
+    /// Caller-only static step upper bound for linked callers (`VerifyLinkedPccReceipt` with
+    /// non-empty `callees`). Always paired with `step_bound: None` so consumers reading
+    /// `step_bound` never mistake caller-only steps for a whole-call step bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_step_bound: Option<u64>,
     /// Bounded-length step upper bound valid ONLY for the lengths listed in `proof_scope`
     /// (`ProofScope::Bounded { lengths }`). Always paired with `step_bound: None` so consumers
     /// reading `step_bound` can NEVER mistake a bounded-length claim for an unconditional bound.
@@ -464,11 +474,33 @@ pub fn parse_elf64_loader_view(bytes: &[u8]) -> Result<LoaderViewElf, PccElfErro
     let mut load_vaddr_ranges: Vec<(usize, u64, u64)> = Vec::new();
     let mut exec_segments: Vec<ExecSegmentRange> = Vec::new();
     let mut load_count = 0usize;
+    let mut total_mapped_filesz = 0u64;
+    let max_hash_budget = (bytes.len() as u64)
+        .saturating_mul(2)
+        .min(MAX_ELF_LOADER_HASH_BYTES);
 
     for (idx, ph) in phdrs.iter().enumerate() {
         match ph.p_type {
             PT_LOAD => {
                 load_count += 1;
+                total_mapped_filesz =
+                    total_mapped_filesz.checked_add(ph.p_filesz).ok_or_else(|| {
+                        PccElfError::new(
+                            "E_PCC_ELF_HASH_BUDGET_EXCEEDED",
+                            format!(
+                                "PT_LOAD segment {idx} cumulative p_filesz overflowed u64 hash budget"
+                            ),
+                        )
+                    })?;
+                if total_mapped_filesz > max_hash_budget {
+                    return Err(PccElfError::new(
+                        "E_PCC_ELF_HASH_BUDGET_EXCEEDED",
+                        format!(
+                            "cumulative PT_LOAD p_filesz ({total_mapped_filesz} B) exceeds loader hash budget ({max_hash_budget} B; file_size={} B, max={MAX_ELF_LOADER_HASH_BYTES} B)",
+                            bytes.len()
+                        ),
+                    ));
+                }
                 if (ph.p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
                     return Err(PccElfError::new(
                         "E_PCC_WX_SEGMENT",
@@ -576,48 +608,54 @@ pub fn parse_elf64_loader_view(bytes: &[u8]) -> Result<LoaderViewElf, PccElfErro
         })?;
     }
 
-    // Compute canonical `image_id` = BLAKE3 over:
+    // Compute canonical `image_id` = domain-separated streaming BLAKE3 over:
     //   1. Consumed ELF64 header fields (excluding e_shoff/e_shentsize/e_shnum/e_shstrndx)
     //   2. PT_LOAD & PT_NOTE program header entries
     //   3. PT_LOAD file bytes
+    // Streamed directly into `blake3::Hasher` with ZERO concatenated `Vec<u8>` allocation
+    // (R24 P1 #4), producing bit-for-bit identical digests to `blake3_domain(PCC_IMAGE_ID_DOMAIN, ...)`.
     // Appending a non-alloc trailer or mutating section headers does NOT change `image_id`!
-    let mut hash_buf = Vec::new();
-    hash_buf.extend_from_slice(&bytes[0..16]); // e_ident
-    hash_buf.extend_from_slice(&e_type.to_le_bytes());
-    hash_buf.extend_from_slice(&e_machine.to_le_bytes());
-    hash_buf.extend_from_slice(&e_version.to_le_bytes());
-    hash_buf.extend_from_slice(&e_entry.to_le_bytes());
-    hash_buf.extend_from_slice(&e_flags.to_le_bytes());
-    hash_buf.extend_from_slice(&e_ehsize.to_le_bytes());
-    hash_buf.extend_from_slice(&e_phentsize.to_le_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(PCC_IMAGE_ID_DOMAIN.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&bytes[0..16]); // e_ident
+    hasher.update(&e_type.to_le_bytes());
+    hasher.update(&e_machine.to_le_bytes());
+    hasher.update(&e_version.to_le_bytes());
+    hasher.update(&e_entry.to_le_bytes());
+    hasher.update(&e_flags.to_le_bytes());
+    hasher.update(&e_ehsize.to_le_bytes());
+    hasher.update(&e_phentsize.to_le_bytes());
 
-    let load_and_note: Vec<&RawPhdr> = phdrs
+    let load_and_note_count = phdrs
         .iter()
         .filter(|ph| matches!(ph.p_type, PT_LOAD | PT_NOTE))
-        .collect();
-    hash_buf.extend_from_slice(&(load_and_note.len() as u64).to_le_bytes());
-    for ph in &load_and_note {
-        hash_buf.extend_from_slice(&ph.p_type.to_le_bytes());
-        hash_buf.extend_from_slice(&ph.p_flags.to_le_bytes());
-        hash_buf.extend_from_slice(&ph.p_offset.to_le_bytes());
-        hash_buf.extend_from_slice(&ph.p_vaddr.to_le_bytes());
-        hash_buf.extend_from_slice(&ph.p_paddr.to_le_bytes());
-        hash_buf.extend_from_slice(&ph.p_filesz.to_le_bytes());
-        hash_buf.extend_from_slice(&ph.p_memsz.to_le_bytes());
-        hash_buf.extend_from_slice(&ph.p_align.to_le_bytes());
+        .count() as u64;
+    hasher.update(&load_and_note_count.to_le_bytes());
+    for ph in phdrs
+        .iter()
+        .filter(|ph| matches!(ph.p_type, PT_LOAD | PT_NOTE))
+    {
+        hasher.update(&ph.p_type.to_le_bytes());
+        hasher.update(&ph.p_flags.to_le_bytes());
+        hasher.update(&ph.p_offset.to_le_bytes());
+        hasher.update(&ph.p_vaddr.to_le_bytes());
+        hasher.update(&ph.p_paddr.to_le_bytes());
+        hasher.update(&ph.p_filesz.to_le_bytes());
+        hasher.update(&ph.p_memsz.to_le_bytes());
+        hasher.update(&ph.p_align.to_le_bytes());
     }
 
-    let load_phdrs: Vec<&RawPhdr> = phdrs.iter().filter(|ph| ph.p_type == PT_LOAD).collect();
-    hash_buf.extend_from_slice(&(load_phdrs.len() as u64).to_le_bytes());
-    for ph in &load_phdrs {
+    hasher.update(&(load_count as u64).to_le_bytes());
+    for ph in phdrs.iter().filter(|ph| ph.p_type == PT_LOAD) {
         let off = ph.p_offset as usize;
         let end = off + (ph.p_filesz as usize);
-        hash_buf.extend_from_slice(&ph.p_vaddr.to_le_bytes());
-        hash_buf.extend_from_slice(&ph.p_filesz.to_le_bytes());
-        hash_buf.extend_from_slice(&bytes[off..end]);
+        hasher.update(&ph.p_vaddr.to_le_bytes());
+        hasher.update(&ph.p_filesz.to_le_bytes());
+        hasher.update(&bytes[off..end]);
     }
 
-    let image_id = blake3_domain(PCC_IMAGE_ID_DOMAIN, &hash_buf);
+    let image_id = hasher.finalize().to_hex().to_string();
 
     Ok(LoaderViewElf {
         image_id,
@@ -832,21 +870,24 @@ fn locate_unique_bytes_in_exec_segments(
     }
 }
 
-/// Validate that a cryptographic digest string is a genuine 64-hex digest and NOT an empty,
-/// malformed, or forged placeholder string (`"0000..."`, `"bbbb..."`, `"abab..."`, `"deadbeef..."`).
+/// Validate that a cryptographic digest string is an exact 64-lowercase-hex digest with NO
+/// leading/trailing whitespace and NOT an empty, malformed, or forged placeholder string
+/// (`"0000..."`, `"bbbb..."`, `"abab..."`, `"deadbeef..."`).
 pub fn validate_non_placeholder_digest(val: &str, field_name: &str) -> Result<(), PccElfError> {
-    let trimmed = val.trim();
-    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if val.len() != 64
+        || !val
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
         return Err(PccElfError::new(
             "E_PCC_PLACEHOLDER_DIGEST",
             format!(
-                "receipt field `{field_name}` must be a valid 64-hex cryptographic digest (got len={})",
-                trimmed.len()
+                "receipt field `{field_name}` must be an exact 64-lowercase-hex cryptographic digest with no whitespace (got len={})",
+                val.len()
             ),
         ));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
+    let bytes = val.as_bytes();
     for period in [1usize, 2, 4, 8] {
         let pat = &bytes[..period];
         if bytes.chunks_exact(period).all(|c| c == pat) {
@@ -854,7 +895,7 @@ pub fn validate_non_placeholder_digest(val: &str, field_name: &str) -> Result<()
                 "E_PCC_PLACEHOLDER_DIGEST",
                 format!(
                     "receipt field `{field_name}` contains a forged/placeholder repeating hex digest `{}`",
-                    &lower[..16]
+                    &val[..16]
                 ),
             ));
         }
@@ -1054,19 +1095,6 @@ impl StoreWorldCoveragePolicy {
     }
 }
 
-/// Look up the canonical proved machine-code hex bytes for fixed built-in HW-56 leaves.
-///
-/// Exhaustive match over `LeafKernel` so adding any new leaf variant forces explicit handling.
-fn canonical_leaf_text_hex(leaf: LeafKernel) -> Option<&'static str> {
-    match leaf {
-        LeafKernel::Fnv1aHashU8 => Some(FNV1A_TEXT_HEX),
-        LeafKernel::BytesEqAvx512 => Some(BYTES_EQ_TEXT_HEX),
-        LeafKernel::Rfc1071CksumU8 => Some(RFC1071_CKSUM_TEXT_HEX),
-        LeafKernel::RespIndexLfAvx512 => Some(RESP_INDEX_LF_TEXT_HEX),
-        LeafKernel::VirtioRxConsumeValidate | LeafKernel::VirtioRxRecycleAvail => None,
-    }
-}
-
 /// Parse and authenticate a `noble-pcc` verification receipt JSON with optional strict
 /// independent-kernel (`nanoda_bin` + `leanchecker-paranoid`) and compiled-in tool/semantics
 /// pin provenance enforcement.
@@ -1224,6 +1252,21 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                 callee_set.insert(c.ssa_blake3.clone());
             }
 
+            // R24 P1 #1 (mirroring `linkset.rs`): `static_step_bound` on `VerifyLinkedPccReceipt`
+            // bounds ONLY the caller's own instructions (NOT callee execution!). Emit it as
+            // unconditional whole-call `step_bound` ONLY when `receipt.inclusive_resource_verified
+            // && receipt.callees.is_empty()`; whenever `!receipt.callees.is_empty()`, emit
+            // `step_bound: None` and `caller_step_bound`.
+            let (step_bound, caller_step_bound) = if receipt.inclusive_resource_verified {
+                if receipt.callees.is_empty() {
+                    (receipt.static_step_bound, None)
+                } else {
+                    (None, receipt.static_step_bound)
+                }
+            } else {
+                (None, None)
+            };
+
             Ok(VerifiedFunctionRecord {
                 fn_name: receipt.fn_name,
                 vaddr_start: range.vaddr_start,
@@ -1236,7 +1279,8 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                     &receipt.semantics_blake3,
                 ),
                 stack_bound: Some(receipt.static_stack_bound_bytes as u64),
-                step_bound: receipt.static_step_bound,
+                step_bound,
+                caller_step_bound,
                 bounded_step_bound: None,
                 proof_scope: None,
                 callee_hashes: callee_set.into_iter().collect(),
@@ -1583,6 +1627,7 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                 ),
                 stack_bound: Some(receipt.static_stack_bound_bytes as u64),
                 step_bound: None,
+                caller_step_bound: None,
                 bounded_step_bound: None,
                 proof_scope: None,
                 callee_hashes: callee_set.into_iter().collect(),
@@ -1702,6 +1747,7 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                 // `X86_64MemSem.lean` allows functions that push/pop callee-saved registers.
                 stack_bound: None,
                 step_bound,
+                caller_step_bound: None,
                 bounded_step_bound,
                 proof_scope: Some(receipt.proof_scope),
                 callee_hashes: Vec::new(),
@@ -1804,23 +1850,33 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                     ),
                 ));
             }
-            if let Some(canonical_hex) = canonical_leaf_text_hex(leaf) {
-                let canonical_bytes = hex_to_bytes(canonical_hex).map_err(|e| {
-                    PccElfError::new(
-                        "E_PCC_LEAF_NONCANONICAL_BYTES",
-                        format!("internal canonical leaf hex decode error: {e}"),
-                    )
-                })?;
-                if expected_bytes != canonical_bytes {
-                    return Err(PccElfError::new(
-                        "E_PCC_LEAF_NONCANONICAL_BYTES",
-                        format!(
-                            "leaf PCC receipt `{}` machine-code bytes disagree with canonical proved `{}` bytes",
-                            receipt.fn_name,
-                            leaf.canonical_name()
-                        ),
-                    ));
-                }
+            let canonical_bytes = hex_to_bytes(canonical_leaf_text_hex(leaf)).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_LEAF_NONCANONICAL_BYTES",
+                    format!("internal canonical leaf hex decode error: {e}"),
+                )
+            })?;
+            if expected_bytes != canonical_bytes {
+                return Err(PccElfError::new(
+                    "E_PCC_LEAF_NONCANONICAL_BYTES",
+                    format!(
+                        "leaf PCC receipt `{}` machine-code bytes disagree with canonical proved `{}` bytes",
+                        receipt.fn_name,
+                        leaf.canonical_name()
+                    ),
+                ));
+            }
+            if receipt.static_stack_bound_bytes != leaf.static_stack_bound_bytes() {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "leaf PCC receipt `{}` static_stack_bound_bytes ({}) disagrees with canonical `{}` bound ({})",
+                        receipt.fn_name,
+                        receipt.static_stack_bound_bytes,
+                        leaf.canonical_name(),
+                        leaf.static_stack_bound_bytes()
+                    ),
+                ));
             }
             let expected_ssa = compute_leaf_ssa_blake3(leaf, &receipt.semantics_blake3);
             if receipt.ssa_blake3 != expected_ssa {
@@ -1855,6 +1911,110 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                     ),
                 ));
             }
+
+            // R24 P1 #3: Re-apply the producer ELF placement policy (`static_pvh_vaddr` vs
+            // `dynamic_symbol`) so `p_paddr != p_vaddr` or dynamic-symbol mismatches can NEVER
+            // bypass coverage reporting.
+            let reverify_leaf_dynamic_symbol = |fn_name: &str| -> Result<(), PccElfError> {
+                let extracted = extract_elf_symbol_text_with_max_bytes(
+                    elf_bytes,
+                    fn_name,
+                    MAX_PCC_TEXT_BYTES,
+                )
+                .map_err(|e| {
+                    PccElfError::new(
+                        "E_PCC_REPORT_SYMBOL_MISMATCH",
+                        format!(
+                            "leaf DynamicSymbol loader-view extraction failed for `{fn_name}`: {} ({})",
+                            e.code, e.message
+                        ),
+                    )
+                })?;
+                let extracted_end = extracted.vaddr.checked_add(extracted.bytes.len() as u64);
+                if extracted.vaddr != receipt.vaddr_start
+                    || extracted_end != Some(receipt.vaddr_end)
+                    || extracted.bytes.len() != expected_bytes.len()
+                    || extracted.bytes.as_slice() != expected_bytes.as_slice()
+                {
+                    return Err(PccElfError::new(
+                        "E_PCC_REPORT_SYMBOL_MISMATCH",
+                        format!(
+                            "leaf DynamicSymbol `{fn_name}` loader-view slice [0x{:x}, {:?}) ({} B) disagrees with receipt [0x{:x}, 0x{:x}) ({} B)",
+                            extracted.vaddr,
+                            extracted_end,
+                            extracted.bytes.len(),
+                            receipt.vaddr_start,
+                            receipt.vaddr_end,
+                            expected_bytes.len()
+                        ),
+                    ));
+                }
+                Ok(())
+            };
+
+            match receipt.extraction_mode.as_deref() {
+                Some(LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR) => {
+                    if sw_policy == StoreWorldCoveragePolicy::RequireDynamicSymbol {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_POLICY_MISMATCH",
+                            format!(
+                                "leaf PCC receipt `{}` reports static_pvh_vaddr under RequireDynamicSymbol policy",
+                                receipt.fn_name
+                            ),
+                        ));
+                    }
+                    enforce_static_pvh_vaddr_policy(elf_bytes)?;
+                }
+                Some(LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL) => {
+                    if sw_policy == StoreWorldCoveragePolicy::RequireStaticPvhVaddr {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_POLICY_MISMATCH",
+                            format!(
+                                "leaf PCC receipt `{}` reports dynamic_symbol under RequireStaticPvhVaddr policy",
+                                receipt.fn_name
+                            ),
+                        ));
+                    }
+                    if enforce_static_pvh_vaddr_policy(elf_bytes).is_ok() {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_SYMBOL_MISMATCH",
+                            format!(
+                                "leaf PCC receipt `{}` claims dynamic_symbol on a static PVH ET_EXEC ELF (static_pvh_vaddr required)",
+                                receipt.fn_name
+                            ),
+                        ));
+                    }
+                    reverify_leaf_dynamic_symbol(&receipt.fn_name)?;
+                }
+                Some(other) => {
+                    return Err(PccElfError::new(
+                        "E_PCC_LEAF_INVALID_EXTRACTION_MODE",
+                        format!(
+                            "leaf PCC receipt `{}` carries unrecognized extraction_mode `{other}` (expected `{LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR}` or `{LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL}`)",
+                            receipt.fn_name
+                        ),
+                    ));
+                }
+                None => {
+                    if require_independent_kernel
+                        || sw_policy != StoreWorldCoveragePolicy::StrictMatchElf
+                    {
+                        return Err(PccElfError::new(
+                            "E_PCC_LEAF_MISSING_EXTRACTION_MODE",
+                            format!(
+                                "leaf PCC receipt `{}` missing required extraction_mode under strict provenance/policy mode",
+                                receipt.fn_name
+                            ),
+                        ));
+                    }
+                    // Even in non-strict mode, NEVER allow `None` to bypass ELF loader policy:
+                    // must satisfy either static PVH vaddr policy or exact dynamic-symbol extraction.
+                    if enforce_static_pvh_vaddr_policy(elf_bytes).is_err() {
+                        reverify_leaf_dynamic_symbol(&receipt.fn_name)?;
+                    }
+                }
+            }
+
             let elf_slice = slice_exec_vaddr_bytes(
                 elf_bytes,
                 &loader_view.exec_segments,
@@ -1882,8 +2042,9 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                     &receipt.stmt_blake3,
                     &receipt.semantics_blake3,
                 ),
-                stack_bound: Some(receipt.static_stack_bound_bytes),
+                stack_bound: Some(leaf.static_stack_bound_bytes()),
                 step_bound: None,
+                caller_step_bound: None,
                 bounded_step_bound: None,
                 proof_scope: None,
                 callee_hashes: Vec::new(),
@@ -1974,6 +2135,7 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                 // functions that push/pop callee-saved registers).
                 stack_bound: None,
                 step_bound: None,
+                caller_step_bound: None,
                 bounded_step_bound: None,
                 proof_scope: None,
                 callee_hashes: Vec::new(),
@@ -2706,6 +2868,7 @@ mod tests {
                 .to_string(),
             stack_bound: Some(16),
             step_bound: Some(42),
+            caller_step_bound: None,
             bounded_step_bound: None,
             proof_scope: None,
             callee_hashes: vec![blake3::hash(b"callee:fnv1a").to_hex().to_string()],
@@ -2755,6 +2918,7 @@ mod tests {
             contract_hash: blake3::hash(b"contract:f:baseline").to_hex().to_string(),
             stack_bound: Some(24),
             step_bound: None,
+            caller_step_bound: None,
             bounded_step_bound: None,
             proof_scope: None,
             callee_hashes: Vec::new(),
@@ -2773,6 +2937,7 @@ mod tests {
             contract_hash: blake3::hash(b"contract:f:regressed").to_hex().to_string(),
             stack_bound: Some(24),
             step_bound: None,
+            caller_step_bound: None,
             bounded_step_bound: None,
             proof_scope: None,
             callee_hashes: Vec::new(),
@@ -2809,6 +2974,7 @@ mod tests {
             contract_hash: blake3::hash(b"contract:f:improved").to_hex().to_string(),
             stack_bound: Some(24),
             step_bound: None,
+            caller_step_bound: None,
             bounded_step_bound: None,
             proof_scope: None,
             callee_hashes: Vec::new(),
@@ -3934,6 +4100,7 @@ mod tests {
             contract_hash: blake3::hash(b"contract:slot0").to_hex().to_string(),
             stack_bound: Some(16),
             step_bound: None,
+            caller_step_bound: None,
             bounded_step_bound: None,
             proof_scope: None,
             callee_hashes: Vec::new(),
@@ -4058,7 +4225,8 @@ mod tests {
             0xC3, // ret
         ];
         exec[32..79].copy_from_slice(&fnv1a_bytes);
-        let elf = make_standard_exec_elf(&exec);
+        let mut elf = make_standard_exec_elf(&exec);
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
         let lv = parse_elf64_loader_view(&elf).expect("loader view");
         let elf_blake3 = blake3::hash(&elf).to_hex().to_string();
         let dom_hash = hash_pcc_text_bytes(&fn_bytes);
@@ -4185,6 +4353,7 @@ mod tests {
                 fn_name: "fnv1a_hash_u8".to_string(),
                 elf_path: "unikernel.elf".to_string(),
                 elf_blake3: elf_blake3.clone(),
+                extraction_mode: Some(LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR.to_string()),
                 vaddr_start: 0x1020,
                 vaddr_end: 0x1020 + 47,
                 text_size_bytes: fnv1a_bytes.len(),
@@ -4430,6 +4599,7 @@ mod tests {
             contract_hash: blake3::hash(b"contract:slot_a").to_hex().to_string(),
             stack_bound: Some(0),
             step_bound: None,
+            caller_step_bound: None,
             bounded_step_bound: None,
             proof_scope: None,
             callee_hashes: Vec::new(),
@@ -4444,6 +4614,7 @@ mod tests {
             contract_hash: blake3::hash(b"contract:slot_b").to_hex().to_string(),
             stack_bound: Some(0),
             step_bound: None,
+            caller_step_bound: None,
             bounded_step_bound: None,
             proof_scope: None,
             callee_hashes: Vec::new(),
@@ -4825,35 +4996,18 @@ mod tests {
 
     #[test]
     fn r23_p1_2_strict_coverage_rejects_same_length_noncanonical_fixed_leaf() {
-        let fixed_leaves = [
-            (
-                LeafKernel::Fnv1aHashU8,
-                crate::pcc_leaf::PINNED_LEAF_CLOSURE_FNV1A_HASH_U8,
-            ),
-            (
-                LeafKernel::BytesEqAvx512,
-                crate::pcc_leaf::PINNED_LEAF_CLOSURE_BYTES_EQ_AVX512,
-            ),
-            (
-                LeafKernel::RespIndexLfAvx512,
-                crate::pcc_leaf::PINNED_LEAF_CLOSURE_RESP_INDEX_LF_AVX512,
-            ),
-            (
-                LeafKernel::Rfc1071CksumU8,
-                crate::pcc_leaf::PINNED_LEAF_CLOSURE_RFC1071_CKSUM_U8,
-            ),
-        ];
-
-        for (leaf, pinned_sem) in fixed_leaves {
-            let canonical_hex = canonical_leaf_text_hex(leaf)
-                .expect("fixed leaf must expose canonical proved bytes");
+        for &leaf in LeafKernel::ALL {
+            let pinned_sem = leaf.pinned_semantics_blake3();
+            let canonical_hex = canonical_leaf_text_hex(leaf);
             let canonical_bytes = hex_to_bytes(canonical_hex).expect("valid canonical hex");
             assert_eq!(canonical_bytes.len(), leaf.expected_len());
 
             // Build a same-length noncanonical payload (e.g. 47 bytes of NOP/RET for fnv1a_hash_u8,
-            // and 1-byte flipped payloads for all fixed leaves) with a 100% internally self-consistent
-            // VerifyLeafPccReceipt (matching length, elf_blake3, text_blake3, ssa_blake3, stmt_blake3
-            // rendered from the noncanonical bytes, pinned semantics/tool hashes, and 8 MiB stack).
+            // and 1-byte flipped payloads for all 6 HW-56 leaves, including BOTH VirtIO leaves:
+            // 119-byte `virtio_rx_consume_validate` and 84-byte `virtio_rx_recycle_avail`) with a
+            // 100% internally self-consistent VerifyLeafPccReceipt (matching length, elf_blake3,
+            // text_blake3, ssa_blake3, stmt_blake3 rendered from the noncanonical bytes, pinned
+            // semantics/tool hashes, and 8 MiB stack).
             let mut noncanonical_bytes = canonical_bytes.clone();
             if leaf == LeafKernel::Fnv1aHashU8 {
                 noncanonical_bytes.fill(0x90);
@@ -4867,7 +5021,8 @@ mod tests {
             let offset = 0x20usize;
             let mut exec = vec![0x90u8; offset + noncanonical_bytes.len() + 32];
             exec[offset..offset + noncanonical_bytes.len()].copy_from_slice(&noncanonical_bytes);
-            let elf = make_standard_exec_elf(&exec);
+            let mut elf = make_standard_exec_elf(&exec);
+            elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
             let lv = parse_elf64_loader_view(&elf).expect("loader view");
             let elf_blake3 = blake3::hash(&elf).to_hex().to_string();
 
@@ -4886,6 +5041,7 @@ mod tests {
                 fn_name: leaf.canonical_name().to_string(),
                 elf_path: "unikernel.elf".to_string(),
                 elf_blake3,
+                extraction_mode: Some(LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR.to_string()),
                 vaddr_start,
                 vaddr_end,
                 text_size_bytes: noncanonical_bytes.len(),
@@ -4934,6 +5090,457 @@ mod tests {
                     leaf.canonical_name()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn r24_p1_1_coverage_report_does_not_publish_caller_only_steps_as_unconditional_step_bound() {
+        let mut exec = vec![0x90u8; 96];
+        let fn_bytes = [0x48u8, 0x89, 0xf8, 0xc3, 0x90, 0x90, 0x90, 0x90];
+        exec[16..24].copy_from_slice(&fn_bytes);
+        let elf = make_standard_exec_elf(&exec);
+        let lv = parse_elf64_loader_view(&elf).expect("loader view");
+        let raw_hash = blake3::hash(&fn_bytes).to_hex().to_string();
+        let dom_hash = hash_pcc_text_bytes(&fn_bytes);
+
+        let mk_linked = |callees: Vec<crate::pcc_linked::VerifiedLinkedCalleeInfo>,
+                         inclusive_resource_verified: bool| VerifyLinkedPccReceipt {
+            schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35-only".to_string(),
+            fn_name: "linked_caller".to_string(),
+            depth: 2,
+            ssa_blake3: blake3::hash(b"r24_p1_1:ssa").to_hex().to_string(),
+            stmt_blake3: blake3::hash(b"r24_p1_1:stmt").to_hex().to_string(),
+            semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
+            caller_len: 8,
+            linked_text_len: 8,
+            frame_bytes: 16,
+            static_stack_bound_bytes: 24,
+            linked_text_blake3: dom_hash.clone(),
+            raw_linked_text_blake3: raw_hash.clone(),
+            verified_linked_text_hex: bytes_to_hex(&fn_bytes),
+            vaddr_start: Some(0x1010),
+            vaddr_end: Some(0x1018),
+            static_step_bound: Some(37),
+            callees,
+            call_sites: Vec::new(),
+            transitive_isa_required: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 10,
+            axioms: vec!["propext".to_string()],
+            inclusive_resource_verified,
+            entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: None,
+            registered_in_store: false,
+            registered_lean_module: None,
+            store_index_blake3: None,
+        };
+
+        // 1. Linked caller with non-empty callees: MUST NOT emit unconditional `step_bound`;
+        //    emits `step_bound == None` and `caller_step_bound == Some(37)`.
+        let callee = crate::pcc_linked::VerifiedLinkedCalleeInfo {
+            callee_idx: 0,
+            name: "fnv1a_hash_u8".to_string(),
+            depth: 1,
+            ssa_blake3: blake3::hash(b"callee:fnv1a:ssa").to_hex().to_string(),
+            raw_text_blake3: blake3::hash(b"callee:fnv1a:raw").to_hex().to_string(),
+            text_blake3: blake3::hash(b"callee:fnv1a:text").to_hex().to_string(),
+            target_offset: 8,
+            byte_len: 47,
+            arity: 2,
+            static_stack_bytes: 0,
+            contract_blake3: None,
+            contract_max_stack_bytes: None,
+            selected_impl_ssa_blake3: None,
+            selected_impl_text_blake3: None,
+            isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
+        };
+        let caller_rec = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_linked(vec![callee.clone()], true)).unwrap(),
+        )
+        .expect("linked caller with callees must ingest cleanly");
+        assert_eq!(
+            caller_rec.step_bound, None,
+            "linked caller with non-empty callees must NEVER publish caller-only steps as unconditional step_bound"
+        );
+        assert_eq!(caller_rec.caller_step_bound, Some(37));
+
+        // 2. Zero-callee linked function with `inclusive_resource_verified == true`:
+        //    caller steps == whole-call steps -> `step_bound == Some(37)`, `caller_step_bound == None`.
+        let leaf_linked_rec = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_linked(Vec::new(), true)).unwrap(),
+        )
+        .expect("zero-callee linked function must ingest cleanly");
+        assert_eq!(leaf_linked_rec.step_bound, Some(37));
+        assert_eq!(leaf_linked_rec.caller_step_bound, None);
+
+        // 3. When `inclusive_resource_verified == false`, neither step_bound nor caller_step_bound is published.
+        let unverified_res_rec = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_linked(vec![callee], false)).unwrap(),
+        )
+        .expect("linked function without inclusive_resource_verified must ingest cleanly");
+        assert_eq!(unverified_res_rec.step_bound, None);
+        assert_eq!(unverified_res_rec.caller_step_bound, None);
+    }
+
+    #[test]
+    fn r24_p1_3_leaf_coverage_reapplies_static_pvh_and_dynamic_symbol_extraction_policies() {
+        let leaf = LeafKernel::VirtioRxConsumeValidate;
+        let canonical_bytes =
+            hex_to_bytes(canonical_leaf_text_hex(leaf)).expect("valid 119-byte virtio leaf");
+        assert_eq!(canonical_bytes.len(), 119);
+        let pinned_sem = leaf.pinned_semantics_blake3();
+        let expected_ssa = compute_leaf_ssa_blake3(leaf, pinned_sem);
+        let expected_stmt =
+            compute_leaf_stmt_blake3(&render_leaf_verification_lean(leaf, &canonical_bytes));
+
+        let mk_receipt = |elf_bytes: &[u8],
+                          vaddr_start: u64,
+                          extraction_mode: Option<&str>| VerifyLeafPccReceipt {
+            schema: PCC_LEAF_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            leaf_name: leaf.canonical_name().to_string(),
+            fn_name: leaf.canonical_name().to_string(),
+            elf_path: "test.elf".to_string(),
+            elf_blake3: blake3::hash(elf_bytes).to_hex().to_string(),
+            extraction_mode: extraction_mode.map(str::to_string),
+            vaddr_start,
+            vaddr_end: vaddr_start + canonical_bytes.len() as u64,
+            text_size_bytes: canonical_bytes.len(),
+            text_bytes_hex: bytes_to_hex(&canonical_bytes),
+            text_blake3: hash_pcc_text_bytes(&canonical_bytes),
+            ssa_blake3: expected_ssa.clone(),
+            stmt_blake3: expected_stmt.clone(),
+            semantics_blake3: pinned_sem.to_string(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 42,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            static_stack_bound_bytes: 0,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: Some(crate::pcc_leaf::LeafIndependentKernelReport {
+                nanoda_passed: true,
+                nanoda_ms: 88,
+                nanoda_declarations_checked: 1500,
+                nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: 95,
+                leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                leanexport_ms: 12,
+                exported_bytes: 40960,
+                export_blake3: blake3::hash(b"r24_p1_3:export").to_hex().to_string(),
+                export_format_version: "3.1.0".to_string(),
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+            }),
+        };
+
+        // (a) Valid static PVH ET_EXEC ELF with `p_paddr == p_vaddr` PASSES; mutating `p_paddr != p_vaddr`
+        //     FAILS CLOSED with `E_PCC_LEAF_PADDR_VADDR_MISMATCH`!
+        let offset = 0x20usize;
+        let mut exec = vec![0x90u8; offset + canonical_bytes.len() + 32];
+        exec[offset..offset + canonical_bytes.len()].copy_from_slice(&canonical_bytes);
+        let mut pvh_elf = make_standard_exec_elf(&exec);
+        pvh_elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let pvh_lv = parse_elf64_loader_view(&pvh_elf).expect("loader view for valid PVH ELF");
+        let vaddr = 0x1000u64 + offset as u64;
+
+        let ok_pvh = extract_verified_record_from_receipt_json_with_options(
+            &pvh_elf,
+            &pvh_lv,
+            &serde_json::to_string(&mk_receipt(
+                &pvh_elf,
+                vaddr,
+                Some(LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR),
+            ))
+            .unwrap(),
+            true,
+        )
+        .expect("authentic static_pvh_vaddr VirtIO leaf receipt must pass");
+        assert!(ok_pvh.independent_kernel_verified);
+        assert_eq!(ok_pvh.stack_bound, Some(0));
+
+        // Corrupt PHDR[0].p_paddr (offset 64 + 24 = 88) so p_paddr != p_vaddr!
+        let mut bad_paddr_elf = pvh_elf.clone();
+        bad_paddr_elf[88..96].copy_from_slice(&0x9999_0000u64.to_le_bytes());
+        let bad_paddr_lv =
+            parse_elf64_loader_view(&bad_paddr_elf).expect("generic loader view allows bad paddr");
+        let err_paddr = extract_verified_record_from_receipt_json_with_options(
+            &bad_paddr_elf,
+            &bad_paddr_lv,
+            &serde_json::to_string(&mk_receipt(
+                &bad_paddr_elf,
+                vaddr,
+                Some(LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR),
+            ))
+            .unwrap(),
+            true,
+        )
+        .expect_err("static_pvh_vaddr leaf receipt on p_paddr != p_vaddr ELF must fail closed");
+        assert_eq!(err_paddr.code, "E_PCC_LEAF_PADDR_VADDR_MISMATCH");
+
+        // (b) `dynamic_symbol` leaf receipt PASSES on valid dynamic symbol ELF, and FAILS CLOSED
+        //     when the symbol disagrees or when applied to a static PVH ELF!
+        let (dyn_elf, sym_vaddr) =
+            build_valid_dynamic_symbol_elf(leaf.canonical_name(), &canonical_bytes);
+        let dyn_lv = parse_elf64_loader_view(&dyn_elf).expect("loader view for valid dyn ELF");
+        let ok_dyn = extract_verified_record_from_receipt_json_with_options(
+            &dyn_elf,
+            &dyn_lv,
+            &serde_json::to_string(&mk_receipt(
+                &dyn_elf,
+                sym_vaddr,
+                Some(LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL),
+            ))
+            .unwrap(),
+            true,
+        )
+        .expect("authentic dynamic_symbol leaf receipt must pass");
+        assert!(ok_dyn.independent_kernel_verified);
+
+        let mut wrong_sym = mk_receipt(
+            &dyn_elf,
+            sym_vaddr,
+            Some(LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL),
+        );
+        wrong_sym.fn_name = "nonexistent_symbol".to_string();
+        let err_wrong_sym = extract_verified_record_from_receipt_json_with_options(
+            &dyn_elf,
+            &dyn_lv,
+            &serde_json::to_string(&wrong_sym).unwrap(),
+            true,
+        )
+        .expect_err("dynamic_symbol leaf receipt with mismatched symbol name must fail closed");
+        assert_eq!(err_wrong_sym.code, "E_PCC_REPORT_SYMBOL_MISMATCH");
+
+        let err_dyn_on_pvh = extract_verified_record_from_receipt_json_with_options(
+            &pvh_elf,
+            &pvh_lv,
+            &serde_json::to_string(&mk_receipt(
+                &pvh_elf,
+                vaddr,
+                Some(LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL),
+            ))
+            .unwrap(),
+            true,
+        )
+        .expect_err("dynamic_symbol leaf receipt on static PVH ELF must fail closed");
+        assert_eq!(err_dyn_on_pvh.code, "E_PCC_REPORT_SYMBOL_MISMATCH");
+
+        // (c) Missing or unknown `extraction_mode` in strict coverage MUST fail closed!
+        let err_missing = extract_verified_record_from_receipt_json_with_options(
+            &pvh_elf,
+            &pvh_lv,
+            &serde_json::to_string(&mk_receipt(&pvh_elf, vaddr, None)).unwrap(),
+            true,
+        )
+        .expect_err("missing extraction_mode in strict coverage must fail closed");
+        assert_eq!(err_missing.code, "E_PCC_LEAF_MISSING_EXTRACTION_MODE");
+
+        let err_unknown = extract_verified_record_from_receipt_json_with_options(
+            &pvh_elf,
+            &pvh_lv,
+            &serde_json::to_string(&mk_receipt(&pvh_elf, vaddr, Some("forged_mode"))).unwrap(),
+            true,
+        )
+        .expect_err("unknown extraction_mode must fail closed");
+        assert_eq!(err_unknown.code, "E_PCC_LEAF_INVALID_EXTRACTION_MODE");
+
+        // Even in non-strict mode, `extraction_mode: None` MUST NOT bypass p_paddr != p_vaddr!
+        let err_nonstrict_bad_paddr = extract_verified_record_from_receipt_json_with_options(
+            &bad_paddr_elf,
+            &bad_paddr_lv,
+            &serde_json::to_string(&mk_receipt(&bad_paddr_elf, vaddr, None)).unwrap(),
+            false,
+        )
+        .expect_err("non-strict None extraction_mode must still enforce static PVH or dynamic symbol policy");
+        assert_eq!(err_nonstrict_bad_paddr.code, "E_PCC_REPORT_SYMBOL_MISMATCH");
+    }
+
+    #[test]
+    fn r24_p1_4_streaming_image_id_matches_reference_and_rejects_aliased_pt_load_amplification() {
+        // (a) Verify streaming `blake3::Hasher` in `parse_elf64_loader_view` produces the EXACT
+        //     bit-for-bit identical `image_id` as the reference `Vec<u8>` concatenation +
+        //     `blake3_domain(PCC_IMAGE_ID_DOMAIN, &hash_buf)`!
+        let exec = vec![0x48u8, 0x89, 0xf8, 0xc3, 0x90, 0x90, 0x90, 0x90];
+        let elf = make_standard_exec_elf(&exec);
+        let lv = parse_elf64_loader_view(&elf).expect("parse normal elf");
+
+        let mut ref_buf = Vec::new();
+        ref_buf.extend_from_slice(&elf[0..16]);
+        ref_buf.extend_from_slice(&read_u16_le(&elf, 16).unwrap().to_le_bytes()); // e_type
+        ref_buf.extend_from_slice(&read_u16_le(&elf, 18).unwrap().to_le_bytes()); // e_machine
+        ref_buf.extend_from_slice(&read_u32_le(&elf, 20).unwrap().to_le_bytes()); // e_version
+        ref_buf.extend_from_slice(&read_u64_le(&elf, 24).unwrap().to_le_bytes()); // e_entry
+        ref_buf.extend_from_slice(&read_u32_le(&elf, 48).unwrap().to_le_bytes()); // e_flags
+        ref_buf.extend_from_slice(&read_u16_le(&elf, 52).unwrap().to_le_bytes()); // e_ehsize
+        ref_buf.extend_from_slice(&read_u16_le(&elf, 54).unwrap().to_le_bytes()); // e_phentsize
+        let phoff = read_u64_le(&elf, 32).unwrap() as usize;
+        let phentsize = read_u16_le(&elf, 54).unwrap() as usize;
+        let phnum = read_u16_le(&elf, 56).unwrap() as usize;
+        let mut load_and_note = Vec::new();
+        let mut loads = Vec::new();
+        for i in 0..phnum {
+            let b = phoff + i * phentsize;
+            let p_type = read_u32_le(&elf, b).unwrap();
+            let entry = (
+                p_type,
+                read_u32_le(&elf, b + 4).unwrap(),
+                read_u64_le(&elf, b + 8).unwrap(),
+                read_u64_le(&elf, b + 16).unwrap(),
+                read_u64_le(&elf, b + 24).unwrap(),
+                read_u64_le(&elf, b + 32).unwrap(),
+                read_u64_le(&elf, b + 40).unwrap(),
+                read_u64_le(&elf, b + 48).unwrap(),
+            );
+            if matches!(p_type, PT_LOAD | PT_NOTE) {
+                load_and_note.push(entry);
+            }
+            if p_type == PT_LOAD {
+                loads.push(entry);
+            }
+        }
+        ref_buf.extend_from_slice(&(load_and_note.len() as u64).to_le_bytes());
+        for (ty, fl, off, va, pa, fsz, msz, al) in &load_and_note {
+            ref_buf.extend_from_slice(&ty.to_le_bytes());
+            ref_buf.extend_from_slice(&fl.to_le_bytes());
+            ref_buf.extend_from_slice(&off.to_le_bytes());
+            ref_buf.extend_from_slice(&va.to_le_bytes());
+            ref_buf.extend_from_slice(&pa.to_le_bytes());
+            ref_buf.extend_from_slice(&fsz.to_le_bytes());
+            ref_buf.extend_from_slice(&msz.to_le_bytes());
+            ref_buf.extend_from_slice(&al.to_le_bytes());
+        }
+        ref_buf.extend_from_slice(&(loads.len() as u64).to_le_bytes());
+        for (_, _, off, va, _, fsz, _, _) in &loads {
+            ref_buf.extend_from_slice(&va.to_le_bytes());
+            ref_buf.extend_from_slice(&fsz.to_le_bytes());
+            ref_buf.extend_from_slice(&elf[*off as usize..(*off + *fsz) as usize]);
+        }
+        let expected_image_id = blake3_domain(PCC_IMAGE_ID_DOMAIN, &ref_buf);
+        assert_eq!(
+            lv.image_id, expected_image_id,
+            "streaming BLAKE3 image_id must be bit-for-bit identical to prior Vec-buffered digest"
+        );
+
+        // (b) An ELF with many non-overlapping virtual PT_LOAD segments all aliasing the SAME
+        //     file bytes (exceeding 2x file size budget) MUST fail closed with
+        //     `E_PCC_ELF_HASH_BUDGET_EXCEEDED` without large allocation!
+        let payload = vec![0x90u8; 4096];
+        let mut aliased_phdrs = Vec::new();
+        for seg_idx in 0u64..8 {
+            aliased_phdrs.push(SynthPhdr {
+                p_type: PT_LOAD,
+                p_flags: 4, // RO
+                p_offset: 0x1000,
+                p_vaddr: 0x10_0000 + seg_idx * 0x10_000,
+                p_filesz: 4096,
+                p_memsz: 4096,
+            });
+        }
+        let aliased_elf = build_stripped_elf64(&aliased_phdrs, &[(0x1000, &payload)]);
+        // 8 * 4096 = 32768 B mapped from an 8192 B file (4x amplification > 2x budget!).
+        let err = parse_elf64_loader_view(&aliased_elf)
+            .expect_err("aliased PT_LOAD memory amplification must fail closed");
+        assert_eq!(err.code, "E_PCC_ELF_HASH_BUDGET_EXCEEDED");
+    }
+
+    #[test]
+    fn r24_p2_2_leaf_coverage_rejects_tampered_static_stack_bound_bytes() {
+        let leaf = LeafKernel::VirtioRxRecycleAvail;
+        let canonical_bytes =
+            hex_to_bytes(canonical_leaf_text_hex(leaf)).expect("valid 84-byte virtio leaf");
+        assert_eq!(canonical_bytes.len(), 84);
+        let offset = 0x20usize;
+        let mut exec = vec![0x90u8; offset + canonical_bytes.len() + 32];
+        exec[offset..offset + canonical_bytes.len()].copy_from_slice(&canonical_bytes);
+        let mut elf = make_standard_exec_elf(&exec);
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let lv = parse_elf64_loader_view(&elf).expect("loader view");
+
+        let pinned_sem = leaf.pinned_semantics_blake3();
+        let vaddr_start = 0x1000u64 + offset as u64;
+        let tampered_receipt = VerifyLeafPccReceipt {
+            schema: PCC_LEAF_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            leaf_name: leaf.canonical_name().to_string(),
+            fn_name: leaf.canonical_name().to_string(),
+            elf_path: "unikernel.elf".to_string(),
+            elf_blake3: blake3::hash(&elf).to_hex().to_string(),
+            extraction_mode: Some(LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR.to_string()),
+            vaddr_start,
+            vaddr_end: vaddr_start + canonical_bytes.len() as u64,
+            text_size_bytes: canonical_bytes.len(),
+            text_bytes_hex: bytes_to_hex(&canonical_bytes),
+            text_blake3: hash_pcc_text_bytes(&canonical_bytes),
+            ssa_blake3: compute_leaf_ssa_blake3(leaf, pinned_sem),
+            stmt_blake3: compute_leaf_stmt_blake3(&render_leaf_verification_lean(
+                leaf,
+                &canonical_bytes,
+            )),
+            semantics_blake3: pinned_sem.to_string(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 42,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            static_stack_bound_bytes: 64, // tampered: canonical bound is 0!
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: Some(crate::pcc_leaf::LeafIndependentKernelReport {
+                nanoda_passed: true,
+                nanoda_ms: 88,
+                nanoda_declarations_checked: 1500,
+                nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: 95,
+                leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                leanexport_ms: 12,
+                exported_bytes: 40960,
+                export_blake3: blake3::hash(b"r24_p2_2:export").to_hex().to_string(),
+                export_format_version: "3.1.0".to_string(),
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+            }),
+        };
+        let err = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&tampered_receipt).unwrap(),
+            true,
+        )
+        .expect_err("tampered leaf static_stack_bound_bytes must fail closed");
+        assert_eq!(err.code, "E_PCC_UNVERIFIED_RECEIPT");
+    }
+
+    #[test]
+    fn r22_validate_non_placeholder_digest_rejects_whitespace_and_uppercase() {
+        let valid = blake3::hash(b"canonical-lowercase-digest").to_hex().to_string();
+        assert_eq!(valid.len(), 64);
+        validate_non_placeholder_digest(&valid, "test_digest")
+            .expect("exact 64-lowercase-hex digest must pass");
+
+        let leading_ws = format!(" {valid}");
+        let trailing_ws = format!("{valid}\n");
+        let uppercase = valid.to_ascii_uppercase();
+        for bad in [&leading_ws, &trailing_ws, &uppercase] {
+            let err = validate_non_placeholder_digest(bad, "test_digest")
+                .expect_err("whitespace-padded or uppercase digest must fail closed");
+            assert_eq!(err.code, "E_PCC_PLACEHOLDER_DIGEST");
         }
     }
 }
