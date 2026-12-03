@@ -127,6 +127,8 @@ function compileLinkedWithImpl(nssaPath, outElf, outWitness, contractImplSpec) {
   };
 }
 
+let trackedBaseOleanPinsCsv = null;
+
 function verifyLinked(opts) {
   const args = [
     'verify-linked-pcc',
@@ -144,11 +146,26 @@ function verifyLinked(opts) {
     opts.targetProfile || 'x86_64-avx2',
   ];
   if (opts.oleanDir) args.push('--olean-dir', opts.oleanDir);
+  const pinsCsv = opts.expectedOleanPinsCsv ?? trackedBaseOleanPinsCsv;
+  if (pinsCsv) {
+    args.push('--require-pinned-oleans', '--expected-olean-blake3', pinsCsv);
+  }
   if (opts.independentKernel) args.push('--independent-kernel');
   const r = runCmd(NOBLE_PCC_BIN, args);
+  const json = parseJsonOrThrow(r.stdout, `verify-linked-pcc ${opts.label || opts.ssaPath}`);
+  if (
+    r.status === 0 &&
+    !trackedBaseOleanPinsCsv &&
+    json.authenticated_base_olean_pins &&
+    Object.keys(json.authenticated_base_olean_pins).length > 0
+  ) {
+    trackedBaseOleanPinsCsv = Object.entries(json.authenticated_base_olean_pins)
+      .map(([mod, hash]) => `${mod}=${hash}`)
+      .join(',');
+  }
   return {
     status: r.status,
-    json: parseJsonOrThrow(r.stdout, `verify-linked-pcc ${opts.label || opts.ssaPath}`),
+    json,
     stderr: r.stderr,
     elapsedMs: r.elapsedMs,
   };
@@ -485,8 +502,8 @@ async function main() {
   assert.ok(fs.existsSync(NOBLE_PCC_BIN), `Missing ${NOBLE_PCC_BIN}`);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nssa16-contract-swap-'));
-  const oleanDir = process.env.NOBLE_NSSA16_OLEAN_DIR || '/tmp/nssa16-olean-cache';
-  fs.mkdirSync(oleanDir, { recursive: true });
+  const oleanDir = path.join(tmpDir, 'base-oleans');
+  fs.mkdirSync(oleanDir, { recursive: true, mode: 0o700 });
 
   console.log('=== NSSA-1.6 Content-Addressed Abstract Contracts & Verified Late Binding ===');
   console.log(`Workspace: ${REPO_ROOT}`);

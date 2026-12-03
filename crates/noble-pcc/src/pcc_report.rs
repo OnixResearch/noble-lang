@@ -2798,6 +2798,8 @@ mod tests {
             axioms: vec!["propext".to_string()],
             inclusive_resource_verified: true,
             entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
             registered_in_store: false,
             registered_lean_module: None,
@@ -2856,6 +2858,8 @@ mod tests {
             axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
             inclusive_resource_verified: true,
             entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
             independent_kernel_recheck: Some(crate::pcc_linked::LinkedNanodaReport {
                 nanoda_passed: true,
                 nanoda_ms: 42,
@@ -3081,6 +3085,7 @@ mod tests {
                         leanchecker_paranoid_ms: 210,
                         leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256
                             .to_string(),
+                        exported_theorem_roots: Vec::new(),
                     },
                 ),
             }
@@ -3596,6 +3601,7 @@ mod tests {
                     leanchecker_paranoid_ms: 210,
                     leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256
                         .to_string(),
+                    exported_theorem_roots: Vec::new(),
                 },
             ),
         };
@@ -3732,6 +3738,7 @@ mod tests {
                     leanchecker_paranoid_ms: 210,
                     leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256
                         .to_string(),
+                    exported_theorem_roots: Vec::new(),
                 },
             ),
         };
@@ -4091,6 +4098,8 @@ mod tests {
                 lean_ms: 42,
                 axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
                 static_stack_bound_bytes: 0,
+                base_olean_pins: std::collections::BTreeMap::new(),
+                authenticated_base_olean_pins: None,
                 independent_kernel_recheck: Some(crate::pcc_leaf::LeafIndependentKernelReport {
                     nanoda_passed: true,
                     nanoda_ms: 88,

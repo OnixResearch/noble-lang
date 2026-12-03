@@ -48,6 +48,7 @@ use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 use crate::pcc_elf::{
     apply_scrubbed_lean_env_with_paths, emit_lean_byte_list,
     extract_elf_symbol_text_with_max_bytes, resolve_and_verify_independent_kernel_tools,
+    PINNED_LIBLEANSHARED_435_SHA256,
     resolve_and_verify_lean_toolchain, resolve_private_olean_cache_root, LeanTrustOptions,
     MAX_PCC_TEXT_BYTES, PINNED_LEAN_435_BINARY_SHA256,
 };
@@ -381,6 +382,14 @@ pub struct VerifyLeafPccReceipt {
     pub lean_ms: u64,
     pub axioms: Vec<String>,
     pub static_stack_bound_bytes: u64,
+    /// Observed per-module BLAKE3 digests of the leaf closure `.olean`s used in this run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_olean_pins: BTreeMap<String, String>,
+    /// Authenticated per-module BLAKE3 digests of the leaf closure `.olean`s, populated ONLY
+    /// when `base_oleans_authenticated == true`, `semantics_pinned && !allow_unpinned_semantics`,
+    /// AND strict pinned release Lean 4.35 trust hold (R11 P1 #2/#3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticated_base_olean_pins: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub independent_kernel_recheck: Option<LeafIndependentKernelReport>,
 }
@@ -981,6 +990,54 @@ pub fn verify_leaf_semantics_pin(
     Ok(matches_pin)
 }
 
+fn is_pinned_release_leaf_lean_trust(
+    trust: &LeanTrustOptions,
+    lean_binary_sha256: &str,
+) -> bool {
+    if trust.allow_unpinned_lean {
+        return false;
+    }
+    if let Some(ref explicit) = trust.expected_lean_sha256 {
+        if !explicit
+            .trim()
+            .eq_ignore_ascii_case(PINNED_LEAN_435_BINARY_SHA256)
+        {
+            return false;
+        }
+    }
+    if let Some(ref explicit_lib) = trust.expected_libleanshared_sha256 {
+        if !explicit_lib
+            .trim()
+            .eq_ignore_ascii_case(PINNED_LIBLEANSHARED_435_SHA256)
+        {
+            return false;
+        }
+    }
+    lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256
+}
+
+/// Compute honest `trust_model` label unified with `pcc_linked.rs` and `pcc_store_world.rs`,
+/// incorporating base `.olean` cache authentication (R11 P1 #3).
+pub fn compute_leaf_trust_model_with_pins(
+    independent_kernel: bool,
+    semantics_pinned: bool,
+    base_oleans_authenticated: bool,
+    trust: &LeanTrustOptions,
+    lean_binary_sha256: &str,
+) -> String {
+    if !semantics_pinned
+        || !base_oleans_authenticated
+        || trust.allow_unpinned_semantics
+        || !is_pinned_release_leaf_lean_trust(trust, lean_binary_sha256)
+    {
+        "unpinned-dev".to_string()
+    } else if independent_kernel {
+        "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
+    } else {
+        "lean4.35-only".to_string()
+    }
+}
+
 /// Compute honest `trust_model` label unified with `pcc_linked.rs` and `pcc_store_world.rs`.
 ///
 /// Requires pinned semantics, zero unpinned opt-ins, AND exact `PINNED_LEAN_435_BINARY_SHA256`
@@ -992,16 +1049,36 @@ pub fn compute_leaf_trust_model(
     allow_unpinned_semantics: bool,
     allow_unpinned_lean: bool,
 ) -> String {
-    if !semantics_pinned
-        || allow_unpinned_semantics
-        || allow_unpinned_lean
-        || lean_binary_sha256 != PINNED_LEAN_435_BINARY_SHA256
+    let trust = LeanTrustOptions {
+        allow_unpinned_semantics,
+        allow_unpinned_lean,
+        ..LeanTrustOptions::default()
+    };
+    compute_leaf_trust_model_with_pins(
+        independent_kernel,
+        semantics_pinned,
+        true,
+        &trust,
+        lean_binary_sha256,
+    )
+}
+
+/// Mint release-consumable `authenticated_base_olean_pins` ONLY on release-pinned inputs (R11 P1 #2/#3).
+pub fn compute_leaf_authenticated_base_olean_pins(
+    base_olean_pins: &BTreeMap<String, String>,
+    base_oleans_authenticated: bool,
+    semantics_pinned: bool,
+    trust: &LeanTrustOptions,
+    lean_binary_sha256: &str,
+) -> Option<BTreeMap<String, String>> {
+    if base_oleans_authenticated
+        && semantics_pinned
+        && !trust.allow_unpinned_semantics
+        && is_pinned_release_leaf_lean_trust(trust, lean_binary_sha256)
     {
-        "unpinned-dev".to_string()
-    } else if independent_kernel {
-        "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
+        Some(base_olean_pins.clone())
     } else {
-        "lean4.35-only".to_string()
+        None
     }
 }
 
@@ -1708,7 +1785,7 @@ fn ensure_leaf_closure_oleans(
     explicit_olean_dir: Option<&Path>,
     sandbox: &LeafSandbox,
     trust: &LeanTrustOptions,
-) -> Result<BTreeMap<String, VerifiedOleanBytes>, PccElfError> {
+) -> Result<(BTreeMap<String, VerifiedOleanBytes>, bool), PccElfError> {
     let olean_dir = match explicit_olean_dir {
         Some(p) => {
             fs::create_dir_all(p).map_err(|e| {
@@ -1748,7 +1825,26 @@ fn ensure_leaf_closure_oleans(
         .iter()
         .any(|m| fs::symlink_metadata(olean_dir.join(format!("{m}.olean"))).is_ok());
 
+    if trust.require_pinned_oleans && trust.expected_olean_blake3.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+            "pinned .olean verification required (--require-pinned-oleans), but no --expected-olean-blake3 pins were supplied",
+        ));
+    }
+
     if !has_manifest && has_any_existing_olean {
+        if explicit_olean_dir.is_some()
+            && !trust.require_pinned_oleans
+            && !trust.allow_unpinned_base_cache
+        {
+            return Err(PccElfError::new(
+                "E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN",
+                format!(
+                    "refusing unpinned warm --olean-dir `{}` pre-elaboration; pass an empty --olean-dir for a clean cold build, supply --require-pinned-oleans --expected-olean-blake3 <MOD=HEX,...>, or pass --allow-unpinned-base-cache for downgraded unpinned-dev diagnostics",
+                    olean_dir.display()
+                ),
+            ));
+        }
         return Err(PccElfError::new(
             "E_PCC_OLEAN_CACHE_TAMPERED",
             format!(
@@ -1764,6 +1860,47 @@ fn ensure_leaf_closure_oleans(
     } else {
         (BTreeMap::new(), BTreeMap::new())
     };
+
+    // Pre-elaboration base-cache authentication (R11 P1 #3):
+    // Any warm module already present for this leaf MUST have an external pin under
+    // `--require-pinned-oleans --expected-olean-blake3`; otherwise refuse explicit `--olean-dir`
+    // pre-elaboration (`E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN`) unless `--allow-unpinned-base-cache`
+    // diagnostic opt-in is passed (which downgrades `base_oleans_authenticated = false`), or
+    // rebuild cold from pinned `sandbox.src_snapshot` on the default private cache.
+    let warm_modules_for_leaf: Vec<&str> = leaf
+        .closure_modules()
+        .iter()
+        .copied()
+        .filter(|m| module_oleans.contains_key(*m))
+        .collect();
+    let all_warm_modules_externally_pinned = trust.require_pinned_oleans
+        && warm_modules_for_leaf
+            .iter()
+            .all(|m| trust.expected_olean_blake3.contains_key(*m));
+    let mut base_oleans_authenticated = true;
+    if !warm_modules_for_leaf.is_empty() && !all_warm_modules_externally_pinned {
+        if explicit_olean_dir.is_some() {
+            if !trust.allow_unpinned_base_cache {
+                return Err(PccElfError::new(
+                    "E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN",
+                    format!(
+                        "refusing unpinned warm --olean-dir `{}` pre-elaboration (warm module(s) lack external --require-pinned-oleans --expected-olean-blake3 pins); pass an empty --olean-dir for a clean cold build, carry forward authenticated_base_olean_pins, or pass --allow-unpinned-base-cache for downgraded unpinned-dev diagnostics",
+                        olean_dir.display()
+                    ),
+                ));
+            }
+            base_oleans_authenticated = false;
+        } else if trust.allow_unpinned_base_cache {
+            base_oleans_authenticated = false;
+        } else {
+            // Default private cache without external pins or diagnostic opt-in: force clean cold
+            // build of this leaf's closure from pinned `sandbox.src_snapshot`.
+            for &m in leaf.closure_modules() {
+                module_oleans.remove(m);
+                module_sources.remove(m);
+            }
+        }
+    }
 
     let mut compiled_any = false;
     let mut snapshot_materialized = false;
@@ -1833,8 +1970,9 @@ fn ensure_leaf_closure_oleans(
             continue;
         }
 
-        // Module not yet in manifest: refuse bare pre-existing `.olean` on disk!
-        if fs::symlink_metadata(&olean_path).is_ok() {
+        // Module not yet in manifest: refuse bare pre-existing `.olean` on disk when not rebuilding
+        // default private cache!
+        if explicit_olean_dir.is_some() && fs::symlink_metadata(&olean_path).is_ok() {
             return Err(PccElfError::new(
                 "E_PCC_OLEAN_CACHE_TAMPERED",
                 format!(
@@ -1901,9 +2039,17 @@ fn ensure_leaf_closure_oleans(
             ));
         }
         let verified = VerifiedOleanBytes::from_private_sandbox_build(&private_tmp_olean)?;
-        if let Err(err) = check_leaf_pinned_olean_expectations(mod_name, verified.blake3(), trust) {
-            let _ = fs::remove_file(&private_tmp_olean);
-            return Err(err);
+        if let Some(expected_hash) = trust.expected_olean_blake3.get(mod_name) {
+            if verified.blake3() != expected_hash {
+                let _ = fs::remove_file(&private_tmp_olean);
+                return Err(PccElfError::new(
+                    "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+                    format!(
+                        "cold-built module `{mod_name}.olean` BLAKE3 ({}) disagrees with pinned expected BLAKE3 ({expected_hash})",
+                        verified.blake3()
+                    ),
+                ));
+            }
         }
         fs::rename(&private_tmp_olean, &build_stage_olean).map_err(|e| {
             let _ = fs::remove_file(&private_tmp_olean);
@@ -1949,7 +2095,7 @@ fn ensure_leaf_closure_oleans(
         )?;
     }
 
-    Ok(verified_map)
+    Ok((verified_map, base_oleans_authenticated))
 }
 
 fn is_pure_kernel_axiom(ax: &str) -> bool {
@@ -2388,13 +2534,6 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
     let semantics_blake3 =
         compute_leaf_semantics_blake3_from_sources(args.leaf, &closure_sources)?;
     let semantics_pinned = verify_leaf_semantics_pin(args.leaf, &semantics_blake3, &args.trust)?;
-    let trust_model = compute_leaf_trust_model(
-        args.independent_kernel,
-        semantics_pinned,
-        &verified_tc.lean_binary_sha256,
-        args.trust.allow_unpinned_semantics,
-        args.trust.allow_unpinned_lean,
-    );
     let ssa_blake3 = compute_leaf_ssa_blake3(args.leaf, &semantics_blake3);
 
     // 3. Ensure shared manifested `.olean` cache for the leaf's topological closure using strictly
@@ -2402,7 +2541,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
     //    then copy ONLY the explicitly admitted base modules (`leaf.closure_modules()`) into a
     //    private read-only (`0o500`) staging directory so raw `--olean-dir` NEVER enters `LEAN_PATH`.
     let sandbox = LeafSandbox::create(args.leaf.canonical_name())?;
-    let verified_base_oleans = ensure_leaf_closure_oleans(
+    let (verified_base_oleans, base_oleans_authenticated) = ensure_leaf_closure_oleans(
         &canonical_proof_dir,
         &closure_sources,
         &semantics_blake3,
@@ -2413,6 +2552,24 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         &sandbox,
         &args.trust,
     )?;
+    let base_olean_pins: BTreeMap<String, String> = verified_base_oleans
+        .iter()
+        .map(|(m, v)| (m.clone(), v.blake3().to_string()))
+        .collect();
+    let authenticated_base_olean_pins = compute_leaf_authenticated_base_olean_pins(
+        &base_olean_pins,
+        base_oleans_authenticated,
+        semantics_pinned,
+        &args.trust,
+        &verified_tc.lean_binary_sha256,
+    );
+    let trust_model = compute_leaf_trust_model_with_pins(
+        args.independent_kernel,
+        semantics_pinned,
+        base_oleans_authenticated,
+        &args.trust,
+        &verified_tc.lean_binary_sha256,
+    );
     stage_admitted_leaf_base_oleans_from_verified(
         args.leaf,
         &verified_base_oleans,
@@ -2529,6 +2686,8 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         lean_ms: lean_out.elapsed_ms,
         axioms,
         static_stack_bound_bytes: args.leaf.static_stack_bound_bytes(),
+        base_olean_pins,
+        authenticated_base_olean_pins,
         independent_kernel_recheck,
     };
 
@@ -2779,6 +2938,98 @@ mod tests {
             .unwrap_err()
             .code,
             "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED"
+        );
+
+        // R11 P1 #3: Pre-elaboration unpinned warm `--olean-dir` enforcement in `ensure_leaf_closure_oleans`!
+        let closure_sources = read_leaf_closure_sources(&proof_dir, leaf).unwrap();
+        let sem_b3 = compute_leaf_semantics_blake3_from_sources(leaf, &closure_sources).unwrap();
+        let sandbox = LeafSandbox::create("r11_leaf_base_cache").unwrap();
+
+        // Restore valid X86_64Fnv1aSem.olean first (we'll test tamper after)
+        let err_unpinned = ensure_leaf_closure_oleans(
+            &proof_dir,
+            &closure_sources,
+            &sem_b3,
+            leaf,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            Some(&olean_dir),
+            &sandbox,
+            &LeanTrustOptions::default(),
+        )
+        .expect_err("unpinned warm --olean-dir MUST fail closed pre-elaboration by default");
+        assert_eq!(err_unpinned.code, "E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN");
+
+        let diag_trust = LeanTrustOptions {
+            allow_unpinned_base_cache: true,
+            ..LeanTrustOptions::default()
+        };
+        let (_hit_map, hit_auth) = ensure_leaf_closure_oleans(
+            &proof_dir,
+            &closure_sources,
+            &sem_b3,
+            leaf,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            Some(&olean_dir),
+            &sandbox,
+            &diag_trust,
+        )
+        .expect("warm manifested cache hits under --allow-unpinned-base-cache");
+        assert!(
+            !hit_auth,
+            "unpinned warm cache under --allow-unpinned-base-cache MUST report base_oleans_authenticated=false"
+        );
+        assert_eq!(
+            compute_leaf_trust_model_with_pins(
+                true,
+                true,
+                hit_auth,
+                &diag_trust,
+                PINNED_LEAN_435_BINARY_SHA256
+            ),
+            "unpinned-dev"
+        );
+        assert!(
+            compute_leaf_authenticated_base_olean_pins(
+                &mod_oleans,
+                hit_auth,
+                true,
+                &diag_trust,
+                PINNED_LEAN_435_BINARY_SHA256
+            )
+            .is_none(),
+            "unpinned warm leaf cache MUST emit authenticated_base_olean_pins: None"
+        );
+
+        let pinned_trust = LeanTrustOptions {
+            expected_olean_blake3: mod_oleans.clone(),
+            require_pinned_oleans: true,
+            ..LeanTrustOptions::default()
+        };
+        let sandbox_pinned = LeafSandbox::create("r11_leaf_base_cache_pinned").unwrap();
+        let (_pinned_map, pinned_auth) = ensure_leaf_closure_oleans(
+            &proof_dir,
+            &closure_sources,
+            &sem_b3,
+            leaf,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            Some(&olean_dir),
+            &sandbox_pinned,
+            &pinned_trust,
+        )
+        .expect("externally pinned warm leaf cache passes");
+        assert!(pinned_auth);
+        assert!(
+            compute_leaf_authenticated_base_olean_pins(
+                &mod_oleans,
+                pinned_auth,
+                true,
+                &pinned_trust,
+                PINNED_LEAN_435_BINARY_SHA256
+            )
+            .is_some()
         );
 
         // Tamper 1 byte in X86_64Fnv1aSem.olean -> E_PCC_OLEAN_CACHE_TAMPERED

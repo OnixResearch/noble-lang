@@ -139,6 +139,8 @@ function compileLinked(nssaPath, outElf, outWitness, calleeStore = null) {
   return { json: parseJsonOrThrow(r.stdout, `compile-linked-call ${nssaPath}`), elapsedMs: r.elapsedMs };
 }
 
+let trackedBaseOleanPinsCsv = null;
+
 function verifyLinked(opts) {
   const args = [
     'verify-linked-pcc',
@@ -154,14 +156,29 @@ function verifyLinked(opts) {
     LEAN_BIN,
   ];
   if (opts.oleanDir) args.push('--olean-dir', opts.oleanDir);
+  const pinsCsv = opts.expectedOleanPinsCsv ?? trackedBaseOleanPinsCsv;
+  if (pinsCsv) {
+    args.push('--require-pinned-oleans', '--expected-olean-blake3', pinsCsv);
+  }
   if (opts.elfSymbol) args.push('--elf-symbol', opts.elfSymbol);
   if (opts.calleeStore) args.push('--callee-store', opts.calleeStore);
   if (opts.registerStore) args.push('--register-store', opts.registerStore);
   if (opts.independentKernel) args.push('--independent-kernel');
   const r = runCmd(NOBLE_PCC_BIN, args);
+  const json = parseJsonOrThrow(r.stdout, `verify-linked-pcc ${opts.ssaPath}`);
+  if (
+    r.status === 0 &&
+    !trackedBaseOleanPinsCsv &&
+    json.authenticated_base_olean_pins &&
+    Object.keys(json.authenticated_base_olean_pins).length > 0
+  ) {
+    trackedBaseOleanPinsCsv = Object.entries(json.authenticated_base_olean_pins)
+      .map(([mod, hash]) => `${mod}=${hash}`)
+      .join(',');
+  }
   return {
     status: r.status,
-    json: parseJsonOrThrow(r.stdout, `verify-linked-pcc ${opts.ssaPath}`),
+    json,
     stderr: r.stderr,
     elapsedMs: r.elapsedMs,
   };
@@ -605,8 +622,8 @@ function main() {
   assert.ok(fs.existsSync(NOBLE_PCC_BIN), `Missing ${NOBLE_PCC_BIN} (run cargo build --release)`);
   const proofDir = findProofDir();
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'noble_nssa15_pcc_linked_'));
-  const oleanDir = process.env.NOBLE_NSSA15_OLEAN_DIR || '/tmp/nssa15_pcc_linked_olean';
-  fs.mkdirSync(oleanDir, { recursive: true });
+  const oleanDir = path.join(workDir, 'base_oleans');
+  fs.mkdirSync(oleanDir, { recursive: true, mode: 0o700 });
   const calleeStorePath = path.join(workDir, 'trusted_callee_store.json');
 
   console.log('=== NSSA-1.5B Consumer-Owned Linked-ELF PCC E2E ===');

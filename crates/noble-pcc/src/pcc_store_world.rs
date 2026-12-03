@@ -340,6 +340,10 @@ pub struct StoreWorldIndependentKernelReport {
     pub leanchecker_paranoid_passed: bool,
     pub leanchecker_paranoid_ms: u64,
     pub leanchecker_paranoid_sha256: String,
+    /// Exact named theorem roots passed to `leanexport` and verified present in the exported
+    /// closure before `nanoda_bin` 8 MiB recheck (including direct & transitive child obligations).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exported_theorem_roots: Vec<String>,
 }
 
 /// Extraction policy under which `verify-store-world-pcc` extracted verified bytes from `--elf`.
@@ -423,9 +427,14 @@ pub struct VerifyStoreWorldPccReceipt {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub base_olean_pins: BTreeMap<String, String>,
     /// Authenticated per-module BLAKE3 digests of the base semantics `.olean`s, populated ONLY
-    /// when `base_oleans_authenticated == true` (cold build from pinned `src_snapshot/` or warm
-    /// reuse verified against explicit `--require-pinned-oleans --expected-olean-blake3` pins).
-    /// Always `None` on unauthenticated warm cache reuse (R10 P1-2).
+    /// when ALL THREE release-pinning conditions hold (R11 P1 #2):
+    /// 1. `base_oleans_authenticated == true` (cold build from pinned `src_snapshot/` or warm
+    ///    reuse verified against explicit `--require-pinned-oleans --expected-olean-blake3` pins),
+    /// 2. `semantics_pinned && !allow_unpinned_semantics`, AND
+    /// 3. strict release Lean 4.35 trust (`!allow_unpinned_lean` and exact
+    ///    `PINNED_LEAN_435_BINARY_SHA256` / `PINNED_LIBLEANSHARED_435_SHA256`).
+    ///
+    /// Always `None` on diagnostic/unpinned runs or unauthenticated warm cache reuse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authenticated_base_olean_pins: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -924,6 +933,12 @@ pub fn validate_sw_register_store_gate(
         return Err(PccElfError::new(
             "E_PCC_REGISTER_REQUIRES_PINNED_TRUST",
             "--register-store forbids --allow-unpinned-callee-store",
+        ));
+    }
+    if trust.allow_unpinned_base_cache {
+        return Err(PccElfError::new(
+            "E_PCC_REGISTER_REQUIRES_PINNED_TRUST",
+            "--register-store forbids --allow-unpinned-base-cache",
         ));
     }
     if !independent_kernel {
@@ -1425,7 +1440,21 @@ fn resolve_dest_store_prior_pin(
                     exp.as_str()
                 ),
             )),
-            Some(ExpectedDestStorePin::Absent) | None => Ok(StoreWorldPriorPin::Absent),
+            Some(ExpectedDestStorePin::Absent) => Ok(StoreWorldPriorPin::Absent),
+            None => {
+                // R11 P1 #1: a supplied same-path callee digest MUST NEVER resolve to Absent!
+                if let Some(callee_hex) = parsed_same_path_callee_pin {
+                    Err(PccElfError::new(
+                        "E_PCC_DEST_STORE_PIN_MISMATCH",
+                        format!(
+                            "destination StoreWorld store index is absent, disagreeing with same-path --expected-callee-store-blake3 `{}`",
+                            callee_hex.as_str()
+                        ),
+                    ))
+                } else {
+                    Ok(StoreWorldPriorPin::Absent)
+                }
+            }
         },
         Some(actual) => match expected_dest_pin {
             Some(ExpectedDestStorePin::Absent) => Err(PccElfError::new(
@@ -1492,8 +1521,7 @@ fn publish_verified_sw_callee_to_store(
     callee_target_offsets: Vec<(usize, usize)>,
     semantics_blake3: &str,
     trust_model: &str,
-    expected_dest_pin: Option<&ExpectedDestStorePin>,
-    same_path_callee_pin: Option<&str>,
+    prior_pin: &StoreWorldPriorPin,
 ) -> Result<(StoreWorldCalleeRecord, String, String), PccElfError> {
     let (store_json_rel, store_root_dir) =
         StoreWorldCalleeStore::resolve_store_paths(register_store_path);
@@ -1610,9 +1638,10 @@ fn publish_verified_sw_callee_to_store(
     })?;
     let binding_payload = format!("{binding_json}\n");
 
-    // Step 1 (Transactional destination provenance + conflict pre-flight under lock): load store &
-    // `prior_index_blake3`, enforce R10 P1-1 destination pin, and dry-run `register_record` +
-    // `verify_recursive_dependencies` BEFORE touching ANY object!
+    // Step 1 (Transactional destination provenance + conflict pre-flight under lock, R11 P1 #1):
+    // load store & `prior_index_blake3` and enforce the EXACT immutable `prior_pin` resolved at
+    // preflight (NEVER re-resolving or weakening an Exact pin to Absent if the index disappeared),
+    // then dry-run `register_record` + `verify_recursive_dependencies` BEFORE touching ANY object!
     let (mut store, prior_index_blake3) = if fs::symlink_metadata(&canon_store_json).is_ok() {
         let (s, b3) = StoreWorldCalleeStore::load_from_path_with_blake3(&canon_store_json)
             .map_err(|e| PccElfError::new(e.code, e.message))?;
@@ -1620,11 +1649,36 @@ fn publish_verified_sw_callee_to_store(
     } else {
         (StoreWorldCalleeStore::new(), None)
     };
-    let prior_pin = resolve_dest_store_prior_pin(
-        prior_index_blake3.as_deref(),
-        expected_dest_pin,
-        same_path_callee_pin,
-    )?;
+    match (prior_pin, prior_index_blake3.as_deref()) {
+        (StoreWorldPriorPin::Absent, None) => {}
+        (StoreWorldPriorPin::Absent, Some(actual)) => {
+            return Err(PccElfError::new(
+                "E_PCC_DEST_STORE_PIN_MISMATCH",
+                format!(
+                    "destination StoreWorld store index appeared concurrently (BLAKE3 `{actual}`), violating preflight Absent pin"
+                ),
+            ));
+        }
+        (StoreWorldPriorPin::Exact(exp), Some(actual)) if actual == exp.as_str() => {}
+        (StoreWorldPriorPin::Exact(exp), Some(actual)) => {
+            return Err(PccElfError::new(
+                "E_PCC_DEST_STORE_PIN_MISMATCH",
+                format!(
+                    "destination StoreWorld store index BLAKE3 (`{actual}`) disagrees with preflight pin (`{}`)",
+                    exp.as_str()
+                ),
+            ));
+        }
+        (StoreWorldPriorPin::Exact(exp), None) => {
+            return Err(PccElfError::new(
+                "E_PCC_DEST_STORE_PIN_MISMATCH",
+                format!(
+                    "destination StoreWorld store index disappeared since preflight pin (`{}`)",
+                    exp.as_str()
+                ),
+            ));
+        }
+    }
     store
         .register_record(rec.clone())
         .map_err(|e| PccElfError::new(e.code, e.message))?;
@@ -1652,9 +1706,9 @@ fn publish_verified_sw_callee_to_store(
         "StoreWorld callee .olean.binding.json",
     )?;
 
-    // Step 3: Commit atomically under `StoreWorldStoreLock` with CAS check on `prior_pin` (R10 P2).
+    // Step 3: Commit atomically under `StoreWorldStoreLock` with CAS check on `prior_pin` (R10 P2 + R11 P1 #1).
     let store_index_blake3 = store
-        .commit_atomic_cas_with_lock(&canon_store_json, &lock, &prior_pin)
+        .commit_atomic_cas_with_lock(&canon_store_json, &lock, prior_pin)
         .map_err(|e| PccElfError::new(e.code, e.message))?;
 
     Ok((rec, contract_digest, store_index_blake3))
@@ -3756,18 +3810,38 @@ pub fn compute_store_world_trust_model_with_pins(
 ) -> String {
     if !semantics_pinned
         || !callee_store_pinned
+        || !base_oleans_authenticated
         || trust.allow_unpinned_semantics
         || !is_pinned_release_lean_trust(trust, lean_binary_sha256)
     {
         "unpinned-dev".to_string()
     } else if independent_kernel {
-        if !base_oleans_authenticated {
-            "lean4.35+nanoda-8MB+unpinned-base-cache".to_string()
-        } else {
-            "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
-        }
+        "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
     } else {
         "lean4.35-only".to_string()
+    }
+}
+
+/// Mint release-consumable `authenticated_base_olean_pins` ONLY when ALL THREE hold (R11 P1 #2):
+/// 1. `base_oleans_authenticated == true` (cold build or externally pinned warm cache),
+/// 2. `semantics_pinned && !trust.allow_unpinned_semantics`, AND
+/// 3. strict pinned release Lean 4.35 (`!allow_unpinned_lean`, no non-release `--expected-lean-sha256`
+///    / `--expected-libleanshared-sha256`, and `lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256`).
+pub fn compute_authenticated_base_olean_pins(
+    base_olean_pins: &BTreeMap<String, String>,
+    base_oleans_authenticated: bool,
+    semantics_pinned: bool,
+    trust: &LeanTrustOptions,
+    lean_binary_sha256: &str,
+) -> Option<BTreeMap<String, String>> {
+    if base_oleans_authenticated
+        && semantics_pinned
+        && !trust.allow_unpinned_semantics
+        && is_pinned_release_lean_trust(trust, lean_binary_sha256)
+    {
+        Some(base_olean_pins.clone())
+    } else {
+        None
     }
 }
 
@@ -4045,8 +4119,26 @@ fn ensure_store_world_oleans(
     let has_external_base_pins =
         trust.require_pinned_oleans && !trust.expected_olean_blake3.is_empty();
 
+    if trust.require_pinned_oleans && trust.expected_olean_blake3.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+            "pinned .olean verification required (--require-pinned-oleans), but no --expected-olean-blake3 pins were supplied",
+        ));
+    }
+
     if has_warm_cache {
-        if is_registering && !has_external_base_pins {
+        if has_external_base_pins {
+            // Externally pinned warm cache: authenticate manifest + every module against
+            // explicit `--expected-olean-blake3` pins BEFORE staging or elaboration!
+            let (_manifest, verified_map) = verify_and_read_store_world_base_oleans_manifest(
+                &olean_dir,
+                semantics_blake3,
+                lean_binary_sha256,
+                trust,
+            )?;
+            return Ok((verified_map, true));
+        }
+        if is_registering {
             if explicit_olean_dir.is_some() {
                 return Err(PccElfError::new(
                     "E_PCC_REGISTER_UNPINNED_BASE_CACHE",
@@ -4058,20 +4150,36 @@ fn ensure_store_world_oleans(
             }
             // Default private cache during `--register-store` without external per-module pins:
             // fall through to force a clean cold build from `sandbox.src_snapshot`!
-        } else {
-            // NEVER blindly trust bare or mtime-based `.olean` files: authenticate every module ONCE
-            // into `VerifiedOleanBytes` against `base-oleans-manifest.json` + `semantics_blake3` +
-            // `lean_binary_sha256` (+ optional pins)!
+        } else if explicit_olean_dir.is_some() {
+            if !trust.allow_unpinned_base_cache {
+                return Err(PccElfError::new(
+                    "E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN",
+                    format!(
+                        "refusing unpinned warm --olean-dir `{}` pre-elaboration; pass an empty --olean-dir for a clean cold build, supply --require-pinned-oleans --expected-olean-blake3 <MOD=HEX,...>, or pass --allow-unpinned-base-cache for downgraded unpinned-dev diagnostics",
+                        olean_dir.display()
+                    ),
+                ));
+            }
+            // Explicit `--allow-unpinned-base-cache` diagnostic opt-in: still verify manifest &
+            // bytes, but report `base_oleans_authenticated = false` (`trust_model = "unpinned-dev"`).
             let (_manifest, verified_map) = verify_and_read_store_world_base_oleans_manifest(
                 &olean_dir,
                 semantics_blake3,
                 lean_binary_sha256,
                 trust,
             )?;
-            // Warm base cache is externally authenticated ONLY if explicit per-module pins were
-            // required and verified (`--require-pinned-oleans` + `--expected-olean-blake3`)!
-            return Ok((verified_map, has_external_base_pins));
+            return Ok((verified_map, false));
+        } else if trust.allow_unpinned_base_cache {
+            let (_manifest, verified_map) = verify_and_read_store_world_base_oleans_manifest(
+                &olean_dir,
+                semantics_blake3,
+                lean_binary_sha256,
+                trust,
+            )?;
+            return Ok((verified_map, false));
         }
+        // Default private cache without `--allow-unpinned-base-cache` or external pins:
+        // fall through to force a clean cold build from pinned `sandbox.src_snapshot`!
     }
 
     // Fresh empty cache: materialize the exact pinned in-memory source snapshot into a private
@@ -4547,6 +4655,7 @@ fn run_independent_dual_kernel_recheck(
         leanchecker_paranoid_passed: true,
         leanchecker_paranoid_ms: lc_out.elapsed_ms,
         leanchecker_paranoid_sha256: ind_tools.leanchecker_paranoid_sha256,
+        exported_theorem_roots: required_theorems.iter().map(|s| (*s).to_string()).collect(),
     })
 }
 
@@ -4729,8 +4838,9 @@ pub fn run_verify_store_world_pcc_with_registration(
     let callee_store_pinned =
         sw_store_blake3.is_none() || args.expected_callee_store_blake3.is_some();
 
-    // R10 P1-1 pre-flight destination store provenance check (before rendering or invoking Lean;
-    // re-checked atomically under `StoreWorldStoreLock` during publication).
+    // R10 P1-1 + R11 P1 #1: resolve ONE immutable `StoreWorldPriorPin` at preflight (before
+    // rendering or invoking Lean), retain it, and enforce that EXACT pin under `StoreWorldStoreLock`
+    // during publication without re-resolving!
     let same_path_callee_pin: Option<String> = match (
         args.register_store.as_deref(),
         args.callee_store.as_deref(),
@@ -4741,16 +4851,19 @@ pub fn run_verify_store_world_pcc_with_registration(
         }
         _ => None,
     };
-    if let Some(ref reg_store_path) = args.register_store {
-        let (dest_json, _) = StoreWorldCalleeStore::resolve_store_paths(reg_store_path);
-        let dest_current_b3 = StoreWorldCalleeStore::read_index_blake3_if_exists(&dest_json)
-            .map_err(|e| PccElfError::new(e.code, e.message))?;
-        let _ = resolve_dest_store_prior_pin(
-            dest_current_b3.as_deref(),
-            expected_dest_pin.as_ref(),
-            same_path_callee_pin.as_deref(),
-        )?;
-    }
+    let required_dest_prior_pin: Option<StoreWorldPriorPin> =
+        if let Some(ref reg_store_path) = args.register_store {
+            let (dest_json, _) = StoreWorldCalleeStore::resolve_store_paths(reg_store_path);
+            let dest_current_b3 = StoreWorldCalleeStore::read_index_blake3_if_exists(&dest_json)
+                .map_err(|e| PccElfError::new(e.code, e.message))?;
+            Some(resolve_dest_store_prior_pin(
+                dest_current_b3.as_deref(),
+                expected_dest_pin.as_ref(),
+                same_path_callee_pin.as_deref(),
+            )?)
+        } else {
+            None
+        };
 
     let extract_store_world_bytes = |symbol: &str| -> Result<VerifiedStoreWorldSlice, PccElfError> {
         if let Some(vaddr_start) = args.vaddr {
@@ -4942,11 +5055,13 @@ pub fn run_verify_store_world_pcc_with_registration(
         .iter()
         .map(|(m, v)| (m.clone(), v.blake3().to_string()))
         .collect();
-    let authenticated_base_olean_pins = if base_oleans_authenticated {
-        Some(base_olean_pins.clone())
-    } else {
-        None
-    };
+    let authenticated_base_olean_pins = compute_authenticated_base_olean_pins(
+        &base_olean_pins,
+        base_oleans_authenticated,
+        semantics_pinned,
+        &args.trust,
+        &verified_toolchain.lean_binary_sha256,
+    );
     stage_admitted_store_world_base_oleans_from_verified(
         &verified_base_oleans,
         &sandbox.staged_base,
@@ -5114,6 +5229,12 @@ pub fn run_verify_store_world_pcc_with_registration(
             .iter()
             .map(|c| (c.callee_idx, c.target_offset))
             .collect();
+        let prior_pin = required_dest_prior_pin.as_ref().ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_DEST_STORE_PIN_REQUIRED",
+                "missing preflight StoreWorldPriorPin for --register-store",
+            )
+        })?;
         let (rec, contract_digest, store_index_blake3) = publish_verified_sw_callee_to_store(
             reg_store_path,
             canon_ids,
@@ -5123,8 +5244,7 @@ pub fn run_verify_store_world_pcc_with_registration(
             callee_target_offsets,
             &semantics_blake3,
             &trust_model,
-            expected_dest_pin.as_ref(),
-            same_path_callee_pin.as_deref(),
+            prior_pin,
         )?;
         Some(RegisteredStoreWorldCalleeReceipt {
             lean_module: canon_ids.lean_module().to_string(),
@@ -5403,10 +5523,15 @@ mod tests {
             read_and_hash_store_world_semantics_snapshot(&proof_dir).expect("sem v1");
         let lean_sha = blake3::hash(b"lean-4.35-binary-digest").to_hex().to_string();
 
-        // 1. Bare `.olean` without `base-oleans-manifest.json` -> E_PCC_OLEAN_CACHE_TAMPERED!
+        let diag_warm_trust = LeanTrustOptions {
+            allow_unpinned_base_cache: true,
+            ..LeanTrustOptions::default()
+        };
+
+        // 1a. Warm unpinned `--olean-dir` rejected PRE-ELABORATION by default (R11 P1 #3)!
         fs::write(olean_dir.join("NobleMemSem.olean"), b"BARE_FORGED_OLEAN")
             .expect("write bare olean");
-        let err_bare = ensure_store_world_oleans(
+        let err_unpinned_default = ensure_store_world_oleans(
             &snap_v1,
             Path::new("/nonexistent/lean"),
             &lean_sha,
@@ -5416,10 +5541,26 @@ mod tests {
             &sandbox,
             &LeanTrustOptions::default(),
         )
+        .expect_err("must reject unpinned warm --olean-dir pre-elaboration by default");
+        assert_eq!(err_unpinned_default.code, "E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN");
+
+        // 1b. Bare `.olean` without `base-oleans-manifest.json` under diagnostic opt-in -> E_PCC_OLEAN_CACHE_TAMPERED!
+        let err_bare = ensure_store_world_oleans(
+            &snap_v1,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v1,
+            Some(&olean_dir),
+            false,
+            &sandbox,
+            &diag_warm_trust,
+        )
         .expect_err("must reject bare unmanifested .olean");
         assert_eq!(err_bare.code, "E_PCC_OLEAN_CACHE_TAMPERED");
 
-        // 2. Populate valid manifested `.olean` set -> PASS!
+        // 2. Populate valid manifested `.olean` set:
+        //    - Default strict mode still refuses unpinned warm --olean-dir pre-elaboration!
+        //    - Explicit `--allow-unpinned-base-cache` allows diagnostic hit with `base_oleans_authenticated = false`.
         let mut modules = BTreeMap::new();
         for &m in STORE_WORLD_LEAN_MODULES {
             let payload = format!("VALID_SW_OLEAN_{m}_V1");
@@ -5445,7 +5586,7 @@ mod tests {
         )
         .expect("write manifest");
 
-        let (hit_oleans, hit_authenticated) = ensure_store_world_oleans(
+        let err_warm_strict = ensure_store_world_oleans(
             &snap_v1,
             Path::new("/nonexistent/lean"),
             &lean_sha,
@@ -5455,10 +5596,23 @@ mod tests {
             &sandbox,
             &LeanTrustOptions::default(),
         )
-        .expect("authentic manifested olean cache hits");
+        .expect_err("unpinned warm --olean-dir MUST fail closed pre-elaboration without --allow-unpinned-base-cache");
+        assert_eq!(err_warm_strict.code, "E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN");
+
+        let (hit_oleans, hit_authenticated) = ensure_store_world_oleans(
+            &snap_v1,
+            Path::new("/nonexistent/lean"),
+            &lean_sha,
+            &sem_v1,
+            Some(&olean_dir),
+            false,
+            &sandbox,
+            &diag_warm_trust,
+        )
+        .expect("authentic manifested olean cache hits under --allow-unpinned-base-cache");
         assert!(
             !hit_authenticated,
-            "warm unpinned cache without --require-pinned-oleans MUST report base_oleans_authenticated=false"
+            "warm unpinned cache under --allow-unpinned-base-cache MUST report base_oleans_authenticated=false"
         );
         let _ = &canon_olean_dir;
         assert_eq!(hit_oleans.len(), STORE_WORLD_LEAN_MODULES.len());
@@ -5486,7 +5640,7 @@ mod tests {
             Some(&olean_dir),
             false,
             &sandbox,
-            &LeanTrustOptions::default(),
+            &diag_warm_trust,
         )
         .expect_err("must reject stale warm --olean-dir after .lean source mutation");
         assert_eq!(err_stale.code, "E_PCC_OLEAN_CACHE_TAMPERED");
@@ -5530,7 +5684,7 @@ mod tests {
         .expect_err("mismatched expected_olean_blake3 must reject");
         assert_eq!(err_pin_mismatch.code, "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED");
 
-        ensure_store_world_oleans(
+        let (_pinned_hit, pinned_auth) = ensure_store_world_oleans(
             &snap_v1,
             Path::new("/nonexistent/lean"),
             &lean_sha,
@@ -5545,6 +5699,7 @@ mod tests {
             },
         )
         .expect("exact pinned oleans pass");
+        assert!(pinned_auth, "externally pinned warm cache MUST report base_oleans_authenticated=true");
 
         // 5. Symlinked `.olean` rejected fail-closed!
         #[cfg(unix)]
@@ -5562,7 +5717,7 @@ mod tests {
                 Some(&olean_dir),
                 false,
                 &sandbox,
-                &LeanTrustOptions::default(),
+                &diag_warm_trust,
             )
             .expect_err("symlinked olean must reject");
             assert_eq!(err_sym.code, "E_PCC_OLEAN_CACHE_TAMPERED");
@@ -5584,7 +5739,7 @@ mod tests {
             Some(&olean_dir),
             false,
             &sandbox,
-            &LeanTrustOptions::default(),
+            &diag_warm_trust,
         )
         .expect_err("must reject tampered olean bytes");
         assert_eq!(err_tamper.code, "E_PCC_OLEAN_CACHE_TAMPERED");
@@ -5955,48 +6110,45 @@ fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
             Vec::new(),
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            Some(&ExpectedDestStorePin::Absent),
-            None,
+            &StoreWorldPriorPin::Absent,
         )
         .expect("publish A into absent destination");
         assert_eq!(store_b3_a.len(), 64);
 
-        // R10 P1-1: registering B into a nonempty destination containing A WITHOUT a destination
-        // pin MUST fail closed with E_PCC_DEST_STORE_PIN_REQUIRED!
-        let err_dest_req = publish_verified_sw_callee_to_store(
-            &reg_dir,
-            &ids_b,
-            &vo_b,
-            &prog_b,
-            &shared_bytes,
-            Vec::new(),
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            None,
-            None,
-        )
-        .expect_err("nonempty destination without pin MUST fail with E_PCC_DEST_STORE_PIN_REQUIRED");
+        // R10 P1-1: preflight resolver rejects nonempty destination without a pin (`E_PCC_DEST_STORE_PIN_REQUIRED`)
+        // and rejects `absent` pin on a nonempty destination (`E_PCC_DEST_STORE_PIN_MISMATCH`)!
+        let err_dest_req = resolve_dest_store_prior_pin(Some(&store_b3_a), None, None)
+            .expect_err("nonempty destination without pin MUST fail with E_PCC_DEST_STORE_PIN_REQUIRED");
         assert_eq!(err_dest_req.code, "E_PCC_DEST_STORE_PIN_REQUIRED");
-
-        // R10 P1-1: `--expected-dest-store-blake3 absent` on a nonempty destination MUST fail
-        // closed with E_PCC_DEST_STORE_PIN_MISMATCH!
-        let err_dest_absent = publish_verified_sw_callee_to_store(
-            &reg_dir,
-            &ids_b,
-            &vo_b,
-            &prog_b,
-            &shared_bytes,
-            Vec::new(),
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
+        let err_dest_absent = resolve_dest_store_prior_pin(
+            Some(&store_b3_a),
             Some(&ExpectedDestStorePin::Absent),
             None,
         )
         .expect_err("absent pin on nonempty destination MUST fail with E_PCC_DEST_STORE_PIN_MISMATCH");
         assert_eq!(err_dest_absent.code, "E_PCC_DEST_STORE_PIN_MISMATCH");
+        // Under lock, publishing with `StoreWorldPriorPin::Absent` against nonempty destination ALSO fails closed!
+        let err_dest_absent_lock = publish_verified_sw_callee_to_store(
+            &reg_dir,
+            &ids_b,
+            &vo_b,
+            &prog_b,
+            &shared_bytes,
+            Vec::new(),
+            sem_b3,
+            "lean4.35+nanoda-8MB+leanchecker-paranoid",
+            &StoreWorldPriorPin::Absent,
+        )
+        .expect_err("absent pin on nonempty destination MUST fail with E_PCC_DEST_STORE_PIN_MISMATCH");
+        assert_eq!(err_dest_absent_lock.code, "E_PCC_DEST_STORE_PIN_MISMATCH");
 
-        // R10 P1-1: exact prior destination pin succeeds!
-        let pin_a = ExpectedDestStorePin::Exact(Blake3Hex::parse(&store_b3_a).unwrap());
+        // R10 P1-1 + R11 P1 #1: exact prior destination pin resolved once at preflight succeeds!
+        let pin_a = resolve_dest_store_prior_pin(
+            Some(&store_b3_a),
+            Some(&ExpectedDestStorePin::Exact(Blake3Hex::parse(&store_b3_a).unwrap())),
+            None,
+        )
+        .expect("resolve exact pin A");
         let (rec_b, _cd_b, store_b3_b) = publish_verified_sw_callee_to_store(
             &reg_dir,
             &ids_b,
@@ -6006,8 +6158,7 @@ fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
             Vec::new(),
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            Some(&pin_a),
-            None,
+            &pin_a,
         )
         .expect("publish B with matching exact prior destination pin");
         assert_ne!(store_b3_a, store_b3_b);
@@ -6061,7 +6212,7 @@ fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
         fs::write(&olean_conflict_src, b"CONFLICTING_OLEAN_A").unwrap();
         let vo_conflict =
             VerifiedOleanBytes::from_private_sandbox_build(&olean_conflict_src).unwrap();
-        let pin_b = ExpectedDestStorePin::Exact(Blake3Hex::parse(&store_b3_b).unwrap());
+        let pin_b = StoreWorldPriorPin::Exact(Blake3Hex::parse(&store_b3_b).unwrap());
         let err_conflict = publish_verified_sw_callee_to_store(
             &reg_dir,
             &ids_a,
@@ -6071,8 +6222,7 @@ fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
             Vec::new(),
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            Some(&pin_b),
-            None,
+            &pin_b,
         )
         .expect_err("conflicting registration for existing identity MUST fail");
         assert_eq!(err_conflict.code, "E_SW_STORE_HASH_MISMATCH");
@@ -6109,8 +6259,7 @@ fn bump_a_alpha_renamed(buf.u8 %st, %d: i64) -> i64 {
             Vec::new(),
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            Some(&pin_b),
-            None,
+            &pin_b,
         )
         .expect("alpha-renamed re-registration MUST succeed idempotently");
         verify_and_read_sw_callee_olean_binding_with_trust(&rec_a, sem_b3, &strict)
@@ -6248,7 +6397,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
         assert!(rendered.contains(&format!("#print axioms {}", outer_ids.lean_contract_theorem())));
 
         // R10 P1-1: Prior-index mismatch MUST fail closed with E_PCC_DEST_STORE_PIN_MISMATCH!
-        let stale_pin = ExpectedDestStorePin::Exact(Blake3Hex::parse(&"ff".repeat(32)).unwrap());
+        let stale_pin = StoreWorldPriorPin::Exact(Blake3Hex::parse(&"ff".repeat(32)).unwrap());
         let err_cas = publish_verified_sw_callee_to_store(
             &reg_dir,
             &ids_a,
@@ -6258,11 +6407,140 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
             Vec::new(),
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            Some(&stale_pin),
-            None,
+            &stale_pin,
         )
         .expect_err("stale prior-index pin MUST fail closed");
         assert_eq!(err_cas.code, "E_PCC_DEST_STORE_PIN_MISMATCH");
+
+        // R11 P1 #1: Same-path destination index disappearing between preflight and locked commit
+        // MUST fail closed with `E_PCC_DEST_STORE_PIN_MISMATCH` and NEVER weaken to `Absent`!
+        let vanish_dir = sandbox.cwd.join("sw_store_vanish");
+        let (_rec_v, _cd_v, store_b3_v) = publish_verified_sw_callee_to_store(
+            &vanish_dir,
+            &ids_a,
+            &vo_a,
+            &prog_a,
+            &shared_bytes,
+            Vec::new(),
+            sem_b3,
+            "lean4.35+nanoda-8MB+leanchecker-paranoid",
+            &StoreWorldPriorPin::Absent,
+        )
+        .expect("seed vanish store");
+        let preflight_same_path_pin =
+            resolve_dest_store_prior_pin(Some(&store_b3_v), None, Some(&store_b3_v))
+                .expect("preflight same-path pin resolves to Exact");
+        assert!(
+            matches!(preflight_same_path_pin, StoreWorldPriorPin::Exact(ref h) if h.as_str() == store_b3_v),
+            "same-path callee digest MUST resolve to StoreWorldPriorPin::Exact"
+        );
+        // Resolver itself must NEVER resolve a supplied same-path callee digest to Absent even if index is None!
+        let err_same_path_absent = resolve_dest_store_prior_pin(None, None, Some(&store_b3_v))
+            .expect_err("same-path callee digest on absent index MUST fail with E_PCC_DEST_STORE_PIN_MISMATCH");
+        assert_eq!(err_same_path_absent.code, "E_PCC_DEST_STORE_PIN_MISMATCH");
+        // Simulate destination index disappearing between preflight and commit:
+        let (vanish_json, _) = StoreWorldCalleeStore::resolve_store_paths(&vanish_dir);
+        fs::remove_file(&vanish_json).expect("remove destination index between preflight and commit");
+        let err_vanished = publish_verified_sw_callee_to_store(
+            &vanish_dir,
+            &ids_b,
+            &vo_b,
+            &prog_b,
+            &shared_bytes,
+            Vec::new(),
+            sem_b3,
+            "lean4.35+nanoda-8MB+leanchecker-paranoid",
+            &preflight_same_path_pin,
+        )
+        .expect_err("disappeared same-path destination index MUST fail closed with E_PCC_DEST_STORE_PIN_MISMATCH");
+        assert_eq!(err_vanished.code, "E_PCC_DEST_STORE_PIN_MISMATCH");
+        assert!(
+            !vanish_json.exists(),
+            "failed publish MUST NOT recreate the disappeared destination index"
+        );
+
+        // R11 P1 #2: `authenticated_base_olean_pins` is minted ONLY on release-pinned inputs!
+        let mut sample_pins = BTreeMap::new();
+        sample_pins.insert("NobleMemSem".to_string(), "aa".repeat(32));
+        assert!(
+            compute_authenticated_base_olean_pins(
+                &sample_pins,
+                true,
+                true,
+                &strict,
+                PINNED_LEAN_435_BINARY_SHA256
+            )
+            .is_some(),
+            "release-pinned cold/pinned-warm build MUST mint authenticated_base_olean_pins"
+        );
+        assert!(
+            compute_authenticated_base_olean_pins(
+                &sample_pins,
+                false,
+                true,
+                &strict,
+                PINNED_LEAN_435_BINARY_SHA256
+            )
+            .is_none(),
+            "unauthenticated base cache MUST emit authenticated_base_olean_pins: None"
+        );
+        let diag_unpinned_sem = LeanTrustOptions {
+            allow_unpinned_semantics: true,
+            ..LeanTrustOptions::default()
+        };
+        assert!(
+            compute_authenticated_base_olean_pins(
+                &sample_pins,
+                true,
+                true,
+                &diag_unpinned_sem,
+                PINNED_LEAN_435_BINARY_SHA256
+            )
+            .is_none(),
+            "--allow-unpinned-semantics cold build MUST emit authenticated_base_olean_pins: None"
+        );
+        let diag_unpinned_lean = LeanTrustOptions {
+            allow_unpinned_lean: true,
+            ..LeanTrustOptions::default()
+        };
+        assert!(
+            compute_authenticated_base_olean_pins(
+                &sample_pins,
+                true,
+                true,
+                &diag_unpinned_lean,
+                PINNED_LEAN_435_BINARY_SHA256
+            )
+            .is_none(),
+            "--allow-unpinned-lean cold build MUST emit authenticated_base_olean_pins: None"
+        );
+        let diag_custom_lean = LeanTrustOptions {
+            expected_lean_sha256: Some("cc".repeat(32)),
+            ..LeanTrustOptions::default()
+        };
+        assert!(
+            compute_authenticated_base_olean_pins(
+                &sample_pins,
+                true,
+                true,
+                &diag_custom_lean,
+                &"cc".repeat(32)
+            )
+            .is_none(),
+            "custom --expected-lean-sha256 cold build MUST emit authenticated_base_olean_pins: None"
+        );
+
+        // R11 P1 #3: `--register-store` forbids `--allow-unpinned-base-cache`!
+        let diag_base_cache = LeanTrustOptions {
+            allow_unpinned_base_cache: true,
+            ..LeanTrustOptions::default()
+        };
+        assert_eq!(
+            validate_sw_register_store_gate(Some(&reg_dir), true, false, None, &diag_base_cache)
+                .expect_err("--register-store MUST forbid --allow-unpinned-base-cache")
+                .code,
+            "E_PCC_REGISTER_REQUIRES_PINNED_TRUST"
+        );
 
         // R9 P1 #3 + R10 P2: Held exclusive `StoreWorldStoreLock` MUST fail closed with E_SW_STORE_LOCK_BUSY!
         let lock_dir = sandbox.cwd.join("locked_sw_store");
@@ -6273,7 +6551,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
             .expect_err("second concurrent lock MUST fail closed");
         assert_eq!(err_busy.code, "E_SW_STORE_LOCK_BUSY");
 
-        // R10 P1-3 + R9 P1 #4: Honest trust_model downgrades for unpinned callee store & unpinned base cache!
+        // R10 P1-3 + R11 P1 #3: Honest trust_model downgrades to `unpinned-dev` for unpinned callee store & unpinned base cache!
         assert_eq!(
             compute_store_world_trust_model_with_pins(
                 true,
@@ -6294,7 +6572,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
                 &strict,
                 PINNED_LEAN_435_BINARY_SHA256
             ),
-            "lean4.35+nanoda-8MB+unpinned-base-cache"
+            "unpinned-dev"
         );
         assert_eq!(
             compute_store_world_trust_model_with_pins(

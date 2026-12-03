@@ -274,6 +274,11 @@ pub struct LeanTrustOptions {
     /// When `true`, refuses any cached `.olean` entry unless every module has an explicit
     /// external/compiled-in BLAKE3 pin (`E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED`).
     pub require_pinned_oleans: bool,
+    /// Explicit diagnostic opt-in to reuse an unpinned warm `--olean-dir` without complete
+    /// external `--require-pinned-oleans --expected-olean-blake3` pins. Downgrades `trust_model`
+    /// to `"unpinned-dev"`, suppresses `authenticated_base_olean_pins`, and is ALWAYS forbidden
+    /// on `--register-store` (default: `false`, fail-closed `E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN`).
+    pub allow_unpinned_base_cache: bool,
 }
 
 #[derive(Clone, Debug)]

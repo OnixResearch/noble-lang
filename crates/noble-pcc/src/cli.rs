@@ -109,6 +109,7 @@ pub fn parse_lean_trust_options(args: &[String]) -> Result<LeanTrustOptions, Pcc
         None => std::collections::BTreeMap::new(),
     };
     let require_pinned_oleans = cli_has_flag(args, "--require-pinned-oleans");
+    let allow_unpinned_base_cache = cli_has_flag(args, "--allow-unpinned-base-cache");
     Ok(LeanTrustOptions {
         expected_lean_sha256,
         expected_libleanshared_sha256,
@@ -117,6 +118,7 @@ pub fn parse_lean_trust_options(args: &[String]) -> Result<LeanTrustOptions, Pcc
         expected_source_closure,
         expected_olean_blake3,
         require_pinned_oleans,
+        allow_unpinned_base_cache,
     })
 }
 
@@ -146,6 +148,50 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         out_path,
         require_independent_kernel,
         extraction_policy,
+    })
+}
+
+/// Parse `noble-pcc resolve-pinned` CLI flags fail-closed via `cli_arg_val_checked`
+/// (rejecting duplicate singleton flags and trailing/malformed `--pin` with `E_USAGE`, R11 P2).
+pub fn parse_resolve_pinned_args(rest: &[String]) -> Result<ResolvePinnedArgs, PccElfError> {
+    let store_path = cli_arg_val_checked(rest, "--store")?
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_USAGE",
+                "resolve-pinned requires --store <STORE.json>",
+            )
+        })?;
+    let ref_hash = cli_arg_val_checked(rest, "--ref-hash")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "resolve-pinned requires --ref-hash <H_REF>",
+        )
+    })?;
+    let pin = cli_arg_val_checked(rest, "--pin")?;
+    let target_cpu = cli_arg_val_checked(rest, "--target-cpu")?
+        .unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
+    let target_triple = cli_arg_val_checked(rest, "--target-triple")?
+        .unwrap_or_else(|| X86_64_TRIPLE.to_string());
+    let call_len = match cli_arg_val_checked(rest, "--call-len")? {
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                return Err(PccElfError::new(
+                    "E_USAGE",
+                    format!("invalid --call-len `{raw}` (expected non-negative u64)"),
+                ));
+            }
+        },
+        None => None,
+    };
+    Ok(ResolvePinnedArgs {
+        store_path,
+        ref_hash,
+        pin,
+        target_cpu,
+        target_triple,
+        call_len,
     })
 }
 
@@ -436,51 +482,15 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             true
         }
         "resolve-pinned" => {
-            let store_path = match cli_arg_val(rest, "--store") {
-                Some(p) => PathBuf::from(p),
-                None => {
+            let pargs = match parse_resolve_pinned_args(rest) {
+                Ok(a) => a,
+                Err(err) => {
                     println!(
                         "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"resolve-pinned requires --store <STORE.json>"})
+                        serde_json::json!({"status":"error","verified":false,"code":err.code,"error":err.message})
                     );
                     std::process::exit(2);
                 }
-            };
-            let ref_hash = match cli_arg_val(rest, "--ref-hash") {
-                Some(h) => h,
-                None => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"resolve-pinned requires --ref-hash <H_REF>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let pin = cli_arg_val(rest, "--pin");
-            let target_cpu =
-                cli_arg_val(rest, "--target-cpu").unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
-            let target_triple =
-                cli_arg_val(rest, "--target-triple").unwrap_or_else(|| X86_64_TRIPLE.to_string());
-            let call_len = match cli_arg_val(rest, "--call-len") {
-                Some(raw) => match raw.trim().parse::<u64>() {
-                    Ok(n) => Some(n),
-                    Err(_) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":format!("invalid --call-len `{raw}` (expected non-negative u64)")})
-                        );
-                        std::process::exit(2);
-                    }
-                },
-                None => None,
-            };
-            let pargs = ResolvePinnedArgs {
-                store_path,
-                ref_hash,
-                pin,
-                target_cpu,
-                target_triple,
-                call_len,
             };
             match run_resolve_pinned(&pargs) {
                 Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
@@ -1472,6 +1482,7 @@ mod tests {
                 leanchecker_paranoid_passed: true,
                 leanchecker_paranoid_ms: 210,
                 leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                exported_theorem_roots: Vec::new(),
             }),
         };
 
@@ -1615,5 +1626,35 @@ mod tests {
                 .code,
             "E_USAGE"
         );
+
+        // R11 P2: resolve-pinned --pin uses cli_arg_val_checked (rejects trailing & duplicate --pin)
+        let base_pinned = ["--store", "/tmp/store.json", "--ref-hash", &"22".repeat(32)];
+        let mut trailing_pin = base_pinned.to_vec();
+        trailing_pin.push("--pin");
+        assert_eq!(
+            parse_resolve_pinned_args(&to_args(&trailing_pin))
+                .expect_err("trailing --pin on resolve-pinned MUST fail with E_USAGE")
+                .code,
+            "E_USAGE"
+        );
+        let mut dup_resolve_pin = base_pinned.to_vec();
+        dup_resolve_pin.extend_from_slice(&["--pin", "aaaa", "--pin", "bbbb"]);
+        assert_eq!(
+            parse_resolve_pinned_args(&to_args(&dup_resolve_pin))
+                .expect_err("duplicate --pin on resolve-pinned MUST fail with E_USAGE")
+                .code,
+            "E_USAGE"
+        );
+        let mut valid_resolve_pin = base_pinned.to_vec();
+        valid_resolve_pin.extend_from_slice(&["--pin", "deadbeef"]);
+        let parsed_pin = parse_resolve_pinned_args(&to_args(&valid_resolve_pin))
+            .expect("valid resolve-pinned --pin must parse");
+        assert_eq!(parsed_pin.pin.as_deref(), Some("deadbeef"));
+
+        // R11 P1 #3: --allow-unpinned-base-cache parses into LeanTrustOptions
+        let trust_unpinned_cache =
+            parse_lean_trust_options(&to_args(&["--allow-unpinned-base-cache"]))
+                .expect("valid --allow-unpinned-base-cache must parse");
+        assert!(trust_unpinned_cache.allow_unpinned_base_cache);
     }
 }

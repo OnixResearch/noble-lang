@@ -293,21 +293,25 @@ function validateStoreWorldPccReceipt(receipt, label) {
   return receipt;
 }
 
-function verifyFinalElfLeafPcc({ leaf, elfPath, vaddr, outPath, oleanDir, verifyEnv }) {
+function verifyFinalElfLeafPcc({ leaf, elfPath, vaddr, outPath, oleanDir, expectedOleanPinsCsv = null, verifyEnv }) {
   const vaddrHex = `0x${vaddr.toString(16)}`;
+  const args = [
+    'verify-leaf-pcc',
+    '--leaf', leaf,
+    '--elf', elfPath,
+    '--vaddr', vaddrHex,
+    '--proof-dir', PROOF_DIR,
+    '--olean-dir', oleanDir,
+    '--lean-bin', LEAN_BIN,
+    '--independent-kernel',
+    '--out', outPath,
+  ];
+  if (expectedOleanPinsCsv) {
+    args.push('--require-pinned-oleans', '--expected-olean-blake3', expectedOleanPinsCsv);
+  }
   const res = runCmd(
     NOBLE_PCC_BIN,
-    [
-      'verify-leaf-pcc',
-      '--leaf', leaf,
-      '--elf', elfPath,
-      '--vaddr', vaddrHex,
-      '--proof-dir', PROOF_DIR,
-      '--olean-dir', oleanDir,
-      '--lean-bin', LEAN_BIN,
-      '--independent-kernel',
-      '--out', outPath,
-    ],
+    args,
     { env: verifyEnv },
   );
   assert.equal(
@@ -319,21 +323,25 @@ function verifyFinalElfLeafPcc({ leaf, elfPath, vaddr, outPath, oleanDir, verify
   return validateLeafPccReceipt(receipt, { leaf, outPath });
 }
 
-async function verifyFinalElfLeafPccAsync({ leaf, elfPath, vaddr, outPath, oleanDir, verifyEnv }) {
+async function verifyFinalElfLeafPccAsync({ leaf, elfPath, vaddr, outPath, oleanDir, expectedOleanPinsCsv = null, verifyEnv }) {
   const vaddrHex = `0x${vaddr.toString(16)}`;
+  const args = [
+    'verify-leaf-pcc',
+    '--leaf', leaf,
+    '--elf', elfPath,
+    '--vaddr', vaddrHex,
+    '--proof-dir', PROOF_DIR,
+    '--olean-dir', oleanDir,
+    '--lean-bin', LEAN_BIN,
+    '--independent-kernel',
+    '--out', outPath,
+  ];
+  if (expectedOleanPinsCsv) {
+    args.push('--require-pinned-oleans', '--expected-olean-blake3', expectedOleanPinsCsv);
+  }
   const res = await runCmdAsync(
     NOBLE_PCC_BIN,
-    [
-      'verify-leaf-pcc',
-      '--leaf', leaf,
-      '--elf', elfPath,
-      '--vaddr', vaddrHex,
-      '--proof-dir', PROOF_DIR,
-      '--olean-dir', oleanDir,
-      '--lean-bin', LEAN_BIN,
-      '--independent-kernel',
-      '--out', outPath,
-    ],
+    args,
     { env: verifyEnv },
   );
   assert.equal(
@@ -902,9 +910,14 @@ async function main() {
     assert.equal(chBuild7J.resp_cmd_router_vaddr, `0x${chSlot6Vaddr.toString(16).padStart(8, '0')}`);
     assert.equal(qemuBuild7J.resp_cmd_router_vaddr, `0x${qemuSlot6Vaddr.toString(16).padStart(8, '0')}`);
 
-    // Warm leafOleanDir sequentially on CH slots 0..4
+    // Warm leafOleanDir sequentially on CH slots 0..4, carrying forward authenticated_base_olean_pins!
     const chReceiptArgs = [];
     const chSlotReceipts = [];
+    const leafBasePins = {};
+    const formatLeafBasePinsCsv = () => {
+      const entries = Object.entries(leafBasePins);
+      return entries.length > 0 ? entries.map(([mod, hash]) => `${mod}=${hash}`).join(',') : null;
+    };
     for (let i = 0; i < 5; i++) {
       const spec = leafSpecs[i];
       const vaddrStart = baseChVaddr + i * 512;
@@ -915,8 +928,15 @@ async function main() {
         vaddr: vaddrStart,
         outPath: rPath,
         oleanDir: leafOleanDir,
+        expectedOleanPinsCsv: formatLeafBasePinsCsv(),
         verifyEnv,
       });
+      assert.ok(
+        rJ.authenticated_base_olean_pins &&
+          Object.keys(rJ.authenticated_base_olean_pins).length > 0,
+        `CH Slot ${i} (${spec.leaf}) MUST emit authenticated_base_olean_pins`,
+      );
+      Object.assign(leafBasePins, rJ.authenticated_base_olean_pins);
       assert.equal(rJ.text_size_bytes, spec.expectedBytes);
       assert.equal(rJ.text_blake3, spec.expectedBlake3);
       chSlotReceipts.push({ slot: i, fn_name: spec.leaf, vaddr: `0x${vaddrStart.toString(16)}`, receipt: rJ });
@@ -928,6 +948,8 @@ async function main() {
     }
 
     // Parallel warm verification for CH slot 5 + ALL 6 QEMU leaf slots + matched-`-O2` 6-kernel baseline slots
+    const leafBasePinsCsv = formatLeafBasePinsCsv();
+    assert.ok(leafBasePinsCsv, 'accumulated leaf authenticated_base_olean_pins MUST be non-empty');
     const baseCh6Vaddr = Number(chBuild6J.elf_audit.verified_section_vaddr);
     const chSlot5Path = path.join(workDir, `pcc-ch-slot5-${leafSpecs[5].leaf}.json`);
     const qemuLeafPaths = Array.from({ length: 6 }, (_, i) =>
@@ -943,6 +965,7 @@ async function main() {
         vaddr: baseChVaddr + 5 * 512,
         outPath: chSlot5Path,
         oleanDir: leafOleanDir,
+        expectedOleanPinsCsv: leafBasePinsCsv,
         verifyEnv,
       }),
       Promise.all(
@@ -953,6 +976,7 @@ async function main() {
             vaddr: baseQemuVaddr + i * 512,
             outPath: qemuLeafPaths[i],
             oleanDir: leafOleanDir,
+            expectedOleanPinsCsv: leafBasePinsCsv,
             verifyEnv,
           }),
         ),
@@ -965,6 +989,7 @@ async function main() {
             vaddr: baseCh6Vaddr + i * 512,
             outPath: ch6LeafPaths[i],
             oleanDir: leafOleanDir,
+            expectedOleanPinsCsv: leafBasePinsCsv,
             verifyEnv,
           }),
         ),
@@ -1335,6 +1360,8 @@ async function main() {
         '--vaddr', `0x${tamperSlot6Vaddr.toString(16)}`,
         '--proof-dir', PROOF_DIR,
         '--olean-dir', swOleanDir,
+        '--require-pinned-oleans',
+        '--expected-olean-blake3', swBaseOleanPinsCsv,
         '--lean-bin', LEAN_BIN,
       ],
       { env: verifyEnv },

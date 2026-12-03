@@ -208,6 +208,7 @@ function summarizePccLayer(pcc, ssaRelPath) {
       nanoda_decls: pcc.independent_kernel_recheck.nanoda_declarations_checked,
       nanoda_stack_size_bytes: pcc.independent_kernel_recheck.nanoda_stack_size_bytes,
       export_blake3: pcc.independent_kernel_recheck.export_blake3,
+      exported_theorem_roots: pcc.independent_kernel_recheck.exported_theorem_roots ?? [],
       leanchecker_paranoid_passed: pcc.independent_kernel_recheck.leanchecker_paranoid_passed,
       leanchecker_paranoid_ms: pcc.independent_kernel_recheck.leanchecker_paranoid_ms,
     },
@@ -625,7 +626,7 @@ function buildAndRunSiliconFuzz(tmpDir, l1Hex, l2Hex, l3Hex) {
   const rng = makeSplitMix64(0x20261203a55a2c01n);
   const L1_CASES = 5500;
   const L2_CASES = 5500;
-  const L3_CASES = 1100;
+  const L3_CASES = 5500;
 
   // Build Layer-1 test vectors (directed boundary + randomized)
   const l1Cases = [];
@@ -869,7 +870,7 @@ function buildAndRunSiliconFuzz(tmpDir, l1Hex, l2Hex, l3Hex) {
   assert.equal(hwStats.kv_batch_outer.wire_mutations, 0, 'kv_batch_outer wire mutations');
   assert.ok(hwStats.kv_slot_commit.executed_cases >= 5500);
   assert.ok(hwStats.kv_batch_apply.executed_cases >= 5500);
-  assert.ok(hwStats.kv_batch_outer.executed_cases >= 1000);
+  assert.ok(hwStats.kv_batch_outer.executed_cases >= 5500);
 
   return {
     kv_slot_commit: {
@@ -919,6 +920,8 @@ function buildAndRunSiliconFuzz(tmpDir, l1Hex, l2Hex, l3Hex) {
 function main() {
   const gitInfo = getGitCommitAndCheckClean();
   assertZeroOleansInProofs();
+  const startupNobleLowerSha256 = sha256File(NOBLE_LOWER_BIN);
+  const startupNoblePccSha256 = sha256File(NOBLE_PCC_BIN);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nssa2c-chain-'));
   const calleeStoreDir = path.join(tmpDir, 'sw-callee-store');
@@ -1156,15 +1159,24 @@ function main() {
         l2Pcc.independent_kernel_recheck.nanoda_declarations_checked,
       'Depth-3 export must check transitive child + grandchild declarations'
     );
+    const l3Roots = l3Pcc.independent_kernel_recheck.exported_theorem_roots ?? [];
+    assert.ok(
+      l3Roots.some((r) => r === 'sw_callee_universal_res_0' || r.endsWith('.sw_callee_universal_res_0')),
+      `L3 exported_theorem_roots MUST explicitly contain direct child universal root sw_callee_universal_res_0 (got ${JSON.stringify(l3Roots)})`
+    );
+    assert.ok(
+      l3Roots.some((r) => r === 'sw_callee_universal_res_0_0' || r.endsWith('.sw_callee_universal_res_0_0')),
+      `L3 exported_theorem_roots MUST explicitly contain transitive grandchild universal root sw_callee_universal_res_0_0 (got ${JSON.stringify(l3Roots)})`
+    );
 
     console.log(
-      `  kv_batch_outer: ${l3Pcc.linked_text_len} B (${l3Pcc.caller_len} B caller + linked kv_batch_apply -> kv_slot_commit) | lean=${l3Pcc.lean_ms}ms | nanoda=${l3Pcc.independent_kernel_recheck.nanoda_ms}ms (${l3Pcc.independent_kernel_recheck.nanoda_declarations_checked} decls) | paranoid=${l3Pcc.independent_kernel_recheck.leanchecker_paranoid_ms}ms`
+      `  kv_batch_outer: ${l3Pcc.linked_text_len} B (${l3Pcc.caller_len} B caller + linked kv_batch_apply -> kv_slot_commit) | lean=${l3Pcc.lean_ms}ms | nanoda=${l3Pcc.independent_kernel_recheck.nanoda_ms}ms (${l3Pcc.independent_kernel_recheck.nanoda_declarations_checked} decls, ${l3Roots.length} roots) | paranoid=${l3Pcc.independent_kernel_recheck.leanchecker_paranoid_ms}ms`
     );
 
     // =========================================================================
     // [Stage 4] Live AMD Zen 5 PROT_NONE + 2 KiB Poisoned-Stack Silicon Fuzzing
     // =========================================================================
-    console.log('[Stage 4/6] Running live AMD Zen 5 PROT_NONE + 2 KiB poisoned-stack silicon fuzzing (L1: 5,500 | L2: 5,500 | L3: 1,100)...');
+    console.log('[Stage 4/6] Running live AMD Zen 5 PROT_NONE + 2 KiB poisoned-stack silicon fuzzing (L1: 5,500 | L2: 5,500 | L3: 5,500)...');
     const silicon = buildAndRunSiliconFuzz(
       tmpDir,
       l1Pcc.verified_linked_text_hex,
@@ -1218,6 +1230,9 @@ function main() {
         LEAN_BIN,
         '--olean-dir',
         freshBaseOleanDir,
+        '--require-pinned-oleans',
+        '--expected-olean-blake3',
+        baseOleanPinsCsv,
       ]);
       assert.notEqual(r.status, 0, 'NC-1 tampered callee byte MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'NC-1');
@@ -1622,6 +1637,18 @@ function main() {
     // =========================================================================
     console.log('[Stage 6/6] Verifying 0 .olean files in proofs/ and writing canonical receipt...');
     assertZeroOleansInProofs();
+    const endNobleLowerSha256 = sha256File(NOBLE_LOWER_BIN);
+    const endNoblePccSha256 = sha256File(NOBLE_PCC_BIN);
+    assert.equal(
+      endNobleLowerSha256,
+      startupNobleLowerSha256,
+      'noble-lower binary changed during harness execution'
+    );
+    assert.equal(
+      endNoblePccSha256,
+      startupNoblePccSha256,
+      'noble-pcc binary changed during harness execution'
+    );
 
     const receipt = {
       milestone: 'NSSA-2C',
@@ -1631,8 +1658,8 @@ function main() {
       git_dirty: gitInfo.git_dirty,
       host: os.hostname(),
       cpu_model: getCpuModel(),
-      noble_lower_sha256: sha256File(NOBLE_LOWER_BIN),
-      noble_pcc_sha256: sha256File(NOBLE_PCC_BIN),
+      noble_lower_sha256: startupNobleLowerSha256,
+      noble_pcc_sha256: startupNoblePccSha256,
       semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
       store_index_blake3_after_layer1: pin1,
       store_index_blake3_after_layer2: pin2,

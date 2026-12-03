@@ -6,7 +6,7 @@ use noble_pcc::cli::{
     cli_arg_val, cli_arg_val_checked, cli_has_flag, parse_lean_trust_options, try_dispatch_pcc_cli,
 };
 use noble_pcc::linkset::{authorize_now, check_locked, AdmitPolicy, LinksetManifest};
-use noble_pcc::pcc_elf::{DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR};
+use noble_pcc::pcc_elf::{PccElfError, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR};
 use noble_pcc::pcc_linked::{
     list_contracts_json, run_verify_linked_pcc_with_profile, VerifyLinkedPccArgs,
     DEFAULT_LINKED_LEAN_TIMEOUT_MS,
@@ -338,6 +338,22 @@ fn dispatch_admit_linkset(rest: &[String]) {
     }
 }
 
+/// Validate BOTH `--ssa` and `--nssa` unconditionally via `cli_arg_val_checked` (R11 P2).
+/// Never short-circuits `--nssa` validation when `--ssa` is present, and rejects when both
+/// aliases are supplied or either is malformed/duplicated with `E_USAGE`.
+fn parse_store_world_ssa_arg(rest: &[String]) -> Result<Option<PathBuf>, PccElfError> {
+    let ssa = cli_arg_val_checked(rest, "--ssa")?;
+    let nssa = cli_arg_val_checked(rest, "--nssa")?;
+    match (ssa, nssa) {
+        (Some(_), Some(_)) => Err(PccElfError::new(
+            "E_USAGE",
+            "verify-store-world-pcc: --ssa and --nssa are mutually exclusive aliases",
+        )),
+        (Some(p), None) | (None, Some(p)) => Ok(Some(PathBuf::from(p))),
+        (None, None) => Ok(None),
+    }
+}
+
 fn dispatch_verify_store_world_pcc(rest: &[String]) {
     let checked_arg = |flag: &str| -> Option<String> {
         match cli_arg_val_checked(rest, flag) {
@@ -356,9 +372,21 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
             }
         }
     };
-    let ssa_path = checked_arg("--ssa")
-        .or_else(|| checked_arg("--nssa"))
-        .map(PathBuf::from);
+    let ssa_path = match parse_store_world_ssa_arg(rest) {
+        Ok(p) => p,
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "verified": false,
+                    "error_code": err.code,
+                    "error": err.message,
+                })
+            );
+            std::process::exit(2);
+        }
+    };
     let program_raw = checked_arg("--program");
     if ssa_path.is_some() == program_raw.is_some() {
         println!(
@@ -598,4 +626,50 @@ fn main() {
     }
     print_usage();
     std::process::exit(2);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn store_world_ssa_and_nssa_validated_without_short_circuit() {
+        assert_eq!(
+            parse_store_world_ssa_arg(&to_args(&["--ssa", "a.nssa"]))
+                .expect("valid --ssa"),
+            Some(PathBuf::from("a.nssa"))
+        );
+        assert_eq!(
+            parse_store_world_ssa_arg(&to_args(&["--nssa", "b.nssa"]))
+                .expect("valid --nssa"),
+            Some(PathBuf::from("b.nssa"))
+        );
+        assert_eq!(
+            parse_store_world_ssa_arg(&to_args(&["--program", "wire_echo_be"]))
+                .expect("neither --ssa nor --nssa"),
+            None
+        );
+
+        // Both supplied -> E_USAGE
+        let err_both = parse_store_world_ssa_arg(&to_args(&["--ssa", "a.nssa", "--nssa", "b.nssa"]))
+            .expect_err("supplying both --ssa and --nssa MUST fail with E_USAGE");
+        assert_eq!(err_both.code, "E_USAGE");
+
+        // Valid --ssa followed by malformed/trailing --nssa -> MUST NOT short-circuit!
+        let err_trailing_nssa =
+            parse_store_world_ssa_arg(&to_args(&["--ssa", "a.nssa", "--nssa"]))
+                .expect_err("trailing --nssa alongside valid --ssa MUST fail with E_USAGE");
+        assert_eq!(err_trailing_nssa.code, "E_USAGE");
+
+        // Valid --ssa followed by duplicate --nssa -> MUST fail with E_USAGE
+        let err_dup_nssa = parse_store_world_ssa_arg(&to_args(&[
+            "--ssa", "a.nssa", "--nssa", "b.nssa", "--nssa", "c.nssa",
+        ]))
+        .expect_err("duplicate --nssa alongside --ssa MUST fail with E_USAGE");
+        assert_eq!(err_dup_nssa.code, "E_USAGE");
+    }
 }
