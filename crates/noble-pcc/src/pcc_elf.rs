@@ -5,17 +5,20 @@
 //!   Legacy v1 notes or any note smuggling `lean_proof_tactic` / unknown keys fail closed with
 //!   `E_PCC_UNTRUSTED_TACTIC_FORBIDDEN`.
 //! - **Loader-view ELF64 binding**: Parses `PT_LOAD` + `PT_DYNAMIC` + `.dynsym`, rejects `W+X`
-//!   segments (`E_PCC_WX_SEGMENT`), overlapping `PT_LOAD` ranges (`E_PCC_OVERLAPPING_PT_LOAD`),
-//!   multiple executable `PT_LOAD` segments (`E_PCC_MULTIPLE_EXEC_SEGMENTS`), executable
-//!   `PT_GNU_STACK` (`E_PCC_EXEC_STACK_FORBIDDEN`), `PT_TLS` (`E_PCC_TLS_FORBIDDEN`),
-//!   `DT_NEEDED` (`E_PCC_DT_NEEDED_FORBIDDEN`), `DT_TEXTREL`/`DF_TEXTREL`
-//!   (`E_PCC_TEXTREL_FORBIDDEN`), `.init_array`/`DT_INIT` (`E_PCC_UNVERIFIED_INIT_ARRAY`),
-//!   `.fini_array`/`.fini`/`DT_FINI`/`DT_FINI_ARRAY` (`E_PCC_UNVERIFIED_FINI_ARRAY`),
-//!   `DT_RELR`/`SHT_RELR` (`E_PCC_RELR_FORBIDDEN`), `STT_GNU_IFUNC`
-//!   (`E_PCC_IFUNC_FORBIDDEN`), `STB_WEAK` (`E_PCC_WEAK_SYMBOL_FORBIDDEN`), duplicate symbols
-//!   (`E_PCC_DUPLICATE_SYMBOL`), `DT_SYMTAB`/`DT_STRTAB`/`.symtab`/`.dynsym`/`.text`/`PT_LOAD`
-//!   splits (`E_PCC_LOADER_VIEW_MISMATCH`), and relocations overlapping function code
-//!   (`E_PCC_RELOC_IN_FUNC`).
+//!   segments (`E_PCC_WX_SEGMENT`), overlapping `PT_LOAD` byte/4 KiB page ranges
+//!   (`E_PCC_OVERLAPPING_PT_LOAD`, `E_PCC_ELF_PAGE_OVERLAP`), `PT_LOAD` page/alignment
+//!   incongruence (`E_PCC_ELF_PAGE_CONGRUENCE`), multiple executable `PT_LOAD` segments
+//!   (`E_PCC_MULTIPLE_EXEC_SEGMENTS`), multiple `PT_DYNAMIC` program headers
+//!   (`E_PCC_ELF_MULTIPLE_PT_DYNAMIC`), executable `PT_GNU_STACK` (`E_PCC_EXEC_STACK_FORBIDDEN`),
+//!   `PT_TLS` (`E_PCC_TLS_FORBIDDEN`), `DT_NEEDED` (`E_PCC_DT_NEEDED_FORBIDDEN`),
+//!   `DT_FILTER`/`DT_AUXILIARY`/`DT_AUDIT`/`DT_DEPAUDIT` (`E_PCC_ELF_FORBIDDEN_DYNAMIC_DEP`),
+//!   `DT_TEXTREL`/`DF_TEXTREL` (`E_PCC_TEXTREL_FORBIDDEN`), `.init_array`/`DT_INIT`
+//!   (`E_PCC_UNVERIFIED_INIT_ARRAY`), `.fini_array`/`.fini`/`DT_FINI`/`DT_FINI_ARRAY`
+//!   (`E_PCC_UNVERIFIED_FINI_ARRAY`), `DT_RELR`/`SHT_RELR` (`E_PCC_RELR_FORBIDDEN`),
+//!   `STT_GNU_IFUNC` (`E_PCC_IFUNC_FORBIDDEN`), `STB_WEAK` (`E_PCC_WEAK_SYMBOL_FORBIDDEN`),
+//!   duplicate symbols (`E_PCC_DUPLICATE_SYMBOL`), `DT_SYMTAB`/`DT_STRTAB`/`.symtab`/`.dynsym`/
+//!   `.text`/`PT_LOAD` splits (`E_PCC_LOADER_VIEW_MISMATCH`), and relocations overlapping function
+//!   code (`E_PCC_RELOC_IN_FUNC`).
 //! - **Consumer-owned Lean 4.35 theorem + programmatic environment audit**: Interpolates ONLY
 //!   typed hex bytes and parsed `NobleSsaSem.Program` constructors into the fixed consumer-owned
 //!   System V ABI theorem (`X86_64Sem.abiRefines`), executes Lean in an isolated read-only
@@ -119,6 +122,8 @@ const ELF64_SYM_SIZE: usize = 24;
 const ELF64_RELA_SIZE: usize = 24;
 const ELF64_REL_SIZE: usize = 16;
 const ELF64_DYN_SIZE: usize = 16;
+const ELF_PAGE_SIZE: u64 = 4096;
+const ELF_PAGE_MASK: u64 = ELF_PAGE_SIZE - 1;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
@@ -174,6 +179,10 @@ const DT_PREINIT_ARRAYSZ: i64 = 33;
 const DT_RELRSZ: i64 = 35;
 const DT_RELR: i64 = 36;
 const DT_RELRENT: i64 = 37;
+const DT_DEPAUDIT: i64 = 0x6fff_fefb;
+const DT_AUDIT: i64 = 0x6fff_fefc;
+const DT_AUXILIARY: i64 = 0x7fff_fffd;
+const DT_FILTER: i64 = 0x7fff_ffff;
 const DF_TEXTREL: u64 = 0x4;
 
 // Standard non-resolver x86_64 relocation types permitted strictly outside the certified function.
@@ -441,6 +450,7 @@ struct Elf64Phdr {
     p_vaddr: u64,
     p_filesz: u64,
     p_memsz: u64,
+    p_align: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -742,6 +752,8 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
                 .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_filesz"))?;
             let p_memsz = read_u64_le(bytes, base + 40)
                 .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_memsz"))?;
+            let p_align = read_u64_le(bytes, base + 48)
+                .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_align"))?;
 
             if matches!(p_type, PT_LOAD | PT_DYNAMIC) && p_filesz > 0 {
                 let off_u = usize::try_from(p_offset).map_err(|_| {
@@ -771,6 +783,7 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
                 p_vaddr,
                 p_filesz,
                 p_memsz,
+                p_align,
             });
         }
     }
@@ -873,7 +886,7 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
     })
 }
 
-fn scan_dynamic_entries(dyn_bytes: &[u8], info: &mut DynamicInfo) -> Result<(), PccElfError> {
+fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<DynamicInfo, PccElfError> {
     if dyn_bytes.len() < ELF64_DYN_SIZE || !dyn_bytes.len().is_multiple_of(ELF64_DYN_SIZE) {
         return Err(PccElfError::new(
             "E_PCC_LOADER_VIEW_MISMATCH",
@@ -883,6 +896,7 @@ fn scan_dynamic_entries(dyn_bytes: &[u8], info: &mut DynamicInfo) -> Result<(), 
             ),
         ));
     }
+    let mut info = DynamicInfo::default();
     let count = dyn_bytes.len() / ELF64_DYN_SIZE;
     let mut saw_dt_null = false;
     for i in 0..count {
@@ -903,6 +917,21 @@ fn scan_dynamic_entries(dyn_bytes: &[u8], info: &mut DynamicInfo) -> Result<(), 
                     "E_PCC_DT_NEEDED_FORBIDDEN",
                     format!(
                         "ELF dynamic table contains forbidden DT_NEEDED dependency (d_val=0x{d_val:x})"
+                    ),
+                ));
+            }
+            DT_FILTER | DT_AUXILIARY | DT_AUDIT | DT_DEPAUDIT => {
+                let tag_name = match d_tag {
+                    DT_FILTER => "DT_FILTER",
+                    DT_AUXILIARY => "DT_AUXILIARY",
+                    DT_AUDIT => "DT_AUDIT",
+                    DT_DEPAUDIT => "DT_DEPAUDIT",
+                    _ => unreachable!(),
+                };
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_FORBIDDEN_DYNAMIC_DEP",
+                    format!(
+                        "ELF dynamic table contains forbidden loader-recognized dependency/audit tag {tag_name} (0x{d_tag:x}, d_val=0x{d_val:x})"
                     ),
                 ));
             }
@@ -1030,7 +1059,7 @@ fn scan_dynamic_entries(dyn_bytes: &[u8], info: &mut DynamicInfo) -> Result<(), 
             ),
         ));
     }
-    Ok(())
+    Ok(info)
 }
 
 fn validate_symtab_stride(
@@ -1528,11 +1557,14 @@ fn extract_elf_symbol_text_impl(
 
     // 1. Validate Program Headers:
     //    - Reject ANY `PT_LOAD` segment that is simultaneously Writable and Executable (`PF_W | PF_X`).
-    //    - Reject overlapping `PT_LOAD` virtual-address ranges (`E_PCC_OVERLAPPING_PT_LOAD`).
+    //    - Enforce 4 KiB page congruence `(p_offset & 0xfff) == (p_vaddr & 0xfff)` and `p_align`
+    //      congruence for every non-empty `PT_LOAD` segment (`E_PCC_ELF_PAGE_CONGRUENCE`).
+    //    - Reject overlapping `PT_LOAD` byte ranges (`E_PCC_OVERLAPPING_PT_LOAD`) AND overlapping
+    //      4 KiB page-rounded virtual ranges (`E_PCC_ELF_PAGE_OVERLAP`).
     //    - Reject executable `PT_GNU_STACK` (`E_PCC_EXEC_STACK_FORBIDDEN`).
     //    - Reject `PT_TLS` (`E_PCC_TLS_FORBIDDEN`).
     //    - Require at most one (and for `ET_DYN`/`ET_EXEC` exact one) `PF_X` `PT_LOAD` segment.
-    let mut load_ranges: Vec<(usize, u64, u64)> = Vec::new();
+    let mut load_ranges: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
     let mut exec_load_count = 0usize;
     for (idx, ph) in elf.phdrs.iter().enumerate() {
         match ph.p_type {
@@ -1561,18 +1593,82 @@ fn extract_elf_symbol_text_impl(
                         format!("PT_LOAD segment {idx} vaddr+memsz overflow"),
                     )
                 })?;
-                for &(prev_idx, prev_start, prev_end) in &load_ranges {
-                    if ph.p_vaddr < prev_end && prev_start < seg_end {
+                if ph.p_memsz > 0 {
+                    if (ph.p_offset & ELF_PAGE_MASK) != (ph.p_vaddr & ELF_PAGE_MASK) {
                         return Err(PccElfError::new(
-                            "E_PCC_OVERLAPPING_PT_LOAD",
+                            "E_PCC_ELF_PAGE_CONGRUENCE",
                             format!(
-                                "PT_LOAD segment {idx} [0x{:x}, 0x{seg_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})",
-                                ph.p_vaddr
+                                "PT_LOAD segment {idx} violates 4 KiB page congruence: p_offset=0x{:x} (mod 0x{:x}=0x{:x}) != p_vaddr=0x{:x} (mod 0x{:x}=0x{:x})",
+                                ph.p_offset,
+                                ELF_PAGE_SIZE,
+                                ph.p_offset & ELF_PAGE_MASK,
+                                ph.p_vaddr,
+                                ELF_PAGE_SIZE,
+                                ph.p_vaddr & ELF_PAGE_MASK,
                             ),
                         ));
                     }
+                    if ph.p_align > 1 {
+                        if !ph.p_align.is_power_of_two() {
+                            return Err(PccElfError::new(
+                                "E_PCC_ELF_PAGE_CONGRUENCE",
+                                format!(
+                                    "PT_LOAD segment {idx} has non-power-of-two p_align=0x{:x}",
+                                    ph.p_align
+                                ),
+                            ));
+                        }
+                        if (ph.p_offset % ph.p_align) != (ph.p_vaddr % ph.p_align) {
+                            return Err(PccElfError::new(
+                                "E_PCC_ELF_PAGE_CONGRUENCE",
+                                format!(
+                                    "PT_LOAD segment {idx} violates p_align=0x{:x} congruence: p_offset=0x{:x} (rem 0x{:x}) != p_vaddr=0x{:x} (rem 0x{:x})",
+                                    ph.p_align,
+                                    ph.p_offset,
+                                    ph.p_offset % ph.p_align,
+                                    ph.p_vaddr,
+                                    ph.p_vaddr % ph.p_align,
+                                ),
+                            ));
+                        }
+                    }
+                    let page_start = ph.p_vaddr & !ELF_PAGE_MASK;
+                    let page_end = seg_end
+                        .checked_add(ELF_PAGE_MASK)
+                        .map(|v| v & !ELF_PAGE_MASK)
+                        .ok_or_else(|| {
+                            PccElfError::new(
+                                "E_PCC_LOADER_VIEW_MISMATCH",
+                                format!(
+                                    "PT_LOAD segment {idx} page-rounded end overflow (vaddr=0x{:x}, memsz=0x{:x})",
+                                    ph.p_vaddr, ph.p_memsz
+                                ),
+                            )
+                        })?;
+                    for &(prev_idx, prev_start, prev_end, prev_page_start, prev_page_end) in
+                        &load_ranges
+                    {
+                        if ph.p_vaddr < prev_end && prev_start < seg_end {
+                            return Err(PccElfError::new(
+                                "E_PCC_OVERLAPPING_PT_LOAD",
+                                format!(
+                                    "PT_LOAD segment {idx} [0x{:x}, 0x{seg_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})",
+                                    ph.p_vaddr
+                                ),
+                            ));
+                        }
+                        if page_start < prev_page_end && prev_page_start < page_end {
+                            return Err(PccElfError::new(
+                                "E_PCC_ELF_PAGE_OVERLAP",
+                                format!(
+                                    "PT_LOAD segment {idx} page-rounded range [0x{page_start:x}, 0x{page_end:x}) (vaddr [0x{:x}, 0x{seg_end:x})) overlaps PT_LOAD segment {prev_idx} page-rounded range [0x{prev_page_start:x}, 0x{prev_page_end:x}) (vaddr [0x{prev_start:x}, 0x{prev_end:x}))",
+                                    ph.p_vaddr
+                                ),
+                            ));
+                        }
+                    }
+                    load_ranges.push((idx, ph.p_vaddr, seg_end, page_start, page_end));
                 }
-                load_ranges.push((idx, ph.p_vaddr, seg_end));
                 if (ph.p_flags & PF_X) != 0 {
                     exec_load_count += 1;
                 }
@@ -1671,67 +1767,79 @@ fn extract_loader_view_symbol_text(
         }
     }
 
-    // 3. Parse `PT_DYNAMIC` (and `SHT_DYNAMIC` if present) and reject DT_NEEDED / TEXTREL / INIT / FINI / RELR.
-    let mut dyn_info = DynamicInfo::default();
-    let mut found_pt_dynamic = false;
+    // 3. Require exact ONE `PT_DYNAMIC` program header (`E_PCC_ELF_MULTIPLE_PT_DYNAMIC` on >1),
+    //    and parse it (plus `SHT_DYNAMIC` if present) into strictly scan-local `DynamicInfo`
+    //    records, rejecting `DT_NEEDED` / `DT_FILTER` / `DT_AUXILIARY` / `DT_AUDIT` /
+    //    `DT_DEPAUDIT` / `TEXTREL` / `INIT` / `FINI` / `RELR`.
+    let mut pt_dynamic_count = 0usize;
+    let mut pt_dynamic_phdr: Option<&Elf64Phdr> = None;
     for ph in &elf.phdrs {
         if ph.p_type == PT_DYNAMIC {
-            found_pt_dynamic = true;
-            if ph.p_memsz != ph.p_filesz {
+            pt_dynamic_count += 1;
+            if pt_dynamic_count > 1 {
                 return Err(PccElfError::new(
-                    "E_PCC_LOADER_VIEW_MISMATCH",
+                    "E_PCC_ELF_MULTIPLE_PT_DYNAMIC",
                     format!(
-                        "PT_DYNAMIC has p_memsz ({}) != p_filesz ({})",
-                        ph.p_memsz, ph.p_filesz
+                        "ELF contains multiple PT_DYNAMIC program headers (count >= {pt_dynamic_count}; at most 1 allowed)"
                     ),
                 ));
             }
-            let off = usize::try_from(ph.p_offset).map_err(|_| {
-                PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_DYNAMIC offset overflow")
-            })?;
-            let sz = usize::try_from(ph.p_filesz).map_err(|_| {
-                PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_DYNAMIC filesz overflow")
-            })?;
-            let dyn_end = off.checked_add(sz).ok_or_else(|| {
-                PccElfError::new(
-                    "E_PCC_LOADER_VIEW_MISMATCH",
-                    "PT_DYNAMIC file range overflow",
-                )
-            })?;
-            let dyn_slice = elf_bytes.get(off..dyn_end).ok_or_else(|| {
-                PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_DYNAMIC out of file bounds")
-            })?;
-            let mapped_dyn_slice =
-                vaddr_range_to_file_slice(elf_bytes, &elf.phdrs, ph.p_vaddr, ph.p_filesz)
-                    .ok_or_else(|| {
-                        PccElfError::new(
-                            "E_PCC_LOADER_VIEW_MISMATCH",
-                            format!(
-                                "PT_DYNAMIC range [0x{:x}, 0x{:x}) is not mapped by any PT_LOAD segment",
-                                ph.p_vaddr,
-                                ph.p_vaddr.saturating_add(ph.p_filesz)
-                            ),
-                        )
-                    })?;
-            if mapped_dyn_slice != dyn_slice {
-                return Err(PccElfError::new(
-                    "E_PCC_LOADER_VIEW_MISMATCH",
-                    "PT_LOAD mapped bytes at PT_DYNAMIC p_vaddr disagree with PT_DYNAMIC file slice",
-                ));
-            }
-            scan_dynamic_entries(dyn_slice, &mut dyn_info)?;
+            pt_dynamic_phdr = Some(ph);
         }
     }
-    if !found_pt_dynamic {
-        return Err(PccElfError::new(
+    let dyn_ph = pt_dynamic_phdr.ok_or_else(|| {
+        PccElfError::new(
             "E_PCC_LOADER_VIEW_MISMATCH",
             "ET_DYN/ET_EXEC ELF64 is missing required PT_DYNAMIC program header",
+        )
+    })?;
+    if dyn_ph.p_memsz != dyn_ph.p_filesz {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            format!(
+                "PT_DYNAMIC has p_memsz ({}) != p_filesz ({})",
+                dyn_ph.p_memsz, dyn_ph.p_filesz
+            ),
         ));
     }
+    let off = usize::try_from(dyn_ph.p_offset).map_err(|_| {
+        PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_DYNAMIC offset overflow")
+    })?;
+    let sz = usize::try_from(dyn_ph.p_filesz).map_err(|_| {
+        PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_DYNAMIC filesz overflow")
+    })?;
+    let dyn_end = off.checked_add(sz).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "PT_DYNAMIC file range overflow",
+        )
+    })?;
+    let dyn_slice = elf_bytes.get(off..dyn_end).ok_or_else(|| {
+        PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_DYNAMIC out of file bounds")
+    })?;
+    let mapped_dyn_slice =
+        vaddr_range_to_file_slice(elf_bytes, &elf.phdrs, dyn_ph.p_vaddr, dyn_ph.p_filesz)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_LOADER_VIEW_MISMATCH",
+                    format!(
+                        "PT_DYNAMIC range [0x{:x}, 0x{:x}) is not mapped by any PT_LOAD segment",
+                        dyn_ph.p_vaddr,
+                        dyn_ph.p_vaddr.saturating_add(dyn_ph.p_filesz)
+                    ),
+                )
+            })?;
+    if mapped_dyn_slice != dyn_slice {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "PT_LOAD mapped bytes at PT_DYNAMIC p_vaddr disagree with PT_DYNAMIC file slice",
+        ));
+    }
+    let dyn_info = scan_dynamic_entries(dyn_slice)?;
+
     for sec in &elf.sections {
         if sec.sh_type == SHT_DYNAMIC && !sec.data.is_empty() {
-            let mut sec_dyn_info = DynamicInfo::default();
-            scan_dynamic_entries(sec.data, &mut sec_dyn_info)?;
+            let _sec_dyn_info = scan_dynamic_entries(sec.data)?;
         }
     }
 
@@ -1860,22 +1968,45 @@ fn extract_loader_view_symbol_text(
         PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "symbol vaddr+size overflow")
     })?;
 
-    // 5. Map `[st_value, st_value + st_size)` through executable `PT_LOAD` (`PF_X`) program header.
+    // 5. Map `[st_value, st_value + st_size)` through executable `PT_LOAD` (`PF_X`) program header,
+    //    verifying disjointness at both byte and 4 KiB page granularity.
+    let fn_page_start = fn_start & !ELF_PAGE_MASK;
+    let fn_page_end = fn_end
+        .checked_add(ELF_PAGE_MASK)
+        .map(|v| v & !ELF_PAGE_MASK)
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_LOADER_VIEW_MISMATCH",
+                "symbol page-rounded end overflow",
+            )
+        })?;
     let mut matching_phdr: Option<&Elf64Phdr> = None;
     for ph in &elf.phdrs {
-        if ph.p_type != PT_LOAD {
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
             continue;
         }
         let seg_mem_end = ph.p_vaddr.checked_add(ph.p_memsz.max(ph.p_filesz)).ok_or_else(|| {
             PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_LOAD vaddr+memsz overflow")
         })?;
-        // Check any overlap with [fn_start, fn_end)
-        if fn_start < seg_mem_end && fn_end > ph.p_vaddr {
+        let seg_page_start = ph.p_vaddr & !ELF_PAGE_MASK;
+        let seg_page_end = seg_mem_end
+            .checked_add(ELF_PAGE_MASK)
+            .map(|v| v & !ELF_PAGE_MASK)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_LOADER_VIEW_MISMATCH",
+                    "PT_LOAD page-rounded end overflow",
+                )
+            })?;
+        // Check any byte- or page-level overlap with [fn_start, fn_end)
+        if (fn_start < seg_mem_end && fn_end > ph.p_vaddr)
+            || (fn_page_start < seg_page_end && fn_page_end > seg_page_start)
+        {
             if matching_phdr.is_some() {
                 return Err(PccElfError::new(
-                    "E_PCC_LOADER_VIEW_MISMATCH",
+                    "E_PCC_ELF_PAGE_OVERLAP",
                     format!(
-                        "symbol `{fn_name}` range [0x{fn_start:x}, 0x{fn_end:x}) overlaps multiple PT_LOAD segments"
+                        "symbol `{fn_name}` range [0x{fn_start:x}, 0x{fn_end:x}) (pages [0x{fn_page_start:x}, 0x{fn_page_end:x})) overlaps multiple PT_LOAD segments"
                     ),
                 ));
             }
@@ -1883,7 +2014,7 @@ fn extract_loader_view_symbol_text(
                 return Err(PccElfError::new(
                     "E_PCC_LOADER_VIEW_MISMATCH",
                     format!(
-                        "symbol `{fn_name}` resides in non-executable PT_LOAD segment (flags=0x{:x})",
+                        "symbol `{fn_name}` resides in or shares a 4 KiB page with non-executable PT_LOAD segment (flags=0x{:x})",
                         ph.p_flags
                     ),
                 ));
@@ -5998,6 +6129,16 @@ mod tests {
         dynsym_sh_entsize_override: Option<u64>,
         /// Optional override for `.symtab` `sh_entsize` (defaults to 24).
         symtab_sh_entsize_override: Option<u64>,
+        /// Extra `(d_tag, d_val)` dynamic entries appended before `DT_NULL`.
+        extra_dyn_entries: Vec<(i64, u64)>,
+        /// Optional second `PT_DYNAMIC` header `(prepend_before_main, entries)` mapped in RW `PT_LOAD`.
+        second_pt_dynamic: Option<(bool, Vec<(i64, u64)>)>,
+        /// Optional overrides for the executable `PT_LOAD` (`p_offset`, `p_filesz`/`p_memsz`, `p_align`).
+        text_load_offset_override: Option<u64>,
+        text_load_size_override: Option<u64>,
+        text_load_align_override: Option<u64>,
+        /// Extra `PT_LOAD` program headers `(p_flags, p_offset, p_vaddr, p_filesz, p_memsz, p_align)`.
+        extra_pt_loads: Vec<(u32, u64, u64, u64, u64, u64)>,
     }
 
     impl Default for SyntheticDynOpts {
@@ -6037,6 +6178,12 @@ mod tests {
                 rela_raw_bytes_override: None,
                 dynsym_sh_entsize_override: None,
                 symtab_sh_entsize_override: None,
+                extra_dyn_entries: Vec::new(),
+                second_pt_dynamic: None,
+                text_load_offset_override: None,
+                text_load_size_override: None,
+                text_load_align_override: None,
+                extra_pt_loads: Vec::new(),
             }
         }
     }
@@ -6152,6 +6299,10 @@ mod tests {
         if opts.add_pt_tls {
             phnum += 1;
         }
+        if opts.second_pt_dynamic.is_some() {
+            phnum += 1;
+        }
+        phnum += u16::try_from(opts.extra_pt_loads.len()).unwrap();
         elf.resize(ELF64_EHDR_SIZE + (phnum as usize) * ELF64_PHDR_MIN_SIZE, 0);
 
         let dynsym_off = align_up(elf.len(), 8).unwrap();
@@ -6246,6 +6397,9 @@ mod tests {
         } else {
             None
         };
+        for &(tag, val) in &opts.extra_dyn_entries {
+            dyn_entries.push((tag, val));
+        }
         if !opts.omit_dt_null {
             dyn_entries.push((DT_NULL, 0));
         }
@@ -6279,6 +6433,19 @@ mod tests {
             dyn_bytes.extend_from_slice(&val.to_le_bytes());
         }
         elf[dynamic_off..dynamic_off + dyn_bytes.len()].copy_from_slice(&dyn_bytes);
+
+        let second_dyn_span: Option<(bool, usize, usize)> =
+            opts.second_pt_dynamic.as_ref().map(|(prepend, entries)| {
+                let sec_off = align_up(elf.len(), 8).unwrap();
+                elf.resize(sec_off, 0);
+                let mut sec_bytes = Vec::with_capacity(entries.len() * ELF64_DYN_SIZE);
+                for &(tag, val) in entries {
+                    sec_bytes.extend_from_slice(&tag.to_le_bytes());
+                    sec_bytes.extend_from_slice(&val.to_le_bytes());
+                }
+                elf.extend_from_slice(&sec_bytes);
+                (*prepend, sec_off, sec_bytes.len())
+            });
         let rw_filesz = (elf.len() - dynamic_off) as u64;
 
         let fini_off = align_up(elf.len(), 8).unwrap();
@@ -6321,16 +6488,33 @@ mod tests {
         };
         write_phdr(&mut ph_buf, PT_LOAD, 4, 0, 0, ro_filesz, ro_memsz, 0x1000);
         let text_flags = if opts.wx_text { 4 | PF_W | PF_X } else { 4 | PF_X };
+        let text_load_off = opts.text_load_offset_override.unwrap_or(text_off as u64);
+        let text_load_sz = opts
+            .text_load_size_override
+            .unwrap_or(text_bytes.len() as u64);
+        let text_load_align = opts.text_load_align_override.unwrap_or(0x1000);
         write_phdr(
             &mut ph_buf,
             PT_LOAD,
             text_flags,
-            text_off as u64,
+            text_load_off,
             text_vaddr,
-            text_bytes.len() as u64,
-            text_bytes.len() as u64,
-            0x1000,
+            text_load_sz,
+            text_load_sz,
+            text_load_align,
         );
+        for &(p_flags, p_offset, p_vaddr, p_filesz, p_memsz, p_align) in &opts.extra_pt_loads {
+            write_phdr(
+                &mut ph_buf,
+                PT_LOAD,
+                p_flags,
+                p_offset,
+                p_vaddr,
+                p_filesz,
+                p_memsz,
+                p_align,
+            );
+        }
         if opts.multiple_exec_segments {
             write_phdr(
                 &mut ph_buf,
@@ -6353,6 +6537,18 @@ mod tests {
             rw_filesz,
             0x1000,
         );
+        if let Some((true, sec_off, sec_len)) = second_dyn_span {
+            write_phdr(
+                &mut ph_buf,
+                PT_DYNAMIC,
+                4 | PF_W,
+                sec_off as u64,
+                sec_off as u64,
+                sec_len as u64,
+                sec_len as u64,
+                8,
+            );
+        }
         write_phdr(
             &mut ph_buf,
             PT_DYNAMIC,
@@ -6363,6 +6559,18 @@ mod tests {
             dyn_bytes.len() as u64,
             8,
         );
+        if let Some((false, sec_off, sec_len)) = second_dyn_span {
+            write_phdr(
+                &mut ph_buf,
+                PT_DYNAMIC,
+                4 | PF_W,
+                sec_off as u64,
+                sec_off as u64,
+                sec_len as u64,
+                sec_len as u64,
+                8,
+            );
+        }
         let stack_flags = if opts.exec_gnu_stack {
             4 | PF_W | PF_X
         } else {
@@ -8392,6 +8600,239 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 .code,
                 "E_PCC_ELF_BAD_SYM_STRIDE",
                 "expected E_PCC_ELF_BAD_SYM_STRIDE for DT_SYMENT={bad_syment}"
+            );
+        }
+    }
+
+    #[test]
+    fn r21_p1_2_rejects_multiple_pt_dynamic_headers() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+
+        // Case A (Astra P1-2 PoC): first PT_DYNAMIC supplies DT_SYMENT=24 + DT_NULL,
+        // second PT_DYNAMIC carries DT_SYMTAB + DT_STRTAB without DT_SYMENT.
+        // Must fail closed with `E_PCC_ELF_MULTIPLE_PT_DYNAMIC` rather than merging tags.
+        let split_syment_before = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                omit_dt_syment: true,
+                second_pt_dynamic: Some((
+                    true,
+                    vec![(DT_SYMENT, ELF64_SYM_SIZE as u64), (DT_NULL, 0)],
+                )),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&split_syment_before, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_MULTIPLE_PT_DYNAMIC"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &split_syment_before,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_MULTIPLE_PT_DYNAMIC"
+        );
+
+        // Case B (reversed order): first PT_DYNAMIC omits DT_SYMENT, second supplies DT_SYMENT=24.
+        // Counting PT_DYNAMIC headers first guarantees `E_PCC_ELF_MULTIPLE_PT_DYNAMIC` regardless of order.
+        let split_syment_after = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                omit_dt_syment: true,
+                second_pt_dynamic: Some((
+                    false,
+                    vec![(DT_SYMENT, ELF64_SYM_SIZE as u64), (DT_NULL, 0)],
+                )),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&split_syment_after, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_MULTIPLE_PT_DYNAMIC"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &split_syment_after,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_MULTIPLE_PT_DYNAMIC"
+        );
+
+        // Case C: even two individually well-formed PT_DYNAMIC headers must fail closed.
+        let two_valid_dyn = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                second_pt_dynamic: Some((
+                    false,
+                    vec![(DT_SYMENT, ELF64_SYM_SIZE as u64), (DT_NULL, 0)],
+                )),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &two_valid_dyn,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_MULTIPLE_PT_DYNAMIC"
+        );
+    }
+
+    #[test]
+    fn r21_p1_3_rejects_page_rounded_pt_load_overlap_and_page_incongruence() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+
+        // (a) Two PT_LOAD segments with strictly disjoint byte ranges:
+        //     - [0x1000..0x1200) (PF_R | PF_X, p_offset=0x1000)
+        //     - [0x1200..0x1400) (PF_R | PF_W, p_offset=0x1200)
+        //     Both are 4 KiB page-congruent and byte-disjoint, yet share 4 KiB page 0x1000
+        //     ([0x1000..0x2000)). Must be rejected fail-closed with `E_PCC_ELF_PAGE_OVERLAP`!
+        let same_page_overlap = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                text_load_size_override: Some(0x200),
+                extra_pt_loads: vec![(4 | PF_W, 0x1200, 0x1200, 0x200, 0x200, 0x1000)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&same_page_overlap, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_PAGE_OVERLAP"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &same_page_overlap,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_PAGE_OVERLAP"
+        );
+
+        // (b) PT_LOAD with p_offset=0x1080, p_vaddr=0x1000 violates 4 KiB page congruence
+        //     ((0x1080 & 0xfff) = 0x80 != (0x1000 & 0xfff) = 0x0).
+        //     Must be rejected fail-closed with `E_PCC_ELF_PAGE_CONGRUENCE`!
+        let bad_page_congruence = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                text_load_offset_override: Some(0x1080),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&bad_page_congruence, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_PAGE_CONGRUENCE"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &bad_page_congruence,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_PAGE_CONGRUENCE"
+        );
+
+        // (c1) Non-power-of-two p_align (0x3000) on PT_LOAD -> `E_PCC_ELF_PAGE_CONGRUENCE`.
+        let bad_non_pow2_align = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                text_load_align_override: Some(0x3000),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &bad_non_pow2_align,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_PAGE_CONGRUENCE"
+        );
+
+        // (c2) 4 KiB page-congruent (both 0 mod 0x1000) but violates p_align=0x2000 congruence
+        //      (p_offset=0x1000 % 0x2000 == 0x1000 != p_vaddr=0x4000 % 0x2000 == 0).
+        let bad_p_align_congruence = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                extra_pt_loads: vec![(4, 0x1000, 0x4000, 0x100, 0x100, 0x2000)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &bad_p_align_congruence,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_PAGE_CONGRUENCE"
+        );
+    }
+
+    #[test]
+    fn r21_p1_4_rejects_forbidden_dynamic_dependency_and_audit_tags() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+
+        for (tag_name, tag_val) in [
+            ("DT_FILTER", DT_FILTER),
+            ("DT_AUXILIARY", DT_AUXILIARY),
+            ("DT_AUDIT", DT_AUDIT),
+            ("DT_DEPAUDIT", DT_DEPAUDIT),
+        ] {
+            let elf = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    extra_dyn_entries: vec![(tag_val, 1)],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&elf, "sum_ab").unwrap_err().code,
+                "E_PCC_ELF_FORBIDDEN_DYNAMIC_DEP",
+                "expected E_PCC_ELF_FORBIDDEN_DYNAMIC_DEP for {tag_name} (0x{tag_val:x})"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                "E_PCC_ELF_FORBIDDEN_DYNAMIC_DEP",
+                "expected E_PCC_ELF_FORBIDDEN_DYNAMIC_DEP in loader-view-only mode for {tag_name} (0x{tag_val:x})"
             );
         }
     }
