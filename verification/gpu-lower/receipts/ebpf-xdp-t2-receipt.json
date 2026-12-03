@@ -1,10 +1,11 @@
 {
   "milestone": "NSSA-EBPF-1",
   "title": "Verified T2_PORTABLE_BYTECODE Linux XDP eBPF Target (`bpfel` + `EM_BPF` ELF64)",
-  "timestamp_utc": "2026-12-03T19:43:09.698Z",
+  "timestamp_utc": "2026-12-03T20:13:57.691Z",
   "host": "aspen3",
-  "git_commit": "35ccc4b07ff4dd17caa9766fa80ea9124b28144b",
+  "git_commit": "8a222e54a41ff92aa6550d446b6e5a89d34de837",
   "git_dirty": false,
+  "git_replace_objects_disabled": true,
   "provenance_source_mode": "git_show_immutable_commit_plus_pre_post_clean_check",
   "pre_receipt_git_reverified": true,
   "status": "PASS",
@@ -23,7 +24,6 @@
     "lean_predicate": "EbpfXdpSem.XdpCtx.noWrap",
     "lean_source_lines": "verification/gpu-lower/proofs/EbpfXdpSem.lean:1039-1041",
     "formula": "data <= data_end && data + pkt_len < 2^64 && data + 65536 < 2^64",
-    "abi_headroom_formula": "data <= data_end && data + 65536 <= 2^64",
     "lean_exact_formula": "ctx.pktBase.toNat + ctx.pkt.length < 18446744073709551616 && ctx.pktBase.toNat + 65536 < 18446744073709551616",
     "headroom_bytes": 65536,
     "address_space_bits": 64,
@@ -37,7 +37,7 @@
   "max_stack_bytes": 512,
   "llvm_objdump_verified": true,
   "llvm_version": "21.1.8",
-  "unprivileged_bpf_note": "Host has kernel.unprivileged_bpf_disabled=2; EM_BPF ELF64 objects validated via LLVM 21.1.8 llvm-readelf + llvm-objdump --triple=bpfel -d + direct bytecode execution without privileged bpf() syscalls.",
+  "unprivileged_bpf_note": "Host has kernel.unprivileged_bpf_disabled=2; EM_BPF ELF64 objects validated via LLVM 21.1.8 llvm-readelf + llvm-objdump --triple=bpfel -d --section=xdp (exact byte-for-byte equality) + direct bytecode execution without privileged bpf() syscalls.",
   "kernels": {
     "xdp_ipv4_udp_port_filter": {
       "nssa_source_path": "tools/noble-ebpf/kernels/xdp_ipv4_udp_filter.nssa",
@@ -47,6 +47,8 @@
       "elf_machine": "EM_BPF (247)",
       "elf_type": "ET_REL",
       "elf_section": "xdp",
+      "elf_section_index": 1,
+      "elf_symbol_bound_to_section": true,
       "elf_license": "GPL",
       "elf_bytes": 952,
       "elf_blake3": "aea54409d905d1e76659871d733c619adc6dda6301c1a7944673fb987c1468d3",
@@ -57,9 +59,11 @@
       "fuel_bound": 27,
       "max_stack_bytes": 512,
       "llvm_readelf_verified": true,
-      "llvm_readelf_ms": 9.81,
+      "llvm_readelf_ms": 23.65,
       "llvm_objdump_verified": true,
-      "llvm_objdump_ms": 9.24,
+      "llvm_objdump_section": "xdp",
+      "llvm_objdump_bytes_equal_elf_and_lean": true,
+      "llvm_objdump_ms": 20.75,
       "llvm_objdump_instr_count": 43,
       "llvm_objdump_unknown_count": 0,
       "lean_elf_byte_for_byte_equal": true,
@@ -72,7 +76,6 @@
         "lean_predicate": "EbpfXdpSem.XdpCtx.noWrap",
         "lean_source_lines": "verification/gpu-lower/proofs/EbpfXdpSem.lean:1039-1041",
         "formula": "data <= data_end && data + pkt_len < 2^64 && data + 65536 < 2^64",
-        "abi_headroom_formula": "data <= data_end && data + 65536 <= 2^64",
         "lean_exact_formula": "ctx.pktBase.toNat + ctx.pkt.length < 18446744073709551616 && ctx.pktBase.toNat + 65536 < 18446744073709551616",
         "headroom_bytes": 65536,
         "address_space_bits": 64,
@@ -112,7 +115,7 @@
         "max_observed_steps": 27,
         "proved_fuel_bound": 27,
         "max_observed_stack_bytes": 0,
-        "elapsed_ms": 44.63
+        "elapsed_ms": 30.97
       }
     },
     "xdp_resp_syn_guard": {
@@ -123,6 +126,8 @@
       "elf_machine": "EM_BPF (247)",
       "elf_type": "ET_REL",
       "elf_section": "xdp",
+      "elf_section_index": 1,
+      "elf_symbol_bound_to_section": true,
       "elf_license": "GPL",
       "elf_bytes": 1056,
       "elf_blake3": "f1b8cd7e857c3e5eac76be543a4e4c6c324ae3b941860facc3d3bb02a14a788d",
@@ -133,9 +138,11 @@
       "fuel_bound": 35,
       "max_stack_bytes": 512,
       "llvm_readelf_verified": true,
-      "llvm_readelf_ms": 7.87,
+      "llvm_readelf_ms": 8.49,
       "llvm_objdump_verified": true,
-      "llvm_objdump_ms": 9.08,
+      "llvm_objdump_section": "xdp",
+      "llvm_objdump_bytes_equal_elf_and_lean": true,
+      "llvm_objdump_ms": 8.14,
       "llvm_objdump_instr_count": 57,
       "llvm_objdump_unknown_count": 0,
       "lean_elf_byte_for_byte_equal": true,
@@ -148,7 +155,6 @@
         "lean_predicate": "EbpfXdpSem.XdpCtx.noWrap",
         "lean_source_lines": "verification/gpu-lower/proofs/EbpfXdpSem.lean:1039-1041",
         "formula": "data <= data_end && data + pkt_len < 2^64 && data + 65536 < 2^64",
-        "abi_headroom_formula": "data <= data_end && data + 65536 <= 2^64",
         "lean_exact_formula": "ctx.pktBase.toNat + ctx.pkt.length < 18446744073709551616 && ctx.pktBase.toNat + 65536 < 18446744073709551616",
         "headroom_bytes": 65536,
         "address_space_bits": 64,
@@ -188,7 +194,7 @@
         "max_observed_steps": 35,
         "proved_fuel_bound": 35,
         "max_observed_stack_bytes": 0,
-        "elapsed_ms": 53.93
+        "elapsed_ms": 32.6
       }
     }
   },
@@ -205,17 +211,17 @@
     "env_scrubbed": true,
     "nanoda_shell_invocation": "constant_sh_fragment_exec_positional_args",
     "lean_version": "4.35.0",
-    "lean_compile_ms": 7299.09,
-    "leanexport_ms": 880.54,
+    "lean_compile_ms": 7036.65,
+    "leanexport_ms": 787.63,
     "export_bytes": 16817975,
     "export_blake3": "923b978e4c68c3dfde97267af7338684142d7facbe1a6a32d110c00983188347",
     "nanoda_passed": true,
-    "nanoda_ms": 1763.87,
+    "nanoda_ms": 1911.02,
     "nanoda_stack_size_bytes": 8388608,
     "nanoda_declarations_checked": 3580,
     "leanchecker_paranoid_fresh_passed": true,
     "leanchecker_paranoid_sentinel_verified": true,
-    "leanchecker_paranoid_ms": 54539.77,
+    "leanchecker_paranoid_ms": 47854.58,
     "permitted_axioms_only": true,
     "zero_sorry_ax": true,
     "zero_native_axioms": true,
@@ -409,6 +415,25 @@
         "missing_git_commit_blob",
         "dirty_post_check_before_receipt",
         "moved_head_post_check_before_receipt"
+      ],
+      "caught": true
+    },
+    {
+      "name": "ambiguous_elf_section_symbol_binding_and_objdump_bytes_rejected",
+      "diagnostic_codes": [
+        "E_EBPF_AMBIGUOUS_SECTION",
+        "E_EBPF_SYMBOL_SECTION_MISMATCH",
+        "E_EBPF_INVALID_SECTION_ATTRS",
+        "E_EBPF_OBJDUMP_BYTES_MISMATCH"
+      ],
+      "cases_checked": [
+        "duplicate_xdp_section_extractElf64Section",
+        "duplicate_xdp_section_verifyBinding",
+        "duplicate_license_section",
+        "symbol_st_shndx_points_to_wrong_section",
+        "symbol_st_size_mismatch",
+        "xdp_missing_shf_execinstr",
+        "objdump_disassembled_byte_mismatch"
       ],
       "caught": true
     }
