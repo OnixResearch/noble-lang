@@ -35,6 +35,31 @@ pub fn cli_arg_val(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
+/// Strictly extract the value for a value-taking CLI flag, failing with `E_USAGE` if the flag
+/// appears at the end of `args`, has an empty value, or is immediately followed by another `--flag`
+/// (R9 P2: prevents a trailing pin flag like `--expected-callee-store-blake3` from silently
+/// disabling the requested pin).
+pub fn cli_arg_val_checked(args: &[String], flag: &str) -> Result<Option<String>, PccElfError> {
+    for (i, arg) in args.iter().enumerate() {
+        if arg == flag {
+            let Some(val) = args.get(i + 1) else {
+                return Err(PccElfError::new(
+                    "E_USAGE",
+                    format!("{flag} requires a value"),
+                ));
+            };
+            if val.trim().is_empty() || val.starts_with("--") {
+                return Err(PccElfError::new(
+                    "E_USAGE",
+                    format!("{flag} requires a non-flag value, got `{val}`"),
+                ));
+            }
+            return Ok(Some(val.clone()));
+        }
+    }
+    Ok(None)
+}
+
 pub fn cli_arg_vals(args: &[String], flag: &str) -> Result<Vec<String>, String> {
     let mut vals = Vec::new();
     let mut i = 0usize;
@@ -60,12 +85,13 @@ pub fn cli_has_flag(args: &[String], flag: &str) -> bool {
 }
 
 pub fn parse_lean_trust_options(args: &[String]) -> Result<LeanTrustOptions, PccElfError> {
-    let expected_lean_sha256 = cli_arg_val(args, "--expected-lean-sha256");
-    let expected_libleanshared_sha256 = cli_arg_val(args, "--expected-libleanshared-sha256");
+    let expected_lean_sha256 = cli_arg_val_checked(args, "--expected-lean-sha256")?;
+    let expected_libleanshared_sha256 =
+        cli_arg_val_checked(args, "--expected-libleanshared-sha256")?;
     let allow_unpinned_lean = cli_has_flag(args, "--allow-unpinned-lean");
     let allow_unpinned_semantics = cli_has_flag(args, "--allow-unpinned-semantics");
-    let expected_source_closure = cli_arg_val(args, "--expected-source-closure");
-    let expected_olean_blake3 = match cli_arg_val(args, "--expected-olean-blake3") {
+    let expected_source_closure = cli_arg_val_checked(args, "--expected-source-closure")?;
+    let expected_olean_blake3 = match cli_arg_val_checked(args, "--expected-olean-blake3")? {
         Some(raw) => parse_expected_olean_blake3_csv(&raw)?,
         None => std::collections::BTreeMap::new(),
     };
@@ -1453,6 +1479,7 @@ mod tests {
             axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
             inclusive_resource_verified: true,
             entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
             independent_kernel_recheck: Some(StoreWorldIndependentKernelReport {
                 nanoda_passed: true,
                 nanoda_ms: 120,
@@ -1500,5 +1527,43 @@ mod tests {
         assert_eq!(err.code, "E_PCC_REPORT_POLICY_MISMATCH");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r9_p2_trailing_pin_flag_without_value_rejects_with_e_usage() {
+        let trailing = to_args(&[
+            "--callee-store",
+            "/tmp/store",
+            "--expected-callee-store-blake3",
+        ]);
+        let err_trailing = cli_arg_val_checked(&trailing, "--expected-callee-store-blake3")
+            .expect_err("trailing --expected-callee-store-blake3 MUST fail with E_USAGE");
+        assert_eq!(err_trailing.code, "E_USAGE");
+
+        let followed_by_flag = to_args(&[
+            "--expected-callee-store-blake3",
+            "--independent-kernel",
+        ]);
+        let err_flag = cli_arg_val_checked(&followed_by_flag, "--expected-callee-store-blake3")
+            .expect_err("--expected-callee-store-blake3 followed by another flag MUST fail with E_USAGE");
+        assert_eq!(err_flag.code, "E_USAGE");
+
+        let trailing_olean_pin = to_args(&["--require-pinned-oleans", "--expected-olean-blake3"]);
+        let err_trust = parse_lean_trust_options(&trailing_olean_pin)
+            .expect_err("trailing --expected-olean-blake3 MUST fail with E_USAGE");
+        assert_eq!(err_trust.code, "E_USAGE");
+
+        let valid = to_args(&[
+            "--callee-store",
+            "/tmp/store",
+            "--expected-callee-store-blake3",
+            &"ab".repeat(32),
+        ]);
+        assert_eq!(
+            cli_arg_val_checked(&valid, "--expected-callee-store-blake3")
+                .expect("valid pin")
+                .as_deref(),
+            Some("ab".repeat(32).as_str())
+        );
     }
 }

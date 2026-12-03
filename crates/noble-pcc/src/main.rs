@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use noble_pcc::cli::{
-    cli_arg_val, cli_has_flag, parse_lean_trust_options, try_dispatch_pcc_cli,
+    cli_arg_val, cli_arg_val_checked, cli_has_flag, parse_lean_trust_options, try_dispatch_pcc_cli,
 };
 use noble_pcc::linkset::{authorize_now, check_locked, AdmitPolicy, LinksetManifest};
 use noble_pcc::pcc_elf::{DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR};
@@ -339,12 +339,27 @@ fn dispatch_admit_linkset(rest: &[String]) {
 }
 
 fn dispatch_verify_store_world_pcc(rest: &[String]) {
-    let ssa_path = cli_arg_val(rest, "--ssa")
-        .or_else(|| cli_arg_val(rest, "--nssa"))
-        .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+    let checked_arg = |flag: &str| -> Option<String> {
+        match cli_arg_val_checked(rest, flag) {
+            Ok(v) => v,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "verified": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                    })
+                );
+                std::process::exit(2);
+            }
+        }
+    };
+    let ssa_path = checked_arg("--ssa")
+        .or_else(|| checked_arg("--nssa"))
         .map(PathBuf::from);
-    let program_raw = cli_arg_val(rest, "--program")
-        .filter(|p| !p.trim().is_empty() && !p.starts_with("--"));
+    let program_raw = checked_arg("--program");
     if ssa_path.is_some() == program_raw.is_some() {
         println!(
             "{}",
@@ -376,9 +391,9 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
             }
         }
     };
-    let elf_path = match cli_arg_val(rest, "--elf") {
-        Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-        _ => {
+    let elf_path = match checked_arg("--elf") {
+        Some(p) => PathBuf::from(p),
+        None => {
             println!(
                 "{}",
                 serde_json::json!({
@@ -391,9 +406,9 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
             std::process::exit(2);
         }
     };
-    let witness_path = match cli_arg_val(rest, "--witness") {
-        Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-        _ => {
+    let witness_path = match checked_arg("--witness") {
+        Some(p) => PathBuf::from(p),
+        None => {
             println!(
                 "{}",
                 serde_json::json!({
@@ -406,8 +421,8 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
             std::process::exit(2);
         }
     };
-    let elf_symbol = cli_arg_val(rest, "--elf-symbol");
-    let vaddr = match cli_arg_val(rest, "--vaddr") {
+    let elf_symbol = checked_arg("--elf-symbol");
+    let vaddr = match checked_arg("--vaddr") {
         Some(raw) => match noble_pcc::pcc_leaf::parse_vaddr_dec_or_hex(&raw) {
             Ok(v) => Some(v),
             Err(err) => {
@@ -438,20 +453,35 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
         std::process::exit(2);
     }
     let proof_dir = PathBuf::from(
-        cli_arg_val(rest, "--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+        checked_arg("--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
     );
     let lean_bin = PathBuf::from(
-        cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+        checked_arg("--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
     );
-    let olean_dir = cli_arg_val(rest, "--olean-dir").map(PathBuf::from);
-    let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
-    let expected_callee_store_blake3 = cli_arg_val(rest, "--expected-callee-store-blake3");
+    let olean_dir = checked_arg("--olean-dir").map(PathBuf::from);
+    let callee_store = checked_arg("--callee-store").map(PathBuf::from);
+    let expected_callee_store_blake3 = checked_arg("--expected-callee-store-blake3");
     let require_pinned_store = cli_has_flag(rest, "--require-pinned-store");
-    let register_store = cli_arg_val(rest, "--register-store").map(PathBuf::from);
+    let register_store = checked_arg("--register-store").map(PathBuf::from);
     let independent_kernel = cli_has_flag(rest, "--independent-kernel");
-    let timeout_ms = cli_arg_val(rest, "--timeout-ms")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_STORE_WORLD_LEAN_TIMEOUT_MS);
+    let timeout_ms = match checked_arg("--timeout-ms") {
+        Some(s) => match s.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "verified": false,
+                        "error_code": "E_USAGE",
+                        "error": format!("invalid --timeout-ms `{s}` (expected unsigned integer)")
+                    })
+                );
+                std::process::exit(2);
+            }
+        },
+        None => DEFAULT_STORE_WORLD_LEAN_TIMEOUT_MS,
+    };
     let trust = match parse_lean_trust_options(rest) {
         Ok(t) => t,
         Err(err) => {

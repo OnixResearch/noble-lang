@@ -3062,6 +3062,7 @@ mod tests {
                 axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
                 inclusive_resource_verified: true,
                 entry_pre_nonvacuous_verified: true,
+                base_olean_pins: std::collections::BTreeMap::new(),
                 independent_kernel_recheck: Some(
                     crate::pcc_store_world::StoreWorldIndependentKernelReport {
                         nanoda_passed: true,
@@ -3575,6 +3576,7 @@ mod tests {
             axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
             inclusive_resource_verified: true,
             entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
             independent_kernel_recheck: Some(
                 crate::pcc_store_world::StoreWorldIndependentKernelReport {
                     nanoda_passed: true,
@@ -3709,6 +3711,7 @@ mod tests {
             axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
             inclusive_resource_verified: true,
             entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
             independent_kernel_recheck: Some(
                 crate::pcc_store_world::StoreWorldIndependentKernelReport {
                     nanoda_passed: true,

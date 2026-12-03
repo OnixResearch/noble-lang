@@ -46,6 +46,84 @@ impl fmt::Display for CallError {
 
 impl std::error::Error for CallError {}
 
+/// Strictly validated 64-character lowercase hexadecimal BLAKE3 digest (`[0-9a-f]{64}`).
+///
+/// Private inner field + `#[serde(try_from = "String", into = "String")]` makes it
+/// impossible for raw or unvalidated strings (quotes, newlines, Lean syntax, wrong length)
+/// to be constructed or deserialized into digest-typed IR fields (R9 P0).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Blake3Hex(String);
+
+impl Blake3Hex {
+    /// Validate and construct a canonical 64-character lowercase hex BLAKE3 digest.
+    pub fn parse(raw: &str) -> Result<Self, CallError> {
+        if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(CallError::new(
+                "E_INVALID_BLAKE3_HEX",
+                format!(
+                    "expected 64-char lowercase hex BLAKE3 digest, got length {} (`{}`)",
+                    raw.len(),
+                    raw.chars().take(32).collect::<String>()
+                ),
+            ));
+        }
+        Ok(Self(raw.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl TryFrom<String> for Blake3Hex {
+    type Error = CallError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<Blake3Hex> for String {
+    fn from(value: Blake3Hex) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for Blake3Hex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for Blake3Hex {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for Blake3Hex {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for Blake3Hex {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for Blake3Hex {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
 /// Decode a lowercase/uppercase hex string into exact bytes.
 pub fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, CallError> {
     let s = hex.trim();
@@ -92,6 +170,21 @@ pub enum BuiltinCalleeKind {
     K1BaseScalar,
     K1FastBitmask,
     K1Avx2Lut,
+}
+
+impl BuiltinCalleeKind {
+    /// Canonical stable discriminant tag hashed into `StoreWorld` SSA identity (R9 P1 #1).
+    pub const fn canonical_tag(self) -> u8 {
+        match self {
+            Self::Fnv1aHashU8 => 1,
+            Self::BytesEqAvx512 => 2,
+            Self::Rfc1071CksumU8 => 3,
+            Self::RespIndexLfAvx512 => 4,
+            Self::K1BaseScalar => 5,
+            Self::K1FastBitmask => 6,
+            Self::K1Avx2Lut => 7,
+        }
+    }
 }
 
 /// Hardware ISA eligibility requirement attached strictly to a concrete implementation

@@ -21,7 +21,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use noble_ssa::nssa_call_ir::{CallError, CalleeRegistry, LoadWidth, ScalarBinOp};
+use noble_ssa::nssa_call_ir::{Blake3Hex, CallError, CalleeRegistry, LoadWidth, ScalarBinOp};
 pub use noble_ssa::nssa_store_world_ir::{
     parse_store_world_ssa, parse_store_world_ssa_with_sw_store, seq_sw_stmts, MemRegionClass,
     StoreWidth, StoreWorldCalleeStore, StoreWorldSsaProgram, StoreWorldStmt,
@@ -359,7 +359,7 @@ fn emit_sw_stmt(
                     format!("callee index {callee_idx} missing from StoreWorld link table"),
                 )
             })?;
-            if entry.raw_text_blake3 != *callee_hash {
+            if entry.raw_text_blake3 != callee_hash.as_str() {
                 return Err(CallError::new(
                     "E_STORE_WORLD_CALLEE_HASH_MISMATCH",
                     format!(
@@ -403,7 +403,7 @@ fn emit_sw_stmt(
             call_sites.push(CallSitePatch {
                 call_site_pc,
                 callee_idx: *callee_idx,
-                callee_hash: callee_hash.clone(),
+                callee_hash: callee_hash.as_str().to_string(),
                 target_offset: entry.target_offset,
                 disp32,
             });
@@ -576,6 +576,8 @@ pub fn build_kv_wire_tx_prog(reg: &CalleeRegistry) -> Result<StoreWorldProg, Cal
             "builtin callee `bytes_eq_avx512` missing from registry",
         )
     })?;
+    let fnv1a_hash = Blake3Hex::parse(&fnv1a_rec.raw_text_blake3)?;
+    let bytes_eq_hash = Blake3Hex::parse(&bytes_eq_rec.raw_text_blake3)?;
 
     const KV_S_TBL: usize = 0;
     const KV_S_MASK: usize = 1;
@@ -741,7 +743,7 @@ pub fn build_kv_wire_tx_prog(reg: &CalleeRegistry) -> Result<StoreWorldProg, Cal
                                             S::Call {
                                                 dst: KV_S_EQ,
                                                 callee_idx: 1,
-                                                callee_hash: bytes_eq_rec.raw_text_blake3.clone(),
+                                                callee_hash: bytes_eq_hash.clone(),
                                                 args: vec![KV_S_ENTRYKEY, KV_S_KEYPTR, KV_S_KLEN],
                                             },
                                             if_nz(
@@ -1190,9 +1192,7 @@ pub fn build_kv_wire_tx_prog(reg: &CalleeRegistry) -> Result<StoreWorldProg, Cal
                                                                 S::Call {
                                                                     dst: KV_S_HASH,
                                                                     callee_idx: 0,
-                                                                    callee_hash: fnv1a_rec
-                                                                        .raw_text_blake3
-                                                                        .clone(),
+                                                                    callee_hash: fnv1a_hash.clone(),
                                                                     args: vec![
                                                                         KV_S_KEYPTR,
                                                                         KV_S_KLEN,
@@ -1389,7 +1389,7 @@ fn compile_and_link_parsed_store_world(
                     )
                 })?;
                 let rec = store
-                    .find_by_ssa_and_raw_hash(&sw.ssa_blake3, &sw.raw_text_blake3)
+                    .find_by_ssa_and_raw_hash(sw.ssa_blake3.as_str(), sw.raw_text_blake3.as_str())
                     .ok_or_else(|| {
                         CallError::new(
                             "E_STORE_WORLD_UNKNOWN_CALLEE",
@@ -1403,9 +1403,9 @@ fn compile_and_link_parsed_store_world(
                 witness_callees.push(StoreWorldCalleeWitness {
                     callee_idx: idx,
                     name: rec.canonical_name.clone(),
-                    ssa_blake3: rec.ssa_blake3.clone(),
-                    raw_text_blake3: rec.raw_text_blake3.clone(),
-                    text_blake3: rec.text_blake3.clone(),
+                    ssa_blake3: rec.ssa_blake3.as_str().to_string(),
+                    raw_text_blake3: rec.raw_text_blake3.as_str().to_string(),
+                    text_blake3: rec.text_blake3.as_str().to_string(),
                     target_offset: cursor,
                     byte_len: rec.text_bytes.len(),
                     arity: rec.arity,
@@ -1851,9 +1851,10 @@ mod tests {
             frame_bytes: inner_parsed.frame_bytes(),
             static_stack_bytes: inner_parsed.static_stack_bound_bytes(),
             isa_required: inner_parsed.derived_isa_required(),
-            ssa_blake3: inner_parsed.ssa_blake3().to_string(),
-            raw_text_blake3: inner_art.raw_linked_text_blake3.clone(),
-            text_blake3: inner_art.linked_text_blake3.clone(),
+            ssa_blake3: Blake3Hex::parse(inner_parsed.ssa_blake3()).expect("valid ssa"),
+            raw_text_blake3: Blake3Hex::parse(&inner_art.raw_linked_text_blake3)
+                .expect("valid raw"),
+            text_blake3: Blake3Hex::parse(&inner_art.linked_text_blake3).expect("valid text"),
             text_bytes: inner_art.linked_text_bytes.clone(),
             text_hex: bytes_to_hex(&inner_art.linked_text_bytes),
             entry_pre: inner_parsed.entry_pre().clone(),

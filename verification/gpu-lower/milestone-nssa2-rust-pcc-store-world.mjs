@@ -613,6 +613,11 @@ function main() {
     assert.equal(pccLeanOnly.independent_kernel_recheck, undefined);
     assertPureAxioms(pccLeanOnly.axioms, 'wire_echo_be (lean-only)');
 
+    const baseOleanPinsCsv = Object.entries(pccLeanOnly.base_olean_pins || {})
+      .map(([mod, hash]) => `${mod}=${hash}`)
+      .join(',');
+    assert.ok(baseOleanPinsCsv.length > 0, 'verify-store-world-pcc must emit base_olean_pins');
+
     console.log('[3/5] Certifying BOTH ELFs through Rust `noble-pcc verify-store-world-pcc --independent-kernel` (Lean 4.35 + nanoda_bin 8 MB + leanchecker-paranoid --fresh)');
     const pccEchoRes = runCmd(noblePccBin, [
       'verify-store-world-pcc',
@@ -628,6 +633,9 @@ function main() {
       LEAN_BIN,
       '--olean-dir',
       OLEAN_DIR,
+      '--require-pinned-oleans',
+      '--expected-olean-blake3',
+      baseOleanPinsCsv,
       '--independent-kernel',
     ]);
     assert.equal(pccEchoRes.status, 0, `verify-store-world-pcc wire_echo_be failed:\n${pccEchoRes.stderr}\n${pccEchoRes.stdout}`);
@@ -655,6 +663,9 @@ function main() {
       LEAN_BIN,
       '--olean-dir',
       OLEAN_DIR,
+      '--require-pinned-oleans',
+      '--expected-olean-blake3',
+      baseOleanPinsCsv,
       '--independent-kernel',
     ]);
     assert.equal(pccKvRes.status, 0, `verify-store-world-pcc kv_wire_tx failed:\n${pccKvRes.stderr}\n${pccKvRes.stdout}`);
@@ -878,12 +889,17 @@ function main() {
 
     const gitCommitRes = spawnSync('git', ['-C', REPO_ROOT, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
     const gitCommit = gitCommitRes.status === 0 ? gitCommitRes.stdout.trim() : 'unknown';
+    const gitStatusRes = spawnSync('git', ['-C', REPO_ROOT, 'status', '--porcelain'], { encoding: 'utf8' });
+    const gitDirty = gitStatusRes.status === 0 ? gitStatusRes.stdout.trim().length > 0 : true;
+    const nobleLowerSha256 = crypto.createHash('sha256').update(fs.readFileSync(nobleLowerBin)).digest('hex');
     const noblePccSha256 = crypto.createHash('sha256').update(fs.readFileSync(noblePccBin)).digest('hex');
 
     const receipt = {
       milestone: 'NSSA-2A-RUST-PCC',
       status: pccKv.status,
       git_commit: gitCommit,
+      git_dirty: gitDirty,
+      noble_lower_sha256: nobleLowerSha256,
       noble_pcc_sha256: noblePccSha256,
       trust_model: pccKv.trust_model,
       semantics_blake3: pccKv.semantics_blake3,

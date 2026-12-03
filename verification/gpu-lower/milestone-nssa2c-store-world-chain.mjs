@@ -774,7 +774,9 @@ function main() {
   fs.mkdirSync(PRIVATE_OLEAN_CACHE, { recursive: true });
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nssa2c-chain-'));
   const calleeStoreDir = path.join(tmpDir, 'sw-callee-store');
+  const freshBaseOleanDir = path.join(tmpDir, 'base-oleans');
   fs.mkdirSync(calleeStoreDir, { recursive: true });
+  fs.mkdirSync(freshBaseOleanDir, { recursive: true });
 
   try {
     // =========================================================================
@@ -812,6 +814,8 @@ function main() {
         PROOF_DIR,
         '--lean-bin',
         LEAN_BIN,
+        '--olean-dir',
+        freshBaseOleanDir,
         '--register-store',
         calleeStoreDir,
         '--timeout-ms',
@@ -823,6 +827,13 @@ function main() {
     assert.equal(l1PccRes.status, 0, `L1 verify-store-world-pcc failed:\n${l1PccRes.stderr}\n${l1PccRes.stdout}`);
     const l1Pcc = parseJsonStrict(l1PccRes.stdout, 'L1 verify-store-world-pcc');
     assertStrictDualKernelReceipt(l1Pcc, 'kv_slot_commit');
+    assert.ok(
+      l1Pcc.base_olean_pins && Object.keys(l1Pcc.base_olean_pins).length > 0,
+      'L1 cold build must emit non-empty base_olean_pins'
+    );
+    const baseOleanPinsCsv = Object.entries(l1Pcc.base_olean_pins)
+      .map(([mod, hash]) => `${mod}=${hash}`)
+      .join(',');
     assert.ok(
       typeof l1Pcc.store_index_blake3 === 'string' && /^[0-9a-f]{64}$/.test(l1Pcc.store_index_blake3),
       `L1 --register-store must return 64-hex store_index_blake3, got: ${l1Pcc.store_index_blake3}`
@@ -890,7 +901,10 @@ function main() {
         '--lean-bin',
         LEAN_BIN,
         '--olean-dir',
-        PRIVATE_OLEAN_CACHE,
+        freshBaseOleanDir,
+        '--require-pinned-oleans',
+        '--expected-olean-blake3',
+        baseOleanPinsCsv,
         '--timeout-ms',
         '900000',
         '--independent-kernel',
@@ -1278,7 +1292,7 @@ function main() {
     }
 
     console.log(
-      '  All 7 negative controls rejected with exact expected error codes:',
+      `  All ${negControls.length} negative controls rejected with exact expected error codes:`,
       negControls.map((c) => `${c.id}=${c.error_code}`).join(', ')
     );
 
@@ -1291,7 +1305,7 @@ function main() {
     const receipt = {
       milestone: 'NSSA-2C',
       title:
-        'Mutable StoreWorld Certified Store Chaining (2-Layer Dual-Kernel PCC, AMD Zen 5 PROT_NONE + 2 KiB Poisoned-Stack Silicon Fuzzing & 7 Cause-Specific Fail-Closed Negative Controls)',
+        'Mutable StoreWorld Certified Store Chaining (2-Layer Dual-Kernel PCC, AMD Zen 5 PROT_NONE + 2 KiB Poisoned-Stack Silicon Fuzzing & 9 Cause-Specific Fail-Closed Negative Controls)',
       timestamp_utc: new Date().toISOString(),
       git_commit: gitInfo.git_commit,
       git_dirty: gitInfo.git_dirty,
@@ -1300,6 +1314,7 @@ function main() {
       noble_lower_sha256: sha256File(NOBLE_LOWER_BIN),
       noble_pcc_sha256: sha256File(NOBLE_PCC_BIN),
       semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+      store_index_blake3: storeIndexBlake3,
       trust_model: EXPECTED_TRUST_MODEL,
       olean_files_in_proofs_dir: 0,
       layer1_callee: {

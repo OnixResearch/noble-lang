@@ -11,16 +11,23 @@
 //! `StoreWorldStmt`, `StoreWorldProg`, `StoreWorldEntryPre`, `evalStoreWorldProg`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::ir::blake3_domain;
+pub use crate::nssa_call_ir::Blake3Hex;
 use crate::nssa_call_ir::{
-    BuiltinCalleeKind, CallError, CalleeRecord, CalleeRegistry, IsaRequirement, LoadWidth,
-    ResolvedCallee, ScalarBinOp,
+    BuiltinCalleeKind, CallError, CalleeOrigin, CalleeRecord, CalleeRegistry, IsaRequirement,
+    LoadWidth, ResolvedCallee, ScalarBinOp,
 };
 use crate::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
+
+static SW_STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Canonical domain tag for alpha-normalized `StoreWorld` SSA BLAKE3 identity.
 pub const STORE_WORLD_SSA_DOMAIN: &str = "noble-pcc-store-world-ssa/v1";
@@ -169,14 +176,14 @@ pub enum StoreWorldStmt {
     Call {
         dst: usize,
         callee_idx: usize,
-        callee_hash: String,
+        callee_hash: Blake3Hex,
         args: Vec<usize>,
     },
     /// Compositional call to a certified mutable `StoreWorld` callee (`NSSA-2C`, `.callSW`).
     CallSW {
         dst: usize,
         callee_idx: usize,
-        callee_hash: String,
+        callee_hash: Blake3Hex,
         args: Vec<usize>,
     },
     IfNz {
@@ -416,9 +423,9 @@ pub struct ResolvedStoreWorldCallee {
     pub static_stack_bytes: usize,
     #[serde(default)]
     pub isa_required: IsaRequirement,
-    pub ssa_blake3: String,
-    pub raw_text_blake3: String,
-    pub text_blake3: String,
+    pub ssa_blake3: Blake3Hex,
+    pub raw_text_blake3: Blake3Hex,
+    pub text_blake3: Blake3Hex,
     pub text_bytes: Vec<u8>,
     pub entry_pre: StoreWorldEntryPre,
     pub lean_module: String,
@@ -454,21 +461,21 @@ impl<'a> UnifiedStoreWorldCallee<'a> {
     pub fn ssa_blake3(&self) -> &'a str {
         match self {
             Self::Builtin(c) => &c.ssa_blake3,
-            Self::StoreWorld(c) => &c.ssa_blake3,
+            Self::StoreWorld(c) => c.ssa_blake3.as_str(),
         }
     }
 
     pub fn raw_text_blake3(&self) -> &'a str {
         match self {
             Self::Builtin(c) => &c.raw_text_blake3,
-            Self::StoreWorld(c) => &c.raw_text_blake3,
+            Self::StoreWorld(c) => c.raw_text_blake3.as_str(),
         }
     }
 
     pub fn text_blake3(&self) -> &'a str {
         match self {
             Self::Builtin(c) => &c.text_blake3,
-            Self::StoreWorld(c) => &c.text_blake3,
+            Self::StoreWorld(c) => c.text_blake3.as_str(),
         }
     }
 
@@ -543,9 +550,9 @@ pub struct StoreWorldCalleeRecord {
     pub static_stack_bytes: usize,
     #[serde(default)]
     pub isa_required: IsaRequirement,
-    pub ssa_blake3: String,
-    pub raw_text_blake3: String,
-    pub text_blake3: String,
+    pub ssa_blake3: Blake3Hex,
+    pub raw_text_blake3: Blake3Hex,
+    pub text_blake3: Blake3Hex,
     pub text_bytes: Vec<u8>,
     pub text_hex: String,
     pub entry_pre: StoreWorldEntryPre,
@@ -798,7 +805,7 @@ impl StoreWorldCalleeStore {
             ));
         }
         let actual_raw = blake3::hash(text_bytes).to_hex().to_string();
-        if actual_raw != *raw_text_blake3 {
+        if raw_text_blake3.as_str() != actual_raw {
             return Err(CallError::new(
                 "E_SW_STORE_HASH_MISMATCH",
                 format!(
@@ -807,7 +814,7 @@ impl StoreWorldCalleeStore {
             ));
         }
         let actual_text_b3 = hash_pcc_text_bytes(text_bytes);
-        if actual_text_b3 != *text_blake3 {
+        if text_blake3.as_str() != actual_text_b3 {
             return Err(CallError::new(
                 "E_SW_STORE_HASH_MISMATCH",
                 format!(
@@ -878,7 +885,9 @@ impl StoreWorldCalleeStore {
                     parsed_prog.callees(),
                     parsed_prog.sw_callees(),
                 )?;
-                if parsed_prog.ssa_blake3() != *ssa_blake3 || recomputed_ssa != *ssa_blake3 {
+                if parsed_prog.ssa_blake3() != ssa_blake3.as_str()
+                    || recomputed_ssa != ssa_blake3.as_str()
+                {
                     return Err(CallError::new(
                         "E_SW_STORE_HASH_MISMATCH",
                         format!(
@@ -922,7 +931,7 @@ impl StoreWorldCalleeStore {
                 let expected_deps: Vec<String> = parsed_prog
                     .sw_callees()
                     .iter()
-                    .map(|c| c.raw_text_blake3.clone())
+                    .map(|c| c.raw_text_blake3.as_str().to_string())
                     .collect();
                 if *dependency_sw_hashes != expected_deps {
                     return Err(CallError::new(
@@ -1114,17 +1123,48 @@ impl StoreWorldCalleeStore {
             .map_err(|e| CallError::new("E_SW_STORE_IO", e.to_string()))?;
         let payload = format!("{json}\n");
         let index_blake3 = blake3::hash(payload.as_bytes()).to_hex().to_string();
-        let tmp_path = root_dir.join(format!(
-            ".{STORE_WORLD_CALLEE_STORE_FILENAME}.tmp.{}",
-            std::process::id()
-        ));
-        std::fs::write(&tmp_path, payload.as_bytes()).map_err(|e| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let pid = std::process::id();
+        let (tmp_path, mut tmp_file) = {
+            let mut created = None;
+            for _ in 0..64 {
+                let seq = SW_STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let cand = root_dir.join(format!(
+                    ".{STORE_WORLD_CALLEE_STORE_FILENAME}.tmp.{pid}.{nanos}.{seq}"
+                ));
+                match OpenOptions::new().write(true).create_new(true).open(&cand) {
+                    Ok(f) => {
+                        created = Some((cand, f));
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        return Err(CallError::new(
+                            "E_SW_STORE_IO",
+                            format!("failed creating exclusive StoreWorld store tmp {}: {e}", cand.display()),
+                        ));
+                    }
+                }
+            }
+            created.ok_or_else(|| {
+                CallError::new(
+                    "E_SW_STORE_IO",
+                    "exhausted retries creating unique exclusive StoreWorld store tmp file",
+                )
+            })?
+        };
+        if let Err(e) = tmp_file.write_all(payload.as_bytes()).and_then(|()| tmp_file.sync_all()) {
+            drop(tmp_file);
             let _ = std::fs::remove_file(&tmp_path);
-            CallError::new(
+            return Err(CallError::new(
                 "E_SW_STORE_IO",
                 format!("failed writing StoreWorld store tmp {}: {e}", tmp_path.display()),
-            )
-        })?;
+            ));
+        }
+        drop(tmp_file);
         std::fs::rename(&tmp_path, &store_json).map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
             CallError::new(
@@ -1195,9 +1235,9 @@ impl StoreWorldCalleeStore {
             .records
             .iter()
             .filter(|rec| {
-                rec.ssa_blake3.starts_with(&q)
-                    || rec.raw_text_blake3.starts_with(&q)
-                    || rec.text_blake3.starts_with(&q)
+                rec.ssa_blake3.as_str().starts_with(&q)
+                    || rec.raw_text_blake3.as_str().starts_with(&q)
+                    || rec.text_blake3.as_str().starts_with(&q)
             })
             .collect();
         let rec = match matches.len() {
@@ -1242,7 +1282,8 @@ struct CheckedDefInit(());
 
 /// Untrusted deserialization wire format for `StoreWorldSsaProgram`.
 /// Converting to `StoreWorldSsaProgram` via `TryFrom` runs full definite-assignment, nesting-depth,
-/// slot-bounds, and canonical `ssa_blake3` validation before minting `CheckedDefInit`.
+/// slot-bounds, builtin-registry canonicalization, call-site resolution, and canonical `ssa_blake3`
+/// validation before minting `CheckedDefInit`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawStoreWorldSsaProgram {
@@ -1257,12 +1298,102 @@ struct RawStoreWorldSsaProgram {
     callees: Vec<ResolvedCallee>,
     #[serde(default)]
     sw_callees: Vec<ResolvedStoreWorldCallee>,
-    ssa_blake3: String,
+    ssa_blake3: Blake3Hex,
+}
+
+/// Resolve and authenticate a `ResolvedCallee` strictly by its `Blake3Hex` hash against the
+/// compiled-in `CalleeRegistry::with_builtin_proved_kernels()` table (R9 P1 #1).
+///
+/// NEVER trusts deserialized `canonical_name`, `origin.kind`, `isa_required`, `arity`,
+/// `static_stack_bytes`, `lean_contract_ident`, or `text_bytes`! Any mismatch fails closed with
+/// `E_SW_BUILTIN_METADATA_MISMATCH`.
+pub fn resolve_and_validate_builtin_callee(
+    callee: &ResolvedCallee,
+) -> Result<(BuiltinCalleeKind, CalleeRecord), CallError> {
+    let raw_hex = Blake3Hex::parse(&callee.raw_text_blake3).map_err(|_| {
+        CallError::new(
+            "E_SW_BUILTIN_METADATA_MISMATCH",
+            format!(
+                "builtin callee `{}` has non-canonical raw_text_blake3 `{}`",
+                callee.canonical_name, callee.raw_text_blake3
+            ),
+        )
+    })?;
+    let ssa_hex = Blake3Hex::parse(&callee.ssa_blake3).map_err(|_| {
+        CallError::new(
+            "E_SW_BUILTIN_METADATA_MISMATCH",
+            format!(
+                "builtin callee `{}` has non-canonical ssa_blake3 `{}`",
+                callee.canonical_name, callee.ssa_blake3
+            ),
+        )
+    })?;
+    let text_hex = Blake3Hex::parse(&callee.text_blake3).map_err(|_| {
+        CallError::new(
+            "E_SW_BUILTIN_METADATA_MISMATCH",
+            format!(
+                "builtin callee `{}` has non-canonical text_blake3 `{}`",
+                callee.canonical_name, callee.text_blake3
+            ),
+        )
+    })?;
+
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let Some(canon) = reg
+        .all()
+        .iter()
+        .find(|r| r.raw_text_blake3 == raw_hex.as_str())
+    else {
+        return Err(CallError::new(
+            "E_SW_BUILTIN_METADATA_MISMATCH",
+            format!(
+                "builtin callee `{}` (raw_text_blake3={}) is not a compiled-in proved builtin kernel",
+                callee.canonical_name, raw_hex
+            ),
+        ));
+    };
+    let CalleeOrigin::Builtin { kind } = canon.origin else {
+        return Err(CallError::new(
+            "E_SW_BUILTIN_METADATA_MISMATCH",
+            format!(
+                "compiled-in registry entry `{}` is not a Builtin origin",
+                canon.canonical_name
+            ),
+        ));
+    };
+
+    if callee.origin != canon.origin
+        || callee.canonical_name != canon.canonical_name
+        || callee.isa_required != canon.isa_required
+        || callee.arity != canon.arity
+        || callee.static_stack_bytes != canon.static_stack_bytes
+        || callee.depth != canon.depth
+        || callee.lean_contract_ident != canon.lean_contract_ident
+        || callee.text_bytes != canon.text_bytes
+        || ssa_hex.as_str() != canon.ssa_blake3
+        || text_hex.as_str() != canon.text_blake3
+        || callee.contract_blake3.is_some()
+        || callee.contract_max_stack_bytes.is_some()
+    {
+        return Err(CallError::new(
+            "E_SW_BUILTIN_METADATA_MISMATCH",
+            format!(
+                "deserialized builtin callee `{}` (raw={raw_hex}) disagrees with compiled-in canonical entry `{}` (kind={kind:?}, isa={})",
+                callee.canonical_name,
+                canon.canonical_name,
+                canon.isa_required.as_str()
+            ),
+        ));
+    }
+
+    Ok((kind, canon.clone()))
 }
 
 fn validate_sw_stmt_def_init_and_depth(
     stmt: &StoreWorldStmt,
     num_slots: usize,
+    callees: &[ResolvedCallee],
+    sw_callees: &[ResolvedStoreWorldCallee],
     defined: &mut BTreeSet<usize>,
     nesting_depth: usize,
 ) -> Result<(), CallError> {
@@ -1341,16 +1472,79 @@ fn validate_sw_stmt_def_init_and_depth(
         }
         StoreWorldStmt::Call {
             dst,
-            callee_idx: _,
-            callee_hash: _,
-            args,
-        }
-        | StoreWorldStmt::CallSW {
-            dst,
-            callee_idx: _,
-            callee_hash: _,
+            callee_idx,
+            callee_hash,
             args,
         } => {
+            let resolved = callees
+                .iter()
+                .find(|c| c.callee_idx == *callee_idx)
+                .ok_or_else(|| {
+                    CallError::new(
+                        "E_SW_PARSE",
+                        format!("Call callee_idx {callee_idx} does not match any resolved builtin callee"),
+                    )
+                })?;
+            if args.len() != resolved.arity {
+                return Err(CallError::new(
+                    "E_SW_CALLEE_ARITY_MISMATCH",
+                    format!(
+                        "Call to `{}` passes {} args, expected {}",
+                        resolved.canonical_name,
+                        args.len(),
+                        resolved.arity
+                    ),
+                ));
+            }
+            if callee_hash.as_str() != resolved.raw_text_blake3 {
+                return Err(CallError::new(
+                    "E_SW_CALLEE_HASH_MISMATCH",
+                    format!(
+                        "Call callee_hash `{callee_hash}` disagrees with resolved builtin `{}` raw_text_blake3 `{}`",
+                        resolved.canonical_name, resolved.raw_text_blake3
+                    ),
+                ));
+            }
+            for &a in args {
+                check_read(a, defined)?;
+            }
+            check_write(*dst, defined)
+        }
+        StoreWorldStmt::CallSW {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => {
+            let resolved = sw_callees
+                .iter()
+                .find(|c| c.callee_idx == *callee_idx)
+                .ok_or_else(|| {
+                    CallError::new(
+                        "E_SW_PARSE",
+                        format!("CallSW callee_idx {callee_idx} does not match any resolved StoreWorld callee"),
+                    )
+                })?;
+            if args.len() != resolved.arity {
+                return Err(CallError::new(
+                    "E_SW_CALLEE_ARITY_MISMATCH",
+                    format!(
+                        "CallSW to `{}` passes {} args, expected {}",
+                        resolved.canonical_name,
+                        args.len(),
+                        resolved.arity
+                    ),
+                ));
+            }
+            if callee_hash != &resolved.raw_text_blake3 {
+                return Err(CallError::new(
+                    "E_SW_CALLEE_HASH_MISMATCH",
+                    format!(
+                        "CallSW callee_hash `{callee_hash}` disagrees with resolved StoreWorld callee `{}` raw_text_blake3 `{}`",
+                        resolved.canonical_name, resolved.raw_text_blake3
+                    ),
+                ));
+            }
             for &a in args {
                 check_read(a, defined)?;
             }
@@ -1374,6 +1568,8 @@ fn validate_sw_stmt_def_init_and_depth(
             validate_sw_stmt_def_init_and_depth(
                 then_body,
                 num_slots,
+                callees,
+                sw_callees,
                 &mut then_def,
                 nesting_depth + 1,
             )?;
@@ -1381,6 +1577,8 @@ fn validate_sw_stmt_def_init_and_depth(
             validate_sw_stmt_def_init_and_depth(
                 else_body,
                 num_slots,
+                callees,
+                sw_callees,
                 &mut else_def,
                 nesting_depth + 1,
             )?;
@@ -1413,6 +1611,8 @@ fn validate_sw_stmt_def_init_and_depth(
             validate_sw_stmt_def_init_and_depth(
                 body,
                 num_slots,
+                callees,
+                sw_callees,
                 &mut body_def,
                 nesting_depth + 1,
             )?;
@@ -1420,8 +1620,8 @@ fn validate_sw_stmt_def_init_and_depth(
             Ok(())
         }
         StoreWorldStmt::Pair(a, b) => {
-            validate_sw_stmt_def_init_and_depth(a, num_slots, defined, nesting_depth)?;
-            validate_sw_stmt_def_init_and_depth(b, num_slots, defined, nesting_depth)
+            validate_sw_stmt_def_init_and_depth(a, num_slots, callees, sw_callees, defined, nesting_depth)?;
+            validate_sw_stmt_def_init_and_depth(b, num_slots, callees, sw_callees, defined, nesting_depth)
         }
     }
 }
@@ -1438,7 +1638,7 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
             body,
             ret_slot,
             entry_pre,
-            callees,
+            callees: raw_callees,
             sw_callees,
             ssa_blake3,
         } = raw;
@@ -1472,7 +1672,30 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
         for t in &entry_pre.writable_tables {
             let _ = t.stride_shift()?;
         }
+
+        // R9 P1 #1: Never trust deserialized builtin metadata (`canonical_name`, `origin.kind`,
+        // `isa_required`, etc.); authenticate every builtin strictly by BLAKE3 against the
+        // compiled-in `CalleeRegistry::with_builtin_proved_kernels()` and reconstruct from it.
+        let mut callees = Vec::with_capacity(raw_callees.len());
+        let mut seen_indices: BTreeSet<usize> = BTreeSet::new();
+        for c in &raw_callees {
+            let (_kind, canon_rec) = resolve_and_validate_builtin_callee(c)?;
+            if !seen_indices.insert(c.callee_idx) {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("duplicate callee_idx {} in StoreWorldSsaProgram", c.callee_idx),
+                ));
+            }
+            callees.push(resolved_callee_from_record(c.callee_idx, &canon_rec));
+        }
+
         for c in &sw_callees {
+            if !seen_indices.insert(c.callee_idx) {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("duplicate callee_idx {} in StoreWorldSsaProgram", c.callee_idx),
+                ));
+            }
             if c.depth == 0 || c.depth >= MAX_SW_CALL_DEPTH {
                 return Err(CallError::new(
                     "E_SW_PARSE",
@@ -1489,6 +1712,18 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
                 ));
             }
         }
+        let total_callees = callees.len() + sw_callees.len();
+        if seen_indices.len() != total_callees
+            || seen_indices.iter().enumerate().any(|(i, &idx)| i != idx)
+        {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!(
+                    "StoreWorldSsaProgram callee_idx values must be contiguous 0..{total_callees}"
+                ),
+            ));
+        }
+
         let callee_call_stack = body.max_callee_call_stack_with_sw(&callees, &sw_callees);
         let static_stack = frame_bytes
             .checked_add(8)
@@ -1503,7 +1738,14 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
             ));
         }
         let mut defined: BTreeSet<usize> = (0..arity).collect();
-        validate_sw_stmt_def_init_and_depth(&body, num_slots, &mut defined, 0)?;
+        validate_sw_stmt_def_init_and_depth(
+            &body,
+            num_slots,
+            &callees,
+            &sw_callees,
+            &mut defined,
+            0,
+        )?;
         if !defined.contains(&ret_slot) {
             return Err(CallError::new(
                 "E_SW_UNINIT_VAR",
@@ -1520,7 +1762,7 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
             &callees,
             &sw_callees,
         )?;
-        if recomputed != ssa_blake3 {
+        if recomputed != ssa_blake3.as_str() {
             return Err(CallError::new(
                 "E_SW_STORE_HASH_MISMATCH",
                 format!(
@@ -1560,7 +1802,7 @@ pub struct StoreWorldSsaProgram {
     entry_pre: StoreWorldEntryPre,
     callees: Vec<ResolvedCallee>,
     sw_callees: Vec<ResolvedStoreWorldCallee>,
-    ssa_blake3: String,
+    ssa_blake3: Blake3Hex,
     #[serde(skip)]
     def_init_checked: CheckedDefInit,
 }
@@ -1603,7 +1845,7 @@ impl StoreWorldSsaProgram {
     }
 
     pub fn ssa_blake3(&self) -> &str {
-        &self.ssa_blake3
+        self.ssa_blake3.as_str()
     }
 
     /// Exact statically computed stack bound (bytes), mirroring `X86_64StoreWorldSem.swStaticStackBound`.
@@ -1864,6 +2106,19 @@ pub fn try_compute_store_world_ssa_blake3(
 
     push_checked_u32(callees.len(), "callees.len", &mut buf)?;
     for c in callees {
+        let builtin_kind_tag = match c.origin {
+            CalleeOrigin::Builtin { kind } => kind.canonical_tag(),
+            _ => {
+                return Err(CallError::new(
+                    "E_SW_BUILTIN_METADATA_MISMATCH",
+                    format!(
+                        "non-builtin callee `{}` in StoreWorld callees list",
+                        c.canonical_name
+                    ),
+                ));
+            }
+        };
+        buf.push(builtin_kind_tag);
         buf.extend_from_slice(c.ssa_blake3.as_bytes());
         buf.push(0);
         buf.extend_from_slice(c.raw_text_blake3.as_bytes());
@@ -2163,15 +2418,16 @@ impl<'a> SwParser<'a> {
         &mut self,
         hash_selector: &str,
         arity: usize,
-    ) -> Result<(usize, String), CallError> {
+    ) -> Result<(usize, Blake3Hex), CallError> {
         let rec = self.registry.resolve_by_hash(hash_selector, arity)?;
+        let raw_hex = Blake3Hex::parse(&rec.raw_text_blake3)?;
         if let Some(&idx) = self.callee_by_hash.get(&rec.raw_text_blake3) {
-            return Ok((idx, rec.raw_text_blake3.clone()));
+            return Ok((idx, raw_hex));
         }
         let idx = self.next_unified_callee_idx();
         self.callees.push(resolved_callee_from_record(idx, rec));
         self.callee_by_hash.insert(rec.raw_text_blake3.clone(), idx);
-        Ok((idx, rec.raw_text_blake3.clone()))
+        Ok((idx, raw_hex))
     }
 
     fn resolve_sw_callee(
@@ -2179,7 +2435,7 @@ impl<'a> SwParser<'a> {
         hash_selector: &str,
         arity: usize,
         line_no: usize,
-    ) -> Result<(usize, String), CallError> {
+    ) -> Result<(usize, Blake3Hex), CallError> {
         let Some(store) = self.sw_store else {
             return Err(CallError::new(
                 "E_SW_CALLEE_UNKNOWN_HASH",
@@ -2206,7 +2462,10 @@ impl<'a> SwParser<'a> {
                 ));
             }
         }
-        let key = (rec.ssa_blake3.clone(), rec.raw_text_blake3.clone());
+        let key = (
+            rec.ssa_blake3.as_str().to_string(),
+            rec.raw_text_blake3.as_str().to_string(),
+        );
         if let Some(&idx) = self.sw_callee_by_hash.get(&key) {
             return Ok((idx, rec.raw_text_blake3.clone()));
         }
@@ -2495,7 +2754,7 @@ impl<'a> SwParser<'a> {
             .map(|b| b.div_ceil(16) * 16)
             .ok_or_else(|| CallError::new("E_SW_PARSE", "frame_bytes overflow"))?;
         let body = seq_sw_stmts(stmts);
-        let ssa_blake3 = try_compute_store_world_ssa_blake3(
+        let ssa_blake3 = Blake3Hex::parse(&try_compute_store_world_ssa_blake3(
             arity,
             num_slots,
             frame_bytes,
@@ -2504,7 +2763,7 @@ impl<'a> SwParser<'a> {
             &entry_pre,
             &self.callees,
             &self.sw_callees,
-        )?;
+        )?)?;
 
         Ok(StoreWorldSsaProgram {
             fn_name,
@@ -3404,7 +3663,10 @@ fn eval_sw_stmt(
                 )
             })?;
             let rec = store
-                .find_by_ssa_and_raw_hash(&sw_callee.ssa_blake3, &sw_callee.raw_text_blake3)
+                .find_by_ssa_and_raw_hash(
+                    sw_callee.ssa_blake3.as_str(),
+                    sw_callee.raw_text_blake3.as_str(),
+                )
                 .ok_or_else(|| {
                     CallError::new(
                         "E_SW_STORE_MISSING_DEPENDENCY",
@@ -3883,8 +4145,8 @@ fn self_read(%a: i64) -> i64 {
             static_stack_bytes: prog.static_stack_bound_bytes(),
             isa_required: prog.derived_isa_required(),
             ssa_blake3: prog.ssa_blake3.clone(),
-            raw_text_blake3: raw_b3,
-            text_blake3: text_b3,
+            raw_text_blake3: Blake3Hex::parse(&raw_b3).expect("valid raw_b3"),
+            text_blake3: Blake3Hex::parse(&text_b3).expect("valid text_b3"),
             text_bytes: fake_bytes.to_vec(),
             text_hex: bytes_to_hex(fake_bytes),
             entry_pre: prog.entry_pre.clone(),
@@ -3894,7 +4156,7 @@ fn self_read(%a: i64) -> i64 {
             dependency_sw_hashes: prog
                 .sw_callees
                 .iter()
-                .map(|c| c.raw_text_blake3.clone())
+                .map(|c| c.raw_text_blake3.as_str().to_string())
                 .collect(),
         }
     }
@@ -4179,5 +4441,124 @@ fn bump_a2_renamed(buf.u8 %s, %d: i64) -> i64 {
         let err_rec = StoreWorldCalleeStore::verify_record_integrity(&bad_rec)
             .expect_err("overflow frame_bytes in record MUST fail cleanly");
         assert_eq!(err_rec.code, "E_SW_STORE_INVALID");
+    }
+
+    #[test]
+    fn r9_p0_blake3_hex_rejects_lean_injection_in_call_and_call_sw() {
+        let evil_hash = r#"foo\" ; #eval IO.println 1"#;
+        // 1. Inject Lean syntax into StoreWorldStmt::Call.callee_hash
+        let call_json = format!(
+            r#"{{
+  "fn_name": "evil_call",
+  "arity": 2,
+  "num_slots": 4,
+  "frame_bytes": 32,
+  "body": {{"Call": {{"dst": 0, "callee_idx": 0, "callee_hash": "{evil_hash}", "args": [0, 1]}}}},
+  "ret_slot": 0,
+  "entry_pre": {{}},
+  "callees": [],
+  "sw_callees": [],
+  "ssa_blake3": "{}"
+}}"#,
+            "00".repeat(32)
+        );
+        let err_call = serde_json::from_str::<StoreWorldSsaProgram>(&call_json)
+            .expect_err("Lean injection in Call.callee_hash MUST fail deserialization");
+        assert!(
+            err_call.to_string().contains("E_INVALID_BLAKE3_HEX"),
+            "expected E_INVALID_BLAKE3_HEX, got: {err_call}"
+        );
+
+        // 2. Inject Lean syntax into StoreWorldStmt::CallSW.callee_hash
+        let call_sw_json = format!(
+            r#"{{
+  "fn_name": "evil_call_sw",
+  "arity": 2,
+  "num_slots": 4,
+  "frame_bytes": 32,
+  "body": {{"CallSW": {{"dst": 0, "callee_idx": 0, "callee_hash": "{evil_hash}", "args": [0, 1]}}}},
+  "ret_slot": 0,
+  "entry_pre": {{}},
+  "callees": [],
+  "sw_callees": [],
+  "ssa_blake3": "{}"
+}}"#,
+            "00".repeat(32)
+        );
+        let err_call_sw = serde_json::from_str::<StoreWorldSsaProgram>(&call_sw_json)
+            .expect_err("Lean injection in CallSW.callee_hash MUST fail deserialization");
+        assert!(
+            err_call_sw.to_string().contains("E_INVALID_BLAKE3_HEX"),
+            "expected E_INVALID_BLAKE3_HEX, got: {err_call_sw}"
+        );
+
+        // 3. Valid 64-hex hash but dangling callee_idx MUST also be rejected in TryFrom!
+        let dangling_idx_json = format!(
+            r#"{{
+  "fn_name": "dangling_call",
+  "arity": 2,
+  "num_slots": 4,
+  "frame_bytes": 32,
+  "body": {{"Call": {{"dst": 0, "callee_idx": 0, "callee_hash": "{}", "args": [0, 1]}}}},
+  "ret_slot": 0,
+  "entry_pre": {{}},
+  "callees": [],
+  "sw_callees": [],
+  "ssa_blake3": "{}"
+}}"#,
+            "ab".repeat(32),
+            "00".repeat(32)
+        );
+        let err_dangling = serde_json::from_str::<StoreWorldSsaProgram>(&dangling_idx_json)
+            .expect_err("dangling Call callee_idx MUST fail deserialization");
+        assert!(
+            err_dangling.to_string().contains("E_SW_PARSE"),
+            "expected E_SW_PARSE, got: {err_dangling}"
+        );
+    }
+
+    #[test]
+    fn r9_p1_builtin_metadata_split_is_rejected_fail_closed() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let bytes_eq = reg.find_by_name("bytes_eq_avx512").expect("bytes_eq_avx512");
+        let src = format!(
+            r#"
+@pre readable_const 0 16
+@pre readable_const 1 16
+fn call_bytes_eq(buf.u8 %a, buf.u8 %b) -> i64 {{
+  %c16 = const 16
+  %eq = call @bytes_eq_avx512#{}(%a, %b, %c16)
+  ret %eq
+}}
+"#,
+            bytes_eq.raw_text_blake3
+        );
+        let prog = parse_store_world_ssa(&src, &reg).expect("parse valid bytes_eq caller");
+        let mut val = serde_json::to_value(&prog).expect("serialize prog");
+
+        // Tamper deserialized builtin origin.kind from BytesEqAvx512 -> Rfc1071CksumU8 while
+        // keeping canonical_name = "bytes_eq_avx512" (exact Astra R9 P1 #1 counterexample!).
+        val["callees"][0]["origin"] = serde_json::json!({
+            "origin": "builtin",
+            "kind": "rfc1071_cksum_u8"
+        });
+        let tampered_json = serde_json::to_string(&val).expect("serialize tampered");
+        let err = serde_json::from_str::<StoreWorldSsaProgram>(&tampered_json)
+            .expect_err("mismatched builtin canonical_name vs origin.kind MUST reject fail-closed");
+        assert!(
+            err.to_string().contains("E_SW_BUILTIN_METADATA_MISMATCH"),
+            "expected E_SW_BUILTIN_METADATA_MISMATCH, got: {err}"
+        );
+
+        // Also tamper isa_required from avx512bw_zmm_xcr0 -> baseline_x86_64!
+        let mut val_isa = serde_json::to_value(&prog).expect("serialize prog");
+        val_isa["callees"][0]["isa_required"] = serde_json::json!("baseline_x86_64");
+        let tampered_isa_json = serde_json::to_string(&val_isa).expect("serialize tampered isa");
+        let err_isa = serde_json::from_str::<StoreWorldSsaProgram>(&tampered_isa_json)
+            .expect_err("tampered builtin isa_required MUST reject fail-closed");
+        assert!(
+            err_isa.to_string().contains("E_SW_BUILTIN_METADATA_MISMATCH"),
+            "expected E_SW_BUILTIN_METADATA_MISMATCH, got: {err_isa}"
+        );
     }
 }
