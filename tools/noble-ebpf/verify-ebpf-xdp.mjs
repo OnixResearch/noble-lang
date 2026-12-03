@@ -6,12 +6,16 @@
  * Pipeline:
  *   1. Compiles both canonical `.nssa` XDP kernels to real `EM_BPF` ELF64 `.o` objects
  *      (receiving ONLY unverified `candidate_identity` from `ebpf-lower.mjs`).
- *   2. Independently validates both `.o` files with LLVM 21.1.8 `llvm-readelf -h -S`
- *      and `llvm-objdump --triple=bpfel -d` (0 `<unknown>`, exact instruction count)
+ *   2. Independently validates both `.o` files with unique ELF64 `xdp`/`license` section
+ *      extraction (`SHT_PROGBITS`, `SHF_ALLOC|SHF_EXECINSTR`, bounds), `.symtab` symbol-to-
+ *      section index binding (`st_shndx`, `st_value=0`, `st_size`), LLVM 21.1.8
+ *      `llvm-readelf -h -S`, and `llvm-objdump --triple=bpfel -d --section=xdp` (0 `<unknown>`,
+ *      exact byte-for-byte disassembly equality against ELF `xdp` bytes and Lean-proved bytes)
  *      under a scrubbed environment.
  *   3. In canonical release mode (`!allowDirtyDiagnostic`), reads EVERY verified release
  *      input (`EbpfXdpSem.lean` and each kernel's `.nssa` file) directly from the immutable
- *      Git commit object via `git show <gitCommit>:<relPath>` (verifying `status === 0` and
+ *      Git commit object via `git --no-replace-objects show <gitCommit>:<relPath>` under a
+ *      scrubbed env with `GIT_NO_REPLACE_OBJECTS=1` (verifying `status === 0` and
  *      byte-for-byte equality with the working-tree file — zero provenance TOCTOU), verifies
  *      `EbpfXdpSem.lean`'s BLAKE3 digest against consumer-pinned `PINNED_EBPF_XDP_SEM_BLAKE3`
  *      BEFORE elaboration (`E_EBPF_SEMANTICS_PIN_MISMATCH`), materializes it into a private
@@ -23,19 +27,19 @@
  *      with scrubbed environments.
  *   4. Extracts exact Lean-proved bytecode and `fuelFor` directly from the compiled
  *      `EbpfXdpSem` module, asserts byte-for-byte equality against the bytes extracted
- *      from each on-disk `.o` ELF64 `xdp` section, independently derives and verifies
- *      consumer-pinned `spec_id`/`contract_id`/`abi_id` (explicitly binding the
- *      `EbpfXdpSem.XdpCtx.noWrap` 65,536-byte address-domain headroom precondition in
- *      `calling_conv` + `residual_assumptions`) + actual on-disk ELF BLAKE3, and ONLY THEN
- *      mints the verified `T2_PORTABLE_BYTECODE` `impl_cert` exclusively inside this
- *      consumer verifier on a clean git tree.
+ *      from each on-disk `.o` ELF64 `xdp` section and `llvm-objdump` disassembly,
+ *      independently derives and verifies consumer-pinned `spec_id`/`contract_id`/`abi_id`
+ *      (explicitly binding the `EbpfXdpSem.XdpCtx.noWrap` 65,536-byte address-domain
+ *      headroom precondition in `calling_conv` + `residual_assumptions`) + actual on-disk
+ *      ELF BLAKE3, and ONLY THEN mints the verified `T2_PORTABLE_BYTECODE` `impl_cert`
+ *      exclusively inside this consumer verifier on a clean git tree.
  *   5. Runs 12,000 live differential packet fuzz cases (6,000 per kernel) executing the exact
  *      extracted ELF64 `xdp` bytecode against the consumer-owned canonical Noble spec
  *      (0 mismatches, 0 OOB).
- *   6. Runs 13 fail-closed negative & parser/provenance-hardening controls.
- *   7. Re-verifies `git rev-parse HEAD === gitCommit` and `git status --porcelain === ""`
- *      immediately before writing `verification/gpu-lower/receipts/ebpf-xdp-t2-receipt.json`
- *      (release mode only).
+ *   6. Runs 14 fail-closed negative & parser/ELF/provenance-hardening controls.
+ *   7. Re-verifies `git --no-replace-objects rev-parse HEAD === gitCommit` and
+ *      `git --no-replace-objects status --porcelain === ""` immediately before writing
+ *      `verification/gpu-lower/receipts/ebpf-xdp-t2-receipt.json` (release mode only).
  */
 
 import fs from 'node:fs';
@@ -55,6 +59,9 @@ import {
   VERDICT_NAMES,
   compileNssaXdpSource,
   extractElf64Section,
+  extractUniqueElf64Section,
+  extractElf64Symbol,
+  verifyElf64XdpSectionAndSymbol,
   evalXdpProg,
   execEbpfBytes,
   validateEbpfXdp,
@@ -77,6 +84,14 @@ const PROOFS_DIR = path.join(REPO_ROOT, 'verification/gpu-lower/proofs');
 const LEAN_PROOF_REL_PATH = 'verification/gpu-lower/proofs/EbpfXdpSem.lean';
 const RECEIPT_PATH = path.join(REPO_ROOT, 'verification/gpu-lower/receipts/ebpf-xdp-t2-receipt.json');
 
+const SCRUBBED_GIT_ENV = Object.freeze({
+  PATH: '/run/current-system/sw/bin:/usr/bin:/bin',
+  GIT_NO_REPLACE_OBJECTS: '1',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  LC_ALL: 'C',
+});
+
 /**
  * Consumer-owned pre-elaboration release source pin for `verification/gpu-lower/proofs/EbpfXdpSem.lean`.
  * Checked immediately after single-read buffer load and BEFORE invoking `lean`.
@@ -92,13 +107,14 @@ const CONSUMER_RESIDUAL_ASSUMPTIONS = Object.freeze([
 /**
  * Consumer-owned disclosure of the Lean `EbpfXdpSem.XdpCtx.noWrap` address-domain premise
  * quantified over by both concrete Lean verification theorems (`EbpfXdpSem.lean:1039-1041, 1799-1812`).
+ * Emits a single authoritative strict `< 2^64` predicate matching Lean (`base + 65536 < 2^64`).
  */
 const CONSUMER_XDP_ABI_DOMAIN_PRECONDITIONS = Object.freeze({
   lean_predicate: 'EbpfXdpSem.XdpCtx.noWrap',
   lean_source_lines: 'verification/gpu-lower/proofs/EbpfXdpSem.lean:1039-1041',
   formula: 'data <= data_end && data + pkt_len < 2^64 && data + 65536 < 2^64',
-  abi_headroom_formula: 'data <= data_end && data + 65536 <= 2^64',
-  lean_exact_formula: 'ctx.pktBase.toNat + ctx.pkt.length < 18446744073709551616 && ctx.pktBase.toNat + 65536 < 18446744073709551616',
+  lean_exact_formula:
+    'ctx.pktBase.toNat + ctx.pkt.length < 18446744073709551616 && ctx.pktBase.toNat + 65536 < 18446744073709551616',
   headroom_bytes: 65536,
   address_space_bits: 64,
   bound_in_abi_calling_conv: CONSUMER_CALLING_CONV,
@@ -421,23 +437,29 @@ function parseCliArgs(argv) {
 }
 
 function checkGitCleanTree({ allowDirtyDiagnostic = false } = {}) {
-  const gitCommitRes = runCmd('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT });
+  const gitCommitRes = runCmd('git', ['--no-replace-objects', 'rev-parse', 'HEAD'], {
+    cwd: REPO_ROOT,
+    env: SCRUBBED_GIT_ENV,
+  });
   if (gitCommitRes.error || gitCommitRes.status !== 0) {
     throw new Error(
-      `E_EBPF_GIT_STATUS_FAILED: git rev-parse HEAD failed (status=${gitCommitRes.status}): ${gitCommitRes.stderr || gitCommitRes.error?.message || ''}`
+      `E_EBPF_GIT_STATUS_FAILED: git --no-replace-objects rev-parse HEAD failed (status=${gitCommitRes.status}): ${gitCommitRes.stderr || gitCommitRes.error?.message || ''}`
     );
   }
   const gitCommit = gitCommitRes.stdout.trim();
   if (!/^[0-9a-f]{40}$/.test(gitCommit)) {
     throw new Error(
-      `E_EBPF_GIT_STATUS_FAILED: git rev-parse HEAD did not return a 40-hex commit SHA: ${JSON.stringify(gitCommit)}`
+      `E_EBPF_GIT_STATUS_FAILED: git --no-replace-objects rev-parse HEAD did not return a 40-hex commit SHA: ${JSON.stringify(gitCommit)}`
     );
   }
 
-  const gitStatusRes = runCmd('git', ['status', '--porcelain'], { cwd: REPO_ROOT });
+  const gitStatusRes = runCmd('git', ['--no-replace-objects', 'status', '--porcelain'], {
+    cwd: REPO_ROOT,
+    env: SCRUBBED_GIT_ENV,
+  });
   if (gitStatusRes.error || gitStatusRes.status !== 0) {
     throw new Error(
-      `E_EBPF_GIT_STATUS_FAILED: git status --porcelain failed (status=${gitStatusRes.status}): ${gitStatusRes.stderr || gitStatusRes.error?.message || ''}`
+      `E_EBPF_GIT_STATUS_FAILED: git --no-replace-objects status --porcelain failed (status=${gitStatusRes.status}): ${gitStatusRes.stderr || gitStatusRes.error?.message || ''}`
     );
   }
   const gitDirty = gitStatusRes.stdout.trim().length > 0;
@@ -451,18 +473,117 @@ function checkGitCleanTree({ allowDirtyDiagnostic = false } = {}) {
 }
 
 function readImmutableGitBlob(gitCommit, relPath) {
-  const res = spawnSync('git', ['show', `${gitCommit}:${relPath}`], {
+  const res = spawnSync('git', ['--no-replace-objects', 'show', `${gitCommit}:${relPath}`], {
     cwd: REPO_ROOT,
+    env: SCRUBBED_GIT_ENV,
     encoding: 'buffer',
     maxBuffer: 64 * 1024 * 1024,
   });
   if (res.error || res.status !== 0) {
     const errText = Buffer.isBuffer(res.stderr) ? res.stderr.toString('utf8') : String(res.stderr || '');
     throw new Error(
-      `E_EBPF_PROVENANCE_MISMATCH: git show ${gitCommit}:${relPath} failed (status=${res.status}): ${errText || res.error?.message || ''}`
+      `E_EBPF_PROVENANCE_MISMATCH: git --no-replace-objects show ${gitCommit}:${relPath} failed (status=${res.status}): ${errText || res.error?.message || ''}`
     );
   }
   return Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout || '');
+}
+
+/**
+ * Parse every 8-byte eBPF instruction's hex bytes directly from
+ * `llvm-objdump --triple=bpfel -d --section=xdp` stdout and assert exact
+ * byte-for-byte equality with `expectedBytes`.
+ */
+function parseAndVerifyLlvmObjdumpXdpBytes(objdumpStdout, expectedFuncName, expectedBytes) {
+  if (objdumpStdout.includes('<unknown>')) {
+    throw new Error(
+      `E_EBPF_OBJDUMP_BYTES_MISMATCH: llvm-objdump emitted <unknown> for ${expectedFuncName}`
+    );
+  }
+  const lines = objdumpStdout.split(/\r?\n/);
+  const sectionHeaders = [];
+  for (let idx = 0; idx < lines.length; idx++) {
+    const m = lines[idx].match(/^Disassembly of section (.+):$/);
+    if (m) sectionHeaders.push({ lineIdx: idx, section: m[1] });
+  }
+  if (sectionHeaders.length !== 1 || sectionHeaders[0].section !== 'xdp') {
+    throw new Error(
+      `E_EBPF_OBJDUMP_BYTES_MISMATCH: expected exactly 1 "Disassembly of section xdp:" header for ${expectedFuncName}, ` +
+        `found ${sectionHeaders.map((h) => h.section).join(', ') || 'none'}`
+    );
+  }
+
+  let sawFuncLabel = false;
+  let expectedInsnIdx = 0;
+  const parsedBytes = [];
+
+  for (let i = sectionHeaders[0].lineIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim() === '') continue;
+
+    const symMatch = line.match(/^([0-9a-f]{16}) <([^>]+)>:$/i);
+    if (symMatch) {
+      if (sawFuncLabel || symMatch[1] !== '0000000000000000' || symMatch[2] !== expectedFuncName) {
+        throw new Error(
+          `E_EBPF_OBJDUMP_BYTES_MISMATCH: unexpected symbol label "${line}" in xdp disassembly ` +
+            `(expected single "0000000000000000 <${expectedFuncName}>:")`
+        );
+      }
+      sawFuncLabel = true;
+      continue;
+    }
+
+    if (!sawFuncLabel) {
+      throw new Error(
+        `E_EBPF_OBJDUMP_BYTES_MISMATCH: instruction or text before symbol <${expectedFuncName}>: "${line}"`
+      );
+    }
+
+    const insnMatch = line.match(/^\s*(\d+):\s+([0-9a-f]{2}(?:\s+[0-9a-f]{2}){7})\s+(\S.*)$/i);
+    if (!insnMatch) {
+      throw new Error(
+        `E_EBPF_OBJDUMP_BYTES_MISMATCH: malformed or non-8-byte llvm-objdump line in xdp section for ${expectedFuncName}: "${line}"`
+      );
+    }
+    const insnIdx = Number.parseInt(insnMatch[1], 10);
+    if (insnIdx !== expectedInsnIdx) {
+      throw new Error(
+        `E_EBPF_OBJDUMP_BYTES_MISMATCH: non-contiguous instruction index in llvm-objdump for ${expectedFuncName}: ` +
+          `expected ${expectedInsnIdx}, got ${insnIdx}`
+      );
+    }
+    const hexTokens = insnMatch[2].trim().split(/\s+/);
+    if (hexTokens.length !== 8) {
+      throw new Error(
+        `E_EBPF_OBJDUMP_BYTES_MISMATCH: expected 8 hex bytes on instruction ${insnIdx} for ${expectedFuncName}`
+      );
+    }
+    for (const tok of hexTokens) {
+      parsedBytes.push(Number.parseInt(tok, 16));
+    }
+    expectedInsnIdx++;
+  }
+
+  if (!sawFuncLabel) {
+    throw new Error(
+      `E_EBPF_OBJDUMP_BYTES_MISMATCH: llvm-objdump missing symbol header <${expectedFuncName}> in section xdp`
+    );
+  }
+
+  const objdumpBytes = new Uint8Array(parsedBytes);
+  const objdumpHex = bytesToHex(objdumpBytes);
+  const expectedHex = bytesToHex(expectedBytes);
+  if (objdumpHex !== expectedHex) {
+    throw new Error(
+      `E_EBPF_OBJDUMP_BYTES_MISMATCH: llvm-objdump disassembled xdp bytes != ELF xdp section bytes for ${expectedFuncName} ` +
+        `(objdump=${objdumpBytes.length} B, elf=${expectedBytes.length} B)`
+    );
+  }
+
+  return {
+    instrCount: expectedInsnIdx,
+    bytes: objdumpBytes,
+    hex: objdumpHex,
+  };
 }
 
 /**
@@ -777,8 +898,8 @@ function main() {
         elfOnDisk.length === compiled.elfLength,
         `On-disk ELF byte length mismatch for ${ks.key}: read ${elfOnDisk.length}, candidate reported ${compiled.elfLength}`
       );
-      const xdpSection = extractElf64Section(elfOnDisk, 'xdp');
-      const licenseSection = extractElf64Section(elfOnDisk, 'license');
+      const { xdpSection, symbol: xdpSymbol } = verifyElf64XdpSectionAndSymbol(elfOnDisk, ks.key);
+      const licenseSection = extractUniqueElf64Section(elfOnDisk, 'license');
       const licenseStr = new TextDecoder().decode(licenseSection.bytes);
       assert(licenseStr === 'GPL\0', `Expected license "GPL\\0", got ${JSON.stringify(licenseStr)}`);
       assert(
@@ -802,24 +923,20 @@ function main() {
       assert(/\bxdp\s+PROGBITS\b.*\bAX\b/.test(readelfRes.stdout), `llvm-readelf missing AX xdp section for ${ks.key}`);
       assert(/\blicense\s+PROGBITS\b.*\bA\b/.test(readelfRes.stdout), `llvm-readelf missing A license section for ${ks.key}`);
 
-      const objdumpRes = runCmd(path.join(PINNED_LLVM_BIN, 'llvm-objdump'), ['--triple=bpfel', '-d', elfOutPath], {
-        env: llvmEnv,
-      });
-      assert(objdumpRes.status === 0, `llvm-objdump failed for ${ks.key}:\n${objdumpRes.stderr}`);
-      assert(!objdumpRes.stdout.includes('<unknown>'), `llvm-objdump emitted <unknown> for ${ks.key}:\n${objdumpRes.stdout}`);
-      assert(
-        objdumpRes.stdout.includes(`<${ks.key}>:`),
-        `llvm-objdump missing symbol <${ks.key}>`
+      const objdumpRes = runCmd(
+        path.join(PINNED_LLVM_BIN, 'llvm-objdump'),
+        ['--triple=bpfel', '-d', '--section=xdp', elfOutPath],
+        { env: llvmEnv }
       );
+      assert(objdumpRes.status === 0, `llvm-objdump failed for ${ks.key}:\n${objdumpRes.stderr}`);
 
-      // Count disassembled instructions (lines starting with whitespace + index + colon + 8 hex bytes)
-      const disasmLines = objdumpRes.stdout
-        .split(/\r?\n/)
-        .filter((l) => /^\s+\d+:\s+(?:[0-9a-f]{2}\s+){8}/.test(l));
+      // Parse EVERY 8-byte instruction's hex bytes directly from `llvm-objdump --section=xdp`
+      // and assert EXACT BYTE-FOR-BYTE EQUALITY against `xdpSection.bytes` (`E_EBPF_OBJDUMP_BYTES_MISMATCH`).
+      const objdumpParsed = parseAndVerifyLlvmObjdumpXdpBytes(objdumpRes.stdout, ks.key, xdpSection.bytes);
       const consumerInstrCount = xdpSection.bytes.length / 8;
       assert(
-        disasmLines.length === consumerInstrCount && disasmLines.length === compiled.instrCount,
-        `llvm-objdump instruction count mismatch for ${ks.key}: disasm=${disasmLines.length}, extracted=${consumerInstrCount}, candidate=${compiled.instrCount}`
+        objdumpParsed.instrCount === consumerInstrCount && objdumpParsed.instrCount === compiled.instrCount,
+        `E_EBPF_OBJDUMP_BYTES_MISMATCH: llvm-objdump instruction count mismatch for ${ks.key}: disasm=${objdumpParsed.instrCount}, extracted=${consumerInstrCount}, candidate=${compiled.instrCount}`
       );
 
       compiledKernels[ks.key] = {
@@ -830,19 +947,25 @@ function main() {
         nssaSourceOrigin: nssaLoaded.sourceOrigin,
         nssaGitBlobVerified: nssaLoaded.gitBlobVerified,
         elfOutPath,
+        elfOnDiskBuf: elfOnDisk,
         elfOnDiskLength: elfOnDisk.length,
         elfOnDiskBlake3,
+        xdpSectionIndex: xdpSection.index,
+        xdpSymbol,
         compiled,
         extractedXdpBytes: xdpSection.bytes,
         consumerInstrCount,
         readelf_ms: readelfRes.elapsed_ms,
         objdump_ms: objdumpRes.elapsed_ms,
-        objdump_instr_count: disasmLines.length,
+        objdumpStdout: objdumpRes.stdout,
+        objdumpBytesHex: objdumpParsed.hex,
+        objdump_instr_count: objdumpParsed.instrCount,
         objdump_unknown_count: 0,
       };
       console.log(
-        `[PASS] LLVM 21.1.8 EM_BPF ELF64 + bpfel disassembly (${ks.key}): ` +
-          `${disasmLines.length} insns (${xdpSection.bytes.length} B), 0 <unknown>, license="GPL"`
+        `[PASS] LLVM 21.1.8 EM_BPF ELF64 + bpfel --section=xdp byte-exact disassembly (${ks.key}): ` +
+          `${objdumpParsed.instrCount} insns (${xdpSection.bytes.length} B), xdp shndx=${xdpSection.index}, ` +
+          `sym st_shndx=${xdpSymbol.st_shndx}, 0 <unknown>, license="GPL"`
       );
     }
 
@@ -966,11 +1089,17 @@ function main() {
         leanHex === elfHex,
         `Byte-for-byte ELF<->Lean mismatch for ${ks.key}!\n  Lean: ${leanHex}\n  ELF:  ${elfHex}`
       );
+      const objdumpHex = compiledKernels[ks.key].objdumpBytesHex;
+      assert(
+        leanHex === objdumpHex && objdumpHex === elfHex,
+        `E_EBPF_OBJDUMP_BYTES_MISMATCH: byte-for-byte llvm-objdump<->ELF<->Lean mismatch for ${ks.key}!\n  Lean:    ${leanHex}\n  ELF:     ${elfHex}\n  Objdump: ${objdumpHex}`
+      );
       compiledKernels[ks.key].lean_elf_byte_for_byte_equal = true;
+      compiledKernels[ks.key].llvm_objdump_bytes_equal_elf_and_lean = true;
       compiledKernels[ks.key].leanFuelBound = leanFuel;
       compiledKernels[ks.key].bytecode_hex = elfHex;
       console.log(
-        `[PASS] Exact byte-for-byte ELF xdp section == Lean-proved bytecode (${ks.key}): ${elfHex.length / 2} B, fuel=${leanFuel}`
+        `[PASS] Exact byte-for-byte llvm-objdump == ELF xdp section == Lean-proved bytecode (${ks.key}): ${elfHex.length / 2} B, fuel=${leanFuel}`
       );
     }
 
@@ -1151,9 +1280,11 @@ function main() {
       );
       const valRes = validateEbpfXdp(k.compiled.prog, tamperedBytes);
       const vmRes = execEbpfBytes(tamperedBytes, new Uint8Array(64), 64);
-      const objRes = runCmd(path.join(PINNED_LLVM_BIN, 'llvm-objdump'), ['--triple=bpfel', '-d', tamperedElfPath], {
-        env: llvmEnv,
-      });
+      const objRes = runCmd(
+        path.join(PINNED_LLVM_BIN, 'llvm-objdump'),
+        ['--triple=bpfel', '-d', '--section=xdp', tamperedElfPath],
+        { env: llvmEnv }
+      );
       assert(!valRes.ok && valRes.reason === 'decode_ebpf_failed', 'Tampered opcode must fail validateEbpfXdp');
       assert(!vmRes.ok && vmRes.fault === 'decode_error', 'Tampered opcode must fail eBPF VM decode');
       assert(objRes.stdout.includes('<unknown>'), 'llvm-objdump must flag tampered opcode 0xff as <unknown>');
@@ -1730,6 +1861,119 @@ function main() {
       });
     }
 
+    // NC-14: Crafted ELF64 with duplicate `xdp` (or `license`) sections rejected (`E_EBPF_AMBIGUOUS_SECTION`),
+    // mismatched symbol `st_shndx` (or `st_value`/`st_size`) rejected (`E_EBPF_SYMBOL_SECTION_MISMATCH`),
+    // non-AX `xdp` flags rejected (`E_EBPF_INVALID_SECTION_ATTRS`), and mutated `llvm-objdump` bytes
+    // rejected (`E_EBPF_OBJDUMP_BYTES_MISMATCH`).
+    {
+      const k = compiledKernels.xdp_ipv4_udp_port_filter;
+      const baseElf = k.elfOnDiskBuf;
+      const baseDv = new DataView(baseElf.buffer, baseElf.byteOffset, baseElf.byteLength);
+      const eShoff = Number(baseDv.getBigUint64(40, true));
+      const eShentsize = baseDv.getUint16(58, true);
+      const eShnum = baseDv.getUint16(60, true);
+
+      // (a1) Craft ELF64 with TWO `xdp` sections by appending a duplicate `xdp` section header and bumping e_shnum
+      const dupXdpElf = new Uint8Array(baseElf.length + eShentsize);
+      dupXdpElf.set(baseElf, 0);
+      const xdpHdrStart = eShoff + k.xdpSectionIndex * eShentsize;
+      dupXdpElf.set(baseElf.subarray(xdpHdrStart, xdpHdrStart + eShentsize), eShoff + eShnum * eShentsize);
+      new DataView(dupXdpElf.buffer).setUint16(60, eShnum + 1, true);
+
+      // (a2) Craft ELF64 with TWO `license` sections
+      const dupLicElf = new Uint8Array(baseElf.length + eShentsize);
+      dupLicElf.set(baseElf, 0);
+      const licHdrStart = eShoff + 2 * eShentsize;
+      dupLicElf.set(baseElf.subarray(licHdrStart, licHdrStart + eShentsize), eShoff + eShnum * eShentsize);
+      new DataView(dupLicElf.buffer).setUint16(60, eShnum + 1, true);
+
+      // (b1) Craft ELF64 where `<ks.key>`'s `st_shndx` points to section 2 (`license`) instead of section 1 (`xdp`)
+      const badSymShndxElf = new Uint8Array(baseElf);
+      const badSymDv = new DataView(badSymShndxElf.buffer);
+      const symtabHdrStart = eShoff + k.xdpSymbol.symtab_section_index * eShentsize;
+      const symtabOff = Number(badSymDv.getBigUint64(symtabHdrStart + 24, true));
+      const symEntryOff = symtabOff + k.xdpSymbol.sym_index * 24;
+      badSymDv.setUint16(symEntryOff + 6, 2, true); // st_shndx = 2 (license != xdp)
+
+      // (b2) Craft ELF64 where `<ks.key>`'s `st_size` does not match `xdp` section byte length
+      const badSymSizeElf = new Uint8Array(baseElf);
+      new DataView(badSymSizeElf.buffer).setBigUint64(symEntryOff + 16, BigInt(k.extractedXdpBytes.length - 8), true);
+
+      // (b3) Craft ELF64 where `xdp` section lacks SHF_EXECINSTR (flags = 0x2 instead of 0x6)
+      const badXdpFlagsElf = new Uint8Array(baseElf);
+      new DataView(badXdpFlagsElf.buffer).setBigUint64(xdpHdrStart + 8, 0x2n, true);
+
+      // (c) Mutate a single hex byte in `llvm-objdump` disassembly output
+      const mutatedObjdump = k.objdumpStdout.replace(
+        /(\s+0:\s+)([0-9a-f]{2})/,
+        (_, pfx, b0) => `${pfx}${b0 === '61' ? '62' : '61'}`
+      );
+      assert(mutatedObjdump !== k.objdumpStdout, 'NC-14 failed to mutate llvm-objdump first byte');
+
+      const elfBindingCases = [
+        {
+          label: 'duplicate_xdp_section_extractElf64Section',
+          expectedCode: 'E_EBPF_AMBIGUOUS_SECTION',
+          fn: () => extractElf64Section(dupXdpElf, 'xdp'),
+        },
+        {
+          label: 'duplicate_xdp_section_verifyBinding',
+          expectedCode: 'E_EBPF_AMBIGUOUS_SECTION',
+          fn: () => verifyElf64XdpSectionAndSymbol(dupXdpElf, k.key),
+        },
+        {
+          label: 'duplicate_license_section',
+          expectedCode: 'E_EBPF_AMBIGUOUS_SECTION',
+          fn: () => extractUniqueElf64Section(dupLicElf, 'license'),
+        },
+        {
+          label: 'symbol_st_shndx_points_to_wrong_section',
+          expectedCode: 'E_EBPF_SYMBOL_SECTION_MISMATCH',
+          fn: () => verifyElf64XdpSectionAndSymbol(badSymShndxElf, k.key),
+        },
+        {
+          label: 'symbol_st_size_mismatch',
+          expectedCode: 'E_EBPF_SYMBOL_SECTION_MISMATCH',
+          fn: () => verifyElf64XdpSectionAndSymbol(badSymSizeElf, k.key),
+        },
+        {
+          label: 'xdp_missing_shf_execinstr',
+          expectedCode: 'E_EBPF_INVALID_SECTION_ATTRS',
+          fn: () => extractUniqueElf64Section(badXdpFlagsElf, 'xdp'),
+        },
+        {
+          label: 'objdump_disassembled_byte_mismatch',
+          expectedCode: 'E_EBPF_OBJDUMP_BYTES_MISMATCH',
+          fn: () => parseAndVerifyLlvmObjdumpXdpBytes(mutatedObjdump, k.key, k.extractedXdpBytes),
+        },
+      ];
+
+      for (const ec of elfBindingCases) {
+        let threw = null;
+        try {
+          ec.fn();
+        } catch (err) {
+          threw = err;
+        }
+        assert(
+          threw && threw.message.includes(ec.expectedCode),
+          `Expected ${ec.expectedCode} for ${ec.label}, got: ${threw?.message || 'no error'}`
+        );
+      }
+
+      negativeControls.push({
+        name: 'ambiguous_elf_section_symbol_binding_and_objdump_bytes_rejected',
+        diagnostic_codes: [
+          'E_EBPF_AMBIGUOUS_SECTION',
+          'E_EBPF_SYMBOL_SECTION_MISMATCH',
+          'E_EBPF_INVALID_SECTION_ATTRS',
+          'E_EBPF_OBJDUMP_BYTES_MISMATCH',
+        ],
+        cases_checked: elfBindingCases.map((c) => c.label),
+        caught: true,
+      });
+    }
+
     console.log(`[PASS] Fail-closed negative controls: ${negativeControls.length}/${negativeControls.length} caught`);
 
     /* ---------------------------------------------------------------------
@@ -1742,6 +1986,7 @@ function main() {
       host: os.hostname(),
       git_commit: gitCommit,
       git_dirty: gitDirty,
+      git_replace_objects_disabled: true,
       provenance_source_mode: releaseCertIssued
         ? 'git_show_immutable_commit_plus_pre_post_clean_check'
         : 'working_tree_diagnostic',
@@ -1761,7 +2006,7 @@ function main() {
       llvm_objdump_verified: true,
       llvm_version: '21.1.8',
       unprivileged_bpf_note:
-        'Host has kernel.unprivileged_bpf_disabled=2; EM_BPF ELF64 objects validated via LLVM 21.1.8 llvm-readelf + llvm-objdump --triple=bpfel -d + direct bytecode execution without privileged bpf() syscalls.',
+        'Host has kernel.unprivileged_bpf_disabled=2; EM_BPF ELF64 objects validated via LLVM 21.1.8 llvm-readelf + llvm-objdump --triple=bpfel -d --section=xdp (exact byte-for-byte equality) + direct bytecode execution without privileged bpf() syscalls.',
       kernels: Object.fromEntries(
         kernelSpecs.map((ks) => {
           const k = compiledKernels[ks.key];
@@ -1775,6 +2020,8 @@ function main() {
               elf_machine: 'EM_BPF (247)',
               elf_type: 'ET_REL',
               elf_section: 'xdp',
+              elf_section_index: k.xdpSectionIndex,
+              elf_symbol_bound_to_section: true,
               elf_license: 'GPL',
               elf_bytes: k.elfOnDiskLength,
               elf_blake3: k.elfOnDiskBlake3,
@@ -1787,6 +2034,8 @@ function main() {
               llvm_readelf_verified: true,
               llvm_readelf_ms: k.readelf_ms,
               llvm_objdump_verified: true,
+              llvm_objdump_section: 'xdp',
+              llvm_objdump_bytes_equal_elf_and_lean: k.llvm_objdump_bytes_equal_elf_and_lean,
               llvm_objdump_ms: k.objdump_ms,
               llvm_objdump_instr_count: k.objdump_instr_count,
               llvm_objdump_unknown_count: k.objdump_unknown_count,

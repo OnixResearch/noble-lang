@@ -1065,59 +1065,321 @@ export function buildEbpfElf64({ funcName, bytecode, license = 'GPL' }) {
   return elf;
 }
 
-/**
- * Independently parse an ELF64 little-endian `EM_BPF` object and extract a named section.
- */
-export function extractElf64Section(elfBytes, targetSectionName) {
+const SHT_PROGBITS = 1;
+const SHT_SYMTAB = 2;
+const SHT_STRTAB = 3;
+const SHF_ALLOC = 0x2n;
+const SHF_EXECINSTR = 0x4n;
+const SHF_ALLOC_EXEC = SHF_ALLOC | SHF_EXECINSTR;
+const ELF64_EHDR_SIZE = 64;
+const ELF64_SHDR_SIZE = 64;
+const ELF64_SYM_SIZE = 24;
+const STB_GLOBAL = 1;
+const STT_FUNC = 2;
+
+function parseElf64HeaderAndSections(elfBytes) {
   const buf = elfBytes instanceof Uint8Array ? elfBytes : new Uint8Array(elfBytes);
-  if (buf.length < 64) throw new Error('Truncated ELF64 header');
-  if (buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) {
-    throw new Error('Invalid ELF magic');
+  if (buf.length < ELF64_EHDR_SIZE) {
+    throw new Error('E_EBPF_INVALID_ELF: Truncated ELF64 header');
   }
-  if (buf[4] !== 2 || buf[5] !== 1) throw new Error('Expected ELF64 little-endian');
+  if (buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) {
+    throw new Error('E_EBPF_INVALID_ELF: Invalid ELF magic');
+  }
+  if (buf[4] !== 2 || buf[5] !== 1 || buf[6] !== 1) {
+    throw new Error('E_EBPF_INVALID_ELF: Expected ELF64 little-endian EV_CURRENT');
+  }
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const eType = dv.getUint16(16, true);
   const eMachine = dv.getUint16(18, true);
-  if (eType !== ET_REL) throw new Error(`Expected ET_REL (1), got ${eType}`);
-  if (eMachine !== EM_BPF) throw new Error(`Expected EM_BPF (247), got ${eMachine}`);
+  const eVersion = dv.getUint32(20, true);
+  if (eType !== ET_REL) throw new Error(`E_EBPF_INVALID_ELF: Expected ET_REL (1), got ${eType}`);
+  if (eMachine !== EM_BPF) throw new Error(`E_EBPF_INVALID_ELF: Expected EM_BPF (247), got ${eMachine}`);
+  if (eVersion !== 1) throw new Error(`E_EBPF_INVALID_ELF: Expected e_version=1, got ${eVersion}`);
 
-  const eShoff = Number(dv.getBigUint64(40, true));
+  const bufLenBig = BigInt(buf.length);
+  const eShoffBig = dv.getBigUint64(40, true);
   const eShentsize = dv.getUint16(58, true);
   const eShnum = dv.getUint16(60, true);
   const eShstrndx = dv.getUint16(62, true);
 
-  const shstrHdrOff = eShoff + eShstrndx * eShentsize;
-  const shstrOff = Number(dv.getBigUint64(shstrHdrOff + 24, true));
-  const shstrSize = Number(dv.getBigUint64(shstrHdrOff + 32, true));
+  if (eShentsize !== ELF64_SHDR_SIZE) {
+    throw new Error(`E_EBPF_INVALID_ELF: Expected e_shentsize=${ELF64_SHDR_SIZE}, got ${eShentsize}`);
+  }
+  if (eShnum < 2 || eShnum >= 0xff00) {
+    throw new Error(`E_EBPF_INVALID_ELF: Unsupported or empty e_shnum=${eShnum}`);
+  }
+  if (eShstrndx < 1 || eShstrndx >= eShnum || eShstrndx >= 0xff00) {
+    throw new Error(`E_EBPF_INVALID_ELF: Invalid e_shstrndx=${eShstrndx} for e_shnum=${eShnum}`);
+  }
+  const shTableBytesBig = BigInt(eShnum) * BigInt(eShentsize);
+  if (eShoffBig < BigInt(ELF64_EHDR_SIZE) || eShoffBig + shTableBytesBig > bufLenBig) {
+    throw new Error('E_EBPF_INVALID_ELF: Section header table out of file bounds');
+  }
+  const eShoff = Number(eShoffBig);
+
+  const rawSections = [];
+  for (let i = 0; i < eShnum; i++) {
+    const hdrOff = eShoff + i * eShentsize;
+    rawSections.push({
+      index: i,
+      sh_name: dv.getUint32(hdrOff + 0, true),
+      sh_type: dv.getUint32(hdrOff + 4, true),
+      sh_flags: dv.getBigUint64(hdrOff + 8, true),
+      sh_addr: dv.getBigUint64(hdrOff + 16, true),
+      sh_offset_big: dv.getBigUint64(hdrOff + 24, true),
+      sh_size_big: dv.getBigUint64(hdrOff + 32, true),
+      sh_link: dv.getUint32(hdrOff + 40, true),
+      sh_info: dv.getUint32(hdrOff + 44, true),
+      sh_addralign: dv.getBigUint64(hdrOff + 48, true),
+      sh_entsize_big: dv.getBigUint64(hdrOff + 56, true),
+    });
+  }
+
+  const shstr = rawSections[eShstrndx];
+  if (shstr.sh_type !== SHT_STRTAB) {
+    throw new Error(`E_EBPF_INVALID_ELF: .shstrtab section ${eShstrndx} is not SHT_STRTAB (got ${shstr.sh_type})`);
+  }
+  if (
+    shstr.sh_offset_big < BigInt(ELF64_EHDR_SIZE) ||
+    shstr.sh_size_big === 0n ||
+    shstr.sh_offset_big + shstr.sh_size_big > bufLenBig
+  ) {
+    throw new Error('E_EBPF_INVALID_ELF: .shstrtab out of file bounds');
+  }
+  const shstrOff = Number(shstr.sh_offset_big);
+  const shstrSize = Number(shstr.sh_size_big);
   const dec = new TextDecoder();
 
   function readCString(tableOff, tableSize, nameOff) {
-    let end = tableOff + nameOff;
+    if (!Number.isInteger(nameOff) || nameOff < 0 || nameOff >= tableSize) {
+      throw new Error(`E_EBPF_INVALID_ELF: String table offset ${nameOff} out of bounds [0, ${tableSize})`);
+    }
+    const start = tableOff + nameOff;
     const limit = tableOff + tableSize;
+    let end = start;
     while (end < limit && buf[end] !== 0) end++;
-    return dec.decode(buf.subarray(tableOff + nameOff, end));
+    if (end >= limit) {
+      throw new Error(`E_EBPF_INVALID_ELF: Unterminated string at table offset ${nameOff}`);
+    }
+    return dec.decode(buf.subarray(start, end));
   }
 
-  for (let i = 0; i < eShnum; i++) {
-    const hdrOff = eShoff + i * eShentsize;
-    const nameOff = dv.getUint32(hdrOff + 0, true);
-    const name = readCString(shstrOff, shstrSize, nameOff);
-    if (name === targetSectionName) {
-      const shType = dv.getUint32(hdrOff + 4, true);
-      const shFlags = Number(dv.getBigUint64(hdrOff + 8, true));
-      const shOffset = Number(dv.getBigUint64(hdrOff + 24, true));
-      const shSize = Number(dv.getBigUint64(hdrOff + 32, true));
-      return {
-        name,
-        type: shType,
-        flags: shFlags,
-        offset: shOffset,
-        size: shSize,
-        bytes: buf.slice(shOffset, shOffset + shSize),
-      };
+  const sections = rawSections.map((s) => ({
+    ...s,
+    name: readCString(shstrOff, shstrSize, s.sh_name),
+  }));
+
+  return { buf, dv, bufLenBig, sections, readCString };
+}
+
+/**
+ * Independently parse an ELF64 little-endian `EM_BPF` object and extract a UNIQUE named section.
+ * Scans ALL section headers and fails closed (`E_EBPF_AMBIGUOUS_SECTION`) if more than one
+ * section shares `targetSectionName`. Enforces strict type/flags/bounds for `xdp` and `license`.
+ */
+export function extractUniqueElf64Section(elfBytes, targetSectionName) {
+  const { buf, bufLenBig, sections } = parseElf64HeaderAndSections(elfBytes);
+
+  const matches = [];
+  for (const sec of sections) {
+    if (sec.name === targetSectionName) {
+      matches.push(sec);
     }
   }
-  throw new Error(`ELF64 section "${targetSectionName}" not found`);
+  if (matches.length === 0) {
+    throw new Error(`E_EBPF_MISSING_SECTION: ELF64 section "${targetSectionName}" not found`);
+  }
+  if (matches.length > 1) {
+    throw new Error(
+      `E_EBPF_AMBIGUOUS_SECTION: ELF64 contains ${matches.length} sections named "${targetSectionName}" ` +
+        `(indices [${matches.map((m) => m.index).join(', ')}]); unique section required`
+    );
+  }
+
+  const sec = matches[0];
+  if (sec.index < 1) {
+    throw new Error(`E_EBPF_INVALID_ELF: Section "${targetSectionName}" cannot occupy reserved index 0`);
+  }
+  if (targetSectionName === 'xdp') {
+    if (sec.sh_type !== SHT_PROGBITS) {
+      throw new Error(
+        `E_EBPF_INVALID_SECTION_ATTRS: ELF64 section "xdp" must have sh_type=SHT_PROGBITS (1), got ${sec.sh_type}`
+      );
+    }
+    if ((sec.sh_flags & SHF_ALLOC_EXEC) !== SHF_ALLOC_EXEC) {
+      throw new Error(
+        `E_EBPF_INVALID_SECTION_ATTRS: ELF64 section "xdp" must have SHF_ALLOC|SHF_EXECINSTR (0x6), got 0x${sec.sh_flags.toString(16)}`
+      );
+    }
+  } else if (targetSectionName === 'license') {
+    if (sec.sh_type !== SHT_PROGBITS) {
+      throw new Error(
+        `E_EBPF_INVALID_SECTION_ATTRS: ELF64 section "license" must have sh_type=SHT_PROGBITS (1), got ${sec.sh_type}`
+      );
+    }
+    if ((sec.sh_flags & SHF_ALLOC) !== SHF_ALLOC) {
+      throw new Error(
+        `E_EBPF_INVALID_SECTION_ATTRS: ELF64 section "license" must have SHF_ALLOC (0x2), got 0x${sec.sh_flags.toString(16)}`
+      );
+    }
+  }
+
+  if (
+    sec.sh_offset_big < BigInt(ELF64_EHDR_SIZE) ||
+    sec.sh_offset_big + sec.sh_size_big > bufLenBig
+  ) {
+    throw new Error(
+      `E_EBPF_INVALID_SECTION_BOUNDS: ELF64 section "${targetSectionName}" ` +
+        `[${sec.sh_offset_big}, ${sec.sh_offset_big + sec.sh_size_big}) exceeds valid file bounds [64, ${bufLenBig}]`
+    );
+  }
+
+  const sh_offset = Number(sec.sh_offset_big);
+  const sh_size = Number(sec.sh_size_big);
+  return {
+    index: sec.index,
+    name: sec.name,
+    sh_type: sec.sh_type,
+    sh_flags: sec.sh_flags,
+    sh_offset,
+    sh_size,
+    type: sec.sh_type,
+    flags: sec.sh_flags,
+    offset: sh_offset,
+    size: sh_size,
+    bytes: buf.slice(sh_offset, sh_offset + sh_size),
+  };
+}
+
+/**
+ * Hardened alias of `extractUniqueElf64Section` so all callers inherit uniqueness + attribute/bounds checks.
+ */
+export function extractElf64Section(elfBytes, targetSectionName) {
+  return extractUniqueElf64Section(elfBytes, targetSectionName);
+}
+
+/**
+ * Independently parse `.symtab` (`SHT_SYMTAB = 2`) and its linked `.strtab` (`sh_link`)
+ * directly from an ELF64 `EM_BPF` object and extract a UNIQUE symbol entry.
+ */
+export function extractElf64Symbol(elfBytes, targetSymbolName) {
+  const { buf, dv, bufLenBig, sections, readCString } = parseElf64HeaderAndSections(elfBytes);
+
+  const symtabs = sections.filter((s) => s.sh_type === SHT_SYMTAB);
+  if (symtabs.length !== 1) {
+    throw new Error(
+      `E_EBPF_SYMBOL_SECTION_MISMATCH: expected exactly 1 SHT_SYMTAB section, found ${symtabs.length}`
+    );
+  }
+  const symtab = symtabs[0];
+  if (symtab.sh_entsize_big !== BigInt(ELF64_SYM_SIZE)) {
+    throw new Error(
+      `E_EBPF_SYMBOL_SECTION_MISMATCH: .symtab sh_entsize must be ${ELF64_SYM_SIZE}, got ${symtab.sh_entsize_big}`
+    );
+  }
+  if (
+    symtab.sh_offset_big < BigInt(ELF64_EHDR_SIZE) ||
+    symtab.sh_size_big < BigInt(ELF64_SYM_SIZE) ||
+    symtab.sh_size_big % BigInt(ELF64_SYM_SIZE) !== 0n ||
+    symtab.sh_offset_big + symtab.sh_size_big > bufLenBig
+  ) {
+    throw new Error('E_EBPF_SYMBOL_SECTION_MISMATCH: .symtab bounds or alignment invalid');
+  }
+
+  if (symtab.sh_link < 1 || symtab.sh_link >= sections.length) {
+    throw new Error(
+      `E_EBPF_SYMBOL_SECTION_MISMATCH: .symtab sh_link=${symtab.sh_link} out of section range`
+    );
+  }
+  const strtab = sections[symtab.sh_link];
+  if (strtab.sh_type !== SHT_STRTAB) {
+    throw new Error(
+      `E_EBPF_SYMBOL_SECTION_MISMATCH: .symtab linked section ${symtab.sh_link} is not SHT_STRTAB (got ${strtab.sh_type})`
+    );
+  }
+  if (
+    strtab.sh_offset_big < BigInt(ELF64_EHDR_SIZE) ||
+    strtab.sh_size_big === 0n ||
+    strtab.sh_offset_big + strtab.sh_size_big > bufLenBig
+  ) {
+    throw new Error('E_EBPF_SYMBOL_SECTION_MISMATCH: .symtab linked .strtab out of file bounds');
+  }
+
+  const symtabOff = Number(symtab.sh_offset_big);
+  const symCount = Number(symtab.sh_size_big / BigInt(ELF64_SYM_SIZE));
+  const strtabOff = Number(strtab.sh_offset_big);
+  const strtabSize = Number(strtab.sh_size_big);
+
+  const matches = [];
+  for (let i = 0; i < symCount; i++) {
+    const off = symtabOff + i * ELF64_SYM_SIZE;
+    const st_name = dv.getUint32(off + 0, true);
+    const st_info = buf[off + 4];
+    const st_other = buf[off + 5];
+    const st_shndx = dv.getUint16(off + 6, true);
+    const st_value_bigint = dv.getBigUint64(off + 8, true);
+    const st_size_bigint = dv.getBigUint64(off + 16, true);
+    const name = readCString(strtabOff, strtabSize, st_name);
+    if (name === targetSymbolName) {
+      matches.push({
+        sym_index: i,
+        name,
+        st_info,
+        st_bind: st_info >> 4,
+        st_type: st_info & 0x0f,
+        st_other,
+        st_shndx,
+        st_value: Number(st_value_bigint),
+        st_size: Number(st_size_bigint),
+        st_value_bigint,
+        st_size_bigint,
+        symtab_section_index: symtab.index,
+        strtab_section_index: strtab.index,
+      });
+    }
+  }
+
+  if (matches.length !== 1) {
+    throw new Error(
+      `E_EBPF_SYMBOL_SECTION_MISMATCH: expected unique symbol "${targetSymbolName}" in .symtab, found ${matches.length}`
+    );
+  }
+  return matches[0];
+}
+
+/**
+ * Verify that an ELF64 `EM_BPF` object has a unique `xdp` section (`SHT_PROGBITS`,
+ * `SHF_ALLOC|SHF_EXECINSTR`, valid bounds) AND a unique `.symtab` function symbol
+ * `expectedFuncName` bound to that exact section index with `st_value === 0` and
+ * `st_size === xdpSection.bytes.length`.
+ */
+export function verifyElf64XdpSectionAndSymbol(elfBytes, expectedFuncName) {
+  const xdpSection = extractUniqueElf64Section(elfBytes, 'xdp');
+  const symbol = extractElf64Symbol(elfBytes, expectedFuncName);
+  if (symbol.st_shndx !== xdpSection.index) {
+    throw new Error(
+      `E_EBPF_SYMBOL_SECTION_MISMATCH: symbol "${expectedFuncName}" has st_shndx=${symbol.st_shndx}, ` +
+        `expected xdp section index ${xdpSection.index}`
+    );
+  }
+  if (symbol.st_value_bigint !== 0n) {
+    throw new Error(
+      `E_EBPF_SYMBOL_SECTION_MISMATCH: symbol "${expectedFuncName}" has st_value=${symbol.st_value_bigint}, expected 0`
+    );
+  }
+  if (symbol.st_size_bigint !== BigInt(xdpSection.bytes.length)) {
+    throw new Error(
+      `E_EBPF_SYMBOL_SECTION_MISMATCH: symbol "${expectedFuncName}" has st_size=${symbol.st_size_bigint}, ` +
+        `expected xdp section byte length ${xdpSection.bytes.length}`
+    );
+  }
+  if (symbol.st_type !== STT_FUNC || symbol.st_bind !== STB_GLOBAL) {
+    throw new Error(
+      `E_EBPF_SYMBOL_SECTION_MISMATCH: symbol "${expectedFuncName}" must be STB_GLOBAL/STT_FUNC (1/2), ` +
+        `got bind=${symbol.st_bind}/type=${symbol.st_type}`
+    );
+  }
+  return { xdpSection, symbol };
 }
 
 /* =========================================================================
