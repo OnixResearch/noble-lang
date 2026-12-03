@@ -737,11 +737,11 @@
 
         <div class="toggle-wrap">
           <button class="btn btn-primary" id="btnReboot">Reboot</button>
-          <label class="toggle-label tamper" title="Flip 1 bit inside the Noble compiled .wasm kernel bytes before BLAKE3 check">
-            <input type="checkbox" id="chkTamper" /> Tamper Hash
+          <label class="toggle-label tamper" title="Flip 1 bit inside the compiled .wasm kernel bytes to test integrity check failure">
+            <input type="checkbox" id="chkTamper" /> Simulate tampered hash
           </label>
-          <label class="toggle-label" title="Bind stubbed kernel (proves Noble WASM kernel is causally on hot path)">
-            <input type="checkbox" id="chkStub" /> Stub Kernel
+          <label class="toggle-label" title="Swap in a no-op stub kernel to verify the Noble kernel is on the live request path">
+            <input type="checkbox" id="chkStub" /> Use stub kernel
           </label>
         </div>
       </div>
@@ -783,7 +783,7 @@
               <button class="chip" data-resp="DBSIZE">DBSIZE</button>
               <button class="chip" data-resp="DEL alpha">DEL alpha</button>
               <button class="btn btn-primary" id="btnConformance">13/13 Conformance</button>
-              <button class="btn" id="btnBench">Run P=64 Benchmark</button>
+              <button class="btn" id="btnBench">Run pipelined benchmark (64 reqs)</button>
             </div>
             <div class="terminal-out" id="respOut"></div>
             <form class="input-row" id="respForm">

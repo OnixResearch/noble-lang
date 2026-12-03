@@ -1,17 +1,17 @@
 {
   "schema": "noble-multi-target-live-dashboard-receipt/v1",
-  "timestamp_utc": "2026-12-03T20:46:48.995Z",
+  "timestamp_utc": "2026-12-03T20:55:19.733Z",
   "status": "PASS",
   "all_passed": true,
   "total_checks": 6,
   "passed_checks": 6,
-  "total_wall_ms": 424.19,
+  "total_wall_ms": 145.74,
   "zero_external_deps": true,
   "zero_cdn_urls": true,
   "files": {
     "index.html": {
-      "bytes": 53982,
-      "blake3": "9718339c9c214ca31afeb7c7ca4a929855a5309fab044850f197f46d2467fc1f"
+      "bytes": 53909,
+      "blake3": "87297057da6d4e6b33056e7d41aaf2a2954b779d5557e6eed7686ef2e47ed50f"
     },
     "dashboard.mjs": {
       "bytes": 48131,
@@ -80,98 +80,98 @@
     "total_artifacts": 8,
     "passed_artifacts": 8,
     "total_wasm_bytes": 22578,
-    "total_suite_ms": 184.41,
+    "total_suite_ms": 79.79,
     "kernels": [
       {
         "id": "resp_index_lf",
         "export_name": "resp_index_lf",
         "wasm_bytes": 177,
-        "compile_ms": 1.778,
+        "compile_ms": 0.775,
         "canonical_blake3": "e89113f638ecb9064e9cf52cdb00f8650976ae0d30ef8356300950d875b597e8",
         "wasm_blake3": "5e971d0611506bb6422aa9002726b14fd813cb695257a29e0ff1eec8ddcf47b5",
         "check_passed": true,
         "check_summary": "7 LF offsets",
         "iterations": 10000,
-        "ops_per_sec": 4393395,
-        "per_call_us": 0.2276,
-        "throughput": "129.9 MB/s"
+        "ops_per_sec": 7389350,
+        "per_call_us": 0.1353,
+        "throughput": "218.5 MB/s"
       },
       {
         "id": "bytes_eq",
         "export_name": "bytes_eq",
         "wasm_bytes": 145,
-        "compile_ms": 0.372,
+        "compile_ms": 0.15,
         "canonical_blake3": "a553caf23cbf30378cee94ca5785dfd4d15a6c14ce9490e29dc9810e79a390b0",
         "wasm_blake3": "6b717eb6a8f6502af7abcce31358ab10a9b5255c2593a8d43f4c7a413491b9ab",
         "check_passed": true,
         "check_summary": "1 (28B MATCH)",
         "iterations": 10000,
-        "ops_per_sec": 4655138,
-        "per_call_us": 0.2148,
-        "throughput": "248.6 MB/s"
+        "ops_per_sec": 16532177,
+        "per_call_us": 0.0605,
+        "throughput": "882.9 MB/s"
       },
       {
         "id": "rfc1071_cksum_u8",
         "export_name": "rfc1071_cksum_u8",
         "wasm_bytes": 245,
-        "compile_ms": 0.517,
+        "compile_ms": 0.188,
         "canonical_blake3": "9621c8d4d37514c446b37ab68e60e9f1191885e3dc0c8f8315b26da28adf5cd6",
         "wasm_blake3": "01db0305fd80faa298fc4f0492d9ba8e71ae264cd707f51097c732a92e4daf38",
         "check_passed": true,
         "check_summary": "0x220d",
         "iterations": 10000,
-        "ops_per_sec": 7809858,
-        "per_call_us": 0.128,
-        "throughput": "59.6 MB/s"
+        "ops_per_sec": 19292059,
+        "per_call_us": 0.0518,
+        "throughput": "147.2 MB/s"
       },
       {
         "id": "fnv1a_hash_u8",
         "export_name": "fnv1a_hash_u8",
         "wasm_bytes": 143,
-        "compile_ms": 0.347,
+        "compile_ms": 0.115,
         "canonical_blake3": "bb6dd69cb84ce1309110a149030f6165d2685d6445c149e5b64327b0127d272f",
         "wasm_blake3": "98e4105336d23b5b12fb0042f0757f3111ad5917874f23f77cc00abc5c82ad43",
         "check_passed": true,
         "check_summary": "0x6483bf846f…",
         "iterations": 10000,
-        "ops_per_sec": 6121401,
-        "per_call_us": 0.1634,
-        "throughput": "87.6 MB/s"
+        "ops_per_sec": 15365798,
+        "per_call_us": 0.0651,
+        "throughput": "219.8 MB/s"
       },
       {
         "id": "k1_resp_ctrl_scan",
         "export_name": "resp_wire_ctrl_scan",
         "wasm_bytes": 237,
-        "compile_ms": 0.503,
+        "compile_ms": 0.209,
         "canonical_blake3": "ceacf012b85d9f27d66bfe92fb907a631f7f8751521c8064b26f429a135f38e3",
         "wasm_blake3": "f40a7ce65aa56e060fa03744ccec7b3420c0e401318b02d341e930ef6d705f37",
         "check_passed": true,
         "check_summary": "18 ctrl bytes",
         "iterations": 10000,
-        "ops_per_sec": 4025762,
-        "per_call_us": 0.2484,
-        "throughput": "119.0 MB/s"
+        "ops_per_sec": 8801314,
+        "per_call_us": 0.1136,
+        "throughput": "260.2 MB/s"
       }
     ],
     "pure_unikernel": {
       "wasm_bytes": 13820,
       "c_lines": 0,
-      "compile_ms": 13.437,
+      "compile_ms": 6.267,
       "source_blake3": "2759a94aa410c14a2114e6f1a242b550069f0b75662cd2fdf9ee80685066b6c7",
       "wasm_blake3": "cc88aa301b3d9bd23a9b335e309279f747ae227f7a207efbcb94a9f0e6a5d8f8",
       "arp_mac": "52:54:00:4e:4f:42",
       "arp_ip": "10.0.2.15",
-      "icmp_rtt_us": 51.02,
+      "icmp_rtt_us": 18.06,
       "tcp_kv_ok": true,
       "fin_ack_verified": true,
       "tcp_ping_iters": 1500,
-      "tcp_ping_req_per_sec": 209255,
-      "tcp_ping_us_per_req": 4.78
+      "tcp_ping_req_per_sec": 518303,
+      "tcp_ping_us_per_req": 1.93
     },
     "rwkv_tiny": {
       "wasm_bytes": 2697,
       "c_lines": 0,
-      "compile_ms": 2.695,
+      "compile_ms": 1.17,
       "source_blake3": "414ded7fd55fbac1944b1fd5027a2f3d74cb74d296e3f7da6d4b2d3fcae8b021",
       "wasm_blake3": "9a9c83ffc1a8e73d4902a43e05e841fda35385d8477fd790abb90bc7404a6e4a",
       "dim": 32,
@@ -181,19 +181,19 @@
       "sample_completion": "noble ssa compiles to verified bare metal.",
       "sample_exact_match": true,
       "bench_steps": 1500,
-      "tokens_per_sec": 132816,
-      "us_per_token": 7.53
+      "tokens_per_sec": 221421,
+      "us_per_token": 4.52
     },
     "noble_snake": {
       "wasm_bytes": 5114,
       "c_lines": 0,
-      "compile_ms": 9.532,
+      "compile_ms": 5.028,
       "source_blake3": "8c4dfbfdd6cb43241e9a1c531999ba86b93c102244c63c213fa464ba39a40d14",
       "wasm_blake3": "de3ae9b088e6408617e3184fae3cbb12f60e738d7cc009e4c93f5d3bb85b786c",
       "framebuffer": "64x64 RGBA (4096 opaque px)",
       "bench_frames": 1000,
-      "theoretical_fps": 35325,
-      "us_per_frame": 28.31
+      "theoretical_fps": 62458,
+      "us_per_frame": 16.01
     }
   },
   "http_endpoints": [
@@ -201,13 +201,13 @@
       "path": "/demos/dashboard/",
       "status": 200,
       "content_type": "text/html; charset=utf-8",
-      "bytes": 53982
+      "bytes": 53909
     },
     {
       "path": "/demos/dashboard/index.html",
       "status": 200,
       "content_type": "text/html; charset=utf-8",
-      "bytes": 53982
+      "bytes": 53909
     },
     {
       "path": "/demos/dashboard/dashboard.mjs",
@@ -219,13 +219,13 @@
       "path": "/index.html",
       "status": 200,
       "content_type": "text/html; charset=utf-8",
-      "bytes": 72856
+      "bytes": 73501
     },
     {
       "path": "/pure-noble-mvp/index.html",
       "status": 200,
       "content_type": "text/html; charset=utf-8",
-      "bytes": 30353
+      "bytes": 31559
     },
     {
       "path": "/demos/rwkv/index.html",
@@ -237,13 +237,13 @@
       "path": "/demos/game/index.html",
       "status": 200,
       "content_type": "text/html; charset=utf-8",
-      "bytes": 19952
+      "bytes": 19964
     },
     {
       "path": "/unikernel.html",
       "status": 200,
       "content_type": "text/html; charset=utf-8",
-      "bytes": 48771
+      "bytes": 52669
     },
     {
       "path": "/nssa-to-wasm.mjs",
@@ -332,18 +332,18 @@
       "total_artifacts": 8,
       "passed_artifacts": 8,
       "total_wasm_bytes": 22578,
-      "total_suite_ms": 184.41,
+      "total_suite_ms": 79.79,
       "kernels_passed": 5,
-      "pure_unikernel_tcp_ping_req_s": 209255,
-      "rwkv_tok_s": 132816,
-      "snake_fps": 35325,
-      "snake_us_per_frame": 28.31
+      "pure_unikernel_tcp_ping_req_s": 518303,
+      "rwkv_tok_s": 221421,
+      "snake_fps": 62458,
+      "snake_us_per_frame": 16.01
     },
     {
       "name": "offline_svg_charts_generation",
       "ok": true,
       "scaling_svg_bytes": 8408,
-      "throughput_svg_bytes": 2306
+      "throughput_svg_bytes": 2307
     },
     {
       "name": "serve_mjs_http_200_and_live_fetch",
