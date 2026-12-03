@@ -143,6 +143,9 @@ pub const E_LINKSET_CALL_SITE_MISMATCH: &str = "E_LINKSET_CALL_SITE_MISMATCH";
 pub const E_LINKSET_INVALID_CALL_SITE_ORDINAL: &str = "E_LINKSET_INVALID_CALL_SITE_ORDINAL";
 pub const E_LINKSET_MISSING_SSA_BLAKE3: &str = "E_LINKSET_MISSING_SSA_BLAKE3";
 pub const E_LINKSET_SURPLUS_ATTESTATION: &str = "E_LINKSET_SURPLUS_ATTESTATION";
+pub const E_LINKSET_INVALID_EMBEDDED_GEOMETRY: &str = "E_LINKSET_INVALID_EMBEDDED_GEOMETRY";
+pub const E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH: &str = "E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH";
+pub const E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES: &str = "E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES";
 
 /// Canonical sorted System V AMD64 caller-saved GPR clobber set for verified pure-scalar `x86_64` code.
 pub const SYSV_X86_64_CALLER_SAVED_CLOBBERS: &[&str] = &[
@@ -2764,6 +2767,7 @@ fn insert_isa_feature_list(dst: &mut BTreeSet<String>, features: &[String]) {
     }
 }
 
+#[derive(Debug)]
 struct ParsedVerifiedPccReceipt {
     schema: String,
     target_fabric: TargetFabric,
@@ -2906,6 +2910,129 @@ fn validate_receipt_call_sites(
     }
 
     Ok(validated)
+}
+
+/// Enforce physically realizable embedded-callee geometry in production on
+/// `VerifyLinkedPccReceipt` and `VerifyStoreWorldPccReceipt` (R25 P2 #1):
+/// 1. Every embedded child `(text_offset, text_size_bytes)` has non-zero size and checked
+///    `end = text_offset + text_size_bytes <= parent_bytes.len()` (`E_LINKSET_INVALID_EMBEDDED_GEOMETRY`),
+/// 2. `blake3(&parent_bytes[off..end]) == callee.code_blake3` and
+///    `hash_pcc_text_bytes(&parent_bytes[off..end]) == callee.text_blake3`
+///    (`E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH`),
+/// 3. All embedded child intervals `[off, end)` are pairwise non-overlapping in `O(n log n)` time
+///    (`E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES`).
+fn validate_embedded_callee_geometry(
+    receipt_kind: &str,
+    fn_name: &str,
+    parent_bytes: &[u8],
+    embedded_callees: &[VerifiedEmbeddedCallee],
+) -> Result<(), LinksetError> {
+    let mut intervals: Vec<(u64, u64, usize, &str)> = Vec::with_capacity(embedded_callees.len());
+    for (idx, callee) in embedded_callees.iter().enumerate() {
+        let VerifiedEmbeddedCallee {
+            fn_name: callee_name,
+            code_blake3,
+            text_blake3,
+            ssa_blake3: _,
+            contract_blake3: _,
+            text_offset,
+            text_size_bytes,
+        } = callee;
+
+        let (off_u64, size_usize) = match (*text_offset, *text_size_bytes) {
+            (Some(off), Some(sz)) => (off, sz),
+            (None, None) => continue,
+            _ => {
+                return Err(LinksetError::new(
+                    E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+                    format!(
+                        "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) has half-present (text_offset, text_size_bytes)"
+                    ),
+                ));
+            }
+        };
+
+        if size_usize == 0 {
+            return Err(LinksetError::new(
+                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+                format!(
+                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) has zero text_size_bytes"
+                ),
+            ));
+        }
+
+        let size_u64 = u64::try_from(size_usize).map_err(|_| {
+            LinksetError::new(
+                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+                format!(
+                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) text_size_bytes overflows u64"
+                ),
+            )
+        })?;
+        let end_u64 = off_u64.checked_add(size_u64).ok_or_else(|| {
+            LinksetError::new(
+                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+                format!(
+                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) text_offset + text_size_bytes overflow"
+                ),
+            )
+        })?;
+        if end_u64 > parent_bytes.len() as u64 {
+            return Err(LinksetError::new(
+                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+                format!(
+                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) slice [{off_u64}..{end_u64}) exceeds parent linked_text_len ({})",
+                    parent_bytes.len()
+                ),
+            ));
+        }
+        let off = usize::try_from(off_u64).map_err(|_| {
+            LinksetError::new(
+                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+                format!(
+                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) text_offset overflows usize"
+                ),
+            )
+        })?;
+        let end = usize::try_from(end_u64).map_err(|_| {
+            LinksetError::new(
+                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+                format!(
+                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) slice end overflows usize"
+                ),
+            )
+        })?;
+
+        let slice = &parent_bytes[off..end];
+        let actual_raw = blake3::hash(slice).to_hex().to_string();
+        let actual_dom = hash_pcc_text_bytes(slice);
+        if actual_raw != *code_blake3 || actual_dom != *text_blake3 {
+            return Err(LinksetError::new(
+                E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH,
+                format!(
+                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) slice [{off}..{end}) hash disagrees with receipt (actual raw=`{actual_raw}`, declared raw=`{code_blake3}`)"
+                ),
+            ));
+        }
+
+        intervals.push((off_u64, end_u64, idx, callee_name.as_str()));
+    }
+
+    intervals.sort_unstable_by_key(|&(start, end, idx, _)| (start, end, idx));
+    for win in intervals.windows(2) {
+        if win[0].1 > win[1].0 {
+            return Err(LinksetError::new(
+                E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES,
+                format!(
+                    "{receipt_kind} `{fn_name}` embedded callee[{}] (`{}`) [{}..{}) overlaps embedded callee[{}] (`{}`) [{}..{})",
+                    win[0].2, win[0].3, win[0].0, win[0].1,
+                    win[1].2, win[1].3, win[1].0, win[1].1
+                ),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn verify_pcc_receipt_value(
@@ -3095,6 +3222,13 @@ fn verify_pcc_receipt_value(
                 None
             };
 
+            validate_embedded_callee_geometry(
+                "linked PCC receipt",
+                &receipt.fn_name,
+                &code_bytes,
+                &embedded_callees,
+            )?;
+
             let verified_call_sites = validate_receipt_call_sites(
                 "linked PCC receipt",
                 &receipt.fn_name,
@@ -3277,6 +3411,13 @@ fn verify_pcc_receipt_value(
                     }
                 },
             };
+            validate_embedded_callee_geometry(
+                "StoreWorld PCC receipt",
+                &receipt.fn_name,
+                &code_bytes,
+                &embedded_callees,
+            )?;
+
             let verified_call_sites = validate_receipt_call_sites(
                 "StoreWorld PCC receipt",
                 &receipt.fn_name,
@@ -11841,5 +11982,269 @@ mod tests {
                 "expected E_LINKSET_INVALID_CALL_SITE_ORDINAL for case `{label}`"
             );
         }
+    }
+
+    #[test]
+    fn r25_p2_1_rejects_invalid_embedded_child_geometry_slice_hash_and_overlap() {
+        let child_a = [0x48u8, 0x89, 0xf8, 0xc3, 0x90, 0x90, 0x90, 0x90];
+        let child_b = [0x48u8, 0x31, 0xc0, 0xc3, 0x90, 0x90, 0x90, 0x90];
+        let caller_stub = [0x53u8, 0x48, 0x83, 0xec, 0x10, 0x48, 0x83, 0xc4, 0x10, 0x5b, 0xc3];
+        let (linked_bytes, offs) =
+            assemble_linked_image_bytes(&caller_stub, &[&child_a, &child_b]);
+        let off_a = offs[0];
+        let off_b = offs[1];
+
+        let raw_a = blake3::hash(&child_a).to_hex().to_string();
+        let dom_a = hash_pcc_text_bytes(&child_a);
+        let ssa_a = blake3_domain("noble-r25-p2-1-ssa/v1", b"child_a");
+
+        let raw_b = blake3::hash(&child_b).to_hex().to_string();
+        let dom_b = hash_pcc_text_bytes(&child_b);
+        let ssa_b = blake3_domain("noble-r25-p2-1-ssa/v1", b"child_b");
+
+        let mk_linked_callee = |idx: usize,
+                                name: &str,
+                                ssa: &str,
+                                raw: &str,
+                                dom: &str,
+                                target_offset: usize,
+                                byte_len: usize| {
+            crate::pcc_linked::VerifiedLinkedCalleeInfo {
+                callee_idx: idx,
+                name: name.to_string(),
+                depth: 1,
+                ssa_blake3: ssa.to_string(),
+                raw_text_blake3: raw.to_string(),
+                text_blake3: dom.to_string(),
+                target_offset,
+                byte_len,
+                arity: 1,
+                static_stack_bytes: 0,
+                contract_blake3: None,
+                contract_max_stack_bytes: None,
+                selected_impl_ssa_blake3: None,
+                selected_impl_text_blake3: None,
+                isa_required: IsaRequirement::BaselineX86_64,
+            }
+        };
+
+        let mk_linked_receipt = |callees: Vec<crate::pcc_linked::VerifiedLinkedCalleeInfo>| {
+            let call_sites: Vec<VerifiedCallSiteInfo> = callees
+                .iter()
+                .enumerate()
+                .map(|(i, c)| VerifiedCallSiteInfo {
+                    site_id: format!("site_{i}"),
+                    callee_index: i,
+                    callee_fn: c.name.clone(),
+                    callee_code_blake3: c.raw_text_blake3.clone(),
+                    callee_ssa_blake3: c.ssa_blake3.clone(),
+                    callee_contract_blake3: None,
+                })
+                .collect();
+            VerifyLinkedPccReceipt {
+                schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
+                status: "verified".to_string(),
+                verified: true,
+                trust_model: PCC_TRUST_MODEL_DUAL_KERNEL.to_string(),
+                fn_name: "r25_parent".to_string(),
+                depth: 2,
+                ssa_blake3: blake3_domain("noble-r25-p2-1-ssa/v1", b"parent"),
+                stmt_blake3: blake3_domain("noble-r25-p2-1-stmt/v1", b"parent"),
+                semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
+                caller_len: caller_stub.len(),
+                linked_text_len: linked_bytes.len(),
+                frame_bytes: 16,
+                static_stack_bound_bytes: 24,
+                linked_text_blake3: hash_pcc_text_bytes(&linked_bytes),
+                raw_linked_text_blake3: blake3::hash(&linked_bytes).to_hex().to_string(),
+                verified_linked_text_hex: noble_ssa::pcc_ssa::bytes_to_hex(&linked_bytes),
+                vaddr_start: Some(0x20_0000),
+                vaddr_end: Some(0x20_0000 + linked_bytes.len() as u64),
+                static_step_bound: Some(32),
+                callees,
+                call_sites,
+                transitive_isa_required: vec![],
+                lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+                lean_ms: 25,
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                inclusive_resource_verified: true,
+                entry_pre_nonvacuous_verified: true,
+                base_olean_pins: BTreeMap::new(),
+                authenticated_base_olean_pins: None,
+                independent_kernel_recheck: Some(crate::pcc_linked::LinkedNanodaReport {
+                    nanoda_passed: true,
+                    nanoda_ms: 10,
+                    nanoda_declarations_checked: 64,
+                    nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                    leanexport_ms: 5,
+                    exported_bytes: 2048,
+                    export_blake3: blake3_domain("noble-r25-p2-1-exp/v1", b"parent"),
+                    export_format_version: "3.1.2".to_string(),
+                    axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                    leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                    nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                    leanchecker_paranoid_passed: true,
+                    leanchecker_paranoid_ms: 20,
+                    leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                }),
+                registered_in_store: false,
+                registered_lean_module: None,
+                store_index_blake3: None,
+            }
+        };
+
+        // 0. Physically realizable embedded geometry passes cleanly in production!
+        let valid_callees = vec![
+            mk_linked_callee(0, "child_a", &ssa_a, &raw_a, &dom_a, off_a, child_a.len()),
+            mk_linked_callee(1, "child_b", &ssa_b, &raw_b, &dom_b, off_b, child_b.len()),
+        ];
+        verify_pcc_receipt_value(&serde_json::to_value(mk_linked_receipt(valid_callees)).unwrap(), true)
+            .expect("physically realizable linked receipt must pass production geometry check");
+
+        // 1. Out-of-bounds embedded offset -> `E_LINKSET_INVALID_EMBEDDED_GEOMETRY`!
+        let oob_callees = vec![mk_linked_callee(
+            0,
+            "child_a",
+            &ssa_a,
+            &raw_a,
+            &dom_a,
+            linked_bytes.len(),
+            child_a.len(),
+        )];
+        let err_oob = verify_pcc_receipt_value(
+            &serde_json::to_value(mk_linked_receipt(oob_callees)).unwrap(),
+            true,
+        )
+        .expect_err("out-of-bounds embedded callee must fail closed");
+        assert_eq!(err_oob.code, E_LINKSET_INVALID_EMBEDDED_GEOMETRY);
+
+        // 2. Mismatched embedded slice hash (pointing child_a metadata at child_b's bytes) ->
+        //    `E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH`!
+        let bad_hash_callees = vec![mk_linked_callee(
+            0,
+            "child_a",
+            &ssa_a,
+            &raw_a,
+            &dom_a,
+            off_b,
+            child_b.len(),
+        )];
+        let err_hash = verify_pcc_receipt_value(
+            &serde_json::to_value(mk_linked_receipt(bad_hash_callees)).unwrap(),
+            true,
+        )
+        .expect_err("mismatched embedded slice hash must fail closed");
+        assert_eq!(err_hash.code, E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH);
+
+        // 3. Overlapping embedded callees (two callees aliasing the exact same slice `[off_a..off_a+8)`) ->
+        //    `E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES`!
+        let overlap_callees = vec![
+            mk_linked_callee(0, "child_a", &ssa_a, &raw_a, &dom_a, off_a, child_a.len()),
+            mk_linked_callee(1, "child_a_dup", &ssa_a, &raw_a, &dom_a, off_a, child_a.len()),
+        ];
+        let err_overlap = verify_pcc_receipt_value(
+            &serde_json::to_value(mk_linked_receipt(overlap_callees)).unwrap(),
+            true,
+        )
+        .expect_err("overlapping embedded callees must fail closed");
+        assert_eq!(err_overlap.code, E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES);
+
+        // 4. StoreWorld receipt also enforces production embedded geometry (`E_LINKSET_INVALID_EMBEDDED_GEOMETRY`
+        //    and `E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH`)!
+        let mk_sw_receipt = |target_offset: usize, byte_len: usize, raw: &str, dom: &str| {
+            VerifyStoreWorldPccReceipt {
+                schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+                status: "verified".to_string(),
+                verified: true,
+                trust_model: PCC_TRUST_MODEL_DUAL_KERNEL.to_string(),
+                program: "ssa:r25_sw_geom".to_string(),
+                fn_name: "r25_sw_geom".to_string(),
+                ssa_blake3: Some(blake3_domain("noble-r25-p2-1-ssa/v1", b"sw_parent")),
+                stmt_blake3: blake3_domain("noble-r25-p2-1-stmt/v1", b"sw_parent"),
+                semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+                elf_blake3: blake3_domain("noble-r25-p2-1-elf/v1", b"sw_parent"),
+                extraction_mode: Some(
+                    crate::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol,
+                ),
+                caller_len: caller_stub.len(),
+                linked_text_len: linked_bytes.len(),
+                frame_bytes: 96,
+                static_stack_bound_bytes: 104,
+                linked_text_blake3: hash_pcc_text_bytes(&linked_bytes),
+                raw_linked_text_blake3: blake3::hash(&linked_bytes).to_hex().to_string(),
+                verified_linked_text_hex: noble_ssa::pcc_ssa::bytes_to_hex(&linked_bytes),
+                vaddr_start: 0x20_8000,
+                vaddr_end: 0x20_8000 + linked_bytes.len() as u64,
+                callees: vec![crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                    callee_idx: 0,
+                    name: "child_a".to_string(),
+                    builtin_kind: None,
+                    ssa_blake3: ssa_a.clone(),
+                    raw_text_blake3: raw.to_string(),
+                    text_blake3: dom.to_string(),
+                    target_offset,
+                    byte_len,
+                    arity: 1,
+                    static_stack_bytes: 0,
+                    isa_required: vec![],
+                }],
+                call_sites: vec![VerifiedCallSiteInfo {
+                    site_id: "site_0".to_string(),
+                    callee_index: 0,
+                    callee_fn: "child_a".to_string(),
+                    callee_code_blake3: raw.to_string(),
+                    callee_ssa_blake3: ssa_a.clone(),
+                    callee_contract_blake3: None,
+                }],
+                transitive_isa_required: vec![],
+                lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+                lean_ms: 25,
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                inclusive_resource_verified: true,
+                entry_pre_nonvacuous_verified: true,
+                base_olean_pins: BTreeMap::new(),
+                authenticated_base_olean_pins: None,
+                independent_kernel_recheck: Some(
+                    crate::pcc_store_world::StoreWorldIndependentKernelReport {
+                        nanoda_passed: true,
+                        nanoda_ms: 10,
+                        nanoda_declarations_checked: 64,
+                        nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                        leanexport_ms: 5,
+                        exported_bytes: 2048,
+                        export_blake3: blake3_domain("noble-r25-p2-1-exp/v1", b"sw_parent"),
+                        export_format_version: "3.1.2".to_string(),
+                        axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                        leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                        nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                        leanchecker_paranoid_passed: true,
+                        leanchecker_paranoid_ms: 20,
+                        leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256
+                            .to_string(),
+                        exported_theorem_roots: vec![],
+                    },
+                ),
+            }
+        };
+
+        verify_pcc_receipt_value(
+            &serde_json::to_value(mk_sw_receipt(off_a, child_a.len(), &raw_a, &dom_a)).unwrap(),
+            true,
+        )
+        .expect("realizable StoreWorld receipt must pass production geometry check");
+
+        let err_sw_oob = verify_pcc_receipt_value(
+            &serde_json::to_value(mk_sw_receipt(9999, child_a.len(), &raw_a, &dom_a)).unwrap(),
+            true,
+        )
+        .expect_err("StoreWorld out-of-bounds embedded callee must fail closed");
+        assert_eq!(err_sw_oob.code, E_LINKSET_INVALID_EMBEDDED_GEOMETRY);
+
+        let err_sw_hash = verify_pcc_receipt_value(
+            &serde_json::to_value(mk_sw_receipt(off_b, child_b.len(), &raw_a, &dom_a)).unwrap(),
+            true,
+        )
+        .expect_err("StoreWorld mismatched embedded slice hash must fail closed");
+        assert_eq!(err_sw_hash.code, E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH);
     }
 }

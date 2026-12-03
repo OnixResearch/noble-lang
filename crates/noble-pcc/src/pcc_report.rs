@@ -48,7 +48,8 @@ use crate::pcc_leaf::{
     LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR, PCC_LEAF_RECEIPT_SCHEMA,
 };
 use crate::pcc_linked::{
-    VerifyLinkedPccReceipt, PCC_LINKED_RECEIPT_SCHEMA, PINNED_CALL_LINK_SEMANTICS_BLAKE3,
+    VerifiedCallSiteInfo, VerifiedLinkedCalleeInfo, VerifyLinkedPccReceipt,
+    PCC_LINKED_RECEIPT_SCHEMA, PINNED_CALL_LINK_SEMANTICS_BLAKE3,
 };
 use crate::pcc_mem::{
     ProofMode, VerifyMemPccReceipt, ANCHORED_AVX2_SOURCE_CLOSURE, ANCHORED_AVX512_SOURCE_CLOSURE,
@@ -471,7 +472,7 @@ pub fn parse_elf64_loader_view(bytes: &[u8]) -> Result<LoaderViewElf, PccElfErro
     }
 
     // Validate PT_LOAD and PT_GNU_STACK invariants fail-closed.
-    let mut load_vaddr_ranges: Vec<(usize, u64, u64)> = Vec::new();
+    let mut load_vaddr_ranges: Vec<(u64, u64, usize)> = Vec::new();
     let mut exec_segments: Vec<ExecSegmentRange> = Vec::new();
     let mut load_count = 0usize;
     let mut total_mapped_filesz = 0u64;
@@ -553,19 +554,7 @@ pub fn parse_elf64_loader_view(bytes: &[u8]) -> Result<LoaderViewElf, PccElfErro
                     ));
                 }
 
-                // Reject ANY overlapping PT_LOAD virtual-address ranges!
-                for &(prev_idx, prev_start, prev_end) in &load_vaddr_ranges {
-                    if ph.p_vaddr < prev_end && prev_start < seg_mem_end {
-                        return Err(PccElfError::new(
-                            "E_PCC_OVERLAPPING_PT_LOAD",
-                            format!(
-                                "PT_LOAD segment {idx} [0x{:x}, 0x{seg_mem_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})",
-                                ph.p_vaddr
-                            ),
-                        ));
-                    }
-                }
-                load_vaddr_ranges.push((idx, ph.p_vaddr, seg_mem_end));
+                load_vaddr_ranges.push((ph.p_vaddr, seg_mem_end, idx));
 
                 if (ph.p_flags & PF_X) != 0 {
                     exec_segments.push(ExecSegmentRange {
@@ -595,6 +584,21 @@ pub fn parse_elf64_loader_view(bytes: &[u8]) -> Result<LoaderViewElf, PccElfErro
             "E_PCC_LOADER_VIEW_MISMATCH",
             "ELF64 image contains zero PT_LOAD segments",
         ));
+    }
+
+    // Reject ANY overlapping PT_LOAD virtual-address ranges in O(n log n) time (R25 P2 #2).
+    load_vaddr_ranges.sort_unstable_by_key(|&(start, end, idx)| (start, end, idx));
+    for win in load_vaddr_ranges.windows(2) {
+        let (prev_start, prev_end, prev_idx) = win[0];
+        let (cur_start, cur_end, cur_idx) = win[1];
+        if prev_end > cur_start {
+            return Err(PccElfError::new(
+                "E_PCC_OVERLAPPING_PT_LOAD",
+                format!(
+                    "PT_LOAD segment {cur_idx} [0x{cur_start:x}, 0x{cur_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})"
+                ),
+            ));
+        }
     }
 
     exec_segments.sort_by_key(|s| (s.p_vaddr, s.p_offset));
@@ -836,7 +840,7 @@ fn locate_unique_bytes_in_exec_segments(
             "verified receipt machine bytes are empty",
         ));
     }
-    let mut hits: Vec<VaddrRange> = Vec::new();
+    let mut first_match: Option<VaddrRange> = None;
     for seg in exec_segments {
         let off = seg.p_offset as usize;
         let len = seg.p_filesz as usize;
@@ -848,26 +852,29 @@ fn locate_unique_bytes_in_exec_segments(
             if &seg_bytes[pos..pos + needle.len()] == needle {
                 let vaddr_start = seg.p_vaddr + (pos as u64);
                 let vaddr_end = vaddr_start + (needle.len() as u64);
-                hits.push(VaddrRange {
+                let hit = VaddrRange {
                     vaddr_start,
                     vaddr_end,
-                });
+                };
+                if let Some(prev) = first_match {
+                    return Err(PccElfError::new(
+                        "E_PCC_AMBIGUOUS_RECEIPT_VADDR",
+                        format!(
+                            "receipt omits vaddr_start and its verified machine bytes appear multiple times in PF_X PT_LOAD (first at [0x{:x}, 0x{:x}), second at [0x{:x}, 0x{:x}))",
+                            prev.vaddr_start, prev.vaddr_end, hit.vaddr_start, hit.vaddr_end
+                        ),
+                    ));
+                }
+                first_match = Some(hit);
             }
         }
     }
-    match hits.len() {
-        0 => Err(PccElfError::new(
+    first_match.ok_or_else(|| {
+        PccElfError::new(
             "E_PCC_RECEIPT_BYTES_MISMATCH",
             "verified receipt machine bytes do not match any bytes in ELF PF_X PT_LOAD segments",
-        )),
-        1 => Ok(hits[0]),
-        n => Err(PccElfError::new(
-            "E_PCC_AMBIGUOUS_RECEIPT_VADDR",
-            format!(
-                "receipt omits vaddr_start and its verified machine bytes appear {n} times in PF_X PT_LOAD"
-            ),
-        )),
-    }
+        )
+    })
 }
 
 /// Validate that a cryptographic digest string is an exact 64-lowercase-hex digest with NO
@@ -1095,6 +1102,157 @@ impl StoreWorldCoveragePolicy {
     }
 }
 
+/// Validate full bidirectional consistency between `receipt.call_sites` and `receipt.callees`
+/// on `VerifyLinkedPccReceipt` (R25 P1-1, mirroring `linkset.rs`):
+/// - Rejects contradictory empty/non-empty pairs (`callees.is_empty() != call_sites.is_empty()`),
+/// - Validates every embedded callee has a non-empty name and non-placeholder digests,
+/// - Requires exact sequential `site_{idx}` ordinals, in-bounds `callee_index`, and exact
+///   callee `fn_name` / `raw_text_blake3` / `ssa_blake3` / `contract_blake3` equality,
+/// - Requires every entry in `callees` to be referenced by at least one verified call site.
+fn validate_linked_receipt_call_sites(
+    fn_name: &str,
+    call_sites: &[VerifiedCallSiteInfo],
+    callees: &[VerifiedLinkedCalleeInfo],
+) -> Result<(), PccElfError> {
+    if callees.is_empty() && !call_sites.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_UNVERIFIED_RECEIPT",
+            format!(
+                "linked PCC receipt `{fn_name}` declares 0 callees but carries {} call_sites",
+                call_sites.len()
+            ),
+        ));
+    }
+    if !callees.is_empty() && call_sites.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_UNVERIFIED_RECEIPT",
+            format!(
+                "linked PCC receipt `{fn_name}` declares {} callee(s) but carries empty call_sites",
+                callees.len()
+            ),
+        ));
+    }
+
+    for (idx, callee) in callees.iter().enumerate() {
+        let VerifiedLinkedCalleeInfo {
+            callee_idx: _,
+            name,
+            depth: _,
+            ssa_blake3,
+            raw_text_blake3,
+            text_blake3,
+            target_offset: _,
+            byte_len: _,
+            arity: _,
+            static_stack_bytes: _,
+            contract_blake3,
+            selected_impl_ssa_blake3,
+            selected_impl_text_blake3,
+            isa_required: _,
+            contract_max_stack_bytes: _,
+        } = callee;
+        if name.trim().is_empty() {
+            return Err(PccElfError::new(
+                "E_PCC_UNVERIFIED_RECEIPT",
+                format!("linked PCC receipt `{fn_name}` callees[{idx}] has empty name"),
+            ));
+        }
+        validate_non_placeholder_digest(ssa_blake3, "callee.ssa_blake3")?;
+        validate_non_placeholder_digest(raw_text_blake3, "callee.raw_text_blake3")?;
+        validate_non_placeholder_digest(text_blake3, "callee.text_blake3")?;
+        if let Some(ch) = contract_blake3 {
+            validate_non_placeholder_digest(ch, "callee.contract_blake3")?;
+        }
+        if let Some(sh) = selected_impl_ssa_blake3 {
+            validate_non_placeholder_digest(sh, "callee.selected_impl_ssa_blake3")?;
+            if sh != ssa_blake3 {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "linked PCC receipt `{fn_name}` callees[{idx}] (`{name}`) selected_impl_ssa_blake3 `{sh}` != ssa_blake3 `{ssa_blake3}`"
+                    ),
+                ));
+            }
+        }
+        if let Some(th) = selected_impl_text_blake3 {
+            validate_non_placeholder_digest(th, "callee.selected_impl_text_blake3")?;
+            if th != text_blake3 {
+                return Err(PccElfError::new(
+                    "E_PCC_UNVERIFIED_RECEIPT",
+                    format!(
+                        "linked PCC receipt `{fn_name}` callees[{idx}] (`{name}`) selected_impl_text_blake3 `{th}` != text_blake3 `{text_blake3}`"
+                    ),
+                ));
+            }
+        }
+    }
+
+    let mut referenced_callees: BTreeSet<usize> = BTreeSet::new();
+    for (idx, site) in call_sites.iter().enumerate() {
+        let VerifiedCallSiteInfo {
+            site_id,
+            callee_index,
+            callee_fn,
+            callee_code_blake3,
+            callee_ssa_blake3,
+            callee_contract_blake3,
+        } = site;
+
+        let expected_site_id = format!("site_{idx}");
+        if site_id != &expected_site_id {
+            return Err(PccElfError::new(
+                "E_PCC_UNVERIFIED_RECEIPT",
+                format!(
+                    "linked PCC receipt `{fn_name}` call_sites[{idx}] has site_id `{site_id}` (expected exact sequential ordinal `{expected_site_id}`)"
+                ),
+            ));
+        }
+        if callee_fn.trim().is_empty() {
+            return Err(PccElfError::new(
+                "E_PCC_UNVERIFIED_RECEIPT",
+                format!("linked PCC receipt `{fn_name}` call site `{site_id}` has empty callee_fn"),
+            ));
+        }
+        let Some(callee) = callees.get(*callee_index) else {
+            return Err(PccElfError::new(
+                "E_PCC_UNVERIFIED_RECEIPT",
+                format!(
+                    "linked PCC receipt `{fn_name}` call site `{site_id}` references out-of-bounds callee_index {callee_index} (callees.len() = {})",
+                    callees.len()
+                ),
+            ));
+        };
+        if callee_fn != &callee.name
+            || callee_code_blake3 != &callee.raw_text_blake3
+            || callee_ssa_blake3 != &callee.ssa_blake3
+            || callee_contract_blake3 != &callee.contract_blake3
+        {
+            return Err(PccElfError::new(
+                "E_PCC_UNVERIFIED_RECEIPT",
+                format!(
+                    "linked PCC receipt `{fn_name}` call site `{site_id}` disagrees with callees[{callee_index}] (`{}`)",
+                    callee.name
+                ),
+            ));
+        }
+        referenced_callees.insert(*callee_index);
+    }
+
+    for (idx, callee) in callees.iter().enumerate() {
+        if !referenced_callees.contains(&idx) {
+            return Err(PccElfError::new(
+                "E_PCC_UNVERIFIED_RECEIPT",
+                format!(
+                    "linked PCC receipt `{fn_name}` callees[{idx}] (`{}`) is not referenced by any call_sites entry",
+                    callee.name
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Parse and authenticate a `noble-pcc` verification receipt JSON with optional strict
 /// independent-kernel (`nanoda_bin` + `leanchecker-paranoid`) and compiled-in tool/semantics
 /// pin provenance enforcement.
@@ -1215,7 +1373,7 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
 
             let range = match (receipt.vaddr_start, receipt.vaddr_end) {
                 (Some(vs), Some(ve)) => {
-                    if ve.saturating_sub(vs) != expected_bytes.len() as u64 {
+                    if ve.checked_sub(vs) != Some(expected_bytes.len() as u64) {
                         return Err(PccElfError::new(
                             "E_PCC_INVALID_VERIFIED_RANGE",
                             format!(
@@ -1240,25 +1398,49 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                         vaddr_end: ve,
                     }
                 }
-                _ => locate_unique_bytes_in_exec_segments(
+                (None, None) => locate_unique_bytes_in_exec_segments(
                     elf_bytes,
                     &loader_view.exec_segments,
                     &expected_bytes,
                 )?,
+                (Some(vs), None) => {
+                    return Err(PccElfError::new(
+                        "E_PCC_HALF_VADDR_PAIR",
+                        format!(
+                            "linked PCC receipt `{}` provides vaddr_start (0x{vs:x}) without vaddr_end",
+                            receipt.fn_name
+                        ),
+                    ));
+                }
+                (None, Some(ve)) => {
+                    return Err(PccElfError::new(
+                        "E_PCC_HALF_VADDR_PAIR",
+                        format!(
+                            "linked PCC receipt `{}` provides vaddr_end (0x{ve:x}) without vaddr_start",
+                            receipt.fn_name
+                        ),
+                    ));
+                }
             };
+
+            validate_linked_receipt_call_sites(
+                &receipt.fn_name,
+                &receipt.call_sites,
+                &receipt.callees,
+            )?;
 
             let mut callee_set: BTreeSet<String> = BTreeSet::new();
             for c in &receipt.callees {
                 callee_set.insert(c.ssa_blake3.clone());
             }
 
-            // R24 P1 #1 (mirroring `linkset.rs`): `static_step_bound` on `VerifyLinkedPccReceipt`
-            // bounds ONLY the caller's own instructions (NOT callee execution!). Emit it as
-            // unconditional whole-call `step_bound` ONLY when `receipt.inclusive_resource_verified
-            // && receipt.callees.is_empty()`; whenever `!receipt.callees.is_empty()`, emit
-            // `step_bound: None` and `caller_step_bound`.
+            // R24 P1 #1 + R25 P1-1 (mirroring `linkset.rs`): `static_step_bound` on
+            // `VerifyLinkedPccReceipt` bounds ONLY the caller's own instructions (NOT callee
+            // execution!). Emit it as unconditional whole-call `step_bound` ONLY when
+            // `receipt.inclusive_resource_verified && receipt.callees.is_empty() && receipt.call_sites.is_empty()`;
+            // otherwise emit `step_bound: None` and `caller_step_bound`.
             let (step_bound, caller_step_bound) = if receipt.inclusive_resource_verified {
-                if receipt.callees.is_empty() {
+                if receipt.callees.is_empty() && receipt.call_sites.is_empty() {
                     (receipt.static_step_bound, None)
                 } else {
                     (None, receipt.static_step_bound)
@@ -1372,7 +1554,8 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                     ),
                 ));
             }
-            if receipt.vaddr_end.saturating_sub(receipt.vaddr_start) != expected_bytes.len() as u64
+            if receipt.vaddr_end.checked_sub(receipt.vaddr_start)
+                != Some(expected_bytes.len() as u64)
             {
                 return Err(PccElfError::new(
                     "E_PCC_INVALID_VERIFIED_RANGE",
@@ -1899,7 +2082,8 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                     ),
                 ));
             }
-            if receipt.vaddr_end.saturating_sub(receipt.vaddr_start) != expected_bytes.len() as u64
+            if receipt.vaddr_end.checked_sub(receipt.vaddr_start)
+                != Some(expected_bytes.len() as u64)
             {
                 return Err(PccElfError::new(
                     "E_PCC_INVALID_VERIFIED_RANGE",
@@ -2369,6 +2553,85 @@ fn validate_coverage_report_invariants(
             ),
         ));
     }
+
+    // R25 P1-2: Reconcile `exec_segments`, `total_exec_bytes`, and `verified_functions` containment!
+    let mut seg_file_ranges: Vec<(u64, u64)> = Vec::with_capacity(report.exec_segments.len());
+    let mut seg_mem_ranges: Vec<(u64, u64)> = Vec::with_capacity(report.exec_segments.len());
+    let mut expected_total_exec = 0u64;
+    for (idx, seg) in report.exec_segments.iter().enumerate() {
+        let ExecSegmentRange {
+            p_vaddr,
+            p_offset: _,
+            p_filesz,
+            p_memsz,
+            p_flags,
+        } = *seg;
+        if p_filesz == 0 {
+            return Err(PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                format!("{label} exec_segments[{idx}] has forbidden zero p_filesz"),
+            ));
+        }
+        if p_filesz > p_memsz {
+            return Err(PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                format!(
+                    "{label} exec_segments[{idx}] has p_filesz ({p_filesz}) > p_memsz ({p_memsz})"
+                ),
+            ));
+        }
+        if (p_flags & PF_X) == 0 || (p_flags & PF_W) != 0 {
+            return Err(PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                format!(
+                    "{label} exec_segments[{idx}] has invalid p_flags (0x{p_flags:x}; expected PF_X without PF_W)"
+                ),
+            ));
+        }
+        let file_end = p_vaddr.checked_add(p_filesz).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                format!("{label} exec_segments[{idx}] p_vaddr + p_filesz overflow"),
+            )
+        })?;
+        let mem_end = p_vaddr.checked_add(p_memsz).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                format!("{label} exec_segments[{idx}] p_vaddr + p_memsz overflow"),
+            )
+        })?;
+        expected_total_exec = expected_total_exec.checked_add(p_filesz).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                format!("{label} exec_segments p_filesz sum overflow"),
+            )
+        })?;
+        seg_file_ranges.push((p_vaddr, file_end));
+        seg_mem_ranges.push((p_vaddr, mem_end));
+    }
+    seg_mem_ranges.sort_unstable_by_key(|&(start, end)| (start, end));
+    for win in seg_mem_ranges.windows(2) {
+        if win[0].1 > win[1].0 {
+            return Err(PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                format!(
+                    "{label} exec_segments contain overlapping virtual address ranges [0x{:x}, 0x{:x}) and [0x{:x}, 0x{:x})",
+                    win[0].0, win[0].1, win[1].0, win[1].1
+                ),
+            ));
+        }
+    }
+    if expected_total_exec != report.total_exec_bytes {
+        return Err(PccElfError::new(
+            "E_PCC_COVERAGE_TOTAL_EXEC_MISMATCH",
+            format!(
+                "{label} total_exec_bytes ({}) disagrees with exec_segments p_filesz sum ({expected_total_exec})",
+                report.total_exec_bytes
+            ),
+        ));
+    }
+    seg_file_ranges.sort_unstable_by_key(|&(start, end)| (start, end));
+
     let mut raw_ranges = Vec::with_capacity(report.verified_functions.len());
     for f in &report.verified_functions {
         if f.vaddr_start >= f.vaddr_end {
@@ -2376,6 +2639,20 @@ fn validate_coverage_report_invariants(
                 "E_PCC_INVALID_COVERAGE_REPORT",
                 format!(
                     "{label} verified_functions entry `{}` has empty/inverted range [0x{:x}, 0x{:x})",
+                    f.fn_name, f.vaddr_start, f.vaddr_end
+                ),
+            ));
+        }
+        let seg_pos = seg_file_ranges.partition_point(|&(start, _)| start <= f.vaddr_start);
+        let contained = seg_pos > 0 && {
+            let (seg_start, seg_file_end) = seg_file_ranges[seg_pos - 1];
+            f.vaddr_start >= seg_start && f.vaddr_end <= seg_file_end
+        };
+        if !contained {
+            return Err(PccElfError::new(
+                "E_PCC_VERIFIED_RANGE_OUTSIDE_EXEC_SEGMENT",
+                format!(
+                    "{label} verified_functions entry `{}` [0x{:x}, 0x{:x}) does not lie inside any file-backed exec_segments interval",
                     f.fn_name, f.vaddr_start, f.vaddr_end
                 ),
             ));
@@ -5104,6 +5381,7 @@ mod tests {
         let dom_hash = hash_pcc_text_bytes(&fn_bytes);
 
         let mk_linked = |callees: Vec<crate::pcc_linked::VerifiedLinkedCalleeInfo>,
+                         call_sites: Vec<crate::pcc_linked::VerifiedCallSiteInfo>,
                          inclusive_resource_verified: bool| VerifyLinkedPccReceipt {
             schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
             status: "verified".to_string(),
@@ -5125,7 +5403,7 @@ mod tests {
             vaddr_end: Some(0x1018),
             static_step_bound: Some(37),
             callees,
-            call_sites: Vec::new(),
+            call_sites,
             transitive_isa_required: Vec::new(),
             lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
             lean_ms: 10,
@@ -5159,10 +5437,19 @@ mod tests {
             selected_impl_text_blake3: None,
             isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
         };
+        let site0 = crate::pcc_linked::VerifiedCallSiteInfo {
+            site_id: "site_0".to_string(),
+            callee_index: 0,
+            callee_fn: callee.name.clone(),
+            callee_code_blake3: callee.raw_text_blake3.clone(),
+            callee_ssa_blake3: callee.ssa_blake3.clone(),
+            callee_contract_blake3: callee.contract_blake3.clone(),
+        };
         let caller_rec = extract_verified_record_from_receipt_json(
             &elf,
             &lv,
-            &serde_json::to_string(&mk_linked(vec![callee.clone()], true)).unwrap(),
+            &serde_json::to_string(&mk_linked(vec![callee.clone()], vec![site0.clone()], true))
+                .unwrap(),
         )
         .expect("linked caller with callees must ingest cleanly");
         assert_eq!(
@@ -5176,7 +5463,7 @@ mod tests {
         let leaf_linked_rec = extract_verified_record_from_receipt_json(
             &elf,
             &lv,
-            &serde_json::to_string(&mk_linked(Vec::new(), true)).unwrap(),
+            &serde_json::to_string(&mk_linked(Vec::new(), Vec::new(), true)).unwrap(),
         )
         .expect("zero-callee linked function must ingest cleanly");
         assert_eq!(leaf_linked_rec.step_bound, Some(37));
@@ -5186,7 +5473,7 @@ mod tests {
         let unverified_res_rec = extract_verified_record_from_receipt_json(
             &elf,
             &lv,
-            &serde_json::to_string(&mk_linked(vec![callee], false)).unwrap(),
+            &serde_json::to_string(&mk_linked(vec![callee], vec![site0], false)).unwrap(),
         )
         .expect("linked function without inclusive_resource_verified must ingest cleanly");
         assert_eq!(unverified_res_rec.step_bound, None);
@@ -5542,5 +5829,360 @@ mod tests {
                 .expect_err("whitespace-padded or uppercase digest must fail closed");
             assert_eq!(err.code, "E_PCC_PLACEHOLDER_DIGEST");
         }
+    }
+
+    #[test]
+    fn r25_p1_1_coverage_rejects_contradictory_empty_callees_with_nonempty_call_sites() {
+        let mut exec = vec![0x90u8; 96];
+        let fn_bytes = [0x48u8, 0x89, 0xf8, 0xc3, 0x90, 0x90, 0x90, 0x90];
+        exec[16..24].copy_from_slice(&fn_bytes);
+        let elf = make_standard_exec_elf(&exec);
+        let lv = parse_elf64_loader_view(&elf).expect("loader view");
+        let raw_hash = blake3::hash(&fn_bytes).to_hex().to_string();
+        let dom_hash = hash_pcc_text_bytes(&fn_bytes);
+
+        let callee0 = VerifiedLinkedCalleeInfo {
+            callee_idx: 0,
+            name: "fnv1a_hash_u8".to_string(),
+            depth: 1,
+            ssa_blake3: blake3::hash(b"r25_p1_1:c0:ssa").to_hex().to_string(),
+            raw_text_blake3: blake3::hash(b"r25_p1_1:c0:raw").to_hex().to_string(),
+            text_blake3: blake3::hash(b"r25_p1_1:c0:text").to_hex().to_string(),
+            target_offset: 8,
+            byte_len: 47,
+            arity: 2,
+            static_stack_bytes: 0,
+            contract_blake3: None,
+            contract_max_stack_bytes: None,
+            selected_impl_ssa_blake3: None,
+            selected_impl_text_blake3: None,
+            isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
+        };
+        let callee1 = VerifiedLinkedCalleeInfo {
+            callee_idx: 1,
+            name: "bytes_eq_avx512".to_string(),
+            depth: 1,
+            ssa_blake3: blake3::hash(b"r25_p1_1:c1:ssa").to_hex().to_string(),
+            raw_text_blake3: blake3::hash(b"r25_p1_1:c1:raw").to_hex().to_string(),
+            text_blake3: blake3::hash(b"r25_p1_1:c1:text").to_hex().to_string(),
+            target_offset: 64,
+            byte_len: 134,
+            arity: 3,
+            static_stack_bytes: 0,
+            contract_blake3: None,
+            contract_max_stack_bytes: None,
+            selected_impl_ssa_blake3: None,
+            selected_impl_text_blake3: None,
+            isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
+        };
+        let site0 = VerifiedCallSiteInfo {
+            site_id: "site_0".to_string(),
+            callee_index: 0,
+            callee_fn: callee0.name.clone(),
+            callee_code_blake3: callee0.raw_text_blake3.clone(),
+            callee_ssa_blake3: callee0.ssa_blake3.clone(),
+            callee_contract_blake3: None,
+        };
+
+        let mk_receipt = |callees: Vec<VerifiedLinkedCalleeInfo>,
+                          call_sites: Vec<VerifiedCallSiteInfo>| VerifyLinkedPccReceipt {
+            schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35-only".to_string(),
+            fn_name: "linked_caller".to_string(),
+            depth: 2,
+            ssa_blake3: blake3::hash(b"r25_p1_1:ssa").to_hex().to_string(),
+            stmt_blake3: blake3::hash(b"r25_p1_1:stmt").to_hex().to_string(),
+            semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
+            caller_len: 8,
+            linked_text_len: 8,
+            frame_bytes: 16,
+            static_stack_bound_bytes: 24,
+            linked_text_blake3: dom_hash.clone(),
+            raw_linked_text_blake3: raw_hash.clone(),
+            verified_linked_text_hex: bytes_to_hex(&fn_bytes),
+            vaddr_start: Some(0x1010),
+            vaddr_end: Some(0x1018),
+            static_step_bound: Some(37),
+            callees,
+            call_sites,
+            transitive_isa_required: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 10,
+            axioms: vec!["propext".to_string()],
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: None,
+            registered_in_store: false,
+            registered_lean_module: None,
+            store_index_blake3: None,
+        };
+
+        // 1. Contradictory `callees: []` with non-empty `call_sites` MUST fail closed!
+        let err_empty_callees = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_receipt(Vec::new(), vec![site0.clone()])).unwrap(),
+        )
+        .expect_err("empty callees with non-empty call_sites must fail closed");
+        assert_eq!(err_empty_callees.code, "E_PCC_UNVERIFIED_RECEIPT");
+
+        // 2. Contradictory non-empty `callees` with empty `call_sites` MUST fail closed!
+        let err_empty_sites = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_receipt(vec![callee0.clone()], Vec::new())).unwrap(),
+        )
+        .expect_err("non-empty callees with empty call_sites must fail closed");
+        assert_eq!(err_empty_sites.code, "E_PCC_UNVERIFIED_RECEIPT");
+
+        // 3. Non-sequential `site_1` ordinal MUST fail closed!
+        let mut bad_ordinal = site0.clone();
+        bad_ordinal.site_id = "site_1".to_string();
+        let err_ord = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_receipt(vec![callee0.clone()], vec![bad_ordinal])).unwrap(),
+        )
+        .expect_err("non-sequential site_id ordinal must fail closed");
+        assert_eq!(err_ord.code, "E_PCC_UNVERIFIED_RECEIPT");
+
+        // 4. Out-of-bounds `callee_index` MUST fail closed!
+        let mut bad_idx = site0.clone();
+        bad_idx.callee_index = 1;
+        let err_oob = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_receipt(vec![callee0.clone()], vec![bad_idx])).unwrap(),
+        )
+        .expect_err("out-of-bounds callee_index must fail closed");
+        assert_eq!(err_oob.code, "E_PCC_UNVERIFIED_RECEIPT");
+
+        // 5. Mismatched callee fn / code / SSA / contract hash MUST fail closed!
+        let mut bad_code = site0.clone();
+        bad_code.callee_code_blake3 = blake3::hash(b"wrong:code").to_hex().to_string();
+        let err_code = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_receipt(vec![callee0.clone()], vec![bad_code])).unwrap(),
+        )
+        .expect_err("mismatched callee_code_blake3 must fail closed");
+        assert_eq!(err_code.code, "E_PCC_UNVERIFIED_RECEIPT");
+
+        let mut bad_contract = site0.clone();
+        bad_contract.callee_contract_blake3 =
+            Some(blake3::hash(b"wrong:contract").to_hex().to_string());
+        let err_contract = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_receipt(vec![callee0.clone()], vec![bad_contract])).unwrap(),
+        )
+        .expect_err("mismatched callee_contract_blake3 must fail closed");
+        assert_eq!(err_contract.code, "E_PCC_UNVERIFIED_RECEIPT");
+
+        // 6. Unreferenced callee (callees=[c0, c1], call_sites=[site0 -> c0]) MUST fail closed!
+        let err_unreferenced = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_receipt(vec![callee0, callee1], vec![site0])).unwrap(),
+        )
+        .expect_err("unreferenced callee must fail closed");
+        assert_eq!(err_unreferenced.code, "E_PCC_UNVERIFIED_RECEIPT");
+    }
+
+    #[test]
+    fn r25_p1_2_coverage_gate_rejects_total_exec_mismatch_and_out_of_segment_verified_range() {
+        let exec = vec![0x90u8; 100];
+        let elf = make_standard_exec_elf(&exec);
+        let rec = VerifiedFunctionRecord {
+            fn_name: "slot0".to_string(),
+            vaddr_start: 0x1000,
+            vaddr_end: 0x1040, // 64 verified, 36 unverified
+            code_blake3: blake3::hash(&exec[0..64]).to_hex().to_string(),
+            ssa_blake3: blake3::hash(b"r25_p1_2:ssa").to_hex().to_string(),
+            contract_hash: blake3::hash(b"r25_p1_2:contract").to_hex().to_string(),
+            stack_bound: Some(16),
+            step_bound: None,
+            caller_step_bound: None,
+            bounded_step_bound: None,
+            proof_scope: None,
+            callee_hashes: Vec::new(),
+            independent_kernel_verified: true,
+        };
+        let baseline = compute_coverage_report(&elf, vec![rec]).expect("baseline");
+        assert_eq!(baseline.total_exec_bytes, 100);
+        assert_eq!(baseline.verified_exec_bytes, 64);
+        assert_eq!(baseline.unverified_text_bytes, 36);
+
+        // (a) Disk report where `exec_segments` sum (164) > `total_exec_bytes` (100) MUST fail closed
+        //     with `E_PCC_COVERAGE_TOTAL_EXEC_MISMATCH`!
+        let mut forged_total = baseline.clone();
+        forged_total.exec_segments.push(ExecSegmentRange {
+            p_vaddr: 0x2000,
+            p_offset: 0x2000,
+            p_filesz: 64,
+            p_memsz: 64,
+            p_flags: 4 | PF_X,
+        });
+        let err_total = check_coverage_gate(&forged_total, &baseline)
+            .expect_err("exec_segments sum != total_exec_bytes must fail closed");
+        assert_eq!(err_total.error.code, "E_PCC_COVERAGE_TOTAL_EXEC_MISMATCH");
+
+        // Also check when `total_exec_bytes` is deflated relative to a single segment's `p_filesz`
+        // (with `unverified_text_bytes` correspondingly deflated to cheat the monotonicity gate!).
+        let mut deflated_total = baseline.clone();
+        deflated_total.total_exec_bytes = 80;
+        deflated_total.unverified_text_bytes = 16;
+        let err_deflated = check_coverage_gate(&deflated_total, &baseline)
+            .expect_err("deflated total_exec_bytes must fail closed");
+        assert_eq!(err_deflated.error.code, "E_PCC_COVERAGE_TOTAL_EXEC_MISMATCH");
+
+        // (b) Disk report where a `verified_functions` interval lies outside `exec_segments`
+        //     (both completely outside AND extending past `p_filesz` into BSS `p_memsz`) MUST fail
+        //     closed with `E_PCC_VERIFIED_RANGE_OUTSIDE_EXEC_SEGMENT`!
+        let mut outside_seg = baseline.clone();
+        outside_seg.verified_functions[0].vaddr_start = 0x9000;
+        outside_seg.verified_functions[0].vaddr_end = 0x9040;
+        outside_seg.merged_verified_ranges = vec![VaddrRange {
+            vaddr_start: 0x9000,
+            vaddr_end: 0x9040,
+        }];
+        let err_outside = check_coverage_gate(&outside_seg, &baseline)
+            .expect_err("verified range outside exec_segments must fail closed");
+        assert_eq!(
+            err_outside.error.code,
+            "E_PCC_VERIFIED_RANGE_OUTSIDE_EXEC_SEGMENT"
+        );
+
+        let mut into_bss = baseline.clone();
+        into_bss.exec_segments[0].p_memsz = 256; // file-backed ends at 0x1064, mem ends at 0x1100
+        into_bss.verified_functions[0].vaddr_start = 0x1040;
+        into_bss.verified_functions[0].vaddr_end = 0x1080; // crosses past 0x1064 into BSS!
+        into_bss.merged_verified_ranges = vec![VaddrRange {
+            vaddr_start: 0x1040,
+            vaddr_end: 0x1080,
+        }];
+        let err_bss = check_coverage_gate(&into_bss, &baseline)
+            .expect_err("verified range spilling into non-file-backed BSS must fail closed");
+        assert_eq!(
+            err_bss.error.code,
+            "E_PCC_VERIFIED_RANGE_OUTSIDE_EXEC_SEGMENT"
+        );
+
+        // (c) Overlapping `exec_segments` MUST fail closed with `E_PCC_INVALID_COVERAGE_REPORT`!
+        let mut overlapping_segs = baseline.clone();
+        overlapping_segs.exec_segments.push(ExecSegmentRange {
+            p_vaddr: 0x1030,
+            p_offset: 0x2000,
+            p_filesz: 32,
+            p_memsz: 32,
+            p_flags: 4 | PF_X,
+        });
+        overlapping_segs.total_exec_bytes = 132;
+        overlapping_segs.unverified_text_bytes = 68;
+        let err_overlap = check_coverage_gate(&overlapping_segs, &baseline)
+            .expect_err("overlapping exec_segments must fail closed");
+        assert_eq!(err_overlap.error.code, "E_PCC_INVALID_COVERAGE_REPORT");
+    }
+
+    #[test]
+    fn r25_p1_3_ambiguity_detection_and_half_vaddr_pair_rejection() {
+        // (a) Repeated pattern inside PF_X returns `E_PCC_AMBIGUOUS_RECEIPT_VADDR` immediately
+        //     in O(1) memory without accumulating matches.
+        let pattern = [0x48u8, 0x89, 0xf8, 0xc3];
+        let mut repeated_exec = vec![0x90u8; 4096];
+        for chunk_off in (0..4096).step_by(16) {
+            repeated_exec[chunk_off..chunk_off + 4].copy_from_slice(&pattern);
+        }
+        let elf_rep = make_standard_exec_elf(&repeated_exec);
+        let lv_rep = parse_elf64_loader_view(&elf_rep).expect("loader view");
+        let err_ambig =
+            locate_unique_bytes_in_exec_segments(&elf_rep, &lv_rep.exec_segments, &pattern)
+                .expect_err("repeated pattern must fail closed with E_PCC_AMBIGUOUS_RECEIPT_VADDR");
+        assert_eq!(err_ambig.code, "E_PCC_AMBIGUOUS_RECEIPT_VADDR");
+        assert!(
+            err_ambig.message.contains("0x1000") && err_ambig.message.contains("0x1010"),
+            "ambiguity error should report first two matches immediately: {}",
+            err_ambig.message
+        );
+
+        // (b) Half-present vaddr pairs `(Some(_), None)` and `(None, Some(_))` MUST fail closed
+        //     with `E_PCC_HALF_VADDR_PAIR` instead of silently falling back to byte search!
+        let mut unique_exec = vec![0x90u8; 96];
+        let fn_bytes = [0x48u8, 0x89, 0xf8, 0x48, 0x01, 0xf0, 0xc3, 0x90];
+        unique_exec[16..24].copy_from_slice(&fn_bytes);
+        let elf = make_standard_exec_elf(&unique_exec);
+        let lv = parse_elf64_loader_view(&elf).expect("loader view");
+        let raw_hash = blake3::hash(&fn_bytes).to_hex().to_string();
+        let dom_hash = hash_pcc_text_bytes(&fn_bytes);
+
+        let mk_vaddr_receipt = |vaddr_start: Option<u64>, vaddr_end: Option<u64>| {
+            VerifyLinkedPccReceipt {
+                schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
+                status: "verified".to_string(),
+                verified: true,
+                trust_model: "lean4.35-only".to_string(),
+                fn_name: "half_vaddr_fn".to_string(),
+                depth: 1,
+                ssa_blake3: blake3::hash(b"r25_p1_3:ssa").to_hex().to_string(),
+                stmt_blake3: blake3::hash(b"r25_p1_3:stmt").to_hex().to_string(),
+                semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
+                caller_len: 8,
+                linked_text_len: 8,
+                frame_bytes: 0,
+                static_stack_bound_bytes: 0,
+                linked_text_blake3: dom_hash.clone(),
+                raw_linked_text_blake3: raw_hash.clone(),
+                verified_linked_text_hex: bytes_to_hex(&fn_bytes),
+                vaddr_start,
+                vaddr_end,
+                static_step_bound: Some(5),
+                callees: Vec::new(),
+                call_sites: Vec::new(),
+                transitive_isa_required: Vec::new(),
+                lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+                lean_ms: 10,
+                axioms: vec!["propext".to_string()],
+                inclusive_resource_verified: true,
+                entry_pre_nonvacuous_verified: true,
+                base_olean_pins: std::collections::BTreeMap::new(),
+                authenticated_base_olean_pins: None,
+                independent_kernel_recheck: None,
+                registered_in_store: false,
+                registered_lean_module: None,
+                store_index_blake3: None,
+            }
+        };
+
+        // Sanity: `(None, None)` succeeds via unique byte search.
+        let rec_none = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_vaddr_receipt(None, None)).unwrap(),
+        )
+        .expect("(None, None) with unique bytes should resolve via byte search");
+        assert_eq!(rec_none.vaddr_start, 0x1010);
+        assert_eq!(rec_none.vaddr_end, 0x1018);
+
+        // `(Some(0x1000), None)` MUST fail closed with `E_PCC_HALF_VADDR_PAIR`!
+        let err_start_only = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_vaddr_receipt(Some(0x1000), None)).unwrap(),
+        )
+        .expect_err("(Some(0x1000), None) must fail closed");
+        assert_eq!(err_start_only.code, "E_PCC_HALF_VADDR_PAIR");
+
+        // `(None, Some(0x1020))` MUST fail closed with `E_PCC_HALF_VADDR_PAIR`!
+        let err_end_only = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_vaddr_receipt(None, Some(0x1020))).unwrap(),
+        )
+        .expect_err("(None, Some(0x1020)) must fail closed");
+        assert_eq!(err_end_only.code, "E_PCC_HALF_VADDR_PAIR");
     }
 }
