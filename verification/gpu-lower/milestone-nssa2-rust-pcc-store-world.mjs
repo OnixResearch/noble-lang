@@ -34,7 +34,7 @@ const LEAN_BIN =
 const OLEAN_DIR = process.env.NOBLE_FIX5_OLEAN_DIR || '/tmp/fix5-olean-storeworld';
 const PERMITTED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 const PINNED_STORE_WORLD_SEMANTICS_BLAKE3 =
-  '33d46405f34be1c0a5cfb7a56afeb7d3ecc870ae6e4c19d4bf7cf6032ab6cda6';
+  '24827ea408f5ba769b780c873ea66c54874a6f9c3158618f980aa60298d00a20';
 
 function resolveBin(name) {
   const candidates = [];
