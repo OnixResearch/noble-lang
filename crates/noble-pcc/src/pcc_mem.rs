@@ -24,9 +24,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,7 +37,8 @@ use serde::{Deserialize, Serialize};
 use noble_ssa::ir::blake3_domain;
 use crate::pcc_elf::{
     apply_scrubbed_lean_env, apply_scrubbed_lean_env_with_paths, build_mem_tcb_disclosure,
-    compute_proof_cache_key, emit_lean_byte_list, ensure_authenticated_oleans,
+    compute_proof_cache_key, create_exclusive_private_sandbox_dir,
+    create_unique_private_sandbox_root, emit_lean_byte_list, ensure_authenticated_oleans,
     extract_elf_symbol_text, generate_audit_nonce_hex, hash_pcc_ssa_source, normalize_hash_64_hex,
     resolve_and_verify_independent_kernel_tools, resolve_and_verify_lean_toolchain,
     validate_carrier_fn_name, validate_carrier_hex_bytes, validate_carrier_ssa_ident,
@@ -167,6 +169,7 @@ const SHT_NOTE: u32 = 7;
 const SHN_LORESERVE: u16 = 0xff00;
 const SHN_XINDEX: u16 = 0xffff;
 
+#[cfg(test)]
 static MEM_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 // ============================================================================
@@ -2175,7 +2178,7 @@ fn run_nanoda_on_export_file(
             format!("failed writing nanoda config `{}`: {e}", config_path.display()),
         )
     })?;
-    set_mode(&config_path, 0o400);
+    set_mode_checked(&config_path, 0o400)?;
 
     let mut cmd = Command::new(nanoda_bin);
     cmd.arg(&config_path);
@@ -2190,7 +2193,7 @@ fn run_nanoda_on_export_file(
 
     let out = run_command_with_timeout(cmd, timeout_ms, "nanoda_bin")?;
     let nanoda_ms = out.elapsed_ms;
-    set_mode(&config_path, 0o600);
+    set_mode_checked(&config_path, 0o600)?;
 
     let combined = format!("{}\n{}", out.stdout, out.stderr);
     if !out.success || out.exit_code != Some(0) {
@@ -2252,12 +2255,27 @@ pub fn run_verify_nanoda_export(
 }
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) {
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+fn set_mode_checked(path: &Path, mode: u32) -> Result<(), PccElfError> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!(
+                "failed setting permissions 0o{mode:o} on `{}`: {e}",
+                path.display()
+            ),
+        )
+    })
 }
 
 #[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) {}
+fn set_mode_checked(_path: &Path, _mode: u32) -> Result<(), PccElfError> {
+    Ok(())
+}
+
+#[cfg(test)]
+fn set_mode(path: &Path, mode: u32) {
+    set_mode_checked(path, mode).expect("test set_mode_checked");
+}
 
 struct SubprocessOutput {
     exit_code: Option<i32>,
@@ -2370,29 +2388,31 @@ struct LeanSandbox {
 
 impl LeanSandbox {
     fn create(tag: &str) -> Result<Self, PccElfError> {
-        let pid = std::process::id();
-        let seq = MEM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("noble_pcc_mem_{tag}_{pid}_{seq}"));
+        let root = create_unique_private_sandbox_root(
+            &std::env::temp_dir(),
+            &format!("noble_pcc_mem_{tag}"),
+        )?;
         let cwd = root.join("cwd");
         let home = root.join("home");
         let tmp = root.join("tmp");
         let out_olean = root.join("out_olean");
         let staged_base = root.join("staged_base");
-        for dir in [&root, &cwd, &home, &tmp, &out_olean, &staged_base] {
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            builder.mode(0o700);
-            builder.create(dir).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_TEMP_IO",
-                    format!("failed creating isolated sandbox dir {}: {e}", dir.display()),
-                )
-            })?;
-            set_mode(dir, 0o700);
+        let init_res: Result<(), PccElfError> = (|| {
+            for dir in [&cwd, &home, &tmp, &out_olean, &staged_base] {
+                create_exclusive_private_sandbox_dir(dir)?;
+            }
+            set_mode_checked(&cwd, 0o500)?;
+            set_mode_checked(&home, 0o500)?;
+            set_mode_checked(&tmp, 0o700)?;
+            Ok(())
+        })();
+        if let Err(err) = init_res {
+            for dir in [&cwd, &home, &out_olean, &staged_base, &root] {
+                let _ = set_mode_checked(dir, 0o700);
+            }
+            let _ = fs::remove_dir_all(&root);
+            return Err(err);
         }
-        set_mode(&cwd, 0o500);
-        set_mode(&home, 0o500);
-        set_mode(&tmp, 0o700);
         Ok(Self {
             root,
             cwd,
@@ -2410,11 +2430,15 @@ impl LeanSandbox {
 
 impl Drop for LeanSandbox {
     fn drop(&mut self) {
-        set_mode(&self.cwd, 0o700);
-        set_mode(&self.home, 0o700);
-        set_mode(&self.out_olean, 0o700);
-        set_mode(&self.staged_base, 0o700);
-        set_mode(&self.root, 0o700);
+        for dir in [
+            &self.cwd,
+            &self.home,
+            &self.out_olean,
+            &self.staged_base,
+            &self.root,
+        ] {
+            let _ = set_mode_checked(dir, 0o700);
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -2653,6 +2677,72 @@ struct LeanMemCheckRequest<'a> {
     trust: &'a LeanTrustOptions,
 }
 
+/// Enforces pre-elaboration memory semantics source-closure pinning BEFORE spawning Lean.
+/// - If `--expected-source-closure` is supplied, requires exact match (`E_PCC_SOURCE_CLOSURE_MISMATCH`).
+/// - For `ProofMode::RespIndexAvx512`, enforces `PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3`
+///   pre-elaboration (`E_PCC_SEMANTICS_PIN_MISMATCH`) unless `--allow-unpinned-semantics` is passed.
+/// - For `Unbounded` / `Avx2Unbounded` / `Avx512Unbounded`, enforces the respective compiled-in
+///   `ANCHORED_*_SOURCE_CLOSURE` (`E_PCC_SOURCE_CLOSURE_MISMATCH`) unless `--allow-unpinned-lean`
+///   or `--allow-unpinned-semantics` is passed.
+fn enforce_mem_source_closure_pin(
+    proof_mode: ProofMode,
+    semantics_blake3: &str,
+    trust: &LeanTrustOptions,
+) -> Result<bool, PccElfError> {
+    if let Some(explicit) = &trust.expected_source_closure {
+        let exp = normalize_hash_64_hex(explicit, "--expected-source-closure")?;
+        if semantics_blake3 != exp {
+            return Err(PccElfError::new(
+                "E_PCC_SOURCE_CLOSURE_MISMATCH",
+                format!(
+                    "Lean memory semantics source closure {} != anchored expected {}",
+                    semantics_blake3, exp
+                ),
+            ));
+        }
+        return Ok(true);
+    }
+
+    if proof_mode == ProofMode::RespIndexAvx512 {
+        if !trust.allow_unpinned_semantics {
+            if semantics_blake3 != PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3 {
+                return Err(PccElfError::new(
+                    "E_PCC_SEMANTICS_PIN_MISMATCH",
+                    format!(
+                        "Lean RESP AVX-512 semantics source closure {} != compiled-in pin {} (pass --allow-unpinned-semantics for downgraded unpinned-dev diagnostics)",
+                        semantics_blake3, PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3
+                    ),
+                ));
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    if !trust.allow_unpinned_lean && !trust.allow_unpinned_semantics {
+        let expected_closure = match proof_mode {
+            ProofMode::Unbounded => ANCHORED_SOURCE_CLOSURE,
+            ProofMode::Avx2Unbounded => ANCHORED_AVX2_SOURCE_CLOSURE,
+            ProofMode::Avx512Unbounded => ANCHORED_AVX512_SOURCE_CLOSURE,
+            ProofMode::RespIndexAvx512 | ProofMode::Bounded => None,
+        };
+        if let Some(exp) = expected_closure {
+            if semantics_blake3 != exp {
+                return Err(PccElfError::new(
+                    "E_PCC_SOURCE_CLOSURE_MISMATCH",
+                    format!(
+                        "Lean memory semantics source closure {} != anchored expected {}",
+                        semantics_blake3, exp
+                    ),
+                ));
+            }
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
 fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResult, PccElfError> {
     let LeanMemCheckRequest {
         lean_source,
@@ -2688,34 +2778,11 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
     };
 
     // 2. Read every `.lean` module in the closure ONCE into memory, compute `semantics_blake3`
-    //    strictly from those in-memory bytes (R14 P1 #1 zero-TOCTOU), and enforce anchor.
+    //    strictly from those in-memory bytes (R14 P1 #1 zero-TOCTOU), and enforce anchor
+    //    BEFORE elaboration (including RespIndexAvx512!).
     let (module_sources, semantics_blake3) = read_mem_semantics_snapshot(proof_dir, proof_mode)?;
-    let expected_closure: Option<String> = if let Some(explicit) = &trust.expected_source_closure {
-        Some(normalize_hash_64_hex(explicit, "--expected-source-closure")?)
-    } else if !trust.allow_unpinned_lean {
-        match proof_mode {
-            ProofMode::Unbounded => ANCHORED_SOURCE_CLOSURE.map(ToString::to_string),
-            ProofMode::Avx2Unbounded => ANCHORED_AVX2_SOURCE_CLOSURE.map(ToString::to_string),
-            ProofMode::Avx512Unbounded => ANCHORED_AVX512_SOURCE_CLOSURE.map(ToString::to_string),
-            ProofMode::RespIndexAvx512 | ProofMode::Bounded => None,
-        }
-    } else {
-        None
-    };
-    let source_closure_anchored = if let Some(exp) = expected_closure {
-        if semantics_blake3 != exp {
-            return Err(PccElfError::new(
-                "E_PCC_SOURCE_CLOSURE_MISMATCH",
-                format!(
-                    "Lean memory semantics source closure {} != anchored expected {}",
-                    semantics_blake3, exp
-                ),
-            ));
-        }
-        true
-    } else {
-        false
-    };
+    let source_closure_anchored =
+        enforce_mem_source_closure_pin(proof_mode, &semantics_blake3, trust)?;
 
     let lean_version = query_lean_version(&verified_lean_bin)?;
     let closure_mods = mem_closure_modules(proof_mode);
@@ -2806,7 +2873,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
                     format!("failed writing VerifyMemThm.lean: {e}"),
                 )
             })?;
-            set_mode(&thm_lean, 0o400);
+            set_mode_checked(&thm_lean, 0o400)?;
 
             // Step 1: Compile consumer theorem module to temp `.olean` inside ephemeral `0700` dir
             let mut compile_cmd = Command::new(&verified_lean_bin);
@@ -2825,7 +2892,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
                 &lean_search_paths,
             );
             let compile_out = run_command_with_timeout(compile_cmd, timeout_ms, "lean -o VerifyMemThm.olean")?;
-            set_mode(&thm_lean, 0o600);
+            set_mode_checked(&thm_lean, 0o600)?;
             let compile_combined = format!("{}\n{}", compile_out.stdout, compile_out.stderr);
             if !compile_out.success || compile_out.exit_code != Some(0) {
                 return Err(PccElfError::new(
@@ -2845,7 +2912,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
                     format!("failed writing VerifyMemAudit.lean: {e}"),
                 )
             })?;
-            set_mode(&audit_lean, 0o400);
+            set_mode_checked(&audit_lean, 0o400)?;
             let mut audit_cmd = Command::new(&verified_lean_bin);
             audit_cmd.arg(&audit_lean);
             apply_scrubbed_lean_env_with_paths(
@@ -2857,7 +2924,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
                 &lean_search_paths,
             );
             let audit_out = run_command_with_timeout(audit_cmd, timeout_ms, "lean VerifyMemAudit.lean")?;
-            set_mode(&audit_lean, 0o600);
+            set_mode_checked(&audit_lean, 0o600)?;
             let audit_combined = if audit_out.stderr.is_empty() {
                 audit_out.stdout.clone()
             } else if audit_out.stdout.is_empty() {
@@ -2946,7 +3013,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
                     format!("failed writing exported NDJSON `{}`: {e}", export_path.display()),
                 )
             })?;
-            set_mode(&export_path, 0o400);
+            set_mode_checked(&export_path, 0o400)?;
 
             // Step 5: Audit exported NDJSON closure in pure safe Rust
             let closure = inspect_lean_export_ndjson(&export_path, PCC_MEM_THEOREM_NAME)?;
@@ -2959,7 +3026,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
                 &sandbox,
                 ind_timeout,
             )?;
-            set_mode(&export_path, 0o600);
+            set_mode_checked(&export_path, 0o600)?;
 
             let report = IndependentKernelRecheckReport {
                 nanoda_passed: true,
@@ -2987,7 +3054,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
                     format!("failed writing temporary Lean verification module: {e}"),
                 )
             })?;
-            set_mode(&tmp_lean, 0o400);
+            set_mode_checked(&tmp_lean, 0o400)?;
 
             let mut cmd = Command::new(&verified_lean_bin);
             cmd.arg(&tmp_lean);
@@ -3002,7 +3069,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
 
             let out = run_command_with_timeout(cmd, timeout_ms, "lean")?;
             let lean_ms = out.elapsed_ms;
-            set_mode(&tmp_lean, 0o600);
+            set_mode_checked(&tmp_lean, 0o600)?;
 
             let combined = if out.stderr.is_empty() {
                 out.stdout.clone()
@@ -4826,5 +4893,83 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
             "unpinned-dev",
             "R14 P1 #1: --allow-unpinned-base-cache MUST downgrade to unpinned-dev"
         );
+    }
+
+    #[test]
+    fn r15_resp_index_avx512_enforces_pre_elaboration_source_pin() {
+        let default_trust = LeanTrustOptions::default();
+
+        // 1. Exact compiled-in RESP AVX-512 pin passes pre-elaboration and marks source_closure_anchored = true.
+        assert!(
+            enforce_mem_source_closure_pin(
+                ProofMode::RespIndexAvx512,
+                PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3,
+                &default_trust,
+            )
+            .expect("matching RESP AVX-512 pin must pass pre-elaboration")
+        );
+
+        // 2. Mismatched source closure MUST fail closed BEFORE elaboration with E_PCC_SEMANTICS_PIN_MISMATCH.
+        let tampered = "ee".repeat(32);
+        let err_default = enforce_mem_source_closure_pin(
+            ProofMode::RespIndexAvx512,
+            &tampered,
+            &default_trust,
+        )
+        .expect_err("tampered RESP AVX-512 source closure must fail closed pre-elaboration");
+        assert_eq!(err_default.code, "E_PCC_SEMANTICS_PIN_MISMATCH");
+
+        // Even with `--allow-unpinned-lean`, RESP source pin stays enforced unless `--allow-unpinned-semantics` is passed!
+        let unpinned_lean_only = LeanTrustOptions {
+            allow_unpinned_lean: true,
+            ..LeanTrustOptions::default()
+        };
+        let err_unpinned_lean = enforce_mem_source_closure_pin(
+            ProofMode::RespIndexAvx512,
+            &tampered,
+            &unpinned_lean_only,
+        )
+        .expect_err("RESP AVX-512 source pin must stay enforced without --allow-unpinned-semantics");
+        assert_eq!(err_unpinned_lean.code, "E_PCC_SEMANTICS_PIN_MISMATCH");
+
+        // 3. Explicit `--allow-unpinned-semantics` permits diagnostic elaboration (anchored = false),
+        //    and `compute_mem_trust_model` downgrades to `"unpinned-dev"`.
+        let allow_unpinned_sem = LeanTrustOptions {
+            allow_unpinned_semantics: true,
+            ..LeanTrustOptions::default()
+        };
+        assert!(
+            !enforce_mem_source_closure_pin(
+                ProofMode::RespIndexAvx512,
+                &tampered,
+                &allow_unpinned_sem,
+            )
+            .expect("--allow-unpinned-semantics permits diagnostic override")
+        );
+
+        // 4. Explicit `--expected-source-closure` matching tampered digest succeeds; mismatching fails closed.
+        let explicit_match = LeanTrustOptions {
+            expected_source_closure: Some(tampered.clone()),
+            ..LeanTrustOptions::default()
+        };
+        assert!(
+            enforce_mem_source_closure_pin(
+                ProofMode::RespIndexAvx512,
+                &tampered,
+                &explicit_match,
+            )
+            .expect("matching explicit --expected-source-closure must pass")
+        );
+        let explicit_mismatch = LeanTrustOptions {
+            expected_source_closure: Some("dd".repeat(32)),
+            ..LeanTrustOptions::default()
+        };
+        let err_explicit = enforce_mem_source_closure_pin(
+            ProofMode::RespIndexAvx512,
+            &tampered,
+            &explicit_mismatch,
+        )
+        .expect_err("mismatched explicit --expected-source-closure must fail closed");
+        assert_eq!(err_explicit.code, "E_PCC_SOURCE_CLOSURE_MISMATCH");
     }
 }

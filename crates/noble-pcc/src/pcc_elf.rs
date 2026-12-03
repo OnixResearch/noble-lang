@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,13 @@ pub const PCC_AUDIT_NONCE_PREFIX: &str = "NOBLE_PCC_AUDIT_OK:";
 pub const PCC_OLEAN_MANIFEST_SCHEMA: &str = "noble-pcc-olean-manifest/v1";
 pub const PCC_TCB_DISCLOSURE_SCHEMA: &str = "noble-pcc-tcb-disclosure/v1";
 pub const PCC_ASSURANCE_TIER: &str = "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)";
+pub const PCC_ASSURANCE_TIER_UNPINNED_DIAG: &str = "Diagnostic (unpinned-dev: unauthenticated base .oleans or unpinned Lean/semantics — NOT production-admissible)";
+/// Compiled-in BLAKE3 anchor for the scalar semantics source closure
+/// (`NobleSsaSem.lean` + `X86_64Sem.lean` under `PCC_SEMANTICS_DOMAIN`).
+/// Enforced pre-elaboration (`E_PCC_SEMANTICS_PIN_MISMATCH`) unless `--expected-source-closure`
+/// or `--allow-unpinned-semantics` is explicitly passed.
+pub const PINNED_SCALAR_SEMANTICS_BLAKE3: &str =
+    "49a1f43f87d269f15baa535b14176276a23bb555fcb12023a7c9e079107daf9a";
 pub const DEFAULT_LEAN_BIN: &str =
     "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean";
 /// Immutable read-only Nix store prefix anchoring the pinned Lean 4.35.0 release toolchain closure.
@@ -245,6 +252,8 @@ pub struct VerifyElfPccReceipt {
     pub lean_version: String,
     pub lean_ms: u64,
     pub axioms: Vec<String>,
+    #[serde(default)]
+    pub base_oleans_authenticated: bool,
     pub trust_model: String,
 }
 
@@ -3081,12 +3090,22 @@ fn minimal_lean_env_path(lean_bin: &Path) -> String {
 }
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) {
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+fn set_mode_checked(path: &Path, mode: u32) -> Result<(), PccElfError> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!(
+                "failed setting permissions 0o{mode:o} on `{}`: {e}",
+                path.display()
+            ),
+        )
+    })
 }
 
 #[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) {}
+fn set_mode_checked(_path: &Path, _mode: u32) -> Result<(), PccElfError> {
+    Ok(())
+}
 
 struct SubprocessOutput {
     exit_code: Option<i32>,
@@ -3251,9 +3270,8 @@ pub fn apply_scrubbed_lean_env(
 
 impl LeanSandbox {
     fn create(tag: &str) -> Result<Self, PccElfError> {
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("noble_pcc_{tag}_{pid}_{seq}"));
+        let root =
+            create_unique_private_sandbox_root(&std::env::temp_dir(), &format!("noble_pcc_{tag}"))?;
         let cwd = root.join("cwd");
         let home = root.join("home");
         let tmp = root.join("tmp");
@@ -3261,21 +3279,38 @@ impl LeanSandbox {
         let build_stage = root.join("build_stage");
         let staged_base = root.join("staged_base");
         let out_olean = root.join("out_olean");
-        create_private_dir_0700(&root)?;
-        for dir in [
-            &cwd,
-            &home,
-            &tmp,
-            &src_snapshot,
-            &build_stage,
-            &staged_base,
-            &out_olean,
-        ] {
-            create_private_dir_0700(dir)?;
+        let init_res: Result<(), PccElfError> = (|| {
+            for dir in [
+                &cwd,
+                &home,
+                &tmp,
+                &src_snapshot,
+                &build_stage,
+                &staged_base,
+                &out_olean,
+            ] {
+                create_exclusive_private_sandbox_dir(dir)?;
+            }
+            set_mode_checked(&cwd, 0o500)?;
+            set_mode_checked(&home, 0o500)?;
+            set_mode_checked(&tmp, 0o700)?;
+            Ok(())
+        })();
+        if let Err(err) = init_res {
+            for dir in [
+                &cwd,
+                &home,
+                &src_snapshot,
+                &build_stage,
+                &staged_base,
+                &out_olean,
+                &root,
+            ] {
+                let _ = set_mode_checked(dir, 0o700);
+            }
+            let _ = fs::remove_dir_all(&root);
+            return Err(err);
         }
-        set_mode(&cwd, 0o500);
-        set_mode(&home, 0o500);
-        set_mode(&tmp, 0o700);
         Ok(Self {
             root,
             cwd,
@@ -3304,7 +3339,7 @@ impl Drop for LeanSandbox {
             &self.out_olean,
             &self.root,
         ] {
-            set_mode(dir, 0o700);
+            let _ = set_mode_checked(dir, 0o700);
         }
         let _ = fs::remove_dir_all(&self.root);
     }
@@ -4000,7 +4035,7 @@ impl AuthenticatedOleanDir {
         ordered_modules: &[&str],
         staged_base_dir: &Path,
     ) -> Result<(), PccElfError> {
-        set_mode(staged_base_dir, 0o700);
+        set_mode_checked(staged_base_dir, 0o700)?;
         for &mod_name in ordered_modules {
             let verified = self.verified_oleans.get(mod_name).ok_or_else(|| {
                 PccElfError::new(
@@ -4015,9 +4050,9 @@ impl AuthenticatedOleanDir {
                     format!("failed staging verified `{mod_name}.olean`: {e}"),
                 )
             })?;
-            set_mode(&staged_path, 0o400);
+            set_mode_checked(&staged_path, 0o400)?;
         }
-        set_mode(staged_base_dir, 0o500);
+        set_mode_checked(staged_base_dir, 0o500)?;
         Ok(())
     }
 }
@@ -4025,7 +4060,7 @@ impl AuthenticatedOleanDir {
 impl Drop for AuthenticatedOleanDir {
     fn drop(&mut self) {
         if let Some(dir) = &self.ephemeral_cleanup {
-            set_mode(dir, 0o700);
+            let _ = set_mode_checked(dir, 0o700);
             let _ = fs::remove_dir_all(dir);
         }
     }
@@ -4086,19 +4121,105 @@ pub fn generate_audit_nonce_hex() -> Result<String, PccElfError> {
     Ok(hex)
 }
 
-fn create_private_dir_0700(dir: &Path) -> Result<(), PccElfError> {
+/// Exclusively creates a brand-new private `0o700` sandbox directory using `DirBuilder::create`
+/// (NEVER `create_dir_all`, NEVER ignores `AlreadyExists`!).
+///
+/// Fails closed if `dir` already exists (directory, file, or symlink) or if `0o700` permissions
+/// cannot be enforced via `set_mode_checked`.
+pub(crate) fn create_exclusive_private_sandbox_dir(dir: &Path) -> Result<(), PccElfError> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!(
+                    "refusing pre-existing path/symlink while exclusively creating private 0700 sandbox dir {}: {e}",
+                    dir.display()
+                ),
+            )
+        } else {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!(
+                    "failed exclusively creating private 0700 sandbox dir {}: {e}",
+                    dir.display()
+                ),
+            )
+        }
+    })?;
+    if let Err(err) = set_mode_checked(dir, 0o700) {
+        let _ = fs::remove_dir(dir);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Creates a brand-new exclusive private `0o700` sandbox root under `parent` using a unique
+/// `PID + nanos + atomic seq` nonce. Retries ONLY by generating a fresh unique name on collision;
+/// NEVER reuses an existing directory or symlink.
+pub(crate) fn create_unique_private_sandbox_root(
+    parent: &Path,
+    prefix: &str,
+) -> Result<PathBuf, PccElfError> {
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!("{prefix}_{pid}_{nanos}_{seq}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(&candidate) {
+            Ok(()) => {
+                if let Err(err) = set_mode_checked(&candidate, 0o700) {
+                    let _ = fs::remove_dir(&candidate);
+                    return Err(err);
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!(
+                        "failed exclusively creating private 0700 sandbox root {}: {e}",
+                        candidate.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Err(PccElfError::new(
+        "E_PCC_TEMP_IO",
+        format!(
+            "exhausted unique nonce attempts creating exclusive private 0700 sandbox root under {}",
+            parent.display()
+        ),
+    ))
+}
+
+/// Ensures a persistent external cache directory exists (allowing concurrent `AlreadyExists`
+/// races strictly for external cache roots; the caller MUST immediately verify ownership,
+/// non-symlink type, and `0o700` permissions via `verify_private_cache_dir`).
+/// NEVER use this for private build/consumer sandboxes!
+fn ensure_existing_cache_dir(dir: &Path) -> Result<(), PccElfError> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
     match builder.create(dir) {
         Ok(()) => {
-            set_mode(dir, 0o700);
+            set_mode_checked(dir, 0o700)?;
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(PccElfError::new(
             "E_PCC_CACHE_IO",
-            format!("failed creating private 0700 dir {}: {e}", dir.display()),
+            format!("failed creating private 0700 cache dir {}: {e}", dir.display()),
         )),
     }
 }
@@ -4247,7 +4368,7 @@ pub fn resolve_private_olean_cache_root() -> Result<PathBuf, PccElfError> {
                     })?;
                 }
             }
-            create_private_dir_0700(&root)?;
+            ensure_existing_cache_dir(&root)?;
             verify_private_cache_dir(&root, uid)?;
         }
         Err(e) => {
@@ -4521,7 +4642,7 @@ pub fn ensure_authenticated_oleans(
     let compile_from_snapshot =
         || -> Result<BTreeMap<String, crate::pcc_linked::VerifiedOleanBytes>, PccElfError> {
             let sandbox = LeanSandbox::create("olean")?;
-            set_mode(&sandbox.src_snapshot, 0o700);
+            set_mode_checked(&sandbox.src_snapshot, 0o700)?;
             for (mod_name, _) in modules {
                 let src_bytes = module_sources.get(*mod_name).ok_or_else(|| {
                     PccElfError::new(
@@ -4536,9 +4657,9 @@ pub fn ensure_authenticated_oleans(
                         format!("failed writing source snapshot `{mod_name}.lean`: {e}"),
                     )
                 })?;
-                set_mode(&snap_path, 0o400);
+                set_mode_checked(&snap_path, 0o400)?;
             }
-            set_mode(&sandbox.src_snapshot, 0o500);
+            set_mode_checked(&sandbox.src_snapshot, 0o500)?;
 
             let mut verified_map: BTreeMap<String, crate::pcc_linked::VerifiedOleanBytes> =
                 BTreeMap::new();
@@ -4596,7 +4717,7 @@ pub fn ensure_authenticated_oleans(
                         format!("failed staging compiled dependency `{mod_name}.olean`: {e}"),
                     )
                 })?;
-                set_mode(&build_stage_olean, 0o400);
+                set_mode_checked(&build_stage_olean, 0o400)?;
                 verified_map.insert((*mod_name).to_string(), verified);
             }
             Ok(verified_map)
@@ -4698,7 +4819,7 @@ pub fn ensure_authenticated_oleans(
         ".staging-{cache_prefix}-{pid}-{seq}-{}",
         &nonce[..12]
     ));
-    create_private_dir_0700(&staging_dir)?;
+    create_exclusive_private_sandbox_dir(&staging_dir)?;
     verify_private_cache_dir(&staging_dir, uid)?;
 
     let publish_res: Result<(), PccElfError> = (|| {
@@ -4722,7 +4843,7 @@ pub fn ensure_authenticated_oleans(
                     format!("failed moving staged `{mod_name}.olean` into place: {e}"),
                 )
             })?;
-            set_mode(&dst_path, 0o600);
+            set_mode_checked(&dst_path, 0o600)?;
         }
         let manifest = OleanCacheManifest {
             schema: PCC_OLEAN_MANIFEST_SCHEMA.to_string(),
@@ -4750,7 +4871,7 @@ pub fn ensure_authenticated_oleans(
                 format!("failed moving staged manifest.json into place: {e}"),
             )
         })?;
-        set_mode(&manifest_path, 0o600);
+        set_mode_checked(&manifest_path, 0o600)?;
         Ok(())
     })();
 
@@ -4873,9 +4994,76 @@ fn ensure_proof_dir_oleans(
 #[derive(Clone, Debug)]
 struct LeanCheckResult {
     lean_version: String,
+    lean_binary_sha256: String,
     semantics_blake3: String,
     lean_ms: u64,
     axioms: Vec<String>,
+    base_oleans_authenticated: bool,
+}
+
+/// Enforces pre-elaboration scalar semantics source-closure pinning (`NobleSsaSem.lean` +
+/// `X86_64Sem.lean`).
+/// - If `--expected-source-closure` is explicitly supplied, requires exact match
+///   (`E_PCC_SOURCE_CLOSURE_MISMATCH`).
+/// - Otherwise, unless `--allow-unpinned-semantics` is passed, enforces the compiled-in
+///   `PINNED_SCALAR_SEMANTICS_BLAKE3` pin BEFORE elaboration (`E_PCC_SEMANTICS_PIN_MISMATCH`).
+fn enforce_scalar_source_closure_pin(
+    semantics_blake3: &str,
+    trust: &LeanTrustOptions,
+) -> Result<(), PccElfError> {
+    if let Some(expected_closure) = &trust.expected_source_closure {
+        let norm = normalize_hash_64_hex(expected_closure, "--expected-source-closure")?;
+        if semantics_blake3 != norm {
+            return Err(PccElfError::new(
+                "E_PCC_SOURCE_CLOSURE_MISMATCH",
+                format!(
+                    "Lean scalar semantics source closure {} != expected {}",
+                    semantics_blake3, norm
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    if !trust.allow_unpinned_semantics && semantics_blake3 != PINNED_SCALAR_SEMANTICS_BLAKE3 {
+        return Err(PccElfError::new(
+            "E_PCC_SEMANTICS_PIN_MISMATCH",
+            format!(
+                "Lean scalar semantics source closure {} != compiled-in pin {} (pass --allow-unpinned-semantics for downgraded unpinned-dev diagnostics)",
+                semantics_blake3, PINNED_SCALAR_SEMANTICS_BLAKE3
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Computes `(trust_model, assurance_tier)` for scalar `verify-elf-pcc` receipts,
+/// downgrading honestly to `"unpinned-dev"` / diagnostic whenever base `.olean`s are
+/// unauthenticated (`!base_oleans_authenticated`), `--allow-unpinned-base-cache` /
+/// `--allow-unpinned-semantics` / `--allow-unpinned-lean` is active, or the Lean binary /
+/// scalar semantics source closure differs from compiled-in pins.
+pub fn compute_scalar_trust_and_assurance(
+    semantics_blake3: &str,
+    lean_binary_sha256: &str,
+    base_oleans_authenticated: bool,
+    trust: &LeanTrustOptions,
+) -> (String, String) {
+    if !base_oleans_authenticated
+        || trust.allow_unpinned_base_cache
+        || trust.allow_unpinned_semantics
+        || trust.allow_unpinned_lean
+        || semantics_blake3 != PINNED_SCALAR_SEMANTICS_BLAKE3
+        || lean_binary_sha256 != PINNED_LEAN_435_BINARY_SHA256
+    {
+        (
+            "unpinned-dev".to_string(),
+            PCC_ASSURANCE_TIER_UNPINNED_DIAG.to_string(),
+        )
+    } else {
+        (
+            "data_only_v2_loader_view_consumer_reconstructed_lean_kernel".to_string(),
+            PCC_ASSURANCE_TIER.to_string(),
+        )
+    }
 }
 
 fn run_lean_btv_check(
@@ -4888,18 +5076,7 @@ fn run_lean_btv_check(
     let (verified_lean_bin, lean_binary_sha256) =
         resolve_and_verify_lean_binary(lean_bin, trust)?;
     let (module_sources, semantics_blake3) = read_scalar_semantics_snapshot(proof_dir)?;
-    if let Some(expected_closure) = &trust.expected_source_closure {
-        let norm = normalize_hash_64_hex(expected_closure, "--expected-source-closure")?;
-        if semantics_blake3 != norm {
-            return Err(PccElfError::new(
-                "E_PCC_SOURCE_CLOSURE_MISMATCH",
-                format!(
-                    "Lean scalar semantics source closure {} != expected {}",
-                    semantics_blake3, norm
-                ),
-            ));
-        }
-    }
+    enforce_scalar_source_closure_pin(&semantics_blake3, trust)?;
     let lean_version = query_lean_version(&verified_lean_bin)?;
     let olean_dir = ensure_proof_dir_oleans(
         proof_dir,
@@ -4920,7 +5097,7 @@ fn run_lean_btv_check(
             format!("failed writing temporary Lean verification module: {e}"),
         )
     })?;
-    set_mode(&tmp_lean, 0o400);
+    set_mode_checked(&tmp_lean, 0o400)?;
 
     let mut cmd = Command::new(&verified_lean_bin);
     cmd.arg(&tmp_lean);
@@ -4935,7 +5112,7 @@ fn run_lean_btv_check(
 
     let out = run_command_with_timeout(cmd, timeout_ms, "lean")?;
     let lean_ms = out.elapsed_ms;
-    set_mode(&tmp_lean, 0o600);
+    set_mode_checked(&tmp_lean, 0o600)?;
 
     let combined = if out.stderr.is_empty() {
         out.stdout.clone()
@@ -4972,9 +5149,11 @@ fn run_lean_btv_check(
 
     Ok(LeanCheckResult {
         lean_version,
+        lean_binary_sha256,
         semantics_blake3,
         lean_ms,
         axioms,
+        base_oleans_authenticated: olean_dir.base_oleans_authenticated,
     })
 }
 
@@ -5270,6 +5449,12 @@ pub fn run_verify_elf_pcc(
         &check.semantics_blake3,
         &check.lean_version,
     );
+    let (trust_model, assurance_tier) = compute_scalar_trust_and_assurance(
+        &check.semantics_blake3,
+        &check.lean_binary_sha256,
+        check.base_oleans_authenticated,
+        &args.trust,
+    );
 
     Ok(VerifyElfPccReceipt {
         status: "verified".to_string(),
@@ -5288,11 +5473,12 @@ pub fn run_verify_elf_pcc(
         ssa_blake3: expected_ssa_blake3,
         semantics_blake3: check.semantics_blake3,
         proof_cache_key,
-        assurance_tier: PCC_ASSURANCE_TIER.to_string(),
+        assurance_tier,
         lean_version: check.lean_version,
         lean_ms: check.lean_ms,
         axioms: check.axioms,
-        trust_model: "data_only_v2_loader_view_consumer_reconstructed_lean_kernel".to_string(),
+        base_oleans_authenticated: check.base_oleans_authenticated,
+        trust_model,
     })
 }
 
@@ -6944,5 +7130,185 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
         )
         .expect_err("loader-view-only extractor MUST reject ET_REL");
         assert_eq!(err.code, "E_PCC_ELF_ET_REL_FORBIDDEN_FOR_LOADER_VIEW");
+    }
+
+    #[test]
+    fn r15_create_exclusive_private_sandbox_dir_fails_closed_on_preexisting_dir_and_symlink() {
+        let base = create_unique_private_sandbox_root(
+            &std::env::temp_dir(),
+            "noble_pcc_r15_exclusive_test",
+        )
+        .expect("fresh unique sandbox root must succeed");
+
+        // 1. Fresh child path succeeds exclusively with 0o700 mode.
+        let fresh = base.join("fresh_child");
+        create_exclusive_private_sandbox_dir(&fresh)
+            .expect("brand-new private sandbox child must succeed");
+        #[cfg(unix)]
+        {
+            let mode = fs::symlink_metadata(&fresh).unwrap().mode() & 0o7777;
+            assert_eq!(mode, 0o700, "exclusive sandbox dir must have 0o700 mode");
+        }
+
+        // 2. Pre-existing directory MUST fail closed (NEVER silently reused!).
+        let err_existing = create_exclusive_private_sandbox_dir(&fresh)
+            .expect_err("pre-existing directory MUST fail closed");
+        assert_eq!(err_existing.code, "E_PCC_TEMP_IO");
+        assert!(
+            err_existing.message.contains("refusing pre-existing"),
+            "unexpected error message: {}",
+            err_existing.message
+        );
+
+        // 3. Pre-existing symlink MUST fail closed (NEVER followed or reused!).
+        #[cfg(unix)]
+        {
+            let symlink_path = base.join("symlink_child");
+            std::os::unix::fs::symlink(&fresh, &symlink_path).expect("create symlink");
+            let err_sym = create_exclusive_private_sandbox_dir(&symlink_path)
+                .expect_err("pre-existing symlink MUST fail closed");
+            assert_eq!(err_sym.code, "E_PCC_TEMP_IO");
+            assert!(
+                err_sym.message.contains("refusing pre-existing"),
+                "unexpected error message: {}",
+                err_sym.message
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r15_scalar_source_closure_pin_matches_head_and_enforces_pre_elaboration() {
+        let proof_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join(DEFAULT_PROOF_DIR);
+        let head_digest = compute_semantics_blake3(&proof_dir)
+            .expect("compute scalar semantics closure against HEAD");
+        assert_eq!(
+            head_digest, PINNED_SCALAR_SEMANTICS_BLAKE3,
+            "PINNED_SCALAR_SEMANTICS_BLAKE3 out of sync with HEAD"
+        );
+
+        let default_trust = LeanTrustOptions::default();
+        enforce_scalar_source_closure_pin(&head_digest, &default_trust)
+            .expect("matching scalar semantics pin must pass pre-elaboration");
+
+        let tampered = "ff".repeat(32);
+        let err_mismatch = enforce_scalar_source_closure_pin(&tampered, &default_trust)
+            .expect_err("mismatched scalar semantics must fail closed pre-elaboration");
+        assert_eq!(err_mismatch.code, "E_PCC_SEMANTICS_PIN_MISMATCH");
+
+        let allow_unpinned = LeanTrustOptions {
+            allow_unpinned_semantics: true,
+            ..LeanTrustOptions::default()
+        };
+        enforce_scalar_source_closure_pin(&tampered, &allow_unpinned)
+            .expect("explicit --allow-unpinned-semantics permits diagnostic override");
+
+        let explicit_match = LeanTrustOptions {
+            expected_source_closure: Some(tampered.clone()),
+            ..LeanTrustOptions::default()
+        };
+        enforce_scalar_source_closure_pin(&tampered, &explicit_match)
+            .expect("explicit --expected-source-closure matching digest must pass");
+
+        let explicit_mismatch = LeanTrustOptions {
+            expected_source_closure: Some("aa".repeat(32)),
+            ..LeanTrustOptions::default()
+        };
+        let err_explicit = enforce_scalar_source_closure_pin(&tampered, &explicit_mismatch)
+            .expect_err("mismatched --expected-source-closure must fail closed");
+        assert_eq!(err_explicit.code, "E_PCC_SOURCE_CLOSURE_MISMATCH");
+    }
+
+    #[test]
+    fn r15_scalar_receipt_discloses_base_oleans_authenticated_and_downgrades_unpinned() {
+        let default_trust = LeanTrustOptions::default();
+
+        // 1. Authenticated base .oleans + pinned scalar semantics + pinned Lean 4.35 -> authenticated label.
+        let (tm_ok, tier_ok) = compute_scalar_trust_and_assurance(
+            PINNED_SCALAR_SEMANTICS_BLAKE3,
+            PINNED_LEAN_435_BINARY_SHA256,
+            true,
+            &default_trust,
+        );
+        assert_eq!(
+            tm_ok,
+            "data_only_v2_loader_view_consumer_reconstructed_lean_kernel"
+        );
+        assert_eq!(tier_ok, PCC_ASSURANCE_TIER);
+
+        // 2. Unauthenticated base .oleans (`base_oleans_authenticated = false`) -> downgraded to unpinned-dev + diagnostic tier!
+        let (tm_unauth, tier_unauth) = compute_scalar_trust_and_assurance(
+            PINNED_SCALAR_SEMANTICS_BLAKE3,
+            PINNED_LEAN_435_BINARY_SHA256,
+            false,
+            &default_trust,
+        );
+        assert_eq!(tm_unauth, "unpinned-dev");
+        assert_eq!(tier_unauth, PCC_ASSURANCE_TIER_UNPINNED_DIAG);
+
+        // 3. Explicit `--allow-unpinned-base-cache` -> downgraded even if base_oleans_authenticated were true!
+        let diag_cache_trust = LeanTrustOptions {
+            allow_unpinned_base_cache: true,
+            ..LeanTrustOptions::default()
+        };
+        let (tm_diag, tier_diag) = compute_scalar_trust_and_assurance(
+            PINNED_SCALAR_SEMANTICS_BLAKE3,
+            PINNED_LEAN_435_BINARY_SHA256,
+            true,
+            &diag_cache_trust,
+        );
+        assert_eq!(tm_diag, "unpinned-dev");
+        assert_eq!(tier_diag, PCC_ASSURANCE_TIER_UNPINNED_DIAG);
+
+        // 4. Explicit `--allow-unpinned-semantics` or unpinned Lean SHA -> downgraded.
+        let unpinned_sem = LeanTrustOptions {
+            allow_unpinned_semantics: true,
+            ..LeanTrustOptions::default()
+        };
+        let (tm_sem, tier_sem) = compute_scalar_trust_and_assurance(
+            PINNED_SCALAR_SEMANTICS_BLAKE3,
+            PINNED_LEAN_435_BINARY_SHA256,
+            true,
+            &unpinned_sem,
+        );
+        assert_eq!(tm_sem, "unpinned-dev");
+        assert_eq!(tier_sem, PCC_ASSURANCE_TIER_UNPINNED_DIAG);
+
+        // 5. VerifyElfPccReceipt JSON explicitly serializes `base_oleans_authenticated`.
+        let receipt = VerifyElfPccReceipt {
+            status: "verified".to_string(),
+            verified: true,
+            schema: PCC_PROOF_SCHEMA.to_string(),
+            error_code: None,
+            error: None,
+            fn_name: "sum_ab".to_string(),
+            elf_path: "sum_ab.so".to_string(),
+            text_section: ".text".to_string(),
+            text_file_offset: 0x1000,
+            text_size_bytes: 4,
+            text_bytes_hex: "01f789f8".to_string(),
+            verified_text_bytes_hex: "01f789f8".to_string(),
+            text_blake3: "11".repeat(32),
+            ssa_blake3: "22".repeat(32),
+            semantics_blake3: PINNED_SCALAR_SEMANTICS_BLAKE3.to_string(),
+            proof_cache_key: "33".repeat(32),
+            assurance_tier: tier_unauth.clone(),
+            lean_version: "Lean 4.35.0".to_string(),
+            lean_ms: 10,
+            axioms: vec!["propext".to_string()],
+            base_oleans_authenticated: false,
+            trust_model: tm_unauth.clone(),
+        };
+        let json: serde_json::Value = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(json["base_oleans_authenticated"], serde_json::json!(false));
+        assert_eq!(json["trust_model"], serde_json::json!("unpinned-dev"));
+        assert_eq!(
+            json["assurance_tier"],
+            serde_json::json!(PCC_ASSURANCE_TIER_UNPINNED_DIAG)
+        );
     }
 }

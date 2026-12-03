@@ -4298,6 +4298,7 @@ mod tests {
             lean_version: "Lean 4.35.0".to_string(),
             lean_ms: 12,
             axioms: vec!["propext".to_string()],
+            base_oleans_authenticated: true,
             trust_model: "data_only_v2_loader_view_consumer_reconstructed_lean_kernel".to_string(),
         };
         let elf_json = serde_json::to_string(&elf_receipt).unwrap();
