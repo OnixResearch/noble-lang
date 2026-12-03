@@ -870,11 +870,11 @@ function alignUp(n, align) {
 }
 
 /**
- * Package eBPF bytecode into a valid relocatable `EM_BPF` ELF64 object (`.o`):
+ * Package eBPF bytecode into a valid minimal relocation-free `EM_BPF` ELF64 object (`.o`):
  *   - Section 0: NULL
  *   - Section 1: `xdp` (`SHT_PROGBITS`, `SHF_ALLOC | SHF_EXECINSTR`, align 8)
  *   - Section 2: `license` (`SHT_PROGBITS`, `SHF_ALLOC`, align 1, `"GPL\0"`)
- *   - Section 3: `.symtab` (`SHT_SYMTAB`, global `STT_FUNC` `<funcName>` + `STT_OBJECT` `_license`)
+ *   - Section 3: `.symtab` (`SHT_SYMTAB`, NULL + sole global `STT_FUNC` `<funcName>`)
  *   - Section 4: `.strtab` (`SHT_STRTAB`)
  *   - Section 5: `.shstrtab` (`SHT_STRTAB`)
  */
@@ -904,7 +904,7 @@ export function buildEbpfElf64({ funcName, bytecode, license = 'GPL' }) {
   }
 
   // .strtab
-  const symNames = ['', funcName, '_license'];
+  const symNames = ['', funcName];
   const symNameOffsets = {};
   const strParts = [];
   let sOff = 0;
@@ -923,8 +923,8 @@ export function buildEbpfElf64({ funcName, bytecode, license = 'GPL' }) {
     }
   }
 
-  // .symtab (3 entries x 24 bytes: NULL, <funcName>, _license)
-  const symtab = new Uint8Array(3 * 24);
+  // .symtab (2 entries x 24 bytes: NULL + sole global STT_FUNC <funcName>)
+  const symtab = new Uint8Array(2 * 24);
   const symDv = new DataView(symtab.buffer);
   // Entry 1: global STT_FUNC in section 1 (`xdp`), STB_GLOBAL=1, STT_FUNC=2 -> info=(1<<4)|2 = 0x12
   symDv.setUint32(24 + 0, symNameOffsets[funcName], true); // st_name
@@ -933,13 +933,6 @@ export function buildEbpfElf64({ funcName, bytecode, license = 'GPL' }) {
   symDv.setUint16(24 + 6, 1, true);                        // st_shndx = 1 (xdp)
   symDv.setBigUint64(24 + 8, 0n, true);                    // st_value = 0
   symDv.setBigUint64(24 + 16, BigInt(xdpBytes.length), true); // st_size
-  // Entry 2: global STT_OBJECT in section 2 (`license`), STB_GLOBAL=1, STT_OBJECT=1 -> info=0x11
-  symDv.setUint32(48 + 0, symNameOffsets._license, true);
-  symtab[48 + 4] = (1 << 4) | 1;
-  symtab[48 + 5] = 0;
-  symDv.setUint16(48 + 6, 2, true);
-  symDv.setBigUint64(48 + 8, 0n, true);
-  symDv.setBigUint64(48 + 16, BigInt(licenseBytes.length), true);
 
   // Layout file offsets
   const ehdrSize = 64;
@@ -1065,9 +1058,15 @@ export function buildEbpfElf64({ funcName, bytecode, license = 'GPL' }) {
   return elf;
 }
 
+const SHT_NULL = 0;
 const SHT_PROGBITS = 1;
 const SHT_SYMTAB = 2;
 const SHT_STRTAB = 3;
+const SHT_RELA = 4;
+const SHT_REL = 9;
+const SHT_RELR = 19;
+const SHN_UNDEF = 0;
+const SHN_LORESERVE = 0xff00;
 const SHF_ALLOC = 0x2n;
 const SHF_EXECINSTR = 0x4n;
 const SHF_ALLOC_EXEC = SHF_ALLOC | SHF_EXECINSTR;
@@ -1076,6 +1075,7 @@ const ELF64_SHDR_SIZE = 64;
 const ELF64_SYM_SIZE = 24;
 const STB_GLOBAL = 1;
 const STT_FUNC = 2;
+const ALLOWED_NONNULL_EBPF_SECTIONS = new Set(['xdp', 'license', '.symtab', '.strtab', '.shstrtab']);
 
 function parseElf64HeaderAndSections(elfBytes) {
   const buf = elfBytes instanceof Uint8Array ? elfBytes : new Uint8Array(elfBytes);
@@ -1097,7 +1097,13 @@ function parseElf64HeaderAndSections(elfBytes) {
   if (eVersion !== 1) throw new Error(`E_EBPF_INVALID_ELF: Expected e_version=1, got ${eVersion}`);
 
   const bufLenBig = BigInt(buf.length);
+  const eEntry = dv.getBigUint64(24, true);
+  const ePhoff = dv.getBigUint64(32, true);
   const eShoffBig = dv.getBigUint64(40, true);
+  const eFlags = dv.getUint32(48, true);
+  const eEhsize = dv.getUint16(52, true);
+  const ePhentsize = dv.getUint16(54, true);
+  const ePhnum = dv.getUint16(56, true);
   const eShentsize = dv.getUint16(58, true);
   const eShnum = dv.getUint16(60, true);
   const eShstrndx = dv.getUint16(62, true);
@@ -1169,7 +1175,23 @@ function parseElf64HeaderAndSections(elfBytes) {
     name: readCString(shstrOff, shstrSize, s.sh_name),
   }));
 
-  return { buf, dv, bufLenBig, sections, readCString };
+  const header = {
+    e_type: eType,
+    e_machine: eMachine,
+    e_version: eVersion,
+    e_entry: eEntry,
+    e_phoff: ePhoff,
+    e_shoff: eShoffBig,
+    e_flags: eFlags,
+    e_ehsize: eEhsize,
+    e_phentsize: ePhentsize,
+    e_phnum: ePhnum,
+    e_shentsize: eShentsize,
+    e_shnum: eShnum,
+    e_shstrndx: eShstrndx,
+  };
+
+  return { buf, dv, bufLenBig, header, sections, readCString };
 }
 
 /**
@@ -1380,6 +1402,395 @@ export function verifyElf64XdpSectionAndSymbol(elfBytes, expectedFuncName) {
     );
   }
   return { xdpSection, symbol };
+}
+
+/**
+ * Enforce the strict relocation-free & CO-RE-free `EM_BPF` ELF64 object profile:
+ *   1. `e_type === ET_REL (1)`, `e_machine === EM_BPF (247)`, `e_phnum === 0` (zero program headers),
+ *      `e_shnum === 6` (exact minimal 6-section table).
+ *   2. Exact 6-section set:
+ *      - index 0: `""` (`SHT_NULL = 0`, all-zero header)
+ *      - unique `"xdp"`: `SHT_PROGBITS = 1`, exact `sh_flags === 0x6n` (`SHF_ALLOC | SHF_EXECINSTR`), valid bounds
+ *      - unique `"license"`: `SHT_PROGBITS = 1`, exact `sh_flags === 0x2n` (`SHF_ALLOC`), exact `"GPL\0"`
+ *      - unique `".symtab"`: `SHT_SYMTAB = 2`, `sh_flags === 0n`, `sh_entsize === 24`, `sh_link === .strtab.index`, `sh_info === 1`
+ *      - unique `".strtab"`: `SHT_STRTAB = 3`, `sh_flags === 0n`
+ *      - unique `".shstrtab"`: `SHT_STRTAB = 3`, `sh_flags === 0n`, `index === e_shstrndx`
+ *      Rejects ANY `SHT_REL` (`9`), `SHT_RELA` (`4`), or `SHT_RELR` (`19`) section with
+ *      `E_EBPF_RELOCATION_SECTION_FORBIDDEN`, and ANY unexpected/extra section (`.BTF`, `.BTF.ext`,
+ *      `.maps`, `.rodata`, `.data`, `.bss`, etc.) with `E_EBPF_FORBIDDEN_ELF_SECTION`.
+ *   3. Exhaustively validates ALL `.symtab` entries: MUST contain ONLY the all-zero null symbol
+ *      (index 0) + the single defined global `STT_FUNC` symbol `<funcName>` bound to `xdp`
+ *      (`st_shndx === xdpSection.index`, `st_value === 0`, `st_size === xdpSection.bytes.length`;
+ *      NO `SHN_UNDEF` / external / map / helper relocation symbols -> `E_EBPF_FORBIDDEN_SYMBOL`).
+ */
+export function verifyStrictRelocationFreeEbpfObject(elfBuf, funcName) {
+  if (typeof funcName !== 'string' || funcName.length === 0) {
+    throw new Error('E_EBPF_INVALID_ELF: expected non-empty funcName');
+  }
+  const { buf, dv, bufLenBig, header, sections, readCString } = parseElf64HeaderAndSections(elfBuf);
+
+  // 1. Strict ELF64 header checks (ET_REL, EM_BPF, zero program headers)
+  if (header.e_type !== ET_REL) {
+    throw new Error(`E_EBPF_INVALID_ELF: Expected e_type=ET_REL (1), got ${header.e_type}`);
+  }
+  if (header.e_machine !== EM_BPF) {
+    throw new Error(`E_EBPF_INVALID_ELF: Expected e_machine=EM_BPF (247), got ${header.e_machine}`);
+  }
+  if (header.e_ehsize !== ELF64_EHDR_SIZE) {
+    throw new Error(`E_EBPF_INVALID_ELF: Expected e_ehsize=${ELF64_EHDR_SIZE}, got ${header.e_ehsize}`);
+  }
+  if (header.e_entry !== 0n) {
+    throw new Error(`E_EBPF_INVALID_ELF: Expected e_entry=0 for ET_REL, got 0x${header.e_entry.toString(16)}`);
+  }
+  if (header.e_flags !== 0) {
+    throw new Error(`E_EBPF_INVALID_ELF: Expected e_flags=0 for EM_BPF ET_REL, got 0x${header.e_flags.toString(16)}`);
+  }
+  if (header.e_phnum !== 0 || header.e_phoff !== 0n || header.e_phentsize !== 0) {
+    throw new Error(
+      `E_EBPF_INVALID_ELF: Expected zero program headers (e_phnum=0, e_phoff=0, e_phentsize=0), ` +
+        `got e_phnum=${header.e_phnum}, e_phoff=${header.e_phoff}, e_phentsize=${header.e_phentsize}`
+    );
+  }
+
+  // 2a. Scan ALL section headers first for ANY relocation section (`SHT_REL` / `SHT_RELA` / `SHT_RELR`)
+  for (const sec of sections) {
+    if (sec.sh_type === SHT_REL || sec.sh_type === SHT_RELA || sec.sh_type === SHT_RELR) {
+      throw new Error(
+        `E_EBPF_RELOCATION_SECTION_FORBIDDEN: ELF64 contains forbidden relocation section "${sec.name}" ` +
+          `(index=${sec.index}, sh_type=${sec.sh_type})`
+      );
+    }
+  }
+
+  // 2b. Scan ALL section headers against the exact minimal 6-section allowlist
+  const nullSec = sections[0];
+  if (
+    !nullSec ||
+    nullSec.name !== '' ||
+    nullSec.sh_name !== 0 ||
+    nullSec.sh_type !== SHT_NULL ||
+    nullSec.sh_flags !== 0n ||
+    nullSec.sh_addr !== 0n ||
+    nullSec.sh_offset_big !== 0n ||
+    nullSec.sh_size_big !== 0n ||
+    nullSec.sh_link !== 0 ||
+    nullSec.sh_info !== 0 ||
+    nullSec.sh_addralign !== 0n ||
+    nullSec.sh_entsize_big !== 0n
+  ) {
+    throw new Error(
+      'E_EBPF_FORBIDDEN_ELF_SECTION: ELF64 section index 0 must be all-zero SHT_NULL ("")'
+    );
+  }
+
+  const byName = new Map();
+  for (let i = 1; i < sections.length; i++) {
+    const sec = sections[i];
+    if (!ALLOWED_NONNULL_EBPF_SECTIONS.has(sec.name)) {
+      throw new Error(
+        `E_EBPF_FORBIDDEN_ELF_SECTION: ELF64 contains forbidden section "${sec.name}" ` +
+          `(index=${sec.index}, sh_type=${sec.sh_type})`
+      );
+    }
+    if (byName.has(sec.name)) {
+      throw new Error(
+        `E_EBPF_AMBIGUOUS_SECTION: ELF64 contains duplicate section "${sec.name}" ` +
+          `(indices [${byName.get(sec.name).index}, ${sec.index}])`
+      );
+    }
+    byName.set(sec.name, sec);
+  }
+
+  for (const reqName of ALLOWED_NONNULL_EBPF_SECTIONS) {
+    if (!byName.has(reqName)) {
+      throw new Error(`E_EBPF_MISSING_SECTION: ELF64 missing required section "${reqName}"`);
+    }
+  }
+  if (header.e_shnum !== 6 || sections.length !== 6) {
+    throw new Error(
+      `E_EBPF_FORBIDDEN_ELF_SECTION: Expected exact minimal 6-section table (e_shnum=6), got ${header.e_shnum}`
+    );
+  }
+
+  // Validate bounds & non-overlap with ELF header, section header table, and sibling sections
+  const shTableStart = header.e_shoff;
+  const shTableEnd = header.e_shoff + BigInt(header.e_shnum) * BigInt(header.e_shentsize);
+  function assertValidSectionBounds(sec) {
+    const start = sec.sh_offset_big;
+    const end = sec.sh_offset_big + sec.sh_size_big;
+    if (start < BigInt(ELF64_EHDR_SIZE) || end > bufLenBig) {
+      throw new Error(
+        `E_EBPF_INVALID_SECTION_BOUNDS: ELF64 section "${sec.name}" ` +
+          `[${start}, ${end}) exceeds valid file bounds [64, ${bufLenBig}]`
+      );
+    }
+    if (start < shTableEnd && end > shTableStart) {
+      throw new Error(
+        `E_EBPF_INVALID_SECTION_BOUNDS: ELF64 section "${sec.name}" ` +
+          `[${start}, ${end}) overlaps section header table [${shTableStart}, ${shTableEnd})`
+      );
+    }
+  }
+
+  const xdpSec = byName.get('xdp');
+  const licenseSec = byName.get('license');
+  const symtabSec = byName.get('.symtab');
+  const strtabSec = byName.get('.strtab');
+  const shstrtabSec = byName.get('.shstrtab');
+
+  // xdp
+  if (
+    xdpSec.sh_type !== SHT_PROGBITS ||
+    xdpSec.sh_flags !== SHF_ALLOC_EXEC ||
+    xdpSec.sh_addr !== 0n ||
+    xdpSec.sh_link !== 0 ||
+    xdpSec.sh_info !== 0 ||
+    xdpSec.sh_entsize_big !== 0n
+  ) {
+    throw new Error(
+      `E_EBPF_INVALID_SECTION_ATTRS: section "xdp" must have SHT_PROGBITS (1) and exact sh_flags=0x6, ` +
+        `got sh_type=${xdpSec.sh_type}, sh_flags=0x${xdpSec.sh_flags.toString(16)}`
+    );
+  }
+  assertValidSectionBounds(xdpSec);
+  if (xdpSec.sh_size_big === 0n || xdpSec.sh_size_big % 8n !== 0n) {
+    throw new Error(
+      `E_EBPF_INVALID_SECTION_ATTRS: section "xdp" size (${xdpSec.sh_size_big}) must be non-empty and 8-byte aligned`
+    );
+  }
+
+  // license
+  if (
+    licenseSec.sh_type !== SHT_PROGBITS ||
+    licenseSec.sh_flags !== SHF_ALLOC ||
+    licenseSec.sh_addr !== 0n ||
+    licenseSec.sh_link !== 0 ||
+    licenseSec.sh_info !== 0 ||
+    licenseSec.sh_entsize_big !== 0n
+  ) {
+    throw new Error(
+      `E_EBPF_INVALID_SECTION_ATTRS: section "license" must have SHT_PROGBITS (1) and exact sh_flags=0x2, ` +
+        `got sh_type=${licenseSec.sh_type}, sh_flags=0x${licenseSec.sh_flags.toString(16)}`
+    );
+  }
+  assertValidSectionBounds(licenseSec);
+  const licenseOff = Number(licenseSec.sh_offset_big);
+  const licenseSize = Number(licenseSec.sh_size_big);
+  const licenseBytes = buf.slice(licenseOff, licenseOff + licenseSize);
+  if (
+    licenseBytes.length !== 4 ||
+    licenseBytes[0] !== 0x47 ||
+    licenseBytes[1] !== 0x50 ||
+    licenseBytes[2] !== 0x4c ||
+    licenseBytes[3] !== 0x00
+  ) {
+    throw new Error(
+      `E_EBPF_INVALID_SECTION_ATTRS: section "license" must contain exact "GPL\\0", got ${licenseBytes.length} bytes`
+    );
+  }
+
+  // .strtab
+  if (
+    strtabSec.sh_type !== SHT_STRTAB ||
+    strtabSec.sh_flags !== 0n ||
+    strtabSec.sh_addr !== 0n ||
+    strtabSec.sh_link !== 0 ||
+    strtabSec.sh_info !== 0 ||
+    strtabSec.sh_entsize_big !== 0n
+  ) {
+    throw new Error(
+      `E_EBPF_INVALID_SECTION_ATTRS: section ".strtab" must have SHT_STRTAB (3) and sh_flags=0, ` +
+        `got sh_type=${strtabSec.sh_type}, sh_flags=0x${strtabSec.sh_flags.toString(16)}`
+    );
+  }
+  assertValidSectionBounds(strtabSec);
+  const strtabOff = Number(strtabSec.sh_offset_big);
+  const strtabSize = Number(strtabSec.sh_size_big);
+  if (strtabSize === 0 || buf[strtabOff] !== 0 || buf[strtabOff + strtabSize - 1] !== 0) {
+    throw new Error('E_EBPF_INVALID_SECTION_ATTRS: section ".strtab" must be non-empty and NUL-delimited');
+  }
+
+  // .shstrtab
+  if (
+    shstrtabSec.index !== header.e_shstrndx ||
+    shstrtabSec.sh_type !== SHT_STRTAB ||
+    shstrtabSec.sh_flags !== 0n ||
+    shstrtabSec.sh_addr !== 0n ||
+    shstrtabSec.sh_link !== 0 ||
+    shstrtabSec.sh_info !== 0 ||
+    shstrtabSec.sh_entsize_big !== 0n
+  ) {
+    throw new Error(
+      `E_EBPF_INVALID_SECTION_ATTRS: section ".shstrtab" must match e_shstrndx (${header.e_shstrndx}), ` +
+        'SHT_STRTAB (3), and sh_flags=0'
+    );
+  }
+  assertValidSectionBounds(shstrtabSec);
+  const shstrtabOff = Number(shstrtabSec.sh_offset_big);
+  const shstrtabSize = Number(shstrtabSec.sh_size_big);
+  if (shstrtabSize === 0 || buf[shstrtabOff] !== 0 || buf[shstrtabOff + shstrtabSize - 1] !== 0) {
+    throw new Error('E_EBPF_INVALID_SECTION_ATTRS: section ".shstrtab" must be non-empty and NUL-delimited');
+  }
+
+  // .symtab
+  if (
+    symtabSec.sh_type !== SHT_SYMTAB ||
+    symtabSec.sh_flags !== 0n ||
+    symtabSec.sh_addr !== 0n ||
+    symtabSec.sh_entsize_big !== BigInt(ELF64_SYM_SIZE) ||
+    symtabSec.sh_link !== strtabSec.index ||
+    symtabSec.sh_info !== 1
+  ) {
+    throw new Error(
+      `E_EBPF_INVALID_SECTION_ATTRS: section ".symtab" must have SHT_SYMTAB (2), sh_flags=0, ` +
+        `sh_entsize=24, sh_link=${strtabSec.index}, sh_info=1 (got sh_type=${symtabSec.sh_type}, ` +
+        `sh_flags=0x${symtabSec.sh_flags.toString(16)}, sh_entsize=${symtabSec.sh_entsize_big}, ` +
+        `sh_link=${symtabSec.sh_link}, sh_info=${symtabSec.sh_info})`
+    );
+  }
+  assertValidSectionBounds(symtabSec);
+  if (symtabSec.sh_size_big < BigInt(ELF64_SYM_SIZE) || symtabSec.sh_size_big % BigInt(ELF64_SYM_SIZE) !== 0n) {
+    throw new Error('E_EBPF_INVALID_SECTION_BOUNDS: section ".symtab" size must be a positive multiple of 24');
+  }
+
+  // Pairwise non-overlap across all 5 non-null sections
+  const nonNullRanges = [xdpSec, licenseSec, symtabSec, strtabSec, shstrtabSec]
+    .map((s) => ({ name: s.name, start: s.sh_offset_big, end: s.sh_offset_big + s.sh_size_big }))
+    .sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+  for (let i = 1; i < nonNullRanges.length; i++) {
+    if (nonNullRanges[i].start < nonNullRanges[i - 1].end) {
+      throw new Error(
+        `E_EBPF_INVALID_SECTION_BOUNDS: ELF64 sections "${nonNullRanges[i - 1].name}" and "${nonNullRanges[i].name}" overlap`
+      );
+    }
+  }
+
+  // 3. Exhaustively validate ALL `.symtab` entries: ONLY null symbol (index 0) + sole global STT_FUNC `<funcName>`
+  const symtabOff = Number(symtabSec.sh_offset_big);
+  const symCount = Number(symtabSec.sh_size_big / BigInt(ELF64_SYM_SIZE));
+  const funcMatches = [];
+
+  for (let i = 0; i < symCount; i++) {
+    const off = symtabOff + i * ELF64_SYM_SIZE;
+    const st_name = dv.getUint32(off + 0, true);
+    const st_info = buf[off + 4];
+    const st_other = buf[off + 5];
+    const st_shndx = dv.getUint16(off + 6, true);
+    const st_value_bigint = dv.getBigUint64(off + 8, true);
+    const st_size_bigint = dv.getBigUint64(off + 16, true);
+
+    if (i === 0) {
+      if (
+        st_name !== 0 ||
+        st_info !== 0 ||
+        st_other !== 0 ||
+        st_shndx !== SHN_UNDEF ||
+        st_value_bigint !== 0n ||
+        st_size_bigint !== 0n
+      ) {
+        throw new Error('E_EBPF_FORBIDDEN_SYMBOL: .symtab entry 0 must be the all-zero null symbol');
+      }
+      continue;
+    }
+
+    const name = readCString(strtabOff, strtabSize, st_name);
+    const st_bind = st_info >> 4;
+    const st_type = st_info & 0x0f;
+
+    if (st_shndx === SHN_UNDEF || st_shndx >= SHN_LORESERVE) {
+      throw new Error(
+        `E_EBPF_FORBIDDEN_SYMBOL: .symtab entry ${i} ("${name}") has forbidden undefined/special ` +
+          `st_shndx=0x${st_shndx.toString(16)} (external/map/helper relocation symbols forbidden)`
+      );
+    }
+    if (name !== funcName) {
+      throw new Error(
+        `E_EBPF_FORBIDDEN_SYMBOL: .symtab entry ${i} ("${name}") is forbidden; ` +
+          `only NULL + sole global STT_FUNC "${funcName}" allowed`
+      );
+    }
+    if (st_bind !== STB_GLOBAL || st_type !== STT_FUNC || st_other !== 0) {
+      throw new Error(
+        `E_EBPF_FORBIDDEN_SYMBOL: .symtab entry ${i} ("${name}") must be STB_GLOBAL/STT_FUNC/STV_DEFAULT, ` +
+          `got bind=${st_bind}/type=${st_type}/other=${st_other}`
+      );
+    }
+    if (
+      st_shndx !== xdpSec.index ||
+      st_value_bigint !== 0n ||
+      st_size_bigint !== xdpSec.sh_size_big
+    ) {
+      throw new Error(
+        `E_EBPF_SYMBOL_SECTION_MISMATCH: symbol "${name}" must bind to xdp section ${xdpSec.index} ` +
+          `at st_value=0, st_size=${xdpSec.sh_size_big} (got st_shndx=${st_shndx}, ` +
+          `st_value=${st_value_bigint}, st_size=${st_size_bigint})`
+      );
+    }
+
+    funcMatches.push({
+      sym_index: i,
+      name,
+      st_info,
+      st_bind,
+      st_type,
+      st_other,
+      st_shndx,
+      st_value: Number(st_value_bigint),
+      st_size: Number(st_size_bigint),
+      st_value_bigint,
+      st_size_bigint,
+      symtab_section_index: symtabSec.index,
+      strtab_section_index: strtabSec.index,
+    });
+  }
+
+  if (symCount !== 2 || funcMatches.length !== 1) {
+    throw new Error(
+      `E_EBPF_FORBIDDEN_SYMBOL: .symtab must contain exactly 2 entries (NULL + "${funcName}"), ` +
+        `found symCount=${symCount}, matches=${funcMatches.length}`
+    );
+  }
+
+  const xdpOff = Number(xdpSec.sh_offset_big);
+  const xdpSize = Number(xdpSec.sh_size_big);
+  const xdpSection = {
+    index: xdpSec.index,
+    name: xdpSec.name,
+    sh_type: xdpSec.sh_type,
+    sh_flags: xdpSec.sh_flags,
+    sh_offset: xdpOff,
+    sh_size: xdpSize,
+    type: xdpSec.sh_type,
+    flags: xdpSec.sh_flags,
+    offset: xdpOff,
+    size: xdpSize,
+    bytes: buf.slice(xdpOff, xdpOff + xdpSize),
+  };
+  const licenseSection = {
+    index: licenseSec.index,
+    name: licenseSec.name,
+    sh_type: licenseSec.sh_type,
+    sh_flags: licenseSec.sh_flags,
+    sh_offset: licenseOff,
+    sh_size: licenseSize,
+    type: licenseSec.sh_type,
+    flags: licenseSec.sh_flags,
+    offset: licenseOff,
+    size: licenseSize,
+    bytes: licenseBytes,
+  };
+
+  return {
+    header,
+    sectionCount: sections.length,
+    sectionNames: sections.map((s) => s.name),
+    xdpSection,
+    licenseSection,
+    license: 'GPL',
+    symbol: funcMatches[0],
+    symtabCount: symCount,
+    relocationFreeObjectProfileVerified: true,
+  };
 }
 
 /* =========================================================================

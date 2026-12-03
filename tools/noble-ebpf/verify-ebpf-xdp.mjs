@@ -6,12 +6,16 @@
  * Pipeline:
  *   1. Compiles both canonical `.nssa` XDP kernels to real `EM_BPF` ELF64 `.o` objects
  *      (receiving ONLY unverified `candidate_identity` from `ebpf-lower.mjs`).
- *   2. Independently validates both `.o` files with unique ELF64 `xdp`/`license` section
- *      extraction (`SHT_PROGBITS`, `SHF_ALLOC|SHF_EXECINSTR`, bounds), `.symtab` symbol-to-
- *      section index binding (`st_shndx`, `st_value=0`, `st_size`), LLVM 21.1.8
- *      `llvm-readelf -h -S`, and `llvm-objdump --triple=bpfel -d --section=xdp` (0 `<unknown>`,
- *      exact byte-for-byte disassembly equality against ELF `xdp` bytes and Lean-proved bytes)
- *      under a scrubbed environment.
+ *   2. Independently validates both `.o` files against the strict relocation-free & CO-RE-free
+ *      6-section `EM_BPF` ELF64 object profile (`verifyStrictRelocationFreeEbpfObject`: exact
+ *      `ET_REL`/`EM_BPF`/`e_phnum=0`/`e_shnum=6`, exact section set `{ "", "xdp", "license",
+ *      ".symtab", ".strtab", ".shstrtab" }`, rejecting any `SHT_REL`/`SHT_RELA` or `.BTF`/
+ *      `.BTF.ext`/`.maps`/etc. section, exhaustive `.symtab` check allowing ONLY NULL + sole
+ *      global `STT_FUNC` `<funcName>` bound to `xdp`), plus LLVM 21.1.8 `llvm-readelf -h -S`,
+ *      `llvm-readelf -r` (asserting `'There are no relocations in this file.'`), and
+ *      `llvm-objdump --triple=bpfel -d --section=xdp` (0 `<unknown>`, exact byte-for-byte
+ *      disassembly equality against ELF `xdp` bytes and Lean-proved bytes) under a scrubbed
+ *      environment.
  *   3. In canonical release mode (`!allowDirtyDiagnostic`), reads EVERY verified release
  *      input (`EbpfXdpSem.lean` and each kernel's `.nssa` file) directly from the immutable
  *      Git commit object via `git --no-replace-objects show <gitCommit>:<relPath>` under a
@@ -36,7 +40,7 @@
  *   5. Runs 12,000 live differential packet fuzz cases (6,000 per kernel) executing the exact
  *      extracted ELF64 `xdp` bytecode against the consumer-owned canonical Noble spec
  *      (0 mismatches, 0 OOB).
- *   6. Runs 15 fail-closed negative & parser/ELF/provenance/nanoda-hardening controls.
+ *   6. Runs 16 fail-closed negative & parser/ELF/relocation-free/provenance/nanoda-hardening controls.
  *   7. Re-verifies `git --no-replace-objects rev-parse HEAD === gitCommit` and
  *      `git --no-replace-objects status --porcelain === ""` immediately before writing
  *      `verification/gpu-lower/receipts/ebpf-xdp-t2-receipt.json` (release mode only).
@@ -62,6 +66,7 @@ import {
   extractUniqueElf64Section,
   extractElf64Symbol,
   verifyElf64XdpSectionAndSymbol,
+  verifyStrictRelocationFreeEbpfObject,
   evalXdpProg,
   execEbpfBytes,
   validateEbpfXdp,
@@ -587,6 +592,33 @@ function parseAndVerifyLlvmObjdumpXdpBytes(objdumpStdout, expectedFuncName, expe
 }
 
 /**
+ * Independently invoke `llvm-readelf -r <elfPath>` under scrubbed `llvmEnv` and
+ * require `status === 0` AND stdout stating `'There are no relocations in this file.'`.
+ * Fails closed with `E_EBPF_LLVM_RELOCATIONS_PRESENT` if any relocation table or entry exists.
+ */
+function verifyLlvmReadelfNoRelocations(elfPath, kernelKey, llvmEnv) {
+  const relocRes = runCmd(path.join(PINNED_LLVM_BIN, 'llvm-readelf'), ['-r', elfPath], {
+    env: llvmEnv,
+  });
+  if (relocRes.error || relocRes.status !== 0) {
+    throw new Error(
+      `E_EBPF_LLVM_RELOCATIONS_PRESENT: llvm-readelf -r failed for ${kernelKey} ` +
+        `(status=${relocRes.status}): ${relocRes.stderr || relocRes.error?.message || ''}`
+    );
+  }
+  const trimmed = relocRes.stdout.trim();
+  if (
+    !relocRes.stdout.includes('There are no relocations in this file.') ||
+    trimmed !== 'There are no relocations in this file.'
+  ) {
+    throw new Error(
+      `E_EBPF_LLVM_RELOCATIONS_PRESENT: llvm-readelf -r detected relocations or unexpected output for ${kernelKey}:\n${relocRes.stdout}`
+    );
+  }
+  return relocRes;
+}
+
+/**
  * Parse the `nanoda_bin` checked-declaration summary from stdout and assert a
  * strictly positive safe integer (`count > 0`) so an empty export printing
  * `Checked 0 declarations with no errors` can never pass.
@@ -918,8 +950,9 @@ function main() {
         elfOnDisk.length === compiled.elfLength,
         `On-disk ELF byte length mismatch for ${ks.key}: read ${elfOnDisk.length}, candidate reported ${compiled.elfLength}`
       );
-      const { xdpSection, symbol: xdpSymbol } = verifyElf64XdpSectionAndSymbol(elfOnDisk, ks.key);
-      const licenseSection = extractUniqueElf64Section(elfOnDisk, 'license');
+      // Strict consumer-side relocation-free & CO-RE-free 6-section ELF64 object profile check
+      const strictElfProfile = verifyStrictRelocationFreeEbpfObject(elfOnDisk, ks.key);
+      const { xdpSection, symbol: xdpSymbol, licenseSection } = strictElfProfile;
       const licenseStr = new TextDecoder().decode(licenseSection.bytes);
       assert(licenseStr === 'GPL\0', `Expected license "GPL\\0", got ${JSON.stringify(licenseStr)}`);
       assert(
@@ -932,7 +965,7 @@ function main() {
       );
 
       /* -------------------------------------------------------------------
-       * 2. Independent LLVM 21.1.8 `llvm-readelf -h -S` & `llvm-objdump`
+       * 2. Independent LLVM 21.1.8 `llvm-readelf -h -S`, `llvm-readelf -r` & `llvm-objdump`
        * ------------------------------------------------------------------- */
       const readelfRes = runCmd(path.join(PINNED_LLVM_BIN, 'llvm-readelf'), ['-h', '-S', elfOutPath], {
         env: llvmEnv,
@@ -942,6 +975,8 @@ function main() {
       assert(/Type:\s+REL/.test(readelfRes.stdout), `llvm-readelf missing ET_REL for ${ks.key}`);
       assert(/\bxdp\s+PROGBITS\b.*\bAX\b/.test(readelfRes.stdout), `llvm-readelf missing AX xdp section for ${ks.key}`);
       assert(/\blicense\s+PROGBITS\b.*\bA\b/.test(readelfRes.stdout), `llvm-readelf missing A license section for ${ks.key}`);
+
+      const readelfRelocRes = verifyLlvmReadelfNoRelocations(elfOutPath, ks.key, llvmEnv);
 
       const objdumpRes = runCmd(
         path.join(PINNED_LLVM_BIN, 'llvm-objdump'),
@@ -970,12 +1005,14 @@ function main() {
         elfOnDiskBuf: elfOnDisk,
         elfOnDiskLength: elfOnDisk.length,
         elfOnDiskBlake3,
+        strictElfProfile,
         xdpSectionIndex: xdpSection.index,
         xdpSymbol,
         compiled,
         extractedXdpBytes: xdpSection.bytes,
         consumerInstrCount,
         readelf_ms: readelfRes.elapsed_ms,
+        readelf_reloc_ms: readelfRelocRes.elapsed_ms,
         objdump_ms: objdumpRes.elapsed_ms,
         objdumpStdout: objdumpRes.stdout,
         objdumpBytesHex: objdumpParsed.hex,
@@ -983,9 +1020,10 @@ function main() {
         objdump_unknown_count: 0,
       };
       console.log(
-        `[PASS] LLVM 21.1.8 EM_BPF ELF64 + bpfel --section=xdp byte-exact disassembly (${ks.key}): ` +
-          `${objdumpParsed.instrCount} insns (${xdpSection.bytes.length} B), xdp shndx=${xdpSection.index}, ` +
-          `sym st_shndx=${xdpSymbol.st_shndx}, 0 <unknown>, license="GPL"`
+        `[PASS] LLVM 21.1.8 EM_BPF ELF64 + strict 6-section reloc-free profile + bpfel --section=xdp byte-exact disassembly (${ks.key}): ` +
+          `${objdumpParsed.instrCount} insns (${xdpSection.bytes.length} B), sections=${strictElfProfile.sectionCount}, ` +
+          `syms=${strictElfProfile.symtabCount}, xdp shndx=${xdpSection.index}, sym st_shndx=${xdpSymbol.st_shndx}, ` +
+          `0 relocs, 0 <unknown>, license="GPL"`
       );
     }
 
@@ -2026,6 +2064,280 @@ function main() {
       });
     }
 
+    // NC-16: Strict relocation-free & CO-RE-free ELF64 object profile fail-closed controls:
+    //   - Appended `SHT_REL` (`.rel.xdp`) / `SHT_RELA` (`.rela.xdp`) section rejected
+    //     (`E_EBPF_RELOCATION_SECTION_FORBIDDEN`) AND caught by `llvm-readelf -r` (`E_EBPF_LLVM_RELOCATIONS_PRESENT`),
+    //   - Appended `.BTF.ext` / `.BTF` / `.maps` (`SHT_PROGBITS`) section rejected (`E_EBPF_FORBIDDEN_ELF_SECTION`),
+    //   - Extra `SHN_UNDEF` external symbol or extra defined symbol in `.symtab` rejected (`E_EBPF_FORBIDDEN_SYMBOL`),
+    //   - Non-zero `e_phnum` rejected (`E_EBPF_INVALID_ELF`).
+    {
+      const k = compiledKernels.xdp_ipv4_udp_port_filter;
+      const baseElf = k.elfOnDiskBuf;
+      const alignUp8 = (n) => (n + 7) & ~7;
+      const enc = new TextEncoder();
+
+      function appendElf64Section(
+        srcElf,
+        { name, type, flags = 0n, link = 0, info = 0, addralign = 8n, entsize = 0n, payload = new Uint8Array(0) }
+      ) {
+        const srcDv = new DataView(srcElf.buffer, srcElf.byteOffset, srcElf.byteLength);
+        const eShoff = Number(srcDv.getBigUint64(40, true));
+        const eShentsize = srcDv.getUint16(58, true);
+        const eShnum = srcDv.getUint16(60, true);
+        const eShstrndx = srcDv.getUint16(62, true);
+
+        const shstrHdrOff = eShoff + eShstrndx * eShentsize;
+        const oldShstrOff = Number(srcDv.getBigUint64(shstrHdrOff + 24, true));
+        const oldShstrSize = Number(srcDv.getBigUint64(shstrHdrOff + 32, true));
+        const oldShstr = srcElf.subarray(oldShstrOff, oldShstrOff + oldShstrSize);
+        const nameBytes = enc.encode(`${name}\0`);
+        const newNameOff = oldShstr.length;
+        const newShstr = new Uint8Array(oldShstr.length + nameBytes.length);
+        newShstr.set(oldShstr, 0);
+        newShstr.set(nameBytes, oldShstr.length);
+
+        const payloadOff = alignUp8(eShoff);
+        const newShstrOff = alignUp8(payloadOff + payload.length);
+        const newShoff = alignUp8(newShstrOff + newShstr.length);
+        const newShnum = eShnum + 1;
+        const out = new Uint8Array(newShoff + newShnum * eShentsize);
+        const outDv = new DataView(out.buffer);
+
+        out.set(srcElf.subarray(0, eShoff), 0);
+        out.set(payload, payloadOff);
+        out.set(newShstr, newShstrOff);
+        out.set(srcElf.subarray(eShoff, eShoff + eShnum * eShentsize), newShoff);
+
+        // Update .shstrtab sh_offset/sh_size
+        const outShstrHdr = newShoff + eShstrndx * eShentsize;
+        outDv.setBigUint64(outShstrHdr + 24, BigInt(newShstrOff), true);
+        outDv.setBigUint64(outShstrHdr + 32, BigInt(newShstr.length), true);
+
+        // Append new section header at index eShnum
+        const newHdr = newShoff + eShnum * eShentsize;
+        outDv.setUint32(newHdr + 0, newNameOff, true);
+        outDv.setUint32(newHdr + 4, type, true);
+        outDv.setBigUint64(newHdr + 8, BigInt(flags), true);
+        outDv.setBigUint64(newHdr + 16, 0n, true);
+        outDv.setBigUint64(newHdr + 24, BigInt(payloadOff), true);
+        outDv.setBigUint64(newHdr + 32, BigInt(payload.length), true);
+        outDv.setUint32(newHdr + 40, link, true);
+        outDv.setUint32(newHdr + 44, info, true);
+        outDv.setBigUint64(newHdr + 48, BigInt(addralign), true);
+        outDv.setBigUint64(newHdr + 56, BigInt(entsize), true);
+
+        // Update ELF64 header e_shoff & e_shnum
+        outDv.setBigUint64(40, BigInt(newShoff), true);
+        outDv.setUint16(60, newShnum, true);
+        return out;
+      }
+
+      function appendElf64Symbol(srcElf, { name, bind, type, other = 0, shndx, value = 0n, size = 0n }) {
+        const srcDv = new DataView(srcElf.buffer, srcElf.byteOffset, srcElf.byteLength);
+        const eShoff = Number(srcDv.getBigUint64(40, true));
+        const eShentsize = srcDv.getUint16(58, true);
+        const eShnum = srcDv.getUint16(60, true);
+        const symtabIdx = k.xdpSymbol.symtab_section_index;
+        const strtabIdx = k.xdpSymbol.strtab_section_index;
+
+        const symtabHdrOff = eShoff + symtabIdx * eShentsize;
+        const strtabHdrOff = eShoff + strtabIdx * eShentsize;
+        const oldSymtabOff = Number(srcDv.getBigUint64(symtabHdrOff + 24, true));
+        const oldSymtabSize = Number(srcDv.getBigUint64(symtabHdrOff + 32, true));
+        const oldStrtabOff = Number(srcDv.getBigUint64(strtabHdrOff + 24, true));
+        const oldStrtabSize = Number(srcDv.getBigUint64(strtabHdrOff + 32, true));
+
+        const oldSymtab = srcElf.subarray(oldSymtabOff, oldSymtabOff + oldSymtabSize);
+        const oldStrtab = srcElf.subarray(oldStrtabOff, oldStrtabOff + oldStrtabSize);
+        const nameBytes = enc.encode(`${name}\0`);
+        const newNameOff = oldStrtab.length;
+        const newStrtab = new Uint8Array(oldStrtab.length + nameBytes.length);
+        newStrtab.set(oldStrtab, 0);
+        newStrtab.set(nameBytes, oldStrtab.length);
+
+        const newSymtab = new Uint8Array(oldSymtab.length + 24);
+        newSymtab.set(oldSymtab, 0);
+        const symDv = new DataView(newSymtab.buffer);
+        const entryOff = oldSymtab.length;
+        symDv.setUint32(entryOff + 0, newNameOff, true);
+        newSymtab[entryOff + 4] = ((bind & 0x0f) << 4) | (type & 0x0f);
+        newSymtab[entryOff + 5] = other;
+        symDv.setUint16(entryOff + 6, shndx, true);
+        symDv.setBigUint64(entryOff + 8, BigInt(value), true);
+        symDv.setBigUint64(entryOff + 16, BigInt(size), true);
+
+        const newSymtabOff = alignUp8(eShoff);
+        const newStrtabOff = alignUp8(newSymtabOff + newSymtab.length);
+        const newShoff = alignUp8(newStrtabOff + newStrtab.length);
+        const out = new Uint8Array(newShoff + eShnum * eShentsize);
+        const outDv = new DataView(out.buffer);
+
+        out.set(srcElf.subarray(0, eShoff), 0);
+        out.set(newSymtab, newSymtabOff);
+        out.set(newStrtab, newStrtabOff);
+        out.set(srcElf.subarray(eShoff, eShoff + eShnum * eShentsize), newShoff);
+
+        outDv.setBigUint64(newShoff + symtabIdx * eShentsize + 24, BigInt(newSymtabOff), true);
+        outDv.setBigUint64(newShoff + symtabIdx * eShentsize + 32, BigInt(newSymtab.length), true);
+        outDv.setBigUint64(newShoff + strtabIdx * eShentsize + 24, BigInt(newStrtabOff), true);
+        outDv.setBigUint64(newShoff + strtabIdx * eShentsize + 32, BigInt(newStrtab.length), true);
+        outDv.setBigUint64(40, BigInt(newShoff), true);
+        return out;
+      }
+
+      // (1) Appended SHT_REL (9) `.rel.xdp` section with real 16-byte Elf64_Rel entry
+      const relPayload = new Uint8Array(16);
+      const relDv = new DataView(relPayload.buffer);
+      relDv.setBigUint64(0, 0n, true);               // r_offset = 0
+      relDv.setBigUint64(8, (1n << 32n) | 1n, true); // r_info = (sym=1, type=R_BPF_64_64)
+      const relXdpElf = appendElf64Section(baseElf, {
+        name: '.rel.xdp',
+        type: 9, // SHT_REL
+        flags: 0n,
+        link: k.xdpSymbol.symtab_section_index,
+        info: k.xdpSectionIndex,
+        addralign: 8n,
+        entsize: 16n,
+        payload: relPayload,
+      });
+      const relXdpElfPath = path.join(tmpDir, 'nc16_rel_xdp.o');
+      fs.writeFileSync(relXdpElfPath, relXdpElf);
+
+      // (2) Appended SHT_RELA (4) `.rela.xdp` section
+      const relaPayload = new Uint8Array(24);
+      const relaXdpElf = appendElf64Section(baseElf, {
+        name: '.rela.xdp',
+        type: 4, // SHT_RELA
+        flags: 0n,
+        link: k.xdpSymbol.symtab_section_index,
+        info: k.xdpSectionIndex,
+        addralign: 8n,
+        entsize: 24n,
+        payload: relaPayload,
+      });
+
+      // (3) Appended `.BTF.ext` (`SHT_PROGBITS = 1`) section (CO-RE relocation table carrier)
+      const btfExtElf = appendElf64Section(baseElf, {
+        name: '.BTF.ext',
+        type: 1, // SHT_PROGBITS
+        flags: 0n,
+        addralign: 4n,
+        payload: new Uint8Array(16),
+      });
+
+      // (4) Appended `.BTF` and `.maps` (`SHT_PROGBITS = 1`) sections
+      const btfElf = appendElf64Section(baseElf, {
+        name: '.BTF',
+        type: 1,
+        flags: 0n,
+        addralign: 4n,
+        payload: new Uint8Array(16),
+      });
+      const mapsElf = appendElf64Section(baseElf, {
+        name: '.maps',
+        type: 1,
+        flags: 0x3n, // SHF_WRITE | SHF_ALLOC
+        addralign: 8n,
+        payload: new Uint8Array(16),
+      });
+
+      // (5) Extra `SHN_UNDEF` external symbol in `.symtab`
+      const undefSymElf = appendElf64Symbol(baseElf, {
+        name: 'bpf_map_lookup_elem',
+        bind: 1, // STB_GLOBAL
+        type: 0, // STT_NOTYPE
+        shndx: 0, // SHN_UNDEF
+      });
+
+      // (6) Extra defined symbol (`_license` STT_OBJECT) in `.symtab`
+      const extraDefinedSymElf = appendElf64Symbol(baseElf, {
+        name: '_license',
+        bind: 1, // STB_GLOBAL
+        type: 1, // STT_OBJECT
+        shndx: 2, // license section
+        value: 0n,
+        size: 4n,
+      });
+
+      // (7) Non-zero `e_phnum`
+      const nonZeroPhnumElf = new Uint8Array(baseElf);
+      new DataView(nonZeroPhnumElf.buffer).setUint16(56, 1, true);
+
+      const relocFreeCases = [
+        {
+          label: 'appended_sht_rel_section',
+          expectedCode: 'E_EBPF_RELOCATION_SECTION_FORBIDDEN',
+          fn: () => verifyStrictRelocationFreeEbpfObject(relXdpElf, k.key),
+        },
+        {
+          label: 'llvm_readelf_r_rejects_rel_xdp',
+          expectedCode: 'E_EBPF_LLVM_RELOCATIONS_PRESENT',
+          fn: () => verifyLlvmReadelfNoRelocations(relXdpElfPath, k.key, llvmEnv),
+        },
+        {
+          label: 'appended_sht_rela_section',
+          expectedCode: 'E_EBPF_RELOCATION_SECTION_FORBIDDEN',
+          fn: () => verifyStrictRelocationFreeEbpfObject(relaXdpElf, k.key),
+        },
+        {
+          label: 'appended_btf_ext_section',
+          expectedCode: 'E_EBPF_FORBIDDEN_ELF_SECTION',
+          fn: () => verifyStrictRelocationFreeEbpfObject(btfExtElf, k.key),
+        },
+        {
+          label: 'appended_btf_section',
+          expectedCode: 'E_EBPF_FORBIDDEN_ELF_SECTION',
+          fn: () => verifyStrictRelocationFreeEbpfObject(btfElf, k.key),
+        },
+        {
+          label: 'appended_maps_section',
+          expectedCode: 'E_EBPF_FORBIDDEN_ELF_SECTION',
+          fn: () => verifyStrictRelocationFreeEbpfObject(mapsElf, k.key),
+        },
+        {
+          label: 'extra_shn_undef_external_symbol',
+          expectedCode: 'E_EBPF_FORBIDDEN_SYMBOL',
+          fn: () => verifyStrictRelocationFreeEbpfObject(undefSymElf, k.key),
+        },
+        {
+          label: 'extra_defined_object_symbol',
+          expectedCode: 'E_EBPF_FORBIDDEN_SYMBOL',
+          fn: () => verifyStrictRelocationFreeEbpfObject(extraDefinedSymElf, k.key),
+        },
+        {
+          label: 'nonzero_e_phnum',
+          expectedCode: 'E_EBPF_INVALID_ELF',
+          fn: () => verifyStrictRelocationFreeEbpfObject(nonZeroPhnumElf, k.key),
+        },
+      ];
+
+      for (const rc of relocFreeCases) {
+        let threw = null;
+        try {
+          rc.fn();
+        } catch (err) {
+          threw = err;
+        }
+        assert(
+          threw && threw.message.includes(rc.expectedCode),
+          `Expected ${rc.expectedCode} for ${rc.label}, got: ${threw?.message || 'no error'}`
+        );
+      }
+
+      negativeControls.push({
+        name: 'relocation_and_core_sections_or_extra_symbols_rejected',
+        diagnostic_codes: [
+          'E_EBPF_RELOCATION_SECTION_FORBIDDEN',
+          'E_EBPF_LLVM_RELOCATIONS_PRESENT',
+          'E_EBPF_FORBIDDEN_ELF_SECTION',
+          'E_EBPF_FORBIDDEN_SYMBOL',
+          'E_EBPF_INVALID_ELF',
+        ],
+        cases_checked: relocFreeCases.map((c) => c.label),
+        caught: true,
+      });
+    }
+
     console.log(`[PASS] Fail-closed negative controls: ${negativeControls.length}/${negativeControls.length} caught`);
 
     /* ---------------------------------------------------------------------
@@ -2055,10 +2367,12 @@ function main() {
       abi_domain_preconditions: CONSUMER_XDP_ABI_DOMAIN_PRECONDITIONS,
       isa_required: ['bpfel', 'ebpf-v3'],
       max_stack_bytes: CONSUMER_MAX_STACK_BYTES,
+      relocation_free_object_profile_verified: true,
+      llvm_readelf_no_relocations_verified: true,
       llvm_objdump_verified: true,
       llvm_version: '21.1.8',
       unprivileged_bpf_note:
-        'Host has kernel.unprivileged_bpf_disabled=2; EM_BPF ELF64 objects validated via LLVM 21.1.8 llvm-readelf + llvm-objdump --triple=bpfel -d --section=xdp (exact byte-for-byte equality) + direct bytecode execution without privileged bpf() syscalls.',
+        'Host has kernel.unprivileged_bpf_disabled=2; EM_BPF ELF64 objects validated via strict 6-section relocation-free/CO-RE-free object profile + LLVM 21.1.8 llvm-readelf (-h -S and -r) + llvm-objdump --triple=bpfel -d --section=xdp (exact byte-for-byte equality) + direct bytecode execution without privileged bpf() syscalls.',
       kernels: Object.fromEntries(
         kernelSpecs.map((ks) => {
           const k = compiledKernels[ks.key];
@@ -2073,7 +2387,10 @@ function main() {
               elf_type: 'ET_REL',
               elf_section: 'xdp',
               elf_section_index: k.xdpSectionIndex,
+              elf_section_count: k.strictElfProfile.sectionCount,
+              elf_symtab_count: k.strictElfProfile.symtabCount,
               elf_symbol_bound_to_section: true,
+              relocation_free_object_profile_verified: k.strictElfProfile.relocationFreeObjectProfileVerified,
               elf_license: 'GPL',
               elf_bytes: k.elfOnDiskLength,
               elf_blake3: k.elfOnDiskBlake3,
@@ -2085,6 +2402,8 @@ function main() {
               max_stack_bytes: CONSUMER_MAX_STACK_BYTES,
               llvm_readelf_verified: true,
               llvm_readelf_ms: k.readelf_ms,
+              llvm_readelf_no_relocations_verified: true,
+              llvm_readelf_reloc_ms: k.readelf_reloc_ms,
               llvm_objdump_verified: true,
               llvm_objdump_section: 'xdp',
               llvm_objdump_bytes_equal_elf_and_lean: k.llvm_objdump_bytes_equal_elf_and_lean,
