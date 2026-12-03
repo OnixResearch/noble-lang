@@ -1,9 +1,9 @@
 {
   "milestone": "NSSA-EBPF-1",
   "title": "Verified T2_PORTABLE_BYTECODE Linux XDP eBPF Target (`bpfel` + `EM_BPF` ELF64)",
-  "timestamp_utc": "2026-12-03T20:13:57.691Z",
+  "timestamp_utc": "2026-12-03T20:47:07.519Z",
   "host": "aspen3",
-  "git_commit": "8a222e54a41ff92aa6550d446b6e5a89d34de837",
+  "git_commit": "b93703a97f1d1534294e32b3f1ff8fe6995f8c2a",
   "git_dirty": false,
   "git_replace_objects_disabled": true,
   "provenance_source_mode": "git_show_immutable_commit_plus_pre_post_clean_check",
@@ -59,11 +59,11 @@
       "fuel_bound": 27,
       "max_stack_bytes": 512,
       "llvm_readelf_verified": true,
-      "llvm_readelf_ms": 23.65,
+      "llvm_readelf_ms": 42.48,
       "llvm_objdump_verified": true,
       "llvm_objdump_section": "xdp",
       "llvm_objdump_bytes_equal_elf_and_lean": true,
-      "llvm_objdump_ms": 20.75,
+      "llvm_objdump_ms": 45.25,
       "llvm_objdump_instr_count": 43,
       "llvm_objdump_unknown_count": 0,
       "lean_elf_byte_for_byte_equal": true,
@@ -115,7 +115,7 @@
         "max_observed_steps": 27,
         "proved_fuel_bound": 27,
         "max_observed_stack_bytes": 0,
-        "elapsed_ms": 30.97
+        "elapsed_ms": 79.57
       }
     },
     "xdp_resp_syn_guard": {
@@ -138,11 +138,11 @@
       "fuel_bound": 35,
       "max_stack_bytes": 512,
       "llvm_readelf_verified": true,
-      "llvm_readelf_ms": 8.49,
+      "llvm_readelf_ms": 28.39,
       "llvm_objdump_verified": true,
       "llvm_objdump_section": "xdp",
       "llvm_objdump_bytes_equal_elf_and_lean": true,
-      "llvm_objdump_ms": 8.14,
+      "llvm_objdump_ms": 22.84,
       "llvm_objdump_instr_count": 57,
       "llvm_objdump_unknown_count": 0,
       "lean_elf_byte_for_byte_equal": true,
@@ -194,7 +194,7 @@
         "max_observed_steps": 35,
         "proved_fuel_bound": 35,
         "max_observed_stack_bytes": 0,
-        "elapsed_ms": 32.6
+        "elapsed_ms": 53.13
       }
     }
   },
@@ -211,17 +211,17 @@
     "env_scrubbed": true,
     "nanoda_shell_invocation": "constant_sh_fragment_exec_positional_args",
     "lean_version": "4.35.0",
-    "lean_compile_ms": 7036.65,
-    "leanexport_ms": 787.63,
+    "lean_compile_ms": 25261.29,
+    "leanexport_ms": 2528.2,
     "export_bytes": 16817975,
     "export_blake3": "923b978e4c68c3dfde97267af7338684142d7facbe1a6a32d110c00983188347",
     "nanoda_passed": true,
-    "nanoda_ms": 1911.02,
+    "nanoda_ms": 2460.98,
     "nanoda_stack_size_bytes": 8388608,
     "nanoda_declarations_checked": 3580,
     "leanchecker_paranoid_fresh_passed": true,
     "leanchecker_paranoid_sentinel_verified": true,
-    "leanchecker_paranoid_ms": 47854.58,
+    "leanchecker_paranoid_ms": 68298.06,
     "permitted_axioms_only": true,
     "zero_sorry_ax": true,
     "zero_native_axioms": true,
@@ -434,6 +434,15 @@
         "symbol_st_size_mismatch",
         "xdp_missing_shf_execinstr",
         "objdump_disassembled_byte_mismatch"
+      ],
+      "caught": true
+    },
+    {
+      "name": "nanoda_zero_checked_declarations_rejected",
+      "diagnostic_code": "E_EBPF_NANODA_ZERO_DECLS",
+      "cases_checked": [
+        "nanoda_zero_declarations",
+        "nanoda_missing_sentinel"
       ],
       "caught": true
     }
