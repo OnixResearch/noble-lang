@@ -3,168 +3,181 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NOBLE SSA — 100% Pure-Noble Browser WASM Unikernel MVP</title>
+  <title>NOBLE — Unikernel</title>
   <style>
     :root {
-      --bg: #070a0f;
-      --bg-elev: #0c1118;
-      --panel: #0f151f;
-      --panel-soft: #131c29;
-      --border: #1e293b;
-      --border-hi: #334155;
-      --text: #e6edf7;
-      --text-soft: #cbd5e1;
-      --muted: #8494ad;
-      --dim: #5c6b82;
-      --accent: #38bdf8;
-      --accent-soft: rgba(56, 189, 248, 0.14);
-      --green: #34d399;
-      --green-soft: rgba(52, 211, 153, 0.14);
-      --amber: #fbbf24;
-      --amber-soft: rgba(251, 191, 36, 0.14);
-      --red: #f87171;
-      --red-soft: rgba(248, 113, 113, 0.14);
-      --purple: #a78bfa;
-      --purple-soft: rgba(167, 139, 250, 0.14);
-      --mono: ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      --bg: #ffffff;
+      --surface: #f7f7f8;
+      --surface-alt: #f0f0f2;
+      --ink: #0b0b0c;
+      --ink-2: #3a3a40;
+      --muted: #64646c;
+      --rule: #d8d8de;
+      --rule-light: #e9e9ee;
+      --rule-strong: #0b0b0c;
+      --cobalt: #0047ab;
+      --cobalt-dark: #003580;
+      --cobalt-tint: #eef3fb;
+      --cobalt-rule: #9eb8e4;
+      --err: #b91c1c;
+      --err-tint: #fef2f2;
+      --err-rule: #e6a6a6;
+      --sans: 'Helvetica Neue', Helvetica, -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
+      --mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace;
+      --text-body: 13px;
+      --text-sm: 12px;
+      --text-code: 12.5px;
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
+
     html, body {
       height: 100%;
       background: var(--bg);
-      color: var(--text);
+      color: var(--ink);
       font-family: var(--sans);
-      font-size: 13px;
+      font-size: var(--text-body);
       line-height: 1.45;
       -webkit-font-smoothing: antialiased;
     }
 
+    button, input, select {
+      font: inherit;
+      color: inherit;
+    }
+
     .app {
       display: grid;
-      grid-template-rows: auto auto 1fr;
+      grid-template-rows: auto auto auto 1fr;
       height: 100vh;
       overflow: hidden;
+      background: var(--bg);
     }
 
-    /* ================= TOP HEADER ================= */
+    /* ================= TOP BAR ================= */
     .topbar {
       display: flex;
-      align-items: center;
+      align-items: stretch;
       justify-content: space-between;
-      gap: 12px;
-      padding: 10px 16px;
-      background: linear-gradient(180deg, #101724 0%, #0b1018 100%);
-      border-bottom: 1px solid var(--border);
+      gap: 20px;
+      padding: 0 18px;
+      min-height: 44px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule-strong);
       flex-wrap: wrap;
     }
 
-    .brand {
-      display: flex;
+    .brand-wordmark {
+      display: inline-flex;
       align-items: center;
-      gap: 10px;
-    }
-
-    .brand-dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: var(--green);
-      box-shadow: 0 0 12px rgba(52, 211, 153, 0.8);
-      flex-shrink: 0;
-    }
-
-    .brand-dot.err {
-      background: var(--red);
-      box-shadow: 0 0 12px rgba(248, 113, 113, 0.8);
-    }
-
-    .brand-title {
-      font-family: var(--mono);
-      font-weight: 700;
-      font-size: 13.5px;
-      letter-spacing: 0.05em;
-      color: #f8fafc;
-    }
-
-    .brand-tag {
-      font-family: var(--mono);
-      font-size: 11px;
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: var(--green-soft);
-      border: 1px solid rgba(52, 211, 153, 0.4);
-      color: var(--green);
-      font-weight: 600;
-    }
-
-    .pills {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-
-    .pill {
-      font-family: var(--mono);
-      font-size: 11px;
-      padding: 3px 8px;
-      border-radius: 5px;
-      background: var(--panel-soft);
-      border: 1px solid var(--border);
-      color: var(--muted);
+      font-family: var(--sans);
+      font-weight: 800;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      text-decoration: none;
+      padding: 10px 0;
       white-space: nowrap;
     }
 
-    .pill b { color: var(--text); font-weight: 600; }
-    .pill.ok { border-color: rgba(52, 211, 153, 0.4); color: var(--green); background: var(--green-soft); }
-    .pill.accent { border-color: rgba(56, 189, 248, 0.35); color: var(--accent); background: var(--accent-soft); }
+    .brand-wordmark:hover {
+      color: var(--cobalt);
+    }
 
-    /* ================= ZERO-C ATTESTATION RIBBON ================= */
-    .attest-bar {
+    .site-nav {
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 6px 16px;
-      background: #0a0f17;
-      border-bottom: 1px solid var(--border);
-      font-family: var(--mono);
-      font-size: 11px;
-      color: var(--muted);
+      align-items: stretch;
+      gap: 18px;
       flex-wrap: wrap;
     }
 
-    .attest-group {
+    .nav-link {
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--sans);
+      font-size: var(--text-body);
+      font-weight: 500;
+      color: var(--ink-2);
+      text-decoration: none;
+      border-bottom: 2px solid transparent;
+      padding: 10px 0 8px;
+      white-space: nowrap;
+      transition: color 0.14s ease-out, border-color 0.14s ease-out;
+    }
+
+    .nav-link:hover {
+      color: var(--ink);
+    }
+
+    .nav-link.active {
+      color: var(--ink);
+      font-weight: 700;
+      border-bottom-color: var(--cobalt);
+    }
+
+    /* ================= INTRO & RUNTIME STRIP ================= */
+    .intro-bar {
+      padding: 8px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      font-size: var(--text-body);
+      color: var(--ink-2);
+    }
+
+    .meta-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px 18px;
+      padding: 7px 18px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      flex-wrap: wrap;
+    }
+
+    .meta-group {
       display: flex;
       align-items: center;
       gap: 14px;
       flex-wrap: wrap;
     }
 
-    .attest-item b { color: var(--green); font-weight: 600; }
-    .attest-hash { color: var(--accent); }
-
-    .nav-links {
-      display: flex;
+    .meta-item {
+      display: inline-flex;
       align-items: center;
-      gap: 10px;
+      gap: 5px;
+      white-space: nowrap;
     }
 
-    .nav-links a {
-      color: var(--muted);
-      text-decoration: none;
-      font-family: var(--mono);
-      font-size: 11px;
-      padding: 2px 7px;
-      border-radius: 4px;
-      border: 1px solid transparent;
+    .meta-item b {
+      color: var(--ink);
+      font-weight: 600;
     }
-    .nav-links a:hover {
-      color: var(--text);
-      border-color: var(--border);
-      background: var(--panel);
+
+    .meta-status {
+      color: var(--cobalt);
+      font-weight: 700;
+    }
+
+    .meta-hash {
+      color: var(--cobalt);
+      font-weight: 600;
+    }
+
+    .brand-dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      background: var(--cobalt);
+      flex-shrink: 0;
+    }
+
+    .brand-dot.err {
+      background: var(--err);
     }
 
     /* ================= WORKSPACE ================= */
@@ -172,7 +185,7 @@
       display: grid;
       grid-template-columns: minmax(420px, 1.15fr) minmax(380px, 0.95fr);
       gap: 1px;
-      background: var(--border);
+      background: var(--rule);
       min-height: 0;
       overflow: hidden;
     }
@@ -180,7 +193,7 @@
     .col {
       display: flex;
       flex-direction: column;
-      background: var(--panel);
+      background: var(--bg);
       min-height: 0;
       overflow: hidden;
     }
@@ -189,27 +202,35 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      padding: 8px 14px;
-      background: var(--bg-elev);
-      border-bottom: 1px solid var(--border);
+      gap: 10px;
+      padding: 10px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
       flex-shrink: 0;
+      min-height: 40px;
     }
 
     .section-title {
-      font-family: var(--mono);
-      font-size: 11px;
+      font-family: var(--sans);
+      font-size: var(--text-body);
       font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+
+    .col-meta {
+      font-family: var(--mono);
+      font-size: var(--text-sm);
       color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
     }
 
     /* ================= COMMAND CONSOLE ================= */
     .cmd-controls {
-      padding: 10px 14px;
-      background: var(--bg-elev);
-      border-bottom: 1px solid var(--border);
+      padding: 10px 16px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule);
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -225,25 +246,33 @@
     .cmd-input {
       flex: 1;
       font-family: var(--mono);
-      font-size: 12.5px;
-      color: var(--text);
+      font-size: var(--text-body);
+      color: var(--ink);
       background: var(--bg);
-      border: 1px solid var(--border-hi);
-      border-radius: 5px;
+      border: 1px solid var(--rule);
+      border-radius: 0;
       padding: 6px 10px;
       outline: none;
     }
-    .cmd-input:focus { border-color: var(--accent); }
+
+    .cmd-input:focus {
+      border-color: var(--cobalt);
+    }
 
     .select-box {
       font-family: var(--mono);
-      font-size: 11.5px;
-      color: var(--text);
-      background: var(--panel-soft);
-      border: 1px solid var(--border);
-      border-radius: 5px;
+      font-size: var(--text-sm);
+      color: var(--ink);
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 0;
       padding: 6px 8px;
       outline: none;
+      cursor: pointer;
+    }
+
+    .select-box:focus {
+      border-color: var(--cobalt);
     }
 
     .quick-bar {
@@ -253,88 +282,138 @@
     }
 
     .btn {
-      font-family: var(--mono);
-      font-size: 11px;
-      color: var(--text-soft);
-      background: var(--panel-soft);
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 5px 9px;
+      appearance: none;
+      border: 1px solid var(--rule);
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: var(--text-sm);
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 0;
       cursor: pointer;
-      transition: border-color 0.12s, background 0.12s, color 0.12s;
+      transition: background-color 0.14s ease-out, border-color 0.14s ease-out, color 0.14s ease-out;
+      white-space: nowrap;
     }
-    .btn:hover { border-color: var(--accent); color: #fff; background: #192436; }
-    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .btn-primary { background: #0c4a6e; border-color: #0284c7; color: #e0f2fe; font-weight: 600; }
-    .btn-primary:hover { background: #075985; }
-    .btn-green { background: rgba(16, 185, 129, 0.18); border-color: rgba(52, 211, 153, 0.45); color: var(--green); }
-    .btn-green:hover { background: rgba(16, 185, 129, 0.28); }
-    .btn-amber { background: rgba(245, 158, 11, 0.16); border-color: rgba(251, 191, 36, 0.45); color: var(--amber); }
-    .btn-amber:hover { background: rgba(245, 158, 11, 0.25); }
-    .btn-red { background: rgba(239, 68, 68, 0.14); border-color: rgba(248, 113, 113, 0.45); color: var(--red); }
-    .btn-red:hover { background: rgba(239, 68, 68, 0.24); }
+
+    .btn:hover:not(:disabled) {
+      border-color: var(--ink);
+      background: var(--surface);
+    }
+
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    .btn-primary {
+      border-color: var(--cobalt);
+      background: var(--cobalt);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      border-color: var(--cobalt-dark);
+      background: var(--cobalt-dark);
+      color: #ffffff;
+    }
+
+    .btn-cobalt-outline {
+      border-color: var(--cobalt);
+      background: var(--bg);
+      color: var(--cobalt);
+    }
+
+    .btn-cobalt-outline:hover:not(:disabled) {
+      background: var(--cobalt-tint);
+      border-color: var(--cobalt-dark);
+      color: var(--cobalt-dark);
+    }
+
+    .btn-err {
+      border-color: var(--err-rule);
+      background: var(--bg);
+      color: var(--err);
+    }
+
+    .btn-err:hover:not(:disabled) {
+      border-color: var(--err);
+      background: var(--err-tint);
+      color: var(--err);
+    }
 
     .terminal {
       flex: 1;
       overflow-y: auto;
-      padding: 10px 14px;
+      padding: 12px 16px;
       font-family: var(--mono);
-      font-size: 12px;
-      background: #080c12;
+      font-size: var(--text-sm);
+      line-height: 1.55;
+      background: var(--bg);
       min-height: 150px;
     }
 
     .log-line {
-      padding: 2px 0;
+      padding: 3px 0;
+      border-bottom: 1px solid var(--rule-light);
       white-space: pre-wrap;
       word-break: break-word;
     }
-    .log-sys { color: var(--accent); }
-    .log-ok { color: var(--green); }
-    .log-cmd { color: #f8fafc; font-weight: 600; }
-    .log-warn { color: var(--amber); }
-    .log-err { color: var(--red); }
+
+    .log-line:last-child {
+      border-bottom: 0;
+    }
+
+    .log-sys { color: var(--cobalt); }
+    .log-ok { color: var(--ink); }
+    .log-cmd { color: var(--ink); font-weight: 700; }
+    .log-warn { color: var(--ink-2); font-weight: 600; }
+    .log-err { color: var(--err); font-weight: 600; }
     .log-dim { color: var(--muted); }
 
     /* ================= COLLAPSIBLE SOURCE / WAT INSPECTOR ================= */
     .inspector-box {
-      border-top: 1px solid var(--border);
-      background: var(--bg-elev);
+      border-top: 1px solid var(--rule);
+      background: var(--surface);
       flex-shrink: 0;
     }
 
     .inspector-box summary {
       cursor: pointer;
-      padding: 8px 14px;
-      font-family: var(--mono);
-      font-size: 11px;
+      padding: 9px 16px;
+      font-family: var(--sans);
+      font-size: var(--text-sm);
       font-weight: 700;
-      color: var(--text-soft);
+      color: var(--ink);
       user-select: none;
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 10px;
     }
-    .inspector-box summary:hover { color: #fff; background: var(--panel-soft); }
+
+    .inspector-box summary:hover {
+      color: var(--cobalt);
+    }
 
     .code-tabs {
       display: flex;
       gap: 6px;
-      padding: 6px 14px;
-      border-top: 1px solid var(--border);
-      border-bottom: 1px solid var(--border);
-      background: var(--panel);
+      padding: 8px 16px;
+      border-top: 1px solid var(--rule);
+      border-bottom: 1px solid var(--rule);
+      background: var(--bg);
     }
 
     .code-pre {
       max-height: 240px;
       overflow: auto;
-      padding: 10px 14px;
+      padding: 12px 16px;
       font-family: var(--mono);
-      font-size: 11px;
-      line-height: 1.45;
-      color: #cbd5e1;
-      background: #06090e;
+      font-size: var(--text-sm);
+      line-height: 1.5;
+      color: var(--ink);
+      background: var(--bg);
       white-space: pre;
     }
 
@@ -342,35 +421,34 @@
     .stats-grid {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 6px;
-      padding: 10px 14px;
-      background: var(--bg-elev);
-      border-bottom: 1px solid var(--border);
+      gap: 1px;
+      background: var(--rule);
+      border-bottom: 1px solid var(--rule);
       flex-shrink: 0;
     }
 
     .stat-card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 6px 8px;
+      background: var(--bg);
+      padding: 9px 12px;
     }
+
     .stat-k {
-      font-family: var(--mono);
-      font-size: 10px;
+      font-family: var(--sans);
+      font-size: 11px;
       color: var(--muted);
-      text-transform: uppercase;
     }
+
     .stat-v {
       font-family: var(--mono);
       font-size: 14px;
       font-weight: 700;
-      color: #f8fafc;
+      color: var(--ink);
       margin-top: 2px;
+      font-variant-numeric: tabular-nums;
     }
-    .stat-v.green { color: var(--green); }
-    .stat-v.red { color: var(--red); }
-    .stat-v.accent { color: var(--accent); }
+
+    .stat-v.accent { color: var(--cobalt); }
+    .stat-v.err { color: var(--err); }
 
     .right-split {
       flex: 1;
@@ -385,97 +463,152 @@
       flex-direction: column;
       min-height: 0;
       overflow: hidden;
-      border-bottom: 1px solid var(--border);
+      border-bottom: 1px solid var(--rule);
     }
-    .subpane:last-child { border-bottom: none; }
+
+    .subpane:last-child {
+      border-bottom: 0;
+    }
 
     .scroll-table {
       flex: 1;
       overflow-y: auto;
       font-family: var(--mono);
-      font-size: 11.5px;
+      font-size: var(--text-sm);
+      font-variant-numeric: tabular-nums;
+      background: var(--bg);
     }
 
     table {
       width: 100%;
       border-collapse: collapse;
     }
+
     th {
       position: sticky;
       top: 0;
-      background: var(--panel-soft);
-      color: var(--muted);
+      background: var(--surface);
+      color: var(--ink);
       text-align: left;
-      font-weight: 600;
-      font-size: 10.5px;
-      padding: 5px 10px;
-      border-bottom: 1px solid var(--border);
+      font-weight: 700;
+      font-size: 11px;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--rule);
     }
+
     td {
-      padding: 4px 10px;
-      border-bottom: 1px solid rgba(30, 41, 59, 0.55);
-      color: var(--text-soft);
+      padding: 5px 12px;
+      border-bottom: 1px solid var(--rule-light);
+      color: var(--ink-2);
       vertical-align: top;
     }
-    tr:hover td { background: rgba(56, 189, 248, 0.05); }
+
+    td b {
+      color: var(--ink);
+    }
+
+    tr:hover td {
+      background: var(--surface);
+    }
 
     .badge {
       display: inline-block;
       font-family: var(--mono);
-      font-size: 10px;
+      font-size: 10.5px;
       font-weight: 700;
       padding: 1px 5px;
-      border-radius: 3px;
+      border: 1px solid var(--rule);
+      background: var(--surface);
+      color: var(--ink);
     }
-    .b-tx { background: var(--accent-soft); color: var(--accent); }
-    .b-rx { background: var(--green-soft); color: var(--green); }
-    .b-arp { background: var(--amber-soft); color: var(--amber); }
-    .b-icmp { background: var(--purple-soft); color: var(--purple); }
-    .b-udp { background: rgba(45, 212, 191, 0.16); color: #2dd4bf; }
-    .b-tcp { background: var(--accent-soft); color: var(--accent); }
-    .b-eth { background: var(--red-soft); color: var(--red); }
-    .b-ok { color: var(--green); }
-    .b-bad { color: var(--red); font-weight: 700; }
+
+    .b-tx {
+      border-color: var(--cobalt-rule);
+      background: var(--cobalt-tint);
+      color: var(--cobalt);
+    }
+
+    .b-rx {
+      border-color: var(--rule);
+      background: var(--surface);
+      color: var(--ink);
+    }
+
+    .b-arp, .b-icmp, .b-udp, .b-tcp {
+      border-color: var(--rule);
+      background: var(--bg);
+      color: var(--ink-2);
+    }
+
+    .b-eth {
+      border-color: var(--err-rule);
+      background: var(--err-tint);
+      color: var(--err);
+    }
+
+    .b-ok {
+      color: var(--cobalt);
+      font-weight: 600;
+    }
+
+    .b-bad {
+      color: var(--err);
+      font-weight: 700;
+    }
 
     .empty-msg {
-      padding: 14px;
-      color: var(--dim);
+      padding: 14px 16px;
+      color: var(--muted);
       font-family: var(--mono);
-      font-size: 11.5px;
+      font-size: var(--text-sm);
     }
 
     @media (max-width: 960px) {
-      .workspace { grid-template-columns: 1fr; overflow-y: auto; }
       .app { height: auto; min-height: 100vh; overflow: auto; }
+      .topbar { padding: 0 14px; }
+      .site-nav { gap: 12px; }
+      .intro-bar, .meta-strip { padding-left: 14px; padding-right: 14px; }
+      .workspace { grid-template-columns: 1fr; overflow: visible; }
+      .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+      }
     }
   </style>
 </head>
 <body>
   <div class="app">
     <header class="topbar">
-      <div class="brand">
-        <span id="statusDot" class="brand-dot"></span>
-        <span class="brand-title">NOBLE SSA // PURE WASM UNIKERNEL MVP</span>
-        <span class="brand-tag">0 LINES OF C · 0 CLANG · 0 WASM-LD</span>
-      </div>
-      <div class="pills">
-        <span id="pillState" class="pill ok">BOOTING...</span>
-        <span class="pill">WASM <b id="pillBytes">—</b></span>
-        <span class="pill">COMPILE <b id="pillCompile">—</b></span>
-        <span class="pill accent">IP <b id="pillIp">10.0.2.15</b></span>
-        <span class="pill">MAC <b id="pillMac">52:54:00:4e:4f:42</b></span>
-      </div>
+      <a class="brand-wordmark" href="../index.html">NOBLE</a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a class="nav-link" href="../index.html">Studio</a>
+        <a class="nav-link" href="../demos/dashboard/index.html">Dashboard</a>
+        <a class="nav-link active" aria-current="page" href="./index.html">Unikernel</a>
+        <a class="nav-link" href="../demos/rwkv/index.html">RWKV</a>
+        <a class="nav-link" href="../demos/game/index.html">Snake</a>
+        <a class="nav-link" href="../unikernel.html">Hybrid C</a>
+      </nav>
     </header>
 
-    <div class="attest-bar">
-      <div class="attest-group">
-        <span class="attest-item">COMPILER: <b>../nssa-to-wasm.mjs (live in-browser)</b></span>
-        <span class="attest-item">SOURCE BLAKE3: <span id="srcHash" class="attest-hash">—</span></span>
-        <span class="attest-item">WASM BLAKE3: <span id="wasmHash" class="attest-hash">—</span></span>
+    <div class="intro-bar">
+      A minimal network server written in Noble, compiled to WebAssembly, and connected to a virtual network inside this tab. Send commands below to test it.
+    </div>
+
+    <div class="meta-strip">
+      <div class="meta-group">
+        <span class="meta-item"><span id="statusDot" class="brand-dot"></span><span id="pillState" class="meta-status">BOOTING...</span></span>
+        <span class="meta-item">WASM <b id="pillBytes">—</b></span>
+        <span class="meta-item">Compile <b id="pillCompile">—</b></span>
+        <span class="meta-item">IP <b id="pillIp">10.0.2.15</b></span>
+        <span class="meta-item">MAC <b id="pillMac">52:54:00:4e:4f:42</b></span>
       </div>
-      <div class="nav-links">
-        <a href="../index.html">← Noble Studio</a>
-        <a href="../unikernel.html">Hybrid Unikernel</a>
+      <div class="meta-group">
+        <span class="meta-item">Source BLAKE3 <span id="srcHash" class="meta-hash">—</span></span>
+        <span class="meta-item">WASM BLAKE3 <span id="wasmHash" class="meta-hash">—</span></span>
       </div>
     </div>
 
@@ -483,17 +616,17 @@
       <!-- LEFT COLUMN: Interactive Console + Collapsible .nssa / WAT Inspector -->
       <section class="col">
         <div class="section-head">
-          <span class="section-title">L2 Ethernet Command Console (Guest Runs 100% Pure Noble SSA)</span>
-          <span id="tcpBadge" class="pill">TCP :6379 READY</span>
+          <span class="section-title">Command console</span>
+          <span id="tcpBadge" class="col-meta">TCP :6379 READY</span>
         </div>
 
         <div class="cmd-controls">
           <div class="cmd-row">
-            <select id="transportSel" class="select-box" title="L4 Transport">
+            <select id="transportSel" class="select-box" title="Transport protocol">
               <option value="tcp" selected>TCP :6379</option>
               <option value="udp">UDP :6379</option>
             </select>
-            <select id="wireSel" class="select-box" title="Wire Format">
+            <select id="wireSel" class="select-box" title="Wire format">
               <option value="resp2" selected>RESP2</option>
               <option value="inline">Inline</option>
             </select>
@@ -507,11 +640,11 @@
             <button class="btn" data-cmd="DEL btc">DEL btc</button>
             <button class="btn" data-cmd="DBSIZE">DBSIZE</button>
             <button class="btn" data-cmd="INFO">INFO</button>
-            <button id="btnIcmp" class="btn btn-green">ICMP Ping</button>
-            <button id="btnArp" class="btn btn-green">ARP Resolve</button>
-            <button id="btnSuite" class="btn btn-primary">Run Full Suite</button>
-            <button id="btnBench" class="btn btn-amber">Benchmark 5,000×</button>
-            <button id="btnBad" class="btn btn-red">Bad Checksum Test</button>
+            <button id="btnIcmp" class="btn">ICMP Ping</button>
+            <button id="btnArp" class="btn">ARP Resolve</button>
+            <button id="btnSuite" class="btn btn-cobalt-outline">Run Full Suite</button>
+            <button id="btnBench" class="btn">Benchmark 5,000×</button>
+            <button id="btnBad" class="btn btn-err">Bad Checksum Test</button>
             <button id="btnReset" class="btn">Reset</button>
           </div>
         </div>
@@ -520,13 +653,13 @@
 
         <details class="inspector-box">
           <summary>
-            <span>Inspect Pure Noble SSA Source (pure_unikernel.nssa) &amp; Compiled WAT Disassembly</span>
-            <span id="inspectorMeta" class="log-dim">click to expand</span>
+            <span>Inspect source (pure_unikernel.nssa) and compiled WAT</span>
+            <span id="inspectorMeta" class="col-meta">click to expand</span>
           </summary>
           <div class="code-tabs">
             <button id="tabNssa" class="btn btn-primary">pure_unikernel.nssa</button>
             <button id="tabWat" class="btn">Compiled WAT</button>
-            <button id="btnDownloadWasm" class="btn btn-green">Download .wasm</button>
+            <button id="btnDownloadWasm" class="btn">Download .wasm</button>
           </div>
           <pre id="codeView" class="code-pre">Loading...</pre>
         </details>
@@ -535,26 +668,26 @@
       <!-- RIGHT COLUMN: Telemetry + Live KV Table + L2/L3/L4 Packet Inspector -->
       <section class="col">
         <div class="section-head">
-          <span class="section-title">Live %world Telemetry (Shared env.memory)</span>
-          <span id="benchBadge" class="pill">—</span>
+          <span class="section-title">Guest state &amp; network</span>
+          <span id="benchBadge" class="col-meta">—</span>
         </div>
 
         <div class="stats-grid">
           <div class="stat-card"><div class="stat-k">RX Frames</div><div id="stRx" class="stat-v">0</div></div>
-          <div class="stat-card"><div class="stat-k">TX Replies</div><div id="stTx" class="stat-v green">0</div></div>
-          <div class="stat-card"><div class="stat-k">ARP / ICMP</div><div id="stArpIcmp" class="stat-v accent">0 / 0</div></div>
-          <div class="stat-card"><div class="stat-k">KV Ops</div><div id="stKvOps" class="stat-v green">0</div></div>
+          <div class="stat-card"><div class="stat-k">TX Replies</div><div id="stTx" class="stat-v accent">0</div></div>
+          <div class="stat-card"><div class="stat-k">ARP / ICMP</div><div id="stArpIcmp" class="stat-v">0 / 0</div></div>
+          <div class="stat-card"><div class="stat-k">KV Ops</div><div id="stKvOps" class="stat-v accent">0</div></div>
           <div class="stat-card"><div class="stat-k">Live Keys</div><div id="stKeys" class="stat-v">0 / 256</div></div>
           <div class="stat-card"><div class="stat-k">UDP / TCP Ops</div><div id="stUdpTcp" class="stat-v">0 / 0</div></div>
           <div class="stat-card"><div class="stat-k">SYN / FIN</div><div id="stTcpCtrl" class="stat-v">0 / 0</div></div>
-          <div class="stat-card"><div class="stat-k">Rejected</div><div id="stRej" class="stat-v red">0</div></div>
+          <div class="stat-card"><div class="stat-k">Rejected</div><div id="stRej" class="stat-v err">0</div></div>
         </div>
 
         <div class="right-split">
           <div class="subpane">
             <div class="section-head">
-              <span class="section-title">Live Open-Addressed KV Table (256 × 64 B in %world)</span>
-              <span id="kvCountTag" class="pill">0 live keys</span>
+              <span class="section-title">Key-value store (256 × 64 B)</span>
+              <span id="kvCountTag" class="col-meta">0 live keys</span>
             </div>
             <div id="kvWrap" class="scroll-table">
               <div class="empty-msg">No keys stored yet. Try SET btc 98500.</div>
@@ -563,7 +696,7 @@
 
           <div class="subpane">
             <div class="section-head">
-              <span class="section-title">Live L2/L3/L4 Ethernet Packet Inspector</span>
+              <span class="section-title">Ethernet packet trace</span>
               <button id="btnClearLog" class="btn">Clear</button>
             </div>
             <div id="pktWrap" class="scroll-table">
@@ -676,17 +809,17 @@
         vm = await PureNobleUnikernel.boot('./pure_unikernel.nssa');
         const st = vm.getStats();
         $('statusDot').className = 'brand-dot';
-        $('pillState').textContent = vm.bootOk ? 'BOOTED (PURE NOBLE)' : 'BOOT ERROR';
+        $('pillState').textContent = vm.bootOk ? 'BOOTED' : 'BOOT ERROR';
         $('pillBytes').textContent = `${vm.wasmSizeBytes.toLocaleString()} B`;
         $('pillCompile').textContent = `${vm.compileMs} ms`;
         $('pillIp').textContent = st.guestIp;
         $('pillMac').textContent = st.guestMac;
-        $('srcHash').textContent = vm.sourceBlake3.slice(0, 24) + '…';
+        $('srcHash').textContent = vm.sourceBlake3.slice(0, 16) + '…';
         $('srcHash').title = vm.sourceBlake3;
-        $('wasmHash').textContent = vm.wasmBlake3.slice(0, 24) + '…';
+        $('wasmHash').textContent = vm.wasmBlake3.slice(0, 16) + '…';
         $('wasmHash').title = vm.wasmBlake3;
 
-        log(`[BOOT] Compiled pure_unikernel.nssa → ${vm.wasmSizeBytes} B WebAssembly 1.0 in ${vm.compileMs} ms (0 lines of C, 0 Clang, 0 wasm-ld)`, 'log-ok');
+        log(`[BOOT] Compiled pure_unikernel.nssa → ${vm.wasmSizeBytes} B WebAssembly 1.0 in ${vm.compileMs} ms`, 'log-ok');
         log(`[HASH] .nssa BLAKE3 = ${vm.sourceBlake3}`, 'log-sys');
         log(`[HASH] .wasm BLAKE3 = ${vm.wasmBlake3}`, 'log-sys');
 
@@ -730,7 +863,7 @@
 
     function runFullSuite() {
       if (!vm) return;
-      log('=== Running Full Pure-Noble L2/L3/L4 Conformance Suite ===', 'log-sys');
+      log('=== Running Full L2/L3/L4 Conformance Suite ===', 'log-sys');
       try {
         const arp = vm.arpResolve();
         log(`[PASS] ARP: ${arp.ip} is at ${arp.mac}`, 'log-ok');

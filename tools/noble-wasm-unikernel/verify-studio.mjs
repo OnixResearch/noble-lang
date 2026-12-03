@@ -47,7 +47,7 @@ async function main() {
   const unikernelHtml = fs.readFileSync(path.join(__dirname, 'unikernel.html'), 'utf8');
 
   assert.ok(!/https?:\/\//i.test(indexHtml), 'index.html must contain ZERO external http:// or https:// URLs');
-  assert.ok(indexHtml.includes('NOBLE SSA'), 'index.html must be the Pure Noble SSA Studio');
+  assert.ok(indexHtml.includes('NOBLE'), 'index.html must be the NOBLE Studio');
   assert.ok(indexHtml.includes('./studio.mjs'), 'index.html must import ./studio.mjs');
   assert.ok(indexHtml.includes('./unikernel.html'), 'index.html must link to ./unikernel.html');
   assert.ok(indexHtml.includes('bootFromLocation'), 'index.html must auto-boot from URL params');

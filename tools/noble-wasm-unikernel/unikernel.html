@@ -3,236 +3,342 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Noble Browser WASM Unikernel Console</title>
+  <title>NOBLE — Hybrid C</title>
   <style>
     :root {
-      --bg: #080b10;
-      --panel: #0e131b;
-      --panel-alt: #131a25;
-      --border: #1e293b;
-      --border-hi: #334155;
-      --text: #e2e8f0;
-      --muted: #8b9bb4;
-      --accent: #38bdf8;
-      --green: #34d399;
-      --amber: #fbbf24;
-      --red: #f87171;
-      --purple: #a78bfa;
-      --mono: ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      --bg: #ffffff;
+      --surface: #f7f7f8;
+      --surface-alt: #f0f0f2;
+      --ink: #0b0b0c;
+      --ink-2: #3a3a40;
+      --muted: #64646c;
+      --rule: #d8d8de;
+      --rule-light: #e9e9ee;
+      --rule-strong: #0b0b0c;
+      --cobalt: #0047ab;
+      --cobalt-dark: #003580;
+      --cobalt-tint: #eef3fb;
+      --cobalt-rule: #9eb8e4;
+      --err: #b91c1c;
+      --err-tint: #fef2f2;
+      --err-rule: #e6a6a6;
+      --sans: 'Helvetica Neue', Helvetica, -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
+      --mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace;
+      --text-body: 13px;
+      --text-sm: 12px;
+      --text-code: 12.5px;
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
+
     html, body {
       height: 100%;
       background: var(--bg);
-      color: var(--text);
+      color: var(--ink);
       font-family: var(--sans);
-      font-size: 13px;
+      font-size: var(--text-body);
       line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
       overflow: hidden;
+    }
+
+    button, input, select, textarea {
+      font: inherit;
+      color: inherit;
     }
 
     .app {
       display: grid;
-      grid-template-rows: auto 1fr;
+      grid-template-rows: auto auto auto 1fr;
       height: 100vh;
+      overflow: hidden;
+      background: var(--bg);
     }
 
-    /* Top Hardware Status Rail */
+    /* ================= TOP BAR ================= */
+    .topbar {
+      display: flex;
+      align-items: stretch;
+      justify-content: space-between;
+      gap: 20px;
+      padding: 0 18px;
+      min-height: 44px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule-strong);
+      flex-wrap: wrap;
+    }
+
+    .brand-wordmark {
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--sans);
+      font-weight: 800;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      text-decoration: none;
+      padding: 10px 0;
+      white-space: nowrap;
+    }
+
+    .brand-wordmark:hover {
+      color: var(--cobalt);
+    }
+
+    .site-nav {
+      display: flex;
+      align-items: stretch;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+
+    .nav-link {
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--sans);
+      font-size: var(--text-body);
+      font-weight: 500;
+      color: var(--ink-2);
+      text-decoration: none;
+      border-bottom: 2px solid transparent;
+      padding: 10px 0 8px;
+      white-space: nowrap;
+      transition: color 0.14s ease-out, border-color 0.14s ease-out;
+    }
+
+    .nav-link:hover {
+      color: var(--ink);
+    }
+
+    .nav-link.active {
+      color: var(--ink);
+      font-weight: 700;
+      border-bottom-color: var(--cobalt);
+    }
+
+    /* ================= INTRO & CONTROL RAIL ================= */
+    .intro-bar {
+      padding: 8px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      font-size: var(--text-body);
+      color: var(--ink-2);
+    }
+
     .rail {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 10px;
-      padding: 10px 14px;
-      background: linear-gradient(180deg, #111824 0%, #0c1119 100%);
-      border-bottom: 1px solid var(--border);
+      justify-content: space-between;
+      gap: 10px 16px;
+      padding: 8px 18px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule);
     }
 
-    .brand {
+    .rail-controls {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 8px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      font-family: var(--mono);
-      font-size: 13px;
-      color: #f8fafc;
-      margin-right: 4px;
-    }
-    .brand-dot {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      background: var(--accent);
-      box-shadow: 0 0 10px var(--accent);
     }
 
     .switcher {
       display: flex;
       align-items: center;
       gap: 6px;
-      background: var(--bg);
-      padding: 3px;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-    }
-    .switcher select, .btn {
-      font-family: var(--mono);
-      font-size: 11.5px;
-      color: var(--text);
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 5px 9px;
-      cursor: pointer;
-      transition: border-color 0.12s, background 0.12s;
-    }
-    .switcher select {
-      border: none;
-      background: transparent;
-      padding: 4px 6px;
-      outline: none;
-    }
-    .btn:hover { border-color: var(--accent); background: #182334; }
-    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .btn-primary {
-      background: #0c4a6e;
-      border-color: #0284c7;
-      color: #e0f2fe;
-    }
-    .btn-primary:hover { background: #075985; }
-    .btn-danger {
-      background: #450a0a;
-      border-color: #b91c1c;
-      color: #fecaca;
-    }
-    .btn-amber {
-      background: #451a03;
-      border-color: #b45309;
-      color: #fde68a;
     }
 
-    .pills {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 6px;
-      margin-left: auto;
-    }
-    .pill {
+    .switcher select, .select-input {
       font-family: var(--mono);
-      font-size: 11px;
-      padding: 3px 8px;
-      border-radius: 4px;
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
-      color: var(--muted);
+      font-size: var(--text-sm);
+      color: var(--ink);
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 0;
+      padding: 5px 8px;
+      outline: none;
+      cursor: pointer;
+    }
+
+    .switcher select:focus, .select-input:focus {
+      border-color: var(--cobalt);
+    }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--rule);
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: var(--text-sm);
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 0;
+      cursor: pointer;
+      transition: background-color 0.14s ease-out, border-color 0.14s ease-out, color 0.14s ease-out;
       white-space: nowrap;
     }
-    .pill b { color: var(--text); font-weight: 600; }
-    .pill.state-booted {
-      background: rgba(52, 211, 153, 0.12);
-      border-color: rgba(52, 211, 153, 0.45);
-      color: var(--green);
-      font-weight: 700;
+
+    .btn:hover:not(:disabled) {
+      border-color: var(--ink);
+      background: var(--surface);
     }
-    .pill.state-stub {
-      background: rgba(251, 191, 36, 0.14);
-      border-color: rgba(251, 191, 36, 0.5);
-      color: var(--amber);
-      font-weight: 700;
+
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: default;
     }
-    .pill.state-tamper {
-      background: rgba(248, 113, 113, 0.15);
-      border-color: rgba(248, 113, 113, 0.55);
-      color: var(--red);
-      font-weight: 700;
+
+    .btn-primary {
+      border-color: var(--cobalt);
+      background: var(--cobalt);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      border-color: var(--cobalt-dark);
+      background: var(--cobalt-dark);
+      color: #ffffff;
     }
 
     .toggle-wrap {
       display: flex;
       align-items: center;
-      gap: 6px;
-      padding-left: 6px;
-      border-left: 1px solid var(--border);
+      gap: 10px;
+      padding-left: 10px;
+      border-left: 1px solid var(--rule);
     }
+
     .toggle-label {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
+      gap: 5px;
       font-family: var(--mono);
-      font-size: 11px;
-      color: var(--muted);
+      font-size: var(--text-sm);
+      color: var(--ink-2);
       cursor: pointer;
       user-select: none;
+      white-space: nowrap;
     }
-    .toggle-label input { accent-color: var(--amber); cursor: pointer; }
-    .toggle-label.tamper input { accent-color: var(--red); }
 
-    /* Main 2-column split */
+    .toggle-label input {
+      accent-color: var(--cobalt);
+      cursor: pointer;
+    }
+
+    .toggle-label.tamper input {
+      accent-color: var(--err);
+    }
+
+    .status-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .status-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+    }
+
+    .status-item b {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .status-sq {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      background: var(--cobalt);
+      flex-shrink: 0;
+    }
+
+    .status-state {
+      font-weight: 700;
+      color: var(--cobalt);
+    }
+
+    .status-state.state-booted { color: var(--cobalt); }
+    .status-state.state-stub { color: var(--ink); }
+    .status-state.state-tamper { color: var(--err); }
+
+    /* ================= MAIN 2-COLUMN SPLIT ================= */
     .main {
       display: grid;
       grid-template-columns: minmax(420px, 1.05fr) minmax(420px, 0.95fr);
-      height: 100%;
+      gap: 1px;
+      background: var(--rule);
       min-height: 0;
+      overflow: hidden;
     }
 
     .pane {
       display: flex;
       flex-direction: column;
       min-height: 0;
-      border-right: 1px solid var(--border);
+      background: var(--bg);
+      overflow: hidden;
     }
-    .pane:last-child { border-right: none; }
 
     .pane-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      padding: 8px 12px;
-      background: var(--panel);
-      border-bottom: 1px solid var(--border);
+      gap: 10px;
+      padding: 0 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      min-height: 40px;
+      flex-shrink: 0;
+      flex-wrap: wrap;
     }
+
     .pane-title {
-      font-family: var(--mono);
-      font-size: 11.5px;
-      text-transform: uppercase;
-      letter-spacing: 0.07em;
-      color: var(--muted);
+      font-family: var(--sans);
+      font-size: var(--text-body);
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+      padding: 8px 0;
     }
 
     .tabs {
       display: flex;
-      gap: 4px;
+      align-items: stretch;
+      gap: 0;
     }
+
     .tab {
-      font-family: var(--mono);
-      font-size: 11px;
-      padding: 4px 9px;
-      border-radius: 4px;
+      appearance: none;
+      border: 0;
+      border-bottom: 2px solid transparent;
       background: transparent;
-      border: 1px solid transparent;
       color: var(--muted);
-      cursor: pointer;
-    }
-    .tab:hover { color: var(--text); background: var(--panel-alt); }
-    .tab.active {
-      background: var(--panel-alt);
-      border-color: var(--border-hi);
-      color: var(--accent);
+      font-family: var(--sans);
+      font-size: var(--text-sm);
       font-weight: 600;
+      padding: 10px 10px 8px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 0.14s ease-out, border-color 0.14s ease-out;
     }
-    .tab-badge {
-      display: inline-block;
-      margin-left: 4px;
-      padding: 0 4px;
-      border-radius: 3px;
-      font-size: 9.5px;
-      background: rgba(56, 189, 248, 0.15);
-      color: var(--accent);
+
+    .tab:hover {
+      color: var(--ink);
+    }
+
+    .tab.active {
+      color: var(--cobalt);
+      border-bottom-color: var(--cobalt);
     }
 
     .panel-body {
@@ -242,6 +348,7 @@
       min-height: 0;
       overflow: hidden;
     }
+
     .panel-view {
       display: none;
       flex: 1;
@@ -249,6 +356,7 @@
       min-height: 0;
       overflow: hidden;
     }
+
     .panel-view.active { display: flex; }
 
     /* Preset & Action Strips */
@@ -256,55 +364,89 @@
       display: flex;
       flex-wrap: wrap;
       gap: 5px;
-      padding: 8px 12px;
-      background: #0b1017;
-      border-bottom: 1px solid var(--border);
+      padding: 8px 16px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule);
+      flex-shrink: 0;
     }
+
     .chip {
+      appearance: none;
       font-family: var(--mono);
-      font-size: 11px;
-      padding: 3px 8px;
-      border-radius: 4px;
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
-      color: #cbd5e1;
+      font-size: var(--text-sm);
+      padding: 4px 8px;
+      border-radius: 0;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      color: var(--ink-2);
       cursor: pointer;
+      transition: border-color 0.14s ease-out, color 0.14s ease-out, background-color 0.14s ease-out;
     }
-    .chip:hover { border-color: var(--accent); color: #fff; }
+
+    .chip:hover {
+      border-color: var(--ink);
+      color: var(--ink);
+      background: var(--bg);
+    }
 
     /* Terminal Output */
     .terminal-out {
       flex: 1;
       overflow-y: auto;
-      padding: 10px 12px;
+      padding: 12px 16px;
       font-family: var(--mono);
-      font-size: 12px;
-      background: #070a0f;
+      font-size: var(--text-sm);
+      background: var(--bg);
     }
+
     .entry {
       margin-bottom: 10px;
       padding-bottom: 8px;
-      border-bottom: 1px dashed #17202e;
+      border-bottom: 1px solid var(--rule-light);
     }
+
+    .entry:last-child {
+      border-bottom: 0;
+    }
+
     .entry-head {
       display: flex;
       justify-content: space-between;
       gap: 8px;
       margin-bottom: 3px;
     }
-    .cmd-text { color: var(--accent); font-weight: 600; }
-    .rtt-tag { color: var(--green); font-size: 11px; }
+
+    .cmd-text {
+      color: var(--ink);
+      font-weight: 700;
+    }
+
+    .rtt-tag {
+      color: var(--cobalt);
+      font-size: var(--text-sm);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
     .resp-body {
-      color: #e2e8f0;
+      color: var(--ink-2);
       white-space: pre-wrap;
       word-break: break-word;
     }
-    .resp-body.err { color: var(--red); }
-    .resp-body.ok { color: var(--green); }
+
+    .resp-body.err {
+      color: var(--err);
+      font-weight: 600;
+    }
+
+    .resp-body.ok {
+      color: var(--ink);
+    }
+
     .wire-meta {
-      margin-top: 3px;
-      font-size: 10.5px;
-      color: #64748b;
+      margin-top: 4px;
+      font-size: 11px;
+      color: var(--muted);
       white-space: pre-wrap;
       word-break: break-all;
     }
@@ -313,128 +455,162 @@
     .input-row {
       display: flex;
       gap: 6px;
-      padding: 9px 12px;
-      background: var(--panel);
-      border-top: 1px solid var(--border);
+      padding: 9px 16px;
+      background: var(--surface);
+      border-top: 1px solid var(--rule);
+      flex-shrink: 0;
     }
+
     .prompt-prefix {
       display: flex;
       align-items: center;
       font-family: var(--mono);
-      font-size: 12px;
-      color: var(--green);
+      font-size: var(--text-sm);
+      color: var(--cobalt);
+      font-weight: 600;
       white-space: nowrap;
     }
-    .text-input, .textarea-input, .select-input {
+
+    .text-input, .textarea-input {
       font-family: var(--mono);
-      font-size: 12px;
-      background: #070a0f;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 5px;
+      font-size: var(--text-body);
+      background: var(--bg);
+      color: var(--ink);
+      border: 1px solid var(--rule);
+      border-radius: 0;
       padding: 6px 9px;
       outline: none;
     }
+
     .text-input { flex: 1; }
-    .text-input:focus, .textarea-input:focus, .select-input:focus {
-      border-color: var(--accent);
+
+    .text-input:focus, .textarea-input:focus {
+      border-color: var(--cobalt);
     }
 
     .form-area {
-      padding: 10px 12px;
+      padding: 10px 16px;
       display: flex;
       flex-direction: column;
       gap: 8px;
-      background: #0b1017;
-      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      flex-shrink: 0;
     }
-    .form-row { display: flex; gap: 6px; align-items: center; }
-    .textarea-input { width: 100%; min-height: 54px; resize: vertical; }
 
-    /* Right Pane Telemetry Grid */
+    .form-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .textarea-input {
+      width: 100%;
+      min-height: 54px;
+      resize: vertical;
+    }
+
+    /* Right Pane Telemetry Grid (Flat Swiss Hairline Grid) */
     .metrics-grid {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 6px;
-      padding: 10px 12px;
-      background: #0b1017;
-      border-bottom: 1px solid var(--border);
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--rule);
+      border-bottom: 1px solid var(--rule);
+      flex-shrink: 0;
     }
+
     .metric {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 6px 8px;
+      background: var(--bg);
+      padding: 9px 12px;
     }
+
     .metric-label {
-      font-family: var(--mono);
-      font-size: 10px;
-      text-transform: uppercase;
+      font-family: var(--sans);
+      font-size: 11px;
       color: var(--muted);
-      letter-spacing: 0.04em;
     }
+
     .metric-val {
       font-family: var(--mono);
-      font-size: 15px;
+      font-size: 14px;
       font-weight: 700;
-      color: #f8fafc;
+      color: var(--ink);
       margin-top: 2px;
+      font-variant-numeric: tabular-nums;
     }
+
     .metric-sub {
       font-family: var(--mono);
-      font-size: 9.5px;
-      color: #64748b;
+      font-size: 10.5px;
+      color: var(--muted);
+      margin-top: 1px;
+      font-variant-numeric: tabular-nums;
     }
 
     /* Packet Table */
     .pkt-table-wrap {
       flex: 1;
       overflow-y: auto;
-      background: #070a0f;
+      background: var(--bg);
     }
+
     table.pkt-table {
       width: 100%;
       border-collapse: collapse;
       font-family: var(--mono);
-      font-size: 11px;
+      font-size: var(--text-sm);
+      font-variant-numeric: tabular-nums;
     }
+
     table.pkt-table th {
       position: sticky;
       top: 0;
-      background: var(--panel);
-      color: var(--muted);
+      background: var(--surface);
+      color: var(--ink);
       text-align: left;
-      padding: 5px 8px;
-      border-bottom: 1px solid var(--border);
-      font-weight: 600;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--rule);
+      font-weight: 700;
+      font-size: 11px;
     }
+
     table.pkt-table td {
-      padding: 4px 8px;
-      border-bottom: 1px solid #111824;
+      padding: 5px 12px;
+      border-bottom: 1px solid var(--rule-light);
+      color: var(--ink-2);
       vertical-align: top;
     }
-    .dir-tx { color: var(--accent); font-weight: 700; }
-    .dir-rx { color: var(--green); font-weight: 700; }
-    .proto-arp { color: var(--amber); }
-    .proto-icmp { color: var(--purple); }
-    .proto-tcp { color: #e2e8f0; }
+
+    table.pkt-table tr:hover td {
+      background: var(--surface);
+    }
+
+    .dir-tx { color: var(--cobalt); font-weight: 700; }
+    .dir-rx { color: var(--ink); font-weight: 700; }
+    .proto-arp { color: var(--ink-2); font-weight: 600; }
+    .proto-icmp { color: var(--cobalt); font-weight: 600; }
+    .proto-tcp { color: var(--ink); }
 
     .serial-view, .manifest-view {
       flex: 1;
       overflow-y: auto;
-      padding: 10px 12px;
-      background: #070a0f;
+      padding: 12px 16px;
+      background: var(--bg);
       font-family: var(--mono);
-      font-size: 11.5px;
+      font-size: var(--text-sm);
+      line-height: 1.5;
+      color: var(--ink-2);
       white-space: pre-wrap;
       word-break: break-word;
     }
-    .serial-line { margin-bottom: 3px; color: #cbd5e1; }
-    .serial-line.ok { color: var(--green); }
-    .serial-line.err { color: var(--red); font-weight: 700; }
-    .serial-line.b3 { color: var(--accent); }
 
-    /* Noble SSA -> WASM Live Compiler Panel */
+    .serial-line { margin-bottom: 3px; color: var(--ink-2); }
+    .serial-line.ok { color: var(--ink); font-weight: 600; }
+    .serial-line.err { color: var(--err); font-weight: 700; }
+    .serial-line.b3 { color: var(--cobalt); }
+
+    /* Noble -> WASM Live Compiler Panel */
     .nssa-split {
       flex: 1;
       display: grid;
@@ -442,120 +618,156 @@
       min-height: 0;
       overflow: hidden;
     }
+
     .nssa-editor-wrap, .nssa-out-wrap {
       display: flex;
       flex-direction: column;
       min-height: 0;
-      border-bottom: 1px solid var(--border);
+      border-bottom: 1px solid var(--rule);
     }
-    .nssa-out-wrap { border-bottom: none; }
+
+    .nssa-out-wrap { border-bottom: 0; }
+
     .nssa-subhead {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 5px 12px;
-      background: var(--panel);
-      border-bottom: 1px solid var(--border);
+      padding: 6px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
       font-family: var(--mono);
-      font-size: 10.5px;
+      font-size: 11px;
       color: var(--muted);
     }
+
     .nssa-editor {
       flex: 1;
       width: 100%;
       resize: none;
-      border: none;
+      border: 0;
       outline: none;
-      padding: 10px 12px;
-      background: #070a0f;
-      color: #e2e8f0;
+      padding: 10px 16px;
+      background: var(--bg);
+      color: var(--ink);
       font-family: var(--mono);
-      font-size: 11.5px;
+      font-size: var(--text-code);
       line-height: 1.5;
       tab-size: 2;
     }
+
     .nssa-wat {
       flex: 1;
       overflow-y: auto;
-      padding: 10px 12px;
-      background: #06090e;
-      color: #93c5fd;
+      padding: 10px 16px;
+      background: var(--bg);
+      color: var(--ink);
       font-family: var(--mono);
-      font-size: 11px;
+      font-size: var(--text-sm);
       line-height: 1.45;
       white-space: pre;
     }
+
     .nssa-status {
-      padding: 6px 12px;
-      background: #0b1017;
-      border-bottom: 1px solid var(--border);
+      padding: 7px 16px;
+      background: var(--cobalt-tint);
+      border-bottom: 1px solid var(--rule);
+      border-left: 3px solid var(--cobalt);
       font-family: var(--mono);
-      font-size: 11px;
-      color: var(--green);
+      font-size: var(--text-sm);
+      color: var(--ink);
       white-space: pre-wrap;
       word-break: break-all;
+      flex-shrink: 0;
     }
-    .nssa-status.err { color: var(--red); }
+
+    .nssa-status.err {
+      background: var(--err-tint);
+      border-left-color: var(--err);
+      color: var(--err);
+      font-weight: 600;
+    }
 
     @media (max-width: 980px) {
       html, body { overflow: auto; }
-      .main { grid-template-columns: 1fr; }
-      .metrics-grid { grid-template-columns: repeat(2, 1fr); }
+      .app { height: auto; min-height: 100vh; overflow: auto; }
+      .topbar, .intro-bar, .rail { padding-left: 14px; padding-right: 14px; }
+      .site-nav { gap: 12px; }
+      .main { grid-template-columns: 1fr; overflow: visible; }
+      .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+      }
     }
   </style>
 </head>
 <body>
   <div class="app">
-    <!-- TOP HARDWARE STATUS RAIL -->
-    <header class="rail">
-      <div class="brand">
-        <span class="brand-dot" id="brandDot"></span>
-        NOBLE WASM UNIKERNEL
-      </div>
-
-      <div class="switcher">
-        <select id="guestSelect" title="Select Built-In Unikernel Guest">
-          <option value="./noble-resp.wasm">noble-resp.wasm (RESP2 :6379)</option>
-          <option value="./noble-http.wasm">noble-http.wasm (HTTP/1.1 :8080)</option>
-        </select>
-        <button class="btn" id="btnLoadCustom" title="Boot any custom .wasm built against wasm_app.h">Load custom .wasm…</button>
-        <input type="file" id="customWasmFile" accept=".wasm" style="display:none" />
-      </div>
-
-      <div class="toggle-wrap">
-        <button class="btn btn-primary" id="btnReboot">Reboot</button>
-        <label class="toggle-label tamper" title="Flip 1 bit inside the Noble-SSA compiled .wasm kernel bytes before BLAKE3 check">
-          <input type="checkbox" id="chkTamper" /> Tamper Hash
-        </label>
-        <label class="toggle-label" title="Bind stubbed kernel (proves Noble-SSA WASM kernel is causally on hot path)">
-          <input type="checkbox" id="chkStub" /> Stub Kernel
-        </label>
-      </div>
-
-      <div class="pills">
-        <a href="./" class="btn" style="text-decoration:none" title="Return to Pure Noble SSA Studio">← Pure Noble Studio</a>
-        <span class="pill">APP <b id="pillApp">—</b></span>
-        <span class="pill">BOOT <b id="pillBoot">—</b></span>
-        <span class="pill">WASM <b id="pillSize">—</b></span>
-        <span class="pill">NSSA <b id="pillKernel">—</b></span>
-        <span class="pill">NIC <b id="pillIp">10.0.2.15:—</b></span>
-        <span class="pill">MAC <b id="pillMac">52:54:00:4e:4f:42</b></span>
-        <span class="pill state-booted" id="pillState">BOOTING</span>
-      </div>
+    <header class="topbar">
+      <a class="brand-wordmark" href="./index.html">NOBLE</a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a class="nav-link" href="./index.html">Studio</a>
+        <a class="nav-link" href="./demos/dashboard/index.html">Dashboard</a>
+        <a class="nav-link" href="./pure-noble-mvp/index.html">Unikernel</a>
+        <a class="nav-link" href="./demos/rwkv/index.html">RWKV</a>
+        <a class="nav-link" href="./demos/game/index.html">Snake</a>
+        <a class="nav-link active" aria-current="page" href="./unikernel.html">Hybrid C</a>
+      </nav>
     </header>
+
+    <div class="intro-bar">
+      A hybrid WebAssembly guest pairing a C network shell with Noble kernels running over a virtual network in your browser.
+    </div>
+
+    <!-- GUEST CONTROLS & STATUS STRIP -->
+    <div class="rail">
+      <div class="rail-controls">
+        <div class="switcher">
+          <select id="guestSelect" title="Select Built-In Unikernel Guest">
+            <option value="./noble-resp.wasm">noble-resp.wasm (RESP2 :6379)</option>
+            <option value="./noble-http.wasm">noble-http.wasm (HTTP/1.1 :8080)</option>
+          </select>
+          <button class="btn" id="btnLoadCustom" title="Boot any custom .wasm built against wasm_app.h">Load custom .wasm…</button>
+          <input type="file" id="customWasmFile" accept=".wasm" style="display:none" />
+        </div>
+
+        <div class="toggle-wrap">
+          <button class="btn btn-primary" id="btnReboot">Reboot</button>
+          <label class="toggle-label tamper" title="Flip 1 bit inside the Noble compiled .wasm kernel bytes before BLAKE3 check">
+            <input type="checkbox" id="chkTamper" /> Tamper Hash
+          </label>
+          <label class="toggle-label" title="Bind stubbed kernel (proves Noble WASM kernel is causally on hot path)">
+            <input type="checkbox" id="chkStub" /> Stub Kernel
+          </label>
+        </div>
+      </div>
+
+      <div class="status-strip">
+        <span class="status-item">App <b id="pillApp">—</b></span>
+        <span class="status-item">Boot <b id="pillBoot">—</b></span>
+        <span class="status-item">WASM <b id="pillSize">—</b></span>
+        <span class="status-item">Kernel <b id="pillKernel">—</b></span>
+        <span class="status-item">NIC <b id="pillIp">10.0.2.15:—</b></span>
+        <span class="status-item">MAC <b id="pillMac">52:54:00:4e:4f:42</b></span>
+        <span class="status-item"><span class="status-sq" id="brandDot"></span><span class="status-state state-booted" id="pillState">BOOTING</span></span>
+      </div>
+    </div>
 
     <!-- MAIN SPLIT WORKSPACE -->
     <main class="main">
       <!-- LEFT PANE: INTERACTIVE PROTOCOL & NETWORK CONSOLE -->
       <section class="pane">
         <div class="pane-head">
-          <div class="pane-title">Virtual Network Client &amp; Noble Compiler</div>
+          <div class="pane-title">Virtual network client &amp; compiler</div>
           <div class="tabs" id="leftTabs">
-            <button class="tab active" data-tab="resp" id="tabBtnResp">RESP2 Plugin<span class="tab-badge">:6379</span></button>
-            <button class="tab" data-tab="nssa" id="tabBtnNssa">Noble SSA → WASM<span class="tab-badge">live</span></button>
-            <button class="tab" data-tab="http" id="tabBtnHttp">HTTP Fetch<span class="tab-badge">vm.fetch</span></button>
-            <button class="tab" data-tab="raw" id="tabBtnRaw">Raw TCP / ICMP<span class="tab-badge">vm.connect</span></button>
+            <button class="tab active" data-tab="resp" id="tabBtnResp">RESP2 :6379</button>
+            <button class="tab" data-tab="nssa" id="tabBtnNssa">Noble → WASM</button>
+            <button class="tab" data-tab="http" id="tabBtnHttp">HTTP Fetch</button>
+            <button class="tab" data-tab="raw" id="tabBtnRaw">Raw TCP / ICMP</button>
           </div>
         </div>
 
@@ -581,10 +793,10 @@
             </form>
           </div>
 
-          <!-- TAB 2: LIVE IN-BROWSER NOBLE SSA -> WASM COMPILER -->
+          <!-- TAB 2: LIVE IN-BROWSER NOBLE -> WASM COMPILER -->
           <div class="panel-view" id="view-nssa">
             <div class="toolbar" style="align-items:center">
-              <select class="select-input" id="nssaKernelSelect" title="Inspect any of the 5 Noble SSA kernels">
+              <select class="select-input" id="nssaKernelSelect" title="Inspect any of the 5 Noble kernels">
                 <option value="k1_resp_ctrl_scan.nssa">k1_resp_ctrl_scan.nssa (K1 Live Hot Path)</option>
                 <option value="resp_index_lf.nssa">resp_index_lf.nssa (LF Offset Indexer)</option>
                 <option value="fnv1a_hash_u8.nssa">fnv1a_hash_u8.nssa (64-bit FNV-1a)</option>
@@ -592,22 +804,22 @@
                 <option value="bytes_eq.nssa">bytes_eq.nssa (Constant-Time Eq)</option>
               </select>
               <button class="btn" id="btnNssaCompile">Compile to WASM</button>
-              <button class="btn btn-primary" id="btnNssaHotSwap" title="Compile Noble SSA directly in-browser and hot-swap env.noble_k1_scan inside noble-resp.wasm">Compile to WASM &amp; Hot-Swap</button>
+              <button class="btn btn-primary" id="btnNssaHotSwap" title="Compile Noble directly in-browser and hot-swap env.noble_k1_scan inside noble-resp.wasm">Compile &amp; Hot-Swap</button>
               <button class="btn" id="btnNssaConformance">13/13 Conformance</button>
               <button class="btn" id="btnNssaReset">Reset</button>
             </div>
-            <div class="nssa-status" id="nssaStatus">Ready — select any Noble .nssa kernel, edit live, and compile directly to WebAssembly 1.0 (0 LLVM, 0 deps)</div>
+            <div class="nssa-status" id="nssaStatus">Ready — select any Noble .nssa kernel, edit live, and compile to WebAssembly 1.0</div>
             <div class="nssa-split">
               <div class="nssa-editor-wrap">
                 <div class="nssa-subhead">
                   <span id="nssaSourceTitle">kernels/k1_resp_ctrl_scan.nssa</span>
-                  <span>Direct Noble-SSA Parser (pcc_mem.rs grammar)</span>
+                  <span>Direct Noble parser</span>
                 </div>
                 <textarea class="nssa-editor" id="nssaEditor" spellcheck="false"></textarea>
               </div>
               <div class="nssa-out-wrap">
                 <div class="nssa-subhead">
-                  <span>Generated WAT Disassembly &amp; WASM Binary</span>
+                  <span>Generated WAT disassembly &amp; WASM binary</span>
                   <span id="nssaMeta">—</span>
                 </div>
                 <div class="nssa-wat" id="nssaWatOut"></div>
@@ -639,7 +851,7 @@
             <div class="terminal-out" id="httpOut"></div>
           </div>
 
-          <!-- TAB 3: UNIVERSAL RAW TCP / ICMP / ARP -->
+          <!-- TAB 4: UNIVERSAL RAW TCP / ICMP / ARP -->
           <div class="panel-view" id="view-raw">
             <div class="toolbar">
               <button class="btn btn-primary" id="btnIcmpPing">vm.ping() (ICMP Echo)</button>
@@ -663,10 +875,10 @@
       <!-- RIGHT PANE: UNIVERSAL HARDWARE / VIRTUAL NIC TELEMETRY -->
       <section class="pane">
         <div class="pane-head">
-          <div class="pane-title">Virtual NIC &amp; Kernel Telemetry</div>
+          <div class="pane-title">Virtual NIC &amp; kernel telemetry</div>
           <div class="tabs" id="rightTabs">
-            <button class="tab active" data-rtab="packets">L2/L3/L4 Trace</button>
-            <button class="tab" data-rtab="serial">COM1 Serial</button>
+            <button class="tab active" data-rtab="packets">Packet trace</button>
+            <button class="tab" data-rtab="serial">COM1 serial</button>
             <button class="tab" data-rtab="manifest">Manifest / SSA</button>
           </div>
         </div>
@@ -698,16 +910,16 @@
           <!-- RIGHT TAB 1: LIVE L2/L3/L4 PACKET TRACE -->
           <div class="panel-view active" id="rview-packets">
             <div class="toolbar" style="justify-content:space-between;align-items:center">
-              <span style="font-family:var(--mono);font-size:11px;color:var(--muted)" id="pktCount">0 Ethernet frames captured</span>
+              <span style="font-family:var(--mono);font-size:12px;color:var(--muted)" id="pktCount">0 Ethernet frames captured</span>
               <button class="btn" id="btnClearPkts">Clear Trace</button>
             </div>
             <div class="pkt-table-wrap">
               <table class="pkt-table">
                 <thead>
                   <tr>
-                    <th style="width:42px">Dir</th>
-                    <th style="width:52px">Proto</th>
-                    <th style="width:54px">Len</th>
+                    <th style="width:48px">Dir</th>
+                    <th style="width:58px">Proto</th>
+                    <th style="width:58px">Len</th>
                     <th>L2 / L3 / L4 Frame Summary</th>
                   </tr>
                 </thead>
@@ -855,7 +1067,7 @@
       $('mSkips').textContent = `skips=${st.fast_skips} rej=${st.precond_rejects}`;
 
       if (vm.appName === 'noble-resp2') {
-        $('mKernelLabel').textContent = 'K1 Noble-SSA WASM';
+        $('mKernelLabel').textContent = 'K1 Noble WASM';
         $('mOpsLabel').textContent = 'Cmds / Live Keys';
       } else if (vm.appName === 'noble-http') {
         $('mKernelLabel').textContent = 'HTTP Delim Scans';
@@ -909,19 +1121,19 @@
         if (vm.tampered || !vm.bootOk) {
           pill.textContent = 'HALTED_TAMPER';
           pill.classList.add('state-tamper');
-          $('brandDot').style.background = 'var(--red)';
+          $('brandDot').style.background = 'var(--err)';
         } else if (vm.stubbed) {
           pill.textContent = 'STUB_ABLATION';
           pill.classList.add('state-stub');
-          $('brandDot').style.background = 'var(--amber)';
+          $('brandDot').style.background = 'var(--ink)';
         } else if (vm.hotswap) {
           pill.textContent = 'BOOTED (HOT-SWAP)';
           pill.classList.add('state-booted');
-          $('brandDot').style.background = 'var(--accent)';
+          $('brandDot').style.background = 'var(--cobalt)';
         } else {
           pill.textContent = 'BOOTED';
           pill.classList.add('state-booted');
-          $('brandDot').style.background = 'var(--green)';
+          $('brandDot').style.background = 'var(--cobalt)';
         }
 
         // Manifest & SSA tab
@@ -932,14 +1144,14 @@
           `App Name:         ${vm.appName}\n` +
           `Default TCP Port: ${vm.defaultPort}\n` +
           `Kernel Wiring:    ${vm.directWasmToWasm ? `DIRECT WASM-to-WASM (shared env.memory, ${vm.kernelsBytes.length}B, blake3=${vm.kernelsBlake3})` : 'Guest built-in'}\n` +
-          `Hot-Swap Mode:    ${vm.hotswap ? 'ACTIVE (live in-browser compiled Noble-SSA kernel)' : 'Canonical build-time BLAKE3'}\n` +
+          `Hot-Swap Mode:    ${vm.hotswap ? 'ACTIVE (live in-browser compiled Noble kernel)' : 'Canonical build-time BLAKE3'}\n` +
           `Boot Latency:     ${vm.bootMs} ms (instantiate: ${vm.instantiateMs} ms)\n` +
           `Actual BLAKE3:    ${b3}\n` +
           `Expected BLAKE3:  ${expectedB3}\n` +
           `Integrity Gate:   ${vm.bootOk ? 'VERIFIED OK' : 'FAIL-CLOSED TAMPER HALT'}\n` +
           `\n--- Embedded Verified Manifest / Noble SSA ---\n\n${vm.manifestText}`;
 
-        // Auto-activate matching protocol tab unless staying on Noble SSA compiler
+        // Auto-activate matching protocol tab unless staying on Noble compiler
         const isResp = vm.appName === 'noble-resp2';
         const isHttp = vm.appName === 'noble-http';
         $('tabBtnResp').style.opacity = isResp ? '1' : '0.55';
@@ -1204,7 +1416,7 @@
       });
     });
 
-    // Live In-Browser Noble SSA -> WASM Compiler Panel
+    // Live In-Browser Noble -> WASM Compiler Panel
     function setNssaStatus(text, isErr = false) {
       const el = $('nssaStatus');
       el.textContent = text;
@@ -1286,7 +1498,7 @@
         });
         if (vm && vm.bootOk) {
           setNssaStatus(
-            `HOT-SWAP LIVE! Compiled ${compiled.wasmBytes.length}B Noble-SSA WASM in ${compiled.compileMs} ms -> bound directly to noble-resp.wasm env.noble_k1_scan (boot=${vm.bootMs} ms, blake3=${compiled.blake3.slice(0, 24)}…)`,
+            `HOT-SWAP LIVE! Compiled ${compiled.wasmBytes.length}B Noble WASM in ${compiled.compileMs} ms -> bound directly to noble-resp.wasm env.noble_k1_scan (boot=${vm.bootMs} ms, blake3=${compiled.blake3.slice(0, 24)}…)`,
             false,
           );
         } else {
@@ -1302,14 +1514,14 @@
 
     $('btnNssaConformance').addEventListener('click', async () => {
       if (!vm || !vm.bootOk || vm.appName !== 'noble-resp2') {
-        setNssaStatus('Boot noble-resp.wasm (or click Compile to WASM & Hot-Swap) before running 13/13 Conformance!', true);
+        setNssaStatus('Boot noble-resp.wasm (or click Compile & Hot-Swap) before running 13/13 Conformance!', true);
         return;
       }
       try {
         const res = await runRespConformance(vm, { port: vm.defaultPort || 6379 });
         const st = vm.getStats();
         setNssaStatus(
-          `13/13 CONFORMANCE PASSED in ${res.elapsedMs} ms against live ${vm.hotswap ? 'HOT-SWAPPED' : 'CANONICAL'} Noble-SSA WASM kernel! (k1_calls=${st.k1_calls}, k1_ctrl_bytes=${st.k1_ctrl_bytes}, blake3=${vm.kernelsBlake3?.slice(0, 16)}…)`,
+          `13/13 CONFORMANCE PASSED in ${res.elapsedMs} ms against live ${vm.hotswap ? 'HOT-SWAPPED' : 'CANONICAL'} Noble WASM kernel! (k1_calls=${st.k1_calls}, k1_ctrl_bytes=${st.k1_ctrl_bytes}, blake3=${vm.kernelsBlake3?.slice(0, 16)}…)`,
           false,
         );
         refreshTelemetry();
@@ -1319,7 +1531,7 @@
       }
     });
 
-    // Boot default guest immediately on load & preload K1 Noble SSA editor
+    // Boot default guest immediately on load & preload K1 Noble editor
     await bootGuest('./noble-resp.wasm', 'noble-resp.wasm');
     await loadNssaKernel('k1_resp_ctrl_scan.nssa');
   </script>

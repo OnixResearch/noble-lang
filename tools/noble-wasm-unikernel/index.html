@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NOBLE SSA - WebAssembly Studio</title>
+  <title>NOBLE — Studio</title>
   <style>
     :root {
       --bg: #ffffff;
@@ -48,7 +48,7 @@
 
     .app {
       display: grid;
-      grid-template-rows: auto 1fr;
+      grid-template-rows: auto auto auto 1fr;
       height: 100vh;
       overflow: hidden;
       background: var(--bg);
@@ -61,34 +61,86 @@
       justify-content: space-between;
       gap: 20px;
       padding: 0 18px;
-      min-height: 48px;
+      min-height: 44px;
       background: var(--bg);
       border-bottom: 1px solid var(--rule-strong);
       flex-wrap: wrap;
     }
 
-    .brand-group {
-      display: flex;
+    .brand-wordmark {
+      display: inline-flex;
       align-items: center;
-      gap: 12px;
-      padding: 10px 0;
-      min-width: 0;
-    }
-
-    .brand-title {
       font-family: var(--sans);
       font-weight: 800;
       font-size: 15px;
       letter-spacing: -0.02em;
       color: var(--ink);
+      text-decoration: none;
+      padding: 10px 0;
       white-space: nowrap;
     }
 
-    .brand-sub {
+    .brand-wordmark:hover {
+      color: var(--cobalt);
+    }
+
+    .site-nav {
+      display: flex;
+      align-items: stretch;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+
+    .nav-link {
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--sans);
+      font-size: var(--text-body);
+      font-weight: 500;
+      color: var(--ink-2);
+      text-decoration: none;
+      border-bottom: 2px solid transparent;
+      padding: 10px 0 8px;
+      white-space: nowrap;
+      transition: color 0.14s ease-out, border-color 0.14s ease-out;
+    }
+
+    .nav-link:hover {
+      color: var(--ink);
+    }
+
+    .nav-link.active {
+      color: var(--ink);
+      font-weight: 700;
+      border-bottom-color: var(--cobalt);
+    }
+
+    .intro-bar {
+      padding: 8px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      font-size: var(--text-body);
+      color: var(--ink-2);
+    }
+
+    .program-bar {
+      display: flex;
+      align-items: stretch;
+      gap: 12px;
+      padding: 0 18px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule);
+      flex-wrap: wrap;
+    }
+
+    .program-bar-label {
+      display: inline-flex;
+      align-items: center;
       font-family: var(--mono);
       font-size: var(--text-sm);
       color: var(--muted);
       white-space: nowrap;
+      padding: 6px 0;
     }
 
     .program-pills {
@@ -108,7 +160,7 @@
       font-size: var(--text-body);
       font-weight: 500;
       padding: 0 12px;
-      min-height: 46px;
+      min-height: 36px;
       cursor: pointer;
       transition: color 0.14s ease-out, border-color 0.14s ease-out, background-color 0.14s ease-out;
       white-space: nowrap;
@@ -124,32 +176,6 @@
       font-weight: 700;
       border-bottom-color: var(--cobalt);
       background: transparent;
-    }
-
-    .top-links {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-      padding: 10px 0;
-      flex-shrink: 0;
-      flex-wrap: wrap;
-    }
-
-    .unikernel-link {
-      font-family: var(--sans);
-      font-size: var(--text-body);
-      font-weight: 500;
-      color: var(--ink-2);
-      text-decoration: none;
-      border-bottom: 1px solid transparent;
-      padding: 2px 0;
-      transition: color 0.14s ease-out, border-color 0.14s ease-out;
-      white-space: nowrap;
-    }
-
-    .unikernel-link:hover {
-      color: var(--cobalt);
-      border-bottom-color: var(--cobalt);
     }
 
     /* ================= 3-COLUMN SWISS GRID ================= */
@@ -365,8 +391,9 @@
       overflow: auto;
     }
 
-    .code-editor:focus {
-      box-shadow: inset 2px 0 0 var(--cobalt);
+    .editor-shell:focus-within .line-gutter {
+      border-right-color: var(--cobalt);
+      color: var(--cobalt);
     }
 
     .compile-error-box {
@@ -1242,9 +1269,10 @@
 
     @media (max-width: 1120px) {
       .app { height: auto; overflow: auto; }
-      .topbar { gap: 4px 14px; padding: 6px 14px; }
-      .brand-group { padding: 4px 0; }
-      .top-links { padding: 4px 0 6px; gap: 10px 14px; }
+      .topbar { gap: 4px 14px; padding: 0 14px; }
+      .site-nav { gap: 12px; }
+      .intro-bar { padding: 8px 14px; }
+      .program-bar { padding: 0 14px; gap: 8px; }
       .workspace {
         grid-template-columns: 1fr;
         overflow: visible;
@@ -1265,21 +1293,25 @@
 <body>
   <div class="app">
     <header class="topbar">
-      <div class="brand-group">
-        <span class="brand-title">NOBLE SSA</span>
-        <span class="brand-sub">Direct WebAssembly · 0 Clang</span>
-      </div>
-
-      <nav class="program-pills" id="programPills" aria-label="Noble SSA Programs"></nav>
-
-      <div class="top-links">
-        <a class="unikernel-link" href="./demos/dashboard/index.html" title="Open Noble Multi-Target Live Benchmark & Proof Dashboard">Dashboard</a>
-        <a class="unikernel-link" href="./pure-noble-mvp/index.html" title="Run 100% Pure Noble SSA Browser WASM Unikernel (0 C, 0 Clang)">Unikernel</a>
-        <a class="unikernel-link" href="./demos/rwkv/index.html" title="Run 100% Pure Noble SSA Tiny RWKV Language Model">RWKV</a>
-        <a class="unikernel-link" href="./demos/game/index.html" title="Play 100% Pure Noble SSA Arcade Snake">Snake</a>
-        <a class="unikernel-link" href="./unikernel.html" title="Open Legacy Hybrid C-Shell Virtual-NIC Unikernel Demo">Hybrid C</a>
-      </div>
+      <a class="brand-wordmark" href="./index.html">NOBLE</a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a class="nav-link active" aria-current="page" href="./index.html">Studio</a>
+        <a class="nav-link" href="./demos/dashboard/index.html">Dashboard</a>
+        <a class="nav-link" href="./pure-noble-mvp/index.html">Unikernel</a>
+        <a class="nav-link" href="./demos/rwkv/index.html">RWKV</a>
+        <a class="nav-link" href="./demos/game/index.html">Snake</a>
+        <a class="nav-link" href="./unikernel.html">Hybrid C</a>
+      </nav>
     </header>
+
+    <div class="intro-bar">
+      Noble is a programming language that compiles to WebAssembly and formally verified native machine code. Pick or edit a program below to compile and run it live in your browser.
+    </div>
+
+    <div class="program-bar">
+      <span class="program-bar-label">Programs</span>
+      <nav class="program-pills" id="programPills" aria-label="Noble Programs"></nav>
+    </div>
 
     <main class="workspace">
       <!-- COLUMN 1: SOURCE & CONTENT IDENTITY -->
@@ -1311,20 +1343,20 @@
 
         <div class="identity-section">
           <div class="section-head">
-            <span class="section-label">Content identity</span>
+            <span class="section-label">Program hash (content-addressed)</span>
             <div class="action-bar">
-              <button class="btn" id="btnCopyHashUrl" title="Copy content-addressed /?hash=<blake3> boot URL">Copy ?hash= URL</button>
-              <button class="btn btn-cobalt-outline" id="btnRenameDemo">Test rename (%i -> %idx)</button>
+              <button class="btn" id="btnCopyHashUrl" title="Copy permalink for this content-addressed program hash">Copy permalink</button>
+              <button class="btn btn-cobalt-outline" id="btnRenameDemo">Rename variables</button>
             </div>
           </div>
 
           <div class="hash-table">
-            <div class="hash-row canonical" id="canonHashRow" title="Click to copy canonical BLAKE3">
-              <span class="hash-label">Canonical BLAKE3</span>
+            <div class="hash-row canonical" id="canonHashRow" title="Click to copy program hash (BLAKE3)">
+              <span class="hash-label">Program hash</span>
               <span class="hash-val" id="canonHashVal">--</span>
             </div>
             <div class="hash-row" title="Raw UTF-8 source bytes BLAKE3">
-              <span class="hash-label">Raw BLAKE3</span>
+              <span class="hash-label">Raw text hash</span>
               <span class="hash-val muted" id="rawHashVal">--</span>
             </div>
           </div>
@@ -1332,7 +1364,7 @@
           <div class="rename-banner" id="renameBanner"></div>
 
           <details class="alpha-details">
-            <summary>Alpha-normalized canonical IR (%0, %1, ...)</summary>
+            <summary>Normalized IR (ignores variable names)</summary>
             <pre class="alpha-ir-pre" id="alphaIrPre"></pre>
           </details>
         </div>
@@ -2130,7 +2162,7 @@
       }
 
       $codeEditor.value = state.sources.get(prog.id);
-      $btnRenameDemo.textContent = 'Test rename (%i -> %idx)';
+      $btnRenameDemo.textContent = 'Rename variables';
       renderInputControls(prog);
       await compileAndRunCurrent({ flashCanonical: Boolean(storeBanner) });
     }
@@ -2211,7 +2243,7 @@
         $codeEditor.value = orig;
         state.lastBench = null;
         $renameBanner.classList.remove('visible');
-        $btnRenameDemo.textContent = 'Test rename (%i -> %idx)';
+        $btnRenameDemo.textContent = 'Rename variables';
         compileAndRunCurrent();
       }
     });
@@ -2233,13 +2265,13 @@
 
         $btnRenameDemo.textContent =
           demo.direction === 'forward'
-            ? 'Restore names (%idx -> %i)'
-            : 'Test rename (%i -> %idx)';
+            ? 'Restore variable names'
+            : 'Rename variables';
 
         $renameBanner.innerHTML =
-          `<b>${invariant ? 'Canonical BLAKE3 unchanged (0 proofs invalidated)' : 'Updated'}</b>` +
+          `<b>${invariant ? 'Program hash unchanged (0 proofs invalidated)' : 'Updated'}</b>` +
           ` · Renamed <code>${escHtml(swaps)}</code>` +
-          (rawChanged ? ' · Raw BLAKE3 changed' : '');
+          (rawChanged ? ' · Raw text hash changed' : '');
         $renameBanner.classList.add('visible');
       });
     });
@@ -2256,7 +2288,7 @@
       }
       $btnCopyHashUrl.textContent = 'Copied';
       setTimeout(() => {
-        $btnCopyHashUrl.textContent = 'Copy ?hash= URL';
+        $btnCopyHashUrl.textContent = 'Copy permalink';
       }, 1500);
     });
 
