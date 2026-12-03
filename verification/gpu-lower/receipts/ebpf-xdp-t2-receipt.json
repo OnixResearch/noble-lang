@@ -1,0 +1,265 @@
+{
+  "milestone": "NSSA-EBPF-1",
+  "title": "Verified T2_PORTABLE_BYTECODE Linux XDP eBPF Target (`bpfel` + `EM_BPF` ELF64)",
+  "timestamp_utc": "2026-12-03T17:38:46.686Z",
+  "host": "aspen3",
+  "git_commit": "30749bd06a3fd0419d2dd9d5f940283847ddd378",
+  "git_dirty": false,
+  "status": "PASS",
+  "verification_tier": "T2_PORTABLE_BYTECODE",
+  "residual_assumptions": [
+    "linux_ebpf_verifier_and_jit_outside_lean_tcb"
+  ],
+  "target_fabric": "ebpf-xdp-bpfel",
+  "calling_convention": "linux-ebpf-xdp-r1-ctx",
+  "isa_required": [
+    "bpfel",
+    "ebpf-v3"
+  ],
+  "max_stack_bytes": 512,
+  "llvm_objdump_verified": true,
+  "llvm_version": "21.1.8",
+  "unprivileged_bpf_note": "Host has kernel.unprivileged_bpf_disabled=2; EM_BPF ELF64 objects validated via LLVM 21.1.8 llvm-readelf + llvm-objdump --triple=bpfel -d + direct bytecode execution without privileged bpf() syscalls.",
+  "kernels": {
+    "xdp_ipv4_udp_port_filter": {
+      "nssa_source_path": "tools/noble-ebpf/kernels/xdp_ipv4_udp_filter.nssa",
+      "nssa_source_blake3": "7caa49e9d189a6d2132a1386c4758010527e350fcb483207df7b8dcb0cac27d4",
+      "elf_machine": "EM_BPF (247)",
+      "elf_type": "ET_REL",
+      "elf_section": "xdp",
+      "elf_license": "GPL",
+      "elf_bytes": 952,
+      "elf_blake3": "aea54409d905d1e76659871d733c619adc6dda6301c1a7944673fb987c1468d3",
+      "instr_count": 43,
+      "bytecode_bytes": 344,
+      "bytecode_blake3": "51a0d3fbd46426f41cf9ebcc645991ec8f2526d812eac4c1966399bc50a15f74",
+      "fuel_bound": 27,
+      "max_stack_bytes": 512,
+      "llvm_readelf_verified": true,
+      "llvm_readelf_ms": 10.68,
+      "llvm_objdump_verified": true,
+      "llvm_objdump_ms": 8.07,
+      "llvm_objdump_instr_count": 43,
+      "llvm_objdump_unknown_count": 0,
+      "lean_elf_byte_for_byte_equal": true,
+      "lean_theorem": "EbpfXdpSem.xdp_ipv4_udp_port_filter_verified",
+      "spec_id": "277f4b11b4daba3836273de5d2e4129db097d425d5038dd2d61f99390dd81f04",
+      "contract_id": "2e514a77daef87fd868967c97ac5d3139c3dadf30cbd75b038a12ad9318d5ce9",
+      "abi_id": "bfb5e0cb310a5443e209e8234eba15fce94672451f7890c18a51228350a1fda7",
+      "impl_cert": {
+        "abi_id": "bfb5e0cb310a5443e209e8234eba15fce94672451f7890c18a51228350a1fda7",
+        "artifact_blake3": "51a0d3fbd46426f41cf9ebcc645991ec8f2526d812eac4c1966399bc50a15f74",
+        "canonical_tier": "T2_PORTABLE_BYTECODE",
+        "checker_id": "lean-4.35.0+nanoda_bin-8MB+leanchecker-paranoid",
+        "core_sem_id": "noble-ssa-xdp-sem/v1",
+        "isa_required": [
+          "bpfel",
+          "ebpf-v3"
+        ],
+        "residual_assumptions": [
+          "linux_ebpf_verifier_and_jit_outside_lean_tcb"
+        ],
+        "target_sem_id": "EbpfXdpSem/bpfel-v1",
+        "verification_tier": "T2_PORTABLE_BYTECODE"
+      },
+      "impl_cert_blake3": "48e1ee7dcba716efd1052a71720600a1db42a69d51aca40ca1b983c34e68c783",
+      "differential_fuzz": {
+        "cases": 6000,
+        "mismatches": 0,
+        "oob_faults": 0,
+        "verdict_counts": {
+          "aborted": 0,
+          "drop": 1580,
+          "pass": 4420,
+          "tx": 0
+        },
+        "max_observed_steps": 27,
+        "proved_fuel_bound": 27,
+        "max_observed_stack_bytes": 0,
+        "elapsed_ms": 31.1
+      }
+    },
+    "xdp_resp_syn_guard": {
+      "nssa_source_path": "tools/noble-ebpf/kernels/xdp_resp_syn_guard.nssa",
+      "nssa_source_blake3": "7bb4672dc4cb686c3078fd3d118107d9140613dadc147a370ee0eeedb629d8a8",
+      "elf_machine": "EM_BPF (247)",
+      "elf_type": "ET_REL",
+      "elf_section": "xdp",
+      "elf_license": "GPL",
+      "elf_bytes": 1056,
+      "elf_blake3": "f1b8cd7e857c3e5eac76be543a4e4c6c324ae3b941860facc3d3bb02a14a788d",
+      "instr_count": 57,
+      "bytecode_bytes": 456,
+      "bytecode_blake3": "1b36fa1392da1e9527358b0a7d1e75a7afd70b20a4b90d7809b141123e4c9805",
+      "fuel_bound": 35,
+      "max_stack_bytes": 512,
+      "llvm_readelf_verified": true,
+      "llvm_readelf_ms": 7.9,
+      "llvm_objdump_verified": true,
+      "llvm_objdump_ms": 8.48,
+      "llvm_objdump_instr_count": 57,
+      "llvm_objdump_unknown_count": 0,
+      "lean_elf_byte_for_byte_equal": true,
+      "lean_theorem": "EbpfXdpSem.xdp_resp_syn_guard_verified",
+      "spec_id": "eedae6f7cb13e9c3d97d05e3ce33de10b38ffa89541dbb0b1474d9adebe1e135",
+      "contract_id": "4484729ee54e2603ff93059f08a3000ac883fa627055770f5b32ab9ba8b11fb3",
+      "abi_id": "9ae3776d342d43588d2710944043a5d7a8cc6f3cdfd3d50dcc1e8afec54e07a4",
+      "impl_cert": {
+        "abi_id": "9ae3776d342d43588d2710944043a5d7a8cc6f3cdfd3d50dcc1e8afec54e07a4",
+        "artifact_blake3": "1b36fa1392da1e9527358b0a7d1e75a7afd70b20a4b90d7809b141123e4c9805",
+        "canonical_tier": "T2_PORTABLE_BYTECODE",
+        "checker_id": "lean-4.35.0+nanoda_bin-8MB+leanchecker-paranoid",
+        "core_sem_id": "noble-ssa-xdp-sem/v1",
+        "isa_required": [
+          "bpfel",
+          "ebpf-v3"
+        ],
+        "residual_assumptions": [
+          "linux_ebpf_verifier_and_jit_outside_lean_tcb"
+        ],
+        "target_sem_id": "EbpfXdpSem/bpfel-v1",
+        "verification_tier": "T2_PORTABLE_BYTECODE"
+      },
+      "impl_cert_blake3": "63345daf6913a0864419e0735923875eb800124bf5eb4d953755f19c15ca9bf4",
+      "differential_fuzz": {
+        "cases": 6000,
+        "mismatches": 0,
+        "oob_faults": 0,
+        "verdict_counts": {
+          "aborted": 0,
+          "drop": 1486,
+          "pass": 4514,
+          "tx": 0
+        },
+        "max_observed_steps": 35,
+        "proved_fuel_bound": 35,
+        "max_observed_stack_bytes": 0,
+        "elapsed_ms": 33.77
+      }
+    }
+  },
+  "lean_verification": {
+    "module": "EbpfXdpSem",
+    "lean_file": "verification/gpu-lower/proofs/EbpfXdpSem.lean",
+    "lean_file_blake3": "cfcab5b7a4f49b40b8e8c38ae2908780488ce3ffe486cae0fd6ad2754197f1db",
+    "lean_version": "4.35.0",
+    "lean_compile_ms": 8228.76,
+    "leanexport_ms": 831.11,
+    "export_bytes": 16835915,
+    "export_blake3": "64ed29bbcbf0c567740905b4b71b98c04fbdbd69343846e34a87280aa0d5a950",
+    "nanoda_passed": true,
+    "nanoda_ms": 1637.18,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_declarations_checked": 3580,
+    "leanchecker_paranoid_fresh_passed": true,
+    "leanchecker_paranoid_ms": 42168.26,
+    "permitted_axioms_only": true,
+    "zero_sorry_ax": true,
+    "zero_native_axioms": true,
+    "zero_olean_in_proofs_dir": true,
+    "axioms_by_theorem": {
+      "EbpfXdpSem.decodeEbpfProgram_encodeEbpfProgram": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "EbpfXdpSem.loadBePkt_eq_swap_loadLePkt_u16": [
+        "propext",
+        "Quot.sound"
+      ],
+      "EbpfXdpSem.loadBePkt_eq_swap_loadLePkt_u32": [
+        "propext",
+        "Quot.sound"
+      ],
+      "EbpfXdpSem.loadBePkt_eq_swap_loadLePkt_u64": [
+        "propext",
+        "Quot.sound"
+      ],
+      "EbpfXdpSem.validateEbpfXdp_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "EbpfXdpSem.validateEbpfXdp_no_faults": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "EbpfXdpSem.validateEbpfXdp_stack_bound_512": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "EbpfXdpSem.xdp_ipv4_udp_port_filter_verified": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "EbpfXdpSem.xdp_resp_syn_guard_verified": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "EbpfXdpSem.neg_tampered_opcode_rejected": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "EbpfXdpSem.neg_missing_pkt_bounds_guard_rejected": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "EbpfXdpSem.neg_stack_exceeds_512_rejected": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "EbpfXdpSem.ebpf_xdp_t2_master_certificate": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ]
+    },
+    "lean_negative_controls_proved": 3
+  },
+  "differential_fuzz_totals": {
+    "total_cases": 12000,
+    "total_mismatches": 0,
+    "total_oob_faults": 0
+  },
+  "negative_controls": [
+    {
+      "name": "tampered_opcode_in_elf_xdp_section",
+      "validator_rejected": true,
+      "validator_reason": "decode_ebpf_failed",
+      "vm_fault": "decode_error",
+      "llvm_objdump_flagged_unknown": true,
+      "lean_theorem": "EbpfXdpSem.neg_tampered_opcode_rejected",
+      "caught": true
+    },
+    {
+      "name": "missing_pkt_bounds_guard",
+      "wf_rejected": true,
+      "validator_rejected": true,
+      "validator_reason": "wf_xdp_prog_failed",
+      "vm_fault_on_4b_packet": "pkt_oob",
+      "lean_theorem": "EbpfXdpSem.neg_missing_pkt_bounds_guard_rejected",
+      "caught": true
+    },
+    {
+      "name": "oversized_stack_exceeds_512_bytes",
+      "stack_check_rejected": true,
+      "validator_rejected": true,
+      "validator_reason": "stack_bound_exceeded",
+      "vm_fault": "stack_bound_exceeded",
+      "lean_theorem": "EbpfXdpSem.neg_stack_exceeds_512_rejected",
+      "caught": true
+    },
+    {
+      "name": "t2_missing_residual_assumptions_rejected",
+      "diagnostic_code": "E_CERT_INVALID_STEP",
+      "caught": true
+    }
+  ]
+}
