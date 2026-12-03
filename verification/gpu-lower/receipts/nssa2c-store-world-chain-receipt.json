@@ -1,14 +1,17 @@
 {
   "milestone": "NSSA-2C",
-  "title": "Mutable StoreWorld Certified Store Chaining (2-Layer Dual-Kernel PCC, AMD Zen 5 PROT_NONE + 2 KiB Poisoned-Stack Silicon Fuzzing & 7 Cause-Specific Fail-Closed Negative Controls)",
-  "timestamp_utc": "2026-12-03T04:40:49.155Z",
-  "git_commit": "ab512cfc267bf5be0de05630f7e002bd8a0f4050",
+  "title": "Mutable StoreWorld Certified Store Chaining (Depth-3 Dual-Kernel PCC, AMD Zen 5 PROT_NONE + 2 KiB Poisoned-Stack Silicon Fuzzing & 11 Cause-Specific Fail-Closed Negative Controls)",
+  "timestamp_utc": "2026-12-03T14:44:03.195Z",
+  "git_commit": "7261cf914417fc3bdcc886df6dd8db5bcc2123f5",
   "git_dirty": false,
   "host": "aspen3",
   "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
-  "noble_lower_sha256": "605458efd413e0477dc55e943d0d49fe088c6e6dcb1b3c9cd95cb57cd3e5df9c",
-  "noble_pcc_sha256": "9cf90b66e8cc94ff7ffb9e2a34fff2569af43ef3899703bb72a533f486bd59d2",
+  "noble_lower_sha256": "42a495759e20673e3a597b07b5617044b8b9d6519606c4bdeb0bc74b693d9b49",
+  "noble_pcc_sha256": "c34b5486f39468b0194b4c13576a15c020259ac458cf7653155b0432af90068e",
   "semantics_blake3": "24827ea408f5ba769b780c873ea66c54874a6f9c3158618f980aa60298d00a20",
+  "store_index_blake3_after_layer1": "2fc8600878c0a49792926cce3706479882414839e7788709b98145dfd7e5bbba",
+  "store_index_blake3_after_layer2": "9c7099e8bec630189169d61bf75f7a14ba197fafcd9cb3e3f0c8085699cb47d0",
+  "store_index_blake3": "9c7099e8bec630189169d61bf75f7a14ba197fafcd9cb3e3f0c8085699cb47d0",
   "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
   "olean_files_in_proofs_dir": 0,
   "layer1_callee": {
@@ -33,25 +36,25 @@
       "Classical.choice",
       "Quot.sound"
     ],
-    "lean_ms": 1037,
+    "lean_ms": 865,
     "independent_kernel_recheck": {
       "nanoda_passed": true,
-      "nanoda_ms": 6922,
+      "nanoda_ms": 4275,
       "nanoda_decls": 5501,
       "nanoda_stack_size_bytes": 8388608,
       "export_blake3": "f036bdef4f5367d23a43eda664189522cd641f604b86e291c3f11399c499153a",
       "leanchecker_paranoid_passed": true,
-      "leanchecker_paranoid_ms": 319660
+      "leanchecker_paranoid_ms": 214888
     },
     "registered_merkle_ssa_blake3": "4bb219fb6db78394d2dfd019af3ea8d49fb31c98e1c3cec017bb6f1a417562ec",
     "registered_raw_text_blake3": "5b26af26d917a49fa2a169d502776a20be43767382cff90f5f3c5a2cb2d71b34",
     "registered_lean_module": "NoblePccSW_dfb456c8dba3bade",
-    "registered_olean_blake3": "9159051b12b6861331deea4f84eff65d196b4964682b89a68b503ea2ff880a75"
+    "registered_olean_blake3": "9f90d3fbd4a215177ac9c0abfde567ece839512c558145f5c29e3745adf62238"
   },
   "layer2_caller": {
     "ssa_path": "kernels/nssa2/kv_batch_apply.nssa",
     "ssa_blake3": "72a86985764bdc8aaad53c74bfe9f9da17390c3c94f3fc0b555fc580fe3703e9",
-    "stmt_blake3": "2ff914f5efca7c37759fd8a6d2829a718129ef971df39ad8b2abbc2e445fdd58",
+    "stmt_blake3": "2d9e5de25a95c474b2081e18dd127c89a49ca0a51debb301351541671496fb6d",
     "semantics_blake3": "24827ea408f5ba769b780c873ea66c54874a6f9c3158618f980aa60298d00a20",
     "elf_blake3": "c221a6f543afa45313b756663bfd8f288d22df3db53c40f890c3484b1c0c78e0",
     "extraction_mode": "symbol",
@@ -82,15 +85,64 @@
       "Classical.choice",
       "Quot.sound"
     ],
-    "lean_ms": 1328,
+    "lean_ms": 1106,
     "independent_kernel_recheck": {
       "nanoda_passed": true,
-      "nanoda_ms": 7507,
-      "nanoda_decls": 5528,
+      "nanoda_ms": 4346,
+      "nanoda_decls": 5538,
       "nanoda_stack_size_bytes": 8388608,
-      "export_blake3": "90151a97c252716d4c431dec0cc238db149bd86c55af404429e4b1d7c4eeceb4",
+      "export_blake3": "57441a4a394be673e20140f8cf641ac5b903c78bbc864d45dd1123f33a6f7768",
       "leanchecker_paranoid_passed": true,
-      "leanchecker_paranoid_ms": 317236
+      "leanchecker_paranoid_ms": 212502
+    },
+    "registered_merkle_ssa_blake3": "72a86985764bdc8aaad53c74bfe9f9da17390c3c94f3fc0b555fc580fe3703e9",
+    "registered_raw_text_blake3": "75ca3e490ca638df40ec848c91caf705322300c90a55b73c49cabf09aa36776e",
+    "registered_lean_module": "NoblePccSW_309702ed654e7bbc",
+    "registered_olean_blake3": "bc1288d39ee5a2376c4de3c379eb7edd2c133a1ca499632d943560538deb4215"
+  },
+  "layer3_outer_caller": {
+    "ssa_path": "kernels/nssa2/kv_batch_outer.nssa",
+    "ssa_blake3": "5764e3a8d6fa14d94787ce00a4ef9c310fb159662f2ad91b9c1b19354eb07609",
+    "stmt_blake3": "fb228b6e1f9e0c19580709784b941b1dfd413377e5a6bb82da18626dc8acf91a",
+    "semantics_blake3": "24827ea408f5ba769b780c873ea66c54874a6f9c3158618f980aa60298d00a20",
+    "elf_blake3": "0196b9f3fd3e0da583d5cf8b51ebc95d070261e7e64ee0a0d3bd57b47dea8caa",
+    "extraction_mode": "symbol",
+    "status": "verified",
+    "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+    "caller_len": 131,
+    "linked_text_len": 906,
+    "frame_bytes": 64,
+    "static_stack_bound_bytes": 312,
+    "linked_text_blake3": "23f8c4e5f0d01798d87ae28f58ebe3fbf70aaf8cfa8ffffa471e55d9c85b5f4c",
+    "callees": [
+      {
+        "arity": 2,
+        "byte_len": 762,
+        "callee_idx": 0,
+        "name": "kv_batch_apply",
+        "raw_text_blake3": "75ca3e490ca638df40ec848c91caf705322300c90a55b73c49cabf09aa36776e",
+        "ssa_blake3": "72a86985764bdc8aaad53c74bfe9f9da17390c3c94f3fc0b555fc580fe3703e9",
+        "static_stack_bytes": 232,
+        "target_offset": 144,
+        "text_blake3": "e91e970b69a00356cd98f047784ad1a0dc9b2416b36a8215c84890ae8016eb62"
+      }
+    ],
+    "inclusive_resource_verified": true,
+    "entry_pre_nonvacuous_verified": true,
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "lean_ms": 1147,
+    "independent_kernel_recheck": {
+      "nanoda_passed": true,
+      "nanoda_ms": 4446,
+      "nanoda_decls": 5567,
+      "nanoda_stack_size_bytes": 8388608,
+      "export_blake3": "c730c46dc4b31a5933c06567b46410c4409af2c98049f4037afe0ec3bb3639ac",
+      "leanchecker_paranoid_passed": true,
+      "leanchecker_paranoid_ms": 212788
     }
   },
   "zen5_prot_none_silicon_fuzz": {
@@ -105,8 +157,8 @@
       "abi_clobbers": 0,
       "sigsegv": 0,
       "zen5_ns_per_tx": {
-        "set_add_ns": 2.714,
-        "touch_read_ns": 2.163
+        "set_add_ns": 2.491,
+        "touch_read_ns": 1.932
       }
     },
     "kv_batch_apply": {
@@ -119,12 +171,25 @@
       "abi_clobbers": 0,
       "sigsegv": 0,
       "zen5_ns_per_tx": {
-        "batch_apply_2x_call_sw_ns": 7.808
+        "batch_apply_2x_call_sw_ns": 6.797
+      }
+    },
+    "kv_batch_outer": {
+      "total_cases": 1100,
+      "hi_flush_cases": 550,
+      "lo_flush_cases": 550,
+      "frame_preservation_checked": 1100,
+      "wire_mutations": 0,
+      "mismatches": 0,
+      "abi_clobbers": 0,
+      "sigsegv": 0,
+      "zen5_ns_per_tx": {
+        "batch_outer_depth3_call_sw_ns": 7.818
       }
     },
     "bench_iters_per_run": 200000,
     "bench_runs": 3,
-    "sink_checksum": 181275900000,
+    "sink_checksum": 181344900000,
     "stack_poison_sentinel_hex": "0xa5a5a5a5deadbeef",
     "stack_poison_bytes_per_call": 2048,
     "prot_none_guards": true,
@@ -175,6 +240,16 @@
       "id": "nc9_wrong_expected_callee_store_blake3",
       "rejected": true,
       "error_code": "E_PCC_CALLEE_STORE_PIN_MISMATCH"
+    },
+    {
+      "id": "nc10_nonempty_dest_register_store_without_pin",
+      "rejected": true,
+      "error_code": "E_PCC_DEST_STORE_PIN_REQUIRED"
+    },
+    {
+      "id": "nc11_unpinned_callee_store_pre_elaboration",
+      "rejected": true,
+      "error_code": "E_PCC_CALLEE_STORE_PIN_REQUIRED"
     }
   ],
   "verdict": "PASS"
