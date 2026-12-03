@@ -43,7 +43,10 @@ use crate::pcc_elf::{
     EnsureOleansRequest, LeanTrustOptions, PccElfError, TcbDisclosure, VerifyElfPccFailure,
     DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, MAX_PCC_NOTE_BYTES, MAX_PCC_SSA_BYTES, MAX_PCC_TEXT_BYTES,
     PCC_AUDIT_NONCE_PREFIX, PCC_NOTE_OWNER, PCC_NOTE_SECTION, PCC_NOTE_TYPE_PROOF,
+    PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
+    PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
 };
+use crate::pcc_report::{PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3, REQUIRED_NANODA_STACK_BYTES};
 use crate::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
 
 /// Compiled-in BLAKE3 anchor for the frozen zero-library-axiom unbounded memory semantics source closure
@@ -3909,6 +3912,14 @@ pub fn run_verify_mem_pcc(
     let requires_avx512bw = effective_mode.requires_avx512bw();
     let max_admissible_len_str = proof_scope.max_admissible_len_str();
 
+    let trust_model = compute_mem_trust_model(
+        &check.semantics_blake3,
+        &check.lean_binary_sha256,
+        args.independent_kernel,
+        check.independent_kernel_recheck.as_ref(),
+        &args.trust,
+    );
+
     Ok(VerifyMemPccReceipt {
         status: "verified".to_string(),
         verified: true,
@@ -3956,8 +3967,56 @@ pub fn run_verify_mem_pcc(
         olean_cache_mode: check.olean_cache_mode,
         independent_kernel_recheck: check.independent_kernel_recheck,
         tcb_disclosure,
-        trust_model: "zero-trust consumer: loader-view ELF64 + data-only v2/v3 note + immutable /nix/store/ anchored pinned Lean closure + private 0700 BLAKE3-authenticated/pinned .olean cache + nonce/stmt-bound pure-kernel Lean 4.35 re-proof + optional independent nanoda_bin & leanchecker-paranoid replay + post-mprotect(RX) verified handle handoff".to_string(),
+        trust_model,
     })
+}
+
+/// Compute the canonical `trust_model` label for `VerifyMemPccReceipt`, unified with
+/// `pcc_leaf.rs`, `pcc_linked.rs`, `pcc_store_world.rs`, and `pcc_report.rs` so genuine
+/// dual-kernel memory receipts round-trip cleanly into strict coverage reports.
+pub fn compute_mem_trust_model(
+    semantics_blake3: &str,
+    lean_binary_sha256: &str,
+    independent_kernel_requested: bool,
+    ind_recheck: Option<&IndependentKernelRecheckReport>,
+    trust: &LeanTrustOptions,
+) -> String {
+    let semantics_pinned = semantics_blake3 == PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3
+        || [
+            ANCHORED_SOURCE_CLOSURE,
+            ANCHORED_AVX2_SOURCE_CLOSURE,
+            ANCHORED_AVX512_SOURCE_CLOSURE,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|pin| semantics_blake3 == pin);
+
+    if !semantics_pinned
+        || trust.allow_unpinned_semantics
+        || trust.allow_unpinned_lean
+        || lean_binary_sha256 != PINNED_LEAN_435_BINARY_SHA256
+    {
+        return "unpinned-dev".to_string();
+    }
+
+    let ind_pinned_passed = independent_kernel_requested
+        && ind_recheck.is_some_and(|r| {
+            r.nanoda_passed
+                && r.leanchecker_paranoid_passed
+                && r.nanoda_declarations_checked > 0
+                && r.nanoda_stack_size_bytes == REQUIRED_NANODA_STACK_BYTES
+                && r.leanexport_sha256 == PINNED_LEANEXPORT_435_SHA256
+                && r.nanoda_sha256 == PINNED_NANODA_435_SHA256
+                && r.leanchecker_paranoid_sha256 == PINNED_LEANCHECKER_PARANOID_435_SHA256
+        });
+
+    if ind_pinned_passed {
+        "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
+    } else if independent_kernel_requested {
+        "unpinned-dev".to_string()
+    } else {
+        "lean4.35-only".to_string()
+    }
 }
 
 pub fn default_mem_proof_dir() -> PathBuf {
@@ -4664,5 +4723,77 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
             "ANCHORED_AVX512_SOURCE_CLOSURE out of sync with HEAD"
         );
         assert_eq!(MEM_NANODA_STRICT_STACK_BYTES, 8_388_608);
+    }
+
+    #[test]
+    fn mem_trust_model_emits_canonical_strict_string_for_pcc_report_roundtrip() {
+        let pinned_sem = ANCHORED_SOURCE_CLOSURE.expect("anchored source closure");
+        let default_trust = LeanTrustOptions::default();
+        let ind = IndependentKernelRecheckReport {
+            nanoda_passed: true,
+            nanoda_ms: 100,
+            nanoda_declarations_checked: 2048,
+            nanoda_stack_size_bytes: 8_388_608,
+            leanchecker_paranoid_passed: true,
+            leanchecker_paranoid_ms: 150,
+            leanexport_ms: 25,
+            exported_bytes: 65536,
+            export_blake3: blake3::hash(b"export").to_hex().to_string(),
+            export_format_version: "3.1.0".to_string(),
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+            nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+            leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+        };
+
+        // 1. Pinned Lean + pinned semantics + independent kernel -> canonical strict string.
+        assert_eq!(
+            compute_mem_trust_model(
+                pinned_sem,
+                PINNED_LEAN_435_BINARY_SHA256,
+                true,
+                Some(&ind),
+                &default_trust,
+            ),
+            "lean4.35+nanoda-8MB+leanchecker-paranoid"
+        );
+
+        // 2. Without independent kernel -> "lean4.35-only".
+        assert_eq!(
+            compute_mem_trust_model(
+                pinned_sem,
+                PINNED_LEAN_435_BINARY_SHA256,
+                false,
+                None,
+                &default_trust,
+            ),
+            "lean4.35-only"
+        );
+
+        // 3. Unpinned Lean binary or allow_unpinned_lean -> "unpinned-dev".
+        assert_eq!(
+            compute_mem_trust_model(
+                pinned_sem,
+                &"aa".repeat(32),
+                true,
+                Some(&ind),
+                &default_trust,
+            ),
+            "unpinned-dev"
+        );
+        let unpinned_trust = LeanTrustOptions {
+            allow_unpinned_lean: true,
+            ..LeanTrustOptions::default()
+        };
+        assert_eq!(
+            compute_mem_trust_model(
+                pinned_sem,
+                PINNED_LEAN_435_BINARY_SHA256,
+                true,
+                Some(&ind),
+                &unpinned_trust,
+            ),
+            "unpinned-dev"
+        );
     }
 }

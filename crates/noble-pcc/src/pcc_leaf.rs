@@ -51,6 +51,7 @@ use crate::pcc_elf::{
     resolve_and_verify_lean_toolchain, resolve_private_olean_cache_root, LeanTrustOptions,
     MAX_PCC_TEXT_BYTES, PINNED_LEAN_435_BINARY_SHA256,
 };
+use crate::pcc_linked::VerifiedOleanBytes;
 use crate::pcc_report::{parse_elf64_loader_view, ExecSegmentRange};
 
 /// Schema tag for `verify-leaf-pcc` verification receipts.
@@ -1174,6 +1175,36 @@ pub fn build_leaf_lean_paths<'a>(out_olean: &'a Path, staged_base: &'a Path) -> 
     [out_olean, staged_base]
 }
 
+/// Stage ONLY the already-verified in-memory closure `.olean` modules (`VerifiedOleanBytes`,
+/// either freshly compiled in private `sandbox.build_stage` or manifest-authenticated on warm
+/// read) into private `staged_base_dir` (`0o400` files inside `0o500` dir) — ZERO re-read from
+/// external `olean_dir`!
+pub fn stage_admitted_leaf_base_oleans_from_verified(
+    leaf: LeafKernel,
+    verified_oleans: &BTreeMap<String, VerifiedOleanBytes>,
+    staged_base_dir: &Path,
+) -> Result<(), PccElfError> {
+    set_mode_checked(staged_base_dir, 0o700)?;
+    for &mod_name in leaf.closure_modules() {
+        let verified = verified_oleans.get(mod_name).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("verified leaf `.olean` map missing required module `{mod_name}`"),
+            )
+        })?;
+        let staged_path = staged_base_dir.join(format!("{mod_name}.olean"));
+        fs::write(&staged_path, verified.as_bytes()).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed staging verified `{mod_name}.olean`: {e}"),
+            )
+        })?;
+        set_mode_checked(&staged_path, 0o400)?;
+    }
+    set_mode_checked(staged_base_dir, 0o500)?;
+    Ok(())
+}
+
 /// Copy ONLY the explicitly admitted closure `.olean` modules (`leaf.closure_modules()`, each
 /// authenticated against `leaf-base-oleans-manifest.json` using the exact in-memory pinned
 /// `closure_sources` + optional `--expected-olean-blake3` pins) from `olean_dir` into private
@@ -1677,7 +1708,7 @@ fn ensure_leaf_closure_oleans(
     explicit_olean_dir: Option<&Path>,
     sandbox: &LeafSandbox,
     trust: &LeanTrustOptions,
-) -> Result<PathBuf, PccElfError> {
+) -> Result<BTreeMap<String, VerifiedOleanBytes>, PccElfError> {
     let olean_dir = match explicit_olean_dir {
         Some(p) => {
             fs::create_dir_all(p).map_err(|e| {
@@ -1736,6 +1767,7 @@ fn ensure_leaf_closure_oleans(
 
     let mut compiled_any = false;
     let mut snapshot_materialized = false;
+    let mut verified_map: BTreeMap<String, VerifiedOleanBytes> = BTreeMap::new();
     for &mod_name in leaf.closure_modules() {
         let src_bytes = closure_sources.get(mod_name).ok_or_else(|| {
             PccElfError::new(
@@ -1783,22 +1815,21 @@ fn ensure_leaf_closure_oleans(
                     format!("failed reading cached `{}`: {e}", olean_path.display()),
                 )
             })?;
-            let actual_hash = blake3::hash(&olean_bytes).to_hex().to_string();
-            if actual_hash != *recorded_olean {
-                return Err(PccElfError::new(
-                    "E_PCC_OLEAN_CACHE_TAMPERED",
-                    format!(
-                        "tampered cached `{mod_name}.olean`: manifest expected {recorded_olean}, actual BLAKE3 is {actual_hash}"
-                    ),
-                ));
-            }
-            check_leaf_pinned_olean_expectations(mod_name, &actual_hash, trust)?;
-            fs::write(&build_stage_olean, &olean_bytes).map_err(|e| {
+            let verified = VerifiedOleanBytes::from_authenticated_bytes(
+                olean_bytes,
+                recorded_olean,
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                &format!("tampered cached `{mod_name}.olean`"),
+            )?;
+            check_leaf_pinned_olean_expectations(mod_name, verified.blake3(), trust)?;
+            fs::write(&build_stage_olean, verified.as_bytes()).map_err(|e| {
                 PccElfError::new(
                     "E_PCC_TEMP_IO",
                     format!("failed staging build dependency `{mod_name}.olean`: {e}"),
                 )
             })?;
+            set_mode_checked(&build_stage_olean, 0o400)?;
+            verified_map.insert(mod_name.to_string(), verified);
             continue;
         }
 
@@ -1827,8 +1858,11 @@ fn ensure_leaf_closure_oleans(
         }
         let snapshot_src_path = sandbox.src_snapshot.join(format!("{mod_name}.lean"));
 
-        let tmp_olean = olean_dir.join(format!(
-            ".{mod_name}.olean.tmp.{}.{}",
+        // Compile strictly inside private `sandbox.build_stage`, read & hash into
+        // `VerifiedOleanBytes` BEFORE atomically publishing a copy into shared `olean_dir`
+        // (ZERO compilation inside external `olean_dir` and ZERO re-read from it!).
+        let private_tmp_olean = sandbox.build_stage.join(format!(
+            ".{mod_name}.olean.compile.{}.{}",
             std::process::id(),
             LEAF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1836,7 +1870,7 @@ fn ensure_leaf_closure_oleans(
         cmd.arg("-R")
             .arg(&sandbox.src_snapshot)
             .arg("-o")
-            .arg(&tmp_olean)
+            .arg(&private_tmp_olean)
             .arg(&snapshot_src_path);
         apply_scrubbed_lean_env_with_paths(
             &mut cmd,
@@ -1852,11 +1886,11 @@ fn ensure_leaf_closure_oleans(
             &format!("lean -o {mod_name}.olean"),
         )?;
         if !out.success || out.exit_code != Some(0) {
-            let _ = fs::remove_file(&tmp_olean);
+            let _ = fs::remove_file(&private_tmp_olean);
             return Err(PccElfError::new(
                 "E_PCC_PROOF_LIB_BUILD_FAILED",
                 format!(
-                    "failed compiling `{mod_name}.lean` into leaf olean cache (exit {:?})",
+                    "failed compiling `{mod_name}.lean` into private sandbox build_stage (exit {:?})",
                     out.exit_code
                 ),
             )
@@ -1866,33 +1900,43 @@ fn ensure_leaf_closure_oleans(
                 Some(format!("{}\n{}", out.stdout, out.stderr)),
             ));
         }
-        let compiled_bytes = fs::read(&tmp_olean).map_err(|e| {
-            let _ = fs::remove_file(&tmp_olean);
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed reading compiled `{mod_name}.olean`: {e}"),
-            )
-        })?;
-        let actual_hash = blake3::hash(&compiled_bytes).to_hex().to_string();
-        if let Err(err) = check_leaf_pinned_olean_expectations(mod_name, &actual_hash, trust) {
-            let _ = fs::remove_file(&tmp_olean);
+        let verified = VerifiedOleanBytes::from_private_sandbox_build(&private_tmp_olean)?;
+        if let Err(err) = check_leaf_pinned_olean_expectations(mod_name, verified.blake3(), trust) {
+            let _ = fs::remove_file(&private_tmp_olean);
             return Err(err);
         }
-        fs::rename(&tmp_olean, &olean_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_olean);
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed moving `{mod_name}.olean` into place: {e}"),
-            )
-        })?;
-        fs::write(&build_stage_olean, &compiled_bytes).map_err(|e| {
+        fs::rename(&private_tmp_olean, &build_stage_olean).map_err(|e| {
+            let _ = fs::remove_file(&private_tmp_olean);
             PccElfError::new(
                 "E_PCC_TEMP_IO",
                 format!("failed staging compiled dependency `{mod_name}.olean`: {e}"),
             )
         })?;
+        set_mode_checked(&build_stage_olean, 0o400)?;
+
+        // Atomically publish a COPY of the already-verified private bytes into `olean_dir`.
+        let pub_tmp = olean_dir.join(format!(
+            ".{mod_name}.olean.tmp.{}.{}",
+            std::process::id(),
+            LEAF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&pub_tmp, verified.as_bytes()).map_err(|e| {
+            let _ = fs::remove_file(&pub_tmp);
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed writing published `{mod_name}.olean` tmp: {e}"),
+            )
+        })?;
+        fs::rename(&pub_tmp, &olean_path).map_err(|e| {
+            let _ = fs::remove_file(&pub_tmp);
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed moving `{mod_name}.olean` into place: {e}"),
+            )
+        })?;
         module_sources.insert(mod_name.to_string(), expected_src_hash);
-        module_oleans.insert(mod_name.to_string(), actual_hash);
+        module_oleans.insert(mod_name.to_string(), verified.blake3().to_string());
+        verified_map.insert(mod_name.to_string(), verified);
         compiled_any = true;
     }
 
@@ -1905,7 +1949,7 @@ fn ensure_leaf_closure_oleans(
         )?;
     }
 
-    Ok(olean_dir)
+    Ok(verified_map)
 }
 
 fn is_pure_kernel_axiom(ax: &str) -> bool {
@@ -2358,7 +2402,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
     //    then copy ONLY the explicitly admitted base modules (`leaf.closure_modules()`) into a
     //    private read-only (`0o500`) staging directory so raw `--olean-dir` NEVER enters `LEAN_PATH`.
     let sandbox = LeafSandbox::create(args.leaf.canonical_name())?;
-    let base_olean_dir = ensure_leaf_closure_oleans(
+    let verified_base_oleans = ensure_leaf_closure_oleans(
         &canonical_proof_dir,
         &closure_sources,
         &semantics_blake3,
@@ -2369,12 +2413,9 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         &sandbox,
         &args.trust,
     )?;
-    stage_admitted_leaf_base_oleans_from_sources(
-        &base_olean_dir,
-        &closure_sources,
+    stage_admitted_leaf_base_oleans_from_verified(
         args.leaf,
-        &verified_tc.lean_binary_sha256,
-        &args.trust,
+        &verified_base_oleans,
         &sandbox.staged_base,
     )?;
 

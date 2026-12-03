@@ -37,8 +37,9 @@ use noble_ssa::nssa_call_ir::hex_to_bytes;
 use noble_ssa::pcc_ssa::{hash_pcc_text_bytes, PccElfError};
 
 use crate::pcc_elf::{
-    VerifyElfPccReceipt, PCC_PROOF_SCHEMA, PINNED_LEANCHECKER_PARANOID_435_SHA256,
-    PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
+    extract_elf_symbol_text_with_max_bytes, VerifyElfPccReceipt, MAX_PCC_LINKED_TEXT_BYTES,
+    PCC_PROOF_SCHEMA, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
+    PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
 };
 use crate::pcc_leaf::{
     compute_leaf_ssa_blake3, compute_leaf_stmt_blake3, enforce_static_pvh_vaddr_policy,
@@ -944,6 +945,23 @@ pub fn extract_verified_record_from_receipt_json(
     extract_verified_record_from_receipt_json_with_options(elf_bytes, loader_view, raw_json, false)
 }
 
+/// Consumer-chosen loader extraction policy for `VerifyStoreWorldPccReceipt` ingestion.
+///
+/// The consumer—NEVER the receipt's self-reported `extraction_mode`—decides which ELF loader
+/// invariants must hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreWorldCoveragePolicy {
+    /// Enforce exact loader-view verification matching the target ELF:
+    /// - Static PVH ELF (`enforce_static_pvh_vaddr_policy` passes): requires `StaticPvhVaddr`.
+    /// - Dynamic ELF: requires `DynamicSymbol` with live `extract_elf_symbol_text_with_max_bytes`
+    ///   re-extraction and exact `(vaddr, len, bytes)` equality.
+    StrictMatchElf,
+    /// Require static PVH vaddr extraction (`StaticPvhVaddr`) + `enforce_static_pvh_vaddr_policy`.
+    RequireStaticPvhVaddr,
+    /// Require dynamic symbol extraction (`DynamicSymbol`) + live symbol re-extraction.
+    RequireDynamicSymbol,
+}
+
 /// Parse and authenticate a `noble-pcc` verification receipt JSON with optional strict
 /// independent-kernel (`nanoda_bin` + `leanchecker-paranoid`) and compiled-in tool/semantics
 /// pin provenance enforcement.
@@ -952,6 +970,24 @@ pub fn extract_verified_record_from_receipt_json_with_options(
     loader_view: &LoaderViewElf,
     raw_json: &str,
     require_independent_kernel: bool,
+) -> Result<VerifiedFunctionRecord, PccElfError> {
+    extract_verified_record_from_receipt_json_with_policy(
+        elf_bytes,
+        loader_view,
+        raw_json,
+        require_independent_kernel,
+        StoreWorldCoveragePolicy::StrictMatchElf,
+    )
+}
+
+/// Parse and authenticate a `noble-pcc` verification receipt JSON under an explicit
+/// consumer-chosen `StoreWorldCoveragePolicy`.
+pub fn extract_verified_record_from_receipt_json_with_policy(
+    elf_bytes: &[u8],
+    loader_view: &LoaderViewElf,
+    raw_json: &str,
+    require_independent_kernel: bool,
+    sw_policy: StoreWorldCoveragePolicy,
 ) -> Result<VerifiedFunctionRecord, PccElfError> {
     let val: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| {
         PccElfError::new(
@@ -1133,22 +1169,6 @@ pub fn extract_verified_record_from_receipt_json_with_options(
                     ),
                 ));
             }
-            match receipt.extraction_mode {
-                Some(StoreWorldExtractionMode::StaticPvhVaddr) => {
-                    enforce_static_pvh_vaddr_policy(elf_bytes)?;
-                }
-                Some(StoreWorldExtractionMode::DynamicSymbol) => {}
-                None if require_independent_kernel => {
-                    return Err(PccElfError::new(
-                        "E_PCC_REPORT_RECEIPT_ELF_MISMATCH",
-                        format!(
-                            "StoreWorld PCC receipt `{}` missing required extraction_mode under strict provenance mode",
-                            receipt.fn_name
-                        ),
-                    ));
-                }
-                None => {}
-            }
 
             let independent_kernel_verified = enforce_receipt_provenance(&StrictProvenanceCheck {
                 receipt_kind: "StoreWorld PCC",
@@ -1213,6 +1233,100 @@ pub fn extract_verified_record_from_receipt_json_with_options(
                     ),
                 ));
             }
+
+            // Consumer-enforced loader-policy verification (receipt's self-reported
+            // `extraction_mode` can NEVER bypass ELF loader checks!):
+            let reverify_dynamic_symbol = |fn_name: &str| -> Result<(), PccElfError> {
+                let extracted = extract_elf_symbol_text_with_max_bytes(
+                    elf_bytes,
+                    fn_name,
+                    MAX_PCC_LINKED_TEXT_BYTES,
+                )
+                .map_err(|e| {
+                    PccElfError::new(
+                        "E_PCC_REPORT_SYMBOL_MISMATCH",
+                        format!(
+                            "StoreWorld DynamicSymbol loader-view extraction failed for `{fn_name}`: {} ({})",
+                            e.code, e.message
+                        ),
+                    )
+                })?;
+                let extracted_end = extracted.vaddr.checked_add(extracted.bytes.len() as u64);
+                if extracted.vaddr != receipt.vaddr_start
+                    || extracted_end != Some(receipt.vaddr_end)
+                    || extracted.bytes.len() != expected_bytes.len()
+                    || extracted.bytes.as_slice() != expected_bytes.as_slice()
+                {
+                    return Err(PccElfError::new(
+                        "E_PCC_REPORT_SYMBOL_MISMATCH",
+                        format!(
+                            "StoreWorld DynamicSymbol `{fn_name}` loader-view slice [0x{:x}, {:?}) ({} B) disagrees with receipt [0x{:x}, 0x{:x}) ({} B)",
+                            extracted.vaddr,
+                            extracted_end,
+                            extracted.bytes.len(),
+                            receipt.vaddr_start,
+                            receipt.vaddr_end,
+                            expected_bytes.len()
+                        ),
+                    ));
+                }
+                Ok(())
+            };
+
+            match receipt.extraction_mode {
+                Some(StoreWorldExtractionMode::StaticPvhVaddr) => {
+                    if sw_policy == StoreWorldCoveragePolicy::RequireDynamicSymbol {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_POLICY_MISMATCH",
+                            format!(
+                                "StoreWorld PCC receipt `{}` reports StaticPvhVaddr under RequireDynamicSymbol policy",
+                                receipt.fn_name
+                            ),
+                        ));
+                    }
+                    enforce_static_pvh_vaddr_policy(elf_bytes)?;
+                }
+                Some(StoreWorldExtractionMode::DynamicSymbol) => {
+                    if sw_policy == StoreWorldCoveragePolicy::RequireStaticPvhVaddr {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_POLICY_MISMATCH",
+                            format!(
+                                "StoreWorld PCC receipt `{}` reports DynamicSymbol under RequireStaticPvhVaddr policy",
+                                receipt.fn_name
+                            ),
+                        ));
+                    }
+                    if enforce_static_pvh_vaddr_policy(elf_bytes).is_ok() {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_SYMBOL_MISMATCH",
+                            format!(
+                                "StoreWorld PCC receipt `{}` claims DynamicSymbol on a static PVH ET_EXEC ELF (StaticPvhVaddr required)",
+                                receipt.fn_name
+                            ),
+                        ));
+                    }
+                    reverify_dynamic_symbol(&receipt.fn_name)?;
+                }
+                None => {
+                    if require_independent_kernel
+                        || sw_policy != StoreWorldCoveragePolicy::StrictMatchElf
+                    {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_RECEIPT_ELF_MISMATCH",
+                            format!(
+                                "StoreWorld PCC receipt `{}` missing required extraction_mode under strict provenance/policy mode",
+                                receipt.fn_name
+                            ),
+                        ));
+                    }
+                    // Even in non-strict mode, NEVER allow `None` to bypass loader policy:
+                    // must satisfy either static PVH vaddr policy or exact dynamic symbol extraction.
+                    if enforce_static_pvh_vaddr_policy(elf_bytes).is_err() {
+                        reverify_dynamic_symbol(&receipt.fn_name)?;
+                    }
+                }
+            }
+
             let elf_slice = slice_exec_vaddr_bytes(
                 elf_bytes,
                 &loader_view.exec_segments,
@@ -2667,68 +2781,99 @@ mod tests {
         let mut exec = vec![0x90u8; 96];
         let fn_bytes = [0x53u8, 0x48, 0x83, 0xec, 0x60, 0x48, 0x83, 0xc4, 0x60, 0x5b, 0xc3, 0x90];
         exec[32..44].copy_from_slice(&fn_bytes);
-        let elf = make_standard_exec_elf(&exec);
-        let elf_blake3 = blake3::hash(&elf).to_hex().to_string();
-        let lv = parse_elf64_loader_view(&elf).expect("loader view");
+
+        // 0. Impossible synthetic fixture: ET_DYN with NO PT_DYNAMIC / dynamic symbol table
+        //    claiming `DynamicSymbol` MUST FAIL fail-closed (`E_PCC_REPORT_SYMBOL_MISMATCH`)!
+        let synth_dyn_elf = make_standard_exec_elf(&exec);
+        let synth_dyn_elf_blake3 = blake3::hash(&synth_dyn_elf).to_hex().to_string();
+        let synth_dyn_lv = parse_elf64_loader_view(&synth_dyn_elf).expect("loader view");
         let raw_hash = blake3::hash(&fn_bytes).to_hex().to_string();
         let dom_hash = hash_pcc_text_bytes(&fn_bytes);
 
-        let mk_sw_receipt = || VerifyStoreWorldPccReceipt {
-            schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
-            status: "verified".to_string(),
-            verified: true,
-            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
-            program: "wire_echo_be".to_string(),
-            fn_name: "wire_echo_be".to_string(),
-            ssa_blake3: None,
-            stmt_blake3: blake3::hash(b"wire_echo_be:stmt").to_hex().to_string(),
-            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
-            elf_blake3: elf_blake3.clone(),
-            extraction_mode: Some(StoreWorldExtractionMode::DynamicSymbol),
-            caller_len: fn_bytes.len(),
-            linked_text_len: fn_bytes.len(),
-            frame_bytes: 96,
-            static_stack_bound_bytes: 104,
-            linked_text_blake3: dom_hash.clone(),
-            raw_linked_text_blake3: raw_hash.clone(),
-            verified_linked_text_hex: bytes_to_hex(&fn_bytes),
-            vaddr_start: 0x1020,
-            vaddr_end: 0x102c,
-            callees: Vec::new(),
-            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
-            lean_ms: 42,
-            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
-            inclusive_resource_verified: true,
-            entry_pre_nonvacuous_verified: true,
-            independent_kernel_recheck: Some(
-                crate::pcc_store_world::StoreWorldIndependentKernelReport {
-                    nanoda_passed: true,
-                    nanoda_ms: 120,
-                    nanoda_declarations_checked: 4100,
-                    nanoda_stack_size_bytes: 8_388_608,
-                    leanexport_ms: 30,
-                    exported_bytes: 131072,
-                    export_blake3: blake3::hash(b"sw-export-ndjson").to_hex().to_string(),
-                    export_format_version: "3.1.0".to_string(),
-                    axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
-                    leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
-                    nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
-                    leanchecker_paranoid_passed: true,
-                    leanchecker_paranoid_ms: 210,
-                    leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256
-                        .to_string(),
-                },
-            ),
+        let mk_sw_receipt_for = |target_elf_blake3: &str,
+                                 mode: Option<StoreWorldExtractionMode>| {
+            VerifyStoreWorldPccReceipt {
+                schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+                status: "verified".to_string(),
+                verified: true,
+                trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+                program: "wire_echo_be".to_string(),
+                fn_name: "wire_echo_be".to_string(),
+                ssa_blake3: None,
+                stmt_blake3: blake3::hash(b"wire_echo_be:stmt").to_hex().to_string(),
+                semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+                elf_blake3: target_elf_blake3.to_string(),
+                extraction_mode: mode,
+                caller_len: fn_bytes.len(),
+                linked_text_len: fn_bytes.len(),
+                frame_bytes: 96,
+                static_stack_bound_bytes: 104,
+                linked_text_blake3: dom_hash.clone(),
+                raw_linked_text_blake3: raw_hash.clone(),
+                verified_linked_text_hex: bytes_to_hex(&fn_bytes),
+                vaddr_start: 0x1020,
+                vaddr_end: 0x102c,
+                callees: Vec::new(),
+                lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+                lean_ms: 42,
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                inclusive_resource_verified: true,
+                entry_pre_nonvacuous_verified: true,
+                independent_kernel_recheck: Some(
+                    crate::pcc_store_world::StoreWorldIndependentKernelReport {
+                        nanoda_passed: true,
+                        nanoda_ms: 120,
+                        nanoda_declarations_checked: 4100,
+                        nanoda_stack_size_bytes: 8_388_608,
+                        leanexport_ms: 30,
+                        exported_bytes: 131072,
+                        export_blake3: blake3::hash(b"sw-export-ndjson").to_hex().to_string(),
+                        export_format_version: "3.1.0".to_string(),
+                        axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                        leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                        nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                        leanchecker_paranoid_passed: true,
+                        leanchecker_paranoid_ms: 210,
+                        leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256
+                            .to_string(),
+                    },
+                ),
+            }
         };
 
-        // 1. Authentic pinned StoreWorld receipt passes strict mode & sets provenance_verified=true!
+        let impossible_receipt = mk_sw_receipt_for(
+            &synth_dyn_elf_blake3,
+            Some(StoreWorldExtractionMode::DynamicSymbol),
+        );
+        let err_impossible = extract_verified_record_from_receipt_json_with_options(
+            &synth_dyn_elf,
+            &synth_dyn_lv,
+            &serde_json::to_string(&impossible_receipt).unwrap(),
+            true,
+        )
+        .expect_err("synthetic ET_DYN without PT_DYNAMIC claiming DynamicSymbol MUST fail closed");
+        assert_eq!(err_impossible.code, "E_PCC_REPORT_SYMBOL_MISMATCH");
+
+        // Build a genuine static PVH ET_EXEC ELF (p_paddr == p_vaddr, zero PT_DYNAMIC/PT_INTERP).
+        let mut elf = synth_dyn_elf.clone();
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let elf_blake3 = blake3::hash(&elf).to_hex().to_string();
+        let lv = parse_elf64_loader_view(&elf).expect("loader view for static PVH ET_EXEC");
+        let mk_sw_receipt = || {
+            mk_sw_receipt_for(
+                &elf_blake3,
+                Some(StoreWorldExtractionMode::StaticPvhVaddr),
+            )
+        };
+
+        // 1. Authentic pinned static PVH StoreWorld receipt passes strict mode & sets provenance_verified=true!
         let rec_ok = extract_verified_record_from_receipt_json_with_options(
             &elf,
             &lv,
             &serde_json::to_string(&mk_sw_receipt()).unwrap(),
             true,
         )
-        .expect("authentic pinned StoreWorld receipt passes");
+        .expect("authentic pinned static PVH StoreWorld receipt passes");
         assert_eq!(rec_ok.fn_name, "wire_echo_be");
         assert_eq!(rec_ok.vaddr_start, 0x1020);
         assert_eq!(rec_ok.vaddr_end, 0x102c);
@@ -2737,6 +2882,31 @@ mod tests {
         let rep = compute_coverage_report(&elf, vec![rec_ok]).unwrap();
         assert_eq!(rep.verified_exec_bytes, 12);
         assert!(rep.provenance_verified);
+
+        // 1b. Claiming `DynamicSymbol` on a static PVH ET_EXEC ELF MUST fail closed!
+        let dyn_on_pvh = mk_sw_receipt_for(
+            &elf_blake3,
+            Some(StoreWorldExtractionMode::DynamicSymbol),
+        );
+        let err_dyn_on_pvh = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&dyn_on_pvh).unwrap(),
+            true,
+        )
+        .expect_err("DynamicSymbol on static PVH ELF must fail closed");
+        assert_eq!(err_dyn_on_pvh.code, "E_PCC_REPORT_SYMBOL_MISMATCH");
+
+        // 1c. Explicit consumer policy `RequireDynamicSymbol` rejects `StaticPvhVaddr`!
+        let err_pol = extract_verified_record_from_receipt_json_with_policy(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_sw_receipt()).unwrap(),
+            true,
+            StoreWorldCoveragePolicy::RequireDynamicSymbol,
+        )
+        .expect_err("RequireDynamicSymbol must reject StaticPvhVaddr receipt");
+        assert_eq!(err_pol.code, "E_PCC_REPORT_POLICY_MISMATCH");
 
         // 2. Unpinned semantics hash rejected fail-closed with E_PCC_UNPINNED_SEMANTICS_RECEIPT!
         let mut bad_sem = mk_sw_receipt();
@@ -2826,6 +2996,327 @@ mod tests {
         )
         .expect_err("static_pvh_vaddr receipt on p_paddr != p_vaddr ELF must fail closed");
         assert_eq!(err_paddr.code, "E_PCC_LEAF_PADDR_VADDR_MISMATCH");
+    }
+
+    /// Build a genuine minimal loader-valid `ET_DYN` ELF64 with `PT_LOAD` (RO + RX), `PT_DYNAMIC`
+    /// (`DT_SYMTAB`, `DT_STRTAB`, `DT_STRSZ`, `DT_SYMENT`, `DT_NULL`), `PT_GNU_STACK`, and
+    /// matching `.dynsym`/`.dynstr`/`.text`/`.dynamic`/`.shstrtab` sections defining `sym_name`.
+    fn build_valid_dynamic_symbol_elf(sym_name: &str, text_bytes: &[u8]) -> (Vec<u8>, u64) {
+        let text_vaddr: u64 = 0x1000;
+        let text_off: usize = 0x1000;
+
+        let mut dynstr = vec![0u8];
+        let sym_name_off = dynstr.len() as u32;
+        dynstr.extend_from_slice(sym_name.as_bytes());
+        dynstr.push(0);
+
+        let mut dynsym = vec![0u8; 48]; // null sym + 1 STT_FUNC/STB_GLOBAL sym
+        dynsym[24..28].copy_from_slice(&sym_name_off.to_le_bytes());
+        dynsym[28] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+        dynsym[29] = 0; // STV_DEFAULT
+        dynsym[30..32].copy_from_slice(&3u16.to_le_bytes()); // shndx = 3 (.text)
+        dynsym[32..40].copy_from_slice(&text_vaddr.to_le_bytes());
+        dynsym[40..48].copy_from_slice(&(text_bytes.len() as u64).to_le_bytes());
+
+        let dynsym_off: usize = 0x200;
+        let dynstr_off: usize = 0x280;
+        let dynamic_off: usize = 0x300;
+        let mut dyn_bytes = Vec::new();
+        for (tag, val) in [
+            (6u64, dynsym_off as u64),   // DT_SYMTAB
+            (5u64, dynstr_off as u64),   // DT_STRTAB
+            (10u64, dynstr.len() as u64), // DT_STRSZ
+            (11u64, 24u64),              // DT_SYMENT
+            (0u64, 0u64),                // DT_NULL
+        ] {
+            dyn_bytes.extend_from_slice(&tag.to_le_bytes());
+            dyn_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+
+        let mut shstrtab = vec![0u8];
+        let mut add_shstr = |s: &str| -> u32 {
+            let o = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(s.as_bytes());
+            shstrtab.push(0);
+            o
+        };
+        let sh_dynsym_name = add_shstr(".dynsym");
+        let sh_dynstr_name = add_shstr(".dynstr");
+        let sh_text_name = add_shstr(".text");
+        let sh_dynamic_name = add_shstr(".dynamic");
+        let sh_shstrtab_name = add_shstr(".shstrtab");
+
+        let shstrtab_off = (text_off + text_bytes.len() + 15) & !15;
+        let shoff = (shstrtab_off + shstrtab.len() + 15) & !15;
+        let num_shdrs = 6usize;
+        let total_len = shoff + num_shdrs * 64;
+        let mut elf = vec![0u8; total_len];
+
+        // ELF64 header
+        elf[0..4].copy_from_slice(&ELF_MAGIC);
+        elf[4] = ELFCLASS64;
+        elf[5] = ELFDATA2LSB;
+        elf[6] = EV_CURRENT;
+        elf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&(ELF64_EHDR_SIZE as u64).to_le_bytes()); // e_phoff
+        elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
+        elf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&4u16.to_le_bytes()); // e_phnum = 4
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&(num_shdrs as u16).to_le_bytes());
+        elf[62..64].copy_from_slice(&5u16.to_le_bytes()); // e_shstrndx = 5
+
+        // Program headers: RO PT_LOAD, RX PT_LOAD, PT_DYNAMIC, PT_GNU_STACK
+        let phdrs = [
+            (PT_LOAD, 4u32, 0u64, 0u64, 0x400u64, 0x400u64, 0x1000u64),
+            (
+                PT_LOAD,
+                4u32 | PF_X,
+                text_off as u64,
+                text_vaddr,
+                text_bytes.len() as u64,
+                text_bytes.len() as u64,
+                0x1000u64,
+            ),
+            (
+                2u32, // PT_DYNAMIC
+                4u32,
+                dynamic_off as u64,
+                dynamic_off as u64,
+                dyn_bytes.len() as u64,
+                dyn_bytes.len() as u64,
+                8u64,
+            ),
+            (PT_GNU_STACK, 4u32 | PF_W, 0u64, 0u64, 0u64, 0u64, 0x10u64),
+        ];
+        for (i, (pt, pf, off, va, fsz, msz, align)) in phdrs.into_iter().enumerate() {
+            let b = ELF64_EHDR_SIZE + i * 56;
+            elf[b..b + 4].copy_from_slice(&pt.to_le_bytes());
+            elf[b + 4..b + 8].copy_from_slice(&pf.to_le_bytes());
+            elf[b + 8..b + 16].copy_from_slice(&off.to_le_bytes());
+            elf[b + 16..b + 24].copy_from_slice(&va.to_le_bytes());
+            elf[b + 24..b + 32].copy_from_slice(&va.to_le_bytes());
+            elf[b + 32..b + 40].copy_from_slice(&fsz.to_le_bytes());
+            elf[b + 40..b + 48].copy_from_slice(&msz.to_le_bytes());
+            elf[b + 48..b + 56].copy_from_slice(&align.to_le_bytes());
+        }
+
+        elf[dynsym_off..dynsym_off + dynsym.len()].copy_from_slice(&dynsym);
+        elf[dynstr_off..dynstr_off + dynstr.len()].copy_from_slice(&dynstr);
+        elf[dynamic_off..dynamic_off + dyn_bytes.len()].copy_from_slice(&dyn_bytes);
+        elf[text_off..text_off + text_bytes.len()].copy_from_slice(text_bytes);
+        elf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(&shstrtab);
+
+        // Section headers
+        let write_shdr = |elf: &mut [u8],
+                          idx: usize,
+                          sh_name: u32,
+                          sh_type: u32,
+                          sh_flags: u64,
+                          sh_addr: u64,
+                          sh_offset: u64,
+                          sh_size: u64,
+                          sh_link: u32,
+                          sh_info: u32,
+                          sh_addralign: u64,
+                          sh_entsize: u64| {
+            let b = shoff + idx * 64;
+            elf[b..b + 4].copy_from_slice(&sh_name.to_le_bytes());
+            elf[b + 4..b + 8].copy_from_slice(&sh_type.to_le_bytes());
+            elf[b + 8..b + 16].copy_from_slice(&sh_flags.to_le_bytes());
+            elf[b + 16..b + 24].copy_from_slice(&sh_addr.to_le_bytes());
+            elf[b + 24..b + 32].copy_from_slice(&sh_offset.to_le_bytes());
+            elf[b + 32..b + 40].copy_from_slice(&sh_size.to_le_bytes());
+            elf[b + 40..b + 44].copy_from_slice(&sh_link.to_le_bytes());
+            elf[b + 44..b + 48].copy_from_slice(&sh_info.to_le_bytes());
+            elf[b + 48..b + 56].copy_from_slice(&sh_addralign.to_le_bytes());
+            elf[b + 56..b + 64].copy_from_slice(&sh_entsize.to_le_bytes());
+        };
+        write_shdr(
+            &mut elf,
+            1,
+            sh_dynsym_name,
+            11, // SHT_DYNSYM
+            0x2,
+            dynsym_off as u64,
+            dynsym_off as u64,
+            dynsym.len() as u64,
+            2,
+            1,
+            8,
+            24,
+        );
+        write_shdr(
+            &mut elf,
+            2,
+            sh_dynstr_name,
+            3, // SHT_STRTAB
+            0x2,
+            dynstr_off as u64,
+            dynstr_off as u64,
+            dynstr.len() as u64,
+            0,
+            0,
+            1,
+            0,
+        );
+        write_shdr(
+            &mut elf,
+            3,
+            sh_text_name,
+            1, // SHT_PROGBITS
+            0x6, // SHF_ALLOC | SHF_EXECINSTR
+            text_vaddr,
+            text_off as u64,
+            text_bytes.len() as u64,
+            0,
+            0,
+            16,
+            0,
+        );
+        write_shdr(
+            &mut elf,
+            4,
+            sh_dynamic_name,
+            6, // SHT_DYNAMIC
+            0x2,
+            dynamic_off as u64,
+            dynamic_off as u64,
+            dyn_bytes.len() as u64,
+            2,
+            0,
+            8,
+            16,
+        );
+        write_shdr(
+            &mut elf,
+            5,
+            sh_shstrtab_name,
+            3, // SHT_STRTAB
+            0,
+            0,
+            shstrtab_off as u64,
+            shstrtab.len() as u64,
+            0,
+            0,
+            1,
+            0,
+        );
+
+        (elf, text_vaddr)
+    }
+
+    #[test]
+    fn store_world_dynamic_symbol_mode_reextracts_and_checks_exact_interval() {
+        let fn_bytes = [0x53u8, 0x48, 0x83, 0xec, 0x60, 0x48, 0x83, 0xc4, 0x60, 0x5b, 0xc3, 0x90];
+        let (elf, vaddr) = build_valid_dynamic_symbol_elf("wire_echo_be", &fn_bytes);
+        let elf_blake3 = blake3::hash(&elf).to_hex().to_string();
+        let lv = parse_elf64_loader_view(&elf).expect("loader view for valid ET_DYN");
+
+        let mk_dyn_receipt = || VerifyStoreWorldPccReceipt {
+            schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            program: "wire_echo_be".to_string(),
+            fn_name: "wire_echo_be".to_string(),
+            ssa_blake3: None,
+            stmt_blake3: blake3::hash(b"wire_echo_be:stmt").to_hex().to_string(),
+            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            elf_blake3: elf_blake3.clone(),
+            extraction_mode: Some(StoreWorldExtractionMode::DynamicSymbol),
+            caller_len: fn_bytes.len(),
+            linked_text_len: fn_bytes.len(),
+            frame_bytes: 96,
+            static_stack_bound_bytes: 104,
+            linked_text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            raw_linked_text_blake3: blake3::hash(&fn_bytes).to_hex().to_string(),
+            verified_linked_text_hex: bytes_to_hex(&fn_bytes),
+            vaddr_start: vaddr,
+            vaddr_end: vaddr + fn_bytes.len() as u64,
+            callees: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 42,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            independent_kernel_recheck: Some(
+                crate::pcc_store_world::StoreWorldIndependentKernelReport {
+                    nanoda_passed: true,
+                    nanoda_ms: 120,
+                    nanoda_declarations_checked: 4100,
+                    nanoda_stack_size_bytes: 8_388_608,
+                    leanexport_ms: 30,
+                    exported_bytes: 131072,
+                    export_blake3: blake3::hash(b"sw-export-ndjson").to_hex().to_string(),
+                    export_format_version: "3.1.0".to_string(),
+                    axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                    leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                    nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                    leanchecker_paranoid_passed: true,
+                    leanchecker_paranoid_ms: 210,
+                    leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256
+                        .to_string(),
+                },
+            ),
+        };
+
+        // 1. Genuine dynamic ELF with matching PT_DYNAMIC symbol passes strict mode!
+        let rec = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_dyn_receipt()).unwrap(),
+            true,
+        )
+        .expect("genuine DynamicSymbol StoreWorld receipt passes");
+        assert_eq!(rec.fn_name, "wire_echo_be");
+        assert_eq!(rec.vaddr_start, vaddr);
+        assert_eq!(rec.vaddr_end, vaddr + fn_bytes.len() as u64);
+        assert!(rec.independent_kernel_verified);
+
+        // 2. Wrong symbol name rejects fail-closed with E_PCC_REPORT_SYMBOL_MISMATCH!
+        let mut wrong_sym = mk_dyn_receipt();
+        wrong_sym.fn_name = "other_missing_sym".to_string();
+        let err_sym = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&wrong_sym).unwrap(),
+            true,
+        )
+        .expect_err("missing dynamic symbol must reject");
+        assert_eq!(err_sym.code, "E_PCC_REPORT_SYMBOL_MISMATCH");
+
+        // 3. Receipt claiming a shorter sub-slice of the symbol rejects with E_PCC_REPORT_SYMBOL_MISMATCH!
+        let mut short_slice = mk_dyn_receipt();
+        let sub = &fn_bytes[..8];
+        short_slice.caller_len = sub.len();
+        short_slice.linked_text_len = sub.len();
+        short_slice.linked_text_blake3 = hash_pcc_text_bytes(sub);
+        short_slice.raw_linked_text_blake3 = blake3::hash(sub).to_hex().to_string();
+        short_slice.verified_linked_text_hex = bytes_to_hex(sub);
+        short_slice.vaddr_end = vaddr + sub.len() as u64;
+        let err_sub = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&short_slice).unwrap(),
+            true,
+        )
+        .expect_err("sub-slice disagreeing with dynamic symbol size must reject");
+        assert_eq!(err_sub.code, "E_PCC_REPORT_SYMBOL_MISMATCH");
+
+        // 4. Consumer policy `RequireStaticPvhVaddr` rejects DynamicSymbol with E_PCC_REPORT_POLICY_MISMATCH!
+        let err_pol = extract_verified_record_from_receipt_json_with_policy(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_dyn_receipt()).unwrap(),
+            true,
+            StoreWorldCoveragePolicy::RequireStaticPvhVaddr,
+        )
+        .expect_err("RequireStaticPvhVaddr must reject DynamicSymbol receipt");
+        assert_eq!(err_pol.code, "E_PCC_REPORT_POLICY_MISMATCH");
     }
 
     #[test]

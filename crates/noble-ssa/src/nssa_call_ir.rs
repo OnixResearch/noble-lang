@@ -853,8 +853,11 @@ impl CalleeRegistry {
         Ok(reg)
     }
 
-    /// Persist all non-builtin certified callee records to a JSON store file.
+    /// Persist all non-builtin certified callee records to a JSON store file via an atomic
+    /// temp-file write + rename so interrupted writes never corrupt the existing store index.
     pub fn save_certified_store(&self, store_path: &std::path::Path) -> Result<(), CallError> {
+        static STORE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
         let callees: Vec<CalleeRecord> = self
             .records
             .iter()
@@ -867,20 +870,41 @@ impl CalleeRegistry {
         };
         let json = serde_json::to_string_pretty(&store)
             .map_err(|e| CallError::new("E_CALL_STORE_IO", e.to_string()))?;
-        if let Some(parent) = store_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    CallError::new(
-                        "E_CALL_STORE_IO",
-                        format!("failed creating store dir {}: {e}", parent.display()),
-                    )
-                })?;
-            }
-        }
-        std::fs::write(store_path, json).map_err(|e| {
+        let parent = store_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| {
             CallError::new(
                 "E_CALL_STORE_IO",
-                format!("failed writing callee store {}: {e}", store_path.display()),
+                format!("failed creating store dir {}: {e}", parent.display()),
+            )
+        })?;
+        let file_name = store_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("callee-store.json");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = STORE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{nanos}.{seq}"));
+        std::fs::write(&tmp_path, json).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            CallError::new(
+                "E_CALL_STORE_IO",
+                format!("failed writing temp callee store {}: {e}", tmp_path.display()),
+            )
+        })?;
+        std::fs::rename(&tmp_path, store_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            CallError::new(
+                "E_CALL_STORE_IO",
+                format!(
+                    "failed atomically renaming callee store into {}: {e}",
+                    store_path.display()
+                ),
             )
         })
     }
@@ -954,8 +978,44 @@ impl CalleeRegistry {
             .find(|r| r.builtin_kind() == Some(kind))
     }
 
+    /// Recompute canonical SSA BLAKE3 directly from `parsed_fn.prog` + `callees` + `entry_pre`
+    /// (and recursively for any nested `CertifiedCaller` callees) so persisted records can NEVER
+    /// spoof SSA identity merely by making two stored hash strings match.
+    fn verify_parsed_fn_ssa_integrity(
+        parsed_fn: &ParsedScalarCallFn,
+        expected_ssa_blake3: &str,
+        label: &str,
+    ) -> Result<(), CallError> {
+        let recomputed =
+            compute_canonical_prog_blake3(&parsed_fn.prog, &parsed_fn.callees, &parsed_fn.entry_pre);
+        if recomputed != parsed_fn.canonical_ssa_blake3 || recomputed != expected_ssa_blake3 {
+            return Err(CallError::new(
+                "E_CALL_CALLEE_HASH_MISMATCH",
+                format!(
+                    "callee `{label}` recomputed canonical SSA BLAKE3 ({recomputed}) disagrees with stored ssa_blake3 (`{expected_ssa_blake3}`) / parsed_fn.canonical_ssa_blake3 (`{}`)",
+                    parsed_fn.canonical_ssa_blake3
+                ),
+            ));
+        }
+        for child in &parsed_fn.callees {
+            if let CalleeOrigin::CertifiedCaller {
+                parsed_fn: child_parsed,
+                ..
+            } = &child.origin
+            {
+                Self::verify_parsed_fn_ssa_integrity(
+                    child_parsed,
+                    &child.ssa_blake3,
+                    &child.canonical_name,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Verify a callee record's `.text` bytes still match its cryptographic `text_blake3`
-    /// and `raw_text_blake3` commitments (fail-closed `E_CALL_CALLEE_HASH_MISMATCH`).
+    /// and `raw_text_blake3` commitments, AND (for `CertifiedCaller`) recompute canonical
+    /// `ssa_blake3` directly from `parsed_fn.prog` (fail-closed `E_CALL_CALLEE_HASH_MISMATCH`).
     pub fn verify_record_integrity(rec: &CalleeRecord) -> Result<(), CallError> {
         let actual_text_blake3 = hash_pcc_text_bytes(&rec.text_bytes);
         if actual_text_blake3 != rec.text_blake3 {
@@ -989,6 +1049,9 @@ impl CalleeRegistry {
                     rec.canonical_name
                 ),
             ));
+        }
+        if let CalleeOrigin::CertifiedCaller { parsed_fn, .. } = &rec.origin {
+            Self::verify_parsed_fn_ssa_integrity(parsed_fn, &rec.ssa_blake3, &rec.canonical_name)?;
         }
         Ok(())
     }
@@ -3368,5 +3431,72 @@ fn double_ret(%x: i64) -> i64 {
         assert_eq!(err_with.code, "E_CALL_STORE_BUILTIN_FORBIDDEN");
 
         let _ = std::fs::remove_file(&store_path);
+    }
+
+    #[test]
+    fn verify_record_integrity_recomputes_canonical_ssa_from_parsed_prog() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let src = r#"
+fn id_plus_one(%x: i64) -> i64 {
+  %y = i64.add %x, 1
+  ret %y
+}
+"#;
+        let parsed = parse_nssa_call_fn(src, &reg).expect("parse caller");
+        let text_bytes = vec![0x48u8, 0x89, 0xf8, 0x48, 0x83, 0xc0, 0x01, 0xc3];
+        let raw_text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
+        let text_blake3 = hash_pcc_text_bytes(&text_bytes);
+        let text_hex = bytes_to_hex(&text_bytes);
+
+        let mut rec = CalleeRecord {
+            origin: CalleeOrigin::CertifiedCaller {
+                depth: parsed.depth,
+                lean_module: "NoblePccLinked_0123456789abcdef".to_string(),
+                lean_linked_callee_fn: "NoblePccLinked_0123456789abcdef_as_linked_callee"
+                    .to_string(),
+                lean_frame_theorem: "NoblePccLinked_0123456789abcdef_lifted_frame_preserving"
+                    .to_string(),
+                lean_resource_theorem: Some(
+                    "NoblePccLinked_0123456789abcdef_lifted_resource_sound".to_string(),
+                ),
+                olean_dir: None,
+                olean_blake3: None,
+                parsed_fn: Box::new(parsed.clone()),
+            },
+            canonical_name: parsed.fn_name.clone(),
+            depth: parsed.depth,
+            ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            raw_text_blake3,
+            lean_contract_ident: "NoblePccLinked_0123456789abcdef.as_linked_callee".to_string(),
+            lean_theorem: "NoblePccLinked_0123456789abcdef.sound".to_string(),
+            canonical_ssa_source: src.to_string(),
+            text_bytes,
+            text_hex,
+            text_blake3,
+            arity: parsed.params.len(),
+            static_stack_bytes: 0,
+            memory_effect: CalleeMemoryEffect::ReadOnly,
+            precond_summary: "EntryExtentPre(depth=1)".to_string(),
+            isa_required: IsaRequirement::BaselineX86_64,
+            independent_kernel_verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+        };
+
+        // Authentic record passes.
+        CalleeRegistry::verify_record_integrity(&rec)
+            .expect("authentic CertifiedCaller passes verify_record_integrity");
+
+        // Tamper `parsed_fn.prog.frame_bytes` while leaving BOTH `rec.ssa_blake3` and
+        // `parsed_fn.canonical_ssa_blake3` identical to each other!
+        if let CalleeOrigin::CertifiedCaller {
+            ref mut parsed_fn, ..
+        } = rec.origin
+        {
+            parsed_fn.prog.frame_bytes = parsed_fn.prog.frame_bytes.wrapping_add(16);
+        }
+        let err = CalleeRegistry::verify_record_integrity(&rec).expect_err(
+            "tampered parsed_fn.prog MUST fail closed even when stored ssa_blake3 strings match",
+        );
+        assert_eq!(err.code, "E_CALL_CALLEE_HASH_MISMATCH");
     }
 }
