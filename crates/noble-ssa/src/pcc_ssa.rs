@@ -341,38 +341,47 @@ struct SliceBinding {
     is_u8: bool,
 }
 
-fn tokenize_pcc_mem_ssa(src: &str) -> Vec<String> {
+fn tokenize_pcc_mem_ssa(src: &str) -> Result<Vec<String>, PccElfError> {
     let mut toks = Vec::new();
-    for line in src.lines() {
+    for (line_idx, line) in src.lines().enumerate() {
         let code = line.split("//").next().unwrap_or(line);
         let code = code.split('#').next().unwrap_or(code);
         let bytes = code.as_bytes();
+        if let Some((col, &b)) = bytes.iter().enumerate().find(|(_, b)| !b.is_ascii()) {
+            return Err(PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                format!(
+                    "non-ASCII byte 0x{b:02x} outside comment at line {}, byte offset {col}",
+                    line_idx + 1
+                ),
+            ));
+        }
         let mut i = 0;
         while i < bytes.len() {
-            let ch = bytes[i] as char;
-            if ch.is_ascii_whitespace() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
                 i += 1;
                 continue;
             }
-            if i + 1 < bytes.len() && (&code[i..i + 2] == "->" || &code[i..i + 2] == "..") {
+            if i + 1 < bytes.len() && (&bytes[i..i + 2] == b"->" || &bytes[i..i + 2] == b"..") {
                 toks.push(code[i..i + 2].to_string());
                 i += 2;
                 continue;
             }
-            if matches!(ch, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';') {
-                toks.push(ch.to_string());
+            if matches!(b, b'(' | b')' | b'{' | b'}' | b',' | b':' | b'=' | b';') {
+                toks.push((b as char).to_string());
                 i += 1;
                 continue;
             }
             let start = i;
             while i < bytes.len() {
-                let c = bytes[i] as char;
+                let c = bytes[i];
                 if c.is_ascii_whitespace()
-                    || matches!(c, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';')
+                    || matches!(c, b'(' | b')' | b'{' | b'}' | b',' | b':' | b'=' | b';')
                 {
                     break;
                 }
-                if i + 1 < bytes.len() && (&code[i..i + 2] == "->" || &code[i..i + 2] == "..") {
+                if i + 1 < bytes.len() && (&bytes[i..i + 2] == b"->" || &bytes[i..i + 2] == b"..") {
                     break;
                 }
                 i += 1;
@@ -380,7 +389,7 @@ fn tokenize_pcc_mem_ssa(src: &str) -> Vec<String> {
             toks.push(code[start..i].to_string());
         }
     }
-    toks
+    Ok(toks)
 }
 
 struct PccMemSsaParser<'a> {
@@ -390,7 +399,6 @@ struct PccMemSsaParser<'a> {
     next_var_id: usize,
     params: Vec<PccMemParam>,
     buf_ids: BTreeMap<String, (usize, PccMemParamKind)>,
-    slices: BTreeMap<String, SliceBinding>,
     has_loop: bool,
     loop_bound_param: Option<usize>,
 }
@@ -530,8 +538,12 @@ impl<'a> PccMemSsaParser<'a> {
         Ok(id)
     }
 
-    fn resolve_slice(&self, name: &str, expected_u8: bool) -> Result<SliceBinding, PccElfError> {
-        let binding = self.slices.get(name).cloned().ok_or_else(|| {
+    fn resolve_slice(
+        slices: &BTreeMap<String, SliceBinding>,
+        name: &str,
+        expected_u8: bool,
+    ) -> Result<SliceBinding, PccElfError> {
+        let binding = slices.get(name).cloned().ok_or_else(|| {
             PccElfError::new(
                 "E_PCC_SSA_PARSE",
                 format!("unknown slice binding `{name}`"),
@@ -552,6 +564,7 @@ impl<'a> PccMemSsaParser<'a> {
     fn parse_iterate_stmt(
         &mut self,
         env: &BTreeMap<String, usize>,
+        slices: &BTreeMap<String, SliceBinding>,
         dst_id: Option<usize>,
     ) -> Result<PccMemStmt, PccElfError> {
         self.expect("iterate")?;
@@ -590,7 +603,7 @@ impl<'a> PccMemSsaParser<'a> {
                     "`iterate` binding result requires an accumulator argument",
                 ));
             }
-            let (body, _) = self.parse_block(&body_env, BlockEnd::NoValue)?;
+            let (body, _) = self.parse_block(&body_env, slices, BlockEnd::NoValue)?;
             Ok(PccMemStmt::ForLoop {
                 iter_var,
                 bound,
@@ -606,7 +619,7 @@ impl<'a> PccMemSsaParser<'a> {
                     "`iterate` with accumulator must bind its result to `%dst = iterate ...`",
                 )
             })?;
-            let (body, yield_op) = self.parse_block(&body_env, BlockEnd::Yield)?;
+            let (body, yield_op) = self.parse_block(&body_env, slices, BlockEnd::Yield)?;
             let y = yield_op.ok_or_else(|| {
                 PccElfError::new("E_PCC_SSA_PARSE", "missing `yield` in `iterate` body")
             })?;
@@ -621,7 +634,11 @@ impl<'a> PccMemSsaParser<'a> {
         }
     }
 
-    fn parse_for_stmt(&mut self, env: &BTreeMap<String, usize>) -> Result<PccMemStmt, PccElfError> {
+    fn parse_for_stmt(
+        &mut self,
+        env: &BTreeMap<String, usize>,
+        slices: &BTreeMap<String, SliceBinding>,
+    ) -> Result<PccMemStmt, PccElfError> {
         // Supports `for %i = 0 .. %n { ... }`
         self.expect("for")?;
         let iter_name = self.next()?;
@@ -648,7 +665,7 @@ impl<'a> PccMemSsaParser<'a> {
         let mut body_env = env.clone();
         body_env.insert(iter_name, iter_var);
         self.has_loop = true;
-        let (body, _) = self.parse_block(&body_env, BlockEnd::NoValue)?;
+        let (body, _) = self.parse_block(&body_env, slices, BlockEnd::NoValue)?;
         Ok(PccMemStmt::ForLoop {
             iter_var,
             bound,
@@ -662,10 +679,12 @@ impl<'a> PccMemSsaParser<'a> {
     fn parse_block(
         &mut self,
         parent_env: &BTreeMap<String, usize>,
+        parent_slices: &BTreeMap<String, SliceBinding>,
         end_mode: BlockEnd,
     ) -> Result<(Vec<PccMemStmt>, Option<PccMemOperand>), PccElfError> {
         self.expect("{")?;
         let mut env = parent_env.clone();
+        let mut slices = parent_slices.clone();
         let mut stmts = Vec::new();
         let mut result: Option<PccMemOperand> = None;
 
@@ -741,7 +760,7 @@ impl<'a> PccMemSsaParser<'a> {
                 Some("slice.store.u8") => {
                     self.next()?;
                     let slice_name = self.next()?;
-                    let sb = self.resolve_slice(&slice_name, true)?;
+                    let sb = Self::resolve_slice(&slices, &slice_name, true)?;
                     self.expect(",")?;
                     let idx_raw = self.parse_operand()?;
                     let idx = Self::resolve_operand(&idx_raw, &env)?;
@@ -761,7 +780,7 @@ impl<'a> PccMemSsaParser<'a> {
                 Some("slice.store") => {
                     self.next()?;
                     let slice_name = self.next()?;
-                    let sb = self.resolve_slice(&slice_name, false)?;
+                    let sb = Self::resolve_slice(&slices, &slice_name, false)?;
                     self.expect(",")?;
                     let idx_raw = self.parse_operand()?;
                     let idx = Self::resolve_operand(&idx_raw, &env)?;
@@ -779,11 +798,11 @@ impl<'a> PccMemSsaParser<'a> {
                     });
                 }
                 Some("iterate") => {
-                    let loop_stmt = self.parse_iterate_stmt(&env, None)?;
+                    let loop_stmt = self.parse_iterate_stmt(&env, &slices, None)?;
                     stmts.push(loop_stmt);
                 }
                 Some("for") => {
-                    let loop_stmt = self.parse_for_stmt(&env)?;
+                    let loop_stmt = self.parse_for_stmt(&env, &slices)?;
                     stmts.push(loop_stmt);
                 }
                 Some(tok) if tok.starts_with('%') => {
@@ -826,13 +845,14 @@ impl<'a> PccMemSsaParser<'a> {
                                     PccMemOperand::Var(ptr_id)
                                 }
                             };
+                            validate_carrier_ssa_ident(&dst)?;
                             if !self.defined.insert(dst.clone()) {
                                 return Err(PccElfError::new(
                                     "E_PCC_SSA_PARSE",
                                     format!("slice binding `{dst}` defined more than once"),
                                 ));
                             }
-                            self.slices.insert(
+                            slices.insert(
                                 dst,
                                 SliceBinding {
                                     base: base_op,
@@ -847,7 +867,7 @@ impl<'a> PccMemSsaParser<'a> {
                             let is_u8 = op == "slice.len.u8";
                             let dst_id = self.define_var(&dst)?;
                             let slice_name = self.next()?;
-                            let sb = self.resolve_slice(&slice_name, is_u8)?;
+                            let sb = Self::resolve_slice(&slices, &slice_name, is_u8)?;
                             stmts.push(PccMemStmt::Bin {
                                 dst: dst_id,
                                 op: PccMemBinOp::Add,
@@ -892,7 +912,7 @@ impl<'a> PccMemSsaParser<'a> {
                             self.next()?;
                             let dst_id = self.define_var(&dst)?;
                             let slice_name = self.next()?;
-                            let sb = self.resolve_slice(&slice_name, true)?;
+                            let sb = Self::resolve_slice(&slices, &slice_name, true)?;
                             self.expect(",")?;
                             let idx_raw = self.parse_operand()?;
                             let idx = Self::resolve_operand(&idx_raw, &env)?;
@@ -911,7 +931,7 @@ impl<'a> PccMemSsaParser<'a> {
                             self.next()?;
                             let dst_id = self.define_var(&dst)?;
                             let slice_name = self.next()?;
-                            let sb = self.resolve_slice(&slice_name, false)?;
+                            let sb = Self::resolve_slice(&slices, &slice_name, false)?;
                             self.expect(",")?;
                             let idx_raw = self.parse_operand()?;
                             let idx = Self::resolve_operand(&idx_raw, &env)?;
@@ -931,9 +951,11 @@ impl<'a> PccMemSsaParser<'a> {
                             let dst_id = self.define_var(&dst)?;
                             let cond_raw = self.parse_operand()?;
                             let cond = Self::resolve_operand(&cond_raw, &env)?;
-                            let (then_stmts, then_y) = self.parse_block(&env, BlockEnd::Yield)?;
+                            let (then_stmts, then_y) =
+                                self.parse_block(&env, &slices, BlockEnd::Yield)?;
                             self.expect("else")?;
-                            let (else_stmts, else_y) = self.parse_block(&env, BlockEnd::Yield)?;
+                            let (else_stmts, else_y) =
+                                self.parse_block(&env, &slices, BlockEnd::Yield)?;
                             let then_yield = then_y.ok_or_else(|| {
                                 PccElfError::new(
                                     "E_PCC_SSA_PARSE",
@@ -958,7 +980,7 @@ impl<'a> PccMemSsaParser<'a> {
                         }
                         Some("iterate") => {
                             let dst_id = self.define_var(&dst)?;
-                            let loop_stmt = self.parse_iterate_stmt(&env, Some(dst_id))?;
+                            let loop_stmt = self.parse_iterate_stmt(&env, &slices, Some(dst_id))?;
                             stmts.push(loop_stmt);
                             env.insert(dst, dst_id);
                         }
@@ -1053,7 +1075,6 @@ impl<'a> PccMemSsaParser<'a> {
         self.next_var_id = 0;
         self.params.clear();
         self.buf_ids.clear();
-        self.slices.clear();
         self.has_loop = false;
         self.loop_bound_param = None;
 
@@ -1117,7 +1138,8 @@ impl<'a> PccMemSsaParser<'a> {
                 format!("unsupported return type `{ret_ty}` (expected `i64`)"),
             ));
         }
-        let (stmts, ret_opt) = self.parse_block(&env, BlockEnd::Ret)?;
+        let slices = BTreeMap::new();
+        let (stmts, ret_opt) = self.parse_block(&env, &slices, BlockEnd::Ret)?;
         let ret = ret_opt.ok_or_else(|| {
             PccElfError::new("E_PCC_SSA_PARSE", "missing `ret` at end of function body")
         })?;
@@ -1154,7 +1176,7 @@ pub fn parse_pcc_mem_ssa_function(
             ),
         ));
     }
-    let toks = tokenize_pcc_mem_ssa(ssa_source);
+    let toks = tokenize_pcc_mem_ssa(ssa_source)?;
     if toks.is_empty() {
         return Err(PccElfError::new(
             "E_PCC_SSA_PARSE",
@@ -1168,7 +1190,6 @@ pub fn parse_pcc_mem_ssa_function(
         next_var_id: 0,
         params: Vec::new(),
         buf_ids: BTreeMap::new(),
-        slices: BTreeMap::new(),
         has_loop: false,
         loop_bound_param: None,
     };
@@ -1194,6 +1215,144 @@ pub fn parse_pcc_mem_ssa_function(
             "E_PCC_SSA_PARSE",
             format!("duplicate function `{expected_fn_name}` in noble-ssa source"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r17_p1_4_slice_bindings_are_lexically_scoped_across_if_else_and_loops() {
+        // (a) Slice defined in `then` referenced in `else` via `slice.len` -> Err
+        let then_to_else_len = r#"
+fn f(buf %b, %c: i64) -> i64 {
+  %r = if %c {
+    %n_loc = i64.add %c, 1
+    %s = slice.view %b, 0, %n_loc
+    %v = slice.len %s
+    yield %v
+  } else {
+    %leak = slice.len %s
+    yield %leak
+  }
+  ret %r
+}
+"#;
+        let err = parse_pcc_mem_ssa_function(then_to_else_len, "f")
+            .expect_err("slice defined in then-branch MUST NOT leak into else-branch (slice.len)");
+        assert_eq!(err.code, "E_PCC_SSA_PARSE");
+
+        // (a2) Slice defined in `then` referenced in `else` via `slice.load` -> Err
+        let then_to_else_load = r#"
+fn f(buf %b, %c: i64) -> i64 {
+  %r = if %c {
+    %s = slice.view %b, 0, 4
+    %v = slice.load %s, 0
+    yield %v
+  } else {
+    %leak = slice.load %s, 0
+    yield %leak
+  }
+  ret %r
+}
+"#;
+        let err = parse_pcc_mem_ssa_function(then_to_else_load, "f")
+            .expect_err("slice defined in then-branch MUST NOT leak into else-branch (slice.load)");
+        assert_eq!(err.code, "E_PCC_SSA_PARSE");
+
+        // (b1) Slice defined inside `then` referenced after `if/else` -> Err
+        let then_after_if = r#"
+fn f(buf %b, %c: i64) -> i64 {
+  %r = if %c {
+    %s = slice.view %b, 0, 4
+    %v = slice.load %s, 0
+    yield %v
+  } else {
+    yield 0
+  }
+  %after = slice.len %s
+  %out = i64.add %r, %after
+  ret %out
+}
+"#;
+        let err = parse_pcc_mem_ssa_function(then_after_if, "f")
+            .expect_err("slice defined in then-branch MUST NOT leak past if/else");
+        assert_eq!(err.code, "E_PCC_SSA_PARSE");
+
+        // (b2) Slice defined inside `else` referenced after `if/else` -> Err
+        let else_after_if = r#"
+fn f(buf.u8 %b, %c: i64) -> i64 {
+  %r = if %c {
+    yield 0
+  } else {
+    %s = slice.view.u8 %b, 0, 4
+    %v = slice.load.u8 %s, 0
+    yield %v
+  }
+  %after = slice.load.u8 %s, 0
+  %out = i64.add %r, %after
+  ret %out
+}
+"#;
+        let err = parse_pcc_mem_ssa_function(else_after_if, "f")
+            .expect_err("slice defined in else-branch MUST NOT leak past if/else");
+        assert_eq!(err.code, "E_PCC_SSA_PARSE");
+
+        // (b3) Slice defined inside a `for` loop referenced after the loop -> Err
+        let loop_after = r#"
+fn f(buf %b, %n: i64) -> i64 {
+  for %i = 0 .. %n {
+    %s = slice.view %b, 0, %n
+    slice.store %s, %i, 1
+  }
+  %after = slice.len %s
+  ret %after
+}
+"#;
+        let err = parse_pcc_mem_ssa_function(loop_after, "f")
+            .expect_err("slice defined inside loop body MUST NOT leak past loop");
+        assert_eq!(err.code, "E_PCC_SSA_PARSE");
+
+        // (c) Slice defined BEFORE `if/else` remains visible in both arms and after `if/else`
+        let dominating_slice = r#"
+fn f(buf %b, %c: i64, %n: i64) -> i64 {
+  %s = slice.view %b, 0, %n
+  %r = if %c {
+    %v1 = slice.load %s, 0
+    yield %v1
+  } else {
+    %v2 = slice.len %s
+    yield %v2
+  }
+  %tail = slice.len %s
+  %out = i64.add %r, %tail
+  ret %out
+}
+"#;
+        let parsed = parse_pcc_mem_ssa_function(dominating_slice, "f")
+            .expect("dominating outer slice must remain visible in both arms and after if/else");
+        assert_eq!(parsed.name, "f");
+    }
+
+    #[test]
+    fn r17_p2_3_tokenizer_rejects_non_ascii_utf8_cleanly_without_panicking() {
+        for bad_src in [
+            "fn f(%x: i64) -> i64 { %a = i64.add %x, é\n ret %a }",
+            "fn f(%x: i64) -> i64 { %a = i64.add %x, €1\n ret %a }",
+            "fn f(%x: i64) -> i64 { %a = i64.add %x, 🚀->1\n ret %a }",
+            "fn f(%é: i64) -> i64 { ret %é }",
+        ] {
+            let err = parse_pcc_mem_ssa_function(bad_src, "f")
+                .expect_err("non-ASCII UTF-8 outside comments must fail closed without panicking");
+            assert_eq!(err.code, "E_PCC_SSA_PARSE");
+        }
+
+        // Non-ASCII UTF-8 inside comments is stripped cleanly without error or panic.
+        let commented = "// résumé — €100\nfn f(%x: i64) -> i64 {\n  # café\n  %a = i64.add %x, 1\n  ret %a\n}\n";
+        let parsed = parse_pcc_mem_ssa_function(commented, "f")
+            .expect("non-ASCII inside comments must be stripped cleanly");
+        assert_eq!(parsed.name, "f");
     }
 }
 

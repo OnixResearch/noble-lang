@@ -154,7 +154,17 @@ pub struct VerifiedFunctionRecord {
     pub ssa_blake3: String,
     pub contract_hash: String,
     pub stack_bound: Option<u64>,
+    /// Unconditional static step upper bound (valid for ALL admissible inputs; `None` whenever a
+    /// proof is bounded to specific lengths or has only a symbolic/unbounded step bound).
     pub step_bound: Option<u64>,
+    /// Bounded-length step upper bound valid ONLY for the lengths listed in `proof_scope`
+    /// (`ProofScope::Bounded { lengths }`). Always paired with `step_bound: None` so consumers
+    /// reading `step_bound` can NEVER mistake a bounded-length claim for an unconditional bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounded_step_bound: Option<u64>,
+    /// Explicit proof-validity scope when established by the ingested receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_scope: Option<ProofScope>,
     pub callee_hashes: Vec<String>,
     /// True ONLY when this receipt was ingested under `--require-independent-kernel`, carried a
     /// passing independent-kernel recheck (`nanoda_bin` 8 MB stack + `leanchecker-paranoid --fresh`),
@@ -1204,6 +1214,8 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                 ),
                 stack_bound: Some(receipt.static_stack_bound_bytes as u64),
                 step_bound: receipt.static_step_bound,
+                bounded_step_bound: None,
+                proof_scope: None,
                 callee_hashes: callee_set.into_iter().collect(),
                 independent_kernel_verified,
             })
@@ -1548,6 +1560,8 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                 ),
                 stack_bound: Some(receipt.static_stack_bound_bytes as u64),
                 step_bound: None,
+                bounded_step_bound: None,
+                proof_scope: None,
                 callee_hashes: callee_set.into_iter().collect(),
                 independent_kernel_verified,
             })
@@ -1638,6 +1652,18 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                 ));
             }
             let code_blake3 = blake3::hash(&expected_bytes).to_hex().to_string();
+            let (step_bound, bounded_step_bound) =
+                if receipt.proof_mode == ProofMode::Bounded && receipt.fuel > 0 {
+                    match &receipt.proof_scope {
+                        ProofScope::LoopFree => (Some(receipt.fuel as u64), None),
+                        ProofScope::Bounded { lengths: _ } => (None, Some(receipt.fuel as u64)),
+                        ProofScope::Unbounded {
+                            max_admissible_len: _,
+                        } => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
             Ok(VerifiedFunctionRecord {
                 fn_name: receipt.fn_name,
                 vaddr_start: range.vaddr_start,
@@ -1649,15 +1675,12 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                     &receipt.stmt_blake3,
                     &receipt.semantics_blake3,
                 ),
-                stack_bound: Some(0),
-                step_bound: if receipt.proof_mode == ProofMode::Bounded
-                    && !matches!(receipt.proof_scope, ProofScope::Unbounded { .. })
-                    && receipt.fuel > 0
-                {
-                    Some(receipt.fuel as u64)
-                } else {
-                    None
-                },
+                // Balanced RSP on return (`post.rsp = init.rsp0 + 8`) does NOT prove 0 peak stack:
+                // `X86_64MemSem.lean` allows functions that push/pop callee-saved registers.
+                stack_bound: None,
+                step_bound,
+                bounded_step_bound,
+                proof_scope: Some(receipt.proof_scope),
                 callee_hashes: Vec::new(),
                 independent_kernel_verified,
             })
@@ -1820,6 +1843,8 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                 ),
                 stack_bound: Some(receipt.static_stack_bound_bytes),
                 step_bound: None,
+                bounded_step_bound: None,
+                proof_scope: None,
                 callee_hashes: Vec::new(),
                 independent_kernel_verified,
             })
@@ -1904,8 +1929,12 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                     &receipt.proof_cache_key,
                     &receipt.semantics_blake3,
                 ),
-                stack_bound: Some(0),
+                // Balanced RSP on return does NOT prove 0 peak stack (`X86_64Sem.lean` permits
+                // functions that push/pop callee-saved registers).
+                stack_bound: None,
                 step_bound: None,
+                bounded_step_bound: None,
+                proof_scope: None,
                 callee_hashes: Vec::new(),
                 independent_kernel_verified: false,
             })
@@ -2636,6 +2665,8 @@ mod tests {
                 .to_string(),
             stack_bound: Some(16),
             step_bound: Some(42),
+            bounded_step_bound: None,
+            proof_scope: None,
             callee_hashes: vec![blake3::hash(b"callee:fnv1a").to_hex().to_string()],
             independent_kernel_verified: true,
         };
@@ -2683,6 +2714,8 @@ mod tests {
             contract_hash: blake3::hash(b"contract:f:baseline").to_hex().to_string(),
             stack_bound: Some(24),
             step_bound: None,
+            bounded_step_bound: None,
+            proof_scope: None,
             callee_hashes: Vec::new(),
             independent_kernel_verified: true,
         };
@@ -2699,6 +2732,8 @@ mod tests {
             contract_hash: blake3::hash(b"contract:f:regressed").to_hex().to_string(),
             stack_bound: Some(24),
             step_bound: None,
+            bounded_step_bound: None,
+            proof_scope: None,
             callee_hashes: Vec::new(),
             independent_kernel_verified: true,
         };
@@ -2733,6 +2768,8 @@ mod tests {
             contract_hash: blake3::hash(b"contract:f:improved").to_hex().to_string(),
             stack_bound: Some(24),
             step_bound: None,
+            bounded_step_bound: None,
+            proof_scope: None,
             callee_hashes: Vec::new(),
             independent_kernel_verified: true,
         };
@@ -3846,6 +3883,8 @@ mod tests {
             contract_hash: blake3::hash(b"contract:slot0").to_hex().to_string(),
             stack_bound: Some(16),
             step_bound: None,
+            bounded_step_bound: None,
+            proof_scope: None,
             callee_hashes: Vec::new(),
             independent_kernel_verified: true,
         };
@@ -4314,6 +4353,12 @@ mod tests {
         assert!(!elf_rec.independent_kernel_verified);
         assert_eq!(elf_rec.vaddr_start, 0x1010);
         assert_eq!(elf_rec.vaddr_end, 0x1018);
+        assert_eq!(
+            elf_rec.stack_bound, None,
+            "scalar VerifyElfPccReceipt does not prove 0 peak stack (balanced RSP != 0 pushes)"
+        );
+        assert_eq!(elf_rec.step_bound, None);
+        assert_eq!(elf_rec.bounded_step_bound, None);
 
         let err_elf_strict =
             extract_verified_record_from_receipt_json_with_options(&elf, &lv, &elf_json, true)
@@ -4334,6 +4379,8 @@ mod tests {
             contract_hash: blake3::hash(b"contract:slot_a").to_hex().to_string(),
             stack_bound: Some(0),
             step_bound: None,
+            bounded_step_bound: None,
+            proof_scope: None,
             callee_hashes: Vec::new(),
             independent_kernel_verified: true,
         };
@@ -4346,6 +4393,8 @@ mod tests {
             contract_hash: blake3::hash(b"contract:slot_b").to_hex().to_string(),
             stack_bound: Some(0),
             step_bound: None,
+            bounded_step_bound: None,
+            proof_scope: None,
             callee_hashes: Vec::new(),
             independent_kernel_verified: true,
         };
@@ -4530,6 +4579,14 @@ mod tests {
             rec_unbounded.step_bound, None,
             "unbounded memory receipt with legacy fuel: 2048 MUST publish step_bound == None"
         );
+        assert_eq!(rec_unbounded.bounded_step_bound, None);
+        assert_eq!(rec_unbounded.stack_bound, None);
+        assert_eq!(
+            rec_unbounded.proof_scope,
+            Some(ProofScope::Unbounded {
+                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+            })
+        );
 
         // Even a mismatched Bounded mode claiming ProofScope::Unbounded with fuel: 2048 -> None!
         let bounded_mode_unbounded_scope = mk_receipt(
@@ -4549,8 +4606,19 @@ mod tests {
         )
         .expect("bounded-mode/unbounded-scope non-strict ingestion");
         assert_eq!(rec_scope_unb.step_bound, None);
+        assert_eq!(rec_scope_unb.bounded_step_bound, None);
+        assert_eq!(rec_scope_unb.stack_bound, None);
+        assert_eq!(
+            rec_scope_unb.proof_scope,
+            Some(ProofScope::Unbounded {
+                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+            })
+        );
 
-        // (b) Bounded VerifyMemPccReceipt with `fuel: 1024` yields `step_bound == Some(1024)`.
+        // (b) Bounded `{0, 1, 2, 4}` VerifyMemPccReceipt MUST NOT publish an unconditional
+        //     `step_bound` — it publishes `step_bound == None`, `bounded_step_bound == Some(1024)`,
+        //     `proof_scope == Some(ProofScope::Bounded { lengths: vec![0, 1, 2, 4] })`,
+        //     and `stack_bound == None`!
         let bounded_receipt = mk_receipt(
             ProofMode::Bounded,
             ProofScope::Bounded {
@@ -4567,9 +4635,81 @@ mod tests {
             true,
         )
         .expect("bounded VerifyMemPccReceipt with pinned bounded semantics must ingest cleanly");
-        assert_eq!(rec_bounded.step_bound, Some(1024));
+        assert_eq!(
+            rec_bounded.step_bound, None,
+            "bounded-length mem receipt must NOT publish an unconditional step_bound"
+        );
+        assert_eq!(rec_bounded.bounded_step_bound, Some(1024));
+        assert_eq!(
+            rec_bounded.proof_scope,
+            Some(ProofScope::Bounded {
+                lengths: vec![0, 1, 2, 4],
+            })
+        );
+        assert_eq!(
+            rec_bounded.stack_bound, None,
+            "mem receipt does not prove 0 peak stack (balanced RSP != 0 pushes)"
+        );
 
-        // (c) Cross-mode semantics pin substitution (bounded pin on Unbounded receipt) MUST fail closed!
+        // (c) Loop-free bounded VerifyMemPccReceipt publishes unconditional `step_bound == Some(fuel)`,
+        //     `bounded_step_bound == None`, `proof_scope == Some(ProofScope::LoopFree)`, and `stack_bound == None`.
+        let loop_free_receipt = mk_receipt(
+            ProofMode::Bounded,
+            ProofScope::LoopFree,
+            512,
+            PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+            None,
+        );
+        let rec_loop_free = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&loop_free_receipt).unwrap(),
+            true,
+        )
+        .expect("loop-free bounded VerifyMemPccReceipt must ingest cleanly");
+        assert_eq!(rec_loop_free.step_bound, Some(512));
+        assert_eq!(rec_loop_free.bounded_step_bound, None);
+        assert_eq!(rec_loop_free.proof_scope, Some(ProofScope::LoopFree));
+        assert_eq!(rec_loop_free.stack_bound, None);
+
+        // (d) Scalar VerifyElfPccReceipt also publishes `stack_bound == None` (balanced RSP != 0 peak stack).
+        let scalar_receipt = VerifyElfPccReceipt {
+            status: "verified".to_string(),
+            verified: true,
+            schema: PCC_PROOF_SCHEMA.to_string(),
+            error_code: None,
+            error: None,
+            fn_name: "id_scalar".to_string(),
+            elf_path: "scalar.so".to_string(),
+            text_section: ".text".to_string(),
+            text_file_offset: 0x1010,
+            text_size_bytes: fn_bytes.len(),
+            verified_text_bytes_hex: bytes_to_hex(&fn_bytes),
+            text_bytes_hex: bytes_to_hex(&fn_bytes),
+            text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            ssa_blake3: blake3::hash(b"r17:scalar:ssa").to_hex().to_string(),
+            semantics_blake3: blake3::hash(b"r17:scalar:sem").to_hex().to_string(),
+            proof_cache_key: blake3::hash(b"r17:scalar:cache").to_hex().to_string(),
+            assurance_tier: "Tier A".to_string(),
+            lean_version: "Lean 4.35.0".to_string(),
+            lean_ms: 9,
+            axioms: vec!["propext".to_string()],
+            base_oleans_authenticated: true,
+            trust_model: "data_only_v2_loader_view_consumer_reconstructed_lean_kernel".to_string(),
+        };
+        let rec_scalar = extract_verified_record_from_receipt_json_with_options(
+            &elf,
+            &lv,
+            &serde_json::to_string(&scalar_receipt).unwrap(),
+            false,
+        )
+        .expect("scalar VerifyElfPccReceipt must ingest cleanly in non-strict mode");
+        assert_eq!(rec_scalar.stack_bound, None);
+        assert_eq!(rec_scalar.step_bound, None);
+        assert_eq!(rec_scalar.bounded_step_bound, None);
+        assert_eq!(rec_scalar.proof_scope, None);
+
+        // (e) Cross-mode semantics pin substitution (bounded pin on Unbounded receipt) MUST fail closed!
         let cross_mode = mk_receipt(
             ProofMode::Unbounded,
             ProofScope::Unbounded {

@@ -175,6 +175,25 @@ const DT_RELR: i64 = 36;
 const DT_RELRENT: i64 = 37;
 const DF_TEXTREL: u64 = 0x4;
 
+// Standard non-resolver x86_64 relocation types permitted strictly outside the certified function.
+const R_X86_64_NONE: u32 = 0;
+const R_X86_64_64: u32 = 1;
+const R_X86_64_PC32: u32 = 2;
+const R_X86_64_GOT32: u32 = 3;
+const R_X86_64_PLT32: u32 = 4;
+const R_X86_64_COPY: u32 = 5;
+const R_X86_64_GLOB_DAT: u32 = 6;
+const R_X86_64_JUMP_SLOT: u32 = 7;
+const R_X86_64_RELATIVE: u32 = 8;
+const R_X86_64_GOTPCREL: u32 = 9;
+const R_X86_64_32: u32 = 10;
+const R_X86_64_32S: u32 = 11;
+const R_X86_64_PC64: u32 = 24;
+/// Indirect resolver-bearing relocation: executes arbitrary resolver code at load time -> FORBIDDEN!
+const R_X86_64_IRELATIVE: u32 = 37;
+const R_X86_64_GOTPCRELX: u32 = 41;
+const R_X86_64_REX_GOTPCRELX: u32 = 42;
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub use noble_ssa::pcc_ssa::{
@@ -1134,42 +1153,88 @@ fn reloc_overlaps_fn(
         && r_offset.saturating_add(8) > fn_start
 }
 
+fn classify_x86_64_reloc_type(
+    r_type: u32,
+    r_offset: u64,
+    label: &str,
+) -> Result<(), PccElfError> {
+    match r_type {
+        R_X86_64_IRELATIVE => Err(PccElfError::new(
+            "E_PCC_ELF_RESOLVER_RELOCATION",
+            format!(
+                "relocation in `{label}` at r_offset=0x{r_offset:x} uses forbidden resolver-bearing R_X86_64_IRELATIVE ({R_X86_64_IRELATIVE})"
+            ),
+        )),
+        R_X86_64_NONE
+        | R_X86_64_64
+        | R_X86_64_PC32
+        | R_X86_64_GOT32
+        | R_X86_64_PLT32
+        | R_X86_64_COPY
+        | R_X86_64_GLOB_DAT
+        | R_X86_64_JUMP_SLOT
+        | R_X86_64_RELATIVE
+        | R_X86_64_GOTPCREL
+        | R_X86_64_32
+        | R_X86_64_32S
+        | R_X86_64_PC64
+        | R_X86_64_GOTPCRELX
+        | R_X86_64_REX_GOTPCRELX => Ok(()),
+        other => Err(PccElfError::new(
+            "E_PCC_ELF_UNSUPPORTED_RELOCATION",
+            format!(
+                "relocation in `{label}` at r_offset=0x{r_offset:x} uses unsupported/non-allowlisted x86_64 relocation type {other}"
+            ),
+        )),
+    }
+}
+
 fn scan_reloc_table(
     table_bytes: &[u8],
     entsize: usize,
-    fn_start: u64,
-    fn_end: u64,
-    text_sec_start: u64,
-    text_sec_end: u64,
+    min_entsize: usize,
+    fn_overlap: Option<(u64, u64, u64, u64)>,
     label: &str,
 ) -> Result<(), PccElfError> {
     if table_bytes.is_empty() {
         return Ok(());
     }
-    if entsize < ELF64_REL_MIN_SIZE || !table_bytes.len().is_multiple_of(entsize) {
+    let required_min = min_entsize.max(ELF64_REL_MIN_SIZE);
+    if entsize < required_min || !table_bytes.len().is_multiple_of(entsize) {
         return Err(PccElfError::new(
             "E_PCC_LOADER_VIEW_MISMATCH",
             format!(
-                "invalid relocation table `{label}` geometry (size={}, entsize={entsize})",
+                "invalid relocation table `{label}` geometry (size={}, entsize={entsize}, min={required_min})",
                 table_bytes.len()
             ),
         ));
     }
     let count = table_bytes.len() / entsize;
     for i in 0..count {
-        let r_offset = read_u64_le(table_bytes, i * entsize).ok_or_else(|| {
+        let base = i * entsize;
+        let r_offset = read_u64_le(table_bytes, base).ok_or_else(|| {
             PccElfError::new(
                 "E_PCC_LOADER_VIEW_MISMATCH",
-                format!("truncated relocation entry {i} in `{label}`"),
+                format!("truncated relocation entry {i} r_offset in `{label}`"),
             )
         })?;
-        if reloc_overlaps_fn(r_offset, fn_start, fn_end, text_sec_start, text_sec_end) {
-            return Err(PccElfError::new(
-                "E_PCC_RELOC_IN_FUNC",
-                format!(
-                    "relocation in `{label}` targets r_offset=0x{r_offset:x} overlapping certified function range [0x{fn_start:x}, 0x{fn_end:x})"
-                ),
-            ));
+        let r_info = read_u64_le(table_bytes, base + 8).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_LOADER_VIEW_MISMATCH",
+                format!("truncated relocation entry {i} r_info in `{label}`"),
+            )
+        })?;
+        let r_type = (r_info & 0xffff_ffff) as u32;
+        classify_x86_64_reloc_type(r_type, r_offset, label)?;
+        if let Some((fn_start, fn_end, text_sec_start, text_sec_end)) = fn_overlap {
+            if reloc_overlaps_fn(r_offset, fn_start, fn_end, text_sec_start, text_sec_end) {
+                return Err(PccElfError::new(
+                    "E_PCC_RELOC_IN_FUNC",
+                    format!(
+                        "relocation in `{label}` targets r_offset=0x{r_offset:x} overlapping certified function range [0x{fn_start:x}, 0x{fn_end:x})"
+                    ),
+                ));
+            }
         }
     }
     Ok(())
@@ -1779,6 +1844,7 @@ fn extract_loader_view_symbol_text(
     // 8. Scan ALL relocation sections (`SHT_RELA`, `SHT_REL`) and `PT_DYNAMIC` relocation tables.
     let text_sec_start = sec.sh_addr;
     let text_sec_end = sec.sh_addr.saturating_add(sec.sh_size);
+    let fn_overlap = Some((fn_start, fn_end, text_sec_start, text_sec_end));
 
     for rsec in &elf.sections {
         match rsec.sh_type {
@@ -1797,10 +1863,8 @@ fn extract_loader_view_symbol_text(
                 scan_reloc_table(
                     rsec.data,
                     ent,
-                    fn_start,
-                    fn_end,
-                    text_sec_start,
-                    text_sec_end,
+                    ELF64_RELA_MIN_SIZE,
+                    fn_overlap,
                     rsec.name,
                 )?;
             }
@@ -1819,10 +1883,8 @@ fn extract_loader_view_symbol_text(
                 scan_reloc_table(
                     rsec.data,
                     ent,
-                    fn_start,
-                    fn_end,
-                    text_sec_start,
-                    text_sec_end,
+                    ELF64_REL_MIN_SIZE,
+                    fn_overlap,
                     rsec.name,
                 )?;
             }
@@ -1834,7 +1896,7 @@ fn extract_loader_view_symbol_text(
     if let (Some(addr), Some(sz)) = (dyn_info.dt_rela, dyn_info.dt_relasz) {
         if sz > 0 {
             let ent = usize::try_from(dyn_info.dt_relaent.unwrap_or(ELF64_RELA_MIN_SIZE as u64))
-                .unwrap_or(ELF64_RELA_MIN_SIZE);
+                .unwrap_or(0);
             let slice = vaddr_range_to_file_slice(elf_bytes, &elf.phdrs, addr, sz).ok_or_else(
                 || {
                     PccElfError::new(
@@ -1843,21 +1905,13 @@ fn extract_loader_view_symbol_text(
                     )
                 },
             )?;
-            scan_reloc_table(
-                slice,
-                ent,
-                fn_start,
-                fn_end,
-                text_sec_start,
-                text_sec_end,
-                "DT_RELA",
-            )?;
+            scan_reloc_table(slice, ent, ELF64_RELA_MIN_SIZE, fn_overlap, "DT_RELA")?;
         }
     }
     if let (Some(addr), Some(sz)) = (dyn_info.dt_rel, dyn_info.dt_relsz) {
         if sz > 0 {
             let ent = usize::try_from(dyn_info.dt_relent.unwrap_or(ELF64_REL_MIN_SIZE as u64))
-                .unwrap_or(ELF64_REL_MIN_SIZE);
+                .unwrap_or(0);
             let slice = vaddr_range_to_file_slice(elf_bytes, &elf.phdrs, addr, sz).ok_or_else(
                 || {
                     PccElfError::new(
@@ -1866,15 +1920,7 @@ fn extract_loader_view_symbol_text(
                     )
                 },
             )?;
-            scan_reloc_table(
-                slice,
-                ent,
-                fn_start,
-                fn_end,
-                text_sec_start,
-                text_sec_end,
-                "DT_REL",
-            )?;
+            scan_reloc_table(slice, ent, ELF64_REL_MIN_SIZE, fn_overlap, "DT_REL")?;
         }
     }
     if let (Some(addr), Some(sz)) = (dyn_info.dt_jmprel, dyn_info.dt_pltrelsz) {
@@ -1892,15 +1938,7 @@ fn extract_loader_view_symbol_text(
                     )
                 },
             )?;
-            scan_reloc_table(
-                slice,
-                ent,
-                fn_start,
-                fn_end,
-                text_sec_start,
-                text_sec_end,
-                "DT_JMPREL",
-            )?;
+            scan_reloc_table(slice, ent, ent, fn_overlap, "DT_JMPREL")?;
         }
     }
 
@@ -2007,9 +2045,11 @@ fn extract_relocatable_symbol_text(
                 ),
             ));
         }
-        if rsec.sh_info as usize != sym.sec_idx {
-            continue;
-        }
+        let fn_overlap = if rsec.sh_info as usize == sym.sec_idx {
+            Some((fn_start, fn_end, 0, sec.sh_size))
+        } else {
+            None
+        };
         match rsec.sh_type {
             SHT_RELA => {
                 let ent = if rsec.sh_entsize == 0 {
@@ -2017,7 +2057,7 @@ fn extract_relocatable_symbol_text(
                 } else {
                     usize::try_from(rsec.sh_entsize).unwrap_or(0)
                 };
-                scan_reloc_table(rsec.data, ent, fn_start, fn_end, 0, sec.sh_size, rsec.name)?;
+                scan_reloc_table(rsec.data, ent, ELF64_RELA_MIN_SIZE, fn_overlap, rsec.name)?;
             }
             SHT_REL => {
                 let ent = if rsec.sh_entsize == 0 {
@@ -2025,7 +2065,7 @@ fn extract_relocatable_symbol_text(
                 } else {
                     usize::try_from(rsec.sh_entsize).unwrap_or(0)
                 };
-                scan_reloc_table(rsec.data, ent, fn_start, fn_end, 0, sec.sh_size, rsec.name)?;
+                scan_reloc_table(rsec.data, ent, ELF64_REL_MIN_SIZE, fn_overlap, rsec.name)?;
             }
             _ => {}
         }
@@ -5678,6 +5718,13 @@ mod tests {
         split_symtab_vaddr: bool,
         split_text_sh_offset: bool,
         reloc_in_fn: bool,
+        /// Custom `(r_offset, r_info)` entries emitted in `.rela.dyn` (`SHT_RELA`, and `DT_RELA` when `publish_dt_rela`).
+        rela_dyn_entries: Vec<(u64, u64)>,
+        publish_dt_rela: bool,
+        /// Custom `(r_offset, r_info)` `Elf64_Rela` entries emitted in `DT_JMPREL` (mapped in RW `PT_LOAD`, NOT in `SHT_RELA`).
+        dt_jmprel_entries: Vec<(u64, u64)>,
+        /// Custom `(r_offset, r_info)` `Elf64_Rel` entries emitted in `DT_REL` (mapped in RW `PT_LOAD`, NOT in `SHT_REL`).
+        dt_rel_entries: Vec<(u64, u64)>,
     }
 
     impl Default for SyntheticDynOpts {
@@ -5704,6 +5751,10 @@ mod tests {
                 split_symtab_vaddr: false,
                 split_text_sh_offset: false,
                 reloc_in_fn: false,
+                rela_dyn_entries: Vec::new(),
+                publish_dt_rela: false,
+                dt_jmprel_entries: Vec::new(),
+                dt_rel_entries: Vec::new(),
             }
         }
     }
@@ -5770,15 +5821,28 @@ mod tests {
         symtab.extend_from_slice(&symtab_vaddr.to_le_bytes());
         symtab.extend_from_slice(&(text_bytes.len() as u64).to_le_bytes());
 
-        let rela_dyn: Vec<u8> = if opts.reloc_in_fn {
-            let mut r = Vec::new();
-            r.extend_from_slice(&text_vaddr.to_le_bytes()); // r_offset inside fn!
-            r.extend_from_slice(&8u64.to_le_bytes()); // r_info = R_X86_64_RELATIVE
-            r.extend_from_slice(&0i64.to_le_bytes()); // r_addend
-            r
-        } else {
-            Vec::new()
-        };
+        let mut rela_dyn: Vec<u8> = Vec::new();
+        if opts.reloc_in_fn {
+            rela_dyn.extend_from_slice(&text_vaddr.to_le_bytes()); // r_offset inside fn!
+            rela_dyn.extend_from_slice(&8u64.to_le_bytes()); // r_info = R_X86_64_RELATIVE
+            rela_dyn.extend_from_slice(&0i64.to_le_bytes()); // r_addend
+        }
+        for &(r_offset, r_info) in &opts.rela_dyn_entries {
+            rela_dyn.extend_from_slice(&r_offset.to_le_bytes());
+            rela_dyn.extend_from_slice(&r_info.to_le_bytes());
+            rela_dyn.extend_from_slice(&0i64.to_le_bytes());
+        }
+        let mut jmprel_bytes: Vec<u8> = Vec::new();
+        for &(r_offset, r_info) in &opts.dt_jmprel_entries {
+            jmprel_bytes.extend_from_slice(&r_offset.to_le_bytes());
+            jmprel_bytes.extend_from_slice(&r_info.to_le_bytes());
+            jmprel_bytes.extend_from_slice(&0i64.to_le_bytes());
+        }
+        let mut dt_rel_bytes: Vec<u8> = Vec::new();
+        for &(r_offset, r_info) in &opts.dt_rel_entries {
+            dt_rel_bytes.extend_from_slice(&r_offset.to_le_bytes());
+            dt_rel_bytes.extend_from_slice(&r_info.to_le_bytes());
+        }
 
         let mut elf = vec![0u8; ELF64_EHDR_SIZE];
         let phoff = ELF64_EHDR_SIZE as u64;
@@ -5847,17 +5911,64 @@ mod tests {
             dyn_entries.push((DT_RELRSZ, 8));
             dyn_entries.push((DT_RELRENT, 8));
         }
+        let dyn_rela_slot = if opts.publish_dt_rela && !rela_dyn.is_empty() {
+            let idx = dyn_entries.len();
+            dyn_entries.push((DT_RELA, 0));
+            dyn_entries.push((DT_RELASZ, rela_dyn.len() as u64));
+            dyn_entries.push((DT_RELAENT, ELF64_RELA_MIN_SIZE as u64));
+            Some(idx)
+        } else {
+            None
+        };
+        let dyn_jmprel_slot = if !jmprel_bytes.is_empty() {
+            let idx = dyn_entries.len();
+            dyn_entries.push((DT_JMPREL, 0));
+            dyn_entries.push((DT_PLTRELSZ, jmprel_bytes.len() as u64));
+            dyn_entries.push((DT_PLTREL, DT_RELA as u64));
+            Some(idx)
+        } else {
+            None
+        };
+        let dyn_rel_slot = if !dt_rel_bytes.is_empty() {
+            let idx = dyn_entries.len();
+            dyn_entries.push((DT_REL, 0));
+            dyn_entries.push((DT_RELSZ, dt_rel_bytes.len() as u64));
+            dyn_entries.push((DT_RELENT, ELF64_REL_MIN_SIZE as u64));
+            Some(idx)
+        } else {
+            None
+        };
         dyn_entries.push((DT_NULL, 0));
-        let mut dyn_bytes = Vec::new();
-        for (tag, val) in dyn_entries {
-            dyn_bytes.extend_from_slice(&tag.to_le_bytes());
-            dyn_bytes.extend_from_slice(&val.to_le_bytes());
-        }
-        elf.extend_from_slice(&dyn_bytes);
+        let dyn_byte_len = dyn_entries.len() * ELF64_DYN_SIZE;
+        elf.resize(dynamic_off + dyn_byte_len, 0);
 
         let rela_off = align_up(elf.len(), 8).unwrap();
         elf.resize(rela_off, 0);
         elf.extend_from_slice(&rela_dyn);
+        if let Some(idx) = dyn_rela_slot {
+            dyn_entries[idx].1 = rela_off as u64;
+        }
+
+        let jmprel_off = align_up(elf.len(), 8).unwrap();
+        elf.resize(jmprel_off, 0);
+        elf.extend_from_slice(&jmprel_bytes);
+        if let Some(idx) = dyn_jmprel_slot {
+            dyn_entries[idx].1 = jmprel_off as u64;
+        }
+
+        let dt_rel_off = align_up(elf.len(), 8).unwrap();
+        elf.resize(dt_rel_off, 0);
+        elf.extend_from_slice(&dt_rel_bytes);
+        if let Some(idx) = dyn_rel_slot {
+            dyn_entries[idx].1 = dt_rel_off as u64;
+        }
+
+        let mut dyn_bytes = Vec::with_capacity(dyn_byte_len);
+        for (tag, val) in dyn_entries {
+            dyn_bytes.extend_from_slice(&tag.to_le_bytes());
+            dyn_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        elf[dynamic_off..dynamic_off + dyn_bytes.len()].copy_from_slice(&dyn_bytes);
         let rw_filesz = (elf.len() - dynamic_off) as u64;
 
         let fini_off = align_up(elf.len(), 8).unwrap();
@@ -7325,5 +7436,133 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             json["assurance_tier"],
             serde_json::json!(PCC_ASSURANCE_TIER_UNPINNED_DIAG)
         );
+    }
+
+    #[test]
+    fn r17_p1_5_rejects_irelative_and_unsupported_relocs_outside_certified_fn() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+        // Certified function sits at [0x1000, 0x1005); place relocation targets completely outside
+        // (at 0x2100 in RW data) so overlap checks would NOT catch them!
+        let outside_vaddr: u64 = 0x2100;
+        let irelative_info: u64 = (5u64 << 32) | u64::from(R_X86_64_IRELATIVE);
+
+        // (a1) R_X86_64_IRELATIVE in SHT_RELA (`.rela.dyn`) pointing outside fn -> REJECT!
+        let irel_sht_rela = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(outside_vaddr, irelative_info)],
+                publish_dt_rela: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&irel_sht_rela, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_RESOLVER_RELOCATION"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &irel_sht_rela,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_RESOLVER_RELOCATION"
+        );
+
+        // (a2) R_X86_64_IRELATIVE ONLY in loader-view DT_JMPREL (`.rela.plt`) pointing outside fn -> REJECT!
+        let irel_jmprel = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_jmprel_entries: vec![(outside_vaddr, u64::from(R_X86_64_IRELATIVE))],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &irel_jmprel,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_RESOLVER_RELOCATION"
+        );
+
+        // (a3) R_X86_64_IRELATIVE in loader-view DT_REL (`Elf64_Rel`) pointing outside fn -> REJECT!
+        let irel_dt_rel = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_rel_entries: vec![(outside_vaddr, irelative_info)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &irel_dt_rel,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_RESOLVER_RELOCATION"
+        );
+
+        // (b) Unknown / non-allowlisted relocation type (e.g. 99 or TLS R_X86_64_DTPMOD64=16)
+        //     pointing outside fn -> E_PCC_ELF_UNSUPPORTED_RELOCATION!
+        for bad_type in [16u32, 38u32, 99u32] {
+            let bad_elf = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    rela_dyn_entries: vec![(outside_vaddr, u64::from(bad_type))],
+                    publish_dt_rela: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &bad_elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                "E_PCC_ELF_UNSUPPORTED_RELOCATION",
+                "expected E_PCC_ELF_UNSUPPORTED_RELOCATION for r_type={bad_type}"
+            );
+        }
+
+        // (c) Benign R_X86_64_RELATIVE (8) and R_X86_64_GLOB_DAT (6) pointing completely outside
+        //     the certified function are accepted cleanly!
+        let benign_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![
+                    (outside_vaddr, u64::from(R_X86_64_RELATIVE)),
+                    (outside_vaddr + 8, (1u64 << 32) | u64::from(R_X86_64_GLOB_DAT)),
+                ],
+                publish_dt_rela: true,
+                dt_jmprel_entries: vec![(
+                    outside_vaddr + 16,
+                    (1u64 << 32) | u64::from(R_X86_64_JUMP_SLOT),
+                )],
+                ..Default::default()
+            },
+        );
+        let extracted = extract_elf_dynamic_symbol_text_loader_view_only(
+            &benign_elf,
+            "sum_ab",
+            MAX_PCC_TEXT_BYTES,
+        )
+        .expect("benign outside R_X86_64_RELATIVE/GLOB_DAT/JUMP_SLOT relocations must be accepted");
+        assert_eq!(extracted.bytes, code);
+        assert_eq!(extracted.vaddr, 0x1000);
     }
 }
