@@ -1,17 +1,17 @@
 {
   "milestone": "NSSA-2C",
   "title": "Mutable StoreWorld Certified Store Chaining (Depth-3 Dual-Kernel PCC, AMD Zen 5 PROT_NONE + 2 KiB Poisoned-Stack Silicon Fuzzing & 11 Cause-Specific Fail-Closed Negative Controls)",
-  "timestamp_utc": "2026-12-03T14:44:03.195Z",
-  "git_commit": "7261cf914417fc3bdcc886df6dd8db5bcc2123f5",
+  "timestamp_utc": "2026-12-03T15:46:35.307Z",
+  "git_commit": "fd6dd20c353c9798dad192f4239b5b3c9c62e54d",
   "git_dirty": false,
   "host": "aspen3",
   "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
-  "noble_lower_sha256": "42a495759e20673e3a597b07b5617044b8b9d6519606c4bdeb0bc74b693d9b49",
-  "noble_pcc_sha256": "c34b5486f39468b0194b4c13576a15c020259ac458cf7653155b0432af90068e",
+  "noble_lower_sha256": "6cc773b7192f00ecf3fc7a14a1e79692f9e55dc6be824eec75b6426aacedbeae",
+  "noble_pcc_sha256": "46d0d7862f8cf45297160143aa074290e17e4d2c873220605940580573792a0a",
   "semantics_blake3": "24827ea408f5ba769b780c873ea66c54874a6f9c3158618f980aa60298d00a20",
-  "store_index_blake3_after_layer1": "2fc8600878c0a49792926cce3706479882414839e7788709b98145dfd7e5bbba",
-  "store_index_blake3_after_layer2": "9c7099e8bec630189169d61bf75f7a14ba197fafcd9cb3e3f0c8085699cb47d0",
-  "store_index_blake3": "9c7099e8bec630189169d61bf75f7a14ba197fafcd9cb3e3f0c8085699cb47d0",
+  "store_index_blake3_after_layer1": "baeaf5a84daa7ec8abedc21b7bb8298155387221bc3bb1aa9c2e1a30e5665d65",
+  "store_index_blake3_after_layer2": "9b97ea5e50445ea3d1bd4c9da8d524bf3600e6f169c8f4f4cb1c92070c24a498",
+  "store_index_blake3": "9b97ea5e50445ea3d1bd4c9da8d524bf3600e6f169c8f4f4cb1c92070c24a498",
   "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
   "olean_files_in_proofs_dir": 0,
   "layer1_callee": {
@@ -36,20 +36,28 @@
       "Classical.choice",
       "Quot.sound"
     ],
-    "lean_ms": 865,
+    "lean_ms": 915,
     "independent_kernel_recheck": {
       "nanoda_passed": true,
-      "nanoda_ms": 4275,
+      "nanoda_ms": 4698,
       "nanoda_decls": 5501,
       "nanoda_stack_size_bytes": 8388608,
       "export_blake3": "f036bdef4f5367d23a43eda664189522cd641f604b86e291c3f11399c499153a",
+      "exported_theorem_roots": [
+        "NoblePccSW_dfb456c8dba3bade.sw_store_world_pcc_sound",
+        "NoblePccSW_dfb456c8dba3bade.sw_inclusive_resource_sound",
+        "NoblePccSW_dfb456c8dba3bade.sw_entry_pre_nonvacuous",
+        "NoblePccSW_dfb456c8dba3bade_lifted_frame_preserving",
+        "NoblePccSW_dfb456c8dba3bade_lifted_resource_sound",
+        "NoblePccSW_dfb456c8dba3bade_lifted_contract"
+      ],
       "leanchecker_paranoid_passed": true,
-      "leanchecker_paranoid_ms": 214888
+      "leanchecker_paranoid_ms": 248094
     },
     "registered_merkle_ssa_blake3": "4bb219fb6db78394d2dfd019af3ea8d49fb31c98e1c3cec017bb6f1a417562ec",
     "registered_raw_text_blake3": "5b26af26d917a49fa2a169d502776a20be43767382cff90f5f3c5a2cb2d71b34",
     "registered_lean_module": "NoblePccSW_dfb456c8dba3bade",
-    "registered_olean_blake3": "9f90d3fbd4a215177ac9c0abfde567ece839512c558145f5c29e3745adf62238"
+    "registered_olean_blake3": "a7fa4cd153764e58c5f19a09337e45b9a8a47715dfbbf40c5fa04b463ef0ad96"
   },
   "layer2_caller": {
     "ssa_path": "kernels/nssa2/kv_batch_apply.nssa",
@@ -85,20 +93,30 @@
       "Classical.choice",
       "Quot.sound"
     ],
-    "lean_ms": 1106,
+    "lean_ms": 1197,
     "independent_kernel_recheck": {
       "nanoda_passed": true,
-      "nanoda_ms": 4346,
+      "nanoda_ms": 5030,
       "nanoda_decls": 5538,
       "nanoda_stack_size_bytes": 8388608,
       "export_blake3": "57441a4a394be673e20140f8cf641ac5b903c78bbc864d45dd1123f33a6f7768",
+      "exported_theorem_roots": [
+        "NoblePccSW_309702ed654e7bbc.sw_store_world_pcc_sound",
+        "NoblePccSW_309702ed654e7bbc.sw_inclusive_resource_sound",
+        "NoblePccSW_309702ed654e7bbc.sw_entry_pre_nonvacuous",
+        "NoblePccSW_309702ed654e7bbc_lifted_frame_preserving",
+        "NoblePccSW_309702ed654e7bbc_lifted_resource_sound",
+        "NoblePccSW_309702ed654e7bbc_lifted_contract",
+        "NoblePccSW_309702ed654e7bbc.sw_callee_binding_0",
+        "NoblePccSW_309702ed654e7bbc.sw_callee_universal_res_0"
+      ],
       "leanchecker_paranoid_passed": true,
-      "leanchecker_paranoid_ms": 212502
+      "leanchecker_paranoid_ms": 236643
     },
     "registered_merkle_ssa_blake3": "72a86985764bdc8aaad53c74bfe9f9da17390c3c94f3fc0b555fc580fe3703e9",
     "registered_raw_text_blake3": "75ca3e490ca638df40ec848c91caf705322300c90a55b73c49cabf09aa36776e",
     "registered_lean_module": "NoblePccSW_309702ed654e7bbc",
-    "registered_olean_blake3": "bc1288d39ee5a2376c4de3c379eb7edd2c133a1ca499632d943560538deb4215"
+    "registered_olean_blake3": "96860aa24dd68403356687f905fdae6058a6113c0e2902d590c8e339aaf2f82f"
   },
   "layer3_outer_caller": {
     "ssa_path": "kernels/nssa2/kv_batch_outer.nssa",
@@ -134,15 +152,24 @@
       "Classical.choice",
       "Quot.sound"
     ],
-    "lean_ms": 1147,
+    "lean_ms": 1287,
     "independent_kernel_recheck": {
       "nanoda_passed": true,
-      "nanoda_ms": 4446,
+      "nanoda_ms": 5140,
       "nanoda_decls": 5567,
       "nanoda_stack_size_bytes": 8388608,
       "export_blake3": "c730c46dc4b31a5933c06567b46410c4409af2c98049f4037afe0ec3bb3639ac",
+      "exported_theorem_roots": [
+        "sw_store_world_pcc_sound",
+        "sw_inclusive_resource_sound",
+        "sw_entry_pre_nonvacuous",
+        "sw_callee_binding_0_0",
+        "sw_callee_universal_res_0_0",
+        "sw_callee_binding_0",
+        "sw_callee_universal_res_0"
+      ],
       "leanchecker_paranoid_passed": true,
-      "leanchecker_paranoid_ms": 212788
+      "leanchecker_paranoid_ms": 380409
     }
   },
   "zen5_prot_none_silicon_fuzz": {
@@ -157,8 +184,8 @@
       "abi_clobbers": 0,
       "sigsegv": 0,
       "zen5_ns_per_tx": {
-        "set_add_ns": 2.491,
-        "touch_read_ns": 1.932
+        "set_add_ns": 2.759,
+        "touch_read_ns": 2.123
       }
     },
     "kv_batch_apply": {
@@ -171,20 +198,20 @@
       "abi_clobbers": 0,
       "sigsegv": 0,
       "zen5_ns_per_tx": {
-        "batch_apply_2x_call_sw_ns": 6.797
+        "batch_apply_2x_call_sw_ns": 7.404
       }
     },
     "kv_batch_outer": {
-      "total_cases": 1100,
-      "hi_flush_cases": 550,
-      "lo_flush_cases": 550,
-      "frame_preservation_checked": 1100,
+      "total_cases": 5500,
+      "hi_flush_cases": 2750,
+      "lo_flush_cases": 2750,
+      "frame_preservation_checked": 5500,
       "wire_mutations": 0,
       "mismatches": 0,
       "abi_clobbers": 0,
       "sigsegv": 0,
       "zen5_ns_per_tx": {
-        "batch_outer_depth3_call_sw_ns": 7.818
+        "batch_outer_depth3_call_sw_ns": 8.591
       }
     },
     "bench_iters_per_run": 200000,
