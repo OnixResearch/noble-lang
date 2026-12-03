@@ -761,8 +761,122 @@ def SWStmtSafe (linkTable : List LinkEntry) (readable writable : List MemRange) 
     let (env1, w1) := evalStoreWorldStmt linkTable s1 env w
     SWStmtSafe linkTable readable writable s2 env1 w1
 
+/-- **Definite-Initialization Must-Define Dataflow Checker (`checkSWStmtDefInit`)**:
+Starts from `defInit` (initially `[0, 1, 2, 3]` written by the prologue), verifies every read slot
+is definitely initialized before use, intersects `defInit` across `ifNz` branches, and preserves
+pre-loop `defInit` across `forLoop` (sound for 0-trip loops!). Closes Round-6 `P0-1`. -/
+def checkSWStmtDefInit (defInit : List Nat) : StoreWorldStmt → Option (List Nat)
+  | .nop => some defInit
+  | .setConst dst _ => some (addUniqueNat dst defInit)
+  | .copy dst src =>
+    if defInit.contains src then some (addUniqueNat dst defInit) else none
+  | .binOp _ dst lhs rhs =>
+    if defInit.contains lhs && defInit.contains rhs then some (addUniqueNat dst defInit) else none
+  | .load _ _ dst base idx =>
+    if defInit.contains base && defInit.contains idx then some (addUniqueNat dst defInit) else none
+  | .loadBE _ _ dst base idx =>
+    if defInit.contains base && defInit.contains idx then some (addUniqueNat dst defInit) else none
+  | .store _ _ base idx val =>
+    if defInit.contains base && defInit.contains idx && defInit.contains val then some defInit else none
+  | .storeBE _ _ base idx val =>
+    if defInit.contains base && defInit.contains idx && defInit.contains val then some defInit else none
+  | .call dst _ _ args =>
+    if args.all (fun s => defInit.contains s) then some (addUniqueNat dst defInit) else none
+  | .ifNz cond t e =>
+    if defInit.contains cond then
+      match checkSWStmtDefInit defInit t, checkSWStmtDefInit defInit e with
+      | some dT, some dE => some (listInterNat dT dE)
+      | _, _ => none
+    else none
+  | .forLoop countSlot iterSlot body =>
+    if defInit.contains countSlot then
+      match checkSWStmtDefInit (addUniqueNat iterSlot defInit) body with
+      | some _ => some defInit
+      | none => none
+    else none
+  | .pair s1 s2 =>
+    match checkSWStmtDefInit defInit s1 with
+    | some d1 => checkSWStmtDefInit d1 s2
+    | none => none
+
+private theorem checkSWStmtDefInit_mono :
+    ∀ {stmt : StoreWorldStmt} {d0 d1 : List Nat},
+      checkSWStmtDefInit d0 stmt = some d1 → ∀ s ∈ d0, s ∈ d1 := by
+  intro stmt
+  induction stmt with
+  | nop =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit, Option.some.injEq] at h; subst h; exact hs
+  | setConst dst _ =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit, Option.some.injEq] at h; subst h
+    exact mem_addUniqueNat.mpr (Or.inr hs)
+  | copy dst src =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    split at h
+    · injection h with heq; subst heq; exact mem_addUniqueNat.mpr (Or.inr hs)
+    · cases h
+  | binOp _ dst lhs rhs =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    split at h
+    · injection h with heq; subst heq; exact mem_addUniqueNat.mpr (Or.inr hs)
+    · cases h
+  | load _ _ dst base idx =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    split at h
+    · injection h with heq; subst heq; exact mem_addUniqueNat.mpr (Or.inr hs)
+    · cases h
+  | loadBE _ _ dst base idx =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    split at h
+    · injection h with heq; subst heq; exact mem_addUniqueNat.mpr (Or.inr hs)
+    · cases h
+  | store _ _ base idx val =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    split at h
+    · injection h with heq; subst heq; exact hs
+    · cases h
+  | storeBE _ _ base idx val =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    split at h
+    · injection h with heq; subst heq; exact hs
+    · cases h
+  | call dst _ _ args =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    split at h
+    · injection h with heq; subst heq; exact mem_addUniqueNat.mpr (Or.inr hs)
+    · cases h
+  | ifNz cond t e iht ihe =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    split at h
+    · cases ht : checkSWStmtDefInit d0 t with
+      | none => rw [ht] at h; cases h
+      | some dT =>
+        cases he : checkSWStmtDefInit d0 e with
+        | none => rw [ht, he] at h; cases h
+        | some dE =>
+          rw [ht, he] at h; injection h with heq; subst heq
+          exact mem_listInterNat.mpr ⟨iht ht s hs, ihe he s hs⟩
+    · cases h
+  | forLoop countSlot iterSlot body _ =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    split at h
+    · cases hb : checkSWStmtDefInit (addUniqueNat iterSlot d0) body with
+      | none => rw [hb] at h; cases h
+      | some _ => rw [hb] at h; injection h with heq; subst heq; exact hs
+    · cases h
+  | pair s1 s2 ih1 ih2 =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    cases h1 : checkSWStmtDefInit d0 s1 with
+    | none => rw [h1] at h; cases h
+    | some dMid => rw [h1] at h; exact ih2 h s (ih1 h1 s hs)
+
+def checkSWProgDefInit (prog : StoreWorldProg) : Bool :=
+  match checkSWStmtDefInit [0, 1, 2, 3] prog.body with
+  | some dEnd => dEnd.contains prog.retSlot
+  | none => false
+
 def SWProgSafe (prog : StoreWorldProg) (linkTable : List LinkEntry)
     (a0 a1 a2 a3 : BitVec 64) (mem : Mem) (readable writable : List MemRange) : Prop :=
+  checkSWProgDefInit prog = true ∧
   SWStmtSafe linkTable readable writable prog.body (initSlotEnv a0 a1 a2 a3) { mem := mem }
 
 private theorem evalSWForIter_frame_preserved
@@ -1427,14 +1541,14 @@ AND inclusive `swInclusiveStepBound` (caller + invoked callee modeled step budge
 def SWCallerRefinesAbstractInclusive (prog : StoreWorldProg) (linkTable : List LinkEntry)
     (callerBytes : List UInt8) : Prop :=
   ∀ (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
-    (havoc : Nat → CallerSavedHavoc),
+    (stackMem0 : Mem) (havoc : Nat → CallerSavedHavoc),
     init.rsp0.toNat % 16 = 8 →
     swStaticStackBound prog linkTable ≤ stackLimit →
     SWProgSafe prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable →
     let spec := evalStoreWorldProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
     ∃ (steps totalSteps : Nat) (post : CallLinkState),
       ExecStoreWorldCost callerBytes (mkLinkEnv linkTable) havoc steps totalSteps
-        (initCallLinkState init writable stackLimit) post ∧
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
       steps ≤ swStepBound prog linkTable init ∧
       totalSteps ≤ swInclusiveStepBound prog linkTable init ∧
       post.halted = true ∧
@@ -1454,14 +1568,14 @@ def SWCallerRefinesAbstractInclusive (prog : StoreWorldProg) (linkTable : List L
 def SWCallerRefinesAbstract (prog : StoreWorldProg) (linkTable : List LinkEntry)
     (callerBytes : List UInt8) : Prop :=
   ∀ (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
-    (havoc : Nat → CallerSavedHavoc),
+    (stackMem0 : Mem) (havoc : Nat → CallerSavedHavoc),
     init.rsp0.toNat % 16 = 8 →
     swStaticStackBound prog linkTable ≤ stackLimit →
     SWProgSafe prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable →
     let spec := evalStoreWorldProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
     ∃ (steps : Nat) (post : CallLinkState),
       ExecStoreWorld callerBytes (mkLinkEnv linkTable) havoc steps
-        (initCallLinkState init writable stackLimit) post ∧
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
       steps ≤ swStepBound prog linkTable init ∧
       post.halted = true ∧
       post.rax = spec.1 ∧
@@ -1545,7 +1659,6 @@ inductive StepStoreWorldLinkedWithRes (linkedImage : List UInt8) (callees : List
       StepStoreWorldLinkedWithRes linkedImage callees havoc 1 s0 s1
   | concreteCall {st : CallLinkState} {disp : BitVec 32} {targetOff : Nat}
       {lc : LinkedCallee} {fuel peakStack : Nat} {cPost : MemAbiPostState}
-      {peakStackFn : List UInt8 → List MemRange → Nat → MemAbiInitState → Option Nat}
       (hrun : st.halted = false)
       (hdec : decodeStoreWorldAt linkedImage st.pc = some (.base (.callRel32 disp), 5))
       (htarget : (st.pc + 5 : Int) + disp.toInt = (targetOff : Int))
@@ -1567,7 +1680,7 @@ inductive StepStoreWorldLinkedWithRes (linkedImage : List UInt8) (callees : List
             of0 := some st.flags.of, cf0 := some st.flags.cf,
             mem0 := st.mem, readable := st.readable, retAddr := BitVec.ofNat 64 (st.pc + 5) }
         lc.execFn lc.calleeBytes st.writable fuel cInit = some cPost ∧
-        peakStackFn lc.calleeBytes st.writable fuel cInit = some peakStack ∧
+        lc.peakStackFn lc.calleeBytes st.writable fuel cInit = some peakStack ∧
         cPost.rsp = st.rsp ∧
         cPost.retPc = BitVec.ofNat 64 (st.pc + 5)) :
       StepStoreWorldLinkedWithRes linkedImage callees havoc (1 + fuel) st
@@ -1814,6 +1927,7 @@ theorem compositional_storeWorld_link_sound
     (hcaller : SWCallerRefinesAbstract prog (callees.map LinkedCallee.toLinkEntry) callerBytes)
     (hframes : ∀ lc ∈ callees, CalleeFramePreserving lc.contract)
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8)
     (hstack : swStaticStackBound prog (callees.map LinkedCallee.toLinkEntry) ≤ stackLimit)
     (hsafe : SWProgSafe prog (callees.map LinkedCallee.toLinkEntry)
@@ -1822,7 +1936,7 @@ theorem compositional_storeWorld_link_sound
     let spec := evalStoreWorldProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
     ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
-      ExecStoreWorldLinked linkedImage callees havoc steps (initCallLinkState init writable stackLimit) post ∧
+      ExecStoreWorldLinked linkedImage callees havoc steps (initCallLinkState init writable stackLimit stackMem0) post ∧
       steps ≤ swStepBound prog linkTable init ∧
       post.halted = true ∧
       post.rax = spec.1 ∧
@@ -1840,13 +1954,13 @@ theorem compositional_storeWorld_link_sound
   dsimp only
   intro havoc
   let linkTable := callees.map LinkedCallee.toLinkEntry
-  rcases hcaller init writable stackLimit havoc halign hstack hsafe with
+  rcases hcaller init writable stackLimit stackMem0 havoc halign hstack hsafe with
     ⟨steps, post, hex, hsteps, hhalt, hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
   have hlinked := execStoreWorld_lift_to_linked hlayout hwf hex
   have hframe_spec : memFramePreserved init.mem0
       (evalStoreWorldProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0).2 writable := by
     unfold evalStoreWorldProg
-    apply evalStoreWorldStmt_frame_preserved linkTable _ prog.body init.readable writable _ { mem := init.mem0 } hsafe
+    apply evalStoreWorldStmt_frame_preserved linkTable _ prog.body init.readable writable _ { mem := init.mem0 } hsafe.2
     intro e he
     rcases List.mem_map.mp he with ⟨lc, hlc, rfl⟩
     exact hframes lc hlc
@@ -1862,7 +1976,7 @@ private theorem stepStoreWorld_lift_to_linked_withRes
     {havoc : Nat → CallerSavedHavoc} {s0 s1 : CallLinkState}
     (hlayout : LinkedImageLayout callerBytes linkedImage callees)
     (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
-    (hres : ∀ lc ∈ callees, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract)
+    (hres : ∀ lc ∈ callees, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract)
     (hstep : StepStoreWorld callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) havoc s0 s1) :
     ∃ cost,
       cost ≤ stepSWCost callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) s0 ∧
@@ -1903,7 +2017,7 @@ private theorem stepStoreWorld_lift_to_linked_withRes
         exact ⟨lc, hlc_mem, hnat, hc⟩
     rcases hlc_ex with ⟨lc, hlc_mem, hlc_off, hlc_c⟩
     subst hlc_c
-    rcases hres lc hlc_mem with ⟨peakFn, hlc_res⟩
+    have hlc_res := hres lc hlc_mem
     let cInit : MemAbiInitState :=
       { rdi := s0.rdi, rsi := s0.rsi, rdx := s0.rdx, rcx := s0.rcx,
         rax0 := s0.rax, r8_0 := s0.r8, r9_0 := s0.r9, r10_0 := s0.r10, r11_0 := s0.r11,
@@ -1935,7 +2049,7 @@ private theorem stepStoreWorld_lift_to_linked_withRes
       simp only [hnonneg, ↓reduceIte, htoNat, hlink]
     have hcc := StepStoreWorldLinkedWithRes.concreteCall (linkedImage := callerBytes ++ tail)
       (callees := callees) (havoc := havoc) (st := s0) (disp := disp) (targetOff := targetOff)
-      (lc := lc) (fuel := fuel) (peakStack := peakStack) (cPost := cPost) (peakStackFn := peakFn)
+      (lc := lc) (fuel := fuel) (peakStack := peakStack) (cPost := cPost)
       hrun hdec' htarget hlc_mem hlc_off hbytes_lc halign hpeak_le hfuel_le hlim hpre
       ⟨hexec, hpeak_eq, hrsp', hret⟩
     refine ⟨1 + fuel, by rw [hcost]; exact Nat.add_le_add_left hfuel_le 1, ?_⟩
@@ -1946,7 +2060,7 @@ private theorem execStoreWorldCost_lift_to_linked_withRes
     {havoc : Nat → CallerSavedHavoc} {n total : Nat} {s0 s1 : CallLinkState}
     (hlayout : LinkedImageLayout callerBytes linkedImage callees)
     (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
-    (hres : ∀ lc ∈ callees, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract)
+    (hres : ∀ lc ∈ callees, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract)
     (hex : ExecStoreWorldCost callerBytes (mkLinkEnv (callees.map LinkedCallee.toLinkEntry)) havoc n total s0 s1) :
     ∃ total', total' ≤ total ∧ ExecStoreWorldLinkedWithRes linkedImage callees havoc n total' s0 s1 := by
   induction hex with
@@ -1959,7 +2073,8 @@ private theorem execStoreWorldCost_lift_to_linked_withRes
 /-- **Compositional Inclusive Stateful Linking Soundness (`compositional_storeWorld_link_inclusive_sound`)**:
 Strengthens `compositional_storeWorld_link_sound` with machine-checked `swInclusiveStepBound`
 (charging every invoked callee's concrete execution fuel and verifying concrete callee peak stack
-via `peakFn`), universally over ALL adversarial `havoc : Nat → CallerSavedHavoc`! -/
+via `lc.peakStackFn`), universally over ALL arbitrary `stackMem0 : Mem` and adversarial
+`havoc : Nat → CallerSavedHavoc`! -/
 theorem compositional_storeWorld_link_inclusive_sound
     (prog : StoreWorldProg)
     (callees : List LinkedCallee)
@@ -1968,8 +2083,9 @@ theorem compositional_storeWorld_link_inclusive_sound
     (hlayout : LinkedImageLayout callerBytes linkedImage callees)
     (hcaller : SWCallerRefinesAbstractInclusive prog (callees.map LinkedCallee.toLinkEntry) callerBytes)
     (hframes : ∀ lc ∈ callees, CalleeFramePreserving lc.contract)
-    (hres : ∀ lc ∈ callees, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract)
+    (hres : ∀ lc ∈ callees, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract)
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8)
     (hstack : swStaticStackBound prog (callees.map LinkedCallee.toLinkEntry) ≤ stackLimit)
     (hsafe : SWProgSafe prog (callees.map LinkedCallee.toLinkEntry)
@@ -1979,7 +2095,7 @@ theorem compositional_storeWorld_link_inclusive_sound
     ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps totalSteps : Nat) (post : CallLinkState),
       ExecStoreWorldLinkedWithRes linkedImage callees havoc steps totalSteps
-        (initCallLinkState init writable stackLimit) post ∧
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
       steps ≤ swStepBound prog linkTable init ∧
       totalSteps ≤ swInclusiveStepBound prog linkTable init ∧
       post.halted = true ∧
@@ -1998,7 +2114,7 @@ theorem compositional_storeWorld_link_inclusive_sound
   dsimp only
   intro havoc
   let linkTable := callees.map LinkedCallee.toLinkEntry
-  rcases hcaller init writable stackLimit havoc halign hstack hsafe with
+  rcases hcaller init writable stackLimit stackMem0 havoc halign hstack hsafe with
     ⟨steps, totalAbs, post, hex, hsteps, htotalAbs, hhalt, hrax, hmem,
      hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
   rcases execStoreWorldCost_lift_to_linked_withRes hlayout hwf hres hex with
@@ -2006,7 +2122,7 @@ theorem compositional_storeWorld_link_inclusive_sound
   have hframe_spec : memFramePreserved init.mem0
       (evalStoreWorldProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0).2 writable := by
     unfold evalStoreWorldProg
-    apply evalStoreWorldStmt_frame_preserved linkTable _ prog.body init.readable writable _ { mem := init.mem0 } hsafe
+    apply evalStoreWorldStmt_frame_preserved linkTable _ prog.body init.readable writable _ { mem := init.mem0 } hsafe.2
     intro e he
     rcases List.mem_map.mp he with ⟨lc, hlc, rfl⟩
     exact hframes lc hlc
@@ -2635,19 +2751,30 @@ private theorem sw_readU64_writeU64_same (m : Mem) (p v : BitVec 64) :
         show ¬(40 ≤ i ∧ i < 48) by omega, show ¬(48 ≤ i ∧ i < 56) by omega,
         show i - 56 < 8 by omega, show 56 + (i - 56) = i by omega]
 
-private theorem sw_frameMatches_update {numSlots : Nat} {rsp : BitVec 64} {stackMem : Mem}
+private theorem sw_frameMatches_mono {numSlots : Nat} {d1 d2 : List Nat} {rsp : BitVec 64}
+    {stackMem : Mem} {env : SlotEnv}
+    (hsub : ∀ s ∈ d1, s ∈ d2)
+    (hf : FrameMatches numSlots d2 rsp stackMem env) :
+    FrameMatches numSlots d1 rsp stackMem env :=
+  fun s hs hmem => hf s hs (hsub s hmem)
+
+private theorem sw_frameMatches_update {numSlots : Nat} {defInit : List Nat} {rsp : BitVec 64} {stackMem : Mem}
     {env : SlotEnv} {dst : Nat} {v : BitVec 64}
-    (hf : FrameMatches numSlots rsp stackMem env)
+    (hf : FrameMatches numSlots defInit rsp stackMem env)
     (hdst : dst < numSlots) (hbound : 8 * numSlots < 2 ^ 32) :
-    FrameMatches numSlots rsp (writeU64 stackMem (rsp + BitVec.ofNat 64 (8 * dst)) v)
+    FrameMatches numSlots (addUniqueNat dst defInit) rsp (writeU64 stackMem (rsp + BitVec.ofNat 64 (8 * dst)) v)
       (updateSlot env dst v) := by
-  intro s hs
+  intro s hs hmem
   by_cases heq : s = dst
   · subst heq; simp only [updateSlot, beq_self_eq_true, ↓reduceIte]
     exact sw_readU64_writeU64_same stackMem _ v
   · simp only [updateSlot, beq_false_of_ne heq, Bool.false_eq_true, ↓reduceIte]
     rw [sw_readU64_writeU64_slot_ne stackMem rsp dst s v (by omega) (by omega) (Ne.symm heq)]
-    exact hf s hs
+    have hmem0 : s ∈ defInit := by
+      rcases mem_addUniqueNat.mp hmem with rfl | h0
+      · exact absurd rfl heq
+      · exact h0
+    exact hf s hs hmem0
 
 private theorem sw_decode_loadSlot {code : List UInt8} {pc : Nat} {r : SlotReg} {s : Nat}
     (hb : hasBytesAt code pc (loadSlotBytes r s)) (hs : 8 * s < 2 ^ 32) :
@@ -3192,13 +3319,15 @@ private theorem validateStoreWorldStmt_pc_cursor {code : List UInt8} {numSlots :
 
 private theorem sw_validateCallArgs_exec {code : List UInt8} {linkEnv : LinkEnv}
     {havoc : Nat → CallerSavedHavoc} {numSlots : Nat} (hbound : 8 * numSlots < 2 ^ 32)
+    (defInit : List Nat)
     (args : List Nat) (cur cur' : List UInt8) (rest rest' : List (List UInt8))
     (pc pc' : Nat) (env : SlotEnv) (st : CallLinkState)
     (hm : CursorMatches code cur rest pc)
     (hv : validateCallArgs numSlots callArgRegs args cur rest pc = .ok cur' rest' pc')
+    (hargs_def : ∀ s ∈ args, s ∈ defInit)
     (hrun : st.halted = false) (hpc : st.pc = pc)
     (halloc : 8 * numSlots ≤ st.stackAlloc)
-    (hfm : FrameMatches numSlots st.rsp st.stackMem env) :
+    (hfm : FrameMatches numSlots defInit st.rsp st.stackMem env) :
     ∃ (rdi' rsi' rdx' rcx' : BitVec 64),
       (0 < args.length → rdi' = evalArgAt env args 0) ∧
       (1 < args.length → rsi' = evalArgAt env args 1) ∧
@@ -3225,7 +3354,7 @@ private theorem sw_validateCallArgs_exec {code : List UInt8} {linkEnv : LinkEnv}
         have d0 := sw_decode_loadSlot hb0 (by omega)
         have hstep := StepStoreWorld.nonCall (linkEnv := linkEnv) (havoc := havoc)
           (.loadSlot hrun d0 (by omega))
-        rw [hfm s0 hs0] at hstep
+        rw [hfm s0 hs0 (hargs_def s0 (by simp))] at hstep
         refine ⟨env s0, st.rsi, st.rdx, st.rcx, fun _ => rfl, fun h => by simp at h,
           fun h => by simp at h, fun h => by simp at h, ?_⟩
         simpa [setSlotReg, hp1] using ExecStoreWorld.single hstep
@@ -3248,10 +3377,10 @@ private theorem sw_validateCallArgs_exec {code : List UInt8} {linkEnv : LinkEnv}
             have d0 := sw_decode_loadSlot hb0 (by omega)
             have d1 := sw_decode_loadSlot hb1 (by omega)
             have st0 := StepStoreWorld.nonCall (linkEnv := linkEnv) (havoc := havoc) (.loadSlot hrun d0 (by omega))
-            rw [hfm s0 hs0] at st0
+            rw [hfm s0 hs0 (hargs_def s0 (by simp))] at st0
             have st1 := StepStoreWorld.nonCall (linkEnv := linkEnv) (havoc := havoc)
               (.loadSlot (st := { st with rdi := env s0, pc := p1 }) hrun d1 (by dsimp only; omega))
-            rw [hfm s1 hs1] at st1
+            rw [hfm s1 hs1 (hargs_def s1 (by simp))] at st1
             refine ⟨env s0, env s1, st.rdx, st.rcx, fun _ => rfl, fun _ => rfl,
               fun h => by simp at h, fun h => by simp at h, ?_⟩
             have hp1' : st.pc + 8 = p1 := by simpa using hp1.symm
@@ -3282,11 +3411,11 @@ private theorem sw_validateCallArgs_exec {code : List UInt8} {linkEnv : LinkEnv}
                 rcases sw_cursorMatches_consumeAt hm1 h1 with ⟨hb1, hm2, hp2, _⟩
                 rcases sw_cursorMatches_consumeAt hm2 h2 with ⟨hb2, _, hp3, _⟩
                 have st0 := StepStoreWorld.nonCall (linkEnv := linkEnv) (havoc := havoc) (.loadSlot hrun (sw_decode_loadSlot hb0 (by omega)) (by omega))
-                rw [hfm s0 hs0] at st0
+                rw [hfm s0 hs0 (hargs_def s0 (by simp))] at st0
                 have st1 := StepStoreWorld.nonCall (linkEnv := linkEnv) (havoc := havoc) (.loadSlot (st := { st with rdi := env s0, pc := p1 }) hrun (sw_decode_loadSlot hb1 (by omega)) (by dsimp only; omega))
-                rw [hfm s1 hs1] at st1
+                rw [hfm s1 hs1 (hargs_def s1 (by simp))] at st1
                 have st2 := StepStoreWorld.nonCall (linkEnv := linkEnv) (havoc := havoc) (.loadSlot (st := { st with rdi := env s0, rsi := env s1, pc := p2 }) hrun (sw_decode_loadSlot hb2 (by omega)) (by dsimp only; omega))
-                rw [hfm s2 hs2] at st2
+                rw [hfm s2 hs2 (hargs_def s2 (by simp))] at st2
                 refine ⟨env s0, env s1, env s2, st.rcx, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun h => by simp at h, ?_⟩
                 rw [show st.pc + 8 = p1 by simpa using hp1.symm] at st0
                 rw [show p1 + 8 = p2 by simpa using hp2.symm] at st1
@@ -3323,13 +3452,13 @@ private theorem sw_validateCallArgs_exec {code : List UInt8} {linkEnv : LinkEnv}
                     rcases sw_cursorMatches_consumeAt hm2 h2 with ⟨hb2, hm3, hp3, _⟩
                     rcases sw_cursorMatches_consumeAt hm3 h3 with ⟨hb3, _, hp4, _⟩
                     have st0 := StepStoreWorld.nonCall (linkEnv := linkEnv) (havoc := havoc) (.loadSlot hrun (sw_decode_loadSlot hb0 (by omega)) (by omega))
-                    rw [hfm s0 hs0] at st0
+                    rw [hfm s0 hs0 (hargs_def s0 (by simp))] at st0
                     have st1 := StepStoreWorld.nonCall (linkEnv := linkEnv) (havoc := havoc) (.loadSlot (st := { st with rdi := env s0, pc := p1 }) hrun (sw_decode_loadSlot hb1 (by omega)) (by dsimp only; omega))
-                    rw [hfm s1 hs1] at st1
+                    rw [hfm s1 hs1 (hargs_def s1 (by simp))] at st1
                     have st2 := StepStoreWorld.nonCall (linkEnv := linkEnv) (havoc := havoc) (.loadSlot (st := { st with rdi := env s0, rsi := env s1, pc := p2 }) hrun (sw_decode_loadSlot hb2 (by omega)) (by dsimp only; omega))
-                    rw [hfm s2 hs2] at st2
+                    rw [hfm s2 hs2 (hargs_def s2 (by simp))] at st2
                     have st3 := StepStoreWorld.nonCall (linkEnv := linkEnv) (havoc := havoc) (.loadSlot (st := { st with rdi := env s0, rsi := env s1, rdx := env s2, pc := p3 }) hrun (sw_decode_loadSlot hb3 (by omega)) (by dsimp only; omega))
-                    rw [hfm s3 hs3] at st3
+                    rw [hfm s3 hs3 (hargs_def s3 (by simp))] at st3
                     refine ⟨env s0, env s1, env s2, env s3, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, ?_⟩
                     rw [show st.pc + 8 = p1 by simpa using hp1.symm] at st0
                     rw [show p1 + 8 = p2 by simpa using hp2.symm] at st1
@@ -3357,7 +3486,8 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
     {linkTable : List LinkEntry} (hwf : linkTableWellFormed linkTable = true)
     (hbound : 8 * numSlots < 2 ^ 32)
     (stmt : StoreWorldStmt) :
-    ∀ (cur cur' : List UInt8) (rest rest' : List (List UInt8)) (pc pc' : Nat),
+    ∀ (defInit defInit' : List Nat) (cur cur' : List UInt8) (rest rest' : List (List UInt8)) (pc pc' : Nat),
+      checkSWStmtDefInit defInit stmt = some defInit' →
       CursorMatches code cur rest pc →
       validateStoreWorldStmt numSlots linkTable stmt cur rest pc = .ok cur' rest' pc' →
       ∀ (havoc : Nat → CallerSavedHavoc) (env : SlotEnv) (st : CallLinkState),
@@ -3366,7 +3496,7 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
         st.rsp.toNat % 16 = 0 →
         8 * numSlots ≤ st.stackAlloc →
         st.stackDepth + swMaxCalleeCallStack linkTable stmt ≤ st.stackLimit →
-        FrameMatches numSlots st.rsp st.stackMem env →
+        FrameMatches numSlots defInit st.rsp st.stackMem env →
         SWStmtSafe linkTable st.readable st.writable stmt env { mem := st.mem } →
         let res := evalStoreWorldStmt linkTable stmt env { mem := st.mem }
         ∃ (steps totalSteps : Nat) (st' : CallLinkState),
@@ -3384,16 +3514,18 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
           st'.writable = st.writable ∧ st'.retPc = st.retPc ∧
           st'.maxStackUsed ≤ Nat.max st.maxStackUsed (st.stackDepth + swMaxCalleeCallStack linkTable stmt) ∧
           st'.mem = res.2.mem ∧
-          FrameMatches numSlots st'.rsp st'.stackMem res.1 := by
+          FrameMatches numSlots defInit' st'.rsp st'.stackMem res.1 := by
   induction stmt with
   | nop =>
-    intro cur cur' rest rest' pc pc' _ hv havoc env st hrun hpc _ _ _ hfm _
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef _ hv havoc env st hrun hpc _ _ _ hfm _
+    simp only [checkSWStmtDefInit, Option.some.injEq] at hdef; subst hdef
     simp only [validateStoreWorldStmt, ScanResPc.ok.injEq] at hv
     rcases hv with ⟨_, _, rfl⟩
     exact ⟨0, 0, st, .zero st, Nat.le_refl _, Nat.le_refl _, hrun, hpc, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_max_left _ _, rfl, hfm⟩
   | setConst dst imm =>
-    intro cur cur' rest rest' pc pc' hm hv havoc env st hrun hpc _ halloc _ hfm _
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc _ halloc _ hfm _
+    simp only [checkSWStmtDefInit, Option.some.injEq] at hdef; subst hdef
     unfold validateStoreWorldStmt at hv; split at hv
     · rename_i hdst
       rcases sw_cursorMatches_consumeAt hm hv with ⟨hb, _, hpc', _⟩
@@ -3411,7 +3543,13 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
         Nat.le_max_left _ _, rfl, sw_frameMatches_update hfm hdst hbound⟩
     · cases hv
   | copy dst src =>
-    intro cur cur' rest rest' pc pc' hm hv havoc env st hrun hpc _ halloc _ hfm _
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc _ halloc _ hfm _
+    have ⟨hsrc_def, hdef_eq⟩ : src ∈ defInit ∧ defInit' = addUniqueNat dst defInit := by
+      simp only [checkSWStmtDefInit] at hdef
+      split at hdef
+      · rename_i hc; injection hdef with heq; exact ⟨List.contains_iff_mem.mp hc, heq.symm⟩
+      · cases hdef
+    subst hdef_eq
     unfold validateStoreWorldStmt at hv; split at hv
     · rename_i hcond
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
@@ -3422,7 +3560,7 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
       have d2 := sw_decode_storeSlot h2 (by omega)
       subst hpc
       have s1 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc) (.loadSlot hrun d1 (by omega))
-      rw [hfm src hsrc] at s1
+      rw [hfm src hsrc hsrc_def] at s1
       have s2 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
         (.storeSlot (st := { st with rax := env src, pc := st.pc + 8 }) hrun (by simpa [List.length_append] using d2) (by dsimp only; omega))
       refine ⟨2, 2, _, execStoreWorld_none_to_cost (.step s1 (.single s2)), Nat.le_refl _, Nat.le_refl _, hrun, by simp [hpc'],
@@ -3430,7 +3568,15 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
         Nat.le_max_left _ _, rfl, sw_frameMatches_update hfm hdst hbound⟩
     · cases hv
   | binOp op dst lhs rhs =>
-    intro cur cur' rest rest' pc pc' hm hv havoc env st hrun hpc _ halloc _ hfm _
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc _ halloc _ hfm _
+    have ⟨hlhs_def, hrhs_def, hdef_eq⟩ : lhs ∈ defInit ∧ rhs ∈ defInit ∧ defInit' = addUniqueNat dst defInit := by
+      simp only [checkSWStmtDefInit] at hdef
+      split at hdef
+      · rename_i hc
+        simp only [Bool.and_eq_true, List.contains_iff_mem] at hc
+        injection hdef with heq; exact ⟨hc.1, hc.2, heq.symm⟩
+      · cases hdef
+    subst hdef_eq
     unfold validateStoreWorldStmt at hv; split at hv
     · rename_i hcond
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
@@ -3442,11 +3588,11 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
       subst hpc
       have s1 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
         (.loadSlot hrun (sw_decode_loadSlot h1 (by omega)) (by omega))
-      rw [hfm lhs hlhs] at s1
+      rw [hfm lhs hlhs hlhs_def] at s1
       have s2 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
         (.loadSlot (st := { st with rax := env lhs, pc := st.pc + 8 }) hrun
           (by simpa using sw_decode_loadSlot h2 (by omega)) (by dsimp only; omega))
-      rw [hfm rhs hrhs] at s2
+      rw [hfm rhs hrhs hrhs_def] at s2
       have hb3 : hasBytesAt code (st.pc + 8 + 8) (binOpCoreBytes op) := by simpa [Nat.add_assoc] using h3
       rcases sw_exec_binOpCore (linkEnv := fun _ => none) (havoc := havoc)
         (st := { st with rax := env lhs, rcx := env rhs, pc := st.pc + 8 + 8 }) hrun hb3 with ⟨fl', ex3⟩
@@ -3466,7 +3612,15 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
         Nat.le_max_left _ _, rfl, sw_frameMatches_update hfm hdst hbound⟩
     · cases hv
   | load rc lw dst base idx =>
-    intro cur cur' rest rest' pc pc' hm hv havoc env st hrun hpc _ halloc _ hfm hsafe
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc _ halloc _ hfm hsafe
+    have ⟨hbase_def, hidx_def, hdef_eq⟩ : base ∈ defInit ∧ idx ∈ defInit ∧ defInit' = addUniqueNat dst defInit := by
+      simp only [checkSWStmtDefInit] at hdef
+      split at hdef
+      · rename_i hc
+        simp only [Bool.and_eq_true, List.contains_iff_mem] at hc
+        injection hdef with heq; exact ⟨hc.1, hc.2, heq.symm⟩
+      · cases hdef
+    subst hdef_eq
     unfold validateStoreWorldStmt at hv; split at hv
     · rename_i hcond
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
@@ -3478,11 +3632,11 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
       subst hpc
       have s1 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
         (.loadSlot hrun (sw_decode_loadSlot h1 (by omega)) (by omega))
-      rw [hfm base hbase] at s1
+      rw [hfm base hbase hbase_def] at s1
       have s2 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
         (.loadSlot (st := { st with rdi := env base, pc := st.pc + 8 }) hrun
           (by simpa using sw_decode_loadSlot h2 (by omega)) (by dsimp only; omega))
-      rw [hfm idx hidx] at s2
+      rw [hfm idx hidx hidx_def] at s2
       have hb3 : hasBytesAt code (st.pc + 8 + 8) (loadCoreBytes lw) := by simpa [Nat.add_assoc] using h3
       have ex3 := sw_exec_loadCore (linkEnv := fun _ => none) (havoc := havoc)
         (st := { st with rdi := env base, rcx := env idx, pc := st.pc + 8 + 8 }) hrun hb3 hsafe.2
@@ -3502,7 +3656,15 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
         Nat.le_max_left _ _, rfl, sw_frameMatches_update hfm hdst hbound⟩
     · cases hv
   | loadBE rc lw dst base idx =>
-    intro cur cur' rest rest' pc pc' hm hv havoc env st hrun hpc _ halloc _ hfm hsafe
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc _ halloc _ hfm hsafe
+    have ⟨hbase_def, hidx_def, hdef_eq⟩ : base ∈ defInit ∧ idx ∈ defInit ∧ defInit' = addUniqueNat dst defInit := by
+      simp only [checkSWStmtDefInit] at hdef
+      split at hdef
+      · rename_i hc
+        simp only [Bool.and_eq_true, List.contains_iff_mem] at hc
+        injection hdef with heq; exact ⟨hc.1, hc.2, heq.symm⟩
+      · cases hdef
+    subst hdef_eq
     unfold validateStoreWorldStmt at hv; split at hv
     · rename_i hcond
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
@@ -3514,11 +3676,11 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
       subst hpc
       have s1 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
         (.loadSlot hrun (sw_decode_loadSlot h1 (by omega)) (by omega))
-      rw [hfm base hbase] at s1
+      rw [hfm base hbase hbase_def] at s1
       have s2 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
         (.loadSlot (st := { st with rdi := env base, pc := st.pc + 8 }) hrun
           (by simpa using sw_decode_loadSlot h2 (by omega)) (by dsimp only; omega))
-      rw [hfm idx hidx] at s2
+      rw [hfm idx hidx hidx_def] at s2
       have hb3 : hasBytesAt code (st.pc + 8 + 8) (loadBECoreBytes lw) := by simpa [Nat.add_assoc] using h3
       have ex3 := sw_exec_loadBECore (linkEnv := fun _ => none) (havoc := havoc)
         (st := { st with rdi := env base, rcx := env idx, pc := st.pc + 8 + 8 }) hrun hb3 hsafe.2
@@ -3540,7 +3702,15 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
         Nat.le_max_left _ _, rfl, sw_frameMatches_update hfm hdst hbound⟩
     · cases hv
   | store rc sw base idx val =>
-    intro cur cur' rest rest' pc pc' hm hv havoc env st hrun hpc _ halloc _ hfm hsafe
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc _ halloc _ hfm hsafe
+    have ⟨hbase_def, hidx_def, hval_def, hdef_eq⟩ : base ∈ defInit ∧ idx ∈ defInit ∧ val ∈ defInit ∧ defInit' = defInit := by
+      simp only [checkSWStmtDefInit] at hdef
+      split at hdef
+      · rename_i hc
+        simp only [Bool.and_eq_true, List.contains_iff_mem] at hc
+        injection hdef with heq; exact ⟨hc.1.1, hc.1.2, hc.2, heq.symm⟩
+      · cases hdef
+    cases hdef_eq
     unfold validateStoreWorldStmt at hv; split at hv
     · rename_i hcond
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
@@ -3552,15 +3722,15 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
       subst hpc
       have s1 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
         (.loadSlot hrun (sw_decode_loadSlot h1 (by omega)) (by omega))
-      rw [hfm base hbase] at s1
+      rw [hfm base hbase hbase_def] at s1
       have s2 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
         (.loadSlot (st := { st with rdi := env base, pc := st.pc + 8 }) hrun
           (by simpa using sw_decode_loadSlot h2 (by omega)) (by dsimp only; omega))
-      rw [hfm idx hidx] at s2
+      rw [hfm idx hidx hidx_def] at s2
       have s3 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
         (.loadSlot (st := { st with rdi := env base, rcx := env idx, pc := st.pc + 8 + 8 }) hrun
           (by simpa [Nat.add_assoc] using sw_decode_loadSlot h3 (by omega)) (by dsimp only; omega))
-      rw [hfm val hval] at s3
+      rw [hfm val hval hval_def] at s3
       have hb4 : hasBytesAt code (st.pc + 8 + 8 + 8) (storeCoreBytes sw) := by
         simpa [List.length_append, Nat.add_assoc] using h4
       have ex4 := sw_exec_storeCore (linkEnv := fun _ => none) (havoc := havoc)
@@ -3573,7 +3743,15 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
         Nat.le_max_left _ _, rfl, hfm⟩
     · cases hv
   | storeBE rc sw base idx val =>
-    intro cur cur' rest rest' pc pc' hm hv havoc env st hrun hpc _ halloc _ hfm hsafe
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc _ halloc _ hfm hsafe
+    have ⟨hbase_def, hidx_def, hval_def, hdef_eq⟩ : base ∈ defInit ∧ idx ∈ defInit ∧ val ∈ defInit ∧ defInit' = defInit := by
+      simp only [checkSWStmtDefInit] at hdef
+      split at hdef
+      · rename_i hc
+        simp only [Bool.and_eq_true, List.contains_iff_mem] at hc
+        injection hdef with heq; exact ⟨hc.1.1, hc.1.2, hc.2, heq.symm⟩
+      · cases hdef
+    cases hdef_eq
     unfold validateStoreWorldStmt at hv; split at hv
     · rename_i hcond
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
@@ -3585,15 +3763,15 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
       subst hpc
       have s1 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
         (.loadSlot hrun (sw_decode_loadSlot h1 (by omega)) (by omega))
-      rw [hfm base hbase] at s1
+      rw [hfm base hbase hbase_def] at s1
       have s2 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
         (.loadSlot (st := { st with rdi := env base, pc := st.pc + 8 }) hrun
           (by simpa using sw_decode_loadSlot h2 (by omega)) (by dsimp only; omega))
-      rw [hfm idx hidx] at s2
+      rw [hfm idx hidx hidx_def] at s2
       have s3 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
         (.loadSlot (st := { st with rdi := env base, rcx := env idx, pc := st.pc + 8 + 8 }) hrun
           (by simpa [Nat.add_assoc] using sw_decode_loadSlot h3 (by omega)) (by dsimp only; omega))
-      rw [hfm val hval] at s3
+      rw [hfm val hval hval_def] at s3
       have hb4 : hasBytesAt code (st.pc + 8 + 8 + 8) (storeBECoreBytes sw) := by
         simpa [List.length_append, Nat.add_assoc] using h4
       rcases sw_exec_storeBECore (linkEnv := fun _ => none) (havoc := havoc)
@@ -3607,7 +3785,15 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
         Nat.le_max_left _ _, rfl, hfm⟩
     · cases hv
   | call dst cIdx cHash args =>
-    intro cur cur' rest rest' pc pc' hm hv havoc env st hrun hpc halign halloc hstack hfm hsafe
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc halign halloc hstack hfm hsafe
+    have ⟨hargs_def, hdef_eq⟩ : (∀ s ∈ args, s ∈ defInit) ∧ defInit' = addUniqueNat dst defInit := by
+      simp only [checkSWStmtDefInit] at hdef
+      split at hdef
+      · rename_i hc
+        injection hdef with heq
+        exact ⟨fun s hs => List.contains_iff_mem.mp (List.all_eq_true.mp hc s hs), heq.symm⟩
+      · cases hdef
+    subst hdef_eq
     unfold validateStoreWorldStmt at hv; split at hv
     · rename_i hda
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hda
@@ -3627,7 +3813,7 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
               rcases validateCallArgs_pc_cursor callArgRegs args cur c1 rest r1 pc p1 hm ha with ⟨hm1, _, _, _⟩
               rcases sw_cursorMatches_consumeAt hm1 hv with ⟨hb_cs, _, hpc', _⟩
               have ⟨hb_call, hb_st⟩ := hasBytesAt_append.mp hb_cs
-              rcases sw_validateCallArgs_exec (linkEnv := fun _ => none) hbound args cur c1 rest r1 pc p1 env st hm ha hrun hpc halloc hfm with
+              rcases sw_validateCallArgs_exec (linkEnv := fun _ => none) hbound defInit args cur c1 rest r1 pc p1 env st hm ha hargs_def hrun hpc halloc hfm with
                 ⟨a0, a1, a2, a3, ha0, ha1, ha2, ha3, exArgs⟩
               rcases hsafe with ⟨e', hget', hpre'⟩
               rw [hget] at hget'; injection hget' with heq; subst heq
@@ -3692,7 +3878,25 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
         · cases hv
     · cases hv
   | ifNz cond t e iht ihe =>
-    intro cur cur' rest rest' pc pc' hm hv havoc env st hrun hpc halign halloc hstack hfm hsafe
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc halign halloc hstack hfm hsafe
+    have ⟨hcond_def, dT, dE, hdefT, hdefE, hdef_eq⟩ :
+        cond ∈ defInit ∧ ∃ dT dE,
+          checkSWStmtDefInit defInit t = some dT ∧
+          checkSWStmtDefInit defInit e = some dE ∧
+          defInit' = listInterNat dT dE := by
+      simp only [checkSWStmtDefInit] at hdef
+      split at hdef
+      · rename_i hc
+        cases ht : checkSWStmtDefInit defInit t with
+        | none => rw [ht] at hdef; cases hdef
+        | some dT =>
+          cases he : checkSWStmtDefInit defInit e with
+          | none => rw [ht, he] at hdef; cases hdef
+          | some dE =>
+            rw [ht, he] at hdef; injection hdef with heq
+            exact ⟨List.contains_iff_mem.mp hc, dT, dE, rfl, rfl, heq.symm⟩
+      · cases hdef
+    subst hdef_eq
     unfold validateStoreWorldStmt at hv; split at hv
     · rename_i hcond
       dsimp only at hv; split at hv
@@ -3730,7 +3934,7 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
                     subst hpc
                     have s1 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
                       (.loadSlot hrun (sw_decode_loadSlot hb1a (by omega)) (by omega))
-                    rw [hfm cond hcond] at s1
+                    rw [hfm cond hcond hcond_def] at s1
                     have d2 : decodeStoreWorldAt code (st.pc + 8) = some (.base .testRaxRax, 3) := by
                       unfold decodeStoreWorldAt; rw [show st.pc + 8 = st.pc + (loadSlotBytes .rax cond).length from rfl, hb1b]; rfl
                     have s2 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
@@ -3756,7 +3960,7 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
                           (nextPc := p1) (by simp [hzf, hp1_eq]; omega))
                       have hsafeT : SWStmtSafe linkTable st.readable st.writable t env { mem := st.mem } := by
                         simpa [SWStmtSafe, hnz] using hsafe
-                      rcases iht c1 c2 r1 r2 p1 p2 hm1 h2 havoc env
+                      rcases iht defInit dT c1 c2 r1 r2 p1 p2 hdefT hm1 h2 havoc env
                           { st with rax := env cond, flags := { zf := env cond == 0#64, sf := (env cond).msb, of := false, cf := false }, pc := p1 }
                           hrun rfl halign halloc hstkT hfm hsafeT with
                         ⟨stT, totT, postT, exT, hstepsT, htotT, hrunT, hpcT, hrspT, hrbxT, hrbpT, hr12T, hr13T, hr14T, hr15T,
@@ -3771,7 +3975,7 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
                       simp only [evalStoreWorldStmt, evalSWStmtStepBound, evalSWStmtInclusiveStepBound, hnz, ↓reduceIte]
                       refine ⟨3 + (stT + 1), 3 + (totT + 1), _, ex, ?_, ?_, hrunT, rfl, hrspT, hrbxT, hrbpT,
                         hr12T, hr13T, hr14T, hr15T, hrsp0T, hdepT, halT, hlimT, hsavT, hradT, hwrtT, hretT,
-                        ?_, hmemT, hfmT⟩
+                        ?_, hmemT, sw_frameMatches_mono (fun s hs => (mem_listInterNat.mp hs).1) hfmT⟩
                       · dsimp only at hstepsT; omega
                       · dsimp only at htotT; omega
                       · have h1 := sw_le_nat_max_left (swMaxCalleeCallStack linkTable t) (swMaxCalleeCallStack linkTable e)
@@ -3787,7 +3991,7 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
                           (nextPc := p3) (by dsimp only; simp only [hzf, ↓reduceIte]; rw [show (↑(swStmtByteLen t) + 5 : Int) = ((swStmtByteLen t + 5 : Nat) : Int) by omega, hdispT]; omega))
                       have hsafeE : SWStmtSafe linkTable st.readable st.writable e env { mem := st.mem } := by
                         simpa [SWStmtSafe, hnzF] using hsafe
-                      rcases ihe c3 c4 r3 r4 p3 p4 hm3 h4 havoc env
+                      rcases ihe defInit dE c3 c4 r3 r4 p3 p4 hdefE hm3 h4 havoc env
                           { st with rax := env cond, flags := { zf := env cond == 0#64, sf := (env cond).msb, of := false, cf := false }, pc := p3 }
                           hrun rfl halign halloc hstkE hfm hsafeE with
                         ⟨stE, totE, postE, exE, hstepsE, htotE, hrunE, hpcE, hrspE, hrbxE, hrbpE, hr12E, hr13E, hr14E, hr15E,
@@ -3797,7 +4001,7 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
                       simp only [evalStoreWorldStmt, evalSWStmtStepBound, evalSWStmtInclusiveStepBound, hnzF, Bool.false_eq_true, ↓reduceIte]
                       refine ⟨3 + stE, 3 + totE, _, ex, ?_, ?_, hrunE, hpcE, hrspE, hrbxE, hrbpE,
                         hr12E, hr13E, hr14E, hr15E, hrsp0E, hdepE, halE, hlimE, hsavE, hradE, hwrtE, hretE,
-                        ?_, hmemE, hfmE⟩
+                        ?_, hmemE, sw_frameMatches_mono (fun s hs => (mem_listInterNat.mp hs).2) hfmE⟩
                       · dsimp only at hstepsE; omega
                       · dsimp only at htotE; omega
                       · have h1 := sw_le_nat_max_right (swMaxCalleeCallStack linkTable t) (swMaxCalleeCallStack linkTable e)
@@ -3810,7 +4014,23 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
       · cases hv
     · cases hv
   | forLoop countSlot iterSlot body ihb =>
-    intro cur cur' rest rest' pc pc' hm hv havoc env st hrun hpc halign halloc hstack hfm hsafe
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc halign halloc hstack hfm hsafe
+    have ⟨hcnt_def, dBody, hdefBody, hdef_eq⟩ :
+        countSlot ∈ defInit ∧ ∃ dBody,
+          checkSWStmtDefInit (addUniqueNat iterSlot defInit) body = some dBody ∧
+          defInit' = defInit := by
+      simp only [checkSWStmtDefInit] at hdef
+      split at hdef
+      · rename_i hc
+        cases hb : checkSWStmtDefInit (addUniqueNat iterSlot defInit) body with
+        | none => rw [hb] at hdef; cases hdef
+        | some dB =>
+          rw [hb] at hdef; injection hdef with heq
+          exact ⟨List.contains_iff_mem.mp hc, dB, rfl, heq.symm⟩
+      · cases hdef
+    cases hdef_eq
+    have hiter_in : iterSlot ∈ addUniqueNat iterSlot defInit := mem_addUniqueNat.mpr (Or.inl rfl)
+    have hcnt_in : countSlot ∈ addUniqueNat iterSlot defInit := mem_addUniqueNat.mpr (Or.inr hcnt_def)
     unfold validateStoreWorldStmt at hv; split at hv
     · rename_i hmeta
       simp only [Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne] at hmeta
@@ -3870,7 +4090,7 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
                   sCur.savedRbx = st.savedRbx → sCur.readable = st.readable →
                   sCur.writable = st.writable → sCur.retPc = st.retPc →
                   sCur.maxStackUsed ≤ Nat.max st.maxStackUsed (st.stackDepth + swMaxCalleeCallStack linkTable body) →
-                  FrameMatches numSlots sCur.rsp sCur.stackMem eCur →
+                  FrameMatches numSlots (addUniqueNat iterSlot defInit) sCur.rsp sCur.stackMem eCur →
                   SWForIterSafe stepEval stepSafe base k eCur { mem := sCur.mem } →
                   let resL := evalSWForIter stepEval base k eCur { mem := sCur.mem }
                   ∃ (steps totalSteps : Nat) (sFin : CallLinkState),
@@ -3887,7 +4107,7 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
                     sFin.writable = st.writable ∧ sFin.retPc = st.retPc ∧
                     sFin.maxStackUsed ≤ Nat.max st.maxStackUsed (st.stackDepth + swMaxCalleeCallStack linkTable body) ∧
                     sFin.mem = resL.2.mem ∧
-                    FrameMatches numSlots sFin.rsp sFin.stackMem resL.1 := by
+                    FrameMatches numSlots defInit sFin.rsp sFin.stackMem resL.1 := by
                 intro k
                 induction k with
                 | zero =>
@@ -3902,11 +4122,11 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
                   have hjae := sw_decode_jaeRel32 h_jae
                   have sc1 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
                     (.loadSlot (st := sCur) hrunC (by rw [hpcC]; simpa [List.length_append, Nat.add_assoc] using hldi) (by omega))
-                  rw [hfmC iterSlot hiter, hiterEq] at sc1
+                  rw [hfmC iterSlot hiter hiter_in, hiterEq] at sc1
                   have sc2 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
                     (.loadSlot (st := { sCur with rax := BitVec.ofNat 64 base, pc := pc + 10 + 8 }) hrunC
                       (by simpa [List.length_append, Nat.add_assoc] using hldc) (by dsimp only; omega))
-                  rw [hfmC countSlot hcnt, hcntEq] at sc2
+                  rw [hfmC countSlot hcnt hcnt_in, hcntEq] at sc2
                   have sc3 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
                     (.cmpRaxRcx (st := { sCur with rax := BitVec.ofNat 64 base, rcx := env countSlot, pc := pc + 10 + 8 + 8 }) hrunC hcmp)
                   have hcfF : (cmpFlags64 (BitVec.ofNat 64 base) (env countSlot)).cf = false := by
@@ -3920,7 +4140,8 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
                   exact ⟨4, 4, _, execStoreWorld_none_to_cost (.step sc1 (.step sc2 (.step sc3 (.single sc4)))),
                     Nat.le_refl _, Nat.le_refl _,
                     hrunC, rfl, hrspC, hrbxC, hrbpC, hr12C, hr13C, hr14C, hr15C, hrsp0C, hdepC,
-                    halC, hlimC, hsavC, hradC, hwrtC, hretC, hmaxC, rfl, hfmC⟩
+                    halC, hlimC, hsavC, hradC, hwrtC, hretC, hmaxC, rfl,
+                    sw_frameMatches_mono (fun s hs => mem_addUniqueNat.mpr (Or.inr hs)) hfmC⟩
                 | succ k' ihk =>
                   intro base eCur sCur hbk hlt hcntEq hiterEq hrunC hpcC hrspC hrbxC hrbpC
                     hr12C hr13C hr14C hr15C hrsp0C hdepC halC hlimC hsavC hradC hwrtC hretC hmaxC hfmC hsafeL
@@ -3934,11 +4155,11 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
                   have hjae := sw_decode_jaeRel32 h_jae
                   have sc1 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
                     (.loadSlot (st := sCur) hrunC (by rw [hpcC]; simpa [List.length_append, Nat.add_assoc] using hldi) (by omega))
-                  rw [hfmC iterSlot hiter, hiterEq] at sc1
+                  rw [hfmC iterSlot hiter hiter_in, hiterEq] at sc1
                   have sc2 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
                     (.loadSlot (st := { sCur with rax := BitVec.ofNat 64 base, pc := pc + 10 + 8 }) hrunC
                       (by simpa [List.length_append, Nat.add_assoc] using hldc) (by dsimp only; omega))
-                  rw [hfmC countSlot hcnt, hcntEq] at sc2
+                  rw [hfmC countSlot hcnt hcnt_in, hcntEq] at sc2
                   have sc3 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
                     (.cmpRaxRcx (st := { sCur with rax := BitVec.ofNat 64 base, rcx := env countSlot, pc := pc + 10 + 8 + 8 }) hrunC hcmp)
                   have hcfT : (cmpFlags64 (BitVec.ofNat 64 base) (env countSlot)).cf = true := by
@@ -3953,7 +4174,7 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
                     rw [hdepC, hlimC]; simpa [swMaxCalleeCallStack] using hstack
                   have hsafeB' : SWStmtSafe linkTable sCur.readable sCur.writable body eCur { mem := sCur.mem } := by
                     rw [hradC, hwrtC]; exact hsBody
-                  rcases ihb c1 c2 r1 r2 p1 p2 hm1 h2 havoc eCur
+                  rcases ihb (addUniqueNat iterSlot defInit) dBody c1 c2 r1 r2 p1 p2 hdefBody hm1 h2 havoc eCur
                       { sCur with rax := BitVec.ofNat 64 base, rcx := env countSlot, flags := cmpFlags64 (BitVec.ofNat 64 base) (env countSlot), pc := p1 }
                       hrunC rfl (by rw [hrspC]; exact halign)
                     (by rw [halC]; exact halloc) hstkB hfmC hsafeB' with
@@ -3972,7 +4193,7 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
                   have halPB : 8 * iterSlot + 8 ≤ postB.stackAlloc := by rw [halB, halC]; omega
                   have sl1 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
                     (.loadSlot (st := postB) hrunB (by rw [hpcB]; exact hl1) halPB)
-                  rw [hfmB iterSlot hiter, hiterPres] at sl1
+                  rw [hfmB iterSlot hiter (checkSWStmtDefInit_mono hdefBody iterSlot hiter_in), hiterPres] at sl1
                   let sL1 : CallLinkState := { postB with rax := BitVec.ofNat 64 base, pc := postB.pc + 8 }
                   have sl2 := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
                     (.incRax (st := sL1) hrunB (by dsimp only [sL1]; rw [hpcB]; exact hinc))
@@ -3985,8 +4206,10 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
                       (nextPc := pc + 10) (by dsimp only [sL3, sL2, sL1]; rw [hpcB, show (-(↑(swStmtByteLen body) + 49) : Int) = -((swStmtByteLen body + 49 : Nat) : Int) by omega, hdispBack, hp2_nat, hp1_eq]; omega))
                   let sL4 : CallLinkState := { sL3 with pc := pc + 10 }
                   let eNext := updateSlot (evalStoreWorldStmt linkTable body eCur { mem := sCur.mem }).1 iterSlot (BitVec.ofNat 64 base + 1#64)
-                  have hfmNext : FrameMatches numSlots sL4.rsp sL4.stackMem eNext :=
-                    sw_frameMatches_update hfmB hiter hbound
+                  have hfmNext : FrameMatches numSlots (addUniqueNat iterSlot defInit) sL4.rsp sL4.stackMem eNext :=
+                    sw_frameMatches_mono
+                      (fun s hs => mem_addUniqueNat.mpr (Or.inr (checkSWStmtDefInit_mono hdefBody s hs)))
+                      (sw_frameMatches_update hfmB hiter hbound)
                   have hiterNext : eNext iterSlot = BitVec.ofNat 64 (base + 1) := by
                     simp [eNext, updateSlot, BitVec.ofNat_add]
                   have hcntNext : eNext countSlot = env countSlot := by
@@ -4054,7 +4277,12 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
       · cases hv
     · cases hv
   | pair s1 s2 ih1 ih2 =>
-    intro cur cur' rest rest' pc pc' hm hv havoc env st hrun hpc halign halloc hstack hfm hsafe
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc halign halloc hstack hfm hsafe
+    have ⟨d1, hdef1, hdef2⟩ : ∃ d1, checkSWStmtDefInit defInit s1 = some d1 ∧ checkSWStmtDefInit d1 s2 = some defInit' := by
+      simp only [checkSWStmtDefInit] at hdef
+      cases h1 : checkSWStmtDefInit defInit s1 with
+      | none => rw [h1] at hdef; cases hdef
+      | some d1 => rw [h1] at hdef; exact ⟨d1, rfl, hdef⟩
     unfold validateStoreWorldStmt at hv
     cases h1 : validateStoreWorldStmt numSlots linkTable s1 cur rest pc with
     | err => rw [h1] at hv; cases hv
@@ -4065,7 +4293,7 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
       have hstk1 : st.stackDepth + swMaxCalleeCallStack linkTable s1 ≤ st.stackLimit := by
         have := sw_le_nat_max_left (swMaxCalleeCallStack linkTable s1) (swMaxCalleeCallStack linkTable s2)
         simp only [swMaxCalleeCallStack] at hstack; omega
-      rcases ih1 cur c1 rest r1 pc p1 hm h1 havoc env st hrun hpc halign halloc hstk1 hfm hs1 with
+      rcases ih1 defInit d1 cur c1 rest r1 pc p1 hdef1 hm h1 havoc env st hrun hpc halign halloc hstk1 hfm hs1 with
         ⟨st1, tot1, post1, ex1, hsteps1, htot1, hrun1, hpc1, hrsp1, hrbx1, hrbp1, hr12_1, hr13_1, hr14_1, hr15_1,
          hrsp0_1, hdep1, hal1, hlim1, hsav1, hrad1, hwrt1, hret1, hmax1, hmem1, hfm1⟩
       have hstk2 : post1.stackDepth + swMaxCalleeCallStack linkTable s2 ≤ post1.stackLimit := by
@@ -4074,7 +4302,7 @@ private theorem validateStoreWorldStmt_sound {code : List UInt8} {numSlots : Nat
       have hs2' : SWStmtSafe linkTable post1.readable post1.writable s2
           (evalStoreWorldStmt linkTable s1 env { mem := st.mem }).1 { mem := post1.mem } := by
         rw [hrad1, hwrt1, hmem1]; exact hs2
-      rcases ih2 c1 cur' r1 rest' p1 pc' hm1 hv havoc _ post1 hrun1 hpc1
+      rcases ih2 d1 defInit' c1 cur' r1 rest' p1 pc' hdef2 hm1 hv havoc _ post1 hrun1 hpc1
         (by rw [hrsp1]; exact halign) (by rw [hal1]; exact halloc) hstk2 hfm1 hs2' with
         ⟨st2, tot2, post2, ex2, hsteps2, htot2, hrun2, hpc2, hrsp2, hrbx2, hrbp2, hr12_2, hr13_2, hr14_2, hr15_2,
          hrsp0_2, hdep2, hal2, hlim2, hsav2, hrad2, hwrt2, hret2, hmax2, hmem2, hfm2⟩
@@ -4110,12 +4338,12 @@ private theorem sw_rsp_aligned_after_prologue (rsp0 : BitVec 64) (frameBytes : N
 
 private theorem sw_exec_prologue {code : List UInt8} {linkEnv : LinkEnv}
     {havoc : Nat → CallerSavedHavoc} {frameBytes numSlots stackLimit : Nat}
-    {init : MemAbiInitState} {writable : List MemRange}
+    {init : MemAbiInitState} {writable : List MemRange} {stackMem0 : Mem}
     (hbPro : hasBytesAt code 0 (prologueBytes frameBytes))
     (h4slots : 4 ≤ numSlots) (h8slots : 8 * numSlots ≤ frameBytes)
     (hfr_lt : frameBytes < 2 ^ 31) (hlimF : 8 + frameBytes ≤ stackLimit) :
     ∃ s6 : CallLinkState,
-      ExecStoreWorld code linkEnv havoc 6 (initCallLinkState init writable stackLimit) s6 ∧
+      ExecStoreWorld code linkEnv havoc 6 (initCallLinkState init writable stackLimit stackMem0) s6 ∧
       s6.halted = false ∧ s6.pc = 40 ∧
       s6.rsp = init.rsp0 - 8#64 - BitVec.ofNat 64 frameBytes ∧
       s6.rbx = init.rbx0 ∧ s6.rbp = init.rbp0 ∧
@@ -4125,7 +4353,7 @@ private theorem sw_exec_prologue {code : List UInt8} {linkEnv : LinkEnv}
       s6.maxStackUsed = 8 + frameBytes ∧ s6.savedRbx = [init.rbx0] ∧
       s6.readable = init.readable ∧ s6.writable = writable ∧
       s6.retPc = init.retAddr ∧ s6.mem = init.mem0 ∧
-      FrameMatches numSlots s6.rsp s6.stackMem (initSlotEnv init.rdi init.rsi init.rdx init.rcx) := by
+      FrameMatches numSlots [0, 1, 2, 3] s6.rsp s6.stackMem (initSlotEnv init.rdi init.rsi init.rdx init.rcx) := by
   have ⟨h_push, h_p1⟩ := hasBytesAt_append.mp (show hasBytesAt code 0
     ([0x53] ++ (([0x48, 0x81, 0xec] ++ u32le frameBytes) ++
       (storeSlotBytes .rdi 0 ++ (storeSlotBytes .rsi 1 ++ (storeSlotBytes .rdx 2 ++ storeSlotBytes .rcx 3)))))
@@ -4150,9 +4378,9 @@ private theorem sw_exec_prologue {code : List UInt8} {linkEnv : LinkEnv}
     simpa [List.length_append] using sw_decode_storeSlot h_s2 (by omega)
   have hd_s3 : decodeStoreWorldAt code 32 = some (.base (.storeSlot .rcx 24), 8) := by
     simpa [List.length_append] using sw_decode_storeSlot h_s3 (by omega)
-  let s0 := initCallLinkState init writable stackLimit
+  let s0 := initCallLinkState init writable stackLimit stackMem0
   let rsp2 := init.rsp0 - 8#64 - BitVec.ofNat 64 frameBytes
-  let sm1 := writeU64 emptyMem (rsp2 + BitVec.ofNat 64 0) init.rdi
+  let sm1 := writeU64 stackMem0 (rsp2 + BitVec.ofNat 64 0) init.rdi
   let sm2 := writeU64 sm1 (rsp2 + BitVec.ofNat 64 8) init.rsi
   let sm3 := writeU64 sm2 (rsp2 + BitVec.ofNat 64 16) init.rdx
   let sm4 := writeU64 sm3 (rsp2 + BitVec.ofNat 64 24) init.rcx
@@ -4185,8 +4413,8 @@ private theorem sw_exec_prologue {code : List UInt8} {linkEnv : LinkEnv}
     have h := StepStoreWorld.nonCall (linkEnv := linkEnv) (havoc := havoc)
       (.storeSlot (st := s5) rfl hd_s3 (by dsimp only [s5]; omega))
     simpa [s6, s5, s0, sm4, initCallLinkState, getSlotReg] using h
-  have hfmEmpty : FrameMatches numSlots rsp2 emptyMem (fun _ => 0#64) :=
-    fun _ _ => by simp [readU64, emptyMem]
+  have hfmEmpty : FrameMatches numSlots [] rsp2 stackMem0 (fun _ => 0#64) :=
+    fun _ _ h => by cases h
   have hfm0 := sw_frameMatches_update hfmEmpty (by omega : 0 < numSlots) (by omega) (v := init.rdi)
   have hfm1 := sw_frameMatches_update hfm0 (by omega : 1 < numSlots) (by omega) (v := init.rsi)
   have hfm2 := sw_frameMatches_update hfm1 (by omega : 2 < numSlots) (by omega) (v := init.rdx)
@@ -4194,14 +4422,18 @@ private theorem sw_exec_prologue {code : List UInt8} {linkEnv : LinkEnv}
   refine ⟨s6, .step sp1 (.step sp2 (.step sp3 (.step sp4 (.step sp5 (.single sp6))))),
     rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
     rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
-  intro s hs
+  intro s hs hmem
   dsimp only [s6, sm4, sm3, sm2, sm1]
-  rw [hfm3 s hs]
+  have hmem' : s ∈ addUniqueNat 3 (addUniqueNat 2 (addUniqueNat 1 (addUniqueNat 0 []))) := by
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
+    rcases hmem with rfl | rfl | rfl | rfl <;> decide
+  rw [hfm3 s hs hmem']
   match s with | 0 | 1 | 2 | 3 | _ + 4 => simp [updateSlot, initSlotEnv]
 
 /-- **Inclusive Abstract-Call Soundness of `validateStoreWorldProg`**:
 Proves that any validated `StoreWorldProg` satisfies `SWCallerRefinesAbstractInclusive`
-(bounding BOTH caller modeled steps `swStepBound` AND inclusive total steps `swInclusiveStepBound`)! -/
+(bounding BOTH caller modeled steps `swStepBound` AND inclusive total steps `swInclusiveStepBound`),
+universally over arbitrary initial stack memory `stackMem0 : Mem`! -/
 theorem validateStoreWorldProg_inclusive_sound
     (prog : StoreWorldProg) (linkTable : List LinkEntry) (codeChunks : List (List UInt8))
     (hval : validateStoreWorldProg prog linkTable codeChunks = true) :
@@ -4227,9 +4459,15 @@ theorem validateStoreWorldProg_inclusive_sound
           rcases sw_cursorMatches_consumeAt hm0 hpro with ⟨hbPro, hm1, hp1, _⟩
           rcases validateStoreWorldStmt_pc_cursor prog.body c1 c2 r1 r2 p1 p2 hm1 hbody with ⟨hm2, _⟩
           rcases sw_cursorMatches_consumeAt hm2 hepi with ⟨hbEpi, _, _, _⟩
-          intro init writable stackLimit havoc halign hstack hsafe
+          intro init writable stackLimit stackMem0 havoc halign hstack hsafe
+          rcases hsafe with ⟨hprogDef, hbodySafe⟩
+          have ⟨dEnd, hdefBody, hret_def⟩ : ∃ dEnd, checkSWStmtDefInit [0, 1, 2, 3] prog.body = some dEnd ∧ prog.retSlot ∈ dEnd := by
+            unfold checkSWProgDefInit at hprogDef
+            cases hd : checkSWStmtDefInit [0, 1, 2, 3] prog.body with
+            | none => rw [hd] at hprogDef; cases hprogDef
+            | some dEnd => rw [hd] at hprogDef; exact ⟨dEnd, rfl, List.contains_iff_mem.mp hprogDef⟩
           have hlimF : 8 + prog.frameBytes ≤ stackLimit := by unfold swStaticStackBound at hstack; omega
-          rcases sw_exec_prologue (linkEnv := fun _ => none) (havoc := havoc)
+          rcases sw_exec_prologue (linkEnv := fun _ => none) (havoc := havoc) (stackMem0 := stackMem0)
             hbPro h4slots h8slots hfr_lt hlimF with
             ⟨s6, exPro, hrun6, hpc6, hrsp6, hrbx6, hrbp6, hr12_6, hr13_6, hr14_6, hr15_6,
              hrsp0_6, hdep6, hal6, hlim6, hmax6, hsav6, hrad6, hwrt6, hret6, hmem6, hfm6⟩
@@ -4238,8 +4476,8 @@ theorem validateStoreWorldProg_inclusive_sound
             rw [hdep6, hlim6]; simpa [swStaticStackBound] using hstack
           have hsafe6 : SWStmtSafe linkTable s6.readable s6.writable prog.body
               (initSlotEnv init.rdi init.rsi init.rdx init.rcx) { mem := s6.mem } := by
-            rw [hrad6, hwrt6, hmem6]; exact hsafe
-          rcases validateStoreWorldStmt_sound hwf (by omega) prog.body c1 c2 r1 r2 p1 p2 hm1 hbody
+            rw [hrad6, hwrt6, hmem6]; exact hbodySafe
+          rcases validateStoreWorldStmt_sound hwf (by omega) prog.body [0, 1, 2, 3] dEnd c1 c2 r1 r2 p1 p2 hdefBody hm1 hbody
             havoc (initSlotEnv init.rdi init.rsi init.rdx init.rcx) s6
             hrun6 (by omega) (by rw [hrsp6]; exact sw_rsp_aligned_after_prologue init.rsp0 prog.frameBytes halign hfr16)
             (by rw [hal6]; exact h8slots) hstkB hfm6 hsafe6 with
@@ -4270,7 +4508,7 @@ theorem validateStoreWorldProg_inclusive_sound
           have se1 : StepStoreWorld codeChunks.flatten (fun _ => none) havoc postB sE1 := by
             have h := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
               (.loadSlot (st := postB) hrunB (by rw [hpcB]; exact dRetSlot) (by omega))
-            rw [hfmB prog.retSlot hretSlot] at h
+            rw [hfmB prog.retSlot hretSlot hret_def] at h
             simpa [sE1, retV, hpcB] using h
           have se2 : StepStoreWorld codeChunks.flatten (fun _ => none) havoc sE1 sE2 := by
             have h := StepStoreWorld.nonCall (linkEnv := fun _ => none) (havoc := havoc)
@@ -4310,9 +4548,9 @@ theorem validateStoreWorldProg_sound
     (prog : StoreWorldProg) (linkTable : List LinkEntry) (codeChunks : List (List UInt8))
     (hval : validateStoreWorldProg prog linkTable codeChunks = true) :
     SWCallerRefinesAbstract prog linkTable codeChunks.flatten := by
-  intro init writable stackLimit havoc halign hstack hsafe
+  intro init writable stackLimit stackMem0 havoc halign hstack hsafe
   rcases validateStoreWorldProg_inclusive_sound prog linkTable codeChunks hval
-      init writable stackLimit havoc halign hstack hsafe with
+      init writable stackLimit stackMem0 havoc halign hstack hsafe with
     ⟨steps, _, post, hex, hsteps, _, rest⟩
   exact ⟨steps, post, hex.toExecStoreWorld, hsteps, rest⟩
 
@@ -4680,6 +4918,7 @@ theorem validateStoreWorldLinked_sound
     (hval : validateStoreWorldLinked prog callees callerChunks linkedImageChunks = true)
     (hframes : ∀ lc ∈ callees, CalleeFramePreserving lc.contract)
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8)
     (hstack : swStaticStackBound prog (callees.map LinkedCallee.toLinkEntry) ≤ stackLimit)
     (_hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
@@ -4690,7 +4929,7 @@ theorem validateStoreWorldLinked_sound
     ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
       ExecStoreWorldLinked linkedImageChunks.flatten callees havoc steps
-        (initCallLinkState init writable stackLimit) post ∧
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
       steps ≤ swStepBound prog linkTable init ∧
       post.halted = true ∧
       post.rax = spec.1 ∧
@@ -4708,24 +4947,26 @@ theorem validateStoreWorldLinked_sound
   rcases validateStoreWorldLinked_implies_layout hval with ⟨hsc, hwf, hlayout⟩
   have hcaller := validateStoreWorldProg_sound prog (callees.map LinkedCallee.toLinkEntry) callerChunks hsc
   exact compositional_storeWorld_link_sound prog callees callerChunks.flatten linkedImageChunks.flatten
-    hwf hlayout hcaller hframes init writable stackLimit halign hstack hsafe
+    hwf hlayout hcaller hframes init writable stackLimit stackMem0 halign hstack hsafe
 
 /-- **Inclusive Resource-Bounded Concrete Stateful Linked-Binary Reflective Soundness Theorem
 (`validateStoreWorldLinked_inclusive_sound`)**:
-Universally quantified over ALL adversarial `havoc : Nat → CallerSavedHavoc`, proves BOTH:
+Universally quantified over ALL arbitrary `stackMem0 : Mem` and adversarial `havoc : Nat → CallerSavedHavoc`,
+proves BOTH:
 - caller modeled step budget `steps ≤ swStepBound prog linkTable init`, AND
 - **inclusive modeled step budget** `totalSteps ≤ swInclusiveStepBound prog linkTable init`
   (unit: modeled x86_64 instructions / abstract steps — NEVER OoO CPU cycles!), charging every
   invoked callee's concrete execution fuel `fuel ≤ lc.contract.calleeStepBound ...` and checking
-  concrete callee peak stack `peakStack ≤ lc.contract.calleeStackBytes` via `peakFn`! -/
+  concrete callee peak stack `peakStack ≤ lc.contract.calleeStackBytes` via `lc.peakStackFn`! -/
 theorem validateStoreWorldLinked_inclusive_sound
     (prog : StoreWorldProg)
     (callees : List LinkedCallee)
     (callerChunks linkedImageChunks : List (List UInt8))
     (hval : validateStoreWorldLinked prog callees callerChunks linkedImageChunks = true)
     (hframes : ∀ lc ∈ callees, CalleeFramePreserving lc.contract)
-    (hres : ∀ lc ∈ callees, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract)
+    (hres : ∀ lc ∈ callees, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract)
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8)
     (hstack : swStaticStackBound prog (callees.map LinkedCallee.toLinkEntry) ≤ stackLimit)
     (_hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
@@ -4736,7 +4977,7 @@ theorem validateStoreWorldLinked_inclusive_sound
     ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps totalSteps : Nat) (post : CallLinkState),
       ExecStoreWorldLinkedWithRes linkedImageChunks.flatten callees havoc steps totalSteps
-        (initCallLinkState init writable stackLimit) post ∧
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
       steps ≤ swStepBound prog linkTable init ∧
       totalSteps ≤ swInclusiveStepBound prog linkTable init ∧
       post.halted = true ∧
@@ -4755,7 +4996,7 @@ theorem validateStoreWorldLinked_inclusive_sound
   rcases validateStoreWorldLinked_implies_layout hval with ⟨hsc, hwf, hlayout⟩
   have hcaller := validateStoreWorldProg_inclusive_sound prog (callees.map LinkedCallee.toLinkEntry) callerChunks hsc
   exact compositional_storeWorld_link_inclusive_sound prog callees callerChunks.flatten linkedImageChunks.flatten
-    hwf hlayout hcaller hframes hres init writable stackLimit halign hstack hsafe
+    hwf hlayout hcaller hframes hres init writable stackLimit stackMem0 halign hstack hsafe
 
 /-! ============================================================================
     SECTION 5: Reflective Safety Checker (`checkStoreWorldSafe` + Soundness)
@@ -5654,6 +5895,7 @@ def checkStoreWorldSafe (prog : StoreWorldProg) (linkTable : List LinkEntry)
     (pre : StoreWorldEntryPre) : Bool :=
   (4 ≤ prog.numSlots) &&
   (prog.retSlot < prog.numSlots) &&
+  checkSWProgDefInit prog &&
   (checkSWStmtSafe prog.numSlots linkTable pre prog.body (initSWAbsState pre)).isSome
 
 /-! ### Soundness Proof of `checkStoreWorldSafe` -/
@@ -7739,8 +7981,8 @@ theorem checkStoreWorldSafe_sound
     SWProgSafe prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable := by
   unfold checkStoreWorldSafe at hchk
   simp only [Bool.and_eq_true, decide_eq_true_eq, Option.isSome_iff_exists] at hchk
-  rcases hchk with ⟨_, stOut, hstmt⟩
-  exact (sw_checkSWStmtSafe_sound hpre prog.body hstmt (sw_initSWAbsState_sound hpre)).1
+  rcases hchk with ⟨⟨_, hdef⟩, stOut, hstmt⟩
+  exact ⟨hdef, (sw_checkSWStmtSafe_sound hpre prog.body hstmt (sw_initSWAbsState_sound hpre)).1⟩
 
 
 /-! ============================================================================
@@ -8080,11 +8322,13 @@ def kvWireTxCallees : List LinkedCallee :=
       targetOff := kvWireTxFnv1aOff,
       calleeBytes := X86_64Fnv1aSem.fnv1aHashU8Bytes,
       execFn := execFnv1aCallee,
+      peakStackFn := execFnv1aPeakStack,
       sound := fnv1a_hash_u8_callee_sound fnv1aHashU8DefaultHash },
     { contract := bytesEqAvx512Contract bytesEqAvx512DefaultHash,
       targetOff := kvWireTxBytesEqOff,
       calleeBytes := X86_64MemEqSem.bytesEqAvx512Bytes,
       execFn := execBytesEqCallee,
+      peakStackFn := execBytesEqPeakStack,
       sound := bytes_eq_avx512_callee_sound bytesEqAvx512DefaultHash } ]
 
 def kvWireTxLinkTable : List LinkEntry :=
@@ -8128,6 +8372,7 @@ exact return value & memory agreement with `evalStoreWorldProg`, memory frame pr
 all 6 callee-saved GPRs, `rsp = rsp0 + 8`, `retPc`, `steps ≤ swStepBound`, and `maxStackUsed ≤ 368`! -/
 theorem kvWireTx_concrete_certified
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8)
     (hstack : 368 ≤ stackLimit)
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
@@ -8137,7 +8382,7 @@ theorem kvWireTx_concrete_certified
     ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
       ExecStoreWorldLinked kvWireTxLinkedImageChunks.flatten kvWireTxCallees havoc steps
-        (initCallLinkState init writable stackLimit) post ∧
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
       steps ≤ swStepBound kvWireTxProg kvWireTxLinkTable init ∧
       post.halted = true ∧
       post.rax = spec.1 ∧
@@ -8157,22 +8402,24 @@ theorem kvWireTx_concrete_certified
   exact validateStoreWorldLinked_sound kvWireTxProg kvWireTxCallees
     kvWireTxCallerChunks kvWireTxLinkedImageChunks
     kvWireTx_validate_linked kvWireTx_callees_frame_preserving
-    init writable stackLimit halign (by change swStaticStackBound kvWireTxProg kvWireTxLinkTable ≤ stackLimit; rw [kvWireTx_static_stack_bound]; exact hstack) hdisj hsafe
+    init writable stackLimit stackMem0 halign (by change swStaticStackBound kvWireTxProg kvWireTxLinkTable ≤ stackLimit; rw [kvWireTx_static_stack_bound]; exact hstack) hdisj hsafe
 
 theorem kvWireTx_callees_resource_sound :
-    ∀ lc ∈ kvWireTxCallees, ∃ peakFn, CalleeResourceSound lc.execFn peakFn lc.calleeBytes lc.contract := by
+    ∀ lc ∈ kvWireTxCallees, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract := by
   intro lc hlc
   simp only [kvWireTxCallees, List.mem_cons, List.not_mem_nil, or_false] at hlc
   rcases hlc with rfl | rfl
-  · exact ⟨_, fnv1a_hash_u8_resource_sound fnv1aHashU8DefaultHash⟩
-  · exact ⟨_, bytes_eq_avx512_resource_sound bytesEqAvx512DefaultHash⟩
+  · exact fnv1a_hash_u8_resource_sound fnv1aHashU8DefaultHash
+  · exact bytes_eq_avx512_resource_sound bytesEqAvx512DefaultHash
 
 /-- **Inclusive Resource-Bounded Stateful KV Wire-Tx Theorem (`kvWireTx_inclusive_certified`)**:
 Certifies `kvWireTxProg` with BOTH caller modeled steps `≤ swStepBound` AND inclusive modeled
 steps `≤ swInclusiveStepBound` (charging real concrete `fnv1a_hash_u8` and `bytes_eq_avx512`
-execution fuel & peak stack!), universally over ALL adversarial `havoc : Nat → CallerSavedHavoc`! -/
+execution fuel & peak stack!), universally over ALL arbitrary `stackMem0 : Mem` and adversarial
+`havoc : Nat → CallerSavedHavoc`! -/
 theorem kvWireTx_inclusive_certified
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8)
     (hstack : 368 ≤ stackLimit)
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
@@ -8181,7 +8428,7 @@ theorem kvWireTx_inclusive_certified
     ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps totalSteps : Nat) (post : CallLinkState),
       ExecStoreWorldLinkedWithRes kvWireTxLinkedImageChunks.flatten kvWireTxCallees havoc steps totalSteps
-        (initCallLinkState init writable stackLimit) post ∧
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
       steps ≤ swStepBound kvWireTxProg kvWireTxLinkTable init ∧
       totalSteps ≤ swInclusiveStepBound kvWireTxProg kvWireTxLinkTable init ∧
       post.halted = true ∧
@@ -8202,7 +8449,7 @@ theorem kvWireTx_inclusive_certified
   exact validateStoreWorldLinked_inclusive_sound kvWireTxProg kvWireTxCallees
     kvWireTxCallerChunks kvWireTxLinkedImageChunks
     kvWireTx_validate_linked kvWireTx_callees_frame_preserving kvWireTx_callees_resource_sound
-    init writable stackLimit halign
+    init writable stackLimit stackMem0 halign
     (by change swStaticStackBound kvWireTxProg kvWireTxLinkTable ≤ stackLimit; rw [kvWireTx_static_stack_bound]; exact hstack)
     hdisj hsafe
 
@@ -8852,6 +9099,7 @@ for any truncated, invalid, or table-full wire transaction, the concrete x86_64 
 with `post.mem = init.mem0` (zero bytes modified anywhere in memory)! -/
 theorem kvWireTx_concrete_rejected_frame_invariance
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8)
     (hstack : 368 ≤ stackLimit)
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
@@ -8859,13 +9107,13 @@ theorem kvWireTx_concrete_rejected_frame_invariance
     ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
       ExecStoreWorldLinked kvWireTxLinkedImageChunks.flatten kvWireTxCallees havoc steps
-        (initCallLinkState init writable stackLimit) post ∧
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
       post.halted = true ∧
       post.rax = (refKvWireTx init.rdi init.rsi init.rdx init.rcx init.mem0).1 ∧
       (∀ addr : BitVec 64, post.mem addr = (refKvWireTx init.rdi init.rsi init.rdx init.rcx init.mem0).2 addr) ∧
       (WireOutcome.ofTag (post.rax &&& 3#64) ≠ some .ok → ∀ addr : BitVec 64, post.mem addr = init.mem0 addr) := by
   intro havoc
-  rcases kvWireTx_concrete_certified init writable stackLimit halign hstack hdisj hpre havoc with
+  rcases kvWireTx_concrete_certified init writable stackLimit stackMem0 halign hstack hdisj hpre havoc with
     ⟨steps, post, hex, _, hhalt, hrax, hmem, _⟩
   refine ⟨steps, post, hex, hhalt, ?_, ?_, ?_⟩
   · rw [hrax, kvWireTx_refines_spec]
@@ -8950,6 +9198,7 @@ theorem wireEchoBE_check_safe :
 
 theorem wireEchoBE_concrete_certified
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8)
     (hstack : 104 ≤ stackLimit)
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
@@ -8958,7 +9207,7 @@ theorem wireEchoBE_concrete_certified
     ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
       ExecStoreWorldLinked wireEchoBEChunks.flatten [] havoc steps
-        (initCallLinkState init writable stackLimit) post ∧
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
       steps ≤ swStepBound wireEchoBEProg [] init ∧
       post.halted = true ∧
       post.rax = spec.1 ∧
@@ -8970,7 +9219,7 @@ theorem wireEchoBE_concrete_certified
   have hsafe := checkStoreWorldSafe_sound wireEchoBEProg [] wireEchoBEEntryPre
     wireEchoBE_check_safe init writable hpre
   rcases validateStoreWorldLinked_sound wireEchoBEProg [] wireEchoBEChunks wireEchoBEChunks
-      wireEchoBE_validate_linked (by simp) init writable stackLimit halign
+      wireEchoBE_validate_linked (by simp) init writable stackLimit stackMem0 halign
       (by change swStaticStackBound wireEchoBEProg [] ≤ stackLimit; exact hstack) hdisj hsafe havoc with
     ⟨steps, post, hex, hst, hhalt, hrax, hmem, hfr, _, _, _, _, _, _, _, _, hmax⟩
   exact ⟨steps, post, hex, hst, hhalt, hrax, hmem, hfr, hmax⟩
@@ -9012,6 +9261,7 @@ def mkWriteHeavyCalleesAt (fnvOff : Nat) : List LinkedCallee :=
       targetOff := fnvOff,
       calleeBytes := X86_64Fnv1aSem.fnv1aHashU8Bytes,
       execFn := execFnv1aCallee,
+      peakStackFn := execFnv1aPeakStack,
       sound := fnv1a_hash_u8_callee_sound fnv1aHashU8DefaultHash } ]
 
 def writeHeavy2kbProg : StoreWorldProg := mkWriteHeavyCallerProg 14
@@ -9163,5 +9413,30 @@ theorem neg_unsat_sw_slice_bound_conflict_rejected :
 /-- Negative Control 10: Writable table span `>= 2^62` -> rejected (`false := rfl`)! -/
 theorem neg_unsat_sw_table_overflow_rejected :
     checkSWEntryPreSat { writableTables := [{ baseArgIdx := 0, maskArgIdx := 1, strideShift := 20, maxMask := 2 ^ 42 }] } = false := rfl
+
+/-- Negative Control 11 (Round-6 `P0-1`, Fable `fn leak`):
+`if %a { %x = const 7 }; ret %x` reads slot 4 after a single-branch write without an `else`
+definition, which would leak pre-existing garbage stack memory when `%a == 0`.
+REJECTED fail-closed by `checkStoreWorldSafe` (`false := rfl`)! -/
+def negFableUninitIfLeakSWProg : StoreWorldProg where
+  numSlots := 6
+  frameBytes := 48
+  retSlot := 4
+  body := .ifNz 0 (.setConst 4 7#64) .nop
+
+theorem neg_sw_fable_uninit_if_leak_rejected :
+    checkStoreWorldSafe negFableUninitIfLeakSWProg [] {} = false := rfl
+
+/-- Negative Control 12 (Round-6 `P0-1`, 0-trip `forLoop` uninitialized read):
+Writing slot 5 only inside a `forLoop` body and returning slot 5 after the loop would read
+uninitialized stack memory when the trip count is 0. REJECTED fail-closed (`false := rfl`)! -/
+def negZeroTripLoopUninitReadSWProg : StoreWorldProg where
+  numSlots := 6
+  frameBytes := 48
+  retSlot := 5
+  body := .forLoop 0 4 (.setConst 5 42#64)
+
+theorem neg_sw_zero_trip_loop_uninit_read_rejected :
+    checkStoreWorldSafe negZeroTripLoopUninitReadSWProg [] {} = false := rfl
 
 end X86_64StoreWorldSem

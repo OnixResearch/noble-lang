@@ -2230,6 +2230,7 @@ def k1BaseLinkedCallee (targetOff : Nat) (contractHash : String := byteClassScan
   contract := byteClassScannerContract contractHash
   calleeBytes := k1BaseBytes
   execFn := execK1MemCallee
+  peakStackFn := execK1MemPeakStack
   sound := k1_base_callee_sound contractHash
 
 /-- `LinkedCallee` adapter for `k1_fast_bitmask` (69 B 64-bit bitmask-shift). -/
@@ -2239,6 +2240,7 @@ def k1FastLinkedCallee (targetOff : Nat) (contractHash : String := byteClassScan
   contract := byteClassScannerContract contractHash
   calleeBytes := k1FastBytes
   execFn := execK1MemCallee
+  peakStackFn := execK1MemPeakStack
   sound := k1_fast_callee_sound contractHash
 
 /-- `LinkedCallee` adapter for `k1_avx2_lut` (231 B AVX2 32B/iter `vpshufb` nibble-LUT SIMD),
@@ -2252,6 +2254,7 @@ def k1Avx2LinkedCallee (targetOff : Nat)
   contract := byteClassScannerContract contractHash
   calleeBytes := k1Avx2Bytes
   execFn := execK1Avx2CalleeWithVec ymmInit zmmHiInit kInit
+  peakStackFn := execK1Avx2PeakStackWithVec ymmInit zmmHiInit kInit
   sound := k1_avx2_callee_sound contractHash ymmInit zmmHiInit kInit
 
 /-- All three distinct x86_64/SIMD implementations bind to the DEFINITIONALLY IDENTICAL `CalleeContract`,
@@ -2507,6 +2510,7 @@ theorem contract_swap_preserves_linked_caller
     (hsafeA : checkProgSafe prog (calleesA.map LinkedCallee.toLinkEntry) pre = true)
     (hframesA : ∀ lc ∈ calleesA, CalleeFramePreserving lc.contract)
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8)
     (hstack : staticStackBound prog (calleesA.map LinkedCallee.toLinkEntry) ≤ stackLimit)
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
@@ -2521,9 +2525,9 @@ theorem contract_swap_preserves_linked_caller
     ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (stepsA stepsB : Nat) (postA postB : CallLinkState),
       ExecLinkedBinary linkedImageChunksA.flatten calleesA havoc stepsA
-        (initCallLinkState init writable stackLimit) postA ∧
+        (initCallLinkState init writable stackLimit stackMem0) postA ∧
       ExecLinkedBinary linkedImageChunksB.flatten calleesB havoc stepsB
-        (initCallLinkState init writable stackLimit) postB ∧
+        (initCallLinkState init writable stackLimit stackMem0) postB ∧
       stepsA ≤ stepBound prog linkA init ∧
       stepsB ≤ stepBound prog linkA init ∧
       postA.halted = true ∧
@@ -2567,10 +2571,10 @@ theorem contract_swap_preserves_linked_caller
   refine ⟨hsafeB_bool, hstackEq, hstepEq, hevalEq, ?_⟩
   intro havoc
   rcases validateLinkedBinary_sound prog calleesA callerChunksA linkedImageChunksA
-      hvalA hframesA init writable stackLimit halign hstack hdisj hpsA havoc with
+      hvalA hframesA init writable stackLimit stackMem0 halign hstack hdisj hpsA havoc with
     ⟨stepsA, postA, hexA, hstepA, hhaltA, hraxA, hmemA, _⟩
   rcases validateLinkedBinary_sound prog calleesB callerChunksB linkedImageChunksB
-      hvalB hframesB init writable stackLimit halign hstackB hdisj hpsB havoc with
+      hvalB hframesB init writable stackLimit stackMem0 halign hstackB hdisj hpsB havoc with
     ⟨stepsB, postB, hexB, hstepB, hhaltB, hraxB, hmemB, hfrB,
       hrbxB, hrbpB, hr12B, hr13B, hr14B, hr15B, hrspB, hretB, hstkB⟩
   refine ⟨stepsA, stepsB, postA, postB, hexA, hexB, hstepA, ?_, hhaltA, hhaltB, ?_, ?_, hfrB,
@@ -2593,6 +2597,7 @@ theorem k1_hot_swap_base_to_avx2
     (hvalB : validateLinkedBinary prog [k1Avx2LinkedCallee offB h ymmInit zmmHiInit kInit] callerChunksB linkedImageChunksB = true)
     (hsafeA : checkProgSafe prog ([k1BaseLinkedCallee offA h].map LinkedCallee.toLinkEntry) pre = true)
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8)
     (hstack : staticStackBound prog ([k1BaseLinkedCallee offA h].map LinkedCallee.toLinkEntry) ≤ stackLimit)
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
@@ -2600,9 +2605,9 @@ theorem k1_hot_swap_base_to_avx2
     ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (stepsA stepsB : Nat) (postA postB : CallLinkState),
       ExecLinkedBinary linkedImageChunksA.flatten [k1BaseLinkedCallee offA h] havoc stepsA
-        (initCallLinkState init writable stackLimit) postA ∧
+        (initCallLinkState init writable stackLimit stackMem0) postA ∧
       ExecLinkedBinary linkedImageChunksB.flatten [k1Avx2LinkedCallee offB h ymmInit zmmHiInit kInit] havoc stepsB
-        (initCallLinkState init writable stackLimit) postB ∧
+        (initCallLinkState init writable stackLimit stackMem0) postB ∧
       postB.rax = postA.rax ∧
       (∀ addr : BitVec 64, postB.mem addr = postA.mem addr) ∧
       memFramePreserved init.mem0 postB.mem writable := by
@@ -2613,7 +2618,7 @@ theorem k1_hot_swap_base_to_avx2
   have hres := contract_swap_preserves_linked_caller prog pre
     [k1BaseLinkedCallee offA h] [k1Avx2LinkedCallee offB h ymmInit zmmHiInit kInit]
     callerChunksA linkedImageChunksA callerChunksB linkedImageChunksB
-    rfl hvalA hvalB hsafeA hframes init writable stackLimit halign hstack hdisj hpre
+    rfl hvalA hvalB hsafeA hframes init writable stackLimit stackMem0 halign hstack hdisj hpre
   rcases hres.2.2.2.2 havoc with ⟨stepsA, stepsB, postA, postB, hexA, hexB, _, _, _, _, hrax, hmem, hfr, _⟩
   exact ⟨stepsA, stepsB, postA, postB, hexA, hexB, hrax, hmem, hfr⟩
 
