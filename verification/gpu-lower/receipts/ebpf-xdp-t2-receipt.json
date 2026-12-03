@@ -1,9 +1,9 @@
 {
   "milestone": "NSSA-EBPF-1",
   "title": "Verified T2_PORTABLE_BYTECODE Linux XDP eBPF Target (`bpfel` + `EM_BPF` ELF64)",
-  "timestamp_utc": "2026-12-03T20:47:07.519Z",
+  "timestamp_utc": "2026-12-03T21:30:32.810Z",
   "host": "aspen3",
-  "git_commit": "b93703a97f1d1534294e32b3f1ff8fe6995f8c2a",
+  "git_commit": "a29514a23eee487bb2f7eedfdc917f8bf704fd4f",
   "git_dirty": false,
   "git_replace_objects_disabled": true,
   "provenance_source_mode": "git_show_immutable_commit_plus_pre_post_clean_check",
@@ -35,9 +35,11 @@
     "ebpf-v3"
   ],
   "max_stack_bytes": 512,
+  "relocation_free_object_profile_verified": true,
+  "llvm_readelf_no_relocations_verified": true,
   "llvm_objdump_verified": true,
   "llvm_version": "21.1.8",
-  "unprivileged_bpf_note": "Host has kernel.unprivileged_bpf_disabled=2; EM_BPF ELF64 objects validated via LLVM 21.1.8 llvm-readelf + llvm-objdump --triple=bpfel -d --section=xdp (exact byte-for-byte equality) + direct bytecode execution without privileged bpf() syscalls.",
+  "unprivileged_bpf_note": "Host has kernel.unprivileged_bpf_disabled=2; EM_BPF ELF64 objects validated via strict 6-section relocation-free/CO-RE-free object profile + LLVM 21.1.8 llvm-readelf (-h -S and -r) + llvm-objdump --triple=bpfel -d --section=xdp (exact byte-for-byte equality) + direct bytecode execution without privileged bpf() syscalls.",
   "kernels": {
     "xdp_ipv4_udp_port_filter": {
       "nssa_source_path": "tools/noble-ebpf/kernels/xdp_ipv4_udp_filter.nssa",
@@ -48,10 +50,13 @@
       "elf_type": "ET_REL",
       "elf_section": "xdp",
       "elf_section_index": 1,
+      "elf_section_count": 6,
+      "elf_symtab_count": 2,
       "elf_symbol_bound_to_section": true,
+      "relocation_free_object_profile_verified": true,
       "elf_license": "GPL",
-      "elf_bytes": 952,
-      "elf_blake3": "aea54409d905d1e76659871d733c619adc6dda6301c1a7944673fb987c1468d3",
+      "elf_bytes": 920,
+      "elf_blake3": "a0c0ff46d906d4403bc50aadd52046ab4d317f09659251acf4cbe491ccfb9d71",
       "instr_count": 43,
       "bytecode_bytes": 344,
       "bytecode_blake3": "51a0d3fbd46426f41cf9ebcc645991ec8f2526d812eac4c1966399bc50a15f74",
@@ -59,11 +64,13 @@
       "fuel_bound": 27,
       "max_stack_bytes": 512,
       "llvm_readelf_verified": true,
-      "llvm_readelf_ms": 42.48,
+      "llvm_readelf_ms": 10.32,
+      "llvm_readelf_no_relocations_verified": true,
+      "llvm_readelf_reloc_ms": 9.83,
       "llvm_objdump_verified": true,
       "llvm_objdump_section": "xdp",
       "llvm_objdump_bytes_equal_elf_and_lean": true,
-      "llvm_objdump_ms": 45.25,
+      "llvm_objdump_ms": 9.17,
       "llvm_objdump_instr_count": 43,
       "llvm_objdump_unknown_count": 0,
       "lean_elf_byte_for_byte_equal": true,
@@ -115,7 +122,7 @@
         "max_observed_steps": 27,
         "proved_fuel_bound": 27,
         "max_observed_stack_bytes": 0,
-        "elapsed_ms": 79.57
+        "elapsed_ms": 34.45
       }
     },
     "xdp_resp_syn_guard": {
@@ -127,10 +134,13 @@
       "elf_type": "ET_REL",
       "elf_section": "xdp",
       "elf_section_index": 1,
+      "elf_section_count": 6,
+      "elf_symtab_count": 2,
       "elf_symbol_bound_to_section": true,
+      "relocation_free_object_profile_verified": true,
       "elf_license": "GPL",
-      "elf_bytes": 1056,
-      "elf_blake3": "f1b8cd7e857c3e5eac76be543a4e4c6c324ae3b941860facc3d3bb02a14a788d",
+      "elf_bytes": 1024,
+      "elf_blake3": "7e31755acdb337bfa3652fd657abb6f533215e889f7318decd855848ca9190df",
       "instr_count": 57,
       "bytecode_bytes": 456,
       "bytecode_blake3": "1b36fa1392da1e9527358b0a7d1e75a7afd70b20a4b90d7809b141123e4c9805",
@@ -138,11 +148,13 @@
       "fuel_bound": 35,
       "max_stack_bytes": 512,
       "llvm_readelf_verified": true,
-      "llvm_readelf_ms": 28.39,
+      "llvm_readelf_ms": 9.34,
+      "llvm_readelf_no_relocations_verified": true,
+      "llvm_readelf_reloc_ms": 9.03,
       "llvm_objdump_verified": true,
       "llvm_objdump_section": "xdp",
       "llvm_objdump_bytes_equal_elf_and_lean": true,
-      "llvm_objdump_ms": 22.84,
+      "llvm_objdump_ms": 8.64,
       "llvm_objdump_instr_count": 57,
       "llvm_objdump_unknown_count": 0,
       "lean_elf_byte_for_byte_equal": true,
@@ -194,7 +206,7 @@
         "max_observed_steps": 35,
         "proved_fuel_bound": 35,
         "max_observed_stack_bytes": 0,
-        "elapsed_ms": 53.13
+        "elapsed_ms": 30.99
       }
     }
   },
@@ -211,17 +223,17 @@
     "env_scrubbed": true,
     "nanoda_shell_invocation": "constant_sh_fragment_exec_positional_args",
     "lean_version": "4.35.0",
-    "lean_compile_ms": 25261.29,
-    "leanexport_ms": 2528.2,
+    "lean_compile_ms": 7444.93,
+    "leanexport_ms": 909.06,
     "export_bytes": 16817975,
     "export_blake3": "923b978e4c68c3dfde97267af7338684142d7facbe1a6a32d110c00983188347",
     "nanoda_passed": true,
-    "nanoda_ms": 2460.98,
+    "nanoda_ms": 1901.42,
     "nanoda_stack_size_bytes": 8388608,
     "nanoda_declarations_checked": 3580,
     "leanchecker_paranoid_fresh_passed": true,
     "leanchecker_paranoid_sentinel_verified": true,
-    "leanchecker_paranoid_ms": 68298.06,
+    "leanchecker_paranoid_ms": 54131.87,
     "permitted_axioms_only": true,
     "zero_sorry_ax": true,
     "zero_native_axioms": true,
@@ -443,6 +455,28 @@
       "cases_checked": [
         "nanoda_zero_declarations",
         "nanoda_missing_sentinel"
+      ],
+      "caught": true
+    },
+    {
+      "name": "relocation_and_core_sections_or_extra_symbols_rejected",
+      "diagnostic_codes": [
+        "E_EBPF_RELOCATION_SECTION_FORBIDDEN",
+        "E_EBPF_LLVM_RELOCATIONS_PRESENT",
+        "E_EBPF_FORBIDDEN_ELF_SECTION",
+        "E_EBPF_FORBIDDEN_SYMBOL",
+        "E_EBPF_INVALID_ELF"
+      ],
+      "cases_checked": [
+        "appended_sht_rel_section",
+        "llvm_readelf_r_rejects_rel_xdp",
+        "appended_sht_rela_section",
+        "appended_btf_ext_section",
+        "appended_btf_section",
+        "appended_maps_section",
+        "extra_shn_undef_external_symbol",
+        "extra_defined_object_symbol",
+        "nonzero_e_phnum"
       ],
       "caught": true
     }
