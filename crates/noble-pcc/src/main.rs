@@ -352,7 +352,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
                 "status": "error",
                 "verified": false,
                 "error_code": "E_USAGE",
-                "error": "verify-store-world-pcc requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx>, plus --elf <LINKED.so> --witness <WITNESS.json> [--elf-symbol <SYM>] [--vaddr <ADDR>] [--callee-store <DIR_OR_JSON>] [--register-store <DIR_OR_JSON>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel] [--allow-unpinned-semantics]"
+                "error": "verify-store-world-pcc requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx>, plus --elf <LINKED.so> --witness <WITNESS.json> [--elf-symbol <SYM>] [--vaddr <ADDR>] [--callee-store <DIR_OR_JSON>] [--expected-callee-store-blake3 <HEX>] [--require-pinned-store] [--register-store <DIR_OR_JSON>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel] [--allow-unpinned-semantics]"
             })
         );
         std::process::exit(2);
@@ -445,6 +445,8 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
     );
     let olean_dir = cli_arg_val(rest, "--olean-dir").map(PathBuf::from);
     let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
+    let expected_callee_store_blake3 = cli_arg_val(rest, "--expected-callee-store-blake3");
+    let require_pinned_store = cli_has_flag(rest, "--require-pinned-store");
     let register_store = cli_arg_val(rest, "--register-store").map(PathBuf::from);
     let independent_kernel = cli_has_flag(rest, "--independent-kernel");
     let timeout_ms = cli_arg_val(rest, "--timeout-ms")
@@ -475,6 +477,8 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
         lean_bin,
         olean_dir,
         callee_store,
+        expected_callee_store_blake3,
+        require_pinned_store,
         register_store,
         independent_kernel,
         timeout_ms,
@@ -495,6 +499,10 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
                 obj.insert(
                     "registered_callee_contract_digest".to_string(),
                     serde_json::Value::String(reg.contract_digest),
+                );
+                obj.insert(
+                    "store_index_blake3".to_string(),
+                    serde_json::Value::String(reg.store_index_blake3),
                 );
             }
             println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());

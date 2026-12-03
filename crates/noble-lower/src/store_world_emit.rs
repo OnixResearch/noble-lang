@@ -1820,8 +1820,8 @@ mod tests {
     #[test]
     fn compile_and_link_two_layer_call_sw_chain_with_rel32_and_loader_view_elf() {
         use noble_ssa::nssa_store_world_ir::{
-            eval_store_world_ssa, parse_store_world_ssa_with_sw_store, StoreWorldCalleeOrigin,
-            StoreWorldCalleeRecord, StoreWorldCalleeStore,
+            eval_store_world_ssa_with_store, parse_store_world_ssa_with_sw_store,
+            StoreWorldCalleeOrigin, StoreWorldCalleeRecord, StoreWorldCalleeStore,
         };
         use std::collections::BTreeMap;
 
@@ -1842,6 +1842,7 @@ mod tests {
                 lean_resource_theorem: format!("{mod_name}_lifted_resource_sound"),
                 olean_dir: None,
                 olean_blake3: None,
+                callee_target_offsets: Vec::new(),
                 parsed_prog: Box::new(inner_parsed.clone()),
             },
             canonical_name: inner_parsed.fn_name().to_string(),
@@ -1919,8 +1920,13 @@ fn kv_batch_apply(buf.u8 %slot, buf.u8 %wire) -> i64 {{
         for (i, &b) in 15u64.to_be_bytes().iter().enumerate() {
             mem.insert(wire_addr + 8 + i as u64, b);
         }
-        let res = eval_store_world_ssa(&outer_parsed, [slot_addr, wire_addr, 0, 0], &mut mem)
-            .expect("eval 2-layer chain");
+        let res = eval_store_world_ssa_with_store(
+            &outer_parsed,
+            [slot_addr, wire_addr, 0, 0],
+            &mut mem,
+            Some(&sw_store),
+        )
+        .expect("eval 2-layer chain");
         assert_eq!(res, 130); // (100 + 15) + 15
     }
 }

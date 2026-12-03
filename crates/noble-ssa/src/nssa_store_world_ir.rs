@@ -40,6 +40,19 @@ pub const MAX_SW_NESTING_DEPTH: usize = 64;
 /// Maximum permitted recursive `call_sw` evaluation depth in the pure Rust reference evaluator.
 const MAX_SW_EVAL_CALL_DEPTH: usize = 32;
 
+/// Maximum permitted `StoreWorld` slot count (explicit representational bound: fits in `u32` and
+/// `MAX_SW_SLOTS * 8` never overflows).
+pub const MAX_SW_SLOTS: usize = 16_384;
+
+/// Maximum permitted `StoreWorld` stack frame size in bytes (1 MiB, strictly `< 2^20`).
+pub const MAX_SW_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Maximum permitted `StoreWorld` static stack bound in bytes (`< 2^20`, matching Lean `hstackBound`).
+pub const MAX_SW_STATIC_STACK_BYTES: usize = (1 << 20) - 1;
+
+/// Maximum permitted `StoreWorld` compositional call depth.
+pub const MAX_SW_CALL_DEPTH: usize = 64;
+
 /// Maximum loop iterations permitted in the pure Rust reference evaluator `eval_store_world_ssa`
 /// (prevents runaway test evaluation on adversarial 64-bit counts).
 const MAX_EVAL_FOR_ITERS: u64 = 1 << 20;
@@ -237,12 +250,12 @@ impl StoreWorldStmt {
             Self::Call { callee_idx, .. } => callees
                 .iter()
                 .find(|c| c.callee_idx == *callee_idx)
-                .map(|c| 8 + c.effective_stack_bytes())
+                .map(|c| c.effective_stack_bytes().saturating_add(8))
                 .unwrap_or(0),
             Self::CallSW { callee_idx, .. } => sw_callees
                 .iter()
                 .find(|c| c.callee_idx == *callee_idx)
-                .map(|c| 8 + c.static_stack_bytes)
+                .map(|c| c.static_stack_bytes.saturating_add(8))
                 .unwrap_or(0),
             Self::IfNz {
                 then_body,
@@ -387,8 +400,12 @@ const fn default_sw_arity() -> usize {
     4
 }
 
-/// Resolved certified mutable `StoreWorld` callee bound at a specific index in the unified
+/// Resolved certified mutable `StoreWorld` callee edge bound at a specific index in the unified
 /// `swLinkedCallees` link table (`NSSA-2C`).
+///
+/// **Single-Graph Invariant (R8 P1 #1):** Carries ONLY canonical edge identity and contract
+/// metadata — NEVER an embedded executable `parsed_prog` copy! Both `eval_store_world_ssa_with_store`
+/// and `noble-pcc` resolve child ASTs strictly from ONE immutable admitted `StoreWorldCalleeStore`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedStoreWorldCallee {
     pub callee_idx: usize,
@@ -409,7 +426,6 @@ pub struct ResolvedStoreWorldCallee {
     pub lean_contract_theorem: String,
     pub lean_frame_theorem: String,
     pub lean_resource_theorem: String,
-    pub parsed_prog: Box<StoreWorldSsaProgram>,
 }
 
 /// Unified link-table view over both built-in pure callees (`call`) and certified mutable
@@ -506,6 +522,11 @@ pub enum StoreWorldCalleeOrigin {
         olean_dir: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         olean_blake3: Option<String>,
+        /// Target offsets (`(callee_idx, target_offset)`) for every callee invoked by this
+        /// `StoreWorld` program, allowing parent consumers to reconstruct the child's exact
+        /// `LinkedCallee` table when binding child `execFn`/`peakStackFn` in Lean (R8 P0).
+        #[serde(default)]
+        callee_target_offsets: Vec<(usize, usize)>,
         parsed_prog: Box<StoreWorldSsaProgram>,
     },
 }
@@ -561,9 +582,13 @@ impl StoreWorldCalleeStore {
         Self::default()
     }
 
-    /// Compute the immutable contract-and-implementation identity key for a `StoreWorldCalleeRecord`.
+    /// Compute the immutable contract-and-implementation identity key for a `StoreWorldCalleeRecord`,
+    /// binding `(arity, ssa_blake3, raw_text_blake3, semantics_closure_blake3)` and excluding
+    /// non-semantic alpha-renamable function names (R8 P1 #2).
     pub fn record_identity_key(rec: &StoreWorldCalleeRecord) -> String {
         let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(&(rec.arity as u64).to_le_bytes());
+        buf.push(0);
         buf.extend_from_slice(rec.ssa_blake3.as_bytes());
         buf.push(0);
         buf.extend_from_slice(rec.raw_text_blake3.as_bytes());
@@ -571,6 +596,119 @@ impl StoreWorldCalleeStore {
         buf.extend_from_slice(rec.semantics_closure_blake3.as_bytes());
         buf.push(0);
         blake3_domain(STORE_WORLD_RECORD_IDENTITY_DOMAIN, &buf)
+    }
+
+    /// Compare two `StoreWorldCalleeRecord`s for semantic equivalence (ignoring only non-semantic
+    /// alpha-renamable `canonical_name` / `parsed_prog.fn_name`, while checking EVERY semantic,
+    /// contract, machine-byte, and `.olean` binding field exhaustively with ZERO `..` wildcards!).
+    pub fn records_semantically_equivalent(
+        a: &StoreWorldCalleeRecord,
+        b: &StoreWorldCalleeRecord,
+    ) -> bool {
+        let StoreWorldCalleeRecord {
+            origin: a_origin,
+            canonical_name: _,
+            depth: a_depth,
+            arity: a_arity,
+            frame_bytes: a_frame_bytes,
+            static_stack_bytes: a_static_stack_bytes,
+            isa_required: a_isa_required,
+            ssa_blake3: a_ssa_blake3,
+            raw_text_blake3: a_raw_text_blake3,
+            text_blake3: a_text_blake3,
+            text_bytes: a_text_bytes,
+            text_hex: a_text_hex,
+            entry_pre: a_entry_pre,
+            independent_kernel_verified: a_ind,
+            trust_model: a_trust,
+            semantics_closure_blake3: a_sem,
+            dependency_sw_hashes: a_deps,
+        } = a;
+        let StoreWorldCalleeRecord {
+            origin: b_origin,
+            canonical_name: _,
+            depth: b_depth,
+            arity: b_arity,
+            frame_bytes: b_frame_bytes,
+            static_stack_bytes: b_static_stack_bytes,
+            isa_required: b_isa_required,
+            ssa_blake3: b_ssa_blake3,
+            raw_text_blake3: b_raw_text_blake3,
+            text_blake3: b_text_blake3,
+            text_bytes: b_text_bytes,
+            text_hex: b_text_hex,
+            entry_pre: b_entry_pre,
+            independent_kernel_verified: b_ind,
+            trust_model: b_trust,
+            semantics_closure_blake3: b_sem,
+            dependency_sw_hashes: b_deps,
+        } = b;
+        if a_depth != b_depth
+            || a_arity != b_arity
+            || a_frame_bytes != b_frame_bytes
+            || a_static_stack_bytes != b_static_stack_bytes
+            || a_isa_required != b_isa_required
+            || a_ssa_blake3 != b_ssa_blake3
+            || a_raw_text_blake3 != b_raw_text_blake3
+            || a_text_blake3 != b_text_blake3
+            || a_text_bytes != b_text_bytes
+            || a_text_hex != b_text_hex
+            || a_entry_pre != b_entry_pre
+            || a_ind != b_ind
+            || a_trust != b_trust
+            || a_sem != b_sem
+            || a_deps != b_deps
+        {
+            return false;
+        }
+        match (a_origin, b_origin) {
+            (
+                StoreWorldCalleeOrigin::CertifiedStoreWorld {
+                    depth: ad,
+                    lean_module: am,
+                    lean_callee_fn: af,
+                    lean_contract_theorem: ac,
+                    lean_frame_theorem: afr,
+                    lean_resource_theorem: ar,
+                    olean_dir: aod,
+                    olean_blake3: aob,
+                    callee_target_offsets: aoff,
+                    parsed_prog: ap,
+                },
+                StoreWorldCalleeOrigin::CertifiedStoreWorld {
+                    depth: bd,
+                    lean_module: bm,
+                    lean_callee_fn: bf,
+                    lean_contract_theorem: bc,
+                    lean_frame_theorem: bfr,
+                    lean_resource_theorem: br,
+                    olean_dir: bod,
+                    olean_blake3: bob,
+                    callee_target_offsets: boff,
+                    parsed_prog: bp,
+                },
+            ) => {
+                ad == bd
+                    && am == bm
+                    && af == bf
+                    && ac == bc
+                    && afr == bfr
+                    && ar == br
+                    && aod == bod
+                    && aob == bob
+                    && aoff == boff
+                    && ap.arity == bp.arity
+                    && ap.num_slots == bp.num_slots
+                    && ap.frame_bytes == bp.frame_bytes
+                    && ap.body == bp.body
+                    && ap.ret_slot == bp.ret_slot
+                    && ap.entry_pre == bp.entry_pre
+                    && ap.callees == bp.callees
+                    && ap.sw_callees == bp.sw_callees
+                    && ap.ssa_blake3 == bp.ssa_blake3
+            }
+            _ => false,
+        }
     }
 
     /// Resolve a `--callee-store` / `--register-store` CLI path (either a directory or a `.json`
@@ -630,18 +768,26 @@ impl StoreWorldCalleeStore {
                 format!("StoreWorld callee `{canonical_name}` arity {arity} outside 1..=4"),
             ));
         }
-        if !frame_bytes.is_multiple_of(16) || *frame_bytes < 32 {
+        if !frame_bytes.is_multiple_of(16) || *frame_bytes < 32 || *frame_bytes > MAX_SW_FRAME_BYTES
+        {
             return Err(CallError::new(
                 "E_SW_STORE_INVALID",
                 format!("StoreWorld callee `{canonical_name}` has invalid frame_bytes {frame_bytes}"),
             ));
         }
-        if *static_stack_bytes < 8 + *frame_bytes {
+        let min_static_stack = frame_bytes.checked_add(8).ok_or_else(|| {
+            CallError::new(
+                "E_SW_STORE_INVALID",
+                format!("StoreWorld callee `{canonical_name}` frame_bytes overflow"),
+            )
+        })?;
+        if *static_stack_bytes < min_static_stack
+            || *static_stack_bytes > MAX_SW_STATIC_STACK_BYTES
+        {
             return Err(CallError::new(
                 "E_SW_STORE_INVALID",
                 format!(
-                    "StoreWorld callee `{canonical_name}` static_stack_bytes ({static_stack_bytes}) < 8 + frame_bytes ({})",
-                    8 + *frame_bytes
+                    "StoreWorld callee `{canonical_name}` static_stack_bytes ({static_stack_bytes}) outside [{min_static_stack}, {MAX_SW_STATIC_STACK_BYTES}]"
                 ),
             ));
         }
@@ -698,13 +844,14 @@ impl StoreWorldCalleeStore {
                 lean_resource_theorem,
                 olean_dir,
                 olean_blake3,
+                callee_target_offsets,
                 parsed_prog,
             } => {
-                if *depth == 0 || *origin_depth != *depth {
+                if *depth == 0 || *depth > MAX_SW_CALL_DEPTH || *origin_depth != *depth {
                     return Err(CallError::new(
                         "E_SW_STORE_INVALID",
                         format!(
-                            "StoreWorld callee `{canonical_name}` depth mismatch (record={depth}, origin={origin_depth})"
+                            "StoreWorld callee `{canonical_name}` depth mismatch or out of bounds (record={depth}, origin={origin_depth})"
                         ),
                     ));
                 }
@@ -721,7 +868,8 @@ impl StoreWorldCalleeStore {
                         ),
                     ));
                 }
-                let recomputed_ssa = compute_store_world_ssa_blake3(
+                let recomputed_ssa = try_compute_store_world_ssa_blake3(
+                    parsed_prog.arity(),
                     parsed_prog.num_slots(),
                     parsed_prog.frame_bytes(),
                     parsed_prog.ret_slot(),
@@ -729,7 +877,7 @@ impl StoreWorldCalleeStore {
                     parsed_prog.entry_pre(),
                     parsed_prog.callees(),
                     parsed_prog.sw_callees(),
-                );
+                )?;
                 if parsed_prog.ssa_blake3() != *ssa_blake3 || recomputed_ssa != *ssa_blake3 {
                     return Err(CallError::new(
                         "E_SW_STORE_HASH_MISMATCH",
@@ -784,6 +932,17 @@ impl StoreWorldCalleeStore {
                         ),
                     ));
                 }
+                let total_callees = parsed_prog.callees().len() + parsed_prog.sw_callees().len();
+                if !callee_target_offsets.is_empty() && callee_target_offsets.len() != total_callees
+                {
+                    return Err(CallError::new(
+                        "E_SW_STORE_INVALID",
+                        format!(
+                            "StoreWorld callee `{canonical_name}` callee_target_offsets len ({}) != total callees ({total_callees})",
+                            callee_target_offsets.len()
+                        ),
+                    ));
+                }
                 let _ = (
                     olean_dir,
                     olean_blake3,
@@ -801,7 +960,7 @@ impl StoreWorldCalleeStore {
         let id_key = Self::record_identity_key(&record);
         if let Some(&idx) = self.by_identity.get(&id_key) {
             let existing = &self.records[idx];
-            if existing == &record {
+            if Self::records_semantically_equivalent(existing, &record) {
                 return Ok(());
             }
             return Err(CallError::new(
@@ -819,7 +978,8 @@ impl StoreWorldCalleeStore {
     }
 
     /// Verify recursively that every child `StoreWorld` callee referenced by every record in this
-    /// store is itself admitted in the store with matching `(ssa_blake3, raw_text_blake3, entry_pre)`.
+    /// store is itself admitted in the store with matching `(ssa_blake3, raw_text_blake3, arity,
+    /// entry_pre, frame_bytes, static_stack_bytes, depth, isa_required)` (single-graph invariant).
     pub fn verify_recursive_dependencies(&self) -> Result<(), CallError> {
         for rec in &self.records {
             let StoreWorldCalleeOrigin::CertifiedStoreWorld { parsed_prog, .. } = &rec.origin else {
@@ -829,7 +989,12 @@ impl StoreWorldCalleeStore {
                 let matched = self.records.iter().any(|cand| {
                     cand.ssa_blake3 == child.ssa_blake3
                         && cand.raw_text_blake3 == child.raw_text_blake3
+                        && cand.arity == child.arity
                         && cand.entry_pre == child.entry_pre
+                        && cand.frame_bytes == child.frame_bytes
+                        && cand.static_stack_bytes == child.static_stack_bytes
+                        && cand.depth == child.depth
+                        && cand.isa_required == child.isa_required
                 });
                 if !matched {
                     return Err(CallError::new(
@@ -848,10 +1013,10 @@ impl StoreWorldCalleeStore {
         Ok(())
     }
 
-    /// Load a `StoreWorldCalleeStore` from disk (`--callee-store <dir_or_json>`), rejecting
-    /// symlinks, invalid schemas, disk-smuggled `Builtin` origins (`E_SW_STORE_BUILTIN_FORBIDDEN`),
-    /// tampered hashes, unvalidated ASTs, and dangling child callee dependencies fail-closed.
-    pub fn load_from_path(path: &Path) -> Result<Self, CallError> {
+    /// Load a `StoreWorldCalleeStore` from disk and return BOTH the validated store and the exact
+    /// canonical BLAKE3 digest of the raw on-disk index JSON bytes (zero TOCTOU for R8 P0
+    /// `--expected-callee-store-blake3` pinning).
+    pub fn load_from_path_with_blake3(path: &Path) -> Result<(Self, String), CallError> {
         let (store_json, _) = Self::resolve_store_paths(path);
         let meta = std::fs::symlink_metadata(&store_json).map_err(|e| {
             CallError::new(
@@ -874,6 +1039,7 @@ impl StoreWorldCalleeStore {
                 format!("failed reading StoreWorld callee store {}: {e}", store_json.display()),
             )
         })?;
+        let index_blake3 = blake3::hash(raw.as_bytes()).to_hex().to_string();
         let file: StoreWorldCalleeStoreFile = serde_json::from_str(&raw).map_err(|e| {
             CallError::new(
                 "E_SW_STORE_INVALID",
@@ -904,7 +1070,14 @@ impl StoreWorldCalleeStore {
             store.register_record(rec)?;
         }
         store.verify_recursive_dependencies()?;
-        Ok(store)
+        Ok((store, index_blake3))
+    }
+
+    /// Load a `StoreWorldCalleeStore` from disk (`--callee-store <dir_or_json>`), rejecting
+    /// symlinks, invalid schemas, disk-smuggled `Builtin` origins (`E_SW_STORE_BUILTIN_FORBIDDEN`),
+    /// tampered hashes, unvalidated ASTs, and dangling child callee dependencies fail-closed.
+    pub fn load_from_path(path: &Path) -> Result<Self, CallError> {
+        Self::load_from_path_with_blake3(path).map(|(store, _)| store)
     }
 
     /// Load a `StoreWorldCalleeStore` if the store file exists on disk, or return an empty store.
@@ -917,8 +1090,9 @@ impl StoreWorldCalleeStore {
         }
     }
 
-    /// Atomically persist all certified `StoreWorld` callee records to disk via temp file + rename.
-    pub fn save_to_path(&self, path: &Path) -> Result<(), CallError> {
+    /// Atomically persist all certified `StoreWorld` callee records to disk via temp file + rename
+    /// and return the exact BLAKE3 digest of the published store index file.
+    pub fn save_to_path_with_blake3(&self, path: &Path) -> Result<String, CallError> {
         let (store_json, root_dir) = Self::resolve_store_paths(path);
         for rec in &self.records {
             Self::verify_record_integrity(rec)?;
@@ -938,11 +1112,13 @@ impl StoreWorldCalleeStore {
         };
         let json = serde_json::to_string_pretty(&file)
             .map_err(|e| CallError::new("E_SW_STORE_IO", e.to_string()))?;
+        let payload = format!("{json}\n");
+        let index_blake3 = blake3::hash(payload.as_bytes()).to_hex().to_string();
         let tmp_path = root_dir.join(format!(
             ".{STORE_WORLD_CALLEE_STORE_FILENAME}.tmp.{}",
             std::process::id()
         ));
-        std::fs::write(&tmp_path, format!("{json}\n")).map_err(|e| {
+        std::fs::write(&tmp_path, payload.as_bytes()).map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
             CallError::new(
                 "E_SW_STORE_IO",
@@ -956,7 +1132,12 @@ impl StoreWorldCalleeStore {
                 format!("failed publishing StoreWorld store {}: {e}", store_json.display()),
             )
         })?;
-        Ok(())
+        Ok(index_blake3)
+    }
+
+    /// Atomically persist all certified `StoreWorld` callee records to disk via temp file + rename.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), CallError> {
+        self.save_to_path_with_blake3(path).map(|_| ())
     }
 
     pub fn all(&self) -> &[StoreWorldCalleeRecord] {
@@ -1267,16 +1448,58 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
                 format!("StoreWorldSsaProgram arity {arity} outside 1..=4"),
             ));
         }
-        if num_slots < 4 || ret_slot >= num_slots {
+        if !(4..=MAX_SW_SLOTS).contains(&num_slots) || ret_slot >= num_slots {
             return Err(CallError::new(
                 "E_SW_PARSE",
                 format!("invalid slot layout num_slots={num_slots}, ret_slot={ret_slot}"),
             ));
         }
-        if !frame_bytes.is_multiple_of(16) || frame_bytes < num_slots * 8 {
+        let min_frame_bytes = num_slots.checked_mul(8).ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("num_slots={num_slots} overflows byte frame calculation"),
+            )
+        })?;
+        if !frame_bytes.is_multiple_of(16)
+            || frame_bytes < min_frame_bytes
+            || frame_bytes > MAX_SW_FRAME_BYTES
+        {
             return Err(CallError::new(
                 "E_SW_PARSE",
                 format!("invalid frame_bytes={frame_bytes} for num_slots={num_slots}"),
+            ));
+        }
+        for t in &entry_pre.writable_tables {
+            let _ = t.stride_shift()?;
+        }
+        for c in &sw_callees {
+            if c.depth == 0 || c.depth >= MAX_SW_CALL_DEPTH {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("StoreWorld callee `{}` depth {} out of bounds", c.canonical_name, c.depth),
+                ));
+            }
+            if c.static_stack_bytes > MAX_SW_STATIC_STACK_BYTES {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!(
+                        "StoreWorld callee `{}` static_stack_bytes {} exceeds cap",
+                        c.canonical_name, c.static_stack_bytes
+                    ),
+                ));
+            }
+        }
+        let callee_call_stack = body.max_callee_call_stack_with_sw(&callees, &sw_callees);
+        let static_stack = frame_bytes
+            .checked_add(8)
+            .and_then(|v| v.checked_add(callee_call_stack))
+            .ok_or_else(|| {
+                CallError::new("E_SW_PARSE", "StoreWorld static_stack_bound_bytes overflow")
+            })?;
+        if static_stack > MAX_SW_STATIC_STACK_BYTES {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("StoreWorld static_stack_bound_bytes ({static_stack}) exceeds cap {MAX_SW_STATIC_STACK_BYTES}"),
             ));
         }
         let mut defined: BTreeSet<usize> = (0..arity).collect();
@@ -1287,7 +1510,8 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
                 format!("return slot {ret_slot} is not definitely assigned"),
             ));
         }
-        let recomputed = compute_store_world_ssa_blake3(
+        let recomputed = try_compute_store_world_ssa_blake3(
+            arity,
             num_slots,
             frame_bytes,
             ret_slot,
@@ -1295,7 +1519,7 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
             &entry_pre,
             &callees,
             &sw_callees,
-        );
+        )?;
         if recomputed != ssa_blake3 {
             return Err(CallError::new(
                 "E_SW_STORE_HASH_MISMATCH",
@@ -1384,15 +1608,22 @@ impl StoreWorldSsaProgram {
 
     /// Exact statically computed stack bound (bytes), mirroring `X86_64StoreWorldSem.swStaticStackBound`.
     pub fn static_stack_bound_bytes(&self) -> usize {
-        8 + self.frame_bytes
-            + self
-                .body
-                .max_callee_call_stack_with_sw(&self.callees, &self.sw_callees)
+        self.frame_bytes
+            .saturating_add(8)
+            .saturating_add(
+                self.body
+                    .max_callee_call_stack_with_sw(&self.callees, &self.sw_callees),
+            )
     }
 
     /// Compositional depth (`1` for leaf StoreWorld calling only built-ins/none; `1 + max(callee.depth)`).
     pub fn depth(&self) -> usize {
-        1 + self.sw_callees.iter().map(|c| c.depth).max().unwrap_or(0)
+        self.sw_callees
+            .iter()
+            .map(|c| c.depth)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
     }
 
     /// Transitive hardware ISA requirement derived across all built-in and StoreWorld callees.
@@ -1430,25 +1661,36 @@ impl StoreWorldSsaProgram {
 // Alpha-Normalized BLAKE3 Identity (`noble-pcc-store-world-ssa/v1`)
 // ============================================================================
 
-fn encode_sw_stmt_canonical(stmt: &StoreWorldStmt, out: &mut Vec<u8>) {
+fn push_checked_u32(val: usize, label: &str, out: &mut Vec<u8>) -> Result<(), CallError> {
+    let narrow = u32::try_from(val).map_err(|_| {
+        CallError::new(
+            "E_SW_PARSE",
+            format!("StoreWorld canonical encoding {label}={val} exceeds u32::MAX"),
+        )
+    })?;
+    out.extend_from_slice(&narrow.to_le_bytes());
+    Ok(())
+}
+
+fn encode_sw_stmt_canonical(stmt: &StoreWorldStmt, out: &mut Vec<u8>) -> Result<(), CallError> {
     match stmt {
         StoreWorldStmt::Nop => out.push(0),
         StoreWorldStmt::SetConst { dst, imm } => {
             out.push(1);
-            out.extend_from_slice(&(*dst as u32).to_le_bytes());
+            push_checked_u32(*dst, "dst", out)?;
             out.extend_from_slice(&imm.to_le_bytes());
         }
         StoreWorldStmt::Copy { dst, src } => {
             out.push(2);
-            out.extend_from_slice(&(*dst as u32).to_le_bytes());
-            out.extend_from_slice(&(*src as u32).to_le_bytes());
+            push_checked_u32(*dst, "dst", out)?;
+            push_checked_u32(*src, "src", out)?;
         }
         StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
             out.push(3);
             out.push(op.canonical_tag());
-            out.extend_from_slice(&(*dst as u32).to_le_bytes());
-            out.extend_from_slice(&(*lhs as u32).to_le_bytes());
-            out.extend_from_slice(&(*rhs as u32).to_le_bytes());
+            push_checked_u32(*dst, "dst", out)?;
+            push_checked_u32(*lhs, "lhs", out)?;
+            push_checked_u32(*rhs, "rhs", out)?;
         }
         StoreWorldStmt::Load {
             rc,
@@ -1460,9 +1702,9 @@ fn encode_sw_stmt_canonical(stmt: &StoreWorldStmt, out: &mut Vec<u8>) {
             out.push(4);
             out.push(rc.canonical_tag());
             out.push(width.canonical_tag());
-            out.extend_from_slice(&(*dst as u32).to_le_bytes());
-            out.extend_from_slice(&(*base as u32).to_le_bytes());
-            out.extend_from_slice(&(*idx as u32).to_le_bytes());
+            push_checked_u32(*dst, "dst", out)?;
+            push_checked_u32(*base, "base", out)?;
+            push_checked_u32(*idx, "idx", out)?;
         }
         StoreWorldStmt::LoadBE {
             rc,
@@ -1474,9 +1716,9 @@ fn encode_sw_stmt_canonical(stmt: &StoreWorldStmt, out: &mut Vec<u8>) {
             out.push(5);
             out.push(rc.canonical_tag());
             out.push(width.canonical_tag());
-            out.extend_from_slice(&(*dst as u32).to_le_bytes());
-            out.extend_from_slice(&(*base as u32).to_le_bytes());
-            out.extend_from_slice(&(*idx as u32).to_le_bytes());
+            push_checked_u32(*dst, "dst", out)?;
+            push_checked_u32(*base, "base", out)?;
+            push_checked_u32(*idx, "idx", out)?;
         }
         StoreWorldStmt::Store {
             rc,
@@ -1488,9 +1730,9 @@ fn encode_sw_stmt_canonical(stmt: &StoreWorldStmt, out: &mut Vec<u8>) {
             out.push(6);
             out.push(rc.canonical_tag());
             out.push(width.canonical_tag());
-            out.extend_from_slice(&(*base as u32).to_le_bytes());
-            out.extend_from_slice(&(*idx as u32).to_le_bytes());
-            out.extend_from_slice(&(*val as u32).to_le_bytes());
+            push_checked_u32(*base, "base", out)?;
+            push_checked_u32(*idx, "idx", out)?;
+            push_checked_u32(*val, "val", out)?;
         }
         StoreWorldStmt::StoreBE {
             rc,
@@ -1502,9 +1744,9 @@ fn encode_sw_stmt_canonical(stmt: &StoreWorldStmt, out: &mut Vec<u8>) {
             out.push(7);
             out.push(rc.canonical_tag());
             out.push(width.canonical_tag());
-            out.extend_from_slice(&(*base as u32).to_le_bytes());
-            out.extend_from_slice(&(*idx as u32).to_le_bytes());
-            out.extend_from_slice(&(*val as u32).to_le_bytes());
+            push_checked_u32(*base, "base", out)?;
+            push_checked_u32(*idx, "idx", out)?;
+            push_checked_u32(*val, "val", out)?;
         }
         StoreWorldStmt::Call {
             dst,
@@ -1513,13 +1755,13 @@ fn encode_sw_stmt_canonical(stmt: &StoreWorldStmt, out: &mut Vec<u8>) {
             args,
         } => {
             out.push(8);
-            out.extend_from_slice(&(*dst as u32).to_le_bytes());
-            out.extend_from_slice(&(*callee_idx as u32).to_le_bytes());
+            push_checked_u32(*dst, "dst", out)?;
+            push_checked_u32(*callee_idx, "callee_idx", out)?;
             out.extend_from_slice(callee_hash.as_bytes());
             out.push(0);
-            out.extend_from_slice(&(args.len() as u32).to_le_bytes());
+            push_checked_u32(args.len(), "args.len", out)?;
             for &a in args {
-                out.extend_from_slice(&(a as u32).to_le_bytes());
+                push_checked_u32(a, "arg", out)?;
             }
         }
         StoreWorldStmt::CallSW {
@@ -1529,13 +1771,13 @@ fn encode_sw_stmt_canonical(stmt: &StoreWorldStmt, out: &mut Vec<u8>) {
             args,
         } => {
             out.push(12);
-            out.extend_from_slice(&(*dst as u32).to_le_bytes());
-            out.extend_from_slice(&(*callee_idx as u32).to_le_bytes());
+            push_checked_u32(*dst, "dst", out)?;
+            push_checked_u32(*callee_idx, "callee_idx", out)?;
             out.extend_from_slice(callee_hash.as_bytes());
             out.push(0);
-            out.extend_from_slice(&(args.len() as u32).to_le_bytes());
+            push_checked_u32(args.len(), "args.len", out)?;
             for &a in args {
-                out.extend_from_slice(&(a as u32).to_le_bytes());
+                push_checked_u32(a, "arg", out)?;
             }
         }
         StoreWorldStmt::IfNz {
@@ -1544,9 +1786,9 @@ fn encode_sw_stmt_canonical(stmt: &StoreWorldStmt, out: &mut Vec<u8>) {
             else_body,
         } => {
             out.push(9);
-            out.extend_from_slice(&(*cond as u32).to_le_bytes());
-            encode_sw_stmt_canonical(then_body, out);
-            encode_sw_stmt_canonical(else_body, out);
+            push_checked_u32(*cond, "cond", out)?;
+            encode_sw_stmt_canonical(then_body, out)?;
+            encode_sw_stmt_canonical(else_body, out)?;
         }
         StoreWorldStmt::ForLoop {
             count_slot,
@@ -1554,22 +1796,27 @@ fn encode_sw_stmt_canonical(stmt: &StoreWorldStmt, out: &mut Vec<u8>) {
             body,
         } => {
             out.push(10);
-            out.extend_from_slice(&(*count_slot as u32).to_le_bytes());
-            out.extend_from_slice(&(*iter_slot as u32).to_le_bytes());
-            encode_sw_stmt_canonical(body, out);
+            push_checked_u32(*count_slot, "count_slot", out)?;
+            push_checked_u32(*iter_slot, "iter_slot", out)?;
+            encode_sw_stmt_canonical(body, out)?;
         }
         StoreWorldStmt::Pair(a, b) => {
             out.push(11);
-            encode_sw_stmt_canonical(a, out);
-            encode_sw_stmt_canonical(b, out);
+            encode_sw_stmt_canonical(a, out)?;
+            encode_sw_stmt_canonical(b, out)?;
         }
     }
+    Ok(())
 }
 
-/// Compute canonical alpha-normalized BLAKE3 (`noble-pcc-store-world-ssa/v1`) over slot-indexed
-/// AST + `entry_pre` + resolved built-in & StoreWorld callee hashes (100% invariant to var/fn
-/// renaming & comments).
-pub fn compute_store_world_ssa_blake3(
+/// Checked canonical alpha-normalized BLAKE3 (`noble-pcc-store-world-ssa/v1`) over
+/// `(arity, num_slots, frame_bytes, ret_slot, entry_pre, callees, sw_callees, body)`.
+///
+/// Includes `arity` (R8 P1 #2) and uses `u32::try_from` for every `usize` encoding (R8 P2) so
+/// malformed JSON can NEVER truncate or panic! 100% invariant to var/fn renaming & comments.
+#[allow(clippy::too_many_arguments)]
+pub fn try_compute_store_world_ssa_blake3(
+    arity: usize,
     num_slots: usize,
     frame_bytes: usize,
     ret_slot: usize,
@@ -1577,44 +1824,45 @@ pub fn compute_store_world_ssa_blake3(
     entry_pre: &StoreWorldEntryPre,
     callees: &[ResolvedCallee],
     sw_callees: &[ResolvedStoreWorldCallee],
-) -> String {
+) -> Result<String, CallError> {
     let mut buf = Vec::with_capacity(512);
-    buf.extend_from_slice(&(num_slots as u32).to_le_bytes());
-    buf.extend_from_slice(&(frame_bytes as u32).to_le_bytes());
-    buf.extend_from_slice(&(ret_slot as u32).to_le_bytes());
+    push_checked_u32(arity, "arity", &mut buf)?;
+    push_checked_u32(num_slots, "num_slots", &mut buf)?;
+    push_checked_u32(frame_bytes, "frame_bytes", &mut buf)?;
+    push_checked_u32(ret_slot, "ret_slot", &mut buf)?;
 
     buf.push(u8::from(entry_pre.has_world_token));
-    buf.extend_from_slice(&(entry_pre.readable_const.len() as u32).to_le_bytes());
+    push_checked_u32(entry_pre.readable_const.len(), "readable_const.len", &mut buf)?;
     for &(a, n) in &entry_pre.readable_const {
-        buf.extend_from_slice(&(a as u32).to_le_bytes());
+        push_checked_u32(a, "readable_const.arg", &mut buf)?;
         buf.extend_from_slice(&n.to_le_bytes());
     }
-    buf.extend_from_slice(&(entry_pre.writable_const.len() as u32).to_le_bytes());
+    push_checked_u32(entry_pre.writable_const.len(), "writable_const.len", &mut buf)?;
     for &(a, n) in &entry_pre.writable_const {
-        buf.extend_from_slice(&(a as u32).to_le_bytes());
+        push_checked_u32(a, "writable_const.arg", &mut buf)?;
         buf.extend_from_slice(&n.to_le_bytes());
     }
-    buf.extend_from_slice(&(entry_pre.readable_slices.len() as u32).to_le_bytes());
+    push_checked_u32(entry_pre.readable_slices.len(), "readable_slices.len", &mut buf)?;
     for &(p, l, m) in &entry_pre.readable_slices {
-        buf.extend_from_slice(&(p as u32).to_le_bytes());
-        buf.extend_from_slice(&(l as u32).to_le_bytes());
+        push_checked_u32(p, "readable_slices.ptr", &mut buf)?;
+        push_checked_u32(l, "readable_slices.len_arg", &mut buf)?;
         buf.extend_from_slice(&m.to_le_bytes());
     }
-    buf.extend_from_slice(&(entry_pre.writable_tables.len() as u32).to_le_bytes());
+    push_checked_u32(entry_pre.writable_tables.len(), "writable_tables.len", &mut buf)?;
     for t in &entry_pre.writable_tables {
-        buf.extend_from_slice(&(t.ptr_arg as u32).to_le_bytes());
-        buf.extend_from_slice(&(t.cap_arg as u32).to_le_bytes());
+        push_checked_u32(t.ptr_arg, "writable_tables.ptr_arg", &mut buf)?;
+        push_checked_u32(t.cap_arg, "writable_tables.cap_arg", &mut buf)?;
         buf.extend_from_slice(&t.elem_stride.to_le_bytes());
         buf.extend_from_slice(&t.max_cap.to_le_bytes());
     }
-    buf.extend_from_slice(&(entry_pre.arg_bounds.len() as u32).to_le_bytes());
+    push_checked_u32(entry_pre.arg_bounds.len(), "arg_bounds.len", &mut buf)?;
     for &(a, lo, hi) in &entry_pre.arg_bounds {
-        buf.extend_from_slice(&(a as u32).to_le_bytes());
+        push_checked_u32(a, "arg_bounds.arg", &mut buf)?;
         buf.extend_from_slice(&lo.to_le_bytes());
         buf.extend_from_slice(&hi.to_le_bytes());
     }
 
-    buf.extend_from_slice(&(callees.len() as u32).to_le_bytes());
+    push_checked_u32(callees.len(), "callees.len", &mut buf)?;
     for c in callees {
         buf.extend_from_slice(c.ssa_blake3.as_bytes());
         buf.push(0);
@@ -1624,9 +1872,9 @@ pub fn compute_store_world_ssa_blake3(
 
     if !sw_callees.is_empty() {
         buf.push(0xFE);
-        buf.extend_from_slice(&(sw_callees.len() as u32).to_le_bytes());
+        push_checked_u32(sw_callees.len(), "sw_callees.len", &mut buf)?;
         for c in sw_callees {
-            buf.extend_from_slice(&(c.callee_idx as u32).to_le_bytes());
+            push_checked_u32(c.callee_idx, "sw_callees.callee_idx", &mut buf)?;
             buf.extend_from_slice(c.ssa_blake3.as_bytes());
             buf.push(0);
             buf.extend_from_slice(c.raw_text_blake3.as_bytes());
@@ -1634,8 +1882,34 @@ pub fn compute_store_world_ssa_blake3(
         }
     }
 
-    encode_sw_stmt_canonical(body, &mut buf);
-    blake3_domain(STORE_WORLD_SSA_DOMAIN, &buf)
+    encode_sw_stmt_canonical(body, &mut buf)?;
+    Ok(blake3_domain(STORE_WORLD_SSA_DOMAIN, &buf))
+}
+
+/// Compute canonical alpha-normalized BLAKE3 (`noble-pcc-store-world-ssa/v1`) over slot-indexed
+/// AST + `arity` + `entry_pre` + resolved built-in & StoreWorld callee hashes (100% invariant to
+/// var/fn renaming & comments).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_store_world_ssa_blake3(
+    arity: usize,
+    num_slots: usize,
+    frame_bytes: usize,
+    ret_slot: usize,
+    body: &StoreWorldStmt,
+    entry_pre: &StoreWorldEntryPre,
+    callees: &[ResolvedCallee],
+    sw_callees: &[ResolvedStoreWorldCallee],
+) -> Result<String, CallError> {
+    try_compute_store_world_ssa_blake3(
+        arity,
+        num_slots,
+        frame_bytes,
+        ret_slot,
+        body,
+        entry_pre,
+        callees,
+        sw_callees,
+    )
 }
 
 // ============================================================================
@@ -1749,7 +2023,8 @@ fn resolved_sw_callee_from_record(
         lean_resource_theorem,
         olean_dir: _,
         olean_blake3: _,
-        parsed_prog,
+        callee_target_offsets: _,
+        parsed_prog: _,
     } = &rec.origin
     else {
         return Err(CallError::new(
@@ -1778,7 +2053,6 @@ fn resolved_sw_callee_from_record(
         lean_contract_theorem: lean_contract_theorem.clone(),
         lean_frame_theorem: lean_frame_theorem.clone(),
         lean_resource_theorem: lean_resource_theorem.clone(),
-        parsed_prog: parsed_prog.clone(),
     })
 }
 
@@ -2210,9 +2484,19 @@ impl<'a> SwParser<'a> {
         })?;
 
         let num_slots = self.next_slot.max(4);
-        let frame_bytes = (num_slots * 8).div_ceil(16) * 16;
+        if num_slots > MAX_SW_SLOTS {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("function uses {num_slots} slots (exceeds cap {MAX_SW_SLOTS})"),
+            ));
+        }
+        let frame_bytes = num_slots
+            .checked_mul(8)
+            .map(|b| b.div_ceil(16) * 16)
+            .ok_or_else(|| CallError::new("E_SW_PARSE", "frame_bytes overflow"))?;
         let body = seq_sw_stmts(stmts);
-        let ssa_blake3 = compute_store_world_ssa_blake3(
+        let ssa_blake3 = try_compute_store_world_ssa_blake3(
+            arity,
             num_slots,
             frame_bytes,
             ret_slot,
@@ -2220,7 +2504,7 @@ impl<'a> SwParser<'a> {
             &entry_pre,
             &self.callees,
             &self.sw_callees,
-        );
+        )?;
 
         Ok(StoreWorldSsaProgram {
             fn_name,
@@ -3007,6 +3291,7 @@ fn eval_sw_stmt(
     stmt: &StoreWorldStmt,
     callees: &[ResolvedCallee],
     sw_callees: &[ResolvedStoreWorldCallee],
+    sw_store: Option<&StoreWorldCalleeStore>,
     slots: &mut [u64],
     mem: &mut BTreeMap<u64, u8>,
     call_depth: usize,
@@ -3109,14 +3394,47 @@ fn eval_sw_stmt(
                         format!("StoreWorld callee index {callee_idx} out of bounds"),
                     )
                 })?;
+            let store = sw_store.ok_or_else(|| {
+                CallError::new(
+                    "E_SW_STORE_MISSING_DEPENDENCY",
+                    format!(
+                        "eval_store_world_ssa_with_store requires StoreWorldCalleeStore to resolve call_sw callee `{}` (ssa={}, raw={})",
+                        sw_callee.canonical_name, sw_callee.ssa_blake3, sw_callee.raw_text_blake3
+                    ),
+                )
+            })?;
+            let rec = store
+                .find_by_ssa_and_raw_hash(&sw_callee.ssa_blake3, &sw_callee.raw_text_blake3)
+                .ok_or_else(|| {
+                    CallError::new(
+                        "E_SW_STORE_MISSING_DEPENDENCY",
+                        format!(
+                            "StoreWorld callee `{}` (ssa={}, raw={}) not found in StoreWorldCalleeStore",
+                            sw_callee.canonical_name,
+                            sw_callee.ssa_blake3,
+                            sw_callee.raw_text_blake3
+                        ),
+                    )
+                })?;
+            let StoreWorldCalleeOrigin::CertifiedStoreWorld { parsed_prog, .. } = &rec.origin
+            else {
+                return Err(CallError::new(
+                    "E_SW_STORE_BUILTIN_FORBIDDEN",
+                    format!(
+                        "StoreWorld callee `{}` has forbidden non-CertifiedStoreWorld origin",
+                        rec.canonical_name
+                    ),
+                ));
+            };
             let mut call_args = [0u64; 4];
             for (i, &s) in args.iter().take(4).enumerate() {
                 call_args[i] = slots[s];
             }
             slots[*dst] = eval_store_world_ssa_depth(
-                &sw_callee.parsed_prog,
+                parsed_prog,
                 call_args,
                 mem,
+                Some(store),
                 call_depth + 1,
             )?;
             Ok(())
@@ -3127,9 +3445,25 @@ fn eval_sw_stmt(
             else_body,
         } => {
             if slots[*cond] != 0 {
-                eval_sw_stmt(then_body, callees, sw_callees, slots, mem, call_depth)
+                eval_sw_stmt(
+                    then_body,
+                    callees,
+                    sw_callees,
+                    sw_store,
+                    slots,
+                    mem,
+                    call_depth,
+                )
             } else {
-                eval_sw_stmt(else_body, callees, sw_callees, slots, mem, call_depth)
+                eval_sw_stmt(
+                    else_body,
+                    callees,
+                    sw_callees,
+                    sw_store,
+                    slots,
+                    mem,
+                    call_depth,
+                )
             }
         }
         StoreWorldStmt::ForLoop {
@@ -3146,14 +3480,14 @@ fn eval_sw_stmt(
             }
             slots[*iter_slot] = 0;
             for i in 0..cnt {
-                eval_sw_stmt(body, callees, sw_callees, slots, mem, call_depth)?;
+                eval_sw_stmt(body, callees, sw_callees, sw_store, slots, mem, call_depth)?;
                 slots[*iter_slot] = i.wrapping_add(1);
             }
             Ok(())
         }
         StoreWorldStmt::Pair(a, b) => {
-            eval_sw_stmt(a, callees, sw_callees, slots, mem, call_depth)?;
-            eval_sw_stmt(b, callees, sw_callees, slots, mem, call_depth)
+            eval_sw_stmt(a, callees, sw_callees, sw_store, slots, mem, call_depth)?;
+            eval_sw_stmt(b, callees, sw_callees, sw_store, slots, mem, call_depth)
         }
     }
 }
@@ -3162,6 +3496,7 @@ fn eval_store_world_ssa_depth(
     prog: &StoreWorldSsaProgram,
     args: [u64; 4],
     mem: &mut BTreeMap<u64, u8>,
+    sw_store: Option<&StoreWorldCalleeStore>,
     call_depth: usize,
 ) -> Result<u64, CallError> {
     if prog.num_slots < 4 || prog.ret_slot >= prog.num_slots {
@@ -3179,6 +3514,7 @@ fn eval_store_world_ssa_depth(
         &prog.body,
         &prog.callees,
         &prog.sw_callees,
+        sw_store,
         &mut slots,
         mem,
         call_depth,
@@ -3186,13 +3522,26 @@ fn eval_store_world_ssa_depth(
     Ok(slots[prog.ret_slot])
 }
 
-/// Pure Rust reference evaluator mirroring `X86_64StoreWorldSem.evalStoreWorldProg`.
+/// Pure Rust reference evaluator resolving any `call_sw` child AST strictly from the single
+/// immutable admitted `StoreWorldCalleeStore` (R8 P1 #1 single-graph invariant).
+pub fn eval_store_world_ssa_with_store(
+    prog: &StoreWorldSsaProgram,
+    args: [u64; 4],
+    mem: &mut BTreeMap<u64, u8>,
+    sw_store: Option<&StoreWorldCalleeStore>,
+) -> Result<u64, CallError> {
+    eval_store_world_ssa_depth(prog, args, mem, sw_store, 0)
+}
+
+/// Pure Rust reference evaluator mirroring `X86_64StoreWorldSem.evalStoreWorldProg`
+/// (for programs without `call_sw`; programs containing `call_sw` must pass the admitted store
+/// via `eval_store_world_ssa_with_store`).
 pub fn eval_store_world_ssa(
     prog: &StoreWorldSsaProgram,
     args: [u64; 4],
     mem: &mut BTreeMap<u64, u8>,
 ) -> Result<u64, CallError> {
-    eval_store_world_ssa_depth(prog, args, mem, 0)
+    eval_store_world_ssa_with_store(prog, args, mem, None)
 }
 
 #[cfg(test)]
@@ -3524,6 +3873,7 @@ fn self_read(%a: i64) -> i64 {
                 lean_resource_theorem: format!("{mod_name}_lifted_resource_sound"),
                 olean_dir: None,
                 olean_blake3: None,
+                callee_target_offsets: Vec::new(),
                 parsed_prog: Box::new(prog.clone()),
             },
             canonical_name: prog.fn_name.clone(),
@@ -3606,8 +3956,18 @@ fn double_bump(buf.u8 %buf, %d: i64) -> i64 {{
 
         let mut mem = BTreeMap::new();
         mem_write_be(&mut mem, 0x3000, StoreWidth::U64, 100);
-        let out = eval_store_world_ssa(&outer_prog, [0x3000, 25, 0, 0], &mut mem)
-            .expect("eval 2-layer call_sw");
+        // Without store, call_sw evaluation MUST fail-closed (single-graph invariant: no embedded AST!)
+        let err_missing_eval_store =
+            eval_store_world_ssa(&outer_prog, [0x3000, 25, 0, 0], &mut mem)
+                .expect_err("call_sw eval without store MUST fail");
+        assert_eq!(err_missing_eval_store.code, "E_SW_STORE_MISSING_DEPENDENCY");
+        let out = eval_store_world_ssa_with_store(
+            &outer_prog,
+            [0x3000, 25, 0, 0],
+            &mut mem,
+            Some(&loaded),
+        )
+        .expect("eval 2-layer call_sw");
         assert_eq!(out, 150);
         assert_eq!(mem_read_be(&mem, 0x3000, LoadWidth::U64), 150);
 
@@ -3677,5 +4037,147 @@ fn bad_readonly(buf.u8 %buf, %d: i64) -> i64 {{
         assert_eq!(err_tamper.code, "E_SW_STORE_HASH_MISMATCH");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r8_p1_arity_identity_coexistence_and_alpha_invariant_dedup() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        // Two functions identical in body/precondition except unused trailing parameter (arity 2 vs 3)
+        let src_arity2 = r#"
+@pre writable_const 0 16
+fn bump_a2(buf.u8 %state, %delta: i64) -> i64 {
+  %c0 = const 0
+  %cur = buf.load_be.u64 %state, %c0
+  %next = i64.add %cur, %delta
+  buf.store_be.u64 %state, %c0, %next
+  ret %next
+}
+"#;
+        let src_arity3 = r#"
+@pre writable_const 0 16
+fn bump_a3(buf.u8 %state, %delta: i64, %unused: i64) -> i64 {
+  %c0 = const 0
+  %cur = buf.load_be.u64 %state, %c0
+  %next = i64.add %cur, %delta
+  buf.store_be.u64 %state, %c0, %next
+  ret %next
+}
+"#;
+        // Alpha-renamed duplicate of arity 2 (differs ONLY in function & var names)
+        let src_arity2_renamed = r#"
+@pre writable_const 0 16
+fn bump_a2_renamed(buf.u8 %s, %d: i64) -> i64 {
+  %z = const 0
+  %v = buf.load_be.u64 %s, %z
+  %n = i64.add %v, %d
+  buf.store_be.u64 %s, %z, %n
+  ret %n
+}
+"#;
+        let p2 = parse_store_world_ssa(src_arity2, &reg).expect("parse arity 2");
+        let p3 = parse_store_world_ssa(src_arity3, &reg).expect("parse arity 3");
+        let p2_ren =
+            parse_store_world_ssa(src_arity2_renamed, &reg).expect("parse arity 2 renamed");
+
+        assert_ne!(
+            p2.ssa_blake3(),
+            p3.ssa_blake3(),
+            "distinct arity with unused trailing arg MUST produce distinct ssa_blake3"
+        );
+        assert_eq!(
+            p2.ssa_blake3(),
+            p2_ren.ssa_blake3(),
+            "alpha-renamed function MUST share identical ssa_blake3"
+        );
+
+        let shared_bytes = &[0x53u8, 0x90, 0x5b, 0xc3];
+        let rec2 = make_test_sw_record(&p2, shared_bytes);
+        let rec3 = make_test_sw_record(&p3, shared_bytes);
+        let rec2_ren = make_test_sw_record(&p2_ren, shared_bytes);
+
+        assert_ne!(
+            StoreWorldCalleeStore::record_identity_key(&rec2),
+            StoreWorldCalleeStore::record_identity_key(&rec3),
+            "distinct arities MUST produce distinct store identity keys"
+        );
+        assert_eq!(
+            StoreWorldCalleeStore::record_identity_key(&rec2),
+            StoreWorldCalleeStore::record_identity_key(&rec2_ren),
+            "alpha-renamed functions MUST share identical store identity keys"
+        );
+
+        let mut store = StoreWorldCalleeStore::new();
+        store.register_record(rec2).expect("register arity 2");
+        store.register_record(rec3).expect("register arity 3");
+        assert_eq!(store.all().len(), 2, "distinct arities MUST coexist");
+        store
+            .register_record(rec2_ren)
+            .expect("alpha-renamed duplicate MUST share one immutable entry idempotently");
+        assert_eq!(store.all().len(), 2);
+    }
+
+    #[test]
+    fn r8_p2_malformed_json_overflow_returns_clean_err_without_panic() {
+        // 1. num_slots = usize::MAX -> must return Err, NEVER panic on num_slots * 8!
+        let overflow_slots_json = format!(
+            r#"{{
+  "fn_name": "evil",
+  "arity": 2,
+  "num_slots": {},
+  "frame_bytes": 64,
+  "body": "Nop",
+  "ret_slot": 0,
+  "entry_pre": {{}},
+  "callees": [],
+  "sw_callees": [],
+  "ssa_blake3": "{}"
+}}"#,
+            usize::MAX,
+            "00".repeat(32)
+        );
+        let err = serde_json::from_str::<StoreWorldSsaProgram>(&overflow_slots_json)
+            .expect_err("usize::MAX num_slots MUST return clean deserialization error");
+        assert!(
+            err.to_string().contains("invalid slot layout"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Huge frame_bytes = usize::MAX - 15 (multiple of 16) -> must return Err, NEVER panic!
+        let huge_frame = usize::MAX - (usize::MAX % 16);
+        let overflow_frame_json = format!(
+            r#"{{
+  "fn_name": "evil_frame",
+  "arity": 2,
+  "num_slots": 8,
+  "frame_bytes": {huge_frame},
+  "body": "Nop",
+  "ret_slot": 0,
+  "entry_pre": {{}},
+  "callees": [],
+  "sw_callees": [],
+  "ssa_blake3": "{}"
+}}"#,
+            "00".repeat(32)
+        );
+        let err_frame = serde_json::from_str::<StoreWorldSsaProgram>(&overflow_frame_json)
+            .expect_err("huge frame_bytes MUST return clean error");
+        assert!(
+            err_frame.to_string().contains("invalid frame_bytes"),
+            "unexpected error: {err_frame}"
+        );
+
+        // 3. Record integrity check with frame_bytes = usize::MAX - 15 -> clean Err, ZERO panic!
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let ok_prog = parse_store_world_ssa(
+            "@pre writable_const 0 16\nfn ok_f(buf.u8 %s, %d: i64) -> i64 {\n  ret %d\n}\n",
+            &reg,
+        )
+        .expect("parse ok");
+        let mut bad_rec = make_test_sw_record(&ok_prog, &[0xc3]);
+        bad_rec.frame_bytes = huge_frame;
+        bad_rec.static_stack_bytes = usize::MAX;
+        let err_rec = StoreWorldCalleeStore::verify_record_integrity(&bad_rec)
+            .expect_err("overflow frame_bytes in record MUST fail cleanly");
+        assert_eq!(err_rec.code, "E_SW_STORE_INVALID");
     }
 }
