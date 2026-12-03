@@ -1321,8 +1321,8 @@ async function main() {
     assert.equal(hostTamperJ.verified, false);
     assert.equal(
       hostTamperJ.error_code,
-      'E_PCC_STORE_WORLD_VERIFICATION_FAILED',
-      `Expected E_PCC_STORE_WORLD_VERIFICATION_FAILED, got ${hostTamperJ.error_code}`,
+      'E_PCC_SW_BYTES_MISMATCH',
+      `Expected E_PCC_SW_BYTES_MISMATCH, got ${hostTamperJ.error_code}`,
     );
 
     // Negative Control (b): In-guest Ring-0 RX BLAKE3 self-check MUST halt before opening VirtIO!

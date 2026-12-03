@@ -133,12 +133,12 @@ pub const PINNED_LEAF_CLOSURE_RFC1071_CKSUM_U8: &str =
 /// Compiled-in full transitive closure BLAKE3 pin for `virtio_rx_consume_validate`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`).
 pub const PINNED_LEAF_CLOSURE_VIRTIO_RX_CONSUME_VALIDATE: &str =
-    "145877e069da0fcebd5b313317bf40363a0ed6016b5e4782b06e528f1737c7a2";
+    "ad35eb5a1d5988ccef0eb11df617dd3f4bcfb18d5e97b4c1f1c41b47052fb904";
 
 /// Compiled-in full transitive closure BLAKE3 pin for `virtio_rx_recycle_avail`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`).
 pub const PINNED_LEAF_CLOSURE_VIRTIO_RX_RECYCLE_AVAIL: &str =
-    "145877e069da0fcebd5b313317bf40363a0ed6016b5e4782b06e528f1737c7a2";
+    "ad35eb5a1d5988ccef0eb11df617dd3f4bcfb18d5e97b4c1f1c41b47052fb904";
 
 /// Union of all 9 Lean modules appearing across the 6 HW-56 leaf closures.
 const ALL_LEAF_CACHE_MODULES: &[&str] = &[

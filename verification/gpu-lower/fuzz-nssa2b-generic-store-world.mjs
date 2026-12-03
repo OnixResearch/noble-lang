@@ -79,6 +79,11 @@ const VIRTIO_3TIER_THEOREMS = [
   'X86_64VirtioDmaSem.echoXorPktProcessor3Tier_inhabited_nonvacuous',
   'X86_64VirtioDmaSem.fnv1aReadOnlyPktProcessor3Tier',
   'X86_64VirtioDmaSem.neg_forbidden_read_and_discard_refuted',
+  'X86_64VirtioDmaSem.stepX86MemLogged_read_logged',
+  'X86_64VirtioDmaSem.stepX86MemLogged_write_logged',
+  'X86_64VirtioDmaSem.virtio_rx_full_cycle_x86_3tier_device_mem_isolated',
+  'X86_64VirtioDmaSem.fnv1aX86PktProcessor3Tier_nonvacuous',
+  'X86_64VirtioDmaSem.neg_x86_forbidden_load_and_discard_refuted',
 ];
 
 function runCmd(bin, args, opts = {}) {
@@ -115,10 +120,20 @@ function sha256File(p) {
   return sha256Buf(fs.readFileSync(p));
 }
 
-function getGitCommit() {
+const ALLOW_DIRTY = process.argv.includes('--allow-dirty');
+
+function getGitCommitAndCheckClean() {
+  const st = runCmd('git', ['status', '--porcelain'], { cwd: REPO_ROOT });
+  assert.equal(st.status, 0, `git status --porcelain failed: ${st.stderr}`);
+  const dirty = st.stdout.trim().length > 0;
+  if (dirty && !ALLOW_DIRTY) {
+    throw new Error(
+      `Refusing to generate canonical receipt on a dirty worktree (pass --allow-dirty only for dev runs):\n${st.stdout.trim()}`
+    );
+  }
   const r = runCmd('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT });
   assert.equal(r.status, 0, `git rev-parse HEAD failed: ${r.stderr}`);
-  return r.stdout.trim();
+  return { git_commit: r.stdout.trim(), git_dirty: dirty };
 }
 
 function getCpuModel() {
@@ -346,7 +361,9 @@ static GuardedRegion alloc_guarded(size_t data_bytes) {
   return r;
 }
 
-/* System V AMD64 trampoline verifying ALL 6 callee-saved GPRs (rbx,rbp,r12..r15) and rsp!
+/* System V AMD64 trampoline verifying ALL 6 callee-saved GPRs (rbx,rbp,r12..r15) and rsp,
+ * AND poisoning 2048 bytes of stack below rsp with non-zero 0xA5A5A5A5DEADBEEF before EVERY call
+ * so no kernel can ever silently depend on pre-zeroed stack slots!
  * Entry: rdi=fn, rsi=a0, rdx=a1, rcx=a2, r8=a3, r9=abi_err_ptr; rsp ≡ 8 (mod 16). */
 extern uint64_t call_checked_abi(void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *abi_err);
 __asm__(
@@ -361,10 +378,18 @@ __asm__(
   "  pushq %r14\n"
   "  pushq %r15\n"
   "  pushq %r9\n"          /* 7 pushes = 56 B => rsp ≡ 0 (mod 16) before call! */
-  "  movq %rdi, %rax\n"
+  /* Poison 2048 bytes of stack frame below rsp with 0xA5A5A5A5DEADBEEF */
+  "  movq %rdi, %r11\n"
+  "  movq %rcx, %r10\n"
+  "  leaq -2048(%rsp), %rdi\n"
+  "  movq $256, %rcx\n"
+  "  movabsq $0xa5a5a5a5deadbeef, %rax\n"
+  "  cld\n"
+  "  rep stosq\n"
+  "  movq %r11, %rax\n"
   "  movq %rsi, %rdi\n"
   "  movq %rdx, %rsi\n"
-  "  movq %rcx, %rdx\n"
+  "  movq %r10, %rdx\n"
   "  movq %r8,  %rcx\n"
   "  movabsq $0x1122334455667788, %rbx\n"
   "  movabsq $0x1a2b3c4d5e6f7081, %rbp\n"
@@ -1233,8 +1258,8 @@ function runVirtio3TierDualKernel(tmpDir, oleanDir) {
     `nanoda_bin 8 MiB FAILED on X86_64VirtioDmaSem:\n${nanodaRes.stderr}\n${nanodaRes.stdout}`
   );
 
-  // leanchecker-paranoid --fresh
-  const paranoidRes = runCmd(LEANCHECKER_BIN, ['--fresh', 'X86_64VirtioDmaSem'], {
+  // leanchecker-paranoid --fresh --verbose (enforce exact replay sentinel & zero error lines)
+  const paranoidRes = runCmd(LEANCHECKER_BIN, ['--fresh', '--verbose', 'X86_64VirtioDmaSem'], {
     env: leanEnv,
     timeoutMs: 600000,
   });
@@ -1242,6 +1267,15 @@ function runVirtio3TierDualKernel(tmpDir, oleanDir) {
     paranoidRes.status,
     0,
     `leanchecker-paranoid --fresh FAILED on X86_64VirtioDmaSem:\n${paranoidRes.stderr}\n${paranoidRes.stdout}`
+  );
+  assert.ok(
+    paranoidRes.stdout.includes('replaying X86_64VirtioDmaSem with --fresh'),
+    `leanchecker-paranoid missing --fresh replay sentinel:\n${paranoidRes.stdout}`
+  );
+  assert.equal(
+    paranoidRes.stderr.trim(),
+    '',
+    `leanchecker-paranoid emitted unexpected stderr:\n${paranoidRes.stderr}`
   );
 
   return {
@@ -1412,7 +1446,7 @@ function main() {
       assert.notEqual(r.status, 0, 'Neg (a) 1-byte .text tamper MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg (a)');
       assert.equal(j.verified, false);
-      assert.equal(j.error_code, 'E_PCC_STORE_WORLD_VERIFICATION_FAILED');
+      assert.equal(j.error_code, 'E_PCC_SW_BYTES_MISMATCH');
       negControls.push({
         id: 'neg_a_1byte_text_tamper',
         rejected: true,
@@ -1460,7 +1494,7 @@ function main() {
       assert.notEqual(r.status, 0, 'Neg (b) 1-byte OOB read mutation MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg (b)');
       assert.equal(j.verified, false);
-      assert.equal(j.error_code, 'E_PCC_STORE_WORLD_VERIFICATION_FAILED');
+      assert.equal(j.error_code, 'E_PCC_SW_SAFETY_FAILED');
       negControls.push({
         id: 'neg_b_1byte_oob_read_mutation',
         rejected: true,
@@ -1547,7 +1581,7 @@ function main() {
       assert.notEqual(r.status, 0, 'Neg (d) unsatisfiable @pre MUST be rejected by Lean checkSWEntryPreSat');
       const j = parseJsonStrict(r.stdout, 'Neg (d)');
       assert.equal(j.verified, false);
-      assert.equal(j.error_code, 'E_PCC_STORE_WORLD_VERIFICATION_FAILED');
+      assert.equal(j.error_code, 'E_PCC_SW_NONVACUITY_FAILED');
       negControls.push({
         id: 'neg_d_unsatisfiable_entry_pre_nonvacuous',
         rejected: true,
@@ -1555,7 +1589,78 @@ function main() {
         mechanism: 'Lean sw_entry_pre_nonvacuous (checkSWEntryPreSat rfl failure on conflicting arg_bounds [10..20] ∩ [0..5])',
       });
     }
-    console.log('  All 4 negative controls rejected with exact expected E_PCC_* codes:', negControls.map((c) => `${c.id}=${c.error_code}`).join(', '));
+
+    // (e) Fable P0-1 reproducer: uninitialized local read across `if` branch (`E_SW_UNINIT_VAR`)
+    {
+      const leakSsa = [
+        'fn leak(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {',
+        '  if %a {',
+        '    %x = const 7',
+        '  }',
+        '  ret %x',
+        '}',
+        '',
+      ].join('\n');
+      const leakSsaPath = path.join(tmpDir, 'neg_e_uninit_leak.nssa');
+      fs.writeFileSync(leakSsaPath, leakSsa);
+      const r = runCmd(NOBLE_PCC_BIN, [
+        'verify-store-world-pcc',
+        '--ssa',
+        leakSsaPath,
+        '--elf',
+        respV.elfPath,
+        '--witness',
+        respV.witnessPath,
+        '--proof-dir',
+        PROOF_DIR,
+        '--lean-bin',
+        LEAN_BIN,
+        '--olean-dir',
+        privateOleanDir,
+      ]);
+      assert.notEqual(r.status, 0, 'Neg (e) uninitialized branch local MUST be rejected');
+      const j = parseJsonStrict(r.stdout, 'Neg (e)');
+      assert.equal(j.verified, false);
+      assert.equal(j.error_code, 'E_SW_UNINIT_VAR');
+      negControls.push({
+        id: 'neg_e_uninitialized_branch_local',
+        rejected: true,
+        error_code: j.error_code,
+      });
+    }
+
+    // (f) Forged static_stack_bound_bytes in witness JSON (`E_PCC_WITNESS_MISMATCH`)
+    {
+      const w = JSON.parse(fs.readFileSync(respV.witnessPath, 'utf8'));
+      w.static_stack_bound_bytes = 8;
+      const forgedWit = path.join(tmpDir, 'neg_f_forged_stack.witness.json');
+      fs.writeFileSync(forgedWit, JSON.stringify(w, null, 2));
+      const r = runCmd(NOBLE_PCC_BIN, [
+        'verify-store-world-pcc',
+        '--ssa',
+        RESP_NSSA_PATH,
+        '--elf',
+        respV.elfPath,
+        '--witness',
+        forgedWit,
+        '--proof-dir',
+        PROOF_DIR,
+        '--lean-bin',
+        LEAN_BIN,
+        '--olean-dir',
+        privateOleanDir,
+      ]);
+      assert.notEqual(r.status, 0, 'Neg (f) forged witness stack bound MUST be rejected');
+      const j = parseJsonStrict(r.stdout, 'Neg (f)');
+      assert.equal(j.verified, false);
+      assert.equal(j.error_code, 'E_PCC_WITNESS_MISMATCH');
+      negControls.push({
+        id: 'neg_f_forged_witness_stack_bound',
+        rejected: true,
+        error_code: j.error_code,
+      });
+    }
+    console.log('  All 6 negative controls rejected with exact expected cause-specific error codes:', negControls.map((c) => `${c.id}=${c.error_code}`).join(', '));
 
     // =========================================================================
     // [5/5] 3-Tier VirtIO Ownership & Negative Control Dual-Kernel Check (Gate G3)
@@ -1568,11 +1673,13 @@ function main() {
 
     assertZeroOleansInProofs();
 
+    const gitInfo = getGitCommitAndCheckClean();
     const receipt = {
       milestone: 'NSSA-2B',
-      title: 'Generic Consumer-Owned .nssa StoreWorld Dual-Kernel PCC, AMD Zen 5 PROT_NONE Silicon Fuzzing, O(N) Scaling, Fail-Closed Negative Controls & 3-Tier VirtIO Ownership',
+      title: 'Generic Consumer-Owned .nssa StoreWorld Dual-Kernel PCC, AMD Zen 5 Poisoned-Stack PROT_NONE Silicon Fuzzing, 3-Size Endpoint Check, Cause-Specific Negative Controls & X86-Derived 3-Tier VirtIO Ownership',
       timestamp_utc: new Date().toISOString(),
-      git_commit: getGitCommit(),
+      git_commit: gitInfo.git_commit,
+      git_dirty: gitInfo.git_dirty,
       host: os.hostname(),
       cpu_model: getCpuModel(),
       noble_lower_sha256: sha256File(NOBLE_LOWER_BIN),
@@ -1582,6 +1689,10 @@ function main() {
         resp_cmd_router: {
           ssa_path: 'kernels/nssa2/resp_cmd_router.nssa',
           ssa_blake3: respV.pcc.ssa_blake3,
+          stmt_blake3: respV.pcc.stmt_blake3,
+          semantics_blake3: respV.pcc.semantics_blake3,
+          elf_blake3: respV.pcc.elf_blake3,
+          extraction_mode: respV.pcc.extraction_mode,
           status: respV.pcc.status,
           trust_model: respV.pcc.trust_model,
           caller_len: respV.pcc.caller_len,
@@ -1598,6 +1709,7 @@ function main() {
             nanoda_ms: respV.pcc.independent_kernel_recheck.nanoda_ms,
             nanoda_decls: respV.pcc.independent_kernel_recheck.nanoda_declarations_checked,
             nanoda_stack_size_bytes: respV.pcc.independent_kernel_recheck.nanoda_stack_size_bytes,
+            export_blake3: respV.pcc.independent_kernel_recheck.export_blake3,
             leanchecker_paranoid_passed: respV.pcc.independent_kernel_recheck.leanchecker_paranoid_passed,
             leanchecker_paranoid_ms: respV.pcc.independent_kernel_recheck.leanchecker_paranoid_ms,
           },
@@ -1605,6 +1717,10 @@ function main() {
         counter_ring_tx: {
           ssa_path: 'kernels/nssa2/counter_ring_tx.nssa',
           ssa_blake3: counterV.pcc.ssa_blake3,
+          stmt_blake3: counterV.pcc.stmt_blake3,
+          semantics_blake3: counterV.pcc.semantics_blake3,
+          elf_blake3: counterV.pcc.elf_blake3,
+          extraction_mode: counterV.pcc.extraction_mode,
           status: counterV.pcc.status,
           trust_model: counterV.pcc.trust_model,
           caller_len: counterV.pcc.caller_len,
@@ -1622,17 +1738,23 @@ function main() {
             nanoda_ms: counterV.pcc.independent_kernel_recheck.nanoda_ms,
             nanoda_decls: counterV.pcc.independent_kernel_recheck.nanoda_declarations_checked,
             nanoda_stack_size_bytes: counterV.pcc.independent_kernel_recheck.nanoda_stack_size_bytes,
+            export_blake3: counterV.pcc.independent_kernel_recheck.export_blake3,
             leanchecker_paranoid_passed: counterV.pcc.independent_kernel_recheck.leanchecker_paranoid_passed,
             leanchecker_paranoid_ms: counterV.pcc.independent_kernel_recheck.leanchecker_paranoid_ms,
           },
         },
       },
-      zen5_prot_none_silicon_fuzz: silicon,
-      generic_nssa_3size_scaling: {
+      zen5_prot_none_silicon_fuzz: {
+        ...silicon,
+        stack_poison_sentinel_hex: '0xa5a5a5a5deadbeef',
+        stack_poison_bytes_per_call: 2048,
+      },
+      generic_nssa_3size_endpoint_check: {
         rows: scalingRows,
         caller_byte_ratio_large_over_small: byteRatioLargeOverSmall,
         nanoda_8mb_ratio_large_over_small: nanodaRatioLargeOverSmall,
-        linear_scaling_verified: linearScalingOk,
+        no_endpoint_blowup_observed: linearScalingOk,
+        note: '3-size single-run endpoint ratio check (fixed base closure dominates declaration count; not an asymptotic proof)',
       },
       negative_controls: negControls,
       virtio_3tier_dual_kernel: virtio3Tier,

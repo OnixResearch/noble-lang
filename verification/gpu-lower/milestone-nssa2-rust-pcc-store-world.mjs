@@ -733,7 +733,7 @@ function main() {
       assert.notEqual(r.status, 0, 'Neg 1 tampered store opcode MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg 1');
       assert.equal(j.verified, false);
-      assert.equal(j.error_code, 'E_PCC_STORE_WORLD_VERIFICATION_FAILED');
+      assert.equal(j.error_code, 'E_PCC_SW_BYTES_MISMATCH');
       negControls.push({
         name: 'tampered_store_opcode_in_elf',
         rejected: true,
@@ -799,7 +799,7 @@ function main() {
       assert.notEqual(r.status, 0, 'Neg 3 swapped callee byte MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg 3');
       assert.equal(j.verified, false);
-      assert.equal(j.error_code, 'E_PCC_STORE_WORLD_VERIFICATION_FAILED');
+      assert.equal(j.error_code, 'E_PCC_SW_BYTES_MISMATCH');
       negControls.push({
         name: 'swapped_callee_byte_in_elf',
         rejected: true,
