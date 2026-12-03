@@ -700,12 +700,14 @@ pub fn package_linked_pic_elf64_so(
     const SHT_PROGBITS: u32 = 1;
     const SHT_SYMTAB: u32 = 2;
     const SHT_STRTAB: u32 = 3;
+    const SHT_HASH: u32 = 5;
     const SHT_DYNAMIC: u32 = 6;
     const SHT_DYNSYM: u32 = 11;
     const SHF_WRITE: u64 = 0x1;
     const SHF_ALLOC: u64 = 0x2;
     const SHF_EXECINSTR: u64 = 0x4;
     const DT_NULL: i64 = 0;
+    const DT_HASH: i64 = 4;
     const DT_STRTAB: i64 = 5;
     const DT_SYMTAB: i64 = 6;
     const DT_STRSZ: i64 = 10;
@@ -726,6 +728,8 @@ pub fn package_linked_pic_elf64_so(
     shstrtab.extend_from_slice(b".strtab\0");
     let sh_shstrtab_name = shstrtab.len() as u32;
     shstrtab.extend_from_slice(b".shstrtab\0");
+    let sh_hash_name = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".hash\0");
 
     let text_vaddr: u64 = 0x1000;
     let mut dynstr = vec![0u8];
@@ -752,6 +756,24 @@ pub fn package_linked_pic_elf64_so(
 
     let dynstr_off = elf.len();
     elf.extend_from_slice(&dynstr);
+
+    // SysV DT_HASH table (nbucket=1, nchain=sym_count) matching `.dynsym`
+    let hash_off = align_up_usize(elf.len(), 4);
+    elf.resize(hash_off, 0);
+    let nchain = u32::try_from(sym_entries.len() / 24).map_err(|_| {
+        CallError::new("E_CALL_ELF_LAYOUT", "dynamic symbol count overflows u32")
+    })?;
+    let nbucket: u32 = 1;
+    let mut hash_bytes = Vec::with_capacity(8 + ((nbucket + nchain) as usize) * 4);
+    hash_bytes.extend_from_slice(&nbucket.to_le_bytes());
+    hash_bytes.extend_from_slice(&nchain.to_le_bytes());
+    let first_sym: u32 = if nchain > 1 { 1 } else { 0 };
+    hash_bytes.extend_from_slice(&first_sym.to_le_bytes());
+    for i in 0..nchain {
+        let next: u32 = if i == 0 || i + 1 >= nchain { 0 } else { i + 1 };
+        hash_bytes.extend_from_slice(&next.to_le_bytes());
+    }
+    elf.extend_from_slice(&hash_bytes);
     let ro_filesz = elf.len() as u64;
 
     let text_off: usize = 0x1000;
@@ -766,7 +788,8 @@ pub fn package_linked_pic_elf64_so(
 
     let dynamic_off = align_up_usize(text_off + text_bytes.len(), 0x1000);
     elf.resize(dynamic_off, 0);
-    let dyn_entries: [(i64, u64); 5] = [
+    let dyn_entries: [(i64, u64); 6] = [
+        (DT_HASH, hash_off as u64),
         (DT_SYMTAB, dynsym_off as u64),
         (DT_STRTAB, dynstr_off as u64),
         (DT_STRSZ, dynstr.len() as u64),
@@ -794,7 +817,7 @@ pub fn package_linked_pic_elf64_so(
     let shoff = align_up_usize(elf.len(), 8);
     elf.resize(shoff, 0);
 
-    let shnum: u16 = 8;
+    let shnum: u16 = 9;
     let shstrndx: u16 = 7;
     push_shdr(&mut elf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     push_shdr(
@@ -887,6 +910,19 @@ pub fn package_linked_pic_elf64_so(
         0,
         1,
         0,
+    );
+    push_shdr(
+        &mut elf,
+        sh_hash_name,
+        SHT_HASH,
+        SHF_ALLOC,
+        hash_off as u64,
+        hash_off as u64,
+        hash_bytes.len() as u64,
+        1,
+        0,
+        4,
+        4,
     );
 
     let mut ph_buf = Vec::with_capacity((phnum as usize) * ELF64_PHDR_SIZE);

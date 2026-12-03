@@ -779,12 +779,14 @@ pub fn package_pic_text_as_elf64_so(
     const SHT_PROGBITS: u32 = 1;
     const SHT_SYMTAB: u32 = 2;
     const SHT_STRTAB: u32 = 3;
+    const SHT_HASH: u32 = 5;
     const SHT_DYNAMIC: u32 = 6;
     const SHT_DYNSYM: u32 = 11;
     const SHF_WRITE: u64 = 0x1;
     const SHF_ALLOC: u64 = 0x2;
     const SHF_EXECINSTR: u64 = 0x4;
     const DT_NULL: i64 = 0;
+    const DT_HASH: i64 = 4;
     const DT_STRTAB: i64 = 5;
     const DT_SYMTAB: i64 = 6;
     const DT_STRSZ: i64 = 10;
@@ -806,6 +808,8 @@ pub fn package_pic_text_as_elf64_so(
     shstrtab.extend_from_slice(b".strtab\0");
     let sh_shstrtab_name = shstrtab.len() as u32;
     shstrtab.extend_from_slice(b".shstrtab\0");
+    let sh_hash_name = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".hash\0");
 
     // Dynamic & static symbol string table
     let mut dynstr = vec![0u8];
@@ -834,6 +838,15 @@ pub fn package_pic_text_as_elf64_so(
 
     let dynstr_off = elf.len();
     elf.extend_from_slice(&dynstr);
+
+    // SysV DT_HASH table (nbucket=1, nchain=2, bucket[0]=1, chains=[0, 0]) matching `.dynsym`
+    let hash_off = align_up_usize(elf.len(), 4);
+    elf.resize(hash_off, 0);
+    let mut hash_bytes = Vec::with_capacity(20);
+    for word in [1u32, 2u32, 1u32, 0u32, 0u32] {
+        hash_bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    elf.extend_from_slice(&hash_bytes);
     let ro_filesz = elf.len() as u64;
 
     // Segment 1 (RX): .text page-aligned at 0x1000
@@ -850,7 +863,8 @@ pub fn package_pic_text_as_elf64_so(
     // Segment 2 (RW): .dynamic page-aligned at 0x2000
     let dynamic_off: usize = 0x2000;
     elf.resize(dynamic_off, 0);
-    let dyn_entries: [(i64, u64); 5] = [
+    let dyn_entries: [(i64, u64); 6] = [
+        (DT_HASH, hash_off as u64),
         (DT_SYMTAB, dynsym_off as u64),
         (DT_STRTAB, dynstr_off as u64),
         (DT_STRSZ, dynstr.len() as u64),
@@ -879,8 +893,8 @@ pub fn package_pic_text_as_elf64_so(
     let shoff = align_up_usize(elf.len(), 8);
     elf.resize(shoff, 0);
 
-    // Emit 8 section headers (NULL, .dynsym, .dynstr, .text, .dynamic, .symtab, .strtab, .shstrtab)
-    let shnum: u16 = 8;
+    // Emit 9 section headers (NULL, .dynsym, .dynstr, .text, .dynamic, .symtab, .strtab, .shstrtab, .hash)
+    let shnum: u16 = 9;
     let shstrndx: u16 = 7;
     push_shdr(&mut elf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); // 0: NULL
     push_shdr(
@@ -974,6 +988,19 @@ pub fn package_pic_text_as_elf64_so(
         1,
         0,
     ); // 7: .shstrtab
+    push_shdr(
+        &mut elf,
+        sh_hash_name,
+        SHT_HASH,
+        SHF_ALLOC,
+        hash_off as u64,
+        hash_off as u64,
+        hash_bytes.len() as u64,
+        1,
+        0,
+        4,
+        4,
+    ); // 8: .hash
 
     // Write Program Headers
     let mut ph_buf = Vec::with_capacity((phnum as usize) * ELF64_PHDR_SIZE);

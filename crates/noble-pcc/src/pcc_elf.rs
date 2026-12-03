@@ -20,7 +20,9 @@
 //!   `E_PCC_ELF_BAD_RELCOUNT`), `STT_GNU_IFUNC` (`E_PCC_IFUNC_FORBIDDEN`), `STB_WEAK`
 //!   (`E_PCC_WEAK_SYMBOL_FORBIDDEN`), duplicate symbols (`E_PCC_DUPLICATE_SYMBOL`),
 //!   `DT_SYMTAB`/`DT_STRTAB`/`.symtab`/`.dynsym`/`.text`/`PT_LOAD` splits
-//!   (`E_PCC_LOADER_VIEW_MISMATCH`), and relocations overlapping function code
+//!   (`E_PCC_LOADER_VIEW_MISMATCH`), missing/mismatched `DT_HASH`/`DT_GNU_HASH` `.dynsym` extent
+//!   tables (`E_PCC_ELF_MISSING_DYNSYM_HASH`, `E_PCC_ELF_BAD_DYNSYM_HASH`,
+//!   `E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH`), and relocations overlapping function code
 //!   (`E_PCC_RELOC_IN_FUNC`).
 //! - **Consumer-owned Lean 4.35 theorem + programmatic environment audit**: Interpolates ONLY
 //!   typed hex bytes and parsed `NobleSsaSem.Program` constructors into the fixed consumer-owned
@@ -160,6 +162,7 @@ const STT_GNU_IFUNC: u8 = 10;
 const DT_NULL: i64 = 0;
 const DT_NEEDED: i64 = 1;
 const DT_PLTRELSZ: i64 = 2;
+const DT_HASH: i64 = 4;
 const DT_STRTAB: i64 = 5;
 const DT_SYMTAB: i64 = 6;
 const DT_RELA: i64 = 7;
@@ -182,6 +185,7 @@ const DT_PREINIT_ARRAYSZ: i64 = 33;
 const DT_RELRSZ: i64 = 35;
 const DT_RELR: i64 = 36;
 const DT_RELRENT: i64 = 37;
+const DT_GNU_HASH: i64 = 0x6fff_fef5;
 const DT_DEPAUDIT: i64 = 0x6fff_fefb;
 const DT_AUDIT: i64 = 0x6fff_fefc;
 const DT_RELACOUNT: i64 = 0x6fff_fff9;
@@ -496,6 +500,8 @@ struct ResolvedSymbol {
 
 #[derive(Clone, Debug, Default)]
 struct DynamicInfo {
+    dt_hash: Option<u64>,
+    dt_gnu_hash: Option<u64>,
     dt_symtab: Option<u64>,
     dt_strtab: Option<u64>,
     dt_syment: Option<u64>,
@@ -1013,6 +1019,28 @@ fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<DynamicInfo, PccElfError> {
                     ),
                 ));
             }
+            DT_HASH => {
+                if let Some(prev) = info.dt_hash {
+                    return Err(PccElfError::new(
+                        "E_PCC_ELF_BAD_DYNSYM_HASH",
+                        format!(
+                            "ELF dynamic table contains duplicate DT_HASH entries (previous=0x{prev:x}, duplicate=0x{d_val:x})"
+                        ),
+                    ));
+                }
+                info.dt_hash = Some(d_val);
+            }
+            DT_GNU_HASH => {
+                if let Some(prev) = info.dt_gnu_hash {
+                    return Err(PccElfError::new(
+                        "E_PCC_ELF_BAD_DYNSYM_HASH",
+                        format!(
+                            "ELF dynamic table contains duplicate DT_GNU_HASH entries (previous=0x{prev:x}, duplicate=0x{d_val:x})"
+                        ),
+                    ));
+                }
+                info.dt_gnu_hash = Some(d_val);
+            }
             DT_SYMTAB => info.dt_symtab = Some(d_val),
             DT_STRTAB => info.dt_strtab = Some(d_val),
             DT_SYMENT => {
@@ -1095,6 +1123,12 @@ fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<DynamicInfo, PccElfError> {
             format!(
                 "ELF dynamic table specifies DT_SYMTAB without required DT_SYMENT (expected {ELF64_SYM_SIZE})"
             ),
+        ));
+    }
+    if info.dt_symtab.is_some() && info.dt_hash.is_none() && info.dt_gnu_hash.is_none() {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_MISSING_DYNSYM_HASH",
+            "ELF dynamic table specifies DT_SYMTAB without required DT_HASH or DT_GNU_HASH symbol-count table",
         ));
     }
     validate_dynamic_reloc_counts(&info)?;
@@ -1344,6 +1378,458 @@ fn vaddr_range_to_file_slice<'a>(
         }
     }
     None
+}
+
+fn validate_dt_hash_extent(
+    elf_bytes: &[u8],
+    phdrs: &[Elf64Phdr],
+    dt_hash_vaddr: u64,
+    dt_symtab_vaddr: u64,
+    dynsym_count: u64,
+) -> Result<(), PccElfError> {
+    let hdr = vaddr_range_to_file_slice(elf_bytes, phdrs, dt_hash_vaddr, 8).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            format!("DT_HASH header at 0x{dt_hash_vaddr:x} (8 bytes) is not mapped by PT_LOAD"),
+        )
+    })?;
+    let nbucket = read_u32_le(hdr, 0).ok_or_else(|| {
+        PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_HASH.nbucket")
+    })?;
+    let nchain = read_u32_le(hdr, 4).ok_or_else(|| {
+        PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_HASH.nchain")
+    })?;
+    if nbucket == 0 {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            "DT_HASH header has invalid nbucket == 0",
+        ));
+    }
+    let total_words = u64::from(nbucket)
+        .checked_add(u64::from(nchain))
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_ELF_BAD_DYNSYM_HASH",
+                format!("DT_HASH nbucket ({nbucket}) + nchain ({nchain}) overflows u64"),
+            )
+        })?;
+    let entries_bytes = total_words.checked_mul(4).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            format!("DT_HASH entries byte length overflows u64 (words={total_words})"),
+        )
+    })?;
+    let table_bytes = 8u64.checked_add(entries_bytes).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            format!("DT_HASH total byte length overflows u64 (entries_bytes={entries_bytes})"),
+        )
+    })?;
+    let table =
+        vaddr_range_to_file_slice(elf_bytes, phdrs, dt_hash_vaddr, table_bytes).ok_or_else(
+            || {
+                PccElfError::new(
+                    "E_PCC_ELF_BAD_DYNSYM_HASH",
+                    format!(
+                        "DT_HASH table at 0x{dt_hash_vaddr:x} ({table_bytes} bytes, nbucket={nbucket}, nchain={nchain}) exceeds mapped PT_LOAD file extent"
+                    ),
+                )
+            },
+        )?;
+
+    let nbucket_usize = usize::try_from(nbucket).map_err(|_| {
+        PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH nbucket overflows usize")
+    })?;
+    let nchain_usize = usize::try_from(nchain).map_err(|_| {
+        PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH nchain overflows usize")
+    })?;
+    for b in 0..nbucket_usize {
+        let off = 8usize
+            .checked_add(b.checked_mul(4).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_BAD_DYNSYM_HASH",
+                    "DT_HASH bucket offset overflow",
+                )
+            })?)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_BAD_DYNSYM_HASH",
+                    "DT_HASH bucket offset overflow",
+                )
+            })?;
+        let idx = read_u32_le(table, off).ok_or_else(|| {
+            PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_HASH bucket entry")
+        })?;
+        if (nchain == 0 && idx != 0) || (nchain > 0 && idx >= nchain) {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_BAD_DYNSYM_HASH",
+                format!("DT_HASH bucket[{b}] = {idx} out of bounds for nchain = {nchain}"),
+            ));
+        }
+    }
+    let chains_base = 8usize
+        .checked_add(nbucket_usize.checked_mul(4).ok_or_else(|| {
+            PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH chains base overflow")
+        })?)
+        .ok_or_else(|| {
+            PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH chains base overflow")
+        })?;
+    for c in 0..nchain_usize {
+        let off = chains_base
+            .checked_add(c.checked_mul(4).ok_or_else(|| {
+                PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH chain offset overflow")
+            })?)
+            .ok_or_else(|| {
+                PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH chain offset overflow")
+            })?;
+        let idx = read_u32_le(table, off).ok_or_else(|| {
+            PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_HASH chain entry")
+        })?;
+        if idx >= nchain {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_BAD_DYNSYM_HASH",
+                format!("DT_HASH chain[{c}] = {idx} out of bounds for nchain = {nchain}"),
+            ));
+        }
+    }
+
+    let nchain_u64 = u64::from(nchain);
+    if nchain_u64 != dynsym_count {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+            format!(
+                "DT_HASH nchain ({nchain_u64}) disagrees with .dynsym entry count ({dynsym_count})"
+            ),
+        ));
+    }
+    let nchain_sym_bytes = nchain_u64
+        .checked_mul(ELF64_SYM_SIZE as u64)
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+                format!("DT_HASH nchain ({nchain_u64}) * {ELF64_SYM_SIZE} overflows u64"),
+            )
+        })?;
+    if vaddr_range_to_file_slice(elf_bytes, phdrs, dt_symtab_vaddr, nchain_sym_bytes).is_none() {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+            format!(
+                "DT_SYMTAB at 0x{dt_symtab_vaddr:x} ({nchain_sym_bytes} bytes for DT_HASH nchain={nchain_u64}) is not mapped by PT_LOAD"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_dt_gnu_hash_extent(
+    elf_bytes: &[u8],
+    phdrs: &[Elf64Phdr],
+    dt_gnu_hash_vaddr: u64,
+    dt_symtab_vaddr: u64,
+    dynsym_count: u64,
+) -> Result<(), PccElfError> {
+    let hdr =
+        vaddr_range_to_file_slice(elf_bytes, phdrs, dt_gnu_hash_vaddr, 16).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_ELF_BAD_DYNSYM_HASH",
+                format!(
+                    "DT_GNU_HASH header at 0x{dt_gnu_hash_vaddr:x} (16 bytes) is not mapped by PT_LOAD"
+                ),
+            )
+        })?;
+    let nbuckets = read_u32_le(hdr, 0).ok_or_else(|| {
+        PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_GNU_HASH.nbuckets")
+    })?;
+    let symoffset = read_u32_le(hdr, 4).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            "truncated DT_GNU_HASH.symoffset",
+        )
+    })?;
+    let bloom_size = read_u32_le(hdr, 8).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            "truncated DT_GNU_HASH.bloom_size",
+        )
+    })?;
+    let _bloom_shift = read_u32_le(hdr, 12).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            "truncated DT_GNU_HASH.bloom_shift",
+        )
+    })?;
+    if bloom_size == 0 {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            "DT_GNU_HASH header has invalid bloom_size == 0",
+        ));
+    }
+    if nbuckets == 0 {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            "DT_GNU_HASH header has invalid nbuckets == 0",
+        ));
+    }
+
+    let bloom_bytes = u64::from(bloom_size).checked_mul(8).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            format!("DT_GNU_HASH bloom_size ({bloom_size}) * 8 overflows u64"),
+        )
+    })?;
+    let buckets_rel = 16u64.checked_add(bloom_bytes).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            "DT_GNU_HASH buckets offset overflows u64",
+        )
+    })?;
+    let buckets_bytes = u64::from(nbuckets).checked_mul(4).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            format!("DT_GNU_HASH nbuckets ({nbuckets}) * 4 overflows u64"),
+        )
+    })?;
+    let chains_rel = buckets_rel.checked_add(buckets_bytes).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            "DT_GNU_HASH chains offset overflows u64",
+        )
+    })?;
+
+    let prefix_slice =
+        vaddr_range_to_file_slice(elf_bytes, phdrs, dt_gnu_hash_vaddr, chains_rel).ok_or_else(
+            || {
+                PccElfError::new(
+                    "E_PCC_ELF_BAD_DYNSYM_HASH",
+                    format!(
+                        "DT_GNU_HASH header+bloom+buckets at 0x{dt_gnu_hash_vaddr:x} ({chains_rel} bytes) exceeds mapped PT_LOAD file extent"
+                    ),
+                )
+            },
+        )?;
+
+    let symoffset_u64 = u64::from(symoffset);
+    if symoffset_u64 > dynsym_count {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+            format!(
+                "DT_GNU_HASH symoffset ({symoffset_u64}) exceeds .dynsym entry count ({dynsym_count})"
+            ),
+        ));
+    }
+
+    let hashed_sym_count = dynsym_count - symoffset_u64;
+    let chains_bytes = hashed_sym_count.checked_mul(4).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            format!("DT_GNU_HASH chains byte length overflows u64 (count={hashed_sym_count})"),
+        )
+    })?;
+    let full_table_bytes = chains_rel.checked_add(chains_bytes).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            "DT_GNU_HASH total byte length overflows u64",
+        )
+    })?;
+    let full_table =
+        vaddr_range_to_file_slice(elf_bytes, phdrs, dt_gnu_hash_vaddr, full_table_bytes)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+                    format!(
+                        "DT_GNU_HASH chains array for .dynsym count {dynsym_count} (symoffset={symoffset_u64}, total {full_table_bytes} bytes) exceeds mapped PT_LOAD file extent"
+                    ),
+                )
+            })?;
+
+    let sym_bytes = dynsym_count
+        .checked_mul(ELF64_SYM_SIZE as u64)
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+                format!("dynsym_count ({dynsym_count}) * {ELF64_SYM_SIZE} overflows u64"),
+            )
+        })?;
+    if vaddr_range_to_file_slice(elf_bytes, phdrs, dt_symtab_vaddr, sym_bytes).is_none() {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+            format!(
+                "DT_SYMTAB at 0x{dt_symtab_vaddr:x} ({sym_bytes} bytes for .dynsym count={dynsym_count}) is not mapped by PT_LOAD"
+            ),
+        ));
+    }
+
+    let buckets_rel_usize = usize::try_from(buckets_rel).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            "DT_GNU_HASH buckets offset overflows usize",
+        )
+    })?;
+    let chains_rel_usize = usize::try_from(chains_rel).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            "DT_GNU_HASH chains offset overflows usize",
+        )
+    })?;
+    let nbuckets_usize = usize::try_from(nbuckets).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            "DT_GNU_HASH nbuckets overflows usize",
+        )
+    })?;
+    let hashed_sym_usize = usize::try_from(hashed_sym_count).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            "DT_GNU_HASH hashed symbol count overflows usize",
+        )
+    })?;
+
+    // Track visited chain slots so overlapping buckets cannot trigger quadratic work.
+    let mut visited = vec![false; hashed_sym_usize];
+
+    for b in 0..nbuckets_usize {
+        let b_off = buckets_rel_usize
+            .checked_add(b.checked_mul(4).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_BAD_DYNSYM_HASH",
+                    "DT_GNU_HASH bucket offset overflow",
+                )
+            })?)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_BAD_DYNSYM_HASH",
+                    "DT_GNU_HASH bucket offset overflow",
+                )
+            })?;
+        let sym_idx = read_u32_le(prefix_slice, b_off).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_ELF_BAD_DYNSYM_HASH",
+                "truncated DT_GNU_HASH bucket entry",
+            )
+        })?;
+        if sym_idx == 0 {
+            continue;
+        }
+        if sym_idx < symoffset {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_BAD_DYNSYM_HASH",
+                format!(
+                    "DT_GNU_HASH bucket[{b}] = {sym_idx} is below symoffset ({symoffset})"
+                ),
+            ));
+        }
+        let sym_idx_u64 = u64::from(sym_idx);
+        if sym_idx_u64 >= dynsym_count {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+                format!(
+                    "DT_GNU_HASH bucket[{b}] = {sym_idx_u64} exceeds .dynsym entry count ({dynsym_count})"
+                ),
+            ));
+        }
+
+        let mut chain_idx_u64 = sym_idx_u64 - symoffset_u64;
+        loop {
+            let cur_sym_u64 = symoffset_u64.checked_add(chain_idx_u64).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+                    "DT_GNU_HASH chain symbol index overflow",
+                )
+            })?;
+            if cur_sym_u64 >= dynsym_count {
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+                    format!(
+                        "DT_GNU_HASH bucket[{b}] chain ran past .dynsym entry count ({dynsym_count}) without a stop bit"
+                    ),
+                ));
+            }
+            let chain_idx_usize = usize::try_from(chain_idx_u64).map_err(|_| {
+                PccElfError::new(
+                    "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+                    "DT_GNU_HASH chain index overflows usize",
+                )
+            })?;
+            if visited[chain_idx_usize] {
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_BAD_DYNSYM_HASH",
+                    format!(
+                        "DT_GNU_HASH bucket[{b}] overlaps previously visited chain index {chain_idx_usize} (sym {cur_sym_u64})"
+                    ),
+                ));
+            }
+            visited[chain_idx_usize] = true;
+
+            let c_off = chains_rel_usize
+                .checked_add(chain_idx_usize.checked_mul(4).ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+                        "DT_GNU_HASH chain byte offset overflow",
+                    )
+                })?)
+                .ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+                        "DT_GNU_HASH chain byte offset overflow",
+                    )
+                })?;
+            let chain_val = read_u32_le(full_table, c_off).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+                    format!(
+                        "DT_GNU_HASH chain[{chain_idx_usize}] exceeds mapped PT_LOAD file bounds"
+                    ),
+                )
+            })?;
+            if (chain_val & 1) != 0 {
+                break;
+            }
+            chain_idx_u64 = chain_idx_u64.checked_add(1).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+                    "DT_GNU_HASH chain index overflow",
+                )
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_dynsym_hash_tables(
+    elf_bytes: &[u8],
+    phdrs: &[Elf64Phdr],
+    dyn_info: &DynamicInfo,
+    dt_symtab_vaddr: u64,
+    dynsym_count: u64,
+) -> Result<(), PccElfError> {
+    if dyn_info.dt_hash.is_none() && dyn_info.dt_gnu_hash.is_none() {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_MISSING_DYNSYM_HASH",
+            format!(
+                "PT_DYNAMIC specifies DT_SYMTAB (0x{dt_symtab_vaddr:x}) without required DT_HASH or DT_GNU_HASH symbol-count table"
+            ),
+        ));
+    }
+    if let Some(dt_hash_vaddr) = dyn_info.dt_hash {
+        validate_dt_hash_extent(
+            elf_bytes,
+            phdrs,
+            dt_hash_vaddr,
+            dt_symtab_vaddr,
+            dynsym_count,
+        )?;
+    }
+    if let Some(dt_gnu_hash_vaddr) = dyn_info.dt_gnu_hash {
+        validate_dt_gnu_hash_extent(
+            elf_bytes,
+            phdrs,
+            dt_gnu_hash_vaddr,
+            dt_symtab_vaddr,
+            dynsym_count,
+        )?;
+    }
+    Ok(())
 }
 
 /// Maps every allowlisted x86_64 relocation type to its exact System V ABI write width in bytes.
@@ -2077,12 +2563,11 @@ fn extract_loader_view_symbol_text(
         ));
     }
 
-    let dyn_sym = find_symbol_in_table(elf, dynsym, fn_name, ".dynsym")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_PCC_DYNSYM_MISSING",
-            format!("defined symbol `{fn_name}` not found in `.dynsym`"),
-        )
-    })?;
+    // Validate `.dynsym` ABI stride and establish the complete loader-visible `.dynsym` extent
+    // via `PT_LOAD` backing bytes + `DT_HASH` / `DT_GNU_HASH` BEFORE scanning for IFUNCs,
+    // weak bindings, duplicate names, or resolving `fn_name` (R27 P1-A).
+    let dynsym_entsize = validate_symtab_stride(dynsym, ".dynsym")?;
+    let dynsym_count = (dynsym.data.len() / dynsym_entsize) as u64;
 
     // Cross-check PT_LOAD backing bytes for DT_SYMTAB & DT_STRTAB against .dynsym & .dynstr.
     let pt_dynsym = vaddr_range_to_file_slice(elf_bytes, &elf.phdrs, dt_symtab, dynsym.sh_size)
@@ -2111,6 +2596,15 @@ fn extract_loader_view_symbol_text(
             "PT_LOAD bytes at DT_STRTAB disagree with .dynstr section bytes",
         ));
     }
+
+    validate_dynsym_hash_tables(elf_bytes, &elf.phdrs, &dyn_info, dt_symtab, dynsym_count)?;
+
+    let dyn_sym = find_symbol_in_table(elf, dynsym, fn_name, ".dynsym")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_DYNSYM_MISSING",
+            format!("defined symbol `{fn_name}` not found in `.dynsym`"),
+        )
+    })?;
 
     if dyn_sym.st_size == 0 {
         return Err(PccElfError::new(
@@ -6330,6 +6824,14 @@ mod tests {
         text_load_align_override: Option<u64>,
         /// Extra `PT_LOAD` program headers `(p_flags, p_offset, p_vaddr, p_filesz, p_memsz, p_align)`.
         extra_pt_loads: Vec<(u32, u64, u64, u64, u64, u64)>,
+        /// Omit the default SysV `DT_HASH` table (for testing missing hash or `DT_GNU_HASH`-only ELFs).
+        omit_dt_hash: bool,
+        /// Optional raw bytes override for SysV `DT_HASH` mapped in the RO `PT_LOAD` segment.
+        dt_hash_raw_override: Option<Vec<u8>>,
+        /// Optional raw bytes for `DT_GNU_HASH` mapped in the RO `PT_LOAD` segment.
+        dt_gnu_hash_raw_override: Option<Vec<u8>>,
+        /// Optional raw bytes appended immediately after `.dynsym` in RO `PT_LOAD` without growing `SHT_DYNSYM.sh_size`.
+        dynsym_trailing_hidden_bytes: Vec<u8>,
     }
 
     impl Default for SyntheticDynOpts {
@@ -6375,6 +6877,10 @@ mod tests {
                 text_load_size_override: None,
                 text_load_align_override: None,
                 extra_pt_loads: Vec::new(),
+                omit_dt_hash: false,
+                dt_hash_raw_override: None,
+                dt_gnu_hash_raw_override: None,
+                dynsym_trailing_hidden_bytes: Vec::new(),
             }
         }
     }
@@ -6499,9 +7005,45 @@ mod tests {
         let dynsym_off = align_up(elf.len(), 8).unwrap();
         elf.resize(dynsym_off, 0);
         elf.extend_from_slice(&dynsym);
+        if !opts.dynsym_trailing_hidden_bytes.is_empty() {
+            elf.extend_from_slice(&opts.dynsym_trailing_hidden_bytes);
+        }
 
         let dynstr_off = elf.len();
         elf.extend_from_slice(&dynstr);
+
+        let dt_hash_off = if let Some(raw) = &opts.dt_hash_raw_override {
+            let off = align_up(elf.len(), 4).unwrap();
+            elf.resize(off, 0);
+            elf.extend_from_slice(raw);
+            Some(off)
+        } else if !opts.omit_dt_hash {
+            let nchain = (dynsym.len() / ELF64_SYM_SIZE) as u32;
+            let nbucket: u32 = 1;
+            let mut hash_buf = Vec::with_capacity(8 + ((nbucket + nchain) as usize) * 4);
+            hash_buf.extend_from_slice(&nbucket.to_le_bytes());
+            hash_buf.extend_from_slice(&nchain.to_le_bytes());
+            let first_sym: u32 = if nchain > 1 { 1 } else { 0 };
+            hash_buf.extend_from_slice(&first_sym.to_le_bytes());
+            for i in 0..nchain {
+                let next: u32 = if i == 0 || i + 1 >= nchain { 0 } else { i + 1 };
+                hash_buf.extend_from_slice(&next.to_le_bytes());
+            }
+            let off = align_up(elf.len(), 4).unwrap();
+            elf.resize(off, 0);
+            elf.extend_from_slice(&hash_buf);
+            Some(off)
+        } else {
+            None
+        };
+
+        let dt_gnu_hash_off = opts.dt_gnu_hash_raw_override.as_ref().map(|raw| {
+            let off = align_up(elf.len(), 8).unwrap();
+            elf.resize(off, 0);
+            elf.extend_from_slice(raw);
+            off
+        });
+
         let ro_filesz = elf.len() as u64;
 
         // Place .text at offset 0x1000 matching vaddr 0x1000
@@ -6537,6 +7079,12 @@ mod tests {
             dynstr_off as u64
         };
         dyn_entries.push((DT_STRTAB, strtab_dt));
+        if let Some(hash_off) = dt_hash_off {
+            dyn_entries.push((DT_HASH, hash_off as u64));
+        }
+        if let Some(gnu_hash_off) = dt_gnu_hash_off {
+            dyn_entries.push((DT_GNU_HASH, gnu_hash_off as u64));
+        }
         if opts.add_dt_needed {
             dyn_entries.push((DT_NEEDED, 1));
         }
@@ -9455,5 +10003,402 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 .expect_err("non-56 e_phentsize must reject before allocation");
             assert_eq!(err_ent.code, "E_PCC_NOT_ELF64");
         }
+    }
+
+    #[test]
+    fn r27_p1_a_validates_dt_hash_and_dt_gnu_hash_dynsym_extent() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+
+        let encode_sysv_hash = |nbucket: u32, nchain: u32, buckets: &[u32], chains: &[u32]| {
+            let mut buf = Vec::with_capacity(8 + (buckets.len() + chains.len()) * 4);
+            buf.extend_from_slice(&nbucket.to_le_bytes());
+            buf.extend_from_slice(&nchain.to_le_bytes());
+            for &b in buckets {
+                buf.extend_from_slice(&b.to_le_bytes());
+            }
+            for &c in chains {
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+            buf
+        };
+
+        let encode_gnu_hash =
+            |nbuckets: u32, symoffset: u32, bloom_size: u32, bloom_shift: u32, bloom: &[u64], buckets: &[u32], chains: &[u32]| {
+                let mut buf = Vec::with_capacity(
+                    16 + bloom.len() * 8 + (buckets.len() + chains.len()) * 4,
+                );
+                buf.extend_from_slice(&nbuckets.to_le_bytes());
+                buf.extend_from_slice(&symoffset.to_le_bytes());
+                buf.extend_from_slice(&bloom_size.to_le_bytes());
+                buf.extend_from_slice(&bloom_shift.to_le_bytes());
+                for &w in bloom {
+                    buf.extend_from_slice(&w.to_le_bytes());
+                }
+                for &b in buckets {
+                    buf.extend_from_slice(&b.to_le_bytes());
+                }
+                for &c in chains {
+                    buf.extend_from_slice(&c.to_le_bytes());
+                }
+                buf
+            };
+
+        // Construct a hidden trailing `STT_GNU_IFUNC` symbol (24 bytes) placed right after
+        // `SHT_DYNSYM` inside mapped RO `PT_LOAD` memory without increasing `SHT_DYNSYM.sh_size`.
+        let mut hidden_ifunc_sym = Vec::with_capacity(ELF64_SYM_SIZE);
+        hidden_ifunc_sym.extend_from_slice(&1u32.to_le_bytes()); // st_name -> "sum_ab"
+        hidden_ifunc_sym.push((1u8 << 4) | STT_GNU_IFUNC); // STB_GLOBAL | STT_GNU_IFUNC
+        hidden_ifunc_sym.push(0); // st_other
+        hidden_ifunc_sym.extend_from_slice(&3u16.to_le_bytes()); // shndx = .text
+        hidden_ifunc_sym.extend_from_slice(&0x1000u64.to_le_bytes()); // st_value
+        hidden_ifunc_sym.extend_from_slice(&(code.len() as u64).to_le_bytes()); // st_size
+
+        // 1. DT_HASH.nchain > SHT_DYNSYM.sh_size / 24 (hiding a trailing STT_GNU_IFUNC symbol!)
+        //    MUST fail closed with `E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH`.
+        let hidden_dt_hash_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dynsym_trailing_hidden_bytes: hidden_ifunc_sym.clone(),
+                dt_hash_raw_override: Some(encode_sysv_hash(1, 3, &[1], &[0, 2, 0])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&hidden_dt_hash_elf, "sum_ab")
+                .expect_err("DT_HASH.nchain > dynsym_count hiding IFUNC must fail closed")
+                .code,
+            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &hidden_dt_hash_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("loader-view DT_HASH.nchain > dynsym_count must fail closed")
+            .code,
+            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH"
+        );
+
+        // 1b. DT_HASH.nchain < SHT_DYNSYM.sh_size / 24 also fails closed.
+        let short_dt_hash_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_hash_raw_override: Some(encode_sysv_hash(1, 1, &[0], &[0])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&short_dt_hash_elf, "sum_ab")
+                .expect_err("DT_HASH.nchain < dynsym_count must fail closed")
+                .code,
+            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH"
+        );
+
+        // 2. DT_HASH bucket or chain pointing >= nchain MUST be rejected (`E_PCC_ELF_BAD_DYNSYM_HASH`).
+        let bad_bucket_hash_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_hash_raw_override: Some(encode_sysv_hash(1, 2, &[2], &[0, 0])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&bad_bucket_hash_elf, "sum_ab")
+                .expect_err("DT_HASH bucket >= nchain must fail closed")
+                .code,
+            "E_PCC_ELF_BAD_DYNSYM_HASH"
+        );
+
+        let bad_chain_hash_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_hash_raw_override: Some(encode_sysv_hash(1, 2, &[1], &[0, 2])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&bad_chain_hash_elf, "sum_ab")
+                .expect_err("DT_HASH chain >= nchain must fail closed")
+                .code,
+            "E_PCC_ELF_BAD_DYNSYM_HASH"
+        );
+
+        // 2b. Duplicate DT_HASH and nbucket == 0 fail closed (`E_PCC_ELF_BAD_DYNSYM_HASH`).
+        let dup_dt_hash_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                extra_dyn_entries: vec![(DT_HASH, 0x100)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&dup_dt_hash_elf, "sum_ab")
+                .expect_err("duplicate DT_HASH must fail closed")
+                .code,
+            "E_PCC_ELF_BAD_DYNSYM_HASH"
+        );
+
+        let zero_bucket_hash_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_hash_raw_override: Some(encode_sysv_hash(0, 2, &[], &[0, 0])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&zero_bucket_hash_elf, "sum_ab")
+                .expect_err("DT_HASH nbucket == 0 must fail closed")
+                .code,
+            "E_PCC_ELF_BAD_DYNSYM_HASH"
+        );
+
+        // 3. DT_GNU_HASH bucket pointing >= dynsym_count (to hidden trailing IFUNC) MUST fail closed.
+        let gnu_oob_bucket_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                omit_dt_hash: true,
+                dynsym_trailing_hidden_bytes: hidden_ifunc_sym.clone(),
+                dt_gnu_hash_raw_override: Some(encode_gnu_hash(
+                    1,
+                    1,
+                    1,
+                    6,
+                    &[0xffff_ffff_ffff_ffff],
+                    &[2],
+                    &[0x1234_5678, 0x1234_5679],
+                )),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&gnu_oob_bucket_elf, "sum_ab")
+                .expect_err("DT_GNU_HASH bucket >= dynsym_count must fail closed")
+                .code,
+            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH"
+        );
+
+        // 3b. DT_GNU_HASH chain missing stop bit so chain walks past dynsym_count into hidden IFUNC
+        //     MUST fail closed with `E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH`.
+        let gnu_no_stop_bit_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                omit_dt_hash: true,
+                dynsym_trailing_hidden_bytes: hidden_ifunc_sym.clone(),
+                dt_gnu_hash_raw_override: Some(encode_gnu_hash(
+                    1,
+                    1,
+                    1,
+                    6,
+                    &[0xffff_ffff_ffff_ffff],
+                    &[1],
+                    &[0x1234_5678, 0x1234_5679], // chain[0] LSB=0 -> walks to hidden sym 2!
+                )),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&gnu_no_stop_bit_elf, "sum_ab")
+                .expect_err("DT_GNU_HASH chain missing stop bit must fail closed")
+                .code,
+            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &gnu_no_stop_bit_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("loader-view DT_GNU_HASH missing stop bit must fail closed")
+            .code,
+            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH"
+        );
+
+        // 3c. DT_GNU_HASH symoffset > dynsym_count fails closed (`E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH`),
+        //     and bloom_size == 0 / bucket < symoffset / overlapping buckets / duplicate DT_GNU_HASH fail closed.
+        let gnu_bad_symoffset_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                omit_dt_hash: true,
+                dt_gnu_hash_raw_override: Some(encode_gnu_hash(1, 3, 1, 6, &[1], &[0], &[])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&gnu_bad_symoffset_elf, "sum_ab")
+                .expect_err("DT_GNU_HASH symoffset > dynsym_count must fail closed")
+                .code,
+            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH"
+        );
+
+        let gnu_zero_bloom_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                omit_dt_hash: true,
+                dt_gnu_hash_raw_override: Some(encode_gnu_hash(1, 1, 0, 6, &[], &[1], &[1])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&gnu_zero_bloom_elf, "sum_ab")
+                .expect_err("DT_GNU_HASH bloom_size == 0 must fail closed")
+                .code,
+            "E_PCC_ELF_BAD_DYNSYM_HASH"
+        );
+
+        let gnu_overlapping_buckets_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                omit_dt_hash: true,
+                dt_gnu_hash_raw_override: Some(encode_gnu_hash(
+                    2,
+                    1,
+                    1,
+                    6,
+                    &[1],
+                    &[1, 1],
+                    &[0x1234_5679],
+                )),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&gnu_overlapping_buckets_elf, "sum_ab")
+                .expect_err("DT_GNU_HASH overlapping buckets must fail closed")
+                .code,
+            "E_PCC_ELF_BAD_DYNSYM_HASH"
+        );
+
+        // 4. PT_DYNAMIC with DT_SYMTAB lacking BOTH DT_HASH and DT_GNU_HASH MUST fail closed
+        //    with `E_PCC_ELF_MISSING_DYNSYM_HASH`.
+        let missing_hash_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                omit_dt_hash: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&missing_hash_elf, "sum_ab")
+                .expect_err("DT_SYMTAB without DT_HASH or DT_GNU_HASH must fail closed")
+                .code,
+            "E_PCC_ELF_MISSING_DYNSYM_HASH"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &missing_hash_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("loader-view DT_SYMTAB without hash table must fail closed")
+            .code,
+            "E_PCC_ELF_MISSING_DYNSYM_HASH"
+        );
+
+        // 5. Valid DT_HASH-only, valid DT_GNU_HASH-only (including multi-symbol chain),
+        //    and valid BOTH DT_HASH + DT_GNU_HASH matching dynsym_count MUST succeed!
+        let valid_sysv_elf =
+            build_synthetic_elf64_dyn("sum_ab", &code, &SyntheticDynOpts::default());
+        assert_eq!(
+            extract_elf_symbol_text(&valid_sysv_elf, "sum_ab")
+                .expect("valid DT_HASH matching dynsym_count must succeed")
+                .bytes,
+            code
+        );
+
+        let valid_gnu_only_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                omit_dt_hash: true,
+                extra_dynsym_entries: vec![(
+                    "helper_fn".to_string(),
+                    (1u8 << 4) | 2u8, // STB_GLOBAL | STT_FUNC
+                    3,
+                    0x1000,
+                    code.len() as u64,
+                )],
+                dt_gnu_hash_raw_override: Some(encode_gnu_hash(
+                    2,
+                    1,
+                    1,
+                    6,
+                    &[0xffff_ffff_ffff_ffff],
+                    &[1, 0],
+                    &[0x1111_1110, 0x2222_2221], // sym 1 -> sym 2 (stop bit = 1)
+                )),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &valid_gnu_only_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect("valid DT_GNU_HASH matching 3-symbol .dynsym must succeed")
+            .bytes,
+            code
+        );
+
+        let valid_both_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_gnu_hash_raw_override: Some(encode_gnu_hash(
+                    1,
+                    1,
+                    1,
+                    6,
+                    &[0xffff_ffff_ffff_ffff],
+                    &[1],
+                    &[0xabcd_ef01], // stop bit set at sym 1
+                )),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&valid_both_elf, "sum_ab")
+                .expect("valid DT_HASH + DT_GNU_HASH matching dynsym_count must succeed")
+                .bytes,
+            code
+        );
+
+        // 5b. Valid DT_HASH paired with mismatched DT_GNU_HASH STILL fails closed!
+        let mixed_mismatch_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dynsym_trailing_hidden_bytes: hidden_ifunc_sym,
+                dt_gnu_hash_raw_override: Some(encode_gnu_hash(
+                    1,
+                    1,
+                    1,
+                    6,
+                    &[0xffff_ffff_ffff_ffff],
+                    &[1],
+                    &[0xabcd_ef00, 0xabcd_ef01], // missing stop bit on sym 1
+                )),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&mixed_mismatch_elf, "sum_ab")
+                .expect_err("valid DT_HASH + mismatched DT_GNU_HASH must fail closed")
+                .code,
+            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH"
+        );
     }
 }
