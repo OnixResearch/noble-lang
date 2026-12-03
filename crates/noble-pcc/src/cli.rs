@@ -277,6 +277,72 @@ pub fn parse_resolve_and_check_call_args(
 ///
 /// Returns `true` if `args[1]` matched a PCC subcommand (and was executed), or `false` if
 /// `args[1]` is not a `noble-pcc` subcommand.
+/// Strictly parse `verify-leaf-pcc` arguments using `cli_arg_val_checked` on every value-taking
+/// flag so trailing valueless flags (e.g. `--symbol foo --vaddr`) or duplicate singleton flags
+/// ALWAYS fail closed with `E_USAGE` instead of silently selecting an alternate extraction policy
+/// (R13 #5).
+pub fn parse_verify_leaf_pcc_args(rest: &[String]) -> Result<VerifyLeafPccArgs, PccElfError> {
+    let leaf_raw = cli_arg_val_checked(rest, "--leaf")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "verify-leaf-pcc requires --leaf <resp_index_lf_avx512|fnv1a_hash_u8|bytes_eq_avx512|rfc1071_cksum_u8|virtio_rx_consume_validate|virtio_rx_recycle_avail> --elf <PATH> (--vaddr <HEX_OR_DEC> | --symbol <SYM>) [--out <RECEIPT.json>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel]",
+        )
+    })?;
+    let leaf = LeafKernel::parse_cli(&leaf_raw)?;
+    let elf_path = PathBuf::from(cli_arg_val_checked(rest, "--elf")?.ok_or_else(|| {
+        PccElfError::new("E_USAGE", "verify-leaf-pcc requires --elf <PATH>")
+    })?);
+    let vaddr_arg = cli_arg_val_checked(rest, "--vaddr")?;
+    let sym_arg = cli_arg_val_checked(rest, "--symbol")?;
+    let target = match (vaddr_arg, sym_arg) {
+        (Some(raw_v), None) => LeafElfTarget::Vaddr(parse_vaddr_dec_or_hex(&raw_v)?),
+        (None, Some(sym)) => LeafElfTarget::Symbol(sym),
+        (Some(_), Some(_)) => {
+            return Err(PccElfError::new(
+                "E_USAGE",
+                "verify-leaf-pcc accepts either --vaddr or --symbol, not both",
+            ));
+        }
+        (None, None) => {
+            return Err(PccElfError::new(
+                "E_USAGE",
+                "verify-leaf-pcc requires either --vaddr <HEX_OR_DEC> or --symbol <SYM>",
+            ));
+        }
+    };
+    let proof_dir = PathBuf::from(
+        cli_arg_val_checked(rest, "--proof-dir")?.unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+    );
+    let lean_bin = PathBuf::from(
+        cli_arg_val_checked(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+    );
+    let olean_dir = cli_arg_val_checked(rest, "--olean-dir")?.map(PathBuf::from);
+    let out_path = cli_arg_val_checked(rest, "--out")?.map(PathBuf::from);
+    let independent_kernel = cli_has_flag(rest, "--independent-kernel");
+    let timeout_ms = match cli_arg_val_checked(rest, "--timeout-ms")? {
+        Some(raw) => raw.parse::<u64>().map_err(|_| {
+            PccElfError::new(
+                "E_USAGE",
+                format!("verify-leaf-pcc --timeout-ms requires an unsigned integer, got `{raw}`"),
+            )
+        })?,
+        None => DEFAULT_LEAF_LEAN_TIMEOUT_MS,
+    };
+    let trust = parse_lean_trust_options(rest)?;
+    Ok(VerifyLeafPccArgs {
+        leaf,
+        elf_path,
+        target,
+        proof_dir,
+        lean_bin,
+        olean_dir,
+        out_path,
+        independent_kernel,
+        timeout_ms,
+        trust,
+    })
+}
+
 pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
     let sub = match args.get(1).map(String::as_str) {
         Some(s) => s,
@@ -993,114 +1059,20 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             true
         }
         "verify-leaf-pcc" => {
-            let leaf_raw = match cli_arg_val(rest, "--leaf") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-leaf-pcc requires --leaf <resp_index_lf_avx512|fnv1a_hash_u8|bytes_eq_avx512|rfc1071_cksum_u8|virtio_rx_consume_validate|virtio_rx_recycle_avail> --elf <PATH> (--vaddr <HEX_OR_DEC> | --symbol <SYM>) [--out <RECEIPT.json>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel]"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let leaf = match LeafKernel::parse_cli(&leaf_raw) {
-                Ok(l) => l,
+            let largs = match parse_verify_leaf_pcc_args(rest) {
+                Ok(a) => a,
                 Err(err) => {
+                    let status = if err.code == "E_USAGE" {
+                        "error"
+                    } else {
+                        "rejected"
+                    };
                     println!(
                         "{}",
-                        serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
+                        serde_json::json!({"status":status,"verified":false,"error_code":err.code,"error":err.message})
                     );
                     std::process::exit(2);
                 }
-            };
-            let elf_path = match cli_arg_val(rest, "--elf") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-leaf-pcc requires --elf <PATH>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let vaddr_arg = cli_arg_val(rest, "--vaddr");
-            let sym_arg = cli_arg_val(rest, "--symbol");
-            let target = match (vaddr_arg, sym_arg) {
-                (Some(raw_v), None) if !raw_v.trim().is_empty() && !raw_v.starts_with("--") => {
-                    match parse_vaddr_dec_or_hex(&raw_v) {
-                        Ok(v) => LeafElfTarget::Vaddr(v),
-                        Err(err) => {
-                            println!(
-                                "{}",
-                                serde_json::json!({"status":"error","verified":false,"error_code":err.code,"error":err.message})
-                            );
-                            std::process::exit(2);
-                        }
-                    }
-                }
-                (None, Some(sym)) if !sym.trim().is_empty() && !sym.starts_with("--") => {
-                    LeafElfTarget::Symbol(sym)
-                }
-                (Some(_), Some(_)) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-leaf-pcc accepts either --vaddr or --symbol, not both"})
-                    );
-                    std::process::exit(2);
-                }
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-leaf-pcc requires either --vaddr <HEX_OR_DEC> or --symbol <SYM>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let proof_dir = PathBuf::from(
-                cli_arg_val(rest, "--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
-            );
-            let lean_bin = PathBuf::from(
-                cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
-            );
-            let olean_dir = cli_arg_val(rest, "--olean-dir").map(PathBuf::from);
-            let out_path = cli_arg_val(rest, "--out").map(PathBuf::from);
-            if cli_has_flag(rest, "--out")
-                && out_path
-                    .as_deref()
-                    .and_then(|p| p.to_str())
-                    .is_none_or(|v| v.trim().is_empty() || v.starts_with("--"))
-            {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-leaf-pcc --out requires <RECEIPT.json>"})
-                );
-                std::process::exit(2);
-            }
-            let independent_kernel = cli_has_flag(rest, "--independent-kernel");
-            let timeout_ms = cli_arg_val(rest, "--timeout-ms")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(DEFAULT_LEAF_LEAN_TIMEOUT_MS);
-            let trust = match parse_lean_trust_options(rest) {
-                Ok(t) => t,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let largs = VerifyLeafPccArgs {
-                leaf,
-                elf_path,
-                target,
-                proof_dir,
-                lean_bin,
-                olean_dir,
-                out_path,
-                independent_kernel,
-                timeout_ms,
-                trust,
             };
             match run_verify_leaf_pcc(&largs) {
                 Ok(receipt) => {
@@ -1656,5 +1628,95 @@ mod tests {
             parse_lean_trust_options(&to_args(&["--allow-unpinned-base-cache"]))
                 .expect("valid --allow-unpinned-base-cache must parse");
         assert!(trust_unpinned_cache.allow_unpinned_base_cache);
+
+        // R13 #5: verify-leaf-pcc MUST use cli_arg_val_checked for --vaddr, --symbol, and all
+        // remaining value-taking flags so a trailing valueless --vaddr alongside --symbol rejects
+        // with E_USAGE instead of silently selecting symbol extraction!
+        let err_trailing_vaddr = parse_verify_leaf_pcc_args(&to_args(&[
+            "--leaf",
+            "fnv1a_hash_u8",
+            "--elf",
+            "/tmp/kernel.elf",
+            "--symbol",
+            "fnv1a_hash_u8",
+            "--vaddr",
+        ]))
+        .expect_err("trailing valueless --vaddr alongside --symbol MUST fail with E_USAGE");
+        assert_eq!(err_trailing_vaddr.code, "E_USAGE");
+
+        let err_vaddr_followed_by_flag = parse_verify_leaf_pcc_args(&to_args(&[
+            "--leaf",
+            "fnv1a_hash_u8",
+            "--elf",
+            "/tmp/kernel.elf",
+            "--vaddr",
+            "--symbol",
+            "fnv1a_hash_u8",
+        ]))
+        .expect_err("--vaddr followed by --symbol MUST fail with E_USAGE");
+        assert_eq!(err_vaddr_followed_by_flag.code, "E_USAGE");
+
+        let err_both_modes = parse_verify_leaf_pcc_args(&to_args(&[
+            "--leaf",
+            "fnv1a_hash_u8",
+            "--elf",
+            "/tmp/kernel.elf",
+            "--vaddr",
+            "0x100000",
+            "--symbol",
+            "fnv1a_hash_u8",
+        ]))
+        .expect_err("both --vaddr and --symbol MUST fail with E_USAGE");
+        assert_eq!(err_both_modes.code, "E_USAGE");
+
+        let err_dup_vaddr = parse_verify_leaf_pcc_args(&to_args(&[
+            "--leaf",
+            "fnv1a_hash_u8",
+            "--elf",
+            "/tmp/kernel.elf",
+            "--vaddr",
+            "0x100000",
+            "--vaddr",
+            "0x200000",
+        ]))
+        .expect_err("duplicate --vaddr MUST fail with E_USAGE");
+        assert_eq!(err_dup_vaddr.code, "E_USAGE");
+
+        let err_trailing_olean = parse_verify_leaf_pcc_args(&to_args(&[
+            "--leaf",
+            "fnv1a_hash_u8",
+            "--elf",
+            "/tmp/kernel.elf",
+            "--symbol",
+            "fnv1a_hash_u8",
+            "--olean-dir",
+        ]))
+        .expect_err("trailing valueless --olean-dir MUST fail with E_USAGE");
+        assert_eq!(err_trailing_olean.code, "E_USAGE");
+
+        let ok_vaddr = parse_verify_leaf_pcc_args(&to_args(&[
+            "--leaf",
+            "fnv1a_hash_u8",
+            "--elf",
+            "/tmp/kernel.elf",
+            "--vaddr",
+            "0x100000",
+        ]))
+        .expect("valid --vaddr mode must parse");
+        assert_eq!(ok_vaddr.target, LeafElfTarget::Vaddr(0x100000));
+
+        let ok_sym = parse_verify_leaf_pcc_args(&to_args(&[
+            "--leaf",
+            "fnv1a_hash_u8",
+            "--elf",
+            "/tmp/kernel.elf",
+            "--symbol",
+            "fnv1a_hash_u8",
+        ]))
+        .expect("valid --symbol mode must parse");
+        assert_eq!(
+            ok_sym.target,
+            LeafElfTarget::Symbol("fnv1a_hash_u8".to_string())
+        );
     }
 }

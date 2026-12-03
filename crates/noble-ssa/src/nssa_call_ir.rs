@@ -686,43 +686,69 @@ pub enum CalleeStorePriorPin {
     Exact(Blake3Hex),
 }
 
-/// Exclusive RAII lockfile guard serializing scalar `CalleeRegistry` store mutations (R12 P1 #3).
+/// Derive ONE canonical cross-publisher lockfile path for a resolved store index JSON path:
+/// `<canon_dir>/<dest_file_name>.noble-store.lock` (R13 #1).
 ///
-/// Acquired via exclusive `OpenOptions::create_new(true)` on `.callee-store.lock` inside the
-/// canonical store directory and released unconditionally on `Drop`.
+/// Used by BOTH `CalleeStoreLock` (scalar) and `StoreWorldStoreLock` (StoreWorld) so scalar and
+/// StoreWorld publishers ALWAYS serialize on the exact same lockfile when targeting the same
+/// destination index file.
+pub fn canonical_store_lock_path(store_json_path: &Path) -> Result<(PathBuf, PathBuf), CallError> {
+    let parent = store_json_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = store_json_path.file_name().ok_or_else(|| {
+        CallError::new(
+            "E_CALL_STORE_INVALID",
+            format!("invalid store JSON path {}", store_json_path.display()),
+        )
+    })?;
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CallError::new(
+                "E_CALL_STORE_IO",
+                format!("failed creating store dir {}: {e}", parent.display()),
+            )
+        })?;
+    }
+    let canon_dir = std::fs::canonicalize(parent).map_err(|e| {
+        CallError::new(
+            "E_CALL_STORE_IO",
+            format!("failed canonicalizing store dir {}: {e}", parent.display()),
+        )
+    })?;
+    let canon_store_json = canon_dir.join(file_name);
+    let lock_path = canon_dir.join(format!("{}.noble-store.lock", file_name.to_string_lossy()));
+    Ok((canon_store_json, lock_path))
+}
+
+/// Exclusive RAII lockfile guard serializing scalar `CalleeRegistry` store mutations (R12 P1 #3 + R13 #1).
+///
+/// Acquired via exclusive `OpenOptions::create_new(true)` on `<dest_file_name>.noble-store.lock`
+/// inside the canonical store directory (shared with `StoreWorldStoreLock`) and released
+/// unconditionally on `Drop`.
 #[derive(Debug)]
 pub struct CalleeStoreLock {
-    canon_store_dir: PathBuf,
+    canon_store_json: PathBuf,
     lock_path: PathBuf,
 }
 
 impl CalleeStoreLock {
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
+
+    pub fn canon_store_json(&self) -> &Path {
+        &self.canon_store_json
+    }
+
     pub fn acquire(
-        store_dir: &Path,
+        store_path: &Path,
         max_attempts: usize,
         backoff: Duration,
     ) -> Result<Self, CallError> {
-        if !store_dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(store_dir).map_err(|e| {
-                CallError::new(
-                    "E_CALL_STORE_IO",
-                    format!(
-                        "failed creating callee store dir {}: {e}",
-                        store_dir.display()
-                    ),
-                )
-            })?;
-        }
-        let canon_store_dir = std::fs::canonicalize(store_dir).map_err(|e| {
-            CallError::new(
-                "E_CALL_STORE_IO",
-                format!(
-                    "failed canonicalizing callee store dir {}: {e}",
-                    store_dir.display()
-                ),
-            )
-        })?;
-        let lock_path = canon_store_dir.join(".callee-store.lock");
+        let (store_json, _root_dir) = CalleeRegistry::resolve_store_paths(store_path);
+        let (canon_store_json, lock_path) = canonical_store_lock_path(&store_json)?;
         let pid = std::process::id();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -738,7 +764,7 @@ impl CalleeStoreLock {
                     let _ = writeln!(f, "pid={pid} ts_ns={nanos}");
                     let _ = f.sync_all();
                     return Ok(Self {
-                        canon_store_dir,
+                        canon_store_json,
                         lock_path,
                     });
                 }
@@ -765,6 +791,27 @@ impl CalleeStoreLock {
                 lock_path.display()
             ),
         ))
+    }
+}
+
+/// Result of registering a certified callee record into `CalleeRegistry` (R13 #2).
+#[derive(Debug)]
+pub enum CalleeRegistrationOutcome<'a> {
+    /// Newly inserted into the registry.
+    Inserted(&'a CalleeRecord),
+    /// A semantically equivalent record was already committed; returns the exact committed record.
+    AlreadyPresent(&'a CalleeRecord),
+}
+
+impl<'a> CalleeRegistrationOutcome<'a> {
+    pub fn record(&self) -> &'a CalleeRecord {
+        match self {
+            Self::Inserted(r) | Self::AlreadyPresent(r) => r,
+        }
+    }
+
+    pub fn is_already_present(&self) -> bool {
+        matches!(self, Self::AlreadyPresent(_))
     }
 }
 
@@ -961,11 +1008,124 @@ impl CalleeRegistry {
         self.by_ssa_hash.insert(ssa_blake3, idx);
     }
 
+    /// Semantic equivalence check for deduplicating certified scalar callee records (R13 #2).
+    ///
+    /// Two records are semantically equivalent iff their SSA identity, machine bytes, declared
+    /// arity, stack bound, memory effect, ISA requirement, trust/verification status, and
+    /// `EntryExtentPre`/program/callee bindings all match (allowing alpha-renamed function names).
+    fn records_semantically_equivalent(a: &CalleeRecord, b: &CalleeRecord) -> bool {
+        if a.ssa_blake3 != b.ssa_blake3
+            || a.raw_text_blake3 != b.raw_text_blake3
+            || a.text_blake3 != b.text_blake3
+            || a.arity != b.arity
+            || a.depth != b.depth
+            || a.static_stack_bytes != b.static_stack_bytes
+            || a.memory_effect != b.memory_effect
+            || a.isa_required != b.isa_required
+            || a.independent_kernel_verified != b.independent_kernel_verified
+            || a.trust_model != b.trust_model
+        {
+            return false;
+        }
+        match (&a.origin, &b.origin) {
+            (
+                CalleeOrigin::CertifiedCaller {
+                    depth: da,
+                    parsed_fn: pa,
+                    ..
+                },
+                CalleeOrigin::CertifiedCaller {
+                    depth: db,
+                    parsed_fn: pb,
+                    ..
+                },
+            ) => {
+                da == db
+                    && pa.params.len() == pb.params.len()
+                    && pa
+                        .params
+                        .iter()
+                        .zip(pb.params.iter())
+                        .all(|(x, y)| x.kind == y.kind && x.slot == y.slot)
+                    && pa.entry_pre == pb.entry_pre
+                    && pa.prog == pb.prog
+                    && pa.callees.len() == pb.callees.len()
+                    && pa.callees.iter().zip(pb.callees.iter()).all(|(ca, cb)| {
+                        ca.ssa_blake3 == cb.ssa_blake3
+                            && ca.raw_text_blake3 == cb.raw_text_blake3
+                            && ca.arity == cb.arity
+                            && ca.contract_blake3 == cb.contract_blake3
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Verify recursively that every certified child dependency referenced by any `CertifiedCaller`
+    /// record in this registry is itself admitted in this registry with matching cryptographic
+    /// identity, arity, contract, `EntryExtentPre`, and `lean_module` (R13 #3).
+    pub fn verify_recursive_dependencies(&self) -> Result<(), CallError> {
+        for rec in &self.records {
+            let CalleeOrigin::CertifiedCaller { parsed_fn, .. } = &rec.origin else {
+                continue;
+            };
+            for child in &parsed_fn.callees {
+                let CalleeOrigin::CertifiedCaller {
+                    lean_module: child_mod,
+                    parsed_fn: child_parsed,
+                    ..
+                } = &child.origin
+                else {
+                    continue;
+                };
+                let matched = self.records.iter().any(|cand| {
+                    if cand.ssa_blake3 != child.ssa_blake3
+                        || cand.raw_text_blake3 != child.raw_text_blake3
+                        || cand.arity != child.arity
+                        || cand.depth != child.depth
+                        || cand.static_stack_bytes != child.static_stack_bytes
+                        || cand.isa_required != child.isa_required
+                    {
+                        return false;
+                    }
+                    matches!(
+                        &cand.origin,
+                        CalleeOrigin::CertifiedCaller {
+                            lean_module: cand_mod,
+                            parsed_fn: cand_parsed,
+                            ..
+                        } if cand_mod == child_mod && cand_parsed.entry_pre == child_parsed.entry_pre
+                    )
+                });
+                if !matched {
+                    return Err(CallError::new(
+                        "E_PCC_DEST_STORE_MISSING_DEPENDENCY",
+                        format!(
+                            "scalar callee `{}` depends on certified child `{}` (module=`{}`, ssa={}, raw={}) which is not admitted in the destination callee store",
+                            rec.canonical_name,
+                            child.canonical_name,
+                            child_mod,
+                            child.ssa_blake3,
+                            child.raw_text_blake3
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Register a `noble-pcc`-certified callee record (depth >= 2) after verifying byte/hash
     /// integrity fail-closed. Rejects `CalleeOrigin::Builtin` (`E_CALL_STORE_BUILTIN_FORBIDDEN`)
-    /// so external callers/stores can NEVER inject or spoof built-in kernels. Deduplicates
-    /// idempotently on identical `(ssa_blake3, raw_text_blake3)`.
-    pub fn register_record(&mut self, record: CalleeRecord) -> Result<(), CallError> {
+    /// so external callers/stores can NEVER inject or spoof built-in kernels.
+    ///
+    /// Deduplicates ONLY on full semantic equivalence (`records_semantically_equivalent`), returning
+    /// `CalleeRegistrationOutcome::AlreadyPresent(existing)` with the exact already-committed
+    /// `&CalleeRecord` (R13 #2); rejects conflicting records with `E_CALL_CALLEE_HASH_MISMATCH`.
+    pub fn register_record(
+        &mut self,
+        record: CalleeRecord,
+    ) -> Result<CalleeRegistrationOutcome<'_>, CallError> {
         if matches!(record.origin, CalleeOrigin::Builtin { .. }) {
             return Err(CallError::new(
                 "E_CALL_STORE_BUILTIN_FORBIDDEN",
@@ -977,22 +1137,28 @@ impl CalleeRegistry {
         }
         Self::verify_record_integrity(&record)?;
         if let Some(&existing_idx) = self.by_ssa_hash.get(&record.ssa_blake3) {
-            let existing = &self.records[existing_idx];
-            if existing.raw_text_blake3 == record.raw_text_blake3 {
-                return Ok(());
+            if Self::records_semantically_equivalent(&self.records[existing_idx], &record) {
+                return Ok(CalleeRegistrationOutcome::AlreadyPresent(
+                    &self.records[existing_idx],
+                ));
             }
+            let existing = &self.records[existing_idx];
             return Err(CallError::new(
                 "E_CALL_CALLEE_HASH_MISMATCH",
                 format!(
-                    "conflicting callee record for ssa_blake3 `{}` (existing raw_text={}, new raw_text={})",
-                    record.ssa_blake3, existing.raw_text_blake3, record.raw_text_blake3
+                    "conflicting callee record for ssa_blake3 `{}` (existing raw_text={}, arity={}; new raw_text={}, arity={})",
+                    record.ssa_blake3,
+                    existing.raw_text_blake3,
+                    existing.arity,
+                    record.raw_text_blake3,
+                    record.arity
                 ),
             ));
         }
         let idx = self.records.len();
         self.by_ssa_hash.insert(record.ssa_blake3.clone(), idx);
         self.records.push(record);
-        Ok(())
+        Ok(CalleeRegistrationOutcome::Inserted(&self.records[idx]))
     }
 
     /// Default filename when a directory path is passed for a scalar callee store.
@@ -1142,7 +1308,8 @@ impl CalleeRegistry {
     }
 
     /// Atomically persist all non-builtin certified callee records to disk via exclusive lock +
-    /// prior-index CAS check + exclusive `create_new(true)` temp file + `sync_all()` + rename (R12 P1 #3).
+    /// prior-index CAS check + exclusive `create_new(true)` temp file + `sync_all()` +
+    /// no-replace `hard_link` (`Absent`) or atomic `rename` (`Exact`) (R12 P1 #3 + R13 #1).
     ///
     /// No public library caller can overwrite a scalar callee store index without holding
     /// `CalleeStoreLock` and matching `expected_prior`.
@@ -1151,46 +1318,35 @@ impl CalleeRegistry {
         path: &Path,
         expected_prior: &CalleeStorePriorPin,
     ) -> Result<String, CallError> {
-        let (_store_json, root_dir) = Self::resolve_store_paths(path);
-        let lock = CalleeStoreLock::acquire(&root_dir, 100, Duration::from_millis(20))?;
+        let (store_json, _root_dir) = Self::resolve_store_paths(path);
+        let lock = CalleeStoreLock::acquire(&store_json, 100, Duration::from_millis(20))?;
         self.commit_atomic_cas_with_lock(path, &lock, expected_prior)
     }
 
     /// Atomically persist all non-builtin certified callee records under an already-held
-    /// `CalleeStoreLock` for the same canonical store directory, verifying `expected_prior`
-    /// immediately before atomic rename (R12 P1 #3).
+    /// `CalleeStoreLock` for the same canonical destination index file, verifying `expected_prior`
+    /// immediately before no-replace `hard_link` (`Absent`) or atomic `rename` (`Exact`)
+    /// (R12 P1 #3 + R13 #1).
     pub fn commit_atomic_cas_with_lock(
         &self,
         path: &Path,
         lock: &CalleeStoreLock,
         expected_prior: &CalleeStorePriorPin,
     ) -> Result<String, CallError> {
-        let (store_json, root_dir) = Self::resolve_store_paths(path);
-        let canon_dir = std::fs::canonicalize(&root_dir).map_err(|e| {
-            CallError::new(
-                "E_CALL_STORE_IO",
-                format!(
-                    "failed canonicalizing callee store dir {}: {e}",
-                    root_dir.display()
-                ),
-            )
-        })?;
-        if canon_dir != lock.canon_store_dir {
+        let (store_json, _root_dir) = Self::resolve_store_paths(path);
+        let (canon_store_json, _lock_path) = canonical_store_lock_path(&store_json)?;
+        if canon_store_json != lock.canon_store_json {
             return Err(CallError::new(
                 "E_CALL_STORE_LOCK_MISMATCH",
                 format!(
-                    "CalleeStoreLock directory ({}) does not match commit target directory ({})",
-                    lock.canon_store_dir.display(),
-                    canon_dir.display()
+                    "CalleeStoreLock target ({}) does not match commit target ({})",
+                    lock.canon_store_json.display(),
+                    canon_store_json.display()
                 ),
             ));
         }
-        let store_json_name = store_json
-            .file_name()
-            .ok_or_else(|| CallError::new("E_CALL_STORE_INVALID", "invalid store JSON filename"))?;
-        let canon_store_json = canon_dir.join(store_json_name);
         let current_blake3 = Self::read_index_blake3_if_exists(&canon_store_json)?;
-        match expected_prior {
+        let no_replace = match expected_prior {
             CalleeStorePriorPin::Absent => {
                 if let Some(actual) = current_blake3 {
                     return Err(CallError::new(
@@ -1200,6 +1356,7 @@ impl CalleeRegistry {
                         ),
                     ));
                 }
+                true
             }
             CalleeStorePriorPin::Exact(expected_hex) => {
                 if current_blake3.as_deref() != Some(expected_hex.as_str()) {
@@ -1212,13 +1369,18 @@ impl CalleeRegistry {
                         ),
                     ));
                 }
+                false
             }
-        }
-        self.save_certified_store_with_blake3(&canon_store_json)
+        };
+        self.save_certified_store_with_blake3(&canon_store_json, no_replace)
     }
 
     /// Private unlocked writer; all public mutations MUST go through `commit_atomic_cas*`.
-    fn save_certified_store_with_blake3(&self, store_path: &Path) -> Result<String, CallError> {
+    fn save_certified_store_with_blake3(
+        &self,
+        store_path: &Path,
+        no_replace: bool,
+    ) -> Result<String, CallError> {
         static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
         let (store_json, parent) = Self::resolve_store_paths(store_path);
@@ -1231,6 +1393,7 @@ impl CalleeRegistry {
         for rec in &callees {
             Self::verify_record_integrity(rec)?;
         }
+        self.verify_recursive_dependencies()?;
         let store = CalleeStoreFile {
             schema: CALLEE_STORE_SCHEMA.to_string(),
             callees,
@@ -1294,16 +1457,44 @@ impl CalleeRegistry {
                 format!("exhausted retries creating unique temp callee store for `{file_name}`"),
             )
         })?;
-        std::fs::rename(&tmp_path, &store_json).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            CallError::new(
-                "E_CALL_STORE_IO",
-                format!(
-                    "failed atomically renaming callee store into {}: {e}",
-                    store_json.display()
-                ),
-            )
-        })?;
+        if no_replace {
+            match std::fs::hard_link(&tmp_path, &store_json) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(CallError::new(
+                        "E_PCC_DEST_STORE_PIN_MISMATCH",
+                        format!(
+                            "no-replace Absent first publish refused to overwrite existing callee store {}",
+                            store_json.display()
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(CallError::new(
+                        "E_CALL_STORE_IO",
+                        format!(
+                            "failed no-replace hard-linking callee store into {}: {e}",
+                            store_json.display()
+                        ),
+                    ));
+                }
+            }
+        } else {
+            std::fs::rename(&tmp_path, &store_json).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                CallError::new(
+                    "E_CALL_STORE_IO",
+                    format!(
+                        "failed atomically renaming callee store into {}: {e}",
+                        store_json.display()
+                    ),
+                )
+            })?;
+        }
         Ok(new_blake3)
     }
 
@@ -1384,8 +1575,12 @@ impl CalleeRegistry {
         expected_ssa_blake3: &str,
         label: &str,
     ) -> Result<(), CallError> {
-        let recomputed =
-            compute_canonical_prog_blake3(&parsed_fn.prog, &parsed_fn.callees, &parsed_fn.entry_pre);
+        let recomputed = compute_canonical_prog_blake3(
+            parsed_fn.params.len(),
+            &parsed_fn.prog,
+            &parsed_fn.callees,
+            &parsed_fn.entry_pre,
+        );
         if recomputed != parsed_fn.canonical_ssa_blake3 || recomputed != expected_ssa_blake3 {
             return Err(CallError::new(
                 "E_CALL_CALLEE_HASH_MISMATCH",
@@ -1449,6 +1644,17 @@ impl CalleeRegistry {
             ));
         }
         if let CalleeOrigin::CertifiedCaller { parsed_fn, .. } = &rec.origin {
+            if rec.arity != parsed_fn.params.len() {
+                return Err(CallError::new(
+                    "E_CALL_CALLEE_HASH_MISMATCH",
+                    format!(
+                        "callee `{}` arity ({}) disagrees with parsed_fn.params.len() ({})",
+                        rec.canonical_name,
+                        rec.arity,
+                        parsed_fn.params.len()
+                    ),
+                ));
+            }
             Self::verify_parsed_fn_ssa_integrity(parsed_fn, &rec.ssa_blake3, &rec.canonical_name)?;
         }
         Ok(())
@@ -1888,16 +2094,20 @@ pub struct ParsedScalarCallFn {
     pub canonical_ssa_blake3: String,
 }
 
-/// Compute canonical alpha-normalized BLAKE3 of a `ScalarCallProg` + resolved callees + `EntryExtentPre`.
+/// Compute canonical alpha-normalized BLAKE3 of declared arity + `ScalarCallProg` + resolved
+/// callees + `EntryExtentPre` (R13 #2).
 ///
 /// Renaming variables, renaming the function, changing whitespace, or changing comments yields
-/// the exact same 64-hex BLAKE3 digest!
+/// the exact same 64-hex BLAKE3 digest; changing declared parameter count (`arity`) yields a
+/// distinct digest!
 pub fn compute_canonical_prog_blake3(
+    arity: usize,
     prog: &ScalarCallProg,
     callees: &[ResolvedCallee],
     entry_pre: &EntryExtentPre,
 ) -> String {
     let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(&(arity as u32).to_le_bytes());
     buf.extend_from_slice(&(prog.num_slots as u32).to_le_bytes());
     buf.extend_from_slice(&(prog.frame_bytes as u32).to_le_bytes());
     buf.extend_from_slice(&(prog.ret_slot as u32).to_le_bytes());
@@ -2379,6 +2589,12 @@ impl<'a> Parser<'a> {
         let close_paren = rest.find(')').ok_or_else(|| {
             CallError::new("E_CALL_PARSE", format!("line {line_no}: missing `)`"))
         })?;
+        if close_paren < open_paren {
+            return Err(CallError::new(
+                "E_CALL_PARSE",
+                format!("line {line_no}: malformed parameter list in fn header"),
+            ));
+        }
         let fn_name = rest[..open_paren].trim().to_string();
         if fn_name.is_empty() {
             return Err(CallError::new(
@@ -2387,10 +2603,26 @@ impl<'a> Parser<'a> {
             ));
         }
         let after_paren = rest[close_paren + 1..].trim();
-        if !after_paren.ends_with('{') {
-            return Err(CallError::new(
+        let ret_part = after_paren.strip_suffix('{').ok_or_else(|| {
+            CallError::new(
                 "E_CALL_PARSE",
                 format!("line {line_no}: function header must end with `{{`"),
+            )
+        })?;
+        let ret_ty = ret_part
+            .trim()
+            .strip_prefix("->")
+            .map(str::trim)
+            .ok_or_else(|| {
+                CallError::new(
+                    "E_CALL_INVALID_RETURN_TYPE",
+                    format!("line {line_no}: function header must specify `-> i64 {{`"),
+                )
+            })?;
+        if ret_ty != "i64" {
+            return Err(CallError::new(
+                "E_CALL_INVALID_RETURN_TYPE",
+                format!("line {line_no}: scalar call functions must return `i64`, got `{ret_ty}`"),
             ));
         }
 
@@ -2468,7 +2700,8 @@ impl<'a> Parser<'a> {
             .map(|c| c.depth + 1)
             .max()
             .unwrap_or(1);
-        let canonical_ssa_blake3 = compute_canonical_prog_blake3(&prog, &self.callees, &entry_pre);
+        let canonical_ssa_blake3 =
+            compute_canonical_prog_blake3(params.len(), &prog, &self.callees, &entry_pre);
         Ok(ParsedScalarCallFn {
             fn_name,
             params,
@@ -3896,5 +4129,136 @@ fn id_plus_one(%x: i64) -> i64 {
             "tampered parsed_fn.prog MUST fail closed even when stored ssa_blake3 strings match",
         );
         assert_eq!(err.code, "E_CALL_CALLEE_HASH_MISMATCH");
+    }
+
+    #[test]
+    fn r13_p1_scalar_arity_identity_dedup_return_type_and_no_replace_absent() {
+        let base_reg = CalleeRegistry::with_builtin_proved_kernels();
+
+        // R13 #5: Reject missing or non-i64 return types with E_CALL_INVALID_RETURN_TYPE.
+        for bad_src in [
+            "fn missing_ret(%x: i64) {\n  ret %x\n}\n",
+            "fn bad_u8(%x: i64) -> u8 {\n  ret %x\n}\n",
+            "fn bad_void(%x: i64) -> void {\n  ret %x\n}\n",
+            "fn bad_empty(%x: i64) -> {\n  ret %x\n}\n",
+        ] {
+            let err = parse_nssa_call_fn(bad_src, &base_reg)
+                .expect_err("missing/non-i64 return type MUST fail closed");
+            assert_eq!(
+                err.code, "E_CALL_INVALID_RETURN_TYPE",
+                "unexpected error for `{bad_src}`: {err:?}"
+            );
+        }
+
+        // R13 #2: Different declared arities with identical body MUST get distinct canonical
+        // SSA BLAKE3 hashes and coexist cleanly; alpha-renamed equivalent record returns
+        // AlreadyPresent with the exact already-committed record!
+        let src_a1 = "fn fn_one(%x: i64) -> i64 {\n  %y = i64.add %x, 1\n  ret %y\n}\n";
+        let src_a1_renamed =
+            "fn fn_one_alias(%v: i64) -> i64 {\n  %w = i64.add %v, 1\n  ret %w\n}\n";
+        let src_a2 =
+            "fn fn_two(%x: i64, %unused: i64) -> i64 {\n  %y = i64.add %x, 1\n  ret %y\n}\n";
+
+        let parsed_a1 = parse_nssa_call_fn(src_a1, &base_reg).expect("parse arity-1");
+        let parsed_a1_ren =
+            parse_nssa_call_fn(src_a1_renamed, &base_reg).expect("parse renamed arity-1");
+        let parsed_a2 = parse_nssa_call_fn(src_a2, &base_reg).expect("parse arity-2");
+
+        assert_eq!(
+            parsed_a1.canonical_ssa_blake3, parsed_a1_ren.canonical_ssa_blake3,
+            "alpha-renamed same-arity functions MUST share canonical_ssa_blake3"
+        );
+        assert_ne!(
+            parsed_a1.canonical_ssa_blake3, parsed_a2.canonical_ssa_blake3,
+            "different declared arities MUST produce distinct canonical_ssa_blake3"
+        );
+
+        let text_bytes = vec![0x48u8, 0x89, 0xf8, 0x48, 0x83, 0xc0, 0x01, 0xc3];
+        let mk_rec = |parsed: &ParsedScalarCallFn, src: &str, lean_mod: &str| CalleeRecord {
+            origin: CalleeOrigin::CertifiedCaller {
+                depth: parsed.depth,
+                lean_module: lean_mod.to_string(),
+                lean_linked_callee_fn: format!("{lean_mod}_as_linked_callee"),
+                lean_frame_theorem: format!("{lean_mod}_lifted_frame_preserving"),
+                lean_resource_theorem: Some(format!("{lean_mod}_lifted_resource_sound")),
+                olean_dir: None,
+                olean_blake3: None,
+                parsed_fn: Box::new(parsed.clone()),
+            },
+            canonical_name: parsed.fn_name.clone(),
+            depth: parsed.depth,
+            ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            raw_text_blake3: blake3::hash(&text_bytes).to_hex().to_string(),
+            lean_contract_ident: format!("{lean_mod}.as_linked_callee"),
+            lean_theorem: format!("{lean_mod}.sound"),
+            canonical_ssa_source: src.to_string(),
+            text_bytes: text_bytes.clone(),
+            text_hex: bytes_to_hex(&text_bytes),
+            text_blake3: hash_pcc_text_bytes(&text_bytes),
+            arity: parsed.params.len(),
+            static_stack_bytes: 0,
+            memory_effect: CalleeMemoryEffect::ReadOnly,
+            precond_summary: "EntryExtentPre(depth=1)".to_string(),
+            isa_required: IsaRequirement::BaselineX86_64,
+            independent_kernel_verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+        };
+
+        let mut reg = CalleeRegistry::with_builtin_proved_kernels();
+        let rec1 = mk_rec(&parsed_a1, src_a1, "NoblePccLinked_1111111111111111");
+        let rec1_ren = mk_rec(
+            &parsed_a1_ren,
+            src_a1_renamed,
+            "NoblePccLinked_2222222222222222",
+        );
+        let rec2 = mk_rec(&parsed_a2, src_a2, "NoblePccLinked_3333333333333333");
+
+        let out1 = reg.register_record(rec1).expect("insert arity-1");
+        assert!(!out1.is_already_present());
+        let out2 = reg.register_record(rec2).expect("insert arity-2");
+        assert!(!out2.is_already_present());
+
+        let out_dup = reg
+            .register_record(rec1_ren.clone())
+            .expect("semantically equivalent renamed record MUST return AlreadyPresent");
+        assert!(out_dup.is_already_present());
+        assert_eq!(out_dup.record().canonical_name, "fn_one");
+        match &out_dup.record().origin {
+            CalleeOrigin::CertifiedCaller { lean_module, .. } => {
+                assert_eq!(lean_module, "NoblePccLinked_1111111111111111");
+            }
+            _ => panic!("expected CertifiedCaller"),
+        }
+
+        // Conflicting contract field (e.g. static_stack_bytes) on same (ssa, raw_text) MUST reject!
+        let mut rec1_conflict = rec1_ren;
+        rec1_conflict.static_stack_bytes = 64;
+        let err_conflict = reg
+            .register_record(rec1_conflict)
+            .expect_err("conflicting semantic contract on same ssa_blake3 MUST fail closed");
+        assert_eq!(err_conflict.code, "E_CALL_CALLEE_HASH_MISMATCH");
+
+        // R13 #1: Direct no-replace Absent publish MUST refuse to overwrite an existing file!
+        let dir = std::env::temp_dir().join(format!(
+            "noble-r13-call-noreplace-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dest = dir.join("shared.json");
+        std::fs::write(&dest, b"{\"sentinel\":true}\n").expect("write sentinel");
+        let err_nr = reg
+            .save_certified_store_with_blake3(&dest, true)
+            .expect_err("no-replace hard_link publish MUST fail when destination already exists");
+        assert_eq!(err_nr.code, "E_PCC_DEST_STORE_PIN_MISMATCH");
+        assert_eq!(
+            std::fs::read(&dest).expect("read sentinel"),
+            b"{\"sentinel\":true}\n",
+            "existing file MUST remain untouched on no-replace refusal"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

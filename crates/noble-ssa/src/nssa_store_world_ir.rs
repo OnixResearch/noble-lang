@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 use crate::ir::blake3_domain;
 pub use crate::nssa_call_ir::Blake3Hex;
 use crate::nssa_call_ir::{
-    BuiltinCalleeKind, CallError, CalleeOrigin, CalleeRecord, CalleeRegistry, IsaRequirement,
-    LoadWidth, ResolvedCallee, ScalarBinOp,
+    canonical_store_lock_path, BuiltinCalleeKind, CallError, CalleeOrigin, CalleeRecord,
+    CalleeRegistry, IsaRequirement, LoadWidth, ResolvedCallee, ScalarBinOp,
 };
 use crate::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
 
@@ -581,43 +581,46 @@ pub enum StoreWorldPriorPin {
     Exact(Blake3Hex),
 }
 
-/// Exclusive RAII lockfile guard serializing `StoreWorldCalleeStore` mutations (R9 P1 #3 + R10 P2).
+/// Exclusive RAII lockfile guard serializing `StoreWorldCalleeStore` mutations (R9 P1 #3 + R10 P2 + R13 #1).
 ///
-/// Acquired via exclusive `OpenOptions::create_new(true)` on `.store-world.lock` inside the
-/// canonical store directory and released unconditionally on `Drop`.
+/// Acquired via exclusive `OpenOptions::create_new(true)` on `<dest_file_name>.noble-store.lock`
+/// inside the canonical store directory (shared with `CalleeStoreLock`) and released
+/// unconditionally on `Drop`.
 #[derive(Debug)]
 pub struct StoreWorldStoreLock {
-    canon_store_dir: PathBuf,
+    canon_store_json: PathBuf,
     lock_path: PathBuf,
 }
 
 impl StoreWorldStoreLock {
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
+
+    pub fn canon_store_json(&self) -> &Path {
+        &self.canon_store_json
+    }
+
+    pub fn canon_store_dir(&self) -> &Path {
+        self.canon_store_json
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+    }
+
     pub fn acquire(
-        store_dir: &Path,
+        store_path: &Path,
         max_attempts: usize,
         backoff: Duration,
     ) -> Result<Self, CallError> {
-        if !store_dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(store_dir).map_err(|e| {
-                CallError::new(
-                    "E_SW_STORE_IO",
-                    format!(
-                        "failed creating StoreWorld store dir {}: {e}",
-                        store_dir.display()
-                    ),
-                )
-            })?;
-        }
-        let canon_store_dir = std::fs::canonicalize(store_dir).map_err(|e| {
-            CallError::new(
-                "E_SW_STORE_IO",
-                format!(
-                    "failed canonicalizing StoreWorld store dir {}: {e}",
-                    store_dir.display()
-                ),
-            )
+        let (store_json, _root_dir) = StoreWorldCalleeStore::resolve_store_paths(store_path);
+        let (canon_store_json, lock_path) = canonical_store_lock_path(&store_json).map_err(|e| {
+            let code = if e.code == "E_CALL_STORE_INVALID" {
+                "E_SW_STORE_INVALID"
+            } else {
+                "E_SW_STORE_IO"
+            };
+            CallError::new(code, e.message)
         })?;
-        let lock_path = canon_store_dir.join(".store-world.lock");
         let pid = std::process::id();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -633,7 +636,7 @@ impl StoreWorldStoreLock {
                     let _ = writeln!(f, "pid={pid} ts_ns={nanos}");
                     let _ = f.sync_all();
                     return Ok(Self {
-                        canon_store_dir,
+                        canon_store_json,
                         lock_path,
                     });
                 }
@@ -660,10 +663,6 @@ impl StoreWorldStoreLock {
                 lock_path.display()
             ),
         ))
-    }
-
-    pub fn canon_store_dir(&self) -> &Path {
-        &self.canon_store_dir
     }
 }
 
@@ -1202,7 +1201,8 @@ impl StoreWorldCalleeStore {
     }
 
     /// Atomically persist all certified `StoreWorld` callee records to disk via exclusive lock +
-    /// prior-index CAS check + exclusive temp file + `sync_all()` + rename (R10 P2).
+    /// prior-index CAS check + exclusive temp file + `sync_all()` + no-replace `hard_link`
+    /// (`Absent`) or atomic `rename` (`Exact`) (R10 P2 + R13 #1).
     ///
     /// No public library caller can overwrite a `StoreWorld` store index without holding
     /// `StoreWorldStoreLock` and matching `expected_prior`.
@@ -1211,46 +1211,42 @@ impl StoreWorldCalleeStore {
         path: &Path,
         expected_prior: &StoreWorldPriorPin,
     ) -> Result<String, CallError> {
-        let (_store_json, root_dir) = Self::resolve_store_paths(path);
-        let lock = StoreWorldStoreLock::acquire(&root_dir, 100, Duration::from_millis(20))?;
+        let (store_json, _root_dir) = Self::resolve_store_paths(path);
+        let lock = StoreWorldStoreLock::acquire(&store_json, 100, Duration::from_millis(20))?;
         self.commit_atomic_cas_with_lock(path, &lock, expected_prior)
     }
 
     /// Atomically persist all certified `StoreWorld` callee records under an already-held
-    /// `StoreWorldStoreLock` for the same canonical store directory, verifying `expected_prior`
-    /// immediately before atomic rename (R10 P2).
+    /// `StoreWorldStoreLock` for the same canonical destination index file, verifying `expected_prior`
+    /// immediately before no-replace `hard_link` (`Absent`) or atomic `rename` (`Exact`)
+    /// (R10 P2 + R13 #1).
     pub fn commit_atomic_cas_with_lock(
         &self,
         path: &Path,
         lock: &StoreWorldStoreLock,
         expected_prior: &StoreWorldPriorPin,
     ) -> Result<String, CallError> {
-        let (store_json, root_dir) = Self::resolve_store_paths(path);
-        let canon_dir = std::fs::canonicalize(&root_dir).map_err(|e| {
-            CallError::new(
-                "E_SW_STORE_IO",
-                format!(
-                    "failed canonicalizing StoreWorld store dir {}: {e}",
-                    root_dir.display()
-                ),
-            )
+        let (store_json, _root_dir) = Self::resolve_store_paths(path);
+        let (canon_store_json, _lock_path) = canonical_store_lock_path(&store_json).map_err(|e| {
+            let code = if e.code == "E_CALL_STORE_INVALID" {
+                "E_SW_STORE_INVALID"
+            } else {
+                "E_SW_STORE_IO"
+            };
+            CallError::new(code, e.message)
         })?;
-        if canon_dir != lock.canon_store_dir {
+        if canon_store_json != lock.canon_store_json {
             return Err(CallError::new(
                 "E_SW_STORE_LOCK_MISMATCH",
                 format!(
-                    "StoreWorldStoreLock directory ({}) does not match commit target directory ({})",
-                    lock.canon_store_dir.display(),
-                    canon_dir.display()
+                    "StoreWorldStoreLock target ({}) does not match commit target ({})",
+                    lock.canon_store_json.display(),
+                    canon_store_json.display()
                 ),
             ));
         }
-        let store_json_name = store_json
-            .file_name()
-            .ok_or_else(|| CallError::new("E_SW_STORE_INVALID", "invalid store JSON filename"))?;
-        let canon_store_json = canon_dir.join(store_json_name);
         let current_blake3 = Self::read_index_blake3_if_exists(&canon_store_json)?;
-        match expected_prior {
+        let no_replace = match expected_prior {
             StoreWorldPriorPin::Absent => {
                 if let Some(actual) = current_blake3 {
                     return Err(CallError::new(
@@ -1260,6 +1256,7 @@ impl StoreWorldCalleeStore {
                         ),
                     ));
                 }
+                true
             }
             StoreWorldPriorPin::Exact(expected_hex) => {
                 if current_blake3.as_deref() != Some(expected_hex.as_str()) {
@@ -1272,9 +1269,10 @@ impl StoreWorldCalleeStore {
                         ),
                     ));
                 }
+                false
             }
-        }
-        self.save_to_path_with_blake3(&canon_store_json)
+        };
+        self.save_to_path_with_blake3(&canon_store_json, no_replace)
     }
 
     /// Read the current on-disk BLAKE3 digest of `store_json`, returning `Ok(None)` if absent.
@@ -1310,7 +1308,7 @@ impl StoreWorldCalleeStore {
     }
 
     /// Private unlocked writer; all public mutations MUST go through `commit_atomic_cas*`.
-    fn save_to_path_with_blake3(&self, path: &Path) -> Result<String, CallError> {
+    fn save_to_path_with_blake3(&self, path: &Path, no_replace: bool) -> Result<String, CallError> {
         let (store_json, root_dir) = Self::resolve_store_paths(path);
         for rec in &self.records {
             Self::verify_record_integrity(rec)?;
@@ -1374,20 +1372,48 @@ impl StoreWorldCalleeStore {
             ));
         }
         drop(tmp_file);
-        std::fs::rename(&tmp_path, &store_json).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            CallError::new(
-                "E_SW_STORE_IO",
-                format!("failed publishing StoreWorld store {}: {e}", store_json.display()),
-            )
-        })?;
+        if no_replace {
+            match std::fs::hard_link(&tmp_path, &store_json) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(CallError::new(
+                        "E_PCC_DEST_STORE_PIN_MISMATCH",
+                        format!(
+                            "no-replace Absent first publish refused to overwrite existing StoreWorld store {}",
+                            store_json.display()
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(CallError::new(
+                        "E_SW_STORE_IO",
+                        format!(
+                            "failed no-replace hard-linking StoreWorld store {}: {e}",
+                            store_json.display()
+                        ),
+                    ));
+                }
+            }
+        } else {
+            std::fs::rename(&tmp_path, &store_json).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                CallError::new(
+                    "E_SW_STORE_IO",
+                    format!("failed publishing StoreWorld store {}: {e}", store_json.display()),
+                )
+            })?;
+        }
         Ok(index_blake3)
     }
 
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn save_to_path(&self, path: &Path) -> Result<(), CallError> {
-        self.save_to_path_with_blake3(path).map(|_| ())
+        self.save_to_path_with_blake3(path, false).map(|_| ())
     }
 
     pub fn all(&self) -> &[StoreWorldCalleeRecord] {
@@ -4783,5 +4809,58 @@ fn call_bytes_eq(buf.u8 %a, buf.u8 %b) -> i64 {{
             err_isa.to_string().contains("E_SW_BUILTIN_METADATA_MISMATCH"),
             "expected E_SW_BUILTIN_METADATA_MISMATCH, got: {err_isa}"
         );
+    }
+
+    #[test]
+    fn r13_p1_unified_cross_publisher_lock_and_no_replace_absent() {
+        use crate::nssa_call_ir::CalleeStoreLock;
+
+        let dir = std::env::temp_dir().join(format!(
+            "noble-r13-cross-lock-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let shared_json = dir.join("shared-index.json");
+
+        // 1. CalleeStoreLock held on `shared-index.json` MUST block StoreWorldStoreLock on the
+        //    EXACT same lockfile path (`<canon_dir>/shared-index.json.noble-store.lock`)!
+        let scalar_lock = CalleeStoreLock::acquire(&shared_json, 1, Duration::from_millis(1))
+            .expect("acquire scalar lock");
+        let expected_lock = std::fs::canonicalize(&dir)
+            .expect("canon dir")
+            .join("shared-index.json.noble-store.lock");
+        assert_eq!(scalar_lock.lock_path(), expected_lock.as_path());
+        let err_sw = StoreWorldStoreLock::acquire(&shared_json, 2, Duration::from_millis(1))
+            .expect_err("StoreWorldStoreLock MUST contend with held CalleeStoreLock");
+        assert_eq!(err_sw.code, "E_SW_STORE_LOCK_BUSY");
+        drop(scalar_lock);
+
+        // 2. Conversely, StoreWorldStoreLock held on `shared-index.json` MUST block CalleeStoreLock
+        //    on the exact same lockfile path!
+        let sw_lock = StoreWorldStoreLock::acquire(&shared_json, 1, Duration::from_millis(1))
+            .expect("acquire StoreWorld lock");
+        assert_eq!(sw_lock.lock_path(), expected_lock.as_path());
+        let err_scalar = CalleeStoreLock::acquire(&shared_json, 2, Duration::from_millis(1))
+            .expect_err("CalleeStoreLock MUST contend with held StoreWorldStoreLock");
+        assert_eq!(err_scalar.code, "E_CALL_STORE_LOCK_BUSY");
+        drop(sw_lock);
+
+        // 3. No-replace Absent publish in StoreWorld MUST refuse to overwrite an existing file!
+        let store = StoreWorldCalleeStore::new();
+        std::fs::write(&shared_json, b"{\"existing\":1}\n").expect("write sentinel");
+        let err_nr = store
+            .save_to_path_with_blake3(&shared_json, true)
+            .expect_err("StoreWorld no-replace hard_link publish MUST fail when dest exists");
+        assert_eq!(err_nr.code, "E_PCC_DEST_STORE_PIN_MISMATCH");
+        assert_eq!(
+            std::fs::read(&shared_json).expect("read sentinel"),
+            b"{\"existing\":1}\n",
+            "existing file MUST remain untouched on StoreWorld no-replace refusal"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -44,9 +44,9 @@ use serde::{Deserialize, Serialize};
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
     parse_nssa_call_fn, parse_nssa_call_fn_with_contract_impls, Blake3Hex, BuiltinCalleeKind,
-    CalleeMemoryEffect, CalleeOrigin, CalleeRecord, CalleeRegistry, CalleeStoreLock,
-    CalleeStorePriorPin, ContractRegistry, EntryExtentPre, IsaRequirement, LinkedCallWitness,
-    ParsedScalarCallFn, ScalarCallProg, ScalarCallStmt, TargetIsaProfile,
+    CalleeMemoryEffect, CalleeOrigin, CalleeRecord, CalleeRegistrationOutcome, CalleeRegistry,
+    CalleeStoreLock, CalleeStorePriorPin, ContractRegistry, EntryExtentPre, IsaRequirement,
+    LinkedCallWitness, ParsedScalarCallFn, ScalarCallProg, ScalarCallStmt, TargetIsaProfile,
     LINKED_CALL_WITNESS_SCHEMA,
 };
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
@@ -2505,8 +2505,9 @@ fn publish_verified_linked_callee_to_store(
         )
     })?;
 
-    // Acquire exclusive store publication lockfile (released unconditionally on drop).
-    let lock = CalleeStoreLock::acquire(&canon_store_dir, 100, Duration::from_millis(20))
+    // Acquire exclusive cross-publisher store publication lockfile on exact canonical destination
+    // JSON (R13 #1; released unconditionally on drop).
+    let lock = CalleeStoreLock::acquire(&canon_store_json, 100, Duration::from_millis(20))
         .map_err(|e| PccElfError::new(e.code, e.message))?;
 
     // Update record's `olean_dir` to canonical `olean_sub_dir` and precompute binding digest.
@@ -2576,10 +2577,30 @@ fn publish_verified_linked_callee_to_store(
         }
     }
 
-    // Dry-run merge into destination registry BEFORE touching any object files!
-    dest_registry
+    // Dry-run merge into destination registry + recursive dependency closure check BEFORE touching
+    // any object files (R13 #2 + R13 #3)!
+    let existing_committed: Option<CalleeRecord> = match dest_registry
         .register_record(rec.clone())
+        .map_err(|e| PccElfError::new(e.code, e.message))?
+    {
+        CalleeRegistrationOutcome::AlreadyPresent(existing) => Some(existing.clone()),
+        CalleeRegistrationOutcome::Inserted(_) => None,
+    };
+    dest_registry
+        .verify_recursive_dependencies()
         .map_err(|e| PccElfError::new(e.code, e.message))?;
+
+    if let Some(committed_rec) = existing_committed {
+        // Semantically equivalent record already committed in destination index: skip redundant
+        // candidate object publication and return the exact committed record & existing index hash!
+        let existing_index_blake3 = prior_index_blake3.ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_DEST_STORE_PIN_MISMATCH",
+                "destination store reported already-present record without an existing index digest",
+            )
+        })?;
+        return Ok((committed_rec, existing_index_blake3));
+    }
 
     // Step 2: Publish immutable `.olean` and `.olean.binding.json` with atomic no-replace semantics.
     let binding = publish_verified_callee_olean_and_binding_atomic(
@@ -4425,8 +4446,8 @@ pub fn run_verify_linked_pcc_with_profile(
         args.require_pinned_store || args.register_store.is_some(),
         args.allow_unpinned_callee_store,
     )?;
-    let callee_store_pinned =
-        callee_store_blake3.is_none() || args.expected_callee_store_blake3.is_some();
+    let callee_store_pinned = !args.allow_unpinned_callee_store
+        && (callee_store_blake3.is_none() || args.expected_callee_store_blake3.is_some());
 
     let same_path_callee_pin: Option<String> = match (
         args.register_store.as_deref(),
@@ -4831,7 +4852,7 @@ pub fn run_verify_linked_pcc_with_profile(
             independent_kernel_verified: true,
             trust_model: trust_model.clone(),
         };
-        let (_published_rec, new_store_index_blake3) = publish_verified_linked_callee_to_store(
+        let (published_rec, new_store_index_blake3) = publish_verified_linked_callee_to_store(
             store_path,
             canon_ids,
             &verified_olean,
@@ -4839,8 +4860,17 @@ pub fn run_verify_linked_pcc_with_profile(
             &semantics_blake3,
             prior_pin,
         )?;
+        let committed_lean_module = match &published_rec.origin {
+            CalleeOrigin::CertifiedCaller { lean_module, .. } => lean_module.clone(),
+            CalleeOrigin::Builtin { .. } => {
+                return Err(PccElfError::new(
+                    "E_CALL_STORE_BUILTIN_FORBIDDEN",
+                    "published scalar callee record unexpectedly has CalleeOrigin::Builtin",
+                ));
+            }
+        };
         registered_in_store = true;
-        registered_lean_module = Some(mod_name);
+        registered_lean_module = Some(committed_lean_module);
         store_index_blake3 = Some(new_store_index_blake3);
     }
 
@@ -6884,5 +6914,238 @@ fn callee_b(buf.u8 %buf, %n: i64) -> i64 {
         )
         .expect_err("disappeared destination index under retained exact pin MUST fail closed");
         assert_eq!(err_disappeared.code, "E_PCC_DEST_STORE_PIN_MISMATCH");
+    }
+
+    #[test]
+    fn r13_p1_scalar_renamed_equivalent_dep_closure_and_diag_opt_in() {
+        let base_reg = CalleeRegistry::with_builtin_proved_kernels();
+        let semantics_blake3 = PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string();
+        let dir = std::env::temp_dir().join(format!(
+            "noble-r13-linked-pub-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let store_a_path = dir.join("store-a").join("callee-store.json");
+        let store_b_path = dir.join("store-b").join("callee-store.json");
+
+        // 1. R13 #2: Publish child `child_orig`, then attempt to publish alpha-renamed equivalent
+        //    `child_alias` (different candidate `lean_module`) into the SAME destination store.
+        //    Publisher MUST return the exact already-committed record (`child_orig`'s module),
+        //    skip redundant candidate `.olean` creation, and keep the index digest unchanged!
+        let src_child = "fn child_orig(%x: i64) -> i64 {\n  %y = i64.add %x, 7\n  ret %y\n}\n";
+        let src_child_alias =
+            "fn child_alias(%z: i64) -> i64 {\n  %w = i64.add %z, 7\n  ret %w\n}\n";
+        let parsed_child = parse_nssa_call_fn(src_child, &base_reg).expect("parse child");
+        let parsed_alias = parse_nssa_call_fn(src_child_alias, &base_reg).expect("parse alias");
+        assert_eq!(
+            parsed_child.canonical_ssa_blake3,
+            parsed_alias.canonical_ssa_blake3
+        );
+
+        let mk_olean = |bytes: &[u8]| {
+            let b3 = blake3::hash(bytes).to_hex().to_string();
+            VerifiedOleanBytes::from_authenticated_bytes(
+                bytes.to_vec(),
+                &b3,
+                "E_PCC_CALLEE_BINDING_MISMATCH",
+                "test olean",
+            )
+            .expect("authenticated test olean")
+        };
+        let text_child = vec![0x48u8, 0x89, 0xf8, 0x48, 0x83, 0xc0, 0x07, 0xc3];
+        let olean_orig = mk_olean(b"OLEAN_CHILD_ORIG");
+        let olean_alias = mk_olean(b"OLEAN_CHILD_ALIAS");
+        let canon_orig = CanonicalCalleeIdentifiers::from_validated_module(
+            "NoblePccLinked_aaaaaaaaaaaaaaaa",
+        )
+        .expect("canon orig");
+        let canon_alias = CanonicalCalleeIdentifiers::from_validated_module(
+            "NoblePccLinked_bbbbbbbbbbbbbbbb",
+        )
+        .expect("canon alias");
+
+        let mk_rec = |parsed: &ParsedScalarCallFn,
+                      src: &str,
+                      bytes: &[u8],
+                      canon: &CanonicalCalleeIdentifiers,
+                      olean: &VerifiedOleanBytes| CalleeRecord {
+            origin: CalleeOrigin::CertifiedCaller {
+                depth: parsed.depth,
+                lean_module: canon.lean_module().to_string(),
+                lean_linked_callee_fn: canon.lean_linked_callee_fn().to_string(),
+                lean_frame_theorem: canon.lean_frame_theorem().to_string(),
+                lean_resource_theorem: Some(canon.lean_resource_theorem().to_string()),
+                olean_dir: None,
+                olean_blake3: Some(olean.blake3().to_string()),
+                parsed_fn: Box::new(parsed.clone()),
+            },
+            canonical_name: parsed.fn_name.clone(),
+            depth: parsed.depth,
+            ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            raw_text_blake3: blake3::hash(bytes).to_hex().to_string(),
+            lean_contract_ident: format!("{}.{}", canon.lean_module(), canon.lean_linked_callee_fn()),
+            lean_theorem: format!("{}.{}_linked_binary_sound", canon.lean_module(), canon.lean_module()),
+            canonical_ssa_source: src.to_string(),
+            text_bytes: bytes.to_vec(),
+            text_hex: bytes_to_hex(bytes),
+            text_blake3: hash_pcc_text_bytes(bytes),
+            arity: parsed.params.len(),
+            static_stack_bytes: 0,
+            memory_effect: CalleeMemoryEffect::ReadOnly,
+            precond_summary: format!("EntryExtentPre(depth={})", parsed.depth),
+            isa_required: IsaRequirement::BaselineX86_64,
+            independent_kernel_verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+        };
+
+        let rec_orig = mk_rec(&parsed_child, src_child, &text_child, &canon_orig, &olean_orig);
+        let (pub_orig, pin_a1) = publish_verified_linked_callee_to_store(
+            &store_a_path,
+            &canon_orig,
+            &olean_orig,
+            rec_orig,
+            &semantics_blake3,
+            &CalleeStorePriorPin::Absent,
+        )
+        .expect("publish child_orig to store A");
+
+        let rec_alias = mk_rec(
+            &parsed_alias,
+            src_child_alias,
+            &text_child,
+            &canon_alias,
+            &olean_alias,
+        );
+        let exact_pin_a1 = CalleeStorePriorPin::Exact(Blake3Hex::parse(&pin_a1).expect("hex"));
+        let (pub_alias, pin_a2) = publish_verified_linked_callee_to_store(
+            &store_a_path,
+            &canon_alias,
+            &olean_alias,
+            rec_alias,
+            &semantics_blake3,
+            &exact_pin_a1,
+        )
+        .expect("re-publishing semantically equivalent renamed child MUST succeed idempotently");
+        assert_eq!(pin_a2, pin_a1, "index digest MUST remain unchanged");
+        assert_eq!(pub_alias.canonical_name, "child_orig");
+        match &pub_alias.origin {
+            CalleeOrigin::CertifiedCaller { lean_module, .. } => {
+                assert_eq!(
+                    lean_module,
+                    canon_orig.lean_module(),
+                    "MUST report exact already-committed lean_module, NEVER candidate module!"
+                );
+            }
+            _ => panic!("expected CertifiedCaller"),
+        }
+        let orphan_alias_olean = dir
+            .join("store-a")
+            .join("oleans")
+            .join(format!("{}.olean", canon_alias.lean_module()));
+        assert!(
+            !orphan_alias_olean.exists(),
+            "redundant candidate .olean MUST NOT be published on AlreadyPresent"
+        );
+
+        // 2. R13 #3: Registering a parent referencing certified child from store A into empty
+        //    destination store B without its child MUST fail closed with
+        //    `E_PCC_DEST_STORE_MISSING_DEPENDENCY` and write ZERO files!
+        let (reg_a, _) = CalleeRegistry::with_builtin_and_store_with_blake3(Some(&store_a_path))
+            .expect("load store A");
+        let src_parent = format!(
+            "fn parent_caller(%x: i64) -> i64 {{\n  %r = call @child_orig#{}(%x)\n  ret %r\n}}\n",
+            parsed_child.canonical_ssa_blake3
+        );
+        let parsed_parent = parse_nssa_call_fn(&src_parent, &reg_a).expect("parse parent");
+        assert_eq!(parsed_parent.depth, 2);
+        let text_parent = vec![0x90u8, 0x48, 0x89, 0xf8, 0xc3];
+        let olean_parent = mk_olean(b"OLEAN_PARENT");
+        let canon_parent = CanonicalCalleeIdentifiers::from_validated_module(
+            "NoblePccLinked_cccccccccccccccc",
+        )
+        .expect("canon parent");
+        let rec_parent = mk_rec(
+            &parsed_parent,
+            &src_parent,
+            &text_parent,
+            &canon_parent,
+            &olean_parent,
+        );
+
+        let err_missing_dep = publish_verified_linked_callee_to_store(
+            &store_b_path,
+            &canon_parent,
+            &olean_parent,
+            rec_parent.clone(),
+            &semantics_blake3,
+            &CalleeStorePriorPin::Absent,
+        )
+        .expect_err("parent into empty dest store B without child MUST fail closed");
+        assert_eq!(
+            err_missing_dep.code, "E_PCC_DEST_STORE_MISSING_DEPENDENCY",
+            "expected E_PCC_DEST_STORE_MISSING_DEPENDENCY, got {err_missing_dep:?}"
+        );
+        assert!(
+            !store_b_path.exists(),
+            "destination store B index MUST NOT be created on missing dependency"
+        );
+
+        // Once child IS in store B, publishing parent with exact prior pin succeeds!
+        let (_, pin_b1) = publish_verified_linked_callee_to_store(
+            &store_b_path,
+            &canon_orig,
+            &olean_orig,
+            pub_orig,
+            &semantics_blake3,
+            &CalleeStorePriorPin::Absent,
+        )
+        .expect("publish child to store B");
+        let exact_pin_b1 = CalleeStorePriorPin::Exact(Blake3Hex::parse(&pin_b1).expect("hex"));
+        let (pub_parent, pin_b2) = publish_verified_linked_callee_to_store(
+            &store_b_path,
+            &canon_parent,
+            &olean_parent,
+            rec_parent,
+            &semantics_blake3,
+            &exact_pin_b1,
+        )
+        .expect("publish parent into store B after child MUST succeed");
+        assert_ne!(pin_b2, pin_b1);
+        assert_eq!(pub_parent.canonical_name, "parent_caller");
+
+        // 3. R12 #1 diagnostic opt-in consistency: `--allow-unpinned-callee-store` sets
+        //    `callee_store_pinned = false`, unconditionally forcing `trust_model = "unpinned-dev"`
+        //    and `authenticated_base_olean_pins = None` even when no external store is used!
+        let strict = LeanTrustOptions::default();
+        let mut pins = BTreeMap::new();
+        pins.insert("X86_64CallLinkSem".to_string(), "11".repeat(32));
+        let callee_store_pinned_when_diag = false; // `!args.allow_unpinned_callee_store && ...`
+        assert_eq!(
+            compute_linked_trust_model_with_pins(
+                true,
+                true,
+                true,
+                callee_store_pinned_when_diag,
+                &strict,
+                PINNED_LEAN_435_BINARY_SHA256
+            ),
+            "unpinned-dev"
+        );
+        assert!(
+            compute_linked_authenticated_base_olean_pins(
+                &pins,
+                true,
+                true,
+                callee_store_pinned_when_diag,
+                &strict,
+                PINNED_LEAN_435_BINARY_SHA256
+            )
+            .is_none()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1558,8 +1558,9 @@ fn publish_verified_sw_callee_to_store(
         )
     })?;
 
-    // Acquire exclusive store publication lockfile (released unconditionally on drop).
-    let lock = StoreWorldStoreLock::acquire(&canon_store_dir, 100, Duration::from_millis(20))
+    // Acquire exclusive cross-publisher store publication lockfile on exact canonical destination
+    // JSON (R13 #1; released unconditionally on drop).
+    let lock = StoreWorldStoreLock::acquire(&canon_store_json, 100, Duration::from_millis(20))
         .map_err(|e| PccElfError::new(e.code, e.message))?;
 
     let raw_text_blake3 = Blake3Hex::parse(&blake3::hash(linked_image_bytes).to_hex())
@@ -3822,20 +3823,23 @@ pub fn compute_store_world_trust_model_with_pins(
     }
 }
 
-/// Mint release-consumable `authenticated_base_olean_pins` ONLY when ALL THREE hold (R11 P1 #2):
+/// Mint release-consumable `authenticated_base_olean_pins` ONLY when ALL FOUR hold (R11 P1 #2 + R12 #1):
 /// 1. `base_oleans_authenticated == true` (cold build or externally pinned warm cache),
-/// 2. `semantics_pinned && !trust.allow_unpinned_semantics`, AND
-/// 3. strict pinned release Lean 4.35 (`!allow_unpinned_lean`, no non-release `--expected-lean-sha256`
+/// 2. `semantics_pinned && !trust.allow_unpinned_semantics`,
+/// 3. `callee_store_pinned == true` (`!allow_unpinned_callee_store` and pinned/absent external store), AND
+/// 4. strict pinned release Lean 4.35 (`!allow_unpinned_lean`, no non-release `--expected-lean-sha256`
 ///    / `--expected-libleanshared-sha256`, and `lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256`).
 pub fn compute_authenticated_base_olean_pins(
     base_olean_pins: &BTreeMap<String, String>,
     base_oleans_authenticated: bool,
     semantics_pinned: bool,
+    callee_store_pinned: bool,
     trust: &LeanTrustOptions,
     lean_binary_sha256: &str,
 ) -> Option<BTreeMap<String, String>> {
     if base_oleans_authenticated
         && semantics_pinned
+        && callee_store_pinned
         && !trust.allow_unpinned_semantics
         && is_pinned_release_lean_trust(trust, lean_binary_sha256)
     {
@@ -4835,8 +4839,8 @@ pub fn run_verify_store_world_pcc_with_registration(
         args.require_pinned_store || args.register_store.is_some(),
         args.allow_unpinned_callee_store,
     )?;
-    let callee_store_pinned =
-        sw_store_blake3.is_none() || args.expected_callee_store_blake3.is_some();
+    let callee_store_pinned = !args.allow_unpinned_callee_store
+        && (sw_store_blake3.is_none() || args.expected_callee_store_blake3.is_some());
 
     // R10 P1-1 + R11 P1 #1: resolve ONE immutable `StoreWorldPriorPin` at preflight (before
     // rendering or invoking Lean), retain it, and enforce that EXACT pin under `StoreWorldStoreLock`
@@ -5059,6 +5063,7 @@ pub fn run_verify_store_world_pcc_with_registration(
         &base_olean_pins,
         base_oleans_authenticated,
         semantics_pinned,
+        callee_store_pinned,
         &args.trust,
         &verified_toolchain.lean_binary_sha256,
     );
@@ -6467,6 +6472,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
                 &sample_pins,
                 true,
                 true,
+                true,
                 &strict,
                 PINNED_LEAN_435_BINARY_SHA256
             )
@@ -6478,11 +6484,24 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
                 &sample_pins,
                 false,
                 true,
+                true,
                 &strict,
                 PINNED_LEAN_435_BINARY_SHA256
             )
             .is_none(),
             "unauthenticated base cache MUST emit authenticated_base_olean_pins: None"
+        );
+        assert!(
+            compute_authenticated_base_olean_pins(
+                &sample_pins,
+                true,
+                true,
+                false,
+                &strict,
+                PINNED_LEAN_435_BINARY_SHA256
+            )
+            .is_none(),
+            "--allow-unpinned-callee-store diagnostic mode MUST emit authenticated_base_olean_pins: None"
         );
         let diag_unpinned_sem = LeanTrustOptions {
             allow_unpinned_semantics: true,
@@ -6491,6 +6510,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
         assert!(
             compute_authenticated_base_olean_pins(
                 &sample_pins,
+                true,
                 true,
                 true,
                 &diag_unpinned_sem,
@@ -6508,6 +6528,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
                 &sample_pins,
                 true,
                 true,
+                true,
                 &diag_unpinned_lean,
                 PINNED_LEAN_435_BINARY_SHA256
             )
@@ -6521,6 +6542,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
         assert!(
             compute_authenticated_base_olean_pins(
                 &sample_pins,
+                true,
                 true,
                 true,
                 &diag_custom_lean,
