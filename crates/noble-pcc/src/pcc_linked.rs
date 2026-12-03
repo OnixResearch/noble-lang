@@ -2036,10 +2036,14 @@ fn expand_linked_isa_requirement(dst: &mut BTreeSet<String>, req: IsaRequirement
         IsaRequirement::Avx2YmmXcr0 => {
             dst.insert("avx2".to_string());
             dst.insert("popcnt".to_string());
+            dst.insert("xcr0_ymm".to_string());
         }
         IsaRequirement::Avx512BwZmmXcr0 => {
             dst.insert("avx512bw".to_string());
             dst.insert("avx512f".to_string());
+            dst.insert("xcr0_opmask".to_string());
+            dst.insert("xcr0_ymm".to_string());
+            dst.insert("xcr0_zmm".to_string());
         }
     }
 }
@@ -7348,8 +7352,11 @@ fn orth_isa_caller(buf.u8 %in, buf.u8 %out, %n: i64, %max: i64) -> i64 {{
                 "bmi1".to_string(),
                 "bmi2".to_string(),
                 "popcnt".to_string(),
+                "xcr0_opmask".to_string(),
+                "xcr0_ymm".to_string(),
+                "xcr0_zmm".to_string(),
             ],
-            "transitive ISA set union MUST preserve all orthogonal features (avx2, popcnt, bmi1, bmi2, avx512bw, avx512f)"
+            "transitive ISA set union MUST preserve all orthogonal features plus OS XCR0 state (avx2, popcnt, bmi1, bmi2, avx512bw, avx512f, xcr0_ymm, xcr0_zmm, xcr0_opmask)"
         );
     }
 }

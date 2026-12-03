@@ -1812,11 +1812,28 @@ fn expand_sw_isa_requirement(dst: &mut BTreeSet<String>, req: IsaRequirement) {
         IsaRequirement::Avx2YmmXcr0 => {
             dst.insert("avx2".to_string());
             dst.insert("popcnt".to_string());
+            dst.insert("xcr0_ymm".to_string());
         }
         IsaRequirement::Avx512BwZmmXcr0 => {
             dst.insert("avx512bw".to_string());
             dst.insert("avx512f".to_string());
+            dst.insert("xcr0_opmask".to_string());
+            dst.insert("xcr0_ymm".to_string());
+            dst.insert("xcr0_zmm".to_string());
         }
+    }
+}
+
+fn close_sw_xcr0_isa_requirements(dst: &mut BTreeSet<String>) {
+    let needs_avx512 = dst.iter().any(|f| f.starts_with("avx512"));
+    let needs_avx2 = needs_avx512 || dst.contains("avx2");
+    if needs_avx2 {
+        dst.insert("xcr0_ymm".to_string());
+    }
+    if needs_avx512 {
+        dst.insert("xcr0_opmask".to_string());
+        dst.insert("xcr0_ymm".to_string());
+        dst.insert("xcr0_zmm".to_string());
     }
 }
 
@@ -1937,6 +1954,7 @@ pub fn compute_store_world_transitive_isa_required(
         let mut visited = BTreeSet::new();
         collect_sw_program_isa_features(&mut isa, prog, sw_store, &mut visited);
     }
+    close_sw_xcr0_isa_requirements(&mut isa);
     isa.into_iter().collect()
 }
 
@@ -6982,8 +7000,14 @@ fn sw_parent_mixed(buf.u8 %a, buf.u8 %b, %n: i64, buf.u8 %out) -> i64 {{
         assert_eq!(sw_child_info.builtin_kind, None);
         assert_eq!(
             sw_child_info.isa_required,
-            vec!["avx512bw".to_string(), "avx512f".to_string()],
-            "non-builtin StoreWorld child MUST NOT drop its ISA requirements when builtin_kind=None"
+            vec![
+                "avx512bw".to_string(),
+                "avx512f".to_string(),
+                "xcr0_opmask".to_string(),
+                "xcr0_ymm".to_string(),
+                "xcr0_zmm".to_string(),
+            ],
+            "non-builtin StoreWorld child MUST NOT drop its ISA or OS XCR0 requirements when builtin_kind=None"
         );
 
         let transitive = compute_store_world_transitive_isa_required(
@@ -6998,8 +7022,11 @@ fn sw_parent_mixed(buf.u8 %a, buf.u8 %b, %n: i64, buf.u8 %out) -> i64 {{
                 "avx512bw".to_string(),
                 "avx512f".to_string(),
                 "popcnt".to_string(),
+                "xcr0_opmask".to_string(),
+                "xcr0_ymm".to_string(),
+                "xcr0_zmm".to_string(),
             ],
-            "transitive StoreWorld ISA union must preserve orthogonal avx2+popcnt AND avx512bw+avx512f"
+            "transitive StoreWorld ISA union must preserve orthogonal avx2+popcnt AND avx512bw+avx512f plus OS XCR0 state"
         );
     }
 }

@@ -71,6 +71,12 @@ pub const PCC_RECEIPT_CANON_DOMAIN: &str = "noble-pcc-receipt/v1";
 /// Dedicated domain tag for linkset receipt envelopes (distinct from Layer-4
 /// `noble_ssa::identity::DOMAIN_IMPL_CERT = "noble-impl-cert/v1"`).
 pub const PCC_RECEIPT_ENVELOPE_DOMAIN: &str = "noble-linkset-receipt-envelope/v1";
+/// Distinct verifier-derived receipt identity domain tags (R20 P2 #1 — disjoint from
+/// `noble_ssa::identity::{DOMAIN_CONTRACT, DOMAIN_ABI, DOMAIN_IMPL_CERT}`).
+pub const PCC_RECEIPT_CONTRACT_DOMAIN: &str = "noble-linkset-receipt-contract/v1";
+pub const PCC_RECEIPT_ABI_DOMAIN: &str = "noble-linkset-receipt-abi/v1";
+pub const PCC_RECEIPT_CERT_DOMAIN: &str = "noble-linkset-receipt-cert/v1";
+pub const PCC_RECEIPT_DERIVED_IMPL_DOMAIN: &str = "noble-linkset-receipt-impl/v1";
 pub const PCC_CHECKER_ID_LEAN435_V1: &str = "noble-pcc-lean435-v1";
 pub const PCC_TRUST_MODEL_DUAL_KERNEL: &str = "lean4.35+nanoda-8MB+leanchecker-paranoid";
 pub const PCC_TRUST_MODEL_LEAN_ONLY: &str = "lean4.35-only";
@@ -124,11 +130,57 @@ pub const E_LINKSET_TARGET_FABRIC_MISMATCH: &str = "E_LINKSET_TARGET_FABRIC_MISM
 pub const E_LINKSET_ROOT_STACK_EXCEEDED: &str = "E_LINKSET_ROOT_STACK_EXCEEDED";
 pub const E_LINKSET_RX_BUDGET_BELOW_VERIFIED_BYTES: &str =
     "E_LINKSET_RX_BUDGET_BELOW_VERIFIED_BYTES";
+pub const E_LINKSET_EDGE_CONTRACT_UNATTESTED: &str = "E_LINKSET_EDGE_CONTRACT_UNATTESTED";
+pub const E_LINKSET_RX_PAGE_OVERCOMMIT: &str = "E_LINKSET_RX_PAGE_OVERCOMMIT";
 
-/// Canonical sorted System V AMD64 caller-saved GPR clobber set for verified native `x86_64` code.
+/// Canonical sorted System V AMD64 caller-saved GPR clobber set for verified pure-scalar `x86_64` code.
 pub const SYSV_X86_64_CALLER_SAVED_CLOBBERS: &[&str] = &[
     "r10", "r11", "r8", "r9", "rax", "rcx", "rdi", "rdx", "rsi",
 ];
+
+/// Dynamically derive the canonical sorted System V AMD64 caller-saved clobber set from verified
+/// hardware ISA requirements (R20 P1 #2):
+/// - Pure scalar kernels (zero SSE/AVX/AVX-512 vector ISA): the 9 volatile GPRs.
+/// - SSE kernels (`sse*`): 9 GPRs + `xmm0..xmm15`.
+/// - AVX/AVX2 kernels (`avx`/`avx2`/`xcr0_ymm`): 9 GPRs + `xmm0..xmm15` + `ymm0..ymm15`.
+/// - AVX-512 kernels (`avx512*`/`xcr0_zmm`/`xcr0_opmask`): 9 GPRs + `xmm0..xmm15` + `ymm0..ymm15`
+///   + `zmm0..zmm31` + `k0..k7`.
+pub fn derive_sysv_x86_64_clobbers(isa_required: &BTreeSet<String>) -> Vec<String> {
+    let mut clobbers: BTreeSet<String> = SYSV_X86_64_CALLER_SAVED_CLOBBERS
+        .iter()
+        .map(|r| (*r).to_string())
+        .collect();
+
+    let has_avx512 = isa_required
+        .iter()
+        .any(|f| f.starts_with("avx512") || f == "xcr0_zmm" || f == "xcr0_opmask");
+    let has_avx2 = has_avx512
+        || isa_required
+            .iter()
+            .any(|f| f == "avx2" || f == "avx" || f == "xcr0_ymm");
+    let has_sse = has_avx2 || isa_required.iter().any(|f| f.starts_with("sse"));
+
+    if has_sse {
+        for i in 0..16 {
+            clobbers.insert(format!("xmm{i}"));
+        }
+    }
+    if has_avx2 {
+        for i in 0..16 {
+            clobbers.insert(format!("ymm{i}"));
+        }
+    }
+    if has_avx512 {
+        for i in 0..32 {
+            clobbers.insert(format!("zmm{i}"));
+        }
+        for i in 0..8 {
+            clobbers.insert(format!("k{i}"));
+        }
+    }
+
+    clobbers.into_iter().collect()
+}
 
 pub const DEFAULT_RX_PAGE_SIZE: u64 = 4096;
 
@@ -442,10 +494,11 @@ pub struct NodeReceiptBinding {
     pub step_grade: Option<u64>,
 }
 
-/// Verifier-derived canonical contract, ABI, Layer-4 `impl_cert_blake3`, and ABI clobbers for an
-/// in-process verified PCC receipt (R19 P0 #1).
+/// Verifier-derived canonical contract, ABI, receipt-derived cert/impl digests, and ABI clobbers
+/// for an in-process verified PCC receipt (R19 P0 #1, R20 P1 #1/#2, R20 P2 #1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DerivedInProcessNodeIdentity {
+    pub derived_impl_id: String,
     pub contract_id: String,
     pub abi_id: String,
     pub impl_cert_blake3: String,
@@ -583,6 +636,7 @@ impl InProcessVerifiedWitness {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct VerifiedReceiptCore {
     impl_id: String,
+    derived_impl_id: String,
     contract_id: String,
     abi_id: String,
     target_fabric: TargetFabric,
@@ -636,6 +690,10 @@ pub struct OfflineNodeReceiptConsistency {
 impl OfflineNodeReceiptConsistency {
     pub fn impl_id(&self) -> &str {
         &self.core.impl_id
+    }
+
+    pub fn derived_impl_id(&self) -> &str {
+        &self.core.derived_impl_id
     }
 
     pub fn contract_id(&self) -> &str {
@@ -835,6 +893,10 @@ pub struct NodeReceiptAttestation {
 impl NodeReceiptAttestation {
     pub fn impl_id(&self) -> &str {
         &self.core.impl_id
+    }
+
+    pub fn derived_impl_id(&self) -> &str {
+        &self.core.derived_impl_id
     }
 
     pub fn contract_id(&self) -> &str {
@@ -1178,14 +1240,12 @@ fn verify_tier_to_identity_tier(tier: VerifyTier) -> noble_ssa::identity::Verifi
 
 fn canonical_abi_clobbers_for_fabric(
     target_fabric: TargetFabric,
+    proved_isa_required: &BTreeSet<String>,
 ) -> Result<(&'static str, Vec<String>), LinksetError> {
     match target_fabric {
         TargetFabric::X86_64 => Ok((
             "sysv_amd64",
-            SYSV_X86_64_CALLER_SAVED_CLOBBERS
-                .iter()
-                .map(|r| (*r).to_string())
-                .collect(),
+            derive_sysv_x86_64_clobbers(proved_isa_required),
         )),
         other => Err(LinksetError::new(
             E_LINKSET_TARGET_FABRIC_MISMATCH,
@@ -1226,7 +1286,8 @@ fn derive_in_process_node_identity_from_inputs(
         tier,
     } = inputs;
 
-    let (calling_conv, clobbers) = canonical_abi_clobbers_for_fabric(target_fabric)?;
+    let (calling_conv, clobbers) =
+        canonical_abi_clobbers_for_fabric(target_fabric, proved_isa_required)?;
     let isa_required: Vec<String> = proved_isa_required.iter().cloned().collect();
 
     #[derive(Serialize)]
@@ -1249,7 +1310,7 @@ fn derive_in_process_node_identity_from_inputs(
             format!("failed canonicalizing derived contract payload: {e}"),
         )
     })?;
-    let contract_id = blake3_domain(noble_ssa::identity::DOMAIN_CONTRACT, &contract_bytes);
+    let contract_id = blake3_domain(PCC_RECEIPT_CONTRACT_DOMAIN, &contract_bytes);
 
     #[derive(Serialize)]
     struct DerivedAbiPayload<'a> {
@@ -1273,31 +1334,69 @@ fn derive_in_process_node_identity_from_inputs(
             format!("failed canonicalizing derived ABI payload: {e}"),
         )
     })?;
-    let abi_id = blake3_domain(noble_ssa::identity::DOMAIN_ABI, &abi_bytes);
+    let abi_id = blake3_domain(PCC_RECEIPT_ABI_DOMAIN, &abi_bytes);
 
-    let cert = noble_ssa::identity::build_impl_cert(&noble_ssa::identity::ImplCertInput {
-        abi_id: abi_id.clone(),
-        artifact_blake3: artifact_blake3.to_string(),
-        core_sem_id: semantics_blake3.to_string(),
-        target_sem_id: semantics_blake3.to_string(),
-        checker_id: checker_id.to_string(),
+    #[derive(Serialize)]
+    struct DerivedCertPayload<'a> {
+        abi_id: &'a str,
+        artifact_blake3: &'a str,
+        core_sem_id: &'a str,
+        target_sem_id: &'a str,
+        checker_id: &'a str,
+        verification_tier: noble_ssa::identity::VerificationTier,
+        isa_required: &'a [String],
+        target: &'a str,
+    }
+    let cert_payload = DerivedCertPayload {
+        abi_id: &abi_id,
+        artifact_blake3,
+        core_sem_id: semantics_blake3,
+        target_sem_id: semantics_blake3,
+        checker_id,
         verification_tier: verify_tier_to_identity_tier(tier),
-        residual_assumptions: vec![],
-        isa_required: isa_required.clone(),
-        target: Some(target_fabric.as_str().to_string()),
-        sparse_grades: None,
-    })
-    .map_err(|e| {
+        isa_required: &isa_required,
+        target: target_fabric.as_str(),
+    };
+    let cert_bytes = canonical_json_bytes(&cert_payload).map_err(|e| {
         LinksetError::new(
             E_LINKSET_BINDING_MISMATCH,
-            format!("failed deriving Layer-4 impl_cert_blake3: {}", e.message),
+            format!("failed canonicalizing derived receipt cert payload: {e}"),
         )
     })?;
+    let impl_cert_blake3 = blake3_domain(PCC_RECEIPT_CERT_DOMAIN, &cert_bytes);
+
+    #[derive(Serialize)]
+    struct DerivedImplIdPayload<'a> {
+        contract_id: &'a str,
+        abi_id: &'a str,
+        impl_cert_blake3: &'a str,
+        artifact_blake3: &'a str,
+        ssa_blake3: &'a str,
+        stmt_blake3: &'a str,
+        semantics_blake3: &'a str,
+    }
+    let impl_id_payload = DerivedImplIdPayload {
+        contract_id: &contract_id,
+        abi_id: &abi_id,
+        impl_cert_blake3: &impl_cert_blake3,
+        artifact_blake3,
+        ssa_blake3,
+        stmt_blake3,
+        semantics_blake3,
+    };
+    let impl_id_bytes = canonical_json_bytes(&impl_id_payload).map_err(|e| {
+        LinksetError::new(
+            E_LINKSET_BINDING_MISMATCH,
+            format!("failed canonicalizing derived impl identity payload: {e}"),
+        )
+    })?;
+    let derived_impl_id = blake3_domain(PCC_RECEIPT_DERIVED_IMPL_DOMAIN, &impl_id_bytes);
 
     Ok(DerivedInProcessNodeIdentity {
+        derived_impl_id,
         contract_id,
         abi_id,
-        impl_cert_blake3: cert.impl_cert_blake3,
+        impl_cert_blake3,
         target_fabric,
         isa_required,
         clobbers,
@@ -1323,12 +1422,13 @@ fn derive_in_process_node_identity_from_parsed(
 
 /// Deterministic verifier-owned identity derivation from a `VerifiedReceiptCore`'s proved
 /// cryptographic digests ONLY (never reading caller-supplied `contract_id`, `abi_id`,
-/// `impl_cert_blake3`, or `clobbers`; R19 P0 #1).
+/// `impl_cert_blake3`, or `clobbers`; R19 P0 #1, R20 P1 #1/#2, R20 P2 #1).
 fn derive_in_process_node_identity(
     core: &VerifiedReceiptCore,
 ) -> Result<DerivedInProcessNodeIdentity, LinksetError> {
     let VerifiedReceiptCore {
         impl_id: _,
+        derived_impl_id: _,
         contract_id: _,
         abi_id: _,
         target_fabric,
@@ -1910,7 +2010,10 @@ pub fn check_locked(manifest: &LinksetManifest) -> Result<LockedCheckReceipt, Li
             ));
         }
 
-        // C2: Behavioral spec / contract identity match
+        // C2: Behavioral spec / contract identity match (structural mode; live receipt-backed
+        // admission in `check_locked_with_verified_cores` ALWAYS enforces attested
+        // `expected_contract_id == callee.contract_id == att_callee.contract_id()` even when
+        // `expected_spec_id` is `Some(...)`!).
         if let Some(exp_spec) = &assumed.expected_spec_id {
             if callee.spec_id.as_deref() != Some(exp_spec.as_str()) {
                 return Err(LinksetError::new(
@@ -1921,7 +2024,9 @@ pub fn check_locked(manifest: &LinksetManifest) -> Result<LockedCheckReceipt, Li
                     ),
                 ));
             }
-        } else if callee.contract_id != assumed.expected_contract_id {
+        } else if assumed.expected_contract_id.trim().is_empty()
+            || callee.contract_id != assumed.expected_contract_id
+        {
             return Err(LinksetError::new(
                 E_LINKSET_CONTRACT_MISMATCH,
                 format!(
@@ -2426,11 +2531,32 @@ fn insert_isa_requirement(dst: &mut BTreeSet<String>, req: IsaRequirement) {
         IsaRequirement::Avx2YmmXcr0 => {
             dst.insert("avx2".to_string());
             dst.insert("popcnt".to_string());
+            dst.insert("xcr0_ymm".to_string());
         }
         IsaRequirement::Avx512BwZmmXcr0 => {
             dst.insert("avx512bw".to_string());
             dst.insert("avx512f".to_string());
+            dst.insert("xcr0_opmask".to_string());
+            dst.insert("xcr0_ymm".to_string());
+            dst.insert("xcr0_zmm".to_string());
         }
+    }
+}
+
+/// Close a verified receipt's ISA feature set under OS XCR0 vector-state requirements (R20 P1 #3,
+/// matching `X86_64CheckEnvSem.lean:50-65`):
+/// - AVX2 requires OS-enabled YMM state (`xcr0_ymm`).
+/// - AVX-512 (`avx512*`) requires OS-enabled YMM + ZMM + opmask state (`xcr0_ymm`, `xcr0_zmm`, `xcr0_opmask`).
+fn close_xcr0_isa_requirements(dst: &mut BTreeSet<String>) {
+    let needs_avx512 = dst.iter().any(|f| f.starts_with("avx512"));
+    let needs_avx2 = needs_avx512 || dst.contains("avx2");
+    if needs_avx2 {
+        dst.insert("xcr0_ymm".to_string());
+    }
+    if needs_avx512 {
+        dst.insert("xcr0_opmask".to_string());
+        dst.insert("xcr0_ymm".to_string());
+        dst.insert("xcr0_zmm".to_string());
     }
 }
 
@@ -2631,6 +2757,7 @@ fn verify_pcc_receipt_value(
                 insert_known_callee_name_isa(&mut proved_isa_required, &callee.name);
             }
             insert_known_callee_name_isa(&mut proved_isa_required, &receipt.fn_name);
+            close_xcr0_isa_requirements(&mut proved_isa_required);
 
             // R19 P1 #1: `static_step_bound` on `VerifyLinkedPccReceipt` bounds ONLY the caller's
             // own instructions (not arbitrary callee execution!). Only promote it to an
@@ -2764,6 +2891,7 @@ fn verify_pcc_receipt_value(
                     insert_known_callee_name_isa(&mut proved_isa_required, expected_name);
                 }
             }
+            close_xcr0_isa_requirements(&mut proved_isa_required);
             let effective_ssa_blake3 = receipt.ssa_blake3.unwrap_or_else(|| {
                 blake3_domain(
                     "noble-sw-builtin-spec/v1",
@@ -3108,18 +3236,20 @@ fn verify_pcc_receipt_value(
 
             let mut proved_isa_required = BTreeSet::new();
             if receipt.requires_avx2_popcnt || receipt.proof_mode.requires_avx2_popcnt() {
-                proved_isa_required.insert("avx2".to_string());
-                proved_isa_required.insert("popcnt".to_string());
+                insert_isa_requirement(&mut proved_isa_required, IsaRequirement::Avx2YmmXcr0);
             }
             if receipt.requires_avx512bw || receipt.proof_mode.requires_avx512bw() {
                 proved_isa_required.insert("avx512bw".to_string());
+                proved_isa_required.insert("xcr0_opmask".to_string());
+                proved_isa_required.insert("xcr0_ymm".to_string());
+                proved_isa_required.insert("xcr0_zmm".to_string());
             }
             if receipt.proof_mode == ProofMode::RespIndexAvx512 {
-                proved_isa_required.insert("avx512bw".to_string());
-                proved_isa_required.insert("avx512f".to_string());
+                insert_isa_requirement(&mut proved_isa_required, IsaRequirement::Avx512BwZmmXcr0);
                 proved_isa_required.insert("bmi1".to_string());
                 proved_isa_required.insert("bmi2".to_string());
             }
+            close_xcr0_isa_requirements(&mut proved_isa_required);
 
             let (proved_step_bound, bounded_step_bound) =
                 if receipt.proof_mode == ProofMode::Bounded && receipt.fuel > 0 {
@@ -3370,6 +3500,18 @@ fn verify_pcc_receipt_value_with_binding_origin(
 
     let checker_id = PCC_CHECKER_ID_LEAN435_V1.to_string();
     let tier = VerifyTier::T1NativeBytes;
+    let derived_identity = derive_in_process_node_identity_from_inputs(VerifierIdentityInputs {
+        ssa_blake3: &verified_ssa_blake3,
+        stmt_blake3: &verified_stmt_blake3,
+        semantics_blake3: &verified_semantics_blake3,
+        artifact_blake3: &verified_code_blake3,
+        target_fabric: verified_target_fabric,
+        proved_stack_bound,
+        proved_step_bound,
+        proved_isa_required: &receipt_proved_isa_required,
+        checker_id: &checker_id,
+        tier,
+    })?;
     let computed_envelope_blake3 = compute_receipt_envelope_blake3(
         binding,
         &verified_code_blake3,
@@ -3393,6 +3535,7 @@ fn verify_pcc_receipt_value_with_binding_origin(
 
     Ok(VerifiedReceiptCore {
         impl_id: impl_id.clone(),
+        derived_impl_id: derived_identity.derived_impl_id,
         contract_id: contract_id.clone(),
         abi_id: abi_id.clone(),
         target_fabric: verified_target_fabric,
@@ -3441,6 +3584,10 @@ fn check_locked_with_verified_cores(
 
     let mut proved_stack_by_idx: Vec<u64> = Vec::with_capacity(manifest.nodes.len());
     let mut distinct_rx: BTreeSet<u64> = BTreeSet::new();
+    let mut page_min_occupancy: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut page_uf = TokenUnionFind::new();
+    let mut paged_nodes: Vec<(u64, u64)> = Vec::new();
+    let mut effective_paged_rx_bytes: u64 = 0;
     let mut effective_unpaged_rx_bytes: u64 = 0;
     let mut effective_total_rx_bytes: u64 = 0;
 
@@ -3453,6 +3600,7 @@ fn check_locked_with_verified_cores(
         };
         let VerifiedReceiptCore {
             impl_id: rec_impl_id,
+            derived_impl_id: rec_derived_impl_id,
             contract_id: rec_contract_id,
             abi_id: rec_abi_id,
             target_fabric: rec_target_fabric,
@@ -3487,7 +3635,8 @@ fn check_locked_with_verified_cores(
                 format!("PCC receipt for node `{rec_impl_id}` has verified=false"),
             ));
         }
-        if !is_valid_non_placeholder_hex64(rec_artifact_blake3)
+        if !is_valid_non_placeholder_hex64(rec_derived_impl_id)
+            || !is_valid_non_placeholder_hex64(rec_artifact_blake3)
             || !is_valid_non_placeholder_hex64(rec_code_blake3)
             || !is_valid_non_placeholder_hex64(rec_impl_cert_blake3)
             || !is_valid_non_placeholder_hex64(rec_envelope_blake3)
@@ -3605,9 +3754,42 @@ fn check_locked_with_verified_cores(
                     ),
                 ));
             }
+            // R20 P1 #4: Track per-page mandatory minimum occupancy AND connected page clusters so
+            // multiple verified artifacts cannot overcommit shared RX pages!
+            effective_paged_rx_bytes = effective_paged_rx_bytes
+                .checked_add(effective_rx_bytes)
+                .ok_or_else(|| {
+                    LinksetError::new(
+                        E_LINKSET_RX_PAGE_OVERCOMMIT,
+                        "verified paged rx_bytes sum overflowed u64",
+                    )
+                })?;
+            let other_pages_capacity =
+                ((node.rx_pages.len().saturating_sub(1)) as u64).saturating_mul(rx_page_size);
+            let min_bytes_per_claimed_page = effective_rx_bytes.saturating_sub(other_pages_capacity);
+            let first_pg = node.rx_pages[0];
+            page_uf.find(first_pg);
             for &pg in &node.rx_pages {
                 distinct_rx.insert(pg);
+                page_uf.union(first_pg, pg);
+                let occ = page_min_occupancy.entry(pg).or_insert(0);
+                *occ = occ.checked_add(min_bytes_per_claimed_page).ok_or_else(|| {
+                    LinksetError::new(
+                        E_LINKSET_RX_PAGE_OVERCOMMIT,
+                        format!("RX page {pg} occupancy sum overflowed u64"),
+                    )
+                })?;
+                if *occ > rx_page_size {
+                    return Err(LinksetError::new(
+                        E_LINKSET_RX_PAGE_OVERCOMMIT,
+                        format!(
+                            "RX page {pg} overcommitted: combined verified minimum footprint {} B exceeds page size {rx_page_size} B",
+                            *occ
+                        ),
+                    ));
+                }
             }
+            paged_nodes.push((first_pg, effective_rx_bytes));
         }
 
         // Never-backfill proved stack bound check (R18 P1 #1): every linkset node constrains
@@ -3693,6 +3875,67 @@ fn check_locked_with_verified_cores(
                 ),
             ));
         }
+    }
+
+    // R20 P1 #4: Enforce per-page-cluster and global paged RX capacity against combined verified
+    // artifact bytes (rejecting unauthenticated multi-node page sharing overcommit!).
+    let mut cluster_pages: BTreeMap<u64, u64> = BTreeMap::new();
+    for &pg in &distinct_rx {
+        let root_pg = page_uf.find(pg);
+        let cnt = cluster_pages.entry(root_pg).or_insert(0);
+        *cnt = cnt.checked_add(1).ok_or_else(|| {
+            LinksetError::new(
+                E_LINKSET_RX_PAGE_OVERCOMMIT,
+                "RX page cluster count overflowed u64",
+            )
+        })?;
+    }
+    let mut cluster_bytes: BTreeMap<u64, u64> = BTreeMap::new();
+    for &(rep_pg, node_rx_bytes) in &paged_nodes {
+        let root_pg = page_uf.find(rep_pg);
+        let bytes = cluster_bytes.entry(root_pg).or_insert(0);
+        *bytes = bytes.checked_add(node_rx_bytes).ok_or_else(|| {
+            LinksetError::new(
+                E_LINKSET_RX_PAGE_OVERCOMMIT,
+                "RX page cluster byte sum overflowed u64",
+            )
+        })?;
+    }
+    for (root_pg, combined_bytes) in &cluster_bytes {
+        let pages_in_cluster = *cluster_pages.get(root_pg).unwrap_or(&0);
+        let cluster_capacity = pages_in_cluster
+            .checked_mul(rx_page_size)
+            .ok_or_else(|| {
+                LinksetError::new(
+                    E_LINKSET_RX_PAGE_OVERCOMMIT,
+                    "RX page cluster capacity overflowed u64",
+                )
+            })?;
+        if *combined_bytes > cluster_capacity {
+            return Err(LinksetError::new(
+                E_LINKSET_RX_PAGE_OVERCOMMIT,
+                format!(
+                    "RX page cluster (root page {root_pg}) overcommitted: combined verified bytes {combined_bytes} B exceeds {pages_in_cluster} page(s) capacity ({cluster_capacity} B)"
+                ),
+            ));
+        }
+    }
+    let total_paged_capacity = (distinct_rx.len() as u64)
+        .checked_mul(rx_page_size)
+        .ok_or_else(|| {
+            LinksetError::new(
+                E_LINKSET_RX_PAGE_OVERCOMMIT,
+                "global paged RX capacity overflowed u64",
+            )
+        })?;
+    if effective_paged_rx_bytes > total_paged_capacity {
+        return Err(LinksetError::new(
+            E_LINKSET_RX_PAGE_OVERCOMMIT,
+            format!(
+                "verified paged RX bytes {effective_paged_rx_bytes} B exceeds {} unique page(s) capacity ({total_paged_capacity} B)",
+                distinct_rx.len()
+            ),
+        ));
     }
 
     // R19 P1 #4: Enforce aggregate RX page & byte budgets using verified artifact sizes!
@@ -3792,7 +4035,8 @@ fn check_locked_with_verified_cores(
     }
     locked.root_peak_stack_bytes = verified_root_peak;
 
-    // Defense-in-depth edge check directly against proved callee resource bounds.
+    // Defense-in-depth edge check directly against attested callee contract, clobbers, and proved
+    // resource bounds (R20 P0 #1 + R20 P1 #2).
     for edge in &manifest.edges {
         let caller = &manifest.nodes[edge.caller_idx];
         let callee = &manifest.nodes[edge.callee_idx];
@@ -3804,6 +4048,42 @@ fn check_locked_with_verified_cores(
         let callee_rec = by_impl
             .get(callee.impl_id.as_str())
             .expect("callee receipt presence checked above");
+
+        // R20 P0 #1: ALWAYS enforce non-empty `expected_contract_id` matching BOTH the manifest
+        // callee AND the attested receipt's verified `contract_id` — NEVER bypassed by an
+        // unauthenticated manifest `expected_spec_id`!
+        if assumed.expected_contract_id.trim().is_empty()
+            || callee.contract_id != assumed.expected_contract_id
+            || callee_rec.contract_id != assumed.expected_contract_id
+        {
+            return Err(LinksetError::new(
+                E_LINKSET_EDGE_CONTRACT_UNATTESTED,
+                format!(
+                    "edge `{}`[site {}] -> `{}` failed attested contract equality: expected_contract_id=`{}`, manifest callee.contract_id=`{}`, attested callee.contract_id=`{}`",
+                    caller.impl_id,
+                    edge.site_id,
+                    callee.impl_id,
+                    assumed.expected_contract_id,
+                    callee.contract_id,
+                    callee_rec.contract_id
+                ),
+            ));
+        }
+
+        // R20 P1 #2 defense-in-depth: attested callee clobbers MUST be a subset of allowed_clobbers.
+        if !is_subset_str(&callee_rec.clobbers, &assumed.allowed_clobbers) {
+            return Err(LinksetError::new(
+                E_LINKSET_EXTRA_CLOBBER,
+                format!(
+                    "edge `{}`[site {}] -> `{}` attested clobbers {:?} exceed allowed {:?}",
+                    caller.impl_id,
+                    edge.site_id,
+                    callee.impl_id,
+                    callee_rec.clobbers,
+                    assumed.allowed_clobbers
+                ),
+            ));
+        }
 
         let Some(proved_callee_stack) = callee_rec.proved_stack_bound else {
             return Err(LinksetError::new(
@@ -3901,6 +4181,16 @@ pub fn check_locked_with_receipts(
 // `authorize_now`: Runtime C5 Admission Check (Without Mutating `linkset_blake3`!)
 // ---------------------------------------------------------------------------
 
+fn is_revoked_identifier(revoked_impls: &[String], candidate: &str, case_insensitive_hex: bool) -> bool {
+    revoked_impls.iter().any(|r| {
+        if case_insensitive_hex {
+            r.eq_ignore_ascii_case(candidate)
+        } else {
+            r == candidate
+        }
+    })
+}
+
 fn check_policy_nodes(manifest: &LinksetManifest, policy: &AdmitPolicy) -> Result<(), LinksetError> {
     for node in &manifest.nodes {
         if !policy.allowed_tiers.iter().any(|t| t == &node.tier) {
@@ -3921,11 +4211,22 @@ fn check_policy_nodes(manifest: &LinksetManifest, policy: &AdmitPolicy) -> Resul
                 ),
             ));
         }
-        if policy.revoked_impls.iter().any(|r| r == &node.impl_id) {
+        if is_revoked_identifier(&policy.revoked_impls, &node.impl_id, false) {
             return Err(LinksetError::new(
                 E_LINKSET_REVOKED_CERT,
                 format!("node `{}` is revoked by policy", node.impl_id),
             ));
+        }
+        if let Some(art) = &node.artifact_blake3 {
+            if is_revoked_identifier(&policy.revoked_impls, art, true) {
+                return Err(LinksetError::new(
+                    E_LINKSET_REVOKED_CERT,
+                    format!(
+                        "node `{}` artifact_blake3 `{art}` is revoked by policy",
+                        node.impl_id
+                    ),
+                ));
+            }
         }
         if !is_subset_str(&node.isa_required, &policy.isa_profile) {
             return Err(LinksetError::new(
@@ -3940,19 +4241,84 @@ fn check_policy_nodes(manifest: &LinksetManifest, policy: &AdmitPolicy) -> Resul
     Ok(())
 }
 
-fn check_policy_proved_isa(
+/// Enforce live C5 policy directly against every attested `VerifiedReceiptCore` (R20 P1 #1 + ISA):
+/// - Revocation checks stable verifier-derived digests (`derived_impl_id`, `impl_cert_blake3`,
+///   `artifact_blake3`, `code_blake3`) in addition to `impl_id`, so renaming `node.impl_id` CANNOT
+///   bypass revocation!
+/// - Enforces `allowed_tiers`, `banned_checkers`, and complete `proved_isa_required` (including
+///   OS XCR0 state requirements) against `policy.isa_profile`.
+fn check_policy_verified_cores(
     cores: &[&VerifiedReceiptCore],
     policy: &AdmitPolicy,
 ) -> Result<(), LinksetError> {
     let profile_set: BTreeSet<String> = policy.isa_profile.iter().cloned().collect();
     for core in cores {
-        if !core.proved_isa_required.is_subset(&profile_set) {
-            let missing: Vec<&String> = core.proved_isa_required.difference(&profile_set).collect();
+        let VerifiedReceiptCore {
+            impl_id,
+            derived_impl_id,
+            contract_id: _,
+            abi_id: _,
+            target_fabric: _,
+            artifact_blake3,
+            code_blake3,
+            verified_artifact_bytes: _,
+            ssa_blake3: _,
+            stmt_blake3: _,
+            semantics_blake3: _,
+            impl_cert_blake3,
+            receipt_envelope_blake3: _,
+            receipt_schema: _,
+            receipt_blake3: _,
+            checker_id,
+            tier,
+            verified: _,
+            independent_kernel_recheck: _,
+            trust_model: _,
+            proved_stack_bound: _,
+            proved_step_bound: _,
+            proved_caller_step_bound: _,
+            bounded_step_bound: _,
+            proof_scope: _,
+            receipt_proved_isa_required: _,
+            proved_isa_required,
+            clobbers: _,
+        } = core;
+
+        if !policy.allowed_tiers.iter().any(|t| t == tier) {
+            return Err(LinksetError::new(
+                E_LINKSET_TIER_DISALLOWED,
+                format!(
+                    "node `{impl_id}` attested tier {tier:?} not in policy.allowed_tiers {:?}",
+                    policy.allowed_tiers
+                ),
+            ));
+        }
+        if policy.banned_checkers.iter().any(|c| c == checker_id) {
+            return Err(LinksetError::new(
+                E_LINKSET_BANNED_CHECKER,
+                format!("node `{impl_id}` attested checker_id `{checker_id}` is banned by policy"),
+            ));
+        }
+        if is_revoked_identifier(&policy.revoked_impls, impl_id, false)
+            || is_revoked_identifier(&policy.revoked_impls, derived_impl_id, true)
+            || is_revoked_identifier(&policy.revoked_impls, impl_cert_blake3, true)
+            || is_revoked_identifier(&policy.revoked_impls, artifact_blake3, true)
+            || is_revoked_identifier(&policy.revoked_impls, code_blake3, true)
+        {
+            return Err(LinksetError::new(
+                E_LINKSET_REVOKED_CERT,
+                format!(
+                    "node `{impl_id}` is revoked by policy (derived_impl_id=`{derived_impl_id}`, impl_cert_blake3=`{impl_cert_blake3}`, artifact_blake3=`{artifact_blake3}`)"
+                ),
+            ));
+        }
+        if !proved_isa_required.is_subset(&profile_set) {
+            let missing: Vec<&String> = proved_isa_required.difference(&profile_set).collect();
             return Err(LinksetError::new(
                 E_LINKSET_ISA_UNPROVED_OR_MISMATCH,
                 format!(
-                    "node `{}` proved receipt ISA requirement(s) {missing:?} unsupported by policy isa_profile {:?}",
-                    core.impl_id, policy.isa_profile
+                    "node `{impl_id}` proved receipt ISA requirement(s) {missing:?} unsupported by policy isa_profile {:?}",
+                    policy.isa_profile
                 ),
             ));
         }
@@ -4003,7 +4369,7 @@ pub fn authorize_now_with_offline_bundles(
     let locked = check_locked_with_offline_bundles(manifest, bundles, require_independent_kernel)?;
     check_policy_nodes(manifest, policy)?;
     let cores: Vec<&VerifiedReceiptCore> = bundles.iter().map(|b| &b.core).collect();
-    check_policy_proved_isa(&cores, policy)?;
+    check_policy_verified_cores(&cores, policy)?;
     let policy_blake3 = compute_policy_blake3(policy);
     Ok(AdmitReceipt {
         status: "offline_receipt_consistency_ok".to_string(),
@@ -4031,7 +4397,7 @@ pub fn authorize_now_with_receipts(
     let locked = check_locked_with_receipts(manifest, receipts, require_independent_kernel)?;
     check_policy_nodes(manifest, policy)?;
     let cores: Vec<&VerifiedReceiptCore> = receipts.iter().map(|r| &r.core).collect();
-    check_policy_proved_isa(&cores, policy)?;
+    check_policy_verified_cores(&cores, policy)?;
     let policy_blake3 = compute_policy_blake3(policy);
 
     let has_in_process = receipts
@@ -5202,11 +5568,28 @@ mod tests {
                 .code,
             E_LINKSET_ISA_UNPROVED_OR_MISMATCH
         );
+        // CPUID-only `avx512bw` + `avx512f` without OS XCR0 state MUST also fail closed (R20 P1 #3)!
         beq_binding.isa_required = vec!["avx512bw".to_string(), "avx512f".to_string()];
+        assert_eq!(
+            verify_offline_receipt_json(&beq_json, &beq_binding, true)
+                .unwrap_err()
+                .code,
+            E_LINKSET_ISA_UNPROVED_OR_MISMATCH
+        );
+        beq_binding.isa_required = vec![
+            "avx512bw".to_string(),
+            "avx512f".to_string(),
+            "xcr0_opmask".to_string(),
+            "xcr0_ymm".to_string(),
+            "xcr0_zmm".to_string(),
+        ];
         let beq_off = verify_offline_receipt_json(&beq_json, &beq_binding, true)
-            .expect("canonical 134-byte bytes_eq_avx512 passes with avx512bw + avx512f");
+            .expect("canonical 134-byte bytes_eq_avx512 passes with avx512bw + avx512f + XCR0");
         assert!(beq_off.proved_isa_required().contains("avx512bw"));
         assert!(beq_off.proved_isa_required().contains("avx512f"));
+        assert!(beq_off.proved_isa_required().contains("xcr0_ymm"));
+        assert!(beq_off.proved_isa_required().contains("xcr0_zmm"));
+        assert!(beq_off.proved_isa_required().contains("xcr0_opmask"));
 
         // VerifyStoreWorldPccReceipt for `kv_wire_tx` (calling `bytes_eq_avx512`) MUST extract
         // `proved_isa_required = {"avx512bw", "avx512f"}` and `proved_step_bound = None`!
@@ -5294,12 +5677,28 @@ mod tests {
             E_LINKSET_ISA_UNPROVED_OR_MISMATCH
         );
         sw_binding.isa_required = vec!["avx512bw".to_string(), "avx512f".to_string()];
+        assert_eq!(
+            verify_offline_receipt_json(&sw_json, &sw_binding, true)
+                .unwrap_err()
+                .code,
+            E_LINKSET_ISA_UNPROVED_OR_MISMATCH
+        );
+        sw_binding.isa_required = vec![
+            "avx512bw".to_string(),
+            "avx512f".to_string(),
+            "xcr0_opmask".to_string(),
+            "xcr0_ymm".to_string(),
+            "xcr0_zmm".to_string(),
+        ];
         let sw_off = verify_offline_receipt_json(&sw_json, &sw_binding, true)
-            .expect("StoreWorld kv_wire_tx passes with avx512bw + avx512f");
+            .expect("StoreWorld kv_wire_tx passes with avx512bw + avx512f + XCR0");
         assert_eq!(sw_off.proved_stack_bound(), Some(368));
         assert_eq!(sw_off.proved_step_bound(), None);
         assert!(sw_off.proved_isa_required().contains("avx512bw"));
         assert!(sw_off.proved_isa_required().contains("avx512f"));
+        assert!(sw_off.proved_isa_required().contains("xcr0_ymm"));
+        assert!(sw_off.proved_isa_required().contains("xcr0_zmm"));
+        assert!(sw_off.proved_isa_required().contains("xcr0_opmask"));
     }
 
     #[test]
@@ -5432,7 +5831,13 @@ mod tests {
         // R19 P1 #1: a linked caller with >= 1 callee has proved_step_bound=None (caller-only steps
         // are not an unconditional whole-call step bound), so step_grade must be None here.
         node.step_grade = None;
-        node.isa_required = vec!["avx512bw".to_string(), "avx512f".to_string()];
+        node.isa_required = vec![
+            "avx512bw".to_string(),
+            "avx512f".to_string(),
+            "xcr0_opmask".to_string(),
+            "xcr0_ymm".to_string(),
+            "xcr0_zmm".to_string(),
+        ];
 
         let avx512_callee = crate::pcc_linked::VerifiedLinkedCalleeInfo {
             callee_idx: 0,
@@ -5463,7 +5868,12 @@ mod tests {
 
         // Bundle omitting `avx512bw` -> rejected with E_LINKSET_ISA_UNPROVED_OR_MISMATCH!
         let mut node_missing_bw = node.clone();
-        node_missing_bw.isa_required = vec!["avx512f".to_string()];
+        node_missing_bw.isa_required = vec![
+            "avx512f".to_string(),
+            "xcr0_opmask".to_string(),
+            "xcr0_ymm".to_string(),
+            "xcr0_zmm".to_string(),
+        ];
         let bad_bundle_bw = make_bundle_from_receipt_json(
             &node_missing_bw,
             LEAF_CODE_BYTES,
@@ -5479,7 +5889,12 @@ mod tests {
 
         // Bundle omitting `avx512f` -> rejected with E_LINKSET_ISA_UNPROVED_OR_MISMATCH!
         let mut node_missing_f = node.clone();
-        node_missing_f.isa_required = vec!["avx512bw".to_string()];
+        node_missing_f.isa_required = vec![
+            "avx512bw".to_string(),
+            "xcr0_opmask".to_string(),
+            "xcr0_ymm".to_string(),
+            "xcr0_zmm".to_string(),
+        ];
         let bad_bundle_f = make_bundle_from_receipt_json(
             &node_missing_f,
             LEAF_CODE_BYTES,
@@ -5493,8 +5908,9 @@ mod tests {
             E_LINKSET_ISA_UNPROVED_OR_MISMATCH
         );
 
-        // Valid bundle declaring both `avx512bw` & `avx512f`, paired against a manifest node
-        // omitting `avx512bw` -> `check_locked_with_receipts` rejects with E_LINKSET_ISA_UNPROVED_OR_MISMATCH!
+        // Valid bundle declaring `avx512bw`, `avx512f`, AND OS XCR0 vector state, paired against a
+        // manifest node omitting `avx512bw` -> `check_locked_with_receipts` rejects with
+        // E_LINKSET_ISA_UNPROVED_OR_MISMATCH!
         let good_bundle = make_bundle_from_receipt_json(
             &node,
             LEAF_CODE_BYTES,
@@ -5507,9 +5923,12 @@ mod tests {
             &trusted_commitment_for_bundle(&good_bundle),
             true,
         )
-        .expect("bundle with avx512bw + avx512f verifies");
+        .expect("bundle with avx512bw + avx512f + XCR0 verifies");
         assert!(good_att.proved_isa_required().contains("avx512bw"));
         assert!(good_att.proved_isa_required().contains("avx512f"));
+        assert!(good_att.proved_isa_required().contains("xcr0_ymm"));
+        assert!(good_att.proved_isa_required().contains("xcr0_zmm"));
+        assert!(good_att.proved_isa_required().contains("xcr0_opmask"));
 
         let mut m_missing_isa = base_m.clone();
         m_missing_isa.root_idx = 0;
@@ -5523,7 +5942,7 @@ mod tests {
             E_LINKSET_ISA_UNPROVED_OR_MISMATCH
         );
 
-        // Manifest node WITH both `avx512bw` and `avx512f` + matching policy -> PASSES!
+        // Manifest node WITH `avx512bw`, `avx512f`, and OS XCR0 + matching policy -> PASSES!
         let mut m_full_isa = base_m;
         m_full_isa.root_idx = 0;
         m_full_isa.nodes = vec![node.clone()];
@@ -5532,12 +5951,15 @@ mod tests {
         let mut avx512_policy = default_policy();
         avx512_policy.isa_profile.push("avx512bw".to_string());
         avx512_policy.isa_profile.push("avx512f".to_string());
+        avx512_policy.isa_profile.push("xcr0_opmask".to_string());
+        avx512_policy.isa_profile.push("xcr0_ymm".to_string());
+        avx512_policy.isa_profile.push("xcr0_zmm".to_string());
         let admitted = authorize_now_with_receipts(&m_full_isa, &avx512_policy, &[good_att], true)
-            .expect("AVX-512 linked node with full ISA declarations passes");
+            .expect("AVX-512 linked node with full ISA + XCR0 declarations passes");
         assert!(admitted.admitted);
 
-        // R18 P1 #1(c): VerifyMemPccReceipt with `requires_avx2_popcnt: true` MUST require BOTH
-        // `"avx2"` AND `"popcnt"`!
+        // R18 P1 #1(c) + R20 P1 #3: VerifyMemPccReceipt with `requires_avx2_popcnt: true` MUST
+        // require `"avx2"`, `"popcnt"`, AND `"xcr0_ymm"`!
         let mem_avx2_popcnt = make_mem_pcc_receipt(
             &node.impl_id,
             LEAF_CODE_BYTES,
@@ -5552,7 +5974,7 @@ mod tests {
         let mem_json =
             serde_json::to_value(&mem_avx2_popcnt).expect("serialize mem avx2+popcnt receipt");
 
-        // Only `avx2` (omitting `popcnt`) -> REJECTED!
+        // Only `avx2` (omitting `popcnt`/`xcr0_ymm`) -> REJECTED!
         let mut node_only_avx2 = node.clone();
         node_only_avx2.isa_required = vec!["avx2".to_string()];
         let bundle_only_avx2 = make_bundle_from_receipt_json(
@@ -5571,7 +5993,7 @@ mod tests {
             E_LINKSET_ISA_UNPROVED_OR_MISMATCH
         );
 
-        // Only `popcnt` (omitting `avx2`) -> REJECTED!
+        // Only `popcnt` (omitting `avx2`/`xcr0_ymm`) -> REJECTED!
         let mut node_only_popcnt = node.clone();
         node_only_popcnt.isa_required = vec!["popcnt".to_string()];
         let bundle_only_popcnt = make_bundle_from_receipt_json(
@@ -5590,9 +6012,13 @@ mod tests {
             E_LINKSET_ISA_UNPROVED_OR_MISMATCH
         );
 
-        // Both `avx2` AND `popcnt` -> authenticates with complete proved_isa_required = {"avx2", "popcnt"}!
+        // `avx2` + `popcnt` + `xcr0_ymm` -> authenticates with complete proved_isa_required!
         let mut node_avx2_popcnt = node;
-        node_avx2_popcnt.isa_required = vec!["avx2".to_string(), "popcnt".to_string()];
+        node_avx2_popcnt.isa_required = vec![
+            "avx2".to_string(),
+            "popcnt".to_string(),
+            "xcr0_ymm".to_string(),
+        ];
         let bundle_both = make_bundle_from_receipt_json(
             &node_avx2_popcnt,
             LEAF_CODE_BYTES,
@@ -5601,9 +6027,10 @@ mod tests {
         );
         let off_both =
             OfflineNodeReceiptConsistency::verify_offline_pcc_receipt_bundle(&bundle_both, true)
-                .expect("mem avx2+popcnt bundle with both ISA tags verifies");
+                .expect("mem avx2+popcnt+xcr0_ymm bundle verifies");
         assert!(off_both.proved_isa_required().contains("avx2"));
         assert!(off_both.proved_isa_required().contains("popcnt"));
+        assert!(off_both.proved_isa_required().contains("xcr0_ymm"));
         assert_eq!(off_both.proved_stack_bound(), None);
     }
 
@@ -6356,12 +6783,15 @@ mod tests {
             E_LINKSET_ISA_UNPROVED_OR_MISMATCH
         );
 
-        // Full ISA in bundle, plus (b) extra committed `"bmi2"` on the authenticated envelope ->
-        // `"bmi2"` MUST NOT be silently dropped!
+        // Full ISA in bundle (including OS XCR0 for avx512bw), plus (b) extra committed `"bmi2"`
+        // on the authenticated envelope -> `"bmi2"` MUST NOT be silently dropped!
         sw_node.isa_required = vec![
             "avx512bw".to_string(),
             "bmi2".to_string(),
             "popcnt".to_string(),
+            "xcr0_opmask".to_string(),
+            "xcr0_ymm".to_string(),
+            "xcr0_zmm".to_string(),
         ];
         let sw_bundle_full = make_bundle_from_receipt_json(
             &sw_node,
@@ -6375,9 +6805,12 @@ mod tests {
             &trusted_commitment_for_bundle(&sw_bundle_full),
             true,
         )
-        .expect("StoreWorld bundle with full ISA + committed bmi2 authenticates");
+        .expect("StoreWorld bundle with full ISA + XCR0 + committed bmi2 authenticates");
         assert!(sw_att.proved_isa_required().contains("avx512bw"));
         assert!(sw_att.proved_isa_required().contains("popcnt"));
+        assert!(sw_att.proved_isa_required().contains("xcr0_ymm"));
+        assert!(sw_att.proved_isa_required().contains("xcr0_zmm"));
+        assert!(sw_att.proved_isa_required().contains("xcr0_opmask"));
         assert!(
             sw_att.proved_isa_required().contains("bmi2"),
             "envelope-committed extra ISA feature `bmi2` MUST NOT be dropped"
@@ -6385,7 +6818,13 @@ mod tests {
 
         // Manifest node omitting `"bmi2"` -> REJECTED!
         let mut sw_node_no_bmi2 = sw_node.clone();
-        sw_node_no_bmi2.isa_required = vec!["avx512bw".to_string(), "popcnt".to_string()];
+        sw_node_no_bmi2.isa_required = vec![
+            "avx512bw".to_string(),
+            "popcnt".to_string(),
+            "xcr0_opmask".to_string(),
+            "xcr0_ymm".to_string(),
+            "xcr0_zmm".to_string(),
+        ];
         let mut m_no_bmi2 = base_m.clone();
         m_no_bmi2.root_idx = 0;
         m_no_bmi2.nodes = vec![sw_node_no_bmi2];
@@ -6405,7 +6844,13 @@ mod tests {
         m_full.edges = vec![];
         rehash(&mut m_full);
         let mut pol_no_bmi2 = default_policy();
-        pol_no_bmi2.isa_profile = vec!["avx512bw".to_string(), "popcnt".to_string()];
+        pol_no_bmi2.isa_profile = vec![
+            "avx512bw".to_string(),
+            "popcnt".to_string(),
+            "xcr0_opmask".to_string(),
+            "xcr0_ymm".to_string(),
+            "xcr0_zmm".to_string(),
+        ];
         assert_eq!(
             authorize_now_with_receipts(&m_full, &pol_no_bmi2, std::slice::from_ref(&sw_att), true)
                 .unwrap_err()
@@ -6413,7 +6858,7 @@ mod tests {
             E_LINKSET_ISA_UNSUPPORTED
         );
 
-        // Policy with all three (`avx512bw`, `bmi2`, `popcnt`) -> PASSES!
+        // Policy with all features (`avx512bw`, `bmi2`, `popcnt`, `xcr0_*`) -> PASSES!
         let mut pol_all = pol_no_bmi2;
         pol_all.isa_profile.push("bmi2".to_string());
         let ok_sw = authorize_now_with_receipts(&m_full, &pol_all, &[sw_att], true)
@@ -6421,7 +6866,8 @@ mod tests {
         assert!(ok_sw.admitted);
 
         // (c) Scalar linked callee set union preserves orthogonal features (`avx2`, `popcnt`, `bmi2`,
-        //     `bmi1`, `avx512bw`, `avx512f`) instead of collapsing via `.max()`!
+        //     `bmi1`, `avx512bw`, `avx512f`, `xcr0_ymm`, `xcr0_zmm`, `xcr0_opmask`) instead of
+        //     collapsing via `.max()`!
         let k1_callee = crate::pcc_linked::VerifiedLinkedCalleeInfo {
             callee_idx: 0,
             name: "k1_avx2_lut".to_string(),
@@ -6470,6 +6916,9 @@ mod tests {
             "bmi1".to_string(),
             "bmi2".to_string(),
             "popcnt".to_string(),
+            "xcr0_opmask".to_string(),
+            "xcr0_ymm".to_string(),
+            "xcr0_zmm".to_string(),
         ];
         let mut orth_node = base_m.nodes[0].clone();
         orth_node.impl_id = "impl_orth_linked".to_string();
@@ -6482,6 +6931,9 @@ mod tests {
             "bmi1".to_string(),
             "bmi2".to_string(),
             "popcnt".to_string(),
+            "xcr0_opmask".to_string(),
+            "xcr0_ymm".to_string(),
+            "xcr0_zmm".to_string(),
         ];
         let orth_bundle = make_bundle_from_receipt_json(
             &orth_node,
@@ -6492,7 +6944,17 @@ mod tests {
         let orth_off =
             OfflineNodeReceiptConsistency::verify_offline_pcc_receipt_bundle(&orth_bundle, true)
                 .expect("orthogonal linked ISA bundle verifies");
-        for feat in ["avx2", "popcnt", "bmi1", "bmi2", "avx512bw", "avx512f"] {
+        for feat in [
+            "avx2",
+            "popcnt",
+            "bmi1",
+            "bmi2",
+            "avx512bw",
+            "avx512f",
+            "xcr0_ymm",
+            "xcr0_zmm",
+            "xcr0_opmask",
+        ] {
             assert!(
                 orth_off.proved_isa_required().contains(feat),
                 "missing orthogonal ISA feature `{feat}`"
@@ -6675,5 +7137,672 @@ mod tests {
         assert_eq!(admitted.locked.root_peak_stack_bytes, 120);
         assert_eq!(admitted.locked.total_rx_bytes, 490);
         assert_eq!(admitted.locked.distinct_rx_pages, 1);
+    }
+
+    #[test]
+    fn r20_p0_1_live_edge_always_enforces_attested_contract_id_even_with_matching_expected_spec_id()
+    {
+        let mut base = make_shared_state_diamond();
+        let shared_spec = "spec_unauthenticated_bypass_attempt".to_string();
+        for node in &mut base.nodes {
+            node.spec_id = Some(shared_spec.clone());
+        }
+        let policy = default_policy();
+        let atts = verify_diamond_attestations(&base);
+
+        // 1. Edge with matching `expected_spec_id` but MISMATCHED `expected_contract_id`:
+        //    structural `check_locked` permits spec-only subsumption, while live receipt-backed
+        //    admission MUST reject fail-closed with `E_LINKSET_EDGE_CONTRACT_UNATTESTED`!
+        let mut m_mismatch = base.clone();
+        m_mismatch.nodes[1].callee_assumptions[0].expected_spec_id = Some(shared_spec.clone());
+        m_mismatch.nodes[1].callee_assumptions[0].expected_contract_id =
+            "ctr_totally_different_contract".to_string();
+        rehash(&mut m_mismatch);
+
+        assert!(
+            check_locked(&m_mismatch).is_ok(),
+            "structural check_locked remains compatible with D2 spec-based structural checks"
+        );
+        assert_eq!(
+            check_locked_with_receipts(&m_mismatch, &atts, true)
+                .unwrap_err()
+                .code,
+            E_LINKSET_EDGE_CONTRACT_UNATTESTED
+        );
+        assert_eq!(
+            authorize_now_with_receipts(&m_mismatch, &policy, &atts, true)
+                .unwrap_err()
+                .code,
+            E_LINKSET_EDGE_CONTRACT_UNATTESTED
+        );
+
+        // 2. Edge with matching `expected_spec_id` but EMPTY `expected_contract_id`:
+        //    MUST reject fail-closed with `E_LINKSET_EDGE_CONTRACT_UNATTESTED`!
+        let mut m_empty = base.clone();
+        m_empty.nodes[1].callee_assumptions[0].expected_spec_id = Some(shared_spec.clone());
+        m_empty.nodes[1].callee_assumptions[0].expected_contract_id = String::new();
+        rehash(&mut m_empty);
+        assert_eq!(
+            authorize_now_with_receipts(&m_empty, &policy, &atts, true)
+                .unwrap_err()
+                .code,
+            E_LINKSET_EDGE_CONTRACT_UNATTESTED
+        );
+
+        // 3. Edge with matching `expected_contract_id` but MISMATCHED `expected_spec_id`:
+        //    `expected_spec_id` is enforced strictly as an ADDITIONAL check -> REJECTED!
+        let mut m_bad_spec = base.clone();
+        m_bad_spec.nodes[1].callee_assumptions[0].expected_spec_id =
+            Some("spec_wrong_additional_check".to_string());
+        rehash(&mut m_bad_spec);
+        assert_eq!(
+            authorize_now_with_receipts(&m_bad_spec, &policy, &atts, true)
+                .unwrap_err()
+                .code,
+            E_LINKSET_CONTRACT_MISMATCH
+        );
+
+        // 4. Edge where BOTH `expected_spec_id` AND `expected_contract_id` match attested callee:
+        //    PASSES live receipt-backed admission!
+        let mut m_both = base;
+        m_both.nodes[1].callee_assumptions[0].expected_spec_id = Some(shared_spec);
+        rehash(&mut m_both);
+        let ok = authorize_now_with_receipts(&m_both, &policy, &atts, true)
+            .expect("matching attested contract_id AND expected_spec_id must admit");
+        assert!(ok.admitted);
+    }
+
+    #[test]
+    fn r20_p1_1_revocation_by_verifier_derived_digest_survives_impl_id_rename() {
+        let code = LEAF_CODE_BYTES;
+        let code_blake3 = blake3::hash(code).to_hex().to_string();
+        let receipt = make_genuine_linked_pcc_receipt_with_callees(
+            "fn_revocable_kernel",
+            code,
+            64,
+            Some(32),
+            vec![],
+        );
+        let witness =
+            InProcessVerifiedWitness::from_linked_receipt(&receipt).expect("in-process witness");
+        let derived = witness
+            .derive_node_identity(true)
+            .expect("verifier-derived identity");
+
+        let make_att_and_manifest = |label: &str| {
+            let binding = NodeReceiptBinding {
+                impl_id: label.to_string(),
+                contract_id: derived.contract_id.clone(),
+                abi_id: derived.abi_id.clone(),
+                target_fabric: derived.target_fabric,
+                expected_artifact_blake3: code_blake3.clone(),
+                impl_cert_blake3: derived.impl_cert_blake3.clone(),
+                isa_required: derived.isa_required.clone(),
+                max_stack_bytes: 64,
+                clobbers: derived.clobbers.clone(),
+                step_grade: Some(32),
+            };
+            let att = NodeReceiptAttestation::from_in_process_verified(
+                witness.clone(),
+                &binding,
+                true,
+            )
+            .expect("in-process attestation");
+
+            let mut m = make_shared_state_diamond();
+            let mut node = m.nodes[0].clone();
+            node.impl_id = label.to_string();
+            node.contract_id = derived.contract_id.clone();
+            node.abi_id = derived.abi_id.clone();
+            // Deliberately omit `node.artifact_blake3` in manifest so revocation MUST catch the
+            // attested receipt core even when the manifest omits artifact_blake3 and renames impl_id!
+            node.artifact_blake3 = None;
+            node.isa_required = derived.isa_required.clone();
+            node.clobbers = derived.clobbers.clone();
+            node.max_stack_bytes = 64;
+            node.live_stack_bytes = 32;
+            node.step_grade = Some(32);
+            node.rx_bytes = code.len() as u64;
+            node.callee_assumptions = vec![];
+            m.root_idx = 0;
+            m.nodes = vec![node];
+            m.edges = vec![];
+            rehash(&mut m);
+            (att, m)
+        };
+
+        let (att_orig, _m_orig) = make_att_and_manifest("impl_original_name");
+        let (att_renamed, m_renamed) = make_att_and_manifest("impl_renamed_evasion");
+
+        assert_eq!(att_orig.derived_impl_id(), derived.derived_impl_id);
+        assert_eq!(att_orig.derived_impl_id(), att_renamed.derived_impl_id());
+        assert_eq!(att_orig.impl_cert_blake3(), att_renamed.impl_cert_blake3());
+        assert_eq!(att_orig.artifact_blake3(), att_renamed.artifact_blake3());
+
+        // Clean policy admits renamed node.
+        let clean_policy = default_policy();
+        let admitted = authorize_now_with_receipts(
+            &m_renamed,
+            &clean_policy,
+            std::slice::from_ref(&att_renamed),
+            true,
+        )
+        .expect("unrevoked node admits");
+        assert!(admitted.admitted);
+
+        // Revoking by ANY of `artifact_blake3`, `impl_cert_blake3`, or `derived_impl_id` MUST
+        // reject the renamed `impl_renamed_evasion` node fail-closed with `E_LINKSET_REVOKED_CERT`!
+        for revoked_digest in [
+            att_orig.artifact_blake3().to_string(),
+            att_orig.impl_cert_blake3().to_string(),
+            att_orig.derived_impl_id().to_string(),
+        ] {
+            let mut pol = default_policy();
+            pol.revoked_impls.push(revoked_digest);
+            assert_eq!(
+                authorize_now_with_receipts(
+                    &m_renamed,
+                    &pol,
+                    std::slice::from_ref(&att_renamed),
+                    true,
+                )
+                .unwrap_err()
+                .code,
+                E_LINKSET_REVOKED_CERT
+            );
+        }
+    }
+
+    #[test]
+    fn r20_p1_2_avx512_in_process_reports_zmm_and_opmask_clobbers_and_rejects_gpr_only_edge() {
+        let bytes_eq_code = hex_to_bytes(BYTES_EQ_TEXT_HEX).expect("canonical bytes_eq_avx512 hex");
+        let bytes_eq_b3 = blake3::hash(&bytes_eq_code).to_hex().to_string();
+        let leaf_receipt = make_canonical_leaf_receipt(LeafKernel::BytesEqAvx512, &bytes_eq_code);
+        let leaf_witness =
+            InProcessVerifiedWitness::from_leaf_receipt(&leaf_receipt).expect("leaf witness");
+        let leaf_derived = leaf_witness
+            .derive_node_identity(true)
+            .expect("derived AVX-512 identity");
+
+        // Must report vector (`xmm*`, `ymm*`, `zmm*`) AND opmask (`k0..k7`) clobbers!
+        assert!(leaf_derived.clobbers.contains(&"rax".to_string()));
+        assert!(leaf_derived.clobbers.contains(&"xmm0".to_string()));
+        assert!(leaf_derived.clobbers.contains(&"ymm0".to_string()));
+        assert!(leaf_derived.clobbers.contains(&"zmm0".to_string()));
+        assert!(leaf_derived.clobbers.contains(&"zmm31".to_string()));
+        assert!(leaf_derived.clobbers.contains(&"k0".to_string()));
+        assert!(leaf_derived.clobbers.contains(&"k1".to_string()));
+        assert!(leaf_derived.clobbers.contains(&"k7".to_string()));
+
+        // Attempting to forge GPR-only clobbers for an in-process AVX-512 kernel MUST fail closed!
+        let gpr_only: Vec<String> = SYSV_X86_64_CALLER_SAVED_CLOBBERS
+            .iter()
+            .map(|r| (*r).to_string())
+            .collect();
+        let forged_gpr_binding = NodeReceiptBinding {
+            impl_id: "impl_0_bytes_eq_avx512".to_string(),
+            contract_id: leaf_derived.contract_id.clone(),
+            abi_id: leaf_derived.abi_id.clone(),
+            target_fabric: TargetFabric::X86_64,
+            expected_artifact_blake3: bytes_eq_b3.clone(),
+            impl_cert_blake3: leaf_derived.impl_cert_blake3.clone(),
+            isa_required: leaf_derived.isa_required.clone(),
+            max_stack_bytes: LeafKernel::BytesEqAvx512.static_stack_bound_bytes(),
+            clobbers: gpr_only.clone(),
+            step_grade: None,
+        };
+        assert_eq!(
+            NodeReceiptAttestation::from_in_process_verified(
+                leaf_witness.clone(),
+                &forged_gpr_binding,
+                true,
+            )
+            .unwrap_err()
+            .code,
+            E_LINKSET_BINDING_MISMATCH
+        );
+
+        let valid_leaf_binding = NodeReceiptBinding {
+            clobbers: leaf_derived.clobbers.clone(),
+            ..forged_gpr_binding
+        };
+        let leaf_att = NodeReceiptAttestation::from_in_process_verified(
+            leaf_witness,
+            &valid_leaf_binding,
+            true,
+        )
+        .expect("honest AVX-512 leaf attestation verifies");
+
+        // Build a scalar caller calling `bytes_eq_avx512` across an edge whose `allowed_clobbers`
+        // only permits the 9 volatile GPRs -> MUST be REJECTED fail-closed with `E_LINKSET_EXTRA_CLOBBER`!
+        let caller_code = ROOT_CODE_BYTES;
+        let caller_b3 = blake3::hash(caller_code).to_hex().to_string();
+        let caller_receipt = make_genuine_linked_pcc_receipt_with_callees(
+            "impl_1_scalar_caller",
+            caller_code,
+            64,
+            None,
+            vec![],
+        );
+        let caller_witness =
+            InProcessVerifiedWitness::from_linked_receipt(&caller_receipt).expect("caller witness");
+        let caller_derived = caller_witness
+            .derive_node_identity(true)
+            .expect("caller derived identity");
+        let caller_binding = NodeReceiptBinding {
+            impl_id: "impl_1_scalar_caller".to_string(),
+            contract_id: caller_derived.contract_id.clone(),
+            abi_id: caller_derived.abi_id.clone(),
+            target_fabric: TargetFabric::X86_64,
+            expected_artifact_blake3: caller_b3.clone(),
+            impl_cert_blake3: caller_derived.impl_cert_blake3.clone(),
+            isa_required: caller_derived.isa_required.clone(),
+            max_stack_bytes: 64,
+            clobbers: caller_derived.clobbers.clone(),
+            step_grade: None,
+        };
+        let caller_att = NodeReceiptAttestation::from_in_process_verified(
+            caller_witness,
+            &caller_binding,
+            true,
+        )
+        .expect("caller attestation verifies");
+
+        let leaf_node = LinkNode {
+            impl_id: "impl_0_bytes_eq_avx512".to_string(),
+            spec_id: None,
+            contract_id: leaf_derived.contract_id.clone(),
+            abi_id: leaf_derived.abi_id.clone(),
+            artifact_blake3: Some(bytes_eq_b3),
+            receipt_blake3: None,
+            target_fabric: TargetFabric::X86_64,
+            tier: VerifyTier::T1NativeBytes,
+            isa_required: leaf_derived.isa_required.clone(),
+            checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
+            max_stack_bytes: LeafKernel::BytesEqAvx512.static_stack_bound_bytes(),
+            live_stack_bytes: 0,
+            clobbers: leaf_derived.clobbers.clone(),
+            step_grade: None,
+            caps: vec![],
+            oom_success_region: OomSuccessRegion::Scalar(0),
+            repr_id: None,
+            repr_descriptor: None,
+            rx_pages: vec![1],
+            rx_bytes: bytes_eq_code.len() as u64,
+            arena_bytes: 0,
+            rank: 0,
+            callee_assumptions: vec![],
+        };
+        let mut caller_node = LinkNode {
+            impl_id: "impl_1_scalar_caller".to_string(),
+            spec_id: None,
+            contract_id: caller_derived.contract_id,
+            abi_id: caller_derived.abi_id,
+            artifact_blake3: Some(caller_b3),
+            receipt_blake3: None,
+            target_fabric: TargetFabric::X86_64,
+            tier: VerifyTier::T1NativeBytes,
+            isa_required: caller_derived.isa_required,
+            checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
+            max_stack_bytes: 64,
+            live_stack_bytes: 16,
+            clobbers: caller_derived.clobbers,
+            step_grade: None,
+            caps: vec![],
+            oom_success_region: OomSuccessRegion::Scalar(0),
+            repr_id: None,
+            repr_descriptor: None,
+            rx_pages: vec![2],
+            rx_bytes: caller_code.len() as u64,
+            arena_bytes: 0,
+            rank: 1,
+            callee_assumptions: vec![CallSiteAssumption {
+                site_id: 0,
+                expected_contract_id: leaf_derived.contract_id,
+                expected_spec_id: None,
+                assumed_abi_id: None,
+                target_fabric: TargetFabric::X86_64,
+                max_stack_bytes: LeafKernel::BytesEqAvx512.static_stack_bound_bytes(),
+                allowed_clobbers: gpr_only,
+                step_grade: None,
+                caps: vec![],
+                oom_success_region: OomSuccessRegion::Scalar(0),
+                expected_repr_id: None,
+                caller_live_stack: 16,
+                call_overhead: 8,
+            }],
+        };
+
+        let mut m_gpr_edge = LinksetManifest {
+            schema: LINKSET_SCHEMA.to_string(),
+            root_idx: 1,
+            nodes: vec![leaf_node.clone(), caller_node.clone()],
+            edges: vec![LinkEdge {
+                caller_idx: 1,
+                site_id: 0,
+                callee_idx: 0,
+                state_token: None,
+                subsumption_blake3: None,
+            }],
+            rx_page_budget: 2,
+            rx_page_size: None,
+            rx_byte_budget: None,
+            heap_budget: 0,
+            max_instances: 4,
+            root_max_stack_bytes: Some(64),
+            state_token_aliases: vec![],
+            linkset_blake3: None,
+        };
+        rehash(&mut m_gpr_edge);
+
+        let mut full_policy = default_policy();
+        full_policy.isa_profile = vec![
+            "avx512bw".to_string(),
+            "avx512f".to_string(),
+            "xcr0_opmask".to_string(),
+            "xcr0_ymm".to_string(),
+            "xcr0_zmm".to_string(),
+        ];
+
+        assert_eq!(
+            authorize_now_with_receipts(
+                &m_gpr_edge,
+                &full_policy,
+                &[leaf_att.clone(), caller_att.clone()],
+                true,
+            )
+            .unwrap_err()
+            .code,
+            E_LINKSET_EXTRA_CLOBBER
+        );
+
+        // Allowing the full AVX-512 clobber set admits cleanly!
+        caller_node.callee_assumptions[0].allowed_clobbers = leaf_derived.clobbers;
+        let mut m_ok = m_gpr_edge;
+        m_ok.nodes = vec![leaf_node, caller_node];
+        rehash(&mut m_ok);
+        let admitted =
+            authorize_now_with_receipts(&m_ok, &full_policy, &[leaf_att, caller_att], true)
+                .expect("edge permitting AVX-512 zmm/opmask clobbers admits");
+        assert!(admitted.admitted);
+
+        // Also check AVX2 derivation emits `ymm0..ymm15` + `xmm0..xmm15` without `zmm*`/`k*`.
+        let avx2_set: BTreeSet<String> = ["avx2", "popcnt", "xcr0_ymm"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let avx2_clobbers = derive_sysv_x86_64_clobbers(&avx2_set);
+        assert!(avx2_clobbers.contains(&"ymm0".to_string()));
+        assert!(avx2_clobbers.contains(&"ymm15".to_string()));
+        assert!(avx2_clobbers.contains(&"xmm0".to_string()));
+        assert!(!avx2_clobbers.contains(&"zmm0".to_string()));
+        assert!(!avx2_clobbers.contains(&"k0".to_string()));
+    }
+
+    #[test]
+    fn r20_p1_3_xcr0_vector_state_enforced_in_isa_expansion_and_policy_profile() {
+        let bytes_eq_code = hex_to_bytes(BYTES_EQ_TEXT_HEX).expect("canonical bytes_eq_avx512 hex");
+        let bytes_eq_b3 = blake3::hash(&bytes_eq_code).to_hex().to_string();
+        let leaf_receipt = make_canonical_leaf_receipt(LeafKernel::BytesEqAvx512, &bytes_eq_code);
+        let leaf_witness =
+            InProcessVerifiedWitness::from_leaf_receipt(&leaf_receipt).expect("leaf witness");
+        let derived = leaf_witness
+            .derive_node_identity(true)
+            .expect("derived identity");
+
+        assert!(derived.isa_required.contains(&"avx512bw".to_string()));
+        assert!(derived.isa_required.contains(&"avx512f".to_string()));
+        assert!(derived.isa_required.contains(&"xcr0_ymm".to_string()));
+        assert!(derived.isa_required.contains(&"xcr0_zmm".to_string()));
+        assert!(derived.isa_required.contains(&"xcr0_opmask".to_string()));
+
+        let binding = NodeReceiptBinding {
+            impl_id: "impl_bytes_eq_xcr0".to_string(),
+            contract_id: derived.contract_id.clone(),
+            abi_id: derived.abi_id.clone(),
+            target_fabric: TargetFabric::X86_64,
+            expected_artifact_blake3: bytes_eq_b3.clone(),
+            impl_cert_blake3: derived.impl_cert_blake3.clone(),
+            isa_required: derived.isa_required.clone(),
+            max_stack_bytes: LeafKernel::BytesEqAvx512.static_stack_bound_bytes(),
+            clobbers: derived.clobbers.clone(),
+            step_grade: None,
+        };
+        let att = NodeReceiptAttestation::from_in_process_verified(leaf_witness, &binding, true)
+            .expect("AVX-512 leaf attestation with full XCR0 verifies");
+
+        let mut m = make_shared_state_diamond();
+        let mut node = m.nodes[0].clone();
+        node.impl_id = binding.impl_id;
+        node.contract_id = derived.contract_id;
+        node.abi_id = derived.abi_id;
+        node.artifact_blake3 = Some(bytes_eq_b3);
+        node.isa_required = derived.isa_required;
+        node.clobbers = derived.clobbers;
+        node.max_stack_bytes = LeafKernel::BytesEqAvx512.static_stack_bound_bytes();
+        node.live_stack_bytes = 0;
+        node.step_grade = None;
+        node.rx_bytes = bytes_eq_code.len() as u64;
+        node.callee_assumptions = vec![];
+        m.root_idx = 0;
+        m.nodes = vec![node];
+        m.edges = vec![];
+        rehash(&mut m);
+
+        // Policy with CPUID `avx512bw`/`avx512f` ONLY (missing `xcr0_zmm` and `xcr0_opmask`) -> REJECTED!
+        for incomplete_profile in [
+            vec!["avx512bw", "avx512f"],
+            vec!["avx512bw", "avx512f", "xcr0_ymm"],
+            vec!["avx512bw", "avx512f", "xcr0_ymm", "xcr0_zmm"],
+            vec!["avx512bw", "avx512f", "xcr0_ymm", "xcr0_opmask"],
+        ] {
+            let mut pol = default_policy();
+            pol.isa_profile = incomplete_profile.iter().map(|s| (*s).to_string()).collect();
+            let err = authorize_now_with_receipts(&m, &pol, std::slice::from_ref(&att), true)
+                .unwrap_err();
+            assert!(
+                err.code == E_LINKSET_ISA_UNSUPPORTED
+                    || err.code == E_LINKSET_ISA_UNPROVED_OR_MISMATCH,
+                "unexpected error code for missing XCR0 profile {incomplete_profile:?}: {}",
+                err.code
+            );
+        }
+
+        // Complete policy including `xcr0_ymm`, `xcr0_zmm`, `xcr0_opmask` -> ADMITTED!
+        let mut complete_pol = default_policy();
+        complete_pol.isa_profile = vec![
+            "avx512bw".to_string(),
+            "avx512f".to_string(),
+            "xcr0_opmask".to_string(),
+            "xcr0_ymm".to_string(),
+            "xcr0_zmm".to_string(),
+        ];
+        let admitted = authorize_now_with_receipts(&m, &complete_pol, &[att], true)
+            .expect("AVX-512 leaf with full XCR0 profile must admit");
+        assert!(admitted.admitted);
+    }
+
+    #[test]
+    fn r20_p1_4_rx_page_overcommit_rejects_shared_page_exceeding_capacity() {
+        let code_a = vec![0x90u8; 3000];
+        let code_b = vec![0xc3u8; 3000];
+        let code_a_b3 = blake3::hash(&code_a).to_hex().to_string();
+        let code_b_b3 = blake3::hash(&code_b).to_hex().to_string();
+
+        let base = make_shared_state_diamond();
+        let mut callee = base.nodes[0].clone();
+        callee.impl_id = "impl_0_3000b_callee".to_string();
+        callee.contract_id = "ctr_3000b_callee".to_string();
+        callee.abi_id = "abi_3000b_callee".to_string();
+        callee.artifact_blake3 = Some(code_a_b3);
+        callee.max_stack_bytes = 64;
+        callee.live_stack_bytes = 16;
+        callee.step_grade = Some(32);
+        callee.rx_pages = vec![0];
+        callee.rx_bytes = 3000;
+        callee.callee_assumptions = vec![];
+
+        let mut caller = base.nodes[1].clone();
+        caller.impl_id = "impl_1_3000b_caller".to_string();
+        caller.contract_id = "ctr_3000b_caller".to_string();
+        caller.abi_id = "abi_3000b_caller".to_string();
+        caller.artifact_blake3 = Some(code_b_b3);
+        caller.max_stack_bytes = 128;
+        caller.live_stack_bytes = 32;
+        caller.step_grade = Some(64);
+        caller.rx_pages = vec![0]; // Both 3,000 B nodes claim the SAME 4,096 B page P0!
+        caller.rx_bytes = 3000;
+        caller.callee_assumptions = vec![CallSiteAssumption {
+            site_id: 0,
+            expected_contract_id: "ctr_3000b_callee".to_string(),
+            expected_spec_id: None,
+            assumed_abi_id: None,
+            target_fabric: TargetFabric::X86_64,
+            max_stack_bytes: 64,
+            allowed_clobbers: vec!["r10".to_string()],
+            step_grade: Some(32),
+            caps: vec!["Net".to_string()],
+            oom_success_region: OomSuccessRegion::Scalar(512),
+            expected_repr_id: None,
+            caller_live_stack: 32,
+            call_overhead: 16,
+        }];
+
+        let b_callee = make_verified_bundle_for_node(&callee, &code_a);
+        let att_callee = NodeReceiptAttestation::verify_from_trusted_commitment_bundle(
+            &b_callee,
+            &b_callee.receipt_envelope_blake3,
+            &trusted_commitment_for_bundle(&b_callee),
+            true,
+        )
+        .expect("3000 B callee attestation");
+
+        let b_caller = make_verified_bundle_for_node(&caller, &code_b);
+        let att_caller = NodeReceiptAttestation::verify_from_trusted_commitment_bundle(
+            &b_caller,
+            &b_caller.receipt_envelope_blake3,
+            &trusted_commitment_for_bundle(&b_caller),
+            true,
+        )
+        .expect("3000 B caller attestation");
+
+        let mut m_overcommit = LinksetManifest {
+            schema: LINKSET_SCHEMA.to_string(),
+            root_idx: 1,
+            nodes: vec![callee.clone(), caller.clone()],
+            edges: vec![LinkEdge {
+                caller_idx: 1,
+                site_id: 0,
+                callee_idx: 0,
+                state_token: None,
+                subsumption_blake3: None,
+            }],
+            rx_page_budget: 1,
+            rx_page_size: Some(4096),
+            rx_byte_budget: None,
+            heap_budget: 8192,
+            max_instances: 4,
+            root_max_stack_bytes: Some(128),
+            state_token_aliases: vec![],
+            linkset_blake3: None,
+        };
+        rehash(&mut m_overcommit);
+
+        let policy = default_policy();
+        assert_eq!(
+            check_locked_with_receipts(
+                &m_overcommit,
+                &[att_callee.clone(), att_caller.clone()],
+                true,
+            )
+            .unwrap_err()
+            .code,
+            E_LINKSET_RX_PAGE_OVERCOMMIT
+        );
+        assert_eq!(
+            authorize_now_with_receipts(
+                &m_overcommit,
+                &policy,
+                &[att_callee.clone(), att_caller.clone()],
+                true,
+            )
+            .unwrap_err()
+            .code,
+            E_LINKSET_RX_PAGE_OVERCOMMIT
+        );
+
+        // Moving caller onto distinct page P1 with rx_page_budget=2 (6000 B <= 8192 B) -> ADMITS!
+        let mut caller_p1 = caller;
+        caller_p1.rx_pages = vec![1];
+        let mut m_ok = m_overcommit;
+        m_ok.nodes = vec![callee, caller_p1];
+        m_ok.rx_page_budget = 2;
+        rehash(&mut m_ok);
+        let ok = authorize_now_with_receipts(&m_ok, &policy, &[att_callee, att_caller], true)
+            .expect("disjoint pages [0] and [1] for two 3000 B nodes must admit");
+        assert!(ok.admitted);
+        assert_eq!(ok.locked.distinct_rx_pages, 2);
+        assert_eq!(ok.locked.total_rx_bytes, 6000);
+    }
+
+    #[test]
+    fn r20_p2_1_receipt_derived_identity_uses_distinct_domain_tags() {
+        assert_eq!(PCC_RECEIPT_CONTRACT_DOMAIN, "noble-linkset-receipt-contract/v1");
+        assert_eq!(PCC_RECEIPT_ABI_DOMAIN, "noble-linkset-receipt-abi/v1");
+        assert_eq!(PCC_RECEIPT_CERT_DOMAIN, "noble-linkset-receipt-cert/v1");
+        assert_eq!(PCC_RECEIPT_DERIVED_IMPL_DOMAIN, "noble-linkset-receipt-impl/v1");
+
+        assert_ne!(PCC_RECEIPT_CONTRACT_DOMAIN, noble_ssa::identity::DOMAIN_CONTRACT);
+        assert_ne!(PCC_RECEIPT_ABI_DOMAIN, noble_ssa::identity::DOMAIN_ABI);
+        assert_ne!(PCC_RECEIPT_CERT_DOMAIN, noble_ssa::identity::DOMAIN_IMPL_CERT);
+        assert_ne!(PCC_RECEIPT_CERT_DOMAIN, PCC_RECEIPT_ENVELOPE_DOMAIN);
+
+        let code = LEAF_CODE_BYTES;
+        let receipt = make_genuine_linked_pcc_receipt_with_callees(
+            "fn_domain_sep",
+            code,
+            64,
+            Some(32),
+            vec![],
+        );
+        let witness =
+            InProcessVerifiedWitness::from_linked_receipt(&receipt).expect("in-process witness");
+        let derived = witness
+            .derive_node_identity(true)
+            .expect("derived identity");
+
+        // Recomputing with `noble-ssa/src/identity.rs` domain tags MUST NOT collide!
+        #[derive(Serialize)]
+        struct LegacyContractPayload<'a> {
+            ssa_blake3: &'a str,
+            stmt_blake3: &'a str,
+            semantics_blake3: &'a str,
+            proved_step_bound: u64,
+        }
+        let legacy_contract_bytes = canonical_json_bytes(&LegacyContractPayload {
+            ssa_blake3: &receipt.ssa_blake3,
+            stmt_blake3: &receipt.stmt_blake3,
+            semantics_blake3: &receipt.semantics_blake3,
+            proved_step_bound: 32,
+        })
+        .expect("canon");
+        let legacy_contract_id =
+            blake3_domain(noble_ssa::identity::DOMAIN_CONTRACT, &legacy_contract_bytes);
+        assert_ne!(derived.contract_id, legacy_contract_id);
+
+        let layer4_cert = noble_ssa::identity::build_impl_cert(&noble_ssa::identity::ImplCertInput {
+            abi_id: derived.abi_id.clone(),
+            artifact_blake3: receipt.raw_linked_text_blake3.clone(),
+            core_sem_id: receipt.semantics_blake3.clone(),
+            target_sem_id: receipt.semantics_blake3.clone(),
+            checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
+            verification_tier: noble_ssa::identity::VerificationTier::T1NativeBytes,
+            residual_assumptions: vec![],
+            isa_required: derived.isa_required.clone(),
+            target: Some(TargetFabric::X86_64.as_str().to_string()),
+            sparse_grades: None,
+        })
+        .expect("layer4 cert");
+        assert_ne!(derived.impl_cert_blake3, layer4_cert.impl_cert_blake3);
     }
 }
