@@ -268,6 +268,11 @@ pub struct VerifyLinkedPccReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub static_step_bound: Option<u64>,
     pub callees: Vec<VerifiedLinkedCalleeInfo>,
+    /// Complete sorted deduplicated transitive ISA feature set union across caller and ALL
+    /// direct & transitive callees (preserving orthogonal features such as `avx2`, `popcnt`,
+    /// `bmi1`, `bmi2`, `avx512bw`, `avx512f` without `.max()` loss, R19 P1 #2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitive_isa_required: Vec<String>,
     pub lean_binary_sha256: String,
     pub lean_ms: u64,
     pub axioms: Vec<String>,
@@ -810,7 +815,16 @@ fn derive_resolved_callee_memory_effect(
             | BuiltinCalleeKind::K1FastBitmask
             | BuiltinCalleeKind::K1Avx2Lut => CalleeMemoryEffect::WritesOutStatsU64,
         },
-        CalleeOrigin::CertifiedCaller { parsed_fn, .. } => {
+        CalleeOrigin::CertifiedCaller {
+            depth: _,
+            lean_module: _,
+            lean_linked_callee_fn: _,
+            lean_frame_theorem: _,
+            lean_resource_theorem: _,
+            olean_dir: _,
+            olean_blake3: _,
+            parsed_fn,
+        } => {
             derive_caller_memory_effect_opt(parsed_fn, registry)
         }
     }
@@ -2014,6 +2028,102 @@ fn static_stmt_step_bound_opt(stmt: &ScalarCallStmt) -> Option<u64> {
             static_stmt_step_bound_opt(a)?.checked_add(static_stmt_step_bound_opt(b)?)
         }
     }
+}
+
+fn expand_linked_isa_requirement(dst: &mut BTreeSet<String>, req: IsaRequirement) {
+    match req {
+        IsaRequirement::BaselineX86_64 => {}
+        IsaRequirement::Avx2YmmXcr0 => {
+            dst.insert("avx2".to_string());
+            dst.insert("popcnt".to_string());
+        }
+        IsaRequirement::Avx512BwZmmXcr0 => {
+            dst.insert("avx512bw".to_string());
+            dst.insert("avx512f".to_string());
+        }
+    }
+}
+
+fn expand_linked_builtin_kind_isa(dst: &mut BTreeSet<String>, kind: BuiltinCalleeKind) {
+    match kind {
+        BuiltinCalleeKind::Fnv1aHashU8
+        | BuiltinCalleeKind::Rfc1071CksumU8
+        | BuiltinCalleeKind::K1BaseScalar
+        | BuiltinCalleeKind::K1FastBitmask => {}
+        BuiltinCalleeKind::K1Avx2Lut => {
+            expand_linked_isa_requirement(dst, IsaRequirement::Avx2YmmXcr0);
+        }
+        BuiltinCalleeKind::BytesEqAvx512 => {
+            expand_linked_isa_requirement(dst, IsaRequirement::Avx512BwZmmXcr0);
+        }
+        BuiltinCalleeKind::RespIndexLfAvx512 => {
+            expand_linked_isa_requirement(dst, IsaRequirement::Avx512BwZmmXcr0);
+            dst.insert("bmi1".to_string());
+            dst.insert("bmi2".to_string());
+        }
+    }
+}
+
+fn expand_linked_known_name_isa(dst: &mut BTreeSet<String>, name: &str) {
+    match name {
+        "bytes_eq_avx512" => expand_linked_builtin_kind_isa(dst, BuiltinCalleeKind::BytesEqAvx512),
+        "resp_index_lf_avx512" => {
+            expand_linked_builtin_kind_isa(dst, BuiltinCalleeKind::RespIndexLfAvx512)
+        }
+        "k1_avx2_lut" => expand_linked_builtin_kind_isa(dst, BuiltinCalleeKind::K1Avx2Lut),
+        _ => {}
+    }
+}
+
+fn collect_linked_callee_origin_isa(
+    dst: &mut BTreeSet<String>,
+    origin: &CalleeOrigin,
+    isa_req: IsaRequirement,
+    name: &str,
+) {
+    expand_linked_isa_requirement(dst, isa_req);
+    expand_linked_known_name_isa(dst, name);
+    match origin {
+        CalleeOrigin::Builtin { kind } => {
+            expand_linked_builtin_kind_isa(dst, *kind);
+        }
+        CalleeOrigin::CertifiedCaller {
+            depth: _,
+            lean_module: _,
+            lean_linked_callee_fn: _,
+            lean_frame_theorem: _,
+            lean_resource_theorem: _,
+            olean_dir: _,
+            olean_blake3: _,
+            parsed_fn,
+        } => {
+            for child in &parsed_fn.callees {
+                collect_linked_callee_origin_isa(
+                    dst,
+                    &child.origin,
+                    child.isa_required,
+                    &child.canonical_name,
+                );
+            }
+        }
+    }
+}
+
+/// Compute the complete sorted deduplicated transitive ISA feature set union across a parsed
+/// scalar caller and ALL direct & transitive callees (preserving orthogonal features instead of
+/// collapsing them via `.max()`, R19 P1 #2).
+pub fn compute_linked_transitive_isa_required(parsed: &ParsedScalarCallFn) -> Vec<String> {
+    let mut isa = BTreeSet::new();
+    expand_linked_known_name_isa(&mut isa, &parsed.fn_name);
+    for callee in &parsed.callees {
+        collect_linked_callee_origin_isa(
+            &mut isa,
+            &callee.origin,
+            callee.isa_required,
+            &callee.canonical_name,
+        );
+    }
+    isa.into_iter().collect()
 }
 
 /// Compute a sound static upper bound on caller steps when loop-free (matches `X86_64CallLinkSem.stepBound`).
@@ -4571,6 +4681,7 @@ pub fn run_verify_linked_pcc_with_profile(
         .map(|c| c.isa_required)
         .max()
         .unwrap_or(IsaRequirement::BaselineX86_64);
+    let transitive_isa_required = compute_linked_transitive_isa_required(&parsed);
     let mod_name = compute_linked_module_name(
         &parsed,
         parsed.params.len(),
@@ -4897,6 +5008,7 @@ pub fn run_verify_linked_pcc_with_profile(
         vaddr_end,
         static_step_bound,
         callees: verified_callees,
+        transitive_isa_required,
         lean_binary_sha256: verified_tc.lean_binary_sha256,
         lean_ms,
         axioms,
@@ -7203,5 +7315,41 @@ fn callee_b(buf.u8 %buf, %n: i64) -> i64 {
             .expect_err("verify-linked-pcc MUST reject ET_REL for loader-view extraction");
         assert_eq!(err.code, "E_PCC_ELF_ET_REL_FORBIDDEN_FOR_LOADER_VIEW");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r19_p1_2_linked_transitive_isa_set_union_preserves_orthogonal_features() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let k1 = reg.find_by_name("k1_avx2_lut").expect("k1_avx2_lut");
+        let resp = reg
+            .find_by_name("resp_index_lf_avx512")
+            .expect("resp_index_lf_avx512");
+        let ssa_src = format!(
+            r#"
+@pre readable_slice 0 2 1024
+@pre writable_const 1 64
+fn orth_isa_caller(buf.u8 %in, buf.u8 %out, %n: i64, %max: i64) -> i64 {{
+  %a = call @k1_avx2_lut#{}(%in, %out, %n)
+  %b = call @resp_index_lf_avx512#{}(%in, %out, %n, %max)
+  %c = i64.add %a, %b
+  ret %c
+}}
+"#,
+            k1.ssa_blake3, resp.ssa_blake3
+        );
+        let parsed = parse_nssa_call_fn(&ssa_src, &reg).expect("parse orth_isa_caller");
+        let transitive = compute_linked_transitive_isa_required(&parsed);
+        assert_eq!(
+            transitive,
+            vec![
+                "avx2".to_string(),
+                "avx512bw".to_string(),
+                "avx512f".to_string(),
+                "bmi1".to_string(),
+                "bmi2".to_string(),
+                "popcnt".to_string(),
+            ],
+            "transitive ISA set union MUST preserve all orthogonal features (avx2, popcnt, bmi1, bmi2, avx512bw, avx512f)"
+        );
     }
 }

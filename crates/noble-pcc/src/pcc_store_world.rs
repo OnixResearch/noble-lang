@@ -42,7 +42,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
-use noble_ssa::nssa_call_ir::{Blake3Hex, BuiltinCalleeKind, CalleeOrigin, CalleeRegistry};
+use noble_ssa::nssa_call_ir::{
+    Blake3Hex, BuiltinCalleeKind, CalleeOrigin, CalleeRegistry, IsaRequirement,
+};
 use noble_ssa::nssa_store_world_ir::{
     parse_store_world_ssa_with_sw_store, resolve_and_validate_builtin_callee,
     StoreWorldCalleeOrigin, StoreWorldCalleeRecord, StoreWorldCalleeStore, StoreWorldEntryPre,
@@ -321,6 +323,10 @@ pub struct VerifiedStoreWorldCalleeInfo {
     pub byte_len: usize,
     pub arity: usize,
     pub static_stack_bytes: usize,
+    /// Complete sorted deduplicated transitive ISA feature set required by this callee
+    /// (populated for BOTH builtin and non-builtin `ssa:...` StoreWorld callees, R19 P1 #2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isa_required: Vec<String>,
 }
 
 /// Independent dual-kernel recheck report (`nanoda_bin` 8 MB stack + `leanchecker-paranoid --fresh`).
@@ -410,6 +416,10 @@ pub struct VerifyStoreWorldPccReceipt {
     pub vaddr_start: u64,
     pub vaddr_end: u64,
     pub callees: Vec<VerifiedStoreWorldCalleeInfo>,
+    /// Complete sorted deduplicated transitive ISA feature set required by this StoreWorld
+    /// function and all of its direct and transitive builtin + `ssa:...` callees (R19 P1 #2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitive_isa_required: Vec<String>,
     pub lean_binary_sha256: String,
     pub lean_ms: u64,
     pub axioms: Vec<String>,
@@ -1796,6 +1806,140 @@ pub fn parse_store_world_witness_data_only(raw_json: &str) -> Result<StoreWorldW
 
 /// Validate an untrusted `StoreWorldWitness` against the consumer-owned canonical program
 /// specification, trusted builtin `CalleeRegistry`, and extracted loader-view ELF length.
+fn expand_sw_isa_requirement(dst: &mut BTreeSet<String>, req: IsaRequirement) {
+    match req {
+        IsaRequirement::BaselineX86_64 => {}
+        IsaRequirement::Avx2YmmXcr0 => {
+            dst.insert("avx2".to_string());
+            dst.insert("popcnt".to_string());
+        }
+        IsaRequirement::Avx512BwZmmXcr0 => {
+            dst.insert("avx512bw".to_string());
+            dst.insert("avx512f".to_string());
+        }
+    }
+}
+
+fn expand_sw_builtin_kind_isa(dst: &mut BTreeSet<String>, kind: BuiltinCalleeKind) {
+    match kind {
+        BuiltinCalleeKind::Fnv1aHashU8
+        | BuiltinCalleeKind::Rfc1071CksumU8
+        | BuiltinCalleeKind::K1BaseScalar
+        | BuiltinCalleeKind::K1FastBitmask => {}
+        BuiltinCalleeKind::K1Avx2Lut => {
+            expand_sw_isa_requirement(dst, IsaRequirement::Avx2YmmXcr0);
+        }
+        BuiltinCalleeKind::BytesEqAvx512 => {
+            expand_sw_isa_requirement(dst, IsaRequirement::Avx512BwZmmXcr0);
+        }
+        BuiltinCalleeKind::RespIndexLfAvx512 => {
+            expand_sw_isa_requirement(dst, IsaRequirement::Avx512BwZmmXcr0);
+            dst.insert("bmi1".to_string());
+            dst.insert("bmi2".to_string());
+        }
+    }
+}
+
+fn expand_sw_known_name_isa(dst: &mut BTreeSet<String>, name: &str) {
+    match name {
+        "bytes_eq_avx512" => expand_sw_builtin_kind_isa(dst, BuiltinCalleeKind::BytesEqAvx512),
+        "resp_index_lf_avx512" => {
+            expand_sw_builtin_kind_isa(dst, BuiltinCalleeKind::RespIndexLfAvx512)
+        }
+        "k1_avx2_lut" => expand_sw_builtin_kind_isa(dst, BuiltinCalleeKind::K1Avx2Lut),
+        _ => {}
+    }
+}
+
+fn collect_sw_program_isa_features(
+    dst: &mut BTreeSet<String>,
+    prog: &StoreWorldSsaProgram,
+    sw_store: Option<&StoreWorldCalleeStore>,
+    visited: &mut BTreeSet<String>,
+) {
+    for bc in prog.callees() {
+        expand_sw_isa_requirement(dst, bc.isa_required);
+        expand_sw_known_name_isa(dst, &bc.canonical_name);
+    }
+    for sc in prog.sw_callees() {
+        expand_sw_isa_requirement(dst, sc.isa_required);
+        expand_sw_known_name_isa(dst, &sc.canonical_name);
+        if let Some(store) = sw_store {
+            if let Some(child_rec) =
+                store.find_by_ssa_and_raw_hash(sc.ssa_blake3.as_str(), sc.raw_text_blake3.as_str())
+            {
+                collect_sw_record_isa_features(dst, child_rec, Some(store), visited);
+            }
+        }
+    }
+}
+
+fn collect_sw_record_isa_features(
+    dst: &mut BTreeSet<String>,
+    rec: &StoreWorldCalleeRecord,
+    sw_store: Option<&StoreWorldCalleeStore>,
+    visited: &mut BTreeSet<String>,
+) {
+    if !visited.insert(rec.raw_text_blake3.as_str().to_string()) {
+        return;
+    }
+    expand_sw_isa_requirement(dst, rec.isa_required);
+    expand_sw_known_name_isa(dst, &rec.canonical_name);
+    match &rec.origin {
+        StoreWorldCalleeOrigin::Builtin { name } => {
+            expand_sw_known_name_isa(dst, name);
+        }
+        StoreWorldCalleeOrigin::CertifiedStoreWorld {
+            depth: _,
+            lean_module: _,
+            lean_callee_fn: _,
+            lean_contract_theorem: _,
+            lean_frame_theorem: _,
+            lean_resource_theorem: _,
+            olean_dir: _,
+            olean_blake3: _,
+            callee_target_offsets: _,
+            parsed_prog,
+        } => {
+            collect_sw_program_isa_features(dst, parsed_prog, sw_store, visited);
+        }
+    }
+    if let Some(store) = sw_store {
+        for dep_hash in &rec.dependency_sw_hashes {
+            if let Some(dep_rec) = store.find_by_raw_hash(dep_hash) {
+                collect_sw_record_isa_features(dst, dep_rec, Some(store), visited);
+            }
+        }
+    }
+}
+
+/// Compute the complete sorted deduplicated transitive ISA feature set for a `StoreWorld`
+/// verification run across all direct and transitive builtin + `ssa:...` callees (R19 P1 #2).
+pub fn compute_store_world_transitive_isa_required(
+    callees: &[VerifiedStoreWorldCalleeInfo],
+    parsed: Option<&StoreWorldSsaProgram>,
+    sw_store: Option<&StoreWorldCalleeStore>,
+) -> Vec<String> {
+    let mut isa = BTreeSet::new();
+    for callee in callees {
+        for feat in &callee.isa_required {
+            let trimmed = feat.trim();
+            if !trimmed.is_empty() {
+                isa.insert(trimmed.to_string());
+            }
+        }
+        if let Some(kind) = callee.builtin_kind {
+            expand_sw_builtin_kind_isa(&mut isa, kind);
+        }
+        expand_sw_known_name_isa(&mut isa, &callee.name);
+    }
+    if let Some(prog) = parsed {
+        let mut visited = BTreeSet::new();
+        collect_sw_program_isa_features(&mut isa, prog, sw_store, &mut visited);
+    }
+    isa.into_iter().collect()
+}
+
 pub fn validate_store_world_witness(
     program: StoreWorldProgram,
     witness: &StoreWorldWitness,
@@ -1951,6 +2095,12 @@ pub fn validate_store_world_witness(
             CalleeOrigin::Builtin { kind } => Some(kind),
             _ => None,
         };
+        let mut callee_isa = BTreeSet::new();
+        expand_sw_isa_requirement(&mut callee_isa, rec.isa_required);
+        if let Some(kind) = builtin_kind {
+            expand_sw_builtin_kind_isa(&mut callee_isa, kind);
+        }
+        expand_sw_known_name_isa(&mut callee_isa, &rec.canonical_name);
         verified_callees.push(VerifiedStoreWorldCalleeInfo {
             callee_idx: idx,
             name: rec.canonical_name.clone(),
@@ -1962,6 +2112,7 @@ pub fn validate_store_world_witness(
             byte_len: rec.text_bytes.len(),
             arity: rec.arity,
             static_stack_bytes: rec.static_stack_bytes,
+            isa_required: callee_isa.into_iter().collect(),
         });
     }
 
@@ -2095,65 +2246,81 @@ pub fn validate_store_world_ssa_witness_with_sw_store(
             ));
         }
 
-        let (rec_name, rec_kind, rec_ssa, rec_raw, rec_text, rec_arity, rec_len, rec_stack) =
-            match expected_callee {
-                UnifiedStoreWorldCallee::Builtin(c) => {
-                    let (kind, rec) = resolve_and_validate_builtin_callee(c).map_err(|e| {
-                        PccElfError::new("E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH", e.message)
-                    })?;
-                    CalleeRegistry::verify_record_integrity(&rec).map_err(|e| {
-                        PccElfError::new("E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH", e.message)
-                    })?;
-                    (
-                        rec.canonical_name,
-                        Some(kind),
-                        rec.ssa_blake3,
-                        rec.raw_text_blake3,
-                        rec.text_blake3,
-                        rec.arity,
-                        rec.text_bytes.len(),
-                        rec.static_stack_bytes,
+        let (
+            rec_name,
+            rec_kind,
+            rec_ssa,
+            rec_raw,
+            rec_text,
+            rec_arity,
+            rec_len,
+            rec_stack,
+            rec_isa,
+        ) = match expected_callee {
+            UnifiedStoreWorldCallee::Builtin(c) => {
+                let (kind, rec) = resolve_and_validate_builtin_callee(c).map_err(|e| {
+                    PccElfError::new("E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH", e.message)
+                })?;
+                CalleeRegistry::verify_record_integrity(&rec).map_err(|e| {
+                    PccElfError::new("E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH", e.message)
+                })?;
+                let mut isa = BTreeSet::new();
+                expand_sw_isa_requirement(&mut isa, rec.isa_required);
+                expand_sw_builtin_kind_isa(&mut isa, kind);
+                expand_sw_known_name_isa(&mut isa, &rec.canonical_name);
+                (
+                    rec.canonical_name,
+                    Some(kind),
+                    rec.ssa_blake3,
+                    rec.raw_text_blake3,
+                    rec.text_blake3,
+                    rec.arity,
+                    rec.text_bytes.len(),
+                    rec.static_stack_bytes,
+                    isa.into_iter().collect::<Vec<String>>(),
+                )
+            }
+            UnifiedStoreWorldCallee::StoreWorld(sw) => {
+                let store = sw_store.ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "StoreWorld callee `{}` requires --callee-store",
+                            sw.canonical_name
+                        ),
                     )
-                }
-                UnifiedStoreWorldCallee::StoreWorld(sw) => {
-                    let store = sw_store.ok_or_else(|| {
+                })?;
+                let rec = store
+                    .find_by_ssa_and_raw_hash(sw.ssa_blake3.as_str(), sw.raw_text_blake3.as_str())
+                    .ok_or_else(|| {
                         PccElfError::new(
                             "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
                             format!(
-                                "StoreWorld callee `{}` requires --callee-store",
+                                "StoreWorld callee `{}` missing from --callee-store",
                                 sw.canonical_name
                             ),
                         )
                     })?;
-                    let rec = store
-                        .find_by_ssa_and_raw_hash(
-                            sw.ssa_blake3.as_str(),
-                            sw.raw_text_blake3.as_str(),
-                        )
-                        .ok_or_else(|| {
-                            PccElfError::new(
-                                "E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH",
-                                format!(
-                                    "StoreWorld callee `{}` missing from --callee-store",
-                                    sw.canonical_name
-                                ),
-                            )
-                        })?;
-                    StoreWorldCalleeStore::verify_record_integrity(rec).map_err(|e| {
-                        PccElfError::new("E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH", e.message)
-                    })?;
-                    (
-                        rec.canonical_name.clone(),
-                        None,
-                        rec.ssa_blake3.as_str().to_string(),
-                        rec.raw_text_blake3.as_str().to_string(),
-                        rec.text_blake3.as_str().to_string(),
-                        rec.arity,
-                        rec.text_bytes.len(),
-                        rec.static_stack_bytes,
-                    )
-                }
-            };
+                StoreWorldCalleeStore::verify_record_integrity(rec).map_err(|e| {
+                    PccElfError::new("E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH", e.message)
+                })?;
+                let mut isa = BTreeSet::new();
+                let mut visited = BTreeSet::new();
+                expand_sw_isa_requirement(&mut isa, sw.isa_required);
+                collect_sw_record_isa_features(&mut isa, rec, Some(store), &mut visited);
+                (
+                    rec.canonical_name.clone(),
+                    None,
+                    rec.ssa_blake3.as_str().to_string(),
+                    rec.raw_text_blake3.as_str().to_string(),
+                    rec.text_blake3.as_str().to_string(),
+                    rec.arity,
+                    rec.text_bytes.len(),
+                    rec.static_stack_bytes,
+                    isa.into_iter().collect::<Vec<String>>(),
+                )
+            }
+        };
 
         if w_callee.raw_text_blake3 != rec_raw
             || w_callee.ssa_blake3 != rec_ssa
@@ -2212,6 +2379,7 @@ pub fn validate_store_world_ssa_witness_with_sw_store(
             byte_len: rec_len,
             arity: rec_arity,
             static_stack_bytes: rec_stack,
+            isa_required: rec_isa,
         });
     }
 
@@ -5265,6 +5433,11 @@ pub fn run_verify_store_world_pcc_with_registration(
 
     let linked_text_blake3 = hash_pcc_text_bytes(linked_image_bytes);
     let raw_linked_text_blake3 = blake3::hash(linked_image_bytes).to_hex().to_string();
+    let transitive_isa_required = compute_store_world_transitive_isa_required(
+        &verified_callees,
+        parsed_opt.as_ref(),
+        sw_store.as_ref(),
+    );
 
     Ok((
         VerifyStoreWorldPccReceipt {
@@ -5289,6 +5462,7 @@ pub fn run_verify_store_world_pcc_with_registration(
             vaddr_start,
             vaddr_end: vaddr_start.saturating_add(linked_image_bytes.len() as u64),
             callees: verified_callees,
+            transitive_isa_required,
             lean_binary_sha256: verified_toolchain.lean_binary_sha256,
             lean_ms: lean_out.elapsed_ms,
             axioms,
@@ -5375,6 +5549,7 @@ mod tests {
                 byte_len: fnv.text_bytes.len(),
                 arity: fnv.arity,
                 static_stack_bytes: fnv.static_stack_bytes,
+                isa_required: vec![],
             },
             VerifiedStoreWorldCalleeInfo {
                 callee_idx: 1,
@@ -5387,6 +5562,7 @@ mod tests {
                 byte_len: beq.text_bytes.len(),
                 arity: beq.arity,
                 static_stack_bytes: beq.static_stack_bytes,
+                isa_required: vec!["avx512bw".to_string(), "avx512f".to_string()],
             },
         ];
         let kv_src = render_store_world_pcc_lean_module(
@@ -6349,6 +6525,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
             byte_len: rec_b.text_bytes.len(),
             arity: rec_b.arity,
             static_stack_bytes: rec_b.static_stack_bytes,
+            isa_required: vec![],
         }];
         let outer_core =
             compute_store_world_contract_core_digest(&outer_prog, &raw_b3, &text_b3);
@@ -6655,5 +6832,174 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
         let err = run_verify_store_world_pcc(&args)
             .expect_err("verify-store-world-pcc MUST reject ET_REL for DynamicSymbol extraction");
         assert_eq!(err.code, "E_PCC_ELF_ET_REL_FORBIDDEN_FOR_LOADER_VIEW");
+    }
+
+    #[test]
+    fn r19_p1_2_non_builtin_sw_child_isa_propagates_through_witness_validation_and_transitive_union()
+    {
+        let sandbox = StoreWorldSandbox::create("r19_p1_2_sw_isa").expect("sandbox");
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let beq = reg.find_by_name("bytes_eq_avx512").expect("bytes_eq_avx512");
+        let k1 = reg.find_by_name("k1_avx2_lut").expect("k1_avx2_lut");
+
+        // Child `ssa:...` StoreWorld function calling `bytes_eq_avx512` (AVX-512BW/F)
+        let child_src = format!(
+            r#"
+@pre readable_slice 0 2 1024
+@pre readable_slice 1 2 1024
+fn sw_child_eq(buf.u8 %a, buf.u8 %b, %n: i64) -> i64 {{
+  %eq = call @bytes_eq_avx512#{}(%a, %b, %n)
+  ret %eq
+}}
+"#,
+            beq.ssa_blake3
+        );
+        let child_prog =
+            noble_ssa::nssa_store_world_ir::parse_store_world_ssa(&child_src, &reg)
+                .expect("parse child sw_prog calling bytes_eq_avx512");
+        assert_eq!(
+            child_prog.derived_isa_required(),
+            IsaRequirement::Avx512BwZmmXcr0
+        );
+
+        let child_bytes = vec![0x48u8, 0x89, 0xf8, 0xc3];
+        let child_raw_b3 = blake3::hash(&child_bytes).to_hex().to_string();
+        let child_text_b3 = hash_pcc_text_bytes(&child_bytes);
+        let sem_b3 = PINNED_STORE_WORLD_SEMANTICS_BLAKE3;
+        let child_core =
+            compute_store_world_contract_core_digest(&child_prog, &child_raw_b3, &child_text_b3);
+        let child_ids = CanonicalStoreWorldCalleeIds::from_identity_hashes(
+            &child_core,
+            &child_text_b3,
+            sem_b3,
+        )
+        .expect("child ids");
+
+        let olean_tmp = sandbox.out_olean.join("child.olean");
+        fs::write(&olean_tmp, b"SYNTH_CHILD_OLEAN").expect("write synth olean");
+        let vo_child = VerifiedOleanBytes::from_private_sandbox_build(&olean_tmp).expect("vo");
+        let reg_dir = sandbox.cwd.join("sw_store_isa");
+        let (child_rec, _cd, _sb3) = publish_verified_sw_callee_to_store(
+            &reg_dir,
+            &child_ids,
+            &vo_child,
+            &child_prog,
+            &child_bytes,
+            vec![(0, 16)],
+            sem_b3,
+            "lean4.35+nanoda-8MB+leanchecker-paranoid",
+            &StoreWorldPriorPin::Absent,
+        )
+        .expect("publish child sw record");
+        assert_eq!(child_rec.isa_required, IsaRequirement::Avx512BwZmmXcr0);
+
+        let (loaded_store, _store_b3) =
+            StoreWorldCalleeStore::load_from_path_with_blake3(&reg_dir).expect("load store");
+
+        // Parent `ssa:...` StoreWorld function calling BOTH `k1_avx2_lut` (avx2+popcnt) AND the
+        // non-builtin `sw_child_eq` (avx512bw+avx512f)!
+        let parent_src = format!(
+            r#"
+@pre readable_slice 0 2 1024
+@pre readable_slice 1 2 1024
+@pre writable_const 3 16
+fn sw_parent_mixed(buf.u8 %a, buf.u8 %b, %n: i64, buf.u8 %out) -> i64 {{
+  %k = call @k1_avx2_lut#{}(%a, %out, %n)
+  %eq = call_sw @sw_child_eq#{}(%a, %b, %n)
+  %sum = i64.add %k, %eq
+  ret %sum
+}}
+"#,
+            k1.ssa_blake3,
+            child_prog.ssa_blake3()
+        );
+        let parent_prog =
+            parse_store_world_ssa_with_sw_store(&parent_src, &reg, Some(&loaded_store))
+                .expect("parse parent sw_prog");
+        let unified = parent_prog.unified_link_callees();
+        assert_eq!(unified.len(), 2);
+
+        let caller_len = 32usize;
+        let mut cur_off = caller_len;
+        let mut w_callees = Vec::new();
+        for (idx, u) in unified.iter().enumerate() {
+            let (name, ssa, raw, txt, arity, len, stack) = match u {
+                UnifiedStoreWorldCallee::Builtin(c) => (
+                    c.canonical_name.clone(),
+                    c.ssa_blake3.clone(),
+                    c.raw_text_blake3.clone(),
+                    c.text_blake3.clone(),
+                    c.arity,
+                    c.text_bytes.len(),
+                    c.static_stack_bytes,
+                ),
+                UnifiedStoreWorldCallee::StoreWorld(sw) => (
+                    sw.canonical_name.clone(),
+                    sw.ssa_blake3.as_str().to_string(),
+                    sw.raw_text_blake3.as_str().to_string(),
+                    sw.text_blake3.as_str().to_string(),
+                    sw.arity,
+                    sw.text_bytes.len(),
+                    sw.static_stack_bytes,
+                ),
+            };
+            w_callees.push(StoreWorldCalleeWitness {
+                callee_idx: idx,
+                name,
+                ssa_blake3: ssa,
+                raw_text_blake3: raw,
+                text_blake3: txt,
+                target_offset: cur_off,
+                byte_len: len,
+                arity,
+                static_stack_bytes: stack,
+            });
+            cur_off += len;
+        }
+        let witness = StoreWorldWitness {
+            schema: STORE_WORLD_WITNESS_SCHEMA.to_string(),
+            program: format!("ssa:{}", parent_prog.fn_name()),
+            fn_name: parent_prog.fn_name().to_string(),
+            caller_len,
+            linked_text_len: cur_off,
+            frame_bytes: parent_prog.frame_bytes(),
+            static_stack_bound_bytes: parent_prog.static_stack_bound_bytes(),
+            callees: w_callees,
+            ssa_blake3: Some(parent_prog.ssa_blake3().to_string()),
+        };
+
+        let verified_callees = validate_store_world_ssa_witness_with_sw_store(
+            &parent_prog,
+            &witness,
+            cur_off,
+            Some(&loaded_store),
+        )
+        .expect("witness validation must succeed");
+        let sw_child_info = verified_callees
+            .iter()
+            .find(|c| c.name == "sw_child_eq")
+            .expect("non-builtin sw_child_eq entry");
+        assert_eq!(sw_child_info.builtin_kind, None);
+        assert_eq!(
+            sw_child_info.isa_required,
+            vec!["avx512bw".to_string(), "avx512f".to_string()],
+            "non-builtin StoreWorld child MUST NOT drop its ISA requirements when builtin_kind=None"
+        );
+
+        let transitive = compute_store_world_transitive_isa_required(
+            &verified_callees,
+            Some(&parent_prog),
+            Some(&loaded_store),
+        );
+        assert_eq!(
+            transitive,
+            vec![
+                "avx2".to_string(),
+                "avx512bw".to_string(),
+                "avx512f".to_string(),
+                "popcnt".to_string(),
+            ],
+            "transitive StoreWorld ISA union must preserve orthogonal avx2+popcnt AND avx512bw+avx512f"
+        );
     }
 }
