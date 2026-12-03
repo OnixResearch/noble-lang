@@ -1,4 +1,4 @@
-name: Publish draft documentation
+name: Publish WASM Studio site
 
 # Publishes every push to main, and on manual dispatch from main. The Cloudflare zone,
 # the Pages project and the custom domains were verified against the live site before
