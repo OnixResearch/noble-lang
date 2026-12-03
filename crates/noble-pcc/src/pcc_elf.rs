@@ -5,9 +5,10 @@
 //!   Legacy v1 notes or any note smuggling `lean_proof_tactic` / unknown keys fail closed with
 //!   `E_PCC_UNTRUSTED_TACTIC_FORBIDDEN`.
 //! - **Loader-view ELF64 binding**: Parses `PT_LOAD` + `PT_DYNAMIC` + `.dynsym`, rejects `W+X`
-//!   segments (`E_PCC_WX_SEGMENT`), overlapping `PT_LOAD` byte/4 KiB page ranges
-//!   (`E_PCC_OVERLAPPING_PT_LOAD`, `E_PCC_ELF_PAGE_OVERLAP`), `PT_LOAD` page/alignment
-//!   incongruence (`E_PCC_ELF_PAGE_CONGRUENCE`), multiple executable `PT_LOAD` segments
+//!   segments (`E_PCC_WX_SEGMENT`), zero-length `PT_LOAD` segments (`E_PCC_ELF_EMPTY_PT_LOAD`),
+//!   overlapping `PT_LOAD` byte/4 KiB page ranges (`E_PCC_OVERLAPPING_PT_LOAD`,
+//!   `E_PCC_ELF_PAGE_OVERLAP`), `PT_LOAD` page/alignment incongruence
+//!   (`E_PCC_ELF_PAGE_CONGRUENCE`), multiple executable `PT_LOAD` segments
 //!   (`E_PCC_MULTIPLE_EXEC_SEGMENTS`), multiple `PT_DYNAMIC` program headers
 //!   (`E_PCC_ELF_MULTIPLE_PT_DYNAMIC`), executable `PT_GNU_STACK` (`E_PCC_EXEC_STACK_FORBIDDEN`),
 //!   `PT_TLS` (`E_PCC_TLS_FORBIDDEN`), `DT_NEEDED` (`E_PCC_DT_NEEDED_FORBIDDEN`),
@@ -15,10 +16,12 @@
 //!   `DT_TEXTREL`/`DF_TEXTREL` (`E_PCC_TEXTREL_FORBIDDEN`), `.init_array`/`DT_INIT`
 //!   (`E_PCC_UNVERIFIED_INIT_ARRAY`), `.fini_array`/`.fini`/`DT_FINI`/`DT_FINI_ARRAY`
 //!   (`E_PCC_UNVERIFIED_FINI_ARRAY`), `DT_RELR`/`SHT_RELR` (`E_PCC_RELR_FORBIDDEN`),
-//!   `STT_GNU_IFUNC` (`E_PCC_IFUNC_FORBIDDEN`), `STB_WEAK` (`E_PCC_WEAK_SYMBOL_FORBIDDEN`),
-//!   duplicate symbols (`E_PCC_DUPLICATE_SYMBOL`), `DT_SYMTAB`/`DT_STRTAB`/`.symtab`/`.dynsym`/
-//!   `.text`/`PT_LOAD` splits (`E_PCC_LOADER_VIEW_MISMATCH`), and relocations overlapping function
-//!   code (`E_PCC_RELOC_IN_FUNC`).
+//!   invalid `DT_RELACOUNT`/`DT_RELCOUNT` relative-relocation prefixes (`E_PCC_ELF_BAD_RELACOUNT`,
+//!   `E_PCC_ELF_BAD_RELCOUNT`), `STT_GNU_IFUNC` (`E_PCC_IFUNC_FORBIDDEN`), `STB_WEAK`
+//!   (`E_PCC_WEAK_SYMBOL_FORBIDDEN`), duplicate symbols (`E_PCC_DUPLICATE_SYMBOL`),
+//!   `DT_SYMTAB`/`DT_STRTAB`/`.symtab`/`.dynsym`/`.text`/`PT_LOAD` splits
+//!   (`E_PCC_LOADER_VIEW_MISMATCH`), and relocations overlapping function code
+//!   (`E_PCC_RELOC_IN_FUNC`).
 //! - **Consumer-owned Lean 4.35 theorem + programmatic environment audit**: Interpolates ONLY
 //!   typed hex bytes and parsed `NobleSsaSem.Program` constructors into the fixed consumer-owned
 //!   System V ABI theorem (`X86_64Sem.abiRefines`), executes Lean in an isolated read-only
@@ -181,6 +184,8 @@ const DT_RELR: i64 = 36;
 const DT_RELRENT: i64 = 37;
 const DT_DEPAUDIT: i64 = 0x6fff_fefb;
 const DT_AUDIT: i64 = 0x6fff_fefc;
+const DT_RELACOUNT: i64 = 0x6fff_fff9;
+const DT_RELCOUNT: i64 = 0x6fff_fffa;
 const DT_AUXILIARY: i64 = 0x7fff_fffd;
 const DT_FILTER: i64 = 0x7fff_ffff;
 const DF_TEXTREL: u64 = 0x4;
@@ -497,9 +502,11 @@ struct DynamicInfo {
     dt_rela: Option<u64>,
     dt_relasz: Option<u64>,
     dt_relaent: Option<u64>,
+    dt_relacount: Option<u64>,
     dt_rel: Option<u64>,
     dt_relsz: Option<u64>,
     dt_relent: Option<u64>,
+    dt_relcount: Option<u64>,
     dt_jmprel: Option<u64>,
     dt_pltrelsz: Option<u64>,
     dt_pltrel: Option<u64>,
@@ -1036,6 +1043,28 @@ fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<DynamicInfo, PccElfError> {
                 }
                 info.dt_relent = Some(d_val);
             }
+            DT_RELACOUNT => {
+                if let Some(prev) = info.dt_relacount {
+                    return Err(PccElfError::new(
+                        "E_PCC_ELF_BAD_RELACOUNT",
+                        format!(
+                            "ELF dynamic table contains duplicate DT_RELACOUNT entries (previous={prev}, duplicate={d_val})"
+                        ),
+                    ));
+                }
+                info.dt_relacount = Some(d_val);
+            }
+            DT_RELCOUNT => {
+                if let Some(prev) = info.dt_relcount {
+                    return Err(PccElfError::new(
+                        "E_PCC_ELF_BAD_RELCOUNT",
+                        format!(
+                            "ELF dynamic table contains duplicate DT_RELCOUNT entries (previous={prev}, duplicate={d_val})"
+                        ),
+                    ));
+                }
+                info.dt_relcount = Some(d_val);
+            }
             DT_JMPREL => info.dt_jmprel = Some(d_val),
             DT_PLTRELSZ => info.dt_pltrelsz = Some(d_val),
             DT_PLTREL => info.dt_pltrel = Some(d_val),
@@ -1059,7 +1088,74 @@ fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<DynamicInfo, PccElfError> {
             ),
         ));
     }
+    validate_dynamic_reloc_counts(&info)?;
     Ok(info)
+}
+
+fn validate_dynamic_reloc_counts(info: &DynamicInfo) -> Result<(), PccElfError> {
+    if let Some(cnt) = info.dt_relacount {
+        if cnt > 0 {
+            let relasz = match (info.dt_rela, info.dt_relasz) {
+                (Some(_), Some(sz)) => sz,
+                _ => {
+                    return Err(PccElfError::new(
+                        "E_PCC_ELF_BAD_RELACOUNT",
+                        format!(
+                            "ELF dynamic table sets DT_RELACOUNT={cnt} without required DT_RELA and DT_RELASZ"
+                        ),
+                    ));
+                }
+            };
+            let prefix_bytes = cnt.checked_mul(ELF64_RELA_SIZE as u64).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_BAD_RELACOUNT",
+                    format!(
+                        "ELF dynamic table DT_RELACOUNT={cnt} * {ELF64_RELA_SIZE} overflows u64"
+                    ),
+                )
+            })?;
+            if prefix_bytes > relasz {
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_BAD_RELACOUNT",
+                    format!(
+                        "ELF dynamic table DT_RELACOUNT={cnt} ({prefix_bytes} bytes) exceeds DT_RELASZ ({relasz} bytes)"
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(cnt) = info.dt_relcount {
+        if cnt > 0 {
+            let relsz = match (info.dt_rel, info.dt_relsz) {
+                (Some(_), Some(sz)) => sz,
+                _ => {
+                    return Err(PccElfError::new(
+                        "E_PCC_ELF_BAD_RELCOUNT",
+                        format!(
+                            "ELF dynamic table sets DT_RELCOUNT={cnt} without required DT_REL and DT_RELSZ"
+                        ),
+                    ));
+                }
+            };
+            let prefix_bytes = cnt.checked_mul(ELF64_REL_SIZE as u64).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_BAD_RELCOUNT",
+                    format!(
+                        "ELF dynamic table DT_RELCOUNT={cnt} * {ELF64_REL_SIZE} overflows u64"
+                    ),
+                )
+            })?;
+            if prefix_bytes > relsz {
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_BAD_RELCOUNT",
+                    format!(
+                        "ELF dynamic table DT_RELCOUNT={cnt} ({prefix_bytes} bytes) exceeds DT_RELSZ ({relsz} bytes)"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_symtab_stride(
@@ -1388,12 +1484,20 @@ fn validate_reloc_referenced_symbol(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RelativePrefixCheck {
+    count: u64,
+    error_code: &'static str,
+    tag_name: &'static str,
+}
+
 fn scan_reloc_table(
     table_bytes: &[u8],
     entsize: usize,
     expected_entsize: usize,
     symtab: Option<&Elf64ShdrFull<'_>>,
     fn_overlap: Option<(u64, u64)>,
+    relative_prefix: Option<RelativePrefixCheck>,
     label: &str,
 ) -> Result<(), PccElfError> {
     if entsize != expected_entsize || !table_bytes.len().is_multiple_of(expected_entsize) {
@@ -1405,10 +1509,41 @@ fn scan_reloc_table(
             ),
         ));
     }
+    let count = table_bytes.len() / expected_entsize;
+    let rel_prefix = match relative_prefix {
+        Some(RelativePrefixCheck {
+            count: prefix_count,
+            error_code,
+            tag_name,
+        }) if prefix_count > 0 => {
+            let prefix_usize = usize::try_from(prefix_count).map_err(|_| {
+                PccElfError::new(
+                    error_code,
+                    format!(
+                        "{tag_name} ({prefix_count}) overflows entry count for `{label}` ({count} entries)"
+                    ),
+                )
+            })?;
+            if prefix_usize > count {
+                return Err(PccElfError::new(
+                    error_code,
+                    format!(
+                        "{tag_name} ({prefix_usize}) exceeds `{label}` entry count ({count})"
+                    ),
+                ));
+            }
+            Some((prefix_usize, error_code, tag_name))
+        }
+        Some(RelativePrefixCheck {
+            count: _,
+            error_code: _,
+            tag_name: _,
+        })
+        | None => None,
+    };
     if table_bytes.is_empty() {
         return Ok(());
     }
-    let count = table_bytes.len() / expected_entsize;
     for i in 0..count {
         let base = i * expected_entsize;
         let r_offset = read_u64_le(table_bytes, base).ok_or_else(|| {
@@ -1425,6 +1560,16 @@ fn scan_reloc_table(
         })?;
         let r_type = (r_info & 0xffff_ffff) as u32;
         let r_sym = (r_info >> 32) as u32;
+        if let Some((prefix_len, error_code, tag_name)) = rel_prefix {
+            if i < prefix_len && r_type != R_X86_64_RELATIVE {
+                return Err(PccElfError::new(
+                    error_code,
+                    format!(
+                        "{tag_name} prefix entry {i} (of {prefix_len}) in `{label}` at r_offset=0x{r_offset:x} has r_type={r_type} (expected R_X86_64_RELATIVE={R_X86_64_RELATIVE})"
+                    ),
+                ));
+            }
+        }
         let write_width = classify_x86_64_reloc_type(r_type, r_offset, label)?;
         if reloc_type_references_symbol(r_type) {
             validate_reloc_referenced_symbol(symtab, r_sym, r_type, r_offset, label)?;
@@ -1557,8 +1702,9 @@ fn extract_elf_symbol_text_impl(
 
     // 1. Validate Program Headers:
     //    - Reject ANY `PT_LOAD` segment that is simultaneously Writable and Executable (`PF_W | PF_X`).
+    //    - Reject ANY zero-length `PT_LOAD` segment (`p_memsz == 0`, `E_PCC_ELF_EMPTY_PT_LOAD`).
     //    - Enforce 4 KiB page congruence `(p_offset & 0xfff) == (p_vaddr & 0xfff)` and `p_align`
-    //      congruence for every non-empty `PT_LOAD` segment (`E_PCC_ELF_PAGE_CONGRUENCE`).
+    //      congruence for every `PT_LOAD` segment (`E_PCC_ELF_PAGE_CONGRUENCE`).
     //    - Reject overlapping `PT_LOAD` byte ranges (`E_PCC_OVERLAPPING_PT_LOAD`) AND overlapping
     //      4 KiB page-rounded virtual ranges (`E_PCC_ELF_PAGE_OVERLAP`).
     //    - Reject executable `PT_GNU_STACK` (`E_PCC_EXEC_STACK_FORBIDDEN`).
@@ -1587,88 +1733,95 @@ fn extract_elf_symbol_text_impl(
                         ),
                     ));
                 }
+                if ph.p_memsz == 0 {
+                    return Err(PccElfError::new(
+                        "E_PCC_ELF_EMPTY_PT_LOAD",
+                        format!(
+                            "PT_LOAD segment {idx} (vaddr=0x{:x}, offset=0x{:x}) has forbidden zero p_memsz",
+                            ph.p_vaddr, ph.p_offset
+                        ),
+                    ));
+                }
                 let seg_end = ph.p_vaddr.checked_add(ph.p_memsz).ok_or_else(|| {
                     PccElfError::new(
                         "E_PCC_LOADER_VIEW_MISMATCH",
                         format!("PT_LOAD segment {idx} vaddr+memsz overflow"),
                     )
                 })?;
-                if ph.p_memsz > 0 {
-                    if (ph.p_offset & ELF_PAGE_MASK) != (ph.p_vaddr & ELF_PAGE_MASK) {
+                if (ph.p_offset & ELF_PAGE_MASK) != (ph.p_vaddr & ELF_PAGE_MASK) {
+                    return Err(PccElfError::new(
+                        "E_PCC_ELF_PAGE_CONGRUENCE",
+                        format!(
+                            "PT_LOAD segment {idx} violates 4 KiB page congruence: p_offset=0x{:x} (mod 0x{:x}=0x{:x}) != p_vaddr=0x{:x} (mod 0x{:x}=0x{:x})",
+                            ph.p_offset,
+                            ELF_PAGE_SIZE,
+                            ph.p_offset & ELF_PAGE_MASK,
+                            ph.p_vaddr,
+                            ELF_PAGE_SIZE,
+                            ph.p_vaddr & ELF_PAGE_MASK,
+                        ),
+                    ));
+                }
+                if ph.p_align > 1 {
+                    if !ph.p_align.is_power_of_two() {
                         return Err(PccElfError::new(
                             "E_PCC_ELF_PAGE_CONGRUENCE",
                             format!(
-                                "PT_LOAD segment {idx} violates 4 KiB page congruence: p_offset=0x{:x} (mod 0x{:x}=0x{:x}) != p_vaddr=0x{:x} (mod 0x{:x}=0x{:x})",
-                                ph.p_offset,
-                                ELF_PAGE_SIZE,
-                                ph.p_offset & ELF_PAGE_MASK,
-                                ph.p_vaddr,
-                                ELF_PAGE_SIZE,
-                                ph.p_vaddr & ELF_PAGE_MASK,
+                                "PT_LOAD segment {idx} has non-power-of-two p_align=0x{:x}",
+                                ph.p_align
                             ),
                         ));
                     }
-                    if ph.p_align > 1 {
-                        if !ph.p_align.is_power_of_two() {
-                            return Err(PccElfError::new(
-                                "E_PCC_ELF_PAGE_CONGRUENCE",
-                                format!(
-                                    "PT_LOAD segment {idx} has non-power-of-two p_align=0x{:x}",
-                                    ph.p_align
-                                ),
-                            ));
-                        }
-                        if (ph.p_offset % ph.p_align) != (ph.p_vaddr % ph.p_align) {
-                            return Err(PccElfError::new(
-                                "E_PCC_ELF_PAGE_CONGRUENCE",
-                                format!(
-                                    "PT_LOAD segment {idx} violates p_align=0x{:x} congruence: p_offset=0x{:x} (rem 0x{:x}) != p_vaddr=0x{:x} (rem 0x{:x})",
-                                    ph.p_align,
-                                    ph.p_offset,
-                                    ph.p_offset % ph.p_align,
-                                    ph.p_vaddr,
-                                    ph.p_vaddr % ph.p_align,
-                                ),
-                            ));
-                        }
+                    if (ph.p_offset % ph.p_align) != (ph.p_vaddr % ph.p_align) {
+                        return Err(PccElfError::new(
+                            "E_PCC_ELF_PAGE_CONGRUENCE",
+                            format!(
+                                "PT_LOAD segment {idx} violates p_align=0x{:x} congruence: p_offset=0x{:x} (rem 0x{:x}) != p_vaddr=0x{:x} (rem 0x{:x})",
+                                ph.p_align,
+                                ph.p_offset,
+                                ph.p_offset % ph.p_align,
+                                ph.p_vaddr,
+                                ph.p_vaddr % ph.p_align,
+                            ),
+                        ));
                     }
-                    let page_start = ph.p_vaddr & !ELF_PAGE_MASK;
-                    let page_end = seg_end
-                        .checked_add(ELF_PAGE_MASK)
-                        .map(|v| v & !ELF_PAGE_MASK)
-                        .ok_or_else(|| {
-                            PccElfError::new(
-                                "E_PCC_LOADER_VIEW_MISMATCH",
-                                format!(
-                                    "PT_LOAD segment {idx} page-rounded end overflow (vaddr=0x{:x}, memsz=0x{:x})",
-                                    ph.p_vaddr, ph.p_memsz
-                                ),
-                            )
-                        })?;
-                    for &(prev_idx, prev_start, prev_end, prev_page_start, prev_page_end) in
-                        &load_ranges
-                    {
-                        if ph.p_vaddr < prev_end && prev_start < seg_end {
-                            return Err(PccElfError::new(
-                                "E_PCC_OVERLAPPING_PT_LOAD",
-                                format!(
-                                    "PT_LOAD segment {idx} [0x{:x}, 0x{seg_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})",
-                                    ph.p_vaddr
-                                ),
-                            ));
-                        }
-                        if page_start < prev_page_end && prev_page_start < page_end {
-                            return Err(PccElfError::new(
-                                "E_PCC_ELF_PAGE_OVERLAP",
-                                format!(
-                                    "PT_LOAD segment {idx} page-rounded range [0x{page_start:x}, 0x{page_end:x}) (vaddr [0x{:x}, 0x{seg_end:x})) overlaps PT_LOAD segment {prev_idx} page-rounded range [0x{prev_page_start:x}, 0x{prev_page_end:x}) (vaddr [0x{prev_start:x}, 0x{prev_end:x}))",
-                                    ph.p_vaddr
-                                ),
-                            ));
-                        }
-                    }
-                    load_ranges.push((idx, ph.p_vaddr, seg_end, page_start, page_end));
                 }
+                let page_start = ph.p_vaddr & !ELF_PAGE_MASK;
+                let page_end = seg_end
+                    .checked_add(ELF_PAGE_MASK)
+                    .map(|v| v & !ELF_PAGE_MASK)
+                    .ok_or_else(|| {
+                        PccElfError::new(
+                            "E_PCC_LOADER_VIEW_MISMATCH",
+                            format!(
+                                "PT_LOAD segment {idx} page-rounded end overflow (vaddr=0x{:x}, memsz=0x{:x})",
+                                ph.p_vaddr, ph.p_memsz
+                            ),
+                        )
+                    })?;
+                for &(prev_idx, prev_start, prev_end, prev_page_start, prev_page_end) in
+                    &load_ranges
+                {
+                    if ph.p_vaddr < prev_end && prev_start < seg_end {
+                        return Err(PccElfError::new(
+                            "E_PCC_OVERLAPPING_PT_LOAD",
+                            format!(
+                                "PT_LOAD segment {idx} [0x{:x}, 0x{seg_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})",
+                                ph.p_vaddr
+                            ),
+                        ));
+                    }
+                    if page_start < prev_page_end && prev_page_start < page_end {
+                        return Err(PccElfError::new(
+                            "E_PCC_ELF_PAGE_OVERLAP",
+                            format!(
+                                "PT_LOAD segment {idx} page-rounded range [0x{page_start:x}, 0x{page_end:x}) (vaddr [0x{:x}, 0x{seg_end:x})) overlaps PT_LOAD segment {prev_idx} page-rounded range [0x{prev_page_start:x}, 0x{prev_page_end:x}) (vaddr [0x{prev_start:x}, 0x{prev_end:x}))",
+                                ph.p_vaddr
+                            ),
+                        ));
+                    }
+                }
+                load_ranges.push((idx, ph.p_vaddr, seg_end, page_start, page_end));
                 if (ph.p_flags & PF_X) != 0 {
                     exec_load_count += 1;
                 }
@@ -1981,9 +2134,18 @@ fn extract_loader_view_symbol_text(
             )
         })?;
     let mut matching_phdr: Option<&Elf64Phdr> = None;
-    for ph in &elf.phdrs {
-        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
+    for (idx, ph) in elf.phdrs.iter().enumerate() {
+        if ph.p_type != PT_LOAD {
             continue;
+        }
+        if ph.p_memsz == 0 {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_EMPTY_PT_LOAD",
+                format!(
+                    "PT_LOAD segment {idx} (vaddr=0x{:x}, offset=0x{:x}) has forbidden zero p_memsz",
+                    ph.p_vaddr, ph.p_offset
+                ),
+            ));
         }
         let seg_mem_end = ph.p_vaddr.checked_add(ph.p_memsz.max(ph.p_filesz)).ok_or_else(|| {
             PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_LOAD vaddr+memsz overflow")
@@ -2201,6 +2363,7 @@ fn extract_loader_view_symbol_text(
                     ELF64_RELA_SIZE,
                     linked_symtab,
                     fn_overlap,
+                    None,
                     rsec.name,
                 )?;
             }
@@ -2216,6 +2379,7 @@ fn extract_loader_view_symbol_text(
                     ELF64_REL_SIZE,
                     linked_symtab,
                     fn_overlap,
+                    None,
                     rsec.name,
                 )?;
             }
@@ -2224,6 +2388,7 @@ fn extract_loader_view_symbol_text(
     }
 
     // Also scan loader-view `DT_RELA`, `DT_REL`, and `DT_JMPREL` tables directly via `PT_LOAD`.
+    validate_dynamic_reloc_counts(&dyn_info)?;
     if let (Some(addr), Some(sz)) = (dyn_info.dt_rela, dyn_info.dt_relasz) {
         if sz > 0 {
             let ent = match dyn_info.dt_relaent {
@@ -2245,12 +2410,18 @@ fn extract_loader_view_symbol_text(
                     )
                 },
             )?;
+            let relative_prefix = dyn_info.dt_relacount.map(|count| RelativePrefixCheck {
+                count,
+                error_code: "E_PCC_ELF_BAD_RELACOUNT",
+                tag_name: "DT_RELACOUNT",
+            });
             scan_reloc_table(
                 slice,
                 ent,
                 ELF64_RELA_SIZE,
                 Some(dynsym),
                 fn_overlap,
+                relative_prefix,
                 "DT_RELA",
             )?;
         }
@@ -2276,12 +2447,18 @@ fn extract_loader_view_symbol_text(
                     )
                 },
             )?;
+            let relative_prefix = dyn_info.dt_relcount.map(|count| RelativePrefixCheck {
+                count,
+                error_code: "E_PCC_ELF_BAD_RELCOUNT",
+                tag_name: "DT_RELCOUNT",
+            });
             scan_reloc_table(
                 slice,
                 ent,
                 ELF64_REL_SIZE,
                 Some(dynsym),
                 fn_overlap,
+                relative_prefix,
                 "DT_REL",
             )?;
         }
@@ -2308,7 +2485,7 @@ fn extract_loader_view_symbol_text(
                     )
                 },
             )?;
-            scan_reloc_table(slice, ent, ent, Some(dynsym), fn_overlap, "DT_JMPREL")?;
+            scan_reloc_table(slice, ent, ent, Some(dynsym), fn_overlap, None, "DT_JMPREL")?;
         }
     }
 
@@ -2438,6 +2615,7 @@ fn extract_relocatable_symbol_text(
                     ELF64_RELA_SIZE,
                     linked_symtab,
                     fn_overlap,
+                    None,
                     rsec.name,
                 )?;
             }
@@ -2453,6 +2631,7 @@ fn extract_relocatable_symbol_text(
                     ELF64_REL_SIZE,
                     linked_symtab,
                     fn_overlap,
+                    None,
                     rsec.name,
                 )?;
             }
@@ -8142,6 +8321,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 ELF64_RELA_SIZE,
                 Some(dynsym_sec),
                 None,
+                None,
                 ".rela.dyn",
             )
             .unwrap_err();
@@ -8835,5 +9015,326 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 "expected E_PCC_ELF_FORBIDDEN_DYNAMIC_DEP in loader-view-only mode for {tag_name} (0x{tag_val:x})"
             );
         }
+    }
+
+    #[test]
+    fn r22_p1_1_rejects_zero_memsz_pt_load_headers() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+
+        // Reject ANY `PT_LOAD` program header with `p_memsz == 0 && p_filesz == 0` at both
+        // page-aligned (`0x2000`, `0x4000`) and non-page-aligned (`0x1080`) addresses, since
+        // glibc 2.40 computes `[align_down(vaddr), align_up(vaddr + filesz))` which still maps
+        // a page at a non-page-aligned vaddr even when `p_memsz == 0 && p_filesz == 0`.
+        for (label, p_offset, p_vaddr) in [
+            ("page-aligned 0x2000", 0x2000u64, 0x2000u64),
+            ("page-aligned 0x4000", 0x2000u64, 0x4000u64),
+            ("non-page-aligned 0x1080", 0x1080u64, 0x1080u64),
+            ("non-page-aligned 0x1080 offset=0", 0x0u64, 0x1080u64),
+        ] {
+            let elf = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    extra_pt_loads: vec![(4 | PF_W, p_offset, p_vaddr, 0, 0, 0x1000)],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&elf, "sum_ab").unwrap_err().code,
+                "E_PCC_ELF_EMPTY_PT_LOAD",
+                "expected E_PCC_ELF_EMPTY_PT_LOAD for {label}"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                "E_PCC_ELF_EMPTY_PT_LOAD",
+                "expected E_PCC_ELF_EMPTY_PT_LOAD in loader-view-only mode for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn r22_p1_2_validates_dt_relacount_and_dt_relcount_prefix_bounds_and_types() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+        let outside_vaddr = 0x2000u64;
+        let rel_r_info = u64::from(R_X86_64_RELATIVE);
+        let glob_dat_r_info = (1u64 << 32) | u64::from(R_X86_64_GLOB_DAT);
+
+        // (a) `DT_RELACOUNT` > `DT_RELASZ / 24` (and `u64::MAX` overflow) -> `E_PCC_ELF_BAD_RELACOUNT`.
+        for bad_cnt in [2u64, u64::MAX] {
+            let elf = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    rela_dyn_entries: vec![(outside_vaddr, rel_r_info)],
+                    publish_dt_rela: true,
+                    extra_dyn_entries: vec![(DT_RELACOUNT, bad_cnt)],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&elf, "sum_ab").unwrap_err().code,
+                "E_PCC_ELF_BAD_RELACOUNT",
+                "expected E_PCC_ELF_BAD_RELACOUNT for DT_RELACOUNT={bad_cnt} > DT_RELASZ/24"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                "E_PCC_ELF_BAD_RELACOUNT"
+            );
+        }
+
+        // (b) `DT_RELACOUNT = 1` with no `DT_RELA`/`DT_RELASZ` -> `E_PCC_ELF_BAD_RELACOUNT`.
+        let missing_rela_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                extra_dyn_entries: vec![(DT_RELACOUNT, 1)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&missing_rela_elf, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_BAD_RELACOUNT"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &missing_rela_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_BAD_RELACOUNT"
+        );
+
+        // (c) `DT_RELACOUNT = 1` where entry 0 is `R_X86_64_GLOB_DAT` instead of `R_X86_64_RELATIVE`
+        //     -> `E_PCC_ELF_BAD_RELACOUNT`.
+        let wrong_type_rela_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(outside_vaddr, glob_dat_r_info)],
+                publish_dt_rela: true,
+                extra_dyn_entries: vec![(DT_RELACOUNT, 1)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&wrong_type_rela_elf, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_BAD_RELACOUNT"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &wrong_type_rela_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_BAD_RELACOUNT"
+        );
+
+        // (c2) Duplicate `DT_RELACOUNT` tags -> `E_PCC_ELF_BAD_RELACOUNT`.
+        let dup_relacount_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(outside_vaddr, rel_r_info)],
+                publish_dt_rela: true,
+                extra_dyn_entries: vec![(DT_RELACOUNT, 1), (DT_RELACOUNT, 1)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &dup_relacount_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_BAD_RELACOUNT"
+        );
+
+        // (d) Symmetric `DT_RELCOUNT` checks against `DT_REL`/`DT_RELSZ`:
+        //     (d1) `DT_RELCOUNT` > `DT_RELSZ / 16` -> `E_PCC_ELF_BAD_RELCOUNT`.
+        for bad_cnt in [2u64, u64::MAX] {
+            let elf = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    dt_rel_entries: vec![(outside_vaddr, rel_r_info)],
+                    extra_dyn_entries: vec![(DT_RELCOUNT, bad_cnt)],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&elf, "sum_ab").unwrap_err().code,
+                "E_PCC_ELF_BAD_RELCOUNT",
+                "expected E_PCC_ELF_BAD_RELCOUNT for DT_RELCOUNT={bad_cnt} > DT_RELSZ/16"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                "E_PCC_ELF_BAD_RELCOUNT"
+            );
+        }
+
+        //     (d2) `DT_RELCOUNT = 1` with no `DT_REL`/`DT_RELSZ` -> `E_PCC_ELF_BAD_RELCOUNT`.
+        let missing_rel_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                extra_dyn_entries: vec![(DT_RELCOUNT, 1)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &missing_rel_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_BAD_RELCOUNT"
+        );
+
+        //     (d3) `DT_RELCOUNT = 1` where entry 0 is `R_X86_64_GLOB_DAT` -> `E_PCC_ELF_BAD_RELCOUNT`.
+        let wrong_type_rel_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_rel_entries: vec![(outside_vaddr, glob_dat_r_info)],
+                extra_dyn_entries: vec![(DT_RELCOUNT, 1)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &wrong_type_rel_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_BAD_RELCOUNT"
+        );
+
+        //     (d4) Duplicate `DT_RELCOUNT` tags -> `E_PCC_ELF_BAD_RELCOUNT`.
+        let dup_relcount_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_rel_entries: vec![(outside_vaddr, rel_r_info)],
+                extra_dyn_entries: vec![(DT_RELCOUNT, 1), (DT_RELCOUNT, 1)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &dup_relcount_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_BAD_RELCOUNT"
+        );
+
+        // (e) Valid `DT_RELACOUNT = 1` with 1 `R_X86_64_RELATIVE` entry outside certified fn -> ACCEPTED!
+        let valid_relacount_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(outside_vaddr, rel_r_info)],
+                publish_dt_rela: true,
+                extra_dyn_entries: vec![(DT_RELACOUNT, 1)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&valid_relacount_elf, "sum_ab")
+                .expect("valid DT_RELACOUNT=1 with 1 R_X86_64_RELATIVE entry must succeed")
+                .bytes,
+            code
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &valid_relacount_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect("valid loader-view DT_RELACOUNT=1 must succeed")
+            .bytes,
+            code
+        );
+
+        // (e2) Valid `DT_RELACOUNT = 1` with 1 `R_X86_64_RELATIVE` prefix entry followed by
+        //      a non-relative `R_X86_64_GLOB_DAT` entry outside certified fn -> ACCEPTED!
+        let valid_relacount_mixed_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![
+                    (outside_vaddr, rel_r_info),
+                    (outside_vaddr + 8, glob_dat_r_info),
+                ],
+                publish_dt_rela: true,
+                extra_dyn_entries: vec![(DT_RELACOUNT, 1)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &valid_relacount_mixed_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect("valid DT_RELACOUNT=1 prefix followed by GLOB_DAT outside fn must succeed")
+            .bytes,
+            code
+        );
+
+        // (e3) Valid `DT_RELCOUNT = 1` with 1 `R_X86_64_RELATIVE` entry outside certified fn -> ACCEPTED!
+        let valid_relcount_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_rel_entries: vec![(outside_vaddr, rel_r_info)],
+                extra_dyn_entries: vec![(DT_RELCOUNT, 1)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &valid_relcount_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect("valid DT_RELCOUNT=1 with 1 R_X86_64_RELATIVE entry must succeed")
+            .bytes,
+            code
+        );
     }
 }

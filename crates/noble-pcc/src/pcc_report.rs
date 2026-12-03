@@ -319,6 +319,7 @@ fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
 /// Enforces fail-closed:
 /// - ELF64 little-endian `EM_X86_64`, `ET_EXEC` or `ET_DYN`
 /// - Zero W+X `PT_LOAD` segments (`E_PCC_WX_SEGMENT`)
+/// - Zero empty (`p_memsz == 0`) `PT_LOAD` segments (`E_PCC_ELF_EMPTY_PT_LOAD`)
 /// - Zero overlapping `PT_LOAD` segments (`E_PCC_OVERLAPPING_PT_LOAD`)
 /// - Zero executable `PT_GNU_STACK` (`E_PCC_EXEC_STACK_FORBIDDEN`)
 /// - All `PT_LOAD` `p_filesz <= p_memsz` and file slices in bounds
@@ -484,6 +485,15 @@ pub fn parse_elf64_loader_view(bytes: &[u8]) -> Result<LoaderViewElf, PccElfErro
                         ),
                     ));
                 }
+                if ph.p_memsz == 0 {
+                    return Err(PccElfError::new(
+                        "E_PCC_ELF_EMPTY_PT_LOAD",
+                        format!(
+                            "PT_LOAD segment {idx} (vaddr=0x{:x}, offset=0x{:x}) has forbidden zero p_memsz",
+                            ph.p_vaddr, ph.p_offset
+                        ),
+                    ));
+                }
                 let seg_mem_end = ph.p_vaddr.checked_add(ph.p_memsz).ok_or_else(|| {
                     PccElfError::new(
                         "E_PCC_LOADER_VIEW_MISMATCH",
@@ -510,20 +520,18 @@ pub fn parse_elf64_loader_view(bytes: &[u8]) -> Result<LoaderViewElf, PccElfErro
                 }
 
                 // Reject ANY overlapping PT_LOAD virtual-address ranges!
-                if seg_mem_end > ph.p_vaddr {
-                    for &(prev_idx, prev_start, prev_end) in &load_vaddr_ranges {
-                        if ph.p_vaddr < prev_end && prev_start < seg_mem_end {
-                            return Err(PccElfError::new(
-                                "E_PCC_OVERLAPPING_PT_LOAD",
-                                format!(
-                                    "PT_LOAD segment {idx} [0x{:x}, 0x{seg_mem_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})",
-                                    ph.p_vaddr
-                                ),
-                            ));
-                        }
+                for &(prev_idx, prev_start, prev_end) in &load_vaddr_ranges {
+                    if ph.p_vaddr < prev_end && prev_start < seg_mem_end {
+                        return Err(PccElfError::new(
+                            "E_PCC_OVERLAPPING_PT_LOAD",
+                            format!(
+                                "PT_LOAD segment {idx} [0x{:x}, 0x{seg_mem_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})",
+                                ph.p_vaddr
+                            ),
+                        ));
                     }
-                    load_vaddr_ranges.push((idx, ph.p_vaddr, seg_mem_end));
                 }
+                load_vaddr_ranges.push((idx, ph.p_vaddr, seg_mem_end));
 
                 if (ph.p_flags & PF_X) != 0 {
                     exec_segments.push(ExecSegmentRange {
@@ -4732,5 +4740,48 @@ mod tests {
         )
         .expect_err("cross-mode semantics pin substitution must fail closed in strict mode");
         assert_eq!(err_cross.code, "E_PCC_UNPINNED_SEMANTICS_RECEIPT");
+    }
+
+    #[test]
+    fn r22_p1_1_parse_elf64_loader_view_rejects_zero_memsz_pt_load_headers() {
+        let exec = vec![0x90u8; 64];
+        for (label, p_offset, p_vaddr) in [
+            ("page-aligned 0x2000", 0x2000u64, 0x2000u64),
+            ("non-page-aligned 0x1080", 0x1080u64, 0x1080u64),
+        ] {
+            let phdrs = [
+                SynthPhdr {
+                    p_type: PT_LOAD,
+                    p_flags: 4, // R
+                    p_offset: 0,
+                    p_vaddr: 0x0,
+                    p_filesz: 0x200,
+                    p_memsz: 0x200,
+                },
+                SynthPhdr {
+                    p_type: PT_LOAD,
+                    p_flags: 4 | PF_X, // R+X
+                    p_offset: 0x1000,
+                    p_vaddr: 0x1000,
+                    p_filesz: exec.len() as u64,
+                    p_memsz: exec.len() as u64,
+                },
+                SynthPhdr {
+                    p_type: PT_LOAD,
+                    p_flags: 4 | PF_W, // empty PT_LOAD
+                    p_offset,
+                    p_vaddr,
+                    p_filesz: 0,
+                    p_memsz: 0,
+                },
+            ];
+            let elf = build_stripped_elf64(&phdrs, &[(0x1000, &exec)]);
+            let err = parse_elf64_loader_view(&elf)
+                .expect_err("zero-memsz PT_LOAD must fail closed in parse_elf64_loader_view");
+            assert_eq!(
+                err.code, "E_PCC_ELF_EMPTY_PT_LOAD",
+                "expected E_PCC_ELF_EMPTY_PT_LOAD for {label}"
+            );
+        }
     }
 }
