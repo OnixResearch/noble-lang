@@ -1297,6 +1297,7 @@ function runVirtio3TierDualKernel(tmpDir, oleanDir) {
 }
 
 function main() {
+  const gitInfo = getGitCommitAndCheckClean();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nssa2b-fuzz-'));
   const privateOleanDir = path.join(tmpDir, 'olean');
   fs.mkdirSync(privateOleanDir, { recursive: true });
@@ -1653,7 +1654,7 @@ function main() {
       assert.notEqual(r.status, 0, 'Neg (f) forged witness stack bound MUST be rejected');
       const j = parseJsonStrict(r.stdout, 'Neg (f)');
       assert.equal(j.verified, false);
-      assert.equal(j.error_code, 'E_PCC_WITNESS_MISMATCH');
+      assert.equal(j.error_code, 'E_PCC_STORE_WORLD_STACK_BOUND_MISMATCH');
       negControls.push({
         id: 'neg_f_forged_witness_stack_bound',
         rejected: true,
@@ -1673,7 +1674,6 @@ function main() {
 
     assertZeroOleansInProofs();
 
-    const gitInfo = getGitCommitAndCheckClean();
     const receipt = {
       milestone: 'NSSA-2B',
       title: 'Generic Consumer-Owned .nssa StoreWorld Dual-Kernel PCC, AMD Zen 5 Poisoned-Stack PROT_NONE Silicon Fuzzing, 3-Size Endpoint Check, Cause-Specific Negative Controls & X86-Derived 3-Tier VirtIO Ownership',
