@@ -878,7 +878,7 @@ function main() {
 
     const gitCommitRes = spawnSync('git', ['-C', REPO_ROOT, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
     const gitCommit = gitCommitRes.status === 0 ? gitCommitRes.stdout.trim() : 'unknown';
-    const noblePccSha256 = crypto.createHash('sha256').update(fs.readFileSync(NOBLE_PCC_BIN)).digest('hex');
+    const noblePccSha256 = crypto.createHash('sha256').update(fs.readFileSync(noblePccBin)).digest('hex');
 
     const receipt = {
       milestone: 'NSSA-2A-RUST-PCC',
