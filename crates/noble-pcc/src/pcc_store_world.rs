@@ -52,7 +52,7 @@ use noble_ssa::nssa_store_world_ir::{
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
 use crate::pcc_elf::{
-    apply_scrubbed_lean_env_with_paths, extract_elf_symbol_text_with_max_bytes,
+    apply_scrubbed_lean_env_with_paths, extract_elf_dynamic_symbol_text_loader_view_only,
     resolve_and_verify_independent_kernel_tools, resolve_and_verify_lean_toolchain,
     resolve_private_olean_cache_root, LeanTrustOptions, MAX_PCC_LINKED_TEXT_BYTES,
     PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBLEANSHARED_435_SHA256,
@@ -4889,7 +4889,7 @@ pub fn run_verify_store_world_pcc_with_registration(
                 extraction_mode: StoreWorldExtractionMode::StaticPvhVaddr,
             })
         } else {
-            let extracted = extract_elf_symbol_text_with_max_bytes(
+            let extracted = extract_elf_dynamic_symbol_text_loader_view_only(
                 &elf_bytes,
                 symbol,
                 MAX_PCC_LINKED_TEXT_BYTES,
@@ -6607,5 +6607,53 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
             ),
             "lean4.35+nanoda-8MB+leanchecker-paranoid"
         );
+    }
+
+    #[test]
+    fn r14_verify_store_world_pcc_rejects_et_rel_for_dynamic_symbol() {
+        let sandbox = StoreWorldSandbox::create("r14_et_rel").expect("sandbox");
+        let et_rel_bytes = crate::pcc_elf::build_synthetic_elf64_obj_for_test(
+            "sw_kv_store_v1",
+            &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3],
+        );
+        let elf_path = sandbox.cwd.join("reloc.o");
+        fs::write(&elf_path, &et_rel_bytes).expect("write ET_REL");
+        let witness = StoreWorldWitness {
+            schema: STORE_WORLD_WITNESS_SCHEMA.to_string(),
+            program: "kv_store_v1".to_string(),
+            fn_name: "sw_kv_store_v1".to_string(),
+            ssa_blake3: Some("0".repeat(64)),
+            caller_len: 6,
+            linked_text_len: 6,
+            frame_bytes: 0,
+            static_stack_bound_bytes: 0,
+            callees: vec![],
+        };
+        let witness_path = sandbox.cwd.join("witness.json");
+        fs::write(&witness_path, serde_json::to_vec(&witness).unwrap()).expect("write witness");
+
+        let args = VerifyStoreWorldPccArgs {
+            spec: StoreWorldVerifySpec::Builtin(StoreWorldProgram::KvWireTx),
+            elf_path,
+            witness_path,
+            elf_symbol: Some("sw_kv_store_v1".to_string()),
+            vaddr: None,
+            proof_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../verification/gpu-lower/proofs"),
+            lean_bin: PathBuf::from(crate::pcc_elf::DEFAULT_LEAN_BIN),
+            olean_dir: None,
+            callee_store: None,
+            expected_callee_store_blake3: None,
+            require_pinned_store: false,
+            allow_unpinned_callee_store: false,
+            register_store: None,
+            expected_dest_store_blake3: None,
+            independent_kernel: false,
+            timeout_ms: 10_000,
+            trust: LeanTrustOptions::default(),
+        };
+        let err = run_verify_store_world_pcc(&args)
+            .expect_err("verify-store-world-pcc MUST reject ET_REL for DynamicSymbol extraction");
+        assert_eq!(err.code, "E_PCC_ELF_ET_REL_FORBIDDEN_FOR_LOADER_VIEW");
     }
 }

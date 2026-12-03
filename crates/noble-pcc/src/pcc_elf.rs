@@ -492,7 +492,9 @@ fn read_cstr(table: &[u8], off: usize) -> Option<&str> {
     std::str::from_utf8(&tail[..nul]).ok()
 }
 
-pub fn compute_semantics_blake3(proof_dir: &Path) -> Result<String, PccElfError> {
+pub fn read_scalar_semantics_snapshot(
+    proof_dir: &Path,
+) -> Result<(BTreeMap<String, Vec<u8>>, String), PccElfError> {
     let ssa_lean_path = proof_dir.join("NobleSsaSem.lean");
     let x86_lean_path = proof_dir.join("X86_64Sem.lean");
     let ssa_src = fs::read(&ssa_lean_path).map_err(|e| {
@@ -511,7 +513,15 @@ pub fn compute_semantics_blake3(proof_dir: &Path) -> Result<String, PccElfError>
     buf.extend_from_slice(&ssa_src);
     buf.push(0);
     buf.extend_from_slice(&x86_src);
-    Ok(blake3_domain(PCC_SEMANTICS_DOMAIN, &buf))
+    let digest = blake3_domain(PCC_SEMANTICS_DOMAIN, &buf);
+    let mut sources = BTreeMap::new();
+    sources.insert("NobleSsaSem".to_string(), ssa_src);
+    sources.insert("X86_64Sem".to_string(), x86_src);
+    Ok((sources, digest))
+}
+
+pub fn compute_semantics_blake3(proof_dir: &Path) -> Result<String, PccElfError> {
+    read_scalar_semantics_snapshot(proof_dir).map(|(_, h)| h)
 }
 
 pub fn compute_proof_cache_key(
@@ -1176,6 +1186,15 @@ pub fn extract_elf_symbol_text(
     extract_elf_symbol_text_with_max_bytes(elf_bytes, fn_name, MAX_PCC_TEXT_BYTES)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElfSymbolExtractionPolicy {
+    /// Accept `ET_DYN`/`ET_EXEC` via loader-view `PT_LOAD`+`PT_DYNAMIC` OR `ET_REL` via `.symtab`.
+    AllowRelocatable,
+    /// Strict loader-view-only extraction (`ET_DYN`/`ET_EXEC` via `PT_LOAD`+`PT_DYNAMIC` ONLY;
+    /// `ET_REL` is rejected fail-closed with `E_PCC_ELF_ET_REL_FORBIDDEN_FOR_LOADER_VIEW`).
+    LoaderViewOnly,
+}
+
 /// Zero-trust loader-view ELF64 `.text` extractor with an explicit upper bound `max_text_bytes`
 /// (enforcing all W^X, `PT_LOAD`, `PT_DYNAMIC`, `DT_NEEDED`, `PT_TLS`, `PT_GNU_STACK`,
 /// `.dynsym == DT_SYMTAB`, `.symtab`/`.text` cross-check, and relocation-overlap invariants).
@@ -1183,6 +1202,39 @@ pub fn extract_elf_symbol_text_with_max_bytes(
     elf_bytes: &[u8],
     fn_name: &str,
     max_text_bytes: usize,
+) -> Result<ExtractedSymbolText, PccElfError> {
+    extract_elf_symbol_text_impl(
+        elf_bytes,
+        fn_name,
+        max_text_bytes,
+        ElfSymbolExtractionPolicy::AllowRelocatable,
+    )
+}
+
+/// Strict loader-view-only ELF64 `.text` extractor for `DynamicSymbol` / `PT_LOAD` provenance
+/// (R14 P1 #3).
+///
+/// Rejects `ET_REL` relocatable objects fail-closed with `E_PCC_ELF_ET_REL_FORBIDDEN_FOR_LOADER_VIEW`
+/// so a section-relative `.symtab` offset can NEVER be reported as a loaded executable `vaddr`
+/// under `DynamicSymbol` / `PT_LOAD` provenance.
+pub fn extract_elf_dynamic_symbol_text_loader_view_only(
+    elf_bytes: &[u8],
+    fn_name: &str,
+    max_text_bytes: usize,
+) -> Result<ExtractedSymbolText, PccElfError> {
+    extract_elf_symbol_text_impl(
+        elf_bytes,
+        fn_name,
+        max_text_bytes,
+        ElfSymbolExtractionPolicy::LoaderViewOnly,
+    )
+}
+
+fn extract_elf_symbol_text_impl(
+    elf_bytes: &[u8],
+    fn_name: &str,
+    max_text_bytes: usize,
+    policy: ElfSymbolExtractionPolicy,
 ) -> Result<ExtractedSymbolText, PccElfError> {
     if fn_name.trim().is_empty() {
         return Err(PccElfError::new(
@@ -1207,6 +1259,12 @@ pub fn extract_elf_symbol_text_with_max_bytes(
                 "unsupported ELF e_type {} (expected ET_REL/ET_EXEC/ET_DYN)",
                 elf.e_type
             ),
+        ));
+    }
+    if matches!(policy, ElfSymbolExtractionPolicy::LoaderViewOnly) && elf.e_type == ET_REL {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_ET_REL_FORBIDDEN_FOR_LOADER_VIEW",
+            "ET_REL relocatable object is forbidden for loader-view DynamicSymbol/PT_LOAD extraction (expected ET_DYN or ET_EXEC)",
         ));
     }
 
@@ -3136,6 +3194,10 @@ struct LeanSandbox {
     cwd: PathBuf,
     home: PathBuf,
     tmp: PathBuf,
+    src_snapshot: PathBuf,
+    build_stage: PathBuf,
+    staged_base: PathBuf,
+    out_olean: PathBuf,
 }
 
 /// Applies a minimal scrubbed child environment before EVERY `lean` / `leanexport` /
@@ -3195,8 +3257,20 @@ impl LeanSandbox {
         let cwd = root.join("cwd");
         let home = root.join("home");
         let tmp = root.join("tmp");
+        let src_snapshot = root.join("src_snapshot");
+        let build_stage = root.join("build_stage");
+        let staged_base = root.join("staged_base");
+        let out_olean = root.join("out_olean");
         create_private_dir_0700(&root)?;
-        for dir in [&cwd, &home, &tmp] {
+        for dir in [
+            &cwd,
+            &home,
+            &tmp,
+            &src_snapshot,
+            &build_stage,
+            &staged_base,
+            &out_olean,
+        ] {
             create_private_dir_0700(dir)?;
         }
         set_mode(&cwd, 0o500);
@@ -3207,6 +3281,10 @@ impl LeanSandbox {
             cwd,
             home,
             tmp,
+            src_snapshot,
+            build_stage,
+            staged_base,
+            out_olean,
         })
     }
 
@@ -3217,9 +3295,17 @@ impl LeanSandbox {
 
 impl Drop for LeanSandbox {
     fn drop(&mut self) {
-        set_mode(&self.cwd, 0o700);
-        set_mode(&self.home, 0o700);
-        set_mode(&self.root, 0o700);
+        for dir in [
+            &self.cwd,
+            &self.home,
+            &self.src_snapshot,
+            &self.build_stage,
+            &self.staged_base,
+            &self.out_olean,
+            &self.root,
+        ] {
+            set_mode(dir, 0o700);
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -3888,14 +3974,52 @@ pub struct OleanCacheManifest {
     pub module_olean_blake3: BTreeMap<String, String>,
 }
 
-/// Verified `.olean` directory handle; automatically cleans up ephemeral dirs under `--cold-verify`.
+/// Verified `.olean` bundle handle; holds in-memory `VerifiedOleanBytes` (ZERO re-read from
+/// external cache directories!) and stages ONLY explicitly enumerated modules into a private
+/// `0o500` `staged_base/` directory for Lean / `leanchecker-paranoid` / `leanexport` imports.
 #[derive(Debug)]
 pub struct AuthenticatedOleanDir {
     pub path: PathBuf,
     pub cache_mode: &'static str,
     pub module_olean_blake3: BTreeMap<String, String>,
+    pub verified_oleans: BTreeMap<String, crate::pcc_linked::VerifiedOleanBytes>,
     pub manifest_pinned: bool,
+    /// `true` iff every base `.olean` was either cold-compiled directly from the pinned
+    /// in-memory `src_snapshot/` OR authenticated on warm hit against complete explicit
+    /// per-module `--require-pinned-oleans --expected-olean-blake3` digests.
+    pub base_oleans_authenticated: bool,
     ephemeral_cleanup: Option<PathBuf>,
+}
+
+impl AuthenticatedOleanDir {
+    /// Stage ONLY the explicitly enumerated `ordered_modules` from in-memory `VerifiedOleanBytes`
+    /// into a private `0o500` directory (`0o400` files) — NEVER placing raw cache directories on
+    /// `LEAN_PATH` and NEVER re-reading external `.olean` files from disk!
+    pub fn stage_into_private_dir(
+        &self,
+        ordered_modules: &[&str],
+        staged_base_dir: &Path,
+    ) -> Result<(), PccElfError> {
+        set_mode(staged_base_dir, 0o700);
+        for &mod_name in ordered_modules {
+            let verified = self.verified_oleans.get(mod_name).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_OLEAN_CACHE_TAMPERED",
+                    format!("verified `.olean` bundle missing required module `{mod_name}`"),
+                )
+            })?;
+            let staged_path = staged_base_dir.join(format!("{mod_name}.olean"));
+            fs::write(&staged_path, verified.as_bytes()).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed staging verified `{mod_name}.olean`: {e}"),
+                )
+            })?;
+            set_mode(&staged_path, 0o400);
+        }
+        set_mode(staged_base_dir, 0o500);
+        Ok(())
+    }
 }
 
 impl Drop for AuthenticatedOleanDir {
@@ -4137,6 +4261,17 @@ pub fn resolve_private_olean_cache_root() -> Result<PathBuf, PccElfError> {
     Ok(root)
 }
 
+struct VerifyOleanEntryParams<'a> {
+    entry_dir: &'a Path,
+    expected_uid: u32,
+    expected_lean_version: &'a str,
+    expected_lean_binary_sha256: &'a str,
+    expected_source_closure: &'a str,
+    modules: &'a [(&'a str, PathBuf)],
+    expected_olean_blake3: &'a BTreeMap<String, String>,
+    require_pinned_oleans: bool,
+}
+
 /// Cryptographically authenticates every `.olean` in `entry_dir` against `manifest.json`
 /// (and optional external/compiled-in `expected_olean_blake3` pins) via BLAKE3 +
 /// `symlink_metadata` ownership/permission checks.
@@ -4157,6 +4292,37 @@ pub fn verify_authenticated_olean_entry(
     expected_olean_blake3: &BTreeMap<String, String>,
     require_pinned_oleans: bool,
 ) -> Result<BTreeMap<String, String>, PccElfError> {
+    let verified = verify_authenticated_olean_entry_into_verified_bytes(&VerifyOleanEntryParams {
+        entry_dir,
+        expected_uid,
+        expected_lean_version,
+        expected_lean_binary_sha256,
+        expected_source_closure,
+        modules,
+        expected_olean_blake3,
+        require_pinned_oleans,
+    })?;
+    Ok(verified
+        .into_iter()
+        .map(|(m, v)| (m, v.blake3().to_string()))
+        .collect())
+}
+
+/// Same authentication as `verify_authenticated_olean_entry`, reading each `.olean` file ONCE
+/// into memory and wrapping its authenticated bytes in `VerifiedOleanBytes` (zero TOCTOU).
+fn verify_authenticated_olean_entry_into_verified_bytes(
+    params: &VerifyOleanEntryParams<'_>,
+) -> Result<BTreeMap<String, crate::pcc_linked::VerifiedOleanBytes>, PccElfError> {
+    let VerifyOleanEntryParams {
+        entry_dir,
+        expected_uid,
+        expected_lean_version,
+        expected_lean_binary_sha256,
+        expected_source_closure,
+        modules,
+        expected_olean_blake3,
+        require_pinned_oleans,
+    } = *params;
     verify_private_cache_dir(entry_dir, expected_uid)?;
 
     if require_pinned_oleans && expected_olean_blake3.is_empty() {
@@ -4213,7 +4379,7 @@ pub fn verify_authenticated_olean_entry(
     }
 
     let has_pins = !expected_olean_blake3.is_empty();
-    let mut verified_hashes = BTreeMap::new();
+    let mut verified_map: BTreeMap<String, crate::pcc_linked::VerifiedOleanBytes> = BTreeMap::new();
 
     for (mod_name, _) in modules {
         let Some(manifest_hash) = manifest.module_olean_blake3.get(*mod_name) else {
@@ -4250,173 +4416,206 @@ pub fn verify_authenticated_olean_entry(
                 format!("failed reading cached `{mod_name}.olean`: {e}"),
             )
         })?;
-        let actual_hash = blake3::hash(&bytes).to_hex().to_string();
-        if actual_hash != *manifest_hash {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!(
-                    "cached `{mod_name}.olean` BLAKE3 mismatch (expected {manifest_hash}, got {actual_hash}); refusing tampered .olean cache"
-                ),
-            ));
-        }
+        let verified = crate::pcc_linked::VerifiedOleanBytes::from_authenticated_bytes(
+            bytes,
+            manifest_hash,
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            &format!("cached `{mod_name}.olean` BLAKE3 mismatch vs manifest"),
+        )?;
         if let Some(pinned_hash) = expected_olean_blake3.get(*mod_name) {
-            if actual_hash != *pinned_hash {
+            if verified.blake3() != pinned_hash {
                 return Err(PccElfError::new(
                     "E_PCC_OLEAN_CACHE_TAMPERED",
                     format!(
-                        "cached `{mod_name}.olean` BLAKE3 mismatch vs pinned digest (pinned {pinned_hash}, got {actual_hash})"
+                        "cached `{mod_name}.olean` BLAKE3 mismatch vs pinned digest (pinned {pinned_hash}, got {})",
+                        verified.blake3()
                     ),
                 ));
             }
         }
-        verified_hashes.insert((*mod_name).to_string(), actual_hash);
+        verified_map.insert((*mod_name).to_string(), verified);
     }
 
-    Ok(verified_hashes)
+    Ok(verified_map)
 }
 
-/// Request parameters for `ensure_authenticated_oleans`.
+/// Request parameters for `ensure_authenticated_oleans` (R14 P1 #1 zero-TOCTOU).
 pub struct EnsureOleansRequest<'a> {
     pub cache_prefix: &'a str,
-    pub proof_dir: &'a Path,
     pub modules: &'a [(&'a str, PathBuf)],
+    /// In-memory `.lean` source bytes read ONCE by the caller (from which `source_blake3_closure`
+    /// was computed). Cold compilation materializes strictly from these bytes into a private
+    /// `0o500`/`0o400` `src_snapshot/` directory and NEVER re-opens external disk `.lean` paths.
+    pub module_sources: &'a BTreeMap<String, Vec<u8>>,
     pub lean_bin: &'a Path,
     pub lean_version: &'a str,
     pub lean_binary_sha256: &'a str,
     pub source_blake3_closure: &'a str,
     pub expected_olean_blake3: &'a BTreeMap<String, String>,
     pub require_pinned_oleans: bool,
+    pub allow_unpinned_base_cache: bool,
     pub cold_verify: bool,
     pub compile_timeout_ms: u64,
 }
 
-/// Compiles and cryptographically authenticates an ordered list of Lean modules into either:
-/// - An ephemeral `0700` directory deleted on drop (`cold_verify == true`, zero cache reuse), OR
-/// - A private `0700` user-owned BLAKE3-authenticated cache with atomic staging publication.
+/// Compiles and cryptographically authenticates an ordered list of Lean modules using the
+/// zero-TOCTOU snapshot pattern (R14 P1 #1):
+/// - Materializes `module_sources` into a private `0o500`/`0o400` `src_snapshot/` dir and compiles
+///   strictly with `-R <src_snapshot>` inside private `sandbox.build_stage`.
+/// - Hashes cold-compiled `.olean` bytes into `VerifiedOleanBytes` BEFORE publishing copies to
+///   any external cache via `write_unique_exclusive_tmp` (`create_new(true)`).
+/// - On warm hit, requires complete explicit per-module `--require-pinned-oleans --expected-olean-blake3`
+///   pins to earn `base_oleans_authenticated = true`; unpinned warm reuse fails closed pre-elaboration
+///   (`E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN`) unless `allow_unpinned_base_cache` is passed (which
+///   sets `base_oleans_authenticated = false`, downgrading `trust_model` to `"unpinned-dev"`).
 pub fn ensure_authenticated_oleans(
     req: &EnsureOleansRequest<'_>,
 ) -> Result<AuthenticatedOleanDir, PccElfError> {
     let EnsureOleansRequest {
         cache_prefix,
-        proof_dir,
         modules,
+        module_sources,
         lean_bin,
         lean_version,
         lean_binary_sha256,
         source_blake3_closure,
         expected_olean_blake3,
         require_pinned_oleans,
+        allow_unpinned_base_cache,
         cold_verify,
         compile_timeout_ms,
     } = *req;
-    for (mod_name, src_path) in modules {
-        if !src_path.exists() {
+    for (mod_name, _) in modules {
+        if !module_sources.contains_key(*mod_name) {
             return Err(PccElfError::new(
                 "E_PCC_PROOF_LIB_MISSING",
-                format!(
-                    "missing {mod_name}.lean at {}",
-                    src_path.display()
-                ),
+                format!("in-memory source snapshot missing required module `{mod_name}`"),
             ));
         }
+    }
+    if module_sources.len() != modules.len() {
+        return Err(PccElfError::new(
+            "E_PCC_SOURCE_CLOSURE_MISMATCH",
+            format!(
+                "in-memory source snapshot has {} modules, expected {} enumerated modules",
+                module_sources.len(),
+                modules.len()
+            ),
+        ));
     }
 
     let uid = current_effective_uid()?;
     let pid = std::process::id();
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nonce = generate_audit_nonce_hex()?;
+    let all_modules_externally_pinned = require_pinned_oleans
+        && !modules.is_empty()
+        && modules
+            .iter()
+            .all(|(m, _)| expected_olean_blake3.contains_key(*m));
     let manifest_pinned = !expected_olean_blake3.is_empty();
 
-    let compile_into = |target_dir: &Path| -> Result<(), PccElfError> {
-        let sandbox = LeanSandbox::create("olean")?;
-        let mut module_hashes = BTreeMap::new();
-        for (mod_name, src_path) in modules {
-            let dst_olean = target_dir.join(format!("{mod_name}.olean"));
-            let mut cmd = Command::new(lean_bin);
-            cmd.arg("-R")
-                .arg(proof_dir)
-                .arg("-o")
-                .arg(&dst_olean)
-                .arg(src_path);
-            sandbox.apply_sanitized_env(&mut cmd, lean_bin, Some(target_dir));
-
-            let out = run_command_with_timeout(cmd, compile_timeout_ms, mod_name)?;
-            if !out.success || out.exit_code != Some(0) {
-                let combined = format!("{}{}", out.stdout, out.stderr);
-                return Err(PccElfError::new(
-                    "E_PCC_PROOF_LIB_COMPILE",
-                    format!("failed compiling {mod_name}.lean with pinned Lean: {combined}"),
-                ));
+    // Compile strictly from the in-memory `module_sources` snapshot materialized into private
+    // `0o500`/`0o400` `sandbox.src_snapshot/`, producing `VerifiedOleanBytes` inside private
+    // `sandbox.build_stage` BEFORE any external cache publication!
+    let compile_from_snapshot =
+        || -> Result<BTreeMap<String, crate::pcc_linked::VerifiedOleanBytes>, PccElfError> {
+            let sandbox = LeanSandbox::create("olean")?;
+            set_mode(&sandbox.src_snapshot, 0o700);
+            for (mod_name, _) in modules {
+                let src_bytes = module_sources.get(*mod_name).ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_PROOF_LIB_MISSING",
+                        format!("in-memory source snapshot missing `{mod_name}`"),
+                    )
+                })?;
+                let snap_path = sandbox.src_snapshot.join(format!("{mod_name}.lean"));
+                fs::write(&snap_path, src_bytes).map_err(|e| {
+                    PccElfError::new(
+                        "E_PCC_TEMP_IO",
+                        format!("failed writing source snapshot `{mod_name}.lean`: {e}"),
+                    )
+                })?;
+                set_mode(&snap_path, 0o400);
             }
-            set_mode(&dst_olean, 0o600);
-            verify_private_cache_file(&dst_olean, uid)?;
-            let bytes = fs::read(&dst_olean).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_CACHE_IO",
-                    format!("failed reading newly compiled {mod_name}.olean: {e}"),
-                )
-            })?;
-            let h = blake3::hash(&bytes).to_hex().to_string();
-            module_hashes.insert((*mod_name).to_string(), h);
-        }
+            set_mode(&sandbox.src_snapshot, 0o500);
 
-        let manifest = OleanCacheManifest {
-            schema: PCC_OLEAN_MANIFEST_SCHEMA.to_string(),
-            lean_version: lean_version.to_string(),
-            lean_binary_sha256: lean_binary_sha256.to_string(),
-            source_blake3_closure: source_blake3_closure.to_string(),
-            module_olean_blake3: module_hashes,
+            let mut verified_map: BTreeMap<String, crate::pcc_linked::VerifiedOleanBytes> =
+                BTreeMap::new();
+            for (mod_name, _) in modules {
+                let snap_src = sandbox.src_snapshot.join(format!("{mod_name}.lean"));
+                let private_tmp_olean = sandbox.build_stage.join(format!(
+                    ".{mod_name}.olean.compile.{pid}.{}",
+                    TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+                ));
+                let build_stage_olean = sandbox.build_stage.join(format!("{mod_name}.olean"));
+                let mut cmd = Command::new(lean_bin);
+                cmd.arg("-R")
+                    .arg(&sandbox.src_snapshot)
+                    .arg("-o")
+                    .arg(&private_tmp_olean)
+                    .arg(&snap_src);
+                apply_scrubbed_lean_env_with_paths(
+                    &mut cmd,
+                    lean_bin,
+                    &sandbox.cwd,
+                    &sandbox.home,
+                    &sandbox.tmp,
+                    &[sandbox.build_stage.as_path()],
+                );
+
+                let out = run_command_with_timeout(cmd, compile_timeout_ms, mod_name)?;
+                if !out.success || out.exit_code != Some(0) {
+                    let _ = fs::remove_file(&private_tmp_olean);
+                    let combined = format!("{}{}", out.stdout, out.stderr);
+                    return Err(PccElfError::new(
+                        "E_PCC_PROOF_LIB_COMPILE",
+                        format!("failed compiling {mod_name}.lean from src_snapshot with pinned Lean: {combined}"),
+                    ));
+                }
+                let verified =
+                    crate::pcc_linked::VerifiedOleanBytes::from_private_sandbox_build(
+                        &private_tmp_olean,
+                    )?;
+                if let Some(expected_hash) = expected_olean_blake3.get(*mod_name) {
+                    if verified.blake3() != expected_hash {
+                        let _ = fs::remove_file(&private_tmp_olean);
+                        return Err(PccElfError::new(
+                            "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+                            format!(
+                                "cold-built `{mod_name}.olean` BLAKE3 ({}) disagrees with pinned expected BLAKE3 ({expected_hash})",
+                                verified.blake3()
+                            ),
+                        ));
+                    }
+                }
+                fs::rename(&private_tmp_olean, &build_stage_olean).map_err(|e| {
+                    let _ = fs::remove_file(&private_tmp_olean);
+                    PccElfError::new(
+                        "E_PCC_TEMP_IO",
+                        format!("failed staging compiled dependency `{mod_name}.olean`: {e}"),
+                    )
+                })?;
+                set_mode(&build_stage_olean, 0o400);
+                verified_map.insert((*mod_name).to_string(), verified);
+            }
+            Ok(verified_map)
         };
-        let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_CACHE_IO",
-                format!("failed serializing .olean cache manifest: {e}"),
-            )
-        })?;
-        let manifest_path = target_dir.join("manifest.json");
-        fs::write(&manifest_path, &manifest_bytes).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_CACHE_IO",
-                format!("failed writing .olean cache manifest: {e}"),
-            )
-        })?;
-        set_mode(&manifest_path, 0o600);
-        Ok(())
-    };
 
     if cold_verify {
-        let ephemeral = std::env::temp_dir().join(format!(
-            "noble_pcc_cold_{cache_prefix}_{pid}_{seq}_{}",
-            &nonce[..12]
-        ));
-        create_private_dir_0700(&ephemeral)?;
-        verify_private_cache_dir(&ephemeral, uid)?;
-        if let Err(e) = compile_into(&ephemeral) {
-            let _ = fs::remove_dir_all(&ephemeral);
-            return Err(e);
-        }
-        let verified_hashes = match verify_authenticated_olean_entry(
-            &ephemeral,
-            uid,
-            lean_version,
-            lean_binary_sha256,
-            source_blake3_closure,
-            modules,
-            expected_olean_blake3,
-            false,
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&ephemeral);
-                return Err(e);
-            }
-        };
+        let verified_oleans = compile_from_snapshot()?;
+        let module_olean_blake3 = verified_oleans
+            .iter()
+            .map(|(m, v)| (m.clone(), v.blake3().to_string()))
+            .collect();
         return Ok(AuthenticatedOleanDir {
-            path: ephemeral.clone(),
+            path: PathBuf::new(),
             cache_mode: "cold_ephemeral",
-            module_olean_blake3: verified_hashes,
+            module_olean_blake3,
+            verified_oleans,
             manifest_pinned,
-            ephemeral_cleanup: Some(ephemeral),
+            base_oleans_authenticated: true,
+            ephemeral_cleanup: None,
         });
     }
 
@@ -4434,25 +4633,42 @@ pub fn ensure_authenticated_oleans(
 
     match fs::symlink_metadata(&entry_dir) {
         Ok(_) => {
-            let verified_hashes = verify_authenticated_olean_entry(
-                &entry_dir,
-                uid,
-                lean_version,
-                lean_binary_sha256,
-                source_blake3_closure,
-                modules,
-                expected_olean_blake3,
-                require_pinned_oleans,
+            if !all_modules_externally_pinned && !allow_unpinned_base_cache {
+                return Err(PccElfError::new(
+                    "E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN",
+                    format!(
+                        "refusing unpinned warm .olean cache `{}` pre-elaboration (missing complete --require-pinned-oleans --expected-olean-blake3 pins); pass --cold-verify for a clean cold build from pinned src_snapshot, supply complete per-module pins, or pass --allow-unpinned-base-cache for downgraded unpinned-dev diagnostics",
+                        entry_dir.display()
+                    ),
+                ));
+            }
+            let verified_oleans = verify_authenticated_olean_entry_into_verified_bytes(
+                &VerifyOleanEntryParams {
+                    entry_dir: &entry_dir,
+                    expected_uid: uid,
+                    expected_lean_version: lean_version,
+                    expected_lean_binary_sha256: lean_binary_sha256,
+                    expected_source_closure: source_blake3_closure,
+                    modules,
+                    expected_olean_blake3,
+                    require_pinned_oleans,
+                },
             )?;
+            let module_olean_blake3 = verified_oleans
+                .iter()
+                .map(|(m, v)| (m.clone(), v.blake3().to_string()))
+                .collect();
             return Ok(AuthenticatedOleanDir {
                 path: entry_dir,
-                cache_mode: if manifest_pinned {
+                cache_mode: if all_modules_externally_pinned {
                     "private_0700_pinned_blake3_authenticated"
                 } else {
-                    "private_0700_blake3_authenticated"
+                    "private_0700_unpinned_diag_warm"
                 },
-                module_olean_blake3: verified_hashes,
+                module_olean_blake3,
+                verified_oleans,
                 manifest_pinned,
+                base_oleans_authenticated: all_modules_externally_pinned,
                 ephemeral_cleanup: None,
             });
         }
@@ -4468,14 +4684,77 @@ pub fn ensure_authenticated_oleans(
         }
     }
 
-    // Atomic publication: compile into fresh 0700 staging dir, write manifest, rename into place.
+    // Cold cache miss: compile in private `sandbox.build_stage` from `0o500`/`0o400` `src_snapshot/`
+    // into `VerifiedOleanBytes` FIRST, then publish copies via `write_unique_exclusive_tmp`
+    // (`create_new(true)`) into `staging_dir` and atomically rename into `entry_dir` — NEVER
+    // re-reading from `entry_dir`!
+    let verified_oleans = compile_from_snapshot()?;
+    let module_olean_blake3: BTreeMap<String, String> = verified_oleans
+        .iter()
+        .map(|(m, v)| (m.clone(), v.blake3().to_string()))
+        .collect();
+
     let staging_dir = cache_root.join(format!(
         ".staging-{cache_prefix}-{pid}-{seq}-{}",
         &nonce[..12]
     ));
     create_private_dir_0700(&staging_dir)?;
     verify_private_cache_dir(&staging_dir, uid)?;
-    if let Err(e) = compile_into(&staging_dir) {
+
+    let publish_res: Result<(), PccElfError> = (|| {
+        for (mod_name, _) in modules {
+            let verified = verified_oleans.get(*mod_name).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_CACHE_IO",
+                    format!("missing verified `{mod_name}.olean` for cache publication"),
+                )
+            })?;
+            let tmp_path = crate::pcc_store_world::write_unique_exclusive_tmp(
+                &staging_dir,
+                &format!("{mod_name}.olean"),
+                verified.as_bytes(),
+            )?;
+            let dst_path = staging_dir.join(format!("{mod_name}.olean"));
+            fs::rename(&tmp_path, &dst_path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                PccElfError::new(
+                    "E_PCC_CACHE_IO",
+                    format!("failed moving staged `{mod_name}.olean` into place: {e}"),
+                )
+            })?;
+            set_mode(&dst_path, 0o600);
+        }
+        let manifest = OleanCacheManifest {
+            schema: PCC_OLEAN_MANIFEST_SCHEMA.to_string(),
+            lean_version: lean_version.to_string(),
+            lean_binary_sha256: lean_binary_sha256.to_string(),
+            source_blake3_closure: source_blake3_closure.to_string(),
+            module_olean_blake3: module_olean_blake3.clone(),
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_CACHE_IO",
+                format!("failed serializing .olean cache manifest: {e}"),
+            )
+        })?;
+        let tmp_manifest = crate::pcc_store_world::write_unique_exclusive_tmp(
+            &staging_dir,
+            "manifest.json",
+            &manifest_bytes,
+        )?;
+        let manifest_path = staging_dir.join("manifest.json");
+        fs::rename(&tmp_manifest, &manifest_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_manifest);
+            PccElfError::new(
+                "E_PCC_CACHE_IO",
+                format!("failed moving staged manifest.json into place: {e}"),
+            )
+        })?;
+        set_mode(&manifest_path, 0o600);
+        Ok(())
+    })();
+
+    if let Err(e) = publish_res {
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(e);
     }
@@ -4493,26 +4772,17 @@ pub fn ensure_authenticated_oleans(
         }
     }
 
-    let verified_hashes = verify_authenticated_olean_entry(
-        &entry_dir,
-        uid,
-        lean_version,
-        lean_binary_sha256,
-        source_blake3_closure,
-        modules,
-        expected_olean_blake3,
-        require_pinned_oleans,
-    )?;
-
     Ok(AuthenticatedOleanDir {
         path: entry_dir,
-        cache_mode: if manifest_pinned {
+        cache_mode: if all_modules_externally_pinned {
             "private_0700_pinned_blake3_authenticated"
         } else {
-            "private_0700_blake3_authenticated"
+            "private_0700_cold_built_from_snapshot"
         },
-        module_olean_blake3: verified_hashes,
+        module_olean_blake3,
+        verified_oleans,
         manifest_pinned,
+        base_oleans_authenticated: true,
         ephemeral_cleanup: None,
     })
 }
@@ -4568,10 +4838,12 @@ fn query_lean_version(lean_bin: &Path) -> Result<String, PccElfError> {
     Ok(ver)
 }
 
-/// Compiles `NobleSsaSem.lean` and `X86_64Sem.lean` into a private `0700` BLAKE3-authenticated
-/// `.olean` cache keyed by `blake3(lean_version || lean_binary_sha256 || semantics_blake3)` (never `/tmp`!).
+/// Compiles `NobleSsaSem.lean` and `X86_64Sem.lean` from the in-memory `module_sources` snapshot
+/// into a private `0700` BLAKE3-authenticated `.olean` cache keyed by
+/// `blake3(lean_version || lean_binary_sha256 || semantics_blake3)` (never `/tmp`!).
 fn ensure_proof_dir_oleans(
     proof_dir: &Path,
+    module_sources: &BTreeMap<String, Vec<u8>>,
     lean_bin: &Path,
     lean_version: &str,
     lean_binary_sha256: &str,
@@ -4584,14 +4856,15 @@ fn ensure_proof_dir_oleans(
     ];
     ensure_authenticated_oleans(&EnsureOleansRequest {
         cache_prefix: "scalar-v2",
-        proof_dir,
         modules: &modules,
+        module_sources,
         lean_bin,
         lean_version,
         lean_binary_sha256,
         source_blake3_closure: semantics_blake3,
         expected_olean_blake3: &trust.expected_olean_blake3,
         require_pinned_oleans: trust.require_pinned_oleans,
+        allow_unpinned_base_cache: trust.allow_unpinned_base_cache,
         cold_verify: false,
         compile_timeout_ms: OLEAN_COMPILE_TIMEOUT_MS,
     })
@@ -4614,7 +4887,7 @@ fn run_lean_btv_check(
 ) -> Result<LeanCheckResult, PccElfError> {
     let (verified_lean_bin, lean_binary_sha256) =
         resolve_and_verify_lean_binary(lean_bin, trust)?;
-    let semantics_blake3 = compute_semantics_blake3(proof_dir)?;
+    let (module_sources, semantics_blake3) = read_scalar_semantics_snapshot(proof_dir)?;
     if let Some(expected_closure) = &trust.expected_source_closure {
         let norm = normalize_hash_64_hex(expected_closure, "--expected-source-closure")?;
         if semantics_blake3 != norm {
@@ -4630,6 +4903,7 @@ fn run_lean_btv_check(
     let lean_version = query_lean_version(&verified_lean_bin)?;
     let olean_dir = ensure_proof_dir_oleans(
         proof_dir,
+        &module_sources,
         &verified_lean_bin,
         &lean_version,
         &lean_binary_sha256,
@@ -4638,6 +4912,7 @@ fn run_lean_btv_check(
     )?;
 
     let sandbox = LeanSandbox::create("btv")?;
+    olean_dir.stage_into_private_dir(&["NobleSsaSem", "X86_64Sem"], &sandbox.staged_base)?;
     let tmp_lean = sandbox.root.join("Verify.lean");
     fs::write(&tmp_lean, lean_source).map_err(|e| {
         PccElfError::new(
@@ -4649,7 +4924,14 @@ fn run_lean_btv_check(
 
     let mut cmd = Command::new(&verified_lean_bin);
     cmd.arg(&tmp_lean);
-    sandbox.apply_sanitized_env(&mut cmd, &verified_lean_bin, Some(&olean_dir.path));
+    apply_scrubbed_lean_env_with_paths(
+        &mut cmd,
+        &verified_lean_bin,
+        &sandbox.cwd,
+        &sandbox.home,
+        &sandbox.tmp,
+        &[sandbox.out_olean.as_path(), sandbox.staged_base.as_path()],
+    );
 
     let out = run_command_with_timeout(cmd, timeout_ms, "lean")?;
     let lean_ms = out.elapsed_ms;
@@ -5015,12 +5297,17 @@ pub fn run_verify_elf_pcc(
 }
 
 #[cfg(test)]
+pub(crate) fn build_synthetic_elf64_obj_for_test(fn_name: &str, text_bytes: &[u8]) -> Vec<u8> {
+    tests::build_synthetic_elf64_obj(fn_name, text_bytes)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// Synthesizes a minimal valid ELF64 x86_64 relocatable object (`.o`) containing
     /// `.text`, `.symtab`, `.strtab`, and `.shstrtab` for unit tests.
-    fn build_synthetic_elf64_obj(fn_name: &str, text_bytes: &[u8]) -> Vec<u8> {
+    pub(super) fn build_synthetic_elf64_obj(fn_name: &str, text_bytes: &[u8]) -> Vec<u8> {
         let mut shstrtab = Vec::new();
         shstrtab.push(0);
         let sh_text_name = shstrtab.len() as u32;
@@ -6639,5 +6926,23 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
         let err_unmapped = extract_elf_symbol_text(&unmapped_dyn, "sum_ab")
             .expect_err("unmapped PT_DYNAMIC p_vaddr must fail closed");
         assert_eq!(err_unmapped.code, "E_PCC_LOADER_VIEW_MISMATCH");
+    }
+
+    #[test]
+    fn r14_loader_view_only_rejects_et_rel() {
+        let obj = build_synthetic_elf64_obj("rel_fn", &[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]);
+        // Permissive extractor still accepts ET_REL for legacy .o callers.
+        let ok = extract_elf_symbol_text_with_max_bytes(&obj, "rel_fn", MAX_PCC_LINKED_TEXT_BYTES)
+            .expect("permissive extractor accepts ET_REL");
+        assert_eq!(ok.bytes, vec![0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]);
+
+        // Strict loader-view-only extractor MUST reject ET_REL fail-closed!
+        let err = extract_elf_dynamic_symbol_text_loader_view_only(
+            &obj,
+            "rel_fn",
+            MAX_PCC_LINKED_TEXT_BYTES,
+        )
+        .expect_err("loader-view-only extractor MUST reject ET_REL");
+        assert_eq!(err.code, "E_PCC_ELF_ET_REL_FORBIDDEN_FOR_LOADER_VIEW");
     }
 }

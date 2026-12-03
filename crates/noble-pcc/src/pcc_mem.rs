@@ -1452,6 +1452,60 @@ fn build_single_mem_clause_prop(
     )
 }
 
+/// Ordered list of Lean semantics modules required for `proof_mode`.
+pub fn mem_closure_modules(proof_mode: ProofMode) -> &'static [&'static str] {
+    match proof_mode {
+        ProofMode::Bounded => &["NobleMemSem", "X86_64MemSem"],
+        ProofMode::Unbounded => &["NobleMemSem", "X86_64MemSem", "X86_64LoopInv"],
+        ProofMode::Avx2Unbounded | ProofMode::Avx512Unbounded => &[
+            "NobleMemSem",
+            "X86_64MemSem",
+            "X86_64LoopInv",
+            "X86_64Avx2Sem",
+        ],
+        ProofMode::RespIndexAvx512 => &[
+            "NobleMemSem",
+            "X86_64MemSem",
+            "X86_64LoopInv",
+            "X86_64Avx2Sem",
+            "X86_64RespIndexSem",
+        ],
+    }
+}
+
+/// Read every `.lean` module in the memory-verifier closure into memory ONCE and compute
+/// `semantics_blake3` strictly from those in-memory bytes (R14 P1 #1 zero-TOCTOU snapshot).
+pub fn read_mem_semantics_snapshot(
+    proof_dir: &Path,
+    proof_mode: ProofMode,
+) -> Result<(BTreeMap<String, Vec<u8>>, String), PccElfError> {
+    let mods = mem_closure_modules(proof_mode);
+    let mut sources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut buf = Vec::new();
+    for (idx, &mod_name) in mods.iter().enumerate() {
+        let path = proof_dir.join(format!("{mod_name}.lean"));
+        let bytes = fs::read(&path).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_PROOF_LIB_MISSING",
+                format!("failed reading {}: {e}", path.display()),
+            )
+        })?;
+        if idx > 0 {
+            buf.push(0);
+        }
+        buf.extend_from_slice(&bytes);
+        sources.insert(mod_name.to_string(), bytes);
+    }
+    let domain = match proof_mode {
+        ProofMode::Bounded => PCC_MEM_SEMANTICS_DOMAIN,
+        ProofMode::Unbounded => PCC_MEM_SEMANTICS_DOMAIN_UNBOUNDED,
+        ProofMode::Avx2Unbounded => PCC_MEM_SEMANTICS_DOMAIN_AVX2_UNBOUNDED,
+        ProofMode::Avx512Unbounded => PCC_MEM_SEMANTICS_DOMAIN_AVX512_UNBOUNDED,
+        ProofMode::RespIndexAvx512 => PCC_MEM_SEMANTICS_DOMAIN_RESP_INDEX_AVX512,
+    };
+    Ok((sources, blake3_domain(domain, &buf)))
+}
+
 pub fn compute_mem_semantics_blake3(proof_dir: &Path) -> Result<String, PccElfError> {
     compute_mem_semantics_blake3_for_mode(proof_dir, ProofMode::Bounded)
 }
@@ -1460,98 +1514,7 @@ pub fn compute_mem_semantics_blake3_for_mode(
     proof_dir: &Path,
     proof_mode: ProofMode,
 ) -> Result<String, PccElfError> {
-    let ssa_lean_path = proof_dir.join("NobleMemSem.lean");
-    let x86_lean_path = proof_dir.join("X86_64MemSem.lean");
-    let ssa_src = fs::read(&ssa_lean_path).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_PROOF_LIB_MISSING",
-            format!("failed reading {}: {e}", ssa_lean_path.display()),
-        )
-    })?;
-    let x86_src = fs::read(&x86_lean_path).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_PROOF_LIB_MISSING",
-            format!("failed reading {}: {e}", x86_lean_path.display()),
-        )
-    })?;
-    let mut buf = Vec::with_capacity(ssa_src.len() + x86_src.len() + 2);
-    buf.extend_from_slice(&ssa_src);
-    buf.push(0);
-    buf.extend_from_slice(&x86_src);
-    match proof_mode {
-        ProofMode::Bounded => Ok(blake3_domain(PCC_MEM_SEMANTICS_DOMAIN, &buf)),
-        ProofMode::Unbounded => {
-            let inv_lean_path = proof_dir.join("X86_64LoopInv.lean");
-            let inv_src = fs::read(&inv_lean_path).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_PROOF_LIB_MISSING",
-                    format!("failed reading {}: {e}", inv_lean_path.display()),
-                )
-            })?;
-            buf.push(0);
-            buf.extend_from_slice(&inv_src);
-            Ok(blake3_domain(PCC_MEM_SEMANTICS_DOMAIN_UNBOUNDED, &buf))
-        }
-        ProofMode::Avx2Unbounded | ProofMode::Avx512Unbounded => {
-            let inv_lean_path = proof_dir.join("X86_64LoopInv.lean");
-            let inv_src = fs::read(&inv_lean_path).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_PROOF_LIB_MISSING",
-                    format!("failed reading {}: {e}", inv_lean_path.display()),
-                )
-            })?;
-            let avx2_lean_path = proof_dir.join("X86_64Avx2Sem.lean");
-            let avx2_src = fs::read(&avx2_lean_path).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_PROOF_LIB_MISSING",
-                    format!("failed reading {}: {e}", avx2_lean_path.display()),
-                )
-            })?;
-            buf.push(0);
-            buf.extend_from_slice(&inv_src);
-            buf.push(0);
-            buf.extend_from_slice(&avx2_src);
-            let domain = if proof_mode == ProofMode::Avx512Unbounded {
-                PCC_MEM_SEMANTICS_DOMAIN_AVX512_UNBOUNDED
-            } else {
-                PCC_MEM_SEMANTICS_DOMAIN_AVX2_UNBOUNDED
-            };
-            Ok(blake3_domain(domain, &buf))
-        }
-        ProofMode::RespIndexAvx512 => {
-            let inv_lean_path = proof_dir.join("X86_64LoopInv.lean");
-            let inv_src = fs::read(&inv_lean_path).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_PROOF_LIB_MISSING",
-                    format!("failed reading {}: {e}", inv_lean_path.display()),
-                )
-            })?;
-            let avx2_lean_path = proof_dir.join("X86_64Avx2Sem.lean");
-            let avx2_src = fs::read(&avx2_lean_path).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_PROOF_LIB_MISSING",
-                    format!("failed reading {}: {e}", avx2_lean_path.display()),
-                )
-            })?;
-            let resp_idx_lean_path = proof_dir.join("X86_64RespIndexSem.lean");
-            let resp_idx_src = fs::read(&resp_idx_lean_path).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_PROOF_LIB_MISSING",
-                    format!("failed reading {}: {e}", resp_idx_lean_path.display()),
-                )
-            })?;
-            buf.push(0);
-            buf.extend_from_slice(&inv_src);
-            buf.push(0);
-            buf.extend_from_slice(&avx2_src);
-            buf.push(0);
-            buf.extend_from_slice(&resp_idx_src);
-            Ok(blake3_domain(
-                PCC_MEM_SEMANTICS_DOMAIN_RESP_INDEX_AVX512,
-                &buf,
-            ))
-        }
-    }
+    read_mem_semantics_snapshot(proof_dir, proof_mode).map(|(_, h)| h)
 }
 
 /// Exact enumerated allowlist of verified `bv_decide` native helper axioms from
@@ -2401,6 +2364,8 @@ struct LeanSandbox {
     cwd: PathBuf,
     home: PathBuf,
     tmp: PathBuf,
+    out_olean: PathBuf,
+    staged_base: PathBuf,
 }
 
 impl LeanSandbox {
@@ -2411,7 +2376,9 @@ impl LeanSandbox {
         let cwd = root.join("cwd");
         let home = root.join("home");
         let tmp = root.join("tmp");
-        for dir in [&root, &cwd, &home, &tmp] {
+        let out_olean = root.join("out_olean");
+        let staged_base = root.join("staged_base");
+        for dir in [&root, &cwd, &home, &tmp, &out_olean, &staged_base] {
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             builder.mode(0o700);
@@ -2431,6 +2398,8 @@ impl LeanSandbox {
             cwd,
             home,
             tmp,
+            out_olean,
+            staged_base,
         })
     }
 
@@ -2443,6 +2412,8 @@ impl Drop for LeanSandbox {
     fn drop(&mut self) {
         set_mode(&self.cwd, 0o700);
         set_mode(&self.home, 0o700);
+        set_mode(&self.out_olean, 0o700);
+        set_mode(&self.staged_base, 0o700);
         set_mode(&self.root, 0o700);
         let _ = fs::remove_dir_all(&self.root);
     }
@@ -2492,6 +2463,7 @@ struct LeanCheckResult {
     semantics_blake3: String,
     source_closure_anchored: bool,
     olean_manifest_pinned: bool,
+    base_oleans_authenticated: bool,
     olean_module_blake3: BTreeMap<String, String>,
     lean_ms: u64,
     axioms: Vec<String>,
@@ -2715,8 +2687,9 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
         None
     };
 
-    // 2. Compute semantics source closure and enforce `--expected-source-closure` / compiled-in anchor.
-    let semantics_blake3 = compute_mem_semantics_blake3_for_mode(proof_dir, proof_mode)?;
+    // 2. Read every `.lean` module in the closure ONCE into memory, compute `semantics_blake3`
+    //    strictly from those in-memory bytes (R14 P1 #1 zero-TOCTOU), and enforce anchor.
+    let (module_sources, semantics_blake3) = read_mem_semantics_snapshot(proof_dir, proof_mode)?;
     let expected_closure: Option<String> = if let Some(explicit) = &trust.expected_source_closure {
         Some(normalize_hash_64_hex(explicit, "--expected-source-closure")?)
     } else if !trust.allow_unpinned_lean {
@@ -2745,35 +2718,17 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
     };
 
     let lean_version = query_lean_version(&verified_lean_bin)?;
-    let mut modules: Vec<(&str, PathBuf)> = vec![
-        ("NobleMemSem", proof_dir.join("NobleMemSem.lean")),
-        ("X86_64MemSem", proof_dir.join("X86_64MemSem.lean")),
-    ];
+    let closure_mods = mem_closure_modules(proof_mode);
+    let modules: Vec<(&str, PathBuf)> = closure_mods
+        .iter()
+        .map(|&m| (m, proof_dir.join(format!("{m}.lean"))))
+        .collect();
     let cache_prefix = match proof_mode {
         ProofMode::Bounded => "mem-v2",
-        ProofMode::Unbounded => {
-            modules.push(("X86_64LoopInv", proof_dir.join("X86_64LoopInv.lean")));
-            "mem-v3-unbounded"
-        }
-        ProofMode::Avx2Unbounded => {
-            modules.push(("X86_64LoopInv", proof_dir.join("X86_64LoopInv.lean")));
-            modules.push(("X86_64Avx2Sem", proof_dir.join("X86_64Avx2Sem.lean")));
-            "mem-v4-avx2-unbounded"
-        }
-        ProofMode::Avx512Unbounded => {
-            modules.push(("X86_64LoopInv", proof_dir.join("X86_64LoopInv.lean")));
-            modules.push(("X86_64Avx2Sem", proof_dir.join("X86_64Avx2Sem.lean")));
-            "mem-v5-avx512-unbounded"
-        }
-        ProofMode::RespIndexAvx512 => {
-            modules.push(("X86_64LoopInv", proof_dir.join("X86_64LoopInv.lean")));
-            modules.push(("X86_64Avx2Sem", proof_dir.join("X86_64Avx2Sem.lean")));
-            modules.push((
-                "X86_64RespIndexSem",
-                proof_dir.join("X86_64RespIndexSem.lean"),
-            ));
-            "mem-v6-resp-index-avx512"
-        }
+        ProofMode::Unbounded => "mem-v3-unbounded",
+        ProofMode::Avx2Unbounded => "mem-v4-avx2-unbounded",
+        ProofMode::Avx512Unbounded => "mem-v5-avx512-unbounded",
+        ProofMode::RespIndexAvx512 => "mem-v6-resp-index-avx512",
     };
     // Resolve effective `.olean` BLAKE3 pins: explicit CLI `--expected-olean-blake3` takes
     // precedence; otherwise, for compiled-in anchored closures + pinned Lean 4.35, automatically
@@ -2816,26 +2771,34 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
 
     let olean_dir = ensure_authenticated_oleans(&EnsureOleansRequest {
         cache_prefix,
-        proof_dir,
         modules: &modules,
+        module_sources: &module_sources,
         lean_bin: &verified_lean_bin,
         lean_version: &lean_version,
         lean_binary_sha256: &lean_binary_sha256,
         source_blake3_closure: &semantics_blake3,
         expected_olean_blake3: &effective_olean_pins,
         require_pinned_oleans: trust.require_pinned_oleans || !effective_olean_pins.is_empty(),
+        allow_unpinned_base_cache: trust.allow_unpinned_base_cache,
         cold_verify,
         compile_timeout_ms: OLEAN_COMPILE_TIMEOUT_MS,
     })?;
 
     let sandbox = LeanSandbox::create("mem_btv")?;
+    // Stage ONLY the enumerated authenticated `.olean` modules into private `0o500` `staged_base/`
+    // with fresh consumer `out_olean/` STRICTLY FIRST on `LEAN_PATH` (NEVER raw cache `olean_dir`!).
+    olean_dir.stage_into_private_dir(closure_mods, &sandbox.staged_base)?;
+    let lean_search_paths = [
+        sandbox.out_olean.as_path(),
+        sandbox.staged_base.as_path(),
+    ];
 
     let (lean_ms, out_stdout, combined, independent_kernel_recheck) =
         if let Some(ind_tools) = ind_tools_opt {
             // Split consumer module into pure theorem `.olean` (NO `import Lean`!) + audit module
             let (thm_src, audit_src) = split_consumer_lean_for_independent_kernel(lean_source)?;
             let thm_lean = sandbox.root.join("VerifyMemThm.lean");
-            let thm_olean = sandbox.root.join("VerifyMemThm.olean");
+            let thm_olean = sandbox.out_olean.join("VerifyMemThm.olean");
             let audit_lean = sandbox.root.join("VerifyMemAudit.lean");
             fs::write(&thm_lean, &thm_src).map_err(|e| {
                 PccElfError::new(
@@ -2853,7 +2816,14 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
                 .arg("-o")
                 .arg(&thm_olean)
                 .arg(&thm_lean);
-            sandbox.apply_sanitized_env(&mut compile_cmd, &verified_lean_bin, Some(&olean_dir.path));
+            apply_scrubbed_lean_env_with_paths(
+                &mut compile_cmd,
+                &verified_lean_bin,
+                &sandbox.cwd,
+                &sandbox.home,
+                &sandbox.tmp,
+                &lean_search_paths,
+            );
             let compile_out = run_command_with_timeout(compile_cmd, timeout_ms, "lean -o VerifyMemThm.olean")?;
             set_mode(&thm_lean, 0o600);
             let compile_combined = format!("{}\n{}", compile_out.stdout, compile_out.stderr);
@@ -2884,7 +2854,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
                 &sandbox.cwd,
                 &sandbox.home,
                 &sandbox.tmp,
-                &[&sandbox.root, &olean_dir.path],
+                &lean_search_paths,
             );
             let audit_out = run_command_with_timeout(audit_cmd, timeout_ms, "lean VerifyMemAudit.lean")?;
             set_mode(&audit_lean, 0o600);
@@ -2926,7 +2896,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
                 &sandbox.cwd,
                 &sandbox.home,
                 &sandbox.tmp,
-                &[&sandbox.root, &olean_dir.path],
+                &lean_search_paths,
             );
             let lc_out = run_command_with_timeout(lc_cmd, ind_timeout, "leanchecker-paranoid")?;
             let leanchecker_paranoid_ms = lc_out.elapsed_ms;
@@ -2954,7 +2924,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
                 &sandbox.cwd,
                 &sandbox.home,
                 &sandbox.tmp,
-                &[&sandbox.root, &olean_dir.path],
+                &lean_search_paths,
             );
             let exp_out = run_command_with_timeout(exp_cmd, ind_timeout, "leanexport")?;
             let leanexport_ms = exp_out.elapsed_ms;
@@ -3021,7 +2991,14 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
 
             let mut cmd = Command::new(&verified_lean_bin);
             cmd.arg(&tmp_lean);
-            sandbox.apply_sanitized_env(&mut cmd, &verified_lean_bin, Some(&olean_dir.path));
+            apply_scrubbed_lean_env_with_paths(
+                &mut cmd,
+                &verified_lean_bin,
+                &sandbox.cwd,
+                &sandbox.home,
+                &sandbox.tmp,
+                &lean_search_paths,
+            );
 
             let out = run_command_with_timeout(cmd, timeout_ms, "lean")?;
             let lean_ms = out.elapsed_ms;
@@ -3079,6 +3056,7 @@ fn run_lean_mem_btv_check(req: &LeanMemCheckRequest<'_>) -> Result<LeanCheckResu
         semantics_blake3,
         source_closure_anchored,
         olean_manifest_pinned: olean_dir.manifest_pinned,
+        base_oleans_authenticated: olean_dir.base_oleans_authenticated,
         olean_module_blake3: olean_dir.module_olean_blake3.clone(),
         lean_ms,
         axioms,
@@ -3917,6 +3895,7 @@ pub fn run_verify_mem_pcc(
         &check.lean_binary_sha256,
         args.independent_kernel,
         check.independent_kernel_recheck.as_ref(),
+        check.base_oleans_authenticated,
         &args.trust,
     );
 
@@ -3974,11 +3953,16 @@ pub fn run_verify_mem_pcc(
 /// Compute the canonical `trust_model` label for `VerifyMemPccReceipt`, unified with
 /// `pcc_leaf.rs`, `pcc_linked.rs`, `pcc_store_world.rs`, and `pcc_report.rs` so genuine
 /// dual-kernel memory receipts round-trip cleanly into strict coverage reports.
+///
+/// Requires `base_oleans_authenticated == true` (cold build from pinned in-memory `src_snapshot/`
+/// OR complete explicit per-module `--require-pinned-oleans --expected-olean-blake3` digests)
+/// AND `!trust.allow_unpinned_base_cache` for ALL modes including `RespIndexAvx512` (R14 P1 #1).
 pub fn compute_mem_trust_model(
     semantics_blake3: &str,
     lean_binary_sha256: &str,
     independent_kernel_requested: bool,
     ind_recheck: Option<&IndependentKernelRecheckReport>,
+    base_oleans_authenticated: bool,
     trust: &LeanTrustOptions,
 ) -> String {
     let semantics_pinned = semantics_blake3 == PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3
@@ -3992,8 +3976,10 @@ pub fn compute_mem_trust_model(
         .any(|pin| semantics_blake3 == pin);
 
     if !semantics_pinned
+        || !base_oleans_authenticated
         || trust.allow_unpinned_semantics
         || trust.allow_unpinned_lean
+        || trust.allow_unpinned_base_cache
         || lean_binary_sha256 != PINNED_LEAN_435_BINARY_SHA256
     {
         return "unpinned-dev".to_string();
@@ -4746,13 +4732,26 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
             leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
         };
 
-        // 1. Pinned Lean + pinned semantics + independent kernel -> canonical strict string.
+        // 1. Pinned Lean + pinned semantics + authenticated base oleans + independent kernel -> canonical strict string.
         assert_eq!(
             compute_mem_trust_model(
                 pinned_sem,
                 PINNED_LEAN_435_BINARY_SHA256,
                 true,
                 Some(&ind),
+                true,
+                &default_trust,
+            ),
+            "lean4.35+nanoda-8MB+leanchecker-paranoid"
+        );
+        // RespIndexAvx512 with authenticated base oleans + independent kernel -> strict string.
+        assert_eq!(
+            compute_mem_trust_model(
+                PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3,
+                PINNED_LEAN_435_BINARY_SHA256,
+                true,
+                Some(&ind),
+                true,
                 &default_trust,
             ),
             "lean4.35+nanoda-8MB+leanchecker-paranoid"
@@ -4765,18 +4764,21 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
                 PINNED_LEAN_435_BINARY_SHA256,
                 false,
                 None,
+                true,
                 &default_trust,
             ),
             "lean4.35-only"
         );
 
-        // 3. Unpinned Lean binary or allow_unpinned_lean -> "unpinned-dev".
+        // 3. Unpinned Lean binary, allow_unpinned_lean, unauthenticated base oleans, or
+        //    allow_unpinned_base_cache -> "unpinned-dev" (including RespIndexAvx512!).
         assert_eq!(
             compute_mem_trust_model(
                 pinned_sem,
                 &"aa".repeat(32),
                 true,
                 Some(&ind),
+                true,
                 &default_trust,
             ),
             "unpinned-dev"
@@ -4791,9 +4793,38 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
                 PINNED_LEAN_435_BINARY_SHA256,
                 true,
                 Some(&ind),
+                true,
                 &unpinned_trust,
             ),
             "unpinned-dev"
+        );
+        assert_eq!(
+            compute_mem_trust_model(
+                PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3,
+                PINNED_LEAN_435_BINARY_SHA256,
+                true,
+                Some(&ind),
+                false,
+                &default_trust,
+            ),
+            "unpinned-dev",
+            "R14 P1 #1: RespIndexAvx512 with base_oleans_authenticated=false MUST downgrade to unpinned-dev"
+        );
+        let diag_base_cache = LeanTrustOptions {
+            allow_unpinned_base_cache: true,
+            ..LeanTrustOptions::default()
+        };
+        assert_eq!(
+            compute_mem_trust_model(
+                pinned_sem,
+                PINNED_LEAN_435_BINARY_SHA256,
+                true,
+                Some(&ind),
+                true,
+                &diag_base_cache,
+            ),
+            "unpinned-dev",
+            "R14 P1 #1: --allow-unpinned-base-cache MUST downgrade to unpinned-dev"
         );
     }
 }

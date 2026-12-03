@@ -28,6 +28,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { blake3Hex } from '../../tools/noble-spec-dossier/blake3.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -233,9 +234,21 @@ function stageAuthenticatedCallLinkBaseOleans(freshOleanDir, stagedBaseDir, auth
   for (const mod of CALL_LINK_LEAN_MODULES) {
     const src = path.join(freshOleanDir, `${mod}.olean`);
     const dst = path.join(stagedBaseDir, `${mod}.olean`);
+    const expectedPin = authenticatedPins[mod];
+    assert.ok(
+      typeof expectedPin === 'string' && /^[0-9a-f]{64}$/.test(expectedPin),
+      `authenticated_base_olean_pins[${mod}] must be a 64-hex BLAKE3 digest, got ${JSON.stringify(expectedPin)}`
+    );
     const st = fs.lstatSync(src);
     assert.ok(st.isFile() && !st.isSymbolicLink(), `expected regular .olean file at ${src}`);
-    fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
+    const bytes = fs.readFileSync(src);
+    const actualDigest = blake3Hex(bytes);
+    assert.equal(
+      actualDigest,
+      expectedPin,
+      `BLAKE3 digest mismatch staging ${mod}.olean: got ${actualDigest}, expected ${expectedPin}`
+    );
+    fs.writeFileSync(dst, bytes, { flag: 'wx', mode: 0o400 });
   }
   const leaked = fs.readdirSync(PROOF_DIR).filter((f) => f.endsWith('.olean'));
   assert.equal(leaked.length, 0, `Leaked .olean files in proofs/: ${leaked.join(', ')}`);

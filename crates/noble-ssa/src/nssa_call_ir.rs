@@ -26,7 +26,7 @@ use crate::ir::blake3_domain;
 use crate::pcc_ssa::{bytes_to_hex, hash_pcc_ssa_source, hash_pcc_text_bytes};
 
 /// Canonical Unison-style alpha-normalized scalar-call IR Merkle hash domain.
-pub const NSSA1_CALL_MERKLE_DOMAIN: &str = "noble-nssa1-call-merkle/v1";
+pub const NSSA1_CALL_MERKLE_DOMAIN: &str = "noble-nssa1-call-merkle/v2";
 
 /// Structured fail-closed error carrying an exact machine-checkable error code (`E_CALL_*`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1008,55 +1008,217 @@ impl CalleeRegistry {
         self.by_ssa_hash.insert(ssa_blake3, idx);
     }
 
-    /// Semantic equivalence check for deduplicating certified scalar callee records (R13 #2).
+    /// Semantic equivalence check for deduplicating certified scalar callee records (R13 #2, R14 #2).
     ///
     /// Two records are semantically equivalent iff their SSA identity, machine bytes, declared
     /// arity, stack bound, memory effect, ISA requirement, trust/verification status, and
-    /// `EntryExtentPre`/program/callee bindings all match (allowing alpha-renamed function names).
+    /// `EntryExtentPre`/program/callee bindings (including `contract_max_stack_bytes` and all
+    /// semantic fields on child `ResolvedCallee` descriptors) all match — using exhaustive
+    /// destructuring with ZERO `..` wildcards (allowing only alpha-renamed display/artifact names).
     fn records_semantically_equivalent(a: &CalleeRecord, b: &CalleeRecord) -> bool {
-        if a.ssa_blake3 != b.ssa_blake3
-            || a.raw_text_blake3 != b.raw_text_blake3
-            || a.text_blake3 != b.text_blake3
-            || a.arity != b.arity
-            || a.depth != b.depth
-            || a.static_stack_bytes != b.static_stack_bytes
-            || a.memory_effect != b.memory_effect
-            || a.isa_required != b.isa_required
-            || a.independent_kernel_verified != b.independent_kernel_verified
-            || a.trust_model != b.trust_model
+        fn resolved_callee_semantically_equivalent(ca: &ResolvedCallee, cb: &ResolvedCallee) -> bool {
+            let ResolvedCallee {
+                callee_idx: ca_idx,
+                origin: ca_origin,
+                depth: ca_depth,
+                canonical_name: _,
+                ssa_blake3: ca_ssa,
+                raw_text_blake3: ca_raw,
+                text_blake3: ca_text_h,
+                lean_contract_ident: ca_ident,
+                arity: ca_arity,
+                static_stack_bytes: ca_stack,
+                text_bytes: ca_bytes,
+                contract_blake3: ca_contract,
+                contract_max_stack_bytes: ca_contract_max_stack,
+                isa_required: ca_isa,
+            } = ca;
+            let ResolvedCallee {
+                callee_idx: cb_idx,
+                origin: cb_origin,
+                depth: cb_depth,
+                canonical_name: _,
+                ssa_blake3: cb_ssa,
+                raw_text_blake3: cb_raw,
+                text_blake3: cb_text_h,
+                lean_contract_ident: cb_ident,
+                arity: cb_arity,
+                static_stack_bytes: cb_stack,
+                text_bytes: cb_bytes,
+                contract_blake3: cb_contract,
+                contract_max_stack_bytes: cb_contract_max_stack,
+                isa_required: cb_isa,
+            } = cb;
+            ca_idx == cb_idx
+                && ca_depth == cb_depth
+                && ca_ssa == cb_ssa
+                && ca_raw == cb_raw
+                && ca_text_h == cb_text_h
+                && ca_ident == cb_ident
+                && ca_arity == cb_arity
+                && ca_stack == cb_stack
+                && ca_bytes == cb_bytes
+                && ca_contract == cb_contract
+                && ca_contract_max_stack == cb_contract_max_stack
+                && ca_isa == cb_isa
+                && child_origin_semantically_equivalent(ca_origin, cb_origin)
+        }
+
+        fn parsed_fn_semantically_equivalent(
+            pa: &ParsedScalarCallFn,
+            pb: &ParsedScalarCallFn,
+        ) -> bool {
+            let ParsedScalarCallFn {
+                fn_name: _,
+                params: pa_params,
+                entry_pre: pa_pre,
+                prog: pa_prog,
+                callees: pa_callees,
+                depth: pa_depth,
+                canonical_ssa_blake3: pa_ssa,
+            } = pa;
+            let ParsedScalarCallFn {
+                fn_name: _,
+                params: pb_params,
+                entry_pre: pb_pre,
+                prog: pb_prog,
+                callees: pb_callees,
+                depth: pb_depth,
+                canonical_ssa_blake3: pb_ssa,
+            } = pb;
+            pa_depth == pb_depth
+                && pa_ssa == pb_ssa
+                && pa_params.len() == pb_params.len()
+                && pa_params
+                    .iter()
+                    .zip(pb_params.iter())
+                    .all(|(x, y)| x.kind == y.kind && x.slot == y.slot)
+                && pa_pre == pb_pre
+                && pa_prog == pb_prog
+                && pa_callees.len() == pb_callees.len()
+                && pa_callees
+                    .iter()
+                    .zip(pb_callees.iter())
+                    .all(|(ca, cb)| resolved_callee_semantically_equivalent(ca, cb))
+        }
+
+        fn child_origin_semantically_equivalent(oa: &CalleeOrigin, ob: &CalleeOrigin) -> bool {
+            match (oa, ob) {
+                (CalleeOrigin::Builtin { kind: ka }, CalleeOrigin::Builtin { kind: kb }) => {
+                    ka == kb
+                }
+                (
+                    CalleeOrigin::CertifiedCaller {
+                        depth: da,
+                        lean_module: ma,
+                        lean_linked_callee_fn: fa,
+                        lean_frame_theorem: fra,
+                        lean_resource_theorem: ra,
+                        olean_dir: _,
+                        olean_blake3: ha,
+                        parsed_fn: pa,
+                    },
+                    CalleeOrigin::CertifiedCaller {
+                        depth: db,
+                        lean_module: mb,
+                        lean_linked_callee_fn: fb,
+                        lean_frame_theorem: frb,
+                        lean_resource_theorem: rb,
+                        olean_dir: _,
+                        olean_blake3: hb,
+                        parsed_fn: pb,
+                    },
+                ) => {
+                    da == db
+                        && ma == mb
+                        && fa == fb
+                        && fra == frb
+                        && ra == rb
+                        && ha == hb
+                        && parsed_fn_semantically_equivalent(pa, pb)
+                }
+                _ => false,
+            }
+        }
+
+        let CalleeRecord {
+            origin: a_origin,
+            canonical_name: _,
+            depth: a_depth,
+            ssa_blake3: a_ssa,
+            raw_text_blake3: a_raw,
+            lean_contract_ident: _,
+            lean_theorem: _,
+            canonical_ssa_source: _,
+            text_bytes: a_text_bytes,
+            text_hex: a_text_hex,
+            text_blake3: a_text_blake3,
+            arity: a_arity,
+            static_stack_bytes: a_stack,
+            memory_effect: a_mem,
+            precond_summary: _,
+            isa_required: a_isa,
+            independent_kernel_verified: a_ind,
+            trust_model: a_trust,
+        } = a;
+        let CalleeRecord {
+            origin: b_origin,
+            canonical_name: _,
+            depth: b_depth,
+            ssa_blake3: b_ssa,
+            raw_text_blake3: b_raw,
+            lean_contract_ident: _,
+            lean_theorem: _,
+            canonical_ssa_source: _,
+            text_bytes: b_text_bytes,
+            text_hex: b_text_hex,
+            text_blake3: b_text_blake3,
+            arity: b_arity,
+            static_stack_bytes: b_stack,
+            memory_effect: b_mem,
+            precond_summary: _,
+            isa_required: b_isa,
+            independent_kernel_verified: b_ind,
+            trust_model: b_trust,
+        } = b;
+        if a_ssa != b_ssa
+            || a_raw != b_raw
+            || a_text_blake3 != b_text_blake3
+            || a_text_bytes != b_text_bytes
+            || a_text_hex != b_text_hex
+            || a_arity != b_arity
+            || a_depth != b_depth
+            || a_stack != b_stack
+            || a_mem != b_mem
+            || a_isa != b_isa
+            || a_ind != b_ind
+            || a_trust != b_trust
         {
             return false;
         }
-        match (&a.origin, &b.origin) {
+        match (a_origin, b_origin) {
             (
                 CalleeOrigin::CertifiedCaller {
                     depth: da,
+                    lean_module: _,
+                    lean_linked_callee_fn: _,
+                    lean_frame_theorem: _,
+                    lean_resource_theorem: _,
+                    olean_dir: _,
+                    olean_blake3: _,
                     parsed_fn: pa,
-                    ..
                 },
                 CalleeOrigin::CertifiedCaller {
                     depth: db,
+                    lean_module: _,
+                    lean_linked_callee_fn: _,
+                    lean_frame_theorem: _,
+                    lean_resource_theorem: _,
+                    olean_dir: _,
+                    olean_blake3: _,
                     parsed_fn: pb,
-                    ..
                 },
-            ) => {
-                da == db
-                    && pa.params.len() == pb.params.len()
-                    && pa
-                        .params
-                        .iter()
-                        .zip(pb.params.iter())
-                        .all(|(x, y)| x.kind == y.kind && x.slot == y.slot)
-                    && pa.entry_pre == pb.entry_pre
-                    && pa.prog == pb.prog
-                    && pa.callees.len() == pb.callees.len()
-                    && pa.callees.iter().zip(pb.callees.iter()).all(|(ca, cb)| {
-                        ca.ssa_blake3 == cb.ssa_blake3
-                            && ca.raw_text_blake3 == cb.raw_text_blake3
-                            && ca.arity == cb.arity
-                            && ca.contract_blake3 == cb.contract_blake3
-                    })
-            }
+            ) => da == db && parsed_fn_semantically_equivalent(pa, pb),
             _ => false,
         }
     }
@@ -2150,8 +2312,20 @@ pub fn compute_canonical_prog_blake3(
             buf.extend_from_slice(&(t.mask_arg_idx as u32).to_le_bytes());
             buf.extend_from_slice(&(t.stride_shift as u32).to_le_bytes());
             buf.extend_from_slice(&t.max_mask.to_le_bytes());
-            buf.extend_from_slice(&t.indir_ptr_off.unwrap_or(u64::MAX).to_le_bytes());
-            buf.extend_from_slice(&t.indir_len_off.unwrap_or(u64::MAX).to_le_bytes());
+            match t.indir_ptr_off {
+                None => buf.push(0u8),
+                Some(off) => {
+                    buf.push(1u8);
+                    buf.extend_from_slice(&off.to_le_bytes());
+                }
+            }
+            match t.indir_len_off {
+                None => buf.push(0u8),
+                Some(off) => {
+                    buf.push(1u8);
+                    buf.extend_from_slice(&off.to_le_bytes());
+                }
+            }
         }
         buf.extend_from_slice(&(entry_pre.arg_bounds.len() as u32).to_le_bytes());
         for &(a, lo, hi) in &entry_pre.arg_bounds {
@@ -2894,6 +3068,21 @@ impl<'a> Parser<'a> {
                 format!("line {line_no}: expected `)` in call `{call_expr}`"),
             )
         })?;
+        if close < open {
+            return Err(CallError::new(
+                "E_CALL_PARSE",
+                format!("line {line_no}: malformed call expression `{call_expr}` (`)` before `(`)"),
+            ));
+        }
+        let trailing = call_expr[close + 1..].trim();
+        if !trailing.is_empty() {
+            return Err(CallError::new(
+                "E_CALL_TRAILING_TOKENS_AFTER_CALL",
+                format!(
+                    "line {line_no}: unexpected trailing tokens `{trailing}` after `)` in call `{call_expr}`"
+                ),
+            ));
+        }
         let target = call_expr[..open].trim();
         let (target_label, hash_selector) = if let Some((lbl, h)) = target.split_once('#') {
             (lbl.trim(), h.trim())
@@ -3333,6 +3522,21 @@ impl<'a> Parser<'a> {
                 format!("line {line_no}: expected `)` in iterate header"),
             )
         })?;
+        if close < open {
+            return Err(CallError::new(
+                "E_CALL_PARSE",
+                format!("line {line_no}: malformed iterate header `{header}` (`)` before `(`)"),
+            ));
+        }
+        let trailing = header[close + 1..].trim();
+        if !trailing.is_empty() {
+            return Err(CallError::new(
+                "E_CALL_TRAILING_TOKENS_AFTER_ITERATE",
+                format!(
+                    "line {line_no}: unexpected trailing tokens `{trailing}` between `)` and `{{` in iterate header `{header}`"
+                ),
+            ));
+        }
         let count_tok = header[..open].trim();
         let inner = header[open + 1..close].trim();
         let (iter_raw, acc_part) = inner.split_once(',').ok_or_else(|| {
@@ -4260,5 +4464,152 @@ fn id_plus_one(%x: i64) -> i64 {
             "existing file MUST remain untouched on no-replace refusal"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r14_tagged_option_u64_none_vs_some_u64_max_distinct_canonical_ssa_hash() {
+        let prog = ScalarCallProg {
+            num_slots: 4,
+            frame_bytes: 0,
+            body: ScalarCallStmt::Nop,
+            ret_slot: 0,
+        };
+        let mut pre_none = EntryExtentPre::default();
+        pre_none.readable_tables.push(TableExtentSpec {
+            base_arg_idx: 0,
+            mask_arg_idx: 1,
+            stride_shift: 4,
+            max_mask: 15,
+            indir_ptr_off: None,
+            indir_len_off: None,
+        });
+        let mut pre_some_max = EntryExtentPre::default();
+        pre_some_max.readable_tables.push(TableExtentSpec {
+            base_arg_idx: 0,
+            mask_arg_idx: 1,
+            stride_shift: 4,
+            max_mask: 15,
+            indir_ptr_off: Some(u64::MAX),
+            indir_len_off: Some(u64::MAX),
+        });
+        let mut pre_mixed = EntryExtentPre::default();
+        pre_mixed.readable_tables.push(TableExtentSpec {
+            base_arg_idx: 0,
+            mask_arg_idx: 1,
+            stride_shift: 4,
+            max_mask: 15,
+            indir_ptr_off: Some(u64::MAX),
+            indir_len_off: None,
+        });
+
+        let h_none = compute_canonical_prog_blake3(2, &prog, &[], &pre_none);
+        let h_some_max = compute_canonical_prog_blake3(2, &prog, &[], &pre_some_max);
+        let h_mixed = compute_canonical_prog_blake3(2, &prog, &[], &pre_mixed);
+        assert_ne!(
+            h_none, h_some_max,
+            "None vs Some(u64::MAX) indirect table offsets MUST produce distinct canonical SSA hashes"
+        );
+        assert_ne!(
+            h_none, h_mixed,
+            "None vs Some(u64::MAX) mixed indirect table offsets MUST produce distinct canonical SSA hashes"
+        );
+        assert_ne!(
+            h_some_max, h_mixed,
+            "Some(u64::MAX)/Some(u64::MAX) vs Some(u64::MAX)/None MUST produce distinct canonical SSA hashes"
+        );
+    }
+
+    #[test]
+    fn r14_records_semantically_equivalent_rejects_differing_contract_max_stack_bytes() {
+        let reg_base = CalleeRegistry::with_builtin_proved_kernels();
+        let fnv_hash = reg_base
+            .resolve_by_name_or_hash("fnv1a_hash_u8")
+            .expect("fnv1a")
+            .ssa_blake3
+            .clone();
+        let src = format!(
+            "fn caller_a(buf.u8 %p, %n: i64) -> i64 {{\n\
+               %h = call @fnv1a_hash_u8#{fnv_hash}(%p, %n)\n\
+               ret %h\n\
+             }}\n"
+        );
+        let parsed_a = parse_nssa_call_fn(&src, &reg_base).expect("parse caller");
+        let mut parsed_b = parsed_a.clone();
+        parsed_b.fn_name = "caller_b".to_string();
+        // Mutate ONLY `contract_max_stack_bytes` on the child call descriptor!
+        parsed_a
+            .callees
+            .first()
+            .expect("callee 0");
+        parsed_b.callees[0].contract_max_stack_bytes = Some(128);
+
+        let dummy_bytes = vec![0x90u8, 0xC3];
+        let mk_rec = |parsed: &ParsedScalarCallFn, lean_mod: &str| CalleeRecord {
+            origin: CalleeOrigin::CertifiedCaller {
+                depth: parsed.depth,
+                lean_module: lean_mod.to_string(),
+                lean_linked_callee_fn: format!("{lean_mod}.linkedCallee"),
+                lean_frame_theorem: format!("{lean_mod}.frame"),
+                lean_resource_theorem: None,
+                olean_dir: None,
+                olean_blake3: Some("0".repeat(64)),
+                parsed_fn: Box::new(parsed.clone()),
+            },
+            canonical_name: parsed.fn_name.clone(),
+            depth: parsed.depth,
+            ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            raw_text_blake3: blake3::hash(&dummy_bytes).to_hex().to_string(),
+            lean_contract_ident: format!("{lean_mod}.contract"),
+            lean_theorem: format!("{lean_mod}.sound"),
+            canonical_ssa_source: src.clone(),
+            text_bytes: dummy_bytes.clone(),
+            text_hex: "90c3".to_string(),
+            text_blake3: blake3_domain("noble-pcc-text/v1", &dummy_bytes),
+            arity: parsed.params.len(),
+            static_stack_bytes: 32,
+            memory_effect: CalleeMemoryEffect::ReadOnly,
+            precond_summary: "EntryExtentPre(depth=2)".to_string(),
+            isa_required: IsaRequirement::BaselineX86_64,
+            independent_kernel_verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+        };
+
+        let mut reg = CalleeRegistry::with_builtin_proved_kernels();
+        reg.register_record(mk_rec(&parsed_a, "NoblePccLinked_aaaa111111111111"))
+            .expect("insert first record");
+        let err = reg
+            .register_record(mk_rec(&parsed_b, "NoblePccLinked_bbbb222222222222"))
+            .expect_err("differing child contract_max_stack_bytes MUST NOT deduplicate as equivalent");
+        assert_eq!(err.code, "E_CALL_CALLEE_HASH_MISMATCH");
+    }
+
+    #[test]
+    fn r14_rejects_trailing_tokens_after_call_and_iterate() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let fnv_hash = reg
+            .resolve_by_name_or_hash("fnv1a_hash_u8")
+            .expect("fnv1a")
+            .ssa_blake3
+            .clone();
+
+        let bad_call_src = format!(
+            "fn bad_call(buf.u8 %p, %n: i64) -> i64 {{\n\
+               %h = call @fnv1a_hash_u8#{fnv_hash}(%p, %n) trailing_garbage\n\
+               ret %h\n\
+             }}\n"
+        );
+        let err_call = parse_nssa_call_fn(&bad_call_src, &reg)
+            .expect_err("trailing tokens after `)` in call MUST be rejected");
+        assert_eq!(err_call.code, "E_CALL_TRAILING_TOKENS_AFTER_CALL");
+
+        let bad_iter_src = "fn bad_iter(%n: i64) -> i64 {\n\
+              %s = iterate %n (%i, %acc = 0) trailing_garbage {\n\
+                %acc = add %acc, %i\n\
+              }\n\
+              ret %s\n\
+            }\n";
+        let err_iter = parse_nssa_call_fn(bad_iter_src, &reg)
+            .expect_err("trailing tokens between `)` and `{` in iterate header MUST be rejected");
+        assert_eq!(err_iter.code, "E_CALL_TRAILING_TOKENS_AFTER_ITERATE");
     }
 }

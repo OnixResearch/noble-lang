@@ -52,7 +52,7 @@ use noble_ssa::nssa_call_ir::{
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
 use crate::pcc_elf::{
-    apply_scrubbed_lean_env_with_paths, extract_elf_symbol_text_with_max_bytes,
+    apply_scrubbed_lean_env_with_paths, extract_elf_dynamic_symbol_text_loader_view_only,
     resolve_and_verify_independent_kernel_tools, resolve_and_verify_lean_toolchain,
     resolve_private_olean_cache_root, validate_carrier_fn_name, LeanTrustOptions,
     DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, MAX_PCC_LINKED_TEXT_BYTES,
@@ -4523,7 +4523,7 @@ pub fn run_verify_linked_pcc_with_profile(
         )
     })?;
     let sym_to_extract = args.elf_symbol.as_deref().unwrap_or(&parsed.fn_name);
-    let extracted = match extract_elf_symbol_text_with_max_bytes(
+    let extracted = match extract_elf_dynamic_symbol_text_loader_view_only(
         &elf_bytes,
         sym_to_extract,
         MAX_PCC_LINKED_TEXT_BYTES,
@@ -7146,6 +7146,62 @@ fn callee_b(buf.u8 %buf, %n: i64) -> i64 {
             .is_none()
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r14_verify_linked_pcc_rejects_et_rel_for_loader_view() {
+        let dir = std::env::temp_dir().join(format!(
+            "noble_r14_linked_et_rel_{}_{}",
+            std::process::id(),
+            LINKED_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let ssa_src = "fn et_rel_caller(%x: i64) -> i64 {\n  ret %x\n}\n";
+        let ssa_path = dir.join("caller.nssa");
+        fs::write(&ssa_path, ssa_src).expect("write ssa");
+
+        let et_rel_bytes = crate::pcc_elf::build_synthetic_elf64_obj_for_test(
+            "et_rel_caller",
+            &[0x48, 0x89, 0xF8, 0xC3],
+        );
+        let elf_path = dir.join("reloc.o");
+        fs::write(&elf_path, &et_rel_bytes).expect("write ET_REL");
+
+        let witness = LinkedCallWitness {
+            schema: LINKED_CALL_WITNESS_SCHEMA.to_string(),
+            fn_name: "et_rel_caller".to_string(),
+            caller_len: 4,
+            linked_text_len: 4,
+            frame_bytes: 0,
+            static_stack_bound_bytes: 0,
+            callees: vec![],
+        };
+        let witness_path = dir.join("witness.json");
+        fs::write(&witness_path, serde_json::to_vec(&witness).unwrap()).expect("write witness");
+
+        let args = VerifyLinkedPccArgs {
+            ssa_path,
+            elf_path,
+            witness_path,
+            elf_symbol: Some("et_rel_caller".to_string()),
+            proof_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../verification/gpu-lower/proofs"),
+            lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            olean_dir: None,
+            callee_store: None,
+            expected_callee_store_blake3: None,
+            require_pinned_store: false,
+            allow_unpinned_callee_store: false,
+            register_store: None,
+            expected_dest_store_blake3: None,
+            independent_kernel: false,
+            timeout_ms: 10_000,
+            trust: LeanTrustOptions::default(),
+        };
+        let err = run_verify_linked_pcc(&args)
+            .expect_err("verify-linked-pcc MUST reject ET_REL for loader-view extraction");
+        assert_eq!(err.code, "E_PCC_ELF_ET_REL_FORBIDDEN_FOR_LOADER_VIEW");
         let _ = fs::remove_dir_all(&dir);
     }
 }
