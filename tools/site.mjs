@@ -90,19 +90,35 @@ export function repositoryFile(subtreeDir, file) {
   return absolute;
 }
 
+function resolveRealWithExistingAncestor(targetPath) {
+  let cursor = path.resolve(targetPath);
+  const missingTail = [];
+  while (!existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    missingTail.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  const realBase = existsSync(cursor) ? realpathSync(cursor) : cursor;
+  return missingTail.length > 0 ? path.join(realBase, ...missingTail) : realBase;
+}
+
 export function assertSafeOutDir(resolvedRoot, resolvedOut) {
   const rootReal = realpathSync(resolvedRoot);
-  const normalizedOut = path.resolve(resolvedOut);
-  const parsed = path.parse(normalizedOut);
-  if (normalizedOut === parsed.root) {
-    throw new Error(`refusing to remove filesystem root as outDir: ${normalizedOut}`);
+  const realOut = resolveRealWithExistingAncestor(resolvedOut);
+  const parsed = path.parse(realOut);
+  if (realOut === parsed.root) {
+    throw new Error(`refusing to remove filesystem root as outDir: ${realOut}`);
   }
   const homeDir = os.homedir();
-  if (homeDir && normalizedOut === path.resolve(homeDir)) {
-    throw new Error(`refusing to remove home directory as outDir: ${normalizedOut}`);
+  if (homeDir) {
+    const homeReal = existsSync(homeDir) ? realpathSync(homeDir) : path.resolve(homeDir);
+    if (realOut === homeReal) {
+      throw new Error(`refusing to remove home directory as outDir: ${realOut}`);
+    }
   }
-  if (normalizedOut === rootReal || rootReal.startsWith(normalizedOut + path.sep)) {
-    throw new Error(`refusing to remove repository root or ancestor as outDir: ${normalizedOut}`);
+  if (realOut === rootReal || rootReal.startsWith(realOut + path.sep)) {
+    throw new Error(`refusing to remove repository root or ancestor as outDir: ${realOut}`);
   }
 }
 

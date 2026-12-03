@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,6 +35,18 @@ describe('noble-lang.org WASM Studio static site build', () => {
     expect(() => assertSafeOutDir(ROOT, '/')).toThrow();
     expect(() => assertSafeOutDir(ROOT, ROOT)).toThrow();
     expect(() => assertSafeOutDir(ROOT, path.dirname(ROOT))).toThrow();
+    // Symlink intermediate directory pointing at protected repository root must also fail closed
+    const symTmp = mkdtempSync(path.join(os.tmpdir(), 'noble-site-sym-'));
+    try {
+      const linkToRoot = path.join(symTmp, 'alias-root');
+      symlinkSync(ROOT, linkToRoot);
+      expect(() => assertSafeOutDir(ROOT, linkToRoot)).toThrow();
+      const linkToParent = path.join(symTmp, 'alias-parent');
+      symlinkSync(path.dirname(ROOT), linkToParent);
+      expect(() => assertSafeOutDir(ROOT, linkToParent)).toThrow();
+    } finally {
+      rmSync(symTmp, { recursive: true, force: true });
+    }
   });
 
   test('buildSite emits complete static WASM Studio tree with resolved ES module graph over HTTP', async () => {

@@ -3,7 +3,9 @@
 // Calls certified mutable Layer-1 StoreWorld callee `kv_slot_commit` TWICE via `call_sw`,
 // threading the linear World token and writable 64-byte slot extent through both calls:
 //   - Input `%slot`: `@pre writable_const 0 64` (mutated in-place by `kv_slot_commit`)
-//   - Input `%wire`: `@pre readable_const 1 16`:
+//   - Input `%wire`: `@pre readable_const 1 16` (read-permission only — NOT required disjoint from
+//     `%slot`; `memFramePreserved` guarantees all memory outside `[%slot, %slot + 64)` is unchanged,
+//     so callers requiring `%wire` to remain unmodified must pass disjoint buffers):
 //       [0..8)  u64 BE : initial value
 //       [8..16) u64 BE : per-step delta
 //

@@ -1,17 +1,17 @@
 {
   "schema": "noble-multi-target-live-dashboard-receipt/v1",
-  "timestamp_utc": "2026-12-02T19:29:10.321Z",
+  "timestamp_utc": "2026-12-03T03:47:00.655Z",
   "status": "PASS",
   "all_passed": true,
   "total_checks": 6,
   "passed_checks": 6,
-  "total_wall_ms": 142.56,
+  "total_wall_ms": 170.47,
   "zero_external_deps": true,
   "zero_cdn_urls": true,
   "files": {
     "index.html": {
       "bytes": 56331,
-      "blake3": "e71660056b16db69bba1c77b7fc39fa86575143e5133fa94286abded0504c071"
+      "blake3": "80427445056bddee396c8f62ceaae16667cbe94569e6e63fb17598017d7641f5"
     },
     "dashboard.mjs": {
       "bytes": 48131,
@@ -42,8 +42,8 @@
   "newly_landed_milestone_receipts": {
     "nssa16": {
       "path": "verification/gpu-lower/receipts/nssa16-contract-swap-receipt.json",
-      "bytes": 10835,
-      "blake3": "035e10abf5631e2a22e848fb360ec461d31f8efaa50104c4b9ad544ddc3f8e12"
+      "bytes": 10985,
+      "blake3": "a6336792e9eb2da609d46171783b9a080eda80634cab4ca9e4bfb40efb48fb53"
     },
     "nssa3a": {
       "path": "verification/gpu-lower/receipts/nssa3a-virtio-dma-receipt.json",
@@ -80,98 +80,98 @@
     "total_artifacts": 8,
     "passed_artifacts": 8,
     "total_wasm_bytes": 22578,
-    "total_suite_ms": 77.51,
+    "total_suite_ms": 97.83,
     "kernels": [
       {
         "id": "resp_index_lf",
         "export_name": "resp_index_lf",
         "wasm_bytes": 177,
-        "compile_ms": 0.742,
+        "compile_ms": 0.826,
         "canonical_blake3": "e89113f638ecb9064e9cf52cdb00f8650976ae0d30ef8356300950d875b597e8",
         "wasm_blake3": "5e971d0611506bb6422aa9002726b14fd813cb695257a29e0ff1eec8ddcf47b5",
         "check_passed": true,
         "check_summary": "7 LF offsets",
         "iterations": 10000,
-        "ops_per_sec": 11571570,
-        "per_call_us": 0.0864,
-        "throughput": "342.1 MB/s"
+        "ops_per_sec": 9753652,
+        "per_call_us": 0.1025,
+        "throughput": "288.4 MB/s"
       },
       {
         "id": "bytes_eq",
         "export_name": "bytes_eq",
         "wasm_bytes": 145,
-        "compile_ms": 0.097,
+        "compile_ms": 0.192,
         "canonical_blake3": "a553caf23cbf30378cee94ca5785dfd4d15a6c14ce9490e29dc9810e79a390b0",
         "wasm_blake3": "6b717eb6a8f6502af7abcce31358ab10a9b5255c2593a8d43f4c7a413491b9ab",
         "check_passed": true,
         "check_summary": "1 (28B MATCH)",
         "iterations": 10000,
-        "ops_per_sec": 15883403,
-        "per_call_us": 0.063,
-        "throughput": "848.3 MB/s"
+        "ops_per_sec": 14364266,
+        "per_call_us": 0.0696,
+        "throughput": "767.1 MB/s"
       },
       {
         "id": "rfc1071_cksum_u8",
         "export_name": "rfc1071_cksum_u8",
         "wasm_bytes": 245,
-        "compile_ms": 0.194,
+        "compile_ms": 0.182,
         "canonical_blake3": "9621c8d4d37514c446b37ab68e60e9f1191885e3dc0c8f8315b26da28adf5cd6",
         "wasm_blake3": "01db0305fd80faa298fc4f0492d9ba8e71ae264cd707f51097c732a92e4daf38",
         "check_passed": true,
         "check_summary": "0x220d",
         "iterations": 10000,
-        "ops_per_sec": 19340602,
-        "per_call_us": 0.0517,
-        "throughput": "147.6 MB/s"
+        "ops_per_sec": 17170654,
+        "per_call_us": 0.0582,
+        "throughput": "131.0 MB/s"
       },
       {
         "id": "fnv1a_hash_u8",
         "export_name": "fnv1a_hash_u8",
         "wasm_bytes": 143,
-        "compile_ms": 0.112,
+        "compile_ms": 0.114,
         "canonical_blake3": "bb6dd69cb84ce1309110a149030f6165d2685d6445c149e5b64327b0127d272f",
         "wasm_blake3": "98e4105336d23b5b12fb0042f0757f3111ad5917874f23f77cc00abc5c82ad43",
         "check_passed": true,
         "check_summary": "0x6483bf846f…",
         "iterations": 10000,
-        "ops_per_sec": 18695398,
-        "per_call_us": 0.0535,
-        "throughput": "267.4 MB/s"
+        "ops_per_sec": 14565709,
+        "per_call_us": 0.0687,
+        "throughput": "208.4 MB/s"
       },
       {
         "id": "k1_resp_ctrl_scan",
         "export_name": "resp_wire_ctrl_scan",
         "wasm_bytes": 237,
-        "compile_ms": 0.125,
+        "compile_ms": 0.161,
         "canonical_blake3": "ceacf012b85d9f27d66bfe92fb907a631f7f8751521c8064b26f429a135f38e3",
         "wasm_blake3": "f40a7ce65aa56e060fa03744ccec7b3420c0e401318b02d341e930ef6d705f37",
         "check_passed": true,
         "check_summary": "18 ctrl bytes",
         "iterations": 10000,
-        "ops_per_sec": 9115662,
-        "per_call_us": 0.1097,
-        "throughput": "269.5 MB/s"
+        "ops_per_sec": 8466978,
+        "per_call_us": 0.1181,
+        "throughput": "250.3 MB/s"
       }
     ],
     "pure_unikernel": {
       "wasm_bytes": 13820,
       "c_lines": 0,
-      "compile_ms": 5.79,
+      "compile_ms": 6.77,
       "source_blake3": "2759a94aa410c14a2114e6f1a242b550069f0b75662cd2fdf9ee80685066b6c7",
       "wasm_blake3": "cc88aa301b3d9bd23a9b335e309279f747ae227f7a207efbcb94a9f0e6a5d8f8",
       "arp_mac": "52:54:00:4e:4f:42",
       "arp_ip": "10.0.2.15",
-      "icmp_rtt_us": 19.53,
+      "icmp_rtt_us": 19.18,
       "tcp_kv_ok": true,
       "fin_ack_verified": true,
       "tcp_ping_iters": 1500,
-      "tcp_ping_req_per_sec": 561868,
-      "tcp_ping_us_per_req": 1.78
+      "tcp_ping_req_per_sec": 504779,
+      "tcp_ping_us_per_req": 1.98
     },
     "rwkv_tiny": {
       "wasm_bytes": 2697,
       "c_lines": 0,
-      "compile_ms": 1.105,
+      "compile_ms": 1.322,
       "source_blake3": "414ded7fd55fbac1944b1fd5027a2f3d74cb74d296e3f7da6d4b2d3fcae8b021",
       "wasm_blake3": "9a9c83ffc1a8e73d4902a43e05e841fda35385d8477fd790abb90bc7404a6e4a",
       "dim": 32,
@@ -181,19 +181,19 @@
       "sample_completion": "noble ssa compiles to verified bare metal.",
       "sample_exact_match": true,
       "bench_steps": 1500,
-      "tokens_per_sec": 243002,
-      "us_per_token": 4.12
+      "tokens_per_sec": 206063,
+      "us_per_token": 4.85
     },
     "noble_snake": {
       "wasm_bytes": 5114,
       "c_lines": 0,
-      "compile_ms": 4.331,
+      "compile_ms": 5.338,
       "source_blake3": "8c4dfbfdd6cb43241e9a1c531999ba86b93c102244c63c213fa464ba39a40d14",
       "wasm_blake3": "de3ae9b088e6408617e3184fae3cbb12f60e738d7cc009e4c93f5d3bb85b786c",
       "framebuffer": "64x64 RGBA (4096 opaque px)",
       "bench_frames": 1000,
-      "theoretical_fps": 62627,
-      "us_per_frame": 15.97
+      "theoretical_fps": 49944,
+      "us_per_frame": 20.02
     }
   },
   "http_endpoints": [
@@ -317,7 +317,7 @@
         "T2_PORTABLE_BYTECODE",
         "4-LAYER CA IDENTITY"
       ],
-      "nssa16_speedup_64kb": 71.21,
+      "nssa16_speedup_64kb": 80.12,
       "nssa3a_million_cycles_per_sec": 91.951,
       "hw55_set_pipe64_ops_per_sec": 950577,
       "noble_core_bun_checks": 3500,
@@ -332,12 +332,12 @@
       "total_artifacts": 8,
       "passed_artifacts": 8,
       "total_wasm_bytes": 22578,
-      "total_suite_ms": 77.51,
+      "total_suite_ms": 97.83,
       "kernels_passed": 5,
-      "pure_unikernel_tcp_ping_req_s": 561868,
-      "rwkv_tok_s": 243002,
-      "snake_fps": 62627,
-      "snake_us_per_frame": 15.97
+      "pure_unikernel_tcp_ping_req_s": 504779,
+      "rwkv_tok_s": 206063,
+      "snake_fps": 49944,
+      "snake_us_per_frame": 20.02
     },
     {
       "name": "offline_svg_charts_generation",
