@@ -4,19 +4,25 @@
  * `NSSA-EBPF-1`: Verified `T2_PORTABLE_BYTECODE` Linux XDP eBPF Target
  *
  * Pipeline:
- *   1. Compiles both canonical `.nssa` XDP kernels to real `EM_BPF` ELF64 `.o` objects.
+ *   1. Compiles both canonical `.nssa` XDP kernels to real `EM_BPF` ELF64 `.o` objects
+ *      (receiving ONLY unverified `candidate_identity` from `ebpf-lower.mjs`).
  *   2. Independently validates both `.o` files with LLVM 21.1.8 `llvm-readelf -h -S`
- *      and `llvm-objdump --triple=bpfel -d` (0 `<unknown>`, exact instruction count).
- *   3. Compiles `verification/gpu-lower/proofs/EbpfXdpSem.lean` into a private `/tmp/` dir
- *      (0 `.olean`s in `proofs/`), audits `#print axioms`, exports via `leanexport`, and
- *      checks under `nanoda_bin` (strict `ulimit -s 8192`, 8 MiB stack) +
- *      `leanchecker-paranoid --fresh`.
- *   4. Extracts exact Lean-proved bytecode from the compiled `EbpfXdpSem` module and asserts
- *      byte-for-byte equality against the bytes extracted from each `.o` ELF64 `xdp` section.
+ *      and `llvm-objdump --triple=bpfel -d` (0 `<unknown>`, exact instruction count)
+ *      under a scrubbed environment.
+ *   3. Reads `verification/gpu-lower/proofs/EbpfXdpSem.lean` into memory ONCE, hashes
+ *      that exact buffer, materializes it into a private `0o500`/`0o400` `src_snapshot/`
+ *      directory inside an exclusively created private temp dir (`mkdtempSync`), compiles
+ *      Lean 4.35 (0 `.olean`s in `proofs/`), audits `#print axioms`, exports via
+ *      `leanexport`, and checks under `nanoda_bin` (strict `ulimit -s 8192`, 8 MiB stack) +
+ *      `leanchecker-paranoid --fresh --verbose` (verifying explicit completion sentinel)
+ *      with scrubbed environments.
+ *   4. Extracts exact Lean-proved bytecode from the compiled `EbpfXdpSem` module, asserts
+ *      byte-for-byte equality against the bytes extracted from each `.o` ELF64 `xdp`
+ *      section, and ONLY THEN mints the verified `T2_PORTABLE_BYTECODE` `impl_cert`
+ *      exclusively inside this consumer verifier.
  *   5. Runs 12,000 live differential packet fuzz cases (6,000 per kernel) executing the exact
  *      extracted ELF64 `xdp` bytecode against the reference Noble spec (0 mismatches, 0 OOB).
- *   6. Runs 4 fail-closed negative controls (tampered ELF opcode, missing bounds guard,
- *      oversized >512 B stack access, and missing T2 residual assumptions).
+ *   6. Runs 9 fail-closed negative & parser-hardening controls.
  *   7. Writes `verification/gpu-lower/receipts/ebpf-xdp-t2-receipt.json`.
  */
 
@@ -27,6 +33,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { blake3Hex, buildImplCert } from '../noble-spec-dossier/dossier.mjs';
 import {
+  MAX_STACK_BYTES,
   XDP_VERDICTS,
   VERDICT_NAMES,
   compileNssaXdpSource,
@@ -36,7 +43,9 @@ import {
   validateEbpfXdp,
   wfXdpProg,
   checkStackBound512,
+  compileXdpBodyToEbpf,
   compileXdpProgToEbpf,
+  encodeEbpfInstr,
   encodeEbpfProgram,
   buildEbpfElf64,
 } from './ebpf-lower.mjs';
@@ -231,11 +240,13 @@ function main() {
   const gitCommit = gitCommitRes.stdout.trim();
   const gitDirty = gitStatusRes.stdout.trim().length > 0;
 
-  const tmpDir = `/tmp/noble-ebpf-verify-${process.pid}`;
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-  fs.mkdirSync(tmpDir, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'noble-ebpf-verify-'));
+  fs.chmodSync(tmpDir, 0o700);
+  let srcSnapshotDir = null;
 
   try {
+    const llvmEnv = { PATH: PINNED_LLVM_BIN };
+
     /* ---------------------------------------------------------------------
      * 1. Compile both `.nssa` XDP kernels to real `EM_BPF` ELF64 `.o` files
      * --------------------------------------------------------------------- */
@@ -268,6 +279,14 @@ function main() {
       const elfOutPath = path.join(tmpDir, `${ks.key}.o`);
       const compiled = compileNssaXdpSource(nssaSource, { outElfPath: elfOutPath });
       assert(compiled.funcName === ks.key, `Expected funcName ${ks.key}, got ${compiled.funcName}`);
+      assert(
+        compiled.candidate_identity &&
+          compiled.candidate_identity.verified === false &&
+          compiled.candidate_identity.trust_role === 'untrusted_compiler_candidate' &&
+          compiled.candidate_identity.impl_cert === undefined &&
+          compiled.impl_cert === undefined,
+        `Untrusted compiler must emit unverified candidate_identity only for ${ks.key}`
+      );
 
       // Independent ELF64 section extraction
       const elfOnDisk = fs.readFileSync(elfOutPath);
@@ -283,14 +302,18 @@ function main() {
       /* -------------------------------------------------------------------
        * 2. Independent LLVM 21.1.8 `llvm-readelf -h -S` & `llvm-objdump`
        * ------------------------------------------------------------------- */
-      const readelfRes = runCmd(path.join(PINNED_LLVM_BIN, 'llvm-readelf'), ['-h', '-S', elfOutPath]);
+      const readelfRes = runCmd(path.join(PINNED_LLVM_BIN, 'llvm-readelf'), ['-h', '-S', elfOutPath], {
+        env: llvmEnv,
+      });
       assert(readelfRes.status === 0, `llvm-readelf failed for ${ks.key}:\n${readelfRes.stderr}`);
       assert(/Machine:\s+EM_BPF/.test(readelfRes.stdout), `llvm-readelf missing EM_BPF for ${ks.key}`);
       assert(/Type:\s+REL/.test(readelfRes.stdout), `llvm-readelf missing ET_REL for ${ks.key}`);
       assert(/\bxdp\s+PROGBITS\b.*\bAX\b/.test(readelfRes.stdout), `llvm-readelf missing AX xdp section for ${ks.key}`);
       assert(/\blicense\s+PROGBITS\b.*\bA\b/.test(readelfRes.stdout), `llvm-readelf missing A license section for ${ks.key}`);
 
-      const objdumpRes = runCmd(path.join(PINNED_LLVM_BIN, 'llvm-objdump'), ['--triple=bpfel', '-d', elfOutPath]);
+      const objdumpRes = runCmd(path.join(PINNED_LLVM_BIN, 'llvm-objdump'), ['--triple=bpfel', '-d', elfOutPath], {
+        env: llvmEnv,
+      });
       assert(objdumpRes.status === 0, `llvm-objdump failed for ${ks.key}:\n${objdumpRes.stderr}`);
       assert(!objdumpRes.stdout.includes('<unknown>'), `llvm-objdump emitted <unknown> for ${ks.key}:\n${objdumpRes.stdout}`);
       assert(
@@ -326,22 +349,32 @@ function main() {
     }
 
     /* ---------------------------------------------------------------------
-     * 3. Pure Lean 4.35 + `#print axioms` + `leanexport` + `nanoda_bin` 8 MiB
-     *    + `leanchecker-paranoid --fresh` + Exact Lean↔ELF Byte Equality
+     * 3. Pure Lean 4.35 (Single-Read Private Snapshot) + `#print axioms`
+     *    + `leanexport` + `nanoda_bin` 8 MiB + `leanchecker-paranoid --fresh --verbose`
+     *    + Exact Lean↔ELF Byte Equality + Consumer-Only `impl_cert` Minting
      * --------------------------------------------------------------------- */
-    const leanSource = fs.readFileSync(LEAN_PROOF_PATH, 'utf8');
+    const leanSourceBuf = fs.readFileSync(LEAN_PROOF_PATH);
+    const leanSourceBlake3 = blake3Hex(leanSourceBuf);
+
+    srcSnapshotDir = path.join(tmpDir, 'src_snapshot');
+    fs.mkdirSync(srcSnapshotDir, { mode: 0o700 });
+    const leanSnapshotPath = path.join(srcSnapshotDir, 'EbpfXdpSem.lean');
+    fs.writeFileSync(leanSnapshotPath, leanSourceBuf, { flag: 'wx', mode: 0o400 });
+    fs.chmodSync(srcSnapshotDir, 0o500);
+
     const oleanDir = path.join(tmpDir, 'oleans');
-    fs.mkdirSync(oleanDir, { recursive: true });
+    fs.mkdirSync(oleanDir, { mode: 0o700 });
     const leanEnv = {
-      ...process.env,
-      PATH: `${PINNED_LEAN_BIN}:${process.env.PATH || ''}`,
+      PATH: PINNED_LEAN_BIN,
       LEAN_PATH: oleanDir,
     };
 
     const oleanPath = path.join(oleanDir, 'EbpfXdpSem.olean');
-    const compileRes = runCmd(path.join(PINNED_LEAN_BIN, 'lean'), ['-o', oleanPath, LEAN_PROOF_PATH], {
-      env: leanEnv,
-    });
+    const compileRes = runCmd(
+      path.join(PINNED_LEAN_BIN, 'lean'),
+      ['-R', srcSnapshotDir, '-o', oleanPath, leanSnapshotPath],
+      { env: leanEnv, cwd: tmpDir }
+    );
     assert(compileRes.status === 0, `Lean compile failed:\n${compileRes.stdout}\n${compileRes.stderr}`);
 
     // Extract exact proved bytecode directly from Lean 4.35 and audit `#print axioms`
@@ -452,7 +485,7 @@ function main() {
       )
     );
     const nanodaRes = runCmd(
-      'bash',
+      '/bin/sh',
       ['-c', `ulimit -s 8192 && "${path.join(PINNED_LEAN_BIN, 'nanoda_bin')}" "${nanodaCfgPath}"`],
       { env: leanEnv }
     );
@@ -461,25 +494,65 @@ function main() {
     assert(declMatch, `nanoda_bin missing checked sentinel:\n${nanodaRes.stdout}`);
     const nanodaDeclarations = Number.parseInt(declMatch[1], 10);
 
-    // leanchecker-paranoid --fresh
+    // leanchecker-paranoid --fresh --verbose (check explicit completion sentinel, not exit code alone!)
     const paranoidRes = runCmd(
       path.join(PINNED_LEAN_BIN, 'leanchecker-paranoid'),
-      ['--fresh', 'EbpfXdpSem'],
+      ['--fresh', '--verbose', 'EbpfXdpSem'],
       { env: leanEnv }
     );
     assert(
       paranoidRes.status === 0,
-      `leanchecker-paranoid --fresh failed:\n${paranoidRes.stdout}\n${paranoidRes.stderr}`
+      `leanchecker-paranoid --fresh --verbose failed:\n${paranoidRes.stdout}\n${paranoidRes.stderr}`
     );
+    const paranoidExpectedSentinel = 'replaying EbpfXdpSem with --fresh';
+    assert(
+      paranoidRes.stdout.includes(paranoidExpectedSentinel),
+      `leanchecker-paranoid missing expected sentinel "${paranoidExpectedSentinel}":\n${paranoidRes.stdout}`
+    );
+    const paranoidCombinedLower = `${paranoidRes.stdout}\n${paranoidRes.stderr}`.toLowerCase();
+    for (const forbidden of ['error:', 'unknown module', 'unknown constant', 'unknown declaration', 'panic']) {
+      assert(
+        !paranoidCombinedLower.includes(forbidden),
+        `leanchecker-paranoid output contained unexpected diagnostic "${forbidden}":\n${paranoidRes.stdout}\n${paranoidRes.stderr}`
+      );
+    }
 
     // Confirm 0 .olean files in verification/gpu-lower/proofs/
     const proofOleands = fs.readdirSync(PROOFS_DIR).filter((f) => f.endsWith('.olean'));
     assert(proofOleands.length === 0, `Found stray .olean files in proofs/: ${proofOleands.join(', ')}`);
 
+    // Mint verified T2_PORTABLE_BYTECODE `impl_cert` EXCLUSIVELY in this consumer verifier
+    // AFTER Lean snapshot compilation, nanoda_bin 8 MiB, leanchecker-paranoid --fresh --verbose,
+    // LLVM 21 readelf+objdump, and exact ELF<->Lean byte-for-byte equality all succeeded.
+    for (const ks of kernelSpecs) {
+      const k = compiledKernels[ks.key];
+      assert(k.lean_elf_byte_for_byte_equal === true, `Missing Lean<->ELF byte equality for ${ks.key}`);
+      const extractedBlake3 = blake3Hex(k.extractedXdpBytes);
+      assert(
+        extractedBlake3 === k.compiled.candidate_identity.artifact_blake3,
+        `Extracted ELF xdp section BLAKE3 mismatch for ${ks.key}`
+      );
+      const certRes = buildImplCert({
+        abi_id: k.compiled.candidate_identity.abi_id,
+        artifact_blake3: extractedBlake3,
+        core_sem_id: 'noble-ssa-xdp-sem/v1',
+        target_sem_id: 'EbpfXdpSem/bpfel-v1',
+        checker_id: 'lean-4.35.0+nanoda_bin-8MB+leanchecker-paranoid',
+        verification_tier: 'T2_PORTABLE_BYTECODE',
+        residual_assumptions: ['linux_ebpf_verifier_and_jit_outside_lean_tcb'],
+        isa_required: ['bpfel', 'ebpf-v3'],
+        target: 'ebpf-xdp-bpfel',
+        sparse_grades: { max_steps: k.compiled.fuelBound, max_stack_bytes: MAX_STACK_BYTES },
+      });
+      assert(certRes.ok, `Consumer buildImplCert failed for ${ks.key}: ${JSON.stringify(certRes.diagnostic)}`);
+      k.impl_cert = certRes.impl_cert;
+      k.impl_cert_blake3 = certRes.impl_cert_blake3;
+    }
+
     console.log(
       `[PASS] Pure Lean 4.35 (${compileRes.elapsed_ms} ms) + nanoda_bin 8 MiB ` +
         `(${nanodaDeclarations} decls, ${nanodaRes.elapsed_ms} ms) + ` +
-        `leanchecker-paranoid --fresh (${paranoidRes.elapsed_ms} ms), 0 .olean in proofs/`
+        `leanchecker-paranoid --fresh --verbose (${paranoidRes.elapsed_ms} ms), 0 .olean in proofs/`
     );
 
     /* ---------------------------------------------------------------------
@@ -562,7 +635,9 @@ function main() {
       );
       const valRes = validateEbpfXdp(k.compiled.prog, tamperedBytes);
       const vmRes = execEbpfBytes(tamperedBytes, new Uint8Array(64), 64);
-      const objRes = runCmd(path.join(PINNED_LLVM_BIN, 'llvm-objdump'), ['--triple=bpfel', '-d', tamperedElfPath]);
+      const objRes = runCmd(path.join(PINNED_LLVM_BIN, 'llvm-objdump'), ['--triple=bpfel', '-d', tamperedElfPath], {
+        env: llvmEnv,
+      });
       assert(!valRes.ok && valRes.reason === 'decode_ebpf_failed', 'Tampered opcode must fail validateEbpfXdp');
       assert(!vmRes.ok && vmRes.fault === 'decode_error', 'Tampered opcode must fail eBPF VM decode');
       assert(objRes.stdout.includes('<unknown>'), 'llvm-objdump must flag tampered opcode 0xff as <unknown>');
@@ -634,8 +709,8 @@ function main() {
     {
       const k = compiledKernels.xdp_ipv4_udp_port_filter;
       const dishonestCert = buildImplCert({
-        abi_id: k.compiled.identity.abi_id,
-        artifact_blake3: k.compiled.identity.bytecode_blake3,
+        abi_id: k.compiled.candidate_identity.abi_id,
+        artifact_blake3: k.compiled.candidate_identity.artifact_blake3,
         core_sem_id: 'noble-ssa-xdp-sem/v1',
         target_sem_id: 'EbpfXdpSem/bpfel-v1',
         checker_id: 'lean-4.35.0+nanoda_bin-8MB+leanchecker-paranoid',
@@ -654,6 +729,242 @@ function main() {
       });
     }
 
+    // NC-5: Trailing unreachable statement after `ret` rejected in top-level, then, and else blocks
+    {
+      const cases = [
+        {
+          label: 'top_level',
+          src: `
+            fn xdp_trailing_top(pkt: xdp_md) -> xdp_verdict {
+              ret xdp_pass
+              ret xdp_drop
+            }
+          `,
+        },
+        {
+          label: 'then_block',
+          src: `
+            fn xdp_trailing_then(pkt: xdp_md) -> xdp_verdict {
+              pkt.guard_len 14, on_short xdp_pass
+              %et = pkt.load_be.u16 12
+              if %et == 0x0800 {
+                ret xdp_drop
+                ret xdp_pass
+              }
+              ret xdp_pass
+            }
+          `,
+        },
+        {
+          label: 'else_block',
+          src: `
+            fn xdp_trailing_else(pkt: xdp_md) -> xdp_verdict {
+              pkt.guard_len 14, on_short xdp_pass
+              %et = pkt.load_be.u16 12
+              if %et == 0x0800 {
+                ret xdp_drop
+              } else {
+                ret xdp_pass
+                ret xdp_aborted
+              }
+            }
+          `,
+        },
+        {
+          label: 'after_if_else',
+          src: `
+            fn xdp_trailing_after_if_else(pkt: xdp_md) -> xdp_verdict {
+              pkt.guard_len 14, on_short xdp_pass
+              %et = pkt.load_be.u16 12
+              if %et == 0x0800 {
+                ret xdp_drop
+              } else {
+                ret xdp_pass
+              }
+              ret xdp_aborted
+            }
+          `,
+        },
+      ];
+      for (const c of cases) {
+        let threw = null;
+        try {
+          compileNssaXdpSource(c.src);
+        } catch (err) {
+          threw = err;
+        }
+        assert(
+          threw && threw.message.includes('E_EBPF_UNREACHABLE_AFTER_RET'),
+          `Expected E_EBPF_UNREACHABLE_AFTER_RET for ${c.label}, got: ${threw?.message || 'no error'}`
+        );
+      }
+      negativeControls.push({
+        name: 'unreachable_statement_after_ret_rejected',
+        diagnostic_code: 'E_EBPF_UNREACHABLE_AFTER_RET',
+        scopes_checked: cases.map((c) => c.label),
+        caught: true,
+      });
+    }
+
+    // NC-6: `} else {` (including nested `} else {`) parses cleanly and lowers faithfully
+    {
+      const elseSource = `
+        fn xdp_else_test(pkt: xdp_md) -> xdp_verdict {
+          pkt.guard_len 16, on_short xdp_pass
+          %et = pkt.load_be.u16 12
+          %b14 = pkt.load_be.u8 14
+          if %et == 0x0800 {
+            if %b14 == 0x45 {
+              ret xdp_drop
+            } else {
+              ret xdp_tx
+            }
+          } else {
+            ret xdp_pass
+          }
+        }
+      `;
+      const compiledElse = compileNssaXdpSource(elseSource);
+      const valRes = validateEbpfXdp(compiledElse.prog, compiledElse.bytecode);
+      assert(valRes.ok, `Valid } else { program failed validateEbpfXdp: ${valRes.reason}`);
+      const testPkts = [
+        buildEthernetIpv4UdpPacket({ len: 64, etherType: 0x0800, version: 4, ihl: 5 }), // -> drop (1)
+        buildEthernetIpv4UdpPacket({ len: 64, etherType: 0x0800, version: 4, ihl: 6 }), // -> tx (3)
+        buildEthernetIpv4UdpPacket({ len: 64, etherType: 0x86dd, version: 4, ihl: 5 }), // -> pass (2)
+        new Uint8Array(8),                                                               // -> pass (2)
+      ];
+      const expectedVerdicts = [XDP_VERDICTS.drop, XDP_VERDICTS.tx, XDP_VERDICTS.pass, XDP_VERDICTS.pass];
+      for (let i = 0; i < testPkts.length; i++) {
+        const specV = evalXdpProg(compiledElse.prog, testPkts[i]);
+        const vmRes = execEbpfBytes(compiledElse.bytecode, testPkts[i], compiledElse.fuelBound);
+        assert(vmRes.ok && specV === expectedVerdicts[i] && vmRes.verdict === specV,
+          `else-block execution mismatch on case ${i}: spec=${specV}, vm=${vmRes.verdict}, expected=${expectedVerdicts[i]}`);
+      }
+      negativeControls.push({
+        name: 'else_block_brace_parsing_verified',
+        nested_else_parsed_and_validated: true,
+        differential_cases_passed: testPkts.length,
+        caught: true,
+      });
+    }
+
+    // NC-7: Unused unguarded textual load and pre-guard textual load rejected (`E_EBPF_UNGUARDED_LOAD`)
+    {
+      const loadCases = [
+        {
+          label: 'unused_unguarded_load',
+          src: `
+            fn xdp_unused_load(pkt: xdp_md) -> xdp_verdict {
+              %unused = pkt.load_be.u16 12
+              ret xdp_pass
+            }
+          `,
+        },
+        {
+          label: 'load_before_guard_used_after_guard',
+          src: `
+            fn xdp_pre_guard_load(pkt: xdp_md) -> xdp_verdict {
+              %et = pkt.load_be.u16 12
+              pkt.guard_len 14, on_short xdp_pass
+              if %et == 0x0800 {
+                ret xdp_drop
+              }
+              ret xdp_pass
+            }
+          `,
+        },
+      ];
+      for (const c of loadCases) {
+        let threw = null;
+        try {
+          compileNssaXdpSource(c.src);
+        } catch (err) {
+          threw = err;
+        }
+        assert(
+          threw && threw.message.includes('E_EBPF_UNGUARDED_LOAD'),
+          `Expected E_EBPF_UNGUARDED_LOAD for ${c.label}, got: ${threw?.message || 'no error'}`
+        );
+      }
+      negativeControls.push({
+        name: 'unused_and_pre_guard_textual_load_rejected',
+        diagnostic_code: 'E_EBPF_UNGUARDED_LOAD',
+        cases_checked: loadCases.map((c) => c.label),
+        caught: true,
+      });
+    }
+
+    // NC-8: Oversized signed 16-bit branch offset rejected BEFORE DataView.setInt16 (`E_EBPF_BRANCH_OFFSET_OVERFLOW`)
+    {
+      for (const badOff of [32768, -32769]) {
+        let threw = null;
+        try {
+          encodeEbpfInstr({ op: 'jmpImm', cmp: 'eq', dst: 5, off: badOff, imm: 0 });
+        } catch (err) {
+          threw = err;
+        }
+        assert(
+          threw && threw.message.includes('E_EBPF_BRANCH_OFFSET_OVERFLOW'),
+          `Expected E_EBPF_BRANCH_OFFSET_OVERFLOW for encodeEbpfInstr off=${badOff}, got: ${threw?.message || 'no error'}`
+        );
+      }
+      // Also test lowering-level overflow via balanced depth-15 branchCmp tree (onFalse = 65534 > 32767 insns)
+      function buildDeepTree(depth) {
+        if (depth === 0) return { tag: 'ret', verdict: 'pass' };
+        const child = buildDeepTree(depth - 1);
+        return {
+          tag: 'branchCmp',
+          expr: { tag: 'loadBe', width: 'u8', off: 0 },
+          cmp: 'eq',
+          imm: depth,
+          onTrue: child,
+          onFalse: child,
+        };
+      }
+      let lowerThrew = null;
+      try {
+        compileXdpBodyToEbpf(buildDeepTree(15));
+      } catch (err) {
+        lowerThrew = err;
+      }
+      assert(
+        lowerThrew && lowerThrew.message.includes('E_EBPF_BRANCH_OFFSET_OVERFLOW'),
+        `Expected E_EBPF_BRANCH_OFFSET_OVERFLOW from compileXdpBodyToEbpf, got: ${lowerThrew?.message || 'no error'}`
+      );
+      negativeControls.push({
+        name: 'oversized_int16_branch_offset_rejected',
+        diagnostic_code: 'E_EBPF_BRANCH_OFFSET_OVERFLOW',
+        encoder_bounds_checked: [32768, -32769],
+        lowering_overflow_caught: true,
+        caught: true,
+      });
+    }
+
+    // NC-9: `compileNssaXdpSource` returns unverified candidate_identity only (NO checker-named impl_cert)
+    {
+      const k = compiledKernels.xdp_ipv4_udp_port_filter;
+      const cand = k.compiled.candidate_identity;
+      assert(cand.verified === false, 'candidate_identity.verified must be false');
+      assert(
+        cand.trust_role === 'untrusted_compiler_candidate',
+        `candidate_identity.trust_role must be untrusted_compiler_candidate, got ${cand.trust_role}`
+      );
+      assert(cand.impl_cert === undefined && k.compiled.impl_cert === undefined, 'Compiler must not emit impl_cert');
+      assert(k.compiled.identity === undefined, 'Compiler must not emit legacy identity object');
+      const candJson = JSON.stringify(cand).toLowerCase();
+      assert(
+        !candJson.includes('nanoda') && !candJson.includes('leanchecker') && !candJson.includes('checker_id'),
+        `candidate_identity must not contain checker claims: ${candJson}`
+      );
+      negativeControls.push({
+        name: 'compiler_emits_unverified_candidate_only',
+        verified: cand.verified,
+        trust_role: cand.trust_role,
+        impl_cert_present_in_compiler_output: false,
+        caught: true,
+      });
+    }
+
     console.log(`[PASS] Fail-closed negative controls: ${negativeControls.length}/${negativeControls.length} caught`);
 
     /* ---------------------------------------------------------------------
@@ -668,6 +979,7 @@ function main() {
       git_dirty: gitDirty,
       status: 'PASS',
       verification_tier: 'T2_PORTABLE_BYTECODE',
+      certificate_ownership: 'consumer_verifier_only',
       residual_assumptions: ['linux_ebpf_verifier_and_jit_outside_lean_tcb'],
       target_fabric: 'ebpf-xdp-bpfel',
       calling_convention: 'linux-ebpf-xdp-r1-ctx',
@@ -690,10 +1002,10 @@ function main() {
               elf_section: 'xdp',
               elf_license: 'GPL',
               elf_bytes: k.compiled.elfLength,
-              elf_blake3: k.compiled.identity.elf_blake3,
+              elf_blake3: k.compiled.candidate_identity.elf_blake3,
               instr_count: k.compiled.instrCount,
               bytecode_bytes: k.compiled.byteLength,
-              bytecode_blake3: k.compiled.identity.bytecode_blake3,
+              bytecode_blake3: k.compiled.candidate_identity.artifact_blake3,
               fuel_bound: k.compiled.fuelBound,
               max_stack_bytes: 512,
               llvm_readelf_verified: true,
@@ -704,11 +1016,12 @@ function main() {
               llvm_objdump_unknown_count: k.objdump_unknown_count,
               lean_elf_byte_for_byte_equal: k.lean_elf_byte_for_byte_equal,
               lean_theorem: ks.leanTheoremName,
-              spec_id: k.compiled.identity.spec_id,
-              contract_id: k.compiled.identity.contract_id,
-              abi_id: k.compiled.identity.abi_id,
-              impl_cert: k.compiled.identity.impl_cert,
-              impl_cert_blake3: k.compiled.identity.impl_cert_blake3,
+              spec_id: k.compiled.candidate_identity.spec_id,
+              contract_id: k.compiled.candidate_identity.contract_id,
+              abi_id: k.compiled.candidate_identity.abi_id,
+              cert_issuer: 'consumer_verifier:verify-ebpf-xdp.mjs',
+              impl_cert: k.impl_cert,
+              impl_cert_blake3: k.impl_cert_blake3,
               differential_fuzz: fuzzSummary[ks.key],
             },
           ];
@@ -717,7 +1030,10 @@ function main() {
       lean_verification: {
         module: 'EbpfXdpSem',
         lean_file: 'verification/gpu-lower/proofs/EbpfXdpSem.lean',
-        lean_file_blake3: blake3Hex(leanSource),
+        lean_file_blake3: leanSourceBlake3,
+        source_snapshot_mode: '0o500_dir_0o400_file_single_read_buffer',
+        private_tmpdir_exclusive: true,
+        env_scrubbed: true,
         lean_version: '4.35.0',
         lean_compile_ms: compileRes.elapsed_ms,
         leanexport_ms: exportRes.elapsed_ms,
@@ -728,6 +1044,7 @@ function main() {
         nanoda_stack_size_bytes: 8388608,
         nanoda_declarations_checked: nanodaDeclarations,
         leanchecker_paranoid_fresh_passed: true,
+        leanchecker_paranoid_sentinel_verified: true,
         leanchecker_paranoid_ms: paranoidRes.elapsed_ms,
         permitted_axioms_only: true,
         zero_sorry_ax: true,
@@ -748,6 +1065,13 @@ function main() {
     fs.writeFileSync(RECEIPT_PATH, JSON.stringify(receipt, null, 2) + '\n');
     console.log(`[PASS] Wrote receipt: ${path.relative(REPO_ROOT, RECEIPT_PATH)}`);
   } finally {
+    if (srcSnapshotDir && fs.existsSync(srcSnapshotDir)) {
+      try {
+        fs.chmodSync(srcSnapshotDir, 0o700);
+      } catch {
+        // best-effort cleanup
+      }
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }

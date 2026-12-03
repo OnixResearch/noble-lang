@@ -5,8 +5,9 @@
  * Parses canonical `.nssa` XDP packet filter source, lowers it to Linux-verifier-friendly
  * 8-byte little-endian eBPF (`bpfel`, RFC 9669) bytecode, packages a real relocatable
  * `EM_BPF` (`e_machine = 247`) ELF64 object (`.o` with `xdp` + `license` `"GPL\0"` +
- * `.symtab`/`.strtab`/`.shstrtab`), computes Noble's 4-layer BLAKE3 content-addressed
- * identity (`spec_id`, `contract_id`, `abi_id`, `impl_cert` at `T2_PORTABLE_BYTECODE`),
+ * `.symtab`/`.strtab`/`.shstrtab`), computes Noble's unverified 3-layer candidate identity
+ * (`spec_id`, `contract_id`, `abi_id`, `artifact_blake3`, `verified: false`,
+ * `trust_role: "untrusted_compiler_candidate"` — NEVER issuing a verified `impl_cert`),
  * and exports a faithful `bpfel` VM + ELF64 section extractor for differential testing.
  */
 
@@ -18,7 +19,6 @@ import {
   computeSpecId,
   computeContractId,
   computeAbiId,
-  buildImplCert,
 } from '../noble-spec-dossier/dossier.mjs';
 
 export const MAX_STACK_BYTES = 512;
@@ -102,8 +102,9 @@ export function parseNssaXdpSource(source) {
   }
 
   const bodyLines = rawLines.slice(1, -1);
+  const textualLoads = [];
 
-  function parseBlock(lines, startIdx, env) {
+  function parseBlock(lines, startIdx, env, provenLen) {
     const localEnv = new Map(env);
     let idx = startIdx;
 
@@ -113,6 +114,11 @@ export function parseNssaXdpSource(source) {
       // 1. ret <verdict>
       const retMatch = line.match(/^ret\s+(xdp_(?:aborted|drop|pass|tx))$/);
       if (retMatch) {
+        if (idx + 1 < lines.length) {
+          throw new Error(
+            `E_EBPF_UNREACHABLE_AFTER_RET: unreachable statement after ret: "${lines[idx + 1]}"`
+          );
+        }
         return { prog: { tag: 'ret', verdict: parseVerdict(retMatch[1]) }, nextIdx: idx + 1 };
       }
 
@@ -120,8 +126,11 @@ export function parseNssaXdpSource(source) {
       const guardMatch = line.match(/^pkt\.guard_len\s+([^,]+),\s*on_short\s+(xdp_(?:aborted|drop|pass|tx))$/);
       if (guardMatch) {
         const minLen = parseIntLiteral(guardMatch[1]);
+        if (!Number.isInteger(minLen) || minLen < 0 || minLen > 65535) {
+          throw new Error(`Invalid pkt.guard_len bound (must be 0..65535): ${minLen}`);
+        }
         const onShort = parseVerdict(guardMatch[2]);
-        const rest = parseBlock(lines, idx + 1, localEnv);
+        const rest = parseBlock(lines, idx + 1, localEnv, Math.max(provenLen, minLen));
         return {
           prog: { tag: 'guardLen', minLen, onShort, next: rest.prog },
           nextIdx: rest.nextIdx,
@@ -129,10 +138,26 @@ export function parseNssaXdpSource(source) {
       }
 
       // 3. %v = pkt.load_be.<w> <off>
+      // Check dominating packet bounds guard immediately at textual load position
+      // so unused or pre-guard textual loads cannot bypass guard-dominance checking.
       const loadMatch = line.match(/^%(?<dst>[a-zA-Z0-9_]+)\s*=\s*pkt\.load_be\.(?<w>u8|u16|u32|u64)\s+(?<off>.+)$/);
       if (loadMatch) {
         const { dst, w, off } = loadMatch.groups;
-        localEnv.set(dst, { tag: 'loadBe', width: w, off: parseIntLiteral(off) });
+        const offVal = parseIntLiteral(off);
+        const widthBytes = LOAD_WIDTH_BYTES[w];
+        if (
+          widthBytes === undefined ||
+          !Number.isInteger(offVal) ||
+          offVal < 0 ||
+          offVal >= 32768 ||
+          offVal + widthBytes > provenLen
+        ) {
+          throw new Error(
+            `E_EBPF_UNGUARDED_LOAD: textual load %${dst} = pkt.load_be.${w} ${offVal} requires ${offVal + (widthBytes ?? 0)} bytes, but only ${provenLen} bytes are proven by dominating pkt.guard_len`
+          );
+        }
+        textualLoads.push({ dst, width: w, off: offVal, provenLen });
+        localEnv.set(dst, { tag: 'loadBe', width: w, off: offVal });
         idx += 1;
         continue;
       }
@@ -168,30 +193,72 @@ export function parseNssaXdpSource(source) {
         const cmp = parseCmpOp(op);
         const immVal = parseIntLiteral(imm);
 
-        // Find matching closing brace for the `then` block
+        // Find matching closing brace for the `then` block.
+        // MUST recognize leading `}` (including `} else {`) BEFORE checking `endsWith('{')`.
         let depth = 1;
         let closeIdx = idx + 1;
         while (closeIdx < lines.length && depth > 0) {
-          if (lines[closeIdx].endsWith('{')) depth++;
-          else if (lines[closeIdx] === '}' || lines[closeIdx].startsWith('}')) depth--;
-          if (depth > 0) closeIdx++;
+          const cur = lines[closeIdx];
+          if (cur.startsWith('}')) {
+            depth--;
+            if (depth === 0) break;
+            if (cur.endsWith('{')) depth++;
+          } else if (cur.endsWith('{')) {
+            depth++;
+          }
+          closeIdx++;
         }
-        if (depth !== 0) throw new Error(`Unclosed if block at line: "${line}"`);
+        if (depth !== 0 || closeIdx >= lines.length) {
+          throw new Error(`Unclosed if block at line: "${line}"`);
+        }
+
+        const closeLine = lines[closeIdx];
+        const isElseLine = /^\}\s*else\s*\{$/.test(closeLine);
+        if (closeLine !== '}' && !isElseLine) {
+          throw new Error(`Invalid closing brace line for if block: "${closeLine}"`);
+        }
 
         const thenLines = lines.slice(idx + 1, closeIdx);
-        const thenParsed = parseBlock(thenLines, 0, localEnv);
+        const thenParsed = parseBlock(thenLines, 0, localEnv, provenLen);
+        if (thenParsed.nextIdx !== thenLines.length) {
+          throw new Error(
+            `E_EBPF_UNREACHABLE_AFTER_RET: unreachable statement in then block: "${thenLines[thenParsed.nextIdx]}"`
+          );
+        }
 
         let falseParsed;
-        if (lines[closeIdx].startsWith('} else {')) {
+        if (isElseLine) {
           let eDepth = 1;
           let eClose = closeIdx + 1;
           while (eClose < lines.length && eDepth > 0) {
-            if (lines[eClose].endsWith('{')) eDepth++;
-            else if (lines[eClose] === '}') eDepth--;
-            if (eDepth > 0) eClose++;
+            const cur = lines[eClose];
+            if (cur.startsWith('}')) {
+              eDepth--;
+              if (eDepth === 0) break;
+              if (cur.endsWith('{')) eDepth++;
+            } else if (cur.endsWith('{')) {
+              eDepth++;
+            }
+            eClose++;
           }
-          if (eDepth !== 0) throw new Error('Unclosed else block');
-          falseParsed = parseBlock(lines.slice(closeIdx + 1, eClose), 0, localEnv);
+          if (eDepth !== 0 || eClose >= lines.length) {
+            throw new Error('Unclosed else block');
+          }
+          if (lines[eClose] !== '}') {
+            throw new Error(`Invalid closing brace line for else block: "${lines[eClose]}"`);
+          }
+          if (eClose + 1 < lines.length) {
+            throw new Error(
+              `E_EBPF_UNREACHABLE_AFTER_RET: unreachable statement after if/else block: "${lines[eClose + 1]}"`
+            );
+          }
+          const elseLines = lines.slice(closeIdx + 1, eClose);
+          falseParsed = parseBlock(elseLines, 0, localEnv, provenLen);
+          if (falseParsed.nextIdx !== elseLines.length) {
+            throw new Error(
+              `E_EBPF_UNREACHABLE_AFTER_RET: unreachable statement in else block: "${elseLines[falseParsed.nextIdx]}"`
+            );
+          }
           return {
             prog: {
               tag: 'branchCmp',
@@ -205,7 +272,12 @@ export function parseNssaXdpSource(source) {
           };
         } else {
           // Remainder of surrounding block is the fallthrough (`onFalse`) branch
-          falseParsed = parseBlock(lines, closeIdx + 1, localEnv);
+          falseParsed = parseBlock(lines, closeIdx + 1, localEnv, provenLen);
+          if (falseParsed.nextIdx !== lines.length) {
+            throw new Error(
+              `E_EBPF_UNREACHABLE_AFTER_RET: unreachable statement after if fallthrough: "${lines[falseParsed.nextIdx]}"`
+            );
+          }
           return {
             prog: {
               tag: 'branchCmp',
@@ -226,8 +298,13 @@ export function parseNssaXdpSource(source) {
     throw new Error('XDP block terminated without `ret <verdict>`');
   }
 
-  const parsed = parseBlock(bodyLines, 0, new Map());
-  return { funcName, prog: parsed.prog };
+  const parsed = parseBlock(bodyLines, 0, new Map(), 0);
+  if (parsed.nextIdx !== bodyLines.length) {
+    throw new Error(
+      `E_EBPF_UNREACHABLE_AFTER_RET: unconsumed trailing statement: "${bodyLines[parsed.nextIdx]}"`
+    );
+  }
+  return { funcName, prog: parsed.prog, textualLoads };
 }
 
 /* =========================================================================
@@ -388,6 +465,14 @@ export function compileXdpExprToEbpf(expr) {
   throw new Error(`Unknown XdpExpr tag: ${expr.tag}`);
 }
 
+function assertSignedInt16Offset(off, context = 'eBPF offset') {
+  if (!Number.isInteger(off) || off < -32768 || off > 32767) {
+    throw new Error(
+      `E_EBPF_BRANCH_OFFSET_OVERFLOW: ${context} ${off} is outside signed 16-bit range [-32768, 32767]`
+    );
+  }
+}
+
 export function compileXdpBodyToEbpf(prog) {
   if (prog.tag === 'ret') {
     return [
@@ -397,6 +482,7 @@ export function compileXdpBodyToEbpf(prog) {
   }
   if (prog.tag === 'guardLen') {
     const nextInsns = compileXdpBodyToEbpf(prog.next);
+    assertSignedInt16Offset(nextInsns.length, 'guardLen jump offset');
     return [
       { op: 'alu64Reg', alu: 'mov', dst: 4, src: 2 },
       { op: 'alu64Imm', alu: 'add', dst: 4, imm: prog.minLen },
@@ -410,6 +496,7 @@ export function compileXdpBodyToEbpf(prog) {
     const eInsns = compileXdpExprToEbpf(prog.expr);
     const fInsns = compileXdpBodyToEbpf(prog.onFalse);
     const tInsns = compileXdpBodyToEbpf(prog.onTrue);
+    assertSignedInt16Offset(fInsns.length, 'branchCmp jump offset');
     return [
       ...eInsns,
       { op: 'jmpImm', cmp: prog.cmp, dst: 5, off: fInsns.length, imm: prog.imm },
@@ -429,6 +516,12 @@ export function compileXdpProgToEbpf(prog) {
 }
 
 function packEbpf8(opcode, dst, src, off, imm) {
+  assertSignedInt16Offset(off, 'packEbpf8 off');
+  if (!Number.isInteger(imm) || imm < -2147483648 || imm > 2147483647) {
+    throw new Error(
+      `E_EBPF_IMM32_OVERFLOW: packEbpf8 imm ${imm} is outside signed 32-bit range [-2147483648, 2147483647]`
+    );
+  }
   const buf = new Uint8Array(8);
   const dv = new DataView(buf.buffer);
   buf[0] = opcode & 0xff;
@@ -1005,10 +1098,10 @@ export function extractElf64Section(elfBytes, targetSectionName) {
 }
 
 /* =========================================================================
- * 6. 4-Layer BLAKE3 Content-Addressed Identity (`T2_PORTABLE_BYTECODE`)
+ * 6. Unverified Candidate Identity (Producer-Side ONLY — NEVER issues impl_cert)
  * ========================================================================= */
 
-export function computeXdpFourLayerIdentity({ funcName, prog, bytecode, elfBytes }) {
+export function computeXdpCandidateIdentity({ funcName, prog, bytecode, elfBytes }) {
   const maxSteps = fuelFor(prog);
   const specLayer = computeSpecId({
     pure_spec_ast: { kind: 'xdp_packet_filter', name: funcName, body: prog },
@@ -1040,42 +1133,28 @@ export function computeXdpFourLayerIdentity({ funcName, prog, bytecode, elfBytes
     allowed_clobbers: ['r0', 'r1', 'r2', 'r3', 'r4', 'r5'],
   });
 
-  const bytecodeBlake3 = blake3Hex(bytecode);
+  const artifactBlake3 = blake3Hex(bytecode);
   const elfBlake3 = blake3Hex(elfBytes);
-
-  const certRes = buildImplCert({
-    abi_id: abiLayer.abi_id,
-    artifact_blake3: bytecodeBlake3,
-    core_sem_id: 'noble-ssa-xdp-sem/v1',
-    target_sem_id: 'EbpfXdpSem/bpfel-v1',
-    checker_id: 'lean-4.35.0+nanoda_bin-8MB+leanchecker-paranoid',
-    verification_tier: 'T2_PORTABLE_BYTECODE',
-    residual_assumptions: ['linux_ebpf_verifier_and_jit_outside_lean_tcb'],
-    isa_required: ['bpfel', 'ebpf-v3'],
-    target: 'ebpf-xdp-bpfel',
-    sparse_grades: { max_steps: maxSteps, max_stack_bytes: MAX_STACK_BYTES },
-  });
-
-  if (!certRes.ok) {
-    throw new Error(`buildImplCert failed: ${JSON.stringify(certRes.diagnostic)}`);
-  }
 
   return {
     spec_id: specLayer.spec_id,
     contract_id: contractLayer.contract_id,
     abi_id: abiLayer.abi_id,
-    bytecode_blake3: bytecodeBlake3,
+    artifact_blake3: artifactBlake3,
+    bytecode_blake3: artifactBlake3,
     elf_blake3: elfBlake3,
-    impl_cert: certRes.impl_cert,
-    impl_cert_blake3: certRes.impl_cert_blake3,
+    verified: false,
+    trust_role: 'untrusted_compiler_candidate',
   };
 }
 
 /**
- * Compile a `.nssa` XDP source file end-to-end into an `EM_BPF` ELF64 object + 4-layer identity.
+ * Compile a `.nssa` XDP source file end-to-end into an `EM_BPF` ELF64 object +
+ * unverified candidate identity. Verified `impl_cert`s are minted EXCLUSIVELY by
+ * the consumer verifier (`verify-ebpf-xdp.mjs`) after kernel proof replay.
  */
 export function compileNssaXdpSource(source, { outElfPath = null } = {}) {
-  const { funcName, prog } = parseNssaXdpSource(source);
+  const { funcName, prog, textualLoads } = parseNssaXdpSource(source);
   if (!wfXdpProg(0, prog)) {
     throw new Error(`XDP program "${funcName}" failed static packet-bounds well-formedness check`);
   }
@@ -1089,10 +1168,11 @@ export function compileNssaXdpSource(source, { outElfPath = null } = {}) {
     fs.mkdirSync(path.dirname(outElfPath), { recursive: true });
     fs.writeFileSync(outElfPath, elfBytes);
   }
-  const identity = computeXdpFourLayerIdentity({ funcName, prog, bytecode, elfBytes });
+  const candidate_identity = computeXdpCandidateIdentity({ funcName, prog, bytecode, elfBytes });
   return {
     funcName,
     prog,
+    textualLoads,
     insns,
     instrCount: insns.length,
     bytecode,
@@ -1100,7 +1180,7 @@ export function compileNssaXdpSource(source, { outElfPath = null } = {}) {
     elfBytes,
     elfLength: elfBytes.length,
     fuelBound: fuelFor(prog),
-    identity,
+    candidate_identity,
   };
 }
 
@@ -1129,7 +1209,7 @@ if (isMain) {
         elfLength: res.elfLength,
         fuelBound: res.fuelBound,
         outElfPath: outPath,
-        ...res.identity,
+        candidate_identity: res.candidate_identity,
       },
       null,
       2
