@@ -1,0 +1,18 @@
+// NSSA-2C Layer-3 Depth-3 Mutable StoreWorld Caller: Outer Batch Wrapper
+//
+// Calls certified mutable Layer-2 StoreWorld callee `kv_batch_apply` (which in turn calls
+// certified Layer-1 StoreWorld callee `kv_slot_commit` twice), demonstrating full depth-3
+// transitive universal callee certification (`sw_callee_universal_res_*` for BOTH direct child
+// `kv_batch_apply` and transitive grandchild `kv_slot_commit`):
+//   - Input `%slot`: `@pre writable_const 0 64` (mutated in-place through 2 layers of `call_sw`)
+//   - Input `%wire`: `@pre readable_const 1 16` (`[0..8)` initial val BE, `[8..16)` delta BE)
+//
+// Calls `kv_batch_apply` once and adds 1 to the returned 64-bit value.
+@pre writable_const 0 64
+@pre readable_const 1 16
+fn kv_batch_outer(buf.u8 %slot, buf.u8 %wire) -> i64 {
+  %c1 = const 1
+  %v = call_sw @kv_batch_apply#72a86985764bdc8aaad53c74bfe9f9da17390c3c94f3fc0b555fc580fe3703e9(%slot, %wire)
+  %out = i64.add %v, %c1
+  ret %out
+}

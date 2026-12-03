@@ -3063,6 +3063,7 @@ mod tests {
                 inclusive_resource_verified: true,
                 entry_pre_nonvacuous_verified: true,
                 base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
                 independent_kernel_recheck: Some(
                     crate::pcc_store_world::StoreWorldIndependentKernelReport {
                         nanoda_passed: true,
@@ -3577,6 +3578,7 @@ mod tests {
             inclusive_resource_verified: true,
             entry_pre_nonvacuous_verified: true,
             base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
             independent_kernel_recheck: Some(
                 crate::pcc_store_world::StoreWorldIndependentKernelReport {
                     nanoda_passed: true,
@@ -3712,6 +3714,7 @@ mod tests {
             inclusive_resource_verified: true,
             entry_pre_nonvacuous_verified: true,
             base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
             independent_kernel_recheck: Some(
                 crate::pcc_store_world::StoreWorldIndependentKernelReport {
                     nanoda_passed: true,

@@ -15,7 +15,8 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -571,6 +572,107 @@ pub struct StoreWorldCalleeStoreFile {
     pub callees: Vec<StoreWorldCalleeRecord>,
 }
 
+/// Expected prior on-disk state for atomic CAS commits into a `StoreWorldCalleeStore` (R10 P2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreWorldPriorPin {
+    /// Destination store index file MUST NOT exist yet.
+    Absent,
+    /// Destination store index file MUST exist and match this exact BLAKE3 hex digest.
+    Exact(Blake3Hex),
+}
+
+/// Exclusive RAII lockfile guard serializing `StoreWorldCalleeStore` mutations (R9 P1 #3 + R10 P2).
+///
+/// Acquired via exclusive `OpenOptions::create_new(true)` on `.store-world.lock` inside the
+/// canonical store directory and released unconditionally on `Drop`.
+#[derive(Debug)]
+pub struct StoreWorldStoreLock {
+    canon_store_dir: PathBuf,
+    lock_path: PathBuf,
+}
+
+impl StoreWorldStoreLock {
+    pub fn acquire(
+        store_dir: &Path,
+        max_attempts: usize,
+        backoff: Duration,
+    ) -> Result<Self, CallError> {
+        if !store_dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(store_dir).map_err(|e| {
+                CallError::new(
+                    "E_SW_STORE_IO",
+                    format!(
+                        "failed creating StoreWorld store dir {}: {e}",
+                        store_dir.display()
+                    ),
+                )
+            })?;
+        }
+        let canon_store_dir = std::fs::canonicalize(store_dir).map_err(|e| {
+            CallError::new(
+                "E_SW_STORE_IO",
+                format!(
+                    "failed canonicalizing StoreWorld store dir {}: {e}",
+                    store_dir.display()
+                ),
+            )
+        })?;
+        let lock_path = canon_store_dir.join(".store-world.lock");
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        for attempt in 0..max_attempts {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "pid={pid} ts_ns={nanos}");
+                    let _ = f.sync_all();
+                    return Ok(Self {
+                        canon_store_dir,
+                        lock_path,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if attempt + 1 < max_attempts {
+                        thread::sleep(backoff);
+                    }
+                }
+                Err(e) => {
+                    return Err(CallError::new(
+                        "E_SW_STORE_IO",
+                        format!(
+                            "failed acquiring StoreWorld store lock {}: {e}",
+                            lock_path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Err(CallError::new(
+            "E_SW_STORE_LOCK_BUSY",
+            format!(
+                "StoreWorld store lock {} remained busy after {max_attempts} attempts",
+                lock_path.display()
+            ),
+        ))
+    }
+
+    pub fn canon_store_dir(&self) -> &Path {
+        &self.canon_store_dir
+    }
+}
+
+impl Drop for StoreWorldStoreLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
 /// Content-addressed BLAKE3 store of certified mutable `StoreWorld` callees (`NSSA-2C`).
 ///
 /// Keyed by full `(ssa_blake3, raw_text_blake3, semantics_closure_blake3)` identity so multiple
@@ -1099,9 +1201,116 @@ impl StoreWorldCalleeStore {
         }
     }
 
-    /// Atomically persist all certified `StoreWorld` callee records to disk via temp file + rename
-    /// and return the exact BLAKE3 digest of the published store index file.
-    pub fn save_to_path_with_blake3(&self, path: &Path) -> Result<String, CallError> {
+    /// Atomically persist all certified `StoreWorld` callee records to disk via exclusive lock +
+    /// prior-index CAS check + exclusive temp file + `sync_all()` + rename (R10 P2).
+    ///
+    /// No public library caller can overwrite a `StoreWorld` store index without holding
+    /// `StoreWorldStoreLock` and matching `expected_prior`.
+    pub fn commit_atomic_cas(
+        &self,
+        path: &Path,
+        expected_prior: &StoreWorldPriorPin,
+    ) -> Result<String, CallError> {
+        let (_store_json, root_dir) = Self::resolve_store_paths(path);
+        let lock = StoreWorldStoreLock::acquire(&root_dir, 100, Duration::from_millis(20))?;
+        self.commit_atomic_cas_with_lock(path, &lock, expected_prior)
+    }
+
+    /// Atomically persist all certified `StoreWorld` callee records under an already-held
+    /// `StoreWorldStoreLock` for the same canonical store directory, verifying `expected_prior`
+    /// immediately before atomic rename (R10 P2).
+    pub fn commit_atomic_cas_with_lock(
+        &self,
+        path: &Path,
+        lock: &StoreWorldStoreLock,
+        expected_prior: &StoreWorldPriorPin,
+    ) -> Result<String, CallError> {
+        let (store_json, root_dir) = Self::resolve_store_paths(path);
+        let canon_dir = std::fs::canonicalize(&root_dir).map_err(|e| {
+            CallError::new(
+                "E_SW_STORE_IO",
+                format!(
+                    "failed canonicalizing StoreWorld store dir {}: {e}",
+                    root_dir.display()
+                ),
+            )
+        })?;
+        if canon_dir != lock.canon_store_dir {
+            return Err(CallError::new(
+                "E_SW_STORE_LOCK_MISMATCH",
+                format!(
+                    "StoreWorldStoreLock directory ({}) does not match commit target directory ({})",
+                    lock.canon_store_dir.display(),
+                    canon_dir.display()
+                ),
+            ));
+        }
+        let store_json_name = store_json
+            .file_name()
+            .ok_or_else(|| CallError::new("E_SW_STORE_INVALID", "invalid store JSON filename"))?;
+        let canon_store_json = canon_dir.join(store_json_name);
+        let current_blake3 = Self::read_index_blake3_if_exists(&canon_store_json)?;
+        match expected_prior {
+            StoreWorldPriorPin::Absent => {
+                if let Some(actual) = current_blake3 {
+                    return Err(CallError::new(
+                        "E_SW_STORE_CONCURRENT_MODIFICATION",
+                        format!(
+                            "StoreWorld store index expected absent before commit, found BLAKE3 `{actual}`"
+                        ),
+                    ));
+                }
+            }
+            StoreWorldPriorPin::Exact(expected_hex) => {
+                if current_blake3.as_deref() != Some(expected_hex.as_str()) {
+                    return Err(CallError::new(
+                        "E_SW_STORE_CONCURRENT_MODIFICATION",
+                        format!(
+                            "StoreWorld store index changed before commit (expected `{}`, current `{:?}`)",
+                            expected_hex.as_str(),
+                            current_blake3
+                        ),
+                    ));
+                }
+            }
+        }
+        self.save_to_path_with_blake3(&canon_store_json)
+    }
+
+    /// Read the current on-disk BLAKE3 digest of `store_json`, returning `Ok(None)` if absent.
+    pub fn read_index_blake3_if_exists(store_json: &Path) -> Result<Option<String>, CallError> {
+        match std::fs::symlink_metadata(store_json) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CallError::new(
+                        "E_SW_STORE_INVALID",
+                        format!(
+                            "StoreWorld callee store {} must be a regular non-symlink file",
+                            store_json.display()
+                        ),
+                    ));
+                }
+                let raw = std::fs::read(store_json).map_err(|e| {
+                    CallError::new(
+                        "E_SW_STORE_IO",
+                        format!(
+                            "failed reading StoreWorld store {}: {e}",
+                            store_json.display()
+                        ),
+                    )
+                })?;
+                Ok(Some(blake3::hash(&raw).to_hex().to_string()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(CallError::new(
+                "E_SW_STORE_IO",
+                format!("failed stat on StoreWorld store {}: {e}", store_json.display()),
+            )),
+        }
+    }
+
+    /// Private unlocked writer; all public mutations MUST go through `commit_atomic_cas*`.
+    fn save_to_path_with_blake3(&self, path: &Path) -> Result<String, CallError> {
         let (store_json, root_dir) = Self::resolve_store_paths(path);
         for rec in &self.records {
             Self::verify_record_integrity(rec)?;
@@ -1175,8 +1384,9 @@ impl StoreWorldCalleeStore {
         Ok(index_blake3)
     }
 
-    /// Atomically persist all certified `StoreWorld` callee records to disk via temp file + rename.
-    pub fn save_to_path(&self, path: &Path) -> Result<(), CallError> {
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn save_to_path(&self, path: &Path) -> Result<(), CallError> {
         self.save_to_path_with_blake3(path).map(|_| ())
     }
 
@@ -4188,7 +4398,20 @@ fn bump_counter(buf.u8 %state, %delta: i64) -> i64 {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let mut store = StoreWorldCalleeStore::new();
         store.register_record(rec.clone()).expect("register inner");
-        store.save_to_path(&tmp_dir).expect("save store");
+        let pin1 = store
+            .commit_atomic_cas(&tmp_dir, &StoreWorldPriorPin::Absent)
+            .expect("commit fresh store via CAS");
+        // R10 P2: committing with Absent on a nonempty store MUST fail closed!
+        let err_nonempty = store
+            .commit_atomic_cas(&tmp_dir, &StoreWorldPriorPin::Absent)
+            .expect_err("Absent CAS pin on nonempty store MUST fail closed");
+        assert_eq!(err_nonempty.code, "E_SW_STORE_CONCURRENT_MODIFICATION");
+        // R10 P2: committing with exact prior pin succeeds idempotently!
+        let pin1_hex = Blake3Hex::parse(&pin1).expect("valid hex");
+        let pin2 = store
+            .commit_atomic_cas(&tmp_dir, &StoreWorldPriorPin::Exact(pin1_hex))
+            .expect("commit with exact prior CAS pin");
+        assert_eq!(pin1, pin2);
         let loaded = StoreWorldCalleeStore::load_from_path(&tmp_dir).expect("load store");
         assert_eq!(loaded.all().len(), 1);
 

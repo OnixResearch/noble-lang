@@ -345,21 +345,35 @@ async function verifyFinalElfLeafPccAsync({ leaf, elfPath, vaddr, outPath, olean
   return validateLeafPccReceipt(receipt, { leaf, outPath });
 }
 
-function verifyFinalElfStoreWorldPcc({ ssaPath, elfPath, witnessPath, vaddr, outPath, oleanDir, verifyEnv, label }) {
+function verifyFinalElfStoreWorldPcc({
+  ssaPath,
+  elfPath,
+  witnessPath,
+  vaddr,
+  outPath,
+  oleanDir,
+  expectedOleanPinsCsv = null,
+  verifyEnv,
+  label,
+}) {
   const vaddrHex = `0x${vaddr.toString(16)}`;
+  const args = [
+    'verify-store-world-pcc',
+    '--ssa', ssaPath,
+    '--elf', elfPath,
+    '--witness', witnessPath,
+    '--vaddr', vaddrHex,
+    '--proof-dir', PROOF_DIR,
+    '--olean-dir', oleanDir,
+    '--lean-bin', LEAN_BIN,
+    '--independent-kernel',
+  ];
+  if (expectedOleanPinsCsv) {
+    args.push('--require-pinned-oleans', '--expected-olean-blake3', expectedOleanPinsCsv);
+  }
   const res = runCmd(
     NOBLE_PCC_BIN,
-    [
-      'verify-store-world-pcc',
-      '--ssa', ssaPath,
-      '--elf', elfPath,
-      '--witness', witnessPath,
-      '--vaddr', vaddrHex,
-      '--proof-dir', PROOF_DIR,
-      '--olean-dir', oleanDir,
-      '--lean-bin', LEAN_BIN,
-      '--independent-kernel',
-    ],
+    args,
     { env: verifyEnv },
   );
   assert.equal(
@@ -1000,6 +1014,14 @@ async function main() {
     });
     chReceiptArgs.push('--receipt', chSlot6Path);
     const chSlot6Ind = chSlot6Res.receipt.independent_kernel_recheck;
+    assert.ok(
+      chSlot6Res.receipt.authenticated_base_olean_pins &&
+        Object.keys(chSlot6Res.receipt.authenticated_base_olean_pins).length > 0,
+      'CH cold Slot 6 verification MUST emit authenticated_base_olean_pins'
+    );
+    const swBaseOleanPinsCsv = Object.entries(chSlot6Res.receipt.authenticated_base_olean_pins)
+      .map(([mod, hash]) => `${mod}=${hash}`)
+      .join(',');
     console.log(
       `  [PASS] CH   Slot 6 resp_cmd_router            (3984 B @ 0x${chSlot6Vaddr.toString(16)}): nanoda=${chSlot6Ind.nanoda_ms}ms + paranoid=${chSlot6Ind.leanchecker_paranoid_ms}ms | inclusive_res=${chSlot6Res.receipt.inclusive_resource_verified} nonvacuous=${chSlot6Res.receipt.entry_pre_nonvacuous_verified}`,
     );
@@ -1012,6 +1034,7 @@ async function main() {
       vaddr: qemuSlot6Vaddr,
       outPath: qemuSlot6Path,
       oleanDir: swOleanDir,
+      expectedOleanPinsCsv: swBaseOleanPinsCsv,
       verifyEnv,
       label: 'QEMU Slot 6 resp_cmd_router',
     });

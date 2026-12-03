@@ -31,7 +31,6 @@ const LEAN_BIN =
   process.env.NOBLE_LEAN_BIN ||
   '/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean';
 
-const OLEAN_DIR = process.env.NOBLE_FIX5_OLEAN_DIR || '/tmp/fix5-olean-storeworld';
 const PERMITTED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 const PINNED_STORE_WORLD_SEMANTICS_BLAKE3 =
   '24827ea408f5ba769b780c873ea66c54874a6f9c3158618f980aa60298d00a20';
@@ -542,9 +541,11 @@ int main(int argc, char **argv) {
 function main() {
   const nobleLowerBin = resolveBin('noble-lower');
   const noblePccBin = resolveBin('noble-pcc');
-  fs.mkdirSync(OLEAN_DIR, { recursive: true });
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nssa2-rust-pcc-sw-'));
+  // R10 P1-2: ALWAYS bootstrap base `.olean` pins from a fresh empty private directory (never a warm dir).
+  const freshOleanDir = path.join(tmpDir, 'base-oleans');
+  fs.mkdirSync(freshOleanDir, { mode: 0o700 });
   try {
     console.log('[1/5] Compiling wire_echo_be & kv_wire_tx via untrusted Rust `noble-lower compile-store-world`');
     const echoElf = path.join(tmpDir, 'wire_echo_be.so');
@@ -602,7 +603,7 @@ function main() {
       '--lean-bin',
       LEAN_BIN,
       '--olean-dir',
-      OLEAN_DIR,
+      freshOleanDir,
     ]);
     assert.equal(pccLeanOnlyRes.status, 0, `verify-store-world-pcc (lean-only) failed:\n${pccLeanOnlyRes.stderr}\n${pccLeanOnlyRes.stdout}`);
     const pccLeanOnly = parseJsonStrict(pccLeanOnlyRes.stdout, 'verify-store-world-pcc lean-only');
@@ -613,10 +614,16 @@ function main() {
     assert.equal(pccLeanOnly.independent_kernel_recheck, undefined);
     assertPureAxioms(pccLeanOnly.axioms, 'wire_echo_be (lean-only)');
 
-    const baseOleanPinsCsv = Object.entries(pccLeanOnly.base_olean_pins || {})
+    // R10 P1-2: consume ONLY `authenticated_base_olean_pins` from the fresh cold build!
+    assert.ok(
+      pccLeanOnly.authenticated_base_olean_pins &&
+        Object.keys(pccLeanOnly.authenticated_base_olean_pins).length > 0,
+      'fresh cold verify-store-world-pcc MUST emit authenticated_base_olean_pins'
+    );
+    const baseOleanPinsCsv = Object.entries(pccLeanOnly.authenticated_base_olean_pins)
       .map(([mod, hash]) => `${mod}=${hash}`)
       .join(',');
-    assert.ok(baseOleanPinsCsv.length > 0, 'verify-store-world-pcc must emit base_olean_pins');
+    assert.ok(baseOleanPinsCsv.length > 0, 'authenticated_base_olean_pins CSV must be non-empty');
 
     console.log('[3/5] Certifying BOTH ELFs through Rust `noble-pcc verify-store-world-pcc --independent-kernel` (Lean 4.35 + nanoda_bin 8 MB + leanchecker-paranoid --fresh)');
     const pccEchoRes = runCmd(noblePccBin, [
@@ -632,7 +639,7 @@ function main() {
       '--lean-bin',
       LEAN_BIN,
       '--olean-dir',
-      OLEAN_DIR,
+      freshOleanDir,
       '--require-pinned-oleans',
       '--expected-olean-blake3',
       baseOleanPinsCsv,
@@ -662,7 +669,7 @@ function main() {
       '--lean-bin',
       LEAN_BIN,
       '--olean-dir',
-      OLEAN_DIR,
+      freshOleanDir,
       '--require-pinned-oleans',
       '--expected-olean-blake3',
       baseOleanPinsCsv,

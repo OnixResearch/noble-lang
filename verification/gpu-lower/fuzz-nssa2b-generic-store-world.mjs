@@ -178,7 +178,7 @@ function assertZeroOleansInProofs() {
   assert.equal(leaked.length, 0, `Leaked .olean files in proofs/: ${leaked.join(', ')}`);
 }
 
-function compileAndVerifySsa(ssaPath, workDir, oleanDir, tag) {
+function compileAndVerifySsa(ssaPath, workDir, oleanDir, tag, expectedOleanPinsCsv = null) {
   const elfPath = path.join(workDir, `${tag}.so`);
   const witnessPath = path.join(workDir, `${tag}.witness.json`);
 
@@ -200,28 +200,28 @@ function compileAndVerifySsa(ssaPath, workDir, oleanDir, tag) {
   assert.equal(comp.status, 'ok');
   assert.equal(comp.trust_role, 'untrusted_compiler_zero_lean_emission');
 
-  const pccRes = runCmd(
-    NOBLE_PCC_BIN,
-    [
-      'verify-store-world-pcc',
-      '--ssa',
-      ssaPath,
-      '--elf',
-      elfPath,
-      '--witness',
-      witnessPath,
-      '--proof-dir',
-      PROOF_DIR,
-      '--lean-bin',
-      LEAN_BIN,
-      '--olean-dir',
-      oleanDir,
-      '--timeout-ms',
-      '900000',
-      '--independent-kernel',
-    ],
-    { timeoutMs: 960000 }
-  );
+  const pccArgs = [
+    'verify-store-world-pcc',
+    '--ssa',
+    ssaPath,
+    '--elf',
+    elfPath,
+    '--witness',
+    witnessPath,
+    '--proof-dir',
+    PROOF_DIR,
+    '--lean-bin',
+    LEAN_BIN,
+    '--olean-dir',
+    oleanDir,
+    '--timeout-ms',
+    '900000',
+    '--independent-kernel',
+  ];
+  if (expectedOleanPinsCsv) {
+    pccArgs.push('--require-pinned-oleans', '--expected-olean-blake3', expectedOleanPinsCsv);
+  }
+  const pccRes = runCmd(NOBLE_PCC_BIN, pccArgs, { timeoutMs: 960000 });
   assert.equal(
     pccRes.status,
     0,
@@ -1300,7 +1300,7 @@ function main() {
   const gitInfo = getGitCommitAndCheckClean();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nssa2b-fuzz-'));
   const privateOleanDir = path.join(tmpDir, 'olean');
-  fs.mkdirSync(privateOleanDir, { recursive: true });
+  fs.mkdirSync(privateOleanDir, { recursive: true, mode: 0o700 });
 
   try {
     // =========================================================================
@@ -1310,8 +1310,22 @@ function main() {
     const respV = compileAndVerifySsa(RESP_NSSA_PATH, tmpDir, privateOleanDir, 'resp_cmd_router');
     assert.equal(respV.pcc.caller_len, 3984, 'resp_cmd_router caller_len');
     assert.equal(respV.pcc.linked_text_len, 3984, 'resp_cmd_router linked_text_len');
+    assert.ok(
+      respV.pcc.authenticated_base_olean_pins &&
+        Object.keys(respV.pcc.authenticated_base_olean_pins).length > 0,
+      'fresh cold resp_cmd_router run MUST emit authenticated_base_olean_pins'
+    );
+    const baseOleanPinsCsv = Object.entries(respV.pcc.authenticated_base_olean_pins)
+      .map(([mod, hash]) => `${mod}=${hash}`)
+      .join(',');
 
-    const counterV = compileAndVerifySsa(COUNTER_NSSA_PATH, tmpDir, privateOleanDir, 'counter_ring_tx');
+    const counterV = compileAndVerifySsa(
+      COUNTER_NSSA_PATH,
+      tmpDir,
+      privateOleanDir,
+      'counter_ring_tx',
+      baseOleanPinsCsv
+    );
     assert.equal(counterV.pcc.caller_len, 2863, 'counter_ring_tx caller_len');
     assert.equal(counterV.pcc.linked_text_len, 3046, 'counter_ring_tx linked_text_len');
 
@@ -1388,7 +1402,7 @@ function main() {
     for (const s of scalingSpecs) {
       const ssaPath = path.join(tmpDir, `${s.fnName}.nssa`);
       fs.writeFileSync(ssaPath, generateScalingSsa(s.fnName, s.rounds));
-      const v = compileAndVerifySsa(ssaPath, tmpDir, privateOleanDir, s.fnName);
+      const v = compileAndVerifySsa(ssaPath, tmpDir, privateOleanDir, s.fnName, baseOleanPinsCsv);
       scalingRows.push({
         label: s.label,
         fn_name: s.fnName,

@@ -367,7 +367,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
                 "status": "error",
                 "verified": false,
                 "error_code": "E_USAGE",
-                "error": "verify-store-world-pcc requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx>, plus --elf <LINKED.so> --witness <WITNESS.json> [--elf-symbol <SYM>] [--vaddr <ADDR>] [--callee-store <DIR_OR_JSON>] [--expected-callee-store-blake3 <HEX>] [--require-pinned-store] [--register-store <DIR_OR_JSON>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel] [--allow-unpinned-semantics]"
+                "error": "verify-store-world-pcc requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx>, plus --elf <LINKED.so> --witness <WITNESS.json> [--elf-symbol <SYM>] [--vaddr <ADDR>] [--callee-store <DIR_OR_JSON>] [--expected-callee-store-blake3 <HEX>] [--require-pinned-store] [--allow-unpinned-callee-store] [--register-store <DIR_OR_JSON>] [--expected-dest-store-blake3 <HEX|absent>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel] [--allow-unpinned-semantics]"
             })
         );
         std::process::exit(2);
@@ -462,7 +462,9 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
     let callee_store = checked_arg("--callee-store").map(PathBuf::from);
     let expected_callee_store_blake3 = checked_arg("--expected-callee-store-blake3");
     let require_pinned_store = cli_has_flag(rest, "--require-pinned-store");
+    let allow_unpinned_callee_store = cli_has_flag(rest, "--allow-unpinned-callee-store");
     let register_store = checked_arg("--register-store").map(PathBuf::from);
+    let expected_dest_store_blake3 = checked_arg("--expected-dest-store-blake3");
     let independent_kernel = cli_has_flag(rest, "--independent-kernel");
     let timeout_ms = match checked_arg("--timeout-ms") {
         Some(s) => match s.parse::<u64>() {
@@ -509,7 +511,9 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
         callee_store,
         expected_callee_store_blake3,
         require_pinned_store,
+        allow_unpinned_callee_store,
         register_store,
+        expected_dest_store_blake3,
         independent_kernel,
         timeout_ms,
         trust,
