@@ -239,8 +239,28 @@ impl ProofScope {
     }
 }
 
-const DEFAULT_LLVM21_BIN_DIR: &str = "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin";
-const DEFAULT_ALIVE2_BIN: &str = "/nix/store/cmd2szycwm1v9y3fd5qb9xbyzzjcq18a-compiler-lab-alive2-llvm21-913e1556032ee70a9ebf147b5a0c7e10086b7490/bin/alive-tv";
+pub const DEFAULT_LLVM21_BIN_DIR: &str =
+    "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin";
+pub const DEFAULT_ALIVE2_BIN: &str = "/nix/store/cmd2szycwm1v9y3fd5qb9xbyzzjcq18a-compiler-lab-alive2-llvm21-913e1556032ee70a9ebf147b5a0c7e10086b7490/bin/alive-tv";
+
+/// Immutable Nix store prefix anchoring the pinned LLVM 21.1.8 release toolchain.
+pub const PINNED_LLVM21_STORE_PREFIX: &str =
+    "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/";
+/// Compiled-in SHA-256 of the pinned LLVM 21.1.8 `opt` executable.
+pub const PINNED_LLVM21_OPT_SHA256: Option<&str> =
+    Some("30767a7252a91bd7010649bedceed6460ef706a21aba43e1c9758d2876f36022");
+/// Immutable Nix store prefix anchoring the pinned Alive2 LLVM-21 release toolchain.
+pub const PINNED_ALIVE2_STORE_PREFIX: &str =
+    "/nix/store/cmd2szycwm1v9y3fd5qb9xbyzzjcq18a-compiler-lab-alive2-llvm21-913e1556032ee70a9ebf147b5a0c7e10086b7490/";
+/// Compiled-in SHA-256 of the pinned Alive2 `alive-tv` release executable.
+/// `None` until populated from an installed pinned release binary; when `None`, any `alive-tv`
+/// run fails closed with `E_REFINEMENT_UNPINNED_PROVER` unless `allow_unpinned_prover: true` is
+/// explicitly opted in (which downgrades `prover_pinned = false`, `trust_model = "unpinned-dev"`).
+pub const PINNED_ALIVE2_BINARY_SHA256: Option<&str> = None;
+
+pub const E_REFINEMENT_UNPINNED_PROVER: &str = "E_REFINEMENT_UNPINNED_PROVER";
+pub const TRUST_MODEL_PINNED_PROVER: &str = "pinned-prover";
+pub const TRUST_MODEL_UNPINNED_DEV: &str = "unpinned-dev";
 
 static TMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -326,6 +346,31 @@ pub struct RefinementRecord {
     pub requires_avx2_popcnt: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_avx512bw: Option<bool>,
+    /// Canonical path of the executed prover binary (`alive-tv`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prover_binary_path: Option<String>,
+    /// Measured SHA-256 hex digest of the executed prover binary (`alive-tv`) on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prover_binary_sha256: Option<String>,
+    /// Actual observed `--version` output from the executed prover binary (never hardcoded!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prover_version_observed: Option<String>,
+    /// Canonical path of the executed LLVM optimizer binary (`opt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opt_binary_path: Option<String>,
+    /// Measured SHA-256 hex digest of the executed LLVM optimizer binary (`opt`) on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opt_binary_sha256: Option<String>,
+    /// Actual observed `--version` output from the executed LLVM optimizer binary (`opt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opt_version_observed: Option<String>,
+    /// `true` ONLY when BOTH `opt` and `alive-tv` resolved to Nix-store-anchored paths matching
+    /// compiled-in release SHA-256 pins with zero env/diagnostic overrides.
+    #[serde(default)]
+    pub prover_pinned: bool,
+    /// Honest provenance classification (`"pinned-prover"` vs `"unpinned-dev"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_model: Option<String>,
     pub record_blake3: String,
 }
 
@@ -359,6 +404,22 @@ struct UnsignedRefinementRecord<'a> {
     requires_avx2_popcnt: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     requires_avx512bw: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prover_binary_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prover_binary_sha256: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prover_version_observed: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opt_binary_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opt_binary_sha256: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opt_version_observed: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prover_pinned: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trust_model: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -382,30 +443,83 @@ impl RefinementStore {
 }
 
 /// Computes the canonical tamper-evident BLAKE3 digest over all signed fields of a
-/// `RefinementRecord` (excluding `record_blake3` itself).
+/// `RefinementRecord` (excluding `record_blake3` itself, with exhaustive destructuring and
+/// ZERO `..` wildcards).
 pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
+    let RefinementRecord {
+        fn_name,
+        target_ref_hash,
+        impl_fast_hash,
+        direction,
+        prover,
+        prover_version,
+        target_triple,
+        target_cpu,
+        fast_math,
+        preconditions,
+        alive2_summary,
+        ref_o3_llvm_blake3,
+        impl_o3_llvm_blake3,
+        proof_blake3,
+        assurance_tier,
+        pcc_proof_cache_key,
+        proof_scope,
+        stmt_blake3,
+        required_out_bytes,
+        requires_avx2_popcnt,
+        requires_avx512bw,
+        prover_binary_path,
+        prover_binary_sha256,
+        prover_version_observed,
+        opt_binary_path,
+        opt_binary_sha256,
+        opt_version_observed,
+        prover_pinned,
+        trust_model,
+        record_blake3: _,
+    } = rec;
+    let has_provenance = prover_binary_path.is_some()
+        || prover_binary_sha256.is_some()
+        || prover_version_observed.is_some()
+        || opt_binary_path.is_some()
+        || opt_binary_sha256.is_some()
+        || opt_version_observed.is_some()
+        || trust_model.is_some()
+        || *prover_pinned;
     let unsigned = UnsignedRefinementRecord {
-        fn_name: &rec.fn_name,
-        target_ref_hash: &rec.target_ref_hash,
-        impl_fast_hash: &rec.impl_fast_hash,
-        direction: &rec.direction,
-        prover: &rec.prover,
-        prover_version: &rec.prover_version,
-        target_triple: &rec.target_triple,
-        target_cpu: &rec.target_cpu,
-        fast_math: rec.fast_math,
-        preconditions: &rec.preconditions,
-        alive2_summary: &rec.alive2_summary,
-        ref_o3_llvm_blake3: &rec.ref_o3_llvm_blake3,
-        impl_o3_llvm_blake3: &rec.impl_o3_llvm_blake3,
-        proof_blake3: &rec.proof_blake3,
-        assurance_tier: rec.assurance_tier.as_deref(),
-        pcc_proof_cache_key: rec.pcc_proof_cache_key.as_deref(),
-        proof_scope: rec.proof_scope.as_ref(),
-        stmt_blake3: rec.stmt_blake3.as_deref(),
-        required_out_bytes: rec.required_out_bytes,
-        requires_avx2_popcnt: rec.requires_avx2_popcnt,
-        requires_avx512bw: rec.requires_avx512bw,
+        fn_name,
+        target_ref_hash,
+        impl_fast_hash,
+        direction,
+        prover,
+        prover_version,
+        target_triple,
+        target_cpu,
+        fast_math: *fast_math,
+        preconditions,
+        alive2_summary,
+        ref_o3_llvm_blake3,
+        impl_o3_llvm_blake3,
+        proof_blake3,
+        assurance_tier: assurance_tier.as_deref(),
+        pcc_proof_cache_key: pcc_proof_cache_key.as_deref(),
+        proof_scope: proof_scope.as_ref(),
+        stmt_blake3: stmt_blake3.as_deref(),
+        required_out_bytes: *required_out_bytes,
+        requires_avx2_popcnt: *requires_avx2_popcnt,
+        requires_avx512bw: *requires_avx512bw,
+        prover_binary_path: prover_binary_path.as_deref(),
+        prover_binary_sha256: prover_binary_sha256.as_deref(),
+        prover_version_observed: prover_version_observed.as_deref(),
+        opt_binary_path: opt_binary_path.as_deref(),
+        opt_binary_sha256: opt_binary_sha256.as_deref(),
+        opt_version_observed: opt_version_observed.as_deref(),
+        prover_pinned: if has_provenance {
+            Some(*prover_pinned)
+        } else {
+            None
+        },
+        trust_model: trust_model.as_deref(),
     };
     let bytes = serde_json::to_vec(&unsigned).unwrap_or_default();
     blake3_domain(REFINEMENT_RECORD_DOMAIN, &bytes)
@@ -463,6 +577,27 @@ pub fn verify_store_integrity(store: &RefinementStore) -> Result<(), RefinementE
                 format!(
                     "refinement record[{idx}] has invalid direction `{}` (must strictly be `{}`)",
                     rec.direction, REFINEMENT_DIRECTION_REFINES
+                ),
+            ));
+        }
+        if rec.prover_pinned {
+            if rec.prover_binary_sha256.is_none()
+                || rec.trust_model.as_deref() == Some(TRUST_MODEL_UNPINNED_DEV)
+            {
+                return Err(RefinementError::new(
+                    "E_STORE_TAMPERED",
+                    format!(
+                        "refinement record[{idx}] (`{}`) claims prover_pinned=true with inconsistent provenance/trust_model",
+                        rec.fn_name
+                    ),
+                ));
+            }
+        } else if rec.trust_model.as_deref() == Some(TRUST_MODEL_PINNED_PROVER) {
+            return Err(RefinementError::new(
+                "E_STORE_TAMPERED",
+                format!(
+                    "refinement record[{idx}] (`{}`) claims trust_model=`{TRUST_MODEL_PINNED_PROVER}` while prover_pinned=false",
+                    rec.fn_name
                 ),
             ));
         }
@@ -625,11 +760,235 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn env_or(key: &str, default: &str) -> String {
-    std::env::var(key)
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default.to_string())
+/// Explicit prover provenance & diagnostic override options for `register-refinement`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegisterRefinementOptions {
+    /// Diagnostic-only opt-in to run an unpinned or env/path-overridden `opt` / `alive-tv` binary.
+    /// Default is `false` (fail-closed `E_REFINEMENT_UNPINNED_PROVER`).
+    /// When `true`, any resulting record is explicitly stamped `prover_pinned = false` and
+    /// `trust_model = "unpinned-dev"` (NEVER claiming pinned release provenance!).
+    pub allow_unpinned_prover: bool,
+    /// Optional explicit `opt` binary path override (treated as an override; fails closed with
+    /// `E_REFINEMENT_UNPINNED_PROVER` unless `allow_unpinned_prover == true`).
+    pub opt_bin_override: Option<PathBuf>,
+    /// Optional explicit `alive-tv` binary path override (treated as an override; fails closed
+    /// with `E_REFINEMENT_UNPINNED_PROVER` unless `allow_unpinned_prover == true`).
+    pub alive_bin_override: Option<PathBuf>,
+}
+
+/// Measured binary provenance for an executed prover/optimizer tool (`alive-tv`, `opt`, etc.).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasuredProverBinary {
+    pub tool_name: String,
+    pub requested_path: String,
+    pub canonical_path: String,
+    pub sha256: String,
+    pub version_observed: String,
+    pub nix_store_anchored: bool,
+    pub pinned_sha256_matched: bool,
+    pub env_overridden: bool,
+    pub pinned: bool,
+}
+
+fn normalize_observed_version(stdout: &str, stderr: &str) -> String {
+    let source = if !stdout.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    let joined = source
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(4)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if joined.len() > 512 {
+        joined[..512].to_string()
+    } else {
+        joined
+    }
+}
+
+fn pre_measure_prover_file(
+    tool_name: &str,
+    path: &Path,
+    expected_store_prefix: Option<&str>,
+    pinned_sha256: Option<&str>,
+    env_overridden: bool,
+) -> Result<(PathBuf, String, String, bool, bool, bool), RefinementError> {
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        RefinementError::new(
+            "E_TOOLCHAIN_FAILED",
+            format!(
+                "failed resolving {tool_name} binary `{}`: {e}",
+                path.display()
+            ),
+        )
+    })?;
+    let meta = std::fs::symlink_metadata(&canonical).map_err(|e| {
+        RefinementError::new(
+            "E_TOOLCHAIN_FAILED",
+            format!(
+                "failed stating canonical {tool_name} binary `{}`: {e}",
+                canonical.display()
+            ),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(RefinementError::new(
+            "E_TOOLCHAIN_FAILED",
+            format!(
+                "{tool_name} binary `{}` is not a regular file",
+                canonical.display()
+            ),
+        ));
+    }
+    let sha256 = crate::pcc_elf::hash_file_sha256_hex(&canonical).map_err(|e| {
+        RefinementError::new(
+            "E_TOOLCHAIN_FAILED",
+            format!(
+                "failed hashing {tool_name} binary `{}`: {}",
+                canonical.display(),
+                e.message
+            ),
+        )
+    })?;
+    let canonical_str = canonical.to_string_lossy().into_owned();
+    let nix_store_anchored = canonical_str.starts_with("/nix/store/")
+        && expected_store_prefix.is_none_or(|prefix| canonical_str.starts_with(prefix));
+    let pinned_sha256_matched = pinned_sha256.is_some_and(|pin| sha256 == pin);
+    let pinned = !env_overridden && nix_store_anchored && pinned_sha256_matched;
+    Ok((
+        canonical,
+        canonical_str,
+        sha256,
+        nix_store_anchored,
+        pinned_sha256_matched,
+        pinned,
+    ))
+}
+
+fn capture_prover_version(tool_name: &str, canonical_str: &str) -> Result<String, RefinementError> {
+    let (rc, stdout, stderr) = run_cmd_capture(canonical_str, &["--version"])?;
+    if rc != 0 {
+        return Err(RefinementError::new(
+            "E_TOOLCHAIN_FAILED",
+            format!(
+                "{tool_name} `--version` failed (rc={rc}) on `{canonical_str}`: {}",
+                stderr.trim()
+            ),
+        ));
+    }
+    let observed = normalize_observed_version(&stdout, &stderr);
+    if observed.is_empty() {
+        return Err(RefinementError::new(
+            "E_TOOLCHAIN_FAILED",
+            format!(
+                "{tool_name} `--version` on `{canonical_str}` produced empty output (refusing to fabricate version)"
+            ),
+        ));
+    }
+    Ok(observed)
+}
+
+/// Measure a prover/LLVM binary on disk (canonical path, real SHA-256, `/nix/store` anchor,
+/// release SHA-256 pin match, and actual observed `--version` output).
+pub fn measure_prover_binary(path: &Path) -> Result<MeasuredProverBinary, RefinementError> {
+    let tool_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("prover")
+        .to_string();
+    let (expected_prefix, pinned_sha) = match tool_name.as_str() {
+        "opt" => (Some(PINNED_LLVM21_STORE_PREFIX), PINNED_LLVM21_OPT_SHA256),
+        "alive-tv" => (Some(PINNED_ALIVE2_STORE_PREFIX), PINNED_ALIVE2_BINARY_SHA256),
+        _ => (None, None),
+    };
+    let (
+        _canonical,
+        canonical_str,
+        sha256,
+        nix_store_anchored,
+        pinned_sha256_matched,
+        pinned,
+    ) = pre_measure_prover_file(&tool_name, path, expected_prefix, pinned_sha, false)?;
+    let version_observed = capture_prover_version(&tool_name, &canonical_str)?;
+    Ok(MeasuredProverBinary {
+        tool_name,
+        requested_path: path.display().to_string(),
+        canonical_path: canonical_str,
+        sha256,
+        version_observed,
+        nix_store_anchored,
+        pinned_sha256_matched,
+        env_overridden: false,
+        pinned,
+    })
+}
+
+fn resolve_and_verify_prover_binary(
+    tool_name: &str,
+    path: &Path,
+    expected_store_prefix: &str,
+    pinned_sha256: Option<&str>,
+    env_overridden: bool,
+    allow_unpinned_prover: bool,
+) -> Result<MeasuredProverBinary, RefinementError> {
+    // Hash and check pin BEFORE executing any subprocess (`--version` or prover) so an
+    // unpinned/untrusted binary is NEVER executed when fail-closed rejection applies!
+    let (
+        _canonical,
+        canonical_str,
+        sha256,
+        nix_store_anchored,
+        pinned_sha256_matched,
+        pinned,
+    ) = pre_measure_prover_file(
+        tool_name,
+        path,
+        Some(expected_store_prefix),
+        pinned_sha256,
+        env_overridden,
+    )?;
+
+    if !pinned && !allow_unpinned_prover {
+        return Err(RefinementError::new(
+            E_REFINEMENT_UNPINNED_PROVER,
+            format!(
+                "refusing to execute unpinned {tool_name} binary `{canonical_str}` (sha256={sha256}, env_overridden={env_overridden}, nix_store_anchored={nix_store_anchored}, pinned_sha256_matched={pinned_sha256_matched}); pass diagnostic opt-in `allow_unpinned_prover` only for unpinned-dev runs"
+            ),
+        )
+        .with_details(json!({
+            "tool_name": tool_name,
+            "requested_path": path.display().to_string(),
+            "canonical_path": canonical_str,
+            "sha256": sha256,
+            "expected_store_prefix": expected_store_prefix,
+            "expected_pinned_sha256": pinned_sha256,
+            "env_overridden": env_overridden,
+            "nix_store_anchored": nix_store_anchored,
+            "pinned_sha256_matched": pinned_sha256_matched,
+            "store_modified": false,
+        })));
+    }
+
+    let version_observed = capture_prover_version(tool_name, &canonical_str)?;
+    Ok(MeasuredProverBinary {
+        tool_name: tool_name.to_string(),
+        requested_path: path.display().to_string(),
+        canonical_path: canonical_str,
+        sha256,
+        version_observed,
+        nix_store_anchored,
+        pinned_sha256_matched,
+        env_overridden,
+        pinned,
+    })
+}
+
+fn env_override_opt(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|s| !s.is_empty())
 }
 
 fn run_cmd_capture(bin: &str, args: &[&str]) -> Result<(i32, String, String), RefinementError> {
@@ -800,10 +1159,23 @@ fn short_hash_tag(hash: &str) -> String {
 // 1. `register-refinement`
 // ---------------------------------------------------------------------------
 
-/// Lowers `<REF.nssa>` and `<FAST.nssa>`, optimizes both via LLVM 21 `opt -passes=default<O3>`,
-/// proves directional refinement (`fast ⊑ ref`) via pinned Alive2 v21.0, and writes a signed
+/// Lowers `<REF.nssa>` and `<FAST.nssa>`, optimizes both via pinned LLVM 21 `opt -passes=default<O3>`,
+/// proves directional refinement (`fast ⊑ ref`) via pinned Alive2 (`alive-tv`), and writes a signed
 /// `RefinementRecord` into `<STORE.json>` without mutating `#H_ref`.
+///
+/// Fails closed with `E_REFINEMENT_UNPINNED_PROVER` if an env-overridden or unpinned prover/optimizer
+/// binary is supplied; use `run_register_refinement_with_options` with explicit
+/// `allow_unpinned_prover: true` for diagnostic `unpinned-dev` runs.
 pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, RefinementError> {
+    run_register_refinement_with_options(args, &RegisterRefinementOptions::default())
+}
+
+/// Same as `run_register_refinement`, with explicit `RegisterRefinementOptions` controlling
+/// diagnostic unpinned prover opt-in (`allow_unpinned_prover`) and explicit binary path overrides.
+pub fn run_register_refinement_with_options(
+    args: &RegisterRefinementArgs,
+    opts: &RegisterRefinementOptions,
+) -> Result<Value, RefinementError> {
     let t0 = Instant::now();
 
     // Load and verify existing store first so a tampered store always fails closed.
@@ -816,9 +1188,46 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
     let lowered_ref = lower_nssa_for_refinement(&args.ref_path, &args.fn_name, "reference")?;
     let lowered_impl = lower_nssa_for_refinement(&args.impl_path, &args.fn_name, "implementation")?;
 
-    let llvm_bin_dir = env_or("NOBLE_LLVM21_BIN_DIR", DEFAULT_LLVM21_BIN_DIR);
-    let opt_bin = format!("{llvm_bin_dir}/opt");
-    let alive_bin = env_or("NOBLE_ALIVE2_BIN", DEFAULT_ALIVE2_BIN);
+    let (opt_path, opt_overridden) = if let Some(p) = &opts.opt_bin_override {
+        (p.clone(), true)
+    } else if let Some(dir) = env_override_opt("NOBLE_LLVM21_BIN_DIR") {
+        (PathBuf::from(format!("{dir}/opt")), true)
+    } else {
+        (PathBuf::from(format!("{DEFAULT_LLVM21_BIN_DIR}/opt")), false)
+    };
+
+    let (alive_path, alive_overridden) = if let Some(p) = &opts.alive_bin_override {
+        (p.clone(), true)
+    } else if let Some(bin) = env_override_opt("NOBLE_ALIVE2_BIN") {
+        (PathBuf::from(bin), true)
+    } else {
+        (PathBuf::from(DEFAULT_ALIVE2_BIN), false)
+    };
+
+    // Measure SHA-256 and enforce pinning BEFORE executing either binary!
+    let opt_measured = resolve_and_verify_prover_binary(
+        "opt",
+        &opt_path,
+        PINNED_LLVM21_STORE_PREFIX,
+        PINNED_LLVM21_OPT_SHA256,
+        opt_overridden,
+        opts.allow_unpinned_prover,
+    )?;
+    let alive_measured = resolve_and_verify_prover_binary(
+        "alive-tv",
+        &alive_path,
+        PINNED_ALIVE2_STORE_PREFIX,
+        PINNED_ALIVE2_BINARY_SHA256,
+        alive_overridden,
+        opts.allow_unpinned_prover,
+    )?;
+
+    let prover_pinned = !opts.allow_unpinned_prover && opt_measured.pinned && alive_measured.pinned;
+    let trust_model = if prover_pinned {
+        TRUST_MODEL_PINNED_PROVER
+    } else {
+        TRUST_MODEL_UNPINNED_DEV
+    };
 
     let tmp = TempDirGuard::new("noble_refinement_register")?;
     let ref_raw = tmp.path.join("ref.raw.ll");
@@ -850,7 +1259,7 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
     ref_opt_args.extend(["-S", &ref_raw_s, "-o", &ref_o3_s]);
     fast_opt_args.extend(["-S", &fast_raw_s, "-o", &fast_o3_s]);
 
-    let (r_rc, _r_out, r_err) = run_cmd_capture(&opt_bin, &ref_opt_args)?;
+    let (r_rc, _r_out, r_err) = run_cmd_capture(&opt_measured.canonical_path, &ref_opt_args)?;
     if r_rc != 0 {
         return Err(RefinementError::new(
             "E_TOOLCHAIN_FAILED",
@@ -858,7 +1267,7 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
         ));
     }
 
-    let (f_rc, _f_out, f_err) = run_cmd_capture(&opt_bin, &fast_opt_args)?;
+    let (f_rc, _f_out, f_err) = run_cmd_capture(&opt_measured.canonical_path, &fast_opt_args)?;
     if f_rc != 0 {
         return Err(RefinementError::new(
             "E_TOOLCHAIN_FAILED",
@@ -871,7 +1280,7 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
     let fast_o3_text = std::fs::read_to_string(&fast_o3)
         .map_err(|e| RefinementError::new("E_IO", format!("failed reading fast.o3.ll: {e}")))?;
 
-    // Alive2 v21.0 does not yet translate LLVM 21 `noalias` pointer parameter attributes;
+    // Alive2 does not yet translate LLVM 21 `noalias` pointer parameter attributes;
     // strip `noalias ` only in the Alive2 temp copy when memory buffers are present (buffer
     // disjointness is separately enforced by Noble's affine checker + `AffineNoAliasSound.lean`).
     let stripped_noalias =
@@ -906,15 +1315,16 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
     alive_args.push(alive_ref_s);
     alive_args.push(alive_fast_s);
     let alive_arg_refs: Vec<&str> = alive_args.iter().map(String::as_str).collect();
-    let (alive_rc, alive_stdout, alive_stderr) = run_cmd_capture(&alive_bin, &alive_arg_refs)?;
+    let (alive_rc, alive_stdout, alive_stderr) =
+        run_cmd_capture(&alive_measured.canonical_path, &alive_arg_refs)?;
 
     let summary = extract_alive2_summary(&alive_stdout);
     if !alive2_output_is_sound(alive_rc, &alive_stdout) {
         return Err(RefinementError::new(
             "E_REFINEMENT_REFUTED",
             format!(
-                "Alive2 v{} refuted directional refinement #{} ⊑ #{} for `{}` (store untouched)",
-                DEFAULT_PROVER_VERSION,
+                "Alive2 ({}) refuted directional refinement #{} ⊑ #{} for `{}` (store untouched)",
+                alive_measured.version_observed,
                 &lowered_impl.content_hash[..16],
                 &lowered_ref.content_hash[..16],
                 args.fn_name
@@ -925,7 +1335,12 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
             "target_ref_hash": lowered_ref.content_hash,
             "impl_fast_hash": lowered_impl.content_hash,
             "prover": DEFAULT_PROVER,
-            "prover_version": DEFAULT_PROVER_VERSION,
+            "prover_version": alive_measured.version_observed,
+            "prover_version_observed": alive_measured.version_observed,
+            "prover_binary_path": alive_measured.canonical_path,
+            "prover_binary_sha256": alive_measured.sha256,
+            "prover_pinned": prover_pinned,
+            "trust_model": trust_model,
             "exit_code": alive_rc,
             "alive2_summary": summary,
             "alive2_stdout": alive_stdout,
@@ -958,7 +1373,15 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
 
     let proof_payload = json!({
         "prover": DEFAULT_PROVER,
-        "prover_version": DEFAULT_PROVER_VERSION,
+        "prover_version": alive_measured.version_observed,
+        "prover_binary_path": alive_measured.canonical_path,
+        "prover_binary_sha256": alive_measured.sha256,
+        "prover_version_observed": alive_measured.version_observed,
+        "opt_binary_path": opt_measured.canonical_path,
+        "opt_binary_sha256": opt_measured.sha256,
+        "opt_version_observed": opt_measured.version_observed,
+        "prover_pinned": prover_pinned,
+        "trust_model": trust_model,
         "direction": REFINEMENT_DIRECTION_REFINES,
         "fn_name": args.fn_name,
         "target_ref_hash": lowered_ref.content_hash,
@@ -987,7 +1410,7 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
         impl_fast_hash: lowered_impl.content_hash.clone(),
         direction: REFINEMENT_DIRECTION_REFINES.to_string(),
         prover: DEFAULT_PROVER.to_string(),
-        prover_version: DEFAULT_PROVER_VERSION.to_string(),
+        prover_version: alive_measured.version_observed.clone(),
         target_triple: args.target_triple.clone(),
         target_cpu: args.target_cpu.clone(),
         fast_math: false,
@@ -1003,6 +1426,14 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
         required_out_bytes: args.required_out_bytes,
         requires_avx2_popcnt: args.requires_avx2_popcnt,
         requires_avx512bw: args.requires_avx512bw,
+        prover_binary_path: Some(alive_measured.canonical_path.clone()),
+        prover_binary_sha256: Some(alive_measured.sha256.clone()),
+        prover_version_observed: Some(alive_measured.version_observed.clone()),
+        opt_binary_path: Some(opt_measured.canonical_path.clone()),
+        opt_binary_sha256: Some(opt_measured.sha256.clone()),
+        opt_version_observed: Some(opt_measured.version_observed.clone()),
+        prover_pinned,
+        trust_model: Some(trust_model.to_string()),
         record_blake3: String::new(),
     };
     record.record_blake3 = compute_record_blake3(&record);
@@ -1061,6 +1492,14 @@ pub fn run_register_refinement(args: &RegisterRefinementArgs) -> Result<Value, R
         "impl_fast_short": short_hash_tag(&record.impl_fast_hash),
         "relation": format!("{} {} {}", short_hash_tag(&record.impl_fast_hash), rel_op, short_hash_tag(&record.target_ref_hash)),
         "proof_scope": record.proof_scope,
+        "prover_pinned": record.prover_pinned,
+        "trust_model": record.trust_model,
+        "prover_binary_path": record.prover_binary_path,
+        "prover_binary_sha256": record.prover_binary_sha256,
+        "prover_version_observed": record.prover_version_observed,
+        "opt_binary_path": record.opt_binary_path,
+        "opt_binary_sha256": record.opt_binary_sha256,
+        "opt_version_observed": record.opt_version_observed,
         "record": record,
         "elapsed_ms": elapsed_ms,
     }))
@@ -2133,6 +2572,14 @@ mod tests {
             required_out_bytes: None,
             requires_avx2_popcnt: None,
             requires_avx512bw: None,
+            prover_binary_path: None,
+            prover_binary_sha256: None,
+            prover_version_observed: None,
+            opt_binary_path: None,
+            opt_binary_sha256: None,
+            opt_version_observed: None,
+            prover_pinned: false,
+            trust_model: None,
             record_blake3: String::new(),
         };
         rec.record_blake3 = compute_record_blake3(&rec);
@@ -2718,5 +3165,211 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
         )
         .unwrap_err();
         assert_eq!(err_gt.code, "E_REFINEMENT_SCOPE_EXCEEDED");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpinned_prover_fails_closed_by_default_and_downgrades_with_explicit_opt_in() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDirGuard::new("noble_ref_prover_pin").unwrap();
+        let ref_nssa = tmp.path.join("ref.nssa");
+        let impl_nssa = tmp.path.join("impl.nssa");
+        let store_path = tmp.path.join("refinements.json");
+        let marker_path = tmp.path.join("fake_prover_was_executed");
+
+        let nssa_src = "\
+fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
+  %m = i64.mul %b, 26
+  %s = i64.add %a, %m
+  %r = i64.mul %s, 65536
+  ret %r
+}
+";
+        std::fs::write(&ref_nssa, nssa_src).unwrap();
+        std::fs::write(&impl_nssa, nssa_src).unwrap();
+
+        // Create a fake unpinned `opt` and `alive-tv` script in temp dir
+        let fake_opt = tmp.path.join("opt");
+        let fake_opt_body = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               echo \"fake-opt 99.1-unpinned-test\"\n\
+               exit 0\n\
+             fi\n\
+             echo executed >> \"{}\"\n\
+             in_file=\"\"\n\
+             out_file=\"\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"-o\" ]; then\n\
+                 out_file=\"$2\"\n\
+                 shift 2\n\
+               elif [ \"$1\" = \"-S\" ]; then\n\
+                 in_file=\"$2\"\n\
+                 shift 2\n\
+               else\n\
+                 shift\n\
+               fi\n\
+             done\n\
+             cp \"$in_file\" \"$out_file\"\n",
+            marker_path.display()
+        );
+        std::fs::write(&fake_opt, &fake_opt_body).unwrap();
+        std::fs::set_permissions(&fake_opt, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fake_alive = tmp.path.join("alive-tv");
+        let fake_alive_body = format!(
+            "#!/bin/sh\n\
+             echo executed >> \"{}\"\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               echo \"fake-alive2 9.9.9-unpinned-test\"\n\
+               exit 0\n\
+             fi\n\
+             echo \"Transformation seems to be correct!\"\n\
+             echo \"  1 correct transformations\"\n\
+             echo \"  0 incorrect transformations\"\n\
+             echo \"  0 failed-to-prove transformations\"\n\
+             echo \"  0 Alive2 errors\"\n",
+            marker_path.display()
+        );
+        std::fs::write(&fake_alive, &fake_alive_body).unwrap();
+        std::fs::set_permissions(&fake_alive, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let expected_opt_sha = crate::pcc_elf::hash_file_sha256_hex(&fake_opt).unwrap();
+        let expected_alive_sha = crate::pcc_elf::hash_file_sha256_hex(&fake_alive).unwrap();
+
+        // Also test real pinned LLVM 21.1.8 opt if present on this host
+        let real_opt_path = PathBuf::from(format!("{DEFAULT_LLVM21_BIN_DIR}/opt"));
+        if real_opt_path.exists() {
+            let measured_real_opt = measure_prover_binary(&real_opt_path)
+                .expect("measuring pinned LLVM 21.1.8 opt must succeed");
+            assert_eq!(
+                Some(measured_real_opt.sha256.as_str()),
+                PINNED_LLVM21_OPT_SHA256
+            );
+            assert!(measured_real_opt.nix_store_anchored);
+            assert!(measured_real_opt.pinned_sha256_matched);
+            assert!(measured_real_opt.pinned);
+            assert!(measured_real_opt.version_observed.contains("21.1.8"));
+        }
+
+        let reg_args = RegisterRefinementArgs {
+            store_path: store_path.clone(),
+            ref_path: ref_nssa,
+            impl_path: impl_nssa,
+            fn_name: "rwkv7_offset_poly".to_string(),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            unroll: None,
+            assurance_tier: None,
+            pcc_proof_cache_key: None,
+            proof_scope: Some(ProofScope::LoopFree),
+            stmt_blake3: None,
+            required_out_bytes: None,
+            requires_avx2_popcnt: None,
+            requires_avx512bw: None,
+        };
+
+        // (a) Fake/unpinned prover executable MUST fail closed by default (E_REFINEMENT_UNPINNED_PROVER)
+        //     and MUST NOT execute the unpinned binary or create the store file!
+        let err_unpinned = run_register_refinement_with_options(
+            &reg_args,
+            &RegisterRefinementOptions {
+                allow_unpinned_prover: false,
+                opt_bin_override: Some(fake_opt.clone()),
+                alive_bin_override: Some(fake_alive.clone()),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_unpinned.code, E_REFINEMENT_UNPINNED_PROVER);
+        assert!(
+            !marker_path.exists(),
+            "fail-closed rejection MUST occur BEFORE executing unpinned prover/opt binaries!"
+        );
+        assert!(
+            !store_path.exists(),
+            "fail-closed rejection MUST NOT create or modify the refinement store"
+        );
+
+        // (b) Even with pinned real `opt` (if installed) and fake `alive-tv`, default MUST fail closed!
+        if real_opt_path.exists() {
+            let err_unpinned_alive = run_register_refinement_with_options(
+                &reg_args,
+                &RegisterRefinementOptions {
+                    allow_unpinned_prover: false,
+                    opt_bin_override: None,
+                    alive_bin_override: Some(fake_alive.clone()),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err_unpinned_alive.code, E_REFINEMENT_UNPINNED_PROVER);
+            assert!(!marker_path.exists());
+        }
+
+        // (c) With explicit diagnostic opt-in (`allow_unpinned_prover: true`), it runs and records
+        //     the ACTUAL measured binary SHA-256 and observed `--version` (NEVER hardcoded "21.0")
+        //     with `prover_pinned == false` and `trust_model == "unpinned-dev"`!
+        let res = run_register_refinement_with_options(
+            &reg_args,
+            &RegisterRefinementOptions {
+                allow_unpinned_prover: true,
+                opt_bin_override: Some(fake_opt.clone()),
+                alive_bin_override: Some(fake_alive.clone()),
+            },
+        )
+        .expect("explicit diagnostic opt-in must succeed on fake prover");
+
+        assert_eq!(res["verified"], true);
+        assert_eq!(res["prover_pinned"], false);
+        assert_eq!(res["trust_model"], TRUST_MODEL_UNPINNED_DEV);
+        assert_eq!(res["prover_binary_sha256"], expected_alive_sha);
+        assert_eq!(
+            res["prover_version_observed"],
+            "fake-alive2 9.9.9-unpinned-test"
+        );
+        assert_eq!(res["opt_binary_sha256"], expected_opt_sha);
+        assert_eq!(res["opt_version_observed"], "fake-opt 99.1-unpinned-test");
+
+        let loaded = load_and_verify_store(&store_path).expect("saved store must verify cleanly");
+        assert_eq!(loaded.records.len(), 1);
+        let rec = &loaded.records[0];
+        assert!(!rec.prover_pinned);
+        assert_eq!(rec.trust_model.as_deref(), Some(TRUST_MODEL_UNPINNED_DEV));
+        assert_eq!(
+            rec.prover_binary_sha256.as_deref(),
+            Some(expected_alive_sha.as_str())
+        );
+        assert_eq!(
+            rec.prover_version_observed.as_deref(),
+            Some("fake-alive2 9.9.9-unpinned-test")
+        );
+        assert_eq!(
+            rec.prover_version, "fake-alive2 9.9.9-unpinned-test",
+            "prover_version MUST reflect observed output, NEVER hardcoded 21.0"
+        );
+        assert_ne!(rec.prover_version, DEFAULT_PROVER_VERSION);
+        assert_eq!(
+            rec.opt_binary_sha256.as_deref(),
+            Some(expected_opt_sha.as_str())
+        );
+        assert_eq!(
+            rec.opt_version_observed.as_deref(),
+            Some("fake-opt 99.1-unpinned-test")
+        );
+
+        // (d) Tampering `prover_pinned: false -> true` or `trust_model: "unpinned-dev" -> "pinned-prover"`
+        //     in store JSON MUST fail closed with E_STORE_TAMPERED!
+        let raw_json = std::fs::read_to_string(&store_path).unwrap();
+        let tampered_pinned = raw_json.replacen("\"prover_pinned\": false", "\"prover_pinned\": true", 1);
+        let tampered_path = tmp.path.join("tampered_pinned.json");
+        std::fs::write(&tampered_path, tampered_pinned).unwrap();
+        let err_tamper = load_and_verify_store(&tampered_path).unwrap_err();
+        assert_eq!(err_tamper.code, "E_STORE_TAMPERED");
+
+        let tampered_tm = raw_json.replacen(TRUST_MODEL_UNPINNED_DEV, TRUST_MODEL_PINNED_PROVER, 1);
+        let tampered_tm_path = tmp.path.join("tampered_tm.json");
+        std::fs::write(&tampered_tm_path, tampered_tm).unwrap();
+        let err_tamper_tm = load_and_verify_store(&tampered_tm_path).unwrap_err();
+        assert_eq!(err_tamper_tm.code, "E_STORE_TAMPERED");
     }
 }

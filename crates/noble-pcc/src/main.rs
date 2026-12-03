@@ -3,9 +3,12 @@
 use std::path::PathBuf;
 
 use noble_pcc::cli::{
-    cli_arg_val, cli_arg_val_checked, cli_has_flag, parse_lean_trust_options, try_dispatch_pcc_cli,
+    cli_arg_val_checked, cli_arg_vals, cli_has_flag, parse_lean_trust_options, try_dispatch_pcc_cli,
 };
-use noble_pcc::linkset::{authorize_now, check_locked, AdmitPolicy, LinksetManifest};
+use noble_pcc::linkset::{
+    authorize_now, authorize_now_with_receipts, check_locked, AdmitPolicy, LinksetManifest,
+    NodeReceiptAttestation,
+};
 use noble_pcc::pcc_elf::{PccElfError, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR};
 use noble_pcc::pcc_linked::{
     list_contracts_json, run_verify_linked_pcc_with_profile, VerifyLinkedPccArgs,
@@ -15,6 +18,11 @@ use noble_pcc::pcc_store_world::{
     run_verify_store_world_pcc_with_registration, StoreWorldProgram, StoreWorldVerifySpec,
     VerifyStoreWorldPccArgs, DEFAULT_STORE_WORLD_LEAN_TIMEOUT_MS,
 };
+use noble_pcc::refinement_store::{
+    parse_u64_dec_or_hex, run_register_refinement_with_options, ProofScope, RegisterRefinementArgs,
+    RegisterRefinementOptions, DEFAULT_TARGET_CPU,
+};
+use noble_ssa::ir::X86_64_TRIPLE;
 use noble_ssa::nssa_call_ir::TargetIsaProfile;
 
 fn print_usage() {
@@ -27,7 +35,7 @@ fn print_usage() {
            verify-linked-pcc       Verify compositional linked ELF64 binary (validateLinkedBinary + checkProgSafe + nanoda_bin 8MB + --target-profile)\n\
            verify-store-world-pcc  Verify NSSA-2A StoreWorld linked ELF64 binary (validateStoreWorldLinked_sound + checkStoreWorldSafe_sound + nanoda_bin 8MB + leanchecker-paranoid)\n\
            check-linkset           Verify locked linkset manifest C1–C4, C6–C7 + noble-linkset/v1 BLAKE3 integrity\n\
-           admit-linkset           Verify locked linkset + C5 runtime policy admission (--policy <POLICY.json>) without mutating linkset_blake3\n\
+           admit-linkset           Verify locked linkset + C5 runtime policy admission (--policy <POLICY.json> [--receipt-bundle <BUNDLE.json>]... [--require-independent-kernel]) without mutating linkset_blake3\n\
            list-contracts          List canonical content-addressed abstract contracts (contract_blake3) & admitted implementations\n\
            coverage-report         Emit canonical loader-view ELF64 PF_X coverage report from verified PCC receipts\n\
            check-coverage-gate     Fail-closed CI monotonicity gate on absolute unverified_text_bytes\n\
@@ -36,7 +44,7 @@ fn print_usage() {
            prove-mem-btv           Prove & embed memory/loop/SIMD ELF64 BTV note\n\
            verify-nanoda-export    Independently verify a Lean NDJSON export with nanoda_bin\n\
            verify-elf              Verify FFI ELF64 `.note.noble.cert` integrity receipt\n\
-           register-refinement     Register a verified SSA refinement in BLAKE3 store\n\
+           register-refinement     Register a verified SSA refinement in BLAKE3 store (pinned prover by default; --allow-unpinned-prover for unpinned-dev diagnostics)\n\
            resolve-pinned          Resolve a pinned implementation from BLAKE3 store\n\
            resolve-and-check-call  Resolve callee by BLAKE3 hash & check call preconditions\n\
            propagate-hash          Propagate hash updates across namespace/files\n\
@@ -296,25 +304,56 @@ fn dispatch_admit_linkset(rest: &[String]) {
                 "status": "error",
                 "admitted": false,
                 "error_code": "E_USAGE",
-                "error": "admit-linkset requires <MANIFEST.json> --policy <POLICY.json>"
+                "error": "admit-linkset requires <MANIFEST.json> --policy <POLICY.json> [--receipt-bundle <BUNDLE.json>]... [--require-independent-kernel]"
             })
         );
         std::process::exit(2);
     };
-    let Some(policy_path) =
-        cli_arg_val(&rest[1..], "--policy").filter(|s| !s.trim().is_empty() && !s.starts_with("--"))
-    else {
-        println!(
-            "{}",
-            serde_json::json!({
-                "status": "error",
-                "admitted": false,
-                "error_code": "E_USAGE",
-                "error": "admit-linkset requires --policy <POLICY.json>"
-            })
-        );
-        std::process::exit(2);
+    let flags = &rest[1..];
+    let policy_path = match cli_arg_val_checked(flags, "--policy") {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "admitted": false,
+                    "error_code": "E_USAGE",
+                    "error": "admit-linkset requires --policy <POLICY.json>"
+                })
+            );
+            std::process::exit(2);
+        }
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "admitted": false,
+                    "error_code": err.code,
+                    "error": err.message,
+                })
+            );
+            std::process::exit(2);
+        }
     };
+    let bundle_paths = match cli_arg_vals(flags, "--receipt-bundle") {
+        Ok(v) => v,
+        Err(msg) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "admitted": false,
+                    "error_code": "E_USAGE",
+                    "error": msg,
+                })
+            );
+            std::process::exit(2);
+        }
+    };
+    let require_independent_kernel = cli_has_flag(flags, "--require-independent-kernel");
+
     let raw_manifest = match std::fs::read_to_string(manifest_path) {
         Ok(s) => s,
         Err(e) => {
@@ -375,7 +414,77 @@ fn dispatch_admit_linkset(rest: &[String]) {
             std::process::exit(1);
         }
     };
-    match authorize_now(&manifest, &policy) {
+
+    if bundle_paths.is_empty() {
+        // Structural/policy-only check: NEVER returns `admitted: true` or
+        // `certificate_bundles_verified: true`!
+        match authorize_now(&manifest, &policy) {
+            Ok(receipt) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                );
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "rejected",
+                        "admitted": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                    }))
+                    .unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    // Genuine receipt-backed admission: every bundle MUST pass consumer PCC verification into a
+    // sealed `NodeReceiptAttestation` before calling `authorize_now_with_receipts`.
+    let mut attestations = Vec::with_capacity(bundle_paths.len());
+    for bp in &bundle_paths {
+        let raw_bundle = match std::fs::read_to_string(bp) {
+            Ok(s) => s,
+            Err(e) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "admitted": false,
+                        "error_code": "E_IO",
+                        "error": format!("failed reading receipt bundle `{bp}`: {e}")
+                    })
+                );
+                std::process::exit(2);
+            }
+        };
+        match NodeReceiptAttestation::verify_from_receipt_bundle_json(
+            &raw_bundle,
+            None,
+            require_independent_kernel,
+        ) {
+            Ok(att) => attestations.push(att),
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "rejected",
+                        "admitted": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                    }))
+                    .unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+
+    match authorize_now_with_receipts(&manifest, &policy, &attestations, require_independent_kernel)
+    {
         Ok(receipt) => {
             println!(
                 "{}",
@@ -392,6 +501,117 @@ fn dispatch_admit_linkset(rest: &[String]) {
                     "error": err.message,
                 }))
                 .unwrap_or_default()
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+fn parse_register_refinement_cli(
+    rest: &[String],
+) -> Result<(RegisterRefinementArgs, RegisterRefinementOptions), PccElfError> {
+    let store_path = cli_arg_val_checked(rest, "--store")?
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            PccElfError::new("E_USAGE", "register-refinement requires --store <STORE.json>")
+        })?;
+    let ref_path = cli_arg_val_checked(rest, "--ref")?
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            PccElfError::new("E_USAGE", "register-refinement requires --ref <REF.nssa>")
+        })?;
+    let impl_path = cli_arg_val_checked(rest, "--impl")?
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            PccElfError::new("E_USAGE", "register-refinement requires --impl <FAST.nssa>")
+        })?;
+    let fn_name = cli_arg_val_checked(rest, "--fn")?.ok_or_else(|| {
+        PccElfError::new("E_USAGE", "register-refinement requires --fn <NAME>")
+    })?;
+    let target_cpu = cli_arg_val_checked(rest, "--target-cpu")?
+        .unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
+    let target_triple = cli_arg_val_checked(rest, "--target-triple")?
+        .unwrap_or_else(|| X86_64_TRIPLE.to_string());
+    let unroll = match cli_arg_val_checked(rest, "--unroll")? {
+        Some(raw) => Some(raw.trim().parse::<u32>().map_err(|_| {
+            PccElfError::new("E_USAGE", format!("invalid --unroll `{raw}` (expected u32)"))
+        })?),
+        None => None,
+    };
+    let assurance_tier = cli_arg_val_checked(rest, "--assurance-tier")?;
+    let pcc_proof_cache_key = cli_arg_val_checked(rest, "--pcc-cache-key")?;
+    let stmt_blake3 = cli_arg_val_checked(rest, "--stmt-blake3")?;
+    let required_out_bytes = match cli_arg_val_checked(rest, "--required-out-bytes")? {
+        Some(raw) => Some(
+            parse_u64_dec_or_hex(&raw, "--required-out-bytes")
+                .map_err(|e| PccElfError::new(e.code, e.message))?,
+        ),
+        None => None,
+    };
+    let proof_scope = match cli_arg_val_checked(rest, "--proof-scope")? {
+        Some(raw) => Some(
+            ProofScope::parse_cli(&raw).map_err(|e| PccElfError::new(e.code, e.message))?,
+        ),
+        None => None,
+    };
+    let requires_avx2_popcnt = if cli_has_flag(rest, "--requires-avx2-popcnt") {
+        Some(true)
+    } else {
+        None
+    };
+    let requires_avx512bw = if cli_has_flag(rest, "--requires-avx512bw") {
+        Some(true)
+    } else {
+        None
+    };
+    let allow_unpinned_prover = cli_has_flag(rest, "--allow-unpinned-prover");
+
+    let args = RegisterRefinementArgs {
+        store_path,
+        ref_path,
+        impl_path,
+        fn_name,
+        target_cpu,
+        target_triple,
+        unroll,
+        assurance_tier,
+        pcc_proof_cache_key,
+        proof_scope,
+        stmt_blake3,
+        required_out_bytes,
+        requires_avx2_popcnt,
+        requires_avx512bw,
+    };
+    let opts = RegisterRefinementOptions {
+        allow_unpinned_prover,
+        opt_bin_override: None,
+        alive_bin_override: None,
+    };
+    Ok((args, opts))
+}
+
+fn dispatch_register_refinement(rest: &[String]) {
+    let (rargs, opts) = match parse_register_refinement_cli(rest) {
+        Ok(v) => v,
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "verified": false,
+                    "code": err.code,
+                    "error": err.message,
+                })
+            );
+            std::process::exit(2);
+        }
+    };
+    match run_register_refinement_with_options(&rargs, &opts) {
+        Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
             );
             std::process::exit(1);
         }
@@ -681,6 +901,19 @@ fn main() {
         dispatch_verify_store_world_pcc(&args[2..]);
         return;
     }
+    if args.get(1).map(String::as_str) == Some("register-refinement") {
+        dispatch_register_refinement(&args[2..]);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("refinement-store")
+        && matches!(
+            args.get(2).map(String::as_str),
+            Some("register" | "register-refinement")
+        )
+    {
+        dispatch_register_refinement(&args[3..]);
+        return;
+    }
     if try_dispatch_pcc_cli(&args) {
         return;
     }
@@ -694,6 +927,37 @@ mod tests {
 
     fn to_args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn register_refinement_cli_defaults_to_strict_pinned_prover() {
+        let (args, opts) = parse_register_refinement_cli(&to_args(&[
+            "--store",
+            "store.json",
+            "--ref",
+            "ref.nssa",
+            "--impl",
+            "fast.nssa",
+            "--fn",
+            "rwkv7_offset_poly",
+        ]))
+        .expect("valid register-refinement CLI args");
+        assert_eq!(args.fn_name, "rwkv7_offset_poly");
+        assert!(!opts.allow_unpinned_prover);
+
+        let (_args2, opts2) = parse_register_refinement_cli(&to_args(&[
+            "--store",
+            "store.json",
+            "--ref",
+            "ref.nssa",
+            "--impl",
+            "fast.nssa",
+            "--fn",
+            "rwkv7_offset_poly",
+            "--allow-unpinned-prover",
+        ]))
+        .expect("diagnostic opt-in flag parsed");
+        assert!(opts2.allow_unpinned_prover);
     }
 
     #[test]
