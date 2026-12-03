@@ -3,167 +3,229 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Noble Snake — 100% Pure Noble SSA WebAssembly Arcade</title>
+  <title>NOBLE — Snake</title>
   <style>
     :root {
-      --bg: #080b10;
-      --panel: #0e131b;
-      --panel-alt: #131a25;
-      --border: #1e293b;
-      --border-hi: #334155;
-      --text: #e2e8f0;
-      --muted: #8b9bb4;
-      --accent: #38bdf8;
-      --green: #34d399;
-      --amber: #fbbf24;
-      --red: #f87171;
-      --mono: ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      --bg: #ffffff;
+      --surface: #f7f7f8;
+      --surface-alt: #f0f0f2;
+      --ink: #0b0b0c;
+      --ink-2: #3a3a40;
+      --muted: #64646c;
+      --rule: #d8d8de;
+      --rule-light: #e9e9ee;
+      --rule-strong: #0b0b0c;
+      --cobalt: #0047ab;
+      --cobalt-dark: #003580;
+      --cobalt-tint: #eef3fb;
+      --cobalt-rule: #9eb8e4;
+      --err: #b91c1c;
+      --err-tint: #fef2f2;
+      --err-rule: #e6a6a6;
+      --sans: 'Helvetica Neue', Helvetica, -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
+      --mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace;
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
 
     html, body {
       min-height: 100%;
-      background: radial-gradient(circle at 50% 0%, #101927 0%, var(--bg) 62%);
-      color: var(--text);
+      background: var(--bg);
+      color: var(--ink);
       font-family: var(--sans);
       font-size: 13px;
-      line-height: 1.45;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
 
-    .shell {
-      display: flex;
-      flex-direction: column;
-      min-height: 100vh;
+    button, select {
+      font: inherit;
+      color: inherit;
     }
 
-    /* Top Hardware Telemetry Rail */
-    .rail {
+    code {
+      font-family: var(--mono);
+      font-size: 0.92em;
+    }
+
+    /* ================= SHARED TOPBAR ================= */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
       display: flex;
+      align-items: stretch;
+      justify-content: space-between;
+      gap: 20px;
+      padding: 0 20px;
+      min-height: 48px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule-strong);
       flex-wrap: wrap;
-      align-items: center;
-      gap: 10px;
-      padding: 10px 18px;
-      background: linear-gradient(180deg, #111824 0%, #0c1119 100%);
-      border-bottom: 1px solid var(--border);
     }
 
     .brand {
-      display: flex;
+      display: inline-flex;
       align-items: center;
-      gap: 9px;
-      font-family: var(--mono);
-      font-weight: 700;
-      letter-spacing: 0.05em;
-      font-size: 13.5px;
-      color: #f8fafc;
+      font-family: var(--sans);
+      font-weight: 800;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      text-decoration: none;
+      white-space: nowrap;
+      padding: 10px 0;
     }
 
-    .brand-dot {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      background: var(--green);
-      box-shadow: 0 0 10px var(--green);
+    .brand:hover {
+      color: var(--cobalt);
     }
 
-    .subtitle {
-      font-family: var(--mono);
-      font-size: 11px;
-      color: var(--muted);
-      padding-left: 10px;
-      border-left: 1px solid var(--border);
-    }
-
-    .rail-pills {
+    .nav {
       display: flex;
+      align-items: stretch;
+      gap: 18px;
       flex-wrap: wrap;
+    }
+
+    .nav-link {
+      display: inline-flex;
       align-items: center;
-      gap: 7px;
-      margin-left: auto;
+      padding: 0 2px;
+      min-height: 46px;
+      border-bottom: 2px solid transparent;
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--muted);
+      text-decoration: none;
+      white-space: nowrap;
+      transition: color 0.14s ease-out, border-color 0.14s ease-out;
+    }
+
+    .nav-link:hover {
+      color: var(--ink);
+    }
+
+    .nav-link.active {
+      color: var(--ink);
+      font-weight: 700;
+      border-bottom: 2px solid var(--cobalt);
+    }
+
+    /* ================= MAIN STAGE ================= */
+    .stage {
+      width: 100%;
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 28px 20px 56px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    .page-head {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--rule-strong);
+    }
+
+    .page-head h1 {
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      color: var(--ink);
+      line-height: 1.15;
+    }
+
+    .page-lead {
+      font-size: 14px;
+      color: var(--ink-2);
+      margin-top: 6px;
+      max-width: 720px;
+    }
+
+    .telemetry-strip {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      border-top: 1px solid var(--rule);
+      padding-top: 10px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
     }
 
     .pill {
-      font-family: var(--mono);
-      font-size: 11px;
-      padding: 3px 9px;
-      border-radius: 4px;
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
+      display: inline-flex;
+      align-items: baseline;
+      gap: 5px;
+      padding: 2px 14px 2px 0;
+      margin-right: 14px;
+      border-right: 1px solid var(--rule);
       color: var(--muted);
       white-space: nowrap;
     }
 
+    .pill:last-child {
+      border-right: 0;
+      margin-right: 0;
+      padding-right: 0;
+    }
+
     .pill b {
-      color: var(--text);
-      font-weight: 600;
+      color: var(--ink);
+      font-weight: 700;
     }
 
     .pill.state-live {
-      background: rgba(52, 211, 153, 0.12);
-      border-color: rgba(52, 211, 153, 0.45);
-      color: var(--green);
+      color: var(--cobalt);
       font-weight: 700;
     }
 
     .pill.state-paused {
-      background: rgba(251, 191, 36, 0.14);
-      border-color: rgba(251, 191, 36, 0.5);
-      color: var(--amber);
+      color: var(--ink);
       font-weight: 700;
     }
 
     .pill.state-gameover {
-      background: rgba(248, 113, 113, 0.15);
-      border-color: rgba(248, 113, 113, 0.55);
-      color: var(--red);
+      color: var(--err);
       font-weight: 700;
     }
 
-    /* Main Arcade Workspace */
-    .stage {
-      width: 100%;
-      max-width: 1040px;
-      margin: 0 auto;
-      padding: 20px 18px 28px;
-      display: flex;
-      flex-direction: column;
-      gap: 18px;
-    }
-
+    /* ================= ARCADE 2-COLUMN SWISS GRID ================= */
     .arcade-grid {
       display: grid;
-      grid-template-columns: minmax(320px, 536px) minmax(280px, 1fr);
-      gap: 18px;
-      align-items: start;
+      grid-template-columns: minmax(320px, 520px) minmax(280px, 1fr);
+      gap: 1px;
+      background: var(--rule);
+      border: 1px solid var(--rule);
+      align-items: stretch;
     }
 
     @media (max-width: 880px) {
-      .arcade-grid {
-        grid-template-columns: 1fr;
-      }
+      .arcade-grid { grid-template-columns: 1fr; }
     }
 
-    /* Crisp Pixelated Arcade Bezel */
-    .bezel-card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px;
-      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+    .bezel-pane {
+      background: var(--bg);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
     }
 
     .canvas-wrap {
       position: relative;
       width: 100%;
-      max-width: 512px;
+      max-width: 488px;
       aspect-ratio: 1 / 1;
       margin: 0 auto;
-      border-radius: 6px;
-      overflow: hidden;
-      background: #06090e;
-      box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.2), 0 0 28px rgba(52, 211, 153, 0.08);
+      border: 1px solid var(--rule-strong);
+      background: var(--ink);
     }
 
     #arcade-canvas {
@@ -183,8 +245,7 @@
       align-items: center;
       justify-content: center;
       gap: 8px;
-      background: rgba(8, 11, 16, 0.62);
-      backdrop-filter: blur(2px);
+      background: rgba(255, 255, 255, 0.88);
       text-align: center;
       padding: 20px;
       cursor: pointer;
@@ -196,20 +257,18 @@
 
     .overlay-title {
       font-family: var(--mono);
-      font-size: 24px;
+      font-size: 22px;
       font-weight: 800;
-      letter-spacing: 0.1em;
-      color: #f8fafc;
-      text-shadow: 0 2px 16px rgba(0, 0, 0, 0.8);
+      letter-spacing: 0.08em;
+      color: var(--ink);
     }
 
     .overlay-sub {
       font-family: var(--mono);
       font-size: 12px;
-      color: var(--text);
-      background: rgba(14, 19, 27, 0.85);
-      border: 1px solid var(--border-hi);
-      border-radius: 6px;
+      color: var(--ink-2);
+      background: var(--bg);
+      border: 1px solid var(--rule-strong);
       padding: 6px 12px;
     }
 
@@ -219,56 +278,69 @@
       justify-content: space-between;
       align-items: center;
       gap: 8px;
-      margin-top: 10px;
-      padding-top: 9px;
-      border-top: 1px solid var(--border);
+      padding-top: 10px;
+      border-top: 1px solid var(--rule-light);
       font-family: var(--mono);
       font-size: 11px;
       color: var(--muted);
     }
 
-    .bezel-footer span b {
-      color: var(--text);
+    .bezel-footer b {
+      color: var(--ink);
     }
 
-    /* Right HUD & Controls Column */
+    /* ================= RIGHT HUD & CONTROLS ================= */
     .hud-col {
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .pane + .pane {
+      border-top: 1px solid var(--rule);
+    }
+
+    .pane-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .pane-title {
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .pane-sub {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .pane-body {
+      padding: 16px;
       display: flex;
       flex-direction: column;
       gap: 14px;
     }
 
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 14px;
-    }
-
-    .card-title {
-      font-family: var(--mono);
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: var(--muted);
-      margin-bottom: 10px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-
     .score-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      gap: 8px;
+      gap: 1px;
+      background: var(--rule);
+      border: 1px solid var(--rule);
     }
 
     .metric-box {
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 9px 10px;
+      background: var(--surface);
+      padding: 10px 12px;
       display: flex;
       flex-direction: column;
       gap: 3px;
@@ -278,7 +350,7 @@
       font-family: var(--mono);
       font-size: 10px;
       text-transform: uppercase;
-      letter-spacing: 0.06em;
+      letter-spacing: 0.05em;
       color: var(--muted);
     }
 
@@ -286,187 +358,204 @@
       font-family: var(--mono);
       font-size: 20px;
       font-weight: 800;
-      color: #f8fafc;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
     }
 
-    .metric-val.accent-green { color: var(--green); }
-    .metric-val.accent-amber { color: var(--amber); }
-    .metric-val.accent-sky { color: var(--accent); font-size: 16px; padding-top: 3px; }
+    .metric-val.cobalt {
+      color: var(--cobalt);
+    }
 
     .kv-list {
-      margin-top: 10px;
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 6px 10px;
+      display: flex;
+      flex-direction: column;
+      border-top: 1px solid var(--rule);
+      border-bottom: 1px solid var(--rule);
       font-family: var(--mono);
-      font-size: 11px;
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
     }
 
     .kv-row {
       display: flex;
       justify-content: space-between;
-      gap: 6px;
-      padding: 4px 8px;
-      background: rgba(19, 26, 37, 0.7);
-      border: 1px solid rgba(30, 41, 59, 0.8);
-      border-radius: 5px;
+      gap: 12px;
+      padding: 6px 0;
+      border-bottom: 1px solid var(--rule-light);
+    }
+
+    .kv-row:last-child {
+      border-bottom: 0;
     }
 
     .kv-row .k { color: var(--muted); }
-    .kv-row .v { color: var(--text); font-weight: 600; }
-    .kv-row.full { grid-column: 1 / -1; }
+    .kv-row .v { color: var(--ink); font-weight: 600; }
 
-    /* Controls & D-Pad */
+    /* ================= CONTROLS & D-PAD ================= */
     .controls-row {
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
       align-items: center;
-      margin-bottom: 12px;
     }
 
     .btn, .select-ctrl {
+      appearance: none;
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink);
+      background: var(--bg);
+      border: 1px solid var(--rule);
+      border-radius: 0;
+      padding: 7px 12px;
+      cursor: pointer;
+      user-select: none;
+      transition: border-color 0.14s ease-out, background-color 0.14s ease-out, color 0.14s ease-out;
+    }
+
+    .select-ctrl {
       font-family: var(--mono);
       font-size: 11.5px;
-      color: var(--text);
-      background: var(--panel-alt);
-      border: 1px solid var(--border-hi);
-      border-radius: 6px;
-      padding: 6px 11px;
-      cursor: pointer;
-      transition: border-color 0.12s, background 0.12s, transform 0.06s;
-      user-select: none;
+      font-weight: 500;
     }
 
     .btn:hover, .select-ctrl:hover {
-      border-color: var(--accent);
-      background: #182334;
-    }
-
-    .btn:active {
-      transform: translateY(1px);
+      border-color: var(--ink);
+      background: var(--surface);
     }
 
     .btn-primary {
-      background: #0c4a6e;
-      border-color: #0284c7;
-      color: #e0f2fe;
+      background: var(--cobalt);
+      border-color: var(--cobalt);
+      color: #ffffff;
     }
 
     .btn-primary:hover {
-      background: #075985;
+      background: var(--cobalt-dark);
+      border-color: var(--cobalt-dark);
     }
 
-    .btn-emerald {
-      background: #064e3b;
-      border-color: #10b981;
-      color: #d1fae5;
+    .btn-outline-cobalt {
+      border-color: var(--cobalt);
+      color: var(--cobalt);
+      background: var(--bg);
     }
 
-    .btn-emerald:hover {
-      background: #065f46;
+    .btn-outline-cobalt:hover {
+      background: var(--cobalt-tint);
+      border-color: var(--cobalt-dark);
+      color: var(--cobalt-dark);
     }
 
     .dpad-wrap {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 14px;
+      gap: 16px;
+      flex-wrap: wrap;
     }
 
     .dpad {
       display: grid;
-      grid-template-columns: repeat(3, 46px);
+      grid-template-columns: repeat(3, 44px);
       grid-template-rows: repeat(3, 42px);
-      gap: 5px;
+      gap: 4px;
     }
 
     .dpad-btn {
       font-family: var(--mono);
-      font-size: 15px;
+      font-size: 14px;
       font-weight: 700;
-      color: var(--text);
-      background: linear-gradient(180deg, #1a2435 0%, #121925 100%);
-      border: 1px solid var(--border-hi);
-      border-radius: 7px;
+      color: var(--ink);
+      background: var(--bg);
+      border: 1px solid var(--rule-strong);
+      border-radius: 0;
       cursor: pointer;
       display: flex;
       align-items: center;
       justify-content: center;
       touch-action: manipulation;
       user-select: none;
-      transition: border-color 0.1s, background 0.1s, transform 0.05s;
+      transition: background-color 0.1s, color 0.1s, border-color 0.1s;
     }
 
     .dpad-btn:hover {
-      border-color: var(--green);
-      background: #1b2d3c;
+      border-color: var(--cobalt);
+      color: var(--cobalt);
+      background: var(--cobalt-tint);
     }
 
     .dpad-btn:active {
-      transform: scale(0.95);
-      background: #064e3b;
-      border-color: var(--green);
+      background: var(--cobalt);
+      border-color: var(--cobalt);
+      color: #ffffff;
     }
 
     .dpad-center {
-      background: #0b1018;
-      border: 1px dashed var(--border);
-      border-radius: 7px;
+      background: var(--surface);
+      border: 1px solid var(--rule);
       display: flex;
       align-items: center;
       justify-content: center;
       font-family: var(--mono);
-      font-size: 9px;
+      font-size: 9.5px;
       color: var(--muted);
     }
 
     .keys-legend {
       flex: 1;
+      min-width: 180px;
       font-family: var(--mono);
       font-size: 11px;
       color: var(--muted);
       display: flex;
       flex-direction: column;
-      gap: 5px;
+      gap: 6px;
     }
 
     .kbd {
       display: inline-block;
       padding: 1px 5px;
-      border-radius: 4px;
-      background: var(--bg);
-      border: 1px solid var(--border-hi);
-      color: var(--text);
+      border: 1px solid var(--rule-strong);
+      background: var(--surface);
+      color: var(--ink);
       font-size: 10.5px;
+      font-weight: 600;
     }
 
-    /* Collapsible Pure Noble SSA + WAT Inspector Drawer */
+    .keys-note {
+      margin-top: 2px;
+      color: var(--ink-2);
+      font-family: var(--sans);
+      font-size: 12px;
+    }
+
+    /* ================= COLLAPSIBLE INSPECTOR ================= */
     details.inspector {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      overflow: hidden;
+      border: 1px solid var(--rule);
+      background: var(--bg);
     }
 
     details.inspector summary {
       list-style: none;
       cursor: pointer;
-      padding: 12px 16px;
+      padding: 11px 16px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      font-family: var(--mono);
-      font-size: 12px;
+      gap: 12px;
+      font-family: var(--sans);
+      font-size: 13px;
       font-weight: 700;
-      color: var(--accent);
-      background: var(--panel-alt);
+      color: var(--ink);
+      background: var(--surface);
       border-bottom: 1px solid transparent;
       user-select: none;
     }
 
     details.inspector[open] summary {
-      border-bottom-color: var(--border);
+      border-bottom-color: var(--rule);
     }
 
     details.inspector summary::-webkit-details-marker {
@@ -474,6 +563,7 @@
     }
 
     .summary-hint {
+      font-family: var(--mono);
       font-weight: 400;
       font-size: 11px;
       color: var(--muted);
@@ -484,32 +574,38 @@
       flex-wrap: wrap;
       align-items: center;
       gap: 8px;
-      padding: 9px 14px;
-      background: #0b1018;
-      border-bottom: 1px solid var(--border);
+      padding: 10px 14px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule);
     }
 
     .tab-btn {
+      appearance: none;
       font-family: var(--mono);
-      font-size: 11px;
-      padding: 4px 10px;
-      border-radius: 5px;
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
+      font-size: 11.5px;
+      padding: 5px 10px;
+      border-radius: 0;
+      background: var(--bg);
+      border: 1px solid var(--rule);
       color: var(--muted);
       cursor: pointer;
     }
 
+    .tab-btn:hover {
+      color: var(--ink);
+      border-color: var(--ink);
+    }
+
     .tab-btn.active {
-      background: rgba(56, 189, 248, 0.14);
-      border-color: rgba(56, 189, 248, 0.55);
-      color: var(--accent);
-      font-weight: 700;
+      background: var(--ink);
+      border-color: var(--ink);
+      color: #ffffff;
+      font-weight: 600;
     }
 
     .code-meta {
       font-family: var(--mono);
-      font-size: 10.5px;
+      font-size: 11px;
       color: var(--muted);
       margin-left: auto;
       overflow: hidden;
@@ -523,86 +619,101 @@
       padding: 14px 16px;
       max-height: 440px;
       overflow: auto;
-      background: #06090e;
-      color: #cbd5e1;
+      background: var(--surface);
+      color: var(--ink);
       font-family: var(--mono);
-      font-size: 11.5px;
-      line-height: 1.5;
+      font-size: 12px;
+      line-height: 1.55;
       tab-size: 2;
     }
   </style>
 </head>
 <body>
-  <div class="shell">
-    <header class="rail">
-      <div class="brand">
-        <span class="brand-dot"></span>
-        <span>NOBLE SNAKE</span>
+  <header class="topbar">
+    <a class="brand" href="../../index.html">NOBLE</a>
+    <nav class="nav" aria-label="Primary navigation">
+      <a class="nav-link" href="../../index.html">Studio</a>
+      <a class="nav-link" href="../dashboard/index.html">Dashboard</a>
+      <a class="nav-link" href="../../pure-noble-mvp/index.html">Unikernel</a>
+      <a class="nav-link" href="../rwkv/index.html">RWKV</a>
+      <a class="nav-link active" href="../game/index.html">Snake</a>
+      <a class="nav-link" href="../../unikernel.html">Hybrid C</a>
+    </nav>
+  </header>
+
+  <main class="stage">
+    <section class="page-head">
+      <div>
+        <h1>Snake</h1>
+        <p class="page-lead">
+          Arcade Snake written in Noble and compiled to WebAssembly. Use arrow keys or WASD to play.
+        </p>
       </div>
-      <div class="subtitle">100% Pure Noble SSA &rarr; Direct WebAssembly 1.0 (0 C · 0 Clang · 0 JS Game Logic)</div>
-      <div class="rail-pills">
+      <div class="telemetry-strip">
+        <span class="pill state-live" id="status-pill">BOOTING…</span>
         <span class="pill">WASM <b id="hud-wasm-size">—</b></span>
         <span class="pill">Compile <b id="hud-compile-ms">—</b></span>
         <span class="pill">Tick+FB <b id="hud-latency">—</b></span>
-        <span class="pill state-live" id="status-pill">BOOTING…</span>
       </div>
-    </header>
+    </section>
 
-    <main class="stage">
-      <section class="arcade-grid">
-        <div class="bezel-card">
-          <div class="canvas-wrap">
-            <canvas id="arcade-canvas" width="64" height="64"></canvas>
-            <div class="canvas-overlay" id="canvas-overlay" hidden>
-              <div class="overlay-title" id="overlay-title">PAUSED</div>
-              <div class="overlay-sub" id="overlay-sub">Press Space to resume</div>
-            </div>
-          </div>
-          <div class="bezel-footer">
-            <span>Framebuffer: <b>64&times;64 RGBA</b> (16,384 B in WASM linear memory)</span>
-            <span>Arena: <b>16&times;16</b> · 4&times;4 px/cell</span>
+    <section class="arcade-grid">
+      <div class="bezel-pane">
+        <div class="canvas-wrap">
+          <canvas id="arcade-canvas" width="64" height="64"></canvas>
+          <div class="canvas-overlay" id="canvas-overlay" hidden>
+            <div class="overlay-title" id="overlay-title">PAUSED</div>
+            <div class="overlay-sub" id="overlay-sub">Press Space to resume</div>
           </div>
         </div>
+        <div class="bezel-footer">
+          <span>Framebuffer: <b>64&times;64 RGBA</b> (16,384 B in WASM memory)</span>
+          <span>Arena: <b>16&times;16</b> · 4&times;4 px/cell</span>
+        </div>
+      </div>
 
-        <div class="hud-col">
-          <div class="card">
-            <div class="card-title">
-              <span>Live WASM State</span>
-              <span style="color: var(--green);">0 JS Game Logic</span>
-            </div>
+      <div class="hud-col">
+        <div class="pane">
+          <div class="pane-head">
+            <span class="pane-title">Live WASM State</span>
+            <span class="pane-sub">0 JS game logic</span>
+          </div>
+          <div class="pane-body">
             <div class="score-grid">
               <div class="metric-box">
                 <span class="metric-label">Score</span>
-                <span class="metric-val accent-green" id="hud-score">0</span>
+                <span class="metric-val cobalt" id="hud-score">0</span>
               </div>
               <div class="metric-box">
                 <span class="metric-label">High Score</span>
-                <span class="metric-val accent-amber" id="hud-high">0</span>
+                <span class="metric-val" id="hud-high">0</span>
               </div>
               <div class="metric-box">
                 <span class="metric-label">Length</span>
-                <span class="metric-val accent-sky" id="hud-len">3 / 256</span>
+                <span class="metric-val" id="hud-len">3 / 256</span>
               </div>
             </div>
             <div class="kv-list">
               <div class="kv-row"><span class="k">Heading</span><span class="v" id="hud-dir">RIGHT</span></div>
               <div class="kv-row"><span class="k">Ticks</span><span class="v" id="hud-ticks">0</span></div>
-              <div class="kv-row full">
+              <div class="kv-row">
                 <span class="k">BLAKE3(.nssa)</span>
                 <span class="v" id="hud-nssa-hash">—</span>
               </div>
-              <div class="kv-row full">
+              <div class="kv-row">
                 <span class="k">BLAKE3(.wasm)</span>
                 <span class="v" id="hud-wasm-hash">—</span>
               </div>
             </div>
           </div>
+        </div>
 
-          <div class="card">
-            <div class="card-title">
-              <span>Arcade Controls</span>
-              <label for="speed-select" style="text-transform: none; letter-spacing: 0;">Speed</label>
-            </div>
+        <div class="pane">
+          <div class="pane-head">
+            <span class="pane-title">Controls</span>
+            <label class="pane-sub" for="speed-select">Speed</label>
+          </div>
+          <div class="pane-body">
             <div class="controls-row">
               <select id="speed-select" class="select-ctrl" aria-label="Game speed">
                 <option value="170">Chill (170 ms)</option>
@@ -611,7 +722,7 @@
                 <option value="45">Hyper (45 ms)</option>
               </select>
               <button id="btn-pause" class="btn btn-primary" type="button">Pause (Space)</button>
-              <button id="btn-restart" class="btn btn-emerald" type="button">Restart (R)</button>
+              <button id="btn-restart" class="btn btn-outline-cobalt" type="button">Restart (R)</button>
             </div>
 
             <div class="dpad-wrap">
@@ -630,30 +741,30 @@
                 <div><span class="kbd">Arrows</span> / <span class="kbd">W A S D</span> Steer</div>
                 <div><span class="kbd">Space</span> Pause / Resume</div>
                 <div><span class="kbd">R</span> Instant Restart</div>
-                <div style="margin-top: 3px; color: var(--accent);">
-                  180&deg; reversal guard, LCG PRNG, collision &amp; pixel rendering run purely in Noble SSA.
+                <div class="keys-note">
+                  180&deg; reversal guard, LCG PRNG, collision, and 64&times;64 pixel rendering run inside Noble WebAssembly.
                 </div>
               </div>
             </div>
           </div>
         </div>
-      </section>
+      </div>
+    </section>
 
-      <details class="inspector">
-        <summary>
-          <span>&#9656; Inspect Pure Noble <code>.nssa</code> + Compiled WAT Disassembly</span>
-          <span class="summary-hint">Live-compiled in-browser via nssa-to-wasm.mjs</span>
-        </summary>
-        <div class="inspector-bar">
-          <button id="tab-nssa" class="tab-btn active" type="button">noble_snake.nssa</button>
-          <button id="tab-wat" class="tab-btn" type="button">Compiled WAT</button>
-          <button id="btn-copy-code" class="btn" type="button">Copy</button>
-          <span id="code-meta" class="code-meta">Loading…</span>
-        </div>
-        <pre id="code-viewer"></pre>
-      </details>
-    </main>
-  </div>
+    <details class="inspector">
+      <summary>
+        <span>Inspect Noble <code>.nssa</code> Source &amp; Compiled WAT</span>
+        <span class="summary-hint">Compiled in-browser via nssa-to-wasm.mjs</span>
+      </summary>
+      <div class="inspector-bar">
+        <button id="tab-nssa" class="tab-btn active" type="button">noble_snake.nssa</button>
+        <button id="tab-wat" class="tab-btn" type="button">Compiled WAT</button>
+        <button id="btn-copy-code" class="btn" type="button">Copy</button>
+        <span id="code-meta" class="code-meta">Loading…</span>
+      </div>
+      <pre id="code-viewer"></pre>
+    </details>
+  </main>
 
   <script type="module" src="./game-demo.mjs"></script>
 </body>

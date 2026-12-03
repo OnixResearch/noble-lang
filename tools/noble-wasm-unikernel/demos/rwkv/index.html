@@ -3,153 +3,261 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Noble SSA — Pure WASM Tiny RWKV Console</title>
+  <title>NOBLE — RWKV</title>
   <style>
     :root {
-      --bg: #080b10;
-      --panel: #0e131b;
-      --panel-alt: #131a25;
-      --border: #1e293b;
-      --border-hi: #334155;
-      --text: #e2e8f0;
-      --muted: #8b9bb4;
-      --dim: #64748b;
-      --accent: #38bdf8;
-      --green: #34d399;
-      --amber: #fbbf24;
-      --red: #f87171;
-      --purple: #a78bfa;
-      --mono: ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      --bg: #ffffff;
+      --surface: #f7f7f8;
+      --surface-alt: #f0f0f2;
+      --ink: #0b0b0c;
+      --ink-2: #3a3a40;
+      --muted: #64646c;
+      --rule: #d8d8de;
+      --rule-light: #e9e9ee;
+      --rule-strong: #0b0b0c;
+      --cobalt: #0047ab;
+      --cobalt-dark: #003580;
+      --cobalt-tint: #eef3fb;
+      --cobalt-rule: #9eb8e4;
+      --err: #b91c1c;
+      --err-tint: #fef2f2;
+      --err-rule: #e6a6a6;
+      --sans: 'Helvetica Neue', Helvetica, -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
+      --mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace;
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
+
     html, body {
       min-height: 100%;
       background: var(--bg);
-      color: var(--text);
+      color: var(--ink);
       font-family: var(--sans);
       font-size: 13px;
-      line-height: 1.45;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
 
-    .app {
-      display: grid;
-      grid-template-rows: auto 1fr;
-      min-height: 100vh;
+    button, input, select {
+      font: inherit;
+      color: inherit;
     }
 
-    /* Top Hardware / Proof Rail */
-    .rail {
+    code {
+      font-family: var(--mono);
+      font-size: 0.92em;
+    }
+
+    /* ================= SHARED TOPBAR ================= */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
       display: flex;
+      align-items: stretch;
+      justify-content: space-between;
+      gap: 20px;
+      padding: 0 20px;
+      min-height: 48px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule-strong);
       flex-wrap: wrap;
-      align-items: center;
-      gap: 10px;
-      padding: 10px 16px;
-      background: linear-gradient(180deg, #111824 0%, #0c1119 100%);
-      border-bottom: 1px solid var(--border);
     }
 
     .brand {
-      display: flex;
+      display: inline-flex;
       align-items: center;
-      gap: 9px;
-      font-family: var(--mono);
-      font-weight: 700;
-      font-size: 13px;
-      letter-spacing: 0.04em;
-      color: #f8fafc;
-    }
-    .brand-dot {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      background: var(--green);
-      box-shadow: 0 0 10px var(--green);
-    }
-    .brand-sub {
-      color: var(--muted);
-      font-weight: 500;
-      font-size: 11.5px;
+      font-family: var(--sans);
+      font-weight: 800;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      text-decoration: none;
+      white-space: nowrap;
+      padding: 10px 0;
     }
 
-    .pills {
+    .brand:hover {
+      color: var(--cobalt);
+    }
+
+    .nav {
       display: flex;
+      align-items: stretch;
+      gap: 18px;
       flex-wrap: wrap;
-      align-items: center;
-      gap: 6px;
-      margin-left: auto;
     }
-    .pill {
+
+    .nav-link {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 2px;
+      min-height: 46px;
+      border-bottom: 2px solid transparent;
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--muted);
+      text-decoration: none;
+      white-space: nowrap;
+      transition: color 0.14s ease-out, border-color 0.14s ease-out;
+    }
+
+    .nav-link:hover {
+      color: var(--ink);
+    }
+
+    .nav-link.active {
+      color: var(--ink);
+      font-weight: 700;
+      border-bottom: 2px solid var(--cobalt);
+    }
+
+    /* ================= PAGE SHELL ================= */
+    .container {
+      width: 100%;
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 28px 20px 56px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    .page-head {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--rule-strong);
+    }
+
+    .page-head-row {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .page-head h1 {
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      color: var(--ink);
+      line-height: 1.15;
+    }
+
+    .page-lead {
+      font-size: 14px;
+      color: var(--ink-2);
+      margin-top: 6px;
+      max-width: 780px;
+    }
+
+    .telemetry-strip {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      border-top: 1px solid var(--rule);
+      padding-top: 10px;
       font-family: var(--mono);
-      font-size: 11px;
-      padding: 3px 8px;
-      border-radius: 4px;
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 5px;
+      padding: 2px 14px 2px 0;
+      margin-right: 14px;
+      border-right: 1px solid var(--rule);
       color: var(--muted);
       white-space: nowrap;
     }
-    .pill b { color: var(--text); font-weight: 600; }
-    .pill.badge-zero {
-      background: rgba(56, 189, 248, 0.1);
-      border-color: rgba(56, 189, 248, 0.35);
-      color: #bae6fd;
-      font-weight: 600;
+
+    .pill:last-child {
+      border-right: 0;
+      margin-right: 0;
+      padding-right: 0;
     }
-    .pill.state-booted {
-      background: rgba(52, 211, 153, 0.12);
-      border-color: rgba(52, 211, 153, 0.45);
-      color: var(--green);
-      font-weight: 700;
-    }
-    .pill.state-error {
-      background: rgba(248, 113, 113, 0.15);
-      border-color: rgba(248, 113, 113, 0.5);
-      color: var(--red);
+
+    .pill b {
+      color: var(--ink);
       font-weight: 700;
     }
 
+    .pill.state-booted {
+      color: var(--cobalt);
+      font-weight: 700;
+    }
+
+    .pill.state-error {
+      color: var(--err);
+      font-weight: 700;
+    }
+
+    /* ================= CONTROLS ================= */
     .btn {
-      font-family: var(--mono);
-      font-size: 11.5px;
-      color: var(--text);
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 6px 11px;
+      appearance: none;
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink);
+      background: var(--bg);
+      border: 1px solid var(--rule);
+      border-radius: 0;
+      padding: 7px 12px;
       cursor: pointer;
-      transition: border-color 0.12s, background 0.12s, transform 0.05s;
+      transition: border-color 0.14s ease-out, background-color 0.14s ease-out, color 0.14s ease-out;
       white-space: nowrap;
     }
-    .btn:hover:not(:disabled) { border-color: var(--accent); background: #182334; }
-    .btn:active:not(:disabled) { transform: translateY(1px); }
-    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .btn-primary {
-      background: #0c4a6e;
-      border-color: #0284c7;
-      color: #e0f2fe;
-      font-weight: 600;
-    }
-    .btn-primary:hover:not(:disabled) { background: #075985; border-color: var(--accent); }
-    .btn-emerald {
-      background: rgba(16, 185, 129, 0.14);
-      border-color: rgba(52, 211, 153, 0.45);
-      color: #a7f3d0;
-    }
-    .btn-emerald:hover:not(:disabled) { background: rgba(16, 185, 129, 0.24); border-color: var(--green); }
 
-    /* Main Workspace Grid */
+    .btn:hover:not(:disabled) {
+      border-color: var(--ink);
+      background: var(--surface);
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--cobalt);
+      border-color: var(--cobalt);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--cobalt-dark);
+      border-color: var(--cobalt-dark);
+    }
+
+    .btn-outline-cobalt {
+      border-color: var(--cobalt);
+      color: var(--cobalt);
+      background: var(--bg);
+    }
+
+    .btn-outline-cobalt:hover:not(:disabled) {
+      background: var(--cobalt-tint);
+      border-color: var(--cobalt-dark);
+      color: var(--cobalt-dark);
+    }
+
+    /* ================= WORKSPACE 2-COLUMN SWISS GRID ================= */
     .workspace {
       display: grid;
       grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
-      gap: 14px;
-      padding: 14px 16px 18px;
-      max-width: 1480px;
-      width: 100%;
-      margin: 0 auto;
-      align-content: start;
+      gap: 1px;
+      background: var(--rule);
+      border: 1px solid var(--rule);
+      align-items: stretch;
     }
+
     @media (max-width: 980px) {
       .workspace { grid-template-columns: 1fr; }
     }
@@ -157,88 +265,90 @@
     .col {
       display: flex;
       flex-direction: column;
-      gap: 14px;
+      background: var(--bg);
       min-width: 0;
     }
 
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      overflow: hidden;
+    .pane {
+      display: flex;
+      flex-direction: column;
     }
-    .card-head {
+
+    .pane + .pane {
+      border-top: 1px solid var(--rule);
+    }
+
+    .pane-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      padding: 9px 13px;
-      background: var(--panel-alt);
-      border-bottom: 1px solid var(--border);
+      padding: 10px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      flex-wrap: wrap;
     }
-    .card-title {
-      font-family: var(--mono);
-      font-size: 11.5px;
+
+    .pane-title {
+      font-family: var(--sans);
+      font-size: 13px;
       font-weight: 700;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-      color: #cbd5e1;
-      display: flex;
-      align-items: center;
-      gap: 8px;
+      color: var(--ink);
     }
-    .card-title .dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--accent);
-    }
-    .card-title .dot.green { background: var(--green); }
-    .card-title .dot.purple { background: var(--purple); }
-    .card-sub {
+
+    .pane-sub {
       font-family: var(--mono);
       font-size: 11px;
       color: var(--muted);
-    }
-    .card-body {
-      padding: 13px;
+      font-variant-numeric: tabular-nums;
     }
 
-    /* Prompt & Preset Chips */
+    .pane-body {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* ================= PROMPT & PRESETS ================= */
     .preset-label {
       font-family: var(--mono);
       font-size: 10.5px;
       text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--dim);
-      margin-bottom: 7px;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 6px;
     }
+
     .preset-row {
       display: flex;
       flex-wrap: wrap;
       gap: 6px;
-      margin-bottom: 12px;
     }
+
     .chip {
+      appearance: none;
       font-family: var(--mono);
-      font-size: 11.5px;
+      font-size: 12px;
       padding: 4px 10px;
-      border-radius: 999px;
-      background: #0a0f17;
-      border: 1px solid var(--border);
-      color: #94a3b8;
+      border-radius: 0;
+      background: var(--bg);
+      border: 1px solid var(--rule);
+      color: var(--ink-2);
       cursor: pointer;
-      transition: all 0.12s;
+      transition: border-color 0.14s ease-out, color 0.14s ease-out, background-color 0.14s ease-out;
     }
+
     .chip:hover {
-      border-color: var(--accent);
-      color: #e0f2fe;
-      background: rgba(56, 189, 248, 0.1);
+      border-color: var(--ink);
+      color: var(--ink);
+      background: var(--surface);
     }
+
     .chip.active {
-      border-color: var(--green);
-      color: #ecfdf5;
-      background: rgba(16, 185, 129, 0.18);
+      border-color: var(--cobalt);
+      color: #ffffff;
+      background: var(--cobalt);
     }
 
     .prompt-bar {
@@ -246,47 +356,53 @@
       flex-wrap: wrap;
       gap: 8px;
       align-items: center;
-      margin-bottom: 12px;
     }
+
     .prompt-input {
-      flex: 1 1 220px;
+      flex: 1 1 200px;
       font-family: var(--mono);
       font-size: 13px;
-      color: #f8fafc;
-      background: #070a0f;
-      border: 1px solid var(--border-hi);
-      border-radius: 6px;
-      padding: 8px 11px;
-      outline: none;
-      transition: border-color 0.12s, box-shadow 0.12s;
-    }
-    .prompt-input:focus {
-      border-color: var(--accent);
-      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18);
-    }
-    .select {
-      font-family: var(--mono);
-      font-size: 11px;
-      color: var(--muted);
-      background: #0a0f17;
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 6px 8px;
+      color: var(--ink);
+      background: var(--bg);
+      border: 1px solid var(--rule-strong);
+      border-radius: 0;
+      padding: 7px 10px;
       outline: none;
     }
 
-    /* Live Terminal Output */
+    .prompt-input:focus {
+      border-color: var(--cobalt);
+    }
+
+    .select {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-2);
+      background: var(--bg);
+      border: 1px solid var(--rule);
+      border-radius: 0;
+      padding: 7px 8px;
+      outline: none;
+      cursor: pointer;
+    }
+
+    .select:focus {
+      border-color: var(--cobalt);
+    }
+
+    /* ================= LIVE OUTPUT ================= */
     .terminal {
-      background: #06090e;
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 16px 15px;
-      min-height: 150px;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-left: 3px solid var(--cobalt);
+      padding: 16px;
+      min-height: 144px;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
       gap: 14px;
     }
+
     .term-text {
       font-family: var(--mono);
       font-size: 18px;
@@ -294,170 +410,208 @@
       word-break: break-word;
       white-space: pre-wrap;
     }
+
     .out-prompt {
-      color: var(--accent);
-      font-weight: 600;
+      color: var(--cobalt);
+      font-weight: 700;
     }
+
     .out-gen {
-      color: #f8fafc;
+      color: var(--ink);
     }
+
     .out-cursor {
       display: inline-block;
       width: 9px;
-      height: 19px;
+      height: 18px;
       margin-left: 2px;
       vertical-align: -3px;
-      background: var(--green);
+      background: var(--cobalt);
       opacity: 0;
     }
+
     .out-cursor.active {
       opacity: 1;
       animation: blink 0.75s steps(2, start) infinite;
     }
+
     @keyframes blink {
       to { opacity: 0.12; }
     }
+
     .term-meta {
       font-family: var(--mono);
       font-size: 11px;
-      color: var(--dim);
-      border-top: 1px dashed #1b2535;
-      padding-top: 9px;
+      color: var(--muted);
+      border-top: 1px solid var(--rule);
+      padding-top: 8px;
+      font-variant-numeric: tabular-nums;
     }
 
-    /* Architecture / Pipeline Summary */
+    /* ================= PIPELINE SUMMARY ================= */
     .pipeline-flow {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 8px;
-      margin-bottom: 11px;
+      gap: 1px;
+      background: var(--rule);
+      border: 1px solid var(--rule);
     }
+
     @media (max-width: 640px) {
       .pipeline-flow { grid-template-columns: repeat(2, 1fr); }
     }
+
     .pipe-step {
-      background: #090d14;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 8px 9px;
+      background: var(--surface);
+      padding: 9px 10px;
     }
+
     .pipe-step .k {
       font-family: var(--mono);
       font-size: 10px;
-      color: var(--dim);
+      color: var(--muted);
       text-transform: uppercase;
       letter-spacing: 0.04em;
     }
+
     .pipe-step .v {
       font-family: var(--mono);
       font-size: 11.5px;
-      color: #e2e8f0;
-      font-weight: 600;
+      color: var(--ink);
+      font-weight: 700;
       margin-top: 2px;
     }
+
     .pipe-step .s {
-      font-size: 10.5px;
+      font-size: 11px;
       color: var(--muted);
-      margin-top: 1px;
+      margin-top: 2px;
     }
+
     .hash-list {
       display: flex;
       flex-direction: column;
-      gap: 5px;
-      background: #070b11;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 8px 10px;
+      border-top: 1px solid var(--rule);
+      border-bottom: 1px solid var(--rule);
       font-family: var(--mono);
-      font-size: 10.5px;
+      font-size: 11px;
     }
+
     .hash-list > div {
       display: flex;
-      gap: 10px;
+      gap: 12px;
       align-items: baseline;
+      padding: 6px 0;
+      border-bottom: 1px solid var(--rule-light);
       overflow: hidden;
     }
-    .hash-list span {
-      color: var(--dim);
-      flex: 0 0 116px;
+
+    .hash-list > div:last-child {
+      border-bottom: 0;
     }
+
+    .hash-list span {
+      color: var(--muted);
+      flex: 0 0 116px;
+      font-weight: 600;
+    }
+
     .hash-list code {
-      color: #93c5fd;
+      color: var(--cobalt);
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
 
-    /* Recurrent WKV State Heatmap */
+    /* ================= RECURRENT WKV STATE MATRIX ================= */
     .state-legend {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
       font-family: var(--mono);
-      font-size: 10.5px;
-      color: var(--dim);
-      margin-bottom: 9px;
+      font-size: 11px;
+      color: var(--muted);
     }
+
     .legend-scale {
-      display: flex;
+      display: inline-flex;
       align-items: center;
       gap: 6px;
     }
-    .legend-bar {
-      width: 84px;
-      height: 7px;
-      border-radius: 99px;
-      background: linear-gradient(90deg, #0ea5e9 0%, #1e293b 50%, #10b981 100%);
-      border: 1px solid #334155;
+
+    .swatch {
+      width: 10px;
+      height: 10px;
+      display: inline-block;
+      border: 1px solid var(--rule-strong);
     }
+
+    .swatch-neg { background: #0ea5e9; }
+    .swatch-zero { background: #1e293b; }
+    .swatch-pos { background: #10b981; }
+
+    /* High-contrast ink frame so rwkv-demo.mjs inline cell colors stay legible with zero glow */
+    .state-matrix-frame {
+      background: var(--ink);
+      border: 1px solid var(--rule-strong);
+      padding: 8px;
+    }
+
     .state-grid {
       display: grid;
       grid-template-columns: repeat(8, minmax(0, 1fr));
-      gap: 6px;
+      gap: 4px;
     }
+
     @media (max-width: 600px) {
       .state-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
     }
+
     .state-cell {
-      border: 1px solid var(--border);
-      border-radius: 5px;
+      border: 1px solid #2b3240;
+      border-radius: 0;
       padding: 5px 5px 4px;
-      background: rgba(30, 41, 59, 0.4);
-      transition: background 0.1s, border-color 0.1s;
+      background: #171b24;
+      box-shadow: none !important;
       cursor: default;
     }
+
     .cell-head {
       font-family: var(--mono);
       font-size: 9px;
-      color: #94a3b8;
-      opacity: 0.8;
+      color: #a1a8b5;
     }
+
     .cell-val {
       font-family: var(--mono);
       font-size: 11px;
       font-weight: 600;
       margin: 1px 0 3px;
-      color: #64748b;
+      color: #d8dee9;
+      font-variant-numeric: tabular-nums;
     }
+
     .cell-gate-track {
       height: 3px;
-      border-radius: 99px;
-      background: rgba(15, 23, 42, 0.75);
+      background: #0b0b0c;
       overflow: hidden;
     }
+
     .cell-gate-fill {
       height: 100%;
       width: 0%;
-      background: rgba(251, 191, 36, 0.85);
-      transition: width 0.1s;
+      background: #ffffff;
     }
 
-    /* Live Top-5 Logits Bars */
+    /* ================= TOP-5 LOGITS ================= */
     .logits-list {
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 10px;
     }
+
     .logit-row {
       display: grid;
       grid-template-columns: 126px 1fr 118px;
@@ -465,170 +619,209 @@
       align-items: center;
       font-family: var(--mono);
       font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
     }
+
     .logit-tok {
       display: flex;
       align-items: center;
       gap: 6px;
     }
+
     .logit-rank {
-      color: var(--dim);
+      color: var(--muted);
       font-size: 10.5px;
       width: 18px;
     }
+
     .logit-glyph {
-      color: #f8fafc;
-      font-weight: 600;
+      color: var(--ink);
+      font-weight: 700;
     }
+
     .argmax-tag {
       font-size: 9px;
       padding: 1px 4px;
-      border-radius: 3px;
-      background: rgba(52, 211, 153, 0.18);
-      border: 1px solid rgba(52, 211, 153, 0.45);
-      color: var(--green);
+      border: 1px solid var(--cobalt);
+      color: var(--cobalt);
+      background: var(--cobalt-tint);
       font-weight: 700;
     }
+
     .logit-bar-track {
-      height: 11px;
-      background: #080c12;
-      border: 1px solid var(--border);
-      border-radius: 4px;
+      height: 10px;
+      background: var(--rule-light);
       overflow: hidden;
     }
+
     .logit-bar-fill {
       height: 100%;
-      background: linear-gradient(90deg, #0284c7 0%, #38bdf8 100%);
-      transition: width 0.1s;
+      background: var(--ink);
     }
+
     .logit-row.is-best .logit-bar-fill {
-      background: linear-gradient(90deg, #059669 0%, #34d399 100%);
+      background: var(--cobalt);
     }
+
     .logit-nums {
       display: flex;
       justify-content: flex-end;
       gap: 7px;
       font-size: 11px;
     }
+
     .logit-pct {
-      color: var(--text);
-      font-weight: 600;
+      color: var(--ink);
+      font-weight: 700;
     }
+
     .logit-q8 {
-      color: var(--dim);
+      color: var(--muted);
       font-size: 10px;
     }
+
     .empty-note {
       font-family: var(--mono);
       font-size: 11.5px;
-      color: var(--dim);
-      padding: 12px 4px;
+      color: var(--muted);
+      padding: 8px 0;
     }
 
-    /* Inspector Modal (.nssa source & WAT disassembly) */
+    /* ================= INSPECTOR MODAL ================= */
     .modal-backdrop {
       position: fixed;
       inset: 0;
-      background: rgba(4, 7, 12, 0.8);
-      backdrop-filter: blur(4px);
+      background: rgba(11, 11, 12, 0.55);
       display: none;
       align-items: center;
       justify-content: center;
       padding: 20px;
       z-index: 50;
     }
-    .modal-backdrop.open { display: flex; }
+
+    .modal-backdrop.open {
+      display: flex;
+    }
+
     .modal {
       width: min(1040px, 100%);
       max-height: 86vh;
-      background: var(--panel);
-      border: 1px solid var(--border-hi);
-      border-radius: 9px;
+      background: var(--bg);
+      border: 1px solid var(--rule-strong);
+      border-radius: 0;
       display: grid;
       grid-template-rows: auto 1fr;
       overflow: hidden;
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
     }
+
     .modal-head {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       padding: 10px 14px;
-      background: var(--panel-alt);
-      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
     }
+
     .tab-btn {
+      appearance: none;
       font-family: var(--mono);
       font-size: 11.5px;
       padding: 5px 10px;
-      border-radius: 5px;
-      border: 1px solid transparent;
-      background: transparent;
+      border-radius: 0;
+      border: 1px solid var(--rule);
+      background: var(--bg);
       color: var(--muted);
       cursor: pointer;
     }
+
+    .tab-btn:hover {
+      color: var(--ink);
+      border-color: var(--ink);
+    }
+
     .tab-btn.active {
-      background: #0a0f17;
-      border-color: var(--accent);
-      color: #e0f2fe;
+      background: var(--ink);
+      border-color: var(--ink);
+      color: #ffffff;
       font-weight: 600;
     }
+
     .modal-actions {
       margin-left: auto;
       display: flex;
       gap: 6px;
     }
+
     .modal-body {
       overflow: auto;
-      background: #06090e;
+      background: var(--bg);
       padding: 14px 16px;
     }
+
     .code-view {
       font-family: var(--mono);
-      font-size: 11.5px;
-      line-height: 1.5;
-      color: #cbd5e1;
+      font-size: 12px;
+      line-height: 1.55;
+      color: var(--ink);
       white-space: pre;
     }
+
     .code-view .ln {
-      color: #475569;
+      color: var(--muted);
       user-select: none;
-      margin-right: 8px;
+      margin-right: 10px;
     }
   </style>
 </head>
 <body>
-  <div class="app">
-    <header class="rail">
-      <div class="brand">
-        <span class="brand-dot"></span>
-        <span>NOBLE // PURE-SSA RWKV</span>
-        <span class="brand-sub">Q8.8 Fixed-Point Recurrent LM</span>
+  <header class="topbar">
+    <a class="brand" href="../../index.html">NOBLE</a>
+    <nav class="nav" aria-label="Primary navigation">
+      <a class="nav-link" href="../../index.html">Studio</a>
+      <a class="nav-link" href="../dashboard/index.html">Dashboard</a>
+      <a class="nav-link" href="../../pure-noble-mvp/index.html">Unikernel</a>
+      <a class="nav-link active" href="../rwkv/index.html">RWKV</a>
+      <a class="nav-link" href="../game/index.html">Snake</a>
+      <a class="nav-link" href="../../unikernel.html">Hybrid C</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="page-head">
+      <div class="page-head-row">
+        <div>
+          <h1>RWKV</h1>
+          <p class="page-lead">
+            A tiny language model written in Noble and compiled to WebAssembly, generating text step-by-step in your browser.
+          </p>
+        </div>
+        <button id="btn-inspect" class="btn" type="button" disabled>Inspect .nssa / WAT</button>
       </div>
 
-      <div class="pills">
+      <div class="telemetry-strip">
         <span id="status-pill" class="pill">BOOTING…</span>
-        <span class="pill badge-zero">0 C · 0 LLVM · 0 JS MATH</span>
         <span class="pill">WASM <b id="metric-wasm-size">—</b></span>
         <span class="pill">NSSA BLAKE3 <b id="metric-nssa-hash">—</b></span>
         <span class="pill">SPEED <b id="metric-speed">—</b></span>
         <span class="pill">COMPILE <b id="metric-compile">—</b></span>
-        <button id="btn-inspect" class="btn" type="button" disabled>Inspect .nssa / WAT</button>
       </div>
-    </header>
+    </section>
 
-    <main class="workspace">
-      <!-- Left Column: Interactive Prompt & Streaming Console -->
-      <section class="col">
-        <div class="card">
-          <div class="card-head">
-            <div class="card-title"><span class="dot green"></span>Interactive Pure-Noble RWKV Console</div>
-            <div class="card-sub">rwkv_tiny.nssa → wasm32</div>
+    <section class="workspace">
+      <!-- Left Column: Interactive Prompt & Pipeline -->
+      <div class="col">
+        <div class="pane">
+          <div class="pane-head">
+            <div class="pane-title">Interactive Console</div>
+            <div class="pane-sub">rwkv_tiny.nssa → wasm32</div>
           </div>
-          <div class="card-body">
-            <div class="preset-label">Preset Prompts (click to stream live from WASM)</div>
-            <div id="preset-row" class="preset-row"></div>
+          <div class="pane-body">
+            <div>
+              <div class="preset-label">Preset Prompts</div>
+              <div id="preset-row" class="preset-row"></div>
+            </div>
 
             <div class="prompt-bar">
               <input
@@ -646,33 +839,33 @@
                 <option value="0">Instant (WASM max)</option>
               </select>
               <button id="btn-generate" class="btn btn-primary" type="button" disabled>Generate</button>
-              <button id="btn-step" class="btn btn-emerald" type="button" disabled>Step 1 Token</button>
+              <button id="btn-step" class="btn btn-outline-cobalt" type="button" disabled>Step 1 Token</button>
               <button id="btn-reset" class="btn" type="button" disabled>Reset State</button>
             </div>
 
             <div class="terminal">
               <div class="term-text"><span id="out-prompt" class="out-prompt"></span><span id="out-gen" class="out-gen"></span><span id="out-cursor" class="out-cursor"></span></div>
-              <div id="out-meta" class="term-meta">Booting pure Noble SSA compiler…</div>
+              <div id="out-meta" class="term-meta">Booting Noble compiler…</div>
             </div>
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-head">
-            <div class="card-title"><span class="dot purple"></span>100% Pure Noble SSA Execution Pipeline</div>
-            <div class="card-sub">D=32 · V=48 · 9,488 Q8.8 params</div>
+        <div class="pane">
+          <div class="pane-head">
+            <div class="pane-title">Execution Pipeline</div>
+            <div class="pane-sub">D=32 · V=48 · 9,488 Q8.8 params</div>
           </div>
-          <div class="card-body">
+          <div class="pane-body">
             <div class="pipeline-flow">
               <div class="pipe-step">
                 <div class="k">1. Source</div>
                 <div class="v">rwkv_tiny.nssa</div>
-                <div class="s">Pure Noble SSA</div>
+                <div class="s">Noble SSA</div>
               </div>
               <div class="pipe-step">
-                <div class="k">2. Direct Compiler</div>
+                <div class="k">2. Compiler</div>
                 <div class="v">nssa-to-wasm.mjs</div>
-                <div class="s">In-tab, 0 Clang</div>
+                <div class="s">In-browser</div>
               </div>
               <div class="pipe-step">
                 <div class="k">3. Time-Mix</div>
@@ -690,42 +883,46 @@
             </div>
           </div>
         </div>
-      </section>
+      </div>
 
-      <!-- Right Column: Live Recurrent State & Top-5 Logits Visualizer -->
-      <section class="col">
-        <div class="card">
-          <div class="card-head">
-            <div class="card-title"><span class="dot"></span>Live Recurrent WKV State — <code>state[32..64]</code></div>
-            <div class="card-sub"><span id="state-l2">‖s‖₂ = 0.00</span> · <span id="state-steps">0 steps</span></div>
+      <!-- Right Column: Live Recurrent State & Top-5 Logits -->
+      <div class="col">
+        <div class="pane">
+          <div class="pane-head">
+            <div class="pane-title">Recurrent WKV State — <code>state[32..64]</code></div>
+            <div class="pane-sub"><span id="state-l2">‖s‖₂ = 0.00</span> · <span id="state-steps">0 steps</span></div>
           </div>
-          <div class="card-body">
+          <div class="pane-body">
             <div class="state-legend">
-              <span>Read directly from WASM linear memory (amber bar = receptance gate r)</span>
+              <span>Read directly from WASM linear memory (white bar = receptance gate r)</span>
               <div class="legend-scale">
                 <span>−</span>
-                <div class="legend-bar"></div>
+                <span class="swatch swatch-neg" aria-hidden="true"></span>
+                <span class="swatch swatch-zero" aria-hidden="true"></span>
+                <span class="swatch swatch-pos" aria-hidden="true"></span>
                 <span>+</span>
               </div>
             </div>
-            <div id="state-grid" class="state-grid"></div>
+            <div class="state-matrix-frame">
+              <div id="state-grid" class="state-grid"></div>
+            </div>
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-head">
-            <div class="card-title"><span class="dot green"></span>Live Top-5 Next-Token Logits — <code>state[256..304]</code></div>
-            <div class="card-sub">WASM argmax winner = #1</div>
+        <div class="pane">
+          <div class="pane-head">
+            <div class="pane-title">Top-5 Next-Token Logits — <code>state[256..304]</code></div>
+            <div class="pane-sub">WASM argmax winner = #1</div>
           </div>
-          <div class="card-body">
+          <div class="pane-body">
             <div id="logits-list" class="logits-list">
               <div class="empty-note">Waiting for WASM boot…</div>
             </div>
           </div>
         </div>
-      </section>
-    </main>
-  </div>
+      </div>
+    </section>
+  </main>
 
   <!-- Inspector Modal (.nssa Source, WAT Disassembly & Memory Map) -->
   <div id="inspector-modal" class="modal-backdrop">

@@ -3,528 +3,526 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NOBLE SSA — Multi-Target Live Benchmark &amp; Proof Dashboard</title>
+  <title>NOBLE — Dashboard</title>
   <style>
     :root {
-      --bg: #070a0f;
-      --bg-elev: #0b1018;
-      --panel: #0f151f;
-      --panel-soft: #131c29;
-      --border: #1e293b;
-      --border-hi: #334155;
-      --text: #e6edf7;
-      --text-soft: #cbd5e1;
-      --muted: #8494ad;
-      --dim: #5c6b82;
-      --accent: #38bdf8;
-      --accent-soft: rgba(56, 189, 248, 0.13);
-      --green: #34d399;
-      --green-soft: rgba(52, 211, 153, 0.13);
-      --amber: #fbbf24;
-      --amber-soft: rgba(251, 191, 36, 0.13);
-      --red: #f87171;
-      --red-soft: rgba(248, 113, 113, 0.13);
-      --purple: #a78bfa;
-      --purple-soft: rgba(167, 139, 250, 0.13);
-      --mono: ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      --bg: #ffffff;
+      --surface: #f7f7f8;
+      --surface-alt: #f0f0f2;
+      --ink: #0b0b0c;
+      --ink-2: #3a3a40;
+      --muted: #64646c;
+      --rule: #d8d8de;
+      --rule-light: #e9e9ee;
+      --rule-strong: #0b0b0c;
+      --cobalt: #0047ab;
+      --cobalt-dark: #003580;
+      --cobalt-tint: #eef3fb;
+      --cobalt-rule: #9eb8e4;
+      --err: #b91c1c;
+      --err-tint: #fef2f2;
+      --err-rule: #e6a6a6;
+      --sans: 'Helvetica Neue', Helvetica, -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
+      --mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace;
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
 
     html, body {
       min-height: 100%;
-      background:
-        radial-gradient(ellipse 80% 35% at 50% 0%, rgba(56, 189, 248, 0.08) 0%, transparent 65%),
-        radial-gradient(ellipse 60% 30% at 85% 5%, rgba(52, 211, 153, 0.06) 0%, transparent 60%),
-        var(--bg);
-      color: var(--text);
+      background: var(--bg);
+      color: var(--ink);
       font-family: var(--sans);
       font-size: 13px;
-      line-height: 1.48;
+      line-height: 1.5;
       -webkit-font-smoothing: antialiased;
     }
 
-    .mono { font-family: var(--mono); }
-    .accent { color: var(--accent); }
-    .muted { color: var(--muted); }
-    .dim { color: var(--dim); }
-    .strong { font-weight: 700; }
-    .strong-green { color: var(--green); font-weight: 600; }
+    button, input, select {
+      font: inherit;
+      color: inherit;
+    }
 
-    /* ================= TOP HEADER & NAV ================= */
+    code {
+      font-family: var(--mono);
+      font-size: 0.92em;
+    }
+
+    .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+    .accent { color: var(--cobalt); }
+    .muted { color: var(--muted); }
+    .dim { color: var(--muted); }
+    .strong { font-weight: 700; color: var(--ink); }
+    .strong-green { color: var(--cobalt); font-weight: 700; }
+
+    /* ================= SHARED TOPBAR ================= */
     .topbar {
       position: sticky;
       top: 0;
       z-index: 20;
       display: flex;
-      align-items: center;
+      align-items: stretch;
       justify-content: space-between;
-      gap: 12px;
-      padding: 10px 20px;
-      background: rgba(11, 16, 24, 0.92);
-      backdrop-filter: blur(8px);
-      border-bottom: 1px solid var(--border);
+      gap: 20px;
+      padding: 0 20px;
+      min-height: 48px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule-strong);
       flex-wrap: wrap;
     }
 
-    .brand-group {
-      display: flex;
+    .brand {
+      display: inline-flex;
       align-items: center;
-      gap: 10px;
-      min-width: 0;
-    }
-
-    .brand-dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: var(--green);
-      box-shadow: 0 0 12px rgba(52, 211, 153, 0.85);
-      flex-shrink: 0;
-    }
-
-    .brand-title {
-      font-family: var(--mono);
-      font-weight: 700;
-      font-size: 14px;
-      letter-spacing: 0.06em;
-      color: #f8fafc;
+      font-family: var(--sans);
+      font-weight: 800;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      text-decoration: none;
       white-space: nowrap;
+      padding: 10px 0;
     }
 
-    .brand-sep { color: var(--border-hi); font-family: var(--mono); }
-
-    .brand-sub {
-      font-size: 12px;
-      color: var(--muted);
-      white-space: nowrap;
+    .brand:hover {
+      color: var(--cobalt);
     }
 
-    .nav-bar {
+    .nav {
       display: flex;
-      align-items: center;
-      gap: 6px;
+      align-items: stretch;
+      gap: 18px;
       flex-wrap: wrap;
     }
 
     .nav-link {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      padding: 5px 10px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--panel-soft);
-      color: var(--text-soft);
-      text-decoration: none;
-      font-family: var(--mono);
-      font-size: 11px;
+      padding: 0 2px;
+      min-height: 46px;
+      border-bottom: 2px solid transparent;
+      font-family: var(--sans);
+      font-size: 13px;
       font-weight: 500;
-      transition: border-color 0.15s, color 0.15s, background 0.15s;
+      color: var(--muted);
+      text-decoration: none;
       white-space: nowrap;
+      transition: color 0.14s ease-out, border-color 0.14s ease-out;
     }
 
     .nav-link:hover {
-      border-color: var(--accent);
-      color: #f8fafc;
-      background: var(--accent-soft);
+      color: var(--ink);
     }
 
     .nav-link.active {
-      border-color: rgba(52, 211, 153, 0.55);
-      background: var(--green-soft);
-      color: var(--green);
+      color: var(--ink);
       font-weight: 700;
+      border-bottom: 2px solid var(--cobalt);
     }
 
     /* ================= MAIN CONTAINER ================= */
     .container {
       width: 100%;
-      max-width: 1360px;
+      max-width: 1280px;
       margin: 0 auto;
-      padding: 20px 20px 44px;
+      padding: 28px 20px 56px;
       display: flex;
       flex-direction: column;
-      gap: 20px;
+      gap: 32px;
     }
 
-    /* ================= HERO CONTROL STRIP ================= */
-    .hero {
+    /* ================= PAGE HEADER ================= */
+    .page-head {
       display: flex;
-      align-items: center;
+      flex-direction: column;
+      gap: 14px;
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--rule-strong);
+    }
+
+    .page-head-row {
+      display: flex;
+      align-items: flex-end;
       justify-content: space-between;
       gap: 16px;
-      padding: 16px 20px;
-      border-radius: 12px;
-      background: linear-gradient(135deg, rgba(15, 21, 31, 0.96) 0%, rgba(19, 28, 41, 0.92) 100%);
-      border: 1px solid var(--border);
-      box-shadow: 0 14px 34px rgba(0, 0, 0, 0.36);
       flex-wrap: wrap;
     }
 
-    .hero-copy h1 {
-      font-size: 19px;
-      font-weight: 700;
-      letter-spacing: -0.01em;
-      color: #f8fafc;
-      margin-bottom: 4px;
+    .page-head h1 {
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      color: var(--ink);
+      line-height: 1.15;
     }
 
-    .hero-copy p {
-      font-size: 12.5px;
-      color: var(--muted);
-      max-width: 720px;
-    }
-
-    .hero-actions {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
+    .page-lead {
+      font-size: 14px;
+      color: var(--ink-2);
+      margin-top: 6px;
+      max-width: 780px;
     }
 
     .btn-primary {
       appearance: none;
       cursor: pointer;
-      border: 1px solid rgba(56, 189, 248, 0.6);
-      background: linear-gradient(180deg, rgba(56, 189, 248, 0.24) 0%, rgba(14, 165, 233, 0.16) 100%);
-      color: #f0f9ff;
-      font-family: var(--mono);
+      border: 1px solid var(--cobalt);
+      background: var(--cobalt);
+      color: #ffffff;
+      font-family: var(--sans);
       font-size: 12px;
-      font-weight: 700;
-      padding: 9px 16px;
-      border-radius: 8px;
-      transition: transform 0.1s, border-color 0.15s, background 0.15s;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 0;
+      transition: background-color 0.14s ease-out, border-color 0.14s ease-out;
       white-space: nowrap;
     }
 
     .btn-primary:hover:not(:disabled) {
-      border-color: var(--accent);
-      background: linear-gradient(180deg, rgba(56, 189, 248, 0.34) 0%, rgba(14, 165, 233, 0.24) 100%);
+      background: var(--cobalt-dark);
+      border-color: var(--cobalt-dark);
     }
 
-    .btn-primary:active:not(:disabled) { transform: translateY(1px); }
-    .btn-primary:disabled { opacity: 0.6; cursor: wait; }
+    .btn-primary:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
 
-    .hero-telemetry {
+    .telemetry-strip {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 0;
       flex-wrap: wrap;
-      width: 100%;
-      padding-top: 12px;
-      border-top: 1px solid rgba(30, 41, 59, 0.8);
+      border-top: 1px solid var(--rule);
+      padding-top: 10px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
     }
 
     .pill {
-      font-family: var(--mono);
-      font-size: 11px;
-      padding: 4px 10px;
-      border-radius: 999px;
-      background: var(--bg-elev);
-      border: 1px solid var(--border);
+      display: inline-flex;
+      align-items: baseline;
+      gap: 5px;
+      padding: 2px 14px 2px 0;
+      margin-right: 14px;
+      border-right: 1px solid var(--rule);
       color: var(--muted);
       white-space: nowrap;
     }
 
-    .pill b { color: var(--text); font-weight: 600; }
+    .pill:last-child {
+      border-right: 0;
+      margin-right: 0;
+      padding-right: 0;
+    }
+
+    .pill b {
+      color: var(--ink);
+      font-weight: 700;
+    }
 
     .pill.state-live {
-      background: var(--green-soft);
-      border-color: rgba(52, 211, 153, 0.5);
-      color: var(--green);
+      color: var(--cobalt);
       font-weight: 700;
     }
 
     .pill.state-running {
-      background: var(--accent-soft);
-      border-color: rgba(56, 189, 248, 0.5);
-      color: var(--accent);
+      color: var(--ink);
       font-weight: 700;
     }
 
     .pill.state-error {
-      background: var(--red-soft);
-      border-color: rgba(248, 113, 113, 0.55);
-      color: var(--red);
+      color: var(--err);
       font-weight: 700;
     }
 
-    /* ================= HONEST TRUST-BOUNDARY LEGEND ================= */
+    /* ================= TRUST BOUNDARY STRIP ================= */
     .trust-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 14px;
+      gap: 1px;
+      background: var(--rule);
+      border: 1px solid var(--rule);
     }
 
     @media (max-width: 860px) {
       .trust-grid { grid-template-columns: 1fr; }
     }
 
-    .trust-card {
-      padding: 12px 16px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--panel);
+    .trust-col {
+      background: var(--surface);
+      padding: 14px 16px;
       display: flex;
       flex-direction: column;
       gap: 6px;
     }
 
-    .trust-card.proved {
-      border-color: rgba(52, 211, 153, 0.35);
-      background: linear-gradient(180deg, rgba(16, 185, 129, 0.08) 0%, var(--panel) 100%);
+    .trust-col.proved {
+      border-top: 2px solid var(--cobalt);
     }
 
-    .trust-card.wasm {
-      border-color: rgba(251, 191, 36, 0.35);
-      background: linear-gradient(180deg, rgba(251, 191, 36, 0.07) 0%, var(--panel) 100%);
+    .trust-col.wasm {
+      border-top: 2px solid var(--ink);
     }
 
     .trust-head {
       display: flex;
-      align-items: center;
-      gap: 8px;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
       flex-wrap: wrap;
     }
 
-    .badge-proved {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
+    .trust-label {
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .tier-tag {
       font-family: var(--mono);
       font-size: 10.5px;
       font-weight: 700;
       letter-spacing: 0.04em;
-      padding: 2px 8px;
-      border-radius: 4px;
-      background: var(--green-soft);
-      border: 1px solid rgba(52, 211, 153, 0.5);
-      color: var(--green);
       text-transform: uppercase;
+      color: var(--cobalt);
     }
 
-    .badge-wasm {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      font-family: var(--mono);
-      font-size: 10.5px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      padding: 2px 8px;
-      border-radius: 4px;
-      background: var(--amber-soft);
-      border: 1px solid rgba(251, 191, 36, 0.5);
-      color: var(--amber);
-      text-transform: uppercase;
+    .tier-tag.neutral {
+      color: var(--ink-2);
     }
 
-    .badge-pass {
-      display: inline-block;
+    .trust-meta {
       font-family: var(--mono);
-      font-size: 10px;
-      font-weight: 700;
-      padding: 1px 6px;
-      border-radius: 4px;
-      background: var(--green-soft);
-      border: 1px solid rgba(52, 211, 153, 0.45);
-      color: var(--green);
+      font-size: 11px;
+      color: var(--muted);
     }
 
     .trust-desc {
-      font-size: 12px;
-      color: var(--text-soft);
+      font-size: 12.5px;
+      color: var(--ink-2);
     }
 
-    /* ================= SECTION HEADERS ================= */
+    /* ================= SECTIONS ================= */
+    .section {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
     .section-head {
       display: flex;
       align-items: baseline;
       justify-content: space-between;
       gap: 12px;
       flex-wrap: wrap;
-      margin-bottom: 10px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--rule-strong);
     }
 
     .section-title {
-      font-family: var(--mono);
-      font-size: 12.5px;
-      font-weight: 700;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      color: #f8fafc;
       display: flex;
-      align-items: center;
-      gap: 8px;
+      align-items: baseline;
+      gap: 10px;
+      font-family: var(--sans);
+      font-size: 15px;
+      font-weight: 800;
+      letter-spacing: -0.015em;
+      color: var(--ink);
     }
 
     .section-num {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 20px;
-      height: 20px;
-      border-radius: 5px;
-      background: var(--accent-soft);
-      border: 1px solid rgba(56, 189, 248, 0.4);
-      color: var(--accent);
-      font-size: 11px;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--cobalt);
     }
 
     .section-note {
       font-family: var(--mono);
-      font-size: 11px;
+      font-size: 11.5px;
       color: var(--muted);
     }
 
-    /* ================= FULL-APP SHOWCASE CARDS ================= */
+    /* ================= 3-COLUMN LIVE WASM GRID ================= */
     .apps-grid {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 16px;
+      gap: 1px;
+      background: var(--rule);
+      border: 1px solid var(--rule);
     }
 
-    @media (max-width: 1060px) {
+    @media (max-width: 1020px) {
       .apps-grid { grid-template-columns: 1fr; }
     }
 
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
+    .grid-cell {
+      background: var(--bg);
       padding: 16px;
       display: flex;
       flex-direction: column;
-      gap: 11px;
-      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28);
+      gap: 10px;
+      min-width: 0;
     }
 
-    .card-top {
+    .cell-top {
       display: flex;
       align-items: flex-start;
       justify-content: space-between;
-      gap: 8px;
+      gap: 10px;
     }
 
-    .card-title {
+    .cell-title {
       font-family: var(--mono);
-      font-size: 13.5px;
+      font-size: 13px;
       font-weight: 700;
-      color: #f8fafc;
+      color: var(--ink);
     }
 
-    .card-subtitle {
-      font-size: 11.5px;
+    .cell-sub {
+      font-size: 12px;
       color: var(--muted);
       margin-top: 2px;
     }
 
-    .hero-metric {
+    .status-tag {
       font-family: var(--mono);
-      font-size: 26px;
-      font-weight: 800;
-      letter-spacing: -0.02em;
-      color: var(--accent);
-      line-height: 1.15;
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--muted);
+      white-space: nowrap;
     }
 
-    .hero-metric.emerald { color: var(--green); }
-    .hero-metric.purple { color: var(--purple); }
+    .status-tag.cobalt {
+      color: var(--cobalt);
+    }
+
+    .hero-metric {
+      font-family: var(--mono);
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      line-height: 1.15;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .hero-metric.cobalt {
+      color: var(--cobalt);
+    }
 
     .metric-sub {
       font-family: var(--mono);
       font-size: 11px;
-      color: var(--text-soft);
+      color: var(--muted);
+      margin-top: 3px;
     }
 
     .meta-strip {
       display: flex;
       flex-wrap: wrap;
-      gap: 6px 12px;
-      padding: 8px 10px;
-      border-radius: 7px;
-      background: var(--bg-elev);
-      border: 1px solid var(--border);
+      gap: 4px 12px;
+      padding: 7px 0;
+      border-top: 1px solid var(--rule-light);
+      border-bottom: 1px solid var(--rule-light);
       font-family: var(--mono);
-      font-size: 10.5px;
+      font-size: 11px;
       color: var(--muted);
     }
 
-    .meta-strip b { color: var(--text); font-weight: 600; }
+    .meta-strip b {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .plain-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-2);
+    }
+
+    .plain-list b {
+      color: var(--ink);
+      font-weight: 700;
+    }
 
     .rwkv-output-box {
-      padding: 9px 11px;
-      border-radius: 7px;
-      background: #080d14;
-      border: 1px solid rgba(167, 139, 250, 0.32);
+      padding: 9px 10px;
+      background: var(--surface);
+      border-left: 2px solid var(--cobalt);
       font-family: var(--mono);
-      font-size: 11.5px;
-      color: var(--text);
-      min-height: 44px;
+      font-size: 12px;
+      color: var(--ink);
+      min-height: 40px;
       word-break: break-word;
     }
 
     .prompt-hi {
-      color: var(--purple);
+      color: var(--cobalt);
       font-weight: 700;
     }
 
     .gen-ms {
-      color: var(--dim);
-      font-size: 10px;
+      color: var(--muted);
+      font-size: 10.5px;
     }
 
     .chip-row {
       display: flex;
       align-items: center;
-      gap: 5px;
+      gap: 4px;
       flex-wrap: wrap;
     }
 
     .mini-chip {
       appearance: none;
       cursor: pointer;
-      border: 1px solid var(--border);
-      background: var(--panel-soft);
-      color: var(--text-soft);
+      border: 1px solid var(--rule);
+      background: var(--bg);
+      color: var(--ink-2);
       font-family: var(--mono);
-      font-size: 10.5px;
-      padding: 3px 8px;
-      border-radius: 5px;
-      transition: border-color 0.15s, color 0.15s;
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 0;
+      transition: border-color 0.14s ease-out, color 0.14s ease-out, background-color 0.14s ease-out;
     }
 
     .mini-chip:hover {
-      border-color: var(--purple);
-      color: #f8fafc;
+      border-color: var(--cobalt);
+      color: var(--cobalt);
+      background: var(--cobalt-tint);
     }
 
-    /* Snake Mini Preview inside Card */
+    /* Snake Mini Preview */
     .snake-row {
       display: flex;
-      align-items: center;
-      gap: 14px;
+      align-items: flex-start;
+      gap: 12px;
     }
 
     .snake-frame {
       flex-shrink: 0;
-      padding: 5px;
-      border-radius: 8px;
-      background: #06090e;
-      border: 1px solid var(--border-hi);
-      box-shadow: 0 0 18px rgba(52, 211, 153, 0.12);
+      border: 1px solid var(--rule-strong);
+      background: var(--ink);
+      padding: 0;
     }
 
     #snake-mini-canvas {
       display: block;
-      width: 112px;
-      height: 112px;
+      width: 104px;
+      height: 104px;
       image-rendering: pixelated;
       image-rendering: crisp-edges;
-      border-radius: 4px;
-      background: #04070b;
+      background: var(--ink);
     }
 
     .snake-info {
@@ -537,59 +535,55 @@
 
     .snake-hud {
       font-family: var(--mono);
-      font-size: 10.5px;
-      color: var(--green);
-      background: rgba(52, 211, 153, 0.08);
-      border: 1px solid rgba(52, 211, 153, 0.3);
-      padding: 4px 7px;
-      border-radius: 5px;
+      font-size: 11px;
+      color: var(--ink-2);
     }
 
-    .card-footer {
+    .cell-footer {
       margin-top: auto;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding-top: 8px;
-      border-top: 1px solid rgba(30, 41, 59, 0.7);
+      gap: 8px;
+      padding-top: 10px;
+      border-top: 1px solid var(--rule-light);
       font-family: var(--mono);
       font-size: 11px;
     }
 
-    .card-link {
-      color: var(--accent);
+    .action-link {
+      color: var(--cobalt);
       text-decoration: none;
       font-weight: 600;
+      white-space: nowrap;
     }
 
-    .card-link:hover { text-decoration: underline; }
-
-    /* ================= TABLES ================= */
-    .panel-box {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      overflow: hidden;
-      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.25);
+    .action-link:hover {
+      text-decoration: underline;
     }
 
-    .panel-bar {
+    /* ================= FLAT SWISS TABLES ================= */
+    .table-block {
+      border: 1px solid var(--rule);
+      background: var(--bg);
+    }
+
+    .table-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      padding: 12px 16px;
-      background: linear-gradient(180deg, #121a26 0%, #0e141e 100%);
-      border-bottom: 1px solid var(--border);
+      gap: 12px;
+      padding: 10px 14px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
       flex-wrap: wrap;
     }
 
-    .panel-bar-title {
-      font-family: var(--mono);
-      font-size: 12px;
+    .table-bar-title {
+      font-family: var(--sans);
+      font-size: 12.5px;
       font-weight: 700;
-      color: #f8fafc;
-      letter-spacing: 0.04em;
+      color: var(--ink);
     }
 
     .table-wrap {
@@ -605,8 +599,8 @@
 
     th, td {
       text-align: left;
-      padding: 10px 14px;
-      border-bottom: 1px solid rgba(30, 41, 59, 0.75);
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--rule-light);
       vertical-align: middle;
     }
 
@@ -614,48 +608,60 @@
       font-family: var(--mono);
       font-size: 10.5px;
       font-weight: 700;
-      letter-spacing: 0.05em;
+      letter-spacing: 0.04em;
       text-transform: uppercase;
       color: var(--muted);
-      background: #0b1018;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
       white-space: nowrap;
     }
 
     th.group-proved {
-      background: rgba(16, 185, 129, 0.11);
-      color: var(--green);
-      border-bottom: 1px solid rgba(52, 211, 153, 0.35);
-      text-align: center;
+      color: var(--cobalt);
+      background: var(--cobalt-tint);
+      border-bottom: 1px solid var(--cobalt-rule);
+      text-align: left;
     }
 
     th.group-wasm {
-      background: rgba(251, 191, 36, 0.1);
-      color: var(--amber);
-      border-bottom: 1px solid rgba(251, 191, 36, 0.35);
-      text-align: center;
+      color: var(--ink);
+      background: var(--surface-alt);
+      border-bottom: 1px solid var(--rule);
+      text-align: left;
     }
 
-    tr:last-child td { border-bottom: none; }
-    tbody tr:hover { background: rgba(56, 189, 248, 0.04); }
+    tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    tbody tr:hover {
+      background: var(--surface);
+    }
 
     .k-name {
       font-family: var(--mono);
       font-weight: 700;
-      color: #f8fafc;
-      font-size: 12.5px;
+      color: var(--ink);
+      font-size: 12px;
     }
 
     .k-sub {
-      font-size: 10.5px;
+      font-size: 11px;
       color: var(--muted);
       margin-top: 2px;
     }
 
-    .proved-col { background: rgba(16, 185, 129, 0.025); }
-    .wasm-col { background: rgba(56, 189, 248, 0.025); }
+    .badge-pass {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--cobalt);
+      margin-right: 4px;
+    }
 
     .ops-cell {
-      min-width: 210px;
+      min-width: 200px;
       display: flex;
       flex-direction: column;
       gap: 4px;
@@ -669,44 +675,49 @@
     }
 
     .bar-track {
-      height: 6px;
-      border-radius: 999px;
-      background: #131c29;
+      height: 4px;
+      background: var(--rule-light);
       overflow: hidden;
     }
 
     .bar-fill {
       height: 100%;
-      border-radius: 999px;
-      background: linear-gradient(90deg, #0284c7 0%, #38bdf8 100%);
+      background: var(--cobalt);
     }
 
-    /* ================= CHARTS & SCORECARD SPLIT ================= */
+    /* ================= SPLIT CHARTS & BARE-METAL SCORECARD ================= */
     .split-grid {
       display: grid;
-      grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
-      gap: 16px;
-      align-items: start;
+      grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+      gap: 1px;
+      background: var(--rule);
+      border: 1px solid var(--rule);
     }
 
     @media (max-width: 1020px) {
       .split-grid { grid-template-columns: 1fr; }
     }
 
-    .chart-body {
-      padding: 14px 16px 16px;
+    .split-pane {
+      background: var(--bg);
       display: flex;
       flex-direction: column;
-      gap: 12px;
+    }
+
+    .pane-body {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
     }
 
     .chart-legend {
       display: flex;
       flex-wrap: wrap;
-      gap: 12px;
+      gap: 6px 16px;
       font-family: var(--mono);
       font-size: 11px;
-      color: var(--text-soft);
+      color: var(--ink-2);
     }
 
     .leg-item {
@@ -715,34 +726,75 @@
       gap: 6px;
     }
 
-    .leg-swatch {
-      width: 14px;
-      height: 3px;
-      border-radius: 2px;
+    .leg-line {
+      width: 16px;
+      height: 2px;
+      display: inline-block;
     }
 
-    .leg-swatch.dashed {
-      background: repeating-linear-gradient(90deg, #f87171 0 5px, transparent 5px 9px);
+    .leg-line.cobalt { background: var(--cobalt); }
+    .leg-line.ink { background: var(--ink); }
+    .leg-line.err-dashed {
+      background: transparent;
+      border-top: 2px dashed var(--err);
+      height: 0;
     }
+
+    /* Restyle dashboard.mjs injected SVGs into crisp Swiss Minimal light theme */
+    #scaling-chart-svg svg rect[fill="#090e16"] {
+      fill: #f7f7f8;
+      stroke: #d8d8de;
+    }
+    #scaling-chart-svg svg line[stroke="#1e293b"],
+    #scaling-chart-svg svg line[stroke="#131c29"] {
+      stroke: #e9e9ee;
+    }
+    #scaling-chart-svg svg text[fill="#8494ad"] { fill: #64646c; }
+    #scaling-chart-svg svg text[fill="#cbd5e1"] { fill: #3a3a40; }
+    #scaling-chart-svg svg text[fill="#a7f3d0"],
+    #scaling-chart-svg svg text[fill="#34d399"] { fill: #0047ab; }
+    #scaling-chart-svg svg text[fill="#7dd3fc"] { fill: #0b0b0c; }
+    #scaling-chart-svg svg text[fill="#fca5a5"] { fill: #b91c1c; }
+    #scaling-chart-svg svg polyline[stroke="#34d399"] { stroke: #0047ab; }
+    #scaling-chart-svg svg polyline[stroke="#38bdf8"] { stroke: #0b0b0c; }
+    #scaling-chart-svg svg polyline[stroke="#f87171"] { stroke: #b91c1c; }
+    #scaling-chart-svg svg circle[stroke="#34d399"] { fill: #ffffff; stroke: #0047ab; }
+    #scaling-chart-svg svg circle[stroke="#38bdf8"] { fill: #ffffff; stroke: #0b0b0c; }
+    #scaling-chart-svg svg polygon { fill: rgba(0, 71, 171, 0.08); }
+    #scaling-chart-svg svg rect[stroke="rgba(52, 211, 153, 0.45)"] {
+      fill: #ffffff;
+      stroke: #0047ab;
+    }
+
+    #throughput-chart-svg svg text[fill="#cbd5e1"] { fill: #0b0b0c; }
+    #throughput-chart-svg svg text[fill="#38bdf8"],
+    #throughput-chart-svg svg text[fill="#34d399"],
+    #throughput-chart-svg svg text[fill="#10b981"] { fill: #0047ab; }
+    #throughput-chart-svg svg text[fill="#64748b"] { fill: #64646c; }
+    #throughput-chart-svg svg rect[fill="#131c29"] { fill: #e9e9ee; }
+    #throughput-chart-svg svg rect[fill="#38bdf8"] { fill: #0b0b0c; }
+    #throughput-chart-svg svg rect[fill="#34d399"],
+    #throughput-chart-svg svg rect[fill="#10b981"] { fill: #0047ab; }
+    #throughput-chart-svg svg rect[fill="#64748b"] { fill: #8a8a94; }
 
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 10px;
+      gap: 1px;
+      background: var(--rule);
+      border: 1px solid var(--rule);
     }
 
     .kpi-tile {
-      padding: 11px 12px;
-      border-radius: 8px;
-      background: var(--bg-elev);
-      border: 1px solid var(--border);
+      background: var(--surface);
+      padding: 10px 12px;
     }
 
     .kpi-label {
       font-family: var(--mono);
       font-size: 10px;
       text-transform: uppercase;
-      letter-spacing: 0.05em;
+      letter-spacing: 0.04em;
       color: var(--muted);
     }
 
@@ -750,164 +802,103 @@
       font-family: var(--mono);
       font-size: 18px;
       font-weight: 800;
-      color: var(--green);
+      color: var(--ink);
       margin-top: 2px;
+      font-variant-numeric: tabular-nums;
     }
 
     .kpi-detail {
       font-family: var(--mono);
       font-size: 10.5px;
-      color: var(--text-soft);
+      color: var(--muted);
       margin-top: 2px;
     }
 
-    .checklist {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      padding: 10px 12px;
-      border-radius: 8px;
-      background: #0a0f17;
-      border: 1px solid var(--border);
+    .subhead-mono {
       font-family: var(--mono);
-      font-size: 11px;
-      color: var(--text-soft);
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 6px;
     }
-
-    .checklist b { color: var(--green); }
 
     .receipt-foot {
       font-family: var(--mono);
-      font-size: 10.5px;
-      color: var(--dim);
-      line-height: 1.5;
-    }
-
-    /* ================= FOOTER ================= */
-    .footer {
-      padding: 16px 18px;
-      border-radius: 10px;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 14px;
-      flex-wrap: wrap;
-      font-family: var(--mono);
       font-size: 11px;
       color: var(--muted);
+      padding-top: 8px;
+      border-top: 1px solid var(--rule-light);
     }
 
-    .footer code {
-      color: var(--text-soft);
-      background: var(--bg-elev);
-      padding: 1px 5px;
-      border-radius: 4px;
-      border: 1px solid var(--border);
-    }
-
-    /* ================= SECTION 4: NEW VERIFIED RECEIPT CARDS ================= */
-    .filter-bar {
-      display: flex;
-      align-items: center;
-      gap: 6px;
+    /* ================= SECTION 4: FILTER + MILESTONE RECEIPTS ================= */
+    .seg-group {
+      display: inline-flex;
+      border: 1px solid var(--rule);
+      background: var(--bg);
       flex-wrap: wrap;
     }
 
     .filter-btn {
       appearance: none;
       cursor: pointer;
-      border: 1px solid var(--border);
-      background: var(--panel-soft);
-      color: var(--text-soft);
+      border: 0;
+      border-right: 1px solid var(--rule);
+      background: transparent;
+      color: var(--muted);
       font-family: var(--mono);
-      font-size: 10.5px;
+      font-size: 11px;
       font-weight: 600;
-      padding: 4px 10px;
-      border-radius: 6px;
-      transition: border-color 0.15s, color 0.15s, background 0.15s;
+      padding: 5px 10px;
+      border-radius: 0;
+      transition: background-color 0.14s ease-out, color 0.14s ease-out;
+    }
+
+    .filter-btn:last-child {
+      border-right: 0;
     }
 
     .filter-btn:hover {
-      border-color: var(--accent);
-      color: #f8fafc;
+      color: var(--ink);
+      background: var(--surface);
     }
 
     .filter-btn.active {
-      border-color: rgba(52, 211, 153, 0.55);
-      background: var(--green-soft);
-      color: var(--green);
+      background: var(--ink);
+      color: #ffffff;
     }
 
     .milestones-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 16px;
+      gap: 1px;
+      background: var(--rule);
+      border: 1px solid var(--rule);
     }
 
     @media (max-width: 980px) {
       .milestones-grid { grid-template-columns: 1fr; }
     }
 
-    .card.milestone-card[hidden] {
+    .milestone-card {
+      background: var(--bg);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .milestone-card[hidden] {
       display: none;
     }
 
-    .card.milestone-span2 {
+    .milestone-span2 {
       grid-column: span 2;
     }
 
     @media (max-width: 980px) {
-      .card.milestone-span2 { grid-column: span 1; }
-    }
-
-    .badge-t1 {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      font-family: var(--mono);
-      font-size: 10px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      padding: 2px 7px;
-      border-radius: 4px;
-      background: var(--green-soft);
-      border: 1px solid rgba(52, 211, 153, 0.5);
-      color: var(--green);
-      white-space: nowrap;
-    }
-
-    .badge-t2 {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      font-family: var(--mono);
-      font-size: 10px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      padding: 2px 7px;
-      border-radius: 4px;
-      background: var(--amber-soft);
-      border: 1px solid rgba(251, 191, 36, 0.5);
-      color: var(--amber);
-      white-space: nowrap;
-    }
-
-    .badge-ca {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      font-family: var(--mono);
-      font-size: 10px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      padding: 2px 7px;
-      border-radius: 4px;
-      background: var(--purple-soft);
-      border: 1px solid rgba(167, 139, 250, 0.5);
-      color: var(--purple);
-      white-space: nowrap;
+      .milestone-span2 { grid-column: span 1; }
     }
 
     .receipt-kpi-row {
@@ -919,50 +910,59 @@
     }
 
     .mini-svg-wrap {
-      padding: 8px 10px;
-      border-radius: 8px;
-      background: #080d14;
-      border: 1px solid var(--border);
+      padding: 10px 12px;
+      background: var(--surface);
+      border: 1px solid var(--rule-light);
+    }
+
+    /* ================= FOOTER ================= */
+    .footer {
+      padding-top: 16px;
+      border-top: 1px solid var(--rule-strong);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .footer-links {
+      display: flex;
+      gap: 14px;
+      flex-wrap: wrap;
     }
   </style>
 </head>
 <body>
-  <!-- TOP HEADER + 1-CLICK NAVIGATION -->
   <header class="topbar">
-    <div class="brand-group">
-      <span class="brand-dot" aria-hidden="true"></span>
-      <span class="brand-title">NOBLE SSA</span>
-      <span class="brand-sep">·</span>
-      <span class="brand-sub">Multi-Target Live Benchmark &amp; Proof Dashboard</span>
-    </div>
-
-    <nav class="nav-bar" aria-label="Noble Browser Suite Navigation">
-      <a class="nav-link active" href="./index.html">Live Dashboard</a>
-      <a class="nav-link" href="../../index.html">Pure Noble Studio →</a>
-      <a class="nav-link" href="../../pure-noble-mvp/index.html">Pure Unikernel →</a>
-      <a class="nav-link" href="../rwkv/index.html">RWKV Model →</a>
-      <a class="nav-link" href="../game/index.html">Play Snake →</a>
-      <a class="nav-link" href="../../unikernel.html">Hybrid C Unikernel →</a>
+    <a class="brand" href="../../index.html">NOBLE</a>
+    <nav class="nav" aria-label="Primary navigation">
+      <a class="nav-link" href="../../index.html">Studio</a>
+      <a class="nav-link active" href="../dashboard/index.html">Dashboard</a>
+      <a class="nav-link" href="../../pure-noble-mvp/index.html">Unikernel</a>
+      <a class="nav-link" href="../rwkv/index.html">RWKV</a>
+      <a class="nav-link" href="../game/index.html">Snake</a>
+      <a class="nav-link" href="../../unikernel.html">Hybrid C</a>
     </nav>
   </header>
 
   <main class="container" id="noble-dashboard-root">
-    <!-- HERO BAR -->
-    <section class="hero">
-      <div class="hero-copy">
-        <h1>One Content-Addressed SSA Language · Two Real Targets (Bare-Metal x86_64 PCC &amp; Browser WASM)</h1>
-        <p>
-          Every WebAssembly benchmark below is <strong>compiled &amp; executed live in your tab</strong> directly from
-          <code>.nssa</code> source via <code>nssa-to-wasm.mjs</code> (<strong>0 C, 0 Clang/LLVM, 0 CDN/npm</strong>).
-          Bare-metal x86_64/AVX-512 proof &amp; scaling charts below are plotted directly from committed
-          <code>Lean 4.35 + nanoda_bin (8 MB)</code> repo receipts.
-        </p>
-      </div>
-      <div class="hero-actions">
-        <button id="btn-rerun-all" class="btn-primary" type="button">↻ Re-Run All Live WASM Benchmarks</button>
+    <!-- PAGE HEADER -->
+    <section class="page-head">
+      <div class="page-head-row">
+        <div>
+          <h1>Dashboard</h1>
+          <p class="page-lead">
+            Verification and benchmark results for Noble programs across native x86_64, WebAssembly, and hardware targets.
+          </p>
+        </div>
+        <button id="btn-rerun-all" class="btn-primary" type="button">Re-Run Live WASM Benchmarks</button>
       </div>
 
-      <div class="hero-telemetry">
+      <div class="telemetry-strip">
         <span id="suite-status-pill" class="pill state-running">BOOTING LIVE WASM BENCHMARKS…</span>
         <span class="pill">Total Pure-Noble WASM: <b id="kpi-total-wasm">—</b></span>
         <span class="pill">Live Suite Wall Time: <b id="kpi-suite-ms">—</b></span>
@@ -973,14 +973,14 @@
 
     <!-- HONEST TRUST-BOUNDARY SEPARATION -->
     <section class="trust-grid" aria-label="Trust Boundary Distinction">
-      <div class="trust-card proved">
+      <div class="trust-col proved">
         <div class="trust-head">
-          <span class="badge-proved">● Lean + nanoda_bin Formally Proved (x86_64)</span>
-          <span class="badge-t1">T1_NATIVE_BYTES</span>
-          <span class="mono muted" style="font-size:11px;">0 sorryAx · 0 native bv_decide · 8 MB stack</span>
+          <span class="trust-label">Lean + nanoda_bin Formally Proved (x86_64)</span>
+          <span class="tier-tag">T1_NATIVE_BYTES</span>
         </div>
+        <div class="trust-meta">0 sorryAx · 0 native bv_decide · 8 MB stack</div>
         <p class="trust-desc">
-          Machine-code refinement proofs over exact x86_64 / AVX-512 `.text` bytes verified in pure
+          Machine-code refinement proofs over exact x86_64 / AVX-512 <code>.text</code> bytes verified in pure
           <strong>Lean 4.35</strong> (<code>["propext", "Classical.choice", "Quot.sound"]</code> only),
           independently re-checked by Rust <code>nanoda_bin</code> under strict <code>ulimit -s 8192</code> and
           <code>leanchecker-paranoid --fresh</code>, plus <code>&gt;5,500</code> AMD Zen 5 <code>PROT_NONE</code>
@@ -988,14 +988,14 @@
         </p>
       </div>
 
-      <div class="trust-card wasm">
+      <div class="trust-col wasm">
         <div class="trust-head">
-          <span class="badge-wasm">▲ Runtime-Tested Pure Noble (Browser WASM)</span>
-          <span class="badge-t2">T2_PORTABLE_BYTECODE</span>
-          <span class="mono muted" style="font-size:11px;">0 C · 0 Clang/LLVM · Host JIT Outside Lean TCB</span>
+          <span class="trust-label">Runtime-Tested Pure Noble (Browser WASM)</span>
+          <span class="tier-tag neutral">T2_PORTABLE_BYTECODE</span>
         </div>
+        <div class="trust-meta">0 C · 0 Clang/LLVM · Host JIT Outside Lean TCB</div>
         <p class="trust-desc">
-          100% pure Noble SSA (<code>.nssa</code>) &amp; <code>Noble Core</code> lowered directly to WebAssembly 1.0 by
+          Pure Noble SSA (<code>.nssa</code>) &amp; <code>Noble Core</code> lowered directly to WebAssembly 1.0 by
           <code>nssa-to-wasm.mjs</code> / <code>noble-core.mjs</code> (with <code>T2_PORTABLE_BYTECODE</code> Lean
           bytecode validation on <code>NobleCoreWasmT2Sem</code>) and live in-tab differential execution. Clearly distinct
           from <code>T1_NATIVE_BYTES</code>: the browser/Bun JS/WASM JIT runtime stays explicitly outside the Lean TCB.
@@ -1003,29 +1003,29 @@
       </div>
     </section>
 
-    <!-- SECTION 1: LIVE FULL-APP PURE-NOBLE WASM BENCHMARKS -->
-    <section>
+    <!-- SECTION 1: LIVE IN-BROWSER WASM BENCHMARKS -->
+    <section class="section">
       <div class="section-head">
         <div class="section-title">
-          <span class="section-num">1</span>
-          <span>Live In-Browser Pure-Noble WASM Suite (Running Right Now in Your Tab)</span>
+          <span class="section-num">01</span>
+          <span>Live In-Browser WebAssembly Suite</span>
         </div>
-        <span class="section-note">Auto-compiled from .nssa source on page load · 0 lines of C</span>
+        <span class="section-note">Compiled from .nssa source in this tab · 0 lines of C</span>
       </div>
 
       <div class="apps-grid">
-        <!-- Card 1: pure_unikernel.nssa -->
-        <article class="card">
-          <div class="card-top">
+        <!-- App 1: pure_unikernel.nssa -->
+        <article class="grid-cell">
+          <div class="cell-top">
             <div>
-              <div class="card-title">pure_unikernel.nssa</div>
-              <div class="card-subtitle">L2 Ethernet + ARP + IPv4 + ICMP + UDP/TCP + 256-Slot KV</div>
+              <div class="cell-title">pure_unikernel.nssa</div>
+              <div class="cell-sub">L2 Ethernet + ARP + IPv4 + ICMP + UDP/TCP + 256-Slot KV</div>
             </div>
-            <span class="badge-wasm">WASM LIVE</span>
+            <span class="status-tag">WASM LIVE</span>
           </div>
 
           <div>
-            <div id="uni-req-s" class="hero-metric">— req/s</div>
+            <div id="uni-req-s" class="hero-metric cobalt">— req/s</div>
             <div id="uni-sub" class="metric-sub">Compiling &amp; running live ARP + ICMP + TCP PING…</div>
           </div>
 
@@ -1034,37 +1034,37 @@
             <span><b>0</b> lines C</span>
           </div>
 
-          <div class="checklist" style="font-size:10.5px;">
-            <div>✓ Live L2 ARP resolve (<code>10.0.2.15</code> → <code>52:54:00:4e:4f:42</code>)</div>
-            <div>✓ Live L3 ICMP Echo + RFC 1071 IPv4/ICMP checksum parity</div>
-            <div>✓ Live L4 TCP handshake → RESP2 <code>SET/GET</code> + <code>PING</code> bench → <code>FIN-ACK</code></div>
+          <div class="plain-list">
+            <div>Live L2 ARP resolve (<code>10.0.2.15</code> → <code>52:54:00:4e:4f:42</code>)</div>
+            <div>Live L3 ICMP Echo + RFC 1071 IPv4/ICMP checksum parity</div>
+            <div>Live L4 TCP handshake → RESP2 <code>SET/GET</code> + <code>PING</code> bench → <code>FIN-ACK</code></div>
           </div>
 
-          <div class="card-footer">
+          <div class="cell-footer">
             <span class="muted">pure-noble-mvp/pure_unikernel.nssa</span>
-            <a class="card-link" href="../../pure-noble-mvp/index.html">Open Pure Unikernel →</a>
+            <a class="action-link" href="../../pure-noble-mvp/index.html">Open Unikernel →</a>
           </div>
         </article>
 
-        <!-- Card 2: rwkv_tiny.nssa -->
-        <article class="card">
-          <div class="card-top">
+        <!-- App 2: rwkv_tiny.nssa -->
+        <article class="grid-cell">
+          <div class="cell-top">
             <div>
-              <div class="card-title">rwkv_tiny.nssa</div>
-              <div class="card-subtitle">Q8.8 Integer 1-Layer RWKV LM (0 JS Model Math)</div>
+              <div class="cell-title">rwkv_tiny.nssa</div>
+              <div class="cell-sub">Q8.8 Integer 1-Layer RWKV LM (0 JS Model Math)</div>
             </div>
-            <span class="badge-wasm">WASM LIVE</span>
+            <span class="status-tag">WASM LIVE</span>
           </div>
 
           <div>
-            <div id="rwkv-tok-s" class="hero-metric purple">— tok/s</div>
+            <div id="rwkv-tok-s" class="hero-metric cobalt">— tok/s</div>
             <div id="rwkv-sub" class="metric-sub">Compiling &amp; benchmarking live Q8.8 WASM forward pass…</div>
           </div>
 
           <div id="rwkv-completion" class="rwkv-output-box">Running live WASM prompt "noble "…</div>
 
           <div class="chip-row">
-            <span class="mono dim" style="font-size:10px;">Live prompt:</span>
+            <span class="mono muted" style="font-size:10.5px;">Prompt:</span>
             <div id="rwkv-chips" class="chip-row"></div>
           </div>
 
@@ -1073,20 +1073,20 @@
             <span><b>0</b> lines C</span>
           </div>
 
-          <div class="card-footer">
+          <div class="cell-footer">
             <span class="muted">demos/rwkv/rwkv_tiny.nssa</span>
-            <a class="card-link" href="../rwkv/index.html">Open RWKV Console →</a>
+            <a class="action-link" href="../rwkv/index.html">Open RWKV →</a>
           </div>
         </article>
 
-        <!-- Card 3: noble_snake.nssa + Mini Live Canvas -->
-        <article class="card">
-          <div class="card-top">
+        <!-- App 3: noble_snake.nssa -->
+        <article class="grid-cell">
+          <div class="cell-top">
             <div>
-              <div class="card-title">noble_snake.nssa</div>
-              <div class="card-subtitle">Arcade Logic + 64×64 RGBA Renderer Inside WASM</div>
+              <div class="cell-title">noble_snake.nssa</div>
+              <div class="cell-sub">Arcade Logic + 64×64 RGBA Renderer Inside WASM</div>
             </div>
-            <span class="badge-wasm">WASM LIVE</span>
+            <span class="status-tag">WASM LIVE</span>
           </div>
 
           <div class="snake-row">
@@ -1094,11 +1094,11 @@
               <canvas id="snake-mini-canvas" width="64" height="64" aria-label="Live auto-playing 64x64 Pure Noble WASM Snake framebuffer"></canvas>
             </div>
             <div class="snake-info">
-              <div id="snake-fps" class="hero-metric emerald">— FPS</div>
+              <div id="snake-fps" class="hero-metric cobalt">— FPS</div>
               <div id="snake-sub" class="metric-sub">Benchmarking live WASM ticks…</div>
               <div id="snake-live-hud" class="snake-hud">Initializing 64×64 RGBA canvas…</div>
               <div>
-                <button id="btn-snake-toggle" class="mini-chip" type="button">❚❚ Pause Preview</button>
+                <button id="btn-snake-toggle" class="mini-chip" type="button">Pause Preview</button>
               </div>
             </div>
           </div>
@@ -1108,28 +1108,28 @@
             <span><b>0</b> lines C</span>
           </div>
 
-          <div class="card-footer">
+          <div class="cell-footer">
             <span class="muted">demos/game/noble_snake.nssa</span>
-            <a class="card-link" href="../game/index.html">Play Full Arcade →</a>
+            <a class="action-link" href="../game/index.html">Open Snake →</a>
           </div>
         </article>
       </div>
 
       <!-- 5 Core Kernels Live Benchmark Table -->
-      <div class="panel-box" style="margin-top:16px;">
-        <div class="panel-bar">
-          <span class="panel-bar-title">LIVE 5-KERNEL `.nssa → .wasm` BENCHMARK (10,000 ITERATIONS EACH IN THIS TAB)</span>
-          <span class="badge-wasm">Runtime-Tested Pure Noble (WASM)</span>
+      <div class="table-block">
+        <div class="table-bar">
+          <span class="table-bar-title">5 Core Kernels — Live .nssa to .wasm Benchmark (10,000 iterations each)</span>
+          <span class="status-tag">Runtime-Tested Pure Noble (WASM)</span>
         </div>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>Kernel (`../../kernels/*.nssa`)</th>
-                <th>Live `.wasm` Size &amp; Compile</th>
+                <th>Kernel (<code>../../kernels/*.nssa</code>)</th>
+                <th>Live <code>.wasm</code> Size &amp; Compile</th>
                 <th>Canonical Alpha BLAKE3</th>
                 <th>Live Parity Check</th>
-                <th>Live In-Tab Throughput (ops/sec)</th>
+                <th>Live In-Tab Throughput</th>
               </tr>
             </thead>
             <tbody id="kernel-bench-tbody">
@@ -1144,36 +1144,36 @@
       </div>
     </section>
 
-    <!-- SECTION 2: REAL VERIFIED BARE-METAL & PROOF SCORECARD -->
-    <section>
+    <!-- SECTION 2: VERIFIED BARE-METAL & PROOF SCORECARD -->
+    <section class="section">
       <div class="section-head">
         <div class="section-title">
-          <span class="section-num">2</span>
-          <span>Verified Bare-Metal &amp; Proof Scorecard (Offline SVG Charts from Real Repo Receipts)</span>
+          <span class="section-num">02</span>
+          <span>Verified Bare-Metal &amp; Proof Scaling Scorecard</span>
         </div>
-        <span class="section-note">Zero fabricated numbers · Sourced from verification/gpu-lower/receipts/*.json</span>
+        <span class="section-note">Sourced from verification/gpu-lower/receipts/*.json</span>
       </div>
 
       <div class="split-grid">
         <!-- Offline SVG Linear Scaling Chart -->
-        <div class="panel-box">
-          <div class="panel-bar">
-            <span class="panel-bar-title">NSSA-1.5A COMPOSITIONAL SCALING: 512 B → 64 KB (STRICT 8 MB `nanoda_bin`)</span>
-            <span class="badge-proved">Formally Proved (x86_64)</span>
+        <div class="split-pane">
+          <div class="table-bar">
+            <span class="table-bar-title">NSSA-1.5A Compositional Scaling: 512 B to 64 KB (Strict 8 MB <code>nanoda_bin</code>)</span>
+            <span class="status-tag cobalt">Formally Proved (x86_64)</span>
           </div>
-          <div class="chart-body">
+          <div class="pane-body">
             <div class="chart-legend">
-              <span class="leg-item"><span class="leg-swatch" style="background:#34d399;"></span>Measured <code>nanoda_bin</code> 8 MB (8.99s → 17.27s, ~130.7 ms/KB)</span>
-              <span class="leg-item"><span class="leg-swatch" style="background:#38bdf8;"></span>Measured Lean 4.35 (1.06s → 16.04s)</span>
-              <span class="leg-item"><span class="leg-swatch dashed"></span>Theoretical O(N²) blowup reference</span>
+              <span class="leg-item"><span class="leg-line cobalt"></span><code>nanoda_bin</code> 8 MB (8.99s → 17.27s, ~130.7 ms/KB)</span>
+              <span class="leg-item"><span class="leg-line ink"></span>Lean 4.35 (1.06s → 16.04s)</span>
+              <span class="leg-item"><span class="leg-line err-dashed"></span>Theoretical O(N²) blowup reference</span>
             </div>
 
             <div id="scaling-chart-svg"></div>
 
-            <div class="checklist">
-              <div>✓ <b>512 B → 2 KB → 4 KB → 16 KB → 64 KB</b>: <code>9.69s → 9.94s → 10.05s → 11.31s → 17.08s</code> under strict <code>ulimit -s 8192</code></div>
-              <div>✓ <b>Zero bespoke per-function Lean</b> · <b>Zero vacuous hypotheses</b> · <b>19/19</b> core theorems pure Lean axioms only</div>
-              <div>✓ <code>27.39×</code> bytes @ 16 KB → <code>1.17×</code> raw <code>nanoda_bin</code> · <code>108.6×</code> bytes @ 64 KB → <code>1.76×</code> raw <code>nanoda_bin</code></div>
+            <div class="plain-list">
+              <div><b>512 B → 2 KB → 4 KB → 16 KB → 64 KB</b>: <code>9.69s → 9.94s → 10.05s → 11.31s → 17.08s</code> under strict <code>ulimit -s 8192</code></div>
+              <div><b>Zero bespoke per-function Lean</b> · <b>Zero vacuous hypotheses</b> · <b>19/19</b> core theorems pure Lean axioms only</div>
+              <div><code>27.39×</code> bytes @ 16 KB → <code>1.17×</code> raw <code>nanoda_bin</code> · <code>108.6×</code> bytes @ 64 KB → <code>1.76×</code> raw <code>nanoda_bin</code></div>
             </div>
 
             <div class="receipt-foot">
@@ -1182,13 +1182,13 @@
           </div>
         </div>
 
-        <!-- Cloud Hypervisor 54.0 Bare-Metal PVH + NSSA-1.5B Linked PCC Scorecard -->
-        <div class="panel-box">
-          <div class="panel-bar">
-            <span class="panel-bar-title">CLOUD HYPERVISOR 54.0 BARE-METAL PVH &amp; LINKED-ELF PCC</span>
-            <span class="badge-proved">Formally Proved (x86_64)</span>
+        <!-- Cloud Hypervisor 54.0 Bare-Metal PVH + NSSA-1.5B Linked PCC -->
+        <div class="split-pane">
+          <div class="table-bar">
+            <span class="table-bar-title">Cloud Hypervisor 54.0 Bare-Metal PVH &amp; Linked-ELF PCC</span>
+            <span class="status-tag cobalt">Formally Proved (x86_64)</span>
           </div>
-          <div class="chart-body">
+          <div class="pane-body">
             <div class="kpi-grid">
               <div class="kpi-tile">
                 <div class="kpi-label">Cold Boot to Ready</div>
@@ -1213,16 +1213,14 @@
             </div>
 
             <div>
-              <div class="mono muted" style="font-size:10.5px;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.05em;">
-                Multi-Target RESP2 Throughput Comparison (Live WASM vs Bare-Metal PVH vs Native C)
-              </div>
+              <div class="subhead-mono">Multi-Target RESP2 Throughput (Live WASM vs Bare-Metal PVH vs Native C)</div>
               <div id="throughput-chart-svg"></div>
             </div>
 
-            <div class="checklist">
-              <div>✓ <b>Hardware W^X Ring-0:</b> <code>CR0.WP=1</code>, <code>EFER.NXE=1</code>, 4 KB W^X page tables, <code>P=0</code> guard pages</div>
-              <div>✓ <b>Load-Bearing &amp; Fail-Closed:</b> stub ablation <code>0/13 FAIL</code>; tampered RX halts before opening VirtIO NIC</div>
-              <div>✓ <b>Consumer-Owned TCB:</b> <code>crates/noble-pcc</code> owns theorem binding (<code>0</code> dep on <code>noble-lower</code>)</div>
+            <div class="plain-list">
+              <div><b>Hardware W^X Ring-0:</b> <code>CR0.WP=1</code>, <code>EFER.NXE=1</code>, 4 KB W^X page tables, <code>P=0</code> guard pages</div>
+              <div><b>Load-Bearing &amp; Fail-Closed:</b> stub ablation <code>0/13 FAIL</code>; tampered RX halts before opening VirtIO NIC</div>
+              <div><b>Consumer-Owned TCB:</b> <code>crates/noble-pcc</code> owns theorem binding (<code>0</code> dep on <code>noble-lower</code>)</div>
             </div>
 
             <div class="receipt-foot">
@@ -1233,30 +1231,30 @@
       </div>
     </section>
 
-    <!-- SECTION 3: PROVED x86_64/AVX-512 VS DIRECT .nssa -> .wasm MATRIX -->
-    <section>
+    <!-- SECTION 3: SIDE-BY-SIDE KERNEL MATRIX -->
+    <section class="section">
       <div class="section-head">
         <div class="section-title">
-          <span class="section-num">3</span>
-          <span>Side-by-Side Kernel Scorecard: Formally Proved x86_64/AVX-512 vs Direct `.nssa → .wasm`</span>
+          <span class="section-num">03</span>
+          <span>Side-by-Side Kernel Matrix: Native x86_64/AVX-512 vs Browser WASM</span>
         </div>
-        <span class="section-note">Same canonical `.nssa` source · Explicit trust-tier separation per column</span>
+        <span class="section-note">Same canonical .nssa source · Explicit trust-tier separation per column</span>
       </div>
 
-      <div class="panel-box">
+      <div class="table-block">
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
                 <th rowspan="2">Kernel &amp; BLAKE3</th>
-                <th colspan="3" class="group-proved">● Lean + nanoda_bin Formally Proved (x86_64 / AVX-512)</th>
-                <th colspan="2" class="group-wasm">▲ Runtime-Tested Pure Noble (Direct Browser WASM)</th>
+                <th colspan="3" class="group-proved">Lean + nanoda_bin Formally Proved (x86_64 / AVX-512)</th>
+                <th colspan="2" class="group-wasm">Runtime-Tested Pure Noble (Direct Browser WASM)</th>
               </tr>
               <tr>
-                <th>Exact `.text` &amp; Lean Theorem</th>
+                <th>Exact <code>.text</code> &amp; Lean Theorem</th>
                 <th><code>nanoda_bin</code> (8 MB) &amp; Zen 5 Fuzz</th>
                 <th>Zen 5 Native Throughput</th>
-                <th>Live `.wasm`</th>
+                <th>Live <code>.wasm</code></th>
                 <th>Live In-Tab Speed</th>
               </tr>
             </thead>
@@ -1272,14 +1270,14 @@
       </div>
     </section>
 
-    <!-- SECTION 4: NEWLY LANDED VERIFIED MILESTONE RECEIPTS (REAL COMMITTED DISK RECEIPTS) -->
-    <section id="verified-milestones-section" aria-label="Newly Landed Verified Milestone Receipts">
+    <!-- SECTION 4: 7 COMMITTED VERIFICATION RECEIPTS -->
+    <section class="section" id="verified-milestones-section" aria-label="Verified Milestone Receipts">
       <div class="section-head">
         <div class="section-title">
-          <span class="section-num">4</span>
-          <span>Verified Architecture, Silicon &amp; Multi-Tier Receipts (7 Committed Disk Receipts)</span>
+          <span class="section-num">04</span>
+          <span>Verified Architecture, Silicon &amp; Multi-Tier Receipts (7 Disk Receipts)</span>
         </div>
-        <div class="filter-bar" role="group" aria-label="Filter receipts by honest verification tier">
+        <div class="seg-group" role="group" aria-label="Filter receipts by verification tier">
           <button type="button" class="filter-btn active" data-tier-filter="all">All (7)</button>
           <button type="button" class="filter-btn" data-tier-filter="T1_NATIVE_BYTES">T1_NATIVE_BYTES (5)</button>
           <button type="button" class="filter-btn" data-tier-filter="T2_PORTABLE_BYTECODE">T2_PORTABLE_BYTECODE (1)</button>
@@ -1289,40 +1287,39 @@
 
       <div class="milestones-grid" id="verified-milestones-grid">
         <!-- Milestone 1: NSSA-1.6 Contract Swap -->
-        <article class="card milestone-card" data-tier="T1_NATIVE_BYTES" id="card-nssa16">
-          <div class="card-top">
+        <article class="milestone-card" data-tier="T1_NATIVE_BYTES" id="card-nssa16">
+          <div class="cell-top">
             <div>
-              <div class="card-title">NSSA-1.6 · Verified Late-Binding Contract Swap</div>
-              <div class="card-subtitle">Zero-trust scalar → bitmask → AVX2 swap behind immutable <code>contract_blake3</code></div>
+              <div class="cell-title">NSSA-1.6 · Verified Late-Binding Contract Swap</div>
+              <div class="cell-sub">Zero-trust scalar → bitmask → AVX2 swap behind immutable <code>contract_blake3</code></div>
             </div>
-            <span class="badge-t1">● T1_NATIVE_BYTES</span>
+            <span class="tier-tag">T1_NATIVE_BYTES</span>
           </div>
 
           <div class="receipt-kpi-row">
             <div>
-              <div class="hero-metric emerald">80.12×</div>
+              <div class="hero-metric cobalt">80.12×</div>
               <div class="metric-sub">scalar → AVX2 speedup @ 64 KB (62.351 vs 0.778 GB/s · 77.99× @ 4 KB)</div>
             </div>
-            <span class="badge-pass">6/6 NEG CONTROLS</span>
+            <span class="status-tag cobalt">6/6 NEG CONTROLS</span>
           </div>
 
-          <!-- Offline inline SVG speedup visualization -->
           <div class="mini-svg-wrap">
             <svg viewBox="0 0 460 88" width="100%" role="img" aria-label="NSSA-1.6 64KB throughput comparison across three contract-equivalent implementations">
-              <text x="4" y="14" fill="#cbd5e1" font-size="10" font-family="ui-monospace, monospace">k1_base_scalar (101 B)</text>
-              <text x="456" y="14" text-anchor="end" fill="#94a3b8" font-size="10" font-family="ui-monospace, monospace">0.878 GB/s · 74,628 ns (1.00×)</text>
-              <rect x="4" y="18" width="452" height="7" rx="3.5" fill="#131c29" />
-              <rect x="4" y="18" width="6" height="7" rx="3.5" fill="#64748b" />
+              <text x="4" y="14" fill="#3a3a40" font-size="10" font-family="ui-monospace, monospace">k1_base_scalar (101 B)</text>
+              <text x="456" y="14" text-anchor="end" fill="#64646c" font-size="10" font-family="ui-monospace, monospace">0.878 GB/s · 74,628 ns (1.00×)</text>
+              <rect x="4" y="19" width="452" height="6" fill="#e9e9ee" />
+              <rect x="4" y="19" width="6" height="6" fill="#64646c" />
 
-              <text x="4" y="42" fill="#cbd5e1" font-size="10" font-family="ui-monospace, monospace">k1_fast_bitmask (69 B)</text>
-              <text x="456" y="42" text-anchor="end" fill="#38bdf8" font-size="10" font-family="ui-monospace, monospace">2.763 GB/s · 23,717 ns (3.15×)</text>
-              <rect x="4" y="46" width="452" height="7" rx="3.5" fill="#131c29" />
-              <rect x="4" y="46" width="18" height="7" rx="3.5" fill="#38bdf8" />
+              <text x="4" y="42" fill="#3a3a40" font-size="10" font-family="ui-monospace, monospace">k1_fast_bitmask (69 B)</text>
+              <text x="456" y="42" text-anchor="end" fill="#0b0b0c" font-size="10" font-family="ui-monospace, monospace">2.763 GB/s · 23,717 ns (3.15×)</text>
+              <rect x="4" y="47" width="452" height="6" fill="#e9e9ee" />
+              <rect x="4" y="47" width="18" height="6" fill="#0b0b0c" />
 
-              <text x="4" y="70" fill="#f8fafc" font-size="10" font-weight="700" font-family="ui-monospace, monospace">k1_avx2_lut (231 B)</text>
-              <text x="456" y="70" text-anchor="end" fill="#34d399" font-size="10" font-weight="700" font-family="ui-monospace, monospace">62.351 GB/s · 1,051.08 ns (80.12×)</text>
-              <rect x="4" y="74" width="452" height="7" rx="3.5" fill="#131c29" />
-              <rect x="4" y="74" width="452" height="7" rx="3.5" fill="#34d399" />
+              <text x="4" y="70" fill="#0b0b0c" font-size="10" font-weight="700" font-family="ui-monospace, monospace">k1_avx2_lut (231 B)</text>
+              <text x="456" y="70" text-anchor="end" fill="#0047ab" font-size="10" font-weight="700" font-family="ui-monospace, monospace">62.351 GB/s · 1,051.08 ns (80.12×)</text>
+              <rect x="4" y="75" width="452" height="6" fill="#e9e9ee" />
+              <rect x="4" y="75" width="452" height="6" fill="#0047ab" />
             </svg>
           </div>
 
@@ -1333,33 +1330,33 @@
             <span>Zen 5 execs: <b>16,500</b> (0 err)</span>
           </div>
 
-          <div class="checklist" style="font-size:10.5px;">
-            <div>✓ <b>InstallOK Baseline Guard:</b> <code>k1_avx2_lut</code> on baseline rejected via <code>E_PCC_CONTRACT_ISA_UNSUPPORTED</code></div>
-            <div>✓ <b>Pure Lean 4.35 + nanoda_bin 8 MB:</b> <code>X86_64ContractSwapSem</code> (<code>0 sorryAx</code>, <code>0</code> native axioms)</div>
+          <div class="plain-list">
+            <div><b>InstallOK Baseline Guard:</b> <code>k1_avx2_lut</code> on baseline rejected via <code>E_PCC_CONTRACT_ISA_UNSUPPORTED</code></div>
+            <div><b>Pure Lean 4.35 + nanoda_bin 8 MB:</b> <code>X86_64ContractSwapSem</code> (<code>0 sorryAx</code>, <code>0</code> native axioms)</div>
           </div>
 
-          <div class="card-footer">
+          <div class="cell-footer">
             <span class="muted">verification/gpu-lower/receipts/nssa16-contract-swap-receipt.json</span>
             <span class="strong-green">PASS</span>
           </div>
         </article>
 
         <!-- Milestone 2: NSSA-3A Adversarial VirtIO DMA -->
-        <article class="card milestone-card" data-tier="T1_NATIVE_BYTES" id="card-nssa3a">
-          <div class="card-top">
+        <article class="milestone-card" data-tier="T1_NATIVE_BYTES" id="card-nssa3a">
+          <div class="cell-top">
             <div>
-              <div class="card-title">NSSA-3A · Adversarial VirtIO 1.0 Split-Ring DMA</div>
-              <div class="card-subtitle">Zero double-fetch <code>lfence</code> consume + <code>sfence</code> recycle hot path</div>
+              <div class="cell-title">NSSA-3A · Adversarial VirtIO 1.0 Split-Ring DMA</div>
+              <div class="cell-sub">Zero double-fetch <code>lfence</code> consume + <code>sfence</code> recycle hot path</div>
             </div>
-            <span class="badge-t1">● T1_NATIVE_BYTES</span>
+            <span class="tier-tag">T1_NATIVE_BYTES</span>
           </div>
 
           <div class="receipt-kpi-row">
             <div>
-              <div class="hero-metric emerald">91.95M cycles/s</div>
+              <div class="hero-metric cobalt">91.95M cycles/s</div>
               <div class="metric-sub">10.88 ns/cycle (10.875 ns exact over 1,048,576 full consume+recycle cycles)</div>
             </div>
-            <span class="badge-pass">6,515 PROT_NONE</span>
+            <span class="status-tag cobalt">6,515 PROT_NONE</span>
           </div>
 
           <div class="meta-strip">
@@ -1369,34 +1366,34 @@
             <span>mismatches / clobbers: <b>0 / 0</b></span>
           </div>
 
-          <div class="checklist" style="font-size:10.5px;">
-            <div>✓ <b>Adversarial DMA Safety:</b> <code>virtio_rx_full_cycle_ownership_conserved</code> + <code>u16</code> <code>65535→0</code> wraparound</div>
-            <div>✓ <b>Fail-Closed Refutations:</b> <code>double_fetch_buggy_refuted</code> &amp; <code>recycle_missing_sfence_refuted</code></div>
-            <div>✓ <b>Independent Kernels:</b> <code>nanoda_bin</code> 8 MB <b>22.80 s</b> (<code>3,831</code> decls) · <code>leanchecker-paranoid</code> PASS</div>
+          <div class="plain-list">
+            <div><b>Adversarial DMA Safety:</b> <code>virtio_rx_full_cycle_ownership_conserved</code> + <code>u16</code> <code>65535→0</code> wraparound</div>
+            <div><b>Fail-Closed Refutations:</b> <code>double_fetch_buggy_refuted</code> &amp; <code>recycle_missing_sfence_refuted</code></div>
+            <div><b>Independent Kernels:</b> <code>nanoda_bin</code> 8 MB <b>22.80 s</b> (<code>3,831</code> decls) · <code>leanchecker-paranoid</code> PASS</div>
           </div>
 
-          <div class="card-footer">
+          <div class="cell-footer">
             <span class="muted">verification/gpu-lower/receipts/nssa3a-virtio-dma-receipt.json</span>
             <span class="strong-green">PASS</span>
           </div>
         </article>
 
         <!-- Milestone 3: HW-55 4-Kernel Live Cloud Hypervisor PVH Unikernel -->
-        <article class="card milestone-card" data-tier="T1_NATIVE_BYTES" id="card-hw55">
-          <div class="card-top">
+        <article class="milestone-card" data-tier="T1_NATIVE_BYTES" id="card-hw55">
+          <div class="cell-top">
             <div>
-              <div class="card-title">HW-55 · 4-Kernel Live Cloud Hypervisor PVH Unikernel</div>
-              <div class="card-subtitle">Ring-0 bare-metal VirtIO 1.0 modern MMIO with 4-slot verified RX page</div>
+              <div class="cell-title">HW-55 · 4-Kernel Live Cloud Hypervisor PVH Unikernel</div>
+              <div class="cell-sub">Ring-0 bare-metal VirtIO 1.0 modern MMIO with 4-slot verified RX page</div>
             </div>
-            <span class="badge-t1">● T1_NATIVE_BYTES</span>
+            <span class="tier-tag">T1_NATIVE_BYTES</span>
           </div>
 
           <div class="receipt-kpi-row">
             <div>
-              <div class="hero-metric emerald">950.6k req/s</div>
+              <div class="hero-metric cobalt">950.6k req/s</div>
               <div class="metric-sub">12.44 µs p50 PING (11.62 µs min) · 883.6k GET P=64 · 26.39 ms cold boot</div>
             </div>
-            <span class="badge-pass">4/4 TAMPER HALTS</span>
+            <span class="status-tag cobalt">4/4 TAMPER HALTS</span>
           </div>
 
           <div class="meta-strip">
@@ -1405,33 +1402,33 @@
             <span>HW: <b>CR0.WP=1 · EFER.NXE=1 · XCR0=0xe7</b></span>
           </div>
 
-          <div class="checklist" style="font-size:10.5px;">
-            <div>✓ <b>4/4 Slot Tamper Halts:</b> <code>resp_index_lf_avx512</code> (191 B), <code>fnv1a_hash_u8</code> (47 B), <code>bytes_eq_avx512</code> (134 B), <code>rfc1071_cksum_u8</code> (215 B)</div>
-            <div>✓ <b>Dual Hypervisor Live 13/13:</b> Cloud Hypervisor 54.0 (<code>tap0</code>) + QEMU 11.1.2 KVM + 2/2 stub ablations FAIL</div>
+          <div class="plain-list">
+            <div><b>4/4 Slot Tamper Halts:</b> <code>resp_index_lf_avx512</code> (191 B), <code>fnv1a_hash_u8</code> (47 B), <code>bytes_eq_avx512</code> (134 B), <code>rfc1071_cksum_u8</code> (215 B)</div>
+            <div><b>Dual Hypervisor Live 13/13:</b> Cloud Hypervisor 54.0 (<code>tap0</code>) + QEMU 11.1.2 KVM + 2/2 stub ablations FAIL</div>
           </div>
 
-          <div class="card-footer">
+          <div class="cell-footer">
             <span class="muted">verification/gpu-lower/receipts/hw55-4kernel-unikernel-receipt.json</span>
             <span class="strong-green">PASS</span>
           </div>
         </article>
 
         <!-- Milestone 4: Noble Core + T2 WASM Validator -->
-        <article class="card milestone-card" data-tier="T2_PORTABLE_BYTECODE" id="card-noble-core">
-          <div class="card-top">
+        <article class="milestone-card" data-tier="T2_PORTABLE_BYTECODE" id="card-noble-core">
+          <div class="cell-top">
             <div>
-              <div class="card-title">Noble Core Hourglass + T2 WASM Bytecode Validator</div>
-              <div class="card-subtitle">Structured rank-1 <code>Noble Core</code> → <code>Noble SSA</code> → certified WASM 1.0</div>
+              <div class="cell-title">Noble Core Hourglass + T2 WASM Bytecode Validator</div>
+              <div class="cell-sub">Structured rank-1 <code>Noble Core</code> → <code>Noble SSA</code> → certified WASM 1.0</div>
             </div>
-            <span class="badge-t2">▲ T2_PORTABLE_BYTECODE</span>
+            <span class="tier-tag neutral">T2_PORTABLE_BYTECODE</span>
           </div>
 
           <div class="receipt-kpi-row">
             <div>
-              <div class="hero-metric" style="color:var(--amber);">13/13 Match</div>
+              <div class="hero-metric">13/13 Match</div>
               <div class="metric-sub">3,500/3,500 live Bun checks (0 mismatches) · 313 ms nanoda_bin (8 MB)</div>
             </div>
-            <span class="badge-pass">8/8 NEG CONTROLS</span>
+            <span class="status-tag cobalt">8/8 NEG CONTROLS</span>
           </div>
 
           <div class="meta-strip">
@@ -1440,33 +1437,33 @@
             <span>decls: <b>2,791</b></span>
           </div>
 
-          <div class="checklist" style="font-size:10.5px;">
-            <div>✓ <b>Honest T2 TCB Disclosure:</b> Lean + <code>nanoda_bin</code> certify Core→SSA &amp; WASM 1.0 bytecode; <b>host WASM JIT outside Lean TCB</b></div>
-            <div>✓ <b>Proofs:</b> <code>NobleCoreWasmT2Sem</code> (<code>elaborateCore_sound</code>, <code>always_oom_cheat_refuted</code>, <code>validateCoreToWasmT2_sound</code>)</div>
+          <div class="plain-list">
+            <div><b>Honest T2 TCB Disclosure:</b> Lean + <code>nanoda_bin</code> certify Core→SSA &amp; WASM 1.0 bytecode; <b>host WASM JIT outside Lean TCB</b></div>
+            <div><b>Proofs:</b> <code>NobleCoreWasmT2Sem</code> (<code>elaborateCore_sound</code>, <code>always_oom_cheat_refuted</code>, <code>validateCoreToWasmT2_sound</code>)</div>
           </div>
 
-          <div class="card-footer">
+          <div class="cell-footer">
             <span class="muted">tools/noble-core/receipts/noble-core-hourglass-receipt.json</span>
             <span class="strong-green">PASS</span>
           </div>
         </article>
 
         <!-- Milestone 5: NobleOmniActorsSem -->
-        <article class="card milestone-card" data-tier="T1_NATIVE_BYTES" id="card-omni-actors">
-          <div class="card-top">
+        <article class="milestone-card" data-tier="T1_NATIVE_BYTES" id="card-omni-actors">
+          <div class="cell-top">
             <div>
-              <div class="card-title">NobleOmniActorsSem · Theories #4, #6 &amp; Interaction Nets</div>
-              <div class="card-subtitle">Omnisemantics + Linear Typestate Tokens + Linear Actors + Disjoint <code>par_for</code></div>
+              <div class="cell-title">NobleOmniActorsSem · Theories #4, #6 &amp; Interaction Nets</div>
+              <div class="cell-sub">Omnisemantics + Linear Typestate Tokens + Linear Actors + Disjoint <code>par_for</code></div>
             </div>
-            <span class="badge-t1">● T1_NATIVE_BYTES</span>
+            <span class="tier-tag">T1_NATIVE_BYTES</span>
           </div>
 
           <div class="receipt-kpi-row">
             <div>
-              <div class="hero-metric emerald">37/37 Theorems</div>
+              <div class="hero-metric cobalt">37/37 Theorems</div>
               <div class="metric-sub">324.5 ms nanoda_bin (8 MB, 2,207 decls) · 48.29 s leanchecker-paranoid</div>
             </div>
-            <span class="badge-pass">6/6 NEG CONTROLS</span>
+            <span class="status-tag cobalt">6/6 NEG CONTROLS</span>
           </div>
 
           <div class="meta-strip">
@@ -1476,33 +1473,33 @@
             <span>par_for + inets bridge: <b>10</b></span>
           </div>
 
-          <div class="checklist" style="font-size:10.5px;">
-            <div>✓ <b>OnixResearch/inets Bridge:</b> <code>inet_region_active_pair_confluent</code>, <code>inet_batch_schedule_confluent</code>, <code>dup_writable_region_refuted</code></div>
-            <div>✓ <b>Fail-Closed Refutations:</b> <code>use_after_send_refuted</code>, <code>use_after_close_refuted</code>, <code>overlapping_par_for_rejected</code>, <code>double_fetch_disallowed</code></div>
+          <div class="plain-list">
+            <div><b>OnixResearch/inets Bridge:</b> <code>inet_region_active_pair_confluent</code>, <code>inet_batch_schedule_confluent</code>, <code>dup_writable_region_refuted</code></div>
+            <div><b>Fail-Closed Refutations:</b> <code>use_after_send_refuted</code>, <code>use_after_close_refuted</code>, <code>overlapping_par_for_rejected</code>, <code>double_fetch_disallowed</code></div>
           </div>
 
-          <div class="card-footer">
+          <div class="cell-footer">
             <span class="muted">verification/gpu-lower/receipts/omni-actors-receipt.json</span>
             <span class="strong-green">PASS</span>
           </div>
         </article>
 
         <!-- Milestone 6: 4-Layer Spec Dossier -->
-        <article class="card milestone-card" data-tier="4LAYER_IDENTITY" id="card-spec-dossier">
-          <div class="card-top">
+        <article class="milestone-card" data-tier="4LAYER_IDENTITY" id="card-spec-dossier">
+          <div class="cell-top">
             <div>
-              <div class="card-title">4-Layer BLAKE3 Identity &amp; Dual-Spec Mutation Dossier</div>
-              <div class="card-subtitle"><code>spec_id</code> → <code>contract_id</code> → <code>abi_id</code> → <code>impl_cert</code> + 100% mutation kill gate</div>
+              <div class="cell-title">4-Layer BLAKE3 Identity &amp; Dual-Spec Mutation Dossier</div>
+              <div class="cell-sub"><code>spec_id</code> → <code>contract_id</code> → <code>abi_id</code> → <code>impl_cert</code> + 100% mutation kill gate</div>
             </div>
-            <span class="badge-ca">◆ 4-LAYER CA IDENTITY</span>
+            <span class="tier-tag neutral">4-LAYER CA IDENTITY</span>
           </div>
 
           <div class="receipt-kpi-row">
             <div>
-              <div class="hero-metric purple">7/7 PASS</div>
+              <div class="hero-metric">7/7 PASS</div>
               <div class="metric-sub">5/5 (100%) mutation kill rate · 6 target fabrics · 1,519 dual-spec cases</div>
             </div>
-            <span class="badge-pass">37 ms TOTAL</span>
+            <span class="status-tag">37 ms TOTAL</span>
           </div>
 
           <div class="meta-strip">
@@ -1512,33 +1509,33 @@
             <span>subsumption dims: <b>10</b></span>
           </div>
 
-          <div class="checklist" style="font-size:10.5px;">
-            <div>✓ <b>6 Multi-Fabric ABIs:</b> <code>x86_64_sysv</code>, <code>riscv64_inorder</code>, <code>fpga_rtl_axi4stream</code>, <code>wasm32_unknown</code>, <code>nvptx64_cuda</code>, <code>inet_region_linear</code></div>
-            <div>✓ <b>Fail-Closed Gates:</b> <code>E_SPEC_MUTANT_SURVIVED</code>, <code>E_SUBSUMPTION_VIOLATED</code>, <code>E_SPEC_WRITE_FORBIDDEN</code> (6/6 repair codes)</div>
+          <div class="plain-list">
+            <div><b>6 Multi-Fabric ABIs:</b> <code>x86_64_sysv</code>, <code>riscv64_inorder</code>, <code>fpga_rtl_axi4stream</code>, <code>wasm32_unknown</code>, <code>nvptx64_cuda</code>, <code>inet_region_linear</code></div>
+            <div><b>Fail-Closed Gates:</b> <code>E_SPEC_MUTANT_SURVIVED</code>, <code>E_SUBSUMPTION_VIOLATED</code>, <code>E_SPEC_WRITE_FORBIDDEN</code> (6/6 repair codes)</div>
           </div>
 
-          <div class="card-footer">
+          <div class="cell-footer">
             <span class="muted">tools/noble-spec-dossier/receipts/spec-dossier-receipt.json</span>
             <span class="strong-green">PASS</span>
           </div>
         </article>
 
-        <!-- Milestone 7: Verified check_env ISA Guard (Span-2 Featured Card) -->
-        <article class="card milestone-card milestone-span2" data-tier="T1_NATIVE_BYTES" id="card-check-env">
-          <div class="card-top">
+        <!-- Milestone 7: Verified check_env ISA Guard -->
+        <article class="milestone-card milestone-span2" data-tier="T1_NATIVE_BYTES" id="card-check-env">
+          <div class="cell-top">
             <div>
-              <div class="card-title">Verified Boot/ISA &amp; XCR0 Guard (`X86_64CheckEnvSem.lean` · `check_env` → `InstallOK`)</div>
-              <div class="card-subtitle">Turns trusted x86_64 <code>cpuid</code> + <code>xgetbv</code> boot glue into a formally checked hardware eligibility precondition</div>
+              <div class="cell-title">Verified Boot/ISA &amp; XCR0 Guard (<code>X86_64CheckEnvSem.lean</code> · <code>check_env</code> → <code>InstallOK</code>)</div>
+              <div class="cell-sub">Turns trusted x86_64 <code>cpuid</code> + <code>xgetbv</code> boot glue into a formally checked hardware eligibility precondition</div>
             </div>
-            <span class="badge-t1">● T1_NATIVE_BYTES</span>
+            <span class="tier-tag">T1_NATIVE_BYTES</span>
           </div>
 
           <div class="receipt-kpi-row">
             <div>
-              <div class="hero-metric emerald">18/18 Theorems · 14,234 Zen 5 Checks</div>
-              <div class="metric-sub">239 B live <code>noble_check_env_x86</code> (120.41 ns/call) + 174 B pure mask · 0 mismatches · 0 ABI clobbers (`rbx` preserved across `cpuid`)</div>
+              <div class="hero-metric cobalt">18/18 Theorems · 14,234 Zen 5 Checks</div>
+              <div class="metric-sub">239 B live <code>noble_check_env_x86</code> (120.41 ns/call) + 174 B pure mask · 0 mismatches · 0 ABI clobbers (<code>rbx</code> preserved across <code>cpuid</code>)</div>
             </div>
-            <span class="badge-pass">4/4 NEG CONTROLS</span>
+            <span class="status-tag cobalt">4/4 NEG CONTROLS</span>
           </div>
 
           <div class="meta-strip">
@@ -1548,12 +1545,12 @@
             <span>LLVM 21.1.8 match: <b>100%</b></span>
           </div>
 
-          <div class="checklist" style="font-size:10.5px;">
-            <div>✓ <b>Exact Hardware Biconditionals:</b> <code>check_env_avx2_sound</code> (<code>OSXSAVE ∧ AVX ∧ AVX2 ∧ POPCNT ∧ XCR0&amp;0x6==0x6</code>), <code>check_env_avx512_sound</code> (<code>+BMI1/2 ∧ AVX512F/BW ∧ XCR0&amp;0xe6==0xe6</code>), <code>check_env_establishes_InstallOK</code></div>
-            <div>✓ <b>Fail-Closed Architectural Safety:</b> <code>check_env_fail_closed_when_xcr0_disabled</code> (returns <code>0</code> even if CPUID advertises AVX2/AVX-512), <code>check_env_xgetbv_never_without_osxsave</code> (prevents <code>#UD</code>), plus <code>neg_buggy_no_xcr0_check_refuted</code>, <code>neg_buggy_rbx_clobber_refuted</code>, <code>neg_buggy_unguarded_xgetbv_ud_refuted</code>, <code>neg_buggy_no_popcnt_check_refuted</code></div>
+          <div class="plain-list">
+            <div><b>Exact Hardware Biconditionals:</b> <code>check_env_avx2_sound</code> (<code>OSXSAVE ∧ AVX ∧ AVX2 ∧ POPCNT ∧ XCR0&amp;0x6==0x6</code>), <code>check_env_avx512_sound</code> (<code>+BMI1/2 ∧ AVX512F/BW ∧ XCR0&amp;0xe6==0xe6</code>), <code>check_env_establishes_InstallOK</code></div>
+            <div><b>Fail-Closed Architectural Safety:</b> <code>check_env_fail_closed_when_xcr0_disabled</code> (returns <code>0</code> even if CPUID advertises AVX2/AVX-512), <code>check_env_xgetbv_never_without_osxsave</code> (prevents <code>#UD</code>), plus <code>neg_buggy_no_xcr0_check_refuted</code>, <code>neg_buggy_rbx_clobber_refuted</code>, <code>neg_buggy_unguarded_xgetbv_ud_refuted</code>, <code>neg_buggy_no_popcnt_check_refuted</code></div>
           </div>
 
-          <div class="card-footer">
+          <div class="cell-footer">
             <span class="muted">verification/gpu-lower/receipts/check-env-receipt.json</span>
             <span class="strong-green">PASS</span>
           </div>
@@ -1564,19 +1561,19 @@
     <!-- FOOTER -->
     <footer class="footer">
       <div>
-        <strong>Noble Multi-Target Dashboard</strong> · 100% offline (<code>0</code> external URLs, <code>0</code> npm/CDN deps) ·
+        <strong>NOBLE Dashboard</strong> · Offline (0 external URLs) ·
         Sources: <code>nssa15-scaling-perf-receipt.json</code>, <code>nssa15-pcc-linked-receipt.json</code>,
         <code>nssa16-contract-swap-receipt.json</code>, <code>nssa3a-virtio-dma-receipt.json</code>,
         <code>hw54-loadbearing-virtio1-receipt.json</code>, <code>hw55-4kernel-unikernel-receipt.json</code>,
         <code>noble-core-hourglass-receipt.json</code>, <code>omni-actors-receipt.json</code>,
         <code>spec-dossier-receipt.json</code>, <code>check-env-receipt.json</code>
       </div>
-      <div style="display:flex;gap:12px;flex-wrap:wrap;">
-        <a class="card-link" href="../../index.html">Studio</a>
-        <a class="card-link" href="../../pure-noble-mvp/index.html">Pure Unikernel</a>
-        <a class="card-link" href="../rwkv/index.html">RWKV</a>
-        <a class="card-link" href="../game/index.html">Snake</a>
-        <a class="card-link" href="../../unikernel.html">Hybrid C</a>
+      <div class="footer-links">
+        <a class="action-link" href="../../index.html">Studio</a>
+        <a class="action-link" href="../../pure-noble-mvp/index.html">Unikernel</a>
+        <a class="action-link" href="../rwkv/index.html">RWKV</a>
+        <a class="action-link" href="../game/index.html">Snake</a>
+        <a class="action-link" href="../../unikernel.html">Hybrid C</a>
       </div>
     </footer>
   </main>
