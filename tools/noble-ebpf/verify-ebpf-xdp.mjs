@@ -9,9 +9,12 @@
  *   2. Independently validates both `.o` files with LLVM 21.1.8 `llvm-readelf -h -S`
  *      and `llvm-objdump --triple=bpfel -d` (0 `<unknown>`, exact instruction count)
  *      under a scrubbed environment.
- *   3. Reads `verification/gpu-lower/proofs/EbpfXdpSem.lean` into memory ONCE, verifies
- *      its BLAKE3 digest against consumer-pinned `PINNED_EBPF_XDP_SEM_BLAKE3` BEFORE
- *      elaboration (`E_EBPF_SEMANTICS_PIN_MISMATCH`), materializes it into a private
+ *   3. In canonical release mode (`!allowDirtyDiagnostic`), reads EVERY verified release
+ *      input (`EbpfXdpSem.lean` and each kernel's `.nssa` file) directly from the immutable
+ *      Git commit object via `git show <gitCommit>:<relPath>` (verifying `status === 0` and
+ *      byte-for-byte equality with the working-tree file — zero provenance TOCTOU), verifies
+ *      `EbpfXdpSem.lean`'s BLAKE3 digest against consumer-pinned `PINNED_EBPF_XDP_SEM_BLAKE3`
+ *      BEFORE elaboration (`E_EBPF_SEMANTICS_PIN_MISMATCH`), materializes it into a private
  *      `0o500`/`0o400` `src_snapshot/` directory inside an exclusively created private
  *      temp dir (`mkdtempSync`), compiles Lean 4.35 (0 `.olean`s in `proofs/`), audits
  *      `#print axioms`, exports via `leanexport`, and checks under `nanoda_bin` (strict
@@ -21,14 +24,18 @@
  *   4. Extracts exact Lean-proved bytecode and `fuelFor` directly from the compiled
  *      `EbpfXdpSem` module, asserts byte-for-byte equality against the bytes extracted
  *      from each on-disk `.o` ELF64 `xdp` section, independently derives and verifies
- *      consumer-pinned `spec_id`/`contract_id`/`abi_id` + actual on-disk ELF BLAKE3,
- *      and ONLY THEN mints the verified `T2_PORTABLE_BYTECODE` `impl_cert` exclusively
- *      inside this consumer verifier on a clean git tree.
+ *      consumer-pinned `spec_id`/`contract_id`/`abi_id` (explicitly binding the
+ *      `EbpfXdpSem.XdpCtx.noWrap` 65,536-byte address-domain headroom precondition in
+ *      `calling_conv` + `residual_assumptions`) + actual on-disk ELF BLAKE3, and ONLY THEN
+ *      mints the verified `T2_PORTABLE_BYTECODE` `impl_cert` exclusively inside this
+ *      consumer verifier on a clean git tree.
  *   5. Runs 12,000 live differential packet fuzz cases (6,000 per kernel) executing the exact
  *      extracted ELF64 `xdp` bytecode against the consumer-owned canonical Noble spec
  *      (0 mismatches, 0 OOB).
- *   6. Runs 12 fail-closed negative & parser-hardening controls.
- *   7. Writes `verification/gpu-lower/receipts/ebpf-xdp-t2-receipt.json` (release mode only).
+ *   6. Runs 13 fail-closed negative & parser/provenance-hardening controls.
+ *   7. Re-verifies `git rev-parse HEAD === gitCommit` and `git status --porcelain === ""`
+ *      immediately before writing `verification/gpu-lower/receipts/ebpf-xdp-t2-receipt.json`
+ *      (release mode only).
  */
 
 import fs from 'node:fs';
@@ -67,7 +74,7 @@ const REPO_ROOT = path.resolve(__dirname, '../..');
 const PINNED_LEAN_BIN = '/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin';
 const PINNED_LLVM_BIN = '/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin';
 const PROOFS_DIR = path.join(REPO_ROOT, 'verification/gpu-lower/proofs');
-const LEAN_PROOF_PATH = path.join(PROOFS_DIR, 'EbpfXdpSem.lean');
+const LEAN_PROOF_REL_PATH = 'verification/gpu-lower/proofs/EbpfXdpSem.lean';
 const RECEIPT_PATH = path.join(REPO_ROOT, 'verification/gpu-lower/receipts/ebpf-xdp-t2-receipt.json');
 
 /**
@@ -77,6 +84,26 @@ const RECEIPT_PATH = path.join(REPO_ROOT, 'verification/gpu-lower/receipts/ebpf-
 const PINNED_EBPF_XDP_SEM_BLAKE3 = 'cfcab5b7a4f49b40b8e8c38ae2908780488ce3ffe486cae0fd6ad2754197f1db';
 
 const CONSUMER_MAX_STACK_BYTES = 512;
+const CONSUMER_CALLING_CONV = 'linux-ebpf-xdp-r1-ctx+nowrap64k';
+const CONSUMER_RESIDUAL_ASSUMPTIONS = Object.freeze([
+  'linux_ebpf_verifier_and_jit_outside_lean_tcb',
+  'xdp_md_nowrap_65536_headroom_precondition',
+]);
+/**
+ * Consumer-owned disclosure of the Lean `EbpfXdpSem.XdpCtx.noWrap` address-domain premise
+ * quantified over by both concrete Lean verification theorems (`EbpfXdpSem.lean:1039-1041, 1799-1812`).
+ */
+const CONSUMER_XDP_ABI_DOMAIN_PRECONDITIONS = Object.freeze({
+  lean_predicate: 'EbpfXdpSem.XdpCtx.noWrap',
+  lean_source_lines: 'verification/gpu-lower/proofs/EbpfXdpSem.lean:1039-1041',
+  formula: 'data <= data_end && data + pkt_len < 2^64 && data + 65536 < 2^64',
+  abi_headroom_formula: 'data <= data_end && data + 65536 <= 2^64',
+  lean_exact_formula: 'ctx.pktBase.toNat + ctx.pkt.length < 18446744073709551616 && ctx.pktBase.toNat + 65536 < 18446744073709551616',
+  headroom_bytes: 65536,
+  address_space_bits: 64,
+  bound_in_abi_calling_conv: CONSUMER_CALLING_CONV,
+  bound_in_residual_assumption: 'xdp_md_nowrap_65536_headroom_precondition',
+});
 const PERMITTED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 
 function assert(cond, msg) {
@@ -423,6 +450,92 @@ function checkGitCleanTree({ allowDirtyDiagnostic = false } = {}) {
   return { gitCommit, gitDirty };
 }
 
+function readImmutableGitBlob(gitCommit, relPath) {
+  const res = spawnSync('git', ['show', `${gitCommit}:${relPath}`], {
+    cwd: REPO_ROOT,
+    encoding: 'buffer',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (res.error || res.status !== 0) {
+    const errText = Buffer.isBuffer(res.stderr) ? res.stderr.toString('utf8') : String(res.stderr || '');
+    throw new Error(
+      `E_EBPF_PROVENANCE_MISMATCH: git show ${gitCommit}:${relPath} failed (status=${res.status}): ${errText || res.error?.message || ''}`
+    );
+  }
+  return Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout || '');
+}
+
+/**
+ * Zero-TOCTOU release input loader:
+ * In canonical release mode (`!allowDirtyDiagnostic`), reads the verified release input directly
+ * from the immutable Git commit object (`git show ${gitCommit}:${relPath}`) AND asserts exact
+ * byte-for-byte equality with the working-tree file, returning the immutable Git blob buffer.
+ */
+function loadVerifiedReleaseInput({
+  gitCommit,
+  relPath,
+  allowDirtyDiagnostic = false,
+  readGitBlobFn = readImmutableGitBlob,
+  readWorktreeFn = (absPath) => fs.readFileSync(absPath),
+}) {
+  const absPath = path.join(REPO_ROOT, relPath);
+  const worktreeRaw = readWorktreeFn(absPath);
+  const worktreeBuf = Buffer.isBuffer(worktreeRaw) ? worktreeRaw : Buffer.from(worktreeRaw);
+
+  if (allowDirtyDiagnostic) {
+    return {
+      buf: worktreeBuf,
+      sourceOrigin: 'working_tree_diagnostic',
+      gitBlobVerified: false,
+    };
+  }
+
+  const gitRaw = readGitBlobFn(gitCommit, relPath);
+  const gitBuf = Buffer.isBuffer(gitRaw) ? gitRaw : Buffer.from(gitRaw);
+  if (!gitBuf.equals(worktreeBuf)) {
+    throw new Error(
+      `E_EBPF_PROVENANCE_MISMATCH: working-tree file "${relPath}" differs from immutable git object ` +
+        `${gitCommit}:${relPath} (git_blake3=${blake3Hex(gitBuf)}, worktree_blake3=${blake3Hex(worktreeBuf)}; ` +
+        `refusing canonical release issuance)`
+    );
+  }
+
+  return {
+    buf: gitBuf,
+    sourceOrigin: 'git_show_immutable_commit',
+    gitBlobVerified: true,
+  };
+}
+
+/**
+ * Re-verifies `git rev-parse HEAD === expectedGitCommit` and `git status --porcelain === ""`
+ * immediately before writing the canonical release receipt so concurrent HEAD movement or
+ * working-tree edits cannot slip past startup checks.
+ */
+function reverifyGitCleanTreeBeforeReceipt({
+  expectedGitCommit,
+  allowDirtyDiagnostic = false,
+  checkGitFn = checkGitCleanTree,
+}) {
+  if (allowDirtyDiagnostic) {
+    return { verified: false, gitCommit: expectedGitCommit, gitDirty: true };
+  }
+  const post = checkGitFn({ allowDirtyDiagnostic: true });
+  if (post.gitCommit !== expectedGitCommit) {
+    throw new Error(
+      `E_EBPF_PROVENANCE_MISMATCH: git HEAD moved during verification ` +
+        `(expected=${expectedGitCommit}, observed=${post.gitCommit}; refusing canonical release receipt)`
+    );
+  }
+  if (post.gitDirty) {
+    throw new Error(
+      `E_EBPF_PROVENANCE_MISMATCH: git working tree became dirty before receipt write ` +
+        `(commit=${expectedGitCommit}; refusing canonical release receipt)`
+    );
+  }
+  return { verified: true, gitCommit: post.gitCommit, gitDirty: false };
+}
+
 function verifyLeanSemanticsSourcePin(leanSourceBuf, { allowUnpinnedSemantics = false } = {}) {
   const leanSourceBlake3 = blake3Hex(leanSourceBuf);
   const pinnedMatch = leanSourceBlake3 === PINNED_EBPF_XDP_SEM_BLAKE3;
@@ -478,7 +591,7 @@ function deriveConsumerXdpIdentity({ funcName, canonicalProg, verifiedMaxSteps }
   const abiLayer = computeAbiId({
     contract_id: contractLayer.contract_id,
     target: 'ebpf-xdp-bpfel',
-    calling_conv: 'linux-ebpf-xdp-r1-ctx',
+    calling_conv: CONSUMER_CALLING_CONV,
     max_stack_bytes: CONSUMER_MAX_STACK_BYTES,
     allowed_clobbers: ['r0', 'r1', 'r2', 'r3', 'r4', 'r5'],
   });
@@ -486,6 +599,8 @@ function deriveConsumerXdpIdentity({ funcName, canonicalProg, verifiedMaxSteps }
     spec_id: specLayer.spec_id,
     contract_id: contractLayer.contract_id,
     abi_id: abiLayer.abi_id,
+    calling_conv: CONSUMER_CALLING_CONV,
+    abi_domain_preconditions: CONSUMER_XDP_ABI_DOMAIN_PRECONDITIONS,
     max_steps: verifiedMaxSteps,
     max_stack_bytes: CONSUMER_MAX_STACK_BYTES,
   };
@@ -562,12 +677,17 @@ function verifyConsumerIdentityAndMintCert({
     target_sem_id: 'EbpfXdpSem/bpfel-v1',
     checker_id: 'lean-4.35.0+nanoda_bin-8MB+leanchecker-paranoid',
     verification_tier: 'T2_PORTABLE_BYTECODE',
-    residual_assumptions: ['linux_ebpf_verifier_and_jit_outside_lean_tcb'],
+    residual_assumptions: [...CONSUMER_RESIDUAL_ASSUMPTIONS],
     isa_required: ['bpfel', 'ebpf-v3'],
     target: 'ebpf-xdp-bpfel',
     sparse_grades: { max_steps: consumerIdentity.max_steps, max_stack_bytes: CONSUMER_MAX_STACK_BYTES },
   });
   assert(certRes.ok, `Consumer buildImplCert failed for ${kernelSpec.key}: ${JSON.stringify(certRes.diagnostic)}`);
+  assert(
+    certRes.impl_cert.residual_assumptions.includes('linux_ebpf_verifier_and_jit_outside_lean_tcb') &&
+      certRes.impl_cert.residual_assumptions.includes('xdp_md_nowrap_65536_headroom_precondition'),
+    `Consumer impl_cert for ${kernelSpec.key} must explicitly bind both T2 JIT and ctx.noWrap 65536-byte headroom residual assumptions`
+  );
   return {
     consumerIdentity,
     extractedBlake3,
@@ -605,7 +725,7 @@ function main() {
         canonicalProg: CANONICAL_XDP_IPV4_UDP_FILTER_PROG,
         expected_spec_id: '277f4b11b4daba3836273de5d2e4129db097d425d5038dd2d61f99390dd81f04',
         expected_contract_id: '2e514a77daef87fd868967c97ac5d3139c3dadf30cbd75b038a12ad9318d5ce9',
-        expected_abi_id: 'bfb5e0cb310a5443e209e8234eba15fce94672451f7890c18a51228350a1fda7',
+        expected_abi_id: 'f90bf38c676ff101a0425f9bdcd398a05aeed88b67bedfc14412e29a5ec932c8',
         fuzzCases: 6000,
         fuzzSeed: 0x2026120300000001n,
       },
@@ -618,7 +738,7 @@ function main() {
         canonicalProg: CANONICAL_XDP_RESP_SYN_GUARD_PROG,
         expected_spec_id: 'eedae6f7cb13e9c3d97d05e3ce33de10b38ffa89541dbb0b1474d9adebe1e135',
         expected_contract_id: '4484729ee54e2603ff93059f08a3000ac883fa627055770f5b32ab9ba8b11fb3',
-        expected_abi_id: '9ae3776d342d43588d2710944043a5d7a8cc6f3cdfd3d50dcc1e8afec54e07a4',
+        expected_abi_id: '9132ef5f96434185ab982e05b258114dde03246be59d5eba62139f894c1a14f3',
         fuzzCases: 6000,
         fuzzSeed: 0x2026120300000002n,
       },
@@ -627,8 +747,13 @@ function main() {
     const compiledKernels = {};
 
     for (const ks of kernelSpecs) {
-      const nssaAbs = path.join(REPO_ROOT, ks.nssaRelPath);
-      const nssaSource = fs.readFileSync(nssaAbs, 'utf8');
+      const nssaLoaded = loadVerifiedReleaseInput({
+        gitCommit,
+        relPath: ks.nssaRelPath,
+        allowDirtyDiagnostic,
+      });
+      const nssaBuf = nssaLoaded.buf;
+      const nssaSource = nssaBuf.toString('utf8');
       const elfOutPath = path.join(tmpDir, `${ks.key}.o`);
       const compiled = compileNssaXdpSource(nssaSource, { outElfPath: elfOutPath });
       assert(compiled.funcName === ks.key, `Expected funcName ${ks.key}, got ${compiled.funcName}`);
@@ -699,8 +824,11 @@ function main() {
 
       compiledKernels[ks.key] = {
         ...ks,
+        nssaBuf,
         nssaSource,
-        nssaBlake3: blake3Hex(nssaSource),
+        nssaBlake3: blake3Hex(nssaBuf),
+        nssaSourceOrigin: nssaLoaded.sourceOrigin,
+        nssaGitBlobVerified: nssaLoaded.gitBlobVerified,
         elfOutPath,
         elfOnDiskLength: elfOnDisk.length,
         elfOnDiskBlake3,
@@ -719,12 +847,17 @@ function main() {
     }
 
     /* ---------------------------------------------------------------------
-     * 3. Pre-Elaboration Source Pin + Pure Lean 4.35 (Single-Read Private Snapshot)
+     * 3. Pre-Elaboration Source Pin + Pure Lean 4.35 (Immutable Git-Show Snapshot)
      *    + `#print axioms` + `leanexport` + `nanoda_bin` 8 MiB (constant sh)
      *    + `leanchecker-paranoid --fresh --verbose` + Exact Lean↔ELF Byte Equality
      *    + Consumer-Derived & Pinned Identity + Consumer-Only `impl_cert` Minting
      * --------------------------------------------------------------------- */
-    const leanSourceBuf = fs.readFileSync(LEAN_PROOF_PATH);
+    const leanLoaded = loadVerifiedReleaseInput({
+      gitCommit,
+      relPath: LEAN_PROOF_REL_PATH,
+      allowDirtyDiagnostic,
+    });
+    const leanSourceBuf = leanLoaded.buf;
     const { leanSourceBlake3, pinnedMatch: semanticsPinnedMatch } = verifyLeanSemanticsSourcePin(leanSourceBuf, {
       allowUnpinnedSemantics,
     });
@@ -1356,12 +1489,24 @@ function main() {
       const tamperedAbiId = '0'.repeat(64);
       const tamperedSpecId = '1'.repeat(64);
       const tamperedContractId = '2'.repeat(64);
+      const omittedNoWrapAbiId = computeAbiId({
+        contract_id: k.consumerIdentity.contract_id,
+        target: 'ebpf-xdp-bpfel',
+        calling_conv: 'linux-ebpf-xdp-r1-ctx',
+        max_stack_bytes: CONSUMER_MAX_STACK_BYTES,
+        allowed_clobbers: ['r0', 'r1', 'r2', 'r3', 'r4', 'r5'],
+      }).abi_id;
 
       const mutationCases = [
         {
           label: 'mutated_candidate_abi_id',
           kernelSpec: ks,
           candidateIdentity: { ...k.compiled.candidate_identity, abi_id: tamperedAbiId },
+        },
+        {
+          label: 'producer_omitted_nowrap64k_calling_conv',
+          kernelSpec: ks,
+          candidateIdentity: { ...k.compiled.candidate_identity, abi_id: omittedNoWrapAbiId },
         },
         {
           label: 'mutated_candidate_spec_id',
@@ -1513,6 +1658,78 @@ function main() {
       });
     }
 
+    // NC-13: Source mismatch against immutable `git show` or dirty/moved-HEAD pre-receipt post-check
+    // refuses canonical release issuance (`E_EBPF_PROVENANCE_MISMATCH`)
+    {
+      const k = compiledKernels.xdp_ipv4_udp_port_filter;
+      const provenanceCases = [
+        {
+          label: 'nssa_worktree_mismatch_vs_git_show',
+          fn: () =>
+            loadVerifiedReleaseInput({
+              gitCommit,
+              relPath: k.nssaRelPath,
+              allowDirtyDiagnostic: false,
+              readGitBlobFn: () => k.nssaBuf,
+              readWorktreeFn: () => Buffer.concat([k.nssaBuf, Buffer.from('\n// toctou-comment-edit\n', 'utf8')]),
+            }),
+        },
+        {
+          label: 'lean_worktree_mismatch_vs_git_show',
+          fn: () =>
+            loadVerifiedReleaseInput({
+              gitCommit,
+              relPath: LEAN_PROOF_REL_PATH,
+              allowDirtyDiagnostic: false,
+              readGitBlobFn: () => leanSourceBuf,
+              readWorktreeFn: () => Buffer.concat([leanSourceBuf, Buffer.from('\n-- toctou-comment-edit\n', 'utf8')]),
+            }),
+        },
+        {
+          label: 'missing_git_commit_blob',
+          fn: () =>
+            readImmutableGitBlob(gitCommit, 'tools/noble-ebpf/kernels/__nonexistent_toctou_probe__.nssa'),
+        },
+        {
+          label: 'dirty_post_check_before_receipt',
+          fn: () =>
+            reverifyGitCleanTreeBeforeReceipt({
+              expectedGitCommit: gitCommit,
+              allowDirtyDiagnostic: false,
+              checkGitFn: () => ({ gitCommit, gitDirty: true }),
+            }),
+        },
+        {
+          label: 'moved_head_post_check_before_receipt',
+          fn: () =>
+            reverifyGitCleanTreeBeforeReceipt({
+              expectedGitCommit: gitCommit,
+              allowDirtyDiagnostic: false,
+              checkGitFn: () => ({ gitCommit: '0'.repeat(40), gitDirty: false }),
+            }),
+        },
+      ];
+
+      for (const pc of provenanceCases) {
+        let threw = null;
+        try {
+          pc.fn();
+        } catch (err) {
+          threw = err;
+        }
+        assert(
+          threw && threw.message.includes('E_EBPF_PROVENANCE_MISMATCH'),
+          `Expected E_EBPF_PROVENANCE_MISMATCH for ${pc.label}, got: ${threw?.message || 'no error'}`
+        );
+      }
+      negativeControls.push({
+        name: 'provenance_git_show_mismatch_or_dirty_post_check_rejected',
+        diagnostic_code: 'E_EBPF_PROVENANCE_MISMATCH',
+        cases_checked: provenanceCases.map((c) => c.label),
+        caught: true,
+      });
+    }
+
     console.log(`[PASS] Fail-closed negative controls: ${negativeControls.length}/${negativeControls.length} caught`);
 
     /* ---------------------------------------------------------------------
@@ -1525,15 +1742,20 @@ function main() {
       host: os.hostname(),
       git_commit: gitCommit,
       git_dirty: gitDirty,
+      provenance_source_mode: releaseCertIssued
+        ? 'git_show_immutable_commit_plus_pre_post_clean_check'
+        : 'working_tree_diagnostic',
+      pre_receipt_git_reverified: false,
       status: 'PASS',
       trust_model: trustModel,
       release_cert_issued: releaseCertIssued,
       verification_tier: 'T2_PORTABLE_BYTECODE',
       certificate_ownership: 'consumer_verifier_only',
       identity_derivation: 'consumer_derived_and_pinned',
-      residual_assumptions: ['linux_ebpf_verifier_and_jit_outside_lean_tcb'],
+      residual_assumptions: [...CONSUMER_RESIDUAL_ASSUMPTIONS],
       target_fabric: 'ebpf-xdp-bpfel',
-      calling_convention: 'linux-ebpf-xdp-r1-ctx',
+      calling_convention: CONSUMER_CALLING_CONV,
+      abi_domain_preconditions: CONSUMER_XDP_ABI_DOMAIN_PRECONDITIONS,
       isa_required: ['bpfel', 'ebpf-v3'],
       max_stack_bytes: CONSUMER_MAX_STACK_BYTES,
       llvm_objdump_verified: true,
@@ -1547,6 +1769,8 @@ function main() {
             ks.key,
             {
               nssa_source_path: ks.nssaRelPath,
+              nssa_source_origin: k.nssaSourceOrigin,
+              nssa_source_git_verified: k.nssaGitBlobVerified,
               nssa_source_blake3: k.nssaBlake3,
               elf_machine: 'EM_BPF (247)',
               elf_type: 'ET_REL',
@@ -1571,6 +1795,8 @@ function main() {
               spec_id: k.consumerIdentity.spec_id,
               contract_id: k.consumerIdentity.contract_id,
               abi_id: k.consumerIdentity.abi_id,
+              abi_calling_convention: k.consumerIdentity.calling_conv,
+              abi_domain_preconditions: k.consumerIdentity.abi_domain_preconditions,
               consumer_identity_pinned_match: true,
               cert_issuer: releaseCertIssued ? 'consumer_verifier:verify-ebpf-xdp.mjs' : null,
               impl_cert: k.impl_cert,
@@ -1582,11 +1808,15 @@ function main() {
       ),
       lean_verification: {
         module: 'EbpfXdpSem',
-        lean_file: 'verification/gpu-lower/proofs/EbpfXdpSem.lean',
+        lean_file: LEAN_PROOF_REL_PATH,
+        lean_file_source_origin: leanLoaded.sourceOrigin,
+        lean_file_git_verified: leanLoaded.gitBlobVerified,
         lean_file_blake3: leanSourceBlake3,
         lean_file_pinned_blake3: PINNED_EBPF_XDP_SEM_BLAKE3,
         lean_file_pin_verified_pre_elaboration: semanticsPinnedMatch,
-        source_snapshot_mode: '0o500_dir_0o400_file_single_read_buffer',
+        source_snapshot_mode: releaseCertIssued
+          ? '0o500_dir_0o400_file_git_show_immutable_buffer'
+          : '0o500_dir_0o400_file_single_read_buffer',
         private_tmpdir_exclusive: true,
         env_scrubbed: true,
         nanoda_shell_invocation: 'constant_sh_fragment_exec_positional_args',
@@ -1618,10 +1848,22 @@ function main() {
     };
 
     if (releaseCertIssued) {
+      const preReceiptGit = reverifyGitCleanTreeBeforeReceipt({
+        expectedGitCommit: gitCommit,
+        allowDirtyDiagnostic,
+      });
       assert(
-        trustModel === 'pinned-release' && gitDirty === false && semanticsPinnedMatch === true,
+        trustModel === 'pinned-release' &&
+          gitDirty === false &&
+          preReceiptGit.verified === true &&
+          preReceiptGit.gitCommit === gitCommit &&
+          preReceiptGit.gitDirty === false &&
+          leanLoaded.gitBlobVerified === true &&
+          kernelSpecs.every((ks) => compiledKernels[ks.key].nssaGitBlobVerified === true) &&
+          semanticsPinnedMatch === true,
         'Refusing to write canonical release receipt outside pinned clean release mode'
       );
+      receipt.pre_receipt_git_reverified = true;
       fs.mkdirSync(path.dirname(RECEIPT_PATH), { recursive: true });
       fs.writeFileSync(RECEIPT_PATH, JSON.stringify(receipt, null, 2) + '\n');
       console.log(`[PASS] Wrote canonical release receipt: ${path.relative(REPO_ROOT, RECEIPT_PATH)}`);

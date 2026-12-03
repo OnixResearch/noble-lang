@@ -1151,7 +1151,9 @@ export function computeXdpCandidateIdentity({ funcName, prog, bytecode, elfBytes
   const abiLayer = computeAbiId({
     contract_id: contractLayer.contract_id,
     target: 'ebpf-xdp-bpfel',
-    calling_conv: 'linux-ebpf-xdp-r1-ctx',
+    // Explicitly binds the `EbpfXdpSem.XdpCtx.noWrap` 64-bit address-domain precondition
+    // (`data <= data_end && data + pkt_len < 2^64 && data + 65536 < 2^64`, 65,536 B headroom).
+    calling_conv: 'linux-ebpf-xdp-r1-ctx+nowrap64k',
     max_stack_bytes: MAX_STACK_BYTES,
     allowed_clobbers: ['r0', 'r1', 'r2', 'r3', 'r4', 'r5'],
   });
