@@ -306,6 +306,30 @@ pub enum PccMemStmt {
     },
 }
 
+/// Exact provenance of an index expression used to access a buffer or slice (`R38-P1-3`).
+///
+/// Preserves parameter identity and distinguishes loop-count parameters (`%n`, max index `n`,
+/// requiring `n + 1` elements) from loop induction variables (`%iv < n`, max index `n - 1`,
+/// requiring `n` elements) and ordinary scalar `i64` parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PccMemAccessOrigin {
+    Const { elem_idx: u64 },
+    ScalarParam { param_id: usize, offset_elems: u64 },
+    LoopIv { offset_elems: u64 },
+    LoopBoundParam { param_id: usize, offset_elems: u64 },
+    MonotoneLoopAcc { offset_elems: u64 },
+}
+
+/// Exact per-access summary recorded for every `BufLoad*`, `BufStore*`, `SliceLoad*`, and
+/// `SliceStore*` statement in a parsed [`PccMemFunction`] (`R38-P1-3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PccMemAccessSummary {
+    pub buf_param_id: usize,
+    pub is_write: bool,
+    pub elem_stride: u64,
+    pub origin: PccMemAccessOrigin,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PccMemFunction {
     pub name: String,
@@ -315,6 +339,9 @@ pub struct PccMemFunction {
     pub has_loop: bool,
     /// Optional parameter ID carrying the dynamic loop count (`iterate %n ...`).
     pub loop_bound_param: Option<usize>,
+    /// Exact per-access provenance, stride, and displacement summaries for every buffer/slice
+    /// load and store in `stmts` (`R38-P1-3`).
+    pub accesses: Vec<PccMemAccessSummary>,
 }
 
 impl PccMemFunction {
@@ -706,9 +733,11 @@ struct PccMemSsaParser<'a> {
     buf_ids: BTreeMap<String, (usize, PccMemParamKind)>,
     has_loop: bool,
     loop_bound_param: Option<usize>,
+    loop_bound_params: BTreeSet<usize>,
     const_env: BTreeMap<usize, (u64, bool)>,
     bounded_idx: BTreeMap<usize, BoundedIdxKind>,
     used_loop_accs: BTreeSet<usize>,
+    accesses: Vec<PccMemAccessSummary>,
 }
 
 impl<'a> PccMemSsaParser<'a> {
@@ -854,35 +883,68 @@ impl<'a> PccMemSsaParser<'a> {
         if let BoundedIdxKind::LoopAccCandidate { acc_id } = kind {
             self.used_loop_accs.insert(acc_id);
         }
+        let mut recorded_access: Option<PccMemAccessSummary> = None;
         if let Some(p) = self.params.get_mut(param_id) {
             if is_write {
                 p.written = true;
             } else {
                 p.read = true;
             }
-            match kind {
+            let elem_stride = match p.kind {
+                PccMemParamKind::BufU8 => 1,
+                PccMemParamKind::BufWord64 => 8,
+                PccMemParamKind::I64 => 8,
+            };
+            let origin = match kind {
                 BoundedIdxKind::Const { value, wrapped } => {
                     if wrapped {
                         p.const_idx_overflow = true;
                     }
                     p.max_const_elem_idx =
                         Some(p.max_const_elem_idx.map_or(value, |m| m.max(value)));
+                    PccMemAccessOrigin::Const { elem_idx: value }
                 }
                 BoundedIdxKind::ParamOffset {
-                    offset, overflow, ..
-                }
-                | BoundedIdxKind::LoopIvOffset { offset, overflow } => {
+                    param_id: idx_pid,
+                    offset,
+                    overflow,
+                } => {
                     p.has_dynamic_idx = true;
                     if overflow {
                         p.const_idx_overflow = true;
                     } else {
                         p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(offset);
                     }
+                    PccMemAccessOrigin::ScalarParam {
+                        param_id: idx_pid,
+                        offset_elems: offset,
+                    }
                 }
-                BoundedIdxKind::LoopAccCandidate { .. } => {
+                BoundedIdxKind::LoopIvOffset { offset, overflow } => {
                     p.has_dynamic_idx = true;
+                    if overflow {
+                        p.const_idx_overflow = true;
+                    } else {
+                        p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(offset);
+                    }
+                    PccMemAccessOrigin::LoopIv {
+                        offset_elems: offset,
+                    }
                 }
-            }
+                BoundedIdxKind::LoopAccCandidate { acc_id: _ } => {
+                    p.has_dynamic_idx = true;
+                    PccMemAccessOrigin::MonotoneLoopAcc { offset_elems: 0 }
+                }
+            };
+            recorded_access = Some(PccMemAccessSummary {
+                buf_param_id: param_id,
+                is_write,
+                elem_stride,
+                origin,
+            });
+        }
+        if let Some(access) = recorded_access {
+            self.accesses.push(access);
         }
         Ok(())
     }
@@ -922,51 +984,92 @@ impl<'a> PccMemSsaParser<'a> {
         if let BoundedIdxKind::LoopAccCandidate { acc_id } = kind {
             self.used_loop_accs.insert(acc_id);
         }
-        let Some(p) = self.params.get_mut(param_id) else {
-            return Ok(());
-        };
-        if is_write {
-            p.written = true;
-        } else {
-            p.read = true;
-        }
+        let elem_stride = if sb.is_u8 { 1 } else { 8 };
         let (off_u64, off_wrapped) = sb.const_offset_elems;
-        match kind {
-            BoundedIdxKind::Const {
-                value: idx_u64,
-                wrapped: idx_wrapped,
-            } => {
-                let eff = u128::from(off_u64) + u128::from(idx_u64);
-                if off_wrapped || idx_wrapped || eff > u128::from(u64::MAX) {
-                    p.const_idx_overflow = true;
-                } else {
-                    let eff_u64 = eff as u64;
-                    p.max_const_elem_idx =
-                        Some(p.max_const_elem_idx.map_or(eff_u64, |m| m.max(eff_u64)));
+        let origin = {
+            let Some(p) = self.params.get_mut(param_id) else {
+                return Ok(());
+            };
+            if is_write {
+                p.written = true;
+            } else {
+                p.read = true;
+            }
+            match kind {
+                BoundedIdxKind::Const {
+                    value: idx_u64,
+                    wrapped: idx_wrapped,
+                } => {
+                    let eff = u128::from(off_u64) + u128::from(idx_u64);
+                    if off_wrapped || idx_wrapped || eff > u128::from(u64::MAX) {
+                        p.const_idx_overflow = true;
+                        PccMemAccessOrigin::Const {
+                            elem_idx: eff.min(u128::from(u64::MAX)) as u64,
+                        }
+                    } else {
+                        let eff_u64 = eff as u64;
+                        p.max_const_elem_idx =
+                            Some(p.max_const_elem_idx.map_or(eff_u64, |m| m.max(eff_u64)));
+                        PccMemAccessOrigin::Const { elem_idx: eff_u64 }
+                    }
+                }
+                BoundedIdxKind::ParamOffset {
+                    param_id: idx_pid,
+                    offset,
+                    overflow,
+                } => {
+                    p.has_dynamic_idx = true;
+                    let eff_base = u128::from(off_u64) + u128::from(offset);
+                    if off_wrapped || overflow || eff_base > u128::from(u64::MAX) {
+                        p.const_idx_overflow = true;
+                        PccMemAccessOrigin::ScalarParam {
+                            param_id: idx_pid,
+                            offset_elems: eff_base.min(u128::from(u64::MAX)) as u64,
+                        }
+                    } else {
+                        let eff_u64 = eff_base as u64;
+                        p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(eff_u64);
+                        PccMemAccessOrigin::ScalarParam {
+                            param_id: idx_pid,
+                            offset_elems: eff_u64,
+                        }
+                    }
+                }
+                BoundedIdxKind::LoopIvOffset { offset, overflow } => {
+                    p.has_dynamic_idx = true;
+                    let eff_base = u128::from(off_u64) + u128::from(offset);
+                    if off_wrapped || overflow || eff_base > u128::from(u64::MAX) {
+                        p.const_idx_overflow = true;
+                        PccMemAccessOrigin::LoopIv {
+                            offset_elems: eff_base.min(u128::from(u64::MAX)) as u64,
+                        }
+                    } else {
+                        let eff_u64 = eff_base as u64;
+                        p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(eff_u64);
+                        PccMemAccessOrigin::LoopIv {
+                            offset_elems: eff_u64,
+                        }
+                    }
+                }
+                BoundedIdxKind::LoopAccCandidate { acc_id: _ } => {
+                    p.has_dynamic_idx = true;
+                    if off_wrapped {
+                        p.const_idx_overflow = true;
+                    } else {
+                        p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(off_u64);
+                    }
+                    PccMemAccessOrigin::MonotoneLoopAcc {
+                        offset_elems: off_u64,
+                    }
                 }
             }
-            BoundedIdxKind::ParamOffset {
-                offset, overflow, ..
-            }
-            | BoundedIdxKind::LoopIvOffset { offset, overflow } => {
-                p.has_dynamic_idx = true;
-                let eff_base = u128::from(off_u64) + u128::from(offset);
-                if off_wrapped || overflow || eff_base > u128::from(u64::MAX) {
-                    p.const_idx_overflow = true;
-                } else {
-                    p.max_const_slice_base_elems =
-                        p.max_const_slice_base_elems.max(eff_base as u64);
-                }
-            }
-            BoundedIdxKind::LoopAccCandidate { .. } => {
-                p.has_dynamic_idx = true;
-                if off_wrapped {
-                    p.const_idx_overflow = true;
-                } else {
-                    p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(off_u64);
-                }
-            }
-        }
+        };
+        self.accesses.push(PccMemAccessSummary {
+            buf_param_id: param_id,
+            is_write,
+            elem_stride,
+            origin,
+        });
         Ok(())
     }
 
@@ -1029,6 +1132,7 @@ impl<'a> PccMemSsaParser<'a> {
         if let PccMemOperand::Var(pid) = bound {
             if pid < self.params.len() && self.params[pid].kind == PccMemParamKind::I64 {
                 self.loop_bound_param = Some(pid);
+                self.loop_bound_params.insert(pid);
             }
         }
         self.expect("(")?;
@@ -1144,6 +1248,7 @@ impl<'a> PccMemSsaParser<'a> {
         if let PccMemOperand::Var(pid) = bound {
             if pid < self.params.len() && self.params[pid].kind == PccMemParamKind::I64 {
                 self.loop_bound_param = Some(pid);
+                self.loop_bound_params.insert(pid);
             }
         }
         let mut body_env = env.clone();
@@ -1608,9 +1713,11 @@ impl<'a> PccMemSsaParser<'a> {
         self.buf_ids.clear();
         self.has_loop = false;
         self.loop_bound_param = None;
+        self.loop_bound_params.clear();
         self.const_env.clear();
         self.bounded_idx.clear();
         self.used_loop_accs.clear();
+        self.accesses.clear();
 
         self.expect("fn")?;
         let name = self.next()?;
@@ -1688,6 +1795,28 @@ impl<'a> PccMemSsaParser<'a> {
         let ret = ret_opt.ok_or_else(|| {
             PccElfError::new("E_PCC_SSA_PARSE", "missing `ret` at end of function body")
         })?;
+        // Finalize per-access provenance AFTER parsing the entire function body so accesses
+        // indexed by a loop-count parameter BEFORE or AFTER the loop are both accurately
+        // classified as `LoopBoundParam` rather than ordinary `ScalarParam` (`R38-P1-3`).
+        let accesses: Vec<PccMemAccessSummary> = self
+            .accesses
+            .drain(..)
+            .map(|mut acc| {
+                if let PccMemAccessOrigin::ScalarParam {
+                    param_id,
+                    offset_elems,
+                } = acc.origin
+                {
+                    if self.loop_bound_params.contains(&param_id) {
+                        acc.origin = PccMemAccessOrigin::LoopBoundParam {
+                            param_id,
+                            offset_elems,
+                        };
+                    }
+                }
+                acc
+            })
+            .collect();
         Ok(PccMemFunction {
             name,
             params: self.params.clone(),
@@ -1695,6 +1824,7 @@ impl<'a> PccMemSsaParser<'a> {
             ret,
             has_loop: self.has_loop,
             loop_bound_param: self.loop_bound_param,
+            accesses,
         })
     }
 }
@@ -1737,9 +1867,11 @@ pub fn parse_pcc_mem_ssa_function(
         buf_ids: BTreeMap::new(),
         has_loop: false,
         loop_bound_param: None,
+        loop_bound_params: BTreeSet::new(),
         const_env: BTreeMap::new(),
         bounded_idx: BTreeMap::new(),
         used_loop_accs: BTreeSet::new(),
+        accesses: Vec::new(),
     };
     let mut found = Vec::new();
     while parser.peek().is_some() {
@@ -2064,6 +2196,154 @@ fn off_idx(buf.u8 %a, buf.u8 %b, %p: i64, %n: i64) -> i64 {
         .unwrap();
         assert!(nested_loop.has_loop);
         assert!(ast_has_loop(&nested_loop.stmts));
+    }
+
+    #[test]
+    fn r38_p1_3_exact_per_access_provenance_stride_and_loop_bound_distinction() {
+        // 1. `%j = add %p, 2; buf.load %b, %j` records `ScalarParam { param_id: p_id, offset_elems: 2 }`
+        //    with exact `elem_stride: 8` and `is_write: false`.
+        let src_param_off = r#"
+fn param_off(buf %b, %p: i64) -> i64 {
+  %j = i64.add %p, 2
+  %v = buf.load %b, %j
+  ret %v
+}
+"#;
+        let f1 = parse_pcc_mem_ssa_function(src_param_off, "param_off").expect("parse param_off");
+        assert_eq!(
+            f1.accesses,
+            vec![PccMemAccessSummary {
+                buf_param_id: 0,
+                is_write: false,
+                elem_stride: 8,
+                origin: PccMemAccessOrigin::ScalarParam {
+                    param_id: 1,
+                    offset_elems: 2,
+                },
+            }]
+        );
+
+        // 2. `slice.view %b, 3, %len; slice.load %s, %p` records `ScalarParam { param_id: p_id, offset_elems: 3 }`
+        //    and combining slice base 3 + param offset 5 records `offset_elems: 8` (and u8 stride = 1).
+        let src_slice_param = r#"
+fn slice_param(buf %b, buf.u8 %u, %p: i64, %len: i64) -> i64 {
+  %s = slice.view %b, 3, %len
+  %v1 = slice.load %s, %p
+  %su = slice.view.u8 %u, 3, %len
+  %p5 = i64.add %p, 5
+  slice.store.u8 %su, %p5, %v1
+  ret %v1
+}
+"#;
+        let f2 = parse_pcc_mem_ssa_function(src_slice_param, "slice_param")
+            .expect("parse slice_param");
+        assert_eq!(
+            f2.accesses,
+            vec![
+                PccMemAccessSummary {
+                    buf_param_id: 0,
+                    is_write: false,
+                    elem_stride: 8,
+                    origin: PccMemAccessOrigin::ScalarParam {
+                        param_id: 2,
+                        offset_elems: 3,
+                    },
+                },
+                PccMemAccessSummary {
+                    buf_param_id: 1,
+                    is_write: true,
+                    elem_stride: 1,
+                    origin: PccMemAccessOrigin::ScalarParam {
+                        param_id: 2,
+                        offset_elems: 8,
+                    },
+                },
+            ]
+        );
+
+        // 3. `buf.load %b, %n` (where `%n` is `loop_bound_param`) records
+        //    `LoopBoundParam { param_id: n_id, offset_elems: 0 }` — even when it appears BEFORE
+        //    the `iterate` loop! — distinctly from `buf.load %b, %iv` (`LoopIv { offset_elems: 0 }`),
+        //    ordinary scalar `%p` (`ScalarParam`), and monotone accumulator (`MonotoneLoopAcc`).
+        let src_loop_vs_bound = r#"
+fn loop_vs_bound(buf %b, buf.u8 %u, %p: i64, %n: i64) -> i64 {
+  %pre = buf.load %b, %n
+  %s = slice.view.u8 %u, 4, %n
+  %acc_out = iterate %n (%iv, %acc = 0) {
+    %v_iv = buf.load %b, %iv
+    %v_p = buf.load %b, %p
+    slice.store.u8 %s, %acc, %v_iv
+    %next = i64.add %acc, 1
+    %keep = i64.add %v_p, %pre
+    %cond = i64.lt %keep, 0
+    %y = if %cond { yield %acc } else { yield %next }
+    yield %y
+  }
+  %n_plus_1 = i64.add %n, 1
+  buf.store %b, %n_plus_1, %acc_out
+  ret %acc_out
+}
+"#;
+        let f3 = parse_pcc_mem_ssa_function(src_loop_vs_bound, "loop_vs_bound")
+            .expect("parse loop_vs_bound");
+        assert_eq!(f3.loop_bound_param, Some(3));
+        assert_eq!(
+            f3.accesses,
+            vec![
+                PccMemAccessSummary {
+                    buf_param_id: 0,
+                    is_write: false,
+                    elem_stride: 8,
+                    origin: PccMemAccessOrigin::LoopBoundParam {
+                        param_id: 3,
+                        offset_elems: 0,
+                    },
+                },
+                PccMemAccessSummary {
+                    buf_param_id: 0,
+                    is_write: false,
+                    elem_stride: 8,
+                    origin: PccMemAccessOrigin::LoopIv { offset_elems: 0 },
+                },
+                PccMemAccessSummary {
+                    buf_param_id: 0,
+                    is_write: false,
+                    elem_stride: 8,
+                    origin: PccMemAccessOrigin::ScalarParam {
+                        param_id: 2,
+                        offset_elems: 0,
+                    },
+                },
+                PccMemAccessSummary {
+                    buf_param_id: 1,
+                    is_write: true,
+                    elem_stride: 1,
+                    origin: PccMemAccessOrigin::MonotoneLoopAcc { offset_elems: 4 },
+                },
+                PccMemAccessSummary {
+                    buf_param_id: 0,
+                    is_write: true,
+                    elem_stride: 8,
+                    origin: PccMemAccessOrigin::LoopBoundParam {
+                        param_id: 3,
+                        offset_elems: 1,
+                    },
+                },
+            ]
+        );
+
+        // 4. Overflow in slice base + ParamOffset sets `const_idx_overflow = true`.
+        let src_ov = r#"
+fn slice_ov(buf %b, %p: i64, %len: i64) -> i64 {
+  %s = slice.view %b, 0xffffffffffffffff, %len
+  %p1 = i64.add %p, 1
+  %v = slice.load %s, %p1
+  ret %v
+}
+"#;
+        let f4 = parse_pcc_mem_ssa_function(src_ov, "slice_ov").expect("parse slice_ov");
+        assert!(f4.params[0].const_idx_overflow);
+        assert_eq!(f4.accesses.len(), 1);
     }
 }
 

@@ -34,7 +34,9 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1223,9 +1225,92 @@ pub(crate) fn publish_leaf_provenance_manifest_for_test(
     publish_leaf_provenance_manifest(&resolved, expected_pin, entry)
 }
 
+/// Verifies that both the resolved parent directory and the staged temporary receipt file still
+/// have their exact recorded `(dev, ino)` identities and non-symlink file types immediately before
+/// `fs::rename` (`R38-P2-2`).
+#[cfg(unix)]
+fn verify_parent_and_temp_identity_before_rename(
+    resolved_parent: &Path,
+    expected_parent_dev_ino: (u64, u64),
+    tmp_path: &Path,
+    expected_tmp_dev_ino: (u64, u64),
+) -> Result<(), PccElfError> {
+    let parent_meta = fs::symlink_metadata(resolved_parent).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+            format!(
+                "failed re-statting leaf PCC receipt parent directory `{}` before atomic rename: {e}",
+                resolved_parent.display()
+            ),
+        )
+    })?;
+    if !parent_meta.file_type().is_dir()
+        || (parent_meta.dev(), parent_meta.ino()) != expected_parent_dev_ino
+    {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+            format!(
+                "leaf PCC receipt parent directory `{}` changed identity before atomic rename",
+                resolved_parent.display()
+            ),
+        ));
+    }
+
+    let tmp_meta = fs::symlink_metadata(tmp_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+            format!(
+                "failed re-statting temp leaf PCC receipt `{}` before atomic rename: {e}",
+                tmp_path.display()
+            ),
+        )
+    })?;
+    if !tmp_meta.file_type().is_file()
+        || (tmp_meta.dev(), tmp_meta.ino()) != expected_tmp_dev_ino
+    {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+            format!(
+                "temp leaf PCC receipt `{}` changed identity before atomic rename",
+                tmp_path.display()
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Best-effort cleanup of our staged temp file, removing it ONLY if `symlink_metadata` confirms
+/// it is still our own regular file with the recorded `(dev, ino)` (`R38-P2-2`).
+fn cleanup_staged_temp_if_unchanged(tmp_path: &Path, #[cfg(unix)] expected_tmp_dev_ino: (u64, u64)) {
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = fs::symlink_metadata(tmp_path) {
+            if meta.file_type().is_file()
+                && (meta.dev(), meta.ino()) == expected_tmp_dev_ino
+            {
+                let _ = fs::remove_file(tmp_path);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fs::remove_file(tmp_path);
+    }
+}
+
 /// Atomically write a leaf PCC verification receipt to a verified [`ResolvedOutputPath`] via
-/// `O_CREAT | O_EXCL` temp file + `write_all` + `sync_all` + alias re-verification + `fs::rename`
-/// (zero truncating `fs::write` by raw pathname) (`R37-P2-2`).
+/// `O_CREAT | O_EXCL` mode `0o600` temp file + `write_all` + `sync_all` + destination alias &
+/// `(dev, ino)` stability re-verification + `fs::rename` (zero truncating `fs::write` by raw
+/// pathname) (`R37-P2-2`, `R38-P2-2`).
+///
+/// **Trust boundary:** Under `#![forbid(unsafe_code)]`, Rust's safe `std::fs::rename` operates on
+/// pathnames rather than directory-descriptor-anchored `renameat2`. Consequently, atomic
+/// publication assumes a **trusted, non-concurrently-hostile parent output directory** (not
+/// world-writable or actively raced by a local adversary swapping the parent directory in the
+/// microsecond window between the pre-rename `(dev, ino)` check and `fs::rename`). Within that
+/// trust boundary, mode `0o600` creation plus pre-rename parent and temp `(dev, ino)` identity
+/// verification fail closed with `E_PCC_MANIFEST_PATH_UNRESOLVABLE` on any observed replacement.
 fn write_leaf_receipt_to_resolved_path(
     resolved_out: &ResolvedOutputPath,
     committed_manifest: Option<&ResolvedOutputPath>,
@@ -1252,6 +1337,28 @@ fn write_leaf_receipt_to_resolved_path(
                 ),
             )
         })?;
+    #[cfg(unix)]
+    let expected_parent_dev_ino = {
+        let parent_meta = fs::symlink_metadata(resolved_parent).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                format!(
+                    "failed statting leaf PCC receipt parent directory `{}`: {e}",
+                    resolved_parent.display()
+                ),
+            )
+        })?;
+        if !parent_meta.file_type().is_dir() {
+            return Err(PccElfError::new(
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                format!(
+                    "leaf PCC receipt parent `{}` is not a real directory",
+                    resolved_parent.display()
+                ),
+            ));
+        }
+        (parent_meta.dev(), parent_meta.ino())
+    };
     let file_name = dest_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1259,24 +1366,42 @@ fn write_leaf_receipt_to_resolved_path(
     let seq = LEAF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = resolved_parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
-    let mut tmp = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|e| {
+    let mut tmp_opts = OpenOptions::new();
+    tmp_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    tmp_opts.mode(0o600);
+    let mut tmp = tmp_opts.open(&tmp_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_REPORT_IO",
+            format!(
+                "failed creating exclusive mode-0600 temp leaf PCC receipt {}: {e}",
+                tmp_path.display()
+            ),
+        )
+    })?;
+    #[cfg(unix)]
+    let expected_tmp_dev_ino = {
+        let tmp_meta = tmp.metadata().map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
             PccElfError::new(
                 "E_PCC_REPORT_IO",
                 format!(
-                    "failed creating exclusive temp leaf PCC receipt {}: {e}",
+                    "failed statting open temp leaf PCC receipt {}: {e}",
                     tmp_path.display()
                 ),
             )
         })?;
+        (tmp_meta.dev(), tmp_meta.ino())
+    };
     if let Err(e) = tmp
         .write_all(payload.as_bytes())
         .and_then(|()| tmp.sync_all())
     {
-        let _ = fs::remove_file(&tmp_path);
+        drop(tmp);
+        #[cfg(unix)]
+        cleanup_staged_temp_if_unchanged(&tmp_path, expected_tmp_dev_ino);
+        #[cfg(not(unix))]
+        cleanup_staged_temp_if_unchanged(&tmp_path);
         return Err(PccElfError::new(
             "E_PCC_REPORT_IO",
             format!(
@@ -1298,7 +1423,10 @@ fn write_leaf_receipt_to_resolved_path(
         ) {
             Ok((_, rechecked_out)) => rechecked_out,
             Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
+                #[cfg(unix)]
+                cleanup_staged_temp_if_unchanged(&tmp_path, expected_tmp_dev_ino);
+                #[cfg(not(unix))]
+                cleanup_staged_temp_if_unchanged(&tmp_path);
                 return Err(err);
             }
         }
@@ -1306,13 +1434,19 @@ fn write_leaf_receipt_to_resolved_path(
         match resolve_output_path_strict(dest_path) {
             Ok(rechecked_out) => rechecked_out,
             Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
+                #[cfg(unix)]
+                cleanup_staged_temp_if_unchanged(&tmp_path, expected_tmp_dev_ino);
+                #[cfg(not(unix))]
+                cleanup_staged_temp_if_unchanged(&tmp_path);
                 return Err(err);
             }
         }
     };
     if rechecked_dest.path() != dest_path {
-        let _ = fs::remove_file(&tmp_path);
+        #[cfg(unix)]
+        cleanup_staged_temp_if_unchanged(&tmp_path, expected_tmp_dev_ino);
+        #[cfg(not(unix))]
+        cleanup_staged_temp_if_unchanged(&tmp_path);
         return Err(PccElfError::new(
             "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
             format!(
@@ -1323,8 +1457,24 @@ fn write_leaf_receipt_to_resolved_path(
         ));
     }
 
+    // Re-verify BOTH parent directory `(dev, ino)` AND temp file `(dev, ino)` stability
+    // immediately prior to `fs::rename` (`R38-P2-2`).
+    #[cfg(unix)]
+    if let Err(err) = verify_parent_and_temp_identity_before_rename(
+        resolved_parent,
+        expected_parent_dev_ino,
+        &tmp_path,
+        expected_tmp_dev_ino,
+    ) {
+        cleanup_staged_temp_if_unchanged(&tmp_path, expected_tmp_dev_ino);
+        return Err(err);
+    }
+
     fs::rename(&tmp_path, dest_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
+        #[cfg(unix)]
+        cleanup_staged_temp_if_unchanged(&tmp_path, expected_tmp_dev_ino);
+        #[cfg(not(unix))]
+        cleanup_staged_temp_if_unchanged(&tmp_path);
         PccElfError::new(
             "E_PCC_REPORT_IO",
             format!(
@@ -5381,11 +5531,22 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&receipt_out).unwrap()).unwrap();
         assert_eq!(written, sample_receipt);
         #[cfg(unix)]
-        assert_eq!(
-            fs::read(&peer_file).unwrap(),
-            original_bytes,
-            "atomic rename MUST NOT truncate or overwrite pre-existing hard-linked inode"
-        );
+        {
+            let out_mode = fs::symlink_metadata(&receipt_out)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                out_mode, 0o600,
+                "atomic leaf receipt temp+rename MUST publish with mode 0o600"
+            );
+            assert_eq!(
+                fs::read(&peer_file).unwrap(),
+                original_bytes,
+                "atomic rename MUST NOT truncate or overwrite pre-existing hard-linked inode"
+            );
+        }
 
         // 2. Re-verification before rename fails closed on manifest alias AND leaves zero stray `.tmp.*` files!
         let manifest_path = tmp.join("manifest.json");
@@ -5407,6 +5568,55 @@ mod tests {
             stray_tmps.is_empty(),
             "failed atomic receipt write MUST clean up temp file, found: {stray_tmps:?}"
         );
+
+        // 3. R38-P2-2: Pre-rename parent `(dev, ino)` and temp `(dev, ino)` stability checks MUST
+        //    succeed when unchanged and fail closed with `E_PCC_MANIFEST_PATH_UNRESOLVABLE` on
+        //    any parent or temp identity drift or symlink swap.
+        #[cfg(unix)]
+        {
+            let parent_meta = fs::symlink_metadata(&tmp).unwrap();
+            let parent_id = (parent_meta.dev(), parent_meta.ino());
+            let staged_tmp = tmp.join(".staged.tmp.test");
+            fs::write(&staged_tmp, b"{}").unwrap();
+            let tmp_meta = fs::symlink_metadata(&staged_tmp).unwrap();
+            let tmp_id = (tmp_meta.dev(), tmp_meta.ino());
+
+            verify_parent_and_temp_identity_before_rename(&tmp, parent_id, &staged_tmp, tmp_id)
+                .expect("matching parent and temp (dev, ino) must pass");
+
+            // Parent inode drift -> E_PCC_MANIFEST_PATH_UNRESOLVABLE
+            let err_parent = verify_parent_and_temp_identity_before_rename(
+                &tmp,
+                (parent_id.0, parent_id.1.wrapping_add(1)),
+                &staged_tmp,
+                tmp_id,
+            )
+            .expect_err("parent (dev, ino) mismatch MUST fail closed");
+            assert_eq!(err_parent.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
+
+            // Temp inode drift (e.g., replaced file) -> E_PCC_MANIFEST_PATH_UNRESOLVABLE
+            let err_tmp = verify_parent_and_temp_identity_before_rename(
+                &tmp,
+                parent_id,
+                &staged_tmp,
+                (tmp_id.0, tmp_id.1.wrapping_add(1)),
+            )
+            .expect_err("temp (dev, ino) mismatch MUST fail closed");
+            assert_eq!(err_tmp.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
+
+            // Symlink swapped in at temp path -> E_PCC_MANIFEST_PATH_UNRESOLVABLE
+            let link_tmp = tmp.join(".staged-link.tmp.test");
+            std::os::unix::fs::symlink(&staged_tmp, &link_tmp).unwrap();
+            let link_meta = fs::symlink_metadata(&link_tmp).unwrap();
+            let err_link = verify_parent_and_temp_identity_before_rename(
+                &tmp,
+                parent_id,
+                &link_tmp,
+                (link_meta.dev(), link_meta.ino()),
+            )
+            .expect_err("symlink at temp path MUST fail closed");
+            assert_eq!(err_link.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

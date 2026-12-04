@@ -360,6 +360,25 @@ impl std::fmt::Display for RefinementError {
 // Directed Signed Refinement Store Data Structures
 // ---------------------------------------------------------------------------
 
+/// Call-contract memory-footprint shape bound into every [`RefinementRecord`] and committed into
+/// `record_blake3` (`R38-P1-2`).
+///
+/// `resolve_and_check_call` (`ResolveAndCheckCallArgs`) verifies a fixed-output-footprint contract
+/// (`rdi`/`rdx_len`, `rsi`/`out_bytes`, `rsp`/`stack_bytes`). Records whose proved contract
+/// depends on an extra dynamic register (such as RESP's `rcx`/`maxOff` where the output footprint
+/// is `maxOff <<< 3` bytes, cf. `X86_64RespIndexSem.lean`) CANNOT be verified by
+/// `ResolveAndCheckCallArgs` and MUST fail closed with `E_CALL_CONTRACT_MODE_UNSUPPORTED`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefinementCallContractKind {
+    /// Fixed output footprint bounded by `required_out_bytes` (`rdi`/`rdx_len`, `rsi`/`out_bytes`,
+    /// `rsp`/`stack_bytes`).
+    FixedOutBytes,
+    /// Dynamic RESP `rcx`/`maxOff` output footprint (`maxOff <<< 3` bytes); unsupported by
+    /// `ResolveAndCheckCallArgs` and rejected fail-closed with `E_CALL_CONTRACT_MODE_UNSUPPORTED`.
+    DynamicRespMaxOff,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RefinementRecord {
     pub fn_name: String,
@@ -388,6 +407,14 @@ pub struct RefinementRecord {
     pub stmt_blake3: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_out_bytes: Option<u64>,
+    /// Minimum caller-reserved stack headroom (in bytes below `rsp`) required by the proved callee
+    /// contract (in addition to the 8-byte saved return-address slot `[rsp, rsp + 8)`).
+    /// Required non-optional field (no `#[serde(default)]`), committed into `record_blake3` (`R38-P1-2`).
+    pub required_stack_bytes: u64,
+    /// Call-contract memory-footprint shape bound into this record (`FixedOutBytes` vs
+    /// `DynamicRespMaxOff`). Required non-optional field (no `#[serde(default)]`), committed into
+    /// `record_blake3` (`R38-P1-2`).
+    pub call_contract_kind: RefinementCallContractKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_avx2_popcnt: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -446,6 +473,8 @@ struct UnsignedRefinementRecord<'a> {
     stmt_blake3: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     required_out_bytes: Option<u64>,
+    required_stack_bytes: u64,
+    call_contract_kind: RefinementCallContractKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     requires_avx2_popcnt: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -512,6 +541,8 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
         proof_scope,
         stmt_blake3,
         required_out_bytes,
+        required_stack_bytes,
+        call_contract_kind,
         requires_avx2_popcnt,
         requires_avx512bw,
         prover_binary_path,
@@ -552,6 +583,8 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
         proof_scope: proof_scope.as_ref(),
         stmt_blake3: stmt_blake3.as_deref(),
         required_out_bytes: *required_out_bytes,
+        required_stack_bytes: *required_stack_bytes,
+        call_contract_kind: *call_contract_kind,
         requires_avx2_popcnt: *requires_avx2_popcnt,
         requires_avx512bw: *requires_avx512bw,
         prover_binary_path: prover_binary_path.as_deref(),
@@ -1567,6 +1600,13 @@ pub fn run_register_refinement_with_options(
         args.proof_scope.as_ref(),
     )?;
 
+    let required_stack_bytes = DEFAULT_CALL_STACK_BYTES;
+    let call_contract_kind = if args.fn_name.starts_with("resp_index_lf") {
+        RefinementCallContractKind::DynamicRespMaxOff
+    } else {
+        RefinementCallContractKind::FixedOutBytes
+    };
+
     let proof_payload = json!({
         "prover": DEFAULT_PROVER,
         "prover_version": alive_measured.version_observed,
@@ -1593,6 +1633,8 @@ pub fn run_register_refinement_with_options(
         "proof_scope": args.proof_scope,
         "stmt_blake3": args.stmt_blake3,
         "required_out_bytes": args.required_out_bytes,
+        "required_stack_bytes": required_stack_bytes,
+        "call_contract_kind": call_contract_kind,
         "requires_avx2_popcnt": args.requires_avx2_popcnt,
         "requires_avx512bw": args.requires_avx512bw,
         "alive2_stdout": alive_stdout,
@@ -1620,6 +1662,8 @@ pub fn run_register_refinement_with_options(
         proof_scope: args.proof_scope.clone(),
         stmt_blake3: args.stmt_blake3.clone(),
         required_out_bytes: args.required_out_bytes,
+        required_stack_bytes,
+        call_contract_kind,
         requires_avx2_popcnt: args.requires_avx2_popcnt,
         requires_avx512bw: args.requires_avx512bw,
         prover_binary_path: Some(alive_measured.canonical_path.clone()),
@@ -1903,6 +1947,8 @@ fn check_record_pinned_provenance(
         proof_scope: _,
         stmt_blake3: _,
         required_out_bytes: _,
+        required_stack_bytes: _,
+        call_contract_kind: _,
         requires_avx2_popcnt: _,
         requires_avx512bw: _,
         prover_binary_path,
@@ -2646,6 +2692,26 @@ fn resolve_and_check_call_impl(
         }
     }
 
+    // Precondition 2b: Call-contract mode MUST be supported by `ResolveAndCheckCallArgs` (`R38-P1-2`).
+    // Dynamic contracts such as RESP's `rcx`/`maxOff` (`maxOff <<< 3` output footprint) cannot be
+    // checked without `rcx`/`maxOff` and MUST fail closed with `E_CALL_CONTRACT_MODE_UNSUPPORTED`.
+    match rec.call_contract_kind {
+        RefinementCallContractKind::FixedOutBytes => {}
+        RefinementCallContractKind::DynamicRespMaxOff => {
+            return Err(RefinementError::new(
+                "E_CALL_CONTRACT_MODE_UNSUPPORTED",
+                format!(
+                    "call contract mode `dynamic_resp_max_off` for `{}` requires dynamic rcx/maxOff output-footprint validation unsupported by resolve-and-check-call",
+                    rec.fn_name
+                ),
+            )
+            .with_details(json!({
+                "fn_name": rec.fn_name,
+                "call_contract_kind": rec.call_contract_kind,
+            })));
+        }
+    }
+
     // Precondition 3: Output footprint `out_bytes >= required_out_bytes`
     let required_out_bytes = match (rec.required_out_bytes, args.required_out_bytes) {
         (Some(a), Some(b)) => a.max(b),
@@ -2665,6 +2731,23 @@ fn resolve_and_check_call_impl(
             "fn_name": rec.fn_name,
             "out_bytes": args.out_bytes,
             "required_out_bytes": required_out_bytes,
+        })));
+    }
+
+    // Precondition 3b: Caller-reserved stack headroom `args.stack_bytes >= rec.required_stack_bytes`
+    // (`R38-P1-2`). A caller may reserve MORE stack than required, NEVER less.
+    if args.stack_bytes < rec.required_stack_bytes {
+        return Err(RefinementError::new(
+            "E_CALL_PRECOND_STACK_UNDERFLOW",
+            format!(
+                "caller supplied stack_bytes ({}) < callee required_stack_bytes ({}) for `{}`",
+                args.stack_bytes, rec.required_stack_bytes, rec.fn_name
+            ),
+        )
+        .with_details(json!({
+            "fn_name": rec.fn_name,
+            "required_stack_bytes": rec.required_stack_bytes,
+            "supplied_stack_bytes": args.stack_bytes,
         })));
     }
 
@@ -2798,12 +2881,15 @@ fn resolve_and_check_call_impl(
         "preconditions_verified": {
             "record_store_blake3_integrity": true,
             "exact_u64_length_scope": true,
+            "call_contract_mode_supported": true,
             "out_bytes_footprint": true,
+            "required_stack_bytes_satisfied": true,
             "non_wrapping_addresses": true,
             "pairwise_disjoint_buffers_and_stack": true,
             "saved_return_address_slot_disjoint": true,
         },
         "call_contract": {
+            "call_contract_kind": rec.call_contract_kind,
             "rdi_str": args.rdi.to_string(),
             "in_end_str": in_end.to_string(),
             "rsi_str": args.rsi.to_string(),
@@ -2815,6 +2901,7 @@ fn resolve_and_check_call_impl(
             "stack_lo_str": stack_lo.to_string(),
             "stack_hi_str": stack_hi.to_string(),
             "stack_bytes_str": args.stack_bytes.to_string(),
+            "required_stack_bytes_str": rec.required_stack_bytes.to_string(),
         },
         "record": rec,
     }))
@@ -3240,6 +3327,8 @@ mod tests {
             proof_scope: None,
             stmt_blake3: None,
             required_out_bytes: None,
+            required_stack_bytes: 0,
+            call_contract_kind: RefinementCallContractKind::FixedOutBytes,
             requires_avx2_popcnt: None,
             requires_avx512bw: None,
             prover_binary_path: Some(DEFAULT_ALIVE2_BIN.to_string()),
@@ -3289,6 +3378,8 @@ mod tests {
             proof_scope: Some(ProofScope::LoopFree),
             stmt_blake3: None,
             required_out_bytes: None,
+            required_stack_bytes: 0,
+            call_contract_kind: RefinementCallContractKind::FixedOutBytes,
             requires_avx2_popcnt: None,
             requires_avx512bw: None,
             prover_binary_path: None,
@@ -4771,5 +4862,167 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
         .expect("exact non-wrapping boundary rsp = u64::MAX - 8 with disjoint buffers must pass");
         assert_eq!(ok_max_rsp["call_admitted"], true);
         assert_eq!(ok_max_rsp["call_contract"]["stack_hi_str"], u64::MAX.to_string());
+    }
+
+    #[test]
+    fn r38_p1_2_required_stack_bytes_and_call_contract_kind_enforced_and_tamper_checked() {
+        let tmp = TempDirGuard::new("noble_r38_p1_2_stack_and_contract").unwrap();
+        let h_ref_fixed = "a".repeat(64);
+        let h_fast_fixed = "b".repeat(64);
+        let h_ref_resp = "c".repeat(64);
+        let h_fast_resp = "d".repeat(64);
+
+        let mut rec_fixed =
+            sample_scoped_record(&h_ref_fixed, &h_fast_fixed, ProofScope::default_unbounded());
+        rec_fixed.required_out_bytes = Some(16);
+        rec_fixed.required_stack_bytes = 64;
+        rec_fixed.call_contract_kind = RefinementCallContractKind::FixedOutBytes;
+        rec_fixed.record_blake3 = compute_record_blake3(&rec_fixed);
+
+        let mut rec_resp =
+            sample_scoped_record(&h_ref_resp, &h_fast_resp, ProofScope::default_unbounded());
+        rec_resp.fn_name = "resp_index_lf_avx512".to_string();
+        rec_resp.required_out_bytes = Some(8);
+        rec_resp.required_stack_bytes = 64;
+        rec_resp.call_contract_kind = RefinementCallContractKind::DynamicRespMaxOff;
+        rec_resp.record_blake3 = compute_record_blake3(&rec_resp);
+
+        let store_path = write_sample_store(&tmp.path, vec![rec_fixed.clone(), rec_resp.clone()]);
+        let policy = sample_policy_for_store(&store_path);
+
+        let make_call = |target: &str, pin: &str, rdi: u64, rsi: u64, rsp: u64, stack_bytes: u64| {
+            ResolveAndCheckCallArgs {
+                store_path: store_path.clone(),
+                target_hash: target.to_string(),
+                pin: Some(pin.to_string()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                rdi,
+                rsi,
+                rdx_len: 64,
+                out_bytes: 16,
+                required_out_bytes: None,
+                rsp,
+                stack_bytes,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            }
+        };
+
+        let rsp = 0x8000_0000u64;
+
+        // 1. args.stack_bytes < rec.required_stack_bytes (0 < 64 and 63 < 64) MUST fail closed
+        //    with `E_CALL_PRECOND_STACK_UNDERFLOW` and exact details.
+        for supplied in [0u64, 1, 63] {
+            let err = resolve_and_check_call_with_policy(
+                &make_call(&h_ref_fixed, &h_fast_fixed, 0x1000_0000, 0x2000_0000, rsp, supplied),
+                &policy,
+            )
+            .expect_err("caller stack_bytes < required_stack_bytes MUST fail closed");
+            assert_eq!(err.code, "E_CALL_PRECOND_STACK_UNDERFLOW");
+            let details = err.details.expect("underflow details must be present");
+            assert_eq!(details["required_stack_bytes"], 64);
+            assert_eq!(details["supplied_stack_bytes"], supplied);
+        }
+
+        // 2. args.stack_bytes == rec.required_stack_bytes (64) AND > (128, 4096) MUST succeed,
+        //    and `[rsp - stack_bytes, rsp + 8)` is protected against both `[rdi, in_end)` and `[rsi, out_end)`.
+        for supplied in [64u64, 128, 4096] {
+            let ok = resolve_and_check_call_with_policy(
+                &make_call(&h_ref_fixed, &h_fast_fixed, 0x1000_0000, 0x2000_0000, rsp, supplied),
+                &policy,
+            )
+            .expect("stack_bytes >= required_stack_bytes with disjoint buffers must pass");
+            assert_eq!(ok["call_admitted"], true);
+            assert_eq!(ok["preconditions_verified"]["call_contract_mode_supported"], true);
+            assert_eq!(ok["preconditions_verified"]["required_stack_bytes_satisfied"], true);
+            assert_eq!(ok["call_contract"]["required_stack_bytes_str"], "64");
+            assert_eq!(ok["call_contract"]["stack_bytes_str"], supplied.to_string());
+        }
+
+        // Overlap with the required stack region `[rsp - 64, rsp + 8)` MUST fail closed.
+        let err_ov_in = resolve_and_check_call_with_policy(
+            &make_call(&h_ref_fixed, &h_fast_fixed, rsp - 64, 0x2000_0000, rsp, 64),
+            &policy,
+        )
+        .expect_err("input overlapping required stack region MUST fail closed");
+        assert_eq!(err_ov_in.code, "E_CALL_PRECOND_STACK_OVERLAP");
+
+        let err_ov_out = resolve_and_check_call_with_policy(
+            &make_call(&h_ref_fixed, &h_fast_fixed, 0x1000_0000, rsp - 16, rsp, 64),
+            &policy,
+        )
+        .expect_err("output overlapping required stack region MUST fail closed");
+        assert_eq!(err_ov_out.code, "E_CALL_PRECOND_STACK_OVERLAP");
+
+        // 3. DynamicRespMaxOff (RESP) record MUST fail closed on `resolve_and_check_call` with
+        //    `E_CALL_CONTRACT_MODE_UNSUPPORTED` (even with generous stack_bytes and disjoint buffers).
+        let err_mode = resolve_and_check_call_with_policy(
+            &make_call(&h_ref_resp, &h_fast_resp, 0x1000_0000, 0x2000_0000, rsp, 4096),
+            &policy,
+        )
+        .expect_err("DynamicRespMaxOff record MUST fail closed with E_CALL_CONTRACT_MODE_UNSUPPORTED");
+        assert_eq!(err_mode.code, "E_CALL_CONTRACT_MODE_UNSUPPORTED");
+
+        // 4. Tampering `required_stack_bytes` OR `call_contract_kind` breaks `record_blake3` integrity!
+        let mut tampered_stack = rec_fixed.clone();
+        tampered_stack.required_stack_bytes = 0;
+        assert_ne!(
+            compute_record_blake3(&tampered_stack),
+            rec_fixed.record_blake3,
+            "mutating required_stack_bytes MUST change record_blake3"
+        );
+
+        let mut tampered_kind = rec_resp.clone();
+        tampered_kind.call_contract_kind = RefinementCallContractKind::FixedOutBytes;
+        assert_ne!(
+            compute_record_blake3(&tampered_kind),
+            rec_resp.record_blake3,
+            "mutating call_contract_kind MUST change record_blake3"
+        );
+
+        let raw_json = std::fs::read_to_string(&store_path).unwrap();
+        let tamper_stack_path = tmp.path.join("tampered_stack.json");
+        std::fs::write(
+            &tamper_stack_path,
+            raw_json.replacen("\"required_stack_bytes\": 64", "\"required_stack_bytes\": 0", 1),
+        )
+        .unwrap();
+        assert_eq!(
+            load_and_verify_store(&tamper_stack_path).unwrap_err().code,
+            "E_STORE_TAMPERED"
+        );
+
+        let tamper_kind_path = tmp.path.join("tampered_kind.json");
+        std::fs::write(
+            &tamper_kind_path,
+            raw_json.replacen("\"dynamic_resp_max_off\"", "\"fixed_out_bytes\"", 1),
+        )
+        .unwrap();
+        assert_eq!(
+            load_and_verify_store(&tamper_kind_path).unwrap_err().code,
+            "E_STORE_TAMPERED"
+        );
+
+        // 5. Omitting either required field in JSON MUST fail deserialization (no #[serde(default)]).
+        let mut missing_stack_val = serde_json::to_value(&rec_fixed).unwrap();
+        missing_stack_val
+            .as_object_mut()
+            .unwrap()
+            .remove("required_stack_bytes");
+        assert!(
+            serde_json::from_value::<RefinementRecord>(missing_stack_val).is_err(),
+            "RefinementRecord missing required_stack_bytes MUST fail deserialization"
+        );
+
+        let mut missing_kind_val = serde_json::to_value(&rec_fixed).unwrap();
+        missing_kind_val
+            .as_object_mut()
+            .unwrap()
+            .remove("call_contract_kind");
+        assert!(
+            serde_json::from_value::<RefinementRecord>(missing_kind_val).is_err(),
+            "RefinementRecord missing call_contract_kind MUST fail deserialization"
+        );
     }
 }
