@@ -306,18 +306,43 @@ pub enum PccMemStmt {
     },
 }
 
-/// Exact provenance of an index expression used to access a buffer or slice (`R38-P1-3`).
+/// Exact governing trip-count bound of a `ForLoop` (`R39-P1-3`).
 ///
-/// Preserves parameter identity and distinguishes loop-count parameters (`%n`, max index `n`,
-/// requiring `n + 1` elements) from loop induction variables (`%iv < n`, max index `n - 1`,
-/// requiring `n` elements) and ordinary scalar `i64` parameters.
+/// Retained on every `LoopIv` and `MonotoneLoopAcc` access so literal-bound loops ALWAYS derive
+/// their frame extents from `Literal(k)` and NEVER substitute another loop's `concrete_bound`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PccMemLoopBound {
+    Literal(u64),
+    Param(usize),
+}
+
+/// Exact provenance of an index expression used to access a buffer or slice (`R38-P1-3`, `R39-P1-3`).
+///
+/// Preserves parameter identity, governing loop bound (`Literal(u64)` vs `Param(usize)`), and
+/// distinguishes loop-count parameters (`%n`, max index `n`, requiring `n + 1` elements) from loop
+/// induction variables (`%iv < bound`, max index `bound - 1`, requiring `bound` elements) and
+/// ordinary scalar `i64` parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PccMemAccessOrigin {
-    Const { elem_idx: u64 },
-    ScalarParam { param_id: usize, offset_elems: u64 },
-    LoopIv { offset_elems: u64 },
-    LoopBoundParam { param_id: usize, offset_elems: u64 },
-    MonotoneLoopAcc { offset_elems: u64 },
+    Const {
+        elem_idx: u64,
+    },
+    ScalarParam {
+        param_id: usize,
+        offset_elems: u64,
+    },
+    LoopIv {
+        bound: PccMemLoopBound,
+        offset_elems: u64,
+    },
+    LoopBoundParam {
+        param_id: usize,
+        offset_elems: u64,
+    },
+    MonotoneLoopAcc {
+        bound: PccMemLoopBound,
+        offset_elems: u64,
+    },
 }
 
 /// Exact per-access summary recorded for every `BufLoad*`, `BufStore*`, `SliceLoad*`, and
@@ -388,10 +413,19 @@ enum BoundedIdxKind {
         offset: u64,
         overflow: bool,
     },
-    /// Loop induction variable plus non-negative constant element offset.
-    LoopIvOffset { offset: u64, overflow: bool },
-    /// Candidate 0-initialized loop accumulator (`0 <= acc <= iv < bound`), verified monotone unit-step at loop close.
-    LoopAccCandidate { acc_id: usize },
+    /// Loop induction variable plus non-negative constant element offset, carrying its governing
+    /// loop bound (`R39-P1-3`).
+    LoopIvOffset {
+        bound: PccMemLoopBound,
+        offset: u64,
+        overflow: bool,
+    },
+    /// Candidate 0-initialized loop accumulator (`0 <= acc <= iv < bound`), verified monotone
+    /// unit-step at loop close, carrying its governing loop bound (`R39-P1-3`).
+    LoopAccCandidate {
+        acc_id: usize,
+        bound: PccMemLoopBound,
+    },
 }
 
 /// Recursively determines whether a parsed `PccMemStmt` AST contains any `ForLoop`
@@ -508,7 +542,11 @@ fn eval_bounded_binop(
         }),
         (
             PccMemBinOp::Add,
-            Some(BoundedIdxKind::LoopIvOffset { offset, overflow }),
+            Some(BoundedIdxKind::LoopIvOffset {
+                bound,
+                offset,
+                overflow,
+            }),
             Some(BoundedIdxKind::Const {
                 value: c,
                 wrapped: cw,
@@ -520,8 +558,13 @@ fn eval_bounded_binop(
                 value: c,
                 wrapped: cw,
             }),
-            Some(BoundedIdxKind::LoopIvOffset { offset, overflow }),
+            Some(BoundedIdxKind::LoopIvOffset {
+                bound,
+                offset,
+                overflow,
+            }),
         ) => Some(BoundedIdxKind::LoopIvOffset {
+            bound,
             offset: offset.wrapping_add(c),
             overflow: overflow || cw || offset.checked_add(c).is_none(),
         }),
@@ -732,7 +775,6 @@ struct PccMemSsaParser<'a> {
     params: Vec<PccMemParam>,
     buf_ids: BTreeMap<String, (usize, PccMemParamKind)>,
     has_loop: bool,
-    loop_bound_param: Option<usize>,
     loop_bound_params: BTreeSet<usize>,
     const_env: BTreeMap<usize, (u64, bool)>,
     bounded_idx: BTreeMap<usize, BoundedIdxKind>,
@@ -880,7 +922,7 @@ impl<'a> PccMemSsaParser<'a> {
                 ));
             }
         }
-        if let BoundedIdxKind::LoopAccCandidate { acc_id } = kind {
+        if let BoundedIdxKind::LoopAccCandidate { acc_id, bound: _ } = kind {
             self.used_loop_accs.insert(acc_id);
         }
         let mut recorded_access: Option<PccMemAccessSummary> = None;
@@ -920,7 +962,11 @@ impl<'a> PccMemSsaParser<'a> {
                         offset_elems: offset,
                     }
                 }
-                BoundedIdxKind::LoopIvOffset { offset, overflow } => {
+                BoundedIdxKind::LoopIvOffset {
+                    bound,
+                    offset,
+                    overflow,
+                } => {
                     p.has_dynamic_idx = true;
                     if overflow {
                         p.const_idx_overflow = true;
@@ -928,12 +974,16 @@ impl<'a> PccMemSsaParser<'a> {
                         p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(offset);
                     }
                     PccMemAccessOrigin::LoopIv {
+                        bound,
                         offset_elems: offset,
                     }
                 }
-                BoundedIdxKind::LoopAccCandidate { acc_id: _ } => {
+                BoundedIdxKind::LoopAccCandidate { acc_id: _, bound } => {
                     p.has_dynamic_idx = true;
-                    PccMemAccessOrigin::MonotoneLoopAcc { offset_elems: 0 }
+                    PccMemAccessOrigin::MonotoneLoopAcc {
+                        bound,
+                        offset_elems: 0,
+                    }
                 }
             };
             recorded_access = Some(PccMemAccessSummary {
@@ -981,7 +1031,7 @@ impl<'a> PccMemSsaParser<'a> {
                 ));
             }
         }
-        if let BoundedIdxKind::LoopAccCandidate { acc_id } = kind {
+        if let BoundedIdxKind::LoopAccCandidate { acc_id, bound: _ } = kind {
             self.used_loop_accs.insert(acc_id);
         }
         let elem_stride = if sb.is_u8 { 1 } else { 8 };
@@ -1035,23 +1085,29 @@ impl<'a> PccMemSsaParser<'a> {
                         }
                     }
                 }
-                BoundedIdxKind::LoopIvOffset { offset, overflow } => {
+                BoundedIdxKind::LoopIvOffset {
+                    bound,
+                    offset,
+                    overflow,
+                } => {
                     p.has_dynamic_idx = true;
                     let eff_base = u128::from(off_u64) + u128::from(offset);
                     if off_wrapped || overflow || eff_base > u128::from(u64::MAX) {
                         p.const_idx_overflow = true;
                         PccMemAccessOrigin::LoopIv {
+                            bound,
                             offset_elems: eff_base.min(u128::from(u64::MAX)) as u64,
                         }
                     } else {
                         let eff_u64 = eff_base as u64;
                         p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(eff_u64);
                         PccMemAccessOrigin::LoopIv {
+                            bound,
                             offset_elems: eff_u64,
                         }
                     }
                 }
-                BoundedIdxKind::LoopAccCandidate { acc_id: _ } => {
+                BoundedIdxKind::LoopAccCandidate { acc_id: _, bound } => {
                     p.has_dynamic_idx = true;
                     if off_wrapped {
                         p.const_idx_overflow = true;
@@ -1059,6 +1115,7 @@ impl<'a> PccMemSsaParser<'a> {
                         p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(off_u64);
                     }
                     PccMemAccessOrigin::MonotoneLoopAcc {
+                        bound,
                         offset_elems: off_u64,
                     }
                 }
@@ -1120,6 +1177,51 @@ impl<'a> PccMemSsaParser<'a> {
         Ok(binding)
     }
 
+    /// Resolves a `ForLoop` trip-count operand to its exact governing [`PccMemLoopBound`]
+    /// (`Literal(k)` for non-negative `Imm` or unwrapped non-negative constant-folded `Const(k)`,
+    /// or `Param(pid)` for a scalar `i64` parameter), failing closed with
+    /// `E_PCC_MEM_UNBOUNDED_INDEX_EXPR` on negative values, mathematical wrap, or unprovable
+    /// computed loop bounds (`R39-P1-3`).
+    fn resolve_loop_bound(&self, bound: &PccMemOperand) -> Result<PccMemLoopBound, PccElfError> {
+        match bound {
+            PccMemOperand::Imm(v) => {
+                if *v < 0 {
+                    return Err(PccElfError::new(
+                        "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                        format!("loop bound immediate `{v}` is negative"),
+                    ));
+                }
+                Ok(PccMemLoopBound::Literal(*v as u64))
+            }
+            PccMemOperand::Var(id) => {
+                if *id < self.params.len() && self.params[*id].kind == PccMemParamKind::I64 {
+                    return Ok(PccMemLoopBound::Param(*id));
+                }
+                if let Some(BoundedIdxKind::Const { value, wrapped }) = self.bounded_idx.get(id) {
+                    if *wrapped {
+                        return Err(PccElfError::new(
+                            "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                            "constant-folded loop bound wrapped mathematically beyond u64",
+                        ));
+                    }
+                    if (*value as i64) < 0 {
+                        return Err(PccElfError::new(
+                            "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                            format!(
+                                "constant-folded loop bound `0x{value:x}` is negative as signed i64"
+                            ),
+                        ));
+                    }
+                    return Ok(PccMemLoopBound::Literal(*value));
+                }
+                Err(PccElfError::new(
+                    "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                    "loop bound must be a non-negative literal/constant or a scalar `i64` parameter; unprovable computed loop bounds are rejected fail-closed",
+                ))
+            }
+        }
+    }
+
     fn parse_iterate_stmt(
         &mut self,
         env: &BTreeMap<String, usize>,
@@ -1129,11 +1231,9 @@ impl<'a> PccMemSsaParser<'a> {
         self.expect("iterate")?;
         let count_raw = self.parse_operand()?;
         let bound = Self::resolve_operand(&count_raw, env)?;
-        if let PccMemOperand::Var(pid) = bound {
-            if pid < self.params.len() && self.params[pid].kind == PccMemParamKind::I64 {
-                self.loop_bound_param = Some(pid);
-                self.loop_bound_params.insert(pid);
-            }
+        let loop_bound = self.resolve_loop_bound(&bound)?;
+        if let PccMemLoopBound::Param(pid) = loop_bound {
+            self.loop_bound_params.insert(pid);
         }
         self.expect("(")?;
         let iter_name = self.next()?;
@@ -1145,6 +1245,7 @@ impl<'a> PccMemSsaParser<'a> {
         self.record_bounded_val(
             iter_var,
             Some(BoundedIdxKind::LoopIvOffset {
+                bound: loop_bound,
                 offset: 0,
                 overflow: false,
             }),
@@ -1165,7 +1266,13 @@ impl<'a> PccMemSsaParser<'a> {
                     wrapped: false
                 })
             ) {
-                self.record_bounded_val(acc_id, Some(BoundedIdxKind::LoopAccCandidate { acc_id }));
+                self.record_bounded_val(
+                    acc_id,
+                    Some(BoundedIdxKind::LoopAccCandidate {
+                        acc_id,
+                        bound: loop_bound,
+                    }),
+                );
                 acc_candidate = Some(acc_id);
             }
             body_env.insert(acc_name, acc_id);
@@ -1245,17 +1352,16 @@ impl<'a> PccMemSsaParser<'a> {
         self.expect("..")?;
         let bound_raw = self.parse_operand()?;
         let bound = Self::resolve_operand(&bound_raw, env)?;
-        if let PccMemOperand::Var(pid) = bound {
-            if pid < self.params.len() && self.params[pid].kind == PccMemParamKind::I64 {
-                self.loop_bound_param = Some(pid);
-                self.loop_bound_params.insert(pid);
-            }
+        let loop_bound = self.resolve_loop_bound(&bound)?;
+        if let PccMemLoopBound::Param(pid) = loop_bound {
+            self.loop_bound_params.insert(pid);
         }
         let mut body_env = env.clone();
         body_env.insert(iter_name, iter_var);
         self.record_bounded_val(
             iter_var,
             Some(BoundedIdxKind::LoopIvOffset {
+                bound: loop_bound,
                 offset: 0,
                 overflow: false,
             }),
@@ -1712,7 +1818,6 @@ impl<'a> PccMemSsaParser<'a> {
         self.params.clear();
         self.buf_ids.clear();
         self.has_loop = false;
-        self.loop_bound_param = None;
         self.loop_bound_params.clear();
         self.const_env.clear();
         self.bounded_idx.clear();
@@ -1817,13 +1922,22 @@ impl<'a> PccMemSsaParser<'a> {
                 acc
             })
             .collect();
+        // R39-P1-3: Only expose a unique quantified `loop_bound_param` when ALL parameter-bound
+        // loops share a single scalar `i64` parameter; functions with two distinct parameter loop
+        // bounds leave `loop_bound_param == None` so downstream extent derivation and loop
+        // validation fail closed instead of substituting one parameter's bound for another.
+        let unique_loop_bound_param = if self.loop_bound_params.len() == 1 {
+            self.loop_bound_params.iter().next().copied()
+        } else {
+            None
+        };
         Ok(PccMemFunction {
             name,
             params: self.params.clone(),
             stmts,
             ret,
             has_loop: self.has_loop,
-            loop_bound_param: self.loop_bound_param,
+            loop_bound_param: unique_loop_bound_param,
             accesses,
         })
     }
@@ -1866,7 +1980,6 @@ pub fn parse_pcc_mem_ssa_function(
         params: Vec::new(),
         buf_ids: BTreeMap::new(),
         has_loop: false,
-        loop_bound_param: None,
         loop_bound_params: BTreeSet::new(),
         const_env: BTreeMap::new(),
         bounded_idx: BTreeMap::new(),
@@ -2303,7 +2416,10 @@ fn loop_vs_bound(buf %b, buf.u8 %u, %p: i64, %n: i64) -> i64 {
                     buf_param_id: 0,
                     is_write: false,
                     elem_stride: 8,
-                    origin: PccMemAccessOrigin::LoopIv { offset_elems: 0 },
+                    origin: PccMemAccessOrigin::LoopIv {
+                        bound: PccMemLoopBound::Param(3),
+                        offset_elems: 0,
+                    },
                 },
                 PccMemAccessSummary {
                     buf_param_id: 0,
@@ -2318,7 +2434,10 @@ fn loop_vs_bound(buf %b, buf.u8 %u, %p: i64, %n: i64) -> i64 {
                     buf_param_id: 1,
                     is_write: true,
                     elem_stride: 1,
-                    origin: PccMemAccessOrigin::MonotoneLoopAcc { offset_elems: 4 },
+                    origin: PccMemAccessOrigin::MonotoneLoopAcc {
+                        bound: PccMemLoopBound::Param(3),
+                        offset_elems: 4,
+                    },
                 },
                 PccMemAccessSummary {
                     buf_param_id: 0,
@@ -2344,6 +2463,127 @@ fn slice_ov(buf %b, %p: i64, %len: i64) -> i64 {
         let f4 = parse_pcc_mem_ssa_function(src_ov, "slice_ov").expect("parse slice_ov");
         assert!(f4.params[0].const_idx_overflow);
         assert_eq!(f4.accesses.len(), 1);
+    }
+
+    #[test]
+    fn r40_p1_3_retains_governing_loop_bound_and_rejects_unprovable_or_negative_loop_bounds() {
+        // 1. Mixed parameter-bound loop and literal-bound loop preserve distinct `PccMemLoopBound`s
+        //    on their `LoopIv` and `MonotoneLoopAcc` accesses.
+        let mixed_src = r#"
+fn mixed_loops(buf.u8 %buf_dyn, buf.u8 %buf_lit, %n: i64) -> i64 {
+  %s1 = iterate %n (%i, %a1 = 0) {
+    %v1 = buf.load.u8 %buf_dyn, %i
+    %n1 = i64.add %a1, %v1
+    yield %n1
+  }
+  %c2 = i64.add 1, 1
+  %s2 = iterate %c2 (%j, %acc = 0) {
+    %j3 = i64.add %j, 3
+    %v2 = buf.load.u8 %buf_lit, %j3
+    buf.store.u8 %buf_lit, %acc, %v2
+    %next = i64.add %acc, 1
+    yield %next
+  }
+  %out = i64.add %s1, %s2
+  ret %out
+}
+"#;
+        let parsed = parse_pcc_mem_ssa_function(mixed_src, "mixed_loops").expect("parse mixed");
+        assert_eq!(parsed.loop_bound_param, Some(2));
+        assert_eq!(
+            parsed.accesses,
+            vec![
+                PccMemAccessSummary {
+                    buf_param_id: 0,
+                    is_write: false,
+                    elem_stride: 1,
+                    origin: PccMemAccessOrigin::LoopIv {
+                        bound: PccMemLoopBound::Param(2),
+                        offset_elems: 0,
+                    },
+                },
+                PccMemAccessSummary {
+                    buf_param_id: 1,
+                    is_write: false,
+                    elem_stride: 1,
+                    origin: PccMemAccessOrigin::LoopIv {
+                        bound: PccMemLoopBound::Literal(2),
+                        offset_elems: 3,
+                    },
+                },
+                PccMemAccessSummary {
+                    buf_param_id: 1,
+                    is_write: true,
+                    elem_stride: 1,
+                    origin: PccMemAccessOrigin::MonotoneLoopAcc {
+                        bound: PccMemLoopBound::Literal(2),
+                        offset_elems: 0,
+                    },
+                },
+            ]
+        );
+
+        // 2. Two distinct parameter loop bounds clear `loop_bound_param` to `None` while retaining
+        //    each loop's exact `Param(pid)` on its recorded accesses.
+        let two_params_src = r#"
+fn two_params(buf.u8 %a, buf.u8 %b, %n: i64, %m: i64) -> i64 {
+  for %i = 0 .. %n {
+    %v1 = buf.load.u8 %a, %i
+  }
+  for %j = 0 .. %m {
+    %v2 = buf.load.u8 %b, %j
+  }
+  ret 0
+}
+"#;
+        let two_fn = parse_pcc_mem_ssa_function(two_params_src, "two_params").expect("parse two");
+        assert_eq!(two_fn.loop_bound_param, None);
+        assert_eq!(
+            two_fn.accesses[0].origin,
+            PccMemAccessOrigin::LoopIv {
+                bound: PccMemLoopBound::Param(2),
+                offset_elems: 0,
+            }
+        );
+        assert_eq!(
+            two_fn.accesses[1].origin,
+            PccMemAccessOrigin::LoopIv {
+                bound: PccMemLoopBound::Param(3),
+                offset_elems: 0,
+            }
+        );
+
+        // 3. Negative immediate, negative constant-folded, mathematically wrapped constant-folded,
+        //    and unprovable computed loop bounds MUST fail closed with `E_PCC_MEM_UNBOUNDED_INDEX_EXPR`.
+        for (label, bad_src) in [
+            (
+                "negative imm for-loop bound",
+                "fn f(buf.u8 %b) -> i64 {\n  for %i = 0 .. -1 {\n    %v = buf.load.u8 %b, %i\n  }\n  ret 0\n}\n",
+            ),
+            (
+                "high-bit negative hex iterate bound",
+                "fn f(buf.u8 %b) -> i64 {\n  %s = iterate 0x8000000000000000 (%i, %a = 0) {\n    %v = buf.load.u8 %b, %i\n    yield %v\n  }\n  ret %s\n}\n",
+            ),
+            (
+                "negative constant-folded bound",
+                "fn f(buf.u8 %b) -> i64 {\n  %k = i64.shl 1, 63\n  for %i = 0 .. %k {\n    %v = buf.load.u8 %b, %i\n  }\n  ret 0\n}\n",
+            ),
+            (
+                "wrapped constant-folded bound",
+                "fn f(buf.u8 %b) -> i64 {\n  %k = i64.add 0xffffffffffffffff, 2\n  for %i = 0 .. %k {\n    %v = buf.load.u8 %b, %i\n  }\n  ret 0\n}\n",
+            ),
+            (
+                "computed param+1 loop bound",
+                "fn f(buf.u8 %b, %n: i64) -> i64 {\n  %k = i64.add %n, 1\n  %s = iterate %k (%i, %a = 0) {\n    %v = buf.load.u8 %b, %i\n    %nxt = i64.add %a, %v\n    yield %nxt\n  }\n  ret %s\n}\n",
+            ),
+        ] {
+            let err = parse_pcc_mem_ssa_function(bad_src, "f")
+                .expect_err(&format!("{label} MUST fail closed"));
+            assert_eq!(
+                err.code, "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                "wrong error code for {label}: {err}"
+            );
+        }
     }
 }
 

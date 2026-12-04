@@ -471,7 +471,7 @@ pub struct VerifyMemPccArgs {
 
 pub use noble_ssa::pcc_ssa::{
     parse_pcc_mem_ssa_function, PccMemAccessOrigin, PccMemAccessSummary, PccMemBinOp,
-    PccMemFunction, PccMemOperand, PccMemParam, PccMemParamKind, PccMemStmt,
+    PccMemFunction, PccMemLoopBound, PccMemOperand, PccMemParam, PccMemParamKind, PccMemStmt,
 };
 
 // ============================================================================
@@ -1457,43 +1457,72 @@ pub fn derive_checked_param_byte_len_u64(
                 )?;
                 max_concrete_bytes = Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
             }
-            PccMemAccessOrigin::LoopIv { offset_elems } => {
-                if let Some(n) = concrete_bound {
-                    let bytes = if n == 0 {
+            PccMemAccessOrigin::LoopIv {
+                bound,
+                offset_elems,
+            } => match bound {
+                PccMemLoopBound::Literal(k) => {
+                    // R39-P1-3: Literal-bound loops ALWAYS derive their frame extent from `k`,
+                    // completely independent of any clause's `concrete_bound`.
+                    let bytes = if *k == 0 {
                         0u64
                     } else {
                         check_elems_to_u64(
-                            u128::from(n) + u128::from(*offset_elems),
-                            "loop-iv dynamic extent",
+                            u128::from(*k) + u128::from(*offset_elems),
+                            "literal loop-iv extent",
                         )?
                     };
                     max_concrete_bytes =
                         Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
-                } else if ssa_fn.loop_bound_param.is_some() {
-                    if *offset_elems > 0 {
+                }
+                PccMemLoopBound::Param(pid) => {
+                    if ssa_fn.loop_bound_param != Some(*pid) {
                         return Err(PccElfError::new(
-                            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                            "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
                             format!(
-                                "function `{}` symbolic loop buffer param `{name}` has non-zero loop-iv offset ({offset_elems})",
-                                ssa_fn.name
+                                "function `{}` loop-iv buffer param `{name}` references loop bound param id {pid} != quantified loop_bound_param {:?}",
+                                ssa_fn.name, ssa_fn.loop_bound_param
                             ),
                         ));
                     }
-                    needs_symbolic_loop_extent = true;
-                } else {
+                    if let Some(n) = concrete_bound {
+                        let bytes = if n == 0 {
+                            0u64
+                        } else {
+                            check_elems_to_u64(
+                                u128::from(n) + u128::from(*offset_elems),
+                                "loop-iv dynamic extent",
+                            )?
+                        };
+                        max_concrete_bytes =
+                            Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
+                    } else {
+                        if *offset_elems > 0 {
+                            return Err(PccElfError::new(
+                                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                                format!(
+                                    "function `{}` symbolic loop buffer param `{name}` has non-zero loop-iv offset ({offset_elems})",
+                                    ssa_fn.name
+                                ),
+                            ));
+                        }
+                        needs_symbolic_loop_extent = true;
+                    }
+                }
+            },
+            PccMemAccessOrigin::LoopBoundParam {
+                param_id,
+                offset_elems,
+            } => {
+                if ssa_fn.loop_bound_param != Some(*param_id) {
                     return Err(PccElfError::new(
-                        "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                        "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
                         format!(
-                            "function `{}` loop-iv buffer param `{name}` requires concrete_bound or loop_bound_param",
-                            ssa_fn.name
+                            "function `{}` buffer param `{name}` indexed by loop-bound param id {param_id} != quantified loop_bound_param {:?}",
+                            ssa_fn.name, ssa_fn.loop_bound_param
                         ),
                     ));
                 }
-            }
-            PccMemAccessOrigin::LoopBoundParam {
-                param_id: _,
-                offset_elems,
-            } => {
                 if let Some(n) = concrete_bound {
                     let bytes = check_elems_to_u64(
                         u128::from(n) + 1u128 + u128::from(*offset_elems),
@@ -1511,35 +1540,51 @@ pub fn derive_checked_param_byte_len_u64(
                     ));
                 }
             }
-            PccMemAccessOrigin::MonotoneLoopAcc { offset_elems } => {
-                if let Some(n) = concrete_bound {
+            PccMemAccessOrigin::MonotoneLoopAcc {
+                bound,
+                offset_elems,
+            } => match bound {
+                PccMemLoopBound::Literal(k) => {
+                    // R39-P1-3: Literal-bound monotone accumulators ALWAYS derive their extent
+                    // from `(k + 1 + offset_elems) * stride`, independent of `concrete_bound`.
                     let bytes = check_elems_to_u64(
-                        u128::from(n) + 1u128 + u128::from(*offset_elems),
-                        "monotone-loop-acc extent",
+                        u128::from(*k) + 1u128 + u128::from(*offset_elems),
+                        "literal monotone-loop-acc extent",
                     )?;
                     max_concrete_bytes =
                         Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
-                } else if ssa_fn.loop_bound_param.is_some() {
-                    if *offset_elems > 0 {
+                }
+                PccMemLoopBound::Param(pid) => {
+                    if ssa_fn.loop_bound_param != Some(*pid) {
                         return Err(PccElfError::new(
-                            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                            "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
                             format!(
-                                "function `{}` symbolic loop buffer param `{name}` has non-zero monotone-acc offset ({offset_elems})",
-                                ssa_fn.name
+                                "function `{}` monotone-acc buffer param `{name}` references loop bound param id {pid} != quantified loop_bound_param {:?}",
+                                ssa_fn.name, ssa_fn.loop_bound_param
                             ),
                         ));
                     }
-                    needs_symbolic_loop_extent = true;
-                } else {
-                    return Err(PccElfError::new(
-                        "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
-                        format!(
-                            "function `{}` monotone-acc buffer param `{name}` requires concrete_bound or loop_bound_param",
-                            ssa_fn.name
-                        ),
-                    ));
+                    if let Some(n) = concrete_bound {
+                        let bytes = check_elems_to_u64(
+                            u128::from(n) + 1u128 + u128::from(*offset_elems),
+                            "monotone-loop-acc extent",
+                        )?;
+                        max_concrete_bytes =
+                            Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
+                    } else {
+                        if *offset_elems > 0 {
+                            return Err(PccElfError::new(
+                                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                                format!(
+                                    "function `{}` symbolic loop buffer param `{name}` has non-zero monotone-acc offset ({offset_elems})",
+                                    ssa_fn.name
+                                ),
+                            ));
+                        }
+                        needs_symbolic_loop_extent = true;
+                    }
                 }
-            }
+            },
         }
     }
 
@@ -1867,36 +1912,139 @@ fn scan_static_stack_bound_bytes(
             }
             0x8D | 0x89 | 0x8B | 0x88 | 0x8A | 0x63 | 0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39
             | 0x03 | 0x0B | 0x23 | 0x2B | 0x33 | 0x3B | 0x00 | 0x08 | 0x20 | 0x28 | 0x30
-            | 0x38 | 0x02 | 0x0A | 0x22 | 0x2A | 0x32 | 0x3A | 0x84 | 0x85 | 0xFE | 0xFF
-            | 0xD1 | 0xD3 => {
+            | 0x38 | 0x02 | 0x0A | 0x22 | 0x2A | 0x32 | 0x3A | 0x84 | 0x85 => {
                 let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
                     return fail_or_stop(stack_bytes, pos, "truncated ModRM operand");
                 };
                 pos = cur + mlen;
             }
-            0xC6 | 0x6B | 0x80 | 0xC1 => {
+            // R39-P2-1: Grouped ModRM `/reg` extensions MUST match `X86_64MemSem.lean::decodeOne`
+            // exactly (`0xFE`: `/0` inc8, `/1` dec8; `0xFF`: `!has66`, `/0` inc, `/1` dec —
+            // rejecting `/2` call, `/6` push r/m64, etc. fail-closed!).
+            0xFE | 0xFF => {
+                if op == 0xFF && has66 {
+                    return fail_or_stop(stack_bytes, pos, "0x66 prefix forbidden on 0xFF");
+                }
                 let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated ModRM+imm8 operand");
+                    return fail_or_stop(stack_bytes, pos, "truncated 0xFE/0xFF ModRM operand");
+                };
+                let ext = (text_bytes[cur] >> 3) & 7;
+                if !matches!(ext, 0 | 1) {
+                    return fail_or_stop(
+                        stack_bytes,
+                        pos,
+                        &format!("unsupported ModRM /{ext} extension on 0x{op:02x} (only /0, /1 supported)"),
+                    );
+                }
+                pos = cur + mlen;
+            }
+            // R39-P2-1: `0xD1` / `0xD3` shifts match `X86_64MemSem.lean::shiftOpOfExt`
+            // (`/0` rol, `/1` ror, `/4` shl, `/5` shr, `/7` sar) on register operands (`mod == 3`).
+            0xD1 | 0xD3 => {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
+                    return fail_or_stop(stack_bytes, pos, "truncated 0xD1/0xD3 ModRM operand");
+                };
+                let m = text_bytes[cur];
+                let ext = (m >> 3) & 7;
+                if (m >> 6) != 3 || !matches!(ext, 0 | 1 | 4 | 5 | 7) {
+                    return fail_or_stop(
+                        stack_bytes,
+                        pos,
+                        &format!("unsupported 0x{op:02x} shift encoding (mod={}, /{ext})", m >> 6),
+                    );
+                }
+                pos = cur + mlen;
+            }
+            0x6B => {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
+                    return fail_or_stop(stack_bytes, pos, "truncated 0x6B ModRM+imm8 operand");
                 };
                 if cur + mlen + 1 > text_bytes.len() {
-                    return fail_or_stop(stack_bytes, pos, "truncated imm8 operand");
+                    return fail_or_stop(stack_bytes, pos, "truncated 0x6B imm8 operand");
                 }
                 pos = cur + mlen + 1;
             }
+            // R39-P2-1: `0xC6` supports ONLY `/0` (`mov r/m8, imm8`).
+            0xC6 => {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
+                    return fail_or_stop(stack_bytes, pos, "truncated 0xC6 ModRM+imm8 operand");
+                };
+                let ext = (text_bytes[cur] >> 3) & 7;
+                if ext != 0 {
+                    return fail_or_stop(
+                        stack_bytes,
+                        pos,
+                        &format!("unsupported ModRM /{ext} extension on 0xC6 (only /0 supported)"),
+                    );
+                }
+                if cur + mlen + 1 > text_bytes.len() {
+                    return fail_or_stop(stack_bytes, pos, "truncated 0xC6 imm8 operand");
+                }
+                pos = cur + mlen + 1;
+            }
+            // R39-P2-1: `0x80` supports ONLY `X86_64MemSem.lean::aluOpOfExt` (`/0, /1, /4, /5, /6, /7`).
+            0x80 => {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
+                    return fail_or_stop(stack_bytes, pos, "truncated 0x80 ModRM+imm8 operand");
+                };
+                let ext = (text_bytes[cur] >> 3) & 7;
+                if !matches!(ext, 0 | 1 | 4 | 5 | 6 | 7) {
+                    return fail_or_stop(
+                        stack_bytes,
+                        pos,
+                        &format!("unsupported ModRM /{ext} extension on 0x80 (only /0,/1,/4,/5,/6,/7 supported)"),
+                    );
+                }
+                if cur + mlen + 1 > text_bytes.len() {
+                    return fail_or_stop(stack_bytes, pos, "truncated 0x80 imm8 operand");
+                }
+                pos = cur + mlen + 1;
+            }
+            // R39-P2-1: `0xC1` shift-by-imm8 matches `X86_64MemSem.lean::shiftOpOfExt` (`/0,/1,/4,/5,/7`)
+            // on register operands (`mod == 3`).
+            0xC1 => {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
+                    return fail_or_stop(stack_bytes, pos, "truncated 0xC1 ModRM+imm8 operand");
+                };
+                let m = text_bytes[cur];
+                let ext = (m >> 3) & 7;
+                if (m >> 6) != 3 || !matches!(ext, 0 | 1 | 4 | 5 | 7) {
+                    return fail_or_stop(
+                        stack_bytes,
+                        pos,
+                        &format!("unsupported 0xC1 shift encoding (mod={}, /{ext})", m >> 6),
+                    );
+                }
+                if cur + mlen + 1 > text_bytes.len() {
+                    return fail_or_stop(stack_bytes, pos, "truncated 0xC1 imm8 operand");
+                }
+                pos = cur + mlen + 1;
+            }
+            // R39-P2-1: `0x83` supports `!has66` and ONLY `aluOpOfExt` (`/0, /1, /4, /5, /6, /7`).
             0x83 => {
+                if has66 {
+                    return fail_or_stop(stack_bytes, pos, "0x66 prefix forbidden on 0x83");
+                }
                 let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
                     return fail_or_stop(stack_bytes, pos, "truncated 0x83 ModRM operand");
                 };
+                let m = text_bytes[cur];
+                let ext = (m >> 3) & 7;
+                if !matches!(ext, 0 | 1 | 4 | 5 | 6 | 7) {
+                    return fail_or_stop(
+                        stack_bytes,
+                        pos,
+                        &format!("unsupported ModRM /{ext} extension on 0x83 (only /0,/1,/4,/5,/6,/7 supported)"),
+                    );
+                }
                 if cur + mlen + 1 > text_bytes.len() {
                     return fail_or_stop(stack_bytes, pos, "truncated 0x83 imm8 operand");
                 }
-                let m = text_bytes[cur];
                 let imm_i8 = text_bytes[cur + mlen] as i8;
-                if !has66
-                    && rex_w
+                if rex_w
                     && !rex_b
                     && (m >> 6) == 3
-                    && ((m >> 3) & 7) == 5
+                    && ext == 5
                     && (m & 7) == 4
                     && imm_i8 > 0
                 {
@@ -1904,14 +2052,26 @@ fn scan_static_stack_bound_bytes(
                 }
                 pos = cur + mlen + 1;
             }
+            // R39-P2-1: `0x81` supports `!has66` and ONLY `aluOpOfExt` (`/0, /1, /4, /5, /6, /7`).
             0x81 => {
+                if has66 {
+                    return fail_or_stop(stack_bytes, pos, "0x66 prefix forbidden on 0x81");
+                }
                 let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
                     return fail_or_stop(stack_bytes, pos, "truncated 0x81 ModRM operand");
                 };
+                let m = text_bytes[cur];
+                let ext = (m >> 3) & 7;
+                if !matches!(ext, 0 | 1 | 4 | 5 | 6 | 7) {
+                    return fail_or_stop(
+                        stack_bytes,
+                        pos,
+                        &format!("unsupported ModRM /{ext} extension on 0x81 (only /0,/1,/4,/5,/6,/7 supported)"),
+                    );
+                }
                 if cur + mlen + 4 > text_bytes.len() {
                     return fail_or_stop(stack_bytes, pos, "truncated 0x81 imm32 operand");
                 }
-                let m = text_bytes[cur];
                 let imm_bytes: [u8; 4] = [
                     text_bytes[cur + mlen],
                     text_bytes[cur + mlen + 1],
@@ -1919,11 +2079,10 @@ fn scan_static_stack_bound_bytes(
                     text_bytes[cur + mlen + 3],
                 ];
                 let imm_i32 = i32::from_le_bytes(imm_bytes);
-                if !has66
-                    && rex_w
+                if rex_w
                     && !rex_b
                     && (m >> 6) == 3
-                    && ((m >> 3) & 7) == 5
+                    && ext == 5
                     && (m & 7) == 4
                     && imm_i32 > 0
                 {
@@ -1931,11 +2090,27 @@ fn scan_static_stack_bound_bytes(
                 }
                 pos = cur + mlen + 4;
             }
+            // R39-P2-1: `0xC7` supports ONLY `/0` (and forbids `has66 && !rex_w` on register dst).
             0xC7 => {
                 let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
                     return fail_or_stop(stack_bytes, pos, "truncated 0xC7 ModRM operand");
                 };
                 let m = text_bytes[cur];
+                let ext = (m >> 3) & 7;
+                if ext != 0 {
+                    return fail_or_stop(
+                        stack_bytes,
+                        pos,
+                        &format!("unsupported ModRM /{ext} extension on 0xC7 (only /0 supported)"),
+                    );
+                }
+                if has66 && !rex_w && (m >> 6) == 3 {
+                    return fail_or_stop(
+                        stack_bytes,
+                        pos,
+                        "0x66 without REX.W forbidden on register-dest 0xC7",
+                    );
+                }
                 let imm_len = if has66 && !rex_w && (m >> 6) != 3 {
                     2
                 } else {
@@ -1955,22 +2130,41 @@ fn scan_static_stack_bound_bytes(
                 }
                 pos = cur + mlen + 4;
             }
+            // R39-P2-1: `0xF6` supports ONLY `/0` (test8), `/2` (not8), `/3` (neg8).
             0xF6 => {
                 let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
                     return fail_or_stop(stack_bytes, pos, "truncated 0xF6 ModRM operand");
                 };
                 let ext = (text_bytes[cur] >> 3) & 7;
+                if !matches!(ext, 0 | 2 | 3) {
+                    return fail_or_stop(
+                        stack_bytes,
+                        pos,
+                        &format!("unsupported ModRM /{ext} extension on 0xF6 (only /0,/2,/3 supported)"),
+                    );
+                }
                 let imm_len = if ext == 0 { 1 } else { 0 };
                 if cur + mlen + imm_len > text_bytes.len() {
                     return fail_or_stop(stack_bytes, pos, "truncated 0xF6 immediate operand");
                 }
                 pos = cur + mlen + imm_len;
             }
+            // R39-P2-1: `0xF7` supports `!has66` and ONLY `/0` (test), `/2` (not), `/3` (neg).
             0xF7 => {
+                if has66 {
+                    return fail_or_stop(stack_bytes, pos, "0x66 prefix forbidden on 0xF7");
+                }
                 let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
                     return fail_or_stop(stack_bytes, pos, "truncated 0xF7 ModRM operand");
                 };
                 let ext = (text_bytes[cur] >> 3) & 7;
+                if !matches!(ext, 0 | 2 | 3) {
+                    return fail_or_stop(
+                        stack_bytes,
+                        pos,
+                        &format!("unsupported ModRM /{ext} extension on 0xF7 (only /0,/2,/3 supported)"),
+                    );
+                }
                 let imm_len = if ext == 0 { 4 } else { 0 };
                 if cur + mlen + imm_len > text_bytes.len() {
                     return fail_or_stop(stack_bytes, pos, "truncated 0xF7 immediate operand");
@@ -3199,23 +3393,103 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
                 let entry = per_buf_static_elems.entry(*buf_param_id).or_insert(0);
                 *entry = (*entry).max(elems);
             }
-            PccMemAccessOrigin::LoopIv { offset_elems }
-            | PccMemAccessOrigin::MonotoneLoopAcc { offset_elems } => {
-                let bytes = (u128::from(*offset_elems) + 1u128) * stride;
-                if bytes > u128::from(u64::MAX) {
-                    return Err(PccElfError::new(
-                        "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
-                        format!(
-                            "function `{}` buffer param `{}` dynamic loop offset ({offset_elems} elems * stride {stride}) overflows u64",
-                            ssa_fn.name, param.name
-                        ),
-                    ));
+            PccMemAccessOrigin::LoopIv {
+                bound,
+                offset_elems,
+            } => match bound {
+                PccMemLoopBound::Literal(k) => {
+                    if *k > 0 {
+                        let elems = u128::from(*k) + u128::from(*offset_elems);
+                        let bytes = elems * stride;
+                        if bytes > u128::from(u64::MAX) {
+                            return Err(PccElfError::new(
+                                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                                format!(
+                                    "function `{}` buffer param `{}` literal loop-iv extent ({elems} elems * stride {stride} = {bytes} bytes) overflows u64",
+                                    ssa_fn.name, param.name
+                                ),
+                            ));
+                        }
+                        let entry = per_buf_static_elems.entry(*buf_param_id).or_insert(0);
+                        *entry = (*entry).max(elems);
+                    }
                 }
-            }
+                PccMemLoopBound::Param(pid) => {
+                    if *pid != bp {
+                        return Err(PccElfError::new(
+                            "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                            format!(
+                                "function `{}` buffer param `{}` loop-iv references param id {pid} != quantified loop_bound_param {bp}",
+                                ssa_fn.name, param.name
+                            ),
+                        ));
+                    }
+                    let bytes = (u128::from(*offset_elems) + 1u128) * stride;
+                    if bytes > u128::from(u64::MAX) {
+                        return Err(PccElfError::new(
+                            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                            format!(
+                                "function `{}` buffer param `{}` dynamic loop offset ({offset_elems} elems * stride {stride}) overflows u64",
+                                ssa_fn.name, param.name
+                            ),
+                        ));
+                    }
+                }
+            },
+            PccMemAccessOrigin::MonotoneLoopAcc {
+                bound,
+                offset_elems,
+            } => match bound {
+                PccMemLoopBound::Literal(k) => {
+                    let elems = u128::from(*k) + 1u128 + u128::from(*offset_elems);
+                    let bytes = elems * stride;
+                    if bytes > u128::from(u64::MAX) {
+                        return Err(PccElfError::new(
+                            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                            format!(
+                                "function `{}` buffer param `{}` literal monotone-acc extent ({elems} elems * stride {stride} = {bytes} bytes) overflows u64",
+                                ssa_fn.name, param.name
+                            ),
+                        ));
+                    }
+                    let entry = per_buf_static_elems.entry(*buf_param_id).or_insert(0);
+                    *entry = (*entry).max(elems);
+                }
+                PccMemLoopBound::Param(pid) => {
+                    if *pid != bp {
+                        return Err(PccElfError::new(
+                            "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                            format!(
+                                "function `{}` buffer param `{}` monotone-acc references param id {pid} != quantified loop_bound_param {bp}",
+                                ssa_fn.name, param.name
+                            ),
+                        ));
+                    }
+                    let bytes = (u128::from(*offset_elems) + 1u128) * stride;
+                    if bytes > u128::from(u64::MAX) {
+                        return Err(PccElfError::new(
+                            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                            format!(
+                                "function `{}` buffer param `{}` dynamic loop offset ({offset_elems} elems * stride {stride}) overflows u64",
+                                ssa_fn.name, param.name
+                            ),
+                        ));
+                    }
+                }
+            },
             PccMemAccessOrigin::LoopBoundParam {
                 param_id,
                 offset_elems,
             } => {
+                if *param_id != bp {
+                    return Err(PccElfError::new(
+                        "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                        format!(
+                            "function `{}` buffer param `{}` indexes by loop_bound_param id {param_id} != quantified loop_bound_param {bp}",
+                            ssa_fn.name, param.name
+                        ),
+                    ));
+                }
                 return Err(PccElfError::new(
                     "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
                     format!(
@@ -3685,6 +3959,17 @@ pub(crate) fn recompute_mem_stmt_blake3(
                     "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
                     format!(
                         "unbounded proof mode {proof_mode:?} for `{}` must have empty bounded_lengths (got {bounded_lengths:?})",
+                        ssa_fn.name
+                    ),
+                ));
+            }
+            // R39-P2-6: Live unbounded verification always emits `max_unroll == 0`; reject any
+            // non-zero `max_unroll` on offline unbounded receipts across all 4 unbounded modes!
+            if max_unroll != 0 {
+                return Err(PccElfError::new(
+                    "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                    format!(
+                        "unbounded proof mode {proof_mode:?} for `{}` must have max_unroll == 0 (got {max_unroll})",
                         ssa_fn.name
                     ),
                 ));
@@ -5061,18 +5346,17 @@ fn collect_mem_loop_bounds(stmts: &[PccMemStmt], out: &mut Vec<PccMemOperand>) {
 }
 
 /// Computes the effective bounded lengths for `ProofMode::Bounded`:
-/// defaults empty lengths on looping functions to `[0, 1, 2, 4]`, and returns empty for
-/// loop-free functions.
+/// defaults empty lengths on looping functions to `[0, 1, 2, 4]`, and preserves non-empty
+/// requested lengths verbatim without silently stripping them on loop-free functions (`R39-P2-2`)
+/// so callers and `ValidatedBoundedMemScope::new` ALWAYS reject invalid lengths fail-closed.
 pub fn compute_effective_bounded_lengths(
     ssa_fn: &PccMemFunction,
     requested_lengths: &[u64],
 ) -> Vec<u64> {
     if ssa_fn.has_loop && requested_lengths.is_empty() {
         vec![0, 1, 2, 4]
-    } else if ssa_fn.has_loop {
-        requested_lengths.to_vec()
     } else {
-        Vec::new()
+        requested_lengths.to_vec()
     }
 }
 
@@ -5215,7 +5499,18 @@ pub fn validate_bounded_mem_loops(
 
 pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, PccElfError> {
     validate_carrier_fn_name(&args.fn_name)?;
-    if args.proof_mode == ProofMode::Bounded {
+    // R39-P2-2: Reject non-empty `bounded_lengths` in ANY unbounded mode BEFORE normalization!
+    if args.proof_mode.is_unbounded() {
+        if !args.bounded_lengths.is_empty() {
+            return Err(PccElfError::new(
+                "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                format!(
+                    "unbounded proof mode {:?} for `{}` must have empty bounded_lengths (got {:?})",
+                    args.proof_mode, args.fn_name, args.bounded_lengths
+                ),
+            ));
+        }
+    } else {
         validate_mem_bounded_lengths(&args.bounded_lengths, false)?;
         if args.max_unroll > MAX_MEM_UNROLL
             || args
@@ -5271,6 +5566,17 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
         stmt_blake3,
     ) = match args.proof_mode {
         ProofMode::Bounded => {
+            // R39-P2-2: Validate original caller `bounded_lengths` BEFORE any normalization so a
+            // loop-free function with non-empty `bounded_lengths` NEVER silently normalizes to `[]`!
+            if !ssa_fn.has_loop && !args.bounded_lengths.is_empty() {
+                return Err(PccElfError::new(
+                    "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                    format!(
+                        "loop-free function `{}` must have empty bounded_lengths (got {:?})",
+                        ssa_fn.name, args.bounded_lengths
+                    ),
+                ));
+            }
             let eff_bounds = compute_effective_bounded_lengths(&ssa_fn, &args.bounded_lengths);
             let validated_scope = ValidatedBoundedMemScope::new(&ssa_fn, &eff_bounds, args.max_unroll)?;
             let scope = if ssa_fn.has_loop {
@@ -5834,19 +6140,69 @@ pub fn run_verify_mem_pcc(
         )
     })?;
 
-    // R38-P2-3: Unbounded modes must NEVER accept non-empty `bounded_lengths` (from CLI or note).
-    if effective_mode.is_unbounded() {
-        let noncanonical = args
-            .bounded_lengths
-            .as_deref()
-            .filter(|v| !v.is_empty())
-            .or_else(|| (!note.bounded_lengths.is_empty()).then_some(note.bounded_lengths.as_slice()));
-        if let Some(bad) = noncanonical {
+    // R38-P2-3 + R39-P2-2: ALWAYS validate the embedded note's original `bounded_lengths` AND any
+    // caller override `args.bounded_lengths` independently BEFORE normalization across ALL modes!
+    validate_mem_bounded_lengths(&note.bounded_lengths, false).map_err(|e| {
+        verify_fail(
+            e,
+            Some(actual_text_blake3.clone()),
+            Some(expected_ssa_blake3.clone()),
+        )
+    })?;
+    if !ssa_fn.has_loop && !note.bounded_lengths.is_empty() {
+        return Err(verify_fail(
+            PccElfError::new(
+                "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                format!(
+                    "loop-free function `{}` embedded note must have empty bounded_lengths (got {:?})",
+                    ssa_fn.name, note.bounded_lengths
+                ),
+            ),
+            Some(actual_text_blake3),
+            Some(expected_ssa_blake3),
+        ));
+    }
+    if (effective_mode.is_unbounded() || note_mode.is_unbounded()) && !note.bounded_lengths.is_empty()
+    {
+        return Err(verify_fail(
+            PccElfError::new(
+                "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                format!(
+                    "unbounded proof mode {effective_mode:?} for `{}` embedded note must have empty bounded_lengths (got {:?})",
+                    ssa_fn.name, note.bounded_lengths
+                ),
+            ),
+            Some(actual_text_blake3),
+            Some(expected_ssa_blake3),
+        ));
+    }
+    if let Some(ref caller_bounds) = args.bounded_lengths {
+        validate_mem_bounded_lengths(caller_bounds, true).map_err(|e| {
+            verify_fail(
+                e,
+                Some(actual_text_blake3.clone()),
+                Some(expected_ssa_blake3.clone()),
+            )
+        })?;
+        if !ssa_fn.has_loop {
             return Err(verify_fail(
                 PccElfError::new(
                     "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
                     format!(
-                        "unbounded proof mode {effective_mode:?} for `{}` must have empty bounded_lengths (got {bad:?})",
+                        "loop-free function `{}` cannot accept non-empty caller bounded_lengths (got {caller_bounds:?})",
+                        ssa_fn.name
+                    ),
+                ),
+                Some(actual_text_blake3),
+                Some(expected_ssa_blake3),
+            ));
+        }
+        if effective_mode.is_unbounded() {
+            return Err(verify_fail(
+                PccElfError::new(
+                    "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                    format!(
+                        "unbounded proof mode {effective_mode:?} for `{}` must have empty bounded_lengths (got {caller_bounds:?})",
                         ssa_fn.name
                     ),
                 ),
@@ -5871,17 +6227,20 @@ pub fn run_verify_mem_pcc(
         symbolic_step_bound,
     ) = match effective_mode {
         ProofMode::Bounded => {
+            if note.bounded_lengths.iter().any(|&n| n > MAX_MEM_UNROLL as u64) {
+                return Err(verify_fail(
+                    PccElfError::new(
+                        "E_PCC_BOUND_TOO_LARGE",
+                        format!("note unroll/bound exceeds MAX_MEM_UNROLL ({MAX_MEM_UNROLL})"),
+                    ),
+                    Some(actual_text_blake3),
+                    Some(expected_ssa_blake3),
+                ));
+            }
             let raw_bounded_lengths = args
                 .bounded_lengths
                 .clone()
                 .unwrap_or_else(|| note.bounded_lengths.clone());
-            validate_mem_bounded_lengths(&raw_bounded_lengths, false).map_err(|e| {
-                verify_fail(
-                    e,
-                    Some(actual_text_blake3.clone()),
-                    Some(expected_ssa_blake3.clone()),
-                )
-            })?;
             if raw_bounded_lengths.iter().any(|&n| n > MAX_MEM_UNROLL as u64) {
                 return Err(verify_fail(
                     PccElfError::new(
@@ -5894,25 +6253,7 @@ pub fn run_verify_mem_pcc(
             }
             let max_unroll = args.max_unroll.unwrap_or(note.max_unroll);
             let fuel = args.fuel.unwrap_or(note.fuel);
-            // R38-P2-3: Never silently erase non-empty `bounded_lengths` on a loop-free function!
-            if !ssa_fn.has_loop && !raw_bounded_lengths.is_empty() {
-                return Err(verify_fail(
-                    PccElfError::new(
-                        "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
-                        format!(
-                            "loop-free function `{}` must have empty bounded_lengths (got {raw_bounded_lengths:?})",
-                            ssa_fn.name
-                        ),
-                    ),
-                    Some(actual_text_blake3),
-                    Some(expected_ssa_blake3),
-                ));
-            }
-            let eff_bounds = if ssa_fn.has_loop {
-                compute_effective_bounded_lengths(&ssa_fn, &raw_bounded_lengths)
-            } else {
-                Vec::new()
-            };
+            let eff_bounds = compute_effective_bounded_lengths(&ssa_fn, &raw_bounded_lengths);
             let validated_scope =
                 ValidatedBoundedMemScope::new(&ssa_fn, &eff_bounds, max_unroll).map_err(|e| {
                     verify_fail(
@@ -7352,7 +7693,10 @@ fn dual_scan(buf.u8 %input, %n: i64, %m: i64) -> i64 {
             .expect_err("multi-loop with distinct unconstrained param MUST fail closed");
         assert_eq!(err_multi.code, "E_PCC_UNBOUNDED_LOOP_PARAM");
 
-        // Computed local SSA variable bound (`%k = i64.add %n, 1`) also fails closed (`E_PCC_UNBOUNDED_LOOP_PARAM`).
+        // Computed local SSA variable bound (`%k = i64.add %n, 1`) now fails closed at parse time
+        // (`E_PCC_MEM_UNBOUNDED_INDEX_EXPR`, `R39-P1-3`), AND synthetic ASTs carrying a non-param
+        // local loop bound variable ALSO fail closed in `validate_bounded_mem_loops`
+        // (`E_PCC_UNBOUNDED_LOOP_PARAM`).
         let computed_bound_src = r#"
 fn computed_scan(buf.u8 %input, %n: i64) -> i64 {
   %k = i64.add %n, 1
@@ -7364,10 +7708,16 @@ fn computed_scan(buf.u8 %input, %n: i64) -> i64 {
   ret %s
 }
 "#;
-        let computed_fn = parse_pcc_mem_ssa_function(computed_bound_src, "computed_scan")
-            .expect("parse computed");
-        let err_computed = validate_bounded_mem_loops(&computed_fn, &[0, 1, 2, 4], 4)
-            .expect_err("computed local loop bound MUST fail closed");
+        let err_computed_parse = parse_pcc_mem_ssa_function(computed_bound_src, "computed_scan")
+            .expect_err("computed local loop bound MUST fail closed at parse time");
+        assert_eq!(err_computed_parse.code, "E_PCC_MEM_UNBOUNDED_INDEX_EXPR");
+
+        let mut forged_computed_fn = single_fn.clone();
+        if let Some(PccMemStmt::ForLoop { bound, .. }) = forged_computed_fn.stmts.first_mut() {
+            *bound = PccMemOperand::Var(99);
+        }
+        let err_computed = validate_bounded_mem_loops(&forged_computed_fn, &[0, 1, 2, 4], 4)
+            .expect_err("non-param local loop bound MUST fail closed in validate_bounded_mem_loops");
         assert_eq!(err_computed.code, "E_PCC_UNBOUNDED_LOOP_PARAM");
 
         // Constant loop bound exceeding `max_unroll` fails closed (`E_PCC_UNBOUNDED_LOOP_PARAM`).
@@ -8835,5 +9185,389 @@ fn r38_bad_bp(buf.u8 %input, buf %out, %n: i64) -> i64 {
         let err_kind = derive_unbounded_loop_spec(&non_i64_fn)
             .expect_err("non-I64 loop_bound_param MUST fail closed");
         assert_eq!(err_kind.code, "E_PCC_MEM_INVALID_AST_INVARIANT");
+    }
+
+    #[test]
+    fn r40_p1_3_literal_loop_bound_independent_of_clause_case_both_directions() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+
+        // 1. Function with BOTH a parameter-bound loop (`for %i = 0 .. %n` reading `%buf_dyn[%i]`)
+        //    AND a literal 1-trip loop (`for %j = 0 .. 1` reading `%buf_lit[%j]`):
+        //    - Clause `n = 4`: `%buf_dyn` has length `4#64`, `%buf_lit` has length `1#64` (NOT `4#64`!).
+        //    - Clause `n = 0`: `%buf_dyn` has length `0#64`, `%buf_lit` has length `1#64` (NOT `0#64`!).
+        let mixed_src = r#"
+fn r40_mixed_dyn_lit(buf.u8 %buf_dyn, buf.u8 %buf_lit, %n: i64) -> i64 {
+  for %i = 0 .. %n {
+    %v1 = buf.load.u8 %buf_dyn, %i
+  }
+  for %j = 0 .. 1 {
+    %v2 = buf.load.u8 %buf_lit, %j
+  }
+  ret 0
+}
+"#;
+        let mixed_fn = parse_pcc_mem_ssa_function(mixed_src, "r40_mixed_dyn_lit").unwrap();
+        assert_eq!(mixed_fn.loop_bound_param, Some(2));
+
+        // Direct checked byte-length derivation for BOTH directions (`n = 4` and `n = 0`).
+        assert_eq!(
+            derive_checked_param_byte_len_u64(&mixed_fn.params[0], &mixed_fn, Some(4)).unwrap(),
+            Some(4)
+        );
+        assert_eq!(
+            derive_checked_param_byte_len_u64(&mixed_fn.params[1], &mixed_fn, Some(4)).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            derive_checked_param_byte_len_u64(&mixed_fn.params[0], &mixed_fn, Some(0)).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            derive_checked_param_byte_len_u64(&mixed_fn.params[1], &mixed_fn, Some(0)).unwrap(),
+            Some(1)
+        );
+
+        // Rendered Lean clauses MUST emit exact `(init.rdi, 4#64), (init.rsi, 1#64)` for `n = 4`
+        // and `(init.rdi, 0#64), (init.rsi, 1#64)` for `n = 0`!
+        let mixed_scope = ValidatedBoundedMemScope::new(&mixed_fn, &[0, 4], 4).unwrap();
+        let (mixed_lean, _) =
+            render_mem_btv_lean_module_with_nonce(&[0xC3], &mixed_scope, 64, nonce).unwrap();
+        assert!(
+            mixed_lean.contains("init.readable = [(init.rdi, 0#64), (init.rsi, 1#64)]"),
+            "n=0 clause MUST keep %buf_lit at 1#64 (not 0#64!), got:\n{mixed_lean}"
+        );
+        assert!(
+            mixed_lean.contains("init.readable = [(init.rdi, 4#64), (init.rsi, 1#64)]"),
+            "n=4 clause MUST keep %buf_lit at 1#64 (not 4#64!), got:\n{mixed_lean}"
+        );
+        assert!(!mixed_lean.contains("(init.rsi, 0#64)"));
+        assert!(!mixed_lean.contains("(init.rsi, 4#64)"));
+
+        // 2. Literal 0-trip loop (`for %j = 0 .. 0`) -> `0#64` independent of `n`,
+        //    and literal 2-trip loop with `offset = 3` -> `5#64` independent of `n`.
+        let zero_and_off_src = r#"
+fn r40_lit_zero_and_off(buf.u8 %buf_zero, buf.u8 %buf_off, %n: i64) -> i64 {
+  for %i = 0 .. %n {
+    %nop = i64.add %i, 0
+  }
+  for %j = 0 .. 0 {
+    %v0 = buf.load.u8 %buf_zero, %j
+  }
+  for %k = 0 .. 2 {
+    %idx = i64.add %k, 3
+    %v1 = buf.load.u8 %buf_off, %idx
+  }
+  ret 0
+}
+"#;
+        let zoff_fn =
+            parse_pcc_mem_ssa_function(zero_and_off_src, "r40_lit_zero_and_off").unwrap();
+        for clause_n in [None, Some(0), Some(1), Some(4)] {
+            assert_eq!(
+                derive_checked_param_byte_len_u64(&zoff_fn.params[0], &zoff_fn, clause_n).unwrap(),
+                Some(0),
+                "literal 0-trip loop must yield 0 bytes for clause_n={clause_n:?}"
+            );
+            assert_eq!(
+                derive_checked_param_byte_len_u64(&zoff_fn.params[1], &zoff_fn, clause_n).unwrap(),
+                Some(5),
+                "literal 2-trip loop with offset 3 must yield 5 bytes for clause_n={clause_n:?}"
+            );
+        }
+        let zoff_scope = ValidatedBoundedMemScope::new(&zoff_fn, &[0, 4], 4).unwrap();
+        let (zoff_lean, _) =
+            render_mem_btv_lean_module_with_nonce(&[0xC3], &zoff_scope, 64, nonce).unwrap();
+        assert!(zoff_lean.contains("init.readable = [(init.rdi, 0#64), (init.rsi, 5#64)]"));
+        assert!(!zoff_lean.contains("(init.rdi, 4#64)"));
+        assert!(!zoff_lean.contains("(init.rsi, 7#64)"));
+
+        // 3. Literal monotone accumulator (`iterate 2 (%j, %acc = 0)`) -> `(2 + 1) * 1 = 3` bytes,
+        //    independent of `n`.
+        let lit_acc_src = r#"
+fn r40_lit_acc(buf.u8 %out, %n: i64) -> i64 {
+  for %i = 0 .. %n {
+    %nop = i64.add %i, 0
+  }
+  %res = iterate 2 (%j, %acc = 0) {
+    buf.store.u8 %out, %acc, %j
+    %nxt = i64.add %acc, 1
+    yield %nxt
+  }
+  ret %res
+}
+"#;
+        let lit_acc_fn = parse_pcc_mem_ssa_function(lit_acc_src, "r40_lit_acc").unwrap();
+        for clause_n in [None, Some(0), Some(4)] {
+            assert_eq!(
+                derive_checked_param_byte_len_u64(&lit_acc_fn.params[0], &lit_acc_fn, clause_n)
+                    .unwrap(),
+                Some(3),
+                "literal monotone acc with k=2 must yield (2+1)*1=3 bytes for clause_n={clause_n:?}"
+            );
+        }
+
+        // 4. Two distinct parameter loop bounds MUST fail closed with `E_PCC_MEM_UNBOUNDED_INDEX_EXPR`
+        //    in `derive_checked_param_byte_len_u64` (never substituting `concrete_bound` for a
+        //    mismatched param!).
+        let two_param_src = r#"
+fn r40_two_param(buf.u8 %a, buf.u8 %b, %n: i64, %m: i64) -> i64 {
+  for %i = 0 .. %n {
+    %v1 = buf.load.u8 %a, %i
+  }
+  for %j = 0 .. %m {
+    %v2 = buf.load.u8 %b, %j
+  }
+  ret 0
+}
+"#;
+        let two_param_fn = parse_pcc_mem_ssa_function(two_param_src, "r40_two_param").unwrap();
+        assert_eq!(
+            derive_checked_param_byte_len_u64(&two_param_fn.params[0], &two_param_fn, Some(4))
+                .expect_err("mismatched Param loop bound MUST fail closed")
+                .code,
+            "E_PCC_MEM_UNBOUNDED_INDEX_EXPR"
+        );
+        assert_eq!(
+            derive_checked_param_byte_len_u64(&two_param_fn.params[1], &two_param_fn, Some(4))
+                .expect_err("second mismatched Param loop bound MUST fail closed")
+                .code,
+            "E_PCC_MEM_UNBOUNDED_INDEX_EXPR"
+        );
+    }
+
+    #[test]
+    fn r40_p2_1_scalar_stack_bound_rejects_unsupported_modrm_extensions() {
+        // Negative controls: unsupported ModRM `/reg` extensions MUST fail closed with
+        // `E_PCC_MEM_UNSUPPORTED_OPCODE`!
+        let unsupported_cases: &[(&str, &[u8])] = &[
+            ("0xFF /2 (call r/m64)", &[0xFF, 0xD0, 0xC3]),
+            ("0xFF /6 (push [rax])", &[0xFF, 0x30, 0xC3]),
+            ("0xFF /6 (push rax)", &[0xFF, 0xF0, 0xC3]),
+            ("0xFF /4 (jmp r/m64)", &[0xFF, 0xE0, 0xC3]),
+            ("0xFE /2 (invalid 8-bit group)", &[0xFE, 0xD0, 0xC3]),
+            (
+                "0xC7 /1 (unsupported mov-imm ext)",
+                &[0x48, 0xC7, 0xC8, 0x01, 0x00, 0x00, 0x00, 0xC3],
+            ),
+            ("0xC6 /1 (unsupported mov8-imm ext)", &[0xC6, 0xC8, 0x01, 0xC3]),
+            ("0x83 /2 (adc r/m64, imm8)", &[0x48, 0x83, 0xD0, 0x01, 0xC3]),
+            ("0x83 /3 (sbb r/m64, imm8)", &[0x48, 0x83, 0xD8, 0x01, 0xC3]),
+            (
+                "0x81 /2 (adc r/m64, imm32)",
+                &[0x48, 0x81, 0xD0, 0x01, 0x00, 0x00, 0x00, 0xC3],
+            ),
+            ("0x80 /2 (adc r/m8, imm8)", &[0x80, 0xD0, 0x01, 0xC3]),
+            ("0xF6 /4 (mul r/m8)", &[0xF6, 0xE0, 0xC3]),
+            ("0xF7 /4 (mul r/m64)", &[0x48, 0xF7, 0xE0, 0xC3]),
+            ("0xF7 /7 (idiv r/m64)", &[0x48, 0xF7, 0xF8, 0xC3]),
+            ("0xC1 /2 (rcl r64, imm8)", &[0x48, 0xC1, 0xD0, 0x01, 0xC3]),
+            ("0xD1 /2 (rcl r64, 1)", &[0x48, 0xD1, 0xD0, 0xC3]),
+            ("0xD3 /6 (sal alias)", &[0x48, 0xD3, 0xF0, 0xC3]),
+            ("0xC1 /4 on memory dst", &[0x48, 0xC1, 0x20, 0x01, 0xC3]),
+        ];
+        for (label, bytes) in unsupported_cases {
+            let err = derive_scalar_stack_bound_bytes(bytes)
+                .expect_err(&format!("{label} MUST fail closed"));
+            assert_eq!(
+                err.code, "E_PCC_MEM_UNSUPPORTED_OPCODE",
+                "wrong error code for {label}: {err}"
+            );
+        }
+
+        // Positive controls: Lean-supported extensions continue to decode accurately.
+        let valid_bytes: Vec<u8> = vec![
+            0x48, 0x83, 0xEC, 0x10, // sub rsp, 16 (0x83 /5 -> +16 stack bytes)
+            0x48, 0xFF, 0xC0, // inc rax (0xFF /0)
+            0x48, 0xFF, 0xC8, // dec rax (0xFF /1)
+            0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00, // mov rax, 1 (0xC7 /0)
+            0x48, 0xF7, 0xD8, // neg rax (0xF7 /3)
+            0x48, 0xC1, 0xE0, 0x02, // shl rax, 2 (0xC1 /4)
+            0x48, 0x83, 0xC4, 0x10, // add rsp, 16 (0x83 /0)
+            0xC3, // ret
+        ];
+        assert_eq!(derive_scalar_stack_bound_bytes(&valid_bytes).unwrap(), 16);
+    }
+
+    #[test]
+    fn r40_p2_2_validates_original_note_and_caller_bounded_lengths_before_normalization() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-r40-p2-2-{}-{}",
+            std::process::id(),
+            MEM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let lf_src = "fn r40_p2_2_lf(buf %b) -> i64 {\n  %v = buf.load %b, 0\n  ret %v\n}\n";
+        let loop_src = r#"
+fn r40_p2_2_loop(buf.u8 %input, buf %out, %n: i64) -> i64 {
+  %s = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %acc, %b
+    yield %nxt
+  }
+  buf.store %out, 0, %s
+  ret %s
+}
+"#;
+        let fn_bytes = [0x48u8, 0x8B, 0x07, 0xC3];
+        let lf_elf = crate::pcc_elf::build_synthetic_elf64_obj_for_test("r40_p2_2_lf", &fn_bytes);
+        let loop_elf =
+            crate::pcc_elf::build_synthetic_elf64_obj_for_test("r40_p2_2_loop", &fn_bytes);
+
+        let lf_elf_path = tmp_dir.join("r40_lf.o");
+        let lf_ssa_path = tmp_dir.join("r40_lf.nssa");
+        let loop_elf_path = tmp_dir.join("r40_loop.o");
+        let loop_ssa_path = tmp_dir.join("r40_loop.nssa");
+        fs::write(&lf_elf_path, &lf_elf).unwrap();
+        fs::write(&lf_ssa_path, lf_src).unwrap();
+        fs::write(&loop_elf_path, &loop_elf).unwrap();
+        fs::write(&loop_ssa_path, loop_src).unwrap();
+
+        // 1. `run_prove_mem_btv` MUST reject non-empty `bounded_lengths` on a loop-free function!
+        let prove_lf_err = run_prove_mem_btv(&ProveMemBtvArgs {
+            elf_path: lf_elf_path.clone(),
+            ssa_path: lf_ssa_path.clone(),
+            fn_name: "r40_p2_2_lf".to_string(),
+            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+            lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            out_elf_path: None,
+            bounded_lengths: vec![0, 1],
+            max_unroll: 4,
+            fuel: 64,
+            timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+            proof_mode: ProofMode::Bounded,
+            cold_verify: false,
+            trust: LeanTrustOptions::default(),
+        })
+        .expect_err("run_prove_mem_btv MUST reject non-empty bounded_lengths on loop-free fn");
+        assert_eq!(prove_lf_err.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
+
+        // 2. `run_prove_mem_btv` MUST reject non-empty `bounded_lengths` in ALL unbounded modes!
+        for mode in [
+            ProofMode::Unbounded,
+            ProofMode::Avx2Unbounded,
+            ProofMode::Avx512Unbounded,
+            ProofMode::RespIndexAvx512,
+        ] {
+            let err = run_prove_mem_btv(&ProveMemBtvArgs {
+                elf_path: loop_elf_path.clone(),
+                ssa_path: loop_ssa_path.clone(),
+                fn_name: "r40_p2_2_loop".to_string(),
+                proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+                lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+                out_elf_path: None,
+                bounded_lengths: vec![0, 1],
+                max_unroll: 4,
+                fuel: 64,
+                timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+                proof_mode: mode,
+                cold_verify: false,
+                trust: LeanTrustOptions::default(),
+            })
+            .expect_err("run_prove_mem_btv MUST reject non-empty bounded_lengths in unbounded mode");
+            assert_eq!(err.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
+        }
+
+        // 3. `run_verify_mem_pcc` MUST validate the embedded note's original `bounded_lengths`
+        //    independently BEFORE considering any caller override `args.bounded_lengths`, AND
+        //    reject `args.bounded_lengths == Some(nonempty)` on a loop-free function or
+        //    `args.bounded_lengths == Some(empty)` on ANY function!
+        let make_lf_note = |bounded_lengths: Vec<u64>| NoblePccMemProofNote {
+            schema: PCC_MEM_PROOF_SCHEMA.to_string(),
+            fn_name: "r40_p2_2_lf".to_string(),
+            text_bytes_hex: noble_ssa::pcc_ssa::bytes_to_hex(&fn_bytes),
+            text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            ssa_source: lf_src.to_string(),
+            ssa_blake3: hash_pcc_ssa_source(lf_src),
+            bounded_lengths,
+            max_unroll: 4,
+            fuel: 64,
+            writable_buf_params: Vec::new(),
+            lean_version: "Lean 4.35.0".to_string(),
+            verified_axioms: Vec::new(),
+            proof_cache_key: "0".repeat(64),
+            assurance_tier: PCC_MEM_ASSURANCE_TIER.to_string(),
+            frame_condition_proved: true,
+            btv_proved: true,
+            proof_scope: None,
+            unbounded_loop_spec: None,
+            requires_avx2_popcnt: None,
+            requires_avx512bw: None,
+        };
+
+        // 3a. Bad loop-free note (`bounded_lengths: [0, 1]`) with caller override `Some([0, 2])`:
+        let bad_note_elf = embed_mem_pcc_note_in_elf(&lf_elf, &make_lf_note(vec![0, 1])).unwrap();
+        let bad_note_elf_path = tmp_dir.join("r40_lf_bad_note.o");
+        fs::write(&bad_note_elf_path, &bad_note_elf).unwrap();
+        let err_note_and_override = run_verify_mem_pcc(&VerifyMemPccArgs {
+            elf_path: bad_note_elf_path,
+            fn_name: "r40_p2_2_lf".to_string(),
+            expected_ssa_path: lf_ssa_path.clone(),
+            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+            lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            bounded_lengths: Some(vec![0, 2]),
+            max_unroll: None,
+            fuel: None,
+            timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+            proof_mode: Some(ProofMode::Bounded),
+            cold_verify: false,
+            independent_kernel: false,
+            trust: LeanTrustOptions::default(),
+        })
+        .expect_err("bad loop-free note with caller override MUST fail closed");
+        assert_eq!(
+            err_note_and_override.error.code,
+            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID"
+        );
+        assert!(
+            err_note_and_override.error.message.contains("embedded note"),
+            "original note bounded_lengths MUST be validated BEFORE caller override: {}",
+            err_note_and_override.error.message
+        );
+
+        // 3b. Clean loop-free note (`bounded_lengths: []`) with caller `Some([0, 1])` AND `Some([])`:
+        let clean_note_elf = embed_mem_pcc_note_in_elf(&lf_elf, &make_lf_note(Vec::new())).unwrap();
+        let clean_note_elf_path = tmp_dir.join("r40_lf_clean_note.o");
+        fs::write(&clean_note_elf_path, &clean_note_elf).unwrap();
+        for caller_bounds in [Some(vec![0, 1]), Some(Vec::new())] {
+            let err = run_verify_mem_pcc(&VerifyMemPccArgs {
+                elf_path: clean_note_elf_path.clone(),
+                fn_name: "r40_p2_2_lf".to_string(),
+                expected_ssa_path: lf_ssa_path.clone(),
+                proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+                lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+                bounded_lengths: caller_bounds.clone(),
+                max_unroll: None,
+                fuel: None,
+                timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+                proof_mode: Some(ProofMode::Bounded),
+                cold_verify: false,
+                independent_kernel: false,
+                trust: LeanTrustOptions::default(),
+            })
+            .expect_err(&format!(
+                "loop-free verify with caller bounded_lengths={caller_bounds:?} MUST fail closed"
+            ));
+            assert_eq!(err.error.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
+        }
+
+        // 4. `R39-P2-6`: `recompute_mem_stmt_blake3` MUST reject non-zero `max_unroll` across ALL 4
+        //    unbounded proof modes with `E_PCC_MEM_BOUNDED_LENGTHS_INVALID`!
+        let loop_fn = parse_pcc_mem_ssa_function(loop_src, "r40_p2_2_loop").unwrap();
+        for mode in [
+            ProofMode::Unbounded,
+            ProofMode::Avx2Unbounded,
+            ProofMode::Avx512Unbounded,
+            ProofMode::RespIndexAvx512,
+        ] {
+            let err = recompute_mem_stmt_blake3(mode, &[0xC3], &loop_fn, &[], 4, 0)
+                .expect_err("unbounded recompute_mem_stmt_blake3 with max_unroll=4 MUST fail");
+            assert_eq!(
+                err.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                "mode {mode:?} returned unexpected error code"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -4447,6 +4447,17 @@ fn verify_mem_manifest_authority(
                     ),
                 ));
             }
+            // R39-P2-6: Live unbounded verification always emits `max_unroll == 0`; reject any
+            // non-zero `max_unroll` on offline unbounded receipts!
+            if receipt.max_unroll != 0 {
+                return Err(PccElfError::new(
+                    "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                    format!(
+                        "mem PCC receipt `{}` unbounded mode {:?} must have max_unroll == 0 (got {})",
+                        receipt.fn_name, entry.proof_mode, receipt.max_unroll
+                    ),
+                ));
+            }
             if receipt.proof_scope
                 != (ProofScope::Unbounded {
                     max_admissible_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
@@ -18455,6 +18466,112 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             &authority,
         )
         .expect_err("unbounded receipt with non-empty bounded_lengths MUST fail closed");
+        assert_eq!(err.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
+        let _ = fs::remove_dir_all(&mem_dir);
+    }
+
+    #[test]
+    fn r40_p2_6_unbounded_mem_receipt_with_nonzero_max_unroll_fails_closed() {
+        let mut exec = vec![0x90u8; 64];
+        let fn_bytes = [0x48u8, 0x89, 0xF8, 0x48, 0x01, 0xF0, 0xC3, 0x90];
+        exec[16..24].copy_from_slice(&fn_bytes);
+        let mut elf = make_standard_exec_elf(&exec);
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let lv = parse_elf64_loader_view(&elf).expect("loader view");
+        let loop_src = test_mem_ssa_looping("r40_p2_6_unb");
+
+        let unb_sem = ANCHORED_SOURCE_CLOSURE.expect("anchored unbounded source closure");
+        let (entry_unb, ssa_unb, stmt_unb) = build_test_pinned_mem_entry(TestMemEntrySpec {
+            fn_name: "r40_p2_6_unb",
+            ssa_source: &loop_src,
+            proof_mode: ProofMode::Unbounded,
+            bytes: &fn_bytes,
+            bounded_lengths: &[],
+            max_unroll: 0,
+            fuel: 0,
+            semantics_blake3: unb_sem,
+            independent_kernel_verified: false,
+            export_blake3: None,
+        });
+        let (mem_dir, pinned_manifest) =
+            pin_test_mem_manifest("r40_p2_6_unb_mem", vec![entry_unb]);
+        let authority =
+            PinnedLayoutAuthority::builtins_only().with_mem_manifest(Some(pinned_manifest));
+
+        let nonzero_unroll_receipt = VerifyMemPccReceipt {
+            status: "verified".to_string(),
+            verified: true,
+            schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+            proof_mode: ProofMode::Unbounded,
+            proof_scope: ProofScope::default_unbounded(),
+            max_admissible_len_str: Some(DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN.to_string()),
+            error_code: None,
+            error: None,
+            fn_name: "r40_p2_6_unb".to_string(),
+            elf_path: "test.elf".to_string(),
+            text_section: ".text".to_string(),
+            text_file_offset: 0x1010,
+            text_size_bytes: fn_bytes.len(),
+            text_bytes_hex: bytes_to_hex(&fn_bytes),
+            verified_text_bytes_hex: bytes_to_hex(&fn_bytes),
+            text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            ssa_blake3: ssa_unb,
+            semantics_blake3: unb_sem.to_string(),
+            proof_cache_key: blake3::hash(b"r40:p2_6:unb:cache").to_hex().to_string(),
+            assurance_tier: "Tier A".to_string(),
+            bounded_lengths: Vec::new(),
+            max_unroll: 4,
+            fuel: 0,
+            symbolic_step_bound: ProofMode::Unbounded
+                .proved_symbolic_step_bound()
+                .map(str::to_string),
+            writable_buf_params: vec!["%out_stats".to_string()],
+            frame_condition_proved: true,
+            requires_avx2_popcnt: false,
+            requires_avx512bw: false,
+            lean_version: "Lean 4.35.0".to_string(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            libleanshared_sha256: String::new(),
+            libinit_shared_sha256: String::new(),
+            nix_store_anchored: true,
+            source_closure_anchored: true,
+            olean_manifest_pinned: true,
+            olean_module_blake3: std::collections::BTreeMap::new(),
+            lean_ms: 10,
+            axioms: vec!["propext".to_string()],
+            standard_axioms_count: 1,
+            consumer_native_axioms_count: 0,
+            library_native_axioms_count: 0,
+            total_axioms_count: 1,
+            audit_nonce: "0123456789abcdef0123456789abcdef".to_string(),
+            stmt_blake3: stmt_unb,
+            olean_cache_mode: "authenticated".to_string(),
+            independent_kernel_recheck: None,
+            tcb_disclosure: crate::pcc_elf::build_mem_tcb_disclosure(
+                "Lean 4.35.0",
+                PINNED_LEAN_435_BINARY_SHA256,
+                "",
+                "",
+                true,
+                true,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            trust_model: "lean4.35-pinned".to_string(),
+        };
+        let err = extract_verified_record_from_receipt_json_with_authority(
+            &elf,
+            &lv,
+            &serde_json::to_string(&nonzero_unroll_receipt).unwrap(),
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
+        )
+        .expect_err("unbounded receipt with max_unroll = 4 MUST fail closed");
         assert_eq!(err.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
         let _ = fs::remove_dir_all(&mem_dir);
     }
