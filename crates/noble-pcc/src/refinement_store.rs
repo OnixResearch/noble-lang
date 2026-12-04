@@ -26,7 +26,10 @@ use serde_json::{json, Value};
 
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_module::lower_nssa_module_to_llvm;
-use noble_ssa::pcc_ssa::{hash_pcc_text_bytes, PccMemParamKind};
+use noble_ssa::pcc_ssa::{
+    hash_pcc_text_bytes, PccMemAccessOrigin, PccMemAccessSummary, PccMemLoopBound, PccMemParam,
+    PccMemParamKind,
+};
 use noble_ssa::ssa_surface::{
     alpha_normalize_ssa, lower_noble_ssa_to_native_llvm, OrderedSsaParam, OrderedSsaParamKind,
 };
@@ -40,8 +43,9 @@ use crate::pcc_leaf::{ExpectedManifestPin, ManifestFileLock};
 use crate::pcc_mem::{
     derive_scalar_stack_bound_bytes, derive_unbounded_loop_spec, derive_vector_stack_bound_bytes,
     parse_pcc_mem_ssa_function, recompute_mem_stmt_blake3, IndependentKernelRecheckReport,
-    ProofMode, VerifyMemPccReceipt, ANCHORED_AVX2_SOURCE_CLOSURE, ANCHORED_AVX512_SOURCE_CLOSURE,
-    ANCHORED_SOURCE_CLOSURE, PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3,
+    ProofMode, ProofModeIsaRequirements, VerifyMemPccReceipt, ANCHORED_AVX2_SOURCE_CLOSURE,
+    ANCHORED_AVX512_SOURCE_CLOSURE, ANCHORED_SOURCE_CLOSURE, PCC_MEM_PROOF_SCHEMA,
+    PCC_MEM_PROOF_SCHEMA_V3,
 };
 use crate::pcc_report::{
     validate_non_placeholder_digest, PinnedMemProofEntry, PinnedMemProofManifest,
@@ -64,8 +68,10 @@ pub const DEFAULT_PROVER: &str = "alive2";
 pub const DEFAULT_PROVER_VERSION: &str = "21.0";
 pub const DEFAULT_PRECONDITIONS: [&str; 2] = ["--disable-poison-input", "--disable-undef-input"];
 pub const DEFAULT_TARGET_CPU: &str = "native";
-pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN: u64 = (1u64 << 62) - 1;
+pub const UNBOUNDED_MAX_N_EXCLUSIVE: u64 = 1u64 << 62;
+pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN: u64 = UNBOUNDED_MAX_N_EXCLUSIVE - 1;
 pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN_STR: &str = "4611686018427387903";
+pub const PROPAGATE_CONFINEMENT_MODEL: &str = "safe-rust-canonical-no-symlink-atomic-replace";
 /// Default caller-side `--stack-bytes` CLI headroom for `resolve-and-check-call` (NEVER used to
 /// fabricate a callee's `required_stack_bytes` on `RefinementRecord`!).
 pub const DEFAULT_CALL_STACK_BYTES: u64 = 4096;
@@ -304,6 +310,7 @@ pub const E_CALL_STORE_PIN_REQUIRED: &str = "E_CALL_STORE_PIN_REQUIRED";
 pub const E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED: &str = "E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED";
 pub const E_CALL_ABI_SIGNATURE_MISMATCH: &str = "E_CALL_ABI_SIGNATURE_MISMATCH";
 pub const E_CALL_PRECOND_ALIGNMENT: &str = "E_CALL_PRECOND_ALIGNMENT";
+pub const E_CALL_REF_DEFINEDNESS_UNPROVED: &str = "E_CALL_REF_DEFINEDNESS_UNPROVED";
 pub const E_REFINEMENT_STORE_UNEXPECTED_EXISTING: &str = "E_REFINEMENT_STORE_UNEXPECTED_EXISTING";
 pub const E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH: &str = "E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH";
 pub const E_PROPAGATE_SYMLINK_FORBIDDEN: &str = "E_PROPAGATE_SYMLINK_FORBIDDEN";
@@ -456,10 +463,15 @@ pub fn compute_module_entry_ir_hash(
     blake3_domain(MODULE_ENTRY_IR_IDENTITY_DOMAIN, &payload)
 }
 
-/// Detects any inline `#<hex>` callee token outside `//` line comments so the single-function
-/// `ssa_surface` path can NEVER silently strip `#hex` via `alpha_normalize_ssa` (`R41-P1-1`).
+/// Detects any inline `#<hex>` callee token outside `//` line comments and line-initial `#`
+/// whole-line comments (matching `nssa_module.rs` comment syntax) so the single-function
+/// `ssa_surface` path can NEVER silently strip `#hex` via `alpha_normalize_ssa` while remaining
+/// immune to `# ...` comments (`R41-P1-1`, `R43-P2-2`).
 fn contains_inline_hash_callee_token(src: &str) -> bool {
     for line in src.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
         let code = line.split("//").next().unwrap_or(line);
         let bytes = code.as_bytes();
         let mut i = 0usize;
@@ -669,18 +681,42 @@ pub fn validate_ordered_params_fixed_unbounded_abi(
     })
 }
 
-/// Quote-aware LLVM IR `;` line-comment stripper (`R42-P1-B`).
+/// Validates strict ASCII function identifier grammar (`^[A-Za-z_][A-Za-z0-9_]*$`, `R43-P1-1`).
+fn is_strict_ascii_fn_ident(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && rest.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Quote-aware LLVM IR `;` line-comment stripper (`R42-P1-B`, `R43-P1-1`).
 ///
-/// Never treats `;` inside `"..."` quoted identifiers/strings as a comment start; returns
-/// `Err(())` if a line has an unclosed `"` quote so callers fail closed.
+/// Never treats `;` inside `"..."` quoted identifiers/strings (handling `\"` and `\\` escapes)
+/// as a comment start; returns `Err(())` if a line has an unclosed `"` quote so callers fail closed.
 fn strip_llvm_line_comment_quote_aware(line: &str) -> Result<&str, ()> {
+    let bytes = line.as_bytes();
     let mut in_quotes = false;
-    for (idx, ch) in line.char_indices() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ';' if !in_quotes => return Ok(&line[..idx]),
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if in_quotes {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'"') {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_quotes = true,
+            b';' => return Ok(&line[..i]),
             _ => {}
         }
+        i += 1;
     }
     if in_quotes {
         Err(())
@@ -689,38 +725,314 @@ fn strip_llvm_line_comment_quote_aware(line: &str) -> Result<&str, ()> {
     }
 }
 
-fn find_char_outside_quotes(s: &str, needle: char) -> Option<usize> {
+/// Quote-aware, token-level parser for the global symbol name and parameter-list `(` index of an
+/// LLVM IR `define` header (`R43-P1-1`).
+///
+/// Requires `stripped_define_line` (after leading whitespace) to begin with the keyword `define`
+/// followed by whitespace, tracks quote state (`"..."` with `\"`/`\\` escapes) and nesting depth
+/// of `(...)`, `{...}`, `[...]`, `<...>`, finds the function parameter list's top-level `(`, and
+/// returns `(sym_start, sym_end, lparen_idx)` for the single token immediately preceding it (with
+/// quotes intact if `@"..."` so an unquoted ASCII `fn_name` ONLY matches exact `@{fn_name}`).
+fn parse_llvm_define_global_span(stripped_define_line: &str) -> Option<(usize, usize, usize)> {
+    let bytes = stripped_define_line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if !stripped_define_line[i..].starts_with("define")
+        || !bytes.get(i + 6).is_some_and(u8::is_ascii_whitespace)
+    {
+        return None;
+    }
+    i += 6;
+
     let mut in_quotes = false;
-    for (idx, ch) in s.char_indices() {
-        if ch == '"' {
-            in_quotes = !in_quotes;
-        } else if !in_quotes && ch == needle {
-            return Some(idx);
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    let mut last_top_token: Option<(usize, usize)> = None;
+    let mut first_non_at_fallback: Option<(usize, usize, usize)> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'"') {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
         }
+        if paren > 0 || brace > 0 || bracket > 0 || angle > 0 {
+            match b {
+                b'"' => in_quotes = true,
+                b'(' => paren += 1,
+                b')' => paren = paren.checked_sub(1)?,
+                b'{' => brace += 1,
+                b'}' => brace = brace.checked_sub(1)?,
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.checked_sub(1)?,
+                b'<' => angle += 1,
+                b'>' => angle = angle.checked_sub(1)?,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'(' => {
+                if let Some((ts, te)) = last_top_token {
+                    if bytes[ts] == b'@' {
+                        return Some((ts, te, i));
+                    }
+                    if first_non_at_fallback.is_none() {
+                        first_non_at_fallback = Some((ts, te, i));
+                    }
+                }
+                paren = 1;
+                last_top_token = None;
+                i += 1;
+                continue;
+            }
+            b'{' => {
+                brace = 1;
+                last_top_token = None;
+                i += 1;
+                continue;
+            }
+            b'[' => {
+                bracket = 1;
+                last_top_token = None;
+                i += 1;
+                continue;
+            }
+            b'<' => {
+                angle = 1;
+                last_top_token = None;
+                i += 1;
+                continue;
+            }
+            b')' | b'}' | b']' | b'>' => return None,
+            b'@' => {
+                let start = i;
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'"' {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\'
+                            && i + 1 < bytes.len()
+                            && matches!(bytes[i + 1], b'\\' | b'"')
+                        {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if i >= bytes.len() {
+                        return None;
+                    }
+                    i += 1;
+                    last_top_token = Some((start, i));
+                } else {
+                    let id_start = i;
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_alphanumeric()
+                            || matches!(bytes[i], b'_' | b'.' | b'$' | b'-'))
+                    {
+                        i += 1;
+                    }
+                    if i == id_start {
+                        return None;
+                    }
+                    last_top_token = Some((start, i));
+                }
+                continue;
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\'
+                        && i + 1 < bytes.len()
+                        && matches!(bytes[i + 1], b'\\' | b'"')
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                i += 1;
+                last_top_token = Some((start, i));
+                continue;
+            }
+            b',' => {
+                last_top_token = None;
+                i += 1;
+                continue;
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(
+                        bytes[i],
+                        b'(' | b')' | b'{' | b'}' | b'[' | b']' | b'<' | b'>' | b'"' | b',' | b'@'
+                    )
+                {
+                    i += 1;
+                }
+                last_top_token = Some((start, i));
+                continue;
+            }
+        }
+    }
+    if in_quotes || paren != 0 || brace != 0 || bracket != 0 || angle != 0 {
+        return None;
+    }
+    first_non_at_fallback
+}
+
+/// Extracts the exact single global symbol token immediately preceding the function parameter list
+/// `(` in a quote-stripped LLVM `define` header (`R43-P1-1`). Returns quoted globals `@"..."`
+/// verbatim with quotes intact so unquoted ASCII `fn_name` can NEVER match a spoofed quoted name.
+fn parse_llvm_define_global_name(stripped_define_line: &str) -> Option<String> {
+    parse_llvm_define_global_span(stripped_define_line)
+        .map(|(s, e, _)| stripped_define_line[s..e].to_string())
+}
+
+/// Finds the matching closing `)` for `(` at `lparen_idx` (quote-aware, handling `\"`/`\\`).
+fn find_matching_rparen_quote_aware(s: &str, lparen_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(lparen_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut in_quotes = false;
+    let mut i = lparen_idx + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'"') {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_quotes = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
     }
     None
 }
 
-fn find_llvm_fn_symbol_pos(header: &str, fn_name: &str) -> Option<(usize, usize)> {
-    let unquoted = format!("@{fn_name}");
-    let quoted = format!("@\"{fn_name}\"");
-    for pat in [&unquoted, &quoted] {
-        let mut offset = 0usize;
-        while let Some(rel) = header[offset..].find(pat.as_str()) {
-            let start = offset + rel;
-            let end = start + pat.len();
-            let left_ok = start == 0
-                || header.as_bytes()[start - 1].is_ascii_whitespace()
-                || header.as_bytes()[start - 1] == b'*';
-            let after = header[end..].trim_start();
-            if left_ok && after.starts_with('(') {
-                let lparen_idx = end + (header[end..].len() - after.len());
-                return Some((start, lparen_idx));
+/// Finds the body-opening `{` of an LLVM `define` header AFTER its top-level parameter list `(...)`
+/// (never mistaking a struct return type `{ i64, i64 }` or a `{` inside quotes for the body start).
+fn find_define_body_open_brace(header: &str) -> Option<usize> {
+    let (_sym_start, _sym_end, lparen_idx) = parse_llvm_define_global_span(header)?;
+    let rparen_idx = find_matching_rparen_quote_aware(header, lparen_idx)?;
+    let bytes = header.as_bytes();
+    let mut in_quotes = false;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    let mut i = rparen_idx + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'"') {
+                i += 2;
+                continue;
             }
-            offset = end;
+            if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
         }
+        match b {
+            b'"' => in_quotes = true,
+            b'(' => paren += 1,
+            b')' => paren = paren.checked_sub(1)?,
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.checked_sub(1)?,
+            b'<' => angle += 1,
+            b'>' => angle = angle.checked_sub(1)?,
+            b'{' if paren == 0 && bracket == 0 && angle == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
     }
     None
+}
+
+/// Updates `brace_depth` across a quote-stripped LLVM IR line (ignoring `{`/`}` inside `"..."`
+/// with `\"`/`\\` escapes). Returns `Ok(Some(idx))` if `brace_depth` reaches `0` at byte `idx`,
+/// `Ok(None)` if `brace_depth > 0`, or `Err(())` on underflow / unclosed quote.
+fn scan_llvm_braces_quote_aware(stripped: &str, brace_depth: &mut usize) -> Result<Option<usize>, ()> {
+    let bytes = stripped.as_bytes();
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'"') {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_quotes = true,
+            b'{' => *brace_depth += 1,
+            b'}' => {
+                *brace_depth = brace_depth.checked_sub(1).ok_or(())?;
+                if *brace_depth == 0 {
+                    return Ok(Some(i));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if in_quotes {
+        return Err(());
+    }
+    Ok(None)
 }
 
 fn extract_llvm_fn_header_and_body(
@@ -728,68 +1040,162 @@ fn extract_llvm_fn_header_and_body(
     fn_name: &str,
     err_code: &str,
 ) -> Result<(String, Vec<String>), RefinementError> {
-    let lines: Vec<&str> = ir.lines().collect();
-    let mut idx = 0usize;
-    while idx < lines.len() {
-        let stripped = strip_llvm_line_comment_quote_aware(lines[idx])
-            .unwrap_or("")
-            .trim();
-        if stripped.starts_with("define ") {
-            let mut header = stripped.to_string();
-            let mut cur = idx;
-            while find_char_outside_quotes(&header, '{').is_none() {
-                cur += 1;
-                if cur >= lines.len() {
-                    return Err(RefinementError::new(
-                        err_code,
-                        format!("unterminated LLVM IR `define` header while scanning for `@{fn_name}`"),
-                    ));
-                }
-                let next_s = strip_llvm_line_comment_quote_aware(lines[cur])
-                    .unwrap_or("")
-                    .trim();
-                if !next_s.is_empty() {
-                    header.push(' ');
-                    header.push_str(next_s);
-                }
-            }
-            if find_llvm_fn_symbol_pos(&header, fn_name).is_some() {
-                let mut body = Vec::new();
-                if let Some(brace_pos) = find_char_outside_quotes(&header, '{') {
-                    let trailing = header[brace_pos + 1..].trim();
-                    if !trailing.is_empty() {
-                        if trailing == "}" {
-                            return Ok((header[..brace_pos].trim().to_string(), body));
-                        }
-                        body.push(trailing.to_string());
-                    }
-                    let header_only = header[..brace_pos].trim().to_string();
-                    cur += 1;
-                    while cur < lines.len() {
-                        let b_stripped = strip_llvm_line_comment_quote_aware(lines[cur])
-                            .unwrap_or("")
-                            .trim();
-                        if b_stripped == "}" {
-                            return Ok((header_only, body));
-                        }
-                        body.push(lines[cur].to_string());
-                        cur += 1;
-                    }
-                    return Err(RefinementError::new(
-                        err_code,
-                        format!("unterminated LLVM IR body for `@{fn_name}` (missing closing `}}`)"),
-                    ));
-                }
-            }
-            idx = cur + 1;
-        } else {
-            idx += 1;
-        }
+    if !is_strict_ascii_fn_ident(fn_name) {
+        return Err(RefinementError::new(
+            err_code,
+            format!(
+                "invalid function name `{fn_name}` for LLVM IR extraction (must match ^[A-Za-z_][A-Za-z0-9_]*$)"
+            ),
+        ));
     }
-    Err(RefinementError::new(
-        err_code,
-        format!("function `@{fn_name}` definition not found in LLVM IR"),
-    ))
+    let expected_global = format!("@{fn_name}");
+    let lines: Vec<&str> = ir.lines().collect();
+    let mut matches: Vec<(String, Vec<String>)> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let Ok(uncommented) = strip_llvm_line_comment_quote_aware(lines[idx]) else {
+            return Err(RefinementError::new(
+                err_code,
+                format!("unclosed quote in LLVM IR line {} while scanning for `@{fn_name}`", idx + 1),
+            ));
+        };
+        let stripped = uncommented.trim();
+        let is_define_start = stripped.starts_with("define")
+            && stripped.as_bytes().get(6).is_some_and(u8::is_ascii_whitespace);
+        if !is_define_start {
+            idx += 1;
+            continue;
+        }
+
+        let mut header = stripped.to_string();
+        let mut cur = idx;
+        let open_brace_pos = loop {
+            if let Some(pos) = find_define_body_open_brace(&header) {
+                break pos;
+            }
+            cur += 1;
+            if cur >= lines.len() {
+                return Err(RefinementError::new(
+                    err_code,
+                    format!("unterminated LLVM IR `define` header while scanning for `@{fn_name}`"),
+                ));
+            }
+            let Ok(next_u) = strip_llvm_line_comment_quote_aware(lines[cur]) else {
+                return Err(RefinementError::new(
+                    err_code,
+                    format!(
+                        "unclosed quote in LLVM IR `define` header line {} while scanning for `@{fn_name}`",
+                        cur + 1
+                    ),
+                ));
+            };
+            let next_s = next_u.trim();
+            if !next_s.is_empty() {
+                header.push(' ');
+                header.push_str(next_s);
+            }
+        };
+
+        let header_only = header[..open_brace_pos].trim().to_string();
+        let trailing_after_open = &header[open_brace_pos + 1..];
+        let mut body: Vec<String> = Vec::new();
+        let mut brace_depth = 1usize;
+
+        match scan_llvm_braces_quote_aware(trailing_after_open, &mut brace_depth) {
+            Err(()) => {
+                return Err(RefinementError::new(
+                    err_code,
+                    format!("malformed braces or quote on `define` opening line while scanning for `@{fn_name}`"),
+                ));
+            }
+            Ok(Some(close_pos)) => {
+                let before_close = trailing_after_open[..close_pos].trim();
+                if !before_close.is_empty() {
+                    body.push(before_close.to_string());
+                }
+                let after_close = trailing_after_open[close_pos + 1..].trim();
+                if !after_close.is_empty() {
+                    return Err(RefinementError::new(
+                        err_code,
+                        format!("unexpected trailing tokens after closing `}}` on `define` line while scanning for `@{fn_name}`"),
+                    ));
+                }
+            }
+            Ok(None) => {
+                let trailing_trimmed = trailing_after_open.trim();
+                if !trailing_trimmed.is_empty() {
+                    body.push(trailing_trimmed.to_string());
+                }
+                loop {
+                    cur += 1;
+                    if cur >= lines.len() {
+                        return Err(RefinementError::new(
+                            err_code,
+                            format!("unterminated LLVM IR `define` body (missing closing `}}`) while scanning for `@{fn_name}`"),
+                        ));
+                    }
+                    let Ok(b_uncommented) = strip_llvm_line_comment_quote_aware(lines[cur]) else {
+                        return Err(RefinementError::new(
+                            err_code,
+                            format!(
+                                "unclosed quote in LLVM IR body line {} while scanning for `@{fn_name}`",
+                                cur + 1
+                            ),
+                        ));
+                    };
+                    match scan_llvm_braces_quote_aware(b_uncommented, &mut brace_depth) {
+                        Err(()) => {
+                            return Err(RefinementError::new(
+                                err_code,
+                                format!(
+                                    "malformed braces or quote in LLVM IR body line {} while scanning for `@{fn_name}`",
+                                    cur + 1
+                                ),
+                            ));
+                        }
+                        Ok(Some(close_pos)) => {
+                            let before_close = b_uncommented[..close_pos].trim();
+                            if !before_close.is_empty() {
+                                body.push(before_close.to_string());
+                            }
+                            let after_close = b_uncommented[close_pos + 1..].trim();
+                            if !after_close.is_empty() {
+                                return Err(RefinementError::new(
+                                    err_code,
+                                    format!(
+                                        "unexpected trailing tokens after closing `}}` at line {} while scanning for `@{fn_name}`",
+                                        cur + 1
+                                    ),
+                                ));
+                            }
+                            break;
+                        }
+                        Ok(None) => {
+                            body.push(lines[cur].to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        if parse_llvm_define_global_name(&header_only).as_deref() == Some(expected_global.as_str()) {
+            matches.push((header_only, body));
+        }
+        idx = cur + 1;
+    }
+
+    match matches.len() {
+        1 => Ok(matches.into_iter().next().unwrap()),
+        0 => Err(RefinementError::new(
+            err_code,
+            format!("function `@{fn_name}` definition not found in LLVM IR"),
+        )),
+        n => Err(RefinementError::new(
+            err_code,
+            format!("duplicate LLVM IR definition for `@{fn_name}` ({n} definitions found)"),
+        )),
+    }
 }
 
 fn split_top_level_commas(s: &str) -> Result<Vec<String>, RefinementError> {
@@ -940,12 +1346,23 @@ pub fn verify_llvm_ir_fixed_unbounded_abi(
 ) -> Result<(), RefinementError> {
     let (header, _body) =
         extract_llvm_fn_header_and_body(ir, fn_name, E_CALL_ABI_SIGNATURE_MISMATCH)?;
-    let (sym_start, lparen_idx) = find_llvm_fn_symbol_pos(&header, fn_name).ok_or_else(|| {
-        RefinementError::new(
+    let (sym_start, sym_end, lparen_idx) =
+        parse_llvm_define_global_span(&header).ok_or_else(|| {
+            RefinementError::new(
+                E_CALL_ABI_SIGNATURE_MISMATCH,
+                format!("{role} LLVM IR missing `@{fn_name}(...)` definition header"),
+            )
+        })?;
+    let expected_global = format!("@{fn_name}");
+    if header[sym_start..sym_end] != expected_global {
+        return Err(RefinementError::new(
             E_CALL_ABI_SIGNATURE_MISMATCH,
-            format!("{role} LLVM IR missing `@{fn_name}(...)` definition header"),
-        )
-    })?;
+            format!(
+                "{role} LLVM IR extracted header symbol `{}` != expected `{expected_global}`",
+                &header[sym_start..sym_end]
+            ),
+        ));
+    }
     let ret_prefix = header[..sym_start].trim();
     if ret_prefix.split_whitespace().last() != Some("i64") {
         return Err(RefinementError::new(
@@ -953,29 +1370,13 @@ pub fn verify_llvm_ir_fixed_unbounded_abi(
             format!("{role} LLVM IR `@{fn_name}` return type must be `i64` (got `{ret_prefix}`)"),
         ));
     }
-    let after_lparen = &header[lparen_idx + 1..];
-    let mut depth = 1usize;
-    let mut rparen_rel = None;
-    for (rel, ch) in after_lparen.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    rparen_rel = Some(rel);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let rparen_rel = rparen_rel.ok_or_else(|| {
+    let rparen_idx = find_matching_rparen_quote_aware(&header, lparen_idx).ok_or_else(|| {
         RefinementError::new(
             E_CALL_ABI_SIGNATURE_MISMATCH,
             format!("{role} LLVM IR `@{fn_name}` has unclosed parameter list"),
         )
     })?;
-    let params = split_top_level_commas(&after_lparen[..rparen_rel])?;
+    let params = split_top_level_commas(&header[lparen_idx + 1..rparen_idx])?;
     if params.len() != 3 {
         return Err(RefinementError::new(
             E_CALL_ABI_SIGNATURE_MISMATCH,
@@ -1082,10 +1483,11 @@ fn line_has_llvm_word_outside_quotes(line: &str, word: &str) -> bool {
     false
 }
 
-/// Closed allowlist of pure, total, non-looping LLVM scalar/vector intrinsics permitted inside
-/// a `LoopFreeBothSides` function body (`R42-P1-B`). ALL user helper calls, indirect calls,
-/// inline `asm`, and non-allowlisted intrinsics fail closed!
-const ALLOWED_PURE_LLVM_INTRINSIC_PREFIXES: &[&str] = &[
+/// Closed allowlist of pure, total, non-looping single-type-parameter LLVM scalar/vector
+/// intrinsics (`<family>.<ty>`) permitted inside a `LoopFreeBothSides` function body
+/// (`R42-P1-B`, `R43-P2-1`). ALL user helper calls, indirect calls, inline `asm`, and
+/// non-allowlisted or suffix-mangled intrinsics fail closed!
+const ALLOWED_PURE_LLVM_INTRINSIC_SINGLE_TY_FAMILIES: &[&str] = &[
     "@llvm.ctpop.",
     "@llvm.ctlz.",
     "@llvm.cttz.",
@@ -1103,23 +1505,122 @@ const ALLOWED_PURE_LLVM_INTRINSIC_PREFIXES: &[&str] = &[
     "@llvm.uadd.sat.",
     "@llvm.ssub.sat.",
     "@llvm.sadd.sat.",
-    "@llvm.vector.reduce.",
+];
+/// Closed two-type-parameter pure LLVM integer comparison intrinsics (`<family>.<ty1>.<ty2>`).
+const ALLOWED_PURE_LLVM_INTRINSIC_TWO_TY_FAMILIES: &[&str] = &["@llvm.scmp.", "@llvm.ucmp."];
+/// Closed vector reduction sub-opcodes for `@llvm.vector.reduce.<op>.<vty>`.
+const ALLOWED_LLVM_VECTOR_REDUCE_OPS: &[&str] = &[
+    "add", "mul", "and", "or", "xor", "smax", "smin", "umax", "umin",
 ];
 const ALLOWED_PURE_LLVM_INTRINSIC_EXACT: &[&str] = &["@llvm.assume"];
+
+/// Closed set of LLVM fixed integer vector types (`v2i1`..`v64i64`, `R43-P2-1`).
+fn is_closed_llvm_vec_int_ty(ty: &str) -> bool {
+    let Some(rest) = ty.strip_prefix('v') else {
+        return false;
+    };
+    let Some(i_pos) = rest.find('i') else {
+        return false;
+    };
+    let lanes = &rest[..i_pos];
+    let elem = &rest[i_pos..];
+    matches!(lanes, "2" | "4" | "8" | "16" | "32" | "64")
+        && matches!(elem, "i1" | "i8" | "i16" | "i32" | "i64")
+}
+
+/// Closed set of LLVM scalar or fixed vector integer types (`i1`, `i8`, `i16`, `i32`, `i64`,
+/// `v2i8`..`v64i64`, `R43-P2-1`). Rejects arbitrary trailing suffix characters like `i64_evil`.
+fn is_closed_llvm_int_or_vec_ty(ty: &str) -> bool {
+    matches!(ty, "i1" | "i8" | "i16" | "i32" | "i64") || is_closed_llvm_vec_int_ty(ty)
+}
 
 fn is_allowed_pure_llvm_intrinsic(callee: &str) -> bool {
     if ALLOWED_PURE_LLVM_INTRINSIC_EXACT.contains(&callee) {
         return true;
     }
-    ALLOWED_PURE_LLVM_INTRINSIC_PREFIXES.iter().any(|prefix| {
-        callee.strip_prefix(prefix).is_some_and(|suffix| {
-            !suffix.is_empty()
-                && suffix
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+    if ALLOWED_PURE_LLVM_INTRINSIC_SINGLE_TY_FAMILIES
+        .iter()
+        .any(|prefix| {
+            callee
+                .strip_prefix(prefix)
+                .is_some_and(is_closed_llvm_int_or_vec_ty)
         })
-    })
+    {
+        return true;
+    }
+    if ALLOWED_PURE_LLVM_INTRINSIC_TWO_TY_FAMILIES
+        .iter()
+        .any(|prefix| {
+            callee.strip_prefix(prefix).is_some_and(|rest| {
+                rest.split_once('.')
+                    .is_some_and(|(t1, t2)| {
+                        is_closed_llvm_int_or_vec_ty(t1) && is_closed_llvm_int_or_vec_ty(t2)
+                    })
+            })
+        })
+    {
+        return true;
+    }
+    if let Some(rest) = callee.strip_prefix("@llvm.vector.reduce.") {
+        return rest.split_once('.').is_some_and(|(op, vty)| {
+            ALLOWED_LLVM_VECTOR_REDUCE_OPS.contains(&op) && is_closed_llvm_vec_int_ty(vty)
+        });
+    }
+    false
 }
+
+/// Closed allowlist of pure non-control-flow LLVM SSA/memory opcodes permitted inside a
+/// `LoopFreeBothSides` function body (`R43-P2-1`). Any unrecognized opcode fails closed!
+const ALLOWED_PURE_NON_CONTROL_FLOW_LLVM_OPCODES: &[&str] = &[
+    "add",
+    "sub",
+    "mul",
+    "udiv",
+    "sdiv",
+    "urem",
+    "srem",
+    "shl",
+    "lshr",
+    "ashr",
+    "and",
+    "or",
+    "xor",
+    "icmp",
+    "fcmp",
+    "select",
+    "phi",
+    "getelementptr",
+    "load",
+    "store",
+    "alloca",
+    "trunc",
+    "zext",
+    "sext",
+    "bitcast",
+    "ptrtoint",
+    "inttoptr",
+    "extractelement",
+    "insertelement",
+    "shufflevector",
+    "extractvalue",
+    "insertvalue",
+    "freeze",
+    "fence",
+    "fadd",
+    "fsub",
+    "fmul",
+    "fdiv",
+    "frem",
+    "fneg",
+    "uitofp",
+    "sitofp",
+    "fptoui",
+    "fptosi",
+    "fptrunc",
+    "fpext",
+    "atomicrmw",
+    "cmpxchg",
+];
 
 /// Strips an optional `%<ssa_id> = ` LHS assignment from a trimmed LLVM IR instruction,
 /// returning `Some((had_lhs, rhs))` or `None` if malformed.
@@ -1586,10 +2087,45 @@ pub fn llvm_ir_function_is_loop_free(ir: &str, fn_name: &str) -> Result<bool, Re
         let op2 = ws.next();
 
         match (had_lhs, op1, op2) {
-            (false, "ret" | "unreachable" | "resume", _) => {
+            (false, "ret", Some(ty_tok)) => {
+                let rest_after_ret = rhs["ret".len()..].trim();
+                let valid_ret = if ty_tok == "void" || ty_tok == "void," {
+                    let after_void = rest_after_ret["void".len()..].trim();
+                    after_void.is_empty() || after_void.starts_with(", !")
+                } else {
+                    // `ret <ty> <val>` requires at least a second token after `<ty>`
+                    ws.next().is_some()
+                };
+                if !valid_ret {
+                    return Ok(false);
+                }
                 if let Some(b) = blocks.get_mut(&cur_label) {
                     b.terminated = true;
                 }
+            }
+            (false, "ret", None) => {
+                return Ok(false);
+            }
+            (false, "unreachable", _) => {
+                let rest_after = rhs["unreachable".len()..].trim();
+                if !(rest_after.is_empty() || rest_after.starts_with(", !")) {
+                    return Ok(false);
+                }
+                if let Some(b) = blocks.get_mut(&cur_label) {
+                    b.terminated = true;
+                }
+            }
+            (false, "resume", Some(_)) => {
+                // `resume <ty> <val>` requires at least `<ty>` and `<val>`
+                if ws.next().is_none() {
+                    return Ok(false);
+                }
+                if let Some(b) = blocks.get_mut(&cur_label) {
+                    b.terminated = true;
+                }
+            }
+            (false, "resume", None) => {
+                return Ok(false);
             }
             (true, "ret" | "br" | "switch" | "unreachable" | "resume", _) => {
                 // Terminators cannot carry an SSA `%x =` assignment -> fail closed!
@@ -1667,7 +2203,14 @@ pub fn llvm_ir_function_is_loop_free(ir: &str, fn_name: &str) -> Result<bool, Re
             (_, "tail" | "musttail" | "notail", _) => {
                 return Ok(false);
             }
-            _ => {}
+            (true, "store" | "fence", _) => {
+                return Ok(false);
+            }
+            (_, opcode, _) => {
+                if !ALLOWED_PURE_NON_CONTROL_FLOW_LLVM_OPCODES.contains(&opcode) {
+                    return Ok(false);
+                }
+            }
         }
     }
 
@@ -1771,6 +2314,383 @@ fn validate_native_contract_digest(val: &str, field_name: &str) -> Result<(), Re
     })
 }
 
+/// Verified reference LLVM definedness bounds over the admitted native PCC call domain
+/// (`R43-P1-4`).
+///
+/// Guarantees that `ref_src` uses ONLY total `NobleMemSem` constructs (zero `f64`/`fptosi`,
+/// zero `sdiv`/`srem`, zero unprovable dynamic buffer accesses) and that every
+/// `getelementptr inbounds` + load/store stays strictly within `[rdi, rdi + rdx_len)` and
+/// `[rsi, rsi + out_bytes)` with zero signed/unsigned 64-bit scaling overflow whenever
+/// `ref_required_in_bytes <= rdx_len <= ref_max_n` and `out_bytes >= ref_required_out_bytes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefDefinednessBounds {
+    pub ref_required_in_bytes: u64,
+    pub ref_required_out_bytes: u64,
+    pub ref_max_n: u64,
+}
+
+/// Proves reference LLVM definedness over the admitted native PCC call domain (`R43-P1-4`):
+/// - Parses `ref_src` through total `parse_pcc_mem_ssa_function` (failing closed with
+///   `E_CALL_REF_DEFINEDNESS_UNPROVED` on `f64`, `fptosi`, `sdiv`, `srem`, pointer casts,
+///   unsupported calls, or unprovable dynamic indices).
+/// - Verifies exact 3-argument parameter kinds `[BufU8|BufWord64, BufWord64|BufU8, I64]` matching
+///   `expected_binding`'s committed `rdi_align_bytes` / `rsi_align_bytes`.
+/// - Exhaustively inspects every `PccMemParam` and `PccMemAccessSummary` (`PccMemAccessOrigin` &
+///   `PccMemLoopBound` with ZERO wildcards) to derive exact non-overflowing
+///   `(ref_required_in_bytes, ref_required_out_bytes, ref_max_n)` strictly `< 2^62`.
+pub fn verify_and_derive_ref_definedness_bounds(
+    ref_src: &str,
+    fn_name: &str,
+    expected_binding: &NativePccContractBinding,
+) -> Result<RefDefinednessBounds, RefinementError> {
+    let ref_pcc_fn = parse_pcc_mem_ssa_function(ref_src, fn_name).map_err(|e| {
+        RefinementError::new(
+            E_CALL_REF_DEFINEDNESS_UNPROVED,
+            format!(
+                "reference `{fn_name}` failed total NobleMemSem definedness parse (rejects f64/fptosi/sdiv/srem/unprovable accesses): {}",
+                e.message
+            ),
+        )
+        .with_details(json!({
+            "fn_name": fn_name,
+            "verified": false,
+            "call_admitted": false,
+            "store_modified": false,
+        }))
+    })?;
+
+    if ref_pcc_fn.params.len() != 3 {
+        return Err(RefinementError::new(
+            E_CALL_REF_DEFINEDNESS_UNPROVED,
+            format!(
+                "reference `{fn_name}` has {} parameters (expected exact 3-arg `(buf/buf.u8, buf/buf.u8, i64)`)",
+                ref_pcc_fn.params.len()
+            ),
+        ));
+    }
+
+    let rdi_stride: u64 = match ref_pcc_fn.params[0].kind {
+        PccMemParamKind::BufU8 => 1,
+        PccMemParamKind::BufWord64 => 8,
+        PccMemParamKind::I64 => {
+            return Err(RefinementError::new(
+                E_CALL_REF_DEFINEDNESS_UNPROVED,
+                format!("reference `{fn_name}` param 0 is scalar `i64` (expected buffer in rdi)"),
+            ));
+        }
+    };
+    let rsi_stride: u64 = match ref_pcc_fn.params[1].kind {
+        PccMemParamKind::BufU8 => 1,
+        PccMemParamKind::BufWord64 => 8,
+        PccMemParamKind::I64 => {
+            return Err(RefinementError::new(
+                E_CALL_REF_DEFINEDNESS_UNPROVED,
+                format!("reference `{fn_name}` param 1 is scalar `i64` (expected buffer in rsi)"),
+            ));
+        }
+    };
+    match ref_pcc_fn.params[2].kind {
+        PccMemParamKind::I64 => {}
+        other => {
+            return Err(RefinementError::new(
+                E_CALL_REF_DEFINEDNESS_UNPROVED,
+                format!("reference `{fn_name}` param 2 has kind `{other:?}` (expected `i64` in rdx)"),
+            ));
+        }
+    }
+
+    if rdi_stride != expected_binding.rdi_align_bytes()
+        || rsi_stride != expected_binding.rsi_align_bytes()
+    {
+        return Err(RefinementError::new(
+            E_CALL_REF_DEFINEDNESS_UNPROVED,
+            format!(
+                "reference `{fn_name}` buffer parameter strides (rdi={rdi_stride}, rsi={rsi_stride}) disagree with native PCC binding alignments (rdi={}, rsi={})",
+                expected_binding.rdi_align_bytes(),
+                expected_binding.rsi_align_bytes()
+            ),
+        ));
+    }
+
+    for param in &ref_pcc_fn.params {
+        let PccMemParam {
+            id: _,
+            name,
+            kind: _,
+            read: _,
+            written: _,
+            max_const_elem_idx: _,
+            has_dynamic_idx: _,
+            max_const_slice_base_elems: _,
+            const_idx_overflow,
+        } = param;
+        if *const_idx_overflow {
+            return Err(RefinementError::new(
+                E_CALL_REF_DEFINEDNESS_UNPROVED,
+                format!(
+                    "reference `{fn_name}` buffer parameter `{name}` has constant index/slice offset overflow"
+                ),
+            ));
+        }
+    }
+
+    let mut ref_required_in_bytes: u64 = 0;
+    let mut ref_required_out_bytes: u64 = 0;
+    let mut uses_rdx_input_loop = false;
+
+    for access in &ref_pcc_fn.accesses {
+        let PccMemAccessSummary {
+            buf_param_id,
+            is_write,
+            elem_stride,
+            origin,
+        } = access;
+
+        match *buf_param_id {
+            0 => {
+                if *is_write {
+                    return Err(RefinementError::new(
+                        E_CALL_REF_DEFINEDNESS_UNPROVED,
+                        format!(
+                            "reference `{fn_name}` writes to read-only input buffer param 0 (rdi)"
+                        ),
+                    ));
+                }
+                if *elem_stride != rdi_stride {
+                    return Err(RefinementError::new(
+                        E_CALL_REF_DEFINEDNESS_UNPROVED,
+                        format!(
+                            "reference `{fn_name}` param 0 access stride ({elem_stride}) disagrees with declared stride ({rdi_stride})"
+                        ),
+                    ));
+                }
+                match origin {
+                    PccMemAccessOrigin::Const { elem_idx } => {
+                        if (*elem_idx as i64) < 0 {
+                            return Err(RefinementError::new(
+                                E_CALL_REF_DEFINEDNESS_UNPROVED,
+                                format!(
+                                    "reference `{fn_name}` param 0 has negative constant element index ({})",
+                                    *elem_idx as i64
+                                ),
+                            ));
+                        }
+                        let end_bytes_u128 =
+                            (u128::from(*elem_idx) + 1u128) * u128::from(rdi_stride);
+                        if end_bytes_u128 >= u128::from(UNBOUNDED_MAX_N_EXCLUSIVE) {
+                            return Err(RefinementError::new(
+                                E_CALL_REF_DEFINEDNESS_UNPROVED,
+                                format!(
+                                    "reference `{fn_name}` param 0 constant access end ({end_bytes_u128} bytes) >= UNBOUNDED_MAX_N_EXCLUSIVE ({UNBOUNDED_MAX_N_EXCLUSIVE}) — potential GEP inbounds overflow"
+                                ),
+                            ));
+                        }
+                        ref_required_in_bytes = ref_required_in_bytes.max(end_bytes_u128 as u64);
+                    }
+                    PccMemAccessOrigin::LoopIv {
+                        bound,
+                        offset_elems,
+                    } => match bound {
+                        PccMemLoopBound::Literal(k) => {
+                            if (*k as i64) < 0 || (*offset_elems as i64) < 0 {
+                                return Err(RefinementError::new(
+                                    E_CALL_REF_DEFINEDNESS_UNPROVED,
+                                    format!(
+                                        "reference `{fn_name}` param 0 literal loop access has negative bound/offset (k={}, off={})",
+                                        *k as i64, *offset_elems as i64
+                                    ),
+                                ));
+                            }
+                            if *k > 0 {
+                                let end_elems_u128 = u128::from(*k) + u128::from(*offset_elems);
+                                let end_bytes_u128 = end_elems_u128 * u128::from(rdi_stride);
+                                if end_bytes_u128 >= u128::from(UNBOUNDED_MAX_N_EXCLUSIVE) {
+                                    return Err(RefinementError::new(
+                                        E_CALL_REF_DEFINEDNESS_UNPROVED,
+                                        format!(
+                                            "reference `{fn_name}` param 0 literal loop access end ({end_bytes_u128} bytes) >= UNBOUNDED_MAX_N_EXCLUSIVE ({UNBOUNDED_MAX_N_EXCLUSIVE})"
+                                        ),
+                                    ));
+                                }
+                                ref_required_in_bytes =
+                                    ref_required_in_bytes.max(end_bytes_u128 as u64);
+                            }
+                        }
+                        PccMemLoopBound::Param(pid) => {
+                            if *pid != 2 || *offset_elems != 0 {
+                                return Err(RefinementError::new(
+                                    E_CALL_REF_DEFINEDNESS_UNPROVED,
+                                    format!(
+                                        "reference `{fn_name}` param 0 dynamic loop access requires bound=param[2] (%rdx) with offset_elems=0 (got pid={pid}, offset_elems={offset_elems})"
+                                    ),
+                                ));
+                            }
+                            // Call admission enforces byte range `[rdi, rdi + rdx_len)`. A loop
+                            // `0..rdx_len` indexing 8-byte `BufWord64` elements would touch
+                            // `8 * rdx_len > rdx_len` bytes -> FAIL CLOSED unless stride == 1!
+                            if rdi_stride != 1 {
+                                return Err(RefinementError::new(
+                                    E_CALL_REF_DEFINEDNESS_UNPROVED,
+                                    format!(
+                                        "reference `{fn_name}` param 0 is BufWord64 (stride 8) indexed by %rdx loop IV, exceeding byte-length range [rdi, rdi + rdx_len)"
+                                    ),
+                                ));
+                            }
+                            uses_rdx_input_loop = true;
+                        }
+                    },
+                    PccMemAccessOrigin::ScalarParam {
+                        param_id: _,
+                        offset_elems: _,
+                    }
+                    | PccMemAccessOrigin::LoopBoundParam {
+                        param_id: _,
+                        offset_elems: _,
+                    }
+                    | PccMemAccessOrigin::MonotoneLoopAcc {
+                        bound: _,
+                        offset_elems: _,
+                    } => {
+                        return Err(RefinementError::new(
+                            E_CALL_REF_DEFINEDNESS_UNPROVED,
+                            format!(
+                                "reference `{fn_name}` param 0 uses unproved dynamic access origin `{origin:?}`"
+                            ),
+                        ));
+                    }
+                }
+            }
+            1 => {
+                if *elem_stride != rsi_stride {
+                    return Err(RefinementError::new(
+                        E_CALL_REF_DEFINEDNESS_UNPROVED,
+                        format!(
+                            "reference `{fn_name}` param 1 access stride ({elem_stride}) disagrees with declared stride ({rsi_stride})"
+                        ),
+                    ));
+                }
+                match origin {
+                    PccMemAccessOrigin::Const { elem_idx } => {
+                        if (*elem_idx as i64) < 0 {
+                            return Err(RefinementError::new(
+                                E_CALL_REF_DEFINEDNESS_UNPROVED,
+                                format!(
+                                    "reference `{fn_name}` param 1 has negative constant element index ({})",
+                                    *elem_idx as i64
+                                ),
+                            ));
+                        }
+                        let end_bytes_u128 =
+                            (u128::from(*elem_idx) + 1u128) * u128::from(rsi_stride);
+                        if end_bytes_u128 >= u128::from(UNBOUNDED_MAX_N_EXCLUSIVE) {
+                            return Err(RefinementError::new(
+                                E_CALL_REF_DEFINEDNESS_UNPROVED,
+                                format!(
+                                    "reference `{fn_name}` param 1 constant access end ({end_bytes_u128} bytes) >= UNBOUNDED_MAX_N_EXCLUSIVE ({UNBOUNDED_MAX_N_EXCLUSIVE})"
+                                ),
+                            ));
+                        }
+                        ref_required_out_bytes = ref_required_out_bytes.max(end_bytes_u128 as u64);
+                    }
+                    PccMemAccessOrigin::LoopIv {
+                        bound: PccMemLoopBound::Literal(k),
+                        offset_elems,
+                    } => {
+                        if (*k as i64) < 0 || (*offset_elems as i64) < 0 {
+                            return Err(RefinementError::new(
+                                E_CALL_REF_DEFINEDNESS_UNPROVED,
+                                format!(
+                                    "reference `{fn_name}` param 1 literal loop access has negative bound/offset (k={}, off={})",
+                                    *k as i64, *offset_elems as i64
+                                ),
+                            ));
+                        }
+                        if *k > 0 {
+                            let end_elems_u128 = u128::from(*k) + u128::from(*offset_elems);
+                            let end_bytes_u128 = end_elems_u128 * u128::from(rsi_stride);
+                            if end_bytes_u128 >= u128::from(UNBOUNDED_MAX_N_EXCLUSIVE) {
+                                return Err(RefinementError::new(
+                                    E_CALL_REF_DEFINEDNESS_UNPROVED,
+                                    format!(
+                                        "reference `{fn_name}` param 1 literal loop access end ({end_bytes_u128} bytes) >= UNBOUNDED_MAX_N_EXCLUSIVE ({UNBOUNDED_MAX_N_EXCLUSIVE})"
+                                    ),
+                                ));
+                            }
+                            ref_required_out_bytes =
+                                ref_required_out_bytes.max(end_bytes_u128 as u64);
+                        }
+                    }
+                    PccMemAccessOrigin::LoopIv {
+                        bound: PccMemLoopBound::Param(_),
+                        offset_elems: _,
+                    }
+                    | PccMemAccessOrigin::ScalarParam {
+                        param_id: _,
+                        offset_elems: _,
+                    }
+                    | PccMemAccessOrigin::LoopBoundParam {
+                        param_id: _,
+                        offset_elems: _,
+                    }
+                    | PccMemAccessOrigin::MonotoneLoopAcc {
+                        bound: _,
+                        offset_elems: _,
+                    } => {
+                        return Err(RefinementError::new(
+                            E_CALL_REF_DEFINEDNESS_UNPROVED,
+                            format!(
+                                "reference `{fn_name}` param 1 (rsi output buffer) requires statically bounded accesses only (rejected `{origin:?}`)"
+                            ),
+                        ));
+                    }
+                }
+            }
+            other_id => {
+                return Err(RefinementError::new(
+                    E_CALL_REF_DEFINEDNESS_UNPROVED,
+                    format!(
+                        "reference `{fn_name}` accesses unexpected buffer param id {other_id}"
+                    ),
+                ));
+            }
+        }
+    }
+
+    if ref_required_out_bytes > expected_binding.required_out_bytes() {
+        return Err(RefinementError::new(
+            E_CALL_REF_DEFINEDNESS_UNPROVED,
+            format!(
+                "reference `{fn_name}` output footprint ({ref_required_out_bytes} bytes) exceeds native PCC binding required_out_bytes ({})",
+                expected_binding.required_out_bytes()
+            ),
+        ));
+    }
+
+    let ref_max_n = if rdi_stride == 8 && uses_rdx_input_loop {
+        expected_binding
+            .native_max_admissible_len()
+            .min((UNBOUNDED_MAX_N_EXCLUSIVE - 1) / 8)
+    } else {
+        expected_binding
+            .native_max_admissible_len()
+            .min(DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN)
+    };
+    if ref_max_n == 0 || ref_required_in_bytes > ref_max_n {
+        return Err(RefinementError::new(
+            E_CALL_REF_DEFINEDNESS_UNPROVED,
+            format!(
+                "reference `{fn_name}` derived invalid definedness length domain [{ref_required_in_bytes}, {ref_max_n}]"
+            ),
+        ));
+    }
+
+    Ok(RefDefinednessBounds {
+        ref_required_in_bytes,
+        ref_required_out_bytes,
+        ref_max_n,
+    })
+}
+
 /// Closed call-admission contract enum committed exhaustively into every [`RefinementRecord`]
 /// and `record_blake3` -> `store_blake3` (`R39-P1-1`).
 ///
@@ -1792,26 +2712,30 @@ pub enum RefinementCallAdmissionContract {
     /// Native machine-code PCC fixed-output-footprint contract authenticated from a verified
     /// `VerifyMemPccReceipt` (`ProofMode::Unbounded | Avx2Unbounded | Avx512Unbounded`) AND a
     /// hash-pinned `PinnedMemProofManifest` (`R40-P1-1`, `R40-P1-2`, `R40-P1-3`, `R41-P1-1`,
-    /// `R41-P1-4`, `R41-P1-5`).
+    /// `R41-P1-4`, `R41-P1-5`, `R43-P1-4`).
     NativePccFixedOut {
-        code_blake3: String,
-        stmt_blake3: String,
-        semantics_blake3: String,
-        export_blake3: String,
-        certified_impl_entry_hash: String,
-        certified_raw_ssa_blake3: String,
+        code_blake3: Box<str>,
+        stmt_blake3: Box<str>,
+        semantics_blake3: Box<str>,
+        export_blake3: Box<str>,
+        certified_impl_entry_hash: Box<str>,
+        certified_raw_ssa_blake3: Box<str>,
         native_max_admissible_len: u64,
         required_out_bytes: u64,
         required_stack_bytes: u64,
         rdi_align_bytes: u64,
         rsi_align_bytes: u64,
+        ref_required_in_bytes: u64,
+        ref_required_out_bytes: u64,
+        ref_max_n: u64,
         independent_kernel_verified: bool,
     },
 }
 
 impl RefinementCallAdmissionContract {
     /// Returns `true` ONLY for a `NativePccFixedOut` contract with
-    /// `independent_kernel_verified == true`, valid `native_max_admissible_len`, valid power-of-two
+    /// `independent_kernel_verified == true`, valid `native_max_admissible_len`, valid
+    /// `ref_required_in_bytes`/`ref_required_out_bytes`/`ref_max_n`, valid power-of-two
     /// alignments, and non-placeholder 64-hex pinned digests.
     pub fn is_native_pcc_call_admissible(&self) -> bool {
         match self {
@@ -1824,14 +2748,21 @@ impl RefinementCallAdmissionContract {
                 certified_impl_entry_hash,
                 certified_raw_ssa_blake3,
                 native_max_admissible_len,
-                required_out_bytes: _,
+                required_out_bytes,
                 required_stack_bytes: _,
                 rdi_align_bytes,
                 rsi_align_bytes,
+                ref_required_in_bytes,
+                ref_required_out_bytes,
+                ref_max_n,
                 independent_kernel_verified,
             } => {
                 *independent_kernel_verified
                     && *native_max_admissible_len <= DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN
+                    && *ref_required_out_bytes <= *required_out_bytes
+                    && *ref_max_n > 0
+                    && *ref_max_n <= *native_max_admissible_len
+                    && *ref_required_in_bytes <= *ref_max_n
                     && rdi_align_bytes.is_power_of_two()
                     && rsi_align_bytes.is_power_of_two()
                     && validate_non_placeholder_digest(code_blake3, "code_blake3").is_ok()
@@ -2436,28 +3367,104 @@ impl NativePccContractBinding {
         validate_native_contract_digest(&certified_impl_entry_hash, "certified_impl_entry_hash")?;
         validate_native_contract_digest(&actual_ssa_blake3, "certified_raw_ssa_blake3")?;
 
+        let mode_isa = proof_mode.required_isa();
+        let effective_requires_avx512bw = *requires_avx512bw || mode_isa.requires_avx512bw;
+        let effective_requires_avx2_popcnt = *requires_avx2_popcnt
+            || effective_requires_avx512bw
+            || (mode_isa.requires_avx2 && mode_isa.requires_popcnt);
+
         Ok(Self {
             fn_name: fn_name.clone(),
             certified_impl_entry_hash: certified_impl_entry_hash.clone(),
             certified_raw_ssa_blake3: actual_ssa_blake3.clone(),
             proof_scope: proof_scope.clone(),
-            requires_avx2_popcnt: *requires_avx2_popcnt || proof_mode.requires_avx2_popcnt(),
-            requires_avx512bw: *requires_avx512bw || proof_mode.requires_avx512bw(),
+            requires_avx2_popcnt: effective_requires_avx2_popcnt,
+            requires_avx512bw: effective_requires_avx512bw,
             contract: RefinementCallAdmissionContract::NativePccFixedOut {
-                code_blake3,
-                stmt_blake3: stmt_blake3.clone(),
-                semantics_blake3: semantics_blake3.clone(),
-                export_blake3: pinned_export.to_string(),
-                certified_impl_entry_hash,
-                certified_raw_ssa_blake3: actual_ssa_blake3,
+                code_blake3: code_blake3.into_boxed_str(),
+                stmt_blake3: stmt_blake3.clone().into_boxed_str(),
+                semantics_blake3: semantics_blake3.clone().into_boxed_str(),
+                export_blake3: pinned_export.to_string().into_boxed_str(),
+                certified_impl_entry_hash: certified_impl_entry_hash.into_boxed_str(),
+                certified_raw_ssa_blake3: actual_ssa_blake3.into_boxed_str(),
                 native_max_admissible_len,
                 required_out_bytes,
                 required_stack_bytes,
                 rdi_align_bytes: abi_profile.rdi_align_bytes,
                 rsi_align_bytes: abi_profile.rsi_align_bytes,
+                ref_required_in_bytes: 0,
+                ref_required_out_bytes: required_out_bytes,
+                ref_max_n: native_max_admissible_len,
                 independent_kernel_verified: true,
             },
         })
+    }
+
+    /// Returns a cloned [`RefinementCallAdmissionContract::NativePccFixedOut`] with verified
+    /// reference LLVM definedness bounds committed (`R43-P1-4`).
+    pub fn contract_with_ref_bounds(
+        &self,
+        bounds: RefDefinednessBounds,
+    ) -> Result<RefinementCallAdmissionContract, RefinementError> {
+        let RefDefinednessBounds {
+            ref_required_in_bytes,
+            ref_required_out_bytes,
+            ref_max_n,
+        } = bounds;
+        match &self.contract {
+            RefinementCallAdmissionContract::NativePccFixedOut {
+                code_blake3,
+                stmt_blake3,
+                semantics_blake3,
+                export_blake3,
+                certified_impl_entry_hash,
+                certified_raw_ssa_blake3,
+                native_max_admissible_len,
+                required_out_bytes,
+                required_stack_bytes,
+                rdi_align_bytes,
+                rsi_align_bytes,
+                ref_required_in_bytes: _,
+                ref_required_out_bytes: _,
+                ref_max_n: _,
+                independent_kernel_verified,
+            } => {
+                if ref_required_out_bytes > *required_out_bytes
+                    || ref_max_n == 0
+                    || ref_max_n > *native_max_admissible_len
+                    || ref_required_in_bytes > ref_max_n
+                {
+                    return Err(RefinementError::new(
+                        E_CALL_REF_DEFINEDNESS_UNPROVED,
+                        format!(
+                            "invalid reference definedness bounds for `{}` (ref_in={ref_required_in_bytes}, ref_out={ref_required_out_bytes} > req_out={required_out_bytes}, ref_max_n={ref_max_n}, native_max={native_max_admissible_len})",
+                            self.fn_name
+                        ),
+                    ));
+                }
+                Ok(RefinementCallAdmissionContract::NativePccFixedOut {
+                    code_blake3: code_blake3.clone(),
+                    stmt_blake3: stmt_blake3.clone(),
+                    semantics_blake3: semantics_blake3.clone(),
+                    export_blake3: export_blake3.clone(),
+                    certified_impl_entry_hash: certified_impl_entry_hash.clone(),
+                    certified_raw_ssa_blake3: certified_raw_ssa_blake3.clone(),
+                    native_max_admissible_len: *native_max_admissible_len,
+                    required_out_bytes: *required_out_bytes,
+                    required_stack_bytes: *required_stack_bytes,
+                    rdi_align_bytes: *rdi_align_bytes,
+                    rsi_align_bytes: *rsi_align_bytes,
+                    ref_required_in_bytes,
+                    ref_required_out_bytes,
+                    ref_max_n,
+                    independent_kernel_verified: *independent_kernel_verified,
+                })
+            }
+            RefinementCallAdmissionContract::RefinementOnly => Err(RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!("binding for `{}` lacks NativePccFixedOut contract", self.fn_name),
+            )),
+        }
     }
 
     pub fn fn_name(&self) -> &str {
@@ -2506,8 +3513,11 @@ impl NativePccContractBinding {
                 required_stack_bytes: _,
                 rdi_align_bytes: _,
                 rsi_align_bytes: _,
+                ref_required_in_bytes: _,
+                ref_required_out_bytes: _,
+                ref_max_n: _,
                 independent_kernel_verified: _,
-            } => stmt_blake3.as_str(),
+            } => stmt_blake3.as_ref(),
             RefinementCallAdmissionContract::RefinementOnly => "",
         }
     }
@@ -2526,8 +3536,11 @@ impl NativePccContractBinding {
                 required_stack_bytes: _,
                 rdi_align_bytes: _,
                 rsi_align_bytes: _,
+                ref_required_in_bytes: _,
+                ref_required_out_bytes: _,
+                ref_max_n: _,
                 independent_kernel_verified: _,
-            } => export_blake3.as_str(),
+            } => export_blake3.as_ref(),
             RefinementCallAdmissionContract::RefinementOnly => "",
         }
     }
@@ -2546,6 +3559,9 @@ impl NativePccContractBinding {
                 required_stack_bytes: _,
                 rdi_align_bytes: _,
                 rsi_align_bytes: _,
+                ref_required_in_bytes: _,
+                ref_required_out_bytes: _,
+                ref_max_n: _,
                 independent_kernel_verified: _,
             } => *native_max_admissible_len,
             RefinementCallAdmissionContract::RefinementOnly => 0,
@@ -2566,6 +3582,9 @@ impl NativePccContractBinding {
                 required_stack_bytes: _,
                 rdi_align_bytes: _,
                 rsi_align_bytes: _,
+                ref_required_in_bytes: _,
+                ref_required_out_bytes: _,
+                ref_max_n: _,
                 independent_kernel_verified: _,
             } => *required_out_bytes,
             RefinementCallAdmissionContract::RefinementOnly => 0,
@@ -2586,6 +3605,9 @@ impl NativePccContractBinding {
                 required_stack_bytes,
                 rdi_align_bytes: _,
                 rsi_align_bytes: _,
+                ref_required_in_bytes: _,
+                ref_required_out_bytes: _,
+                ref_max_n: _,
                 independent_kernel_verified: _,
             } => *required_stack_bytes,
             RefinementCallAdmissionContract::RefinementOnly => 0,
@@ -2606,6 +3628,9 @@ impl NativePccContractBinding {
                 required_stack_bytes: _,
                 rdi_align_bytes,
                 rsi_align_bytes: _,
+                ref_required_in_bytes: _,
+                ref_required_out_bytes: _,
+                ref_max_n: _,
                 independent_kernel_verified: _,
             } => *rdi_align_bytes,
             RefinementCallAdmissionContract::RefinementOnly => 1,
@@ -2626,6 +3651,9 @@ impl NativePccContractBinding {
                 required_stack_bytes: _,
                 rdi_align_bytes: _,
                 rsi_align_bytes,
+                ref_required_in_bytes: _,
+                ref_required_out_bytes: _,
+                ref_max_n: _,
                 independent_kernel_verified: _,
             } => *rsi_align_bytes,
             RefinementCallAdmissionContract::RefinementOnly => 1,
@@ -2722,6 +3750,9 @@ enum UnsignedCallAdmissionContract<'a> {
         required_stack_bytes: u64,
         rdi_align_bytes: u64,
         rsi_align_bytes: u64,
+        ref_required_in_bytes: u64,
+        ref_required_out_bytes: u64,
+        ref_max_n: u64,
         independent_kernel_verified: bool,
     },
 }
@@ -2870,19 +3901,25 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
             required_stack_bytes,
             rdi_align_bytes,
             rsi_align_bytes,
+            ref_required_in_bytes,
+            ref_required_out_bytes,
+            ref_max_n,
             independent_kernel_verified,
         } => UnsignedCallAdmissionContract::NativePccFixedOut {
-            code_blake3: code_blake3.as_str(),
-            stmt_blake3: stmt_blake3.as_str(),
-            semantics_blake3: semantics_blake3.as_str(),
-            export_blake3: export_blake3.as_str(),
-            certified_impl_entry_hash: certified_impl_entry_hash.as_str(),
-            certified_raw_ssa_blake3: certified_raw_ssa_blake3.as_str(),
+            code_blake3: code_blake3.as_ref(),
+            stmt_blake3: stmt_blake3.as_ref(),
+            semantics_blake3: semantics_blake3.as_ref(),
+            export_blake3: export_blake3.as_ref(),
+            certified_impl_entry_hash: certified_impl_entry_hash.as_ref(),
+            certified_raw_ssa_blake3: certified_raw_ssa_blake3.as_ref(),
             native_max_admissible_len: *native_max_admissible_len,
             required_out_bytes: *required_out_bytes,
             required_stack_bytes: *required_stack_bytes,
             rdi_align_bytes: *rdi_align_bytes,
             rsi_align_bytes: *rsi_align_bytes,
+            ref_required_in_bytes: *ref_required_in_bytes,
+            ref_required_out_bytes: *ref_required_out_bytes,
+            ref_max_n: *ref_max_n,
             independent_kernel_verified: *independent_kernel_verified,
         },
     };
@@ -3051,10 +4088,13 @@ pub fn verify_store_integrity(store: &RefinementStore) -> Result<(), RefinementE
                 certified_impl_entry_hash,
                 certified_raw_ssa_blake3,
                 native_max_admissible_len,
-                required_out_bytes: _,
+                required_out_bytes,
                 required_stack_bytes: _,
                 rdi_align_bytes,
                 rsi_align_bytes,
+                ref_required_in_bytes,
+                ref_required_out_bytes,
+                ref_max_n,
                 independent_kernel_verified: _,
             } => {
                 validate_non_placeholder_digest(code_blake3, "call_admission_contract.code_blake3")
@@ -3095,6 +4135,19 @@ pub fn verify_store_integrity(store: &RefinementStore) -> Result<(), RefinementE
                         "E_STORE_TAMPERED",
                         format!(
                             "refinement record[{idx}] (`{}`) native_max_admissible_len ({native_max_admissible_len}) exceeds DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN ({DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN})",
+                            rec.fn_name
+                        ),
+                    ));
+                }
+                if *ref_required_out_bytes > *required_out_bytes
+                    || *ref_max_n == 0
+                    || *ref_max_n > *native_max_admissible_len
+                    || *ref_required_in_bytes > *ref_max_n
+                {
+                    return Err(RefinementError::new(
+                        "E_STORE_TAMPERED",
+                        format!(
+                            "refinement record[{idx}] (`{}`) has invalid reference definedness bounds (ref_required_in_bytes={ref_required_in_bytes}, ref_required_out_bytes={ref_required_out_bytes}, required_out_bytes={required_out_bytes}, ref_max_n={ref_max_n}, native_max_admissible_len={native_max_admissible_len})",
                             rec.fn_name
                         ),
                     ));
@@ -3885,6 +4938,7 @@ fn extract_alive2_summary(stdout: &str) -> String {
 // `.nssa` Lowering & Hash Normalization Helpers
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct LoweredNssaFn {
     content_hash: String,
     raw_ssa_blake3: String,
@@ -4049,21 +5103,29 @@ pub fn run_register_refinement_with_options(
     // If an authenticated native PCC contract binding is supplied, validate its binding to
     // `args.fn_name`, `args.stmt_blake3`, and `args.required_out_bytes` fail-closed up front.
     let (
-        call_admission_contract,
+        mut call_admission_contract,
         effective_stmt_blake3,
         effective_required_out_bytes,
         effective_proof_scope,
         effective_requires_avx2_popcnt,
         effective_requires_avx512bw,
     ) = match &opts.native_pcc_binding {
-        None => (
-            RefinementCallAdmissionContract::RefinementOnly,
-            args.stmt_blake3.clone(),
-            args.required_out_bytes,
-            args.proof_scope.clone(),
-            args.requires_avx2_popcnt,
-            args.requires_avx512bw,
-        ),
+        None => {
+            let eff_avx512 = args.requires_avx512bw;
+            let eff_avx2 = if eff_avx512 == Some(true) {
+                Some(true)
+            } else {
+                args.requires_avx2_popcnt
+            };
+            (
+                RefinementCallAdmissionContract::RefinementOnly,
+                args.stmt_blake3.clone(),
+                args.required_out_bytes,
+                args.proof_scope.clone(),
+                eff_avx2,
+                eff_avx512,
+            )
+        }
         Some(binding) => {
             if binding.fn_name() != args.fn_name {
                 return Err(RefinementError::new(
@@ -4106,13 +5168,17 @@ pub fn run_register_refinement_with_options(
                 Some(s) => Some(s.clone()),
                 None => Some(binding.proof_scope().clone()),
             };
-            let eff_avx2 = match (args.requires_avx2_popcnt, binding.requires_avx2_popcnt()) {
-                (Some(true), _) | (_, true) => Some(true),
-                (other, false) => other,
-            };
             let eff_avx512 = match (args.requires_avx512bw, binding.requires_avx512bw()) {
                 (Some(true), _) | (_, true) => Some(true),
                 (other, false) => other,
+            };
+            let eff_avx2 = if eff_avx512 == Some(true) {
+                Some(true)
+            } else {
+                match (args.requires_avx2_popcnt, binding.requires_avx2_popcnt()) {
+                    (Some(true), _) | (_, true) => Some(true),
+                    (other, false) => other,
+                }
             };
             (
                 binding.contract().clone(),
@@ -4226,6 +5292,16 @@ pub fn run_register_refinement_with_options(
             expected_abi,
             "implementation",
         )?;
+        // R43-P1-4: Prove reference LLVM definedness over the admitted native PCC call domain
+        // (total NobleMemSem ops, zero GEP inbounds scaling overflow, bounded rdi/rsi extents)
+        // and commit `(ref_required_in_bytes, ref_required_out_bytes, ref_max_n)` into the
+        // signed `NativePccFixedOut` call contract!
+        let ref_bounds = verify_and_derive_ref_definedness_bounds(
+            &lowered_ref.raw_src,
+            &args.fn_name,
+            binding,
+        )?;
+        call_admission_contract = binding.contract_with_ref_bounds(ref_bounds)?;
     }
 
     let (opt_path, opt_overridden) = if let Some(p) = &opts.opt_bin_override {
@@ -5113,6 +6189,47 @@ fn check_record_complete_cfg_coverage(rec: &RefinementRecord) -> Result<(), Refi
     }
 }
 
+/// Unified single source of truth for ISA and OS XCR0 requirements across JSON disclosure and
+/// call admission, derived directly from [`ProofMode::required_isa`] (`R43-P2-5`).
+fn derive_effective_isa_requirements(
+    rec: &RefinementRecord,
+    contract_semantics_blake3: Option<&str>,
+) -> ProofModeIsaRequirements {
+    let sem_from_contract =
+        contract_semantics_blake3.or(match &rec.call_admission_contract {
+            RefinementCallAdmissionContract::NativePccFixedOut {
+                code_blake3: _,
+                stmt_blake3: _,
+                semantics_blake3,
+                export_blake3: _,
+                certified_impl_entry_hash: _,
+                certified_raw_ssa_blake3: _,
+                native_max_admissible_len: _,
+                required_out_bytes: _,
+                required_stack_bytes: _,
+                rdi_align_bytes: _,
+                rsi_align_bytes: _,
+                ref_required_in_bytes: _,
+                ref_required_out_bytes: _,
+                ref_max_n: _,
+                independent_kernel_verified: _,
+            } => Some(semantics_blake3.as_ref()),
+            RefinementCallAdmissionContract::RefinementOnly => None,
+        });
+    let mode = if rec.requires_avx512bw == Some(true)
+        || sem_from_contract.is_some_and(|s| ANCHORED_AVX512_SOURCE_CLOSURE == Some(s))
+    {
+        ProofMode::Avx512Unbounded
+    } else if rec.requires_avx2_popcnt == Some(true)
+        || sem_from_contract.is_some_and(|s| ANCHORED_AVX2_SOURCE_CLOSURE == Some(s))
+    {
+        ProofMode::Avx2Unbounded
+    } else {
+        ProofMode::Unbounded
+    };
+    mode.required_isa()
+}
+
 fn format_resolved_record_json(
     store: &RefinementStore,
     rec: &RefinementRecord,
@@ -5125,6 +6242,8 @@ fn format_resolved_record_json(
         .as_ref()
         .map(ProofScope::format_relation_op)
         .unwrap_or_else(|| "⊑".to_string());
+    let isa_req = derive_effective_isa_requirements(rec, None);
+    let isa_requires_avx2_popcnt = isa_req.requires_avx2 && isa_req.requires_popcnt;
     match mode {
         ResolutionMode::PinnedOnly(pins) => json!({
             "status": "ok",
@@ -5151,8 +6270,10 @@ fn format_resolved_record_json(
             "impl_fast_short": short_hash_tag(&rec.impl_fast_hash),
             "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
             "proof_scope": rec.proof_scope,
-            "requires_avx2_popcnt": rec.requires_avx2_popcnt.unwrap_or(false),
-            "requires_avx512bw": rec.requires_avx512bw.unwrap_or(false),
+            "requires_avx2": isa_req.requires_avx2,
+            "requires_popcnt": isa_req.requires_popcnt,
+            "requires_avx2_popcnt": isa_requires_avx2_popcnt,
+            "requires_avx512bw": isa_req.requires_avx512bw,
             "max_admissible_len_str": rec.proof_scope.as_ref().and_then(ProofScope::max_admissible_len_str),
             "call_len_checked": args.call_len,
             "call_len_checked_str": args.call_len.map(|n| n.to_string()),
@@ -5178,8 +6299,10 @@ fn format_resolved_record_json(
             "impl_fast_short": short_hash_tag(&rec.impl_fast_hash),
             "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
             "proof_scope": rec.proof_scope,
-            "requires_avx2_popcnt": rec.requires_avx2_popcnt.unwrap_or(false),
-            "requires_avx512bw": rec.requires_avx512bw.unwrap_or(false),
+            "requires_avx2": isa_req.requires_avx2,
+            "requires_popcnt": isa_req.requires_popcnt,
+            "requires_avx2_popcnt": isa_requires_avx2_popcnt,
+            "requires_avx512bw": isa_req.requires_avx512bw,
             "max_admissible_len_str": rec.proof_scope.as_ref().and_then(ProofScope::max_admissible_len_str),
             "call_len_checked": args.call_len,
             "call_len_checked_str": args.call_len.map(|n| n.to_string()),
@@ -5738,9 +6861,9 @@ fn resolve_and_check_call_impl(
     }
 
     // Precondition 2b (`R39-P1-1`, `R40-P1-1`, `R40-P1-2`, `R40-P1-3`, `R41-P1-1`, `R41-P1-4`,
-    // `R41-P1-5`): Exhaustively match `rec.call_admission_contract` (ZERO `..` wildcards).
-    // Alive2-only `RefinementOnly` records and unverified/non-dual-kernel native records MUST fail
-    // closed with `E_CALL_NOT_NATIVE_PCC_ADMISSIBLE` (`call_admitted: false`).
+    // `R41-P1-5`, `R43-P1-4`): Exhaustively match `rec.call_admission_contract` (ZERO `..`
+    // wildcards). Alive2-only `RefinementOnly` records and unverified/non-dual-kernel native
+    // records MUST fail closed with `E_CALL_NOT_NATIVE_PCC_ADMISSIBLE` (`call_admitted: false`).
     let (
         contract_code_blake3,
         contract_stmt_blake3,
@@ -5753,6 +6876,9 @@ fn resolve_and_check_call_impl(
         contract_required_stack_bytes,
         contract_rdi_align_bytes,
         contract_rsi_align_bytes,
+        contract_ref_required_in_bytes,
+        contract_ref_required_out_bytes,
+        contract_ref_max_n,
         contract_independent_kernel_verified,
     ) = match &rec.call_admission_contract {
         RefinementCallAdmissionContract::RefinementOnly => {
@@ -5782,6 +6908,9 @@ fn resolve_and_check_call_impl(
             required_stack_bytes,
             rdi_align_bytes,
             rsi_align_bytes,
+            ref_required_in_bytes,
+            ref_required_out_bytes,
+            ref_max_n,
             independent_kernel_verified,
         } => {
             if !*independent_kernel_verified {
@@ -5841,7 +6970,7 @@ fn resolve_and_check_call_impl(
                     "call_admitted": false,
                 })));
             }
-            if rec.stmt_blake3.as_deref() != Some(stmt_blake3.as_str()) {
+            if rec.stmt_blake3.as_deref() != Some(stmt_blake3.as_ref()) {
                 return Err(RefinementError::new(
                     E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
                     format!(
@@ -5858,7 +6987,7 @@ fn resolve_and_check_call_impl(
                 })));
             }
             // R40-P1-2: Enforce certified implementation entry hash equals record `impl_fast_hash`!
-            if certified_impl_entry_hash != &rec.impl_fast_hash {
+            if certified_impl_entry_hash.as_ref() != rec.impl_fast_hash.as_str() {
                 return Err(RefinementError::new(
                     E_CALL_NATIVE_IMPL_MISMATCH,
                     format!(
@@ -5902,32 +7031,70 @@ fn resolve_and_check_call_impl(
                     "call_admitted": false,
                 })));
             }
+            // R43-P1-4: Enforce committed reference LLVM definedness bounds!
+            if *ref_required_out_bytes > *required_out_bytes
+                || *ref_max_n == 0
+                || *ref_max_n > *native_max_admissible_len
+                || *ref_required_in_bytes > *ref_max_n
+            {
+                return Err(RefinementError::new(
+                    E_CALL_REF_DEFINEDNESS_UNPROVED,
+                    format!(
+                        "native PCC call contract for `{}` has inconsistent reference definedness bounds (ref_in={ref_required_in_bytes}, ref_out={ref_required_out_bytes}, req_out={required_out_bytes}, ref_max_n={ref_max_n}, native_max={native_max_admissible_len})",
+                        rec.fn_name
+                    ),
+                ));
+            }
+            if args.rdx_len < *ref_required_in_bytes || args.rdx_len > *ref_max_n {
+                return Err(RefinementError::new(
+                    E_CALL_REF_DEFINEDNESS_UNPROVED,
+                    format!(
+                        "call length {} outside reference LLVM definedness domain [{ref_required_in_bytes}, {ref_max_n}] for `{}`",
+                        args.rdx_len, rec.fn_name
+                    ),
+                )
+                .with_details(json!({
+                    "fn_name": rec.fn_name,
+                    "rdx_len_str": args.rdx_len.to_string(),
+                    "ref_required_in_bytes_str": ref_required_in_bytes.to_string(),
+                    "ref_max_n_str": ref_max_n.to_string(),
+                    "verified": false,
+                    "call_admitted": false,
+                })));
+            }
             (
-                code_blake3.as_str(),
-                stmt_blake3.as_str(),
-                semantics_blake3.as_str(),
-                export_blake3.as_str(),
-                certified_impl_entry_hash.as_str(),
-                certified_raw_ssa_blake3.as_str(),
+                code_blake3.as_ref(),
+                stmt_blake3.as_ref(),
+                semantics_blake3.as_ref(),
+                export_blake3.as_ref(),
+                certified_impl_entry_hash.as_ref(),
+                certified_raw_ssa_blake3.as_ref(),
                 *native_max_admissible_len,
                 *required_out_bytes,
                 *required_stack_bytes,
                 *rdi_align_bytes,
                 *rsi_align_bytes,
+                *ref_required_in_bytes,
+                *ref_required_out_bytes,
+                *ref_max_n,
                 *independent_kernel_verified,
             )
         }
     };
 
-    // Precondition 2c (`R40-P1-5`, `R41-P1-2`, `R42-P1-A`): Consumer-owned target CPU ISA & OS
-    // XCR0 capability check BEFORE granting `call_admitted: true` (exhaustive destructuring,
-    // zero `..` wildcards). AVX-512 templates also execute AVX2 (`vpmovmskb`/YMM) + `popcnt64`,
-    // so BOTH `has_avx2` AND `has_popcnt` are strictly required alongside `has_avx512bw` and all
-    // three XCR0 bits!
-    let needs_avx2_popcnt = rec.requires_avx2_popcnt == Some(true)
-        || ANCHORED_AVX2_SOURCE_CLOSURE == Some(contract_semantics_blake3);
-    let needs_avx512bw = rec.requires_avx512bw == Some(true)
-        || ANCHORED_AVX512_SOURCE_CLOSURE == Some(contract_semantics_blake3);
+    // Precondition 2c (`R40-P1-5`, `R41-P1-2`, `R42-P1-A`, `R43-P2-5`): Unified consumer-owned
+    // target CPU ISA & OS XCR0 capability check derived directly from `ProofMode::required_isa()`
+    // so BOTH admission enforcement AND JSON disclosure share ONE source of truth (exhaustive
+    // destructuring, zero `..` wildcards).
+    let ProofModeIsaRequirements {
+        requires_avx2,
+        requires_popcnt,
+        requires_avx512bw,
+        requires_xcr0_ymm,
+        requires_xcr0_zmm,
+        requires_xcr0_opmask,
+    } = derive_effective_isa_requirements(&rec, Some(contract_semantics_blake3));
+    let requires_avx2_popcnt = requires_avx2 && requires_popcnt;
     let TargetCpuCapabilities {
         has_avx2,
         has_popcnt,
@@ -5936,42 +7103,29 @@ fn resolve_and_check_call_impl(
         xcr0_zmm_enabled,
         xcr0_opmask_enabled,
     } = args.target_caps;
-    if needs_avx2_popcnt && !(has_avx2 && has_popcnt && xcr0_ymm_enabled) {
+    let isa_caps_ok = (!requires_avx2 || has_avx2)
+        && (!requires_popcnt || has_popcnt)
+        && (!requires_avx512bw || has_avx512bw)
+        && (!requires_xcr0_ymm || xcr0_ymm_enabled)
+        && (!requires_xcr0_zmm || xcr0_zmm_enabled)
+        && (!requires_xcr0_opmask || xcr0_opmask_enabled);
+    if !isa_caps_ok {
         return Err(RefinementError::new(
             E_CALL_PRECOND_ISA_UNSUPPORTED,
             format!(
-                "refinement record `{}` requires AVX2+POPCNT and OS XCR0 YMM state, but target_caps are insufficient (has_avx2={has_avx2}, has_popcnt={has_popcnt}, xcr0_ymm_enabled={xcr0_ymm_enabled})",
+                "refinement record `{}` requires ISA/XCR0 capabilities (avx2={requires_avx2}, popcnt={requires_popcnt}, avx512bw={requires_avx512bw}, xcr0_ymm={requires_xcr0_ymm}, xcr0_zmm={requires_xcr0_zmm}, xcr0_opmask={requires_xcr0_opmask}), but target_caps are insufficient (has_avx2={has_avx2}, has_popcnt={has_popcnt}, has_avx512bw={has_avx512bw}, xcr0_ymm_enabled={xcr0_ymm_enabled}, xcr0_zmm_enabled={xcr0_zmm_enabled}, xcr0_opmask_enabled={xcr0_opmask_enabled})",
                 rec.fn_name
             ),
         )
         .with_details(json!({
             "fn_name": rec.fn_name,
-            "requires_avx2_popcnt": true,
-            "requires_avx512bw": needs_avx512bw,
-            "target_caps": args.target_caps,
-            "verified": false,
-            "call_admitted": false,
-        })));
-    }
-    if needs_avx512bw
-        && !(has_avx512bw
-            && has_avx2
-            && has_popcnt
-            && xcr0_ymm_enabled
-            && xcr0_zmm_enabled
-            && xcr0_opmask_enabled)
-    {
-        return Err(RefinementError::new(
-            E_CALL_PRECOND_ISA_UNSUPPORTED,
-            format!(
-                "refinement record `{}` requires AVX-512BW+AVX2+POPCNT and OS XCR0 YMM+ZMM+opmask state, but target_caps are insufficient (has_avx512bw={has_avx512bw}, has_avx2={has_avx2}, has_popcnt={has_popcnt}, xcr0_ymm_enabled={xcr0_ymm_enabled}, xcr0_zmm_enabled={xcr0_zmm_enabled}, xcr0_opmask_enabled={xcr0_opmask_enabled})",
-                rec.fn_name
-            ),
-        )
-        .with_details(json!({
-            "fn_name": rec.fn_name,
-            "requires_avx2_popcnt": needs_avx2_popcnt,
-            "requires_avx512bw": true,
+            "requires_avx2": requires_avx2,
+            "requires_popcnt": requires_popcnt,
+            "requires_avx2_popcnt": requires_avx2_popcnt,
+            "requires_avx512bw": requires_avx512bw,
+            "requires_xcr0_ymm": requires_xcr0_ymm,
+            "requires_xcr0_zmm": requires_xcr0_zmm,
+            "requires_xcr0_opmask": requires_xcr0_opmask,
             "target_caps": args.target_caps,
             "verified": false,
             "call_admitted": false,
@@ -6000,6 +7154,22 @@ fn resolve_and_check_call_impl(
             "fn_name": rec.fn_name,
             "out_bytes": args.out_bytes,
             "required_out_bytes": required_out_bytes,
+        })));
+    }
+    if args.out_bytes < contract_ref_required_out_bytes {
+        return Err(RefinementError::new(
+            E_CALL_REF_DEFINEDNESS_UNPROVED,
+            format!(
+                "output buffer footprint {} bytes < reference definedness required_out_bytes {} for `{}`",
+                args.out_bytes, contract_ref_required_out_bytes, rec.fn_name
+            ),
+        )
+        .with_details(json!({
+            "fn_name": rec.fn_name,
+            "out_bytes": args.out_bytes,
+            "ref_required_out_bytes": contract_ref_required_out_bytes,
+            "verified": false,
+            "call_admitted": false,
         })));
     }
 
@@ -6161,13 +7331,22 @@ fn resolve_and_check_call_impl(
         Some(ProofScope::Unbounded { max_admissible_len }) => Some(
             (*max_admissible_len)
                 .min(contract_native_max_admissible_len)
+                .min(contract_ref_max_n)
                 .to_string(),
         ),
-        Some(ProofScope::LoopFree) | None => Some(contract_native_max_admissible_len.to_string()),
+        Some(ProofScope::LoopFree) | None => Some(
+            contract_native_max_admissible_len
+                .min(contract_ref_max_n)
+                .to_string(),
+        ),
         Some(ProofScope::Bounded { lengths }) => lengths
             .iter()
             .copied()
-            .filter(|&l| l <= contract_native_max_admissible_len)
+            .filter(|&l| {
+                l <= contract_native_max_admissible_len
+                    && l <= contract_ref_max_n
+                    && l >= contract_ref_required_in_bytes
+            })
             .max()
             .map(|m| m.to_string()),
     };
@@ -6180,6 +7359,7 @@ fn resolve_and_check_call_impl(
         "independent_kernel_verified": contract_independent_kernel_verified,
         "exact_u64_length_scope": true,
         "native_pcc_length_scope": true,
+        "ref_definedness_bounds_satisfied": true,
         "target_isa_capabilities_satisfied": true,
         "buffer_pointer_alignment": true,
         "call_contract_mode_supported": true,
@@ -6198,6 +7378,9 @@ fn resolve_and_check_call_impl(
         "certified_impl_entry_hash": contract_certified_impl_entry_hash,
         "certified_raw_ssa_blake3": contract_certified_raw_ssa_blake3,
         "native_max_admissible_len_str": contract_native_max_admissible_len.to_string(),
+        "ref_required_in_bytes": contract_ref_required_in_bytes,
+        "ref_required_out_bytes": contract_ref_required_out_bytes,
+        "ref_max_n_str": contract_ref_max_n.to_string(),
         "rdi_align_bytes": contract_rdi_align_bytes,
         "rsi_align_bytes": contract_rsi_align_bytes,
         "independent_kernel_verified": contract_independent_kernel_verified,
@@ -6229,8 +7412,10 @@ fn resolve_and_check_call_impl(
         "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
         "proof_scope": rec.proof_scope,
         "alive2_cfg_coverage": rec.alive2_cfg_coverage,
-        "requires_avx2_popcnt": needs_avx2_popcnt,
-        "requires_avx512bw": needs_avx512bw,
+        "requires_avx2": requires_avx2,
+        "requires_popcnt": requires_popcnt,
+        "requires_avx2_popcnt": requires_avx2_popcnt,
+        "requires_avx512bw": requires_avx512bw,
         "max_admissible_len_str": effective_max_admissible_len_str,
         "native_max_admissible_len_str": contract_native_max_admissible_len.to_string(),
         "preconditions_verified": preconditions_verified,
@@ -6869,7 +8054,7 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
 
     let nssa_files = collect_nssa_files_sorted(&root_canon)?;
     let mut file_diffs: Vec<FileDiff> = Vec::new();
-    let mut pending_writes: Vec<(PathBuf, String)> = Vec::new();
+    let mut pending_writes: Vec<(PathBuf, String, String)> = Vec::new();
 
     for file_path in &nssa_files {
         verify_no_symlink_components_under_root(&root_canon, file_path)?;
@@ -6894,7 +8079,7 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
                 new_blake3,
                 replacements,
             });
-            pending_writes.push((file_path.clone(), rewritten));
+            pending_writes.push((file_path.clone(), orig, rewritten));
         }
     }
 
@@ -6902,7 +8087,14 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
     let total_changes = namespace_updates.len() + total_site_replacements;
 
     if args.apply && total_changes > 0 {
-        if !namespace_updates.is_empty() {
+        // R43-P2-4: Source-first atomic publication with best-effort reverse rollback!
+        // Pre-validate all target source paths and pre-serialize `noble-ns.json` before modifying
+        // any file on disk; write ALL modified `.nssa` source files FIRST, and publish
+        // `noble-ns.json` LAST only after every source file succeeds.
+        for (path, _orig, _rewritten) in &pending_writes {
+            verify_no_symlink_components_under_root(&root_canon, path)?;
+        }
+        let rendered_manifest = if !namespace_updates.is_empty() {
             let mut rendered = serde_json::to_string_pretty(&manifest).map_err(|e| {
                 RefinementError::new(
                     "E_IO",
@@ -6910,10 +8102,41 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
                 )
             })?;
             rendered.push('\n');
-            write_regular_file_atomic_no_symlink(&args.ns_path, None, rendered.as_bytes())?;
+            Some(rendered)
+        } else {
+            None
+        };
+
+        let mut written_sources: Vec<(&PathBuf, &String)> = Vec::with_capacity(pending_writes.len());
+        for (path, orig, rewritten) in &pending_writes {
+            if let Err(err) =
+                write_regular_file_atomic_no_symlink(path, Some(&root_canon), rewritten.as_bytes())
+            {
+                for (rb_path, rb_orig) in written_sources.iter().rev() {
+                    let _ = write_regular_file_atomic_no_symlink(
+                        rb_path,
+                        Some(&root_canon),
+                        rb_orig.as_bytes(),
+                    );
+                }
+                return Err(err);
+            }
+            written_sources.push((path, orig));
         }
-        for (path, content) in &pending_writes {
-            write_regular_file_atomic_no_symlink(path, Some(&root_canon), content.as_bytes())?;
+
+        if let Some(rendered_ns) = rendered_manifest {
+            if let Err(err) =
+                write_regular_file_atomic_no_symlink(&args.ns_path, None, rendered_ns.as_bytes())
+            {
+                for (rb_path, rb_orig) in written_sources.iter().rev() {
+                    let _ = write_regular_file_atomic_no_symlink(
+                        rb_path,
+                        Some(&root_canon),
+                        rb_orig.as_bytes(),
+                    );
+                }
+                return Err(err);
+            }
         }
     }
 
@@ -6931,6 +8154,7 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
     Ok(json!({
         "status": "ok",
         "schema": PROPAGATION_RECEIPT_SCHEMA,
+        "confinement_model": PROPAGATE_CONFINEMENT_MODEL,
         "mode": if args.apply { "apply" } else { "dry-run" },
         "applied": args.apply && total_changes > 0,
         "idempotent_noop": total_changes == 0,
@@ -7127,17 +8351,20 @@ mod tests {
         rec.stmt_blake3 = Some(stmt_b3.clone());
         rec.required_out_bytes = Some(required_out_bytes);
         rec.call_admission_contract = RefinementCallAdmissionContract::NativePccFixedOut {
-            code_blake3: code_b3,
-            stmt_blake3: stmt_b3,
-            semantics_blake3: sem_b3,
-            export_blake3: export_b3,
-            certified_impl_entry_hash: fast_h.to_string(),
-            certified_raw_ssa_blake3: raw_ssa_b3,
+            code_blake3: code_b3.into_boxed_str(),
+            stmt_blake3: stmt_b3.into_boxed_str(),
+            semantics_blake3: sem_b3.into_boxed_str(),
+            export_blake3: export_b3.into_boxed_str(),
+            certified_impl_entry_hash: fast_h.to_string().into_boxed_str(),
+            certified_raw_ssa_blake3: raw_ssa_b3.into_boxed_str(),
             native_max_admissible_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
             required_out_bytes,
             required_stack_bytes,
             rdi_align_bytes: 1,
             rsi_align_bytes: 8,
+            ref_required_in_bytes: 0,
+            ref_required_out_bytes: required_out_bytes,
+            ref_max_n: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
             independent_kernel_verified: true,
         };
         rec.record_blake3 = compute_record_blake3(&rec);
@@ -9047,6 +10274,9 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             required_out_bytes: _,
             rdi_align_bytes: _,
             rsi_align_bytes: _,
+            ref_required_in_bytes: _,
+            ref_required_out_bytes: _,
+            ref_max_n: _,
             independent_kernel_verified: _,
         } = &mut tampered_stack.call_admission_contract
         {
@@ -9455,6 +10685,9 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             required_stack_bytes: _,
             rdi_align_bytes: _,
             rsi_align_bytes: _,
+            ref_required_in_bytes: _,
+            ref_required_out_bytes: _,
+            ref_max_n: _,
             independent_kernel_verified,
         } = &mut rec_lean_only.call_admission_contract
         {
@@ -10040,10 +11273,13 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             required_stack_bytes: _,
             rdi_align_bytes: _,
             rsi_align_bytes: _,
+            ref_required_in_bytes: _,
+            ref_required_out_bytes: _,
+            ref_max_n: _,
             independent_kernel_verified: _,
         } = &mut bad_export_rec.call_admission_contract
         {
-            *export_blake3 = "00".repeat(32);
+            *export_blake3 = "00".repeat(32).into_boxed_str();
         }
         assert!(!bad_export_rec
             .call_admission_contract
@@ -10168,11 +11404,14 @@ fn foo(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             required_stack_bytes: _,
             rdi_align_bytes: _,
             rsi_align_bytes: _,
+            ref_required_in_bytes: _,
+            ref_required_out_bytes: _,
+            ref_max_n: _,
             independent_kernel_verified: _,
         } = &mut mismatched_rec.call_admission_contract
         {
             *certified_impl_entry_hash =
-                blake3_domain("noble-test-other-impl/v1", b"different-body");
+                blake3_domain("noble-test-other-impl/v1", b"different-body").into_boxed_str();
         }
         mismatched_rec.record_blake3 = compute_record_blake3(&mismatched_rec);
         let mismatched_store = write_sample_store(&tmp.path, vec![mismatched_rec]);
@@ -10354,10 +11593,16 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             required_stack_bytes: _,
             rdi_align_bytes: _,
             rsi_align_bytes: _,
+            ref_required_in_bytes: _,
+            ref_required_out_bytes: _,
+            ref_max_n: _,
             independent_kernel_verified: _,
         } = &mut rec_avx2.call_admission_contract
         {
-            *semantics_blake3 = ANCHORED_AVX2_SOURCE_CLOSURE.unwrap().to_string();
+            *semantics_blake3 = ANCHORED_AVX2_SOURCE_CLOSURE
+                .unwrap()
+                .to_string()
+                .into_boxed_str();
         }
         rec_avx2.record_blake3 = compute_record_blake3(&rec_avx2);
 
@@ -10382,10 +11627,16 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             required_stack_bytes: _,
             rdi_align_bytes: _,
             rsi_align_bytes: _,
+            ref_required_in_bytes: _,
+            ref_required_out_bytes: _,
+            ref_max_n: _,
             independent_kernel_verified: _,
         } = &mut rec_avx512.call_admission_contract
         {
-            *semantics_blake3 = ANCHORED_AVX512_SOURCE_CLOSURE.unwrap().to_string();
+            *semantics_blake3 = ANCHORED_AVX512_SOURCE_CLOSURE
+                .unwrap()
+                .to_string()
+                .into_boxed_str();
         }
         rec_avx512.record_blake3 = compute_record_blake3(&rec_avx512);
 
@@ -11512,9 +12763,9 @@ fn scan_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
     #[cfg(unix)]
     #[test]
     fn r43_p1_d_ast_ordered_params_and_comment_immune_entry_hash() {
-        // 1. A `#`-commented fake `fn target(buf.u8 %in, buf %out, %n: i64) -> i64` header BEFORE
-        //    a real interleaved `fn target(%n: i64, buf.u8 %in, buf %out) -> i64` MUST NOT spoof
-        //    the ABI check, AND multi-byte UTF-8 characters inside comments/strings NEVER panic!
+        // 1. Interleaved scalar-before-buffer parameters (`%n: i64, buf.u8 %in, buf %out`) are
+        //    now rejected fail-closed at parse/lowering time (`E_ABI_INTERLEAVED_PARAMS`), even
+        //    when preceded by a `#`-commented fake buffers-first header + multi-byte UTF-8!
         let spoofed_interleaved_ref = r#"
 # fn target(buf.u8 %in, buf %out, %n: i64) -> i64 { ret %n } — UTF-8: λ∀∃⊑🚀
 // Also UTF-8 in slash comment: αβγδ
@@ -11550,8 +12801,27 @@ fn target(buf.u8 %in, buf %out, %n: i64) -> i64 {
   ret %sum
 }
 "#;
+        // Buffers-first mixed-kind permutation `(buf %out, buf.u8 %in, %n: i64)` preceded by a
+        // `#`-commented spoof header `(buf.u8 %in, buf %out, %n: i64)` + UTF-8!
+        let swapped_buf_kinds_mod = r#"
+# fn target(buf.u8 %in, buf %out, %n: i64) -> i64 { ret %n } — UTF-8: λ∀∃⊑🚀
+fn helper(%x: i64) -> i64 {
+  %r = i64.add %x, 0
+  ret %r
+}
 
-        let lowered_interleaved = lower_nssa_src_for_refinement(
+fn target(buf %out, buf.u8 %in, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %in, %i
+    %next = i64.add %acc, %b
+    yield %next
+  }
+  buf.store %out, 0, %sum
+  ret %sum
+}
+"#;
+
+        let err_interleaved = lower_nssa_src_for_refinement(
             spoofed_interleaved_ref,
             "target",
             "spoof.nssa",
@@ -11559,7 +12829,14 @@ fn target(buf.u8 %in, buf %out, %n: i64) -> i64 {
             X86_64_TRIPLE,
             "reference",
         )
-        .unwrap();
+        .expect_err("interleaved scalar-before-buffer params MUST fail closed at lowering");
+        assert_eq!(err_interleaved.code, "E_LOWER_FAILED");
+        assert!(
+            err_interleaved.message.contains("E_ABI_INTERLEAVED_PARAMS"),
+            "expected E_ABI_INTERLEAVED_PARAMS in lowering error, got: {}",
+            err_interleaved.message
+        );
+
         let lowered_ordered = lower_nssa_src_for_refinement(
             clean_ordered_mod,
             "target",
@@ -11569,14 +12846,15 @@ fn target(buf.u8 %in, buf %out, %n: i64) -> i64 {
             "reference",
         )
         .unwrap();
-
-        // AST-derived ABI check MUST reject the spoofed interleaved module fail-closed!
-        let err_abi = validate_ordered_params_fixed_unbounded_abi(
-            &lowered_interleaved.ordered_params,
+        let lowered_swapped = lower_nssa_src_for_refinement(
+            swapped_buf_kinds_mod,
             "target",
+            "swapped.nssa",
+            ".",
+            X86_64_TRIPLE,
+            "reference",
         )
-        .expect_err("#-commented fake header MUST NOT spoof AST ordered_params ABI check");
-        assert_eq!(err_abi.code, E_CALL_ABI_SIGNATURE_MISMATCH);
+        .unwrap();
 
         // Clean ordered module passes AST ABI check with `(rdi_align=1, rsi_align=8)`.
         let ok_abi =
@@ -11590,18 +12868,30 @@ fn target(buf.u8 %in, buf %out, %n: i64) -> i64 {
             }
         );
 
-        // 2. Two multi-function modules differing ONLY in source parameter interleaving MUST
-        //    produce STRICTLY DISTINCT `compute_module_entry_ir_hash` digests even though LLVM IR
-        //    emits buffers-before-scalars!
-        assert_eq!(lowered_interleaved.lowering_backend, "nssa_module");
-        assert_eq!(lowered_ordered.lowering_backend, "nssa_module");
-        assert_ne!(
-            lowered_interleaved.content_hash, lowered_ordered.content_hash,
-            "interleaved vs non-interleaved module entry hashes MUST be distinct"
+        // Swapped buffers-first permutation produces `(rdi_align=8, rsi_align=1)` (immune to `#` comment spoof!).
+        let swapped_abi =
+            validate_ordered_params_fixed_unbounded_abi(&lowered_swapped.ordered_params, "target")
+                .unwrap();
+        assert_eq!(
+            swapped_abi,
+            VerifiedFixedAbiProfile {
+                rdi_align_bytes: 8,
+                rsi_align_bytes: 1,
+            }
         );
 
-        // 3. End-to-end registration with native PCC binding rejects `spoofed_interleaved_ref`
-        //    fail-closed with `E_CALL_ABI_SIGNATURE_MISMATCH`!
+        // 2. Two buffers-first multi-function modules differing in buffer parameter kinds MUST
+        //    produce STRICTLY DISTINCT `compute_module_entry_ir_hash` digests!
+        assert_eq!(lowered_ordered.lowering_backend, "nssa_module");
+        assert_eq!(lowered_swapped.lowering_backend, "nssa_module");
+        assert_ne!(
+            lowered_ordered.content_hash, lowered_swapped.content_hash,
+            "buffers-first mixed-kind permutations MUST produce distinct module entry hashes"
+        );
+
+        // 3. End-to-end registration with native PCC binding rejects BOTH `spoofed_interleaved_ref`
+        //    (`E_LOWER_FAILED` containing `E_ABI_INTERLEAVED_PARAMS`) AND `swapped_buf_kinds_mod`
+        //    (`E_CALL_ABI_SIGNATURE_MISMATCH`) fail-closed!
         let tmp = TempDirGuard::new("noble_r43_p1_d_e2e").unwrap();
         let marker_path = tmp.path.join("marker");
         let (fake_opt, fake_alive) = write_fake_unpinned_tools(&tmp.path, &marker_path);
@@ -11640,6 +12930,41 @@ fn target(buf.u8 %in, buf %out, %n: i64) -> i64 {
             &RegisterRefinementArgs {
                 store_path: tmp.path.join("store.json"),
                 ref_path,
+                impl_path: impl_path.clone(),
+                fn_name: "target".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                unroll: None,
+                assurance_tier: None,
+                pcc_proof_cache_key: None,
+                proof_scope: Some(ProofScope::default_unbounded()),
+                stmt_blake3: None,
+                required_out_bytes: None,
+                requires_avx2_popcnt: None,
+                requires_avx512bw: None,
+                expected_prior_store_blake3: ExpectedManifestPin::Absent,
+            },
+            &RegisterRefinementOptions {
+                allow_unpinned_prover: true,
+                opt_bin_override: Some(fake_opt.clone()),
+                alive_bin_override: Some(fake_alive.clone()),
+                native_pcc_binding: Some(binding.clone()),
+            },
+        )
+        .expect_err("interleaved reference with #-commented fake header MUST fail closed at lowering");
+        assert_eq!(err_reg.code, "E_LOWER_FAILED");
+        assert!(
+            err_reg.message.contains("E_ABI_INTERLEAVED_PARAMS"),
+            "expected E_ABI_INTERLEAVED_PARAMS, got: {}",
+            err_reg.message
+        );
+
+        let swapped_ref_path = tmp.path.join("swapped_ref.nssa");
+        std::fs::write(&swapped_ref_path, swapped_buf_kinds_mod).unwrap();
+        let err_swapped = run_register_refinement_with_options(
+            &RegisterRefinementArgs {
+                store_path: tmp.path.join("store.json"),
+                ref_path: swapped_ref_path,
                 impl_path,
                 fn_name: "target".to_string(),
                 target_cpu: "native".to_string(),
@@ -11661,8 +12986,8 @@ fn target(buf.u8 %in, buf %out, %n: i64) -> i64 {
                 native_pcc_binding: Some(binding),
             },
         )
-        .expect_err("interleaved reference with #-commented fake header MUST fail closed");
-        assert_eq!(err_reg.code, E_CALL_ABI_SIGNATURE_MISMATCH);
+        .expect_err("swapped buffer kinds with #-commented spoof header MUST fail closed");
+        assert_eq!(err_swapped.code, E_CALL_ABI_SIGNATURE_MISMATCH);
     }
 
     #[test]
@@ -11933,5 +13258,567 @@ fn dyn_slice(buf.u8 %in, buf %out, %n: i64) -> i64 {
         })
         .expect_err("symlinked --ns manifest MUST fail closed");
         assert_eq!(err_ns.code, E_PROPAGATE_SYMLINK_FORBIDDEN);
+    }
+
+    #[test]
+    fn r44_p1_1_llvm_extractor_rejects_quoted_symbol_spoof_and_duplicate_defines() {
+        // 1. An earlier acyclic `define i64 @"spoof @target("(i64 %x) { entry: ret i64 %x }`
+        //    MUST NOT steal CFG classification for the real cyclic `define i64 @target(i64 %x)`!
+        let spoof_then_cyclic_ir = r#"
+define i64 @"spoof @target("(i64 %x) { entry: ret i64 %x }
+
+define i64 @target(i64 %x) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %next = add i64 %i, 1
+  %cond = icmp slt i64 %next, %x
+  br i1 %cond, label %loop, label %exit
+exit:
+  ret i64 %next
+}
+"#;
+        assert_eq!(
+            parse_llvm_define_global_name(
+                r#"define i64 @"spoof @target("(i64 %x)"#
+            )
+            .as_deref(),
+            Some(r#"@"spoof @target(""#)
+        );
+        assert_eq!(
+            parse_llvm_define_global_name("define range(i64 0, 256) i64 @target(i64 %x)").as_deref(),
+            Some("@target")
+        );
+        assert!(
+            !llvm_ir_function_is_loop_free(spoof_then_cyclic_ir, "target").unwrap(),
+            "quoted spoof symbol MUST NOT mask real cyclic @target definition"
+        );
+
+        // 2. Quoted `}` inside an earlier helper body MUST NOT desync block boundaries!
+        let quoted_brace_helper_ir = r#"
+define i64 @"helper } @target("(i64 %x) {
+entry:
+  %p = bitcast ptr @"str } fake" to ptr
+  ret i64 %x
+}
+
+define range(i64 0, 256) i64 @target(ptr %a, ptr %b, i64 %n) {
+entry:
+  br label %loop
+loop:
+  br label %loop
+}
+"#;
+        assert!(
+            !llvm_ir_function_is_loop_free(quoted_brace_helper_ir, "target").unwrap(),
+            "quoted `}}` in earlier define MUST NOT desync extraction of real cyclic @target"
+        );
+
+        // 3. Duplicate `define i64 @target(...)` MUST fail closed!
+        let duplicate_ir = r#"
+define i64 @target(i64 %x) {
+entry:
+  ret i64 %x
+}
+
+define i64 @target(i64 %x) {
+entry:
+  ret i64 %x
+}
+"#;
+        let err_dup = extract_llvm_fn_header_and_body(duplicate_ir, "target", "E_DUP_TEST")
+            .expect_err("duplicate @target definitions MUST fail closed");
+        assert_eq!(err_dup.code, "E_DUP_TEST");
+        assert!(err_dup.message.contains("duplicate"));
+
+        // 4. Non-ASCII / malformed fn_name MUST fail closed!
+        let err_ident = extract_llvm_fn_header_and_body(
+            "define i64 @target(i64 %x) {\nentry:\n  ret i64 %x\n}\n",
+            "spoof @target",
+            "E_IDENT_TEST",
+        )
+        .expect_err("non-ident fn_name MUST fail closed");
+        assert_eq!(err_ident.code, "E_IDENT_TEST");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r44_p1_4_ref_definedness_rejects_inbounds_overflow_fptosi_and_oob_ref() {
+        let tmp = TempDirGuard::new("noble_r44_p1_4_ref_def").unwrap();
+        let code_16: &[u8] = &[0x53, 0x48, 0x83, 0xec, 0x08, 0x48, 0x83, 0xc4, 0x08, 0x5b, 0xc3];
+
+        // (A) BufWord64 input binding (`rdi_align=8, rsi_align=8, out=8`)
+        let impl_w64 = r#"
+fn target_w64(buf %in, buf %out, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %next = i64.add %acc, %i
+    yield %next
+  }
+  buf.store %out, 0, %sum
+  ret %sum
+}
+"#;
+        let receipt_w64 = build_verified_mem_receipt_for_test(
+            impl_w64,
+            "target_w64",
+            code_16,
+            ProofMode::Unbounded,
+            true,
+        );
+        let manifest_w64 = build_pinned_mem_manifest_for_test(
+            &tmp.path,
+            "r44_p1_4_w64",
+            vec![mem_manifest_entry_from_receipt(&receipt_w64, impl_w64)],
+        );
+        let binding_w64 =
+            NativePccContractBinding::from_verified_mem_receipt(&receipt_w64, impl_w64, &manifest_w64)
+                .unwrap();
+
+        // 1. Word displacement scaling overflow (`buf.load %in, 0x2000000000000000`) MUST fail closed!
+        let ref_gep_overflow = r#"
+fn target_w64(buf %in, buf %out, %n: i64) -> i64 {
+  %v = buf.load %in, 0x2000000000000000
+  buf.store %out, 0, %v
+  ret %v
+}
+"#;
+        let err_ovf =
+            verify_and_derive_ref_definedness_bounds(ref_gep_overflow, "target_w64", &binding_w64)
+                .expect_err("GEP word-displacement scaling overflow MUST fail closed");
+        assert_eq!(err_ovf.code, E_CALL_REF_DEFINEDNESS_UNPROVED);
+
+        // 2. Reference with `fptosi` (internal poison) MUST fail closed!
+        let ref_fptosi = r#"
+fn target_w64(buf %in, buf %out, %n: i64) -> i64 {
+  %f = f64.from_i64 %n
+  %k = i64.fptosi %f
+  buf.store %out, 0, %k
+  ret %k
+}
+"#;
+        let err_fp =
+            verify_and_derive_ref_definedness_bounds(ref_fptosi, "target_w64", &binding_w64)
+                .expect_err("reference with fptosi MUST fail closed");
+        assert_eq!(err_fp.code, E_CALL_REF_DEFINEDNESS_UNPROVED);
+
+        // 3. BufWord64 input loop indexed by %rdx (`8 * rdx_len > rdx_len` bytes) MUST fail closed!
+        let ref_w64_rdx_loop = r#"
+fn target_w64(buf %in, buf %out, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %w = buf.load %in, %i
+    %next = i64.add %acc, %w
+    yield %next
+  }
+  buf.store %out, 0, %sum
+  ret %sum
+}
+"#;
+        let err_w64_loop =
+            verify_and_derive_ref_definedness_bounds(ref_w64_rdx_loop, "target_w64", &binding_w64)
+                .expect_err("BufWord64 %rdx-indexed loop exceeds byte rdx_len and MUST fail closed");
+        assert_eq!(err_w64_loop.code, E_CALL_REF_DEFINEDNESS_UNPROVED);
+
+        // (B) BufU8 input binding (`rdi_align=1, rsi_align=8, out=8`)
+        let impl_u8 = r#"
+fn target_u8(buf.u8 %in, buf %out, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %in, %i
+    %next = i64.add %acc, %b
+    yield %next
+  }
+  buf.store %out, 0, %sum
+  ret %sum
+}
+"#;
+        let receipt_u8 = build_verified_mem_receipt_for_test(
+            impl_u8,
+            "target_u8",
+            code_16,
+            ProofMode::Unbounded,
+            true,
+        );
+        let manifest_u8 = build_pinned_mem_manifest_for_test(
+            &tmp.path,
+            "r44_p1_4_u8",
+            vec![mem_manifest_entry_from_receipt(&receipt_u8, impl_u8)],
+        );
+        let binding_u8 =
+            NativePccContractBinding::from_verified_mem_receipt(&receipt_u8, impl_u8, &manifest_u8)
+                .unwrap();
+
+        // 4. Reference accessing `%out` beyond `required_out_bytes` (`buf.store %out, 1` -> 16 > 8) MUST fail closed!
+        let ref_oob_out = r#"
+fn target_u8(buf.u8 %in, buf %out, %n: i64) -> i64 {
+  buf.store %out, 1, %n
+  ret %n
+}
+"#;
+        let err_out =
+            verify_and_derive_ref_definedness_bounds(ref_oob_out, "target_u8", &binding_u8)
+                .expect_err("reference writing beyond required_out_bytes MUST fail closed");
+        assert_eq!(err_out.code, E_CALL_REF_DEFINEDNESS_UNPROVED);
+
+        // 5. Reference reading static index 3 (`ref_required_in_bytes = 4`) derives exact bounds
+        //    and fails closed at call admission when `rdx_len = 2` and passes when `rdx_len >= 4`!
+        let ref_min_in_4 = r#"
+fn target_u8(buf.u8 %in, buf %out, %n: i64) -> i64 {
+  %b3 = buf.load.u8 %in, 3
+  buf.store %out, 0, %b3
+  ret %b3
+}
+"#;
+        let bounds =
+            verify_and_derive_ref_definedness_bounds(ref_min_in_4, "target_u8", &binding_u8)
+                .expect("statically bounded reference must derive exact RefDefinednessBounds");
+        assert_eq!(bounds.ref_required_in_bytes, 4);
+        assert_eq!(bounds.ref_required_out_bytes, 8);
+        assert_eq!(bounds.ref_max_n, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN);
+
+        let contract = binding_u8.contract_with_ref_bounds(bounds).unwrap();
+        let h_ref = blake3_domain("noble-test-ref/v1", b"r44_p1_4_min4");
+        let h_fast = binding_u8.certified_impl_entry_hash().to_string();
+        let mut rec = sample_native_pcc_record(
+            &h_ref,
+            &h_fast,
+            "target_u8",
+            ProofScope::default_unbounded(),
+            8,
+            16,
+        );
+        rec.stmt_blake3 = Some(binding_u8.stmt_blake3().to_string());
+        rec.call_admission_contract = contract;
+        rec.record_blake3 = compute_record_blake3(&rec);
+        let store_path = write_sample_store(&tmp.path, vec![rec]);
+        let policy = sample_policy_for_store(&store_path);
+
+        let make_call = |rdx_len: u64| ResolveAndCheckCallArgs {
+            store_path: store_path.clone(),
+            target_hash: h_ref.clone(),
+            pin: Some(h_fast.clone()),
+            fn_name: "target_u8".to_string(),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            target_caps: TargetCpuCapabilities::default(),
+            rdi: 0x1000_0000,
+            rsi: 0x2000_0000,
+            rdx_len,
+            out_bytes: 8,
+            required_out_bytes: None,
+            rsp: 0x8000_0000,
+            stack_bytes: 64,
+            expected_stmt_blake3: None,
+            expected_store_blake3: None,
+        };
+
+        let err_short = resolve_and_check_call_with_policy(&make_call(2), &policy)
+            .expect_err("rdx_len=2 < ref_required_in_bytes=4 MUST fail closed");
+        assert_eq!(err_short.code, E_CALL_REF_DEFINEDNESS_UNPROVED);
+
+        let ok_call = resolve_and_check_call_with_policy(&make_call(4), &policy)
+            .expect("rdx_len=4 >= ref_required_in_bytes=4 must be admitted");
+        assert_eq!(ok_call["call_admitted"], true);
+        assert_eq!(ok_call["call_contract"]["ref_required_in_bytes"], 4);
+        assert_eq!(ok_call["call_contract"]["ref_required_out_bytes"], 8);
+        assert_eq!(
+            ok_call["preconditions_verified"]["ref_definedness_bounds_satisfied"],
+            true
+        );
+    }
+
+    #[test]
+    fn r44_p2_1_closed_intrinsic_grammar_and_strict_cfg_opcodes() {
+        // 1. Exact closed LLVM intrinsic grammar: valid intrinsics pass, suffix-mangled fail!
+        assert!(is_allowed_pure_llvm_intrinsic("@llvm.assume"));
+        assert!(is_allowed_pure_llvm_intrinsic("@llvm.ctpop.i64"));
+        assert!(is_allowed_pure_llvm_intrinsic("@llvm.ctpop.v4i64"));
+        assert!(is_allowed_pure_llvm_intrinsic("@llvm.vector.reduce.add.v4i64"));
+        assert!(is_allowed_pure_llvm_intrinsic("@llvm.scmp.i64.i64"));
+        assert!(!is_allowed_pure_llvm_intrinsic("@llvm.ctpop.i64_evil"));
+        assert!(!is_allowed_pure_llvm_intrinsic("@llvm.ctpop.i64.evil"));
+        assert!(!is_allowed_pure_llvm_intrinsic("@llvm.ctpop."));
+        assert!(!is_allowed_pure_llvm_intrinsic("@llvm.assume.evil"));
+        assert!(!is_allowed_pure_llvm_intrinsic("@llvm.vector.reduce.evil.v4i64"));
+        assert!(!is_allowed_pure_llvm_intrinsic("@llvm.vector.reduce.add.v4i64_evil"));
+
+        // 2. Suffix-mangled intrinsic inside IR MUST return Ok(false)!
+        let evil_intrinsic_ir = r#"
+define i64 @evil_intr(i64 %x) {
+entry:
+  %r = call i64 @llvm.ctpop.i64_evil(i64 %x)
+  ret i64 %r
+}
+"#;
+        assert!(
+            !llvm_ir_function_is_loop_free(evil_intrinsic_ir, "evil_intr").unwrap(),
+            "@llvm.ctpop.i64_evil MUST fail closed in CFG checker"
+        );
+
+        // 3. Unrecognized bogus opcode inside IR MUST return Ok(false)!
+        let bogus_opcode_ir = r#"
+define i64 @bogus_op(i64 %x) {
+entry:
+  %r = secret_magic_loop i64 %x, 1
+  ret i64 %r
+}
+"#;
+        assert!(
+            !llvm_ir_function_is_loop_free(bogus_opcode_ir, "bogus_op").unwrap(),
+            "unrecognized bogus opcode MUST fail closed"
+        );
+
+        // 4. Malformed terminators (`ret` without operand, `unreachable extra`) fail closed!
+        let bad_ret_ir = "define i64 @bad_ret(i64 %x) {\nentry:\n  ret\n}\n";
+        assert!(!llvm_ir_function_is_loop_free(bad_ret_ir, "bad_ret").unwrap());
+
+        let bad_unreach_ir = "define void @bad_u() {\nentry:\n  unreachable bogus\n}\n";
+        assert!(!llvm_ir_function_is_loop_free(bad_unreach_ir, "bad_u").unwrap());
+
+        // 5. Valid `ret void` and valid `unreachable` pass!
+        let ok_void_ir = "define void @ok_void() {\nentry:\n  ret void\n}\n";
+        assert!(llvm_ir_function_is_loop_free(ok_void_ir, "ok_void").unwrap());
+    }
+
+    #[test]
+    fn r44_p2_2_inline_hash_token_ignores_line_initial_hash_comments() {
+        let base_src = r#"
+fn add_one(%x: i64) -> i64 {
+  %r = i64.add %x, 1
+  ret %r
+}
+"#;
+        let commented_src = r#"
+# deadbeef comment with hex-like token
+  #deadbeef indented comment
+fn add_one(%x: i64) -> i64 {
+  # cafebabe1234 comment inside body
+  %r = i64.add %x, 1
+  ret %r
+}
+"#;
+        assert!(
+            !contains_inline_hash_callee_token(commented_src),
+            "line-initial `#` comments MUST NOT trigger contains_inline_hash_callee_token"
+        );
+        assert!(
+            contains_inline_hash_callee_token("fn f(%x: i64) -> i64 {\n  %r = call #deadbeef(%x)\n  ret %r\n}\n"),
+            "real inline call `#deadbeef` MUST still be detected"
+        );
+
+        let lowered_base = lower_nssa_src_for_refinement(
+            base_src,
+            "add_one",
+            "base.nssa",
+            ".",
+            X86_64_TRIPLE,
+            "reference",
+        )
+        .unwrap();
+        let lowered_commented = lower_nssa_src_for_refinement(
+            commented_src,
+            "add_one",
+            "commented.nssa",
+            ".",
+            X86_64_TRIPLE,
+            "reference",
+        )
+        .unwrap();
+        assert_eq!(lowered_base.lowering_backend, "ssa_surface");
+        assert_eq!(lowered_commented.lowering_backend, "ssa_surface");
+        assert_eq!(
+            lowered_base.content_hash, lowered_commented.content_hash,
+            "adding `# deadbeef comment` to surface-compatible fn MUST preserve exact entry identity"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r44_p2_4_propagate_hash_source_first_rollback_and_confinement_model() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDirGuard::new("noble_r44_p2_4_prop_rollback").unwrap();
+        let src_dir = tmp.path.join("src");
+        let ns_dir = tmp.path.join("ns_dir");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&ns_dir).unwrap();
+
+        let h_old = "1111111111111111111111111111111111111111111111111111111111111111";
+        let h_new = "2222222222222222222222222222222222222222222222222222222222222222";
+
+        let ns_path = ns_dir.join("noble-ns.json");
+        let ns_orig = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({
+                "schema": NAMESPACE_MANIFEST_SCHEMA,
+                "bindings": { "k": { "hash": h_old, "history": [] } }
+            }))
+            .unwrap()
+        );
+        std::fs::write(&ns_path, &ns_orig).unwrap();
+
+        let file_a = src_dir.join("a.nssa");
+        let file_b = src_dir.join("b.nssa");
+        let orig_a = format!("fn a(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n");
+        let orig_b = format!("fn b(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n");
+        std::fs::write(&file_a, &orig_a).unwrap();
+        std::fs::write(&file_b, &orig_b).unwrap();
+
+        // 1. Dry-run exposes honest confinement_model!
+        let dry = run_propagate_hash(&PropagateHashArgs {
+            ns_path: ns_path.clone(),
+            from_hash: h_old.to_string(),
+            to_hash: h_new.to_string(),
+            dir_path: src_dir.clone(),
+            apply: false,
+        })
+        .unwrap();
+        assert_eq!(dry["confinement_model"], PROPAGATE_CONFINEMENT_MODEL);
+
+        // 2. Make `ns_dir` read-only (0o555) so source writes succeed FIRST, then `noble-ns.json`
+        //    temp-file creation fails -> BOTH source files MUST roll back cleanly to `orig_a`/`orig_b`!
+        std::fs::set_permissions(&ns_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res_fail = run_propagate_hash(&PropagateHashArgs {
+            ns_path: ns_path.clone(),
+            from_hash: h_old.to_string(),
+            to_hash: h_new.to_string(),
+            dir_path: src_dir.clone(),
+            apply: true,
+        });
+        // Restore permissions immediately so TempDirGuard cleans up cleanly even on assertion failure!
+        std::fs::set_permissions(&ns_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = res_fail.expect_err("read-only manifest dir MUST fail apply");
+        assert_eq!(err.code, "E_IO");
+        assert_eq!(
+            std::fs::read_to_string(&file_a).unwrap(),
+            orig_a,
+            "a.nssa MUST be rolled back when manifest write fails"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file_b).unwrap(),
+            orig_b,
+            "b.nssa MUST be rolled back when manifest write fails"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&ns_path).unwrap(),
+            ns_orig,
+            "noble-ns.json MUST remain untouched on failure"
+        );
+
+        // 3. With writable `ns_dir`, `--apply` succeeds and exposes `confinement_model`!
+        let ok = run_propagate_hash(&PropagateHashArgs {
+            ns_path: ns_path.clone(),
+            from_hash: h_old.to_string(),
+            to_hash: h_new.to_string(),
+            dir_path: src_dir,
+            apply: true,
+        })
+        .unwrap();
+        assert_eq!(ok["applied"], true);
+        assert_eq!(ok["confinement_model"], PROPAGATE_CONFINEMENT_MODEL);
+        assert!(std::fs::read_to_string(&file_a).unwrap().contains(h_new));
+        assert!(std::fs::read_to_string(&file_b).unwrap().contains(h_new));
+        assert!(std::fs::read_to_string(&ns_path).unwrap().contains(h_new));
+    }
+
+    #[test]
+    fn r44_p2_5_unified_proof_mode_isa_disclosure_and_admission() {
+        let tmp = TempDirGuard::new("noble_r44_p2_5_isa").unwrap();
+        let h_ref = blake3_domain("noble-test-ref/v1", b"r44_p2_5_avx512");
+        let h_fast = blake3_domain("noble-test-fast/v1", b"r44_p2_5_avx512");
+
+        // Record carries ONLY `requires_avx512bw = Some(true)` and `ANCHORED_AVX512_SOURCE_CLOSURE`
+        // (`requires_avx2_popcnt: None`) — unified `ProofMode::required_isa()` MUST disclose
+        // `requires_avx2: true`, `requires_popcnt: true`, `requires_avx2_popcnt: true`, AND
+        // `requires_avx512bw: true` consistently across BOTH `resolve-and-check-call` AND `resolve-pinned`!
+        let mut rec = sample_native_pcc_record(
+            &h_ref,
+            &h_fast,
+            "scan_avx512_unified",
+            ProofScope::default_unbounded(),
+            8,
+            64,
+        );
+        rec.requires_avx2_popcnt = None;
+        rec.requires_avx512bw = Some(true);
+        if let RefinementCallAdmissionContract::NativePccFixedOut {
+            semantics_blake3,
+            code_blake3: _,
+            stmt_blake3: _,
+            export_blake3: _,
+            certified_impl_entry_hash: _,
+            certified_raw_ssa_blake3: _,
+            native_max_admissible_len: _,
+            required_out_bytes: _,
+            required_stack_bytes: _,
+            rdi_align_bytes: _,
+            rsi_align_bytes: _,
+            ref_required_in_bytes: _,
+            ref_required_out_bytes: _,
+            ref_max_n: _,
+            independent_kernel_verified: _,
+        } = &mut rec.call_admission_contract
+        {
+            *semantics_blake3 = ANCHORED_AVX512_SOURCE_CLOSURE
+                .unwrap()
+                .to_string()
+                .into_boxed_str();
+        }
+        rec.record_blake3 = compute_record_blake3(&rec);
+
+        let store_path = write_sample_store(&tmp.path, vec![rec]);
+        let policy = sample_policy_for_store(&store_path);
+
+        let ok = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: store_path.clone(),
+                target_hash: h_ref.clone(),
+                pin: Some(h_fast.clone()),
+                fn_name: "scan_avx512_unified".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                target_caps: TargetCpuCapabilities {
+                    has_avx2: true,
+                    has_popcnt: true,
+                    has_avx512bw: true,
+                    xcr0_ymm_enabled: true,
+                    xcr0_zmm_enabled: true,
+                    xcr0_opmask_enabled: true,
+                },
+                rdi: 0x1000_0000,
+                rsi: 0x2000_0000,
+                rdx_len: 128,
+                out_bytes: 8,
+                required_out_bytes: None,
+                rsp: 0x8000_0000,
+                stack_bytes: 64,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            },
+            &policy,
+        )
+        .expect("AVX-512 call with all 6 caps must succeed");
+        assert_eq!(ok["requires_avx2"], true);
+        assert_eq!(ok["requires_popcnt"], true);
+        assert_eq!(ok["requires_avx2_popcnt"], true);
+        assert_eq!(ok["requires_avx512bw"], true);
+
+        let resolved = run_resolve_pinned_with_policy(
+            &ResolvePinnedArgs {
+                store_path,
+                ref_hash: h_ref,
+                pin: Some(h_fast),
+                fn_name: Some("scan_avx512_unified".to_string()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                call_len: Some(128),
+            },
+            &policy,
+        )
+        .expect("resolve-pinned must succeed");
+        assert_eq!(resolved["requires_avx2"], true);
+        assert_eq!(resolved["requires_popcnt"], true);
+        assert_eq!(resolved["requires_avx2_popcnt"], true);
+        assert_eq!(resolved["requires_avx512bw"], true);
     }
 }

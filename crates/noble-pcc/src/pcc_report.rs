@@ -8977,7 +8977,7 @@ mod tests {
             symbolic_step_bound: Some("600 + 10*n".to_string()),
             writable_buf_params: Vec::new(),
             frame_condition_proved: true,
-            requires_avx2_popcnt: false,
+            requires_avx2_popcnt: true,
             requires_avx512bw: true,
             lean_version: "Lean 4.35.0".to_string(),
             lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
