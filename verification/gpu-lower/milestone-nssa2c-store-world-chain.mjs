@@ -1205,8 +1205,26 @@ function main() {
       const linkedBytes = Buffer.from(l2Pcc.verified_linked_text_hex, 'hex');
       const textOff = elfBuf.indexOf(linkedBytes);
       assert.ok(textOff >= 0, 'Could not locate verified linked .text inside kv_batch_apply.so');
-      // Flip 1 bit strictly inside the appended Layer-1 callee body (offset >= caller_len)
-      const calleeBytePos = textOff + l2Pcc.caller_len + 4;
+      // Flip 1 bit strictly inside the embedded Layer-1 callee body starting at `callees[0].target_offset`
+      // (NOT inside inter-function alignment padding `[caller_len, target_offset)`!).
+      const callee0 = l2Pcc.callees[0];
+      assert.ok(
+        callee0 &&
+          typeof callee0.target_offset === 'number' &&
+          typeof callee0.byte_len === 'number' &&
+          callee0.byte_len > 4,
+        'Expected l2Pcc.callees[0] with numeric target_offset and byte_len > 4'
+      );
+      assert.ok(
+        callee0.target_offset >= l2Pcc.caller_len,
+        `callee0.target_offset (${callee0.target_offset}) must be >= caller_len (${l2Pcc.caller_len})`
+      );
+      const calleeBytePos = textOff + callee0.target_offset + 4;
+      assert.ok(
+        calleeBytePos >= textOff + callee0.target_offset &&
+          calleeBytePos < textOff + callee0.target_offset + callee0.byte_len,
+        `calleeBytePos (${calleeBytePos}) must lie inside embedded callee[0] body [${textOff + callee0.target_offset}, ${textOff + callee0.target_offset + callee0.byte_len})`
+      );
       assert.ok(calleeBytePos < textOff + linkedBytes.length, 'calleeBytePos out of linked .text range');
       elfBuf[calleeBytePos] ^= 0x01;
       const badElf = path.join(tmpDir, 'nc1_tampered_callee_byte.so');

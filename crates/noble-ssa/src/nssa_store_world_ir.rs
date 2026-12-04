@@ -547,13 +547,19 @@ pub struct CodeBodySubrange {
     pub end_offset: u64,
 }
 
-/// Validate that `subranges` are strictly non-empty per entry (`start_offset < end_offset`),
-/// sorted, non-overlapping, and contained within `[0, total_len]`.
+/// Validate that `subranges` is non-empty, with each entry strictly non-empty
+/// (`start_offset < end_offset`), sorted, non-overlapping, and contained within `[0, total_len]`.
 pub fn validate_code_body_subranges(
     subranges: &[CodeBodySubrange],
     total_len: u64,
     label: &str,
 ) -> Result<(), CallError> {
+    if subranges.is_empty() {
+        return Err(CallError::new(
+            "E_SW_STORE_INVALID",
+            format!("{label} body_subranges must be non-empty"),
+        ));
+    }
     let mut prev_end: Option<u64> = None;
     for (idx, sub) in subranges.iter().enumerate() {
         let CodeBodySubrange {
@@ -610,8 +616,7 @@ pub struct StoreWorldCalleeRecord {
     pub text_hex: String,
     /// Exact non-padding verified machine-code byte subranges relative to this artifact's base `0`
     /// (`[0, caller_len)` plus each direct child's translated `body_subranges`, sorted and
-    /// non-overlapping, excluding internal alignment padding gaps; `R27 P1-B`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// non-overlapping, excluding internal alignment padding gaps; `R27 P1-B`, `R28 P1-B`).
     pub body_subranges: Vec<CodeBodySubrange>,
     pub entry_pre: StoreWorldEntryPre,
     pub independent_kernel_verified: bool,
@@ -2561,6 +2566,7 @@ fn resolved_callee_from_record(callee_idx: usize, rec: &CalleeRecord) -> Resolve
         arity: rec.arity,
         static_stack_bytes: rec.static_stack_bytes,
         text_bytes: rec.text_bytes.clone(),
+        body_subranges: rec.body_subranges.clone(),
         contract_blake3: None,
         contract_max_stack_bytes: None,
         isa_required: rec.isa_required,

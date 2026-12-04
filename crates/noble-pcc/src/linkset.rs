@@ -6299,6 +6299,10 @@ mod tests {
             contract_blake3,
             isa_required,
             contract_max_stack_bytes: None,
+            body_subranges: vec![noble_ssa::nssa_call_ir::CodeBodySubrange {
+                start_offset: 0,
+                end_offset: code_bytes.len() as u64,
+            }],
         }
     }
 
@@ -7359,6 +7363,10 @@ mod tests {
             selected_impl_text_blake3: None,
             isa_required: IsaRequirement::Avx512BwZmmXcr0,
             contract_max_stack_bytes: None,
+            body_subranges: vec![noble_ssa::nssa_call_ir::CodeBodySubrange {
+                start_offset: 0,
+                end_offset: bytes_eq_code.len() as u64,
+            }],
         };
         assert_realizable_linked_image_geometry(&caller_avx512_code, std::slice::from_ref(&avx512_callee));
         let linked_avx512 = make_genuine_linked_pcc_receipt_with_callees(
@@ -8217,6 +8225,10 @@ mod tests {
             selected_impl_text_blake3: None,
             isa_required: IsaRequirement::BaselineX86_64,
             contract_max_stack_bytes: None,
+            body_subranges: vec![noble_ssa::nssa_call_ir::CodeBodySubrange {
+                start_offset: 0,
+                end_offset: fnv_code.len() as u64,
+            }],
         };
         assert_realizable_linked_image_geometry(
             &caller_with_fnv_code,
@@ -8690,6 +8702,10 @@ mod tests {
             selected_impl_text_blake3: None,
             isa_required: IsaRequirement::Avx2YmmXcr0,
             contract_max_stack_bytes: None,
+            body_subranges: vec![noble_ssa::nssa_call_ir::CodeBodySubrange {
+                start_offset: 0,
+                end_offset: k1_avx2_code.len() as u64,
+            }],
         };
         let resp_callee = crate::pcc_linked::VerifiedLinkedCalleeInfo {
             callee_idx: 1,
@@ -8708,6 +8724,10 @@ mod tests {
             selected_impl_text_blake3: None,
             isa_required: IsaRequirement::Avx512BwZmmXcr0,
             contract_max_stack_bytes: None,
+            body_subranges: vec![noble_ssa::nssa_call_ir::CodeBodySubrange {
+                start_offset: 0,
+                end_offset: resp_code.len() as u64,
+            }],
         };
         assert_realizable_linked_image_geometry(
             &orth_code,
@@ -12068,6 +12088,10 @@ mod tests {
                 selected_impl_ssa_blake3: None,
                 selected_impl_text_blake3: None,
                 isa_required: IsaRequirement::BaselineX86_64,
+                body_subranges: vec![noble_ssa::nssa_call_ir::CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: byte_len as u64,
+                }],
             }
         };
 

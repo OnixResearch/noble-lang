@@ -23,6 +23,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::ir::blake3_domain;
+pub use crate::nssa_store_world_ir::CodeBodySubrange;
+use crate::nssa_store_world_ir::validate_code_body_subranges;
 use crate::pcc_ssa::{bytes_to_hex, hash_pcc_ssa_source, hash_pcc_text_bytes};
 
 /// Canonical Unison-style alpha-normalized scalar-call IR Merkle hash domain.
@@ -339,6 +341,10 @@ pub struct CalleeRecord {
     pub text_hex: String,
     /// Domain-separated BLAKE3 (`noble-pcc-text/v1`) of `text_bytes`.
     pub text_blake3: String,
+    /// Exact non-padding verified machine-code byte subranges relative to this artifact's base `0`
+    /// (`[0, caller_len)` plus each direct child's translated `body_subranges`, sorted and
+    /// non-overlapping, excluding internal alignment padding gaps; `R28 P1 #1`).
+    pub body_subranges: Vec<CodeBodySubrange>,
     /// Exact System V AMD64 argument count (`<= 4`: `rdi, rsi, rdx, rcx`).
     pub arity: usize,
     /// Static stack usage in bytes (`0` for register-only leaf kernels; `staticStackBound` for lifted callers).
@@ -983,6 +989,7 @@ impl CalleeRegistry {
         );
         let ssa_blake3 = hash_pcc_ssa_source(canonical_ssa_source);
         let text_blake3 = hash_pcc_text_bytes(&text_bytes);
+        let text_len = text_bytes.len();
         let record = CalleeRecord {
             origin: CalleeOrigin::Builtin { kind },
             canonical_name: canonical_name.to_string(),
@@ -995,6 +1002,10 @@ impl CalleeRegistry {
             text_bytes,
             text_hex: text_hex.to_string(),
             text_blake3,
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: text_len as u64,
+            }],
             arity,
             static_stack_bytes,
             memory_effect,
@@ -1029,6 +1040,7 @@ impl CalleeRegistry {
                 arity: ca_arity,
                 static_stack_bytes: ca_stack,
                 text_bytes: ca_bytes,
+                body_subranges: ca_body_subranges,
                 contract_blake3: ca_contract,
                 contract_max_stack_bytes: ca_contract_max_stack,
                 isa_required: ca_isa,
@@ -1045,6 +1057,7 @@ impl CalleeRegistry {
                 arity: cb_arity,
                 static_stack_bytes: cb_stack,
                 text_bytes: cb_bytes,
+                body_subranges: cb_body_subranges,
                 contract_blake3: cb_contract,
                 contract_max_stack_bytes: cb_contract_max_stack,
                 isa_required: cb_isa,
@@ -1058,6 +1071,7 @@ impl CalleeRegistry {
                 && ca_arity == cb_arity
                 && ca_stack == cb_stack
                 && ca_bytes == cb_bytes
+                && ca_body_subranges == cb_body_subranges
                 && ca_contract == cb_contract
                 && ca_contract_max_stack == cb_contract_max_stack
                 && ca_isa == cb_isa
@@ -1153,6 +1167,7 @@ impl CalleeRegistry {
             text_bytes: a_text_bytes,
             text_hex: a_text_hex,
             text_blake3: a_text_blake3,
+            body_subranges: a_body_subranges,
             arity: a_arity,
             static_stack_bytes: a_stack,
             memory_effect: a_mem,
@@ -1173,6 +1188,7 @@ impl CalleeRegistry {
             text_bytes: b_text_bytes,
             text_hex: b_text_hex,
             text_blake3: b_text_blake3,
+            body_subranges: b_body_subranges,
             arity: b_arity,
             static_stack_bytes: b_stack,
             memory_effect: b_mem,
@@ -1186,6 +1202,7 @@ impl CalleeRegistry {
             || a_text_blake3 != b_text_blake3
             || a_text_bytes != b_text_bytes
             || a_text_hex != b_text_hex
+            || a_body_subranges != b_body_subranges
             || a_arity != b_arity
             || a_depth != b_depth
             || a_stack != b_stack
@@ -1805,6 +1822,21 @@ impl CalleeRegistry {
                 ),
             ));
         }
+        if rec.body_subranges.is_empty() {
+            return Err(CallError::new(
+                "E_PCC_LINKED_MISSING_BODY_SUBRANGES",
+                format!(
+                    "callee `{}` has empty body_subranges",
+                    rec.canonical_name
+                ),
+            ));
+        }
+        validate_code_body_subranges(
+            &rec.body_subranges,
+            rec.text_bytes.len() as u64,
+            &format!("callee `{}`", rec.canonical_name),
+        )
+        .map_err(|e| CallError::new("E_PCC_LINKED_MISSING_BODY_SUBRANGES", e.message))?;
         if let CalleeOrigin::CertifiedCaller { parsed_fn, .. } = &rec.origin {
             if rec.arity != parsed_fn.params.len() {
                 return Err(CallError::new(
@@ -2166,6 +2198,9 @@ pub struct ResolvedCallee {
     pub arity: usize,
     pub static_stack_bytes: usize,
     pub text_bytes: Vec<u8>,
+    /// Exact non-padding verified machine-code subranges relative to this callee's base `0`
+    /// (`R28 P1 #1`, `R28 P1-B`). Always explicitly present and non-empty.
+    pub body_subranges: Vec<CodeBodySubrange>,
     /// Optional abstract behavioral contract BLAKE3 when bound via `call @contract#<hash>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_blake3: Option<String>,
@@ -2195,6 +2230,7 @@ impl ResolvedCallee {
             arity: rec.arity,
             static_stack_bytes: rec.static_stack_bytes,
             text_bytes: rec.text_bytes.clone(),
+            body_subranges: rec.body_subranges.clone(),
             contract_blake3: contract.map(|c| c.contract_blake3.clone()),
             contract_max_stack_bytes: contract.map(|c| c.max_stack_bytes),
             isa_required: rec.isa_required,
@@ -4349,6 +4385,10 @@ fn id_plus_one(%x: i64) -> i64 {
             lean_contract_ident: "NoblePccLinked_0123456789abcdef.as_linked_callee".to_string(),
             lean_theorem: "NoblePccLinked_0123456789abcdef.sound".to_string(),
             canonical_ssa_source: src.to_string(),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: text_bytes.len() as u64,
+            }],
             text_bytes,
             text_hex,
             text_blake3,
@@ -4443,6 +4483,10 @@ fn id_plus_one(%x: i64) -> i64 {
             text_bytes: text_bytes.clone(),
             text_hex: bytes_to_hex(&text_bytes),
             text_blake3: hash_pcc_text_bytes(&text_bytes),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: text_bytes.len() as u64,
+            }],
             arity: parsed.params.len(),
             static_stack_bytes: 0,
             memory_effect: CalleeMemoryEffect::ReadOnly,
@@ -4609,6 +4653,10 @@ fn id_plus_one(%x: i64) -> i64 {
             text_bytes: dummy_bytes.clone(),
             text_hex: "90c3".to_string(),
             text_blake3: blake3_domain("noble-pcc-text/v1", &dummy_bytes),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: dummy_bytes.len() as u64,
+            }],
             arity: parsed.params.len(),
             static_stack_bytes: 32,
             memory_effect: CalleeMemoryEffect::ReadOnly,

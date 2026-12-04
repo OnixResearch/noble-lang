@@ -1243,6 +1243,7 @@ fn validate_linked_receipt_call_sites(
             selected_impl_text_blake3,
             isa_required: _,
             contract_max_stack_bytes: _,
+            body_subranges: _,
         } = callee;
         if name.trim().is_empty() {
             return Err(PccElfError::new(
@@ -1648,80 +1649,82 @@ fn compute_linked_verified_code_ranges(
             )
         })?;
         if c.body_subranges.is_empty() {
-            ranges.push(VaddrRange {
-                vaddr_start: c_start,
-                vaddr_end: c_end,
-            });
-        } else {
-            let child_len_u64 = c.byte_len as u64;
-            let mut prev_sub_end: Option<u64> = None;
-            for (sub_idx, sub) in c.body_subranges.iter().enumerate() {
-                let CodeBodySubrange {
-                    start_offset,
-                    end_offset,
-                } = *sub;
-                if start_offset >= end_offset {
-                    return Err(PccElfError::new(
-                        "E_PCC_INVALID_VERIFIED_RANGE",
-                        format!(
-                            "{receipt_kind} receipt `{fn_name}` callee[{}] (`{}`) body_subranges[{sub_idx}] has empty/inverted range [{start_offset}, {end_offset})",
-                            c.idx, c.name
-                        ),
-                    ));
-                }
-                if end_offset > child_len_u64 {
-                    return Err(PccElfError::new(
-                        "E_PCC_INVALID_VERIFIED_RANGE",
-                        format!(
-                            "{receipt_kind} receipt `{fn_name}` callee[{}] (`{}`) body_subranges[{sub_idx}] [{start_offset}, {end_offset}) exceeds callee byte_len ({child_len_u64})",
-                            c.idx, c.name
-                        ),
-                    ));
-                }
-                if let Some(pe) = prev_sub_end {
-                    if start_offset < pe {
-                        return Err(PccElfError::new(
-                            "E_PCC_INVALID_VERIFIED_RANGE",
-                            format!(
-                                "{receipt_kind} receipt `{fn_name}` callee[{}] (`{}`) body_subranges[{sub_idx}] [{start_offset}, {end_offset}) is unsorted or overlaps previous end {pe}",
-                                c.idx, c.name
-                            ),
-                        ));
-                    }
-                }
-                prev_sub_end = Some(end_offset);
-                let sub_start = c_start.checked_add(start_offset).ok_or_else(|| {
-                    PccElfError::new(
-                        "E_PCC_INVALID_VERIFIED_RANGE",
-                        format!(
-                            "{receipt_kind} receipt `{fn_name}` callee[{}] (`{}`) body_subranges[{sub_idx}] vaddr start overflow",
-                            c.idx, c.name
-                        ),
-                    )
-                })?;
-                let sub_end = c_start.checked_add(end_offset).ok_or_else(|| {
-                    PccElfError::new(
-                        "E_PCC_INVALID_VERIFIED_RANGE",
-                        format!(
-                            "{receipt_kind} receipt `{fn_name}` callee[{}] (`{}`) body_subranges[{sub_idx}] vaddr end overflow",
-                            c.idx, c.name
-                        ),
-                    )
-                })?;
-                if sub_end > c_end {
-                    return Err(PccElfError::new(
-                        "E_PCC_INVALID_VERIFIED_RANGE",
-                        format!(
-                            "{receipt_kind} receipt `{fn_name}` callee[{}] (`{}`) body_subranges[{sub_idx}] [0x{sub_start:x}, 0x{sub_end:x}) exceeds callee span [0x{c_start:x}, 0x{c_end:x})",
-                            c.idx, c.name
-                        ),
-                    ));
-                }
-                ranges.push(VaddrRange {
-                    vaddr_start: sub_start,
-                    vaddr_end: sub_end,
-                });
+            return Err(PccElfError::new(
+                "E_PCC_MISSING_CHILD_BODY_SUBRANGES",
+                format!(
+                    "{receipt_kind} receipt `{fn_name}` callee[{}] (`{}`) has empty body_subranges (silent full-span fallback is forbidden)",
+                    c.idx, c.name
+                ),
+            ));
+        }
+        let child_len_u64 = c.byte_len as u64;
+        let mut prev_sub_end: Option<u64> = None;
+        for (sub_idx, sub) in c.body_subranges.iter().enumerate() {
+            let CodeBodySubrange {
+                start_offset,
+                end_offset,
+            } = *sub;
+            if start_offset >= end_offset {
+                return Err(PccElfError::new(
+                    "E_PCC_INVALID_VERIFIED_RANGE",
+                    format!(
+                        "{receipt_kind} receipt `{fn_name}` callee[{}] (`{}`) body_subranges[{sub_idx}] has empty/inverted range [{start_offset}, {end_offset})",
+                        c.idx, c.name
+                    ),
+                ));
             }
+            if end_offset > child_len_u64 {
+                return Err(PccElfError::new(
+                    "E_PCC_INVALID_VERIFIED_RANGE",
+                    format!(
+                        "{receipt_kind} receipt `{fn_name}` callee[{}] (`{}`) body_subranges[{sub_idx}] [{start_offset}, {end_offset}) exceeds callee byte_len ({child_len_u64})",
+                        c.idx, c.name
+                    ),
+                ));
+            }
+            if let Some(pe) = prev_sub_end {
+                if start_offset < pe {
+                    return Err(PccElfError::new(
+                        "E_PCC_INVALID_VERIFIED_RANGE",
+                        format!(
+                            "{receipt_kind} receipt `{fn_name}` callee[{}] (`{}`) body_subranges[{sub_idx}] [{start_offset}, {end_offset}) is unsorted or overlaps previous end {pe}",
+                            c.idx, c.name
+                        ),
+                    ));
+                }
+            }
+            prev_sub_end = Some(end_offset);
+            let sub_start = c_start.checked_add(start_offset).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_INVALID_VERIFIED_RANGE",
+                    format!(
+                        "{receipt_kind} receipt `{fn_name}` callee[{}] (`{}`) body_subranges[{sub_idx}] vaddr start overflow",
+                        c.idx, c.name
+                    ),
+                )
+            })?;
+            let sub_end = c_start.checked_add(end_offset).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_INVALID_VERIFIED_RANGE",
+                    format!(
+                        "{receipt_kind} receipt `{fn_name}` callee[{}] (`{}`) body_subranges[{sub_idx}] vaddr end overflow",
+                        c.idx, c.name
+                    ),
+                )
+            })?;
+            if sub_end > c_end {
+                return Err(PccElfError::new(
+                    "E_PCC_INVALID_VERIFIED_RANGE",
+                    format!(
+                        "{receipt_kind} receipt `{fn_name}` callee[{}] (`{}`) body_subranges[{sub_idx}] [0x{sub_start:x}, 0x{sub_end:x}) exceeds callee span [0x{c_start:x}, 0x{c_end:x})",
+                        c.idx, c.name
+                    ),
+                ));
+            }
+            ranges.push(VaddrRange {
+                vaddr_start: sub_start,
+                vaddr_end: sub_end,
+            });
         }
     }
 
@@ -1985,7 +1988,7 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                     byte_len: c.byte_len,
                     raw_text_blake3: &c.raw_text_blake3,
                     text_blake3: &c.text_blake3,
-                    body_subranges: &[],
+                    body_subranges: &c.body_subranges,
                 })
                 .collect();
             let verified_code_ranges = compute_linked_verified_code_ranges(
@@ -6128,6 +6131,10 @@ mod tests {
             selected_impl_ssa_blake3: None,
             selected_impl_text_blake3: None,
             isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: callee_bytes.len() as u64,
+            }],
         };
         let site0 = crate::pcc_linked::VerifiedCallSiteInfo {
             site_id: "site_0".to_string(),
@@ -6550,6 +6557,10 @@ mod tests {
             selected_impl_ssa_blake3: None,
             selected_impl_text_blake3: None,
             isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: 47,
+            }],
         };
         let callee1 = VerifiedLinkedCalleeInfo {
             callee_idx: 1,
@@ -6567,6 +6578,10 @@ mod tests {
             selected_impl_ssa_blake3: None,
             selected_impl_text_blake3: None,
             isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: 134,
+            }],
         };
         let site0 = VerifiedCallSiteInfo {
             site_id: "site_0".to_string(),
@@ -7741,6 +7756,10 @@ mod tests {
                     selected_impl_text_blake3: None,
                     isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
                     contract_max_stack_bytes: None,
+                    body_subranges: vec![CodeBodySubrange {
+                        start_offset: 0,
+                        end_offset: child0_bytes.len() as u64,
+                    }],
                 },
                 VerifiedLinkedCalleeInfo {
                     callee_idx: 1,
@@ -7758,6 +7777,10 @@ mod tests {
                     selected_impl_text_blake3: None,
                     isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
                     contract_max_stack_bytes: None,
+                    body_subranges: vec![CodeBodySubrange {
+                        start_offset: 0,
+                        end_offset: child1_bytes.len() as u64,
+                    }],
                 },
             ],
             call_sites: vec![
@@ -8428,5 +8451,420 @@ mod tests {
             locate_unique_bytes_in_exec_segments(truncated_elf, &overflow_segs, &fn_bytes)
                 .expect_err("overflowing exec segment bounds must return error");
         assert_eq!(err_ovf.code, "E_PCC_LOADER_VIEW_BOUNDS");
+    }
+
+    #[test]
+    fn r28_p1_1_depth3_nested_scalar_linked_excludes_child_padding() {
+        // Exact `depth3_top` scalar linked geometry (`R28 P1 #1`):
+        // - Depth-1 leaf (`fnv1a_hash_u8`): 47 B -> body_subranges = [[0, 47)]
+        // - Depth-2 middle caller: 661 B caller + 11 B 0xCC padding [661, 672) + 47 B leaf @ 672 = 719 B
+        //   -> body_subranges = [[0, 661), [672, 719)] (708 B verified, 11 B padding excluded)
+        // - Depth-3 `depth3_top`: 395 B outer caller + 5 B 0xCC padding [395, 400) + 719 B child @ 400 = 1,119 B
+        //   -> exact 3 intervals: [0, 395), [400, 1061), [1072, 1119) = 1,103 B verified (NOT 1,114 B!)
+        //   -> 16 B unverified padding (5 B outer + 11 B inner)
+        let leaf_len = 47usize;
+        let mid_caller_len = 661usize;
+        let mid_leaf_off = 672usize; // 11 B alignment padding [661, 672)
+        let mid_total_len = mid_leaf_off + leaf_len; // 719 B
+        let top_caller_len = 395usize;
+        let top_child_off = 400usize; // 5 B alignment padding [395, 400)
+        let top_total_len = top_child_off + mid_total_len; // 1,119 B
+        assert_eq!(mid_total_len, 719);
+        assert_eq!(top_total_len, 1119);
+
+        let leaf_bytes = vec![0x41u8; leaf_len];
+        let mut mid_bytes = vec![0xCCu8; mid_total_len];
+        mid_bytes[..mid_caller_len].fill(0x42);
+        mid_bytes[mid_leaf_off..mid_total_len].copy_from_slice(&leaf_bytes);
+
+        let mut top_bytes = vec![0xCCu8; top_total_len];
+        top_bytes[..top_caller_len].fill(0x43);
+        top_bytes[top_child_off..top_total_len].copy_from_slice(&mid_bytes);
+
+        let depth1_subranges =
+            crate::pcc_linked::compute_linked_body_subranges(leaf_len, leaf_len, &[])
+                .expect("depth-1 leaf subranges");
+        assert_eq!(
+            depth1_subranges,
+            vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: 47,
+            }]
+        );
+
+        let leaf_callee_info = VerifiedLinkedCalleeInfo {
+            callee_idx: 0,
+            name: "fnv1a_hash_u8".to_string(),
+            depth: 1,
+            ssa_blake3: blake3::hash(b"r28_p1_1:leaf:ssa").to_hex().to_string(),
+            raw_text_blake3: blake3::hash(&leaf_bytes).to_hex().to_string(),
+            text_blake3: hash_pcc_text_bytes(&leaf_bytes),
+            target_offset: mid_leaf_off,
+            byte_len: leaf_len,
+            arity: 2,
+            static_stack_bytes: 0,
+            contract_blake3: None,
+            selected_impl_ssa_blake3: None,
+            selected_impl_text_blake3: None,
+            isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
+            contract_max_stack_bytes: None,
+            body_subranges: depth1_subranges,
+        };
+        let depth2_subranges = crate::pcc_linked::compute_linked_body_subranges(
+            mid_caller_len,
+            mid_total_len,
+            std::slice::from_ref(&leaf_callee_info),
+        )
+        .expect("depth-2 composite subranges");
+        assert_eq!(
+            depth2_subranges,
+            vec![
+                CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: 661,
+                },
+                CodeBodySubrange {
+                    start_offset: 672,
+                    end_offset: 719,
+                },
+            ]
+        );
+
+        let mid_callee_info = VerifiedLinkedCalleeInfo {
+            callee_idx: 0,
+            name: "depth2_mid".to_string(),
+            depth: 2,
+            ssa_blake3: blake3::hash(b"r28_p1_1:mid:ssa").to_hex().to_string(),
+            raw_text_blake3: blake3::hash(&mid_bytes).to_hex().to_string(),
+            text_blake3: hash_pcc_text_bytes(&mid_bytes),
+            target_offset: top_child_off,
+            byte_len: mid_total_len,
+            arity: 2,
+            static_stack_bytes: 64,
+            contract_blake3: None,
+            selected_impl_ssa_blake3: None,
+            selected_impl_text_blake3: None,
+            isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
+            contract_max_stack_bytes: None,
+            body_subranges: depth2_subranges.clone(),
+        };
+        let depth3_subranges = crate::pcc_linked::compute_linked_body_subranges(
+            top_caller_len,
+            top_total_len,
+            std::slice::from_ref(&mid_callee_info),
+        )
+        .expect("depth-3 composite subranges");
+        assert_eq!(
+            depth3_subranges,
+            vec![
+                CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: 395,
+                },
+                CodeBodySubrange {
+                    start_offset: 400,
+                    end_offset: 1061,
+                },
+                CodeBodySubrange {
+                    start_offset: 1072,
+                    end_offset: 1119,
+                },
+            ],
+            "compute_linked_body_subranges MUST emit exact 3 non-padding intervals"
+        );
+        let non_pad_sum: u64 = depth3_subranges
+            .iter()
+            .map(|r| r.end_offset - r.start_offset)
+            .sum();
+        assert_eq!(non_pad_sum, 1103);
+
+        // Place the 1,119 B `depth3_top` image at `base = 0x1000` in a static PVH `ET_EXEC` ELF.
+        let mut elf = make_standard_exec_elf(&top_bytes);
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let base = 0x1000u64;
+        let vaddr_end = base + top_total_len as u64;
+        let site0 = VerifiedCallSiteInfo {
+            site_id: "site_0".to_string(),
+            callee_index: 0,
+            callee_fn: mid_callee_info.name.clone(),
+            callee_code_blake3: mid_callee_info.raw_text_blake3.clone(),
+            callee_ssa_blake3: mid_callee_info.ssa_blake3.clone(),
+            callee_contract_blake3: None,
+        };
+        let receipt = VerifyLinkedPccReceipt {
+            schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35-only".to_string(),
+            fn_name: "depth3_top".to_string(),
+            depth: 3,
+            ssa_blake3: blake3::hash(b"r28_p1_1:top:ssa").to_hex().to_string(),
+            stmt_blake3: blake3::hash(b"r28_p1_1:top:stmt").to_hex().to_string(),
+            semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
+            caller_len: top_caller_len,
+            linked_text_len: top_total_len,
+            frame_bytes: 64,
+            static_stack_bound_bytes: 144,
+            linked_text_blake3: hash_pcc_text_bytes(&top_bytes),
+            raw_linked_text_blake3: blake3::hash(&top_bytes).to_hex().to_string(),
+            verified_linked_text_hex: bytes_to_hex(&top_bytes),
+            vaddr_start: Some(base),
+            vaddr_end: Some(vaddr_end),
+            static_step_bound: Some(400),
+            callees: vec![mid_callee_info],
+            call_sites: vec![site0],
+            transitive_isa_required: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 21,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: None,
+            registered_in_store: false,
+            registered_lean_module: None,
+            store_index_blake3: None,
+        };
+
+        let receipt_json = serde_json::to_string(&receipt).unwrap();
+        let report = build_coverage_report_with_policy(
+            &elf,
+            &[receipt_json.as_str()],
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+        )
+        .expect("depth-3 scalar linked coverage report");
+
+        let expected_ranges = vec![
+            VaddrRange {
+                vaddr_start: base,
+                vaddr_end: base + 395,
+            },
+            VaddrRange {
+                vaddr_start: base + 400,
+                vaddr_end: base + 1061,
+            },
+            VaddrRange {
+                vaddr_start: base + 1072,
+                vaddr_end: base + 1119,
+            },
+        ];
+        assert_eq!(report.schema, PCC_COVERAGE_REPORT_SCHEMA);
+        assert_eq!(report.total_exec_bytes, 1119);
+        assert_eq!(report.verified_functions.len(), 1);
+        assert_eq!(
+            report.verified_functions[0].verified_code_ranges, expected_ranges,
+            "depth3_top verified_code_ranges MUST exclude BOTH outer (5 B) and inner (11 B) padding"
+        );
+        assert_eq!(report.merged_verified_ranges, expected_ranges);
+        assert_eq!(
+            report.verified_exec_bytes, 1103,
+            "depth3_top MUST credit exact 1,103 B (395 + 661 + 47), NOT 1,114 B!"
+        );
+        assert_eq!(
+            report.unverified_text_bytes, 16,
+            "unverified_text_bytes MUST count all 16 padding bytes (5 outer + 11 inner)"
+        );
+        check_coverage_gate(&report, &report)
+            .expect("depth3_top v2 non-padding coverage report passes gate");
+    }
+
+    #[test]
+    fn r28_p1_b_empty_child_body_subranges_fails_closed_for_both_store_world_and_scalar_linked() {
+        // Part A: StoreWorld 906 B depth-3 layout (`131 B + 13 B pad + (263 B + 9 B pad + 490 B)`).
+        // Empty `body_subranges: []` MUST fail closed with `E_PCC_MISSING_CHILD_BODY_SUBRANGES`
+        // (NEVER silently crediting 893 B!), and omitted `"body_subranges"` JSON MUST fail deserialization!
+        let mut sw_child_bytes = vec![0xCCu8; 762];
+        sw_child_bytes[..263].fill(0x51);
+        sw_child_bytes[272..762].fill(0x52);
+        let mut sw_outer_bytes = vec![0xCCu8; 906];
+        sw_outer_bytes[..131].fill(0x53);
+        sw_outer_bytes[144..906].copy_from_slice(&sw_child_bytes);
+
+        let mut sw_elf = make_standard_exec_elf(&sw_outer_bytes);
+        sw_elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let sw_elf_b3 = blake3::hash(&sw_elf).to_hex().to_string();
+        let base = 0x1000u64;
+
+        let sw_receipt_empty = VerifyStoreWorldPccReceipt {
+            schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35-only".to_string(),
+            program: "ssa:kv_batch_outer".to_string(),
+            fn_name: "kv_batch_outer".to_string(),
+            ssa_blake3: Some(blake3::hash(b"r28_p1_b:sw:outer:ssa").to_hex().to_string()),
+            stmt_blake3: blake3::hash(b"r28_p1_b:sw:outer:stmt").to_hex().to_string(),
+            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            elf_blake3: sw_elf_b3,
+            extraction_mode: Some(StoreWorldExtractionMode::StaticPvhVaddr),
+            caller_len: 131,
+            linked_text_len: 906,
+            frame_bytes: 128,
+            static_stack_bound_bytes: 384,
+            linked_text_blake3: hash_pcc_text_bytes(&sw_outer_bytes),
+            raw_linked_text_blake3: blake3::hash(&sw_outer_bytes).to_hex().to_string(),
+            verified_linked_text_hex: bytes_to_hex(&sw_outer_bytes),
+            vaddr_start: base,
+            vaddr_end: base + 906,
+            callees: vec![crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                callee_idx: 0,
+                name: "kv_batch_apply".to_string(),
+                builtin_kind: None,
+                ssa_blake3: blake3::hash(b"r28_p1_b:sw:mid:ssa").to_hex().to_string(),
+                raw_text_blake3: blake3::hash(&sw_child_bytes).to_hex().to_string(),
+                text_blake3: hash_pcc_text_bytes(&sw_child_bytes),
+                target_offset: 144,
+                byte_len: 762,
+                arity: 4,
+                static_stack_bytes: 248,
+                isa_required: Vec::new(),
+                body_subranges: Vec::new(),
+            }],
+            call_sites: Vec::new(),
+            transitive_isa_required: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 15,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: None,
+        };
+        let sw_empty_json = serde_json::to_string(&sw_receipt_empty).unwrap();
+        let sw_err = build_coverage_report_with_policy(
+            &sw_elf,
+            &[sw_empty_json.as_str()],
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+        )
+        .expect_err("StoreWorld empty child body_subranges MUST fail closed (never credit 893 B!)");
+        assert_eq!(sw_err.code, "E_PCC_MISSING_CHILD_BODY_SUBRANGES");
+
+        // Omitting `"body_subranges"` entirely from StoreWorld receipt JSON MUST fail serde deserialization!
+        let mut sw_val: serde_json::Value = serde_json::to_value(&sw_receipt_empty).unwrap();
+        sw_val["callees"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("body_subranges");
+        let sw_omitted_json = serde_json::to_string(&sw_val).unwrap();
+        assert!(
+            serde_json::from_str::<VerifyStoreWorldPccReceipt>(&sw_omitted_json).is_err(),
+            "VerifyStoreWorldPccReceipt JSON omitting body_subranges MUST fail closed at deserialization"
+        );
+        let sw_omitted_err = build_coverage_report_with_policy(
+            &sw_elf,
+            &[sw_omitted_json.as_str()],
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+        )
+        .expect_err("StoreWorld receipt omitting body_subranges MUST fail closed");
+        assert_eq!(sw_omitted_err.code, "E_PCC_UNVERIFIED_RECEIPT");
+
+        // Part B: Scalar linked 1,119 B depth-3 layout (`395 B + 5 B pad + (661 B + 11 B pad + 47 B)`).
+        // Empty `body_subranges: []` MUST fail closed with `E_PCC_MISSING_CHILD_BODY_SUBRANGES`
+        // (NEVER silently crediting 1,114 B!), and omitted `"body_subranges"` JSON MUST fail deserialization!
+        let mut sc_child_bytes = vec![0xCCu8; 719];
+        sc_child_bytes[..661].fill(0x61);
+        sc_child_bytes[672..719].fill(0x62);
+        let mut sc_outer_bytes = vec![0xCCu8; 1119];
+        sc_outer_bytes[..395].fill(0x63);
+        sc_outer_bytes[400..1119].copy_from_slice(&sc_child_bytes);
+
+        let mut sc_elf = make_standard_exec_elf(&sc_outer_bytes);
+        sc_elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+
+        let sc_child_raw = blake3::hash(&sc_child_bytes).to_hex().to_string();
+        let sc_child_ssa = blake3::hash(b"r28_p1_b:sc:mid:ssa").to_hex().to_string();
+        let sc_receipt_empty = VerifyLinkedPccReceipt {
+            schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35-only".to_string(),
+            fn_name: "depth3_top".to_string(),
+            depth: 3,
+            ssa_blake3: blake3::hash(b"r28_p1_b:sc:top:ssa").to_hex().to_string(),
+            stmt_blake3: blake3::hash(b"r28_p1_b:sc:top:stmt").to_hex().to_string(),
+            semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
+            caller_len: 395,
+            linked_text_len: 1119,
+            frame_bytes: 64,
+            static_stack_bound_bytes: 144,
+            linked_text_blake3: hash_pcc_text_bytes(&sc_outer_bytes),
+            raw_linked_text_blake3: blake3::hash(&sc_outer_bytes).to_hex().to_string(),
+            verified_linked_text_hex: bytes_to_hex(&sc_outer_bytes),
+            vaddr_start: Some(base),
+            vaddr_end: Some(base + 1119),
+            static_step_bound: Some(400),
+            callees: vec![VerifiedLinkedCalleeInfo {
+                callee_idx: 0,
+                name: "depth2_mid".to_string(),
+                depth: 2,
+                ssa_blake3: sc_child_ssa.clone(),
+                raw_text_blake3: sc_child_raw.clone(),
+                text_blake3: hash_pcc_text_bytes(&sc_child_bytes),
+                target_offset: 400,
+                byte_len: 719,
+                arity: 2,
+                static_stack_bytes: 64,
+                contract_blake3: None,
+                selected_impl_ssa_blake3: None,
+                selected_impl_text_blake3: None,
+                isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
+                contract_max_stack_bytes: None,
+                body_subranges: Vec::new(),
+            }],
+            call_sites: vec![VerifiedCallSiteInfo {
+                site_id: "site_0".to_string(),
+                callee_index: 0,
+                callee_fn: "depth2_mid".to_string(),
+                callee_code_blake3: sc_child_raw,
+                callee_ssa_blake3: sc_child_ssa,
+                callee_contract_blake3: None,
+            }],
+            transitive_isa_required: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 15,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: None,
+            registered_in_store: false,
+            registered_lean_module: None,
+            store_index_blake3: None,
+        };
+        let sc_empty_json = serde_json::to_string(&sc_receipt_empty).unwrap();
+        let sc_err = build_coverage_report_with_policy(
+            &sc_elf,
+            &[sc_empty_json.as_str()],
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+        )
+        .expect_err("Scalar linked empty child body_subranges MUST fail closed (never credit 1,114 B!)");
+        assert_eq!(sc_err.code, "E_PCC_MISSING_CHILD_BODY_SUBRANGES");
+
+        // Omitting `"body_subranges"` entirely from scalar linked receipt JSON MUST fail serde deserialization!
+        let mut sc_val: serde_json::Value = serde_json::to_value(&sc_receipt_empty).unwrap();
+        sc_val["callees"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("body_subranges");
+        let sc_omitted_json = serde_json::to_string(&sc_val).unwrap();
+        assert!(
+            serde_json::from_str::<VerifyLinkedPccReceipt>(&sc_omitted_json).is_err(),
+            "VerifyLinkedPccReceipt JSON omitting body_subranges MUST fail closed at deserialization"
+        );
+        let sc_omitted_err = build_coverage_report_with_policy(
+            &sc_elf,
+            &[sc_omitted_json.as_str()],
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+        )
+        .expect_err("Scalar linked receipt omitting body_subranges MUST fail closed");
+        assert_eq!(sc_omitted_err.code, "E_PCC_UNVERIFIED_RECEIPT");
     }
 }

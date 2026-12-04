@@ -45,10 +45,11 @@ use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
     parse_nssa_call_fn, parse_nssa_call_fn_with_contract_impls, Blake3Hex, BuiltinCalleeKind,
     CalleeMemoryEffect, CalleeOrigin, CalleeRecord, CalleeRegistrationOutcome, CalleeRegistry,
-    CalleeStoreLock, CalleeStorePriorPin, ContractRegistry, EntryExtentPre, IsaRequirement,
-    LinkedCallWitness, ParsedScalarCallFn, ScalarCallProg, ScalarCallStmt, TargetIsaProfile,
-    LINKED_CALL_WITNESS_SCHEMA,
+    CalleeStoreLock, CalleeStorePriorPin, CodeBodySubrange, ContractRegistry, EntryExtentPre,
+    IsaRequirement, LinkedCallWitness, ParsedScalarCallFn, ScalarCallProg, ScalarCallStmt,
+    TargetIsaProfile, LINKED_CALL_WITNESS_SCHEMA,
 };
+use noble_ssa::nssa_store_world_ir::validate_code_body_subranges;
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
 use crate::pcc_elf::{
@@ -217,6 +218,129 @@ pub struct VerifiedLinkedCalleeInfo {
     /// Contract static stack ceiling (bytes) when contract-bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_max_stack_bytes: Option<usize>,
+    /// Exact non-padding verified machine-code subranges `[start_offset, end_offset)` relative to
+    /// this callee's base offset `0` (`R28 P1 #1`, `R28 P1-B`). Always explicitly required and
+    /// non-empty (`[[0, byte_len)]` for atomic leaf callees; recursive non-padding body intervals
+    /// for composite nested scalar linked callees).
+    pub body_subranges: Vec<CodeBodySubrange>,
+}
+
+/// Compute exact sorted, non-overlapping non-padding `CodeBodySubrange`s relative to base `0`
+/// for a scalar linked PCC artifact (`[0, caller_len)` PLUS every direct callee's translated
+/// `body_subranges`, excluding both outer and nested internal alignment padding; `R28 P1 #1`).
+///
+/// Fails closed with `E_PCC_LINKED_MISSING_BODY_SUBRANGES` if any callee has empty or invalid
+/// `body_subranges` (ZERO silent full-span fallback!).
+pub fn compute_linked_body_subranges(
+    caller_len: usize,
+    linked_len: usize,
+    callees: &[VerifiedLinkedCalleeInfo],
+) -> Result<Vec<CodeBodySubrange>, PccElfError> {
+    if caller_len == 0 || caller_len > linked_len {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_WITNESS_MISMATCH",
+            format!("linked caller_len ({caller_len}) outside [1, {linked_len}]"),
+        ));
+    }
+
+    let mut ordered: Vec<&VerifiedLinkedCalleeInfo> = callees.iter().collect();
+    ordered.sort_unstable_by_key(|c| (c.target_offset, c.byte_len, c.callee_idx));
+
+    let mut subranges: Vec<CodeBodySubrange> = Vec::with_capacity(1 + callees.len());
+    subranges.push(CodeBodySubrange {
+        start_offset: 0,
+        end_offset: caller_len as u64,
+    });
+
+    let mut prev_callee_end = caller_len;
+    for c in ordered {
+        if c.byte_len == 0 {
+            return Err(PccElfError::new(
+                "E_PCC_LINKED_WITNESS_MISMATCH",
+                format!(
+                    "linked callee[{}] (`{}`) has zero byte_len",
+                    c.callee_idx, c.name
+                ),
+            ));
+        }
+        if c.target_offset < prev_callee_end {
+            return Err(PccElfError::new(
+                "E_PCC_LINKED_WITNESS_MISMATCH",
+                format!(
+                    "linked callee[{}] (`{}`) target_offset ({}) overlaps previous range end ({prev_callee_end})",
+                    c.callee_idx, c.name, c.target_offset
+                ),
+            ));
+        }
+        let end_off = c.target_offset.checked_add(c.byte_len).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_LINKED_WITNESS_MISMATCH",
+                format!(
+                    "linked callee[{}] (`{}`) offset+len overflow",
+                    c.callee_idx, c.name
+                ),
+            )
+        })?;
+        if end_off > linked_len {
+            return Err(PccElfError::new(
+                "E_PCC_LINKED_WITNESS_MISMATCH",
+                format!(
+                    "linked callee[{}] (`{}`) slice [{}..{end_off}) exceeds linked_len ({linked_len})",
+                    c.callee_idx, c.name, c.target_offset
+                ),
+            ));
+        }
+        prev_callee_end = end_off;
+
+        let base = c.target_offset as u64;
+        if c.body_subranges.is_empty() {
+            return Err(PccElfError::new(
+                "E_PCC_LINKED_MISSING_BODY_SUBRANGES",
+                format!(
+                    "linked callee[{}] (`{}`) has empty body_subranges (silent full-span fallback is forbidden)",
+                    c.callee_idx, c.name
+                ),
+            ));
+        }
+        validate_code_body_subranges(
+            &c.body_subranges,
+            c.byte_len as u64,
+            &format!("linked callee[{}] (`{}`)", c.callee_idx, c.name),
+        )
+        .map_err(|e| PccElfError::new("E_PCC_LINKED_MISSING_BODY_SUBRANGES", e.message))?;
+        for sub in &c.body_subranges {
+            let CodeBodySubrange {
+                start_offset,
+                end_offset,
+            } = *sub;
+            let s = base.checked_add(start_offset).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_LINKED_WITNESS_MISMATCH",
+                    format!(
+                        "linked callee[{}] (`{}`) body_subrange start overflow",
+                        c.callee_idx, c.name
+                    ),
+                )
+            })?;
+            let e = base.checked_add(end_offset).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_LINKED_WITNESS_MISMATCH",
+                    format!(
+                        "linked callee[{}] (`{}`) body_subrange end overflow",
+                        c.callee_idx, c.name
+                    ),
+                )
+            })?;
+            subranges.push(CodeBodySubrange {
+                start_offset: s,
+                end_offset: e,
+            });
+        }
+    }
+
+    validate_code_body_subranges(&subranges, linked_len as u64, "linked PCC artifact")
+        .map_err(|e| PccElfError::new("E_PCC_LINKED_WITNESS_MISMATCH", e.message))?;
+    Ok(subranges)
 }
 
 /// Verifier-emitted canonical call-site-to-callee binding in deterministic source order
@@ -792,6 +916,7 @@ pub fn compute_callee_contract_digest(rec: &CalleeRecord) -> Result<String, PccE
         text_bytes,
         text_hex,
         text_blake3,
+        body_subranges,
         arity,
         static_stack_bytes,
         memory_effect,
@@ -823,6 +948,15 @@ pub fn compute_callee_contract_digest(rec: &CalleeRecord) -> Result<String, PccE
     buf.push(0);
     buf.extend_from_slice(text_blake3.as_bytes());
     buf.push(0);
+    buf.extend_from_slice(&(body_subranges.len() as u64).to_le_bytes());
+    for sub in body_subranges {
+        let CodeBodySubrange {
+            start_offset,
+            end_offset,
+        } = *sub;
+        buf.extend_from_slice(&start_offset.to_le_bytes());
+        buf.extend_from_slice(&end_offset.to_le_bytes());
+    }
     buf.extend_from_slice(lean_contract_ident.as_bytes());
     buf.push(0);
     buf.extend_from_slice(lean_theorem.as_bytes());
@@ -1258,6 +1392,22 @@ pub fn verify_and_read_certified_callee_olean_binding_with_trust(
         lean_frame_theorem,
         lean_resource_theorem.as_deref(),
     )?;
+
+    if rec.body_subranges.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_MISSING_BODY_SUBRANGES",
+            format!(
+                "certified callee `{}` has empty body_subranges (silent full-span fallback is forbidden)",
+                rec.canonical_name
+            ),
+        ));
+    }
+    validate_code_body_subranges(
+        &rec.body_subranges,
+        rec.text_bytes.len() as u64,
+        &format!("certified callee `{}`", rec.canonical_name),
+    )
+    .map_err(|e| PccElfError::new("E_PCC_LINKED_MISSING_BODY_SUBRANGES", e.message))?;
 
     CalleeRegistry::verify_record_integrity(rec).map_err(|e| {
         PccElfError::new(
@@ -2008,6 +2158,21 @@ pub fn validate_linked_witness_and_entry_pre(
                 ),
             ));
         }
+        if consumer_callee.body_subranges.is_empty() {
+            return Err(PccElfError::new(
+                "E_PCC_LINKED_MISSING_BODY_SUBRANGES",
+                format!(
+                    "resolved linked callee[{idx}] (`{}`) has empty body_subranges (silent full-span fallback is forbidden)",
+                    consumer_callee.canonical_name
+                ),
+            ));
+        }
+        validate_code_body_subranges(
+            &consumer_callee.body_subranges,
+            consumer_callee.text_bytes.len() as u64,
+            &format!("linked callee[{idx}] (`{}`)", consumer_callee.canonical_name),
+        )
+        .map_err(|e| PccElfError::new("E_PCC_LINKED_MISSING_BODY_SUBRANGES", e.message))?;
         resolved_offsets.push(w_callee.target_offset);
         verified_callees.push(VerifiedLinkedCalleeInfo {
             callee_idx: idx,
@@ -2031,6 +2196,7 @@ pub fn validate_linked_witness_and_entry_pre(
                 .map(|_| consumer_callee.text_blake3.clone()),
             isa_required: consumer_callee.isa_required,
             contract_max_stack_bytes: consumer_callee.contract_max_stack_bytes,
+            body_subranges: consumer_callee.body_subranges.clone(),
         });
     }
 
@@ -2721,6 +2887,21 @@ fn publish_verified_linked_callee_to_store(
     {
         *olean_dir = Some(olean_sub_dir.display().to_string());
     }
+    if rec.body_subranges.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_MISSING_BODY_SUBRANGES",
+            format!(
+                "scalar callee `{}` registration requires non-empty body_subranges",
+                rec.canonical_name
+            ),
+        ));
+    }
+    validate_code_body_subranges(
+        &rec.body_subranges,
+        rec.text_bytes.len() as u64,
+        &format!("scalar callee `{}`", rec.canonical_name),
+    )
+    .map_err(|e| PccElfError::new("E_PCC_LINKED_MISSING_BODY_SUBRANGES", e.message))?;
     CalleeRegistry::verify_record_integrity(&rec)
         .map_err(|e| PccElfError::new("E_PCC_CALLEE_BINDING_MISMATCH", e.message))?;
 
@@ -5003,6 +5184,11 @@ pub fn run_verify_linked_pcc_with_profile(
             ),
         ));
     }
+    let linked_body_subranges = compute_linked_body_subranges(
+        caller_bytes.len(),
+        linked_image_bytes.len(),
+        &verified_callees,
+    )?;
     let mut registered_in_store = false;
     let mut registered_lean_module = None;
     let mut store_index_blake3 = None;
@@ -5049,6 +5235,7 @@ pub fn run_verify_linked_pcc_with_profile(
             text_bytes: linked_image_bytes.to_vec(),
             text_hex: bytes_to_hex(linked_image_bytes),
             text_blake3: linked_text_blake3.clone(),
+            body_subranges: linked_body_subranges,
             arity: parsed.params.len(),
             static_stack_bytes: static_stack_bound_bytes,
             memory_effect: caller_memory_effect,
@@ -5505,6 +5692,10 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             lean_contract_ident: format!("{mod_name}.{mod_name}_as_linked_callee"),
             lean_theorem: format!("{mod_name}.{mod_name}_linked_binary_sound"),
             canonical_ssa_source: src.to_string(),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: text_bytes.len() as u64,
+            }],
             text_bytes,
             text_hex: bytes_to_hex(&[0x90u8; 64]),
             text_blake3,
@@ -6512,6 +6703,10 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             lean_contract_ident: format!("{mod_name}.{mod_name}_as_linked_callee"),
             lean_theorem: format!("{mod_name}.{mod_name}_linked_binary_sound"),
             canonical_ssa_source: src,
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: text_bytes.len() as u64,
+            }],
             text_bytes,
             text_hex: bytes_to_hex(&[0x90u8; 64]),
             text_blake3,
@@ -6640,6 +6835,10 @@ fn mid_p11(buf.u8 %buf, %n: i64) -> i64 {
             lean_contract_ident: format!("{mod_name}.{mod_name}_as_linked_callee"),
             lean_theorem: format!("{mod_name}.{mod_name}_linked_binary_sound"),
             canonical_ssa_source: src.to_string(),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: text_bytes.len() as u64,
+            }],
             text_bytes,
             text_hex: bytes_to_hex(&[0x90u8; 64]),
             text_blake3,
@@ -6830,6 +7029,10 @@ fn shared_code_caller(buf.u8 %buf, %n: i64) -> i64 {
                 text_bytes: shared_bytes.clone(),
                 text_hex: bytes_to_hex(&shared_bytes),
                 text_blake3: text_blake3.clone(),
+                body_subranges: vec![CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: shared_bytes.len() as u64,
+                }],
                 arity: parsed.params.len(),
                 static_stack_bytes: 8 + parsed.prog.frame_bytes + 8,
                 memory_effect: CalleeMemoryEffect::ReadOnly,
@@ -6977,6 +7180,10 @@ fn callee_b(buf.u8 %buf, %n: i64) -> i64 {
                 text_bytes: bytes.to_vec(),
                 text_hex: bytes_to_hex(bytes),
                 text_blake3,
+                body_subranges: vec![CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: bytes.len() as u64,
+                }],
                 arity: parsed.params.len(),
                 static_stack_bytes: 8 + parsed.prog.frame_bytes + 8,
                 memory_effect: CalleeMemoryEffect::ReadOnly,
@@ -7201,6 +7408,10 @@ fn callee_b(buf.u8 %buf, %n: i64) -> i64 {
             text_bytes: bytes.to_vec(),
             text_hex: bytes_to_hex(bytes),
             text_blake3: hash_pcc_text_bytes(bytes),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: bytes.len() as u64,
+            }],
             arity: parsed.params.len(),
             static_stack_bytes: 0,
             memory_effect: CalleeMemoryEffect::ReadOnly,
@@ -7497,6 +7708,7 @@ fn two_hash_one_eq(buf.u8 %a, buf.u8 %b, %n: i64) -> i64 {{
                 selected_impl_text_blake3: None,
                 isa_required: c.isa_required,
                 contract_max_stack_bytes: c.contract_max_stack_bytes,
+                body_subranges: c.body_subranges.clone(),
             })
             .collect();
         let sites = collect_verified_linked_call_sites(&parsed.prog.body, &verified_callees)
@@ -7519,5 +7731,287 @@ fn two_hash_one_eq(buf.u8 %a, buf.u8 %b, %n: i64) -> i64 {{
         assert_eq!(sites[2].callee_fn, "fnv1a_hash_u8");
         assert_eq!(sites[2].callee_code_blake3, fnv.raw_text_blake3);
         assert_eq!(sites[2].callee_ssa_blake3, fnv.ssa_blake3);
+    }
+
+    #[test]
+    fn r28_p1_1_scalar_linked_registration_persists_propagates_and_binds_body_subranges() {
+        // Real depth-2 -> depth-3 scalar linked geometry (`depth3_top`):
+        // - Depth-1 builtin leaf `fnv1a_hash_u8`: 47 B -> [[0, 47)]
+        // - Depth-2 caller `depth2_mid`: 661 B caller + 11 B 0xCC pad [661, 672) + 47 B leaf @ 672 = 719 B
+        //   -> [[0, 661), [672, 719)] (708 B verified, 11 B padding excluded)
+        // - Depth-3 caller `depth3_top`: 395 B caller + 5 B 0xCC pad [395, 400) + 719 B child @ 400 = 1,119 B
+        //   -> [[0, 395), [400, 1061), [1072, 1119)] = 1,103 B verified (NOT 1,114 B!)
+        let sandbox = LinkedSandbox::create("r28_p1_1_scalar_d3").expect("sandbox");
+        let base_reg = CalleeRegistry::with_builtin_proved_kernels();
+        let fnv = base_reg.find_by_name("fnv1a_hash_u8").expect("fnv1a_hash_u8");
+        assert_eq!(fnv.text_bytes.len(), 47);
+        assert_eq!(
+            fnv.body_subranges,
+            vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: 47,
+            }]
+        );
+
+        let sem_b3 = PINNED_CALL_LINK_SEMANTICS_BLAKE3;
+        let strict = LeanTrustOptions::default();
+
+        // Depth-2 `depth2_mid` calling builtin `fnv1a_hash_u8`.
+        let d2_src = format!(
+            r#"
+@pre readable_slice 0 1 1024
+fn depth2_mid(buf.u8 %buf, %n: i64) -> i64 {{
+  %h = call @fnv1a_hash_u8#{}(%buf, %n)
+  ret %h
+}}
+"#,
+            fnv.ssa_blake3
+        );
+        let d2_parsed = parse_nssa_call_fn(&d2_src, &base_reg).expect("parse d2");
+        let mut d2_bytes = vec![0xCCu8; 719];
+        d2_bytes[..661].fill(0x42);
+        d2_bytes[672..719].copy_from_slice(&fnv.text_bytes);
+        let d2_stack = 8 + d2_parsed.prog.frame_bytes + 8 + fnv.static_stack_bytes;
+        let d2_witness = LinkedCallWitness {
+            schema: LINKED_CALL_WITNESS_SCHEMA.to_string(),
+            fn_name: "depth2_mid".to_string(),
+            caller_len: 661,
+            linked_text_len: 719,
+            frame_bytes: d2_parsed.prog.frame_bytes,
+            static_stack_bound_bytes: d2_stack,
+            callees: vec![noble_ssa::nssa_call_ir::LinkedCalleeWitness {
+                callee_idx: 0,
+                name: fnv.canonical_name.clone(),
+                ssa_blake3: fnv.ssa_blake3.clone(),
+                raw_text_blake3: fnv.raw_text_blake3.clone(),
+                text_blake3: fnv.text_blake3.clone(),
+                target_offset: 672,
+                byte_len: 47,
+                arity: fnv.arity,
+                static_stack_bytes: fnv.static_stack_bytes,
+                contract_blake3: None,
+            }],
+        };
+        let (_d2_offs, d2_verified_callees, _d2_exp_stack) =
+            validate_linked_witness_and_entry_pre(&d2_parsed, &d2_witness, d2_bytes.len())
+                .expect("validate d2 witness");
+        assert_eq!(
+            d2_verified_callees[0].body_subranges,
+            vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: 47,
+            }]
+        );
+        let d2_subranges = compute_linked_body_subranges(661, 719, &d2_verified_callees)
+            .expect("compute d2 body_subranges");
+        assert_eq!(
+            d2_subranges,
+            vec![
+                CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: 661,
+                },
+                CodeBodySubrange {
+                    start_offset: 672,
+                    end_offset: 719,
+                },
+            ]
+        );
+
+        let d2_raw = blake3::hash(&d2_bytes).to_hex().to_string();
+        let d2_dom = hash_pcc_text_bytes(&d2_bytes);
+        let d2_mod = compute_linked_module_name(
+            &d2_parsed,
+            d2_parsed.params.len(),
+            d2_stack,
+            CalleeMemoryEffect::ReadOnly,
+            IsaRequirement::BaselineX86_64,
+            &d2_dom,
+            sem_b3,
+        )
+        .expect("d2 mod name");
+        let d2_canon =
+            CanonicalCalleeIdentifiers::from_validated_module(&d2_mod).expect("d2 canon ids");
+        let d2_olean_path = sandbox.out_olean.join(format!("{d2_mod}.olean"));
+        fs::write(&d2_olean_path, b"R28_SCALAR_D2_OLEAN").unwrap();
+        let d2_olean = VerifiedOleanBytes::from_private_sandbox_build(&d2_olean_path).unwrap();
+        let d2_rec = CalleeRecord {
+            origin: CalleeOrigin::CertifiedCaller {
+                depth: d2_parsed.depth,
+                lean_module: d2_canon.lean_module().to_string(),
+                lean_linked_callee_fn: d2_canon.lean_linked_callee_fn().to_string(),
+                lean_frame_theorem: d2_canon.lean_frame_theorem().to_string(),
+                lean_resource_theorem: Some(d2_canon.lean_resource_theorem().to_string()),
+                olean_dir: None,
+                olean_blake3: Some(d2_olean.blake3().to_string()),
+                parsed_fn: Box::new(d2_parsed.clone()),
+            },
+            canonical_name: d2_parsed.fn_name.clone(),
+            depth: d2_parsed.depth,
+            ssa_blake3: d2_parsed.canonical_ssa_blake3.clone(),
+            raw_text_blake3: d2_raw.clone(),
+            lean_contract_ident: format!(
+                "{}.{}",
+                d2_canon.lean_module(),
+                d2_canon.lean_linked_callee_fn()
+            ),
+            lean_theorem: format!(
+                "{}.{}_linked_binary_sound",
+                d2_canon.lean_module(),
+                d2_canon.lean_module()
+            ),
+            canonical_ssa_source: d2_src,
+            text_bytes: d2_bytes.clone(),
+            text_hex: bytes_to_hex(&d2_bytes),
+            text_blake3: d2_dom.clone(),
+            body_subranges: d2_subranges.clone(),
+            arity: d2_parsed.params.len(),
+            static_stack_bytes: d2_stack,
+            memory_effect: CalleeMemoryEffect::ReadOnly,
+            precond_summary: format!("EntryExtentPre(depth={})", d2_parsed.depth),
+            isa_required: IsaRequirement::BaselineX86_64,
+            independent_kernel_verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+        };
+
+        let store_path = sandbox.cwd.join("scalar_store_r28").join("callee-store.json");
+        let (pub_d2, _pin1) = publish_verified_linked_callee_to_store(
+            &store_path,
+            &d2_canon,
+            &d2_olean,
+            d2_rec,
+            sem_b3,
+            &CalleeStorePriorPin::Absent,
+        )
+        .expect("publish depth-2 scalar callee");
+
+        // Reload store from disk JSON and verify `body_subranges` persisted & sidecar verifies!
+        let reloaded_reg =
+            CalleeRegistry::with_builtin_and_store(Some(&store_path)).expect("reload scalar store");
+        let reloaded_d2 = reloaded_reg
+            .resolve_by_hash(&pub_d2.ssa_blake3, pub_d2.arity)
+            .expect("resolve reloaded depth-2 callee");
+        assert_eq!(reloaded_d2.body_subranges, d2_subranges);
+        verify_and_read_certified_callee_olean_binding_with_trust(reloaded_d2, sem_b3, &strict)
+            .expect("reloaded depth-2 scalar callee passes sidecar contract digest check");
+
+        // Mutating `body_subranges` on persisted record MUST change contract digest AND fail sidecar binding!
+        let digest_orig = compute_callee_contract_digest(reloaded_d2).expect("digest orig");
+        let mut tampered_d2 = reloaded_d2.clone();
+        tampered_d2.body_subranges = vec![CodeBodySubrange {
+            start_offset: 0,
+            end_offset: 719,
+        }];
+        let digest_tampered =
+            compute_callee_contract_digest(&tampered_d2).expect("digest tampered");
+        assert_ne!(
+            digest_orig, digest_tampered,
+            "compute_callee_contract_digest MUST cryptographically bind body_subranges"
+        );
+        let err_tampered = verify_and_read_certified_callee_olean_binding_with_trust(
+            &tampered_d2,
+            sem_b3,
+            &strict,
+        )
+        .expect_err("tampered body_subranges MUST fail sidecar binding check");
+        assert_eq!(err_tampered.code, "E_PCC_LINKED_OLEAN_HASH_MISMATCH");
+
+        // Depth-3 `depth3_top` resolves depth-2 child from reloaded store and propagates `body_subranges`!
+        let d3_src = format!(
+            r#"
+@pre readable_slice 0 1 1024
+fn depth3_top(buf.u8 %buf, %n: i64) -> i64 {{
+  %h = call @depth2_mid#{}(%buf, %n)
+  ret %h
+}}
+"#,
+            pub_d2.ssa_blake3
+        );
+        let d3_parsed = parse_nssa_call_fn(&d3_src, &reloaded_reg).expect("parse d3");
+        let d3_stack = 8 + d3_parsed.prog.frame_bytes + 8 + pub_d2.static_stack_bytes;
+        let d3_witness = LinkedCallWitness {
+            schema: LINKED_CALL_WITNESS_SCHEMA.to_string(),
+            fn_name: "depth3_top".to_string(),
+            caller_len: 395,
+            linked_text_len: 1119,
+            frame_bytes: d3_parsed.prog.frame_bytes,
+            static_stack_bound_bytes: d3_stack,
+            callees: vec![noble_ssa::nssa_call_ir::LinkedCalleeWitness {
+                callee_idx: 0,
+                name: pub_d2.canonical_name.clone(),
+                ssa_blake3: pub_d2.ssa_blake3.clone(),
+                raw_text_blake3: d2_raw,
+                text_blake3: d2_dom,
+                target_offset: 400,
+                byte_len: 719,
+                arity: pub_d2.arity,
+                static_stack_bytes: pub_d2.static_stack_bytes,
+                contract_blake3: None,
+            }],
+        };
+        let (_d3_offs, d3_verified_callees, _d3_exp_stack) =
+            validate_linked_witness_and_entry_pre(&d3_parsed, &d3_witness, 1119)
+                .expect("validate d3 witness");
+        assert_eq!(d3_verified_callees[0].body_subranges, d2_subranges);
+        let d3_subranges = compute_linked_body_subranges(395, 1119, &d3_verified_callees)
+            .expect("compute d3 body_subranges");
+        assert_eq!(
+            d3_subranges,
+            vec![
+                CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: 395,
+                },
+                CodeBodySubrange {
+                    start_offset: 400,
+                    end_offset: 1061,
+                },
+                CodeBodySubrange {
+                    start_offset: 1072,
+                    end_offset: 1119,
+                },
+            ]
+        );
+        let total_verified: u64 = d3_subranges
+            .iter()
+            .map(|r| r.end_offset - r.start_offset)
+            .sum();
+        assert_eq!(total_verified, 1103);
+
+        // Negative controls: empty/missing `body_subranges` MUST fail closed unconditionally!
+        let mut empty_callees = d3_verified_callees.clone();
+        empty_callees[0].body_subranges.clear();
+        let err_comp = compute_linked_body_subranges(395, 1119, &empty_callees)
+            .expect_err("compute_linked_body_subranges MUST reject empty body_subranges");
+        assert_eq!(err_comp.code, "E_PCC_LINKED_MISSING_BODY_SUBRANGES");
+
+        let mut d3_parsed_empty = d3_parsed.clone();
+        d3_parsed_empty.callees[0].body_subranges.clear();
+        let err_wit = validate_linked_witness_and_entry_pre(&d3_parsed_empty, &d3_witness, 1119)
+            .expect_err("validate_linked_witness_and_entry_pre MUST reject empty body_subranges");
+        assert_eq!(err_wit.code, "E_PCC_LINKED_MISSING_BODY_SUBRANGES");
+
+        let mut empty_rec = reloaded_d2.clone();
+        empty_rec.body_subranges.clear();
+        let err_rec_int = CalleeRegistry::verify_record_integrity(&empty_rec)
+            .expect_err("CalleeRecord with empty body_subranges MUST fail verify_record_integrity");
+        assert_eq!(err_rec_int.code, "E_PCC_LINKED_MISSING_BODY_SUBRANGES");
+        let err_rec_bind = verify_and_read_certified_callee_olean_binding_with_trust(
+            &empty_rec,
+            sem_b3,
+            &strict,
+        )
+        .expect_err("CalleeRecord with empty body_subranges MUST fail sidecar binding check");
+        assert_eq!(err_rec_bind.code, "E_PCC_LINKED_MISSING_BODY_SUBRANGES");
+
+        let mut rec_val = serde_json::to_value(reloaded_d2).unwrap();
+        rec_val
+            .as_object_mut()
+            .unwrap()
+            .remove("body_subranges");
+        assert!(
+            serde_json::from_value::<CalleeRecord>(rec_val).is_err(),
+            "CalleeRecord JSON omitting body_subranges MUST fail deserialization"
+        );
     }
 }

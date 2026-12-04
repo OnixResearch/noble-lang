@@ -457,10 +457,9 @@ pub struct VerifiedStoreWorldCalleeInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub isa_required: Vec<String>,
     /// Exact non-padding verified machine-code subranges `[start_offset, end_offset)` relative to
-    /// this callee's base offset `0` (`R27 P1-B`). Always populated explicitly on producer-emitted
-    /// receipts (`[[0, byte_len)]` for atomic leaf callees; recursive non-padding body intervals
+    /// this callee's base offset `0` (`R27 P1-B`, `R28 P1-B`). Always explicitly required and
+    /// non-empty (`[[0, byte_len)]` for atomic leaf callees; recursive non-padding body intervals
     /// for composite nested `StoreWorld` callees).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_subranges: Vec<CodeBodySubrange>,
 }
 
@@ -530,45 +529,47 @@ pub fn compute_store_world_body_subranges(
 
         let base = c.target_offset as u64;
         if c.body_subranges.is_empty() {
+            return Err(PccElfError::new(
+                "E_PCC_SW_MISSING_BODY_SUBRANGES",
+                format!(
+                    "StoreWorld callee[{}] (`{}`) has empty body_subranges (silent full-span fallback is forbidden)",
+                    c.callee_idx, c.name
+                ),
+            ));
+        }
+        validate_code_body_subranges(
+            &c.body_subranges,
+            c.byte_len as u64,
+            &format!("StoreWorld callee[{}] (`{}`)", c.callee_idx, c.name),
+        )
+        .map_err(|e| PccElfError::new("E_PCC_SW_MISSING_BODY_SUBRANGES", e.message))?;
+        for sub in &c.body_subranges {
+            let CodeBodySubrange {
+                start_offset,
+                end_offset,
+            } = *sub;
+            let s = base.checked_add(start_offset).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                    format!(
+                        "StoreWorld callee[{}] (`{}`) body_subrange start overflow",
+                        c.callee_idx, c.name
+                    ),
+                )
+            })?;
+            let e = base.checked_add(end_offset).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                    format!(
+                        "StoreWorld callee[{}] (`{}`) body_subrange end overflow",
+                        c.callee_idx, c.name
+                    ),
+                )
+            })?;
             subranges.push(CodeBodySubrange {
-                start_offset: base,
-                end_offset: end_off as u64,
+                start_offset: s,
+                end_offset: e,
             });
-        } else {
-            validate_code_body_subranges(
-                &c.body_subranges,
-                c.byte_len as u64,
-                &format!("StoreWorld callee[{}] (`{}`)", c.callee_idx, c.name),
-            )
-            .map_err(|e| PccElfError::new("E_PCC_STORE_WORLD_WITNESS_MISMATCH", e.message))?;
-            for sub in &c.body_subranges {
-                let CodeBodySubrange {
-                    start_offset,
-                    end_offset,
-                } = *sub;
-                let s = base.checked_add(start_offset).ok_or_else(|| {
-                    PccElfError::new(
-                        "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
-                        format!(
-                            "StoreWorld callee[{}] (`{}`) body_subrange start overflow",
-                            c.callee_idx, c.name
-                        ),
-                    )
-                })?;
-                let e = base.checked_add(end_offset).ok_or_else(|| {
-                    PccElfError::new(
-                        "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
-                        format!(
-                            "StoreWorld callee[{}] (`{}`) body_subrange end overflow",
-                            c.callee_idx, c.name
-                        ),
-                    )
-                })?;
-                subranges.push(CodeBodySubrange {
-                    start_offset: s,
-                    end_offset: e,
-                });
-            }
         }
     }
 
@@ -1260,6 +1261,22 @@ pub fn verify_and_read_sw_callee_olean_binding_with_trust(
             ),
         ));
     };
+
+    if rec.body_subranges.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_SW_MISSING_BODY_SUBRANGES",
+            format!(
+                "StoreWorld callee `{}` has empty body_subranges",
+                rec.canonical_name
+            ),
+        ));
+    }
+    validate_code_body_subranges(
+        &rec.body_subranges,
+        rec.text_bytes.len() as u64,
+        &format!("StoreWorld callee `{}`", rec.canonical_name),
+    )
+    .map_err(|e| PccElfError::new("E_PCC_SW_MISSING_BODY_SUBRANGES", e.message))?;
 
     StoreWorldCalleeStore::verify_record_integrity(rec).map_err(|e| {
         PccElfError::new(
@@ -2609,6 +2626,22 @@ pub fn validate_store_world_ssa_witness_with_sw_store(
                             ),
                         )
                     })?;
+                if rec.body_subranges.is_empty() {
+                    return Err(PccElfError::new(
+                        "E_PCC_SW_MISSING_BODY_SUBRANGES",
+                        format!(
+                            "StoreWorld callee `{}` has empty body_subranges (silent full-span fallback is forbidden)",
+                            rec.canonical_name
+                        ),
+                    ));
+                }
+                validate_code_body_subranges(
+                    &rec.body_subranges,
+                    rec.text_bytes.len() as u64,
+                    &format!("StoreWorld callee `{}`", rec.canonical_name),
+                )
+                .map_err(|e| PccElfError::new("E_PCC_SW_MISSING_BODY_SUBRANGES", e.message))?;
+
                 StoreWorldCalleeStore::verify_record_integrity(rec).map_err(|e| {
                     PccElfError::new("E_PCC_STORE_WORLD_CALLEE_HASH_MISMATCH", e.message)
                 })?;
@@ -2617,14 +2650,7 @@ pub fn validate_store_world_ssa_witness_with_sw_store(
                 expand_sw_isa_requirement(&mut isa, sw.isa_required);
                 collect_sw_record_isa_features(&mut isa, rec, Some(store), &mut visited);
                 let len = rec.text_bytes.len();
-                let body_subranges = if rec.body_subranges.is_empty() {
-                    vec![CodeBodySubrange {
-                        start_offset: 0,
-                        end_offset: len as u64,
-                    }]
-                } else {
-                    rec.body_subranges.clone()
-                };
+                let body_subranges = rec.body_subranges.clone();
                 (
                     rec.canonical_name.clone(),
                     None,
@@ -7684,5 +7710,307 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             .map(|r| r.end_offset - r.start_offset)
             .sum();
         assert_eq!(total_non_pad, 884);
+    }
+
+    #[test]
+    fn r28_p2_2_depth3_store_world_register_resolve_and_strict_v2_coverage_report() {
+        // Real end-to-end depth-3 StoreWorld `StoreWorldCalleeRecord` -> `register` -> disk reload ->
+        // `validate_store_world_ssa_witness_with_sw_store` -> `pcc_report::build_coverage_report_with_policy`
+        // (`StrictMatchElf`), asserting exact 3 intervals `[0, 131)`, `[144, 407)`, `[416, 906)` =
+        // **884 verified / 22 unverified**, plus fail-closed rejection on empty/missing `body_subranges`!
+        let make_static_pvh_exec_elf = |exec_bytes: &[u8]| -> Vec<u8> {
+            let phoff = 64u64;
+            let phentsize = 56u16;
+            let phnum = 2u16;
+            let mut buf = vec![0u8; 0x1000 + exec_bytes.len()];
+            buf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+            buf[4] = 2; // ELFCLASS64
+            buf[5] = 1; // ELFDATA2LSB
+            buf[6] = 1; // EV_CURRENT
+            buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+            buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+            buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            buf[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+            buf[32..40].copy_from_slice(&phoff.to_le_bytes());
+            buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+            buf[54..56].copy_from_slice(&phentsize.to_le_bytes());
+            buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+            let phdrs: [(u32, u32, u64, u64, u64); 2] = [
+                (1, 4, 0, 0, 0x200),                                 // PT_LOAD R
+                (1, 4 | 1, 0x1000, 0x1000, exec_bytes.len() as u64), // PT_LOAD R+X
+            ];
+            for (i, (pt, pf, off, va, sz)) in phdrs.into_iter().enumerate() {
+                let b = (phoff as usize) + i * (phentsize as usize);
+                buf[b..b + 4].copy_from_slice(&pt.to_le_bytes());
+                buf[b + 4..b + 8].copy_from_slice(&pf.to_le_bytes());
+                buf[b + 8..b + 16].copy_from_slice(&off.to_le_bytes());
+                buf[b + 16..b + 24].copy_from_slice(&va.to_le_bytes());
+                buf[b + 24..b + 32].copy_from_slice(&va.to_le_bytes()); // p_paddr == p_vaddr
+                buf[b + 32..b + 40].copy_from_slice(&sz.to_le_bytes());
+                buf[b + 40..b + 48].copy_from_slice(&sz.to_le_bytes());
+                buf[b + 48..b + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+            }
+            buf[0x1000..0x1000 + exec_bytes.len()].copy_from_slice(exec_bytes);
+            buf
+        };
+
+        let sandbox = StoreWorldSandbox::create("r28_p2_2_sw_depth3_e2e").expect("sandbox");
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let sem_b3 = PINNED_STORE_WORLD_SEMANTICS_BLAKE3;
+        let strict = LeanTrustOptions::default();
+
+        // Depth-1 atomic leaf: 490 B
+        let d1_src = r#"
+@pre writable_const 0 16
+@pre arg_bounds 1 0 1000
+fn kv_inner_leaf(buf.u8 %state, %delta: i64) -> i64 {
+  %c0 = const 0
+  %cur = buf.load_be.u64 %state, %c0
+  %next = i64.add %cur, %delta
+  buf.store_be.u64 %state, %c0, %next
+  ret %next
+}
+"#;
+        let d1_prog =
+            noble_ssa::nssa_store_world_ir::parse_store_world_ssa(d1_src, &reg).expect("parse d1");
+        let d1_bytes = vec![0x41u8; 490];
+        let d1_raw = blake3::hash(&d1_bytes).to_hex().to_string();
+        let d1_dom = hash_pcc_text_bytes(&d1_bytes);
+        let d1_core = compute_store_world_contract_core_digest(&d1_prog, &d1_raw, &d1_dom);
+        let d1_ids = CanonicalStoreWorldCalleeIds::from_identity_hashes(&d1_core, &d1_dom, sem_b3)
+            .expect("d1 ids");
+        let d1_olean = sandbox.out_olean.join("d1.olean");
+        fs::write(&d1_olean, b"R28_D1_OLEAN").unwrap();
+        let vo_d1 = VerifiedOleanBytes::from_private_sandbox_build(&d1_olean).unwrap();
+        let d1_subranges = compute_store_world_body_subranges(490, 490, &[]).expect("d1 subranges");
+
+        let store_dir = sandbox.cwd.join("sw_store_r28_d3");
+        let (d1_rec, _cd1, store_b3_1) = publish_verified_sw_callee_to_store(
+            &store_dir,
+            &d1_ids,
+            &vo_d1,
+            &d1_prog,
+            &d1_bytes,
+            Vec::new(),
+            d1_subranges,
+            sem_b3,
+            "lean4.35+nanoda-8MB+leanchecker-paranoid",
+            &StoreWorldPriorPin::Absent,
+        )
+        .expect("publish depth-1");
+        let (store_1, _) =
+            StoreWorldCalleeStore::load_from_path_with_blake3(&store_dir).expect("reload store 1");
+
+        // Depth-2 composite: 263 B caller + 9 B 0xCC pad [263, 272) + 490 B child @ 272 = 762 B
+        let d2_src = format!(
+            r#"
+@pre writable_const 0 16
+@pre arg_bounds 1 0 1000
+fn kv_batch_apply(buf.u8 %state, %delta: i64) -> i64 {{
+  %r = call_sw @kv_inner_leaf#{d1_raw}(%state, %delta)
+  ret %r
+}}
+"#
+        );
+        let d2_prog = parse_store_world_ssa_with_sw_store(&d2_src, &reg, Some(&store_1))
+            .expect("parse d2");
+        let mut d2_bytes = vec![0xCCu8; 762];
+        d2_bytes[..263].fill(0x42);
+        d2_bytes[272..762].copy_from_slice(&d1_bytes);
+        let d2_witness = StoreWorldWitness {
+            schema: STORE_WORLD_WITNESS_SCHEMA.to_string(),
+            program: "ssa:kv_batch_apply".to_string(),
+            fn_name: "kv_batch_apply".to_string(),
+            caller_len: 263,
+            linked_text_len: 762,
+            frame_bytes: d2_prog.frame_bytes(),
+            static_stack_bound_bytes: d2_prog.static_stack_bound_bytes(),
+            callees: vec![StoreWorldCalleeWitness {
+                callee_idx: 0,
+                name: "kv_inner_leaf".to_string(),
+                ssa_blake3: d1_rec.ssa_blake3.as_str().to_string(),
+                raw_text_blake3: d1_raw,
+                text_blake3: d1_dom,
+                target_offset: 272,
+                byte_len: 490,
+                arity: d1_rec.arity,
+                static_stack_bytes: d1_rec.static_stack_bytes,
+            }],
+            ssa_blake3: Some(d2_prog.ssa_blake3().to_string()),
+        };
+        let d2_verified_callees = validate_store_world_ssa_witness_with_sw_store(
+            &d2_prog,
+            &d2_witness,
+            d2_bytes.len(),
+            Some(&store_1),
+        )
+        .expect("validate d2 witness");
+        let d2_subranges =
+            compute_store_world_body_subranges(263, 762, &d2_verified_callees).expect("d2 subranges");
+        let d2_raw = blake3::hash(&d2_bytes).to_hex().to_string();
+        let d2_dom = hash_pcc_text_bytes(&d2_bytes);
+        let d2_core = compute_store_world_contract_core_digest(&d2_prog, &d2_raw, &d2_dom);
+        let d2_ids = CanonicalStoreWorldCalleeIds::from_identity_hashes(&d2_core, &d2_dom, sem_b3)
+            .expect("d2 ids");
+        let d2_olean = sandbox.out_olean.join("d2.olean");
+        fs::write(&d2_olean, b"R28_D2_OLEAN").unwrap();
+        let vo_d2 = VerifiedOleanBytes::from_private_sandbox_build(&d2_olean).unwrap();
+        let pin_1 = StoreWorldPriorPin::Exact(Blake3Hex::parse(&store_b3_1).unwrap());
+        let (d2_rec, _cd2, _store_b3_2) = publish_verified_sw_callee_to_store(
+            &store_dir,
+            &d2_ids,
+            &vo_d2,
+            &d2_prog,
+            &d2_bytes,
+            vec![(0, 272)],
+            d2_subranges.clone(),
+            sem_b3,
+            "lean4.35+nanoda-8MB+leanchecker-paranoid",
+            &pin_1,
+        )
+        .expect("publish depth-2");
+
+        // Reload store from disk and resolve depth-3 via actual `pcc_store_world.rs` resolver!
+        let (store_2, _) =
+            StoreWorldCalleeStore::load_from_path_with_blake3(&store_dir).expect("reload store 2");
+        let d3_src = format!(
+            r#"
+@pre writable_const 0 16
+@pre arg_bounds 1 0 1000
+fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
+  %r = call_sw @kv_batch_apply#{d2_raw}(%state, %delta)
+  ret %r
+}}
+"#
+        );
+        let d3_prog = parse_store_world_ssa_with_sw_store(&d3_src, &reg, Some(&store_2))
+            .expect("parse d3");
+        let mut d3_bytes = vec![0xCCu8; 906];
+        d3_bytes[..131].fill(0x43);
+        d3_bytes[144..906].copy_from_slice(&d2_bytes);
+        let d3_witness = StoreWorldWitness {
+            schema: STORE_WORLD_WITNESS_SCHEMA.to_string(),
+            program: "ssa:kv_batch_outer".to_string(),
+            fn_name: "kv_batch_outer".to_string(),
+            caller_len: 131,
+            linked_text_len: 906,
+            frame_bytes: d3_prog.frame_bytes(),
+            static_stack_bound_bytes: d3_prog.static_stack_bound_bytes(),
+            callees: vec![StoreWorldCalleeWitness {
+                callee_idx: 0,
+                name: "kv_batch_apply".to_string(),
+                ssa_blake3: d2_rec.ssa_blake3.as_str().to_string(),
+                raw_text_blake3: d2_raw,
+                text_blake3: d2_dom,
+                target_offset: 144,
+                byte_len: 762,
+                arity: d2_rec.arity,
+                static_stack_bytes: d2_rec.static_stack_bytes,
+            }],
+            ssa_blake3: Some(d3_prog.ssa_blake3().to_string()),
+        };
+        let d3_verified_callees = validate_store_world_ssa_witness_with_sw_store(
+            &d3_prog,
+            &d3_witness,
+            d3_bytes.len(),
+            Some(&store_2),
+        )
+        .expect("resolve d3 callees from store");
+
+        // Feed the actual resolved `d3_verified_callees` straight into `pcc_report` v2 strict report!
+        let elf = make_static_pvh_exec_elf(&d3_bytes);
+        let elf_b3 = blake3::hash(&elf).to_hex().to_string();
+        let base = 0x1000u64;
+        let receipt = VerifyStoreWorldPccReceipt {
+            schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35-only".to_string(),
+            program: "ssa:kv_batch_outer".to_string(),
+            fn_name: "kv_batch_outer".to_string(),
+            ssa_blake3: Some(d3_prog.ssa_blake3().to_string()),
+            stmt_blake3: blake3::hash(b"r28_p2_2:d3:stmt").to_hex().to_string(),
+            semantics_blake3: sem_b3.to_string(),
+            elf_blake3: elf_b3,
+            extraction_mode: Some(StoreWorldExtractionMode::StaticPvhVaddr),
+            caller_len: 131,
+            linked_text_len: 906,
+            frame_bytes: d3_prog.frame_bytes(),
+            static_stack_bound_bytes: d3_prog.static_stack_bound_bytes(),
+            linked_text_blake3: hash_pcc_text_bytes(&d3_bytes),
+            raw_linked_text_blake3: blake3::hash(&d3_bytes).to_hex().to_string(),
+            verified_linked_text_hex: bytes_to_hex(&d3_bytes),
+            vaddr_start: base,
+            vaddr_end: base + 906,
+            callees: d3_verified_callees.clone(),
+            call_sites: Vec::new(),
+            transitive_isa_required: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 19,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: None,
+        };
+        let receipt_json = serde_json::to_string(&receipt).unwrap();
+        let report = crate::pcc_report::build_coverage_report_with_policy(
+            &elf,
+            &[receipt_json.as_str()],
+            false,
+            crate::pcc_report::StoreWorldCoveragePolicy::StrictMatchElf,
+        )
+        .expect("strict v2 coverage report from real depth-3 StoreWorld resolver");
+
+        let expected_ranges = vec![
+            crate::pcc_report::VaddrRange {
+                vaddr_start: base,
+                vaddr_end: base + 131,
+            },
+            crate::pcc_report::VaddrRange {
+                vaddr_start: base + 144,
+                vaddr_end: base + 407,
+            },
+            crate::pcc_report::VaddrRange {
+                vaddr_start: base + 416,
+                vaddr_end: base + 906,
+            },
+        ];
+        assert_eq!(report.schema, crate::pcc_report::PCC_COVERAGE_REPORT_SCHEMA);
+        assert_eq!(report.total_exec_bytes, 906);
+        assert_eq!(
+            report.verified_functions[0].verified_code_ranges,
+            expected_ranges
+        );
+        assert_eq!(report.merged_verified_ranges, expected_ranges);
+        assert_eq!(report.verified_exec_bytes, 884);
+        assert_eq!(report.unverified_text_bytes, 22);
+        crate::pcc_report::check_coverage_gate(&report, &report)
+            .expect("real depth-3 StoreWorld v2 coverage report passes gate");
+
+        // Negative controls: empty/missing `body_subranges` MUST fail closed unconditionally!
+        let mut empty_callee = d3_verified_callees[0].clone();
+        empty_callee.body_subranges.clear();
+        let err_comp = compute_store_world_body_subranges(131, 906, &[empty_callee])
+            .expect_err("compute_store_world_body_subranges MUST reject empty body_subranges");
+        assert_eq!(err_comp.code, "E_PCC_SW_MISSING_BODY_SUBRANGES");
+
+        let mut empty_rec = d2_rec.clone();
+        empty_rec.body_subranges.clear();
+        let err_bind =
+            verify_and_read_sw_callee_olean_binding_with_trust(&empty_rec, sem_b3, &strict)
+                .expect_err("StoreWorld record with empty body_subranges MUST fail closed");
+        assert_eq!(err_bind.code, "E_PCC_SW_MISSING_BODY_SUBRANGES");
+
+        let mut rec_val = serde_json::to_value(&d2_rec).unwrap();
+        rec_val
+            .as_object_mut()
+            .unwrap()
+            .remove("body_subranges");
+        assert!(
+            serde_json::from_value::<StoreWorldCalleeRecord>(rec_val).is_err(),
+            "StoreWorldCalleeRecord JSON omitting body_subranges MUST fail deserialization"
+        );
     }
 }
