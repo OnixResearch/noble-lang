@@ -9,6 +9,7 @@ use crate::ir::{
     blake3_domain, AARCH64_DARWIN_DATALAYOUT, AARCH64_DARWIN_TRIPLE, X86_64_DATALAYOUT,
     X86_64_TRIPLE,
 };
+pub use crate::ssa_surface::{OrderedSsaParam, OrderedSsaParamKind};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NssaStructSummary {
@@ -58,6 +59,9 @@ pub struct NssaModuleArtifacts {
     #[serde(default)]
     pub enums: Vec<NssaEnumSummary>,
     pub functions: Vec<NssaFunctionSummary>,
+    /// Exact source-order parameter vector per function retained from the parsed AST (`R42-P1-D`).
+    #[serde(default)]
+    pub fn_ordered_params: BTreeMap<String, Vec<OrderedSsaParam>>,
     #[serde(default)]
     pub slice_map_instances: Vec<SliceMapInstanceSummary>,
     pub raw_source_blake3: String,
@@ -461,6 +465,7 @@ pub(crate) enum StmtKind {
 pub(crate) struct FnDef {
     pub(crate) name: String,
     pub(crate) line: u32,
+    pub(crate) ordered_params: Vec<OrderedSsaParam>,
     pub(crate) buf_params: Vec<(String, BufKind)>,
     pub(crate) value_params: Vec<(String, NssaTy)>,
     pub(crate) ret_ty: NssaTy,
@@ -765,6 +770,7 @@ impl<'a> Parser<'a> {
         let kw = self.expect("fn")?;
         let name = self.next()?;
         self.expect("(")?;
+        let mut ordered_params = Vec::new();
         let mut buf_params = Vec::new();
         let mut value_params = Vec::new();
         while self.peek() != Some(")") {
@@ -776,12 +782,31 @@ impl<'a> Parser<'a> {
                 };
                 let btok = self.next_tok()?;
                 self.define_var(&btok.text, btok.line)?;
+                let ordered_kind = match kind {
+                    BufKind::Word64 => OrderedSsaParamKind::BufWord64,
+                    BufKind::Byte8 => OrderedSsaParamKind::BufU8,
+                };
+                ordered_params.push(OrderedSsaParam {
+                    name: btok.text.clone(),
+                    kind: ordered_kind,
+                });
                 buf_params.push((btok.text, kind));
             } else {
                 let ptok = self.next_tok()?;
                 self.define_var(&ptok.text, ptok.line)?;
                 self.expect(":")?;
                 let ty = self.parse_ty()?;
+                let ordered_kind = match &ty {
+                    NssaTy::I64 => OrderedSsaParamKind::I64,
+                    NssaTy::F64 => OrderedSsaParamKind::F64,
+                    NssaTy::Sum | NssaTy::Pair(_, _) | NssaTy::Struct(_) | NssaTy::Enum(_) => {
+                        OrderedSsaParamKind::Other(format!("{ty:?}"))
+                    }
+                };
+                ordered_params.push(OrderedSsaParam {
+                    name: ptok.text.clone(),
+                    kind: ordered_kind,
+                });
                 value_params.push((ptok.text, ty));
             }
             if self.peek() == Some(",") {
@@ -795,6 +820,7 @@ impl<'a> Parser<'a> {
         Ok(FnDef {
             name,
             line: kw.line,
+            ordered_params,
             buf_params,
             value_params,
             ret_ty,
@@ -3648,7 +3674,9 @@ pub fn lower_nssa_module_to_llvm(
 
     let mut fn_sigs = BTreeMap::new();
     let mut fn_defs: BTreeMap<String, &FnDef> = BTreeMap::new();
+    let mut fn_ordered_params: BTreeMap<String, Vec<OrderedSsaParam>> = BTreeMap::new();
     for f in &module.functions {
+        fn_ordered_params.insert(f.name.clone(), f.ordered_params.clone());
         fn_sigs.insert(
             f.name.clone(),
             FnSig {
@@ -3860,6 +3888,7 @@ target triple = \"{triple}\"\n\n\
         structs: struct_summaries,
         enums: enum_summaries,
         functions: fn_summaries,
+        fn_ordered_params,
         slice_map_instances: all_slice_map_instances,
         raw_source_blake3: raw_b3,
         debug_dwarf,
@@ -4232,6 +4261,79 @@ fn bad(buf.u8 %b0) -> i64 {
             lower_nssa_module_to_llvm(bad_kind_mix, "bad", "bad.nssa", ".", false)
                 .unwrap_err()
                 .contains("E_TYPE_MISMATCH")
+        );
+    }
+
+    #[test]
+    fn r42_p1_d_retains_exact_source_order_fn_ordered_params() {
+        let src = r#"
+struct PairI64 { a: i64, b: i64 }
+enum Flag { Off, On(i64) }
+
+fn helper(%x: i64, buf.u8 %raw, %f: f64) -> i64 {
+  %b = buf.load.u8 %raw, %x
+  %fi = f64.to_i64 %f
+  %s = i64.add %b, %fi
+  ret %s
+}
+
+fn entry(%hdr: PairI64, buf %words, %fl: Flag, buf.u8 %bytes, %k: i64) -> i64 {
+  %a = struct.get %hdr, a
+  %w = buf.load %words, %k
+  %by = buf.load.u8 %bytes, %k
+  %fv = match %fl {
+    Flag::Off => { yield 0 }
+    Flag::On(%v) => { yield %v }
+  }
+  %t0 = i64.add %a, %w
+  %t1 = i64.add %t0, %by
+  %out = i64.add %t1, %fv
+  ret %out
+}
+"#;
+        let art = lower_nssa_module_to_llvm(src, "entry", "ordered.nssa", ".", false)
+            .expect("module with interleaved params must lower");
+        assert_eq!(
+            art.fn_ordered_params.get("helper"),
+            Some(&vec![
+                OrderedSsaParam {
+                    name: "%x".to_string(),
+                    kind: OrderedSsaParamKind::I64,
+                },
+                OrderedSsaParam {
+                    name: "%raw".to_string(),
+                    kind: OrderedSsaParamKind::BufU8,
+                },
+                OrderedSsaParam {
+                    name: "%f".to_string(),
+                    kind: OrderedSsaParamKind::F64,
+                },
+            ])
+        );
+        assert_eq!(
+            art.fn_ordered_params.get("entry"),
+            Some(&vec![
+                OrderedSsaParam {
+                    name: "%hdr".to_string(),
+                    kind: OrderedSsaParamKind::Other("Struct(\"PairI64\")".to_string()),
+                },
+                OrderedSsaParam {
+                    name: "%words".to_string(),
+                    kind: OrderedSsaParamKind::BufWord64,
+                },
+                OrderedSsaParam {
+                    name: "%fl".to_string(),
+                    kind: OrderedSsaParamKind::Other("Enum(\"Flag\")".to_string()),
+                },
+                OrderedSsaParam {
+                    name: "%bytes".to_string(),
+                    kind: OrderedSsaParamKind::BufU8,
+                },
+                OrderedSsaParam {
+                    name: "%k".to_string(),
+                    kind: OrderedSsaParamKind::I64,
+                },
+            ])
         );
     }
 }

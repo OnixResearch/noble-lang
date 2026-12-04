@@ -10,6 +10,23 @@ use crate::ir::{
     X86_64_TRIPLE,
 };
 
+/// Exact source-order parameter kind retained before buffer/scalar partitioning (`R42-P1-D`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum OrderedSsaParamKind {
+    BufWord64,
+    BufU8,
+    I64,
+    F64,
+    Other(String),
+}
+
+/// A single function parameter in exact source declaration order (`R42-P1-D`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OrderedSsaParam {
+    pub name: String,
+    pub kind: OrderedSsaParamKind,
+}
+
 /// Artifacts emitted by Noble's explicit ANF/SSA surface view (`noble-ssa/0`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NobleSsaArtifacts {
@@ -17,6 +34,9 @@ pub struct NobleSsaArtifacts {
     pub fn_name: String,
     pub num_buffers: usize,
     pub num_inputs: usize,
+    /// Exact source-order parameter vector retained from the parsed AST (`R42-P1-D`).
+    #[serde(default)]
+    pub ordered_params: Vec<OrderedSsaParam>,
     /// Alpha-normalized canonical BLAKE3 digest: renaming `%a, %b, %tmp` -> `%x, %y, %z`
     /// produces the EXACT same digest so surface names never pollute `noble-codebase` hashes!
     pub alpha_normalized_source: String,
@@ -122,6 +142,7 @@ enum SsaStmt {
 #[derive(Clone, Debug)]
 struct SsaFunction {
     name: String,
+    ordered_params: Vec<OrderedSsaParam>,
     buf_params: Vec<String>,
     scalar_params: Vec<(String, SsaTy)>,
     ret_ty: SsaTy,
@@ -253,6 +274,7 @@ impl<'a> Parser<'a> {
         self.expect("fn")?;
         let name = self.next()?;
         self.expect("(")?;
+        let mut ordered_params = Vec::new();
         let mut buf_params = Vec::new();
         let mut scalar_params = Vec::new();
         while self.peek() != Some(")") {
@@ -260,12 +282,26 @@ impl<'a> Parser<'a> {
                 self.next()?;
                 let bname = self.next()?;
                 self.define_var(&bname)?;
+                ordered_params.push(OrderedSsaParam {
+                    name: bname.clone(),
+                    kind: OrderedSsaParamKind::BufWord64,
+                });
                 buf_params.push(bname);
             } else {
                 let pname = self.next()?;
                 self.define_var(&pname)?;
                 self.expect(":")?;
                 let ty = self.parse_ty()?;
+                let ordered_kind = match ty {
+                    SsaTy::I64 => OrderedSsaParamKind::I64,
+                    SsaTy::F64 => OrderedSsaParamKind::F64,
+                    SsaTy::Sum => OrderedSsaParamKind::Other("Sum".to_string()),
+                    SsaTy::Pair => OrderedSsaParamKind::Other("Pair".to_string()),
+                };
+                ordered_params.push(OrderedSsaParam {
+                    name: pname.clone(),
+                    kind: ordered_kind,
+                });
                 scalar_params.push((pname, ty));
             }
             if self.peek() == Some(",") {
@@ -278,6 +314,7 @@ impl<'a> Parser<'a> {
         let (stmts, _) = self.parse_block(false)?;
         Ok(SsaFunction {
             name,
+            ordered_params,
             buf_params,
             scalar_params,
             ret_ty,
@@ -353,13 +390,19 @@ impl<'a> Parser<'a> {
                             let (then_body, ty) = self.parse_block(true)?;
                             self.expect("else")?;
                             let (else_body, ey) = self.parse_block(true)?;
+                            let then_yield = ty.ok_or_else(|| {
+                                "expected `yield <val>` at end of `if` then-branch".to_string()
+                            })?;
+                            let else_yield = ey.ok_or_else(|| {
+                                "expected `yield <val>` at end of `if` else-branch".to_string()
+                            })?;
                             stmts.push(SsaStmt::If {
                                 dst,
                                 cond,
                                 then_body,
-                                then_yield: ty.unwrap(),
+                                then_yield,
                                 else_body,
-                                else_yield: ey.unwrap(),
+                                else_yield,
                             });
                         }
                         Some("case") => {
@@ -383,15 +426,21 @@ impl<'a> Parser<'a> {
                             let (inr_body, ry) = self.parse_block(true)?;
                             self.skip_semis();
                             self.expect("}")?;
+                            let inl_yield = iy.ok_or_else(|| {
+                                "expected `yield <val>` at end of `case` inl-branch".to_string()
+                            })?;
+                            let inr_yield = ry.ok_or_else(|| {
+                                "expected `yield <val>` at end of `case` inr-branch".to_string()
+                            })?;
                             stmts.push(SsaStmt::Case {
                                 dst,
                                 scrutinee,
                                 inl_var,
                                 inl_body,
-                                inl_yield: iy.unwrap(),
+                                inl_yield,
                                 inr_var,
                                 inr_body,
-                                inr_yield: ry.unwrap(),
+                                inr_yield,
                             });
                         }
                         Some("iterate") => {
@@ -411,10 +460,13 @@ impl<'a> Parser<'a> {
                         }
                         Some(_) => {
                             let op = self.next()?;
-                            let mut args = vec![self.parse_operand()?];
-                            while self.peek() == Some(",") {
-                                self.next()?;
+                            let mut args = Vec::new();
+                            if !matches!(self.peek(), None | Some("}") | Some(";")) {
                                 args.push(self.parse_operand()?);
+                                while self.peek() == Some(",") {
+                                    self.next()?;
+                                    args.push(self.parse_operand()?);
+                                }
                             }
                             stmts.push(SsaStmt::Assign { dst, op, args });
                         }
@@ -522,11 +574,14 @@ fn try_elaborate_to_ngraph(f: &SsaFunction) -> Option<String> {
     for stmt in &f.stmts {
         match stmt {
             SsaStmt::Assign { dst, op, args } => {
-                if !matches!(op.as_str(), "i64.add" | "i64.sub" | "i64.mul") || args.len() != 2 {
+                if !matches!(op.as_str(), "i64.add" | "i64.sub" | "i64.mul") {
                     return None;
                 }
-                let a = resolve(&args[0], &ids, &mut lines, &mut next_id)?;
-                let b = resolve(&args[1], &ids, &mut lines, &mut next_id)?;
+                let [lhs_op, rhs_op] = args.as_slice() else {
+                    return None;
+                };
+                let a = resolve(lhs_op, &ids, &mut lines, &mut next_id)?;
+                let b = resolve(rhs_op, &ids, &mut lines, &mut next_id)?;
                 let id = next_id;
                 next_id += 1;
                 lines.push(format!("%{id} = {op} %{a} %{b}"));
@@ -660,6 +715,29 @@ impl SsaEmitter {
         }
     }
 
+    fn expect_unary<'a>(op: &str, args: &'a [Operand]) -> Result<&'a Operand, String> {
+        match args {
+            [a] => Ok(a),
+            _ => Err(format!(
+                "E_OP_ARITY: `{op}` expects 1 operand, got {}",
+                args.len()
+            )),
+        }
+    }
+
+    fn expect_binary<'a>(
+        op: &str,
+        args: &'a [Operand],
+    ) -> Result<(&'a Operand, &'a Operand), String> {
+        match args {
+            [a, b] => Ok((a, b)),
+            _ => Err(format!(
+                "E_OP_ARITY: `{op}` expects 2 operands, got {}",
+                args.len()
+            )),
+        }
+    }
+
     fn emit_stmts(
         &mut self,
         stmts: &[SsaStmt],
@@ -670,17 +748,27 @@ impl SsaEmitter {
                 SsaStmt::Assign { dst, op, args } => {
                     let val = match op.as_str() {
                         "i64.add" | "i64.sub" | "i64.mul" | "i64.and" | "i64.or" | "i64.xor" => {
-                            let llvm = op.strip_prefix("i64.").unwrap();
-                            let a = self.expect_i64(&args[0], env)?;
-                            let b = self.expect_i64(&args[1], env)?;
+                            let (lhs, rhs) = Self::expect_binary(op, args)?;
+                            let llvm = match op.as_str() {
+                                "i64.add" => "add",
+                                "i64.sub" => "sub",
+                                "i64.mul" => "mul",
+                                "i64.and" => "and",
+                                "i64.or" => "or",
+                                "i64.xor" => "xor",
+                                _ => unreachable!(),
+                            };
+                            let a = self.expect_i64(lhs, env)?;
+                            let b = self.expect_i64(rhs, env)?;
                             let r = self.fresh("v_");
                             self.emit(&format!("{r} = {llvm} i64 {a}, {b}"));
                             SsaVal::I64(r)
                         }
                         "i64.shl" | "i64.shr" => {
+                            let (lhs, rhs) = Self::expect_binary(op, args)?;
                             let llvm = if op == "i64.shl" { "shl" } else { "lshr" };
-                            let a = self.expect_i64(&args[0], env)?;
-                            let b = self.expect_i64(&args[1], env)?;
+                            let a = self.expect_i64(lhs, env)?;
+                            let b = self.expect_i64(rhs, env)?;
                             let m = self.fresh("m_");
                             let r = self.fresh("v_");
                             self.emit(&format!("{m} = and i64 {b}, 63"));
@@ -688,20 +776,22 @@ impl SsaEmitter {
                             SsaVal::I64(r)
                         }
                         "i64.neg" => {
-                            let a = self.expect_i64(&args[0], env)?;
+                            let arg = Self::expect_unary(op, args)?;
+                            let a = self.expect_i64(arg, env)?;
                             let r = self.fresh("v_");
                             self.emit(&format!("{r} = sub i64 0, {a}"));
                             SsaVal::I64(r)
                         }
                         "i64.eq" | "i64.lt" | "i64.gt" | "i64.ult" => {
+                            let (lhs, rhs) = Self::expect_binary(op, args)?;
                             let pred = match op.as_str() {
                                 "i64.eq" => "eq",
                                 "i64.lt" => "slt",
                                 "i64.gt" => "sgt",
                                 _ => "ult",
                             };
-                            let a = self.expect_i64(&args[0], env)?;
-                            let b = self.expect_i64(&args[1], env)?;
+                            let a = self.expect_i64(lhs, env)?;
+                            let b = self.expect_i64(rhs, env)?;
                             let c = self.fresh("c_");
                             let r = self.fresh("z_");
                             self.emit(&format!("{c} = icmp {pred} i64 {a}, {b}"));
@@ -709,43 +799,60 @@ impl SsaEmitter {
                             SsaVal::I64(r)
                         }
                         "f64.add" | "f64.sub" | "f64.mul" | "f64.div" => {
-                            let llvm = format!("f{}", op.strip_prefix("f64.").unwrap());
-                            let a = self.expect_f64(&args[0], env)?;
-                            let b = self.expect_f64(&args[1], env)?;
+                            let (lhs, rhs) = Self::expect_binary(op, args)?;
+                            let llvm = match op.as_str() {
+                                "f64.add" => "fadd",
+                                "f64.sub" => "fsub",
+                                "f64.mul" => "fmul",
+                                "f64.div" => "fdiv",
+                                _ => unreachable!(),
+                            };
+                            let a = self.expect_f64(lhs, env)?;
+                            let b = self.expect_f64(rhs, env)?;
                             let r = self.fresh("fv_");
                             self.emit(&format!("{r} = {llvm} double {a}, {b}"));
                             SsaVal::F64(r)
                         }
                         "f64.abs" => {
-                            let a = self.expect_f64(&args[0], env)?;
+                            let arg = Self::expect_unary(op, args)?;
+                            let a = self.expect_f64(arg, env)?;
                             let r = self.fresh("fv_");
                             self.uses_fabs = true;
                             self.emit(&format!("{r} = call double @llvm.fabs.f64(double {a})"));
                             SsaVal::F64(r)
                         }
                         "i64.to_f64" => {
-                            let a = self.expect_i64(&args[0], env)?;
+                            let arg = Self::expect_unary(op, args)?;
+                            let a = self.expect_i64(arg, env)?;
                             let r = self.fresh("fv_");
                             self.emit(&format!("{r} = sitofp i64 {a} to double"));
                             SsaVal::F64(r)
                         }
                         "f64.to_i64" => {
-                            let a = self.expect_f64(&args[0], env)?;
+                            let arg = Self::expect_unary(op, args)?;
+                            let a = self.expect_f64(arg, env)?;
                             let r = self.fresh("iv_");
                             self.emit(&format!("{r} = fptosi double {a} to i64"));
                             SsaVal::I64(r)
                         }
-                        "inl" => SsaVal::Sum {
-                            tag: "0".into(),
-                            payload: self.expect_i64(&args[0], env)?,
-                        },
-                        "inr" => SsaVal::Sum {
-                            tag: "1".into(),
-                            payload: self.expect_i64(&args[0], env)?,
-                        },
+                        "inl" => {
+                            let arg = Self::expect_unary(op, args)?;
+                            SsaVal::Sum {
+                                tag: "0".into(),
+                                payload: self.expect_i64(arg, env)?,
+                            }
+                        }
+                        "inr" => {
+                            let arg = Self::expect_unary(op, args)?;
+                            SsaVal::Sum {
+                                tag: "1".into(),
+                                payload: self.expect_i64(arg, env)?,
+                            }
+                        }
                         "pair" => {
-                            let a = self.eval_op(&args[0], env)?;
-                            let b = self.eval_op(&args[1], env)?;
+                            let (lhs, rhs) = Self::expect_binary(op, args)?;
+                            let a = self.eval_op(lhs, env)?;
+                            let b = self.eval_op(rhs, env)?;
                             SsaVal::Pair(Box::new(a), Box::new(b))
                         }
                         other => return Err(format!("unsupported noble-ssa/0 op `{other}`")),
@@ -979,6 +1086,14 @@ pub fn lower_noble_ssa_to_native_llvm(ssa_source: &str) -> Result<NobleSsaArtifa
         all_defined_vars: BTreeSet::new(),
     };
     let func = parser.parse_fn()?;
+    parser.skip_semis();
+    if parser.pos != parser.toks.len() {
+        let next_tok = parser.toks[parser.pos].as_str();
+        return Err(format!(
+            "E_SURFACE_TRAILING_TOKENS: unexpected trailing token `{next_tok}` after function `{}` (multi-function sources must use `nssa_module`)",
+            func.name
+        ));
+    }
 
     let alpha_src = alpha_normalize_ssa(ssa_source);
     let alpha_b3 = blake3_domain("noble-ssa-alpha/v1", alpha_src.as_bytes());
@@ -1075,6 +1190,7 @@ entry:\n\
         fn_name: func.name,
         num_buffers: func.buf_params.len(),
         num_inputs: func.scalar_params.len(),
+        ordered_params: func.ordered_params,
         alpha_normalized_source: alpha_src,
         alpha_normalized_blake3: alpha_b3,
         raw_source_blake3: raw_b3,
@@ -1158,5 +1274,144 @@ fn noble_ssa_buf_adt(buf %b0, %n: i64) -> i64 {
             .llvm_x86_64_ir
             .contains("ptr noalias noundef align 8 %buf_0"));
         assert!(bart.llvm_x86_64_ir.contains("!llvm.loop !0"));
+    }
+
+    #[test]
+    fn r42_p1_d_retains_exact_source_order_params() {
+        let src = r#"
+fn interleaved(%a: i64, buf %b0, %f: f64, buf %b1) -> i64 {
+  %x = buf.load %b0, %a
+  %fi = f64.to_i64 %f
+  %s = i64.add %x, %fi
+  buf.store %b1, 0, %s
+  ret %s
+}
+"#;
+        let art = lower_noble_ssa_to_native_llvm(src).expect("interleaved params must lower");
+        assert_eq!(art.num_buffers, 2);
+        assert_eq!(art.num_inputs, 2);
+        assert_eq!(
+            art.ordered_params,
+            vec![
+                OrderedSsaParam {
+                    name: "%a".to_string(),
+                    kind: OrderedSsaParamKind::I64,
+                },
+                OrderedSsaParam {
+                    name: "%b0".to_string(),
+                    kind: OrderedSsaParamKind::BufWord64,
+                },
+                OrderedSsaParam {
+                    name: "%f".to_string(),
+                    kind: OrderedSsaParamKind::F64,
+                },
+                OrderedSsaParam {
+                    name: "%b1".to_string(),
+                    kind: OrderedSsaParamKind::BufWord64,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn r42_p2_a_rejects_trailing_tokens_and_multifunction_sources() {
+        let two_fns = r#"
+fn first(%x: i64) -> i64 {
+  %r = i64.add %x, 1
+  ret %r
+}
+
+fn second(%y: i64) -> i64 {
+  ret %y
+}
+"#;
+        let err = lower_noble_ssa_to_native_llvm(two_fns)
+            .expect_err("2-function source MUST be rejected by ssa_surface");
+        assert!(
+            err.contains("E_SURFACE_TRAILING_TOKENS"),
+            "expected E_SURFACE_TRAILING_TOKENS, got: {err}"
+        );
+
+        let trailing_junk = "fn only(%x: i64) -> i64 { ret %x } bogus_token";
+        let err2 = lower_noble_ssa_to_native_llvm(trailing_junk)
+            .expect_err("trailing garbage token MUST be rejected");
+        assert!(
+            err2.contains("E_SURFACE_TRAILING_TOKENS"),
+            "expected E_SURFACE_TRAILING_TOKENS, got: {err2}"
+        );
+
+        // Trailing semicolons after a single function are cleanly skipped.
+        let with_semi = "fn only(%x: i64) -> i64 { ret %x };;";
+        assert!(lower_noble_ssa_to_native_llvm(with_semi).is_ok());
+    }
+
+    #[test]
+    fn r42_p2_b_rejects_malformed_op_arity_without_panicking() {
+        let cases = [
+            (
+                "binary i64.add with 1 arg",
+                "fn f(%a: i64) -> i64 { %x = i64.add %a; ret %x }",
+            ),
+            (
+                "binary i64.add with 0 args",
+                "fn f(%a: i64) -> i64 { %x = i64.add; ret %a }",
+            ),
+            (
+                "binary i64.add with 3 args",
+                "fn f(%a: i64) -> i64 { %x = i64.add %a, 1, 2; ret %x }",
+            ),
+            (
+                "binary i64.shl with 1 arg",
+                "fn f(%a: i64) -> i64 { %x = i64.shl %a; ret %x }",
+            ),
+            (
+                "binary i64.eq with 1 arg",
+                "fn f(%a: i64) -> i64 { %x = i64.eq %a; ret %x }",
+            ),
+            (
+                "unary i64.neg with 2 args",
+                "fn f(%a: i64) -> i64 { %x = i64.neg %a, 1; ret %x }",
+            ),
+            (
+                "unary i64.neg with 0 args",
+                "fn f(%a: i64) -> i64 { %x = i64.neg; ret %a }",
+            ),
+            (
+                "binary f64.add with 1 arg",
+                "fn f(%a: f64) -> f64 { %x = f64.add %a; ret %x }",
+            ),
+            (
+                "unary f64.abs with 2 args",
+                "fn f(%a: f64) -> f64 { %x = f64.abs %a, %a; ret %x }",
+            ),
+            (
+                "unary i64.to_f64 with 2 args",
+                "fn f(%a: i64) -> f64 { %x = i64.to_f64 %a, 1; ret %x }",
+            ),
+            (
+                "unary f64.to_i64 with 2 args",
+                "fn f(%a: f64) -> i64 { %x = f64.to_i64 %a, %a; ret %x }",
+            ),
+            (
+                "unary inl with 2 args",
+                "fn f(%a: i64) -> i64 { %x = inl %a, 1; ret %a }",
+            ),
+            (
+                "unary inr with 0 args",
+                "fn f(%a: i64) -> i64 { %x = inr; ret %a }",
+            ),
+            (
+                "binary pair with 1 arg",
+                "fn f(%a: i64) -> i64 { %p = pair %a; ret %a }",
+            ),
+        ];
+        for (label, src) in cases {
+            let err = lower_noble_ssa_to_native_llvm(src)
+                .expect_err(&format!("{label} MUST return Err instead of panicking"));
+            assert!(
+                err.contains("E_OP_ARITY"),
+                "wrong error for {label}: {err}"
+            );
+        }
     }
 }

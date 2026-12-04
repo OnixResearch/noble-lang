@@ -400,6 +400,9 @@ struct SliceBinding {
     is_u8: bool,
     /// Exact constant base offset in elements plus whether its defining constant expression wrapped `u64`.
     const_offset_elems: (u64, bool),
+    /// True when `len` is dynamic (not statically known non-negative or already clamped to `Imm(0)`),
+    /// so `slice.len*` must emit `Lt(len, 0)` + `Ite(..., 0, len)` matching `nssa_module.rs` (`R42-P1-E`).
+    len_needs_nonneg_clamp: bool,
 }
 
 /// Statically provable index expression classification for `NobleMemSem` pre-wrap extent analysis (`R37-P1-3`).
@@ -1529,29 +1532,60 @@ impl<'a> PccMemSsaParser<'a> {
                             self.expect(",")?;
                             let len_raw = self.parse_operand()?;
                             let len = Self::resolve_operand(&len_raw, &env)?;
-                            let base_op = match off {
-                                PccMemOperand::Imm(0) => PccMemOperand::Var(buf_id),
-                                _ => {
-                                    let byte_off = if is_u8 {
-                                        off
-                                    } else {
-                                        let sh_id = self.alloc_synth_id();
+                            let off_is_neg = (const_offset_elems.0 as i64) < 0;
+                            let len_const_i64 = match self.bounded_idx_of_operand(&len) {
+                                Some(BoundedIdxKind::Const { value, wrapped: _ }) => {
+                                    Some(value as i64)
+                                }
+                                _ => None,
+                            };
+                            let (safe_base, safe_len, len_needs_nonneg_clamp) = if off_is_neg
+                                || matches!(len_const_i64, Some(k) if k < 0)
+                            {
+                                // R42-P1-E: Match `nssa_module.rs` fail-closed sanitization:
+                                // `bad_view = (off <s 0) || (len <s 0)` clamps `(off, len) -> (0, 0)`.
+                                // `const_offset_elems` is STILL recorded on `SliceBinding` so
+                                // `record_slice_access` retains overflow detection (`r37_slice_const_over`).
+                                (PccMemOperand::Var(buf_id), PccMemOperand::Imm(0), false)
+                            } else {
+                                let base_op = match off {
+                                    PccMemOperand::Imm(0) => PccMemOperand::Var(buf_id),
+                                    _ => {
+                                        let byte_off = if is_u8 {
+                                            off
+                                        } else {
+                                            let sh_id = self.alloc_synth_id();
+                                            stmts.push(PccMemStmt::Bin {
+                                                dst: sh_id,
+                                                op: PccMemBinOp::Shl,
+                                                lhs: off,
+                                                rhs: PccMemOperand::Imm(3),
+                                            });
+                                            PccMemOperand::Var(sh_id)
+                                        };
+                                        let ptr_id = self.alloc_synth_id();
                                         stmts.push(PccMemStmt::Bin {
-                                            dst: sh_id,
-                                            op: PccMemBinOp::Shl,
-                                            lhs: off,
-                                            rhs: PccMemOperand::Imm(3),
+                                            dst: ptr_id,
+                                            op: PccMemBinOp::Add,
+                                            lhs: PccMemOperand::Var(buf_id),
+                                            rhs: byte_off,
                                         });
-                                        PccMemOperand::Var(sh_id)
-                                    };
-                                    let ptr_id = self.alloc_synth_id();
-                                    stmts.push(PccMemStmt::Bin {
-                                        dst: ptr_id,
-                                        op: PccMemBinOp::Add,
-                                        lhs: PccMemOperand::Var(buf_id),
-                                        rhs: byte_off,
-                                    });
-                                    PccMemOperand::Var(ptr_id)
+                                        PccMemOperand::Var(ptr_id)
+                                    }
+                                };
+                                match len_const_i64 {
+                                    Some(_) => (base_op, len, false),
+                                    None => {
+                                        // R42-P1-E: `off >=s 0` and `len` is dynamic:
+                                        // - `slice.load*`/`slice.store*` check `0 <=s idx && idx <s len`,
+                                        //   which is already identically false whenever `len <s 0`
+                                        //   (matching `len = 0` with zero preamble statements, preserving
+                                        //   certified kernel recognizers like `fnv1a_hash_u8_slice`).
+                                        // - `slice.len*` emits `Lt(len, 0)` + `Ite(neg, 0, len)` when
+                                        //   `len_needs_nonneg_clamp` is true, matching `nssa_module.rs`
+                                        //   for all 64-bit values!
+                                        (base_op, len, true)
+                                    }
                                 }
                             };
                             validate_carrier_ssa_ident(&dst)?;
@@ -1564,11 +1598,12 @@ impl<'a> PccMemSsaParser<'a> {
                             slices.insert(
                                 dst,
                                 SliceBinding {
-                                    base: base_op,
-                                    len,
+                                    base: safe_base,
+                                    len: safe_len,
                                     param_id: Some(buf_id),
                                     is_u8,
                                     const_offset_elems,
+                                    len_needs_nonneg_clamp,
                                 },
                             );
                         }
@@ -1578,21 +1613,39 @@ impl<'a> PccMemSsaParser<'a> {
                             let dst_id = self.define_var(&dst)?;
                             let slice_name = self.next()?;
                             let sb = Self::resolve_slice(&slices, &slice_name, is_u8)?;
-                            let len_kind = eval_bounded_binop(
-                                PccMemBinOp::Add,
-                                self.bounded_idx_of_operand(&sb.len),
-                                Some(BoundedIdxKind::Const {
-                                    value: 0,
-                                    wrapped: false,
-                                }),
-                            );
-                            self.record_bounded_val(dst_id, len_kind);
-                            stmts.push(PccMemStmt::Bin {
-                                dst: dst_id,
-                                op: PccMemBinOp::Add,
-                                lhs: sb.len,
-                                rhs: PccMemOperand::Imm(0),
-                            });
+                            if sb.len_needs_nonneg_clamp {
+                                let neg_id = self.alloc_synth_id();
+                                stmts.push(PccMemStmt::Bin {
+                                    dst: neg_id,
+                                    op: PccMemBinOp::Lt,
+                                    lhs: sb.len.clone(),
+                                    rhs: PccMemOperand::Imm(0),
+                                });
+                                stmts.push(PccMemStmt::Ite {
+                                    dst: dst_id,
+                                    cond: PccMemOperand::Var(neg_id),
+                                    then_stmts: Vec::new(),
+                                    then_yield: PccMemOperand::Imm(0),
+                                    else_stmts: Vec::new(),
+                                    else_yield: sb.len,
+                                });
+                            } else {
+                                let len_kind = eval_bounded_binop(
+                                    PccMemBinOp::Add,
+                                    self.bounded_idx_of_operand(&sb.len),
+                                    Some(BoundedIdxKind::Const {
+                                        value: 0,
+                                        wrapped: false,
+                                    }),
+                                );
+                                self.record_bounded_val(dst_id, len_kind);
+                                stmts.push(PccMemStmt::Bin {
+                                    dst: dst_id,
+                                    op: PccMemBinOp::Add,
+                                    lhs: sb.len,
+                                    rhs: PccMemOperand::Imm(0),
+                                });
+                            }
                             env.insert(dst, dst_id);
                         }
                         Some("buf.load.u8") => {
@@ -2584,6 +2637,121 @@ fn two_params(buf.u8 %a, buf.u8 %b, %n: i64, %m: i64) -> i64 {
                 "wrong error code for {label}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn r42_p1_e_slice_view_and_slice_len_match_nssa_module_negative_clamping() {
+        // 1. Constant negative length (`slice.view %b, 0, -1; slice.len`) MUST yield `Imm(0)`
+        //    (matching `nssa_module.rs` fail-closed clamping!).
+        let neg_len_src = r#"
+fn neg_len(buf %b) -> i64 {
+  %s = slice.view %b, 0, -1
+  %l = slice.len %s
+  ret %l
+}
+"#;
+        let neg_len_fn = parse_pcc_mem_ssa_function(neg_len_src, "neg_len").unwrap();
+        assert_eq!(
+            neg_len_fn.stmts,
+            vec![PccMemStmt::Bin {
+                dst: 1,
+                op: PccMemBinOp::Add,
+                lhs: PccMemOperand::Imm(0),
+                rhs: PccMemOperand::Imm(0),
+            }]
+        );
+        assert_eq!(neg_len_fn.ret, PccMemOperand::Var(1));
+
+        // 2. Constant-folded negative length (`%k = 0 - 5`) and negative offset (`-1`)
+        //    MUST ALSO clamp `(base, len)` to `(Var(buf), Imm(0))`!
+        let neg_off_src = r#"
+fn neg_off(buf.u8 %b) -> i64 {
+  %k = i64.sub 0, 5
+  %s1 = slice.view.u8 %b, 0, %k
+  %l1 = slice.len.u8 %s1
+  %s2 = slice.view.u8 %b, -1, 16
+  %l2 = slice.len.u8 %s2
+  %out = i64.add %l1, %l2
+  ret %out
+}
+"#;
+        let neg_off_fn = parse_pcc_mem_ssa_function(neg_off_src, "neg_off").unwrap();
+        assert!(neg_off_fn.stmts.contains(&PccMemStmt::Bin {
+            dst: 2,
+            op: PccMemBinOp::Add,
+            lhs: PccMemOperand::Imm(0),
+            rhs: PccMemOperand::Imm(0),
+        }));
+        assert!(neg_off_fn.stmts.contains(&PccMemStmt::Bin {
+            dst: 3,
+            op: PccMemBinOp::Add,
+            lhs: PccMemOperand::Imm(0),
+            rhs: PccMemOperand::Imm(0),
+        }));
+
+        // 3. Dynamic length (`slice.view %b, 0, %n; slice.len`) MUST emit exact
+        //    `Lt(Var(n), 0)` + `Ite(Var(neg), [], Imm(0), [], Var(n))` clamping negative `%n` -> `0`.
+        let dyn_len_src = r#"
+fn dyn_len(buf %b, %n: i64) -> i64 {
+  %s = slice.view %b, 0, %n
+  %l = slice.len %s
+  ret %l
+}
+"#;
+        let dyn_len_fn = parse_pcc_mem_ssa_function(dyn_len_src, "dyn_len").unwrap();
+        assert_eq!(
+            dyn_len_fn.stmts,
+            vec![
+                PccMemStmt::Bin {
+                    dst: 3,
+                    op: PccMemBinOp::Lt,
+                    lhs: PccMemOperand::Var(1),
+                    rhs: PccMemOperand::Imm(0),
+                },
+                PccMemStmt::Ite {
+                    dst: 2,
+                    cond: PccMemOperand::Var(3),
+                    then_stmts: Vec::new(),
+                    then_yield: PccMemOperand::Imm(0),
+                    else_stmts: Vec::new(),
+                    else_yield: PccMemOperand::Var(1),
+                },
+            ]
+        );
+        assert_eq!(dyn_len_fn.ret, PccMemOperand::Var(2));
+
+        // 4. Negative / high-bit constant offset (`0xfffffffffffffff0`) STILL records
+        //    `const_idx_overflow = true` on `slice.load.u8 %s, 32` for `pcc_mem`, while clamping
+        //    both `SliceLoadU8.len` and `slice.len.u8` to `Imm(0)`.
+        let over_src = r#"
+fn over_slice(buf.u8 %b) -> i64 {
+  %s = slice.view.u8 %b, 0xfffffffffffffff0, 32
+  %v = slice.load.u8 %s, 32
+  %l = slice.len.u8 %s
+  %r = i64.add %v, %l
+  ret %r
+}
+"#;
+        let over_fn = parse_pcc_mem_ssa_function(over_src, "over_slice").unwrap();
+        assert!(over_fn.params[0].const_idx_overflow);
+        assert_eq!(
+            over_fn.stmts[0],
+            PccMemStmt::SliceLoadU8 {
+                dst: 1,
+                base: PccMemOperand::Var(0),
+                len: PccMemOperand::Imm(0),
+                idx: PccMemOperand::Imm(32),
+            }
+        );
+        assert_eq!(
+            over_fn.stmts[1],
+            PccMemStmt::Bin {
+                dst: 2,
+                op: PccMemBinOp::Add,
+                lhs: PccMemOperand::Imm(0),
+                rhs: PccMemOperand::Imm(0),
+            }
+        );
     }
 }
 
