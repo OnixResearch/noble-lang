@@ -193,18 +193,20 @@ static MEM_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 // Data-Only v2/v3 Proof Note, ProofMode & CLI Receipts (`GPU-HW-48B`..`GPU-HW-51B`)
 // ============================================================================
 
-/// Canonical ISA and OS XCR0 capability requirements for a [`ProofMode`] (`R43-P2-5`).
+/// Canonical ISA and OS XCR0 capability requirements for a [`ProofMode`] (`R43-P2-5`, `R44-P2-4`).
 ///
 /// Single source of truth for both receipt disclosure (`requires_avx2_popcnt`,
-/// `requires_avx512bw`) and runtime/call-admission ISA enforcement: AVX-512 templates
-/// also execute AVX2 (`vpmovmskb`/YMM) + `popcnt64`, so `Avx512Unbounded` and
-/// `RespIndexAvx512` require ALL SIX capabilities (`has_avx2`, `has_popcnt`,
-/// `has_avx512bw`, `xcr0_ymm`, `xcr0_zmm`, `xcr0_opmask`).
+/// `requires_avx512bw`, `requires_bmi1_bmi2`) and runtime/call-admission ISA enforcement:
+/// - `Avx2Unbounded` requires AVX2, POPCNT, and XCR0 YMM state.
+/// - `Avx512Unbounded` requires AVX2, POPCNT, AVX-512BW, and XCR0 YMM/ZMM/opmask state.
+/// - `RespIndexAvx512` additionally decodes and executes BMI1 (`blsr`) and BMI2 (`shrx`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProofModeIsaRequirements {
     pub requires_avx2: bool,
     pub requires_popcnt: bool,
     pub requires_avx512bw: bool,
+    pub requires_bmi1: bool,
+    pub requires_bmi2: bool,
     pub requires_xcr0_ymm: bool,
     pub requires_xcr0_zmm: bool,
     pub requires_xcr0_opmask: bool,
@@ -255,13 +257,15 @@ impl ProofMode {
         )
     }
 
-    /// Canonical ISA and OS XCR0 capability requirement set for this [`ProofMode`] (`R43-P2-5`).
+    /// Canonical ISA and OS XCR0 capability requirement set for this [`ProofMode`] (`R43-P2-5`, `R44-P2-4`).
     pub const fn required_isa(self) -> ProofModeIsaRequirements {
         match self {
             Self::Bounded | Self::Unbounded => ProofModeIsaRequirements {
                 requires_avx2: false,
                 requires_popcnt: false,
                 requires_avx512bw: false,
+                requires_bmi1: false,
+                requires_bmi2: false,
                 requires_xcr0_ymm: false,
                 requires_xcr0_zmm: false,
                 requires_xcr0_opmask: false,
@@ -270,14 +274,28 @@ impl ProofMode {
                 requires_avx2: true,
                 requires_popcnt: true,
                 requires_avx512bw: false,
+                requires_bmi1: false,
+                requires_bmi2: false,
                 requires_xcr0_ymm: true,
                 requires_xcr0_zmm: false,
                 requires_xcr0_opmask: false,
             },
-            Self::Avx512Unbounded | Self::RespIndexAvx512 => ProofModeIsaRequirements {
+            Self::Avx512Unbounded => ProofModeIsaRequirements {
                 requires_avx2: true,
                 requires_popcnt: true,
                 requires_avx512bw: true,
+                requires_bmi1: false,
+                requires_bmi2: false,
+                requires_xcr0_ymm: true,
+                requires_xcr0_zmm: true,
+                requires_xcr0_opmask: true,
+            },
+            Self::RespIndexAvx512 => ProofModeIsaRequirements {
+                requires_avx2: true,
+                requires_popcnt: true,
+                requires_avx512bw: true,
+                requires_bmi1: true,
+                requires_bmi2: true,
                 requires_xcr0_ymm: true,
                 requires_xcr0_zmm: true,
                 requires_xcr0_opmask: true,
@@ -297,7 +315,8 @@ impl ProofMode {
     /// Returns `true` iff this proof mode decodes and executes BMI1 (`blsr`) and BMI2 (`shrx`)
     /// instructions (`ProofMode::RespIndexAvx512`, `R44-P2-4`).
     pub const fn requires_bmi1_bmi2(self) -> bool {
-        matches!(self, Self::RespIndexAvx512)
+        let req = self.required_isa();
+        req.requires_bmi1 && req.requires_bmi2
     }
 
     pub fn is_pure_kernel_simd(self) -> bool {
@@ -11923,6 +11942,8 @@ fn r43_v3_loop_free(buf %b) -> i64 {
             requires_avx2: false,
             requires_popcnt: false,
             requires_avx512bw: false,
+            requires_bmi1: false,
+            requires_bmi2: false,
             requires_xcr0_ymm: false,
             requires_xcr0_zmm: false,
             requires_xcr0_opmask: false,
@@ -11931,6 +11952,8 @@ fn r43_v3_loop_free(buf %b) -> i64 {
             requires_avx2: true,
             requires_popcnt: true,
             requires_avx512bw: false,
+            requires_bmi1: false,
+            requires_bmi2: false,
             requires_xcr0_ymm: true,
             requires_xcr0_zmm: false,
             requires_xcr0_opmask: false,
@@ -11939,6 +11962,18 @@ fn r43_v3_loop_free(buf %b) -> i64 {
             requires_avx2: true,
             requires_popcnt: true,
             requires_avx512bw: true,
+            requires_bmi1: false,
+            requires_bmi2: false,
+            requires_xcr0_ymm: true,
+            requires_xcr0_zmm: true,
+            requires_xcr0_opmask: true,
+        };
+        let resp_avx512 = ProofModeIsaRequirements {
+            requires_avx2: true,
+            requires_popcnt: true,
+            requires_avx512bw: true,
+            requires_bmi1: true,
+            requires_bmi2: true,
             requires_xcr0_ymm: true,
             requires_xcr0_zmm: true,
             requires_xcr0_opmask: true,
@@ -11948,7 +11983,7 @@ fn r43_v3_loop_free(buf %b) -> i64 {
         assert_eq!(ProofMode::Unbounded.required_isa(), scalar);
         assert_eq!(ProofMode::Avx2Unbounded.required_isa(), avx2);
         assert_eq!(ProofMode::Avx512Unbounded.required_isa(), avx512);
-        assert_eq!(ProofMode::RespIndexAvx512.required_isa(), avx512);
+        assert_eq!(ProofMode::RespIndexAvx512.required_isa(), resp_avx512);
 
         for mode in [
             ProofMode::Bounded,

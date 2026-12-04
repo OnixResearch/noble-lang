@@ -7222,6 +7222,8 @@ fn resolve_and_check_call_impl(
         requires_avx2,
         requires_popcnt,
         requires_avx512bw,
+        requires_bmi1,
+        requires_bmi2,
         requires_xcr0_ymm,
         requires_xcr0_zmm,
         requires_xcr0_opmask,
@@ -7238,6 +7240,8 @@ fn resolve_and_check_call_impl(
     let isa_caps_ok = (!requires_avx2 || has_avx2)
         && (!requires_popcnt || has_popcnt)
         && (!requires_avx512bw || has_avx512bw)
+        && !requires_bmi1
+        && !requires_bmi2
         && (!requires_xcr0_ymm || xcr0_ymm_enabled)
         && (!requires_xcr0_zmm || xcr0_zmm_enabled)
         && (!requires_xcr0_opmask || xcr0_opmask_enabled);
