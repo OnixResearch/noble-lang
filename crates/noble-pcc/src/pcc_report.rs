@@ -4313,9 +4313,34 @@ fn verify_store_world_layout_authority(
     }
 }
 
+/// Enforce exact consistency between `VerifyMemPccReceipt`'s serialized ISA disclosure booleans
+/// (`requires_avx2_popcnt`, `requires_avx512bw`) and the canonical requirements of
+/// `receipt.proof_mode` (`R44-P2-3`).
+fn verify_mem_receipt_isa_consistency(receipt: &VerifyMemPccReceipt) -> Result<(), PccElfError> {
+    if receipt.requires_avx2_popcnt != receipt.proof_mode.requires_avx2_popcnt()
+        || receipt.requires_avx512bw != receipt.proof_mode.requires_avx512bw()
+    {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_ISA_MISMATCH",
+            format!(
+                "memory receipt ISA disclosure (requires_avx2_popcnt={}, requires_avx512bw={}) disagrees with proof_mode `{}` (expected requires_avx2_popcnt={}, requires_avx512bw={})",
+                receipt.requires_avx2_popcnt,
+                receipt.requires_avx512bw,
+                receipt.proof_mode.as_str(),
+                receipt.proof_mode.requires_avx2_popcnt(),
+                receipt.proof_mode.requires_avx512bw(),
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Authenticate a `VerifyMemPccReceipt` (`PCC_MEM_PROOF_SCHEMA` / `PCC_MEM_PROOF_SCHEMA_V3`)
-/// against a hash-pinned `PinnedMemProofManifest` (`R32 P1-B`, `R33 P1-3`, `R33 P2-2/P2-3`),
-/// returning consumer-derived `(step_bound, bounded_step_bound, independent_kernel_verified)`:
+/// against a hash-pinned `PinnedMemProofManifest` (`R32 P1-B`, `R33 P1-3`, `R33 P2-2/P2-3`,
+/// `R44-P2-3`), returning consumer-derived `(step_bound, bounded_step_bound,
+/// independent_kernel_verified)`:
+/// 0. Enforces exact ISA disclosure consistency between `(receipt.requires_avx2_popcnt,
+///    receipt.requires_avx512bw)` and `receipt.proof_mode` (`E_PCC_REPORT_ISA_MISMATCH`).
 /// 1. Requires `authority.pinned_mem_manifest` to be present and contain a matching entry for
 ///    `(fn_name, text_blake3, stmt_blake3, semantics_blake3, proof_mode, fuel)`
 ///    (`E_PCC_REPORT_UNPINNED_MEM_PROOF`).
@@ -4340,6 +4365,8 @@ fn verify_mem_manifest_authority(
     authority: &PinnedLayoutAuthority,
     require_independent_kernel: bool,
 ) -> Result<(Option<u64>, Option<u64>, bool), PccElfError> {
+    verify_mem_receipt_isa_consistency(receipt)?;
+
     let Some(manifest) = authority.pinned_mem_manifest() else {
         return Err(PccElfError::new(
             "E_PCC_REPORT_UNPINNED_MEM_PROOF",
@@ -5960,6 +5987,7 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
             validate_non_placeholder_digest(&receipt.semantics_blake3, "semantics_blake3")?;
             validate_non_placeholder_digest(&receipt.lean_binary_sha256, "lean_binary_sha256")?;
             validate_receipt_pure_axioms(&receipt.axioms, &receipt.fn_name)?;
+            verify_mem_receipt_isa_consistency(&receipt)?;
 
             let independent_kernel_verified = enforce_receipt_provenance(&StrictProvenanceCheck {
                 receipt_kind: "mem PCC",
@@ -18574,5 +18602,219 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         .expect_err("unbounded receipt with max_unroll = 4 MUST fail closed");
         assert_eq!(err.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
         let _ = fs::remove_dir_all(&mem_dir);
+    }
+
+    #[test]
+    fn r45_p2_3_memory_report_rejects_contradictory_isa_disclosure() {
+        let mut exec = vec![0x90u8; 64];
+        let fn_bytes = [0x48u8, 0x89, 0xF8, 0x48, 0x01, 0xF0, 0xC3, 0x90];
+        exec[16..24].copy_from_slice(&fn_bytes);
+        let mut elf = make_standard_exec_elf(&exec);
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let lv = parse_elf64_loader_view(&elf).expect("loader view");
+        let loop_src = test_mem_ssa_looping("r45_p2_3_isa");
+
+        struct IsaCase<'a> {
+            mode: ProofMode,
+            sem_b3: &'a str,
+            scope: ProofScope,
+            bounded_lengths: Vec<u64>,
+            max_unroll: usize,
+            fuel: usize,
+        }
+
+        let cases = [
+            IsaCase {
+                mode: ProofMode::Bounded,
+                sem_b3: PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+                scope: ProofScope::Bounded {
+                    lengths: vec![0, 1, 2],
+                },
+                bounded_lengths: vec![0, 1, 2],
+                max_unroll: 4,
+                fuel: 256,
+            },
+            IsaCase {
+                mode: ProofMode::Unbounded,
+                sem_b3: ANCHORED_SOURCE_CLOSURE.expect("anchored unbounded source closure"),
+                scope: ProofScope::default_unbounded(),
+                bounded_lengths: Vec::new(),
+                max_unroll: 0,
+                fuel: 0,
+            },
+            IsaCase {
+                mode: ProofMode::Avx2Unbounded,
+                sem_b3: ANCHORED_AVX2_SOURCE_CLOSURE.expect("anchored avx2 source closure"),
+                scope: ProofScope::default_unbounded(),
+                bounded_lengths: Vec::new(),
+                max_unroll: 0,
+                fuel: 0,
+            },
+            IsaCase {
+                mode: ProofMode::Avx512Unbounded,
+                sem_b3: ANCHORED_AVX512_SOURCE_CLOSURE.expect("anchored avx512 source closure"),
+                scope: ProofScope::default_unbounded(),
+                bounded_lengths: Vec::new(),
+                max_unroll: 0,
+                fuel: 0,
+            },
+            IsaCase {
+                mode: ProofMode::RespIndexAvx512,
+                sem_b3: PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3,
+                scope: ProofScope::default_unbounded(),
+                bounded_lengths: Vec::new(),
+                max_unroll: 0,
+                fuel: 0,
+            },
+        ];
+
+        for IsaCase {
+            mode,
+            sem_b3,
+            scope,
+            bounded_lengths,
+            max_unroll,
+            fuel,
+        } in cases
+        {
+            let (entry, ssa_b3, stmt_b3) = build_test_pinned_mem_entry(TestMemEntrySpec {
+                fn_name: "r45_p2_3_isa",
+                ssa_source: &loop_src,
+                proof_mode: mode,
+                bytes: &fn_bytes,
+                bounded_lengths: &bounded_lengths,
+                max_unroll,
+                fuel,
+                semantics_blake3: sem_b3,
+                independent_kernel_verified: false,
+                export_blake3: None,
+            });
+            let (mem_dir, pinned_manifest) =
+                pin_test_mem_manifest(&format!("r45_p2_3_{}", mode.as_str()), vec![entry]);
+            let authority =
+                PinnedLayoutAuthority::builtins_only().with_mem_manifest(Some(pinned_manifest));
+
+            let mk_receipt = |requires_avx2_popcnt: bool, requires_avx512bw: bool| {
+                VerifyMemPccReceipt {
+                    status: "verified".to_string(),
+                    verified: true,
+                    schema: if mode.is_unbounded() {
+                        PCC_MEM_PROOF_SCHEMA_V3.to_string()
+                    } else {
+                        PCC_MEM_PROOF_SCHEMA.to_string()
+                    },
+                    proof_mode: mode,
+                    proof_scope: scope.clone(),
+                    max_admissible_len_str: mode
+                        .is_unbounded()
+                        .then(|| DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN.to_string()),
+                    error_code: None,
+                    error: None,
+                    fn_name: "r45_p2_3_isa".to_string(),
+                    elf_path: "test.elf".to_string(),
+                    text_section: ".text".to_string(),
+                    text_file_offset: 0x1010,
+                    text_size_bytes: fn_bytes.len(),
+                    text_bytes_hex: bytes_to_hex(&fn_bytes),
+                    verified_text_bytes_hex: bytes_to_hex(&fn_bytes),
+                    text_blake3: hash_pcc_text_bytes(&fn_bytes),
+                    ssa_blake3: ssa_b3.clone(),
+                    semantics_blake3: sem_b3.to_string(),
+                    proof_cache_key: blake3::hash(b"r45:p2_3:cache").to_hex().to_string(),
+                    assurance_tier: "Tier A".to_string(),
+                    bounded_lengths: bounded_lengths.clone(),
+                    max_unroll,
+                    fuel,
+                    symbolic_step_bound: mode.proved_symbolic_step_bound().map(str::to_string),
+                    writable_buf_params: vec!["%out_stats".to_string()],
+                    frame_condition_proved: true,
+                    requires_avx2_popcnt,
+                    requires_avx512bw,
+                    lean_version: "Lean 4.35.0".to_string(),
+                    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+                    libleanshared_sha256: String::new(),
+                    libinit_shared_sha256: String::new(),
+                    nix_store_anchored: true,
+                    source_closure_anchored: true,
+                    olean_manifest_pinned: true,
+                    olean_module_blake3: std::collections::BTreeMap::new(),
+                    lean_ms: 10,
+                    axioms: vec!["propext".to_string()],
+                    standard_axioms_count: 1,
+                    consumer_native_axioms_count: 0,
+                    library_native_axioms_count: 0,
+                    total_axioms_count: 1,
+                    audit_nonce: "0123456789abcdef0123456789abcdef".to_string(),
+                    stmt_blake3: stmt_b3.clone(),
+                    olean_cache_mode: "authenticated".to_string(),
+                    independent_kernel_recheck: None,
+                    tcb_disclosure: crate::pcc_elf::build_mem_tcb_disclosure(
+                        "Lean 4.35.0",
+                        PINNED_LEAN_435_BINARY_SHA256,
+                        "",
+                        "",
+                        true,
+                        true,
+                        true,
+                        false,
+                        mode.is_unbounded(),
+                        mode == ProofMode::Avx2Unbounded,
+                        mode.requires_avx512bw(),
+                        false,
+                    ),
+                    trust_model: "lean4.35-pinned".to_string(),
+                }
+            };
+
+            let expected_avx2 = mode.requires_avx2_popcnt();
+            let expected_avx512 = mode.requires_avx512bw();
+
+            // Positive control: consistent ISA disclosure ingests cleanly.
+            let valid = mk_receipt(expected_avx2, expected_avx512);
+            extract_verified_record_from_receipt_json_with_authority(
+                &elf,
+                &lv,
+                &serde_json::to_string(&valid).unwrap(),
+                false,
+                StoreWorldCoveragePolicy::StrictMatchElf,
+                &authority,
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "consistent memory receipt for `{}` must ingest cleanly, got: {e}",
+                    mode.as_str()
+                )
+            });
+
+            // Negative controls: flipping either or both ISA booleans MUST fail closed with
+            // `E_PCC_REPORT_ISA_MISMATCH`!
+            for (bad_avx2, bad_avx512, label) in [
+                (!expected_avx2, expected_avx512, "flipped requires_avx2_popcnt"),
+                (expected_avx2, !expected_avx512, "flipped requires_avx512bw"),
+                (!expected_avx2, !expected_avx512, "flipped both ISA booleans"),
+            ] {
+                let bad = mk_receipt(bad_avx2, bad_avx512);
+                let err = extract_verified_record_from_receipt_json_with_authority(
+                    &elf,
+                    &lv,
+                    &serde_json::to_string(&bad).unwrap(),
+                    false,
+                    StoreWorldCoveragePolicy::StrictMatchElf,
+                    &authority,
+                )
+                .expect_err(&format!(
+                    "contradictory ISA disclosure ({label}) for `{}` MUST fail closed",
+                    mode.as_str()
+                ));
+                assert_eq!(
+                    err.code,
+                    "E_PCC_REPORT_ISA_MISMATCH",
+                    "unexpected error for `{}` ({label}): {err}",
+                    mode.as_str()
+                );
+            }
+
+            let _ = fs::remove_dir_all(&mem_dir);
+        }
     }
 }

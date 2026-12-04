@@ -238,6 +238,16 @@ impl ProofMode {
         }
     }
 
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bounded => "bounded",
+            Self::Unbounded => "unbounded",
+            Self::Avx2Unbounded => "avx2-unbounded",
+            Self::Avx512Unbounded => "avx512-unbounded",
+            Self::RespIndexAvx512 => "resp-index-avx512",
+        }
+    }
+
     pub fn is_unbounded(self) -> bool {
         matches!(
             self,
@@ -282,6 +292,12 @@ impl ProofMode {
 
     pub const fn requires_avx512bw(self) -> bool {
         self.required_isa().requires_avx512bw
+    }
+
+    /// Returns `true` iff this proof mode decodes and executes BMI1 (`blsr`) and BMI2 (`shrx`)
+    /// instructions (`ProofMode::RespIndexAvx512`, `R44-P2-4`).
+    pub const fn requires_bmi1_bmi2(self) -> bool {
+        matches!(self, Self::RespIndexAvx512)
     }
 
     pub fn is_pure_kernel_simd(self) -> bool {
@@ -12314,5 +12330,33 @@ fn r44_v3_unbounded_loop(buf.u8 %input, buf %out, %n: i64) -> i64 {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r45_p2_4_resp_index_avx512_requires_bmi1_and_bmi2() {
+        assert!(!ProofMode::Bounded.requires_bmi1_bmi2());
+        assert!(!ProofMode::Unbounded.requires_bmi1_bmi2());
+        assert!(!ProofMode::Avx2Unbounded.requires_bmi1_bmi2());
+        assert!(
+            !ProofMode::Avx512Unbounded.requires_bmi1_bmi2(),
+            "Avx512Unbounded does not emit BMI1/BMI2 instructions"
+        );
+        assert!(
+            ProofMode::RespIndexAvx512.requires_bmi1_bmi2(),
+            "RespIndexAvx512 decodes and uses BMI1 blsr + BMI2 shrx"
+        );
+        assert!(ProofMode::RespIndexAvx512.requires_avx2_popcnt());
+        assert!(ProofMode::RespIndexAvx512.requires_avx512bw());
+        assert!(ProofMode::Avx512Unbounded.requires_avx512bw());
+
+        for mode in [
+            ProofMode::Bounded,
+            ProofMode::Unbounded,
+            ProofMode::Avx2Unbounded,
+            ProofMode::Avx512Unbounded,
+            ProofMode::RespIndexAvx512,
+        ] {
+            assert_eq!(ProofMode::parse_cli(mode.as_str()).unwrap(), mode);
+        }
     }
 }
