@@ -846,6 +846,7 @@ pub(crate) fn reject_aliased_manifest_output_paths_resolved(
 /// output/receipt path (catching identical paths, relative vs absolute, symlinked ancestors + `..`
 /// traversal, existing/dangling symlink chains, and Unix hard links) WITHOUT modifying either
 /// path (`R35-P2-2` + `R37-P2-1`).
+#[cfg(test)]
 pub(crate) fn reject_aliased_manifest_output_paths(
     manifest_path: &Path,
     other_path: &Path,
