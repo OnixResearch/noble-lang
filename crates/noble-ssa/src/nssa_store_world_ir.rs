@@ -1332,9 +1332,9 @@ impl StoreWorldCalleeStore {
         let index_blake3 = blake3::hash(raw.as_bytes()).to_hex().to_string();
         let raw_val = parse_strict_json_object(&raw).map_err(|e| match e {
             StrictJsonError::DuplicateKey(k) => CallError::new(
-                "E_SW_STORE_INVALID",
+                "E_PCC_DUPLICATE_JSON_KEY",
                 format!(
-                    "E_PCC_DUPLICATE_JSON_KEY: StoreWorld callee store {} contains duplicate JSON object key `{k}`",
+                    "StoreWorld callee store {} contains duplicate JSON object key `{k}`",
                     store_json.display()
                 ),
             ),
@@ -5196,8 +5196,10 @@ fn wire_echo_be(buf.u8 %state, %delta: i64) -> i64 {
         .unwrap();
         let err_dup = StoreWorldCalleeStore::load_from_path(&store_json)
             .expect_err("duplicate JSON key MUST fail closed");
-        assert_eq!(err_dup.code, "E_SW_STORE_INVALID");
-        assert!(err_dup.message.contains("E_PCC_DUPLICATE_JSON_KEY"));
+        assert_eq!(err_dup.code, "E_PCC_DUPLICATE_JSON_KEY");
+        let err_dup_dir = StoreWorldCalleeStore::load_from_path_with_blake3(&dir)
+            .expect_err("duplicate JSON key via directory loader MUST preserve E_PCC_DUPLICATE_JSON_KEY");
+        assert_eq!(err_dup_dir.code, "E_PCC_DUPLICATE_JSON_KEY");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

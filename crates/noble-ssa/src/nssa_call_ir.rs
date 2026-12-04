@@ -1673,9 +1673,9 @@ impl CalleeRegistry {
         let index_blake3 = blake3::hash(raw.as_bytes()).to_hex().to_string();
         let raw_val = parse_strict_json_object(&raw).map_err(|e| match e {
             StrictJsonError::DuplicateKey(k) => CallError::new(
-                "E_CALL_STORE_INVALID",
+                "E_PCC_DUPLICATE_JSON_KEY",
                 format!(
-                    "E_PCC_DUPLICATE_JSON_KEY: callee store {} contains duplicate JSON object key `{k}`",
+                    "callee store {} contains duplicate JSON object key `{k}`",
                     store_json.display()
                 ),
             ),
@@ -5195,7 +5195,7 @@ fn id_plus_one(%x: i64) -> i64 {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let store_path = dir.join("callees.json");
+        let store_path = dir.join(CalleeRegistry::CALLEE_STORE_FILENAME);
 
         // (a) Positional array root -> E_CALL_STORE_INVALID
         std::fs::write(&store_path, format!(r#"["{CALLEE_STORE_SCHEMA}", []]"#)).unwrap();
@@ -5216,7 +5216,7 @@ fn id_plus_one(%x: i64) -> i64 {
             .expect_err("positional array row MUST fail closed");
         assert_eq!(err_row.code, "E_CALL_STORE_INVALID");
 
-        // (c) Duplicate JSON key (`export_blake3` repeated) -> E_CALL_STORE_INVALID
+        // (c) Duplicate JSON key (`export_blake3` repeated) -> E_PCC_DUPLICATE_JSON_KEY (R35-P2-5)
         let exp = blake3::hash(b"dup-exp").to_hex().to_string();
         std::fs::write(
             &store_path,
@@ -5228,8 +5228,10 @@ fn id_plus_one(%x: i64) -> i64 {
         let err_dup = reg
             .load_from_store_file_with_blake3(&store_path)
             .expect_err("duplicate JSON key MUST fail closed");
-        assert_eq!(err_dup.code, "E_CALL_STORE_INVALID");
-        assert!(err_dup.message.contains("E_PCC_DUPLICATE_JSON_KEY"));
+        assert_eq!(err_dup.code, "E_PCC_DUPLICATE_JSON_KEY");
+        let err_dup_dir = CalleeRegistry::with_builtin_and_store_with_blake3(Some(&dir))
+            .expect_err("duplicate JSON key via directory loader MUST preserve E_PCC_DUPLICATE_JSON_KEY");
+        assert_eq!(err_dup_dir.code, "E_PCC_DUPLICATE_JSON_KEY");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

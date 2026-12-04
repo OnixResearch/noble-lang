@@ -384,6 +384,51 @@ pub fn validate_builtin_store_world_entry(
     Ok(builtin_prog)
 }
 
+/// Fail closed with `E_PCC_MANIFEST_RECEIPT_PATH_ALIAS` if `--write-builtin-manifest` aliases a
+/// receipt `--out` destination (`R35-P2-2`).
+pub fn reject_aliased_builtin_manifest_output_path(
+    manifest_path: &Path,
+    receipt_out_path: &Path,
+) -> Result<(), PccElfError> {
+    crate::pcc_leaf::reject_aliased_manifest_output_paths(
+        manifest_path,
+        receipt_out_path,
+        "--write-builtin-manifest",
+        "--out",
+    )
+}
+
+/// Fail closed with `E_PCC_MANIFEST_RECEIPT_PATH_ALIAS` if `--write-builtin-manifest` aliases
+/// any input/store file passed to `verify-store-world-pcc` (`--witness`, `--elf`, `--callee-store`,
+/// `R35-P2-2`).
+fn reject_aliased_builtin_manifest_args(
+    manifest_path: &Path,
+    args: &VerifyStoreWorldPccArgs,
+) -> Result<(), PccElfError> {
+    crate::pcc_leaf::reject_aliased_manifest_output_paths(
+        manifest_path,
+        &args.witness_path,
+        "--write-builtin-manifest",
+        "--witness",
+    )?;
+    crate::pcc_leaf::reject_aliased_manifest_output_paths(
+        manifest_path,
+        &args.elf_path,
+        "--write-builtin-manifest",
+        "--elf",
+    )?;
+    if let Some(ref callee_store_path) = args.callee_store {
+        let (store_json, _) = StoreWorldCalleeStore::resolve_store_paths(callee_store_path);
+        crate::pcc_leaf::reject_aliased_manifest_output_paths(
+            manifest_path,
+            &store_json,
+            "--write-builtin-manifest",
+            "--callee-store",
+        )?;
+    }
+    Ok(())
+}
+
 /// Fail-closed pairing and syntax gate for `verify-store-world-pcc --write-builtin-manifest` +
 /// `--expected-builtin-sw-manifest-blake3 <HEX|absent>` (`R35 P1-1`).
 pub fn validate_builtin_sw_manifest_write_gate(
@@ -5845,6 +5890,9 @@ pub fn run_verify_store_world_pcc_with_registration(
         args.write_builtin_manifest.as_deref(),
         args.expected_builtin_sw_manifest_blake3.as_deref(),
     )?;
+    if let Some(manifest_path) = args.write_builtin_manifest.as_deref() {
+        reject_aliased_builtin_manifest_args(manifest_path, args)?;
+    }
     if matches!(args.spec, StoreWorldVerifySpec::Builtin(_)) && args.register_store.is_some() {
         return Err(PccElfError::new(
             "E_PCC_REGISTER_REQUIRES_SSA",
@@ -6344,6 +6392,7 @@ pub fn run_verify_store_world_pcc_with_registration(
         &args.write_builtin_manifest,
         &expected_builtin_manifest_pin,
     ) {
+        reject_aliased_builtin_manifest_args(manifest_path, args)?;
         let body_subranges = compute_store_world_body_subranges(
             witness.caller_len,
             linked_image_bytes.len(),
@@ -9270,5 +9319,123 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
         )
         .expect("chained built-in SW manifest loads cleanly");
         assert_eq!(loaded.entries().len(), 2);
+    }
+
+    #[test]
+    fn r35_p2_2_rejects_aliased_builtin_manifest_destinations_preserving_predecessor() {
+        let tmp = std::env::temp_dir().join(format!(
+            "noble-pcc-r35-p2-2-sw-alias-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let sub = tmp.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+
+        let manifest_path = tmp.join("builtin-sw-manifest.json");
+        let pred_bytes = br#"{"schema":"noble-pcc-builtin-sw-manifest/v1","entries":[]}"#;
+        fs::write(&manifest_path, pred_bytes).unwrap();
+        let pred_pin = blake3::hash(pred_bytes).to_hex().to_string();
+
+        // 1. Direct `--write-builtin-manifest` vs `--out` alias checks
+        assert_eq!(
+            reject_aliased_builtin_manifest_output_path(&manifest_path, &manifest_path)
+                .expect_err("identical manifest and receipt out path MUST fail closed")
+                .code,
+            "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS"
+        );
+        let dotdot_out = sub.join("..").join("builtin-sw-manifest.json");
+        assert_eq!(
+            reject_aliased_builtin_manifest_output_path(&manifest_path, &dotdot_out)
+                .expect_err("dot-dot aliased receipt out path MUST fail closed")
+                .code,
+            "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_out = tmp.join("out-symlink.json");
+            symlink(&manifest_path, &sym_out).unwrap();
+            assert_eq!(
+                reject_aliased_builtin_manifest_output_path(&manifest_path, &sym_out)
+                    .expect_err("symlinked receipt out path MUST fail closed")
+                    .code,
+                "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS"
+            );
+            let dir_link = tmp.join("dir-link");
+            symlink(&tmp, &dir_link).unwrap();
+            assert_eq!(
+                reject_aliased_builtin_manifest_output_path(
+                    &manifest_path,
+                    &dir_link.join("builtin-sw-manifest.json"),
+                )
+                .expect_err("symlinked parent dir MUST fail closed")
+                .code,
+                "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS"
+            );
+        }
+
+        // 2. End-to-end preflight rejection in `run_verify_store_world_pcc_with_registration`
+        //    when `--write-builtin-manifest` aliases `--witness`, `--elf`, or `--callee-store`,
+        //    leaving the predecessor manifest bytes completely untouched!
+        let make_args = |elf: PathBuf, witness: PathBuf, callee_store: Option<PathBuf>| {
+            VerifyStoreWorldPccArgs {
+                spec: StoreWorldVerifySpec::Builtin(StoreWorldProgram::WireEchoBe),
+                elf_path: elf,
+                witness_path: witness,
+                elf_symbol: Some("wire_echo_be".to_string()),
+                vaddr: None,
+                proof_dir: tmp.clone(),
+                lean_bin: PathBuf::from(crate::pcc_elf::DEFAULT_LEAN_BIN),
+                olean_dir: None,
+                callee_store,
+                expected_callee_store_blake3: None,
+                require_pinned_store: false,
+                allow_unpinned_callee_store: false,
+                register_store: None,
+                expected_dest_store_blake3: None,
+                write_builtin_manifest: Some(manifest_path.clone()),
+                expected_builtin_sw_manifest_blake3: Some(pred_pin.clone()),
+                independent_kernel: false,
+                timeout_ms: DEFAULT_STORE_WORLD_LEAN_TIMEOUT_MS,
+                trust: LeanTrustOptions::default(),
+            }
+        };
+
+        let err_witness = run_verify_store_world_pcc_with_registration(&make_args(
+            tmp.join("distinct.elf"),
+            dotdot_out.clone(),
+            None,
+        ))
+        .expect_err("manifest aliasing --witness MUST fail closed");
+        assert_eq!(err_witness.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+        assert_eq!(fs::read(&manifest_path).unwrap(), pred_bytes);
+
+        let err_elf = run_verify_store_world_pcc_with_registration(&make_args(
+            manifest_path.clone(),
+            tmp.join("distinct.witness.json"),
+            None,
+        ))
+        .expect_err("manifest aliasing --elf MUST fail closed");
+        assert_eq!(err_elf.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+        assert_eq!(fs::read(&manifest_path).unwrap(), pred_bytes);
+
+        let err_store = run_verify_store_world_pcc_with_registration(&make_args(
+            tmp.join("distinct.elf"),
+            tmp.join("distinct.witness.json"),
+            Some(manifest_path.clone()),
+        ))
+        .expect_err("manifest aliasing --callee-store MUST fail closed");
+        assert_eq!(err_store.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+        assert_eq!(fs::read(&manifest_path).unwrap(), pred_bytes);
+
+        // 3. Distinct paths pass cleanly
+        reject_aliased_builtin_manifest_output_path(
+            &manifest_path,
+            &tmp.join("distinct-receipt.json"),
+        )
+        .expect("distinct builtin manifest & receipt paths must pass");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

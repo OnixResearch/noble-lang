@@ -579,6 +579,129 @@ pub fn validate_leaf_provenance_entry(
     Ok(leaf)
 }
 
+/// Lexically normalize `.` and `..` components on an absolute or relative path without touching
+/// the filesystem.
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Best-effort side-effect-free canonical target resolution for alias detection (`R35-P2-2`):
+/// - Resolves relative paths against `current_dir`,
+/// - Follows symlink chains (including dangling symlinks whose target does not yet exist!) up to
+///   16 hops,
+/// - Canonicalizes the deepest existing ancestor directory and re-attaches remaining components,
+///   catching relative vs absolute, `..`, symlinked directories, and symlink targets alike!
+fn resolve_canonical_target_best_effort(path: &Path) -> PathBuf {
+    let mut current = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    current = lexically_normalize_path(&current);
+
+    for _ in 0..16 {
+        if let Ok(canon) = fs::canonicalize(&current) {
+            return canon;
+        }
+        // Canonicalize the deepest existing ancestor so symlinked parent directories resolve
+        // before inspecting whether the leaf itself is a dangling symlink.
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut probe = current.as_path();
+        let mut resolved_base: Option<PathBuf> = None;
+        while let Some(parent) = probe.parent() {
+            if let Some(name) = probe.file_name() {
+                suffix.push(name.to_os_string());
+            } else {
+                break;
+            }
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                resolved_base = Some(canon_parent);
+                break;
+            }
+            probe = parent;
+        }
+        if let Some(mut base) = resolved_base {
+            for comp in suffix.into_iter().rev() {
+                base.push(comp);
+            }
+            current = lexically_normalize_path(&base);
+        }
+        // If `current` is a dangling symlink, chase its target manually!
+        if let Ok(meta) = fs::symlink_metadata(&current) {
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = fs::read_link(&current) {
+                    let next = if target.is_absolute() {
+                        target
+                    } else if let Some(parent) = current.parent() {
+                        parent.join(target)
+                    } else {
+                        target
+                    };
+                    current = lexically_normalize_path(&next);
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    current
+}
+
+/// Fail closed with `E_PCC_MANIFEST_RECEIPT_PATH_ALIAS` if a manifest destination aliases another
+/// output/receipt path (catching identical paths, relative vs absolute, `..` traversal, symlinked
+/// parent directories, existing/dangling symlinks, and Unix hard links) WITHOUT modifying either
+/// path (`R35-P2-2`).
+pub(crate) fn reject_aliased_manifest_output_paths(
+    manifest_path: &Path,
+    other_path: &Path,
+    manifest_flag: &str,
+    other_flag: &str,
+) -> Result<(), PccElfError> {
+    let mut aliased = manifest_path == other_path;
+    if !aliased {
+        let canon_m = resolve_canonical_target_best_effort(manifest_path);
+        let canon_o = resolve_canonical_target_best_effort(other_path);
+        if canon_m == canon_o {
+            aliased = true;
+        }
+    }
+    #[cfg(unix)]
+    if !aliased {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(mm), Ok(mo)) = (fs::metadata(manifest_path), fs::metadata(other_path)) {
+            if mm.dev() == mo.dev() && mm.ino() == mo.ino() {
+                aliased = true;
+            }
+        }
+    }
+    if aliased {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS",
+            format!(
+                "{manifest_flag} `{}` aliases {other_flag} `{}`; manifest and receipt/file paths MUST be distinct to prevent overwriting a published manifest",
+                manifest_path.display(),
+                other_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Fail-closed pairing and syntax gate for `verify-leaf-pcc --write-leaf-manifest` +
 /// `--expected-leaf-manifest-blake3 <HEX|absent>` (`R35 P1-2`).
 pub fn validate_leaf_manifest_write_gate(
@@ -3051,6 +3174,17 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         args.write_leaf_manifest.as_deref(),
         args.expected_leaf_manifest_blake3.as_deref(),
     )?;
+    if let (Some(manifest_path), Some(out_path)) = (
+        args.write_leaf_manifest.as_deref(),
+        args.out_path.as_deref(),
+    ) {
+        reject_aliased_manifest_output_paths(
+            manifest_path,
+            out_path,
+            "--write-leaf-manifest",
+            "--out",
+        )?;
+    }
 
     // 1. Read ELF64 bytes and extract exact executable bytes from PF_X && !PF_W PT_LOAD.
     let elf_bytes = fs::read(&args.elf_path).map_err(|e| {
@@ -3213,6 +3347,14 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
     let leaf_manifest_blake3 = if let (Some(ref manifest_path), Some(ref expected_pin)) =
         (&args.write_leaf_manifest, &expected_leaf_manifest_pin)
     {
+        if let Some(ref out_path) = args.out_path {
+            reject_aliased_manifest_output_paths(
+                manifest_path,
+                out_path,
+                "--write-leaf-manifest",
+                "--out",
+            )?;
+        }
         let strict_ind_ok = independent_kernel_recheck.as_ref().is_some_and(|ind| {
             ind.nanoda_passed
                 && ind.leanchecker_paranoid_passed
@@ -4484,6 +4626,103 @@ mod tests {
         )
         .expect("chained leaf manifest loads cleanly");
         assert_eq!(loaded.entries().len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r35_p2_2_rejects_aliased_leaf_manifest_and_out_receipt_preserving_predecessor() {
+        let tmp = std::env::temp_dir().join(format!(
+            "noble-pcc-r35-p2-2-leaf-alias-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let sub = tmp.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+
+        let manifest_path = tmp.join("leaf-manifest.json");
+        let pred_bytes = br#"{"schema":"noble-pcc-leaf-manifest/v1","entries":[]}"#;
+        fs::write(&manifest_path, pred_bytes).unwrap();
+        let pred_pin = blake3::hash(pred_bytes).to_hex().to_string();
+
+        // 1. Exact identical path alias
+        let make_args = |m: PathBuf, o: PathBuf| VerifyLeafPccArgs {
+            leaf: LeafKernel::Fnv1aHashU8,
+            elf_path: tmp.join("nonexistent.elf"),
+            target: LeafElfTarget::Symbol("fnv1a_hash_u8".to_string()),
+            proof_dir: tmp.clone(),
+            olean_dir: None,
+            lean_bin: PathBuf::from(crate::pcc_elf::DEFAULT_LEAN_BIN),
+            independent_kernel: false,
+            out_path: Some(o),
+            write_leaf_manifest: Some(m),
+            expected_leaf_manifest_blake3: Some(pred_pin.clone()),
+            timeout_ms: DEFAULT_LEAF_LEAN_TIMEOUT_MS,
+            trust: LeanTrustOptions::default(),
+        };
+
+        let err_same = run_verify_leaf_pcc(&make_args(manifest_path.clone(), manifest_path.clone()))
+            .expect_err("identical --write-leaf-manifest and --out MUST fail closed");
+        assert_eq!(err_same.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+        assert_eq!(fs::read(&manifest_path).unwrap(), pred_bytes);
+
+        // 2. Lexical `..` alias (`sub/../leaf-manifest.json` vs `leaf-manifest.json`)
+        let dotdot_out = sub.join("..").join("leaf-manifest.json");
+        let err_dotdot = run_verify_leaf_pcc(&make_args(manifest_path.clone(), dotdot_out))
+            .expect_err("dot-dot aliased --out MUST fail closed");
+        assert_eq!(err_dotdot.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+        assert_eq!(fs::read(&manifest_path).unwrap(), pred_bytes);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // 3. Symlink file pointing to predecessor manifest
+            let sym_out = tmp.join("out-symlink.json");
+            symlink(&manifest_path, &sym_out).unwrap();
+            let err_sym = run_verify_leaf_pcc(&make_args(manifest_path.clone(), sym_out))
+                .expect_err("symlinked --out pointing to manifest MUST fail closed");
+            assert_eq!(err_sym.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+            assert_eq!(fs::read(&manifest_path).unwrap(), pred_bytes);
+
+            // 4. Symlinked parent directory alias
+            let dir_link = tmp.join("dir-link");
+            symlink(&tmp, &dir_link).unwrap();
+            let err_dir_sym = run_verify_leaf_pcc(&make_args(
+                manifest_path.clone(),
+                dir_link.join("leaf-manifest.json"),
+            ))
+            .expect_err("symlinked parent dir alias MUST fail closed");
+            assert_eq!(err_dir_sym.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+            assert_eq!(fs::read(&manifest_path).unwrap(), pred_bytes);
+
+            // 5. Hard link alias
+            let hard_out = tmp.join("hardlink-out.json");
+            fs::hard_link(&manifest_path, &hard_out).unwrap();
+            let err_hard = run_verify_leaf_pcc(&make_args(manifest_path.clone(), hard_out))
+                .expect_err("hard-linked --out MUST fail closed");
+            assert_eq!(err_hard.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+            assert_eq!(fs::read(&manifest_path).unwrap(), pred_bytes);
+
+            // 6. Dangling symlink to non-existent manifest (`absent` pin)
+            let fresh_manifest = tmp.join("fresh-manifest.json");
+            let dangling_out = tmp.join("dangling-out.json");
+            symlink(&fresh_manifest, &dangling_out).unwrap();
+            let mut absent_args = make_args(fresh_manifest.clone(), dangling_out);
+            absent_args.expected_leaf_manifest_blake3 = Some("absent".to_string());
+            let err_dangling = run_verify_leaf_pcc(&absent_args)
+                .expect_err("dangling symlink alias to absent manifest MUST fail closed");
+            assert_eq!(err_dangling.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+            assert!(!fresh_manifest.exists());
+        }
+
+        // 7. Distinct destination passes the alias check cleanly
+        reject_aliased_manifest_output_paths(
+            &manifest_path,
+            &tmp.join("distinct-receipt.json"),
+            "--write-leaf-manifest",
+            "--out",
+        )
+        .expect("distinct paths must pass alias check");
 
         let _ = fs::remove_dir_all(&tmp);
     }

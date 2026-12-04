@@ -65,10 +65,10 @@ use crate::pcc_linked::{
     PINNED_CALL_LINK_SEMANTICS_BLAKE3,
 };
 use crate::pcc_mem::{
-    compute_mem_ssa_blake3, parse_mem_ssa_for_report, recompute_mem_stmt_blake3,
-    validate_mem_bounded_lengths, ProofMode, VerifyMemPccReceipt, ANCHORED_AVX2_SOURCE_CLOSURE,
-    ANCHORED_AVX512_SOURCE_CLOSURE, ANCHORED_SOURCE_CLOSURE, PCC_MEM_PROOF_SCHEMA,
-    PCC_MEM_PROOF_SCHEMA_V3, PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+    compute_mem_clause_entry_witness, compute_mem_ssa_blake3, parse_mem_ssa_for_report,
+    recompute_mem_stmt_blake3, validate_mem_bounded_lengths, ProofMode, VerifyMemPccReceipt,
+    ANCHORED_AVX2_SOURCE_CLOSURE, ANCHORED_AVX512_SOURCE_CLOSURE, ANCHORED_SOURCE_CLOSURE,
+    PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3, PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
 };
 use crate::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
 use crate::pcc_store_world::{
@@ -389,15 +389,19 @@ impl PinnedCalleeStore {
 
         let (registry, actual_opt) =
             CalleeRegistry::with_builtin_and_store_with_blake3(Some(store_path)).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_REPORT_STORE_LOAD",
-                    format!(
-                        "failed loading pinned scalar callee store {}: {} ({})",
-                        store_path.display(),
-                        e.code,
-                        e.message
-                    ),
-                )
+                if e.code == "E_PCC_DUPLICATE_JSON_KEY" {
+                    PccElfError::new(e.code, e.message)
+                } else {
+                    PccElfError::new(
+                        "E_PCC_REPORT_STORE_LOAD",
+                        format!(
+                            "failed loading pinned scalar callee store {}: {} ({})",
+                            store_path.display(),
+                            e.code,
+                            e.message
+                        ),
+                    )
+                }
             })?;
         let Some(actual_blake3) = actual_opt else {
             return Err(PccElfError::new(
@@ -490,15 +494,19 @@ impl PinnedStoreWorldCalleeStore {
 
         let (store, actual_blake3) = StoreWorldCalleeStore::load_from_path_with_blake3(store_path)
             .map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_REPORT_STORE_LOAD",
-                    format!(
-                        "failed loading pinned StoreWorld callee store {}: {} ({})",
-                        store_path.display(),
-                        e.code,
-                        e.message
-                    ),
-                )
+                if e.code == "E_PCC_DUPLICATE_JSON_KEY" {
+                    PccElfError::new(e.code, e.message)
+                } else {
+                    PccElfError::new(
+                        "E_PCC_REPORT_STORE_LOAD",
+                        format!(
+                            "failed loading pinned StoreWorld callee store {}: {} ({})",
+                            store_path.display(),
+                            e.code,
+                            e.message
+                        ),
+                    )
+                }
             })?;
         if actual_blake3 != expected_hex.as_str() {
             return Err(PccElfError::new(
@@ -828,7 +836,7 @@ impl PinnedMemProofManifest {
             let PinnedMemProofEntry {
                 fn_name,
                 ssa_source,
-                proof_mode: _,
+                proof_mode,
                 fuel: _,
                 text_blake3,
                 stmt_blake3,
@@ -866,7 +874,7 @@ impl PinnedMemProofManifest {
                     |e| PccElfError::new("E_PCC_REPORT_INVALID_MEM_MANIFEST", e.message),
                 )?;
             }
-            parse_mem_ssa_for_report(ssa_source, fn_name).map_err(|e| {
+            let parsed_ssa = parse_mem_ssa_for_report(ssa_source, fn_name).map_err(|e| {
                 PccElfError::new(
                     "E_PCC_REPORT_STORE_LOAD",
                     format!(
@@ -877,6 +885,9 @@ impl PinnedMemProofManifest {
                     ),
                 )
             })?;
+            if *proof_mode == ProofMode::Bounded && !parsed_ssa.has_loop {
+                let _ = compute_mem_clause_entry_witness(&parsed_ssa, None)?;
+            }
         }
         Ok(Self {
             entries: file.entries,
@@ -4480,13 +4491,17 @@ fn verify_mem_manifest_authority(
             entry.fuel,
         )
         .map_err(|e| {
-            PccElfError::new(
-                "E_PCC_REPORT_STMT_MISMATCH",
-                format!(
-                    "mem PCC receipt `{}` failed consumer Lean stmt_blake3 recomputation: {} ({})",
-                    receipt.fn_name, e.code, e.message
-                ),
-            )
+            if e.code == "E_PCC_MEM_VACUOUS_ENTRY_FRAME" {
+                e
+            } else {
+                PccElfError::new(
+                    "E_PCC_REPORT_STMT_MISMATCH",
+                    format!(
+                        "mem PCC receipt `{}` failed consumer Lean stmt_blake3 recomputation: {} ({})",
+                        receipt.fn_name, e.code, e.message
+                    ),
+                )
+            }
         })?;
         if recomputed_stmt != entry.stmt_blake3 || recomputed_stmt != receipt.stmt_blake3 {
             last_stmt_mismatch = Some(format!(
@@ -5206,11 +5221,19 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
     sw_policy: StoreWorldCoveragePolicy,
     authority: &PinnedLayoutAuthority,
 ) -> Result<VerifiedFunctionRecord, PccElfError> {
-    let val: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| {
-        PccElfError::new(
+    let val: serde_json::Value = parse_strict_json_object(raw_json).map_err(|e| match e {
+        StrictJsonError::DuplicateKey(k) => PccElfError::new(
+            "E_PCC_DUPLICATE_JSON_KEY",
+            format!("PCC verification receipt contains duplicate JSON object key `{k}`"),
+        ),
+        StrictJsonError::NonObjectRoot => PccElfError::new(
             "E_PCC_UNVERIFIED_RECEIPT",
-            format!("invalid JSON in PCC verification receipt: {e}"),
-        )
+            "PCC verification receipt root JSON value must be an object (positional array structs are forbidden)",
+        ),
+        StrictJsonError::Syntax(msg) => PccElfError::new(
+            "E_PCC_UNVERIFIED_RECEIPT",
+            format!("invalid JSON in PCC verification receipt: {msg}"),
+        ),
     })?;
     let schema = val
         .get("schema")
@@ -7095,7 +7118,23 @@ pub fn run_check_coverage_gate_with_options(
             report: None,
         })
     })?;
-    let current: CoverageReport = serde_json::from_str(&current_raw).map_err(|e| {
+    let current_val = parse_strict_json_object(&current_raw).map_err(|e| {
+        let err = match e {
+            StrictJsonError::DuplicateKey(k) => PccElfError::new(
+                "E_PCC_DUPLICATE_JSON_KEY",
+                format!("current coverage report contains duplicate JSON object key `{k}`"),
+            ),
+            other => PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                format!("invalid JSON in current coverage report: {other}"),
+            ),
+        };
+        Box::new(CoverageGateFailure {
+            error: err,
+            report: None,
+        })
+    })?;
+    let current: CoverageReport = serde_json::from_value(current_val).map_err(|e| {
         Box::new(CoverageGateFailure {
             error: PccElfError::new(
                 "E_PCC_INVALID_COVERAGE_REPORT",
@@ -7104,7 +7143,23 @@ pub fn run_check_coverage_gate_with_options(
             report: None,
         })
     })?;
-    let baseline: CoverageReport = serde_json::from_str(&baseline_raw).map_err(|e| {
+    let baseline_val = parse_strict_json_object(&baseline_raw).map_err(|e| {
+        let err = match e {
+            StrictJsonError::DuplicateKey(k) => PccElfError::new(
+                "E_PCC_DUPLICATE_JSON_KEY",
+                format!("baseline coverage report contains duplicate JSON object key `{k}`"),
+            ),
+            other => PccElfError::new(
+                "E_PCC_INVALID_COVERAGE_REPORT",
+                format!("invalid JSON in baseline coverage report: {other}"),
+            ),
+        };
+        Box::new(CoverageGateFailure {
+            error: err,
+            report: None,
+        })
+    })?;
+    let baseline: CoverageReport = serde_json::from_value(baseline_val).map_err(|e| {
         Box::new(CoverageGateFailure {
             error: PccElfError::new(
                 "E_PCC_INVALID_COVERAGE_REPORT",
@@ -17460,5 +17515,421 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 "classify_target_elf_loader_kind expected E_PCC_ELF_BAD_VERSION for e_version={bad_ver}"
             );
         }
+    }
+
+    #[test]
+    fn r35_p1_1_report_rejects_vacuous_mem_frames_and_accepts_exact_2pow64_boundary() {
+        let dir = std::env::temp_dir().join(format!(
+            "noble-pcc-r35-p1-1-report-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fn_bytes = vec![0x48u8, 0x89, 0xf8, 0xc3, 0x90, 0x90, 0x90, 0x90];
+        let mut elf = make_standard_exec_elf(&fn_bytes);
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let lv = parse_elf64_loader_view(&elf).expect("parse loader view");
+        let fake_stmt = blake3::hash(b"r35-p1-1-fake-stmt").to_hex().to_string();
+
+        // 1. Jointly impossible static frame: two BufWord64 params with max_const_elem_idx = 2^60
+        //    (byte_len = 2^63 + 8 each -> sum = 2^64 + 16 > 2^64) MUST fail closed with
+        //    `E_PCC_MEM_VACUOUS_ENTRY_FRAME` at manifest load!
+        let idx_over = 1u64 << 60;
+        let impossible_src = format!(
+            "fn r35_rep_impossible(buf %a, buf %b) -> i64 {{\n\
+             \x20 %v = buf.load %a, {idx_over}\n\
+             \x20 buf.store %b, {idx_over}, %v\n\
+             \x20 ret %v\n\
+             }}\n"
+        );
+        let imp_manifest_file = PinnedMemProofManifestFile {
+            schema: PCC_MEM_MANIFEST_SCHEMA.to_string(),
+            entries: vec![PinnedMemProofEntry {
+                fn_name: "r35_rep_impossible".to_string(),
+                ssa_source: impossible_src.clone(),
+                proof_mode: ProofMode::Bounded,
+                fuel: 64,
+                text_blake3: hash_pcc_text_bytes(&fn_bytes),
+                stmt_blake3: fake_stmt.clone(),
+                semantics_blake3: PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3.to_string(),
+                independent_kernel_verified: false,
+                export_blake3: None,
+            }],
+        };
+        let imp_path = dir.join("imp-mem-manifest.json");
+        let imp_raw = serde_json::to_string_pretty(&imp_manifest_file).unwrap();
+        fs::write(&imp_path, &imp_raw).unwrap();
+        let imp_pin = blake3::hash(imp_raw.as_bytes()).to_hex().to_string();
+        let err_imp_load = PinnedMemProofManifest::load_pinned(&imp_path, &imp_pin)
+            .expect_err("vacuous loop-free manifest entry MUST fail closed");
+        assert_eq!(err_imp_load.code, "E_PCC_MEM_VACUOUS_ENTRY_FRAME");
+
+        // 2. Single-param overflowing index (`2^61` for BufWord64) MUST fail closed with
+        //    `E_PCC_MEM_VACUOUS_ENTRY_FRAME`!
+        let idx_single_over = 1u64 << 61;
+        let single_over_src = format!(
+            "fn r35_rep_single_over(buf %a) -> i64 {{\n\
+             \x20 %v = buf.load %a, {idx_single_over}\n\
+             \x20 ret %v\n\
+             }}\n"
+        );
+        let single_manifest_file = PinnedMemProofManifestFile {
+            schema: PCC_MEM_MANIFEST_SCHEMA.to_string(),
+            entries: vec![PinnedMemProofEntry {
+                fn_name: "r35_rep_single_over".to_string(),
+                ssa_source: single_over_src,
+                proof_mode: ProofMode::Bounded,
+                fuel: 64,
+                text_blake3: hash_pcc_text_bytes(&fn_bytes),
+                stmt_blake3: fake_stmt.clone(),
+                semantics_blake3: PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3.to_string(),
+                independent_kernel_verified: false,
+                export_blake3: None,
+            }],
+        };
+        let single_path = dir.join("single-over-mem-manifest.json");
+        let single_raw = serde_json::to_string_pretty(&single_manifest_file).unwrap();
+        fs::write(&single_path, &single_raw).unwrap();
+        let single_pin = blake3::hash(single_raw.as_bytes()).to_hex().to_string();
+        let err_single_load = PinnedMemProofManifest::load_pinned(&single_path, &single_pin)
+            .expect_err("single-param overflowing manifest entry MUST fail closed");
+        assert_eq!(err_single_load.code, "E_PCC_MEM_VACUOUS_ENTRY_FRAME");
+
+        // 3. Exact boundary neighbor (`max_const_elem_idx = (2^60) - 1` on two BufWord64 params ->
+        //    sum = 2^64) MUST load AND authenticate cleanly through report ingestion!
+        let idx_exact = (1u64 << 60) - 1;
+        let exact_src = format!(
+            "fn r35_rep_exact(buf %a, buf %b) -> i64 {{\n\
+             \x20 %v = buf.load %a, {idx_exact}\n\
+             \x20 buf.store %b, {idx_exact}, %v\n\
+             \x20 ret %v\n\
+             }}\n"
+        );
+        let (exact_entry, exact_ssa_b3, exact_stmt_b3) =
+            build_test_pinned_mem_entry(TestMemEntrySpec {
+                fn_name: "r35_rep_exact",
+                ssa_source: &exact_src,
+                proof_mode: ProofMode::Bounded,
+                bytes: &fn_bytes,
+                bounded_lengths: &[],
+                max_unroll: 0,
+                fuel: 64,
+                semantics_blake3: PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+                independent_kernel_verified: false,
+                export_blake3: None,
+            });
+        let (_exact_dir, exact_manifest) =
+            pin_test_mem_manifest("r35_p1_1_exact", vec![exact_entry]);
+        let exact_auth = PinnedLayoutAuthority::builtins_only()
+            .with_mem_manifest(Some(exact_manifest));
+        let make_mem_rec = |fn_name: &str,
+                            scope: ProofScope,
+                            lengths: Vec<u64>,
+                            max_unroll: usize,
+                            ssa_b3: &str,
+                            stmt_b3: &str| {
+            VerifyMemPccReceipt {
+                status: "verified".to_string(),
+                verified: true,
+                schema: PCC_MEM_PROOF_SCHEMA.to_string(),
+                trust_model: "lean4.35-pinned".to_string(),
+                proof_mode: ProofMode::Bounded,
+                proof_scope: scope,
+                max_admissible_len_str: None,
+                error_code: None,
+                error: None,
+                fn_name: fn_name.to_string(),
+                elf_path: "test.elf".to_string(),
+                text_section: ".text".to_string(),
+                text_file_offset: 0x1000,
+                text_size_bytes: fn_bytes.len(),
+                text_bytes_hex: bytes_to_hex(&fn_bytes),
+                verified_text_bytes_hex: bytes_to_hex(&fn_bytes),
+                text_blake3: hash_pcc_text_bytes(&fn_bytes),
+                ssa_blake3: ssa_b3.to_string(),
+                semantics_blake3: PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3.to_string(),
+                proof_cache_key: blake3::hash(b"r35:p1:1:cache").to_hex().to_string(),
+                assurance_tier: "Tier A".to_string(),
+                bounded_lengths: lengths,
+                max_unroll,
+                fuel: 64,
+                symbolic_step_bound: None,
+                writable_buf_params: Vec::new(),
+                frame_condition_proved: true,
+                requires_avx2_popcnt: false,
+                requires_avx512bw: false,
+                lean_version: "Lean 4.35.0".to_string(),
+                lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+                libleanshared_sha256: String::new(),
+                libinit_shared_sha256: String::new(),
+                nix_store_anchored: true,
+                source_closure_anchored: true,
+                olean_manifest_pinned: true,
+                olean_module_blake3: std::collections::BTreeMap::new(),
+                lean_ms: 10,
+                axioms: vec!["propext".to_string()],
+                standard_axioms_count: 1,
+                consumer_native_axioms_count: 0,
+                library_native_axioms_count: 0,
+                total_axioms_count: 1,
+                audit_nonce: "deadbeef".to_string(),
+                stmt_blake3: stmt_b3.to_string(),
+                olean_cache_mode: "authenticated".to_string(),
+                independent_kernel_recheck: None,
+                tcb_disclosure: crate::pcc_elf::build_mem_tcb_disclosure(
+                    "Lean 4.35.0",
+                    PINNED_LEAN_435_BINARY_SHA256,
+                    "",
+                    "",
+                    true,
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                ),
+            }
+        };
+        let exact_receipt_json = serde_json::to_string(&make_mem_rec(
+            "r35_rep_exact",
+            ProofScope::LoopFree,
+            Vec::new(),
+            0,
+            &exact_ssa_b3,
+            &exact_stmt_b3,
+        ))
+        .unwrap();
+        let exact_verified = extract_verified_record_from_receipt_json_with_authority(
+            &elf,
+            &lv,
+            &exact_receipt_json,
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &exact_auth,
+        )
+        .expect("exact 2^64 boundary receipt MUST authenticate cleanly");
+        assert_eq!(exact_verified.fn_name, "r35_rep_exact");
+
+        // 4. Looping bounded case where `n = 1` dynamic buffer + two static 2^63-byte buffers
+        //    yields total_bytes = 2^64 + 8 > 2^64 MUST fail closed during report ingestion with
+        //    `E_PCC_MEM_VACUOUS_ENTRY_FRAME`!
+        let loop_vac_src = format!(
+            "fn r35_rep_loop_vac(buf %a, buf %b, buf %c, %n: i64) -> i64 {{\n\
+             \x20 %v0 = buf.load %a, {idx_exact}\n\
+             \x20 buf.store %b, {idx_exact}, %v0\n\
+             \x20 %s = iterate %n (%i, %acc = 0) {{\n\
+             \x20   %w = buf.load %c, %i\n\
+             \x20   %nxt = i64.add %acc, %w\n\
+             \x20   yield %nxt\n\
+             \x20 }}\n\
+             \x20 ret %s\n\
+             }}\n"
+        );
+        let loop_vac_ssa_b3 = compute_mem_ssa_blake3(&loop_vac_src);
+        let loop_vac_entry = PinnedMemProofEntry {
+            fn_name: "r35_rep_loop_vac".to_string(),
+            ssa_source: loop_vac_src,
+            proof_mode: ProofMode::Bounded,
+            fuel: 64,
+            text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            stmt_blake3: fake_stmt.clone(),
+            semantics_blake3: PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3.to_string(),
+            independent_kernel_verified: false,
+            export_blake3: None,
+        };
+        let (_lv_dir, lv_manifest) =
+            pin_test_mem_manifest("r35_p1_1_loop_vac", vec![loop_vac_entry]);
+        let lv_auth = PinnedLayoutAuthority::builtins_only()
+            .with_mem_manifest(Some(lv_manifest));
+        let loop_vac_receipt_json = serde_json::to_string(&make_mem_rec(
+            "r35_rep_loop_vac",
+            ProofScope::Bounded { lengths: vec![0, 1] },
+            vec![0, 1],
+            1,
+            &loop_vac_ssa_b3,
+            &fake_stmt,
+        ))
+        .unwrap();
+        let err_loop_vac = extract_verified_record_from_receipt_json_with_authority(
+            &elf,
+            &lv,
+            &loop_vac_receipt_json,
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &lv_auth,
+        )
+        .expect_err("looping vacuous frame (2^64 + 8 bytes at n=1) MUST fail closed during report ingestion");
+        assert_eq!(err_loop_vac.code, "E_PCC_MEM_VACUOUS_ENTRY_FRAME");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r35_p2_4_receipt_json_rejects_duplicate_top_level_and_nested_keys() {
+        let fn_bytes = vec![0x48u8, 0x89, 0xf8, 0xc3, 0x90, 0x90, 0x90, 0x90];
+        let mut elf = make_standard_exec_elf(&fn_bytes);
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let lv = parse_elf64_loader_view(&elf).expect("parse loader view");
+        let auth = PinnedLayoutAuthority::builtins_only();
+
+        // 1. Duplicate top-level key -> E_PCC_DUPLICATE_JSON_KEY
+        let dup_top = r#"{"schema":"noble-pcc-leaf-verify/v1","schema":"noble-pcc-leaf-verify/v1","verified":true}"#;
+        let err_top = extract_verified_record_from_receipt_json_with_authority(
+            &elf,
+            &lv,
+            dup_top,
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &auth,
+        )
+        .expect_err("duplicate top-level receipt JSON key MUST fail closed");
+        assert_eq!(err_top.code, "E_PCC_DUPLICATE_JSON_KEY");
+
+        // 2. Duplicate key inside nested `independent_kernel_recheck` -> E_PCC_DUPLICATE_JSON_KEY
+        let dup_nested = r#"{
+            "schema": "noble-pcc-leaf-verify/v1",
+            "status": "verified",
+            "verified": true,
+            "independent_kernel_recheck": {
+                "nanoda_passed": false,
+                "nanoda_passed": true
+            }
+        }"#;
+        let err_nested = extract_verified_record_from_receipt_json_with_authority(
+            &elf,
+            &lv,
+            dup_nested,
+            true,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &auth,
+        )
+        .expect_err("duplicate nested key in independent_kernel_recheck MUST fail closed");
+        assert_eq!(err_nested.code, "E_PCC_DUPLICATE_JSON_KEY");
+
+        // 3. Non-object root (positional JSON array) -> E_PCC_UNVERIFIED_RECEIPT
+        let err_arr = extract_verified_record_from_receipt_json_with_authority(
+            &elf,
+            &lv,
+            r#"["noble-pcc-leaf-verify/v1", true]"#,
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &auth,
+        )
+        .expect_err("non-object receipt root MUST fail closed");
+        assert_eq!(err_arr.code, "E_PCC_UNVERIFIED_RECEIPT");
+    }
+
+    #[test]
+    fn r35_p2_5_store_and_manifest_loaders_preserve_duplicate_json_key_code() {
+        let dir = std::env::temp_dir().join(format!(
+            "noble-pcc-r35-p2-5-dup-codes-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let write_and_pin = |name: &str, raw: &str| -> (PathBuf, String) {
+            let p = dir.join(name);
+            fs::write(&p, raw).unwrap();
+            let pin = blake3::hash(raw.as_bytes()).to_hex().to_string();
+            (p, pin)
+        };
+
+        let exp = blake3::hash(b"r35-p2-5-exp").to_hex().to_string();
+
+        // 1. PinnedCalleeStore::load_pinned -> E_PCC_DUPLICATE_JSON_KEY
+        let scalar_dir = dir.join("scalar_store");
+        fs::create_dir_all(&scalar_dir).unwrap();
+        let scalar_raw = format!(
+            r#"{{"schema":"noble-callee-store/v1","callees":[{{"export_blake3":null,"export_blake3":"{exp}"}}]}}"#
+        );
+        fs::write(scalar_dir.join(CalleeRegistry::CALLEE_STORE_FILENAME), &scalar_raw).unwrap();
+        let scalar_pin = blake3::hash(scalar_raw.as_bytes()).to_hex().to_string();
+        assert_eq!(
+            PinnedCalleeStore::load_pinned(&scalar_dir, &scalar_pin)
+                .expect_err("PinnedCalleeStore duplicate key must fail closed")
+                .code,
+            "E_PCC_DUPLICATE_JSON_KEY"
+        );
+
+        // 2. PinnedStoreWorldCalleeStore::load_pinned -> E_PCC_DUPLICATE_JSON_KEY
+        let sw_dir = dir.join("sw_store");
+        fs::create_dir_all(&sw_dir).unwrap();
+        let sw_raw = format!(
+            r#"{{"schema":"noble-store-world-callee-store/v1","callees":[{{"export_blake3":null,"export_blake3":"{exp}"}}]}}"#
+        );
+        fs::write(
+            sw_dir.join(noble_ssa::nssa_store_world_ir::STORE_WORLD_CALLEE_STORE_FILENAME),
+            &sw_raw,
+        )
+        .unwrap();
+        let sw_pin = blake3::hash(sw_raw.as_bytes()).to_hex().to_string();
+        assert_eq!(
+            PinnedStoreWorldCalleeStore::load_pinned(&sw_dir, &sw_pin)
+                .expect_err("PinnedStoreWorldCalleeStore duplicate key must fail closed")
+                .code,
+            "E_PCC_DUPLICATE_JSON_KEY"
+        );
+
+        // 3. PinnedBuiltinStoreWorldManifest::load_pinned -> E_PCC_DUPLICATE_JSON_KEY
+        let (p_b, pin_b) = write_and_pin(
+            "dup_builtin.json",
+            &format!(
+                r#"{{"schema":"{PCC_BUILTIN_SW_MANIFEST_SCHEMA}","entries":[{{"export_blake3":null,"export_blake3":"{exp}"}}]}}"#
+            ),
+        );
+        assert_eq!(
+            PinnedBuiltinStoreWorldManifest::load_pinned(&p_b, &pin_b)
+                .expect_err("PinnedBuiltinStoreWorldManifest duplicate key must fail closed")
+                .code,
+            "E_PCC_DUPLICATE_JSON_KEY"
+        );
+
+        // 4. PinnedMemProofManifest::load_pinned -> E_PCC_DUPLICATE_JSON_KEY
+        let (p_m, pin_m) = write_and_pin(
+            "dup_mem.json",
+            &format!(
+                r#"{{"schema":"{PCC_MEM_MANIFEST_SCHEMA}","entries":[{{"export_blake3":null,"export_blake3":"{exp}"}}]}}"#
+            ),
+        );
+        assert_eq!(
+            PinnedMemProofManifest::load_pinned(&p_m, &pin_m)
+                .expect_err("PinnedMemProofManifest duplicate key must fail closed")
+                .code,
+            "E_PCC_DUPLICATE_JSON_KEY"
+        );
+
+        // 5. PinnedScalarElfProofManifest::load_pinned -> E_PCC_DUPLICATE_JSON_KEY
+        let (p_s, pin_s) = write_and_pin(
+            "dup_scalar.json",
+            &format!(
+                r#"{{"schema":"{PCC_SCALAR_ELF_MANIFEST_SCHEMA}","entries":[{{"fn_name":"a","fn_name":"b"}}]}}"#
+            ),
+        );
+        assert_eq!(
+            PinnedScalarElfProofManifest::load_pinned(&p_s, &pin_s)
+                .expect_err("PinnedScalarElfProofManifest duplicate key must fail closed")
+                .code,
+            "E_PCC_DUPLICATE_JSON_KEY"
+        );
+
+        // 6. PinnedLeafProvenanceManifest::load_pinned -> E_PCC_DUPLICATE_JSON_KEY
+        let (p_l, pin_l) = write_and_pin(
+            "dup_leaf.json",
+            &format!(
+                r#"{{"schema":"{PCC_LEAF_MANIFEST_SCHEMA}","entries":[{{"export_blake3":null,"export_blake3":"{exp}"}}]}}"#
+            ),
+        );
+        assert_eq!(
+            PinnedLeafProvenanceManifest::load_pinned(&p_l, &pin_l)
+                .expect_err("PinnedLeafProvenanceManifest duplicate key must fail closed")
+                .code,
+            "E_PCC_DUPLICATE_JSON_KEY"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -309,7 +309,17 @@ function formatOleanPinsCsv(pinMap) {
   return entries.map(([mod, hash]) => `${mod}=${hash}`).join(',');
 }
 
-function verifyFinalElfLeafPcc({ leaf, elfPath, vaddr, outPath, oleanDir, expectedOleanPinsCsv, verifyEnv }) {
+function verifyFinalElfLeafPcc({
+  leaf,
+  elfPath,
+  vaddr,
+  outPath,
+  oleanDir,
+  expectedOleanPinsCsv = null,
+  writeLeafManifestPath = null,
+  expectedLeafManifestBlake3 = null,
+  verifyEnv,
+}) {
   const vaddrHex = `0x${vaddr.toString(16)}`;
   const args = [
     'verify-leaf-pcc',
@@ -332,6 +342,18 @@ function verifyFinalElfLeafPcc({ leaf, elfPath, vaddr, outPath, oleanDir, expect
   if (expectedOleanPinsCsv) {
     args.push('--require-pinned-oleans', '--expected-olean-blake3', expectedOleanPinsCsv);
   }
+  if (writeLeafManifestPath) {
+    assert.ok(
+      expectedLeafManifestBlake3,
+      `verify-leaf-pcc(${leaf}): writeLeafManifestPath requires expectedLeafManifestBlake3`,
+    );
+    args.push(
+      '--write-leaf-manifest',
+      writeLeafManifestPath,
+      '--expected-leaf-manifest-blake3',
+      expectedLeafManifestBlake3,
+    );
+  }
   const res = runCmd(NOBLE_PCC_BIN, args, { env: verifyEnv });
   assert.equal(
     res.status,
@@ -342,7 +364,17 @@ function verifyFinalElfLeafPcc({ leaf, elfPath, vaddr, outPath, oleanDir, expect
   return validateLeafPccReceipt(receipt, { leaf, outPath });
 }
 
-async function verifyFinalElfLeafPccAsync({ leaf, elfPath, vaddr, outPath, oleanDir, expectedOleanPinsCsv, verifyEnv }) {
+async function verifyFinalElfLeafPccAsync({
+  leaf,
+  elfPath,
+  vaddr,
+  outPath,
+  oleanDir,
+  expectedOleanPinsCsv = null,
+  writeLeafManifestPath = null,
+  expectedLeafManifestBlake3 = null,
+  verifyEnv,
+}) {
   const vaddrHex = `0x${vaddr.toString(16)}`;
   const args = [
     'verify-leaf-pcc',
@@ -364,6 +396,18 @@ async function verifyFinalElfLeafPccAsync({ leaf, elfPath, vaddr, outPath, olean
   ];
   if (expectedOleanPinsCsv) {
     args.push('--require-pinned-oleans', '--expected-olean-blake3', expectedOleanPinsCsv);
+  }
+  if (writeLeafManifestPath) {
+    assert.ok(
+      expectedLeafManifestBlake3,
+      `verify-leaf-pcc(${leaf}): writeLeafManifestPath requires expectedLeafManifestBlake3`,
+    );
+    args.push(
+      '--write-leaf-manifest',
+      writeLeafManifestPath,
+      '--expected-leaf-manifest-blake3',
+      expectedLeafManifestBlake3,
+    );
   }
   const res = await runCmdAsync(NOBLE_PCC_BIN, args, { env: verifyEnv });
   assert.equal(
@@ -868,14 +912,17 @@ async function main() {
     assert.ok(base6Vaddr > 0 && base6Vaddr % 4096 === 0, `Invalid 6-kernel verified_section_vaddr: ${base6Vaddr}`);
     assert.ok(baseQemu6Vaddr > 0 && baseQemu6Vaddr % 4096 === 0, `Invalid QEMU 6-kernel verified_section_vaddr: ${baseQemu6Vaddr}`);
 
-    // Sequentially verify CH 6-kernel slots 0..4 first so all 6 distinct leaf modules warm
-    // `leafOleanDir` with zero concurrent cache writes, accumulating `authenticated_base_olean_pins`
-    // across overlapping closures; then verify CH slot 5, CH 4-kernel baseline slots 0..3, and
-    // ALL 6 QEMU KVM PVH ELF slots in parallel with explicit `--require-pinned-oleans`!
+    // Sequentially verify ALL 6 CH 6-kernel slots (0..5) first so all 6 distinct leaf modules warm
+    // `leafOleanDir` with zero concurrent cache writes, carrying forward `authenticated_base_olean_pins`
+    // AND chaining the verifier-owned `PinnedLeafProvenanceManifest` (`absent` -> pin1 -> ... -> pin6,
+    // `R35-P2-1`); then verify CH 4-kernel baseline slots 0..3 and ALL 6 QEMU KVM PVH ELF slots in
+    // parallel with explicit `--require-pinned-oleans`!
+    const leafManifestPath = path.join(workDir, 'leaf-provenance-manifest.json');
+    let leafManifestPin = 'absent';
     const receipt6Args = [];
     const slot6LeafReceipts = [];
     const leafBaseOleanPins = {};
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 6; i++) {
       const spec = leafSpecs[i];
       const vaddrStart = base6Vaddr + i * 512;
       const rPath = path.join(workDir, `pcc-leaf-6kern-slot${i}-${spec.leaf}.json`);
@@ -886,6 +933,8 @@ async function main() {
         outPath: rPath,
         oleanDir: leafOleanDir,
         expectedOleanPinsCsv: formatOleanPinsCsv(leafBaseOleanPins),
+        writeLeafManifestPath: leafManifestPath,
+        expectedLeafManifestBlake3: leafManifestPin,
         verifyEnv,
       });
       assert.equal(rJ.text_size_bytes, spec.expectedBytes);
@@ -895,22 +944,26 @@ async function main() {
           Object.keys(rJ.authenticated_base_olean_pins).length > 0,
         `verify-leaf-pcc(${spec.leaf}) MUST emit authenticated_base_olean_pins`,
       );
+      assert.ok(
+        typeof rJ.leaf_manifest_blake3 === 'string' && /^[0-9a-f]{64}$/.test(rJ.leaf_manifest_blake3),
+        `verify-leaf-pcc(${spec.leaf}) MUST emit 64-hex leaf_manifest_blake3 (got ${rJ.leaf_manifest_blake3})`,
+      );
+      leafManifestPin = rJ.leaf_manifest_blake3;
       Object.assign(leafBaseOleanPins, rJ.authenticated_base_olean_pins);
       slot6LeafReceipts.push({ spec, receipt: rJ });
       receipt6Args.push('--receipt', rPath);
       const ind = rJ.independent_kernel_recheck;
       console.log(
-        `  [PASS] CH   Slot ${i} ${spec.leaf.padEnd(26)} (${String(rJ.text_size_bytes).padStart(3)} B @ 0x${vaddrStart.toString(16)}): nanoda_bin 8MiB PASS (${ind.nanoda_declarations_checked} decls, ${ind.nanoda_ms}ms) + leanchecker-paranoid PASS | blake3=${rJ.text_blake3.slice(0, 16)}...`,
+        `  [PASS] CH   Slot ${i} ${spec.leaf.padEnd(26)} (${String(rJ.text_size_bytes).padStart(3)} B @ 0x${vaddrStart.toString(16)}): nanoda_bin 8MiB PASS (${ind.nanoda_declarations_checked} decls, ${ind.nanoda_ms}ms) + leanchecker-paranoid PASS | blake3=${rJ.text_blake3.slice(0, 16)}... | leaf_manifest=${leafManifestPin.slice(0, 16)}...`,
       );
     }
 
     const leafBaseOleanPinsCsv = formatOleanPinsCsv(leafBaseOleanPins);
     assert.ok(leafBaseOleanPinsCsv, 'accumulated authenticated_base_olean_pins CSV must be non-empty');
 
-    // Now all 6 leaf base modules are authenticated in `leafOleanDir` — verify CH slot 5,
-    // CH 4-kernel baseline slots 0..3, and ALL 6 QEMU 6-kernel slots concurrently!
-    const chSlot5Spec = leafSpecs[5];
-    const chSlot5Path = path.join(workDir, `pcc-leaf-6kern-slot5-${chSlot5Spec.leaf}.json`);
+    // Now all 6 leaf base modules are authenticated in `leafOleanDir` and chained in
+    // `leafManifestPath` — verify CH 4-kernel baseline slots 0..3 and ALL 6 QEMU 6-kernel slots
+    // concurrently!
     const ch4Paths = Array.from({ length: 4 }, (_, i) =>
       path.join(workDir, `pcc-leaf-4kern-slot${i}-${leafSpecs[i].leaf}.json`),
     );
@@ -918,16 +971,7 @@ async function main() {
       path.join(workDir, `pcc-leaf-qemu-6kern-slot${i}-${leafSpecs[i].leaf}.json`),
     );
 
-    const [chSlot5Receipt, ch4Receipts, qemu6Receipts] = await Promise.all([
-      verifyFinalElfLeafPccAsync({
-        leaf: chSlot5Spec.leaf,
-        elfPath: chElf6Path,
-        vaddr: base6Vaddr + 5 * 512,
-        outPath: chSlot5Path,
-        oleanDir: leafOleanDir,
-        expectedOleanPinsCsv: leafBaseOleanPinsCsv,
-        verifyEnv,
-      }),
+    const [ch4Receipts, qemu6Receipts] = await Promise.all([
       Promise.all(
         Array.from({ length: 4 }, (_, i) =>
           verifyFinalElfLeafPccAsync({
@@ -955,14 +999,6 @@ async function main() {
         ),
       ),
     ]);
-
-    assert.equal(chSlot5Receipt.text_size_bytes, chSlot5Spec.expectedBytes);
-    assert.equal(chSlot5Receipt.text_blake3, chSlot5Spec.expectedBlake3);
-    slot6LeafReceipts.push({ spec: chSlot5Spec, receipt: chSlot5Receipt });
-    receipt6Args.push('--receipt', chSlot5Path);
-    console.log(
-      `  [PASS] CH   Slot 5 ${chSlot5Spec.leaf.padEnd(26)} (${String(chSlot5Receipt.text_size_bytes).padStart(3)} B @ 0x${(base6Vaddr + 5 * 512).toString(16)}): nanoda_bin 8MiB PASS (${chSlot5Receipt.independent_kernel_recheck.nanoda_declarations_checked} decls, ${chSlot5Receipt.independent_kernel_recheck.nanoda_ms}ms) + leanchecker-paranoid PASS | blake3=${chSlot5Receipt.text_blake3.slice(0, 16)}...`,
-    );
 
     const receipt4Args = [];
     for (let i = 0; i < 4; i++) {
@@ -994,6 +1030,8 @@ async function main() {
       'coverage-report',
       '--elf', chElf4Path,
       '--require-independent-kernel',
+      '--leaf-manifest', leafManifestPath,
+      '--expected-leaf-manifest-blake3', leafManifestPin,
       ...receipt4Args,
       '--out', report4Path,
     ]);
@@ -1010,6 +1048,8 @@ async function main() {
       'coverage-report',
       '--elf', chElf6Path,
       '--require-independent-kernel',
+      '--leaf-manifest', leafManifestPath,
+      '--expected-leaf-manifest-blake3', leafManifestPin,
       ...receipt6Args,
       '--out', report6Path,
     ]);
@@ -1027,6 +1067,8 @@ async function main() {
       'coverage-report',
       '--elf', qemuElf6Path,
       '--require-independent-kernel',
+      '--leaf-manifest', leafManifestPath,
+      '--expected-leaf-manifest-blake3', leafManifestPin,
       ...receiptQemu6Args,
       '--out', reportQemu6Path,
     ]);
