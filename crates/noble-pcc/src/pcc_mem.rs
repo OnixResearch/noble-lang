@@ -2765,12 +2765,6 @@ pub fn derive_vector_stack_bound_bytes(text_bytes: &[u8]) -> Result<u64, PccElfE
     scan_static_stack_bound_bytes(text_bytes, StackScanIsa::VectorSimd)
 }
 
-/// Compatibility wrapper returning `0` on invalid streams for legacy callers; production vector
-/// renderers call `derive_vector_stack_bound_bytes` directly so invalid streams fail closed.
-pub fn derive_static_stack_bound_bytes(text_bytes: &[u8]) -> u64 {
-    derive_vector_stack_bound_bytes(text_bytes).unwrap_or(0)
-}
-
 /// Formats the callee stack arena + 8-byte saved return-address slot interval in Lean syntax:
 /// `(init.rsp0, 8#64)` when `stack_bound_bytes == 0`, or
 /// `(init.rsp0 - {stack_bound_bytes}#64, {stack_bound_bytes + 8}#64)` when `stack_bound_bytes > 0`.
@@ -9135,19 +9129,34 @@ fn r37_scope_loop(buf.u8 %input, %n: i64) -> i64 {
         let push_pop_bytes: [u8; 12] = [
             0x53, 0x48, 0x89, 0xFB, 0x48, 0x01, 0xF3, 0x48, 0x89, 0xD8, 0x5B, 0xC3,
         ];
-        assert_eq!(derive_static_stack_bound_bytes(&[0xC3]), 0);
-        assert_eq!(derive_static_stack_bound_bytes(&push_pop_bytes), 8);
+        assert_eq!(
+            derive_vector_stack_bound_bytes(&[0xC3]).expect("ret"),
+            0
+        );
+        assert_eq!(
+            derive_vector_stack_bound_bytes(&push_pop_bytes).expect("push/pop"),
+            8
+        );
         let sub_rsp_8_bytes: [u8; 13] = [
             0x48, 0x83, 0xEC, 0x08, 0x48, 0x8B, 0x04, 0x24, 0x48, 0x83, 0xC4, 0x08, 0xC3,
         ];
-        assert_eq!(derive_static_stack_bound_bytes(&sub_rsp_8_bytes), 8);
+        assert_eq!(
+            derive_vector_stack_bound_bytes(&sub_rsp_8_bytes).expect("sub rsp, 8"),
+            8
+        );
         let three_pushes_bytes: [u8; 5] = [0x55, 0x41, 0x56, 0x53, 0xC3];
-        assert_eq!(derive_static_stack_bound_bytes(&three_pushes_bytes), 24);
+        assert_eq!(
+            derive_vector_stack_bound_bytes(&three_pushes_bytes).expect("three pushes"),
+            24
+        );
         // `movabs rax, 0x5353535353535353; ret` MUST NOT mistake immediate 0x53 bytes for `push rbx`!
         let movabs_with_53: [u8; 11] = [
             0x48, 0xB8, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0xC3,
         ];
-        assert_eq!(derive_static_stack_bound_bytes(&movabs_with_53), 0);
+        assert_eq!(
+            derive_vector_stack_bound_bytes(&movabs_with_53).expect("movabs"),
+            0
+        );
 
         // 2. Bounded module for `push rbx; ...; pop rbx; ret` quantifies universally over arbitrary
         //    `stackMem0 : NobleMemSem.Mem`, binds `memAbiRefinesStackAware ... 8 ... stackMem0 init`,
