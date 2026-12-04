@@ -64,6 +64,10 @@ pub const PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3: &str =
 /// `E_PCC_MEM_BOUNDED_LENGTHS_INVALID`.
 pub(crate) const MAX_MEM_BOUNDED_LENGTH_CASES: usize = 16;
 
+/// Default bounded length suite applied to looping functions when `bounded_lengths` is omitted
+/// (empty) in `ProofMode::Bounded`.
+pub(crate) const DEFAULT_MEM_BOUNDED_LENGTHS: [u64; 4] = [0, 1, 2, 4];
+
 /// Compiled-in BLAKE3 anchor for the frozen zero-library-axiom unbounded memory semantics source closure
 /// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`).
 /// Enforced fail-closed (`E_PCC_SOURCE_CLOSURE_MISMATCH`) in `ProofMode::Unbounded` unless overridden
@@ -2219,7 +2223,28 @@ fn scan_static_stack_bound_bytes(
                         };
                         pos = cur + mlen;
                     }
-                    0xAF | 0xB6 | 0xB7 | 0xBE | 0xBF | 0x40..=0x4F | 0x90..=0x9F => {
+                    0xAF => {
+                        if has66 {
+                            return Err(fail_unsupported(
+                                pos,
+                                "0x66 prefix forbidden on 0x0F 0xAF (IMUL)",
+                            ));
+                        }
+                        let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                            return Err(fail_unsupported(
+                                pos,
+                                "invalid, truncated, or RIP-relative 0x0F 0xAF ModRM operand",
+                            ));
+                        };
+                        pos = cur + mlen;
+                    }
+                    0xB6 | 0xB7 | 0xBE | 0xBF | 0x40..=0x4F => {
+                        if has66 && !rex_w {
+                            return Err(fail_unsupported(
+                                pos,
+                                &format!("0x66 without REX.W forbidden on 0x0F 0x{op2:02x}"),
+                            ));
+                        }
                         let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
                             return Err(fail_unsupported(
                                 pos,
@@ -2228,7 +2253,22 @@ fn scan_static_stack_bound_bytes(
                         };
                         pos = cur + mlen;
                     }
+                    0x90..=0x9F => {
+                        let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                            return Err(fail_unsupported(
+                                pos,
+                                "invalid, truncated, or RIP-relative 0x0F SETcc ModRM operand",
+                            ));
+                        };
+                        pos = cur + mlen;
+                    }
                     0x80..=0x8F => {
+                        if has66 {
+                            return Err(fail_unsupported(
+                                pos,
+                                &format!("0x66 prefix forbidden on 0x0F 0x{op2:02x} (Jcc rel32)"),
+                            ));
+                        }
                         if cur + 4 > text_bytes.len() {
                             return Err(fail_unsupported(pos, "truncated 0x0F Jcc rel32"));
                         }
@@ -2257,17 +2297,34 @@ fn scan_static_stack_bound_bytes(
                 }
                 pos = cur;
             }
-            0xEB | 0x70..=0x7F | 0x04 | 0x0C | 0x24 | 0x2C | 0x34 | 0x3C | 0xA8
-            | 0xB0..=0xB7 => {
+            0xEB | 0x70..=0x7F => {
+                if has66 {
+                    return Err(fail_unsupported(
+                        pos,
+                        &format!("0x66 prefix forbidden on 0x{op:02x} (rel8 jump)"),
+                    ));
+                }
+                if cur + 1 > text_bytes.len() {
+                    return Err(fail_unsupported(pos, "truncated rel8 jump operand"));
+                }
+                pos = cur + 1;
+            }
+            0x04 | 0x0C | 0x24 | 0x2C | 0x34 | 0x3C | 0xA8 | 0xB0..=0xB7 => {
                 if cur + 1 > text_bytes.len() {
                     return Err(fail_unsupported(
                         pos,
-                        "truncated 1-byte immediate/rel8 operand",
+                        "truncated 1-byte immediate operand",
                     ));
                 }
                 pos = cur + 1;
             }
             0xE9 | 0x05 | 0x0D | 0x25 | 0x2D | 0x35 | 0x3D | 0xA9 => {
+                if has66 {
+                    return Err(fail_unsupported(
+                        pos,
+                        &format!("0x66 prefix forbidden on 0x{op:02x}"),
+                    ));
+                }
                 if cur + 4 > text_bytes.len() {
                     return Err(fail_unsupported(
                         pos,
@@ -2313,13 +2370,48 @@ fn scan_static_stack_bound_bytes(
                 };
                 pos = cur + mlen;
             }
-            0x89 | 0x8B | 0x88 | 0x8A | 0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39 | 0x03 | 0x0B
-            | 0x23 | 0x2B | 0x33 | 0x3B | 0x00 | 0x08 | 0x20 | 0x28 | 0x30 | 0x38 | 0x02 | 0x0A
-            | 0x22 | 0x2A | 0x32 | 0x3A | 0x84 | 0x85 => {
+            // R41-P2-2: `0x89`/`0x8B` match `X86_64MemSem.lean:1485-1500`: forbid `has66 && !rex_w`
+            // on register-to-register (`mod == 3`) while allowing 16-bit memory loads/stores (`mod != 3`).
+            0x89 | 0x8B => {
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative MOV ModRM operand",
+                    ));
+                };
+                if has66 && !rex_w && (text_bytes[cur] >> 6) == 3 {
+                    return Err(fail_unsupported(
+                        pos,
+                        &format!("0x66 without REX.W forbidden on register-to-register 0x{op:02x}"),
+                    ));
+                }
+                pos = cur + mlen;
+            }
+            // R41-P2-2: 32/64-bit ALU & TEST ModRM opcodes forbid `has66` matching
+            // `X86_64MemSem.lean:1559-1570, 1636-1641`.
+            0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39 | 0x03 | 0x0B | 0x23 | 0x2B | 0x33 | 0x3B
+            | 0x85 => {
+                if has66 {
+                    return Err(fail_unsupported(
+                        pos,
+                        &format!("0x66 prefix forbidden on 0x{op:02x}"),
+                    ));
+                }
                 let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
                     return Err(fail_unsupported(
                         pos,
                         "invalid, truncated, or RIP-relative ModRM operand",
+                    ));
+                };
+                pos = cur + mlen;
+            }
+            // 8-bit MOV/ALU/TEST ModRM opcodes (`X86_64MemSem.lean:1501-1510, 1576-1589, 1629-1635`).
+            0x88 | 0x8A | 0x00 | 0x08 | 0x20 | 0x28 | 0x30 | 0x38 | 0x02 | 0x0A | 0x22 | 0x2A
+            | 0x32 | 0x3A | 0x84 => {
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative 8-bit ModRM operand",
                     ));
                 };
                 pos = cur + mlen;
@@ -2365,7 +2457,14 @@ fn scan_static_stack_bound_bytes(
                 }
                 pos = cur + mlen;
             }
+            // R41-P2-2: `0x6B` (`IMUL r, r/m, imm8`) forbids `has66` matching `X86_64MemSem.lean:1539-1546`.
             0x6B => {
+                if has66 {
+                    return Err(fail_unsupported(
+                        pos,
+                        "0x66 prefix forbidden on 0x6B (IMUL imm8)",
+                    ));
+                }
                 let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
                     return Err(fail_unsupported(
                         pos,
@@ -2541,7 +2640,14 @@ fn scan_static_stack_bound_bytes(
                 }
                 pos = cur + mlen + imm_len;
             }
+            // R41-P2-2: `0x69` (`IMUL r, r/m, imm32`) forbids `has66` matching `X86_64MemSem.lean:1547-1558`.
             0x69 => {
+                if has66 {
+                    return Err(fail_unsupported(
+                        pos,
+                        "0x66 prefix forbidden on 0x69 (IMUL imm32)",
+                    ));
+                }
                 let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
                     return Err(fail_unsupported(
                         pos,
@@ -5820,7 +5926,7 @@ pub fn compute_effective_bounded_lengths(
     requested_lengths: &[u64],
 ) -> Vec<u64> {
     if ssa_fn.has_loop && requested_lengths.is_empty() {
-        vec![0, 1, 2, 4]
+        DEFAULT_MEM_BOUNDED_LENGTHS.to_vec()
     } else {
         requested_lengths.to_vec()
     }
@@ -6642,27 +6748,42 @@ pub fn run_verify_mem_pcc(
             Some(expected_ssa_blake3),
         ));
     }
-    // R40-P2: Validate the original embedded note's `(bounded_lengths, max_unroll)` pair BEFORE
-    // considering any caller override (`args.bounded_lengths` / `args.max_unroll`) so an explicit
-    // override can NEVER mask a malformed note whose own `bounded_lengths` exceeds `note.max_unroll`!
-    if ssa_fn.has_loop && !note.bounded_lengths.is_empty() {
-        if let Some(&bad_len) = note
-            .bounded_lengths
-            .iter()
-            .find(|&&l| l > note.max_unroll as u64)
-        {
-            return Err(verify_fail(
-                PccElfError::new(
-                    "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
-                    format!(
-                        "embedded note for `{}` has bounded length {bad_len} exceeding note max_unroll ({})",
-                        ssa_fn.name, note.max_unroll
+    // R40-P2 + R41-P2-1: For bounded embedded notes, ALWAYS validate the original note's EFFECTIVE
+    // bounded scope (including defaulted `DEFAULT_MEM_BOUNDED_LENGTHS` for an empty looping note!)
+    // against `note.max_unroll` via `ValidatedBoundedMemScope::new` BEFORE reading any caller
+    // override (`args.bounded_lengths` / `args.max_unroll`), so a caller override can NEVER mask a
+    // malformed or self-contradictory note (e.g., `bounded_lengths: [], max_unroll: 2` where the
+    // defaulted `[0, 1, 2, 4]` has `4 > 2`).
+    if note_mode == ProofMode::Bounded {
+        let note_eff_lengths = compute_effective_bounded_lengths(&ssa_fn, &note.bounded_lengths);
+        if ssa_fn.has_loop {
+            if let Some(&bad_len) = note_eff_lengths
+                .iter()
+                .find(|&&l| l > note.max_unroll as u64)
+            {
+                return Err(verify_fail(
+                    PccElfError::new(
+                        "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                        format!(
+                            "embedded note for `{}` has effective bounded length {bad_len} exceeding note max_unroll ({})",
+                            ssa_fn.name, note.max_unroll
+                        ),
                     ),
-                ),
-                Some(actual_text_blake3),
-                Some(expected_ssa_blake3),
-            ));
+                    Some(actual_text_blake3),
+                    Some(expected_ssa_blake3),
+                ));
+            }
         }
+        let _validated_note_scope =
+            ValidatedBoundedMemScope::new(&ssa_fn, &note_eff_lengths, note.max_unroll).map_err(
+                |e| {
+                    verify_fail(
+                        e,
+                        Some(actual_text_blake3.clone()),
+                        Some(expected_ssa_blake3.clone()),
+                    )
+                },
+            )?;
     }
     if let Some(ref caller_bounds) = args.bounded_lengths {
         validate_mem_bounded_lengths(caller_bounds, true).map_err(|e| {
@@ -10536,5 +10657,274 @@ fn r41_vec_scan_loop(buf.u8 %input, buf %out, %n: i64) -> i64 {
                 "E_PCC_MEM_UNSUPPORTED_OPCODE"
             );
         }
+    }
+
+    #[test]
+    fn r42_p2_1_validates_defaulted_looping_note_scope_against_note_max_unroll_before_override() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-r42-p2-1-defaulted-note-{}-{}",
+            std::process::id(),
+            MEM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let loop_src = r#"
+fn r42_defaulted_loop(buf.u8 %input, buf %out, %n: i64) -> i64 {
+  %s = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %acc, %b
+    yield %nxt
+  }
+  buf.store %out, 0, %s
+  ret %s
+}
+"#;
+        let fn_bytes = [0xC3u8];
+        let loop_elf =
+            crate::pcc_elf::build_synthetic_elf64_obj_for_test("r42_defaulted_loop", &fn_bytes);
+        let loop_ssa_path = tmp_dir.join("r42_defaulted_loop.nssa");
+        fs::write(&loop_ssa_path, loop_src).unwrap();
+
+        // Embedded bounded note has `bounded_lengths: []` (which defaults to `[0, 1, 2, 4]` for a
+        // looping function!) and `max_unroll: 2` — contradicting its own effective `4 > 2`!
+        let bad_defaulted_note = NoblePccMemProofNote {
+            schema: PCC_MEM_PROOF_SCHEMA.to_string(),
+            fn_name: "r42_defaulted_loop".to_string(),
+            text_bytes_hex: noble_ssa::pcc_ssa::bytes_to_hex(&fn_bytes),
+            text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            ssa_source: loop_src.to_string(),
+            ssa_blake3: hash_pcc_ssa_source(loop_src),
+            bounded_lengths: Vec::new(),
+            max_unroll: 2,
+            fuel: 64,
+            writable_buf_params: vec!["%out".to_string()],
+            lean_version: "Lean 4.35.0".to_string(),
+            verified_axioms: Vec::new(),
+            proof_cache_key: "0".repeat(64),
+            assurance_tier: PCC_MEM_ASSURANCE_TIER.to_string(),
+            frame_condition_proved: true,
+            btv_proved: true,
+            proof_scope: None,
+            unbounded_loop_spec: None,
+            requires_avx2_popcnt: None,
+            requires_avx512bw: None,
+        };
+        let bad_elf = embed_mem_pcc_note_in_elf(&loop_elf, &bad_defaulted_note).unwrap();
+        let bad_elf_path = tmp_dir.join("r42_defaulted_note_bad.o");
+        fs::write(&bad_elf_path, &bad_elf).unwrap();
+
+        // Caller overrides (`Some(vec![0, 1])`, `Some(4)`, or both) MUST NOT mask the invalid
+        // defaulted note scope `[0, 1, 2, 4]` vs `note.max_unroll = 2`!
+        struct OverrideCase {
+            label: &'static str,
+            caller_bounds: Option<&'static [u64]>,
+            caller_unroll: Option<usize>,
+        }
+        let override_cases = [
+            OverrideCase {
+                label: "caller bounded_lengths=[0, 1]",
+                caller_bounds: Some(&[0, 1]),
+                caller_unroll: None,
+            },
+            OverrideCase {
+                label: "caller max_unroll=4",
+                caller_bounds: None,
+                caller_unroll: Some(4),
+            },
+            OverrideCase {
+                label: "caller bounded_lengths=[0, 1] + max_unroll=4",
+                caller_bounds: Some(&[0, 1]),
+                caller_unroll: Some(4),
+            },
+        ];
+        for case in &override_cases {
+            let err = run_verify_mem_pcc(&VerifyMemPccArgs {
+                elf_path: bad_elf_path.clone(),
+                fn_name: "r42_defaulted_loop".to_string(),
+                expected_ssa_path: loop_ssa_path.clone(),
+                proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+                lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+                bounded_lengths: case.caller_bounds.map(<[u64]>::to_vec),
+                max_unroll: case.caller_unroll,
+                fuel: None,
+                timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+                proof_mode: Some(ProofMode::Bounded),
+                cold_verify: false,
+                independent_kernel: false,
+                trust: LeanTrustOptions::default(),
+            })
+            .expect_err(&format!(
+                "defaulted looping note with max_unroll=2 MUST fail closed even with {}",
+                case.label
+            ));
+            assert_eq!(
+                err.error.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                "unexpected error code for {}: {}",
+                case.label, err.error
+            );
+            assert!(
+                err.error.message.contains("exceeding note max_unroll"),
+                "expected note max_unroll diagnostic for {}, got: {}",
+                case.label, err.error.message
+            );
+        }
+
+        // Also confirm `ValidatedBoundedMemScope::new` validates the original note's constant loop
+        // bound (`iterate 5`) against `note.max_unroll = 4` BEFORE `args.max_unroll = Some(8)`.
+        let const_loop_src = r#"
+fn r42_const_loop(buf.u8 %input, buf %out) -> i64 {
+  %s = iterate 5 (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %acc, %b
+    yield %nxt
+  }
+  buf.store %out, 0, %s
+  ret %s
+}
+"#;
+        let const_elf =
+            crate::pcc_elf::build_synthetic_elf64_obj_for_test("r42_const_loop", &fn_bytes);
+        let const_ssa_path = tmp_dir.join("r42_const_loop.nssa");
+        fs::write(&const_ssa_path, const_loop_src).unwrap();
+        let bad_const_note = NoblePccMemProofNote {
+            schema: PCC_MEM_PROOF_SCHEMA.to_string(),
+            fn_name: "r42_const_loop".to_string(),
+            text_bytes_hex: noble_ssa::pcc_ssa::bytes_to_hex(&fn_bytes),
+            text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            ssa_source: const_loop_src.to_string(),
+            ssa_blake3: hash_pcc_ssa_source(const_loop_src),
+            bounded_lengths: vec![0, 1],
+            max_unroll: 4,
+            fuel: 64,
+            writable_buf_params: vec!["%out".to_string()],
+            lean_version: "Lean 4.35.0".to_string(),
+            verified_axioms: Vec::new(),
+            proof_cache_key: "0".repeat(64),
+            assurance_tier: PCC_MEM_ASSURANCE_TIER.to_string(),
+            frame_condition_proved: true,
+            btv_proved: true,
+            proof_scope: None,
+            unbounded_loop_spec: None,
+            requires_avx2_popcnt: None,
+            requires_avx512bw: None,
+        };
+        let bad_const_elf = embed_mem_pcc_note_in_elf(&const_elf, &bad_const_note).unwrap();
+        let bad_const_elf_path = tmp_dir.join("r42_const_note_bad.o");
+        fs::write(&bad_const_elf_path, &bad_const_elf).unwrap();
+        let err_const = run_verify_mem_pcc(&VerifyMemPccArgs {
+            elf_path: bad_const_elf_path,
+            fn_name: "r42_const_loop".to_string(),
+            expected_ssa_path: const_ssa_path,
+            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+            lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            bounded_lengths: None,
+            max_unroll: Some(8),
+            fuel: None,
+            timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+            proof_mode: Some(ProofMode::Bounded),
+            cold_verify: false,
+            independent_kernel: false,
+            trust: LeanTrustOptions::default(),
+        })
+        .expect_err("constant loop bound 5 > note.max_unroll=4 MUST fail even with caller max_unroll=8");
+        assert_eq!(err_const.error.code, "E_PCC_UNBOUNDED_LOOP_PARAM");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r42_p2_2_stack_scanner_rejects_has66_imul_matching_lean_decoder() {
+        let forbidden_cases: &[(&str, &[u8])] = &[
+            // `0x69` (`IMUL r, r/m, imm32`) rejects `has66` (`X86_64MemSem.lean:1547-1558`).
+            (
+                "0x66-prefixed 0x69 IMUL reg",
+                &[0x66, 0x69, 0xC0, 0x01, 0x00, 0x00, 0x00, 0xC3],
+            ),
+            (
+                "0x66 + REX.W 0x69 IMUL reg",
+                &[0x66, 0x48, 0x69, 0xC0, 0x01, 0x00, 0x00, 0x00, 0xC3],
+            ),
+            (
+                "0x66-prefixed 0x69 IMUL mem",
+                &[0x66, 0x69, 0x07, 0x01, 0x00, 0x00, 0x00, 0xC3],
+            ),
+            // `0x6B` (`IMUL r, r/m, imm8`) rejects `has66` (`X86_64MemSem.lean:1539-1546`).
+            ("0x66-prefixed 0x6B IMUL reg", &[0x66, 0x6B, 0xC0, 0x03, 0xC3]),
+            (
+                "0x66 + REX.W 0x6B IMUL reg",
+                &[0x66, 0x48, 0x6B, 0xC0, 0x03, 0xC3],
+            ),
+            ("0x66-prefixed 0x6B IMUL mem", &[0x66, 0x6B, 0x07, 0x03, 0xC3]),
+            // Remaining scalar prefix rules reconciled with `X86_64MemSem.lean::decodeOne/decodeOp0F`:
+            ("0x66-prefixed 0x0F 0xAF IMUL", &[0x66, 0x0F, 0xAF, 0xC0, 0xC3]),
+            (
+                "0x66 without REX.W on 0x0F 0xB6 MOVZX",
+                &[0x66, 0x0F, 0xB6, 0xC0, 0xC3],
+            ),
+            (
+                "0x66 without REX.W on 0x0F 0x44 CMOVE",
+                &[0x66, 0x0F, 0x44, 0xC0, 0xC3],
+            ),
+            (
+                "0x66-prefixed 0x0F 0x84 JE rel32",
+                &[0x66, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00, 0xC3],
+            ),
+            ("0x66-prefixed 0xEB JMP rel8", &[0x66, 0xEB, 0x00, 0xC3]),
+            ("0x66-prefixed 0x74 JE rel8", &[0x66, 0x74, 0x00, 0xC3]),
+            (
+                "0x66-prefixed 0xE9 JMP rel32",
+                &[0x66, 0xE9, 0x00, 0x00, 0x00, 0x00, 0xC3],
+            ),
+            (
+                "0x66-prefixed 0x05 ADD rAX, imm32",
+                &[0x66, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3],
+            ),
+            (
+                "0x66-prefixed 0xA9 TEST rAX, imm32",
+                &[0x66, 0xA9, 0x01, 0x00, 0x00, 0x00, 0xC3],
+            ),
+            ("0x66-prefixed 0x01 ADD r/m, r", &[0x66, 0x01, 0xC0, 0xC3]),
+            ("0x66-prefixed 0x03 ADD r, r/m", &[0x66, 0x03, 0xC0, 0xC3]),
+            ("0x66-prefixed 0x85 TEST r/m, r", &[0x66, 0x85, 0xC0, 0xC3]),
+            (
+                "0x66 without REX.W on reg-reg 0x89 MOV",
+                &[0x66, 0x89, 0xC0, 0xC3],
+            ),
+            (
+                "0x66 without REX.W on reg-reg 0x8B MOV",
+                &[0x66, 0x8B, 0xC0, 0xC3],
+            ),
+        ];
+        for (label, bytes) in forbidden_cases {
+            let err_scalar = derive_scalar_stack_bound_bytes(bytes)
+                .expect_err(&format!("scalar scanner MUST reject {label}"));
+            assert_eq!(
+                err_scalar.code, "E_PCC_MEM_UNSUPPORTED_OPCODE",
+                "wrong scalar error code for {label}: {err_scalar}"
+            );
+            let err_vec = derive_vector_stack_bound_bytes(bytes)
+                .expect_err(&format!("vector scanner MUST reject {label}"));
+            assert_eq!(
+                err_vec.code, "E_PCC_MEM_UNSUPPORTED_OPCODE",
+                "wrong vector error code for {label}: {err_vec}"
+            );
+        }
+
+        // Positive controls: valid non-`0x66` IMUL (`0x69`/`0x6B`/`0x0F 0xAF`), 16-bit memory
+        // `0x66 0x89`/`0x66 0x8B`, and `0x66 + REX.W` reg-reg `0x89`/`0x0F 0xB6` succeed.
+        let valid_cases: &[u8] = &[
+            0x69, 0xC0, 0x05, 0x00, 0x00, 0x00, // imul eax, eax, 5
+            0x48, 0x69, 0xC0, 0x05, 0x00, 0x00, 0x00, // imul rax, rax, 5
+            0x6B, 0xC0, 0x03, // imul eax, eax, 3
+            0x48, 0x6B, 0xC0, 0x03, // imul rax, rax, 3
+            0x48, 0x0F, 0xAF, 0xC7, // imul rax, rdi
+            0x66, 0x89, 0x07, // mov word ptr [rdi], ax (store16)
+            0x66, 0x8B, 0x07, // mov ax, word ptr [rdi] (load16)
+            0x66, 0x48, 0x89, 0xC0, // REX.W overrides 0x66 on reg-reg mov
+            0x66, 0x48, 0x0F, 0xB6, 0xC0, // REX.W overrides 0x66 on movzx8
+            0xC3, // ret
+        ];
+        assert_eq!(derive_scalar_stack_bound_bytes(valid_cases).unwrap(), 0);
+        assert_eq!(derive_vector_stack_bound_bytes(valid_cases).unwrap(), 0);
     }
 }
