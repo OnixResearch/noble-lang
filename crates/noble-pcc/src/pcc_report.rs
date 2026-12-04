@@ -33,7 +33,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
-use noble_ssa::nssa_call_ir::hex_to_bytes;
+use noble_ssa::nssa_call_ir::{
+    hex_to_bytes, Blake3Hex, CalleeOrigin, CalleeRecord, CalleeRegistry, ContractRegistry,
+};
+use noble_ssa::nssa_store_world_ir::{StoreWorldCalleeRecord, StoreWorldCalleeStore};
 use noble_ssa::pcc_ssa::{hash_pcc_text_bytes, PccElfError};
 
 use crate::pcc_elf::{
@@ -60,8 +63,9 @@ use crate::pcc_mem::{
 use crate::refinement_store::ProofScope;
 use crate::pcc_store_world::{
     render_store_world_pcc_lean_module, CodeBodySubrange, StoreWorldExtractionMode,
-    StoreWorldProgram, VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA,
-    PCC_STORE_WORLD_STMT_DOMAIN, PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+    StoreWorldProgram, VerifiedStoreWorldCalleeInfo, VerifyStoreWorldPccReceipt,
+    PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN,
+    PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
 };
 
 /// Strict 8 MiB `nanoda_bin` stack limit enforced across ALL schemas under
@@ -301,6 +305,302 @@ pub struct CoverageReportArgs {
     /// targeting static PVH unikernels can enforce `RequireStaticPvhVaddr` via
     /// `--require-extraction-policy static-pvh`).
     pub extraction_policy: StoreWorldCoveragePolicy,
+    /// Optional scalar linked callee store path (`--callee-store <PATH>`).
+    /// MUST be paired with `expected_callee_store_blake3` (`E_PCC_REPORT_UNPINNED_STORE` otherwise).
+    pub callee_store: Option<PathBuf>,
+    /// Explicit 64-hex BLAKE3 pin of the scalar linked callee store index JSON
+    /// (`--expected-callee-store-blake3 <64-HEX>`).
+    pub expected_callee_store_blake3: Option<String>,
+    /// Optional StoreWorld callee store path (`--store-world-callee-store <PATH>`).
+    /// MUST be paired with `expected_store_world_callee_store_blake3`
+    /// (`E_PCC_REPORT_UNPINNED_STORE` otherwise).
+    pub store_world_callee_store: Option<PathBuf>,
+    /// Explicit 64-hex BLAKE3 pin of the StoreWorld callee store index JSON
+    /// (`--expected-store-world-callee-store-blake3 <64-HEX>`).
+    pub expected_store_world_callee_store_blake3: Option<String>,
+}
+
+/// Hash-pinned scalar `CalleeRegistry` whose on-disk store index JSON was verified against an
+/// explicit external 64-hex BLAKE3 pin (`--expected-callee-store-blake3`).
+///
+/// Private fields + verified constructor make unpinned scalar callee stores unrepresentable at
+/// compile time (`R30 P1-F`).
+#[derive(Clone, Debug)]
+pub struct PinnedCalleeStore {
+    registry: CalleeRegistry,
+    store_blake3: String,
+}
+
+impl PinnedCalleeStore {
+    /// Load a scalar `CalleeRegistry` store from disk and authenticate its raw on-disk index JSON
+    /// against `expected_blake3` (single-read, zero TOCTOU), verifying recursive dependencies and
+    /// every record's cryptographic integrity fail-closed.
+    pub fn load_pinned(store_path: &Path, expected_blake3: &str) -> Result<Self, PccElfError> {
+        let expected_hex = Blake3Hex::parse(expected_blake3).map_err(|_| {
+            PccElfError::new(
+                "E_PCC_REPORT_UNPINNED_STORE",
+                format!(
+                    "invalid --expected-callee-store-blake3 `{expected_blake3}` (expected 64-hex BLAKE3 digest)"
+                ),
+            )
+        })?;
+        validate_non_placeholder_digest(expected_hex.as_str(), "expected_callee_store_blake3")
+            .map_err(|e| PccElfError::new("E_PCC_REPORT_UNPINNED_STORE", e.message))?;
+
+        let (registry, actual_opt) =
+            CalleeRegistry::with_builtin_and_store_with_blake3(Some(store_path)).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_REPORT_STORE_LOAD",
+                    format!(
+                        "failed loading pinned scalar callee store {}: {} ({})",
+                        store_path.display(),
+                        e.code,
+                        e.message
+                    ),
+                )
+            })?;
+        let Some(actual_blake3) = actual_opt else {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_STORE_LOAD",
+                format!(
+                    "scalar callee store {} produced no index digest",
+                    store_path.display()
+                ),
+            ));
+        };
+        if actual_blake3 != expected_hex.as_str() {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_STORE_PIN_MISMATCH",
+                format!(
+                    "scalar callee store {} index BLAKE3 `{actual_blake3}` disagrees with --expected-callee-store-blake3 `{}`",
+                    store_path.display(),
+                    expected_hex.as_str()
+                ),
+            ));
+        }
+        registry.verify_recursive_dependencies().map_err(|e| {
+            PccElfError::new(
+                "E_PCC_REPORT_STORE_LOAD",
+                format!(
+                    "pinned scalar callee store {} failed recursive dependency check: {} ({})",
+                    store_path.display(),
+                    e.code,
+                    e.message
+                ),
+            )
+        })?;
+        for rec in registry.all() {
+            CalleeRegistry::verify_record_integrity(rec).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_REPORT_STORE_LOAD",
+                    format!(
+                        "pinned scalar callee store {} record `{}` failed integrity check: {} ({})",
+                        store_path.display(),
+                        rec.canonical_name,
+                        e.code,
+                        e.message
+                    ),
+                )
+            })?;
+        }
+        Ok(Self {
+            registry,
+            store_blake3: actual_blake3,
+        })
+    }
+
+    pub fn store_blake3(&self) -> &str {
+        &self.store_blake3
+    }
+
+    pub fn registry(&self) -> &CalleeRegistry {
+        &self.registry
+    }
+}
+
+/// Hash-pinned `StoreWorldCalleeStore` whose on-disk store index JSON was verified against an
+/// explicit external 64-hex BLAKE3 pin (`--expected-store-world-callee-store-blake3`).
+///
+/// Private fields + verified constructor make unpinned StoreWorld callee stores unrepresentable at
+/// compile time (`R30 P1-F`).
+#[derive(Clone, Debug)]
+pub struct PinnedStoreWorldCalleeStore {
+    store: StoreWorldCalleeStore,
+    store_blake3: String,
+}
+
+impl PinnedStoreWorldCalleeStore {
+    /// Load a `StoreWorldCalleeStore` from disk and authenticate its raw on-disk index JSON
+    /// against `expected_blake3` (single-read, zero TOCTOU), verifying recursive dependencies and
+    /// every record's cryptographic integrity fail-closed.
+    pub fn load_pinned(store_path: &Path, expected_blake3: &str) -> Result<Self, PccElfError> {
+        let expected_hex = Blake3Hex::parse(expected_blake3).map_err(|_| {
+            PccElfError::new(
+                "E_PCC_REPORT_UNPINNED_STORE",
+                format!(
+                    "invalid --expected-store-world-callee-store-blake3 `{expected_blake3}` (expected 64-hex BLAKE3 digest)"
+                ),
+            )
+        })?;
+        validate_non_placeholder_digest(
+            expected_hex.as_str(),
+            "expected_store_world_callee_store_blake3",
+        )
+        .map_err(|e| PccElfError::new("E_PCC_REPORT_UNPINNED_STORE", e.message))?;
+
+        let (store, actual_blake3) = StoreWorldCalleeStore::load_from_path_with_blake3(store_path)
+            .map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_REPORT_STORE_LOAD",
+                    format!(
+                        "failed loading pinned StoreWorld callee store {}: {} ({})",
+                        store_path.display(),
+                        e.code,
+                        e.message
+                    ),
+                )
+            })?;
+        if actual_blake3 != expected_hex.as_str() {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_STORE_PIN_MISMATCH",
+                format!(
+                    "StoreWorld callee store {} index BLAKE3 `{actual_blake3}` disagrees with --expected-store-world-callee-store-blake3 `{}`",
+                    store_path.display(),
+                    expected_hex.as_str()
+                ),
+            ));
+        }
+        for rec in store.all() {
+            StoreWorldCalleeStore::verify_record_integrity(rec).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_REPORT_STORE_LOAD",
+                    format!(
+                        "pinned StoreWorld callee store {} record `{}` failed integrity check: {} ({})",
+                        store_path.display(),
+                        rec.canonical_name,
+                        e.code,
+                        e.message
+                    ),
+                )
+            })?;
+        }
+        Ok(Self {
+            store,
+            store_blake3: actual_blake3,
+        })
+    }
+
+    pub fn store_blake3(&self) -> &str {
+        &self.store_blake3
+    }
+
+    pub fn store(&self) -> &StoreWorldCalleeStore {
+        &self.store
+    }
+}
+
+/// Compile-time-enforced authoritative layout anchor for composite linked and `StoreWorld`
+/// receipts (`R30 P1-F`).
+///
+/// Guarantees that NO offline JSON receipt can EVER widen either child `body_subranges` OR outer
+/// `caller_len` into internal alignment padding:
+/// - Atomic leaf callees are anchored to compiled-in `CalleeRegistry::with_builtin_proved_kernels()`,
+/// - Non-builtin children and outer composite functions MUST be anchored by a hash-pinned
+///   `PinnedCalleeStore` / `PinnedStoreWorldCalleeStore` (or, for built-in composite
+///   `StoreWorldProgram`, consumer-recomputed Lean `stmt_blake3`).
+#[derive(Clone, Debug)]
+pub struct PinnedLayoutAuthority {
+    builtin_registry: CalleeRegistry,
+    callee_store: Option<PinnedCalleeStore>,
+    store_world_callee_store: Option<PinnedStoreWorldCalleeStore>,
+}
+
+impl PinnedLayoutAuthority {
+    /// Construct an authority containing ONLY compiled-in atomic leaves (zero external stores).
+    ///
+    /// Leaf receipts, 0-callee receipts, and built-in `StoreWorldProgram` receipts pass cleanly;
+    /// any non-builtin composite function fails closed with `E_PCC_REPORT_UNPINNED_CHILD_LAYOUT`
+    /// or `E_PCC_REPORT_UNPINNED_OUTER_LAYOUT`.
+    pub fn builtins_only() -> Self {
+        Self {
+            builtin_registry: CalleeRegistry::with_builtin_proved_kernels(),
+            callee_store: None,
+            store_world_callee_store: None,
+        }
+    }
+
+    /// Construct an authority from already-authenticated hash-pinned stores.
+    pub fn new(
+        callee_store: Option<PinnedCalleeStore>,
+        store_world_callee_store: Option<PinnedStoreWorldCalleeStore>,
+    ) -> Self {
+        Self {
+            builtin_registry: CalleeRegistry::with_builtin_proved_kernels(),
+            callee_store,
+            store_world_callee_store,
+        }
+    }
+
+    /// Load and authenticate optional CLI-supplied callee stores, failing closed with
+    /// `E_PCC_REPORT_UNPINNED_STORE` whenever a store path is provided without its expected
+    /// BLAKE3 pin or vice versa.
+    pub fn from_cli_pins(
+        callee_store: Option<&Path>,
+        expected_callee_store_blake3: Option<&str>,
+        store_world_callee_store: Option<&Path>,
+        expected_store_world_callee_store_blake3: Option<&str>,
+    ) -> Result<Self, PccElfError> {
+        let pinned_scalar = match (callee_store, expected_callee_store_blake3) {
+            (Some(path), Some(pin)) => Some(PinnedCalleeStore::load_pinned(path, pin)?),
+            (None, None) => None,
+            (Some(path), None) => {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_UNPINNED_STORE",
+                    format!(
+                        "--callee-store {} requires --expected-callee-store-blake3 <64-HEX>",
+                        path.display()
+                    ),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_UNPINNED_STORE",
+                    "--expected-callee-store-blake3 requires --callee-store <PATH>",
+                ));
+            }
+        };
+        let pinned_sw = match (
+            store_world_callee_store,
+            expected_store_world_callee_store_blake3,
+        ) {
+            (Some(path), Some(pin)) => Some(PinnedStoreWorldCalleeStore::load_pinned(path, pin)?),
+            (None, None) => None,
+            (Some(path), None) => {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_UNPINNED_STORE",
+                    format!(
+                        "--store-world-callee-store {} requires --expected-store-world-callee-store-blake3 <64-HEX>",
+                        path.display()
+                    ),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_UNPINNED_STORE",
+                    "--expected-store-world-callee-store-blake3 requires --store-world-callee-store <PATH>",
+                ));
+            }
+        };
+        Ok(Self::new(pinned_scalar, pinned_sw))
+    }
+
+    pub fn callee_store(&self) -> Option<&PinnedCalleeStore> {
+        self.callee_store.as_ref()
+    }
+
+    pub fn store_world_callee_store(&self) -> Option<&PinnedStoreWorldCalleeStore> {
+        self.store_world_callee_store.as_ref()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1196,8 +1496,9 @@ impl StoreWorldCoveragePolicy {
 }
 
 /// Validate full bidirectional consistency between `receipt.call_sites` and `receipt.callees`
-/// on `VerifyLinkedPccReceipt` (R25 P1-1, mirroring `linkset.rs`):
-/// - Rejects contradictory empty/non-empty pairs (`callees.is_empty() != call_sites.is_empty()`),
+/// on `VerifyLinkedPccReceipt` (R25 P1-1 + R30 P2-B, mirroring `linkset.rs`):
+/// - Rejects contradictory empty/non-empty pairs (`callees.is_empty() != call_sites.is_empty()`)
+///   with `E_PCC_REPORT_CALL_SITE_MISMATCH`,
 /// - Validates every embedded callee has a non-empty name and non-placeholder digests,
 /// - Requires exact sequential `site_{idx}` ordinals, in-bounds `callee_index`, and exact
 ///   callee `fn_name` / `raw_text_blake3` / `ssa_blake3` / `contract_blake3` equality,
@@ -1209,7 +1510,7 @@ fn validate_linked_receipt_call_sites(
 ) -> Result<(), PccElfError> {
     if callees.is_empty() && !call_sites.is_empty() {
         return Err(PccElfError::new(
-            "E_PCC_UNVERIFIED_RECEIPT",
+            "E_PCC_REPORT_CALL_SITE_MISMATCH",
             format!(
                 "linked PCC receipt `{fn_name}` declares 0 callees but carries {} call_sites",
                 call_sites.len()
@@ -1218,7 +1519,7 @@ fn validate_linked_receipt_call_sites(
     }
     if !callees.is_empty() && call_sites.is_empty() {
         return Err(PccElfError::new(
-            "E_PCC_UNVERIFIED_RECEIPT",
+            "E_PCC_REPORT_CALL_SITE_MISMATCH",
             format!(
                 "linked PCC receipt `{fn_name}` declares {} callee(s) but carries empty call_sites",
                 callees.len()
@@ -1295,7 +1596,7 @@ fn validate_linked_receipt_call_sites(
         let expected_site_id = format!("site_{idx}");
         if site_id != &expected_site_id {
             return Err(PccElfError::new(
-                "E_PCC_UNVERIFIED_RECEIPT",
+                "E_PCC_REPORT_CALL_SITE_MISMATCH",
                 format!(
                     "linked PCC receipt `{fn_name}` call_sites[{idx}] has site_id `{site_id}` (expected exact sequential ordinal `{expected_site_id}`)"
                 ),
@@ -1303,13 +1604,13 @@ fn validate_linked_receipt_call_sites(
         }
         if callee_fn.trim().is_empty() {
             return Err(PccElfError::new(
-                "E_PCC_UNVERIFIED_RECEIPT",
+                "E_PCC_REPORT_CALL_SITE_MISMATCH",
                 format!("linked PCC receipt `{fn_name}` call site `{site_id}` has empty callee_fn"),
             ));
         }
         let Some(callee) = callees.get(*callee_index) else {
             return Err(PccElfError::new(
-                "E_PCC_UNVERIFIED_RECEIPT",
+                "E_PCC_REPORT_CALL_SITE_MISMATCH",
                 format!(
                     "linked PCC receipt `{fn_name}` call site `{site_id}` references out-of-bounds callee_index {callee_index} (callees.len() = {})",
                     callees.len()
@@ -1322,7 +1623,7 @@ fn validate_linked_receipt_call_sites(
             || callee_contract_blake3 != &callee.contract_blake3
         {
             return Err(PccElfError::new(
-                "E_PCC_UNVERIFIED_RECEIPT",
+                "E_PCC_REPORT_CALL_SITE_MISMATCH",
                 format!(
                     "linked PCC receipt `{fn_name}` call site `{site_id}` disagrees with callees[{callee_index}] (`{}`)",
                     callee.name
@@ -1335,10 +1636,622 @@ fn validate_linked_receipt_call_sites(
     for (idx, callee) in callees.iter().enumerate() {
         if !referenced_callees.contains(&idx) {
             return Err(PccElfError::new(
-                "E_PCC_UNVERIFIED_RECEIPT",
+                "E_PCC_REPORT_CALL_SITE_MISMATCH",
                 format!(
                     "linked PCC receipt `{fn_name}` callees[{idx}] (`{}`) is not referenced by any call_sites entry",
                     callee.name
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate full bidirectional consistency between `receipt.call_sites` and `receipt.callees`
+/// on `VerifyStoreWorldPccReceipt` (`R30 P2-B`, mirroring `validate_linked_receipt_call_sites`):
+/// - Rejects contradictory empty/non-empty pairs (`callees.is_empty() != call_sites.is_empty()`)
+///   with `E_PCC_REPORT_CALL_SITE_MISMATCH`,
+/// - Validates every embedded StoreWorld callee has a non-empty name and non-placeholder digests,
+/// - Requires exact sequential `site_{idx}` ordinals, in-bounds `callee_index`, exact
+///   `callee_fn` / `raw_text_blake3` / `ssa_blake3` equality, and `callee_contract_blake3.is_none()`,
+/// - Requires every entry in `callees` to be referenced by at least one verified call site.
+fn validate_store_world_receipt_call_sites(
+    fn_name: &str,
+    call_sites: &[VerifiedCallSiteInfo],
+    callees: &[VerifiedStoreWorldCalleeInfo],
+) -> Result<(), PccElfError> {
+    if callees.is_empty() && !call_sites.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_CALL_SITE_MISMATCH",
+            format!(
+                "StoreWorld PCC receipt `{fn_name}` declares 0 callees but carries {} call_sites",
+                call_sites.len()
+            ),
+        ));
+    }
+    if !callees.is_empty() && call_sites.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_CALL_SITE_MISMATCH",
+            format!(
+                "StoreWorld PCC receipt `{fn_name}` declares {} callee(s) but carries empty call_sites",
+                callees.len()
+            ),
+        ));
+    }
+
+    for (idx, callee) in callees.iter().enumerate() {
+        let VerifiedStoreWorldCalleeInfo {
+            callee_idx: _,
+            name,
+            builtin_kind: _,
+            ssa_blake3,
+            raw_text_blake3,
+            text_blake3,
+            target_offset: _,
+            byte_len: _,
+            arity: _,
+            static_stack_bytes: _,
+            isa_required: _,
+            body_subranges: _,
+        } = callee;
+        if name.trim().is_empty() {
+            return Err(PccElfError::new(
+                "E_PCC_UNVERIFIED_RECEIPT",
+                format!("StoreWorld PCC receipt `{fn_name}` callees[{idx}] has empty name"),
+            ));
+        }
+        validate_non_placeholder_digest(ssa_blake3, "callee.ssa_blake3")?;
+        validate_non_placeholder_digest(raw_text_blake3, "callee.raw_text_blake3")?;
+        validate_non_placeholder_digest(text_blake3, "callee.text_blake3")?;
+    }
+
+    let mut referenced_callees: BTreeSet<usize> = BTreeSet::new();
+    for (idx, site) in call_sites.iter().enumerate() {
+        let VerifiedCallSiteInfo {
+            site_id,
+            callee_index,
+            callee_fn,
+            callee_code_blake3,
+            callee_ssa_blake3,
+            callee_contract_blake3,
+        } = site;
+
+        let expected_site_id = format!("site_{idx}");
+        if site_id != &expected_site_id {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_CALL_SITE_MISMATCH",
+                format!(
+                    "StoreWorld PCC receipt `{fn_name}` call_sites[{idx}] has site_id `{site_id}` (expected exact sequential ordinal `{expected_site_id}`)"
+                ),
+            ));
+        }
+        if callee_fn.trim().is_empty() {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_CALL_SITE_MISMATCH",
+                format!(
+                    "StoreWorld PCC receipt `{fn_name}` call site `{site_id}` has empty callee_fn"
+                ),
+            ));
+        }
+        let Some(callee) = callees.get(*callee_index) else {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_CALL_SITE_MISMATCH",
+                format!(
+                    "StoreWorld PCC receipt `{fn_name}` call site `{site_id}` references out-of-bounds callee_index {callee_index} (callees.len() = {})",
+                    callees.len()
+                ),
+            ));
+        };
+        if callee_fn != &callee.name
+            || callee_code_blake3 != &callee.raw_text_blake3
+            || callee_ssa_blake3 != &callee.ssa_blake3
+            || callee_contract_blake3.is_some()
+        {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_CALL_SITE_MISMATCH",
+                format!(
+                    "StoreWorld PCC receipt `{fn_name}` call site `{site_id}` disagrees with callees[{callee_index}] (`{}`)",
+                    callee.name
+                ),
+            ));
+        }
+        referenced_callees.insert(*callee_index);
+    }
+
+    for (idx, callee) in callees.iter().enumerate() {
+        if !referenced_callees.contains(&idx) {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_CALL_SITE_MISMATCH",
+                format!(
+                    "StoreWorld PCC receipt `{fn_name}` callees[{idx}] (`{}`) is not referenced by any call_sites entry",
+                    callee.name
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Check whether a `CalleeRecord` matches a receipt's contract binding when `contract_blake3` is
+/// present.
+fn callee_record_matches_optional_contract(
+    rec: &CalleeRecord,
+    contract_blake3: Option<&str>,
+) -> bool {
+    let Some(cb) = contract_blake3 else {
+        return true;
+    };
+    let contracts = ContractRegistry::builtin_contracts();
+    let Ok(contract) = contracts.resolve_by_hash(cb) else {
+        return false;
+    };
+    ContractRegistry::admits_impl(contract, &rec.canonical_name)
+}
+
+/// Enforce authoritative pinned layout anchoring for EVERY composite `VerifyLinkedPccReceipt`
+/// (`!receipt.callees.is_empty()`, `R30 P1-F`):
+/// 1. Every child's `body_subranges` MUST match either a compiled-in atomic leaf in
+///    `CalleeRegistry::with_builtin_proved_kernels()` or an authenticated `CertifiedCaller`
+///    record in `authority.callee_store` (`E_PCC_REPORT_UNPINNED_CHILD_LAYOUT` /
+///    `E_PCC_REPORT_CHILD_LAYOUT_MISMATCH`).
+/// 2. The outer function's own `caller_len` and full computed `verified_code_ranges` (translated
+///    relative to `vaddr_start`) MUST match an authenticated `CertifiedCaller` record in
+///    `authority.callee_store` (`E_PCC_REPORT_UNPINNED_OUTER_LAYOUT` /
+///    `E_PCC_REPORT_LAYOUT_MISMATCH`).
+fn verify_linked_composite_layout_authority(
+    receipt: &VerifyLinkedPccReceipt,
+    expected_bytes: &[u8],
+    vaddr_start: u64,
+    verified_code_ranges: &[VaddrRange],
+    authority: &PinnedLayoutAuthority,
+) -> Result<(), PccElfError> {
+    if receipt.callees.is_empty() {
+        return Ok(());
+    }
+
+    // 1. Child `body_subranges` authority.
+    for (idx, callee) in receipt.callees.iter().enumerate() {
+        let VerifiedLinkedCalleeInfo {
+            callee_idx: _,
+            name,
+            depth: _,
+            ssa_blake3,
+            raw_text_blake3,
+            text_blake3,
+            target_offset: _,
+            byte_len,
+            arity,
+            static_stack_bytes,
+            contract_blake3,
+            selected_impl_ssa_blake3: _,
+            selected_impl_text_blake3: _,
+            isa_required: _,
+            contract_max_stack_bytes: _,
+            body_subranges,
+        } = callee;
+
+        let builtin_match = authority.builtin_registry.all().iter().find(|rec| {
+            rec.builtin_kind().is_some()
+                && rec.canonical_name == *name
+                && rec.ssa_blake3 == *ssa_blake3
+                && rec.raw_text_blake3 == *raw_text_blake3
+                && rec.text_blake3 == *text_blake3
+                && rec.text_bytes.len() == *byte_len
+                && rec.arity == *arity
+                && rec.static_stack_bytes == *static_stack_bytes
+                && callee_record_matches_optional_contract(rec, contract_blake3.as_deref())
+        });
+
+        if let Some(rec) = builtin_match {
+            if body_subranges != &rec.body_subranges {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_CHILD_LAYOUT_MISMATCH",
+                    format!(
+                        "linked PCC receipt `{}` built-in leaf callee[{idx}] (`{name}`) body_subranges {:?} disagrees with canonical atomic layout {:?}",
+                        receipt.fn_name, body_subranges, rec.body_subranges
+                    ),
+                ));
+            }
+            continue;
+        }
+
+        let Some(pinned) = &authority.callee_store else {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_UNPINNED_CHILD_LAYOUT",
+                format!(
+                    "linked PCC receipt `{}` non-builtin callee[{idx}] (`{name}`) requires a hash-pinned --callee-store + --expected-callee-store-blake3 to anchor body_subranges",
+                    receipt.fn_name
+                ),
+            ));
+        };
+
+        let store_match = pinned.registry().all().iter().find(|rec| {
+            rec.builtin_kind().is_none()
+                && rec.canonical_name == *name
+                && rec.ssa_blake3 == *ssa_blake3
+                && rec.raw_text_blake3 == *raw_text_blake3
+                && rec.text_blake3 == *text_blake3
+                && rec.text_bytes.len() == *byte_len
+                && rec.arity == *arity
+                && rec.static_stack_bytes == *static_stack_bytes
+                && callee_record_matches_optional_contract(rec, contract_blake3.as_deref())
+        });
+
+        let Some(rec) = store_match else {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_UNPINNED_CHILD_LAYOUT",
+                format!(
+                    "linked PCC receipt `{}` callee[{idx}] (`{name}`, ssa=`{ssa_blake3}`, raw=`{raw_text_blake3}`) not found in pinned scalar callee store `{}`",
+                    receipt.fn_name,
+                    pinned.store_blake3()
+                ),
+            ));
+        };
+
+        if body_subranges != &rec.body_subranges {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_CHILD_LAYOUT_MISMATCH",
+                format!(
+                    "linked PCC receipt `{}` callee[{idx}] (`{name}`) body_subranges {:?} disagrees with pinned store record {:?}",
+                    receipt.fn_name, body_subranges, rec.body_subranges
+                ),
+            ));
+        }
+    }
+
+    // 2. Outer `caller_len` + full layout authority.
+    let mut computed_relative_subranges = Vec::with_capacity(verified_code_ranges.len());
+    for r in verified_code_ranges {
+        let start_offset = r.vaddr_start.checked_sub(vaddr_start).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_VERIFIED_RANGE",
+                format!(
+                    "linked PCC receipt `{}` verified_code_range start 0x{:x} < vaddr_start 0x{vaddr_start:x}",
+                    receipt.fn_name, r.vaddr_start
+                ),
+            )
+        })?;
+        let end_offset = r.vaddr_end.checked_sub(vaddr_start).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_VERIFIED_RANGE",
+                format!(
+                    "linked PCC receipt `{}` verified_code_range end 0x{:x} < vaddr_start 0x{vaddr_start:x}",
+                    receipt.fn_name, r.vaddr_end
+                ),
+            )
+        })?;
+        computed_relative_subranges.push(CodeBodySubrange {
+            start_offset,
+            end_offset,
+        });
+    }
+
+    let Some(pinned) = &authority.callee_store else {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_UNPINNED_OUTER_LAYOUT",
+            format!(
+                "composite linked PCC receipt `{}` requires a hash-pinned --callee-store + --expected-callee-store-blake3 to anchor outer caller_len and layout",
+                receipt.fn_name
+            ),
+        ));
+    };
+
+    let outer_matches: Vec<&CalleeRecord> = pinned
+        .registry()
+        .all()
+        .iter()
+        .filter(|rec| {
+            rec.builtin_kind().is_none()
+                && rec.canonical_name == receipt.fn_name
+                && rec.ssa_blake3 == receipt.ssa_blake3
+                && rec.raw_text_blake3 == receipt.raw_linked_text_blake3
+                && rec.text_blake3 == receipt.linked_text_blake3
+                && rec.text_bytes.len() == expected_bytes.len()
+                && rec.static_stack_bytes == receipt.static_stack_bound_bytes
+        })
+        .collect();
+
+    if outer_matches.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_UNPINNED_OUTER_LAYOUT",
+            format!(
+                "composite linked PCC receipt `{}` (ssa=`{}`, raw=`{}`) not found in pinned scalar callee store `{}`",
+                receipt.fn_name,
+                receipt.ssa_blake3,
+                receipt.raw_linked_text_blake3,
+                pinned.store_blake3()
+            ),
+        ));
+    }
+
+    for rec in outer_matches {
+        if rec.body_subranges != computed_relative_subranges {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_LAYOUT_MISMATCH",
+                format!(
+                    "composite linked PCC receipt `{}` computed relative layout {:?} (caller_len={}) disagrees with pinned store record {:?}",
+                    receipt.fn_name, computed_relative_subranges, receipt.caller_len, rec.body_subranges
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Enforce authoritative pinned layout anchoring for EVERY composite `VerifyStoreWorldPccReceipt`
+/// (`!receipt.callees.is_empty()`, `R30 P1-F`):
+/// 1. Every child's `body_subranges` MUST match either a compiled-in atomic leaf in
+///    `CalleeRegistry::with_builtin_proved_kernels()` or an authenticated `StoreWorldCalleeRecord`
+///    in `authority.store_world_callee_store` (`E_PCC_REPORT_UNPINNED_CHILD_LAYOUT` /
+///    `E_PCC_REPORT_CHILD_LAYOUT_MISMATCH`).
+/// 2. The outer function's own `caller_len` and full computed `verified_code_ranges` MUST be
+///    anchored by either: (a) for canonical built-in `StoreWorldProgram` (`kv_wire_tx`), ALWAYS
+///    recomputing the consumer-owned Lean `stmt_blake3` from `&expected_bytes[..receipt.caller_len]`
+///    and `&receipt.callees`, OR (b) for non-builtin StoreWorld functions (`ssa:...`), matching an
+///    authenticated `StoreWorldCalleeRecord` in `authority.store_world_callee_store` with exact
+///    `body_subranges == computed_relative_subranges` (`E_PCC_REPORT_UNPINNED_OUTER_LAYOUT` /
+///    `E_PCC_REPORT_LAYOUT_MISMATCH`).
+fn verify_store_world_composite_layout_authority(
+    receipt: &VerifyStoreWorldPccReceipt,
+    expected_bytes: &[u8],
+    vaddr_start: u64,
+    verified_code_ranges: &[VaddrRange],
+    authority: &PinnedLayoutAuthority,
+) -> Result<(), PccElfError> {
+    if receipt.callees.is_empty() {
+        return Ok(());
+    }
+
+    // 1. Child `body_subranges` authority.
+    for (idx, callee) in receipt.callees.iter().enumerate() {
+        let VerifiedStoreWorldCalleeInfo {
+            callee_idx: _,
+            name,
+            builtin_kind,
+            ssa_blake3,
+            raw_text_blake3,
+            text_blake3,
+            target_offset: _,
+            byte_len,
+            arity,
+            static_stack_bytes,
+            isa_required: _,
+            body_subranges,
+        } = callee;
+
+        let builtin_match = authority.builtin_registry.all().iter().find(|rec| {
+            let CalleeOrigin::Builtin { kind } = rec.origin else {
+                return false;
+            };
+            let kind_ok = builtin_kind.is_none_or(|bk| bk == kind);
+            kind_ok
+                && rec.canonical_name == *name
+                && rec.ssa_blake3 == *ssa_blake3
+                && rec.raw_text_blake3 == *raw_text_blake3
+                && rec.text_blake3 == *text_blake3
+                && rec.text_bytes.len() == *byte_len
+                && rec.arity == *arity
+                && rec.static_stack_bytes == *static_stack_bytes
+        });
+
+        if let Some(rec) = builtin_match {
+            if body_subranges != &rec.body_subranges {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_CHILD_LAYOUT_MISMATCH",
+                    format!(
+                        "StoreWorld PCC receipt `{}` built-in leaf callee[{idx}] (`{name}`) body_subranges {:?} disagrees with canonical atomic layout {:?}",
+                        receipt.fn_name, body_subranges, rec.body_subranges
+                    ),
+                ));
+            }
+            continue;
+        }
+
+        if builtin_kind.is_some() {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_UNPINNED_CHILD_LAYOUT",
+                format!(
+                    "StoreWorld PCC receipt `{}` callee[{idx}] (`{name}`) declares builtin_kind {:?} that does not match any compiled-in atomic leaf",
+                    receipt.fn_name, builtin_kind
+                ),
+            ));
+        }
+
+        let Some(pinned) = &authority.store_world_callee_store else {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_UNPINNED_CHILD_LAYOUT",
+                format!(
+                    "StoreWorld PCC receipt `{}` non-builtin callee[{idx}] (`{name}`) requires a hash-pinned --store-world-callee-store + --expected-store-world-callee-store-blake3 to anchor body_subranges",
+                    receipt.fn_name
+                ),
+            ));
+        };
+
+        let store_matches: Vec<&StoreWorldCalleeRecord> = pinned
+            .store()
+            .all()
+            .iter()
+            .filter(|rec| {
+                rec.canonical_name == *name
+                    && rec.ssa_blake3.as_str() == ssa_blake3
+                    && rec.raw_text_blake3.as_str() == raw_text_blake3
+                    && rec.text_blake3.as_str() == text_blake3
+                    && rec.text_bytes.len() == *byte_len
+                    && rec.arity == *arity
+                    && rec.static_stack_bytes == *static_stack_bytes
+                    && rec.semantics_closure_blake3 == receipt.semantics_blake3
+            })
+            .collect();
+
+        if store_matches.is_empty() {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_UNPINNED_CHILD_LAYOUT",
+                format!(
+                    "StoreWorld PCC receipt `{}` callee[{idx}] (`{name}`, ssa=`{ssa_blake3}`, raw=`{raw_text_blake3}`) not found in pinned StoreWorld callee store `{}`",
+                    receipt.fn_name,
+                    pinned.store_blake3()
+                ),
+            ));
+        }
+
+        for rec in store_matches {
+            if body_subranges != &rec.body_subranges {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_CHILD_LAYOUT_MISMATCH",
+                    format!(
+                        "StoreWorld PCC receipt `{}` callee[{idx}] (`{name}`) body_subranges {:?} disagrees with pinned store record {:?}",
+                        receipt.fn_name, body_subranges, rec.body_subranges
+                    ),
+                ));
+            }
+        }
+    }
+
+    // 2. Outer `caller_len` + full layout authority.
+    let mut computed_relative_subranges = Vec::with_capacity(verified_code_ranges.len());
+    for r in verified_code_ranges {
+        let start_offset = r.vaddr_start.checked_sub(vaddr_start).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_VERIFIED_RANGE",
+                format!(
+                    "StoreWorld PCC receipt `{}` verified_code_range start 0x{:x} < vaddr_start 0x{vaddr_start:x}",
+                    receipt.fn_name, r.vaddr_start
+                ),
+            )
+        })?;
+        let end_offset = r.vaddr_end.checked_sub(vaddr_start).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_VERIFIED_RANGE",
+                format!(
+                    "StoreWorld PCC receipt `{}` verified_code_range end 0x{:x} < vaddr_start 0x{vaddr_start:x}",
+                    receipt.fn_name, r.vaddr_end
+                ),
+            )
+        })?;
+        computed_relative_subranges.push(CodeBodySubrange {
+            start_offset,
+            end_offset,
+        });
+    }
+
+    // (a) Built-in StoreWorldProgram: ALWAYS bind exact `caller_len` + `callees` via consumer-owned
+    //     Lean statement digest recomputation (NOT gated on `require_independent_kernel`!).
+    if let Ok(builtin_prog) = StoreWorldProgram::parse_cli(&receipt.program) {
+        if builtin_prog.canonical_name() == receipt.program {
+            if receipt.frame_bytes != builtin_prog.expected_frame_bytes()
+                || receipt.static_stack_bound_bytes
+                    != builtin_prog.expected_static_stack_bound_bytes()
+            {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_LAYOUT_MISMATCH",
+                    format!(
+                        "StoreWorld built-in `{}` receipt frame/stack ({}/{}) disagrees with canonical ({}/{})",
+                        builtin_prog.canonical_name(),
+                        receipt.frame_bytes,
+                        receipt.static_stack_bound_bytes,
+                        builtin_prog.expected_frame_bytes(),
+                        builtin_prog.expected_static_stack_bound_bytes()
+                    ),
+                ));
+            }
+            let expected_names = builtin_prog.expected_callee_names();
+            if receipt.callees.len() != expected_names.len()
+                || receipt
+                    .callees
+                    .iter()
+                    .zip(expected_names.iter())
+                    .any(|(c, &expected_name)| c.name != expected_name)
+            {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_LAYOUT_MISMATCH",
+                    format!(
+                        "StoreWorld built-in `{}` receipt callees disagree with canonical callee list {:?}",
+                        builtin_prog.canonical_name(),
+                        expected_names
+                    ),
+                ));
+            }
+            let lean_src = render_store_world_pcc_lean_module(
+                builtin_prog,
+                &expected_bytes[..receipt.caller_len],
+                expected_bytes,
+                &receipt.callees,
+            )?;
+            let expected_stmt = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_src.as_bytes());
+            if receipt.stmt_blake3 != expected_stmt {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_LAYOUT_MISMATCH",
+                    format!(
+                        "StoreWorld built-in `{}` receipt stmt_blake3 ({}) disagrees with consumer Lean statement recomputed from caller_len={} and callees ({expected_stmt})",
+                        builtin_prog.canonical_name(),
+                        receipt.stmt_blake3,
+                        receipt.caller_len
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+    }
+
+    // (b) Non-builtin composite StoreWorld function: MUST match a record in the hash-pinned
+    //     `StoreWorldCalleeStore` with exact `body_subranges == computed_relative_subranges`.
+    let Some(pinned) = &authority.store_world_callee_store else {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_UNPINNED_OUTER_LAYOUT",
+            format!(
+                "composite StoreWorld PCC receipt `{}` requires a hash-pinned --store-world-callee-store + --expected-store-world-callee-store-blake3 to anchor outer caller_len and layout",
+                receipt.fn_name
+            ),
+        ));
+    };
+    let Some(ref ssa_h) = receipt.ssa_blake3 else {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_UNPINNED_OUTER_LAYOUT",
+            format!(
+                "composite StoreWorld PCC receipt `{}` missing required ssa_blake3 for outer layout anchoring",
+                receipt.fn_name
+            ),
+        ));
+    };
+
+    let outer_matches: Vec<&StoreWorldCalleeRecord> = pinned
+        .store()
+        .all()
+        .iter()
+        .filter(|rec| {
+            rec.canonical_name == receipt.fn_name
+                && rec.ssa_blake3.as_str() == ssa_h
+                && rec.raw_text_blake3.as_str() == receipt.raw_linked_text_blake3
+                && rec.text_blake3.as_str() == receipt.linked_text_blake3
+                && rec.text_bytes.len() == expected_bytes.len()
+                && rec.frame_bytes == receipt.frame_bytes
+                && rec.static_stack_bytes == receipt.static_stack_bound_bytes
+                && rec.semantics_closure_blake3 == receipt.semantics_blake3
+        })
+        .collect();
+
+    if outer_matches.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_UNPINNED_OUTER_LAYOUT",
+            format!(
+                "composite StoreWorld PCC receipt `{}` (ssa=`{ssa_h}`, raw=`{}`) not found in pinned StoreWorld callee store `{}`",
+                receipt.fn_name,
+                receipt.raw_linked_text_blake3,
+                pinned.store_blake3()
+            ),
+        ));
+    }
+
+    for rec in outer_matches {
+        if rec.body_subranges != computed_relative_subranges {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_LAYOUT_MISMATCH",
+                format!(
+                    "composite StoreWorld PCC receipt `{}` computed relative layout {:?} (caller_len={}) disagrees with pinned store record {:?}",
+                    receipt.fn_name, computed_relative_subranges, receipt.caller_len, rec.body_subranges
                 ),
             ));
         }
@@ -1805,13 +2718,34 @@ pub fn extract_verified_record_from_receipt_json_with_options(
 }
 
 /// Parse and authenticate a `noble-pcc` verification receipt JSON under an explicit
-/// consumer-chosen `StoreWorldCoveragePolicy`.
+/// consumer-chosen `StoreWorldCoveragePolicy` (using `PinnedLayoutAuthority::builtins_only()`).
 pub fn extract_verified_record_from_receipt_json_with_policy(
     elf_bytes: &[u8],
     loader_view: &LoaderViewElf,
     raw_json: &str,
     require_independent_kernel: bool,
     sw_policy: StoreWorldCoveragePolicy,
+) -> Result<VerifiedFunctionRecord, PccElfError> {
+    extract_verified_record_from_receipt_json_with_authority(
+        elf_bytes,
+        loader_view,
+        raw_json,
+        require_independent_kernel,
+        sw_policy,
+        &PinnedLayoutAuthority::builtins_only(),
+    )
+}
+
+/// Parse and authenticate a `noble-pcc` verification receipt JSON under an explicit
+/// consumer-chosen `StoreWorldCoveragePolicy` and authoritative `PinnedLayoutAuthority`
+/// (`R30 P1-F`).
+pub fn extract_verified_record_from_receipt_json_with_authority(
+    elf_bytes: &[u8],
+    loader_view: &LoaderViewElf,
+    raw_json: &str,
+    require_independent_kernel: bool,
+    sw_policy: StoreWorldCoveragePolicy,
+    authority: &PinnedLayoutAuthority,
 ) -> Result<VerifiedFunctionRecord, PccElfError> {
     let val: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| {
         PccElfError::new(
@@ -1999,6 +2933,17 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                 receipt.caller_len,
                 &expected_bytes,
                 &callee_spans,
+            )?;
+
+            // R30 P1-F: Anchor BOTH child `body_subranges` AND outer `caller_len`/layout against
+            // compiled-in atomic leaves + hash-pinned `PinnedCalleeStore` (ZERO self-reported
+            // padding credit!).
+            verify_linked_composite_layout_authority(
+                &receipt,
+                &expected_bytes,
+                range.vaddr_start,
+                &verified_code_ranges,
+                authority,
             )?;
 
             let mut callee_set: BTreeSet<String> = BTreeSet::new();
@@ -2360,6 +3305,15 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                 ));
             }
 
+            // R30 P2-B: Validate full bidirectional call-site consistency between
+            // `receipt.call_sites` and `receipt.callees` (rejecting empty/non-empty contradictions
+            // and mismatched/unreferenced callees fail-closed with `E_PCC_REPORT_CALL_SITE_MISMATCH`).
+            validate_store_world_receipt_call_sites(
+                &receipt.fn_name,
+                &receipt.call_sites,
+                &receipt.callees,
+            )?;
+
             // R26 P1-2: Compute exact non-padding verified code ranges for StoreWorld composite
             // images (caller body + each disjoint embedded callee body, excluding internal linker
             // alignment padding).
@@ -2385,6 +3339,17 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
                 receipt.caller_len,
                 &expected_bytes,
                 &sw_callee_spans,
+            )?;
+
+            // R30 P1-F: Anchor BOTH child `body_subranges` AND outer `caller_len`/layout against
+            // compiled-in atomic leaves + consumer-recomputed built-in `stmt_blake3` / hash-pinned
+            // `PinnedStoreWorldCalleeStore` (ZERO self-reported padding credit!).
+            verify_store_world_composite_layout_authority(
+                &receipt,
+                &expected_bytes,
+                receipt.vaddr_start,
+                &verified_code_ranges,
+                authority,
             )?;
 
             let mut callee_set: BTreeSet<String> = BTreeSet::new();
@@ -2981,7 +3946,8 @@ pub fn ingest_receipt_file(
 }
 
 /// Read, authenticate, and bind one `noble-pcc` verification receipt file against `elf_bytes`
-/// under an explicit consumer-chosen `StoreWorldCoveragePolicy`.
+/// under an explicit consumer-chosen `StoreWorldCoveragePolicy` (using
+/// `PinnedLayoutAuthority::builtins_only()`).
 pub fn ingest_receipt_file_with_policy(
     elf_bytes: &[u8],
     loader_view: &LoaderViewElf,
@@ -2989,38 +3955,80 @@ pub fn ingest_receipt_file_with_policy(
     require_independent_kernel: bool,
     sw_policy: StoreWorldCoveragePolicy,
 ) -> Result<VerifiedFunctionRecord, PccElfError> {
+    ingest_receipt_file_with_authority(
+        elf_bytes,
+        loader_view,
+        receipt_path,
+        require_independent_kernel,
+        sw_policy,
+        &PinnedLayoutAuthority::builtins_only(),
+    )
+}
+
+/// Read, authenticate, and bind one `noble-pcc` verification receipt file against `elf_bytes`
+/// under an explicit `StoreWorldCoveragePolicy` and `PinnedLayoutAuthority`.
+pub fn ingest_receipt_file_with_authority(
+    elf_bytes: &[u8],
+    loader_view: &LoaderViewElf,
+    receipt_path: &Path,
+    require_independent_kernel: bool,
+    sw_policy: StoreWorldCoveragePolicy,
+    authority: &PinnedLayoutAuthority,
+) -> Result<VerifiedFunctionRecord, PccElfError> {
     let raw = fs::read_to_string(receipt_path).map_err(|e| {
         PccElfError::new(
             "E_PCC_RECEIPT_IO",
             format!("failed reading receipt {}: {e}", receipt_path.display()),
         )
     })?;
-    extract_verified_record_from_receipt_json_with_policy(
+    extract_verified_record_from_receipt_json_with_authority(
         elf_bytes,
         loader_view,
         &raw,
         require_independent_kernel,
         sw_policy,
+        authority,
     )
 }
 
 /// Build an authoritative loader-view `CoverageReport` directly from ELF64 bytes and receipt
-/// JSON strings under an explicit consumer-chosen `StoreWorldCoveragePolicy`.
+/// JSON strings under an explicit consumer-chosen `StoreWorldCoveragePolicy` (using
+/// `PinnedLayoutAuthority::builtins_only()`).
 pub fn build_coverage_report_with_policy(
     elf_bytes: &[u8],
     receipt_jsons: &[&str],
     require_independent_kernel: bool,
     sw_policy: StoreWorldCoveragePolicy,
 ) -> Result<CoverageReport, PccElfError> {
+    build_coverage_report_with_authority(
+        elf_bytes,
+        receipt_jsons,
+        require_independent_kernel,
+        sw_policy,
+        &PinnedLayoutAuthority::builtins_only(),
+    )
+}
+
+/// Build an authoritative loader-view `CoverageReport` directly from ELF64 bytes and receipt
+/// JSON strings under an explicit `StoreWorldCoveragePolicy` and `PinnedLayoutAuthority`
+/// (`R30 P1-F`).
+pub fn build_coverage_report_with_authority(
+    elf_bytes: &[u8],
+    receipt_jsons: &[&str],
+    require_independent_kernel: bool,
+    sw_policy: StoreWorldCoveragePolicy,
+    authority: &PinnedLayoutAuthority,
+) -> Result<CoverageReport, PccElfError> {
     let loader_view = parse_elf64_loader_view(elf_bytes)?;
     let mut records = Vec::with_capacity(receipt_jsons.len());
     for raw in receipt_jsons {
-        let rec = extract_verified_record_from_receipt_json_with_policy(
+        let rec = extract_verified_record_from_receipt_json_with_authority(
             elf_bytes,
             &loader_view,
             raw,
             require_independent_kernel,
             sw_policy,
+            authority,
         )?;
         records.push(rec);
     }
@@ -3126,14 +4134,31 @@ pub fn compute_coverage_report(
 
 /// CLI entrypoint for `noble-pcc coverage-report`.
 pub fn run_coverage_report(args: &CoverageReportArgs) -> Result<CoverageReport, PccElfError> {
-    let elf_bytes = fs::read(&args.elf_path).map_err(|e| {
+    let CoverageReportArgs {
+        elf_path,
+        receipt_paths,
+        out_path,
+        require_independent_kernel,
+        extraction_policy,
+        callee_store,
+        expected_callee_store_blake3,
+        store_world_callee_store,
+        expected_store_world_callee_store_blake3,
+    } = args;
+    let authority = PinnedLayoutAuthority::from_cli_pins(
+        callee_store.as_deref(),
+        expected_callee_store_blake3.as_deref(),
+        store_world_callee_store.as_deref(),
+        expected_store_world_callee_store_blake3.as_deref(),
+    )?;
+    let elf_bytes = fs::read(elf_path).map_err(|e| {
         PccElfError::new(
             "E_PCC_ELF_IO",
-            format!("failed reading ELF {}: {e}", args.elf_path.display()),
+            format!("failed reading ELF {}: {e}", elf_path.display()),
         )
     })?;
-    let mut receipt_raws = Vec::with_capacity(args.receipt_paths.len());
-    for rp in &args.receipt_paths {
+    let mut receipt_raws = Vec::with_capacity(receipt_paths.len());
+    for rp in receipt_paths {
         let raw = fs::read_to_string(rp).map_err(|e| {
             PccElfError::new(
                 "E_PCC_RECEIPT_IO",
@@ -3143,13 +4168,14 @@ pub fn run_coverage_report(args: &CoverageReportArgs) -> Result<CoverageReport, 
         receipt_raws.push(raw);
     }
     let receipt_refs: Vec<&str> = receipt_raws.iter().map(String::as_str).collect();
-    let report = build_coverage_report_with_policy(
+    let report = build_coverage_report_with_authority(
         &elf_bytes,
         &receipt_refs,
-        args.require_independent_kernel,
-        args.extraction_policy,
+        *require_independent_kernel,
+        *extraction_policy,
+        &authority,
     )?;
-    if let Some(ref out_path) = args.out_path {
+    if let Some(ref out_path) = out_path {
         let json = serde_json::to_string_pretty(&report).map_err(|e| {
             PccElfError::new(
                 "E_PCC_REPORT_IO",
@@ -6059,21 +7085,200 @@ mod tests {
         }
     }
 
+    /// Helper: build a real `CalleeRecord` for a `CertifiedCaller` from valid `.nssa` source,
+    /// register it into `reg`, and return its canonical `ssa_blake3`.
+    fn register_test_scalar_caller(
+        reg: &mut CalleeRegistry,
+        src: &str,
+        bytes: &[u8],
+        body_subranges: Vec<CodeBodySubrange>,
+        static_stack_bytes: usize,
+        depth: usize,
+    ) -> String {
+        let parsed = noble_ssa::nssa_call_ir::parse_nssa_call_fn(src, reg)
+            .expect("parse test scalar caller");
+        let ssa_blake3 = parsed.canonical_ssa_blake3.clone();
+        let raw_text_blake3 = blake3::hash(bytes).to_hex().to_string();
+        let text_blake3 = hash_pcc_text_bytes(bytes);
+        let rec = CalleeRecord {
+            origin: CalleeOrigin::CertifiedCaller {
+                depth,
+                lean_module: format!("NobleTest_{}", &ssa_blake3[..12]),
+                lean_linked_callee_fn: format!("linked_{}", &ssa_blake3[..12]),
+                lean_frame_theorem: format!("frame_{}", &ssa_blake3[..12]),
+                lean_resource_theorem: None,
+                olean_dir: None,
+                olean_blake3: None,
+                parsed_fn: Box::new(parsed.clone()),
+            },
+            canonical_name: parsed.fn_name.clone(),
+            depth,
+            ssa_blake3: ssa_blake3.clone(),
+            raw_text_blake3,
+            lean_contract_ident: format!("contract_{}", &ssa_blake3[..12]),
+            lean_theorem: format!("thm_{}", &ssa_blake3[..12]),
+            canonical_ssa_source: src.to_string(),
+            text_bytes: bytes.to_vec(),
+            text_hex: bytes_to_hex(bytes),
+            text_blake3,
+            body_subranges,
+            arity: parsed.params.len(),
+            static_stack_bytes,
+            memory_effect: noble_ssa::nssa_call_ir::CalleeMemoryEffect::ReadOnly,
+            precond_summary: "test".to_string(),
+            isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
+            independent_kernel_verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+        };
+        reg.register_record(rec)
+            .expect("register test scalar caller record");
+        ssa_blake3
+    }
+
+    /// Helper: commit a `CalleeRegistry` to a unique temp directory and load it back through
+    /// `PinnedCalleeStore::load_pinned` using its exact committed BLAKE3 digest.
+    fn pin_test_scalar_registry(tag: &str, reg: &CalleeRegistry) -> (PathBuf, PinnedCalleeStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "noble-pcc-report-r30-scalar-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store_b3 = reg
+            .commit_atomic_cas(&dir, &noble_ssa::nssa_call_ir::CalleeStorePriorPin::Absent)
+            .expect("commit test scalar callee store");
+        let pinned = PinnedCalleeStore::load_pinned(&dir, &store_b3)
+            .expect("load pinned test scalar callee store");
+        (dir, pinned)
+    }
+
+    /// Helper: build and register a real `StoreWorldCalleeRecord` from valid StoreWorld `.nssa`
+    /// source and return the registered record.
+    fn register_test_sw_caller(
+        sw_store: &mut StoreWorldCalleeStore,
+        src: &str,
+        bytes: &[u8],
+        callee_target_offsets: Vec<(usize, usize)>,
+        body_subranges: Vec<CodeBodySubrange>,
+        sem_b3: &str,
+    ) -> StoreWorldCalleeRecord {
+        let builtin_reg = CalleeRegistry::with_builtin_proved_kernels();
+        let prog = noble_ssa::nssa_store_world_ir::parse_store_world_ssa_with_sw_store(
+            src,
+            &builtin_reg,
+            Some(sw_store),
+        )
+        .expect("parse test StoreWorld caller");
+        let raw_text_blake3 = blake3::hash(bytes).to_hex().to_string();
+        let text_blake3 = hash_pcc_text_bytes(bytes);
+        let ssa_blake3 = prog.ssa_blake3().to_string();
+        let dependency_sw_hashes: Vec<String> = prog
+            .sw_callees()
+            .iter()
+            .map(|c| c.raw_text_blake3.as_str().to_string())
+            .collect();
+        let rec = StoreWorldCalleeRecord {
+            origin: noble_ssa::nssa_store_world_ir::StoreWorldCalleeOrigin::CertifiedStoreWorld {
+                depth: prog.depth(),
+                lean_module: format!("NobleSwTest_{}", &raw_text_blake3[..12]),
+                lean_callee_fn: format!("sw_callee_{}", &raw_text_blake3[..12]),
+                lean_contract_theorem: format!("sw_contract_{}", &raw_text_blake3[..12]),
+                lean_frame_theorem: format!("sw_frame_{}", &raw_text_blake3[..12]),
+                lean_resource_theorem: format!("sw_res_{}", &raw_text_blake3[..12]),
+                olean_dir: Some("test_oleans".to_string()),
+                olean_blake3: Some(blake3::hash(bytes).to_hex().to_string()),
+                callee_target_offsets,
+                parsed_prog: Box::new(prog.clone()),
+            },
+            canonical_name: prog.fn_name().to_string(),
+            depth: prog.depth(),
+            arity: prog.arity(),
+            frame_bytes: prog.frame_bytes(),
+            static_stack_bytes: prog.static_stack_bound_bytes(),
+            isa_required: prog.derived_isa_required(),
+            ssa_blake3: Blake3Hex::parse(&ssa_blake3).unwrap(),
+            raw_text_blake3: Blake3Hex::parse(&raw_text_blake3).unwrap(),
+            text_blake3: Blake3Hex::parse(&text_blake3).unwrap(),
+            text_bytes: bytes.to_vec(),
+            text_hex: bytes_to_hex(bytes),
+            body_subranges,
+            entry_pre: prog.entry_pre().clone(),
+            independent_kernel_verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            semantics_closure_blake3: sem_b3.to_string(),
+            dependency_sw_hashes,
+        };
+        sw_store
+            .register_record(rec.clone())
+            .expect("register test StoreWorld callee record");
+        rec
+    }
+
+    /// Helper: commit a `StoreWorldCalleeStore` to a unique temp directory and load it back
+    /// through `PinnedStoreWorldCalleeStore::load_pinned` using its exact committed BLAKE3 digest.
+    fn pin_test_sw_store(
+        tag: &str,
+        sw_store: &StoreWorldCalleeStore,
+    ) -> (PathBuf, PinnedStoreWorldCalleeStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "noble-pcc-report-r30-sw-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store_b3 = sw_store
+            .commit_atomic_cas(
+                &dir,
+                &noble_ssa::nssa_store_world_ir::StoreWorldPriorPin::Absent,
+            )
+            .expect("commit test StoreWorld callee store");
+        let pinned = PinnedStoreWorldCalleeStore::load_pinned(&dir, &store_b3)
+            .expect("load pinned test StoreWorld callee store");
+        (dir, pinned)
+    }
+
     #[test]
     fn r24_p1_1_coverage_report_does_not_publish_caller_only_steps_as_unconditional_step_bound() {
-        let mut exec = vec![0x90u8; 128];
+        let mut reg = CalleeRegistry::with_builtin_proved_kernels();
+        let fnv = reg
+            .get_builtin(noble_ssa::nssa_call_ir::BuiltinCalleeKind::Fnv1aHashU8)
+            .clone();
         let caller_bytes = [0x48u8, 0x89, 0xf8, 0xe8, 0x03, 0x00, 0x00, 0x00];
-        let callee_bytes = [0xb8u8, 0x2a, 0x00, 0x00, 0x00, 0xc3];
         let mut fn_bytes = Vec::new();
         fn_bytes.extend_from_slice(&caller_bytes); // [0..8)
         fn_bytes.extend_from_slice(&[0x90, 0x90]); // 2-byte internal pad [8..10)
-        fn_bytes.extend_from_slice(&callee_bytes); // [10..16)
+        fn_bytes.extend_from_slice(&fnv.text_bytes); // [10..57)
+        let mut exec = vec![0x90u8; 128];
         exec[16..16 + fn_bytes.len()].copy_from_slice(&fn_bytes);
         let mut elf = make_standard_exec_elf(&exec);
         elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
         let lv = parse_elf64_loader_view(&elf).expect("loader view");
         let raw_hash = blake3::hash(&fn_bytes).to_hex().to_string();
         let dom_hash = hash_pcc_text_bytes(&fn_bytes);
+
+        let caller_src = format!(
+            "fn linked_caller(buf.u8 %a, %n: i64) -> i64 {{\n  %h = call @fnv1a_hash_u8#{}(%a, %n)\n  ret %h\n}}",
+            fnv.ssa_blake3
+        );
+        let caller_ssa = register_test_scalar_caller(
+            &mut reg,
+            &caller_src,
+            &fn_bytes,
+            vec![
+                CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: caller_bytes.len() as u64,
+                },
+                CodeBodySubrange {
+                    start_offset: 10,
+                    end_offset: fn_bytes.len() as u64,
+                },
+            ],
+            24,
+            2,
+        );
+        let (store_dir, pinned_scalar) = pin_test_scalar_registry("r24_p1_1", &reg);
+        let authority = PinnedLayoutAuthority::new(Some(pinned_scalar), None);
 
         let mk_linked = |callees: Vec<crate::pcc_linked::VerifiedLinkedCalleeInfo>,
                          call_sites: Vec<crate::pcc_linked::VerifiedCallSiteInfo>,
@@ -6084,7 +7289,7 @@ mod tests {
             trust_model: "lean4.35-only".to_string(),
             fn_name: "linked_caller".to_string(),
             depth: 2,
-            ssa_blake3: blake3::hash(b"r24_p1_1:ssa").to_hex().to_string(),
+            ssa_blake3: caller_ssa.clone(),
             stmt_blake3: blake3::hash(b"r24_p1_1:stmt").to_hex().to_string(),
             semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
             caller_len: caller_bytes.len(),
@@ -6117,24 +7322,21 @@ mod tests {
         //    emits `step_bound == None` and `caller_step_bound == Some(37)`.
         let callee = crate::pcc_linked::VerifiedLinkedCalleeInfo {
             callee_idx: 0,
-            name: "fnv1a_hash_u8".to_string(),
+            name: fnv.canonical_name.clone(),
             depth: 1,
-            ssa_blake3: blake3::hash(b"callee:fnv1a:ssa").to_hex().to_string(),
-            raw_text_blake3: blake3::hash(&callee_bytes).to_hex().to_string(),
-            text_blake3: hash_pcc_text_bytes(&callee_bytes),
+            ssa_blake3: fnv.ssa_blake3.clone(),
+            raw_text_blake3: fnv.raw_text_blake3.clone(),
+            text_blake3: fnv.text_blake3.clone(),
             target_offset: 10,
-            byte_len: callee_bytes.len(),
-            arity: 2,
-            static_stack_bytes: 0,
+            byte_len: fnv.text_bytes.len(),
+            arity: fnv.arity,
+            static_stack_bytes: fnv.static_stack_bytes,
             contract_blake3: None,
             contract_max_stack_bytes: None,
             selected_impl_ssa_blake3: None,
             selected_impl_text_blake3: None,
-            isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
-            body_subranges: vec![CodeBodySubrange {
-                start_offset: 0,
-                end_offset: callee_bytes.len() as u64,
-            }],
+            isa_required: fnv.isa_required,
+            body_subranges: fnv.body_subranges.clone(),
         };
         let site0 = crate::pcc_linked::VerifiedCallSiteInfo {
             site_id: "site_0".to_string(),
@@ -6144,11 +7346,14 @@ mod tests {
             callee_ssa_blake3: callee.ssa_blake3.clone(),
             callee_contract_blake3: callee.contract_blake3.clone(),
         };
-        let caller_rec = extract_verified_record_from_receipt_json(
+        let caller_rec = extract_verified_record_from_receipt_json_with_authority(
             &elf,
             &lv,
             &serde_json::to_string(&mk_linked(vec![callee.clone()], vec![site0.clone()], true))
                 .unwrap(),
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
         )
         .expect("linked caller with callees must ingest cleanly");
         assert_eq!(
@@ -6169,14 +7374,18 @@ mod tests {
         assert_eq!(leaf_linked_rec.caller_step_bound, None);
 
         // 3. When `inclusive_resource_verified == false`, neither step_bound nor caller_step_bound is published.
-        let unverified_res_rec = extract_verified_record_from_receipt_json(
+        let unverified_res_rec = extract_verified_record_from_receipt_json_with_authority(
             &elf,
             &lv,
             &serde_json::to_string(&mk_linked(vec![callee], vec![site0], false)).unwrap(),
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
         )
         .expect("linked function without inclusive_resource_verified must ingest cleanly");
         assert_eq!(unverified_res_rec.step_bound, None);
         assert_eq!(unverified_res_rec.caller_step_bound, None);
+        let _ = fs::remove_dir_all(&store_dir);
     }
 
     #[test]
@@ -6636,7 +7845,7 @@ mod tests {
             &serde_json::to_string(&mk_receipt(Vec::new(), vec![site0.clone()])).unwrap(),
         )
         .expect_err("empty callees with non-empty call_sites must fail closed");
-        assert_eq!(err_empty_callees.code, "E_PCC_UNVERIFIED_RECEIPT");
+        assert_eq!(err_empty_callees.code, "E_PCC_REPORT_CALL_SITE_MISMATCH");
 
         // 2. Contradictory non-empty `callees` with empty `call_sites` MUST fail closed!
         let err_empty_sites = extract_verified_record_from_receipt_json(
@@ -6645,7 +7854,7 @@ mod tests {
             &serde_json::to_string(&mk_receipt(vec![callee0.clone()], Vec::new())).unwrap(),
         )
         .expect_err("non-empty callees with empty call_sites must fail closed");
-        assert_eq!(err_empty_sites.code, "E_PCC_UNVERIFIED_RECEIPT");
+        assert_eq!(err_empty_sites.code, "E_PCC_REPORT_CALL_SITE_MISMATCH");
 
         // 3. Non-sequential `site_1` ordinal MUST fail closed!
         let mut bad_ordinal = site0.clone();
@@ -6656,7 +7865,7 @@ mod tests {
             &serde_json::to_string(&mk_receipt(vec![callee0.clone()], vec![bad_ordinal])).unwrap(),
         )
         .expect_err("non-sequential site_id ordinal must fail closed");
-        assert_eq!(err_ord.code, "E_PCC_UNVERIFIED_RECEIPT");
+        assert_eq!(err_ord.code, "E_PCC_REPORT_CALL_SITE_MISMATCH");
 
         // 4. Out-of-bounds `callee_index` MUST fail closed!
         let mut bad_idx = site0.clone();
@@ -6667,7 +7876,7 @@ mod tests {
             &serde_json::to_string(&mk_receipt(vec![callee0.clone()], vec![bad_idx])).unwrap(),
         )
         .expect_err("out-of-bounds callee_index must fail closed");
-        assert_eq!(err_oob.code, "E_PCC_UNVERIFIED_RECEIPT");
+        assert_eq!(err_oob.code, "E_PCC_REPORT_CALL_SITE_MISMATCH");
 
         // 5. Mismatched callee fn / code / SSA / contract hash MUST fail closed!
         let mut bad_code = site0.clone();
@@ -6678,7 +7887,7 @@ mod tests {
             &serde_json::to_string(&mk_receipt(vec![callee0.clone()], vec![bad_code])).unwrap(),
         )
         .expect_err("mismatched callee_code_blake3 must fail closed");
-        assert_eq!(err_code.code, "E_PCC_UNVERIFIED_RECEIPT");
+        assert_eq!(err_code.code, "E_PCC_REPORT_CALL_SITE_MISMATCH");
 
         let mut bad_contract = site0.clone();
         bad_contract.callee_contract_blake3 =
@@ -6689,16 +7898,105 @@ mod tests {
             &serde_json::to_string(&mk_receipt(vec![callee0.clone()], vec![bad_contract])).unwrap(),
         )
         .expect_err("mismatched callee_contract_blake3 must fail closed");
-        assert_eq!(err_contract.code, "E_PCC_UNVERIFIED_RECEIPT");
+        assert_eq!(err_contract.code, "E_PCC_REPORT_CALL_SITE_MISMATCH");
 
         // 6. Unreferenced callee (callees=[c0, c1], call_sites=[site0 -> c0]) MUST fail closed!
         let err_unreferenced = extract_verified_record_from_receipt_json(
             &elf,
             &lv,
-            &serde_json::to_string(&mk_receipt(vec![callee0, callee1], vec![site0])).unwrap(),
+            &serde_json::to_string(&mk_receipt(vec![callee0, callee1], vec![site0.clone()]))
+                .unwrap(),
         )
         .expect_err("unreferenced callee must fail closed");
-        assert_eq!(err_unreferenced.code, "E_PCC_UNVERIFIED_RECEIPT");
+        assert_eq!(err_unreferenced.code, "E_PCC_REPORT_CALL_SITE_MISMATCH");
+
+        // 7. StoreWorld receipt call_sites/callees contradictions MUST ALSO fail closed with
+        //    `E_PCC_REPORT_CALL_SITE_MISMATCH` (`R30 P2-B`)!
+        let elf_b3 = blake3::hash(&elf).to_hex().to_string();
+        let sw_c0 = VerifiedStoreWorldCalleeInfo {
+            callee_idx: 0,
+            name: "fnv1a_hash_u8".to_string(),
+            builtin_kind: None,
+            ssa_blake3: blake3::hash(b"r30_p2_b:sw:c0:ssa").to_hex().to_string(),
+            raw_text_blake3: blake3::hash(b"r30_p2_b:sw:c0:raw").to_hex().to_string(),
+            text_blake3: blake3::hash(b"r30_p2_b:sw:c0:text").to_hex().to_string(),
+            target_offset: 8,
+            byte_len: 47,
+            arity: 2,
+            static_stack_bytes: 0,
+            isa_required: Vec::new(),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: 47,
+            }],
+        };
+        let sw_site0 = VerifiedCallSiteInfo {
+            site_id: "site_0".to_string(),
+            callee_index: 0,
+            callee_fn: sw_c0.name.clone(),
+            callee_code_blake3: sw_c0.raw_text_blake3.clone(),
+            callee_ssa_blake3: sw_c0.ssa_blake3.clone(),
+            callee_contract_blake3: None,
+        };
+        let mk_sw = |callees: Vec<VerifiedStoreWorldCalleeInfo>,
+                     call_sites: Vec<VerifiedCallSiteInfo>| VerifyStoreWorldPccReceipt {
+            schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35-only".to_string(),
+            program: "ssa:sw_caller".to_string(),
+            fn_name: "sw_caller".to_string(),
+            ssa_blake3: Some(blake3::hash(b"r30_p2_b:sw:ssa").to_hex().to_string()),
+            stmt_blake3: blake3::hash(b"r30_p2_b:sw:stmt").to_hex().to_string(),
+            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            elf_blake3: elf_b3.clone(),
+            extraction_mode: Some(StoreWorldExtractionMode::StaticPvhVaddr),
+            caller_len: 8,
+            linked_text_len: 8,
+            frame_bytes: 96,
+            static_stack_bound_bytes: 104,
+            linked_text_blake3: dom_hash.clone(),
+            raw_linked_text_blake3: raw_hash.clone(),
+            verified_linked_text_hex: bytes_to_hex(&fn_bytes),
+            vaddr_start: 0x1010,
+            vaddr_end: 0x1018,
+            callees,
+            call_sites,
+            transitive_isa_required: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 10,
+            axioms: vec!["propext".to_string()],
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: None,
+        };
+        let err_sw_empty_callees = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_sw(Vec::new(), vec![sw_site0.clone()])).unwrap(),
+        )
+        .expect_err("StoreWorld empty callees with non-empty call_sites must fail closed");
+        assert_eq!(err_sw_empty_callees.code, "E_PCC_REPORT_CALL_SITE_MISMATCH");
+
+        let err_sw_empty_sites = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_sw(vec![sw_c0.clone()], Vec::new())).unwrap(),
+        )
+        .expect_err("StoreWorld non-empty callees with empty call_sites must fail closed");
+        assert_eq!(err_sw_empty_sites.code, "E_PCC_REPORT_CALL_SITE_MISMATCH");
+
+        let mut sw_bad_ssa = sw_site0.clone();
+        sw_bad_ssa.callee_ssa_blake3 = blake3::hash(b"wrong:sw:ssa").to_hex().to_string();
+        let err_sw_bad_ssa = extract_verified_record_from_receipt_json(
+            &elf,
+            &lv,
+            &serde_json::to_string(&mk_sw(vec![sw_c0], vec![sw_bad_ssa])).unwrap(),
+        )
+        .expect_err("StoreWorld call_site referencing wrong callee_ssa_blake3 must fail closed");
+        assert_eq!(err_sw_bad_ssa.code, "E_PCC_REPORT_CALL_SITE_MISMATCH");
     }
 
     #[test]
@@ -7554,14 +8852,20 @@ mod tests {
         //   - Alignment pad #2:  [2895..2896)  = 1 B (UNVERIFIED!)
         //   - Child 1 (bytes_eq):[2896..3030)  = 134 B
         // Exact verified machine-code bytes = 2,846 + 47 + 134 = 3,027 B (NOT 3,030 B!).
+        let mut reg = CalleeRegistry::with_builtin_proved_kernels();
+        let fnv_rec = reg
+            .get_builtin(noble_ssa::nssa_call_ir::BuiltinCalleeKind::Fnv1aHashU8)
+            .clone();
+        let beq_rec = reg
+            .get_builtin(noble_ssa::nssa_call_ir::BuiltinCalleeKind::BytesEqAvx512)
+            .clone();
+
         let caller_len = 2_846usize;
         let child0_off = 2_848usize;
-        let child0_bytes = hex_to_bytes(canonical_leaf_text_hex(LeafKernel::Fnv1aHashU8))
-            .expect("canonical 47-byte fnv1a_hash_u8");
+        let child0_bytes = fnv_rec.text_bytes.clone();
         assert_eq!(child0_bytes.len(), 47);
         let child1_off = 2_896usize;
-        let child1_bytes = hex_to_bytes(canonical_leaf_text_hex(LeafKernel::BytesEqAvx512))
-            .expect("canonical 134-byte bytes_eq_avx512");
+        let child1_bytes = beq_rec.text_bytes.clone();
         assert_eq!(child1_bytes.len(), 134);
         let linked_len = 3_030usize;
         assert_eq!(child1_off + child1_bytes.len(), linked_len);
@@ -7584,12 +8888,12 @@ mod tests {
         let vaddr_start = 0x1000u64 + img_offset as u64;
         let vaddr_end = vaddr_start + linked_len as u64;
 
-        let child0_ssa = blake3::hash(b"kv_wire_tx:child0:ssa").to_hex().to_string();
-        let child1_ssa = blake3::hash(b"kv_wire_tx:child1:ssa").to_hex().to_string();
-        let child0_raw = blake3::hash(&child0_bytes).to_hex().to_string();
-        let child0_dom = hash_pcc_text_bytes(&child0_bytes);
-        let child1_raw = blake3::hash(&child1_bytes).to_hex().to_string();
-        let child1_dom = hash_pcc_text_bytes(&child1_bytes);
+        let child0_ssa = fnv_rec.ssa_blake3.clone();
+        let child1_ssa = beq_rec.ssa_blake3.clone();
+        let child0_raw = fnv_rec.raw_text_blake3.clone();
+        let child0_dom = fnv_rec.text_blake3.clone();
+        let child1_raw = beq_rec.raw_text_blake3.clone();
+        let child1_dom = beq_rec.text_blake3.clone();
 
         let expected_ranges = vec![
             VaddrRange {
@@ -7607,6 +8911,55 @@ mod tests {
         ];
 
         // (a) VerifyStoreWorldPccReceipt (`kv_wire_tx` 3,030 B layout -> credits 3,027 B, 3 B pad unverified!)
+        let sw_callees = vec![
+            crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                callee_idx: 0,
+                name: "fnv1a_hash_u8".to_string(),
+                builtin_kind: Some(noble_ssa::nssa_call_ir::BuiltinCalleeKind::Fnv1aHashU8),
+                ssa_blake3: child0_ssa.clone(),
+                raw_text_blake3: child0_raw.clone(),
+                text_blake3: child0_dom.clone(),
+                target_offset: child0_off,
+                byte_len: child0_bytes.len(),
+                arity: 2,
+                static_stack_bytes: 0,
+                isa_required: Vec::new(),
+                body_subranges: vec![CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: child0_bytes.len() as u64,
+                }],
+            },
+            crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                callee_idx: 1,
+                name: "bytes_eq_avx512".to_string(),
+                builtin_kind: Some(noble_ssa::nssa_call_ir::BuiltinCalleeKind::BytesEqAvx512),
+                ssa_blake3: child1_ssa.clone(),
+                raw_text_blake3: child1_raw.clone(),
+                text_blake3: child1_dom.clone(),
+                target_offset: child1_off,
+                byte_len: child1_bytes.len(),
+                arity: 3,
+                static_stack_bytes: 0,
+                isa_required: Vec::new(),
+                body_subranges: vec![CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: child1_bytes.len() as u64,
+                }],
+            },
+        ];
+        let sw_call_sites = crate::pcc_store_world::collect_verified_store_world_builtin_call_sites(
+            StoreWorldProgram::KvWireTx,
+            &sw_callees,
+        )
+        .expect("collect builtin kv_wire_tx call sites");
+        let kv_lean_src = render_store_world_pcc_lean_module(
+            StoreWorldProgram::KvWireTx,
+            &linked_image[..caller_len],
+            &linked_image,
+            &sw_callees,
+        )
+        .expect("render canonical kv_wire_tx lean statement");
+        let kv_stmt_blake3 = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, kv_lean_src.as_bytes());
         let sw_receipt = VerifyStoreWorldPccReceipt {
             schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
             status: "verified".to_string(),
@@ -7615,7 +8968,7 @@ mod tests {
             program: "kv_wire_tx".to_string(),
             fn_name: "kv_wire_tx".to_string(),
             ssa_blake3: None,
-            stmt_blake3: blake3::hash(b"r26_p1_2:sw:stmt").to_hex().to_string(),
+            stmt_blake3: kv_stmt_blake3,
             semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
             elf_blake3,
             extraction_mode: Some(StoreWorldExtractionMode::StaticPvhVaddr),
@@ -7628,43 +8981,8 @@ mod tests {
             verified_linked_text_hex: bytes_to_hex(&linked_image),
             vaddr_start,
             vaddr_end,
-            callees: vec![
-                crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
-                    callee_idx: 0,
-                    name: "fnv1a_hash_u8".to_string(),
-                    builtin_kind: None,
-                    ssa_blake3: child0_ssa.clone(),
-                    raw_text_blake3: child0_raw.clone(),
-                    text_blake3: child0_dom.clone(),
-                    target_offset: child0_off,
-                    byte_len: child0_bytes.len(),
-                    arity: 2,
-                    static_stack_bytes: 0,
-                    isa_required: Vec::new(),
-                    body_subranges: vec![CodeBodySubrange {
-                        start_offset: 0,
-                        end_offset: child0_bytes.len() as u64,
-                    }],
-                },
-                crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
-                    callee_idx: 1,
-                    name: "bytes_eq_avx512".to_string(),
-                    builtin_kind: None,
-                    ssa_blake3: child1_ssa.clone(),
-                    raw_text_blake3: child1_raw.clone(),
-                    text_blake3: child1_dom.clone(),
-                    target_offset: child1_off,
-                    byte_len: child1_bytes.len(),
-                    arity: 3,
-                    static_stack_bytes: 0,
-                    isa_required: Vec::new(),
-                    body_subranges: vec![CodeBodySubrange {
-                        start_offset: 0,
-                        end_offset: child1_bytes.len() as u64,
-                    }],
-                },
-            ],
-            call_sites: Vec::new(),
+            callees: sw_callees,
+            call_sites: sw_call_sites,
             transitive_isa_required: Vec::new(),
             lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
             lean_ms: 42,
@@ -7683,6 +9001,19 @@ mod tests {
             StoreWorldCoveragePolicy::StrictMatchElf,
         )
         .expect("StoreWorld kv_wire_tx coverage report");
+
+        // Widening outer `caller_len` on built-in `kv_wire_tx` (2846 -> 2848) MUST fail closed
+        // even under non-strict mode (`require_independent_kernel = false`)!
+        let mut sw_widened_outer = sw_receipt.clone();
+        sw_widened_outer.caller_len = 2_848;
+        let err_sw_widened = build_coverage_report_with_policy(
+            &elf,
+            &[serde_json::to_string(&sw_widened_outer).unwrap().as_str()],
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+        )
+        .expect_err("widening kv_wire_tx caller_len into outer padding MUST fail closed");
+        assert_eq!(err_sw_widened.code, "E_PCC_REPORT_LAYOUT_MISMATCH");
 
         assert_eq!(sw_report.total_exec_bytes, total_exec as u64);
         assert_eq!(
@@ -7718,7 +9049,35 @@ mod tests {
             .expect_err("forged padding credit must fail validate_coverage_report_invariants");
         assert_eq!(err_forged.error.code, "E_PCC_INVALID_COVERAGE_REPORT");
 
-        // (c) VerifyLinkedPccReceipt with the same 3,030 B layout also credits exact 3,027 B!
+        // (c) VerifyLinkedPccReceipt with the same 3,030 B layout also credits exact 3,027 B
+        //     when anchored via a hash-pinned `PinnedCalleeStore` (and fails closed without one!).
+        let linked_src = format!(
+            "fn kv_wire_tx_linked(buf.u8 %a, buf.u8 %b, %n: i64) -> i64 {{\n  %h = call @fnv1a_hash_u8#{child0_ssa}(%a, %n)\n  %e = call @bytes_eq_avx512#{child1_ssa}(%a, %b, %n)\n  %r = i64.add %h, %e\n  ret %r\n}}"
+        );
+        let linked_ssa = register_test_scalar_caller(
+            &mut reg,
+            &linked_src,
+            &linked_image,
+            vec![
+                CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: caller_len as u64,
+                },
+                CodeBodySubrange {
+                    start_offset: child0_off as u64,
+                    end_offset: (child0_off + child0_bytes.len()) as u64,
+                },
+                CodeBodySubrange {
+                    start_offset: child1_off as u64,
+                    end_offset: (child1_off + child1_bytes.len()) as u64,
+                },
+            ],
+            368,
+            2,
+        );
+        let (store_dir, pinned_scalar) = pin_test_scalar_registry("r26_p1_2", &reg);
+        let authority = PinnedLayoutAuthority::new(Some(pinned_scalar), None);
+
         let linked_receipt = VerifyLinkedPccReceipt {
             schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
             status: "verified".to_string(),
@@ -7726,7 +9085,7 @@ mod tests {
             trust_model: "lean4.35-only".to_string(),
             fn_name: "kv_wire_tx_linked".to_string(),
             depth: 2,
-            ssa_blake3: blake3::hash(b"r26_p1_2:linked:ssa").to_hex().to_string(),
+            ssa_blake3: linked_ssa,
             stmt_blake3: blake3::hash(b"r26_p1_2:linked:stmt").to_hex().to_string(),
             semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
             caller_len,
@@ -7775,7 +9134,7 @@ mod tests {
                     contract_blake3: None,
                     selected_impl_ssa_blake3: None,
                     selected_impl_text_blake3: None,
-                    isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
+                    isa_required: noble_ssa::nssa_call_ir::IsaRequirement::Avx512BwZmmXcr0,
                     contract_max_stack_bytes: None,
                     body_subranges: vec![CodeBodySubrange {
                         start_offset: 0,
@@ -7815,11 +9174,21 @@ mod tests {
             store_index_blake3: None,
         };
         let linked_json = serde_json::to_string(&linked_receipt).unwrap();
-        let linked_report = build_coverage_report_with_policy(
+        let err_unpinned_outer = build_coverage_report_with_policy(
             &elf,
             &[linked_json.as_str()],
             false,
             StoreWorldCoveragePolicy::StrictMatchElf,
+        )
+        .expect_err("composite scalar linked receipt with builtins_only() MUST fail closed");
+        assert_eq!(err_unpinned_outer.code, "E_PCC_REPORT_UNPINNED_OUTER_LAYOUT");
+
+        let linked_report = build_coverage_report_with_authority(
+            &elf,
+            &[linked_json.as_str()],
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
         )
         .expect("linked kv_wire_tx coverage report");
         assert_eq!(linked_report.verified_exec_bytes, 3_027);
@@ -7830,6 +9199,7 @@ mod tests {
         assert_eq!(linked_report.merged_verified_ranges, expected_ranges);
         check_coverage_gate(&linked_report, &linked_report)
             .expect("linked coverage report with excluded padding passes invariants");
+        let _ = fs::remove_dir_all(&store_dir);
     }
 
     #[test]
@@ -7991,7 +9361,9 @@ mod tests {
         }
         outer_bytes[middle_offset..middle_offset + middle_total_len].copy_from_slice(&middle_bytes);
 
-        // Verify recursive `compute_store_world_body_subranges` across depth-1 -> depth-2 -> depth-3!
+        // Verify recursive `compute_store_world_body_subranges` across depth-1 -> depth-2 -> depth-3
+        // AND anchor all three depths in a real hash-pinned `PinnedStoreWorldCalleeStore` (`R30 P1-F`)!
+        let mut sw_store = StoreWorldCalleeStore::new();
         let depth1_subranges =
             crate::pcc_store_world::compute_store_world_body_subranges(inner_len, inner_len, &[])
                 .expect("depth-1 atomic subranges");
@@ -8002,17 +9374,35 @@ mod tests {
                 end_offset: 490,
             }]
         );
+        let d1_src = r#"
+@pre writable_const 0 16
+@pre arg_bounds 1 0 1000
+fn kv_slot_commit(buf.u8 %state, %delta: i64) -> i64 {
+  %v = buf.load.u8 %state, 0
+  %sum = i64.add %v, %delta
+  buf.store.u8 %state, 0, %sum
+  ret %sum
+}
+"#;
+        let d1_rec = register_test_sw_caller(
+            &mut sw_store,
+            d1_src,
+            &inner_bytes,
+            Vec::new(),
+            depth1_subranges.clone(),
+            PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+        );
         let depth1_callee_info = crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
             callee_idx: 0,
-            name: "kv_slot_commit".to_string(),
+            name: d1_rec.canonical_name.clone(),
             builtin_kind: None,
-            ssa_blake3: blake3::hash(b"r27_p1_b:inner:ssa").to_hex().to_string(),
-            raw_text_blake3: blake3::hash(&inner_bytes).to_hex().to_string(),
-            text_blake3: hash_pcc_text_bytes(&inner_bytes),
+            ssa_blake3: d1_rec.ssa_blake3.as_str().to_string(),
+            raw_text_blake3: d1_rec.raw_text_blake3.as_str().to_string(),
+            text_blake3: d1_rec.text_blake3.as_str().to_string(),
             target_offset: inner_rel_offset,
             byte_len: inner_len,
-            arity: 4,
-            static_stack_bytes: 120,
+            arity: d1_rec.arity,
+            static_stack_bytes: d1_rec.static_stack_bytes,
             isa_required: Vec::new(),
             body_subranges: depth1_subranges,
         };
@@ -8035,18 +9425,37 @@ mod tests {
                 },
             ]
         );
+        let d2_src = format!(
+            r#"
+@pre writable_const 0 16
+@pre arg_bounds 1 0 1000
+fn kv_batch_apply(buf.u8 %state, %delta: i64) -> i64 {{
+  %r = call_sw @kv_slot_commit#{}(%state, %delta)
+  ret %r
+}}
+"#,
+            d1_rec.raw_text_blake3.as_str()
+        );
+        let d2_rec = register_test_sw_caller(
+            &mut sw_store,
+            &d2_src,
+            &middle_bytes,
+            vec![(0, inner_rel_offset)],
+            depth2_subranges.clone(),
+            PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+        );
 
         let middle_callee_info = crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
             callee_idx: 0,
-            name: "kv_batch_apply".to_string(),
+            name: d2_rec.canonical_name.clone(),
             builtin_kind: None,
-            ssa_blake3: blake3::hash(b"r27_p1_b:middle:ssa").to_hex().to_string(),
-            raw_text_blake3: blake3::hash(&middle_bytes).to_hex().to_string(),
-            text_blake3: hash_pcc_text_bytes(&middle_bytes),
+            ssa_blake3: d2_rec.ssa_blake3.as_str().to_string(),
+            raw_text_blake3: d2_rec.raw_text_blake3.as_str().to_string(),
+            text_blake3: d2_rec.text_blake3.as_str().to_string(),
             target_offset: middle_offset,
             byte_len: middle_total_len,
-            arity: 4,
-            static_stack_bytes: 248,
+            arity: d2_rec.arity,
+            static_stack_bytes: d2_rec.static_stack_bytes,
             isa_required: Vec::new(),
             body_subranges: depth2_subranges.clone(),
         };
@@ -8073,6 +9482,27 @@ mod tests {
                 },
             ]
         );
+        let d3_src = format!(
+            r#"
+@pre writable_const 0 16
+@pre arg_bounds 1 0 1000
+fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
+  %r = call_sw @kv_batch_apply#{}(%state, %delta)
+  ret %r
+}}
+"#,
+            d2_rec.raw_text_blake3.as_str()
+        );
+        let d3_rec = register_test_sw_caller(
+            &mut sw_store,
+            &d3_src,
+            &outer_bytes,
+            vec![(0, middle_offset)],
+            depth3_subranges,
+            PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+        );
+        let (store_dir, pinned_sw) = pin_test_sw_store("r27_p1_b", &sw_store);
+        let authority = PinnedLayoutAuthority::new(None, Some(pinned_sw));
 
         // Place the exact 906 B depth-3 image at `base = 0x1000` in a static PVH `ET_EXEC` ELF.
         let mut elf = make_standard_exec_elf(&outer_bytes);
@@ -8081,7 +9511,15 @@ mod tests {
         let base = 0x1000u64;
         let vaddr_end = base + outer_total_len as u64;
 
-        let mk_depth3_receipt = |subranges: Vec<CodeBodySubrange>| {
+        let site0 = VerifiedCallSiteInfo {
+            site_id: "site_0".to_string(),
+            callee_index: 0,
+            callee_fn: middle_callee_info.name.clone(),
+            callee_code_blake3: middle_callee_info.raw_text_blake3.clone(),
+            callee_ssa_blake3: middle_callee_info.ssa_blake3.clone(),
+            callee_contract_blake3: None,
+        };
+        let mk_depth3_receipt = |caller_len_arg: usize, subranges: Vec<CodeBodySubrange>| {
             let mut callee = middle_callee_info.clone();
             callee.body_subranges = subranges;
             VerifyStoreWorldPccReceipt {
@@ -8091,22 +9529,22 @@ mod tests {
                 trust_model: "lean4.35-only".to_string(),
                 program: "ssa:kv_batch_outer".to_string(),
                 fn_name: "kv_batch_outer".to_string(),
-                ssa_blake3: Some(blake3::hash(b"r27_p1_b:outer:ssa").to_hex().to_string()),
+                ssa_blake3: Some(d3_rec.ssa_blake3.as_str().to_string()),
                 stmt_blake3: blake3::hash(b"r27_p1_b:outer:stmt").to_hex().to_string(),
                 semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
                 elf_blake3: elf_blake3.clone(),
                 extraction_mode: Some(StoreWorldExtractionMode::StaticPvhVaddr),
-                caller_len: outer_caller_len,
+                caller_len: caller_len_arg,
                 linked_text_len: outer_total_len,
-                frame_bytes: 128,
-                static_stack_bound_bytes: 384,
+                frame_bytes: d3_rec.frame_bytes,
+                static_stack_bound_bytes: d3_rec.static_stack_bytes,
                 linked_text_blake3: hash_pcc_text_bytes(&outer_bytes),
                 raw_linked_text_blake3: blake3::hash(&outer_bytes).to_hex().to_string(),
                 verified_linked_text_hex: bytes_to_hex(&outer_bytes),
                 vaddr_start: base,
                 vaddr_end,
                 callees: vec![callee],
-                call_sites: Vec::new(),
+                call_sites: vec![site0.clone()],
                 transitive_isa_required: Vec::new(),
                 lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
                 lean_ms: 42,
@@ -8119,13 +9557,14 @@ mod tests {
             }
         };
 
-        let receipt = mk_depth3_receipt(depth2_subranges);
+        let receipt = mk_depth3_receipt(outer_caller_len, depth2_subranges.clone());
         let receipt_json = serde_json::to_string(&receipt).unwrap();
-        let report = build_coverage_report_with_policy(
+        let report = build_coverage_report_with_authority(
             &elf,
             &[receipt_json.as_str()],
             false,
             StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
         )
         .expect("depth-3 StoreWorld coverage report");
 
@@ -8162,54 +9601,119 @@ mod tests {
         check_coverage_gate(&report, &report)
             .expect("depth-3 non-padding v2 coverage report passes gate");
 
-        // Negative controls: malformed `body_subranges` on a receipt MUST fail closed!
-        let oob_json = serde_json::to_string(&mk_depth3_receipt(vec![CodeBodySubrange {
-            start_offset: 0,
-            end_offset: (middle_total_len as u64) + 1,
-        }]))
+        // R30 P1-F negative controls:
+        // 1. Widening the 762 B depth-2 child's `body_subranges` from `[[0,263), [272,762)]` to
+        //    `[[0,762)]` (trying to claim 893/13 instead of 884/22 with unchanged ELF & unchanged
+        //    byte digests!) MUST fail closed with `E_PCC_REPORT_CHILD_LAYOUT_MISMATCH`!
+        let widened_child_json = serde_json::to_string(&mk_depth3_receipt(
+            outer_caller_len,
+            vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: 762,
+            }],
+        ))
         .unwrap();
-        let err_oob = build_coverage_report_with_policy(
+        let err_widened_child = build_coverage_report_with_authority(
+            &elf,
+            &[widened_child_json.as_str()],
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
+        )
+        .expect_err("widening depth-2 child body_subranges in JSON MUST fail closed");
+        assert_eq!(
+            err_widened_child.code,
+            "E_PCC_REPORT_CHILD_LAYOUT_MISMATCH"
+        );
+
+        // 2. Widening outer `caller_len` from `131` to `144` (trying to claim 897/9 instead of
+        //    884/22 with unchanged ELF & unchanged byte digests!) MUST fail closed with
+        //    `E_PCC_REPORT_LAYOUT_MISMATCH`!
+        let widened_outer_json =
+            serde_json::to_string(&mk_depth3_receipt(144, depth2_subranges)).unwrap();
+        let err_widened_outer = build_coverage_report_with_authority(
+            &elf,
+            &[widened_outer_json.as_str()],
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
+        )
+        .expect_err("widening outer caller_len in JSON MUST fail closed");
+        assert_eq!(err_widened_outer.code, "E_PCC_REPORT_LAYOUT_MISMATCH");
+
+        // 3. Submitting composite depth-3 StoreWorld receipt with NO pinned store
+        //    (`PinnedLayoutAuthority::builtins_only()`) MUST fail closed with
+        //    `E_PCC_REPORT_UNPINNED_CHILD_LAYOUT`!
+        let err_unpinned = build_coverage_report_with_policy(
+            &elf,
+            &[receipt_json.as_str()],
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+        )
+        .expect_err("composite depth-3 StoreWorld receipt with builtins_only() MUST fail closed");
+        assert_eq!(err_unpinned.code, "E_PCC_REPORT_UNPINNED_CHILD_LAYOUT");
+
+        // Negative controls: malformed `body_subranges` on a receipt MUST fail closed!
+        let oob_json = serde_json::to_string(&mk_depth3_receipt(
+            outer_caller_len,
+            vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: (middle_total_len as u64) + 1,
+            }],
+        ))
+        .unwrap();
+        let err_oob = build_coverage_report_with_authority(
             &elf,
             &[oob_json.as_str()],
             false,
             StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
         )
         .expect_err("out-of-bounds body_subrange must fail closed");
         assert_eq!(err_oob.code, "E_PCC_INVALID_VERIFIED_RANGE");
 
-        let overlap_json = serde_json::to_string(&mk_depth3_receipt(vec![
-            CodeBodySubrange {
-                start_offset: 0,
-                end_offset: 300,
-            },
-            CodeBodySubrange {
-                start_offset: 272,
-                end_offset: 762,
-            },
-        ]))
+        let overlap_json = serde_json::to_string(&mk_depth3_receipt(
+            outer_caller_len,
+            vec![
+                CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: 300,
+                },
+                CodeBodySubrange {
+                    start_offset: 272,
+                    end_offset: 762,
+                },
+            ],
+        ))
         .unwrap();
-        let err_overlap = build_coverage_report_with_policy(
+        let err_overlap = build_coverage_report_with_authority(
             &elf,
             &[overlap_json.as_str()],
             false,
             StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
         )
         .expect_err("overlapping body_subranges must fail closed");
         assert_eq!(err_overlap.code, "E_PCC_INVALID_VERIFIED_RANGE");
 
-        let inverted_json = serde_json::to_string(&mk_depth3_receipt(vec![CodeBodySubrange {
-            start_offset: 100,
-            end_offset: 100,
-        }]))
+        let inverted_json = serde_json::to_string(&mk_depth3_receipt(
+            outer_caller_len,
+            vec![CodeBodySubrange {
+                start_offset: 100,
+                end_offset: 100,
+            }],
+        ))
         .unwrap();
-        let err_inv = build_coverage_report_with_policy(
+        let err_inv = build_coverage_report_with_authority(
             &elf,
             &[inverted_json.as_str()],
             false,
             StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
         )
         .expect_err("empty/inverted body_subrange must fail closed");
         assert_eq!(err_inv.code, "E_PCC_INVALID_VERIFIED_RANGE");
+        let _ = fs::remove_dir_all(&store_dir);
     }
 
     #[test]
@@ -8462,7 +9966,12 @@ mod tests {
         // - Depth-3 `depth3_top`: 395 B outer caller + 5 B 0xCC padding [395, 400) + 719 B child @ 400 = 1,119 B
         //   -> exact 3 intervals: [0, 395), [400, 1061), [1072, 1119) = 1,103 B verified (NOT 1,114 B!)
         //   -> 16 B unverified padding (5 B outer + 11 B inner)
-        let leaf_len = 47usize;
+        let mut reg = CalleeRegistry::with_builtin_proved_kernels();
+        let fnv_rec = reg
+            .get_builtin(noble_ssa::nssa_call_ir::BuiltinCalleeKind::Fnv1aHashU8)
+            .clone();
+        let leaf_len = fnv_rec.text_bytes.len();
+        assert_eq!(leaf_len, 47);
         let mid_caller_len = 661usize;
         let mid_leaf_off = 672usize; // 11 B alignment padding [661, 672)
         let mid_total_len = mid_leaf_off + leaf_len; // 719 B
@@ -8472,7 +9981,7 @@ mod tests {
         assert_eq!(mid_total_len, 719);
         assert_eq!(top_total_len, 1119);
 
-        let leaf_bytes = vec![0x41u8; leaf_len];
+        let leaf_bytes = fnv_rec.text_bytes.clone();
         let mut mid_bytes = vec![0xCCu8; mid_total_len];
         mid_bytes[..mid_caller_len].fill(0x42);
         mid_bytes[mid_leaf_off..mid_total_len].copy_from_slice(&leaf_bytes);
@@ -8494,11 +10003,11 @@ mod tests {
 
         let leaf_callee_info = VerifiedLinkedCalleeInfo {
             callee_idx: 0,
-            name: "fnv1a_hash_u8".to_string(),
+            name: fnv_rec.canonical_name.clone(),
             depth: 1,
-            ssa_blake3: blake3::hash(b"r28_p1_1:leaf:ssa").to_hex().to_string(),
-            raw_text_blake3: blake3::hash(&leaf_bytes).to_hex().to_string(),
-            text_blake3: hash_pcc_text_bytes(&leaf_bytes),
+            ssa_blake3: fnv_rec.ssa_blake3.clone(),
+            raw_text_blake3: fnv_rec.raw_text_blake3.clone(),
+            text_blake3: fnv_rec.text_blake3.clone(),
             target_offset: mid_leaf_off,
             byte_len: leaf_len,
             arity: 2,
@@ -8529,12 +10038,24 @@ mod tests {
                 },
             ]
         );
+        let mid_src = format!(
+            "fn depth2_mid(buf.u8 %a, %n: i64) -> i64 {{\n  %h = call @fnv1a_hash_u8#{}(%a, %n)\n  ret %h\n}}",
+            fnv_rec.ssa_blake3
+        );
+        let mid_ssa = register_test_scalar_caller(
+            &mut reg,
+            &mid_src,
+            &mid_bytes,
+            depth2_subranges.clone(),
+            64,
+            2,
+        );
 
         let mid_callee_info = VerifiedLinkedCalleeInfo {
             callee_idx: 0,
             name: "depth2_mid".to_string(),
             depth: 2,
-            ssa_blake3: blake3::hash(b"r28_p1_1:mid:ssa").to_hex().to_string(),
+            ssa_blake3: mid_ssa.clone(),
             raw_text_blake3: blake3::hash(&mid_bytes).to_hex().to_string(),
             text_blake3: hash_pcc_text_bytes(&mid_bytes),
             target_offset: top_child_off,
@@ -8577,6 +10098,19 @@ mod tests {
             .map(|r| r.end_offset - r.start_offset)
             .sum();
         assert_eq!(non_pad_sum, 1103);
+        let top_src = format!(
+            "fn depth3_top(buf.u8 %a, %n: i64) -> i64 {{\n  %h = call @depth2_mid#{mid_ssa}(%a, %n)\n  ret %h\n}}"
+        );
+        let top_ssa = register_test_scalar_caller(
+            &mut reg,
+            &top_src,
+            &top_bytes,
+            depth3_subranges,
+            144,
+            3,
+        );
+        let (store_dir, pinned_scalar) = pin_test_scalar_registry("r28_p1_1", &reg);
+        let authority = PinnedLayoutAuthority::new(Some(pinned_scalar), None);
 
         // Place the 1,119 B `depth3_top` image at `base = 0x1000` in a static PVH `ET_EXEC` ELF.
         let mut elf = make_standard_exec_elf(&top_bytes);
@@ -8598,7 +10132,7 @@ mod tests {
             trust_model: "lean4.35-only".to_string(),
             fn_name: "depth3_top".to_string(),
             depth: 3,
-            ssa_blake3: blake3::hash(b"r28_p1_1:top:ssa").to_hex().to_string(),
+            ssa_blake3: top_ssa,
             stmt_blake3: blake3::hash(b"r28_p1_1:top:stmt").to_hex().to_string(),
             semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
             caller_len: top_caller_len,
@@ -8628,11 +10162,12 @@ mod tests {
         };
 
         let receipt_json = serde_json::to_string(&receipt).unwrap();
-        let report = build_coverage_report_with_policy(
+        let report = build_coverage_report_with_authority(
             &elf,
             &[receipt_json.as_str()],
             false,
             StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
         )
         .expect("depth-3 scalar linked coverage report");
 
@@ -8668,6 +10203,54 @@ mod tests {
         );
         check_coverage_gate(&report, &report)
             .expect("depth3_top v2 non-padding coverage report passes gate");
+
+        // R30 P1-F negative controls for depth-3 scalar linked (`depth3_top`, 1,103 vs 1,114 B):
+        // 1. Widening depth-2 child `body_subranges` from `[[0, 661), [672, 719)]` to `[[0, 719)]`
+        //    (trying to claim 1,114 B instead of 1,103 B!) MUST fail closed with
+        //    `E_PCC_REPORT_CHILD_LAYOUT_MISMATCH`!
+        let mut widened_child = receipt.clone();
+        widened_child.callees[0].body_subranges = vec![CodeBodySubrange {
+            start_offset: 0,
+            end_offset: 719,
+        }];
+        let err_widened_child = build_coverage_report_with_authority(
+            &elf,
+            &[serde_json::to_string(&widened_child).unwrap().as_str()],
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
+        )
+        .expect_err("widening depth-2 scalar child body_subranges MUST fail closed");
+        assert_eq!(
+            err_widened_child.code,
+            "E_PCC_REPORT_CHILD_LAYOUT_MISMATCH"
+        );
+
+        // 2. Widening outer `caller_len` from `395` to `400` (claiming 5 B outer padding!) MUST
+        //    fail closed with `E_PCC_REPORT_LAYOUT_MISMATCH`!
+        let mut widened_outer = receipt.clone();
+        widened_outer.caller_len = 400;
+        let err_widened_outer = build_coverage_report_with_authority(
+            &elf,
+            &[serde_json::to_string(&widened_outer).unwrap().as_str()],
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
+        )
+        .expect_err("widening depth3_top caller_len MUST fail closed");
+        assert_eq!(err_widened_outer.code, "E_PCC_REPORT_LAYOUT_MISMATCH");
+
+        // 3. Submitting depth3_top with NO pinned store (`PinnedLayoutAuthority::builtins_only()`)
+        //    MUST fail closed with `E_PCC_REPORT_UNPINNED_CHILD_LAYOUT`!
+        let err_unpinned = build_coverage_report_with_policy(
+            &elf,
+            &[receipt_json.as_str()],
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+        )
+        .expect_err("depth3_top scalar linked receipt with builtins_only() MUST fail closed");
+        assert_eq!(err_unpinned.code, "E_PCC_REPORT_UNPINNED_CHILD_LAYOUT");
+        let _ = fs::remove_dir_all(&store_dir);
     }
 
     #[test]
@@ -8687,6 +10270,8 @@ mod tests {
         let sw_elf_b3 = blake3::hash(&sw_elf).to_hex().to_string();
         let base = 0x1000u64;
 
+        let sw_child_raw = blake3::hash(&sw_child_bytes).to_hex().to_string();
+        let sw_child_ssa = blake3::hash(b"r28_p1_b:sw:mid:ssa").to_hex().to_string();
         let sw_receipt_empty = VerifyStoreWorldPccReceipt {
             schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
             status: "verified".to_string(),
@@ -8712,8 +10297,8 @@ mod tests {
                 callee_idx: 0,
                 name: "kv_batch_apply".to_string(),
                 builtin_kind: None,
-                ssa_blake3: blake3::hash(b"r28_p1_b:sw:mid:ssa").to_hex().to_string(),
-                raw_text_blake3: blake3::hash(&sw_child_bytes).to_hex().to_string(),
+                ssa_blake3: sw_child_ssa.clone(),
+                raw_text_blake3: sw_child_raw.clone(),
                 text_blake3: hash_pcc_text_bytes(&sw_child_bytes),
                 target_offset: 144,
                 byte_len: 762,
@@ -8722,7 +10307,14 @@ mod tests {
                 isa_required: Vec::new(),
                 body_subranges: Vec::new(),
             }],
-            call_sites: Vec::new(),
+            call_sites: vec![VerifiedCallSiteInfo {
+                site_id: "site_0".to_string(),
+                callee_index: 0,
+                callee_fn: "kv_batch_apply".to_string(),
+                callee_code_blake3: sw_child_raw,
+                callee_ssa_blake3: sw_child_ssa,
+                callee_contract_blake3: None,
+            }],
             transitive_isa_required: Vec::new(),
             lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
             lean_ms: 15,

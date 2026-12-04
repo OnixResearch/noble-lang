@@ -7856,7 +7856,7 @@ fn kv_batch_apply(buf.u8 %state, %delta: i64) -> i64 {{
         fs::write(&d2_olean, b"R28_D2_OLEAN").unwrap();
         let vo_d2 = VerifiedOleanBytes::from_private_sandbox_build(&d2_olean).unwrap();
         let pin_1 = StoreWorldPriorPin::Exact(Blake3Hex::parse(&store_b3_1).unwrap());
-        let (d2_rec, _cd2, _store_b3_2) = publish_verified_sw_callee_to_store(
+        let (d2_rec, _cd2, store_b3_2) = publish_verified_sw_callee_to_store(
             &store_dir,
             &d2_ids,
             &vo_d2,
@@ -7916,8 +7916,46 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             Some(&store_2),
         )
         .expect("resolve d3 callees from store");
+        let d3_call_sites =
+            collect_verified_store_world_ssa_call_sites(d3_prog.body(), &d3_verified_callees)
+                .expect("collect d3 call sites from parsed StoreWorld program");
+        let d3_subranges = compute_store_world_body_subranges(131, 906, &d3_verified_callees)
+            .expect("d3 subranges");
 
-        // Feed the actual resolved `d3_verified_callees` straight into `pcc_report` v2 strict report!
+        // Publish depth-3 into the same store so the hash-pinned `PinnedStoreWorldCalleeStore`
+        // anchors BOTH the depth-2 child AND the depth-3 outer layout (`R30 P1-F`)!
+        let d3_raw = blake3::hash(&d3_bytes).to_hex().to_string();
+        let d3_dom = hash_pcc_text_bytes(&d3_bytes);
+        let d3_core = compute_store_world_contract_core_digest(&d3_prog, &d3_raw, &d3_dom);
+        let d3_ids = CanonicalStoreWorldCalleeIds::from_identity_hashes(&d3_core, &d3_dom, sem_b3)
+            .expect("d3 ids");
+        let d3_olean = sandbox.out_olean.join("d3.olean");
+        fs::write(&d3_olean, b"R30_D3_OLEAN").unwrap();
+        let vo_d3 = VerifiedOleanBytes::from_private_sandbox_build(&d3_olean).unwrap();
+        let pin_2 = StoreWorldPriorPin::Exact(Blake3Hex::parse(&store_b3_2).unwrap());
+        let (_d3_rec, _cd3, store_b3_3) = publish_verified_sw_callee_to_store(
+            &store_dir,
+            &d3_ids,
+            &vo_d3,
+            &d3_prog,
+            &d3_bytes,
+            vec![(0, 144)],
+            d3_subranges,
+            sem_b3,
+            "lean4.35+nanoda-8MB+leanchecker-paranoid",
+            &pin_2,
+        )
+        .expect("publish depth-3");
+
+        let pinned_sw = crate::pcc_report::PinnedStoreWorldCalleeStore::load_pinned(
+            &store_dir,
+            &store_b3_3,
+        )
+        .expect("load hash-pinned StoreWorld callee store");
+        let authority = crate::pcc_report::PinnedLayoutAuthority::new(None, Some(pinned_sw));
+
+        // Feed the actual resolved `d3_verified_callees` + real `d3_call_sites` straight into
+        // `pcc_report` v2 strict report with pinned layout authority!
         let elf = make_static_pvh_exec_elf(&d3_bytes);
         let elf_b3 = blake3::hash(&elf).to_hex().to_string();
         let base = 0x1000u64;
@@ -7937,13 +7975,13 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             linked_text_len: 906,
             frame_bytes: d3_prog.frame_bytes(),
             static_stack_bound_bytes: d3_prog.static_stack_bound_bytes(),
-            linked_text_blake3: hash_pcc_text_bytes(&d3_bytes),
-            raw_linked_text_blake3: blake3::hash(&d3_bytes).to_hex().to_string(),
+            linked_text_blake3: d3_dom,
+            raw_linked_text_blake3: d3_raw,
             verified_linked_text_hex: bytes_to_hex(&d3_bytes),
             vaddr_start: base,
             vaddr_end: base + 906,
             callees: d3_verified_callees.clone(),
-            call_sites: Vec::new(),
+            call_sites: d3_call_sites,
             transitive_isa_required: Vec::new(),
             lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
             lean_ms: 19,
@@ -7955,11 +7993,12 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             independent_kernel_recheck: None,
         };
         let receipt_json = serde_json::to_string(&receipt).unwrap();
-        let report = crate::pcc_report::build_coverage_report_with_policy(
+        let report = crate::pcc_report::build_coverage_report_with_authority(
             &elf,
             &[receipt_json.as_str()],
             false,
             crate::pcc_report::StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
         )
         .expect("strict v2 coverage report from real depth-3 StoreWorld resolver");
 
@@ -7988,6 +8027,62 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
         assert_eq!(report.unverified_text_bytes, 22);
         crate::pcc_report::check_coverage_gate(&report, &report)
             .expect("real depth-3 StoreWorld v2 coverage report passes gate");
+
+        // R30 P2-B negative control: empty `call_sites` on non-empty `callees` MUST fail closed!
+        let mut empty_sites_receipt = receipt.clone();
+        empty_sites_receipt.call_sites.clear();
+        let err_empty_sites = crate::pcc_report::build_coverage_report_with_authority(
+            &elf,
+            &[serde_json::to_string(&empty_sites_receipt).unwrap().as_str()],
+            false,
+            crate::pcc_report::StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
+        )
+        .expect_err("empty call_sites with non-empty callees MUST fail closed");
+        assert_eq!(err_empty_sites.code, "E_PCC_REPORT_CALL_SITE_MISMATCH");
+
+        // R30 P1-F negative control: widening depth-2 child `body_subranges` to `[[0, 762)]`
+        // (trying to claim 893/13 instead of 884/22 without altering any ELF byte) MUST fail closed!
+        let mut widened_child_receipt = receipt.clone();
+        widened_child_receipt.callees[0].body_subranges = vec![CodeBodySubrange {
+            start_offset: 0,
+            end_offset: 762,
+        }];
+        let err_widened_child = crate::pcc_report::build_coverage_report_with_authority(
+            &elf,
+            &[serde_json::to_string(&widened_child_receipt).unwrap().as_str()],
+            false,
+            crate::pcc_report::StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
+        )
+        .expect_err("widened child body_subranges MUST fail closed against pinned store");
+        assert_eq!(
+            err_widened_child.code,
+            "E_PCC_REPORT_CHILD_LAYOUT_MISMATCH"
+        );
+
+        // R30 P1-F negative control: widening outer `caller_len` from 131 to 144 MUST fail closed!
+        let mut widened_outer_receipt = receipt.clone();
+        widened_outer_receipt.caller_len = 144;
+        let err_widened_outer = crate::pcc_report::build_coverage_report_with_authority(
+            &elf,
+            &[serde_json::to_string(&widened_outer_receipt).unwrap().as_str()],
+            false,
+            crate::pcc_report::StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
+        )
+        .expect_err("widened outer caller_len MUST fail closed against pinned store");
+        assert_eq!(err_widened_outer.code, "E_PCC_REPORT_LAYOUT_MISMATCH");
+
+        // R30 P1-F negative control: submitting depth-3 without a pinned store MUST fail closed!
+        let err_unpinned = crate::pcc_report::build_coverage_report_with_policy(
+            &elf,
+            &[receipt_json.as_str()],
+            false,
+            crate::pcc_report::StoreWorldCoveragePolicy::StrictMatchElf,
+        )
+        .expect_err("depth-3 composite receipt with builtins_only() MUST fail closed");
+        assert_eq!(err_unpinned.code, "E_PCC_REPORT_UNPINNED_CHILD_LAYOUT");
 
         // Negative controls: empty/missing `body_subranges` MUST fail closed unconditionally!
         let mut empty_callee = d3_verified_callees[0].clone();

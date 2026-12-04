@@ -129,7 +129,7 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         None => {
             return Err(PccElfError::new(
                 "E_USAGE",
-                "coverage-report requires --elf <PATH.elf> [--receipt <RECEIPT.json>]... [--out <REPORT.json>] [--require-independent-kernel] [--require-extraction-policy <strict-match-elf|static-pvh|dynamic-symbol>]",
+                "coverage-report requires --elf <PATH.elf> [--receipt <RECEIPT.json>]... [--out <REPORT.json>] [--require-independent-kernel] [--require-extraction-policy <strict-match-elf|static-pvh|dynamic-symbol>] [--callee-store <PATH> --expected-callee-store-blake3 <64-HEX>] [--store-world-callee-store <PATH> --expected-store-world-callee-store-blake3 <64-HEX>]",
             ));
         }
     };
@@ -142,12 +142,37 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         Some(raw) => StoreWorldCoveragePolicy::parse_cli(&raw)?,
         None => StoreWorldCoveragePolicy::StrictMatchElf,
     };
+    let callee_store = cli_arg_val_checked(rest, "--callee-store")?.map(PathBuf::from);
+    let expected_callee_store_blake3 =
+        cli_arg_val_checked(rest, "--expected-callee-store-blake3")?;
+    let store_world_callee_store =
+        cli_arg_val_checked(rest, "--store-world-callee-store")?.map(PathBuf::from);
+    let expected_store_world_callee_store_blake3 =
+        cli_arg_val_checked(rest, "--expected-store-world-callee-store-blake3")?;
+
+    if callee_store.is_some() != expected_callee_store_blake3.is_some() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_UNPINNED_STORE",
+            "coverage-report requires --callee-store and --expected-callee-store-blake3 to be supplied together",
+        ));
+    }
+    if store_world_callee_store.is_some() != expected_store_world_callee_store_blake3.is_some() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_UNPINNED_STORE",
+            "coverage-report requires --store-world-callee-store and --expected-store-world-callee-store-blake3 to be supplied together",
+        ));
+    }
+
     Ok(CoverageReportArgs {
         elf_path,
         receipt_paths,
         out_path,
         require_independent_kernel,
         extraction_policy,
+        callee_store,
+        expected_callee_store_blake3,
+        store_world_callee_store,
+        expected_store_world_callee_store_blake3,
     })
 }
 
@@ -1756,5 +1781,90 @@ mod tests {
         let parsed_no_cache = parse_verify_elf_pcc_args(&to_args(&with_no_cache))
             .expect("--no-olean-cache on verify-elf-pcc must parse");
         assert!(parsed_no_cache.cold_verify);
+    }
+
+    #[test]
+    fn r30_p1_f_coverage_report_cli_requires_paired_store_pins_and_rejects_mismatched_pin() {
+        let valid_pin = blake3::hash(b"r30-cli-pin").to_hex().to_string();
+
+        // 1. Scalar `--callee-store` without `--expected-callee-store-blake3` -> E_PCC_REPORT_UNPINNED_STORE
+        let err_scalar_no_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--callee-store",
+            "/tmp/scalar_store",
+        ]))
+        .expect_err("unpinned --callee-store MUST fail closed");
+        assert_eq!(err_scalar_no_pin.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        // 2. `--expected-callee-store-blake3` without `--callee-store` -> E_PCC_REPORT_UNPINNED_STORE
+        let err_scalar_pin_only = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--expected-callee-store-blake3",
+            &valid_pin,
+        ]))
+        .expect_err("orphan --expected-callee-store-blake3 MUST fail closed");
+        assert_eq!(err_scalar_pin_only.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        // 3. `--store-world-callee-store` without `--expected-store-world-callee-store-blake3`
+        let err_sw_no_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--store-world-callee-store",
+            "/tmp/sw_store",
+        ]))
+        .expect_err("unpinned --store-world-callee-store MUST fail closed");
+        assert_eq!(err_sw_no_pin.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        // 4. `--expected-store-world-callee-store-blake3` without `--store-world-callee-store`
+        let err_sw_pin_only = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--expected-store-world-callee-store-blake3",
+            &valid_pin,
+        ]))
+        .expect_err("orphan --expected-store-world-callee-store-blake3 MUST fail closed");
+        assert_eq!(err_sw_pin_only.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        // 5. Paired flags parse cleanly and mismatched store BLAKE3 fails closed in `run_coverage_report`!
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-pcc-cli-r30-pin-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let sw_store_dir = tmp_dir.join("sw_store");
+        std::fs::create_dir_all(&sw_store_dir).unwrap();
+        let sw_store = noble_ssa::nssa_store_world_ir::StoreWorldCalleeStore::new();
+        let actual_pin = sw_store
+            .commit_atomic_cas(
+                &sw_store_dir,
+                &noble_ssa::nssa_store_world_ir::StoreWorldPriorPin::Absent,
+            )
+            .expect("commit empty sw store");
+        let wrong_pin = blake3::hash(b"wrong-sw-store-pin").to_hex().to_string();
+        assert_ne!(actual_pin, wrong_pin);
+
+        let args_bad_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            tmp_dir.join("nonexistent.elf").to_str().unwrap(),
+            "--store-world-callee-store",
+            sw_store_dir.to_str().unwrap(),
+            "--expected-store-world-callee-store-blake3",
+            &wrong_pin,
+        ]))
+        .expect("paired store + pin flags must parse");
+        assert_eq!(args_bad_pin.store_world_callee_store, Some(sw_store_dir.clone()));
+        assert_eq!(
+            args_bad_pin.expected_store_world_callee_store_blake3.as_deref(),
+            Some(wrong_pin.as_str())
+        );
+
+        let err_mismatch = run_coverage_report(&args_bad_pin)
+            .expect_err("mismatched --expected-store-world-callee-store-blake3 MUST fail closed");
+        assert_eq!(err_mismatch.code, "E_PCC_REPORT_STORE_PIN_MISMATCH");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
