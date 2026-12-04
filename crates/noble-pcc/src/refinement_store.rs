@@ -15,17 +15,18 @@
 //!   sites across `.nssa` files with deterministic dry-run/apply diffs and a `propagation_blake3` receipt.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_module::lower_nssa_module_to_llvm;
-use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
+use noble_ssa::pcc_ssa::{hash_pcc_text_bytes, PccMemParamKind};
 use noble_ssa::ssa_surface::{alpha_normalize_ssa, lower_noble_ssa_to_native_llvm};
 
 use crate::linkset::{PCC_TRUST_MODEL_DUAL_KERNEL, PCC_TRUST_MODEL_LEAN_ONLY};
@@ -33,8 +34,9 @@ use crate::pcc_elf::{
     hash_pcc_ssa_source, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
     PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
 };
+use crate::pcc_leaf::{ExpectedManifestPin, ManifestFileLock};
 use crate::pcc_mem::{
-    derive_scalar_stack_bound_bytes, derive_static_stack_bound_bytes, derive_unbounded_loop_spec,
+    derive_scalar_stack_bound_bytes, derive_unbounded_loop_spec, derive_vector_stack_bound_bytes,
     parse_pcc_mem_ssa_function, recompute_mem_stmt_blake3, IndependentKernelRecheckReport,
     ProofMode, VerifyMemPccReceipt, ANCHORED_AVX2_SOURCE_CLOSURE, ANCHORED_AVX512_SOURCE_CLOSURE,
     ANCHORED_SOURCE_CLOSURE, PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3,
@@ -49,6 +51,7 @@ pub const REFINEMENT_RECORD_DOMAIN: &str = "noble-refinement-record/v1";
 pub const REFINEMENT_PROOF_DOMAIN: &str = "noble-refinement-proof/v1";
 pub const REFINEMENT_STORE_DOMAIN: &str = "noble-refinement-store/v1";
 pub const FN_ENTRY_IDENTITY_DOMAIN: &str = "noble-fn-entry/v1";
+pub const MODULE_ENTRY_IR_IDENTITY_DOMAIN: &str = "noble-module-entry-ir/v1";
 pub const REFINEMENT_DIRECTION_REFINES: &str = "refines";
 
 pub const NAMESPACE_MANIFEST_SCHEMA: &str = "noble-namespace/v1";
@@ -296,6 +299,11 @@ pub const E_CALL_NATIVE_IMPL_MISMATCH: &str = "E_CALL_NATIVE_IMPL_MISMATCH";
 pub const E_CALL_PRECOND_LEN_OUT_OF_NATIVE_SCOPE: &str = "E_CALL_PRECOND_LEN_OUT_OF_NATIVE_SCOPE";
 pub const E_CALL_PRECOND_ISA_UNSUPPORTED: &str = "E_CALL_PRECOND_ISA_UNSUPPORTED";
 pub const E_CALL_STORE_PIN_REQUIRED: &str = "E_CALL_STORE_PIN_REQUIRED";
+pub const E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED: &str = "E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED";
+pub const E_CALL_ABI_SIGNATURE_MISMATCH: &str = "E_CALL_ABI_SIGNATURE_MISMATCH";
+pub const E_CALL_PRECOND_ALIGNMENT: &str = "E_CALL_PRECOND_ALIGNMENT";
+pub const E_REFINEMENT_STORE_UNEXPECTED_EXISTING: &str = "E_REFINEMENT_STORE_UNEXPECTED_EXISTING";
+pub const E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH: &str = "E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH";
 pub const TRUST_MODEL_PINNED_PROVER: &str = "pinned-prover";
 pub const TRUST_MODEL_UNPINNED_DEV: &str = "unpinned-dev";
 
@@ -389,11 +397,68 @@ impl std::fmt::Display for RefinementError {
 // Directed Signed Refinement Store Data Structures
 // ---------------------------------------------------------------------------
 
-/// Canonical alpha-normalized BLAKE3 digest of a `.nssa` source snapshot (`noble-ssa-alpha/v1`),
-/// matching BOTH `ssa_surface::lower_noble_ssa_to_native_llvm` and `lower_nssa_for_refinement`.
+/// Canonical alpha-normalized BLAKE3 digest of a single-function `ssa_surface` `.nssa` source
+/// snapshot (`noble-ssa-alpha/v1`), matching `ssa_surface::lower_noble_ssa_to_native_llvm`.
 pub fn canonical_nssa_source_hash(src: &str) -> String {
     let alpha_src = alpha_normalize_ssa(src);
     blake3_domain("noble-ssa-alpha/v1", alpha_src.as_bytes())
+}
+
+/// Canonicalizes a pre-opt lowered multi-function `.nssa` module's LLVM IR for content-addressed
+/// entry identity hashing, stripping only file-path/source-filename header lines while retaining
+/// ALL resolved `#hex` callees, types, constants, and function bodies (`R41-P1-1`).
+pub fn canonicalize_module_llvm_ir_for_entry_hash(llvm_x86_64_ir: &str) -> String {
+    llvm_x86_64_ir
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("; Noble multi-function .nssa module ")
+                && !trimmed.starts_with("; ModuleID =")
+                && !trimmed.starts_with("source_filename =")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Cryptographically binds a selected entry function name into a lowered multi-function `.nssa`
+/// module's pre-opt LLVM IR (`BLAKE3("noble-module-entry-ir/v1", canon_ir || "\0" || fn_name)`),
+/// preserving ALL resolved `#hex` callee identities and NEVER stripping `#hex` via
+/// `alpha_normalize_ssa` (`R41-P1-1`).
+pub fn compute_module_entry_ir_hash(llvm_x86_64_ir: &str, fn_name: &str) -> String {
+    let canon_ir = canonicalize_module_llvm_ir_for_entry_hash(llvm_x86_64_ir);
+    let mut payload = Vec::with_capacity(canon_ir.len() + 1 + fn_name.len());
+    payload.extend_from_slice(canon_ir.as_bytes());
+    payload.push(0u8);
+    payload.extend_from_slice(fn_name.as_bytes());
+    blake3_domain(MODULE_ENTRY_IR_IDENTITY_DOMAIN, &payload)
+}
+
+/// Detects any inline `#<hex>` callee token outside `//` line comments so the single-function
+/// `ssa_surface` path can NEVER silently strip `#hex` via `alpha_normalize_ssa` (`R41-P1-1`).
+fn contains_inline_hash_callee_token(src: &str) -> bool {
+    for line in src.lines() {
+        let code = line.split("//").next().unwrap_or(line);
+        let bytes = code.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'#' {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                    j += 1;
+                }
+                let hex_len = j - (i + 1);
+                let trailing_boundary = j == bytes.len()
+                    || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
+                if hex_len >= 4 && trailing_boundary {
+                    return true;
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    false
 }
 
 /// Cryptographically binds a selected entry function name into a lowered module's content hash
@@ -406,6 +471,747 @@ pub fn compute_entry_bound_fn_hash(module_content_hash: &str, fn_name: &str) -> 
     payload.push(0u8);
     payload.extend_from_slice(fn_name.as_bytes());
     blake3_domain(FN_ENTRY_IDENTITY_DOMAIN, &payload)
+}
+
+/// Closed CFG coverage classification committed exhaustively into every [`RefinementRecord`] and
+/// `record_blake3` (`R41-P1-3`).
+///
+/// Alive2's `--src-unroll`/`--tgt-unroll` is a CFG back-edge unrolling operation with a sink —
+/// NEVER induction over Noble's `rdx_len`. Therefore:
+/// - [`Alive2CfgCoverage::LoopFreeBothSides`]: BOTH optimized LLVM IR functions for `@<fn_name>`
+///   contain zero CFG cycles -> Alive2 certifies 100% of the domain unconditionally.
+/// - [`Alive2CfgCoverage::IdenticalOptimizedIr`]: post-opt reference and implementation IR are
+///   canonical-identical -> reflexive equivalence holds across 100% of the domain unconditionally.
+/// - [`Alive2CfgCoverage::UnrolledDiagnosticOnly`]: at least one side contains a residual LLVM
+///   CFG loop and optimized IR differs -> diagnostic ONLY; `resolve_and_check_call` ALWAYS fails
+///   closed with `E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED` for every `rdx_len`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Alive2CfgCoverage {
+    LoopFreeBothSides,
+    IdenticalOptimizedIr,
+    UnrolledDiagnosticOnly {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unroll_factor: Option<u32>,
+    },
+}
+
+impl Alive2CfgCoverage {
+    pub fn is_call_admissible(&self) -> bool {
+        match self {
+            Alive2CfgCoverage::LoopFreeBothSides | Alive2CfgCoverage::IdenticalOptimizedIr => true,
+            Alive2CfgCoverage::UnrolledDiagnosticOnly { unroll_factor: _ } => false,
+        }
+    }
+}
+
+/// Verified non-interleaved fixed 3-argument ABI alignment profile (`rdi`, `rsi`, `rdx`) matching
+/// `X86_64LoopInv.unboundedPrecond` (`R41-P1-4`, `R41-P1-5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedFixedAbiProfile {
+    pub rdi_align_bytes: u64,
+    pub rsi_align_bytes: u64,
+}
+
+/// Validates that `ssa_src` for `fn_name` has the exact non-interleaved fixed 3-argument ABI
+/// matching `X86_64LoopInv.unboundedPrecond` (param 0 `rdi`: `BufU8`/`BufWord64`, param 1 `rsi`:
+/// `BufWord64`/`BufU8`, param 2 `rdx`: `I64`), returning required per-pointer alignments
+/// (`BufU8 => 1`, `BufWord64 => 8`) or failing closed with `E_CALL_ABI_SIGNATURE_MISMATCH`
+/// (`R41-P1-4`, `R41-P1-5`).
+pub fn validate_fixed_unbounded_abi_and_alignments(
+    ssa_src: &str,
+    fn_name: &str,
+) -> Result<VerifiedFixedAbiProfile, RefinementError> {
+    let ssa_fn = parse_pcc_mem_ssa_function(ssa_src, fn_name).map_err(|e| {
+        RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            format!(
+                "function `{fn_name}` failed fixed unbounded ABI parse (expected exact 3-arg `(buf/buf.u8, buf/buf.u8, i64)`): {}",
+                e.message
+            ),
+        )
+    })?;
+    if ssa_fn.params.len() != 3 {
+        return Err(RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            format!(
+                "function `{fn_name}` has {} parameters (expected exact 3-argument fixed ABI `(buf/buf.u8, buf/buf.u8, i64)`)",
+                ssa_fn.params.len()
+            ),
+        ));
+    }
+    let rdi_align_bytes = match ssa_fn.params[0].kind {
+        PccMemParamKind::BufU8 => 1,
+        PccMemParamKind::BufWord64 => 8,
+        PccMemParamKind::I64 => {
+            return Err(RefinementError::new(
+                E_CALL_ABI_SIGNATURE_MISMATCH,
+                format!(
+                    "function `{fn_name}` param 0 (`{}`) is scalar `i64` (interleaved scalar-before-buffer ABI forbidden; expected `buf.u8` or `buf` in rdi)",
+                    ssa_fn.params[0].name
+                ),
+            ));
+        }
+    };
+    let rsi_align_bytes = match ssa_fn.params[1].kind {
+        PccMemParamKind::BufWord64 => 8,
+        PccMemParamKind::BufU8 => 1,
+        PccMemParamKind::I64 => {
+            return Err(RefinementError::new(
+                E_CALL_ABI_SIGNATURE_MISMATCH,
+                format!(
+                    "function `{fn_name}` param 1 (`{}`) is scalar `i64` (interleaved scalar-before-buffer ABI forbidden; expected `buf` or `buf.u8` in rsi)",
+                    ssa_fn.params[1].name
+                ),
+            ));
+        }
+    };
+    match ssa_fn.params[2].kind {
+        PccMemParamKind::I64 => {}
+        other => {
+            return Err(RefinementError::new(
+                E_CALL_ABI_SIGNATURE_MISMATCH,
+                format!(
+                    "function `{fn_name}` param 2 (`{}`) has kind `{other:?}` (expected scalar `i64` in rdx)",
+                    ssa_fn.params[2].name
+                ),
+            ));
+        }
+    }
+    Ok(VerifiedFixedAbiProfile {
+        rdi_align_bytes,
+        rsi_align_bytes,
+    })
+}
+
+/// Validates the raw `.nssa` `fn <fn_name>(...) -> i64` declaration parameter order directly in
+/// source text (works for both `ssa_surface` and multi-function `nssa_module` reference files),
+/// preventing `ssa_surface`/`nssa_module` buffer-before-scalar reordering from masking an
+/// interleaved signature (`R41-P1-4`).
+fn validate_nssa_fn_header_fixed_unbounded_abi(
+    ssa_src: &str,
+    fn_name: &str,
+) -> Result<VerifiedFixedAbiProfile, RefinementError> {
+    let stripped: String = ssa_src
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let bytes = stripped.as_bytes();
+    let mut i = 0usize;
+    let mut found_params: Option<String> = None;
+    while i < bytes.len() {
+        let rest = &stripped[i..];
+        let at_word_start =
+            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if at_word_start && rest.starts_with("fn") {
+            let after_fn = &rest[2..];
+            if after_fn
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_whitespace())
+            {
+                let trimmed_after_fn = after_fn.trim_start();
+                if let Some(after_name) = trimmed_after_fn.strip_prefix(fn_name) {
+                    let next_ok = after_name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_whitespace() || c == '(');
+                    if next_ok {
+                        let after_name_ws = after_name.trim_start();
+                        if let Some(after_lparen) = after_name_ws.strip_prefix('(') {
+                            let Some(close_idx) = after_lparen.find(')') else {
+                                return Err(RefinementError::new(
+                                    E_CALL_ABI_SIGNATURE_MISMATCH,
+                                    format!("unclosed parameter list for `{fn_name}` in .nssa source"),
+                                ));
+                            };
+                            let params_str = after_lparen[..close_idx].to_string();
+                            let after_rparen = after_lparen[close_idx + 1..].trim_start();
+                            let Some(after_arrow) = after_rparen.strip_prefix("->") else {
+                                return Err(RefinementError::new(
+                                    E_CALL_ABI_SIGNATURE_MISMATCH,
+                                    format!("missing `-> i64` return type on `{fn_name}` in .nssa source"),
+                                ));
+                            };
+                            let ret_tok = after_arrow
+                                .trim_start()
+                                .split(|c: char| c.is_ascii_whitespace() || c == '{')
+                                .next()
+                                .unwrap_or("");
+                            if ret_tok != "i64" {
+                                return Err(RefinementError::new(
+                                    E_CALL_ABI_SIGNATURE_MISMATCH,
+                                    format!("function `{fn_name}` return type `{ret_tok}` != `i64`"),
+                                ));
+                            }
+                            if found_params.is_some() {
+                                return Err(RefinementError::new(
+                                    E_CALL_ABI_SIGNATURE_MISMATCH,
+                                    format!("duplicate function definition `{fn_name}` in .nssa source"),
+                                ));
+                            }
+                            found_params = Some(params_str);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let params_str = found_params.ok_or_else(|| {
+        RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            format!("function header `{fn_name}` not found in .nssa source"),
+        )
+    })?;
+    let params: Vec<&str> = params_str
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if params.len() != 3 {
+        return Err(RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            format!(
+                "function `{fn_name}` source header has {} params (expected exact 3-arg `(buf/buf.u8, buf/buf.u8, i64)`)",
+                params.len()
+            ),
+        ));
+    }
+
+    let parse_buf_param_align = |raw: &str, pos: usize| -> Result<u64, RefinementError> {
+        let toks: Vec<&str> = raw.split_whitespace().collect();
+        if toks.len() == 2 && toks[1].starts_with('%') {
+            match toks[0] {
+                "buf.u8" => return Ok(1),
+                "buf" => return Ok(8),
+                _ => {}
+            }
+        }
+        Err(RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            format!(
+                "function `{fn_name}` param {pos} `{raw}` is not a non-interleaved buffer parameter (`buf.u8 %name` or `buf %name`)"
+            ),
+        ))
+    };
+
+    let rdi_align_bytes = parse_buf_param_align(params[0], 0)?;
+    let rsi_align_bytes = parse_buf_param_align(params[1], 1)?;
+
+    let p2_parts: Vec<&str> = params[2].split(':').map(str::trim).collect();
+    if p2_parts.len() != 2 || !p2_parts[0].starts_with('%') || p2_parts[1] != "i64" {
+        return Err(RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            format!(
+                "function `{fn_name}` param 2 `{}` must be scalar `%name: i64`",
+                params[2]
+            ),
+        ));
+    }
+
+    Ok(VerifiedFixedAbiProfile {
+        rdi_align_bytes,
+        rsi_align_bytes,
+    })
+}
+
+fn find_llvm_fn_symbol_pos(header: &str, fn_name: &str) -> Option<(usize, usize)> {
+    let unquoted = format!("@{fn_name}");
+    let quoted = format!("@\"{fn_name}\"");
+    for pat in [&unquoted, &quoted] {
+        let mut offset = 0usize;
+        while let Some(rel) = header[offset..].find(pat.as_str()) {
+            let start = offset + rel;
+            let end = start + pat.len();
+            let left_ok = start == 0
+                || header.as_bytes()[start - 1].is_ascii_whitespace()
+                || header.as_bytes()[start - 1] == b'*';
+            let after = header[end..].trim_start();
+            if left_ok && after.starts_with('(') {
+                let lparen_idx = end + (header[end..].len() - after.len());
+                return Some((start, lparen_idx));
+            }
+            offset = end;
+        }
+    }
+    None
+}
+
+fn extract_llvm_fn_header_and_body(
+    ir: &str,
+    fn_name: &str,
+    err_code: &str,
+) -> Result<(String, Vec<String>), RefinementError> {
+    let lines: Vec<&str> = ir.lines().collect();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let stripped = lines[idx].split(';').next().unwrap_or("").trim();
+        if stripped.starts_with("define ") {
+            let mut header = stripped.to_string();
+            let mut cur = idx;
+            while !header.contains('{') {
+                cur += 1;
+                if cur >= lines.len() {
+                    return Err(RefinementError::new(
+                        err_code,
+                        format!("unterminated LLVM IR `define` header while scanning for `@{fn_name}`"),
+                    ));
+                }
+                let next_s = lines[cur].split(';').next().unwrap_or("").trim();
+                if !next_s.is_empty() {
+                    header.push(' ');
+                    header.push_str(next_s);
+                }
+            }
+            if find_llvm_fn_symbol_pos(&header, fn_name).is_some() {
+                let mut body = Vec::new();
+                if let Some(brace_pos) = header.find('{') {
+                    let trailing = header[brace_pos + 1..].trim();
+                    if !trailing.is_empty() {
+                        if trailing == "}" {
+                            return Ok((header[..brace_pos].trim().to_string(), body));
+                        }
+                        body.push(trailing.to_string());
+                    }
+                    let header_only = header[..brace_pos].trim().to_string();
+                    cur += 1;
+                    while cur < lines.len() {
+                        let b_stripped = lines[cur].split(';').next().unwrap_or("").trim();
+                        if b_stripped == "}" {
+                            return Ok((header_only, body));
+                        }
+                        body.push(lines[cur].to_string());
+                        cur += 1;
+                    }
+                    return Err(RefinementError::new(
+                        err_code,
+                        format!("unterminated LLVM IR body for `@{fn_name}` (missing closing `}}`)"),
+                    ));
+                }
+            }
+            idx = cur + 1;
+        } else {
+            idx += 1;
+        }
+    }
+    Err(RefinementError::new(
+        err_code,
+        format!("function `@{fn_name}` definition not found in LLVM IR"),
+    ))
+}
+
+fn split_top_level_commas(s: &str) -> Result<Vec<String>, RefinementError> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '(' => {
+                paren += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                paren = paren.checked_sub(1).ok_or_else(|| {
+                    RefinementError::new(E_CALL_ABI_SIGNATURE_MISMATCH, "unbalanced `)` in LLVM IR signature")
+                })?;
+                cur.push(ch);
+            }
+            '{' => {
+                brace += 1;
+                cur.push(ch);
+            }
+            '}' => {
+                brace = brace.checked_sub(1).ok_or_else(|| {
+                    RefinementError::new(E_CALL_ABI_SIGNATURE_MISMATCH, "unbalanced `}` in LLVM IR signature")
+                })?;
+                cur.push(ch);
+            }
+            '[' => {
+                bracket += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                bracket = bracket.checked_sub(1).ok_or_else(|| {
+                    RefinementError::new(E_CALL_ABI_SIGNATURE_MISMATCH, "unbalanced `]` in LLVM IR signature")
+                })?;
+                cur.push(ch);
+            }
+            '<' => {
+                angle += 1;
+                cur.push(ch);
+            }
+            '>' => {
+                angle = angle.checked_sub(1).ok_or_else(|| {
+                    RefinementError::new(E_CALL_ABI_SIGNATURE_MISMATCH, "unbalanced `>` in LLVM IR signature")
+                })?;
+                cur.push(ch);
+            }
+            ',' if paren == 0 && brace == 0 && bracket == 0 && angle == 0 => {
+                let item = cur.trim().to_string();
+                if !item.is_empty() {
+                    out.push(item);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if paren != 0 || brace != 0 || bracket != 0 || angle != 0 {
+        return Err(RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            "unbalanced delimiter in LLVM IR parameter list",
+        ));
+    }
+    let tail = cur.trim().to_string();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    Ok(out)
+}
+
+fn parse_llvm_ptr_param_align(
+    param: &str,
+    fn_name: &str,
+    pos: usize,
+    role: &str,
+) -> Result<u64, RefinementError> {
+    let toks: Vec<&str> = param.split_whitespace().collect();
+    if toks.first().copied() != Some("ptr") {
+        return Err(RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            format!(
+                "{role} LLVM IR `@{fn_name}` param {pos} `{param}` is not `ptr` (required `(ptr, ptr, i64)`)"
+            ),
+        ));
+    }
+    let mut max_align = 1u64;
+    let mut idx = 1usize;
+    while idx < toks.len() {
+        if toks[idx] == "align" {
+            let Some(val_str) = toks.get(idx + 1) else {
+                return Err(RefinementError::new(
+                    E_CALL_ABI_SIGNATURE_MISMATCH,
+                    format!("{role} LLVM IR `@{fn_name}` param {pos} has trailing `align` without integer"),
+                ));
+            };
+            let align = val_str.parse::<u64>().map_err(|_| {
+                RefinementError::new(
+                    E_CALL_ABI_SIGNATURE_MISMATCH,
+                    format!("{role} LLVM IR `@{fn_name}` param {pos} has invalid align `{val_str}`"),
+                )
+            })?;
+            if !align.is_power_of_two() {
+                return Err(RefinementError::new(
+                    E_CALL_ABI_SIGNATURE_MISMATCH,
+                    format!("{role} LLVM IR `@{fn_name}` param {pos} has non-power-of-two align `{align}`"),
+                ));
+            }
+            max_align = max_align.max(align);
+            idx += 2;
+            continue;
+        }
+        if let Some(inner) = toks[idx]
+            .strip_prefix("align(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let align = inner.parse::<u64>().map_err(|_| {
+                RefinementError::new(
+                    E_CALL_ABI_SIGNATURE_MISMATCH,
+                    format!("{role} LLVM IR `@{fn_name}` param {pos} has invalid `align({inner})`"),
+                )
+            })?;
+            if !align.is_power_of_two() {
+                return Err(RefinementError::new(
+                    E_CALL_ABI_SIGNATURE_MISMATCH,
+                    format!("{role} LLVM IR `@{fn_name}` param {pos} has non-power-of-two `align({align})`"),
+                ));
+            }
+            max_align = max_align.max(align);
+        }
+        idx += 1;
+    }
+    Ok(max_align)
+}
+
+/// Verifies that the lowered LLVM IR signature for `@<fn_name>` has exact parameter types
+/// `(ptr, ptr, i64)` returning `i64`, AND that any `align N` attribute on param 0 is
+/// `<= expected.rdi_align_bytes` and on param 1 is `<= expected.rsi_align_bytes` -> else FAILS
+/// CLOSED with `E_CALL_ABI_SIGNATURE_MISMATCH` (`R41-P1-4`, `R41-P1-5`).
+pub fn verify_llvm_ir_fixed_unbounded_abi(
+    ir: &str,
+    fn_name: &str,
+    expected: VerifiedFixedAbiProfile,
+    role: &str,
+) -> Result<(), RefinementError> {
+    let (header, _body) =
+        extract_llvm_fn_header_and_body(ir, fn_name, E_CALL_ABI_SIGNATURE_MISMATCH)?;
+    let (sym_start, lparen_idx) = find_llvm_fn_symbol_pos(&header, fn_name).ok_or_else(|| {
+        RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            format!("{role} LLVM IR missing `@{fn_name}(...)` definition header"),
+        )
+    })?;
+    let ret_prefix = header[..sym_start].trim();
+    if ret_prefix.split_whitespace().last() != Some("i64") {
+        return Err(RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            format!("{role} LLVM IR `@{fn_name}` return type must be `i64` (got `{ret_prefix}`)"),
+        ));
+    }
+    let after_lparen = &header[lparen_idx + 1..];
+    let mut depth = 1usize;
+    let mut rparen_rel = None;
+    for (rel, ch) in after_lparen.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    rparen_rel = Some(rel);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let rparen_rel = rparen_rel.ok_or_else(|| {
+        RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            format!("{role} LLVM IR `@{fn_name}` has unclosed parameter list"),
+        )
+    })?;
+    let params = split_top_level_commas(&after_lparen[..rparen_rel])?;
+    if params.len() != 3 {
+        return Err(RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            format!(
+                "{role} LLVM IR `@{fn_name}` has {} parameters (expected exact `(ptr, ptr, i64)`)",
+                params.len()
+            ),
+        ));
+    }
+    let p0_align = parse_llvm_ptr_param_align(&params[0], fn_name, 0, role)?;
+    let p1_align = parse_llvm_ptr_param_align(&params[1], fn_name, 1, role)?;
+    if params[2].split_whitespace().next() != Some("i64") {
+        return Err(RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            format!(
+                "{role} LLVM IR `@{fn_name}` param 2 `{}` is not `i64` (expected `(ptr, ptr, i64)`)",
+                params[2]
+            ),
+        ));
+    }
+    if p0_align > expected.rdi_align_bytes {
+        return Err(RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            format!(
+                "{role} LLVM IR `@{fn_name}` param 0 assumes align {p0_align} > committed rdi_align_bytes {}",
+                expected.rdi_align_bytes
+            ),
+        ));
+    }
+    if p1_align > expected.rsi_align_bytes {
+        return Err(RefinementError::new(
+            E_CALL_ABI_SIGNATURE_MISMATCH,
+            format!(
+                "{role} LLVM IR `@{fn_name}` param 1 assumes align {p1_align} > committed rsi_align_bytes {}",
+                expected.rsi_align_bytes
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_llvm_bb_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_llvm_block_label_def(stripped_line: &str) -> Option<String> {
+    let before_colon = stripped_line.strip_suffix(':')?;
+    if before_colon.is_empty() || before_colon.contains('=') {
+        return None;
+    }
+    if before_colon.starts_with('"') && before_colon.ends_with('"') && before_colon.len() >= 2 {
+        return Some(normalize_llvm_bb_label(before_colon));
+    }
+    if before_colon
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'-'))
+    {
+        return Some(before_colon.to_string());
+    }
+    None
+}
+
+fn line_has_llvm_word(line: &str, word: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = line[offset..].find(word) {
+        let start = offset + rel;
+        let end = start + word.len();
+        let left_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let right_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn extract_llvm_label_targets(stripped_line: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let bytes = stripped_line.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = stripped_line[offset..].find("label") {
+        let start = offset + rel;
+        let end = start + 5;
+        let left_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        if left_ok && end < bytes.len() && bytes[end].is_ascii_whitespace() {
+            let mut pos = end;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < bytes.len() && bytes[pos] == b'%' {
+                pos += 1;
+                if pos < bytes.len() && bytes[pos] == b'"' {
+                    let q_start = pos;
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos] != b'"' {
+                        pos += 1;
+                    }
+                    if pos < bytes.len() {
+                        pos += 1;
+                        targets.push(normalize_llvm_bb_label(&stripped_line[q_start..pos]));
+                    }
+                } else {
+                    let id_start = pos;
+                    while pos < bytes.len()
+                        && (bytes[pos].is_ascii_alphanumeric()
+                            || matches!(bytes[pos], b'_' | b'.' | b'$' | b'-'))
+                    {
+                        pos += 1;
+                    }
+                    if pos > id_start {
+                        targets.push(stripped_line[id_start..pos].to_string());
+                    }
+                }
+                offset = pos;
+                continue;
+            }
+        }
+        offset = end;
+    }
+    targets
+}
+
+/// Deterministic LLVM IR CFG cycle/back-edge checker for `@<fn_name>` (`R41-P1-3`).
+///
+/// Parses basic block labels and all `label %<target>` branch/switch/invoke/catch targets inside
+/// `define ... @<fn_name>(...)` and runs standard 3-color DFS cycle detection. Returns `Ok(false)`
+/// (fail-closed) on ANY CFG cycle, self-loop, self-recursive call, unparseable `indirectbr` /
+/// `callbr` / `blockaddress`, or unresolved branch target.
+pub fn llvm_ir_function_is_loop_free(ir: &str, fn_name: &str) -> Result<bool, RefinementError> {
+    let (_header, body_lines) = extract_llvm_fn_header_and_body(ir, fn_name, "E_LOWER_FAILED")?;
+    let mut blocks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut block_order: Vec<String> = Vec::new();
+    let mut current_block: Option<String> = None;
+
+    for raw_line in &body_lines {
+        let stripped = raw_line.split(';').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if let Some(label) = parse_llvm_block_label_def(stripped) {
+            if !blocks.contains_key(&label) {
+                blocks.insert(label.clone(), Vec::new());
+                block_order.push(label.clone());
+            }
+            current_block = Some(label);
+            continue;
+        }
+        let cur_label = match &current_block {
+            Some(l) => l.clone(),
+            None => {
+                let implicit = "__entry__".to_string();
+                blocks.insert(implicit.clone(), Vec::new());
+                block_order.push(implicit.clone());
+                current_block = Some(implicit.clone());
+                implicit
+            }
+        };
+        if line_has_llvm_word(stripped, "indirectbr")
+            || line_has_llvm_word(stripped, "callbr")
+            || line_has_llvm_word(stripped, "blockaddress")
+        {
+            return Ok(false);
+        }
+        // Reject self-recursion (`call ... @<fn_name>(...)`) conservatively as a cycle.
+        if (line_has_llvm_word(stripped, "call") || line_has_llvm_word(stripped, "invoke"))
+            && find_llvm_fn_symbol_pos(stripped, fn_name).is_some()
+        {
+            return Ok(false);
+        }
+        let targets = extract_llvm_label_targets(stripped);
+        if !targets.is_empty() {
+            if let Some(edges) = blocks.get_mut(&cur_label) {
+                edges.extend(targets);
+            }
+        }
+    }
+
+    // Any unresolved target label fails closed as non-loop-free.
+    for edges in blocks.values() {
+        for target in edges {
+            if !blocks.contains_key(target) {
+                return Ok(false);
+            }
+        }
+    }
+
+    // Standard 3-color DFS cycle detection: 0 = White, 1 = Gray, 2 = Black.
+    let mut color: BTreeMap<&str, u8> = BTreeMap::new();
+    fn dfs<'a>(
+        node: &'a str,
+        blocks: &'a BTreeMap<String, Vec<String>>,
+        color: &mut BTreeMap<&'a str, u8>,
+    ) -> bool {
+        color.insert(node, 1);
+        if let Some(edges) = blocks.get(node) {
+            for next in edges {
+                match color.get(next.as_str()).copied().unwrap_or(0) {
+                    1 => return false, // Back-edge or self-loop!
+                    0 if !dfs(next.as_str(), blocks, color) => return false,
+                    _ => {}
+                }
+            }
+        }
+        color.insert(node, 2);
+        true
+    }
+
+    for node in &block_order {
+        if color.get(node.as_str()).copied().unwrap_or(0) == 0
+            && !dfs(node.as_str(), &blocks, &mut color)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn validate_fn_name(fn_name: &str, err_code: &str) -> Result<(), RefinementError> {
@@ -478,24 +1284,28 @@ pub enum RefinementCallAdmissionContract {
     RefinementOnly,
     /// Native machine-code PCC fixed-output-footprint contract authenticated from a verified
     /// `VerifyMemPccReceipt` (`ProofMode::Unbounded | Avx2Unbounded | Avx512Unbounded`) AND a
-    /// hash-pinned `PinnedMemProofManifest` (`R40-P1-1`, `R40-P1-2`, `R40-P1-3`).
+    /// hash-pinned `PinnedMemProofManifest` (`R40-P1-1`, `R40-P1-2`, `R40-P1-3`, `R41-P1-1`,
+    /// `R41-P1-4`, `R41-P1-5`).
     NativePccFixedOut {
         code_blake3: String,
         stmt_blake3: String,
         semantics_blake3: String,
         export_blake3: String,
         certified_impl_entry_hash: String,
+        certified_raw_ssa_blake3: String,
         native_max_admissible_len: u64,
         required_out_bytes: u64,
         required_stack_bytes: u64,
+        rdi_align_bytes: u64,
+        rsi_align_bytes: u64,
         independent_kernel_verified: bool,
     },
 }
 
 impl RefinementCallAdmissionContract {
     /// Returns `true` ONLY for a `NativePccFixedOut` contract with
-    /// `independent_kernel_verified == true`, valid `native_max_admissible_len`, and
-    /// non-placeholder 64-hex pinned digests.
+    /// `independent_kernel_verified == true`, valid `native_max_admissible_len`, valid power-of-two
+    /// alignments, and non-placeholder 64-hex pinned digests.
     pub fn is_native_pcc_call_admissible(&self) -> bool {
         match self {
             RefinementCallAdmissionContract::RefinementOnly => false,
@@ -505,13 +1315,18 @@ impl RefinementCallAdmissionContract {
                 semantics_blake3,
                 export_blake3,
                 certified_impl_entry_hash,
+                certified_raw_ssa_blake3,
                 native_max_admissible_len,
                 required_out_bytes: _,
                 required_stack_bytes: _,
+                rdi_align_bytes,
+                rsi_align_bytes,
                 independent_kernel_verified,
             } => {
                 *independent_kernel_verified
                     && *native_max_admissible_len <= DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN
+                    && rdi_align_bytes.is_power_of_two()
+                    && rsi_align_bytes.is_power_of_two()
                     && validate_non_placeholder_digest(code_blake3, "code_blake3").is_ok()
                     && validate_non_placeholder_digest(stmt_blake3, "stmt_blake3").is_ok()
                     && validate_non_placeholder_digest(semantics_blake3, "semantics_blake3").is_ok()
@@ -519,6 +1334,11 @@ impl RefinementCallAdmissionContract {
                     && validate_non_placeholder_digest(
                         certified_impl_entry_hash,
                         "certified_impl_entry_hash",
+                    )
+                    .is_ok()
+                    && validate_non_placeholder_digest(
+                        certified_raw_ssa_blake3,
+                        "certified_raw_ssa_blake3",
                     )
                     .is_ok()
                     && is_pinned_fixed_out_mem_semantics(semantics_blake3)
@@ -529,7 +1349,8 @@ impl RefinementCallAdmissionContract {
 
 /// Verifier-authenticated native PCC call-contract binding derived strictly from a verified
 /// [`VerifyMemPccReceipt`], its matching `.nssa` source, AND a hash-pinned
-/// [`PinnedMemProofManifest`] (`R39-P1-1`, `R40-P1-1`, `R40-P1-2`, `R40-P1-3`).
+/// [`PinnedMemProofManifest`] (`R39-P1-1`, `R40-P1-1`, `R40-P1-2`, `R40-P1-3`, `R41-P1-1`,
+/// `R41-P1-4`, `R41-P1-5`).
 ///
 /// Private fields prevent callers from fabricating a `NativePccFixedOut` binding without passing
 /// through [`NativePccContractBinding::from_verified_mem_receipt`].
@@ -537,6 +1358,7 @@ impl RefinementCallAdmissionContract {
 pub struct NativePccContractBinding {
     fn_name: String,
     certified_impl_entry_hash: String,
+    certified_raw_ssa_blake3: String,
     proof_scope: ProofScope,
     requires_avx2_popcnt: bool,
     requires_avx512bw: bool,
@@ -955,6 +1777,11 @@ impl NativePccContractBinding {
             ));
         }
 
+        // R41-P1-4 & R41-P1-5: Require exact non-interleaved fixed 3-argument ABI
+        // `(BufU8|BufWord64, BufWord64|BufU8, I64)` matching `X86_64LoopInv.unboundedPrecond`
+        // and derive exact per-pointer alignment requirements BEFORE committing contract!
+        let abi_profile = validate_fixed_unbounded_abi_and_alignments(expected_ssa_src, fn_name)?;
+
         let ssa_fn = parse_pcc_mem_ssa_function(expected_ssa_src, fn_name).map_err(|e| {
             RefinementError::new(
                 E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
@@ -998,6 +1825,8 @@ impl NativePccContractBinding {
             )
         })?;
 
+        // R41-P2-2: Strict `?`-propagating stack-bound derivation for BOTH scalar and vector
+        // unbounded modes (NEVER `unwrap_or(0)`!).
         let required_stack_bytes = match proof_mode {
             ProofMode::Unbounded => derive_scalar_stack_bound_bytes(&code_bytes).map_err(|e| {
                 RefinementError::new(
@@ -1009,7 +1838,15 @@ impl NativePccContractBinding {
                 )
             })?,
             ProofMode::Avx2Unbounded | ProofMode::Avx512Unbounded => {
-                derive_static_stack_bound_bytes(&code_bytes)
+                derive_vector_stack_bound_bytes(&code_bytes).map_err(|e| {
+                    RefinementError::new(
+                        E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                        format!(
+                            "failed deriving vector stack bound for `{fn_name}`: {}",
+                            e.message
+                        ),
+                    )
+                })?
             }
             ProofMode::RespIndexAvx512 | ProofMode::Bounded => {
                 return Err(RefinementError::new(
@@ -1057,16 +1894,33 @@ impl NativePccContractBinding {
             })));
         }
 
-        // R40-P1-2: Bind the certified implementation's canonical entry-bound hash directly on
-        // `NativePccContractBinding` and `NativePccFixedOut` using the EXACT SAME alpha-normalized
-        // module/source hash function that `lower_nssa_for_refinement` uses on `impl_src`!
-        let certified_impl_entry_hash =
-            compute_entry_bound_fn_hash(&canonical_nssa_source_hash(expected_ssa_src), fn_name);
+        // R40-P1-2 & R41-P1-1: Derive the certified implementation's canonical entry-bound hash
+        // using the EXACT SAME lowering path (`lower_nssa_src_for_refinement`) as
+        // `lower_nssa_for_refinement` (preserving `#hex` callees on multi-function modules!),
+        // cross-check lowered LLVM IR signature/alignment parity, AND bind the exact raw
+        // `certified_raw_ssa_blake3` (`hash_pcc_ssa_source(expected_ssa_src)`).
+        let lowered_certified = lower_nssa_src_for_refinement(
+            expected_ssa_src,
+            fn_name,
+            "certified.nssa",
+            ".",
+            noble_ssa::ir::X86_64_TRIPLE,
+            "certified",
+        )?;
+        verify_llvm_ir_fixed_unbounded_abi(
+            &lowered_certified.llvm_x86_64_ir,
+            fn_name,
+            abi_profile,
+            "certified",
+        )?;
+        let certified_impl_entry_hash = lowered_certified.content_hash;
         validate_native_contract_digest(&certified_impl_entry_hash, "certified_impl_entry_hash")?;
+        validate_native_contract_digest(&actual_ssa_blake3, "certified_raw_ssa_blake3")?;
 
         Ok(Self {
             fn_name: fn_name.clone(),
             certified_impl_entry_hash: certified_impl_entry_hash.clone(),
+            certified_raw_ssa_blake3: actual_ssa_blake3.clone(),
             proof_scope: proof_scope.clone(),
             requires_avx2_popcnt: *requires_avx2_popcnt || proof_mode.requires_avx2_popcnt(),
             requires_avx512bw: *requires_avx512bw || proof_mode.requires_avx512bw(),
@@ -1076,9 +1930,12 @@ impl NativePccContractBinding {
                 semantics_blake3: semantics_blake3.clone(),
                 export_blake3: pinned_export.to_string(),
                 certified_impl_entry_hash,
+                certified_raw_ssa_blake3: actual_ssa_blake3,
                 native_max_admissible_len,
                 required_out_bytes,
                 required_stack_bytes,
+                rdi_align_bytes: abi_profile.rdi_align_bytes,
+                rsi_align_bytes: abi_profile.rsi_align_bytes,
                 independent_kernel_verified: true,
             },
         })
@@ -1090,6 +1947,10 @@ impl NativePccContractBinding {
 
     pub fn certified_impl_entry_hash(&self) -> &str {
         &self.certified_impl_entry_hash
+    }
+
+    pub fn certified_raw_ssa_blake3(&self) -> &str {
+        &self.certified_raw_ssa_blake3
     }
 
     pub fn proof_scope(&self) -> &ProofScope {
@@ -1120,9 +1981,12 @@ impl NativePccContractBinding {
                 semantics_blake3: _,
                 export_blake3: _,
                 certified_impl_entry_hash: _,
+                certified_raw_ssa_blake3: _,
                 native_max_admissible_len: _,
                 required_out_bytes: _,
                 required_stack_bytes: _,
+                rdi_align_bytes: _,
+                rsi_align_bytes: _,
                 independent_kernel_verified: _,
             } => stmt_blake3.as_str(),
             RefinementCallAdmissionContract::RefinementOnly => "",
@@ -1137,9 +2001,12 @@ impl NativePccContractBinding {
                 semantics_blake3: _,
                 export_blake3,
                 certified_impl_entry_hash: _,
+                certified_raw_ssa_blake3: _,
                 native_max_admissible_len: _,
                 required_out_bytes: _,
                 required_stack_bytes: _,
+                rdi_align_bytes: _,
+                rsi_align_bytes: _,
                 independent_kernel_verified: _,
             } => export_blake3.as_str(),
             RefinementCallAdmissionContract::RefinementOnly => "",
@@ -1154,9 +2021,12 @@ impl NativePccContractBinding {
                 semantics_blake3: _,
                 export_blake3: _,
                 certified_impl_entry_hash: _,
+                certified_raw_ssa_blake3: _,
                 native_max_admissible_len,
                 required_out_bytes: _,
                 required_stack_bytes: _,
+                rdi_align_bytes: _,
+                rsi_align_bytes: _,
                 independent_kernel_verified: _,
             } => *native_max_admissible_len,
             RefinementCallAdmissionContract::RefinementOnly => 0,
@@ -1171,9 +2041,12 @@ impl NativePccContractBinding {
                 semantics_blake3: _,
                 export_blake3: _,
                 certified_impl_entry_hash: _,
+                certified_raw_ssa_blake3: _,
                 native_max_admissible_len: _,
                 required_out_bytes,
                 required_stack_bytes: _,
+                rdi_align_bytes: _,
+                rsi_align_bytes: _,
                 independent_kernel_verified: _,
             } => *required_out_bytes,
             RefinementCallAdmissionContract::RefinementOnly => 0,
@@ -1188,12 +2061,62 @@ impl NativePccContractBinding {
                 semantics_blake3: _,
                 export_blake3: _,
                 certified_impl_entry_hash: _,
+                certified_raw_ssa_blake3: _,
                 native_max_admissible_len: _,
                 required_out_bytes: _,
                 required_stack_bytes,
+                rdi_align_bytes: _,
+                rsi_align_bytes: _,
                 independent_kernel_verified: _,
             } => *required_stack_bytes,
             RefinementCallAdmissionContract::RefinementOnly => 0,
+        }
+    }
+
+    pub fn rdi_align_bytes(&self) -> u64 {
+        match &self.contract {
+            RefinementCallAdmissionContract::NativePccFixedOut {
+                code_blake3: _,
+                stmt_blake3: _,
+                semantics_blake3: _,
+                export_blake3: _,
+                certified_impl_entry_hash: _,
+                certified_raw_ssa_blake3: _,
+                native_max_admissible_len: _,
+                required_out_bytes: _,
+                required_stack_bytes: _,
+                rdi_align_bytes,
+                rsi_align_bytes: _,
+                independent_kernel_verified: _,
+            } => *rdi_align_bytes,
+            RefinementCallAdmissionContract::RefinementOnly => 1,
+        }
+    }
+
+    pub fn rsi_align_bytes(&self) -> u64 {
+        match &self.contract {
+            RefinementCallAdmissionContract::NativePccFixedOut {
+                code_blake3: _,
+                stmt_blake3: _,
+                semantics_blake3: _,
+                export_blake3: _,
+                certified_impl_entry_hash: _,
+                certified_raw_ssa_blake3: _,
+                native_max_admissible_len: _,
+                required_out_bytes: _,
+                required_stack_bytes: _,
+                rdi_align_bytes: _,
+                rsi_align_bytes,
+                independent_kernel_verified: _,
+            } => *rsi_align_bytes,
+            RefinementCallAdmissionContract::RefinementOnly => 1,
+        }
+    }
+
+    pub fn abi_profile(&self) -> VerifiedFixedAbiProfile {
+        VerifiedFixedAbiProfile {
+            rdi_align_bytes: self.rdi_align_bytes(),
+            rsi_align_bytes: self.rsi_align_bytes(),
         }
     }
 }
@@ -1215,6 +2138,8 @@ pub struct RefinementRecord {
     pub alive2_summary: String,
     pub ref_o3_llvm_blake3: String,
     pub impl_o3_llvm_blake3: String,
+    /// Closed CFG coverage classification committed exhaustively into `record_blake3` (`R41-P1-3`).
+    pub alive2_cfg_coverage: Alive2CfgCoverage,
     pub proof_blake3: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assurance_tier: Option<String>,
@@ -1272,10 +2197,24 @@ enum UnsignedCallAdmissionContract<'a> {
         semantics_blake3: &'a str,
         export_blake3: &'a str,
         certified_impl_entry_hash: &'a str,
+        certified_raw_ssa_blake3: &'a str,
         native_max_admissible_len: u64,
         required_out_bytes: u64,
         required_stack_bytes: u64,
+        rdi_align_bytes: u64,
+        rsi_align_bytes: u64,
         independent_kernel_verified: bool,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum UnsignedAlive2CfgCoverage {
+    LoopFreeBothSides,
+    IdenticalOptimizedIr,
+    UnrolledDiagnosticOnly {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unroll_factor: Option<u32>,
     },
 }
 
@@ -1294,6 +2233,7 @@ struct UnsignedRefinementRecord<'a> {
     alive2_summary: &'a str,
     ref_o3_llvm_blake3: &'a str,
     impl_o3_llvm_blake3: &'a str,
+    alive2_cfg_coverage: UnsignedAlive2CfgCoverage,
     proof_blake3: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     assurance_tier: Option<&'a str>,
@@ -1366,6 +2306,7 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
         alive2_summary,
         ref_o3_llvm_blake3,
         impl_o3_llvm_blake3,
+        alive2_cfg_coverage,
         proof_blake3,
         assurance_tier,
         pcc_proof_cache_key,
@@ -1385,6 +2326,15 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
         trust_model,
         record_blake3: _,
     } = rec;
+    let unsigned_coverage = match alive2_cfg_coverage {
+        Alive2CfgCoverage::LoopFreeBothSides => UnsignedAlive2CfgCoverage::LoopFreeBothSides,
+        Alive2CfgCoverage::IdenticalOptimizedIr => UnsignedAlive2CfgCoverage::IdenticalOptimizedIr,
+        Alive2CfgCoverage::UnrolledDiagnosticOnly { unroll_factor } => {
+            UnsignedAlive2CfgCoverage::UnrolledDiagnosticOnly {
+                unroll_factor: *unroll_factor,
+            }
+        }
+    };
     let unsigned_contract = match call_admission_contract {
         RefinementCallAdmissionContract::RefinementOnly => {
             UnsignedCallAdmissionContract::RefinementOnly
@@ -1395,9 +2345,12 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
             semantics_blake3,
             export_blake3,
             certified_impl_entry_hash,
+            certified_raw_ssa_blake3,
             native_max_admissible_len,
             required_out_bytes,
             required_stack_bytes,
+            rdi_align_bytes,
+            rsi_align_bytes,
             independent_kernel_verified,
         } => UnsignedCallAdmissionContract::NativePccFixedOut {
             code_blake3: code_blake3.as_str(),
@@ -1405,9 +2358,12 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
             semantics_blake3: semantics_blake3.as_str(),
             export_blake3: export_blake3.as_str(),
             certified_impl_entry_hash: certified_impl_entry_hash.as_str(),
+            certified_raw_ssa_blake3: certified_raw_ssa_blake3.as_str(),
             native_max_admissible_len: *native_max_admissible_len,
             required_out_bytes: *required_out_bytes,
             required_stack_bytes: *required_stack_bytes,
+            rdi_align_bytes: *rdi_align_bytes,
+            rsi_align_bytes: *rsi_align_bytes,
             independent_kernel_verified: *independent_kernel_verified,
         },
     };
@@ -1433,6 +2389,7 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
         alive2_summary,
         ref_o3_llvm_blake3,
         impl_o3_llvm_blake3,
+        alive2_cfg_coverage: unsigned_coverage,
         proof_blake3,
         assurance_tier: assurance_tier.as_deref(),
         pcc_proof_cache_key: pcc_proof_cache_key.as_deref(),
@@ -1522,6 +2479,21 @@ pub fn verify_store_integrity(store: &RefinementStore) -> Result<(), RefinementE
                 ),
             ));
         }
+        match &rec.alive2_cfg_coverage {
+            Alive2CfgCoverage::LoopFreeBothSides => {}
+            Alive2CfgCoverage::IdenticalOptimizedIr => {
+                if rec.ref_o3_llvm_blake3 != rec.impl_o3_llvm_blake3 {
+                    return Err(RefinementError::new(
+                        "E_STORE_TAMPERED",
+                        format!(
+                            "refinement record[{idx}] (`{}`) claims Alive2CfgCoverage::IdenticalOptimizedIr while ref_o3_llvm_blake3 != impl_o3_llvm_blake3",
+                            rec.fn_name
+                        ),
+                    ));
+                }
+            }
+            Alive2CfgCoverage::UnrolledDiagnosticOnly { unroll_factor: _ } => {}
+        }
         if rec.prover_pinned {
             if rec
                 .prover_binary_sha256
@@ -1558,9 +2530,12 @@ pub fn verify_store_integrity(store: &RefinementStore) -> Result<(), RefinementE
                 semantics_blake3,
                 export_blake3,
                 certified_impl_entry_hash,
+                certified_raw_ssa_blake3,
                 native_max_admissible_len,
                 required_out_bytes: _,
                 required_stack_bytes: _,
+                rdi_align_bytes,
+                rsi_align_bytes,
                 independent_kernel_verified: _,
             } => {
                 validate_non_placeholder_digest(code_blake3, "call_admission_contract.code_blake3")
@@ -1582,6 +2557,20 @@ pub fn verify_store_integrity(store: &RefinementStore) -> Result<(), RefinementE
                     "call_admission_contract.certified_impl_entry_hash",
                 )
                 .map_err(|e| RefinementError::new("E_STORE_TAMPERED", e.message))?;
+                validate_non_placeholder_digest(
+                    certified_raw_ssa_blake3,
+                    "call_admission_contract.certified_raw_ssa_blake3",
+                )
+                .map_err(|e| RefinementError::new("E_STORE_TAMPERED", e.message))?;
+                if !rdi_align_bytes.is_power_of_two() || !rsi_align_bytes.is_power_of_two() {
+                    return Err(RefinementError::new(
+                        "E_STORE_TAMPERED",
+                        format!(
+                            "refinement record[{idx}] (`{}`) has invalid non-power-of-two pointer alignments (rdi_align_bytes={rdi_align_bytes}, rsi_align_bytes={rsi_align_bytes})",
+                            rec.fn_name
+                        ),
+                    ));
+                }
                 if *native_max_admissible_len > DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN {
                     return Err(RefinementError::new(
                         "E_STORE_TAMPERED",
@@ -1629,39 +2618,201 @@ pub fn load_and_verify_store(path: &Path) -> Result<RefinementStore, RefinementE
     Ok(store)
 }
 
-fn write_store_atomic(path: &Path, store: &RefinementStore) -> Result<(), RefinementError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                RefinementError::new(
-                    "E_IO",
-                    format!("failed creating store parent dir {}: {e}", parent.display()),
+/// Verifies a predecessor store file on disk against an explicit [`ExpectedManifestPin`]
+/// (`absent` or 64-hex `store_blake3` digest) fail-closed (`R41-P2-4`).
+fn verify_prior_store_under_pin(
+    path: &Path,
+    expected_pin: &ExpectedManifestPin,
+) -> Result<RefinementStore, RefinementError> {
+    match expected_pin {
+        ExpectedManifestPin::Absent => match std::fs::symlink_metadata(path) {
+            Ok(_) => Err(RefinementError::new(
+                E_REFINEMENT_STORE_UNEXPECTED_EXISTING,
+                format!(
+                    "refinement store {} already exists, violating --expected-prior-store-blake3 absent",
+                    path.display()
+                ),
+            )
+            .with_details(json!({
+                "store_path": path.display().to_string(),
+                "store_modified": false,
+            }))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RefinementStore::empty()),
+            Err(e) => Err(RefinementError::new(
+                "E_IO",
+                format!("failed stat on refinement store {}: {e}", path.display()),
+            )),
+        },
+        ExpectedManifestPin::Digest(expected_hex) => {
+            let meta = match std::fs::symlink_metadata(path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(RefinementError::new(
+                        E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH,
+                        format!(
+                            "refinement store {} does not exist (expected predecessor store_blake3 `{}`)",
+                            path.display(),
+                            expected_hex.as_str()
+                        ),
+                    )
+                    .with_details(json!({
+                        "store_path": path.display().to_string(),
+                        "expected_prior_store_blake3": expected_hex.as_str(),
+                        "actual_prior_store_blake3": Value::Null,
+                        "store_modified": false,
+                    })));
+                }
+                Err(e) => {
+                    return Err(RefinementError::new(
+                        "E_IO",
+                        format!("failed stat on refinement store {}: {e}", path.display()),
+                    ));
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(RefinementError::new(
+                    "E_STORE_TAMPERED",
+                    format!(
+                        "refinement store path {} must be a regular non-symlink file",
+                        path.display()
+                    ),
+                ));
+            }
+            let existing = load_and_verify_store(path)?;
+            if existing.store_blake3 != expected_hex.as_str() {
+                return Err(RefinementError::new(
+                    E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH,
+                    format!(
+                        "refinement store {} prior store_blake3 `{}` disagrees with --expected-prior-store-blake3 `{}`",
+                        path.display(),
+                        existing.store_blake3,
+                        expected_hex.as_str()
+                    ),
                 )
-            })?;
+                .with_details(json!({
+                    "store_path": path.display().to_string(),
+                    "expected_prior_store_blake3": expected_hex.as_str(),
+                    "actual_prior_store_blake3": existing.store_blake3,
+                    "store_modified": false,
+                })));
+            }
+            Ok(existing)
         }
     }
-    let mut rendered = serde_json::to_string_pretty(store)
+}
+
+/// Atomically merges `record` into `<STORE.json>` while holding an exclusive [`ManifestFileLock`]
+/// across predecessor verification -> merge -> canonical sort -> `sync_all()` -> commit
+/// (`R41-P2-4`).
+fn merge_and_commit_store_locked(
+    store_path: &Path,
+    expected_prior_pin: &ExpectedManifestPin,
+    record: &RefinementRecord,
+) -> Result<(RefinementStore, bool), RefinementError> {
+    let lock = ManifestFileLock::acquire(store_path, 100, Duration::from_millis(20))
+        .map_err(|e| RefinementError::new(e.code, e.message))?;
+    let canon_path = lock.canon_path();
+
+    let mut store = verify_prior_store_under_pin(canon_path, expected_prior_pin)?;
+
+    // Deduplicate by (target_ref_hash, impl_fast_hash, fn_name, target_triple, target_cpu) (`R39-P1-2`)
+    let mut deduplicated = false;
+    if let Some(existing) = store.records.iter_mut().find(|r| {
+        r.target_ref_hash == record.target_ref_hash
+            && r.impl_fast_hash == record.impl_fast_hash
+            && r.fn_name == record.fn_name
+            && r.target_triple == record.target_triple
+            && r.target_cpu == record.target_cpu
+    }) {
+        *existing = record.clone();
+        deduplicated = true;
+    } else {
+        store.records.push(record.clone());
+    }
+
+    // Keep records canonically sorted so store_blake3 is order-independent and deterministic.
+    store.records.sort_by(|a, b| {
+        (
+            &a.target_ref_hash,
+            &a.impl_fast_hash,
+            &a.fn_name,
+            &a.target_triple,
+            &a.target_cpu,
+        )
+            .cmp(&(
+                &b.target_ref_hash,
+                &b.impl_fast_hash,
+                &b.fn_name,
+                &b.target_triple,
+                &b.target_cpu,
+            ))
+    });
+    store.store_blake3 = compute_store_blake3(&store.schema, &store.records);
+    verify_store_integrity(&store)?;
+
+    let mut rendered = serde_json::to_string_pretty(&store)
         .map_err(|e| RefinementError::new("E_IO", format!("failed serializing store: {e}")))?;
     rendered.push('\n');
-    let tmp_path = path.with_extension(format!(
+
+    let tmp_path = canon_path.with_extension(format!(
         "json.tmp.{}.{}",
         std::process::id(),
         TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::write(&tmp_path, rendered.as_bytes()).map_err(|e| {
-        RefinementError::new(
+    let mut tmp_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| {
+            RefinementError::new(
+                "E_IO",
+                format!("failed creating temp store {}: {e}", tmp_path.display()),
+            )
+        })?;
+    if let Err(e) = tmp_file
+        .write_all(rendered.as_bytes())
+        .and_then(|()| tmp_file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(RefinementError::new(
             "E_IO",
             format!("failed writing temp store {}: {e}", tmp_path.display()),
-        )
-    })?;
-    std::fs::rename(&tmp_path, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        RefinementError::new(
-            "E_IO",
-            format!("failed finalizing store {}: {e}", path.display()),
-        )
-    })?;
-    Ok(())
+        ));
+    }
+    drop(tmp_file);
+
+    match expected_prior_pin {
+        ExpectedManifestPin::Absent => {
+            if let Err(e) = std::fs::hard_link(&tmp_path, canon_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Err(RefinementError::new(
+                        E_REFINEMENT_STORE_UNEXPECTED_EXISTING,
+                        format!(
+                            "refinement store {} appeared concurrently, violating --expected-prior-store-blake3 absent",
+                            canon_path.display()
+                        ),
+                    ));
+                }
+                return Err(RefinementError::new(
+                    "E_IO",
+                    format!("failed committing new store {}: {e}", canon_path.display()),
+                ));
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        ExpectedManifestPin::Digest(_) => {
+            std::fs::rename(&tmp_path, canon_path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                RefinementError::new(
+                    "E_IO",
+                    format!("failed finalizing store {}: {e}", canon_path.display()),
+                )
+            })?;
+        }
+    }
+    drop(lock);
+    Ok((store, deduplicated))
 }
 
 // ---------------------------------------------------------------------------
@@ -1684,6 +2835,9 @@ pub struct RegisterRefinementArgs {
     pub required_out_bytes: Option<u64>,
     pub requires_avx2_popcnt: Option<bool>,
     pub requires_avx512bw: Option<bool>,
+    /// Mandatory predecessor store pin (`absent` or 64-hex `store_blake3`) verified under an
+    /// exclusive lock across read -> merge -> atomic commit (`R41-P2-4`).
+    pub expected_prior_store_blake3: ExpectedManifestPin,
 }
 
 #[derive(Clone, Debug)]
@@ -1697,14 +2851,16 @@ pub struct ResolvePinnedArgs {
     pub call_len: Option<u64>,
 }
 
-/// Consumer-owned target CPU ISA & OS XCR0 state capability bitset (`R40-P1-5`).
+/// Consumer-owned target CPU ISA & OS XCR0 state capability bitset (`R40-P1-5`, `R41-P1-2`).
 ///
 /// All capabilities default to `false` (fail-closed) so AVX2/AVX-512 kernels can NEVER be
-/// admitted unless the caller explicitly attests that the target CPU + OS XCR0 state enable the
-/// required vector/opmask registers.
+/// admitted unless the caller explicitly attests that the target CPU + OS XCR0 state enable ALL
+/// required instructions (`POPCNT` is required separately on BOTH AVX2 and AVX-512 templates!)
+/// and vector/opmask registers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct TargetCpuCapabilities {
-    pub has_avx2_popcnt: bool,
+    pub has_avx2: bool,
+    pub has_popcnt: bool,
     pub has_avx512bw: bool,
     pub xcr0_ymm_enabled: bool,
     pub xcr0_zmm_enabled: bool,
@@ -2162,7 +3318,9 @@ fn canonicalize_llvm_ir_for_hash(ir: &str) -> String {
     ir.lines()
         .filter(|line| {
             let trimmed = line.trim_start();
-            !trimmed.starts_with("; ModuleID =") && !trimmed.starts_with("source_filename =")
+            !trimmed.starts_with("; Noble multi-function .nssa module ")
+                && !trimmed.starts_with("; ModuleID =")
+                && !trimmed.starts_with("source_filename =")
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -2210,8 +3368,66 @@ fn extract_alive2_summary(stdout: &str) -> String {
 
 struct LoweredNssaFn {
     content_hash: String,
+    raw_ssa_blake3: String,
+    raw_src: String,
     llvm_x86_64_ir: String,
     lowering_backend: &'static str,
+}
+
+fn lower_nssa_src_for_refinement(
+    src: &str,
+    fn_name: &str,
+    filename: &str,
+    dir: &str,
+    target_triple: &str,
+    role: &str,
+) -> Result<LoweredNssaFn, RefinementError> {
+    validate_supported_refinement_target_triple(target_triple)?;
+    validate_fn_name(fn_name, "E_LOWER_FAILED")?;
+    let raw_ssa_blake3 = hash_pcc_ssa_source(src);
+
+    // R41-P1-1: Only take the single-function `ssa_surface` path when NO inline `#<hex>` callee
+    // token is present (so `alpha_normalize_ssa` can NEVER silently strip `#hex` callees!).
+    if !contains_inline_hash_callee_token(src) {
+        if let Ok(art) = lower_noble_ssa_to_native_llvm(src) {
+            if art.fn_name == fn_name {
+                let content_hash = compute_entry_bound_fn_hash(&art.alpha_normalized_blake3, fn_name);
+                return Ok(LoweredNssaFn {
+                    content_hash,
+                    raw_ssa_blake3,
+                    raw_src: src.to_string(),
+                    llvm_x86_64_ir: art.llvm_x86_64_ir,
+                    lowering_backend: "ssa_surface",
+                });
+            }
+        }
+    }
+
+    let mod_art =
+        lower_nssa_module_to_llvm(src, fn_name, filename, dir, false).map_err(|err| {
+            RefinementError::new(
+                "E_LOWER_FAILED",
+                format!("failed lowering {role} source `{filename}` for fn `{fn_name}`: {err}"),
+            )
+        })?;
+    if !mod_art.functions.iter().any(|f| f.name == fn_name) {
+        return Err(RefinementError::new(
+            "E_LOWER_FAILED",
+            format!("function `{fn_name}` not found in {role} source `{filename}`"),
+        ));
+    }
+
+    // R41-P1-1: Derive module-aware entry identity directly from the lowered module LLVM IR +
+    // `fn_name` under `"noble-module-entry-ir/v1"` — retaining ALL resolved `#hex` callees and
+    // NEVER running `alpha_normalize_ssa` (which strips `#` to EOL)!
+    let content_hash = compute_module_entry_ir_hash(&mod_art.llvm_x86_64_ir, fn_name);
+    Ok(LoweredNssaFn {
+        content_hash,
+        raw_ssa_blake3,
+        raw_src: src.to_string(),
+        llvm_x86_64_ir: mod_art.llvm_x86_64_ir,
+        lowering_backend: "nssa_module",
+    })
 }
 
 fn lower_nssa_for_refinement(
@@ -2228,18 +3444,6 @@ fn lower_nssa_for_refinement(
             format!("failed reading {role} file {}: {e}", path.display()),
         )
     })?;
-
-    if let Ok(art) = lower_noble_ssa_to_native_llvm(&src) {
-        if art.fn_name == fn_name {
-            let content_hash = compute_entry_bound_fn_hash(&art.alpha_normalized_blake3, fn_name);
-            return Ok(LoweredNssaFn {
-                content_hash,
-                llvm_x86_64_ir: art.llvm_x86_64_ir,
-                lowering_backend: "ssa_surface",
-            });
-        }
-    }
-
     let filename = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -2249,34 +3453,7 @@ fn lower_nssa_for_refinement(
         .and_then(|p| p.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(".");
-
-    let mod_art =
-        lower_nssa_module_to_llvm(&src, fn_name, filename, dir, false).map_err(|err| {
-            RefinementError::new(
-                "E_LOWER_FAILED",
-                format!(
-                    "failed lowering {role} file {} for fn `{fn_name}`: {err}",
-                    path.display()
-                ),
-            )
-        })?;
-    if !mod_art.functions.iter().any(|f| f.name == fn_name) {
-        return Err(RefinementError::new(
-            "E_LOWER_FAILED",
-            format!(
-                "function `{fn_name}` not found in {role} file {}",
-                path.display()
-            ),
-        ));
-    }
-
-    let module_content_hash = canonical_nssa_source_hash(&src);
-    let content_hash = compute_entry_bound_fn_hash(&module_content_hash, fn_name);
-    Ok(LoweredNssaFn {
-        content_hash,
-        llvm_x86_64_ir: mod_art.llvm_x86_64_ir,
-        lowering_backend: "nssa_module",
-    })
+    lower_nssa_src_for_refinement(&src, fn_name, filename, dir, target_triple, role)
 }
 
 fn normalize_hex_hash(raw: &str, label: &str) -> Result<String, RefinementError> {
@@ -2413,12 +3590,11 @@ pub fn run_register_refinement_with_options(
         }
     };
 
-    // Load and verify existing store first so a tampered store always fails closed.
-    let mut store = if args.store_path.exists() {
-        load_and_verify_store(&args.store_path)?
-    } else {
-        RefinementStore::empty()
-    };
+    // R41-P2-4: Pre-check predecessor store pin before running lowering/opt/Alive2 so tampered
+    // stores or mismatched prior pins fail closed immediately without touching disk. (The
+    // authoritative predecessor verification -> merge -> commit is re-executed under an exclusive
+    // `ManifestFileLock` after proving succeeds!)
+    let _ = verify_prior_store_under_pin(&args.store_path, &args.expected_prior_store_blake3)?;
 
     let lowered_ref =
         lower_nssa_for_refinement(&args.ref_path, &args.fn_name, &args.target_triple, "reference")?;
@@ -2429,9 +3605,10 @@ pub fn run_register_refinement_with_options(
         "implementation",
     )?;
 
-    // R40-P1-2: Require the authenticated native PCC binding's certified implementation entry
-    // hash to match the EXACT immutable `impl_src` snapshot lowered for Alive2 BEFORE executing
-    // any prover or touching the store!
+    // R40-P1-2 & R41-P1-1 & R41-P1-4 & R41-P1-5: Require the authenticated native PCC binding's
+    // certified entry hash, raw SSA digest (`hash_pcc_ssa_source(&impl_src)`), AND exact ordered
+    // ABI + alignment profile to match BOTH the immutable `impl_src` snapshot and the lowered
+    // LLVM IR of BOTH ref and impl BEFORE executing any prover or touching the store!
     if let Some(binding) = &opts.native_pcc_binding {
         if binding.certified_impl_entry_hash() != lowered_impl.content_hash {
             return Err(RefinementError::new(
@@ -2452,6 +3629,62 @@ pub fn run_register_refinement_with_options(
                 "store_modified": false,
             })));
         }
+        if binding.certified_raw_ssa_blake3() != lowered_impl.raw_ssa_blake3 {
+            return Err(RefinementError::new(
+                E_CALL_NATIVE_IMPL_MISMATCH,
+                format!(
+                    "native PCC contract binding certified_raw_ssa_blake3 `{}` disagrees with lowered impl_src raw SSA digest `{}` for `{}`",
+                    binding.certified_raw_ssa_blake3(),
+                    lowered_impl.raw_ssa_blake3,
+                    args.fn_name
+                ),
+            )
+            .with_details(json!({
+                "fn_name": args.fn_name,
+                "certified_raw_ssa_blake3": binding.certified_raw_ssa_blake3(),
+                "actual_raw_ssa_blake3": lowered_impl.raw_ssa_blake3,
+                "verified": false,
+                "call_admitted": false,
+                "store_modified": false,
+            })));
+        }
+        let expected_abi = binding.abi_profile();
+        let impl_abi =
+            validate_fixed_unbounded_abi_and_alignments(&lowered_impl.raw_src, &args.fn_name)?;
+        if impl_abi != expected_abi {
+            return Err(RefinementError::new(
+                E_CALL_ABI_SIGNATURE_MISMATCH,
+                format!(
+                    "implementation ABI profile {impl_abi:?} disagrees with native PCC binding ABI profile {expected_abi:?} for `{}`",
+                    args.fn_name
+                ),
+            ));
+        }
+        let ref_abi =
+            validate_nssa_fn_header_fixed_unbounded_abi(&lowered_ref.raw_src, &args.fn_name)?;
+        if ref_abi.rdi_align_bytes > expected_abi.rdi_align_bytes
+            || ref_abi.rsi_align_bytes > expected_abi.rsi_align_bytes
+        {
+            return Err(RefinementError::new(
+                E_CALL_ABI_SIGNATURE_MISMATCH,
+                format!(
+                    "reference ABI alignment profile {ref_abi:?} exceeds committed native PCC binding alignment profile {expected_abi:?} for `{}`",
+                    args.fn_name
+                ),
+            ));
+        }
+        verify_llvm_ir_fixed_unbounded_abi(
+            &lowered_ref.llvm_x86_64_ir,
+            &args.fn_name,
+            expected_abi,
+            "reference",
+        )?;
+        verify_llvm_ir_fixed_unbounded_abi(
+            &lowered_impl.llvm_x86_64_ir,
+            &args.fn_name,
+            expected_abi,
+            "implementation",
+        )?;
     }
 
     let (opt_path, opt_overridden) = if let Some(p) = &opts.opt_bin_override {
@@ -2546,6 +3779,24 @@ pub fn run_register_refinement_with_options(
     let fast_o3_text = std::fs::read_to_string(&fast_o3)
         .map_err(|e| RefinementError::new("E_IO", format!("failed reading fast.o3.ll: {e}")))?;
 
+    // Cross-check post-opt LLVM IR signature/alignments against committed ABI profile so `opt`
+    // can never silently strengthen `align N` beyond what call admission enforces (`R41-P1-5`).
+    if let Some(binding) = &opts.native_pcc_binding {
+        let expected_abi = binding.abi_profile();
+        verify_llvm_ir_fixed_unbounded_abi(
+            &ref_o3_text,
+            &args.fn_name,
+            expected_abi,
+            "reference-o3",
+        )?;
+        verify_llvm_ir_fixed_unbounded_abi(
+            &fast_o3_text,
+            &args.fn_name,
+            expected_abi,
+            "implementation-o3",
+        )?;
+    }
+
     // Alive2 does not yet translate LLVM 21 `noalias` pointer parameter attributes;
     // strip `noalias ` only in the Alive2 temp copy when memory buffers are present (buffer
     // disjointness is separately enforced by Noble's affine checker + `AffineNoAliasSound.lean`).
@@ -2620,6 +3871,21 @@ pub fn run_register_refinement_with_options(
     let ref_o3_llvm_blake3 = blake3_domain("noble-refinement-o3-ir/v1", ref_o3_canon.as_bytes());
     let impl_o3_llvm_blake3 = blake3_domain("noble-refinement-o3-ir/v1", fast_o3_canon.as_bytes());
 
+    // R41-P1-3: Classify post-opt CFG coverage deterministically. Alive2 `--unroll` is a CFG
+    // sink operation, NEVER induction over `rdx_len`: only `LoopFreeBothSides` or
+    // `IdenticalOptimizedIr` certify call admission!
+    let ref_loop_free = llvm_ir_function_is_loop_free(&ref_o3_text, &args.fn_name)?;
+    let impl_loop_free = llvm_ir_function_is_loop_free(&fast_o3_text, &args.fn_name)?;
+    let alive2_cfg_coverage = if ref_loop_free && impl_loop_free {
+        Alive2CfgCoverage::LoopFreeBothSides
+    } else if ref_o3_canon == fast_o3_canon {
+        Alive2CfgCoverage::IdenticalOptimizedIr
+    } else {
+        Alive2CfgCoverage::UnrolledDiagnosticOnly {
+            unroll_factor: args.unroll.filter(|&u| u > 0),
+        }
+    };
+
     let mut preconditions: Vec<String> = DEFAULT_PRECONDITIONS
         .iter()
         .map(|s| (*s).to_string())
@@ -2658,6 +3924,7 @@ pub fn run_register_refinement_with_options(
         "preconditions": preconditions,
         "ref_o3_llvm_blake3": ref_o3_llvm_blake3,
         "impl_o3_llvm_blake3": impl_o3_llvm_blake3,
+        "alive2_cfg_coverage": alive2_cfg_coverage,
         "assurance_tier": args.assurance_tier,
         "pcc_proof_cache_key": args.pcc_proof_cache_key,
         "proof_scope": effective_proof_scope,
@@ -2685,6 +3952,7 @@ pub fn run_register_refinement_with_options(
         alive2_summary: summary,
         ref_o3_llvm_blake3,
         impl_o3_llvm_blake3,
+        alive2_cfg_coverage,
         proof_blake3,
         assurance_tier: args.assurance_tier.clone(),
         pcc_proof_cache_key: args.pcc_proof_cache_key.clone(),
@@ -2706,41 +3974,9 @@ pub fn run_register_refinement_with_options(
     };
     record.record_blake3 = compute_record_blake3(&record);
 
-    // Deduplicate by (target_ref_hash, impl_fast_hash, fn_name, target_triple, target_cpu) (`R39-P1-2`)
-    let mut deduplicated = false;
-    if let Some(existing) = store.records.iter_mut().find(|r| {
-        r.target_ref_hash == record.target_ref_hash
-            && r.impl_fast_hash == record.impl_fast_hash
-            && r.fn_name == record.fn_name
-            && r.target_triple == record.target_triple
-            && r.target_cpu == record.target_cpu
-    }) {
-        *existing = record.clone();
-        deduplicated = true;
-    } else {
-        store.records.push(record.clone());
-    }
-
-    // Keep records canonically sorted so store_blake3 is order-independent and deterministic.
-    store.records.sort_by(|a, b| {
-        (
-            &a.target_ref_hash,
-            &a.impl_fast_hash,
-            &a.fn_name,
-            &a.target_triple,
-            &a.target_cpu,
-        )
-            .cmp(&(
-                &b.target_ref_hash,
-                &b.impl_fast_hash,
-                &b.fn_name,
-                &b.target_triple,
-                &b.target_cpu,
-            ))
-    });
-    store.store_blake3 = compute_store_blake3(&store.schema, &store.records);
-    verify_store_integrity(&store)?;
-    write_store_atomic(&args.store_path, &store)?;
+    // R41-P2-4: Exclusive lock across predecessor verification -> merge -> atomic commit!
+    let (store, deduplicated) =
+        merge_and_commit_store_locked(&args.store_path, &args.expected_prior_store_blake3, &record)?;
 
     let rel_op = record
         .proof_scope
@@ -2748,8 +3984,9 @@ pub fn run_register_refinement_with_options(
         .map(ProofScope::format_relation_op)
         .unwrap_or_else(|| "⊑".to_string());
     // Derive from FULL admission policy: diagnostic/unpinned registration (`prover_pinned == false`)
-    // MUST NEVER emit `native_pcc_call_admissible: true`!
+    // or `UnrolledDiagnosticOnly` CFG coverage MUST NEVER emit `native_pcc_call_admissible: true`!
     let native_pcc_call_admissible = record.prover_pinned
+        && record.alive2_cfg_coverage.is_call_admissible()
         && record
             .call_admission_contract
             .is_native_pcc_call_admissible();
@@ -2757,9 +3994,10 @@ pub fn run_register_refinement_with_options(
     Ok(json!({
         "status": "ok",
         "verified": record.prover_pinned,
-        "diagnostic_only": !record.prover_pinned,
+        "diagnostic_only": !record.prover_pinned || !record.alive2_cfg_coverage.is_call_admissible(),
         "admissible_for_pinned_resolution": record.prover_pinned,
         "native_pcc_call_admissible": native_pcc_call_admissible,
+        "alive2_cfg_coverage": record.alive2_cfg_coverage,
         "call_admission_contract": record.call_admission_contract,
         "outcome": "sound",
         "schema": REFINEMENT_STORE_SCHEMA,
@@ -2980,6 +4218,7 @@ fn check_record_pinned_provenance(
         alive2_summary: _,
         ref_o3_llvm_blake3: _,
         impl_o3_llvm_blake3: _,
+        alive2_cfg_coverage: _,
         proof_blake3: _,
         assurance_tier: _,
         pcc_proof_cache_key: _,
@@ -3819,7 +5058,9 @@ fn resolve_and_check_call_impl(
     // Resolve the directed record directly from the already-loaded, digest-verified in-memory
     // `store` snapshot (eliminating TOCTOU double-read from disk!), requiring exact
     // `rec.fn_name == args.fn_name` (`R39-P1-2`) and mapping any tamper error to
-    // `E_REFINEMENT_TAMPERED`.
+    // `E_REFINEMENT_TAMPERED`. Note: pass `call_len: None` here so `Alive2CfgCoverage` is checked
+    // BEFORE length-scope checks (ensuring `UnrolledDiagnosticOnly` ALWAYS fails closed with
+    // `E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED` rather than treating `--unroll` as a length bound!).
     let (_resolved_val, rec) = resolve_pinned_in_store(
         &store,
         &ResolvePinnedArgs {
@@ -3829,8 +5070,7 @@ fn resolve_and_check_call_impl(
             fn_name: Some(args.fn_name.clone()),
             target_cpu: args.target_cpu.clone(),
             target_triple: args.target_triple.clone(),
-            // Precondition 2: Exact u64 length scope (`E_REFINEMENT_SCOPE_EXCEEDED`)
-            call_len: Some(args.rdx_len),
+            call_len: None,
         },
         pins,
     )
@@ -3852,6 +5092,44 @@ fn resolve_and_check_call_impl(
         })));
     }
 
+    // Precondition 1b (`R41-P1-3`): Exhaustively match `rec.alive2_cfg_coverage` (ZERO `..`
+    // wildcards). ONLY `LoopFreeBothSides` or `IdenticalOptimizedIr` certify call admission;
+    // `UnrolledDiagnosticOnly` ALWAYS fails closed with `E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED`
+    // (NEVER treating Alive2 `--unroll` as an input-length certificate!).
+    match &rec.alive2_cfg_coverage {
+        Alive2CfgCoverage::LoopFreeBothSides => {}
+        Alive2CfgCoverage::IdenticalOptimizedIr => {
+            if rec.ref_o3_llvm_blake3 != rec.impl_o3_llvm_blake3 {
+                return Err(RefinementError::new(
+                    "E_REFINEMENT_TAMPERED",
+                    format!(
+                        "refinement record `{}` claims IdenticalOptimizedIr while ref_o3_llvm_blake3 != impl_o3_llvm_blake3",
+                        rec.fn_name
+                    ),
+                ));
+            }
+        }
+        Alive2CfgCoverage::UnrolledDiagnosticOnly { unroll_factor } => {
+            return Err(RefinementError::new(
+                E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED,
+                format!(
+                    "refinement record `{}` has Alive2CfgCoverage::UnrolledDiagnosticOnly (unroll_factor={unroll_factor:?}): bounded Alive2 CFG unrolling is diagnostic only and NEVER certifies call admission for any rdx_len",
+                    rec.fn_name
+                ),
+            )
+            .with_details(json!({
+                "fn_name": rec.fn_name,
+                "alive2_cfg_coverage": rec.alive2_cfg_coverage,
+                "rdx_len_str": args.rdx_len.to_string(),
+                "verified": false,
+                "call_admitted": false,
+            })));
+        }
+    }
+
+    // Precondition 2: Exact u64 length scope (`E_REFINEMENT_SCOPE_EXCEEDED`)
+    check_call_len_scope(&rec, Some(args.rdx_len))?;
+
     if let Some(exp_stmt) = &args.expected_stmt_blake3 {
         let norm = normalize_hex_hash(exp_stmt, "expected-stmt-blake3")?;
         if rec.stmt_blake3.as_deref() != Some(norm.as_str()) {
@@ -3865,19 +5143,22 @@ fn resolve_and_check_call_impl(
         }
     }
 
-    // Precondition 2b (`R39-P1-1`, `R40-P1-1`, `R40-P1-2`, `R40-P1-3`): Exhaustively match
-    // `rec.call_admission_contract` (ZERO `..` wildcards). Alive2-only `RefinementOnly` records
-    // and unverified/non-dual-kernel native records MUST fail closed with
-    // `E_CALL_NOT_NATIVE_PCC_ADMISSIBLE` (`call_admitted: false`).
+    // Precondition 2b (`R39-P1-1`, `R40-P1-1`, `R40-P1-2`, `R40-P1-3`, `R41-P1-1`, `R41-P1-4`,
+    // `R41-P1-5`): Exhaustively match `rec.call_admission_contract` (ZERO `..` wildcards).
+    // Alive2-only `RefinementOnly` records and unverified/non-dual-kernel native records MUST fail
+    // closed with `E_CALL_NOT_NATIVE_PCC_ADMISSIBLE` (`call_admitted: false`).
     let (
         contract_code_blake3,
         contract_stmt_blake3,
         contract_semantics_blake3,
         contract_export_blake3,
         contract_certified_impl_entry_hash,
+        contract_certified_raw_ssa_blake3,
         contract_native_max_admissible_len,
         contract_required_out_bytes,
         contract_required_stack_bytes,
+        contract_rdi_align_bytes,
+        contract_rsi_align_bytes,
         contract_independent_kernel_verified,
     ) = match &rec.call_admission_contract {
         RefinementCallAdmissionContract::RefinementOnly => {
@@ -3901,9 +5182,12 @@ fn resolve_and_check_call_impl(
             semantics_blake3,
             export_blake3,
             certified_impl_entry_hash,
+            certified_raw_ssa_blake3,
             native_max_admissible_len,
             required_out_bytes,
             required_stack_bytes,
+            rdi_align_bytes,
+            rsi_align_bytes,
             independent_kernel_verified,
         } => {
             if !*independent_kernel_verified {
@@ -3935,6 +5219,19 @@ fn resolve_and_check_call_impl(
                 certified_impl_entry_hash,
                 "call_admission_contract.certified_impl_entry_hash",
             )?;
+            validate_native_contract_digest(
+                certified_raw_ssa_blake3,
+                "call_admission_contract.certified_raw_ssa_blake3",
+            )?;
+            if !rdi_align_bytes.is_power_of_two() || !rsi_align_bytes.is_power_of_two() {
+                return Err(RefinementError::new(
+                    E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                    format!(
+                        "native PCC call contract for `{}` has invalid non-power-of-two alignments (rdi_align_bytes={rdi_align_bytes}, rsi_align_bytes={rsi_align_bytes})",
+                        rec.fn_name
+                    ),
+                ));
+            }
             if !is_pinned_fixed_out_mem_semantics(semantics_blake3) {
                 return Err(RefinementError::new(
                     E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
@@ -3984,7 +5281,7 @@ fn resolve_and_check_call_impl(
                 })));
             }
             // R40-P1-3: Enforce `native_max_admissible_len` (EXACT INTERSECTION with `record.proof_scope`
-            // and Alive2 unroll limit already checked by `check_call_len_scope`!).
+            // already checked by `check_call_len_scope`!).
             if *native_max_admissible_len > DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN {
                 return Err(RefinementError::new(
                     E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
@@ -4017,32 +5314,38 @@ fn resolve_and_check_call_impl(
                 semantics_blake3.as_str(),
                 export_blake3.as_str(),
                 certified_impl_entry_hash.as_str(),
+                certified_raw_ssa_blake3.as_str(),
                 *native_max_admissible_len,
                 *required_out_bytes,
                 *required_stack_bytes,
+                *rdi_align_bytes,
+                *rsi_align_bytes,
                 *independent_kernel_verified,
             )
         }
     };
 
-    // Precondition 2c (`R40-P1-5`): Consumer-owned target CPU ISA & OS XCR0 capability check
-    // BEFORE granting `call_admitted: true` (exhaustive destructuring, zero `..` wildcards).
+    // Precondition 2c (`R40-P1-5`, `R41-P1-2`): Consumer-owned target CPU ISA & OS XCR0 capability
+    // check BEFORE granting `call_admitted: true` (exhaustive destructuring, zero `..` wildcards).
+    // BOTH AVX2 and AVX-512 templates execute `popcnt64`, so `has_popcnt` is required separately
+    // on BOTH profiles!
     let needs_avx2_popcnt = rec.requires_avx2_popcnt == Some(true)
         || ANCHORED_AVX2_SOURCE_CLOSURE == Some(contract_semantics_blake3);
     let needs_avx512bw = rec.requires_avx512bw == Some(true)
         || ANCHORED_AVX512_SOURCE_CLOSURE == Some(contract_semantics_blake3);
     let TargetCpuCapabilities {
-        has_avx2_popcnt,
+        has_avx2,
+        has_popcnt,
         has_avx512bw,
         xcr0_ymm_enabled,
         xcr0_zmm_enabled,
         xcr0_opmask_enabled,
     } = args.target_caps;
-    if needs_avx2_popcnt && !(has_avx2_popcnt && xcr0_ymm_enabled) {
+    if needs_avx2_popcnt && !(has_avx2 && has_popcnt && xcr0_ymm_enabled) {
         return Err(RefinementError::new(
             E_CALL_PRECOND_ISA_UNSUPPORTED,
             format!(
-                "refinement record `{}` requires AVX2+POPCNT and OS XCR0 YMM state, but target_caps are insufficient (has_avx2_popcnt={has_avx2_popcnt}, xcr0_ymm_enabled={xcr0_ymm_enabled})",
+                "refinement record `{}` requires AVX2+POPCNT and OS XCR0 YMM state, but target_caps are insufficient (has_avx2={has_avx2}, has_popcnt={has_popcnt}, xcr0_ymm_enabled={xcr0_ymm_enabled})",
                 rec.fn_name
             ),
         )
@@ -4056,12 +5359,16 @@ fn resolve_and_check_call_impl(
         })));
     }
     if needs_avx512bw
-        && !(has_avx512bw && xcr0_ymm_enabled && xcr0_zmm_enabled && xcr0_opmask_enabled)
+        && !(has_avx512bw
+            && has_popcnt
+            && xcr0_ymm_enabled
+            && xcr0_zmm_enabled
+            && xcr0_opmask_enabled)
     {
         return Err(RefinementError::new(
             E_CALL_PRECOND_ISA_UNSUPPORTED,
             format!(
-                "refinement record `{}` requires AVX-512BW and OS XCR0 YMM+ZMM+opmask state, but target_caps are insufficient (has_avx512bw={has_avx512bw}, xcr0_ymm_enabled={xcr0_ymm_enabled}, xcr0_zmm_enabled={xcr0_zmm_enabled}, xcr0_opmask_enabled={xcr0_opmask_enabled})",
+                "refinement record `{}` requires AVX-512BW+POPCNT and OS XCR0 YMM+ZMM+opmask state, but target_caps are insufficient (has_avx512bw={has_avx512bw}, has_popcnt={has_popcnt}, xcr0_ymm_enabled={xcr0_ymm_enabled}, xcr0_zmm_enabled={xcr0_zmm_enabled}, xcr0_opmask_enabled={xcr0_opmask_enabled})",
                 rec.fn_name
             ),
         )
@@ -4225,6 +5532,30 @@ fn resolve_and_check_call_impl(
         })));
     }
 
+    // Precondition 5c (`R41-P1-5`): Enforce committed per-argument pointer alignment
+    // (`args.rdi % rdi_align_bytes == 0` AND `args.rsi % rsi_align_bytes == 0`) matching the
+    // `align N` assumptions emitted into LLVM IR for Alive2 (`BufWord64` => `align 8`).
+    if !args.rdi.is_multiple_of(contract_rdi_align_bytes)
+        || !args.rsi.is_multiple_of(contract_rsi_align_bytes)
+    {
+        return Err(RefinementError::new(
+            E_CALL_PRECOND_ALIGNMENT,
+            format!(
+                "buffer pointer alignment violated for `{}` (rdi=0x{:x} requires align {}, rsi=0x{:x} requires align {})",
+                rec.fn_name, args.rdi, contract_rdi_align_bytes, args.rsi, contract_rsi_align_bytes
+            ),
+        )
+        .with_details(json!({
+            "fn_name": rec.fn_name,
+            "rdi_str": args.rdi.to_string(),
+            "rdi_align_bytes": contract_rdi_align_bytes,
+            "rsi_str": args.rsi.to_string(),
+            "rsi_align_bytes": contract_rsi_align_bytes,
+            "verified": false,
+            "call_admitted": false,
+        })));
+    }
+
     let rel_op = rec
         .proof_scope
         .as_ref()
@@ -4244,6 +5575,50 @@ fn resolve_and_check_call_impl(
             .max()
             .map(|m| m.to_string()),
     };
+    let preconditions_verified = json!({
+        "record_store_blake3_integrity": true,
+        "entry_fn_name_matched": true,
+        "alive2_cfg_coverage_complete": true,
+        "native_pcc_contract_admissible": true,
+        "native_impl_entry_hash_matched": true,
+        "independent_kernel_verified": contract_independent_kernel_verified,
+        "exact_u64_length_scope": true,
+        "native_pcc_length_scope": true,
+        "target_isa_capabilities_satisfied": true,
+        "buffer_pointer_alignment": true,
+        "call_contract_mode_supported": true,
+        "out_bytes_footprint": true,
+        "required_stack_bytes_satisfied": true,
+        "non_wrapping_addresses": true,
+        "pairwise_disjoint_buffers_and_stack": true,
+        "saved_return_address_slot_disjoint": true,
+    });
+    let call_contract = json!({
+        "call_admission_contract": rec.call_admission_contract,
+        "code_blake3": contract_code_blake3,
+        "stmt_blake3": contract_stmt_blake3,
+        "semantics_blake3": contract_semantics_blake3,
+        "export_blake3": contract_export_blake3,
+        "certified_impl_entry_hash": contract_certified_impl_entry_hash,
+        "certified_raw_ssa_blake3": contract_certified_raw_ssa_blake3,
+        "native_max_admissible_len_str": contract_native_max_admissible_len.to_string(),
+        "rdi_align_bytes": contract_rdi_align_bytes,
+        "rsi_align_bytes": contract_rsi_align_bytes,
+        "independent_kernel_verified": contract_independent_kernel_verified,
+        "target_caps": args.target_caps,
+        "rdi_str": args.rdi.to_string(),
+        "in_end_str": in_end.to_string(),
+        "rsi_str": args.rsi.to_string(),
+        "out_end_str": out_end.to_string(),
+        "rdx_len_str": args.rdx_len.to_string(),
+        "out_bytes_str": args.out_bytes.to_string(),
+        "required_out_bytes_str": required_out_bytes.to_string(),
+        "rsp_str": args.rsp.to_string(),
+        "stack_lo_str": stack_lo.to_string(),
+        "stack_hi_str": stack_hi.to_string(),
+        "stack_bytes_str": args.stack_bytes.to_string(),
+        "required_stack_bytes_str": contract_required_stack_bytes.to_string(),
+    });
     Ok(json!({
         "status": "ok",
         "verified": true,
@@ -4257,49 +5632,13 @@ fn resolve_and_check_call_impl(
         "impl_fast_hash": rec.impl_fast_hash,
         "relation": format!("{} {} {}", short_hash_tag(&rec.impl_fast_hash), rel_op, short_hash_tag(&rec.target_ref_hash)),
         "proof_scope": rec.proof_scope,
+        "alive2_cfg_coverage": rec.alive2_cfg_coverage,
         "requires_avx2_popcnt": needs_avx2_popcnt,
         "requires_avx512bw": needs_avx512bw,
         "max_admissible_len_str": effective_max_admissible_len_str,
         "native_max_admissible_len_str": contract_native_max_admissible_len.to_string(),
-        "preconditions_verified": {
-            "record_store_blake3_integrity": true,
-            "entry_fn_name_matched": true,
-            "native_pcc_contract_admissible": true,
-            "native_impl_entry_hash_matched": true,
-            "independent_kernel_verified": contract_independent_kernel_verified,
-            "exact_u64_length_scope": true,
-            "native_pcc_length_scope": true,
-            "target_isa_capabilities_satisfied": true,
-            "call_contract_mode_supported": true,
-            "out_bytes_footprint": true,
-            "required_stack_bytes_satisfied": true,
-            "non_wrapping_addresses": true,
-            "pairwise_disjoint_buffers_and_stack": true,
-            "saved_return_address_slot_disjoint": true,
-        },
-        "call_contract": {
-            "call_admission_contract": rec.call_admission_contract,
-            "code_blake3": contract_code_blake3,
-            "stmt_blake3": contract_stmt_blake3,
-            "semantics_blake3": contract_semantics_blake3,
-            "export_blake3": contract_export_blake3,
-            "certified_impl_entry_hash": contract_certified_impl_entry_hash,
-            "native_max_admissible_len_str": contract_native_max_admissible_len.to_string(),
-            "independent_kernel_verified": contract_independent_kernel_verified,
-            "target_caps": args.target_caps,
-            "rdi_str": args.rdi.to_string(),
-            "in_end_str": in_end.to_string(),
-            "rsi_str": args.rsi.to_string(),
-            "out_end_str": out_end.to_string(),
-            "rdx_len_str": args.rdx_len.to_string(),
-            "out_bytes_str": args.out_bytes.to_string(),
-            "required_out_bytes_str": required_out_bytes.to_string(),
-            "rsp_str": args.rsp.to_string(),
-            "stack_lo_str": stack_lo.to_string(),
-            "stack_hi_str": stack_hi.to_string(),
-            "stack_bytes_str": args.stack_bytes.to_string(),
-            "required_stack_bytes_str": contract_required_stack_bytes.to_string(),
-        },
+        "preconditions_verified": preconditions_verified,
+        "call_contract": call_contract,
         "record": rec,
     }))
 }
@@ -4698,6 +6037,41 @@ mod tests {
             .unwrap_or_else(|| "55".repeat(32))
     }
 
+    fn write_store_atomic(path: &Path, store: &RefinementStore) -> Result<(), RefinementError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    RefinementError::new(
+                        "E_IO",
+                        format!("failed creating store parent dir {}: {e}", parent.display()),
+                    )
+                })?;
+            }
+        }
+        let mut rendered = serde_json::to_string_pretty(store)
+            .map_err(|e| RefinementError::new("E_IO", format!("failed serializing store: {e}")))?;
+        rendered.push('\n');
+        let tmp_path = path.with_extension(format!(
+            "json.tmp.{}.{}",
+            std::process::id(),
+            TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&tmp_path, rendered.as_bytes()).map_err(|e| {
+            RefinementError::new(
+                "E_IO",
+                format!("failed writing temp store {}: {e}", tmp_path.display()),
+            )
+        })?;
+        std::fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            RefinementError::new(
+                "E_IO",
+                format!("failed finalizing store {}: {e}", path.display()),
+            )
+        })?;
+        Ok(())
+    }
+
     fn sample_record(ref_h: &str, fast_h: &str, cpu: &str) -> RefinementRecord {
         let opt_sha = sample_opt_sha();
         let alive_sha = sample_alive_sha();
@@ -4718,6 +6092,7 @@ mod tests {
             alive2_summary: "Transformation seems to be correct! | 1 correct transformations | 0 incorrect transformations".to_string(),
             ref_o3_llvm_blake3: "11".repeat(32),
             impl_o3_llvm_blake3: "22".repeat(32),
+            alive2_cfg_coverage: Alive2CfgCoverage::LoopFreeBothSides,
             proof_blake3: "33".repeat(32),
             assurance_tier: None,
             pcc_proof_cache_key: None,
@@ -4768,6 +6143,7 @@ mod tests {
             alive2_summary: "Transformation seems to be correct! | 1 correct transformations | 0 incorrect transformations".to_string(),
             ref_o3_llvm_blake3: "11".repeat(32),
             impl_o3_llvm_blake3: "22".repeat(32),
+            alive2_cfg_coverage: Alive2CfgCoverage::LoopFreeBothSides,
             proof_blake3: "33".repeat(32),
             assurance_tier: None,
             pcc_proof_cache_key: None,
@@ -4815,6 +6191,7 @@ mod tests {
         let stmt_b3 = blake3_domain("noble-test-native-stmt/v1", format!("{fn_name}:{ref_h}:{fast_h}").as_bytes());
         let code_b3 = blake3_domain("noble-test-native-code/v1", format!("{fn_name}:{required_stack_bytes}").as_bytes());
         let export_b3 = blake3_domain("noble-test-native-export/v1", format!("{fn_name}:{ref_h}:{fast_h}").as_bytes());
+        let raw_ssa_b3 = blake3_domain("noble-test-native-raw-ssa/v1", format!("{fn_name}:{fast_h}").as_bytes());
         let sem_b3 = ANCHORED_SOURCE_CLOSURE.unwrap().to_string();
         rec.stmt_blake3 = Some(stmt_b3.clone());
         rec.required_out_bytes = Some(required_out_bytes);
@@ -4824,9 +6201,12 @@ mod tests {
             semantics_blake3: sem_b3,
             export_blake3: export_b3,
             certified_impl_entry_hash: fast_h.to_string(),
+            certified_raw_ssa_blake3: raw_ssa_b3,
             native_max_admissible_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
             required_out_bytes,
             required_stack_bytes,
+            rdi_align_bytes: 1,
+            rsi_align_bytes: 8,
             independent_kernel_verified: true,
         };
         rec.record_blake3 = compute_record_blake3(&rec);
@@ -5829,6 +7209,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             required_out_bytes: None,
             requires_avx2_popcnt: None,
             requires_avx512bw: None,
+            expected_prior_store_blake3: ExpectedManifestPin::Absent,
         };
 
         // (a) Fake/unpinned prover executable MUST fail closed by default (E_REFINEMENT_UNPINNED_PROVER)
@@ -6153,6 +7534,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
                     required_out_bytes: None,
                     requires_avx2_popcnt: None,
                     requires_avx512bw: None,
+                    expected_prior_store_blake3: ExpectedManifestPin::Absent,
                 },
                 &RegisterRefinementOptions {
                     allow_unpinned_prover: true,
@@ -6729,8 +8111,11 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             semantics_blake3: _,
             export_blake3: _,
             certified_impl_entry_hash: _,
+            certified_raw_ssa_blake3: _,
             native_max_admissible_len: _,
             required_out_bytes: _,
+            rdi_align_bytes: _,
+            rsi_align_bytes: _,
             independent_kernel_verified: _,
         } = &mut tampered_stack.call_admission_contract
         {
@@ -6786,6 +8171,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
         // AND an ordinary scalar name `rwkv7_offset_poly`) via Alive2-only registration:
         // NEITHER may fabricate `4096` stack bytes or guess `FixedOutBytes` / `DynamicRespMaxOff`
         // from `fn_name` — BOTH MUST produce `RefinementCallAdmissionContract::RefinementOnly`!
+        let mut next_prior_pin = ExpectedManifestPin::Absent;
         for fn_name in ["rwkv7_offset_poly", "resp_index_lf_avx512"] {
             let ref_nssa = tmp.path.join(format!("{fn_name}_ref.nssa"));
             let impl_nssa = tmp.path.join(format!("{fn_name}_impl.nssa"));
@@ -6811,6 +8197,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
                     required_out_bytes: Some(8),
                     requires_avx2_popcnt: None,
                     requires_avx512bw: None,
+                    expected_prior_store_blake3: next_prior_pin.clone(),
                 },
                 &RegisterRefinementOptions {
                     allow_unpinned_prover: true,
@@ -6822,6 +8209,13 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             .expect("Alive2-only diagnostic registration must succeed");
             assert_eq!(res["native_pcc_call_admissible"], false);
             assert_eq!(res["call_admission_contract"]["kind"], "refinement_only");
+            let new_pin = res["store_blake3"].as_str().unwrap();
+            next_prior_pin = crate::pcc_leaf::parse_expected_manifest_pin(
+                new_pin,
+                "--expected-prior-store-blake3",
+                "E_USAGE",
+            )
+            .unwrap();
         }
 
         let store = load_and_verify_store(&store_path).unwrap();
@@ -7000,6 +8394,7 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
                 required_out_bytes: None,
                 requires_avx2_popcnt: None,
                 requires_avx512bw: None,
+                expected_prior_store_blake3: ExpectedManifestPin::Absent,
             },
             &RegisterRefinementOptions {
                 allow_unpinned_prover: true,
@@ -7123,9 +8518,12 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             semantics_blake3: _,
             export_blake3: _,
             certified_impl_entry_hash: _,
+            certified_raw_ssa_blake3: _,
             native_max_admissible_len: _,
             required_out_bytes: _,
             required_stack_bytes: _,
+            rdi_align_bytes: _,
+            rsi_align_bytes: _,
             independent_kernel_verified,
         } = &mut rec_lean_only.call_admission_contract
         {
@@ -7291,6 +8689,7 @@ fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
                 required_out_bytes: None,
                 requires_avx2_popcnt: None,
                 requires_avx512bw: None,
+                expected_prior_store_blake3: ExpectedManifestPin::Absent,
             },
             &RegisterRefinementOptions {
                 allow_unpinned_prover: true,
@@ -7304,6 +8703,12 @@ fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         assert_eq!(res_a["deduplicated"], false);
         assert_eq!(res_a["ref_lowering_backend"], "nssa_module");
         assert_eq!(res_a["impl_lowering_backend"], "nssa_module");
+        let pin_after_a = crate::pcc_leaf::parse_expected_manifest_pin(
+            res_a["store_blake3"].as_str().unwrap(),
+            "--expected-prior-store-blake3",
+            "E_USAGE",
+        )
+        .unwrap();
 
         let res_b = run_register_refinement_with_options(
             &RegisterRefinementArgs {
@@ -7321,6 +8726,7 @@ fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
                 required_out_bytes: None,
                 requires_avx2_popcnt: None,
                 requires_avx512bw: None,
+                expected_prior_store_blake3: pin_after_a,
             },
             &RegisterRefinementOptions {
                 allow_unpinned_prover: true,
@@ -7332,6 +8738,12 @@ fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         .expect("registering fn_b from SAME multi-function module must succeed without overwriting fn_a");
         assert_eq!(res_b["store_record_count"], 2);
         assert_eq!(res_b["deduplicated"], false);
+        let pin_after_b = crate::pcc_leaf::parse_expected_manifest_pin(
+            res_b["store_blake3"].as_str().unwrap(),
+            "--expected-prior-store-blake3",
+            "E_USAGE",
+        )
+        .unwrap();
 
         // Re-registering `fn_a` deduplicates ONLY `fn_a` (store_record_count stays 2, `fn_b` untouched).
         let res_a_again = run_register_refinement_with_options(
@@ -7350,6 +8762,7 @@ fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
                 required_out_bytes: None,
                 requires_avx2_popcnt: None,
                 requires_avx512bw: None,
+                expected_prior_store_blake3: pin_after_b,
             },
             &RegisterRefinementOptions {
                 allow_unpinned_prover: true,
@@ -7368,31 +8781,43 @@ fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         let rec_a = loaded.records.iter().find(|r| r.fn_name == "fn_a").unwrap();
         let rec_b = loaded.records.iter().find(|r| r.fn_name == "fn_b").unwrap();
 
-        // Assert STRICTLY DISTINCT entry-bound identities matching `compute_entry_bound_fn_hash`!
-        let ref_mod_alpha =
-            blake3_domain("noble-ssa-alpha/v1", alpha_normalize_ssa(multi_ref_src).as_bytes());
-        let impl_mod_alpha =
-            blake3_domain("noble-ssa-alpha/v1", alpha_normalize_ssa(multi_impl_src).as_bytes());
+        // Assert STRICTLY DISTINCT module-aware entry identities (`compute_module_entry_ir_hash`,
+        // `R41-P1-1`), NEVER stripping `#hex` via `alpha_normalize_ssa`!
+        let ref_mod_ir_a =
+            lower_nssa_module_to_llvm(multi_ref_src, "fn_a", "multi_ref.nssa", ".", false)
+                .unwrap()
+                .llvm_x86_64_ir;
+        let impl_mod_ir_a =
+            lower_nssa_module_to_llvm(multi_impl_src, "fn_a", "multi_impl.nssa", ".", false)
+                .unwrap()
+                .llvm_x86_64_ir;
         assert_eq!(
             rec_a.target_ref_hash,
-            compute_entry_bound_fn_hash(&ref_mod_alpha, "fn_a")
+            compute_module_entry_ir_hash(&ref_mod_ir_a, "fn_a")
         );
         assert_eq!(
             rec_a.impl_fast_hash,
-            compute_entry_bound_fn_hash(&impl_mod_alpha, "fn_a")
+            compute_module_entry_ir_hash(&impl_mod_ir_a, "fn_a")
         );
         assert_eq!(
             rec_b.target_ref_hash,
-            compute_entry_bound_fn_hash(&ref_mod_alpha, "fn_b")
+            compute_module_entry_ir_hash(&ref_mod_ir_a, "fn_b")
         );
         assert_eq!(
             rec_b.impl_fast_hash,
-            compute_entry_bound_fn_hash(&impl_mod_alpha, "fn_b")
+            compute_module_entry_ir_hash(&impl_mod_ir_a, "fn_b")
         );
         assert_ne!(rec_a.target_ref_hash, rec_b.target_ref_hash);
         assert_ne!(rec_a.impl_fast_hash, rec_b.impl_fast_hash);
+        // Because `fake_opt` did NOT run real LLVM O3 folding on `%hit2 = add %hit, 0`, the two
+        // loop-containing IRs differed -> `UnrolledDiagnosticOnly` was honestly recorded!
+        assert_eq!(
+            rec_a.alive2_cfg_coverage,
+            Alive2CfgCoverage::UnrolledDiagnosticOnly { unroll_factor: None }
+        );
 
-        // Promote provenance for consumer-trusted policy resolution & call admission checks.
+        // Promote provenance + identical post-O3 IR coverage (simulating real `opt -O3` folding
+        // `add %hit, 0`) for consumer-trusted policy resolution & call admission checks.
         let pinned_recs: Vec<RefinementRecord> = loaded
             .records
             .into_iter()
@@ -7403,6 +8828,8 @@ fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
                 r.prover_binary_sha256 = Some(sample_alive_sha());
                 r.opt_binary_path = Some(format!("{DEFAULT_LLVM21_BIN_DIR}/opt"));
                 r.opt_binary_sha256 = Some(sample_opt_sha());
+                r.impl_o3_llvm_blake3 = r.ref_o3_llvm_blake3.clone();
+                r.alive2_cfg_coverage = Alive2CfgCoverage::IdenticalOptimizedIr;
                 r.record_blake3 = compute_record_blake3(&r);
                 r
             })
@@ -7674,9 +9101,12 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             stmt_blake3: _,
             semantics_blake3: _,
             certified_impl_entry_hash: _,
+            certified_raw_ssa_blake3: _,
             native_max_admissible_len: _,
             required_out_bytes: _,
             required_stack_bytes: _,
+            rdi_align_bytes: _,
+            rsi_align_bytes: _,
             independent_kernel_verified: _,
         } = &mut bad_export_rec.call_admission_contract
         {
@@ -7760,6 +9190,7 @@ fn foo(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
                 required_out_bytes: None,
                 requires_avx2_popcnt: None,
                 requires_avx512bw: None,
+                expected_prior_store_blake3: ExpectedManifestPin::Absent,
             },
             &RegisterRefinementOptions {
                 allow_unpinned_prover: true,
@@ -7794,6 +9225,7 @@ fn foo(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         );
         if let RefinementCallAdmissionContract::NativePccFixedOut {
             certified_impl_entry_hash,
+            certified_raw_ssa_blake3: _,
             code_blake3: _,
             stmt_blake3: _,
             semantics_blake3: _,
@@ -7801,6 +9233,8 @@ fn foo(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             native_max_admissible_len: _,
             required_out_bytes: _,
             required_stack_bytes: _,
+            rdi_align_bytes: _,
+            rsi_align_bytes: _,
             independent_kernel_verified: _,
         } = &mut mismatched_rec.call_admission_contract
         {
@@ -7895,6 +9329,7 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
                 required_out_bytes: None,
                 requires_avx2_popcnt: None,
                 requires_avx512bw: None,
+                expected_prior_store_blake3: ExpectedManifestPin::Absent,
             },
             &RegisterRefinementOptions {
                 allow_unpinned_prover: true,
@@ -7980,9 +9415,12 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             stmt_blake3: _,
             export_blake3: _,
             certified_impl_entry_hash: _,
+            certified_raw_ssa_blake3: _,
             native_max_admissible_len: _,
             required_out_bytes: _,
             required_stack_bytes: _,
+            rdi_align_bytes: _,
+            rsi_align_bytes: _,
             independent_kernel_verified: _,
         } = &mut rec_avx2.call_admission_contract
         {
@@ -8005,9 +9443,12 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             stmt_blake3: _,
             export_blake3: _,
             certified_impl_entry_hash: _,
+            certified_raw_ssa_blake3: _,
             native_max_admissible_len: _,
             required_out_bytes: _,
             required_stack_bytes: _,
+            rdi_align_bytes: _,
+            rsi_align_bytes: _,
             independent_kernel_verified: _,
         } = &mut rec_avx512.call_admission_contract
         {
@@ -8040,17 +9481,33 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
                 }
             };
 
-        // AVX2 record: MUST fail closed when target_caps lacks `has_avx2_popcnt` OR `xcr0_ymm_enabled`
-        // (even though `target_cpu == "native"`!).
+        // AVX2 record: MUST fail closed when target_caps lacks `has_avx2`, `has_popcnt`, OR
+        // `xcr0_ymm_enabled` (even though `target_cpu == "native"`!).
         for bad_caps in [
             TargetCpuCapabilities::default(),
             TargetCpuCapabilities {
-                has_avx2_popcnt: true,
-                ..TargetCpuCapabilities::default()
+                has_avx2: true,
+                has_popcnt: false,
+                has_avx512bw: false,
+                xcr0_ymm_enabled: true,
+                xcr0_zmm_enabled: false,
+                xcr0_opmask_enabled: false,
             },
             TargetCpuCapabilities {
+                has_avx2: false,
+                has_popcnt: true,
+                has_avx512bw: false,
                 xcr0_ymm_enabled: true,
-                ..TargetCpuCapabilities::default()
+                xcr0_zmm_enabled: false,
+                xcr0_opmask_enabled: false,
+            },
+            TargetCpuCapabilities {
+                has_avx2: true,
+                has_popcnt: true,
+                has_avx512bw: false,
+                xcr0_ymm_enabled: false,
+                xcr0_zmm_enabled: false,
+                xcr0_opmask_enabled: false,
             },
         ] {
             let err = resolve_and_check_call_with_policy(
@@ -8062,14 +9519,15 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             assert_eq!(err.to_json()["call_admitted"], false);
         }
 
-        // AVX2 record succeeds when BOTH `has_avx2_popcnt` and `xcr0_ymm_enabled` are explicitly enabled.
+        // AVX2 record succeeds when ALL 3 required bits (`has_avx2`, `has_popcnt`, `xcr0_ymm_enabled`) are enabled.
         let ok_avx2 = resolve_and_check_call_with_policy(
             &make_call(
                 &h_ref_avx2,
                 &h_fast_avx2,
                 "scan_avx2",
                 TargetCpuCapabilities {
-                    has_avx2_popcnt: true,
+                    has_avx2: true,
+                    has_popcnt: true,
                     has_avx512bw: false,
                     xcr0_ymm_enabled: true,
                     xcr0_zmm_enabled: false,
@@ -8085,32 +9543,45 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             true
         );
 
-        // AVX-512 record: MUST fail closed when ANY of the 4 required bits is absent!
+        // AVX-512 record (`R41-P1-2`): MUST fail closed when ANY of the 5 required bits is absent —
+        // INCLUDING when `has_popcnt: false` even if `has_avx512bw` and all 3 XCR0 bits are true!
         for bad_caps in [
             TargetCpuCapabilities::default(),
             TargetCpuCapabilities {
-                has_avx2_popcnt: true,
+                has_avx2: false,
+                has_popcnt: false,
+                has_avx512bw: true,
+                xcr0_ymm_enabled: true,
+                xcr0_zmm_enabled: true,
+                xcr0_opmask_enabled: true,
+            },
+            TargetCpuCapabilities {
+                has_avx2: true,
+                has_popcnt: true,
                 has_avx512bw: false,
                 xcr0_ymm_enabled: true,
                 xcr0_zmm_enabled: true,
                 xcr0_opmask_enabled: true,
             },
             TargetCpuCapabilities {
-                has_avx2_popcnt: true,
+                has_avx2: false,
+                has_popcnt: true,
                 has_avx512bw: true,
                 xcr0_ymm_enabled: false,
                 xcr0_zmm_enabled: true,
                 xcr0_opmask_enabled: true,
             },
             TargetCpuCapabilities {
-                has_avx2_popcnt: true,
+                has_avx2: false,
+                has_popcnt: true,
                 has_avx512bw: true,
                 xcr0_ymm_enabled: true,
                 xcr0_zmm_enabled: false,
                 xcr0_opmask_enabled: true,
             },
             TargetCpuCapabilities {
-                has_avx2_popcnt: true,
+                has_avx2: false,
+                has_popcnt: true,
                 has_avx512bw: true,
                 xcr0_ymm_enabled: true,
                 xcr0_zmm_enabled: true,
@@ -8121,19 +9592,21 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
                 &make_call(&h_ref_avx512, &h_fast_avx512, "scan_avx512", bad_caps),
                 &policy,
             )
-            .expect_err("AVX-512 record with missing CPUID/XCR0 caps MUST fail closed");
+            .expect_err("AVX-512 record with missing CPUID/POPCNT/XCR0 caps MUST fail closed");
             assert_eq!(err.code, E_CALL_PRECOND_ISA_UNSUPPORTED);
             assert_eq!(err.to_json()["call_admitted"], false);
         }
 
-        // AVX-512 record succeeds when ALL 4 required bits are explicitly enabled.
+        // AVX-512 record succeeds ONLY when ALL 5 required bits (`has_avx512bw`, `has_popcnt`,
+        // `xcr0_ymm_enabled`, `xcr0_zmm_enabled`, `xcr0_opmask_enabled`) are explicitly enabled!
         let ok_avx512 = resolve_and_check_call_with_policy(
             &make_call(
                 &h_ref_avx512,
                 &h_fast_avx512,
                 "scan_avx512",
                 TargetCpuCapabilities {
-                    has_avx2_popcnt: false,
+                    has_avx2: false,
+                    has_popcnt: true,
                     has_avx512bw: true,
                     xcr0_ymm_enabled: true,
                     xcr0_zmm_enabled: true,
@@ -8142,11 +9615,657 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             ),
             &policy,
         )
-        .expect("AVX-512 record with all 4 CPUID+XCR0 bits must be admitted");
+        .expect("AVX-512 record with all 5 CPUID+POPCNT+XCR0 bits must be admitted");
         assert_eq!(ok_avx512["call_admitted"], true);
         assert_eq!(
             ok_avx512["preconditions_verified"]["target_isa_capabilities_satisfied"],
             true
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r42_p1_1_module_inline_hash_callee_changes_entry_identity() {
+        let tmp = TempDirGuard::new("noble_r42_p1_1_inline_hash").unwrap();
+        let base_helpers = r#"
+fn helper_a(%x: i64) -> i64 {
+  %r = i64.add %x, 1
+  ret %r
+}
+
+fn helper_b(%x: i64) -> i64 {
+  %r = i64.add %x, 2
+  ret %r
+}
+"#;
+        let report = noble_ssa::nssa_merkle::hash_nssa_source(base_helpers).unwrap();
+        let hash_a = report
+            .functions
+            .iter()
+            .find(|f| f.name == "helper_a")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        let hash_b = report
+            .functions
+            .iter()
+            .find(|f| f.name == "helper_b")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        assert_ne!(hash_a, hash_b);
+
+        // Two multi-function `.nssa` modules differing ONLY in an inline `#<merkle_hash>` callee
+        // reference! Under old `alpha_normalize_ssa`, everything from `#` to EOL was stripped and
+        // both modules collided to the EXACT SAME hash!
+        let mod_calls_a = format!(
+            "{base_helpers}\nfn entry(%x: i64) -> i64 {{\n  %y = call #{hash_a}(%x)\n  ret %y\n}}\n"
+        );
+        let mod_calls_b = format!(
+            "{base_helpers}\nfn entry(%x: i64) -> i64 {{\n  %y = call #{hash_b}(%x)\n  ret %y\n}}\n"
+        );
+        let path_a = tmp.path.join("mod_a.nssa");
+        let path_b = tmp.path.join("mod_b.nssa");
+        std::fs::write(&path_a, &mod_calls_a).unwrap();
+        std::fs::write(&path_b, &mod_calls_b).unwrap();
+
+        let lowered_a =
+            lower_nssa_for_refinement(&path_a, "entry", X86_64_TRIPLE, "reference").unwrap();
+        let lowered_b =
+            lower_nssa_for_refinement(&path_b, "entry", X86_64_TRIPLE, "implementation").unwrap();
+        assert_eq!(lowered_a.lowering_backend, "nssa_module");
+        assert_eq!(lowered_b.lowering_backend, "nssa_module");
+        assert_ne!(
+            lowered_a.content_hash, lowered_b.content_hash,
+            "multi-function modules differing ONLY in inline `#hex` callee MUST produce DISTINCT entry identities!"
+        );
+
+        // Also register (mod_a vs mod_b) and confirm distinct `target_ref_hash` vs `impl_fast_hash`.
+        let marker_path = tmp.path.join("marker");
+        let (fake_opt, fake_alive) = write_fake_unpinned_tools(&tmp.path, &marker_path);
+        let store_path = tmp.path.join("inline_hash_store.json");
+        let reg = run_register_refinement_with_options(
+            &RegisterRefinementArgs {
+                store_path: store_path.clone(),
+                ref_path: path_a,
+                impl_path: path_b,
+                fn_name: "entry".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                unroll: None,
+                assurance_tier: None,
+                pcc_proof_cache_key: None,
+                proof_scope: Some(ProofScope::LoopFree),
+                stmt_blake3: None,
+                required_out_bytes: None,
+                requires_avx2_popcnt: None,
+                requires_avx512bw: None,
+                expected_prior_store_blake3: ExpectedManifestPin::Absent,
+            },
+            &RegisterRefinementOptions {
+                allow_unpinned_prover: true,
+                opt_bin_override: Some(fake_opt.clone()),
+                alive_bin_override: Some(fake_alive.clone()),
+                native_pcc_binding: None,
+            },
+        )
+        .expect("registration of inline #hex callee modules must succeed");
+        assert_ne!(
+            reg["record"]["target_ref_hash"],
+            reg["record"]["impl_fast_hash"],
+            "registered target_ref_hash and impl_fast_hash MUST be distinct when inline #hex callee differs"
+        );
+
+        // Verify `certified_raw_ssa_blake3` comparison on `run_register_refinement_with_options`:
+        // Even an alpha-equivalent renamed `.nssa` file has a different raw `hash_pcc_ssa_source`
+        // digest and MUST FAIL CLOSED with `E_CALL_NATIVE_IMPL_MISMATCH`!
+        let ssa_orig = r#"
+fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %hit = i64.eq %b, 36
+    %next = i64.add %acc, %hit
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+"#;
+        let ssa_renamed = ssa_orig.replace("%input", "%in_buf");
+        let code_16: &[u8] = &[0x53, 0x48, 0x83, 0xec, 0x08, 0x48, 0x83, 0xc4, 0x08, 0x5b, 0xc3];
+        let receipt = build_verified_mem_receipt_for_test(
+            ssa_orig,
+            "scan_sigil_u8",
+            code_16,
+            ProofMode::Unbounded,
+            true,
+        );
+        let manifest = build_pinned_mem_manifest_for_test(
+            &tmp.path,
+            "raw_ssa_manifest",
+            vec![mem_manifest_entry_from_receipt(&receipt, ssa_orig)],
+        );
+        let binding =
+            NativePccContractBinding::from_verified_mem_receipt(&receipt, ssa_orig, &manifest)
+                .unwrap();
+        assert_eq!(
+            binding.certified_raw_ssa_blake3(),
+            hash_pcc_ssa_source(ssa_orig)
+        );
+        let orig_path = tmp.path.join("orig.nssa");
+        let renamed_path = tmp.path.join("renamed.nssa");
+        std::fs::write(&orig_path, ssa_orig).unwrap();
+        std::fs::write(&renamed_path, &ssa_renamed).unwrap();
+        let err_raw = run_register_refinement_with_options(
+            &RegisterRefinementArgs {
+                store_path: tmp.path.join("raw_mismatch.json"),
+                ref_path: orig_path,
+                impl_path: renamed_path,
+                fn_name: "scan_sigil_u8".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                unroll: None,
+                assurance_tier: None,
+                pcc_proof_cache_key: None,
+                proof_scope: Some(ProofScope::default_unbounded()),
+                stmt_blake3: None,
+                required_out_bytes: None,
+                requires_avx2_popcnt: None,
+                requires_avx512bw: None,
+                expected_prior_store_blake3: ExpectedManifestPin::Absent,
+            },
+            &RegisterRefinementOptions {
+                allow_unpinned_prover: true,
+                opt_bin_override: Some(fake_opt),
+                alive_bin_override: Some(fake_alive),
+                native_pcc_binding: Some(binding),
+            },
+        )
+        .expect_err("raw SSA digest mismatch against certified_raw_ssa_blake3 MUST fail closed");
+        assert_eq!(err_raw.code, E_CALL_NATIVE_IMPL_MISMATCH);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r42_p1_3_alive2_cfg_coverage_rejects_unrolled_loops_and_admits_loop_free_or_identical() {
+        // 1. Direct unit checks on deterministic LLVM IR CFG cycle/back-edge checker:
+        let acyclic_ir = r#"
+define i64 @dag(i64 %x) {
+entry:
+  %c = icmp eq i64 %x, 0
+  br i1 %c, label %then, label %else
+then:
+  br label %join
+else:
+  br label %join
+join:
+  ret i64 %x
+}
+"#;
+        assert!(llvm_ir_function_is_loop_free(acyclic_ir, "dag").unwrap());
+
+        let back_edge_ir = r#"
+define i64 @looped(i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %c = icmp eq i64 %n, 0
+  br i1 %c, label %exit, label %body
+body:
+  br label %hdr
+exit:
+  ret i64 %n
+}
+"#;
+        assert!(!llvm_ir_function_is_loop_free(back_edge_ir, "looped").unwrap());
+
+        let self_loop_ir = r#"
+define i64 @selfloop(i64 %n) {
+entry:
+  br label %spin
+spin:
+  br label %spin
+}
+"#;
+        assert!(!llvm_ir_function_is_loop_free(self_loop_ir, "selfloop").unwrap());
+
+        let indirect_ir = r#"
+define i64 @ind(ptr %p) {
+entry:
+  indirectbr ptr %p, [label %done]
+done:
+  ret i64 0
+}
+"#;
+        assert!(!llvm_ir_function_is_loop_free(indirect_ir, "ind").unwrap());
+
+        // 2. End-to-end: two differing looped `.nssa` files registered WITH `--unroll 8` MUST
+        //    record `UnrolledDiagnosticOnly { unroll_factor: Some(8) }` and FAIL CLOSED on
+        //    `resolve_and_check_call_with_policy` with `E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED`
+        //    EVEN when `rdx_len = 4 <= 8`!
+        let tmp = TempDirGuard::new("noble_r42_p1_3_cfg_cov").unwrap();
+        let marker_path = tmp.path.join("marker");
+        let (fake_opt, fake_alive) = write_fake_unpinned_tools(&tmp.path, &marker_path);
+
+        let loop_ref = r#"
+fn scan_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %hit = i64.eq %b, 36
+    %next = i64.add %acc, %hit
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+"#;
+        let loop_impl = r#"
+fn scan_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %hit = i64.eq %b, 36
+    %hit2 = i64.add %hit, 0
+    %next = i64.add %acc, %hit2
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+"#;
+        let code_16: &[u8] = &[0x53, 0x48, 0x83, 0xec, 0x08, 0x48, 0x83, 0xc4, 0x08, 0x5b, 0xc3];
+        let receipt = build_verified_mem_receipt_for_test(
+            loop_impl,
+            "scan_u8",
+            code_16,
+            ProofMode::Unbounded,
+            true,
+        );
+        let manifest = build_pinned_mem_manifest_for_test(
+            &tmp.path,
+            "loop_manifest",
+            vec![mem_manifest_entry_from_receipt(&receipt, loop_impl)],
+        );
+        let binding =
+            NativePccContractBinding::from_verified_mem_receipt(&receipt, loop_impl, &manifest)
+                .unwrap();
+
+        let ref_path = tmp.path.join("loop_ref.nssa");
+        let impl_path = tmp.path.join("loop_impl.nssa");
+        std::fs::write(&ref_path, loop_ref).unwrap();
+        std::fs::write(&impl_path, loop_impl).unwrap();
+        let store_path = tmp.path.join("loop_store.json");
+
+        let reg = run_register_refinement_with_options(
+            &RegisterRefinementArgs {
+                store_path: store_path.clone(),
+                ref_path,
+                impl_path: impl_path.clone(),
+                fn_name: "scan_u8".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                unroll: Some(8),
+                assurance_tier: None,
+                pcc_proof_cache_key: None,
+                proof_scope: Some(ProofScope::Bounded {
+                    lengths: vec![0, 4, 8],
+                }),
+                stmt_blake3: None,
+                required_out_bytes: None,
+                requires_avx2_popcnt: None,
+                requires_avx512bw: None,
+                expected_prior_store_blake3: ExpectedManifestPin::Absent,
+            },
+            &RegisterRefinementOptions {
+                allow_unpinned_prover: true,
+                opt_bin_override: Some(fake_opt.clone()),
+                alive_bin_override: Some(fake_alive.clone()),
+                native_pcc_binding: Some(binding.clone()),
+            },
+        )
+        .expect("diagnostic unrolled registration must succeed and classify UnrolledDiagnosticOnly");
+        assert_eq!(reg["native_pcc_call_admissible"], false);
+        assert_eq!(reg["alive2_cfg_coverage"]["kind"], "unrolled_diagnostic_only");
+        assert_eq!(reg["alive2_cfg_coverage"]["unroll_factor"], 8);
+
+        let mut rec = load_and_verify_store(&store_path).unwrap().records[0].clone();
+        assert_eq!(
+            rec.alive2_cfg_coverage,
+            Alive2CfgCoverage::UnrolledDiagnosticOnly {
+                unroll_factor: Some(8)
+            }
+        );
+        // Even after promoting prover provenance to pinned, `resolve_and_check_call` MUST FAIL
+        // CLOSED with `E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED` for `rdx_len = 4 <= 8`!
+        rec.prover_pinned = true;
+        rec.trust_model = Some(TRUST_MODEL_PINNED_PROVER.to_string());
+        rec.prover_binary_path = Some(DEFAULT_ALIVE2_BIN.to_string());
+        rec.prover_binary_sha256 = Some(sample_alive_sha());
+        rec.opt_binary_path = Some(format!("{DEFAULT_LLVM21_BIN_DIR}/opt"));
+        rec.opt_binary_sha256 = Some(sample_opt_sha());
+        rec.record_blake3 = compute_record_blake3(&rec);
+        let unrolled_store = write_sample_store(&tmp.path, vec![rec.clone()]);
+        let unrolled_policy = sample_policy_for_store(&unrolled_store);
+
+        let err_unrolled = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: unrolled_store,
+                target_hash: rec.target_ref_hash.clone(),
+                pin: Some(rec.impl_fast_hash.clone()),
+                fn_name: "scan_u8".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                target_caps: TargetCpuCapabilities::default(),
+                rdi: 0x1000_0000,
+                rsi: 0x2000_0000,
+                rdx_len: 4,
+                out_bytes: 8,
+                required_out_bytes: None,
+                rsp: 0x8000_0000,
+                stack_bytes: 16,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            },
+            &unrolled_policy,
+        )
+        .expect_err("UnrolledDiagnosticOnly MUST fail closed even when rdx_len <= unroll_factor!");
+        assert_eq!(err_unrolled.code, E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED);
+        assert_eq!(err_unrolled.to_json()["call_admitted"], false);
+
+        // 3. Forging `IdenticalOptimizedIr` when `ref_o3_llvm_blake3 != impl_o3_llvm_blake3`
+        //    MUST fail closed on store load (`E_STORE_TAMPERED`)!
+        let mut forged_ident = rec.clone();
+        forged_ident.alive2_cfg_coverage = Alive2CfgCoverage::IdenticalOptimizedIr;
+        forged_ident.record_blake3 = compute_record_blake3(&forged_ident);
+        let forged_store = write_sample_store(&tmp.path, vec![forged_ident]);
+        assert_eq!(
+            load_and_verify_store(&forged_store).unwrap_err().code,
+            "E_STORE_TAMPERED"
+        );
+
+        // 4. Genuine `IdenticalOptimizedIr` (loop_impl vs loop_impl) AND `LoopFreeBothSides` BOTH pass!
+        let ident_store_path = tmp.path.join("ident_store.json");
+        let reg_ident = run_register_refinement_with_options(
+            &RegisterRefinementArgs {
+                store_path: ident_store_path.clone(),
+                ref_path: impl_path.clone(),
+                impl_path,
+                fn_name: "scan_u8".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                unroll: None,
+                assurance_tier: None,
+                pcc_proof_cache_key: None,
+                proof_scope: Some(ProofScope::default_unbounded()),
+                stmt_blake3: None,
+                required_out_bytes: None,
+                requires_avx2_popcnt: None,
+                requires_avx512bw: None,
+                expected_prior_store_blake3: ExpectedManifestPin::Absent,
+            },
+            &RegisterRefinementOptions {
+                allow_unpinned_prover: true,
+                opt_bin_override: Some(fake_opt),
+                alive_bin_override: Some(fake_alive),
+                native_pcc_binding: Some(binding),
+            },
+        )
+        .expect("identical looped IR registration must succeed");
+        assert_eq!(reg_ident["alive2_cfg_coverage"]["kind"], "identical_optimized_ir");
+        let mut rec_ident = load_and_verify_store(&ident_store_path).unwrap().records[0].clone();
+        rec_ident.prover_pinned = true;
+        rec_ident.trust_model = Some(TRUST_MODEL_PINNED_PROVER.to_string());
+        rec_ident.prover_binary_path = Some(DEFAULT_ALIVE2_BIN.to_string());
+        rec_ident.prover_binary_sha256 = Some(sample_alive_sha());
+        rec_ident.opt_binary_path = Some(format!("{DEFAULT_LLVM21_BIN_DIR}/opt"));
+        rec_ident.opt_binary_sha256 = Some(sample_opt_sha());
+        rec_ident.record_blake3 = compute_record_blake3(&rec_ident);
+        let ident_pinned_store = write_sample_store(&tmp.path, vec![rec_ident.clone()]);
+        let ident_policy = sample_policy_for_store(&ident_pinned_store);
+        let ok_ident = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: ident_pinned_store,
+                target_hash: rec_ident.target_ref_hash,
+                pin: Some(rec_ident.impl_fast_hash),
+                fn_name: "scan_u8".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                target_caps: TargetCpuCapabilities::default(),
+                rdi: 0x1000_0000,
+                rsi: 0x2000_0000,
+                rdx_len: 1024,
+                out_bytes: 8,
+                required_out_bytes: None,
+                rsp: 0x8000_0000,
+                stack_bytes: 16,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            },
+            &ident_policy,
+        )
+        .expect("IdenticalOptimizedIr must be admitted cleanly");
+        assert_eq!(ok_ident["call_admitted"], true);
+        assert_eq!(ok_ident["preconditions_verified"]["alive2_cfg_coverage_complete"], true);
+    }
+
+    #[test]
+    fn r42_p1_4_and_p1_5_ordered_abi_parity_and_pointer_alignment_enforced() {
+        // 1. Interleaved scalar-before-buffer signatures MUST FAIL CLOSED with `E_CALL_ABI_SIGNATURE_MISMATCH`!
+        let bad_interleaved_1 = r#"
+fn bad(%n: i64, %in: buf.u8, %out: buf) -> i64 {
+  ret %n
+}
+"#;
+        let bad_interleaved_2 = r#"
+fn bad(%n: i64, buf.u8 %in, buf %out) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %in, %i
+    %next = i64.add %acc, %b
+    yield %next
+  }
+  buf.store %out, 0, %sum
+  ret %sum
+}
+"#;
+        for bad_src in [bad_interleaved_1, bad_interleaved_2] {
+            let err_pcc = validate_fixed_unbounded_abi_and_alignments(bad_src, "bad")
+                .expect_err("interleaved signature MUST fail closed with E_CALL_ABI_SIGNATURE_MISMATCH");
+            assert_eq!(err_pcc.code, E_CALL_ABI_SIGNATURE_MISMATCH);
+            let err_hdr = validate_nssa_fn_header_fixed_unbounded_abi(bad_src, "bad")
+                .expect_err("interleaved source header MUST fail closed with E_CALL_ABI_SIGNATURE_MISMATCH");
+            assert_eq!(err_hdr.code, E_CALL_ABI_SIGNATURE_MISMATCH);
+        }
+
+        // Valid fixed 3-arg `(buf.u8, buf, i64)` derives `(rdi_align = 1, rsi_align = 8)`.
+        let good_src = r#"
+fn good(buf.u8 %in, buf %out, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %in, %i
+    %next = i64.add %acc, %b
+    yield %next
+  }
+  buf.store %out, 0, %sum
+  ret %sum
+}
+"#;
+        let good_abi = validate_fixed_unbounded_abi_and_alignments(good_src, "good").unwrap();
+        assert_eq!(
+            good_abi,
+            VerifiedFixedAbiProfile {
+                rdi_align_bytes: 1,
+                rsi_align_bytes: 8,
+            }
+        );
+
+        // LLVM IR cross-check rejects stronger `align 16` or wrong param order `(i64, ptr, ptr)`.
+        let bad_ir_align = "define i64 @good(ptr noundef %a, ptr noundef align 16 %b, i64 %c) {\nentry:\n  ret i64 %c\n}\n";
+        assert_eq!(
+            verify_llvm_ir_fixed_unbounded_abi(bad_ir_align, "good", good_abi, "test")
+                .unwrap_err()
+                .code,
+            E_CALL_ABI_SIGNATURE_MISMATCH
+        );
+        let bad_ir_order = "define i64 @good(i64 %c, ptr noundef %a, ptr noundef align 8 %b) {\nentry:\n  ret i64 %c\n}\n";
+        assert_eq!(
+            verify_llvm_ir_fixed_unbounded_abi(bad_ir_order, "good", good_abi, "test")
+                .unwrap_err()
+                .code,
+            E_CALL_ABI_SIGNATURE_MISMATCH
+        );
+        let ok_ir = "define i64 @good(ptr noundef %a, ptr noundef align 8 %b, i64 %c) {\nentry:\n  ret i64 %c\n}\n";
+        verify_llvm_ir_fixed_unbounded_abi(ok_ir, "good", good_abi, "test").unwrap();
+
+        // 2. Call admission alignment enforcement (`E_CALL_PRECOND_ALIGNMENT`):
+        //    `rsi_align_bytes == 8`: unaligned `rsi = 0x2000_0004` MUST fail closed with
+        //    `E_CALL_PRECOND_ALIGNMENT`, while aligned `rsi = 0x2000_0008` PASSES!
+        let tmp = TempDirGuard::new("noble_r42_p1_5_align").unwrap();
+        let h_ref = blake3_domain("noble-test-ref/v1", b"r42_p1_5_ref");
+        let h_fast = blake3_domain("noble-test-fast/v1", b"r42_p1_5_fast");
+        let rec = sample_native_pcc_record(
+            &h_ref,
+            &h_fast,
+            "good",
+            ProofScope::default_unbounded(),
+            8,
+            64,
+        );
+        let store_path = write_sample_store(&tmp.path, vec![rec]);
+        let policy = sample_policy_for_store(&store_path);
+
+        let make_call = |rdi: u64, rsi: u64| ResolveAndCheckCallArgs {
+            store_path: store_path.clone(),
+            target_hash: h_ref.clone(),
+            pin: Some(h_fast.clone()),
+            fn_name: "good".to_string(),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            target_caps: TargetCpuCapabilities::default(),
+            rdi,
+            rsi,
+            rdx_len: 128,
+            out_bytes: 8,
+            required_out_bytes: None,
+            rsp: 0x8000_0000,
+            stack_bytes: 64,
+            expected_stmt_blake3: None,
+            expected_store_blake3: None,
+        };
+
+        let err_unaligned = resolve_and_check_call_with_policy(
+            &make_call(0x1000_0001, 0x2000_0004),
+            &policy,
+        )
+        .expect_err("unaligned rsi = 0x2000_0004 MUST fail closed with E_CALL_PRECOND_ALIGNMENT");
+        assert_eq!(err_unaligned.code, E_CALL_PRECOND_ALIGNMENT);
+        assert_eq!(err_unaligned.to_json()["call_admitted"], false);
+
+        let ok_aligned = resolve_and_check_call_with_policy(
+            &make_call(0x1000_0001, 0x2000_0008),
+            &policy,
+        )
+        .expect("aligned rsi = 0x2000_0008 with rdi_align=1 MUST pass");
+        assert_eq!(ok_aligned["call_admitted"], true);
+        assert_eq!(ok_aligned["preconditions_verified"]["buffer_pointer_alignment"], true);
+        assert_eq!(ok_aligned["call_contract"]["rdi_align_bytes"], 1);
+        assert_eq!(ok_aligned["call_contract"]["rsi_align_bytes"], 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r42_p2_4_locked_predecessor_pin_chain_and_fail_closed_controls() {
+        let tmp = TempDirGuard::new("noble_r42_p2_4_prior_pin").unwrap();
+        let store_path = tmp.path.join("chain_store.json");
+        let marker_path = tmp.path.join("marker");
+        let (fake_opt, fake_alive) = write_fake_unpinned_tools(&tmp.path, &marker_path);
+
+        let fn1_path = tmp.path.join("fn1.nssa");
+        let fn2_path = tmp.path.join("fn2.nssa");
+        std::fs::write(&fn1_path, "fn f1(%x: i64) -> i64 {\n  %r = i64.add %x, 1\n  ret %r\n}\n").unwrap();
+        std::fs::write(&fn2_path, "fn f2(%x: i64) -> i64 {\n  %r = i64.add %x, 2\n  ret %r\n}\n").unwrap();
+
+        let opts = RegisterRefinementOptions {
+            allow_unpinned_prover: true,
+            opt_bin_override: Some(fake_opt),
+            alive_bin_override: Some(fake_alive),
+            native_pcc_binding: None,
+        };
+        let make_args = |path: &Path, fn_name: &str, prior: ExpectedManifestPin| RegisterRefinementArgs {
+            store_path: store_path.clone(),
+            ref_path: path.to_path_buf(),
+            impl_path: path.to_path_buf(),
+            fn_name: fn_name.to_string(),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            unroll: None,
+            assurance_tier: None,
+            pcc_proof_cache_key: None,
+            proof_scope: Some(ProofScope::LoopFree),
+            stmt_blake3: None,
+            required_out_bytes: None,
+            requires_avx2_popcnt: None,
+            requires_avx512bw: None,
+            expected_prior_store_blake3: prior,
+        };
+
+        // 1. Wrong digest pin when store is absent -> `E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH`.
+        let wrong_pin = crate::pcc_leaf::parse_expected_manifest_pin(
+            &"ab".repeat(32),
+            "--expected-prior-store-blake3",
+            "E_USAGE",
+        )
+        .unwrap();
+        let err_missing =
+            run_register_refinement_with_options(&make_args(&fn1_path, "f1", wrong_pin.clone()), &opts)
+                .expect_err("Digest pin on absent store MUST fail closed");
+        assert_eq!(err_missing.code, E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH);
+        assert!(!store_path.exists());
+
+        // 2. Valid `absent` creates store -> yields `pin1`.
+        let res1 = run_register_refinement_with_options(
+            &make_args(&fn1_path, "f1", ExpectedManifestPin::Absent),
+            &opts,
+        )
+        .expect("absent pin must create new store");
+        let pin1_hex = res1["store_blake3"].as_str().unwrap().to_string();
+        assert_eq!(res1["store_record_count"], 1);
+
+        // 3. Reusing `absent` on existing store -> `E_REFINEMENT_STORE_UNEXPECTED_EXISTING`.
+        let err_existing = run_register_refinement_with_options(
+            &make_args(&fn2_path, "f2", ExpectedManifestPin::Absent),
+            &opts,
+        )
+        .expect_err("absent pin on existing store MUST fail closed");
+        assert_eq!(err_existing.code, E_REFINEMENT_STORE_UNEXPECTED_EXISTING);
+        assert_eq!(load_and_verify_store(&store_path).unwrap().store_blake3, pin1_hex);
+
+        // 4. Wrong prior pin on existing store -> `E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH`.
+        let err_wrong_prior =
+            run_register_refinement_with_options(&make_args(&fn2_path, "f2", wrong_pin), &opts)
+                .expect_err("wrong prior pin on existing store MUST fail closed");
+        assert_eq!(err_wrong_prior.code, E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH);
+        assert_eq!(load_and_verify_store(&store_path).unwrap().store_blake3, pin1_hex);
+
+        // 5. Valid `pin1` appends `f2` -> yields `pin2`, and `pin2` deduplicates `f1` cleanly!
+        let pin1 = crate::pcc_leaf::parse_expected_manifest_pin(
+            &pin1_hex,
+            "--expected-prior-store-blake3",
+            "E_USAGE",
+        )
+        .unwrap();
+        let res2 = run_register_refinement_with_options(&make_args(&fn2_path, "f2", pin1), &opts)
+            .expect("matching prior pin1 must append cleanly");
+        let pin2_hex = res2["store_blake3"].as_str().unwrap().to_string();
+        assert_ne!(pin2_hex, pin1_hex);
+        assert_eq!(res2["store_record_count"], 2);
+
+        let pin2 = crate::pcc_leaf::parse_expected_manifest_pin(
+            &pin2_hex,
+            "--expected-prior-store-blake3",
+            "E_USAGE",
+        )
+        .unwrap();
+        let res3 = run_register_refinement_with_options(&make_args(&fn1_path, "f1", pin2), &opts)
+            .expect("matching prior pin2 must deduplicate cleanly");
+        assert_eq!(res3["store_record_count"], 2);
+        assert_eq!(res3["deduplicated"], true);
     }
 }

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use noble_pcc::cli::{
     cli_arg_val_checked, cli_arg_vals, cli_has_flag, parse_builtin_sw_manifest_write_flags,
-    parse_lean_trust_options, try_dispatch_pcc_cli,
+    parse_lean_trust_options, run_register_refinement_cli, try_dispatch_pcc_cli,
 };
 use noble_pcc::linkset::{
     authorize_now, authorize_now_with_offline_bundles, authorize_now_with_receipts, check_locked,
@@ -22,11 +22,6 @@ use noble_pcc::pcc_store_world::{
     run_verify_store_world_pcc_with_registration, StoreWorldProgram, StoreWorldVerifySpec,
     VerifyStoreWorldPccArgs, DEFAULT_STORE_WORLD_LEAN_TIMEOUT_MS,
 };
-use noble_pcc::refinement_store::{
-    parse_u64_dec_or_hex, run_register_refinement_with_options, ProofScope, RegisterRefinementArgs,
-    RegisterRefinementOptions, DEFAULT_TARGET_CPU,
-};
-use noble_ssa::ir::X86_64_TRIPLE;
 use noble_ssa::nssa_call_ir::TargetIsaProfile;
 
 fn print_usage() {
@@ -631,118 +626,6 @@ fn dispatch_admit_linkset(rest: &[String]) {
     }
 }
 
-fn parse_register_refinement_cli(
-    rest: &[String],
-) -> Result<(RegisterRefinementArgs, RegisterRefinementOptions), PccElfError> {
-    let store_path = cli_arg_val_checked(rest, "--store")?
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            PccElfError::new("E_USAGE", "register-refinement requires --store <STORE.json>")
-        })?;
-    let ref_path = cli_arg_val_checked(rest, "--ref")?
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            PccElfError::new("E_USAGE", "register-refinement requires --ref <REF.nssa>")
-        })?;
-    let impl_path = cli_arg_val_checked(rest, "--impl")?
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            PccElfError::new("E_USAGE", "register-refinement requires --impl <FAST.nssa>")
-        })?;
-    let fn_name = cli_arg_val_checked(rest, "--fn")?.ok_or_else(|| {
-        PccElfError::new("E_USAGE", "register-refinement requires --fn <NAME>")
-    })?;
-    let target_cpu = cli_arg_val_checked(rest, "--target-cpu")?
-        .unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
-    let target_triple = cli_arg_val_checked(rest, "--target-triple")?
-        .unwrap_or_else(|| X86_64_TRIPLE.to_string());
-    let unroll = match cli_arg_val_checked(rest, "--unroll")? {
-        Some(raw) => Some(raw.trim().parse::<u32>().map_err(|_| {
-            PccElfError::new("E_USAGE", format!("invalid --unroll `{raw}` (expected u32)"))
-        })?),
-        None => None,
-    };
-    let assurance_tier = cli_arg_val_checked(rest, "--assurance-tier")?;
-    let pcc_proof_cache_key = cli_arg_val_checked(rest, "--pcc-cache-key")?;
-    let stmt_blake3 = cli_arg_val_checked(rest, "--stmt-blake3")?;
-    let required_out_bytes = match cli_arg_val_checked(rest, "--required-out-bytes")? {
-        Some(raw) => Some(
-            parse_u64_dec_or_hex(&raw, "--required-out-bytes")
-                .map_err(|e| PccElfError::new(e.code, e.message))?,
-        ),
-        None => None,
-    };
-    let proof_scope = match cli_arg_val_checked(rest, "--proof-scope")? {
-        Some(raw) => Some(
-            ProofScope::parse_cli(&raw).map_err(|e| PccElfError::new(e.code, e.message))?,
-        ),
-        None => None,
-    };
-    let requires_avx2_popcnt = if cli_has_flag(rest, "--requires-avx2-popcnt") {
-        Some(true)
-    } else {
-        None
-    };
-    let requires_avx512bw = if cli_has_flag(rest, "--requires-avx512bw") {
-        Some(true)
-    } else {
-        None
-    };
-    let allow_unpinned_prover = cli_has_flag(rest, "--allow-unpinned-prover");
-
-    let args = RegisterRefinementArgs {
-        store_path,
-        ref_path,
-        impl_path,
-        fn_name,
-        target_cpu,
-        target_triple,
-        unroll,
-        assurance_tier,
-        pcc_proof_cache_key,
-        proof_scope,
-        stmt_blake3,
-        required_out_bytes,
-        requires_avx2_popcnt,
-        requires_avx512bw,
-    };
-    let opts = RegisterRefinementOptions {
-        allow_unpinned_prover,
-        opt_bin_override: None,
-        alive_bin_override: None,
-        native_pcc_binding: None,
-    };
-    Ok((args, opts))
-}
-
-fn dispatch_register_refinement(rest: &[String]) {
-    let (rargs, opts) = match parse_register_refinement_cli(rest) {
-        Ok(v) => v,
-        Err(err) => {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "error",
-                    "verified": false,
-                    "code": err.code,
-                    "error": err.message,
-                })
-            );
-            std::process::exit(2);
-        }
-    };
-    match run_register_refinement_with_options(&rargs, &opts) {
-        Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
-        Err(err) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
-            );
-            std::process::exit(1);
-        }
-    }
-}
-
 /// Validate BOTH `--ssa` and `--nssa` unconditionally via `cli_arg_val_checked` (R11 P2).
 /// Never short-circuits `--nssa` validation when `--ssa` is present, and rejects when both
 /// aliases are supplied or either is malformed/duplicated with `E_USAGE`.
@@ -1053,7 +936,7 @@ fn main() {
         return;
     }
     if args.get(1).map(String::as_str) == Some("register-refinement") {
-        dispatch_register_refinement(&args[2..]);
+        run_register_refinement_cli(&args[2..]);
         return;
     }
     if args.get(1).map(String::as_str) == Some("refinement-store")
@@ -1062,7 +945,7 @@ fn main() {
             Some("register" | "register-refinement")
         )
     {
-        dispatch_register_refinement(&args[3..]);
+        run_register_refinement_cli(&args[3..]);
         return;
     }
     if try_dispatch_pcc_cli(&args) {
@@ -1075,6 +958,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noble_pcc::cli::parse_register_refinement_args;
 
     fn to_args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
@@ -1082,7 +966,7 @@ mod tests {
 
     #[test]
     fn register_refinement_cli_defaults_to_strict_pinned_prover() {
-        let (args, opts) = parse_register_refinement_cli(&to_args(&[
+        let (args, opts) = parse_register_refinement_args(&to_args(&[
             "--store",
             "store.json",
             "--ref",
@@ -1091,12 +975,14 @@ mod tests {
             "fast.nssa",
             "--fn",
             "rwkv7_offset_poly",
+            "--expected-prior-store-blake3",
+            "absent",
         ]))
         .expect("valid register-refinement CLI args");
         assert_eq!(args.fn_name, "rwkv7_offset_poly");
         assert!(!opts.allow_unpinned_prover);
 
-        let (_args2, opts2) = parse_register_refinement_cli(&to_args(&[
+        let (_args2, opts2) = parse_register_refinement_args(&to_args(&[
             "--store",
             "store.json",
             "--ref",
@@ -1105,6 +991,8 @@ mod tests {
             "fast.nssa",
             "--fn",
             "rwkv7_offset_poly",
+            "--expected-prior-store-blake3",
+            "absent",
             "--allow-unpinned-prover",
         ]))
         .expect("diagnostic opt-in flag parsed");

@@ -12,8 +12,9 @@ use crate::pcc_elf::{
     PccElfError, ProveElfBtvArgs, VerifyElfPccArgs, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR,
 };
 use crate::pcc_leaf::{
-    parse_vaddr_dec_or_hex, run_verify_leaf_pcc, validate_leaf_manifest_write_gate, LeafElfTarget,
-    LeafKernel, VerifyLeafPccArgs, DEFAULT_LEAF_LEAN_TIMEOUT_MS,
+    parse_expected_manifest_pin, parse_vaddr_dec_or_hex, run_verify_leaf_pcc,
+    validate_leaf_manifest_write_gate, LeafElfTarget, LeafKernel, VerifyLeafPccArgs,
+    DEFAULT_LEAF_LEAN_TIMEOUT_MS,
 };
 use crate::pcc_store_world::validate_builtin_sw_manifest_write_gate;
 use crate::pcc_mem::{
@@ -26,9 +27,10 @@ use crate::pcc_report::{
     CoverageReportArgs, StoreWorldCoveragePolicy,
 };
 use crate::refinement_store::{
-    parse_u64_dec_or_hex, resolve_and_check_call, run_propagate_hash, run_register_refinement,
-    run_resolve_pinned, ProofScope, PropagateHashArgs, RegisterRefinementArgs,
-    ResolveAndCheckCallArgs, ResolvePinnedArgs, TargetCpuCapabilities, DEFAULT_TARGET_CPU,
+    parse_u64_dec_or_hex, resolve_and_check_call, run_propagate_hash,
+    run_register_refinement_with_options, run_resolve_pinned, ProofScope, PropagateHashArgs,
+    RegisterRefinementArgs, RegisterRefinementOptions, ResolveAndCheckCallArgs, ResolvePinnedArgs,
+    TargetCpuCapabilities, DEFAULT_TARGET_CPU,
 };
 use crate::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
 
@@ -424,8 +426,10 @@ pub fn parse_resolve_and_check_call_args(
         .unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
     let target_triple = cli_arg_val_checked(rest, "--target-triple")?
         .unwrap_or_else(|| X86_64_TRIPLE.to_string());
+    let has_avx2_popcnt_shorthand = cli_has_flag(rest, "--target-has-avx2-popcnt");
     let target_caps = TargetCpuCapabilities {
-        has_avx2_popcnt: cli_has_flag(rest, "--target-has-avx2-popcnt"),
+        has_avx2: cli_has_flag(rest, "--target-has-avx2") || has_avx2_popcnt_shorthand,
+        has_popcnt: cli_has_flag(rest, "--target-has-popcnt") || has_avx2_popcnt_shorthand,
         has_avx512bw: cli_has_flag(rest, "--target-has-avx512bw"),
         xcr0_ymm_enabled: cli_has_flag(rest, "--target-xcr0-ymm"),
         xcr0_zmm_enabled: cli_has_flag(rest, "--target-xcr0-zmm"),
@@ -451,6 +455,144 @@ pub fn parse_resolve_and_check_call_args(
         expected_stmt_blake3,
         expected_store_blake3,
     })
+}
+
+/// Unified strict parser for `register-refinement` CLI arguments (`R41-P2-3`, `R41-P2-4`).
+///
+/// Uses `cli_arg_val_checked` for EVERY value-taking flag (including `--required-out-bytes`,
+/// `--unroll`, `--expected-prior-store-blake3`) and is invoked by BOTH `noble-pcc` `main.rs` AND
+/// `cli::run_register_refinement_cli` (used by `noble-lower`).
+pub fn parse_register_refinement_args(
+    rest: &[String],
+) -> Result<(RegisterRefinementArgs, RegisterRefinementOptions), PccElfError> {
+    let store_path = cli_arg_val_checked(rest, "--store")?
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_USAGE",
+                "register-refinement requires --store <STORE.json>",
+            )
+        })?;
+    let ref_path = cli_arg_val_checked(rest, "--ref")?
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_USAGE",
+                "register-refinement requires --ref <REF.nssa>",
+            )
+        })?;
+    let impl_path = cli_arg_val_checked(rest, "--impl")?
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_USAGE",
+                "register-refinement requires --impl <FAST.nssa>",
+            )
+        })?;
+    let fn_name = cli_arg_val_checked(rest, "--fn")?.ok_or_else(|| {
+        PccElfError::new("E_USAGE", "register-refinement requires --fn <NAME>")
+    })?;
+    let expected_prior_store_blake3 =
+        match cli_arg_val_checked(rest, "--expected-prior-store-blake3")? {
+            Some(raw) => parse_expected_manifest_pin(
+                &raw,
+                "--expected-prior-store-blake3",
+                "E_USAGE",
+            )?,
+            None => {
+                return Err(PccElfError::new(
+                    "E_USAGE",
+                    "register-refinement requires --expected-prior-store-blake3 <64-HEX|absent>",
+                ));
+            }
+        };
+    let target_cpu = cli_arg_val_checked(rest, "--target-cpu")?
+        .unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
+    let target_triple = cli_arg_val_checked(rest, "--target-triple")?
+        .unwrap_or_else(|| X86_64_TRIPLE.to_string());
+    let unroll = parse_opt_u32_checked(rest, "--unroll")?;
+    let assurance_tier = cli_arg_val_checked(rest, "--assurance-tier")?;
+    let pcc_proof_cache_key = cli_arg_val_checked(rest, "--pcc-cache-key")?;
+    let stmt_blake3 = cli_arg_val_checked(rest, "--stmt-blake3")?;
+    let required_out_bytes = match cli_arg_val_checked(rest, "--required-out-bytes")? {
+        Some(raw) => Some(
+            parse_u64_dec_or_hex(&raw, "--required-out-bytes")
+                .map_err(|e| PccElfError::new(e.code, e.message))?,
+        ),
+        None => None,
+    };
+    let proof_scope = match cli_arg_val_checked(rest, "--proof-scope")? {
+        Some(raw) => {
+            Some(ProofScope::parse_cli(&raw).map_err(|e| PccElfError::new(e.code, e.message))?)
+        }
+        None => None,
+    };
+    let requires_avx2_popcnt = if cli_has_flag(rest, "--requires-avx2-popcnt") {
+        Some(true)
+    } else {
+        None
+    };
+    let requires_avx512bw = if cli_has_flag(rest, "--requires-avx512bw") {
+        Some(true)
+    } else {
+        None
+    };
+    let allow_unpinned_prover = cli_has_flag(rest, "--allow-unpinned-prover");
+
+    let args = RegisterRefinementArgs {
+        store_path,
+        ref_path,
+        impl_path,
+        fn_name,
+        target_cpu,
+        target_triple,
+        unroll,
+        assurance_tier,
+        pcc_proof_cache_key,
+        proof_scope,
+        stmt_blake3,
+        required_out_bytes,
+        requires_avx2_popcnt,
+        requires_avx512bw,
+        expected_prior_store_blake3,
+    };
+    let opts = RegisterRefinementOptions {
+        allow_unpinned_prover,
+        opt_bin_override: None,
+        alive_bin_override: None,
+        native_pcc_binding: None,
+    };
+    Ok((args, opts))
+}
+
+/// Unified `register-refinement` CLI entrypoint invoked by BOTH `noble-pcc` and `noble-lower`
+/// (`R41-P2-3`).
+pub fn run_register_refinement_cli(rest: &[String]) {
+    let (rargs, opts) = match parse_register_refinement_args(rest) {
+        Ok(v) => v,
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "verified": false,
+                    "code": err.code,
+                    "error": err.message,
+                })
+            );
+            std::process::exit(2);
+        }
+    };
+    match run_register_refinement_with_options(&rargs, &opts) {
+        Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
+            );
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Dispatches trusted PCC & refinement-store CLI subcommands.
@@ -772,125 +914,7 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             true
         }
         "register-refinement" => {
-            let store_path = match cli_arg_val(rest, "--store") {
-                Some(p) => PathBuf::from(p),
-                None => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"register-refinement requires --store <STORE.json>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let ref_path = match cli_arg_val(rest, "--ref") {
-                Some(p) => PathBuf::from(p),
-                None => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"register-refinement requires --ref <REF.nssa>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let impl_path = match cli_arg_val(rest, "--impl") {
-                Some(p) => PathBuf::from(p),
-                None => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"register-refinement requires --impl <FAST.nssa>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let fn_name = match cli_arg_val(rest, "--fn") {
-                Some(n) => n,
-                None => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"register-refinement requires --fn <NAME>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let target_cpu =
-                cli_arg_val(rest, "--target-cpu").unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
-            let target_triple =
-                cli_arg_val(rest, "--target-triple").unwrap_or_else(|| X86_64_TRIPLE.to_string());
-            let unroll = match parse_opt_u32_checked(rest, "--unroll") {
-                Ok(v) => v,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let assurance_tier = cli_arg_val(rest, "--assurance-tier");
-            let pcc_proof_cache_key = cli_arg_val(rest, "--pcc-cache-key");
-            let stmt_blake3 = cli_arg_val(rest, "--stmt-blake3");
-            let required_out_bytes = match cli_arg_val(rest, "--required-out-bytes") {
-                Some(raw) => match parse_u64_dec_or_hex(&raw, "--required-out-bytes") {
-                    Ok(n) => Some(n),
-                    Err(err) => {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
-                        );
-                        std::process::exit(2);
-                    }
-                },
-                None => None,
-            };
-            let proof_scope = match cli_arg_val(rest, "--proof-scope") {
-                Some(raw) => match ProofScope::parse_cli(&raw) {
-                    Ok(s) => Some(s),
-                    Err(err) => {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
-                        );
-                        std::process::exit(2);
-                    }
-                },
-                None => None,
-            };
-            let requires_avx2_popcnt = if cli_has_flag(rest, "--requires-avx2-popcnt") {
-                Some(true)
-            } else {
-                None
-            };
-            let requires_avx512bw = if cli_has_flag(rest, "--requires-avx512bw") {
-                Some(true)
-            } else {
-                None
-            };
-            let rargs = RegisterRefinementArgs {
-                store_path,
-                ref_path,
-                impl_path,
-                fn_name,
-                target_cpu,
-                target_triple,
-                unroll,
-                assurance_tier,
-                pcc_proof_cache_key,
-                proof_scope,
-                stmt_blake3,
-                required_out_bytes,
-                requires_avx2_popcnt,
-                requires_avx512bw,
-            };
-            match run_register_refinement(&rargs) {
-                Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
-            }
+            run_register_refinement_cli(rest);
             true
         }
         "resolve-pinned" => {
@@ -2384,13 +2408,131 @@ mod tests {
         assert_eq!(
             parsed.target_caps,
             TargetCpuCapabilities {
-                has_avx2_popcnt: true,
+                has_avx2: true,
+                has_popcnt: true,
                 has_avx512bw: true,
                 xcr0_ymm_enabled: true,
                 xcr0_zmm_enabled: true,
                 xcr0_opmask_enabled: true,
             }
         );
+
+        // 2b. Separate `--target-has-avx2` and `--target-has-popcnt` flags set ONLY their own bit (`R41-P1-2`).
+        let popcnt_only = to_args(&[
+            "--store",
+            "/tmp/store.json",
+            "--target-hash",
+            &"11".repeat(32),
+            "--fn-name",
+            "scan_sigil_u8",
+            "--rdi",
+            "0x1000",
+            "--rsi",
+            "0x2000",
+            "--rdx-len",
+            "64",
+            "--out-bytes",
+            "64",
+            "--rsp",
+            "0x700008",
+            "--stack-bytes",
+            "128",
+            "--target-has-popcnt",
+            "--target-has-avx512bw",
+            "--target-xcr0-ymm",
+            "--target-xcr0-zmm",
+            "--target-xcr0-opmask",
+        ]);
+        let parsed_popcnt = parse_resolve_and_check_call_args(&popcnt_only)
+            .expect("separate --target-has-popcnt + --target-has-avx512bw must parse");
+        assert_eq!(
+            parsed_popcnt.target_caps,
+            TargetCpuCapabilities {
+                has_avx2: false,
+                has_popcnt: true,
+                has_avx512bw: true,
+                xcr0_ymm_enabled: true,
+                xcr0_zmm_enabled: true,
+                xcr0_opmask_enabled: true,
+            }
+        );
+
+        let avx2_only = to_args(&[
+            "--store",
+            "/tmp/store.json",
+            "--target-hash",
+            &"11".repeat(32),
+            "--fn-name",
+            "scan_sigil_u8",
+            "--rdi",
+            "0x1000",
+            "--rsi",
+            "0x2000",
+            "--rdx-len",
+            "64",
+            "--out-bytes",
+            "64",
+            "--rsp",
+            "0x700008",
+            "--stack-bytes",
+            "128",
+            "--target-has-avx2",
+        ]);
+        let parsed_avx2 = parse_resolve_and_check_call_args(&avx2_only)
+            .expect("--target-has-avx2 alone must parse without setting has_popcnt");
+        assert!(parsed_avx2.target_caps.has_avx2);
+        assert!(!parsed_avx2.target_caps.has_popcnt);
+
+        // 2c. Unified `parse_register_refinement_args` (`R41-P2-3`, `R41-P2-4`) strictly validates
+        //     EVERY flag via `cli_arg_val_checked` and requires `--expected-prior-store-blake3`.
+        let reg_base = [
+            "--store",
+            "store.json",
+            "--ref",
+            "ref.nssa",
+            "--impl",
+            "fast.nssa",
+            "--fn",
+            "scan_sigil_u8",
+            "--expected-prior-store-blake3",
+            "absent",
+        ];
+        let (reg_ok, reg_opts) =
+            parse_register_refinement_args(&to_args(&reg_base)).expect("valid register args");
+        assert_eq!(reg_ok.fn_name, "scan_sigil_u8");
+        assert_eq!(
+            reg_ok.expected_prior_store_blake3,
+            crate::pcc_leaf::ExpectedManifestPin::Absent
+        );
+        assert!(!reg_opts.allow_unpinned_prover);
+
+        // Missing `--expected-prior-store-blake3` MUST fail closed with E_USAGE.
+        let reg_missing_pin = to_args(&reg_base[..8]);
+        assert_eq!(
+            parse_register_refinement_args(&reg_missing_pin)
+                .expect_err("missing --expected-prior-store-blake3 MUST fail with E_USAGE")
+                .code,
+            "E_USAGE"
+        );
+        // Duplicate or malformed `--required-out-bytes`, `--unroll`, `--expected-prior-store-blake3` MUST fail with E_USAGE.
+        for bad_extra in [
+            vec!["--required-out-bytes"],
+            vec!["--required-out-bytes", "8", "--required-out-bytes", "16"],
+            vec!["--unroll", "not_a_u32"],
+            vec!["--unroll", "4", "--unroll", "8"],
+            vec!["--expected-prior-store-blake3", "absent"],
+            vec!["--stmt-blake3"],
+        ] {
+            let mut full = reg_base.to_vec();
+            full.extend_from_slice(&bad_extra);
+            assert_eq!(
+                parse_register_refinement_args(&to_args(&full))
+                    .expect_err("malformed/duplicate register-refinement flag MUST fail with E_USAGE")
+                    .code,
+                "E_USAGE",
+                "expected E_USAGE for register-refinement extra args {bad_extra:?}"
+            );
+        }
 
         // 3. Malformed or duplicate `--max-unroll` / `--fuel` MUST fail closed with `E_USAGE`
         //    on BOTH `prove-mem-btv` AND `verify-mem-pcc`!
