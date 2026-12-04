@@ -149,6 +149,23 @@ struct SsaFunction {
     stmts: Vec<SsaStmt>,
 }
 
+/// Validates strict Noble ASCII function identifier rules (`^[A-Za-z_][A-Za-z0-9_]*$`).
+pub(crate) fn is_valid_noble_fn_ident(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && rest.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockKind {
+    TopLevelFn,
+    YieldingBranch,
+    VoidLoopBody,
+}
+
 fn tokenize_ssa(src: &str) -> Vec<String> {
     let mut toks = Vec::new();
     for line in src.lines() {
@@ -157,38 +174,38 @@ fn tokenize_ssa(src: &str) -> Vec<String> {
         let bytes = code.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
-            let ch = bytes[i] as char;
-            if ch.is_ascii_whitespace() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
                 i += 1;
                 continue;
             }
-            if i + 1 < bytes.len() && &code[i..i + 2] == "->" {
+            if bytes[i..].starts_with(b"->") {
                 toks.push("->".into());
                 i += 2;
                 continue;
             }
-            if i + 1 < bytes.len() && &code[i..i + 2] == "=>" {
+            if bytes[i..].starts_with(b"=>") {
                 toks.push("=>".into());
                 i += 2;
                 continue;
             }
-            if matches!(ch, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';') {
-                toks.push(ch.to_string());
+            if matches!(b, b'(' | b')' | b'{' | b'}' | b',' | b':' | b'=' | b';') {
+                toks.push((b as char).to_string());
                 i += 1;
                 continue;
             }
             let start = i;
             while i < bytes.len() {
-                let c = bytes[i] as char;
+                let c = bytes[i];
                 if c.is_ascii_whitespace()
-                    || matches!(c, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';')
+                    || matches!(c, b'(' | b')' | b'{' | b'}' | b',' | b':' | b'=' | b';')
                 {
                     break;
                 }
-                if i + 1 < bytes.len() && (&code[i..i + 2] == "->" || &code[i..i + 2] == "=>") {
+                if bytes[i..].starts_with(b"->") || bytes[i..].starts_with(b"=>") {
                     break;
                 }
-                i += 1;
+                i += code[i..].chars().next().map_or(1, char::len_utf8);
             }
             toks.push(code[start..i].to_string());
         }
@@ -273,13 +290,30 @@ impl<'a> Parser<'a> {
     fn parse_fn(&mut self) -> Result<SsaFunction, String> {
         self.expect("fn")?;
         let name = self.next()?;
+        if !is_valid_noble_fn_ident(&name) {
+            return Err(format!(
+                "E_INVALID_FN_NAME: invalid function name `{name}` (must match ^[A-Za-z_][A-Za-z0-9_]*$)"
+            ));
+        }
         self.expect("(")?;
         let mut ordered_params = Vec::new();
         let mut buf_params = Vec::new();
         let mut scalar_params = Vec::new();
+        let mut seen_non_buf = false;
         while self.peek() != Some(")") {
-            if self.peek() == Some("buf") {
-                self.next()?;
+            if self.peek() == Some("buf") || self.peek() == Some("buf.u8") {
+                if seen_non_buf {
+                    return Err(format!(
+                        "E_ABI_INTERLEAVED_PARAMS: buffer parameter in function `{name}` must precede all scalar/value parameters"
+                    ));
+                }
+                let kw = self.next()?;
+                if kw == "buf.u8" {
+                    return Err(
+                        "E_ABI_UNSUPPORTED_BUF_U8: `buf.u8` is not supported in `noble-ssa/0` surface (use `nssa_module`)"
+                            .to_string(),
+                    );
+                }
                 let bname = self.next()?;
                 self.define_var(&bname)?;
                 ordered_params.push(OrderedSsaParam {
@@ -288,6 +322,7 @@ impl<'a> Parser<'a> {
                 });
                 buf_params.push(bname);
             } else {
+                seen_non_buf = true;
                 let pname = self.next()?;
                 self.define_var(&pname)?;
                 self.expect(":")?;
@@ -311,7 +346,7 @@ impl<'a> Parser<'a> {
         self.expect(")")?;
         self.expect("->")?;
         let ret_ty = self.parse_ty()?;
-        let (stmts, _) = self.parse_block(false)?;
+        let (stmts, _) = self.parse_block(BlockKind::TopLevelFn)?;
         Ok(SsaFunction {
             name,
             ordered_params,
@@ -324,7 +359,7 @@ impl<'a> Parser<'a> {
 
     fn parse_block(
         &mut self,
-        expect_yield: bool,
+        block_kind: BlockKind,
     ) -> Result<(Vec<SsaStmt>, Option<Operand>), String> {
         self.expect("{")?;
         let mut stmts = Vec::new();
@@ -337,16 +372,61 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 Some("yield") => {
+                    if block_kind != BlockKind::YieldingBranch {
+                        return Err(
+                            "E_UNEXPECTED_YIELD: `yield` is only permitted at the end of a yielding branch or accumulator loop body"
+                                .into(),
+                        );
+                    }
                     self.next()?;
                     yielded = Some(self.parse_operand()?);
                     self.skip_semis();
-                    self.expect("}")?;
-                    break;
+                    match self.peek() {
+                        Some("}") => {
+                            self.next()?;
+                            break;
+                        }
+                        Some(tok) => {
+                            return Err(format!(
+                                "E_UNREACHABLE_AFTER_YIELD: unexpected token `{tok}` after `yield` (expected `}}`)"
+                            ));
+                        }
+                        None => {
+                            return Err(
+                                "E_UNREACHABLE_AFTER_YIELD: unexpected EOF after `yield` (expected `}`)"
+                                    .into(),
+                            );
+                        }
+                    }
                 }
                 Some("ret") => {
+                    if block_kind != BlockKind::TopLevelFn {
+                        return Err(
+                            "E_NESTED_RET_FORBIDDEN: `ret` is only permitted as the final statement of a top-level function body"
+                                .into(),
+                        );
+                    }
                     self.next()?;
                     let op = self.parse_operand()?;
                     stmts.push(SsaStmt::Ret(op));
+                    self.skip_semis();
+                    match self.peek() {
+                        Some("}") => {
+                            self.next()?;
+                            break;
+                        }
+                        Some(tok) => {
+                            return Err(format!(
+                                "E_UNREACHABLE_AFTER_RET: unexpected token `{tok}` after `ret` (expected `}}`)"
+                            ));
+                        }
+                        None => {
+                            return Err(
+                                "E_UNREACHABLE_AFTER_RET: unexpected EOF after `ret` (expected `}`)"
+                                    .into(),
+                            );
+                        }
+                    }
                 }
                 Some("buf.store") | Some("fbuf.store") => {
                     let is_f64 = self.next()? == "fbuf.store";
@@ -387,9 +467,9 @@ impl<'a> Parser<'a> {
                         Some("if") => {
                             self.next()?;
                             let cond = self.parse_operand()?;
-                            let (then_body, ty) = self.parse_block(true)?;
+                            let (then_body, ty) = self.parse_block(BlockKind::YieldingBranch)?;
                             self.expect("else")?;
-                            let (else_body, ey) = self.parse_block(true)?;
+                            let (else_body, ey) = self.parse_block(BlockKind::YieldingBranch)?;
                             let then_yield = ty.ok_or_else(|| {
                                 "expected `yield <val>` at end of `if` then-branch".to_string()
                             })?;
@@ -415,7 +495,7 @@ impl<'a> Parser<'a> {
                             self.define_var(&inl_var)?;
                             self.expect(")")?;
                             self.expect("=>")?;
-                            let (inl_body, iy) = self.parse_block(true)?;
+                            let (inl_body, iy) = self.parse_block(BlockKind::YieldingBranch)?;
                             self.skip_semis();
                             self.expect("inr")?;
                             self.expect("(")?;
@@ -423,7 +503,7 @@ impl<'a> Parser<'a> {
                             self.define_var(&inr_var)?;
                             self.expect(")")?;
                             self.expect("=>")?;
-                            let (inr_body, ry) = self.parse_block(true)?;
+                            let (inr_body, ry) = self.parse_block(BlockKind::YieldingBranch)?;
                             self.skip_semis();
                             self.expect("}")?;
                             let inl_yield = iy.ok_or_else(|| {
@@ -476,7 +556,7 @@ impl<'a> Parser<'a> {
                 other => return Err(format!("unexpected token in noble-ssa/0 block: {other:?}")),
             }
         }
-        if expect_yield && yielded.is_none() {
+        if block_kind == BlockKind::YieldingBranch && yielded.is_none() {
             return Err("expected `yield <val>` at end of branch block".into());
         }
         Ok((stmts, yielded))
@@ -498,8 +578,12 @@ impl<'a> Parser<'a> {
             acc_init = Some((acc_var, init_val));
         }
         self.expect(")")?;
-        let need_yield = acc_init.is_some();
-        let (body, acc_yield) = self.parse_block(need_yield)?;
+        let block_kind = if acc_init.is_some() {
+            BlockKind::YieldingBranch
+        } else {
+            BlockKind::VoidLoopBody
+        };
+        let (body, acc_yield) = self.parse_block(block_kind)?;
         Ok(SsaStmt::Iterate {
             dst,
             count,
@@ -1278,7 +1362,8 @@ fn noble_ssa_buf_adt(buf %b0, %n: i64) -> i64 {
 
     #[test]
     fn r42_p1_d_retains_exact_source_order_params() {
-        let src = r#"
+        // 1. Interleaved scalar-before-buffer MUST fail closed with `E_ABI_INTERLEAVED_PARAMS`!
+        let interleaved = r#"
 fn interleaved(%a: i64, buf %b0, %f: f64, buf %b1) -> i64 {
   %x = buf.load %b0, %a
   %fi = f64.to_i64 %f
@@ -1287,18 +1372,74 @@ fn interleaved(%a: i64, buf %b0, %f: f64, buf %b1) -> i64 {
   ret %s
 }
 "#;
-        let art = lower_noble_ssa_to_native_llvm(src).expect("interleaved params must lower");
-        assert_eq!(art.num_buffers, 2);
-        assert_eq!(art.num_inputs, 2);
+        let err = lower_noble_ssa_to_native_llvm(interleaved)
+            .expect_err("interleaved scalar-before-buffer MUST fail closed");
+        assert!(
+            err.contains("E_ABI_INTERLEAVED_PARAMS"),
+            "expected E_ABI_INTERLEAVED_PARAMS, got: {err}"
+        );
+
+        let interleaved_u8 = "fn bad(%a: i64, buf.u8 %b0) -> i64 { ret %a }";
+        let err_u8 = lower_noble_ssa_to_native_llvm(interleaved_u8)
+            .expect_err("interleaved scalar-before-buf.u8 MUST fail closed");
+        assert!(
+            err_u8.contains("E_ABI_INTERLEAVED_PARAMS"),
+            "expected E_ABI_INTERLEAVED_PARAMS, got: {err_u8}"
+        );
+
+        // 2. Valid buffers-first signatures with mixed scalar kinds retain exact `ordered_params`!
+        let src_a = r#"
+fn ordered_a(buf %b0, buf %b1, %a: i64, %f: f64) -> i64 {
+  %x = buf.load %b0, %a
+  %fi = f64.to_i64 %f
+  %s = i64.add %x, %fi
+  buf.store %b1, 0, %s
+  ret %s
+}
+"#;
+        let src_b = r#"
+fn ordered_b(buf %b0, buf %b1, %f: f64, %a: i64) -> i64 {
+  %x = buf.load %b0, %a
+  %fi = f64.to_i64 %f
+  %s = i64.add %x, %fi
+  buf.store %b1, 0, %s
+  ret %s
+}
+"#;
+        let art_a = lower_noble_ssa_to_native_llvm(src_a).expect("buffers-first a must lower");
+        let art_b = lower_noble_ssa_to_native_llvm(src_b).expect("buffers-first b must lower");
+        assert_eq!(art_a.num_buffers, 2);
+        assert_eq!(art_a.num_inputs, 2);
         assert_eq!(
-            art.ordered_params,
+            art_a.ordered_params,
             vec![
+                OrderedSsaParam {
+                    name: "%b0".to_string(),
+                    kind: OrderedSsaParamKind::BufWord64,
+                },
+                OrderedSsaParam {
+                    name: "%b1".to_string(),
+                    kind: OrderedSsaParamKind::BufWord64,
+                },
                 OrderedSsaParam {
                     name: "%a".to_string(),
                     kind: OrderedSsaParamKind::I64,
                 },
                 OrderedSsaParam {
+                    name: "%f".to_string(),
+                    kind: OrderedSsaParamKind::F64,
+                },
+            ]
+        );
+        assert_eq!(
+            art_b.ordered_params,
+            vec![
+                OrderedSsaParam {
                     name: "%b0".to_string(),
+                    kind: OrderedSsaParamKind::BufWord64,
+                },
+                OrderedSsaParam {
+                    name: "%b1".to_string(),
                     kind: OrderedSsaParamKind::BufWord64,
                 },
                 OrderedSsaParam {
@@ -1306,11 +1447,113 @@ fn interleaved(%a: i64, buf %b0, %f: f64, buf %b1) -> i64 {
                     kind: OrderedSsaParamKind::F64,
                 },
                 OrderedSsaParam {
-                    name: "%b1".to_string(),
-                    kind: OrderedSsaParamKind::BufWord64,
+                    name: "%a".to_string(),
+                    kind: OrderedSsaParamKind::I64,
                 },
             ]
         );
+        assert_ne!(art_a.ordered_params, art_b.ordered_params);
+    }
+
+    #[test]
+    fn r44_p1_1_rejects_invalid_fn_names() {
+        for (label, bad_src) in [
+            ("quoted string", r#"fn "foo @bar("(%x: i64) -> i64 { ret %x }"#),
+            ("at-prefix", "fn @evil(%x: i64) -> i64 { ret %x }"),
+            ("at-infix", "fn foo@bar(%x: i64) -> i64 { ret %x }"),
+            ("digit-start", "fn 1bad(%x: i64) -> i64 { ret %x }"),
+            ("hyphen", "fn foo-bar(%x: i64) -> i64 { ret %x }"),
+            ("dot", "fn foo.bar(%x: i64) -> i64 { ret %x }"),
+            ("percent", "fn %f(%x: i64) -> i64 { ret %x }"),
+        ] {
+            let err = lower_noble_ssa_to_native_llvm(bad_src)
+                .expect_err(&format!("{label} MUST fail closed with E_INVALID_FN_NAME"));
+            assert!(
+                err.contains("E_INVALID_FN_NAME"),
+                "expected E_INVALID_FN_NAME for {label}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn r44_p1_5_enforces_single_final_top_level_ret_and_final_yield() {
+        for (label, bad_src, expected_code) in [
+            (
+                "two ret statements",
+                "fn f(%x: i64) -> i64 { ret 1; ret 2 }",
+                "E_UNREACHABLE_AFTER_RET",
+            ),
+            (
+                "stmt after ret",
+                "fn f(%x: i64) -> i64 { ret %x\n %y = i64.add %x, 1 }",
+                "E_UNREACHABLE_AFTER_RET",
+            ),
+            (
+                "nested ret inside if then-branch",
+                "fn f(%c: i64) -> i64 { %r = if %c { ret 1 } else { yield 2 }\n ret %r }",
+                "E_NESTED_RET_FORBIDDEN",
+            ),
+            (
+                "nested ret inside void iterate",
+                "fn f(buf %b, %n: i64) -> i64 { iterate %n (%i) { ret 1 }\n ret 0 }",
+                "E_NESTED_RET_FORBIDDEN",
+            ),
+            (
+                "nested ret inside accumulator iterate",
+                "fn f(%n: i64) -> i64 { %s = iterate %n (%i, %a = 0) { ret %a }\n ret %s }",
+                "E_NESTED_RET_FORBIDDEN",
+            ),
+            (
+                "stmt after yield in if",
+                "fn f(%c: i64) -> i64 { %r = if %c { yield 1; %z = i64.add %c, 1 } else { yield 2 }\n ret %r }",
+                "E_UNREACHABLE_AFTER_YIELD",
+            ),
+            (
+                "two yields in if",
+                "fn f(%c: i64) -> i64 { %r = if %c { yield 1; yield 2 } else { yield 3 }\n ret %r }",
+                "E_UNREACHABLE_AFTER_YIELD",
+            ),
+            (
+                "yield in top-level fn",
+                "fn f(%x: i64) -> i64 { yield %x }",
+                "E_UNEXPECTED_YIELD",
+            ),
+            (
+                "yield in void iterate",
+                "fn f(%n: i64) -> i64 { iterate %n (%i) { yield %i }\n ret 0 }",
+                "E_UNEXPECTED_YIELD",
+            ),
+        ] {
+            let err = lower_noble_ssa_to_native_llvm(bad_src)
+                .expect_err(&format!("{label} MUST fail closed with {expected_code}"));
+            assert!(
+                err.contains(expected_code),
+                "expected {expected_code} for {label}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn r44_p2_3_utf8_lexer_never_panics() {
+        let valid_comment = "fn f(buf %b) -> i64 { // é🚀λ\n  ret 0\n}";
+        assert!(lower_noble_ssa_to_native_llvm(valid_comment).is_ok());
+
+        for bad_utf8 in [
+            "fn f(buf %b) -> i64 { é }",
+            "é",
+            "->é",
+            "|é",
+            "é->a",
+            "aé=>b",
+            "fn é() -> i64 { ret 0 }",
+            "fn f(%x: i64) -> i64 { %a = i64.add %x, 🚀->1\n ret %a }",
+        ] {
+            let _ = tokenize_ssa(bad_utf8);
+            assert!(
+                lower_noble_ssa_to_native_llvm(bad_utf8).is_err(),
+                "invalid UTF-8 input `{bad_utf8}` must return Err without panicking"
+            );
+        }
     }
 
     #[test]

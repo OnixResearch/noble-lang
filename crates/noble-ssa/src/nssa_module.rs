@@ -9,6 +9,7 @@ use crate::ir::{
     blake3_domain, AARCH64_DARWIN_DATALAYOUT, AARCH64_DARWIN_TRIPLE, X86_64_DATALAYOUT,
     X86_64_TRIPLE,
 };
+use crate::ssa_surface::is_valid_noble_fn_ident;
 pub use crate::ssa_surface::{OrderedSsaParam, OrderedSsaParamKind};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -93,29 +94,33 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
         let mut i = 0;
         let mut seen_non_ws = false;
         while i < bytes.len() {
-            let ch = bytes[i] as char;
-            if ch.is_ascii_whitespace() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
                 i += 1;
                 continue;
             }
-            if i + 1 < bytes.len() && &raw_line[i..i + 2] == "//" {
+            if bytes[i..].starts_with(b"//") {
                 break;
             }
             let col = (i + 1) as u32;
-            if ch == '"' {
+            if b == b'"' {
                 seen_non_ws = true;
                 let start = i;
                 i += 1;
                 while i < bytes.len() {
-                    let c = bytes[i] as char;
-                    if c == '\\' && i + 1 < bytes.len() {
-                        i += 2;
+                    let c = bytes[i];
+                    if c == b'\\' {
+                        i += 1;
+                        if i < bytes.len() {
+                            i += raw_line[i..].chars().next().map_or(1, char::len_utf8);
+                        }
                         continue;
                     }
-                    i += 1;
-                    if c == '"' {
+                    if c == b'"' {
+                        i += 1;
                         break;
                     }
+                    i += raw_line[i..].chars().next().map_or(1, char::len_utf8);
                 }
                 toks.push(Tok {
                     text: raw_line[start..i].to_string(),
@@ -124,27 +129,29 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
                 });
                 continue;
             }
-            if ch == '#' {
+            if b == b'#' {
                 if !seen_non_ws {
                     break;
                 }
                 let mut end = i + 1;
                 while end < bytes.len() {
-                    let c = bytes[end] as char;
+                    let c = bytes[end];
                     if c.is_ascii_whitespace()
-                        || matches!(c, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';')
+                        || matches!(c, b'(' | b')' | b'{' | b'}' | b',' | b':' | b'=' | b';')
                     {
                         break;
                     }
-                    if end + 1 < bytes.len()
-                        && matches!(&raw_line[end..end + 2], "->" | "=>" | "|>" | "//")
+                    if bytes[end..].starts_with(b"->")
+                        || bytes[end..].starts_with(b"=>")
+                        || bytes[end..].starts_with(b"|>")
+                        || bytes[end..].starts_with(b"//")
                     {
                         break;
                     }
-                    end += 1;
+                    end += raw_line[end..].chars().next().map_or(1, char::len_utf8);
                 }
                 let hex_part = &raw_line[i + 1..end];
-                if !hex_part.is_empty() && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if !hex_part.is_empty() && hex_part.bytes().all(|hb| hb.is_ascii_hexdigit()) {
                     toks.push(Tok {
                         text: raw_line[i..end].to_string(),
                         line: line_no,
@@ -157,23 +164,26 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
                 break;
             }
             seen_non_ws = true;
-            if i + 1 < bytes.len() {
-                match &raw_line[i..i + 2] {
-                    "->" | "=>" | "::" | "|>" => {
-                        toks.push(Tok {
-                            text: raw_line[i..i + 2].to_string(),
-                            line: line_no,
-                            col,
-                        });
-                        i += 2;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            if matches!(ch, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';') {
+            if let Some(op) = [
+                (b"->".as_slice(), "->"),
+                (b"=>".as_slice(), "=>"),
+                (b"::".as_slice(), "::"),
+                (b"|>".as_slice(), "|>"),
+            ]
+            .iter()
+            .find_map(|(pat, s)| bytes[i..].starts_with(pat).then_some(*s))
+            {
                 toks.push(Tok {
-                    text: ch.to_string(),
+                    text: op.to_string(),
+                    line: line_no,
+                    col,
+                });
+                i += 2;
+                continue;
+            }
+            if matches!(b, b'(' | b')' | b'{' | b'}' | b',' | b':' | b'=' | b';') {
+                toks.push(Tok {
+                    text: (b as char).to_string(),
                     line: line_no,
                     col,
                 });
@@ -182,18 +192,24 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
             }
             let start = i;
             while i < bytes.len() {
-                let c = bytes[i] as char;
+                let c = bytes[i];
                 if c.is_ascii_whitespace()
-                    || matches!(c, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';' | '"' | '#')
+                    || matches!(
+                        c,
+                        b'(' | b')' | b'{' | b'}' | b',' | b':' | b'=' | b';' | b'"' | b'#'
+                    )
                 {
                     break;
                 }
-                if i + 1 < bytes.len()
-                    && matches!(&raw_line[i..i + 2], "->" | "=>" | "::" | "|>" | "//")
+                if bytes[i..].starts_with(b"->")
+                    || bytes[i..].starts_with(b"=>")
+                    || bytes[i..].starts_with(b"::")
+                    || bytes[i..].starts_with(b"|>")
+                    || bytes[i..].starts_with(b"//")
                 {
                     break;
                 }
-                i += 1;
+                i += raw_line[i..].chars().next().map_or(1, char::len_utf8);
             }
             toks.push(Tok {
                 text: raw_line[start..i].to_string(),
@@ -485,6 +501,13 @@ pub(crate) struct NssaModule {
 // Parser
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockKind {
+    TopLevelFn,
+    YieldingBranch,
+    VoidLoopBody,
+}
+
 struct Parser<'a> {
     toks: &'a [Tok],
     pos: usize,
@@ -768,13 +791,28 @@ impl<'a> Parser<'a> {
         self.all_defined_vars.clear();
         self.pipe_tmp_counter = 0;
         let kw = self.expect("fn")?;
-        let name = self.next()?;
+        let name_tok = self.next_tok()?;
+        let name = name_tok.text;
+        if !is_valid_noble_fn_ident(&name) {
+            return Err(format!(
+                "E_INVALID_FN_NAME (line {}): invalid function name `{name}` (must match ^[A-Za-z_][A-Za-z0-9_]*$)",
+                name_tok.line
+            ));
+        }
         self.expect("(")?;
         let mut ordered_params = Vec::new();
         let mut buf_params = Vec::new();
         let mut value_params = Vec::new();
+        let mut seen_non_buf = false;
         while self.peek() != Some(")") {
             if self.peek() == Some("buf") || self.peek() == Some("buf.u8") {
+                if seen_non_buf {
+                    let loc = self.peek_loc();
+                    return Err(format!(
+                        "E_ABI_INTERLEAVED_PARAMS (line {}): buffer parameter in function `{name}` must precede all scalar/value parameters",
+                        loc.line
+                    ));
+                }
                 let kind = if self.next()? == "buf.u8" {
                     BufKind::Byte8
                 } else {
@@ -792,6 +830,7 @@ impl<'a> Parser<'a> {
                 });
                 buf_params.push((btok.text, kind));
             } else {
+                seen_non_buf = true;
                 let ptok = self.next_tok()?;
                 self.define_var(&ptok.text, ptok.line)?;
                 self.expect(":")?;
@@ -816,7 +855,7 @@ impl<'a> Parser<'a> {
         self.expect(")")?;
         self.expect("->")?;
         let ret_ty = self.parse_ty()?;
-        let (stmts, _) = self.parse_block(false)?;
+        let (stmts, _) = self.parse_block(BlockKind::TopLevelFn)?;
         Ok(FnDef {
             name,
             line: kw.line,
@@ -830,7 +869,7 @@ impl<'a> Parser<'a> {
 
     fn parse_block(
         &mut self,
-        expect_yield: bool,
+        block_kind: BlockKind,
     ) -> Result<(Vec<SpannedStmt>, Option<Operand>), String> {
         self.expect("{")?;
         let mut stmts = Vec::new();
@@ -844,19 +883,68 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 Some("yield") => {
+                    if block_kind != BlockKind::YieldingBranch {
+                        return Err(format!(
+                            "E_UNEXPECTED_YIELD (line {}): `yield` is only permitted at the end of a yielding branch or accumulator loop body",
+                            loc.line
+                        ));
+                    }
                     self.next()?;
                     yielded = Some(self.parse_operand()?);
                     self.skip_semis();
-                    self.expect("}")?;
-                    break;
+                    match self.peek() {
+                        Some("}") => {
+                            self.next()?;
+                            break;
+                        }
+                        Some(tok) => {
+                            let trail_loc = self.peek_loc();
+                            return Err(format!(
+                                "E_UNREACHABLE_AFTER_YIELD (line {}): unexpected token `{tok}` after `yield` (expected `}}`)",
+                                trail_loc.line
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "E_UNREACHABLE_AFTER_YIELD (line {}): unexpected EOF after `yield` (expected `}}`)",
+                                loc.line
+                            ));
+                        }
+                    }
                 }
                 Some("ret") => {
+                    if block_kind != BlockKind::TopLevelFn {
+                        return Err(format!(
+                            "E_NESTED_RET_FORBIDDEN (line {}): `ret` is only permitted as the final statement of a top-level function body",
+                            loc.line
+                        ));
+                    }
                     self.next()?;
                     let op = self.parse_operand()?;
                     stmts.push(SpannedStmt {
                         loc,
                         kind: StmtKind::Ret(op),
                     });
+                    self.skip_semis();
+                    match self.peek() {
+                        Some("}") => {
+                            self.next()?;
+                            break;
+                        }
+                        Some(tok) => {
+                            let trail_loc = self.peek_loc();
+                            return Err(format!(
+                                "E_UNREACHABLE_AFTER_RET (line {}): unexpected token `{tok}` after `ret` (expected `}}`)",
+                                trail_loc.line
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "E_UNREACHABLE_AFTER_RET (line {}): unexpected EOF after `ret` (expected `}}`)",
+                                loc.line
+                            ));
+                        }
+                    }
                 }
                 Some("buf.store") | Some("fbuf.store") | Some("buf.store.u8") => {
                     let elem = match self.next()?.as_str() {
@@ -1062,7 +1150,7 @@ impl<'a> Parser<'a> {
                                     None
                                 };
                                 self.expect("=>")?;
-                                let (body, y) = self.parse_block(true)?;
+                                let (body, y) = self.parse_block(BlockKind::YieldingBranch)?;
                                 arms.push(MatchArm {
                                     loc: arm_loc,
                                     enum_name,
@@ -1163,10 +1251,10 @@ impl<'a> Parser<'a> {
                             self.next()?;
                             let cond = self.parse_operand()?;
                             let outer_vars = self.all_defined_vars.clone();
-                            let (then_body, ty) = self.parse_block(true)?;
+                            let (then_body, ty) = self.parse_block(BlockKind::YieldingBranch)?;
                             self.expect("else")?;
                             self.all_defined_vars = outer_vars.clone();
-                            let (else_body, ey) = self.parse_block(true)?;
+                            let (else_body, ey) = self.parse_block(BlockKind::YieldingBranch)?;
                             self.all_defined_vars = outer_vars;
                             stmts.push(SpannedStmt {
                                 loc,
@@ -1190,7 +1278,7 @@ impl<'a> Parser<'a> {
                             self.define_var(&itok.text, itok.line)?;
                             self.expect(")")?;
                             self.expect("=>")?;
-                            let (inl_body, iy) = self.parse_block(true)?;
+                            let (inl_body, iy) = self.parse_block(BlockKind::YieldingBranch)?;
                             self.skip_semis();
                             self.expect("inr")?;
                             self.expect("(")?;
@@ -1198,7 +1286,7 @@ impl<'a> Parser<'a> {
                             self.define_var(&rtok.text, rtok.line)?;
                             self.expect(")")?;
                             self.expect("=>")?;
-                            let (inr_body, ry) = self.parse_block(true)?;
+                            let (inr_body, ry) = self.parse_block(BlockKind::YieldingBranch)?;
                             self.skip_semis();
                             self.expect("}")?;
                             stmts.push(SpannedStmt {
@@ -1315,7 +1403,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        if expect_yield && yielded.is_none() {
+        if block_kind == BlockKind::YieldingBranch && yielded.is_none() {
             return Err("E_PARSE_YIELD: expected `yield <val>` at end of branch block".into());
         }
         Ok((stmts, yielded))
@@ -1337,8 +1425,12 @@ impl<'a> Parser<'a> {
             acc_init = Some((acc_tok.text, init_val));
         }
         self.expect(")")?;
-        let need_yield = acc_init.is_some();
-        let (body, acc_yield) = self.parse_block(need_yield)?;
+        let block_kind = if acc_init.is_some() {
+            BlockKind::YieldingBranch
+        } else {
+            BlockKind::VoidLoopBody
+        };
+        let (body, acc_yield) = self.parse_block(block_kind)?;
         Ok(StmtKind::Iterate {
             dst,
             count,
@@ -4266,18 +4358,62 @@ fn bad(buf.u8 %b0) -> i64 {
 
     #[test]
     fn r42_p1_d_retains_exact_source_order_fn_ordered_params() {
-        let src = r#"
-struct PairI64 { a: i64, b: i64 }
-enum Flag { Off, On(i64) }
-
-fn helper(%x: i64, buf.u8 %raw, %f: f64) -> i64 {
+        // 1. Interleaved scalar/value-before-buffer signatures MUST fail closed with `E_ABI_INTERLEAVED_PARAMS`!
+        let bad_interleaved_scalar = r#"
+fn bad(%x: i64, buf.u8 %raw, %f: f64) -> i64 {
   %b = buf.load.u8 %raw, %x
   %fi = f64.to_i64 %f
   %s = i64.add %b, %fi
   ret %s
 }
+"#;
+        let err1 = lower_nssa_module_to_llvm(bad_interleaved_scalar, "bad", "bad.nssa", ".", false)
+            .expect_err("interleaved scalar-before-buf.u8 MUST fail closed");
+        assert!(
+            err1.contains("E_ABI_INTERLEAVED_PARAMS"),
+            "expected E_ABI_INTERLEAVED_PARAMS, got: {err1}"
+        );
 
-fn entry(%hdr: PairI64, buf %words, %fl: Flag, buf.u8 %bytes, %k: i64) -> i64 {
+        let bad_interleaved_struct = r#"
+struct PairI64 { a: i64, b: i64 }
+fn bad(%hdr: PairI64, buf %words, %k: i64) -> i64 {
+  %a = struct.get %hdr, a
+  %w = buf.load %words, %k
+  %out = i64.add %a, %w
+  ret %out
+}
+"#;
+        let err2 = lower_nssa_module_to_llvm(bad_interleaved_struct, "bad", "bad.nssa", ".", false)
+            .expect_err("interleaved struct-before-buf MUST fail closed");
+        assert!(
+            err2.contains("E_ABI_INTERLEAVED_PARAMS"),
+            "expected E_ABI_INTERLEAVED_PARAMS, got: {err2}"
+        );
+
+        // 2. Valid buffers-first signatures with mixed buffer/scalar/ADT kinds retain exact `fn_ordered_params`!
+        let src = r#"
+struct PairI64 { a: i64, b: i64 }
+enum Flag { Off, On(i64) }
+
+fn helper_a(buf.u8 %raw, buf %words, %x: i64, %f: f64) -> i64 {
+  %b = buf.load.u8 %raw, %x
+  %w = buf.load %words, %x
+  %fi = f64.to_i64 %f
+  %s0 = i64.add %b, %w
+  %s = i64.add %s0, %fi
+  ret %s
+}
+
+fn helper_b(buf %words, buf.u8 %raw, %f: f64, %x: i64) -> i64 {
+  %b = buf.load.u8 %raw, %x
+  %w = buf.load %words, %x
+  %fi = f64.to_i64 %f
+  %s0 = i64.add %b, %w
+  %s = i64.add %s0, %fi
+  ret %s
+}
+
+fn entry(buf %words, buf.u8 %bytes, %hdr: PairI64, %fl: Flag, %k: i64) -> i64 {
   %a = struct.get %hdr, a
   %w = buf.load %words, %k
   %by = buf.load.u8 %bytes, %k
@@ -4292,13 +4428,34 @@ fn entry(%hdr: PairI64, buf %words, %fl: Flag, buf.u8 %bytes, %k: i64) -> i64 {
 }
 "#;
         let art = lower_nssa_module_to_llvm(src, "entry", "ordered.nssa", ".", false)
-            .expect("module with interleaved params must lower");
+            .expect("module with buffers-first params must lower");
         assert_eq!(
-            art.fn_ordered_params.get("helper"),
+            art.fn_ordered_params.get("helper_a"),
             Some(&vec![
+                OrderedSsaParam {
+                    name: "%raw".to_string(),
+                    kind: OrderedSsaParamKind::BufU8,
+                },
+                OrderedSsaParam {
+                    name: "%words".to_string(),
+                    kind: OrderedSsaParamKind::BufWord64,
+                },
                 OrderedSsaParam {
                     name: "%x".to_string(),
                     kind: OrderedSsaParamKind::I64,
+                },
+                OrderedSsaParam {
+                    name: "%f".to_string(),
+                    kind: OrderedSsaParamKind::F64,
+                },
+            ])
+        );
+        assert_eq!(
+            art.fn_ordered_params.get("helper_b"),
+            Some(&vec![
+                OrderedSsaParam {
+                    name: "%words".to_string(),
+                    kind: OrderedSsaParamKind::BufWord64,
                 },
                 OrderedSsaParam {
                     name: "%raw".to_string(),
@@ -4308,26 +4465,34 @@ fn entry(%hdr: PairI64, buf %words, %fl: Flag, buf.u8 %bytes, %k: i64) -> i64 {
                     name: "%f".to_string(),
                     kind: OrderedSsaParamKind::F64,
                 },
+                OrderedSsaParam {
+                    name: "%x".to_string(),
+                    kind: OrderedSsaParamKind::I64,
+                },
             ])
+        );
+        assert_ne!(
+            art.fn_ordered_params.get("helper_a"),
+            art.fn_ordered_params.get("helper_b")
         );
         assert_eq!(
             art.fn_ordered_params.get("entry"),
             Some(&vec![
                 OrderedSsaParam {
-                    name: "%hdr".to_string(),
-                    kind: OrderedSsaParamKind::Other("Struct(\"PairI64\")".to_string()),
-                },
-                OrderedSsaParam {
                     name: "%words".to_string(),
                     kind: OrderedSsaParamKind::BufWord64,
                 },
                 OrderedSsaParam {
-                    name: "%fl".to_string(),
-                    kind: OrderedSsaParamKind::Other("Enum(\"Flag\")".to_string()),
-                },
-                OrderedSsaParam {
                     name: "%bytes".to_string(),
                     kind: OrderedSsaParamKind::BufU8,
+                },
+                OrderedSsaParam {
+                    name: "%hdr".to_string(),
+                    kind: OrderedSsaParamKind::Other("Struct(\"PairI64\")".to_string()),
+                },
+                OrderedSsaParam {
+                    name: "%fl".to_string(),
+                    kind: OrderedSsaParamKind::Other("Enum(\"Flag\")".to_string()),
                 },
                 OrderedSsaParam {
                     name: "%k".to_string(),
@@ -4335,5 +4500,114 @@ fn entry(%hdr: PairI64, buf %words, %fl: Flag, buf.u8 %bytes, %k: i64) -> i64 {
                 },
             ])
         );
+    }
+
+    #[test]
+    fn r44_p1_1_rejects_invalid_fn_names() {
+        for (label, bad_src) in [
+            ("quoted string", r#"fn "foo @bar("(%x: i64) -> i64 { ret %x }"#),
+            ("at-prefix", "fn @evil(%x: i64) -> i64 { ret %x }"),
+            ("at-infix", "fn foo@bar(%x: i64) -> i64 { ret %x }"),
+            ("digit-start", "fn 1bad(%x: i64) -> i64 { ret %x }"),
+            ("hyphen", "fn foo-bar(%x: i64) -> i64 { ret %x }"),
+            ("dot", "fn foo.bar(%x: i64) -> i64 { ret %x }"),
+            ("percent", "fn %f(%x: i64) -> i64 { ret %x }"),
+        ] {
+            let err = lower_nssa_module_to_llvm(bad_src, "f", "bad.nssa", ".", false)
+                .expect_err(&format!("{label} MUST fail closed with E_INVALID_FN_NAME"));
+            assert!(
+                err.contains("E_INVALID_FN_NAME"),
+                "expected E_INVALID_FN_NAME for {label}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn r44_p1_5_enforces_single_final_top_level_ret_and_final_yield() {
+        for (label, bad_src, expected_code) in [
+            (
+                "two ret statements",
+                "fn f(%x: i64) -> i64 { ret 1; ret 2 }",
+                "E_UNREACHABLE_AFTER_RET",
+            ),
+            (
+                "stmt after ret",
+                "fn f(%x: i64) -> i64 { ret %x\n %y = i64.add %x, 1 }",
+                "E_UNREACHABLE_AFTER_RET",
+            ),
+            (
+                "nested ret inside if",
+                "fn f(%c: i64) -> i64 { %r = if %c { ret 1 } else { yield 2 }\n ret %r }",
+                "E_NESTED_RET_FORBIDDEN",
+            ),
+            (
+                "nested ret inside void iterate",
+                "fn f(buf %b, %n: i64) -> i64 { iterate %n (%i) { ret 1 }\n ret 0 }",
+                "E_NESTED_RET_FORBIDDEN",
+            ),
+            (
+                "nested ret inside match arm",
+                "enum E { A, B }\nfn f(%e: E) -> i64 { %r = match %e { E::A => { ret 1 } E::B => { yield 2 } }\n ret %r }",
+                "E_NESTED_RET_FORBIDDEN",
+            ),
+            (
+                "stmt after yield in if",
+                "fn f(%c: i64) -> i64 { %r = if %c { yield 1; %z = i64.add %c, 1 } else { yield 2 }\n ret %r }",
+                "E_UNREACHABLE_AFTER_YIELD",
+            ),
+            (
+                "two yields in if",
+                "fn f(%c: i64) -> i64 { %r = if %c { yield 1; yield 2 } else { yield 3 }\n ret %r }",
+                "E_UNREACHABLE_AFTER_YIELD",
+            ),
+            (
+                "yield in top-level fn",
+                "fn f(%x: i64) -> i64 { yield %x }",
+                "E_UNEXPECTED_YIELD",
+            ),
+            (
+                "yield in void iterate",
+                "fn f(%n: i64) -> i64 { iterate %n (%i) { yield %i }\n ret 0 }",
+                "E_UNEXPECTED_YIELD",
+            ),
+        ] {
+            let err = lower_nssa_module_to_llvm(bad_src, "f", "bad.nssa", ".", false)
+                .expect_err(&format!("{label} MUST fail closed with {expected_code}"));
+            assert!(
+                err.contains(expected_code),
+                "expected {expected_code} for {label}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn r44_p2_3_utf8_lexer_never_panics() {
+        for valid_comment in [
+            "fn f(buf %b) -> i64 { // é🚀λ\n  ret 0\n}",
+            "fn f() -> i64 { #aé\n  ret 0\n}",
+        ] {
+            assert!(
+                lower_nssa_module_to_llvm(valid_comment, "f", "utf8.nssa", ".", false).is_ok(),
+                "UTF-8 in comment `{valid_comment}` must parse cleanly without panicking"
+            );
+        }
+
+        for bad_utf8 in [
+            "fn f(buf %b) -> i64 { é }",
+            "é",
+            "->é",
+            "|é",
+            ":é",
+            "é->a",
+            "\"\\é",
+            "\"é\"->a",
+            "fn é() -> i64 { ret 0 }",
+        ] {
+            let _ = tokenize_nssa(bad_utf8);
+            assert!(
+                lower_nssa_module_to_llvm(bad_utf8, "f", "utf8.nssa", ".", false).is_err(),
+                "invalid UTF-8 input `{bad_utf8}` must return Err without panicking"
+            );
+        }
     }
 }

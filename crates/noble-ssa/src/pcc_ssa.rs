@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::ir::blake3_domain;
+use crate::ssa_surface::is_valid_noble_fn_ident;
 
 pub const PCC_TEXT_DOMAIN: &str = "noble-pcc-text/v1";
 pub const PCC_SSA_DOMAIN: &str = "noble-pcc-ssa/v1";
@@ -859,21 +860,29 @@ impl<'a> PccMemSsaParser<'a> {
     }
 
     fn resolve_operand(
+        &self,
         op: &RawOperand,
         env: &BTreeMap<String, usize>,
     ) -> Result<PccMemOperand, PccElfError> {
         match op {
             RawOperand::Int(v) => Ok(PccMemOperand::Imm(*v)),
-            RawOperand::Var(name) => env
-                .get(name)
-                .copied()
-                .map(PccMemOperand::Var)
-                .ok_or_else(|| {
-                    PccElfError::new(
-                        "E_PCC_SSA_PARSE",
-                        format!("undefined SSA variable `{name}`"),
-                    )
-                }),
+            RawOperand::Var(name) => {
+                if self.buf_ids.contains_key(name) {
+                    return Err(PccElfError::new(
+                        "E_PCC_TYPE_MISMATCH",
+                        format!("buffer parameter `{name}` cannot be used as a scalar i64 operand"),
+                    ));
+                }
+                env.get(name)
+                    .copied()
+                    .map(PccMemOperand::Var)
+                    .ok_or_else(|| {
+                        PccElfError::new(
+                            "E_PCC_SSA_PARSE",
+                            format!("undefined SSA variable `{name}`"),
+                        )
+                    })
+            }
         }
     }
 
@@ -1233,7 +1242,7 @@ impl<'a> PccMemSsaParser<'a> {
     ) -> Result<PccMemStmt, PccElfError> {
         self.expect("iterate")?;
         let count_raw = self.parse_operand()?;
-        let bound = Self::resolve_operand(&count_raw, env)?;
+        let bound = self.resolve_operand(&count_raw, env)?;
         let loop_bound = self.resolve_loop_bound(&bound)?;
         if let PccMemLoopBound::Param(pid) = loop_bound {
             self.loop_bound_params.insert(pid);
@@ -1261,7 +1270,7 @@ impl<'a> PccMemSsaParser<'a> {
             let acc_id = self.define_var(&acc_name)?;
             self.expect("=")?;
             let init_raw = self.parse_operand()?;
-            let init_op = Self::resolve_operand(&init_raw, env)?;
+            let init_op = self.resolve_operand(&init_raw, env)?;
             if matches!(
                 self.bounded_idx_of_operand(&init_op),
                 Some(BoundedIdxKind::Const {
@@ -1354,7 +1363,7 @@ impl<'a> PccMemSsaParser<'a> {
         }
         self.expect("..")?;
         let bound_raw = self.parse_operand()?;
-        let bound = Self::resolve_operand(&bound_raw, env)?;
+        let bound = self.resolve_operand(&bound_raw, env)?;
         let loop_bound = self.resolve_loop_bound(&bound)?;
         if let PccMemLoopBound::Param(pid) = loop_bound {
             self.loop_bound_params.insert(pid);
@@ -1409,7 +1418,7 @@ impl<'a> PccMemSsaParser<'a> {
                     }
                     self.next()?;
                     let op = self.parse_operand()?;
-                    result = Some(Self::resolve_operand(&op, &env)?);
+                    result = Some(self.resolve_operand(&op, &env)?);
                     self.skip_semis();
                     self.expect("}")?;
                     break;
@@ -1423,7 +1432,7 @@ impl<'a> PccMemSsaParser<'a> {
                     }
                     self.next()?;
                     let op = self.parse_operand()?;
-                    result = Some(Self::resolve_operand(&op, &env)?);
+                    result = Some(self.resolve_operand(&op, &env)?);
                     self.skip_semis();
                     self.expect("}")?;
                     break;
@@ -1434,10 +1443,10 @@ impl<'a> PccMemSsaParser<'a> {
                     let buf_id = self.resolve_buf(&buf_name, true)?;
                     self.expect(",")?;
                     let idx_raw = self.parse_operand()?;
-                    let idx = Self::resolve_operand(&idx_raw, &env)?;
+                    let idx = self.resolve_operand(&idx_raw, &env)?;
                     self.expect(",")?;
                     let val_raw = self.parse_operand()?;
-                    let val = Self::resolve_operand(&val_raw, &env)?;
+                    let val = self.resolve_operand(&val_raw, &env)?;
                     self.record_buf_access(buf_id, true, &idx)?;
                     stmts.push(PccMemStmt::BufStoreU8 {
                         base: PccMemOperand::Var(buf_id),
@@ -1451,10 +1460,10 @@ impl<'a> PccMemSsaParser<'a> {
                     let buf_id = self.resolve_buf(&buf_name, false)?;
                     self.expect(",")?;
                     let idx_raw = self.parse_operand()?;
-                    let idx = Self::resolve_operand(&idx_raw, &env)?;
+                    let idx = self.resolve_operand(&idx_raw, &env)?;
                     self.expect(",")?;
                     let val_raw = self.parse_operand()?;
-                    let val = Self::resolve_operand(&val_raw, &env)?;
+                    let val = self.resolve_operand(&val_raw, &env)?;
                     self.record_buf_access(buf_id, true, &idx)?;
                     stmts.push(PccMemStmt::BufStore {
                         base: PccMemOperand::Var(buf_id),
@@ -1468,10 +1477,10 @@ impl<'a> PccMemSsaParser<'a> {
                     let sb = Self::resolve_slice(&slices, &slice_name, true)?;
                     self.expect(",")?;
                     let idx_raw = self.parse_operand()?;
-                    let idx = Self::resolve_operand(&idx_raw, &env)?;
+                    let idx = self.resolve_operand(&idx_raw, &env)?;
                     self.expect(",")?;
                     let val_raw = self.parse_operand()?;
-                    let val = Self::resolve_operand(&val_raw, &env)?;
+                    let val = self.resolve_operand(&val_raw, &env)?;
                     self.record_slice_access(&sb, true, &idx)?;
                     stmts.push(PccMemStmt::SliceStoreU8 {
                         base: sb.base,
@@ -1486,10 +1495,10 @@ impl<'a> PccMemSsaParser<'a> {
                     let sb = Self::resolve_slice(&slices, &slice_name, false)?;
                     self.expect(",")?;
                     let idx_raw = self.parse_operand()?;
-                    let idx = Self::resolve_operand(&idx_raw, &env)?;
+                    let idx = self.resolve_operand(&idx_raw, &env)?;
                     self.expect(",")?;
                     let val_raw = self.parse_operand()?;
-                    let val = Self::resolve_operand(&val_raw, &env)?;
+                    let val = self.resolve_operand(&val_raw, &env)?;
                     self.record_slice_access(&sb, true, &idx)?;
                     stmts.push(PccMemStmt::SliceStore {
                         base: sb.base,
@@ -1517,7 +1526,7 @@ impl<'a> PccMemSsaParser<'a> {
                             let buf_id = self.resolve_buf(&buf_name, is_u8)?;
                             self.expect(",")?;
                             let off_raw = self.parse_operand()?;
-                            let off = Self::resolve_operand(&off_raw, &env)?;
+                            let off = self.resolve_operand(&off_raw, &env)?;
                             let const_offset_elems = match self.bounded_idx_of_operand(&off) {
                                 Some(BoundedIdxKind::Const { value, wrapped }) => (value, wrapped),
                                 _ => {
@@ -1531,7 +1540,7 @@ impl<'a> PccMemSsaParser<'a> {
                             };
                             self.expect(",")?;
                             let len_raw = self.parse_operand()?;
-                            let len = Self::resolve_operand(&len_raw, &env)?;
+                            let len = self.resolve_operand(&len_raw, &env)?;
                             let off_is_neg = (const_offset_elems.0 as i64) < 0;
                             let len_const_i64 = match self.bounded_idx_of_operand(&len) {
                                 Some(BoundedIdxKind::Const { value, wrapped: _ }) => {
@@ -1655,7 +1664,7 @@ impl<'a> PccMemSsaParser<'a> {
                             let buf_id = self.resolve_buf(&buf_name, true)?;
                             self.expect(",")?;
                             let idx_raw = self.parse_operand()?;
-                            let idx = Self::resolve_operand(&idx_raw, &env)?;
+                            let idx = self.resolve_operand(&idx_raw, &env)?;
                             self.record_buf_access(buf_id, false, &idx)?;
                             stmts.push(PccMemStmt::BufLoadU8 {
                                 dst: dst_id,
@@ -1671,7 +1680,7 @@ impl<'a> PccMemSsaParser<'a> {
                             let buf_id = self.resolve_buf(&buf_name, false)?;
                             self.expect(",")?;
                             let idx_raw = self.parse_operand()?;
-                            let idx = Self::resolve_operand(&idx_raw, &env)?;
+                            let idx = self.resolve_operand(&idx_raw, &env)?;
                             self.record_buf_access(buf_id, false, &idx)?;
                             stmts.push(PccMemStmt::BufLoad {
                                 dst: dst_id,
@@ -1687,7 +1696,7 @@ impl<'a> PccMemSsaParser<'a> {
                             let sb = Self::resolve_slice(&slices, &slice_name, true)?;
                             self.expect(",")?;
                             let idx_raw = self.parse_operand()?;
-                            let idx = Self::resolve_operand(&idx_raw, &env)?;
+                            let idx = self.resolve_operand(&idx_raw, &env)?;
                             self.record_slice_access(&sb, false, &idx)?;
                             stmts.push(PccMemStmt::SliceLoadU8 {
                                 dst: dst_id,
@@ -1704,7 +1713,7 @@ impl<'a> PccMemSsaParser<'a> {
                             let sb = Self::resolve_slice(&slices, &slice_name, false)?;
                             self.expect(",")?;
                             let idx_raw = self.parse_operand()?;
-                            let idx = Self::resolve_operand(&idx_raw, &env)?;
+                            let idx = self.resolve_operand(&idx_raw, &env)?;
                             self.record_slice_access(&sb, false, &idx)?;
                             stmts.push(PccMemStmt::SliceLoad {
                                 dst: dst_id,
@@ -1718,7 +1727,7 @@ impl<'a> PccMemSsaParser<'a> {
                             self.next()?;
                             let dst_id = self.define_var(&dst)?;
                             let cond_raw = self.parse_operand()?;
-                            let cond = Self::resolve_operand(&cond_raw, &env)?;
+                            let cond = self.resolve_operand(&cond_raw, &env)?;
                             let (then_stmts, then_y) =
                                 self.parse_block(&env, &slices, BlockEnd::Yield)?;
                             self.expect("else")?;
@@ -1770,7 +1779,7 @@ impl<'a> PccMemSsaParser<'a> {
                             }
                             let stmt = match (op.as_str(), args.as_slice()) {
                                 ("i64.neg", [a]) => {
-                                    let arg = Self::resolve_operand(a, &env)?;
+                                    let arg = self.resolve_operand(a, &env)?;
                                     if let Some(BoundedIdxKind::Const { value, wrapped }) =
                                         self.bounded_idx_of_operand(&arg)
                                     {
@@ -1807,8 +1816,8 @@ impl<'a> PccMemSsaParser<'a> {
                                         "i64.ge" => PccMemBinOp::Ge,
                                         _ => unreachable!(),
                                     };
-                                    let lhs = Self::resolve_operand(a, &env)?;
-                                    let rhs = Self::resolve_operand(b, &env)?;
+                                    let lhs = self.resolve_operand(a, &env)?;
+                                    let rhs = self.resolve_operand(b, &env)?;
                                     let folded = eval_bounded_binop(
                                         bin_op,
                                         self.bounded_idx_of_operand(&lhs),
@@ -1879,19 +1888,43 @@ impl<'a> PccMemSsaParser<'a> {
 
         self.expect("fn")?;
         let name = self.next()?;
+        if !is_valid_noble_fn_ident(&name) {
+            return Err(PccElfError::new(
+                "E_INVALID_FN_NAME",
+                format!("invalid function name `{name}`: must match ^[A-Za-z_][A-Za-z0-9_]*$"),
+            ));
+        }
         validate_carrier_fn_name(&name)?;
         self.expect("(")?;
         let mut env = BTreeMap::new();
+        let mut seen_non_buf = false;
         while self.peek() != Some(")") {
             let (pname, kind) = if self.peek() == Some("buf.u8") {
+                if seen_non_buf {
+                    return Err(PccElfError::new(
+                        "E_ABI_INTERLEAVED_PARAMS",
+                        format!(
+                            "buffer parameter in function `{name}` must precede all scalar/value parameters"
+                        ),
+                    ));
+                }
                 self.next()?;
                 let n = self.next()?;
                 (n, PccMemParamKind::BufU8)
             } else if self.peek() == Some("buf") {
+                if seen_non_buf {
+                    return Err(PccElfError::new(
+                        "E_ABI_INTERLEAVED_PARAMS",
+                        format!(
+                            "buffer parameter in function `{name}` must precede all scalar/value parameters"
+                        ),
+                    ));
+                }
                 self.next()?;
                 let n = self.next()?;
                 (n, PccMemParamKind::BufWord64)
             } else {
+                seen_non_buf = true;
                 let n = self.next()?;
                 self.expect(":")?;
                 let ty = self.next()?;
@@ -1922,8 +1955,8 @@ impl<'a> PccMemSsaParser<'a> {
                         overflow: false,
                     }),
                 );
+                env.insert(pname.clone(), id);
             }
-            env.insert(pname.clone(), id);
             self.params.push(PccMemParam {
                 id,
                 name: pname,
@@ -2752,6 +2785,135 @@ fn over_slice(buf.u8 %b) -> i64 {
                 rhs: PccMemOperand::Imm(0),
             }
         );
+    }
+
+    #[test]
+    fn r44_p1_1_rejects_invalid_fn_names() {
+        for (label, bad_src) in [
+            ("quoted string", r#"fn "foo @bar("(%x: i64) -> i64 { ret %x }"#),
+            ("at-prefix", "fn @evil(%x: i64) -> i64 { ret %x }"),
+            ("at-infix", "fn foo@bar(%x: i64) -> i64 { ret %x }"),
+            ("digit-start", "fn 1bad(%x: i64) -> i64 { ret %x }"),
+            ("hyphen", "fn foo-bar(%x: i64) -> i64 { ret %x }"),
+            ("dot", "fn foo.bar(%x: i64) -> i64 { ret %x }"),
+            ("percent", "fn %f(%x: i64) -> i64 { ret %x }"),
+        ] {
+            let err = parse_pcc_mem_ssa_function(bad_src, "f")
+                .expect_err(&format!("{label} MUST fail closed with E_INVALID_FN_NAME"));
+            assert_eq!(
+                err.code, "E_INVALID_FN_NAME",
+                "expected E_INVALID_FN_NAME for {label}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn r44_p1_2_enforces_buffers_first_abi() {
+        for (label, bad_src) in [
+            (
+                "scalar before buf",
+                "fn f(%x: i64, buf %b) -> i64 { ret %x }",
+            ),
+            (
+                "scalar before buf.u8",
+                "fn f(%x: i64, buf.u8 %b) -> i64 { ret %x }",
+            ),
+            (
+                "buf then scalar then buf.u8",
+                "fn f(buf %a, %x: i64, buf.u8 %b) -> i64 { ret %x }",
+            ),
+        ] {
+            let err = parse_pcc_mem_ssa_function(bad_src, "f").expect_err(&format!(
+                "{label} MUST fail closed with E_ABI_INTERLEAVED_PARAMS"
+            ));
+            assert_eq!(
+                err.code, "E_ABI_INTERLEAVED_PARAMS",
+                "expected E_ABI_INTERLEAVED_PARAMS for {label}, got: {err}"
+            );
+        }
+
+        let good_src = "fn f(buf.u8 %a, buf %b, %x: i64, %y: i64) -> i64 { %s = i64.add %x, %y\n ret %s }";
+        let parsed = parse_pcc_mem_ssa_function(good_src, "f")
+            .expect("valid buffers-first signature must parse cleanly");
+        assert_eq!(parsed.params.len(), 4);
+        assert_eq!(parsed.params[0].kind, PccMemParamKind::BufU8);
+        assert_eq!(parsed.params[1].kind, PccMemParamKind::BufWord64);
+        assert_eq!(parsed.params[2].kind, PccMemParamKind::I64);
+        assert_eq!(parsed.params[3].kind, PccMemParamKind::I64);
+    }
+
+    #[test]
+    fn r44_p1_3_forbids_buffer_handles_as_scalar_i64_operands() {
+        for (label, bad_src) in [
+            ("ret %b (buf)", "fn f(buf %b) -> i64 { ret %b }"),
+            ("ret %b (buf.u8)", "fn f(buf.u8 %b) -> i64 { ret %b }"),
+            (
+                "buf.store value is buffer handle",
+                "fn f(buf %dst, buf %src) -> i64 { buf.store %dst, 0, %src\n ret 0 }",
+            ),
+            (
+                "buf.store.u8 value is buffer handle",
+                "fn f(buf.u8 %dst, buf.u8 %src) -> i64 { buf.store.u8 %dst, 0, %src\n ret 0 }",
+            ),
+            (
+                "buf.load idx is buffer handle",
+                "fn f(buf %dst, buf %src) -> i64 { %v = buf.load %dst, %src\n ret %v }",
+            ),
+            (
+                "i64.add buffer handle",
+                "fn f(buf %b) -> i64 { %v = i64.add %b, 1\n ret %v }",
+            ),
+            (
+                "i64.neg buffer handle",
+                "fn f(buf.u8 %b) -> i64 { %v = i64.neg %b\n ret %v }",
+            ),
+            (
+                "if condition is buffer handle",
+                "fn f(buf %b) -> i64 { %r = if %b { yield 1 } else { yield 0 }\n ret %r }",
+            ),
+            (
+                "iterate bound is buffer handle",
+                "fn f(buf %b) -> i64 { iterate %b (%i) { %v = buf.load %b, %i }\n ret 0 }",
+            ),
+            (
+                "for bound is buffer handle",
+                "fn f(buf %b) -> i64 { for %i = 0 .. %b { %v = buf.load %b, %i }\n ret 0 }",
+            ),
+            (
+                "slice.view length is buffer handle",
+                "fn f(buf %b) -> i64 { %s = slice.view %b, 0, %b\n ret 0 }",
+            ),
+            (
+                "yield buffer handle in if",
+                "fn f(buf %b, %c: i64) -> i64 { %r = if %c { yield %b } else { yield 0 }\n ret %r }",
+            ),
+        ] {
+            let err = parse_pcc_mem_ssa_function(bad_src, "f")
+                .expect_err(&format!("{label} MUST fail closed with E_PCC_TYPE_MISMATCH"));
+            assert_eq!(
+                err.code, "E_PCC_TYPE_MISMATCH",
+                "expected E_PCC_TYPE_MISMATCH for {label}, got: {err}"
+            );
+        }
+
+        // Valid buffer/slice operations continue resolving buffer handles via `buf_ids`.
+        let valid_src = r#"
+fn ok(buf %w, buf.u8 %b, %n: i64) -> i64 {
+  %sw = slice.view %w, 0, %n
+  %sb = slice.view.u8 %b, 0, %n
+  %v0 = buf.load %w, 0
+  %v1 = buf.load.u8 %b, 0
+  buf.store %w, 1, %v0
+  buf.store.u8 %b, 1, %v1
+  %l0 = slice.load %sw, 0
+  %l1 = slice.load.u8 %sb, 0
+  %r = i64.add %l0, %l1
+  ret %r
+}
+"#;
+        let parsed = parse_pcc_mem_ssa_function(valid_src, "ok")
+            .expect("valid buffer and slice ops must still parse cleanly");
+        assert_eq!(parsed.name, "ok");
     }
 }
 
