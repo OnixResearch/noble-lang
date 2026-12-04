@@ -1050,13 +1050,28 @@ fn smoke_caller(buf.u8 %buf, %n: i64, %seed: i64) -> i64 {
             let src = std::fs::read_to_string(&nssa_path).expect("read kernel nssa");
             let parsed = parse_nssa_call_fn(&src, &reg).expect("parse kernel");
             let art = compile_and_link_scalar_call(&parsed).expect("compile kernel");
-            let extracted = noble_pcc::pcc_elf::extract_elf_symbol_text_with_max_bytes(
+            let extracted = noble_pcc::pcc_elf::extract_elf_dynamic_symbol_text_loader_view_only(
                 &art.elf_bytes,
                 &parsed.fn_name,
                 noble_pcc::pcc_elf::MAX_PCC_LINKED_TEXT_BYTES,
             )
             .expect("noble-pcc loader-view ELF extraction must succeed");
             assert_eq!(extracted.bytes, art.linked_text_bytes);
+            // Also verify multi-symbol SysV DT_HASH loader-equivalent lookup for every exported callee.
+            for callee in &art.witness.callees {
+                let callee_ext =
+                    noble_pcc::pcc_elf::extract_elf_dynamic_symbol_text_loader_view_only(
+                        &art.elf_bytes,
+                        &callee.name,
+                        noble_pcc::pcc_elf::MAX_PCC_LINKED_TEXT_BYTES,
+                    )
+                    .expect("exported callee symbol must pass loader-view DT_HASH lookup");
+                assert_eq!(callee_ext.bytes.len(), callee.byte_len);
+                assert_eq!(
+                    callee_ext.bytes,
+                    art.linked_text_bytes[callee.target_offset..callee.target_offset + callee.byte_len]
+                );
+            }
             let wjson = serde_json::to_string(&art.witness).unwrap();
             let parsed_w = noble_pcc::pcc_linked::parse_linked_witness_data_only(&wjson)
                 .expect("noble-pcc data-only witness parse must succeed");

@@ -13,17 +13,22 @@
 //!   (`E_PCC_ELF_MULTIPLE_PT_DYNAMIC`), executable `PT_GNU_STACK` (`E_PCC_EXEC_STACK_FORBIDDEN`),
 //!   `PT_TLS` (`E_PCC_TLS_FORBIDDEN`), `DT_NEEDED` (`E_PCC_DT_NEEDED_FORBIDDEN`),
 //!   `DT_FILTER`/`DT_AUXILIARY`/`DT_AUDIT`/`DT_DEPAUDIT` (`E_PCC_ELF_FORBIDDEN_DYNAMIC_DEP`),
-//!   `DT_TEXTREL`/`DF_TEXTREL` (`E_PCC_TEXTREL_FORBIDDEN`), `.init_array`/`DT_INIT`
-//!   (`E_PCC_UNVERIFIED_INIT_ARRAY`), `.fini_array`/`.fini`/`DT_FINI`/`DT_FINI_ARRAY`
-//!   (`E_PCC_UNVERIFIED_FINI_ARRAY`), `DT_RELR`/`SHT_RELR` (`E_PCC_RELR_FORBIDDEN`),
-//!   invalid `DT_RELACOUNT`/`DT_RELCOUNT` relative-relocation prefixes (`E_PCC_ELF_BAD_RELACOUNT`,
-//!   `E_PCC_ELF_BAD_RELCOUNT`), `STT_GNU_IFUNC` (`E_PCC_IFUNC_FORBIDDEN`), `STB_WEAK`
-//!   (`E_PCC_WEAK_SYMBOL_FORBIDDEN`), duplicate symbols (`E_PCC_DUPLICATE_SYMBOL`),
-//!   `DT_SYMTAB`/`DT_STRTAB`/`.symtab`/`.dynsym`/`.text`/`PT_LOAD` splits
-//!   (`E_PCC_LOADER_VIEW_MISMATCH`), missing/mismatched `DT_HASH`/`DT_GNU_HASH` `.dynsym` extent
-//!   tables (`E_PCC_ELF_MISSING_DYNSYM_HASH`, `E_PCC_ELF_BAD_DYNSYM_HASH`,
-//!   `E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH`), and relocations overlapping function code
-//!   (`E_PCC_RELOC_IN_FUNC`).
+//!   `DT_TEXTREL`/`DF_TEXTREL` (`E_PCC_TEXTREL_FORBIDDEN`), `.init_array`/`DT_INIT`/
+//!   `DT_INIT_ARRAY`/`DT_PREINIT_ARRAY` (`E_PCC_UNVERIFIED_INIT_ARRAY`, unconditional on tag
+//!   presence even when `d_val == 0`), `.fini_array`/`.fini`/`DT_FINI`/`DT_FINI_ARRAY`
+//!   (`E_PCC_UNVERIFIED_FINI_ARRAY`, unconditional on tag presence even when `d_val == 0`),
+//!   `DT_RELR`/`SHT_RELR` (`E_PCC_RELR_FORBIDDEN`), invalid `DT_RELACOUNT`/`DT_RELCOUNT`
+//!   relative-relocation prefixes (`E_PCC_ELF_BAD_RELACOUNT`, `E_PCC_ELF_BAD_RELCOUNT`),
+//!   `STT_GNU_IFUNC` (`E_PCC_IFUNC_FORBIDDEN`), `STB_WEAK` (`E_PCC_WEAK_SYMBOL_FORBIDDEN`),
+//!   duplicate symbols (`E_PCC_DUPLICATE_SYMBOL`), `DT_SYMTAB`/`DT_STRTAB`/`.symtab`/`.dynsym`/
+//!   `.text`/`PT_LOAD` splits (`E_PCC_LOADER_VIEW_MISMATCH`), missing/mismatched/cyclic
+//!   `DT_HASH`/`DT_GNU_HASH` tables and loader-lookup mismatches
+//!   (`E_PCC_ELF_MISSING_DYNSYM_HASH`, `E_PCC_ELF_BAD_DYNSYM_HASH`,
+//!   `E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH`, `E_PCC_ELF_SYSV_HASH_CYCLE`,
+//!   `E_PCC_ELF_HASH_LOOKUP_MISMATCH`), relocations overlapping function code
+//!   (`E_PCC_RELOC_IN_FUNC`), targeting non-writable/executable destinations
+//!   (`E_PCC_ELF_RELOC_NONWRITABLE_DEST`), or overwriting loader-consumed metadata
+//!   (`E_PCC_ELF_RELOC_OVERWRITES_LOADER_METADATA`).
 //! - **Consumer-owned Lean 4.35 theorem + programmatic environment audit**: Interpolates ONLY
 //!   typed hex bytes and parsed `NobleSsaSem.Program` constructors into the fixed consumer-owned
 //!   System V ABI theorem (`X86_64Sem.abiRefines`), executes Lean in an isolated read-only
@@ -132,6 +137,7 @@ const ELF_PAGE_MASK: u64 = ELF_PAGE_SIZE - 1;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_PHDR: u32 = 6;
 const PT_TLS: u32 = 7;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const PF_X: u32 = 0x1;
@@ -151,6 +157,7 @@ const SHT_FINI_ARRAY: u32 = 15;
 const SHT_PREINIT_ARRAY: u32 = 16;
 const SHT_SYMTAB_SHNDX: u32 = 18;
 const SHT_RELR: u32 = 19;
+const SHF_ALLOC: u64 = 0x2;
 const SHF_EXECINSTR: u64 = 0x4;
 const SHN_UNDEF: u16 = 0;
 const SHN_LORESERVE: u16 = 0xff00;
@@ -168,6 +175,7 @@ const DT_SYMTAB: i64 = 6;
 const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
 const DT_RELAENT: i64 = 9;
+const DT_STRSZ: i64 = 10;
 const DT_SYMENT: i64 = 11;
 const DT_INIT: i64 = 12;
 const DT_FINI: i64 = 13;
@@ -177,10 +185,12 @@ const DT_RELENT: i64 = 19;
 const DT_PLTREL: i64 = 20;
 const DT_TEXTREL: i64 = 22;
 const DT_JMPREL: i64 = 23;
+const DT_INIT_ARRAY: i64 = 25;
 const DT_FINI_ARRAY: i64 = 26;
 const DT_INIT_ARRAYSZ: i64 = 27;
 const DT_FINI_ARRAYSZ: i64 = 28;
 const DT_FLAGS: i64 = 30;
+const DT_PREINIT_ARRAY: i64 = 32;
 const DT_PREINIT_ARRAYSZ: i64 = 33;
 const DT_RELRSZ: i64 = 35;
 const DT_RELR: i64 = 36;
@@ -483,6 +493,8 @@ struct Elf64ShdrFull<'a> {
 struct Elf64Parsed<'a> {
     e_type: u16,
     e_machine: u16,
+    e_phoff: u64,
+    phdr_table_bytes: u64,
     e_shentsize: usize,
     e_shstrndx: usize,
     phdrs: Vec<Elf64Phdr>,
@@ -491,6 +503,7 @@ struct Elf64Parsed<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ResolvedSymbol {
+    sym_idx: usize,
     sec_idx: usize,
     st_value: u64,
     st_size: u64,
@@ -504,6 +517,7 @@ struct DynamicInfo {
     dt_gnu_hash: Option<u64>,
     dt_symtab: Option<u64>,
     dt_strtab: Option<u64>,
+    dt_strsz: Option<u64>,
     dt_syment: Option<u64>,
     dt_rela: Option<u64>,
     dt_relasz: Option<u64>,
@@ -726,8 +740,8 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
         usize::from(phnum_raw)
     };
 
-    let phdrs = if phnum == 0 {
-        Vec::new()
+    let (phdrs, phdr_table_bytes) = if phnum == 0 {
+        (Vec::new(), 0u64)
     } else {
         if phoff_u64 == 0 {
             return Err(PccElfError::new(
@@ -807,7 +821,7 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
                 p_align,
             });
         }
-        phdrs
+        (phdrs, ph_table_bytes as u64)
     };
 
     let shstr_hdr_off = shoff + shstrndx * shentsize;
@@ -901,6 +915,8 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
     Ok(Elf64Parsed {
         e_type,
         e_machine,
+        e_phoff: phoff_u64,
+        phdr_table_bytes,
         e_shentsize: shentsize,
         e_shstrndx: shstrndx,
         phdrs,
@@ -971,44 +987,34 @@ fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<DynamicInfo, PccElfError> {
                     ),
                 ));
             }
-            DT_INIT if d_val != 0 => {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_INIT_ARRAY",
-                    format!("ELF dynamic table sets forbidden non-zero DT_INIT (0x{d_val:x})"),
-                ));
-            }
-            DT_INIT_ARRAYSZ if d_val != 0 => {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_INIT_ARRAY",
-                    format!("ELF dynamic table sets forbidden non-zero DT_INIT_ARRAYSZ ({d_val})"),
-                ));
-            }
-            DT_PREINIT_ARRAYSZ if d_val != 0 => {
+            DT_INIT | DT_INIT_ARRAY | DT_INIT_ARRAYSZ | DT_PREINIT_ARRAY | DT_PREINIT_ARRAYSZ => {
+                let tag_name = match d_tag {
+                    DT_INIT => "DT_INIT",
+                    DT_INIT_ARRAY => "DT_INIT_ARRAY",
+                    DT_INIT_ARRAYSZ => "DT_INIT_ARRAYSZ",
+                    DT_PREINIT_ARRAY => "DT_PREINIT_ARRAY",
+                    DT_PREINIT_ARRAYSZ => "DT_PREINIT_ARRAYSZ",
+                    _ => unreachable!(),
+                };
                 return Err(PccElfError::new(
                     "E_PCC_UNVERIFIED_INIT_ARRAY",
                     format!(
-                        "ELF dynamic table sets forbidden non-zero DT_PREINIT_ARRAYSZ ({d_val})"
+                        "ELF dynamic table contains forbidden initializer tag {tag_name} ({d_tag}, d_val=0x{d_val:x})"
                     ),
                 ));
             }
-            DT_FINI if d_val != 0 => {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_FINI_ARRAY",
-                    format!("ELF dynamic table sets forbidden non-zero DT_FINI (0x{d_val:x})"),
-                ));
-            }
-            DT_FINI_ARRAY if d_val != 0 => {
+            DT_FINI | DT_FINI_ARRAY | DT_FINI_ARRAYSZ => {
+                let tag_name = match d_tag {
+                    DT_FINI => "DT_FINI",
+                    DT_FINI_ARRAY => "DT_FINI_ARRAY",
+                    DT_FINI_ARRAYSZ => "DT_FINI_ARRAYSZ",
+                    _ => unreachable!(),
+                };
                 return Err(PccElfError::new(
                     "E_PCC_UNVERIFIED_FINI_ARRAY",
                     format!(
-                        "ELF dynamic table sets forbidden non-zero DT_FINI_ARRAY (0x{d_val:x})"
+                        "ELF dynamic table contains forbidden finalizer tag {tag_name} ({d_tag}, d_val=0x{d_val:x})"
                     ),
-                ));
-            }
-            DT_FINI_ARRAYSZ if d_val != 0 => {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_FINI_ARRAY",
-                    format!("ELF dynamic table sets forbidden non-zero DT_FINI_ARRAYSZ ({d_val})"),
                 ));
             }
             DT_RELR | DT_RELRSZ | DT_RELRENT => {
@@ -1043,6 +1049,9 @@ fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<DynamicInfo, PccElfError> {
             }
             DT_SYMTAB => info.dt_symtab = Some(d_val),
             DT_STRTAB => info.dt_strtab = Some(d_val),
+            DT_STRSZ => {
+                info.dt_strsz = Some(info.dt_strsz.map_or(d_val, |prev| prev.max(d_val)));
+            }
             DT_SYMENT => {
                 if d_val != ELF64_SYM_SIZE as u64 {
                     return Err(PccElfError::new(
@@ -1346,6 +1355,7 @@ fn find_symbol_in_table(
         };
 
         matched = Some(ResolvedSymbol {
+            sym_idx,
             sec_idx,
             st_value,
             st_size,
@@ -1380,13 +1390,313 @@ fn vaddr_range_to_file_slice<'a>(
     None
 }
 
-fn validate_dt_hash_extent(
-    elf_bytes: &[u8],
+/// Standard System V ELF symbol hash (`_dl_elf_hash`).
+fn elf_hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 0;
+    for &b in name {
+        h = (h << 4).wrapping_add(u32::from(b));
+        let g = h & 0xf000_0000;
+        if g != 0 {
+            h ^= g >> 24;
+        }
+        h &= !g;
+    }
+    h
+}
+
+/// Standard GNU ELF symbol hash (`dl_new_hash` / DJB2).
+fn gnu_hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 5381;
+    for &b in name {
+        h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+    }
+    h
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ValidatedSysvHash<'a> {
+    vaddr: u64,
+    byte_len: u64,
+    nbucket: u32,
+    nchain: u32,
+    chains_base: usize,
+    table: &'a [u8],
+}
+
+impl<'a> ValidatedSysvHash<'a> {
+    fn lookup_symbol_index(
+        &self,
+        dynsym: &Elf64ShdrFull<'_>,
+        dynstr: &Elf64ShdrFull<'_>,
+        fn_name: &str,
+    ) -> Result<Option<usize>, PccElfError> {
+        let h = elf_hash(fn_name.as_bytes());
+        let bucket = usize::try_from(h % self.nbucket).map_err(|_| {
+            PccElfError::new(
+                "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                "DT_HASH bucket index overflows usize",
+            )
+        })?;
+        let b_off = 8usize
+            .checked_add(bucket.checked_mul(4).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                    "DT_HASH bucket byte offset overflow",
+                )
+            })?)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                    "DT_HASH bucket byte offset overflow",
+                )
+            })?;
+        let mut cur = read_u32_le(self.table, b_off).ok_or_else(|| {
+            PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_HASH bucket entry")
+        })? as usize;
+        let nchain_usize = usize::try_from(self.nchain).map_err(|_| {
+            PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH nchain overflows usize")
+        })?;
+        let mut steps = 0usize;
+        while cur != 0 {
+            if steps >= nchain_usize || cur >= nchain_usize {
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_SYSV_HASH_CYCLE",
+                    format!(
+                        "DT_HASH lookup for `{fn_name}` exceeded acyclic chain bound (cur={cur}, nchain={nchain_usize})"
+                    ),
+                ));
+            }
+            steps += 1;
+            let sym_base = cur.checked_mul(ELF64_SYM_SIZE).ok_or_else(|| {
+                PccElfError::new("E_PCC_SYMTAB_INVALID", "DT_HASH symbol offset overflow")
+            })?;
+            let st_name = read_u32_le(dynsym.data, sym_base).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_SYMTAB_INVALID",
+                    "truncated Elf64_Sym.st_name during DT_HASH lookup",
+                )
+            })? as usize;
+            let st_shndx_raw = read_u16_le(dynsym.data, sym_base + 6).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_SYMTAB_INVALID",
+                    "truncated Elf64_Sym.st_shndx during DT_HASH lookup",
+                )
+            })?;
+            if st_shndx_raw != SHN_UNDEF && read_cstr(dynstr.data, st_name) == Some(fn_name) {
+                return Ok(Some(cur));
+            }
+            let c_off = self
+                .chains_base
+                .checked_add(cur.checked_mul(4).ok_or_else(|| {
+                    PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH chain offset overflow")
+                })?)
+                .ok_or_else(|| {
+                    PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH chain offset overflow")
+                })?;
+            cur = read_u32_le(self.table, c_off).ok_or_else(|| {
+                PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_HASH chain entry")
+            })? as usize;
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ValidatedGnuHash<'a> {
+    vaddr: u64,
+    byte_len: u64,
+    nbuckets: u32,
+    symoffset: u32,
+    bloom_size: u32,
+    bloom_shift: u32,
+    buckets_rel: usize,
+    chains_rel: usize,
+    dynsym_count: u64,
+    table: &'a [u8],
+}
+
+impl<'a> ValidatedGnuHash<'a> {
+    fn lookup_symbol_index(
+        &self,
+        dynsym: &Elf64ShdrFull<'_>,
+        dynstr: &Elf64ShdrFull<'_>,
+        fn_name: &str,
+    ) -> Result<Option<usize>, PccElfError> {
+        let h = gnu_hash(fn_name.as_bytes());
+        let bloom_idx =
+            usize::try_from((u64::from(h) / 64) % u64::from(self.bloom_size)).map_err(|_| {
+                PccElfError::new(
+                    "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                    "DT_GNU_HASH bloom word index overflows usize",
+                )
+            })?;
+        let bloom_off = 16usize
+            .checked_add(bloom_idx.checked_mul(8).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                    "DT_GNU_HASH bloom byte offset overflow",
+                )
+            })?)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                    "DT_GNU_HASH bloom byte offset overflow",
+                )
+            })?;
+        let bloom_word = read_u64_le(self.table, bloom_off).ok_or_else(|| {
+            PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_GNU_HASH bloom word")
+        })?;
+        let bit1 = u64::from(h) % 64;
+        let bit2 = (u64::from(h) >> self.bloom_shift) % 64;
+        let bloom_mask = (1u64 << bit1) | (1u64 << bit2);
+        if (bloom_word & bloom_mask) != bloom_mask {
+            return Ok(None);
+        }
+
+        let bucket_idx = usize::try_from(h % self.nbuckets).map_err(|_| {
+            PccElfError::new(
+                "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                "DT_GNU_HASH bucket index overflows usize",
+            )
+        })?;
+        let b_off = self
+            .buckets_rel
+            .checked_add(bucket_idx.checked_mul(4).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                    "DT_GNU_HASH bucket byte offset overflow",
+                )
+            })?)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                    "DT_GNU_HASH bucket byte offset overflow",
+                )
+            })?;
+        let mut sym_idx = read_u32_le(self.table, b_off).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_ELF_BAD_DYNSYM_HASH",
+                "truncated DT_GNU_HASH bucket entry",
+            )
+        })?;
+        if sym_idx == 0 || sym_idx < self.symoffset {
+            return Ok(None);
+        }
+
+        let target_hash_top = h & !1u32;
+        loop {
+            let sym_idx_u64 = u64::from(sym_idx);
+            if sym_idx_u64 >= self.dynsym_count {
+                return Ok(None);
+            }
+            let chain_idx = usize::try_from(sym_idx - self.symoffset).map_err(|_| {
+                PccElfError::new(
+                    "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                    "DT_GNU_HASH chain index overflows usize",
+                )
+            })?;
+            let c_off = self
+                .chains_rel
+                .checked_add(chain_idx.checked_mul(4).ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                        "DT_GNU_HASH chain byte offset overflow",
+                    )
+                })?)
+                .ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                        "DT_GNU_HASH chain byte offset overflow",
+                    )
+                })?;
+            let chain_val = read_u32_le(self.table, c_off).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_BAD_DYNSYM_HASH",
+                    "truncated DT_GNU_HASH chain entry",
+                )
+            })?;
+            if (chain_val & !1u32) == target_hash_top {
+                let cur = usize::try_from(sym_idx).map_err(|_| {
+                    PccElfError::new("E_PCC_SYMTAB_INVALID", "DT_GNU_HASH sym_idx overflows usize")
+                })?;
+                let sym_base = cur.checked_mul(ELF64_SYM_SIZE).ok_or_else(|| {
+                    PccElfError::new("E_PCC_SYMTAB_INVALID", "DT_GNU_HASH symbol offset overflow")
+                })?;
+                let st_name = read_u32_le(dynsym.data, sym_base).ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_SYMTAB_INVALID",
+                        "truncated Elf64_Sym.st_name during DT_GNU_HASH lookup",
+                    )
+                })? as usize;
+                let st_shndx_raw = read_u16_le(dynsym.data, sym_base + 6).ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_SYMTAB_INVALID",
+                        "truncated Elf64_Sym.st_shndx during DT_GNU_HASH lookup",
+                    )
+                })?;
+                if st_shndx_raw != SHN_UNDEF && read_cstr(dynstr.data, st_name) == Some(fn_name) {
+                    return Ok(Some(cur));
+                }
+            }
+            if (chain_val & 1u32) != 0 {
+                break;
+            }
+            let Some(next_sym) = sym_idx.checked_add(1) else {
+                break;
+            };
+            sym_idx = next_sym;
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ValidatedDynsymHashTables<'a> {
+    sysv: Option<ValidatedSysvHash<'a>>,
+    gnu: Option<ValidatedGnuHash<'a>>,
+}
+
+impl<'a> ValidatedDynsymHashTables<'a> {
+    fn verify_lookup_agreement(
+        &self,
+        dynsym: &Elf64ShdrFull<'_>,
+        dynstr: &Elf64ShdrFull<'_>,
+        fn_name: &str,
+        expected_sym_idx: usize,
+    ) -> Result<(), PccElfError> {
+        if let Some(sysv) = self.sysv {
+            let resolved = sysv.lookup_symbol_index(dynsym, dynstr, fn_name)?;
+            if resolved != Some(expected_sym_idx) {
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                    format!(
+                        "SysV DT_HASH loader-equivalent lookup for `{fn_name}` resolved to {resolved:?} (expected exact .dynsym index {expected_sym_idx})"
+                    ),
+                ));
+            }
+        }
+        if let Some(gnu) = self.gnu {
+            let resolved = gnu.lookup_symbol_index(dynsym, dynstr, fn_name)?;
+            if resolved != Some(expected_sym_idx) {
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                    format!(
+                        "DT_GNU_HASH loader-equivalent lookup for `{fn_name}` resolved to {resolved:?} (expected exact .dynsym index {expected_sym_idx})"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_dt_hash_extent<'a>(
+    elf_bytes: &'a [u8],
     phdrs: &[Elf64Phdr],
     dt_hash_vaddr: u64,
     dt_symtab_vaddr: u64,
     dynsym_count: u64,
-) -> Result<(), PccElfError> {
+) -> Result<ValidatedSysvHash<'a>, PccElfError> {
     let hdr = vaddr_range_to_file_slice(elf_bytes, phdrs, dt_hash_vaddr, 8).ok_or_else(|| {
         PccElfError::new(
             "E_PCC_ELF_BAD_DYNSYM_HASH",
@@ -1493,6 +1803,51 @@ fn validate_dt_hash_extent(
         }
     }
 
+    // Walk every non-zero bucket chain with a shared `visited` bitmap (`nchain` entries) to
+    // reject any cycle or revisited node in O(nbucket + nchain) time (`E_PCC_ELF_SYSV_HASH_CYCLE`).
+    let mut visited = vec![false; nchain_usize];
+    for b in 0..nbucket_usize {
+        let b_off = 8usize
+            .checked_add(b.checked_mul(4).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_BAD_DYNSYM_HASH",
+                    "DT_HASH bucket offset overflow",
+                )
+            })?)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_BAD_DYNSYM_HASH",
+                    "DT_HASH bucket offset overflow",
+                )
+            })?;
+        let mut cur = read_u32_le(table, b_off).ok_or_else(|| {
+            PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_HASH bucket entry")
+        })? as usize;
+        let mut steps = 0usize;
+        while cur != 0 {
+            if visited[cur] || steps >= nchain_usize {
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_SYSV_HASH_CYCLE",
+                    format!(
+                        "DT_HASH bucket[{b}] chain contains cycle or revisited symbol index {cur}"
+                    ),
+                ));
+            }
+            visited[cur] = true;
+            steps += 1;
+            let c_off = chains_base
+                .checked_add(cur.checked_mul(4).ok_or_else(|| {
+                    PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH chain offset overflow")
+                })?)
+                .ok_or_else(|| {
+                    PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH chain offset overflow")
+                })?;
+            cur = read_u32_le(table, c_off).ok_or_else(|| {
+                PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_HASH chain entry")
+            })? as usize;
+        }
+    }
+
     let nchain_u64 = u64::from(nchain);
     if nchain_u64 != dynsym_count {
         return Err(PccElfError::new(
@@ -1518,16 +1873,23 @@ fn validate_dt_hash_extent(
             ),
         ));
     }
-    Ok(())
+    Ok(ValidatedSysvHash {
+        vaddr: dt_hash_vaddr,
+        byte_len: table_bytes,
+        nbucket,
+        nchain,
+        chains_base,
+        table,
+    })
 }
 
-fn validate_dt_gnu_hash_extent(
-    elf_bytes: &[u8],
+fn validate_dt_gnu_hash_extent<'a>(
+    elf_bytes: &'a [u8],
     phdrs: &[Elf64Phdr],
     dt_gnu_hash_vaddr: u64,
     dt_symtab_vaddr: u64,
     dynsym_count: u64,
-) -> Result<(), PccElfError> {
+) -> Result<ValidatedGnuHash<'a>, PccElfError> {
     let hdr =
         vaddr_range_to_file_slice(elf_bytes, phdrs, dt_gnu_hash_vaddr, 16).ok_or_else(|| {
             PccElfError::new(
@@ -1552,7 +1914,7 @@ fn validate_dt_gnu_hash_extent(
             "truncated DT_GNU_HASH.bloom_size",
         )
     })?;
-    let _bloom_shift = read_u32_le(hdr, 12).ok_or_else(|| {
+    let bloom_shift = read_u32_le(hdr, 12).ok_or_else(|| {
         PccElfError::new(
             "E_PCC_ELF_BAD_DYNSYM_HASH",
             "truncated DT_GNU_HASH.bloom_shift",
@@ -1562,6 +1924,12 @@ fn validate_dt_gnu_hash_extent(
         return Err(PccElfError::new(
             "E_PCC_ELF_BAD_DYNSYM_HASH",
             "DT_GNU_HASH header has invalid bloom_size == 0",
+        ));
+    }
+    if bloom_shift >= 64 {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_DYNSYM_HASH",
+            format!("DT_GNU_HASH header has invalid bloom_shift {bloom_shift} (must be < 64)"),
         ));
     }
     if nbuckets == 0 {
@@ -1793,16 +2161,27 @@ fn validate_dt_gnu_hash_extent(
         }
     }
 
-    Ok(())
+    Ok(ValidatedGnuHash {
+        vaddr: dt_gnu_hash_vaddr,
+        byte_len: full_table_bytes,
+        nbuckets,
+        symoffset,
+        bloom_size,
+        bloom_shift,
+        buckets_rel: buckets_rel_usize,
+        chains_rel: chains_rel_usize,
+        dynsym_count,
+        table: full_table,
+    })
 }
 
-fn validate_dynsym_hash_tables(
-    elf_bytes: &[u8],
+fn validate_dynsym_hash_tables<'a>(
+    elf_bytes: &'a [u8],
     phdrs: &[Elf64Phdr],
     dyn_info: &DynamicInfo,
     dt_symtab_vaddr: u64,
     dynsym_count: u64,
-) -> Result<(), PccElfError> {
+) -> Result<ValidatedDynsymHashTables<'a>, PccElfError> {
     if dyn_info.dt_hash.is_none() && dyn_info.dt_gnu_hash.is_none() {
         return Err(PccElfError::new(
             "E_PCC_ELF_MISSING_DYNSYM_HASH",
@@ -1811,25 +2190,29 @@ fn validate_dynsym_hash_tables(
             ),
         ));
     }
-    if let Some(dt_hash_vaddr) = dyn_info.dt_hash {
-        validate_dt_hash_extent(
+    let sysv = if let Some(dt_hash_vaddr) = dyn_info.dt_hash {
+        Some(validate_dt_hash_extent(
             elf_bytes,
             phdrs,
             dt_hash_vaddr,
             dt_symtab_vaddr,
             dynsym_count,
-        )?;
-    }
-    if let Some(dt_gnu_hash_vaddr) = dyn_info.dt_gnu_hash {
-        validate_dt_gnu_hash_extent(
+        )?)
+    } else {
+        None
+    };
+    let gnu = if let Some(dt_gnu_hash_vaddr) = dyn_info.dt_gnu_hash {
+        Some(validate_dt_gnu_hash_extent(
             elf_bytes,
             phdrs,
             dt_gnu_hash_vaddr,
             dt_symtab_vaddr,
             dynsym_count,
-        )?;
-    }
-    Ok(())
+        )?)
+    } else {
+        None
+    };
+    Ok(ValidatedDynsymHashTables { sysv, gnu })
 }
 
 /// Maps every allowlisted x86_64 relocation type to its exact System V ABI write width in bytes.
@@ -1976,21 +2359,161 @@ fn validate_reloc_referenced_symbol(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VaddrInterval {
+    start: u64,
+    end: u64,
+}
+
+impl VaddrInterval {
+    fn new(start: u64, end: u64) -> Option<Self> {
+        if start < end {
+            Some(Self { start, end })
+        } else {
+            None
+        }
+    }
+
+    fn from_len(start: u64, len: u64, label: &str) -> Result<Option<Self>, PccElfError> {
+        if len == 0 {
+            return Ok(None);
+        }
+        let end = start.checked_add(len).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_LOADER_VIEW_MISMATCH",
+                format!("{label} virtual address range overflow (start=0x{start:x}, len={len})"),
+            )
+        })?;
+        Ok(Some(Self { start, end }))
+    }
+
+    fn contains(self, inner: Self) -> bool {
+        inner.start >= self.start && inner.end <= self.end
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && self.end > other.start
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoaderMetadataRange {
+    label: &'static str,
+    span: VaddrInterval,
+}
+
+#[derive(Clone, Debug)]
+struct DynamicRelocDestPolicy {
+    writable_nonexec_loads: Vec<VaddrInterval>,
+    loader_metadata: Vec<LoaderMetadataRange>,
+}
+
+impl DynamicRelocDestPolicy {
+    fn check_write_interval(
+        &self,
+        write_span: VaddrInterval,
+        r_type: u32,
+        reloc_table_label: &str,
+    ) -> Result<(), PccElfError> {
+        if !self
+            .writable_nonexec_loads
+            .iter()
+            .any(|seg| seg.contains(write_span))
+        {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_RELOC_NONWRITABLE_DEST",
+                format!(
+                    "relocation in `{reloc_table_label}` write interval [0x{:x}, 0x{:x}) (r_type={r_type}) is not wholly contained in a writable non-executable PT_LOAD segment (PF_W && !PF_X)",
+                    write_span.start, write_span.end
+                ),
+            ));
+        }
+        for meta in &self.loader_metadata {
+            if meta.span.overlaps(write_span) {
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_RELOC_OVERWRITES_LOADER_METADATA",
+                    format!(
+                        "relocation in `{reloc_table_label}` write interval [0x{:x}, 0x{:x}) (r_type={r_type}) overlaps loader-consumed metadata `{}` [0x{:x}, 0x{:x})",
+                        write_span.start,
+                        write_span.end,
+                        meta.label,
+                        meta.span.start,
+                        meta.span.end
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn push_file_range_mapped_vaddrs(
+    phdrs: &[Elf64Phdr],
+    file_start: u64,
+    file_end: u64,
+    label: &'static str,
+    out: &mut Vec<LoaderMetadataRange>,
+) -> Result<(), PccElfError> {
+    if file_start >= file_end {
+        return Ok(());
+    }
+    for ph in phdrs {
+        if ph.p_type != PT_LOAD || ph.p_filesz == 0 {
+            continue;
+        }
+        let seg_file_end = ph.p_offset.checked_add(ph.p_filesz).ok_or_else(|| {
+            PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_LOAD p_offset+p_filesz overflow")
+        })?;
+        let ov_start = file_start.max(ph.p_offset);
+        let ov_end = file_end.min(seg_file_end);
+        if ov_start < ov_end {
+            let v_start = ph
+                .p_vaddr
+                .checked_add(ov_start - ph.p_offset)
+                .ok_or_else(|| {
+                    PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "mapped header vaddr overflow")
+                })?;
+            let v_end = ph
+                .p_vaddr
+                .checked_add(ov_end - ph.p_offset)
+                .ok_or_else(|| {
+                    PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "mapped header vaddr overflow")
+                })?;
+            if let Some(span) = VaddrInterval::new(v_start, v_end) {
+                out.push(LoaderMetadataRange { label, span });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RelativePrefixCheck {
     count: u64,
     error_code: &'static str,
     tag_name: &'static str,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RelocTableScanCtx<'a> {
+    symtab: Option<&'a Elf64ShdrFull<'a>>,
+    fn_overlap: Option<(u64, u64)>,
+    dest_policy: Option<&'a DynamicRelocDestPolicy>,
+    relative_prefix: Option<RelativePrefixCheck>,
+}
+
 fn scan_reloc_table(
     table_bytes: &[u8],
     entsize: usize,
     expected_entsize: usize,
-    symtab: Option<&Elf64ShdrFull<'_>>,
-    fn_overlap: Option<(u64, u64)>,
-    relative_prefix: Option<RelativePrefixCheck>,
+    ctx: RelocTableScanCtx<'_>,
     label: &str,
 ) -> Result<(), PccElfError> {
+    let RelocTableScanCtx {
+        symtab,
+        fn_overlap,
+        dest_policy,
+        relative_prefix,
+    } = ctx;
     if entsize != expected_entsize || !table_bytes.len().is_multiple_of(expected_entsize) {
         return Err(PccElfError::new(
             "E_PCC_ELF_BAD_RELOC_STRIDE",
@@ -2081,6 +2604,11 @@ fn scan_reloc_table(
                         "relocation in `{label}` write interval [0x{r_offset:x}, 0x{r_end:x}) (r_type={r_type}, width={write_width}) overlaps certified function range [0x{fn_start:x}, 0x{fn_end:x})"
                     ),
                 ));
+            }
+        }
+        if let Some(policy) = dest_policy {
+            if let Some(write_span) = VaddrInterval::new(r_offset, r_end) {
+                policy.check_write_interval(write_span, r_type, label)?;
             }
         }
     }
@@ -2597,7 +3125,8 @@ fn extract_loader_view_symbol_text(
         ));
     }
 
-    validate_dynsym_hash_tables(elf_bytes, &elf.phdrs, &dyn_info, dt_symtab, dynsym_count)?;
+    let validated_hashes =
+        validate_dynsym_hash_tables(elf_bytes, &elf.phdrs, &dyn_info, dt_symtab, dynsym_count)?;
 
     let dyn_sym = find_symbol_in_table(elf, dynsym, fn_name, ".dynsym")?.ok_or_else(|| {
         PccElfError::new(
@@ -2605,6 +3134,8 @@ fn extract_loader_view_symbol_text(
             format!("defined symbol `{fn_name}` not found in `.dynsym`"),
         )
     })?;
+
+    validated_hashes.verify_lookup_agreement(dynsym, dynstr, fn_name, dyn_sym.sym_idx)?;
 
     if dyn_sym.st_size == 0 {
         return Err(PccElfError::new(
@@ -2851,9 +3382,143 @@ fn extract_loader_view_symbol_text(
     }
 
     // 8. Scan ALL relocation sections (`SHT_RELA`, `SHT_REL`) and `PT_DYNAMIC` relocation tables.
-    //    Check exact ABI write-interval overlap `[r_offset, r_offset + width)` against
-    //    `[fn_start, fn_end)` independently of `.text` section boundaries.
+    //    Check exact ABI write-interval overlap `[r_offset, r_offset + width)` against:
+    //      (a) `[fn_start, fn_end)` (`E_PCC_RELOC_IN_FUNC`),
+    //      (b) containment inside a writable non-executable `PT_LOAD` (`PF_W && !PF_X`)
+    //          (`E_PCC_ELF_RELOC_NONWRITABLE_DEST`), and
+    //      (c) strict disjointness from ALL loader-consumed metadata ranges
+    //          (`E_PCC_ELF_RELOC_OVERWRITES_LOADER_METADATA`).
     let fn_overlap = Some((fn_start, fn_end));
+
+    let mut writable_nonexec_loads: Vec<VaddrInterval> = Vec::new();
+    for ph in &elf.phdrs {
+        if ph.p_type == PT_LOAD && (ph.p_flags & PF_W) != 0 && (ph.p_flags & PF_X) == 0 {
+            if let Some(span) = VaddrInterval::from_len(ph.p_vaddr, ph.p_memsz, "PT_LOAD")? {
+                writable_nonexec_loads.push(span);
+            }
+        }
+    }
+
+    let mut loader_metadata: Vec<LoaderMetadataRange> = Vec::new();
+    if let Some(span) = VaddrInterval::from_len(dyn_ph.p_vaddr, dyn_ph.p_memsz, "PT_DYNAMIC")? {
+        loader_metadata.push(LoaderMetadataRange {
+            label: "PT_DYNAMIC",
+            span,
+        });
+    }
+    if let (Some(addr), Some(sz)) = (dyn_info.dt_rela, dyn_info.dt_relasz) {
+        if let Some(span) = VaddrInterval::from_len(addr, sz, "DT_RELA")? {
+            loader_metadata.push(LoaderMetadataRange {
+                label: "DT_RELA",
+                span,
+            });
+        }
+    }
+    if let (Some(addr), Some(sz)) = (dyn_info.dt_rel, dyn_info.dt_relsz) {
+        if let Some(span) = VaddrInterval::from_len(addr, sz, "DT_REL")? {
+            loader_metadata.push(LoaderMetadataRange {
+                label: "DT_REL",
+                span,
+            });
+        }
+    }
+    if let (Some(addr), Some(sz)) = (dyn_info.dt_jmprel, dyn_info.dt_pltrelsz) {
+        if let Some(span) = VaddrInterval::from_len(addr, sz, "DT_JMPREL")? {
+            loader_metadata.push(LoaderMetadataRange {
+                label: "DT_JMPREL",
+                span,
+            });
+        }
+    }
+    let dynsym_meta_len = dynsym_count
+        .checked_mul(ELF64_SYM_SIZE as u64)
+        .ok_or_else(|| {
+            PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "DT_SYMTAB byte length overflow")
+        })?;
+    if let Some(span) = VaddrInterval::from_len(dt_symtab, dynsym_meta_len, "DT_SYMTAB")? {
+        loader_metadata.push(LoaderMetadataRange {
+            label: "DT_SYMTAB",
+            span,
+        });
+    }
+    let strtab_meta_len = dynstr.sh_size.max(dyn_info.dt_strsz.unwrap_or(0));
+    if let Some(span) = VaddrInterval::from_len(dt_strtab, strtab_meta_len, "DT_STRTAB")? {
+        loader_metadata.push(LoaderMetadataRange {
+            label: "DT_STRTAB",
+            span,
+        });
+    }
+    if let Some(sysv) = validated_hashes.sysv {
+        if let Some(span) = VaddrInterval::from_len(sysv.vaddr, sysv.byte_len, "DT_HASH")? {
+            loader_metadata.push(LoaderMetadataRange {
+                label: "DT_HASH",
+                span,
+            });
+        }
+    }
+    if let Some(gnu) = validated_hashes.gnu {
+        if let Some(span) = VaddrInterval::from_len(gnu.vaddr, gnu.byte_len, "DT_GNU_HASH")? {
+            loader_metadata.push(LoaderMetadataRange {
+                label: "DT_GNU_HASH",
+                span,
+            });
+        }
+    }
+    push_file_range_mapped_vaddrs(
+        &elf.phdrs,
+        0,
+        ELF64_EHDR_SIZE as u64,
+        "Elf64_Ehdr",
+        &mut loader_metadata,
+    )?;
+    if elf.phdr_table_bytes > 0 {
+        let phdr_file_end = elf
+            .e_phoff
+            .checked_add(elf.phdr_table_bytes)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_LOADER_VIEW_MISMATCH",
+                    "program header table file end overflow",
+                )
+            })?;
+        push_file_range_mapped_vaddrs(
+            &elf.phdrs,
+            elf.e_phoff,
+            phdr_file_end,
+            "Elf64_Phdr",
+            &mut loader_metadata,
+        )?;
+    }
+    for ph in &elf.phdrs {
+        if ph.p_type == PT_PHDR && ph.p_memsz > 0 {
+            if let Some(span) = VaddrInterval::from_len(ph.p_vaddr, ph.p_memsz, "PT_PHDR")? {
+                loader_metadata.push(LoaderMetadataRange {
+                    label: "PT_PHDR",
+                    span,
+                });
+            }
+        }
+    }
+    for rsec in &elf.sections {
+        if matches!(rsec.sh_type, SHT_RELA | SHT_REL)
+            && (rsec.sh_flags & SHF_ALLOC) != 0
+            && rsec.sh_size > 0
+        {
+            let label = if rsec.sh_type == SHT_RELA {
+                "SHT_RELA"
+            } else {
+                "SHT_REL"
+            };
+            if let Some(span) = VaddrInterval::from_len(rsec.sh_addr, rsec.sh_size, label)? {
+                loader_metadata.push(LoaderMetadataRange { label, span });
+            }
+        }
+    }
+
+    let reloc_dest_policy = DynamicRelocDestPolicy {
+        writable_nonexec_loads,
+        loader_metadata,
+    };
 
     for rsec in &elf.sections {
         match rsec.sh_type {
@@ -2867,9 +3532,12 @@ fn extract_loader_view_symbol_text(
                     rsec.data,
                     ent,
                     ELF64_RELA_SIZE,
-                    linked_symtab,
-                    fn_overlap,
-                    None,
+                    RelocTableScanCtx {
+                        symtab: linked_symtab,
+                        fn_overlap,
+                        dest_policy: Some(&reloc_dest_policy),
+                        relative_prefix: None,
+                    },
                     rsec.name,
                 )?;
             }
@@ -2883,9 +3551,12 @@ fn extract_loader_view_symbol_text(
                     rsec.data,
                     ent,
                     ELF64_REL_SIZE,
-                    linked_symtab,
-                    fn_overlap,
-                    None,
+                    RelocTableScanCtx {
+                        symtab: linked_symtab,
+                        fn_overlap,
+                        dest_policy: Some(&reloc_dest_policy),
+                        relative_prefix: None,
+                    },
                     rsec.name,
                 )?;
             }
@@ -2925,9 +3596,12 @@ fn extract_loader_view_symbol_text(
                 slice,
                 ent,
                 ELF64_RELA_SIZE,
-                Some(dynsym),
-                fn_overlap,
-                relative_prefix,
+                RelocTableScanCtx {
+                    symtab: Some(dynsym),
+                    fn_overlap,
+                    dest_policy: Some(&reloc_dest_policy),
+                    relative_prefix,
+                },
                 "DT_RELA",
             )?;
         }
@@ -2962,9 +3636,12 @@ fn extract_loader_view_symbol_text(
                 slice,
                 ent,
                 ELF64_REL_SIZE,
-                Some(dynsym),
-                fn_overlap,
-                relative_prefix,
+                RelocTableScanCtx {
+                    symtab: Some(dynsym),
+                    fn_overlap,
+                    dest_policy: Some(&reloc_dest_policy),
+                    relative_prefix,
+                },
                 "DT_REL",
             )?;
         }
@@ -2991,7 +3668,18 @@ fn extract_loader_view_symbol_text(
                     )
                 },
             )?;
-            scan_reloc_table(slice, ent, ent, Some(dynsym), fn_overlap, None, "DT_JMPREL")?;
+            scan_reloc_table(
+                slice,
+                ent,
+                ent,
+                RelocTableScanCtx {
+                    symtab: Some(dynsym),
+                    fn_overlap,
+                    dest_policy: Some(&reloc_dest_policy),
+                    relative_prefix: None,
+                },
+                "DT_JMPREL",
+            )?;
         }
     }
 
@@ -3119,9 +3807,12 @@ fn extract_relocatable_symbol_text(
                     rsec.data,
                     ent,
                     ELF64_RELA_SIZE,
-                    linked_symtab,
-                    fn_overlap,
-                    None,
+                    RelocTableScanCtx {
+                        symtab: linked_symtab,
+                        fn_overlap,
+                        dest_policy: None,
+                        relative_prefix: None,
+                    },
                     rsec.name,
                 )?;
             }
@@ -3135,9 +3826,12 @@ fn extract_relocatable_symbol_text(
                     rsec.data,
                     ent,
                     ELF64_REL_SIZE,
-                    linked_symtab,
-                    fn_overlap,
-                    None,
+                    RelocTableScanCtx {
+                        symtab: linked_symtab,
+                        fn_overlap,
+                        dest_policy: None,
+                        relative_prefix: None,
+                    },
                     rsec.name,
                 )?;
             }
@@ -6885,6 +7579,11 @@ mod tests {
         }
     }
 
+    /// Dedicated writable non-executable `.got`/`.data` scratch slot inside the RW `PT_LOAD`
+    /// segment `[0x2000, 0x2600)` of `build_synthetic_elf64_dyn`, strictly disjoint from
+    /// `PT_DYNAMIC`, `.rela.dyn`, `DT_JMPREL`, and `DT_REL`.
+    const SYNTHETIC_GOT_VADDR: u64 = 0x2400;
+
     fn build_synthetic_elf64_dyn(
         fn_name: &str,
         text_bytes: &[u8],
@@ -7079,6 +7778,7 @@ mod tests {
             dynstr_off as u64
         };
         dyn_entries.push((DT_STRTAB, strtab_dt));
+        dyn_entries.push((DT_STRSZ, dynstr.len() as u64));
         if let Some(hash_off) = dt_hash_off {
             dyn_entries.push((DT_HASH, hash_off as u64));
         }
@@ -7185,6 +7885,12 @@ mod tests {
                 elf.extend_from_slice(&sec_bytes);
                 (*prepend, sec_off, sec_bytes.len())
             });
+        // Reserve a dedicated writable non-exec `.got`/`.data` scratch region at
+        // `[SYNTHETIC_GOT_VADDR, 0x2600)` inside the RW `PT_LOAD` segment, strictly disjoint
+        // from `PT_DYNAMIC`, `.rela.dyn`, `DT_JMPREL`, and `DT_REL`.
+        if elf.len() < 0x2600 {
+            elf.resize(0x2600, 0);
+        }
         let rw_filesz = (elf.len() - dynamic_off) as u64;
 
         let fini_off = align_up(elf.len(), 8).unwrap();
@@ -8699,8 +9405,9 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
     fn r17_p1_5_rejects_irelative_and_unsupported_relocs_outside_certified_fn() {
         let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
         // Certified function sits at [0x1000, 0x1005); place relocation targets completely outside
-        // (at 0x2100 in RW data) so overlap checks would NOT catch them!
-        let outside_vaddr: u64 = 0x2100;
+        // (at SYNTHETIC_GOT_VADDR in RW data, disjoint from loader metadata) so overlap checks
+        // would NOT catch them!
+        let outside_vaddr: u64 = SYNTHETIC_GOT_VADDR;
         let irelative_info: u64 = (5u64 << 32) | u64::from(R_X86_64_IRELATIVE);
 
         // (a1) R_X86_64_IRELATIVE in SHT_RELA (`.rela.dyn`) pointing outside fn -> REJECT!
@@ -8826,7 +9533,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
     #[test]
     fn r18_p1_3_rejects_non_target_ifunc_bad_reloc_stride_and_oob_reloc_sym() {
         let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
-        let outside_vaddr: u64 = 0x2100;
+        let outside_vaddr: u64 = SYNTHETIC_GOT_VADDR;
         let ifunc_info: u8 = (1u8 << 4) | STT_GNU_IFUNC; // STB_GLOBAL | STT_GNU_IFUNC
 
         // (a) Non-target `STT_GNU_IFUNC` symbol (index 2 in `.dynsym`) referenced by
@@ -8879,9 +9586,12 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 &rela_entry,
                 ELF64_RELA_SIZE,
                 ELF64_RELA_SIZE,
-                Some(dynsym_sec),
-                None,
-                None,
+                RelocTableScanCtx {
+                    symtab: Some(dynsym_sec),
+                    fn_overlap: None,
+                    dest_policy: None,
+                    relative_prefix: None,
+                },
                 ".rela.dyn",
             )
             .unwrap_err();
@@ -9025,7 +9735,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
         let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
         // Certified function sits at [0x1000, 0x1005) and `text_section_start == 0x1000`.
         let fn_start: u64 = 0x1000;
-        let outside_vaddr: u64 = 0x2100;
+        let outside_vaddr: u64 = SYNTHETIC_GOT_VADDR;
 
         // (a1) Relocation starting BEFORE `text_section_start` (`fn_start - 4 = 0x0ffc`) with an
         //      8-byte `R_X86_64_RELATIVE` writes [0x0ffc, 0x1004), spilling 4 bytes into
@@ -9103,8 +9813,11 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             "E_PCC_RELOC_IN_FUNC"
         );
 
-        // (a3) 4-byte `R_X86_64_PC32` at `fn_start - 4` writes [0x0ffc, 0x1000) -> strictly disjoint!
-        let disjoint_4b_elf = build_synthetic_elf64_dyn(
+        // (a3) 4-byte `R_X86_64_PC32` at `fn_start - 4` writes [0x0ffc, 0x1000) -> strictly disjoint
+        //      from `[fn_start, fn_end)` (does NOT trigger `E_PCC_RELOC_IN_FUNC`), and is now
+        //      rejected by R28 P1 #3 as a non-writable destination (`E_PCC_ELF_RELOC_NONWRITABLE_DEST`);
+        //      a 4-byte `R_X86_64_PC32` targeting writable `.got`/`.data` (`outside_vaddr`) succeeds.
+        let disjoint_unmapped_4b_elf = build_synthetic_elf64_dyn(
             "sum_ab",
             &code,
             &SyntheticDynOpts {
@@ -9118,11 +9831,33 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
         );
         assert_eq!(
             extract_elf_dynamic_symbol_text_loader_view_only(
-                &disjoint_4b_elf,
+                &disjoint_unmapped_4b_elf,
                 "sum_ab",
                 MAX_PCC_TEXT_BYTES
             )
-            .expect("disjoint 4-byte reloc [fn_start-4, fn_start) must be accepted")
+            .expect_err("4-byte reloc at unmapped [fn_start-4, fn_start) must fail as non-writable")
+            .code,
+            "E_PCC_ELF_RELOC_NONWRITABLE_DEST"
+        );
+        let disjoint_writable_4b_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(
+                    outside_vaddr,
+                    (1u64 << 32) | u64::from(R_X86_64_PC32),
+                )],
+                publish_dt_rela: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &disjoint_writable_4b_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect("disjoint 4-byte reloc in writable .got/.data must be accepted")
             .bytes,
             code
         );
@@ -9621,7 +10356,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
     #[test]
     fn r22_p1_2_validates_dt_relacount_and_dt_relcount_prefix_bounds_and_types() {
         let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
-        let outside_vaddr = 0x2000u64;
+        let outside_vaddr = SYNTHETIC_GOT_VADDR;
         let rel_r_info = u64::from(R_X86_64_RELATIVE);
         let glob_dat_r_info = (1u64 << 32) | u64::from(R_X86_64_GLOB_DAT);
 
@@ -10318,6 +11053,21 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             code
         );
 
+        let h_sum = gnu_hash(b"sum_ab");
+        let h_helper = gnu_hash(b"helper_fn");
+        let bloom_shift: u32 = 6;
+        let bloom_bits = |h: u32| (1u64 << (u64::from(h) % 64)) | (1u64 << ((u64::from(h) >> bloom_shift) % 64));
+        let gnu_bloom_multi = bloom_bits(h_sum) | bloom_bits(h_helper);
+        let (gnu_buckets_multi, gnu_chains_multi) = if (h_sum % 2) == (h_helper % 2) {
+            let mut b = [0u32; 2];
+            b[(h_sum % 2) as usize] = 1;
+            (b, [h_sum & !1u32, (h_helper & !1u32) | 1u32])
+        } else {
+            let mut b = [0u32; 2];
+            b[(h_sum % 2) as usize] = 1;
+            b[(h_helper % 2) as usize] = 2;
+            (b, [(h_sum & !1u32) | 1u32, (h_helper & !1u32) | 1u32])
+        };
         let valid_gnu_only_elf = build_synthetic_elf64_dyn(
             "sum_ab",
             &code,
@@ -10334,10 +11084,10 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                     2,
                     1,
                     1,
-                    6,
-                    &[0xffff_ffff_ffff_ffff],
-                    &[1, 0],
-                    &[0x1111_1110, 0x2222_2221], // sym 1 -> sym 2 (stop bit = 1)
+                    bloom_shift,
+                    &[gnu_bloom_multi],
+                    &gnu_buckets_multi,
+                    &gnu_chains_multi,
                 )),
                 ..Default::default()
             },
@@ -10361,10 +11111,10 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                     1,
                     1,
                     1,
-                    6,
-                    &[0xffff_ffff_ffff_ffff],
+                    bloom_shift,
+                    &[bloom_bits(h_sum)],
                     &[1],
-                    &[0xabcd_ef01], // stop bit set at sym 1
+                    &[(h_sum & !1u32) | 1u32], // exact gnu_hash("sum_ab") + stop bit at sym 1
                 )),
                 ..Default::default()
             },
@@ -10386,10 +11136,10 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                     1,
                     1,
                     1,
-                    6,
-                    &[0xffff_ffff_ffff_ffff],
+                    bloom_shift,
+                    &[bloom_bits(h_sum)],
                     &[1],
-                    &[0xabcd_ef00, 0xabcd_ef01], // missing stop bit on sym 1
+                    &[h_sum & !1u32, (h_sum & !1u32) | 1u32], // missing stop bit on sym 1
                 )),
                 ..Default::default()
             },
@@ -10400,5 +11150,498 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 .code,
             "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH"
         );
+    }
+
+    #[test]
+    fn r29_p1_2_loader_equivalent_hash_lookup_and_sysv_cycle_rejection() {
+        // Known glibc reference vectors for SysV `elf_hash` and GNU `gnu_hash`.
+        assert_eq!(elf_hash(b""), 0);
+        assert_eq!(elf_hash(b"printf"), 0x0779_05a6);
+        assert_eq!(gnu_hash(b""), 5381);
+        assert_eq!(gnu_hash(b"printf"), 0x156b_2bb8);
+
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+        let encode_sysv_hash = |nbucket: u32, nchain: u32, buckets: &[u32], chains: &[u32]| {
+            let mut buf = Vec::with_capacity(8 + (buckets.len() + chains.len()) * 4);
+            buf.extend_from_slice(&nbucket.to_le_bytes());
+            buf.extend_from_slice(&nchain.to_le_bytes());
+            for &b in buckets {
+                buf.extend_from_slice(&b.to_le_bytes());
+            }
+            for &c in chains {
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+            buf
+        };
+        let encode_gnu_hash =
+            |nbuckets: u32, symoffset: u32, bloom_size: u32, bloom_shift: u32, bloom: &[u64], buckets: &[u32], chains: &[u32]| {
+                let mut buf = Vec::with_capacity(
+                    16 + bloom.len() * 8 + (buckets.len() + chains.len()) * 4,
+                );
+                buf.extend_from_slice(&nbuckets.to_le_bytes());
+                buf.extend_from_slice(&symoffset.to_le_bytes());
+                buf.extend_from_slice(&bloom_size.to_le_bytes());
+                buf.extend_from_slice(&bloom_shift.to_le_bytes());
+                for &w in bloom {
+                    buf.extend_from_slice(&w.to_le_bytes());
+                }
+                for &b in buckets {
+                    buf.extend_from_slice(&b.to_le_bytes());
+                }
+                for &c in chains {
+                    buf.extend_from_slice(&c.to_le_bytes());
+                }
+                buf
+            };
+
+        let h_gnu = gnu_hash(b"sum_ab");
+        let bloom_shift: u32 = 6;
+        let bit1 = 1u64 << (u64::from(h_gnu) % 64);
+        let bit2 = 1u64 << ((u64::from(h_gnu) >> bloom_shift) % 64);
+        assert_ne!(bit1, bit2, "test symbol sum_ab should set two distinct bloom bits");
+        let full_bloom = bit1 | bit2;
+
+        // (a) GNU-only ELF with mismatched chain hash MUST fail closed (`E_PCC_ELF_HASH_LOOKUP_MISMATCH`).
+        let gnu_bad_chain_hash = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                omit_dt_hash: true,
+                dt_gnu_hash_raw_override: Some(encode_gnu_hash(
+                    1,
+                    1,
+                    1,
+                    bloom_shift,
+                    &[full_bloom],
+                    &[1],
+                    &[((h_gnu ^ 0x0010_0000) & !1u32) | 1u32],
+                )),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&gnu_bad_chain_hash, "sum_ab")
+                .expect_err("GNU-only ELF with mismatched chain hash must fail closed")
+                .code,
+            "E_PCC_ELF_HASH_LOOKUP_MISMATCH"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &gnu_bad_chain_hash,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("loader-view GNU-only ELF with mismatched chain hash must fail closed")
+            .code,
+            "E_PCC_ELF_HASH_LOOKUP_MISMATCH"
+        );
+
+        // (b) GNU-only ELF with missing bloom bit (either bit1 or bit2 cleared) MUST fail closed.
+        for (label, partial_bloom) in [("missing bit1", bit2), ("missing bit2", bit1), ("zero bloom", 0u64)] {
+            let gnu_missing_bloom = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    omit_dt_hash: true,
+                    dt_gnu_hash_raw_override: Some(encode_gnu_hash(
+                        1,
+                        1,
+                        1,
+                        bloom_shift,
+                        &[partial_bloom],
+                        &[1],
+                        &[(h_gnu & !1u32) | 1u32],
+                    )),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &gnu_missing_bloom,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .expect_err("GNU-only ELF with missing bloom bit must fail closed")
+                .code,
+                "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
+                "expected E_PCC_ELF_HASH_LOOKUP_MISMATCH for {label}"
+            );
+        }
+
+        // (c) SysV DT_HASH with a self-cycle (`chains[1] = 1`), 2-cycle (`1 -> 2 -> 1`), or
+        //     cross-bucket converging chains MUST fail closed with `E_PCC_ELF_SYSV_HASH_CYCLE`.
+        let sysv_self_cycle = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_hash_raw_override: Some(encode_sysv_hash(1, 2, &[1], &[0, 1])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&sysv_self_cycle, "sum_ab")
+                .expect_err("SysV DT_HASH self-cycle chains[1]=1 must fail closed")
+                .code,
+            "E_PCC_ELF_SYSV_HASH_CYCLE"
+        );
+        let sysv_two_cycle = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                extra_dynsym_entries: vec![(
+                    "helper_fn".to_string(),
+                    (1u8 << 4) | 2u8,
+                    3,
+                    0x1000,
+                    code.len() as u64,
+                )],
+                dt_hash_raw_override: Some(encode_sysv_hash(1, 3, &[1], &[0, 2, 1])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &sysv_two_cycle,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("SysV DT_HASH 2-node cycle 1->2->1 must fail closed")
+            .code,
+            "E_PCC_ELF_SYSV_HASH_CYCLE"
+        );
+        let sysv_converging_buckets = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_hash_raw_override: Some(encode_sysv_hash(2, 2, &[1, 1], &[0, 0])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&sysv_converging_buckets, "sum_ab")
+                .expect_err("SysV DT_HASH cross-bucket revisited node must fail closed")
+                .code,
+            "E_PCC_ELF_SYSV_HASH_CYCLE"
+        );
+
+        // (d) SysV DT_HASH with `nbucket = 2` placing `sum_ab` in the WRONG bucket MUST fail
+        //     closed with `E_PCC_ELF_HASH_LOOKUP_MISMATCH`, while the RIGHT bucket succeeds.
+        let right_bucket = (elf_hash(b"sum_ab") % 2) as usize;
+        let wrong_bucket = 1 - right_bucket;
+        let mut wrong_buckets = [0u32; 2];
+        wrong_buckets[wrong_bucket] = 1;
+        let sysv_wrong_bucket = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_hash_raw_override: Some(encode_sysv_hash(2, 2, &wrong_buckets, &[0, 0])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &sysv_wrong_bucket,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("SysV DT_HASH placing fn_name in wrong bucket must fail closed")
+            .code,
+            "E_PCC_ELF_HASH_LOOKUP_MISMATCH"
+        );
+
+        let mut right_buckets = [0u32; 2];
+        right_buckets[right_bucket] = 1;
+        let sysv_right_bucket = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_hash_raw_override: Some(encode_sysv_hash(2, 2, &right_buckets, &[0, 0])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &sysv_right_bucket,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect("SysV DT_HASH placing fn_name in exact elf_hash%2 bucket must succeed")
+            .bytes,
+            code
+        );
+
+        // (e) When BOTH DT_HASH and DT_GNU_HASH are present, mismatching EITHER fails closed!
+        let both_bad_gnu = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_gnu_hash_raw_override: Some(encode_gnu_hash(
+                    1,
+                    1,
+                    1,
+                    bloom_shift,
+                    &[full_bloom],
+                    &[1],
+                    &[((h_gnu ^ 0x0001_0000) & !1u32) | 1u32],
+                )),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&both_bad_gnu, "sum_ab")
+                .expect_err("valid DT_HASH + mismatching DT_GNU_HASH must fail closed")
+                .code,
+            "E_PCC_ELF_HASH_LOOKUP_MISMATCH"
+        );
+        let both_bad_sysv = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_hash_raw_override: Some(encode_sysv_hash(2, 2, &wrong_buckets, &[0, 0])),
+                dt_gnu_hash_raw_override: Some(encode_gnu_hash(
+                    1,
+                    1,
+                    1,
+                    bloom_shift,
+                    &[full_bloom],
+                    &[1],
+                    &[(h_gnu & !1u32) | 1u32],
+                )),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&both_bad_sysv, "sum_ab")
+                .expect_err("mismatching DT_HASH + valid DT_GNU_HASH must fail closed")
+                .code,
+            "E_PCC_ELF_HASH_LOOKUP_MISMATCH"
+        );
+    }
+
+    #[test]
+    fn r29_p1_3_reloc_dest_writable_and_disjoint_from_loader_metadata() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+        let rel_info = u64::from(R_X86_64_RELATIVE);
+
+        // Baseline valid relocation targeting dedicated RW `.got`/`.data` slot succeeds, and
+        // R_X86_64_NONE anywhere is ignored.
+        let valid_reloc_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![
+                    (0x0, u64::from(R_X86_64_NONE)),
+                    (SYNTHETIC_GOT_VADDR, rel_info),
+                ],
+                publish_dt_rela: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &valid_reloc_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect("R_X86_64_NONE + writable non-metadata relocation must succeed")
+            .bytes,
+            code
+        );
+
+        // (a) Relocation targeting `PT_DYNAMIC` (inside RW PT_LOAD at 0x2000) MUST fail closed
+        //     with `E_PCC_ELF_RELOC_OVERWRITES_LOADER_METADATA`.
+        let overwrite_pt_dyn = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(0x2000, rel_info)],
+                publish_dt_rela: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&overwrite_pt_dyn, "sum_ab")
+                .expect_err("relocation targeting PT_DYNAMIC must fail closed")
+                .code,
+            "E_PCC_ELF_RELOC_OVERWRITES_LOADER_METADATA"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &overwrite_pt_dyn,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("loader-view relocation targeting PT_DYNAMIC must fail closed")
+            .code,
+            "E_PCC_ELF_RELOC_OVERWRITES_LOADER_METADATA"
+        );
+
+        // (b) Relocation targeting `.rela.dyn` (`DT_RELA`) itself inside RW PT_LOAD MUST fail
+        //     closed with `E_PCC_ELF_RELOC_OVERWRITES_LOADER_METADATA`.
+        let parsed_valid = parse_elf64_full(&valid_reloc_elf).unwrap();
+        let rela_vaddr = parsed_valid
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_RELA)
+            .unwrap()
+            .sh_addr;
+        let overwrite_rela_dyn = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(rela_vaddr, rel_info)],
+                publish_dt_rela: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &overwrite_rela_dyn,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("relocation targeting .rela.dyn/DT_RELA must fail closed")
+            .code,
+            "E_PCC_ELF_RELOC_OVERWRITES_LOADER_METADATA"
+        );
+
+        // (c) Relocation targeting read-only `PT_LOAD` metadata (ELF header at 0x0, phdrs at 0x40,
+        //     `.dynsym`, `.dynstr`, `.hash`) MUST fail closed with `E_PCC_ELF_RELOC_NONWRITABLE_DEST`.
+        let dynsym_vaddr = parsed_valid
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_DYNSYM)
+            .unwrap()
+            .sh_addr;
+        let dynstr_vaddr = parsed_valid
+            .sections
+            .iter()
+            .find(|s| s.name == ".dynstr")
+            .unwrap()
+            .sh_addr;
+        let dyn_sec = parsed_valid
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_DYNAMIC)
+            .unwrap();
+        let dyn_info = scan_dynamic_entries(dyn_sec.data).unwrap();
+        let hash_vaddr = dyn_info.dt_hash.unwrap();
+
+        for (label, target_vaddr) in [
+            ("ELF header (RO)", 0x0u64),
+            ("Program headers (RO)", 0x40u64),
+            (".dynsym (RO)", dynsym_vaddr),
+            (".dynstr (RO)", dynstr_vaddr),
+            ("DT_HASH (RO)", hash_vaddr),
+        ] {
+            let ro_target_elf = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    rela_dyn_entries: vec![(target_vaddr, rel_info)],
+                    publish_dt_rela: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &ro_target_elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .expect_err("relocation targeting RO PT_LOAD metadata must fail closed")
+                .code,
+                "E_PCC_ELF_RELOC_NONWRITABLE_DEST",
+                "expected E_PCC_ELF_RELOC_NONWRITABLE_DEST for {label} at 0x{target_vaddr:x}"
+            );
+
+            // (d) Even if an adversarial ELF marks PT_LOAD[0] as writable (PF_R | PF_W),
+            //     targeting ELF header / phdrs / `.dynsym` / `.dynstr` / `DT_HASH` STILL fails
+            //     closed with `E_PCC_ELF_RELOC_OVERWRITES_LOADER_METADATA`!
+            let mut rw_meta_elf = ro_target_elf;
+            // PT_LOAD[0] is phdr index 0 at file offset 64; p_flags is at +4..+8.
+            rw_meta_elf[ELF64_EHDR_SIZE + 4..ELF64_EHDR_SIZE + 8]
+                .copy_from_slice(&(4u32 | PF_W).to_le_bytes());
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &rw_meta_elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .expect_err("relocation targeting RW-mapped loader metadata must fail closed")
+                .code,
+                "E_PCC_ELF_RELOC_OVERWRITES_LOADER_METADATA",
+                "expected E_PCC_ELF_RELOC_OVERWRITES_LOADER_METADATA for RW-mapped {label} at 0x{target_vaddr:x}"
+            );
+        }
+
+        // (e) Relocation targeting RX PT_LOAD outside certified function (`0x1010` inside extended
+        //     RX segment [0x1000, 0x1100)) MUST fail closed with `E_PCC_ELF_RELOC_NONWRITABLE_DEST`.
+        let rx_outside_fn_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                text_load_size_override: Some(0x100),
+                rela_dyn_entries: vec![(0x1010, rel_info)],
+                publish_dt_rela: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &rx_outside_fn_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("relocation targeting RX PT_LOAD outside fn must fail closed")
+            .code,
+            "E_PCC_ELF_RELOC_NONWRITABLE_DEST"
+        );
+    }
+
+    #[test]
+    fn r29_p1_4_rejects_dt_init_and_dt_fini_unconditionally_even_when_zero() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+
+        // glibc dispatches `DT_INIT` and `DT_FINI` on tag PRESENCE (`load_bias + d_val`), so
+        // `d_val == 0` invokes `load_bias + 0`! All init/preinit/fini tags MUST fail closed
+        // unconditionally on tag presence even when `d_val == 0`.
+        for (tag_name, tag_val, expected_code) in [
+            ("DT_INIT (d_val=0)", DT_INIT, "E_PCC_UNVERIFIED_INIT_ARRAY"),
+            ("DT_INIT_ARRAY (d_val=0)", DT_INIT_ARRAY, "E_PCC_UNVERIFIED_INIT_ARRAY"),
+            ("DT_INIT_ARRAYSZ (d_val=0)", DT_INIT_ARRAYSZ, "E_PCC_UNVERIFIED_INIT_ARRAY"),
+            ("DT_PREINIT_ARRAY (d_val=0)", DT_PREINIT_ARRAY, "E_PCC_UNVERIFIED_INIT_ARRAY"),
+            ("DT_PREINIT_ARRAYSZ (d_val=0)", DT_PREINIT_ARRAYSZ, "E_PCC_UNVERIFIED_INIT_ARRAY"),
+            ("DT_FINI (d_val=0)", DT_FINI, "E_PCC_UNVERIFIED_FINI_ARRAY"),
+            ("DT_FINI_ARRAY (d_val=0)", DT_FINI_ARRAY, "E_PCC_UNVERIFIED_FINI_ARRAY"),
+            ("DT_FINI_ARRAYSZ (d_val=0)", DT_FINI_ARRAYSZ, "E_PCC_UNVERIFIED_FINI_ARRAY"),
+        ] {
+            let elf = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    extra_dyn_entries: vec![(tag_val, 0)],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&elf, "sum_ab")
+                    .expect_err("zero-valued init/fini dynamic tag must fail closed")
+                    .code,
+                expected_code,
+                "expected {expected_code} for {tag_name}"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .expect_err("loader-view zero-valued init/fini dynamic tag must fail closed")
+                .code,
+                expected_code,
+                "expected loader-view {expected_code} for {tag_name}"
+            );
+        }
     }
 }
