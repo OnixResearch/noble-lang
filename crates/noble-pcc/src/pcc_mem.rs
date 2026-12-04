@@ -3862,6 +3862,18 @@ pub fn run_verify_mem_pcc(
     args: &VerifyMemPccArgs,
 ) -> Result<VerifyMemPccReceipt, Box<VerifyElfPccFailure>> {
     validate_carrier_fn_name(&args.fn_name).map_err(|e| verify_fail(e, None, None))?;
+    // R35 P2-2: Reject explicitly empty `Some(vec![])` in the public Rust API immediately BEFORE
+    // resolving defaults (keeping default `[0, 1, 2, 4]` strictly for `None`).
+    if matches!(args.bounded_lengths.as_deref(), Some([])) {
+        return Err(verify_fail(
+            PccElfError::new(
+                "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                "verify-mem-pcc bounded_lengths cannot be explicitly empty (`Some(vec![])`); pass `None` to use defaults",
+            ),
+            None,
+            None,
+        ));
+    }
     if args.expected_ssa_path.as_os_str().is_empty() {
         return Err(verify_fail(
             PccElfError::new(
@@ -5754,5 +5766,27 @@ fn bounded_scan(buf.u8 %input, %n: i64) -> i64 {
             vec![0, 1, 2, 4],
             "omitted --bounds (empty slice) still defaults looping fns to [0, 1, 2, 4]"
         );
+    }
+
+    #[test]
+    fn r35_p2_2_run_verify_mem_pcc_rejects_explicit_some_empty_bounds() {
+        let args = VerifyMemPccArgs {
+            elf_path: PathBuf::from("/nonexistent/test.so"),
+            expected_ssa_path: PathBuf::from("/nonexistent/test.nssa"),
+            fn_name: "r35_mem_empty_bounds".to_string(),
+            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+            lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            bounded_lengths: Some(Vec::new()),
+            max_unroll: None,
+            fuel: None,
+            timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+            proof_mode: Some(ProofMode::Bounded),
+            cold_verify: false,
+            independent_kernel: false,
+            trust: LeanTrustOptions::default(),
+        };
+        let fail = run_verify_mem_pcc(&args)
+            .expect_err("explicit bounded_lengths: Some(vec![]) MUST fail closed immediately");
+        assert_eq!(fail.error.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
     }
 }

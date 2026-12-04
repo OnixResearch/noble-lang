@@ -12,9 +12,10 @@ use crate::pcc_elf::{
     PccElfError, ProveElfBtvArgs, VerifyElfPccArgs, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR,
 };
 use crate::pcc_leaf::{
-    parse_vaddr_dec_or_hex, run_verify_leaf_pcc, LeafElfTarget, LeafKernel, VerifyLeafPccArgs,
-    DEFAULT_LEAF_LEAN_TIMEOUT_MS,
+    parse_vaddr_dec_or_hex, run_verify_leaf_pcc, validate_leaf_manifest_write_gate, LeafElfTarget,
+    LeafKernel, VerifyLeafPccArgs, DEFAULT_LEAF_LEAN_TIMEOUT_MS,
 };
+use crate::pcc_store_world::validate_builtin_sw_manifest_write_gate;
 use crate::pcc_mem::{
     parse_bounds_csv, run_prove_mem_btv, run_verify_mem_pcc, run_verify_nanoda_export, ProofMode,
     ProveMemBtvArgs, VerifyMemPccArgs, DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS, DEFAULT_MEM_FUEL,
@@ -170,7 +171,7 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         None => {
             return Err(PccElfError::new(
                 "E_USAGE",
-                "coverage-report requires --elf <PATH.elf> [--receipt <RECEIPT.json>]... [--out <REPORT.json>] [--require-independent-kernel] [--require-extraction-policy <strict-match-elf|static-pvh|dynamic-symbol>] [--callee-store <PATH> --expected-callee-store-blake3 <64-HEX>] [--store-world-callee-store <PATH> --expected-store-world-callee-store-blake3 <64-HEX>] [--builtin-sw-manifest <PATH> --expected-builtin-sw-manifest-blake3 <64-HEX>] [--mem-manifest <PATH> --expected-mem-manifest-blake3 <64-HEX>] [--scalar-manifest <PATH> --expected-scalar-manifest-blake3 <64-HEX>]",
+                "coverage-report requires --elf <PATH.elf> [--receipt <RECEIPT.json>]... [--out <REPORT.json>] [--require-independent-kernel] [--require-extraction-policy <strict-match-elf|static-pvh|dynamic-symbol>] [--callee-store <PATH> --expected-callee-store-blake3 <64-HEX>] [--store-world-callee-store <PATH> --expected-store-world-callee-store-blake3 <64-HEX>] [--builtin-sw-manifest <PATH> --expected-builtin-sw-manifest-blake3 <64-HEX>] [--mem-manifest <PATH> --expected-mem-manifest-blake3 <64-HEX>] [--scalar-manifest <PATH> --expected-scalar-manifest-blake3 <64-HEX>] [--leaf-manifest <PATH> --expected-leaf-manifest-blake3 <64-HEX>]",
             ));
         }
     };
@@ -200,6 +201,9 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
     let scalar_manifest = cli_arg_val_checked(rest, "--scalar-manifest")?.map(PathBuf::from);
     let expected_scalar_manifest_blake3 =
         cli_arg_val_checked(rest, "--expected-scalar-manifest-blake3")?;
+    let leaf_manifest = cli_arg_val_checked(rest, "--leaf-manifest")?.map(PathBuf::from);
+    let expected_leaf_manifest_blake3 =
+        cli_arg_val_checked(rest, "--expected-leaf-manifest-blake3")?;
 
     if callee_store.is_some() != expected_callee_store_blake3.is_some() {
         return Err(PccElfError::new(
@@ -231,6 +235,12 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
             "coverage-report requires --scalar-manifest and --expected-scalar-manifest-blake3 to be supplied together",
         ));
     }
+    if leaf_manifest.is_some() != expected_leaf_manifest_blake3.is_some() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_UNPINNED_STORE",
+            "coverage-report requires --leaf-manifest and --expected-leaf-manifest-blake3 to be supplied together",
+        ));
+    }
 
     Ok(CoverageReportArgs {
         elf_path,
@@ -248,7 +258,27 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         expected_mem_manifest_blake3,
         scalar_manifest,
         expected_scalar_manifest_blake3,
+        leaf_manifest,
+        expected_leaf_manifest_blake3,
     })
+}
+
+/// Strictly parse paired `--write-builtin-manifest <PATH>` and
+/// `--expected-builtin-sw-manifest-blake3 <HEX|absent>` flags for `verify-store-world-pcc`
+/// (`R35 P1-1`), failing closed with `E_PCC_BUILTIN_MANIFEST_PIN_REQUIRED` if unpaired or
+/// `E_PCC_BUILTIN_MANIFEST_PIN_MISMATCH` if malformed.
+pub fn parse_builtin_sw_manifest_write_flags(
+    rest: &[String],
+) -> Result<(Option<PathBuf>, Option<String>), PccElfError> {
+    let write_builtin_manifest =
+        cli_arg_val_checked(rest, "--write-builtin-manifest")?.map(PathBuf::from);
+    let expected_builtin_sw_manifest_blake3 =
+        cli_arg_val_checked(rest, "--expected-builtin-sw-manifest-blake3")?;
+    let _ = validate_builtin_sw_manifest_write_gate(
+        write_builtin_manifest.as_deref(),
+        expected_builtin_sw_manifest_blake3.as_deref(),
+    )?;
+    Ok((write_builtin_manifest, expected_builtin_sw_manifest_blake3))
 }
 
 /// Parse `noble-pcc resolve-pinned` CLI flags fail-closed via `cli_arg_val_checked`
@@ -457,6 +487,14 @@ pub fn parse_verify_leaf_pcc_args(rest: &[String]) -> Result<VerifyLeafPccArgs, 
     );
     let olean_dir = cli_arg_val_checked(rest, "--olean-dir")?.map(PathBuf::from);
     let out_path = cli_arg_val_checked(rest, "--out")?.map(PathBuf::from);
+    let write_leaf_manifest =
+        cli_arg_val_checked(rest, "--write-leaf-manifest")?.map(PathBuf::from);
+    let expected_leaf_manifest_blake3 =
+        cli_arg_val_checked(rest, "--expected-leaf-manifest-blake3")?;
+    let _ = validate_leaf_manifest_write_gate(
+        write_leaf_manifest.as_deref(),
+        expected_leaf_manifest_blake3.as_deref(),
+    )?;
     let independent_kernel = cli_has_flag(rest, "--independent-kernel");
     let timeout_ms = match cli_arg_val_checked(rest, "--timeout-ms")? {
         Some(raw) => raw.parse::<u64>().map_err(|_| {
@@ -476,6 +514,8 @@ pub fn parse_verify_leaf_pcc_args(rest: &[String]) -> Result<VerifyLeafPccArgs, 
         lean_bin,
         olean_dir,
         out_path,
+        write_leaf_manifest,
+        expected_leaf_manifest_blake3,
         independent_kernel,
         timeout_ms,
         trust,
@@ -1557,6 +1597,7 @@ mod tests {
                 leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
                 exported_theorem_roots: Vec::new(),
             }),
+            builtin_manifest_blake3: None,
         };
 
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -2111,5 +2152,127 @@ mod tests {
                 "unexpected error for --bounds `{bad}`: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn r35_p1_1_and_p1_2_cli_manifest_flags_fail_closed_when_unpaired() {
+        let to_args = |items: &[&str]| -> Vec<String> {
+            items.iter().map(|s| (*s).to_string()).collect()
+        };
+        let pin_hex = blake3::hash(b"r35:cli:pin").to_hex().to_string();
+
+        // P1-1: verify-store-world-pcc `--write-builtin-manifest` + `--expected-builtin-sw-manifest-blake3`
+        assert_eq!(
+            parse_builtin_sw_manifest_write_flags(&to_args(&[
+                "--write-builtin-manifest",
+                "/tmp/bsw.json",
+            ]))
+            .expect_err("unpaired --write-builtin-manifest must fail")
+            .code,
+            "E_PCC_BUILTIN_MANIFEST_PIN_REQUIRED"
+        );
+        assert_eq!(
+            parse_builtin_sw_manifest_write_flags(&to_args(&[
+                "--expected-builtin-sw-manifest-blake3",
+                "absent",
+            ]))
+            .expect_err("unpaired --expected-builtin-sw-manifest-blake3 must fail")
+            .code,
+            "E_PCC_BUILTIN_MANIFEST_PIN_REQUIRED"
+        );
+        let (p_bsw, pin_bsw) = parse_builtin_sw_manifest_write_flags(&to_args(&[
+            "--write-builtin-manifest",
+            "/tmp/bsw.json",
+            "--expected-builtin-sw-manifest-blake3",
+            "absent",
+        ]))
+        .expect("paired builtin manifest write flags parse");
+        assert_eq!(p_bsw, Some(PathBuf::from("/tmp/bsw.json")));
+        assert_eq!(pin_bsw.as_deref(), Some("absent"));
+
+        // P1-2: verify-leaf-pcc `--write-leaf-manifest` + `--expected-leaf-manifest-blake3`
+        assert_eq!(
+            parse_verify_leaf_pcc_args(&to_args(&[
+                "--leaf",
+                "fnv1a_hash_u8",
+                "--elf",
+                "/tmp/a.elf",
+                "--vaddr",
+                "0x1000",
+                "--write-leaf-manifest",
+                "/tmp/leaf.json",
+            ]))
+            .expect_err("unpaired --write-leaf-manifest must fail")
+            .code,
+            "E_PCC_LEAF_MANIFEST_PIN_REQUIRED"
+        );
+        assert_eq!(
+            parse_verify_leaf_pcc_args(&to_args(&[
+                "--leaf",
+                "fnv1a_hash_u8",
+                "--elf",
+                "/tmp/a.elf",
+                "--vaddr",
+                "0x1000",
+                "--expected-leaf-manifest-blake3",
+                "absent",
+            ]))
+            .expect_err("unpaired --expected-leaf-manifest-blake3 must fail")
+            .code,
+            "E_PCC_LEAF_MANIFEST_PIN_REQUIRED"
+        );
+        let leaf_args = parse_verify_leaf_pcc_args(&to_args(&[
+            "--leaf",
+            "fnv1a_hash_u8",
+            "--elf",
+            "/tmp/a.elf",
+            "--vaddr",
+            "0x1000",
+            "--write-leaf-manifest",
+            "/tmp/leaf.json",
+            "--expected-leaf-manifest-blake3",
+            &pin_hex,
+        ]))
+        .expect("paired --write-leaf-manifest flags parse");
+        assert_eq!(leaf_args.write_leaf_manifest, Some(PathBuf::from("/tmp/leaf.json")));
+        assert_eq!(leaf_args.expected_leaf_manifest_blake3.as_deref(), Some(pin_hex.as_str()));
+
+        // P1-2: coverage-report `--leaf-manifest` + `--expected-leaf-manifest-blake3`
+        assert_eq!(
+            parse_coverage_report_args(&to_args(&[
+                "--elf",
+                "/tmp/a.elf",
+                "--leaf-manifest",
+                "/tmp/leaf.json",
+            ]))
+            .expect_err("unpaired --leaf-manifest must fail")
+            .code,
+            "E_PCC_REPORT_UNPINNED_STORE"
+        );
+        assert_eq!(
+            parse_coverage_report_args(&to_args(&[
+                "--elf",
+                "/tmp/a.elf",
+                "--expected-leaf-manifest-blake3",
+                &pin_hex,
+            ]))
+            .expect_err("unpaired --expected-leaf-manifest-blake3 must fail")
+            .code,
+            "E_PCC_REPORT_UNPINNED_STORE"
+        );
+        let cov_args = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/a.elf",
+            "--leaf-manifest",
+            "/tmp/leaf.json",
+            "--expected-leaf-manifest-blake3",
+            &pin_hex,
+        ]))
+        .expect("paired --leaf-manifest flags parse");
+        assert_eq!(cov_args.leaf_manifest, Some(PathBuf::from("/tmp/leaf.json")));
+        assert_eq!(
+            cov_args.expected_leaf_manifest_blake3.as_deref(),
+            Some(pin_hex.as_str())
+        );
     }
 }

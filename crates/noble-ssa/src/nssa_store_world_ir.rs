@@ -23,8 +23,9 @@ use serde::{Deserialize, Serialize};
 use crate::ir::blake3_domain;
 pub use crate::nssa_call_ir::Blake3Hex;
 use crate::nssa_call_ir::{
-    canonical_store_lock_path, BuiltinCalleeKind, CallError, CalleeOrigin, CalleeRecord,
-    CalleeRegistry, IsaRequirement, LoadWidth, ResolvedCallee, ScalarBinOp,
+    canonical_store_lock_path, parse_strict_json_object, validate_strict_json_object_rows,
+    BuiltinCalleeKind, CallError, CalleeOrigin, CalleeRecord, CalleeRegistry, IsaRequirement,
+    LoadWidth, ResolvedCallee, ScalarBinOp, StrictJsonError,
 };
 use crate::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
 
@@ -1329,27 +1330,29 @@ impl StoreWorldCalleeStore {
             )
         })?;
         let index_blake3 = blake3::hash(raw.as_bytes()).to_hex().to_string();
-        let raw_val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-            CallError::new(
+        let raw_val = parse_strict_json_object(&raw).map_err(|e| match e {
+            StrictJsonError::DuplicateKey(k) => CallError::new(
                 "E_SW_STORE_INVALID",
-                format!("malformed StoreWorld callee store JSON {}: {e}", store_json.display()),
-            )
+                format!(
+                    "E_PCC_DUPLICATE_JSON_KEY: StoreWorld callee store {} contains duplicate JSON object key `{k}`",
+                    store_json.display()
+                ),
+            ),
+            other => CallError::new(
+                "E_SW_STORE_INVALID",
+                format!(
+                    "malformed StoreWorld callee store JSON {}: {other}",
+                    store_json.display()
+                ),
+            ),
         })?;
-        if let Some(callees_arr) = raw_val.get("callees").and_then(|v| v.as_array()) {
-            for (idx, item) in callees_arr.iter().enumerate() {
-                if let Some(obj) = item.as_object() {
-                    if !obj.contains_key("export_blake3") {
-                        return Err(CallError::new(
-                            "E_SW_STORE_INVALID",
-                            format!(
-                                "StoreWorld callee store {} callees[{idx}] omits required `export_blake3` JSON key (use `\"export_blake3\": null` when independent_kernel_verified=false)",
-                                store_json.display()
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
+        validate_strict_json_object_rows(
+            &raw_val,
+            "callees",
+            Some("export_blake3"),
+            &format!("StoreWorld callee store {}", store_json.display()),
+        )
+        .map_err(|msg| CallError::new("E_SW_STORE_INVALID", msg))?;
         let file: StoreWorldCalleeStoreFile = serde_json::from_value(raw_val).map_err(|e| {
             CallError::new(
                 "E_SW_STORE_INVALID",
@@ -5161,6 +5164,41 @@ fn wire_echo_be(buf.u8 %state, %delta: i64) -> i64 {
         let err_missing_key = StoreWorldCalleeStore::load_from_path(&store_json)
             .expect_err("omitting export_blake3 JSON key MUST fail closed");
         assert_eq!(err_missing_key.code, "E_SW_STORE_INVALID");
+
+        // R35 P2-1: Positional array root, positional array row, and duplicate JSON keys MUST fail closed!
+        std::fs::write(
+            &store_json,
+            format!(r#"["{STORE_WORLD_CALLEE_STORE_SCHEMA}", []]"#),
+        )
+        .unwrap();
+        let err_pos_root = StoreWorldCalleeStore::load_from_path(&store_json)
+            .expect_err("positional array root MUST fail closed");
+        assert_eq!(err_pos_root.code, "E_SW_STORE_INVALID");
+
+        std::fs::write(
+            &store_json,
+            format!(
+                r#"{{"schema":"{STORE_WORLD_CALLEE_STORE_SCHEMA}","callees":[["positional_row"]]}}"#
+            ),
+        )
+        .unwrap();
+        let err_pos_row = StoreWorldCalleeStore::load_from_path(&store_json)
+            .expect_err("positional array row MUST fail closed");
+        assert_eq!(err_pos_row.code, "E_SW_STORE_INVALID");
+
+        let exp = blake3::hash(b"sw-dup-exp").to_hex().to_string();
+        std::fs::write(
+            &store_json,
+            format!(
+                r#"{{"schema":"{STORE_WORLD_CALLEE_STORE_SCHEMA}","callees":[{{"export_blake3":null,"export_blake3":"{exp}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        let err_dup = StoreWorldCalleeStore::load_from_path(&store_json)
+            .expect_err("duplicate JSON key MUST fail closed");
+        assert_eq!(err_dup.code, "E_SW_STORE_INVALID");
+        assert!(err_dup.message.contains("E_PCC_DUPLICATE_JSON_KEY"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

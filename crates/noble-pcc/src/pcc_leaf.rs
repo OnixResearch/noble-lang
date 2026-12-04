@@ -30,21 +30,23 @@
 //!   `unpermitted_axiom_hard_error: true`) AND `leanchecker-paranoid --fresh`!
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
-    BYTES_EQ_TEXT_HEX, FNV1A_TEXT_HEX, RESP_INDEX_LF_TEXT_HEX, RFC1071_CKSUM_TEXT_HEX,
+    canonical_store_lock_path, hex_to_bytes, parse_strict_json_object,
+    validate_strict_json_object_rows, Blake3Hex, StrictJsonError, BYTES_EQ_TEXT_HEX,
+    FNV1A_TEXT_HEX, RESP_INDEX_LF_TEXT_HEX, RFC1071_CKSUM_TEXT_HEX,
 };
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
@@ -60,6 +62,9 @@ use crate::pcc_report::{parse_elf64_loader_view, ExecSegmentRange};
 
 /// Schema tag for `verify-leaf-pcc` verification receipts.
 pub const PCC_LEAF_RECEIPT_SCHEMA: &str = "noble-pcc-leaf-verify/v1";
+
+/// Schema tag for hash-pinned canonical leaf provenance manifests (`R35 P1-2`).
+pub const PCC_LEAF_MANIFEST_SCHEMA: &str = "noble-pcc-leaf-manifest/v1";
 
 /// Extraction mode recorded when `verify-leaf-pcc` extracts bytes via static PVH `--vaddr`.
 pub const LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR: &str = "static_pvh_vaddr";
@@ -365,9 +370,500 @@ pub struct VerifyLeafPccArgs {
     pub lean_bin: PathBuf,
     pub olean_dir: Option<PathBuf>,
     pub out_path: Option<PathBuf>,
+    /// Optional verifier-owned canonical leaf provenance manifest path
+    /// (`--write-leaf-manifest <PATH>`, `R35 P1-2`). MUST be paired with
+    /// `expected_leaf_manifest_blake3` (`absent|<64-hex>`).
+    pub write_leaf_manifest: Option<PathBuf>,
+    /// Required predecessor pin (`absent|<64-hex>`) when `write_leaf_manifest` is set (`R35 P1-2`).
+    pub expected_leaf_manifest_blake3: Option<String>,
     pub independent_kernel: bool,
     pub timeout_ms: u64,
     pub trust: LeanTrustOptions,
+}
+
+/// Parsed predecessor pin (`absent` or 64-hex lowercase BLAKE3) for locked verifier-owned
+/// manifest publication (`R35 P1-1`, `R35 P1-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpectedManifestPin {
+    /// Destination manifest MUST NOT exist yet on disk.
+    Absent,
+    /// Destination manifest MUST exist on disk and match this exact raw BLAKE3 digest.
+    Digest(Blake3Hex),
+}
+
+/// Parse an `absent|<64-hex>` predecessor manifest pin fail-closed.
+pub fn parse_expected_manifest_pin(
+    raw: &str,
+    flag_name: &str,
+    mismatch_code: &'static str,
+) -> Result<ExpectedManifestPin, PccElfError> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("absent") {
+        return Ok(ExpectedManifestPin::Absent);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    Blake3Hex::parse(&lower)
+        .map(ExpectedManifestPin::Digest)
+        .map_err(|_| {
+            PccElfError::new(
+                mismatch_code,
+                format!("invalid {flag_name} `{raw}` (expected `absent` or 64-hex BLAKE3 digest)"),
+            )
+        })
+}
+
+/// Exclusive RAII lockfile guard serializing verifier-owned manifest mutations (`R35 P1-1`, `R35 P1-2`).
+///
+/// Acquired via exclusive `OpenOptions::create_new(true)` on `<dest_file_name>.noble-store.lock`
+/// inside the canonical destination directory (same lockfile mechanism as `StoreWorldStoreLock`)
+/// and released unconditionally on `Drop`.
+#[derive(Debug)]
+pub(crate) struct ManifestFileLock {
+    canon_path: PathBuf,
+    lock_path: PathBuf,
+}
+
+impl ManifestFileLock {
+    pub(crate) fn canon_path(&self) -> &Path {
+        &self.canon_path
+    }
+
+    pub(crate) fn acquire(
+        dest_path: &Path,
+        max_attempts: usize,
+        backoff: Duration,
+    ) -> Result<Self, PccElfError> {
+        let (canon_path, lock_path) = canonical_store_lock_path(dest_path)
+            .map_err(|e| PccElfError::new("E_PCC_TEMP_IO", e.message))?;
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        for attempt in 0..max_attempts {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "pid={pid} ts_ns={nanos}");
+                    let _ = f.sync_all();
+                    return Ok(Self {
+                        canon_path,
+                        lock_path,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if attempt + 1 < max_attempts {
+                        thread::sleep(backoff);
+                    }
+                }
+                Err(e) => {
+                    return Err(PccElfError::new(
+                        "E_PCC_TEMP_IO",
+                        format!("failed acquiring manifest lock {}: {e}", lock_path.display()),
+                    ));
+                }
+            }
+        }
+        Err(PccElfError::new(
+            "E_PCC_MANIFEST_LOCK_BUSY",
+            format!(
+                "manifest lock {} remained busy after {max_attempts} attempts",
+                lock_path.display()
+            ),
+        ))
+    }
+}
+
+impl Drop for ManifestFileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+/// One hash-pinned canonical leaf provenance entry (`R35 P1-2`).
+///
+/// Binds a canonical HW-56 proved leaf (`leaf_name`), its consumer-recomputed Lean statement
+/// digest (`stmt_blake3`), its compiled-in semantics closure digest (`semantics_blake3`), and its
+/// verified dual-kernel provenance (`independent_kernel_verified`, `export_blake3`).
+///
+/// Note: `export_blake3` intentionally has NO `skip_serializing_if` and NO `#[serde(default)]`,
+/// enforcing explicit JSON key presence (`"export_blake3": null` when
+/// `independent_kernel_verified=false`) and exact invariant
+/// `independent_kernel_verified == export_blake3.is_some()`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedLeafProvenanceEntry {
+    pub leaf_name: String,
+    pub stmt_blake3: String,
+    pub semantics_blake3: String,
+    pub independent_kernel_verified: bool,
+    pub export_blake3: Option<String>,
+}
+
+/// On-disk JSON container for hash-pinned canonical leaf provenance manifests (`R35 P1-2`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedLeafProvenanceManifestFile {
+    pub schema: String,
+    pub entries: Vec<PinnedLeafProvenanceEntry>,
+}
+
+/// Validate a single [`PinnedLeafProvenanceEntry`] fail-closed (`R35 P1-2`).
+pub fn validate_leaf_provenance_entry(
+    entry: &PinnedLeafProvenanceEntry,
+) -> Result<LeafKernel, PccElfError> {
+    let PinnedLeafProvenanceEntry {
+        leaf_name,
+        stmt_blake3,
+        semantics_blake3,
+        independent_kernel_verified,
+        export_blake3,
+    } = entry;
+
+    let leaf = LeafKernel::parse_cli(leaf_name)
+        .ok()
+        .filter(|l| l.canonical_name() == leaf_name)
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                format!("leaf provenance manifest entry has invalid leaf_name `{leaf_name}`"),
+            )
+        })?;
+    if semantics_blake3 != leaf.pinned_semantics_blake3() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+            format!(
+                "leaf provenance manifest entry `{leaf_name}` semantics_blake3 `{semantics_blake3}` disagrees with pinned `{}`",
+                leaf.pinned_semantics_blake3()
+            ),
+        ));
+    }
+    let canonical_bytes = hex_to_bytes(canonical_leaf_text_hex(leaf)).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+            format!("internal canonical leaf hex decode error for `{leaf_name}`: {e}"),
+        )
+    })?;
+    let canonical_stmt =
+        compute_leaf_stmt_blake3(&render_leaf_verification_lean(leaf, &canonical_bytes));
+    if stmt_blake3 != &canonical_stmt {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+            format!(
+                "leaf provenance manifest entry `{leaf_name}` stmt_blake3 `{stmt_blake3}` disagrees with canonical `{canonical_stmt}`"
+            ),
+        ));
+    }
+    if *independent_kernel_verified != export_blake3.is_some() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+            format!(
+                "leaf provenance manifest entry `{leaf_name}` violates provenance invariant: independent_kernel_verified ({independent_kernel_verified}) != export_blake3.is_some() ({})",
+                export_blake3.is_some()
+            ),
+        ));
+    }
+    if let Some(exp) = export_blake3 {
+        Blake3Hex::parse(exp).map_err(|_| {
+            PccElfError::new(
+                "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                format!(
+                    "leaf provenance manifest entry `{leaf_name}` has invalid export_blake3 `{exp}` (expected 64-hex lowercase BLAKE3)"
+                ),
+            )
+        })?;
+    }
+    Ok(leaf)
+}
+
+/// Fail-closed pairing and syntax gate for `verify-leaf-pcc --write-leaf-manifest` +
+/// `--expected-leaf-manifest-blake3 <HEX|absent>` (`R35 P1-2`).
+pub fn validate_leaf_manifest_write_gate(
+    write_leaf_manifest: Option<&Path>,
+    expected_leaf_manifest_blake3: Option<&str>,
+) -> Result<Option<ExpectedManifestPin>, PccElfError> {
+    match (write_leaf_manifest, expected_leaf_manifest_blake3) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(PccElfError::new(
+            "E_PCC_LEAF_MANIFEST_PIN_REQUIRED",
+            "verify-leaf-pcc requires --write-leaf-manifest <PATH> and --expected-leaf-manifest-blake3 <HEX|absent> to be supplied together",
+        )),
+        (Some(_), Some(raw)) => Ok(Some(parse_expected_manifest_pin(
+            raw,
+            "--expected-leaf-manifest-blake3",
+            "E_PCC_LEAF_MANIFEST_PIN_MISMATCH",
+        )?)),
+    }
+}
+
+/// Verifier-owned locked writer for `PinnedLeafProvenanceManifestFile` (`R35 P1-2`).
+///
+/// Private to `pcc_leaf`: production callers can ONLY publish via verified `run_verify_leaf_pcc`.
+fn publish_leaf_provenance_manifest(
+    manifest_path: &Path,
+    expected_pin: &ExpectedManifestPin,
+    entry: PinnedLeafProvenanceEntry,
+) -> Result<String, PccElfError> {
+    let _ = validate_leaf_provenance_entry(&entry)?;
+    let lock = ManifestFileLock::acquire(manifest_path, 100, Duration::from_millis(20))?;
+    let canon_path = lock.canon_path();
+
+    let mut file = match expected_pin {
+        ExpectedManifestPin::Absent => match fs::symlink_metadata(canon_path) {
+            Ok(_) => {
+                return Err(PccElfError::new(
+                    "E_PCC_LEAF_MANIFEST_UNEXPECTED_EXISTING",
+                    format!(
+                        "leaf provenance manifest {} already exists, violating --expected-leaf-manifest-blake3 absent",
+                        canon_path.display()
+                    ),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PinnedLeafProvenanceManifestFile {
+                schema: PCC_LEAF_MANIFEST_SCHEMA.to_string(),
+                entries: Vec::new(),
+            },
+            Err(e) => {
+                return Err(PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!(
+                        "failed stat on leaf provenance manifest {}: {e}",
+                        canon_path.display()
+                    ),
+                ));
+            }
+        },
+        ExpectedManifestPin::Digest(expected_hex) => {
+            let meta = match fs::symlink_metadata(canon_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(PccElfError::new(
+                        "E_PCC_LEAF_MANIFEST_PIN_MISMATCH",
+                        format!(
+                            "leaf provenance manifest {} does not exist (expected predecessor BLAKE3 `{}`)",
+                            canon_path.display(),
+                            expected_hex.as_str()
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    return Err(PccElfError::new(
+                        "E_PCC_TEMP_IO",
+                        format!(
+                            "failed stat on leaf provenance manifest {}: {e}",
+                            canon_path.display()
+                        ),
+                    ));
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                    format!(
+                        "leaf provenance manifest path {} must be a regular non-symlink file",
+                        canon_path.display()
+                    ),
+                ));
+            }
+            let existing_raw = fs::read(canon_path).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!(
+                        "failed reading existing leaf provenance manifest {}: {e}",
+                        canon_path.display()
+                    ),
+                )
+            })?;
+            let actual_b3 = blake3::hash(&existing_raw).to_hex().to_string();
+            if actual_b3 != expected_hex.as_str() {
+                return Err(PccElfError::new(
+                    "E_PCC_LEAF_MANIFEST_PIN_MISMATCH",
+                    format!(
+                        "existing leaf provenance manifest {} BLAKE3 `{actual_b3}` disagrees with --expected-leaf-manifest-blake3 `{}`",
+                        canon_path.display(),
+                        expected_hex.as_str()
+                    ),
+                ));
+            }
+            let existing_str = std::str::from_utf8(&existing_raw).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                    format!(
+                        "existing leaf provenance manifest {} is not valid UTF-8: {e}",
+                        canon_path.display()
+                    ),
+                )
+            })?;
+            let existing_val = parse_strict_json_object(existing_str).map_err(|e| match e {
+                StrictJsonError::DuplicateKey(k) => PccElfError::new(
+                    "E_PCC_DUPLICATE_JSON_KEY",
+                    format!(
+                        "existing leaf provenance manifest {} contains duplicate JSON key `{k}`",
+                        canon_path.display()
+                    ),
+                ),
+                other => PccElfError::new(
+                    "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                    format!(
+                        "malformed existing leaf provenance manifest {}: {other}",
+                        canon_path.display()
+                    ),
+                ),
+            })?;
+            validate_strict_json_object_rows(
+                &existing_val,
+                "entries",
+                Some("export_blake3"),
+                &format!("existing leaf provenance manifest {}", canon_path.display()),
+            )
+            .map_err(|msg| PccElfError::new("E_PCC_REPORT_INVALID_LEAF_MANIFEST", msg))?;
+            let parsed: PinnedLeafProvenanceManifestFile = serde_json::from_value(existing_val)
+                .map_err(|e| {
+                    PccElfError::new(
+                        "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                        format!(
+                            "malformed existing leaf provenance manifest {}: {e}",
+                            canon_path.display()
+                        ),
+                    )
+                })?;
+            if parsed.schema != PCC_LEAF_MANIFEST_SCHEMA {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                    format!(
+                        "existing leaf provenance manifest {} has unsupported schema `{}` (expected `{PCC_LEAF_MANIFEST_SCHEMA}`)",
+                        canon_path.display(),
+                        parsed.schema
+                    ),
+                ));
+            }
+            let mut seen_leaves = BTreeSet::new();
+            for existing in &parsed.entries {
+                let _ = validate_leaf_provenance_entry(existing)?;
+                if !seen_leaves.insert(existing.leaf_name.as_str()) {
+                    return Err(PccElfError::new(
+                        "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                        format!(
+                            "existing leaf provenance manifest {} contains duplicate leaf_name `{}`",
+                            canon_path.display(),
+                            existing.leaf_name
+                        ),
+                    ));
+                }
+            }
+            parsed
+        }
+    };
+
+    if let Some(existing) = file
+        .entries
+        .iter()
+        .find(|e| e.leaf_name == entry.leaf_name)
+    {
+        if existing != &entry {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                format!(
+                    "leaf provenance manifest {} already pins conflicting entry for leaf `{}`",
+                    canon_path.display(),
+                    entry.leaf_name
+                ),
+            ));
+        }
+    } else {
+        file.entries.push(entry);
+    }
+
+    let json = serde_json::to_string_pretty(&file).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed serializing leaf provenance manifest: {e}"),
+        )
+    })?;
+    let payload = format!("{json}\n");
+    let manifest_blake3 = blake3::hash(payload.as_bytes()).to_hex().to_string();
+
+    let seq = LEAF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = canon_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("leaf-manifest.json");
+    let tmp_path = canon_path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let mut tmp = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!(
+                    "failed creating temp leaf provenance manifest {}: {e}",
+                    tmp_path.display()
+                ),
+            )
+        })?;
+    if let Err(e) = tmp.write_all(payload.as_bytes()).and_then(|()| tmp.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!(
+                "failed writing temp leaf provenance manifest {}: {e}",
+                tmp_path.display()
+            ),
+        ));
+    }
+    drop(tmp);
+
+    match expected_pin {
+        ExpectedManifestPin::Absent => {
+            if let Err(e) = fs::hard_link(&tmp_path, canon_path) {
+                let _ = fs::remove_file(&tmp_path);
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Err(PccElfError::new(
+                        "E_PCC_LEAF_MANIFEST_UNEXPECTED_EXISTING",
+                        format!(
+                            "leaf provenance manifest {} appeared concurrently, violating --expected-leaf-manifest-blake3 absent",
+                            canon_path.display()
+                        ),
+                    ));
+                }
+                return Err(PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!(
+                        "failed committing new leaf provenance manifest {}: {e}",
+                        canon_path.display()
+                    ),
+                ));
+            }
+            let _ = fs::remove_file(&tmp_path);
+        }
+        ExpectedManifestPin::Digest(_) => {
+            fs::rename(&tmp_path, canon_path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!(
+                        "failed committing leaf provenance manifest {}: {e}",
+                        canon_path.display()
+                    ),
+                )
+            })?;
+        }
+    }
+    drop(lock);
+    Ok(manifest_blake3)
+}
+
+#[cfg(test)]
+pub(crate) fn publish_leaf_provenance_manifest_for_test(
+    manifest_path: &Path,
+    expected_pin: &ExpectedManifestPin,
+    entry: PinnedLeafProvenanceEntry,
+) -> Result<String, PccElfError> {
+    publish_leaf_provenance_manifest(manifest_path, expected_pin, entry)
 }
 
 /// Independent dual-kernel recheck report (`nanoda_bin` strict 8 MiB stack +
@@ -427,6 +923,10 @@ pub struct VerifyLeafPccReceipt {
     pub authenticated_base_olean_pins: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub independent_kernel_recheck: Option<LeafIndependentKernelReport>,
+    /// Exact raw BLAKE3 digest of the committed `PinnedLeafProvenanceManifestFile` written when
+    /// `--write-leaf-manifest` + `--expected-leaf-manifest-blake3` was supplied (`R35 P1-2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_manifest_blake3: Option<String>,
 }
 
 // ============================================================================
@@ -584,6 +1084,8 @@ pub fn enforce_static_pvh_vaddr_policy(elf_bytes: &[u8]) -> Result<(), PccElfErr
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_type"))?;
     let e_machine = read_u16_le(elf_bytes, 18)
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_machine"))?;
+    let e_version = read_u32_le(elf_bytes, 20)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_version"))?;
     let e_phoff = read_u64_le(elf_bytes, 32)
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phoff"))?;
     let e_shoff = read_u64_le(elf_bytes, 40)
@@ -599,6 +1101,12 @@ pub fn enforce_static_pvh_vaddr_policy(elf_bytes: &[u8]) -> Result<(), PccElfErr
     let e_shnum = read_u16_le(elf_bytes, 60)
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_shnum"))?;
 
+    if e_version != u32::from(EV_CURRENT) {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_VERSION",
+            format!("unsupported ELF e_version {e_version} (expected EV_CURRENT=1)"),
+        ));
+    }
     if e_machine != EM_X86_64 {
         return Err(PccElfError::new(
             "E_PCC_UNSUPPORTED_ARCH",
@@ -2539,6 +3047,11 @@ fn run_leaf_independent_dual_kernel_recheck(
 
 /// Consumer-owned verifier for `noble-pcc verify-leaf-pcc`.
 pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccReceipt, PccElfError> {
+    let expected_leaf_manifest_pin = validate_leaf_manifest_write_gate(
+        args.write_leaf_manifest.as_deref(),
+        args.expected_leaf_manifest_blake3.as_deref(),
+    )?;
+
     // 1. Read ELF64 bytes and extract exact executable bytes from PF_X && !PF_W PT_LOAD.
     let elf_bytes = fs::read(&args.elf_path).map_err(|e| {
         PccElfError::new(
@@ -2697,6 +3210,40 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         LeafElfTarget::Symbol(_) => LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL.to_string(),
     });
 
+    let leaf_manifest_blake3 = if let (Some(ref manifest_path), Some(ref expected_pin)) =
+        (&args.write_leaf_manifest, &expected_leaf_manifest_pin)
+    {
+        let strict_ind_ok = independent_kernel_recheck.as_ref().is_some_and(|ind| {
+            ind.nanoda_passed
+                && ind.leanchecker_paranoid_passed
+                && ind.nanoda_stack_size_bytes == LEAF_NANODA_STRICT_STACK_BYTES
+                && trust_model == "lean4.35+nanoda-8MB+leanchecker-paranoid"
+                && verified_tc.lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256
+                && semantics_blake3 == args.leaf.pinned_semantics_blake3()
+        });
+        let export_blake3 = if strict_ind_ok {
+            independent_kernel_recheck
+                .as_ref()
+                .map(|ind| ind.export_blake3.clone())
+        } else {
+            None
+        };
+        let committed_b3 = publish_leaf_provenance_manifest(
+            manifest_path,
+            expected_pin,
+            PinnedLeafProvenanceEntry {
+                leaf_name: args.leaf.canonical_name().to_string(),
+                stmt_blake3: stmt_blake3.clone(),
+                semantics_blake3: semantics_blake3.clone(),
+                independent_kernel_verified: strict_ind_ok,
+                export_blake3,
+            },
+        )?;
+        Some(committed_b3)
+    } else {
+        None
+    };
+
     let receipt = VerifyLeafPccReceipt {
         schema: PCC_LEAF_RECEIPT_SCHEMA.to_string(),
         status: "verified".to_string(),
@@ -2722,6 +3269,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         base_olean_pins,
         authenticated_base_olean_pins,
         independent_kernel_recheck,
+        leaf_manifest_blake3,
     };
 
     if let Some(ref out_path) = args.out_path {
@@ -3802,5 +4350,141 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn r35_p2_4_static_pvh_rejects_non_current_e_version() {
+        let valid_elf = build_minimal_exec_elf(0x10_0000, &[0x90u8; 64], 4 | PF_X);
+        enforce_static_pvh_vaddr_policy(&valid_elf)
+            .expect("e_version=1 static PVH ELF must pass");
+        for bad_ver in [0u32, 2u32, u32::MAX] {
+            let mut bad_elf = valid_elf.clone();
+            bad_elf[20..24].copy_from_slice(&bad_ver.to_le_bytes());
+            let err = enforce_static_pvh_vaddr_policy(&bad_elf)
+                .expect_err("non-EV_CURRENT e_version MUST fail closed");
+            assert_eq!(
+                err.code, "E_PCC_ELF_BAD_VERSION",
+                "expected E_PCC_ELF_BAD_VERSION for e_version={bad_ver}"
+            );
+        }
+    }
+
+    #[test]
+    fn r35_p1_2_leaf_manifest_publisher_enforces_predecessor_pin_and_chaining() {
+        let tmp = std::env::temp_dir().join(format!(
+            "noble_r35_leaf_manifest_pub_{}_{}",
+            std::process::id(),
+            LEAF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let manifest_path = tmp.join("leaf-manifest.json");
+
+        // 1. Unpaired flags fail closed with `E_PCC_LEAF_MANIFEST_PIN_REQUIRED`.
+        assert_eq!(
+            validate_leaf_manifest_write_gate(Some(&manifest_path), None)
+                .expect_err("write path without pin must fail")
+                .code,
+            "E_PCC_LEAF_MANIFEST_PIN_REQUIRED"
+        );
+        assert_eq!(
+            validate_leaf_manifest_write_gate(None, Some("absent"))
+                .expect_err("pin without write path must fail")
+                .code,
+            "E_PCC_LEAF_MANIFEST_PIN_REQUIRED"
+        );
+        assert_eq!(
+            validate_leaf_manifest_write_gate(Some(&manifest_path), Some("not-a-hash"))
+                .expect_err("malformed pin must fail")
+                .code,
+            "E_PCC_LEAF_MANIFEST_PIN_MISMATCH"
+        );
+
+        let mk_entry = |leaf: LeafKernel, exp_tag: &[u8]| {
+            let bytes = hex_to_bytes(canonical_leaf_text_hex(leaf)).unwrap();
+            let stmt = compute_leaf_stmt_blake3(&render_leaf_verification_lean(leaf, &bytes));
+            PinnedLeafProvenanceEntry {
+                leaf_name: leaf.canonical_name().to_string(),
+                stmt_blake3: stmt,
+                semantics_blake3: leaf.pinned_semantics_blake3().to_string(),
+                independent_kernel_verified: true,
+                export_blake3: Some(blake3::hash(exp_tag).to_hex().to_string()),
+            }
+        };
+
+        let e1 = mk_entry(LeafKernel::Fnv1aHashU8, b"r35:leaf:fnv1a");
+        let e2 = mk_entry(LeafKernel::BytesEqAvx512, b"r35:leaf:bytes_eq");
+        let wrong_hex = Blake3Hex::parse(&blake3::hash(b"r35:wrong").to_hex()).unwrap();
+
+        // 2. Digest pin on absent file fails closed with `E_PCC_LEAF_MANIFEST_PIN_MISMATCH`.
+        assert_eq!(
+            publish_leaf_provenance_manifest_for_test(
+                &manifest_path,
+                &ExpectedManifestPin::Digest(wrong_hex.clone()),
+                e1.clone(),
+            )
+            .expect_err("digest pin on absent file must fail")
+            .code,
+            "E_PCC_LEAF_MANIFEST_PIN_MISMATCH"
+        );
+
+        // 3. `absent` -> `<pin1>` succeeds and matches raw file BLAKE3.
+        let pin1 = publish_leaf_provenance_manifest_for_test(
+            &manifest_path,
+            &ExpectedManifestPin::Absent,
+            e1.clone(),
+        )
+        .expect("absent -> pin1 succeeds");
+        let disk1 = blake3::hash(&fs::read(&manifest_path).unwrap())
+            .to_hex()
+            .to_string();
+        assert_eq!(pin1, disk1);
+
+        // 4. `absent` on existing file fails closed with `E_PCC_LEAF_MANIFEST_UNEXPECTED_EXISTING`.
+        assert_eq!(
+            publish_leaf_provenance_manifest_for_test(
+                &manifest_path,
+                &ExpectedManifestPin::Absent,
+                e2.clone(),
+            )
+            .expect_err("absent on existing file must fail")
+            .code,
+            "E_PCC_LEAF_MANIFEST_UNEXPECTED_EXISTING"
+        );
+
+        // 5. Wrong prior digest fails closed with `E_PCC_LEAF_MANIFEST_PIN_MISMATCH`.
+        assert_eq!(
+            publish_leaf_provenance_manifest_for_test(
+                &manifest_path,
+                &ExpectedManifestPin::Digest(wrong_hex),
+                e2.clone(),
+            )
+            .expect_err("wrong prior pin must fail")
+            .code,
+            "E_PCC_LEAF_MANIFEST_PIN_MISMATCH"
+        );
+
+        // 6. `<pin1>` -> `<pin2>` chains cleanly!
+        let pin1_hex = Blake3Hex::parse(&pin1).unwrap();
+        let pin2 = publish_leaf_provenance_manifest_for_test(
+            &manifest_path,
+            &ExpectedManifestPin::Digest(pin1_hex),
+            e2,
+        )
+        .expect("pin1 -> pin2 succeeds");
+        let disk2 = blake3::hash(&fs::read(&manifest_path).unwrap())
+            .to_hex()
+            .to_string();
+        assert_eq!(pin2, disk2);
+        assert_ne!(pin1, pin2);
+
+        let loaded = crate::pcc_report::PinnedLeafProvenanceManifest::load_pinned(
+            &manifest_path,
+            &pin2,
+        )
+        .expect("chained leaf manifest loads cleanly");
+        assert_eq!(loaded.entries().len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

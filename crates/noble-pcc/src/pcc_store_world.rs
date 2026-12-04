@@ -43,7 +43,8 @@ use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
-    Blake3Hex, BuiltinCalleeKind, CalleeOrigin, CalleeRegistry, IsaRequirement,
+    parse_strict_json_object, validate_strict_json_object_rows, Blake3Hex, BuiltinCalleeKind,
+    CalleeOrigin, CalleeRegistry, IsaRequirement, StrictJsonError,
 };
 pub use noble_ssa::nssa_store_world_ir::CodeBodySubrange;
 use noble_ssa::nssa_store_world_ir::{
@@ -61,7 +62,10 @@ use crate::pcc_elf::{
     resolve_private_olean_cache_root, LeanTrustOptions, MAX_PCC_LINKED_TEXT_BYTES,
     PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBLEANSHARED_435_SHA256,
 };
-use crate::pcc_leaf::extract_static_pvh_vaddr_bytes;
+use crate::pcc_leaf::{
+    extract_static_pvh_vaddr_bytes, parse_expected_manifest_pin, ExpectedManifestPin,
+    ManifestFileLock,
+};
 use crate::pcc_linked::{validate_leanchecker_paranoid_output, VerifiedOleanBytes};
 
 /// Schema tag for `verify-store-world-pcc` verification receipts.
@@ -267,6 +271,10 @@ pub struct PinnedBuiltinStoreWorldEntry {
     pub stmt_blake3: String,
     pub semantics_blake3: String,
     pub independent_kernel_verified: bool,
+    /// Exact `leanexport` NDJSON BLAKE3 digest from the dual-kernel publication run (`R34 P1-B`,
+    /// `R35 P2-3`). Strict coverage reports require the matching receipt's `export_blake3`;
+    /// ordinary unlifted runs intentionally produce a distinct export digest from lifted
+    /// `--register-store` exports.
     pub export_blake3: Option<String>,
 }
 
@@ -376,102 +384,178 @@ pub fn validate_builtin_store_world_entry(
     Ok(builtin_prog)
 }
 
-/// Verifier-owned atomic writer for `PinnedBuiltinStoreWorldManifestFile` (`R34 P1-A`).
+/// Fail-closed pairing and syntax gate for `verify-store-world-pcc --write-builtin-manifest` +
+/// `--expected-builtin-sw-manifest-blake3 <HEX|absent>` (`R35 P1-1`).
+pub fn validate_builtin_sw_manifest_write_gate(
+    write_builtin_manifest: Option<&Path>,
+    expected_builtin_sw_manifest_blake3: Option<&str>,
+) -> Result<Option<ExpectedManifestPin>, PccElfError> {
+    match (write_builtin_manifest, expected_builtin_sw_manifest_blake3) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(PccElfError::new(
+            "E_PCC_BUILTIN_MANIFEST_PIN_REQUIRED",
+            "verify-store-world-pcc requires --write-builtin-manifest <PATH> and --expected-builtin-sw-manifest-blake3 <HEX|absent> to be supplied together",
+        )),
+        (Some(_), Some(raw)) => Ok(Some(parse_expected_manifest_pin(
+            raw,
+            "--expected-builtin-sw-manifest-blake3",
+            "E_PCC_BUILTIN_MANIFEST_PIN_MISMATCH",
+        )?)),
+    }
+}
+
+/// Verifier-owned locked atomic writer for `PinnedBuiltinStoreWorldManifestFile` (`R34 P1-A`,
+/// `R35 P1-1`).
 ///
-/// Appends/deduplicates `entry` into `manifest_path` (creating parent directories if needed,
-/// rejecting symlinks fail-closed), writes atomically via temp-file + rename, and returns the
-/// exact raw BLAKE3 hex digest of the written manifest JSON file (for pinning via
-/// `--expected-builtin-sw-manifest-blake3`).
-pub fn publish_builtin_store_world_manifest(
+/// Private to `pcc_store_world`: production callers can ONLY publish via verified
+/// `run_verify_store_world_pcc` / `run_verify_store_world_pcc_with_registration`.
+/// Holds an exclusive `ManifestFileLock` across the ENTIRE predecessor check -> strict JSON
+/// parse/validate -> append -> serialize -> hash -> temp write + `sync_all` -> atomic commit,
+/// returning the exact raw BLAKE3 hex digest of the committed manifest bytes.
+fn publish_builtin_store_world_manifest(
     manifest_path: &Path,
+    expected_pin: &ExpectedManifestPin,
     entry: PinnedBuiltinStoreWorldEntry,
 ) -> Result<String, PccElfError> {
     let _ = validate_builtin_store_world_entry(&entry)?;
+    let lock = ManifestFileLock::acquire(manifest_path, 100, Duration::from_millis(20))?;
+    let canon_path = lock.canon_path();
 
-    if let Some(parent) = manifest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!(
-                    "failed creating parent directory for built-in StoreWorld manifest {}: {e}",
-                    manifest_path.display()
-                ),
-            )
-        })?;
-    }
-
-    let mut file = if let Ok(meta) = fs::symlink_metadata(manifest_path) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(PccElfError::new(
-                "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
-                format!(
-                    "built-in StoreWorld manifest path {} must be a regular non-symlink file",
-                    manifest_path.display()
-                ),
-            ));
-        }
-        let existing_raw = fs::read(manifest_path).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!(
-                    "failed reading existing built-in StoreWorld manifest {}: {e}",
-                    manifest_path.display()
-                ),
-            )
-        })?;
-        let existing_val: serde_json::Value =
-            serde_json::from_slice(&existing_raw).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
+    let mut file = match expected_pin {
+        ExpectedManifestPin::Absent => match fs::symlink_metadata(canon_path) {
+            Ok(_) => {
+                return Err(PccElfError::new(
+                    "E_PCC_BUILTIN_MANIFEST_UNEXPECTED_EXISTING",
                     format!(
-                        "malformed existing built-in StoreWorld manifest {}: {e}",
-                        manifest_path.display()
+                        "built-in StoreWorld manifest {} already exists, violating --expected-builtin-sw-manifest-blake3 absent",
+                        canon_path.display()
                     ),
-                )
-            })?;
-        if let Some(arr) = existing_val.get("entries").and_then(|v| v.as_array()) {
-            for (idx, item) in arr.iter().enumerate() {
-                if let Some(obj) = item.as_object() {
-                    if !obj.contains_key("export_blake3") {
-                        return Err(PccElfError::new(
-                            "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
-                            format!(
-                                "existing built-in StoreWorld manifest {} entries[{idx}] omits required `export_blake3` JSON key",
-                                manifest_path.display()
-                            ),
-                        ));
-                    }
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                PinnedBuiltinStoreWorldManifestFile {
+                    schema: PCC_BUILTIN_SW_MANIFEST_SCHEMA.to_string(),
+                    entries: Vec::new(),
                 }
             }
-        }
-        let parsed: PinnedBuiltinStoreWorldManifestFile =
-            serde_json::from_value(existing_val).map_err(|e| {
-                PccElfError::new(
+            Err(e) => {
+                return Err(PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!(
+                        "failed stat on built-in StoreWorld manifest {}: {e}",
+                        canon_path.display()
+                    ),
+                ));
+            }
+        },
+        ExpectedManifestPin::Digest(expected_hex) => {
+            let meta = match fs::symlink_metadata(canon_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(PccElfError::new(
+                        "E_PCC_BUILTIN_MANIFEST_PIN_MISMATCH",
+                        format!(
+                            "built-in StoreWorld manifest {} does not exist (expected predecessor BLAKE3 `{}`)",
+                            canon_path.display(),
+                            expected_hex.as_str()
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    return Err(PccElfError::new(
+                        "E_PCC_TEMP_IO",
+                        format!(
+                            "failed stat on built-in StoreWorld manifest {}: {e}",
+                            canon_path.display()
+                        ),
+                    ));
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(PccElfError::new(
                     "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
                     format!(
-                        "malformed existing built-in StoreWorld manifest {}: {e}",
-                        manifest_path.display()
+                        "built-in StoreWorld manifest path {} must be a regular non-symlink file",
+                        canon_path.display()
+                    ),
+                ));
+            }
+            let existing_raw = fs::read(canon_path).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!(
+                        "failed reading existing built-in StoreWorld manifest {}: {e}",
+                        canon_path.display()
                     ),
                 )
             })?;
-        if parsed.schema != PCC_BUILTIN_SW_MANIFEST_SCHEMA {
-            return Err(PccElfError::new(
-                "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
-                format!(
-                    "existing built-in StoreWorld manifest {} has unsupported schema `{}` (expected `{PCC_BUILTIN_SW_MANIFEST_SCHEMA}`)",
-                    manifest_path.display(),
-                    parsed.schema
+            let actual_b3 = blake3::hash(&existing_raw).to_hex().to_string();
+            if actual_b3 != expected_hex.as_str() {
+                return Err(PccElfError::new(
+                    "E_PCC_BUILTIN_MANIFEST_PIN_MISMATCH",
+                    format!(
+                        "existing built-in StoreWorld manifest {} BLAKE3 `{actual_b3}` disagrees with --expected-builtin-sw-manifest-blake3 `{}`",
+                        canon_path.display(),
+                        expected_hex.as_str()
+                    ),
+                ));
+            }
+            let existing_str = std::str::from_utf8(&existing_raw).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
+                    format!(
+                        "existing built-in StoreWorld manifest {} is not valid UTF-8: {e}",
+                        canon_path.display()
+                    ),
+                )
+            })?;
+            let existing_val = parse_strict_json_object(existing_str).map_err(|e| match e {
+                StrictJsonError::DuplicateKey(k) => PccElfError::new(
+                    "E_PCC_DUPLICATE_JSON_KEY",
+                    format!(
+                        "existing built-in StoreWorld manifest {} contains duplicate JSON key `{k}`",
+                        canon_path.display()
+                    ),
                 ),
-            ));
-        }
-        for existing in &parsed.entries {
-            let _ = validate_builtin_store_world_entry(existing)?;
-        }
-        parsed
-    } else {
-        PinnedBuiltinStoreWorldManifestFile {
-            schema: PCC_BUILTIN_SW_MANIFEST_SCHEMA.to_string(),
-            entries: Vec::new(),
+                other => PccElfError::new(
+                    "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
+                    format!(
+                        "malformed existing built-in StoreWorld manifest {}: {other}",
+                        canon_path.display()
+                    ),
+                ),
+            })?;
+            validate_strict_json_object_rows(
+                &existing_val,
+                "entries",
+                Some("export_blake3"),
+                &format!("existing built-in StoreWorld manifest {}", canon_path.display()),
+            )
+            .map_err(|msg| PccElfError::new("E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST", msg))?;
+            let parsed: PinnedBuiltinStoreWorldManifestFile = serde_json::from_value(existing_val)
+                .map_err(|e| {
+                    PccElfError::new(
+                        "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
+                        format!(
+                            "malformed existing built-in StoreWorld manifest {}: {e}",
+                            canon_path.display()
+                        ),
+                    )
+                })?;
+            if parsed.schema != PCC_BUILTIN_SW_MANIFEST_SCHEMA {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
+                    format!(
+                        "existing built-in StoreWorld manifest {} has unsupported schema `{}` (expected `{PCC_BUILTIN_SW_MANIFEST_SCHEMA}`)",
+                        canon_path.display(),
+                        parsed.schema
+                    ),
+                ));
+            }
+            for existing in &parsed.entries {
+                let _ = validate_builtin_store_world_entry(existing)?;
+            }
+            parsed
         }
     };
 
@@ -488,11 +572,11 @@ pub fn publish_builtin_store_world_manifest(
     let manifest_blake3 = blake3::hash(payload.as_bytes()).to_hex().to_string();
 
     let seq = STORE_WORLD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = manifest_path
+    let file_name = canon_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("builtin-sw-manifest.json");
-    let tmp_path = manifest_path.with_file_name(format!(
+    let tmp_path = canon_path.with_file_name(format!(
         ".{file_name}.tmp.{}.{seq}",
         std::process::id()
     ));
@@ -520,17 +604,54 @@ pub fn publish_builtin_store_world_manifest(
         ));
     }
     drop(tmp);
-    fs::rename(&tmp_path, manifest_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!(
-                "failed committing built-in StoreWorld manifest {}: {e}",
-                manifest_path.display()
-            ),
-        )
-    })?;
+
+    match expected_pin {
+        ExpectedManifestPin::Absent => {
+            if let Err(e) = fs::hard_link(&tmp_path, canon_path) {
+                let _ = fs::remove_file(&tmp_path);
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Err(PccElfError::new(
+                        "E_PCC_BUILTIN_MANIFEST_UNEXPECTED_EXISTING",
+                        format!(
+                            "built-in StoreWorld manifest {} appeared concurrently, violating --expected-builtin-sw-manifest-blake3 absent",
+                            canon_path.display()
+                        ),
+                    ));
+                }
+                return Err(PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!(
+                        "failed committing new built-in StoreWorld manifest {}: {e}",
+                        canon_path.display()
+                    ),
+                ));
+            }
+            let _ = fs::remove_file(&tmp_path);
+        }
+        ExpectedManifestPin::Digest(_) => {
+            fs::rename(&tmp_path, canon_path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!(
+                        "failed committing built-in StoreWorld manifest {}: {e}",
+                        canon_path.display()
+                    ),
+                )
+            })?;
+        }
+    }
+    drop(lock);
     Ok(manifest_blake3)
+}
+
+#[cfg(test)]
+pub(crate) fn publish_builtin_store_world_manifest_for_test(
+    manifest_path: &Path,
+    expected_pin: &ExpectedManifestPin,
+    entry: PinnedBuiltinStoreWorldEntry,
+) -> Result<String, PccElfError> {
+    publish_builtin_store_world_manifest(manifest_path, expected_pin, entry)
 }
 
 /// Collect verifier-emitted canonical call-site entries (`site_0`, `site_1`, ...) for a built-in
@@ -724,8 +845,12 @@ pub struct VerifyStoreWorldPccArgs {
     /// (unless `--callee-store` + `--expected-callee-store-blake3` targets the exact same file).
     pub expected_dest_store_blake3: Option<String>,
     /// Optional non-callable Built-In `StoreWorld` manifest output path
-    /// (`--write-builtin-manifest <PATH>`, `R34 P1-A`; ONLY for built-in `wire_echo_be`/`kv_wire_tx`).
+    /// (`--write-builtin-manifest <PATH>`, `R34 P1-A`, `R35 P1-1`; ONLY for built-in
+    /// `wire_echo_be`/`kv_wire_tx`). MUST be paired with `expected_builtin_sw_manifest_blake3`.
     pub write_builtin_manifest: Option<PathBuf>,
+    /// Required predecessor pin (`absent|<64-hex>`) when `write_builtin_manifest` is set
+    /// (`--expected-builtin-sw-manifest-blake3 <HEX|absent>`, `R35 P1-1`).
+    pub expected_builtin_sw_manifest_blake3: Option<String>,
     pub independent_kernel: bool,
     pub timeout_ms: u64,
     pub trust: LeanTrustOptions,
@@ -880,6 +1005,12 @@ pub struct StoreWorldIndependentKernelReport {
     pub nanoda_stack_size_bytes: u64,
     pub leanexport_ms: u64,
     pub exported_bytes: usize,
+    /// Exact BLAKE3 digest of the `leanexport` NDJSON payload for this verification run (`R35 P2-3`).
+    ///
+    /// When `--register-store` is used, `StoreWorldCalleeRecord.export_blake3` pins this exact
+    /// lifted registration export digest; strict coverage reports therefore require the matching
+    /// registration receipt's `export_blake3` (ordinary unlifted verification runs intentionally
+    /// produce a distinct export digest).
     pub export_blake3: String,
     pub export_format_version: String,
     pub axioms: Vec<String>,
@@ -995,6 +1126,11 @@ pub struct VerifyStoreWorldPccReceipt {
     pub authenticated_base_olean_pins: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub independent_kernel_recheck: Option<StoreWorldIndependentKernelReport>,
+    /// Exact raw BLAKE3 digest of the committed `PinnedBuiltinStoreWorldManifestFile` written
+    /// when `--write-builtin-manifest` + `--expected-builtin-sw-manifest-blake3` was supplied
+    /// (`R35 P1-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_manifest_blake3: Option<String>,
 }
 
 /// Metadata emitted when `verify-store-world-pcc --register-store` atomically publishes a
@@ -5705,10 +5841,14 @@ pub fn run_verify_store_world_pcc_with_registration(
     ),
     PccElfError,
 > {
+    let expected_builtin_manifest_pin = validate_builtin_sw_manifest_write_gate(
+        args.write_builtin_manifest.as_deref(),
+        args.expected_builtin_sw_manifest_blake3.as_deref(),
+    )?;
     if matches!(args.spec, StoreWorldVerifySpec::Builtin(_)) && args.register_store.is_some() {
         return Err(PccElfError::new(
             "E_PCC_REGISTER_REQUIRES_SSA",
-            "--register-store accepts ONLY genuine `ssa:<fn_name>` StoreWorld programs; built-in programs (`wire_echo_be` / `kv_wire_tx`) must use --write-builtin-manifest <PATH>",
+            "--register-store accepts ONLY genuine `ssa:<fn_name>` StoreWorld programs; built-in programs (`wire_echo_be` / `kv_wire_tx`) must use --write-builtin-manifest <PATH> --expected-builtin-sw-manifest-blake3 <HEX|absent>",
         ));
     }
     if matches!(args.spec, StoreWorldVerifySpec::SsaFile(_)) && args.write_builtin_manifest.is_some()
@@ -6165,6 +6305,10 @@ pub fn run_verify_store_world_pcc_with_registration(
                 "missing preflight StoreWorldPriorPin for --register-store",
             )
         })?;
+        // R35 P2-3: `export_blake3` pins the exact lifted `--register-store` `leanexport` digest;
+        // strict coverage reports therefore require the matching registration receipt's
+        // `export_blake3` (ordinary unlifted verification proofs intentionally produce a distinct
+        // export digest).
         let (rec, contract_digest, store_index_blake3) =
             publish_store_world_record(PublishStoreWorldRecordParams {
                 register_store_path: reg_store_path,
@@ -6196,7 +6340,10 @@ pub fn run_verify_store_world_pcc_with_registration(
     let linked_text_blake3 = hash_pcc_text_bytes(linked_image_bytes);
     let raw_linked_text_blake3 = blake3::hash(linked_image_bytes).to_hex().to_string();
 
-    if let Some(ref manifest_path) = args.write_builtin_manifest {
+    let builtin_manifest_blake3 = if let (Some(ref manifest_path), Some(ref expected_pin)) = (
+        &args.write_builtin_manifest,
+        &expected_builtin_manifest_pin,
+    ) {
         let body_subranges = compute_store_world_body_subranges(
             witness.caller_len,
             linked_image_bytes.len(),
@@ -6217,8 +6364,9 @@ pub fn run_verify_store_world_pcc_with_registration(
         } else {
             None
         };
-        let _ = publish_builtin_store_world_manifest(
+        let committed_b3 = publish_builtin_store_world_manifest(
             manifest_path,
+            expected_pin,
             PinnedBuiltinStoreWorldEntry {
                 program: program_label.clone(),
                 fn_name: default_symbol.clone(),
@@ -6232,7 +6380,10 @@ pub fn run_verify_store_world_pcc_with_registration(
                 export_blake3,
             },
         )?;
-    }
+        Some(committed_b3)
+    } else {
+        None
+    };
     let transitive_isa_required = compute_store_world_transitive_isa_required(
         &verified_callees,
         parsed_opt.as_ref(),
@@ -6287,6 +6438,7 @@ pub fn run_verify_store_world_pcc_with_registration(
             base_olean_pins,
             authenticated_base_olean_pins,
             independent_kernel_recheck,
+            builtin_manifest_blake3,
         },
         registered_receipt,
     ))
@@ -7693,6 +7845,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
             register_store: None,
             expected_dest_store_blake3: None,
             write_builtin_manifest: None,
+            expected_builtin_sw_manifest_blake3: None,
             independent_kernel: false,
             timeout_ms: 10_000,
             trust: LeanTrustOptions::default(),
@@ -8514,6 +8667,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 leanexport_sha256: crate::pcc_elf::PINNED_LEANEXPORT_435_SHA256.to_string(),
                 nanoda_sha256: crate::pcc_elf::PINNED_NANODA_435_SHA256.to_string(),
             }),
+            builtin_manifest_blake3: None,
         };
         let receipt_json = serde_json::to_string(&receipt).unwrap();
         let report = crate::pcc_report::build_coverage_report_with_authority(
@@ -8728,6 +8882,7 @@ fn wire_echo_be(buf.u8 %a, %b: i64) -> i64 {
         let manifest_path = sandbox.cwd.join("builtin-sw-manifest.json");
         let manifest_b3 = publish_builtin_store_world_manifest(
             &manifest_path,
+            &ExpectedManifestPin::Absent,
             PinnedBuiltinStoreWorldEntry {
                 program: StoreWorldProgram::WireEchoBe.canonical_name().to_string(),
                 fn_name: "wire_echo_be".to_string(),
@@ -8838,6 +8993,7 @@ fn wire_echo_be(buf.u8 %a, %b: i64) -> i64 {
                 leanexport_sha256: crate::pcc_elf::PINNED_LEANEXPORT_435_SHA256.to_string(),
                 nanoda_sha256: crate::pcc_elf::PINNED_NANODA_435_SHA256.to_string(),
             }),
+            builtin_manifest_blake3: None,
         };
         let receipt_json = serde_json::to_string(&receipt).unwrap();
         let report = crate::pcc_report::build_coverage_report_with_authority(
@@ -8960,5 +9116,159 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
             d_x, d_y,
             "compute_store_world_callee_contract_digest MUST cryptographically bind export_blake3"
         );
+    }
+
+    #[test]
+    fn r35_p1_1_builtin_sw_manifest_predecessor_pin_and_chaining() {
+        let sandbox = StoreWorldSandbox::create("r35_p1_1_builtin_pin").expect("sandbox");
+        let manifest_path = sandbox.cwd.join("builtin-sw-manifest.json");
+
+        // 1. Unpaired flags fail closed with `E_PCC_BUILTIN_MANIFEST_PIN_REQUIRED`
+        //    (both via gate helper AND via `run_verify_store_world_pcc`!).
+        assert_eq!(
+            validate_builtin_sw_manifest_write_gate(Some(&manifest_path), None)
+                .expect_err("write path without pin must fail")
+                .code,
+            "E_PCC_BUILTIN_MANIFEST_PIN_REQUIRED"
+        );
+        assert_eq!(
+            validate_builtin_sw_manifest_write_gate(None, Some("absent"))
+                .expect_err("pin without write path must fail")
+                .code,
+            "E_PCC_BUILTIN_MANIFEST_PIN_REQUIRED"
+        );
+        let unpaired_args = VerifyStoreWorldPccArgs {
+            spec: StoreWorldVerifySpec::Builtin(StoreWorldProgram::WireEchoBe),
+            elf_path: sandbox.cwd.join("nonexistent.elf"),
+            witness_path: sandbox.cwd.join("nonexistent.witness.json"),
+            elf_symbol: None,
+            vaddr: None,
+            proof_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../verification/gpu-lower/proofs"),
+            lean_bin: PathBuf::from(crate::pcc_elf::DEFAULT_LEAN_BIN),
+            olean_dir: None,
+            callee_store: None,
+            expected_callee_store_blake3: None,
+            require_pinned_store: false,
+            allow_unpinned_callee_store: false,
+            register_store: None,
+            expected_dest_store_blake3: None,
+            write_builtin_manifest: Some(manifest_path.clone()),
+            expected_builtin_sw_manifest_blake3: None,
+            independent_kernel: false,
+            timeout_ms: 10_000,
+            trust: LeanTrustOptions::default(),
+        };
+        assert_eq!(
+            run_verify_store_world_pcc(&unpaired_args)
+                .expect_err("unpaired write_builtin_manifest must fail preflight")
+                .code,
+            "E_PCC_BUILTIN_MANIFEST_PIN_REQUIRED"
+        );
+
+        let echo_bytes = [0x48u8, 0x31, 0xc0, 0xc3];
+        let kv_bytes = [0x48u8, 0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00, 0xc3];
+        let entry1 = PinnedBuiltinStoreWorldEntry {
+            program: StoreWorldProgram::WireEchoBe.canonical_name().to_string(),
+            fn_name: "wire_echo_be".to_string(),
+            code_blake3: hash_pcc_text_bytes(&echo_bytes),
+            raw_text_blake3: blake3::hash(&echo_bytes).to_hex().to_string(),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: echo_bytes.len() as u64,
+            }],
+            static_stack_bound_bytes: StoreWorldProgram::WireEchoBe
+                .expected_static_stack_bound_bytes(),
+            stmt_blake3: blake3::hash(b"r35:p1_1:echo:stmt").to_hex().to_string(),
+            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            independent_kernel_verified: true,
+            export_blake3: Some(blake3::hash(b"r35:p1_1:echo:exp").to_hex().to_string()),
+        };
+        let entry2 = PinnedBuiltinStoreWorldEntry {
+            program: StoreWorldProgram::KvWireTx.canonical_name().to_string(),
+            fn_name: "kv_wire_tx".to_string(),
+            code_blake3: hash_pcc_text_bytes(&kv_bytes),
+            raw_text_blake3: blake3::hash(&kv_bytes).to_hex().to_string(),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: kv_bytes.len() as u64,
+            }],
+            static_stack_bound_bytes: StoreWorldProgram::KvWireTx
+                .expected_static_stack_bound_bytes(),
+            stmt_blake3: blake3::hash(b"r35:p1_1:kv:stmt").to_hex().to_string(),
+            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            independent_kernel_verified: true,
+            export_blake3: Some(blake3::hash(b"r35:p1_1:kv:exp").to_hex().to_string()),
+        };
+        let wrong_hex = Blake3Hex::parse(&blake3::hash(b"r35:p1_1:wrong").to_hex()).unwrap();
+
+        // 2. Digest pin on absent destination fails closed (`E_PCC_BUILTIN_MANIFEST_PIN_MISMATCH`).
+        assert_eq!(
+            publish_builtin_store_world_manifest_for_test(
+                &manifest_path,
+                &ExpectedManifestPin::Digest(wrong_hex.clone()),
+                entry1.clone(),
+            )
+            .expect_err("digest pin on absent file must fail")
+            .code,
+            "E_PCC_BUILTIN_MANIFEST_PIN_MISMATCH"
+        );
+
+        // 3. `absent` -> `<pin1>` succeeds and matches raw file BLAKE3.
+        let pin1 = publish_builtin_store_world_manifest_for_test(
+            &manifest_path,
+            &ExpectedManifestPin::Absent,
+            entry1,
+        )
+        .expect("absent -> pin1 succeeds");
+        let disk1 = blake3::hash(&fs::read(&manifest_path).unwrap())
+            .to_hex()
+            .to_string();
+        assert_eq!(pin1, disk1);
+
+        // 4. `absent` on existing file fails closed (`E_PCC_BUILTIN_MANIFEST_UNEXPECTED_EXISTING`).
+        assert_eq!(
+            publish_builtin_store_world_manifest_for_test(
+                &manifest_path,
+                &ExpectedManifestPin::Absent,
+                entry2.clone(),
+            )
+            .expect_err("absent on existing manifest must fail")
+            .code,
+            "E_PCC_BUILTIN_MANIFEST_UNEXPECTED_EXISTING"
+        );
+
+        // 5. Wrong prior digest fails closed (`E_PCC_BUILTIN_MANIFEST_PIN_MISMATCH`).
+        assert_eq!(
+            publish_builtin_store_world_manifest_for_test(
+                &manifest_path,
+                &ExpectedManifestPin::Digest(wrong_hex),
+                entry2.clone(),
+            )
+            .expect_err("wrong prior pin must fail")
+            .code,
+            "E_PCC_BUILTIN_MANIFEST_PIN_MISMATCH"
+        );
+
+        // 6. `<pin1>` -> `<pin2>` chains cleanly and authenticates via `load_pinned`!
+        let pin1_hex = Blake3Hex::parse(&pin1).unwrap();
+        let pin2 = publish_builtin_store_world_manifest_for_test(
+            &manifest_path,
+            &ExpectedManifestPin::Digest(pin1_hex),
+            entry2,
+        )
+        .expect("pin1 -> pin2 succeeds");
+        let disk2 = blake3::hash(&fs::read(&manifest_path).unwrap())
+            .to_hex()
+            .to_string();
+        assert_eq!(pin2, disk2);
+        assert_ne!(pin1, pin2);
+
+        let loaded = crate::pcc_report::PinnedBuiltinStoreWorldManifest::load_pinned(
+            &manifest_path,
+            &pin2,
+        )
+        .expect("chained built-in SW manifest loads cleanly");
+        assert_eq!(loaded.entries().len(), 2);
     }
 }

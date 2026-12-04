@@ -445,6 +445,12 @@ pub struct LinkedNanodaReport {
     pub leanchecker_paranoid_sha256: String,
     pub leanexport_ms: u64,
     pub exported_bytes: usize,
+    /// Exact BLAKE3 digest of the `leanexport` NDJSON payload for this verification run (`R35 P2-3`).
+    ///
+    /// When `--register-store` is used, `CalleeRecord.export_blake3` pins this exact lifted
+    /// registration export digest; strict coverage reports therefore require the matching
+    /// registration receipt's `export_blake3` (ordinary unlifted verification runs intentionally
+    /// produce a distinct export digest).
     pub export_blake3: String,
     pub export_format_version: String,
     pub axioms: Vec<String>,
@@ -5275,6 +5281,10 @@ pub fn run_verify_linked_pcc_with_profile(
         // (ZERO re-read from external `store_olean_dir`!).
         let verified_olean = VerifiedOleanBytes::from_private_sandbox_build(&compiled_olean)?;
         let olean_blake3 = verified_olean.blake3().to_string();
+        // R35 P2-3: `export_blake3` pins the exact lifted `--register-store` `leanexport` digest;
+        // strict coverage reports therefore require the matching registration receipt's
+        // `export_blake3` (ordinary unlifted verification proofs intentionally produce a distinct
+        // export digest).
         let ind_export_blake3 = independent_kernel_recheck
             .as_ref()
             .map(|r| r.export_blake3.clone())

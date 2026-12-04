@@ -34,8 +34,8 @@ use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
-    hex_to_bytes, Blake3Hex, CalleeOrigin, CalleeRecord, CalleeRegistry, ContractRegistry,
-    ResolvedCallee,
+    hex_to_bytes, parse_strict_json_object, validate_strict_json_object_rows, Blake3Hex,
+    CalleeOrigin, CalleeRecord, CalleeRegistry, ContractRegistry, ResolvedCallee, StrictJsonError,
 };
 use noble_ssa::nssa_store_world_ir::{
     StoreWorldCalleeOrigin, StoreWorldCalleeRecord, StoreWorldCalleeStore,
@@ -52,8 +52,12 @@ use crate::pcc_elf::{
 use crate::pcc_leaf::{
     canonical_leaf_text_hex, compute_leaf_ssa_blake3, compute_leaf_stmt_blake3,
     enforce_static_pvh_vaddr_policy, is_pinned_leaf_semantics, render_leaf_verification_lean,
-    LeafKernel, VerifyLeafPccReceipt, LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL,
-    LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR, PCC_LEAF_RECEIPT_SCHEMA,
+    validate_leaf_provenance_entry, LeafKernel, VerifyLeafPccReceipt,
+    LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL, LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR,
+    PCC_LEAF_RECEIPT_SCHEMA,
+};
+pub use crate::pcc_leaf::{
+    PinnedLeafProvenanceEntry, PinnedLeafProvenanceManifestFile, PCC_LEAF_MANIFEST_SCHEMA,
 };
 use crate::pcc_linked::{
     collect_verified_linked_call_sites, compute_static_step_bound_opt, VerifiedCallSiteInfo,
@@ -348,6 +352,12 @@ pub struct CoverageReportArgs {
     /// Explicit 64-hex BLAKE3 pin of the `verify-elf-pcc` scalar proof manifest JSON
     /// (`--expected-scalar-manifest-blake3 <64-HEX>`, `R33 P1-1`).
     pub expected_scalar_manifest_blake3: Option<String>,
+    /// Optional canonical leaf provenance manifest path (`--leaf-manifest <PATH>`, `R35 P1-2`).
+    /// MUST be paired with `expected_leaf_manifest_blake3` (`E_PCC_REPORT_UNPINNED_STORE` otherwise).
+    pub leaf_manifest: Option<PathBuf>,
+    /// Explicit 64-hex BLAKE3 pin of the canonical leaf provenance manifest JSON
+    /// (`--expected-leaf-manifest-blake3 <64-HEX>`, `R35 P1-2`).
+    pub expected_leaf_manifest_blake3: Option<String>,
 }
 
 /// Hash-pinned scalar `CalleeRegistry` whose on-disk store index JSON was verified against an
@@ -582,32 +592,38 @@ impl PinnedBuiltinStoreWorldManifest {
             ));
         }
 
-        let raw_val: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|e| {
+        let raw_str = std::str::from_utf8(&raw_bytes).map_err(|e| {
             PccElfError::new(
                 "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
                 format!(
-                    "failed parsing pinned built-in StoreWorld manifest {}: {e}",
+                    "pinned built-in StoreWorld manifest {} is not valid UTF-8: {e}",
                     manifest_path.display()
                 ),
             )
         })?;
-        // R34 P2-1: Serde silently fills omitted `Option<String>` keys with `None`; reject any
-        // entry omitting `"export_blake3"` BEFORE typed deserialization!
-        if let Some(entries_arr) = raw_val.get("entries").and_then(|v| v.as_array()) {
-            for (idx, item) in entries_arr.iter().enumerate() {
-                if let Some(obj) = item.as_object() {
-                    if !obj.contains_key("export_blake3") {
-                        return Err(PccElfError::new(
-                            "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
-                            format!(
-                                "pinned built-in StoreWorld manifest {} entries[{idx}] omits required `export_blake3` JSON key (use `\"export_blake3\": null` when independent_kernel_verified=false)",
-                                manifest_path.display()
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
+        let raw_val = parse_strict_json_object(raw_str).map_err(|e| match e {
+            StrictJsonError::DuplicateKey(k) => PccElfError::new(
+                "E_PCC_DUPLICATE_JSON_KEY",
+                format!(
+                    "pinned built-in StoreWorld manifest {} contains duplicate JSON object key `{k}`",
+                    manifest_path.display()
+                ),
+            ),
+            other => PccElfError::new(
+                "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
+                format!(
+                    "failed parsing pinned built-in StoreWorld manifest {}: {other}",
+                    manifest_path.display()
+                ),
+            ),
+        })?;
+        validate_strict_json_object_rows(
+            &raw_val,
+            "entries",
+            Some("export_blake3"),
+            &format!("pinned built-in StoreWorld manifest {}", manifest_path.display()),
+        )
+        .map_err(|msg| PccElfError::new("E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST", msg))?;
         let file: PinnedBuiltinStoreWorldManifestFile =
             serde_json::from_value(raw_val).map_err(|e| {
                 PccElfError::new(
@@ -757,32 +773,38 @@ impl PinnedMemProofManifest {
             ));
         }
 
-        let raw_val: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|e| {
+        let raw_str = std::str::from_utf8(&raw_bytes).map_err(|e| {
             PccElfError::new(
                 "E_PCC_REPORT_STORE_LOAD",
                 format!(
-                    "failed parsing pinned mem manifest {}: {e}",
+                    "pinned mem manifest {} is not valid UTF-8: {e}",
                     manifest_path.display()
                 ),
             )
         })?;
-        // R34 P2-1: Serde silently fills omitted `Option<String>` keys with `None`; reject any
-        // entry omitting `"export_blake3"` BEFORE typed deserialization!
-        if let Some(entries_arr) = raw_val.get("entries").and_then(|v| v.as_array()) {
-            for (idx, item) in entries_arr.iter().enumerate() {
-                if let Some(obj) = item.as_object() {
-                    if !obj.contains_key("export_blake3") {
-                        return Err(PccElfError::new(
-                            "E_PCC_REPORT_INVALID_MEM_MANIFEST",
-                            format!(
-                                "pinned mem manifest {} entries[{idx}] omits required `export_blake3` JSON key (use `\"export_blake3\": null` when independent_kernel_verified=false)",
-                                manifest_path.display()
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
+        let raw_val = parse_strict_json_object(raw_str).map_err(|e| match e {
+            StrictJsonError::DuplicateKey(k) => PccElfError::new(
+                "E_PCC_DUPLICATE_JSON_KEY",
+                format!(
+                    "pinned mem manifest {} contains duplicate JSON object key `{k}`",
+                    manifest_path.display()
+                ),
+            ),
+            other => PccElfError::new(
+                "E_PCC_REPORT_INVALID_MEM_MANIFEST",
+                format!(
+                    "failed parsing pinned mem manifest {}: {other}",
+                    manifest_path.display()
+                ),
+            ),
+        })?;
+        validate_strict_json_object_rows(
+            &raw_val,
+            "entries",
+            Some("export_blake3"),
+            &format!("pinned mem manifest {}", manifest_path.display()),
+        )
+        .map_err(|msg| PccElfError::new("E_PCC_REPORT_INVALID_MEM_MANIFEST", msg))?;
         let file: PinnedMemProofManifestFile = serde_json::from_value(raw_val).map_err(|e| {
             PccElfError::new(
                 "E_PCC_REPORT_STORE_LOAD",
@@ -941,8 +963,40 @@ impl PinnedScalarElfProofManifest {
             ));
         }
 
+        let raw_str = std::str::from_utf8(&raw_bytes).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_REPORT_STORE_LOAD",
+                format!(
+                    "pinned scalar ELF manifest {} is not valid UTF-8: {e}",
+                    manifest_path.display()
+                ),
+            )
+        })?;
+        let raw_val = parse_strict_json_object(raw_str).map_err(|e| match e {
+            StrictJsonError::DuplicateKey(k) => PccElfError::new(
+                "E_PCC_DUPLICATE_JSON_KEY",
+                format!(
+                    "pinned scalar ELF manifest {} contains duplicate JSON object key `{k}`",
+                    manifest_path.display()
+                ),
+            ),
+            other => PccElfError::new(
+                "E_PCC_REPORT_STORE_LOAD",
+                format!(
+                    "failed parsing pinned scalar ELF manifest {}: {other}",
+                    manifest_path.display()
+                ),
+            ),
+        })?;
+        validate_strict_json_object_rows(
+            &raw_val,
+            "entries",
+            None,
+            &format!("pinned scalar ELF manifest {}", manifest_path.display()),
+        )
+        .map_err(|msg| PccElfError::new("E_PCC_REPORT_STORE_LOAD", msg))?;
         let file: PinnedScalarElfProofManifestFile =
-            serde_json::from_slice(&raw_bytes).map_err(|e| {
+            serde_json::from_value(raw_val).map_err(|e| {
                 PccElfError::new(
                     "E_PCC_REPORT_STORE_LOAD",
                     format!(
@@ -1015,6 +1069,155 @@ impl PinnedScalarElfProofManifest {
     }
 }
 
+/// Hash-pinned canonical leaf provenance manifest (`noble-pcc-leaf-manifest/v1`) whose raw on-disk
+/// JSON was authenticated against an explicit external 64-hex BLAKE3 pin
+/// (`--expected-leaf-manifest-blake3`, `R35 P1-2`).
+///
+/// Private fields + verified constructor make unpinned leaf provenance manifests unrepresentable
+/// at compile time.
+#[derive(Clone, Debug)]
+pub struct PinnedLeafProvenanceManifest {
+    entries: Vec<PinnedLeafProvenanceEntry>,
+    manifest_blake3: String,
+}
+
+impl PinnedLeafProvenanceManifest {
+    /// Load a `PinnedLeafProvenanceManifestFile` from disk and authenticate its raw on-disk bytes
+    /// against `expected_blake3` (single-read, zero TOCTOU), enforcing strict JSON object syntax,
+    /// zero duplicate JSON keys (`E_PCC_DUPLICATE_JSON_KEY`), explicit `"export_blake3"` key
+    /// presence (`R35 P2-1`), unique `leaf_name`, canonical leaf `stmt_blake3` &
+    /// `semantics_blake3`, and `independent_kernel_verified == export_blake3.is_some()` fail-closed.
+    pub fn load_pinned(manifest_path: &Path, expected_blake3: &str) -> Result<Self, PccElfError> {
+        let expected_hex = Blake3Hex::parse(expected_blake3).map_err(|_| {
+            PccElfError::new(
+                "E_PCC_REPORT_UNPINNED_STORE",
+                format!(
+                    "invalid --expected-leaf-manifest-blake3 `{expected_blake3}` (expected 64-hex BLAKE3 digest)"
+                ),
+            )
+        })?;
+        validate_non_placeholder_digest(expected_hex.as_str(), "expected_leaf_manifest_blake3")
+            .map_err(|e| PccElfError::new("E_PCC_REPORT_UNPINNED_STORE", e.message))?;
+
+        let raw_bytes = fs::read(manifest_path).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_REPORT_STORE_LOAD",
+                format!(
+                    "failed reading pinned leaf manifest {}: {e}",
+                    manifest_path.display()
+                ),
+            )
+        })?;
+        let actual_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
+        if actual_blake3 != expected_hex.as_str() {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_STORE_PIN_MISMATCH",
+                format!(
+                    "leaf manifest {} BLAKE3 `{actual_blake3}` disagrees with --expected-leaf-manifest-blake3 `{}`",
+                    manifest_path.display(),
+                    expected_hex.as_str()
+                ),
+            ));
+        }
+
+        let raw_str = std::str::from_utf8(&raw_bytes).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                format!(
+                    "pinned leaf manifest {} is not valid UTF-8: {e}",
+                    manifest_path.display()
+                ),
+            )
+        })?;
+        let raw_val = parse_strict_json_object(raw_str).map_err(|e| match e {
+            StrictJsonError::DuplicateKey(k) => PccElfError::new(
+                "E_PCC_DUPLICATE_JSON_KEY",
+                format!(
+                    "pinned leaf manifest {} contains duplicate JSON object key `{k}`",
+                    manifest_path.display()
+                ),
+            ),
+            other => PccElfError::new(
+                "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                format!(
+                    "failed parsing pinned leaf manifest {}: {other}",
+                    manifest_path.display()
+                ),
+            ),
+        })?;
+        validate_strict_json_object_rows(
+            &raw_val,
+            "entries",
+            Some("export_blake3"),
+            &format!("pinned leaf manifest {}", manifest_path.display()),
+        )
+        .map_err(|msg| PccElfError::new("E_PCC_REPORT_INVALID_LEAF_MANIFEST", msg))?;
+
+        let file: PinnedLeafProvenanceManifestFile =
+            serde_json::from_value(raw_val).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                    format!(
+                        "failed deserializing pinned leaf manifest {}: {e}",
+                        manifest_path.display()
+                    ),
+                )
+            })?;
+        if file.schema != PCC_LEAF_MANIFEST_SCHEMA {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                format!(
+                    "pinned leaf manifest {} has unsupported schema `{}` (expected `{PCC_LEAF_MANIFEST_SCHEMA}`)",
+                    manifest_path.display(),
+                    file.schema
+                ),
+            ));
+        }
+        let mut seen_leaves = BTreeSet::new();
+        for entry in &file.entries {
+            let _ = validate_leaf_provenance_entry(entry)?;
+            if !seen_leaves.insert(entry.leaf_name.as_str()) {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                    format!(
+                        "pinned leaf manifest {} contains duplicate leaf_name `{}`",
+                        manifest_path.display(),
+                        entry.leaf_name
+                    ),
+                ));
+            }
+            validate_non_placeholder_digest(&entry.stmt_blake3, "leaf_manifest.stmt_blake3")
+                .map_err(|e| PccElfError::new("E_PCC_REPORT_INVALID_LEAF_MANIFEST", e.message))?;
+            validate_non_placeholder_digest(
+                &entry.semantics_blake3,
+                "leaf_manifest.semantics_blake3",
+            )
+            .map_err(|e| PccElfError::new("E_PCC_REPORT_INVALID_LEAF_MANIFEST", e.message))?;
+            if let Some(ref exp_b3) = entry.export_blake3 {
+                validate_non_placeholder_digest(exp_b3, "leaf_manifest.export_blake3").map_err(
+                    |e| PccElfError::new("E_PCC_REPORT_INVALID_LEAF_MANIFEST", e.message),
+                )?;
+            }
+        }
+        Ok(Self {
+            entries: file.entries,
+            manifest_blake3: actual_blake3,
+        })
+    }
+
+    pub fn manifest_blake3(&self) -> &str {
+        &self.manifest_blake3
+    }
+
+    pub fn entries(&self) -> &[PinnedLeafProvenanceEntry] {
+        &self.entries
+    }
+
+    pub fn find_leaf(&self, leaf_name: &str) -> Option<&PinnedLeafProvenanceEntry> {
+        self.entries.iter().find(|e| e.leaf_name == leaf_name)
+    }
+}
+
 /// Optional CLI-supplied store and proof-manifest pins loaded by `PinnedLayoutAuthority::from_cli_pins`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CliPinSpecs<'a> {
@@ -1028,6 +1231,8 @@ pub struct CliPinSpecs<'a> {
     pub expected_mem_manifest_blake3: Option<&'a str>,
     pub scalar_manifest: Option<&'a Path>,
     pub expected_scalar_manifest_blake3: Option<&'a str>,
+    pub leaf_manifest: Option<&'a Path>,
+    pub expected_leaf_manifest_blake3: Option<&'a str>,
 }
 
 /// Compile-time-enforced authoritative layout and proof-manifest anchor for ALL 5 receipt schemas
@@ -1058,6 +1263,7 @@ pub struct PinnedLayoutAuthority {
     pinned_builtin_sw_manifest: Option<PinnedBuiltinStoreWorldManifest>,
     pinned_mem_manifest: Option<PinnedMemProofManifest>,
     pinned_scalar_manifest: Option<PinnedScalarElfProofManifest>,
+    pinned_leaf_manifest: Option<PinnedLeafProvenanceManifest>,
 }
 
 impl PinnedLayoutAuthority {
@@ -1071,6 +1277,7 @@ impl PinnedLayoutAuthority {
             pinned_builtin_sw_manifest: None,
             pinned_mem_manifest: None,
             pinned_scalar_manifest: None,
+            pinned_leaf_manifest: None,
         }
     }
 
@@ -1086,6 +1293,7 @@ impl PinnedLayoutAuthority {
             pinned_builtin_sw_manifest: None,
             pinned_mem_manifest: None,
             pinned_scalar_manifest: None,
+            pinned_leaf_manifest: None,
         }
     }
 
@@ -1110,6 +1318,12 @@ impl PinnedLayoutAuthority {
         self
     }
 
+    /// Attach an already-authenticated hash-pinned `PinnedLeafProvenanceManifest` (`R35 P1-2`).
+    pub fn with_leaf_manifest(mut self, manifest: Option<PinnedLeafProvenanceManifest>) -> Self {
+        self.pinned_leaf_manifest = manifest;
+        self
+    }
+
     /// Load and authenticate optional CLI-supplied callee stores and proof manifests, failing
     /// closed with `E_PCC_REPORT_UNPINNED_STORE` whenever a path is provided without its expected
     /// BLAKE3 pin or vice versa.
@@ -1125,6 +1339,8 @@ impl PinnedLayoutAuthority {
             expected_mem_manifest_blake3,
             scalar_manifest,
             expected_scalar_manifest_blake3,
+            leaf_manifest,
+            expected_leaf_manifest_blake3,
         } = *pins;
         let pinned_linked = match (callee_store, expected_callee_store_blake3) {
             (Some(path), Some(pin)) => Some(PinnedCalleeStore::load_pinned(path, pin)?),
@@ -1228,10 +1444,32 @@ impl PinnedLayoutAuthority {
                 ));
             }
         };
+        let pinned_leaf = match (leaf_manifest, expected_leaf_manifest_blake3) {
+            (Some(path), Some(pin)) => {
+                Some(PinnedLeafProvenanceManifest::load_pinned(path, pin)?)
+            }
+            (None, None) => None,
+            (Some(path), None) => {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_UNPINNED_STORE",
+                    format!(
+                        "--leaf-manifest {} requires --expected-leaf-manifest-blake3 <64-HEX>",
+                        path.display()
+                    ),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_UNPINNED_STORE",
+                    "--expected-leaf-manifest-blake3 requires --leaf-manifest <PATH>",
+                ));
+            }
+        };
         Ok(Self::new(pinned_linked, pinned_sw)
             .with_builtin_sw_manifest(pinned_builtin_sw)
             .with_mem_manifest(pinned_mem)
-            .with_scalar_manifest(pinned_scalar))
+            .with_scalar_manifest(pinned_scalar)
+            .with_leaf_manifest(pinned_leaf))
     }
 
     pub fn callee_store(&self) -> Option<&PinnedCalleeStore> {
@@ -1252,6 +1490,10 @@ impl PinnedLayoutAuthority {
 
     pub fn pinned_scalar_manifest(&self) -> Option<&PinnedScalarElfProofManifest> {
         self.pinned_scalar_manifest.as_ref()
+    }
+
+    pub fn pinned_leaf_manifest(&self) -> Option<&PinnedLeafProvenanceManifest> {
+        self.pinned_leaf_manifest.as_ref()
     }
 }
 
@@ -1351,6 +1593,12 @@ pub fn parse_elf64_loader_view(bytes: &[u8]) -> Result<LoaderViewElf, PccElfErro
     let e_phnum = read_u16_le(bytes, 56)
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phnum"))?;
 
+    if e_version != u32::from(EV_CURRENT) {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_VERSION",
+            format!("unsupported ELF e_version {e_version} (expected EV_CURRENT=1)"),
+        ));
+    }
     if e_machine != EM_X86_64 {
         return Err(PccElfError::new(
             "E_PCC_UNSUPPORTED_ARCH",
@@ -2480,6 +2728,146 @@ enum AuthenticatedOuterLayout {
     PinnedCompositeWithCallees { derived_step_bound: Option<u64> },
 }
 
+/// Enforce canonical leaf dual-kernel export provenance against `PinnedLeafProvenanceManifest`
+/// identically on BOTH `PCC_LEAF_RECEIPT_SCHEMA` and the linked compiled-in atomic-leaf route
+/// (`R35 P1-2`):
+/// - When `authority.pinned_leaf_manifest` is `Some(manifest)`:
+///   - Lookup `leaf.canonical_name()`. If absent: fail closed `E_PCC_REPORT_LEAF_PROVENANCE_UNPINNED`
+///     when `require_independent_kernel`, or return `Ok(false)` in non-strict mode.
+///   - Verify `entry.stmt_blake3 == expected_stmt` and
+///     `entry.semantics_blake3 == leaf.pinned_semantics_blake3()`.
+///   - If `!entry.independent_kernel_verified`: fail closed `E_PCC_REPORT_PROVENANCE_UNPINNED`
+///     when `require_independent_kernel`, or force `Ok(false)` in non-strict mode.
+///   - If `entry.independent_kernel_verified`: require `enforce_receipt_provenance(..., true)` to
+///     pass AND `ind_recheck.export_blake3 == entry.export_blake3.unwrap()` (else fail closed
+///     `E_PCC_REPORT_EXPORT_MISMATCH`), returning `Ok(require_independent_kernel)`.
+/// - When `authority.pinned_leaf_manifest` is `None`:
+///   - Under `require_independent_kernel == true`: fail closed `E_PCC_REPORT_LEAF_PROVENANCE_UNPINNED`.
+///   - Under `require_independent_kernel == false`: withhold strict export provenance (`Ok(false)`),
+///     retaining canonical-byte coverage.
+struct LeafProvenanceCheck<'a> {
+    leaf: LeafKernel,
+    receipt_kind: &'a str,
+    fn_name: &'a str,
+    expected_stmt: &'a str,
+    trust_model: &'a str,
+    semantics_blake3: &'a str,
+    lean_binary_sha256: &'a str,
+    ind_recheck: Option<IndRecheckFields<'a>>,
+    authority: &'a PinnedLayoutAuthority,
+    require_independent_kernel: bool,
+}
+
+fn verify_leaf_provenance_authority(check: &LeafProvenanceCheck<'_>) -> Result<bool, PccElfError> {
+    let LeafProvenanceCheck {
+        leaf,
+        receipt_kind,
+        fn_name,
+        expected_stmt,
+        trust_model,
+        semantics_blake3,
+        lean_binary_sha256,
+        ind_recheck,
+        authority,
+        require_independent_kernel,
+    } = check;
+
+    let Some(manifest) = authority.pinned_leaf_manifest() else {
+        if *require_independent_kernel {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_LEAF_PROVENANCE_UNPINNED",
+                format!(
+                    "{receipt_kind} receipt `{fn_name}` (`{}`) requires a hash-pinned --leaf-manifest + --expected-leaf-manifest-blake3 under --require-independent-kernel",
+                    leaf.canonical_name()
+                ),
+            ));
+        }
+        return Ok(false);
+    };
+
+    let Some(entry) = manifest.find_leaf(leaf.canonical_name()) else {
+        if *require_independent_kernel {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_LEAF_PROVENANCE_UNPINNED",
+                format!(
+                    "{receipt_kind} receipt `{fn_name}` (`{}`) not found in pinned leaf manifest `{}` under --require-independent-kernel",
+                    leaf.canonical_name(),
+                    manifest.manifest_blake3()
+                ),
+            ));
+        }
+        return Ok(false);
+    };
+
+    if entry.semantics_blake3 != leaf.pinned_semantics_blake3() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_SEMANTICS_MISMATCH",
+            format!(
+                "{receipt_kind} receipt `{fn_name}` pinned leaf manifest semantics_blake3 `{}` disagrees with compiled-in `{}`",
+                entry.semantics_blake3,
+                leaf.pinned_semantics_blake3()
+            ),
+        ));
+    }
+    if entry.stmt_blake3 != *expected_stmt {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_STMT_MISMATCH",
+            format!(
+                "{receipt_kind} receipt `{fn_name}` pinned leaf manifest stmt_blake3 `{}` disagrees with canonical `{expected_stmt}`",
+                entry.stmt_blake3
+            ),
+        ));
+    }
+
+    if !entry.independent_kernel_verified {
+        if *require_independent_kernel {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_PROVENANCE_UNPINNED",
+                format!(
+                    "{receipt_kind} receipt `{fn_name}` (`{}`) matched pinned leaf manifest entry with independent_kernel_verified=false under --require-independent-kernel",
+                    leaf.canonical_name()
+                ),
+            ));
+        }
+        return Ok(false);
+    }
+
+    enforce_receipt_provenance(&StrictProvenanceCheck {
+        receipt_kind,
+        fn_name,
+        trust_model,
+        semantics_blake3,
+        semantics_pinned: is_pinned_leaf_semantics(leaf.canonical_name(), semantics_blake3),
+        lean_binary_sha256,
+        ind_recheck: ind_recheck.as_ref().map(|ind| IndRecheckFields {
+            nanoda_passed: ind.nanoda_passed,
+            leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+            nanoda_declarations_checked: ind.nanoda_declarations_checked,
+            nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
+            export_blake3: ind.export_blake3,
+            leanexport_sha256: ind.leanexport_sha256,
+            nanoda_sha256: ind.nanoda_sha256,
+            leanchecker_paranoid_sha256: ind.leanchecker_paranoid_sha256,
+            axioms: ind.axioms,
+        }),
+        require_independent_kernel: true,
+    })?;
+
+    let receipt_export = ind_recheck.as_ref().map(|r| r.export_blake3);
+    if entry.export_blake3.is_none() || receipt_export != entry.export_blake3.as_deref() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_EXPORT_MISMATCH",
+            format!(
+                "{receipt_kind} receipt `{fn_name}` (`{}`) independent_kernel_recheck.export_blake3 ({receipt_export:?}) disagrees with pinned leaf manifest export_blake3 ({:?})",
+                leaf.canonical_name(),
+                entry.export_blake3
+            ),
+        ));
+    }
+
+    Ok(*require_independent_kernel)
+}
+
 /// Enforce authoritative pinned layout anchoring UNCONDITIONALLY for EVERY `VerifyLinkedPccReceipt`
 /// (whether `receipt.callees` is empty OR non-empty, `R30 P1-F`, `R31 P1-1`, `R32 P1-A/P2-B`):
 /// 1. Every child's `body_subranges` MUST match either a compiled-in atomic leaf in
@@ -2654,64 +3042,99 @@ fn verify_linked_layout_authority(
                     ),
                 ));
             }
-            // R33 P1-2: Authenticate BOTH `stmt_blake3` AND `semantics_blake3` for built-in atomic
-            // leaves before publishing `contract_hash`!
-            if let Ok(leaf) = LeafKernel::parse_cli(builtin_outer.canonical_name.as_str()) {
-                if !is_pinned_leaf_semantics(leaf.canonical_name(), &receipt.semantics_blake3)
-                    || builtin_outer.semantics_blake3 != receipt.semantics_blake3
-                {
-                    return Err(PccElfError::new(
-                        "E_PCC_REPORT_SEMANTICS_MISMATCH",
-                        format!(
-                            "linked PCC receipt `{}` built-in leaf semantics_blake3 `{}` disagrees with pinned leaf closure `{}`",
-                            receipt.fn_name,
-                            receipt.semantics_blake3,
-                            leaf.pinned_semantics_blake3()
-                        ),
+            // R33 P1-2 + R35 P1-2: Authenticate `stmt_blake3`, `semantics_blake3`, AND pinned
+            // leaf `export_blake3` provenance for built-in atomic leaves!
+            let leaf_ind_verified =
+                if let Ok(leaf) = LeafKernel::parse_cli(builtin_outer.canonical_name.as_str()) {
+                    if !is_pinned_leaf_semantics(leaf.canonical_name(), &receipt.semantics_blake3)
+                        || builtin_outer.semantics_blake3 != receipt.semantics_blake3
+                    {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_SEMANTICS_MISMATCH",
+                            format!(
+                                "linked PCC receipt `{}` built-in leaf semantics_blake3 `{}` disagrees with pinned leaf closure `{}`",
+                                receipt.fn_name,
+                                receipt.semantics_blake3,
+                                leaf.pinned_semantics_blake3()
+                            ),
+                        ));
+                    }
+                    let canonical_stmt = compute_leaf_stmt_blake3(&render_leaf_verification_lean(
+                        leaf,
+                        expected_bytes,
                     ));
-                }
-                let canonical_stmt = compute_leaf_stmt_blake3(&render_leaf_verification_lean(
-                    leaf,
-                    expected_bytes,
-                ));
-                if receipt.stmt_blake3 != canonical_stmt
-                    || builtin_outer.stmt_blake3 != canonical_stmt
-                {
-                    return Err(PccElfError::new(
-                        "E_PCC_REPORT_STMT_MISMATCH",
-                        format!(
-                            "linked PCC receipt `{}` built-in leaf stmt_blake3 `{}` disagrees with consumer-recomputed `{canonical_stmt}`",
-                            receipt.fn_name, receipt.stmt_blake3
-                        ),
-                    ));
-                }
-            } else {
-                if !is_pinned_linked_semantics(&receipt.semantics_blake3)
-                    || builtin_outer.semantics_blake3 != receipt.semantics_blake3
-                {
-                    return Err(PccElfError::new(
-                        "E_PCC_REPORT_SEMANTICS_MISMATCH",
-                        format!(
-                            "linked PCC receipt `{}` built-in semantics_blake3 `{}` disagrees with canonical `{}`",
-                            receipt.fn_name,
-                            receipt.semantics_blake3,
-                            builtin_outer.semantics_blake3
-                        ),
-                    ));
-                }
-                if receipt.stmt_blake3 != builtin_outer.stmt_blake3 {
-                    return Err(PccElfError::new(
-                        "E_PCC_REPORT_STMT_MISMATCH",
-                        format!(
-                            "linked PCC receipt `{}` built-in stmt_blake3 `{}` disagrees with canonical `{}`",
-                            receipt.fn_name, receipt.stmt_blake3, builtin_outer.stmt_blake3
-                        ),
-                    ));
-                }
-            }
+                    if receipt.stmt_blake3 != canonical_stmt
+                        || builtin_outer.stmt_blake3 != canonical_stmt
+                    {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_STMT_MISMATCH",
+                            format!(
+                                "linked PCC receipt `{}` built-in leaf stmt_blake3 `{}` disagrees with consumer-recomputed `{canonical_stmt}`",
+                                receipt.fn_name, receipt.stmt_blake3
+                            ),
+                        ));
+                    }
+                    verify_leaf_provenance_authority(&LeafProvenanceCheck {
+                        leaf,
+                        receipt_kind: "linked PCC",
+                        fn_name: &receipt.fn_name,
+                        expected_stmt: &canonical_stmt,
+                        trust_model: &receipt.trust_model,
+                        semantics_blake3: &receipt.semantics_blake3,
+                        lean_binary_sha256: &receipt.lean_binary_sha256,
+                        ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
+                            IndRecheckFields {
+                                nanoda_passed: ind.nanoda_passed,
+                                leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                                nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                                nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
+                                export_blake3: &ind.export_blake3,
+                                leanexport_sha256: &ind.leanexport_sha256,
+                                nanoda_sha256: &ind.nanoda_sha256,
+                                leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
+                                axioms: &ind.axioms,
+                            }
+                        }),
+                        authority,
+                        require_independent_kernel,
+                    })?
+                } else {
+                    if !is_pinned_linked_semantics(&receipt.semantics_blake3)
+                        || builtin_outer.semantics_blake3 != receipt.semantics_blake3
+                    {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_SEMANTICS_MISMATCH",
+                            format!(
+                                "linked PCC receipt `{}` built-in semantics_blake3 `{}` disagrees with canonical `{}`",
+                                receipt.fn_name,
+                                receipt.semantics_blake3,
+                                builtin_outer.semantics_blake3
+                            ),
+                        ));
+                    }
+                    if receipt.stmt_blake3 != builtin_outer.stmt_blake3 {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_STMT_MISMATCH",
+                            format!(
+                                "linked PCC receipt `{}` built-in stmt_blake3 `{}` disagrees with canonical `{}`",
+                                receipt.fn_name, receipt.stmt_blake3, builtin_outer.stmt_blake3
+                            ),
+                        ));
+                    }
+                    if require_independent_kernel {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_LEAF_PROVENANCE_UNPINNED",
+                            format!(
+                                "linked PCC receipt `{}` built-in `{}` lacks a hash-pinned leaf provenance manifest entry",
+                                receipt.fn_name, builtin_outer.canonical_name
+                            ),
+                        ));
+                    }
+                    false
+                };
             return Ok((
                 AuthenticatedOuterLayout::BuiltinAtomicLeaf,
-                require_independent_kernel,
+                leaf_ind_verified,
             ));
         }
     }
@@ -4304,6 +4727,8 @@ fn classify_target_elf_loader_kind(elf_bytes: &[u8]) -> Result<TargetElfLoaderKi
     }
     let e_type = read_u16_le(elf_bytes, 16)
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_type"))?;
+    let e_version = read_u32_le(elf_bytes, 20)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_version"))?;
     let e_phoff = read_u64_le(elf_bytes, 32)
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phoff"))?;
     let e_phentsize = read_u16_le(elf_bytes, 54)
@@ -4311,6 +4736,12 @@ fn classify_target_elf_loader_kind(elf_bytes: &[u8]) -> Result<TargetElfLoaderKi
     let e_phnum = read_u16_le(elf_bytes, 56)
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phnum"))?;
 
+    if e_version != u32::from(EV_CURRENT) {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_VERSION",
+            format!("unsupported ELF e_version {e_version} (expected EV_CURRENT=1)"),
+        ));
+    }
     if !matches!(e_type, ET_EXEC | ET_DYN) {
         return Err(PccElfError::new(
             "E_PCC_UNSUPPORTED_ELF_TYPE",
@@ -5883,6 +6314,31 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                     ),
                 ));
             }
+            let pinned_leaf_ind_verified = verify_leaf_provenance_authority(&LeafProvenanceCheck {
+                leaf,
+                receipt_kind: "leaf PCC",
+                fn_name: &receipt.fn_name,
+                expected_stmt: &expected_stmt,
+                trust_model: &receipt.trust_model,
+                semantics_blake3: &receipt.semantics_blake3,
+                lean_binary_sha256: &receipt.lean_binary_sha256,
+                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
+                    IndRecheckFields {
+                        nanoda_passed: ind.nanoda_passed,
+                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
+                        export_blake3: &ind.export_blake3,
+                        leanexport_sha256: &ind.leanexport_sha256,
+                        nanoda_sha256: &ind.nanoda_sha256,
+                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
+                        axioms: &ind.axioms,
+                    }
+                }),
+                authority,
+                require_independent_kernel,
+            })?;
+
             let code_blake3 = blake3::hash(&expected_bytes).to_hex().to_string();
             Ok(VerifiedFunctionRecord {
                 fn_name: receipt.fn_name,
@@ -5905,7 +6361,8 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 bounded_step_bound: None,
                 proof_scope: None,
                 callee_hashes: Vec::new(),
-                independent_kernel_verified,
+                independent_kernel_verified: independent_kernel_verified
+                    && pinned_leaf_ind_verified,
             })
         }
         PCC_PROOF_SCHEMA => {
@@ -6181,6 +6638,8 @@ pub fn run_coverage_report(args: &CoverageReportArgs) -> Result<CoverageReport, 
         expected_mem_manifest_blake3,
         scalar_manifest,
         expected_scalar_manifest_blake3,
+        leaf_manifest,
+        expected_leaf_manifest_blake3,
     } = args;
     let authority = PinnedLayoutAuthority::from_cli_pins(&CliPinSpecs {
         callee_store: callee_store.as_deref(),
@@ -6194,6 +6653,8 @@ pub fn run_coverage_report(args: &CoverageReportArgs) -> Result<CoverageReport, 
         expected_mem_manifest_blake3: expected_mem_manifest_blake3.as_deref(),
         scalar_manifest: scalar_manifest.as_deref(),
         expected_scalar_manifest_blake3: expected_scalar_manifest_blake3.as_deref(),
+        leaf_manifest: leaf_manifest.as_deref(),
+        expected_leaf_manifest_blake3: expected_leaf_manifest_blake3.as_deref(),
     })?;
     let elf_bytes = fs::read(elf_path).map_err(|e| {
         PccElfError::new(
@@ -7391,6 +7852,7 @@ mod tests {
                         exported_theorem_roots: Vec::new(),
                     },
                 ),
+                builtin_manifest_blake3: None,
             }
         };
 
@@ -7955,6 +8417,7 @@ mod tests {
                     exported_theorem_roots: Vec::new(),
                 },
             ),
+            builtin_manifest_blake3: None,
         };
 
         // 1a. Synthetic 12-byte DynamicSymbol fixture:
@@ -8097,6 +8560,7 @@ mod tests {
                     exported_theorem_roots: Vec::new(),
                 },
             ),
+            builtin_manifest_blake3: None,
         };
         let raw = serde_json::to_string(&receipt).unwrap();
 
@@ -8540,10 +9004,28 @@ mod tests {
                     leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
                     nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
                 }),
+                leaf_manifest_blake3: None,
             }
         };
 
-        let leaf_rec = extract_verified_record_from_receipt_json_with_options(
+        let fnv_leaf_stmt = compute_leaf_stmt_blake3(&render_leaf_verification_lean(
+            LeafKernel::Fnv1aHashU8,
+            &fnv1a_bytes,
+        ));
+        let (leaf_manifest_dir, pinned_leaf_manifest) = pin_test_leaf_manifest(
+            "native_leaf_roundtrip",
+            vec![PinnedLeafProvenanceEntry {
+                leaf_name: LeafKernel::Fnv1aHashU8.canonical_name().to_string(),
+                stmt_blake3: fnv_leaf_stmt,
+                semantics_blake3: crate::pcc_leaf::PINNED_LEAF_CLOSURE_FNV1A_HASH_U8.to_string(),
+                independent_kernel_verified: true,
+                export_blake3: Some(blake3::hash(b"leaf:export").to_hex().to_string()),
+            }],
+        );
+        let leaf_authority = PinnedLayoutAuthority::builtins_only()
+            .with_leaf_manifest(Some(pinned_leaf_manifest));
+
+        let leaf_rec = extract_verified_record_from_receipt_json_with_authority(
             &elf,
             &lv,
             &serde_json::to_string(&mk_leaf_receipt(
@@ -8552,12 +9034,15 @@ mod tests {
             ))
             .unwrap(),
             true,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &leaf_authority,
         )
         .expect("native VerifyLeafPccReceipt must round-trip in strict mode");
         assert!(leaf_rec.independent_kernel_verified);
         let leaf_cov = compute_coverage_report(&elf, vec![leaf_rec]).unwrap();
         assert!(leaf_cov.provenance_verified);
         assert_eq!(leaf_cov.verified_exec_bytes, 47);
+        let _ = fs::remove_dir_all(&leaf_manifest_dir);
 
         // Negative control: 8-byte `fnv1a_hash_u8` receipt MUST fail closed with E_PCC_UNVERIFIED_RECEIPT!
         let mut short_leaf = mk_leaf_receipt(
@@ -9354,6 +9839,7 @@ mod tests {
                     leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
                     nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
                 }),
+                leaf_manifest_blake3: None,
             };
             let forged_json = serde_json::to_string(&forged_receipt).unwrap();
 
@@ -9756,6 +10242,29 @@ mod tests {
         let pin = blake3::hash(&payload).to_hex().to_string();
         let pinned = PinnedMemProofManifest::load_pinned(&path, &pin)
             .expect("load pinned test mem manifest");
+        (dir, pinned)
+    }
+
+    fn pin_test_leaf_manifest(
+        tag: &str,
+        entries: Vec<PinnedLeafProvenanceEntry>,
+    ) -> (PathBuf, PinnedLeafProvenanceManifest) {
+        let dir = std::env::temp_dir().join(format!(
+            "noble-pcc-report-r35-leaf-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("leaf-manifest.json");
+        let file = PinnedLeafProvenanceManifestFile {
+            schema: PCC_LEAF_MANIFEST_SCHEMA.to_string(),
+            entries,
+        };
+        let payload = serde_json::to_vec_pretty(&file).expect("serialize test leaf manifest");
+        fs::write(&path, &payload).expect("write test leaf manifest");
+        let pin = blake3::hash(&payload).to_hex().to_string();
+        let pinned = PinnedLeafProvenanceManifest::load_pinned(&path, &pin)
+            .expect("load pinned test leaf manifest");
         (dir, pinned)
     }
 
@@ -10254,6 +10763,7 @@ mod tests {
                 leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
                 nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
             }),
+            leaf_manifest_blake3: None,
         };
 
         // (a) Valid static PVH ET_EXEC ELF with `p_paddr == p_vaddr` PASSES; mutating `p_paddr != p_vaddr`
@@ -10266,7 +10776,20 @@ mod tests {
         let pvh_lv = parse_elf64_loader_view(&pvh_elf).expect("loader view for valid PVH ELF");
         let vaddr = 0x1000u64 + offset as u64;
 
-        let ok_pvh = extract_verified_record_from_receipt_json_with_options(
+        let (r24_leaf_dir, r24_leaf_manifest) = pin_test_leaf_manifest(
+            "r24_p1_3_virtio",
+            vec![PinnedLeafProvenanceEntry {
+                leaf_name: leaf.canonical_name().to_string(),
+                stmt_blake3: expected_stmt.clone(),
+                semantics_blake3: pinned_sem.to_string(),
+                independent_kernel_verified: true,
+                export_blake3: Some(blake3::hash(b"r24_p1_3:export").to_hex().to_string()),
+            }],
+        );
+        let r24_authority = PinnedLayoutAuthority::builtins_only()
+            .with_leaf_manifest(Some(r24_leaf_manifest));
+
+        let ok_pvh = extract_verified_record_from_receipt_json_with_authority(
             &pvh_elf,
             &pvh_lv,
             &serde_json::to_string(&mk_receipt(
@@ -10276,6 +10799,8 @@ mod tests {
             ))
             .unwrap(),
             true,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &r24_authority,
         )
         .expect("authentic static_pvh_vaddr VirtIO leaf receipt must pass");
         assert!(ok_pvh.independent_kernel_verified);
@@ -10286,7 +10811,7 @@ mod tests {
         bad_paddr_elf[88..96].copy_from_slice(&0x9999_0000u64.to_le_bytes());
         let bad_paddr_lv =
             parse_elf64_loader_view(&bad_paddr_elf).expect("generic loader view allows bad paddr");
-        let err_paddr = extract_verified_record_from_receipt_json_with_options(
+        let err_paddr = extract_verified_record_from_receipt_json_with_authority(
             &bad_paddr_elf,
             &bad_paddr_lv,
             &serde_json::to_string(&mk_receipt(
@@ -10296,6 +10821,8 @@ mod tests {
             ))
             .unwrap(),
             true,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &r24_authority,
         )
         .expect_err("static_pvh_vaddr leaf receipt on p_paddr != p_vaddr ELF must fail closed");
         assert_eq!(err_paddr.code, "E_PCC_LEAF_PADDR_VADDR_MISMATCH");
@@ -10305,7 +10832,7 @@ mod tests {
         let (dyn_elf, sym_vaddr) =
             build_valid_dynamic_symbol_elf(leaf.canonical_name(), &canonical_bytes);
         let dyn_lv = parse_elf64_loader_view(&dyn_elf).expect("loader view for valid dyn ELF");
-        let ok_dyn = extract_verified_record_from_receipt_json_with_options(
+        let ok_dyn = extract_verified_record_from_receipt_json_with_authority(
             &dyn_elf,
             &dyn_lv,
             &serde_json::to_string(&mk_receipt(
@@ -10315,9 +10842,12 @@ mod tests {
             ))
             .unwrap(),
             true,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &r24_authority,
         )
         .expect("authentic dynamic_symbol leaf receipt must pass");
         assert!(ok_dyn.independent_kernel_verified);
+        let _ = fs::remove_dir_all(&r24_leaf_dir);
 
         let mut wrong_sym = mk_receipt(
             &dyn_elf,
@@ -10524,6 +11054,7 @@ mod tests {
                 leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
                 nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
             }),
+            leaf_manifest_blake3: None,
         };
         let err = extract_verified_record_from_receipt_json_with_options(
             &elf,
@@ -10795,6 +11326,7 @@ mod tests {
             base_olean_pins: std::collections::BTreeMap::new(),
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
+            builtin_manifest_blake3: None,
         };
         let err_sw_empty_callees = extract_verified_record_from_receipt_json(
             &elf,
@@ -11916,6 +12448,7 @@ mod tests {
             base_olean_pins: std::collections::BTreeMap::new(),
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
+            builtin_manifest_blake3: None,
         };
         let (kv_sw_store_dir, pinned_kv_builtin) = pin_test_builtin_sw_manifest(
             "r26_p1_2_kv",
@@ -12565,6 +13098,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 base_olean_pins: std::collections::BTreeMap::new(),
                 authenticated_base_olean_pins: None,
                 independent_kernel_recheck: None,
+                builtin_manifest_blake3: None,
             }
         };
 
@@ -12900,6 +13434,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             base_olean_pins: std::collections::BTreeMap::new(),
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
+            leaf_manifest_blake3: None,
         };
         let leaf_rec = extract_verified_record_from_receipt_json(
             &leaf_elf,
@@ -13399,6 +13934,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             base_olean_pins: std::collections::BTreeMap::new(),
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
+            builtin_manifest_blake3: None,
         };
         let sw_empty_json = serde_json::to_string(&sw_receipt_empty).unwrap();
         let sw_err = build_coverage_report_with_policy(
@@ -13714,6 +14250,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                         exported_theorem_roots: Vec::new(),
                     },
                 ),
+                builtin_manifest_blake3: None,
             }
         };
 
@@ -14486,6 +15023,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 base_olean_pins: std::collections::BTreeMap::new(),
                 authenticated_base_olean_pins: None,
                 independent_kernel_recheck: None,
+                builtin_manifest_blake3: None,
             }
         };
 
@@ -14867,6 +15405,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             base_olean_pins: std::collections::BTreeMap::new(),
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
+            builtin_manifest_blake3: None,
         };
 
         for (prog, fn_name, ssa_opt, stmt) in [
@@ -15326,16 +15865,29 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             }),
             ..pinned_receipt
         };
+        let (r33_leaf_dir, r33_leaf_manifest) = pin_test_leaf_manifest(
+            "r33_p1_2_fnv1a",
+            vec![PinnedLeafProvenanceEntry {
+                leaf_name: "fnv1a_hash_u8".to_string(),
+                stmt_blake3: fnv.stmt_blake3.clone(),
+                semantics_blake3: fnv.semantics_blake3.clone(),
+                independent_kernel_verified: true,
+                export_blake3: Some(blake3::hash(b"r33:fnv:leaf:export").to_hex().to_string()),
+            }],
+        );
+        let r33_leaf_authority =
+            PinnedLayoutAuthority::builtins_only().with_leaf_manifest(Some(r33_leaf_manifest));
         let strict_builtin = extract_verified_record_from_receipt_json_with_authority(
             &elf,
             &lv,
             &serde_json::to_string(&builtin_leaf_receipt).unwrap(),
             true,
             StoreWorldCoveragePolicy::StrictMatchElf,
-            &PinnedLayoutAuthority::builtins_only(),
+            &r33_leaf_authority,
         )
         .expect("authentic built-in atomic leaf linked receipt passes in strict mode");
         assert!(strict_builtin.independent_kernel_verified);
+        let _ = fs::remove_dir_all(&r33_leaf_dir);
 
         let mut forged_leaf_stmt = builtin_leaf_receipt.clone();
         forged_leaf_stmt.stmt_blake3 = blake3::hash(b"r33:forged:leaf:stmt").to_hex().to_string();
@@ -16176,6 +16728,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                     exported_theorem_roots: Vec::new(),
                 }
             }),
+            builtin_manifest_blake3: None,
         };
 
         let sw_b_x = serde_json::to_string(&mk_sw_builtin(Some(&export_x))).unwrap();
@@ -16352,6 +16905,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             base_olean_pins: std::collections::BTreeMap::new(),
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
+            leaf_manifest_blake3: None,
         };
 
         // 1. Positive control: canonical name + pinned semantics passes non-strict static PVH!
@@ -16423,5 +16977,488 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
         )
         .expect("dynamic symbol leaf alias verified via .dynsym passes");
         assert_eq!(dyn_ok.fn_name, "aliased_fnv1a");
+    }
+
+    #[test]
+    fn r35_p1_2_leaf_provenance_manifest_enforced_on_both_leaf_and_linked_builtin_routes() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let fnv = reg.find_by_name("fnv1a_hash_u8").expect("fnv1a_hash_u8");
+        let leaf = LeafKernel::Fnv1aHashU8;
+        let leaf_bytes = &fnv.text_bytes;
+        let pinned_sem = leaf.pinned_semantics_blake3();
+        let expected_leaf_ssa = compute_leaf_ssa_blake3(leaf, pinned_sem);
+        let expected_stmt =
+            compute_leaf_stmt_blake3(&render_leaf_verification_lean(leaf, leaf_bytes));
+
+        let mut exec = vec![0x90u8; 256];
+        exec[0x20..0x20 + leaf_bytes.len()].copy_from_slice(leaf_bytes);
+        let mut pvh_elf = make_standard_exec_elf(&exec);
+        pvh_elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let pvh_lv = parse_elf64_loader_view(&pvh_elf).expect("loader view");
+        let elf_b3 = blake3::hash(&pvh_elf).to_hex().to_string();
+        let vaddr = 0x1020u64;
+
+        let exp_x = blake3::hash(b"r35:p1_2:export:x").to_hex().to_string();
+        let exp_y = blake3::hash(b"r35:p1_2:export:y").to_hex().to_string();
+
+        let mk_leaf_receipt = |exp: Option<&str>| VerifyLeafPccReceipt {
+            schema: PCC_LEAF_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: if exp.is_some() {
+                "lean4.35+nanoda-8MB+leanchecker-paranoid"
+            } else {
+                "lean4.35-only"
+            }
+            .to_string(),
+            leaf_name: leaf.canonical_name().to_string(),
+            fn_name: leaf.canonical_name().to_string(),
+            elf_path: "pvh.elf".to_string(),
+            elf_blake3: elf_b3.clone(),
+            extraction_mode: Some(LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR.to_string()),
+            vaddr_start: vaddr,
+            vaddr_end: vaddr + leaf_bytes.len() as u64,
+            text_size_bytes: leaf_bytes.len(),
+            text_bytes_hex: bytes_to_hex(leaf_bytes),
+            text_blake3: hash_pcc_text_bytes(leaf_bytes),
+            ssa_blake3: expected_leaf_ssa.clone(),
+            stmt_blake3: expected_stmt.clone(),
+            semantics_blake3: pinned_sem.to_string(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 42,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            static_stack_bound_bytes: 0,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: exp.map(|e| crate::pcc_leaf::LeafIndependentKernelReport {
+                nanoda_passed: true,
+                nanoda_ms: 50,
+                nanoda_declarations_checked: 1500,
+                nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: 60,
+                leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                leanexport_ms: 10,
+                exported_bytes: 40960,
+                export_blake3: e.to_string(),
+                export_format_version: "3.1.0".to_string(),
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+            }),
+            leaf_manifest_blake3: None,
+        };
+
+        let mk_linked_builtin_receipt = |exp: Option<&str>| VerifyLinkedPccReceipt {
+            schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: if exp.is_some() {
+                "lean4.35+nanoda-8MB+leanchecker-paranoid"
+            } else {
+                "lean4.35-only"
+            }
+            .to_string(),
+            fn_name: fnv.canonical_name.clone(),
+            depth: 0,
+            ssa_blake3: fnv.ssa_blake3.clone(),
+            stmt_blake3: fnv.stmt_blake3.clone(),
+            semantics_blake3: fnv.semantics_blake3.clone(),
+            caller_len: leaf_bytes.len(),
+            linked_text_len: leaf_bytes.len(),
+            frame_bytes: 0,
+            static_stack_bound_bytes: 0,
+            linked_text_blake3: fnv.text_blake3.clone(),
+            raw_linked_text_blake3: fnv.raw_text_blake3.clone(),
+            verified_linked_text_hex: fnv.text_hex.clone(),
+            vaddr_start: Some(vaddr),
+            vaddr_end: Some(vaddr + leaf_bytes.len() as u64),
+            static_step_bound: None,
+            callees: Vec::new(),
+            call_sites: Vec::new(),
+            transitive_isa_required: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 40,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            inclusive_resource_verified: false,
+            entry_pre_nonvacuous_verified: false,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: exp.map(|e| crate::pcc_linked::LinkedNanodaReport {
+                nanoda_passed: true,
+                nanoda_ms: 50,
+                nanoda_declarations_checked: 1500,
+                nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: 60,
+                leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                leanexport_ms: 10,
+                exported_bytes: 40960,
+                export_blake3: e.to_string(),
+                export_format_version: "3.1.0".to_string(),
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+            }),
+            registered_in_store: false,
+            registered_lean_module: None,
+            store_index_blake3: None,
+        };
+
+        let (dir_pin, man_pin) = pin_test_leaf_manifest(
+            "r35_p1_2_pinned",
+            vec![PinnedLeafProvenanceEntry {
+                leaf_name: leaf.canonical_name().to_string(),
+                stmt_blake3: expected_stmt.clone(),
+                semantics_blake3: pinned_sem.to_string(),
+                independent_kernel_verified: true,
+                export_blake3: Some(exp_x.clone()),
+            }],
+        );
+        let (dir_unp, man_unp) = pin_test_leaf_manifest(
+            "r35_p1_2_unpinned_entry",
+            vec![PinnedLeafProvenanceEntry {
+                leaf_name: leaf.canonical_name().to_string(),
+                stmt_blake3: expected_stmt.clone(),
+                semantics_blake3: pinned_sem.to_string(),
+                independent_kernel_verified: false,
+                export_blake3: None,
+            }],
+        );
+        let (dir_other, man_other) = pin_test_leaf_manifest(
+            "r35_p1_2_other_leaf",
+            vec![PinnedLeafProvenanceEntry {
+                leaf_name: LeafKernel::BytesEqAvx512.canonical_name().to_string(),
+                stmt_blake3: compute_leaf_stmt_blake3(&render_leaf_verification_lean(
+                    LeafKernel::BytesEqAvx512,
+                    &hex_to_bytes(canonical_leaf_text_hex(LeafKernel::BytesEqAvx512)).unwrap(),
+                )),
+                semantics_blake3: LeafKernel::BytesEqAvx512
+                    .pinned_semantics_blake3()
+                    .to_string(),
+                independent_kernel_verified: true,
+                export_blake3: Some(exp_x.clone()),
+            }],
+        );
+
+        let auth_none = PinnedLayoutAuthority::builtins_only();
+        let auth_other = PinnedLayoutAuthority::builtins_only().with_leaf_manifest(Some(man_other));
+        let auth_unp = PinnedLayoutAuthority::builtins_only().with_leaf_manifest(Some(man_unp));
+        let auth_pin = PinnedLayoutAuthority::builtins_only().with_leaf_manifest(Some(man_pin));
+
+        let routes: Vec<(&str, String, String, String)> = vec![
+            (
+                "PCC_LEAF_RECEIPT_SCHEMA",
+                serde_json::to_string(&mk_leaf_receipt(Some(&exp_x))).unwrap(),
+                serde_json::to_string(&mk_leaf_receipt(Some(&exp_y))).unwrap(),
+                serde_json::to_string(&mk_leaf_receipt(None)).unwrap(),
+            ),
+            (
+                "LINKED_BUILTIN_ATOMIC_LEAF",
+                serde_json::to_string(&mk_linked_builtin_receipt(Some(&exp_x))).unwrap(),
+                serde_json::to_string(&mk_linked_builtin_receipt(Some(&exp_y))).unwrap(),
+                serde_json::to_string(&mk_linked_builtin_receipt(None)).unwrap(),
+            ),
+        ];
+
+        for (label, json_x, json_y, json_none) in routes {
+            // (a) Strict leaf report without `PinnedLeafProvenanceManifest` (or missing leaf entry)
+            //     MUST fail closed with `E_PCC_REPORT_LEAF_PROVENANCE_UNPINNED`!
+            for (auth_lbl, auth) in [("no_manifest", &auth_none), ("missing_leaf", &auth_other)] {
+                let err = extract_verified_record_from_receipt_json_with_authority(
+                    &pvh_elf,
+                    &pvh_lv,
+                    &json_x,
+                    true,
+                    StoreWorldCoveragePolicy::StrictMatchElf,
+                    auth,
+                )
+                .expect_err("strict leaf report without matching manifest entry must fail");
+                assert_eq!(
+                    err.code, "E_PCC_REPORT_LEAF_PROVENANCE_UNPINNED",
+                    "{label} ({auth_lbl}): expected E_PCC_REPORT_LEAF_PROVENANCE_UNPINNED"
+                );
+            }
+
+            // (b) Non-strict leaf report without `PinnedLeafProvenanceManifest` retains
+            //     canonical-byte coverage with `independent_kernel_verified == false`!
+            let rec_nonstrict = extract_verified_record_from_receipt_json_with_authority(
+                &pvh_elf,
+                &pvh_lv,
+                &json_x,
+                false,
+                StoreWorldCoveragePolicy::StrictMatchElf,
+                &auth_none,
+            )
+            .expect("non-strict leaf report without manifest retains canonical-byte coverage");
+            assert_eq!(
+                rec_nonstrict.vaddr_end - rec_nonstrict.vaddr_start,
+                leaf_bytes.len() as u64,
+                "{label}: canonical-byte coverage length preserved"
+            );
+            assert!(
+                !rec_nonstrict.independent_kernel_verified,
+                "{label}: strict export provenance MUST be withheld without manifest"
+            );
+
+            // (c) Mismatched `export_blake3` against `PinnedLeafProvenanceManifest` fails closed
+            //     with `E_PCC_REPORT_EXPORT_MISMATCH` in BOTH strict AND non-strict modes!
+            for strict in [true, false] {
+                let err_exp = extract_verified_record_from_receipt_json_with_authority(
+                    &pvh_elf,
+                    &pvh_lv,
+                    &json_y,
+                    strict,
+                    StoreWorldCoveragePolicy::StrictMatchElf,
+                    &auth_pin,
+                )
+                .expect_err("mismatched export_blake3 must fail closed");
+                assert_eq!(
+                    err_exp.code, "E_PCC_REPORT_EXPORT_MISMATCH",
+                    "{label} (strict={strict}): expected E_PCC_REPORT_EXPORT_MISMATCH"
+                );
+            }
+
+            // Downgraded receipt (`independent_kernel_recheck: None`) against pinned `true` entry
+            // MUST fail closed with `E_PCC_INDEPENDENT_KERNEL_REQUIRED`!
+            let err_down = extract_verified_record_from_receipt_json_with_authority(
+                &pvh_elf,
+                &pvh_lv,
+                &json_none,
+                false,
+                StoreWorldCoveragePolicy::StrictMatchElf,
+                &auth_pin,
+            )
+            .expect_err("downgraded receipt against pinned true entry must fail");
+            assert_eq!(
+                err_down.code, "E_PCC_INDEPENDENT_KERNEL_REQUIRED",
+                "{label}: expected E_PCC_INDEPENDENT_KERNEL_REQUIRED"
+            );
+
+            // (d) Manifest entry with `independent_kernel_verified: false` cannot be upgraded by a
+            //     fabricated receipt (`E_PCC_REPORT_PROVENANCE_UNPINNED` in strict mode, clamped
+            //     `false` in non-strict mode)!
+            let err_unp_strict = extract_verified_record_from_receipt_json_with_authority(
+                &pvh_elf,
+                &pvh_lv,
+                &json_x,
+                true,
+                StoreWorldCoveragePolicy::StrictMatchElf,
+                &auth_unp,
+            )
+            .expect_err("manifest entry with independent_kernel_verified=false must fail strict");
+            assert_eq!(
+                err_unp_strict.code, "E_PCC_REPORT_PROVENANCE_UNPINNED",
+                "{label}: expected E_PCC_REPORT_PROVENANCE_UNPINNED"
+            );
+            let rec_unp_nonstrict = extract_verified_record_from_receipt_json_with_authority(
+                &pvh_elf,
+                &pvh_lv,
+                &json_x,
+                false,
+                StoreWorldCoveragePolicy::StrictMatchElf,
+                &auth_unp,
+            )
+            .expect("non-strict unpinned manifest entry admits with false");
+            assert!(
+                !rec_unp_nonstrict.independent_kernel_verified,
+                "{label}: MUST clamp independent_kernel_verified=false"
+            );
+
+            // (e) Matching `export_blake3` with `PinnedLeafProvenanceManifest` passes strict mode
+            //     with `independent_kernel_verified == true`!
+            let rec_strict_ok = extract_verified_record_from_receipt_json_with_authority(
+                &pvh_elf,
+                &pvh_lv,
+                &json_x,
+                true,
+                StoreWorldCoveragePolicy::StrictMatchElf,
+                &auth_pin,
+            )
+            .expect("matching leaf provenance manifest entry passes strict mode");
+            assert!(
+                rec_strict_ok.independent_kernel_verified,
+                "{label}: matching export_blake3 must grant independent_kernel_verified=true"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir_pin);
+        let _ = fs::remove_dir_all(&dir_unp);
+        let _ = fs::remove_dir_all(&dir_other);
+    }
+
+    #[test]
+    fn r35_p2_1_manifests_reject_positional_arrays_duplicate_keys_and_missing_export_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "noble-pcc-r35-p2-1-manifests-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exp = blake3::hash(b"r35:p2_1:exp").to_hex().to_string();
+
+        let write_and_pin = |name: &str, raw: &str| -> (PathBuf, String) {
+            let p = dir.join(name);
+            fs::write(&p, raw.as_bytes()).unwrap();
+            let pin = blake3::hash(raw.as_bytes()).to_hex().to_string();
+            (p, pin)
+        };
+
+        // 1. Positional array root (`["schema", []]`) rejected on all three manifests!
+        let (p_bsw_arr, pin_bsw_arr) = write_and_pin(
+            "bsw_arr.json",
+            &format!(r#"["{PCC_BUILTIN_SW_MANIFEST_SCHEMA}", []]"#),
+        );
+        assert_eq!(
+            PinnedBuiltinStoreWorldManifest::load_pinned(&p_bsw_arr, &pin_bsw_arr)
+                .expect_err("positional array root on builtin SW manifest must fail")
+                .code,
+            "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST"
+        );
+        let (p_mem_arr, pin_mem_arr) = write_and_pin(
+            "mem_arr.json",
+            &format!(r#"["{PCC_MEM_MANIFEST_SCHEMA}", []]"#),
+        );
+        assert_eq!(
+            PinnedMemProofManifest::load_pinned(&p_mem_arr, &pin_mem_arr)
+                .expect_err("positional array root on mem manifest must fail")
+                .code,
+            "E_PCC_REPORT_INVALID_MEM_MANIFEST"
+        );
+        let (p_leaf_arr, pin_leaf_arr) = write_and_pin(
+            "leaf_arr.json",
+            &format!(r#"["{PCC_LEAF_MANIFEST_SCHEMA}", []]"#),
+        );
+        assert_eq!(
+            PinnedLeafProvenanceManifest::load_pinned(&p_leaf_arr, &pin_leaf_arr)
+                .expect_err("positional array root on leaf manifest must fail")
+                .code,
+            "E_PCC_REPORT_INVALID_LEAF_MANIFEST"
+        );
+
+        // 2. Positional array row inside `entries` rejected on all three manifests!
+        let (p_bsw_row, pin_bsw_row) = write_and_pin(
+            "bsw_row.json",
+            &format!(r#"{{"schema":"{PCC_BUILTIN_SW_MANIFEST_SCHEMA}","entries":[["wire_echo_be"]]}}"#),
+        );
+        assert_eq!(
+            PinnedBuiltinStoreWorldManifest::load_pinned(&p_bsw_row, &pin_bsw_row)
+                .expect_err("positional array row on builtin SW manifest must fail")
+                .code,
+            "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST"
+        );
+        let (p_mem_row, pin_mem_row) = write_and_pin(
+            "mem_row.json",
+            &format!(r#"{{"schema":"{PCC_MEM_MANIFEST_SCHEMA}","entries":[["fn_a"]]}}"#),
+        );
+        assert_eq!(
+            PinnedMemProofManifest::load_pinned(&p_mem_row, &pin_mem_row)
+                .expect_err("positional array row on mem manifest must fail")
+                .code,
+            "E_PCC_REPORT_INVALID_MEM_MANIFEST"
+        );
+        let (p_leaf_row, pin_leaf_row) = write_and_pin(
+            "leaf_row.json",
+            &format!(r#"{{"schema":"{PCC_LEAF_MANIFEST_SCHEMA}","entries":[["fnv1a_hash_u8"]]}}"#),
+        );
+        assert_eq!(
+            PinnedLeafProvenanceManifest::load_pinned(&p_leaf_row, &pin_leaf_row)
+                .expect_err("positional array row on leaf manifest must fail")
+                .code,
+            "E_PCC_REPORT_INVALID_LEAF_MANIFEST"
+        );
+
+        // 3. Duplicate JSON object key (`{"export_blake3": null, "export_blake3": "..."}`) fails
+        //    closed with `E_PCC_DUPLICATE_JSON_KEY` on all three manifests!
+        let (p_bsw_dup, pin_bsw_dup) = write_and_pin(
+            "bsw_dup.json",
+            &format!(
+                r#"{{"schema":"{PCC_BUILTIN_SW_MANIFEST_SCHEMA}","entries":[{{"export_blake3":null,"export_blake3":"{exp}"}}]}}"#
+            ),
+        );
+        assert_eq!(
+            PinnedBuiltinStoreWorldManifest::load_pinned(&p_bsw_dup, &pin_bsw_dup)
+                .expect_err("duplicate key on builtin SW manifest must fail")
+                .code,
+            "E_PCC_DUPLICATE_JSON_KEY"
+        );
+        let (p_mem_dup, pin_mem_dup) = write_and_pin(
+            "mem_dup.json",
+            &format!(
+                r#"{{"schema":"{PCC_MEM_MANIFEST_SCHEMA}","entries":[{{"export_blake3":null,"export_blake3":"{exp}"}}]}}"#
+            ),
+        );
+        assert_eq!(
+            PinnedMemProofManifest::load_pinned(&p_mem_dup, &pin_mem_dup)
+                .expect_err("duplicate key on mem manifest must fail")
+                .code,
+            "E_PCC_DUPLICATE_JSON_KEY"
+        );
+        let (p_leaf_dup, pin_leaf_dup) = write_and_pin(
+            "leaf_dup.json",
+            &format!(
+                r#"{{"schema":"{PCC_LEAF_MANIFEST_SCHEMA}","entries":[{{"export_blake3":null,"export_blake3":"{exp}"}}]}}"#
+            ),
+        );
+        assert_eq!(
+            PinnedLeafProvenanceManifest::load_pinned(&p_leaf_dup, &pin_leaf_dup)
+                .expect_err("duplicate key on leaf manifest must fail")
+                .code,
+            "E_PCC_DUPLICATE_JSON_KEY"
+        );
+
+        // 4. Omitted `"export_blake3"` key on `PinnedLeafProvenanceManifest` fails closed!
+        let fnv_bytes = hex_to_bytes(canonical_leaf_text_hex(LeafKernel::Fnv1aHashU8)).unwrap();
+        let fnv_stmt = compute_leaf_stmt_blake3(&render_leaf_verification_lean(
+            LeafKernel::Fnv1aHashU8,
+            &fnv_bytes,
+        ));
+        let (p_leaf_omit, pin_leaf_omit) = write_and_pin(
+            "leaf_omit_export.json",
+            &serde_json::json!({
+                "schema": PCC_LEAF_MANIFEST_SCHEMA,
+                "entries": [{
+                    "leaf_name": "fnv1a_hash_u8",
+                    "stmt_blake3": fnv_stmt,
+                    "semantics_blake3": LeafKernel::Fnv1aHashU8.pinned_semantics_blake3(),
+                    "independent_kernel_verified": false,
+                }]
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            PinnedLeafProvenanceManifest::load_pinned(&p_leaf_omit, &pin_leaf_omit)
+                .expect_err("omitted export_blake3 key on leaf manifest must fail")
+                .code,
+            "E_PCC_REPORT_INVALID_LEAF_MANIFEST"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r35_p2_4_elf_loader_view_and_classifier_reject_non_current_e_version() {
+        let valid_elf = make_standard_exec_elf(&[0x90u8; 64]);
+        parse_elf64_loader_view(&valid_elf).expect("e_version=1 loader view must pass");
+        classify_target_elf_loader_kind(&valid_elf).expect("e_version=1 classifier must pass");
+
+        for bad_ver in [0u32, 2u32, u32::MAX] {
+            let mut bad_elf = valid_elf.clone();
+            bad_elf[20..24].copy_from_slice(&bad_ver.to_le_bytes());
+
+            let err_lv = parse_elf64_loader_view(&bad_elf)
+                .expect_err("non-EV_CURRENT e_version MUST fail parse_elf64_loader_view");
+            assert_eq!(
+                err_lv.code, "E_PCC_ELF_BAD_VERSION",
+                "parse_elf64_loader_view expected E_PCC_ELF_BAD_VERSION for e_version={bad_ver}"
+            );
+
+            let err_cls = classify_target_elf_loader_kind(&bad_elf)
+                .expect_err("non-EV_CURRENT e_version MUST fail classify_target_elf_loader_kind");
+            assert_eq!(
+                err_cls.code, "E_PCC_ELF_BAD_VERSION",
+                "classify_target_elf_loader_kind expected E_PCC_ELF_BAD_VERSION for e_version={bad_ver}"
+            );
+        }
     }
 }

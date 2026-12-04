@@ -54,6 +54,180 @@ impl fmt::Display for CallError {
 
 impl std::error::Error for CallError {}
 
+/// Failure returned by [`parse_strict_json_object`] (`R35 P2-1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StrictJsonError {
+    /// A JSON object at any nesting level contained a duplicate key.
+    DuplicateKey(String),
+    /// The top-level JSON value was not a JSON object (e.g. a positional array struct).
+    NonObjectRoot,
+    /// Invalid JSON syntax or trailing tokens.
+    Syntax(String),
+}
+
+impl fmt::Display for StrictJsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateKey(k) => write!(f, "duplicate JSON object key `{k}`"),
+            Self::NonObjectRoot => {
+                write!(f, "root JSON value must be an object (positional array structs are forbidden)")
+            }
+            Self::Syntax(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+struct StrictJsonValueSeed<'a> {
+    dup_key: &'a mut Option<String>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictJsonValueSeed<'_> {
+    type Value = serde_json::Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictJsonValueSeed<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value without duplicate object keys")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        serde_json::Number::from_f64(v)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON float"))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut vec = Vec::new();
+        while let Some(elem) = seq.next_element_seed(StrictJsonValueSeed {
+            dup_key: self.dup_key,
+        })? {
+            vec.push(elem);
+        }
+        Ok(serde_json::Value::Array(vec))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut obj = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if obj.contains_key(&key) {
+                *self.dup_key = Some(key.clone());
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate JSON object key `{key}`"
+                )));
+            }
+            let val = map.next_value_seed(StrictJsonValueSeed {
+                dup_key: self.dup_key,
+            })?;
+            obj.insert(key, val);
+        }
+        Ok(serde_json::Value::Object(obj))
+    }
+}
+
+/// Parse a raw JSON string strictly as a JSON object (`R35 P2-1`):
+/// - Rejects ANY duplicate object key at ANY nesting level (`StrictJsonError::DuplicateKey`),
+/// - Rejects ANY non-object root value such as positional array structs (`StrictJsonError::NonObjectRoot`),
+/// - Rejects syntax errors and trailing non-whitespace tokens (`StrictJsonError::Syntax`).
+pub fn parse_strict_json_object(raw: &str) -> Result<serde_json::Value, StrictJsonError> {
+    let mut dup_key = None;
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let parsed = serde::de::DeserializeSeed::deserialize(
+        StrictJsonValueSeed {
+            dup_key: &mut dup_key,
+        },
+        &mut de,
+    );
+    if let Some(key) = dup_key {
+        return Err(StrictJsonError::DuplicateKey(key));
+    }
+    let val = parsed.map_err(|e| StrictJsonError::Syntax(e.to_string()))?;
+    de.end()
+        .map_err(|e| StrictJsonError::Syntax(e.to_string()))?;
+    if !val.is_object() {
+        return Err(StrictJsonError::NonObjectRoot);
+    }
+    Ok(val)
+}
+
+/// Validate that `root` (parsed via [`parse_strict_json_object`]) has a JSON array at
+/// `array_field` whose EVERY element is a JSON object (rejecting positional array rows!) and,
+/// when `required_key` is `Some(k)`, that every row explicitly contains key `k` (`R35 P2-1`).
+pub fn validate_strict_json_object_rows(
+    root: &serde_json::Value,
+    array_field: &str,
+    required_key: Option<&str>,
+    label: &str,
+) -> Result<(), String> {
+    let obj = root
+        .as_object()
+        .ok_or_else(|| format!("{label} root JSON must be an object"))?;
+    let arr = obj
+        .get(array_field)
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("{label} must contain a JSON array field `{array_field}`"))?;
+    for (idx, item) in arr.iter().enumerate() {
+        let row = item.as_object().ok_or_else(|| {
+            format!(
+                "{label} {array_field}[{idx}] must be a JSON object (positional array rows are forbidden)"
+            )
+        })?;
+        if let Some(req) = required_key {
+            if !row.contains_key(req) {
+                return Err(format!(
+                    "{label} {array_field}[{idx}] omits required `{req}` JSON key (use `\"{req}\": null` when independent_kernel_verified=false)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Strictly validated 64-character lowercase hexadecimal BLAKE3 digest (`[0-9a-f]{64}`).
 ///
 /// Private inner field + `#[serde(try_from = "String", into = "String")]` makes it
@@ -1497,27 +1671,26 @@ impl CalleeRegistry {
             )
         })?;
         let index_blake3 = blake3::hash(raw.as_bytes()).to_hex().to_string();
-        let raw_val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-            CallError::new(
+        let raw_val = parse_strict_json_object(&raw).map_err(|e| match e {
+            StrictJsonError::DuplicateKey(k) => CallError::new(
                 "E_CALL_STORE_INVALID",
-                format!("malformed callee store JSON {}: {e}", store_json.display()),
-            )
+                format!(
+                    "E_PCC_DUPLICATE_JSON_KEY: callee store {} contains duplicate JSON object key `{k}`",
+                    store_json.display()
+                ),
+            ),
+            other => CallError::new(
+                "E_CALL_STORE_INVALID",
+                format!("malformed callee store JSON {}: {other}", store_json.display()),
+            ),
         })?;
-        if let Some(callees_arr) = raw_val.get("callees").and_then(|v| v.as_array()) {
-            for (idx, item) in callees_arr.iter().enumerate() {
-                if let Some(obj) = item.as_object() {
-                    if !obj.contains_key("export_blake3") {
-                        return Err(CallError::new(
-                            "E_CALL_STORE_INVALID",
-                            format!(
-                                "callee store {} callees[{idx}] omits required `export_blake3` JSON key (use `\"export_blake3\": null` when independent_kernel_verified=false)",
-                                store_json.display()
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
+        validate_strict_json_object_rows(
+            &raw_val,
+            "callees",
+            Some("export_blake3"),
+            &format!("callee store {}", store_json.display()),
+        )
+        .map_err(|msg| CallError::new("E_CALL_STORE_INVALID", msg))?;
         let store: CalleeStoreFile = serde_json::from_value(raw_val).map_err(|e| {
             CallError::new(
                 "E_CALL_STORE_INVALID",
@@ -4993,5 +5166,71 @@ fn id_plus_one(%x: i64) -> i64 {
         max_ok_if.push_str("  ret %r\n}\n");
         parse_nssa_call_fn(&max_ok_if, &reg)
             .expect("depth == MAX_CALL_SSA_NESTING_DEPTH must remain valid");
+    }
+
+    #[test]
+    fn r35_p2_1_strict_json_rejects_positional_arrays_and_duplicate_keys() {
+        // 1. Direct `parse_strict_json_object` checks:
+        assert_eq!(
+            parse_strict_json_object(r#"["noble-callee-store/v1", []]"#),
+            Err(StrictJsonError::NonObjectRoot)
+        );
+        assert_eq!(
+            parse_strict_json_object(
+                r#"{"schema":"s","export_blake3":null,"export_blake3":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+            ),
+            Err(StrictJsonError::DuplicateKey("export_blake3".to_string()))
+        );
+        assert_eq!(
+            parse_strict_json_object(
+                r#"{"schema":"s","callees":[{"nested":{"a":1,"a":2}}]}"#
+            ),
+            Err(StrictJsonError::DuplicateKey("a".to_string()))
+        );
+
+        // 2. End-to-end `CalleeRegistry::load_from_store_file_with_blake3` negative controls:
+        let dir = std::env::temp_dir().join(format!(
+            "noble-r35-p2-1-call-store-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("callees.json");
+
+        // (a) Positional array root -> E_CALL_STORE_INVALID
+        std::fs::write(&store_path, format!(r#"["{CALLEE_STORE_SCHEMA}", []]"#)).unwrap();
+        let mut reg = CalleeRegistry::with_builtin_proved_kernels();
+        let err_root = reg
+            .load_from_store_file_with_blake3(&store_path)
+            .expect_err("positional array root MUST fail closed");
+        assert_eq!(err_root.code, "E_CALL_STORE_INVALID");
+
+        // (b) Positional array row inside `callees` -> E_CALL_STORE_INVALID
+        std::fs::write(
+            &store_path,
+            format!(r#"{{"schema":"{CALLEE_STORE_SCHEMA}","callees":[["positional_row"]]}}"#),
+        )
+        .unwrap();
+        let err_row = reg
+            .load_from_store_file_with_blake3(&store_path)
+            .expect_err("positional array row MUST fail closed");
+        assert_eq!(err_row.code, "E_CALL_STORE_INVALID");
+
+        // (c) Duplicate JSON key (`export_blake3` repeated) -> E_CALL_STORE_INVALID
+        let exp = blake3::hash(b"dup-exp").to_hex().to_string();
+        std::fs::write(
+            &store_path,
+            format!(
+                r#"{{"schema":"{CALLEE_STORE_SCHEMA}","callees":[{{"export_blake3":null,"export_blake3":"{exp}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        let err_dup = reg
+            .load_from_store_file_with_blake3(&store_path)
+            .expect_err("duplicate JSON key MUST fail closed");
+        assert_eq!(err_dup.code, "E_CALL_STORE_INVALID");
+        assert!(err_dup.message.contains("E_PCC_DUPLICATE_JSON_KEY"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use noble_pcc::cli::{
-    cli_arg_val_checked, cli_arg_vals, cli_has_flag, parse_lean_trust_options, try_dispatch_pcc_cli,
+    cli_arg_val_checked, cli_arg_vals, cli_has_flag, parse_builtin_sw_manifest_write_flags,
+    parse_lean_trust_options, try_dispatch_pcc_cli,
 };
 use noble_pcc::linkset::{
     authorize_now, authorize_now_with_offline_bundles, authorize_now_with_receipts, check_locked,
@@ -798,7 +799,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
                 "status": "error",
                 "verified": false,
                 "error_code": "E_USAGE",
-                "error": "verify-store-world-pcc requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx>, plus --elf <LINKED.so> --witness <WITNESS.json> [--elf-symbol <SYM>] [--vaddr <ADDR>] [--callee-store <DIR_OR_JSON>] [--expected-callee-store-blake3 <HEX>] [--require-pinned-store] [--allow-unpinned-callee-store] [--register-store <DIR_OR_JSON>] [--expected-dest-store-blake3 <HEX|absent>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel] [--allow-unpinned-semantics]"
+                "error": "verify-store-world-pcc requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx>, plus --elf <LINKED.so> --witness <WITNESS.json> [--elf-symbol <SYM>] [--vaddr <ADDR>] [--callee-store <DIR_OR_JSON>] [--expected-callee-store-blake3 <HEX>] [--require-pinned-store] [--allow-unpinned-callee-store] [--register-store <DIR_OR_JSON>] [--expected-dest-store-blake3 <HEX|absent>] [--write-builtin-manifest <PATH> --expected-builtin-sw-manifest-blake3 <HEX|absent>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel] [--allow-unpinned-semantics]"
             })
         );
         std::process::exit(2);
@@ -896,7 +897,22 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
     let allow_unpinned_callee_store = cli_has_flag(rest, "--allow-unpinned-callee-store");
     let register_store = checked_arg("--register-store").map(PathBuf::from);
     let expected_dest_store_blake3 = checked_arg("--expected-dest-store-blake3");
-    let write_builtin_manifest = checked_arg("--write-builtin-manifest").map(PathBuf::from);
+    let (write_builtin_manifest, expected_builtin_sw_manifest_blake3) =
+        match parse_builtin_sw_manifest_write_flags(rest) {
+            Ok(pair) => pair,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "rejected",
+                        "verified": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                    })
+                );
+                std::process::exit(2);
+            }
+        };
     let independent_kernel = cli_has_flag(rest, "--independent-kernel");
     let timeout_ms = match checked_arg("--timeout-ms") {
         Some(s) => match s.parse::<u64>() {
@@ -947,6 +963,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
         register_store,
         expected_dest_store_blake3,
         write_builtin_manifest,
+        expected_builtin_sw_manifest_blake3,
         independent_kernel,
         timeout_ms,
         trust,
@@ -970,6 +987,14 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
                 obj.insert(
                     "store_index_blake3".to_string(),
                     serde_json::Value::String(reg.store_index_blake3),
+                );
+            }
+            if let (Some(obj), Some(ref b3)) =
+                (val.as_object_mut(), &receipt.builtin_manifest_blake3)
+            {
+                obj.insert(
+                    "builtin_manifest_blake3".to_string(),
+                    serde_json::Value::String(b3.clone()),
                 );
             }
             println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
