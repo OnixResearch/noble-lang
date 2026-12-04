@@ -3281,7 +3281,7 @@ pub fn parse_bounds_csv(raw: &str) -> Result<Vec<u64>, PccElfError> {
         }
         out.push(v);
     }
-    validate_mem_bounded_lengths(&out, false)?;
+    validate_mem_bounded_lengths(&out, true)?;
     Ok(out)
 }
 
@@ -5737,5 +5737,22 @@ fn bounded_scan(buf.u8 %input, %n: i64) -> i64 {
         let at_budget: Vec<u64> = (0..(MAX_MEM_BOUNDED_LENGTH_CASES as u64)).collect();
         validate_bounded_mem_loops(&loop_fn, &at_budget, MAX_MEM_BOUNDED_LENGTH_CASES)
             .expect("16 distinct bounded lengths within max_unroll must pass");
+
+        // 5. R34 P2-2: Explicitly empty `--bounds ""` or `--bounds " , "` MUST fail closed
+        //    with `E_PCC_MEM_BOUNDED_LENGTHS_INVALID` (default `[0, 1, 2, 4]` applies ONLY when
+        //    `--bounds` is omitted!).
+        for empty_raw in ["", "   ", ",", " , ", " , , "] {
+            let err_empty = parse_bounds_csv(empty_raw)
+                .expect_err("explicitly empty --bounds CSV must fail closed");
+            assert_eq!(
+                err_empty.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                "unexpected error for `{empty_raw}`: {err_empty:?}"
+            );
+        }
+        assert_eq!(
+            compute_effective_bounded_lengths(&loop_fn, &[]),
+            vec![0, 1, 2, 4],
+            "omitted --bounds (empty slice) still defaults looping fns to [0, 1, 2, 4]"
+        );
     }
 }

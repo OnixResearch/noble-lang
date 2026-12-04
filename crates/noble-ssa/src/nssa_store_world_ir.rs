@@ -614,8 +614,9 @@ pub fn canonical_sw_program_kind(program: &str) -> &str {
 #[serde(deny_unknown_fields)]
 pub struct StoreWorldCalleeRecord {
     pub origin: StoreWorldCalleeOrigin,
-    /// Explicit verified program specification identity (`"wire_echo_be"`, `"kv_wire_tx"`, or
-    /// `"ssa:<fn_name>"`; required with NO `#[serde(default)]`, `R32 P1-C`).
+    /// Explicit verified program specification identity (`"ssa:<fn_name>"` ONLY; built-in
+    /// `wire_echo_be`/`kv_wire_tx` are forbidden in `StoreWorldCalleeRecord` and live in
+    /// `PinnedBuiltinStoreWorldManifest`, `R34 P1-A`). Required with NO `#[serde(default)]`.
     pub program: String,
     pub canonical_name: String,
     pub depth: usize,
@@ -639,6 +640,10 @@ pub struct StoreWorldCalleeRecord {
     pub entry_pre: StoreWorldEntryPre,
     pub independent_kernel_verified: bool,
     pub trust_model: String,
+    /// Explicit 64-hex `leanexport` BLAKE3 digest anchoring independent dual-kernel provenance
+    /// (`R34 P1-B`). Enforces `independent_kernel_verified == export_blake3.is_some()` fail-closed
+    /// and MUST be explicitly present in JSON (`"export_blake3": null` when false).
+    pub export_blake3: Option<String>,
     pub semantics_closure_blake3: String,
     #[serde(default)]
     pub dependency_sw_hashes: Vec<String>,
@@ -817,6 +822,7 @@ impl StoreWorldCalleeStore {
             entry_pre: a_entry_pre,
             independent_kernel_verified: a_ind,
             trust_model: a_trust,
+            export_blake3: a_export,
             semantics_closure_blake3: a_sem,
             dependency_sw_hashes: a_deps,
         } = a;
@@ -839,6 +845,7 @@ impl StoreWorldCalleeStore {
             entry_pre: b_entry_pre,
             independent_kernel_verified: b_ind,
             trust_model: b_trust,
+            export_blake3: b_export,
             semantics_closure_blake3: b_sem,
             dependency_sw_hashes: b_deps,
         } = b;
@@ -858,6 +865,7 @@ impl StoreWorldCalleeStore {
             || a_entry_pre != b_entry_pre
             || a_ind != b_ind
             || a_trust != b_trust
+            || a_export != b_export
             || a_sem != b_sem
             || a_deps != b_deps
         {
@@ -957,6 +965,7 @@ impl StoreWorldCalleeStore {
             entry_pre,
             independent_kernel_verified,
             trust_model,
+            export_blake3,
             semantics_closure_blake3,
             dependency_sw_hashes,
         } = rec;
@@ -973,22 +982,54 @@ impl StoreWorldCalleeStore {
                 format!("StoreWorld callee `{canonical_name}` has empty program"),
             ));
         }
-        if let Some(ssa_fn_name) = program.strip_prefix("ssa:") {
-            if ssa_fn_name != canonical_name {
-                return Err(CallError::new(
-                    "E_SW_STORE_INVALID",
-                    format!(
-                        "StoreWorld callee `{canonical_name}` program `{program}` disagrees with canonical_name"
-                    ),
-                ));
-            }
-        } else if !matches!(program.as_str(), "wire_echo_be" | "kv_wire_tx") {
+        let Some(ssa_fn_name) = program.strip_prefix("ssa:") else {
             return Err(CallError::new(
                 "E_SW_STORE_INVALID",
                 format!(
-                    "StoreWorld callee `{canonical_name}` has unrecognized program `{program}` (expected `wire_echo_be`, `kv_wire_tx`, or `ssa:{canonical_name}`)"
+                    "StoreWorld callee `{canonical_name}` has forbidden non-SSA program `{program}` (StoreWorldCalleeRecord accepts ONLY genuine `ssa:<fn_name>` programs; built-in programs belong in PinnedBuiltinStoreWorldManifest)"
                 ),
             ));
+        };
+        if ssa_fn_name != canonical_name {
+            return Err(CallError::new(
+                "E_SW_STORE_INVALID",
+                format!(
+                    "StoreWorld callee `{canonical_name}` program `{program}` disagrees with canonical_name"
+                ),
+            ));
+        }
+        if trust_model.trim().is_empty() {
+            return Err(CallError::new(
+                "E_SW_STORE_INVALID",
+                format!("StoreWorld callee `{canonical_name}` has empty trust_model"),
+            ));
+        }
+        Blake3Hex::parse(semantics_closure_blake3).map_err(|_| {
+            CallError::new(
+                "E_SW_STORE_INVALID",
+                format!(
+                    "StoreWorld callee `{canonical_name}` has invalid semantics_closure_blake3 `{semantics_closure_blake3}` (expected 64-hex BLAKE3 digest)"
+                ),
+            )
+        })?;
+        if *independent_kernel_verified != export_blake3.is_some() {
+            return Err(CallError::new(
+                "E_SW_STORE_INVALID",
+                format!(
+                    "StoreWorld callee `{canonical_name}` violates provenance invariant: independent_kernel_verified ({independent_kernel_verified}) != export_blake3.is_some() ({})",
+                    export_blake3.is_some()
+                ),
+            ));
+        }
+        if let Some(exp) = export_blake3 {
+            Blake3Hex::parse(exp).map_err(|_| {
+                CallError::new(
+                    "E_SW_STORE_INVALID",
+                    format!(
+                        "StoreWorld callee `{canonical_name}` has invalid export_blake3 `{exp}` (expected 64-hex BLAKE3 digest)"
+                    ),
+                )
+            })?;
         }
         Blake3Hex::parse(stmt_blake3).map_err(|_| {
             CallError::new(
@@ -1176,6 +1217,17 @@ impl StoreWorldCalleeStore {
                     ));
                 }
                 let total_callees = parsed_prog.callees().len() + parsed_prog.sw_callees().len();
+                if parsed_prog.fn_name() != canonical_name
+                    || *program != format!("ssa:{}", parsed_prog.fn_name())
+                {
+                    return Err(CallError::new(
+                        "E_SW_STORE_INVALID",
+                        format!(
+                            "StoreWorld callee `{canonical_name}` program `{program}` disagrees with parsed_prog.fn_name() `{}`",
+                            parsed_prog.fn_name()
+                        ),
+                    ));
+                }
                 if !callee_target_offsets.is_empty() && callee_target_offsets.len() != total_callees
                 {
                     return Err(CallError::new(
@@ -1186,13 +1238,7 @@ impl StoreWorldCalleeStore {
                         ),
                     ));
                 }
-                let _ = (
-                    olean_dir,
-                    olean_blake3,
-                    independent_kernel_verified,
-                    trust_model,
-                    semantics_closure_blake3,
-                );
+                let _ = (olean_dir, olean_blake3);
             }
         }
         Ok(())
@@ -1283,7 +1329,28 @@ impl StoreWorldCalleeStore {
             )
         })?;
         let index_blake3 = blake3::hash(raw.as_bytes()).to_hex().to_string();
-        let file: StoreWorldCalleeStoreFile = serde_json::from_str(&raw).map_err(|e| {
+        let raw_val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            CallError::new(
+                "E_SW_STORE_INVALID",
+                format!("malformed StoreWorld callee store JSON {}: {e}", store_json.display()),
+            )
+        })?;
+        if let Some(callees_arr) = raw_val.get("callees").and_then(|v| v.as_array()) {
+            for (idx, item) in callees_arr.iter().enumerate() {
+                if let Some(obj) = item.as_object() {
+                    if !obj.contains_key("export_blake3") {
+                        return Err(CallError::new(
+                            "E_SW_STORE_INVALID",
+                            format!(
+                                "StoreWorld callee store {} callees[{idx}] omits required `export_blake3` JSON key (use `\"export_blake3\": null` when independent_kernel_verified=false)",
+                                store_json.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        let file: StoreWorldCalleeStoreFile = serde_json::from_value(raw_val).map_err(|e| {
             CallError::new(
                 "E_SW_STORE_INVALID",
                 format!("malformed StoreWorld callee store JSON {}: {e}", store_json.display()),
@@ -4532,6 +4599,11 @@ fn self_read(%a: i64) -> i64 {
             entry_pre: prog.entry_pre.clone(),
             independent_kernel_verified: true,
             trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            export_blake3: Some(
+                blake3::hash(format!("test-sw-export:{}:{raw_b3}", prog.ssa_blake3.as_str()).as_bytes())
+                    .to_hex()
+                    .to_string(),
+            ),
             semantics_closure_blake3: "aa".repeat(32),
             dependency_sw_hashes: prog
                 .sw_callees
@@ -5005,6 +5077,90 @@ fn call_bytes_eq(buf.u8 %a, buf.u8 %b) -> i64 {{
             b"{\"existing\":1}\n",
             "existing file MUST remain untouched on StoreWorld no-replace refusal"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r34_p1_a_p1_b_store_world_rejects_builtin_programs_and_enforces_export_provenance() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let src = r#"
+@pre writable_const 0 16
+fn wire_echo_be(buf.u8 %state, %delta: i64) -> i64 {
+  %c0 = const 0
+  %cur = buf.load_be.u64 %state, %c0
+  %next = i64.add %cur, %delta
+  buf.store_be.u64 %state, %c0, %next
+  ret %next
+}
+"#;
+        let prog = parse_store_world_ssa(src, &reg).expect("parse ssa prog");
+        let rec = make_test_sw_record(&prog, &[0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3]);
+
+        // Genuine `ssa:wire_echo_be` succeeds.
+        let mut store = StoreWorldCalleeStore::new();
+        store
+            .register_record(rec.clone())
+            .expect("genuine ssa:wire_echo_be registers cleanly");
+
+        // R34 P1-A: Attempting to insert built-in `"wire_echo_be"` or `"kv_wire_tx"` into
+        // `StoreWorldCalleeRecord`/`StoreWorldCalleeStore` MUST fail closed (`E_SW_STORE_INVALID`).
+        for forbidden_prog in ["wire_echo_be", "kv_wire_tx"] {
+            let mut bad = rec.clone();
+            bad.program = forbidden_prog.to_string();
+            let err_v = StoreWorldCalleeStore::verify_record_integrity(&bad)
+                .expect_err("built-in program MUST be forbidden in StoreWorldCalleeRecord");
+            assert_eq!(err_v.code, "E_SW_STORE_INVALID");
+            let mut s2 = StoreWorldCalleeStore::new();
+            let err_r = s2
+                .register_record(bad)
+                .expect_err("built-in program MUST be rejected by StoreWorldCalleeStore");
+            assert_eq!(err_r.code, "E_SW_STORE_INVALID");
+        }
+
+        // R34 P1-B: `independent_kernel_verified == export_blake3.is_some()` enforced fail-closed.
+        let mut bad_ind_none = rec.clone();
+        bad_ind_none.export_blake3 = None;
+        assert_eq!(
+            StoreWorldCalleeStore::verify_record_integrity(&bad_ind_none)
+                .expect_err("ind=true with export=None must fail")
+                .code,
+            "E_SW_STORE_INVALID"
+        );
+        let mut bad_false_some = rec.clone();
+        bad_false_some.independent_kernel_verified = false;
+        assert_eq!(
+            StoreWorldCalleeStore::verify_record_integrity(&bad_false_some)
+                .expect_err("ind=false with export=Some must fail")
+                .code,
+            "E_SW_STORE_INVALID"
+        );
+        let mut ok_false_none = rec.clone();
+        ok_false_none.independent_kernel_verified = false;
+        ok_false_none.export_blake3 = None;
+        StoreWorldCalleeStore::verify_record_integrity(&ok_false_none)
+            .expect("ind=false with export=None passes");
+
+        // R34 P2-1: Omitting `"export_blake3"` key in JSON store file MUST fail closed!
+        let dir = std::env::temp_dir().join(format!(
+            "noble-r34-sw-missing-export-key-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = StoreWorldCalleeStoreFile {
+            schema: STORE_WORLD_CALLEE_STORE_SCHEMA.to_string(),
+            callees: vec![ok_false_none],
+        };
+        let mut json_val = serde_json::to_value(&file).unwrap();
+        json_val["callees"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("export_blake3");
+        let store_json = dir.join(STORE_WORLD_CALLEE_STORE_FILENAME);
+        std::fs::write(&store_json, serde_json::to_string_pretty(&json_val).unwrap()).unwrap();
+        let err_missing_key = StoreWorldCalleeStore::load_from_path(&store_json)
+            .expect_err("omitting export_blake3 JSON key MUST fail closed");
+        assert_eq!(err_missing_key.code, "E_SW_STORE_INVALID");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

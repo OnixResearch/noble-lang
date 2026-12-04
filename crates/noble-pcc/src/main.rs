@@ -896,6 +896,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
     let allow_unpinned_callee_store = cli_has_flag(rest, "--allow-unpinned-callee-store");
     let register_store = checked_arg("--register-store").map(PathBuf::from);
     let expected_dest_store_blake3 = checked_arg("--expected-dest-store-blake3");
+    let write_builtin_manifest = checked_arg("--write-builtin-manifest").map(PathBuf::from);
     let independent_kernel = cli_has_flag(rest, "--independent-kernel");
     let timeout_ms = match checked_arg("--timeout-ms") {
         Some(s) => match s.parse::<u64>() {
@@ -945,6 +946,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
         allow_unpinned_callee_store,
         register_store,
         expected_dest_store_blake3,
+        write_builtin_manifest,
         independent_kernel,
         timeout_ms,
         trust,

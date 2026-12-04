@@ -122,6 +122,47 @@ pub fn parse_lean_trust_options(args: &[String]) -> Result<LeanTrustOptions, Pcc
     })
 }
 
+/// Parse optional `--bounds <CSV>` CLI flag (`R34 P2-2`):
+/// - Returns `Ok(None)` ONLY when `--bounds` is omitted (allowing default `[0, 1, 2, 4]`).
+/// - Rejects duplicate `--bounds`, trailing `--bounds` without a value, or another `--flag`
+///   with `E_USAGE`.
+/// - Delegates any explicit value (including `""` or `" , "`) to `parse_bounds_csv`, failing
+///   closed with `E_PCC_MEM_BOUNDED_LENGTHS_INVALID` when empty.
+pub fn parse_bounds_cli_arg(args: &[String]) -> Result<Option<Vec<u64>>, PccElfError> {
+    let mut found: Option<&str> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--bounds" {
+            let Some(val) = args.get(i + 1) else {
+                return Err(PccElfError::new(
+                    "E_USAGE",
+                    "--bounds requires a value",
+                ));
+            };
+            if val.starts_with("--") {
+                return Err(PccElfError::new(
+                    "E_USAGE",
+                    format!("--bounds requires a CSV value, got flag `{val}`"),
+                ));
+            }
+            if found.is_some() {
+                return Err(PccElfError::new(
+                    "E_USAGE",
+                    "duplicate singleton flag --bounds",
+                ));
+            }
+            found = Some(val.as_str());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    match found {
+        Some(raw) => Ok(Some(parse_bounds_csv(raw)?)),
+        None => Ok(None),
+    }
+}
+
 /// Parse `noble-pcc coverage-report` CLI flags into a validated `CoverageReportArgs`.
 pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs, PccElfError> {
     let elf_path = match cli_arg_val_checked(rest, "--elf")? {
@@ -129,7 +170,7 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         None => {
             return Err(PccElfError::new(
                 "E_USAGE",
-                "coverage-report requires --elf <PATH.elf> [--receipt <RECEIPT.json>]... [--out <REPORT.json>] [--require-independent-kernel] [--require-extraction-policy <strict-match-elf|static-pvh|dynamic-symbol>] [--callee-store <PATH> --expected-callee-store-blake3 <64-HEX>] [--store-world-callee-store <PATH> --expected-store-world-callee-store-blake3 <64-HEX>] [--mem-manifest <PATH> --expected-mem-manifest-blake3 <64-HEX>] [--scalar-manifest <PATH> --expected-scalar-manifest-blake3 <64-HEX>]",
+                "coverage-report requires --elf <PATH.elf> [--receipt <RECEIPT.json>]... [--out <REPORT.json>] [--require-independent-kernel] [--require-extraction-policy <strict-match-elf|static-pvh|dynamic-symbol>] [--callee-store <PATH> --expected-callee-store-blake3 <64-HEX>] [--store-world-callee-store <PATH> --expected-store-world-callee-store-blake3 <64-HEX>] [--builtin-sw-manifest <PATH> --expected-builtin-sw-manifest-blake3 <64-HEX>] [--mem-manifest <PATH> --expected-mem-manifest-blake3 <64-HEX>] [--scalar-manifest <PATH> --expected-scalar-manifest-blake3 <64-HEX>]",
             ));
         }
     };
@@ -149,6 +190,10 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         cli_arg_val_checked(rest, "--store-world-callee-store")?.map(PathBuf::from);
     let expected_store_world_callee_store_blake3 =
         cli_arg_val_checked(rest, "--expected-store-world-callee-store-blake3")?;
+    let builtin_sw_manifest =
+        cli_arg_val_checked(rest, "--builtin-sw-manifest")?.map(PathBuf::from);
+    let expected_builtin_sw_manifest_blake3 =
+        cli_arg_val_checked(rest, "--expected-builtin-sw-manifest-blake3")?;
     let mem_manifest = cli_arg_val_checked(rest, "--mem-manifest")?.map(PathBuf::from);
     let expected_mem_manifest_blake3 =
         cli_arg_val_checked(rest, "--expected-mem-manifest-blake3")?;
@@ -166,6 +211,12 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         return Err(PccElfError::new(
             "E_PCC_REPORT_UNPINNED_STORE",
             "coverage-report requires --store-world-callee-store and --expected-store-world-callee-store-blake3 to be supplied together",
+        ));
+    }
+    if builtin_sw_manifest.is_some() != expected_builtin_sw_manifest_blake3.is_some() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_UNPINNED_STORE",
+            "coverage-report requires --builtin-sw-manifest and --expected-builtin-sw-manifest-blake3 to be supplied together",
         ));
     }
     if mem_manifest.is_some() != expected_mem_manifest_blake3.is_some() {
@@ -191,6 +242,8 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         expected_callee_store_blake3,
         store_world_callee_store,
         expected_store_world_callee_store_blake3,
+        builtin_sw_manifest,
+        expected_builtin_sw_manifest_blake3,
         mem_manifest,
         expected_mem_manifest_blake3,
         scalar_manifest,
@@ -896,18 +949,16 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
                     std::process::exit(2);
                 }
             };
-            let bounded_lengths = match cli_arg_val(rest, "--bounds") {
-                Some(raw) => match parse_bounds_csv(&raw) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({"status":"rejected","proved":false,"error_code":err.code,"error":err.message})
-                        );
-                        std::process::exit(2);
-                    }
-                },
-                None => Vec::new(),
+            let bounded_lengths = match parse_bounds_cli_arg(rest) {
+                Ok(Some(v)) => v,
+                Ok(None) => Vec::new(),
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","proved":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
             };
             let max_unroll = cli_arg_val(rest, "--max-unroll")
                 .and_then(|s| s.parse::<usize>().ok())
@@ -1022,18 +1073,15 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
                     std::process::exit(2);
                 }
             };
-            let bounded_lengths = match cli_arg_val(rest, "--bounds") {
-                Some(raw) => match parse_bounds_csv(&raw) {
-                    Ok(v) => Some(v),
-                    Err(err) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
-                        );
-                        std::process::exit(2);
-                    }
-                },
-                None => None,
+            let bounded_lengths = match parse_bounds_cli_arg(rest) {
+                Ok(v) => v,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
             };
             let max_unroll = cli_arg_val(rest, "--max-unroll").and_then(|s| s.parse::<usize>().ok());
             let fuel = cli_arg_val(rest, "--fuel").and_then(|s| s.parse::<usize>().ok());
@@ -1987,6 +2035,81 @@ mod tests {
             .expect_err("mismatched --expected-scalar-manifest-blake3 MUST fail closed");
         assert_eq!(err_scalar_mismatch.code, "E_PCC_REPORT_STORE_PIN_MISMATCH");
 
+        // 8. R34 P1-A: `--builtin-sw-manifest` and `--expected-builtin-sw-manifest-blake3` MUST
+        //    be paired, and mismatched manifest BLAKE3 MUST fail closed!
+        let err_bsw_no_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--builtin-sw-manifest",
+            "/tmp/builtin_sw_manifest.json",
+        ]))
+        .expect_err("unpinned --builtin-sw-manifest MUST fail closed");
+        assert_eq!(err_bsw_no_pin.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        let err_bsw_pin_only = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--expected-builtin-sw-manifest-blake3",
+            &valid_pin,
+        ]))
+        .expect_err("orphan --expected-builtin-sw-manifest-blake3 MUST fail closed");
+        assert_eq!(err_bsw_pin_only.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        let bsw_manifest_path = tmp_dir.join("builtin-sw-manifest.json");
+        std::fs::write(
+            &bsw_manifest_path,
+            serde_json::json!({
+                "schema": crate::pcc_report::PCC_BUILTIN_SW_MANIFEST_SCHEMA,
+                "entries": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let args_bad_bsw_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            tmp_dir.join("nonexistent.elf").to_str().unwrap(),
+            "--builtin-sw-manifest",
+            bsw_manifest_path.to_str().unwrap(),
+            "--expected-builtin-sw-manifest-blake3",
+            &wrong_pin,
+        ]))
+        .expect("paired --builtin-sw-manifest + pin flags must parse");
+        assert_eq!(
+            args_bad_bsw_pin.builtin_sw_manifest,
+            Some(bsw_manifest_path)
+        );
+        assert_eq!(
+            args_bad_bsw_pin.expected_builtin_sw_manifest_blake3.as_deref(),
+            Some(wrong_pin.as_str())
+        );
+        let err_bsw_mismatch = run_coverage_report(&args_bad_bsw_pin)
+            .expect_err("mismatched --expected-builtin-sw-manifest-blake3 MUST fail closed");
+        assert_eq!(err_bsw_mismatch.code, "E_PCC_REPORT_STORE_PIN_MISMATCH");
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r34_p2_2_cli_bounds_rejects_explicit_empty_and_preserves_omitted_default() {
+        let to_args = |items: &[&str]| -> Vec<String> {
+            items.iter().map(|s| (*s).to_string()).collect()
+        };
+        assert_eq!(
+            parse_bounds_cli_arg(&to_args(&["--elf", "a.elf"])).expect("omitted --bounds -> None"),
+            None
+        );
+        assert_eq!(
+            parse_bounds_cli_arg(&to_args(&["--bounds", "0,1,4"]))
+                .expect("non-empty --bounds parses"),
+            Some(vec![0, 1, 4])
+        );
+        for bad in ["", "   ", ",", " , "] {
+            let err = parse_bounds_cli_arg(&to_args(&["--bounds", bad]))
+                .expect_err("explicitly empty --bounds MUST fail closed");
+            assert_eq!(
+                err.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                "unexpected error for --bounds `{bad}`: {err:?}"
+            );
+        }
     }
 }

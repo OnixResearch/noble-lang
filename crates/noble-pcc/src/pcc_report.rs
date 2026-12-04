@@ -69,10 +69,14 @@ use crate::pcc_mem::{
 use crate::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
 use crate::pcc_store_world::{
     collect_verified_store_world_builtin_call_sites, collect_verified_store_world_ssa_call_sites,
-    render_store_world_pcc_lean_module, CodeBodySubrange, StoreWorldExtractionMode,
-    StoreWorldProgram, VerifiedStoreWorldCalleeInfo, VerifyStoreWorldPccReceipt,
-    PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN,
+    render_store_world_pcc_lean_module, validate_builtin_store_world_entry, CodeBodySubrange,
+    StoreWorldExtractionMode, StoreWorldProgram, VerifiedStoreWorldCalleeInfo,
+    VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN,
     PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+};
+pub use crate::pcc_store_world::{
+    PinnedBuiltinStoreWorldEntry, PinnedBuiltinStoreWorldManifestFile,
+    PCC_BUILTIN_SW_MANIFEST_SCHEMA,
 };
 
 /// Strict 8 MiB `nanoda_bin` stack limit enforced across ALL schemas under
@@ -325,6 +329,13 @@ pub struct CoverageReportArgs {
     /// Explicit 64-hex BLAKE3 pin of the StoreWorld callee store index JSON
     /// (`--expected-store-world-callee-store-blake3 <64-HEX>`).
     pub expected_store_world_callee_store_blake3: Option<String>,
+    /// Optional non-callable Built-In StoreWorld manifest path (`--builtin-sw-manifest <PATH>`,
+    /// `R34 P1-A`). MUST be paired with `expected_builtin_sw_manifest_blake3`
+    /// (`E_PCC_REPORT_UNPINNED_STORE` otherwise).
+    pub builtin_sw_manifest: Option<PathBuf>,
+    /// Explicit 64-hex BLAKE3 pin of the non-callable Built-In StoreWorld manifest JSON
+    /// (`--expected-builtin-sw-manifest-blake3 <64-HEX>`, `R34 P1-A`).
+    pub expected_builtin_sw_manifest_blake3: Option<String>,
     /// Optional `verify-mem-pcc` program manifest path (`--mem-manifest <PATH>`).
     /// MUST be paired with `expected_mem_manifest_blake3` (`E_PCC_REPORT_UNPINNED_STORE` otherwise).
     pub mem_manifest: Option<PathBuf>,
@@ -518,6 +529,151 @@ impl PinnedStoreWorldCalleeStore {
     }
 }
 
+/// Non-callable hash-pinned Built-In `StoreWorld` manifest (`wire_echo_be` / `kv_wire_tx`) whose
+/// raw on-disk JSON was authenticated against an explicit external 64-hex BLAKE3 pin
+/// (`--expected-builtin-sw-manifest-blake3`, `R34 P1-A`).
+///
+/// Physically disjoint from `PinnedStoreWorldCalleeStore`: contains ZERO `ssa_source`, ZERO
+/// `parsed_prog`, and ZERO `entry_pre`, so built-in programs can NEVER enter callable SSA stores.
+#[derive(Clone, Debug)]
+pub struct PinnedBuiltinStoreWorldManifest {
+    entries: Vec<PinnedBuiltinStoreWorldEntry>,
+    manifest_blake3: String,
+}
+
+impl PinnedBuiltinStoreWorldManifest {
+    /// Load a `PinnedBuiltinStoreWorldManifestFile` from disk and authenticate its raw on-disk
+    /// bytes against `expected_blake3` (single-read, zero TOCTOU), enforcing explicit
+    /// `"export_blake3"` JSON key presence (`R34 P2-1`), canonical built-in invariants, and
+    /// `independent_kernel_verified == export_blake3.is_some()` fail-closed.
+    pub fn load_pinned(manifest_path: &Path, expected_blake3: &str) -> Result<Self, PccElfError> {
+        let expected_hex = Blake3Hex::parse(expected_blake3).map_err(|_| {
+            PccElfError::new(
+                "E_PCC_REPORT_UNPINNED_STORE",
+                format!(
+                    "invalid --expected-builtin-sw-manifest-blake3 `{expected_blake3}` (expected 64-hex BLAKE3 digest)"
+                ),
+            )
+        })?;
+        validate_non_placeholder_digest(
+            expected_hex.as_str(),
+            "expected_builtin_sw_manifest_blake3",
+        )
+        .map_err(|e| PccElfError::new("E_PCC_REPORT_UNPINNED_STORE", e.message))?;
+
+        let raw_bytes = fs::read(manifest_path).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_REPORT_STORE_LOAD",
+                format!(
+                    "failed reading pinned built-in StoreWorld manifest {}: {e}",
+                    manifest_path.display()
+                ),
+            )
+        })?;
+        let actual_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
+        if actual_blake3 != expected_hex.as_str() {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_STORE_PIN_MISMATCH",
+                format!(
+                    "built-in StoreWorld manifest {} BLAKE3 `{actual_blake3}` disagrees with --expected-builtin-sw-manifest-blake3 `{}`",
+                    manifest_path.display(),
+                    expected_hex.as_str()
+                ),
+            ));
+        }
+
+        let raw_val: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
+                format!(
+                    "failed parsing pinned built-in StoreWorld manifest {}: {e}",
+                    manifest_path.display()
+                ),
+            )
+        })?;
+        // R34 P2-1: Serde silently fills omitted `Option<String>` keys with `None`; reject any
+        // entry omitting `"export_blake3"` BEFORE typed deserialization!
+        if let Some(entries_arr) = raw_val.get("entries").and_then(|v| v.as_array()) {
+            for (idx, item) in entries_arr.iter().enumerate() {
+                if let Some(obj) = item.as_object() {
+                    if !obj.contains_key("export_blake3") {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
+                            format!(
+                                "pinned built-in StoreWorld manifest {} entries[{idx}] omits required `export_blake3` JSON key (use `\"export_blake3\": null` when independent_kernel_verified=false)",
+                                manifest_path.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        let file: PinnedBuiltinStoreWorldManifestFile =
+            serde_json::from_value(raw_val).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
+                    format!(
+                        "failed deserializing pinned built-in StoreWorld manifest {}: {e}",
+                        manifest_path.display()
+                    ),
+                )
+            })?;
+        if file.schema != PCC_BUILTIN_SW_MANIFEST_SCHEMA {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
+                format!(
+                    "pinned built-in StoreWorld manifest {} has unsupported schema `{}` (expected `{PCC_BUILTIN_SW_MANIFEST_SCHEMA}`)",
+                    manifest_path.display(),
+                    file.schema
+                ),
+            ));
+        }
+        for entry in &file.entries {
+            let _ = validate_builtin_store_world_entry(entry)?;
+            validate_non_placeholder_digest(&entry.code_blake3, "builtin_sw_manifest.code_blake3")
+                .map_err(|e| {
+                    PccElfError::new("E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST", e.message)
+                })?;
+            validate_non_placeholder_digest(
+                &entry.raw_text_blake3,
+                "builtin_sw_manifest.raw_text_blake3",
+            )
+            .map_err(|e| {
+                PccElfError::new("E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST", e.message)
+            })?;
+            validate_non_placeholder_digest(&entry.stmt_blake3, "builtin_sw_manifest.stmt_blake3")
+                .map_err(|e| {
+                    PccElfError::new("E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST", e.message)
+                })?;
+            validate_non_placeholder_digest(
+                &entry.semantics_blake3,
+                "builtin_sw_manifest.semantics_blake3",
+            )
+            .map_err(|e| {
+                PccElfError::new("E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST", e.message)
+            })?;
+            if let Some(ref exp_b3) = entry.export_blake3 {
+                validate_non_placeholder_digest(exp_b3, "builtin_sw_manifest.export_blake3")
+                    .map_err(|e| {
+                        PccElfError::new("E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST", e.message)
+                    })?;
+            }
+        }
+        Ok(Self {
+            entries: file.entries,
+            manifest_blake3: actual_blake3,
+        })
+    }
+
+    pub fn manifest_blake3(&self) -> &str {
+        &self.manifest_blake3
+    }
+
+    pub fn entries(&self) -> &[PinnedBuiltinStoreWorldEntry] {
+        &self.entries
+    }
+}
+
 /// Schema tag for hash-pinned `verify-mem-pcc` program manifests (`R32 P1-B`).
 pub const PCC_MEM_MANIFEST_SCHEMA: &str = "noble-pcc-mem-manifest/v1";
 
@@ -601,7 +757,33 @@ impl PinnedMemProofManifest {
             ));
         }
 
-        let file: PinnedMemProofManifestFile = serde_json::from_slice(&raw_bytes).map_err(|e| {
+        let raw_val: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_REPORT_STORE_LOAD",
+                format!(
+                    "failed parsing pinned mem manifest {}: {e}",
+                    manifest_path.display()
+                ),
+            )
+        })?;
+        // R34 P2-1: Serde silently fills omitted `Option<String>` keys with `None`; reject any
+        // entry omitting `"export_blake3"` BEFORE typed deserialization!
+        if let Some(entries_arr) = raw_val.get("entries").and_then(|v| v.as_array()) {
+            for (idx, item) in entries_arr.iter().enumerate() {
+                if let Some(obj) = item.as_object() {
+                    if !obj.contains_key("export_blake3") {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_INVALID_MEM_MANIFEST",
+                            format!(
+                                "pinned mem manifest {} entries[{idx}] omits required `export_blake3` JSON key (use `\"export_blake3\": null` when independent_kernel_verified=false)",
+                                manifest_path.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        let file: PinnedMemProofManifestFile = serde_json::from_value(raw_val).map_err(|e| {
             PccElfError::new(
                 "E_PCC_REPORT_STORE_LOAD",
                 format!(
@@ -840,6 +1022,8 @@ pub struct CliPinSpecs<'a> {
     pub expected_callee_store_blake3: Option<&'a str>,
     pub store_world_callee_store: Option<&'a Path>,
     pub expected_store_world_callee_store_blake3: Option<&'a str>,
+    pub builtin_sw_manifest: Option<&'a Path>,
+    pub expected_builtin_sw_manifest_blake3: Option<&'a str>,
     pub mem_manifest: Option<&'a Path>,
     pub expected_mem_manifest_blake3: Option<&'a str>,
     pub scalar_manifest: Option<&'a Path>,
@@ -871,6 +1055,7 @@ pub struct PinnedLayoutAuthority {
     builtin_registry: CalleeRegistry,
     callee_store: Option<PinnedCalleeStore>,
     store_world_callee_store: Option<PinnedStoreWorldCalleeStore>,
+    pinned_builtin_sw_manifest: Option<PinnedBuiltinStoreWorldManifest>,
     pinned_mem_manifest: Option<PinnedMemProofManifest>,
     pinned_scalar_manifest: Option<PinnedScalarElfProofManifest>,
 }
@@ -883,6 +1068,7 @@ impl PinnedLayoutAuthority {
             builtin_registry: CalleeRegistry::with_builtin_proved_kernels(),
             callee_store: None,
             store_world_callee_store: None,
+            pinned_builtin_sw_manifest: None,
             pinned_mem_manifest: None,
             pinned_scalar_manifest: None,
         }
@@ -897,9 +1083,19 @@ impl PinnedLayoutAuthority {
             builtin_registry: CalleeRegistry::with_builtin_proved_kernels(),
             callee_store,
             store_world_callee_store,
+            pinned_builtin_sw_manifest: None,
             pinned_mem_manifest: None,
             pinned_scalar_manifest: None,
         }
+    }
+
+    /// Attach an already-authenticated hash-pinned `PinnedBuiltinStoreWorldManifest` (`R34 P1-A`).
+    pub fn with_builtin_sw_manifest(
+        mut self,
+        manifest: Option<PinnedBuiltinStoreWorldManifest>,
+    ) -> Self {
+        self.pinned_builtin_sw_manifest = manifest;
+        self
     }
 
     /// Attach an already-authenticated hash-pinned `PinnedMemProofManifest`.
@@ -923,6 +1119,8 @@ impl PinnedLayoutAuthority {
             expected_callee_store_blake3,
             store_world_callee_store,
             expected_store_world_callee_store_blake3,
+            builtin_sw_manifest,
+            expected_builtin_sw_manifest_blake3,
             mem_manifest,
             expected_mem_manifest_blake3,
             scalar_manifest,
@@ -969,6 +1167,27 @@ impl PinnedLayoutAuthority {
                 ));
             }
         };
+        let pinned_builtin_sw = match (builtin_sw_manifest, expected_builtin_sw_manifest_blake3) {
+            (Some(path), Some(pin)) => {
+                Some(PinnedBuiltinStoreWorldManifest::load_pinned(path, pin)?)
+            }
+            (None, None) => None,
+            (Some(path), None) => {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_UNPINNED_STORE",
+                    format!(
+                        "--builtin-sw-manifest {} requires --expected-builtin-sw-manifest-blake3 <64-HEX>",
+                        path.display()
+                    ),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_UNPINNED_STORE",
+                    "--expected-builtin-sw-manifest-blake3 requires --builtin-sw-manifest <PATH>",
+                ));
+            }
+        };
         let pinned_mem = match (mem_manifest, expected_mem_manifest_blake3) {
             (Some(path), Some(pin)) => Some(PinnedMemProofManifest::load_pinned(path, pin)?),
             (None, None) => None,
@@ -1010,6 +1229,7 @@ impl PinnedLayoutAuthority {
             }
         };
         Ok(Self::new(pinned_linked, pinned_sw)
+            .with_builtin_sw_manifest(pinned_builtin_sw)
             .with_mem_manifest(pinned_mem)
             .with_scalar_manifest(pinned_scalar))
     }
@@ -1020,6 +1240,10 @@ impl PinnedLayoutAuthority {
 
     pub fn store_world_callee_store(&self) -> Option<&PinnedStoreWorldCalleeStore> {
         self.store_world_callee_store.as_ref()
+    }
+
+    pub fn pinned_builtin_sw_manifest(&self) -> Option<&PinnedBuiltinStoreWorldManifest> {
+        self.pinned_builtin_sw_manifest.as_ref()
     }
 
     pub fn pinned_mem_manifest(&self) -> Option<&PinnedMemProofManifest> {
@@ -1044,11 +1268,14 @@ struct RawPhdr {
 }
 
 /// Parsed loader-view summary of an ELF64 executable or shared object (zero section-header trust).
+///
+/// Fields are `pub(crate)` (`R34 P2-6`) so external callers cannot forge or mutate a
+/// `LoaderViewElf` outside `noble-pcc`; only `parse_elf64_loader_view` constructs it.
 #[derive(Clone, Debug)]
 pub struct LoaderViewElf {
-    pub image_id: String,
-    pub total_exec_bytes: u64,
-    pub exec_segments: Vec<ExecSegmentRange>,
+    pub(crate) image_id: String,
+    pub(crate) total_exec_bytes: u64,
+    pub(crate) exec_segments: Vec<ExecSegmentRange>,
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
@@ -1873,7 +2100,8 @@ fn enforce_receipt_provenance(check: &StrictProvenanceCheck<'_>) -> Result<bool,
 /// Rejects unsigned producer manifests (`LinkedCallWitness`, arbitrary JSON), forged placeholder
 /// digests (`E_PCC_PLACEHOLDER_DIGEST`), forbidden axioms (`E_PCC_FORBIDDEN_AXIOM`), and any
 /// receipt with `verified != true` fail-closed with `E_PCC_UNVERIFIED_RECEIPT`.
-pub fn extract_verified_record_from_receipt_json(
+#[cfg(test)]
+pub(crate) fn extract_verified_record_from_receipt_json(
     elf_bytes: &[u8],
     loader_view: &LoaderViewElf,
     raw_json: &str,
@@ -2276,7 +2504,8 @@ fn verify_linked_layout_authority(
     vaddr_start: u64,
     verified_code_ranges: &[VaddrRange],
     authority: &PinnedLayoutAuthority,
-) -> Result<AuthenticatedOuterLayout, PccElfError> {
+    require_independent_kernel: bool,
+) -> Result<(AuthenticatedOuterLayout, bool), PccElfError> {
     // 1. Child `body_subranges` authority.
     for (idx, callee) in receipt.callees.iter().enumerate() {
         let VerifiedLinkedCalleeInfo {
@@ -2480,7 +2709,10 @@ fn verify_linked_layout_authority(
                     ));
                 }
             }
-            return Ok(AuthenticatedOuterLayout::BuiltinAtomicLeaf);
+            return Ok((
+                AuthenticatedOuterLayout::BuiltinAtomicLeaf,
+                require_independent_kernel,
+            ));
         }
     }
 
@@ -2527,9 +2759,10 @@ fn verify_linked_layout_authority(
         start_offset: 0,
         end_offset: receipt.caller_len as u64,
     };
-    let mut authenticated_layout: Option<AuthenticatedOuterLayout> = None;
+    let mut authenticated_layout: Option<(AuthenticatedOuterLayout, bool)> = None;
     let mut last_stmt_mismatch: Option<String> = None;
     let mut last_sem_mismatch: Option<String> = None;
+    let mut last_prov_err: Option<PccElfError> = None;
 
     for rec in outer_matches {
         let CalleeOrigin::CertifiedCaller {
@@ -2713,6 +2946,64 @@ fn verify_linked_layout_authority(
             continue;
         }
 
+        // R34 P1-B: Enforce pinned independent-kernel provenance tier & `export_blake3` against
+        // BOTH the pinned `CalleeRecord` AND the submitted receipt!
+        let rec_ind_verified = if !rec.independent_kernel_verified {
+            if require_independent_kernel {
+                last_prov_err = Some(PccElfError::new(
+                    "E_PCC_REPORT_PROVENANCE_UNPINNED",
+                    format!(
+                        "linked PCC receipt `{}` matched pinned store record with independent_kernel_verified=false under --require-independent-kernel",
+                        receipt.fn_name
+                    ),
+                ));
+                continue;
+            }
+            false
+        } else {
+            let strict_ok = enforce_receipt_provenance(&StrictProvenanceCheck {
+                receipt_kind: "linked PCC",
+                fn_name: &receipt.fn_name,
+                trust_model: &receipt.trust_model,
+                semantics_blake3: &receipt.semantics_blake3,
+                semantics_pinned: is_pinned_linked_semantics(&receipt.semantics_blake3),
+                lean_binary_sha256: &receipt.lean_binary_sha256,
+                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
+                    IndRecheckFields {
+                        nanoda_passed: ind.nanoda_passed,
+                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
+                        export_blake3: &ind.export_blake3,
+                        leanexport_sha256: &ind.leanexport_sha256,
+                        nanoda_sha256: &ind.nanoda_sha256,
+                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
+                        axioms: &ind.axioms,
+                    }
+                }),
+                require_independent_kernel: true,
+            });
+            if let Err(err) = strict_ok {
+                last_prov_err = Some(err);
+                continue;
+            }
+            let receipt_export = receipt
+                .independent_kernel_recheck
+                .as_ref()
+                .map(|r| r.export_blake3.as_str());
+            if rec.export_blake3.is_none() || receipt_export != rec.export_blake3.as_deref() {
+                last_prov_err = Some(PccElfError::new(
+                    "E_PCC_REPORT_EXPORT_MISMATCH",
+                    format!(
+                        "linked PCC receipt `{}` independent_kernel_recheck.export_blake3 ({receipt_export:?}) disagrees with pinned store record export_blake3 ({:?})",
+                        receipt.fn_name, rec.export_blake3
+                    ),
+                ));
+                continue;
+            }
+            require_independent_kernel
+        };
+
         // R32 P1-A: Derive caller static step bound directly from the pinned record's authenticated
         // parsed SSA AST (NEVER copying an unauthenticated constant from offline JSON!).
         let derived_step_bound = compute_static_step_bound_opt(&parsed_fn.prog);
@@ -2721,23 +3012,26 @@ fn verify_linked_layout_authority(
         } else {
             AuthenticatedOuterLayout::PinnedCompositeWithCallees { derived_step_bound }
         };
-        if let Some(prev_layout) = authenticated_layout {
-            if prev_layout != rec_layout {
+        let rec_outcome = (rec_layout, rec_ind_verified);
+        if let Some(prev_outcome) = authenticated_layout {
+            if prev_outcome != rec_outcome {
                 return Err(PccElfError::new(
                     "E_PCC_REPORT_LAYOUT_MISMATCH",
                     format!(
-                        "linked PCC receipt `{}` matched conflicting pinned store records ({prev_layout:?} vs {rec_layout:?})",
+                        "linked PCC receipt `{}` matched conflicting pinned store records ({prev_outcome:?} vs {rec_outcome:?})",
                         receipt.fn_name
                     ),
                 ));
             }
         } else {
-            authenticated_layout = Some(rec_layout);
+            authenticated_layout = Some(rec_outcome);
         }
     }
 
-    if let Some(layout) = authenticated_layout {
-        Ok(layout)
+    if let Some(outcome) = authenticated_layout {
+        Ok(outcome)
+    } else if let Some(err) = last_prov_err {
+        Err(err)
     } else if let Some(msg) = last_stmt_mismatch {
         Err(PccElfError::new("E_PCC_REPORT_STMT_MISMATCH", msg))
     } else if let Some(msg) = last_sem_mismatch {
@@ -2753,29 +3047,37 @@ fn verify_linked_layout_authority(
     }
 }
 
-/// Enforce authoritative pinned layout anchoring UNCONDITIONALLY for EVERY
+/// Enforce authoritative pinned layout & provenance anchoring UNCONDITIONALLY for EVERY
 /// `VerifyStoreWorldPccReceipt` (BOTH `ssa:*` AND built-in `wire_echo_be`/`kv_wire_tx`, BOTH
-/// `callees.is_empty()` AND `!callees.is_empty()`, `R30 P1-F` + `R31 P1-1/P1-2`):
+/// `callees.is_empty()` AND `!callees.is_empty()`, `R30 P1-F`, `R31 P1-1/P1-2`, `R34 P1-A/P1-B`):
 /// 1. Every child's `body_subranges` MUST match either a compiled-in atomic leaf in
 ///    `CalleeRegistry::with_builtin_proved_kernels()` or an authenticated `StoreWorldCalleeRecord`
 ///    in `authority.store_world_callee_store` (`E_PCC_REPORT_UNPINNED_CHILD_LAYOUT` /
 ///    `E_PCC_REPORT_CHILD_LAYOUT_MISMATCH`).
-/// 2. The outer function's own `caller_len`, full computed `verified_code_ranges`, AND exact
-///    callee dependency set MUST match an authenticated `StoreWorldCalleeRecord` in the
-///    hash-pinned `authority.store_world_callee_store` (`E_PCC_REPORT_UNPINNED_OUTER_LAYOUT` /
-///    `E_PCC_REPORT_LAYOUT_MISMATCH`). Built-in `StoreWorldProgram` receipts (`wire_echo_be`,
-///    `kv_wire_tx`) have NO self-consistent exemption!
-/// 3. As additional defense-in-depth AFTER pinned-store authority succeeds, canonical built-in
-///    `StoreWorldProgram` receipts ALSO verify canonical `frame_bytes`/`static_stack_bound_bytes`,
-///    canonical callee list, and consumer-recomputed Lean `stmt_blake3`
-///    (`E_PCC_REPORT_STMT_MISMATCH`).
+/// 2. Physically disjoint outer authority (`R34 P1-A`):
+///    - Built-in `StoreWorldProgram` receipts (`wire_echo_be`, `kv_wire_tx`) authenticate ONLY
+///      against the non-callable hash-pinned `authority.builtin_sw_manifest`
+///      (`PinnedBuiltinStoreWorldManifest` — ZERO `ssa_source` / `parsed_prog` / `entry_pre`),
+///      AND verify canonical `frame_bytes`/`static_stack_bound_bytes`, canonical callee list,
+///      exact built-in call-site sequence, and consumer-recomputed Lean `stmt_blake3`
+///      (`E_PCC_REPORT_STMT_MISMATCH`).
+///    - `ssa:<name>` receipts authenticate ONLY against the hash-pinned callable
+///      `authority.store_world_callee_store` (`StoreWorldCalleeStore`), which physically forbids
+///      built-in program names (`E_SW_STORE_INVALID`).
+/// 3. Pinned independent-kernel provenance (`R34 P1-B`):
+///    - `!pinned.independent_kernel_verified`: fails closed `E_PCC_REPORT_PROVENANCE_UNPINNED`
+///      when `require_independent_kernel == true`, else withholds provenance credit (`false`).
+///    - `pinned.independent_kernel_verified`: requires strict receipt provenance AND exact
+///      `receipt.independent_kernel_recheck.export_blake3 == pinned.export_blake3`
+///      (`E_PCC_REPORT_EXPORT_MISMATCH`).
 fn verify_store_world_layout_authority(
     receipt: &VerifyStoreWorldPccReceipt,
     expected_bytes: &[u8],
     vaddr_start: u64,
     verified_code_ranges: &[VaddrRange],
     authority: &PinnedLayoutAuthority,
-) -> Result<(), PccElfError> {
+    require_independent_kernel: bool,
+) -> Result<bool, PccElfError> {
     // 1. Child `body_subranges` authority.
     for (idx, callee) in receipt.callees.iter().enumerate() {
         let VerifiedStoreWorldCalleeInfo {
@@ -2908,12 +3210,315 @@ fn verify_store_world_layout_authority(
         });
     }
 
-    // 3. Outer `caller_len`, full layout, and dependency authority against hash-pinned
-    //    `PinnedStoreWorldCalleeStore` (MANDATORY for ALL StoreWorld receipts — BOTH `ssa:*` AND
-    //    built-in `wire_echo_be`/`kv_wire_tx`, BOTH 0-callee AND composite!).
+    let expected_caller_prefix = CodeBodySubrange {
+        start_offset: 0,
+        end_offset: receipt.caller_len as u64,
+    };
+
     let canonical_builtin_prog = StoreWorldProgram::parse_cli(&receipt.program)
         .ok()
         .filter(|p| p.canonical_name() == receipt.program);
+
+    // 3A. R34 P1-A + P1-B: Built-in `StoreWorldProgram` (`wire_echo_be` / `kv_wire_tx`)
+    //     authenticates EXCLUSIVELY against the physically disjoint, non-callable
+    //     `PinnedBuiltinStoreWorldManifest` (`--builtin-sw-manifest` +
+    //     `--expected-builtin-sw-manifest-blake3`)!
+    if let Some(builtin_prog) = canonical_builtin_prog {
+        if receipt.ssa_blake3.is_some() {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_SPEC_IDENTITY_MISMATCH",
+                format!(
+                    "StoreWorld built-in `{}` receipt must not carry an ssa_blake3 digest",
+                    builtin_prog.canonical_name()
+                ),
+            ));
+        }
+
+        let Some(pinned_builtin) = authority.pinned_builtin_sw_manifest() else {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_UNPINNED_OUTER_LAYOUT",
+                format!(
+                    "StoreWorld built-in PCC receipt `{}` (program=`{}`) requires a hash-pinned --builtin-sw-manifest + --expected-builtin-sw-manifest-blake3 (built-in StoreWorld programs are physically disjoint from callable --store-world-callee-store)",
+                    receipt.fn_name, receipt.program
+                ),
+            ));
+        };
+
+        let outer_candidates: Vec<&PinnedBuiltinStoreWorldEntry> = pinned_builtin
+            .entries()
+            .iter()
+            .filter(|entry| {
+                let PinnedBuiltinStoreWorldEntry {
+                    program: _,
+                    fn_name,
+                    code_blake3,
+                    raw_text_blake3,
+                    body_subranges: _,
+                    static_stack_bound_bytes,
+                    stmt_blake3: _,
+                    semantics_blake3,
+                    independent_kernel_verified: _,
+                    export_blake3: _,
+                } = entry;
+                *fn_name == receipt.fn_name
+                    && *raw_text_blake3 == receipt.raw_linked_text_blake3
+                    && *code_blake3 == receipt.linked_text_blake3
+                    && *static_stack_bound_bytes == receipt.static_stack_bound_bytes
+                    && *semantics_blake3 == receipt.semantics_blake3
+            })
+            .collect();
+
+        if outer_candidates.is_empty() {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_UNPINNED_OUTER_LAYOUT",
+                format!(
+                    "StoreWorld built-in PCC receipt `{}` (program=`{}`, raw=`{}`) not found in pinned built-in StoreWorld manifest `{}`",
+                    receipt.fn_name,
+                    receipt.program,
+                    receipt.raw_linked_text_blake3,
+                    pinned_builtin.manifest_blake3()
+                ),
+            ));
+        }
+
+        let spec_matches: Vec<&PinnedBuiltinStoreWorldEntry> = outer_candidates
+            .into_iter()
+            .filter(|entry| {
+                entry.program == builtin_prog.canonical_name() && entry.program == receipt.program
+            })
+            .collect();
+
+        if spec_matches.is_empty() {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_SPEC_IDENTITY_MISMATCH",
+                format!(
+                    "StoreWorld built-in PCC receipt `{}` (program=`{}`) disagrees with pinned built-in StoreWorld manifest `{}` spec identity",
+                    receipt.fn_name,
+                    receipt.program,
+                    pinned_builtin.manifest_blake3()
+                ),
+            ));
+        }
+
+        // Canonical built-in structural checks (frame/stack/callees/call-sites) and consumer-owned
+        // Lean `stmt_blake3` recomputation.
+        if receipt.frame_bytes != builtin_prog.expected_frame_bytes()
+            || receipt.static_stack_bound_bytes != builtin_prog.expected_static_stack_bound_bytes()
+        {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_LAYOUT_MISMATCH",
+                format!(
+                    "StoreWorld built-in `{}` receipt frame/stack ({}/{}) disagrees with canonical ({}/{})",
+                    builtin_prog.canonical_name(),
+                    receipt.frame_bytes,
+                    receipt.static_stack_bound_bytes,
+                    builtin_prog.expected_frame_bytes(),
+                    builtin_prog.expected_static_stack_bound_bytes()
+                ),
+            ));
+        }
+        let expected_names = builtin_prog.expected_callee_names();
+        if receipt.callees.len() != expected_names.len()
+            || receipt
+                .callees
+                .iter()
+                .zip(expected_names.iter())
+                .any(|(c, &expected_name)| c.name != expected_name)
+        {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_LAYOUT_MISMATCH",
+                format!(
+                    "StoreWorld built-in `{}` receipt callees disagree with canonical callee list {:?}",
+                    builtin_prog.canonical_name(),
+                    expected_names
+                ),
+            ));
+        }
+        let expected_builtin_call_sites =
+            collect_verified_store_world_builtin_call_sites(builtin_prog, &receipt.callees)
+                .map_err(|e| {
+                    PccElfError::new(
+                        "E_PCC_REPORT_CALL_SITE_MISMATCH",
+                        format!(
+                            "StoreWorld built-in `{}` failed canonical call-site collection: {} ({})",
+                            builtin_prog.canonical_name(),
+                            e.code,
+                            e.message
+                        ),
+                    )
+                })?;
+        if receipt.call_sites != expected_builtin_call_sites {
+            return Err(PccElfError::new(
+                "E_PCC_REPORT_CALL_SITE_MISMATCH",
+                format!(
+                    "StoreWorld built-in `{}` receipt call_sites ({} entries) disagree with canonical call-site sequence ({} entries)",
+                    builtin_prog.canonical_name(),
+                    receipt.call_sites.len(),
+                    expected_builtin_call_sites.len()
+                ),
+            ));
+        }
+
+        let lean_src = render_store_world_pcc_lean_module(
+            builtin_prog,
+            &expected_bytes[..receipt.caller_len],
+            expected_bytes,
+            &receipt.callees,
+        )?;
+        let recomputed_stmt = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_src.as_bytes());
+
+        let mut authenticated_ind: Option<bool> = None;
+        let mut last_stmt_mismatch: Option<String> = None;
+        let mut last_prov_err: Option<PccElfError> = None;
+
+        for entry in spec_matches {
+            let PinnedBuiltinStoreWorldEntry {
+                program: _,
+                fn_name: _,
+                code_blake3: _,
+                raw_text_blake3: _,
+                body_subranges,
+                static_stack_bound_bytes: _,
+                stmt_blake3,
+                semantics_blake3: _,
+                independent_kernel_verified,
+                export_blake3,
+            } = entry;
+
+            if body_subranges != &computed_relative_subranges {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_LAYOUT_MISMATCH",
+                    format!(
+                        "StoreWorld built-in PCC receipt `{}` computed relative layout {:?} (caller_len={}) disagrees with pinned built-in manifest {:?}",
+                        receipt.fn_name,
+                        computed_relative_subranges,
+                        receipt.caller_len,
+                        body_subranges
+                    ),
+                ));
+            }
+            if body_subranges.first() != Some(&expected_caller_prefix) {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_LAYOUT_MISMATCH",
+                    format!(
+                        "StoreWorld built-in PCC receipt `{}` caller prefix [0, {}) disagrees with pinned built-in manifest first subrange {:?}",
+                        receipt.fn_name,
+                        receipt.caller_len,
+                        body_subranges.first()
+                    ),
+                ));
+            }
+
+            if *stmt_blake3 != receipt.stmt_blake3 || receipt.stmt_blake3 != recomputed_stmt {
+                last_stmt_mismatch = Some(format!(
+                    "StoreWorld built-in `{}` receipt stmt_blake3 ({}) disagrees with pinned manifest ({stmt_blake3}) / consumer Lean statement ({recomputed_stmt})",
+                    builtin_prog.canonical_name(),
+                    receipt.stmt_blake3
+                ));
+                continue;
+            }
+
+            // R34 P1-B: Enforce pinned independent-kernel provenance tier & export digest!
+            let entry_ind_verified = if !*independent_kernel_verified {
+                if require_independent_kernel {
+                    last_prov_err = Some(PccElfError::new(
+                        "E_PCC_REPORT_PROVENANCE_UNPINNED",
+                        format!(
+                            "StoreWorld built-in PCC receipt `{}` matched pinned manifest entry with independent_kernel_verified=false under --require-independent-kernel",
+                            receipt.fn_name
+                        ),
+                    ));
+                    continue;
+                }
+                false
+            } else {
+                let strict_ok = enforce_receipt_provenance(&StrictProvenanceCheck {
+                    receipt_kind: "StoreWorld PCC",
+                    fn_name: &receipt.fn_name,
+                    trust_model: &receipt.trust_model,
+                    semantics_blake3: &receipt.semantics_blake3,
+                    semantics_pinned: is_pinned_store_world_semantics(&receipt.semantics_blake3),
+                    lean_binary_sha256: &receipt.lean_binary_sha256,
+                    ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
+                        IndRecheckFields {
+                            nanoda_passed: ind.nanoda_passed,
+                            leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                            nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                            nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
+                            export_blake3: &ind.export_blake3,
+                            leanexport_sha256: &ind.leanexport_sha256,
+                            nanoda_sha256: &ind.nanoda_sha256,
+                            leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
+                            axioms: &ind.axioms,
+                        }
+                    }),
+                    require_independent_kernel: true,
+                });
+                if let Err(err) = strict_ok {
+                    last_prov_err = Some(err);
+                    continue;
+                }
+                let receipt_export = receipt
+                    .independent_kernel_recheck
+                    .as_ref()
+                    .map(|r| r.export_blake3.as_str());
+                if export_blake3.is_none() || receipt_export != export_blake3.as_deref() {
+                    last_prov_err = Some(PccElfError::new(
+                        "E_PCC_REPORT_EXPORT_MISMATCH",
+                        format!(
+                            "StoreWorld built-in PCC receipt `{}` independent_kernel_recheck.export_blake3 ({receipt_export:?}) disagrees with pinned manifest export_blake3 ({export_blake3:?})",
+                            receipt.fn_name
+                        ),
+                    ));
+                    continue;
+                }
+                require_independent_kernel
+            };
+
+            if let Some(prev_ind) = authenticated_ind {
+                if prev_ind != entry_ind_verified {
+                    return Err(PccElfError::new(
+                        "E_PCC_REPORT_LAYOUT_MISMATCH",
+                        format!(
+                            "StoreWorld built-in PCC receipt `{}` matched conflicting pinned built-in manifest entries ({prev_ind} vs {entry_ind_verified})",
+                            receipt.fn_name
+                        ),
+                    ));
+                }
+            } else {
+                authenticated_ind = Some(entry_ind_verified);
+            }
+        }
+
+        return if let Some(ind_ok) = authenticated_ind {
+            Ok(ind_ok)
+        } else if let Some(err) = last_prov_err {
+            Err(err)
+        } else if let Some(msg) = last_stmt_mismatch {
+            Err(PccElfError::new("E_PCC_REPORT_STMT_MISMATCH", msg))
+        } else {
+            Err(PccElfError::new(
+                "E_PCC_REPORT_UNPINNED_OUTER_LAYOUT",
+                format!(
+                    "StoreWorld built-in PCC receipt `{}` produced no authenticated pinned manifest entry",
+                    receipt.fn_name
+                ),
+            ))
+        };
+    }
+
+    // 3B. `ssa:<name>` StoreWorld receipts authenticate EXCLUSIVELY against hash-pinned
+    //     `PinnedStoreWorldCalleeStore` (`--store-world-callee-store` +
+    //     `--expected-store-world-callee-store-blake3`).
+    if !receipt.program.starts_with("ssa:") {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_SPEC_IDENTITY_MISMATCH",
+            format!(
+                "StoreWorld receipt `{}` has unrecognized program `{}`",
+                receipt.fn_name, receipt.program
+            ),
+        ));
+    }
 
     let Some(pinned) = &authority.store_world_callee_store else {
         return Err(PccElfError::new(
@@ -2925,15 +3530,15 @@ fn verify_store_world_layout_authority(
         ));
     };
 
-    if receipt.ssa_blake3.is_none() && canonical_builtin_prog.is_none() {
+    let Some(ssa_h) = receipt.ssa_blake3.as_deref() else {
         return Err(PccElfError::new(
             "E_PCC_REPORT_SPEC_IDENTITY_MISMATCH",
             format!(
-                "StoreWorld PCC receipt `{}` (program=`{}`) missing required ssa_blake3 for outer spec identity",
+                "StoreWorld SSA receipt `{}` (program=`{}`) missing required ssa_blake3 for outer spec identity",
                 receipt.fn_name, receipt.program
             ),
         ));
-    }
+    };
 
     // Stage 1: Locate machine-code / structural candidates in the hash-pinned StoreWorld store.
     let outer_candidates: Vec<&StoreWorldCalleeRecord> = pinned
@@ -2965,49 +3570,11 @@ fn verify_store_world_layout_authority(
         ));
     }
 
-    // Stage 2 (R32 P1-C): Strict spec-identity binding (ZERO `ssa_blake3: None` wildcard!).
-    // A dummy `ssa:wire_echo_be` store record can NEVER satisfy a built-in `wire_echo_be` receipt!
-    let spec_matches: Vec<&StoreWorldCalleeRecord> = if let Some(builtin_prog) =
-        canonical_builtin_prog
-    {
-        if receipt.ssa_blake3.is_some() {
-            return Err(PccElfError::new(
-                "E_PCC_REPORT_SPEC_IDENTITY_MISMATCH",
-                format!(
-                    "StoreWorld built-in `{}` receipt must not carry an ssa_blake3 digest",
-                    builtin_prog.canonical_name()
-                ),
-            ));
-        }
-        outer_candidates
-            .into_iter()
-            .filter(|rec| {
-                rec.program == builtin_prog.canonical_name() && rec.program == receipt.program
-            })
-            .collect()
-    } else if receipt.program.starts_with("ssa:") {
-        let Some(ssa_h) = receipt.ssa_blake3.as_deref() else {
-            return Err(PccElfError::new(
-                "E_PCC_REPORT_SPEC_IDENTITY_MISMATCH",
-                format!(
-                    "StoreWorld SSA receipt `{}` (program=`{}`) missing required ssa_blake3",
-                    receipt.fn_name, receipt.program
-                ),
-            ));
-        };
-        outer_candidates
-            .into_iter()
-            .filter(|rec| rec.program == receipt.program && rec.ssa_blake3.as_str() == ssa_h)
-            .collect()
-    } else {
-        return Err(PccElfError::new(
-            "E_PCC_REPORT_SPEC_IDENTITY_MISMATCH",
-            format!(
-                "StoreWorld receipt `{}` has unrecognized program `{}`",
-                receipt.fn_name, receipt.program
-            ),
-        ));
-    };
+    // Stage 2 (R32 P1-C): Strict spec-identity binding (`program` + `ssa_blake3`).
+    let spec_matches: Vec<&StoreWorldCalleeRecord> = outer_candidates
+        .into_iter()
+        .filter(|rec| rec.program == receipt.program && rec.ssa_blake3.as_str() == ssa_h)
+        .collect();
 
     if spec_matches.is_empty() {
         return Err(PccElfError::new(
@@ -3022,12 +3589,10 @@ fn verify_store_world_layout_authority(
         ));
     }
 
-    let expected_caller_prefix = CodeBodySubrange {
-        start_offset: 0,
-        end_offset: receipt.caller_len as u64,
-    };
+    let mut authenticated_ind: Option<bool> = None;
+    let mut last_stmt_mismatch: Option<String> = None;
+    let mut last_prov_err: Option<PccElfError> = None;
 
-    let mut stmt_matched = false;
     for rec in &spec_matches {
         let StoreWorldCalleeOrigin::CertifiedStoreWorld {
             depth: _,
@@ -3176,135 +3741,131 @@ fn verify_store_world_layout_authority(
             }
         }
 
-        // R32 P2-B: For pinned `ssa:*` records, authenticate exact call-site sequence (count,
-        // source order, site_ordinal, callee_idx, callee_fn, callee_ssa_blake3, callee_code_blake3)
-        // directly against the pinned record's parsed SSA AST!
-        if canonical_builtin_prog.is_none() {
-            let expected_call_sites =
-                collect_verified_store_world_ssa_call_sites(parsed_prog.body(), &receipt.callees)
-                    .map_err(|e| {
-                        PccElfError::new(
-                            "E_PCC_REPORT_CALL_SITE_MISMATCH",
-                            format!(
-                                "StoreWorld PCC receipt `{}` failed pinned AST call-site collection: {} ({})",
-                                receipt.fn_name, e.code, e.message
-                            ),
-                        )
-                    })?;
-            if receipt.call_sites != expected_call_sites {
-                return Err(PccElfError::new(
-                    "E_PCC_REPORT_CALL_SITE_MISMATCH",
-                    format!(
-                        "StoreWorld PCC receipt `{}` call_sites ({} entries) disagree with pinned AST call-site sequence ({} entries)",
-                        receipt.fn_name,
-                        receipt.call_sites.len(),
-                        expected_call_sites.len()
-                    ),
-                ));
-            }
-        }
-
-        if rec.stmt_blake3 == receipt.stmt_blake3 {
-            stmt_matched = true;
-        }
-    }
-
-    // Stage 3 (R32 P1-C): Strict proved Lean `stmt_blake3` commitment against pinned store record!
-    if !stmt_matched {
-        return Err(PccElfError::new(
-            "E_PCC_REPORT_STMT_MISMATCH",
-            format!(
-                "StoreWorld PCC receipt `{}` (program=`{}`) stmt_blake3 `{}` disagrees with pinned StoreWorld store `{}`",
-                receipt.fn_name,
-                receipt.program,
-                receipt.stmt_blake3,
-                pinned.store_blake3()
-            ),
-        ));
-    }
-
-    // 4. Defense-in-depth for canonical built-in `StoreWorldProgram` AFTER pinned-store authority
-    //    succeeds: verify canonical frame/stack/callees, exact built-in call-site sequence, and
-    //    recompute consumer-owned Lean `stmt_blake3` (`E_PCC_REPORT_STMT_MISMATCH` on stale/forged
-    //    statement digest).
-    if let Some(builtin_prog) = canonical_builtin_prog {
-        if receipt.frame_bytes != builtin_prog.expected_frame_bytes()
-            || receipt.static_stack_bound_bytes != builtin_prog.expected_static_stack_bound_bytes()
-        {
-            return Err(PccElfError::new(
-                "E_PCC_REPORT_LAYOUT_MISMATCH",
-                format!(
-                    "StoreWorld built-in `{}` receipt frame/stack ({}/{}) disagrees with canonical ({}/{})",
-                    builtin_prog.canonical_name(),
-                    receipt.frame_bytes,
-                    receipt.static_stack_bound_bytes,
-                    builtin_prog.expected_frame_bytes(),
-                    builtin_prog.expected_static_stack_bound_bytes()
-                ),
-            ));
-        }
-        let expected_names = builtin_prog.expected_callee_names();
-        if receipt.callees.len() != expected_names.len()
-            || receipt
-                .callees
-                .iter()
-                .zip(expected_names.iter())
-                .any(|(c, &expected_name)| c.name != expected_name)
-        {
-            return Err(PccElfError::new(
-                "E_PCC_REPORT_LAYOUT_MISMATCH",
-                format!(
-                    "StoreWorld built-in `{}` receipt callees disagree with canonical callee list {:?}",
-                    builtin_prog.canonical_name(),
-                    expected_names
-                ),
-            ));
-        }
-        let expected_builtin_call_sites =
-            collect_verified_store_world_builtin_call_sites(builtin_prog, &receipt.callees)
+        // R32 P2-B: Authenticate exact call-site sequence directly against pinned record's parsed
+        // SSA AST!
+        let expected_call_sites =
+            collect_verified_store_world_ssa_call_sites(parsed_prog.body(), &receipt.callees)
                 .map_err(|e| {
                     PccElfError::new(
                         "E_PCC_REPORT_CALL_SITE_MISMATCH",
                         format!(
-                            "StoreWorld built-in `{}` failed canonical call-site collection: {} ({})",
-                            builtin_prog.canonical_name(),
-                            e.code,
-                            e.message
+                            "StoreWorld PCC receipt `{}` failed pinned AST call-site collection: {} ({})",
+                            receipt.fn_name, e.code, e.message
                         ),
                     )
                 })?;
-        if receipt.call_sites != expected_builtin_call_sites {
+        if receipt.call_sites != expected_call_sites {
             return Err(PccElfError::new(
                 "E_PCC_REPORT_CALL_SITE_MISMATCH",
                 format!(
-                    "StoreWorld built-in `{}` receipt call_sites ({} entries) disagree with canonical call-site sequence ({} entries)",
-                    builtin_prog.canonical_name(),
+                    "StoreWorld PCC receipt `{}` call_sites ({} entries) disagree with pinned AST call-site sequence ({} entries)",
+                    receipt.fn_name,
                     receipt.call_sites.len(),
-                    expected_builtin_call_sites.len()
+                    expected_call_sites.len()
                 ),
             ));
         }
-        let lean_src = render_store_world_pcc_lean_module(
-            builtin_prog,
-            &expected_bytes[..receipt.caller_len],
-            expected_bytes,
-            &receipt.callees,
-        )?;
-        let expected_stmt = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_src.as_bytes());
-        if receipt.stmt_blake3 != expected_stmt {
-            return Err(PccElfError::new(
-                "E_PCC_REPORT_STMT_MISMATCH",
-                format!(
-                    "StoreWorld built-in `{}` receipt stmt_blake3 ({}) disagrees with consumer Lean statement recomputed from caller_len={} and callees ({expected_stmt})",
-                    builtin_prog.canonical_name(),
-                    receipt.stmt_blake3,
-                    receipt.caller_len
-                ),
+
+        // Stage 3 (R32 P1-C): Strict proved Lean `stmt_blake3` commitment against pinned record!
+        if rec.stmt_blake3 != receipt.stmt_blake3 {
+            last_stmt_mismatch = Some(format!(
+                "StoreWorld PCC receipt `{}` (program=`{}`) stmt_blake3 `{}` disagrees with pinned StoreWorld store `{}` (`{}`)",
+                receipt.fn_name,
+                receipt.program,
+                receipt.stmt_blake3,
+                pinned.store_blake3(),
+                rec.stmt_blake3
             ));
+            continue;
+        }
+
+        // Stage 4 (R34 P1-B): Enforce pinned independent-kernel provenance tier & export digest!
+        let rec_ind_verified = if !rec.independent_kernel_verified {
+            if require_independent_kernel {
+                last_prov_err = Some(PccElfError::new(
+                    "E_PCC_REPORT_PROVENANCE_UNPINNED",
+                    format!(
+                        "StoreWorld PCC receipt `{}` matched pinned store record with independent_kernel_verified=false under --require-independent-kernel",
+                        receipt.fn_name
+                    ),
+                ));
+                continue;
+            }
+            false
+        } else {
+            let strict_ok = enforce_receipt_provenance(&StrictProvenanceCheck {
+                receipt_kind: "StoreWorld PCC",
+                fn_name: &receipt.fn_name,
+                trust_model: &receipt.trust_model,
+                semantics_blake3: &receipt.semantics_blake3,
+                semantics_pinned: is_pinned_store_world_semantics(&receipt.semantics_blake3),
+                lean_binary_sha256: &receipt.lean_binary_sha256,
+                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
+                    IndRecheckFields {
+                        nanoda_passed: ind.nanoda_passed,
+                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
+                        export_blake3: &ind.export_blake3,
+                        leanexport_sha256: &ind.leanexport_sha256,
+                        nanoda_sha256: &ind.nanoda_sha256,
+                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
+                        axioms: &ind.axioms,
+                    }
+                }),
+                require_independent_kernel: true,
+            });
+            if let Err(err) = strict_ok {
+                last_prov_err = Some(err);
+                continue;
+            }
+            let receipt_export = receipt
+                .independent_kernel_recheck
+                .as_ref()
+                .map(|r| r.export_blake3.as_str());
+            if rec.export_blake3.is_none() || receipt_export != rec.export_blake3.as_deref() {
+                last_prov_err = Some(PccElfError::new(
+                    "E_PCC_REPORT_EXPORT_MISMATCH",
+                    format!(
+                        "StoreWorld PCC receipt `{}` independent_kernel_recheck.export_blake3 ({receipt_export:?}) disagrees with pinned store record export_blake3 ({:?})",
+                        receipt.fn_name, rec.export_blake3
+                    ),
+                ));
+                continue;
+            }
+            require_independent_kernel
+        };
+
+        if let Some(prev_ind) = authenticated_ind {
+            if prev_ind != rec_ind_verified {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_LAYOUT_MISMATCH",
+                    format!(
+                        "StoreWorld PCC receipt `{}` matched conflicting pinned store records ({prev_ind} vs {rec_ind_verified})",
+                        receipt.fn_name
+                    ),
+                ));
+            }
+        } else {
+            authenticated_ind = Some(rec_ind_verified);
         }
     }
 
-    Ok(())
+    if let Some(ind_ok) = authenticated_ind {
+        Ok(ind_ok)
+    } else if let Some(err) = last_prov_err {
+        Err(err)
+    } else if let Some(msg) = last_stmt_mismatch {
+        Err(PccElfError::new("E_PCC_REPORT_STMT_MISMATCH", msg))
+    } else {
+        Err(PccElfError::new(
+            "E_PCC_REPORT_UNPINNED_OUTER_LAYOUT",
+            format!(
+                "StoreWorld PCC receipt `{}` produced no authenticated pinned store record",
+                receipt.fn_name
+            ),
+        ))
+    }
 }
 
 /// Authenticate a `VerifyMemPccReceipt` (`PCC_MEM_PROOF_SCHEMA` / `PCC_MEM_PROOF_SCHEMA_V3`)
@@ -4167,7 +4728,8 @@ fn validate_verified_code_ranges(
 /// Parse and authenticate a `noble-pcc` verification receipt JSON with optional strict
 /// independent-kernel (`nanoda_bin` + `leanchecker-paranoid`) and compiled-in tool/semantics
 /// pin provenance enforcement.
-pub fn extract_verified_record_from_receipt_json_with_options(
+#[cfg(test)]
+pub(crate) fn extract_verified_record_from_receipt_json_with_options(
     elf_bytes: &[u8],
     loader_view: &LoaderViewElf,
     raw_json: &str,
@@ -4184,7 +4746,8 @@ pub fn extract_verified_record_from_receipt_json_with_options(
 
 /// Parse and authenticate a `noble-pcc` verification receipt JSON under an explicit
 /// consumer-chosen `StoreWorldCoveragePolicy` (using `PinnedLayoutAuthority::builtins_only()`).
-pub fn extract_verified_record_from_receipt_json_with_policy(
+#[cfg(test)]
+pub(crate) fn extract_verified_record_from_receipt_json_with_policy(
     elf_bytes: &[u8],
     loader_view: &LoaderViewElf,
     raw_json: &str,
@@ -4203,8 +4766,8 @@ pub fn extract_verified_record_from_receipt_json_with_policy(
 
 /// Parse and authenticate a `noble-pcc` verification receipt JSON under an explicit
 /// consumer-chosen `StoreWorldCoveragePolicy` and authoritative `PinnedLayoutAuthority`
-/// (`R30 P1-F`).
-pub fn extract_verified_record_from_receipt_json_with_authority(
+/// (`R30 P1-F`, narrowed to `pub(crate)` in `R34 P2-6`).
+pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
     elf_bytes: &[u8],
     loader_view: &LoaderViewElf,
     raw_json: &str,
@@ -4402,15 +4965,16 @@ pub fn extract_verified_record_from_receipt_json_with_authority(
                 &callee_spans,
             )?;
 
-            // R30 P1-F + R31 P1-1 + R32 P1-A/P2-B: Anchor BOTH child `body_subranges` AND outer
-            // `caller_len`/layout/callee-set/call-sites/step-bound UNCONDITIONALLY against
-            // compiled-in atomic leaves + hash-pinned `PinnedCalleeStore`!
-            let outer_layout = verify_linked_layout_authority(
+            // R30 P1-F + R31 P1-1 + R32 P1-A/P2-B + R34 P1-B: Anchor BOTH child `body_subranges`
+            // AND outer `caller_len`/layout/callee-set/call-sites/step-bound/provenance
+            // UNCONDITIONALLY against compiled-in atomic leaves + hash-pinned `PinnedCalleeStore`!
+            let (outer_layout, pinned_ind_verified) = verify_linked_layout_authority(
                 &receipt,
                 &expected_bytes,
                 range.vaddr_start,
                 &verified_code_ranges,
                 authority,
+                require_independent_kernel,
             )?;
 
             let mut callee_set: BTreeSet<String> = BTreeSet::new();
@@ -4479,7 +5043,7 @@ pub fn extract_verified_record_from_receipt_json_with_authority(
                 bounded_step_bound: None,
                 proof_scope: None,
                 callee_hashes: callee_set.into_iter().collect(),
-                independent_kernel_verified,
+                independent_kernel_verified: independent_kernel_verified && pinned_ind_verified,
             })
         }
         PCC_STORE_WORLD_RECEIPT_SCHEMA => {
@@ -4823,16 +5387,17 @@ pub fn extract_verified_record_from_receipt_json_with_authority(
                 &sw_callee_spans,
             )?;
 
-            // R30 P1-F + R31 P1-1/P1-2: Anchor BOTH child `body_subranges` AND outer `caller_len`/
-            // layout/callee-set UNCONDITIONALLY against compiled-in atomic leaves + hash-pinned
-            // `PinnedStoreWorldCalleeStore` (ZERO self-reported or self-consistent bypass!), then
-            // enforce consumer-recomputed built-in `stmt_blake3` as defense-in-depth.
-            verify_store_world_layout_authority(
+            // R30 P1-F + R31 P1-1/P1-2 + R34 P1-A/P1-B: Anchor BOTH child `body_subranges` AND
+            // outer `caller_len`/layout/callee-set/provenance UNCONDITIONALLY against compiled-in
+            // atomic leaves + physically disjoint `PinnedBuiltinStoreWorldManifest` (for built-ins)
+            // or `PinnedStoreWorldCalleeStore` (for `ssa:*`)!
+            let pinned_ind_verified = verify_store_world_layout_authority(
                 &receipt,
                 &expected_bytes,
                 receipt.vaddr_start,
                 &verified_code_ranges,
                 authority,
+                require_independent_kernel,
             )?;
 
             let mut callee_set: BTreeSet<String> = BTreeSet::new();
@@ -4863,7 +5428,7 @@ pub fn extract_verified_record_from_receipt_json_with_authority(
                 bounded_step_bound: None,
                 proof_scope: None,
                 callee_hashes: callee_set.into_iter().collect(),
-                independent_kernel_verified,
+                independent_kernel_verified: independent_kernel_verified && pinned_ind_verified,
             })
         }
         PCC_MEM_PROOF_SCHEMA | PCC_MEM_PROOF_SCHEMA_V3 => {
@@ -5065,6 +5630,25 @@ pub fn extract_verified_record_from_receipt_json_with_authority(
                 require_independent_kernel,
             })?;
 
+            // R34 P1-C: Unconditionally authenticate `receipt.semantics_blake3` against the
+            // compiled-in pinned semantics closure for `leaf`, even when
+            // `require_independent_kernel == false`! Never derive `expected_ssa` or
+            // `contract_hash` from an unpinned/forged `receipt.semantics_blake3`.
+            let pinned_leaf_semantics = leaf.pinned_semantics_blake3();
+            if !is_pinned_leaf_semantics(&receipt.leaf_name, &receipt.semantics_blake3)
+                || receipt.semantics_blake3 != pinned_leaf_semantics
+            {
+                return Err(PccElfError::new(
+                    "E_PCC_REPORT_SEMANTICS_MISMATCH",
+                    format!(
+                        "leaf PCC receipt `{}` (`{}`) semantics_blake3 `{}` disagrees with compiled-in pinned leaf semantics `{pinned_leaf_semantics}`",
+                        receipt.fn_name,
+                        leaf.canonical_name(),
+                        receipt.semantics_blake3
+                    ),
+                ));
+            }
+
             if receipt.text_size_bytes != leaf.expected_len() {
                 return Err(PccElfError::new(
                     "E_PCC_UNVERIFIED_RECEIPT",
@@ -5122,7 +5706,7 @@ pub fn extract_verified_record_from_receipt_json_with_authority(
                     ),
                 ));
             }
-            let expected_ssa = compute_leaf_ssa_blake3(leaf, &receipt.semantics_blake3);
+            let expected_ssa = compute_leaf_ssa_blake3(leaf, pinned_leaf_semantics);
             if receipt.ssa_blake3 != expected_ssa {
                 return Err(PccElfError::new(
                     "E_PCC_UNVERIFIED_RECEIPT",
@@ -5209,6 +5793,18 @@ pub fn extract_verified_record_from_receipt_json_with_authority(
                         ));
                     }
                     enforce_static_pvh_vaddr_policy(elf_bytes)?;
+                    // R34 P2-7: Static PVH has no ELF symbol table lookup, so forbid arbitrary
+                    // unauthenticated `fn_name` labels; require canonical leaf name!
+                    if receipt.fn_name != leaf.canonical_name() {
+                        return Err(PccElfError::new(
+                            "E_PCC_REPORT_LEAF_NAME_MISMATCH",
+                            format!(
+                                "leaf PCC receipt `{}` under static_pvh_vaddr mode must use canonical leaf fn_name `{}`",
+                                receipt.fn_name,
+                                leaf.canonical_name()
+                            ),
+                        ));
+                    }
                 }
                 Some(LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL) => {
                     if sw_policy == StoreWorldCoveragePolicy::RequireStaticPvhVaddr {
@@ -5253,8 +5849,20 @@ pub fn extract_verified_record_from_receipt_json_with_authority(
                         ));
                     }
                     // Even in non-strict mode, NEVER allow `None` to bypass ELF loader policy:
-                    // must satisfy either static PVH vaddr policy or exact dynamic-symbol extraction.
-                    if enforce_static_pvh_vaddr_policy(elf_bytes).is_err() {
+                    // must satisfy either static PVH vaddr policy (with canonical leaf name) or
+                    // exact dynamic-symbol extraction.
+                    if enforce_static_pvh_vaddr_policy(elf_bytes).is_ok() {
+                        if receipt.fn_name != leaf.canonical_name() {
+                            return Err(PccElfError::new(
+                                "E_PCC_REPORT_LEAF_NAME_MISMATCH",
+                                format!(
+                                    "leaf PCC receipt `{}` under static_pvh_vaddr mode must use canonical leaf fn_name `{}`",
+                                    receipt.fn_name,
+                                    leaf.canonical_name()
+                                ),
+                            ));
+                        }
+                    } else {
                         reverify_leaf_dynamic_symbol(&receipt.fn_name)?;
                     }
                 }
@@ -5285,11 +5893,11 @@ pub fn extract_verified_record_from_receipt_json_with_authority(
                     vaddr_end: receipt.vaddr_end,
                 }],
                 code_blake3,
-                ssa_blake3: receipt.ssa_blake3.clone(),
+                ssa_blake3: expected_ssa.clone(),
                 contract_hash: compute_contract_hash(
-                    &receipt.ssa_blake3,
+                    &expected_ssa,
                     &receipt.stmt_blake3,
-                    &receipt.semantics_blake3,
+                    pinned_leaf_semantics,
                 ),
                 stack_bound: Some(leaf.static_stack_bound_bytes()),
                 step_bound: None,
@@ -5411,69 +6019,6 @@ pub fn extract_verified_record_from_receipt_json_with_authority(
     }
 }
 
-/// Read, authenticate, and bind one `noble-pcc` verification receipt file against `elf_bytes`
-/// under default `StoreWorldCoveragePolicy::StrictMatchElf`.
-pub fn ingest_receipt_file(
-    elf_bytes: &[u8],
-    loader_view: &LoaderViewElf,
-    receipt_path: &Path,
-    require_independent_kernel: bool,
-) -> Result<VerifiedFunctionRecord, PccElfError> {
-    ingest_receipt_file_with_policy(
-        elf_bytes,
-        loader_view,
-        receipt_path,
-        require_independent_kernel,
-        StoreWorldCoveragePolicy::StrictMatchElf,
-    )
-}
-
-/// Read, authenticate, and bind one `noble-pcc` verification receipt file against `elf_bytes`
-/// under an explicit consumer-chosen `StoreWorldCoveragePolicy` (using
-/// `PinnedLayoutAuthority::builtins_only()`).
-pub fn ingest_receipt_file_with_policy(
-    elf_bytes: &[u8],
-    loader_view: &LoaderViewElf,
-    receipt_path: &Path,
-    require_independent_kernel: bool,
-    sw_policy: StoreWorldCoveragePolicy,
-) -> Result<VerifiedFunctionRecord, PccElfError> {
-    ingest_receipt_file_with_authority(
-        elf_bytes,
-        loader_view,
-        receipt_path,
-        require_independent_kernel,
-        sw_policy,
-        &PinnedLayoutAuthority::builtins_only(),
-    )
-}
-
-/// Read, authenticate, and bind one `noble-pcc` verification receipt file against `elf_bytes`
-/// under an explicit `StoreWorldCoveragePolicy` and `PinnedLayoutAuthority`.
-pub fn ingest_receipt_file_with_authority(
-    elf_bytes: &[u8],
-    loader_view: &LoaderViewElf,
-    receipt_path: &Path,
-    require_independent_kernel: bool,
-    sw_policy: StoreWorldCoveragePolicy,
-    authority: &PinnedLayoutAuthority,
-) -> Result<VerifiedFunctionRecord, PccElfError> {
-    let raw = fs::read_to_string(receipt_path).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_RECEIPT_IO",
-            format!("failed reading receipt {}: {e}", receipt_path.display()),
-        )
-    })?;
-    extract_verified_record_from_receipt_json_with_authority(
-        elf_bytes,
-        loader_view,
-        &raw,
-        require_independent_kernel,
-        sw_policy,
-        authority,
-    )
-}
-
 /// Build an authoritative loader-view `CoverageReport` directly from ELF64 bytes and receipt
 /// JSON strings under an explicit consumer-chosen `StoreWorldCoveragePolicy` (using
 /// `PinnedLayoutAuthority::builtins_only()`).
@@ -5524,7 +6069,10 @@ pub fn build_coverage_report_with_authority(
 /// Re-verifies every record against the ELF's `PF_X` `PT_LOAD` segments (`code_blake3` must match
 /// exact loader-view ELF bytes!) and computes the exact deduplicated set union of verified ranges
 /// so aliased/overlapping ranges can NEVER be subtracted twice.
-pub fn compute_coverage_report(
+///
+/// Narrowed to `pub(crate)` (`R34 P2-6`) so external callers can NEVER construct unauthenticated
+/// `VerifiedFunctionRecord` structs and bypass receipt/authority verification.
+pub(crate) fn compute_coverage_report(
     elf_bytes: &[u8],
     mut verified_functions: Vec<VerifiedFunctionRecord>,
 ) -> Result<CoverageReport, PccElfError> {
@@ -5627,6 +6175,8 @@ pub fn run_coverage_report(args: &CoverageReportArgs) -> Result<CoverageReport, 
         expected_callee_store_blake3,
         store_world_callee_store,
         expected_store_world_callee_store_blake3,
+        builtin_sw_manifest,
+        expected_builtin_sw_manifest_blake3,
         mem_manifest,
         expected_mem_manifest_blake3,
         scalar_manifest,
@@ -5638,6 +6188,8 @@ pub fn run_coverage_report(args: &CoverageReportArgs) -> Result<CoverageReport, 
         store_world_callee_store: store_world_callee_store.as_deref(),
         expected_store_world_callee_store_blake3: expected_store_world_callee_store_blake3
             .as_deref(),
+        builtin_sw_manifest: builtin_sw_manifest.as_deref(),
+        expected_builtin_sw_manifest_blake3: expected_builtin_sw_manifest_blake3.as_deref(),
         mem_manifest: mem_manifest.as_deref(),
         expected_mem_manifest_blake3: expected_mem_manifest_blake3.as_deref(),
         scalar_manifest: scalar_manifest.as_deref(),
@@ -6545,8 +7097,15 @@ mod tests {
         let lv = parse_elf64_loader_view(&elf).expect("loader view");
         let raw_hash = blake3::hash(&fn_bytes).to_hex().to_string();
         let dom_hash = hash_pcc_text_bytes(&fn_bytes);
+        let exp_b3 = blake3::hash(b"export-ndjson").to_hex().to_string();
         let (store_dir, id_fn_ssa, id_fn_stmt, authority) =
-            pin_test_zero_callee_scalar("ind_kernel_provenance", "id_fn", &fn_bytes, 24);
+            pin_test_zero_callee_scalar_with_export(
+                "ind_kernel_provenance",
+                "id_fn",
+                &fn_bytes,
+                24,
+                Some(&exp_b3),
+            );
 
         let mk_valid_receipt = || VerifyLinkedPccReceipt {
             schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
@@ -8876,8 +9435,9 @@ mod tests {
             memory_effect: noble_ssa::nssa_call_ir::CalleeMemoryEffect::ReadOnly,
             precond_summary: "test".to_string(),
             isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
-            independent_kernel_verified: true,
-            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            independent_kernel_verified: false,
+            export_blake3: None,
+            trust_model: "lean4.35".to_string(),
         };
         reg.register_record(rec)
             .expect("register test scalar caller record");
@@ -9007,8 +9567,9 @@ mod tests {
             text_hex: bytes_to_hex(bytes),
             body_subranges,
             entry_pre: prog.entry_pre().clone(),
-            independent_kernel_verified: true,
-            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            independent_kernel_verified: false,
+            export_blake3: None,
+            trust_model: "lean4.35".to_string(),
             semantics_closure_blake3: sem_b3.to_string(),
             dependency_sw_hashes,
         };
@@ -9221,29 +9782,110 @@ mod tests {
         (dir, pinned)
     }
 
+    /// Helper: commit a `PinnedBuiltinStoreWorldManifestFile` to a unique temp directory and load
+    /// it back through `PinnedBuiltinStoreWorldManifest::load_pinned` (`R34 P1-A`).
+    fn pin_test_builtin_sw_manifest(
+        tag: &str,
+        entries: Vec<PinnedBuiltinStoreWorldEntry>,
+    ) -> (PathBuf, PinnedBuiltinStoreWorldManifest) {
+        let dir = std::env::temp_dir().join(format!(
+            "noble-pcc-report-r34-builtin-sw-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("builtin_sw_manifest.json");
+        let file = PinnedBuiltinStoreWorldManifestFile {
+            schema: PCC_BUILTIN_SW_MANIFEST_SCHEMA.to_string(),
+            entries,
+        };
+        let raw = serde_json::to_vec_pretty(&file).unwrap();
+        let b3 = blake3::hash(&raw).to_hex().to_string();
+        fs::write(&path, &raw).unwrap();
+        let pinned = PinnedBuiltinStoreWorldManifest::load_pinned(&path, &b3)
+            .expect("load pinned test built-in StoreWorld manifest");
+        (dir, pinned)
+    }
+
     /// Helper: register a genuine 0-callee scalar function (`fn <fn_name>(%x: i64) -> i64 { ret %x }`)
-    /// into a temp `PinnedCalleeStore` and return `(store_dir, ssa_blake3, stmt_blake3, PinnedLayoutAuthority)`.
+    /// into a temp `PinnedCalleeStore` (optionally with pinned dual-kernel `export_blake3`, `R34 P1-B`)
+    /// and return `(store_dir, ssa_blake3, stmt_blake3, PinnedLayoutAuthority)`.
+    fn pin_test_zero_callee_scalar_with_export(
+        tag: &str,
+        fn_name: &str,
+        bytes: &[u8],
+        static_stack_bytes: usize,
+        export_blake3: Option<&str>,
+    ) -> (PathBuf, String, String, PinnedLayoutAuthority) {
+        let mut reg = CalleeRegistry::with_builtin_proved_kernels();
+        let src = format!("fn {fn_name}(%x: i64) -> i64 {{\n  ret %x\n}}");
+        let parsed = noble_ssa::nssa_call_ir::parse_nssa_call_fn(&src, &reg)
+            .expect("parse test scalar caller");
+        let ssa_blake3 = parsed.canonical_ssa_blake3.clone();
+        let stmt_blake3 = blake3::hash(
+            format!(
+                "test-scalar-stmt:{ssa_blake3}:{}",
+                blake3::hash(bytes).to_hex()
+            )
+            .as_bytes(),
+        )
+        .to_hex()
+        .to_string();
+        let raw_text_blake3 = blake3::hash(bytes).to_hex().to_string();
+        let text_blake3 = hash_pcc_text_bytes(bytes);
+        let rec = CalleeRecord {
+            origin: CalleeOrigin::CertifiedCaller {
+                depth: 1,
+                lean_module: format!("NobleTest_{}", &ssa_blake3[..12]),
+                lean_linked_callee_fn: format!("linked_{}", &ssa_blake3[..12]),
+                lean_frame_theorem: format!("frame_{}", &ssa_blake3[..12]),
+                lean_resource_theorem: None,
+                olean_dir: None,
+                olean_blake3: None,
+                parsed_fn: Box::new(parsed.clone()),
+            },
+            canonical_name: parsed.fn_name.clone(),
+            depth: 1,
+            ssa_blake3: ssa_blake3.clone(),
+            stmt_blake3: stmt_blake3.clone(),
+            semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
+            raw_text_blake3,
+            lean_contract_ident: format!("contract_{}", &ssa_blake3[..12]),
+            lean_theorem: format!("thm_{}", &ssa_blake3[..12]),
+            canonical_ssa_source: src,
+            text_bytes: bytes.to_vec(),
+            text_hex: bytes_to_hex(bytes),
+            text_blake3,
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: bytes.len() as u64,
+            }],
+            arity: parsed.params.len(),
+            static_stack_bytes,
+            memory_effect: noble_ssa::nssa_call_ir::CalleeMemoryEffect::ReadOnly,
+            precond_summary: "test".to_string(),
+            isa_required: noble_ssa::nssa_call_ir::IsaRequirement::BaselineX86_64,
+            independent_kernel_verified: export_blake3.is_some(),
+            export_blake3: export_blake3.map(ToString::to_string),
+            trust_model: if export_blake3.is_some() {
+                "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
+            } else {
+                "lean4.35".to_string()
+            },
+        };
+        reg.register_record(rec)
+            .expect("register test scalar caller record");
+        let (dir, pinned) = pin_test_scalar_registry(tag, &reg);
+        (dir, ssa_blake3, stmt_blake3, PinnedLayoutAuthority::new(Some(pinned), None))
+    }
+
     fn pin_test_zero_callee_scalar(
         tag: &str,
         fn_name: &str,
         bytes: &[u8],
         static_stack_bytes: usize,
     ) -> (PathBuf, String, String, PinnedLayoutAuthority) {
-        let mut reg = CalleeRegistry::with_builtin_proved_kernels();
-        let src = format!("fn {fn_name}(%x: i64) -> i64 {{\n  ret %x\n}}");
-        let (ssa, stmt) = register_test_scalar_caller(
-            &mut reg,
-            &src,
-            bytes,
-            vec![CodeBodySubrange {
-                start_offset: 0,
-                end_offset: bytes.len() as u64,
-            }],
-            static_stack_bytes,
-            1,
-        );
-        let (dir, pinned) = pin_test_scalar_registry(tag, &reg);
-        (dir, ssa, stmt, PinnedLayoutAuthority::new(Some(pinned), None))
+        pin_test_zero_callee_scalar_with_export(tag, fn_name, bytes, static_stack_bytes, None)
     }
 
     /// Helper: valid StoreWorld `.nssa` source matching canonical built-in `wire_echo_be`
@@ -9276,35 +9918,34 @@ mod tests {
         src
     }
 
-    /// Helper: register a genuine built-in `wire_echo_be` StoreWorld record (with honest
-    /// `program: "wire_echo_be"` and real consumer-rendered `stmt_blake3`, `R32 P1-C`) into a temp
-    /// `PinnedStoreWorldCalleeStore` and return `(store_dir, PinnedLayoutAuthority)`.
+    /// Helper: commit a non-callable built-in `wire_echo_be` authority entry into a temp
+    /// `PinnedBuiltinStoreWorldManifest` (`R34 P1-A`) and return `(dir, PinnedLayoutAuthority)`.
     fn pin_test_sw_wire_echo(tag: &str, bytes: &[u8]) -> (PathBuf, PinnedLayoutAuthority) {
-        let mut sw_store = StoreWorldCalleeStore::new();
-        let src = test_sw_builtin_wire_echo_source("wire_echo_be");
         let lean_src =
             render_store_world_pcc_lean_module(StoreWorldProgram::WireEchoBe, bytes, bytes, &[])
                 .expect("render canonical wire_echo_be lean statement");
         let stmt_blake3 = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_src.as_bytes());
-        let rec = register_test_sw_caller_with_spec(
-            &mut sw_store,
-            TestSwCallerSpec {
-                src: &src,
-                program: "wire_echo_be",
-                stmt_blake3: &stmt_blake3,
-                bytes,
-                callee_target_offsets: Vec::new(),
-                body_subranges: vec![CodeBodySubrange {
-                    start_offset: 0,
-                    end_offset: bytes.len() as u64,
-                }],
-                sem_b3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
-            },
-        );
-        assert_eq!(rec.frame_bytes, 96);
-        assert_eq!(rec.static_stack_bytes, 104);
-        let (dir, pinned_sw) = pin_test_sw_store(tag, &sw_store);
-        (dir, PinnedLayoutAuthority::new(None, Some(pinned_sw)))
+        let entry = PinnedBuiltinStoreWorldEntry {
+            program: "wire_echo_be".to_string(),
+            fn_name: "wire_echo_be".to_string(),
+            code_blake3: hash_pcc_text_bytes(bytes),
+            raw_text_blake3: blake3::hash(bytes).to_hex().to_string(),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: bytes.len() as u64,
+            }],
+            static_stack_bound_bytes: StoreWorldProgram::WireEchoBe
+                .expected_static_stack_bound_bytes(),
+            stmt_blake3,
+            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            independent_kernel_verified: true,
+            export_blake3: Some(blake3::hash(b"sw-export-ndjson").to_hex().to_string()),
+        };
+        let (dir, pinned_builtin) = pin_test_builtin_sw_manifest(tag, vec![entry]);
+        (
+            dir,
+            PinnedLayoutAuthority::builtins_only().with_builtin_sw_manifest(Some(pinned_builtin)),
+        )
     }
 
     #[test]
@@ -10667,8 +11308,15 @@ mod tests {
         let fn_bytes = [0x48u8, 0x89, 0xf8, 0x48, 0x01, 0xf0, 0xc3, 0x90];
         let raw_hash = blake3::hash(&fn_bytes).to_hex().to_string();
         let dom_hash = hash_pcc_text_bytes(&fn_bytes);
+        let linked_exp_b3 = blake3::hash(b"r26_p1_1:linked:export").to_hex().to_string();
         let (store_dir, id_dyn_ssa, id_dyn_stmt, scalar_authority) =
-            pin_test_zero_callee_scalar("r26_p1_1_dyn", fn_name, &fn_bytes, 0);
+            pin_test_zero_callee_scalar_with_export(
+                "r26_p1_1_dyn",
+                fn_name,
+                &fn_bytes,
+                0,
+                Some(&linked_exp_b3),
+            );
         let dyn_mem_src = test_mem_ssa_loop_free(fn_name);
         let dyn_mem_export = blake3::hash(b"r26_p1_1:mem:export").to_hex().to_string();
         let (dyn_mem_entry, dyn_mem_ssa, dyn_mem_stmt) =
@@ -10904,8 +11552,17 @@ mod tests {
 
         let raw_hash = blake3::hash(&fn_bytes).to_hex().to_string();
         let dom_hash = hash_pcc_text_bytes(&fn_bytes);
+        let pvh_linked_exp_b3 = blake3::hash(b"r26_p1_1:pvh:linked:export")
+            .to_hex()
+            .to_string();
         let (store_dir, id_pvh_ssa, id_pvh_stmt, scalar_authority) =
-            pin_test_zero_callee_scalar("r26_p1_1_pvh", "id_pvh_fn", &fn_bytes, 0);
+            pin_test_zero_callee_scalar_with_export(
+                "r26_p1_1_pvh",
+                "id_pvh_fn",
+                &fn_bytes,
+                0,
+                Some(&pvh_linked_exp_b3),
+            );
         let pvh_mem_src = test_mem_ssa_loop_free("id_pvh_fn");
         let pvh_mem_export = blake3::hash(b"r26_p1_1:pvh:mem:export").to_hex().to_string();
         let (pvh_mem_entry, pvh_mem_ssa, pvh_mem_stmt) =
@@ -11260,16 +11917,13 @@ mod tests {
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
         };
-        let mut kv_sw_store = StoreWorldCalleeStore::new();
-        let kv_sw_src = test_sw_builtin_kv_wire_tx_source("kv_wire_tx", &child0_ssa, &child1_ssa);
-        let kv_sw_rec = register_test_sw_caller_with_spec(
-            &mut kv_sw_store,
-            TestSwCallerSpec {
-                src: &kv_sw_src,
-                program: "kv_wire_tx",
-                stmt_blake3: &sw_receipt.stmt_blake3,
-                bytes: &linked_image,
-                callee_target_offsets: vec![(0, child0_off), (1, child1_off)],
+        let (kv_sw_store_dir, pinned_kv_builtin) = pin_test_builtin_sw_manifest(
+            "r26_p1_2_kv",
+            vec![PinnedBuiltinStoreWorldEntry {
+                program: "kv_wire_tx".to_string(),
+                fn_name: "kv_wire_tx".to_string(),
+                code_blake3: hash_pcc_text_bytes(&linked_image),
+                raw_text_blake3: blake3::hash(&linked_image).to_hex().to_string(),
                 body_subranges: vec![
                     CodeBodySubrange {
                         start_offset: 0,
@@ -11284,13 +11938,16 @@ mod tests {
                         end_offset: (child1_off + child1_bytes.len()) as u64,
                     },
                 ],
-                sem_b3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
-            },
+                static_stack_bound_bytes: StoreWorldProgram::KvWireTx
+                    .expected_static_stack_bound_bytes(),
+                stmt_blake3: sw_receipt.stmt_blake3.clone(),
+                semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+                independent_kernel_verified: false,
+                export_blake3: None,
+            }],
         );
-        assert_eq!(kv_sw_rec.frame_bytes, 352);
-        assert_eq!(kv_sw_rec.static_stack_bytes, 368);
-        let (kv_sw_store_dir, pinned_kv_sw) = pin_test_sw_store("r26_p1_2_kv", &kv_sw_store);
-        let kv_sw_authority = PinnedLayoutAuthority::new(None, Some(pinned_kv_sw));
+        let kv_sw_authority = PinnedLayoutAuthority::builtins_only()
+            .with_builtin_sw_manifest(Some(pinned_kv_builtin));
 
         let sw_json = serde_json::to_string(&sw_receipt).unwrap();
         // R31 P1-2: Submitting built-in `kv_wire_tx` with `builtins_only()` (NO pinned store) MUST
@@ -12952,17 +13609,13 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
         let kv_canonical_stmt =
             blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, kv_canonical_lean.as_bytes());
 
-        let mut sw_store = StoreWorldCalleeStore::new();
-        let kv_src =
-            test_sw_builtin_kv_wire_tx_source("kv_wire_tx", &fnv.ssa_blake3, &beq.ssa_blake3);
-        let _kv_rec = register_test_sw_caller_with_spec(
-            &mut sw_store,
-            TestSwCallerSpec {
-                src: &kv_src,
-                program: "kv_wire_tx",
-                stmt_blake3: &kv_canonical_stmt,
-                bytes: &linked_image,
-                callee_target_offsets: vec![(0, child0_off), (1, child1_off)],
+        let (store_dir, pinned_kv_builtin) = pin_test_builtin_sw_manifest(
+            "r31_p1_2_builtin_kv",
+            vec![PinnedBuiltinStoreWorldEntry {
+                program: "kv_wire_tx".to_string(),
+                fn_name: "kv_wire_tx".to_string(),
+                code_blake3: hash_pcc_text_bytes(&linked_image),
+                raw_text_blake3: blake3::hash(&linked_image).to_hex().to_string(),
                 body_subranges: vec![
                     CodeBodySubrange {
                         start_offset: 0,
@@ -12977,11 +13630,16 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                         end_offset: (child1_off + beq.text_bytes.len()) as u64,
                     },
                 ],
-                sem_b3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
-            },
+                static_stack_bound_bytes: StoreWorldProgram::KvWireTx
+                    .expected_static_stack_bound_bytes(),
+                stmt_blake3: kv_canonical_stmt.clone(),
+                semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+                independent_kernel_verified: true,
+                export_blake3: Some(blake3::hash(b"r31-p1-2-export").to_hex().to_string()),
+            }],
         );
-        let (store_dir, pinned_sw) = pin_test_sw_store("r31_p1_2_builtin_kv", &sw_store);
-        let authority = PinnedLayoutAuthority::new(None, Some(pinned_sw));
+        let authority = PinnedLayoutAuthority::builtins_only()
+            .with_builtin_sw_manifest(Some(pinned_kv_builtin));
         let sw_call_sites = crate::pcc_store_world::collect_verified_store_world_builtin_call_sites(
             StoreWorldProgram::KvWireTx,
             &sw_callees,
@@ -13831,7 +14489,9 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             }
         };
 
-        // Built-in `wire_echo_be` (ssa_blake3: None) against `ssa:wire_echo_be` store record -> MUST fail closed!
+        // Built-in `wire_echo_be` (ssa_blake3: None) against ONLY a callable `StoreWorldCalleeStore`
+        // (`ssa:wire_echo_be`) -> MUST fail closed because built-in authority is physically disjoint
+        // (`PinnedBuiltinStoreWorldManifest`, `R34 P1-A`)!
         let builtin_vs_dummy = mk_sw_receipt("wire_echo_be", None, &builtin_stmt);
         let err_wildcard = build_coverage_report_with_authority(
             &elf,
@@ -13841,7 +14501,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             &authority,
         )
         .expect_err("built-in wire_echo_be MUST NOT wildcard-match ssa:wire_echo_be record");
-        assert_eq!(err_wildcard.code, "E_PCC_REPORT_SPEC_IDENTITY_MISMATCH");
+        assert_eq!(err_wildcard.code, "E_PCC_REPORT_UNPINNED_OUTER_LAYOUT");
 
         // Authentic `ssa:wire_echo_be` matching `program`, `ssa_blake3`, and `stmt_blake3` -> PASSES!
         let valid_ssa = mk_sw_receipt(
@@ -13983,8 +14643,6 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             test_sw_builtin_kv_wire_tx_source("r32_sw_2site", &fnv.ssa_blake3, &beq.ssa_blake3);
         let sw_ssa_stmt = blake3::hash(b"r32:p2b:sw_ssa:stmt").to_hex().to_string();
 
-        let kv_src =
-            test_sw_builtin_kv_wire_tx_source("kv_wire_tx", &fnv.ssa_blake3, &beq.ssa_blake3);
         let kv_lean = render_store_world_pcc_lean_module(
             StoreWorldProgram::KvWireTx,
             &linked_bytes[..caller_len],
@@ -14007,20 +14665,25 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 sem_b3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
             },
         );
-        let _kv_rec = register_test_sw_caller_with_spec(
-            &mut sw_store,
-            TestSwCallerSpec {
-                src: &kv_src,
-                program: "kv_wire_tx",
-                stmt_blake3: &kv_stmt,
-                bytes: &linked_bytes,
-                callee_target_offsets: vec![(0, child0_off), (1, child1_off)],
-                body_subranges: subranges,
-                sem_b3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
-            },
-        );
         let (sw_dir, pinned_sw) = pin_test_sw_store("r32_p2_b_sw", &sw_store);
-        let authority = PinnedLayoutAuthority::new(Some(pinned_scalar), Some(pinned_sw));
+        let (builtin_kv_dir, pinned_kv_builtin) = pin_test_builtin_sw_manifest(
+            "r32_p2_b_kv",
+            vec![PinnedBuiltinStoreWorldEntry {
+                program: "kv_wire_tx".to_string(),
+                fn_name: "kv_wire_tx".to_string(),
+                code_blake3: hash_pcc_text_bytes(&linked_bytes),
+                raw_text_blake3: blake3::hash(&linked_bytes).to_hex().to_string(),
+                body_subranges: subranges,
+                static_stack_bound_bytes: StoreWorldProgram::KvWireTx
+                    .expected_static_stack_bound_bytes(),
+                stmt_blake3: kv_stmt.clone(),
+                semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+                independent_kernel_verified: false,
+                export_blake3: None,
+            }],
+        );
+        let authority = PinnedLayoutAuthority::new(Some(pinned_scalar), Some(pinned_sw))
+            .with_builtin_sw_manifest(Some(pinned_kv_builtin));
 
         let good_sites = vec![
             VerifiedCallSiteInfo {
@@ -14255,6 +14918,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
 
         let _ = fs::remove_dir_all(&scalar_dir);
         let _ = fs::remove_dir_all(&sw_dir);
+        let _ = fs::remove_dir_all(&builtin_kv_dir);
     }
 
     #[test]
@@ -15097,5 +15761,667 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
         }
 
         let _ = fs::remove_dir_all(&mem_dir);
+    }
+
+    #[test]
+    fn r34_p1_a_and_p2_1_builtin_sw_manifest_disjoint_and_omitted_export_blake3_rejected() {
+        // 1. PinnedBuiltinStoreWorldManifestFile serialized JSON contains ZERO `ssa_source`,
+        //    `parsed_prog`, or `entry_pre`, and omitting `"export_blake3"` fails closed (`R34 P2-1`).
+        let mut real_len_bytes = vec![0x90u8; 366];
+        real_len_bytes[..4].copy_from_slice(&[0x53, 0x48, 0x83, 0xec]);
+        let lean_src = render_store_world_pcc_lean_module(
+            StoreWorldProgram::WireEchoBe,
+            &real_len_bytes,
+            &real_len_bytes,
+            &[],
+        )
+        .expect("render wire_echo_be lean");
+        let stmt_b3 = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_src.as_bytes());
+        let exp_b3 = blake3::hash(b"r34:p1a:builtin:export").to_hex().to_string();
+
+        let valid_entry = PinnedBuiltinStoreWorldEntry {
+            program: "wire_echo_be".to_string(),
+            fn_name: "wire_echo_be".to_string(),
+            code_blake3: hash_pcc_text_bytes(&real_len_bytes),
+            raw_text_blake3: blake3::hash(&real_len_bytes).to_hex().to_string(),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: real_len_bytes.len() as u64,
+            }],
+            static_stack_bound_bytes: StoreWorldProgram::WireEchoBe
+                .expected_static_stack_bound_bytes(),
+            stmt_blake3: stmt_b3,
+            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            independent_kernel_verified: true,
+            export_blake3: Some(exp_b3),
+        };
+        let manifest_file = PinnedBuiltinStoreWorldManifestFile {
+            schema: PCC_BUILTIN_SW_MANIFEST_SCHEMA.to_string(),
+            entries: vec![valid_entry],
+        };
+        let serialized = serde_json::to_string_pretty(&manifest_file).unwrap();
+        assert!(!serialized.contains("ssa_source"));
+        assert!(!serialized.contains("parsed_prog"));
+        assert!(!serialized.contains("entry_pre"));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-pcc-r34-p2-1-missing-export-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1a. PinnedBuiltinStoreWorldManifest: omitting `"export_blake3"` key MUST fail closed!
+        let mut builtin_val: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        builtin_val["entries"][0]["independent_kernel_verified"] = serde_json::json!(false);
+        builtin_val["entries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("export_blake3");
+        let bad_builtin_bytes = serde_json::to_vec_pretty(&builtin_val).unwrap();
+        let bad_builtin_b3 = blake3::hash(&bad_builtin_bytes).to_hex().to_string();
+        let bad_builtin_path = tmp_dir.join("bad_builtin.json");
+        fs::write(&bad_builtin_path, &bad_builtin_bytes).unwrap();
+        let err_builtin_missing =
+            PinnedBuiltinStoreWorldManifest::load_pinned(&bad_builtin_path, &bad_builtin_b3)
+                .expect_err("omitted export_blake3 in builtin SW manifest must fail closed");
+        assert_eq!(
+            err_builtin_missing.code,
+            "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST"
+        );
+
+        // 1b. PinnedMemProofManifest: omitting `"export_blake3"` key MUST fail closed!
+        let mem_src = test_mem_ssa_loop_free("r34_mem_fn");
+        let mem_bytes = [0x48u8, 0x89, 0xf8, 0xc3];
+        let (mem_entry, _, _) = build_test_pinned_mem_entry(TestMemEntrySpec {
+            fn_name: "r34_mem_fn",
+            ssa_source: &mem_src,
+            proof_mode: ProofMode::Bounded,
+            bytes: &mem_bytes,
+            bounded_lengths: &[0, 1],
+            max_unroll: 1,
+            fuel: 32,
+            semantics_blake3: PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+            independent_kernel_verified: false,
+            export_blake3: None,
+        });
+        let mem_file = PinnedMemProofManifestFile {
+            schema: PCC_MEM_MANIFEST_SCHEMA.to_string(),
+            entries: vec![mem_entry],
+        };
+        let mut mem_val = serde_json::to_value(&mem_file).unwrap();
+        mem_val["entries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("export_blake3");
+        let bad_mem_bytes = serde_json::to_vec_pretty(&mem_val).unwrap();
+        let bad_mem_b3 = blake3::hash(&bad_mem_bytes).to_hex().to_string();
+        let bad_mem_path = tmp_dir.join("bad_mem.json");
+        fs::write(&bad_mem_path, &bad_mem_bytes).unwrap();
+        let err_mem_missing = PinnedMemProofManifest::load_pinned(&bad_mem_path, &bad_mem_b3)
+            .expect_err("omitted export_blake3 in mem manifest must fail closed");
+        assert_eq!(err_mem_missing.code, "E_PCC_REPORT_INVALID_MEM_MANIFEST");
+
+        // 1c. CalleeRegistry store: omitting `"export_blake3"` key MUST fail closed!
+        let mut reg = CalleeRegistry::with_builtin_proved_kernels();
+        let scalar_src = "fn r34_sc_fn(%x: i64) -> i64 {\n  ret %x\n}";
+        let _ = register_test_scalar_caller(
+            &mut reg,
+            scalar_src,
+            &mem_bytes,
+            vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: mem_bytes.len() as u64,
+            }],
+            16,
+            1,
+        );
+        let scalar_store_dir = tmp_dir.join("scalar_store");
+        fs::create_dir_all(&scalar_store_dir).unwrap();
+        let _ = reg
+            .commit_atomic_cas(
+                &scalar_store_dir,
+                &noble_ssa::nssa_call_ir::CalleeStorePriorPin::Absent,
+            )
+            .unwrap();
+        let idx_path = scalar_store_dir.join(CalleeRegistry::CALLEE_STORE_FILENAME);
+        let mut sc_val: serde_json::Value =
+            serde_json::from_slice(&fs::read(&idx_path).unwrap()).unwrap();
+        sc_val["callees"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("export_blake3");
+        let bad_sc_bytes = serde_json::to_vec_pretty(&sc_val).unwrap();
+        let bad_sc_b3 = blake3::hash(&bad_sc_bytes).to_hex().to_string();
+        fs::write(&idx_path, &bad_sc_bytes).unwrap();
+        let err_sc_missing = PinnedCalleeStore::load_pinned(&scalar_store_dir, &bad_sc_b3)
+            .expect_err("omitted export_blake3 in CalleeStore must fail closed");
+        assert_eq!(err_sc_missing.code, "E_PCC_REPORT_STORE_LOAD");
+
+        // 1d. StoreWorldCalleeStore: omitting `"export_blake3"` key MUST fail closed!
+        let mut sw_store = StoreWorldCalleeStore::new();
+        let sw_src = "fn r34_sw_fn(buf.u8 %a, %b: i64) -> i64 {\n  %t0 = const 1\n  ret %t0\n}\n";
+        let _ = register_test_sw_caller(
+            &mut sw_store,
+            sw_src,
+            &mem_bytes,
+            Vec::new(),
+            vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: mem_bytes.len() as u64,
+            }],
+            PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+            &blake3::hash(b"r34:sw:stmt").to_hex(),
+        );
+        let sw_store_dir = tmp_dir.join("sw_store");
+        fs::create_dir_all(&sw_store_dir).unwrap();
+        let _ = sw_store
+            .commit_atomic_cas(
+                &sw_store_dir,
+                &noble_ssa::nssa_store_world_ir::StoreWorldPriorPin::Absent,
+            )
+            .unwrap();
+        let sw_idx_path =
+            sw_store_dir.join(noble_ssa::nssa_store_world_ir::STORE_WORLD_CALLEE_STORE_FILENAME);
+        let mut sw_val: serde_json::Value =
+            serde_json::from_slice(&fs::read(&sw_idx_path).unwrap()).unwrap();
+        sw_val["callees"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("export_blake3");
+        let bad_sw_bytes = serde_json::to_vec_pretty(&sw_val).unwrap();
+        let bad_sw_b3 = blake3::hash(&bad_sw_bytes).to_hex().to_string();
+        fs::write(&sw_idx_path, &bad_sw_bytes).unwrap();
+        let err_sw_missing =
+            PinnedStoreWorldCalleeStore::load_pinned(&sw_store_dir, &bad_sw_b3)
+                .expect_err("omitted export_blake3 in StoreWorldCalleeStore must fail closed");
+        assert_eq!(err_sw_missing.code, "E_PCC_REPORT_STORE_LOAD");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r34_p1_b_linked_and_store_world_enforce_pinned_provenance_and_export_blake3() {
+        let fn_bytes = [0x48u8, 0x89, 0xf8, 0xc3, 0x90, 0x90, 0x90, 0x90];
+        let mut exec = vec![0x90u8; 512];
+        exec[16..24].copy_from_slice(&fn_bytes);
+        let mut real_builtin_bytes = vec![0x90u8; 366];
+        real_builtin_bytes[..4].copy_from_slice(&[0x53, 0x48, 0x83, 0xec]);
+        exec[64..64 + real_builtin_bytes.len()].copy_from_slice(&real_builtin_bytes);
+        let mut elf = make_standard_exec_elf(&exec);
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let elf_b3 = blake3::hash(&elf).to_hex().to_string();
+        let lv = parse_elf64_loader_view(&elf).expect("loader view");
+
+        let export_x = blake3::hash(b"r34:p1b:export:X").to_hex().to_string();
+        let export_y = blake3::hash(b"r34:p1b:export:Y").to_hex().to_string();
+
+        // (A) Linked scalar receipt (`CalleeRecord`):
+        // - Unpinned provenance (`independent_kernel_verified=false, export_blake3=None`)
+        let (dir_sc_unpinned, sc_ssa, sc_stmt, auth_sc_unpinned) =
+            pin_test_zero_callee_scalar_with_export("r34_p1b_sc_unpinned", "r34_sc", &fn_bytes, 16, None);
+        // - Pinned provenance (`independent_kernel_verified=true, export_blake3=Some(X)`)
+        let (dir_sc_pinned, _, _, auth_sc_pinned) = pin_test_zero_callee_scalar_with_export(
+            "r34_p1b_sc_pinned",
+            "r34_sc",
+            &fn_bytes,
+            16,
+            Some(&export_x),
+        );
+        let mk_linked = |exp: Option<&str>| VerifyLinkedPccReceipt {
+            schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: if exp.is_some() {
+                "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
+            } else {
+                "lean4.35-only".to_string()
+            },
+            fn_name: "r34_sc".to_string(),
+            depth: 1,
+            ssa_blake3: sc_ssa.clone(),
+            stmt_blake3: sc_stmt.clone(),
+            semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
+            caller_len: fn_bytes.len(),
+            linked_text_len: fn_bytes.len(),
+            frame_bytes: 8,
+            static_stack_bound_bytes: 16,
+            linked_text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            raw_linked_text_blake3: blake3::hash(&fn_bytes).to_hex().to_string(),
+            verified_linked_text_hex: bytes_to_hex(&fn_bytes),
+            vaddr_start: Some(0x1010),
+            vaddr_end: Some(0x1018),
+            static_step_bound: Some(10),
+            callees: Vec::new(),
+            call_sites: Vec::new(),
+            transitive_isa_required: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 10,
+            axioms: vec!["propext".to_string()],
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: exp.map(|e| crate::pcc_linked::LinkedNanodaReport {
+                nanoda_passed: true,
+                nanoda_ms: 40,
+                nanoda_declarations_checked: 2000,
+                nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: 50,
+                leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                leanexport_ms: 10,
+                exported_bytes: 40960,
+                export_blake3: e.to_string(),
+                export_format_version: "3.1.0".to_string(),
+                axioms: vec!["propext".to_string()],
+                leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+            }),
+            registered_in_store: false,
+            registered_lean_module: None,
+            store_index_blake3: None,
+        };
+
+        let sc_x_json = serde_json::to_string(&mk_linked(Some(&export_x))).unwrap();
+        let sc_y_json = serde_json::to_string(&mk_linked(Some(&export_y))).unwrap();
+        let sc_none_json = serde_json::to_string(&mk_linked(None)).unwrap();
+
+        // Unpinned store + strict -> E_PCC_REPORT_PROVENANCE_UNPINNED
+        let err = extract_verified_record_from_receipt_json_with_authority(
+            &elf,
+            &lv,
+            &sc_x_json,
+            true,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &auth_sc_unpinned,
+        )
+        .expect_err("linked unpinned store must fail strict mode");
+        assert_eq!(err.code, "E_PCC_REPORT_PROVENANCE_UNPINNED");
+
+        // Unpinned store + non-strict -> passes with independent_kernel_verified=false
+        let rec_unp = extract_verified_record_from_receipt_json_with_authority(
+            &elf,
+            &lv,
+            &sc_x_json,
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &auth_sc_unpinned,
+        )
+        .expect("linked unpinned store passes non-strict");
+        assert!(!rec_unp.independent_kernel_verified);
+
+        // Pinned store (X) + matching receipt (X) + strict -> passes with independent_kernel_verified=true
+        let rec_ok = extract_verified_record_from_receipt_json_with_authority(
+            &elf,
+            &lv,
+            &sc_x_json,
+            true,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &auth_sc_pinned,
+        )
+        .expect("linked pinned store matching export_blake3 passes strict");
+        assert!(rec_ok.independent_kernel_verified);
+
+        // Pinned store (X) + mismatched receipt (Y) -> E_PCC_REPORT_EXPORT_MISMATCH (strict AND non-strict!)
+        for strict in [true, false] {
+            let err_exp = extract_verified_record_from_receipt_json_with_authority(
+                &elf,
+                &lv,
+                &sc_y_json,
+                strict,
+                StoreWorldCoveragePolicy::StrictMatchElf,
+                &auth_sc_pinned,
+            )
+            .expect_err("linked mismatched export_blake3 must fail closed");
+            assert_eq!(err_exp.code, "E_PCC_REPORT_EXPORT_MISMATCH");
+        }
+
+        // Pinned store (X) + receipt with None independent_kernel_recheck -> E_PCC_INDEPENDENT_KERNEL_REQUIRED
+        let err_down = extract_verified_record_from_receipt_json_with_authority(
+            &elf,
+            &lv,
+            &sc_none_json,
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &auth_sc_pinned,
+        )
+        .expect_err("downgraded receipt against pinned dual-kernel store must fail closed");
+        assert_eq!(err_down.code, "E_PCC_INDEPENDENT_KERNEL_REQUIRED");
+
+        // (B) Built-in StoreWorld (`wire_echo_be`) via `PinnedBuiltinStoreWorldManifest`:
+        let lean_sw = render_store_world_pcc_lean_module(
+            StoreWorldProgram::WireEchoBe,
+            &real_builtin_bytes,
+            &real_builtin_bytes,
+            &[],
+        )
+        .expect("render wire_echo_be lean");
+        let stmt_sw = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_sw.as_bytes());
+        let mk_builtin_entry = |exp: Option<&str>| PinnedBuiltinStoreWorldEntry {
+            program: "wire_echo_be".to_string(),
+            fn_name: "wire_echo_be".to_string(),
+            code_blake3: hash_pcc_text_bytes(&real_builtin_bytes),
+            raw_text_blake3: blake3::hash(&real_builtin_bytes).to_hex().to_string(),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: real_builtin_bytes.len() as u64,
+            }],
+            static_stack_bound_bytes: StoreWorldProgram::WireEchoBe
+                .expected_static_stack_bound_bytes(),
+            stmt_blake3: stmt_sw.clone(),
+            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            independent_kernel_verified: exp.is_some(),
+            export_blake3: exp.map(ToString::to_string),
+        };
+        let (dir_b_unp, pinned_b_unp) =
+            pin_test_builtin_sw_manifest("r34_p1b_b_unp", vec![mk_builtin_entry(None)]);
+        let (dir_b_pin, pinned_b_pin) =
+            pin_test_builtin_sw_manifest("r34_p1b_b_pin", vec![mk_builtin_entry(Some(&export_x))]);
+        let auth_b_unp = PinnedLayoutAuthority::builtins_only().with_builtin_sw_manifest(Some(pinned_b_unp));
+        let auth_b_pin = PinnedLayoutAuthority::builtins_only().with_builtin_sw_manifest(Some(pinned_b_pin));
+
+        let mk_sw_builtin = |exp: Option<&str>| VerifyStoreWorldPccReceipt {
+            schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: if exp.is_some() {
+                "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
+            } else {
+                "lean4.35-only".to_string()
+            },
+            program: "wire_echo_be".to_string(),
+            fn_name: "wire_echo_be".to_string(),
+            ssa_blake3: None,
+            stmt_blake3: stmt_sw.clone(),
+            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            elf_blake3: elf_b3.clone(),
+            extraction_mode: Some(StoreWorldExtractionMode::StaticPvhVaddr),
+            caller_len: real_builtin_bytes.len(),
+            linked_text_len: real_builtin_bytes.len(),
+            frame_bytes: StoreWorldProgram::WireEchoBe.expected_frame_bytes(),
+            static_stack_bound_bytes: StoreWorldProgram::WireEchoBe
+                .expected_static_stack_bound_bytes(),
+            linked_text_blake3: hash_pcc_text_bytes(&real_builtin_bytes),
+            raw_linked_text_blake3: blake3::hash(&real_builtin_bytes).to_hex().to_string(),
+            verified_linked_text_hex: bytes_to_hex(&real_builtin_bytes),
+            vaddr_start: 0x1040,
+            vaddr_end: 0x1040 + real_builtin_bytes.len() as u64,
+            callees: Vec::new(),
+            call_sites: Vec::new(),
+            transitive_isa_required: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 42,
+            axioms: vec!["propext".to_string()],
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: exp.map(|e| {
+                crate::pcc_store_world::StoreWorldIndependentKernelReport {
+                    nanoda_passed: true,
+                    nanoda_ms: 120,
+                    nanoda_declarations_checked: 4100,
+                    nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                    leanexport_ms: 30,
+                    exported_bytes: 131072,
+                    export_blake3: e.to_string(),
+                    export_format_version: "3.1.0".to_string(),
+                    axioms: vec!["propext".to_string()],
+                    leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                    nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                    leanchecker_paranoid_passed: true,
+                    leanchecker_paranoid_ms: 210,
+                    leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                    exported_theorem_roots: Vec::new(),
+                }
+            }),
+        };
+
+        let sw_b_x = serde_json::to_string(&mk_sw_builtin(Some(&export_x))).unwrap();
+        let sw_b_y = serde_json::to_string(&mk_sw_builtin(Some(&export_y))).unwrap();
+        assert_eq!(
+            extract_verified_record_from_receipt_json_with_authority(
+                &elf,
+                &lv,
+                &sw_b_x,
+                true,
+                StoreWorldCoveragePolicy::StrictMatchElf,
+                &auth_b_unp,
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_REPORT_PROVENANCE_UNPINNED"
+        );
+        assert!(
+            extract_verified_record_from_receipt_json_with_authority(
+                &elf,
+                &lv,
+                &sw_b_x,
+                true,
+                StoreWorldCoveragePolicy::StrictMatchElf,
+                &auth_b_pin,
+            )
+            .expect("built-in SW matching export passes strict")
+            .independent_kernel_verified
+        );
+        assert_eq!(
+            extract_verified_record_from_receipt_json_with_authority(
+                &elf,
+                &lv,
+                &sw_b_y,
+                true,
+                StoreWorldCoveragePolicy::StrictMatchElf,
+                &auth_b_pin,
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_REPORT_EXPORT_MISMATCH"
+        );
+
+        // (C) `ssa:*` StoreWorldCalleeRecord via `PinnedStoreWorldCalleeStore`:
+        let sw_ssa_src = "fn r34_p1b_sw(buf.u8 %a, %b: i64) -> i64 {\n  %t0 = const 1\n  ret %t0\n}\n";
+        let sw_ssa_stmt = blake3::hash(b"r34:p1b:sw_ssa:stmt").to_hex().to_string();
+        let mut sw_store_unp = StoreWorldCalleeStore::new();
+        let sw_rec_unp = register_test_sw_caller(
+            &mut sw_store_unp,
+            sw_ssa_src,
+            &fn_bytes,
+            Vec::new(),
+            vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: fn_bytes.len() as u64,
+            }],
+            PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+            &sw_ssa_stmt,
+        );
+        let (dir_sw_unp, pinned_sw_unp) = pin_test_sw_store("r34_p1b_sw_unp", &sw_store_unp);
+        let auth_sw_unp = PinnedLayoutAuthority::new(None, Some(pinned_sw_unp));
+
+        let mut sw_rec_pin = sw_rec_unp.clone();
+        sw_rec_pin.independent_kernel_verified = true;
+        sw_rec_pin.export_blake3 = Some(export_x.clone());
+        sw_rec_pin.trust_model = "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string();
+        let mut sw_store_pin = StoreWorldCalleeStore::new();
+        sw_store_pin.register_record(sw_rec_pin.clone()).unwrap();
+        let (dir_sw_pin, pinned_sw_pin) = pin_test_sw_store("r34_p1b_sw_pin", &sw_store_pin);
+        let auth_sw_pin = PinnedLayoutAuthority::new(None, Some(pinned_sw_pin));
+
+        let mk_sw_ssa = |exp: Option<&str>| {
+            let mut r = mk_sw_builtin(exp);
+            r.program = "ssa:r34_p1b_sw".to_string();
+            r.fn_name = "r34_p1b_sw".to_string();
+            r.ssa_blake3 = Some(sw_rec_unp.ssa_blake3.as_str().to_string());
+            r.stmt_blake3 = sw_ssa_stmt.clone();
+            r.caller_len = fn_bytes.len();
+            r.linked_text_len = fn_bytes.len();
+            r.frame_bytes = sw_rec_unp.frame_bytes;
+            r.static_stack_bound_bytes = sw_rec_unp.static_stack_bytes;
+            r.linked_text_blake3 = hash_pcc_text_bytes(&fn_bytes);
+            r.raw_linked_text_blake3 = blake3::hash(&fn_bytes).to_hex().to_string();
+            r.verified_linked_text_hex = bytes_to_hex(&fn_bytes);
+            r.vaddr_start = 0x1010;
+            r.vaddr_end = 0x1018;
+            r
+        };
+        let sw_ssa_x = serde_json::to_string(&mk_sw_ssa(Some(&export_x))).unwrap();
+        let sw_ssa_y = serde_json::to_string(&mk_sw_ssa(Some(&export_y))).unwrap();
+        assert_eq!(
+            extract_verified_record_from_receipt_json_with_authority(
+                &elf,
+                &lv,
+                &sw_ssa_x,
+                true,
+                StoreWorldCoveragePolicy::StrictMatchElf,
+                &auth_sw_unp,
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_REPORT_PROVENANCE_UNPINNED"
+        );
+        assert!(
+            extract_verified_record_from_receipt_json_with_authority(
+                &elf,
+                &lv,
+                &sw_ssa_x,
+                true,
+                StoreWorldCoveragePolicy::StrictMatchElf,
+                &auth_sw_pin,
+            )
+            .expect("SSA StoreWorld matching export passes strict")
+            .independent_kernel_verified
+        );
+        assert_eq!(
+            extract_verified_record_from_receipt_json_with_authority(
+                &elf,
+                &lv,
+                &sw_ssa_y,
+                true,
+                StoreWorldCoveragePolicy::StrictMatchElf,
+                &auth_sw_pin,
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_REPORT_EXPORT_MISMATCH"
+        );
+
+        let _ = fs::remove_dir_all(&dir_sc_unpinned);
+        let _ = fs::remove_dir_all(&dir_sc_pinned);
+        let _ = fs::remove_dir_all(&dir_b_unp);
+        let _ = fs::remove_dir_all(&dir_b_pin);
+        let _ = fs::remove_dir_all(&dir_sw_unp);
+        let _ = fs::remove_dir_all(&dir_sw_pin);
+    }
+
+    #[test]
+    fn r34_p1_c_and_p2_7_leaf_receipt_unconditional_pinned_semantics_and_static_pvh_name() {
+        let leaf = LeafKernel::Fnv1aHashU8;
+        let leaf_bytes = hex_to_bytes(canonical_leaf_text_hex(leaf)).unwrap();
+        let pinned_sem = leaf.pinned_semantics_blake3();
+        let forged_sem = blake3::hash(b"r34:p1c:forged:leaf:sem").to_hex().to_string();
+
+        let mut exec = vec![0x90u8; 256];
+        exec[16..16 + leaf_bytes.len()].copy_from_slice(&leaf_bytes);
+        let mut pvh_elf = make_standard_exec_elf(&exec);
+        pvh_elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let pvh_elf_b3 = blake3::hash(&pvh_elf).to_hex().to_string();
+        let pvh_lv = parse_elf64_loader_view(&pvh_elf).expect("pvh loader view");
+
+        let mk_leaf_pvh = |fn_name: &str, sem: &str, mode: Option<&str>| VerifyLeafPccReceipt {
+            schema: PCC_LEAF_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35-only".to_string(),
+            leaf_name: leaf.canonical_name().to_string(),
+            fn_name: fn_name.to_string(),
+            elf_path: "unikernel.elf".to_string(),
+            elf_blake3: pvh_elf_b3.clone(),
+            extraction_mode: mode.map(ToString::to_string),
+            vaddr_start: 0x1010,
+            vaddr_end: 0x1010 + leaf_bytes.len() as u64,
+            text_size_bytes: leaf_bytes.len(),
+            text_blake3: hash_pcc_text_bytes(&leaf_bytes),
+            text_bytes_hex: bytes_to_hex(&leaf_bytes),
+            ssa_blake3: compute_leaf_ssa_blake3(leaf, sem),
+            stmt_blake3: compute_leaf_stmt_blake3(&render_leaf_verification_lean(leaf, &leaf_bytes)),
+            semantics_blake3: sem.to_string(),
+            static_stack_bound_bytes: leaf.static_stack_bound_bytes(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 10,
+            axioms: vec!["propext".to_string()],
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: None,
+        };
+
+        // 1. Positive control: canonical name + pinned semantics passes non-strict static PVH!
+        let ok_rec = extract_verified_record_from_receipt_json_with_options(
+            &pvh_elf,
+            &pvh_lv,
+            &serde_json::to_string(&mk_leaf_pvh(
+                leaf.canonical_name(),
+                pinned_sem,
+                Some(LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR),
+            ))
+            .unwrap(),
+            false,
+        )
+        .expect("canonical leaf name + pinned semantics passes");
+        assert_eq!(ok_rec.fn_name, leaf.canonical_name());
+        assert_eq!(ok_rec.ssa_blake3, compute_leaf_ssa_blake3(leaf, pinned_sem));
+
+        // 2. R34 P1-C: Forged/unpinned `semantics_blake3` (even with self-consistent forged
+        //    `ssa_blake3`) MUST fail closed with `E_PCC_REPORT_SEMANTICS_MISMATCH` EVEN WHEN
+        //    `require_independent_kernel == false`!
+        let err_forged_sem = extract_verified_record_from_receipt_json_with_options(
+            &pvh_elf,
+            &pvh_lv,
+            &serde_json::to_string(&mk_leaf_pvh(
+                leaf.canonical_name(),
+                &forged_sem,
+                Some(LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR),
+            ))
+            .unwrap(),
+            false,
+        )
+        .expect_err("forged leaf semantics_blake3 must fail closed even in non-strict mode");
+        assert_eq!(err_forged_sem.code, "E_PCC_REPORT_SEMANTICS_MISMATCH");
+
+        // 3. R34 P2-7: Static PVH leaf receipt with non-canonical spoofed `fn_name` MUST fail
+        //    closed with `E_PCC_REPORT_LEAF_NAME_MISMATCH` (both explicit static_pvh_vaddr and
+        //    None fallback on a static PVH ELF)!
+        for mode in [Some(LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR), None] {
+            let err_spoof_name = extract_verified_record_from_receipt_json_with_options(
+                &pvh_elf,
+                &pvh_lv,
+                &serde_json::to_string(&mk_leaf_pvh("spoofed_leaf_alias", pinned_sem, mode))
+                    .unwrap(),
+                false,
+            )
+            .expect_err("spoofed non-canonical leaf fn_name on static PVH ELF must fail closed");
+            assert_eq!(err_spoof_name.code, "E_PCC_REPORT_LEAF_NAME_MISMATCH");
+        }
+
+        // 4. DynamicSymbol leaf alias that actually exists in `.dynsym` with canonical bytes is
+        //    still authenticated via ELF dynamic-symbol extraction!
+        let (dyn_elf, dyn_vaddr) = build_valid_dynamic_symbol_elf("aliased_fnv1a", &leaf_bytes);
+        let dyn_elf_b3 = blake3::hash(&dyn_elf).to_hex().to_string();
+        let dyn_lv = parse_elf64_loader_view(&dyn_elf).expect("dyn loader view");
+        let mut dyn_receipt = mk_leaf_pvh(
+            "aliased_fnv1a",
+            pinned_sem,
+            Some(LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL),
+        );
+        dyn_receipt.elf_blake3 = dyn_elf_b3;
+        dyn_receipt.vaddr_start = dyn_vaddr;
+        dyn_receipt.vaddr_end = dyn_vaddr + leaf_bytes.len() as u64;
+        let dyn_ok = extract_verified_record_from_receipt_json_with_options(
+            &dyn_elf,
+            &dyn_lv,
+            &serde_json::to_string(&dyn_receipt).unwrap(),
+            false,
+        )
+        .expect("dynamic symbol leaf alias verified via .dynsym passes");
+        assert_eq!(dyn_ok.fn_name, "aliased_fnv1a");
     }
 }

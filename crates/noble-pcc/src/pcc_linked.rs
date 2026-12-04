@@ -926,6 +926,7 @@ pub fn compute_callee_contract_digest(rec: &CalleeRecord) -> Result<String, PccE
         isa_required,
         independent_kernel_verified,
         trust_model,
+        export_blake3,
     } = rec;
 
     // `text_bytes`/`text_hex` are cryptographically bound via `raw_text_blake3`/`text_blake3`
@@ -969,6 +970,16 @@ pub fn compute_callee_contract_digest(rec: &CalleeRecord) -> Result<String, PccE
     buf.push(0);
     buf.push(if *independent_kernel_verified { 1 } else { 0 });
     buf.extend_from_slice(trust_model.as_bytes());
+    buf.push(0);
+    match export_blake3 {
+        Some(exp) => {
+            buf.push(1);
+            buf.extend_from_slice(exp.as_bytes());
+        }
+        None => {
+            buf.push(0);
+        }
+    }
     buf.push(0);
     match origin {
         CalleeOrigin::Builtin { kind } => {
@@ -3560,6 +3571,45 @@ pub fn render_consumer_linked_pcc_lean(
     Ok((out, static_stack))
 }
 
+/// Render the consumer-owned Lean verification module AND compute the canonical `stmt_blake3`
+/// strictly over the base proposition (`export_lifted = false`, `R34 P2-5`) so an ordinary
+/// `verify-linked-pcc` receipt and a `--register-store` `CalleeRecord` for the exact same source
+/// and bytes ALWAYS share the exact same `stmt_blake3`.
+pub(crate) fn render_linked_pcc_lean_and_canonical_stmt(
+    mod_prefix: &str,
+    parsed: &ParsedScalarCallFn,
+    callee_offsets: &[usize],
+    caller_bytes: &[u8],
+    linked_image_bytes: &[u8],
+    raw_linked_blake3: &str,
+    export_lifted_callee: bool,
+) -> Result<(String, String, usize), PccElfError> {
+    let (base_stmt, base_stack) = render_consumer_linked_pcc_lean(
+        mod_prefix,
+        parsed,
+        callee_offsets,
+        caller_bytes,
+        linked_image_bytes,
+        raw_linked_blake3,
+        false,
+    )?;
+    let stmt_blake3 = blake3_domain(PCC_LINKED_STMT_DOMAIN, base_stmt.as_bytes());
+    let (lean_stmt, static_stack) = if export_lifted_callee {
+        render_consumer_linked_pcc_lean(
+            mod_prefix,
+            parsed,
+            callee_offsets,
+            caller_bytes,
+            linked_image_bytes,
+            raw_linked_blake3,
+            true,
+        )?
+    } else {
+        (base_stmt, base_stack)
+    };
+    Ok((lean_stmt, stmt_blake3, static_stack))
+}
+
 // ============================================================================
 // Subprocess Sandbox, Olean Cache, Axiom Audit & Strict 8 MB `nanoda_bin` Runner
 // ============================================================================
@@ -4983,16 +5033,16 @@ pub fn run_verify_linked_pcc_with_profile(
         &semantics_blake3,
     )?;
     let export_lifted = args.register_store.is_some();
-    let (lean_stmt, static_stack_bound_bytes) = render_consumer_linked_pcc_lean(
-        &mod_name,
-        &parsed,
-        &resolved_offsets,
-        caller_bytes,
-        linked_image_bytes,
-        &raw_linked_blake3,
-        export_lifted,
-    )?;
-    let stmt_blake3 = blake3_domain(PCC_LINKED_STMT_DOMAIN, lean_stmt.as_bytes());
+    let (lean_stmt, stmt_blake3, static_stack_bound_bytes) =
+        render_linked_pcc_lean_and_canonical_stmt(
+            &mod_name,
+            &parsed,
+            &resolved_offsets,
+            caller_bytes,
+            linked_image_bytes,
+            &raw_linked_blake3,
+            export_lifted,
+        )?;
     if static_stack_bound_bytes != expected_stack {
         return Err(PccElfError::new(
             "E_PCC_LINKED_STACK_BOUND_MISMATCH",
@@ -5225,6 +5275,15 @@ pub fn run_verify_linked_pcc_with_profile(
         // (ZERO re-read from external `store_olean_dir`!).
         let verified_olean = VerifiedOleanBytes::from_private_sandbox_build(&compiled_olean)?;
         let olean_blake3 = verified_olean.blake3().to_string();
+        let ind_export_blake3 = independent_kernel_recheck
+            .as_ref()
+            .map(|r| r.export_blake3.clone())
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL",
+                    "--register-store requires independent_kernel_recheck.export_blake3",
+                )
+            })?;
 
         let rec = CalleeRecord {
             origin: CalleeOrigin::CertifiedCaller {
@@ -5261,6 +5320,7 @@ pub fn run_verify_linked_pcc_with_profile(
             isa_required: caller_isa_required,
             independent_kernel_verified: true,
             trust_model: trust_model.clone(),
+            export_blake3: Some(ind_export_blake3),
         };
         let (published_rec, new_store_index_blake3) = publish_verified_linked_callee_to_store(
             store_path,
@@ -5726,6 +5786,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             isa_required: IsaRequirement::BaselineX86_64,
             independent_kernel_verified: true,
             trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            export_blake3: Some(blake3::hash(b"test-linked-export").to_hex().to_string()),
         };
         let binding =
             write_callee_olean_binding(&sandbox.cwd, &rec, &legit_olean_hash, &semantics_blake3)
@@ -5766,8 +5827,19 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
         assert_eq!(err_unpinned.code, "E_PCC_LINKED_OLEAN_HASH_MISMATCH");
 
         // Negative control 1D: Entry lacking independent_kernel_verified=true MUST fail closed!
+        // First, inconsistent (`independent_kernel_verified=false` with `export_blake3=Some`)
+        // fails record integrity; second, valid non-independent record (`export_blake3=None`)
+        // fails with `E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL`!
+        let mut rec_inconsistent = rec.clone();
+        rec_inconsistent.independent_kernel_verified = false;
+        let err_inconsistent =
+            verify_certified_callee_olean_binding(&rec_inconsistent, &semantics_blake3)
+                .expect_err("must reject independent_kernel_verified=false with Some(export_blake3)");
+        assert_eq!(err_inconsistent.code, "E_PCC_LINKED_OLEAN_HASH_MISMATCH");
+
         let mut rec_no_ind = rec.clone();
         rec_no_ind.independent_kernel_verified = false;
+        rec_no_ind.export_blake3 = None;
         let err_no_ind = verify_certified_callee_olean_binding(&rec_no_ind, &semantics_blake3)
             .expect_err("must reject callee without independent_kernel_verified");
         assert_eq!(err_no_ind.code, "E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL");
@@ -6739,6 +6811,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             isa_required: IsaRequirement::Avx2YmmXcr0,
             independent_kernel_verified: true,
             trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            export_blake3: Some(blake3::hash(b"test-linked-export").to_hex().to_string()),
         };
         let digest_orig = compute_callee_contract_digest(&rec).expect("digest orig");
         let binding =
@@ -6873,6 +6946,7 @@ fn mid_p11(buf.u8 %buf, %n: i64) -> i64 {
             isa_required: IsaRequirement::BaselineX86_64,
             independent_kernel_verified: true,
             trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            export_blake3: Some(blake3::hash(b"test-linked-export").to_hex().to_string()),
         };
         let digest_orig = compute_callee_contract_digest(&rec).expect("digest orig");
         let mut bad_stmt_rec = rec.clone();
@@ -7082,6 +7156,7 @@ fn shared_code_caller(buf.u8 %buf, %n: i64) -> i64 {
                 isa_required: IsaRequirement::BaselineX86_64,
                 independent_kernel_verified: true,
                 trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+                export_blake3: Some(blake3::hash(b"test-linked-export").to_hex().to_string()),
             };
             let binding = publish_verified_callee_olean_and_binding_atomic(
                 &store_olean_dir,
@@ -7237,6 +7312,7 @@ fn callee_b(buf.u8 %buf, %n: i64) -> i64 {
                 isa_required: IsaRequirement::BaselineX86_64,
                 independent_kernel_verified: true,
                 trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+                export_blake3: Some(blake3::hash(b"test-linked-export").to_hex().to_string()),
             };
             (canon_ids, verified_olean, rec)
         };
@@ -7471,6 +7547,7 @@ fn callee_b(buf.u8 %buf, %n: i64) -> i64 {
             isa_required: IsaRequirement::BaselineX86_64,
             independent_kernel_verified: true,
             trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            export_blake3: Some(blake3::hash(b"test-linked-export").to_hex().to_string()),
         };
 
         let rec_orig = mk_rec(&parsed_child, src_child, &text_child, &canon_orig, &olean_orig);
@@ -7926,6 +8003,7 @@ fn depth2_mid(buf.u8 %buf, %n: i64) -> i64 {{
             isa_required: IsaRequirement::BaselineX86_64,
             independent_kernel_verified: true,
             trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            export_blake3: Some(blake3::hash(b"test-linked-export").to_hex().to_string()),
         };
 
         let store_path = sandbox.cwd.join("scalar_store_r28").join("callee-store.json");
@@ -8066,6 +8144,113 @@ fn depth3_top(buf.u8 %buf, %n: i64) -> i64 {{
         assert!(
             serde_json::from_value::<CalleeRecord>(rec_val).is_err(),
             "CalleeRecord JSON omitting body_subranges MUST fail deserialization"
+        );
+    }
+
+    #[test]
+    fn r34_p2_5_linked_stmt_blake3_invariant_across_register_store_mode_and_digest_binds_export() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let fnv = reg.find_by_name("fnv1a_hash_u8").expect("fnv1a_hash_u8");
+        let src = format!(
+            r#"
+@pre readable_slice 0 1 1024
+fn r34_p2_5_caller(buf.u8 %buf, %n: i64) -> i64 {{
+  %h = call @fnv1a_hash_u8#{}(%buf, %n)
+  ret %h
+}}
+"#,
+            fnv.ssa_blake3
+        );
+        let parsed = parse_nssa_call_fn(&src, &reg).expect("parse caller");
+        let caller_bytes = vec![0x90u8; 64];
+        let mut linked_bytes = vec![0xCCu8; 128];
+        linked_bytes[..64].copy_from_slice(&caller_bytes);
+        linked_bytes[80..80 + fnv.text_bytes.len()].copy_from_slice(&fnv.text_bytes);
+        let raw_b3 = blake3::hash(&linked_bytes).to_hex().to_string();
+        let mod_name = "NoblePccLinked_0123456789abcdef";
+
+        let (plain_lean, plain_stmt, plain_stack) = render_linked_pcc_lean_and_canonical_stmt(
+            mod_name,
+            &parsed,
+            &[80],
+            &caller_bytes,
+            &linked_bytes,
+            &raw_b3,
+            false,
+        )
+        .expect("render plain linked lean");
+        let (reg_lean, reg_stmt, reg_stack) = render_linked_pcc_lean_and_canonical_stmt(
+            mod_name,
+            &parsed,
+            &[80],
+            &caller_bytes,
+            &linked_bytes,
+            &raw_b3,
+            true,
+        )
+        .expect("render register-store linked lean");
+
+        assert_eq!(plain_stack, reg_stack);
+        assert_ne!(
+            plain_lean, reg_lean,
+            "register-store Lean module appends lifted export declarations"
+        );
+        assert!(reg_lean.contains("_as_linked_callee"));
+        assert!(!plain_lean.contains("_as_linked_callee"));
+        assert_eq!(
+            plain_stmt, reg_stmt,
+            "R34 P2-5: stmt_blake3 with register_store: None MUST equal stmt_blake3 with register_store: Some(...)"
+        );
+
+        // Also assert `compute_callee_contract_digest` commits `export_blake3` (`R34 P1-B`).
+        let mut rec = CalleeRecord {
+            origin: CalleeOrigin::CertifiedCaller {
+                depth: parsed.depth,
+                lean_module: mod_name.to_string(),
+                lean_linked_callee_fn: format!("{mod_name}_as_linked_callee"),
+                lean_frame_theorem: format!("{mod_name}_lifted_frame_preserving"),
+                lean_resource_theorem: Some(format!("{mod_name}_lifted_resource_sound")),
+                olean_dir: None,
+                olean_blake3: None,
+                parsed_fn: Box::new(parsed.clone()),
+            },
+            canonical_name: parsed.fn_name.clone(),
+            depth: parsed.depth,
+            ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            stmt_blake3: plain_stmt,
+            semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
+            raw_text_blake3: raw_b3,
+            lean_contract_ident: format!("{mod_name}.{mod_name}_as_linked_callee"),
+            lean_theorem: format!("{mod_name}.{mod_name}_linked_binary_sound"),
+            canonical_ssa_source: src,
+            text_bytes: linked_bytes.clone(),
+            text_hex: bytes_to_hex(&linked_bytes),
+            text_blake3: hash_pcc_text_bytes(&linked_bytes),
+            body_subranges: vec![
+                CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: 64,
+                },
+                CodeBodySubrange {
+                    start_offset: 80,
+                    end_offset: 80 + fnv.text_bytes.len() as u64,
+                },
+            ],
+            arity: parsed.params.len(),
+            static_stack_bytes: plain_stack,
+            memory_effect: CalleeMemoryEffect::ReadOnly,
+            precond_summary: "test".to_string(),
+            isa_required: IsaRequirement::BaselineX86_64,
+            independent_kernel_verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            export_blake3: Some(blake3::hash(b"export-x").to_hex().to_string()),
+        };
+        let d_x = compute_callee_contract_digest(&rec).expect("digest X");
+        rec.export_blake3 = Some(blake3::hash(b"export-y").to_hex().to_string());
+        let d_y = compute_callee_contract_digest(&rec).expect("digest Y");
+        assert_ne!(
+            d_x, d_y,
+            "compute_callee_contract_digest MUST cryptographically bind export_blake3"
         );
     }
 }

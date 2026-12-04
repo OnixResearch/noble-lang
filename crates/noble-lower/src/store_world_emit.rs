@@ -1875,6 +1875,7 @@ mod tests {
             entry_pre: inner_parsed.entry_pre().clone(),
             independent_kernel_verified: true,
             trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            export_blake3: Some(blake3::hash(b"test-sw-emit-export").to_hex().to_string()),
             semantics_closure_blake3: "aa".repeat(32),
             dependency_sw_hashes: Vec::new(),
         };

@@ -363,11 +363,13 @@ pub struct CalleeRecord {
     #[serde(default)]
     pub isa_required: IsaRequirement,
     /// Whether this persisted callee entry passed independent kernel recheck (`nanoda_bin` 8 MB + `leanchecker-paranoid --fresh`).
-    #[serde(default)]
     pub independent_kernel_verified: bool,
     /// Honest verification trust model recorded when this callee entry was certified.
-    #[serde(default)]
     pub trust_model: String,
+    /// Explicit 64-hex `leanexport` BLAKE3 digest anchoring independent dual-kernel provenance
+    /// (`R34 P1-B`). For `CertifiedCaller` records, `independent_kernel_verified == export_blake3.is_some()`
+    /// is enforced fail-closed; compiled-in `Builtin` proved leaves carry `None`.
+    pub export_blake3: Option<String>,
 }
 
 impl CalleeRecord {
@@ -1075,6 +1077,7 @@ impl CalleeRegistry {
                 isa_required: spec.isa_required,
                 independent_kernel_verified: true,
                 trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+                export_blake3: None,
             };
             let idx = reg.records.len();
             reg.records.push(record);
@@ -1242,6 +1245,7 @@ impl CalleeRegistry {
             isa_required: a_isa,
             independent_kernel_verified: a_ind,
             trust_model: a_trust,
+            export_blake3: a_export,
         } = a;
         let CalleeRecord {
             origin: b_origin,
@@ -1265,6 +1269,7 @@ impl CalleeRegistry {
             isa_required: b_isa,
             independent_kernel_verified: b_ind,
             trust_model: b_trust,
+            export_blake3: b_export,
         } = b;
         if a_ssa != b_ssa
             || a_stmt != b_stmt
@@ -1281,6 +1286,7 @@ impl CalleeRegistry {
             || a_isa != b_isa
             || a_ind != b_ind
             || a_trust != b_trust
+            || a_export != b_export
         {
             return false;
         }
@@ -1491,7 +1497,28 @@ impl CalleeRegistry {
             )
         })?;
         let index_blake3 = blake3::hash(raw.as_bytes()).to_hex().to_string();
-        let store: CalleeStoreFile = serde_json::from_str(&raw).map_err(|e| {
+        let raw_val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            CallError::new(
+                "E_CALL_STORE_INVALID",
+                format!("malformed callee store JSON {}: {e}", store_json.display()),
+            )
+        })?;
+        if let Some(callees_arr) = raw_val.get("callees").and_then(|v| v.as_array()) {
+            for (idx, item) in callees_arr.iter().enumerate() {
+                if let Some(obj) = item.as_object() {
+                    if !obj.contains_key("export_blake3") {
+                        return Err(CallError::new(
+                            "E_CALL_STORE_INVALID",
+                            format!(
+                                "callee store {} callees[{idx}] omits required `export_blake3` JSON key (use `\"export_blake3\": null` when independent_kernel_verified=false)",
+                                store_json.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        let store: CalleeStoreFile = serde_json::from_value(raw_val).map_err(|e| {
             CallError::new(
                 "E_CALL_STORE_INVALID",
                 format!("malformed callee store JSON {}: {e}", store_json.display()),
@@ -1882,10 +1909,17 @@ impl CalleeRegistry {
             memory_effect: _,
             precond_summary: _,
             isa_required: _,
-            independent_kernel_verified: _,
-            trust_model: _,
+            independent_kernel_verified,
+            trust_model,
+            export_blake3,
         } = rec;
 
+        if trust_model.trim().is_empty() {
+            return Err(CallError::new(
+                "E_CALL_CALLEE_HASH_MISMATCH",
+                format!("callee `{canonical_name}` has empty trust_model"),
+            ));
+        }
         Blake3Hex::parse(stmt_blake3).map_err(|_| {
             CallError::new(
                 "E_CALL_CALLEE_HASH_MISMATCH",
@@ -1942,17 +1976,57 @@ impl CalleeRegistry {
             &format!("callee `{canonical_name}`"),
         )
         .map_err(|e| CallError::new("E_PCC_LINKED_MISSING_BODY_SUBRANGES", e.message))?;
-        if let CalleeOrigin::CertifiedCaller { parsed_fn, .. } = origin {
-            if *arity != parsed_fn.params.len() {
-                return Err(CallError::new(
-                    "E_CALL_CALLEE_HASH_MISMATCH",
-                    format!(
-                        "callee `{canonical_name}` arity ({arity}) disagrees with parsed_fn.params.len() ({})",
-                        parsed_fn.params.len()
-                    ),
-                ));
+        match origin {
+            CalleeOrigin::Builtin { kind: _ } => {
+                if !*independent_kernel_verified || export_blake3.is_some() {
+                    return Err(CallError::new(
+                        "E_CALL_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "builtin callee `{canonical_name}` must have independent_kernel_verified=true and export_blake3=None"
+                        ),
+                    ));
+                }
             }
-            Self::verify_parsed_fn_ssa_integrity(parsed_fn, ssa_blake3, canonical_name)?;
+            CalleeOrigin::CertifiedCaller {
+                depth: _,
+                lean_module: _,
+                lean_linked_callee_fn: _,
+                lean_frame_theorem: _,
+                lean_resource_theorem: _,
+                olean_dir: _,
+                olean_blake3: _,
+                parsed_fn,
+            } => {
+                if *independent_kernel_verified != export_blake3.is_some() {
+                    return Err(CallError::new(
+                        "E_CALL_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "callee `{canonical_name}` violates provenance invariant: independent_kernel_verified ({independent_kernel_verified}) != export_blake3.is_some() ({})",
+                            export_blake3.is_some()
+                        ),
+                    ));
+                }
+                if let Some(exp) = export_blake3 {
+                    Blake3Hex::parse(exp).map_err(|_| {
+                        CallError::new(
+                            "E_CALL_CALLEE_HASH_MISMATCH",
+                            format!(
+                                "callee `{canonical_name}` has invalid export_blake3 `{exp}` (expected 64-hex lowercase BLAKE3 digest)"
+                            ),
+                        )
+                    })?;
+                }
+                if *arity != parsed_fn.params.len() {
+                    return Err(CallError::new(
+                        "E_CALL_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "callee `{canonical_name}` arity ({arity}) disagrees with parsed_fn.params.len() ({})",
+                            parsed_fn.params.len()
+                        ),
+                    ));
+                }
+                Self::verify_parsed_fn_ssa_integrity(parsed_fn, ssa_blake3, canonical_name)?;
+            }
         }
         Ok(())
     }
@@ -4504,11 +4578,35 @@ fn id_plus_one(%x: i64) -> i64 {
             isa_required: IsaRequirement::BaselineX86_64,
             independent_kernel_verified: true,
             trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            export_blake3: Some(blake3::hash(b"test-export-id-plus-one").to_hex().to_string()),
         };
 
         // Authentic record passes.
         CalleeRegistry::verify_record_integrity(&rec)
             .expect("authentic CertifiedCaller passes verify_record_integrity");
+
+        // R34 P1-B: Provenance invariant `independent_kernel_verified == export_blake3.is_some()`
+        let mut bad_ind_none = rec.clone();
+        bad_ind_none.export_blake3 = None;
+        assert_eq!(
+            CalleeRegistry::verify_record_integrity(&bad_ind_none)
+                .expect_err("independent_kernel_verified=true with export_blake3=None must fail")
+                .code,
+            "E_CALL_CALLEE_HASH_MISMATCH"
+        );
+        let mut bad_false_some = rec.clone();
+        bad_false_some.independent_kernel_verified = false;
+        assert_eq!(
+            CalleeRegistry::verify_record_integrity(&bad_false_some)
+                .expect_err("independent_kernel_verified=false with export_blake3=Some must fail")
+                .code,
+            "E_CALL_CALLEE_HASH_MISMATCH"
+        );
+        let mut ok_false_none = rec.clone();
+        ok_false_none.independent_kernel_verified = false;
+        ok_false_none.export_blake3 = None;
+        CalleeRegistry::verify_record_integrity(&ok_false_none)
+            .expect("independent_kernel_verified=false with export_blake3=None passes");
 
         // Tamper `stmt_blake3` / `semantics_blake3` to non-64-hex -> MUST fail closed (`R33 P1-2`).
         let mut bad_stmt = rec.clone();
@@ -4619,6 +4717,7 @@ fn id_plus_one(%x: i64) -> i64 {
             isa_required: IsaRequirement::BaselineX86_64,
             independent_kernel_verified: true,
             trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            export_blake3: Some(blake3::hash(b"test-export-r13").to_hex().to_string()),
         };
 
         let mut reg = CalleeRegistry::with_builtin_proved_kernels();
@@ -4791,6 +4890,7 @@ fn id_plus_one(%x: i64) -> i64 {
             isa_required: IsaRequirement::BaselineX86_64,
             independent_kernel_verified: true,
             trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            export_blake3: Some(blake3::hash(b"test-export-r13").to_hex().to_string()),
         };
 
         let mut reg = CalleeRegistry::with_builtin_proved_kernels();
