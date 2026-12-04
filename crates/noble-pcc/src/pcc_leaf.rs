@@ -29,12 +29,13 @@
 //!   roots through `leanexport` -> strict 8 MiB `nanoda_bin` (`stack_size_bytes: 8_388_608`,
 //!   `unpermitted_axiom_hard_error: true`) AND `leanchecker-paranoid --fresh`!
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -579,126 +580,284 @@ pub fn validate_leaf_provenance_entry(
     Ok(leaf)
 }
 
-/// Lexically normalize `.` and `..` components on an absolute or relative path without touching
-/// the filesystem.
-fn lexically_normalize_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+/// Linux `MAXSYMLINKS` symlink traversal ceiling enforced fail-closed during strict POSIX
+/// output-path resolution (`R37-P2-1`).
+const MAX_OUTPUT_PATH_SYMLINK_HOPS: usize = 40;
+
+/// Verified output destination resolved in strict POSIX filesystem order (`R37-P2-1`).
+///
+/// Private fields make it a compile error to construct a `ResolvedOutputPath` without passing
+/// through [`resolve_output_path_strict`]. Both manifest publication and receipt `fs::write` bind
+/// directly to this verified path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedOutputPath {
+    path: PathBuf,
+    dev_ino: Option<(u64, u64)>,
 }
 
-/// Best-effort side-effect-free canonical target resolution for alias detection (`R35-P2-2`):
-/// - Resolves relative paths against `current_dir`,
-/// - Follows symlink chains (including dangling symlinks whose target does not yet exist!) up to
-///   16 hops,
-/// - Canonicalizes the deepest existing ancestor directory and re-attaches remaining components,
-///   catching relative vs absolute, `..`, symlinked directories, and symlink targets alike!
-fn resolve_canonical_target_best_effort(path: &Path) -> PathBuf {
-    let mut current = if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
-    };
-    current = lexically_normalize_path(&current);
+impl ResolvedOutputPath {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
 
-    for _ in 0..16 {
-        if let Ok(canon) = fs::canonicalize(&current) {
-            return canon;
+    pub(crate) fn aliases(&self, other: &Self) -> bool {
+        if self.path == other.path {
+            return true;
         }
-        // Canonicalize the deepest existing ancestor so symlinked parent directories resolve
-        // before inspecting whether the leaf itself is a dangling symlink.
-        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-        let mut probe = current.as_path();
-        let mut resolved_base: Option<PathBuf> = None;
-        while let Some(parent) = probe.parent() {
-            if let Some(name) = probe.file_name() {
-                suffix.push(name.to_os_string());
-            } else {
-                break;
-            }
-            if let Ok(canon_parent) = fs::canonicalize(parent) {
-                resolved_base = Some(canon_parent);
-                break;
-            }
-            probe = parent;
+        match (self.dev_ino, other.dev_ino) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
         }
-        if let Some(mut base) = resolved_base {
-            for comp in suffix.into_iter().rev() {
-                base.push(comp);
+    }
+}
+
+enum PathStep {
+    RootDir,
+    Prefix(OsString),
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn push_path_steps_front(queue: &mut VecDeque<PathStep>, path: &Path) {
+    let steps: Vec<PathStep> = path
+        .components()
+        .map(|comp| match comp {
+            Component::RootDir => PathStep::RootDir,
+            Component::Prefix(prefix) => PathStep::Prefix(prefix.as_os_str().to_os_string()),
+            Component::CurDir => PathStep::CurDir,
+            Component::ParentDir => PathStep::ParentDir,
+            Component::Normal(seg) => PathStep::Normal(seg.to_os_string()),
+        })
+        .collect();
+    for step in steps.into_iter().rev() {
+        queue.push_front(step);
+    }
+}
+
+/// Strict POSIX filesystem-order output-path resolver (`R37-P2-1`):
+/// - Starts from `/` (absolute) or canonicalized `current_dir` (relative).
+/// - Processes components strictly left-to-right so `..` ALWAYS pops from the ALREADY
+///   symlink-resolved path (NEVER collapsing `..` lexically before preceding symlinks!).
+/// - Expands every symlink hop (including dangling final symlinks and relative symlink targets
+///   containing `..` or further symlinks) by prepending link components to the remaining queue;
+///   fails closed with `E_PCC_MANIFEST_PATH_UNRESOLVABLE` if hops exceed `40` (Linux `MAXSYMLINKS`).
+/// - Allows a missing final leaf file inside an existing, fully symlink-resolved parent directory,
+///   while failing closed with `E_PCC_MANIFEST_PATH_UNRESOLVABLE` on missing parent directories,
+///   `..` after missing components, non-directory traversal, or any I/O error.
+/// - Records existing `(dev, ino)` on Unix for hard-link alias detection.
+pub(crate) fn resolve_output_path_strict(path: &Path) -> Result<ResolvedOutputPath, PccElfError> {
+    if path.as_os_str().is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+            "output path cannot be empty",
+        ));
+    }
+
+    let mut cur = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| {
+            PccElfError::new(
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                format!(
+                    "failed resolving current working directory for output path `{}`: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        fs::canonicalize(&cwd).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                format!(
+                    "failed canonicalizing current working directory `{}` for output path `{}`: {e}",
+                    cwd.display(),
+                    path.display()
+                ),
+            )
+        })?
+    };
+
+    let mut queue: VecDeque<PathStep> = VecDeque::new();
+    push_path_steps_front(&mut queue, path);
+
+    let mut symlink_hops: usize = 0;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::Prefix(prefix) => cur.push(prefix),
+            PathStep::RootDir => cur.push(Component::RootDir.as_os_str()),
+            PathStep::CurDir => {}
+            PathStep::ParentDir => {
+                let _ = cur.pop();
             }
-            current = lexically_normalize_path(&base);
-        }
-        // If `current` is a dangling symlink, chase its target manually!
-        if let Ok(meta) = fs::symlink_metadata(&current) {
-            if meta.file_type().is_symlink() {
-                if let Ok(target) = fs::read_link(&current) {
-                    let next = if target.is_absolute() {
-                        target
-                    } else if let Some(parent) = current.parent() {
-                        parent.join(target)
-                    } else {
-                        target
-                    };
-                    current = lexically_normalize_path(&next);
-                    continue;
+            PathStep::Normal(seg) => {
+                cur.push(&seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlink_hops += 1;
+                        if symlink_hops > MAX_OUTPUT_PATH_SYMLINK_HOPS {
+                            return Err(PccElfError::new(
+                                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                format!(
+                                    "output path `{}` exceeded maximum symlink traversal depth ({MAX_OUTPUT_PATH_SYMLINK_HOPS})",
+                                    path.display()
+                                ),
+                            ));
+                        }
+                        let target = fs::read_link(&cur).map_err(|e| {
+                            PccElfError::new(
+                                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                format!(
+                                    "failed reading symlink `{}` while resolving output path `{}`: {e}",
+                                    cur.display(),
+                                    path.display()
+                                ),
+                            )
+                        })?;
+                        if target.as_os_str().is_empty() {
+                            return Err(PccElfError::new(
+                                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                format!(
+                                    "symlink `{}` while resolving output path `{}` has empty target",
+                                    cur.display(),
+                                    path.display()
+                                ),
+                            ));
+                        }
+                        if target.is_absolute() {
+                            cur.clear();
+                        } else {
+                            let _ = cur.pop();
+                        }
+                        push_path_steps_front(&mut queue, &target);
+                    }
+                    Ok(meta) => {
+                        if !queue.is_empty() && !meta.is_dir() {
+                            return Err(PccElfError::new(
+                                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                format!(
+                                    "output path `{}` traverses non-directory component `{}`",
+                                    path.display(),
+                                    cur.display()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if !queue.is_empty() {
+                            return Err(PccElfError::new(
+                                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                format!(
+                                    "output path `{}` has nonexistent parent component `{}`",
+                                    path.display(),
+                                    cur.display()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        return Err(PccElfError::new(
+                            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                            format!(
+                                "failed inspecting `{}` while resolving output path `{}`: {e}",
+                                cur.display(),
+                                path.display()
+                            ),
+                        ));
+                    }
                 }
             }
         }
-        break;
     }
-    current
+
+    if cur.as_os_str().is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+            format!("output path `{}` resolved to an empty path", path.display()),
+        ));
+    }
+
+    let dev_ino = match fs::symlink_metadata(&cur) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(PccElfError::new(
+                    "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                    format!(
+                        "output path `{}` resolved to an unexpected symlink `{}`",
+                        path.display(),
+                        cur.display()
+                    ),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                Some((meta.dev(), meta.ino()))
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(PccElfError::new(
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                format!(
+                    "failed inspecting resolved output path `{}` (from `{}`): {e}",
+                    cur.display(),
+                    path.display()
+                ),
+            ));
+        }
+    };
+
+    Ok(ResolvedOutputPath { path: cur, dev_ino })
+}
+
+/// Resolve BOTH output paths strictly in POSIX filesystem order and fail closed with
+/// `E_PCC_MANIFEST_RECEIPT_PATH_ALIAS` if their resolved paths OR existing `(dev, ino)` match
+/// (`R35-P2-2` + `R37-P2-1`), returning the verified [`ResolvedOutputPath`] pair so callers bind
+/// publication and writes directly to the resolved destinations.
+pub(crate) fn reject_aliased_manifest_output_paths_resolved(
+    manifest_path: &Path,
+    other_path: &Path,
+    manifest_flag: &str,
+    other_flag: &str,
+) -> Result<(ResolvedOutputPath, ResolvedOutputPath), PccElfError> {
+    let resolved_m = resolve_output_path_strict(manifest_path)?;
+    let resolved_o = resolve_output_path_strict(other_path)?;
+    if resolved_m.aliases(&resolved_o) {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS",
+            format!(
+                "{manifest_flag} `{}` (resolved `{}`) aliases {other_flag} `{}` (resolved `{}`); manifest and receipt/file paths MUST be distinct to prevent overwriting a published manifest",
+                manifest_path.display(),
+                resolved_m.path().display(),
+                other_path.display(),
+                resolved_o.path().display()
+            ),
+        ));
+    }
+    Ok((resolved_m, resolved_o))
 }
 
 /// Fail closed with `E_PCC_MANIFEST_RECEIPT_PATH_ALIAS` if a manifest destination aliases another
-/// output/receipt path (catching identical paths, relative vs absolute, `..` traversal, symlinked
-/// parent directories, existing/dangling symlinks, and Unix hard links) WITHOUT modifying either
-/// path (`R35-P2-2`).
+/// output/receipt path (catching identical paths, relative vs absolute, symlinked ancestors + `..`
+/// traversal, existing/dangling symlink chains, and Unix hard links) WITHOUT modifying either
+/// path (`R35-P2-2` + `R37-P2-1`).
 pub(crate) fn reject_aliased_manifest_output_paths(
     manifest_path: &Path,
     other_path: &Path,
     manifest_flag: &str,
     other_flag: &str,
 ) -> Result<(), PccElfError> {
-    let mut aliased = manifest_path == other_path;
-    if !aliased {
-        let canon_m = resolve_canonical_target_best_effort(manifest_path);
-        let canon_o = resolve_canonical_target_best_effort(other_path);
-        if canon_m == canon_o {
-            aliased = true;
-        }
-    }
-    #[cfg(unix)]
-    if !aliased {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(mm), Ok(mo)) = (fs::metadata(manifest_path), fs::metadata(other_path)) {
-            if mm.dev() == mo.dev() && mm.ino() == mo.ino() {
-                aliased = true;
-            }
-        }
-    }
-    if aliased {
-        return Err(PccElfError::new(
-            "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS",
-            format!(
-                "{manifest_flag} `{}` aliases {other_flag} `{}`; manifest and receipt/file paths MUST be distinct to prevent overwriting a published manifest",
-                manifest_path.display(),
-                other_path.display()
-            ),
-        ));
-    }
+    let _ = reject_aliased_manifest_output_paths_resolved(
+        manifest_path,
+        other_path,
+        manifest_flag,
+        other_flag,
+    )?;
     Ok(())
 }
 
@@ -722,16 +881,17 @@ pub fn validate_leaf_manifest_write_gate(
     }
 }
 
-/// Verifier-owned locked writer for `PinnedLeafProvenanceManifestFile` (`R35 P1-2`).
+/// Verifier-owned locked writer for `PinnedLeafProvenanceManifestFile` (`R35 P1-2` + `R37-P2-1`).
 ///
-/// Private to `pcc_leaf`: production callers can ONLY publish via verified `run_verify_leaf_pcc`.
+/// Private to `pcc_leaf` and bound to [`ResolvedOutputPath`]: production callers can ONLY publish
+/// via verified `run_verify_leaf_pcc` using strict POSIX-resolved output paths.
 fn publish_leaf_provenance_manifest(
-    manifest_path: &Path,
+    manifest_path: &ResolvedOutputPath,
     expected_pin: &ExpectedManifestPin,
     entry: PinnedLeafProvenanceEntry,
 ) -> Result<String, PccElfError> {
     let _ = validate_leaf_provenance_entry(&entry)?;
-    let lock = ManifestFileLock::acquire(manifest_path, 100, Duration::from_millis(20))?;
+    let lock = ManifestFileLock::acquire(manifest_path.path(), 100, Duration::from_millis(20))?;
     let canon_path = lock.canon_path();
 
     let mut file = match expected_pin {
@@ -986,7 +1146,30 @@ pub(crate) fn publish_leaf_provenance_manifest_for_test(
     expected_pin: &ExpectedManifestPin,
     entry: PinnedLeafProvenanceEntry,
 ) -> Result<String, PccElfError> {
-    publish_leaf_provenance_manifest(manifest_path, expected_pin, entry)
+    let resolved = resolve_output_path_strict(manifest_path)?;
+    publish_leaf_provenance_manifest(&resolved, expected_pin, entry)
+}
+
+/// Write a leaf PCC verification receipt strictly to a verified [`ResolvedOutputPath`] (`R37-P2-1`).
+fn write_leaf_receipt_to_resolved_path(
+    resolved_out: &ResolvedOutputPath,
+    receipt: &VerifyLeafPccReceipt,
+) -> Result<(), PccElfError> {
+    let json = serde_json::to_string_pretty(receipt).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_REPORT_IO",
+            format!("failed serializing leaf PCC receipt: {e}"),
+        )
+    })?;
+    fs::write(resolved_out.path(), format!("{json}\n")).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_REPORT_IO",
+            format!(
+                "failed writing leaf PCC receipt {}: {e}",
+                resolved_out.path().display()
+            ),
+        )
+    })
 }
 
 /// Independent dual-kernel recheck report (`nanoda_bin` strict 8 MiB stack +
@@ -3174,16 +3357,25 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         args.write_leaf_manifest.as_deref(),
         args.expected_leaf_manifest_blake3.as_deref(),
     )?;
-    if let (Some(manifest_path), Some(out_path)) = (
+    match (
         args.write_leaf_manifest.as_deref(),
         args.out_path.as_deref(),
     ) {
-        reject_aliased_manifest_output_paths(
-            manifest_path,
-            out_path,
-            "--write-leaf-manifest",
-            "--out",
-        )?;
+        (Some(manifest_path), Some(out_path)) => {
+            let _ = reject_aliased_manifest_output_paths_resolved(
+                manifest_path,
+                out_path,
+                "--write-leaf-manifest",
+                "--out",
+            )?;
+        }
+        (Some(manifest_path), None) => {
+            let _ = resolve_output_path_strict(manifest_path)?;
+        }
+        (None, Some(out_path)) => {
+            let _ = resolve_output_path_strict(out_path)?;
+        }
+        (None, None) => {}
     }
 
     // 1. Read ELF64 bytes and extract exact executable bytes from PF_X && !PF_W PT_LOAD.
@@ -3344,17 +3536,23 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         LeafElfTarget::Symbol(_) => LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL.to_string(),
     });
 
+    let mut committed_manifest_path: Option<ResolvedOutputPath> = None;
+    let mut verified_out_path: Option<ResolvedOutputPath> = None;
     let leaf_manifest_blake3 = if let (Some(ref manifest_path), Some(ref expected_pin)) =
         (&args.write_leaf_manifest, &expected_leaf_manifest_pin)
     {
-        if let Some(ref out_path) = args.out_path {
-            reject_aliased_manifest_output_paths(
+        let resolved_manifest = if let Some(ref out_path) = args.out_path {
+            let (rm, ro) = reject_aliased_manifest_output_paths_resolved(
                 manifest_path,
                 out_path,
                 "--write-leaf-manifest",
                 "--out",
             )?;
-        }
+            verified_out_path = Some(ro);
+            rm
+        } else {
+            resolve_output_path_strict(manifest_path)?
+        };
         let strict_ind_ok = independent_kernel_recheck.as_ref().is_some_and(|ind| {
             ind.nanoda_passed
                 && ind.leanchecker_paranoid_passed
@@ -3371,7 +3569,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
             None
         };
         let committed_b3 = publish_leaf_provenance_manifest(
-            manifest_path,
+            &resolved_manifest,
             expected_pin,
             PinnedLeafProvenanceEntry {
                 leaf_name: args.leaf.canonical_name().to_string(),
@@ -3381,6 +3579,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
                 export_blake3,
             },
         )?;
+        committed_manifest_path = Some(resolved_manifest);
         Some(committed_b3)
     } else {
         None
@@ -3415,21 +3614,21 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
     };
 
     if let Some(ref out_path) = args.out_path {
-        let json = serde_json::to_string_pretty(&receipt).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_REPORT_IO",
-                format!("failed serializing leaf PCC receipt: {e}"),
-            )
-        })?;
-        fs::write(out_path, format!("{json}\n")).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_REPORT_IO",
-                format!(
-                    "failed writing leaf PCC receipt {}: {e}",
-                    out_path.display()
-                ),
-            )
-        })?;
+        let final_out = match (committed_manifest_path.as_ref(), verified_out_path) {
+            (Some(resolved_manifest), Some(resolved_out)) => {
+                // Re-verify post-publish so a newly created symlink or hard link at `resolved_out`
+                // cannot alias the just-committed manifest before writing the receipt.
+                let (_, rechecked_out) = reject_aliased_manifest_output_paths_resolved(
+                    resolved_manifest.path(),
+                    resolved_out.path(),
+                    "--write-leaf-manifest",
+                    "--out",
+                )?;
+                rechecked_out
+            }
+            _ => resolve_output_path_strict(out_path)?,
+        };
+        write_leaf_receipt_to_resolved_path(&final_out, &receipt)?;
     }
 
     Ok(receipt)
@@ -4723,6 +4922,164 @@ mod tests {
             "--out",
         )
         .expect("distinct paths must pass alias check");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r37_p2_1_strict_filesystem_order_path_resolution_rejects_symlink_dotdot_and_loops() {
+        let tmp = std::env::temp_dir().join(format!(
+            "noble-pcc-r37-p2-1-strict-path-{}-{}",
+            std::process::id(),
+            LEAF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let real_dir = tmp.join("real");
+        let real_deep = real_dir.join("deep");
+        fs::create_dir_all(&real_deep).unwrap();
+        let canon_real_dir = fs::canonicalize(&real_dir).unwrap();
+
+        let make_args = |m: PathBuf, o: PathBuf, pin: String| VerifyLeafPccArgs {
+            leaf: LeafKernel::Fnv1aHashU8,
+            elf_path: tmp.join("nonexistent.elf"),
+            target: LeafElfTarget::Symbol("fnv1a_hash_u8".to_string()),
+            proof_dir: tmp.clone(),
+            olean_dir: None,
+            lean_bin: PathBuf::from(crate::pcc_elf::DEFAULT_LEAN_BIN),
+            independent_kernel: false,
+            out_path: Some(o),
+            write_leaf_manifest: Some(m),
+            expected_leaf_manifest_blake3: Some(pin),
+            timeout_ms: DEFAULT_LEAF_LEAN_TIMEOUT_MS,
+            trust: LeanTrustOptions::default(),
+        };
+
+        // Missing parent directory and `..` after a nonexistent directory MUST fail closed.
+        let err_missing_parent =
+            resolve_output_path_strict(&tmp.join("does-not-exist").join("manifest.json"))
+                .expect_err("nonexistent parent directory MUST fail closed");
+        assert_eq!(err_missing_parent.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
+        let err_missing_dotdot = resolve_output_path_strict(
+            &tmp.join("does-not-exist").join("..").join("manifest.json"),
+        )
+        .expect_err("`..` after nonexistent directory MUST fail closed");
+        assert_eq!(err_missing_dotdot.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // (a) Absent manifest with symlinked ancestor + `..` aliasing absent receipt `--out`.
+            // Lexical normalization would collapse `link_to_deep/..` to `tmp/absent-manifest.json`,
+            // missing the real POSIX target `tmp/real/absent-manifest.json`!
+            let link_to_deep = tmp.join("link_to_deep");
+            symlink(&real_deep, &link_to_deep).unwrap();
+
+            let aliased_absent_manifest = link_to_deep.join("..").join("absent-manifest.json");
+            let direct_absent_receipt = real_dir.join("absent-manifest.json");
+            assert!(!direct_absent_receipt.exists());
+
+            let resolved_m = resolve_output_path_strict(&aliased_absent_manifest)
+                .expect("symlinked ancestor + `..` for absent leaf must resolve in POSIX order");
+            let resolved_o = resolve_output_path_strict(&direct_absent_receipt)
+                .expect("direct absent leaf inside existing dir must resolve");
+            assert_eq!(
+                resolved_m.path(),
+                canon_real_dir.join("absent-manifest.json")
+            );
+            assert_eq!(resolved_m.path(), resolved_o.path());
+
+            let err_alias_fwd = run_verify_leaf_pcc(&make_args(
+                aliased_absent_manifest.clone(),
+                direct_absent_receipt.clone(),
+                "absent".to_string(),
+            ))
+            .expect_err("absent manifest via symlinked ancestor + `..` aliasing --out MUST fail");
+            assert_eq!(err_alias_fwd.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+            assert!(!direct_absent_receipt.exists());
+
+            let err_alias_rev = run_verify_leaf_pcc(&make_args(
+                direct_absent_receipt.clone(),
+                aliased_absent_manifest,
+                "absent".to_string(),
+            ))
+            .expect_err("absent --out via symlinked ancestor + `..` aliasing manifest MUST fail");
+            assert_eq!(err_alias_rev.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+            assert!(!direct_absent_receipt.exists());
+
+            // Relative symlink target containing `..` pointing to absent manifest MUST also alias!
+            let rel_dangling = real_deep.join("rel-dangling.json");
+            symlink(Path::new("../absent-manifest.json"), &rel_dangling).unwrap();
+            let err_rel_dangling = run_verify_leaf_pcc(&make_args(
+                direct_absent_receipt.clone(),
+                rel_dangling,
+                "absent".to_string(),
+            ))
+            .expect_err("relative dangling symlink with `..` aliasing manifest MUST fail");
+            assert_eq!(err_rel_dangling.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+
+            // (b) Long dangling symlink chain (> 40 hops) AND symlink loop MUST fail closed with
+            // `E_PCC_MANIFEST_PATH_UNRESOLVABLE`, while an exact 40-hop chain still resolves!
+            let chain_dir = tmp.join("chain");
+            fs::create_dir_all(&chain_dir).unwrap();
+            let chain_leaf = chain_dir.join("target-absent.json");
+            // Create 41 symlinks: hop_40 -> target-absent.json, hop_39 -> hop_40, ..., hop_0 -> hop_1.
+            // Traversing from hop_1 takes 40 hops (allowed); traversing from hop_0 takes 41 hops (rejected).
+            symlink(&chain_leaf, chain_dir.join("hop_40")).unwrap();
+            for i in (0..40).rev() {
+                symlink(
+                    chain_dir.join(format!("hop_{}", i + 1)),
+                    chain_dir.join(format!("hop_{i}")),
+                )
+                .unwrap();
+            }
+            let ok_40 = resolve_output_path_strict(&chain_dir.join("hop_1"))
+                .expect("exact 40-hop dangling symlink chain must resolve cleanly");
+            assert_eq!(
+                ok_40.path(),
+                fs::canonicalize(&chain_dir)
+                    .unwrap()
+                    .join("target-absent.json")
+            );
+            let err_41 = run_verify_leaf_pcc(&make_args(
+                chain_dir.join("hop_0"),
+                tmp.join("distinct-receipt.json"),
+                "absent".to_string(),
+            ))
+            .expect_err("41-hop dangling symlink chain MUST fail closed");
+            assert_eq!(err_41.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
+
+            let loop_a = chain_dir.join("loop_a");
+            let loop_b = chain_dir.join("loop_b");
+            symlink(&loop_b, &loop_a).unwrap();
+            symlink(&loop_a, &loop_b).unwrap();
+            let err_loop = run_verify_leaf_pcc(&make_args(
+                tmp.join("distinct-manifest.json"),
+                loop_a,
+                "absent".to_string(),
+            ))
+            .expect_err("symlink loop in --out MUST fail closed");
+            assert_eq!(err_loop.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
+
+            // (c) Existing predecessor preservation when symlinked ancestor + `..` aliases it.
+            let existing_manifest = real_dir.join("existing-manifest.json");
+            let pred_bytes = br#"{"schema":"noble-pcc-leaf-manifest/v1","entries":[]}"#;
+            fs::write(&existing_manifest, pred_bytes).unwrap();
+            let pred_pin = blake3::hash(pred_bytes).to_hex().to_string();
+
+            let err_existing_alias = run_verify_leaf_pcc(&make_args(
+                link_to_deep.join("..").join("existing-manifest.json"),
+                existing_manifest.clone(),
+                pred_pin,
+            ))
+            .expect_err("existing predecessor aliased via symlinked ancestor + `..` MUST fail");
+            assert_eq!(err_existing_alias.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+            assert_eq!(
+                fs::read(&existing_manifest).unwrap(),
+                pred_bytes,
+                "predecessor manifest bytes MUST remain untouched on alias rejection"
+            );
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

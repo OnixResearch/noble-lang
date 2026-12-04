@@ -85,6 +85,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
+use noble_ssa::nssa_call_ir::{parse_strict_json_object, StrictJsonError};
 
 pub const PCC_NOTE_SECTION: &str = ".note.noble.proof";
 pub const PCC_NOTE_OWNER: &str = "NOBLE";
@@ -5387,13 +5388,24 @@ pub fn parse_pcc_note_payload(note_bytes: &[u8]) -> Result<NoblePccProofNote, Pc
                 )
             })?;
 
-            // Inspect raw JSON Value BEFORE struct deserialization so untrusted tactic fields
-            // and legacy v1 schemas ALWAYS fail closed with `E_PCC_UNTRUSTED_TACTIC_FORBIDDEN`.
-            let raw_val: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_INVALID_NOTE",
-                    format!("invalid JSON in .note.noble.proof: {e}"),
-                )
+            // Inspect raw JSON Value via strict duplicate-key-rejecting parser BEFORE schema/field
+            // checks or struct deserialization so duplicate keys (`E_PCC_DUPLICATE_JSON_KEY`),
+            // untrusted tactic fields, and legacy v1 schemas ALWAYS fail closed (`R37-P2-2`).
+            let raw_val: serde_json::Value = parse_strict_json_object(raw_json).map_err(|e| {
+                match e {
+                    StrictJsonError::DuplicateKey(k) => PccElfError::new(
+                        "E_PCC_DUPLICATE_JSON_KEY",
+                        format!(".note.noble.proof JSON contains duplicate key `{k}`"),
+                    ),
+                    StrictJsonError::NonObjectRoot => PccElfError::new(
+                        "E_PCC_INVALID_NOTE",
+                        ".note.noble.proof JSON payload must be an object",
+                    ),
+                    StrictJsonError::Syntax(msg) => PccElfError::new(
+                        "E_PCC_INVALID_NOTE",
+                        format!("invalid JSON in .note.noble.proof: {msg}"),
+                    ),
+                }
             })?;
             let obj = raw_val.as_object().ok_or_else(|| {
                 PccElfError::new(
@@ -10137,6 +10149,36 @@ mod tests {
             parse_pcc_note_payload(&oversized).unwrap_err().code,
             "E_PCC_NOTE_TOO_LARGE"
         );
+    }
+
+    #[test]
+    fn r37_p2_2_rejects_duplicate_json_keys_in_elf_proof_note() {
+        // 1. Duplicate top-level `schema` key (smuggling legacy v1 before v2) -> E_PCC_DUPLICATE_JSON_KEY
+        let dup_schema_json = r#"{"schema":"noble-pcc-btv/v1","schema":"noble-pcc-btv/v2","fn_name":"sum_ab","text_bytes_hex":"488d0437c3","text_blake3":"aa","ssa_source":"fn sum_ab(%a: i64) -> i64 { ret %a }","ssa_blake3":"bb","lean_version":"Lean 4.35.0","verified_axioms":[],"btv_proved":true}"#;
+        let err_schema = parse_pcc_note_payload(&encode_raw_note_json(dup_schema_json))
+            .expect_err("duplicate top-level `schema` key in .note.noble.proof MUST fail closed");
+        assert_eq!(err_schema.code, "E_PCC_DUPLICATE_JSON_KEY");
+
+        // 2. Duplicate top-level `fn_name` key -> E_PCC_DUPLICATE_JSON_KEY
+        let dup_fn_json = r#"{"schema":"noble-pcc-btv/v2","fn_name":"evil_fn","fn_name":"sum_ab","text_bytes_hex":"488d0437c3","text_blake3":"aa","ssa_source":"fn sum_ab(%a: i64) -> i64 { ret %a }","ssa_blake3":"bb","lean_version":"Lean 4.35.0","verified_axioms":[],"btv_proved":true}"#;
+        let err_fn = parse_pcc_note_payload(&encode_raw_note_json(dup_fn_json))
+            .expect_err("duplicate top-level `fn_name` key in .note.noble.proof MUST fail closed");
+        assert_eq!(err_fn.code, "E_PCC_DUPLICATE_JSON_KEY");
+
+        // 3. Duplicate key inside nested JSON object -> E_PCC_DUPLICATE_JSON_KEY
+        let dup_nested_json = r#"{"schema":"noble-pcc-btv/v2","fn_name":"sum_ab","text_bytes_hex":"488d0437c3","text_blake3":"aa","ssa_source":"fn sum_ab(%a: i64) -> i64 { ret %a }","ssa_blake3":"bb","lean_version":"Lean 4.35.0","verified_axioms":[{"k":1,"k":2}],"btv_proved":true}"#;
+        let err_nested = parse_pcc_note_payload(&encode_raw_note_json(dup_nested_json))
+            .expect_err("duplicate nested key in .note.noble.proof MUST fail closed");
+        assert_eq!(err_nested.code, "E_PCC_DUPLICATE_JSON_KEY");
+
+        // 4. Non-object JSON root and malformed JSON preserve E_PCC_INVALID_NOTE
+        let err_non_obj = parse_pcc_note_payload(&encode_raw_note_json(r#"["noble-pcc-btv/v2"]"#))
+            .expect_err("non-object .note.noble.proof payload MUST fail closed");
+        assert_eq!(err_non_obj.code, "E_PCC_INVALID_NOTE");
+
+        let err_malformed = parse_pcc_note_payload(&encode_raw_note_json(r#"{"schema":"#))
+            .expect_err("malformed JSON in .note.noble.proof MUST fail closed");
+        assert_eq!(err_malformed.code, "E_PCC_INVALID_NOTE");
     }
 
     #[test]
