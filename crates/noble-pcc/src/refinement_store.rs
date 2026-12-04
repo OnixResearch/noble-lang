@@ -25,12 +25,29 @@ use serde_json::{json, Value};
 
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_module::lower_nssa_module_to_llvm;
+use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 use noble_ssa::ssa_surface::{alpha_normalize_ssa, lower_noble_ssa_to_native_llvm};
+
+use crate::linkset::{PCC_TRUST_MODEL_DUAL_KERNEL, PCC_TRUST_MODEL_LEAN_ONLY};
+use crate::pcc_elf::{
+    hash_pcc_ssa_source, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
+    PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
+};
+use crate::pcc_mem::{
+    derive_scalar_stack_bound_bytes, derive_static_stack_bound_bytes, derive_unbounded_loop_spec,
+    parse_pcc_mem_ssa_function, render_avx2_unbounded_mem_btv_lean_module_with_nonce,
+    render_avx512_unbounded_mem_btv_lean_module_with_nonce,
+    render_unbounded_mem_btv_lean_module_with_nonce, IndependentKernelRecheckReport, ProofMode,
+    VerifyMemPccReceipt, ANCHORED_AVX2_SOURCE_CLOSURE, ANCHORED_AVX512_SOURCE_CLOSURE,
+    ANCHORED_SOURCE_CLOSURE, PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3,
+};
+use crate::pcc_report::{validate_non_placeholder_digest, REQUIRED_NANODA_STACK_BYTES};
 
 pub const REFINEMENT_STORE_SCHEMA: &str = "noble-refinement-store/v1";
 pub const REFINEMENT_RECORD_DOMAIN: &str = "noble-refinement-record/v1";
 pub const REFINEMENT_PROOF_DOMAIN: &str = "noble-refinement-proof/v1";
 pub const REFINEMENT_STORE_DOMAIN: &str = "noble-refinement-store/v1";
+pub const FN_ENTRY_IDENTITY_DOMAIN: &str = "noble-fn-entry/v1";
 pub const REFINEMENT_DIRECTION_REFINES: &str = "refines";
 
 pub const NAMESPACE_MANIFEST_SCHEMA: &str = "noble-namespace/v1";
@@ -43,8 +60,9 @@ pub const DEFAULT_PRECONDITIONS: [&str; 2] = ["--disable-poison-input", "--disab
 pub const DEFAULT_TARGET_CPU: &str = "native";
 pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN: u64 = (1u64 << 62) - 1;
 pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN_STR: &str = "4611686018427387903";
+/// Default caller-side `--stack-bytes` CLI headroom for `resolve-and-check-call` (NEVER used to
+/// fabricate a callee's `required_stack_bytes` on `RefinementRecord`!).
 pub const DEFAULT_CALL_STACK_BYTES: u64 = 4096;
-pub const DEFAULT_REQUIRED_OUT_BYTES: u64 = 8;
 
 // ---------------------------------------------------------------------------
 // First-Class Proof Scope (`GPU-HW-48B` + `GPU-HW-49B` exact-u64 string serialization)
@@ -267,6 +285,9 @@ pub const E_REFINEMENT_UNPINNED_PROVER: &str = "E_REFINEMENT_UNPINNED_PROVER";
 pub const E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED: &str = "E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED";
 pub const E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE: &str = "E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE";
 pub const E_REFINEMENT_UNSUPPORTED_TARGET: &str = "E_REFINEMENT_UNSUPPORTED_TARGET";
+pub const E_REFINEMENT_ENTRY_MISMATCH: &str = "E_REFINEMENT_ENTRY_MISMATCH";
+pub const E_CALL_NOT_NATIVE_PCC_ADMISSIBLE: &str = "E_CALL_NOT_NATIVE_PCC_ADMISSIBLE";
+pub const E_CALL_CONTRACT_MODE_UNSUPPORTED: &str = "E_CALL_CONTRACT_MODE_UNSUPPORTED";
 pub const TRUST_MODEL_PINNED_PROVER: &str = "pinned-prover";
 pub const TRUST_MODEL_UNPINNED_DEV: &str = "unpinned-dev";
 
@@ -360,23 +381,622 @@ impl std::fmt::Display for RefinementError {
 // Directed Signed Refinement Store Data Structures
 // ---------------------------------------------------------------------------
 
-/// Call-contract memory-footprint shape bound into every [`RefinementRecord`] and committed into
-/// `record_blake3` (`R38-P1-2`).
+/// Cryptographically binds a selected entry function name into a lowered module's content hash
+/// (`BLAKE3("noble-fn-entry/v1", module_content_hash || "\0" || fn_name)`), ensuring two distinct
+/// entry points `fn_a` and `fn_b` in the same multi-function `.nssa` module ALWAYS receive
+/// distinct entry-bound identities (`R39-P1-2`).
+pub fn compute_entry_bound_fn_hash(module_content_hash: &str, fn_name: &str) -> String {
+    let mut payload = Vec::with_capacity(module_content_hash.len() + 1 + fn_name.len());
+    payload.extend_from_slice(module_content_hash.as_bytes());
+    payload.push(0u8);
+    payload.extend_from_slice(fn_name.as_bytes());
+    blake3_domain(FN_ENTRY_IDENTITY_DOMAIN, &payload)
+}
+
+fn validate_fn_name(fn_name: &str, err_code: &str) -> Result<(), RefinementError> {
+    if fn_name.trim().is_empty() || fn_name.contains('\0') {
+        return Err(RefinementError::new(
+            err_code,
+            format!("invalid entry function name `{fn_name}` (must be non-empty and NUL-free)"),
+        ));
+    }
+    Ok(())
+}
+
+fn is_pinned_fixed_out_mem_semantics(semantics_blake3: &str) -> bool {
+    [
+        ANCHORED_SOURCE_CLOSURE,
+        ANCHORED_AVX2_SOURCE_CLOSURE,
+        ANCHORED_AVX512_SOURCE_CLOSURE,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|pin| semantics_blake3 == pin)
+}
+
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(format!("odd hex length ({})", hex.len()));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let hi = (bytes[i] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex byte at offset {i}"))?;
+        let lo = (bytes[i + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex byte at offset {}", i + 1))?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Ok(out)
+}
+
+fn validate_native_contract_digest(val: &str, field_name: &str) -> Result<(), RefinementError> {
+    validate_non_placeholder_digest(val, field_name).map_err(|e| {
+        RefinementError::new(
+            E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+            format!("invalid native PCC contract digest `{field_name}`: {}", e.message),
+        )
+    })
+}
+
+/// Closed call-admission contract enum committed exhaustively into every [`RefinementRecord`]
+/// and `record_blake3` -> `store_blake3` (`R39-P1-1`).
 ///
-/// `resolve_and_check_call` (`ResolveAndCheckCallArgs`) verifies a fixed-output-footprint contract
-/// (`rdi`/`rdx_len`, `rsi`/`out_bytes`, `rsp`/`stack_bytes`). Records whose proved contract
-/// depends on an extra dynamic register (such as RESP's `rcx`/`maxOff` where the output footprint
-/// is `maxOff <<< 3` bytes, cf. `X86_64RespIndexSem.lean`) CANNOT be verified by
-/// `ResolveAndCheckCallArgs` and MUST fail closed with `E_CALL_CONTRACT_MODE_UNSUPPORTED`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RefinementCallContractKind {
-    /// Fixed output footprint bounded by `required_out_bytes` (`rdi`/`rdx_len`, `rsi`/`out_bytes`,
-    /// `rsp`/`stack_bytes`).
-    FixedOutBytes,
-    /// Dynamic RESP `rcx`/`maxOff` output footprint (`maxOff <<< 3` bytes); unsupported by
-    /// `ResolveAndCheckCallArgs` and rejected fail-closed with `E_CALL_CONTRACT_MODE_UNSUPPORTED`.
-    DynamicRespMaxOff,
+/// Makes invalid states unrepresentable at compile time:
+/// - [`RefinementCallAdmissionContract::RefinementOnly`] is produced by Alive2 LLVM-IR refinement
+///   registration whenever NO authenticated native PCC receipt is supplied — NEVER fabricating
+///   `4096` stack bytes or guessing contract shape from `fn_name`. `resolve_and_check_call`
+///   ALWAYS fails closed on `RefinementOnly` with `E_CALL_NOT_NATIVE_PCC_ADMISSIBLE`.
+/// - [`RefinementCallAdmissionContract::NativePccFixedOut`] carries an authenticated native
+///   machine-code PCC fixed-output-footprint contract derived directly from a verified
+///   `VerifyMemPccReceipt` (`Unbounded | Avx2Unbounded | Avx512Unbounded`), rejecting dynamic
+///   `rcx`/`maxOff` RESP proof modes with `E_CALL_CONTRACT_MODE_UNSUPPORTED`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RefinementCallAdmissionContract {
+    /// Alive2 LLVM-IR refinement record carrying NO native machine-code PCC call contract.
+    /// `resolve_and_check_call` ALWAYS fails closed with `E_CALL_NOT_NATIVE_PCC_ADMISSIBLE`.
+    RefinementOnly,
+    /// Native machine-code PCC fixed-output-footprint contract authenticated from a verified
+    /// `VerifyMemPccReceipt` (`ProofMode::Unbounded | Avx2Unbounded | Avx512Unbounded`).
+    NativePccFixedOut {
+        code_blake3: String,
+        stmt_blake3: String,
+        semantics_blake3: String,
+        required_out_bytes: u64,
+        required_stack_bytes: u64,
+        independent_kernel_verified: bool,
+    },
+}
+
+impl RefinementCallAdmissionContract {
+    /// Returns `true` ONLY for a `NativePccFixedOut` contract with
+    /// `independent_kernel_verified == true` and non-placeholder 64-hex pinned digests.
+    pub fn is_native_pcc_call_admissible(&self) -> bool {
+        match self {
+            RefinementCallAdmissionContract::RefinementOnly => false,
+            RefinementCallAdmissionContract::NativePccFixedOut {
+                code_blake3,
+                stmt_blake3,
+                semantics_blake3,
+                required_out_bytes: _,
+                required_stack_bytes: _,
+                independent_kernel_verified,
+            } => {
+                *independent_kernel_verified
+                    && validate_non_placeholder_digest(code_blake3, "code_blake3").is_ok()
+                    && validate_non_placeholder_digest(stmt_blake3, "stmt_blake3").is_ok()
+                    && validate_non_placeholder_digest(semantics_blake3, "semantics_blake3").is_ok()
+                    && is_pinned_fixed_out_mem_semantics(semantics_blake3)
+            }
+        }
+    }
+}
+
+/// Verifier-authenticated native PCC call-contract binding derived strictly from a verified
+/// [`VerifyMemPccReceipt`] and its matching `.nssa` source (`R39-P1-1`).
+///
+/// Private fields prevent callers from fabricating a `NativePccFixedOut` binding without passing
+/// through [`NativePccContractBinding::from_verified_mem_receipt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativePccContractBinding {
+    fn_name: String,
+    proof_scope: ProofScope,
+    requires_avx2_popcnt: bool,
+    requires_avx512bw: bool,
+    contract: RefinementCallAdmissionContract,
+}
+
+impl NativePccContractBinding {
+    /// Authenticate a native fixed-output call-admission contract directly from a verified
+    /// [`VerifyMemPccReceipt`] and its exact `.nssa` source:
+    /// - Rejects `ProofMode::RespIndexAvx512` (dynamic `rcx`/`maxOff` output footprint) and
+    ///   `ProofMode::Bounded` fail-closed with `E_CALL_CONTRACT_MODE_UNSUPPORTED`.
+    /// - Requires `verified == true`, `status == "verified"`, `frame_condition_proved == true`,
+    ///   zero native axioms, pinned Lean 4.35 binary & pinned unbounded semantics closure, and
+    ///   exact consumer-owned Lean `stmt_blake3` re-derivation from `(verified_text_bytes_hex,
+    ///   expected_ssa_src, audit_nonce)`.
+    /// - Derives `code_blake3`, `stmt_blake3`, `semantics_blake3`, `required_out_bytes`,
+    ///   `required_stack_bytes`, and `independent_kernel_verified` directly from the verified
+    ///   receipt + machine code — NEVER from `fn_name` or hardcoded `4096`!
+    pub fn from_verified_mem_receipt(
+        receipt: &VerifyMemPccReceipt,
+        expected_ssa_src: &str,
+    ) -> Result<Self, RefinementError> {
+        let VerifyMemPccReceipt {
+            status,
+            verified,
+            schema,
+            proof_mode,
+            proof_scope,
+            max_admissible_len_str: _,
+            error_code: _,
+            error: _,
+            fn_name,
+            elf_path: _,
+            text_section: _,
+            text_file_offset: _,
+            text_size_bytes,
+            text_bytes_hex: _,
+            verified_text_bytes_hex,
+            text_blake3,
+            ssa_blake3,
+            semantics_blake3,
+            proof_cache_key: _,
+            assurance_tier: _,
+            bounded_lengths,
+            max_unroll,
+            fuel: _,
+            symbolic_step_bound: _,
+            writable_buf_params: _,
+            frame_condition_proved,
+            requires_avx2_popcnt,
+            requires_avx512bw,
+            lean_version: _,
+            lean_binary_sha256,
+            libleanshared_sha256: _,
+            libinit_shared_sha256: _,
+            nix_store_anchored,
+            source_closure_anchored,
+            olean_manifest_pinned,
+            olean_module_blake3: _,
+            lean_ms: _,
+            axioms,
+            standard_axioms_count: _,
+            consumer_native_axioms_count,
+            library_native_axioms_count,
+            total_axioms_count: _,
+            audit_nonce,
+            stmt_blake3,
+            olean_cache_mode: _,
+            independent_kernel_recheck,
+            tcb_disclosure: _,
+            trust_model,
+        } = receipt;
+
+        validate_fn_name(fn_name, E_CALL_NOT_NATIVE_PCC_ADMISSIBLE)?;
+
+        let expected_semantics_pin = match proof_mode {
+            ProofMode::Unbounded => ANCHORED_SOURCE_CLOSURE,
+            ProofMode::Avx2Unbounded => ANCHORED_AVX2_SOURCE_CLOSURE,
+            ProofMode::Avx512Unbounded => ANCHORED_AVX512_SOURCE_CLOSURE,
+            ProofMode::RespIndexAvx512 => {
+                return Err(RefinementError::new(
+                    E_CALL_CONTRACT_MODE_UNSUPPORTED,
+                    format!(
+                        "native PCC receipt for `{fn_name}` uses proof_mode `resp-index-avx512` (dynamic rcx/maxOff output footprint `maxOff <<< 3` bytes) which cannot register as NativePccFixedOut"
+                    ),
+                )
+                .with_details(json!({
+                    "fn_name": fn_name,
+                    "proof_mode": proof_mode,
+                    "verified": false,
+                    "call_admitted": false,
+                })));
+            }
+            ProofMode::Bounded => {
+                return Err(RefinementError::new(
+                    E_CALL_CONTRACT_MODE_UNSUPPORTED,
+                    format!(
+                        "native PCC receipt for `{fn_name}` uses proof_mode `bounded` which cannot register as unbounded NativePccFixedOut"
+                    ),
+                )
+                .with_details(json!({
+                    "fn_name": fn_name,
+                    "proof_mode": proof_mode,
+                    "verified": false,
+                    "call_admitted": false,
+                })));
+            }
+        };
+
+        match proof_scope {
+            ProofScope::Unbounded { max_admissible_len }
+                if *max_admissible_len <= DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN => {}
+            ProofScope::Unbounded { max_admissible_len } => {
+                return Err(RefinementError::new(
+                    E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                    format!(
+                        "native PCC receipt for `{fn_name}` claims max_admissible_len ({max_admissible_len}) > DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN ({DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN})"
+                    ),
+                ));
+            }
+            ProofScope::Bounded { lengths: _ } | ProofScope::LoopFree => {
+                return Err(RefinementError::new(
+                    E_CALL_CONTRACT_MODE_UNSUPPORTED,
+                    format!(
+                        "native PCC receipt for `{fn_name}` must carry ProofScope::Unbounded for NativePccFixedOut"
+                    ),
+                ));
+            }
+        }
+        if *max_unroll != 0 || !bounded_lengths.is_empty() {
+            return Err(RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!(
+                    "unbounded native PCC receipt for `{fn_name}` has contradictory bounded fields (max_unroll={max_unroll}, bounded_lengths={bounded_lengths:?})"
+                ),
+            ));
+        }
+
+        if !*verified || status != "verified" || !*frame_condition_proved {
+            return Err(RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!(
+                    "native PCC receipt for `{fn_name}` is not verified with frame condition (status=`{status}`, verified={verified}, frame_condition_proved={frame_condition_proved})"
+                ),
+            ));
+        }
+        if schema != PCC_MEM_PROOF_SCHEMA && schema != PCC_MEM_PROOF_SCHEMA_V3 {
+            return Err(RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!("unsupported native PCC receipt schema `{schema}` for `{fn_name}`"),
+            ));
+        }
+        if *consumer_native_axioms_count != 0 || *library_native_axioms_count != 0 {
+            return Err(RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!(
+                    "native PCC receipt for `{fn_name}` reports non-zero native axioms (consumer={consumer_native_axioms_count}, library={library_native_axioms_count})"
+                ),
+            ));
+        }
+        for ax in axioms {
+            if !matches!(ax.as_str(), "propext" | "Classical.choice" | "Quot.sound") {
+                return Err(RefinementError::new(
+                    E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                    format!("native PCC receipt for `{fn_name}` uses forbidden axiom `{ax}`"),
+                ));
+            }
+        }
+        if !*nix_store_anchored || !*source_closure_anchored || !*olean_manifest_pinned {
+            return Err(RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!(
+                    "native PCC receipt for `{fn_name}` is not fully pinned (nix_store_anchored={nix_store_anchored}, source_closure_anchored={source_closure_anchored}, olean_manifest_pinned={olean_manifest_pinned})"
+                ),
+            ));
+        }
+        if lean_binary_sha256 != PINNED_LEAN_435_BINARY_SHA256 {
+            return Err(RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!(
+                    "native PCC receipt for `{fn_name}` lean_binary_sha256 does not match pinned Lean 4.35"
+                ),
+            ));
+        }
+        validate_native_contract_digest(stmt_blake3, "stmt_blake3")?;
+        validate_native_contract_digest(semantics_blake3, "semantics_blake3")?;
+        validate_native_contract_digest(ssa_blake3, "ssa_blake3")?;
+        validate_native_contract_digest(text_blake3, "text_blake3")?;
+        validate_native_contract_digest(lean_binary_sha256, "lean_binary_sha256")?;
+
+        if expected_semantics_pin != Some(semantics_blake3.as_str()) {
+            return Err(RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!(
+                    "native PCC receipt for `{fn_name}` semantics_blake3 `{semantics_blake3}` does not match pinned closure for {proof_mode:?}"
+                ),
+            ));
+        }
+        if trust_model != PCC_TRUST_MODEL_DUAL_KERNEL && trust_model != PCC_TRUST_MODEL_LEAN_ONLY {
+            return Err(RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!(
+                    "native PCC receipt for `{fn_name}` has non-pinned trust_model `{trust_model}`"
+                ),
+            ));
+        }
+
+        let code_bytes = decode_hex_bytes(verified_text_bytes_hex).map_err(|e| {
+            RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!("invalid verified_text_bytes_hex in native PCC receipt for `{fn_name}`: {e}"),
+            )
+        })?;
+        if code_bytes.is_empty() || code_bytes.len() != *text_size_bytes {
+            return Err(RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!(
+                    "native PCC receipt for `{fn_name}` text_size_bytes ({text_size_bytes}) mismatches decoded byte length ({})",
+                    code_bytes.len()
+                ),
+            ));
+        }
+        if hash_pcc_text_bytes(&code_bytes) != *text_blake3 {
+            return Err(RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!(
+                    "native PCC receipt for `{fn_name}` failed verified machine-code text_blake3 self-check"
+                ),
+            ));
+        }
+        let code_blake3 = blake3::hash(&code_bytes).to_hex().to_string();
+        validate_native_contract_digest(&code_blake3, "code_blake3")?;
+
+        let actual_ssa_blake3 = hash_pcc_ssa_source(expected_ssa_src);
+        if actual_ssa_blake3 != *ssa_blake3 {
+            return Err(RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!(
+                    "expected_ssa_src digest `{actual_ssa_blake3}` mismatches receipt ssa_blake3 `{ssa_blake3}` for `{fn_name}`"
+                ),
+            ));
+        }
+        let ssa_fn = parse_pcc_mem_ssa_function(expected_ssa_src, fn_name).map_err(|e| {
+            RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!(
+                    "failed parsing expected_ssa_src for native PCC receipt `{fn_name}`: {}",
+                    e.message
+                ),
+            )
+        })?;
+        if ssa_fn.name != *fn_name {
+            return Err(RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!(
+                    "parsed SSA function `{}` != receipt fn_name `{fn_name}`",
+                    ssa_fn.name
+                ),
+            ));
+        }
+        let spec = derive_unbounded_loop_spec(&ssa_fn).map_err(|e| {
+            RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!(
+                    "failed deriving unbounded output footprint for `{fn_name}`: {}",
+                    e.message
+                ),
+            )
+        })?;
+        let words_u64 = u64::try_from(spec.writable_words).map_err(|_| {
+            RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!("writable_words ({}) overflows u64 for `{fn_name}`", spec.writable_words),
+            )
+        })?;
+        let required_out_bytes = words_u64.checked_mul(8).ok_or_else(|| {
+            RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!("writable_words * 8 overflows u64 for `{fn_name}`"),
+            )
+        })?;
+
+        let (required_stack_bytes, recomputed_stmt_blake3) = match proof_mode {
+            ProofMode::Unbounded => {
+                let stk = derive_scalar_stack_bound_bytes(&code_bytes).map_err(|e| {
+                    RefinementError::new(
+                        E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                        format!(
+                            "failed deriving scalar stack bound for `{fn_name}`: {}",
+                            e.message
+                        ),
+                    )
+                })?;
+                let (_lean_mod, stmt_b3) =
+                    render_unbounded_mem_btv_lean_module_with_nonce(&code_bytes, &ssa_fn, audit_nonce)
+                        .map_err(|e| {
+                            RefinementError::new(
+                                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                                format!(
+                                    "failed re-deriving consumer-owned unbounded Lean statement for `{fn_name}`: {}",
+                                    e.message
+                                ),
+                            )
+                        })?;
+                (stk, stmt_b3)
+            }
+            ProofMode::Avx2Unbounded => {
+                let stk = derive_static_stack_bound_bytes(&code_bytes);
+                let (_lean_mod, stmt_b3) = render_avx2_unbounded_mem_btv_lean_module_with_nonce(
+                    &code_bytes,
+                    &ssa_fn,
+                    audit_nonce,
+                )
+                .map_err(|e| {
+                    RefinementError::new(
+                        E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                        format!(
+                            "failed re-deriving consumer-owned AVX2 Lean statement for `{fn_name}`: {}",
+                            e.message
+                        ),
+                    )
+                })?;
+                (stk, stmt_b3)
+            }
+            ProofMode::Avx512Unbounded => {
+                let stk = derive_static_stack_bound_bytes(&code_bytes);
+                let (_lean_mod, stmt_b3) = render_avx512_unbounded_mem_btv_lean_module_with_nonce(
+                    &code_bytes,
+                    &ssa_fn,
+                    audit_nonce,
+                )
+                .map_err(|e| {
+                    RefinementError::new(
+                        E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                        format!(
+                            "failed re-deriving consumer-owned AVX-512 Lean statement for `{fn_name}`: {}",
+                            e.message
+                        ),
+                    )
+                })?;
+                (stk, stmt_b3)
+            }
+            ProofMode::RespIndexAvx512 | ProofMode::Bounded => {
+                return Err(RefinementError::new(
+                    E_CALL_CONTRACT_MODE_UNSUPPORTED,
+                    format!("unsupported proof_mode {proof_mode:?} for NativePccFixedOut"),
+                ));
+            }
+        };
+
+        if recomputed_stmt_blake3 != *stmt_blake3 {
+            return Err(RefinementError::new(
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                format!(
+                    "native PCC receipt stmt_blake3 `{stmt_blake3}` disagrees with consumer-recomputed `{recomputed_stmt_blake3}` for `{fn_name}`"
+                ),
+            ));
+        }
+
+        let independent_kernel_verified = match independent_kernel_recheck {
+            Some(ind) => {
+                let IndependentKernelRecheckReport {
+                    nanoda_passed,
+                    nanoda_ms: _,
+                    nanoda_declarations_checked,
+                    nanoda_stack_size_bytes,
+                    leanchecker_paranoid_passed,
+                    leanchecker_paranoid_ms: _,
+                    leanexport_ms: _,
+                    exported_bytes: _,
+                    export_blake3,
+                    export_format_version: _,
+                    axioms: ind_axioms,
+                    leanexport_sha256,
+                    nanoda_sha256,
+                    leanchecker_paranoid_sha256,
+                } = ind;
+                let ind_valid = *nanoda_passed
+                    && *leanchecker_paranoid_passed
+                    && *nanoda_declarations_checked > 0
+                    && *nanoda_stack_size_bytes == REQUIRED_NANODA_STACK_BYTES
+                    && validate_non_placeholder_digest(export_blake3, "export_blake3").is_ok()
+                    && leanexport_sha256 == PINNED_LEANEXPORT_435_SHA256
+                    && nanoda_sha256 == PINNED_NANODA_435_SHA256
+                    && leanchecker_paranoid_sha256 == PINNED_LEANCHECKER_PARANOID_435_SHA256
+                    && ind_axioms
+                        .iter()
+                        .all(|a| matches!(a.as_str(), "propext" | "Classical.choice" | "Quot.sound"));
+                if trust_model == PCC_TRUST_MODEL_DUAL_KERNEL && !ind_valid {
+                    return Err(RefinementError::new(
+                        E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                        format!(
+                            "native PCC receipt for `{fn_name}` claims dual-kernel trust_model with invalid independent_kernel_recheck evidence"
+                        ),
+                    ));
+                }
+                trust_model == PCC_TRUST_MODEL_DUAL_KERNEL && ind_valid
+            }
+            None => {
+                if trust_model == PCC_TRUST_MODEL_DUAL_KERNEL {
+                    return Err(RefinementError::new(
+                        E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                        format!(
+                            "native PCC receipt for `{fn_name}` claims dual-kernel trust_model without independent_kernel_recheck evidence"
+                        ),
+                    ));
+                }
+                false
+            }
+        };
+
+        Ok(Self {
+            fn_name: fn_name.clone(),
+            proof_scope: proof_scope.clone(),
+            requires_avx2_popcnt: *requires_avx2_popcnt || proof_mode.requires_avx2_popcnt(),
+            requires_avx512bw: *requires_avx512bw || proof_mode.requires_avx512bw(),
+            contract: RefinementCallAdmissionContract::NativePccFixedOut {
+                code_blake3,
+                stmt_blake3: stmt_blake3.clone(),
+                semantics_blake3: semantics_blake3.clone(),
+                required_out_bytes,
+                required_stack_bytes,
+                independent_kernel_verified,
+            },
+        })
+    }
+
+    pub fn fn_name(&self) -> &str {
+        &self.fn_name
+    }
+
+    pub fn proof_scope(&self) -> &ProofScope {
+        &self.proof_scope
+    }
+
+    pub fn requires_avx2_popcnt(&self) -> bool {
+        self.requires_avx2_popcnt
+    }
+
+    pub fn requires_avx512bw(&self) -> bool {
+        self.requires_avx512bw
+    }
+
+    pub fn contract(&self) -> &RefinementCallAdmissionContract {
+        &self.contract
+    }
+
+    pub fn into_contract(self) -> RefinementCallAdmissionContract {
+        self.contract
+    }
+
+    pub fn stmt_blake3(&self) -> &str {
+        match &self.contract {
+            RefinementCallAdmissionContract::NativePccFixedOut {
+                code_blake3: _,
+                stmt_blake3,
+                semantics_blake3: _,
+                required_out_bytes: _,
+                required_stack_bytes: _,
+                independent_kernel_verified: _,
+            } => stmt_blake3.as_str(),
+            RefinementCallAdmissionContract::RefinementOnly => "",
+        }
+    }
+
+    pub fn required_out_bytes(&self) -> u64 {
+        match &self.contract {
+            RefinementCallAdmissionContract::NativePccFixedOut {
+                code_blake3: _,
+                stmt_blake3: _,
+                semantics_blake3: _,
+                required_out_bytes,
+                required_stack_bytes: _,
+                independent_kernel_verified: _,
+            } => *required_out_bytes,
+            RefinementCallAdmissionContract::RefinementOnly => 0,
+        }
+    }
+
+    pub fn required_stack_bytes(&self) -> u64 {
+        match &self.contract {
+            RefinementCallAdmissionContract::NativePccFixedOut {
+                code_blake3: _,
+                stmt_blake3: _,
+                semantics_blake3: _,
+                required_out_bytes: _,
+                required_stack_bytes,
+                independent_kernel_verified: _,
+            } => *required_stack_bytes,
+            RefinementCallAdmissionContract::RefinementOnly => 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -407,14 +1027,10 @@ pub struct RefinementRecord {
     pub stmt_blake3: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_out_bytes: Option<u64>,
-    /// Minimum caller-reserved stack headroom (in bytes below `rsp`) required by the proved callee
-    /// contract (in addition to the 8-byte saved return-address slot `[rsp, rsp + 8)`).
-    /// Required non-optional field (no `#[serde(default)]`), committed into `record_blake3` (`R38-P1-2`).
-    pub required_stack_bytes: u64,
-    /// Call-contract memory-footprint shape bound into this record (`FixedOutBytes` vs
-    /// `DynamicRespMaxOff`). Required non-optional field (no `#[serde(default)]`), committed into
-    /// `record_blake3` (`R38-P1-2`).
-    pub call_contract_kind: RefinementCallContractKind,
+    /// Closed call-admission contract distinguishing Alive2 LLVM-IR `RefinementOnly` records from
+    /// native machine-code `NativePccFixedOut` contracts. Required non-optional field (no
+    /// `#[serde(default)]`), committed exhaustively into `record_blake3` (`R39-P1-1`).
+    pub call_admission_contract: RefinementCallAdmissionContract,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_avx2_popcnt: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -448,6 +1064,20 @@ pub struct RefinementRecord {
 }
 
 #[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum UnsignedCallAdmissionContract<'a> {
+    RefinementOnly,
+    NativePccFixedOut {
+        code_blake3: &'a str,
+        stmt_blake3: &'a str,
+        semantics_blake3: &'a str,
+        required_out_bytes: u64,
+        required_stack_bytes: u64,
+        independent_kernel_verified: bool,
+    },
+}
+
+#[derive(Serialize)]
 struct UnsignedRefinementRecord<'a> {
     fn_name: &'a str,
     target_ref_hash: &'a str,
@@ -473,8 +1103,7 @@ struct UnsignedRefinementRecord<'a> {
     stmt_blake3: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     required_out_bytes: Option<u64>,
-    required_stack_bytes: u64,
-    call_contract_kind: RefinementCallContractKind,
+    call_admission_contract: UnsignedCallAdmissionContract<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     requires_avx2_popcnt: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -541,8 +1170,7 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
         proof_scope,
         stmt_blake3,
         required_out_bytes,
-        required_stack_bytes,
-        call_contract_kind,
+        call_admission_contract,
         requires_avx2_popcnt,
         requires_avx512bw,
         prover_binary_path,
@@ -555,6 +1183,26 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
         trust_model,
         record_blake3: _,
     } = rec;
+    let unsigned_contract = match call_admission_contract {
+        RefinementCallAdmissionContract::RefinementOnly => {
+            UnsignedCallAdmissionContract::RefinementOnly
+        }
+        RefinementCallAdmissionContract::NativePccFixedOut {
+            code_blake3,
+            stmt_blake3,
+            semantics_blake3,
+            required_out_bytes,
+            required_stack_bytes,
+            independent_kernel_verified,
+        } => UnsignedCallAdmissionContract::NativePccFixedOut {
+            code_blake3: code_blake3.as_str(),
+            stmt_blake3: stmt_blake3.as_str(),
+            semantics_blake3: semantics_blake3.as_str(),
+            required_out_bytes: *required_out_bytes,
+            required_stack_bytes: *required_stack_bytes,
+            independent_kernel_verified: *independent_kernel_verified,
+        },
+    };
     let has_provenance = prover_binary_path.is_some()
         || prover_binary_sha256.is_some()
         || prover_version_observed.is_some()
@@ -583,8 +1231,7 @@ pub fn compute_record_blake3(rec: &RefinementRecord) -> String {
         proof_scope: proof_scope.as_ref(),
         stmt_blake3: stmt_blake3.as_deref(),
         required_out_bytes: *required_out_bytes,
-        required_stack_bytes: *required_stack_bytes,
-        call_contract_kind: *call_contract_kind,
+        call_admission_contract: unsigned_contract,
         requires_avx2_popcnt: *requires_avx2_popcnt,
         requires_avx512bw: *requires_avx512bw,
         prover_binary_path: prover_binary_path.as_deref(),
@@ -634,6 +1281,14 @@ pub fn verify_store_integrity(store: &RefinementStore) -> Result<(), RefinementE
         ));
     }
     for (idx, rec) in store.records.iter().enumerate() {
+        if rec.fn_name.trim().is_empty() || rec.fn_name.contains('\0') {
+            return Err(RefinementError::new(
+                "E_STORE_TAMPERED",
+                format!(
+                    "refinement record[{idx}] has invalid empty or NUL-containing fn_name"
+                ),
+            ));
+        }
         let expected_rec = compute_record_blake3(rec);
         if expected_rec != rec.record_blake3 {
             return Err(RefinementError::new(
@@ -785,6 +1440,7 @@ pub struct ResolvePinnedArgs {
     pub store_path: PathBuf,
     pub ref_hash: String,
     pub pin: Option<String>,
+    pub fn_name: Option<String>,
     pub target_cpu: String,
     pub target_triple: String,
     pub call_len: Option<u64>,
@@ -796,6 +1452,8 @@ pub struct ResolveAndCheckCallArgs {
     pub store_path: PathBuf,
     pub target_hash: String,
     pub pin: Option<String>,
+    /// Required entry function name matched strictly against `rec.fn_name` (`R39-P1-2`).
+    pub fn_name: String,
     pub target_cpu: String,
     pub target_triple: String,
     pub rdi: u64,
@@ -915,6 +1573,10 @@ pub struct RegisterRefinementOptions {
     /// Optional explicit `alive-tv` binary path override (treated as an override; fails closed
     /// with `E_REFINEMENT_UNPINNED_PROVER` unless `allow_unpinned_prover == true`).
     pub alive_bin_override: Option<PathBuf>,
+    /// Optional verifier-authenticated native PCC call-admission contract binding (`R39-P1-1`).
+    /// Default is `None`, which ALWAYS produces `RefinementCallAdmissionContract::RefinementOnly`
+    /// (NEVER fabricating `4096` stack bytes or guessing contract shape from `fn_name`!).
+    pub native_pcc_binding: Option<NativePccContractBinding>,
 }
 
 /// Read-only on-disk binary provenance digest for a prover/optimizer tool (`alive-tv`, `opt`).
@@ -1292,6 +1954,7 @@ fn lower_nssa_for_refinement(
     role: &str,
 ) -> Result<LoweredNssaFn, RefinementError> {
     validate_supported_refinement_target_triple(target_triple)?;
+    validate_fn_name(fn_name, "E_LOWER_FAILED")?;
     let src = std::fs::read_to_string(path).map_err(|e| {
         RefinementError::new(
             "E_IO",
@@ -1301,8 +1964,9 @@ fn lower_nssa_for_refinement(
 
     if let Ok(art) = lower_noble_ssa_to_native_llvm(&src) {
         if art.fn_name == fn_name {
+            let content_hash = compute_entry_bound_fn_hash(&art.alpha_normalized_blake3, fn_name);
             return Ok(LoweredNssaFn {
-                content_hash: art.alpha_normalized_blake3,
+                content_hash,
                 llvm_x86_64_ir: art.llvm_x86_64_ir,
                 lowering_backend: "ssa_surface",
             });
@@ -1340,7 +2004,8 @@ fn lower_nssa_for_refinement(
     }
 
     let alpha_src = alpha_normalize_ssa(&src);
-    let content_hash = blake3_domain("noble-ssa-alpha/v1", alpha_src.as_bytes());
+    let module_content_hash = blake3_domain("noble-ssa-alpha/v1", alpha_src.as_bytes());
+    let content_hash = compute_entry_bound_fn_hash(&module_content_hash, fn_name);
     Ok(LoweredNssaFn {
         content_hash,
         llvm_x86_64_ir: mod_art.llvm_x86_64_ir,
@@ -1398,8 +2063,89 @@ pub fn run_register_refinement_with_options(
 ) -> Result<Value, RefinementError> {
     let t0 = Instant::now();
 
-    // Validate target triple BEFORE touching disk, lowering LLVM x86_64 IR, or executing any prover!
+    // Validate target triple & entry name BEFORE touching disk, lowering LLVM x86_64 IR, or
+    // executing any prover!
     validate_supported_refinement_target_triple(&args.target_triple)?;
+    validate_fn_name(&args.fn_name, "E_LOWER_FAILED")?;
+
+    // If an authenticated native PCC contract binding is supplied, validate its binding to
+    // `args.fn_name`, `args.stmt_blake3`, and `args.required_out_bytes` fail-closed up front.
+    let (
+        call_admission_contract,
+        effective_stmt_blake3,
+        effective_required_out_bytes,
+        effective_proof_scope,
+        effective_requires_avx2_popcnt,
+        effective_requires_avx512bw,
+    ) = match &opts.native_pcc_binding {
+        None => (
+            RefinementCallAdmissionContract::RefinementOnly,
+            args.stmt_blake3.clone(),
+            args.required_out_bytes,
+            args.proof_scope.clone(),
+            args.requires_avx2_popcnt,
+            args.requires_avx512bw,
+        ),
+        Some(binding) => {
+            if binding.fn_name() != args.fn_name {
+                return Err(RefinementError::new(
+                    E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                    format!(
+                        "native PCC contract binding fn_name `{}` mismatches register-refinement fn_name `{}`",
+                        binding.fn_name(),
+                        args.fn_name
+                    ),
+                ));
+            }
+            if let Some(arg_stmt) = &args.stmt_blake3 {
+                if arg_stmt != binding.stmt_blake3() {
+                    return Err(RefinementError::new(
+                        E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                        format!(
+                            "register-refinement --stmt-blake3 `{arg_stmt}` mismatches authenticated native PCC binding stmt_blake3 `{}`",
+                            binding.stmt_blake3()
+                        ),
+                    ));
+                }
+            }
+            if let Some(arg_out) = args.required_out_bytes {
+                if arg_out < binding.required_out_bytes() {
+                    return Err(RefinementError::new(
+                        E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                        format!(
+                            "register-refinement --required-out-bytes ({arg_out}) < authenticated native PCC binding required_out_bytes ({})",
+                            binding.required_out_bytes()
+                        ),
+                    ));
+                }
+            }
+            let eff_out = args
+                .required_out_bytes
+                .map_or(binding.required_out_bytes(), |b| {
+                    b.max(binding.required_out_bytes())
+                });
+            let eff_scope = match &args.proof_scope {
+                Some(s) => Some(s.clone()),
+                None => Some(binding.proof_scope().clone()),
+            };
+            let eff_avx2 = match (args.requires_avx2_popcnt, binding.requires_avx2_popcnt()) {
+                (Some(true), _) | (_, true) => Some(true),
+                (other, false) => other,
+            };
+            let eff_avx512 = match (args.requires_avx512bw, binding.requires_avx512bw()) {
+                (Some(true), _) | (_, true) => Some(true),
+                (other, false) => other,
+            };
+            (
+                binding.contract().clone(),
+                Some(binding.stmt_blake3().to_string()),
+                Some(eff_out),
+                eff_scope,
+                eff_avx2,
+                eff_avx512,
+            )
+        }
+    };
 
     // Load and verify existing store first so a tampered store always fails closed.
     let mut store = if args.store_path.exists() {
@@ -1597,15 +2343,8 @@ pub fn run_register_refinement_with_options(
     validate_proof_scope_against_unroll_preconditions(
         &args.fn_name,
         &preconditions,
-        args.proof_scope.as_ref(),
+        effective_proof_scope.as_ref(),
     )?;
-
-    let required_stack_bytes = DEFAULT_CALL_STACK_BYTES;
-    let call_contract_kind = if args.fn_name.starts_with("resp_index_lf") {
-        RefinementCallContractKind::DynamicRespMaxOff
-    } else {
-        RefinementCallContractKind::FixedOutBytes
-    };
 
     let proof_payload = json!({
         "prover": DEFAULT_PROVER,
@@ -1630,13 +2369,12 @@ pub fn run_register_refinement_with_options(
         "impl_o3_llvm_blake3": impl_o3_llvm_blake3,
         "assurance_tier": args.assurance_tier,
         "pcc_proof_cache_key": args.pcc_proof_cache_key,
-        "proof_scope": args.proof_scope,
-        "stmt_blake3": args.stmt_blake3,
-        "required_out_bytes": args.required_out_bytes,
-        "required_stack_bytes": required_stack_bytes,
-        "call_contract_kind": call_contract_kind,
-        "requires_avx2_popcnt": args.requires_avx2_popcnt,
-        "requires_avx512bw": args.requires_avx512bw,
+        "proof_scope": effective_proof_scope,
+        "stmt_blake3": effective_stmt_blake3,
+        "required_out_bytes": effective_required_out_bytes,
+        "call_admission_contract": call_admission_contract,
+        "requires_avx2_popcnt": effective_requires_avx2_popcnt,
+        "requires_avx512bw": effective_requires_avx512bw,
         "alive2_stdout": alive_stdout,
     });
     let proof_bytes = serde_json::to_vec(&proof_payload).unwrap_or_default();
@@ -1659,13 +2397,12 @@ pub fn run_register_refinement_with_options(
         proof_blake3,
         assurance_tier: args.assurance_tier.clone(),
         pcc_proof_cache_key: args.pcc_proof_cache_key.clone(),
-        proof_scope: args.proof_scope.clone(),
-        stmt_blake3: args.stmt_blake3.clone(),
-        required_out_bytes: args.required_out_bytes,
-        required_stack_bytes,
-        call_contract_kind,
-        requires_avx2_popcnt: args.requires_avx2_popcnt,
-        requires_avx512bw: args.requires_avx512bw,
+        proof_scope: effective_proof_scope,
+        stmt_blake3: effective_stmt_blake3,
+        required_out_bytes: effective_required_out_bytes,
+        call_admission_contract,
+        requires_avx2_popcnt: effective_requires_avx2_popcnt,
+        requires_avx512bw: effective_requires_avx512bw,
         prover_binary_path: Some(alive_measured.canonical_path.clone()),
         prover_binary_sha256: Some(alive_measured.sha256.clone()),
         prover_version_observed: Some(alive_measured.version_observed.clone()),
@@ -1678,13 +2415,14 @@ pub fn run_register_refinement_with_options(
     };
     record.record_blake3 = compute_record_blake3(&record);
 
-    // Deduplicate by (target_ref_hash, impl_fast_hash, target_cpu, target_triple)
+    // Deduplicate by (target_ref_hash, impl_fast_hash, fn_name, target_triple, target_cpu) (`R39-P1-2`)
     let mut deduplicated = false;
     if let Some(existing) = store.records.iter_mut().find(|r| {
         r.target_ref_hash == record.target_ref_hash
             && r.impl_fast_hash == record.impl_fast_hash
-            && r.target_cpu == record.target_cpu
+            && r.fn_name == record.fn_name
             && r.target_triple == record.target_triple
+            && r.target_cpu == record.target_cpu
     }) {
         *existing = record.clone();
         deduplicated = true;
@@ -1697,14 +2435,16 @@ pub fn run_register_refinement_with_options(
         (
             &a.target_ref_hash,
             &a.impl_fast_hash,
-            &a.target_cpu,
+            &a.fn_name,
             &a.target_triple,
+            &a.target_cpu,
         )
             .cmp(&(
                 &b.target_ref_hash,
                 &b.impl_fast_hash,
-                &b.target_cpu,
+                &b.fn_name,
                 &b.target_triple,
+                &b.target_cpu,
             ))
     });
     store.store_blake3 = compute_store_blake3(&store.schema, &store.records);
@@ -1716,12 +2456,17 @@ pub fn run_register_refinement_with_options(
         .as_ref()
         .map(ProofScope::format_relation_op)
         .unwrap_or_else(|| "⊑".to_string());
+    let native_pcc_call_admissible = record
+        .call_admission_contract
+        .is_native_pcc_call_admissible();
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     Ok(json!({
         "status": "ok",
         "verified": record.prover_pinned,
         "diagnostic_only": !record.prover_pinned,
         "admissible_for_pinned_resolution": record.prover_pinned,
+        "native_pcc_call_admissible": native_pcc_call_admissible,
+        "call_admission_contract": record.call_admission_contract,
         "outcome": "sound",
         "schema": REFINEMENT_STORE_SCHEMA,
         "store_path": args.store_path.display().to_string(),
@@ -1947,8 +2692,7 @@ fn check_record_pinned_provenance(
         proof_scope: _,
         stmt_blake3: _,
         required_out_bytes: _,
-        required_stack_bytes: _,
-        call_contract_kind: _,
+        call_admission_contract: _,
         requires_avx2_popcnt: _,
         requires_avx512bw: _,
         prover_binary_path,
@@ -2263,8 +3007,16 @@ fn format_resolved_record_json(
             "status": "ok",
             "verified": true,
             "pinned": explicit_pin,
-            "store_authenticated": matches!(pins, PinPolicy::ConsumerTrusted { .. }),
+            "store_authenticated": matches!(
+                pins,
+                PinPolicy::ConsumerTrusted {
+                    pinned_prover_sha256: _,
+                    pinned_opt_sha256: _,
+                }
+            ),
             "diagnostic_only": false,
+            "fn_name": rec.fn_name,
+            "call_admission_contract": rec.call_admission_contract,
             "prover_pinned": rec.prover_pinned,
             "trust_model": rec.trust_model,
             "direction": rec.direction,
@@ -2288,6 +3040,8 @@ fn format_resolved_record_json(
             "verified": false,
             "call_admitted": false,
             "diagnostic_only": true,
+            "fn_name": rec.fn_name,
+            "call_admission_contract": rec.call_admission_contract,
             "pinned": explicit_pin,
             "prover_pinned": rec.prover_pinned,
             "trust_model": rec.trust_model,
@@ -2338,6 +3092,9 @@ fn resolve_in_store_with_mode(
     mode: ResolutionMode<'_>,
 ) -> Result<(Value, RefinementRecord), RefinementError> {
     validate_supported_refinement_target_triple(&args.target_triple)?;
+    if let Some(req_fn) = &args.fn_name {
+        validate_fn_name(req_fn, E_REFINEMENT_ENTRY_MISMATCH)?;
+    }
     let ref_q = normalize_hex_hash(&args.ref_hash, "ref-hash")?;
     let pin_q = match &args.pin {
         Some(p) => Some(normalize_hex_hash(p, "pin")?),
@@ -2396,6 +3153,7 @@ fn resolve_in_store_with_mode(
                 .iter()
                 .map(|r| {
                     json!({
+                        "fn_name": r.fn_name,
                         "target_triple": r.target_triple,
                         "target_cpu": r.target_cpu,
                     })
@@ -2418,17 +3176,52 @@ fn resolve_in_store_with_mode(
             })));
         }
 
-        if target_matches.len() > 1 {
+        // Key lookup on full 5-tuple `(target_ref_hash, impl_fast_hash, fn_name, target_triple,
+        // target_cpu)` (`R39-P1-2`): enforce exact `rec.fn_name == req_fn` whenever supplied!
+        let entry_matches: Vec<&RefinementRecord> = match &args.fn_name {
+            Some(req_fn) => {
+                let matched: Vec<&RefinementRecord> = target_matches
+                    .iter()
+                    .copied()
+                    .filter(|r| r.fn_name == *req_fn)
+                    .collect();
+                if matched.is_empty() {
+                    let available_entries: Vec<&str> =
+                        target_matches.iter().map(|r| r.fn_name.as_str()).collect();
+                    return Err(RefinementError::new(
+                        E_REFINEMENT_ENTRY_MISMATCH,
+                        format!(
+                            "refinement record for {} ⊑ {} does not match requested entry fn_name `{req_fn}` (available: {:?})",
+                            short_hash_tag(pin_hex),
+                            short_hash_tag(&ref_q),
+                            available_entries
+                        ),
+                    )
+                    .with_details(json!({
+                        "requested_fn_name": req_fn,
+                        "available_fn_names": available_entries,
+                        "requested_ref_hash": ref_q,
+                        "requested_pin": pin_hex,
+                        "verified": false,
+                        "call_admitted": false,
+                    })));
+                }
+                matched
+            }
+            None => target_matches,
+        };
+
+        if entry_matches.len() > 1 {
             return Err(RefinementError::new(
                 "E_AMBIGUOUS_HASH",
                 format!(
-                    "hash prefix matched {} refinement records; supply full 64-hex hashes",
-                    target_matches.len()
+                    "hash prefix matched {} refinement records; supply full 64-hex hashes and --fn-name",
+                    entry_matches.len()
                 ),
             ));
         }
 
-        let rec = target_matches[0];
+        let rec = entry_matches[0];
         if rec.direction != REFINEMENT_DIRECTION_REFINES {
             return Err(RefinementError::new(
                 "E_REFINEMENT_DIRECTION",
@@ -2493,23 +3286,54 @@ fn resolve_in_store_with_mode(
         ));
     }
 
-    if matching_target.len() > 1 {
-        let candidates: Vec<&str> = matching_target
+    let matching_entry: Vec<&RefinementRecord> = match &args.fn_name {
+        Some(req_fn) => {
+            let matched: Vec<&RefinementRecord> = matching_target
+                .iter()
+                .copied()
+                .filter(|r| r.fn_name == *req_fn)
+                .collect();
+            if matched.is_empty() {
+                let available_entries: Vec<&str> =
+                    matching_target.iter().map(|r| r.fn_name.as_str()).collect();
+                return Err(RefinementError::new(
+                    E_REFINEMENT_ENTRY_MISMATCH,
+                    format!(
+                        "refinement record for reference {} does not match requested entry fn_name `{req_fn}` (available: {:?})",
+                        short_hash_tag(&ref_q),
+                        available_entries
+                    ),
+                )
+                .with_details(json!({
+                    "requested_fn_name": req_fn,
+                    "available_fn_names": available_entries,
+                    "requested_ref_hash": ref_q,
+                    "verified": false,
+                    "call_admitted": false,
+                })));
+            }
+            matched
+        }
+        None => matching_target,
+    };
+
+    if matching_entry.len() > 1 {
+        let candidates: Vec<&str> = matching_entry
             .iter()
             .map(|r| r.impl_fast_hash.as_str())
             .collect();
         return Err(RefinementError::new(
             "E_PIN_REQUIRED",
             format!(
-                "multiple ({}) verified refinements exist for {}; pass `--pin <H_IMPL>` for reproducible builds",
-                matching_target.len(),
+                "multiple ({}) verified refinements exist for {}; pass `--pin <H_IMPL>` (and `--fn-name <NAME>`) for reproducible builds",
+                matching_entry.len(),
                 short_hash_tag(&ref_q)
             ),
         )
         .with_details(json!({ "candidate_impl_hashes": candidates })));
     }
 
-    let rec = matching_target[0];
+    let rec = matching_entry[0];
     if rec.direction != REFINEMENT_DIRECTION_REFINES {
         return Err(RefinementError::new(
             "E_REFINEMENT_DIRECTION",
@@ -2634,6 +3458,9 @@ fn resolve_and_check_call_impl(
     args: &ResolveAndCheckCallArgs,
     policy: Option<ValidatedTrustedStorePolicy<'_>>,
 ) -> Result<Value, RefinementError> {
+    // Precondition 0: Valid required entry `fn_name` (`R39-P1-2`)
+    validate_fn_name(&args.fn_name, E_REFINEMENT_ENTRY_MISMATCH)?;
+
     // Precondition 1: Store + record BLAKE3 integrity (`E_REFINEMENT_TAMPERED`)
     let store = load_and_verify_store(&args.store_path)
         .map_err(map_store_tamper_to_refinement_tampered)?;
@@ -2662,7 +3489,8 @@ fn resolve_and_check_call_impl(
     };
 
     // Resolve the directed record directly from the already-loaded, digest-verified in-memory
-    // `store` snapshot (eliminating TOCTOU double-read from disk!), mapping any tamper error to
+    // `store` snapshot (eliminating TOCTOU double-read from disk!), requiring exact
+    // `rec.fn_name == args.fn_name` (`R39-P1-2`) and mapping any tamper error to
     // `E_REFINEMENT_TAMPERED`.
     let (_resolved_val, rec) = resolve_pinned_in_store(
         &store,
@@ -2670,6 +3498,7 @@ fn resolve_and_check_call_impl(
             store_path: args.store_path.clone(),
             ref_hash: args.target_hash.clone(),
             pin: args.pin.clone(),
+            fn_name: Some(args.fn_name.clone()),
             target_cpu: args.target_cpu.clone(),
             target_triple: args.target_triple.clone(),
             // Precondition 2: Exact u64 length scope (`E_REFINEMENT_SCOPE_EXCEEDED`)
@@ -2678,6 +3507,22 @@ fn resolve_and_check_call_impl(
         pins,
     )
     .map_err(map_store_tamper_to_refinement_tampered)?;
+
+    if rec.fn_name != args.fn_name {
+        return Err(RefinementError::new(
+            E_REFINEMENT_ENTRY_MISMATCH,
+            format!(
+                "resolved refinement record fn_name `{}` != requested fn_name `{}`",
+                rec.fn_name, args.fn_name
+            ),
+        )
+        .with_details(json!({
+            "resolved_fn_name": rec.fn_name,
+            "requested_fn_name": args.fn_name,
+            "verified": false,
+            "call_admitted": false,
+        })));
+    }
 
     if let Some(exp_stmt) = &args.expected_stmt_blake3 {
         let norm = normalize_hex_hash(exp_stmt, "expected-stmt-blake3")?;
@@ -2692,32 +3537,112 @@ fn resolve_and_check_call_impl(
         }
     }
 
-    // Precondition 2b: Call-contract mode MUST be supported by `ResolveAndCheckCallArgs` (`R38-P1-2`).
-    // Dynamic contracts such as RESP's `rcx`/`maxOff` (`maxOff <<< 3` output footprint) cannot be
-    // checked without `rcx`/`maxOff` and MUST fail closed with `E_CALL_CONTRACT_MODE_UNSUPPORTED`.
-    match rec.call_contract_kind {
-        RefinementCallContractKind::FixedOutBytes => {}
-        RefinementCallContractKind::DynamicRespMaxOff => {
+    // Precondition 2b (`R39-P1-1`): Exhaustively match `rec.call_admission_contract` (ZERO `..`
+    // wildcards). Alive2-only `RefinementOnly` records and unverified/non-dual-kernel native
+    // records MUST fail closed with `E_CALL_NOT_NATIVE_PCC_ADMISSIBLE` (`call_admitted: false`).
+    let (
+        contract_code_blake3,
+        contract_stmt_blake3,
+        contract_semantics_blake3,
+        contract_required_out_bytes,
+        contract_required_stack_bytes,
+        contract_independent_kernel_verified,
+    ) = match &rec.call_admission_contract {
+        RefinementCallAdmissionContract::RefinementOnly => {
             return Err(RefinementError::new(
-                "E_CALL_CONTRACT_MODE_UNSUPPORTED",
+                E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
                 format!(
-                    "call contract mode `dynamic_resp_max_off` for `{}` requires dynamic rcx/maxOff output-footprint validation unsupported by resolve-and-check-call",
+                    "refinement record for `{}` is RefinementOnly (Alive2 LLVM-IR refinement with no authenticated native PCC machine-code contract) and cannot be admitted for native call execution",
                     rec.fn_name
                 ),
             )
             .with_details(json!({
                 "fn_name": rec.fn_name,
-                "call_contract_kind": rec.call_contract_kind,
+                "call_admission_contract": rec.call_admission_contract,
+                "verified": false,
+                "call_admitted": false,
             })));
         }
-    }
+        RefinementCallAdmissionContract::NativePccFixedOut {
+            code_blake3,
+            stmt_blake3,
+            semantics_blake3,
+            required_out_bytes,
+            required_stack_bytes,
+            independent_kernel_verified,
+        } => {
+            if !*independent_kernel_verified {
+                return Err(RefinementError::new(
+                    E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                    format!(
+                        "native PCC call contract for `{}` has independent_kernel_verified=false (requires dual-kernel nanoda_bin 8MB + leanchecker-paranoid verification)",
+                        rec.fn_name
+                    ),
+                )
+                .with_details(json!({
+                    "fn_name": rec.fn_name,
+                    "independent_kernel_verified": false,
+                    "verified": false,
+                    "call_admitted": false,
+                })));
+            }
+            validate_native_contract_digest(code_blake3, "call_admission_contract.code_blake3")?;
+            validate_native_contract_digest(stmt_blake3, "call_admission_contract.stmt_blake3")?;
+            validate_native_contract_digest(
+                semantics_blake3,
+                "call_admission_contract.semantics_blake3",
+            )?;
+            if !is_pinned_fixed_out_mem_semantics(semantics_blake3) {
+                return Err(RefinementError::new(
+                    E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                    format!(
+                        "native PCC call contract for `{}` carries unpinned semantics_blake3 `{semantics_blake3}`",
+                        rec.fn_name
+                    ),
+                )
+                .with_details(json!({
+                    "fn_name": rec.fn_name,
+                    "semantics_blake3": semantics_blake3,
+                    "verified": false,
+                    "call_admitted": false,
+                })));
+            }
+            if rec.stmt_blake3.as_deref() != Some(stmt_blake3.as_str()) {
+                return Err(RefinementError::new(
+                    E_CALL_NOT_NATIVE_PCC_ADMISSIBLE,
+                    format!(
+                        "native PCC call contract stmt_blake3 `{stmt_blake3}` disagrees with record stmt_blake3 {:?} for `{}`",
+                        rec.stmt_blake3, rec.fn_name
+                    ),
+                )
+                .with_details(json!({
+                    "fn_name": rec.fn_name,
+                    "record_stmt_blake3": rec.stmt_blake3,
+                    "contract_stmt_blake3": stmt_blake3,
+                    "verified": false,
+                    "call_admitted": false,
+                })));
+            }
+            (
+                code_blake3.as_str(),
+                stmt_blake3.as_str(),
+                semantics_blake3.as_str(),
+                *required_out_bytes,
+                *required_stack_bytes,
+                *independent_kernel_verified,
+            )
+        }
+    };
 
-    // Precondition 3: Output footprint `out_bytes >= required_out_bytes`
-    let required_out_bytes = match (rec.required_out_bytes, args.required_out_bytes) {
-        (Some(a), Some(b)) => a.max(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => DEFAULT_REQUIRED_OUT_BYTES,
+    // Precondition 3: Output footprint `out_bytes >= required_out_bytes` (derived from the
+    // authenticated `NativePccFixedOut` contract — NEVER fabricated from an arbitrary default!)
+    let base_required_out = match rec.required_out_bytes {
+        Some(rec_out) => rec_out.max(contract_required_out_bytes),
+        None => contract_required_out_bytes,
+    };
+    let required_out_bytes = match args.required_out_bytes {
+        Some(caller_req) => base_required_out.max(caller_req),
+        None => base_required_out,
     };
     if args.out_bytes < required_out_bytes {
         return Err(RefinementError::new(
@@ -2734,19 +3659,20 @@ fn resolve_and_check_call_impl(
         })));
     }
 
-    // Precondition 3b: Caller-reserved stack headroom `args.stack_bytes >= rec.required_stack_bytes`
-    // (`R38-P1-2`). A caller may reserve MORE stack than required, NEVER less.
-    if args.stack_bytes < rec.required_stack_bytes {
+    // Precondition 3b: Caller-reserved stack headroom
+    // `args.stack_bytes >= contract_required_stack_bytes` (`R38-P1-2` + `R39-P1-1`).
+    // A caller may reserve MORE stack than required, NEVER less.
+    if args.stack_bytes < contract_required_stack_bytes {
         return Err(RefinementError::new(
             "E_CALL_PRECOND_STACK_UNDERFLOW",
             format!(
                 "caller supplied stack_bytes ({}) < callee required_stack_bytes ({}) for `{}`",
-                args.stack_bytes, rec.required_stack_bytes, rec.fn_name
+                args.stack_bytes, contract_required_stack_bytes, rec.fn_name
             ),
         )
         .with_details(json!({
             "fn_name": rec.fn_name,
-            "required_stack_bytes": rec.required_stack_bytes,
+            "required_stack_bytes": contract_required_stack_bytes,
             "supplied_stack_bytes": args.stack_bytes,
         })));
     }
@@ -2867,6 +3793,7 @@ fn resolve_and_check_call_impl(
         "status": "ok",
         "verified": true,
         "call_admitted": true,
+        "fn_name": rec.fn_name,
         "direction": rec.direction,
         "store_blake3": store.store_blake3,
         "record_blake3": rec.record_blake3,
@@ -2880,6 +3807,9 @@ fn resolve_and_check_call_impl(
         "max_admissible_len_str": rec.proof_scope.as_ref().and_then(ProofScope::max_admissible_len_str),
         "preconditions_verified": {
             "record_store_blake3_integrity": true,
+            "entry_fn_name_matched": true,
+            "native_pcc_contract_admissible": true,
+            "independent_kernel_verified": contract_independent_kernel_verified,
             "exact_u64_length_scope": true,
             "call_contract_mode_supported": true,
             "out_bytes_footprint": true,
@@ -2889,7 +3819,11 @@ fn resolve_and_check_call_impl(
             "saved_return_address_slot_disjoint": true,
         },
         "call_contract": {
-            "call_contract_kind": rec.call_contract_kind,
+            "call_admission_contract": rec.call_admission_contract,
+            "code_blake3": contract_code_blake3,
+            "stmt_blake3": contract_stmt_blake3,
+            "semantics_blake3": contract_semantics_blake3,
+            "independent_kernel_verified": contract_independent_kernel_verified,
             "rdi_str": args.rdi.to_string(),
             "in_end_str": in_end.to_string(),
             "rsi_str": args.rsi.to_string(),
@@ -2901,7 +3835,7 @@ fn resolve_and_check_call_impl(
             "stack_lo_str": stack_lo.to_string(),
             "stack_hi_str": stack_hi.to_string(),
             "stack_bytes_str": args.stack_bytes.to_string(),
-            "required_stack_bytes_str": rec.required_stack_bytes.to_string(),
+            "required_stack_bytes_str": contract_required_stack_bytes.to_string(),
         },
         "record": rec,
     }))
@@ -3327,8 +4261,7 @@ mod tests {
             proof_scope: None,
             stmt_blake3: None,
             required_out_bytes: None,
-            required_stack_bytes: 0,
-            call_contract_kind: RefinementCallContractKind::FixedOutBytes,
+            call_admission_contract: RefinementCallAdmissionContract::RefinementOnly,
             requires_avx2_popcnt: None,
             requires_avx512bw: None,
             prover_binary_path: Some(DEFAULT_ALIVE2_BIN.to_string()),
@@ -3378,8 +4311,7 @@ mod tests {
             proof_scope: Some(ProofScope::LoopFree),
             stmt_blake3: None,
             required_out_bytes: None,
-            required_stack_bytes: 0,
-            call_contract_kind: RefinementCallContractKind::FixedOutBytes,
+            call_admission_contract: RefinementCallAdmissionContract::RefinementOnly,
             requires_avx2_popcnt: None,
             requires_avx512bw: None,
             prover_binary_path: None,
@@ -3405,6 +4337,235 @@ mod tests {
         rec.proof_scope = Some(scope);
         rec.record_blake3 = compute_record_blake3(&rec);
         rec
+    }
+
+    fn sample_native_pcc_record(
+        ref_h: &str,
+        fast_h: &str,
+        fn_name: &str,
+        scope: ProofScope,
+        required_out_bytes: u64,
+        required_stack_bytes: u64,
+    ) -> RefinementRecord {
+        let mut rec = sample_scoped_record(ref_h, fast_h, scope);
+        rec.fn_name = fn_name.to_string();
+        let stmt_b3 = blake3_domain("noble-test-native-stmt/v1", format!("{fn_name}:{ref_h}:{fast_h}").as_bytes());
+        let code_b3 = blake3_domain("noble-test-native-code/v1", format!("{fn_name}:{required_stack_bytes}").as_bytes());
+        let sem_b3 = ANCHORED_SOURCE_CLOSURE.unwrap().to_string();
+        rec.stmt_blake3 = Some(stmt_b3.clone());
+        rec.required_out_bytes = Some(required_out_bytes);
+        rec.call_admission_contract = RefinementCallAdmissionContract::NativePccFixedOut {
+            code_blake3: code_b3,
+            stmt_blake3: stmt_b3,
+            semantics_blake3: sem_b3,
+            required_out_bytes,
+            required_stack_bytes,
+            independent_kernel_verified: true,
+        };
+        rec.record_blake3 = compute_record_blake3(&rec);
+        rec
+    }
+
+    #[cfg(unix)]
+    fn write_fake_unpinned_tools(dir: &Path, marker_path: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fake_opt = dir.join("opt");
+        let fake_opt_body = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               echo \"fake-opt 99.1-unpinned-test\"\n\
+               exit 0\n\
+             fi\n\
+             echo executed >> \"{}\"\n\
+             in_file=\"\"\n\
+             out_file=\"\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"-o\" ]; then\n\
+                 out_file=\"$2\"\n\
+                 shift 2\n\
+               elif [ \"$1\" = \"-S\" ]; then\n\
+                 in_file=\"$2\"\n\
+                 shift 2\n\
+               else\n\
+                 shift\n\
+               fi\n\
+             done\n\
+             while IFS= read -r line || [ -n \"$line\" ]; do\n\
+               printf '%s\\n' \"$line\"\n\
+             done < \"$in_file\" > \"$out_file\"\n",
+            marker_path.display()
+        );
+        std::fs::write(&fake_opt, &fake_opt_body).unwrap();
+        std::fs::set_permissions(&fake_opt, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fake_alive = dir.join("alive-tv");
+        let fake_alive_body = format!(
+            "#!/bin/sh\n\
+             echo executed >> \"{}\"\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               echo \"fake-alive2 9.9.9-unpinned-test\"\n\
+               exit 0\n\
+             fi\n\
+             echo \"Transformation seems to be correct!\"\n\
+             echo \"  1 correct transformations\"\n\
+             echo \"  0 incorrect transformations\"\n\
+             echo \"  0 failed-to-prove transformations\"\n\
+             echo \"  0 Alive2 errors\"\n",
+            marker_path.display()
+        );
+        std::fs::write(&fake_alive, &fake_alive_body).unwrap();
+        std::fs::set_permissions(&fake_alive, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        (fake_opt, fake_alive)
+    }
+
+    fn build_verified_mem_receipt_for_test(
+        ssa_src: &str,
+        fn_name: &str,
+        code_bytes: &[u8],
+        proof_mode: ProofMode,
+        dual_kernel: bool,
+    ) -> VerifyMemPccReceipt {
+        use noble_ssa::pcc_ssa::bytes_to_hex;
+
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let ssa_fn = parse_pcc_mem_ssa_function(ssa_src, fn_name).unwrap();
+        let (stmt_blake3, semantics_blake3, proof_scope) = match proof_mode {
+            ProofMode::Unbounded => {
+                let (_, stmt_b3) =
+                    render_unbounded_mem_btv_lean_module_with_nonce(code_bytes, &ssa_fn, nonce)
+                        .unwrap();
+                (
+                    stmt_b3,
+                    ANCHORED_SOURCE_CLOSURE.unwrap().to_string(),
+                    ProofScope::default_unbounded(),
+                )
+            }
+            ProofMode::Avx2Unbounded => {
+                let (_, stmt_b3) =
+                    render_avx2_unbounded_mem_btv_lean_module_with_nonce(code_bytes, &ssa_fn, nonce)
+                        .unwrap();
+                (
+                    stmt_b3,
+                    ANCHORED_AVX2_SOURCE_CLOSURE.unwrap().to_string(),
+                    ProofScope::default_unbounded(),
+                )
+            }
+            ProofMode::Avx512Unbounded => {
+                let (_, stmt_b3) = render_avx512_unbounded_mem_btv_lean_module_with_nonce(
+                    code_bytes, &ssa_fn, nonce,
+                )
+                .unwrap();
+                (
+                    stmt_b3,
+                    ANCHORED_AVX512_SOURCE_CLOSURE.unwrap().to_string(),
+                    ProofScope::default_unbounded(),
+                )
+            }
+            ProofMode::RespIndexAvx512 => (
+                blake3_domain("noble-test-resp-stmt/v1", code_bytes),
+                crate::pcc_report::PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3.to_string(),
+                ProofScope::default_unbounded(),
+            ),
+            ProofMode::Bounded => (
+                blake3_domain("noble-test-bounded-stmt/v1", code_bytes),
+                crate::pcc_mem::PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3.to_string(),
+                ProofScope::Bounded {
+                    lengths: vec![0, 1, 2, 4],
+                },
+            ),
+        };
+        let text_hex = bytes_to_hex(code_bytes);
+        let text_blake3 = hash_pcc_text_bytes(code_bytes);
+        let ssa_blake3 = hash_pcc_ssa_source(ssa_src);
+        let ind = if dual_kernel {
+            Some(IndependentKernelRecheckReport {
+                nanoda_passed: true,
+                nanoda_ms: 12,
+                nanoda_declarations_checked: 64,
+                nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: 34,
+                leanexport_ms: 8,
+                exported_bytes: 1024,
+                export_blake3: blake3_domain("noble-test-mem-export/v1", code_bytes),
+                export_format_version: "3.1.2".to_string(),
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+            })
+        } else {
+            None
+        };
+        VerifyMemPccReceipt {
+            status: "verified".to_string(),
+            verified: true,
+            schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+            proof_mode,
+            proof_scope: proof_scope.clone(),
+            max_admissible_len_str: proof_scope.max_admissible_len_str(),
+            error_code: None,
+            error: None,
+            fn_name: fn_name.to_string(),
+            elf_path: "test_kernel.so".to_string(),
+            text_section: ".text".to_string(),
+            text_file_offset: 0x1000,
+            text_size_bytes: code_bytes.len(),
+            text_bytes_hex: text_hex.clone(),
+            verified_text_bytes_hex: text_hex,
+            text_blake3,
+            ssa_blake3,
+            semantics_blake3,
+            proof_cache_key: blake3_domain("noble-test-cache-key/v1", code_bytes),
+            assurance_tier: "Tier A".to_string(),
+            bounded_lengths: vec![],
+            max_unroll: 0,
+            fuel: 0,
+            symbolic_step_bound: proof_mode.proved_symbolic_step_bound().map(str::to_string),
+            writable_buf_params: ssa_fn.writable_buf_param_names(),
+            frame_condition_proved: true,
+            requires_avx2_popcnt: proof_mode.requires_avx2_popcnt(),
+            requires_avx512bw: proof_mode.requires_avx512bw(),
+            lean_version: "Lean 4.35.0".to_string(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            libleanshared_sha256: String::new(),
+            libinit_shared_sha256: String::new(),
+            nix_store_anchored: true,
+            source_closure_anchored: true,
+            olean_manifest_pinned: true,
+            olean_module_blake3: BTreeMap::new(),
+            lean_ms: 42,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            standard_axioms_count: 2,
+            consumer_native_axioms_count: 0,
+            library_native_axioms_count: 0,
+            total_axioms_count: 2,
+            audit_nonce: nonce.to_string(),
+            stmt_blake3,
+            olean_cache_mode: "pinned".to_string(),
+            independent_kernel_recheck: ind,
+            tcb_disclosure: crate::pcc_elf::build_mem_tcb_disclosure(
+                "Lean 4.35.0",
+                PINNED_LEAN_435_BINARY_SHA256,
+                "",
+                "",
+                true,
+                true,
+                true,
+                false,
+                proof_mode.is_unbounded(),
+                proof_mode == ProofMode::Avx2Unbounded,
+                proof_mode.requires_avx512bw(),
+                dual_kernel,
+            ),
+            trust_model: if dual_kernel {
+                PCC_TRUST_MODEL_DUAL_KERNEL.to_string()
+            } else {
+                PCC_TRUST_MODEL_LEAN_ONLY.to_string()
+            },
+        }
     }
 
     fn write_sample_store(dir: &Path, recs: Vec<RefinementRecord>) -> PathBuf {
@@ -3435,6 +4596,7 @@ mod tests {
                 store_path: store_path.clone(),
                 ref_hash: format!("#{h_ref}"),
                 pin: Some(format!("#{h_fast}")),
+                fn_name: None,
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 call_len: None,
@@ -3453,6 +4615,7 @@ mod tests {
                 store_path: store_path.clone(),
                 ref_hash: h_fast.clone(),
                 pin: Some(h_ref.clone()),
+                fn_name: None,
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 call_len: None,
@@ -3468,6 +4631,7 @@ mod tests {
                 store_path: store_path.clone(),
                 ref_hash: h_ref.clone(),
                 pin: Some(h_fast.clone()),
+                fn_name: None,
                 target_cpu: "skylake".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 call_len: None,
@@ -3488,6 +4652,7 @@ mod tests {
                 store_path: tampered_path,
                 ref_hash: h_ref,
                 pin: Some(h_fast),
+                fn_name: None,
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 call_len: None,
@@ -3528,6 +4693,7 @@ mod tests {
                     store_path: store_path.clone(),
                     ref_hash: h_ref_b.clone(),
                     pin: Some(h_fast_b.clone()),
+                    fn_name: None,
                     target_cpu: "native".to_string(),
                     target_triple: X86_64_TRIPLE.to_string(),
                     call_len: Some(ok_len),
@@ -3544,6 +4710,7 @@ mod tests {
                     store_path: store_path.clone(),
                     ref_hash: h_ref_b.clone(),
                     pin: Some(h_fast_b.clone()),
+                    fn_name: None,
                     target_cpu: "native".to_string(),
                     target_triple: X86_64_TRIPLE.to_string(),
                     call_len: Some(bad_len),
@@ -3561,6 +4728,7 @@ mod tests {
                     store_path: store_path.clone(),
                     ref_hash: h_ref_u.clone(),
                     pin: Some(h_fast_u.clone()),
+                    fn_name: None,
                     target_cpu: "native".to_string(),
                     target_triple: X86_64_TRIPLE.to_string(),
                     call_len: Some(ok_len),
@@ -3576,6 +4744,7 @@ mod tests {
                 store_path: store_path.clone(),
                 ref_hash: h_ref_u.clone(),
                 pin: Some(h_fast_u.clone()),
+                fn_name: None,
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 call_len: Some(DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN + 1),
@@ -3726,29 +4895,33 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
         });
         assert!(serde_json::from_value::<ProofScope>(bad_scope_json).is_err());
 
-        // 2. Build store with Bounded + Unbounded records (with stmt_blake3 & required_out_bytes)
+        // 2. Build store with Bounded + Unbounded native PCC records (with stmt_blake3 & required_out_bytes)
         let tmp = TempDirGuard::new("noble_call_contract_unit").unwrap();
         let h_ref_u = "5".repeat(64);
         let h_fast_u = "6".repeat(64);
         let h_ref_b = "7".repeat(64);
         let h_fast_b = "8".repeat(64);
-        let stmt_h = "9".repeat(64);
 
-        let mut rec_u = sample_scoped_record(&h_ref_u, &h_fast_u, ProofScope::default_unbounded());
-        rec_u.stmt_blake3 = Some(stmt_h.clone());
-        rec_u.required_out_bytes = Some(16);
-        rec_u.record_blake3 = compute_record_blake3(&rec_u);
+        let rec_u = sample_native_pcc_record(
+            &h_ref_u,
+            &h_fast_u,
+            "rwkv_poly",
+            ProofScope::default_unbounded(),
+            16,
+            0,
+        );
+        let stmt_h = rec_u.stmt_blake3.clone().unwrap();
 
-        let mut rec_b = sample_scoped_record(
+        let rec_b = sample_native_pcc_record(
             &h_ref_b,
             &h_fast_b,
+            "rwkv_poly",
             ProofScope::Bounded {
                 lengths: vec![0, 1, 2, 4],
             },
+            8,
+            0,
         );
-        rec_b.stmt_blake3 = Some(stmt_h.clone());
-        rec_b.required_out_bytes = Some(8);
-        rec_b.record_blake3 = compute_record_blake3(&rec_b);
 
         let store_path = write_sample_store(&tmp.path, vec![rec_u, rec_b]);
         let policy = sample_policy_for_store(&store_path);
@@ -3759,6 +4932,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
                 store_path: store_path.clone(),
                 target_hash: h_ref_u.clone(),
                 pin: Some(h_fast_u.clone()),
+                fn_name: "rwkv_poly".to_string(),
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 rdi: 0x1000_0000,
@@ -3784,6 +4958,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
                 store_path: store_path.clone(),
                 target_hash: h_ref_u.clone(),
                 pin: Some(h_fast_u.clone()),
+                fn_name: "rwkv_poly".to_string(),
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 rdi: 0x1000_0000,
@@ -3807,6 +4982,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
                 store_path: store_path.clone(),
                 target_hash: h_ref_u.clone(),
                 pin: Some(h_fast_u.clone()),
+                fn_name: "rwkv_poly".to_string(),
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 rdi: 0x1000_0000,
@@ -3830,6 +5006,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
                 store_path: store_path.clone(),
                 target_hash: h_ref_u.clone(),
                 pin: Some(h_fast_u.clone()),
+                fn_name: "rwkv_poly".to_string(),
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 rdi: u64::MAX - 10,
@@ -3853,6 +5030,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
                 store_path: store_path.clone(),
                 target_hash: h_ref_u.clone(),
                 pin: Some(h_fast_u.clone()),
+                fn_name: "rwkv_poly".to_string(),
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 rdi: 0x1000_0000,
@@ -3876,6 +5054,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
                 store_path: store_path.clone(),
                 target_hash: h_ref_u.clone(),
                 pin: Some(h_fast_u.clone()),
+                fn_name: "rwkv_poly".to_string(),
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 rdi: 0x1000_0000,
@@ -3909,6 +5088,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
                 store_path: forged_store,
                 target_hash: h_ref_b,
                 pin: Some(h_fast_b),
+                fn_name: "rwkv_poly".to_string(),
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 rdi: 0x1000_0000,
@@ -3947,6 +5127,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
                 store_path: widened_store.clone(),
                 ref_hash: h_ref.clone(),
                 pin: Some(h_fast.clone()),
+                fn_name: None,
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 call_len: Some(4), // Even for n <= 16, widened ProofScope::Unbounded MUST fail closed!
@@ -3961,6 +5142,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
                 store_path: widened_store,
                 ref_hash: h_ref.clone(),
                 pin: Some(h_fast.clone()),
+                fn_name: None,
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 call_len: None,
@@ -3984,6 +5166,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
                 store_path: excess_store,
                 ref_hash: h_ref.clone(),
                 pin: Some(h_fast.clone()),
+                fn_name: None,
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 call_len: Some(4),
@@ -4014,6 +5197,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
                 store_path: ok_store_path.clone(),
                 ref_hash: h_ref.clone(),
                 pin: Some(h_fast.clone()),
+                fn_name: None,
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 call_len: Some(16),
@@ -4030,6 +5214,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
                 store_path: ok_store_path,
                 ref_hash: h_ref,
                 pin: Some(h_fast),
+                fn_name: None,
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 call_len: Some(17),
@@ -4171,6 +5356,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
                 allow_unpinned_prover: false,
                 opt_bin_override: Some(fake_opt.clone()),
                 alive_bin_override: Some(fake_alive.clone()),
+                native_pcc_binding: None,
             },
         )
         .unwrap_err();
@@ -4192,6 +5378,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
                     allow_unpinned_prover: false,
                     opt_bin_override: None,
                     alive_bin_override: Some(fake_alive.clone()),
+                    native_pcc_binding: None,
                 },
             )
             .unwrap_err();
@@ -4208,6 +5395,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
                 allow_unpinned_prover: true,
                 opt_bin_override: Some(fake_opt.clone()),
                 alive_bin_override: Some(fake_alive.clone()),
+                native_pcc_binding: None,
             },
         )
         .expect("explicit diagnostic opt-in must succeed on fake prover");
@@ -4258,6 +5446,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             store_path: store_path.clone(),
             ref_hash: rec.target_ref_hash.clone(),
             pin: Some(rec.impl_fast_hash.clone()),
+            fn_name: None,
             target_cpu: "native".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
             call_len: None,
@@ -4271,6 +5460,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             store_path: store_path.clone(),
             ref_hash: rec.target_ref_hash.clone(),
             pin: None,
+            fn_name: None,
             target_cpu: "native".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
             call_len: None,
@@ -4285,6 +5475,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             store_path: store_path.clone(),
             target_hash: rec.target_ref_hash.clone(),
             pin: Some(rec.impl_fast_hash.clone()),
+            fn_name: rec.fn_name.clone(),
             target_cpu: "native".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
             rdi: 0x1000_0000,
@@ -4308,6 +5499,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             store_path: store_path.clone(),
             ref_hash: rec.target_ref_hash.clone(),
             pin: Some(rec.impl_fast_hash.clone()),
+            fn_name: None,
             target_cpu: "native".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
             call_len: None,
@@ -4350,6 +5542,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             store_path: legacy_store.clone(),
             ref_hash: h_ref.clone(),
             pin: Some(h_fast.clone()),
+            fn_name: None,
             target_cpu: "native".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
             call_len: Some(4),
@@ -4363,6 +5556,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             store_path: legacy_store.clone(),
             target_hash: h_ref.clone(),
             pin: Some(h_fast.clone()),
+            fn_name: "rwkv_poly".to_string(),
             target_cpu: "native".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
             rdi: 0x1000_0000,
@@ -4385,6 +5579,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             store_path: legacy_store,
             ref_hash: h_ref.clone(),
             pin: Some(h_fast.clone()),
+            fn_name: None,
             target_cpu: "native".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
             call_len: Some(4),
@@ -4406,6 +5601,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             store_path: wrong_pin_store.clone(),
             ref_hash: h_ref.clone(),
             pin: Some(h_fast.clone()),
+            fn_name: None,
             target_cpu: "native".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
             call_len: None,
@@ -4417,6 +5613,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             store_path: wrong_pin_store,
             target_hash: h_ref,
             pin: Some(h_fast),
+            fn_name: "rwkv_poly".to_string(),
             target_cpu: "native".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
             rdi: 0x1000_0000,
@@ -4473,6 +5670,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
                     allow_unpinned_prover: true,
                     opt_bin_override: None,
                     alive_bin_override: None,
+                    native_pcc_binding: None,
                 },
             )
             .unwrap_err();
@@ -4502,6 +5700,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
                 store_path: bad_store.clone(),
                 ref_hash: h_ref.clone(),
                 pin: Some(h_fast.clone()),
+                fn_name: None,
                 target_cpu: "native".to_string(),
                 target_triple: bad_triple.to_string(),
                 call_len: None,
@@ -4514,6 +5713,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
                     store_path: bad_store,
                     ref_hash: h_ref.clone(),
                     pin: Some(h_fast.clone()),
+                    fn_name: None,
                     target_cpu: "native".to_string(),
                     target_triple: bad_triple.to_string(),
                     call_len: None,
@@ -4539,9 +5739,14 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
         let tmp = TempDirGuard::new("noble_r19_p0_2_pin").unwrap();
         let h_ref = "aa".repeat(32);
         let h_fast = "bb".repeat(32);
-        let mut rec = sample_scoped_record(&h_ref, &h_fast, ProofScope::default_unbounded());
-        rec.required_out_bytes = Some(16);
-        rec.record_blake3 = compute_record_blake3(&rec);
+        let rec = sample_native_pcc_record(
+            &h_ref,
+            &h_fast,
+            "rwkv_poly",
+            ProofScope::default_unbounded(),
+            16,
+            0,
+        );
         let store_path = write_sample_store(&tmp.path, vec![rec]);
         let valid_policy = sample_policy_for_store(&store_path);
 
@@ -4552,6 +5757,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
                 store_path: store_path.clone(),
                 ref_hash: h_ref.clone(),
                 pin: pin_opt,
+                fn_name: None,
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 call_len: Some(64),
@@ -4569,6 +5775,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             store_path: store_path.clone(),
             target_hash: h_ref.clone(),
             pin: Some(h_fast.clone()),
+            fn_name: "rwkv_poly".to_string(),
             target_cpu: "native".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
             rdi: 0x1000_0000,
@@ -4593,6 +5800,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             store_path: store_path.clone(),
             ref_hash: h_ref.clone(),
             pin: Some(h_fast.clone()),
+            fn_name: Some("rwkv_poly".to_string()),
             target_cpu: "native".to_string(),
             target_triple: X86_64_TRIPLE.to_string(),
             call_len: Some(64),
@@ -4780,9 +5988,14 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
         let tmp = TempDirGuard::new("noble_r37_p1_1_ret_slot").unwrap();
         let h_ref = "a".repeat(64);
         let h_fast = "b".repeat(64);
-        let mut rec = sample_scoped_record(&h_ref, &h_fast, ProofScope::default_unbounded());
-        rec.required_out_bytes = Some(16);
-        rec.record_blake3 = compute_record_blake3(&rec);
+        let rec = sample_native_pcc_record(
+            &h_ref,
+            &h_fast,
+            "rwkv_poly",
+            ProofScope::default_unbounded(),
+            16,
+            0,
+        );
         let store_path = write_sample_store(&tmp.path, vec![rec]);
         let policy = sample_policy_for_store(&store_path);
 
@@ -4791,6 +6004,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
                 store_path: store_path.clone(),
                 target_hash: h_ref.clone(),
                 pin: Some(h_fast.clone()),
+                fn_name: "rwkv_poly".to_string(),
                 target_cpu: "native".to_string(),
                 target_triple: X86_64_TRIPLE.to_string(),
                 rdi,
@@ -4865,57 +6079,68 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
     }
 
     #[test]
-    fn r38_p1_2_required_stack_bytes_and_call_contract_kind_enforced_and_tamper_checked() {
+    fn r38_p1_2_required_stack_bytes_and_call_admission_contract_enforced_and_tamper_checked() {
         let tmp = TempDirGuard::new("noble_r38_p1_2_stack_and_contract").unwrap();
         let h_ref_fixed = "a".repeat(64);
         let h_fast_fixed = "b".repeat(64);
-        let h_ref_resp = "c".repeat(64);
-        let h_fast_resp = "d".repeat(64);
+        let h_ref_only = "c".repeat(64);
+        let h_fast_only = "d".repeat(64);
 
-        let mut rec_fixed =
-            sample_scoped_record(&h_ref_fixed, &h_fast_fixed, ProofScope::default_unbounded());
-        rec_fixed.required_out_bytes = Some(16);
-        rec_fixed.required_stack_bytes = 64;
-        rec_fixed.call_contract_kind = RefinementCallContractKind::FixedOutBytes;
-        rec_fixed.record_blake3 = compute_record_blake3(&rec_fixed);
+        let rec_fixed = sample_native_pcc_record(
+            &h_ref_fixed,
+            &h_fast_fixed,
+            "rwkv_poly",
+            ProofScope::default_unbounded(),
+            16,
+            64,
+        );
 
-        let mut rec_resp =
-            sample_scoped_record(&h_ref_resp, &h_fast_resp, ProofScope::default_unbounded());
-        rec_resp.fn_name = "resp_index_lf_avx512".to_string();
-        rec_resp.required_out_bytes = Some(8);
-        rec_resp.required_stack_bytes = 64;
-        rec_resp.call_contract_kind = RefinementCallContractKind::DynamicRespMaxOff;
-        rec_resp.record_blake3 = compute_record_blake3(&rec_resp);
+        let mut rec_ref_only =
+            sample_scoped_record(&h_ref_only, &h_fast_only, ProofScope::default_unbounded());
+        rec_ref_only.fn_name = "resp_index_lf_avx512".to_string();
+        rec_ref_only.call_admission_contract = RefinementCallAdmissionContract::RefinementOnly;
+        rec_ref_only.record_blake3 = compute_record_blake3(&rec_ref_only);
 
-        let store_path = write_sample_store(&tmp.path, vec![rec_fixed.clone(), rec_resp.clone()]);
+        let store_path =
+            write_sample_store(&tmp.path, vec![rec_fixed.clone(), rec_ref_only.clone()]);
         let policy = sample_policy_for_store(&store_path);
 
-        let make_call = |target: &str, pin: &str, rdi: u64, rsi: u64, rsp: u64, stack_bytes: u64| {
-            ResolveAndCheckCallArgs {
-                store_path: store_path.clone(),
-                target_hash: target.to_string(),
-                pin: Some(pin.to_string()),
-                target_cpu: "native".to_string(),
-                target_triple: X86_64_TRIPLE.to_string(),
-                rdi,
-                rsi,
-                rdx_len: 64,
-                out_bytes: 16,
-                required_out_bytes: None,
-                rsp,
-                stack_bytes,
-                expected_stmt_blake3: None,
-                expected_store_blake3: None,
-            }
-        };
+        let make_call =
+            |target: &str, pin: &str, fn_name: &str, rdi: u64, rsi: u64, rsp: u64, stack_bytes: u64| {
+                ResolveAndCheckCallArgs {
+                    store_path: store_path.clone(),
+                    target_hash: target.to_string(),
+                    pin: Some(pin.to_string()),
+                    fn_name: fn_name.to_string(),
+                    target_cpu: "native".to_string(),
+                    target_triple: X86_64_TRIPLE.to_string(),
+                    rdi,
+                    rsi,
+                    rdx_len: 64,
+                    out_bytes: 16,
+                    required_out_bytes: None,
+                    rsp,
+                    stack_bytes,
+                    expected_stmt_blake3: None,
+                    expected_store_blake3: None,
+                }
+            };
 
         let rsp = 0x8000_0000u64;
 
-        // 1. args.stack_bytes < rec.required_stack_bytes (0 < 64 and 63 < 64) MUST fail closed
+        // 1. args.stack_bytes < contract.required_stack_bytes (0 < 64 and 63 < 64) MUST fail closed
         //    with `E_CALL_PRECOND_STACK_UNDERFLOW` and exact details.
         for supplied in [0u64, 1, 63] {
             let err = resolve_and_check_call_with_policy(
-                &make_call(&h_ref_fixed, &h_fast_fixed, 0x1000_0000, 0x2000_0000, rsp, supplied),
+                &make_call(
+                    &h_ref_fixed,
+                    &h_fast_fixed,
+                    "rwkv_poly",
+                    0x1000_0000,
+                    0x2000_0000,
+                    rsp,
+                    supplied,
+                ),
                 &policy,
             )
             .expect_err("caller stack_bytes < required_stack_bytes MUST fail closed");
@@ -4925,11 +6150,19 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             assert_eq!(details["supplied_stack_bytes"], supplied);
         }
 
-        // 2. args.stack_bytes == rec.required_stack_bytes (64) AND > (128, 4096) MUST succeed,
+        // 2. args.stack_bytes == required_stack_bytes (64) AND > (128, 4096) MUST succeed,
         //    and `[rsp - stack_bytes, rsp + 8)` is protected against both `[rdi, in_end)` and `[rsi, out_end)`.
         for supplied in [64u64, 128, 4096] {
             let ok = resolve_and_check_call_with_policy(
-                &make_call(&h_ref_fixed, &h_fast_fixed, 0x1000_0000, 0x2000_0000, rsp, supplied),
+                &make_call(
+                    &h_ref_fixed,
+                    &h_fast_fixed,
+                    "rwkv_poly",
+                    0x1000_0000,
+                    0x2000_0000,
+                    rsp,
+                    supplied,
+                ),
                 &policy,
             )
             .expect("stack_bytes >= required_stack_bytes with disjoint buffers must pass");
@@ -4942,43 +6175,78 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
 
         // Overlap with the required stack region `[rsp - 64, rsp + 8)` MUST fail closed.
         let err_ov_in = resolve_and_check_call_with_policy(
-            &make_call(&h_ref_fixed, &h_fast_fixed, rsp - 64, 0x2000_0000, rsp, 64),
+            &make_call(
+                &h_ref_fixed,
+                &h_fast_fixed,
+                "rwkv_poly",
+                rsp - 64,
+                0x2000_0000,
+                rsp,
+                64,
+            ),
             &policy,
         )
         .expect_err("input overlapping required stack region MUST fail closed");
         assert_eq!(err_ov_in.code, "E_CALL_PRECOND_STACK_OVERLAP");
 
         let err_ov_out = resolve_and_check_call_with_policy(
-            &make_call(&h_ref_fixed, &h_fast_fixed, 0x1000_0000, rsp - 16, rsp, 64),
+            &make_call(
+                &h_ref_fixed,
+                &h_fast_fixed,
+                "rwkv_poly",
+                0x1000_0000,
+                rsp - 16,
+                rsp,
+                64,
+            ),
             &policy,
         )
         .expect_err("output overlapping required stack region MUST fail closed");
         assert_eq!(err_ov_out.code, "E_CALL_PRECOND_STACK_OVERLAP");
 
-        // 3. DynamicRespMaxOff (RESP) record MUST fail closed on `resolve_and_check_call` with
-        //    `E_CALL_CONTRACT_MODE_UNSUPPORTED` (even with generous stack_bytes and disjoint buffers).
+        // 3. RefinementOnly record MUST fail closed on `resolve_and_check_call` with
+        //    `E_CALL_NOT_NATIVE_PCC_ADMISSIBLE` (even with generous stack_bytes and disjoint buffers).
         let err_mode = resolve_and_check_call_with_policy(
-            &make_call(&h_ref_resp, &h_fast_resp, 0x1000_0000, 0x2000_0000, rsp, 4096),
+            &make_call(
+                &h_ref_only,
+                &h_fast_only,
+                "resp_index_lf_avx512",
+                0x1000_0000,
+                0x2000_0000,
+                rsp,
+                4096,
+            ),
             &policy,
         )
-        .expect_err("DynamicRespMaxOff record MUST fail closed with E_CALL_CONTRACT_MODE_UNSUPPORTED");
-        assert_eq!(err_mode.code, "E_CALL_CONTRACT_MODE_UNSUPPORTED");
+        .expect_err("RefinementOnly record MUST fail closed with E_CALL_NOT_NATIVE_PCC_ADMISSIBLE");
+        assert_eq!(err_mode.code, E_CALL_NOT_NATIVE_PCC_ADMISSIBLE);
+        assert_eq!(err_mode.to_json()["call_admitted"], false);
 
-        // 4. Tampering `required_stack_bytes` OR `call_contract_kind` breaks `record_blake3` integrity!
+        // 4. Tampering ANY field of `call_admission_contract` breaks `record_blake3` integrity!
         let mut tampered_stack = rec_fixed.clone();
-        tampered_stack.required_stack_bytes = 0;
+        if let RefinementCallAdmissionContract::NativePccFixedOut {
+            required_stack_bytes,
+            code_blake3: _,
+            stmt_blake3: _,
+            semantics_blake3: _,
+            required_out_bytes: _,
+            independent_kernel_verified: _,
+        } = &mut tampered_stack.call_admission_contract
+        {
+            *required_stack_bytes = 0;
+        }
         assert_ne!(
             compute_record_blake3(&tampered_stack),
             rec_fixed.record_blake3,
-            "mutating required_stack_bytes MUST change record_blake3"
+            "mutating required_stack_bytes inside call_admission_contract MUST change record_blake3"
         );
 
-        let mut tampered_kind = rec_resp.clone();
-        tampered_kind.call_contract_kind = RefinementCallContractKind::FixedOutBytes;
+        let mut tampered_kind = rec_ref_only.clone();
+        tampered_kind.call_admission_contract = rec_fixed.call_admission_contract.clone();
         assert_ne!(
             compute_record_blake3(&tampered_kind),
-            rec_resp.record_blake3,
-            "mutating call_contract_kind MUST change record_blake3"
+            rec_ref_only.record_blake3,
+            "mutating call_admission_contract variant MUST change record_blake3"
         );
 
         let raw_json = std::fs::read_to_string(&store_path).unwrap();
@@ -4993,36 +6261,728 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             "E_STORE_TAMPERED"
         );
 
-        let tamper_kind_path = tmp.path.join("tampered_kind.json");
-        std::fs::write(
-            &tamper_kind_path,
-            raw_json.replacen("\"dynamic_resp_max_off\"", "\"fixed_out_bytes\"", 1),
+        // 5. Omitting required `call_admission_contract` in JSON MUST fail deserialization (no #[serde(default)]).
+        let mut missing_contract_val = serde_json::to_value(&rec_fixed).unwrap();
+        missing_contract_val
+            .as_object_mut()
+            .unwrap()
+            .remove("call_admission_contract");
+        assert!(
+            serde_json::from_value::<RefinementRecord>(missing_contract_val).is_err(),
+            "RefinementRecord missing call_admission_contract MUST fail deserialization"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r40_p1_1_alive2_only_registration_produces_refinement_only_and_rejects_native_call_admission() {
+        let tmp = TempDirGuard::new("noble_r40_p1_1_ref_only").unwrap();
+        let store_path = tmp.path.join("refinements.json");
+        let marker_path = tmp.path.join("marker");
+        let (fake_opt, fake_alive) = write_fake_unpinned_tools(&tmp.path, &marker_path);
+
+        // Register TWO functions with totally different names (including `resp_index_lf_avx512`
+        // AND an ordinary scalar name `rwkv7_offset_poly`) via Alive2-only registration:
+        // NEITHER may fabricate `4096` stack bytes or guess `FixedOutBytes` / `DynamicRespMaxOff`
+        // from `fn_name` — BOTH MUST produce `RefinementCallAdmissionContract::RefinementOnly`!
+        for fn_name in ["rwkv7_offset_poly", "resp_index_lf_avx512"] {
+            let ref_nssa = tmp.path.join(format!("{fn_name}_ref.nssa"));
+            let impl_nssa = tmp.path.join(format!("{fn_name}_impl.nssa"));
+            let src = format!(
+                "fn {fn_name}(%a: i64, %b: i64) -> i64 {{\n  %s = i64.add %a, %b\n  ret %s\n}}\n"
+            );
+            std::fs::write(&ref_nssa, &src).unwrap();
+            std::fs::write(&impl_nssa, &src).unwrap();
+
+            let res = run_register_refinement_with_options(
+                &RegisterRefinementArgs {
+                    store_path: store_path.clone(),
+                    ref_path: ref_nssa,
+                    impl_path: impl_nssa,
+                    fn_name: fn_name.to_string(),
+                    target_cpu: "native".to_string(),
+                    target_triple: X86_64_TRIPLE.to_string(),
+                    unroll: None,
+                    assurance_tier: None,
+                    pcc_proof_cache_key: None,
+                    proof_scope: Some(ProofScope::LoopFree),
+                    stmt_blake3: None,
+                    required_out_bytes: Some(8),
+                    requires_avx2_popcnt: None,
+                    requires_avx512bw: None,
+                },
+                &RegisterRefinementOptions {
+                    allow_unpinned_prover: true,
+                    opt_bin_override: Some(fake_opt.clone()),
+                    alive_bin_override: Some(fake_alive.clone()),
+                    native_pcc_binding: None,
+                },
+            )
+            .expect("Alive2-only diagnostic registration must succeed");
+            assert_eq!(res["native_pcc_call_admissible"], false);
+            assert_eq!(res["call_admission_contract"]["kind"], "refinement_only");
+        }
+
+        let store = load_and_verify_store(&store_path).unwrap();
+        assert_eq!(store.records.len(), 2);
+        for rec in &store.records {
+            assert_eq!(
+                rec.call_admission_contract,
+                RefinementCallAdmissionContract::RefinementOnly,
+                "Alive2-only registration for `{}` MUST produce RefinementOnly",
+                rec.fn_name
+            );
+        }
+
+        // Even when a `RefinementOnly` record has pinned prover provenance + consumer-trusted
+        // policy, `resolve_and_check_call_with_policy` MUST FAIL CLOSED with
+        // `E_CALL_NOT_NATIVE_PCC_ADMISSIBLE` (`call_admitted: false`)!
+        let mut pinned_recs = Vec::new();
+        for mut rec in store.records {
+            rec.prover_pinned = true;
+            rec.trust_model = Some(TRUST_MODEL_PINNED_PROVER.to_string());
+            rec.prover_binary_path = Some(DEFAULT_ALIVE2_BIN.to_string());
+            rec.prover_binary_sha256 = Some(sample_alive_sha());
+            rec.opt_binary_path = Some(format!("{DEFAULT_LLVM21_BIN_DIR}/opt"));
+            rec.opt_binary_sha256 = Some(sample_opt_sha());
+            rec.record_blake3 = compute_record_blake3(&rec);
+            pinned_recs.push(rec);
+        }
+        let pinned_store_path = write_sample_store(&tmp.path, pinned_recs.clone());
+        let policy = sample_policy_for_store(&pinned_store_path);
+
+        for rec in &pinned_recs {
+            let err = resolve_and_check_call_with_policy(
+                &ResolveAndCheckCallArgs {
+                    store_path: pinned_store_path.clone(),
+                    target_hash: rec.target_ref_hash.clone(),
+                    pin: Some(rec.impl_fast_hash.clone()),
+                    fn_name: rec.fn_name.clone(),
+                    target_cpu: "native".to_string(),
+                    target_triple: X86_64_TRIPLE.to_string(),
+                    rdi: 0x1000_0000,
+                    rsi: 0x2000_0000,
+                    rdx_len: 64,
+                    out_bytes: 64,
+                    required_out_bytes: None,
+                    rsp: 0x8000_0000,
+                    stack_bytes: 4096,
+                    expected_stmt_blake3: None,
+                    expected_store_blake3: None,
+                },
+                &policy,
+            )
+            .expect_err("RefinementOnly record MUST fail closed on resolve_and_check_call");
+            assert_eq!(err.code, E_CALL_NOT_NATIVE_PCC_ADMISSIBLE);
+            assert_eq!(err.to_json()["call_admitted"], false);
+            assert_eq!(err.to_json()["verified"], false);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r40_p1_1_native_pcc_binding_from_verified_mem_receipt_enforces_contract_and_rejects_resp() {
+        let tmp = TempDirGuard::new("noble_r40_p1_1_native_pcc").unwrap();
+        let store_path = tmp.path.join("refinements.json");
+        let marker_path = tmp.path.join("marker");
+        let (fake_opt, fake_alive) = write_fake_unpinned_tools(&tmp.path, &marker_path);
+
+        let ssa_src = r#"
+fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %is_bulk = i64.eq %b, 36
+    %next = i64.add %acc, %is_bulk
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+"#;
+        // `push rbx; sub rsp, 56; add rsp, 56; pop rbx; ret` => exact 8 + 56 = 64 stack bytes (NOT 4096!)
+        let code_64_stack: &[u8] = &[
+            0x53, 0x48, 0x83, 0xec, 0x38, 0x48, 0x83, 0xc4, 0x38, 0x5b, 0xc3,
+        ];
+
+        // 1. RESP (`ProofMode::RespIndexAvx512`) and `ProofMode::Bounded` receipts MUST FAIL CLOSED
+        //    with `E_CALL_CONTRACT_MODE_UNSUPPORTED` and CANNOT register as `NativePccFixedOut`!
+        let resp_receipt = build_verified_mem_receipt_for_test(
+            ssa_src,
+            "scan_sigil_u8",
+            code_64_stack,
+            ProofMode::RespIndexAvx512,
+            true,
+        );
+        let err_resp = NativePccContractBinding::from_verified_mem_receipt(&resp_receipt, ssa_src)
+            .expect_err("RespIndexAvx512 receipt MUST fail closed with E_CALL_CONTRACT_MODE_UNSUPPORTED");
+        assert_eq!(err_resp.code, E_CALL_CONTRACT_MODE_UNSUPPORTED);
+        assert_eq!(err_resp.to_json()["call_admitted"], false);
+
+        let bounded_receipt = build_verified_mem_receipt_for_test(
+            ssa_src,
+            "scan_sigil_u8",
+            code_64_stack,
+            ProofMode::Bounded,
+            true,
+        );
+        let err_bounded =
+            NativePccContractBinding::from_verified_mem_receipt(&bounded_receipt, ssa_src)
+                .expect_err("Bounded receipt MUST fail closed with E_CALL_CONTRACT_MODE_UNSUPPORTED");
+        assert_eq!(err_bounded.code, E_CALL_CONTRACT_MODE_UNSUPPORTED);
+
+        // 2. Dual-kernel `ProofMode::Unbounded` receipt derives exact `required_stack_bytes == 64`,
+        //    `required_out_bytes == 8`, authentic `code_blake3`, `stmt_blake3`, `semantics_blake3`,
+        //    and `independent_kernel_verified == true`!
+        let dual_receipt = build_verified_mem_receipt_for_test(
+            ssa_src,
+            "scan_sigil_u8",
+            code_64_stack,
+            ProofMode::Unbounded,
+            true,
+        );
+        let binding = NativePccContractBinding::from_verified_mem_receipt(&dual_receipt, ssa_src)
+            .expect("authentic dual-kernel unbounded mem receipt must construct binding");
+        assert_eq!(binding.required_stack_bytes(), 64);
+        assert_eq!(binding.required_out_bytes(), 8);
+        assert!(binding.contract().is_native_pcc_call_admissible());
+
+        let ref_nssa = tmp.path.join("scan_ref.nssa");
+        let impl_nssa = tmp.path.join("scan_impl.nssa");
+        std::fs::write(&ref_nssa, ssa_src).unwrap();
+        std::fs::write(&impl_nssa, ssa_src).unwrap();
+
+        let reg_res = run_register_refinement_with_options(
+            &RegisterRefinementArgs {
+                store_path: store_path.clone(),
+                ref_path: ref_nssa,
+                impl_path: impl_nssa,
+                fn_name: "scan_sigil_u8".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                unroll: None,
+                assurance_tier: None,
+                pcc_proof_cache_key: None,
+                proof_scope: Some(ProofScope::default_unbounded()),
+                stmt_blake3: None,
+                required_out_bytes: None,
+                requires_avx2_popcnt: None,
+                requires_avx512bw: None,
+            },
+            &RegisterRefinementOptions {
+                allow_unpinned_prover: true,
+                opt_bin_override: Some(fake_opt),
+                alive_bin_override: Some(fake_alive),
+                native_pcc_binding: Some(binding.clone()),
+            },
+        )
+        .expect("registration with authenticated native PCC binding must succeed");
+        assert_eq!(reg_res["native_pcc_call_admissible"], true);
+
+        let loaded = load_and_verify_store(&store_path).unwrap();
+        assert_eq!(loaded.records.len(), 1);
+        let mut rec = loaded.records[0].clone();
+        assert_eq!(rec.call_admission_contract, *binding.contract());
+        assert_eq!(rec.stmt_blake3.as_deref(), Some(binding.stmt_blake3()));
+
+        // Promote prover provenance to pinned test policy to exercise `resolve_and_check_call_with_policy`.
+        rec.prover_pinned = true;
+        rec.trust_model = Some(TRUST_MODEL_PINNED_PROVER.to_string());
+        rec.prover_binary_path = Some(DEFAULT_ALIVE2_BIN.to_string());
+        rec.prover_binary_sha256 = Some(sample_alive_sha());
+        rec.opt_binary_path = Some(format!("{DEFAULT_LLVM21_BIN_DIR}/opt"));
+        rec.opt_binary_sha256 = Some(sample_opt_sha());
+        rec.record_blake3 = compute_record_blake3(&rec);
+        let pinned_store = write_sample_store(&tmp.path, vec![rec.clone()]);
+        let policy = sample_policy_for_store(&pinned_store);
+
+        let base_call = |out_bytes: u64, stack_bytes: u64, rdi: u64, rsi: u64| ResolveAndCheckCallArgs {
+            store_path: pinned_store.clone(),
+            target_hash: rec.target_ref_hash.clone(),
+            pin: Some(rec.impl_fast_hash.clone()),
+            fn_name: "scan_sigil_u8".to_string(),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            rdi,
+            rsi,
+            rdx_len: 128,
+            out_bytes,
+            required_out_bytes: None,
+            rsp: 0x8000_0000,
+            stack_bytes,
+            expected_stmt_blake3: Some(binding.stmt_blake3().to_string()),
+            expected_store_blake3: None,
+        };
+
+        // Valid exact boundary (`out_bytes == 8`, `stack_bytes == 64`, disjoint `[rsp-64, rsp+8)`).
+        let ok = resolve_and_check_call_with_policy(&base_call(8, 64, 0x1000_0000, 0x2000_0000), &policy)
+            .expect("exact native PCC bounds must be admitted");
+        assert_eq!(ok["call_admitted"], true);
+        assert_eq!(ok["call_contract"]["required_stack_bytes_str"], "64");
+        assert_eq!(ok["call_contract"]["required_out_bytes_str"], "8");
+
+        // Stack underflow (`63 < 64`) -> `E_CALL_PRECOND_STACK_UNDERFLOW`
+        assert_eq!(
+            resolve_and_check_call_with_policy(&base_call(8, 63, 0x1000_0000, 0x2000_0000), &policy)
+                .unwrap_err()
+                .code,
+            "E_CALL_PRECOND_STACK_UNDERFLOW"
+        );
+        // Output too small (`7 < 8`) -> `E_CALL_PRECOND_OUT_BYTES`
+        assert_eq!(
+            resolve_and_check_call_with_policy(&base_call(7, 64, 0x1000_0000, 0x2000_0000), &policy)
+                .unwrap_err()
+                .code,
+            "E_CALL_PRECOND_OUT_BYTES"
+        );
+        // Stack + ret-slot overlap `[rsp - 64, rsp + 8)` against input AND output -> `E_CALL_PRECOND_STACK_OVERLAP`
+        assert_eq!(
+            resolve_and_check_call_with_policy(
+                &base_call(8, 64, 0x8000_0000 - 64, 0x2000_0000),
+                &policy
+            )
+            .unwrap_err()
+            .code,
+            "E_CALL_PRECOND_STACK_OVERLAP"
+        );
+        assert_eq!(
+            resolve_and_check_call_with_policy(
+                &base_call(8, 64, 0x1000_0000, 0x8000_0004),
+                &policy
+            )
+            .unwrap_err()
+            .code,
+            "E_CALL_PRECOND_STACK_OVERLAP"
+        );
+
+        // 3. `lean4.35-only` receipt (`independent_kernel_verified == false`) MUST FAIL CLOSED with
+        //    `E_CALL_NOT_NATIVE_PCC_ADMISSIBLE`!
+        let lean_only_receipt = build_verified_mem_receipt_for_test(
+            ssa_src,
+            "scan_sigil_u8",
+            code_64_stack,
+            ProofMode::Unbounded,
+            false,
+        );
+        let lean_only_binding =
+            NativePccContractBinding::from_verified_mem_receipt(&lean_only_receipt, ssa_src)
+                .expect("lean-only receipt produces non-dual-kernel binding");
+        assert!(!lean_only_binding.contract().is_native_pcc_call_admissible());
+        let mut rec_lean_only = rec.clone();
+        rec_lean_only.call_admission_contract = lean_only_binding.into_contract();
+        rec_lean_only.record_blake3 = compute_record_blake3(&rec_lean_only);
+        let lean_only_store = write_sample_store(&tmp.path, vec![rec_lean_only]);
+        let lean_only_policy = sample_policy_for_store(&lean_only_store);
+        let mut call_lean_only = base_call(8, 64, 0x1000_0000, 0x2000_0000);
+        call_lean_only.store_path = lean_only_store;
+        assert_eq!(
+            resolve_and_check_call_with_policy(&call_lean_only, &lean_only_policy)
+                .unwrap_err()
+                .code,
+            E_CALL_NOT_NATIVE_PCC_ADMISSIBLE
+        );
+
+        // 4. Mismatched `rec.stmt_blake3` vs `NativePccFixedOut.stmt_blake3` MUST FAIL CLOSED with
+        //    `E_CALL_NOT_NATIVE_PCC_ADMISSIBLE`!
+        let mut rec_stmt_mismatch = rec.clone();
+        rec_stmt_mismatch.stmt_blake3 =
+            Some(blake3_domain("noble-test-other-stmt/v1", b"different"));
+        rec_stmt_mismatch.record_blake3 = compute_record_blake3(&rec_stmt_mismatch);
+        let mismatch_store = write_sample_store(&tmp.path, vec![rec_stmt_mismatch]);
+        let mismatch_policy = sample_policy_for_store(&mismatch_store);
+        let mut call_mismatch = base_call(8, 64, 0x1000_0000, 0x2000_0000);
+        call_mismatch.store_path = mismatch_store;
+        call_mismatch.expected_stmt_blake3 = None;
+        assert_eq!(
+            resolve_and_check_call_with_policy(&call_mismatch, &mismatch_policy)
+                .unwrap_err()
+                .code,
+            E_CALL_NOT_NATIVE_PCC_ADMISSIBLE
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r40_p1_2_multi_function_module_binds_entry_identity_and_resolves_both_independently() {
+        let tmp = TempDirGuard::new("noble_r40_p1_2_multi_fn").unwrap();
+        let store_path = tmp.path.join("refinements.json");
+        let marker_path = tmp.path.join("marker");
+        let (fake_opt, fake_alive) = write_fake_unpinned_tools(&tmp.path, &marker_path);
+
+        // A single multi-function `.nssa` module pair containing TWO distinct entries `fn_a` and `fn_b`.
+        let multi_ref_src = r#"
+fn fn_a(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %hit = i64.eq %b, 36
+    %next = i64.add %acc, %hit
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+
+fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %hit = i64.eq %b, 43
+    %next = i64.add %acc, %hit
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  buf.store %out_stats, 1, %sum
+  ret %sum
+}
+"#;
+        let multi_impl_src = r#"
+fn fn_a(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %hit = i64.eq %b, 36
+    %hit2 = i64.add %hit, 0
+    %next = i64.add %acc, %hit2
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+
+fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %hit = i64.eq %b, 43
+    %hit2 = i64.add %hit, 0
+    %next = i64.add %acc, %hit2
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  buf.store %out_stats, 1, %sum
+  ret %sum
+}
+"#;
+
+        let ref_path = tmp.path.join("multi_ref.nssa");
+        let impl_path = tmp.path.join("multi_impl.nssa");
+        std::fs::write(&ref_path, multi_ref_src).unwrap();
+        std::fs::write(&impl_path, multi_impl_src).unwrap();
+
+        // Build distinct authentic native PCC contracts for `fn_a` (out=8, stack=16) and
+        // `fn_b` (out=16, stack=64) from their standalone function specs.
+        let fn_a_ssa = r#"
+fn fn_a(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %hit = i64.eq %b, 36
+    %next = i64.add %acc, %hit
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+"#;
+        let fn_b_ssa = r#"
+fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %hit = i64.eq %b, 43
+    %next = i64.add %acc, %hit
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  buf.store %out_stats, 1, %sum
+  ret %sum
+}
+"#;
+        // `push rbx; sub rsp, 8; add rsp, 8; pop rbx; ret` => 16 bytes
+        let code_a: &[u8] = &[0x53, 0x48, 0x83, 0xec, 0x08, 0x48, 0x83, 0xc4, 0x08, 0x5b, 0xc3];
+        // `push rbx; sub rsp, 56; add rsp, 56; pop rbx; ret` => 64 bytes
+        let code_b: &[u8] = &[0x53, 0x48, 0x83, 0xec, 0x38, 0x48, 0x83, 0xc4, 0x38, 0x5b, 0xc3];
+
+        let binding_a = NativePccContractBinding::from_verified_mem_receipt(
+            &build_verified_mem_receipt_for_test(fn_a_ssa, "fn_a", code_a, ProofMode::Unbounded, true),
+            fn_a_ssa,
         )
         .unwrap();
+        let binding_b = NativePccContractBinding::from_verified_mem_receipt(
+            &build_verified_mem_receipt_for_test(fn_b_ssa, "fn_b", code_b, ProofMode::Unbounded, true),
+            fn_b_ssa,
+        )
+        .unwrap();
+        assert_eq!(binding_a.required_out_bytes(), 8);
+        assert_eq!(binding_a.required_stack_bytes(), 16);
+        assert_eq!(binding_b.required_out_bytes(), 16);
+        assert_eq!(binding_b.required_stack_bytes(), 64);
+
+        // Register `fn_a` and `fn_b` from the EXACT SAME multi-function file pair!
+        let res_a = run_register_refinement_with_options(
+            &RegisterRefinementArgs {
+                store_path: store_path.clone(),
+                ref_path: ref_path.clone(),
+                impl_path: impl_path.clone(),
+                fn_name: "fn_a".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                unroll: None,
+                assurance_tier: None,
+                pcc_proof_cache_key: None,
+                proof_scope: Some(ProofScope::default_unbounded()),
+                stmt_blake3: None,
+                required_out_bytes: None,
+                requires_avx2_popcnt: None,
+                requires_avx512bw: None,
+            },
+            &RegisterRefinementOptions {
+                allow_unpinned_prover: true,
+                opt_bin_override: Some(fake_opt.clone()),
+                alive_bin_override: Some(fake_alive.clone()),
+                native_pcc_binding: Some(binding_a.clone()),
+            },
+        )
+        .expect("registering fn_a from multi-function module must succeed");
+        assert_eq!(res_a["store_record_count"], 1);
+        assert_eq!(res_a["deduplicated"], false);
+        assert_eq!(res_a["ref_lowering_backend"], "nssa_module");
+        assert_eq!(res_a["impl_lowering_backend"], "nssa_module");
+
+        let res_b = run_register_refinement_with_options(
+            &RegisterRefinementArgs {
+                store_path: store_path.clone(),
+                ref_path: ref_path.clone(),
+                impl_path: impl_path.clone(),
+                fn_name: "fn_b".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                unroll: None,
+                assurance_tier: None,
+                pcc_proof_cache_key: None,
+                proof_scope: Some(ProofScope::default_unbounded()),
+                stmt_blake3: None,
+                required_out_bytes: None,
+                requires_avx2_popcnt: None,
+                requires_avx512bw: None,
+            },
+            &RegisterRefinementOptions {
+                allow_unpinned_prover: true,
+                opt_bin_override: Some(fake_opt.clone()),
+                alive_bin_override: Some(fake_alive.clone()),
+                native_pcc_binding: Some(binding_b.clone()),
+            },
+        )
+        .expect("registering fn_b from SAME multi-function module must succeed without overwriting fn_a");
+        assert_eq!(res_b["store_record_count"], 2);
+        assert_eq!(res_b["deduplicated"], false);
+
+        // Re-registering `fn_a` deduplicates ONLY `fn_a` (store_record_count stays 2, `fn_b` untouched).
+        let res_a_again = run_register_refinement_with_options(
+            &RegisterRefinementArgs {
+                store_path: store_path.clone(),
+                ref_path,
+                impl_path,
+                fn_name: "fn_a".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                unroll: None,
+                assurance_tier: None,
+                pcc_proof_cache_key: None,
+                proof_scope: Some(ProofScope::default_unbounded()),
+                stmt_blake3: None,
+                required_out_bytes: None,
+                requires_avx2_popcnt: None,
+                requires_avx512bw: None,
+            },
+            &RegisterRefinementOptions {
+                allow_unpinned_prover: true,
+                opt_bin_override: Some(fake_opt),
+                alive_bin_override: Some(fake_alive),
+                native_pcc_binding: Some(binding_a),
+            },
+        )
+        .expect("re-registering fn_a must deduplicate cleanly");
+        assert_eq!(res_a_again["store_record_count"], 2);
+        assert_eq!(res_a_again["deduplicated"], true);
+
+        let loaded = load_and_verify_store(&store_path).unwrap();
+        assert_eq!(loaded.records.len(), 2);
+
+        let rec_a = loaded.records.iter().find(|r| r.fn_name == "fn_a").unwrap();
+        let rec_b = loaded.records.iter().find(|r| r.fn_name == "fn_b").unwrap();
+
+        // Assert STRICTLY DISTINCT entry-bound identities matching `compute_entry_bound_fn_hash`!
+        let ref_mod_alpha =
+            blake3_domain("noble-ssa-alpha/v1", alpha_normalize_ssa(multi_ref_src).as_bytes());
+        let impl_mod_alpha =
+            blake3_domain("noble-ssa-alpha/v1", alpha_normalize_ssa(multi_impl_src).as_bytes());
         assert_eq!(
-            load_and_verify_store(&tamper_kind_path).unwrap_err().code,
-            "E_STORE_TAMPERED"
+            rec_a.target_ref_hash,
+            compute_entry_bound_fn_hash(&ref_mod_alpha, "fn_a")
         );
+        assert_eq!(
+            rec_a.impl_fast_hash,
+            compute_entry_bound_fn_hash(&impl_mod_alpha, "fn_a")
+        );
+        assert_eq!(
+            rec_b.target_ref_hash,
+            compute_entry_bound_fn_hash(&ref_mod_alpha, "fn_b")
+        );
+        assert_eq!(
+            rec_b.impl_fast_hash,
+            compute_entry_bound_fn_hash(&impl_mod_alpha, "fn_b")
+        );
+        assert_ne!(rec_a.target_ref_hash, rec_b.target_ref_hash);
+        assert_ne!(rec_a.impl_fast_hash, rec_b.impl_fast_hash);
 
-        // 5. Omitting either required field in JSON MUST fail deserialization (no #[serde(default)]).
-        let mut missing_stack_val = serde_json::to_value(&rec_fixed).unwrap();
-        missing_stack_val
-            .as_object_mut()
+        // Promote provenance for consumer-trusted policy resolution & call admission checks.
+        let pinned_recs: Vec<RefinementRecord> = loaded
+            .records
+            .into_iter()
+            .map(|mut r| {
+                r.prover_pinned = true;
+                r.trust_model = Some(TRUST_MODEL_PINNED_PROVER.to_string());
+                r.prover_binary_path = Some(DEFAULT_ALIVE2_BIN.to_string());
+                r.prover_binary_sha256 = Some(sample_alive_sha());
+                r.opt_binary_path = Some(format!("{DEFAULT_LLVM21_BIN_DIR}/opt"));
+                r.opt_binary_sha256 = Some(sample_opt_sha());
+                r.record_blake3 = compute_record_blake3(&r);
+                r
+            })
+            .collect();
+        let rec_a = pinned_recs
+            .iter()
+            .find(|r| r.fn_name == "fn_a")
             .unwrap()
-            .remove("required_stack_bytes");
-        assert!(
-            serde_json::from_value::<RefinementRecord>(missing_stack_val).is_err(),
-            "RefinementRecord missing required_stack_bytes MUST fail deserialization"
-        );
+            .clone();
+        let rec_b = pinned_recs
+            .iter()
+            .find(|r| r.fn_name == "fn_b")
+            .unwrap()
+            .clone();
+        let pinned_store = write_sample_store(&tmp.path, pinned_recs);
+        let policy = sample_policy_for_store(&pinned_store);
 
-        let mut missing_kind_val = serde_json::to_value(&rec_fixed).unwrap();
-        missing_kind_val
-            .as_object_mut()
-            .unwrap()
-            .remove("call_contract_kind");
-        assert!(
-            serde_json::from_value::<RefinementRecord>(missing_kind_val).is_err(),
-            "RefinementRecord missing call_contract_kind MUST fail deserialization"
-        );
+        // BOTH entries resolve independently to their own distinct contracts!
+        let call_a_ok = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: pinned_store.clone(),
+                target_hash: rec_a.target_ref_hash.clone(),
+                pin: Some(rec_a.impl_fast_hash.clone()),
+                fn_name: "fn_a".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                rdi: 0x1000_0000,
+                rsi: 0x2000_0000,
+                rdx_len: 128,
+                out_bytes: 8,
+                required_out_bytes: None,
+                rsp: 0x8000_0000,
+                stack_bytes: 16,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            },
+            &policy,
+        )
+        .expect("fn_a must admit out_bytes=8, stack_bytes=16");
+        assert_eq!(call_a_ok["call_admitted"], true);
+        assert_eq!(call_a_ok["fn_name"], "fn_a");
+        assert_eq!(call_a_ok["call_contract"]["required_out_bytes_str"], "8");
+        assert_eq!(call_a_ok["call_contract"]["required_stack_bytes_str"], "16");
+
+        // `fn_b` requires `out_bytes >= 16` and `stack_bytes >= 64` (distinct from `fn_a`!).
+        let call_b_small_out = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: pinned_store.clone(),
+                target_hash: rec_b.target_ref_hash.clone(),
+                pin: Some(rec_b.impl_fast_hash.clone()),
+                fn_name: "fn_b".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                rdi: 0x1000_0000,
+                rsi: 0x2000_0000,
+                rdx_len: 128,
+                out_bytes: 8,
+                required_out_bytes: None,
+                rsp: 0x8000_0000,
+                stack_bytes: 64,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            },
+            &policy,
+        )
+        .unwrap_err();
+        assert_eq!(call_b_small_out.code, "E_CALL_PRECOND_OUT_BYTES");
+
+        let call_b_ok = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: pinned_store.clone(),
+                target_hash: rec_b.target_ref_hash.clone(),
+                pin: Some(rec_b.impl_fast_hash.clone()),
+                fn_name: "fn_b".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                rdi: 0x1000_0000,
+                rsi: 0x2000_0000,
+                rdx_len: 128,
+                out_bytes: 16,
+                required_out_bytes: None,
+                rsp: 0x8000_0000,
+                stack_bytes: 64,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            },
+            &policy,
+        )
+        .expect("fn_b must admit out_bytes=16, stack_bytes=64");
+        assert_eq!(call_b_ok["call_admitted"], true);
+        assert_eq!(call_b_ok["fn_name"], "fn_b");
+        assert_eq!(call_b_ok["call_contract"]["required_out_bytes_str"], "16");
+        assert_eq!(call_b_ok["call_contract"]["required_stack_bytes_str"], "64");
+
+        // Querying `fn_a`'s hashes with `fn_name = "fn_b"` (and vice versa) MUST FAIL CLOSED
+        // with `E_REFINEMENT_ENTRY_MISMATCH` (`call_admitted: false`)!
+        let cross_a_as_b = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: pinned_store.clone(),
+                target_hash: rec_a.target_ref_hash.clone(),
+                pin: Some(rec_a.impl_fast_hash.clone()),
+                fn_name: "fn_b".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                rdi: 0x1000_0000,
+                rsi: 0x2000_0000,
+                rdx_len: 128,
+                out_bytes: 16,
+                required_out_bytes: None,
+                rsp: 0x8000_0000,
+                stack_bytes: 64,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            },
+            &policy,
+        )
+        .expect_err("querying fn_a hashes with fn_name=fn_b MUST fail closed");
+        assert_eq!(cross_a_as_b.code, E_REFINEMENT_ENTRY_MISMATCH);
+        assert_eq!(cross_a_as_b.to_json()["call_admitted"], false);
+
+        let cross_b_as_a = resolve_and_check_call_with_policy(
+            &ResolveAndCheckCallArgs {
+                store_path: pinned_store,
+                target_hash: rec_b.target_ref_hash,
+                pin: Some(rec_b.impl_fast_hash),
+                fn_name: "fn_a".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                rdi: 0x1000_0000,
+                rsi: 0x2000_0000,
+                rdx_len: 128,
+                out_bytes: 16,
+                required_out_bytes: None,
+                rsp: 0x8000_0000,
+                stack_bytes: 64,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            },
+            &policy,
+        )
+        .expect_err("querying fn_b hashes with fn_name=fn_a MUST fail closed");
+        assert_eq!(cross_b_as_a.code, E_REFINEMENT_ENTRY_MISMATCH);
+        assert_eq!(cross_b_as_a.to_json()["call_admitted"], false);
     }
 }

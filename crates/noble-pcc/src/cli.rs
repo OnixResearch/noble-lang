@@ -299,6 +299,7 @@ pub fn parse_resolve_pinned_args(rest: &[String]) -> Result<ResolvePinnedArgs, P
         )
     })?;
     let pin = cli_arg_val_checked(rest, "--pin")?;
+    let fn_name = cli_arg_val_checked(rest, "--fn-name")?;
     let target_cpu = cli_arg_val_checked(rest, "--target-cpu")?
         .unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
     let target_triple = cli_arg_val_checked(rest, "--target-triple")?
@@ -319,6 +320,7 @@ pub fn parse_resolve_pinned_args(rest: &[String]) -> Result<ResolvePinnedArgs, P
         store_path,
         ref_hash,
         pin,
+        fn_name,
         target_cpu,
         target_triple,
         call_len,
@@ -326,7 +328,8 @@ pub fn parse_resolve_pinned_args(rest: &[String]) -> Result<ResolvePinnedArgs, P
 }
 
 /// Parse `noble-pcc resolve-and-check-call` CLI flags fail-closed via `cli_arg_val_checked`
-/// (rejecting duplicate singleton flags and trailing/malformed pin flags with `E_USAGE`, R10 P2).
+/// (rejecting duplicate singleton flags, missing `--fn-name`, and trailing/malformed pin flags
+/// with `E_USAGE`, R10 P2 + R39 P1-2).
 pub fn parse_resolve_and_check_call_args(
     rest: &[String],
 ) -> Result<ResolveAndCheckCallArgs, PccElfError> {
@@ -355,6 +358,12 @@ pub fn parse_resolve_and_check_call_args(
             ));
         }
     };
+    let fn_name = cli_arg_val_checked(rest, "--fn-name")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "resolve-and-check-call requires --fn-name <FN_NAME>",
+        )
+    })?;
     let parse_req_u64 = |flag: &str| -> Result<u64, PccElfError> {
         let raw = cli_arg_val_checked(rest, flag)?.ok_or_else(|| {
             PccElfError::new("E_USAGE", format!("resolve-and-check-call requires {flag} <u64>"))
@@ -389,6 +398,7 @@ pub fn parse_resolve_and_check_call_args(
         store_path,
         target_hash,
         pin,
+        fn_name,
         target_cpu,
         target_triple,
         rdi,
@@ -1693,9 +1703,10 @@ mod tests {
             "E_USAGE"
         );
 
-        // R10 P2: resolve-and-check-call trailing --expected-stmt-blake3 / --expected-store-blake3
-        // MUST fail closed with E_USAGE instead of silently turning into None!
-        let base_call = [
+        // R10 P2 + R39 P1-2: resolve-and-check-call requires `--fn-name` and fails closed with
+        // E_USAGE on missing/trailing/duplicate `--fn-name`, `--expected-stmt-blake3`, or
+        // `--expected-store-blake3` instead of silently turning into None!
+        let base_call_missing_fn = [
             "--store",
             "/tmp/store.json",
             "--target-hash",
@@ -1711,6 +1722,41 @@ mod tests {
             "--rsp",
             "0x700008",
         ];
+        assert_eq!(
+            parse_resolve_and_check_call_args(&to_args(&base_call_missing_fn))
+                .expect_err("omitting --fn-name on resolve-and-check-call MUST fail with E_USAGE")
+                .code,
+            "E_USAGE"
+        );
+        let base_call = [
+            "--store",
+            "/tmp/store.json",
+            "--target-hash",
+            &"11".repeat(32),
+            "--fn-name",
+            "rwkv_poly",
+            "--rdi",
+            "0x1000",
+            "--rsi",
+            "0x2000",
+            "--rdx-len",
+            "64",
+            "--out-bytes",
+            "64",
+            "--rsp",
+            "0x700008",
+        ];
+        let parsed_call = parse_resolve_and_check_call_args(&to_args(&base_call))
+            .expect("valid resolve-and-check-call args with --fn-name must parse");
+        assert_eq!(parsed_call.fn_name, "rwkv_poly");
+        let mut dup_fn_name: Vec<&str> = base_call.to_vec();
+        dup_fn_name.extend_from_slice(&["--fn-name", "other_fn"]);
+        assert_eq!(
+            parse_resolve_and_check_call_args(&to_args(&dup_fn_name))
+                .expect_err("duplicate --fn-name MUST fail with E_USAGE")
+                .code,
+            "E_USAGE"
+        );
         let mut trailing_stmt: Vec<&str> = base_call.to_vec();
         trailing_stmt.push("--expected-stmt-blake3");
         assert_eq!(

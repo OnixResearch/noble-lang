@@ -710,6 +710,7 @@ fn parse_register_refinement_cli(
         allow_unpinned_prover,
         opt_bin_override: None,
         alive_bin_override: None,
+        native_pcc_binding: None,
     };
     Ok((args, opts))
 }
