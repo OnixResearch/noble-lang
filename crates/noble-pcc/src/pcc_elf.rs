@@ -4,14 +4,20 @@
 //! - **Data-only `.note.noble.proof` (`noble-pcc-btv/v2`)**: ZERO tactic / Lean code fields.
 //!   Legacy v1 notes or any note smuggling `lean_proof_tactic` / unknown keys fail closed with
 //!   `E_PCC_UNTRUSTED_TACTIC_FORBIDDEN`.
-//! - **Loader-view ELF64 binding**: Parses `PT_LOAD` + `PT_DYNAMIC` + `.dynsym`, rejects `W+X`
-//!   segments (`E_PCC_WX_SEGMENT`), zero-length `PT_LOAD` segments (`E_PCC_ELF_EMPTY_PT_LOAD`),
-//!   overlapping `PT_LOAD` byte/4 KiB page ranges (`E_PCC_OVERLAPPING_PT_LOAD`,
-//!   `E_PCC_ELF_PAGE_OVERLAP`), `PT_LOAD` page/alignment incongruence
-//!   (`E_PCC_ELF_PAGE_CONGRUENCE`), multiple executable `PT_LOAD` segments
+//! - **Loader-view ELF64 binding**: Parses `PT_LOAD` + `PT_DYNAMIC` + `.dynsym`, unconditionally
+//!   rejects `e_phnum == PN_XNUM` on `ET_DYN`/`ET_EXEC` (`E_PCC_ELF_PN_XNUM_FORBIDDEN`), enforces a
+//!   strict closed program-header allowlist (`PT_NULL`, `PT_LOAD`, `PT_DYNAMIC`, `PT_NOTE`,
+//!   `PT_PHDR`, `PT_GNU_EH_FRAME`, non-exec `PT_GNU_STACK`, `PT_GNU_PROPERTY`; rejecting `PT_INTERP`
+//!   -> `E_PCC_ELF_INTERP_FORBIDDEN`, `PT_TLS` -> `E_PCC_TLS_FORBIDDEN`, `PT_GNU_RELRO` and unknown
+//!   `p_type` -> `E_PCC_ELF_UNSUPPORTED_PHDR`), rejects `W+X` segments (`E_PCC_WX_SEGMENT`),
+//!   zero-length `PT_LOAD` segments (`E_PCC_ELF_EMPTY_PT_LOAD`), out-of-order `PT_LOAD` segments in
+//!   original program-header order (`E_PCC_ELF_PT_LOAD_UNORDERED`), overlapping `PT_LOAD` byte/4 KiB
+//!   page ranges (`E_PCC_OVERLAPPING_PT_LOAD`, `E_PCC_ELF_PAGE_OVERLAP`), `PT_LOAD` page/alignment
+//!   incongruence (`E_PCC_ELF_PAGE_CONGRUENCE`), multiple executable `PT_LOAD` segments
 //!   (`E_PCC_MULTIPLE_EXEC_SEGMENTS`), multiple `PT_DYNAMIC` program headers
-//!   (`E_PCC_ELF_MULTIPLE_PT_DYNAMIC`), executable `PT_GNU_STACK` (`E_PCC_EXEC_STACK_FORBIDDEN`),
-//!   `PT_TLS` (`E_PCC_TLS_FORBIDDEN`), `DT_NEEDED` (`E_PCC_DT_NEEDED_FORBIDDEN`),
+//!   (`E_PCC_ELF_MULTIPLE_PT_DYNAMIC`), `PT_DYNAMIC` overlapping any other loader-consumed metadata
+//!   or function code (`E_PCC_ELF_DYNAMIC_OVERLAPS_METADATA`), executable `PT_GNU_STACK`
+//!   (`E_PCC_EXEC_STACK_FORBIDDEN`), `DT_NEEDED` (`E_PCC_DT_NEEDED_FORBIDDEN`),
 //!   `DT_FILTER`/`DT_AUXILIARY`/`DT_AUDIT`/`DT_DEPAUDIT` (`E_PCC_ELF_FORBIDDEN_DYNAMIC_DEP`),
 //!   `DT_TEXTREL`/`DF_TEXTREL` (`E_PCC_TEXTREL_FORBIDDEN`), `.init_array`/`DT_INIT`/
 //!   `DT_INIT_ARRAY`/`DT_PREINIT_ARRAY` (`E_PCC_UNVERIFIED_INIT_ARRAY`, unconditional on tag
@@ -22,23 +28,25 @@
 //!   `E_PCC_ELF_FORBIDDEN_PLT_GOT`), GNU symbol versioning tags/sections
 //!   (`DT_VERSYM`/`DT_VERDEF*`/`DT_VERNEED*`/`SHT_GNU_versym`/`SHT_GNU_verdef`/`SHT_GNU_verneed`
 //!   -> `E_PCC_ELF_UNSUPPORTED_VERSION_META`), non-allowlisted or duplicate dynamic tags
-//!   (`E_PCC_ELF_UNSUPPORTED_DYNAMIC_TAG`, `E_PCC_ELF_DUPLICATE_DYNAMIC_TAG`), invalid
+//!   (`E_PCC_ELF_UNSUPPORTED_DYNAMIC_TAG`, `E_PCC_ELF_DUPLICATE_DYNAMIC_TAG`), incomplete
+//!   `DT_RELA`/`DT_REL` tag groups (`E_PCC_ELF_INCOMPLETE_RELOC_GROUP`), invalid
 //!   `DT_RELACOUNT`/`DT_RELCOUNT` relative-relocation prefixes (`E_PCC_ELF_BAD_RELACOUNT`,
 //!   `E_PCC_ELF_BAD_RELCOUNT`), `STT_GNU_IFUNC` (`E_PCC_IFUNC_FORBIDDEN`), `STB_WEAK`
 //!   (`E_PCC_WEAK_SYMBOL_FORBIDDEN`), non-exported/non-function/non-default-visibility targets
-//!   (`E_PCC_ELF_SYMBOL_NOT_EXPORTED_FUNC`), duplicate symbols (`E_PCC_DUPLICATE_SYMBOL`),
-//!   `DT_STRTAB`/`DT_STRSZ`/`.dynstr` mismatches and invalid/unterminated `.dynsym` names
-//!   (`E_PCC_ELF_DYNSTR_EXTENT_MISMATCH`, `E_PCC_ELF_INVALID_DYNSTR_NAME`),
-//!   `DT_SYMTAB`/`DT_STRTAB`/`.symtab`/`.dynsym`/`.text`/`PT_LOAD` splits
-//!   (`E_PCC_LOADER_VIEW_MISMATCH`), missing/mismatched/cyclic `DT_HASH`/`DT_GNU_HASH` tables
-//!   (with exact glibc power-of-two `bloom_size` and `bloom_shift < 32`) and loader-lookup
-//!   mismatches (`E_PCC_ELF_MISSING_DYNSYM_HASH`, `E_PCC_ELF_BAD_DYNSYM_HASH`,
-//!   `E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH`, `E_PCC_ELF_SYSV_HASH_CYCLE`,
-//!   `E_PCC_ELF_HASH_LOOKUP_MISMATCH`), relocations overlapping function code
-//!   (`E_PCC_RELOC_IN_FUNC`), externally resolved relocations in dynamic carriers
-//!   (`E_PCC_ELF_EXTERNAL_RELOC_FORBIDDEN`), targeting non-writable/executable destinations
-//!   (`E_PCC_ELF_RELOC_NONWRITABLE_DEST`), or overwriting loader-consumed metadata
-//!   (`E_PCC_ELF_RELOC_OVERWRITES_LOADER_METADATA`, O(log n) sorted+merged interval policy).
+//!   (`E_PCC_ELF_SYMBOL_NOT_EXPORTED_FUNC`), zero-vaddr loaded symbols (`E_PCC_ELF_SYMBOL_ZERO_VADDR`),
+//!   duplicate symbols (`E_PCC_DUPLICATE_SYMBOL`), `DT_STRTAB`/`DT_STRSZ`/`.dynstr` mismatches and
+//!   linear `O(dynstr_len + dynsym_count)` `.dynsym` name validation (`E_PCC_ELF_DYNSTR_EXTENT_MISMATCH`,
+//!   `E_PCC_ELF_INVALID_DYNSTR_NAME`), `DT_SYMTAB`/`DT_STRTAB`/`.symtab`/`.dynsym`/`.text`/`PT_LOAD`
+//!   splits (`E_PCC_LOADER_VIEW_MISMATCH`), missing/mismatched/cyclic `DT_HASH`/`DT_GNU_HASH` tables
+//!   (with exact glibc power-of-two `bloom_size`, `bloom_shift < 32`, and shared `st_value != 0`
+//!   exportable predicate) and loader-lookup mismatches (`E_PCC_ELF_MISSING_DYNSYM_HASH`,
+//!   `E_PCC_ELF_BAD_DYNSYM_HASH`, `E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH`,
+//!   `E_PCC_ELF_SYSV_HASH_CYCLE`, `E_PCC_ELF_HASH_LOOKUP_MISMATCH`), relocations overlapping function
+//!   code (`E_PCC_RELOC_IN_FUNC`), externally resolved or non-zero-`r_sym` relocations in dynamic
+//!   carriers (`E_PCC_ELF_EXTERNAL_RELOC_FORBIDDEN`), targeting non-writable/executable destinations
+//!   or crossing adjacent `PT_LOAD` seams (`E_PCC_ELF_RELOC_NONWRITABLE_DEST`), or overwriting
+//!   loader-consumed metadata (`E_PCC_ELF_RELOC_OVERWRITES_LOADER_METADATA`, O(log n) binary-search
+//!   interval policy).
 //! - **Consumer-owned Lean 4.35 theorem + programmatic environment audit**: Interpolates ONLY
 //!   typed hex bytes and parsed `NobleSsaSem.Program` constructors into the fixed consumer-owned
 //!   System V ABI theorem (`X86_64Sem.abiRefines`), executes Lean in an isolated read-only
@@ -145,11 +153,17 @@ const ELF64_DYN_SIZE: usize = 16;
 const ELF_PAGE_SIZE: u64 = 4096;
 const ELF_PAGE_MASK: u64 = ELF_PAGE_SIZE - 1;
 
+const PT_NULL: u32 = 0;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const PT_NOTE: u32 = 4;
 const PT_PHDR: u32 = 6;
 const PT_TLS: u32 = 7;
+const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 const PT_GNU_STACK: u32 = 0x6474_e551;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
+const PT_GNU_PROPERTY: u32 = 0x6474_e553;
 const PF_X: u32 = 0x1;
 const PF_W: u32 = 0x2;
 const PN_XNUM: u16 = 0xffff;
@@ -595,41 +609,127 @@ fn read_cstr(table: &[u8], off: usize) -> Option<&str> {
     std::str::from_utf8(&tail[..nul]).ok()
 }
 
-/// Strictly reads a NUL-terminated UTF-8 symbol name from the loader-mapped `DT_STRTAB`/`DT_STRSZ`
-/// slice (`mapped_dynstr`). Fails closed with `E_PCC_ELF_INVALID_DYNSTR_NAME` on out-of-bounds
-/// `st_name`, missing NUL terminator within `[st_name..mapped_dynstr.len())`, or non-UTF-8 bytes.
-fn read_dynstr_cstr_strict<'a>(
-    mapped_dynstr: &'a [u8],
-    st_name: usize,
-    sym_idx: usize,
-    table_label: &str,
-) -> Result<&'a str, PccElfError> {
-    let tail = mapped_dynstr.get(st_name..).ok_or_else(|| {
-        PccElfError::new(
-            "E_PCC_ELF_INVALID_DYNSTR_NAME",
+/// Pre-indexed loader-mapped `DT_STRTAB`/`DT_STRSZ` table providing strict `O(1)` C-string
+/// lookup after a single linear `O(dynstr_len)` prepass (`#![forbid(unsafe_code)]`).
+///
+/// Immune to shared-suffix quadratic DoS: total validation cost across all `dynsym_count`
+/// symbols is strictly `O(dynstr_len + dynsym_count)`.
+#[derive(Clone, Debug)]
+struct ValidatedDynstr<'a> {
+    byte_len: usize,
+    /// Validated NUL-terminated UTF-8 suffix slices `(valid_suffix_start_offset, slice)`.
+    segments: Vec<(usize, &'a str)>,
+    /// Maps each byte offset `i` in `0..byte_len` to its index in `segments`, or `usize::MAX`
+    /// if `i` does not start a valid NUL-terminated UTF-8 C-string within `mapped_dynstr`.
+    slot_segment: Vec<usize>,
+}
+
+impl<'a> ValidatedDynstr<'a> {
+    fn new(mapped_dynstr: &'a [u8]) -> Self {
+        let byte_len = mapped_dynstr.len();
+        let mut segments: Vec<(usize, &'a str)> = Vec::new();
+        let mut slot_segment = vec![usize::MAX; byte_len];
+
+        let mut seg_start = 0usize;
+        while seg_start < byte_len {
+            let Some(rel_nul) = mapped_dynstr[seg_start..].iter().position(|&b| b == 0) else {
+                // Trailing bytes after the last NUL terminator are unterminated; leave as usize::MAX.
+                break;
+            };
+            let nul_pos = seg_start + rel_nul;
+
+            // Find the earliest byte offset `valid_suffix_start` in `seg_start..=nul_pos`
+            // such that `&mapped_dynstr[valid_suffix_start..nul_pos]` is valid UTF-8.
+            // Each byte in `[seg_start..nul_pos)` is scanned at most once -> O(seg_len).
+            let mut cursor = seg_start;
+            let mut valid_suffix_start = seg_start;
+            let valid_slice: &'a str = loop {
+                match std::str::from_utf8(&mapped_dynstr[cursor..nul_pos]) {
+                    Ok(s) => break s,
+                    Err(err) => {
+                        let err_pos = cursor + err.valid_up_to();
+                        let advance = err.error_len().unwrap_or(nul_pos - err_pos);
+                        cursor = err_pos + advance;
+                        valid_suffix_start = cursor;
+                    }
+                }
+            };
+
+            let seg_id = segments.len();
+            segments.push((valid_suffix_start, valid_slice));
+            for (rel, slot) in slot_segment[valid_suffix_start..=nul_pos]
+                .iter_mut()
+                .enumerate()
+            {
+                let offset = valid_suffix_start + rel;
+                if offset == nul_pos || (mapped_dynstr[offset] & 0xc0) != 0x80 {
+                    *slot = seg_id;
+                }
+            }
+
+            seg_start = nul_pos + 1;
+        }
+
+        Self {
+            byte_len,
+            segments,
+            slot_segment,
+        }
+    }
+
+    /// Strictly reads a NUL-terminated UTF-8 symbol name at byte offset `st_name` in O(1) time.
+    /// Fails closed with `E_PCC_ELF_INVALID_DYNSTR_NAME` on out-of-bounds `st_name`, missing NUL
+    /// terminator, mid-UTF-8 continuation byte, or non-UTF-8 bytes.
+    fn get_cstr(
+        &self,
+        st_name: usize,
+        sym_idx: usize,
+        table_label: &str,
+    ) -> Result<&'a str, PccElfError> {
+        let seg_id = *self.slot_segment.get(st_name).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_ELF_INVALID_DYNSTR_NAME",
+                format!(
+                    "{table_label} symbol[{sym_idx}] st_name=0x{st_name:x} is out of bounds for mapped DT_STRTAB/DT_STRSZ ({} bytes)",
+                    self.byte_len
+                ),
+            )
+        })?;
+        if seg_id == usize::MAX {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_INVALID_DYNSTR_NAME",
+                format!(
+                    "{table_label} symbol[{sym_idx}] st_name=0x{st_name:x} has no NUL terminator or is not valid UTF-8 within mapped DT_STRTAB/DT_STRSZ ({} bytes)",
+                    self.byte_len
+                ),
+            ));
+        }
+        let (seg_start, seg_str) = self.segments[seg_id];
+        let rel = st_name - seg_start;
+        seg_str.get(rel..).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_ELF_INVALID_DYNSTR_NAME",
+                format!(
+                    "{table_label} symbol[{sym_idx}] st_name=0x{st_name:x} is not on a valid UTF-8 boundary within mapped DT_STRTAB/DT_STRSZ"
+                ),
+            )
+        })
+    }
+}
+
+/// Unconditionally rejects `e_phnum == PN_XNUM (0xffff)` for `ET_DYN`/`ET_EXEC` loader-view
+/// ELFs BEFORE consulting section 0 (`E_PCC_ELF_PN_XNUM_FORBIDDEN`), matching glibc 2.42
+/// `elf/dl-load.c:1068-1107` which reads `header->e_phnum` directly.
+pub(crate) fn reject_pn_xnum_for_loader_view(e_phnum: u16) -> Result<(), PccElfError> {
+    if e_phnum == PN_XNUM {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_PN_XNUM_FORBIDDEN",
             format!(
-                "{table_label} symbol[{sym_idx}] st_name=0x{st_name:x} is out of bounds for mapped DT_STRTAB/DT_STRSZ ({} bytes)",
-                mapped_dynstr.len()
+                "extended program header count e_phnum == PN_XNUM (0x{PN_XNUM:04x}) is forbidden in ET_DYN/ET_EXEC loader-view mode (glibc reads header->e_phnum directly without consulting section 0)"
             ),
-        )
-    })?;
-    let nul = tail.iter().position(|&b| b == 0).ok_or_else(|| {
-        PccElfError::new(
-            "E_PCC_ELF_INVALID_DYNSTR_NAME",
-            format!(
-                "{table_label} symbol[{sym_idx}] st_name=0x{st_name:x} has no NUL terminator within mapped DT_STRTAB/DT_STRSZ ({} bytes)",
-                mapped_dynstr.len()
-            ),
-        )
-    })?;
-    std::str::from_utf8(&tail[..nul]).map_err(|_| {
-        PccElfError::new(
-            "E_PCC_ELF_INVALID_DYNSTR_NAME",
-            format!(
-                "{table_label} symbol[{sym_idx}] st_name=0x{st_name:x} is not valid UTF-8 within mapped DT_STRTAB/DT_STRSZ"
-            ),
-        )
-    })
+        ));
+    }
+    Ok(())
 }
 
 pub fn read_scalar_semantics_snapshot(
@@ -728,6 +828,12 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
         as usize;
     let phnum_raw = read_u16_le(bytes, 56)
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "failed reading e_phnum"))?;
+    // P0 (R31): For ET_DYN / ET_EXEC loader-view ELFs, unconditionally reject `e_phnum == PN_XNUM`
+    // BEFORE consulting section header 0 (`E_PCC_ELF_PN_XNUM_FORBIDDEN`), matching glibc 2.42
+    // `elf/dl-load.c:1068-1107` which reads `header->e_phnum` directly.
+    if matches!(e_type, ET_DYN | ET_EXEC) {
+        reject_pn_xnum_for_loader_view(phnum_raw)?;
+    }
     let shentsize = read_u16_le(bytes, 58)
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "failed reading e_shentsize"))?
         as usize;
@@ -1284,11 +1390,11 @@ fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<DynamicInfo, PccElfError> {
             "ELF dynamic table specifies DT_SYMTAB without required positive DT_STRSZ",
         ));
     }
-    validate_dynamic_reloc_counts(&info)?;
+    validate_dynamic_reloc_groups_and_counts(&info)?;
     Ok(info)
 }
 
-fn validate_dynamic_reloc_counts(info: &DynamicInfo) -> Result<(), PccElfError> {
+fn validate_dynamic_reloc_groups_and_counts(info: &DynamicInfo) -> Result<(), PccElfError> {
     if let Some(cnt) = info.dt_relacount {
         let relasz = match (info.dt_rela, info.dt_relasz) {
             (Some(_), Some(sz)) => sz,
@@ -1347,6 +1453,69 @@ fn validate_dynamic_reloc_counts(info: &DynamicInfo) -> Result<(), PccElfError> 
             ));
         }
     }
+
+    // Reject partial DT_RELA / DT_REL relocation-tag groups before scanning
+    // (`E_PCC_ELF_INCOMPLETE_RELOC_GROUP`), and verify exact ABI entry stride even when size == 0.
+    let has_any_rela_tag = info.dt_rela.is_some()
+        || info.dt_relasz.is_some()
+        || info.dt_relaent.is_some()
+        || info.dt_relacount.is_some();
+    if has_any_rela_tag {
+        let Some(ent) = (match (info.dt_rela, info.dt_relasz, info.dt_relaent) {
+            (Some(_), Some(_), Some(ent)) => Some(ent),
+            _ => None,
+        }) else {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_INCOMPLETE_RELOC_GROUP",
+                format!(
+                    "ELF dynamic table has incomplete DT_RELA relocation-tag group (DT_RELA={}, DT_RELASZ={}, DT_RELAENT={}, DT_RELACOUNT={}; all three of DT_RELA/DT_RELASZ/DT_RELAENT are required)",
+                    info.dt_rela.is_some(),
+                    info.dt_relasz.is_some(),
+                    info.dt_relaent.is_some(),
+                    info.dt_relacount.is_some(),
+                ),
+            ));
+        };
+        if ent != ELF64_RELA_SIZE as u64 {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_BAD_RELOC_STRIDE",
+                format!(
+                    "ELF dynamic table sets noncanonical DT_RELAENT={ent} (expected exact ABI size {ELF64_RELA_SIZE})"
+                ),
+            ));
+        }
+    }
+
+    let has_any_rel_tag = info.dt_rel.is_some()
+        || info.dt_relsz.is_some()
+        || info.dt_relent.is_some()
+        || info.dt_relcount.is_some();
+    if has_any_rel_tag {
+        let Some(ent) = (match (info.dt_rel, info.dt_relsz, info.dt_relent) {
+            (Some(_), Some(_), Some(ent)) => Some(ent),
+            _ => None,
+        }) else {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_INCOMPLETE_RELOC_GROUP",
+                format!(
+                    "ELF dynamic table has incomplete DT_REL relocation-tag group (DT_REL={}, DT_RELSZ={}, DT_RELENT={}, DT_RELCOUNT={}; all three of DT_REL/DT_RELSZ/DT_RELENT are required)",
+                    info.dt_rel.is_some(),
+                    info.dt_relsz.is_some(),
+                    info.dt_relent.is_some(),
+                    info.dt_relcount.is_some(),
+                ),
+            ));
+        };
+        if ent != ELF64_REL_SIZE as u64 {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_BAD_RELOC_STRIDE",
+                format!(
+                    "ELF dynamic table sets noncanonical DT_RELENT={ent} (expected exact ABI size {ELF64_REL_SIZE})"
+                ),
+            ));
+        }
+    }
+
     Ok(())
 }
 
@@ -1378,16 +1547,39 @@ fn validate_symtab_stride(
 
 #[derive(Clone, Copy, Debug)]
 enum SymbolTableStrtab<'a> {
-    /// Loader-mapped authoritative `DT_STRTAB`/`DT_STRSZ` bytes for `.dynsym`.
-    /// Every symbol `0..sym_count` MUST have a valid NUL-terminated UTF-8 name within this slice
-    /// (`E_PCC_ELF_INVALID_DYNSTR_NAME`).
-    StrictMappedDynstr(&'a [u8]),
+    /// Pre-indexed loader-mapped authoritative `DT_STRTAB`/`DT_STRSZ` table for `.dynsym`.
+    /// Every symbol `0..sym_count` MUST have a valid NUL-terminated UTF-8 name within this table
+    /// (`E_PCC_ELF_INVALID_DYNSTR_NAME`), validated in O(1) per symbol after an O(dynstr_len) prepass.
+    StrictMappedDynstr(&'a ValidatedDynstr<'a>),
     /// Linked `SHT_STRTAB` section for offline `.symtab` inspection.
     SectionStrtab,
 }
 
-fn symbol_is_loader_exportable(st_shndx_raw: u16, st_bind: u8, st_vis: u8) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SymbolAddressMode {
+    /// Loaded `ET_DYN` / `ET_EXEC` virtual address: `st_value == 0` is forbidden
+    /// (`E_PCC_ELF_SYMBOL_ZERO_VADDR`), matching glibc 2.42 `elf/dl-lookup.c:68-90` (`check_match`).
+    LoadedVirtualAddress,
+    /// Relocatable `ET_REL` section-relative offset: `st_value == 0` is valid.
+    RelocatableSectionOffset,
+}
+
+/// Shared glibc 2.42 `check_match` candidate predicate (`elf/dl-lookup.c:68-90`) used identically
+/// by BOTH SysV `DT_HASH` and GNU `DT_GNU_HASH` dynamic symbol lookup.
+///
+/// Requires a defined (`st_shndx != SHN_UNDEF`), non-zero-valued (`st_value != 0`),
+/// global/weak (`STB_GLOBAL | STB_WEAK`), default/protected-visibility
+/// (`STV_DEFAULT | STV_PROTECTED`) symbol.
+fn is_glibc_exportable_dynamic_symbol(
+    st_info: u8,
+    st_other: u8,
+    st_shndx_raw: u16,
+    st_value: u64,
+) -> bool {
+    let st_bind = st_info >> 4;
+    let st_vis = st_other & 0x03;
     st_shndx_raw != SHN_UNDEF
+        && st_value != 0
         && matches!(st_bind, STB_GLOBAL | STB_WEAK)
         && matches!(st_vis, STV_DEFAULT | STV_PROTECTED)
 }
@@ -1396,6 +1588,7 @@ fn validate_exported_func_symbol(
     sym: &ResolvedSymbol,
     fn_name: &str,
     table_label: &str,
+    addr_mode: SymbolAddressMode,
 ) -> Result<(), PccElfError> {
     if sym.st_bind != STB_GLOBAL || sym.st_type != STT_FUNC || sym.st_vis != STV_DEFAULT {
         return Err(PccElfError::new(
@@ -1403,6 +1596,14 @@ fn validate_exported_func_symbol(
             format!(
                 "symbol `{fn_name}` in {table_label} is not a strictly exported default-visibility global function (st_bind={}, st_type={}, st_vis={}; required STB_GLOBAL={STB_GLOBAL}, STT_FUNC={STT_FUNC}, STV_DEFAULT={STV_DEFAULT})",
                 sym.st_bind, sym.st_type, sym.st_vis
+            ),
+        ));
+    }
+    if matches!(addr_mode, SymbolAddressMode::LoadedVirtualAddress) && sym.st_value == 0 {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_SYMBOL_ZERO_VADDR",
+            format!(
+                "symbol `{fn_name}` in {table_label} has forbidden st_value == 0 in loaded ET_DYN/ET_EXEC image (glibc check_match rejects zero-valued non-absolute/non-TLS symbols)"
             ),
         ));
     }
@@ -1475,13 +1676,8 @@ fn find_symbol_in_table(
         let st_type = st_info & 0x0f;
         let st_vis = st_other & 0x03;
         let sym_name = match strtab_mode {
-            SymbolTableStrtab::StrictMappedDynstr(mapped_dynstr) => {
-                Some(read_dynstr_cstr_strict(
-                    mapped_dynstr,
-                    st_name,
-                    sym_idx,
-                    table_label,
-                )?)
+            SymbolTableStrtab::StrictMappedDynstr(validated_dynstr) => {
+                Some(validated_dynstr.get_cstr(st_name, sym_idx, table_label)?)
             }
             SymbolTableStrtab::SectionStrtab => {
                 section_strtab.and_then(|s| read_cstr(s, st_name))
@@ -1628,7 +1824,7 @@ impl<'a> ValidatedSysvHash<'a> {
     fn lookup_symbol_index(
         &self,
         dynsym: &Elf64ShdrFull<'_>,
-        mapped_dynstr: &[u8],
+        validated_dynstr: &ValidatedDynstr<'_>,
         fn_name: &str,
     ) -> Result<Option<usize>, PccElfError> {
         let h = elf_hash(fn_name.as_bytes());
@@ -1695,10 +1891,16 @@ impl<'a> ValidatedSysvHash<'a> {
                     "truncated Elf64_Sym.st_shndx during DT_HASH lookup",
                 )
             })?;
-            let st_bind = st_info >> 4;
-            let st_vis = st_other & 0x03;
-            let sym_name = read_dynstr_cstr_strict(mapped_dynstr, st_name, cur, ".dynsym")?;
-            if symbol_is_loader_exportable(st_shndx_raw, st_bind, st_vis) && sym_name == fn_name {
+            let st_value = read_u64_le(dynsym.data, sym_base + 8).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_SYMTAB_INVALID",
+                    "truncated Elf64_Sym.st_value during DT_HASH lookup",
+                )
+            })?;
+            let sym_name = validated_dynstr.get_cstr(st_name, cur, ".dynsym")?;
+            if is_glibc_exportable_dynamic_symbol(st_info, st_other, st_shndx_raw, st_value)
+                && sym_name == fn_name
+            {
                 return Ok(Some(cur));
             }
             let c_off = self
@@ -1735,7 +1937,7 @@ impl<'a> ValidatedGnuHash<'a> {
     fn lookup_symbol_index(
         &self,
         dynsym: &Elf64ShdrFull<'_>,
-        mapped_dynstr: &[u8],
+        validated_dynstr: &ValidatedDynstr<'_>,
         fn_name: &str,
     ) -> Result<Option<usize>, PccElfError> {
         let h = gnu_hash(fn_name.as_bytes());
@@ -1863,10 +2065,14 @@ impl<'a> ValidatedGnuHash<'a> {
                         "truncated Elf64_Sym.st_shndx during DT_GNU_HASH lookup",
                     )
                 })?;
-                let st_bind = st_info >> 4;
-                let st_vis = st_other & 0x03;
-                let sym_name = read_dynstr_cstr_strict(mapped_dynstr, st_name, cur, ".dynsym")?;
-                if symbol_is_loader_exportable(st_shndx_raw, st_bind, st_vis)
+                let st_value = read_u64_le(dynsym.data, sym_base + 8).ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_SYMTAB_INVALID",
+                        "truncated Elf64_Sym.st_value during DT_GNU_HASH lookup",
+                    )
+                })?;
+                let sym_name = validated_dynstr.get_cstr(st_name, cur, ".dynsym")?;
+                if is_glibc_exportable_dynamic_symbol(st_info, st_other, st_shndx_raw, st_value)
                     && sym_name == fn_name
                 {
                     return Ok(Some(cur));
@@ -1894,12 +2100,12 @@ impl<'a> ValidatedDynsymHashTables<'a> {
     fn verify_lookup_agreement(
         &self,
         dynsym: &Elf64ShdrFull<'_>,
-        mapped_dynstr: &[u8],
+        validated_dynstr: &ValidatedDynstr<'_>,
         fn_name: &str,
         expected_sym_idx: usize,
     ) -> Result<(), PccElfError> {
         if let Some(sysv) = self.sysv {
-            let resolved = sysv.lookup_symbol_index(dynsym, mapped_dynstr, fn_name)?;
+            let resolved = sysv.lookup_symbol_index(dynsym, validated_dynstr, fn_name)?;
             if resolved != Some(expected_sym_idx) {
                 return Err(PccElfError::new(
                     "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
@@ -1910,7 +2116,7 @@ impl<'a> ValidatedDynsymHashTables<'a> {
             }
         }
         if let Some(gnu) = self.gnu {
-            let resolved = gnu.lookup_symbol_index(dynsym, mapped_dynstr, fn_name)?;
+            let resolved = gnu.lookup_symbol_index(dynsym, validated_dynstr, fn_name)?;
             if resolved != Some(expected_sym_idx) {
                 return Err(PccElfError::new(
                     "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
@@ -2637,24 +2843,6 @@ struct LoaderMetadataRange {
     span: VaddrInterval,
 }
 
-fn sort_and_merge_vaddr_intervals(mut intervals: Vec<VaddrInterval>) -> Vec<VaddrInterval> {
-    if intervals.is_empty() {
-        return intervals;
-    }
-    intervals.sort_unstable_by_key(|iv| (iv.start, iv.end));
-    let mut merged: Vec<VaddrInterval> = Vec::with_capacity(intervals.len());
-    for iv in intervals {
-        if let Some(last) = merged.last_mut() {
-            if iv.start <= last.end {
-                last.end = last.end.max(iv.end);
-                continue;
-            }
-        }
-        merged.push(iv);
-    }
-    merged
-}
-
 fn sort_and_merge_loader_metadata(
     mut ranges: Vec<LoaderMetadataRange>,
 ) -> Vec<LoaderMetadataRange> {
@@ -2677,7 +2865,10 @@ fn sort_and_merge_loader_metadata(
 
 #[derive(Clone, Debug)]
 struct DynamicRelocDestPolicy {
-    /// Sorted, non-overlapping, merged writable non-executable (`PF_W && !PF_X`) `PT_LOAD` ranges.
+    /// Sorted, strictly disjoint, NON-merged writable non-executable (`PF_W && !PF_X`) `PT_LOAD`
+    /// segments. Keeping each original `PT_LOAD` segment unmerged guarantees a single relocation
+    /// write cannot span the seam between two adjacent `PT_LOAD` segments while preserving
+    /// O(log m) `partition_point` lookup.
     writable_nonexec_loads: Vec<VaddrInterval>,
     /// Sorted, non-overlapping, merged loader-consumed metadata ranges.
     protected_metadata: Vec<LoaderMetadataRange>,
@@ -2685,11 +2876,18 @@ struct DynamicRelocDestPolicy {
 
 impl DynamicRelocDestPolicy {
     fn new(
-        writable_nonexec_loads: Vec<VaddrInterval>,
+        mut writable_nonexec_loads: Vec<VaddrInterval>,
         protected_metadata: Vec<LoaderMetadataRange>,
     ) -> Self {
+        writable_nonexec_loads.sort_unstable_by_key(|iv| (iv.start, iv.end));
+        debug_assert!(
+            writable_nonexec_loads
+                .windows(2)
+                .all(|win| win[0].end <= win[1].start),
+            "DynamicRelocDestPolicy requires pairwise disjoint writable PT_LOAD intervals"
+        );
         Self {
-            writable_nonexec_loads: sort_and_merge_vaddr_intervals(writable_nonexec_loads),
+            writable_nonexec_loads,
             protected_metadata: sort_and_merge_loader_metadata(protected_metadata),
         }
     }
@@ -2700,7 +2898,7 @@ impl DynamicRelocDestPolicy {
         r_type: u32,
         reloc_table_label: &str,
     ) -> Result<(), PccElfError> {
-        // O(log m) containment check over sorted, disjoint merged writable PT_LOAD intervals.
+        // O(log m) containment check over sorted, disjoint, non-merged writable PT_LOAD segments.
         let load_idx = self
             .writable_nonexec_loads
             .partition_point(|seg| seg.start <= write_span.start);
@@ -2911,7 +3109,7 @@ fn scan_reloc_table(
             }
         }
         if let RelocTablePolicy::DynamicSelfContained(dest_policy) = policy {
-            if r_type != R_X86_64_NONE && !(r_type == R_X86_64_RELATIVE && r_sym == 0) {
+            if !(matches!(r_type, R_X86_64_NONE | R_X86_64_RELATIVE) && r_sym == 0) {
                 return Err(PccElfError::new(
                     "E_PCC_ELF_EXTERNAL_RELOC_FORBIDDEN",
                     format!(
@@ -3135,7 +3333,9 @@ fn extract_elf_symbol_text_impl(
                     exec_load_count += 1;
                 }
             }
-            PT_GNU_STACK if (ph.p_flags & PF_X) != 0 => {
+            PT_NULL | PT_DYNAMIC | PT_NOTE | PT_PHDR | PT_GNU_EH_FRAME | PT_GNU_PROPERTY => {}
+            PT_GNU_STACK if (ph.p_flags & PF_X) == 0 => {}
+            PT_GNU_STACK => {
                 return Err(PccElfError::new(
                     "E_PCC_EXEC_STACK_FORBIDDEN",
                     format!(
@@ -3150,14 +3350,50 @@ fn extract_elf_symbol_text_impl(
                     format!("ELF contains forbidden PT_TLS segment {idx}"),
                 ));
             }
-            _ => {}
+            PT_INTERP => {
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_INTERP_FORBIDDEN",
+                    format!("ELF contains forbidden PT_INTERP program header {idx}"),
+                ));
+            }
+            PT_GNU_RELRO => {
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_UNSUPPORTED_PHDR",
+                    format!(
+                        "ELF contains unsupported/forbidden PT_GNU_RELRO program header {idx} (p_type=0x{:x})",
+                        ph.p_type
+                    ),
+                ));
+            }
+            other => {
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_UNSUPPORTED_PHDR",
+                    format!(
+                        "ELF contains unsupported/non-allowlisted program header {idx} (p_type=0x{other:x})"
+                    ),
+                ));
+            }
         }
     }
-    // Reject overlapping PT_LOAD byte ranges (`E_PCC_OVERLAPPING_PT_LOAD`) AND overlapping
-    // 4 KiB page-rounded virtual ranges (`E_PCC_ELF_PAGE_OVERLAP`) in O(n log n) time (R26 P2 #3).
-    // Check exact byte overlaps in Pass 1 before 4 KiB page overlaps in Pass 2 so any byte
-    // overlap always reports `E_PCC_OVERLAPPING_PT_LOAD`.
-    load_ranges.sort_unstable_by_key(|&(idx, start, end, _, _)| (start, end, idx));
+    // P1-5 (R31): Walk `PT_LOAD` entries in their ORIGINAL program-header order (matching glibc
+    // `dl-load.c:1255-1268` / `dl-map-segments.h:83-150`) and enforce in O(n) time:
+    //   1. Non-decreasing `p_vaddr` (`E_PCC_ELF_PT_LOAD_UNORDERED` on any descending `p_vaddr`),
+    //   2. Strictly ascending byte-range disjointness (`prev_end <= cur_start`, implying
+    //      `prev_start < prev_end <= cur_start`, else `E_PCC_OVERLAPPING_PT_LOAD`),
+    //   3. 4 KiB page-rounded disjointness (`prev_page_end <= cur_page_start`, else
+    //      `E_PCC_ELF_PAGE_OVERLAP`).
+    for win in load_ranges.windows(2) {
+        let (prev_idx, prev_start, _, _, _) = win[0];
+        let (cur_idx, cur_start, _, _, _) = win[1];
+        if cur_start < prev_start {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_PT_LOAD_UNORDERED",
+                format!(
+                    "PT_LOAD segment {cur_idx} (p_vaddr=0x{cur_start:x}) appears out of ascending order after PT_LOAD segment {prev_idx} (p_vaddr=0x{prev_start:x})"
+                ),
+            ));
+        }
+    }
     for win in load_ranges.windows(2) {
         let (prev_idx, prev_start, prev_end, _, _) = win[0];
         let (cur_idx, cur_start, cur_end, _, _) = win[1];
@@ -3491,13 +3727,14 @@ fn extract_loader_view_symbol_text(
 
     let validated_hashes =
         validate_dynsym_hash_tables(elf_bytes, &elf.phdrs, &dyn_info, dt_symtab, dynsym_count)?;
+    let validated_dynstr = ValidatedDynstr::new(mapped_dynstr);
 
     let dyn_sym = find_symbol_in_table(
         elf,
         dynsym,
         fn_name,
         ".dynsym",
-        SymbolTableStrtab::StrictMappedDynstr(mapped_dynstr),
+        SymbolTableStrtab::StrictMappedDynstr(&validated_dynstr),
     )?
     .ok_or_else(|| {
         PccElfError::new(
@@ -3506,9 +3743,14 @@ fn extract_loader_view_symbol_text(
         )
     })?;
 
-    validate_exported_func_symbol(&dyn_sym, fn_name, ".dynsym")?;
+    validate_exported_func_symbol(
+        &dyn_sym,
+        fn_name,
+        ".dynsym",
+        SymbolAddressMode::LoadedVirtualAddress,
+    )?;
 
-    validated_hashes.verify_lookup_agreement(dynsym, mapped_dynstr, fn_name, dyn_sym.sym_idx)?;
+    validated_hashes.verify_lookup_agreement(dynsym, &validated_dynstr, fn_name, dyn_sym.sym_idx)?;
 
     if dyn_sym.st_size == 0 {
         return Err(PccElfError::new(
@@ -3656,7 +3898,12 @@ fn extract_loader_view_symbol_text(
                     sym_sec.name,
                     SymbolTableStrtab::SectionStrtab,
                 )? {
-                    validate_exported_func_symbol(&static_sym, fn_name, sym_sec.name)?;
+                    validate_exported_func_symbol(
+                        &static_sym,
+                        fn_name,
+                        sym_sec.name,
+                        SymbolAddressMode::LoadedVirtualAddress,
+                    )?;
                     if static_sym.st_value != dyn_sym.st_value
                         || static_sym.st_size != dyn_sym.st_size
                         || static_sym.sec_idx != dyn_sym.sec_idx
@@ -3777,13 +4024,34 @@ fn extract_loader_view_symbol_text(
         }
     }
 
-    let mut loader_metadata: Vec<LoaderMetadataRange> = Vec::new();
-    if let Some(span) = VaddrInterval::from_len(dyn_ph.p_vaddr, dyn_ph.p_memsz, "PT_DYNAMIC")? {
-        loader_metadata.push(LoaderMetadataRange {
-            label: "PT_DYNAMIC",
-            span,
-        });
+    let pt_dynamic_span =
+        VaddrInterval::from_len(dyn_ph.p_vaddr, dyn_ph.p_memsz, "PT_DYNAMIC")?.ok_or_else(
+            || {
+                PccElfError::new(
+                    "E_PCC_LOADER_VIEW_MISMATCH",
+                    "PT_DYNAMIC has empty virtual address span",
+                )
+            },
+        )?;
+    let dyn_in_single_pt_load = elf.phdrs.iter().any(|ph| {
+        ph.p_type == PT_LOAD
+            && ph
+                .p_vaddr
+                .checked_add(ph.p_memsz)
+                .and_then(|end| VaddrInterval::new(ph.p_vaddr, end))
+                .is_some_and(|seg| seg.contains(pt_dynamic_span))
+    });
+    if !dyn_in_single_pt_load {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            format!(
+                "PT_DYNAMIC [0x{:x}, 0x{:x}) is not wholly contained in a single PT_LOAD segment",
+                pt_dynamic_span.start, pt_dynamic_span.end
+            ),
+        ));
     }
+
+    let mut loader_metadata: Vec<LoaderMetadataRange> = Vec::new();
     if let (Some(addr), Some(sz)) = (dyn_info.dt_rela, dyn_info.dt_relasz) {
         if let Some(span) = VaddrInterval::from_len(addr, sz, "DT_RELA")? {
             loader_metadata.push(LoaderMetadataRange {
@@ -3884,12 +4152,47 @@ fn extract_loader_view_symbol_text(
         }
     }
 
+    // P1-4 (R31): Enforce strict disjointness of `PT_DYNAMIC` from certified function code AND
+    // EVERY other loader-consumed metadata interval (`E_PCC_ELF_DYNAMIC_OVERLAPS_METADATA`),
+    // defeating glibc `get-dynamic-info.h:70-112` in-place pointer adjustment aliasing attacks.
+    if let Some(fn_span) = VaddrInterval::new(fn_start, fn_end) {
+        if pt_dynamic_span.overlaps(fn_span) {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_DYNAMIC_OVERLAPS_METADATA",
+                format!(
+                    "PT_DYNAMIC [0x{:x}, 0x{:x}) overlaps certified function `{fn_name}` [0x{:x}, 0x{:x})",
+                    pt_dynamic_span.start, pt_dynamic_span.end, fn_span.start, fn_span.end
+                ),
+            ));
+        }
+    }
+    for meta in &loader_metadata {
+        if pt_dynamic_span.overlaps(meta.span) {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_DYNAMIC_OVERLAPS_METADATA",
+                format!(
+                    "PT_DYNAMIC [0x{:x}, 0x{:x}) overlaps loader-consumed metadata `{}` [0x{:x}, 0x{:x})",
+                    pt_dynamic_span.start,
+                    pt_dynamic_span.end,
+                    meta.label,
+                    meta.span.start,
+                    meta.span.end
+                ),
+            ));
+        }
+    }
+    loader_metadata.push(LoaderMetadataRange {
+        label: "PT_DYNAMIC",
+        span: pt_dynamic_span,
+    });
+
     let reloc_dest_policy = DynamicRelocDestPolicy::new(writable_nonexec_loads, loader_metadata);
 
     // Scan authoritative loader-view `DT_RELA` and `DT_REL` tables directly via `PT_LOAD` FIRST
-    // (preserving `DT_RELACOUNT`/`DT_RELCOUNT` prefix validation before section-header scans;
-    // `DT_JMPREL` / PLT/GOT tags are already rejected fail-closed in `scan_dynamic_entries`).
-    validate_dynamic_reloc_counts(&dyn_info)?;
+    // (preserving `DT_RELACOUNT`/`DT_RELCOUNT` prefix validation & relocation-tag group checks
+    // before section-header scans; `DT_JMPREL` / PLT/GOT tags are already rejected fail-closed in
+    // `scan_dynamic_entries`).
+    validate_dynamic_reloc_groups_and_counts(&dyn_info)?;
     if let (Some(addr), Some(sz)) = (dyn_info.dt_rela, dyn_info.dt_relasz) {
         if sz > 0 {
             let ent = match dyn_info.dt_relaent {
@@ -4060,7 +4363,12 @@ fn extract_relocatable_symbol_text(
             format!("defined symbol `{fn_name}` not found in ELF .symtab"),
         )
     })?;
-    validate_exported_func_symbol(&sym, fn_name, ".symtab")?;
+    validate_exported_func_symbol(
+        &sym,
+        fn_name,
+        ".symtab",
+        SymbolAddressMode::RelocatableSectionOffset,
+    )?;
     for sym_sec in &elf.sections {
         if matches!(sym_sec.sh_type, SHT_SYMTAB | SHT_DYNSYM) && sym_sec.index != symtab.index {
             scan_symbol_table_for_ifunc(elf, sym_sec, sym_sec.name)?;
@@ -8344,6 +8652,16 @@ mod tests {
                 p_align,
             );
         }
+        write_phdr(
+            &mut ph_buf,
+            PT_LOAD,
+            4 | PF_W,
+            dynamic_off as u64,
+            dynamic_off as u64,
+            rw_filesz,
+            rw_filesz,
+            0x1000,
+        );
         if opts.multiple_exec_segments {
             write_phdr(
                 &mut ph_buf,
@@ -8356,16 +8674,6 @@ mod tests {
                 0x1000,
             );
         }
-        write_phdr(
-            &mut ph_buf,
-            PT_LOAD,
-            4 | PF_W,
-            dynamic_off as u64,
-            dynamic_off as u64,
-            rw_filesz,
-            rw_filesz,
-            0x1000,
-        );
         if let Some((true, sec_off, sec_len)) = second_dyn_span {
             write_phdr(
                 &mut ph_buf,
@@ -11135,31 +11443,50 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
         // Build a tiny 192-byte ELF64 buffer (64B Ehdr + 2 * 64B Shdr) whose extended program
         // header count (`e_phnum = PN_XNUM = 0xffff`, `shdr[0].sh_info = 0x1000_0000`) claims
         // 268,435,456 program headers (~15 GiB of Elf64Phdr!). Validation MUST fail cleanly
-        // with `E_PCC_NOT_ELF64` BEFORE any `Vec::with_capacity(phnum)` allocation.
-        let build_tiny_xnum_elf = |phoff: u64, phentsize: u16, sh0_info_phnum: u32| -> Vec<u8> {
-            let mut buf = vec![0u8; ELF64_EHDR_SIZE + 2 * ELF64_SHDR_MIN_SIZE];
-            buf[0..4].copy_from_slice(&ELF_MAGIC);
-            buf[4] = ELFCLASS64;
-            buf[5] = ELFDATA2LSB;
-            buf[6] = 1; // EV_CURRENT
-            buf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
-            buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
-            buf[32..40].copy_from_slice(&phoff.to_le_bytes());
-            buf[40..48].copy_from_slice(&(ELF64_EHDR_SIZE as u64).to_le_bytes()); // e_shoff = 64
-            buf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes()); // e_ehsize
-            buf[54..56].copy_from_slice(&phentsize.to_le_bytes());
-            buf[56..58].copy_from_slice(&PN_XNUM.to_le_bytes()); // e_phnum = 0xffff
-            buf[58..60].copy_from_slice(&(ELF64_SHDR_MIN_SIZE as u16).to_le_bytes()); // e_shentsize
-            buf[60..62].copy_from_slice(&2u16.to_le_bytes()); // e_shnum = 2
-            buf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx = 1
-            // Section header 0 starts at offset 64; sh_info is at +44..+48.
-            let sh0_base = ELF64_EHDR_SIZE;
-            buf[sh0_base + 44..sh0_base + 48].copy_from_slice(&sh0_info_phnum.to_le_bytes());
-            buf
-        };
+        // BEFORE any `Vec::with_capacity(phnum)` allocation:
+        // - For `ET_DYN`/`ET_EXEC` (R31 P0), `PN_XNUM` fails closed unconditionally with
+        //   `E_PCC_ELF_PN_XNUM_FORBIDDEN` BEFORE consulting section header 0.
+        // - For `ET_REL`, extent bounds reject with `E_PCC_NOT_ELF64` before allocation.
+        let build_tiny_xnum_elf =
+            |e_type: u16, phoff: u64, phentsize: u16, sh0_info_phnum: u32| -> Vec<u8> {
+                let mut buf = vec![0u8; ELF64_EHDR_SIZE + 2 * ELF64_SHDR_MIN_SIZE];
+                buf[0..4].copy_from_slice(&ELF_MAGIC);
+                buf[4] = ELFCLASS64;
+                buf[5] = ELFDATA2LSB;
+                buf[6] = 1; // EV_CURRENT
+                buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+                buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+                buf[32..40].copy_from_slice(&phoff.to_le_bytes());
+                buf[40..48].copy_from_slice(&(ELF64_EHDR_SIZE as u64).to_le_bytes()); // e_shoff = 64
+                buf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes()); // e_ehsize
+                buf[54..56].copy_from_slice(&phentsize.to_le_bytes());
+                buf[56..58].copy_from_slice(&PN_XNUM.to_le_bytes()); // e_phnum = 0xffff
+                buf[58..60].copy_from_slice(&(ELF64_SHDR_MIN_SIZE as u16).to_le_bytes()); // e_shentsize
+                buf[60..62].copy_from_slice(&2u16.to_le_bytes()); // e_shnum = 2
+                buf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx = 1
+                // Section header 0 starts at offset 64; sh_info is at +44..+48.
+                let sh0_base = ELF64_EHDR_SIZE;
+                buf[sh0_base + 44..sh0_base + 48].copy_from_slice(&sh0_info_phnum.to_le_bytes());
+                buf
+            };
 
-        // Case 1: e_phoff = 64, e_phentsize = 56, extended phnum = 0x1000_0000 -> bounds error, no OOM.
-        let oob_elf = build_tiny_xnum_elf(64, 56, 0x1000_0000);
+        // ET_DYN / ET_EXEC: unconditional PN_XNUM rejection before consulting section 0 or allocating.
+        for e_type in [ET_DYN, ET_EXEC] {
+            let dyn_xnum = build_tiny_xnum_elf(e_type, 64, 56, 0x1000_0000);
+            assert_eq!(
+                parse_elf64_full(&dyn_xnum).unwrap_err().code,
+                "E_PCC_ELF_PN_XNUM_FORBIDDEN"
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&dyn_xnum, "sum_ab")
+                    .unwrap_err()
+                    .code,
+                "E_PCC_ELF_PN_XNUM_FORBIDDEN"
+            );
+        }
+
+        // ET_REL: extended phnum=0x1000_0000 validates bounds before allocation (no OOM).
+        let oob_elf = build_tiny_xnum_elf(ET_REL, 64, 56, 0x1000_0000);
         let err_oob = parse_elf64_full(&oob_elf)
             .expect_err("extended phnum=0x1000_0000 on tiny buffer must reject before allocation");
         assert_eq!(err_oob.code, "E_PCC_NOT_ELF64");
@@ -11170,15 +11497,13 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             "E_PCC_NOT_ELF64"
         );
 
-        // Case 2: e_phoff = 0 with extended phnum = 0x1000_0000 -> also rejects before allocation.
-        let null_phoff_elf = build_tiny_xnum_elf(0, 56, 0x1000_0000);
+        let null_phoff_elf = build_tiny_xnum_elf(ET_REL, 0, 56, 0x1000_0000);
         let err_null = parse_elf64_full(&null_phoff_elf)
             .expect_err("non-zero extended phnum with e_phoff=0 must reject before allocation");
         assert_eq!(err_null.code, "E_PCC_NOT_ELF64");
 
-        // Case 3: non-56 e_phentsize (both < 56 and > 56) rejects before allocation.
         for bad_phentsize in [0u16, 40u16, 64u16] {
-            let bad_ent_elf = build_tiny_xnum_elf(64, bad_phentsize, 0x1000_0000);
+            let bad_ent_elf = build_tiny_xnum_elf(ET_REL, 64, bad_phentsize, 0x1000_0000);
             let err_ent = parse_elf64_full(&bad_ent_elf)
                 .expect_err("non-56 e_phentsize must reject before allocation");
             assert_eq!(err_ent.code, "E_PCC_NOT_ELF64");
@@ -12495,11 +12820,12 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 (dynsym.data.len() / ELF64_SYM_SIZE) as u64,
             )
             .unwrap();
+            let validated_dynstr = ValidatedDynstr::new(dynstr.data);
             assert_eq!(
                 hashes
                     .sysv
                     .unwrap()
-                    .lookup_symbol_index(dynsym, dynstr.data, "sum_ab")
+                    .lookup_symbol_index(dynsym, &validated_dynstr, "sum_ab")
                     .unwrap(),
                 None,
                 "SysV DT_HASH lookup must skip non-exportable {label} symbol"
@@ -12508,7 +12834,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 hashes
                     .gnu
                     .unwrap()
-                    .lookup_symbol_index(dynsym, dynstr.data, "sum_ab")
+                    .lookup_symbol_index(dynsym, &validated_dynstr, "sum_ab")
                     .unwrap(),
                 None,
                 "GNU DT_GNU_HASH lookup must skip non-exportable {label} symbol"
@@ -12779,13 +13105,13 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
 
     #[test]
     fn r30_p2_c_reloc_dest_policy_sorted_merged_binary_search_intervals() {
-        // Construct unsorted, overlapping, and touching writable loads & protected metadata ranges.
+        // Construct unsorted, disjoint, touching writable loads (NOT merged — R31 P2-2) and
+        // unsorted, overlapping, and touching protected metadata ranges (merged for O(log m)).
         let policy = DynamicRelocDestPolicy::new(
             vec![
                 VaddrInterval { start: 0x5000, end: 0x6000 },
                 VaddrInterval { start: 0x2000, end: 0x2400 },
                 VaddrInterval { start: 0x2400, end: 0x2800 }, // adjacent to [0x2000, 0x2400)
-                VaddrInterval { start: 0x2200, end: 0x2600 }, // overlapping interior
             ],
             vec![
                 LoaderMetadataRange {
@@ -12807,11 +13133,13 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             ],
         );
 
-        // Verify intervals were collapsed to exact sorted disjoint spans.
+        // Verify writable PT_LOAD intervals stay unmerged in sorted order while protected
+        // metadata ranges are collapsed to exact sorted disjoint spans.
         assert_eq!(
             policy.writable_nonexec_loads,
             vec![
-                VaddrInterval { start: 0x2000, end: 0x2800 },
+                VaddrInterval { start: 0x2000, end: 0x2400 },
+                VaddrInterval { start: 0x2400, end: 0x2800 },
                 VaddrInterval { start: 0x5000, end: 0x6000 },
             ]
         );
@@ -12825,15 +13153,34 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             VaddrInterval { start: 0x5100, end: 0x5140 }
         );
 
-        // Exact boundary checks:
-        // - Inside merged writable load spanning the former seam 0x2400 -> Ok!
+        // Exact boundary checks (R31 P2-2):
+        // - Write spanning the seam 0x2400 between two touching writable PT_LOAD segments MUST be REJECTED!
+        assert_eq!(
+            policy
+                .check_write_interval(
+                    VaddrInterval { start: 0x23fc, end: 0x2404 },
+                    R_X86_64_RELATIVE,
+                    "DT_RELA",
+                )
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_RELOC_NONWRITABLE_DEST"
+        );
+        // - Writes wholly within the first segment (ending at 0x2400) or second segment (starting at 0x2400) -> Ok!
         policy
             .check_write_interval(
-                VaddrInterval { start: 0x23fc, end: 0x2404 },
+                VaddrInterval { start: 0x23f8, end: 0x2400 },
                 R_X86_64_RELATIVE,
                 "DT_RELA",
             )
-            .expect("write spanning merged adjacent writable loads must succeed");
+            .expect("write wholly within first adjacent writable load must succeed");
+        policy
+            .check_write_interval(
+                VaddrInterval { start: 0x2400, end: 0x2408 },
+                R_X86_64_RELATIVE,
+                "DT_RELA",
+            )
+            .expect("write wholly within second adjacent writable load must succeed");
         // - Exact right after protected metadata [0x2000, 0x21c0) -> Ok!
         policy
             .check_write_interval(
@@ -12874,9 +13221,10 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 .code,
             "E_PCC_ELF_RELOC_OVERWRITES_LOADER_METADATA"
         );
-        // - Completely outside writable loads (before first, in gap, or spilling past end) -> NONWRITABLE error!
+        // - Completely outside writable loads (before first, across seam, in gap, or spilling past end) -> NONWRITABLE error!
         for bad_span in [
             VaddrInterval { start: 0x1ff8, end: 0x2000 },
+            VaddrInterval { start: 0x23ff, end: 0x2401 },
             VaddrInterval { start: 0x27fc, end: 0x2804 },
             VaddrInterval { start: 0x3000, end: 0x3008 },
             VaddrInterval { start: 0x5ff9, end: 0x6001 },
@@ -12889,6 +13237,759 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 "E_PCC_ELF_RELOC_NONWRITABLE_DEST",
                 "expected E_PCC_ELF_RELOC_NONWRITABLE_DEST for {bad_span:?}"
             );
+        }
+    }
+
+    #[test]
+    fn r31_p0_rejects_pn_xnum_in_dynamic_and_exec_loader_view() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+        assert!(reject_pn_xnum_for_loader_view(5).is_ok());
+        assert_eq!(
+            reject_pn_xnum_for_loader_view(PN_XNUM).unwrap_err().code,
+            "E_PCC_ELF_PN_XNUM_FORBIDDEN"
+        );
+
+        let clean = build_synthetic_elf64_dyn("sum_ab", &code, &SyntheticDynOpts::default());
+        assert_eq!(extract_elf_symbol_text(&clean, "sum_ab").unwrap().bytes, code);
+
+        // Rewrite `e_phnum = PN_XNUM (0xffff)` and store the real program header count in
+        // `shdr[0].sh_info` (which pre-R31 `parse_elf64_full` used to accept!).
+        // Both `ET_DYN` and `ET_EXEC` MUST fail closed unconditionally with
+        // `E_PCC_ELF_PN_XNUM_FORBIDDEN` across EVERY loader-view entry point.
+        for (label, e_type) in [("ET_DYN", ET_DYN), ("ET_EXEC", ET_EXEC)] {
+            let mut xnum_elf = clean.clone();
+            let real_phnum = read_u16_le(&xnum_elf, 56).unwrap();
+            let shoff = read_u64_le(&xnum_elf, 40).unwrap() as usize;
+            xnum_elf[16..18].copy_from_slice(&e_type.to_le_bytes());
+            xnum_elf[56..58].copy_from_slice(&PN_XNUM.to_le_bytes());
+            xnum_elf[shoff + 44..shoff + 48].copy_from_slice(&u32::from(real_phnum).to_le_bytes());
+
+            assert_eq!(
+                extract_elf_symbol_text(&xnum_elf, "sum_ab")
+                    .unwrap_err()
+                    .code,
+                "E_PCC_ELF_PN_XNUM_FORBIDDEN",
+                "extract_elf_symbol_text must reject PN_XNUM for {label}"
+            );
+            assert_eq!(
+                extract_elf_symbol_text_with_max_bytes(&xnum_elf, "sum_ab", MAX_PCC_TEXT_BYTES)
+                    .unwrap_err()
+                    .code,
+                "E_PCC_ELF_PN_XNUM_FORBIDDEN",
+                "extract_elf_symbol_text_with_max_bytes must reject PN_XNUM for {label}"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &xnum_elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                "E_PCC_ELF_PN_XNUM_FORBIDDEN",
+                "extract_elf_dynamic_symbol_text_loader_view_only must reject PN_XNUM for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn r31_p1_3_rejects_zero_st_value_dynamic_func_and_skips_in_hash_lookup() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+
+        // 1. Direct shared candidate predicate check.
+        assert!(!is_glibc_exportable_dynamic_symbol(
+            (STB_GLOBAL << 4) | STT_FUNC,
+            STV_DEFAULT,
+            3,
+            0
+        ));
+        assert!(is_glibc_exportable_dynamic_symbol(
+            (STB_GLOBAL << 4) | STT_FUNC,
+            STV_DEFAULT,
+            3,
+            0x1000
+        ));
+
+        // 2. Construct an ET_DYN where `sum_ab` (STB_GLOBAL|STT_FUNC|STV_DEFAULT) has `st_value == 0`
+        //    mapped inside a file-backed executable PT_LOAD starting at vaddr 0, with both
+        //    DT_HASH and DT_GNU_HASH pointing to it.
+        let h_gnu = gnu_hash(b"sum_ab");
+        let bloom_word: u64 = (1u64 << (h_gnu % 64)) | (1u64 << ((h_gnu >> 6) % 64));
+        let mut gnu_hash_buf = Vec::new();
+        gnu_hash_buf.extend_from_slice(&1u32.to_le_bytes()); // nbuckets
+        gnu_hash_buf.extend_from_slice(&1u32.to_le_bytes()); // symoffset
+        gnu_hash_buf.extend_from_slice(&1u32.to_le_bytes()); // bloom_size
+        gnu_hash_buf.extend_from_slice(&6u32.to_le_bytes()); // bloom_shift
+        gnu_hash_buf.extend_from_slice(&bloom_word.to_le_bytes());
+        gnu_hash_buf.extend_from_slice(&1u32.to_le_bytes()); // bucket[0] = 1
+        gnu_hash_buf.extend_from_slice(&(h_gnu | 1u32).to_le_bytes()); // chain[0] stop bit
+
+        let mut zero_val_elf = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_gnu_hash_raw_override: Some(gnu_hash_buf),
+                ..Default::default()
+            },
+        );
+        let parsed_orig = parse_elf64_full(&zero_val_elf).unwrap();
+        let dynsym_off = parsed_orig
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_DYNSYM)
+            .unwrap()
+            .sh_offset as usize;
+        let symtab_off = parsed_orig
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_SYMTAB)
+            .unwrap()
+            .sh_offset as usize;
+        let text_sh_idx = parsed_orig
+            .sections
+            .iter()
+            .position(|s| s.name == ".text")
+            .unwrap();
+        let shoff = read_u64_le(&zero_val_elf, 40).unwrap() as usize;
+
+        // Patch target symbol[1].st_value = 0 in both .dynsym and .symtab, make the vaddr-0
+        // PT_LOAD executable (PF_R|PF_X) and the vaddr-0x1000 PT_LOAD read-only (PF_R), and point
+        // .text sh_addr/sh_offset to 0 so the ONLY defect is st_value == 0!
+        zero_val_elf[dynsym_off + ELF64_SYM_SIZE + 8..dynsym_off + ELF64_SYM_SIZE + 16]
+            .copy_from_slice(&0u64.to_le_bytes());
+        zero_val_elf[symtab_off + ELF64_SYM_SIZE + 8..symtab_off + ELF64_SYM_SIZE + 16]
+            .copy_from_slice(&0u64.to_le_bytes());
+        let text_shdr_off = shoff + text_sh_idx * ELF64_SHDR_MIN_SIZE;
+        zero_val_elf[text_shdr_off + 16..text_shdr_off + 24].copy_from_slice(&0u64.to_le_bytes());
+        zero_val_elf[text_shdr_off + 24..text_shdr_off + 32].copy_from_slice(&0u64.to_le_bytes());
+        // PHDR 0 (vaddr 0) -> PF_R|PF_X; PHDR 1 (vaddr 0x1000) -> PF_R
+        let ph0 = ELF64_EHDR_SIZE;
+        let ph1 = ELF64_EHDR_SIZE + ELF64_PHDR_MIN_SIZE;
+        zero_val_elf[ph0 + 4..ph0 + 8].copy_from_slice(&(4u32 | PF_X).to_le_bytes());
+        zero_val_elf[ph1 + 4..ph1 + 8].copy_from_slice(&4u32.to_le_bytes());
+
+        // Both SysV DT_HASH and GNU DT_GNU_HASH lookups MUST reject/skip the st_value == 0 entry.
+        let parsed_zero = parse_elf64_full(&zero_val_elf).unwrap();
+        let dynsym = parsed_zero
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_DYNSYM)
+            .unwrap();
+        let dynstr = &parsed_zero.sections[dynsym.sh_link as usize];
+        let dyn_ph = parsed_zero
+            .phdrs
+            .iter()
+            .find(|p| p.p_type == PT_DYNAMIC)
+            .unwrap();
+        let dyn_slice = &zero_val_elf
+            [dyn_ph.p_offset as usize..(dyn_ph.p_offset + dyn_ph.p_filesz) as usize];
+        let dyn_info = scan_dynamic_entries(dyn_slice).unwrap();
+        let hashes = validate_dynsym_hash_tables(
+            &zero_val_elf,
+            &parsed_zero.phdrs,
+            &dyn_info,
+            dyn_info.dt_symtab.unwrap(),
+            (dynsym.data.len() / ELF64_SYM_SIZE) as u64,
+        )
+        .unwrap();
+        let validated_dynstr = ValidatedDynstr::new(dynstr.data);
+        assert_eq!(
+            hashes
+                .sysv
+                .unwrap()
+                .lookup_symbol_index(dynsym, &validated_dynstr, "sum_ab")
+                .unwrap(),
+            None,
+            "SysV DT_HASH lookup must skip st_value == 0 symbol"
+        );
+        assert_eq!(
+            hashes
+                .gnu
+                .unwrap()
+                .lookup_symbol_index(dynsym, &validated_dynstr, "sum_ab")
+                .unwrap(),
+            None,
+            "GNU DT_GNU_HASH lookup must skip st_value == 0 symbol"
+        );
+
+        // Both extraction entry points MUST fail closed with `E_PCC_ELF_SYMBOL_ZERO_VADDR`.
+        assert_eq!(
+            extract_elf_symbol_text(&zero_val_elf, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_SYMBOL_ZERO_VADDR"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &zero_val_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_SYMBOL_ZERO_VADDR"
+        );
+
+        // 3. `.symtab` st_value == 0 with valid `.dynsym` st_value == 0x1000 ALSO fails closed.
+        let mut zero_symtab_elf =
+            build_synthetic_elf64_dyn("sum_ab", &code, &SyntheticDynOpts::default());
+        let parsed_clean = parse_elf64_full(&zero_symtab_elf).unwrap();
+        let st_off = parsed_clean
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_SYMTAB)
+            .unwrap()
+            .sh_offset as usize;
+        zero_symtab_elf[st_off + ELF64_SYM_SIZE + 8..st_off + ELF64_SYM_SIZE + 16]
+            .copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &zero_symtab_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_SYMBOL_ZERO_VADDR"
+        );
+
+        // 4. Positive control: ET_REL relocatable object with section-relative st_value == 0 still succeeds!
+        let rel_obj = build_synthetic_elf64_obj("sum_ab", &code);
+        assert_eq!(
+            extract_elf_symbol_text(&rel_obj, "sum_ab").unwrap().bytes,
+            code
+        );
+    }
+
+    #[test]
+    fn r31_p1_4_rejects_pt_dynamic_overlapping_other_loader_metadata() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+
+        // (a) PT_DYNAMIC overlapping DT_RELA / .rela.dyn (extend PT_DYNAMIC's p_filesz/p_memsz
+        //     past DT_NULL into the adjacent .rela.dyn table inside the RW PT_LOAD).
+        let mut dyn_overlaps_rela = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(SYNTHETIC_GOT_VADDR, u64::from(R_X86_64_RELATIVE))],
+                publish_dt_rela: true,
+                ..Default::default()
+            },
+        );
+        let parsed_r = parse_elf64_full(&dyn_overlaps_rela).unwrap();
+        let dyn_idx = parsed_r
+            .phdrs
+            .iter()
+            .position(|p| p.p_type == PT_DYNAMIC)
+            .unwrap();
+        let rela_sec = parsed_r
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_RELA)
+            .unwrap();
+        let dyn_vaddr = parsed_r.phdrs[dyn_idx].p_vaddr;
+        let extended_dyn_sz = (rela_sec.sh_addr + rela_sec.sh_size - dyn_vaddr)
+            .next_multiple_of(ELF64_DYN_SIZE as u64);
+        let dyn_ph_off = ELF64_EHDR_SIZE + dyn_idx * ELF64_PHDR_MIN_SIZE;
+        dyn_overlaps_rela[dyn_ph_off + 32..dyn_ph_off + 40]
+            .copy_from_slice(&extended_dyn_sz.to_le_bytes());
+        dyn_overlaps_rela[dyn_ph_off + 40..dyn_ph_off + 48]
+            .copy_from_slice(&extended_dyn_sz.to_le_bytes());
+        assert_eq!(
+            extract_elf_symbol_text(&dyn_overlaps_rela, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_DYNAMIC_OVERLAPS_METADATA"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &dyn_overlaps_rela,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_DYNAMIC_OVERLAPS_METADATA"
+        );
+
+        // (b) PT_DYNAMIC overlapping DT_REL (extend PT_DYNAMIC across DT_REL inside RW PT_LOAD).
+        let mut dyn_overlaps_rel = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_rel_entries: vec![(SYNTHETIC_GOT_VADDR, u64::from(R_X86_64_RELATIVE))],
+                ..Default::default()
+            },
+        );
+        let parsed_rel = parse_elf64_full(&dyn_overlaps_rel).unwrap();
+        let rel_dyn_idx = parsed_rel
+            .phdrs
+            .iter()
+            .position(|p| p.p_type == PT_DYNAMIC)
+            .unwrap();
+        let rel_dyn_ph = &parsed_rel.phdrs[rel_dyn_idx];
+        let rel_dyn_slice = &dyn_overlaps_rel
+            [rel_dyn_ph.p_offset as usize..(rel_dyn_ph.p_offset + rel_dyn_ph.p_filesz) as usize];
+        let rel_dyn_info = scan_dynamic_entries(rel_dyn_slice).unwrap();
+        let dt_rel_end = rel_dyn_info.dt_rel.unwrap() + rel_dyn_info.dt_relsz.unwrap();
+        let ext_rel_sz =
+            (dt_rel_end - rel_dyn_ph.p_vaddr).next_multiple_of(ELF64_DYN_SIZE as u64);
+        let rel_dyn_ph_off = ELF64_EHDR_SIZE + rel_dyn_idx * ELF64_PHDR_MIN_SIZE;
+        dyn_overlaps_rel[rel_dyn_ph_off + 32..rel_dyn_ph_off + 40]
+            .copy_from_slice(&ext_rel_sz.to_le_bytes());
+        dyn_overlaps_rel[rel_dyn_ph_off + 40..rel_dyn_ph_off + 48]
+            .copy_from_slice(&ext_rel_sz.to_le_bytes());
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &dyn_overlaps_rel,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_DYNAMIC_OVERLAPS_METADATA"
+        );
+
+        // (c) PT_DYNAMIC overlapping `.dynsym`, `.dynstr`, and `.hash` (`DT_HASH`):
+        //     Place `.dynsym`, `.dynstr`, or `DT_HASH` directly inside the tail of `PT_DYNAMIC`
+        //     (after `DT_NULL`, still wholly inside the RW `PT_LOAD`) so `PT_DYNAMIC` and every
+        //     table parse validly on their own yet overlap in virtual address space!
+        for target_kind in ["dynsym", "dynstr", "hash"] {
+            let mut elf = build_synthetic_elf64_dyn("sum_ab", &code, &SyntheticDynOpts::default());
+            let parsed = parse_elf64_full(&elf).unwrap();
+            let dyn_ph_idx = parsed
+                .phdrs
+                .iter()
+                .position(|p| p.p_type == PT_DYNAMIC)
+                .unwrap();
+            let dyn_off = parsed.phdrs[dyn_ph_idx].p_offset as usize;
+            let dyn_sz = parsed.phdrs[dyn_ph_idx].p_filesz as usize;
+            let shoff = read_u64_le(&elf, 40).unwrap() as usize;
+
+            // Place the copied table immediately after the original PT_DYNAMIC entries (after DT_NULL),
+            // and grow PT_DYNAMIC's p_filesz/p_memsz to cover it too!
+            let copy_off = align_up(dyn_off + dyn_sz, 8).unwrap();
+            let orig_dyn_bytes = elf[dyn_off..dyn_off + dyn_sz].to_vec();
+            let orig_info = scan_dynamic_entries(&orig_dyn_bytes).unwrap();
+
+            let (src_off, src_len, tag_to_patch, sec_idx_to_patch) = match target_kind {
+                "dynsym" => {
+                    let s = parsed.sections.iter().find(|s| s.sh_type == SHT_DYNSYM).unwrap();
+                    (s.sh_offset as usize, s.sh_size as usize, DT_SYMTAB, Some(s.index))
+                }
+                "dynstr" => {
+                    let s = parsed.sections.iter().find(|s| s.name == ".dynstr").unwrap();
+                    (s.sh_offset as usize, s.sh_size as usize, DT_STRTAB, Some(s.index))
+                }
+                "hash" => {
+                    let dynsym_cnt = (parsed
+                        .sections
+                        .iter()
+                        .find(|s| s.sh_type == SHT_DYNSYM)
+                        .unwrap()
+                        .sh_size as usize)
+                        / ELF64_SYM_SIZE;
+                    let hash_off = orig_info.dt_hash.unwrap() as usize;
+                    let hash_len = 8 + (1 + dynsym_cnt) * 4;
+                    (hash_off, hash_len, DT_HASH, None)
+                }
+                _ => unreachable!(),
+            };
+            let table_bytes = elf[src_off..src_off + src_len].to_vec();
+            elf[copy_off..copy_off + src_len].copy_from_slice(&table_bytes);
+
+            // Rewrite the dynamic tag in PT_DYNAMIC (and SHT_DYNAMIC) to point to `copy_off`.
+            let entry_cnt = dyn_sz / ELF64_DYN_SIZE;
+            for i in 0..entry_cnt {
+                let pos = dyn_off + i * ELF64_DYN_SIZE;
+                let tag = read_i64_le(&elf, pos).unwrap();
+                if tag == tag_to_patch {
+                    elf[pos + 8..pos + 16].copy_from_slice(&(copy_off as u64).to_le_bytes());
+                }
+            }
+            if let Some(sec_idx) = sec_idx_to_patch {
+                let s_base = shoff + sec_idx * ELF64_SHDR_MIN_SIZE;
+                elf[s_base + 16..s_base + 24].copy_from_slice(&(copy_off as u64).to_le_bytes());
+                elf[s_base + 24..s_base + 32].copy_from_slice(&(copy_off as u64).to_le_bytes());
+            }
+
+            // Extend PT_DYNAMIC p_filesz/p_memsz to span across `copy_off..copy_off + src_len`.
+            let new_dyn_sz = ((copy_off + src_len - dyn_off) as u64)
+                .next_multiple_of(ELF64_DYN_SIZE as u64);
+            let ph_base = ELF64_EHDR_SIZE + dyn_ph_idx * ELF64_PHDR_MIN_SIZE;
+            elf[ph_base + 32..ph_base + 40].copy_from_slice(&new_dyn_sz.to_le_bytes());
+            elf[ph_base + 40..ph_base + 48].copy_from_slice(&new_dyn_sz.to_le_bytes());
+
+            assert_eq!(
+                extract_elf_symbol_text(&elf, "sum_ab").unwrap_err().code,
+                "E_PCC_ELF_DYNAMIC_OVERLAPS_METADATA",
+                "PT_DYNAMIC overlapping {target_kind} must fail closed"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                "E_PCC_ELF_DYNAMIC_OVERLAPS_METADATA",
+                "loader-view-only must reject PT_DYNAMIC overlapping {target_kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn r31_p1_5_rejects_unordered_pt_load_segments_in_original_order() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+        let clean = build_synthetic_elf64_dyn("sum_ab", &code, &SyntheticDynOpts::default());
+        assert_eq!(extract_elf_symbol_text(&clean, "sum_ab").unwrap().bytes, code);
+
+        // Swap PHDR 1 (RX PT_LOAD at 0x1000) and PHDR 2 (RW PT_LOAD at 0x2000) so the PT_LOAD
+        // segments remain pairwise byte- and page-disjoint yet appear in descending order
+        // (0x0, 0x2000, 0x1000). Must fail closed with `E_PCC_ELF_PT_LOAD_UNORDERED`.
+        let mut swapped = clean.clone();
+        let ph1_off = ELF64_EHDR_SIZE + ELF64_PHDR_MIN_SIZE;
+        let ph2_off = ELF64_EHDR_SIZE + 2 * ELF64_PHDR_MIN_SIZE;
+        let ph1 = swapped[ph1_off..ph1_off + ELF64_PHDR_MIN_SIZE].to_vec();
+        let ph2 = swapped[ph2_off..ph2_off + ELF64_PHDR_MIN_SIZE].to_vec();
+        swapped[ph1_off..ph1_off + ELF64_PHDR_MIN_SIZE].copy_from_slice(&ph2);
+        swapped[ph2_off..ph2_off + ELF64_PHDR_MIN_SIZE].copy_from_slice(&ph1);
+
+        assert_eq!(
+            extract_elf_symbol_text(&swapped, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_PT_LOAD_UNORDERED"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &swapped,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_PT_LOAD_UNORDERED"
+        );
+    }
+
+    #[test]
+    fn r31_p1_6_enforces_strict_closed_program_header_allowlist() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+        let clean = build_synthetic_elf64_dyn("sum_ab", &code, &SyntheticDynOpts::default());
+
+        // Helper: rewrite the non-exec `PT_GNU_STACK` program header slot (last PHDR in `clean`)
+        // to any target `p_type` + `p_flags`.
+        let parsed = parse_elf64_full(&clean).unwrap();
+        let stack_idx = parsed
+            .phdrs
+            .iter()
+            .position(|p| p.p_type == PT_GNU_STACK)
+            .unwrap();
+        let stack_ph_off = ELF64_EHDR_SIZE + stack_idx * ELF64_PHDR_MIN_SIZE;
+
+        // 1. Forbidden / non-allowlisted program headers MUST fail closed with exact error codes.
+        for (label, p_type, expected_code) in [
+            ("PT_INTERP", PT_INTERP, "E_PCC_ELF_INTERP_FORBIDDEN"),
+            ("PT_TLS", PT_TLS, "E_PCC_TLS_FORBIDDEN"),
+            ("PT_GNU_RELRO", PT_GNU_RELRO, "E_PCC_ELF_UNSUPPORTED_PHDR"),
+            ("unknown 0x6fff_1234", 0x6fff_1234, "E_PCC_ELF_UNSUPPORTED_PHDR"),
+        ] {
+            let mut mutated = clean.clone();
+            mutated[stack_ph_off..stack_ph_off + 4].copy_from_slice(&p_type.to_le_bytes());
+            assert_eq!(
+                extract_elf_symbol_text(&mutated, "sum_ab")
+                    .unwrap_err()
+                    .code,
+                expected_code,
+                "extract_elf_symbol_text must reject {label}"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &mutated,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                expected_code,
+                "loader-view-only must reject {label}"
+            );
+        }
+
+        // 2. Positive controls: every explicitly allowlisted program header succeeds.
+        for (label, p_type) in [
+            ("PT_NULL", PT_NULL),
+            ("PT_NOTE", PT_NOTE),
+            ("PT_PHDR", PT_PHDR),
+            ("PT_GNU_EH_FRAME", PT_GNU_EH_FRAME),
+            ("PT_GNU_STACK (non-exec)", PT_GNU_STACK),
+            ("PT_GNU_PROPERTY", PT_GNU_PROPERTY),
+        ] {
+            let mut allowed = clean.clone();
+            allowed[stack_ph_off..stack_ph_off + 4].copy_from_slice(&p_type.to_le_bytes());
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &allowed,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_or_else(|e| panic!("allowlisted {label} must succeed, got {e}"))
+                .bytes,
+                code
+            );
+        }
+    }
+
+    #[test]
+    fn r31_p2_1_rejects_incomplete_reloc_tag_groups_and_zero_size_bad_stride() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+
+        // 1. Partial DT_RELA groups -> `E_PCC_ELF_INCOMPLETE_RELOC_GROUP`.
+        for (label, tags) in [
+            ("DT_RELA only", vec![(DT_RELA, SYNTHETIC_GOT_VADDR)]),
+            ("DT_RELASZ only", vec![(DT_RELASZ, 0)]),
+            ("DT_RELAENT only", vec![(DT_RELAENT, ELF64_RELA_SIZE as u64)]),
+            (
+                "DT_RELA + DT_RELASZ(0) missing DT_RELAENT",
+                vec![(DT_RELA, SYNTHETIC_GOT_VADDR), (DT_RELASZ, 0)],
+            ),
+            (
+                "DT_RELA + DT_RELASZ(24) + DT_RELACOUNT(0) missing DT_RELAENT",
+                vec![
+                    (DT_RELA, SYNTHETIC_GOT_VADDR),
+                    (DT_RELASZ, 24),
+                    (DT_RELACOUNT, 0),
+                ],
+            ),
+            // Partial DT_REL groups -> `E_PCC_ELF_INCOMPLETE_RELOC_GROUP`.
+            ("DT_REL only", vec![(DT_REL, SYNTHETIC_GOT_VADDR)]),
+            ("DT_RELSZ only", vec![(DT_RELSZ, 0)]),
+            ("DT_RELENT only", vec![(DT_RELENT, ELF64_REL_SIZE as u64)]),
+            (
+                "DT_REL + DT_RELSZ(0) missing DT_RELENT",
+                vec![(DT_REL, SYNTHETIC_GOT_VADDR), (DT_RELSZ, 0)],
+            ),
+            (
+                "DT_REL + DT_RELSZ(16) + DT_RELCOUNT(0) missing DT_RELENT",
+                vec![
+                    (DT_REL, SYNTHETIC_GOT_VADDR),
+                    (DT_RELSZ, 16),
+                    (DT_RELCOUNT, 0),
+                ],
+            ),
+        ] {
+            let elf = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    extra_dyn_entries: tags,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                "E_PCC_ELF_INCOMPLETE_RELOC_GROUP",
+                "expected E_PCC_ELF_INCOMPLETE_RELOC_GROUP for {label}"
+            );
+        }
+
+        // 2. Noncanonical DT_RELAENT / DT_RELENT MUST fail closed even when DT_RELASZ / DT_RELSZ == 0.
+        for (label, tags) in [
+            (
+                "DT_RELA + DT_RELASZ(0) + DT_RELAENT(32)",
+                vec![
+                    (DT_RELA, SYNTHETIC_GOT_VADDR),
+                    (DT_RELASZ, 0),
+                    (DT_RELAENT, 32),
+                ],
+            ),
+            (
+                "DT_REL + DT_RELSZ(0) + DT_RELENT(24)",
+                vec![
+                    (DT_REL, SYNTHETIC_GOT_VADDR),
+                    (DT_RELSZ, 0),
+                    (DT_RELENT, 24),
+                ],
+            ),
+        ] {
+            let elf = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    extra_dyn_entries: tags,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                "E_PCC_ELF_BAD_RELOC_STRIDE",
+                "expected E_PCC_ELF_BAD_RELOC_STRIDE for {label}"
+            );
+        }
+
+        // 3. Complete zero-size groups with exact ABI entry strides pass cleanly.
+        let complete_zero_groups = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                extra_dyn_entries: vec![
+                    (DT_RELA, SYNTHETIC_GOT_VADDR),
+                    (DT_RELASZ, 0),
+                    (DT_RELAENT, ELF64_RELA_SIZE as u64),
+                    (DT_REL, SYNTHETIC_GOT_VADDR),
+                    (DT_RELSZ, 0),
+                    (DT_RELENT, ELF64_REL_SIZE as u64),
+                ],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &complete_zero_groups,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect("complete zero-size DT_RELA/DT_REL groups with exact ABI stride must succeed")
+            .bytes,
+            code
+        );
+    }
+
+    #[test]
+    fn r31_p2_3_rejects_r_x86_64_none_with_nonzero_r_sym() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+        let nonzero_sym_none_info = (1u64 << 32) | u64::from(R_X86_64_NONE);
+
+        // DT_RELA with R_X86_64_NONE and r_sym == 1 -> E_PCC_ELF_EXTERNAL_RELOC_FORBIDDEN.
+        let bad_rela = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![(SYNTHETIC_GOT_VADDR, nonzero_sym_none_info)],
+                publish_dt_rela: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &bad_rela,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_EXTERNAL_RELOC_FORBIDDEN"
+        );
+
+        // DT_REL with R_X86_64_NONE and r_sym == 1 -> E_PCC_ELF_EXTERNAL_RELOC_FORBIDDEN.
+        let bad_rel = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                dt_rel_entries: vec![(SYNTHETIC_GOT_VADDR, nonzero_sym_none_info)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &bad_rel,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .unwrap_err()
+            .code,
+            "E_PCC_ELF_EXTERNAL_RELOC_FORBIDDEN"
+        );
+    }
+
+    #[test]
+    fn r31_p2_4_validated_dynstr_linear_shared_suffix_and_edge_cases() {
+        // 1. Exact edge-case semantics: empty, shared suffixes, multi-byte UTF-8, continuation
+        //    byte mid-scalar, invalid UTF-8 prefix before valid suffix, invalid UTF-8 tail,
+        //    unterminated trailing bytes, and OOB offsets.
+        let mut buf: Vec<u8> = Vec::new();
+        buf.push(0); // [0] = ""
+        let off_hello = buf.len();
+        buf.extend_from_slice(b"hello_world\0"); // [1..13]
+        let off_utf8 = buf.len();
+        buf.extend_from_slice("a¢€\0".as_bytes()); // 'a'(1) + '¢'(2: c2 a2) + '€'(3: e2 82 ac) + '\0'
+        let off_bad_prefix = buf.len();
+        buf.extend_from_slice(&[0xff, b'o', b'k', 0]); // invalid 0xff then valid suffix "ok"
+        let off_bad_tail = buf.len();
+        buf.extend_from_slice(&[b'a', b'b', 0xff, 0]); // invalid tail invalidates entire segment
+        let off_unterm = buf.len();
+        buf.extend_from_slice(b"no_nul"); // trailing unterminated bytes
+
+        let idx = ValidatedDynstr::new(&buf);
+        assert_eq!(idx.get_cstr(0, 0, ".dynsym").unwrap(), "");
+        assert_eq!(idx.get_cstr(off_hello, 1, ".dynsym").unwrap(), "hello_world");
+        assert_eq!(idx.get_cstr(off_hello + 6, 2, ".dynsym").unwrap(), "world");
+        assert_eq!(idx.get_cstr(off_hello + 11, 3, ".dynsym").unwrap(), "");
+        assert_eq!(idx.get_cstr(off_utf8, 4, ".dynsym").unwrap(), "a¢€");
+        assert_eq!(idx.get_cstr(off_utf8 + 1, 5, ".dynsym").unwrap(), "¢€");
+        // Continuation byte of '¢' must be rejected fail-closed!
+        assert_eq!(
+            idx.get_cstr(off_utf8 + 2, 6, ".dynsym").unwrap_err().code,
+            "E_PCC_ELF_INVALID_DYNSTR_NAME"
+        );
+        assert_eq!(idx.get_cstr(off_utf8 + 3, 7, ".dynsym").unwrap(), "€");
+        assert_eq!(
+            idx.get_cstr(off_utf8 + 4, 8, ".dynsym").unwrap_err().code,
+            "E_PCC_ELF_INVALID_DYNSTR_NAME"
+        );
+        assert_eq!(
+            idx.get_cstr(off_utf8 + 5, 9, ".dynsym").unwrap_err().code,
+            "E_PCC_ELF_INVALID_DYNSTR_NAME"
+        );
+        // Invalid prefix rejected, valid suffix "ok" accepted!
+        assert_eq!(
+            idx.get_cstr(off_bad_prefix, 10, ".dynsym")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_INVALID_DYNSTR_NAME"
+        );
+        assert_eq!(
+            idx.get_cstr(off_bad_prefix + 1, 11, ".dynsym").unwrap(),
+            "ok"
+        );
+        // Invalid tail invalidates every offset before the NUL.
+        for off in off_bad_tail..off_bad_tail + 3 {
+            assert_eq!(
+                idx.get_cstr(off, 12, ".dynsym").unwrap_err().code,
+                "E_PCC_ELF_INVALID_DYNSTR_NAME"
+            );
+        }
+        assert_eq!(idx.get_cstr(off_bad_tail + 3, 13, ".dynsym").unwrap(), "");
+        // Unterminated trailing bytes and OOB offset rejected.
+        for off in [off_unterm, off_unterm + 3, buf.len(), buf.len() + 100] {
+            assert_eq!(
+                idx.get_cstr(off, 14, ".dynsym").unwrap_err().code,
+                "E_PCC_ELF_INVALID_DYNSTR_NAME"
+            );
+        }
+
+        // 2. Shared-suffix linear-time stress check (32 KiB string + 8,192 overlapping suffix
+        //    lookups must complete in O(dynstr_len + dynsym_count)).
+        let mut big = vec![b'a'; 32_768];
+        big.push(0);
+        let big_idx = ValidatedDynstr::new(&big);
+        for i in 0..8_192usize {
+            let s = big_idx.get_cstr(i, i, ".dynsym").unwrap();
+            assert_eq!(s.len(), 32_768 - i);
         }
     }
 }
