@@ -174,10 +174,17 @@ pub struct PccMemParam {
     pub kind: PccMemParamKind,
     pub read: bool,
     pub written: bool,
-    /// Largest static constant element index observed in `buf.load`/`buf.store` (for sizing fixed buffers like `out_stats[0..3]`).
+    /// Largest static constant element index observed in `buf.load`/`buf.store` or constant-base
+    /// `slice.load`/`slice.store` (unsigned 64-bit element index, including high-bit immediates).
     pub max_const_elem_idx: Option<u64>,
-    /// True if any dynamic (non-constant) index accesses this buffer.
+    /// True if any dynamic (non-constant) index or dynamic-base slice accesses this buffer.
     pub has_dynamic_idx: bool,
+    /// Largest constant slice-base element displacement observed in `slice.view*` combined with a
+    /// dynamic `slice.load*`/`slice.store*` index.
+    pub max_const_slice_base_elems: u64,
+    /// True if any constant `slice.view*` base offset + constant `slice.load*`/`slice.store*`
+    /// element index overflowed `u64` (fails closed during checked extent derivation).
+    pub const_idx_overflow: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -339,6 +346,7 @@ struct SliceBinding {
     len: PccMemOperand,
     param_id: Option<usize>,
     is_u8: bool,
+    const_offset_elems: Option<u64>,
 }
 
 fn tokenize_pcc_mem_ssa(src: &str) -> Result<Vec<String>, PccElfError> {
@@ -503,13 +511,52 @@ impl<'a> PccMemSsaParser<'a> {
                 p.read = true;
             }
             match idx {
-                PccMemOperand::Imm(v) if *v >= 0 => {
+                PccMemOperand::Imm(v) => {
                     let u = *v as u64;
                     p.max_const_elem_idx = Some(p.max_const_elem_idx.map_or(u, |m| m.max(u)));
                 }
-                _ => {
+                PccMemOperand::Var(_) => {
                     p.has_dynamic_idx = true;
                 }
+            }
+        }
+    }
+
+    fn record_slice_access(&mut self, sb: &SliceBinding, is_write: bool, idx: &PccMemOperand) {
+        let Some(param_id) = sb.param_id else {
+            return;
+        };
+        let Some(p) = self.params.get_mut(param_id) else {
+            return;
+        };
+        if is_write {
+            p.written = true;
+        } else {
+            p.read = true;
+        }
+        match (sb.const_offset_elems, idx) {
+            (Some(off_u64), PccMemOperand::Imm(v)) => {
+                let idx_u64 = *v as u64;
+                let eff = u128::from(off_u64) + u128::from(idx_u64);
+                if eff > u128::from(u64::MAX) {
+                    p.const_idx_overflow = true;
+                } else {
+                    let eff_u64 = eff as u64;
+                    p.max_const_elem_idx =
+                        Some(p.max_const_elem_idx.map_or(eff_u64, |m| m.max(eff_u64)));
+                }
+            }
+            (Some(off_u64), PccMemOperand::Var(_)) => {
+                p.has_dynamic_idx = true;
+                p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(off_u64);
+            }
+            (None, PccMemOperand::Imm(v)) => {
+                p.has_dynamic_idx = true;
+                let u = *v as u64;
+                p.max_const_elem_idx = Some(p.max_const_elem_idx.map_or(u, |m| m.max(u)));
+            }
+            (None, PccMemOperand::Var(_)) => {
+                p.has_dynamic_idx = true;
             }
         }
     }
@@ -767,9 +814,7 @@ impl<'a> PccMemSsaParser<'a> {
                     self.expect(",")?;
                     let val_raw = self.parse_operand()?;
                     let val = Self::resolve_operand(&val_raw, &env)?;
-                    if let Some(pid) = sb.param_id {
-                        self.record_buf_access(pid, true, &idx);
-                    }
+                    self.record_slice_access(&sb, true, &idx);
                     stmts.push(PccMemStmt::SliceStoreU8 {
                         base: sb.base,
                         len: sb.len,
@@ -787,9 +832,7 @@ impl<'a> PccMemSsaParser<'a> {
                     self.expect(",")?;
                     let val_raw = self.parse_operand()?;
                     let val = Self::resolve_operand(&val_raw, &env)?;
-                    if let Some(pid) = sb.param_id {
-                        self.record_buf_access(pid, true, &idx);
-                    }
+                    self.record_slice_access(&sb, true, &idx);
                     stmts.push(PccMemStmt::SliceStore {
                         base: sb.base,
                         len: sb.len,
@@ -817,6 +860,10 @@ impl<'a> PccMemSsaParser<'a> {
                             self.expect(",")?;
                             let off_raw = self.parse_operand()?;
                             let off = Self::resolve_operand(&off_raw, &env)?;
+                            let const_offset_elems = match &off {
+                                PccMemOperand::Imm(v) => Some(*v as u64),
+                                PccMemOperand::Var(_) => None,
+                            };
                             self.expect(",")?;
                             let len_raw = self.parse_operand()?;
                             let len = Self::resolve_operand(&len_raw, &env)?;
@@ -859,6 +906,7 @@ impl<'a> PccMemSsaParser<'a> {
                                     len,
                                     param_id: Some(buf_id),
                                     is_u8,
+                                    const_offset_elems,
                                 },
                             );
                         }
@@ -916,9 +964,7 @@ impl<'a> PccMemSsaParser<'a> {
                             self.expect(",")?;
                             let idx_raw = self.parse_operand()?;
                             let idx = Self::resolve_operand(&idx_raw, &env)?;
-                            if let Some(pid) = sb.param_id {
-                                self.record_buf_access(pid, false, &idx);
-                            }
+                            self.record_slice_access(&sb, false, &idx);
                             stmts.push(PccMemStmt::SliceLoadU8 {
                                 dst: dst_id,
                                 base: sb.base,
@@ -935,9 +981,7 @@ impl<'a> PccMemSsaParser<'a> {
                             self.expect(",")?;
                             let idx_raw = self.parse_operand()?;
                             let idx = Self::resolve_operand(&idx_raw, &env)?;
-                            if let Some(pid) = sb.param_id {
-                                self.record_buf_access(pid, false, &idx);
-                            }
+                            self.record_slice_access(&sb, false, &idx);
                             stmts.push(PccMemStmt::SliceLoad {
                                 dst: dst_id,
                                 base: sb.base,
@@ -1124,6 +1168,8 @@ impl<'a> PccMemSsaParser<'a> {
                 written: false,
                 max_const_elem_idx: None,
                 has_dynamic_idx: false,
+                max_const_slice_base_elems: 0,
+                const_idx_overflow: false,
             });
             if self.peek() == Some(",") {
                 self.next()?;
@@ -1353,6 +1399,52 @@ fn f(buf %b, %c: i64, %n: i64) -> i64 {
         let parsed = parse_pcc_mem_ssa_function(commented, "f")
             .expect("non-ASCII inside comments must be stripped cleanly");
         assert_eq!(parsed.name, "f");
+    }
+
+    #[test]
+    fn r37_p1_1_tracks_high_bit_const_indices_and_slice_base_displacements() {
+        // High-bit hex literal (`0x8000000000000000`) and negative literal (`-1`) MUST be
+        // recorded as exact unsigned `u64` constant indices, NEVER as `has_dynamic_idx`.
+        let hi_src = r#"
+fn hi(buf.u8 %a, buf %b) -> i64 {
+  %x = buf.load.u8 %a, 0x8000000000000000
+  %y = buf.load %b, -1
+  %r = i64.add %x, %y
+  ret %r
+}
+"#;
+        let hi_fn = parse_pcc_mem_ssa_function(hi_src, "hi").expect("parse hi");
+        assert!(!hi_fn.params[0].has_dynamic_idx);
+        assert_eq!(hi_fn.params[0].max_const_elem_idx, Some(0x8000_0000_0000_0000));
+        assert!(!hi_fn.params[1].has_dynamic_idx);
+        assert_eq!(hi_fn.params[1].max_const_elem_idx, Some(u64::MAX));
+
+        // Constant slice base + constant index -> sum or overflow flag; constant base + dynamic
+        // index -> `has_dynamic_idx` + `max_const_slice_base_elems`.
+        let slice_src = r#"
+fn sl(buf.u8 %a, buf.u8 %b, buf.u8 %c, %idx: i64) -> i64 {
+  %sa = slice.view.u8 %a, 100, 16
+  %va = slice.load.u8 %sa, 5
+  %sb = slice.view.u8 %b, 0xfffffffffffffff0, 32
+  %vb = slice.load.u8 %sb, 32
+  %sc = slice.view.u8 %c, 0x100000, 16
+  %vc = slice.load.u8 %sc, %idx
+  %t = i64.add %va, %vb
+  %r = i64.add %t, %vc
+  ret %r
+}
+"#;
+        let sl_fn = parse_pcc_mem_ssa_function(slice_src, "sl").expect("parse sl");
+        assert_eq!(sl_fn.params[0].max_const_elem_idx, Some(105));
+        assert!(!sl_fn.params[0].has_dynamic_idx);
+        assert!(!sl_fn.params[0].const_idx_overflow);
+
+        assert!(sl_fn.params[1].const_idx_overflow);
+        assert!(!sl_fn.params[1].has_dynamic_idx);
+
+        assert!(sl_fn.params[2].has_dynamic_idx);
+        assert_eq!(sl_fn.params[2].max_const_slice_base_elems, 0x100000);
+        assert!(!sl_fn.params[2].const_idx_overflow);
     }
 }
 

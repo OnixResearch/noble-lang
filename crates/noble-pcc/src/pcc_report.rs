@@ -65,10 +65,11 @@ use crate::pcc_linked::{
     PINNED_CALL_LINK_SEMANTICS_BLAKE3,
 };
 use crate::pcc_mem::{
-    compute_mem_clause_entry_witness, compute_mem_ssa_blake3, parse_mem_ssa_for_report,
-    recompute_mem_stmt_blake3, validate_mem_bounded_lengths, ProofMode, VerifyMemPccReceipt,
-    ANCHORED_AVX2_SOURCE_CLOSURE, ANCHORED_AVX512_SOURCE_CLOSURE, ANCHORED_SOURCE_CLOSURE,
-    PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3, PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+    compute_mem_clause_entry_witness, compute_mem_ssa_blake3, has_nested_loop,
+    parse_mem_ssa_for_report, recompute_mem_stmt_blake3, validate_mem_bounded_lengths, ProofMode,
+    VerifyMemPccReceipt, ANCHORED_AVX2_SOURCE_CLOSURE, ANCHORED_AVX512_SOURCE_CLOSURE,
+    ANCHORED_SOURCE_CLOSURE, PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3,
+    PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
 };
 use crate::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
 use crate::pcc_store_world::{
@@ -885,6 +886,16 @@ impl PinnedMemProofManifest {
                     ),
                 )
             })?;
+            if proof_mode.is_unbounded() && has_nested_loop(&parsed_ssa.stmts) {
+                return Err(PccElfError::new(
+                    "E_PCC_MEM_NESTED_LOOP_UNSUPPORTED",
+                    format!(
+                        "pinned mem manifest {} entries[{idx}] (`{fn_name}`) contains nested source loops, which are unsupported in unbounded mode {:?}",
+                        manifest_path.display(),
+                        proof_mode
+                    ),
+                ));
+            }
             if *proof_mode == ProofMode::Bounded && !parsed_ssa.has_loop {
                 let _ = compute_mem_clause_entry_witness(&parsed_ssa, None)?;
             }
@@ -4409,6 +4420,15 @@ fn verify_mem_manifest_authority(
         })?;
 
         if entry.proof_mode.is_unbounded() {
+            if has_nested_loop(&ssa_fn.stmts) {
+                return Err(PccElfError::new(
+                    "E_PCC_MEM_NESTED_LOOP_UNSUPPORTED",
+                    format!(
+                        "mem PCC receipt `{}` contains nested source loops, which are unsupported in unbounded mode {:?}",
+                        receipt.fn_name, entry.proof_mode
+                    ),
+                ));
+            }
             if !ssa_fn.has_loop {
                 return Err(PccElfError::new(
                     "E_PCC_REPORT_MEM_SCOPE_MISMATCH",
@@ -4491,7 +4511,9 @@ fn verify_mem_manifest_authority(
             entry.fuel,
         )
         .map_err(|e| {
-            if e.code == "E_PCC_MEM_VACUOUS_ENTRY_FRAME" {
+            if e.code == "E_PCC_MEM_VACUOUS_ENTRY_FRAME"
+                || e.code == "E_PCC_MEM_NESTED_LOOP_UNSUPPORTED"
+            {
                 e
             } else {
                 PccElfError::new(
@@ -17929,6 +17951,259 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 .code,
             "E_PCC_DUPLICATE_JSON_KEY"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r37_p1_1_p1_2_p1_3_report_enforces_combined_extents_nested_loop_and_ret_slot_boundaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "noble-pcc-r37-p1-all-report-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fn_bytes = vec![0x48u8, 0x89, 0xf8, 0xc3, 0x90, 0x90, 0x90, 0x90];
+        let mut elf = make_standard_exec_elf(&fn_bytes);
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let lv = parse_elf64_loader_view(&elf).expect("parse loader view");
+        let fake_stmt = blake3::hash(b"r37-p1-fake-stmt").to_hex().to_string();
+
+        let load_single_entry = |tag: &str, entry: PinnedMemProofEntry| {
+            let file = PinnedMemProofManifestFile {
+                schema: PCC_MEM_MANIFEST_SCHEMA.to_string(),
+                entries: vec![entry],
+            };
+            let path = dir.join(format!("{tag}.json"));
+            let raw = serde_json::to_string_pretty(&file).unwrap();
+            fs::write(&path, &raw).unwrap();
+            let pin = blake3::hash(raw.as_bytes()).to_hex().to_string();
+            PinnedMemProofManifest::load_pinned(&path, &pin)
+        };
+
+        // 1. R36-P1-1: Mixed dynamic + huge static constant access, high-bit hex literal on
+        //    BufWord64, and slice-view large constant base displacement MUST all fail closed
+        //    `E_PCC_MEM_VACUOUS_ENTRY_FRAME` at manifest load!
+        for (tag, fn_name, ssa) in [
+            (
+                "mixed_huge",
+                "r37_rep_mixed_huge",
+                "fn r37_rep_mixed_huge(buf %b, %idx: i64) -> i64 {\n  %a = buf.load %b, %idx\n  %c = buf.load %b, 0x2000000000000000\n  %r = i64.add %a, %c\n  ret %r\n}\n",
+            ),
+            (
+                "hi_bit_w64",
+                "r37_rep_hi_w64",
+                "fn r37_rep_hi_w64(buf %b) -> i64 {\n  %a = buf.load %b, 0x8000000000000000\n  ret %a\n}\n",
+            ),
+            (
+                "slice_base_over",
+                "r37_rep_slice_over",
+                "fn r37_rep_slice_over(buf.u8 %b, %idx: i64) -> i64 {\n  %s = slice.view.u8 %b, 0xfffffffffffffff8, 16\n  %a = slice.load.u8 %s, %idx\n  ret %a\n}\n",
+            ),
+        ] {
+            let err = load_single_entry(
+                tag,
+                PinnedMemProofEntry {
+                    fn_name: fn_name.to_string(),
+                    ssa_source: ssa.to_string(),
+                    proof_mode: ProofMode::Bounded,
+                    fuel: 64,
+                    text_blake3: hash_pcc_text_bytes(&fn_bytes),
+                    stmt_blake3: fake_stmt.clone(),
+                    semantics_blake3: PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3.to_string(),
+                    independent_kernel_verified: false,
+                    export_blake3: None,
+                },
+            )
+            .expect_err("R36-P1-1 overflowing extent MUST fail closed at manifest load");
+            assert_eq!(
+                err.code, "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                "unexpected error for {tag}: {err:?}"
+            );
+        }
+
+        // 2. R36-P1-2: Nested source loops in ALL unbounded modes MUST fail closed with
+        //    `E_PCC_MEM_NESTED_LOOP_UNSUPPORTED` at `PinnedMemProofManifest::load_pinned`!
+        let nested_ssa = r#"
+fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %in_s = iterate 2 (%j, %a = %acc) {
+      buf.store %out_stats, 0, %a
+      %nxt = i64.add %a, %b
+      yield %nxt
+    }
+    yield %in_s
+  }
+  ret %sum
+}
+"#;
+        for (idx, mode) in [
+            ProofMode::Unbounded,
+            ProofMode::Avx2Unbounded,
+            ProofMode::Avx512Unbounded,
+            ProofMode::RespIndexAvx512,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let err = load_single_entry(
+                &format!("nested_{idx}"),
+                PinnedMemProofEntry {
+                    fn_name: "r37_rep_nested".to_string(),
+                    ssa_source: nested_ssa.to_string(),
+                    proof_mode: mode,
+                    fuel: 0,
+                    text_blake3: hash_pcc_text_bytes(&fn_bytes),
+                    stmt_blake3: fake_stmt.clone(),
+                    semantics_blake3: ANCHORED_SOURCE_CLOSURE.unwrap().to_string(),
+                    independent_kernel_verified: false,
+                    export_blake3: None,
+                },
+            )
+            .expect_err("nested loop in unbounded mode MUST fail closed at manifest load");
+            assert_eq!(err.code, "E_PCC_MEM_NESTED_LOOP_UNSUPPORTED");
+        }
+
+        // 3. R36-P1-3 exact-boundary regression pair:
+        //    (a) Two WRITABLE BufWord64 buffers of 2^63 bytes each (sum = 2^64, leaving 0 bytes
+        //        for `(init.rsp0, 8#64)`) MUST fail closed `E_PCC_MEM_VACUOUS_ENTRY_FRAME`!
+        let idx_exact = (1u64 << 60) - 1;
+        let idx_exact_minus_one = (1u64 << 60) - 2;
+        let two_wr_full_ssa = format!(
+            "fn r37_rep_two_wr_full(buf %a, buf %b) -> i64 {{\n  buf.store %a, {idx_exact}, 1\n  buf.store %b, {idx_exact}, 2\n  ret 0\n}}\n"
+        );
+        let err_wr_full = load_single_entry(
+            "two_wr_full",
+            PinnedMemProofEntry {
+                fn_name: "r37_rep_two_wr_full".to_string(),
+                ssa_source: two_wr_full_ssa,
+                proof_mode: ProofMode::Bounded,
+                fuel: 64,
+                text_blake3: hash_pcc_text_bytes(&fn_bytes),
+                stmt_blake3: fake_stmt.clone(),
+                semantics_blake3: PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3.to_string(),
+                independent_kernel_verified: false,
+                export_blake3: None,
+            },
+        )
+        .expect_err("two writable 2^63 buffers MUST fail closed (no room for rsp0 return slot)");
+        assert_eq!(err_wr_full.code, "E_PCC_MEM_VACUOUS_ENTRY_FRAME");
+
+        //    (b) Two WRITABLE BufWord64 buffers of 2^63 and 2^63 - 8 bytes (sum = 2^64 - 8,
+        //        leaving exact 8 bytes for `rsp0 = 0xffff_ffff_ffff_fff8#64`) AND
+        //    (c) Two READ-ONLY BufWord64 buffers of 2^63 bytes each (no writable buffers!)
+        //        MUST BOTH load AND authenticate cleanly through report ingestion!
+        let two_wr_abi_ssa = format!(
+            "fn r37_rep_two_wr_abi(buf %a, buf %b) -> i64 {{\n  buf.store %a, {idx_exact}, 1\n  buf.store %b, {idx_exact_minus_one}, 2\n  ret 0\n}}\n"
+        );
+        let two_ro_full_ssa = format!(
+            "fn r37_rep_two_ro_full(buf %a, buf %b) -> i64 {{\n  %x = buf.load %a, {idx_exact}\n  %y = buf.load %b, {idx_exact}\n  %r = i64.add %x, %y\n  ret %r\n}}\n"
+        );
+        for (tag, fn_name, ssa, wr_params) in [
+            (
+                "two_wr_abi",
+                "r37_rep_two_wr_abi",
+                two_wr_abi_ssa,
+                vec!["%a".to_string(), "%b".to_string()],
+            ),
+            (
+                "two_ro_full",
+                "r37_rep_two_ro_full",
+                two_ro_full_ssa,
+                Vec::new(),
+            ),
+        ] {
+            let (entry, ssa_b3, stmt_b3) = build_test_pinned_mem_entry(TestMemEntrySpec {
+                fn_name,
+                ssa_source: &ssa,
+                proof_mode: ProofMode::Bounded,
+                bytes: &fn_bytes,
+                bounded_lengths: &[],
+                max_unroll: 0,
+                fuel: 64,
+                semantics_blake3: PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+                independent_kernel_verified: false,
+                export_blake3: None,
+            });
+            let (mdir, manifest) = pin_test_mem_manifest(&format!("r37_{tag}"), vec![entry]);
+            let auth = PinnedLayoutAuthority::builtins_only().with_mem_manifest(Some(manifest));
+            let receipt = VerifyMemPccReceipt {
+                status: "verified".to_string(),
+                verified: true,
+                schema: PCC_MEM_PROOF_SCHEMA.to_string(),
+                trust_model: "lean4.35-pinned".to_string(),
+                proof_mode: ProofMode::Bounded,
+                proof_scope: ProofScope::LoopFree,
+                max_admissible_len_str: None,
+                error_code: None,
+                error: None,
+                fn_name: fn_name.to_string(),
+                elf_path: "test.elf".to_string(),
+                text_section: ".text".to_string(),
+                text_file_offset: 0x1000,
+                text_size_bytes: fn_bytes.len(),
+                text_bytes_hex: bytes_to_hex(&fn_bytes),
+                verified_text_bytes_hex: bytes_to_hex(&fn_bytes),
+                text_blake3: hash_pcc_text_bytes(&fn_bytes),
+                ssa_blake3: ssa_b3,
+                semantics_blake3: PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3.to_string(),
+                proof_cache_key: "r37-cache-key".to_string(),
+                assurance_tier: "Tier A".to_string(),
+                bounded_lengths: Vec::new(),
+                max_unroll: 0,
+                fuel: 64,
+                symbolic_step_bound: None,
+                writable_buf_params: wr_params,
+                frame_condition_proved: true,
+                requires_avx2_popcnt: false,
+                requires_avx512bw: false,
+                lean_version: "4.35.0".to_string(),
+                lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+                libleanshared_sha256: String::new(),
+                libinit_shared_sha256: String::new(),
+                nix_store_anchored: true,
+                source_closure_anchored: true,
+                olean_manifest_pinned: true,
+                olean_module_blake3: std::collections::BTreeMap::new(),
+                lean_ms: 1,
+                axioms: vec!["propext".to_string()],
+                standard_axioms_count: 1,
+                consumer_native_axioms_count: 0,
+                library_native_axioms_count: 0,
+                total_axioms_count: 1,
+                audit_nonce: "0123456789abcdef0123456789abcdef".to_string(),
+                stmt_blake3: stmt_b3,
+                olean_cache_mode: "authenticated".to_string(),
+                independent_kernel_recheck: None,
+                tcb_disclosure: crate::pcc_elf::build_mem_tcb_disclosure(
+                    "Lean 4.35.0",
+                    PINNED_LEAN_435_BINARY_SHA256,
+                    "",
+                    "",
+                    true,
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                ),
+            };
+            let rec = extract_verified_record_from_receipt_json_with_authority(
+                &elf,
+                &lv,
+                &serde_json::to_string(&receipt).unwrap(),
+                false,
+                StoreWorldCoveragePolicy::StrictMatchElf,
+                &auth,
+            )
+            .expect("realizable boundary MUST authenticate cleanly through report ingestion");
+            assert_eq!(rec.fn_name, fn_name);
+            let _ = fs::remove_dir_all(&mdir);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

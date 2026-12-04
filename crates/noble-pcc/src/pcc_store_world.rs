@@ -28,7 +28,7 @@
 //!
 //!      When omitted, reports honest `trust_model = "lean4.35-only"`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 #[cfg(unix)]
@@ -384,34 +384,294 @@ pub fn validate_builtin_store_world_entry(
     Ok(builtin_prog)
 }
 
+/// Linux `MAXSYMLINKS` / `SYMLOOP_MAX` cap enforced during POSIX filesystem-order path resolution
+/// (`R36-P2-1`).
+const MAX_POSIX_SYMLINK_HOPS: usize = 40;
+
+#[derive(Clone, Debug)]
+struct ResolvedStoreWorldOutputPath {
+    canonical_path: PathBuf,
+    #[cfg(unix)]
+    dev_ino: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Debug)]
+enum PosixPathStep {
+    Root,
+    CurDir,
+    ParentDir,
+    Normal(std::ffi::OsString),
+}
+
+fn push_posix_path_steps_front(queue: &mut VecDeque<PosixPathStep>, path: &Path) {
+    use std::path::Component;
+    let steps: Vec<PosixPathStep> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Prefix(_) => None,
+            Component::RootDir => Some(PosixPathStep::Root),
+            Component::CurDir => Some(PosixPathStep::CurDir),
+            Component::ParentDir => Some(PosixPathStep::ParentDir),
+            Component::Normal(seg) => Some(PosixPathStep::Normal(seg.to_os_string())),
+        })
+        .collect();
+    for step in steps.into_iter().rev() {
+        queue.push_front(step);
+    }
+}
+
+/// Strict POSIX filesystem-order path resolver for StoreWorld manifest/receipt alias rejection
+/// (`R36-P2-1`):
+/// - Resolves components left-to-right against the real filesystem, NEVER collapsing `..`
+///   lexically before resolving preceding symlinks.
+/// - Follows symlinks (including dangling final symlinks) up to `MAX_POSIX_SYMLINK_HOPS` (40);
+///   exceeding 40 hops or encountering a symlink loop fails closed with
+///   `E_PCC_MANIFEST_PATH_UNRESOLVABLE`.
+/// - Permits an absent final leaf ONLY inside an existing, fully resolved parent directory; any
+///   missing intermediate directory, `..`/`.` past a missing component or non-directory, or OS I/O
+///   error fails closed with `E_PCC_MANIFEST_PATH_UNRESOLVABLE`.
+fn resolve_store_world_output_path_strict(
+    path: &Path,
+) -> Result<ResolvedStoreWorldOutputPath, PccElfError> {
+    if path.as_os_str().is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+            "cannot resolve empty manifest/output path",
+        ));
+    }
+
+    let mut cur = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| {
+            PccElfError::new(
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                format!(
+                    "failed determining current working directory to resolve `{}`: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        fs::canonicalize(&cwd).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                format!(
+                    "failed canonicalizing current working directory `{}`: {e}",
+                    cwd.display()
+                ),
+            )
+        })?
+    };
+
+    let mut queue: VecDeque<PosixPathStep> = VecDeque::new();
+    push_posix_path_steps_front(&mut queue, path);
+
+    let mut symlink_hops: usize = 0;
+    let mut cur_is_dir = true;
+    let mut missing_tail = false;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PosixPathStep::Root => {
+                if missing_tail {
+                    return Err(PccElfError::new(
+                        "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                        format!(
+                            "unexpected root component after missing path segment in `{}`",
+                            path.display()
+                        ),
+                    ));
+                }
+                cur = PathBuf::from("/");
+                cur_is_dir = true;
+            }
+            PosixPathStep::CurDir => {
+                if missing_tail || !cur_is_dir {
+                    return Err(PccElfError::new(
+                        "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                        format!(
+                            "cannot traverse `.` through missing or non-directory `{}` while resolving `{}`",
+                            cur.display(),
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            PosixPathStep::ParentDir => {
+                if missing_tail || !cur_is_dir {
+                    return Err(PccElfError::new(
+                        "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                        format!(
+                            "cannot traverse `..` through missing or non-directory `{}` while resolving `{}`",
+                            cur.display(),
+                            path.display()
+                        ),
+                    ));
+                }
+                cur.pop();
+                cur_is_dir = true;
+            }
+            PosixPathStep::Normal(seg) => {
+                if missing_tail || !cur_is_dir {
+                    return Err(PccElfError::new(
+                        "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                        format!(
+                            "parent directory `{}` does not exist or is not a directory while resolving `{}`",
+                            cur.display(),
+                            path.display()
+                        ),
+                    ));
+                }
+                cur.push(&seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            symlink_hops += 1;
+                            if symlink_hops > MAX_POSIX_SYMLINK_HOPS {
+                                return Err(PccElfError::new(
+                                    "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                    format!(
+                                        "symlink traversal for `{}` exceeded {MAX_POSIX_SYMLINK_HOPS} hops (possible symlink loop or deep chain)",
+                                        path.display()
+                                    ),
+                                ));
+                            }
+                            let target = fs::read_link(&cur).map_err(|e| {
+                                PccElfError::new(
+                                    "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                    format!(
+                                        "failed reading symlink `{}` while resolving `{}`: {e}",
+                                        cur.display(),
+                                        path.display()
+                                    ),
+                                )
+                            })?;
+                            if target.as_os_str().is_empty() {
+                                return Err(PccElfError::new(
+                                    "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                    format!(
+                                        "symlink `{}` has empty target while resolving `{}`",
+                                        cur.display(),
+                                        path.display()
+                                    ),
+                                ));
+                            }
+                            if target.is_absolute() {
+                                cur = PathBuf::from("/");
+                            } else {
+                                cur.pop();
+                            }
+                            cur_is_dir = true;
+                            push_posix_path_steps_front(&mut queue, &target);
+                        } else {
+                            cur_is_dir = meta.is_dir();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        missing_tail = true;
+                        cur_is_dir = false;
+                    }
+                    Err(e) => {
+                        return Err(PccElfError::new(
+                            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                            format!(
+                                "failed inspecting `{}` while resolving `{}`: {e}",
+                                cur.display(),
+                                path.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    let dev_ino = if missing_tail {
+        None
+    } else {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(&cur).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                format!(
+                    "failed final stat on resolved path `{}`: {e}",
+                    cur.display()
+                ),
+            )
+        })?;
+        Some((meta.dev(), meta.ino()))
+    };
+
+    Ok(ResolvedStoreWorldOutputPath {
+        canonical_path: cur,
+        #[cfg(unix)]
+        dev_ino,
+    })
+}
+
+fn reject_aliased_store_world_paths(
+    manifest_path: &Path,
+    other_path: &Path,
+    manifest_flag: &str,
+    other_flag: &str,
+) -> Result<PathBuf, PccElfError> {
+    let resolved_manifest = resolve_store_world_output_path_strict(manifest_path)?;
+    let resolved_other = resolve_store_world_output_path_strict(other_path)?;
+    let mut aliased = resolved_manifest.canonical_path == resolved_other.canonical_path;
+    #[cfg(unix)]
+    if !aliased {
+        if let (Some(dm), Some(do_)) = (resolved_manifest.dev_ino, resolved_other.dev_ino) {
+            if dm == do_ {
+                aliased = true;
+            }
+        }
+    }
+    if aliased {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS",
+            format!(
+                "{manifest_flag} `{}` (resolved `{}`) aliases {other_flag} `{}` (resolved `{}`); manifest and receipt/file paths MUST be distinct to prevent overwriting a published manifest",
+                manifest_path.display(),
+                resolved_manifest.canonical_path.display(),
+                other_path.display(),
+                resolved_other.canonical_path.display()
+            ),
+        ));
+    }
+    Ok(resolved_manifest.canonical_path)
+}
+
 /// Fail closed with `E_PCC_MANIFEST_RECEIPT_PATH_ALIAS` if `--write-builtin-manifest` aliases a
-/// receipt `--out` destination (`R35-P2-2`).
+/// receipt `--out` destination, or `E_PCC_MANIFEST_PATH_UNRESOLVABLE` if either path has >40
+/// symlink hops or an unresolvable parent (`R35-P2-2`, `R36-P2-1`).
 pub fn reject_aliased_builtin_manifest_output_path(
     manifest_path: &Path,
     receipt_out_path: &Path,
 ) -> Result<(), PccElfError> {
-    crate::pcc_leaf::reject_aliased_manifest_output_paths(
+    let _ = reject_aliased_store_world_paths(
         manifest_path,
         receipt_out_path,
         "--write-builtin-manifest",
         "--out",
-    )
+    )?;
+    Ok(())
 }
 
 /// Fail closed with `E_PCC_MANIFEST_RECEIPT_PATH_ALIAS` if `--write-builtin-manifest` aliases
 /// any input/store file passed to `verify-store-world-pcc` (`--witness`, `--elf`, `--callee-store`,
-/// `R35-P2-2`).
+/// `R35-P2-2`, `R36-P2-1`), returning the verified resolved manifest path.
 fn reject_aliased_builtin_manifest_args(
     manifest_path: &Path,
     args: &VerifyStoreWorldPccArgs,
-) -> Result<(), PccElfError> {
-    crate::pcc_leaf::reject_aliased_manifest_output_paths(
+) -> Result<PathBuf, PccElfError> {
+    let resolved_manifest = reject_aliased_store_world_paths(
         manifest_path,
         &args.witness_path,
         "--write-builtin-manifest",
         "--witness",
     )?;
-    crate::pcc_leaf::reject_aliased_manifest_output_paths(
+    let _ = reject_aliased_store_world_paths(
         manifest_path,
         &args.elf_path,
         "--write-builtin-manifest",
@@ -419,14 +679,14 @@ fn reject_aliased_builtin_manifest_args(
     )?;
     if let Some(ref callee_store_path) = args.callee_store {
         let (store_json, _) = StoreWorldCalleeStore::resolve_store_paths(callee_store_path);
-        crate::pcc_leaf::reject_aliased_manifest_output_paths(
+        let _ = reject_aliased_store_world_paths(
             manifest_path,
             &store_json,
             "--write-builtin-manifest",
             "--callee-store",
         )?;
     }
-    Ok(())
+    Ok(resolved_manifest)
 }
 
 /// Fail-closed pairing and syntax gate for `verify-store-world-pcc --write-builtin-manifest` +
@@ -5891,7 +6151,7 @@ pub fn run_verify_store_world_pcc_with_registration(
         args.expected_builtin_sw_manifest_blake3.as_deref(),
     )?;
     if let Some(manifest_path) = args.write_builtin_manifest.as_deref() {
-        reject_aliased_builtin_manifest_args(manifest_path, args)?;
+        let _ = reject_aliased_builtin_manifest_args(manifest_path, args)?;
     }
     if matches!(args.spec, StoreWorldVerifySpec::Builtin(_)) && args.register_store.is_some() {
         return Err(PccElfError::new(
@@ -6392,7 +6652,7 @@ pub fn run_verify_store_world_pcc_with_registration(
         &args.write_builtin_manifest,
         &expected_builtin_manifest_pin,
     ) {
-        reject_aliased_builtin_manifest_args(manifest_path, args)?;
+        let resolved_manifest_path = reject_aliased_builtin_manifest_args(manifest_path, args)?;
         let body_subranges = compute_store_world_body_subranges(
             witness.caller_len,
             linked_image_bytes.len(),
@@ -6414,7 +6674,7 @@ pub fn run_verify_store_world_pcc_with_registration(
             None
         };
         let committed_b3 = publish_builtin_store_world_manifest(
-            manifest_path,
+            &resolved_manifest_path,
             expected_pin,
             PinnedBuiltinStoreWorldEntry {
                 program: program_label.clone(),
@@ -9435,6 +9695,110 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
             &tmp.join("distinct-receipt.json"),
         )
         .expect("distinct builtin manifest & receipt paths must pass");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r37_p2_1_posix_filesystem_order_path_resolution_rejects_symlink_dotdot_and_deep_chains() {
+        let tmp = std::env::temp_dir().join(format!(
+            "noble-pcc-r37-p2-1-sw-posix-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let dir_a_b = tmp.join("a").join("b");
+        let dir_x = tmp.join("x");
+        fs::create_dir_all(&dir_a_b).unwrap();
+        fs::create_dir_all(&dir_x).unwrap();
+
+        let absent_receipt = tmp.join("a").join("absent-manifest.json");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // (a) Absent manifest via symlinked ancestor + `..` aliasing absent receipt `--out`:
+            //     `tmp/x/link_to_b/../absent-manifest.json` where `link_to_b -> ../a/b`.
+            //     Lexical normalization before symlink resolution would wrongly produce
+            //     `tmp/x/absent-manifest.json` != `tmp/a/absent-manifest.json`!
+            //     Strict POSIX left-to-right resolution resolves `link_to_b` FIRST -> `tmp/a/b`,
+            //     then `..` -> `tmp/a/absent-manifest.json` == `absent_receipt`!
+            let link_to_b = dir_x.join("link_to_b");
+            symlink(Path::new("../a/b"), &link_to_b).unwrap();
+            let symlink_dotdot_manifest = link_to_b.join("..").join("absent-manifest.json");
+            let err_alias = reject_aliased_builtin_manifest_output_path(
+                &symlink_dotdot_manifest,
+                &absent_receipt,
+            )
+            .expect_err("absent manifest with symlinked ancestor + `..` aliasing receipt MUST fail closed");
+            assert_eq!(err_alias.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+
+            // (b) >40-hop dangling symlink chain (41 hops) -> `E_PCC_MANIFEST_PATH_UNRESOLVABLE`!
+            let chain_dir = tmp.join("chain41");
+            fs::create_dir_all(&chain_dir).unwrap();
+            let leaf_target = chain_dir.join("absent-final-target.json");
+            for i in (0..41usize).rev() {
+                let link_path = chain_dir.join(format!("hop_{i:02}"));
+                let next_target = if i == 40 {
+                    leaf_target.clone()
+                } else {
+                    chain_dir.join(format!("hop_{:02}", i + 1))
+                };
+                symlink(&next_target, &link_path).unwrap();
+            }
+            let err_chain41 = reject_aliased_builtin_manifest_output_path(
+                &chain_dir.join("hop_00"),
+                &tmp.join("a").join("other.json"),
+            )
+            .expect_err("41-hop dangling symlink chain (>40 MAXSYMLINKS) MUST fail closed");
+            assert_eq!(err_chain41.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
+
+            // Exact boundary: 40 hops (`hop_01 -> ... -> hop_40 -> absent-final-target.json`)
+            // resolves cleanly to `absent-final-target.json`, catching aliases to it AND allowing
+            // distinct targets!
+            assert_eq!(
+                reject_aliased_builtin_manifest_output_path(
+                    &chain_dir.join("hop_01"),
+                    &leaf_target,
+                )
+                .expect_err("40-hop dangling chain aliasing final target MUST be caught")
+                .code,
+                "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS"
+            );
+            reject_aliased_builtin_manifest_output_path(
+                &chain_dir.join("hop_01"),
+                &tmp.join("a").join("other.json"),
+            )
+            .expect("40-hop dangling chain to distinct target must pass");
+
+            // (c) Symlink loop (`loop_a <-> loop_b`) -> `E_PCC_MANIFEST_PATH_UNRESOLVABLE`!
+            let loop_a = tmp.join("loop_a");
+            let loop_b = tmp.join("loop_b");
+            symlink(&loop_b, &loop_a).unwrap();
+            symlink(&loop_a, &loop_b).unwrap();
+            assert_eq!(
+                reject_aliased_builtin_manifest_output_path(&loop_a, &absent_receipt)
+                    .expect_err("symlink loop MUST fail closed")
+                    .code,
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE"
+            );
+        }
+
+        // (d) Missing intermediate parent directory -> `E_PCC_MANIFEST_PATH_UNRESOLVABLE`!
+        let missing_parent = tmp.join("no_such_parent").join("manifest.json");
+        assert_eq!(
+            reject_aliased_builtin_manifest_output_path(&missing_parent, &absent_receipt)
+                .expect_err("missing intermediate parent dir MUST fail closed")
+                .code,
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE"
+        );
+        let missing_parent_dotdot = tmp.join("no_such_parent").join("..").join("a").join("absent-manifest.json");
+        assert_eq!(
+            reject_aliased_builtin_manifest_output_path(&missing_parent_dotdot, &absent_receipt)
+                .expect_err("`..` through missing parent dir MUST fail closed")
+                .code,
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

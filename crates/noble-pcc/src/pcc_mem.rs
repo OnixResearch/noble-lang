@@ -772,12 +772,18 @@ pub fn parse_mem_pcc_note_payload(note_bytes: &[u8]) -> Result<NoblePccMemProofN
                 )
             })?;
 
-            let raw_val: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_INVALID_NOTE",
-                    format!("invalid JSON in .note.noble.proof: {e}"),
-                )
-            })?;
+            let raw_val = noble_ssa::nssa_call_ir::parse_strict_json_object(raw_json).map_err(
+                |e| match e {
+                    noble_ssa::nssa_call_ir::StrictJsonError::DuplicateKey(k) => PccElfError::new(
+                        "E_PCC_DUPLICATE_JSON_KEY",
+                        format!(".note.noble.proof JSON contains duplicate key `{k}`"),
+                    ),
+                    other => PccElfError::new(
+                        "E_PCC_INVALID_NOTE",
+                        format!("invalid JSON in .note.noble.proof: {other}"),
+                    ),
+                },
+            )?;
             let obj = raw_val.as_object().ok_or_else(|| {
                 PccElfError::new(
                     "E_PCC_INVALID_NOTE",
@@ -1327,61 +1333,119 @@ fn mem_ranges_disjoint_u64(b1: u64, l1: u64, b2: u64, l2: u64) -> bool {
         || b2.wrapping_add(l2.wrapping_sub(1)) < b1
 }
 
-/// Exact checked `u128` byte-length derivation for a buffer parameter (`R35-P1-1`).
+/// Exact checked `u128` byte-length derivation for a buffer parameter (`R35-P1-1`, `R36-P1-1`).
 ///
-/// Returns:
-/// - `Ok(Some(byte_len))` for any concrete static or concretely bounded buffer extent that fits
-///   in `u64` without overflow/saturation (and `Ok(Some(0))` for scalar `I64` params),
-/// - `Ok(None)` for a dynamic buffer whose length is bound to a symbolic loop-bound register
+/// Combines BOTH static constant indices (`max_const_elem_idx`, treating every immediate as its
+/// exact unsigned 64-bit element index) AND dynamic indices (including constant `slice.view*`
+/// base displacements `max_const_slice_base_elems`), returning:
+/// - `Ok(Some(byte_len))` for any concrete static, dynamic, or mixed buffer extent that fits in
+///   `u64` without overflow/saturation (and `Ok(Some(0))` for scalar `I64` params),
+/// - `Ok(None)` ONLY for a pure dynamic buffer whose length is bound to a symbolic loop-bound
+///   register with zero constant slice-base displacement and zero mixed static index
 ///   (`concrete_bound == None` and `ssa_fn.loop_bound_param.is_some()`),
-/// - `Err(E_PCC_MEM_VACUOUS_ENTRY_FRAME)` whenever exact `u128` extent arithmetic exceeds
-///   `u64::MAX` (ZERO silent `saturating_add` / `saturating_mul`!).
+/// - `Err(E_PCC_MEM_VACUOUS_ENTRY_FRAME)` whenever `const_idx_overflow` is set, any exact `u128`
+///   static or dynamic extent overflows `u64`, or a symbolic loop buffer has a non-zero static
+///   base/index that cannot be expressed by a pure symbolic register extent.
 pub fn derive_checked_param_byte_len_u64(
     param: &PccMemParam,
     ssa_fn: &PccMemFunction,
     concrete_bound: Option<u64>,
 ) -> Result<Option<u64>, PccElfError> {
-    let stride: u128 = match param.kind {
+    let PccMemParam {
+        id: _,
+        name,
+        kind,
+        read: _,
+        written: _,
+        max_const_elem_idx,
+        has_dynamic_idx,
+        max_const_slice_base_elems,
+        const_idx_overflow,
+    } = param;
+    let stride: u128 = match kind {
         PccMemParamKind::BufU8 => 1,
         PccMemParamKind::BufWord64 => 8,
         PccMemParamKind::I64 => return Ok(Some(0)),
     };
-    if param.has_dynamic_idx {
-        if let Some(n) = concrete_bound {
-            let byte_len = u128::from(n) * stride;
+    if *const_idx_overflow {
+        return Err(PccElfError::new(
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+            format!(
+                "function `{}` buffer param `{name}` constant slice base + index overflows u64",
+                ssa_fn.name
+            ),
+        ));
+    }
+
+    let static_bytes: Option<u64> = match *max_const_elem_idx {
+        Some(m) => {
+            let elems = u128::from(m) + 1u128;
+            let byte_len = elems * stride;
             let len_u64 = u64::try_from(byte_len).map_err(|_| {
                 PccElfError::new(
                     "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
                     format!(
-                        "function `{}` buffer param `{}` dynamic bound {n} * stride {stride} = {byte_len} bytes overflows u64",
-                        ssa_fn.name, param.name
+                        "function `{}` buffer param `{name}` static extent ({elems} elems * stride {stride} = {byte_len} bytes) overflows u64",
+                        ssa_fn.name
                     ),
                 )
             })?;
-            return Ok(Some(len_u64));
+            Some(len_u64)
         }
-        if ssa_fn.loop_bound_param.is_some() {
-            return Ok(None);
-        }
-        // Single-element dynamic index without loop: default 16-element region
-        let byte_len = 16u128 * stride;
-        return Ok(Some(byte_len as u64));
-    }
-    let elems: u128 = match param.max_const_elem_idx {
-        Some(m) => u128::from(m) + 1,
-        None => 1,
+        None => None,
     };
-    let byte_len = elems * stride;
-    let len_u64 = u64::try_from(byte_len).map_err(|_| {
-        PccElfError::new(
-            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
-            format!(
-                "function `{}` static buffer param `{}` extent ({elems} elems * stride {stride} = {byte_len} bytes) overflows u64",
-                ssa_fn.name, param.name
-            ),
-        )
-    })?;
-    Ok(Some(len_u64))
+
+    let dynamic_bytes: Option<u64> = if *has_dynamic_idx {
+        if let Some(n) = concrete_bound {
+            let dyn_elems = u128::from(*max_const_slice_base_elems) + u128::from(n);
+            let byte_len = dyn_elems * stride;
+            let len_u64 = u64::try_from(byte_len).map_err(|_| {
+                PccElfError::new(
+                    "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                    format!(
+                        "function `{}` buffer param `{name}` dynamic extent (slice_base {max_const_slice_base_elems} + bound {n} = {dyn_elems} elems * stride {stride} = {byte_len} bytes) overflows u64",
+                        ssa_fn.name
+                    ),
+                )
+            })?;
+            Some(len_u64)
+        } else if ssa_fn.loop_bound_param.is_some() {
+            if *max_const_slice_base_elems > 0 || static_bytes.is_some() {
+                return Err(PccElfError::new(
+                    "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                    format!(
+                        "function `{}` symbolic loop buffer param `{name}` combines dynamic loop access with non-zero static index/slice base (slice_base={max_const_slice_base_elems}, static_bytes={static_bytes:?})",
+                        ssa_fn.name
+                    ),
+                ));
+            }
+            return Ok(None);
+        } else {
+            // Single-element dynamic index without loop: 16-element region past max constant slice base.
+            let dyn_elems = u128::from(*max_const_slice_base_elems) + 16u128;
+            let byte_len = dyn_elems * stride;
+            let len_u64 = u64::try_from(byte_len).map_err(|_| {
+                PccElfError::new(
+                    "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                    format!(
+                        "function `{}` non-loop dynamic buffer param `{name}` extent (slice_base {max_const_slice_base_elems} + 16 = {dyn_elems} elems * stride {stride} = {byte_len} bytes) overflows u64",
+                        ssa_fn.name
+                    ),
+                )
+            })?;
+            Some(len_u64)
+        }
+    } else {
+        None
+    };
+
+    let combined = match (static_bytes, dynamic_bytes) {
+        (Some(s), Some(d)) => s.max(d),
+        (Some(s), None) => s,
+        (None, Some(d)) => d,
+        (None, None) => stride as u64,
+    };
+    Ok(Some(combined))
 }
 
 /// Computes the byte-length Lean expression for a buffer parameter given an optional
@@ -1441,13 +1505,17 @@ pub fn derive_frame_ranges_lean(
 }
 
 /// Concrete inhabitation witness proving that a bounded `verify-mem-pcc` clause's entry
-/// preconditions (`init.readable`, loop bound, direct dynamic index bounds, `noWrapB`, and
-/// pairwise `rangesDisjointB`) are jointly satisfiable in the 64-bit unsigned address space
-/// `[0, 2^64)` (`R35-P1-1`).
+/// preconditions (`init.readable`, loop bound, direct dynamic index bounds, `noWrapB`,
+/// pairwise `rangesDisjointB`, and non-wrapping 8-byte saved return-address slot `(init.rsp0, 8)`
+/// disjoint from every writable range) are jointly satisfiable in the 64-bit unsigned address
+/// space `[0, 2^64)` (`R35-P1-1`, `R36-P1-3`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemClauseEntryWitness {
     /// Concrete witness values for `[rdi, rsi, rdx, rcx]`.
     pub reg_vals: [u64; 4],
+    /// Concrete witnessed stack pointer `init.rsp0` such that `(rsp0, 8)` does not wrap and is
+    /// disjoint from every range in `writable_ranges`.
+    pub rsp0: u64,
     /// Concrete `(base, byte_len)` pairs for `init.readable` (read-only active buffers).
     pub read_only_ranges: Vec<(u64, u64)>,
     /// Concrete `(base, byte_len)` pairs for writable active buffers.
@@ -1457,18 +1525,22 @@ pub struct MemClauseEntryWitness {
 }
 
 /// Compute and verify a concrete entry-state witness for a single bounded memory clause
-/// (`R35-P1-1`), failing closed with `E_PCC_MEM_VACUOUS_ENTRY_FRAME` whenever:
+/// (`R35-P1-1`, `R36-P1-3`), failing closed with `E_PCC_MEM_VACUOUS_ENTRY_FRAME` whenever:
 /// - any active buffer's exact `u128` byte length overflows `u64`,
 /// - the exact `u128` sum of all active buffers exceeds `2^64` (`1u128 << 64`),
+/// - writable buffers leave `< 8` bytes for the saved return-address slot `(init.rsp0, 8#64)`
+///   (i.e. `total_writable_bytes + 8 > 2^64`),
 /// - any active parameter / direct index / loop bound sits outside System V registers `0..4`
 ///   or collides in register assignment,
 /// - any direct dynamic index bound has `max_elems == 0`, or
-/// - any concrete `noWrapB` or pairwise `rangesDisjointB` check fails.
+/// - any concrete `noWrapB` or pairwise `rangesDisjointB` check (including `(rsp0, 8)` vs every
+///   writable range) fails.
 pub fn compute_mem_clause_entry_witness(
     ssa_fn: &PccMemFunction,
     concrete_bound: Option<u64>,
 ) -> Result<MemClauseEntryWitness, PccElfError> {
     const ADDR_SPACE_BYTES: u128 = 1u128 << 64;
+    const RET_SLOT_BYTES: u128 = 8;
 
     let mut reg_vals = [0u64; 4];
     let mut assigned = [false; 4];
@@ -1511,8 +1583,11 @@ pub fn compute_mem_clause_entry_witness(
         assigned[idx_pid] = true;
     }
 
-    // Collect all active buffer lengths in exact `u128` (read-only first, then writable).
-    let mut active_bufs: Vec<(usize, u64, bool)> = Vec::new();
+    // Collect all active buffer lengths in exact `u128` (read-only and writable separately).
+    let mut ro_bufs: Vec<(usize, u64)> = Vec::new();
+    let mut wr_bufs: Vec<(usize, u64)> = Vec::new();
+    let mut total_ro_bytes: u128 = 0;
+    let mut total_wr_bytes: u128 = 0;
     let mut total_bytes: u128 = 0;
 
     for is_writable_pass in [false, true] {
@@ -1575,18 +1650,61 @@ pub fn compute_mem_clause_entry_witness(
                 ));
             }
             assigned[p.id] = true;
-            active_bufs.push((p.id, byte_len, is_writable_pass));
+            if is_writable_pass {
+                total_wr_bytes += u128::from(byte_len);
+                wr_bufs.push((p.id, byte_len));
+            } else {
+                total_ro_bytes += u128::from(byte_len);
+                ro_bufs.push((p.id, byte_len));
+            }
         }
     }
 
+    // R36-P1-3: Every writable range must be disjoint from the 8-byte saved return-address slot
+    // `(init.rsp0, 8#64)`. Thus total writable bytes MUST satisfy `total_wr_bytes + 8 <= 2^64`.
+    if total_wr_bytes > 0
+        && total_wr_bytes
+            .checked_add(RET_SLOT_BYTES)
+            .is_none_or(|s| s > ADDR_SPACE_BYTES)
+    {
+        return Err(PccElfError::new(
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+            format!(
+                "function `{}` writable buffer footprint ({total_wr_bytes} bytes) leaves < 8 bytes for saved return-address slot `(init.rsp0, 8#64)` in 64-bit address space",
+                ssa_fn.name
+            ),
+        ));
+    }
+
     // Construct concrete non-wrapping pairwise-disjoint witness base addresses `b_0 = 0`,
-    // `b_{k+1} = b_k + l_k` in exact `u128`.
+    // `b_{k+1} = b_k + l_k` in exact `u128`, plus a concrete 8-byte saved return-address slot
+    // `(rsp0, 8)` disjoint from EVERY writable range (and disjoint from ALL active buffers
+    // whenever `total_bytes + 8 <= 2^64`).
+    let pack_writable_first =
+        total_wr_bytes > 0 && total_bytes + RET_SLOT_BYTES > ADDR_SPACE_BYTES && total_ro_bytes < RET_SLOT_BYTES;
+    let mut ordered_bufs: Vec<(usize, u64, bool)> = Vec::with_capacity(ro_bufs.len() + wr_bufs.len());
+    if pack_writable_first {
+        for &(pid, len) in &wr_bufs {
+            ordered_bufs.push((pid, len, true));
+        }
+        for &(pid, len) in &ro_bufs {
+            ordered_bufs.push((pid, len, false));
+        }
+    } else {
+        for &(pid, len) in &ro_bufs {
+            ordered_bufs.push((pid, len, false));
+        }
+        for &(pid, len) in &wr_bufs {
+            ordered_bufs.push((pid, len, true));
+        }
+    }
+
     let mut next_base: u128 = 0;
     let mut read_only_ranges: Vec<(u64, u64)> = Vec::new();
     let mut writable_ranges: Vec<(u64, u64)> = Vec::new();
     let mut all_ranges: Vec<(u64, u64)> = Vec::new();
 
-    for (pid, byte_len, is_writable) in active_bufs {
+    for (pid, byte_len, is_writable) in ordered_bufs {
         let base = if byte_len == 0 {
             0u64
         } else {
@@ -1610,6 +1728,25 @@ pub fn compute_mem_clause_entry_witness(
         }
         all_ranges.push((base, byte_len));
     }
+
+    let rsp0_u128: u128 = if total_wr_bytes == 0 {
+        0
+    } else if pack_writable_first {
+        total_wr_bytes
+    } else if total_bytes + RET_SLOT_BYTES <= ADDR_SPACE_BYTES {
+        total_bytes
+    } else {
+        0
+    };
+    let rsp0 = u64::try_from(rsp0_u128).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+            format!(
+                "function `{}` witness rsp0 {rsp0_u128} overflows u64",
+                ssa_fn.name
+            ),
+        )
+    })?;
 
     // Explicitly verify every witness precondition matching `NobleMemSem` bit-for-bit.
     if let (Some(n), Some(bp)) = (concrete_bound, ssa_fn.loop_bound_param) {
@@ -1660,9 +1797,30 @@ pub fn compute_mem_clause_entry_witness(
             }
         }
     }
+    if !mem_range_no_wrap_u64(rsp0, 8) {
+        return Err(PccElfError::new(
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+            format!(
+                "function `{}` witness return-address slot (0x{rsp0:x}, 8) violates noWrapB",
+                ssa_fn.name
+            ),
+        ));
+    }
+    for &(wb, wl) in &writable_ranges {
+        if !mem_ranges_disjoint_u64(rsp0, 8, wb, wl) {
+            return Err(PccElfError::new(
+                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                format!(
+                    "function `{}` witness return-address slot (0x{rsp0:x}, 8) overlaps writable range (0x{wb:x}, {wl})",
+                    ssa_fn.name
+                ),
+            ));
+        }
+    }
 
     Ok(MemClauseEntryWitness {
         reg_vals,
+        rsp0,
         read_only_ranges,
         writable_ranges,
         total_bytes,
@@ -1764,6 +1922,14 @@ fn build_single_mem_clause_prop(
             ));
         }
     }
+    // R36-P1-3: Explicit saved return-address slot `(init.rsp0, 8#64)` non-wrap & disjointness
+    // from EVERY writable buffer range (carried into the certified contract and witnessed below).
+    hyps.push("NobleMemSem.noWrapB (init.rsp0, 8#64) = true".to_string());
+    for w in &writable {
+        hyps.push(format!(
+            "NobleMemSem.rangesDisjointB (init.rsp0, 8#64) {w} = true"
+        ));
+    }
 
     let concl = format!(
         "X86_64MemSem.memAbiRefines {byte_list} {prog_term} {writable_list} {fuel} init"
@@ -1787,8 +1953,9 @@ fn build_single_mem_clause_prop(
         .join(", ");
     let rfl_proofs = vec!["rfl"; hyps.len()].join(", ");
     let [r0, r1, r2, r3] = witness.reg_vals;
+    let witness_rsp0 = witness.rsp0;
     let inhabitation_thm_decl = format!(
-        "theorem pcc_mem_entry_inhabited_{clause_idx} :\n    {inhabitation_prop} :=\n  ⟨{{ rdi := {r0}#64, rsi := {r1}#64, rdx := {r2}#64, rcx := {r3}#64, rax0 := 0#64, r8_0 := 0#64, r9_0 := 0#64, r10_0 := 0#64, r11_0 := 0#64, rbx0 := 0#64, rbp0 := 0#64, r12_0 := 0#64, r13_0 := 0#64, r14_0 := 0#64, r15_0 := 0#64, rsp0 := 0#64, retAddr := 0#64, zf0 := none, sf0 := none, of0 := none, cf0 := none, mem0 := fun _ => 0, readable := [{witness_readable}] }}, {rfl_proofs}⟩"
+        "theorem pcc_mem_entry_inhabited_{clause_idx} :\n    {inhabitation_prop} :=\n  ⟨{{ rdi := {r0}#64, rsi := {r1}#64, rdx := {r2}#64, rcx := {r3}#64, rax0 := 0#64, r8_0 := 0#64, r9_0 := 0#64, r10_0 := 0#64, r11_0 := 0#64, rbx0 := 0#64, rbp0 := 0#64, r12_0 := 0#64, r13_0 := 0#64, r14_0 := 0#64, r15_0 := 0#64, rsp0 := {witness_rsp0}#64, retAddr := 0#64, zf0 := none, sf0 := none, of0 := none, cf0 := none, mem0 := fun _ => 0, readable := [{witness_readable}] }}, {rfl_proofs}⟩"
     );
 
     Ok(BoundedMemClause {
@@ -1994,27 +2161,91 @@ fn emit_mem_pcc_audit_section(
     ]
 }
 
+/// Compile-time validated bounded memory proof scope (`R36-P2-3`).
+///
+/// Private fields + fallible constructor guarantee that NO caller (internal or external library
+/// consumer) can ever render a bounded Lean memory theorem with:
+/// - empty `bounded_lengths` on a looping function (silently defaulting to `[0, 1, 2, 4]`),
+/// - non-empty `bounded_lengths` on a loop-free function,
+/// - duplicate or `> MAX_MEM_BOUNDED_LENGTH_CASES` bounded lengths,
+/// - `max_unroll > MAX_MEM_UNROLL` or any `length > max_unroll` (which would cause
+///   `NobleMemSem.evalMemForLoopAux` to silently truncate iterations), or
+/// - an unconstrained/unquantified variable or out-of-range constant loop bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedBoundedMemScope<'a> {
+    ssa_fn: &'a PccMemFunction,
+    bounded_lengths: Vec<u64>,
+    max_unroll: usize,
+}
+
+impl<'a> ValidatedBoundedMemScope<'a> {
+    /// Validate `(ssa_fn, bounded_lengths, max_unroll)` fail-closed and return a proof-carrying
+    /// scope witness bound to `ssa_fn`.
+    pub fn new(
+        ssa_fn: &'a PccMemFunction,
+        bounded_lengths: &[u64],
+        max_unroll: usize,
+    ) -> Result<Self, PccElfError> {
+        validate_bounded_mem_loops(ssa_fn, bounded_lengths, max_unroll)?;
+        if !ssa_fn.has_loop && !bounded_lengths.is_empty() {
+            return Err(PccElfError::new(
+                "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                format!(
+                    "loop-free function `{}` must have empty bounded_lengths (got {:?})",
+                    ssa_fn.name, bounded_lengths
+                ),
+            ));
+        }
+        Ok(Self {
+            ssa_fn,
+            bounded_lengths: bounded_lengths.to_vec(),
+            max_unroll,
+        })
+    }
+
+    pub fn ssa_fn(&self) -> &'a PccMemFunction {
+        self.ssa_fn
+    }
+
+    pub fn bounded_lengths(&self) -> &[u64] {
+        &self.bounded_lengths
+    }
+
+    pub const fn max_unroll(&self) -> usize {
+        self.max_unroll
+    }
+}
+
 /// Constructs the 100% consumer-owned Lean 4.35 bounded verification module with a per-run
 /// cryptographic nonce, constructive per-clause entry-inhabitation witnesses
-/// (`pcc_mem_entry_inhabited_<k>`), and statement BLAKE3 commitment
-/// (`NOBLE_PCC_AUDIT_OK:<nonce>:<stmt_blake3>:[...]`).
+/// (`pcc_mem_entry_inhabited_<k>`), explicit saved return-address slot `(init.rsp0, 8#64)`
+/// separation, and statement BLAKE3 commitment (`NOBLE_PCC_AUDIT_OK:<nonce>:<stmt_blake3>:[...]`).
+///
+/// Requires a compile-time [`ValidatedBoundedMemScope`] so NO public caller can ever render a
+/// truncated-evaluator or silently-defaulted bounded theorem (`R36-P2-3`).
 /// Returns `Ok((lean_source, stmt_blake3))`, failing closed with `E_PCC_MEM_VACUOUS_ENTRY_FRAME`
-/// if ANY bounded clause has unsatisfiable or overflowing entry preconditions (`R35-P1-1`).
+/// if ANY bounded clause has unsatisfiable or overflowing entry preconditions (`R35-P1-1`,
+/// `R36-P1-1`, `R36-P1-3`).
 pub fn render_mem_btv_lean_module_with_nonce(
     text_bytes: &[u8],
-    ssa_fn: &PccMemFunction,
-    bounded_lengths: &[u64],
-    max_unroll: usize,
+    scope: &ValidatedBoundedMemScope<'_>,
     fuel: usize,
     audit_nonce: &str,
 ) -> Result<(String, String), PccElfError> {
+    if fuel == 0 || fuel > MAX_MEM_FUEL {
+        return Err(PccElfError::new(
+            "E_PCC_FUEL_INVALID",
+            format!("fuel {fuel} must be in 1..={MAX_MEM_FUEL}"),
+        ));
+    }
+    let ssa_fn = scope.ssa_fn();
+    let bounded_lengths = scope.bounded_lengths();
+    let max_unroll = scope.max_unroll();
     let byte_list = emit_lean_byte_list(text_bytes);
     let prog_term = emit_lean_mem_program(ssa_fn, max_unroll);
 
-    let cases: Vec<Option<u64>> = if ssa_fn.has_loop && !bounded_lengths.is_empty() {
+    let cases: Vec<Option<u64>> = if ssa_fn.has_loop {
         bounded_lengths.iter().copied().map(Some).collect()
-    } else if ssa_fn.has_loop {
-        vec![Some(0), Some(1), Some(2), Some(4)]
     } else {
         vec![None]
     };
@@ -2077,25 +2308,122 @@ pub fn render_mem_btv_lean_module_with_nonce(
 
 pub fn render_mem_btv_lean_module(
     text_bytes: &[u8],
-    ssa_fn: &PccMemFunction,
-    bounded_lengths: &[u64],
-    max_unroll: usize,
+    scope: &ValidatedBoundedMemScope<'_>,
     fuel: usize,
 ) -> Result<String, PccElfError> {
     render_mem_btv_lean_module_with_nonce(
         text_bytes,
-        ssa_fn,
-        bounded_lengths,
-        max_unroll,
+        scope,
         fuel,
         "00000000000000000000000000000000",
     )
     .map(|(src, _)| src)
 }
 
+/// Returns `true` iff any `ForLoop` appears nested inside another `ForLoop`'s body (including
+/// through `Ite` branches) (`R36-P1-2`).
+///
+/// Unbounded memory proof modes lower `MemProgram` with `maxUnroll = 0` and lift only a single
+/// outer loop via `evalIterN`; any nested inner loop would otherwise silently truncate to 0
+/// iterations and MUST fail closed with `E_PCC_MEM_NESTED_LOOP_UNSUPPORTED`.
+pub fn has_nested_loop(stmts: &[PccMemStmt]) -> bool {
+    fn visit(stmts: &[PccMemStmt], inside_loop: bool) -> bool {
+        for stmt in stmts {
+            match stmt {
+                PccMemStmt::ForLoop {
+                    iter_var: _,
+                    bound: _,
+                    acc_inits: _,
+                    body,
+                    acc_yields: _,
+                    final_dsts: _,
+                } => {
+                    if inside_loop || visit(body, true) {
+                        return true;
+                    }
+                }
+                PccMemStmt::Ite {
+                    dst: _,
+                    cond: _,
+                    then_stmts,
+                    then_yield: _,
+                    else_stmts,
+                    else_yield: _,
+                } => {
+                    if visit(then_stmts, inside_loop) || visit(else_stmts, inside_loop) {
+                        return true;
+                    }
+                }
+                PccMemStmt::Bin {
+                    dst: _,
+                    op: _,
+                    lhs: _,
+                    rhs: _,
+                }
+                | PccMemStmt::Neg { dst: _, arg: _ }
+                | PccMemStmt::BufLoadU8 {
+                    dst: _,
+                    base: _,
+                    idx: _,
+                }
+                | PccMemStmt::BufStoreU8 {
+                    base: _,
+                    idx: _,
+                    val: _,
+                }
+                | PccMemStmt::BufLoad {
+                    dst: _,
+                    base: _,
+                    idx: _,
+                }
+                | PccMemStmt::BufStore {
+                    base: _,
+                    idx: _,
+                    val: _,
+                }
+                | PccMemStmt::SliceLoadU8 {
+                    dst: _,
+                    base: _,
+                    len: _,
+                    idx: _,
+                }
+                | PccMemStmt::SliceStoreU8 {
+                    base: _,
+                    len: _,
+                    idx: _,
+                    val: _,
+                }
+                | PccMemStmt::SliceLoad {
+                    dst: _,
+                    base: _,
+                    len: _,
+                    idx: _,
+                }
+                | PccMemStmt::SliceStore {
+                    base: _,
+                    len: _,
+                    idx: _,
+                    val: _,
+                } => {}
+            }
+        }
+        false
+    }
+    visit(stmts, false)
+}
+
 /// Derives `UnboundedLoopSpec` data-only metadata from a parsed `PccMemFunction` using exact
-/// checked `u128` extent arithmetic (`R35-P1-1`).
+/// checked `u128` extent arithmetic (`R35-P1-1`, `R36-P1-2`, `R36-P1-3`).
 pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLoopSpec, PccElfError> {
+    if has_nested_loop(&ssa_fn.stmts) {
+        return Err(PccElfError::new(
+            "E_PCC_MEM_NESTED_LOOP_UNSUPPORTED",
+            format!(
+                "function `{}` contains nested source loops, which are unsupported in unbounded memory proof modes",
+                ssa_fn.name
+            ),
+        ));
+    }
     if !ssa_fn.has_loop {
         return Err(PccElfError::new(
             "E_PCC_UNBOUNDED_UNSUPPORTED",
@@ -2114,6 +2442,17 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
             ),
         )
     })?;
+    for p in &ssa_fn.params {
+        if p.const_idx_overflow {
+            return Err(PccElfError::new(
+                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                format!(
+                    "function `{}` buffer param `{}` constant slice base + index overflows u64",
+                    ssa_fn.name, p.name
+                ),
+            ));
+        }
+    }
     let loop_bound_param = ssa_fn.params[bp].name.clone();
     let mut writable_words_u128: u128 = 0;
     for p in ssa_fn
@@ -2141,11 +2480,14 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
             ),
         )
     })?;
-    if out_bytes_u128 > u128::from(u64::MAX) {
+    if out_bytes_u128
+        .checked_add(8)
+        .is_none_or(|s| s > (1u128 << 64))
+    {
         return Err(PccElfError::new(
             "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
             format!(
-                "function `{}` writable BufWord64 byte extent ({out_bytes_u128} bytes) overflows u64",
+                "function `{}` writable BufWord64 byte extent ({out_bytes_u128} bytes) leaves < 8 bytes for saved return-address slot `(init.rsp0, 8#64)`",
                 ssa_fn.name
             ),
         ));
@@ -2175,17 +2517,40 @@ fn checked_unbounded_out_bytes(ssa_fn_name: &str, writable_words: usize) -> Resu
             format!("function `{ssa_fn_name}` writable_words ({writable_words}) overflows u64"),
         )
     })?;
-    words_u64.checked_mul(8).ok_or_else(|| {
+    let out_bytes = words_u64.checked_mul(8).ok_or_else(|| {
         PccElfError::new(
             "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
             format!("function `{ssa_fn_name}` writable_words ({writable_words}) * 8 overflows u64"),
         )
-    })
+    })?;
+    if u128::from(out_bytes) + 8u128 > (1u128 << 64) {
+        return Err(PccElfError::new(
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+            format!(
+                "function `{ssa_fn_name}` out_bytes ({out_bytes}) leaves < 8 bytes for saved return-address slot `(init.rsp0, 8#64)`"
+            ),
+        ));
+    }
+    Ok(out_bytes)
+}
+
+/// Builds the constructive Lean inhabitation witness and proposition for unbounded modes using
+/// `X86_64LoopInv.unboundedPrecond` with explicit return-address slot `(init.rsp0, 8#64)`
+/// separation from `(init.rsi, out_bytes#64)` (`R36-P1-3`).
+fn build_unbounded_ret_slot_inhabitation(out_bytes: u64) -> (String, String) {
+    let inhabitation_prop = format!(
+        "(∃ (init : X86_64MemSem.MemAbiInitState) (n : BitVec 64), X86_64LoopInv.unboundedPrecond init n {out_bytes}#64 ∧ NobleMemSem.noWrapB (init.rsp0, 8#64) = true ∧ NobleMemSem.rangesDisjointB (init.rsp0, 8#64) (init.rsi, {out_bytes}#64) = true)"
+    );
+    let thm_decl = format!(
+        "theorem pcc_mem_unbounded_entry_inhabited :\n    {inhabitation_prop} :=\n  ⟨{{ rdi := 0#64, rsi := 0#64, rdx := 0#64, rcx := 0#64, rax0 := 0#64, r8_0 := 0#64, r9_0 := 0#64, r10_0 := 0#64, r11_0 := 0#64, rbx0 := 0#64, rbp0 := 0#64, r12_0 := 0#64, r13_0 := 0#64, r14_0 := 0#64, r15_0 := 0#64, rsp0 := {out_bytes}#64, retAddr := 0#64, zf0 := none, sf0 := none, of0 := none, cf0 := none, mem0 := fun _ => 0, readable := [(0#64, 0#64)] }}, 0#64, ⟨rfl, by decide, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩"
+    );
+    (inhabitation_prop, thm_decl)
 }
 
 /// Constructs the 100% consumer-owned Lean 4.35 unbounded `∀n < 2^62` inductive loop-invariant
 /// module directly against `X86_64LoopInv.memAbiRefinesUnboundedProg` and
-/// `unbounded_loop_btv_prove` (ZERO producer tactics, ZERO disassembly hints!).
+/// `unbounded_loop_btv_prove` (ZERO producer tactics, ZERO disassembly hints!), with explicit
+/// witnessed return-address slot `(init.rsp0, 8#64)` separation (`R36-P1-3`).
 pub fn render_unbounded_mem_btv_lean_module_with_nonce(
     text_bytes: &[u8],
     ssa_fn: &PccMemFunction,
@@ -2195,8 +2560,9 @@ pub fn render_unbounded_mem_btv_lean_module_with_nonce(
     let byte_list = emit_lean_byte_list(text_bytes);
     let prog_term = emit_lean_mem_program(ssa_fn, 0);
     let out_bytes = checked_unbounded_out_bytes(&ssa_fn.name, spec.writable_words)?;
+    let (inhabitation_prop, inhabitation_thm) = build_unbounded_ret_slot_inhabitation(out_bytes);
     let full_prop = format!(
-        "X86_64LoopInv.memAbiRefinesUnboundedProg {byte_list} {prog_term} {out_bytes}#64 (X86_64LoopInv.linearFuel 32 64)"
+        "(X86_64LoopInv.memAbiRefinesUnboundedProg {byte_list} {prog_term} {out_bytes}#64 (X86_64LoopInv.linearFuel 32 64)) ∧ {inhabitation_prop}"
     );
     let stmt_blake3 = blake3::hash(full_prop.as_bytes()).to_hex().to_string();
     let mut lines = vec![
@@ -2206,10 +2572,14 @@ pub fn render_unbounded_mem_btv_lean_module_with_nonce(
         "import X86_64MemSem".to_string(),
         "import X86_64LoopInv".to_string(),
         String::new(),
+        inhabitation_thm,
+        String::new(),
         "set_option maxHeartbeats 1600000 in".to_string(),
         format!("theorem {PCC_MEM_THEOREM_NAME} :"),
         format!("    {full_prop} := by"),
-        "  unbounded_loop_btv_prove".to_string(),
+        "  refine ⟨?_, ?_⟩".to_string(),
+        "  · unbounded_loop_btv_prove".to_string(),
+        "  · exact pcc_mem_unbounded_entry_inhabited".to_string(),
     ];
     lines.extend(emit_mem_pcc_audit_section(
         &full_prop,
@@ -2222,7 +2592,8 @@ pub fn render_unbounded_mem_btv_lean_module_with_nonce(
 
 /// Constructs the 100% consumer-owned Lean 4.35 pure-kernel AVX2 unbounded `∀n < 2^62`
 /// verification module directly against `X86_64Avx2Sem.memAbiRefinesAvx2UnboundedProg` and
-/// `avx2_nibble_lut_btv_prove` (ZERO `bv_decide`, ZERO native axioms — `[propext, Classical.choice, Quot.sound]` ONLY!).
+/// `avx2_nibble_lut_btv_prove` (ZERO `bv_decide`, ZERO native axioms — `[propext, Classical.choice, Quot.sound]` ONLY!),
+/// with explicit witnessed return-address slot `(init.rsp0, 8#64)` separation (`R36-P1-3`).
 pub fn render_avx2_unbounded_mem_btv_lean_module_with_nonce(
     text_bytes: &[u8],
     ssa_fn: &PccMemFunction,
@@ -2232,8 +2603,9 @@ pub fn render_avx2_unbounded_mem_btv_lean_module_with_nonce(
     let byte_list = emit_lean_byte_list(text_bytes);
     let prog_term = emit_lean_mem_program(ssa_fn, 0);
     let out_bytes = checked_unbounded_out_bytes(&ssa_fn.name, spec.writable_words)?;
+    let (inhabitation_prop, inhabitation_thm) = build_unbounded_ret_slot_inhabitation(out_bytes);
     let full_prop = format!(
-        "X86_64Avx2Sem.memAbiRefinesAvx2UnboundedProg {byte_list} {prog_term} {out_bytes}#64 (X86_64Avx2Sem.avx2LinearFuel 64 24)"
+        "(X86_64Avx2Sem.memAbiRefinesAvx2UnboundedProg {byte_list} {prog_term} {out_bytes}#64 (X86_64Avx2Sem.avx2LinearFuel 64 24)) ∧ {inhabitation_prop}"
     );
     let stmt_blake3 = blake3::hash(full_prop.as_bytes()).to_hex().to_string();
     let mut lines = vec![
@@ -2243,10 +2615,14 @@ pub fn render_avx2_unbounded_mem_btv_lean_module_with_nonce(
         "import X86_64LoopInv".to_string(),
         "import X86_64Avx2Sem".to_string(),
         String::new(),
+        inhabitation_thm,
+        String::new(),
         "set_option maxHeartbeats 1600000 in".to_string(),
         format!("theorem {PCC_MEM_THEOREM_NAME} :"),
         format!("    {full_prop} := by"),
-        "  avx2_nibble_lut_btv_prove".to_string(),
+        "  refine ⟨?_, ?_⟩".to_string(),
+        "  · avx2_nibble_lut_btv_prove".to_string(),
+        "  · exact pcc_mem_unbounded_entry_inhabited".to_string(),
     ];
     lines.extend(emit_mem_pcc_audit_section(
         &full_prop,
@@ -2260,7 +2636,8 @@ pub fn render_avx2_unbounded_mem_btv_lean_module_with_nonce(
 /// Constructs the 100% consumer-owned Lean 4.35 pure-kernel AVX-512BW full-`u8` (`0..255`)
 /// unbounded `∀n < 2^62` verification module directly against
 /// `X86_64Avx2Sem.memAbiRefinesAvx512UnboundedProg` and `avx512_nibble_lut_btv_prove`
-/// (ZERO `bv_decide`, ZERO native axioms — `[propext, Classical.choice, Quot.sound]` ONLY!).
+/// (ZERO `bv_decide`, ZERO native axioms — `[propext, Classical.choice, Quot.sound]` ONLY!),
+/// with explicit witnessed return-address slot `(init.rsp0, 8#64)` separation (`R36-P1-3`).
 pub fn render_avx512_unbounded_mem_btv_lean_module_with_nonce(
     text_bytes: &[u8],
     ssa_fn: &PccMemFunction,
@@ -2270,8 +2647,9 @@ pub fn render_avx512_unbounded_mem_btv_lean_module_with_nonce(
     let byte_list = emit_lean_byte_list(text_bytes);
     let prog_term = emit_lean_mem_program(ssa_fn, 0);
     let out_bytes = checked_unbounded_out_bytes(&ssa_fn.name, spec.writable_words)?;
+    let (inhabitation_prop, inhabitation_thm) = build_unbounded_ret_slot_inhabitation(out_bytes);
     let full_prop = format!(
-        "X86_64Avx2Sem.memAbiRefinesAvx512UnboundedProg {byte_list} {prog_term} {out_bytes}#64 (X86_64Avx2Sem.avx512LinearFuel 96 32)"
+        "(X86_64Avx2Sem.memAbiRefinesAvx512UnboundedProg {byte_list} {prog_term} {out_bytes}#64 (X86_64Avx2Sem.avx512LinearFuel 96 32)) ∧ {inhabitation_prop}"
     );
     let stmt_blake3 = blake3::hash(full_prop.as_bytes()).to_hex().to_string();
     let mut lines = vec![
@@ -2281,11 +2659,15 @@ pub fn render_avx512_unbounded_mem_btv_lean_module_with_nonce(
         "import X86_64LoopInv".to_string(),
         "import X86_64Avx2Sem".to_string(),
         String::new(),
+        inhabitation_thm,
+        String::new(),
         "set_option maxRecDepth 4000 in".to_string(),
         "set_option maxHeartbeats 1600000 in".to_string(),
         format!("theorem {PCC_MEM_THEOREM_NAME} :"),
         format!("    {full_prop} := by"),
-        "  avx512_nibble_lut_btv_prove".to_string(),
+        "  refine ⟨?_, ?_⟩".to_string(),
+        "  · avx512_nibble_lut_btv_prove".to_string(),
+        "  · exact pcc_mem_unbounded_entry_inhabited".to_string(),
     ];
     lines.extend(emit_mem_pcc_audit_section(
         &full_prop,
@@ -2299,7 +2681,8 @@ pub fn render_avx512_unbounded_mem_btv_lean_module_with_nonce(
 /// Constructs the 100% consumer-owned Lean 4.35 pure-kernel AVX-512BW + BMI1/BMI2 RESP
 /// delimiter/offset indexer unbounded `∀n < 2^62, ∀max_offsets < 2^59` verification module
 /// directly against `X86_64RespIndexSem.memAbiRefinesRespIndexUnboundedProg` and
-/// `resp_index_avx512_btv_prove` (ZERO `bv_decide`, ZERO native axioms!).
+/// `resp_index_avx512_btv_prove` (ZERO `bv_decide`, ZERO native axioms!), with explicit
+/// witnessed return-address slot `(init.rsp0, 8#64)` separation (`R36-P1-3`).
 pub fn render_resp_index_avx512_mem_btv_lean_module_with_nonce(
     text_bytes: &[u8],
     ssa_fn: &PccMemFunction,
@@ -2308,8 +2691,12 @@ pub fn render_resp_index_avx512_mem_btv_lean_module_with_nonce(
     let _spec = derive_unbounded_loop_spec(ssa_fn)?;
     let byte_list = emit_lean_byte_list(text_bytes);
     let prog_term = emit_lean_mem_program(ssa_fn, 0);
+    let inhabitation_prop = "(∃ (init : X86_64MemSem.MemAbiInitState) (n maxOff : BitVec 64), X86_64RespIndexSem.respIndexPrecond init n maxOff ∧ NobleMemSem.noWrapB (init.rsp0, 8#64) = true ∧ NobleMemSem.rangesDisjointB (init.rsp0, 8#64) (init.rsi, maxOff <<< 3#64) = true)";
+    let inhabitation_thm = format!(
+        "theorem pcc_mem_unbounded_entry_inhabited :\n    {inhabitation_prop} :=\n  ⟨{{ rdi := 0#64, rsi := 0#64, rdx := 0#64, rcx := 1#64, rax0 := 0#64, r8_0 := 0#64, r9_0 := 0#64, r10_0 := 0#64, r11_0 := 0#64, rbx0 := 0#64, rbp0 := 0#64, r12_0 := 0#64, r13_0 := 0#64, r14_0 := 0#64, r15_0 := 0#64, rsp0 := 8#64, retAddr := 0#64, zf0 := none, sf0 := none, of0 := none, cf0 := none, mem0 := fun _ => 0, readable := [(0#64, 0#64)] }}, 0#64, 1#64, ⟨rfl, rfl, by decide, by decide, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩"
+    );
     let full_prop = format!(
-        "X86_64RespIndexSem.memAbiRefinesRespIndexUnboundedProg {byte_list} {prog_term} X86_64RespIndexSem.respIndexLinearFuel"
+        "(X86_64RespIndexSem.memAbiRefinesRespIndexUnboundedProg {byte_list} {prog_term} X86_64RespIndexSem.respIndexLinearFuel) ∧ {inhabitation_prop}"
     );
     let stmt_blake3 = blake3::hash(full_prop.as_bytes()).to_hex().to_string();
     let mut lines = vec![
@@ -2320,11 +2707,15 @@ pub fn render_resp_index_avx512_mem_btv_lean_module_with_nonce(
         "import X86_64Avx2Sem".to_string(),
         "import X86_64RespIndexSem".to_string(),
         String::new(),
+        inhabitation_thm,
+        String::new(),
         "set_option maxRecDepth 4000 in".to_string(),
         "set_option maxHeartbeats 1600000 in".to_string(),
         format!("theorem {PCC_MEM_THEOREM_NAME} :"),
         format!("    {full_prop} := by"),
-        "  resp_index_avx512_btv_prove".to_string(),
+        "  refine ⟨?_, ?_⟩".to_string(),
+        "  · resp_index_avx512_btv_prove".to_string(),
+        "  · exact pcc_mem_unbounded_entry_inhabited".to_string(),
     ];
     lines.extend(emit_mem_pcc_audit_section(
         &full_prop,
@@ -2365,7 +2756,7 @@ pub(crate) fn recompute_mem_stmt_blake3(
         ProofMode::Bounded => {
             validate_mem_bounded_lengths(bounded_lengths, ssa_fn.has_loop)?;
             let eff_bounds = compute_effective_bounded_lengths(ssa_fn, bounded_lengths);
-            validate_bounded_mem_loops(ssa_fn, &eff_bounds, max_unroll)?;
+            let scope = ValidatedBoundedMemScope::new(ssa_fn, &eff_bounds, max_unroll)?;
             if fuel == 0 || fuel > MAX_MEM_FUEL {
                 return Err(PccElfError::new(
                     "E_PCC_FUEL_INVALID",
@@ -2374,9 +2765,7 @@ pub(crate) fn recompute_mem_stmt_blake3(
             }
             let (_src, stmt_blake3) = render_mem_btv_lean_module_with_nonce(
                 text_bytes,
-                ssa_fn,
-                &eff_bounds,
-                max_unroll,
+                &scope,
                 fuel,
                 DETERMINISTIC_DUMMY_NONCE,
             )?;
@@ -3958,7 +4347,7 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
     ) = match args.proof_mode {
         ProofMode::Bounded => {
             let eff_bounds = compute_effective_bounded_lengths(&ssa_fn, &args.bounded_lengths);
-            validate_bounded_mem_loops(&ssa_fn, &eff_bounds, args.max_unroll)?;
+            let validated_scope = ValidatedBoundedMemScope::new(&ssa_fn, &eff_bounds, args.max_unroll)?;
             let scope = if ssa_fn.has_loop {
                 ProofScope::Bounded {
                     lengths: eff_bounds.clone(),
@@ -3968,9 +4357,7 @@ pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, P
             };
             let (lm, sb) = render_mem_btv_lean_module_with_nonce(
                 &extracted.bytes,
-                &ssa_fn,
-                &eff_bounds,
-                args.max_unroll,
+                &validated_scope,
                 args.fuel,
                 &audit_nonce,
             )?;
@@ -4561,13 +4948,14 @@ pub fn run_verify_mem_pcc(
             let max_unroll = args.max_unroll.unwrap_or(note.max_unroll);
             let fuel = args.fuel.unwrap_or(note.fuel);
             let eff_bounds = compute_effective_bounded_lengths(&ssa_fn, &raw_bounded_lengths);
-            validate_bounded_mem_loops(&ssa_fn, &eff_bounds, max_unroll).map_err(|e| {
-                verify_fail(
-                    e,
-                    Some(actual_text_blake3.clone()),
-                    Some(expected_ssa_blake3.clone()),
-                )
-            })?;
+            let validated_scope =
+                ValidatedBoundedMemScope::new(&ssa_fn, &eff_bounds, max_unroll).map_err(|e| {
+                    verify_fail(
+                        e,
+                        Some(actual_text_blake3.clone()),
+                        Some(expected_ssa_blake3.clone()),
+                    )
+                })?;
             if fuel == 0 || fuel > MAX_MEM_FUEL {
                 return Err(verify_fail(
                     PccElfError::new(
@@ -4587,9 +4975,7 @@ pub fn run_verify_mem_pcc(
             };
             let (lm, sb) = render_mem_btv_lean_module_with_nonce(
                 &extracted.bytes,
-                &ssa_fn,
-                &eff_bounds,
-                max_unroll,
+                &validated_scope,
                 fuel,
                 &audit_nonce,
             )
@@ -4977,13 +5363,15 @@ fn resp_sigil_scan(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         assert_eq!(writable, vec!["(init.rsi, 8#64)"]);
 
         let nonce = "0123456789abcdef0123456789abcdef";
+        let scope = ValidatedBoundedMemScope::new(&parsed, &[0, 1, 2], 4).unwrap();
         let (lean_mod, stmt_blake3) =
-            render_mem_btv_lean_module_with_nonce(&[0xc3], &parsed, &[0, 1, 2], 4, 256, nonce)
-                .unwrap();
+            render_mem_btv_lean_module_with_nonce(&[0xc3], &scope, 256, nonce).unwrap();
         assert!(lean_mod.contains("import NobleMemSem"));
         assert!(lean_mod.contains("import X86_64MemSem"));
         assert!(lean_mod.contains("NobleMemSem.noWrapB"));
         assert!(lean_mod.contains("NobleMemSem.rangesDisjointB"));
+        assert!(lean_mod.contains("NobleMemSem.noWrapB (init.rsp0, 8#64) = true"));
+        assert!(lean_mod.contains("NobleMemSem.rangesDisjointB (init.rsp0, 8#64) (init.rsi, 8#64) = true"));
         assert!(lean_mod.contains("X86_64MemSem.memAbiRefines"));
         assert!(lean_mod.contains("mem_btv_prove"));
         assert!(lean_mod.contains("Lean.collectAxioms"));
@@ -4998,6 +5386,8 @@ fn resp_sigil_scan(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         assert!(unbounded_mod.contains("import X86_64LoopInv"));
         assert!(unbounded_mod.contains("X86_64LoopInv.memAbiRefinesUnboundedProg"));
         assert!(unbounded_mod.contains("8#64 (X86_64LoopInv.linearFuel 32 64)"));
+        assert!(unbounded_mod.contains("NobleMemSem.noWrapB (init.rsp0, 8#64) = true"));
+        assert!(unbounded_mod.contains("NobleMemSem.rangesDisjointB (init.rsp0, 8#64) (init.rsi, 8#64) = true"));
         assert!(unbounded_mod.contains("unbounded_loop_btv_prove"));
         assert!(unbounded_mod.contains(&format!("NOBLE_PCC_AUDIT_OK:{nonce}:{u_stmt_blake3}:[")));
     }
@@ -6053,11 +6443,10 @@ fn dual_same(buf.u8 %input, %n: i64) -> i64 {
             .expect("multi-loop sharing quantified param %n with max_unroll=4 must pass");
 
         // Verify Lean bounded renderer uses concrete `fuel` while unbounded modes expose exact symbolic bounds.
+        let bounded_scope = ValidatedBoundedMemScope::new(&single_fn, &[0, 1, 2, 4], 4).unwrap();
         let (lean_bounded, _) = render_mem_btv_lean_module_with_nonce(
             &[0xc3],
-            &single_fn,
-            &[0, 1, 2, 4],
-            4,
+            &bounded_scope,
             1024,
             "00000000000000000000000000000000",
         )
@@ -6219,8 +6608,9 @@ fn bounded_scan(buf.u8 %input, %n: i64) -> i64 {
         let err_joint_witness = compute_mem_clause_entry_witness(&impossible_fn, None)
             .expect_err("sum = 2^64 + 16 > 2^64 MUST fail closed");
         assert_eq!(err_joint_witness.code, "E_PCC_MEM_VACUOUS_ENTRY_FRAME");
+        let impossible_scope = ValidatedBoundedMemScope::new(&impossible_fn, &[], 0).unwrap();
         let err_joint_render =
-            render_mem_btv_lean_module_with_nonce(&[0xc3], &impossible_fn, &[], 0, 256, nonce)
+            render_mem_btv_lean_module_with_nonce(&[0xc3], &impossible_scope, 256, nonce)
                 .expect_err("bounded Lean renderer MUST fail closed on vacuous frame");
         assert_eq!(err_joint_render.code, "E_PCC_MEM_VACUOUS_ENTRY_FRAME");
         let err_joint_recompute =
@@ -6228,11 +6618,96 @@ fn bounded_scan(buf.u8 %input, %n: i64) -> i64 {
                 .expect_err("recompute_mem_stmt_blake3 MUST fail closed on vacuous frame");
         assert_eq!(err_joint_recompute.code, "E_PCC_MEM_VACUOUS_ENTRY_FRAME");
 
-        // 2. Exact boundary neighbor that really CAN be placed: two BufWord64 params with
-        //    max_const_elem_idx = (2^60) - 1 (byte_len = 2^63 each -> sum = 2^64,
-        //    witness b_0 = 0#64, b_1 = 0x8000_0000_0000_0000#64) MUST succeed and emit
-        //    the valid constructive Lean witness!
+        // 2. Exact boundary neighbor (`R35-P1-1` + `R36-P1-3`):
+        //    (a) Two WRITABLE BufWord64 buffers of 2^63 bytes each (sum = 2^64, leaving 0 bytes
+        //        for the 8-byte saved return-address slot `(init.rsp0, 8#64)`) MUST NOW FAIL CLOSED
+        //        with `E_PCC_MEM_VACUOUS_ENTRY_FRAME`!
         let idx_exact = (1u64 << 60) - 1;
+        let idx_exact_minus_one = (1u64 << 60) - 2;
+        let two_wr_full_src = format!(
+            "fn r37_two_wr_full(buf %a, buf %b) -> i64 {{\n\
+             \x20 buf.store %a, {idx_exact}, 1\n\
+             \x20 buf.store %b, {idx_exact}, 2\n\
+             \x20 ret 0\n\
+             }}\n"
+        );
+        let two_wr_full_fn =
+            parse_pcc_mem_ssa_function(&two_wr_full_src, "r37_two_wr_full").unwrap();
+        let err_two_wr_full = compute_mem_clause_entry_witness(&two_wr_full_fn, None)
+            .expect_err("two writable 2^63 buffers leave 0 bytes for (rsp0, 8) and MUST fail closed");
+        assert_eq!(err_two_wr_full.code, "E_PCC_MEM_VACUOUS_ENTRY_FRAME");
+        let two_wr_full_scope = ValidatedBoundedMemScope::new(&two_wr_full_fn, &[], 0).unwrap();
+        assert_eq!(
+            render_mem_btv_lean_module_with_nonce(&[0xc3], &two_wr_full_scope, 256, nonce)
+                .expect_err("two writable 2^63 buffers must fail bounded Lean render")
+                .code,
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME"
+        );
+
+        //    (b) Exact native-ABI-realizable neighbor: two WRITABLE BufWord64 buffers of 2^63 and
+        //        2^63 - 8 bytes (sum = 2^64 - 8, leaving exact 8 bytes for
+        //        `rsp0 = 0xffff_ffff_ffff_fff8#64`) MUST PASS with constructive witness!
+        let two_wr_abi_src = format!(
+            "fn r37_two_wr_abi(buf %a, buf %b) -> i64 {{\n\
+             \x20 buf.store %a, {idx_exact}, 1\n\
+             \x20 buf.store %b, {idx_exact_minus_one}, 2\n\
+             \x20 ret 0\n\
+             }}\n"
+        );
+        let two_wr_abi_fn =
+            parse_pcc_mem_ssa_function(&two_wr_abi_src, "r37_two_wr_abi").unwrap();
+        let wr_abi_w = compute_mem_clause_entry_witness(&two_wr_abi_fn, None)
+            .expect("two writable buffers summing to 2^64 - 8 MUST leave exact 8 bytes for rsp0");
+        assert_eq!(wr_abi_w.total_bytes, (1u128 << 64) - 8);
+        assert_eq!(wr_abi_w.reg_vals[0], 0);
+        assert_eq!(wr_abi_w.reg_vals[1], 0x8000_0000_0000_0000);
+        assert_eq!(wr_abi_w.rsp0, 0xffff_ffff_ffff_fff8);
+        assert_eq!(
+            wr_abi_w.writable_ranges,
+            vec![
+                (0, 0x8000_0000_0000_0000),
+                (0x8000_0000_0000_0000, 0x7fff_ffff_ffff_fff8),
+            ]
+        );
+        let two_wr_abi_scope = ValidatedBoundedMemScope::new(&two_wr_abi_fn, &[], 0).unwrap();
+        let (lean_wr_abi, wr_abi_stmt_b3) =
+            render_mem_btv_lean_module_with_nonce(&[0xc3], &two_wr_abi_scope, 256, nonce)
+                .expect("2^64 - 8 writable boundary MUST render constructive Lean witness");
+        assert!(lean_wr_abi.contains("theorem pcc_mem_entry_inhabited_0 :"));
+        assert!(lean_wr_abi.contains("NobleMemSem.noWrapB (init.rsp0, 8#64) = true"));
+        assert!(lean_wr_abi.contains("NobleMemSem.rangesDisjointB (init.rsp0, 8#64)"));
+        assert!(lean_wr_abi.contains(&format!("rsp0 := {}#64", 0xffff_ffff_ffff_fff8u64)));
+        assert_eq!(
+            recompute_mem_stmt_blake3(ProofMode::Bounded, &[0xc3], &two_wr_abi_fn, &[], 0, 256)
+                .expect("2^64 - 8 boundary recompute MUST match"),
+            wr_abi_stmt_b3
+        );
+
+        //    (c) Two READ-ONLY BufWord64 buffers of 2^63 bytes each (zero writable buffers!)
+        //        still pass cleanly with `rsp0 = 0#64` since read-only buffers cannot clobber stack!
+        let two_ro_src = format!(
+            "fn r37_two_ro_full(buf %a, buf %b) -> i64 {{\n\
+             \x20 %v1 = buf.load %a, {idx_exact}\n\
+             \x20 %v2 = buf.load %b, {idx_exact}\n\
+             \x20 %r = i64.add %v1, %v2\n\
+             \x20 ret %r\n\
+             }}\n"
+        );
+        let two_ro_fn = parse_pcc_mem_ssa_function(&two_ro_src, "r37_two_ro_full").unwrap();
+        let ro_w = compute_mem_clause_entry_witness(&two_ro_fn, None)
+            .expect("two read-only 2^63 buffers (0 writable) MUST pass with rsp0 = 0");
+        assert_eq!(ro_w.total_bytes, 1u128 << 64);
+        assert_eq!(ro_w.rsp0, 0);
+        assert!(ro_w.writable_ranges.is_empty());
+        assert_eq!(
+            ro_w.read_only_ranges,
+            vec![
+                (0, 0x8000_0000_0000_0000),
+                (0x8000_0000_0000_0000, 0x8000_0000_0000_0000),
+            ]
+        );
+
+        //    (d) One read-only 2^63 + one writable 2^63 still has rsp0 = 0 disjoint from writable!
         let boundary_src = format!(
             "fn r35_exact_boundary(buf %a, buf %b) -> i64 {{\n\
              \x20 %v = buf.load %a, {idx_exact}\n\
@@ -6243,18 +6718,20 @@ fn bounded_scan(buf.u8 %input, %n: i64) -> i64 {
         let boundary_fn =
             parse_pcc_mem_ssa_function(&boundary_src, "r35_exact_boundary").unwrap();
         let witness = compute_mem_clause_entry_witness(&boundary_fn, None)
-            .expect("exact 2^63 + 2^63 = 2^64 boundary MUST succeed");
+            .expect("1 read-only 2^63 + 1 writable 2^63 MUST succeed with rsp0=0");
         assert_eq!(witness.total_bytes, 1u128 << 64);
         assert_eq!(witness.reg_vals[0], 0);
         assert_eq!(witness.reg_vals[1], 0x8000_0000_0000_0000);
+        assert_eq!(witness.rsp0, 0);
         assert_eq!(witness.read_only_ranges, vec![(0, 0x8000_0000_0000_0000)]);
         assert_eq!(
             witness.writable_ranges,
             vec![(0x8000_0000_0000_0000, 0x8000_0000_0000_0000)]
         );
+        let boundary_scope = ValidatedBoundedMemScope::new(&boundary_fn, &[], 0).unwrap();
         let (lean_mod, stmt_b3) =
-            render_mem_btv_lean_module_with_nonce(&[0xc3], &boundary_fn, &[], 0, 256, nonce)
-                .expect("exact 2^64 boundary MUST render constructive Lean witness");
+            render_mem_btv_lean_module_with_nonce(&[0xc3], &boundary_scope, 256, nonce)
+                .expect("exact 2^64 ro+wr boundary MUST render constructive Lean witness");
         assert!(lean_mod.contains("theorem pcc_mem_entry_inhabited_0 :"));
         assert!(lean_mod.contains("rdi := 0#64, rsi := 9223372036854775808#64"));
         assert!(lean_mod.contains("exact pcc_mem_entry_inhabited_0"));
@@ -6319,25 +6796,388 @@ fn r35_loop_two_bufs(buf %src, buf %dst, %n: i64) -> i64 {
         let err_loop_over = compute_mem_clause_entry_witness(&loop_two_bufs_fn, Some(n_over))
             .expect_err("looping n * stride across two dynamic BufWord64 buffers > 2^64 MUST fail closed");
         assert_eq!(err_loop_over.code, "E_PCC_MEM_VACUOUS_ENTRY_FRAME");
-        let err_loop_render = render_mem_btv_lean_module_with_nonce(
-            &[0xc3],
-            &loop_two_bufs_fn,
-            &[0, n_over],
-            4,
-            256,
-            nonce,
-        )
-        .expect_err("bounded renderer MUST fail closed on vacuous looping clause");
-        assert_eq!(err_loop_render.code, "E_PCC_MEM_VACUOUS_ENTRY_FRAME");
-        // Exact looping boundary n = 2^60 (2 * 2^63 = 2^64) succeeds cleanly:
+        // ValidatedBoundedMemScope rejects n_over > MAX_MEM_UNROLL before rendering!
+        let err_loop_scope = ValidatedBoundedMemScope::new(&loop_two_bufs_fn, &[0, n_over], 4)
+            .expect_err("n_over > MAX_MEM_UNROLL MUST fail scope validation");
+        assert_eq!(err_loop_scope.code, "E_PCC_BOUND_TOO_LARGE");
+        // Exact looping boundary n = 2^60 (ro 2^63 + wr 2^63 = 2^64, rsp0 = 0 disjoint from wr) succeeds:
         let loop_exact_w = compute_mem_clause_entry_witness(&loop_two_bufs_fn, Some(1u64 << 60))
-            .expect("looping exact 2^63 + 2^63 = 2^64 boundary MUST succeed");
+            .expect("looping exact ro 2^63 + wr 2^63 = 2^64 boundary MUST succeed");
         assert_eq!(loop_exact_w.total_bytes, 1u128 << 64);
         assert_eq!(loop_exact_w.reg_vals, [0, 0x8000_0000_0000_0000, 1u64 << 60, 0]);
+        assert_eq!(loop_exact_w.rsp0, 0);
         // And single dynamic buffer n * 8 overflow (n = 2^61 -> 2^64 > u64::MAX) fails closed:
         let err_loop_single_over =
             compute_mem_clause_entry_witness(&loop_two_bufs_fn, Some(1u64 << 61))
                 .expect_err("single dynamic BufWord64 n * 8 = 2^64 > u64::MAX MUST fail closed");
         assert_eq!(err_loop_single_over.code, "E_PCC_MEM_VACUOUS_ENTRY_FRAME");
+    }
+
+    #[test]
+    fn r37_p1_1_combines_static_dynamic_high_bit_and_slice_base_extents() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+
+        // 1. Mixed dynamic + huge static constant access on same BufWord64 param MUST fail closed
+        //    `E_PCC_MEM_VACUOUS_ENTRY_FRAME` (never hidden behind dynamic 128-byte default!).
+        let mixed_huge_src = r#"
+fn r37_mixed_huge(buf %b, %idx: i64) -> i64 {
+  %v1 = buf.load %b, %idx
+  %v2 = buf.load %b, 0x2000000000000000
+  %r = i64.add %v1, %v2
+  ret %r
+}
+"#;
+        let mixed_huge_fn =
+            parse_pcc_mem_ssa_function(mixed_huge_src, "r37_mixed_huge").unwrap();
+        assert!(mixed_huge_fn.params[0].has_dynamic_idx);
+        assert_eq!(
+            mixed_huge_fn.params[0].max_const_elem_idx,
+            Some(0x2000_0000_0000_0000)
+        );
+        assert_eq!(
+            derive_checked_param_byte_len_u64(&mixed_huge_fn.params[0], &mixed_huge_fn, None)
+                .expect_err("mixed dynamic + 0x2000000000000000 static BufWord64 MUST fail closed")
+                .code,
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME"
+        );
+        assert_eq!(
+            compute_mem_clause_entry_witness(&mixed_huge_fn, None)
+                .expect_err("mixed dynamic + huge static MUST fail witness")
+                .code,
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME"
+        );
+
+        // 1b. Mixed dynamic + moderate static index (e.g. 100 -> 808 bytes > 128 dynamic bytes)
+        //     uses the max of static and dynamic extents (`808`).
+        let mixed_mod_src = r#"
+fn r37_mixed_mod(buf %b, %idx: i64) -> i64 {
+  %v1 = buf.load %b, %idx
+  %v2 = buf.load %b, 100
+  %r = i64.add %v1, %v2
+  ret %r
+}
+"#;
+        let mixed_mod_fn = parse_pcc_mem_ssa_function(mixed_mod_src, "r37_mixed_mod").unwrap();
+        assert_eq!(
+            derive_checked_param_byte_len_u64(&mixed_mod_fn.params[0], &mixed_mod_fn, None)
+                .unwrap(),
+            Some(808)
+        );
+
+        // 2. High-bit hex literal (`0x8000000000000000`) on BufU8 and BufWord64:
+        //    checked as exact unsigned u64 constant index (NOT silently classified as dynamic!).
+        let hi_u8_src = r#"
+fn r37_hi_u8(buf.u8 %b) -> i64 {
+  %v = buf.load.u8 %b, 0x8000000000000000
+  ret %v
+}
+"#;
+        let hi_u8_fn = parse_pcc_mem_ssa_function(hi_u8_src, "r37_hi_u8").unwrap();
+        assert!(!hi_u8_fn.params[0].has_dynamic_idx);
+        assert_eq!(
+            derive_checked_param_byte_len_u64(&hi_u8_fn.params[0], &hi_u8_fn, None).unwrap(),
+            Some(0x8000_0000_0000_0001)
+        );
+
+        let hi_w64_src = r#"
+fn r37_hi_w64(buf %b) -> i64 {
+  %v = buf.load %b, 0x8000000000000000
+  ret %v
+}
+"#;
+        let hi_w64_fn = parse_pcc_mem_ssa_function(hi_w64_src, "r37_hi_w64").unwrap();
+        assert!(!hi_w64_fn.params[0].has_dynamic_idx);
+        assert_eq!(
+            derive_checked_param_byte_len_u64(&hi_w64_fn.params[0], &hi_w64_fn, None)
+                .expect_err("0x8000000000000000 on BufWord64 overflows u64")
+                .code,
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME"
+        );
+
+        // 3. Slice-view with large constant base displacement + constant or dynamic access
+        //    exceeding 2^64 MUST fail closed `E_PCC_MEM_VACUOUS_ENTRY_FRAME`!
+        let slice_const_over_src = r#"
+fn r37_slice_const_over(buf.u8 %b) -> i64 {
+  %s = slice.view.u8 %b, 0xfffffffffffffff0, 32
+  %v = slice.load.u8 %s, 32
+  ret %v
+}
+"#;
+        let slice_const_over_fn =
+            parse_pcc_mem_ssa_function(slice_const_over_src, "r37_slice_const_over").unwrap();
+        assert!(slice_const_over_fn.params[0].const_idx_overflow);
+        let sc_scope = ValidatedBoundedMemScope::new(&slice_const_over_fn, &[], 0).unwrap();
+        assert_eq!(
+            render_mem_btv_lean_module_with_nonce(&[0xc3], &sc_scope, 256, nonce)
+                .expect_err("slice constant base+idx overflow MUST fail closed")
+                .code,
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME"
+        );
+
+        let slice_dyn_over_src = r#"
+fn r37_slice_dyn_over(buf.u8 %b, %idx: i64) -> i64 {
+  %s = slice.view.u8 %b, 0xfffffffffffffff8, 16
+  %v = slice.load.u8 %s, %idx
+  ret %v
+}
+"#;
+        let slice_dyn_over_fn =
+            parse_pcc_mem_ssa_function(slice_dyn_over_src, "r37_slice_dyn_over").unwrap();
+        assert_eq!(
+            derive_checked_param_byte_len_u64(&slice_dyn_over_fn.params[0], &slice_dyn_over_fn, None)
+                .expect_err("slice constant base + non-loop dynamic 16 overflow MUST fail closed")
+                .code,
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME"
+        );
+
+        let slice_word_base_over_src = r#"
+fn r37_slice_word_base_over(buf %b, %n: i64) -> i64 {
+  %s = slice.view %b, 0x2000000000000000, %n
+  %acc = iterate %n (%i, %a = 0) {
+    %v = slice.load %s, %i
+    %nxt = i64.add %a, %v
+    yield %nxt
+  }
+  ret %acc
+}
+"#;
+        let slice_word_base_over_fn =
+            parse_pcc_mem_ssa_function(slice_word_base_over_src, "r37_slice_word_base_over")
+                .unwrap();
+        assert_eq!(
+            derive_checked_param_byte_len_u64(
+                &slice_word_base_over_fn.params[0],
+                &slice_word_base_over_fn,
+                Some(1),
+            )
+            .expect_err("slice BufWord64 large constant base + loop bound MUST fail closed")
+            .code,
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME"
+        );
+    }
+
+    #[test]
+    fn r37_p1_2_rejects_nested_source_loops_in_all_unbounded_modes() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let nested_src = r#"
+fn r37_nested_loop(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %inner = iterate 3 (%j, %in_acc = %acc) {
+      buf.store %out_stats, 0, %in_acc
+      %inc = i64.add %in_acc, %b
+      yield %inc
+    }
+    yield %inner
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+"#;
+        let nested_fn = parse_pcc_mem_ssa_function(nested_src, "r37_nested_loop").unwrap();
+        assert!(has_nested_loop(&nested_fn.stmts));
+
+        // Nested inside an `if` branch within a loop is ALSO detected!
+        let nested_ite_src = r#"
+fn r37_nested_ite(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %branch = if %b {
+      for %j = 0 .. 2 {
+        buf.store %out_stats, 0, %b
+      }
+      yield %b
+    } else {
+      yield 0
+    }
+    %nxt = i64.add %acc, %branch
+    yield %nxt
+  }
+  ret %sum
+}
+"#;
+        let nested_ite_fn = parse_pcc_mem_ssa_function(nested_ite_src, "r37_nested_ite").unwrap();
+        assert!(has_nested_loop(&nested_ite_fn.stmts));
+
+        for mode in [
+            ProofMode::Unbounded,
+            ProofMode::Avx2Unbounded,
+            ProofMode::Avx512Unbounded,
+            ProofMode::RespIndexAvx512,
+        ] {
+            let err = recompute_mem_stmt_blake3(mode, &[0xc3], &nested_fn, &[], 0, 0)
+                .expect_err("nested source loop MUST fail closed in all unbounded modes");
+            assert_eq!(
+                err.code, "E_PCC_MEM_NESTED_LOOP_UNSUPPORTED",
+                "mode {mode:?} returned unexpected error: {err:?}"
+            );
+            let err_ite = recompute_mem_stmt_blake3(mode, &[0xc3], &nested_ite_fn, &[], 0, 0)
+                .expect_err("nested loop inside Ite MUST fail closed in all unbounded modes");
+            assert_eq!(err_ite.code, "E_PCC_MEM_NESTED_LOOP_UNSUPPORTED");
+        }
+        assert_eq!(
+            render_unbounded_mem_btv_lean_module_with_nonce(&[0xc3], &nested_fn, nonce)
+                .unwrap_err()
+                .code,
+            "E_PCC_MEM_NESTED_LOOP_UNSUPPORTED"
+        );
+        assert_eq!(
+            render_avx2_unbounded_mem_btv_lean_module_with_nonce(&[0xc3], &nested_fn, nonce)
+                .unwrap_err()
+                .code,
+            "E_PCC_MEM_NESTED_LOOP_UNSUPPORTED"
+        );
+        assert_eq!(
+            render_avx512_unbounded_mem_btv_lean_module_with_nonce(&[0xc3], &nested_fn, nonce)
+                .unwrap_err()
+                .code,
+            "E_PCC_MEM_NESTED_LOOP_UNSUPPORTED"
+        );
+        assert_eq!(
+            render_resp_index_avx512_mem_btv_lean_module_with_nonce(&[0xc3], &nested_fn, nonce)
+                .unwrap_err()
+                .code,
+            "E_PCC_MEM_NESTED_LOOP_UNSUPPORTED"
+        );
+
+        // Positive control: single-loop unbounded function passes cleanly in ALL 4 unbounded modes
+        // and carries return-slot `(init.rsp0, 8#64)` separation!
+        let single_src = r#"
+fn r37_single_loop(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %acc, %b
+    yield %nxt
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+"#;
+        let single_fn = parse_pcc_mem_ssa_function(single_src, "r37_single_loop").unwrap();
+        assert!(!has_nested_loop(&single_fn.stmts));
+        for (label, rendered) in [
+            (
+                "Unbounded",
+                render_unbounded_mem_btv_lean_module_with_nonce(&[0xc3], &single_fn, nonce)
+                    .expect("single-loop Unbounded must succeed")
+                    .0,
+            ),
+            (
+                "Avx2Unbounded",
+                render_avx2_unbounded_mem_btv_lean_module_with_nonce(&[0xc3], &single_fn, nonce)
+                    .expect("single-loop Avx2Unbounded must succeed")
+                    .0,
+            ),
+            (
+                "Avx512Unbounded",
+                render_avx512_unbounded_mem_btv_lean_module_with_nonce(&[0xc3], &single_fn, nonce)
+                    .expect("single-loop Avx512Unbounded must succeed")
+                    .0,
+            ),
+            (
+                "RespIndexAvx512",
+                render_resp_index_avx512_mem_btv_lean_module_with_nonce(&[0xc3], &single_fn, nonce)
+                    .expect("single-loop RespIndexAvx512 must succeed")
+                    .0,
+            ),
+        ] {
+            assert!(
+                rendered.contains("NobleMemSem.noWrapB (init.rsp0, 8#64) = true"),
+                "{label} missing return-slot noWrapB"
+            );
+            assert!(
+                rendered.contains("NobleMemSem.rangesDisjointB (init.rsp0, 8#64)"),
+                "{label} missing return-slot rangesDisjointB"
+            );
+        }
+    }
+
+    #[test]
+    fn r37_p2_2_rejects_duplicate_json_keys_in_mem_proof_note() {
+        let wrap_note = |json: &str| -> Vec<u8> {
+            let owner = b"NOBLE\0";
+            let mut desc = json.as_bytes().to_vec();
+            desc.push(0);
+            let mut out = Vec::new();
+            out.extend_from_slice(&(owner.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+            out.extend_from_slice(&PCC_NOTE_TYPE_PROOF.to_le_bytes());
+            out.extend_from_slice(owner);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            out.extend_from_slice(&desc);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            out
+        };
+
+        // Top-level duplicate key (`"schema"` duplicated) -> E_PCC_DUPLICATE_JSON_KEY
+        let dup_top_json = r#"{"schema":"noble-pcc-mem-btv/v1","schema":"noble-pcc-mem-btv/v2","fn_name":"f"}"#;
+        let err_top = parse_mem_pcc_note_payload(&wrap_note(dup_top_json))
+            .expect_err("top-level duplicate JSON key in .note.noble.proof MUST fail closed");
+        assert_eq!(err_top.code, "E_PCC_DUPLICATE_JSON_KEY");
+
+        // Nested duplicate key inside `unbounded_loop_spec` -> E_PCC_DUPLICATE_JSON_KEY
+        let dup_nested_json = r#"{"schema":"noble-pcc-mem-btv/v3","unbounded_loop_spec":{"loop_bound_param":"%n","loop_bound_param":"%m"}}"#;
+        let err_nested = parse_mem_pcc_note_payload(&wrap_note(dup_nested_json))
+            .expect_err("nested duplicate JSON key in .note.noble.proof MUST fail closed");
+        assert_eq!(err_nested.code, "E_PCC_DUPLICATE_JSON_KEY");
+    }
+
+    #[test]
+    fn r37_p2_3_validated_bounded_mem_scope_blocks_truncated_and_empty_loop_renders() {
+        let loop_src = r#"
+fn r37_scope_loop(buf.u8 %input, %n: i64) -> i64 {
+  %s = iterate %n (%i, %a = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %a, %b
+    yield %nxt
+  }
+  ret %s
+}
+"#;
+        let loop_fn = parse_pcc_mem_ssa_function(loop_src, "r37_scope_loop").unwrap();
+
+        // Truncated evaluator (`length = 8 > max_unroll = 4`) is unrepresentable!
+        assert_eq!(
+            ValidatedBoundedMemScope::new(&loop_fn, &[0, 1, 8], 4)
+                .expect_err("length > max_unroll MUST be rejected by ValidatedBoundedMemScope")
+                .code,
+            "E_PCC_UNROLL_CAP_TOO_SMALL"
+        );
+        // Empty bounded lengths on looping function is unrepresentable!
+        assert_eq!(
+            ValidatedBoundedMemScope::new(&loop_fn, &[], 4)
+                .expect_err("empty bounded_lengths on looping fn MUST be rejected")
+                .code,
+            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID"
+        );
+        // Duplicate lengths rejected!
+        assert_eq!(
+            ValidatedBoundedMemScope::new(&loop_fn, &[0, 2, 2], 4)
+                .expect_err("duplicate bounded_lengths MUST be rejected")
+                .code,
+            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID"
+        );
+
+        // Non-empty bounded lengths on loop-free function rejected!
+        let lf_src = "fn r37_scope_lf(buf %b) -> i64 { %v = buf.load %b, 0\n ret %v }\n";
+        let lf_fn = parse_pcc_mem_ssa_function(lf_src, "r37_scope_lf").unwrap();
+        assert_eq!(
+            ValidatedBoundedMemScope::new(&lf_fn, &[0, 1], 4)
+                .expect_err("non-empty bounded_lengths on loop-free fn MUST be rejected")
+                .code,
+            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID"
+        );
+
+        // Valid scope constructs cleanly and renders via `render_mem_btv_lean_module`!
+        let ok_scope = ValidatedBoundedMemScope::new(&loop_fn, &[0, 1, 2, 4], 4)
+            .expect("valid bounded scope must construct");
+        let rendered = render_mem_btv_lean_module(&[0xc3], &ok_scope, 256)
+            .expect("valid scope must render cleanly");
+        assert!(rendered.contains("theorem noble_mem_btv_sound :"));
+        assert!(rendered.contains("NobleMemSem.noWrapB (init.rsp0, 8#64) = true"));
     }
 }
