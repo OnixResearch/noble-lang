@@ -346,7 +346,304 @@ struct SliceBinding {
     len: PccMemOperand,
     param_id: Option<usize>,
     is_u8: bool,
-    const_offset_elems: Option<u64>,
+    /// Exact constant base offset in elements plus whether its defining constant expression wrapped `u64`.
+    const_offset_elems: (u64, bool),
+}
+
+/// Statically provable index expression classification for `NobleMemSem` pre-wrap extent analysis (`R37-P1-3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundedIdxKind {
+    /// Exact `BitVec 64` constant value plus whether any defining op wrapped mathematically beyond `u64`.
+    Const { value: u64, wrapped: bool },
+    /// Scalar `i64` parameter plus non-negative constant element offset.
+    ParamOffset {
+        param_id: usize,
+        offset: u64,
+        overflow: bool,
+    },
+    /// Loop induction variable plus non-negative constant element offset.
+    LoopIvOffset { offset: u64, overflow: bool },
+    /// Candidate 0-initialized loop accumulator (`0 <= acc <= iv < bound`), verified monotone unit-step at loop close.
+    LoopAccCandidate { acc_id: usize },
+}
+
+/// Recursively determines whether a parsed `PccMemStmt` AST contains any `ForLoop`
+/// (at top level or nested inside `Ite` / `ForLoop` bodies) (`R37-P2-5`).
+pub fn ast_has_loop(stmts: &[PccMemStmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        PccMemStmt::ForLoop { .. } => true,
+        PccMemStmt::Ite {
+            then_stmts,
+            else_stmts,
+            ..
+        } => ast_has_loop(then_stmts) || ast_has_loop(else_stmts),
+        PccMemStmt::Bin { .. }
+        | PccMemStmt::Neg { .. }
+        | PccMemStmt::BufLoadU8 { .. }
+        | PccMemStmt::BufStoreU8 { .. }
+        | PccMemStmt::BufLoad { .. }
+        | PccMemStmt::BufStore { .. }
+        | PccMemStmt::SliceLoadU8 { .. }
+        | PccMemStmt::SliceStoreU8 { .. }
+        | PccMemStmt::SliceLoad { .. }
+        | PccMemStmt::SliceStore { .. } => false,
+    })
+}
+
+/// Evaluates constant `PccMemBinOp` matching `NobleMemSem.evalMemBinOp` (`BitVec 64`) while also
+/// reporting whether unsigned mathematical evaluation wrapped or shifted past 64 bits (`R37-P1-3`).
+fn eval_const_binop(op: PccMemBinOp, a: u64, a_wrap: bool, b: u64, b_wrap: bool) -> (u64, bool) {
+    match op {
+        PccMemBinOp::Add => {
+            let sum = u128::from(a) + u128::from(b);
+            (
+                a.wrapping_add(b),
+                a_wrap || b_wrap || sum > u128::from(u64::MAX),
+            )
+        }
+        PccMemBinOp::Sub => (a.wrapping_sub(b), a_wrap || b_wrap || a < b),
+        PccMemBinOp::Mul => {
+            let prod = u128::from(a) * u128::from(b);
+            (
+                a.wrapping_mul(b),
+                a_wrap || b_wrap || prod > u128::from(u64::MAX),
+            )
+        }
+        PccMemBinOp::Shl => {
+            let sh = (b & 63) as u32;
+            let math_overflow =
+                b >= 64 || (a != 0 && (u128::from(a) << sh) > u128::from(u64::MAX));
+            (a.wrapping_shl(sh), a_wrap || b_wrap || math_overflow)
+        }
+        PccMemBinOp::Shr => {
+            let sh = (b & 63) as u32;
+            (a.wrapping_shr(sh), a_wrap || b_wrap || b >= 64)
+        }
+        PccMemBinOp::And => (a & b, a_wrap || b_wrap),
+        PccMemBinOp::Or => (a | b, a_wrap || b_wrap),
+        PccMemBinOp::Xor => (a ^ b, a_wrap || b_wrap),
+        PccMemBinOp::Lt => (u64::from((a as i64) < (b as i64)), a_wrap || b_wrap),
+        PccMemBinOp::Eq => (u64::from(a == b), a_wrap || b_wrap),
+        PccMemBinOp::Ne => (u64::from(a != b), a_wrap || b_wrap),
+        PccMemBinOp::Le => (u64::from((a as i64) <= (b as i64)), a_wrap || b_wrap),
+        PccMemBinOp::Gt => (u64::from((a as i64) > (b as i64)), a_wrap || b_wrap),
+        PccMemBinOp::Ge => (u64::from((a as i64) >= (b as i64)), a_wrap || b_wrap),
+    }
+}
+
+fn eval_bounded_binop(
+    op: PccMemBinOp,
+    lhs: Option<BoundedIdxKind>,
+    rhs: Option<BoundedIdxKind>,
+) -> Option<BoundedIdxKind> {
+    match (op, lhs, rhs) {
+        (
+            op,
+            Some(BoundedIdxKind::Const {
+                value: a,
+                wrapped: aw,
+            }),
+            Some(BoundedIdxKind::Const {
+                value: b,
+                wrapped: bw,
+            }),
+        ) => {
+            let (value, wrapped) = eval_const_binop(op, a, aw, b, bw);
+            Some(BoundedIdxKind::Const { value, wrapped })
+        }
+        (
+            PccMemBinOp::Add,
+            Some(BoundedIdxKind::ParamOffset {
+                param_id,
+                offset,
+                overflow,
+            }),
+            Some(BoundedIdxKind::Const {
+                value: c,
+                wrapped: cw,
+            }),
+        )
+        | (
+            PccMemBinOp::Add,
+            Some(BoundedIdxKind::Const {
+                value: c,
+                wrapped: cw,
+            }),
+            Some(BoundedIdxKind::ParamOffset {
+                param_id,
+                offset,
+                overflow,
+            }),
+        ) => Some(BoundedIdxKind::ParamOffset {
+            param_id,
+            offset: offset.wrapping_add(c),
+            overflow: overflow || cw || offset.checked_add(c).is_none(),
+        }),
+        (
+            PccMemBinOp::Add,
+            Some(BoundedIdxKind::LoopIvOffset { offset, overflow }),
+            Some(BoundedIdxKind::Const {
+                value: c,
+                wrapped: cw,
+            }),
+        )
+        | (
+            PccMemBinOp::Add,
+            Some(BoundedIdxKind::Const {
+                value: c,
+                wrapped: cw,
+            }),
+            Some(BoundedIdxKind::LoopIvOffset { offset, overflow }),
+        ) => Some(BoundedIdxKind::LoopIvOffset {
+            offset: offset.wrapping_add(c),
+            overflow: overflow || cw || offset.checked_add(c).is_none(),
+        }),
+        (
+            PccMemBinOp::Sub
+            | PccMemBinOp::Or
+            | PccMemBinOp::Xor
+            | PccMemBinOp::Shl
+            | PccMemBinOp::Shr,
+            Some(
+                k @ (BoundedIdxKind::ParamOffset { .. } | BoundedIdxKind::LoopIvOffset { .. }),
+            ),
+            Some(BoundedIdxKind::Const {
+                value: 0,
+                wrapped: false,
+            }),
+        ) => Some(k),
+        (
+            PccMemBinOp::Or | PccMemBinOp::Xor,
+            Some(BoundedIdxKind::Const {
+                value: 0,
+                wrapped: false,
+            }),
+            Some(
+                k @ (BoundedIdxKind::ParamOffset { .. } | BoundedIdxKind::LoopIvOffset { .. }),
+            ),
+        ) => Some(k),
+        (
+            PccMemBinOp::Mul,
+            Some(
+                k @ (BoundedIdxKind::ParamOffset { .. } | BoundedIdxKind::LoopIvOffset { .. }),
+            ),
+            Some(BoundedIdxKind::Const {
+                value: 1,
+                wrapped: false,
+            }),
+        )
+        | (
+            PccMemBinOp::Mul,
+            Some(BoundedIdxKind::Const {
+                value: 1,
+                wrapped: false,
+            }),
+            Some(
+                k @ (BoundedIdxKind::ParamOffset { .. } | BoundedIdxKind::LoopIvOffset { .. }),
+            ),
+        ) => Some(k),
+        _ => None,
+    }
+}
+
+/// Checks whether a 0-initialized loop accumulator `acc_id` is updated exclusively by `acc` or
+/// `acc + 1` along every control-flow path of `body`, guaranteeing `0 <= acc <= iter_var < bound`.
+fn is_monotone_unit_step_acc(
+    body: &[PccMemStmt],
+    acc_id: usize,
+    yield_op: &PccMemOperand,
+    const_env: &BTreeMap<usize, (u64, bool)>,
+) -> bool {
+    fn const_val(op: &PccMemOperand, const_env: &BTreeMap<usize, (u64, bool)>) -> Option<u64> {
+        match op {
+            PccMemOperand::Imm(v) => Some(*v as u64),
+            PccMemOperand::Var(id) => const_env.get(id).and_then(|&(v, w)| (!w).then_some(v)),
+        }
+    }
+
+    fn collect(
+        stmts: &[PccMemStmt],
+        same_as_acc: &mut BTreeSet<usize>,
+        plus_one: &mut BTreeSet<usize>,
+        const_env: &BTreeMap<usize, (u64, bool)>,
+    ) {
+        for s in stmts {
+            match s {
+                PccMemStmt::Bin {
+                    dst,
+                    op: PccMemBinOp::Add,
+                    lhs,
+                    rhs,
+                } => {
+                    let check_pair = |a: &PccMemOperand, b: &PccMemOperand| -> Option<bool> {
+                        if let PccMemOperand::Var(id) = a {
+                            if same_as_acc.contains(id) {
+                                return match const_val(b, const_env) {
+                                    Some(0) => Some(false),
+                                    Some(1) => Some(true),
+                                    _ => None,
+                                };
+                            }
+                        }
+                        None
+                    };
+                    if let Some(inc) = check_pair(lhs, rhs).or_else(|| check_pair(rhs, lhs)) {
+                        if inc {
+                            plus_one.insert(*dst);
+                        } else {
+                            same_as_acc.insert(*dst);
+                        }
+                    }
+                }
+                PccMemStmt::Ite {
+                    dst,
+                    then_stmts,
+                    then_yield,
+                    else_stmts,
+                    else_yield,
+                    ..
+                } => {
+                    let mut t_same = same_as_acc.clone();
+                    let mut t_plus = plus_one.clone();
+                    collect(then_stmts, &mut t_same, &mut t_plus, const_env);
+                    let mut e_same = same_as_acc.clone();
+                    let mut e_plus = plus_one.clone();
+                    collect(else_stmts, &mut e_same, &mut e_plus, const_env);
+
+                    let classify = |op: &PccMemOperand,
+                                    same: &BTreeSet<usize>,
+                                    plus: &BTreeSet<usize>|
+                     -> Option<bool> {
+                        match op {
+                            PccMemOperand::Var(id) if same.contains(id) => Some(false),
+                            PccMemOperand::Var(id) if plus.contains(id) => Some(true),
+                            _ => None,
+                        }
+                    };
+                    if let (Some(t_inc), Some(e_inc)) = (
+                        classify(then_yield, &t_same, &t_plus),
+                        classify(else_yield, &e_same, &e_plus),
+                    ) {
+                        if !t_inc && !e_inc {
+                            same_as_acc.insert(*dst);
+                        } else {
+                            plus_one.insert(*dst);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut same_as_acc = BTreeSet::new();
+    same_as_acc.insert(acc_id);
+    let mut plus_one = BTreeSet::new();
+    collect(body, &mut same_as_acc, &mut plus_one, const_env);
+    match yield_op {
+        PccMemOperand::Var(id) => same_as_acc.contains(id) || plus_one.contains(id),
+        PccMemOperand::Imm(_) => false,
+    }
 }
 
 fn tokenize_pcc_mem_ssa(src: &str) -> Result<Vec<String>, PccElfError> {
@@ -409,6 +706,9 @@ struct PccMemSsaParser<'a> {
     buf_ids: BTreeMap<String, (usize, PccMemParamKind)>,
     has_loop: bool,
     loop_bound_param: Option<usize>,
+    const_env: BTreeMap<usize, (u64, bool)>,
+    bounded_idx: BTreeMap<usize, BoundedIdxKind>,
+    used_loop_accs: BTreeSet<usize>,
 }
 
 impl<'a> PccMemSsaParser<'a> {
@@ -503,42 +803,141 @@ impl<'a> PccMemSsaParser<'a> {
         }
     }
 
-    fn record_buf_access(&mut self, param_id: usize, is_write: bool, idx: &PccMemOperand) {
+    fn bounded_idx_of_operand(&self, op: &PccMemOperand) -> Option<BoundedIdxKind> {
+        match op {
+            PccMemOperand::Imm(v) => Some(BoundedIdxKind::Const {
+                value: *v as u64,
+                wrapped: false,
+            }),
+            PccMemOperand::Var(id) => self.bounded_idx.get(id).copied(),
+        }
+    }
+
+    fn record_bounded_val(&mut self, dst_id: usize, kind: Option<BoundedIdxKind>) {
+        if let Some(k) = kind {
+            if let BoundedIdxKind::Const { value, wrapped } = k {
+                self.const_env.insert(dst_id, (value, wrapped));
+            }
+            self.bounded_idx.insert(dst_id, k);
+        }
+    }
+
+    fn record_buf_access(
+        &mut self,
+        param_id: usize,
+        is_write: bool,
+        idx: &PccMemOperand,
+    ) -> Result<(), PccElfError> {
+        let kind = self.bounded_idx_of_operand(idx).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                format!(
+                    "buffer parameter `{}` indexed by unprovable computed SSA expression; only statically constant, scalar-param+const, or loop-IV+const indices are admitted",
+                    self.params
+                        .get(param_id)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("?")
+                ),
+            )
+        })?;
+        if let BoundedIdxKind::ParamOffset {
+            param_id: idx_pid, ..
+        } = kind
+        {
+            if idx_pid >= self.params.len() || self.params[idx_pid].kind != PccMemParamKind::I64 {
+                return Err(PccElfError::new(
+                    "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                    "buffer index parameter is not a scalar `i64` parameter",
+                ));
+            }
+        }
+        if let BoundedIdxKind::LoopAccCandidate { acc_id } = kind {
+            self.used_loop_accs.insert(acc_id);
+        }
         if let Some(p) = self.params.get_mut(param_id) {
             if is_write {
                 p.written = true;
             } else {
                 p.read = true;
             }
-            match idx {
-                PccMemOperand::Imm(v) => {
-                    let u = *v as u64;
-                    p.max_const_elem_idx = Some(p.max_const_elem_idx.map_or(u, |m| m.max(u)));
+            match kind {
+                BoundedIdxKind::Const { value, wrapped } => {
+                    if wrapped {
+                        p.const_idx_overflow = true;
+                    }
+                    p.max_const_elem_idx =
+                        Some(p.max_const_elem_idx.map_or(value, |m| m.max(value)));
                 }
-                PccMemOperand::Var(_) => {
+                BoundedIdxKind::ParamOffset {
+                    offset, overflow, ..
+                }
+                | BoundedIdxKind::LoopIvOffset { offset, overflow } => {
+                    p.has_dynamic_idx = true;
+                    if overflow {
+                        p.const_idx_overflow = true;
+                    } else {
+                        p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(offset);
+                    }
+                }
+                BoundedIdxKind::LoopAccCandidate { .. } => {
                     p.has_dynamic_idx = true;
                 }
             }
         }
+        Ok(())
     }
 
-    fn record_slice_access(&mut self, sb: &SliceBinding, is_write: bool, idx: &PccMemOperand) {
+    fn record_slice_access(
+        &mut self,
+        sb: &SliceBinding,
+        is_write: bool,
+        idx: &PccMemOperand,
+    ) -> Result<(), PccElfError> {
         let Some(param_id) = sb.param_id else {
-            return;
+            return Ok(());
         };
+        let kind = self.bounded_idx_of_operand(idx).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                format!(
+                    "slice on buffer parameter `{}` indexed by unprovable computed SSA expression; only statically constant, scalar-param+const, or loop-IV+const indices are admitted",
+                    self.params
+                        .get(param_id)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("?")
+                ),
+            )
+        })?;
+        if let BoundedIdxKind::ParamOffset {
+            param_id: idx_pid, ..
+        } = kind
+        {
+            if idx_pid >= self.params.len() || self.params[idx_pid].kind != PccMemParamKind::I64 {
+                return Err(PccElfError::new(
+                    "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                    "slice index parameter is not a scalar `i64` parameter",
+                ));
+            }
+        }
+        if let BoundedIdxKind::LoopAccCandidate { acc_id } = kind {
+            self.used_loop_accs.insert(acc_id);
+        }
         let Some(p) = self.params.get_mut(param_id) else {
-            return;
+            return Ok(());
         };
         if is_write {
             p.written = true;
         } else {
             p.read = true;
         }
-        match (sb.const_offset_elems, idx) {
-            (Some(off_u64), PccMemOperand::Imm(v)) => {
-                let idx_u64 = *v as u64;
+        let (off_u64, off_wrapped) = sb.const_offset_elems;
+        match kind {
+            BoundedIdxKind::Const {
+                value: idx_u64,
+                wrapped: idx_wrapped,
+            } => {
                 let eff = u128::from(off_u64) + u128::from(idx_u64);
-                if eff > u128::from(u64::MAX) {
+                if off_wrapped || idx_wrapped || eff > u128::from(u64::MAX) {
                     p.const_idx_overflow = true;
                 } else {
                     let eff_u64 = eff as u64;
@@ -546,19 +945,29 @@ impl<'a> PccMemSsaParser<'a> {
                         Some(p.max_const_elem_idx.map_or(eff_u64, |m| m.max(eff_u64)));
                 }
             }
-            (Some(off_u64), PccMemOperand::Var(_)) => {
-                p.has_dynamic_idx = true;
-                p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(off_u64);
+            BoundedIdxKind::ParamOffset {
+                offset, overflow, ..
             }
-            (None, PccMemOperand::Imm(v)) => {
+            | BoundedIdxKind::LoopIvOffset { offset, overflow } => {
                 p.has_dynamic_idx = true;
-                let u = *v as u64;
-                p.max_const_elem_idx = Some(p.max_const_elem_idx.map_or(u, |m| m.max(u)));
+                let eff_base = u128::from(off_u64) + u128::from(offset);
+                if off_wrapped || overflow || eff_base > u128::from(u64::MAX) {
+                    p.const_idx_overflow = true;
+                } else {
+                    p.max_const_slice_base_elems =
+                        p.max_const_slice_base_elems.max(eff_base as u64);
+                }
             }
-            (None, PccMemOperand::Var(_)) => {
+            BoundedIdxKind::LoopAccCandidate { .. } => {
                 p.has_dynamic_idx = true;
+                if off_wrapped {
+                    p.const_idx_overflow = true;
+                } else {
+                    p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(off_u64);
+                }
             }
         }
+        Ok(())
     }
 
     fn resolve_buf(&self, name: &str, expected_u8: bool) -> Result<usize, PccElfError> {
@@ -629,7 +1038,15 @@ impl<'a> PccMemSsaParser<'a> {
         let mut acc_inits = Vec::new();
         let mut body_env = env.clone();
         body_env.insert(iter_name, iter_var);
+        self.record_bounded_val(
+            iter_var,
+            Some(BoundedIdxKind::LoopIvOffset {
+                offset: 0,
+                overflow: false,
+            }),
+        );
 
+        let mut acc_candidate: Option<usize> = None;
         if self.peek() == Some(",") {
             self.next()?;
             let acc_name = self.next()?;
@@ -637,6 +1054,16 @@ impl<'a> PccMemSsaParser<'a> {
             self.expect("=")?;
             let init_raw = self.parse_operand()?;
             let init_op = Self::resolve_operand(&init_raw, env)?;
+            if matches!(
+                self.bounded_idx_of_operand(&init_op),
+                Some(BoundedIdxKind::Const {
+                    value: 0,
+                    wrapped: false
+                })
+            ) {
+                self.record_bounded_val(acc_id, Some(BoundedIdxKind::LoopAccCandidate { acc_id }));
+                acc_candidate = Some(acc_id);
+            }
             body_env.insert(acc_name, acc_id);
             acc_inits.push((acc_id, init_op));
         }
@@ -670,6 +1097,16 @@ impl<'a> PccMemSsaParser<'a> {
             let y = yield_op.ok_or_else(|| {
                 PccElfError::new("E_PCC_SSA_PARSE", "missing `yield` in `iterate` body")
             })?;
+            if let Some(acc_id) = acc_candidate {
+                if self.used_loop_accs.contains(&acc_id)
+                    && !is_monotone_unit_step_acc(&body, acc_id, &y, &self.const_env)
+                {
+                    return Err(PccElfError::new(
+                        "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                        "loop accumulator used as buffer/slice index is not a provably monotone 0-based unit-step counter",
+                    ));
+                }
+            }
             Ok(PccMemStmt::ForLoop {
                 iter_var,
                 bound,
@@ -711,6 +1148,13 @@ impl<'a> PccMemSsaParser<'a> {
         }
         let mut body_env = env.clone();
         body_env.insert(iter_name, iter_var);
+        self.record_bounded_val(
+            iter_var,
+            Some(BoundedIdxKind::LoopIvOffset {
+                offset: 0,
+                overflow: false,
+            }),
+        );
         self.has_loop = true;
         let (body, _) = self.parse_block(&body_env, slices, BlockEnd::NoValue)?;
         Ok(PccMemStmt::ForLoop {
@@ -780,7 +1224,7 @@ impl<'a> PccMemSsaParser<'a> {
                     self.expect(",")?;
                     let val_raw = self.parse_operand()?;
                     let val = Self::resolve_operand(&val_raw, &env)?;
-                    self.record_buf_access(buf_id, true, &idx);
+                    self.record_buf_access(buf_id, true, &idx)?;
                     stmts.push(PccMemStmt::BufStoreU8 {
                         base: PccMemOperand::Var(buf_id),
                         idx,
@@ -797,7 +1241,7 @@ impl<'a> PccMemSsaParser<'a> {
                     self.expect(",")?;
                     let val_raw = self.parse_operand()?;
                     let val = Self::resolve_operand(&val_raw, &env)?;
-                    self.record_buf_access(buf_id, true, &idx);
+                    self.record_buf_access(buf_id, true, &idx)?;
                     stmts.push(PccMemStmt::BufStore {
                         base: PccMemOperand::Var(buf_id),
                         idx,
@@ -814,7 +1258,7 @@ impl<'a> PccMemSsaParser<'a> {
                     self.expect(",")?;
                     let val_raw = self.parse_operand()?;
                     let val = Self::resolve_operand(&val_raw, &env)?;
-                    self.record_slice_access(&sb, true, &idx);
+                    self.record_slice_access(&sb, true, &idx)?;
                     stmts.push(PccMemStmt::SliceStoreU8 {
                         base: sb.base,
                         len: sb.len,
@@ -832,7 +1276,7 @@ impl<'a> PccMemSsaParser<'a> {
                     self.expect(",")?;
                     let val_raw = self.parse_operand()?;
                     let val = Self::resolve_operand(&val_raw, &env)?;
-                    self.record_slice_access(&sb, true, &idx);
+                    self.record_slice_access(&sb, true, &idx)?;
                     stmts.push(PccMemStmt::SliceStore {
                         base: sb.base,
                         len: sb.len,
@@ -860,9 +1304,16 @@ impl<'a> PccMemSsaParser<'a> {
                             self.expect(",")?;
                             let off_raw = self.parse_operand()?;
                             let off = Self::resolve_operand(&off_raw, &env)?;
-                            let const_offset_elems = match &off {
-                                PccMemOperand::Imm(v) => Some(*v as u64),
-                                PccMemOperand::Var(_) => None,
+                            let const_offset_elems = match self.bounded_idx_of_operand(&off) {
+                                Some(BoundedIdxKind::Const { value, wrapped }) => (value, wrapped),
+                                _ => {
+                                    return Err(PccElfError::new(
+                                        "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                                        format!(
+                                            "`{op}` on buffer `{buf_name}` requires a statically constant base offset (dynamic or unprovable base offset is rejected fail-closed)"
+                                        ),
+                                    ));
+                                }
                             };
                             self.expect(",")?;
                             let len_raw = self.parse_operand()?;
@@ -916,6 +1367,15 @@ impl<'a> PccMemSsaParser<'a> {
                             let dst_id = self.define_var(&dst)?;
                             let slice_name = self.next()?;
                             let sb = Self::resolve_slice(&slices, &slice_name, is_u8)?;
+                            let len_kind = eval_bounded_binop(
+                                PccMemBinOp::Add,
+                                self.bounded_idx_of_operand(&sb.len),
+                                Some(BoundedIdxKind::Const {
+                                    value: 0,
+                                    wrapped: false,
+                                }),
+                            );
+                            self.record_bounded_val(dst_id, len_kind);
                             stmts.push(PccMemStmt::Bin {
                                 dst: dst_id,
                                 op: PccMemBinOp::Add,
@@ -932,7 +1392,7 @@ impl<'a> PccMemSsaParser<'a> {
                             self.expect(",")?;
                             let idx_raw = self.parse_operand()?;
                             let idx = Self::resolve_operand(&idx_raw, &env)?;
-                            self.record_buf_access(buf_id, false, &idx);
+                            self.record_buf_access(buf_id, false, &idx)?;
                             stmts.push(PccMemStmt::BufLoadU8 {
                                 dst: dst_id,
                                 base: PccMemOperand::Var(buf_id),
@@ -948,7 +1408,7 @@ impl<'a> PccMemSsaParser<'a> {
                             self.expect(",")?;
                             let idx_raw = self.parse_operand()?;
                             let idx = Self::resolve_operand(&idx_raw, &env)?;
-                            self.record_buf_access(buf_id, false, &idx);
+                            self.record_buf_access(buf_id, false, &idx)?;
                             stmts.push(PccMemStmt::BufLoad {
                                 dst: dst_id,
                                 base: PccMemOperand::Var(buf_id),
@@ -964,7 +1424,7 @@ impl<'a> PccMemSsaParser<'a> {
                             self.expect(",")?;
                             let idx_raw = self.parse_operand()?;
                             let idx = Self::resolve_operand(&idx_raw, &env)?;
-                            self.record_slice_access(&sb, false, &idx);
+                            self.record_slice_access(&sb, false, &idx)?;
                             stmts.push(PccMemStmt::SliceLoadU8 {
                                 dst: dst_id,
                                 base: sb.base,
@@ -981,7 +1441,7 @@ impl<'a> PccMemSsaParser<'a> {
                             self.expect(",")?;
                             let idx_raw = self.parse_operand()?;
                             let idx = Self::resolve_operand(&idx_raw, &env)?;
-                            self.record_slice_access(&sb, false, &idx);
+                            self.record_slice_access(&sb, false, &idx)?;
                             stmts.push(PccMemStmt::SliceLoad {
                                 dst: dst_id,
                                 base: sb.base,
@@ -1012,6 +1472,14 @@ impl<'a> PccMemSsaParser<'a> {
                                     "missing `yield` at end of `if` else-branch",
                                 )
                             })?;
+                            let tk = self.bounded_idx_of_operand(&then_yield);
+                            let ek = self.bounded_idx_of_operand(&else_yield);
+                            if tk.is_some()
+                                && tk == ek
+                                && !matches!(tk, Some(BoundedIdxKind::LoopAccCandidate { .. }))
+                            {
+                                self.record_bounded_val(dst_id, tk);
+                            }
                             stmts.push(PccMemStmt::Ite {
                                 dst: dst_id,
                                 cond,
@@ -1037,10 +1505,21 @@ impl<'a> PccMemSsaParser<'a> {
                                 args.push(self.parse_operand()?);
                             }
                             let stmt = match (op.as_str(), args.as_slice()) {
-                                ("i64.neg", [a]) => PccMemStmt::Neg {
-                                    dst: dst_id,
-                                    arg: Self::resolve_operand(a, &env)?,
-                                },
+                                ("i64.neg", [a]) => {
+                                    let arg = Self::resolve_operand(a, &env)?;
+                                    if let Some(BoundedIdxKind::Const { value, wrapped }) =
+                                        self.bounded_idx_of_operand(&arg)
+                                    {
+                                        self.record_bounded_val(
+                                            dst_id,
+                                            Some(BoundedIdxKind::Const {
+                                                value: 0u64.wrapping_sub(value),
+                                                wrapped: wrapped || value != 0,
+                                            }),
+                                        );
+                                    }
+                                    PccMemStmt::Neg { dst: dst_id, arg }
+                                }
                                 (
                                     bin_name @ ("i64.add" | "i64.sub" | "i64.mul" | "i64.xor"
                                     | "i64.and" | "i64.or" | "i64.shl" | "i64.shr" | "i64.lt"
@@ -1064,11 +1543,19 @@ impl<'a> PccMemSsaParser<'a> {
                                         "i64.ge" => PccMemBinOp::Ge,
                                         _ => unreachable!(),
                                     };
+                                    let lhs = Self::resolve_operand(a, &env)?;
+                                    let rhs = Self::resolve_operand(b, &env)?;
+                                    let folded = eval_bounded_binop(
+                                        bin_op,
+                                        self.bounded_idx_of_operand(&lhs),
+                                        self.bounded_idx_of_operand(&rhs),
+                                    );
+                                    self.record_bounded_val(dst_id, folded);
                                     PccMemStmt::Bin {
                                         dst: dst_id,
                                         op: bin_op,
-                                        lhs: Self::resolve_operand(a, &env)?,
-                                        rhs: Self::resolve_operand(b, &env)?,
+                                        lhs,
+                                        rhs,
                                     }
                                 }
                                 _ => {
@@ -1121,6 +1608,9 @@ impl<'a> PccMemSsaParser<'a> {
         self.buf_ids.clear();
         self.has_loop = false;
         self.loop_bound_param = None;
+        self.const_env.clear();
+        self.bounded_idx.clear();
+        self.used_loop_accs.clear();
 
         self.expect("fn")?;
         let name = self.next()?;
@@ -1158,6 +1648,15 @@ impl<'a> PccMemSsaParser<'a> {
             }
             if kind != PccMemParamKind::I64 {
                 self.buf_ids.insert(pname.clone(), (id, kind));
+            } else {
+                self.record_bounded_val(
+                    id,
+                    Some(BoundedIdxKind::ParamOffset {
+                        param_id: id,
+                        offset: 0,
+                        overflow: false,
+                    }),
+                );
             }
             env.insert(pname.clone(), id);
             self.params.push(PccMemParam {
@@ -1238,6 +1737,9 @@ pub fn parse_pcc_mem_ssa_function(
         buf_ids: BTreeMap::new(),
         has_loop: false,
         loop_bound_param: None,
+        const_env: BTreeMap::new(),
+        bounded_idx: BTreeMap::new(),
+        used_loop_accs: BTreeSet::new(),
     };
     let mut found = Vec::new();
     while parser.peek().is_some() {
@@ -1445,6 +1947,123 @@ fn sl(buf.u8 %a, buf.u8 %b, buf.u8 %c, %idx: i64) -> i64 {
         assert!(sl_fn.params[2].has_dynamic_idx);
         assert_eq!(sl_fn.params[2].max_const_slice_base_elems, 0x100000);
         assert!(!sl_fn.params[2].const_idx_overflow);
+    }
+
+    #[test]
+    fn r37_p1_3_sound_constant_folding_and_unbounded_index_rejection() {
+        // 1. Constant-folded `add 0x1000000000000000, 0x1000000000000000` and `shl 1, 61`
+        //    MUST be tracked identically to literal `0x2000000000000000` (`1u64 << 61`).
+        let folded_src = r#"
+fn folded(buf %a, buf %b) -> i64 {
+  %idx1 = i64.add 0x1000000000000000, 0x1000000000000000
+  %va = buf.load %a, %idx1
+  %idx2 = i64.shl 1, 61
+  %vb = buf.load %b, %idx2
+  %r = i64.add %va, %vb
+  ret %r
+}
+"#;
+        let folded_fn = parse_pcc_mem_ssa_function(folded_src, "folded").expect("parse folded");
+        assert_eq!(folded_fn.params[0].max_const_elem_idx, Some(1u64 << 61));
+        assert!(!folded_fn.params[0].has_dynamic_idx);
+        assert!(!folded_fn.params[0].const_idx_overflow);
+        assert_eq!(folded_fn.params[1].max_const_elem_idx, Some(1u64 << 61));
+        assert!(!folded_fn.params[1].has_dynamic_idx);
+        assert!(!folded_fn.params[1].const_idx_overflow);
+
+        // 2. Mathematically wrapping constant arithmetic used as an index MUST set `const_idx_overflow`.
+        let wrap_src = r#"
+fn wrap_idx(buf.u8 %a, buf.u8 %b) -> i64 {
+  %wa = i64.add 0xffffffffffffffff, 2
+  %va = buf.load.u8 %a, %wa
+  %wb = i64.shl 1, 64
+  %vb = buf.load.u8 %b, %wb
+  %r = i64.add %va, %vb
+  ret %r
+}
+"#;
+        let wrap_fn = parse_pcc_mem_ssa_function(wrap_src, "wrap_idx").expect("parse wrap_idx");
+        assert!(wrap_fn.params[0].const_idx_overflow);
+        assert!(wrap_fn.params[1].const_idx_overflow);
+
+        // 3. `ParamOffset` and `LoopIvOffset` accumulate `max_const_slice_base_elems` (and overflow flag).
+        let off_src = r#"
+fn off_idx(buf.u8 %a, buf.u8 %b, %p: i64, %n: i64) -> i64 {
+  %p_off = i64.add %p, 24
+  %va = buf.load.u8 %a, %p_off
+  %acc = iterate %n (%i, %s = %va) {
+    %i_off = i64.add %i, 12
+    %vb = buf.load.u8 %b, %i_off
+    %ns = i64.add %s, %vb
+    yield %ns
+  }
+  ret %acc
+}
+"#;
+        let off_fn = parse_pcc_mem_ssa_function(off_src, "off_idx").expect("parse off_idx");
+        assert!(off_fn.params[0].has_dynamic_idx);
+        assert_eq!(off_fn.params[0].max_const_slice_base_elems, 24);
+        assert!(off_fn.params[1].has_dynamic_idx);
+        assert_eq!(off_fn.params[1].max_const_slice_base_elems, 12);
+
+        // 4. Unprovable computed indices (`add %a, %b`, `xor %a, 1`, `shl %i, 1`, `sub %a, 1`,
+        //    non-monotone loop accumulator) and dynamic `slice.view` base offset MUST fail closed
+        //    with `E_PCC_MEM_UNBOUNDED_INDEX_EXPR`.
+        for (label, bad_src) in [
+            (
+                "add two params",
+                "fn f(buf %b, %a: i64, %c: i64) -> i64 {\n  %idx = i64.add %a, %c\n  %v = buf.load %b, %idx\n  ret %v\n}\n",
+            ),
+            (
+                "xor param with 1",
+                "fn f(buf %b, %a: i64) -> i64 {\n  %idx = i64.xor %a, 1\n  %v = buf.load %b, %idx\n  ret %v\n}\n",
+            ),
+            (
+                "shl loop iv",
+                "fn f(buf %b, %n: i64) -> i64 {\n  for %i = 0 .. %n {\n    %idx = i64.shl %i, 1\n    buf.store %b, %idx, 1\n  }\n  ret 0\n}\n",
+            ),
+            (
+                "sub param by 1 (wraps at 0)",
+                "fn f(buf %b, %a: i64) -> i64 {\n  %idx = i64.sub %a, 1\n  %v = buf.load %b, %idx\n  ret %v\n}\n",
+            ),
+            (
+                "dynamic slice.view base offset",
+                "fn f(buf %b, %off: i64) -> i64 {\n  %s = slice.view %b, %off, 16\n  %v = slice.load %s, 0\n  ret %v\n}\n",
+            ),
+            (
+                "non-unit-step loop accumulator index",
+                "fn f(buf %b, %n: i64) -> i64 {\n  %r = iterate %n (%i, %acc = 0) {\n    buf.store %b, %acc, %i\n    %next = i64.add %acc, 2\n    yield %next\n  }\n  ret %r\n}\n",
+            ),
+            (
+                "ite hiding huge const behind cond",
+                "fn f(buf %b, %c: i64) -> i64 {\n  %idx = if %c { yield 0x2000000000000000 } else { yield 0 }\n  %v = buf.load %b, %idx\n  ret %v\n}\n",
+            ),
+        ] {
+            let err = parse_pcc_mem_ssa_function(bad_src, "f").expect_err(&format!(
+                "{label} MUST fail closed with E_PCC_MEM_UNBOUNDED_INDEX_EXPR"
+            ));
+            assert_eq!(
+                err.code, "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                "wrong error code for {label}: {err}"
+            );
+        }
+
+        // 5. `ast_has_loop` accurately detects top-level and `if`-nested loops vs loop-free ASTs.
+        let loop_free = parse_pcc_mem_ssa_function(
+            "fn lf(buf %b, %c: i64) -> i64 {\n  %r = if %c { yield 1 } else { yield 2 }\n  ret %r\n}\n",
+            "lf",
+        )
+        .unwrap();
+        assert!(!loop_free.has_loop);
+        assert!(!ast_has_loop(&loop_free.stmts));
+
+        let nested_loop = parse_pcc_mem_ssa_function(
+            "fn nl(buf %b, %c: i64, %n: i64) -> i64 {\n  %r = if %c {\n    for %i = 0 .. %n {\n      buf.store %b, %i, 1\n    }\n    yield 1\n  } else {\n    yield 0\n  }\n  ret %r\n}\n",
+            "nl",
+        )
+        .unwrap();
+        assert!(nested_loop.has_loop);
+        assert!(ast_has_loop(&nested_loop.stmts));
     }
 }
 

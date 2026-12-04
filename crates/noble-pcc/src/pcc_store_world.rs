@@ -401,6 +401,19 @@ enum PosixPathStep {
     CurDir,
     ParentDir,
     Normal(std::ffi::OsString),
+    RequireDir,
+}
+
+/// Returns `true` when raw path bytes carry POSIX terminal directory semantics
+/// (trailing `/`, `/.`, `/..`, or bare `.` / `..`), which `Path::components()` would
+/// otherwise silently strip (`R37-P2-1`).
+fn has_terminal_dir_semantics(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.ends_with(b"/")
+        || bytes.ends_with(b"/.")
+        || bytes.ends_with(b"/..")
+        || bytes == b"."
+        || bytes == b".."
 }
 
 fn push_posix_path_steps_front(queue: &mut VecDeque<PosixPathStep>, path: &Path) {
@@ -437,6 +450,15 @@ fn resolve_store_world_output_path_strict(
         return Err(PccElfError::new(
             "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
             "cannot resolve empty manifest/output path",
+        ));
+    }
+    if has_terminal_dir_semantics(path) {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+            format!(
+                "manifest/output path `{}` has terminal directory semantics (trailing `/`, `/.`, `/..`, `.`, or `..`) and cannot name a file",
+                path.display()
+            ),
         ));
     }
 
@@ -511,6 +533,18 @@ fn resolve_store_world_output_path_strict(
                 cur.pop();
                 cur_is_dir = true;
             }
+            PosixPathStep::RequireDir => {
+                if missing_tail || !cur_is_dir || queue.is_empty() {
+                    return Err(PccElfError::new(
+                        "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                        format!(
+                            "path `{}` requires `{}` to be an existing directory with a following file component",
+                            path.display(),
+                            cur.display()
+                        ),
+                    ));
+                }
+            }
             PosixPathStep::Normal(seg) => {
                 if missing_tail || !cur_is_dir {
                     return Err(PccElfError::new(
@@ -556,12 +590,27 @@ fn resolve_store_world_output_path_strict(
                                     ),
                                 ));
                             }
+                            let target_has_dir_semantics = has_terminal_dir_semantics(&target);
+                            if queue.is_empty() && target_has_dir_semantics {
+                                return Err(PccElfError::new(
+                                    "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                    format!(
+                                        "terminal symlink `{}` in `{}` targets directory-semantics path `{}`",
+                                        cur.display(),
+                                        path.display(),
+                                        target.display()
+                                    ),
+                                ));
+                            }
                             if target.is_absolute() {
                                 cur = PathBuf::from("/");
                             } else {
                                 cur.pop();
                             }
                             cur_is_dir = true;
+                            if target_has_dir_semantics {
+                                queue.push_front(PosixPathStep::RequireDir);
+                            }
                             push_posix_path_steps_front(&mut queue, &target);
                         } else {
                             cur_is_dir = meta.is_dir();
@@ -584,6 +633,17 @@ fn resolve_store_world_output_path_strict(
                 }
             }
         }
+    }
+
+    if !missing_tail && cur_is_dir {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+            format!(
+                "manifest/output path `{}` resolved to existing directory `{}`",
+                path.display(),
+                cur.display()
+            ),
+        ));
     }
 
     #[cfg(unix)]
@@ -9799,6 +9859,88 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
                 .code,
             "E_PCC_MANIFEST_PATH_UNRESOLVABLE"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r37_p2_1_store_world_rejects_terminal_dir_semantics_and_dir_symlinks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "noble-pcc-r37-p2-1-sw-term-dir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let sub_dir = tmp.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+
+        let file = tmp.join("sw-manifest.json");
+        fs::write(&file, b"{}").unwrap();
+        let distinct = tmp.join("other-receipt.json");
+
+        // Raw paths ending with `/`, `/.`, `/..`, or bare `.` / `..` MUST fail closed with
+        // `E_PCC_MANIFEST_PATH_UNRESOLVABLE` (never stripped by `Path::components()`).
+        for bad in [
+            PathBuf::from(format!("{}/", file.display())),
+            PathBuf::from(format!("{}/.", file.display())),
+            PathBuf::from(format!("{}/..", file.display())),
+            PathBuf::from(format!("{}/", sub_dir.display())),
+            PathBuf::from(format!("{}/.", sub_dir.display())),
+            PathBuf::from("."),
+            PathBuf::from(".."),
+            PathBuf::from("/"),
+            sub_dir.clone(),
+        ] {
+            let err = reject_aliased_builtin_manifest_output_path(&bad, &distinct).expect_err(
+                &format!("path `{}` with directory semantics MUST fail closed", bad.display()),
+            );
+            assert_eq!(err.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let sym_slash = tmp.join("sym_to_file_slash");
+            let sym_dot = tmp.join("sym_to_file_dot");
+            let sym_bare_dot = tmp.join("sym_to_dot");
+            let sym_dir = tmp.join("sym_to_dir");
+            symlink(PathBuf::from(format!("{}/", file.display())), &sym_slash).unwrap();
+            symlink(PathBuf::from(format!("{}/.", file.display())), &sym_dot).unwrap();
+            symlink(Path::new("."), &sym_bare_dot).unwrap();
+            symlink(&sub_dir, &sym_dir).unwrap();
+
+            for bad_sym in [&sym_slash, &sym_dot, &sym_bare_dot, &sym_dir] {
+                let err = reject_aliased_builtin_manifest_output_path(bad_sym, &distinct)
+                    .expect_err(&format!(
+                        "terminal symlink `{}` pointing to dir-semantics target MUST fail closed",
+                        bad_sym.display()
+                    ));
+                assert_eq!(err.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
+            }
+
+            // Intermediate symlink pointing to `file/` followed by child or `..` MUST fail closed!
+            assert_eq!(
+                reject_aliased_builtin_manifest_output_path(&sym_slash.join("child"), &distinct)
+                    .expect_err("intermediate symlink to `file/` + child MUST fail closed")
+                    .code,
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE"
+            );
+            assert_eq!(
+                reject_aliased_builtin_manifest_output_path(
+                    &sym_slash.join("..").join("x.json"),
+                    &distinct
+                )
+                .expect_err("intermediate symlink to `file/` + `..` MUST fail closed")
+                .code,
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE"
+            );
+
+            // Positive control: intermediate symlink pointing to `sub/` + file resolves cleanly!
+            let sym_dir_slash = tmp.join("sym_to_dir_slash");
+            symlink(PathBuf::from(format!("{}/", sub_dir.display())), &sym_dir_slash).unwrap();
+            reject_aliased_builtin_manifest_output_path(&sym_dir_slash.join("ok.json"), &distinct)
+                .expect("intermediate symlink to real directory with trailing `/` + file must pass");
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

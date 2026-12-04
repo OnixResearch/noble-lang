@@ -617,6 +617,19 @@ enum PathStep {
     CurDir,
     ParentDir,
     Normal(OsString),
+    RequireDir,
+}
+
+/// Returns `true` when raw path bytes carry POSIX terminal directory semantics
+/// (trailing `/`, `/.`, `/..`, or bare `.` / `..`), which `Path::components()` would
+/// otherwise silently strip (`R37-P2-1`).
+fn has_terminal_dir_semantics(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.ends_with(b"/")
+        || bytes.ends_with(b"/.")
+        || bytes.ends_with(b"/..")
+        || bytes == b"."
+        || bytes == b".."
 }
 
 fn push_path_steps_front(queue: &mut VecDeque<PathStep>, path: &Path) {
@@ -637,6 +650,9 @@ fn push_path_steps_front(queue: &mut VecDeque<PathStep>, path: &Path) {
 
 /// Strict POSIX filesystem-order output-path resolver (`R37-P2-1`):
 /// - Starts from `/` (absolute) or canonicalized `current_dir` (relative).
+/// - Preserves raw terminal directory semantics (rejecting paths or terminal symlink targets
+///   ending with `/`, `/.`, `/..`, or equal to `.` / `..`, and enforcing `is_dir()` when an
+///   intermediate symlink target carries directory semantics).
 /// - Processes components strictly left-to-right so `..` ALWAYS pops from the ALREADY
 ///   symlink-resolved path (NEVER collapsing `..` lexically before preceding symlinks!).
 /// - Expands every symlink hop (including dangling final symlinks and relative symlink targets
@@ -644,13 +660,22 @@ fn push_path_steps_front(queue: &mut VecDeque<PathStep>, path: &Path) {
 ///   fails closed with `E_PCC_MANIFEST_PATH_UNRESOLVABLE` if hops exceed `40` (Linux `MAXSYMLINKS`).
 /// - Allows a missing final leaf file inside an existing, fully symlink-resolved parent directory,
 ///   while failing closed with `E_PCC_MANIFEST_PATH_UNRESOLVABLE` on missing parent directories,
-///   `..` after missing components, non-directory traversal, or any I/O error.
+///   `..` after missing components, non-directory traversal, existing directory targets, or any I/O error.
 /// - Records existing `(dev, ino)` on Unix for hard-link alias detection.
 pub(crate) fn resolve_output_path_strict(path: &Path) -> Result<ResolvedOutputPath, PccElfError> {
     if path.as_os_str().is_empty() {
         return Err(PccElfError::new(
             "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
             "output path cannot be empty",
+        ));
+    }
+    if has_terminal_dir_semantics(path) {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+            format!(
+                "output path `{}` has terminal directory semantics (trailing `/`, `/.`, `/..`, `.`, or `..`) and cannot name an output file",
+                path.display()
+            ),
         ));
     }
 
@@ -691,6 +716,28 @@ pub(crate) fn resolve_output_path_strict(path: &Path) -> Result<ResolvedOutputPa
             PathStep::ParentDir => {
                 let _ = cur.pop();
             }
+            PathStep::RequireDir => {
+                let meta = fs::symlink_metadata(&cur).map_err(|e| {
+                    PccElfError::new(
+                        "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                        format!(
+                            "intermediate directory target `{}` while resolving output path `{}` is unresolvable: {e}",
+                            cur.display(),
+                            path.display()
+                        ),
+                    )
+                })?;
+                if !meta.is_dir() || queue.is_empty() {
+                    return Err(PccElfError::new(
+                        "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                        format!(
+                            "output path `{}` requires `{}` to be an existing directory with a following file component",
+                            path.display(),
+                            cur.display()
+                        ),
+                    ));
+                }
+            }
             PathStep::Normal(seg) => {
                 cur.push(&seg);
                 match fs::symlink_metadata(&cur) {
@@ -725,10 +772,25 @@ pub(crate) fn resolve_output_path_strict(path: &Path) -> Result<ResolvedOutputPa
                                 ),
                             ));
                         }
+                        let target_has_dir_semantics = has_terminal_dir_semantics(&target);
+                        if queue.is_empty() && target_has_dir_semantics {
+                            return Err(PccElfError::new(
+                                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                format!(
+                                    "terminal symlink `{}` in output path `{}` targets directory-semantics path `{}`",
+                                    cur.display(),
+                                    path.display(),
+                                    target.display()
+                                ),
+                            ));
+                        }
                         if target.is_absolute() {
                             cur.clear();
                         } else {
                             let _ = cur.pop();
+                        }
+                        if target_has_dir_semantics {
+                            queue.push_front(PathStep::RequireDir);
                         }
                         push_path_steps_front(&mut queue, &target);
                     }
@@ -785,6 +847,16 @@ pub(crate) fn resolve_output_path_strict(path: &Path) -> Result<ResolvedOutputPa
                     "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
                     format!(
                         "output path `{}` resolved to an unexpected symlink `{}`",
+                        path.display(),
+                        cur.display()
+                    ),
+                ));
+            }
+            if meta.is_dir() {
+                return Err(PccElfError::new(
+                    "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                    format!(
+                        "output path `{}` resolved to existing directory `{}`",
                         path.display(),
                         cur.display()
                     ),
@@ -1151,9 +1223,12 @@ pub(crate) fn publish_leaf_provenance_manifest_for_test(
     publish_leaf_provenance_manifest(&resolved, expected_pin, entry)
 }
 
-/// Write a leaf PCC verification receipt strictly to a verified [`ResolvedOutputPath`] (`R37-P2-1`).
+/// Atomically write a leaf PCC verification receipt to a verified [`ResolvedOutputPath`] via
+/// `O_CREAT | O_EXCL` temp file + `write_all` + `sync_all` + alias re-verification + `fs::rename`
+/// (zero truncating `fs::write` by raw pathname) (`R37-P2-2`).
 fn write_leaf_receipt_to_resolved_path(
     resolved_out: &ResolvedOutputPath,
+    committed_manifest: Option<&ResolvedOutputPath>,
     receipt: &VerifyLeafPccReceipt,
 ) -> Result<(), PccElfError> {
     let json = serde_json::to_string_pretty(receipt).map_err(|e| {
@@ -1162,12 +1237,100 @@ fn write_leaf_receipt_to_resolved_path(
             format!("failed serializing leaf PCC receipt: {e}"),
         )
     })?;
-    fs::write(resolved_out.path(), format!("{json}\n")).map_err(|e| {
+    let payload = format!("{json}\n");
+
+    let dest_path = resolved_out.path();
+    let resolved_parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                format!(
+                    "verified leaf PCC receipt path `{}` has no parent directory",
+                    dest_path.display()
+                ),
+            )
+        })?;
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("leaf-receipt.json");
+    let seq = LEAF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = resolved_parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let mut tmp = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| {
+            PccElfError::new(
+                "E_PCC_REPORT_IO",
+                format!(
+                    "failed creating exclusive temp leaf PCC receipt {}: {e}",
+                    tmp_path.display()
+                ),
+            )
+        })?;
+    if let Err(e) = tmp
+        .write_all(payload.as_bytes())
+        .and_then(|()| tmp.sync_all())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_IO",
+            format!(
+                "failed writing/fsyncing temp leaf PCC receipt {}: {e}",
+                tmp_path.display()
+            ),
+        ));
+    }
+    drop(tmp);
+
+    // Re-verify resolved destination right before atomic rename so a concurrent symlink or hard
+    // link at `dest_path` cannot alias the committed manifest (and clean up temp file on error).
+    let rechecked_dest = if let Some(resolved_manifest) = committed_manifest {
+        match reject_aliased_manifest_output_paths_resolved(
+            resolved_manifest.path(),
+            dest_path,
+            "--write-leaf-manifest",
+            "--out",
+        ) {
+            Ok((_, rechecked_out)) => rechecked_out,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+    } else {
+        match resolve_output_path_strict(dest_path) {
+            Ok(rechecked_out) => rechecked_out,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+    };
+    if rechecked_dest.path() != dest_path {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+            format!(
+                "leaf PCC receipt destination `{}` changed concurrently to `{}` before atomic rename",
+                dest_path.display(),
+                rechecked_dest.path().display()
+            ),
+        ));
+    }
+
+    fs::rename(&tmp_path, dest_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
         PccElfError::new(
             "E_PCC_REPORT_IO",
             format!(
-                "failed writing leaf PCC receipt {}: {e}",
-                resolved_out.path().display()
+                "failed atomically renaming leaf PCC receipt {} -> {}: {e}",
+                tmp_path.display(),
+                dest_path.display()
             ),
         )
     })
@@ -3629,7 +3792,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
             }
             _ => resolve_output_path_strict(out_path)?,
         };
-        write_leaf_receipt_to_resolved_path(&final_out, &receipt)?;
+        write_leaf_receipt_to_resolved_path(&final_out, committed_manifest_path.as_ref(), &receipt)?;
     }
 
     Ok(receipt)
@@ -5081,6 +5244,169 @@ mod tests {
                 "predecessor manifest bytes MUST remain untouched on alias rejection"
             );
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r37_p2_1_rejects_terminal_dir_semantics_and_dir_symlinks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "noble-pcc-r37-p2-1-term-dir-{}-{}",
+            std::process::id(),
+            LEAF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let file = tmp.join("receipt.json");
+        fs::write(&file, b"existing").unwrap();
+        let sub_dir = tmp.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+
+        // Raw paths with trailing `/`, `/.`, `/..`, `.`, `..` MUST fail closed with
+        // `E_PCC_MANIFEST_PATH_UNRESOLVABLE` (never stripped by `Path::components()`).
+        for bad in [
+            PathBuf::from(format!("{}/", file.display())),
+            PathBuf::from(format!("{}/.", file.display())),
+            PathBuf::from(format!("{}/..", file.display())),
+            PathBuf::from(format!("{}/", sub_dir.display())),
+            PathBuf::from(format!("{}/.", sub_dir.display())),
+            PathBuf::from("."),
+            PathBuf::from(".."),
+            PathBuf::from("/"),
+            sub_dir.clone(),
+        ] {
+            let err = resolve_output_path_strict(&bad).expect_err(&format!(
+                "path `{}` with directory semantics MUST fail closed",
+                bad.display()
+            ));
+            assert_eq!(err.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Terminal symlinks pointing to `file/` or `file/.` MUST fail closed!
+            let sym_slash = tmp.join("sym_to_file_slash");
+            let sym_dot = tmp.join("sym_to_file_dot");
+            let sym_bare_dot = tmp.join("sym_to_dot");
+            let sym_dir = tmp.join("sym_to_dir");
+            symlink(PathBuf::from(format!("{}/", file.display())), &sym_slash).unwrap();
+            symlink(PathBuf::from(format!("{}/.", file.display())), &sym_dot).unwrap();
+            symlink(Path::new("."), &sym_bare_dot).unwrap();
+            symlink(&sub_dir, &sym_dir).unwrap();
+
+            for bad_sym in [&sym_slash, &sym_dot, &sym_bare_dot, &sym_dir] {
+                let err = resolve_output_path_strict(bad_sym).expect_err(&format!(
+                    "terminal symlink `{}` pointing to dir-semantics target MUST fail closed",
+                    bad_sym.display()
+                ));
+                assert_eq!(err.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
+            }
+
+            // Intermediate symlink pointing to `file/` followed by `child` or `../other` MUST fail closed!
+            let err_mid_child = resolve_output_path_strict(&sym_slash.join("child"))
+                .expect_err("intermediate symlink to `file/` + child MUST fail closed");
+            assert_eq!(err_mid_child.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
+            let err_mid_dotdot = resolve_output_path_strict(&sym_slash.join("..").join("other.json"))
+                .expect_err("intermediate symlink to `file/` + `..` MUST fail closed");
+            assert_eq!(err_mid_dotdot.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
+
+            // Positive control: intermediate symlink pointing to `sub/` (an actual directory) + file passes!
+            let sym_dir_slash = tmp.join("sym_to_dir_slash");
+            symlink(PathBuf::from(format!("{}/", sub_dir.display())), &sym_dir_slash).unwrap();
+            let ok = resolve_output_path_strict(&sym_dir_slash.join("out.json"))
+                .expect("intermediate symlink to real directory with trailing `/` + file must resolve");
+            assert_eq!(
+                ok.path(),
+                fs::canonicalize(&sub_dir).unwrap().join("out.json")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r37_p2_2_atomic_leaf_receipt_write_replaces_without_truncating_hardlink_and_cleans_temp() {
+        let tmp = std::env::temp_dir().join(format!(
+            "noble-pcc-r37-p2-2-atomic-receipt-{}-{}",
+            std::process::id(),
+            LEAF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let sample_receipt = VerifyLeafPccReceipt {
+            schema: PCC_LEAF_RECEIPT_SCHEMA.to_string(),
+            status: "ok".to_string(),
+            verified: true,
+            trust_model: "test".to_string(),
+            leaf_name: "fnv1a_hash_u8".to_string(),
+            fn_name: "fnv1a_hash_u8".to_string(),
+            elf_path: "/tmp/test.elf".to_string(),
+            elf_blake3: "0".repeat(64),
+            extraction_mode: Some("dynamic_symbol".to_string()),
+            vaddr_start: 0x1000,
+            vaddr_end: 0x102f,
+            text_size_bytes: 47,
+            text_bytes_hex: "c3".to_string(),
+            text_blake3: "1".repeat(64),
+            ssa_blake3: "2".repeat(64),
+            stmt_blake3: "3".repeat(64),
+            semantics_blake3: "4".repeat(64),
+            lean_binary_sha256: "5".repeat(64),
+            lean_ms: 1,
+            axioms: vec!["propext".to_string()],
+            static_stack_bound_bytes: 0,
+            base_olean_pins: BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: None,
+            leaf_manifest_blake3: None,
+        };
+
+        // 1. Atomic temp+fsync+rename replaces destination directory entry WITHOUT modifying a
+        //    pre-existing hard-linked peer inode (proving zero truncating `fs::write`).
+        let peer_file = tmp.join("peer-preserved.json");
+        let receipt_out = tmp.join("receipt.json");
+        let original_bytes = b"ORIGINAL-INODE-MUST-STAY-INTACT";
+        fs::write(&peer_file, original_bytes).unwrap();
+        #[cfg(unix)]
+        fs::hard_link(&peer_file, &receipt_out).unwrap();
+
+        let resolved_out = resolve_output_path_strict(&receipt_out).unwrap();
+        write_leaf_receipt_to_resolved_path(&resolved_out, None, &sample_receipt)
+            .expect("atomic receipt write must succeed");
+        let written: VerifyLeafPccReceipt =
+            serde_json::from_str(&fs::read_to_string(&receipt_out).unwrap()).unwrap();
+        assert_eq!(written, sample_receipt);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read(&peer_file).unwrap(),
+            original_bytes,
+            "atomic rename MUST NOT truncate or overwrite pre-existing hard-linked inode"
+        );
+
+        // 2. Re-verification before rename fails closed on manifest alias AND leaves zero stray `.tmp.*` files!
+        let manifest_path = tmp.join("manifest.json");
+        let manifest_bytes = b"{\"schema\":\"noble-pcc-leaf-manifest/v1\",\"entries\":[]}";
+        fs::write(&manifest_path, manifest_bytes).unwrap();
+        let resolved_manifest = resolve_output_path_strict(&manifest_path).unwrap();
+        let err_alias =
+            write_leaf_receipt_to_resolved_path(&resolved_manifest, Some(&resolved_manifest), &sample_receipt)
+                .expect_err("writing receipt to aliased manifest path MUST fail closed");
+        assert_eq!(err_alias.code, "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS");
+        assert_eq!(fs::read(&manifest_path).unwrap(), manifest_bytes);
+
+        let stray_tmps: Vec<_> = fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            stray_tmps.is_empty(),
+            "failed atomic receipt write MUST clean up temp file, found: {stray_tmps:?}"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

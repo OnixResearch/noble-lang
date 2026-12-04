@@ -2668,7 +2668,8 @@ fn resolve_and_check_call_impl(
         })));
     }
 
-    // Precondition 4: Non-wrapping addresses (`rdi + rdx_len`, `rsi + out_bytes`, `rsp - stack_bytes`)
+    // Precondition 4: Non-wrapping addresses (`rdi + rdx_len`, `rsi + out_bytes`,
+    // `rsp - stack_bytes`, and saved return-address slot `rsp + 8`) (`R37-P1-1`)
     let in_end = args.rdi.checked_add(args.rdx_len).ok_or_else(|| {
         RefinementError::new(
             "E_CALL_PRECOND_WRAP",
@@ -2711,6 +2712,20 @@ fn resolve_and_check_call_impl(
             "stack_bytes_str": args.stack_bytes.to_string(),
         }))
     })?;
+    let stack_hi = args.rsp.checked_add(8).ok_or_else(|| {
+        RefinementError::new(
+            "E_CALL_PRECOND_WRAP",
+            format!(
+                "saved return-address slot [0x{:x}, 0x{:x} + 8) wraps 64-bit address space",
+                args.rsp, args.rsp
+            ),
+        )
+        .with_details(json!({
+            "buffer": "stack_ret_addr",
+            "rsp_str": args.rsp.to_string(),
+            "ret_slot_bytes": 8,
+        }))
+    })?;
 
     // Precondition 5a: Disjointness between input `[rdi, rdi+rdx_len)` and output `[rsi, rsi+out_bytes)`
     if half_open_ranges_overlap(args.rdi, in_end, args.rsi, out_end) {
@@ -2729,32 +2744,33 @@ fn resolve_and_check_call_impl(
         })));
     }
 
-    // Precondition 5b: Disjointness between stack arena `[rsp-stack_bytes, rsp)` and BOTH buffers
-    if half_open_ranges_overlap(stack_lo, args.rsp, args.rdi, in_end) {
+    // Precondition 5b: Disjointness between stack arena + 8-byte saved return-address slot
+    // `[rsp - stack_bytes, rsp + 8)` and BOTH buffers (`R37-P1-1`)
+    if half_open_ranges_overlap(stack_lo, stack_hi, args.rdi, in_end) {
         return Err(RefinementError::new(
             "E_CALL_PRECOND_STACK_OVERLAP",
             format!(
-                "stack arena [0x{:x}, 0x{:x}) overlaps input buffer [0x{:x}, 0x{:x})",
-                stack_lo, args.rsp, args.rdi, in_end
+                "stack arena + saved return-address slot [0x{:x}, 0x{:x}) overlaps input buffer [0x{:x}, 0x{:x})",
+                stack_lo, stack_hi, args.rdi, in_end
             ),
         )
         .with_details(json!({
             "stack_lo_str": stack_lo.to_string(),
-            "stack_hi_str": args.rsp.to_string(),
+            "stack_hi_str": stack_hi.to_string(),
             "conflicting_buffer": "input_rdi",
         })));
     }
-    if half_open_ranges_overlap(stack_lo, args.rsp, args.rsi, out_end) {
+    if half_open_ranges_overlap(stack_lo, stack_hi, args.rsi, out_end) {
         return Err(RefinementError::new(
             "E_CALL_PRECOND_STACK_OVERLAP",
             format!(
-                "stack arena [0x{:x}, 0x{:x}) overlaps output buffer [0x{:x}, 0x{:x})",
-                stack_lo, args.rsp, args.rsi, out_end
+                "stack arena + saved return-address slot [0x{:x}, 0x{:x}) overlaps output buffer [0x{:x}, 0x{:x})",
+                stack_lo, stack_hi, args.rsi, out_end
             ),
         )
         .with_details(json!({
             "stack_lo_str": stack_lo.to_string(),
-            "stack_hi_str": args.rsp.to_string(),
+            "stack_hi_str": stack_hi.to_string(),
             "conflicting_buffer": "output_rsi",
         })));
     }
@@ -2785,6 +2801,7 @@ fn resolve_and_check_call_impl(
             "out_bytes_footprint": true,
             "non_wrapping_addresses": true,
             "pairwise_disjoint_buffers_and_stack": true,
+            "saved_return_address_slot_disjoint": true,
         },
         "call_contract": {
             "rdi_str": args.rdi.to_string(),
@@ -2796,6 +2813,7 @@ fn resolve_and_check_call_impl(
             "required_out_bytes_str": required_out_bytes.to_string(),
             "rsp_str": args.rsp.to_string(),
             "stack_lo_str": stack_lo.to_string(),
+            "stack_hi_str": stack_hi.to_string(),
             "stack_bytes_str": args.stack_bytes.to_string(),
         },
         "record": rec,
@@ -4664,5 +4682,94 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
         assert!(out_3b.len() <= 512);
         assert_eq!(out_3b.len(), 510);
         assert_eq!(out_3b, "日".repeat(170));
+    }
+
+    #[test]
+    fn r37_p1_1_call_admission_protects_saved_return_address_slot() {
+        let tmp = TempDirGuard::new("noble_r37_p1_1_ret_slot").unwrap();
+        let h_ref = "a".repeat(64);
+        let h_fast = "b".repeat(64);
+        let mut rec = sample_scoped_record(&h_ref, &h_fast, ProofScope::default_unbounded());
+        rec.required_out_bytes = Some(16);
+        rec.record_blake3 = compute_record_blake3(&rec);
+        let store_path = write_sample_store(&tmp.path, vec![rec]);
+        let policy = sample_policy_for_store(&store_path);
+
+        let make_call = |rdi: u64, rsi: u64, rdx_len: u64, out_bytes: u64, rsp: u64, stack_bytes: u64| {
+            ResolveAndCheckCallArgs {
+                store_path: store_path.clone(),
+                target_hash: h_ref.clone(),
+                pin: Some(h_fast.clone()),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                rdi,
+                rsi,
+                rdx_len,
+                out_bytes,
+                required_out_bytes: None,
+                rsp,
+                stack_bytes,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            }
+        };
+
+        let rsp = 0x8000_0000u64;
+
+        // (a1) Output buffer overlapping `[rsp, rsp + 8)` (exact start at `rsp` AND last byte `rsp + 7`)
+        //      MUST fail closed with `E_CALL_PRECOND_STACK_OVERLAP`, even when `stack_bytes == 0`.
+        for (rsi, stack_bytes) in [(rsp, 4096), (rsp + 7, 4096), (rsp, 0), (rsp + 4, 0)] {
+            let err = resolve_and_check_call_with_policy(
+                &make_call(0x1000_0000, rsi, 64, 16, rsp, stack_bytes),
+                &policy,
+            )
+            .expect_err("output buffer overlapping saved return-address slot [rsp, rsp+8) MUST fail closed");
+            assert_eq!(err.code, "E_CALL_PRECOND_STACK_OVERLAP");
+        }
+
+        // (a2) Input buffer overlapping `[rsp, rsp + 8)` MUST also fail closed with `E_CALL_PRECOND_STACK_OVERLAP`.
+        for (rdi, stack_bytes) in [(rsp, 4096), (rsp + 7, 4096), (rsp, 0)] {
+            let err = resolve_and_check_call_with_policy(
+                &make_call(rdi, 0x2000_0000, 64, 16, rsp, stack_bytes),
+                &policy,
+            )
+            .expect_err("input buffer overlapping saved return-address slot [rsp, rsp+8) MUST fail closed");
+            assert_eq!(err.code, "E_CALL_PRECOND_STACK_OVERLAP");
+        }
+
+        // (b) `rsp > u64::MAX - 8` wraps `rsp + 8` (saved return-address slot + post-ret RSP) ->
+        //     MUST fail closed with `E_CALL_PRECOND_WRAP`.
+        for bad_rsp in [u64::MAX - 7, u64::MAX - 6, u64::MAX - 1, u64::MAX] {
+            let err = resolve_and_check_call_with_policy(
+                &make_call(0x1000_0000, 0x2000_0000, 64, 16, bad_rsp, 4096),
+                &policy,
+            )
+            .expect_err("rsp > u64::MAX - 8 MUST fail closed with E_CALL_PRECOND_WRAP");
+            assert_eq!(err.code, "E_CALL_PRECOND_WRAP");
+        }
+
+        // (c) Disjoint buffers starting exactly at `rsp + 8` pass cleanly, as does exact boundary `rsp = u64::MAX - 8`.
+        let ok_adj = resolve_and_check_call_with_policy(
+            &make_call(rsp + 8 + 16, rsp + 8, 64, 16, rsp, 4096),
+            &policy,
+        )
+        .expect("disjoint buffers starting at rsp + 8 must pass cleanly");
+        assert_eq!(ok_adj["call_admitted"], true);
+        assert_eq!(
+            ok_adj["preconditions_verified"]["saved_return_address_slot_disjoint"],
+            true
+        );
+        assert_eq!(
+            ok_adj["call_contract"]["stack_hi_str"],
+            (rsp + 8).to_string()
+        );
+
+        let ok_max_rsp = resolve_and_check_call_with_policy(
+            &make_call(0x1000_0000, 0x2000_0000, 64, 16, u64::MAX - 8, 4096),
+            &policy,
+        )
+        .expect("exact non-wrapping boundary rsp = u64::MAX - 8 with disjoint buffers must pass");
+        assert_eq!(ok_max_rsp["call_admitted"], true);
+        assert_eq!(ok_max_rsp["call_contract"]["stack_hi_str"], u64::MAX.to_string());
     }
 }

@@ -5315,6 +5315,7 @@ pub fn parse_pcc_note_payload(note_bytes: &[u8]) -> Result<NoblePccProofNote, Pc
 
     let mut pos = 0usize;
     let expected_owner = b"NOBLE\0";
+    let mut found_note: Option<NoblePccProofNote> = None;
 
     while pos < note_bytes.len() {
         let namesz = read_u32_le(note_bytes, pos).ok_or_else(|| {
@@ -5375,8 +5376,22 @@ pub fn parse_pcc_note_payload(note_bytes: &[u8]) -> Result<NoblePccProofNote, Pc
                 "non-advancing Elf64_Nhdr in .note.noble.proof",
             ));
         }
+        if next_pos > note_bytes.len() {
+            return Err(PccElfError::new(
+                "E_PCC_INVALID_NOTE",
+                "truncated Elf64_Nhdr alignment padding in .note.noble.proof",
+            ));
+        }
 
         if n_type == PCC_NOTE_TYPE_PROOF && name_bytes == expected_owner {
+            if found_note.is_some() {
+                return Err(PccElfError::new(
+                    "E_PCC_DUPLICATE_PROOF_NOTE",
+                    format!(
+                        "duplicate ELF note with owner \"{PCC_NOTE_OWNER}\\0\" and type 0x{PCC_NOTE_TYPE_PROOF:08x} found in {PCC_NOTE_SECTION}"
+                    ),
+                ));
+            }
             let mut end = desc_bytes.len();
             while end > 0 && desc_bytes[end - 1] == 0 {
                 end -= 1;
@@ -5447,18 +5462,20 @@ pub fn parse_pcc_note_payload(note_bytes: &[u8]) -> Result<NoblePccProofNote, Pc
                     format!("invalid NoblePccProofNote v2 JSON in .note.noble.proof: {e}"),
                 )
             })?;
-            return Ok(note);
+            found_note = Some(note);
         }
 
         pos = next_pos;
     }
 
-    Err(PccElfError::new(
-        "E_PCC_INVALID_NOTE",
-        format!(
-            "no valid ELF note with owner \"{PCC_NOTE_OWNER}\\0\" and type 0x{PCC_NOTE_TYPE_PROOF:08x} found in {PCC_NOTE_SECTION}"
-        ),
-    ))
+    found_note.ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_MISSING_PROOF_NOTE",
+            format!(
+                "no valid ELF note with owner \"{PCC_NOTE_OWNER}\\0\" and type 0x{PCC_NOTE_TYPE_PROOF:08x} found in {PCC_NOTE_SECTION}"
+            ),
+        )
+    })
 }
 
 /// Reads `.note.noble.proof` from raw ELF64 bytes with strict size and uniqueness enforcement.
@@ -10179,6 +10196,54 @@ mod tests {
         let err_malformed = parse_pcc_note_payload(&encode_raw_note_json(r#"{"schema":"#))
             .expect_err("malformed JSON in .note.noble.proof MUST fail closed");
         assert_eq!(err_malformed.code, "E_PCC_INVALID_NOTE");
+    }
+
+    #[test]
+    fn r37_p2_3_scans_entire_proof_note_section_and_requires_exact_uniqueness() {
+        let valid_json = r#"{"schema":"noble-pcc-btv/v2","fn_name":"sum_ab","text_bytes_hex":"488d0437c3","text_blake3":"aa","ssa_source":"fn sum_ab(%a: i64) -> i64 { ret %a }","ssa_blake3":"bb","lean_version":"Lean 4.35.0","verified_axioms":[],"btv_proved":true}"#;
+        let valid_note = encode_raw_note_json(valid_json);
+
+        // 0. Sanity: single valid note succeeds cleanly.
+        let ok = parse_pcc_note_payload(&valid_note).expect("single valid note must parse");
+        assert_eq!(ok.fn_name, "sum_ab");
+
+        // 1. Two `"NOBLE\0"` proof notes in the same `.note.noble.proof` section -> E_PCC_DUPLICATE_PROOF_NOTE.
+        let mut dup_notes = valid_note.clone();
+        dup_notes.extend_from_slice(&valid_note);
+        let err_dup = parse_pcc_note_payload(&dup_notes)
+            .expect_err("duplicate NOBLE proof notes in one section MUST fail closed");
+        assert_eq!(err_dup.code, "E_PCC_DUPLICATE_PROOF_NOTE");
+
+        // 2. Valid note followed by malformed/truncated trailing bytes -> E_PCC_INVALID_NOTE.
+        for trailing in [vec![0xde, 0xad, 0xbe], vec![0x06, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]] {
+            let mut with_garbage = valid_note.clone();
+            with_garbage.extend_from_slice(&trailing);
+            let err_trail = parse_pcc_note_payload(&with_garbage)
+                .expect_err("malformed/truncated trailing bytes after valid note MUST fail closed");
+            assert_eq!(err_trail.code, "E_PCC_INVALID_NOTE");
+        }
+
+        // 3. Zero matching proof notes (empty section or only non-NOBLE note) -> E_PCC_MISSING_PROOF_NOTE.
+        let err_empty = parse_pcc_note_payload(&[])
+            .expect_err("empty .note.noble.proof section MUST fail closed");
+        assert_eq!(err_empty.code, "E_PCC_MISSING_PROOF_NOTE");
+
+        let mut other_note = Vec::new();
+        other_note.extend_from_slice(&4u32.to_le_bytes()); // namesz = 4 ("GNU\0")
+        other_note.extend_from_slice(&4u32.to_le_bytes()); // descsz = 4
+        other_note.extend_from_slice(&3u32.to_le_bytes()); // NT_GNU_BUILD_ID
+        other_note.extend_from_slice(b"GNU\0");
+        other_note.extend_from_slice(&[1, 2, 3, 4]);
+        let err_missing = parse_pcc_note_payload(&other_note)
+            .expect_err("section without NOBLE proof note MUST fail closed");
+        assert_eq!(err_missing.code, "E_PCC_MISSING_PROOF_NOTE");
+
+        // 4. Positive control: one valid `"NOBLE\0"` proof note + one well-formed non-NOBLE note passes!
+        let mut mixed = valid_note;
+        mixed.extend_from_slice(&other_note);
+        let ok_mixed = parse_pcc_note_payload(&mixed)
+            .expect("single valid NOBLE proof note plus well-formed non-NOBLE note must pass");
+        assert_eq!(ok_mixed.fn_name, "sum_ab");
     }
 
     #[test]
