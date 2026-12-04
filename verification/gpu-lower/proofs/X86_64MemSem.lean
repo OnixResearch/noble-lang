@@ -271,6 +271,17 @@ structure MemState where
     readable := init.readable,
     writable := writable }
 
+/-- Initialize `MemState` from universally quantified `MemAbiInitState` AND arbitrary
+initial local stack scratch memory `stackMem0 : Mem` (never hardcoded `emptyMem`),
+preventing proofs that rely on uninitialized local stack slots being zero-filled. -/
+@[simp] def initMemStateFromAbiWithStack (writable : List MemRange) (stackMem0 : Mem)
+    (init : MemAbiInitState) : MemState :=
+  { initMemStateFromAbi writable init with stackMem := stackMem0 }
+
+/-- Current active local stack usage in bytes (`push` qwords plus `sub $N, %rsp` local scratch). -/
+@[simp] def curStackBytes (st : MemState) : Nat :=
+  st.stack.length * 8 + st.stackAlloc
+
 /-- Convenience concrete `MemAbiInitState` (zeroed non-argument GPRs, poison initial flags). -/
 @[simp] def defaultMemAbiInit (rdi rsi rdx rcx : BitVec 64)
     (mem0 : Mem := emptyMem) (readable : List MemRange := []) : MemAbiInitState :=
@@ -1436,7 +1447,10 @@ def decodeOne (pc totalLen : Nat) (bs : List UInt8) :
     match op with
     | 0x0F => decodeOp0F pc totalLen pfxLen has66 hasRex rexW rexR rexX rexB afterOp
     | 0xC3 => if has66 then none else mk .ret 0 afterOp
-    | 0x90 => mk .nop 0 afterOp
+    | 0x90 =>
+        -- Intel SDM Vol. 2B (`XCHG`/`NOP`): in 64-bit mode, `0x90` with `REX.B = 1`
+        -- (`0x41 0x90`, `0x49 0x90`, ...) encodes `xchg r8d/r8/r8w, eax/rax/ax`, NOT `nop`.
+        if rexB then none else mk .nop 0 afterOp
     | 0xEB =>
         if has66 then none else
         match afterOp with
@@ -1824,6 +1838,100 @@ terminates cleanly at `ret` with:
   let spec := evalMemProgram prog
     [init.rdi, init.rsi, init.rdx, init.rcx, init.r8_0, init.r9_0] init.mem0
   ∃ post, execX86MemAbi bytes writable fuel init = some post ∧
+    post.rax = spec.retVal ∧
+    (∀ addr : BitVec 64, post.mem addr = spec.mem addr) ∧
+    memFramePreserved init.mem0 post.mem writable ∧
+    post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+    post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+    post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+    post.rsp = init.rsp0 + 8#64 ∧
+    post.retPc = init.retAddr
+
+/-- Execute a decoded memory+loop x86_64 program while dynamically tracking peak stack usage
+in bytes (`Nat.max` over `st.stack.length * 8 + st.stackAlloc` at every executed instruction,
+covering both `push` qwords and `sub $N, %rsp` local scratch frames).
+Returns `some (post, peakStackBytes)` ONLY if `ret` (`0xC3`) is reached with `st.fault == false`,
+`st.rspDirty == false`, `st.stack == []`, `st.stackAlloc == 0`, and zero poison flag reads. -/
+@[simp] def execMemLoopWithPeakAux (fuel : Nat) (prog : List DecodedMemInstr) (pc : Nat)
+    (retAddr : BitVec 64) (st : MemState) (curPeak : Nat) : Option (MemAbiPostState × Nat) :=
+  match fuel with
+  | 0 => none
+  | f + 1 =>
+      match findInstr prog pc with
+      | none => none
+      | some di =>
+          match di.instr with
+          | .ret =>
+              match st.rspDirty, st.stack, st.stackAlloc with
+              | false, [], 0 =>
+                  let post : MemAbiPostState := {
+                    rax   := st.rax
+                    rbx   := st.rbx
+                    rbp   := st.rbp
+                    r12   := st.r12
+                    r13   := st.r13
+                    r14   := st.r14
+                    r15   := st.r15
+                    rsp   := st.rsp + 8#64
+                    retPc := retAddr
+                    flags := st.flags
+                    mem   := st.mem
+                  }
+                  cond st.fault none (some (post, curPeak))
+              | _, _, _ => none
+          | .jmp target => execMemLoopWithPeakAux f prog target retAddr st curPeak
+          | .jcc cc target =>
+              match evalCond cc st.flags with
+              | none => none
+              | some b =>
+                  cond b
+                    (execMemLoopWithPeakAux f prog target retAddr st curPeak)
+                    (execMemLoopWithPeakAux f prog di.nextPc retAddr st curPeak)
+          | other =>
+              match execMemInstr st other with
+              | none => none
+              | some st' =>
+                  execMemLoopWithPeakAux f prog di.nextPc retAddr st'
+                    (Nat.max curPeak (curStackBytes st'))
+
+/-- Entrypoint wrapper matching the 5-argument `execMemLoop` signature, returning
+`some (post, peakStackBytes)` on clean `ret`. -/
+@[simp] def execMemLoopWithPeak (fuel : Nat) (prog : List DecodedMemInstr) (pc : Nat)
+    (retAddr : BitVec 64) (st : MemState) : Option (MemAbiPostState × Nat) :=
+  execMemLoopWithPeakAux fuel prog pc retAddr st (curStackBytes st)
+
+@[simp] def execDecodedMemAbiWithStack : Option (List DecodedMemInstr) → List MemRange → Nat →
+    Mem → MemAbiInitState → Option (MemAbiPostState × Nat)
+  | none, _, _, _, _ => none
+  | some prog, writable, fuel, stackMem0, init =>
+      execMemLoopWithPeak fuel prog 0 init.retAddr
+        (initMemStateFromAbiWithStack writable stackMem0 init)
+
+/-- Stack-aware top-level System V AMD64 execution semantics for raw `.text` bytes over
+universally quantified arbitrary initial local stack memory `stackMem0 : Mem`, returning
+`some (post, peakStackBytes)` on clean `ret`. -/
+@[simp] def execX86MemAbiWithStack (bytes : List UInt8) (writable : List MemRange) (fuel : Nat)
+    (stackMem0 : Mem) (init : MemAbiInitState) : Option (MemAbiPostState × Nat) :=
+  execDecodedMemAbiWithStack (decodeProgram bytes) writable fuel stackMem0 init
+
+/-- Stack-aware System V AMD64 Memory + Loop + Frame-Condition + Peak-Stack Refinement:
+asserts that executing `bytes` from universally quantified `init` AND arbitrary initial local
+stack scratch memory `stackMem0 : Mem` within `fuel` steps terminates cleanly at `ret` with:
+1. dynamic `peakStack ≤ stackBound` (covering every `push` and `sub $N, %rsp`),
+2. `RAX` matching `NobleMemSem.evalMemProgram prog [rdi, rsi, rdx, rcx, r8_0, r9_0] init.mem0`,
+3. exact byte-for-byte memory equivalence `∀ addr, post.mem addr = spec.mem addr`,
+4. explicit caller-memory frame preservation `memFramePreserved init.mem0 post.mem writable`,
+5. all 6 callee-saved GPRs (`RBX, RBP, R12..R15`) preserved bit-for-bit,
+6. balanced caller stack (`RSP' = rsp0 + 8`) and unmodified return address (`retPc = retAddr`),
+7. zero out-of-bounds/out-of-frame memory accesses and zero poison flag reads. -/
+@[simp] def memAbiRefinesStackAware (bytes : List UInt8) (prog : MemProgram)
+    (writable : List (BitVec 64 × BitVec 64)) (stackBound : Nat) (fuel : Nat)
+    (stackMem0 : Mem) (init : MemAbiInitState) : Prop :=
+  let spec := evalMemProgram prog
+    [init.rdi, init.rsi, init.rdx, init.rcx, init.r8_0, init.r9_0] init.mem0
+  ∃ post peakStack,
+    execX86MemAbiWithStack bytes writable fuel stackMem0 init = some (post, peakStack) ∧
+    peakStack ≤ stackBound ∧
     post.rax = spec.retVal ∧
     (∀ addr : BitVec 64, post.mem addr = spec.mem addr) ∧
     memFramePreserved init.mem0 post.mem writable ∧
@@ -2317,6 +2425,58 @@ theorem execX86MemAbi_frame_preserved {bytes : List UInt8} {writable : List MemR
       exact execMemLoop_frame_preserved fuel prog 0 init.retAddr
         (initMemStateFromAbi writable init) post h
 
+/-- Functional projection equivalence: `execMemLoopWithPeakAux` produces the exact same
+`MemAbiPostState` (or `none`) as `execMemLoop` for every fuel, program, state, and peak accumulator. -/
+theorem execMemLoopWithPeakAux_fst_eq_execMemLoop (fuel : Nat) (prog : List DecodedMemInstr)
+    (pc : Nat) (retAddr : BitVec 64) (st : MemState) (curPeak : Nat) :
+    (execMemLoopWithPeakAux fuel prog pc retAddr st curPeak).map Prod.fst =
+    execMemLoop fuel prog pc retAddr st := by
+  induction fuel generalizing pc st curPeak with
+  | zero => rfl
+  | succ f ih =>
+      unfold execMemLoopWithPeakAux execMemLoop
+      cases findInstr prog pc with
+      | none => rfl
+      | some di =>
+          dsimp only
+          split
+          · cases st.rspDirty <;> cases st.stack <;> cases st.stackAlloc <;> try rfl
+            cases st.fault <;> rfl
+          · exact ih _ st curPeak
+          · cases evalCond _ st.flags with
+            | none => rfl
+            | some b =>
+                cases b
+                · exact ih di.nextPc st curPeak
+                · exact ih _ st curPeak
+          · cases execMemInstr st _ with
+            | none => rfl
+            | some st' => exact ih di.nextPc st' (Nat.max curPeak (curStackBytes st'))
+
+/-- Universal caller-memory frame preservation for stack-aware `execMemLoopWithPeakAux`. -/
+theorem execMemLoopWithPeakAux_frame_preserved (fuel : Nat) (prog : List DecodedMemInstr)
+    (pc : Nat) (retAddr : BitVec 64) (st : MemState) (curPeak : Nat)
+    (post : MemAbiPostState) (peakStack : Nat)
+    (h : execMemLoopWithPeakAux fuel prog pc retAddr st curPeak = some (post, peakStack)) :
+    memFramePreserved st.mem post.mem st.writable := by
+  have h1 := execMemLoopWithPeakAux_fst_eq_execMemLoop fuel prog pc retAddr st curPeak
+  rw [h] at h1
+  exact execMemLoop_frame_preserved fuel prog pc retAddr st post h1.symm
+
+/-- Top-level universal frame-preservation theorem for `execX86MemAbiWithStack`. -/
+theorem execX86MemAbiWithStack_frame_preserved {bytes : List UInt8} {writable : List MemRange}
+    {fuel : Nat} {stackMem0 : Mem} {init : MemAbiInitState}
+    {post : MemAbiPostState} {peakStack : Nat}
+    (h : execX86MemAbiWithStack bytes writable fuel stackMem0 init = some (post, peakStack)) :
+    memFramePreserved init.mem0 post.mem writable := by
+  simp only [execX86MemAbiWithStack] at h
+  cases hdec : decodeProgram bytes with
+  | none => rw [hdec] at h; simp at h
+  | some prog =>
+      rw [hdec] at h
+      exact execMemLoopWithPeakAux_frame_preserved fuel prog 0 init.retAddr
+        (initMemStateFromAbiWithStack writable stackMem0 init) 0 post peakStack h
+
 /-! ## Branch & Fault Normalization Lemmas (Zero Extra Axioms) -/
 
 @[simp] theorem cond_some_some {α : Type} (c : Bool) (x y : α) :
@@ -2371,6 +2531,18 @@ theorem cond_none_some_eq_some {α : Type} {f : Bool} {x : α} (hf : f = false) 
 @[simp] theorem cond_memAbiPost_mem (c : Bool) (x y : MemAbiPostState) (addr : BitVec 64) :
     (cond c x y).mem addr = cond c (x.mem addr) (y.mem addr) := by cases c <;> rfl
 
+@[simp] theorem cond_prod_mk {α β : Type} (c : Bool) (a1 a2 : α) (b1 b2 : β) :
+    cond c (a1, b1) (a2, b2) = (cond c a1 a2, cond c b1 b2) := by cases c <;> rfl
+
+@[simp] theorem cond_prod_fst {α β : Type} (c : Bool) (x y : α × β) :
+    (cond c x y).1 = cond c x.1 y.1 := by cases c <;> rfl
+
+@[simp] theorem cond_prod_snd {α β : Type} (c : Bool) (x y : α × β) :
+    (cond c x y).2 = cond c x.2 y.2 := by cases c <;> rfl
+
+theorem cond_le_of_le (c : Bool) {a b bound : Nat} (ha : a ≤ bound) (hb : b ≤ bound) :
+    cond c a b ≤ bound := by cases c <;> assumption
+
 /-- Helper to combine `execX86MemAbi = some post` with the automatic frame-preservation proof. -/
 theorem memAbiRefines_intro {bytes : List UInt8} {prog : MemProgram}
     {writable : List MemRange} {fuel : Nat} {init : MemAbiInitState}
@@ -2388,6 +2560,28 @@ theorem memAbiRefines_intro {bytes : List UInt8} {prog : MemProgram}
     (hret : post.retPc = init.retAddr) :
     memAbiRefines bytes prog writable fuel init :=
   ⟨post, hexec, hrax, hmem, execX86MemAbi_frame_preserved hexec,
+   hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
+
+/-- Helper to combine `execX86MemAbiWithStack = some (post, peakStack)` with `peakStack ≤ stackBound`
+and the automatic universal frame-preservation proof (`execX86MemAbiWithStack_frame_preserved`). -/
+theorem memAbiRefinesStackAware_intro {bytes : List UInt8} {prog : MemProgram}
+    {writable : List MemRange} {stackBound fuel : Nat} {stackMem0 : Mem}
+    {init : MemAbiInitState} {post : MemAbiPostState} {peakStack : Nat}
+    (hexec : execX86MemAbiWithStack bytes writable fuel stackMem0 init = some (post, peakStack))
+    (hpeak : peakStack ≤ stackBound)
+    (hrax : post.rax = (evalMemProgram prog [init.rdi, init.rsi, init.rdx, init.rcx, init.r8_0, init.r9_0] init.mem0).retVal)
+    (hmem : ∀ addr : BitVec 64, post.mem addr = (evalMemProgram prog [init.rdi, init.rsi, init.rdx, init.rcx, init.r8_0, init.r9_0] init.mem0).mem addr)
+    (hrbx : post.rbx = init.rbx0)
+    (hrbp : post.rbp = init.rbp0)
+    (hr12 : post.r12 = init.r12_0)
+    (hr13 : post.r13 = init.r13_0)
+    (hr14 : post.r14 = init.r14_0)
+    (hr15 : post.r15 = init.r15_0)
+    (hrsp : post.rsp = init.rsp0 + 8#64)
+    (hret : post.retPc = init.retAddr) :
+    memAbiRefinesStackAware bytes prog writable stackBound fuel stackMem0 init :=
+  ⟨post, peakStack, hexec, hpeak, hrax, hmem,
+   execX86MemAbiWithStack_frame_preserved hexec,
    hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
 
 /-- Canonical address normalization helper for `bv_decide` UF matching on `mem0`. -/
@@ -2575,6 +2769,8 @@ private def isAllowedMemBtvStep (c : ConstantInfo) : Bool :=
           n == ``Complement.complement || n == ``Neg.neg ||
           n == ``BEq.beq || n == ``bne || n == ``cond ||
           n == ``X86_64MemSem.execMemLoop ||
+          n == ``X86_64MemSem.execMemLoopWithPeakAux ||
+          n == ``X86_64MemSem.execMemLoopWithPeak ||
           n == ``NobleMemSem.evalMemStmts ||
           n == ``NobleMemSem.evalMemForLoopAux ||
           n == ``NobleMemSem.condVals ||
@@ -3082,6 +3278,250 @@ private def proveExecMemAbi (bytesE writableE fuelE initE : Expr) : MetaM (Expr 
       let res := mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
       return (res, mkApp2 (mkConst ``Eq.refl [1]) optPost res)
 
+theorem execX86MemAbiWithStack_eq_loop (bytes : List UInt8) (prog : List DecodedMemInstr)
+    (writable : List MemRange) (fuel : Nat) (stackMem0 : Mem) (init : MemAbiInitState)
+    (st0 : MemState)
+    (hdec : decodeProgram bytes = some prog)
+    (hst0 : initMemStateFromAbiWithStack writable stackMem0 init = st0) :
+    execX86MemAbiWithStack bytes writable fuel stackMem0 init =
+      execMemLoopWithPeakAux fuel prog 0 init.retAddr st0 0 := by
+  unfold execX86MemAbiWithStack
+  rw [hdec]
+  simp only [execDecodedMemAbiWithStack, execMemLoopWithPeak, hst0]
+  have hcur : curStackBytes st0 = 0 := by
+    rw [← hst0]
+    rfl
+  rw [hcur]
+
+theorem execMemLoopWithPeakAux_step_eq (f : Nat) (prog : List DecodedMemInstr) (pc nextPc : Nat)
+    (retAddr : BitVec 64) (st st' : MemState) (ins : X86MemInstr) (curPeak nextPeak : Nat)
+    (hfind : findInstr prog pc = some ⟨pc, nextPc, ins⟩)
+    (hnb : ins.isBranchOrRet = false)
+    (hstep : execMemInstr st ins = some st')
+    (hpeak : Nat.max curPeak (curStackBytes st') = nextPeak) :
+    execMemLoopWithPeakAux (f + 1) prog pc retAddr st curPeak =
+      execMemLoopWithPeakAux f prog nextPc retAddr st' nextPeak := by
+  conv => lhs; unfold execMemLoopWithPeakAux
+  rw [hfind]
+  cases ins <;> simp only [X86MemInstr.isBranchOrRet, Bool.true_eq_false] at hnb <;>
+    simp only [hstep, hpeak]
+
+theorem execMemLoopWithPeakAux_jmp_eq (f : Nat) (prog : List DecodedMemInstr)
+    (pc nextPc target : Nat) (retAddr : BitVec 64) (st : MemState) (curPeak : Nat)
+    (hfind : findInstr prog pc = some ⟨pc, nextPc, .jmp target⟩) :
+    execMemLoopWithPeakAux (f + 1) prog pc retAddr st curPeak =
+      execMemLoopWithPeakAux f prog target retAddr st curPeak := by
+  conv => lhs; unfold execMemLoopWithPeakAux
+  rw [hfind]
+
+theorem execMemLoopWithPeakAux_jcc_true_eq (f : Nat) (prog : List DecodedMemInstr)
+    (pc nextPc target : Nat) (retAddr : BitVec 64) (st : MemState) (curPeak : Nat)
+    (cc : CondCode)
+    (hfind : findInstr prog pc = some ⟨pc, nextPc, .jcc cc target⟩)
+    (hcond : evalCond cc st.flags = some true) :
+    execMemLoopWithPeakAux (f + 1) prog pc retAddr st curPeak =
+      execMemLoopWithPeakAux f prog target retAddr st curPeak := by
+  conv => lhs; unfold execMemLoopWithPeakAux
+  rw [hfind]
+  dsimp only
+  rw [hcond]
+  rfl
+
+theorem execMemLoopWithPeakAux_jcc_false_eq (f : Nat) (prog : List DecodedMemInstr)
+    (pc nextPc target : Nat) (retAddr : BitVec 64) (st : MemState) (curPeak : Nat)
+    (cc : CondCode)
+    (hfind : findInstr prog pc = some ⟨pc, nextPc, .jcc cc target⟩)
+    (hcond : evalCond cc st.flags = some false) :
+    execMemLoopWithPeakAux (f + 1) prog pc retAddr st curPeak =
+      execMemLoopWithPeakAux f prog nextPc retAddr st curPeak := by
+  conv => lhs; unfold execMemLoopWithPeakAux
+  rw [hfind]
+  dsimp only
+  rw [hcond]
+  rfl
+
+theorem execMemLoopWithPeakAux_jcc_sym_eq (f : Nat) (prog : List DecodedMemInstr)
+    (pc nextPc target : Nat) (retAddr : BitVec 64) (st : MemState) (curPeak : Nat)
+    (cc : CondCode) (b : Bool) (tRes eRes : Option (MemAbiPostState × Nat))
+    (hfind : findInstr prog pc = some ⟨pc, nextPc, .jcc cc target⟩)
+    (hcond : evalCond cc st.flags = some b)
+    (ht : execMemLoopWithPeakAux f prog target retAddr st curPeak = tRes)
+    (he : execMemLoopWithPeakAux f prog nextPc retAddr st curPeak = eRes) :
+    execMemLoopWithPeakAux (f + 1) prog pc retAddr st curPeak = cond b tRes eRes := by
+  conv => lhs; unfold execMemLoopWithPeakAux
+  rw [hfind]
+  dsimp only
+  rw [hcond, ht, he]
+
+theorem execMemLoopWithPeakAux_ret_eq (f : Nat) (prog : List DecodedMemInstr)
+    (pc nextPc : Nat) (retAddr : BitVec 64) (st : MemState) (curPeak : Nat)
+    (res : Option (MemAbiPostState × Nat))
+    (hfind : findInstr prog pc = some ⟨pc, nextPc, .ret⟩)
+    (hres : (match st.rspDirty, st.stack, st.stackAlloc with
+      | false, [], 0 =>
+          cond st.fault none (some ({
+            rax := st.rax, rbx := st.rbx, rbp := st.rbp, r12 := st.r12,
+            r13 := st.r13, r14 := st.r14, r15 := st.r15,
+            rsp := st.rsp + 8#64, retPc := retAddr, flags := st.flags, mem := st.mem }, curPeak))
+      | _, _, _ => none) = res) :
+    execMemLoopWithPeakAux (f + 1) prog pc retAddr st curPeak = res := by
+  conv => lhs; unfold execMemLoopWithPeakAux
+  rw [hfind]
+  exact hres
+
+private partial def listLengthLit? (e : Expr) : Option Nat :=
+  if e.isAppOfArity ``List.nil 1 then some 0
+  else if e.isAppOfArity ``List.cons 3 then
+    (listLengthLit? e.getAppArgs[2]!).map (· + 1)
+  else none
+
+private def evalNextPeak? (curPeakE stE : Expr) : MetaM Expr := do
+  let curOpt ← match curPeakE.rawNatLit? with
+    | some n => pure (some n)
+    | none => getNatValue? curPeakE
+  if let some curN := curOpt then
+    if stE.isAppOfArity ``X86_64MemSem.MemState.mk 26 then
+      let sArgs := stE.getAppArgs
+      let allocOpt ← match sArgs[20]!.rawNatLit? with
+        | some n => pure (some n)
+        | none => getNatValue? sArgs[20]!
+      if let (some allocN, some stackLen) := (allocOpt, listLengthLit? sArgs[21]!) then
+        return mkNatLit (Nat.max curN (stackLen * 8 + allocN))
+  return mkApp2 (mkConst ``Nat.max) curPeakE (mkApp (mkConst ``X86_64MemSem.curStackBytes) stE)
+
+private partial def proveExecMemLoopWithPeak (cache : ReduceCache)
+    (fuelE progE progVal pcE retAddrE stE curPeakE : Expr) : MetaM (Expr × Expr) := do
+  let postNatTy := mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``X86_64MemSem.MemAbiPostState) (mkConst ``Nat)
+  let optPostNat := mkApp (mkConst ``Option [0]) postNatTy
+  let optDi := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.DecodedMemInstr)
+  let optSt := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.MemState)
+  let optBool := mkApp (mkConst ``Option [0]) (mkConst ``Bool)
+  let boolTy := mkConst ``Bool
+  let natTy := mkConst ``Nat
+  let lhs := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fuelE progE pcE retAddrE stE curPeakE
+  let fuelRed ← Meta.reduce fuelE (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+  if fuelRed.isConstOf ``Nat.zero || fuelRed == mkNatLit 0 then
+    let res := mkApp (mkConst ``Option.none [0]) postNatTy
+    return (res, mkApp2 (mkConst ``Eq.refl [1]) optPostNat res)
+  let fPrev ← Meta.reduce (mkApp2 (mkConst ``Nat.sub) fuelRed (mkNatLit 1))
+    (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+  let diOpt ← Meta.reduce (mkApp2 (mkConst ``X86_64MemSem.findInstr) progVal pcE)
+    (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+  if diOpt.isAppOfArity ``Option.none 1 then
+    let res := mkApp (mkConst ``Option.none [0]) postNatTy
+    return (res, mkApp2 (mkConst ``Eq.refl [1]) optPostNat res)
+  let some diE := (if diOpt.isAppOfArity ``Option.some 2 then some diOpt.getAppArgs[1]! else none)
+    | return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPostNat lhs)
+  let nextPcE ← Meta.reduce (mkProj ``X86_64MemSem.DecodedMemInstr 1 diE)
+    (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+  let insE ← Meta.reduce (mkProj ``X86_64MemSem.DecodedMemInstr 2 diE)
+    (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+  let diCtor := mkApp3 (mkConst ``X86_64MemSem.DecodedMemInstr.mk) pcE nextPcE insE
+  let hfind := mkApp2 (mkConst ``Eq.refl [1]) optDi
+    (mkApp2 (mkConst ``Option.some [0]) (mkConst ``X86_64MemSem.DecodedMemInstr) diCtor)
+  let insFn := insE.getAppFn.constName?
+  if insFn == some ``X86_64MemSem.X86MemInstr.ret then
+    let oneStep := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fuelRed progVal pcE retAddrE stE curPeakE
+    let unfolded ← withCanUnfoldPred (fun _ c => pure (c.name == ``X86_64MemSem.execMemLoopWithPeakAux || isAllowedMemBtvStep c)) do
+      whnf oneStep
+    let res ← reduceMemTreeAux cache unfolded
+    let hres := mkApp2 (mkConst ``Eq.refl [1]) optPostNat res
+    let pf := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_ret_eq)
+      #[fPrev, progE, pcE, nextPcE, retAddrE, stE, curPeakE, res, hfind, hres]
+    return (res, pf)
+  else if insFn == some ``X86_64MemSem.X86MemInstr.jmp then
+    let targetE := insE.getAppArgs[0]!
+    let mid := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fPrev progE targetE retAddrE stE curPeakE
+    let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_jmp_eq)
+      #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, curPeakE, hfind]
+    let (res, pfRec) ← proveExecMemLoopWithPeak cache fPrev progE progVal targetE retAddrE stE curPeakE
+    return (res, mkApp6 (mkConst ``Eq.trans [1]) optPostNat lhs mid res pf1 pfRec)
+  else if insFn == some ``X86_64MemSem.X86MemInstr.jcc then
+    let ccE := insE.getAppArgs[0]!
+    let targetE := insE.getAppArgs[1]!
+    let flagsE := mkProj ``X86_64MemSem.MemState 16 stE
+    let condOpt ← reduceMemTreeAux cache (mkApp2 (mkConst ``X86_64MemSem.evalCond) ccE flagsE)
+    if condOpt.isAppOfArity ``Option.none 1 then
+      let res := mkApp (mkConst ``Option.none [0]) postNatTy
+      return (res, mkApp2 (mkConst ``Eq.refl [1]) optPostNat res)
+    else if condOpt.isAppOfArity ``Option.some 2 then
+      let bE := condOpt.getAppArgs[1]!
+      let hcond := mkApp2 (mkConst ``Eq.refl [1]) optBool (mkApp2 (mkConst ``Option.some [0]) boolTy bE)
+      if bE.isConstOf ``Bool.true then
+        let mid := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fPrev progE targetE retAddrE stE curPeakE
+        let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_jcc_true_eq)
+          #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, curPeakE, ccE, hfind, hcond]
+        let (res, pfRec) ← proveExecMemLoopWithPeak cache fPrev progE progVal targetE retAddrE stE curPeakE
+        return (res, mkApp6 (mkConst ``Eq.trans [1]) optPostNat lhs mid res pf1 pfRec)
+      else if bE.isConstOf ``Bool.false then
+        let mid := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fPrev progE nextPcE retAddrE stE curPeakE
+        let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_jcc_false_eq)
+          #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, curPeakE, ccE, hfind, hcond]
+        let (res, pfRec) ← proveExecMemLoopWithPeak cache fPrev progE progVal nextPcE retAddrE stE curPeakE
+        return (res, mkApp6 (mkConst ``Eq.trans [1]) optPostNat lhs mid res pf1 pfRec)
+      else
+        let (tRes, pfT) ← proveExecMemLoopWithPeak cache fPrev progE progVal targetE retAddrE stE curPeakE
+        let (eRes, pfE) ← proveExecMemLoopWithPeak cache fPrev progE progVal nextPcE retAddrE stE curPeakE
+        let res := mkApp4 (mkConst ``cond [1]) optPostNat bE tRes eRes
+        let pf := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_jcc_sym_eq)
+          #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, curPeakE, ccE, bE, tRes, eRes, hfind, hcond, pfT, pfE]
+        return (res, pf)
+    else
+      return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPostNat lhs)
+  else
+    let nextOpt ← reduceMemTreeAux cache (mkApp2 (mkConst ``X86_64MemSem.execMemInstr) stE insE)
+    if nextOpt.isAppOfArity ``Option.none 1 then
+      let res := mkApp (mkConst ``Option.none [0]) postNatTy
+      return (res, mkApp2 (mkConst ``Eq.refl [1]) optPostNat res)
+    else if nextOpt.isAppOfArity ``Option.some 2 then
+      let st' := nextOpt.getAppArgs[1]!
+      let nextPeakE ← evalNextPeak? curPeakE st'
+      let mid := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fPrev progE nextPcE retAddrE st' nextPeakE
+      let hnb := mkApp2 (mkConst ``Eq.refl [1]) boolTy (mkConst ``Bool.false)
+      let hstep := mkApp2 (mkConst ``Eq.refl [1]) optSt
+        (mkApp2 (mkConst ``Option.some [0]) (mkConst ``X86_64MemSem.MemState) st')
+      let hpeak := mkApp2 (mkConst ``Eq.refl [1]) natTy nextPeakE
+      let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_step_eq)
+        #[fPrev, progE, pcE, nextPcE, retAddrE, stE, st', insE, curPeakE, nextPeakE, hfind, hnb, hstep, hpeak]
+      let (res, pfRec) ← proveExecMemLoopWithPeak cache fPrev progE progVal nextPcE retAddrE st' nextPeakE
+      return (res, mkApp6 (mkConst ``Eq.trans [1]) optPostNat lhs mid res pf1 pfRec)
+    else
+      return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPostNat lhs)
+
+private def proveExecMemAbiWithStack (bytesE writableE fuelE stackMem0E initE : Expr) :
+    MetaM (Expr × Expr) := do
+  withOptions (fun o => o.set `maxRecDepth 8192) do
+    let cache ← IO.mkRef ({} : Std.HashMap Expr Expr)
+    let postNatTy := mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``X86_64MemSem.MemAbiPostState) (mkConst ``Nat)
+    let optPostNat := mkApp (mkConst ``Option [0]) postNatTy
+    let optProg := mkApp (mkConst ``Option [0]) (mkApp (mkConst ``List [0]) (mkConst ``X86_64MemSem.DecodedMemInstr))
+    let progTy := mkApp (mkConst ``List [0]) (mkConst ``X86_64MemSem.DecodedMemInstr)
+    let stTy := mkConst ``X86_64MemSem.MemState
+    let lhs := mkApp5 (mkConst ``X86_64MemSem.execX86MemAbiWithStack) bytesE writableE fuelE stackMem0E initE
+    let decCall := mkApp (mkConst ``X86_64MemSem.decodeProgram) bytesE
+    let decVal ← Meta.reduce decCall (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+    if decVal.isAppOfArity ``Option.some 2 then
+      let progVal := decVal.getAppArgs[1]!
+      let st0E ← reduceMemTreeAux cache
+        (mkApp3 (mkConst ``X86_64MemSem.initMemStateFromAbiWithStack) writableE stackMem0E initE)
+      let retAddrE ← reduceMemTreeAux cache (mkProj ``X86_64MemSem.MemAbiInitState 16 initE)
+      withLetDecl `prog progTy progVal fun progFVar => do
+        let mid := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux)
+          fuelE progFVar (mkNatLit 0) retAddrE st0E (mkNatLit 0)
+        let hdec := mkApp2 (mkConst ``Eq.refl [1]) optProg
+          (mkApp2 (mkConst ``Option.some [0]) progTy progFVar)
+        let hst0 := mkApp2 (mkConst ``Eq.refl [1]) stTy st0E
+        let pf1 := mkAppN (mkConst ``X86_64MemSem.execX86MemAbiWithStack_eq_loop)
+          #[bytesE, progFVar, writableE, fuelE, stackMem0E, initE, st0E, hdec, hst0]
+        let (res, pfLoop) ← proveExecMemLoopWithPeak cache fuelE progFVar progVal
+          (mkNatLit 0) retAddrE st0E (mkNatLit 0)
+        let pfBody := mkApp6 (mkConst ``Eq.trans [1]) optPostNat lhs mid res pf1 pfLoop
+        let pfLet ← mkLetFVars #[progFVar] pfBody
+        return (res, pfLet)
+    else
+      let res := mkApp (mkConst ``Option.none [0]) postNatTy
+      return (res, mkApp2 (mkConst ``Eq.refl [1]) optPostNat res)
+
 theorem evalMemStmts_cons_eq (st st1 : MemExecState) (s : MemStmt) (rest : List MemStmt)
     (hstep : evalMemStmt st s = st1) :
     evalMemStmts st (s :: rest) = evalMemStmts st1 rest := by
@@ -3435,17 +3875,24 @@ private def proveEvalMemProgram (progE argListE mem0E : Expr) : MetaM (Expr × E
       mkApp2 (mkConst ``Eq.refl [1]) memTy finalMem]
   return (res, pf)
 
-/-- Zero-axiom definitional reduction tactic for `X86_64MemSem.memAbiRefines`.
+/-- Zero-axiom definitional reduction tactic for `X86_64MemSem.memAbiRefines` AND
+`X86_64MemSem.memAbiRefinesStackAware`.
 Destructs `init : MemAbiInitState`, substitutes any field equalities (`init.rdx = 4#64`,
 `init.readable = ...`), reduces ground decoding + bounded-loop execution, merges branch faults
 via `cond_fault_merge`, automatically discharges caller-memory frame preservation via
-`execX86MemAbi_frame_preserved`, and leaves pure `BitVec` / memory goals for `bv_decide`. -/
+`execX86MemAbi_frame_preserved` / `execX86MemAbiWithStack_frame_preserved`, and leaves pure
+`BitVec` / memory / stack-bound goals. -/
 elab "mem_btv_reduce" : tactic => do
-  -- Introduce `init` if universally quantified
+  -- Introduce `stackMem0` and/or `init` if universally quantified
   let g0 ← getMainGoal
   let ty0 ← g0.withContext g0.getType
   if ty0.isForall then
-    if ty0.bindingDomain!.isConstOf ``X86_64MemSem.MemAbiInitState then
+    if ty0.bindingDomain!.isConstOf ``NobleMemSem.Mem then
+      evalTactic (← `(tactic| intro stackMem0))
+  let g0' ← getMainGoal
+  let ty0' ← g0'.withContext g0'.getType
+  if ty0'.isForall then
+    if ty0'.bindingDomain!.isConstOf ``X86_64MemSem.MemAbiInitState then
       evalTactic (← `(tactic| intro init))
 
   -- Destruct `init : MemAbiInitState` into bare fields and substitute any concrete field equalities
@@ -3454,21 +3901,132 @@ elab "mem_btv_reduce" : tactic => do
     let t ← g1.getType
     if t.isAppOfArity ``X86_64MemSem.memAbiRefines 5 then
       pure t.getAppArgs[4]!.fvarId?
+    else if t.isAppOfArity ``X86_64MemSem.memAbiRefinesStackAware 7 then
+      pure t.getAppArgs[6]!.fvarId?
     else
       pure none
   if let some fv := fvarOpt? then
     let subgoals ← g1.cases fv
     replaceMainGoal (subgoals.toList.map (·.mvarId))
-    evalTactic (← `(tactic| dsimp only at *))
+    evalTactic (← `(tactic| try dsimp only at *))
     evalTactic (← `(tactic| try subst_vars))
 
   let g ← getMainGoal
-  let isMemRef ← g.withContext do
+  let goalKind ← g.withContext do
     let t ← g.getType
-    pure (t.isAppOfArity ``X86_64MemSem.memAbiRefines 5)
+    if t.isAppOfArity ``X86_64MemSem.memAbiRefines 5 then pure 1
+    else if t.isAppOfArity ``X86_64MemSem.memAbiRefinesStackAware 7 then pure 2
+    else pure 0
 
-  if !isMemRef then
-    throwError "mem_btv_reduce expects a `X86_64MemSem.memAbiRefines` goal"
+  if goalKind == 0 then
+    throwError "mem_btv_reduce expects a `X86_64MemSem.memAbiRefines` or `X86_64MemSem.memAbiRefinesStackAware` goal"
+
+  if goalKind == 2 then
+    let (execRed, pfExec, specRed, pfSpec) ← g.withContext do
+      let target ← g.getType
+      let args := target.getAppArgs
+      let bytesE := args[0]!
+      let progE := args[1]!
+      let writableE := args[2]!
+      let fuelE := args[4]!
+      let stackMem0E := args[5]!
+      let initE := args[6]!
+      let (execRed, pfExec) ← proveExecMemAbiWithStack bytesE writableE fuelE stackMem0E initE
+      let rdiE ← reduceMemTree (mkProj ``X86_64MemSem.MemAbiInitState 0 initE)
+      let rsiE ← reduceMemTree (mkProj ``X86_64MemSem.MemAbiInitState 1 initE)
+      let rdxE ← reduceMemTree (mkProj ``X86_64MemSem.MemAbiInitState 2 initE)
+      let rcxE ← reduceMemTree (mkProj ``X86_64MemSem.MemAbiInitState 3 initE)
+      let r8E  ← reduceMemTree (mkProj ``X86_64MemSem.MemAbiInitState 5 initE)
+      let r9E  ← reduceMemTree (mkProj ``X86_64MemSem.MemAbiInitState 6 initE)
+      let mem0E ← reduceMemTree (mkProj ``X86_64MemSem.MemAbiInitState 21 initE)
+      let bv64 := mkApp (mkConst ``BitVec) (mkNatLit 64)
+      let nilBv := mkApp (mkConst ``List.nil [0]) bv64
+      let argList :=
+        mkApp3 (mkConst ``List.cons [0]) bv64 rdiE
+          (mkApp3 (mkConst ``List.cons [0]) bv64 rsiE
+            (mkApp3 (mkConst ``List.cons [0]) bv64 rdxE
+              (mkApp3 (mkConst ``List.cons [0]) bv64 rcxE
+                (mkApp3 (mkConst ``List.cons [0]) bv64 r8E
+                  (mkApp3 (mkConst ``List.cons [0]) bv64 r9E nilBv)))))
+      let (specRed, pfSpec) ← proveEvalMemProgram progE argList mem0E
+      pure (execRed, pfExec, specRed, pfSpec)
+
+    evalTactic (← `(tactic| apply X86_64MemSem.memAbiRefinesStackAware_intro))
+    let goals ← getGoals
+    let gExec := goals[0]!
+    let gExec' ← gExec.withContext do
+      let tgt ← gExec.getType
+      let some (_, _, rhs) := tgt.eq?
+        | throwError "unexpected stack-aware exec goal shape"
+      let postNatTy := mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``X86_64MemSem.MemAbiPostState) (mkConst ``Nat)
+      let optPostNat := mkApp (mkConst ``Option [0]) postNatTy
+      let fEq := Expr.lam `x optPostNat (mkApp3 (mkConst ``Eq [1]) optPostNat (Expr.bvar 0) rhs) .default
+      let heq ← mkAppM ``congrArg #[fEq, pfExec]
+      let newTgt ← mkEq execRed rhs
+      gExec.replaceTargetEq newTgt heq
+    let gPeak := goals[1]!
+    let gRax := goals[2]!
+    let gRax' ← gRax.withContext do
+      let tgt ← gRax.getType
+      let some (_, lhs, _) := tgt.eq?
+        | throwError "unexpected rax goal shape"
+      let resTy := mkConst ``NobleMemSem.MemEvalResult
+      let bv64 := mkApp (mkConst ``BitVec) (mkNatLit 64)
+      let specRax ← reduceMemTree (mkProj ``NobleMemSem.MemEvalResult 0 specRed)
+      let fRax := Expr.lam `r resTy
+        (mkApp3 (mkConst ``Eq [1]) bv64 lhs (mkProj ``NobleMemSem.MemEvalResult 0 (Expr.bvar 0))) .default
+      let heq ← mkAppM ``congrArg #[fRax, pfSpec]
+      gRax.replaceTargetEq (← mkEq lhs specRax) heq
+    let gMem := goals[3]!
+    let gMem' ← gMem.withContext do
+      let tgt ← gMem.getType
+      let resTy := mkConst ``NobleMemSem.MemEvalResult
+      let bv64 := mkApp (mkConst ``BitVec) (mkNatLit 64)
+      let u8Ty := mkConst ``UInt8
+      let specMem ← reduceMemTree (mkProj ``NobleMemSem.MemEvalResult 1 specRed)
+      let postM ← withLocalDeclD `addr bv64 fun addr => do
+        let postApp := tgt.bindingBody!.instantiate1 addr
+        let some (_, lhs, _) := postApp.eq? | throwError "unexpected mem goal"
+        pure (lhs.abstract #[addr])
+      let fMem := Expr.lam `r resTy
+        (Expr.forallE `addr bv64
+          (mkApp3 (mkConst ``Eq [1]) u8Ty postM
+            (mkApp (mkProj ``NobleMemSem.MemEvalResult 1 (Expr.bvar 1)) (Expr.bvar 0)))
+          .default) .default
+      let heq ← mkAppM ``congrArg #[fMem, pfSpec]
+      let newTgt := Expr.forallE `addr bv64
+        (mkApp3 (mkConst ``Eq [1]) u8Ty postM (mkApp specMem (Expr.bvar 0))) .default
+      gMem.replaceTargetEq newTgt heq
+    setGoals ([gExec', gPeak, gRax', gMem'] ++ goals.drop 4)
+    evalTactic (← `(tactic|
+      focus (
+        try simp only [
+          X86_64MemSem.cond_fault_merge,
+          X86_64MemSem.cond_fault_some_left,
+          X86_64MemSem.cond_fault_some_right,
+          X86_64MemSem.cond_some_some,
+          X86_64MemSem.ite_some_some,
+          X86_64MemSem.cond_prod_mk]
+        first
+        | exact rfl
+        | refine X86_64MemSem.cond_none_some_eq_some ?_)))
+    evalTactic (← `(tactic|
+      all_goals (try simp only [
+        X86_64MemSem.cond_memAbiPost_rax, X86_64MemSem.cond_memAbiPost_rbx,
+        X86_64MemSem.cond_memAbiPost_rbp, X86_64MemSem.cond_memAbiPost_r12,
+        X86_64MemSem.cond_memAbiPost_r13, X86_64MemSem.cond_memAbiPost_r14,
+        X86_64MemSem.cond_memAbiPost_r15, X86_64MemSem.cond_memAbiPost_rsp,
+        X86_64MemSem.cond_memAbiPost_retPc, X86_64MemSem.cond_memAbiPost_mem,
+        X86_64MemSem.cond_prod_fst, X86_64MemSem.cond_prod_snd,
+        X86_64MemSem.cond_same, BitVec.sub_add_cancel])))
+    evalTactic (← `(tactic|
+      all_goals (try with_reducible rfl)))
+    evalTactic (← `(tactic|
+      all_goals (try (repeat first
+        | exact Nat.le_refl _
+        | omega
+        | apply X86_64MemSem.cond_le_of_le))))
+    return ()
 
   -- First apply `memAbiRefines_intro` AFTER reducing `execX86MemAbi` and `evalMemProgram`
   -- inside the `memAbiRefines` target? Even cleaner: compute the reduced `execRed` first so
@@ -3730,10 +4288,14 @@ macro "mem_btv_prove" : tactic =>
     all_goals first
       | with_reducible rfl
       | decide
+      | omega
       | (abstract_large_muls; bv_decide (config := { timeout := 15 }))
       | bv_decide (config := { timeout := 15 })
       | grind
       | bv_decide))
+
+/-- Alias for stack-aware `memAbiRefinesStackAware` BTV proof discharge (`R37-P1-2`). -/
+macro "noble_mem_btv_stack_aware" : tactic => `(tactic| mem_btv_prove)
 
 end MemBtvTactic
 
@@ -3980,5 +4542,89 @@ theorem neg_off_by_one_byte_count_refuted :
   simp only [Option.map_some, Option.some.injEq] at hactual
   rw [hrax, hexp] at hactual
   exact absurd hactual (by decide)
+
+/-! ## Decoder Prefix Hardening & Stack-Aware Refinement Self-Tests (`R37-P0-1`, `R37-P1-2`) -/
+
+/-- `R37-P0-1` Negative (1): `0x41 0x90` (`xchg %r8d, %eax`, `REX.B = 1`) MUST fail closed
+in both `decodeNopPrefix` and `decodeOne`. -/
+theorem neg_rexB_nop_41_90_rejected :
+    decodeNopPrefix 0 [0x41, 0x90] = none ∧
+    decodeOne 0 2 [0x41, 0x90] = none := ⟨rfl, rfl⟩
+
+/-- `R37-P0-1` Negative (2): `0x49 0x90` (`xchg %r8, %rax`, `REX.W = 1, REX.B = 1`) MUST fail closed
+in both `decodeNopPrefix` and `decodeOne`. -/
+theorem neg_rexB_nop_49_90_rejected :
+    decodeNopPrefix 0 [0x49, 0x90] = none ∧
+    decodeOne 0 2 [0x49, 0x90] = none := ⟨rfl, rfl⟩
+
+/-- `R37-P0-1` Negative (3): `0x66 0x41 0x90` / `0x66 0x49 0x90` MUST fail closed. -/
+theorem neg_66_rexB_nop_rejected :
+    decodeOne 0 3 [0x66, 0x41, 0x90] = none ∧
+    decodeOne 0 3 [0x66, 0x49, 0x90] = none := ⟨rfl, rfl⟩
+
+/-- `R37-P0-1` Negative (4): 16-bit operand-size override `0x66` on `push`/`pop` (`0x50..0x5F`)
+MUST fail closed (16-bit push/pop moves RSP by 2 bytes, not 8). -/
+theorem neg_66_push_pop_rejected :
+    decodeOne 0 2 [0x66, 0x53] = none ∧
+    decodeOne 0 2 [0x66, 0x5B] = none := ⟨rfl, rfl⟩
+
+/-- `R37-P0-1` Positive: true architectural NOPs `[0x90]`, `[0x66, 0x90]`, and `[0x48, 0x90]`
+(`REX.B = 0`) decode cleanly to `.nop`. -/
+theorem pos_true_nops_decode :
+    decodeOne 0 1 [0x90] = some ({ offset := 0, nextPc := 1, instr := .nop }, []) ∧
+    decodeOne 0 2 [0x66, 0x90] = some ({ offset := 0, nextPc := 2, instr := .nop }, []) ∧
+    decodeOne 0 2 [0x48, 0x90] = some ({ offset := 0, nextPc := 2, instr := .nop }, []) :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- `R37-P1-2` Positive: `push %rbx; mov %rdi, %rbx; add %rsi, %rbx; mov %rbx, %rax; pop %rbx; ret`
+satisfies `memAbiRefinesStackAware` with `stackBound := 8` for universally quantified arbitrary
+initial local stack scratch memory `stackMem0 : Mem` AND arbitrary `init : MemAbiInitState`
+(pure Lean 4.35 kernel, 0 `bv_decide` / native axioms!). -/
+theorem pos_push_pop_memAbiRefinesStackAware (stackMem0 : Mem) (init : MemAbiInitState) :
+    memAbiRefinesStackAware
+      [0x53, 0x48, 0x89, 0xFB, 0x48, 0x01, 0xF3, 0x48, 0x89, 0xD8, 0x5B, 0xC3]
+      ({ stmts := [.bin 10 .add (.var 0) (.var 1)], ret := .var 10 } : MemProgram)
+      [] 8 16 stackMem0 init := by
+  noble_mem_btv_stack_aware
+
+/-- `R37-P1-2` Negative (a): `push %rbx; mov %rdi, %rax; pop %rbx; ret` uses `peakStack = 8 > 0`
+and therefore CANNOT satisfy `memAbiRefinesStackAware` with `stackBound := 0`. -/
+theorem neg_stack_bound_exceeded_refuted :
+    ¬ (∀ (stackMem0 : Mem) (init : MemAbiInitState),
+        memAbiRefinesStackAware
+          [0x53, 0x48, 0x89, 0xF8, 0x5B, 0xC3]
+          ({ stmts := [], ret := .var 0 } : MemProgram)
+          [] 0 16 stackMem0 init) := by
+  intro h
+  let init0 := defaultMemAbiInit 0#64 0#64 0#64 0#64
+  rcases h emptyMem init0 with ⟨post, peakStack, hexec, hpeak, _⟩
+  have hval : (execX86MemAbiWithStack [0x53, 0x48, 0x89, 0xF8, 0x5B, 0xC3] [] 16 emptyMem init0).map
+      Prod.snd = some 8 := rfl
+  rw [hexec] at hval
+  simp only [Option.map_some, Option.some.injEq] at hval
+  rw [hval] at hpeak
+  exact absurd hpeak (by decide)
+
+/-- `R37-P1-2` Negative (b): reading an uninitialized local stack slot
+(`sub $8, %rsp; mov (%rsp), %rax; add $8, %rsp; ret`) CANNOT satisfy universally quantified
+`∀ stackMem0 : Mem, memAbiRefinesStackAware ...` against `return 0` (refuted by `stackMem0 := fun _ => 0x5A`). -/
+theorem neg_uninit_stack_read_refuted :
+    ¬ (∀ (stackMem0 : Mem) (init : MemAbiInitState),
+        memAbiRefinesStackAware
+          [0x48, 0x83, 0xEC, 0x08, 0x48, 0x8B, 0x04, 0x24, 0x48, 0x83, 0xC4, 0x08, 0xC3]
+          ({ stmts := [], ret := .imm 0#64 } : MemProgram)
+          [] 8 16 stackMem0 init) := by
+  intro h
+  let stackCe : Mem := fun _ => 0x5A
+  let init0 := defaultMemAbiInit 0#64 0#64 0#64 0#64
+  rcases h stackCe init0 with ⟨post, peakStack, hexec, _, hrax, _⟩
+  have hval : (execX86MemAbiWithStack
+      [0x48, 0x83, 0xEC, 0x08, 0x48, 0x8B, 0x04, 0x24, 0x48, 0x83, 0xC4, 0x08, 0xC3]
+      [] 16 stackCe init0).map (fun p => p.1.rax) = some 0x5A5A5A5A5A5A5A5A#64 := by
+    decide
+  rw [hexec] at hval
+  simp only [Option.map_some, Option.some.injEq] at hval
+  rw [hrax] at hval
+  exact absurd hval (by decide)
 
 end X86_64MemSem

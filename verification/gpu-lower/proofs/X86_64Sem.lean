@@ -1158,7 +1158,10 @@ instruction reads a poison (`none`) flag or if a stack push/pop overflows/underf
               else none
     | 0xC3 =>
         if has66 then none else mk .ret afterOp
-    | 0x90 => mk .nop afterOp
+    | 0x90 =>
+        -- Intel SDM Vol. 2B (`XCHG`/`NOP`): in 64-bit mode, `0x90` with `REX.B = 1`
+        -- (`0x41 0x90`, `0x49 0x90`, ...) encodes `xchg r8d/r8/r8w, eax/rax/ax`, NOT `nop`.
+        if rexB then none else mk .nop afterOp
     | 0xEB =>
         if has66 then none else
         match afterOp with
@@ -1856,5 +1859,38 @@ theorem neg_poison_of_read_refuted :
   have h0 := h (defaultAbiInit 0#64 0#64 0#64 0#64)
   rcases h0 with ⟨post, hexec, _⟩
   simp [execX86Abi, defaultAbiInit] at hexec
+
+/-! ## Decoder Prefix Hardening Theorems (`R37-P0-1`, Pure Kernel / 0 Extra Axioms) -/
+
+/-- Negative (e): `0x41 0x90` (`xchg %r8d, %eax`, `REX.B = 1`) MUST be rejected, never decoded as `.nop`. -/
+theorem neg_rexB_nop_41_90_rejected :
+    decodeOne 0 2 [0x41, 0x90] = none := rfl
+
+/-- Negative (f): `0x49 0x90` (`xchg %r8, %rax`, `REX.W = 1, REX.B = 1`) MUST be rejected, never decoded as `.nop`. -/
+theorem neg_rexB_nop_49_90_rejected :
+    decodeOne 0 2 [0x49, 0x90] = none := rfl
+
+/-- Negative (g): `0x66 0x41 0x90` / `0x66 0x49 0x90` (`REX.B = 1` with `0x66`) MUST be rejected. -/
+theorem neg_66_rexB_nop_rejected :
+    decodeOne 0 3 [0x66, 0x41, 0x90] = none ∧
+    decodeOne 0 3 [0x66, 0x49, 0x90] = none := ⟨rfl, rfl⟩
+
+/-- Negative (h): full execution rejects `0x41 0x90 0xC3` and `0x49 0x90 0xC3` for every `AbiInitState`. -/
+theorem neg_rexB_nop_exec_rejected (init : AbiInitState) :
+    execX86Abi [0x41, 0x90, 0xC3] init = none ∧
+    execX86Abi [0x49, 0x90, 0xC3] init = none := ⟨rfl, rfl⟩
+
+/-- Negative (i): 16-bit operand-size override `0x66` on `push`/`pop` (`0x50..0x5F`) MUST be rejected. -/
+theorem neg_66_push_pop_rejected :
+    decodeOne 0 2 [0x66, 0x53] = none ∧
+    decodeOne 0 2 [0x66, 0x5B] = none := ⟨rfl, rfl⟩
+
+/-- Positive: true architectural NOP encodings `[0x90]`, `[0x66, 0x90]`, and `[0x48, 0x90]` (`REX.B = 0`)
+decode cleanly to `.nop`. -/
+theorem pos_true_nops_decode :
+    decodeOne 0 1 [0x90] = some ({ offset := 0, nextPc := 1, instr := .nop }, []) ∧
+    decodeOne 0 2 [0x66, 0x90] = some ({ offset := 0, nextPc := 2, instr := .nop }, []) ∧
+    decodeOne 0 2 [0x48, 0x90] = some ({ offset := 0, nextPc := 2, instr := .nop }, []) :=
+  ⟨rfl, rfl, rfl⟩
 
 end X86_64Sem
