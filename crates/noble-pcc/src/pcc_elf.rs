@@ -105,7 +105,7 @@ pub const PCC_ASSURANCE_TIER_UNPINNED_DIAG: &str = "Diagnostic (unpinned-dev: un
 /// Enforced pre-elaboration (`E_PCC_SEMANTICS_PIN_MISMATCH`) unless `--expected-source-closure`
 /// or `--allow-unpinned-semantics` is explicitly passed.
 pub const PINNED_SCALAR_SEMANTICS_BLAKE3: &str =
-    "49a1f43f87d269f15baa535b14176276a23bb555fcb12023a7c9e079107daf9a";
+    "bdb9ce530cddc3d47ef7e127561f1fe2c58929e64c757d1d1233cd22168be3ce";
 pub const DEFAULT_LEAN_BIN: &str =
     "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean";
 /// Immutable read-only Nix store prefix anchoring the pinned Lean 4.35.0 release toolchain closure.

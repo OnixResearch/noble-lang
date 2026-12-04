@@ -138,32 +138,32 @@ const PF_W: u32 = 0x2;
 /// Compiled-in full transitive closure BLAKE3 pin for `resp_index_lf_avx512`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64Avx2Sem`, `X86_64RespIndexSem`).
 pub const PINNED_LEAF_CLOSURE_RESP_INDEX_LF_AVX512: &str =
-    "a90c0c8071d1d42f56890d84ad4d4f41d41d0155b2f3b6f3e923aa639d5378b4";
+    "6476db150edcbad61dc833fe0c9ab6b157e331ce151744e146a60a5344b07294";
 
 /// Compiled-in full transitive closure BLAKE3 pin for `fnv1a_hash_u8`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64Fnv1aSem`).
 pub const PINNED_LEAF_CLOSURE_FNV1A_HASH_U8: &str =
-    "658b7a15650814960020feaba35078b259225eca1037c7e394402772aa1e6ac1";
+    "c2526f420b9323826cdc802252d92cc43fb833c9c31cbd20bff4ab6237105bbe";
 
 /// Compiled-in full transitive closure BLAKE3 pin for `bytes_eq_avx512`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64Avx2Sem`, `X86_64MemEqSem`).
 pub const PINNED_LEAF_CLOSURE_BYTES_EQ_AVX512: &str =
-    "d44c623d8f78883cd8c6981c8186d80f264f3463d64f3497002757f6417d8a42";
+    "893fc5e55de2ec5d07a5620bfcdaa121536f731c1e5ddc26c13d83e16e739bf3";
 
 /// Compiled-in full transitive closure BLAKE3 pin for `rfc1071_cksum_u8`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64CksumSem`).
 pub const PINNED_LEAF_CLOSURE_RFC1071_CKSUM_U8: &str =
-    "b4dc49263ba0bba7f82eb2855949ae0a72d98389d16e51b9ed2a077551c33d01";
+    "b743fd8c14342ecda00e945819aae9b241fdd79535c0f8a2f4b8ce441df516c7";
 
 /// Compiled-in full transitive closure BLAKE3 pin for `virtio_rx_consume_validate`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`).
 pub const PINNED_LEAF_CLOSURE_VIRTIO_RX_CONSUME_VALIDATE: &str =
-    "ad35eb5a1d5988ccef0eb11df617dd3f4bcfb18d5e97b4c1f1c41b47052fb904";
+    "e13a1269ff59f48201eba1f4a6e0638cddfb2564e0b7cd64b27d358234814989";
 
 /// Compiled-in full transitive closure BLAKE3 pin for `virtio_rx_recycle_avail`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`).
 pub const PINNED_LEAF_CLOSURE_VIRTIO_RX_RECYCLE_AVAIL: &str =
-    "ad35eb5a1d5988ccef0eb11df617dd3f4bcfb18d5e97b4c1f1c41b47052fb904";
+    "e13a1269ff59f48201eba1f4a6e0638cddfb2564e0b7cd64b27d358234814989";
 
 /// Union of all 9 Lean modules appearing across the 6 HW-56 leaf closures.
 const ALL_LEAF_CACHE_MODULES: &[&str] = &[

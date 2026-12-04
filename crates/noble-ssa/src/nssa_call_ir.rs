@@ -1045,15 +1045,15 @@ impl CalleeRegistry {
         }
 
         const BUILTIN_CALL_LINK_SEMANTICS_BLAKE3: &str =
-            "05f02cd7e01914224ee9d6925172cfeb38202f4c2a730951c73de52b95dee494";
+            "b168b6c99b208f33f1254cf72e27d2846c0cd6c91cdf6f0f07c1992b9d1a1cc6";
         const BUILTIN_LEAF_SEM_FNV1A: &str =
-            "658b7a15650814960020feaba35078b259225eca1037c7e394402772aa1e6ac1";
+            "c2526f420b9323826cdc802252d92cc43fb833c9c31cbd20bff4ab6237105bbe";
         const BUILTIN_LEAF_SEM_BYTES_EQ: &str =
-            "d44c623d8f78883cd8c6981c8186d80f264f3463d64f3497002757f6417d8a42";
+            "893fc5e55de2ec5d07a5620bfcdaa121536f731c1e5ddc26c13d83e16e739bf3";
         const BUILTIN_LEAF_SEM_CKSUM: &str =
-            "b4dc49263ba0bba7f82eb2855949ae0a72d98389d16e51b9ed2a077551c33d01";
+            "b743fd8c14342ecda00e945819aae9b241fdd79535c0f8a2f4b8ce441df516c7";
         const BUILTIN_LEAF_SEM_RESP_INDEX: &str =
-            "a90c0c8071d1d42f56890d84ad4d4f41d41d0155b2f3b6f3e923aa639d5378b4";
+            "6476db150edcbad61dc833fe0c9ab6b157e331ce151744e146a60a5344b07294";
 
         let specs = [
             BuiltinCalleeSpec {

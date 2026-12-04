@@ -57,7 +57,7 @@ use crate::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
 /// unless overridden via `--expected-source-closure <hex>` or explicitly opted out via
 /// `--allow-unpinned-semantics` / `--allow-unpinned-lean`.
 pub const PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3: &str =
-    "6ddcf8098d0c318a7293d0a7703d5ae946c86154e4ae9c3893509c94cf4f977a";
+    "42eaa88b14c68aae817905d894c0345d7a5a6350693a7ebdeff618deeec4b1c9";
 
 /// Maximum number of distinct bounded length cases permitted in `ProofMode::Bounded` (`R33 P2-3`).
 /// Enforced BEFORE Lean statement rendering in both `pcc_mem` and `pcc_report` fail-closed with
@@ -69,7 +69,7 @@ pub(crate) const MAX_MEM_BOUNDED_LENGTH_CASES: usize = 16;
 /// Enforced fail-closed (`E_PCC_SOURCE_CLOSURE_MISMATCH`) in `ProofMode::Unbounded` unless overridden
 /// via `--expected-source-closure <hex>` or explicitly opted out via `--allow-unpinned-lean`.
 pub const ANCHORED_SOURCE_CLOSURE: Option<&str> =
-    Some("8c3f5f8fbf61dd59741b241b34b893794f976743cfa6b6d611434bf6715d2660");
+    Some("c71997313bb272f7f4167ffb35fc3b8928db39e520ea9929c1f4c256a9f1e337");
 
 /// Compiled-in deterministic, path-independent BLAKE3 `.olean` anchors for `ANCHORED_SOURCE_CLOSURE`
 /// compiled by `PINNED_LEAN_435_BINARY_SHA256`. Automatically enforced in `ProofMode::Unbounded`
@@ -82,18 +82,18 @@ pub const ANCHORED_UNBOUNDED_OLEAN_BLAKE3: &[(&str, &str)] = &[
     ),
     (
         "X86_64MemSem",
-        "1c8a83c6cdcb00bb443f8e0b8fe99ffeb1f3ebda7baeb6237f95a7138816c6ea",
+        "bcdc55789e8f85ce7be38f9526ac6e80b353bbd4ff25ae1339bee787ea17c627",
     ),
     (
         "X86_64LoopInv",
-        "694faa5b6f1e6f20a6828246dec0e3351e60dd8b2163fa653050abccd9f6e9ed",
+        "d1d4fcbd69f068cccfdbc309dec3b0e50e29df1a3544297adb37d989005d25ca",
     ),
 ];
 
 /// Compiled-in BLAKE3 anchor for the 4-module AVX2 pure-kernel unbounded source closure
 /// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`, `X86_64Avx2Sem.lean`).
 pub const ANCHORED_AVX2_SOURCE_CLOSURE: Option<&str> =
-    Some("92ba9aaf290d149254622938bb288f00b2c5f6f9f243b9c9c2611fd9cb2e39f9");
+    Some("7f9eed9c6ab395c377e40f6b9d65a59288dbac26d65e4929edc1be60e33fb04d");
 
 /// Compiled-in deterministic BLAKE3 `.olean` anchors for `ProofMode::Avx2Unbounded`.
 pub const ANCHORED_AVX2_OLEAN_BLAKE3: &[(&str, &str)] = &[
@@ -103,11 +103,11 @@ pub const ANCHORED_AVX2_OLEAN_BLAKE3: &[(&str, &str)] = &[
     ),
     (
         "X86_64MemSem",
-        "1c8a83c6cdcb00bb443f8e0b8fe99ffeb1f3ebda7baeb6237f95a7138816c6ea",
+        "bcdc55789e8f85ce7be38f9526ac6e80b353bbd4ff25ae1339bee787ea17c627",
     ),
     (
         "X86_64LoopInv",
-        "694faa5b6f1e6f20a6828246dec0e3351e60dd8b2163fa653050abccd9f6e9ed",
+        "d1d4fcbd69f068cccfdbc309dec3b0e50e29df1a3544297adb37d989005d25ca",
     ),
     (
         "X86_64Avx2Sem",
@@ -118,7 +118,7 @@ pub const ANCHORED_AVX2_OLEAN_BLAKE3: &[(&str, &str)] = &[
 /// Compiled-in BLAKE3 anchor for the 4-module AVX-512BW full-u8 pure-kernel unbounded source closure
 /// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`, `X86_64Avx2Sem.lean`).
 pub const ANCHORED_AVX512_SOURCE_CLOSURE: Option<&str> =
-    Some("4e4d42d02f27c7a9a36c8f6f2e8a7ff67d974f9bccec855e937665bfa299868d");
+    Some("f99d6d5b44e65ce229864fb7471a8a3f611a6de9f8417045d0057d4d7cc1fcd2");
 
 /// Compiled-in deterministic BLAKE3 `.olean` anchors for `ProofMode::Avx512Unbounded`.
 pub const ANCHORED_AVX512_OLEAN_BLAKE3: &[(&str, &str)] = &[
@@ -128,11 +128,11 @@ pub const ANCHORED_AVX512_OLEAN_BLAKE3: &[(&str, &str)] = &[
     ),
     (
         "X86_64MemSem",
-        "1c8a83c6cdcb00bb443f8e0b8fe99ffeb1f3ebda7baeb6237f95a7138816c6ea",
+        "bcdc55789e8f85ce7be38f9526ac6e80b353bbd4ff25ae1339bee787ea17c627",
     ),
     (
         "X86_64LoopInv",
-        "694faa5b6f1e6f20a6828246dec0e3351e60dd8b2163fa653050abccd9f6e9ed",
+        "d1d4fcbd69f068cccfdbc309dec3b0e50e29df1a3544297adb37d989005d25ca",
     ),
     (
         "X86_64Avx2Sem",
@@ -699,6 +699,7 @@ pub fn parse_mem_pcc_note_payload(note_bytes: &[u8]) -> Result<NoblePccMemProofN
 
     let mut pos = 0usize;
     let expected_owner = b"NOBLE\0";
+    let mut found_note: Option<NoblePccMemProofNote> = None;
 
     while pos < note_bytes.len() {
         let namesz = read_u32_le(note_bytes, pos).ok_or_else(|| {
@@ -759,8 +760,22 @@ pub fn parse_mem_pcc_note_payload(note_bytes: &[u8]) -> Result<NoblePccMemProofN
                 "non-advancing Elf64_Nhdr in .note.noble.proof",
             ));
         }
+        if next_pos > note_bytes.len() {
+            return Err(PccElfError::new(
+                "E_PCC_INVALID_NOTE",
+                "truncated Elf64_Nhdr alignment padding in .note.noble.proof",
+            ));
+        }
 
         if n_type == PCC_NOTE_TYPE_PROOF && name_bytes == expected_owner {
+            if found_note.is_some() {
+                return Err(PccElfError::new(
+                    "E_PCC_DUPLICATE_PROOF_NOTE",
+                    format!(
+                        "duplicate ELF note with owner \"{PCC_NOTE_OWNER}\\0\" and type 0x{PCC_NOTE_TYPE_PROOF:08x} found in {PCC_NOTE_SECTION}"
+                    ),
+                ));
+            }
             let mut end = desc_bytes.len();
             while end > 0 && desc_bytes[end - 1] == 0 {
                 end -= 1;
@@ -836,18 +851,20 @@ pub fn parse_mem_pcc_note_payload(note_bytes: &[u8]) -> Result<NoblePccMemProofN
                 ));
             }
             validate_mem_proof_note_carrier(&note)?;
-            return Ok(note);
+            found_note = Some(note);
         }
 
         pos = next_pos;
     }
 
-    Err(PccElfError::new(
-        "E_PCC_INVALID_NOTE",
-        format!(
-            "no valid ELF note with owner \"{PCC_NOTE_OWNER}\\0\" and type 0x{PCC_NOTE_TYPE_PROOF:08x} found in {PCC_NOTE_SECTION}"
-        ),
-    ))
+    found_note.ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_MISSING_PROOF_NOTE",
+            format!(
+                "no valid ELF note with owner \"{PCC_NOTE_OWNER}\\0\" and type 0x{PCC_NOTE_TYPE_PROOF:08x} found in {PCC_NOTE_SECTION}"
+            ),
+        )
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1504,18 +1521,341 @@ pub fn derive_frame_ranges_lean(
     Ok((read_only, writable))
 }
 
+/// Skip ModRM (+ optional SIB + disp8/disp32) starting at `pos`, returning byte length consumed.
+/// Mirrors `X86_64MemSem.skipModRM` exactly.
+fn skip_x86_modrm_bytes(bs: &[u8], pos: usize) -> Option<usize> {
+    let m = *bs.get(pos)?;
+    let mod_bits = m >> 6;
+    let rm3 = m & 7;
+    if mod_bits == 3 {
+        return Some(1);
+    }
+    if rm3 == 4 {
+        let sib = *bs.get(pos + 1)?;
+        let base3 = sib & 7;
+        let len = if mod_bits == 0 && base3 == 5 {
+            6
+        } else {
+            match mod_bits {
+                0 => 2,
+                1 => 3,
+                _ => 6,
+            }
+        };
+        if pos.checked_add(len)? <= bs.len() {
+            Some(len)
+        } else {
+            None
+        }
+    } else if mod_bits == 0 && rm3 == 5 {
+        if pos.checked_add(5)? <= bs.len() {
+            Some(5)
+        } else {
+            None
+        }
+    } else {
+        let len = match mod_bits {
+            0 => 1,
+            1 => 2,
+            _ => 5,
+        };
+        if pos.checked_add(len)? <= bs.len() {
+            Some(len)
+        } else {
+            None
+        }
+    }
+}
+
+/// Deterministically derives a conservative static stack footprint (in bytes) from x86_64 machine
+/// bytes by decoding the `X86_64MemSem` instruction stream and summing:
+/// - `8` bytes per `push reg` (`0x50..=0x57` without `0x66`), plus
+/// - `imm` bytes per positive `sub $imm, %rsp` (`REX.W=1, REX.B=0` with opcode `0x83`/`0x81`,
+///   ModRM `mod=3, reg=5, rm=4`).
+///
+/// NOTE: `X86_64MemSem.memAbiRefinesStackAware` enforces `peakStack ≤ stackBound` dynamically
+/// inside the Lean 4.35 kernel, so an underestimate can NEVER pass verification.
+pub fn derive_static_stack_bound_bytes(text_bytes: &[u8]) -> u64 {
+    let mut pos = 0usize;
+    let mut stack_bytes = 0u64;
+
+    while pos < text_bytes.len() {
+        // 1. `endbr64` (`F3 0F 1E FA`)
+        if text_bytes[pos..].starts_with(&[0xF3, 0x0F, 0x1E, 0xFA]) {
+            pos += 4;
+            continue;
+        }
+        // 2. Multi-byte NOP prefixes (`66* [2E] 0F 1F <ModRM>` or `66* 90`, up to 4 `0x66`s)
+        {
+            let mut n66 = 0usize;
+            while n66 < 4 && pos + n66 < text_bytes.len() && text_bytes[pos + n66] == 0x66 {
+                n66 += 1;
+            }
+            let tail = &text_bytes[pos + n66..];
+            if tail.starts_with(&[0x2E, 0x0F, 0x1F]) {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, pos + n66 + 3) else {
+                    break;
+                };
+                pos += n66 + 3 + mlen;
+                continue;
+            }
+            if tail.starts_with(&[0x0F, 0x1F]) {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, pos + n66 + 2) else {
+                    break;
+                };
+                pos += n66 + 2 + mlen;
+                continue;
+            }
+            if tail.first() == Some(&0x90) {
+                pos += n66 + 1;
+                continue;
+            }
+        }
+
+        // 3. Optional `0x66` and optional REX (`0x40..=0x4F`)
+        let mut cur = pos;
+        let has66 = if text_bytes.get(cur) == Some(&0x66) {
+            cur += 1;
+            true
+        } else {
+            false
+        };
+        let (rex_w, rex_b) = match text_bytes.get(cur).copied() {
+            Some(b) if (b & 0xF0) == 0x40 => {
+                cur += 1;
+                ((b & 0x08) != 0, (b & 0x01) != 0)
+            }
+            _ => (false, false),
+        };
+        let Some(op) = text_bytes.get(cur).copied() else {
+            break;
+        };
+        cur += 1;
+
+        match op {
+            0x0F => {
+                let Some(op2) = text_bytes.get(cur).copied() else {
+                    break;
+                };
+                cur += 1;
+                match op2 {
+                    0xAF | 0xB6 | 0xB7 | 0xBE | 0xBF | 0x1F | 0x40..=0x4F | 0x90..=0x9F => {
+                        let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
+                            break;
+                        };
+                        pos = cur + mlen;
+                    }
+                    0x80..=0x8F => {
+                        if cur + 4 > text_bytes.len() {
+                            break;
+                        }
+                        pos = cur + 4;
+                    }
+                    _ => break,
+                }
+            }
+            0xC3 => {
+                if has66 {
+                    break;
+                }
+                pos = cur;
+            }
+            0x90 => {
+                if rex_b {
+                    break;
+                }
+                pos = cur;
+            }
+            0xEB | 0x70..=0x7F | 0x04 | 0x0C | 0x24 | 0x2C | 0x34 | 0x3C | 0xA8
+            | 0xB0..=0xB7 => {
+                if cur + 1 > text_bytes.len() {
+                    break;
+                }
+                pos = cur + 1;
+            }
+            0xE9 | 0x05 | 0x0D | 0x25 | 0x2D | 0x35 | 0x3D | 0xA9 => {
+                if cur + 4 > text_bytes.len() {
+                    break;
+                }
+                pos = cur + 4;
+            }
+            0x8D | 0x89 | 0x8B | 0x88 | 0x8A | 0x63 | 0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39
+            | 0x03 | 0x0B | 0x23 | 0x2B | 0x33 | 0x3B | 0x00 | 0x08 | 0x20 | 0x28 | 0x30
+            | 0x38 | 0x02 | 0x0A | 0x22 | 0x2A | 0x32 | 0x3A | 0x84 | 0x85 | 0xFE | 0xFF
+            | 0xD1 | 0xD3 => {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
+                    break;
+                };
+                pos = cur + mlen;
+            }
+            0xC6 | 0x6B | 0x80 | 0xC1 => {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
+                    break;
+                };
+                if cur + mlen + 1 > text_bytes.len() {
+                    break;
+                }
+                pos = cur + mlen + 1;
+            }
+            0x83 => {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
+                    break;
+                };
+                if cur + mlen + 1 > text_bytes.len() {
+                    break;
+                }
+                let m = text_bytes[cur];
+                let imm_i8 = text_bytes[cur + mlen] as i8;
+                if !has66
+                    && rex_w
+                    && !rex_b
+                    && (m >> 6) == 3
+                    && ((m >> 3) & 7) == 5
+                    && (m & 7) == 4
+                    && imm_i8 > 0
+                {
+                    stack_bytes = stack_bytes.saturating_add(imm_i8 as u64);
+                }
+                pos = cur + mlen + 1;
+            }
+            0x81 => {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
+                    break;
+                };
+                if cur + mlen + 4 > text_bytes.len() {
+                    break;
+                }
+                let m = text_bytes[cur];
+                let imm_bytes: [u8; 4] = [
+                    text_bytes[cur + mlen],
+                    text_bytes[cur + mlen + 1],
+                    text_bytes[cur + mlen + 2],
+                    text_bytes[cur + mlen + 3],
+                ];
+                let imm_i32 = i32::from_le_bytes(imm_bytes);
+                if !has66
+                    && rex_w
+                    && !rex_b
+                    && (m >> 6) == 3
+                    && ((m >> 3) & 7) == 5
+                    && (m & 7) == 4
+                    && imm_i32 > 0
+                {
+                    stack_bytes = stack_bytes.saturating_add(imm_i32 as u64);
+                }
+                pos = cur + mlen + 4;
+            }
+            0xC7 => {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
+                    break;
+                };
+                let m = text_bytes[cur];
+                let imm_len = if has66 && !rex_w && (m >> 6) != 3 {
+                    2
+                } else {
+                    4
+                };
+                if cur + mlen + imm_len > text_bytes.len() {
+                    break;
+                }
+                pos = cur + mlen + imm_len;
+            }
+            0x69 => {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
+                    break;
+                };
+                if cur + mlen + 4 > text_bytes.len() {
+                    break;
+                }
+                pos = cur + mlen + 4;
+            }
+            0xF6 => {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
+                    break;
+                };
+                let ext = (text_bytes[cur] >> 3) & 7;
+                let imm_len = if ext == 0 { 1 } else { 0 };
+                if cur + mlen + imm_len > text_bytes.len() {
+                    break;
+                }
+                pos = cur + mlen + imm_len;
+            }
+            0xF7 => {
+                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
+                    break;
+                };
+                let ext = (text_bytes[cur] >> 3) & 7;
+                let imm_len = if ext == 0 { 4 } else { 0 };
+                if cur + mlen + imm_len > text_bytes.len() {
+                    break;
+                }
+                pos = cur + mlen + imm_len;
+            }
+            0x50..=0x57 => {
+                if has66 {
+                    break;
+                }
+                stack_bytes = stack_bytes.saturating_add(8);
+                pos = cur;
+            }
+            0x58..=0x5F => {
+                if has66 {
+                    break;
+                }
+                pos = cur;
+            }
+            0xB8..=0xBF => {
+                let imm_len = if rex_w { 8 } else { 4 };
+                if cur + imm_len > text_bytes.len() {
+                    break;
+                }
+                pos = cur + imm_len;
+            }
+            _ => break,
+        }
+    }
+
+    stack_bytes
+}
+
+/// Formats the callee stack arena + 8-byte saved return-address slot interval in Lean syntax:
+/// `(init.rsp0, 8#64)` when `stack_bound_bytes == 0`, or
+/// `(init.rsp0 - {stack_bound_bytes}#64, {stack_bound_bytes + 8}#64)` when `stack_bound_bytes > 0`.
+fn format_stack_arena_range_lean(
+    ssa_fn_name: &str,
+    stack_bound_bytes: u64,
+) -> Result<(String, u64), PccElfError> {
+    let stack_arena_len = stack_bound_bytes.checked_add(8).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+            format!(
+                "function `{ssa_fn_name}` static stack bound ({stack_bound_bytes} bytes) + 8-byte return slot overflows u64"
+            ),
+        )
+    })?;
+    let range = if stack_bound_bytes == 0 {
+        "(init.rsp0, 8#64)".to_string()
+    } else {
+        format!("(init.rsp0 - {stack_bound_bytes}#64, {stack_arena_len}#64)")
+    };
+    Ok((range, stack_arena_len))
+}
+
 /// Concrete inhabitation witness proving that a bounded `verify-mem-pcc` clause's entry
 /// preconditions (`init.readable`, loop bound, direct dynamic index bounds, `noWrapB`,
-/// pairwise `rangesDisjointB`, and non-wrapping 8-byte saved return-address slot `(init.rsp0, 8)`
-/// disjoint from every writable range) are jointly satisfiable in the 64-bit unsigned address
-/// space `[0, 2^64)` (`R35-P1-1`, `R36-P1-3`).
+/// pairwise `rangesDisjointB`, and non-wrapping callee stack arena + 8-byte saved return-address
+/// slot `(init.rsp0 - stack_bound, stack_bound + 8)`) are jointly satisfiable in the 64-bit
+/// unsigned address space `[0, 2^64)` (`R35-P1-1`, `R36-P1-3`, `R37-P1-2`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemClauseEntryWitness {
     /// Concrete witness values for `[rdi, rsi, rdx, rcx]`.
     pub reg_vals: [u64; 4],
-    /// Concrete witnessed stack pointer `init.rsp0` such that `(rsp0, 8)` does not wrap and is
-    /// disjoint from every range in `writable_ranges`.
+    /// Concrete witnessed stack pointer `init.rsp0` such that
+    /// `(rsp0 - stack_bound_bytes, stack_bound_bytes + 8)` does not wrap and is disjoint from
+    /// every required buffer range.
     pub rsp0: u64,
+    /// Conservative static local stack bound (bytes below `rsp0`).
+    pub stack_bound_bytes: u64,
     /// Concrete `(base, byte_len)` pairs for `init.readable` (read-only active buffers).
     pub read_only_ranges: Vec<(u64, u64)>,
     /// Concrete `(base, byte_len)` pairs for writable active buffers.
@@ -1524,23 +1864,45 @@ pub struct MemClauseEntryWitness {
     pub total_bytes: u128,
 }
 
-/// Compute and verify a concrete entry-state witness for a single bounded memory clause
-/// (`R35-P1-1`, `R36-P1-3`), failing closed with `E_PCC_MEM_VACUOUS_ENTRY_FRAME` whenever:
-/// - any active buffer's exact `u128` byte length overflows `u64`,
-/// - the exact `u128` sum of all active buffers exceeds `2^64` (`1u128 << 64`),
-/// - writable buffers leave `< 8` bytes for the saved return-address slot `(init.rsp0, 8#64)`
-///   (i.e. `total_writable_bytes + 8 > 2^64`),
-/// - any active parameter / direct index / loop bound sits outside System V registers `0..4`
-///   or collides in register assignment,
-/// - any direct dynamic index bound has `max_elems == 0`, or
-/// - any concrete `noWrapB` or pairwise `rangesDisjointB` check (including `(rsp0, 8)` vs every
-///   writable range) fails.
+/// Convenience wrapper for 0-stack-frame (`stack_bound_bytes = 0`) witness construction.
 pub fn compute_mem_clause_entry_witness(
     ssa_fn: &PccMemFunction,
     concrete_bound: Option<u64>,
 ) -> Result<MemClauseEntryWitness, PccElfError> {
+    compute_mem_clause_entry_witness_with_stack(ssa_fn, concrete_bound, 0)
+}
+
+/// Compute and verify a concrete entry-state witness for a single bounded memory clause
+/// (`R35-P1-1`, `R36-P1-3`, `R37-P1-2`), failing closed with `E_PCC_MEM_VACUOUS_ENTRY_FRAME` whenever:
+/// - any active buffer's exact `u128` byte length overflows `u64`,
+/// - `stack_bound_bytes + 8` overflows `u64`,
+/// - when `stack_bound_bytes > 0`: `total_bytes + stack_bound_bytes + 8 > 2^64` (because the
+///   callee writes below `rsp0`, so the stack arena must be disjoint from BOTH read-only AND
+///   writable active buffers),
+/// - when `stack_bound_bytes == 0`: `total_bytes > 2^64` or writable buffers leave `< 8` bytes for
+///   the saved return-address slot `(init.rsp0, 8#64)`,
+/// - any active parameter / direct index / loop bound sits outside System V registers `0..4`
+///   or collides in register assignment,
+/// - any direct dynamic index bound has `max_elems == 0`, or
+/// - any concrete `noWrapB` or pairwise `rangesDisjointB` check fails.
+pub fn compute_mem_clause_entry_witness_with_stack(
+    ssa_fn: &PccMemFunction,
+    concrete_bound: Option<u64>,
+    stack_bound_bytes: u64,
+) -> Result<MemClauseEntryWitness, PccElfError> {
     const ADDR_SPACE_BYTES: u128 = 1u128 << 64;
     const RET_SLOT_BYTES: u128 = 8;
+
+    let stack_arena_len_u64 = stack_bound_bytes.checked_add(8).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+            format!(
+                "function `{}` static stack bound ({stack_bound_bytes} bytes) + 8-byte return slot overflows u64",
+                ssa_fn.name
+            ),
+        )
+    })?;
+    let stack_arena_len_u128 = u128::from(stack_arena_len_u64);
 
     let mut reg_vals = [0u64; 4];
     let mut assigned = [false; 4];
@@ -1660,9 +2022,26 @@ pub fn compute_mem_clause_entry_witness(
         }
     }
 
-    // R36-P1-3: Every writable range must be disjoint from the 8-byte saved return-address slot
-    // `(init.rsp0, 8#64)`. Thus total writable bytes MUST satisfy `total_wr_bytes + 8 <= 2^64`.
-    if total_wr_bytes > 0
+    // R36-P1-3 + R37-P1-2:
+    // - When `stack_bound_bytes > 0`: the callee writes below `rsp0`, so the ENTIRE stack arena
+    //   `(init.rsp0 - stack_bound_bytes, stack_bound_bytes + 8)` MUST be disjoint from BOTH
+    //   read-only AND writable active buffers (`total_bytes + stack_arena_len <= 2^64`).
+    // - When `stack_bound_bytes == 0`: every writable range must be disjoint from the 8-byte
+    //   saved return-address slot `(init.rsp0, 8#64)` (`total_wr_bytes + 8 <= 2^64`).
+    if stack_bound_bytes > 0 {
+        if total_bytes
+            .checked_add(stack_arena_len_u128)
+            .is_none_or(|s| s > ADDR_SPACE_BYTES)
+        {
+            return Err(PccElfError::new(
+                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                format!(
+                    "function `{}` active buffer footprint ({total_bytes} bytes) + stack arena ({stack_arena_len_u128} bytes = {stack_bound_bytes} local + 8 ret slot) exceeds 64-bit address space",
+                    ssa_fn.name
+                ),
+            ));
+        }
+    } else if total_wr_bytes > 0
         && total_wr_bytes
             .checked_add(RET_SLOT_BYTES)
             .is_none_or(|s| s > ADDR_SPACE_BYTES)
@@ -1677,11 +2056,12 @@ pub fn compute_mem_clause_entry_witness(
     }
 
     // Construct concrete non-wrapping pairwise-disjoint witness base addresses `b_0 = 0`,
-    // `b_{k+1} = b_k + l_k` in exact `u128`, plus a concrete 8-byte saved return-address slot
-    // `(rsp0, 8)` disjoint from EVERY writable range (and disjoint from ALL active buffers
-    // whenever `total_bytes + 8 <= 2^64`).
-    let pack_writable_first =
-        total_wr_bytes > 0 && total_bytes + RET_SLOT_BYTES > ADDR_SPACE_BYTES && total_ro_bytes < RET_SLOT_BYTES;
+    // `b_{k+1} = b_k + l_k` in exact `u128`, plus a concrete callee stack arena + saved
+    // return-address slot `(rsp0 - stack_bound_bytes, stack_bound_bytes + 8)`.
+    let pack_writable_first = stack_bound_bytes == 0
+        && total_wr_bytes > 0
+        && total_bytes + RET_SLOT_BYTES > ADDR_SPACE_BYTES
+        && total_ro_bytes < RET_SLOT_BYTES;
     let mut ordered_bufs: Vec<(usize, u64, bool)> = Vec::with_capacity(ro_bufs.len() + wr_bufs.len());
     if pack_writable_first {
         for &(pid, len) in &wr_bufs {
@@ -1729,7 +2109,9 @@ pub fn compute_mem_clause_entry_witness(
         all_ranges.push((base, byte_len));
     }
 
-    let rsp0_u128: u128 = if total_wr_bytes == 0 {
+    let rsp0_u128: u128 = if stack_bound_bytes > 0 {
+        total_bytes + u128::from(stack_bound_bytes)
+    } else if total_wr_bytes == 0 {
         0
     } else if pack_writable_first {
         total_wr_bytes
@@ -1747,6 +2129,7 @@ pub fn compute_mem_clause_entry_witness(
             ),
         )
     })?;
+    let stack_arena_base = rsp0.wrapping_sub(stack_bound_bytes);
 
     // Explicitly verify every witness precondition matching `NobleMemSem` bit-for-bit.
     if let (Some(n), Some(bp)) = (concrete_bound, ssa_fn.loop_bound_param) {
@@ -1797,21 +2180,26 @@ pub fn compute_mem_clause_entry_witness(
             }
         }
     }
-    if !mem_range_no_wrap_u64(rsp0, 8) {
+    if !mem_range_no_wrap_u64(stack_arena_base, stack_arena_len_u64) {
         return Err(PccElfError::new(
             "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
             format!(
-                "function `{}` witness return-address slot (0x{rsp0:x}, 8) violates noWrapB",
+                "function `{}` witness stack arena (0x{stack_arena_base:x}, {stack_arena_len_u64}) violates noWrapB",
                 ssa_fn.name
             ),
         ));
     }
-    for &(wb, wl) in &writable_ranges {
-        if !mem_ranges_disjoint_u64(rsp0, 8, wb, wl) {
+    let stack_protected_ranges = if stack_bound_bytes > 0 {
+        &all_ranges
+    } else {
+        &writable_ranges
+    };
+    for &(rb, rl) in stack_protected_ranges {
+        if !mem_ranges_disjoint_u64(stack_arena_base, stack_arena_len_u64, rb, rl) {
             return Err(PccElfError::new(
                 "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
                 format!(
-                    "function `{}` witness return-address slot (0x{rsp0:x}, 8) overlaps writable range (0x{wb:x}, {wl})",
+                    "function `{}` witness stack arena (0x{stack_arena_base:x}, {stack_arena_len_u64}) overlaps protected buffer range (0x{rb:x}, {rl})",
                     ssa_fn.name
                 ),
             ));
@@ -1821,6 +2209,7 @@ pub fn compute_mem_clause_entry_witness(
     Ok(MemClauseEntryWitness {
         reg_vals,
         rsp0,
+        stack_bound_bytes,
         read_only_ranges,
         writable_ranges,
         total_bytes,
@@ -1885,12 +2274,16 @@ fn build_single_mem_clause_prop(
     prog_term: &str,
     ssa_fn: &PccMemFunction,
     concrete_bound: Option<u64>,
+    stack_bound_bytes: u64,
     fuel: usize,
 ) -> Result<BoundedMemClause, PccElfError> {
-    let witness = compute_mem_clause_entry_witness(ssa_fn, concrete_bound)?;
+    let witness =
+        compute_mem_clause_entry_witness_with_stack(ssa_fn, concrete_bound, stack_bound_bytes)?;
     let (read_only, writable) = derive_frame_ranges_lean(ssa_fn, concrete_bound)?;
     let readable_list = format!("[{}]", read_only.join(", "));
     let writable_list = format!("[{}]", writable.join(", "));
+    let (stack_range, _stack_arena_len) =
+        format_stack_arena_range_lean(&ssa_fn.name, stack_bound_bytes)?;
 
     let mut hyps: Vec<String> = Vec::new();
     if let (Some(n), Some(bp)) = (concrete_bound, ssa_fn.loop_bound_param) {
@@ -1922,17 +2315,25 @@ fn build_single_mem_clause_prop(
             ));
         }
     }
-    // R36-P1-3: Explicit saved return-address slot `(init.rsp0, 8#64)` non-wrap & disjointness
-    // from EVERY writable buffer range (carried into the certified contract and witnessed below).
-    hyps.push("NobleMemSem.noWrapB (init.rsp0, 8#64) = true".to_string());
-    for w in &writable {
+    // R36-P1-3 + R37-P1-2: Explicit callee stack arena + saved return-address slot
+    // `(init.rsp0 - stack_bound_bytes#64, (stack_bound_bytes + 8)#64)` non-wrap & disjointness:
+    // - when `stack_bound_bytes > 0`: disjoint from ALL active buffers (both read-only & writable),
+    //   because `push`/`sub rsp` writes below `rsp0` and could otherwise alias read-only inputs;
+    // - when `stack_bound_bytes == 0`: disjoint from every writable buffer range.
+    hyps.push(format!("NobleMemSem.noWrapB {stack_range} = true"));
+    let stack_protected_ranges = if stack_bound_bytes > 0 {
+        &all_ranges
+    } else {
+        &writable
+    };
+    for r in stack_protected_ranges {
         hyps.push(format!(
-            "NobleMemSem.rangesDisjointB (init.rsp0, 8#64) {w} = true"
+            "NobleMemSem.rangesDisjointB {stack_range} {r} = true"
         ));
     }
 
     let concl = format!(
-        "X86_64MemSem.memAbiRefines {byte_list} {prog_term} {writable_list} {fuel} init"
+        "X86_64MemSem.memAbiRefinesStackAware {byte_list} {prog_term} {writable_list} {stack_bound_bytes} {fuel} stackMem0 init"
     );
     let hyp_count = hyps.len();
     let body = if hyps.is_empty() {
@@ -1940,11 +2341,12 @@ fn build_single_mem_clause_prop(
     } else {
         format!("{} → {concl}", hyps.join(" → "))
     };
-    let prop = format!("(∀ (init : X86_64MemSem.MemAbiInitState), {body})");
+    let prop = format!(
+        "(∀ (init : X86_64MemSem.MemAbiInitState) (stackMem0 : NobleMemSem.Mem), {body})"
+    );
 
     let hyps_conj = hyps.join(" ∧ ");
-    let inhabitation_prop =
-        format!("(∃ (init : X86_64MemSem.MemAbiInitState), {hyps_conj})");
+    let inhabitation_prop = format!("(∃ (init : X86_64MemSem.MemAbiInitState), {hyps_conj})");
     let witness_readable = witness
         .read_only_ranges
         .iter()
@@ -2243,6 +2645,7 @@ pub fn render_mem_btv_lean_module_with_nonce(
     let max_unroll = scope.max_unroll();
     let byte_list = emit_lean_byte_list(text_bytes);
     let prog_term = emit_lean_mem_program(ssa_fn, max_unroll);
+    let stack_bound_bytes = derive_static_stack_bound_bytes(text_bytes);
 
     let cases: Vec<Option<u64>> = if ssa_fn.has_loop {
         bounded_lengths.iter().copied().map(Some).collect()
@@ -2258,6 +2661,7 @@ pub fn render_mem_btv_lean_module_with_nonce(
             &prog_term,
             ssa_fn,
             bound,
+            stack_bound_bytes,
             fuel,
         )?);
     }
@@ -2275,8 +2679,11 @@ pub fn render_mem_btv_lean_module_with_nonce(
     let mut proof_lines = vec![format!("  refine ⟨{placeholders}⟩")];
     for clause in &clauses {
         let h_names: Vec<String> = (0..clause.hyp_count).map(|i| format!("h{i}")).collect();
-        proof_lines.push(format!("  · intro init {}", h_names.join(" ")));
-        proof_lines.push("    mem_btv_prove".to_string());
+        proof_lines.push(format!(
+            "  · intro init stackMem0 {}",
+            h_names.join(" ")
+        ));
+        proof_lines.push("    noble_mem_btv_stack_aware".to_string());
     }
     for clause_idx in 0..clauses.len() {
         proof_lines.push(format!("  · exact pcc_mem_entry_inhabited_{clause_idx}"));
@@ -2415,6 +2822,16 @@ pub fn has_nested_loop(stmts: &[PccMemStmt]) -> bool {
 /// Derives `UnboundedLoopSpec` data-only metadata from a parsed `PccMemFunction` using exact
 /// checked `u128` extent arithmetic (`R35-P1-1`, `R36-P1-2`, `R36-P1-3`).
 pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLoopSpec, PccElfError> {
+    let actual_has_loop = noble_ssa::pcc_ssa::ast_has_loop(&ssa_fn.stmts);
+    if ssa_fn.has_loop != actual_has_loop {
+        return Err(PccElfError::new(
+            "E_PCC_MEM_INVALID_AST_INVARIANT",
+            format!(
+                "function `{}` has inconsistent has_loop flag ({}) vs AST loop presence ({actual_has_loop})",
+                ssa_fn.name, ssa_fn.has_loop
+            ),
+        ));
+    }
     if has_nested_loop(&ssa_fn.stmts) {
         return Err(PccElfError::new(
             "E_PCC_MEM_NESTED_LOOP_UNSUPPORTED",
@@ -2510,7 +2927,11 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
     })
 }
 
-fn checked_unbounded_out_bytes(ssa_fn_name: &str, writable_words: usize) -> Result<u64, PccElfError> {
+fn checked_unbounded_out_bytes(
+    ssa_fn_name: &str,
+    writable_words: usize,
+    stack_bound_bytes: u64,
+) -> Result<u64, PccElfError> {
     let words_u64 = u64::try_from(writable_words).map_err(|_| {
         PccElfError::new(
             "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
@@ -2523,34 +2944,68 @@ fn checked_unbounded_out_bytes(ssa_fn_name: &str, writable_words: usize) -> Resu
             format!("function `{ssa_fn_name}` writable_words ({writable_words}) * 8 overflows u64"),
         )
     })?;
-    if u128::from(out_bytes) + 8u128 > (1u128 << 64) {
+    let stack_arena_len = stack_bound_bytes.checked_add(8).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+            format!(
+                "function `{ssa_fn_name}` static stack bound ({stack_bound_bytes}) + 8 overflows u64"
+            ),
+        )
+    })?;
+    if u128::from(out_bytes) + u128::from(stack_arena_len) > (1u128 << 64) {
         return Err(PccElfError::new(
             "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
             format!(
-                "function `{ssa_fn_name}` out_bytes ({out_bytes}) leaves < 8 bytes for saved return-address slot `(init.rsp0, 8#64)`"
+                "function `{ssa_fn_name}` out_bytes ({out_bytes}) leaves < {stack_arena_len} bytes for callee stack arena + return-address slot"
             ),
         ));
     }
     Ok(out_bytes)
 }
 
-/// Builds the constructive Lean inhabitation witness and proposition for unbounded modes using
-/// `X86_64LoopInv.unboundedPrecond` with explicit return-address slot `(init.rsp0, 8#64)`
-/// separation from `(init.rsi, out_bytes#64)` (`R36-P1-3`).
-fn build_unbounded_ret_slot_inhabitation(out_bytes: u64) -> (String, String) {
+/// Shared stack+return-slot safety predicate expression (`R37-P1-1`) placed BOTH inside the
+/// universal antecedent of every unbounded theorem AND inside its constructive existential
+/// inhabitation witness (`pcc_mem_unbounded_entry_inhabited`).
+fn build_unbounded_slot_safe_expr(stack_range: &str, out_range: &str, in_range: &str) -> String {
+    format!(
+        "(NobleMemSem.noWrapB {stack_range} = true ∧ NobleMemSem.rangesDisjointB {stack_range} {out_range} = true ∧ NobleMemSem.rangesDisjointB {stack_range} {in_range} = true)"
+    )
+}
+
+/// Builds the shared `slot_safe_expr`, constructive Lean inhabitation proposition, and proof
+/// theorem for unbounded modes using `X86_64LoopInv.unboundedPrecond` with explicit stack+return
+/// slot separation from BOTH `(init.rsi, out_bytes#64)` AND `(init.rdi, n)` (`R36-P1-3`, `R37-P1-1`).
+fn build_unbounded_slot_safe_and_inhabitation(
+    ssa_fn_name: &str,
+    out_bytes: u64,
+    stack_bound_bytes: u64,
+) -> Result<(String, String, String), PccElfError> {
+    let (stack_range, _stack_arena_len) =
+        format_stack_arena_range_lean(ssa_fn_name, stack_bound_bytes)?;
+    let out_range = format!("(init.rsi, {out_bytes}#64)");
+    let slot_safe_expr = build_unbounded_slot_safe_expr(&stack_range, &out_range, "(init.rdi, n)");
+    let witness_rsp0 = out_bytes.checked_add(stack_bound_bytes).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+            format!(
+                "function `{ssa_fn_name}` witness rsp0 ({out_bytes} + {stack_bound_bytes}) overflows u64"
+            ),
+        )
+    })?;
     let inhabitation_prop = format!(
-        "(∃ (init : X86_64MemSem.MemAbiInitState) (n : BitVec 64), X86_64LoopInv.unboundedPrecond init n {out_bytes}#64 ∧ NobleMemSem.noWrapB (init.rsp0, 8#64) = true ∧ NobleMemSem.rangesDisjointB (init.rsp0, 8#64) (init.rsi, {out_bytes}#64) = true)"
+        "(∃ (init : X86_64MemSem.MemAbiInitState) (n : BitVec 64), X86_64LoopInv.unboundedPrecond init n {out_bytes}#64 ∧ {slot_safe_expr})"
     );
     let thm_decl = format!(
-        "theorem pcc_mem_unbounded_entry_inhabited :\n    {inhabitation_prop} :=\n  ⟨{{ rdi := 0#64, rsi := 0#64, rdx := 0#64, rcx := 0#64, rax0 := 0#64, r8_0 := 0#64, r9_0 := 0#64, r10_0 := 0#64, r11_0 := 0#64, rbx0 := 0#64, rbp0 := 0#64, r12_0 := 0#64, r13_0 := 0#64, r14_0 := 0#64, r15_0 := 0#64, rsp0 := {out_bytes}#64, retAddr := 0#64, zf0 := none, sf0 := none, of0 := none, cf0 := none, mem0 := fun _ => 0, readable := [(0#64, 0#64)] }}, 0#64, ⟨rfl, by decide, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩"
+        "theorem pcc_mem_unbounded_entry_inhabited :\n    {inhabitation_prop} :=\n  ⟨{{ rdi := 0#64, rsi := 0#64, rdx := 0#64, rcx := 0#64, rax0 := 0#64, r8_0 := 0#64, r9_0 := 0#64, r10_0 := 0#64, r11_0 := 0#64, rbx0 := 0#64, rbp0 := 0#64, r12_0 := 0#64, r13_0 := 0#64, r14_0 := 0#64, r15_0 := 0#64, rsp0 := {witness_rsp0}#64, retAddr := 0#64, zf0 := none, sf0 := none, of0 := none, cf0 := none, mem0 := fun _ => 0, readable := [(0#64, 0#64)] }}, 0#64, ⟨rfl, by decide, rfl, rfl, rfl, rfl⟩, ⟨rfl, rfl, rfl⟩⟩"
     );
-    (inhabitation_prop, thm_decl)
+    Ok((slot_safe_expr, inhabitation_prop, thm_decl))
 }
 
 /// Constructs the 100% consumer-owned Lean 4.35 unbounded `∀n < 2^62` inductive loop-invariant
 /// module directly against `X86_64LoopInv.memAbiRefinesUnboundedProg` and
-/// `unbounded_loop_btv_prove` (ZERO producer tactics, ZERO disassembly hints!), with explicit
-/// witnessed return-address slot `(init.rsp0, 8#64)` separation (`R36-P1-3`).
+/// `unbounded_loop_btv_prove` (ZERO producer tactics, ZERO disassembly hints!), carrying
+/// stack+return-slot separation directly inside the universal antecedent AND constructive
+/// inhabitation witness (`R36-P1-3`, `R37-P1-1`).
 pub fn render_unbounded_mem_btv_lean_module_with_nonce(
     text_bytes: &[u8],
     ssa_fn: &PccMemFunction,
@@ -2559,10 +3014,13 @@ pub fn render_unbounded_mem_btv_lean_module_with_nonce(
     let spec = derive_unbounded_loop_spec(ssa_fn)?;
     let byte_list = emit_lean_byte_list(text_bytes);
     let prog_term = emit_lean_mem_program(ssa_fn, 0);
-    let out_bytes = checked_unbounded_out_bytes(&ssa_fn.name, spec.writable_words)?;
-    let (inhabitation_prop, inhabitation_thm) = build_unbounded_ret_slot_inhabitation(out_bytes);
+    let stack_bound_bytes = derive_static_stack_bound_bytes(text_bytes);
+    let out_bytes =
+        checked_unbounded_out_bytes(&ssa_fn.name, spec.writable_words, stack_bound_bytes)?;
+    let (slot_safe_expr, inhabitation_prop, inhabitation_thm) =
+        build_unbounded_slot_safe_and_inhabitation(&ssa_fn.name, out_bytes, stack_bound_bytes)?;
     let full_prop = format!(
-        "(X86_64LoopInv.memAbiRefinesUnboundedProg {byte_list} {prog_term} {out_bytes}#64 (X86_64LoopInv.linearFuel 32 64)) ∧ {inhabitation_prop}"
+        "(∀ (init : X86_64MemSem.MemAbiInitState) (n : BitVec 64), X86_64LoopInv.unboundedPrecond init n {out_bytes}#64 → {slot_safe_expr} → ∃ post, X86_64MemSem.execX86MemAbi {byte_list} [(init.rsi, {out_bytes}#64)] (X86_64LoopInv.linearFuel 32 64 n.toNat) init = some post ∧ post.rax = (X86_64LoopInv.evalMemProgramUnboundedSpec {prog_term} init n).1 ∧ (∀ addr : BitVec 64, post.mem addr = (X86_64LoopInv.evalMemProgramUnboundedSpec {prog_term} init n).2 addr) ∧ NobleMemSem.memFramePreserved init.mem0 post.mem [(init.rsi, {out_bytes}#64)] ∧ post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧ post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧ post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧ post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr) ∧ {inhabitation_prop}"
     );
     let stmt_blake3 = blake3::hash(full_prop.as_bytes()).to_hex().to_string();
     let mut lines = vec![
@@ -2578,7 +3036,12 @@ pub fn render_unbounded_mem_btv_lean_module_with_nonce(
         format!("theorem {PCC_MEM_THEOREM_NAME} :"),
         format!("    {full_prop} := by"),
         "  refine ⟨?_, ?_⟩".to_string(),
-        "  · unbounded_loop_btv_prove".to_string(),
+        format!(
+            "  · have hRef : X86_64LoopInv.memAbiRefinesUnboundedProg {byte_list} {prog_term} {out_bytes}#64 (X86_64LoopInv.linearFuel 32 64) := by"
+        ),
+        "      unbounded_loop_btv_prove".to_string(),
+        "    intro init n hpre _hslot".to_string(),
+        "    exact hRef init n hpre".to_string(),
         "  · exact pcc_mem_unbounded_entry_inhabited".to_string(),
     ];
     lines.extend(emit_mem_pcc_audit_section(
@@ -2593,7 +3056,8 @@ pub fn render_unbounded_mem_btv_lean_module_with_nonce(
 /// Constructs the 100% consumer-owned Lean 4.35 pure-kernel AVX2 unbounded `∀n < 2^62`
 /// verification module directly against `X86_64Avx2Sem.memAbiRefinesAvx2UnboundedProg` and
 /// `avx2_nibble_lut_btv_prove` (ZERO `bv_decide`, ZERO native axioms — `[propext, Classical.choice, Quot.sound]` ONLY!),
-/// with explicit witnessed return-address slot `(init.rsp0, 8#64)` separation (`R36-P1-3`).
+/// carrying stack+return-slot separation directly inside the universal antecedent AND constructive
+/// inhabitation witness (`R36-P1-3`, `R37-P1-1`).
 pub fn render_avx2_unbounded_mem_btv_lean_module_with_nonce(
     text_bytes: &[u8],
     ssa_fn: &PccMemFunction,
@@ -2602,10 +3066,13 @@ pub fn render_avx2_unbounded_mem_btv_lean_module_with_nonce(
     let spec = derive_unbounded_loop_spec(ssa_fn)?;
     let byte_list = emit_lean_byte_list(text_bytes);
     let prog_term = emit_lean_mem_program(ssa_fn, 0);
-    let out_bytes = checked_unbounded_out_bytes(&ssa_fn.name, spec.writable_words)?;
-    let (inhabitation_prop, inhabitation_thm) = build_unbounded_ret_slot_inhabitation(out_bytes);
+    let stack_bound_bytes = derive_static_stack_bound_bytes(text_bytes);
+    let out_bytes =
+        checked_unbounded_out_bytes(&ssa_fn.name, spec.writable_words, stack_bound_bytes)?;
+    let (slot_safe_expr, inhabitation_prop, inhabitation_thm) =
+        build_unbounded_slot_safe_and_inhabitation(&ssa_fn.name, out_bytes, stack_bound_bytes)?;
     let full_prop = format!(
-        "(X86_64Avx2Sem.memAbiRefinesAvx2UnboundedProg {byte_list} {prog_term} {out_bytes}#64 (X86_64Avx2Sem.avx2LinearFuel 64 24)) ∧ {inhabitation_prop}"
+        "(∀ (init : X86_64MemSem.MemAbiInitState) (ymmInit : X86_64Avx2Sem.YmmReg → X86_64Avx2Sem.Ymm) (n : BitVec 64), X86_64LoopInv.unboundedPrecond init n {out_bytes}#64 → {slot_safe_expr} → ∃ post, X86_64Avx2Sem.execX86Avx2Abi {byte_list} [(init.rsi, {out_bytes}#64)] (X86_64Avx2Sem.avx2LinearFuel 64 24 n.toNat) {{ base := init, ymmInit := ymmInit }} = some post ∧ post.rax = (X86_64LoopInv.evalMemProgramUnboundedSpec {prog_term} init n).1 ∧ (∀ addr : BitVec 64, post.mem addr = (X86_64LoopInv.evalMemProgramUnboundedSpec {prog_term} init n).2 addr) ∧ NobleMemSem.memFramePreserved init.mem0 post.mem [(init.rsi, {out_bytes}#64)] ∧ post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧ post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧ post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧ post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr) ∧ {inhabitation_prop}"
     );
     let stmt_blake3 = blake3::hash(full_prop.as_bytes()).to_hex().to_string();
     let mut lines = vec![
@@ -2621,7 +3088,12 @@ pub fn render_avx2_unbounded_mem_btv_lean_module_with_nonce(
         format!("theorem {PCC_MEM_THEOREM_NAME} :"),
         format!("    {full_prop} := by"),
         "  refine ⟨?_, ?_⟩".to_string(),
-        "  · avx2_nibble_lut_btv_prove".to_string(),
+        format!(
+            "  · have hRef : X86_64Avx2Sem.memAbiRefinesAvx2UnboundedProg {byte_list} {prog_term} {out_bytes}#64 (X86_64Avx2Sem.avx2LinearFuel 64 24) := by"
+        ),
+        "      avx2_nibble_lut_btv_prove".to_string(),
+        "    intro init ymmInit n hpre _hslot".to_string(),
+        "    exact hRef init ymmInit n hpre".to_string(),
         "  · exact pcc_mem_unbounded_entry_inhabited".to_string(),
     ];
     lines.extend(emit_mem_pcc_audit_section(
@@ -2637,7 +3109,8 @@ pub fn render_avx2_unbounded_mem_btv_lean_module_with_nonce(
 /// unbounded `∀n < 2^62` verification module directly against
 /// `X86_64Avx2Sem.memAbiRefinesAvx512UnboundedProg` and `avx512_nibble_lut_btv_prove`
 /// (ZERO `bv_decide`, ZERO native axioms — `[propext, Classical.choice, Quot.sound]` ONLY!),
-/// with explicit witnessed return-address slot `(init.rsp0, 8#64)` separation (`R36-P1-3`).
+/// carrying stack+return-slot separation directly inside the universal antecedent AND constructive
+/// inhabitation witness (`R36-P1-3`, `R37-P1-1`).
 pub fn render_avx512_unbounded_mem_btv_lean_module_with_nonce(
     text_bytes: &[u8],
     ssa_fn: &PccMemFunction,
@@ -2646,10 +3119,13 @@ pub fn render_avx512_unbounded_mem_btv_lean_module_with_nonce(
     let spec = derive_unbounded_loop_spec(ssa_fn)?;
     let byte_list = emit_lean_byte_list(text_bytes);
     let prog_term = emit_lean_mem_program(ssa_fn, 0);
-    let out_bytes = checked_unbounded_out_bytes(&ssa_fn.name, spec.writable_words)?;
-    let (inhabitation_prop, inhabitation_thm) = build_unbounded_ret_slot_inhabitation(out_bytes);
+    let stack_bound_bytes = derive_static_stack_bound_bytes(text_bytes);
+    let out_bytes =
+        checked_unbounded_out_bytes(&ssa_fn.name, spec.writable_words, stack_bound_bytes)?;
+    let (slot_safe_expr, inhabitation_prop, inhabitation_thm) =
+        build_unbounded_slot_safe_and_inhabitation(&ssa_fn.name, out_bytes, stack_bound_bytes)?;
     let full_prop = format!(
-        "(X86_64Avx2Sem.memAbiRefinesAvx512UnboundedProg {byte_list} {prog_term} {out_bytes}#64 (X86_64Avx2Sem.avx512LinearFuel 96 32)) ∧ {inhabitation_prop}"
+        "(∀ (init : X86_64MemSem.MemAbiInitState) (zmmInit : X86_64Avx2Sem.YmmReg → X86_64Avx2Sem.Zmm) (kInit : X86_64Avx2Sem.KReg → BitVec 64) (n : BitVec 64), X86_64LoopInv.unboundedPrecond init n {out_bytes}#64 → {slot_safe_expr} → ∃ post, X86_64Avx2Sem.execX86Avx2Abi {byte_list} [(init.rsi, {out_bytes}#64)] (X86_64Avx2Sem.avx512LinearFuel 96 32 n.toNat) {{ base := init, ymmInit := fun r => BitVec.extractLsb' 0 256 (zmmInit r), zmmHiInit := fun r => BitVec.extractLsb' 256 256 (zmmInit r), kInit := kInit }} = some post ∧ post.rax = (X86_64LoopInv.evalMemProgramUnboundedSpec {prog_term} init n).1 ∧ (∀ addr : BitVec 64, post.mem addr = (X86_64LoopInv.evalMemProgramUnboundedSpec {prog_term} init n).2 addr) ∧ NobleMemSem.memFramePreserved init.mem0 post.mem [(init.rsi, {out_bytes}#64)] ∧ post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧ post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧ post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧ post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr) ∧ {inhabitation_prop}"
     );
     let stmt_blake3 = blake3::hash(full_prop.as_bytes()).to_hex().to_string();
     let mut lines = vec![
@@ -2666,7 +3142,12 @@ pub fn render_avx512_unbounded_mem_btv_lean_module_with_nonce(
         format!("theorem {PCC_MEM_THEOREM_NAME} :"),
         format!("    {full_prop} := by"),
         "  refine ⟨?_, ?_⟩".to_string(),
-        "  · avx512_nibble_lut_btv_prove".to_string(),
+        format!(
+            "  · have hRef : X86_64Avx2Sem.memAbiRefinesAvx512UnboundedProg {byte_list} {prog_term} {out_bytes}#64 (X86_64Avx2Sem.avx512LinearFuel 96 32) := by"
+        ),
+        "      avx512_nibble_lut_btv_prove".to_string(),
+        "    intro init zmmInit kInit n hpre _hslot".to_string(),
+        "    exact hRef init zmmInit kInit n hpre".to_string(),
         "  · exact pcc_mem_unbounded_entry_inhabited".to_string(),
     ];
     lines.extend(emit_mem_pcc_audit_section(
@@ -2681,8 +3162,9 @@ pub fn render_avx512_unbounded_mem_btv_lean_module_with_nonce(
 /// Constructs the 100% consumer-owned Lean 4.35 pure-kernel AVX-512BW + BMI1/BMI2 RESP
 /// delimiter/offset indexer unbounded `∀n < 2^62, ∀max_offsets < 2^59` verification module
 /// directly against `X86_64RespIndexSem.memAbiRefinesRespIndexUnboundedProg` and
-/// `resp_index_avx512_btv_prove` (ZERO `bv_decide`, ZERO native axioms!), with explicit
-/// witnessed return-address slot `(init.rsp0, 8#64)` separation (`R36-P1-3`).
+/// `resp_index_avx512_btv_prove` (ZERO `bv_decide`, ZERO native axioms!), carrying
+/// stack+return-slot separation directly inside the universal antecedent AND constructive
+/// inhabitation witness (`R36-P1-3`, `R37-P1-1`).
 pub fn render_resp_index_avx512_mem_btv_lean_module_with_nonce(
     text_bytes: &[u8],
     ssa_fn: &PccMemFunction,
@@ -2691,12 +3173,40 @@ pub fn render_resp_index_avx512_mem_btv_lean_module_with_nonce(
     let _spec = derive_unbounded_loop_spec(ssa_fn)?;
     let byte_list = emit_lean_byte_list(text_bytes);
     let prog_term = emit_lean_mem_program(ssa_fn, 0);
-    let inhabitation_prop = "(∃ (init : X86_64MemSem.MemAbiInitState) (n maxOff : BitVec 64), X86_64RespIndexSem.respIndexPrecond init n maxOff ∧ NobleMemSem.noWrapB (init.rsp0, 8#64) = true ∧ NobleMemSem.rangesDisjointB (init.rsp0, 8#64) (init.rsi, maxOff <<< 3#64) = true)";
+    let stack_bound_bytes = derive_static_stack_bound_bytes(text_bytes);
+    let (stack_range, stack_arena_len) =
+        format_stack_arena_range_lean(&ssa_fn.name, stack_bound_bytes)?;
+    if 8u128 + u128::from(stack_arena_len) > (1u128 << 64) {
+        return Err(PccElfError::new(
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+            format!(
+                "function `{}` RESP witness output (8 bytes) + stack arena ({stack_arena_len} bytes) exceeds 64-bit address space",
+                ssa_fn.name
+            ),
+        ));
+    }
+    let witness_rsp0 = 8u64.checked_add(stack_bound_bytes).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+            format!(
+                "function `{}` RESP witness rsp0 (8 + {stack_bound_bytes}) overflows u64",
+                ssa_fn.name
+            ),
+        )
+    })?;
+    let slot_safe_expr = build_unbounded_slot_safe_expr(
+        &stack_range,
+        "(init.rsi, maxOff <<< 3#64)",
+        "(init.rdi, n)",
+    );
+    let inhabitation_prop = format!(
+        "(∃ (init : X86_64MemSem.MemAbiInitState) (n maxOff : BitVec 64), X86_64RespIndexSem.respIndexPrecond init n maxOff ∧ {slot_safe_expr})"
+    );
     let inhabitation_thm = format!(
-        "theorem pcc_mem_unbounded_entry_inhabited :\n    {inhabitation_prop} :=\n  ⟨{{ rdi := 0#64, rsi := 0#64, rdx := 0#64, rcx := 1#64, rax0 := 0#64, r8_0 := 0#64, r9_0 := 0#64, r10_0 := 0#64, r11_0 := 0#64, rbx0 := 0#64, rbp0 := 0#64, r12_0 := 0#64, r13_0 := 0#64, r14_0 := 0#64, r15_0 := 0#64, rsp0 := 8#64, retAddr := 0#64, zf0 := none, sf0 := none, of0 := none, cf0 := none, mem0 := fun _ => 0, readable := [(0#64, 0#64)] }}, 0#64, 1#64, ⟨rfl, rfl, by decide, by decide, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩"
+        "theorem pcc_mem_unbounded_entry_inhabited :\n    {inhabitation_prop} :=\n  ⟨{{ rdi := 0#64, rsi := 0#64, rdx := 0#64, rcx := 1#64, rax0 := 0#64, r8_0 := 0#64, r9_0 := 0#64, r10_0 := 0#64, r11_0 := 0#64, rbx0 := 0#64, rbp0 := 0#64, r12_0 := 0#64, r13_0 := 0#64, r14_0 := 0#64, r15_0 := 0#64, rsp0 := {witness_rsp0}#64, retAddr := 0#64, zf0 := none, sf0 := none, of0 := none, cf0 := none, mem0 := fun _ => 0, readable := [(0#64, 0#64)] }}, 0#64, 1#64, ⟨rfl, rfl, by decide, by decide, rfl, rfl, rfl, rfl⟩, ⟨rfl, rfl, rfl⟩⟩"
     );
     let full_prop = format!(
-        "(X86_64RespIndexSem.memAbiRefinesRespIndexUnboundedProg {byte_list} {prog_term} X86_64RespIndexSem.respIndexLinearFuel) ∧ {inhabitation_prop}"
+        "(∀ (init : X86_64MemSem.MemAbiInitState) (zmmInit : X86_64Avx2Sem.YmmReg → BitVec 512) (kInit : X86_64Avx2Sem.KReg → BitVec 64) (n maxOff : BitVec 64), X86_64RespIndexSem.respIndexPrecond init n maxOff → {slot_safe_expr} → ∃ post, X86_64RespIndexSem.execRespIndexAbi {byte_list} [(init.rsi, maxOff <<< 3#64)] (X86_64RespIndexSem.respIndexLinearFuel n.toNat) {{ base := init, ymmInit := fun r => BitVec.extractLsb' 0 256 (zmmInit r), zmmHiInit := fun r => BitVec.extractLsb' 256 256 (zmmInit r), kInit := kInit }} = some post ∧ post.rax = (X86_64RespIndexSem.evalMemProgramUnboundedRespSpec {prog_term} init n maxOff).1 ∧ (∀ addr : BitVec 64, post.mem addr = (X86_64RespIndexSem.evalMemProgramUnboundedRespSpec {prog_term} init n maxOff).2 addr) ∧ NobleMemSem.memFramePreserved init.mem0 post.mem [(init.rsi, maxOff <<< 3#64)] ∧ post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧ post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧ post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧ post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr) ∧ {inhabitation_prop}"
     );
     let stmt_blake3 = blake3::hash(full_prop.as_bytes()).to_hex().to_string();
     let mut lines = vec![
@@ -2714,7 +3224,12 @@ pub fn render_resp_index_avx512_mem_btv_lean_module_with_nonce(
         format!("theorem {PCC_MEM_THEOREM_NAME} :"),
         format!("    {full_prop} := by"),
         "  refine ⟨?_, ?_⟩".to_string(),
-        "  · resp_index_avx512_btv_prove".to_string(),
+        format!(
+            "  · have hRef : X86_64RespIndexSem.memAbiRefinesRespIndexUnboundedProg {byte_list} {prog_term} X86_64RespIndexSem.respIndexLinearFuel := by"
+        ),
+        "      resp_index_avx512_btv_prove".to_string(),
+        "    intro init zmmInit kInit n maxOff hpre _hslot".to_string(),
+        "    exact hRef init zmmInit kInit n maxOff hpre".to_string(),
         "  · exact pcc_mem_unbounded_entry_inhabited".to_string(),
     ];
     lines.extend(emit_mem_pcc_audit_section(
@@ -2754,9 +3269,9 @@ pub(crate) fn recompute_mem_stmt_blake3(
     const DETERMINISTIC_DUMMY_NONCE: &str = "00000000000000000000000000000000";
     match proof_mode {
         ProofMode::Bounded => {
-            validate_mem_bounded_lengths(bounded_lengths, ssa_fn.has_loop)?;
-            let eff_bounds = compute_effective_bounded_lengths(ssa_fn, bounded_lengths);
-            let scope = ValidatedBoundedMemScope::new(ssa_fn, &eff_bounds, max_unroll)?;
+            // R37-P2-4: Validate recorded `bounded_lengths` AS SUPPLIED (never strip non-empty
+            // lengths on loop-free ASTs via `compute_effective_bounded_lengths`!).
+            let scope = ValidatedBoundedMemScope::new(ssa_fn, bounded_lengths, max_unroll)?;
             if fuel == 0 || fuel > MAX_MEM_FUEL {
                 return Err(PccElfError::new(
                     "E_PCC_FUEL_INVALID",
@@ -4217,6 +4732,16 @@ pub fn validate_bounded_mem_loops(
     eff_bounds: &[u64],
     max_unroll: usize,
 ) -> Result<(), PccElfError> {
+    let actual_has_loop = noble_ssa::pcc_ssa::ast_has_loop(&ssa_fn.stmts);
+    if ssa_fn.has_loop != actual_has_loop {
+        return Err(PccElfError::new(
+            "E_PCC_MEM_INVALID_AST_INVARIANT",
+            format!(
+                "function `{}` has inconsistent has_loop flag ({}) vs AST loop presence ({actual_has_loop})",
+                ssa_fn.name, ssa_fn.has_loop
+            ),
+        ));
+    }
     validate_mem_bounded_lengths(eff_bounds, ssa_fn.has_loop)?;
     if max_unroll > MAX_MEM_UNROLL || eff_bounds.iter().any(|&n| n > MAX_MEM_UNROLL as u64) {
         return Err(PccElfError::new(
@@ -5372,8 +5897,8 @@ fn resp_sigil_scan(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         assert!(lean_mod.contains("NobleMemSem.rangesDisjointB"));
         assert!(lean_mod.contains("NobleMemSem.noWrapB (init.rsp0, 8#64) = true"));
         assert!(lean_mod.contains("NobleMemSem.rangesDisjointB (init.rsp0, 8#64) (init.rsi, 8#64) = true"));
-        assert!(lean_mod.contains("X86_64MemSem.memAbiRefines"));
-        assert!(lean_mod.contains("mem_btv_prove"));
+        assert!(lean_mod.contains("X86_64MemSem.memAbiRefinesStackAware"));
+        assert!(lean_mod.contains("noble_mem_btv_stack_aware"));
         assert!(lean_mod.contains("Lean.collectAxioms"));
         assert!(lean_mod.contains(&format!("NOBLE_PCC_AUDIT_OK:{nonce}:{stmt_blake3}:[")));
         // Ensure NO loose `startsWith "NobleMemSem."` prefix matching remains!
@@ -6451,7 +6976,7 @@ fn dual_same(buf.u8 %input, %n: i64) -> i64 {
             "00000000000000000000000000000000",
         )
         .unwrap();
-        assert!(lean_bounded.contains("1024 init"));
+        assert!(lean_bounded.contains("0 1024 stackMem0 init"));
         assert_eq!(ProofMode::Bounded.proved_symbolic_step_bound(), None);
         assert_eq!(
             ProofMode::Unbounded.proved_symbolic_step_bound(),
@@ -7179,5 +7704,312 @@ fn r37_scope_loop(buf.u8 %input, %n: i64) -> i64 {
             .expect("valid scope must render cleanly");
         assert!(rendered.contains("theorem noble_mem_btv_sound :"));
         assert!(rendered.contains("NobleMemSem.noWrapB (init.rsp0, 8#64) = true"));
+    }
+
+    #[test]
+    fn r37_p1_2_bounded_stack_aware_refinement_and_stack_arena_separation() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+
+        // 1. Deterministic x86_64 stack-bound derivation distinguishes real pushes / `sub rsp`
+        //    from immediate bytes like `0x53` inside `movabs`.
+        let push_pop_bytes: [u8; 12] = [
+            0x53, 0x48, 0x89, 0xFB, 0x48, 0x01, 0xF3, 0x48, 0x89, 0xD8, 0x5B, 0xC3,
+        ];
+        assert_eq!(derive_static_stack_bound_bytes(&[0xC3]), 0);
+        assert_eq!(derive_static_stack_bound_bytes(&push_pop_bytes), 8);
+        let sub_rsp_8_bytes: [u8; 13] = [
+            0x48, 0x83, 0xEC, 0x08, 0x48, 0x8B, 0x04, 0x24, 0x48, 0x83, 0xC4, 0x08, 0xC3,
+        ];
+        assert_eq!(derive_static_stack_bound_bytes(&sub_rsp_8_bytes), 8);
+        let three_pushes_bytes: [u8; 5] = [0x55, 0x41, 0x56, 0x53, 0xC3];
+        assert_eq!(derive_static_stack_bound_bytes(&three_pushes_bytes), 24);
+        // `movabs rax, 0x5353535353535353; ret` MUST NOT mistake immediate 0x53 bytes for `push rbx`!
+        let movabs_with_53: [u8; 11] = [
+            0x48, 0xB8, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0xC3,
+        ];
+        assert_eq!(derive_static_stack_bound_bytes(&movabs_with_53), 0);
+
+        // 2. Bounded module for `push rbx; ...; pop rbx; ret` quantifies universally over arbitrary
+        //    `stackMem0 : NobleMemSem.Mem`, binds `memAbiRefinesStackAware ... 8 ... stackMem0 init`,
+        //    discharges with `noble_mem_btv_stack_aware`, and separates `(init.rsp0 - 8#64, 16#64)`
+        //    from BOTH read-only AND writable buffers!
+        let ro_wr_src = r#"
+fn r37_stack_ro_wr(buf %src, buf %dst) -> i64 {
+  %v = buf.load %src, 0
+  buf.store %dst, 0, %v
+  ret %v
+}
+"#;
+        let ro_wr_fn = parse_pcc_mem_ssa_function(ro_wr_src, "r37_stack_ro_wr").unwrap();
+        let ro_wr_scope = ValidatedBoundedMemScope::new(&ro_wr_fn, &[], 0).unwrap();
+        let (lean_push, _) =
+            render_mem_btv_lean_module_with_nonce(&push_pop_bytes, &ro_wr_scope, 64, nonce)
+                .expect("push/pop bounded module must render cleanly");
+        assert!(lean_push.contains(
+            "∀ (init : X86_64MemSem.MemAbiInitState) (stackMem0 : NobleMemSem.Mem),"
+        ));
+        assert!(lean_push.contains("∃ (init : X86_64MemSem.MemAbiInitState),"));
+        assert!(lean_push.contains("X86_64MemSem.memAbiRefinesStackAware"));
+        assert!(lean_push.contains("] 8 64 stackMem0 init"));
+        assert!(lean_push.contains("noble_mem_btv_stack_aware"));
+        assert!(lean_push.contains("NobleMemSem.noWrapB (init.rsp0 - 8#64, 16#64) = true"));
+        // Must protect BOTH read-only `(init.rdi, 8#64)` AND writable `(init.rsi, 8#64)`!
+        assert!(lean_push.contains(
+            "NobleMemSem.rangesDisjointB (init.rsp0 - 8#64, 16#64) (init.rdi, 8#64) = true"
+        ));
+        assert!(lean_push.contains(
+            "NobleMemSem.rangesDisjointB (init.rsp0 - 8#64, 16#64) (init.rsi, 8#64) = true"
+        ));
+        // Witness has 16 bytes of active buffers [0, 16), so stack arena sits at [16, 32) => rsp0 = 24!
+        assert!(lean_push.contains("rsp0 := 24#64"));
+
+        // 3. Two read-only 2^63 buffers pass when stack_bound == 0 (`[0xc3]`),
+        //    but FAIL CLOSED with `E_PCC_MEM_VACUOUS_ENTRY_FRAME` when stack_bound == 8 (`push rbx`)
+        //    because writing 8 bytes below `rsp0` leaves no room disjoint from both read-only buffers!
+        let idx_exact = (1u64 << 60) - 1;
+        let two_ro_src = format!(
+            "fn r37_two_ro_stack(buf %a, buf %b) -> i64 {{\n\
+             \x20 %v1 = buf.load %a, {idx_exact}\n\
+             \x20 %v2 = buf.load %b, {idx_exact}\n\
+             \x20 %r = i64.add %v1, %v2\n\
+             \x20 ret %r\n\
+             }}\n"
+        );
+        let two_ro_fn = parse_pcc_mem_ssa_function(&two_ro_src, "r37_two_ro_stack").unwrap();
+        let two_ro_scope = ValidatedBoundedMemScope::new(&two_ro_fn, &[], 0).unwrap();
+        render_mem_btv_lean_module_with_nonce(&[0xC3], &two_ro_scope, 64, nonce)
+            .expect("0-stack read-only 2^63 + 2^63 must still pass");
+        let err_push_two_ro =
+            render_mem_btv_lean_module_with_nonce(&push_pop_bytes, &two_ro_scope, 64, nonce)
+                .expect_err("8-byte-stack function with 2^64 read-only buffers MUST fail closed");
+        assert_eq!(err_push_two_ro.code, "E_PCC_MEM_VACUOUS_ENTRY_FRAME");
+    }
+
+    #[test]
+    fn r37_p1_1_unbounded_modes_carry_slot_safe_in_universal_antecedent_and_witness() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let loop_src = r#"
+fn r37_unb_slot_safe(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %acc, %b
+    yield %nxt
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+"#;
+        let loop_fn = parse_pcc_mem_ssa_function(loop_src, "r37_unb_slot_safe").unwrap();
+        let push_bytes: [u8; 3] = [0x53, 0x5B, 0xC3]; // 8-byte stack bound
+
+        let extract_thm_prop = |rendered: &str| -> String {
+            let mut lines = rendered.lines();
+            while let Some(line) = lines.next() {
+                if line.trim() == "theorem noble_mem_btv_sound :" {
+                    let prop_line = lines.next().expect("proposition line after theorem header");
+                    return prop_line
+                        .trim()
+                        .strip_suffix(" := by")
+                        .expect("theorem prop ends with `:= by`")
+                        .to_string();
+                }
+            }
+            panic!("missing `theorem noble_mem_btv_sound :`");
+        };
+
+        for (bytes, expected_stack_range) in [
+            (&[0xC3u8][..], "(init.rsp0, 8#64)"),
+            (&push_bytes[..], "(init.rsp0 - 8#64, 16#64)"),
+        ] {
+            let modes: [(&str, &str, String); 4] = [
+                (
+                    "Unbounded",
+                    "(init.rsi, 8#64)",
+                    render_unbounded_mem_btv_lean_module_with_nonce(bytes, &loop_fn, nonce)
+                        .expect("Unbounded render")
+                        .0,
+                ),
+                (
+                    "Avx2Unbounded",
+                    "(init.rsi, 8#64)",
+                    render_avx2_unbounded_mem_btv_lean_module_with_nonce(bytes, &loop_fn, nonce)
+                        .expect("Avx2Unbounded render")
+                        .0,
+                ),
+                (
+                    "Avx512Unbounded",
+                    "(init.rsi, 8#64)",
+                    render_avx512_unbounded_mem_btv_lean_module_with_nonce(bytes, &loop_fn, nonce)
+                        .expect("Avx512Unbounded render")
+                        .0,
+                ),
+                (
+                    "RespIndexAvx512",
+                    "(init.rsi, maxOff <<< 3#64)",
+                    render_resp_index_avx512_mem_btv_lean_module_with_nonce(bytes, &loop_fn, nonce)
+                        .expect("RespIndexAvx512 render")
+                        .0,
+                ),
+            ];
+
+            for (label, expected_out_range, rendered) in modes {
+                let full_prop = extract_thm_prop(&rendered);
+                let (univ_conjunct, exist_conjunct) = full_prop
+                    .split_once(") ∧ (∃ ")
+                    .unwrap_or_else(|| panic!("{label}: missing `) ∧ (∃ ` conjunct split"));
+                let (univ_antecedent, _univ_conclusion) = univ_conjunct
+                    .split_once("→ ∃ post,")
+                    .unwrap_or_else(|| panic!("{label}: missing `→ ∃ post,` in universal conjunct"));
+
+                let expected_slot_safe = format!(
+                    "(NobleMemSem.noWrapB {expected_stack_range} = true ∧ NobleMemSem.rangesDisjointB {expected_stack_range} {expected_out_range} = true ∧ NobleMemSem.rangesDisjointB {expected_stack_range} (init.rdi, n) = true)"
+                );
+                assert!(
+                    univ_antecedent.contains(&expected_slot_safe),
+                    "{label}: universal antecedent BEFORE `→ ∃ post,` MUST contain exact slot_safe_expr `{expected_slot_safe}`, got: {univ_antecedent}"
+                );
+                assert!(
+                    exist_conjunct.contains(&expected_slot_safe),
+                    "{label}: existential witness conjunct MUST contain the EXACT same slot_safe_expr `{expected_slot_safe}`, got: {exist_conjunct}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r37_p2_3_mem_scans_entire_proof_note_section_and_requires_exact_uniqueness() {
+        let valid_note = NoblePccMemProofNote {
+            schema: PCC_MEM_PROOF_SCHEMA.to_string(),
+            fn_name: "r37_note_fn".to_string(),
+            text_bytes_hex: "c3".to_string(),
+            text_blake3: hash_pcc_text_bytes(&[0xC3]),
+            ssa_source: "fn r37_note_fn(buf %b) -> i64 {\n  %v = buf.load %b, 0\n  ret %v\n}\n"
+                .to_string(),
+            ssa_blake3: hash_pcc_ssa_source(
+                "fn r37_note_fn(buf %b) -> i64 {\n  %v = buf.load %b, 0\n  ret %v\n}\n",
+            ),
+            bounded_lengths: Vec::new(),
+            max_unroll: 0,
+            fuel: 64,
+            writable_buf_params: Vec::new(),
+            lean_version: "Lean 4.35.0".to_string(),
+            verified_axioms: Vec::new(),
+            proof_cache_key: "0".repeat(64),
+            assurance_tier: PCC_MEM_ASSURANCE_TIER.to_string(),
+            frame_condition_proved: true,
+            btv_proved: true,
+            proof_scope: None,
+            unbounded_loop_spec: None,
+            requires_avx2_popcnt: None,
+            requires_avx512bw: None,
+        };
+        let encoded = encode_mem_pcc_note_payload(&valid_note).expect("encode valid mem note");
+
+        // 0. Sanity: single valid note parses cleanly.
+        let ok = parse_mem_pcc_note_payload(&encoded).expect("single valid note must parse");
+        assert_eq!(ok.fn_name, "r37_note_fn");
+
+        // 1. Duplicate `"NOBLE\0"` proof notes in one section -> E_PCC_DUPLICATE_PROOF_NOTE.
+        let mut dup = encoded.clone();
+        dup.extend_from_slice(&encoded);
+        let err_dup = parse_mem_pcc_note_payload(&dup)
+            .expect_err("duplicate NOBLE proof notes in .note.noble.proof MUST fail closed");
+        assert_eq!(err_dup.code, "E_PCC_DUPLICATE_PROOF_NOTE");
+
+        // 2. Valid note followed by malformed/truncated trailing bytes -> E_PCC_INVALID_NOTE.
+        for trailing in [
+            vec![0xde, 0xad, 0xbe],
+            vec![
+                0x06, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            ],
+        ] {
+            let mut with_garbage = encoded.clone();
+            with_garbage.extend_from_slice(&trailing);
+            let err_trail = parse_mem_pcc_note_payload(&with_garbage)
+                .expect_err("malformed/truncated trailing bytes after valid note MUST fail closed");
+            assert_eq!(err_trail.code, "E_PCC_INVALID_NOTE");
+        }
+
+        // 3. Zero matching proof notes (empty section or non-NOBLE note only) -> E_PCC_MISSING_PROOF_NOTE.
+        let err_empty = parse_mem_pcc_note_payload(&[])
+            .expect_err("empty .note.noble.proof section MUST fail closed");
+        assert_eq!(err_empty.code, "E_PCC_MISSING_PROOF_NOTE");
+
+        let mut other_note = Vec::new();
+        other_note.extend_from_slice(&4u32.to_le_bytes()); // namesz = 4 ("GNU\0")
+        other_note.extend_from_slice(&4u32.to_le_bytes()); // descsz = 4
+        other_note.extend_from_slice(&3u32.to_le_bytes()); // NT_GNU_BUILD_ID
+        other_note.extend_from_slice(b"GNU\0");
+        other_note.extend_from_slice(&[1, 2, 3, 4]);
+        let err_missing = parse_mem_pcc_note_payload(&other_note)
+            .expect_err("section without NOBLE proof note MUST fail closed");
+        assert_eq!(err_missing.code, "E_PCC_MISSING_PROOF_NOTE");
+
+        // 4. Positive control: one valid `"NOBLE\0"` note + one well-formed non-NOBLE note passes!
+        let mut mixed = encoded;
+        mixed.extend_from_slice(&other_note);
+        let ok_mixed = parse_mem_pcc_note_payload(&mixed)
+            .expect("single valid NOBLE proof note plus well-formed non-NOBLE note must pass");
+        assert_eq!(ok_mixed.fn_name, "r37_note_fn");
+    }
+
+    #[test]
+    fn r37_p2_5_rejects_inconsistent_has_loop_vs_ast_in_validated_scope() {
+        let loop_src = r#"
+fn r37_ast_loop(buf.u8 %input, %n: i64) -> i64 {
+  %s = iterate %n (%i, %a = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %a, %b
+    yield %nxt
+  }
+  ret %s
+}
+"#;
+        let mut forged_no_loop = parse_pcc_mem_ssa_function(loop_src, "r37_ast_loop").unwrap();
+        assert!(forged_no_loop.has_loop);
+        forged_no_loop.has_loop = false;
+
+        assert_eq!(
+            ValidatedBoundedMemScope::new(&forged_no_loop, &[], 4)
+                .expect_err("ForLoop AST with has_loop=false MUST fail closed")
+                .code,
+            "E_PCC_MEM_INVALID_AST_INVARIANT"
+        );
+        assert_eq!(
+            validate_bounded_mem_loops(&forged_no_loop, &[], 4)
+                .expect_err("validate_bounded_mem_loops MUST reject has_loop=false on ForLoop AST")
+                .code,
+            "E_PCC_MEM_INVALID_AST_INVARIANT"
+        );
+        assert_eq!(
+            derive_unbounded_loop_spec(&forged_no_loop)
+                .expect_err("derive_unbounded_loop_spec MUST reject has_loop=false on ForLoop AST")
+                .code,
+            "E_PCC_MEM_INVALID_AST_INVARIANT"
+        );
+
+        let lf_src = "fn r37_ast_lf(buf %b) -> i64 {\n  %v = buf.load %b, 0\n  ret %v\n}\n";
+        let mut forged_has_loop = parse_pcc_mem_ssa_function(lf_src, "r37_ast_lf").unwrap();
+        assert!(!forged_has_loop.has_loop);
+        forged_has_loop.has_loop = true;
+
+        assert_eq!(
+            ValidatedBoundedMemScope::new(&forged_has_loop, &[0, 1], 4)
+                .expect_err("loop-free AST with has_loop=true MUST fail closed")
+                .code,
+            "E_PCC_MEM_INVALID_AST_INVARIANT"
+        );
+        assert_eq!(
+            validate_bounded_mem_loops(&forged_has_loop, &[0, 1], 4)
+                .expect_err("validate_bounded_mem_loops MUST reject has_loop=true on loop-free AST")
+                .code,
+            "E_PCC_MEM_INVALID_AST_INVARIANT"
+        );
+        assert_eq!(
+            derive_unbounded_loop_spec(&forged_has_loop)
+                .expect_err("derive_unbounded_loop_spec MUST reject has_loop=true on loop-free AST")
+                .code,
+            "E_PCC_MEM_INVALID_AST_INVARIANT"
+        );
     }
 }
